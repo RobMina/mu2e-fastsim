@@ -195,14 +195,17 @@ def end_strip(c, name, w, cfg=LayoutConfig(), profile="rect"):
 
 
 def close_up_offsets(c, w, cfg=LayoutConfig(), profile="rect"):
-    """{sector: mm} the sector moves against its gap direction to start where its chain predecessor ends."""
+    """{sector: mm} the sector moves against its gap direction to start where its chain predecessor ends.
+    Interlocked prisms: where the predecessor's next module would start (its tail left out), so the prism pattern
+    continues across the sector boundary as across a module boundary."""
     prev = sector_chains(c)
     out = {}
+    tail = module_tail(c, w, profile)
 
     def off(nm):
         if nm not in out:
             p = prev.get(nm)
-            out[nm] = 0.0 if p is None else off(p) + end_strip(c, p, w, cfg, profile)
+            out[nm] = 0.0 if p is None else off(p) + end_strip(c, p, w, cfg, profile) + tail
         return out[nm]
     for nm in c["crs.sectorNames"]:
         off(nm)

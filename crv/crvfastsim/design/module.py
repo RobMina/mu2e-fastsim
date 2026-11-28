@@ -22,8 +22,9 @@ first-counter position and the stock extent along g and l.
   (veto.py) and the optics needs the counter's own lookup tables (optics.py, table_mode "native").
   ``interlock=True``: neighbouring modules continue the prism pattern across their boundary, meeting along a slanted
   face with the module gap measured across that face (pitch = counters x width / 2 + gap x L / thickness, L the
-  slanted face length), so only the sector ends keep a half-empty wedge; otherwise each module starts and ends with
-  one (a reduced-coverage zone at every module boundary). Untilted modules only.
+  slanted face length), across filler sectors and across the boundaries of closed-up sector chains too (layout.py),
+  so only the free ends of a chain keep a half-empty wedge; otherwise each module starts and ends with one (a
+  reduced-coverage zone at every module boundary). Untilted modules only.
 Every bar of a sector shares the sector axes, so in sector-local coordinates (rows of ``axes``: thickness, width,
 length) every bar and absorber is an axis-aligned box: crossings use the core slab method there.
 """

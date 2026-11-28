@@ -276,3 +276,34 @@ def test_interlocked_modules_close_the_edge_wedges(counters):
             assert thin < 5.0
     with pytest.raises(ValueError, match="interlock"):
         M.Design(interlock=True)
+
+
+def test_interlocked_sector_chain(tmp_path):
+    """Two closed-up sectors in a chain (A2 starts where A's stock extent ends): with interlocked prisms the pattern
+    continues across the sector boundary (no thin zone in a layer); without interlock the boundary keeps the wedges."""
+    from crvfastsim.design import layout as L
+    ext = 3 * (16 * 51.34 + 7 * 0.2 + 3.66)
+    text = COUNTERS.replace('{"A", "B"}', '{"A", "A2", "B"}') + "\n".join([
+        "vector<double> crs.layerDirectionA2 = {0, 1, 0};", "vector<double> crs.gapDirectionA2 = {0, 0, 1};",
+        "vector<double> crs.offsetDirectionA2 = {0, 0, -1};", "double crs.scintillatorBarLengthA2 = 3000;",
+        "int crs.nModulesA2 = 3;", "int crs.nCountersPerModuleA2 = 16;",
+        f"vector<double> crs.firstCounterA2 = {{0, 3000, {ext}}};", ""])
+    assert L.sector_chains(L.G.parse_simpleconfig(text)) == {"A2": "A"}
+    t, w = 30.0, 42.38
+    for lock, want_thin in ((False, True), (True, False)):
+        des = M.Design(n_layers=4, thickness=t, width=w, profile="triangle", interlock=lock)
+        ct = L.counters_text(des, None, text, L.LayoutConfig(fillers=False))
+        g = L.build(des, ct, None, L.LayoutConfig(fillers=False))
+        s0, s1 = g.sector_names.index("A"), g.sector_names.index("A2")
+        za = g.center[(g.sector == s0) & (g.layer == 0)] @ g.axes[s0][1]
+        zb = g.center[(g.sector == s1) & (g.layer == 0)] @ g.axes[s1][1]
+        edge = 0.5 * (za.max() + zb.min())
+        z = edge + np.linspace(-30.0, 30.0, 601)
+        n = len(z)
+        o = np.stack([np.full(n, -1000.0), np.full(n, 6000.0), z], 1)
+        idx, pos = V.sector_crossings(g, o, np.tile([0.0, -1.0, 0.0], (n, 1)))
+        m = np.isin(g.sector[idx[:, 1]], [s0, s1]) & (g.layer[idx[:, 1]] == 0)
+        tot = np.zeros(n)
+        np.add.at(tot, idx[m, 0], np.linalg.norm(pos[m, 3:] - pos[m, :3], axis=1))
+        thin = (tot < 0.2 * t).sum() * 0.1
+        assert (thin > 8.0) if want_thin else (thin < 5.0), (lock, thin)
