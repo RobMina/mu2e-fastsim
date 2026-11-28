@@ -138,3 +138,16 @@ def test_stickman_target(tmp_path):
 def D_slice(t):
     from beamfastsim import ptgt_device as D
     return D.slice_edges(t)
+
+
+def test_stickman_length_6d_sets_the_stack_length(tmp_path):
+    f = tmp_path / "s.txt"
+    f.write_text(STICKMAN.replace("int targetPS_numberOfPlates = 5;", "int targetPS_numberOfPlates = 35;"))
+    cfg = K.read_simpleconfig(str(f))
+    for length, a0, a2 in ((240.0, 1.0, 1.0), (200.0, 1.4, 0.7), (180.0, 0.7, 1.45)):
+        r_ctrl, t_ctrl = K.stickman_length_6d(cfg, (3.0, 3.0, 3.0), length, a0, a2)
+        r, th, lug = K.stickman_6d(r_ctrl, t_ctrl, n=35)
+        t = K.stickman_target(cfg, mat=1, r_out=r, thickness=th, lug=lug)
+        assert t.z_hi - t.z_lo == pytest.approx(length) and th.mean() == pytest.approx(t_ctrl[0] / a0)
+    with pytest.raises(ValueError):
+        K.stickman_length_6d(cfg, (3.0, 3.0, 3.0), 60.0, 1.0, 1.0)             # no room for the plates

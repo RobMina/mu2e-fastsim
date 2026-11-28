@@ -115,3 +115,47 @@ def test_run_batch_splits_one_tsdevice_pass_into_per_design_numbers(tmp_path, mo
     # the second evaluation of a design reuses its cached chain output
     Q.run_batch(q, [dict(reqs[0], id="r3")], base, run_chain, run_ts, {})
     assert json.loads((q / "done" / "r3" / "metrics.json").read_text())["cached"] == 1.0
+
+
+def test_run_batch_serves_one_family_and_scores_stickman_plates(tmp_path, monkeypatch):
+    q = tmp_path / "q"
+    for sub in ("req", "run", "done"):
+        (q / sub).mkdir(parents=True)
+    monkeypatch.setattr(Q, "hashes", lambda base: ("b" * 64, "s" * 64, "m" * 64))
+    geom = tmp_path / "stickman.txt"
+    geom.write_text("int targetPS_numberOfPlates = 5;\ndouble targetPS_supportRingLength = 8.1;\n"
+                    "double targetPS_spacerHalfLength = 1.5;\n")
+    seen = []
+
+    def run_chain(argv):
+        seen.append(argv)
+        assert "--stickman-6d" in argv and argv[argv.index("--material") + 1] == "Inconel718"
+        out = argv[argv.index("--out") + 1]
+        mev, mass = np.arange(1.0, 8.0), np.full(7, 2.0)
+        heat = dict(peak_Gy_per_pot=1e-9, peak_Gy_err=1e-11, total_MeV_per_pot=float(mev.sum()),
+                    slice_MeV_per_g_per_pot=(mev / mass).tolist(), mass_g=mass.tolist())
+        np.savez(out, pdg=np.full(30, 13), parent_shard_event_counts=np.array([1000]),
+                 build_meta=np.array([json.dumps(dict(heat=heat))]))
+
+    def run_ts(argv):
+        i = argv.index("--reference")
+        refs = argv[i + 1:argv.index("--gdml")]
+        batch = np.concatenate([np.full(len(np.load(r)["pdg"]), k) for k, r in enumerate(refs)])
+        np.savez(argv[argv.index("--out") + 1], batch=batch, ds_fate=np.ones(len(batch), int),
+                 pdg_ds=np.full(len(batch), 13), ts_fate=np.ones(len(batch), int), ts_pdg=np.full(len(batch), -13))
+
+    base = argparse.Namespace(platform="gpu", pool=None, bank="bank.npz", slab_bank="slab.npz", ps_map="PSMap.header",
+                              cache=str(tmp_path / "cache"), gdml="ts.gdml", field_config="cfg", offline_root="off",
+                              maps="maps", ds_geom="ds.txt", ds_offline_root=None, ds_map="DSMap.header",
+                              family="stickman", stickman_geom=str(geom))
+    good = dict(_req(q), id="s0", family="stickman", stickman=[3.0, 3.0, 3.0, 70.0, 1.0, 1.0], pot=1000)
+    rod = dict(_req(q), id="s1", rod=[160.0, 3.0, 3.0, 3.0], pot=1000)
+    for r in (good, rod):
+        (q / "run" / f"{r['id']}.json").write_text(json.dumps(r))
+    Q.run_batch(q, [good, rod], base, run_chain, run_ts, {})
+    m = json.loads((q / "done" / "s0" / "metrics.json").read_text())
+    assert m["stops"] == 30.0 and m["length_mm"] == pytest.approx(70.0) and m["ts5_mu_pm_per_pot"] == pytest.approx(0.03)
+    assert "peak_plate_dose_Gy_per_pot" in m and len(seen) == 1
+    p = json.loads((q / "done" / "s0" / "point.json").read_text())
+    assert p["stickman"] == good["stickman"] and "rod" not in p
+    assert "family rod" in (q / "done" / "s1" / "error.txt").read_text()

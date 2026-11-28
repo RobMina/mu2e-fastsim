@@ -838,6 +838,8 @@ def main(argv=None):
     ap.add_argument("--rod", nargs=4, type=float, metavar=("TLENGTH", "R_UP", "R_MID", "R_DN"))
     ap.add_argument("--rods-tsv", help="point table: index, Tlength, R_up, R_mid, R_dn per line (with --points)")
     ap.add_argument("--points", nargs="+", type=int, help="rows of --rods-tsv to run in this process (one compile)")
+    ap.add_argument("--stickman-6d", nargs=6, type=float, metavar=("R0", "R1", "R2", "T0", "T1", "T2"),
+                    help="with --stickman: one design's 6D plate profile (mm), run as --point")
     ap.add_argument("--stickman-tsv", help="with --stickman: index, r0, r1, r2, t0, t1, t2 per line (the 6D plate "
                     "profile, mm; all zeros: the file's plates), run with --points")
     ap.add_argument("--material", default="G4_W")
@@ -871,7 +873,11 @@ def main(argv=None):
     bank = D.Bank.load(a.bank)
     st = C.Stepping(cuts=D.Cuts(ke_min_hadron=a.ke_min_hadron))
     slab = C.load_slab(a.slab, a.slab_bank, a.slab_material)
-    if a.stickman_tsv:
+    if a.stickman_6d:
+        if not a.stickman or a.stickman_tsv:
+            raise SystemExit("--stickman-6d needs --stickman and no --stickman-tsv")
+        jobs = [(a.point, a.stickman_6d)]
+    elif a.stickman_tsv:
         if not a.stickman:
             raise SystemExit("--stickman-tsv needs --stickman")
         table = {int(r[0]): r[1:7] for r in np.loadtxt(a.stickman_tsv, ndmin=2)}

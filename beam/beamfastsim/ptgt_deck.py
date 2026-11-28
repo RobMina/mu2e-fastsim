@@ -248,3 +248,20 @@ def stickman_target(cfg, mat=0, r_out=None, thickness=None, lug=None, **placemen
     return D.Target(np.array([-half, half]), np.asarray(r_in, float), np.asarray(r_o, float), np.full(nsol, mat),
                     z_ranges=np.asarray(zr, float), boxes=np.asarray(boxes, float), box_phi=np.asarray(phi, float),
                     cylinders=np.asarray(cyl, float), heat_edges=heat, **placement)
+
+
+def stickman_length_6d(cfg, r_ctrl, length, a0, a2, lug_offset=0.75):
+    """(r_ctrl, t_ctrl) of stickman_6d whose stack has total length `length` (mm, support rings and spacers
+    included): the thickness profile is m (a0, a1, a2) with end ratios a0, a2 and a1 fixed so the mean plate is m,
+    and m set by the length (lug = thickness + lug_offset, end plates clamped). A length bound is then a knob bound.
+    Raises if the profile would need a plate thinner than 0.5 mm."""
+    n = int(cfg["targetPS_numberOfPlates"])
+    u = np.linspace(0.0, 1.0, n)
+    w0, w1, w2 = ((1 - 2 * u) * (1 - u)).sum(), (4 * u * (1 - u)).sum(), (u * (2 * u - 1)).sum()
+    a1 = (n - w0 * a0 - w2 * a2) / w1
+    ends = 2.0 * (float(cfg["targetPS_supportRingLength"]) + 2.0 * float(cfg["targetPS_spacerHalfLength"]))
+    m = (float(length) - ends - lug_offset * (n - 2)) / n
+    t_ctrl = (m * a0, m * a1, m * a2)
+    if m <= 0 or stickman_profile(t_ctrl, n).min() < 0.5:
+        raise ValueError(f"length {length} mm with end ratios ({a0}, {a2}) needs plates thinner than 0.5 mm")
+    return tuple(float(v) for v in r_ctrl), tuple(float(v) for v in t_ctrl)

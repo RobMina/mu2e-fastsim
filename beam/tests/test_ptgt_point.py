@@ -94,3 +94,56 @@ def test_metrics_carry_the_target_heat(tmp_path):
     m = PP.metrics(tmp_path / "r.npz", tmp_path / "t.npz", cached=True, chain_s=0.0, ts_s=1.0)
     assert m["peak_heat_Gy_per_pot"] == pytest.approx(2.5e-9) and m["peak_heat_Gy_per_pot_err"] == pytest.approx(1e-11)
     assert m["target_edep_MeV_per_pot"] == pytest.approx(850.0) and all(isinstance(v, float) for v in m.values())
+
+
+GEOM = """int targetPS_numberOfPlates = 5;
+double targetPS_supportRingLength = 8.1;
+double targetPS_spacerHalfLength = 1.5;
+"""
+STK = (3.0, 2.5, 3.5, 70.0, 1.2, 0.8)      # r0 r1 r2 length a0 a2 (5 plates)
+
+
+def _stickman_args(tmp_path, design=STK):
+    g = tmp_path / "stickman.txt"
+    g.write_text(GEOM)
+    a = _args(tmp_path)
+    a.rod, a.stickman, a.stickman_geom = None, list(design), str(g)
+    return a
+
+
+def test_stickman_key_argv_and_exact_length(tmp_path):
+    a = _stickman_args(tmp_path)
+    k = _key(rod=None, stickman=STK, geom_sha="g" * 64)
+    assert k != _key() and k == _key(rod=None, stickman=STK, geom_sha="g" * 64)
+    assert k != _key(rod=None, stickman=STK[:3] + (71.0,) + STK[4:], geom_sha="g" * 64)
+    assert k != _key(rod=None, stickman=STK, geom_sha="h" * 64)
+    argv = PP.chain_argv(a, tmp_path / "r.npz")
+    assert "--rod" not in argv and argv[argv.index("--stickman") + 1] == a.stickman_geom
+    assert argv[argv.index("--material") + 1] == PP.STICKMAN_MATERIAL
+    six = [float(v) for v in argv[argv.index("--stickman-6d") + 1:argv.index("--stickman-6d") + 7]]
+    r_ctrl, t_ctrl, r, th, lug, length = PP.stickman_plates(a)
+    assert six == pytest.approx(list(r_ctrl) + list(t_ctrl)) and r_ctrl == pytest.approx(STK[:3])
+    assert length == pytest.approx(70.0) and t_ctrl[0] / t_ctrl[2] == pytest.approx(1.2 / 0.8)
+    rec = PP.design_record(a)
+    assert rec["stickman"] == list(STK) and rec["length_mm"] == pytest.approx(70.0)
+
+
+def test_metrics_stickman_plate_dose_and_ts5_muons(tmp_path):
+    a = _stickman_args(tmp_path)
+    plates = PP.stickman_plates(a)
+    r, th = plates[2], plates[3]
+    mev = np.array([1.0, 10.0, 20.0, 40.0, 30.0, 25.0, 2.0])               # end, 5 plates, end (MeV/POT)
+    mass = np.full(7, 2.0)
+    heat = dict(peak_Gy_per_pot=1e-9, peak_Gy_err=1e-11, total_MeV_per_pot=float(mev.sum()),
+                slice_MeV_per_g_per_pot=(mev / mass).tolist(), mass_g=mass.tolist())
+    np.savez(tmp_path / "r.npz", pdg=np.array([13, -211, 13]), parent_shard_event_counts=np.array([1000]),
+             build_meta=np.array([json.dumps(dict(heat=heat))]))
+    np.savez(tmp_path / "t.npz", ds_fate=np.array([1, 0, 0]), pdg_ds=np.array([13, -211, 13]),
+             ts_fate=np.array([1, 1, 4]), ts_pdg=np.array([13, -13, 13]))
+    m = PP.metrics(tmp_path / "r.npz", tmp_path / "t.npz", cached=False, chain_s=1.0, ts_s=1.0, plates=plates)
+    from beamfastsim import ptgt_device
+    dose = mev[1:6] / (np.pi * r ** 2 * th * PP.STICKMAN_RHO * 1e-3) * ptgt_device.MEV_PER_G_TO_GY
+    assert m["peak_plate"] == float(np.argmax(dose)) and m["peak_plate_dose_Gy_per_pot"] == pytest.approx(dose.max())
+    assert m["peak_plate_dose_board_Gy_per_pot"] == pytest.approx(PP.DOSE_CAL[0] * dose.max() ** PP.DOSE_CAL[1])
+    assert m["ts5_mu_pm_per_pot"] == pytest.approx(2e-3) and m["length_mm"] == pytest.approx(70.0)
+    assert all(isinstance(v, float) for v in m.values())
