@@ -99,7 +99,7 @@ def test_clip_prisms_against_point_sampling(dtype):
     assert np.all(np.abs(clipped - frac) < tol)
     mid = 0.5 * (a2 + b2)[keep]
     assert _inside(mid[:, 0], mid[:, 1], t, w, o[keep]).all()
-    z, zk = V.clip_prisms(a, b, half, np.zeros(n, int))       # orient 0 (rectangles): unchanged
+    z, _, zk = V.clip_prisms(a, b, half, np.zeros(n, int))       # orient 0 (rectangles): unchanged
     assert zk.all() and np.array_equal(z, a)
 
 
@@ -205,3 +205,15 @@ def test_default_rect_is_unchanged(counters):
     assert ct["scint_m3"] == float(np.prod(2 * dg.halflen, axis=1).sum()) * 1e-9
     assert ct["channels"] == int(2 * (2 * (dg.sector == 0).sum() + (dg.sector == 1).sum()))
     assert math.isclose(F.evaluate(M.Design(), _muons(1000), _ctx(counters))["cost"], 1.0)
+
+
+def test_kit_profile_param():
+    from crvfastsim.design import kit_task as KT
+    from crvfastsim.design import kit_uva as KU
+    assert KT.PROFILES == M.PROFILES and "profile" in KT.PARAMS and KT.DEFAULTS["profile"] == ""
+    assert KT.design_dict(["profile=triangle", "width=42.38"]) == {"profile": "triangle", "width": 42.38}
+    p = {"task": "crv_design", "n_layers": 5.0}
+    assert KU.validate(p)["profile"] == "" and KU.validate({**p, "profile": "rect"})["profile"] == "rect"
+    for bad in ("triangle", "hexagon"):                       # the kit does not stage native tables
+        with pytest.raises(ValueError):
+            KU.validate({**p, "profile": bad})
