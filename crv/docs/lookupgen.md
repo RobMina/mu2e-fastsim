@@ -171,7 +171,10 @@ The tables are normalised as the released ones: probability per photon generated
 of a triangular counter: an isosceles prism with its base (`width`) along y and its height (`thickness`) along x, one
 fiber at the centroid in a hole with the stock clearance, the stock TiO2 coating (0.25 mm, same surface model) on all
 three faces, sharp corners. The core (scint-fibre-fastsim) traces a polygon cross-section face by face; the fiber,
-fiber ends, SiPMs and optics are those of the rectangular counter.
+fiber ends, SiPMs and optics are those of the rectangular counter. `--fiber-from-base H` puts the fiber H mm above the
+base on the symmetry axis instead (the EGP muon-tomography design, FERMILAB-TM-2835, has its hole 8.5 mm above the
+base of a 20 mm-high prism); the table frame stays at the centroid, the fine x bins follow the fiber, and the tag gets
+`_h<H>`.
 
 The table frame differs from the stock one, so Offline's MakeCrvPhotons (rectangular, two fibers) cannot read these
 tables as they are:
