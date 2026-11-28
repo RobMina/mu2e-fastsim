@@ -12,7 +12,8 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
   absorber_material  G4_Al, MildSteel, G4_Pb, G4_POLYETHYLENE or empty (stock); one mode spec per material
   profile       empty or "rect" (rectangular counters); "triangle" (interleaved prisms, module.py) needs the
                 counters' own lookup tables, which the kit does not stage: `kit_task run --design profile=triangle
-                --table-mode native --native-lookup-dir DIR` on a node that has them (validate refuses it)
+                --table-mode native --native-lookup-dir DIR` on a node that has them (validate refuses it); the
+                run CLI also takes interlock=1 (interlocked prism modules, module.Design.interlock)
   sample        the muon sample name (SAMPLES)
   dtype         float64 or float32
   pe_scale      optics calibration (0.847: stock Offline, Run 2 conditions; docs/design.md)
@@ -91,9 +92,12 @@ def design_dict(pairs):
     out = {}
     for w in pairs:
         k, _, v = w.partition("=")
-        if k not in KNOBS + DESIGN_STRINGS:
+        if k not in KNOBS + DESIGN_STRINGS + ("interlock",):
             raise ValueError(f"crv_design: unknown design key {k!r}")
         if v == "":
+            continue
+        if k == "interlock":                   # run CLI only (the kit refuses triangles)
+            out[k] = bool(int(float(v)))
             continue
         out[k] = v if k in DESIGN_STRINGS else (int(float(v)) if k in INT_KNOBS else float(v))
     return out

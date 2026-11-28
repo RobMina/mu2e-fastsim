@@ -235,3 +235,44 @@ def test_compare_points(counters, tmp_path):
     rows = json.loads(out.read_text())
     assert [r["label"] for r in rows] == ["rect", "tri"] and rows[0]["d_ineff_sigma"] == 0
     assert rows[1]["profile"] == "triangle" and rows[0]["ly_min_ratio_min"] == pytest.approx(1.0)
+
+
+def test_interlocked_modules_close_the_edge_wedges(counters):
+    """Interlocked prism modules: the pattern continues across module boundaries (pitch n w / 2 + gap L / t), so a
+    vertical line crossing a module boundary sees the full thickness in every layer except within the slanted gap;
+    without interlock the boundary has a wedge where the layer is thin."""
+    t, w = 30.0, 42.38
+    lock = M.Design(n_layers=4, thickness=t, width=w, profile="triangle", interlock=True)
+    dg = M.build(lock, counters)
+    gm = 3.66
+    assert dg.module_pitch[0] == pytest.approx(32 * w / 2 + gm * math.hypot(w / 2, t) / t)
+    o0 = dg.orient[(dg.sector == 0) & (dg.layer == 0) & (dg.segment == 0)]
+    assert np.array_equal(o0, np.tile([1, -1], len(o0) // 2))
+    a = (dg.sector == 0) & (dg.abs_sector.size > 0)
+    ab = dg.abs_sector == 0
+    span = 2 * dg.abs_halflen[ab, 1]
+    assert np.allclose(span, 32 * w / 2)                          # absorber shares do not overlap
+    assert a.any()
+
+    def layer_paths(design, z):
+        g = M.build(design, counters)
+        n = len(z)
+        o = np.stack([np.full(n, -1000.0), np.full(n, 6000.0), z], 1)
+        idx, pos = V.sector_crossings(g, o, np.tile([0.0, -1.0, 0.0], (n, 1)))
+        m = g.sector[idx[:, 1]] == 0
+        tot = np.zeros((n, 4))
+        np.add.at(tot, (idx[m, 0], g.layer[idx[m, 1]]), np.linalg.norm(pos[m, 3:] - pos[m, :3], axis=1))
+        return g, tot
+    open_ = M.Design(n_layers=4, thickness=t, width=w, profile="triangle")
+    for des, want_thin in ((open_, True), (lock, False)):
+        g, _ = layer_paths(des, np.array([0.0]))
+        edge = g.module_pitch[0] - 21.19 - (0.0 if des.interlock else 0.0)    # layer 0 module boundary
+        z = edge + np.linspace(-25.0, 25.0, 501)
+        _, tot = layer_paths(des, z)
+        thin = (tot[:, 0] < 0.2 * t).sum() * 0.1                  # mm of boundary with < 20 % of the thickness
+        if want_thin:
+            assert thin > 8.0
+        else:
+            assert thin < 5.0
+    with pytest.raises(ValueError, match="interlock"):
+        M.Design(interlock=True)

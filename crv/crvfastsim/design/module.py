@@ -20,6 +20,10 @@ first-counter position and the stock extent along g and l.
   module width and channels as the stock module). Each bar keeps its bounding box (``halflen``) and has an
   ``orient`` (+1 apex towards +n, -1 towards -n; None for rectangular designs): crossings are clipped to the prism
   (veto.py) and the optics needs the counter's own lookup tables (optics.py, table_mode "native").
+  ``interlock=True``: neighbouring modules continue the prism pattern across their boundary, meeting along a slanted
+  face with the module gap measured across that face (pitch = counters x width / 2 + gap x L / thickness, L the
+  slanted face length), so only the sector ends keep a half-empty wedge; otherwise each module starts and ends with
+  one (a reduced-coverage zone at every module boundary). Untilted modules only.
 Every bar of a sector shares the sector axes, so in sector-local coordinates (rows of ``axes``: thickness, width,
 length) every bar and absorber is an axis-aligned box: crossings use the core slab method there.
 """
@@ -55,6 +59,7 @@ class Design:
     spare_layers: int | None = None        # or k = N - spare_layers in every sector (exclusive with coincidence_layers)
     pe_threshold: float | None = None      # PE per layer-end for a hit; None = the stock threshold of each sector
     profile: str = "rect"                  # counter cross-section: "rect" or "triangle" (module docstring)
+    interlock: bool = False                # triangle: neighbouring modules interlock (module docstring)
 
     def __post_init__(self):
         if self.n_layers is not None and not 1 <= self.n_layers <= 12:
@@ -85,6 +90,8 @@ class Design:
             raise ValueError(f"absorber_material must be one of {ABSORBER_MATERIALS}")
         if self.profile not in PROFILES:
             raise ValueError(f"profile must be one of {PROFILES}")
+        if self.interlock and (self.profile != "triangle" or self.tilt_deg != 0.0):
+            raise ValueError("interlock needs profile 'triangle' and no tilt")
 
     @classmethod
     def from_dict(cls, d):
@@ -149,9 +156,22 @@ def counter_offsets(ncnt, w, g_small, g_large, profile="rect"):
     return cg, ncnt * w + (ncnt // 2 - 1) * g_large + (ncnt // 2) * g_small
 
 
+def interlock_shift(w, t, g_mod):
+    """Extra pitch of interlocked prism modules: the module gap measured across the slanted face."""
+    return g_mod * math.hypot(w / 2.0, t) / t
+
+
+def layout_profile(design, t_stock):
+    """The module-geometry key of a design for layout.py: "rect", "triangle", or ("triangle", t, True) when the
+    prism modules interlock."""
+    if design.profile == "triangle" and design.interlock:
+        return ("triangle", float(design.thickness or t_stock), True)
+    return design.profile
+
+
 def default_counters(ncnt_stock, profile="rect"):
     """Counters per module of a design that does not set it: stock, or twice stock for prisms (same module width)."""
-    return 2 * ncnt_stock if profile == "triangle" else ncnt_stock
+    return ncnt_stock if profile == "rect" else 2 * ncnt_stock
 
 
 def _rot(n, g, theta):
@@ -212,6 +232,7 @@ def build(design=Design(), counters=RUN2_COUNTERS, sector_yields=None):
         # counters of one module (module-local, before tilt): positions along g, layer offsets along n / off
         ic = np.arange(ncnt)
         cg, span_mod = counter_offsets(ncnt, w, g_small, g_large, design.profile)
+        lock = tri and design.interlock
         orient = np.where(ic % 2 == 0, 1, -1) if tri else np.zeros(ncnt, np.int64)
         lay = np.zeros((nl, 3))
         for j in range(1, nl):
@@ -231,11 +252,12 @@ def build(design=Design(), counters=RUN2_COUNTERS, sector_yields=None):
         # absorber slabs: between layers j and j+1, the extent of the layer's counters
         abs_rel = []
         if not counters_only:
-            span = cg[-1] + w
+            span = cg[-1] + w if not lock else ncnt * w / 2.0       # interlocked: each module's share, no overlap
+            off_g = 0.5 * (span - w) + (w / 4.0 if lock else 0.0)
             for j in range(nl - 1):
                 if gaps[j] <= 0:
                     continue
-                cj = first + lay[j] + (t / 2 + gaps[j] / 2) * ldir + 0.5 * (span - w) * gdir - mod_center
+                cj = first + lay[j] + (t / 2 + gaps[j] / 2) * ldir + off_g * gdir - mod_center
                 cc = cj @ M.T
                 abs_rel.append((cc[0] * n_t + cc[1] * g_t + cc[2] * ell, np.array([gaps[j] / 2, span / 2, length / 2])))
         # pitch: the projected module width plus the module gap (stock at no tilt, louvers that tile the stock plane
@@ -243,13 +265,15 @@ def build(design=Design(), counters=RUN2_COUNTERS, sector_yields=None):
         pitch = span_mod * math.cos(theta) + g_mod
         loc0 = rel_rot @ A.T
         lo0, hi0 = loc0 - half, loc0 + half
-        for _ in range(2000):
+        for _ in range(0 if lock else 2000):
             sh = (pitch * gdir) @ A.T
             if not _overlap(lo0, hi0, lo0 + sh, hi0 + sh, tol=1e-6):
                 break
             pitch *= 1.005
         else:
-            raise ValueError(f"{name}: no non-overlapping module pitch found")
+            if not lock:
+                raise ValueError(f"{name}: no non-overlapping module pitch found")
+            pitch = ncnt * w / 2.0 + interlock_shift(w, t, g_mod)   # the prism pattern continues across modules
         pitch_out.append(pitch)
         nmod = max(1, math.ceil(extent / pitch - 1e-9))
         nl_out.append(nl)

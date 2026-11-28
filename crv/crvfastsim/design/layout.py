@@ -106,6 +106,8 @@ def layer_offset(c, design):
 
 def module_pitch(c, ncnt, w, profile="rect"):
     gs, gl, gm = float(c["crs.gapSmall"]), float(c["crs.gapLarge"]), float(c["crs.gapBetweenModules"])
+    if isinstance(profile, tuple):                     # interlocked prisms (module.layout_profile)
+        return ncnt * w / 2.0 + M.interlock_shift(w, profile[1], gm)
     if profile == "triangle":
         return M.counter_offsets(ncnt, w, gs, gl, profile)[1] + gm
     return ncnt * w + (ncnt // 2 - 1) * gl + (ncnt // 2) * gs + gm
@@ -117,10 +119,19 @@ def stock_extent(c, name):
                                                          float(c["crs.scintillatorBarWidth"]))
 
 
+def module_tail(c, w, profile="rect"):
+    """Cover beyond n x module_pitch of a sector's modules: interlocked prisms end with the last module's outer half
+    prism and the module gap (w / 2 - shift + gap); 0 otherwise (the pitch holds each module's whole footprint)."""
+    if not isinstance(profile, tuple):
+        return 0.0
+    gm = float(c["crs.gapBetweenModules"])
+    return w / 2.0 - M.interlock_shift(w, profile[1], gm) + gm
+
+
 def filler_counters(c, strip, w, profile="rect"):
     """Largest even counter count of a one-module filler that fits a strip (0 if none)."""
     kf = 0
-    for kk in range(2, 128 if profile == "triangle" else 64, 2):
+    for kk in range(2, 64 if profile == "rect" else 128, 2):
         if module_pitch(c, kk, w, profile) <= strip + 1e-6:
             kf = kk
     return kf
@@ -132,14 +143,15 @@ def tiling(c, name, w, joint, delta=6, profile="rect"):
     counts around twice stock, within +- 2 delta."""
     ext = stock_extent(c, name)
     n_s = M.default_counters(int(c[f"crs.nCountersPerModule{name}"]), profile)
-    if profile == "triangle":
+    if profile != "rect":
         delta = 2 * delta
+    tail = module_tail(c, w, profile)
     best = None
     for k in range(max(2, n_s - delta), n_s + delta + 1, 2):
-        n = int(math.floor(ext / module_pitch(c, k, w, profile) + 1e-6))
+        n = int(math.floor((ext - tail) / module_pitch(c, k, w, profile) + 1e-6))
         if n < 1:
             continue
-        cov = n * module_pitch(c, k, w, profile)
+        cov = n * module_pitch(c, k, w, profile) + tail
         if joint:
             kf = filler_counters(c, ext - cov, w, profile)
             cov += module_pitch(c, kf, w, profile) if kf else 0.0
@@ -175,7 +187,7 @@ def sector_chains(c, tol=5.0):
 def end_strip(c, name, w, cfg=LayoutConfig(), profile="rect"):
     """The uncovered end strip of a sector [mm]: stock extent minus the design modules and the filler."""
     k, n, _ = tiling(c, name, w, cfg.fillers, cfg.max_counter_delta, profile)
-    cov = n * module_pitch(c, k, w, profile)
+    cov = n * module_pitch(c, k, w, profile) + module_tail(c, w, profile)
     if cfg.fillers:
         kf = filler_counters(c, stock_extent(c, name) - cov, w, profile)
         cov += module_pitch(c, kf, w, profile) if kf >= 2 else 0.0
@@ -306,7 +318,7 @@ def counters_text(design, placement=None, base=M.RUN2_COUNTERS, cfg=LayoutConfig
     for sec, v in placement.moves.items():
         t.set(f"crs.firstCounter{sec}", np.asarray(t.get(f"crs.firstCounter{sec}"), float) + np.asarray(v, float),
               "vec")
-    prof = design.profile
+    prof = M.layout_profile(design, float(c["crs.scintillatorBarThickness"]))
     closed = close_up_offsets(c, w, cfg, prof) if cfg.close_up else {}
     for sec, dz in closed.items():
         g = np.asarray(c[f"crs.gapDirection{sec}"], float)
@@ -350,7 +362,8 @@ def counters_text(design, placement=None, base=M.RUN2_COUNTERS, cfg=LayoutConfig
     if cfg.fillers:
         for nm in names:
             k, n, _ = tiling(c, nm, w, True, cfg.max_counter_delta, prof)
-            kf = filler_counters(c, stock_extent(c, nm) - n * module_pitch(c, k, w, prof), w, prof)
+            kf = filler_counters(c, stock_extent(c, nm) - n * module_pitch(c, k, w, prof) - module_tail(c, w, prof), w,
+                                 prof)
             if kf >= 2:
                 fillers[nm + FILLER] = (kf, nm, n * module_pitch(c, k, w, prof))
         text += "\nbool crs.layoutJointTiling = true;\n"
@@ -437,7 +450,8 @@ def build(design, text, sector_yields=None, cfg=LayoutConfig()):
     w = design.width or float(c["crs.scintillatorBarWidth"])
     joint = bool(c.get("crs.layoutJointTiling", False))
     tile = {nm: ((int(c[f"crs.nCountersPerModule{nm}"]), 1, 1.0) if nm not in stock else
-                 tiling(c, nm, w, joint, cfg.max_counter_delta, design.profile)) for nm in names}
+                 tiling(c, nm, w, joint, cfg.max_counter_delta,
+                        M.layout_profile(design, float(c["crs.scintillatorBarThickness"])))) for nm in names}
     builds = {k: M.build(dataclasses.replace(design, counters_per_module=k, segment_gap=segment_gap(c, cfg)), text,
                          sector_yields) for k in sorted({v[0] for v in tile.values()})}
     first = builds[next(iter(builds))]
