@@ -1,4 +1,4 @@
-"""python -m crvfastsim.design {muons, geometry, evaluate, closure, stockcmp}: CRV module design points
+"""python -m crvfastsim.design {muons, geometry, evaluate, closure, stockcmp, compare}: CRV module design points
 (docs/design.md)."""
 from __future__ import annotations
 
@@ -104,6 +104,39 @@ def cmd_stockcmp(a):
     _write(a.out, out)
 
 
+COMPARE_KEYS = ("inefficiency", "inefficiency_err", "deadtime_rate_ratio", "ly_margin", "cost", "n_bars",
+                "n_crossings")
+
+
+def compare_points(evals, labels=None):
+    """Rows of the headline metrics of eval.json results (the first is the reference): the inefficiency difference
+    to the reference in its combined standard errors, each sector's minimum light yield over the reference's, and the
+    table mode, profile, k and substitutions. Same muons in every point, so the errors are an upper bound."""
+    labels = labels or [str(i) for i in range(len(evals))]
+    ref = evals[0]
+    rows = []
+    for lab, r in zip(labels, evals):
+        d = r["inefficiency"] - ref["inefficiency"]
+        se = (r["inefficiency_err"] ** 2 + ref["inefficiency_err"] ** 2) ** 0.5
+        ly = {k: v / ref["ly_min"][k] for k, v in r["ly_min"].items() if ref["ly_min"].get(k)}
+        rows.append(dict(label=lab, **{k: r.get(k) for k in COMPARE_KEYS},
+                         d_ineff_sigma=(d / se if se > 0 else 0.0), ly_min_ratio_min=min(ly.values()) if ly else None,
+                         ly_min_ratio_max=max(ly.values()) if ly else None,
+                         table_mode=r.get("config", {}).get("fom", {}).get("optics", {}).get("table_mode", "scaled"),
+                         profile=r.get("profile", "rect"), coincidence=sorted(set(r.get("coincidence", {}).values())),
+                         variant=(r.get("placement") or {}).get("variant"),
+                         native_table_substitutions=r.get("native_table_substitutions", {})))
+    return rows
+
+
+def cmd_compare(a):
+    evals = []
+    for f in a.evals:
+        with open(f) as fh:
+            evals.append(json.load(fh))
+    _write(a.out, compare_points(evals, a.labels))
+
+
 def _write(path, obj):
     text = json.dumps(obj, indent=1, default=float)
     if path:
@@ -174,6 +207,11 @@ def main(argv=None):
     s.add_argument("--geometry-check", action="store_true", help="stock CrvSteps inside the design's bars")
     s.add_argument("--out")
     s.set_defaults(func=cmd_stockcmp)
+    q = sub.add_parser("compare", help="headline metrics of eval.json results against the first")
+    q.add_argument("evals", nargs="+")
+    q.add_argument("--labels", nargs="*")
+    q.add_argument("--out")
+    q.set_defaults(func=cmd_compare)
     a = p.parse_args(argv)
     a.func(a)
     return 0

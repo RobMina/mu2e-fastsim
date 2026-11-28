@@ -217,3 +217,21 @@ def test_kit_profile_param():
     for bad in ("triangle", "hexagon"):                       # the kit does not stage native tables
         with pytest.raises(ValueError):
             KU.validate({**p, "profile": bad})
+
+
+def test_compare_points(counters, tmp_path):
+    import json
+    from crvfastsim.design.__main__ import main
+    mu = _muons(1000)
+    a = F.evaluate(M.Design(), mu, _ctx(counters))
+    b = F.evaluate(TRI, mu, _native_ctx(counters), NATIVE)
+    files = []
+    for i, r in enumerate((a, b)):
+        f = tmp_path / f"e{i}.json"
+        f.write_text(json.dumps(r, default=float))
+        files.append(str(f))
+    out = tmp_path / "cmp.json"
+    assert main(["compare", *files, "--labels", "rect", "tri", "--out", str(out)]) == 0
+    rows = json.loads(out.read_text())
+    assert [r["label"] for r in rows] == ["rect", "tri"] and rows[0]["d_ineff_sigma"] == 0
+    assert rows[1]["profile"] == "triangle" and rows[0]["ly_min_ratio_min"] == pytest.approx(1.0)
