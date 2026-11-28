@@ -349,6 +349,15 @@ def test_triangle_counters_get_valid_edges(t, w, d):
     assert len(W.quirks(c)) == 2 and W.quirks(G.stock(3000)) == W.QUIRKS
 
 
+def test_triangle_fiber_above_the_centroid():
+    c = G.triangle(30.0, 42.38, 3000.0, 0, fiber_diameter=1.548, fiber_from_base=12.75)
+    assert c.fiber_x == pytest.approx(2.75) and G.section_tag(c) == "tri_t30p00_w42p38_f1p5_h12p75"
+    e = G.edges(c)
+    assert np.all(np.diff(e["x"]) > 0) and np.all(np.isin(np.round(2.75 + np.arange(-6, 7) * 0.5, 6),
+                                                          np.round(e["x"], 6)))
+    assert G.record(c)["fiber_x"] == pytest.approx(2.75) and "fiber_x" not in G.record(G.triangle(30.0, 42.38, 3000.0))
+
+
 def test_triangle_bins_outside_the_triangle_generate_nothing():
     pytest.importorskip("jax")
     from crvfastsim.lookupgen.core.run import generate

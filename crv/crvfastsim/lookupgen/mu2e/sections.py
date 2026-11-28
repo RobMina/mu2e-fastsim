@@ -11,8 +11,9 @@ edges exactly; any other gets ``general_xy_edges``, the stock pattern moved to t
 counter length (``z_edges``), and fixed beta, theta, phi and r edges; bin numbers are row-major in ORDER.
 
 Triangular counters (``triangle``): an isosceles prism, base ``width`` along y, height ``thickness`` along x, one fiber
-at the centroid (the origin). Its table frame differs: x runs from the base (-thickness/3) to the apex
-(+2 thickness/3) and is not folded, y >= 0 is folded (the triangle is mirror symmetric in y); ``triangle_xy_edges``.
+at the centroid (the origin) or ``fiber_from_base`` mm above the base. Its table frame differs: x runs from the base
+(-thickness/3) to the apex (+2 thickness/3) and is not folded, y >= 0 is folded (the triangle is mirror symmetric in
+y); ``triangle_xy_edges``.
 """
 import math
 
@@ -54,13 +55,17 @@ def design(thickness, width, length, reflector=0, fiber_diameter=2.0, hole_clear
                    fiber_separation=width * STOCK_SEPARATION / STOCK_WIDTH, fiber_diameter=fiber_diameter, **kw)
 
 
-def triangle(thickness, width, length, reflector=0, fiber_diameter=2.0, hole_clearance=(1.3, 0.3)):
-    """A triangular counter (module docstring): base ``width``, height ``thickness``, one fiber at the centroid in a
-    hole with the stock clearance (semi-axes r + 1.3 along x, r + 0.3 along y), the stock coating on every face."""
+def triangle(thickness, width, length, reflector=0, fiber_diameter=2.0, hole_clearance=(1.3, 0.3),
+             fiber_from_base=None):
+    """A triangular counter (module docstring): base ``width``, height ``thickness``, one fiber in a hole with the
+    stock clearance (semi-axes r + 1.3 along x, r + 0.3 along y) at the centroid, or ``fiber_from_base`` mm above the
+    base on the symmetry axis, the stock coating on every face."""
     r = fiber_diameter / 2.0
     kw = dict(STOCK, hole_rx=r + hole_clearance[0], hole_ry=r + hole_clearance[1])
+    fx = 0.0 if fiber_from_base is None else float(fiber_from_base) - thickness / 3.0
     return Counter(length=float(length), reflector=int(reflector), thickness=thickness, width=width,
-                   fiber_separation=0.0, fiber_diameter=fiber_diameter, profile="triangle", n_fibers=1, **kw)
+                   fiber_separation=0.0, fiber_diameter=fiber_diameter, profile="triangle", n_fibers=1,
+                   fiber_x=round(fx, 6), **kw)
 
 
 def is_stock(c):
@@ -74,6 +79,8 @@ def record(c):
     """The counter as a dict for the records (run pieces, provenance, manifests): ``profile`` and ``n_fibers`` only
     when they differ from the rectangle's defaults, so the records of rectangular counters are unchanged."""
     d = dict(c.__dict__)
+    if d.get("fiber_x") == 0.0:
+        del d["fiber_x"]
     if d.get("profile") == "rect" and d.get("n_fibers") == 2:
         del d["profile"], d["n_fibers"]
     return d
@@ -89,7 +96,8 @@ def section_tag(c):
     def f(v, d):
         return f"{v:.{d}f}".replace(".", "p")
     if c.profile == "triangle":                      # e.g. tri_t30p00_w42p38_f1p5 (one fiber, no separation)
-        return f"tri_t{f(c.thickness, 2)}_w{f(c.width, 2)}_f{f(c.fiber_diameter, 1)}"
+        tag = f"tri_t{f(c.thickness, 2)}_w{f(c.width, 2)}_f{f(c.fiber_diameter, 1)}"
+        return tag if c.fiber_x == 0.0 else tag + f"_h{f(c.fiber_x + c.thickness / 3.0, 2)}"   # fiber above base
     return f"t{f(c.thickness, 2)}_w{f(c.width, 2)}_f{f(c.fiber_diameter, 1)}_s{f(c.fiber_separation, 2)}"
 
 
@@ -144,9 +152,10 @@ def general_xy_edges(c):
 
 def triangle_xy_edges(c):
     """x and y edges of a triangular counter (module docstring), the stock pattern on the outer triangle: 0.5 mm steps
-    within 3 mm of the fiber (x in [-3, 3], y in [0, 3]), then equal steps of at most 3 mm up to 0.89 mm from each
-    outer end (base x = -T/3, apex x = 2T/3, base corner y = W/2), then 0.39 mm from it and the end itself."""
+    within 3 mm of the fiber (x in fiber_x +- 3, y in [0, 3]), then equal steps of at most 3 mm up to 0.89 mm from
+    each outer end (base x = -T/3, apex x = 2T/3, base corner y = W/2), then 0.39 mm from it and the end itself."""
     x0, x1, y1 = -c.thickness / 3.0, 2.0 * c.thickness / 3.0, c.width / 2.0
+    xf = c.fiber_x
 
     def towards(a, b):           # from a (fiber region edge) to the outer end b
         s = 1.0 if b > a else -1.0
@@ -155,7 +164,7 @@ def triangle_xy_edges(c):
             raise ValueError("counter too small for the triangle binning rule")
         n = max(1, math.ceil(abs(hi - a) / 3.0 - 1e-9))
         return [a + (hi - a) * i / n for i in range(1, n + 1)] + [b - s * 0.39, b]
-    x = sorted(towards(-3.0, x0)) + [0.5 * i for i in range(-6, 7)] + towards(3.0, x1)
+    x = sorted(towards(xf - 3.0, x0)) + [xf + 0.5 * i for i in range(-6, 7)] + towards(xf + 3.0, x1)
     y = [0.5 * i for i in range(7)] + towards(3.0, y1)
     return np.array(x, np.float64), np.array(y, np.float64)
 

@@ -30,8 +30,12 @@ def counter_from(a):
             raise SystemExit("--section stock is rectangular; give THICKNESSxWIDTH for a triangle")
         return G.stock(a.length, a.reflector)
     t, w = (float(x) for x in a.section.split("x"))
-    make = G.triangle if a.profile == "triangle" else G.design
-    return make(t, w, a.length, a.reflector, fiber_diameter=a.fiber_diameter)
+    if a.profile == "triangle":
+        return G.triangle(t, w, a.length, a.reflector, fiber_diameter=a.fiber_diameter,
+                          fiber_from_base=a.fiber_from_base)
+    if a.fiber_from_base is not None:
+        raise SystemExit("--fiber-from-base is for --profile triangle")
+    return G.design(t, w, a.length, a.reflector, fiber_diameter=a.fiber_diameter)
 
 
 def same_counter(rec, c):
@@ -39,6 +43,7 @@ def same_counter(rec, c):
     d = json.loads(rec)
     d.setdefault("profile", "rect")
     d.setdefault("n_fibers", 2)
+    d.setdefault("fiber_x", 0.0)
     return d == json.loads(json.dumps(c.__dict__))
 
 
@@ -61,6 +66,8 @@ def main(argv=None):
         p.add_argument("--profile", default="rect", choices=("rect", "triangle"),
                        help="counter cross-section: rect (two fibers) or triangle (base WIDTH, height THICKNESS, one "
                             "fiber at the centroid; docs/lookupgen.md)")
+        p.add_argument("--fiber-from-base", type=float, default=None,
+                       help="triangle: fiber axis this many mm above the base (default: the centroid, T/3)")
         p.add_argument("--length", type=float, required=True)
         p.add_argument("--reflector", type=int, default=0)
         p.add_argument("--out", required=True)
