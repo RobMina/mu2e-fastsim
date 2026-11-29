@@ -119,6 +119,14 @@ def schema(task: str, names) -> dict[str, Parameter]:
         specs = {"Tlength": length(20, 1000), "R_up": length(0.2, 50), "R_mid": length(0.2, 50),
                  "R_dn": length(0.2, 50), "pot": integer(1000, 10 ** 8), "seed": seed,
                  "dtype": enum("float64", "float32", role="fidelity"), "platform": enum("cpu", "gpu", role="execution")}
+    elif task == "ptgt_stickman":
+        def radius(lo, hi):
+            return Parameter("number", "mm", "physics_design", lo, hi)
+        specs = {"r0": radius(1.0, 10.0), "r1": radius(1.0, 10.0), "r2": radius(1.0, 10.0),
+                 "length": Parameter("number", "mm", "physics_design", 100, 400),
+                 "a0": Parameter("number", "1", "physics_design", 0.3, 2.0),
+                 "a2": Parameter("number", "1", "physics_design", 0.3, 2.0), "pot": integer(1000, 10 ** 8), "seed": seed,
+                 "dtype": enum("float64", "float32", role="fidelity"), "platform": enum("cpu", "gpu", role="execution")}
     elif task == "veto_c4":
         specs = {"selection": enum("run1a_dev"), "dt_lo": number(unit="ns"), "dt_hi": number(unit="ns"),
                  "min_pe": number(0, unit="PE"), "min_layers": integer(0, 4, role="analysis"),

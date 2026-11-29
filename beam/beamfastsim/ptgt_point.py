@@ -33,6 +33,15 @@ POOL = {"cpu": 16384, "gpu": 262144}
 TS_POOL = {"cpu": None, "gpu": 262144}
 TS_SEED = 1
 TS_SIGNAL = (13, -211)        # mu- and pi- at the TS entrance (the board objective)
+# The Stickman family (--stickman R0 R1 R2 LENGTH A0 A2): the Offline Stickman v1.0 target of --stickman-geom with the
+# 6D plate profile of the Mu2eBO plate study, its thickness profile set by the total length and the end ratios
+# (ptgt_deck.stickman_length_6d), in Inconel718 (the caller passes the Inconel bank and the Offline PS map).
+STICKMAN_MATERIAL = "Inconel718"
+STICKMAN_RHO = 8.19           # g/cm3, Inconel718: the core mass of a plate for the plate dose
+# Display only: the device's peak plate dose -> the Mu2eG4 board's (log-log fit on the Stickman V0 designs, both
+# dtypes: 6 % rms). The device deposits EM energy locally (an upper bound, x2.4-3.2 here); the search ranks on the
+# device value, whose order matches the board's (Spearman 0.98).
+DOSE_CAL = (8.412246e-03, 0.8018)
 
 
 def _sha256(path, block=1 << 20):
@@ -49,13 +58,35 @@ def field_map_sha(header):
     return hashlib.sha256((_sha256(h) + _sha256(h.with_suffix(".bin"))).encode()).hexdigest()
 
 
-def design_key(rod, pot, seed, dtype, bank_hash, slab_hash, map_sha, envelope=ENVELOPE, slabs=SLABS):
-    """Cache key of the TS-entrance states of one design: everything the chain's output depends on."""
+def design_key(rod, pot, seed, dtype, bank_hash, slab_hash, map_sha, envelope=ENVELOPE, slabs=SLABS, stickman=None,
+               geom_sha=None):
+    """Cache key of the TS-entrance states of one design: everything the chain's output depends on. A Stickman design
+    (stickman, the geometry file's geom_sha) replaces the rod; rod keys are unchanged."""
     from mu2efastsim.library import hashing
-    return hashing.digest(dict(version=CACHE_VERSION, rod=[round(float(v), 6) for v in rod], pot=int(pot),
+    shape = (dict(rod=[round(float(v), 6) for v in rod]) if stickman is None else
+             dict(family="stickman", stickman=[round(float(v), 6) for v in stickman], geom=geom_sha))
+    return hashing.digest(dict(version=CACHE_VERSION, **shape, pot=int(pot),
                                seed=int(seed), dtype=str(dtype), bank=bank_hash, slab_bank=slab_hash, map=map_sha,
                                envelope={k: list(v) if isinstance(v, tuple) else v for k, v in envelope.items()},
                                slabs=[list(s) for s in slabs]))
+
+
+def stickman_plates(a):
+    """(r_ctrl, t_ctrl, rOut, thickness, lug, length) of the Stickman design a.stickman on a.stickman_geom."""
+    from beamfastsim import ptgt_deck
+    cfg = ptgt_deck.read_simpleconfig(a.stickman_geom)
+    r_ctrl, t_ctrl = ptgt_deck.stickman_length_6d(cfg, a.stickman[:3], *a.stickman[3:])
+    r, th, lug = ptgt_deck.stickman_6d(r_ctrl, t_ctrl, n=int(cfg["targetPS_numberOfPlates"]))
+    ends = 2.0 * (float(cfg["targetPS_supportRingLength"]) + 2.0 * float(cfg["targetPS_spacerHalfLength"]))
+    return r_ctrl, t_ctrl, r, th, lug, ends + float(lug.sum())
+
+
+def design_record(a):
+    """The design as recorded with its numbers."""
+    if getattr(a, "stickman", None) is None:
+        return dict(rod=list(a.rod))
+    r_ctrl, t_ctrl, *_, length = stickman_plates(a)
+    return dict(stickman=list(a.stickman), r_ctrl=list(r_ctrl), t_ctrl=list(t_ctrl), length_mm=length)
 
 
 def chain_argv(a, out):
@@ -63,12 +94,21 @@ def chain_argv(a, out):
     e = ENVELOPE
     argv = ["--bank", a.bank, "--map", a.ps_map, "--env-z", *map(str, e["env_z"]), "--env-r", *map(str, e["env_r"]),
             "--z-min", str(e["z_min"]), "--r-plane", str(e["r_plane"]), "--z-plane", str(e["z_plane"]),
-            "--rod", *map(str, a.rod), "--point", "0", "--pot", str(a.pot), "--warm-pot", "0",
+            *design_argv(a), "--point", "0", "--pot", str(a.pot), "--warm-pot", "0",
             "--pool", str(a.pool or POOL[a.platform]), "--steps", "64", "--dtype", a.dtype, "--seed", str(a.seed),
             "--slab-bank", a.slab_bank, "--out", str(out)]
     for s in SLABS:
         argv += ["--slab", *map(str, s)]
     return argv
+
+
+def design_argv(a):
+    """The chain's target arguments: the rod, or the Stickman file and its 6D profile."""
+    if getattr(a, "stickman", None) is None:
+        return ["--rod", *map(str, a.rod)]
+    r_ctrl, t_ctrl, *_ = stickman_plates(a)
+    return ["--stickman", a.stickman_geom, "--stickman-6d", *map(repr, (*r_ctrl, *t_ctrl)), "--material",
+            STICKMAN_MATERIAL]
 
 
 def tsdevice_argv(a, reference, out):
@@ -90,7 +130,7 @@ def states(a, key, run_chain):
     t0 = time.perf_counter()
     run_chain(chain_argv(a, tmp / "reference.npz"))
     dt = time.perf_counter() - t0
-    (tmp / "key.json").write_text(json.dumps(dict(key=key, rod=list(a.rod), pot=a.pot, seed=a.seed, dtype=a.dtype,
+    (tmp / "key.json").write_text(json.dumps(dict(key=key, **design_record(a), pot=a.pot, seed=a.seed, dtype=a.dtype,
                                                   chain_s=dt), indent=1))
     try:
         os.replace(tmp, d)            # atomic publish; a concurrent writer of the same design wins harmlessly
@@ -99,11 +139,14 @@ def states(a, key, run_chain):
     return ref, False, dt
 
 
-def metrics(reference, ts_out, cached, chain_s, ts_s, batch=None):
+def metrics(reference, ts_out, cached, chain_s, ts_s, batch=None, plates=None):
     """The point's numbers: stops per POT (Poisson error: the reference is one shard), the TS-entrance yields and the
     target's peak heat (largest deposit per gram in a local-z slice per POT, Gy/POT; an upper bound, see
     ptgt_chain.heat_summary) when the chain recorded it. batch: this reference's position in a tsdevice pass over
-    several references (ptgt_queue): only its rows of ts_out count."""
+    several references (ptgt_queue): only its rows of ts_out count. plates (a Stickman design: stickman_plates) adds
+    the peak plate dose as the Mu2eBO plate study defines it (the deposit in the plate's pitch over its core mass
+    pi rOut^2 t rho, max over plates, Gy/POT; the chain's heat slices are the plate pitches), its plate, the board-
+    calibrated display value (DOSE_CAL), the length and the mu+- reaching the DS plane (TS5 exit) per POT."""
     import numpy as np
     with np.load(reference) as r:
         pot = float(r["parent_shard_event_counts"].sum())
@@ -115,9 +158,25 @@ def metrics(reference, ts_out, cached, chain_s, ts_s, batch=None):
             raise ValueError(f"{ts_out}: batch {batch} has {int(np.sum(rows))} rows, the reference {len(pdg)}")
         stop = o["ds_fate"][rows] == 1
         mu_minus = o["pdg_ds"][rows] == 13
+        ts5_mu = float(np.sum((o["ts_fate"][rows] == 1) & (np.abs(o["ts_pdg"][rows]) == 13))) if "ts_fate" in o.files else None
     n = float(stop.sum())
     sig = float(np.isin(pdg, TS_SIGNAL).sum())
-    return dict(stops_per_pot=n / pot, stops_per_pot_err=max(n, 1.0) ** 0.5 / pot,
+    extra = {}
+    if plates is not None:
+        if not heat:
+            raise ValueError(f"{reference}: no heat summary for the plate dose")
+        r_ctrl, t_ctrl, r, th, lug, length = plates
+        mev = np.asarray(heat["slice_MeV_per_g_per_pot"]) * np.asarray(heat["mass_g"])      # MeV/POT per slice
+        if mev.size < r.size + 2:
+            raise ValueError(f"{reference}: {mev.size} heat slices for {r.size} plates")
+        from beamfastsim import ptgt_device
+        dose = mev[1:1 + r.size] / (np.pi * r ** 2 * th * STICKMAN_RHO * 1e-3) * ptgt_device.MEV_PER_G_TO_GY
+        k = int(np.argmax(dose))
+        extra = dict(peak_plate_dose_Gy_per_pot=float(dose[k]), peak_plate=float(k),
+                     peak_plate_dose_board_Gy_per_pot=float(DOSE_CAL[0] * dose[k] ** DOSE_CAL[1]), length_mm=float(length),
+                     t0=float(t_ctrl[0]), t1=float(t_ctrl[1]), t2=float(t_ctrl[2]),
+                     ts5_mu_pm_per_pot=(ts5_mu / pot) if ts5_mu is not None else float("nan"))
+    return dict(**extra, stops_per_pot=n / pot, stops_per_pot_err=max(n, 1.0) ** 0.5 / pot,
                 mu_minus_stops_per_pot=float((stop & mu_minus).sum()) / pot, stops=n, pot=pot,
                 ts_entrances=float(len(pdg)), ts_mu_minus_pi_minus_per_pot=sig / pot,
                 ts_mu_minus_pi_minus_per_pot_err=max(sig, 1.0) ** 0.5 / pot, ts_mu_pi_per_pot=len(pdg) / pot,
@@ -129,7 +188,10 @@ def metrics(reference, ts_out, cached, chain_s, ts_s, batch=None):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--rod", nargs=4, type=float, required=True, metavar=("TLENGTH", "R_UP", "R_MID", "R_DN"))
+    ap.add_argument("--rod", nargs=4, type=float, metavar=("TLENGTH", "R_UP", "R_MID", "R_DN"))
+    ap.add_argument("--stickman", nargs=6, type=float, metavar=("R0", "R1", "R2", "LENGTH", "A0", "A2"),
+                    help="a Stickman design (see STICKMAN_MATERIAL) instead of a rod; needs --stickman-geom")
+    ap.add_argument("--stickman-geom", help="the Offline Stickman geometry file (ProductionTarget_Stickman_v1_0.txt)")
     ap.add_argument("--pot", type=int, required=True)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--dtype", choices=("float64", "float32"), default="float64")
@@ -152,17 +214,22 @@ def main(argv=None):
     ap.add_argument("--ds-map")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
-    if a.pot < 1 or min(a.rod) <= 0:
-        ap.error("need --pot >= 1 and a positive rod")
+    if (a.rod is None) == (a.stickman is None):
+        ap.error("give exactly one of --rod and --stickman")
+    if a.pot < 1 or (a.rod is not None and min(a.rod) <= 0) or (a.stickman is not None and min(a.stickman) <= 0):
+        ap.error("need --pot >= 1 and a positive design")
     if a.queue:
         from beamfastsim import ptgt_queue
-        req = dict(rod=list(a.rod), pot=a.pot, seed=a.seed, dtype=a.dtype, platform=a.platform,
+        shape = dict(rod=list(a.rod)) if a.rod is not None else dict(family="stickman", stickman=list(a.stickman))
+        req = dict(**shape, pot=a.pot, seed=a.seed, dtype=a.dtype, platform=a.platform,
                    data_sha256=json.loads(a.data_sha256) if a.data_sha256 else None)
         m = ptgt_queue.submit_and_wait(a.queue, req, a.out, wait_s=a.wait_s)
         print(json.dumps(m))
         return
     missing = [k for k in ("bank", "slab_bank", "ps_map", "cache", "gdml", "field_config", "offline_root", "maps",
                            "ds_geom", "ds_map") if getattr(a, k) is None]
+    if a.stickman is not None and not a.stickman_geom:
+        missing.append("stickman_geom")
     if missing:
         ap.error("without --queue these are required: " + ", ".join("--" + k.replace("_", "-") for k in missing))
     os.environ.setdefault("JAX_PLATFORMS", "cuda" if a.platform == "gpu" else "cpu")   # before jax is imported
@@ -171,14 +238,16 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     bank_hash = ptgt_device.Bank.load(a.bank).lib.content_hash
     slab_hash = ptgt_device.Bank.load(a.slab_bank).lib.content_hash
-    key = design_key(a.rod, a.pot, a.seed, a.dtype, bank_hash, slab_hash, field_map_sha(a.ps_map))
+    key = design_key(a.rod, a.pot, a.seed, a.dtype, bank_hash, slab_hash, field_map_sha(a.ps_map),
+                     stickman=a.stickman, geom_sha=_sha256(a.stickman_geom) if a.stickman is not None else None)
     ref, cached, chain_s = states(a, key, ptgt_chain_jax.main)
     t0 = time.perf_counter()
     tsdevice.main(tsdevice_argv(a, ref, out / "tsdevice.npz"))
     ts_s = time.perf_counter() - t0
-    m = metrics(ref, out / "tsdevice.npz", cached, chain_s, ts_s)
+    m = metrics(ref, out / "tsdevice.npz", cached, chain_s, ts_s,
+                plates=stickman_plates(a) if a.stickman is not None else None)
     (out / "metrics.json").write_text(json.dumps(m, indent=1))
-    (out / "point.json").write_text(json.dumps(dict(key=key, rod=list(a.rod), pot=a.pot, seed=a.seed, dtype=a.dtype,
+    (out / "point.json").write_text(json.dumps(dict(key=key, **design_record(a), pot=a.pot, seed=a.seed, dtype=a.dtype,
                                                     platform=a.platform, bank=bank_hash, slab_bank=slab_hash,
                                                     metrics=m), indent=1))
     (out / "tsdevice.npz").unlink()   # per-muon output: the point keeps its numbers only

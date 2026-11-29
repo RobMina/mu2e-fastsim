@@ -146,6 +146,14 @@ def hashes(base):
     return _HASHES[k]
 
 
+def geom_hash(base):
+    """sha256 of the worker's Stickman geometry file (computed once)."""
+    k = ("geom", base.stickman_geom)
+    if k not in _HASHES:
+        _HASHES[k] = _sha256(Path(base.stickman_geom))
+    return _HASHES[k]
+
+
 def run_batch(queue, reqs, base, run_chain, run_ts, data_sha):
     """One batch: the chain (cached) of each request, then one tsdevice pass per dtype, then each request's numbers.
     run_chain(argv): ptgt_chain_jax.main; run_ts(argv): runs tsdevice (a subprocess on the GPU). Returns seconds."""
@@ -158,10 +166,17 @@ def run_batch(queue, reqs, base, run_chain, run_ts, data_sha):
         if why or req.get("platform", base.platform) != base.platform:
             finish(queue, req, error=why or f"platform {req.get('platform')} != worker {base.platform}")
             continue
+        family = req.get("family", "rod")
+        if family != getattr(base, "family", "rod"):
+            finish(queue, req, error=f"family {family} != worker {getattr(base, 'family', 'rod')}")
+            continue
         a = argparse.Namespace(**vars(base))
-        a.rod, a.pot, a.seed, a.dtype = [float(v) for v in req["rod"]], int(req["pot"]), int(req["seed"]), req["dtype"]
+        a.pot, a.seed, a.dtype = int(req["pot"]), int(req["seed"]), req["dtype"]
+        a.rod, a.stickman = ((None, [float(v) for v in req["stickman"]]) if family == "stickman"
+                             else ([float(v) for v in req["rod"]], None))
         try:
-            key = PP.design_key(a.rod, a.pot, a.seed, a.dtype, bank_hash, slab_hash, map_sha)
+            key = PP.design_key(a.rod, a.pot, a.seed, a.dtype, bank_hash, slab_hash, map_sha, stickman=a.stickman,
+                                geom_sha=geom_hash(base) if a.stickman is not None else None)
             ref, cached, chain_s = PP.states(a, key, run_chain)
         except Exception as e:            # noqa: BLE001 - one design's failure must not stop its batch mates
             finish(queue, req, error=f"chain: {type(e).__name__}: {e}")
@@ -185,9 +200,10 @@ def run_batch(queue, reqs, base, run_chain, run_ts, data_sha):
         members = [it[0]["id"] for it in items]
         for k, (req, a, key, ref, cached, chain_s) in enumerate(items):
             try:
-                m = PP.metrics(ref, out, cached, chain_s, ts_s / len(items), batch=k)
+                m = PP.metrics(ref, out, cached, chain_s, ts_s / len(items), batch=k,
+                               plates=PP.stickman_plates(a) if a.stickman is not None else None)
                 m.update(batch_size=float(len(items)), ts_batch_s=float(ts_s))
-                point = dict(key=key, rod=a.rod, pot=a.pot, seed=a.seed, dtype=a.dtype, platform=a.platform,
+                point = dict(key=key, **PP.design_record(a), pot=a.pot, seed=a.seed, dtype=a.dtype, platform=a.platform,
                              bank=bank_hash, slab_bank=slab_hash, metrics=m, queue=dict(id=req["id"], batch=k,
                              members=members, worker=socket.gethostname(),
                              worker_job=os.environ.get("SLURM_JOB_ID", "")))
@@ -246,13 +262,19 @@ def main(argv=None):
               "ds-map"):
         w.add_argument(f"--{k}", required=True)
     w.add_argument("--ds-offline-root")
+    w.add_argument("--family", choices=("rod", "stickman"), default="rod",
+                   help="the design family this worker serves (requests of the other are refused)")
+    w.add_argument("--stickman-geom", help="with --family stickman: the Offline Stickman geometry file")
     a = ap.parse_args(argv)
+    if a.family == "stickman" and not a.stickman_geom:
+        ap.error("--family stickman needs --stickman-geom")
     os.environ.setdefault("JAX_PLATFORMS", "cuda" if a.platform == "gpu" else "cpu")
     from beamfastsim import ptgt_chain_jax
     data_sha = {p.name: _sha256(p) for p in sorted(Path(a.data).iterdir()) if p.is_file()} if a.data else {}
     base = argparse.Namespace(platform=a.platform, pool=a.pool, bank=a.bank, slab_bank=a.slab_bank, ps_map=a.ps_map,
                               cache=a.cache, gdml=a.gdml, field_config=a.field_config, offline_root=a.offline_root,
-                              maps=a.maps, ds_geom=a.ds_geom, ds_offline_root=a.ds_offline_root, ds_map=a.ds_map)
+                              maps=a.maps, ds_geom=a.ds_geom, ds_offline_root=a.ds_offline_root, ds_map=a.ds_map,
+                              family=a.family, stickman_geom=a.stickman_geom)
     served = worker(a.queue, base, a.batch, a.gather_s, a.idle_s, a.wall_s, ptgt_chain_jax.main,
                     _tsdevice_subprocess, data_sha, log=lambda s: print(s, flush=True))
     print(json.dumps(dict(served=served)), flush=True)

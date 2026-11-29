@@ -82,6 +82,8 @@ def validate(params: Dict[str, Any], task: str = "beam_point") -> Dict[str, Any]
         return validate_parameters(task, params, kit_task.CENT_PARAMS, {"dtype": "float64"})
     if task == "ptgt_point":
         return validate_parameters(task, params, kit_task.PTGT_PARAMS, kit_task.PTGT_DEFAULTS)
+    if task == "ptgt_stickman":
+        return validate_parameters(task, params, kit_task.PTGT_STICKMAN_PARAMS, kit_task.PTGT_DEFAULTS)
     return validate_parameters(task, params, kit_task.SOB_PARAMS if task == "beam_sob" else kit_task.PARAMS,
                                kit_task.SCALE_DEFAULTS)
 
@@ -732,8 +734,8 @@ SUMS
 B() { apptainer exec @nv@--cleanenv --env "JAX_PLATFORMS=@jax@,OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-1},OPENBLAS_NUM_THREADS=1,PYTHONDONTWRITEBYTECODE=1,PYTHONPATH=$CODE/core:$CODE/beam,XLA_PYTHON_CLIENT_PREALLOCATE=false" -B "$L" -B "$M2FS_OUT" -B "$CODE" -B "$D" -B "$C" --pwd "$CODE" @sif@ "$@"; }
 @gpucheck@B python -m beamfastsim.stage "$L/pub" --geom @dsgeom@ @maps@ @fieldfiles@ > "$M2FS_OUT/stage.txt" 2>&1 || { tail -5 "$M2FS_OUT/stage.txt"; exit 4; }
 tail -1 "$M2FS_OUT/stage.txt"
-B python -m beamfastsim.ptgt_point --rod @Tlength@ @R_up@ @R_mid@ @R_dn@ --pot @pot@ --seed @seed@ --dtype @dtype@ \\
-  --platform @platform@ --bank "$D/bank.npz" --slab-bank "$D/slab_bank.npz" --ps-map "$L/pub/maps/GA05/PSMap.header" \\
+B python -m beamfastsim.ptgt_point @design@ --pot @pot@ --seed @seed@ --dtype @dtype@ \\
+  --platform @platform@ --bank "$D/bank.npz" --slab-bank "$D/slab_bank.npz" --ps-map "$L/pub/maps/@psmap@" \\
   --cache "$C" --gdml "$D/ts.gdml" --field-config "$L/pub/offline/@fieldcfg@" --offline-root "$L/pub/offline" \\
   --maps "$L/pub/maps" --ds-geom @dsgeom@ --ds-map "$L/pub/maps/DSMap.header" --out "$M2FS_OUT" \\
   > "$M2FS_OUT/point.txt" 2>&1 || { tail -20 "$M2FS_OUT/point.txt"; exit 6; }
@@ -750,7 +752,7 @@ trap 'exit 143' TERM INT
 mkdir -p @queue@ && Q=$(readlink -f @queue@) || { echo "no ptgt queue directory"; exit 3; }
 B() { apptainer exec --cleanenv --env "JAX_PLATFORMS=cpu,OPENBLAS_NUM_THREADS=1,PYTHONDONTWRITEBYTECODE=1,PYTHONPATH=$CODE/core:$CODE/beam" -B "$M2FS_OUT" -B "$CODE" -B "$Q" --pwd "$CODE" @sif@ "$@"; }
 B python -m beamfastsim.ptgt_point --queue "$Q" --data-sha256 @datasha@ --wait-s @waits@ \\
-  --rod @Tlength@ @R_up@ @R_mid@ @R_dn@ --pot @pot@ --seed @seed@ --dtype @dtype@ --platform @platform@ --out "$M2FS_OUT" \\
+  @design@ --pot @pot@ --seed @seed@ --dtype @dtype@ --platform @platform@ --out "$M2FS_OUT" \\
   > "$M2FS_OUT/point.txt" 2>&1 || { tail -20 "$M2FS_OUT/point.txt"; exit 6; }
 tail -1 "$M2FS_OUT/point.txt"
 """
@@ -766,6 +768,13 @@ class PtgtPointStream(BeamPointStream):
     cached per design in FASTSIMKIT_PTGT_CACHE (default <FASTSIMKIT_SCRATCH>/ptgt_cache). One CPU or one GPU job."""
     TASK = "ptgt_point"
     TABLE = None
+    DATA_ENV, QUEUE_ENV, SHA256 = "FASTSIMKIT_PTGT_DATA", "FASTSIMKIT_PTGT_QUEUE", kit_task.PTGT_DATA_SHA256
+    PS_MAP = "GA05/PSMap.header"         # the G4beamline reference field (the rod family's validation)
+
+    @staticmethod
+    def design(p, data=None):
+        """The design arguments of ptgt_point (data: the endpoint data directory in the job, for geometry files)."""
+        return f"--rod {p['Tlength']!r} {p['R_up']!r} {p['R_mid']!r} {p['R_dn']!r}"
 
     class _NoSource:
         """No FNAL source: ptgt_point streams nothing (the binding target records that)."""
@@ -779,10 +788,10 @@ class PtgtPointStream(BeamPointStream):
     def inputs(cls, p) -> Dict[str, str]:
         return {}
 
-    @staticmethod
-    def queue(p):
+    @classmethod
+    def queue(cls, p):
         """The queue directory of queue mode (FASTSIMKIT_PTGT_QUEUE, GPU points only), else None."""
-        q = site.setting("FASTSIMKIT_PTGT_QUEUE")
+        q = site.setting(cls.QUEUE_ENV)
         return q if q and p.get("platform") == "gpu" else None
 
     def resources(self, p) -> Resources:
@@ -794,21 +803,22 @@ class PtgtPointStream(BeamPointStream):
     def render(self, p, manifest=None, geometry=None):
         from mu2efastsim.endpoints.kit import admit_resources
         if geometry is not None:
-            raise ValueError("fastsimkit: ptgt_point takes no geometry file (the rod is its params)")
+            raise ValueError(f"fastsimkit: {self.TASK} takes no geometry file (the design is its params)")
         res = self.resources(p)
         admit_resources(self.ep, res)
         if self.queue(p):
             return self._render_queue(p, res, manifest)
         gpu = p["platform"] == "gpu"
         try:
-            data = site.require("FASTSIMKIT_PTGT_DATA")
+            data = site.require(self.DATA_ENV)
             cache = site.setting("FASTSIMKIT_PTGT_CACHE") or site.scratch() + "/ptgt_cache"
         except RuntimeError as e:          # site.SiteConfigError: an unset site variable refuses the point
-            raise ValueError(f"fastsimkit: ptgt_point: {e}") from e
+            raise ValueError(f"fastsimkit: {self.TASK}: {e}") from e
         subs = {"sif": shlex.quote(manifest["image"]["path"] if manifest else self.kit.sif),
                 "code": shlex.quote(manifest["code"]["path"] if manifest else self.code),
                 "data": shlex.quote(data), "cache": shlex.quote(cache),
-                "sums": "\n".join(f"{h}  {n}" for n, h in sorted(kit_task.PTGT_DATA_SHA256.items())),
+                "sums": "\n".join(f"{h}  {n}" for n, h in sorted(self.SHA256.items())),
+                "design": self.design(p, '"$D"'), "psmap": self.PS_MAP,
                 "nv": "--nv " if gpu else "", "jax": "cuda" if gpu else "cpu", "gpucheck": PTGT_GPU_CHECK if gpu else "",
                 "maps": "--map DSMap " + " ".join(f"--extra-map {m}" for m in kit_task.PTGT_MAPS if m != "DSMap"),
                 "fieldcfg": kit_task.PTGT_FIELD_CONFIG, "fieldfiles": " ".join(f"--file {f}" for f in kit_task.PTGT_FIELD_FILES), "dsgeom": kit_task.PTGT_DS_GEOM,
@@ -828,7 +838,8 @@ class PtgtPointStream(BeamPointStream):
     def _render_queue(self, p, res, manifest):
         subs = {"sif": shlex.quote(manifest["image"]["path"] if manifest else self.kit.sif),
                 "code": shlex.quote(manifest["code"]["path"] if manifest else self.code),
-                "queue": shlex.quote(self.queue(p)), "datasha": shlex.quote(json.dumps(kit_task.PTGT_DATA_SHA256)),
+                "queue": shlex.quote(self.queue(p)), "datasha": shlex.quote(json.dumps(self.SHA256)),
+                "design": self.design(p),
                 "waits": str(max(60, res.minutes * 60 - 120)),
                 **{k: repr(v) if isinstance(v, float) else str(v) for k, v in p.items()}}
         body = PTGT_QUEUE_BODY
@@ -843,9 +854,24 @@ class PtgtPointStream(BeamPointStream):
 
     def submit(self, name, params, geometry=None) -> Dict[str, Any]:
         if geometry is not None:
-            raise ValueError("fastsimkit: ptgt_point takes no geometry file (the rod is its params)")
+            raise ValueError(f"fastsimkit: {self.TASK} takes no geometry file (the design is its params)")
         return super().submit(name, params)
 
     def ensure_streaming(self, name):
         """Nothing to stream: the job stages its own public inputs."""
         return
+
+
+class PtgtStickmanStream(PtgtPointStream):
+    """ptgt_stickman: the Offline Stickman family of ptgt_point (Inconel718 ShieldingM bank, Offline PS map), its own
+    data directory (FASTSIMKIT_PTGT_STICKMAN_DATA: bank, slab bank, TS GDML, stickman.txt; pinned by
+    kit_task.PTGT_STICKMAN_DATA_SHA256) and queue (FASTSIMKIT_PTGT_STICKMAN_QUEUE: a worker serves one family)."""
+    TASK = "ptgt_stickman"
+    DATA_ENV, QUEUE_ENV, SHA256 = ("FASTSIMKIT_PTGT_STICKMAN_DATA", "FASTSIMKIT_PTGT_STICKMAN_QUEUE",
+                                   kit_task.PTGT_STICKMAN_DATA_SHA256)
+    PS_MAP = "PSMap.header"              # Offline (Mau13), as the Mu2eG4 references
+
+    @staticmethod
+    def design(p, data=None):
+        geom = f' --stickman-geom {data}/stickman.txt' if data else ""
+        return (f"--stickman {p['r0']!r} {p['r1']!r} {p['r2']!r} {p['length']!r} {p['a0']!r} {p['a2']!r}" + geom)

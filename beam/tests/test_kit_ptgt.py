@@ -15,6 +15,7 @@ if "ptgt_point" not in kitmod.TASKS:          # kit.py imported before beam/ was
     kit_task.register(kitmod.TASKS, kitmod.Task, kitmod.Resources, kitmod.FNAL_TASKS)
     kit_task.register_delegate(kitmod.DELEGATES)
     kitmod.DELEGATED_ONLY.add("ptgt_point")
+    kitmod.DELEGATED_ONLY.add("ptgt_stickman")
 
 P = {"task": "ptgt_point", "Tlength": 160.0, "R_up": 3.1495, "R_mid": 3.1495, "R_dn": 3.1495, "pot": 2000.0,
      "seed": 1.0, "dtype": "float32", "platform": "cpu"}
@@ -119,3 +120,34 @@ def test_queue_mode_gpu_body_is_a_cpu_client(tmp_path, monkeypatch):
     assert (res.gpus, res.cores, res.minutes) == (0, 1, 90)
     # CPU points ignore the queue
     assert kit._delegates["ptgt_point"].queue(kit_uva.validate(P, "ptgt_point")) is None
+
+
+S = {"task": "ptgt_stickman", "r0": 3.0, "r1": 3.5, "r2": 2.5, "length": 230.0, "a0": 1.2, "a2": 0.9, "pot": 2000.0,
+     "seed": 1.0, "dtype": "float32", "platform": "cpu"}
+
+
+def test_stickman_task_direct_and_queue_bodies(tmp_path, monkeypatch):
+    monkeypatch.setenv("FASTSIMKIT_PTGT_STICKMAN_DATA", "/path/to/stickman_data")
+    site, ep, kit = make(tmp_path)
+    kit._delegates["ptgt_stickman"] = kit_uva.PtgtStickmanStream(kit, code="/path/to/slurm/beam", background=False)
+    t = kitmod.TASKS["ptgt_stickman"]
+    assert t.params == kit_task.PTGT_STICKMAN_PARAMS and "peak_plate_dose_Gy_per_pot" in t.metrics
+    assert "ptgt_stickman" in kitmod.DELEGATED_ONLY and kitmod.DELEGATES["ptgt_stickman"] is kit_task._UVAPtgtStickmanDelegate
+    with pytest.raises(ValueError):
+        kit_uva.validate({**S, "a0": 5.0}, "ptgt_stickman")
+    assert kit.submit("s1", S, [], []) == {"handle": "s1"}
+    body = site.body
+    assert "-m beamfastsim.ptgt_point --stickman 3.0 3.5 2.5 230.0 1.2 0.9 --stickman-geom \"$D\"/stickman.txt" in body
+    assert '--ps-map "$L/pub/maps/PSMap.header"' in body and "GA05" not in body.split("ptgt_point", 1)[1]
+    assert all(f"{h}  {n}" in body for n, h in kit_task.PTGT_STICKMAN_DATA_SHA256.items()) and "/path/to/stickman_data" in body
+    r = subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True)
+    assert r.returncode == 0, r.stderr.decode()
+    monkeypatch.setenv("FASTSIMKIT_PTGT_STICKMAN_QUEUE", "/path/to/stickman_queue")
+    monkeypatch.setenv("FASTSIMKIT_PTGT_QUEUE", "/path/to/rod_queue")
+    assert kit.submit("s2", {**S, "platform": "gpu"}, [], []) == {"handle": "s2"}
+    body = site.body
+    assert "/path/to/stickman_queue" in body and "/path/to/rod_queue" not in body
+    assert "--stickman 3.0 3.5 2.5 230.0 1.2 0.9 --pot 2000" in body and "--stickman-geom" not in body
+    assert all(h in body for h in kit_task.PTGT_STICKMAN_DATA_SHA256.values())
+    r = subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True)
+    assert r.returncode == 0, r.stderr.decode()
