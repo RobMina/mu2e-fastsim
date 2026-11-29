@@ -1,7 +1,9 @@
 """Muon crossings of a designed CRV and the per-muon probability that no sector makes a coincidence.
 
 Crossings: per sector, the muon lines are rotated into the sector-local frame, where every bar is an axis-aligned box,
-and crossed with the core slab method (tracks first culled by the sector's bounding box).
+and crossed with the core slab method (tracks first culled by the sector's bounding box). Triangular prisms
+(module.py, profile "triangle") are crossed through their bounding box, then the chord is clipped by the two slanted
+faces (clip_prisms); chords that miss the prism are dropped.
 
 Veto probability, response fluctuations averaged analytically: per (muon, sector, layer, read-out end) the expected
 PE of the crossed counters are summed (the finder's same-plus-adjacent-counter PE sum); the layer is hit if either
@@ -16,7 +18,9 @@ sector's cuts, combined as the finder combines the hits of one coincidence: the 
 threshold of the member sectors crossed in that layer (filterHits: a hit passes with its own PEthreshold), k the
 lowest of the crossed members (checkHitCombinations: an n-layer combination counts unless every hit needs more than n),
 the slope window and slope difference the loosest (checkCombination) and the minimum cluster PE the lowest
-(clusterProperties). Groups whose members share all cuts reduce to one sector's cuts. With the finder cuts
+(clusterProperties). Groups whose members share all cuts reduce to one sector's cuts. Triangular counters use the
+same layer sum: the about two prisms a track crosses in one layer are neighbouring counters, which the finder's
+same-plus-adjacent-counter sum adds; no per-counter threshold. With the finder cuts
 (default in fom.evaluate) P_coinc also carries the finder's slope test and minimum cluster PE (finder_factor); its
 time and distance cuts are not applied (one muon: hits in time, neighbouring counters).
 """
@@ -54,11 +58,36 @@ def sector_crossings(dg, origin, direction, dtype=np.float64, chunk=4096):
         ib = x[:, 1].astype(np.int64)
         p_in = o[it] + d[it] * x[:, 2:3].astype(dtype) - c[ib]
         p_out = o[it] + d[it] * x[:, 3:4].astype(dtype) - c[ib]
+        if dg.orient is not None:
+            p_in, p_out, ok = clip_prisms(p_in, p_out, h[ib], dg.orient[bars[ib]])
+            it, ib, p_in, p_out = it[ok], ib[ok], p_in[ok], p_out[ok]
         idx.append(np.stack([it, bars[ib]], 1))
         pos.append(np.concatenate([p_in, p_out], 1))
     if not idx:
         return np.zeros((0, 2), np.int64), np.zeros((0, 6), dtype)
     return np.concatenate(idx), np.concatenate(pos).astype(dtype)
+
+
+def clip_prisms(a, b, half, orient):
+    """Chords a -> b [m, 3] (bar-local, bounding-box centre) clipped to triangular prisms: apex at +n (orient +1) or
+    -n (-1), base 2 half[1] at -n / +n, height 2 half[0]; orient 0 rows (rectangles) are kept as they are.
+    Returns (a', b', keep): inside the prism |v| <= (w / 2) (t / 2 - orient u) / t."""
+    a, b = np.asarray(a), np.asarray(b)
+    t, w = 2 * half[:, 0], 2 * half[:, 1]
+    o = np.asarray(orient).astype(a.dtype)
+    tri = o != 0
+    lo, hi = np.zeros(len(a), a.dtype), np.ones(len(a), a.dtype)
+    for s in (1.0, -1.0):
+        nu, nv, h = o * w / 2, s * t, w * t / 4
+        f0 = nu * a[:, 0] + nv * a[:, 1] - h
+        f1 = nu * b[:, 0] + nv * b[:, 1] - h
+        den = f0 - f1
+        tau = f0 / np.where(den != 0, den, 1)
+        lo = np.where(tri & (f0 > 0), np.where(f1 > 0, 2.0, np.maximum(lo, tau)), lo)
+        hi = np.where(tri & (f0 <= 0) & (f1 > 0), np.minimum(hi, tau), hi)
+    keep = hi > lo
+    ab = b - a
+    return a + lo[:, None] * ab, a + hi[:, None] * ab, keep
 
 
 def _paths(axes, box_sector, center, halflen, origin, direction, chunk=4096):
@@ -189,11 +218,14 @@ def _slope_ok(gid, x, y, lo, hi, msd, ng):
     return ok & ~((smax - smin) > msd)
 
 
-def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min_pe):
+def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min_pe, prism_positions="weighted"):
     """Finder cuts the k-of-N rule leaves out, per (track, sector) group of `groups` (sorted keys of grp): the slope
     test on the most-lit crossed counter of each layer (if it fails and more than k layers are crossed, the first or
     the last layer may be dropped, as the finder may choose k of N) times P(cluster PE >= min_pe), Poisson about
-    the summed expected PE. lo, hi, msd, min_pe, k_grp per group. Returns the factor per group."""
+    the summed expected PE. lo, hi, msd, min_pe, k_grp per group. Returns the factor per group.
+    Triangular prisms (no stock finder exists for them): a track crosses several prisms per layer, so the layer's hit
+    position is the PE-weighted mean of their centres (prism_positions "weighted", as prism detectors reconstruct
+    it); "most_lit" keeps the stock rule (diagnostic: its position jumps between prisms and fails the slope cut)."""
     gi = np.searchsorted(groups, np.asarray(grp, np.int64))
     pet = np.asarray(pe_sides, np.float64).sum(1)
     order = np.lexsort((-pet, np.asarray(layer), gi))
@@ -201,6 +233,17 @@ def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min
     first = np.r_[True, (g_o[1:] != g_o[:-1]) | (l_o[1:] != l_o[:-1])]
     rows = order[first]                                         # one crossing per (group, layer), by group, layer
     x, y = finder_positions(dg, np.asarray(bar)[rows])
+    if dg.orient is not None and prism_positions == "weighted":
+        xa, ya = finder_positions(dg, np.asarray(bar))
+        gl = np.unique(np.stack([gi, np.asarray(layer)], 1), axis=0, return_inverse=True)[1].ravel()
+        w = np.maximum(pet, 1e-12)
+        sw, sx = np.zeros(gl.max() + 1), np.zeros(gl.max() + 1)
+        np.add.at(sw, gl, w)
+        np.add.at(sx, gl, w * xa)
+        x = (sx / sw)[gl[rows]]
+        y = ya[rows]
+    elif prism_positions not in ("weighted", "most_lit"):
+        raise ValueError("prism_positions must be 'weighted' or 'most_lit'")
     g = gi[rows]
     ng = len(groups)
     nl = np.bincount(g, minlength=ng)
@@ -284,7 +327,8 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
     pc = p_coincidence(mu, thr_g, k_g)
     if finder is not None:
         pc = pc * finder_factor(grp, layer, finder["bar"], pe_sides, finder["dg"], ug, k_g, cut_g["min_slope"],
-                                cut_g["max_slope"], cut_g["max_slope_diff"], cut_g["min_pe"])
+                                cut_g["max_slope"], cut_g["max_slope_diff"], cut_g["min_pe"],
+                                finder.get("prism_positions", "weighted"))
     gt = ug // nsec
     np.multiply.at(out, gt, 1.0 - pc)
     if group is None:
