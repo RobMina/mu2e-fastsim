@@ -218,11 +218,14 @@ def _slope_ok(gid, x, y, lo, hi, msd, ng):
     return ok & ~((smax - smin) > msd)
 
 
-def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min_pe):
+def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min_pe, prism_positions="weighted"):
     """Finder cuts the k-of-N rule leaves out, per (track, sector) group of `groups` (sorted keys of grp): the slope
     test on the most-lit crossed counter of each layer (if it fails and more than k layers are crossed, the first or
     the last layer may be dropped, as the finder may choose k of N) times P(cluster PE >= min_pe), Poisson about
-    the summed expected PE. lo, hi, msd, min_pe, k_grp per group. Returns the factor per group."""
+    the summed expected PE. lo, hi, msd, min_pe, k_grp per group. Returns the factor per group.
+    Triangular prisms (no stock finder exists for them): a track crosses several prisms per layer, so the layer's hit
+    position is the PE-weighted mean of their centres (prism_positions "weighted", as prism detectors reconstruct
+    it); "most_lit" keeps the stock rule (diagnostic: its position jumps between prisms and fails the slope cut)."""
     gi = np.searchsorted(groups, np.asarray(grp, np.int64))
     pet = np.asarray(pe_sides, np.float64).sum(1)
     order = np.lexsort((-pet, np.asarray(layer), gi))
@@ -230,6 +233,17 @@ def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min
     first = np.r_[True, (g_o[1:] != g_o[:-1]) | (l_o[1:] != l_o[:-1])]
     rows = order[first]                                         # one crossing per (group, layer), by group, layer
     x, y = finder_positions(dg, np.asarray(bar)[rows])
+    if dg.orient is not None and prism_positions == "weighted":
+        xa, ya = finder_positions(dg, np.asarray(bar))
+        gl = np.unique(np.stack([gi, np.asarray(layer)], 1), axis=0, return_inverse=True)[1].ravel()
+        w = np.maximum(pet, 1e-12)
+        sw, sx = np.zeros(gl.max() + 1), np.zeros(gl.max() + 1)
+        np.add.at(sw, gl, w)
+        np.add.at(sx, gl, w * xa)
+        x = (sx / sw)[gl[rows]]
+        y = ya[rows]
+    elif prism_positions not in ("weighted", "most_lit"):
+        raise ValueError("prism_positions must be 'weighted' or 'most_lit'")
     g = gi[rows]
     ng = len(groups)
     nl = np.bincount(g, minlength=ng)
@@ -313,7 +327,8 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
     pc = p_coincidence(mu, thr_g, k_g)
     if finder is not None:
         pc = pc * finder_factor(grp, layer, finder["bar"], pe_sides, finder["dg"], ug, k_g, cut_g["min_slope"],
-                                cut_g["max_slope"], cut_g["max_slope_diff"], cut_g["min_pe"])
+                                cut_g["max_slope"], cut_g["max_slope_diff"], cut_g["min_pe"],
+                                finder.get("prism_positions", "weighted"))
     gt = ug // nsec
     np.multiply.at(out, gt, 1.0 - pc)
     if group is None:

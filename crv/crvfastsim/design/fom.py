@@ -62,6 +62,7 @@ class FomConfig:
     coincidence_groups: tuple = ()   # (sector, group label) pairs: sectors searched together for coincidences, as
                                      # Offline's finder searches one sector type (sector_type_groups), each hit with
                                      # its own sector's cuts; () = every sector alone (veto.p_miss)
+    prism_finder_positions: str = "weighted"   # triangular prisms: the finder's layer position (veto.finder_factor)
     placement: object = None   # placement.PlacementConfig: lay the design out (layout.py) and place it in the
                                # detector envelope (placement.py), scoring every placed variant; None = module.build
                                # on the stock sector positions, no envelope
@@ -163,10 +164,11 @@ def _stock_required(cuts):
     return {n: int(c.coincidence_layers) for n, c in cuts.items()}
 
 
-def finder_config(dg, cuts, bars):
+def finder_config(dg, cuts, bars, prism_positions="weighted"):
     """veto.p_miss `finder` argument: the sector cuts' slope window, slope difference and minimum cluster PE."""
     names = dg.sector_names
-    return dict(dg=dg, bar=bars, min_slope=np.array([cuts[n].min_slope for n in names], float),
+    return dict(dg=dg, bar=bars, prism_positions=prism_positions,
+                min_slope=np.array([cuts[n].min_slope for n in names], float),
                 max_slope=np.array([cuts[n].max_slope for n in names], float),
                 max_slope_diff=np.array([cuts[n].max_slope_diff for n in names], float),
                 min_pe=np.array([cuts[n].min_cluster_pes for n in names], float))
@@ -320,7 +322,8 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     k = np.array([V.required_layers(int(dg.n_layers[s]), req[nm], design.coincidence_layers, design.spare_layers)
                   for s, nm in enumerate(names)])
     pm, (gt, gs, pc) = V.p_miss(n, idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
-                                finder_config(dg, ctx.cuts, idx[:, 1]) if cfg.finder_cuts else None,
+                                finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions)
+                                if cfg.finder_cuts else None,
                                 V.group_index(names, groups))
     covered = np.zeros(n, bool)
     covered[idx[:, 0]] = True

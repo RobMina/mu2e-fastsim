@@ -211,6 +211,8 @@ def run(argv=None):
     p.add_argument("--table-mode", default="scaled", choices=("scaled", "native"),
                    help="optics: stock tables scaled to the counter, or the counters' own tables (--native-lookup-dir)")
     p.add_argument("--native-lookup-dir", default="", help="the design counters' own tables (table mode native)")
+    p.add_argument("--prism-finder-positions", default="weighted", choices=("weighted", "most_lit"),
+                   help="triangular prisms: the finder's layer position (PE-weighted mean, or the stock most-lit counter)")
     p.add_argument("--no-finder-cuts", action="store_true",
                    help="diagnostic: k-of-N and threshold only (FomConfig.finder_cuts False)")
     p.add_argument("--native-model-scale", type=float, default=None,
@@ -224,7 +226,7 @@ def run(argv=None):
     cfg = fom.FomConfig(optics=O.OpticsConfig(pe_scale=a.pe_scale, **native),
                         deadtime=DT.DeadtimeConfig(kappa=a.kappa, f_acc=a.f_acc, beta=a.beta),
                         aging_c1=a.aging_c1, aging_ref=a.aging_ref, cost_weights=cost_weights(a.cost_weights),
-                        finder_cuts=not a.no_finder_cuts,
+                        finder_cuts=not a.no_finder_cuts, prism_finder_positions=a.prism_finder_positions,
                         placement=placement_config(a.place_policy, a.place_stagger_max, a.place_clearance,
                                                    a.place_max_trim, a.place_max_shift, a.place_remedies),
                         coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters))

@@ -307,3 +307,17 @@ def test_interlocked_sector_chain(tmp_path):
         np.add.at(tot, idx[m, 0], np.linalg.norm(pos[m, 3:] - pos[m, :3], axis=1))
         thin = (tot < 0.2 * t).sum() * 0.1
         assert (thin > 8.0) if want_thin else (thin < 5.0), (lock, thin)
+
+
+def test_prism_finder_positions(counters):
+    """The finder's layer position for prisms: PE-weighted over the crossed prisms (default) passes at least as many
+    slope tests as the stock most-lit counter; rectangles do not depend on it."""
+    mu = _muons(3000)
+    w = F.evaluate(TRI, mu, _native_ctx(counters), NATIVE)
+    m = F.evaluate(TRI, mu, _native_ctx(counters), F.FomConfig(optics=NATIVE.optics, prism_finder_positions="most_lit"))
+    assert w["inefficiency"] <= m["inefficiency"] + 1e-12
+    rect = M.Design(n_layers=4, thickness=30.0, width=42.38)
+    a = F.evaluate(rect, mu, _native_ctx(counters, tri=False), NATIVE)
+    b = F.evaluate(rect, mu, _native_ctx(counters, tri=False),
+                   F.FomConfig(optics=NATIVE.optics, prism_finder_positions="most_lit"))
+    assert a["inefficiency"] == b["inefficiency"]

@@ -53,7 +53,11 @@ boxes for the slab crossings, the placement and the FEB boxes; `veto.clip_prisms
 
 The layer response is the existing same-plus-adjacent sum: the two prisms a track crosses in a layer are neighbouring
 counters, and the finder adds the PE of a counter and its neighbours, so the layer PE per end is their sum (no
-per-counter threshold, which would lose the light split between the two prisms). Cost: a prism has half its box's
+per-counter threshold, which would lose the light split between the two prisms). The finder's slope test uses one
+position per layer: for prisms (no stock finder exists) it is the PE-weighted mean of the crossed prisms' centres
+(`FomConfig.prism_finder_positions="weighted"`, as prism detectors reconstruct it); the stock most-lit-counter rule
+(`"most_lit"`) jumps between the several prisms an inclined track crosses and fails the slope cut far more often.
+`interlock=True` continues the prism pattern across module, filler and closed-up sector boundaries. Cost: a prism has half its box's
 scintillator, one fiber and one channel per read-out end. Deadtime: the prism volume and half-base area enter the
 singles and correlated terms; the model is not calibrated for prisms (nor in k). Offline has no triangular counter:
 the placed counters text describes the module boxes only.
