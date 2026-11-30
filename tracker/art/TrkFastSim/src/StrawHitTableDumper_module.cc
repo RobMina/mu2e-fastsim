@@ -118,7 +118,11 @@ class StrawHitTableDumper : public art::EDAnalyzer {
   std::vector<double> kgrid_, hpvs0_, wpres0_, wpres200_, totdt_, totde_;
   std::vector<double> dtgrid_, rdrift_, dvel_, sderr_, uderr_;   // driftInfo(dt, phi=0) on a dt grid (KKLine drift residual)
   std::vector<double> wcalx_, wcaly_, wcalz_, whvx_, whvy_, whvz_;  // wire ends (cal, hv) per straw: KKLine signal lines
+  // aligned straw axis per straw (Straw::strawPosition / strawDirection / strawEnd): KinKal material crossings
+  std::vector<double> smidx_, smidy_, smidz_, sdirx_, sdiry_, sdirz_;
+  std::vector<double> scalx_, scaly_, scalz_, shvx_, shvy_, shvz_;
   double tdcLSB_, adcLSB_, totLSB_, gain_, eionq_, pmpavg_, rout_;
+  double rin_, wallt_, outmetal_, inmetal1_, inmetal2_, wirer_, wireplate_;  // StrawProperties
   int npre_;
 };
 
@@ -210,11 +214,16 @@ void StrawHitTableDumper::beginJob() {
            {"kgrid", &kgrid_}, {"hpv_s0", &hpvs0_}, {"wpres0", &wpres0_}, {"wpres200", &wpres200_},
            {"totdt", &totdt_}, {"totde", &totde_}, {"dtgrid", &dtgrid_}, {"rdrift", &rdrift_}, {"dvel", &dvel_},
            {"sderr", &sderr_}, {"uderr", &uderr_}, {"wcalx", &wcalx_}, {"wcaly", &wcaly_}, {"wcalz", &wcalz_}, {"whvx", &whvx_},
-           {"whvy", &whvy_}, {"whvz", &whvz_}})
+           {"whvy", &whvy_}, {"whvz", &whvz_}, {"smidx", &smidx_}, {"smidy", &smidy_}, {"smidz", &smidz_},
+           {"sdirx", &sdirx_}, {"sdiry", &sdiry_}, {"sdirz", &sdirz_}, {"scalx", &scalx_}, {"scaly", &scaly_},
+           {"scalz", &scalz_}, {"shvx", &shvx_}, {"shvy", &shvy_}, {"shvz", &shvz_}})
     cond_->Branch(n, v);
   for (auto [n, v] : std::vector<std::pair<const char*, double*>>{
            {"tdcLSB", &tdcLSB_}, {"adcLSB", &adcLSB_}, {"totLSB", &totLSB_}, {"strawGain", &gain_},
-           {"eionPerQ", &eionq_}, {"pmpScaleAvg", &pmpavg_}, {"strawOuterRadius", &rout_}})
+           {"eionPerQ", &eionq_}, {"pmpScaleAvg", &pmpavg_}, {"strawOuterRadius", &rout_},
+           {"strawInnerRadius", &rin_}, {"strawWallThickness", &wallt_}, {"outerMetalThickness", &outmetal_},
+           {"innerMetal1Thickness", &inmetal1_}, {"innerMetal2Thickness", &inmetal2_}, {"wireRadius", &wirer_},
+           {"wirePlateThickness", &wireplate_}})
     cond_->Branch(n, v);
   cond_->Branch("nADCPreSamples", &npre_);
 }
@@ -227,6 +236,10 @@ void StrawHitTableDumper::dumpConditions(art::Event const& e) {
   tdcLSB_ = sele.tdcLSB(); adcLSB_ = srep.adcLSB(); totLSB_ = srep.totLSB(); npre_ = srep.nADCPreSamples();
   gain_ = srep.strawGain(); eionq_ = srep.ionizationEnergy(1.0); pmpavg_ = srep.peakMinusPedestalEnergyScale();
   rout_ = tt.strawOuterRadius();
+  auto const& sp = tt.strawProperties();
+  rin_ = sp.strawInnerRadius(); wallt_ = sp.strawWallThickness(); outmetal_ = sp.outerMetalThickness();
+  inmetal1_ = sp.innerMetal1Thickness(); inmetal2_ = sp.innerMetal2Thickness(); wirer_ = sp.wireRadius();
+  wireplate_ = sp.wirePlateThickness();
   TrkTypes::TDCValues tdc0{0, 0};
   for (auto const& straw : tt.getStraws()) {
     StrawId sid = straw.id();
@@ -247,6 +260,14 @@ void StrawHitTableDumper::dumpConditions(art::Event const& e) {
     auto const wh = straw.wireEnd(StrawEnd::hv);
     wcalx_.push_back(wc.x()); wcaly_.push_back(wc.y()); wcalz_.push_back(wc.z());
     whvx_.push_back(wh.x()); whvy_.push_back(wh.y()); whvz_.push_back(wh.z());
+    auto const sm = straw.strawPosition();
+    auto const sd = straw.strawDirection();
+    auto const sc = straw.strawEnd(StrawEnd::cal);
+    auto const sh = straw.strawEnd(StrawEnd::hv);
+    smidx_.push_back(sm.x()); smidy_.push_back(sm.y()); smidz_.push_back(sm.z());
+    sdirx_.push_back(sd.x()); sdiry_.push_back(sd.y()); sdirz_.push_back(sd.z());
+    scalx_.push_back(sc.x()); scaly_.push_back(sc.y()); scalz_.push_back(sc.z());
+    shvx_.push_back(sh.x()); shvy_.push_back(sh.y()); shvz_.push_back(sh.z());
   }
   auto const& s0 = tt.getStraws().front();
   for (int i = 0; i <= 1200; ++i) {

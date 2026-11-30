@@ -561,3 +561,12 @@ host in 4 copies instead of about 170, and W8 turns device loops on. Second job,
 
 Device loops on and off give the same decisions on the GPU, bit for bit, and the same as the CPU: 39,000 events x 21
 paths in each dtype.
+
+## Data provenance (track fit)
+
+`data/ElementsList.data`, `data/IsotopesList.data` and `data/MaterialsList.data` are Mu2e Offline v13_41_01's
+`TrackerConditions/data` material lists (Apache License 2.0), unchanged: the material database that KinKal's MatEnv
+reads for the trigger track fit (GeometryService KinKalMaterial). `data/TrainBkgTrigger.dat` is Offline v13_41_01's
+`Mu2eKinKal/data/TrainBkgTrigger.dat` (Apache License 2.0), unchanged: the weights of the BkgANNSHU hit classifier
+of the trigger fits' last extension meta-iteration. All four are read by the LoopHelixFit transcription
+(`tests/kinkal_reference.py`).
