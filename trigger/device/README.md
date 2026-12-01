@@ -382,8 +382,8 @@ A fit lane is one helix seed; lanes run one after the other inside the device ca
 vectorise across seeds). Capacities with `overflow` bits per path (`:kfoverflow`): 96 straw hits per fit (the replays reach 91),
 160 field domains (146) and 264 trajectory pieces (155). `err` bits (`:kferr`) flag stock behaviour the port does not reproduce (a field point
 on a map's last grid plane, the 'range' path, a loop past its cap, an untranscribed hit state). The HelixSeed status
-word of the saved seeds is the finder's constant one (RobustHelixFinder: its converged word; the circle / phi-z
-convergence bits of the other ~10% of stock tpr seeds differ, which no filter reads).
+word (copied into the KalSeed's) is the finders' constant word of a saved seed, and for RobustHelixFinder that word
+plus the circle / phi-z / helix convergence bits of its fit (`rhelix.py` returns them).
 
 ### Calorimeter paths
 

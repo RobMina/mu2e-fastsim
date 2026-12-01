@@ -28,9 +28,8 @@ CPR_CLUSTERS = 32             # calo-cluster slots of the cpr time peaks (fixed,
 CALO_KEYS = ("valid", "sipm", "t0", "peakpos", "wf_len", "s0", "s1", "s2", "s3", "s_peak", "n")
 # the LoopHelixFit instances of the kalfit option, by the family of their helix seeds
 KF_FAMILY_KEY = {"tpr": "rhf", "apr": "ahf", "cpr": "chf", "mpr": "mpr"}
-# HelixSeed status words of the saved seeds (HelixOK and the finder's algorithm bit; RobustHelixFinder also records
-# its fit state, here its converged word, which ~90% of the stock tpr seeds carry: the other words differ in the
-# circle / phi-z convergence bits only, which no filter reads)
+# HelixSeed status words of the saved seeds (HelixOK and the finder's algorithm bit); the tpr seeds' word comes from
+# the RobustHelixFinder port (rhelix.py: its fit's convergence bits), this one is not used for them
 KF_HELIX_STATUS = {"tpr": 264143, "apr": 16777224, "cpr": 524296, "mpr": 33554440}
 
 
@@ -288,7 +287,7 @@ class Chain:
                 if fam == "mpr":
                     tc = tcs[self.plan[name]["tc"]]
                     ci = jnp.clip(hx["cluster"], 0, tc["t0"].shape[1] - 1)
-                    t0 = jnp.take_along_axis(jnp.asarray(tc["t0"]), ci, axis=1)
+                    t0 = hx["t0"]
                     calo_i = (jnp.take_along_axis(jnp.asarray(tc["calo"]), ci, axis=1) if "calo" in tc else
                               jnp.full((E, KS), -1, jnp.int32))
                 elif fam == "cpr":
@@ -300,7 +299,8 @@ class Chain:
                     calo_i = hx["kf_calo"]
                 sd = {"ok": hx["ok"], "hits": hx["hits"], "radius": hx["R"], "lambda": hx["lambda"], "fz0": hx["fz0"],
                       "rcent": hx["rcent"], "fcent": hx["fcent"], "t0": t0, "helicity": hx["helicity"],
-                      "calo": calo_i, "status": jnp.full((E, KS), KF_HELIX_STATUS[fam], jnp.int64)}
+                      "calo": calo_i, "status": (jnp.asarray(hx["kf_status"]).astype(jnp.int64) if "kf_status" in hx
+                                                 else jnp.full((E, KS), KF_HELIX_STATUS[fam], jnp.int64))}
                 clx = cl if cl is not None else {"disk": jnp.zeros((E, 1), jnp.int32), "cog_x": jnp.zeros((E, 1)),
                                                  "cog_y": jnp.zeros((E, 1)), "time": jnp.zeros((E, 1), jnp.float32)}
                 ln, (ev, sk), n, lovf = kinkal.device_lanes(sh, {**ph, "pind": pind}, sd, clx, kt[ksf], E * KS)
@@ -348,7 +348,8 @@ class Chain:
             np.bitwise_or.at(err_e, ev[:n], err[:n])
             aux[name + ":kferr"] = err_e
         if self.debug:
-            diag = {**diag, "kf": {k: {"ev": v[3], "slot": v[4], "n": v[5], **v[7]} for k, v in res.items()}}
+            diag = {**diag, "kf": {k: {"ev": v[3], "slot": v[4], "n": v[5], **v[7]} for k, v in res.items()},
+                    "kf_lanes": {k: v[0] for k, v in kfl.items()}}
         return out, aux, diag
 
     def _plan_tracker(self, name, p, ps):
@@ -511,7 +512,7 @@ class Chain:
             seeds, _ = rhelix.helices({k: v for k, v in ph.items() if k != "df_err"}, tcx, clx, s)
             hx = rhelix.merge(seeds, ph["x"].shape[1], ms, self.fz)
             hxs[("rhf", mlbl)] = {**hx, "overflow": seeds["overflow"],
-                                  **({"kf_calo": seeds["calo"]} if self.kf_paths else {})}
+                                  **({"kf_calo": seeds["calo"], "kf_status": seeds["status"]} if self.kf_paths else {})}
         if self.cpr_tp:                              # cpr: CalTimePeakFinder on the panel hits and calo clusters
             for lbl, s in self.cpr_tp.items():
                 pk = cprmod.time_peaks(ph, cl, s)

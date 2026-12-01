@@ -264,7 +264,7 @@ def test_kalseeds_bit_exact(dump, kkbf):
 # ---------------------------------------------------------------- the JAX port (trigger/device/kinkal.py)
 def _jit_strict(fn):
     """fn under exact.strict inside the jit, its guard source a traced argument (a constant would fold the guard)."""
-    import jax
+    jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     from trigger.device import kinkal as KJ
 
@@ -278,7 +278,7 @@ def _jit_strict(fn):
 
 @pytest.fixture(scope="module")
 def x64():
-    import jax
+    jax = pytest.importorskip("jax")
     old = jax.config.jax_enable_x64
     jax.config.update("jax_enable_x64", True)
     yield
@@ -351,7 +351,7 @@ def test_jax_field_vs_reference(x64):
 def test_jax_kalseeds_vs_stock(dump, precision):
     """The device fit on the first dump events: every stored field of every stock KalSeed bit for bit, no KalSeed
     where stock has none, no overflow; in either precision of the chain (the port runs in float64 either way)."""
-    import jax
+    jax = pytest.importorskip("jax")
     from trigger.device import calogeom, kinkal as KJ, menu, run as R
     from trigger.device.bfield import BZ0
     old = jax.config.jax_enable_x64

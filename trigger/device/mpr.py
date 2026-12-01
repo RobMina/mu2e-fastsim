@@ -454,7 +454,8 @@ def _helix(h, cx, cy, r, chits, hel, s):
     fat, fbt = _ls_fit(h["z"], h["time"], jnp.ones_like(h["z"]), m)
     ok = alive & ~(_d(jnp.abs(fa)) < 1e-3) & ~(_d(jnp.abs(fat)) < 1e-3) & _isnormal(fa) & _isnormal(fat)
     m = m & ok
-    return {"nsh": jnp.sum(jnp.where(m, h["nsh"], 0)), "mask": m, "cx": cx, "cy": cy, "r": r, "fa": fa, "fb": fb}
+    return {"nsh": jnp.sum(jnp.where(m, h["nsh"], 0)), "mask": m, "cx": cx, "cy": cy, "r": r, "fa": fa, "fb": fb,
+            "fbt": fbt}
 
 
 # --- one time cluster -------------------------------------------------------------------------------------------------
@@ -498,7 +499,8 @@ def _cluster(h, members, s):
         edep = _f(_d(es) / (_d(jnp.sum(jnp.where(bm, hp["nsh"], 0))) + 1e-10))
         ok = ~stopped & (bn >= s["minnsh"]) & ~((zlast - zfirst) < s["mindz"]) & ~(edep > s["maxedep"])
         outs.append({"ok": ok, "hel": jnp.where(use_pos, 1, -1), "nsh": bn, "mask": (bm & ok)[rank], "rank": rank,
-                     "cx": best["cx"], "cy": best["cy"], "r": best["r"], "fa": best["fa"], "fb": best["fb"]})
+                     "cx": best["cx"], "cy": best["cy"], "r": best["r"], "fa": best["fa"], "fb": best["fb"],
+                     "fbt": best["fbt"]})
     out = jax.tree.map(lambda *a: jnp.stack(a), *outs)
     return {**out, "fallback": fallback}
 
@@ -666,6 +668,7 @@ def _event(h, per, idx, s, ms, fz):
             "hitratio": nsh.astype(F32) / expected, "tandip": jnp.abs(lam) / R,
             # for the KalSeed fit (kinkal.device_lanes): fz0, the seed's hits in HelixSeed::hits() order, its cluster
             "fz0": rh["fz0"], "hits": jnp.where(valid, hit, -1).astype(jnp.int32),
+            "t0": cat["fbt"],                                   # HelixSeed::_t0: the z-t fit intercept (fitb_zt_)
             "cluster": ((jnp.arange(2 * n) % n) // per["ok"].shape[1]).astype(jnp.int32)}
 
 
