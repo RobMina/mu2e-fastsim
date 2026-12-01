@@ -148,6 +148,7 @@ class Chain:
         self.rhfs = {}                           # MergeHelices label -> (RobustHelixFinder label, settings, merge)
         self.chfs = {}                           # MergeHelices label -> (CalHelixFinder label, settings) (cpr paths)
         self.chf_geom = None                     # CalHelixFinder geometry inputs (calhelix.geometry)
+        self.cgeo = None                         # calo disk origins / disp (the mpr finder's calo cluster position)
         # TrigFlagPH (DeltaFinder port, opt-in): its flags replace the panel hits' for every stage that reads them
         self.df = None
         if deltafinder:
@@ -187,6 +188,7 @@ class Chain:
             if calib.get("useDb"):
                 raise ValueError("cpr, tz and tc_calo need calCalib from the configuration (useDb false)")
             geo = calogeom.build()
+            self.cgeo = {"origin": geo["origin"], "disp": geo["disp"]}
             self.calo_s = calo.settings(self.mods["CaloHitMakerFast"], self.mods["CaloClusterFast"], calib, geo)
             if compact:
                 raise ValueError("cpr and tz paths run on the one-call path only (compact=False)")
@@ -540,7 +542,7 @@ class Chain:
         kfres = None
         if self.kf_paths:
             kfres = ("pending", sh, pind, cl, kt)
-        return self._paths(batch, sh, ph, tcs, hxs, kfres)
+        return self._paths(batch, sh, ph, tcs, hxs, kfres, cl=cl if self.tc_calo else None)
 
     def _tc_groups(self):
         """Time-cluster producers grouped by their settings apart from the pitch, in label order."""
@@ -634,7 +636,7 @@ class Chain:
                 hxs[key] = self._fh(ph, tcs[key[0]], key=key, k=k)
         jax.block_until_ready(self._fpp(b, sh, ph, tcs, hxs))
 
-    def _paths(self, batch, sh, ph, tcs, hxs, kfres=None):
+    def _paths(self, batch, sh, ph, tcs, hxs, kfres=None, cl=None):
         out, aux = {}, {}
         if "df_err" in ph:                       # events where DeltaFinder reaches a case stock leaves undefined
             aux["TrigFlagPH:err"] = ph["df_err"]
@@ -649,7 +651,7 @@ class Chain:
             hxs = dict(hxs)
             for lbl, (sm, mm) in self.mprs.items():
                 tcl = self.mods[lbl]["TimeClusterCollection"]
-                hxs[("mpr", lbl)] = mpr.helices(ph, tcs[tcl], sm, mm, self.fz)
+                hxs[("mpr", lbl)] = mpr.helices(ph, tcs[tcl], sm, mm, self.fz, cl=cl, cgeo=self.cgeo)
         kf, kfl = {}, None
         if kfres is not None:                    # kalfit: the fit lanes (the fits run per instance, _kf_finish)
             _, sh_k, pind, cl_k, kt = kfres

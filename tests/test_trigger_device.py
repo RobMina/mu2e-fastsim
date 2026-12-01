@@ -921,3 +921,56 @@ def test_mpr_cluster_matches_the_stock_walk():
                 g, r = np.float32(got[{"x": "cx", "y": "cy"}.get(k, k)][c, it]), np.float32(w[k])
                 assert g == r, f"{c} {it} {k}: {g!r} != {r!r}"
     assert kept >= 6
+
+
+def test_mpr_cluster_with_calo_cluster_matches_the_stock_walk():
+    """As test_mpr_cluster_matches_the_stock_walk, with the time cluster's calo cluster in the finder where stock uses
+    it (energyDep > CaloClusterMinE: the circle's and helix's straw-hit counts with CaloClusterWeight, init_dzdp's
+    count, the z-phi and z-t fits): calo clusters on the helix at the calorimeter z, off it, and below the energy cut."""
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+    sys_path = str(Path(__file__).parent)
+    if sys_path not in sys.path:
+        sys.path.insert(0, sys_path)
+    import mpr_reference as ref
+    from trigger.device import mpr
+    s = mpr.settings(MPR_CFG)
+    rng = np.random.default_rng(37)
+    L = 48
+    cases, ccs = [], []
+    for c in range(16):
+        hel = 1 if c % 2 else -1
+        cx, cy, R, lam, fz0 = (rng.uniform(-150, 150), rng.uniform(-150, 150), rng.uniform(200, 320),
+                               hel * rng.uniform(170, 300), rng.uniform(0, 6))
+        cases.append(_mpr_cluster(rng, L, [(cx, cy, R, lam, fz0)], order="random" if c % 3 == 0 else "tc"))
+        zc = 1780.0 + rng.normal(0, 30)                          # the calorimeter front face, tracker frame
+        ph = fz0 + zc / lam + (0.0 if c % 4 else rng.uniform(0.5, 2.0))   # every 4th off the helix in phi
+        tx, ty = cx + R * np.cos(ph) + rng.normal(0, 5), cy + R * np.sin(ph) + rng.normal(0, 5)
+        ccs.append({"on": bool(c % 8 != 5), "cogx": float(tx) + 1e-3, "cogy": float(ty) - 1e-3, "tx": float(tx),
+                    "ty": float(ty), "tz": float(zc), "time": np.float32(600 + zc / 250 + rng.normal(0, 1))})
+    hs = {k: jnp.asarray(np.stack([c[0][k] for c in cases])) for k in cases[0][0]}
+    ms = jnp.asarray(np.stack([c[1] for c in cases]))
+    cs = {k: jnp.asarray(np.array([c[k] for c in ccs])) for k in ccs[0]}
+    cs["time"] = cs["time"].astype(jnp.float32)
+
+    def one(h, m, cc):
+        with mpr.strict(h["upanel"]):
+            return mpr._cluster(h, m, s, cc)
+    got = jax.tree.map(np.asarray, jax.jit(jax.vmap(one))(hs, ms, cs))
+    kept = with_calo = 0
+    for c, (h, m) in enumerate(cases):
+        want = ref.find_helices_in_tc(h, list(np.flatnonzero(m)), s, ccs[c])
+        want += [None] * (s["niter"] - len(want))
+        for it, w in enumerate(want):
+            assert bool(got["ok"][c, it]) == (w is not None), (c, it)
+            if w is None:
+                continue
+            kept += 1
+            with_calo += ccs[c]["on"]
+            assert int(got["hel"][c, it]) == w["hel"] and int(got["nsh"][c, it]) == w["nsh"], (c, it)
+            assert sorted(np.flatnonzero(got["mask"][c, it]).tolist()) == w["hits"], (c, it)
+            for k in ("x", "y", "r", "fa", "fb", "fbt"):
+                g, r = np.float32(got[{"x": "cx", "y": "cy"}.get(k, k)][c, it]), np.float32(w[k])
+                assert g == r, f"{c} {it} {k}: {g!r} != {r!r}"
+    assert kept >= 8 and with_calo >= 5

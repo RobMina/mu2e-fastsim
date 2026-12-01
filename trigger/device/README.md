@@ -91,7 +91,11 @@ finder come out as in stock:
   binning, `polyAtan2`'s `+ M_PI`, `HelixTool`'s loop count, `LsqSums4`), and the float `cos` / `sin` where stock calls
   them;
 - no fused multiply-add: XLA contracts `a*b + c` on CPU and no flag turns that off, so each product passes through a
-  bitwise guard that the compiler cannot fold.
+  bitwise guard that the compiler cannot fold;
+- the time cluster's calo cluster (with the calo clusters of `Chain(tc_calo=True)`): above `CaloClusterMinE` it
+  adds `CaloClusterWeight` to the circle's and the helix's straw-hit counts and to init_dzdp's, and a point to the
+  z-phi and z-t fits, as stock does; the merged seeds carry fz0, their hits, t0 (the z-t fit intercept, as
+  HelixSeed::_t0) and their cluster for the track fit.
 
 These hold in both precisions; `float32` / `float64` change only the inputs. `tests/mpr_reference.py` is a literal
 transcription of `findHelicesInTC` with these semantics, and the unit test requires the port to match it bit for bit.
