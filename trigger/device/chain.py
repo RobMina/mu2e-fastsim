@@ -332,7 +332,8 @@ class Chain:
         for ksf, (lanes, ev, sk, n, lovf) in kfl.items():
             if ksf not in self._kfit:
                 self._kfit[ksf] = jax.jit(lambda l, a, m, k=ksf: self._kf_fit(k, l, a, m))
-            ps, ovf, err, dg = self._kfit[ksf](lanes, kt[ksf], n)
+            with jax.enable_x64(True):              # the fit's float64 steps, in either precision (only 32-bit arrays
+                ps, ovf, err, dg = self._kfit[ksf](lanes, kt[ksf], n)    # cross this call)
             ev, n = np.asarray(ev), int(n)
             res[ksf] = (jax.device_get(ps), np.asarray(ovf), np.asarray(err), ev, np.asarray(sk), n, bool(lovf), dg)
         for name, (ksf, _, fset) in sorted(self.kf_paths.items()):

@@ -1667,7 +1667,8 @@ def _bk_rolled(mat):
         colm = jnp.where(below, col, -1.0)
         lam = jnp.maximum(jnp.max(colm), 0.0)
         # first strictly greater element from 0: argmax of the masked values (ties: the first)
-        p = jnp.where(lam > 0, jnp.argmax(colm), j + 1).astype(I32)
+        first = jnp.min(jnp.where(colm == jnp.max(colm), jnp.arange(n), n))          # argmax: the first maximum
+        p = jnp.where(lam > 0, first, j + 1).astype(I32)
         zero = lam == 0
         ajj = L[j, j]
         c1 = jnp.abs(ajj) >= _g(lam * alpha)
