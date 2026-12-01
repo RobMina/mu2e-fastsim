@@ -663,7 +663,10 @@ def _event(h, per, idx, s, ms, fz):
             "R": R, "rcent": rh["rcent"], "fcent": rh["fcent"], "lambda": lam,
             "p": _m(jnp.sqrt(_m(R, R) + _m(lam, lam)), MM2MEV), "pt": _m(R, MM2MEV), "d0": rh["rcent"] - R,
             "chi2xy": chixy, "chi2zphi": chizphi, "nsh": nsh.astype(F32), "nloops": nloops,
-            "hitratio": nsh.astype(F32) / expected, "tandip": jnp.abs(lam) / R}
+            "hitratio": nsh.astype(F32) / expected, "tandip": jnp.abs(lam) / R,
+            # for the KalSeed fit (kinkal.device_lanes): fz0, the seed's hits in HelixSeed::hits() order, its cluster
+            "fz0": rh["fz0"], "hits": jnp.where(valid, hit, -1).astype(jnp.int32),
+            "cluster": ((jnp.arange(2 * n) % n) // per["ok"].shape[1]).astype(jnp.int32)}
 
 
 def helices(ph, tc, s, ms, fz):

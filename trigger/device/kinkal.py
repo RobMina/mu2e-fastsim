@@ -68,7 +68,7 @@ CONVERGED, UNCONVERGED, LOWNDOF, GAPDIV, PARDIV, CHIDIV, OUTSIDEMAP, FAILED, UNP
 FWD, BWD = 1, -1
 STRAW_LEVEL = 5
 NH = 96                      # straw hits per fit (more: overflow bit 1)
-ND = 40                      # field domains per fit (more: overflow bit 4)
+ND = 160                     # field domains per fit (more: overflow bit 4; the reference reaches 146 on cosmics)
 NP = NH + ND + 8             # fit-trajectory pieces (more: overflow bit 2)
 NIT = 4                      # per-fit loop cap multiplier for the unbounded stock loops (err bit 4)
 OVF_HITS, OVF_PIECES, OVF_DOMAINS = 1, 2, 4
@@ -90,12 +90,39 @@ def _dv(a, b):
     return _g(a / jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(b, it) | z, dt))
 
 
+def _opaque(c, like):
+    """The constant c as a per-element value the compiler cannot see through (bits ORed with an opaque zero)."""
+    like = jnp.asarray(like, F64)
+    z = jnp.minimum(jnp.abs(jax.lax.bitcast_convert_type(like, I64) >> 1), 0)
+    cb = jnp.broadcast_to(jnp.asarray(c, F64), like.shape)
+    return jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(cb, I64) | z, F64)
+
+
+def _pow(a, b):
+    """pow(a, b) as libm computes it: XLA rewrites a power with a constant operand (x^3 as products, 10^y via exp), so
+    both operands are made opaque per element."""
+    a, b = jnp.asarray(a, F64), jnp.asarray(b, F64)
+    shp = jnp.broadcast_shapes(a.shape, b.shape)
+    a, b = jnp.broadcast_to(a, shp), jnp.broadcast_to(b, shp)
+    return _g(jnp.power(_opaque(a, b), _opaque(b, a)))
+
+
 def _sqrt(x):
     return _g(jnp.sqrt(x))
 
 
 def _f(x):
-    return jnp.asarray(x).astype(F32)
+    """float(x) as C++ rounds it, subnormal floats included: XLA's CPU conversion flushes a double below FLT_MIN to
+    zero, so that range is rounded by hand (|x| / 2^-149 to the nearest integer, ties to even, as the float's bits)."""
+    x = jnp.asarray(x)
+    y = x.astype(F32)
+    if x.dtype != F64:
+        return y
+    a = jnp.abs(x)
+    sub = (a < 2.0 ** -126) & (a > 0)
+    m = jnp.round(jnp.where(sub, a, 0.0) * 2.0 ** 149).astype(I32)
+    bits = m | jnp.where(x < 0, jnp.int32(-2 ** 31), jnp.int32(0))
+    return jnp.where(sub, jax.lax.bitcast_convert_type(bits, F32), y)
 
 
 def _d(x):
@@ -1246,9 +1273,9 @@ def _xi(M, beta, pathlen):
 def _density_correction(M, bg2):
     twoln10 = 2.0 * math.log(10.)
     x = _dv(jnp.log(bg2), twoln10)
-    lowx = (_g(M["delta0"] * jnp.power(10.0, _g(2 * (x - M["x0"])))) if M["delta0"] > 0 else jnp.zeros_like(x))
+    lowx = (_g(M["delta0"] * _pow(10.0, _g(2 * (x - M["x0"])))) if M["delta0"] > 0 else jnp.zeros_like(x))
     delta = _g(twoln10 * x) - M["bigc"]
-    delta = jnp.where(x < M["x1"], delta + _g(M["afactor"] * jnp.power(M["x1"] - x, M["mpower"])), delta)
+    delta = jnp.where(x < M["x1"], delta + _g(M["afactor"] * _pow(M["x1"] - x, M["mpower"])), delta)
     return jnp.where(x < M["x0"], lowx, delta)
 
 
@@ -2910,7 +2937,7 @@ def iterate(Z, X, K, c, it, prev, S, R, D, SM, maps):
     st = jnp.where(fail, FAILED, st).astype(I32)
     usable = (st == CONVERGED) | (st == UNCONVERGED)
     Z3 = jax.lax.cond(usable, lambda a: update_references(a[0], X, a[1], K, maps), lambda a: a[0], (Z2, ptraj))
-    return Z3, st, chi, ndof, fail, ovx | ovk
+    return Z3, st, chi, ndof, fail, (jnp.where(ovx, OVF_DOMAINS, 0) | jnp.where(ovk, OVF_PIECES, 0)).astype(I32)
 
 
 def _pt_t0(T):
@@ -3146,21 +3173,23 @@ def fit_one(X, S, R, D, SM, maps):
 
         z = jnp.zeros((), bool)
         Z, gb, okb, ovb = jax.lax.cond(boundary, ext, lambda Z: (Z, jnp.asarray(True), jnp.asarray(True), z), Z)
-        done = ~usable | fail | ovf | endall | (boundary & ~okb) | (c["n"] >= NIT * 16)
-        res = usable & ~fail & ~ovf & ~(boundary & ~okb)
+        done = ~usable | fail | (ovf != 0) | endall | (boundary & ~okb) | (c["n"] >= NIT * 16)
+        res = usable & ~fail & (ovf == 0) & ~(boundary & ~okb)
         return {"Z": Z, "mi": nmi.astype(I32), "it": nit.astype(I32), "done": done, "ok": res, "st": st,
-                "chi": chi, "ndof": ndof, "prev": (chi, ndof), "ovf": c["ovf"] | ovf | ovb,
+                "chi": chi, "ndof": ndof, "prev": (chi, ndof),
+                "ovf": (c["ovf"] | ovf | jnp.where(ovb, OVF_DOMAINS, 0)).astype(I32),
                 "loopcap": c["n"] + 1 >= NIT * 16, "n": c["n"] + 1}
 
     c0 = {"Z": Z, "mi": jnp.asarray(0, I32), "it": jnp.asarray(0, I32), "done": ~start, "ok": jnp.asarray(False),
           "st": jnp.asarray(UNFIT, I32), "chi": jnp.zeros((), F64), "ndof": jnp.asarray(-6, I32),
-          "prev": (jnp.zeros((), F64), jnp.asarray(-6, I32)), "ovf": ovd, "loopcap": jnp.asarray(False),
+          "prev": (jnp.zeros((), F64), jnp.asarray(-6, I32)), "ovf": jnp.where(ovd, OVF_DOMAINS, 0).astype(I32),
+          "loopcap": jnp.asarray(False),
           "n": jnp.asarray(0, I32)}
     c = jax.lax.while_loop(cond, body, c0)
     Z = c["Z"]
     ok = start & c["ok"] & good_fit(Z, X, K, seedP, maps, c["ok"])
     out = create_seed(Z, X, K, S, R, D, SM, c["st"], c["chi"], c["ndof"], fitpart)
-    ovf = jnp.where(c["ovf"], OVF_PIECES, 0) | jnp.where(X["nh"] > NH, OVF_HITS, 0)
+    ovf = c["ovf"] | jnp.where(X["nh"] > NH, OVF_HITS, 0)
     err = Z["err"] | jnp.where(c["loopcap"], ERR_LOOP, 0)
     return out, ok, ovf.astype(I32), err.astype(I32)
 
@@ -3386,9 +3415,21 @@ def stack_lanes(lanes):
     return jax.tree.map(lambda *a: np.stack(a), *lanes)
 
 
+def _u32(a):
+    """A float64 host array as uint32 bit pairs (passes through a float32-mode jit unchanged)."""
+    a = np.ascontiguousarray(np.asarray(a, np.float64))
+    return a.view(np.uint32).reshape(a.shape + (2,))
+
+
+def _f64(u):
+    return jax.lax.bitcast_convert_type(u, F64)
+
+
 class Fitter:
-    """The device LoopHelixFit of one instance: Fitter(menu_cfg, label, tabs).fit(lanes) -> (KalSeed arrays, ok,
-    overflow, err) per lane. tabs = Fitter.tables(...) (shared by the instances)."""
+    """The device LoopHelixFit of one instance. Fitter(menu_cfg, label, tabs) with tabs = Fitter.tables(...) (shared
+    by the instances); fit(lanes) on host lanes, or traced(lanes, args) inside a jitted caller (args = self.args(),
+    device arrays to pass as jit arguments) -> (KalSeed arrays, ok, overflow, err) per lane. The float64 tables travel
+    as uint32 bit pairs, so the fit is the same in either precision of the chain."""
 
     @staticmethod
     def tables(menu_cfg, maps_dir, kfgeom_path, cond, calo_geo, bz_origin):
@@ -3398,19 +3439,39 @@ class Fitter:
 
     def __init__(self, menu_cfg, label, tabs, data_dir=None):
         data_dir = data_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+        self.label = label
         self.S = settings(menu_cfg, label, data_dir)
         self.D, self.SM = geometry(tabs["geom"]["props"], tabs["bz0"], self.S)
         self.R = self.S["response"]
         self.boxes = [b for b, _ in tabs["maps"]]
-        self.B = [jnp.asarray(B) for _, B in tabs["maps"]]
         self.tabs = tabs
-        self._fn = jax.jit(self._run)
+        self._args = None
+        self._fn = jax.jit(self._host_run)
 
-    def _run(self, lanes, Bs, Dt):
-        maps = list(zip(self.boxes, Bs))
-        D = {**{k: v for k, v in self.D.items() if not isinstance(v, np.ndarray)}, **Dt}
+    def args(self):
+        if self._args is None:
+            st = self.tabs["straws"]
+            calo = self.tabs["calo"]
+            self._args = {"B": [jnp.asarray(_u32(B)) for _, B in self.tabs["maps"]],
+                          "D": {k: jnp.asarray(_u32(v)) for k, v in self.D.items() if isinstance(v, np.ndarray)},
+                          "straws": {**{k: jnp.asarray(_u32(st[k])) for k in ("wmid", "wdir", "smid", "sdir", "hlen")},
+                                     "dead": jnp.asarray(st["dead"])},
+                          "calo": {"origin": jnp.asarray(_u32(np.asarray(calo["origin"], np.float64))),
+                                   "bfz": jnp.asarray(_u32(np.array([back_face_z(calo, 0), back_face_z(calo, 1)]))),
+                                   "disp": jnp.asarray(_u32(np.array([float(calo["disp"])])))}}
+        return self._args
+
+    def _tables(self, args):
+        maps = list(zip(self.boxes, [_f64(b) for b in args["B"]]))
+        D = {**{k: v for k, v in self.D.items() if not isinstance(v, np.ndarray)},
+             **{k: _f64(v) for k, v in args["D"].items()}}
+        return maps, D
+
+    def traced(self, lanes, args, n=None):
+        """The fits of lanes [N] (the first n when given, else all) inside a caller's trace."""
         N = jax.tree.leaves(lanes)[0].shape[0]
         with strict(lanes["H"]["sid"]):
+            maps, D = self._tables(args)
             one = lambda X: fit_one(X, self.S, self.R, D, self.SM, maps)
             spec = jax.eval_shape(one, jax.tree.map(lambda a: a[0], lanes))
             buf = jax.tree.map(lambda s: jnp.zeros((N,) + s.shape, s.dtype), spec)
@@ -3419,12 +3480,78 @@ class Fitter:
                 r = one(jax.tree.map(lambda a: a[i], lanes))
                 return jax.tree.map(lambda b, a: b.at[i].set(a), buf, r)
 
-            return jax.lax.fori_loop(0, N, body, buf)
+            return jax.lax.fori_loop(0, N if n is None else n, body, buf)
+
+    def _host_run(self, lanes, args):
+        return self.traced(lanes, args)
 
     def fit(self, lanes):
-        Dt = {k: jnp.asarray(v) for k, v in self.D.items() if isinstance(v, np.ndarray)}
         with jax.enable_x64(True):
-            return self._fn(jax.tree.map(jnp.asarray, lanes), self.B, Dt)
+            return self._fn(jax.tree.map(jnp.asarray, lanes), self.args())
+
+
+def device_lanes(sh, ph, sd, cl, args, L):
+    """Lanes from the device stages, for the helix seeds sd [E, K] (ok, hits [E, K, Lh]: the seed's panel hits in
+    order, -1 padded; radius, lambda, fz0, rcent, fcent, t0, helicity, status, calo: the time cluster's calo cluster or
+    -1), the straw hits sh [E, Hs] (with eend, dtime: hits.sh_settings(..., kalfit)), the panel hits ph [E, Hp] (time,
+    z, pind [E, Hp, 8], ncombo) and the calo clusters cl [E, C] (disk, cog_x, cog_y, time), L lanes at most ->
+    (lanes [L], their (event, seed) and count, overflow: more seeds than L). Under exact.strict."""
+    E, KS = sd["ok"].shape
+    st = {k: _f64(v) for k, v in args["straws"].items() if k != "dead"}
+    st["dead"] = args["straws"]["dead"]
+    origin, bfz = _f64(args["calo"]["origin"]), _f64(args["calo"]["bfz"])
+    okf = sd["ok"].reshape(-1)
+    n = jnp.sum(okf).astype(I32)
+    src = jnp.nonzero(okf, size=L, fill_value=0)[0].astype(I32)
+    ev, sk = src // KS, src % KS
+    MAXC = ph["pind"].shape[-1]
+
+    def one(e, k):
+        hl = sd["hits"][e, k]
+        pv = hl >= 0
+        pi = jnp.where(pv, hl, 0)
+        pind = ph["pind"][e, pi]                                   # [Lh, MAXC]
+        on = (pv[:, None] & (pind >= 0)).reshape(-1)
+        idx = pind.reshape(-1)
+        pos = jnp.cumsum(on) - 1
+        nh = jnp.sum(on).astype(I32)
+        slot = jnp.where(on & (pos < NH), pos, NH)
+        ii = jnp.zeros(NH + 1, I32).at[slot].set(jnp.where(on, idx, 0).astype(I32))[:NH]
+        valid = jnp.arange(NH) < jnp.minimum(nh, NH)
+        g = lambda a: a[e][ii]
+        sid = g(sh["sid"]).astype(I64)
+        eend = g(sh["eend"]).astype(I32)
+        H = {"valid": valid, "sid": sid, "index": ii.astype(I64), "eend": eend,
+             "etime": jnp.where(eend == 1, g(sh["et1"]), g(sh["et0"])).astype(F32), "edep": g(sh["edep"]).astype(F32),
+             "time": g(sh["time"]).astype(F32), "dtime": g(sh["dtime"]).astype(F32),
+             "timevar": g(sh["timevar"]).astype(F32), "wdist": g(sh["wdist"]).astype(F32),
+             "udir": jnp.stack([g(sh["udx"]), g(sh["udy"])], -1).astype(F32),
+             "pos": jnp.stack([g(sh["x"]), g(sh["y"]), g(sh["z"])], -1).astype(F32), "flag": g(sh["flag"]).astype(I64)}
+        for key in ("wmid", "wdir", "smid", "sdir", "hlen", "dead"):
+            H[key] = st[key][sid]
+        pt = jnp.where(pv, _d(ph["time"][e, pi]), jnp.inf)
+        pz = jnp.where(pv, _d(ph["z"][e, pi]), jnp.inf)
+        npv = jnp.sum(pv)
+        seed = {"radius": _f(sd["radius"][e, k]), "lambda": _f(sd["lambda"][e, k]), "fz0": _f(sd["fz0"][e, k]),
+                "rcent": _f(sd["rcent"][e, k]), "fcent": _f(sd["fcent"][e, k]), "t0": _d(sd["t0"][e, k]),
+                "helicity": sd["helicity"][e, k].astype(I32), "status": sd["status"][e, k].astype(I64),
+                "nhit": npv.astype(I32),
+                "zmin": jnp.where(npv > 0, jnp.min(pz), 0.0), "zmax": jnp.where(npv > 0, jnp.max(jnp.where(pv, pz, -jnp.inf)), 0.0),
+                "tmin": jnp.where(npv > 0, jnp.min(pt), 0.0), "tmax": jnp.where(npv > 0, jnp.max(jnp.where(pv, pt, -jnp.inf)), 0.0)}
+        icl = sd["calo"][e, k].astype(I32)
+        c = jnp.maximum(icl, 0)
+        d = cl["disk"][e, c].astype(I32)
+        org = origin[jnp.clip(d, 0, 1)]
+        l = jnp.stack([_g(_d(cl["cog_x"][e, c]) + 0.0), _g(_d(cl["cog_y"][e, c]) + 0.0), _g(0.0 + _f64(args["calo"]["disp"])[0])])
+        gp = _g(org + l)
+        ff = _g(gp - jnp.asarray(DETECTOR_ORIGIN))
+        sipm = _g(ff + jnp.array([0.0, 0.0, KKFIT["crystal_z"]]))
+        C = {"valid": icl >= 0, "icl": icl, "sipm": sipm, "ff": ff,
+             "mtime": _g(_d(_f(cl["time"][e, c])) + KKFIT["calo_dt"]), "bfz": bfz[jnp.clip(d, 0, 1)]}
+        return {"seed": seed, "H": H, "C": C, "nh": nh}
+
+    lanes = jax.vmap(one)(ev, sk)
+    return lanes, (ev, sk), n, n > L
 
 
 # ------------------------------------------------------------------------------------------ KalSeedFilter

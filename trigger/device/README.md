@@ -15,6 +15,7 @@ and lumi-stream paths) of the production menu, from StrawDigis to per-path decis
 | helices (apr) | `AgnosticHelixFinder` (TrigAprHelixFinder) + `MergeHelices` | port with the stock arithmetic (`aprhelix.py`); opt-in with `tz=True` (`apr_helix=True`) | equal to stock given its inputs; see [apr helices](#helices-of-the-apr-paths-agnostichelixfinder) |
 | helix cuts | `HelixFilter` | same cuts, incl. the D0-phi prescale counter on the host | exact given the helix |
 | track fit + cuts | `KalSeedFit` + `KalSeedFilter` | response layer: the filter's cuts on helix quantities and a pass probability per path and process from development shards (shipped, `data/`) | statistical |
+| track fit + cuts (kalfit) | `LoopHelixFit` (TrigKSFDe, TrigAprKSF, TrigAprUeKSF, TrigCalSeedFitDe, TrigMprKSFDe) + `KalSeedFilter` | port with the stock arithmetic (`kinkal.py`; transcription `tests/kinkal_reference.py`); opt-in (`Chain(kalfit=True)`) on the paths whose helices come from an exact port | the KalSeeds equal to stock given their inputs; see [track fits](#track-fits-loophelixfit-and-kalseedfilter) |
 | prescale | `PrescaleEvent` | event number modulo the factor; a mode the module does not configure rejects (`apr_proton`) | exact |
 | straw-digi count | `DigiFilter` (`minBias_SDCount`) | straw digis of the event | exact |
 | lumi stream | `LumiStreamFilter` | event counter per subrun on the host, in event order | exact |
@@ -353,6 +354,37 @@ CPU cores (the finder alone: 2-4 ms per CE event, 0.35-0.4 s per cosmic event); 
 KalSeedFilter stage stays the response layer, whose apr factors were measured with the approximate clusters and
 helices.
 
+### Track fits (LoopHelixFit) and KalSeedFilter
+
+`kinkal.py` ports Mu2eKinKal's `LoopHelixFit` (Offline v13_41_01, KinKal v03_09_00) as `tests/kinkal_reference.py`
+transcribes it: the seed from the helix (goodHelix, charge, field at the helix centre), straw hits, straw crossings
+and the calo hit, the field domains (BFieldMap::rangeInTolerance with the Mau13 maps), the Kalman passes over the
+effect list (measurements, materials, domain walls) with FitState's lazy parameter / weight conversions, Cholesky
+with the Bunch-Kaufman fallback, CADSHU and BkgANNSHU (the SOFIE net with OpenBLAS's fused multiply-adds), the
+StrawXingUpdater, MatEnv's energy loss and scattering, the meta-iterations and the extension, goodFit, and
+KKFit::createSeed's KalSeed (every stored field). Stock doubles are float64 and stock floats float32 in either
+precision of the chain; products are rounded on their own and divisions keep their quotients (XLA's fused
+multiply-adds and reciprocal rewrites are blocked, see the module docstring). XLA's CPU double sin, cos, atan2, log,
+pow, fmod and sqrt equal glibc's on the fits' arguments; exp (the fit probability, stored as a float) and acos (the
+straw 'range' path length, which the trigger settings do not reach: `err` bit 2) are XLA's.
+
+`Chain(kalfit=True, kf_geometry=..., kf_maps=...)` (`decide --kalfit --kf-geometry --kf-maps`, or
+`TRIGGER_DEVICE_KALFIT=1` with `TRIGGER_KF_GEOM` / `TRIGGER_KF_MAPS` in the bench) fits the KalSeeds of the paths
+whose helix seeds come from an exact port (tpr with `tpr_helix`, apr with `apr_helix`, cpr, mpr) on the device and
+applies their `KalSeedFilter` (all 25 instances of the production menu: no momSurface, stereo or plane cuts, the
+default SeedOK flag; `minNTrks` 1 or 2) to those KalSeeds. These paths then run without response draws. Inputs the
+user supplies, nothing shipped: the aligned straw axes (a StrawHitTableDumper conditions dump with the straw mid
+points and directions: alignment displaces the straws by up to 0.8 mm from the wires) and the field-map directory
+(DSMap, TSdMap, DSExtension, WorldMap .header / .bin). The straw hits then also carry `eend` and `dtime`, and the panel
+hits their member indices (`pind`); the defaults are unchanged.
+
+A fit lane is one helix seed; lanes run one after the other inside the device call (a fit's control flow does not
+vectorise across seeds). Capacities with `overflow` bits per path (`:kfoverflow`): 96 straw hits per fit (the replays reach 91),
+160 field domains (146) and 264 trajectory pieces (155). `err` bits (`:kferr`) flag stock behaviour the port does not reproduce (a field point
+on a map's last grid plane, the 'range' path, a loop past its cap, an untranscribed hit state). The HelixSeed status
+word of the saved seeds is the finder's constant one (RobustHelixFinder: its converged word; the circle / phi-z
+convergence bits of the other ~10% of stock tpr seeds differ, which no filter reads).
+
 ### Calorimeter paths
 
 `calo.py` ports `CaloHitMakerFast` and `CaloClusterFast` (Offline v13_41: CaloDigi times in ticks, `CalCalib` from the
@@ -569,4 +601,4 @@ paths in each dtype.
 reads for the trigger track fit (GeometryService KinKalMaterial). `data/TrainBkgTrigger.dat` is Offline v13_41_01's
 `Mu2eKinKal/data/TrainBkgTrigger.dat` (Apache License 2.0), unchanged: the weights of the BkgANNSHU hit classifier
 of the trigger fits' last extension meta-iteration. All four are read by the LoopHelixFit transcription
-(`tests/kinkal_reference.py`).
+(`tests/kinkal_reference.py`) and its device port (`kinkal.py`).

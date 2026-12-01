@@ -12,9 +12,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import (aprhelix, calhelix, calo, calogeom, cpr as cprmod, deltafinder as dfmod, helix, hits, menu, mpr, mva,
-               paths, rhelix, tzcluster,
+import os
+
+from . import (aprhelix, calhelix, calo, calogeom, cpr as cprmod, deltafinder as dfmod, helix, hits, kinkal, menu, mpr,
+               mva, paths, rhelix, tzcluster,
                simpletc, timecluster)
+from .exact import strict
 
 HELIX_TYPES = ("RobustHelixFinder", "AgnosticHelixFinder", "CalHelixFinder")
 KSF_TYPES = ("LoopHelixFit", "KinKalSeedFit", "LoopHelixDeFit")
@@ -23,6 +26,23 @@ MPR_DRAW_BASE = 500           # response-draw keys of the mpr paths (the tpr/apr
 CPR_DRAW_BASE = 600           # response-draw keys of the cpr paths
 CPR_CLUSTERS = 32             # calo-cluster slots of the cpr time peaks (fixed, so the per-slot outputs keep one shape)
 CALO_KEYS = ("valid", "sipm", "t0", "peakpos", "wf_len", "s0", "s1", "s2", "s3", "s_peak", "n")
+# the LoopHelixFit instances of the kalfit option, by the family of their helix seeds
+KF_FAMILY_KEY = {"tpr": "rhf", "apr": "ahf", "cpr": "chf", "mpr": "mpr"}
+# HelixSeed status words of the saved seeds (HelixOK and the finder's algorithm bit; RobustHelixFinder also records
+# its fit state, here its converged word, which ~90% of the stock tpr seeds carry: the other words differ in the
+# circle / phi-z convergence bits only, which no filter reads)
+KF_HELIX_STATUS = {"tpr": 264143, "apr": 16777224, "cpr": 524296, "mpr": 33554440}
+
+
+def _to32(a):
+    """A 64-bit array as uint32 word pairs (crosses a float32-mode jit boundary unchanged); others unchanged."""
+    if a.dtype in (jnp.float64, jnp.int64):
+        return jax.lax.bitcast_convert_type(a, jnp.uint32)
+    return a
+
+
+def _from32(a, dt):
+    return jax.lax.bitcast_convert_type(a, dt) if a.dtype == jnp.uint32 and dt != jnp.uint32 else a
 
 
 def pack_layout(out, aux):
@@ -64,7 +84,8 @@ def pair_bucket(n, total):
 class Chain:
     def __init__(self, cfg, cond, tc_mva_path, response=None, path_names=None, salt=20261107, debug=False,
                  precision="float64", compact=False, pairs=True, mpr=False, cpr=False, deltafinder=False, tz=False,
-                 apr_helix=False, tpr_helix=False, tc_calo=False, tc_calo_mva_path=None):
+                 apr_helix=False, tpr_helix=False, tc_calo=False, tc_calo_mva_path=None, kalfit=False,
+                 kf_geometry=None, kf_maps=None):
         if precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}")
         if tz and not deltafinder:
@@ -200,6 +221,15 @@ class Chain:
         # in the same call; the same decisions, and the faster one-call variant (A100 A/B, both dtypes). pairs=False
         # keeps the full batched path (for comparisons). The compact path has its own pair gathering and ignores it.
         self.pairs = bool(pairs)
+        # LoopHelixFit port (opt-in): the paths whose helix seeds come from an exact port (tpr_helix, apr_helix, cpr,
+        # mpr) fit their KalSeeds on the device (kinkal.py) and apply KalSeedFilter to them, in place of the response
+        # layer of the KalSeedFilter stage. kf_geometry: a StrawHitTableDumper conditions dump with the aligned straw
+        # axes (TRIGGER_KF_GEOM), kf_maps: the field-map directory (TRIGGER_KF_MAPS)
+        self.kalfit = bool(kalfit)
+        self.kf, self.kf_paths, self._kf_args, self._kfit, self._kf_spec = {}, {}, None, {}, {}
+        if self.kalfit:
+            self._setup_kalfit(cond, kf_geometry or os.environ.get("TRIGGER_KF_GEOM"),
+                               kf_maps or os.environ.get("TRIGGER_KF_MAPS"))
         self._fn = jax.jit(self._decide)
         self._fa = jax.jit(self._stage_candidates)
         self._fr = jax.jit(self._refine_one, static_argnames=("lbl", "k"))
@@ -210,6 +240,116 @@ class Chain:
         self._layouts = {}
         self._fnp = jax.jit(self._decide_packed)
         self._fpp = jax.jit(self._paths_packed)
+
+    def _setup_kalfit(self, cond, geom, maps):
+        if not geom or not maps:
+            raise ValueError("kalfit needs kf_geometry (TRIGGER_KF_GEOM) and kf_maps (TRIGGER_KF_MAPS)")
+        if self.compact:
+            raise ValueError("kalfit runs on the one-call path only (compact=False)")
+        from .bfield import BZ0
+        tabs = None
+        for name, p in sorted(self.plan.items()):
+            fam = p.get("family")
+            key = KF_FAMILY_KEY.get(fam)
+            if key is None or not p.get(key) or not p.get("ksf"):
+                continue
+            ks = [(lbl, fc) for role, lbl, fc in p["filters"] if role == "ks"]
+            if not ks:
+                continue
+            fset = kinkal.filter_settings(ks[0][1])
+            if fset["collections"] != [p["ksf"]]:
+                continue
+            if p["ksf"] not in self.kf:
+                if tabs is None:
+                    tabs = kinkal.Fitter.tables(self.cfg, maps, geom, cond, calogeom.build(), BZ0)
+                self.kf[p["ksf"]] = kinkal.Fitter(self.cfg, p["ksf"], tabs)
+            self.kf_paths[name] = (p["ksf"], (key if key != "chf" else "cpr", p[key]), fset)
+        if self.kf_paths:
+            self.sh = {**self.sh, "kalfit": True}
+            self.ph = {**self.ph, "members": True}
+
+    def kf_args(self):
+        """The device tables of the LoopHelixFit instances (jit arguments of decide)."""
+        if self._kf_args is None:
+            self._kf_args = {k: f.args() for k, f in sorted(self.kf.items())}
+        return self._kf_args
+
+    def _kf_lanes(self, sh, pind, ph, tcs, hxs, cl, kt):
+        """Fit lanes of each LoopHelixFit instance of the kalfit paths (one per helix seed of its collection)."""
+        E = sh["sid"].shape[0]
+        lanes = {}
+        for name, (ksf, hkey, fset) in sorted(self.kf_paths.items()):
+            if ksf in lanes:
+                continue
+            fam = self.plan[name]["family"]
+            hx = hxs[hkey]
+            KS = hx["ok"].shape[1]
+            with strict(sh["sid"]):
+                if fam == "mpr":
+                    tc = tcs[self.plan[name]["tc"]]
+                    ci = jnp.clip(hx["cluster"], 0, tc["t0"].shape[1] - 1)
+                    t0 = jnp.take_along_axis(jnp.asarray(tc["t0"]), ci, axis=1)
+                    calo_i = (jnp.take_along_axis(jnp.asarray(tc["calo"]), ci, axis=1) if "calo" in tc else
+                              jnp.full((E, KS), -1, jnp.int32))
+                elif fam == "cpr":
+                    npk = tcs[self.plan[name]["tc"]]["valid"].shape[1]
+                    t0 = hx["t0"]
+                    calo_i = jnp.broadcast_to((jnp.arange(KS) // max(KS // npk, 1)).astype(jnp.int32), (E, KS))
+                else:
+                    t0 = hx["t0"]
+                    calo_i = hx["kf_calo"]
+                sd = {"ok": hx["ok"], "hits": hx["hits"], "radius": hx["R"], "lambda": hx["lambda"], "fz0": hx["fz0"],
+                      "rcent": hx["rcent"], "fcent": hx["fcent"], "t0": t0, "helicity": hx["helicity"],
+                      "calo": calo_i, "status": jnp.full((E, KS), KF_HELIX_STATUS[fam], jnp.int64)}
+                clx = cl if cl is not None else {"disk": jnp.zeros((E, 1), jnp.int32), "cog_x": jnp.zeros((E, 1)),
+                                                 "cog_y": jnp.zeros((E, 1)), "time": jnp.zeros((E, 1), jnp.float32)}
+                ln, (ev, sk), n, lovf = kinkal.device_lanes(sh, {**ph, "pind": pind}, sd, clx, kt[ksf], E * KS)
+                # lanes cross into the per-instance fit call: float64 / int64 travel as 32-bit words
+                self._kf_spec[ksf] = jax.tree.map(lambda a: a.dtype, ln)
+                lanes[ksf] = (jax.tree.map(_to32, ln), ev, sk, n, lovf)
+        return lanes
+
+    def _kf_fit(self, ksf, lanes, args, n):
+        """One instance's fits on its lanes and the KalSeedFilter pass of each kalfit path that reads them, per lane."""
+        F = self.kf[ksf]
+        with strict(n):
+            ln = jax.tree.map(_from32, lanes, self._kf_spec[ksf])
+            ks, ok, ovf, err = F.traced(ln, args, n)
+            on = jnp.arange(ok.shape[0]) < n
+            ok = ok & on
+            q = kinkal.kalseed_quantities(ks)
+            ps = {name: kinkal.kalseed_pass(ks, ok, q, fset) for name, (k2, _, fset) in sorted(self.kf_paths.items())
+                  if k2 == ksf}
+            diag = jax.tree.map(_to32, {"ks": ks, "ok": ok}) if self.debug else {}
+        return ps, jnp.where(on, ovf, 0).astype(jnp.int32), jnp.where(on, err, 0).astype(jnp.int32), diag
+
+    def _kf_finish(self, out, aux, diag, kfl, kt):
+        """Host: the device KalSeeds' KalSeedFilter results into the kalfit paths' decisions."""
+        out, aux = dict(out), dict(aux)
+        res = {}
+        for ksf, (lanes, ev, sk, n, lovf) in kfl.items():
+            if ksf not in self._kfit:
+                self._kfit[ksf] = jax.jit(lambda l, a, m, k=ksf: self._kf_fit(k, l, a, m))
+            ps, ovf, err, dg = self._kfit[ksf](lanes, kt[ksf], n)
+            ev, n = np.asarray(ev), int(n)
+            res[ksf] = (jax.device_get(ps), np.asarray(ovf), np.asarray(err), ev, np.asarray(sk), n, bool(lovf), dg)
+        for name, (ksf, _, fset) in sorted(self.kf_paths.items()):
+            ps, ovf, err, ev, sk, n, lovf, dg = res[ksf]
+            E = np.asarray(out[name]).shape[0]
+            cnt = np.bincount(ev[:n], weights=np.asarray(ps[name])[:n].astype(np.int64), minlength=E)[:E]
+            kpass = cnt >= fset["minntrks"]
+            pre = np.asarray(aux[name + ":pre_ks"], bool)
+            out[name] = np.asarray(out[name], bool) & kpass
+            aux[name + ":ks_raw"] = pre & kpass
+            ovf_e = np.zeros(E, bool)
+            np.logical_or.at(ovf_e, ev[:n], ovf[:n] != 0)
+            aux[name + ":kfoverflow"] = ovf_e | lovf
+            err_e = np.zeros(E, np.int32)
+            np.bitwise_or.at(err_e, ev[:n], err[:n])
+            aux[name + ":kferr"] = err_e
+        if self.debug:
+            diag = {**diag, "kf": {k: {"ev": v[3], "slot": v[4], "n": v[5], **v[7]} for k, v in res.items()}}
+        return out, aux, diag
 
     def _plan_tracker(self, name, p, ps):
         """Plan entry of a path with a TimeClusterFilter (tpr, apr, cst), or the reason it is skipped."""
@@ -326,9 +466,10 @@ class Chain:
     def _helix_keys(self):
         return sorted({(p["tc"], p["helix"]) for p in self.plan.values() if p.get("helix")})
 
-    def _decide(self, batch):
+    def _decide(self, batch, kt=None):
         sh = hits.straw_hits(batch, self.cond_dev, self.sh, self.tot_bins)
         ph = self._flag(hits.panel_hits(sh, self.ph), batch)
+        pind = ph.pop("pind", None)
         E = batch["valid"].shape[0]
         tcs, hxs = {}, {}
         cl = None
@@ -358,7 +499,8 @@ class Chain:
             seeds, _ = aprhelix.helices({k: v for k, v in ph.items() if k != "df_err"},
                                         {k: tz[k] for k in ("valid", "order", "calo")}, cl, s)
             hx = aprhelix.merge(seeds, ph["x"].shape[1], ms, self.fz)
-            hxs[("ahf", mlbl)] = {**hx, "overflow": seeds["overflow"]}
+            hxs[("ahf", mlbl)] = {**hx, "overflow": seeds["overflow"],
+                                  **({"kf_calo": seeds["calo"]} if self.kf_paths else {})}
         for mlbl, (hlbl, s, ms) in sorted(self.rhfs.items()):   # tpr: RobustHelixFinder + MergeHelices
             tc = tcs[self.mods[hlbl]["TimeClusterCollection"]]
             KT = tc["valid"].shape[1]
@@ -368,7 +510,8 @@ class Chain:
                    {"disk": jnp.zeros((E, 1), jnp.int32), "time": jnp.zeros((E, 1), jnp.float32)})
             seeds, _ = rhelix.helices({k: v for k, v in ph.items() if k != "df_err"}, tcx, clx, s)
             hx = rhelix.merge(seeds, ph["x"].shape[1], ms, self.fz)
-            hxs[("rhf", mlbl)] = {**hx, "overflow": seeds["overflow"]}
+            hxs[("rhf", mlbl)] = {**hx, "overflow": seeds["overflow"],
+                                  **({"kf_calo": seeds["calo"]} if self.kf_paths else {})}
         if self.cpr_tp:                              # cpr: CalTimePeakFinder on the panel hits and calo clusters
             for lbl, s in self.cpr_tp.items():
                 pk = cprmod.time_peaks(ph, cl, s)
@@ -393,7 +536,10 @@ class Chain:
             res = (helix.helices_multi_pairs(ph, sets, s, self.fz, K=E * len(group), bkg_mask=bkg) if self.pairs else
                    helix.helices_multi(ph, sets, s, self.fz, bkg_mask=bkg))
             hxs.update(zip(group, res))
-        return self._paths(batch, sh, ph, tcs, hxs)
+        kfres = None
+        if self.kf_paths:
+            kfres = ("pending", sh, pind, cl, kt)
+        return self._paths(batch, sh, ph, tcs, hxs, kfres)
 
     def _tc_groups(self):
         """Time-cluster producers grouped by their settings apart from the pitch, in label order."""
@@ -446,8 +592,8 @@ class Chain:
         self._layouts[tuple(batch["valid"].shape)] = layout      # trace time
         return pack(out, aux, layout)
 
-    def _decide_packed(self, batch):
-        return self._packed(batch, self._decide(batch))
+    def _decide_packed(self, batch, kt=None):
+        return self._packed(batch, self._decide(batch, kt))
 
     def _paths_packed(self, batch, sh, ph, tcs, hxs):
         return self._packed(batch, self._paths(batch, sh, ph, tcs, hxs))
@@ -487,7 +633,7 @@ class Chain:
                 hxs[key] = self._fh(ph, tcs[key[0]], key=key, k=k)
         jax.block_until_ready(self._fpp(b, sh, ph, tcs, hxs))
 
-    def _paths(self, batch, sh, ph, tcs, hxs):
+    def _paths(self, batch, sh, ph, tcs, hxs, kfres=None):
         out, aux = {}, {}
         if "df_err" in ph:                       # events where DeltaFinder reaches a case stock leaves undefined
             aux["TrigFlagPH:err"] = ph["df_err"]
@@ -503,6 +649,11 @@ class Chain:
             for lbl, (sm, mm) in self.mprs.items():
                 tcl = self.mods[lbl]["TimeClusterCollection"]
                 hxs[("mpr", lbl)] = mpr.helices(ph, tcs[tcl], sm, mm, self.fz)
+        kf, kfl = {}, None
+        if kfres is not None:                    # kalfit: the fit lanes (the fits run per instance, _kf_finish)
+            _, sh_k, pind, cl_k, kt = kfres
+            kfl = self._kf_lanes(sh_k, pind, ph, tcs, hxs, cl_k, kt)
+            kf = self.kf_paths
         nsd = jnp.sum(batch["valid"], axis=1)    # straw digis of the event (DigiFilter)
         tc_nsh = {lbl: jnp.max(jnp.where(tc["valid"], tc["nsh"], 0), axis=1) for lbl, tc in tcs.items()}
         if self.lumi:                            # the LumiStreamFilter counter runs on the host, per subrun
@@ -537,7 +688,8 @@ class Chain:
                 aux[name + ":hxoverflow"] = hx["overflow"]        # time peaks with more hits than the finder's slots
                 aux[name + ":hxerr"] = hx["err"]                 # stock behaviour the finder flags (calhelix.py)
             hs_mask = None
-            binned = self.response.get(name, {}).get("final")
+            # kalfit paths are on the device end to end: no response draws (and no binned final layer)
+            binned = None if name in kf else self.response.get(name, {}).get("final")
             for role, lbl, fc in p["filters"]:
                 if role == "sd":
                     ok = ok & paths.digi_pass(nsd, fc)
@@ -555,10 +707,12 @@ class Chain:
                     hs_mask = hp
                     ok = ok & (jnp.sum(hp, axis=1) >= int(fc.get("minNHelices", 1)))
                     aux[name + ":hs_raw"] = ok
-                    f = 1.0 if binned else float(self.response.get(name, {}).get("hs", 1.0))
+                    f = 1.0 if (binned or name in kf) else float(self.response.get(name, {}).get("hs", 1.0))
                     if f < 1.0:
                         ok = ok & (paths.draw(ev, self.salt + 1000 + k) < f)
                     aux[name + ":hs"] = ok
+                elif role == "ks" and name in kf:
+                    aux[name + ":pre_ks"] = ok            # the KalSeedFilter result joins in _kf_finish
                 elif role == "ks":
                     mom = float(self.mods[p["ksf"]].get("HelixMask", {}).get("MinHelixMom", 0.0)) if p["ksf"] else 0.0
                     ok = ok & paths.kalseed_pass(hx, fc, mom, 1.0, ev, self.salt + k)
@@ -588,10 +742,17 @@ class Chain:
                 aux[name + ":hsmask"] = hs_mask
                 aux[name + ":fcent"] = hx["fcent"]
         diag = {"sh": sh, "ph": ph, "tc": tcs, "hx": hxs, **diag_off} if self.debug else {}
+        if kfl is not None:
+            diag["_kf_lanes"] = kfl
         return out, aux, diag
 
     def decide(self, batch):
         b = {k: jnp.asarray(v) for k, v in batch.items()}
+        if self.kf_paths:
+            kt = self.kf_args()
+            out, aux, diag = self._fn(b, kt)
+            diag = dict(diag)
+            return self._kf_finish(out, aux, diag, diag.pop("_kf_lanes"), kt)
         return self._decide_compact(b) if self.compact else self._fn(b)
 
     def decide_packed(self, batch):
@@ -599,6 +760,12 @@ class Chain:
         shape. Returns (key, arrays); after a device_get, `unpack(key, arrays)` gives decide's (out, aux) on the
         host, the same bits."""
         b = {k: jnp.asarray(v) for k, v in batch.items()}
+        if self.kf_paths:                         # kalfit: the decisions, then packed on the device for the same API
+            out, aux, _ = self.decide(batch)
+            layout = pack_layout(out, aux)
+            self._layouts[tuple(b["valid"].shape)] = layout
+            return tuple(b["valid"].shape), pack({k: jnp.asarray(v) for k, v in out.items()},
+                                                 {k: jnp.asarray(v) for k, v in aux.items()}, layout)
         arrays = self._decide_compact(b, packed=True) if self.compact else self._fnp(b)
         return tuple(b["valid"].shape), arrays
 

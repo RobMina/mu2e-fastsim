@@ -259,3 +259,143 @@ def test_kalseeds_bit_exact(dump, kkbf):
                     assert _same(v, s["chit"][q]), ("chit", q)
             n += 1
     assert n > 10
+
+
+# ---------------------------------------------------------------- the JAX port (trigger/device/kinkal.py)
+def _jit_strict(fn):
+    """fn under exact.strict inside the jit, its guard source a traced argument (a constant would fold the guard)."""
+    import jax
+    import jax.numpy as jnp
+    from trigger.device import kinkal as KJ
+
+    def f(z, *a):
+        with KJ.strict(z):
+            return fn(*a)
+
+    jf = jax.jit(f)
+    return lambda *a: jf(jnp.zeros(3, jnp.int32), *a)
+
+
+@pytest.fixture(scope="module")
+def x64():
+    import jax
+    old = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", True)
+    yield
+    jax.config.update("jax_enable_x64", old)
+
+
+def test_jax_inversions_and_prob(x64):
+    import jax.numpy as jnp
+    from trigger.device import kinkal as KJ
+    rng = np.random.default_rng(3)
+    bk = _jit_strict(KJ._bk_rolled)
+    ch = _jit_strict(lambda m: KJ._chol_invert6(KJ._chol_decompose6(m)[0]))
+    nbk = 0
+    for trial in range(200):
+        A = rng.normal(size=(6, 6))
+        M = A @ A.T if trial % 2 else A + A.T                    # positive definite, then indefinite (2x2 pivots)
+        M = [[float(x) for x in r] for r in M]
+        ref = K.bunch_kaufman_invert(M)
+        out, ok = bk(jnp.asarray(M))
+        if ref is None:
+            assert not bool(ok)
+            continue
+        nbk += 1
+        assert np.array_equal(np.asarray(out), np.array(ref))
+        d = K.chol_decompose6(M)
+        if d is not None:
+            assert np.array_equal(np.asarray(ch(jnp.asarray(M))), np.array(K.chol_invert6(d)))
+    assert nbk > 150
+    pr = _jit_strict(KJ.tmath_prob)
+    for chi, nd in [(3.2, 5), (0.5, 1), (100.0, 40), (12.0, 13), (1e-3, 2), (55.5, 20), (250.0, 200)]:
+        assert float(pr(jnp.asarray(chi), jnp.asarray(nd))) == K.tmath_prob(chi, nd)
+
+
+def test_jax_loophelix_vs_reference(x64):
+    import jax.numpy as jnp
+    from trigger.device import kinkal as KJ
+    h = _helix(bnom=(0.01, -0.02, 1.0))
+    Kc = {"mass": jnp.asarray(h.mass), "charge": jnp.asarray(float(h.charge))}
+
+    def pieces(pars, cov, bnom, t):
+        P = KJ.piece(pars, cov, bnom, jnp.asarray(h.trange))
+        return (KJ.lh_position3(P, Kc, t), KJ.lh_velocity(P, Kc, t), KJ.lh_dXdPar(P, Kc, t), KJ.lh_dPardM(P, Kc, t),
+                KJ.lh_dPardB(P, Kc, t, jnp.array([1e-3, 2e-3, -3e-3])))
+
+    f = _jit_strict(pieces)
+    for t in (1601.25, 1633.5, 1699.0):
+        out = [np.asarray(x) for x in f(jnp.asarray(h.pars), jnp.asarray(np.array(h.cov)), jnp.asarray(h.bnom),
+                                         jnp.asarray(t))]
+        ref = [h.position3(t), h.velocity(t), h.dXdPar(t), h.dPardM(t), h.dPardB(t, (1e-3, 2e-3, -3e-3))]
+        for o, r in zip(out, ref):
+            assert np.array_equal(o, np.array(r, np.float64))
+
+
+def test_jax_field_vs_reference(x64):
+    import jax.numpy as jnp
+    from trigger.device import kinkal as KJ
+    maps_dir = _env("TRIGGER_KF_MAPS")
+    fm = K.load_field(maps_dir)
+    maps = KJ.load_field(maps_dir)
+    rng = np.random.default_rng(5)
+    pts = np.stack([rng.uniform(-700, 700, 300), rng.uniform(-700, 700, 300), rng.uniform(-1700, 3300, 300)], 1)
+    B = [jnp.asarray(b) for _, b in maps]
+    f = _jit_strict(lambda p, Bs: KJ.field_vect(list(zip([b for b, _ in maps], Bs)), p)[0])
+    kk = K.KKBField(fm)
+    for p in pts:
+        assert np.array_equal(np.asarray(f(jnp.asarray(p), B)), np.array(kk.fieldVect(tuple(p))))
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_jax_kalseeds_vs_stock(dump, precision):
+    """The device fit on the first dump events: every stored field of every stock KalSeed bit for bit, no KalSeed
+    where stock has none, no overflow; in either precision of the chain (the port runs in float64 either way)."""
+    import jax
+    from trigger.device import calogeom, kinkal as KJ, menu, run as R
+    from trigger.device.bfield import BZ0
+    old = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        cfg = menu.parse_fcl(Path(_env("TRIGGER_KF_FCL")).read_text())
+        geo = calogeom.build()
+        tabs = KJ.Fitter.tables(cfg, _env("TRIGGER_KF_MAPS"), _env("TRIGGER_KF_GEOM"),
+                                R.conditions(_env("TRIGGER_KF_COND"), "w8ph"), geo, BZ0)
+        F = KJ.Fitter(cfg, "TrigKSFDe", tabs)
+        seedcol = dump["meta"]["fits"]["TrigKSFDe"]
+        lanes, stock = [], []
+        for e in dump["events"][:20]:
+            if "ran" in e and not e["ran"]["TrigKSFDe"]:
+                continue
+            st = {a[1]: e["ks"]["TrigKSFDe"][a[3]] for a in e["assns"]["TrigKSFDe"]}
+            for i, h in enumerate(e["hs"][seedcol]):
+                lanes.append(KJ.host_lane(e, seedcol, h, tabs["straws"], geo))
+                stock.append(st.get(i))
+        out, ok, ovf, err = jax.device_get(F.fit(KJ.stack_lanes(lanes)))
+        assert not np.any(ovf)
+        n = 0
+        for j, s in enumerate(stock):
+            if "ran" not in dump["events"][0] and s is None:
+                continue                      # without the module-ran flags, a fit stock did not run is not checked
+            assert bool(ok[j]) == (s is not None)
+            if s is None:
+                continue
+            o = jax.tree.map(lambda a: a[j], out)
+            for q in ("particle", "status", "chisq", "ndof", "fitcon", "maxgap", "avggap"):
+                assert _same(o[q], s[q]), q
+            for q in ("tmin", "tmax", "time", "bnom", "state", "cov"):
+                assert _same(np.asarray(o["segments"][q], np.float64), s["segments"][0][q]), q
+            nh = len(s["hits"]["index"])
+            for grp in ("hits", "straws"):
+                for q, v in s[grp].items():
+                    if q in o[grp]:
+                        assert _same(np.asarray(o[grp][q])[:nh], v), (grp, q)
+            assert bool(o["chit"]["present"]) == (s["chit"]["cluster"] >= 0)
+            if s["chit"]["cluster"] >= 0:
+                for q, v in s["chit"].items():
+                    if q != "cluster":
+                        assert _same(o["chit"][q], v), ("chit", q)
+            n += 1
+        assert n > 5
+    finally:
+        jax.config.update("jax_enable_x64", old)
