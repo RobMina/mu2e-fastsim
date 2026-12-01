@@ -10,3 +10,7 @@ Build against any Geant4 11 installation (`geant4-config` on the path):
     cmake -S . -B build && cmake --build build -j
 
 `python3 -m beamfastsim.ptgt_bank` converts the binary outputs into the bank library file.
+
+Mu2eG4 (Offline `physicsListDecider`) sets `G4HadronicParameters::SetBertiniAs11_2(true)` for every reference list on
+Geant4 > 11.2. Pass `--bertini-as-11-2` after the physics-list argument to build a bank with the same Bertini setting;
+the default keeps the linked release's Bertini, as the existing banks do.
