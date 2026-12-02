@@ -392,6 +392,15 @@ on a map's last grid plane, the 'range' path, a loop past its cap, an untranscri
 word (copied into the KalSeed's) is the finders' constant word of a saved seed, and for RobustHelixFinder that word
 plus the circle / phi-z / helix convergence bits of its fit (`rhelix.py` returns them).
 
+Validation against stock (Offline v13_41_01 replays of the production menu, both precisions): the transcription
+equals the stored stock KalSeeds of all five instances, every field, on 10 CE and 3 cosmic files; the port equals the
+transcription lane by lane. In the chain, tpr, apr and cpr give stock's KalSeeds and decisions on CE files 1-10
+(18,490 TrigKSFDe, 18,167 + 17,658 TrigAprKSF / TrigAprUeKSF, 15,020 TrigCalSeedFitDe KalSeeds, 0 discordant events)
+and on cosmic samples, and the other paths are bit-identical with `kalfit` off. mpr is not yet validated: with the
+calo cluster, 3,712 of 3,758 KalSeeds on CE files 1-2 equal stock, before the `UseCalo` merge fix; the fit itself is
+exact on every mpr seed that equals stock's. Post-compile CPU rate of a chain with `kalfit` (4 cores, CE): 0.11-0.18 s
+per event for tpr, apr and cpr; compile takes 10-23 minutes per chain.
+
 ### Calorimeter paths
 
 `calo.py` ports `CaloHitMakerFast` and `CaloClusterFast` (Offline v13_41: CaloDigi times in ticks, `CalCalib` from the
