@@ -424,3 +424,46 @@ def find_helices_in_tc(h, members, s, cc=NO_CC):
         out.append(dict(hel=hel, nsh=b["nsh"], hits=sorted(b["hits"]), x=b["x"], y=b["y"], r=b["r"], fa=b["fa"], fb=b["fb"],
                         fbt=b["fbt"]))
     return out
+
+
+def merge_helices(nsh, masks, chi, hc, ok, ms):
+    """MergeHelices::produce's list-erase loop with compareHelices (UseCalo first, then the deltanh straw-hit
+    counts, then the chi-squared sum) over the seeds `ok` in list order: the surviving seed indices. nsh [H] straw
+    hits per panel hit, masks [n][H] each seed's hits, chi [n] float32 sums, hc [n] the time cluster has a calo
+    cluster."""
+    f = np.float32
+    nh = [int(sum(nsh[k] for k in range(len(nsh)) if m[k])) for m in masks]
+    seeds = [i for i in range(len(masks)) if ok[i]]
+
+    def comp(a, b):
+        nover = int(sum(nsh[k] for k in range(len(nsh)) if masks[a][k] and masks[b][k]))
+        minh = min(nh[a], nh[b])
+        if nover >= ms["minnover"] and f(nover) / f(minh) > ms["minfrac"]:
+            if ms.get("usecalo", True) and hc[a] and not hc[b]:
+                return "first"
+            if ms.get("usecalo", True) and hc[b] and not hc[a]:
+                return "second"
+            if nh[a] > nh[b] and nh[a] - nh[b] > ms["deltanh"]:
+                return "first"
+            if nh[b] > nh[a] and nh[b] - nh[a] > ms["deltanh"]:
+                return "second"
+            return "first" if f(chi[a]) < f(chi[b]) else "second"
+        return "unique"
+
+    i = 0
+    while i < len(seeds):
+        j = i + 1
+        restart = False
+        while j < len(seeds):
+            c = comp(seeds[i], seeds[j])
+            if c == "unique":
+                j += 1
+            elif c == "first":
+                del seeds[j]
+            else:
+                del seeds[i]
+                restart = True
+                break
+        if not restart:
+            i += 1
+    return seeds

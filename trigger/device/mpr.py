@@ -64,11 +64,12 @@ def settings(m):
 
 
 def merge_settings(m):
-    """MergeHelices module settings (SelectBest true, the stock default, is the only mode)."""
+    """MergeHelices module settings (SelectBest true, the stock default, is the only mode; UseCalo, default true)."""
     if not m.get("SelectBest", True):
         raise ValueError("device MergeHelices supports SelectBest true")
     return {"minnover": int(m.get("MinNHitOverlap", 10)), "minfrac": np.float32(m.get("MinHitOverlapFraction", 0.5)),
-            "deltanh": int(m.get("deltanh", 5)), "scalexy": np.float32(m.get("scaleXY", 1.1))}
+            "deltanh": int(m.get("deltanh", 5)), "scalexy": np.float32(m.get("scaleXY", 1.1)),
+            "usecalo": bool(m.get("UseCalo", True))}
 
 
 # --- stock arithmetic -----------------------------------------------------------------------------------------------
@@ -617,9 +618,10 @@ def _merge_chi2(hs, rh, ms):
     return chixy, jnp.zeros_like(chixy)
 
 
-def _merge(h, ok, mask, chi, ms):
+def _merge(h, ok, mask, chi, ms, hc=None):
     """MergeHelices over the seed list (Positive helices first, then Negative), the stock list-erase loop: returns
-    the surviving helices' mask [n]."""
+    the surviving helices' mask [n]. hc [n]: the seed's time cluster has a calo cluster (HelixSeed::caloCluster()
+    is the time cluster's); with UseCalo a seed with one beats an overlapping seed without, before the hit counts."""
     n = ok.shape[0]
     nh = jnp.sum(jnp.where(mask, h["nsh"][None, :], 0), axis=1)
     nover = jnp.sum(jnp.where(mask[:, None, :] & mask[None, :, :], h["nsh"][None, None, :], 0), axis=2)
@@ -627,10 +629,16 @@ def _merge(h, ok, mask, chi, ms):
     def comp(i, j):                                      # 0 unique, 1 first better, 2 second better
         minh = jnp.minimum(nh[i], nh[j])
         over = (nover[i, j] >= ms["minnover"]) & (nover[i, j].astype(F32) / minh.astype(F32) > ms["minfrac"])
+        if hc is not None and ms.get("usecalo", True):
+            c1, c2 = hc[i] & ~hc[j], hc[j] & ~hc[i]
+            return jnp.where(over, jnp.where(c1, 1, jnp.where(c2, 2, jnp.where(first_(i, j), 1, 2))), 0)
+        return jnp.where(over, jnp.where(first_(i, j), 1, 2), 0)
+
+    def first_(i, j):
         first = ((nh[i] > nh[j]) & (nh[i] - nh[j] > ms["deltanh"])) | \
             (~((nh[j] > nh[i]) & (nh[j] - nh[i] > ms["deltanh"])) & ~((nh[i] > nh[j]) & (nh[i] - nh[j] > ms["deltanh"])) &
              (chi[i] < chi[j]))
-        return jnp.where(over, jnp.where(first, 1, 2), 0)
+        return first
 
     def nxt(alive, k):                                   # first alive index > k (n when none)
         cand = alive & (jnp.arange(n) > k)
@@ -654,10 +662,10 @@ def _merge(h, ok, mask, chi, ms):
     return alive
 
 
-def _event(h, per, idx, s, ms, fz):
+def _event(h, per, idx, s, ms, fz, tcc=None):
     """One event: panel hits h (each [H], collection order) and the finder results of its clusters `per`
     [C, niter, ...] on the cluster slots idx [C, L] -> merged helix seeds [M] with the HelixFilter / KalSeedFilter
-    quantities."""
+    quantities. tcc [C]: the time cluster has a calo cluster (MergeHelices UseCalo)."""
     H = h["x"].shape[0]
     L = idx.shape[-1]
     seeds = jax.tree.map(lambda a: a.reshape((-1,) + a.shape[2:]), per)                    # (cluster, iteration)
@@ -676,7 +684,10 @@ def _event(h, per, idx, s, ms, fz):
     rh = _robust(cat)
     chixy, chizphi = _merge_chi2(hs, rh, ms)
     gm = cat["gmask"] & sel[:, None]
-    alive = _merge(h, sel, gm, chixy + chizphi, ms)
+    hcl = None
+    if tcc is not None:                                  # each seed's time cluster (the list is (cluster, iteration))
+        hcl = tcc[(jnp.arange(2 * seeds["ok"].shape[0]) % seeds["ok"].shape[0]) // per["ok"].shape[1]]
+    alive = _merge(h, sel, gm, chixy + chizphi, ms, hcl)
     mask = gm & alive[:, None]
     nsh = jnp.sum(jnp.where(mask, h["nsh"][None, :], 0), axis=1)
     # HelixTool: first / last hit z in hit order, loops in double, the faces the helix crosses inside the tracker
@@ -776,5 +787,9 @@ def _helices(ph, tc, s, ms, fz, cl=None, cgeo=None):
     per = jax.lax.cond(jnp.sum(use) <= K, gathered, full)
     fallback = jnp.any(per.pop("fallback").reshape(E, C), axis=1)
     per = jax.tree.map(lambda a: a.reshape((E, C) + a.shape[1:]), per)
-    out = jax.vmap(lambda hh, pp, ix: _event(hh, pp, ix, s, ms, fz))(h, per, idx)
+    if tc.get("calo") is not None:                       # HelixSeed::caloCluster(): the time cluster's (any energy)
+        tcc = jnp.asarray(tc["valid"]) & (jnp.asarray(tc["calo"]).astype(jnp.int32) >= 0)
+        out = jax.vmap(lambda hh, pp, ix, cc: _event(hh, pp, ix, s, ms, fz, cc))(h, per, idx, tcc)
+    else:
+        out = jax.vmap(lambda hh, pp, ix: _event(hh, pp, ix, s, ms, fz))(h, per, idx)
     return {**out, "overflow": overflow, "fallback": fallback}

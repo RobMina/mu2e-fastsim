@@ -974,3 +974,37 @@ def test_mpr_cluster_with_calo_cluster_matches_the_stock_walk():
                 g, r = np.float32(got[{"x": "cx", "y": "cy"}.get(k, k)][c, it]), np.float32(w[k])
                 assert g == r, f"{c} {it} {k}: {g!r} != {r!r}"
     assert kept >= 8 and with_calo >= 5
+
+
+def test_mpr_merge_with_calo_clusters_matches_merge_helices():
+    """mpr._merge against the MergeHelices list-erase loop: overlapping seeds from time clusters with and without a
+    calo cluster (UseCalo: the seed with one wins before the straw-hit counts and chi-squared), UseCalo false, and no
+    calo information (every seed without one)."""
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+    sys_path = str(Path(__file__).parent)
+    if sys_path not in sys.path:
+        sys.path.insert(0, sys_path)
+    import mpr_reference as ref
+    from trigger.device import mpr
+    rng = np.random.default_rng(41)
+    H, n = 48, 10
+    checked = calo_decided = 0
+    for t in range(60):
+        nsh = rng.integers(1, 3, H)
+        base = rng.random(H) < 0.6
+        masks = np.stack([base ^ (rng.random(H) < rng.uniform(0.0, 0.4)) for _ in range(n)])
+        chi = rng.uniform(0, 20, n).astype(np.float32)
+        hc = rng.random(n) < 0.4
+        ok = rng.random(n) < 0.85
+        for usecalo, hcin in ((True, hc), (False, hc), (True, None)):
+            ms = {**mpr.merge_settings({"deltanh": int(rng.integers(2, 8))}), "usecalo": usecalo}
+            got = jax.jit(lambda m, c, o, hh: mpr._merge({"nsh": jnp.asarray(nsh)}, o, m, c, ms, hh))(
+                jnp.asarray(masks), jnp.asarray(chi), jnp.asarray(ok), None if hcin is None else jnp.asarray(hcin))
+            want = ref.merge_helices(nsh, masks, chi, np.zeros(n, bool) if hcin is None else hcin, ok, ms)
+            assert np.flatnonzero(np.asarray(got)).tolist() == sorted(want), (t, usecalo, hcin is None)
+            checked += 1
+        nocalo = ref.merge_helices(nsh, masks, chi, hc, ok, {**ms, "usecalo": False})
+        calo_decided += sorted(nocalo) != sorted(ref.merge_helices(nsh, masks, chi, hc, ok, {**ms, "usecalo": True}))
+    assert checked == 180 and calo_decided >= 5
