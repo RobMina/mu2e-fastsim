@@ -128,6 +128,40 @@ def test_stickman_key_argv_and_exact_length(tmp_path):
     assert rec["stickman"] == list(STK) and rec["length_mm"] == pytest.approx(70.0)
 
 
+STK_T = (3.0, 2.5, 3.5, 6.0, 7.0, 8.0)     # r0 r1 r2 t0 t1 t2 (Mu2eBO prodtarget6d knobs, 5 plates)
+
+
+def test_stickman_t_form_passes_the_control_points_and_keys_apart(tmp_path):
+    a = _stickman_args(tmp_path, STK_T)
+    a.stickman_form = "t"
+    k = _key(rod=None, stickman=STK_T, geom_sha="g" * 64, stickman_form="t")
+    assert k != _key(rod=None, stickman=STK_T, geom_sha="g" * 64)          # the same numbers in the length form
+    assert _key(rod=None, stickman=STK, geom_sha="g" * 64) == _key(rod=None, stickman=STK, geom_sha="g" * 64,
+                                                                 stickman_form="length")
+    argv = PP.chain_argv(a, tmp_path / "r.npz")
+    six = [float(v) for v in argv[argv.index("--stickman-6d") + 1:argv.index("--stickman-6d") + 7]]
+    assert six == list(STK_T)
+    r_ctrl, t_ctrl, r, th, lug, length = PP.stickman_plates(a)
+    assert th[0] == pytest.approx(6.0) and th[-1] == pytest.approx(8.0) and lug[0] == th[0] and lug[-1] == th[-1]
+    assert lug[1:-1] == pytest.approx(th[1:-1] + 0.75)
+    assert length == pytest.approx(2 * (8.1 + 3.0) + lug.sum())            # rings + spacers + pitches, no length bound
+    rec = PP.design_record(a)
+    assert rec["stickman_form"] == "t" and rec["t_ctrl"] == list(STK_T[3:]) and rec["length_mm"] == pytest.approx(length)
+    a.stickman = [3.0, 2.5, 3.5, 3.0, 0.2, 3.0]                              # a profile below 0.5 mm in the middle
+    with pytest.raises(ValueError, match="thinner"):
+        PP.stickman_plates(a)
+
+
+def test_main_takes_one_design_and_queues_the_t_form_as_stickman6d(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit):
+        PP.main(["--rod", "160", "3", "3", "3", "--stickman-t", *map(str, STK_T), "--pot", "10", "--out", str(tmp_path)])
+    from beamfastsim import ptgt_queue
+    seen = {}
+    monkeypatch.setattr(ptgt_queue, "submit_and_wait", lambda q, req, out, wait_s=None: seen.update(req) or {})
+    PP.main(["--stickman-t", *map(str, STK_T), "--pot", "10", "--queue", str(tmp_path / "q"), "--out", str(tmp_path)])
+    assert seen["family"] == "stickman6d" and seen["stickman"] == list(STK_T)
+
+
 def test_metrics_stickman_plate_dose_and_ts5_muons(tmp_path):
     a = _stickman_args(tmp_path)
     plates = PP.stickman_plates(a)
