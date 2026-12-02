@@ -5,7 +5,9 @@ FASTSIMKIT_CRV_DESIGN_BRANCH if set, else at FASTSIMKIT_CRV_DESIGN_CODE_REF, def
 (FASTSIMKIT_SIF) on the CPU partition. The muon sample is a file in the endpoint's crv_design data directory
 (FASTSIMKIT_CRV_DESIGN_DATA, default <FASTSIMKIT_SCRATCH>/crv_design_data); its sha256 is pinned in the submission
 manifest and checked by the job before use. The Run 2 lookup tables are fetched per job from the CVMFS Stratum-1 into
-node tmpfs and deleted on exit (the kit's _TABLES block; out/cleanup.txt is required by `results`).
+node tmpfs and deleted on exit (the kit's _TABLES block; out/cleanup.txt is required by `results`). With table_mode
+native the design counters' own tables (kit_task.NATIVE_SETS) are endpoint-resident too, under <data>/tables/<set>/,
+each file sha256-pinned in the manifest and checked by the job before use.
 """
 from __future__ import annotations
 
@@ -49,9 +51,16 @@ def validate(params: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("crv_design: cost weights must be >= 0 with a positive sum")
     if p["profile"] not in ("",) + kit_task.PROFILES:
         raise ValueError(f"crv_design: profile must be one of {kit_task.PROFILES} or empty")
-    if p["profile"] == "triangle":
-        raise ValueError("crv_design: triangular counters need their own lookup tables, which the kit does not stage "
-                         "(kit_task run --table-mode native --native-lookup-dir DIR)")
+    if p["table_mode"] not in ("",) + kit_task.TABLE_MODES:
+        raise ValueError(f"crv_design: table_mode must be one of {kit_task.TABLE_MODES} or empty")
+    if p["profile"] == "triangle" and p["table_mode"] != "native":
+        raise ValueError("crv_design: triangular counters need table_mode native (their own lookup tables)")
+    if p["table_mode"] == "native":
+        kit_task.native_set(p)
+    if p["interlock"] not in ("", 0, 1, 0.0, 1.0):
+        raise ValueError("crv_design: interlock must be 0, 1 or empty")
+    if p["interlock"] not in ("", 0, 0.0) and (p["profile"] != "triangle" or p["tilt_deg"] not in ("", 0, 0.0)):
+        raise ValueError("crv_design: interlock needs profile triangle and no tilt")
     kit_task.remedy_words(p["place_remedies"])
     if p["place_remedies"] and not p["place_policy"]:
         raise ValueError("crv_design: place_remedies need a place_policy")
@@ -86,19 +95,37 @@ class CrvDesignJob:
     def sample_path(self, p):
         return f"{self.data.rstrip('/')}/{kit_task.SAMPLES[p['sample']]}"
 
+    def native_dir(self, p):
+        """The point's endpoint-resident native table set directory ("" in table mode scaled)."""
+        if p["table_mode"] != "native":
+            return ""
+        return f"{self.data.rstrip('/')}/tables/{kit_task.native_set(p)}"
+
     def inputs(self, p):
-        """The pinned endpoint-resident input set (the muon sample): fingerprinted on the endpoint now."""
+        """The pinned endpoint-resident input set (the muon sample, then the native tables in kit_task.TABLES
+        order): fingerprinted on the endpoint now."""
         path = self.sample_path(p)
         fp = parse_fingerprint(self.ep._sh(fingerprint_command(path), timeout=600))
         name = kit_task.SAMPLES[p["sample"]]
-        return {"source": {"host": getattr(self.ep, "host", ""), "root": self.data},
-                "files": [{"src": name, "dest": name, **fp, "argv": []}],
+        files = [{"src": name, "dest": name, **fp, "argv": []}]
+        nat = self.native_dir(p)
+        if nat:
+            rel = nat[len(self.data.rstrip("/")) + 1:]
+            for t in kit_task.TABLES:
+                tf = parse_fingerprint(self.ep._sh(fingerprint_command(f"{nat}/{t}"), timeout=600))
+                files.append({"src": f"{rel}/{t}", "dest": f"{rel}/{t}", **tf, "argv": []})
+        return {"source": {"host": getattr(self.ep, "host", ""), "root": self.data}, "files": files,
                 "policy": "endpoint-resident; sha256 pinned at submit and checked by the job"}
+
+    @staticmethod
+    def resources(p):
+        return Resources(**(kit_task.RESOURCES_TRIANGLE if p["profile"] == "triangle" else kit_task.RESOURCES))
 
     def render(self, p, manifest=None):
         from mu2efastsim.endpoints import kit as K
-        res = Resources(**kit_task.RESOURCES)
+        res = self.resources(p)
         K.admit_resources(self.ep, res)
+        nat = self.native_dir(p)
         code = shlex.quote(manifest["code"]["path"] if manifest else self.code)
         sha = manifest["inputs"]["files"][0]["sha256"] if manifest else "0" * 64
         env = "PYTHONPATH=$CODE/core:$CODE/crv,JAX_PLATFORMS=cpu,OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-1}"
@@ -108,11 +135,20 @@ class CrvDesignJob:
                 f'A() {{ apptainer exec --cleanenv --env "{env}" -B "$M2FS_OUT" -B "$CODE" --pwd "$CODE" @sif@ "$@"; }}\n'
                 'echo "host $(hostname) job ${SLURM_JOB_ID:-none} cpus ${SLURM_CPUS_PER_TASK:-?} out $M2FS_OUT"\n')
         rt_t = (f'T() {{ apptainer exec --cleanenv --env "{env},CRVFS_LOOKUP_DIR=$L" -B "$L" -B "$M2FS_OUT" '
-                '-B "$CODE" -B "$MUD" --pwd "$CODE" @sif@ "$@"; }')
-        body = head + K._TABLES.replace("@runtime_t@", rt_t).replace("@tables@", " ".join(kit_task.TABLES)) \
+                '-B "$CODE" -B "$MUD"' + (' -B "$NAT"' if nat else '') + ' --pwd "$CODE" @sif@ "$@"; }')
+        check = ""
+        if nat:
+            shas = ([f["sha256"] for f in manifest["inputs"]["files"][1:]] if manifest
+                    else ["0" * 64] * len(kit_task.TABLES))
+            check = f"NAT={shlex.quote(nat)}\n" + "".join(
+                f'echo "{h}  $NAT/{t}" | sha256sum -c - > /dev/null || '
+                f'{{ echo "native table {t} does not match its pin"; exit 3; }}\n'
+                for t, h in zip(kit_task.TABLES, shas))
+        body = head + check + K._TABLES.replace("@runtime_t@", rt_t).replace("@tables@", " ".join(kit_task.TABLES)) \
             + kit_task.BODY
         subs = {"sif": shlex.quote(manifest["image"]["path"] if manifest else self.kit.sif),
                 "sample_path": shlex.quote(self.sample_path(p)), "sample_sha256": sha,
+                "table_mode": "native" if nat else "scaled",
                 **{f"p_{k}": shlex.quote(K._arg(p[k])) for k in kit_task.PARAMS}}
         for a, b in subs.items():
             body = body.replace(f"@{a}@", b)
