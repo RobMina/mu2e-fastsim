@@ -108,6 +108,7 @@ class CRVGeometry:
     center: np.ndarray      # [nbars, 3] Mu2e coordinates, mm
     halflen: np.ndarray     # [nbars, 3] half lengths along Mu2e x, y, z, mm
     local_to_world: np.ndarray  # [nbars, 3]: Mu2e axis of (thickness, width, length)
+    orient: np.ndarray | None = None  # [nbars] prisms: +1 apex along layerDirection, -1 against it; None: no prisms
 
     @property
     def nbars(self) -> int:
@@ -119,7 +120,13 @@ class CRVGeometry:
 
 
 def from_offline_config(path: str) -> CRVGeometry:
+    """Bars of an Offline counters file. Prism sectors (crs.counterProfile[<sector>] "prism", the Offline CRV prism
+    geometry): halflen is the bounding box, counters every width / 2, modules at counters x width / 2 + gap x L /
+    thickness (L the slanted face) with crs.prismInterlock, else (counters + 1) x width / 2 + gap; orient +1 for even
+    module-local counters."""
     c = parse_simpleconfig(open(path).read())
+    interlock = bool(c.get("crs.prismInterlock", False))
+    orient = []
     names = c["crs.sectorNames"]
     n_layers = int(c["crs.nLayers"])
     thick, width = c["crs.scintillatorBarThickness"], c["crs.scintillatorBarWidth"]
@@ -154,17 +161,30 @@ def from_offline_config(path: str) -> CRVGeometry:
         v_small = (width + gap_small) * gap_dir
         v_large = (width + gap_large) * gap_dir
         v_mod = (width + gap_mod) * gap_dir
+        prism = c.get(f"crs.counterProfile{name}", c.get("crs.counterProfile", "rectangle")) == "prism"
+        if prism:
+            if interlock and ncnt % 2:
+                raise ValueError(f"{name}: interlocked prism modules need an even number of counters")
+            v_cnt = 0.5 * width * gap_dir
+            pitch = (ncnt * 0.5 * width + gap_mod * np.hypot(0.5 * width, thick) / thick if interlock
+                     else (ncnt + 1) * 0.5 * width + gap_mod)
+            v_pmod = pitch * gap_dir
         for im in range(nmod):
             for il in range(n_layers):
                 for ic in range(ncnt):
                     pos = first + layer_off[il]
-                    pos = pos + im * ((ncnt // 2 - 1) * v_large + (ncnt // 2) * v_small) + im * v_mod
-                    pos = pos + (ic // 2) * v_large + ((ic + 1) // 2) * v_small
+                    if prism:
+                        pos = pos + im * v_pmod + ic * v_cnt
+                    else:
+                        pos = pos + im * ((ncnt // 2 - 1) * v_large + (ncnt // 2) * v_small) + im * v_mod
+                        pos = pos + (ic // 2) * v_large + ((ic + 1) // 2) * v_small
+                    orient.append((1 if ic % 2 == 0 else -1) if prism else 0)
                     for k, v in (("sector", isec), ("module", im), ("layer", il), ("counter", ic),
                                  ("center", pos), ("halflen", half), ("l2w", (dt, dw, dl))):
                         rows[k].append(v)
     return CRVGeometry(names, *(np.array(rows[k]) for k in ("sector", "module", "layer", "counter")),
-                       np.array(rows["center"], float), np.array(rows["halflen"], float), np.array(rows["l2w"], int))
+                       np.array(rows["center"], float), np.array(rows["halflen"], float), np.array(rows["l2w"], int),
+                       np.array(orient, np.int64) if any(orient) else None)
 
 
 _BAR = re.compile(r"^CRSScintillatorBar_(\d+)_(\d+)_(\d+)_(\d+)(?:0x[0-9a-f]+)?$")
