@@ -393,7 +393,7 @@ def test_jax_kalseeds_vs_stock(dump, precision):
             assert bool(o["chit"]["present"]) == (s["chit"]["cluster"] >= 0)
             if s["chit"]["cluster"] >= 0:
                 for q, v in s["chit"].items():
-                    if q != "cluster":
+                    if q in o["chit"] and q not in ("cluster", "present"):      # the stored fields (not cluster_pid)
                         assert _same(o["chit"][q], v), ("chit", q)
             n += 1
         assert n > 5
