@@ -360,6 +360,12 @@ def _chf_compare(ref, dev, precision):
                 bad.append((e, "helicity"))
             if precision == "float64" and np.float64(dev["t0"][e, j]) != np.float64(s["t0"]):
                 bad.append((e, "t0", float(s["t0"]), float(dev["t0"][e, j])))
+            if precision == "float32":                   # the fit lanes' t0: stock's double, as 32-bit words
+                import jax
+                with jax.enable_x64(True):
+                    t0d = float(jax.lax.bitcast_convert_type(jax.numpy.asarray(dev["t0_bits"][e, j]), np.float64))
+                if t0d != float(s["t0"]):
+                    bad.append((e, "t0_bits", float(s["t0"]), t0d))
             k = len(hits)
             for name, dname in (("hphi", "hphi"), ("xyWeight", "xyw"), ("zphiWeight", "zw")):
                 r_ = np.array([hh[name] for hh in s["hhits"]], np.float32)

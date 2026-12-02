@@ -367,7 +367,8 @@ effect list (measurements, materials, domain walls) with FitState's lazy paramet
 with the Bunch-Kaufman fallback, CADSHU and BkgANNSHU (the SOFIE net with OpenBLAS's fused multiply-adds), the
 StrawXingUpdater, MatEnv's energy loss and scattering, the meta-iterations and the extension, goodFit, and
 KKFit::createSeed's KalSeed (every stored field). Stock doubles are float64 and stock floats float32 in either
-precision of the chain; products are rounded on their own and divisions keep their quotients (XLA's fused
+precision of the chain, the seeds' TrkT0 t0 included (in float32 the helix finders also return it as 32-bit words,
+`t0_bits`, which the fit lanes read); products are rounded on their own and divisions keep their quotients (XLA's fused
 multiply-adds and reciprocal rewrites are blocked, see the module docstring). XLA's CPU double sin, cos, atan2, log,
 pow, fmod and sqrt equal glibc's on the fits' arguments; exp (the fit probability, stored as a float) and acos (the
 straw 'range' path length, which the trigger settings do not reach: `err` bit 2) are XLA's.

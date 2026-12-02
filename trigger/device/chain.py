@@ -294,10 +294,10 @@ class Chain:
                               jnp.full((E, KS), -1, jnp.int32))
                 elif fam == "cpr":
                     npk = tcs[self.plan[name]["tc"]]["valid"].shape[1]
-                    t0 = hx["t0"]
+                    t0 = _from32(hx["t0_bits"], jnp.float64) if "t0_bits" in hx else hx["t0"]
                     calo_i = jnp.broadcast_to((jnp.arange(KS) // max(KS // npk, 1)).astype(jnp.int32), (E, KS))
-                else:
-                    t0 = hx["t0"]
+                else:                                    # float32 mode: TrkT0's double t0 from its 32-bit words
+                    t0 = _from32(hx["t0_bits"], jnp.float64) if "t0_bits" in hx else hx["t0"]
                     calo_i = hx["kf_calo"]
                 sd = {"ok": hx["ok"], "hits": hx["hits"], "radius": hx["R"], "lambda": hx["lambda"], "fz0": hx["fz0"],
                       "rcent": hx["rcent"], "fcent": hx["fcent"], "t0": t0, "helicity": hx["helicity"],
