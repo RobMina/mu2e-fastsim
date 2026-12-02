@@ -96,6 +96,8 @@ finder come out as in stock:
   adds `CaloClusterWeight` to the circle's and the helix's straw-hit counts and to init_dzdp's, and a point to the
   z-phi and z-t fits, as stock does; the merged seeds carry fz0, their hits, t0 (the z-t fit intercept, as
   HelixSeed::_t0) and their cluster for the track fit.
+- `MergeHelices` with `UseCalo` (the stock default): of two overlapping seeds, the one whose time cluster has a calo
+  cluster wins before the hit counts (time clusters can share hits through TimeClusterFinder's hit recovery).
 
 These hold in both precisions; `float32` / `float64` change only the inputs. `tests/mpr_reference.py` is a literal
 transcription of `findHelicesInTC` with these semantics, and the unit test requires the port to match it bit for bit.
