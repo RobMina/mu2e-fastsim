@@ -217,16 +217,18 @@ PTGT_DATA_SHA256 = {
 # Task ptgt_stickman: one Offline Stickman v1.0 design (beamfastsim.ptgt_point --stickman): the 6D plate profile of the
 # Mu2eBO plate study with its thickness profile set by the total length (knobs r0, r1, r2: core radii at the
 # Mu2e-upstream end, middle and proton-entry end, mm; length: the stack with rings and spacers, mm; a0, a2: end-plate
-# thickness over the mean). Inconel718 bank (Geant4 11.3, ShieldingM, as Offline), the Offline PS map (Mau13), same TS.
+# thickness over the mean). Inconel718 bank (Geant4 11.3, ShieldingM with BertiniAs11_2, as Mu2eG4), the Offline PS
+# map (Mau13), same TS.
 # Its data directory FASTSIMKIT_PTGT_STICKMAN_DATA holds the bank, the slab bank, the TS GDML and the geometry file,
 # checked against PTGT_STICKMAN_DATA_SHA256. Metrics: those of ptgt_point plus the peak plate dose as the plate study
 # defines it (+ its plate and a board-calibrated display value), the length, the derived thickness controls and mu+-
-# at the TS5 exit. Validated against the Mu2eG4 plate-study board on 20 designs (V0): plate-dose order Spearman 0.98.
+# at the TS5 exit. Validated against the Mu2eG4 plate-study board on 20 designs (V0): mu+- at the TS5 exit / board
+# 0.987 +- 0.008 (float64), plate-dose order Spearman 0.97-0.98.
 PTGT_STICKMAN_PARAMS = ("r0", "r1", "r2", "length", "a0", "a2", "pot", "seed", "dtype", "platform")
 PTGT_STICKMAN_METRICS = PTGT_METRICS + ("peak_plate_dose_Gy_per_pot", "peak_plate", "peak_plate_dose_board_Gy_per_pot",
                                         "length_mm", "t0", "t1", "t2", "ts5_mu_pm_per_pot")
 PTGT_STICKMAN_DATA_SHA256 = {
-    "bank.npz": "1bdbb5288aaadc11d64d915fcbc6fafdbe9c51f95600b63ec18d472af5505d31",       # Inconel718, ShieldingM, v3 grid + 1M cells
+    "bank.npz": "da1c102c45dc96810bf209e4f7dfb9b7196089c1db70b1cb83ca16bea4af52da",       # Inconel718, ShieldingM + BertiniAs11_2, v3 grid + 1M cells
     "slab_bank.npz": "8019e6b77b6c40a752dfaaa87a2041fe4004b9e4001f6244cf3a8fa4b127d57e",  # G4_STAINLESS-STEEL, xs only
     "stickman.txt": "362432b97dc025fce2c9c232411af1f107f47482876ac32660f7e4847b4e86dc",   # ProductionTarget_Stickman_v1_0.txt (MDC2025bc)
     "ts.gdml": "da1dbb04ad6973b633510241f6859af8ee06cfaa2312455b6aa151acddbe1fda",        # TS geometry, Run 1A

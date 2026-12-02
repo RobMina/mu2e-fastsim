@@ -38,10 +38,10 @@ TS_SIGNAL = (13, -211)        # mu- and pi- at the TS entrance (the board object
 # (ptgt_deck.stickman_length_6d), in Inconel718 (the caller passes the Inconel bank and the Offline PS map).
 STICKMAN_MATERIAL = "Inconel718"
 STICKMAN_RHO = 8.19           # g/cm3, Inconel718: the core mass of a plate for the plate dose
-# Display only: the device's peak plate dose -> the Mu2eG4 board's (log-log fit on the Stickman V0 designs, both
-# dtypes: 6 % rms). The device deposits EM energy locally (an upper bound, x2.4-3.2 here); the search ranks on the
-# device value, whose order matches the board's (Spearman 0.98).
-DOSE_CAL = (8.412246e-03, 0.8018)
+# Display only: the device's peak plate dose -> the Mu2eG4 board's (log-log fit on the Stickman V0 designs with the
+# BertiniAs11_2 Inconel bank, both dtypes: 7 % rms). The device deposits EM energy locally (an upper bound, x3.2-4.5
+# here); the search ranks on the device value, whose order matches the board's (Spearman 0.97-0.98).
+DOSE_CAL = (3.892505e-03, 0.7748)
 
 
 def _sha256(path, block=1 << 20):
