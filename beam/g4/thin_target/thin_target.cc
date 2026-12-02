@@ -1,13 +1,16 @@
 // Thin-target interaction bank generator: single hadronic interactions of one projectile species in one material,
 // per log10(kinetic energy) bin, with no geometry other than an infinite block of that material.
 //
-//   thin_target MODE SPECIES MATERIAL NBINS LOG10_KE_LO LOG10_KE_HI EVENTS_PER_BIN SEED OUT [PHYSICS_LIST]
+//   thin_target MODE SPECIES MATERIAL NBINS LOG10_KE_LO LOG10_KE_HI EVENTS_PER_BIN SEED OUT [PHYSICS_LIST] [--bertini-as-11-2]
 //     MODE inel : only the projectile's inelastic process is active; the first step ends in an interaction. Each
 //                 event writes the interaction's secondaries in the projectile frame (projectile along +z).
 //     MODE el   : only hadronic elastic is active; each event writes cos(theta) of the first scatter.
 //     MODE xs   : no events; writes per bin (at the log centre) the macroscopic inelastic and elastic cross
 //                 sections [1/mm], the unrestricted stopping power [MeV/mm] and the radiation length [mm].
 //   SPECIES: proton neutron pi+ pi- kaon+ kaon- (and mu+ mu- in xs mode); MATERIAL: a NIST name (G4_W) or one of the composites below.
+//   --bertini-as-11-2 (opt-in, Geant4 >= 11.3): G4HadronicParameters::SetBertiniAs11_2(true) before the physics list
+//                 is built, as Mu2eG4's physicsListDecider does for every reference list. Without it the bank uses the
+//                 Bertini cascade of the linked Geant4 release.
 //
 // Secondary classes (inel): p, n, pi+-, K+-, mu+- are written (p and n only above STORE_KE_MIN_NUCLEON, the rest
 // add their kinetic energy to the local deposit). Short-lived particles (0 < lifetime < 1 ns: K0S, Lambda, Sigma,
@@ -34,6 +37,7 @@
 #include "G4DynamicParticle.hh"
 #include "G4EmCalculator.hh"
 #include "G4Event.hh"
+#include "G4HadronicParameters.hh"
 #include "G4HadronicProcessStore.hh"
 #include "G4LogicalVolume.hh"
 #include "G4Material.hh"
@@ -53,6 +57,7 @@
 #include "G4VDecayChannel.hh"
 #include "G4VUserDetectorConstruction.hh"
 #include "G4VUserPrimaryGeneratorAction.hh"
+#include "G4Version.hh"
 #include "Randomize.hh"
 
 namespace {
@@ -62,6 +67,7 @@ const std::set<int> STORED = {2212, 2112, 211, -211, 321, -321, 13, -13};
 
 struct Config {
   std::string mode, species, material, out, physics = "QGSP_BERT_HP";
+  bool bertini_as_11_2 = false;
   int nbins = 0, events = 0;
   long seed = 1;
   double lo = 0, hi = 0;
@@ -221,20 +227,35 @@ std::string inelastic_name(const std::string& s) {
 
 int main(int argc, char** argv) {
   if (argc < 10) {
-    std::cerr << "usage: thin_target MODE SPECIES MATERIAL NBINS LOG10_KE_LO LOG10_KE_HI EVENTS_PER_BIN SEED OUT [LIST]\n";
+    std::cerr << "usage: thin_target MODE SPECIES MATERIAL NBINS LOG10_KE_LO LOG10_KE_HI EVENTS_PER_BIN SEED OUT [LIST]"
+                 " [--bertini-as-11-2]\n";
     return 2;
   }
   Config c;
   c.mode = argv[1]; c.species = argv[2]; c.material = argv[3]; c.nbins = std::atoi(argv[4]);
   c.lo = std::atof(argv[5]); c.hi = std::atof(argv[6]); c.events = std::atoi(argv[7]); c.seed = std::atol(argv[8]);
   c.out = argv[9];
-  if (argc > 10) c.physics = argv[10];
+  for (int i = 10; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--bertini-as-11-2") c.bertini_as_11_2 = true;
+    else if (i == 10 && a.rfind("--", 0) != 0) c.physics = a;
+    else { std::cerr << "unknown argument " << a << "\n"; return 2; }
+  }
   if (c.mode != "inel" && c.mode != "el" && c.mode != "xs") { std::cerr << "bad mode\n"; return 2; }
   G4Random::setTheSeed(c.seed);
 
   auto* rm = G4RunManagerFactory::CreateRunManager(G4RunManagerType::Serial);
   G4Material* mat = make_material(c.material);
   rm->SetUserInitialization(new World(mat));
+  if (c.bertini_as_11_2) {   // must precede the physics list (Mu2eG4 physicsListDecider)
+#if G4VERSION_NUMBER >= 1130
+    G4HadronicParameters::Instance()->SetBertiniAs11_2(true);
+    std::cout << "BertiniAs11_2 true\n";
+#else
+    std::cerr << "--bertini-as-11-2 needs Geant4 >= 11.3 (this is " << G4VERSION_NUMBER << ")\n";
+    return 2;
+#endif
+  }
   G4PhysListFactory factory;
   rm->SetUserInitialization(factory.GetReferencePhysList(c.physics));
   State s;
@@ -265,7 +286,7 @@ int main(int argc, char** argv) {
   if (c.mode == "xs") {
     std::ofstream o(c.out);
     o << "# bin log10_ke_center sigma_inel[1/mm] sigma_el[1/mm] dedx[MeV/mm] x0[mm] species=" << c.species
-      << " material=" << c.material << " list=" << c.physics << "\n";
+      << " material=" << c.material << " list=" << c.physics << (c.bertini_as_11_2 ? " bertini=11.2" : "") << "\n";
     auto* store = G4HadronicProcessStore::Instance();
     G4EmCalculator calc;
     for (int b = 0; b < c.nbins; ++b) {
