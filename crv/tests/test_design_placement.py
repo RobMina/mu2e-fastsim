@@ -280,3 +280,62 @@ def test_kit_placement_params():
     for bad in ("move:top:T1:0,0:50", "shift:x:T1:1", "thin:u:x:10;thin:u:y:5"):
         with pytest.raises(ValueError):
             KT.remedy_words(bad)
+
+
+def test_interlock_trim_clears_only_the_shared_teeth():
+    """Interlocked prisms: the predecessor's bar boxes are clipped where its successor's start (teeth shared across
+    a closed-up boundary are not an overlap); plates and FEB boxes, other sectors and deep overlaps are left to the
+    check."""
+    c0 = G.parse_simpleconfig(L.read_text(M.RUN2_COUNTERS))
+    names = list(c0["crs.sectorNames"])
+    b, a = next(iter(L.sector_chains(c0).items()))
+    g = np.asarray(c0[f"crs.gapDirection{a}"], float)
+    ax, sg = int(np.argmax(np.abs(g))), float(np.sign(g[int(np.argmax(np.abs(g)))]))
+    other = next(n for n in names if n not in (a, b))
+
+    def box(x0, x1):
+        lo, hi = np.zeros(3), np.full(3, 50.0)
+        lo[ax], hi[ax] = sg * x0, sg * x1
+        return np.minimum(lo, hi), np.maximum(lo, hi)
+
+    def parts(b_start):
+        rows = [(a, box(0.0, 100.0), False, 0), (a, box(40.0, 140.0), False, 1),          # bars, layers 0 and 1
+                (a, box(0.0, 100.0), True, -1), (a, box(0.0, 95.0), False, -1),             # FEB, plate
+                (b, box(b_start, 200.0), False, 0), (b, box(b_start + 40.0, 240.0), False, 1),
+                (other, box(95.0, 105.0), False, 0)]
+        lo = np.array([r[1][0] for r in rows])
+        hi = np.array([r[1][1] for r in rows])
+        return P.Parts(lo, hi, np.array([names.index(r[0]) for r in rows]), [r[0] for r in rows],
+                       np.array([r[2] for r in rows]), np.array([r[3] for r in rows]))
+
+    t = P.interlock_trim(parts(90.0), c0, names, 42.38)          # 10 mm of shared teeth per layer: cleared
+    end = lambda i: t.hi[i, ax] if sg > 0 else -t.lo[i, ax]      # noqa: E731
+    assert end(0) == pytest.approx(90.0) and end(1) == pytest.approx(130.0)   # each layer against its own layer
+    p0 = parts(90.0)
+    assert np.array_equal(t.lo[2:], p0.lo[2:]) and np.array_equal(t.hi[2:], p0.hi[2:])   # FEB, plate, others
+    assert np.all(t.lo <= t.hi)
+    deep = P.interlock_trim(parts(50.0), c0, names, 42.38)        # 50 mm > half a base + 5: a real overlap
+    assert np.array_equal(deep.lo, parts(50.0).lo) and np.array_equal(deep.hi, parts(50.0).hi)
+
+
+def test_interlocked_plates_span_the_counters_share():
+    """Interlocked prisms: strongback and cover are w / 4 inside the prisms' box at both ends along the width axis
+    (Offline's interlocked layer box), rectangles keep the bars' box; bar boxes carry their layer."""
+    from crvfastsim.design import layout as L2
+    d = M.Design(n_layers=4, thickness=30.0, width=42.38, profile="triangle", interlock=True)
+    text = L2.counters_text(d, L2.Placement(), L2.read_text(M.RUN2_COUNTERS))
+    dg = L2.build(d, text, None)
+    c = G.parse_simpleconfig(text)
+    names = list(G.parse_simpleconfig(L2.read_text(M.RUN2_COUNTERS))["crs.sectorNames"])
+    pt = P.sector_parts(dg, c, names)
+    s = list(dg.sector_names).index("R1")
+    aw = int(np.argmax(np.abs(dg.axes[s][1])))
+    m = np.array([v == "R1" for v in pt.volume]) & ~pt.feb
+    bars, plates = np.flatnonzero(m & (pt.layer >= 0)), np.flatnonzero(m & (pt.layer < 0))
+    assert len(bars) == 4 and len(plates) >= 2
+    blo, bhi = pt.lo[bars, aw].min(), pt.hi[bars, aw].max()
+    # the two skins: thinner than a bar along the layer axis and w / 4 inside the bars' box
+    an = int(np.argmax(np.abs(dg.axes[s][0])))
+    skins = [i for i in plates if pt.hi[i, an] - pt.lo[i, an] < 13.0]
+    q = 42.38 / 4
+    assert skins and all(pt.lo[i, aw] == pytest.approx(blo + q) and pt.hi[i, aw] == pytest.approx(bhi - q) for i in skins)
