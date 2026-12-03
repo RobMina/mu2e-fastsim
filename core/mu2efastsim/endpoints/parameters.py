@@ -151,7 +151,8 @@ def schema(task: str, names) -> dict[str, Parameter]:
                 specs[key] = number(0, 1 if key == "cross_talk" else None, optional=True, role="calibration",
                                     unit="V" if key in ("min_voltage", "wf_noise") else "1")
     elif task == "crv_design":
-        from crvfastsim.design.kit_task import ABSORBER_MATERIALS, COINC_GROUPS, PLACE_POLICIES, PROFILES, SAMPLES
+        from crvfastsim.design.kit_task import (ABSORBER_MATERIALS, COINC_GROUPS, PLACE_POLICIES, PROFILES,
+                                                    SAMPLES, TABLE_MODES)
 
         def knob(kind, lo, hi, unit):   # empty = the stock value of each sector
             return Parameter(kind, unit, "physics_design", lo, hi, allow_empty=True)
@@ -163,8 +164,12 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  "fiber_diameter": knob("number", 0.2, 5, "mm"), "pe_threshold": knob("number", 0.5, 100, "PE"),
                  "absorber_material": Parameter("string", role="physics_design", choices=ABSORBER_MATERIALS,
                                                 allow_empty=True),
-                 # counter cross-section (empty = rectangular; "triangle" is refused by kit_uva.validate)
+                 # counter cross-section (empty = rectangular; "triangle" needs table_mode native, kit_uva.validate)
                  "profile": Parameter("string", role="physics_design", choices=PROFILES, allow_empty=True),
+                 # interlocked prism modules (triangle, no tilt; empty = 0)
+                 "interlock": Parameter("integer", "1", "physics_design", 0, 1, allow_empty=True),
+                 # lookup tables (empty = scaled stock tables; native = the design's own endpoint-resident tables)
+                 "table_mode": Parameter("string", role="fidelity", choices=TABLE_MODES, allow_empty=True),
                  "sample": enum(*SAMPLES, role="fidelity"), "dtype": enum("float64", "float32", role="fidelity"),
                  "pe_scale": number(0, role="calibration", positive=True), "kappa": number(0, role="scenario"),
                  "f_acc": number(0, 1, role="calibration"), "beta": number(0, role="calibration"),
