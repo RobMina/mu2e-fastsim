@@ -319,23 +319,28 @@ def test_interlock_trim_clears_only_the_shared_teeth():
 
 
 def test_interlocked_plates_span_the_counters_share():
-    """Interlocked prisms: strongback and cover are w / 4 inside the prisms' box at both ends along the width axis
-    (Offline's interlocked layer box), rectangles keep the bars' box; bar boxes carry their layer."""
+    """Interlocked prisms: strongback and cover are w / 4 inside their own layer's prism box at both ends along the
+    width axis (Offline's interlocked layer box); rectangles keep the layer's bar box; bar boxes carry their layer."""
     from crvfastsim.design import layout as L2
-    d = M.Design(n_layers=4, thickness=30.0, width=42.38, profile="triangle", interlock=True)
-    text = L2.counters_text(d, L2.Placement(), L2.read_text(M.RUN2_COUNTERS))
-    dg = L2.build(d, text, None)
-    c = G.parse_simpleconfig(text)
-    names = list(G.parse_simpleconfig(L2.read_text(M.RUN2_COUNTERS))["crs.sectorNames"])
-    pt = P.sector_parts(dg, c, names)
-    s = list(dg.sector_names).index("R1")
-    aw = int(np.argmax(np.abs(dg.axes[s][1])))
-    m = np.array([v == "R1" for v in pt.volume]) & ~pt.feb
-    bars, plates = np.flatnonzero(m & (pt.layer >= 0)), np.flatnonzero(m & (pt.layer < 0))
-    assert len(bars) == 4 and len(plates) >= 2
-    blo, bhi = pt.lo[bars, aw].min(), pt.hi[bars, aw].max()
-    # the two skins: thinner than a bar along the layer axis and w / 4 inside the bars' box
-    an = int(np.argmax(np.abs(dg.axes[s][0])))
-    skins = [i for i in plates if pt.hi[i, an] - pt.lo[i, an] < 13.0]
+
+    def skins(**kw):
+        d = M.Design(n_layers=4, thickness=30.0, width=42.38, **kw)
+        text = L2.counters_text(d, L2.Placement(), L2.read_text(M.RUN2_COUNTERS))
+        dg = L2.build(d, text, None)
+        names = list(G.parse_simpleconfig(L2.read_text(M.RUN2_COUNTERS))["crs.sectorNames"])
+        pt = P.sector_parts(dg, G.parse_simpleconfig(text), names)
+        s = list(dg.sector_names).index("R1")
+        an, aw = (int(np.argmax(np.abs(dg.axes[s][i]))) for i in range(2))
+        m = np.array([v == "R1" for v in pt.volume]) & ~pt.feb
+        bars = np.flatnonzero(m & (pt.layer >= 0))
+        assert len(bars) == 4 and list(pt.layer[bars]) == [0, 1, 2, 3]
+        out = []
+        for b in (bars[0], bars[-1]):          # strongback after layer 0, cover after the last layer
+            k = b + 1
+            assert pt.layer[k] == -1 and pt.volume[k] == "R1" and pt.hi[k, an] - pt.lo[k, an] < 13.0
+            out.append((pt.lo[k, aw] - pt.lo[b, aw], pt.hi[b, aw] - pt.hi[k, aw]))
+        return out
+
     q = 42.38 / 4
-    assert skins and all(pt.lo[i, aw] == pytest.approx(blo + q) and pt.hi[i, aw] == pytest.approx(bhi - q) for i in skins)
+    assert skins(profile="triangle", interlock=True) == [pytest.approx((q, q))] * 2
+    assert skins() == [pytest.approx((0.0, 0.0))] * 2
