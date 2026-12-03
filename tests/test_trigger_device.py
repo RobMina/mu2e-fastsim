@@ -923,6 +923,77 @@ def test_mpr_cluster_matches_the_stock_walk():
     assert kept >= 6
 
 
+@pytest.mark.parametrize("x64", [False, True])
+def test_mpr_large_clusters_see_all_their_hits(monkeypatch, x64):
+    """mpr._clusters routes each time cluster by its hit count: up to the first of CLUSTER_TIERS batched, larger ones
+    one at a time in the smallest tier that holds them, so a cluster larger than the batched slots still matches the
+    stock walk on all its hits (stock has no limit); one past the last tier keeps its first hits and is counted in
+    overflow. Small tiers here (16, 32, 48) stand for (64, 128, 256); float32 and float64 chain inputs."""
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+    sys_path = str(Path(__file__).parent)
+    if sys_path not in sys.path:
+        sys.path.insert(0, sys_path)
+    import mpr_reference as ref
+    from trigger.device import mpr
+    monkeypatch.setattr(mpr, "CLUSTER_TIERS", (16, 32, 48))
+    s = mpr.settings(MPR_CFG)
+    rng = np.random.default_rng(53)
+    sizes = [(14, 45), (30, 60), (40, 12)]                              # per event: its two clusters' hit counts
+    E, C, H = len(sizes), 2, 112
+    keys = ("x", "y", "z", "time", "nsh", "uvar", "vvar", "udx", "udy", "edep", "upanel")
+    h = {k: np.zeros((E, H), np.float32 if k not in ("nsh", "upanel") else np.int32) for k in keys}
+    h["upanel"][:] = 1 << 20
+    mem = np.zeros((E, C, H), bool)
+    order = np.zeros((E, C, H), np.int64)
+    want = {}
+    for e, sz in enumerate(sizes):
+        at = 0
+        for c, n in enumerate(sz):
+            hel = 1 if (e + c) % 2 else -1
+            while True:                                             # two tracks for the larger clusters
+                hs = [(rng.uniform(-150, 150), rng.uniform(-150, 150), rng.uniform(200, 320),
+                       sg * hel * rng.uniform(170, 300), rng.uniform(0, 6)) for sg in ((1, -1) if n > 36 else (1,))]
+                hx, m = _mpr_cluster(rng, n, hs)
+                if m.all():
+                    break
+            for k in keys:
+                h[k][e, at:at + n] = hx[k]
+            mem[e, c, at:at + n] = True
+            order[e, c, at:at + n] = np.arange(n) * 3 + 7               # the TimeCluster order: slot order
+            local = {k: h[k][e] for k in keys}
+            want[e, c] = ref.find_helices_in_tc(local, list(range(at, at + min(n, 48))), s)
+            at += n
+    dt = jnp.float64 if x64 else jnp.float32
+
+    def fn(h, mem, order):
+        hh = {k: (v.astype(mpr.F32) if k not in ("nsh", "upanel") else v.astype(jnp.int32)) for k, v in h.items()}
+        with mpr.strict(hh["upanel"]):
+            cc = jax.tree.map(lambda a: jnp.broadcast_to(jnp.asarray(a), (E, C)), mpr.NO_CC)
+            return mpr._clusters(hh, mem, order, cc, s)
+    with jax.enable_x64(x64):
+        hin = {k: jnp.asarray(v, dt if v.dtype == np.float32 else jnp.int32) for k, v in h.items()}
+        per, idx, ovf, fb = jax.tree.map(np.asarray, jax.jit(fn)(hin, jnp.asarray(mem), jnp.asarray(order)))
+    assert idx.shape[-1] == 48 and not fb.any()
+    assert ovf.tolist() == [0, 1, 0]
+    kept = 0
+    for (e, c), w in want.items():
+        w = w + [None] * (s["niter"] - len(w))
+        for it, r in enumerate(w):
+            assert bool(per["ok"][e, c, it]) == (r is not None), (e, c, it)
+            if r is None:
+                continue
+            kept += 1
+            got = sorted(idx[e, c][np.flatnonzero(per["mask"][e, c, it])].tolist())
+            assert int(per["hel"][e, c, it]) == r["hel"] and int(per["nsh"][e, c, it]) == r["nsh"], (e, c, it)
+            assert got == r["hits"], (e, c, it)
+            for k in ("x", "y", "r", "fa", "fb", "fbt"):
+                g, q = np.float32(per[{"x": "cx", "y": "cy"}.get(k, k)][e, c, it]), np.float32(r[k])
+                assert g == q, f"{e} {c} {it} {k}: {g!r} != {q!r}"
+    assert kept >= 4
+
+
 def test_mpr_cluster_with_calo_cluster_matches_the_stock_walk():
     """As test_mpr_cluster_matches_the_stock_walk, with the time cluster's calo cluster in the finder where stock uses
     it (energyDep > CaloClusterMinE: the circle's and helix's straw-hit counts with CaloClusterWeight, init_dzdp's

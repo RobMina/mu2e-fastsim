@@ -37,7 +37,9 @@ from .exact import g as _g, m as _m, strict  # noqa: F401  (strict: the context 
 F32 = jnp.float32
 F64 = jnp.float64
 BIG = np.float32(3.0e38)
-CLUSTER_HITS = 64                    # hit slots per time cluster for the finder (more: counted in `overflow`)
+CLUSTER_TIERS = (64, 128, 256)      # hit slots per time cluster for the finder: clusters up to the first size run
+                                    # batched, larger ones one by one in the smallest size that holds them (more
+                                    # than the last: their first hits only, counted in `overflow`)
 SORT_THRESHOLD = 16                  # libstdc++ _S_threshold
 _PI_2 = np.float32(math.pi / 2.0)    # polyAtan2's `float PI_2 = M_PI/2.`
 MM2MEV = np.float32(3. / 10.)        # HelixFilter's `float mm2MeV = 3./10.`
@@ -731,8 +733,8 @@ def _event(h, per, idx, s, ms, fz, tcc=None):
 
 def helices(ph, tc, s, ms, fz, cl=None, cgeo=None):
     """Panel hits [E, H] + time clusters [E, C] (with the TimeCluster hit order `tc["order"]`) -> merged mpr helix
-    seeds [E, M], `overflow` [E] (time clusters with more hits than CLUSTER_HITS: their finder result would be
-    truncated, so they are counted) and `fallback` [E] (a hit sort this port does not reproduce). The finder runs on
+    seeds [E, M], `overflow` [E] (time clusters with more hits than the last of CLUSTER_TIERS: their finder result
+    would be truncated, so they are counted) and `fallback` [E] (a hit sort this port does not reproduce). The finder runs on
     the valid clusters only, gathered up to one per event, else on every cluster in the same call. With the calo
     clusters cl [E, CL] (disk, cog_x, cog_y, energy, time) and the calo geometry cgeo (disk origins, disp), each time
     cluster's calo cluster (tc["calo"]) enters the finder where stock uses it (CaloClusterMinE, CaloClusterWeight)."""
@@ -765,23 +767,54 @@ def _calo_inputs(tc, cl, cgeo, s):
     return {"on": on, "cogx": cx, "cogy": cy, "tx": tx, "ty": ty, "tz": tz, "time": _f(g(cl["time"]))}
 
 
-def _helices(ph, tc, s, ms, fz, cl=None, cgeo=None):
-    upanel = ((ph["sid"] >> 10) * 6 + ((ph["sid"] & 0x380) >> 7)).astype(jnp.int32)
-    h = {"x": ph["x"], "y": ph["y"], "z": ph["z"], "time": ph["time"], "nsh": ph["ncombo"], "uvar": ph["uvar"],
-         "vvar": ph["vvar"], "udx": ph["udx"], "udy": ph["udy"], "edep": ph["edep"], "upanel": upanel}
-    h = {k: (v.astype(F32) if k not in ("nsh", "upanel") else v.astype(jnp.int32)) for k, v in h.items()}
-    mem = tc["members"] & ph["valid"][:, None, :] & tc["valid"][:, :, None]
+def _pad_slots(r, LX):
+    """A finder result's per-slot arrays (mask, rank: the last axis) padded to LX slots (no hit; rank LX)."""
+    def pad(k, a):
+        if k not in ("mask", "rank") or a.shape[-1] == LX:
+            return a
+        w = LX - a.shape[-1]
+        return jnp.concatenate([a, jnp.full(a.shape[:-1] + (w,), False if k == "mask" else LX, a.dtype)], axis=-1)
+    return {k: pad(k, v) for k, v in r.items()}
+
+
+def _tier(per, h, mem, idx, cc, sel, Lt, s):
+    """The time clusters sel [E*C], one at a time, on their first Lt hits in TimeCluster order: their finder results
+    replace those in per (flat [E*C, ...], LX = idx.shape[-1] slots)."""
+    E, C, _ = mem.shape
+    LX = idx.shape[-1]
+    order = jnp.nonzero(sel, size=E * C, fill_value=0)[0]
+    nb = jnp.sum(sel).astype(jnp.int32)
+
+    def body(st):
+        i, per = st
+        f = order[i]
+        e, c = f // C, f % C
+        ix = idx[e, c, :Lt]
+        r = _cluster({k: v[e][ix] for k, v in h.items()}, mem[e, c][ix], s, {k: v[f] for k, v in cc.items()})
+        r = _pad_slots(r, LX)
+        return i + 1, jax.tree.map(lambda a, b: a.at[f].set(b.astype(a.dtype)), per, r)
+
+    return jax.lax.while_loop(lambda st: st[0] < nb, body, (jnp.int32(0), per))[1]
+
+
+def _clusters(h, mem, order, cc, s):
+    """findHelicesInTC on every time cluster: hits h [E, H], cluster members mem [E, C, H] and their TimeCluster order,
+    calo inputs cc [E, C] -> (per [E, C, niter, ...] with LX slots, the slots' hits idx [E, C, LX], overflow [E],
+    fallback [E]). The clusters with at most CLUSTER_TIERS[0] hits run batched; each larger one runs alone in the
+    smallest tier that holds it, so that every cluster up to the last tier sees all its hits, as stock does."""
     E, C, H = mem.shape
-    L = min(H, CLUSTER_HITS)
-    key = jnp.where(mem, tc["order"].astype(jnp.int64), jnp.int64(1) << 40)
-    idx = jnp.argsort(key, axis=2, stable=True)[:, :, :L]                            # each cluster's hits, TC order
-    hc = jax.tree.map(lambda a: jax.vmap(lambda v, ix: v[ix])(a, idx), h)            # [E, C, L]
-    vc = jnp.take_along_axis(mem, idx, axis=2)
-    overflow = jnp.sum(jnp.sum(mem, axis=2) > L, axis=1)
+    tiers = sorted({min(H, t) for t in CLUSTER_TIERS})
+    L, LX = tiers[0], tiers[-1]
+    key = jnp.where(mem, order.astype(jnp.int64), jnp.int64(1) << 40)
+    idx = jnp.argsort(key, axis=2, stable=True)[:, :, :LX]                           # each cluster's hits, TC order
+    hc = jax.tree.map(lambda a: jax.vmap(lambda v, ix: v[ix])(a, idx[:, :, :L]), h)  # [E, C, L]
+    vc = jnp.take_along_axis(mem, idx[:, :, :L], axis=2)
+    cnt = jnp.sum(mem, axis=2)
+    overflow = jnp.sum(cnt > LX, axis=1)
     run = jax.vmap(lambda hh, vv, cc: _cluster(hh, vv, s, cc))
     flat_h = jax.tree.map(lambda a: a.reshape((E * C, L)), hc)
     flat_v = vc.reshape(E * C, L)
-    flat_c = jax.tree.map(lambda a: a.reshape(E * C), _calo_inputs(tc, cl, cgeo, s))
+    flat_c = jax.tree.map(lambda a: a.reshape(E * C), cc)
     use = jnp.any(flat_v, axis=1)
     K = E
 
@@ -796,9 +829,22 @@ def _helices(ph, tc, s, ms, fz, cl=None, cgeo=None):
     def full():
         return run(flat_h, flat_v, flat_c)
 
-    per = jax.lax.cond(jnp.sum(use) <= K, gathered, full)
+    per = _pad_slots(jax.lax.cond(jnp.sum(use) <= K, gathered, full), LX)
+    n = cnt.reshape(E * C)
+    for lo, t in zip(tiers[:-1], tiers[1:]):
+        per = _tier(per, h, mem, idx, flat_c, (n > lo) & ((n <= t) | (t == LX)), t, s)
     fallback = jnp.any(per.pop("fallback").reshape(E, C), axis=1)
     per = jax.tree.map(lambda a: a.reshape((E, C) + a.shape[1:]), per)
+    return per, idx, overflow, fallback
+
+
+def _helices(ph, tc, s, ms, fz, cl=None, cgeo=None):
+    upanel = ((ph["sid"] >> 10) * 6 + ((ph["sid"] & 0x380) >> 7)).astype(jnp.int32)
+    h = {"x": ph["x"], "y": ph["y"], "z": ph["z"], "time": ph["time"], "nsh": ph["ncombo"], "uvar": ph["uvar"],
+         "vvar": ph["vvar"], "udx": ph["udx"], "udy": ph["udy"], "edep": ph["edep"], "upanel": upanel}
+    h = {k: (v.astype(F32) if k not in ("nsh", "upanel") else v.astype(jnp.int32)) for k, v in h.items()}
+    mem = tc["members"] & ph["valid"][:, None, :] & tc["valid"][:, :, None]
+    per, idx, overflow, fallback = _clusters(h, mem, tc["order"], _calo_inputs(tc, cl, cgeo, s), s)
     if tc.get("calo") is not None:                       # HelixSeed::caloCluster(): the time cluster's (any energy)
         tcc = jnp.asarray(tc["valid"]) & (jnp.asarray(tc["calo"]).astype(jnp.int32) >= 0)
         out = jax.vmap(lambda hh, pp, ix, cc: _event(hh, pp, ix, s, ms, fz, cc))(h, per, idx, tcc)

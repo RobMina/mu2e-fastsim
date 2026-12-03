@@ -101,7 +101,9 @@ finder come out as in stock:
 
 These hold in both precisions; `float32` / `float64` change only the inputs. `tests/mpr_reference.py` is a literal
 transcription of `findHelicesInTC` with these semantics, and the unit test requires the port to match it bit for bit.
-Each time cluster's hits are gathered into 64 slots (`<path>:overflow` counts clusters with more). Where the sort would
+Each time cluster's hits are gathered into 64 slots, and the finder runs on all the clusters of a batch at once; a
+cluster with more hits runs alone with 128 or 256 slots (`CLUSTER_TIERS`), so it sees all its hits as in stock
+(`<path>:overflow` counts clusters with more than 256 hits, which keep their first 256). Where the sort would
 reach its heap-sort fallback, the port uses a stable sort instead (`<path>:fallback` counts these events). The seed fit
 and its cuts use the response layer: one scalar KalSeed factor from the development shards (`ks` = stock KS/HS over
 device KS/HS = 0.9909), in both shipped response files.
