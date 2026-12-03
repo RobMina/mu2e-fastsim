@@ -1008,3 +1008,30 @@ def test_mpr_merge_with_calo_clusters_matches_merge_helices():
         nocalo = ref.merge_helices(nsh, masks, chi, hc, ok, {**ms, "usecalo": False})
         calo_decided += sorted(nocalo) != sorted(ref.merge_helices(nsh, masks, chi, hc, ok, {**ms, "usecalo": True}))
     assert checked == 180 and calo_decided >= 5
+
+
+def test_mpr_divisions_by_a_scalar_are_ieee():
+    """mpr._div divides by a broadcast scalar and by a constant as the C++ IEEE division does, in float32 and
+    float64 (XLA compiles the plain division as a reciprocal product, an ulp off in about a third of the cases):
+    the z-phi line's (z - fb) / fa, the loop count's / 6.283185 and the Compton bin's / ClusteringPhiBin."""
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+    from trigger.device import mpr
+    rng = np.random.default_rng(3)
+    z = rng.uniform(-1600, 1600, 4096).astype(np.float32)
+    fa = np.float32(187.3)
+    phi = rng.uniform(0, 6.28318, 4096).astype(np.float32)
+
+    w = z / np.float32(100.0)                                   # loop-count arguments, a few loops
+
+    def fn(z, fa, phi, w):
+        with mpr.strict(jnp.zeros(2, jnp.int32)):
+            return (mpr._div(z, fa), mpr._div(z.astype(jnp.float64), 6.283185), mpr._div(phi, np.float32(0.1)),
+                    mpr._loops(w))
+    q, r, b, nl = jax.device_get(jax.jit(fn)(z, fa, phi, w))
+    assert np.array_equal(q, z / fa)
+    assert np.array_equal(r, z.astype(np.float64) / 6.283185)
+    assert np.array_equal(b, phi / np.float32(0.1))
+    x = w.astype(np.float64) / 6.283185
+    assert np.array_equal(nl, np.where(np.abs(x - np.trunc(x)) >= 0.5, np.trunc(x) + np.sign(x), np.trunc(x)))

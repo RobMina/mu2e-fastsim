@@ -93,6 +93,17 @@ def _f(x):
     return jnp.asarray(x).astype(F32)
 
 
+def _div(a, b):
+    """a / b, IEEE: XLA compiles a division by a broadcast scalar or a constant as a product with the reciprocal,
+    which differs from the quotient by an ulp in about a third of the cases (rhelix._div). The divisor is made per
+    element by ORing its bits with a zero the compiler cannot see through (min(|bits(a) >> 1|, 0), elementwise)."""
+    a = jnp.asarray(a)
+    b = jnp.broadcast_to(jnp.asarray(b, a.dtype), a.shape)
+    it = jnp.int64 if a.dtype == F64 else jnp.int32
+    z = jnp.minimum(jnp.abs(jax.lax.bitcast_convert_type(a, it) >> 1), 0)
+    return a / jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(b, it) | z, a.dtype)
+
+
 def _round(x):
     """std::round: halves away from zero."""
     t = jnp.trunc(x)
@@ -101,7 +112,7 @@ def _round(x):
 
 def _loops(a):
     """std::round(a / 6.283185) of a float numerator with the double literal (the dz/dphi loop count)."""
-    return _round(_d(a) / 6.283185)
+    return _round(_div(_d(a), 6.283185))
 
 
 def _approx_atan(z):
@@ -249,7 +260,7 @@ def _compton(h, proc, s):
     phi = poly_atan2(h["y"], h["x"])
     phi = jnp.where(phi < 0, _f(_d(phi) + 6.28318), phi)
     nb = int(6.28318 / float(s["phibin"])) + 1
-    ib = jnp.clip((phi / s["phibin"]).astype(jnp.int32), 0, nb - 1)
+    ib = jnp.clip(_div(phi, s["phibin"]).astype(jnp.int32), 0, nb - 1)
     hist = jnp.zeros(nb, jnp.int32).at[ib].add(jnp.where(proc, h["nsh"], 0))
     i = jnp.arange(nb + 3)
     tri = hist[(i + nb - 1) % nb] + hist[i % nb] + hist[(i + 1) % nb]
@@ -367,7 +378,7 @@ def _init_dzdp(h, cx, cy, mem, hel, s, cc=NO_CC):
 
     def per_fa(fa):
         fb = h["z"] - _m(fa, p)                                        # candidate intercept per anchor j
-        q = (h["z"][None, :] - fb[:, None]) / fa                       # [j, hit]
+        q = _div(h["z"][None, :] - fb[:, None], fa)                    # [j, hit]
         nl = _loops(p[None, :] - q)
         delta = jnp.abs(q - _f(_d(p[None, :]) - _m(nl, 6.283185)))
         acc = mem[None, :] & ~(delta > s["dphiinit"])
@@ -377,7 +388,7 @@ def _init_dzdp(h, cx, cy, mem, hel, s, cc=NO_CC):
         broken = jnp.any(mem[None, :] & (nl > prevnl + 1), axis=1)
         nh = jnp.where(broken, 0, jnp.sum(jnp.where(acc, h["nsh"][None, :], 0), axis=1))
         # the calo cluster after the hit loop (also when it broke)
-        qc = (cz - fb) / fa
+        qc = _div(cz - fb, fa)
         nlc = _loops(cphi - qc)
         dc = _f(jnp.abs(_d(qc - cphi) + _m(nlc, 6.283185)))
         nh = nh + jnp.where(cc["on"] & (dc < s["dphiinit"]), s.get("ccw", 0), 0)
@@ -396,20 +407,20 @@ def _init_dzdp(h, cx, cy, mem, hel, s, cc=NO_CC):
 def _fit_dzdp(h, cx, cy, fa0, fb0, mem, hel, s, cc=NO_CC):
     """fit_dzdp from a valid slope fa0 != 0: (fa, fb), unchanged when the fitted slope has the wrong sign."""
     phic = poly_atan2(h["y"] - cy, h["x"] - cx)
-    q = (h["z"] - fb0) / fa0
+    q = _div(h["z"] - fb0, fa0)
     nl = _loops(phic - q)
     ploop = _f(_d(phic) - _m(nl, 6.283185))
     use = mem & (jnp.abs(q - ploop) < s["dphiinit"])
     # the calo cluster point: its z in double here
     cphi = _calo_phi(cx, cy, cc)
     qd = (_d(cc["tz"]) - _d(fb0)) / _d(fa0)
-    nlc = _round((_d(cphi) - qd) / 6.283185)
+    nlc = _round(_div(_d(cphi) - qd, 6.283185))
     plc = _f(_d(cphi) - _m(nlc, 6.283185))
     onc = cc["on"] & (_f(jnp.abs(qd - _d(plc))) < s["dphiinit"])
     fa, fb = _ls_fit_cc(ploop, h["z"], h["nsh"].astype(F32), use, plc, _f(cc["tz"]), np.float32(s.get("ccw", 0)), onc)
     keep = (_d(fa) < 1e-3) if hel > 0 else (_d(fa) > -1e-3)
     fs = jnp.where(keep, np.float32(1.0), fa)
-    fbn = _f(_d(fb) - _m(jnp.trunc(_d(fb / fs) / 6.283185), 6.283185, _d(fs)))
+    fbn = _f(_d(fb) - _m(jnp.trunc(_div(_d(fb / fs), 6.283185)), 6.283185, _d(fs)))
     return jnp.where(keep, fa0, fa), jnp.where(keep, fb0, fbn)
 
 
@@ -460,7 +471,7 @@ def _helix(h, cx, cy, r, chits, hel, s, cc=NO_CC):
     alive = found & ~(_d(jnp.abs(fa)) < 1e-3)                          # no slope: stock divides by 0, no hit, cleared
     fs = jnp.where(alive, fa, np.float32(1))
     phi = poly_atan2(h["y"] - cy, h["x"] - cx)
-    q = (h["z"] - fb) / fs
+    q = _div(h["z"] - fb, fs)
     m = chits & (_f(jnp.abs(_d(q - phi) + _m(_loops(phi - q), 6.283185))) < s["dphifit"])  # filterZPhi
     wc = np.float32(s.get("ccw", 0))
     fat, fbt = _ls_fit_cc(h["z"], h["time"], jnp.ones_like(h["z"]), m, _f(cc["tz"]), _f(cc["time"]), wc,
@@ -697,7 +708,8 @@ def _event(h, per, idx, s, ms, fz, tcc=None):
     lam, R = rh["lambda"], rh["R"]
     nloops = _f(jnp.abs(_d(zl - zf) / _m(_d(lam), 2., math.pi)))
     lam_d = jnp.where(lam != 0, _d(lam), 1.0)
-    az = jnp.where(lam[:, None] != 0, _f(_d(rh["fz0"])[:, None] + _d(jnp.asarray(fz, F32))[None, :] / lam_d[:, None]),
+    zf_l = jnp.broadcast_to(_d(jnp.asarray(fz, F32))[None, :], (lam_d.shape[0], len(fz)))
+    az = jnp.where(lam[:, None] != 0, _f(_d(rh["fz0"])[:, None] + _div(zf_l, lam_d[:, None])),
                    np.float32(0))
     px = rh["ccx"][:, None] + _m(R[:, None], _f(jnp.cos(_d(az))))
     py = rh["ccy"][:, None] + _m(R[:, None], _f(jnp.sin(_d(az))))
