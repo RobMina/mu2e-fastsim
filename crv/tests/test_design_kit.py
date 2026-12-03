@@ -3,6 +3,7 @@ job body (tables to tmpfs, pinned sample, no GPU) and the results contract, on a
 import dataclasses
 import io
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -25,6 +26,7 @@ if "crv_design" not in kitmod.TASKS:          # kit.py imported before crv/ was 
     KT.register(kitmod.TASKS, kitmod.Task, kitmod.Resources, delegates=kitmod.DELEGATES)
     kitmod.TABLE_TASKS.add("crv_design")
     kitmod.DELEGATED_ONLY.add("crv_design")
+    kitmod.MOUNTED_BODIES.add("crv_design")
 
 SITE = {"FASTSIMKIT_SLURM_HOST": "slurm-host.example", "FASTSIMKIT_SLURM_ACCOUNT": "test_account",
         "FASTSIMKIT_SCRATCH": "/path/to/slurm"}
@@ -184,3 +186,37 @@ def test_results_refused_without_cleanup_record(tmp_path):
     site.state[ep.state.get("d2").job_id] = "COMPLETED"
     with pytest.raises(ValueError, match="cleanup"):
         kit.results("d2")
+
+
+def _eaf(tmp_path):
+    from mu2efastsim.endpoints.eaf import EAFEndpoint
+    ep = EAFEndpoint(workdir=str(tmp_path / "work"), state_dir=tmp_path / "ejobs", hub_client=object(),
+                     shared_prefix=str(tmp_path), fnal_data="/path/to/fnal/crv_fastsim", code="/path/to/code",
+                     venv="/path/to/venv")
+    return FastsimKit(endpoint=ep, state_dir=tmp_path / "ekit")
+
+
+def test_eaf_renders_the_mounted_body(tmp_path):
+    kit = _eaf(tmp_path)
+    body, res = kit.render({**P, "sample": "run2_ce_entry_dev60m_v1"})
+    assert (res.cores, res.mem_gb, res.gpus) == (2, 8, 0) and "apptainer" not in body
+    assert kitmod._CODE_PIN in body and 'cleanup.txt' in body and "trap 'rm -rf" in body      # G1: pin + tables trap
+    assert "/DataFiles/CRVConditions/v6_0/$f" in body and " ".join(KT.TABLES) in body
+    assert ("run2_ce_entry_dev60m_v1) MU=/path/to/fnal/crv_fastsim/crv_design/run2_ce_entry_dev60m_v1.npz; "
+            f"SHA={KT.SAMPLE_SHA256['run2_ce_entry_dev60m_v1']};;") in body
+    assert 'echo "$SHA  $MU" | sha256sum -c -' in body and "case run2_ce_entry_dev60m_v1 in" in body
+    assert "-m crvfastsim.design.kit_task run" in body and "export JAX_PLATFORMS=cpu" in body
+    assert not re.search(r"@[A-Za-z_0-9]+@", body)
+    assert set(KT.SAMPLE_SHA256) == set(KT.SAMPLES) and all(len(h) == 64 for h in KT.SAMPLE_SHA256.values())
+    r = subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True)
+    assert r.returncode == 0, r.stderr.decode()
+    assert kit.check("c1", P, [], [])["ok"]
+
+
+def test_eaf_refuses_what_the_slurm_route_refuses(tmp_path):
+    kit = _eaf(tmp_path)
+    for bad in ({**P, "profile": "triangle"}, {**P, "sample": "nope"}, {**P, "spare_layers": 1.0},
+                {**P, "place_remedies": "thin:thinU:Outer CRV-U:10"}):
+        with pytest.raises(ValueError):
+            kit.render(bad)
+        assert not kit.check("c2", bad, [], [])["ok"]

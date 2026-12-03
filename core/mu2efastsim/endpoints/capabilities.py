@@ -117,6 +117,11 @@ def _routes(task):
         return rows
     if task in ("chain", "regression", "veto_c4", "beam_centuple"):
         return [{"name": "mounted", "requires": ["fnal_data"]}]
+    if task in ("ptgt_point", "ptgt_stickman", "ptgt_stickman6d"):     # EAF body, or the UVA delegate (kit_uva)
+        return [{"name": "mounted", "requires": ["fnal_data"]},
+                {"name": "streaming", "requires": ["stream_in", "no_fnal_data"]}]
+    if task == "crv_design":            # EAF body, or the Slurm delegate that needs the endpoint's shell (design.kit_uva)
+        return [{"name": "mounted", "requires": ["fnal_data"]}, {"name": "shell", "requires": ["shell"]}]
     return [{"name": "plain", "requires": []}]
 
 
@@ -313,12 +318,14 @@ def _route(task, endpoint, params):
     mounted = bool(getattr(endpoint, "fnal_data", None))
     streaming = hasattr(endpoint, "stream_in")
     staged = hasattr(endpoint, "stage_file")
+    shell = hasattr(endpoint, "_sh")
     for route in _routes(task):
         requirements = route["requires"]
         if ("fnal_data" in requirements and not mounted or
                 "no_fnal_data" in requirements and mounted or
                 "stream_in" in requirements and not streaming or
                 "stage_file" in requirements and not staged or
+                "shell" in requirements and not shell or
                 not _matches(route.get("when", {}), params)):
             continue
         return {"name": route["name"], "supported": True, "requirements": requirements,
