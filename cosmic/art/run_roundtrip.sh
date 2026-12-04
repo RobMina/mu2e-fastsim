@@ -6,7 +6,8 @@
 # The digitization, reconstruction and ntuple configurations are those of the official MDC2025be CosmicSignalOnSpill
 # sample (its cnf tarballs), unchanged: SimJob MDC2025be, digitize/OnSpill_run2.fcl, recoMC/OnSpill.fcl +
 # reco/run2_epilog.fcl, Sim_best v1_5; AnalysisMDC2025 v02_04_00 EventNtuple/fcl/from_mcs-primary.fcl.
-# usage: run_roundtrip.sh <dts.art> <work dir> [source events, default 200]
+# usage: [HEPSIMKERNELS=<hep-simkernels checkout>] run_roundtrip.sh <dts.art> <work dir> [source events, default 200]
+# (HEPSIMKERNELS: where the Python env has no hep-simkernels installed; core/pyproject.toml pins its commit)
 set -u   # off inside the setup subshells: setupmu2e-art.sh and muse read unset variables
 AREA=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$AREA/../.." && pwd)
@@ -15,7 +16,7 @@ NTUPLE_MUSING=${NTUPLE_MUSING:-"AnalysisMDC2025 v02_04_00"}
 mkdir -p "$W" && cd "$W" || exit 2
 SETUP=/cvmfs/mu2e.opensciencegrid.org/setupmu2e-art.sh
 area() { set +u; source $SETUP >/dev/null 2>&1; cd "$AREA" && muse setup >/dev/null 2>&1; cd "$W"; }
-py() { set +u; source $SETUP >/dev/null 2>&1; pyenv ana >/dev/null 2>&1; PYTHONPATH="$REPO/cosmic:$REPO/core" python3 "$@"; }
+py() { set +u; source $SETUP >/dev/null 2>&1; pyenv ana >/dev/null 2>&1; PYTHONPATH="$REPO/cosmic:$REPO/core${HEPSIMKERNELS:+:$HEPSIMKERNELS}" python3 "$@"; }
 stage() { echo "== $1 $(date +%T)"; }
 
 stage dump
