@@ -132,6 +132,24 @@ def test_coinc_groups_param():
         KT.coincidence_groups("filler", M.RUN2_COUNTERS)
 
 
+def test_time_window_params():
+    from crvfastsim.design import veto as V
+    assert KT.time_window("", ["window_side=", "window_top="]) is None
+    tw = KT.time_window("stock", ["window_side=15.0", "window_top="])
+    assert isinstance(tw, V.TimeWindowConfig) and tw.type_windows == (("R", 15.0), ("L", 15.0)) and not tw.windows
+    assert KT.time_window("stock", ["window_side=None", "window_top=None"]).type_windows == ()
+    for mode, pairs in (("", ["window_side=15"]), ("wide", []), ("stock", ["window_side=0"]),
+                        ("stock", ["window_x=3"])):
+        with pytest.raises(ValueError):
+            KT.time_window(mode, pairs)
+    assert "--time-window @p_time_window@" in KT.BODY and "--windows window_side=@p_window_side@ window_top=" in KT.BODY
+    assert KU.validate(P)["time_window"] == "" and KU.validate({**P, "time_window": "stock",
+                                                              "window_side": 15.0})["window_side"] == 15.0
+    for bad in ({"time_window": "wide"}, {"window_top": 25.0}, {"time_window": "stock", "window_side": 0.0}):
+        with pytest.raises(ValueError):
+            KU.validate({**P, **bad})
+
+
 def test_plain_render_refuses_the_delegated_task(tmp_path):
     _, _, kit = make(tmp_path)
     with pytest.raises(ValueError, match="delegate"):
