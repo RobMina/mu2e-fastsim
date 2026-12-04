@@ -1,5 +1,6 @@
 """fastsimkit task ptgt_point: registration, parameters, the rendered CPU / GPU job and the Slurm-over-SSH round trip
 against the fake site of test_kit_uva (nothing streamed)."""
+import re
 import subprocess
 
 import pytest
@@ -17,6 +18,7 @@ if "ptgt_point" not in kitmod.TASKS:          # kit.py imported before beam/ was
     kitmod.DELEGATED_ONLY.add("ptgt_point")
     kitmod.DELEGATED_ONLY.add("ptgt_stickman")
     kitmod.DELEGATED_ONLY.add("ptgt_stickman6d")
+    kitmod.MOUNTED_BODIES.update(("ptgt_point", "ptgt_stickman", "ptgt_stickman6d"))
 
 P = {"task": "ptgt_point", "Tlength": 160.0, "R_up": 3.1495, "R_mid": 3.1495, "R_dn": 3.1495, "pot": 2000.0,
      "seed": 1.0, "dtype": "float32", "platform": "cpu"}
@@ -36,11 +38,11 @@ def make(tmp_path):
     return site, ep, kit
 
 
-def test_registered_with_a_refusing_mounted_body_and_a_uva_delegate():
+def test_registered_with_a_mounted_body_and_a_uva_delegate():
     t = kitmod.TASKS["ptgt_point"]
     assert t.params == kit_task.PTGT_PARAMS and "stops_per_pot" in t.metrics and "ptgt_point" in kitmod.DELEGATED_ONLY
     assert {"peak_heat_Gy_per_pot", "peak_heat_Gy_per_pot_err", "target_edep_MeV_per_pot"} <= set(t.metrics)
-    assert "exit 3" in t.body and kitmod.DELEGATES["ptgt_point"] is kit_task._UVAPtgtDelegate
+    assert "beamfastsim.ptgt_point --rod" in t.body and kitmod.DELEGATES["ptgt_point"] is kit_task._UVAPtgtDelegate
     assert t.resources_for({**kit_task.PTGT_DEFAULTS, "platform": "gpu"}).gpus == 1
 
 
@@ -178,3 +180,36 @@ def test_stickman6d_task_uses_the_stickman_data_and_queue(tmp_path, monkeypatch)
     assert kit.submit("t2", {**S6, "platform": "gpu"}, [], []) == {"handle": "t2"}
     body = site.body
     assert "/path/to/stickman_queue" in body and "--stickman-t 3.0 3.5 2.5 7.0 7.5 8.0 --pot 2000" in body
+
+
+def _eaf(tmp_path):
+    from mu2efastsim.endpoints.eaf import EAFEndpoint
+    ep = EAFEndpoint(workdir=str(tmp_path / "work"), state_dir=tmp_path / "ejobs", hub_client=object(),
+                     shared_prefix=str(tmp_path), fnal_data="/path/to/fnal/crv_fastsim", code="/path/to/code",
+                     venv="/path/to/venv")
+    return FastsimKit(endpoint=ep, state_dir=tmp_path / "ekit")
+
+
+@pytest.mark.parametrize("params, design, data, psmap", [
+    (P, "--rod 160 3.1495 3.1495 3.1495", "ptgt_rod_v4c", "GA05/PSMap.header"),
+    (S, '--stickman 3 3.5 2.5 230 1.2 0.9 --stickman-geom "$D/stickman.txt"', "ptgt_stickman_b112", "/PSMap.header"),
+    (S6, '--stickman-t 3 3.5 2.5 7 7.5 8 --stickman-geom "$D/stickman.txt"', "ptgt_stickman_b112", "/PSMap.header")])
+def test_eaf_renders_the_mounted_body(tmp_path, params, design, data, psmap):
+    kit = _eaf(tmp_path)
+    body, res = kit.render({**params, "platform": "gpu", "pot": 1000000.0})
+    assert f"-m beamfastsim.ptgt_point {design} --pot 1000000 " in body and psmap in body
+    assert f"D=/path/to/fnal/crv_fastsim/../beam_fastsim/{data}" in body and "apptainer" not in body
+    sums = kit_task.PTGT_DATA_SHA256 if params["task"] == "ptgt_point" else kit_task.PTGT_STICKMAN_DATA_SHA256
+    assert all(f"{h}  {n}" in body for n, h in sums.items()) and "sha256sum -c" in body
+    assert kitmod._CODE_PIN in body and "M2FS_VENV=/path/to/venv" in body and "/ptgt_cache" in body
+    assert not re.search(r"@[A-Za-z_0-9]+@", body)
+    assert (res.gpus, res.minutes) == (1, 65)                     # 1.5 x (25 min + 1M POT x 1 ms), in 5-minute steps
+    r = subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True)
+    assert r.returncode == 0, r.stderr.decode()
+    assert kit.check(params["task"] + "_c", params, [], [])["ok"]
+
+
+def test_slurm_without_delegate_still_refuses_the_plain_render(tmp_path):
+    site, ep, kit = make(tmp_path)
+    with pytest.raises(ValueError, match="delegate or on an endpoint that mounts FNAL storage"):
+        kit.render(P)

@@ -266,9 +266,61 @@ def ptgt_resources(params, resources_cls):
     return resources_cls(cores=PTGT_CPU_CORES, mem_gb=PTGT_CPU_MEM_GB, gpus=0, gpu_type="", minutes=minutes)
 
 
-# ptgt_point needs the endpoint data directory and the staging of kit_uva (PtgtPointStream): it is delegate-only
-# (endpoints.kit.DELEGATED_ONLY refuses a plain render); this body is never rendered.
-PTGT_MOUNTED_BODY = 'echo "ptgt_point runs on the Slurm-over-SSH route (kit_uva.PtgtPointStream) only"; exit 3\n'
+# ptgt_* on an endpoint that mounts FNAL storage (EAF, kit MOUNTED_BODIES): the same inputs as the UVA route, read from
+# <fnal_data>/../beam_fastsim/<PTGT_EAF_DATA[task]> after the same sha256 check, the public Offline files and field maps
+# staged from CVMFS (beamfastsim.stage, as on UVA), the shared code checkout pinned by the kit's _CODE_PIN, the venv of
+# the EAF runtime (JAX on the MIG slice). TS-entrance states are cached in <workdir>/ptgt_cache. One point at a time.
+PTGT_EAF_DATA = {"ptgt_point": "ptgt_rod_v4c", "ptgt_stickman": "ptgt_stickman_b112", "ptgt_stickman6d": "ptgt_stickman_b112"}
+PTGT_EAF_DESIGN = {"ptgt_point": "--rod @p_Tlength@ @p_R_up@ @p_R_mid@ @p_R_dn@",
+                   "ptgt_stickman": '--stickman @p_r0@ @p_r1@ @p_r2@ @p_length@ @p_a0@ @p_a2@ --stickman-geom "$D/stickman.txt"',
+                   "ptgt_stickman6d": '--stickman-t @p_r0@ @p_r1@ @p_r2@ @p_t0@ @p_t1@ @p_t2@ --stickman-geom "$D/stickman.txt"'}
+PTGT_EAF_PS_MAP = {"ptgt_point": "GA05/PSMap.header", "ptgt_stickman": "PSMap.header", "ptgt_stickman6d": "PSMap.header"}
+# EAF request: one MIG slice is a fraction of an A100 and every point is a fresh process (no resident queue worker), so
+# each pays its compiles: 25 min fixed plus 1 ms/POT (an A100 does ~0.1 ms/POT batched), 1.5x, in 5-minute steps.
+PTGT_EAF_FIXED_MINUTES = 25
+PTGT_EAF_GPU_S_PER_POT = 1e-3
+
+
+def ptgt_eaf_resources(params, resources_cls):
+    """The mounted-route (EAF) request for these params; the UVA route sizes its own (ptgt_resources)."""
+    pot = int(params.get("pot") or PTGT_DEFAULTS["pot"])
+    gpu = params.get("platform", PTGT_DEFAULTS["platform"]) == "gpu"
+    est = PTGT_EAF_FIXED_MINUTES + pot * (PTGT_EAF_GPU_S_PER_POT if gpu else PTGT_CPU_S_PER_POT) / 60
+    minutes = min(PTGT_MAX_MINUTES, 5 * math.ceil(1.5 * est / 5))
+    return resources_cls(cores=4, mem_gb=16, gpus=1 if gpu else 0, gpu_type="", minutes=minutes)
+
+
+def ptgt_eaf_body(task, code_pin):
+    """The mounted body of one ptgt_* task (@runtime_a@, @fnal_data@ and @p_*@ are the kit's substitutions)."""
+    sums = "\n".join(f"{h}  {n}" for n, h in sorted((PTGT_STICKMAN_DATA_SHA256 if task != "ptgt_point"
+                                                     else PTGT_DATA_SHA256).items()))
+    maps = "--map DSMap " + " ".join(f"--extra-map {m}" for m in PTGT_MAPS if m != "DSMap")
+    files = " ".join(f"--file {f}" for f in PTGT_FIELD_FILES)
+    return ("@runtime_a@" + code_pin
+            + f'D=@fnal_data@/../beam_fastsim/{PTGT_EAF_DATA[task]}\n'
+            + '( cd "$D" && sha256sum -c --quiet - ) <<\'SUMS\' || { echo "ptgt data in $D does not match the pinned sha256"; exit 3; }\n'
+            + sums + "\nSUMS\n"
+            + 'L=${TMPDIR:-/tmp}/ptgt_kit_$$; mkdir -p "$L"; chmod 700 "$L"\n'
+            + "trap 'rm -rf \"$L\"' EXIT\ntrap 'exit 143' TERM INT\n"
+            + 'C=$(dirname "$(dirname "$M2FS_OUT")")/ptgt_cache; mkdir -p "$C"\n'
+            + 'P() { ( cd "$M2FS_CODE" && PYTHONPATH="$M2FS_CODE/core:$M2FS_CODE/beam" XLA_PYTHON_CLIENT_PREALLOCATE=false '
+              'OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 "$M2FS_VENV/bin/python" "$@" ); }\n'
+            + '[ @p_platform@ != gpu ] || P -c "import jax, sys; print(jax.devices()); sys.exit(jax.default_backend() != \'gpu\')" '
+              '|| { echo "JAX not on the GPU"; exit 5; }\n'
+            + f'P -m beamfastsim.stage "$L/pub" --geom {PTGT_DS_GEOM} {maps} {files} > "$M2FS_OUT/stage.txt" 2>&1 '
+              '|| { tail -5 "$M2FS_OUT/stage.txt"; exit 4; }\n'
+            + 'tail -1 "$M2FS_OUT/stage.txt"\n'
+            + f'P -m beamfastsim.ptgt_point {PTGT_EAF_DESIGN[task]} --pot @p_pot@ --seed @p_seed@ --dtype @p_dtype@ \\\n'
+            + f'  --platform @p_platform@ --bank "$D/bank.npz" --slab-bank "$D/slab_bank.npz" --ps-map "$L/pub/maps/{PTGT_EAF_PS_MAP[task]}" \\\n'
+            + f'  --cache "$C" --gdml "$D/ts.gdml" --field-config "$L/pub/offline/{PTGT_FIELD_CONFIG}" --offline-root "$L/pub/offline" \\\n'
+            + f'  --maps "$L/pub/maps" --ds-geom {PTGT_DS_GEOM} --ds-map "$L/pub/maps/DSMap.header" --out "$M2FS_OUT" \\\n'
+            + '  > "$M2FS_OUT/point.txt" 2>&1 || { tail -20 "$M2FS_OUT/point.txt"; exit 6; }\n'
+            + 'tail -1 "$M2FS_OUT/point.txt"\n')
+
+
+def _kit_code_pin():
+    from mu2efastsim.endpoints import kit
+    return kit._CODE_PIN
 
 
 # Optional field-map scales of the beam tasks (default 1 = unscaled). They scale the maps the job reads (DSMap and
@@ -278,8 +330,10 @@ PTGT_MOUNTED_BODY = 'echo "ptgt_point runs on the Slurm-over-SSH route (kit_uva.
 SCALE_DEFAULTS = {"ds_bscale": 1.0, "tsd_bscale": 1.0}
 
 
-def register(tasks, task_cls, resources_cls, fnal_tasks):
-    """Add beam_point to a fastsimkit TASKS dict (and to its FNAL-only set)."""
+def register(tasks, task_cls, resources_cls, fnal_tasks, mounted=None):
+    """Add beam_point to a fastsimkit TASKS dict (and to its FNAL-only set). mounted: the kit's shell blocks for the
+    mounted bodies ({"code_pin": ...}; default: read from mu2efastsim.endpoints.kit)."""
+    pin = (mounted or {}).get("code_pin") or _kit_code_pin()
     tasks["beam_point"] = task_cls(params=PARAMS, metrics=METRICS,
                                    resources=resources_cls(cores=4, mem_gb=24, gpus=1, gpu_type="a100", minutes=30),
                                    body=BODY, defaults=dict(SCALE_DEFAULTS))
@@ -304,15 +358,13 @@ def register(tasks, task_cls, resources_cls, fnal_tasks):
                                                               minutes=90),
                                       body=CENT_BODY, defaults={"dtype": "float64"})
     fnal_tasks.add("beam_centuple")
-    tasks["ptgt_point"] = task_cls(params=PTGT_PARAMS, metrics=PTGT_METRICS,
-                                   resources=ptgt_resources(PTGT_DEFAULTS, resources_cls), body=PTGT_MOUNTED_BODY,
-                                   defaults=dict(PTGT_DEFAULTS), sizer=lambda p: ptgt_resources(p, resources_cls))
-    tasks["ptgt_stickman"] = task_cls(params=PTGT_STICKMAN_PARAMS, metrics=PTGT_STICKMAN_METRICS,
-                                      resources=ptgt_resources(PTGT_DEFAULTS, resources_cls), body=PTGT_MOUNTED_BODY,
-                                      defaults=dict(PTGT_DEFAULTS), sizer=lambda p: ptgt_resources(p, resources_cls))
-    tasks["ptgt_stickman6d"] = task_cls(params=PTGT_STICKMAN6D_PARAMS, metrics=PTGT_STICKMAN_METRICS,
-                                        resources=ptgt_resources(PTGT_DEFAULTS, resources_cls), body=PTGT_MOUNTED_BODY,
-                                        defaults=dict(PTGT_DEFAULTS), sizer=lambda p: ptgt_resources(p, resources_cls))
+    for name, params, metrics in (("ptgt_point", PTGT_PARAMS, PTGT_METRICS),
+                                  ("ptgt_stickman", PTGT_STICKMAN_PARAMS, PTGT_STICKMAN_METRICS),
+                                  ("ptgt_stickman6d", PTGT_STICKMAN6D_PARAMS, PTGT_STICKMAN_METRICS)):
+        # body and sizer: the mounted (EAF) route; the UVA delegate renders and sizes its own job
+        tasks[name] = task_cls(params=params, metrics=metrics, resources=ptgt_eaf_resources(PTGT_DEFAULTS, resources_cls),
+                               body=ptgt_eaf_body(name, pin), defaults=dict(PTGT_DEFAULTS),
+                               sizer=lambda p: ptgt_eaf_resources(p, resources_cls))
 
 
 class _UVADelegate:
