@@ -7,15 +7,15 @@
 # sample (its cnf tarballs), unchanged: SimJob MDC2025be, digitize/OnSpill_run2.fcl, recoMC/OnSpill.fcl +
 # reco/run2_epilog.fcl, Sim_best v1_5; AnalysisMDC2025 v02_04_00 EventNtuple/fcl/from_mcs-primary.fcl.
 # usage: run_roundtrip.sh <dts.art> <work dir> [source events, default 200]
-set -u
+set -u   # off inside the setup subshells: setupmu2e-art.sh and muse read unset variables
 AREA=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$AREA/../.." && pwd)
 DTS=${1:?official dts file}; W=${2:?work dir}; N=${3:-200}
 NTUPLE_MUSING=${NTUPLE_MUSING:-"AnalysisMDC2025 v02_04_00"}
 mkdir -p "$W" && cd "$W" || exit 2
 SETUP=/cvmfs/mu2e.opensciencegrid.org/setupmu2e-art.sh
-area() { source $SETUP >/dev/null 2>&1; cd "$AREA" && muse setup >/dev/null 2>&1; cd "$W"; }
-py() { source $SETUP >/dev/null 2>&1; pyenv ana >/dev/null 2>&1; PYTHONPATH="$REPO/cosmic:$REPO/core" python3 "$@"; }
+area() { set +u; source $SETUP >/dev/null 2>&1; cd "$AREA" && muse setup >/dev/null 2>&1; cd "$W"; }
+py() { set +u; source $SETUP >/dev/null 2>&1; pyenv ana >/dev/null 2>&1; PYTHONPATH="$REPO/cosmic:$REPO/core" python3 "$@"; }
 stage() { echo "== $1 $(date +%T)"; }
 
 stage dump
@@ -53,7 +53,7 @@ cat > nts.fcl <<EOF
 #include "EventNtuple/fcl/from_mcs-primary.fcl"
 services.TFileService.fileName: "nts.owner.CosmicFastSignalOnSpill.roundtrip.sequencer.root"
 EOF
-( source $SETUP >/dev/null 2>&1; muse setup $NTUPLE_MUSING >/dev/null 2>&1;
+( set +u; source $SETUP >/dev/null 2>&1; muse setup $NTUPLE_MUSING >/dev/null 2>&1;
   mu2e -c nts.fcl -s mcs.owner.CosmicFastSignalOnSpill.roundtrip.sequencer.art > nts.log 2>&1 ) || { tail -30 nts.log; exit 1; }
 stage check
 ( py -m cosmicfastsim.artout check cosmic_tables.root nts.owner.CosmicFastSignalOnSpill.roundtrip.sequencer.root ) > check.json
