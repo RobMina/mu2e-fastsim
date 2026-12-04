@@ -283,7 +283,7 @@ if _beam_task is not None:
 
 TABLE_TASKS = {"response_bench", "v4_response", "chain", "regression"}   # stage Mu2e-internal tables: cleanup record required
 DELEGATED_ONLY: set = set()   # tasks whose job body only their endpoint delegate renders (plain render refuses them)
-for _t in ("ptgt_point", "ptgt_stickman"):   # beam: the body needs the delegate's staging and the endpoint data
+for _t in ("ptgt_point", "ptgt_stickman", "ptgt_stickman6d"):   # beam: the body needs the delegate's staging and the endpoint data
     if _t in TASKS:
         DELEGATED_ONLY.add(_t)
 

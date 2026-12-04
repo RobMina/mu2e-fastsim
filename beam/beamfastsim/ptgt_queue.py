@@ -146,6 +146,10 @@ def hashes(base):
     return _HASHES[k]
 
 
+# request family -> the worker family that serves it: both Stickman parametrisations use one data set and worker
+WORKER_FAMILY = {"stickman6d": "stickman"}
+
+
 def geom_hash(base):
     """sha256 of the worker's Stickman geometry file (computed once)."""
     k = ("geom", base.stickman_geom)
@@ -167,16 +171,19 @@ def run_batch(queue, reqs, base, run_chain, run_ts, data_sha):
             finish(queue, req, error=why or f"platform {req.get('platform')} != worker {base.platform}")
             continue
         family = req.get("family", "rod")
-        if family != getattr(base, "family", "rod"):
-            finish(queue, req, error=f"family {family} != worker {getattr(base, 'family', 'rod')}")
+        served = getattr(base, "family", "rod")
+        if WORKER_FAMILY.get(family, family) != served:
+            finish(queue, req, error=f"family {family} != worker {served}")
             continue
         a = argparse.Namespace(**vars(base))
         a.pot, a.seed, a.dtype = int(req["pot"]), int(req["seed"]), req["dtype"]
-        a.rod, a.stickman = ((None, [float(v) for v in req["stickman"]]) if family == "stickman"
+        a.rod, a.stickman = ((None, [float(v) for v in req["stickman"]]) if served == "stickman"
                              else ([float(v) for v in req["rod"]], None))
+        a.stickman_form = "t" if family == "stickman6d" else "length"
         try:
             key = PP.design_key(a.rod, a.pot, a.seed, a.dtype, bank_hash, slab_hash, map_sha, stickman=a.stickman,
-                                geom_sha=geom_hash(base) if a.stickman is not None else None)
+                                geom_sha=geom_hash(base) if a.stickman is not None else None,
+                                stickman_form=a.stickman_form)
             ref, cached, chain_s = PP.states(a, key, run_chain)
         except Exception as e:            # noqa: BLE001 - one design's failure must not stop its batch mates
             finish(queue, req, error=f"chain: {type(e).__name__}: {e}")

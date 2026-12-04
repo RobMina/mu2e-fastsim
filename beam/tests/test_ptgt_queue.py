@@ -159,3 +159,12 @@ def test_run_batch_serves_one_family_and_scores_stickman_plates(tmp_path, monkey
     p = json.loads((q / "done" / "s0" / "point.json").read_text())
     assert p["stickman"] == good["stickman"] and "rod" not in p
     assert "family rod" in (q / "done" / "s1" / "error.txt").read_text()
+    # the t form (Mu2eBO prodtarget6d knobs): served by the same worker, its own cache key, recorded as such
+    six = dict(_req(q), id="s2", family="stickman6d", stickman=[3.0, 3.0, 3.0, 6.0, 7.0, 8.0], pot=1000)
+    (q / "run" / "s2.json").write_text(json.dumps(six))
+    Q.run_batch(q, [six], base, run_chain, run_ts, {})
+    assert len(seen) == 2 and seen[1][seen[1].index("--stickman-6d") + 4:seen[1].index("--stickman-6d") + 7] == \
+        ["6.0", "7.0", "8.0"]
+    p = json.loads((q / "done" / "s2" / "point.json").read_text())
+    assert p["stickman_form"] == "t" and p["t_ctrl"] == [6.0, 7.0, 8.0] and p["key"] != \
+        json.loads((q / "done" / "s0" / "point.json").read_text())["key"]

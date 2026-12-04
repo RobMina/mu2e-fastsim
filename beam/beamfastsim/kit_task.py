@@ -225,6 +225,11 @@ PTGT_DATA_SHA256 = {
 # at the TS5 exit. Validated against the Mu2eG4 plate-study board on 20 designs (V0): mu+- at the TS5 exit / board
 # 0.987 +- 0.008 (float64), plate-dose order Spearman 0.97-0.98.
 PTGT_STICKMAN_PARAMS = ("r0", "r1", "r2", "length", "a0", "a2", "pot", "seed", "dtype", "platform")
+# Task ptgt_stickman6d: the same Stickman target, data and metrics as ptgt_stickman, by the knobs of Mu2eBO's
+# prodtarget6d study (beamfastsim.ptgt_point --stickman-t): r0, r1, r2 and t0, t1, t2 (mm, plate thickness at the
+# Mu2e-upstream end, middle and proton-entry end; lug = thickness + 0.75 mm, end plates clamped). No length bound:
+# the stack grows with the plates (the V0 board designs of the Stickman validation are 248-313 mm long).
+PTGT_STICKMAN6D_PARAMS = ("r0", "r1", "r2", "t0", "t1", "t2", "pot", "seed", "dtype", "platform")
 PTGT_STICKMAN_METRICS = PTGT_METRICS + ("peak_plate_dose_Gy_per_pot", "peak_plate", "peak_plate_dose_board_Gy_per_pot",
                                         "length_mm", "t0", "t1", "t2", "ts5_mu_pm_per_pot")
 PTGT_STICKMAN_DATA_SHA256 = {
@@ -305,6 +310,9 @@ def register(tasks, task_cls, resources_cls, fnal_tasks):
     tasks["ptgt_stickman"] = task_cls(params=PTGT_STICKMAN_PARAMS, metrics=PTGT_STICKMAN_METRICS,
                                       resources=ptgt_resources(PTGT_DEFAULTS, resources_cls), body=PTGT_MOUNTED_BODY,
                                       defaults=dict(PTGT_DEFAULTS), sizer=lambda p: ptgt_resources(p, resources_cls))
+    tasks["ptgt_stickman6d"] = task_cls(params=PTGT_STICKMAN6D_PARAMS, metrics=PTGT_STICKMAN_METRICS,
+                                        resources=ptgt_resources(PTGT_DEFAULTS, resources_cls), body=PTGT_MOUNTED_BODY,
+                                        defaults=dict(PTGT_DEFAULTS), sizer=lambda p: ptgt_resources(p, resources_cls))
 
 
 class _UVADelegate:
@@ -392,6 +400,15 @@ class _UVAPtgtStickmanDelegate(_UVADelegate):
         return PtgtStickmanStream(kit)
 
 
+class _UVAPtgtStickman6dDelegate(_UVADelegate):
+    """ptgt_stickman6d on a Slurm-over-SSH endpoint (kit_uva.PtgtStickman6dStream)."""
+
+    @staticmethod
+    def make(kit):
+        from .kit_uva import PtgtStickman6dStream
+        return PtgtStickman6dStream(kit)
+
+
 def register_delegate(delegates):
     """beam_point, beam_sob and beam_edep on endpoints without FNAL storage run through kit_uva (inputs streamed)."""
     delegates["beam_point"] = _UVADelegate
@@ -401,3 +418,4 @@ def register_delegate(delegates):
     delegates["beam_centuple"] = _UVACentupleDelegate
     delegates["ptgt_point"] = _UVAPtgtDelegate
     delegates["ptgt_stickman"] = _UVAPtgtStickmanDelegate
+    delegates["ptgt_stickman6d"] = _UVAPtgtStickman6dDelegate
