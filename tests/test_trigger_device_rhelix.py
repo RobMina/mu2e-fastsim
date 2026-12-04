@@ -181,6 +181,11 @@ def test_tpr_helices_match_the_transcription(precision):
             for f in ("rcent", "fcent", "radius", "lambda", "fz0", "chi2xy", "chi2zphi", "edep_avg"):
                 assert sd[f][e, k] == ft(r[f]), (e, k, f)
             assert sd["t0"][e, k] == ft(r["t0"]) and sd["t0err"][e, k] == ft(r["t0err"]), (e, k)
+            if precision == "float32":                   # the fit lanes' t0: stock's double, through the merge
+                for d in (sd, mg):
+                    with jax.enable_x64(True):
+                        t0d = float(jax.lax.bitcast_convert_type(jax.numpy.asarray(d["t0_bits"][e, k]), np.float64))
+                    assert t0d == float(r["t0"]), (e, k)
             assert int(sd["helicity"][e, k]) == r["helicity"] and int(sd["tc"][e, k]) == r["tc"], (e, k)
             assert int(sd["calo"][e, k]) == r["calo"], (e, k)
         hd = [{k: rh[k][i] for k in ("x", "y", "z", "udx", "udy", "uvar", "vvar")} | {"nsh": int(rh["ncombo"][i])}

@@ -1,5 +1,8 @@
 """A literal transcription of RobustMultiHelixFinder::findHelicesInTC (Offline v13_39), hit by hit, for the device
-port's tests (no calorimeter cluster, TargetCon false, ChiSquared circle fit). numpy float32 scalars round every
+port's tests (TargetCon false, ChiSquared circle fit), with the time cluster's calorimeter cluster `cc` (on: a
+cluster with energyDep > CaloClusterMinE; cogx, cogy: its cog3Vector; tx, ty, tz: its tracker position, double;
+time) where stock uses it: the circle's straw-hit count, init_dzdp's hit count, the z-phi and z-t fits and the helix
+straw-hit count, each with CaloClusterWeight. numpy float32 scalars round every
 operation, as the stock float code does; the steps a C++ double literal promotes run in numpy float64 and are
 rounded where stock stores them in a float. The time cluster's hits come in the stock TimeCluster order and each
 track iteration sorts them with libstdc++'s std::sort (`std_sort`). On the stock replay's ComboHits this reproduces
@@ -150,7 +153,10 @@ def flag_compton(h, hits, s):
     return flags
 
 
-def find_circle(h, hits, s):
+NO_CC = {"on": False}
+
+
+def find_circle(h, hits, s, cc=NO_CC):
     best = dict(nsh=0, x=f(0), y=f(0), r=f(0), hits=[])
     best_c = f(1e6)
     comp = flag_compton(h, hits, s)
@@ -208,17 +214,29 @@ def find_circle(h, hits, s):
                     stubby.append(hits[ilast]); nsh += int(h["nsh"][hits[ilast]]); sc += val
                 if nsh > 0:
                     sc /= f(nsh)
+                if cc["on"]:                                   # float dx = cog3Vector().x() - centerX (double)
+                    dxc, dyc = f(np.float64(cc["cogx"]) - np.float64(cx)), f(np.float64(cc["cogy"]) - np.float64(cy))
+                    drc = np.sqrt(dxc * dxc + dyc * dyc) - r
+                    if drc * drc < s["mindr2"]:
+                        nsh += s["ccw"]
                 if nsh < best["nsh"] or (nsh == best["nsh"] and sc > best_c):
                     continue
                 best = dict(nsh=nsh, x=cx, y=cy, r=r, hits=list(stubby))
                 best_c = sc
-    best["nsh"] = sum(int(h["nsh"][i]) for i in best["hits"])
+    best["nsh"] = sum(int(h["nsh"][i]) for i in best["hits"]) + (s["ccw"] if cc["on"] else 0)
     return best
 
 
-def init_dzdp(c, h, hel, s):
+def _calo_phi(c, cc):
+    """polyAtan2(caloPosInTrk.y() - circle.y_, caloPosInTrk.x() - circle.x_): double differences, float arguments."""
+    return poly_atan2(f(np.float64(cc["ty"]) - np.float64(c["y"])), f(np.float64(cc["tx"]) - np.float64(c["x"])))
+
+
+def init_dzdp(c, h, hel, s, cc=NO_CC):
     if not c["hits"]:
         return
+    if cc["on"]:
+        cz, cphi = f(cc["tz"]), _calo_phi(c, cc)
     p = {i: poly_atan2(h["y"][i] - c["y"], h["x"][i] - c["x"]) for i in c["hits"]}
     nmax, smax = 0, f(1e6)
     fi = s["mindpdz"] if hel > 0 else -s["maxdpdz"]
@@ -241,12 +259,17 @@ def init_dzdp(c, h, hel, s):
                 if d > s["dphiinit"]:
                     continue
                 prev = nl; nh += int(h["nsh"][k]); sd += abs(d)
+            if cc["on"]:                                       # after the hit loop, also when it broke
+                q = (cz - fb) / fa
+                nl = int(std_round(np.float64(cphi - q) / 6.283185))
+                if f(abs(np.float64(q - cphi) + nl * 6.283185)) < s["dphiinit"]:
+                    nh += s["ccw"]
             if nh < nmax or (nh == nmax and sd < smax):
                 continue
             c["fa"], c["fb"], nmax, smax = fa, fb, nh, sd
 
 
-def fit_dzdp(c, h, hel, s):
+def fit_dzdp(c, h, hel, s, cc=NO_CC):
     ls = LS()
     with np.errstate(all="ignore"):
         for i in c["hits"]:
@@ -258,6 +281,13 @@ def fit_dzdp(c, h, hel, s):
             pl = f(np.float64(ph) - nl * 6.283185)
             if abs(q - pl) < s["dphiinit"]:
                 ls.add(pl, h["z"][i], f(h["nsh"][i]))
+        if cc["on"]:                                           # the calo z in double here
+            cphi = _calo_phi(c, cc)
+            q = (np.float64(cc["tz"]) - np.float64(c["fb"])) / np.float64(c["fa"])
+            nl = std_round((np.float64(cphi) - q) / 6.283185)
+            pl = f(np.float64(cphi) - nl * 6.283185)
+            if f(abs(q - np.float64(pl))) < s["dphiinit"]:
+                ls.add(pl, f(cc["tz"]), f(s["ccw"]))
     fa, fb = ls.fa(), ls.fb()
     if (hel > 0 and fa < 1e-3) or (hel < 0 and fa > -1e-3):
         return
@@ -265,10 +295,12 @@ def fit_dzdp(c, h, hel, s):
     c["fb"] = f(np.float64(fb) - int(np.float64(fb / fa) / 6.283185) * 6.283185 * np.float64(fa))
 
 
-def fit_dzdt(c, h):
+def fit_dzdt(c, h, cc=NO_CC):
     ls = LS()
     for i in c["hits"]:
         ls.add(h["z"][i], h["time"][i])
+    if cc["on"]:
+        ls.add(f(cc["tz"]), f(cc["time"]), f(s_ccw(cc)))
     c["fat"], c["fbt"] = ls.fa(), ls.fb()
 
 
@@ -304,9 +336,14 @@ def fit_circle(c, h):
     return cx, cy, np.sqrt(cc + cx * cx + cy * cy)
 
 
-def find_helix(c, h, hel, s):
-    init_dzdp(c, h, hel, s)
-    fit_dzdp(c, h, hel, s)
+def s_ccw(cc):
+    return cc["ccw"]
+
+
+def find_helix(c, h, hel, s, cc=NO_CC):
+    cc = {**cc, "ccw": s.get("ccw", 0)}
+    init_dzdp(c, h, hel, s, cc)
+    fit_dzdp(c, h, hel, s, cc)
     if abs(c["fa"]) < 1e-3:
         c["hits"], c["nsh"] = [], 0
         return
@@ -320,7 +357,7 @@ def find_helix(c, h, hel, s):
         else:
             c["nsh"] -= int(h["nsh"][i])
     c["hits"] = keep
-    fit_dzdt(c, h)
+    fit_dzdt(c, h, cc)
     keep = []
     for i in c["hits"]:
         if abs(c["fat"] * h["z"][i] + c["fbt"] - h["time"][i]) < s["dtfit"]:
@@ -342,16 +379,16 @@ def find_helix(c, h, hel, s):
             break
         c["nsh"] -= int(h["nsh"][c["hits"][iw]])
         del c["hits"][iw]
-    fit_dzdp(c, h, hel, s)
-    fit_dzdt(c, h)
+    fit_dzdp(c, h, hel, s, cc)
+    fit_dzdt(c, h, cc)
     if abs(c["fa"]) < 1e-3 or abs(c["fat"]) < 1e-3 or not (np.isfinite(c["fa"]) and np.isfinite(c["fat"])) or \
             c["fa"] == 0 or c["fat"] == 0:
         c["hits"], c["nsh"] = [], 0
         return
-    c["nsh"] = sum(int(h["nsh"][i]) for i in c["hits"])
+    c["nsh"] = sum(int(h["nsh"][i]) for i in c["hits"]) + (s["ccw"] if cc["on"] else 0)
 
 
-def find_helices_in_tc(h, members, s):
+def find_helices_in_tc(h, members, s, cc=NO_CC):
     """members: the time cluster's hits in TimeCluster order -> list per track iteration of None or dict(hel, nsh,
     hits, x, y, r, fa, fb) of the kept helix."""
     used, out = set(), []
@@ -360,14 +397,14 @@ def find_helices_in_tc(h, members, s):
         if sum(int(h["nsh"][i]) for i in proc) < s["minnsh"]:
             break
         proc = std_sort(list(proc), lambda i, j: int(h["upanel"][i]) < int(h["upanel"][j]))
-        circ = find_circle(h, proc, s)
+        circ = find_circle(h, proc, s, cc)
         cand = {}
         for hel in (1, -1):
             c = dict(circ, hits=list(circ["hits"]), fa=f(0), fb=f(0), fat=f(0), fbt=f(0))
             if circ["nsh"] < s["minnsh"]:
                 c["hits"], c["nsh"] = [], 0
             else:
-                find_helix(c, h, hel, s)
+                find_helix(c, h, hel, s, cc)
             cand[hel] = c
         hel = 1 if cand[1]["nsh"] >= cand[-1]["nsh"] else -1
         b = cand[hel]
@@ -384,5 +421,49 @@ def find_helices_in_tc(h, members, s):
         if f(np.float64(es) / (sum(int(h["nsh"][i]) for i in b["hits"]) + 1e-10)) > s["maxedep"]:
             out.append(None)
             continue
-        out.append(dict(hel=hel, nsh=b["nsh"], hits=sorted(b["hits"]), x=b["x"], y=b["y"], r=b["r"], fa=b["fa"], fb=b["fb"]))
+        out.append(dict(hel=hel, nsh=b["nsh"], hits=sorted(b["hits"]), x=b["x"], y=b["y"], r=b["r"], fa=b["fa"], fb=b["fb"],
+                        fbt=b["fbt"]))
     return out
+
+
+def merge_helices(nsh, masks, chi, hc, ok, ms):
+    """MergeHelices::produce's list-erase loop with compareHelices (UseCalo first, then the deltanh straw-hit
+    counts, then the chi-squared sum) over the seeds `ok` in list order: the surviving seed indices. nsh [H] straw
+    hits per panel hit, masks [n][H] each seed's hits, chi [n] float32 sums, hc [n] the time cluster has a calo
+    cluster."""
+    f = np.float32
+    nh = [int(sum(nsh[k] for k in range(len(nsh)) if m[k])) for m in masks]
+    seeds = [i for i in range(len(masks)) if ok[i]]
+
+    def comp(a, b):
+        nover = int(sum(nsh[k] for k in range(len(nsh)) if masks[a][k] and masks[b][k]))
+        minh = min(nh[a], nh[b])
+        if nover >= ms["minnover"] and f(nover) / f(minh) > ms["minfrac"]:
+            if ms.get("usecalo", True) and hc[a] and not hc[b]:
+                return "first"
+            if ms.get("usecalo", True) and hc[b] and not hc[a]:
+                return "second"
+            if nh[a] > nh[b] and nh[a] - nh[b] > ms["deltanh"]:
+                return "first"
+            if nh[b] > nh[a] and nh[b] - nh[a] > ms["deltanh"]:
+                return "second"
+            return "first" if f(chi[a]) < f(chi[b]) else "second"
+        return "unique"
+
+    i = 0
+    while i < len(seeds):
+        j = i + 1
+        restart = False
+        while j < len(seeds):
+            c = comp(seeds[i], seeds[j])
+            if c == "unique":
+                j += 1
+            elif c == "first":
+                del seeds[j]
+            else:
+                del seeds[i]
+                restart = True
+                break
+        if not restart:
+            i += 1
+    return seeds
