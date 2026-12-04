@@ -1,0 +1,6 @@
+# Extended regular expressions (one per line, starting with ^, relative to cosmic/) of paths whose contracts are checked
+# only by @pytest.mark.slow tests. A pull request that changes a matching file runs the suite with --runslow
+# (.github/ci_tier.sh).
+# weighting schemes (NumPy reference) and the upstream split constants
+^cosmicfastsim/(weights|split)\.py$
+^ci/runslow
