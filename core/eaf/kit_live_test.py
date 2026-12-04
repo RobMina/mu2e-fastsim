@@ -15,10 +15,20 @@ from mu2efastsim.endpoints.eaf import EAFEndpoint
 from mu2efastsim.endpoints.kit import FastsimKit
 
 
+def _value(text):
+    """A command-line value as the kit expects it: int, else float, else the string (the kit refuses numeric strings)."""
+    for kind in (int, float):
+        try:
+            return kind(text)
+        except ValueError:
+            pass
+    return text
+
+
 def main():
     D = site.crv_data()
     task = sys.argv[1] if len(sys.argv) > 1 else "v4_response"
-    params = {"task": task, **(dict(a.split("=", 1) for a in sys.argv[2:]) or {"events": "2000", "seed": "1"})}
+    params = {"task": task, **({k: _value(v) for k, v in (a.split("=", 1) for a in sys.argv[2:])} or {"events": 2000, "seed": 1})}
     slices = os.environ.get("EAF_SLICES", "1g.10gb").split(",")
     ep = EAFEndpoint(workdir=f"{D}/eafkit", state_dir=f"{D}/eafkit_state/jobs", slices=slices)
     kit = FastsimKit(endpoint=ep, state_dir=f"{D}/eafkit_state")
