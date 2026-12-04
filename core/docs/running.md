@@ -63,7 +63,16 @@ pip install "hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@<c
 
 (`pip install -e core` does this.) Jobs do not: the project image, the EAF venv and GPVM `pyenv ana` run task bodies
 that never import `mu2efastsim.endpoints` or `hependpoints`, and `mu2efastsim.site` is standard library only
-(`tests/test_job_side_imports.py`). The UVA GPU types, charge rates and the automatic GPU choice are
+(`tests/test_job_side_imports.py`). They do import the other pinned dependencies (`cryjax`, `hep-simlib`,
+`hep-simbench`, `hep-simkernels`; `mu2efastsim` imports `hepsimkernels` at import time), so a job venv such as the
+EAF venv needs them at the `pyproject.toml` commits next to its JAX (the line below installs all five pins):
+
+```bash
+$FASTSIMKIT_EAF_VENV/bin/python -m pip install --no-deps \
+  $(grep -oE '"(hep-[a-z]+|cryjax) @ git\+[^"]+"' core/pyproject.toml | tr -d '"' | sed 's/^[^@]*@ *//')
+```
+
+The UVA GPU types, charge rates and the automatic GPU choice are
 `endpoints/mu2e_config.py` (`UVA_GPU_TABLE`); `ci/endpoint_identity.py` renders a grid of submissions to compare
 endpoint versions byte for byte. Tasks:
 

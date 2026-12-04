@@ -84,6 +84,8 @@ def validate(params: Dict[str, Any], task: str = "beam_point") -> Dict[str, Any]
         return validate_parameters(task, params, kit_task.PTGT_PARAMS, kit_task.PTGT_DEFAULTS)
     if task == "ptgt_stickman":
         return validate_parameters(task, params, kit_task.PTGT_STICKMAN_PARAMS, kit_task.PTGT_DEFAULTS)
+    if task == "ptgt_stickman6d":
+        return validate_parameters(task, params, kit_task.PTGT_STICKMAN6D_PARAMS, kit_task.PTGT_DEFAULTS)
     return validate_parameters(task, params, kit_task.SOB_PARAMS if task == "beam_sob" else kit_task.PARAMS,
                                kit_task.SCALE_DEFAULTS)
 
@@ -875,3 +877,14 @@ class PtgtStickmanStream(PtgtPointStream):
     def design(p, data=None):
         geom = f' --stickman-geom {data}/stickman.txt' if data else ""
         return (f"--stickman {p['r0']!r} {p['r1']!r} {p['r2']!r} {p['length']!r} {p['a0']!r} {p['a2']!r}" + geom)
+
+
+class PtgtStickman6dStream(PtgtStickmanStream):
+    """ptgt_stickman6d: the Stickman family by Mu2eBO prodtarget6d's knobs (r0-r2, t0-t2); the data directory and
+    queue of ptgt_stickman (the queue worker of the Stickman family serves both parametrisations)."""
+    TASK = "ptgt_stickman6d"
+
+    @staticmethod
+    def design(p, data=None):
+        geom = f' --stickman-geom {data}/stickman.txt' if data else ""
+        return (f"--stickman-t {p['r0']!r} {p['r1']!r} {p['r2']!r} {p['t0']!r} {p['t1']!r} {p['t2']!r}" + geom)

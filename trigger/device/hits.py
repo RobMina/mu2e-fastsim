@@ -170,7 +170,8 @@ def _straw_hits(p, c, s, tot_bins):
             "straw": sid & 0x7F, "time": f(time_d), "et0": t_cal, "et1": t_hv, "edep": energy, "wdist": f(wdist),
             "uvar": f(_m(wres, wres)), "vvar": jnp.full(sid.shape, f(_m(rout, rout, inv3))),
             "timevar": f(_m(tres, tres)), "x": x, "y": y, "z": z, "udx": f(c["dirx"][us]),
-            "udy": f(c["diry"][us]), "flag": flag}
+            "udy": f(c["diry"][us]), "flag": flag,
+            **({"eend": eend, "dtime": f(dtime)} if s.get("kalfit") else {})}
 
 
 def _f32(v):
@@ -379,7 +380,10 @@ def _panel_hits(h, s):
     out["flag"] = _ph_flag(ncombo, out["time"], out["edep"], out["x"], out["y"], tdiv, h["spill"], s)
     # compact seeds to the front, keeping seed order (= stock output order)
     order = jnp.argsort(jnp.where(is_seed, jpos, H + jpos), axis=1)
-    out = {k: jnp.take_along_axis(v, order, axis=1) for k, v in out.items()}
+    if s.get("members"):                      # the straw-hit indices of each panel hit (ComboHit::_pind), opt-in
+        out["pind"] = jnp.where(jnp.arange(K)[None, None, :] < ncombo[..., None], midx, -1)
+    out = {k: (jnp.take_along_axis(v, order, axis=1) if v.ndim == 2 else
+               jnp.take_along_axis(v, order[..., None], axis=1)) for k, v in out.items()}
     out["valid"] = jnp.take_along_axis(is_seed, order, axis=1)
     out["plane"] = out["sid"] >> 10
     out["face"] = (out["sid"] >> 7) & 1       # StrawId face bit (see _facemsk); checked against stock in validate.py

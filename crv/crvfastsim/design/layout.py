@@ -34,8 +34,11 @@ the rules of the G1 option-B stock references (user 2026-11-20/21), with every c
 The same counters text drives this fast model and the stock geometry of a reference (gen_geom-style overlays), so
 the bars are the same in both. Triangular designs (Design.profile "triangle", module.py) tile with their own module
 pitch ((counters + 1) x width / 2 plus the module gap, around 2 x the stock counter count); their counters text has
-the stock (rectangular) counter keys, so it describes the module boxes, not the prisms (Offline has no triangular
-counter).
+the stock (rectangular) counter keys, so it describes the module boxes, not the prisms.
+
+offline_counters_text is the counters text a Geant4 reference builds the same bars from: counters_text with the
+design's own counter keys and tiling, Offline filler names, and for prisms the keys of the Offline CRV prism geometry
+(crs.counterProfile, crs.prismInterlock, crs.prismFiberFromBase; RobMina/Offline branch crv-prism-geometry).
 """
 from __future__ import annotations
 
@@ -51,6 +54,8 @@ from .. import geometry as G
 from . import module as M
 
 FILLER = "F"                    # filler sector name suffix: <parent>F
+OFFLINE_FILLER = "s90"          # Offline filler name <parent>s90: KinKalGeomMaker maps <sector>s<k> to the parent
+STOCK_FIBER_RATIO = 26.0 / 51.34    # stock fiber separation over counter width
 
 
 @dataclass(frozen=True)
@@ -377,6 +382,88 @@ def counters_text(design, placement=None, base=M.RUN2_COUNTERS, cfg=LayoutConfig
                 stagger_anchor=staggered, feb_scale=f, fillers={k: v[0] for k, v in fillers.items()},
                 **placement.as_dict())
     return f"// crvfastsim.design.layout: {json.dumps(meta)}\n" + text
+
+
+def _set_decl(text, typ, key, value):
+    """Replace a declaration (any type) of key, or append it."""
+    line = f"{typ} {key} = {value};"
+    text, n = re.subn(r"(?m)^[ \t]*[\w<> ]+?\s+%s\s*=[^;]*;" % re.escape(key), lambda m: line, text)
+    if n > 1:
+        raise KeyError(f"{key} declared {n} times in the counters text")
+    return text if n else text + f"\n{line}\n"
+
+
+def offline_counters_text(design, placement=None, base=M.RUN2_COUNTERS, cfg=LayoutConfig(), name=None,
+                          fiber_from_base=None, fiber_separation=None):
+    """The counters text Offline builds a placed design from (module docstring): counters_text with
+      - the design's thickness, width, nLayers (global and per sector), gapBetweenLayers (its absorber, as
+        module.build) and absorberMaterialName;
+      - per stock sector the counters per module and modules of ``tiling`` (fillers keep their one module);
+      - fillers renamed <parent>s90 (OFFLINE_FILLER), same order;
+      - prisms (profile "triangle"): crs.counterProfile "prism", crs.prismInterlock and, if given, crs.prismFiberFromBase
+        (the fiber axis above the base the counter's lookup tables were made with; Offline's default is the centroid,
+        thickness / 3); rectangles: crs.fiberSeparation (default the stock ratio of the width);
+      - name: crs.name (Offline reads the CRVOrdinal channel map <name>.txt).
+    Offline then makes the bars of build(design, counters_text(...)) in the same order (sector, module, layer,
+    counter). Not an input of build (its tiling is applied already); no tilted designs or split sectors (Offline has
+    neither)."""
+    if design.tilt_deg != 0.0:
+        raise ValueError("Offline has no tilted CRV modules")
+    text = counters_text(design, placement, base, cfg)
+    head, body = text.split("\n", 1)
+    if json.loads(head.split(":", 1)[1])["lengthened"]:
+        raise NotImplementedError("split sectors (length segments) have no Offline counters text")
+    c = G.parse_simpleconfig(body)
+    names = list(c["crs.sectorNames"])
+    stock = [n for n in names if not (n.endswith(FILLER) and n[:-len(FILLER)] in names)]
+    t_s, w_s = float(c["crs.scintillatorBarThickness"]), float(c["crs.scintillatorBarWidth"])
+    t, w = design.thickness or t_s, design.width or w_s
+    prof = M.layout_profile(design, t_s)
+    joint = bool(c.get("crs.layoutJointTiling", False))
+    tx = _Text(body)
+    tx.set("crs.scintillatorBarThickness", t, "dbl")
+    tx.set("crs.scintillatorBarWidth", w, "dbl")
+    n_glob = int(c["crs.nLayers"])
+    nls = {nm: int(design.n_layers or c.get(f"crs.nLayers{nm}", n_glob)) for nm in names}
+    if design.n_layers:
+        tx.set("crs.nLayers", design.n_layers, "int")
+        for nm in names:
+            if f"crs.nLayers{nm}" in c:
+                tx.set(f"crs.nLayers{nm}", design.n_layers, "int")
+    gaps_stock = list(np.atleast_1d(c["crs.gapBetweenLayers"]).astype(float))
+    a = design.absorber if design.absorber is not None else (gaps_stock[0] if gaps_stock else 0.0)
+    gaps = [gaps_stock[j] if design.absorber is None and j < len(gaps_stock) else a
+            for j in range(max(nls.values()) - 1)]
+    tx.set("crs.gapBetweenLayers", gaps, "vec")
+    for nm in stock:
+        k, n, _ = tiling(c, nm, w, joint, cfg.max_counter_delta, prof)
+        tx.set(f"crs.nCountersPerModule{nm}", k, "int")
+        tx.set(f"crs.nModules{nm}", n, "int")
+    out = tx.text
+    if design.absorber_material:
+        out = _set_decl(out, "string", "crs.absorberMaterialName", f'"{design.absorber_material}"')
+    if design.profile == "triangle":
+        out = _set_decl(out, "string", "crs.counterProfile", '"prism"')
+        out = _set_decl(out, "bool", "crs.prismInterlock", "true" if design.interlock else "false")
+        if fiber_from_base is not None:
+            if not 0.0 < fiber_from_base < t:
+                raise ValueError("fiber_from_base must lie inside the prism height")
+            out = _set_decl(out, "double", "crs.prismFiberFromBase", f"{float(fiber_from_base):.10g}")
+    elif "crs.fiberSeparation" in c or fiber_separation is not None:
+        sep = fiber_separation if fiber_separation is not None else (
+            float(c["crs.fiberSeparation"]) if w == w_s else round(STOCK_FIBER_RATIO * w, 3))
+        out = _set_decl(out, "double", "crs.fiberSeparation", f"{float(sep):.10g}")
+    if name:
+        out = _set_decl(out, "string", "crs.name", f'"{name}"')
+    for f in names:
+        if f not in stock:
+            off = f[:-len(FILLER)] + OFFLINE_FILLER
+            out = re.sub(r"(crs\.[A-Za-z0-9]+?)%s(\s*=)" % re.escape(f), lambda m: m.group(1) + off + m.group(2), out)
+            out = out.replace(f'"{f}"', f'"{off}"')
+    meta = dict(offline=True, name=name, profile=design.profile, interlock=design.interlock,
+                fiber_from_base=fiber_from_base, fillers={f[:-len(FILLER)] + OFFLINE_FILLER: f for f in names
+                                                          if f not in stock})
+    return f"{head}\n// crvfastsim.design.layout offline: {json.dumps(meta)}\n{out}"
 
 
 def _write_fillers(text, names, fillers):

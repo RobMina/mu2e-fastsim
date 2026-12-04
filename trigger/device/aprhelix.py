@@ -867,6 +867,8 @@ def helices(ph, tc, cl, S, K=K_SEEDS, NH=TC_HITS, M=SEEDS_TC, LC=LINES, B=LANES)
     ft = F64 if jax.config.jax_enable_x64 else F32
     with strict(ph["ncombo"]):
         out, diag = _helices(ph, tc, cl, S, K, NH, M, LC, B)
+        if ft == F32:                                    # TrkT0's double t0 for the fit lanes, as 32-bit words
+            out["t0_bits"] = jax.lax.bitcast_convert_type(out["t0"].astype(F64), jnp.uint32)
     conv = lambda v: v.astype(ft) if jnp.issubdtype(v.dtype, jnp.floating) else \
         (v.astype(I32) if v.dtype == I64 else v)
     return {k: conv(v) for k, v in out.items()}, diag
@@ -923,7 +925,7 @@ def merge(seeds, H, S, fz):
     of the UseCalo comparison. H is the panel-hit axis length, fz the face z of the hit ratio."""
     ft = F64 if jax.config.jax_enable_x64 else F32
     with strict(seeds["nsh"]):
-        sd = {k: v for k, v in seeds.items() if k not in ("overflow", "nseeds")}
+        sd = {k: v for k, v in seeds.items() if k not in ("overflow", "nseeds", "t0_bits")}
         sd = {k: (_f(v) if jnp.issubdtype(v.dtype, jnp.floating) and k not in ("t0", "t0err") else v)
               for k, v in sd.items()}
         sd["t0"] = _d(sd["t0"])
@@ -935,6 +937,8 @@ def merge(seeds, H, S, fz):
             return o
 
         out = jax.vmap(one)(sd)
+        if "t0_bits" in seeds:                           # the same slots: the seeds' double t0 words, unrounded
+            out["t0_bits"] = seeds["t0_bits"]
     conv = lambda v: v.astype(ft) if jnp.issubdtype(v.dtype, jnp.floating) else \
         (v.astype(I32) if v.dtype == I64 else v)
     return {k: conv(v) for k, v in out.items()}

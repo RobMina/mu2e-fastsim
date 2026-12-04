@@ -64,16 +64,20 @@ jobs:
             deps: '^(beam|core|calo)(/|$)'
           - suite: umbrella
             dir: .
-            path: beam:core:tracker:crv
+            path: beam:core:tracker:crv:cosmic
             deps: '.'
           - suite: calo
             dir: calo
             path: calo:beam:core
             deps: '^(calo|core|beam)(/|$)'
+          - suite: cosmic
+            dir: cosmic
+            path: cosmic:core
+            deps: '^(cosmic|core)(/|$)'
           - suite: mcp
             dir: fastsim-mcp
-            path: fastsim-mcp:core:beam:calo:crv:tracker:.   # the approximation declarations of every package
-            deps: '^(fastsim-mcp|core|beam|calo|crv|mixing|trigger)(/|$)|^docs/approximations\.md$'
+            path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:.   # the approximation declarations of every package
+            deps: '^(fastsim-mcp|core|beam|calo|crv|cosmic|mixing|trigger)(/|$)|^docs/approximations\.md$'
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"
@@ -179,16 +183,20 @@ jobs:
             deps: '^(beam|core|calo)(/|$)'
           - suite: umbrella
             dir: .
-            path: beam:core:tracker:crv
+            path: beam:core:tracker:crv:cosmic
             deps: '.'
           - suite: calo
             dir: calo
             path: calo:beam:core
             deps: '^(calo|core|beam)(/|$)'
+          - suite: cosmic
+            dir: cosmic
+            path: cosmic:core
+            deps: '^(cosmic|core)(/|$)'
           - suite: mcp
             dir: fastsim-mcp
-            path: fastsim-mcp:core:beam:calo:crv:tracker:.   # the approximation declarations of every package
-            deps: '^(fastsim-mcp|core|beam|calo|crv|mixing|trigger)(/|$)|^docs/approximations\.md$'
+            path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:.   # the approximation declarations of every package
+            deps: '^(fastsim-mcp|core|beam|calo|crv|cosmic|mixing|trigger)(/|$)|^docs/approximations\.md$'
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"

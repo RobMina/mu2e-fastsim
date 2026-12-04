@@ -37,7 +37,9 @@ from .exact import g as _g, m as _m, strict  # noqa: F401  (strict: the context 
 F32 = jnp.float32
 F64 = jnp.float64
 BIG = np.float32(3.0e38)
-CLUSTER_HITS = 64                    # hit slots per time cluster for the finder (more: counted in `overflow`)
+CLUSTER_TIERS = (64, 128, 256)      # hit slots per time cluster for the finder: clusters up to the first size run
+                                    # batched, larger ones one by one in the smallest size that holds them (more
+                                    # than the last: their first hits only, counted in `overflow`)
 SORT_THRESHOLD = 16                  # libstdc++ _S_threshold
 _PI_2 = np.float32(math.pi / 2.0)    # polyAtan2's `float PI_2 = M_PI/2.`
 MM2MEV = np.float32(3. / 10.)        # HelixFilter's `float mm2MeV = 3./10.`
@@ -59,15 +61,17 @@ def settings(m):
             "mindr2": np.float32(f("MinDRCircle") * f("MinDRCircle")),
             "dpdzstep": f("DPDZStep"), "mindpdz": f("MinDPDZSlope"), "maxdpdz": f("MaxDPDZSlope"),
             "dphiinit": f("MaxDPhiHelInit"), "dphifit": f("MaxDPhiHelFit"), "dtfit": f("MaxDTHelFit"),
-            "maxchi2": f("MaxChi2Hit"), "maxedep": f("maxEDepAvg"), "helicities": tuple(int(h) for h in m["Helicities"])}
+            "maxchi2": f("MaxChi2Hit"), "maxedep": f("maxEDepAvg"), "helicities": tuple(int(h) for h in m["Helicities"]),
+            "ccmine": f("CaloClusterMinE"), "ccw": int(m["CaloClusterWeight"])}
 
 
 def merge_settings(m):
-    """MergeHelices module settings (SelectBest true, the stock default, is the only mode)."""
+    """MergeHelices module settings (SelectBest true, the stock default, is the only mode; UseCalo, default true)."""
     if not m.get("SelectBest", True):
         raise ValueError("device MergeHelices supports SelectBest true")
     return {"minnover": int(m.get("MinNHitOverlap", 10)), "minfrac": np.float32(m.get("MinHitOverlapFraction", 0.5)),
-            "deltanh": int(m.get("deltanh", 5)), "scalexy": np.float32(m.get("scaleXY", 1.1))}
+            "deltanh": int(m.get("deltanh", 5)), "scalexy": np.float32(m.get("scaleXY", 1.1)),
+            "usecalo": bool(m.get("UseCalo", True))}
 
 
 # --- stock arithmetic -----------------------------------------------------------------------------------------------
@@ -91,6 +95,17 @@ def _f(x):
     return jnp.asarray(x).astype(F32)
 
 
+def _div(a, b):
+    """a / b, IEEE: XLA compiles a division by a broadcast scalar or a constant as a product with the reciprocal,
+    which differs from the quotient by an ulp in about a third of the cases (rhelix._div). The divisor is made per
+    element by ORing its bits with a zero the compiler cannot see through (min(|bits(a) >> 1|, 0), elementwise)."""
+    a = jnp.asarray(a)
+    b = jnp.broadcast_to(jnp.asarray(b, a.dtype), a.shape)
+    it = jnp.int64 if a.dtype == F64 else jnp.int32
+    z = jnp.minimum(jnp.abs(jax.lax.bitcast_convert_type(a, it) >> 1), 0)
+    return a / jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(b, it) | z, a.dtype)
+
+
 def _round(x):
     """std::round: halves away from zero."""
     t = jnp.trunc(x)
@@ -99,7 +114,7 @@ def _round(x):
 
 def _loops(a):
     """std::round(a / 6.283185) of a float numerator with the double literal (the dz/dphi loop count)."""
-    return _round(_d(a) / 6.283185)
+    return _round(_div(_d(a), 6.283185))
 
 
 def _approx_atan(z):
@@ -122,6 +137,20 @@ def _seq_sum(v, mask, axis=-1):
     v = jnp.moveaxis(jnp.where(mask, v, jnp.zeros((), v.dtype)), axis, 0)
     s, _ = jax.lax.scan(lambda c, a: (c + a, None), jnp.zeros(v.shape[1:], v.dtype), v)
     return s
+
+
+NO_CC = {"on": jnp.bool_(False), "cogx": 0.0, "cogy": 0.0, "tx": 0.0, "ty": 0.0, "tz": 0.0, "time": np.float32(0)}
+
+
+def _ls_fit_cc(x, y, w, mask, xc, yc, wc, onc):
+    """LSFitter with the hits in order, then one more point (the calo cluster) when onc."""
+    cat = lambda a, b: jnp.concatenate([a, jnp.asarray(b, a.dtype)[None]])
+    return _ls_fit(cat(x, xc), cat(y, yc), cat(w, wc), cat(mask, onc))
+
+
+def _calo_phi(cx, cy, cc):
+    """polyAtan2(caloPosInTrk.y() - circle.y_, caloPosInTrk.x() - circle.x_): double differences, float arguments."""
+    return poly_atan2(_f(_d(cc["ty"]) - _d(cy)), _f(_d(cc["tx"]) - _d(cx)))
 
 
 def _ls_fit(x, y, w, mask):
@@ -233,7 +262,7 @@ def _compton(h, proc, s):
     phi = poly_atan2(h["y"], h["x"])
     phi = jnp.where(phi < 0, _f(_d(phi) + 6.28318), phi)
     nb = int(6.28318 / float(s["phibin"])) + 1
-    ib = jnp.clip((phi / s["phibin"]).astype(jnp.int32), 0, nb - 1)
+    ib = jnp.clip(_div(phi, s["phibin"]).astype(jnp.int32), 0, nb - 1)
     hist = jnp.zeros(nb, jnp.int32).at[ib].add(jnp.where(proc, h["nsh"], 0))
     i = jnp.arange(nb + 3)
     tri = hist[(i + nb - 1) % nb] + hist[i % nb] + hist[(i + 1) % nb]
@@ -285,7 +314,7 @@ def _stubs(h, proc, first_panel, cx, cy, r, s):
     return stub, nsh, jnp.where(nsh > 0, tot / jnp.maximum(nsh, 1).astype(F32), tot)
 
 
-def _circle(h, proc, s):
+def _circle(h, proc, s, cc=NO_CC):
     """findCircleCandidate: (cx, cy, r, stub mask) of the best circle through processed, non-Compton hit triplets."""
     H = proc.shape[0]
     seed = proc & ~_compton(h, proc, s)
@@ -315,6 +344,10 @@ def _circle(h, proc, s):
         okt &= ~((r < s["minrad"]) | (r > s["maxrad"]))
         okt &= ~((rc2 > r2[i]) | (rc2 > r2[:, None]) | (rc2 > r2[None, :]))
         stub, nsh, tot = _stubs(h, proc, first_panel, cx, cy, r, s)
+        # the calo cluster (energyDep > CaloClusterMinE): float dx = cog3Vector().x() - centerX, its dR^2 < MinDR^2
+        dxc, dyc = _f(_d(cc["cogx"]) - _d(cx)), _f(_d(cc["cogy"]) - _d(cy))
+        drc = jnp.sqrt(_m(dxc, dxc) + _m(dyc, dyc)) - r
+        nsh = nsh + jnp.where(cc["on"] & (_m(drc, drc) < s["mindr2"]), s.get("ccw", 0), 0).astype(jnp.int32)
         # the stock loop replaces the best when nsh > best or (nsh == best and chi2 sum <= best): the result is the
         # last triplet (in loop order) with the most straw hits and, among them, the smallest sum
         n_i = jnp.max(jnp.where(okt, nsh, -1)).astype(jnp.int32)
@@ -332,7 +365,7 @@ def _circle(h, proc, s):
 
 # --- helix candidate ------------------------------------------------------------------------------------------------
 
-def _init_dzdp(h, cx, cy, mem, hel, s):
+def _init_dzdp(h, cx, cy, mem, hel, s, cc=NO_CC):
     """init_dzdp: (fa, fb, found) over the slope grid and every other chit as the intercept anchor."""
     H = mem.shape[0]
     p = poly_atan2(h["y"] - cy, h["x"] - cx)
@@ -343,10 +376,11 @@ def _init_dzdp(h, cx, cy, mem, hel, s):
     jsel = mem & ((jnp.cumsum(mem) - 1) % 2 == 0)
     i0 = _argmax(mem)
     pos = jnp.arange(H)
+    cz, cphi = _f(cc["tz"]), _calo_phi(cx, cy, cc)
 
     def per_fa(fa):
         fb = h["z"] - _m(fa, p)                                        # candidate intercept per anchor j
-        q = (h["z"][None, :] - fb[:, None]) / fa                       # [j, hit]
+        q = _div(h["z"][None, :] - fb[:, None], fa)                    # [j, hit]
         nl = _loops(p[None, :] - q)
         delta = jnp.abs(q - _f(_d(p[None, :]) - _m(nl, 6.283185)))
         acc = mem[None, :] & ~(delta > s["dphiinit"])
@@ -355,6 +389,11 @@ def _init_dzdp(h, cx, cy, mem, hel, s):
         prevnl = jnp.where(prev >= 0, jnp.take_along_axis(nl, jnp.maximum(prev, 0), axis=1), nl[:, i0][:, None])
         broken = jnp.any(mem[None, :] & (nl > prevnl + 1), axis=1)
         nh = jnp.where(broken, 0, jnp.sum(jnp.where(acc, h["nsh"][None, :], 0), axis=1))
+        # the calo cluster after the hit loop (also when it broke)
+        qc = _div(cz - fb, fa)
+        nlc = _loops(cphi - qc)
+        dc = _f(jnp.abs(_d(qc - cphi) + _m(nlc, 6.283185)))
+        nh = nh + jnp.where(cc["on"] & (dc < s["dphiinit"]), s.get("ccw", 0), 0)
         return fb, nh, _seq_sum(delta, acc)
 
     fbs, nhs, sds = jax.vmap(per_fa)(fas)                              # [n_fa, j]
@@ -367,17 +406,23 @@ def _init_dzdp(h, cx, cy, mem, hel, s):
     return jnp.where(found, fas[ia], np.float32(0)), jnp.where(found, fbs[ia, ij], np.float32(0)), found
 
 
-def _fit_dzdp(h, cx, cy, fa0, fb0, mem, hel, s):
+def _fit_dzdp(h, cx, cy, fa0, fb0, mem, hel, s, cc=NO_CC):
     """fit_dzdp from a valid slope fa0 != 0: (fa, fb), unchanged when the fitted slope has the wrong sign."""
     phic = poly_atan2(h["y"] - cy, h["x"] - cx)
-    q = (h["z"] - fb0) / fa0
+    q = _div(h["z"] - fb0, fa0)
     nl = _loops(phic - q)
     ploop = _f(_d(phic) - _m(nl, 6.283185))
     use = mem & (jnp.abs(q - ploop) < s["dphiinit"])
-    fa, fb = _ls_fit(ploop, h["z"], h["nsh"].astype(F32), use)
+    # the calo cluster point: its z in double here
+    cphi = _calo_phi(cx, cy, cc)
+    qd = (_d(cc["tz"]) - _d(fb0)) / _d(fa0)
+    nlc = _round(_div(_d(cphi) - qd, 6.283185))
+    plc = _f(_d(cphi) - _m(nlc, 6.283185))
+    onc = cc["on"] & (_f(jnp.abs(qd - _d(plc))) < s["dphiinit"])
+    fa, fb = _ls_fit_cc(ploop, h["z"], h["nsh"].astype(F32), use, plc, _f(cc["tz"]), np.float32(s.get("ccw", 0)), onc)
     keep = (_d(fa) < 1e-3) if hel > 0 else (_d(fa) > -1e-3)
     fs = jnp.where(keep, np.float32(1.0), fa)
-    fbn = _f(_d(fb) - _m(jnp.trunc(_d(fb / fs) / 6.283185), 6.283185, _d(fs)))
+    fbn = _f(_d(fb) - _m(jnp.trunc(_div(_d(fb / fs), 6.283185)), 6.283185, _d(fs)))
     return jnp.where(keep, fa0, fa), jnp.where(keep, fb0, fbn)
 
 
@@ -419,17 +464,20 @@ def _isnormal(x):
     return jnp.isfinite(x) & (jnp.abs(x) >= np.float32(np.finfo(np.float32).tiny))
 
 
-def _helix(h, cx, cy, r, chits, hel, s):
+def _helix(h, cx, cy, r, chits, hel, s, cc=NO_CC):
     """findHelixCandidate for one helicity, from the circle and its stub hits."""
-    nsh_c = jnp.sum(jnp.where(chits, h["nsh"], 0))
-    fa, fb, found = _init_dzdp(h, cx, cy, chits, hel, s)
-    fa, fb = _fit_dzdp(h, cx, cy, jnp.where(found, fa, np.float32(1)), fb, chits, hel, s)
+    ccw = jnp.where(cc["on"], s.get("ccw", 0), 0)
+    nsh_c = jnp.sum(jnp.where(chits, h["nsh"], 0)) + ccw              # the circle's count includes the calo weight
+    fa, fb, found = _init_dzdp(h, cx, cy, chits, hel, s, cc)
+    fa, fb = _fit_dzdp(h, cx, cy, jnp.where(found, fa, np.float32(1)), fb, chits, hel, s, cc)
     alive = found & ~(_d(jnp.abs(fa)) < 1e-3)                          # no slope: stock divides by 0, no hit, cleared
     fs = jnp.where(alive, fa, np.float32(1))
     phi = poly_atan2(h["y"] - cy, h["x"] - cx)
-    q = (h["z"] - fb) / fs
+    q = _div(h["z"] - fb, fs)
     m = chits & (_f(jnp.abs(_d(q - phi) + _m(_loops(phi - q), 6.283185))) < s["dphifit"])  # filterZPhi
-    fat, fbt = _ls_fit(h["z"], h["time"], jnp.ones_like(h["z"]), m)                         # fit_dzdt
+    wc = np.float32(s.get("ccw", 0))
+    fat, fbt = _ls_fit_cc(h["z"], h["time"], jnp.ones_like(h["z"]), m, _f(cc["tz"]), _f(cc["time"]), wc,
+                          cc["on"])                                                          # fit_dzdt
     m = m & (jnp.abs(_m(fat, h["z"]) + fbt - h["time"]) < s["dtfit"])                       # filterZT
     nsh = nsh_c - jnp.sum(jnp.where(chits & ~m, h["nsh"], 0))
     H = m.shape[0]
@@ -450,16 +498,17 @@ def _helix(h, cx, cy, r, chits, hel, s):
         return cx2, cy2, r2, m_ & ~rm, nsh_ - jnp.sum(jnp.where(rm, h["nsh"], 0)), go
 
     cx, cy, r, m, nsh, _ = jax.lax.while_loop(cond, body, (cx, cy, r, m, nsh, alive))
-    fa, fb = _fit_dzdp(h, cx, cy, fs, fb, m, hel, s)
-    fat, fbt = _ls_fit(h["z"], h["time"], jnp.ones_like(h["z"]), m)
+    fa, fb = _fit_dzdp(h, cx, cy, fs, fb, m, hel, s, cc)
+    fat, fbt = _ls_fit_cc(h["z"], h["time"], jnp.ones_like(h["z"]), m, _f(cc["tz"]), _f(cc["time"]), wc, cc["on"])
     ok = alive & ~(_d(jnp.abs(fa)) < 1e-3) & ~(_d(jnp.abs(fat)) < 1e-3) & _isnormal(fa) & _isnormal(fat)
     m = m & ok
-    return {"nsh": jnp.sum(jnp.where(m, h["nsh"], 0)), "mask": m, "cx": cx, "cy": cy, "r": r, "fa": fa, "fb": fb}
+    return {"nsh": jnp.sum(jnp.where(m, h["nsh"], 0)) + jnp.where(ok, ccw, 0), "mask": m, "cx": cx, "cy": cy, "r": r,
+            "fa": fa, "fb": fb, "fbt": fbt}
 
 
 # --- one time cluster -------------------------------------------------------------------------------------------------
 
-def _cluster(h, members, s):
+def _cluster(h, members, s, cc=NO_CC):
     """findHelicesInTC on one time cluster, its hits in the stock TimeCluster order: per track iteration, the kept
     helix (or none), as arrays [niter] (ok, helicity, nsh, cx, cy, r, fa, fb), hit masks [niter, H] and each hit's
     position in that iteration's hit order (rank [niter, H]), plus `fallback` (a sort this port does not cover).
@@ -478,10 +527,10 @@ def _cluster(h, members, s):
         hp = {k: v[perm] for k, v in h.items()}
         pp = jnp.arange(H) < n
         rank = jnp.zeros(H, jnp.int32).at[perm].set(jnp.arange(H, dtype=jnp.int32))
-        cx, cy, r, stub = _circle(hp, pp, s)
-        ncirc = jnp.sum(jnp.where(stub, hp["nsh"], 0))
+        cx, cy, r, stub = _circle(hp, pp, s, cc)
+        ncirc = jnp.sum(jnp.where(stub, hp["nsh"], 0)) + jnp.where(cc["on"], s.get("ccw", 0), 0)
         has = ~stopped & (ncirc >= s["minnsh"])
-        hx = {hel: _helix(hp, cx, cy, r, stub, hel, s) for hel in s["helicities"]}
+        hx = {hel: _helix(hp, cx, cy, r, stub, hel, s, cc) for hel in s["helicities"]}
         pos, neg = hx[1], hx[-1]
         pos_n = jnp.where(has, pos["nsh"], 0)
         neg_n = jnp.where(has, neg["nsh"], 0)
@@ -498,7 +547,8 @@ def _cluster(h, members, s):
         edep = _f(_d(es) / (_d(jnp.sum(jnp.where(bm, hp["nsh"], 0))) + 1e-10))
         ok = ~stopped & (bn >= s["minnsh"]) & ~((zlast - zfirst) < s["mindz"]) & ~(edep > s["maxedep"])
         outs.append({"ok": ok, "hel": jnp.where(use_pos, 1, -1), "nsh": bn, "mask": (bm & ok)[rank], "rank": rank,
-                     "cx": best["cx"], "cy": best["cy"], "r": best["r"], "fa": best["fa"], "fb": best["fb"]})
+                     "cx": best["cx"], "cy": best["cy"], "r": best["r"], "fa": best["fa"], "fb": best["fb"],
+                     "fbt": best["fbt"]})
     out = jax.tree.map(lambda *a: jnp.stack(a), *outs)
     return {**out, "fallback": fallback}
 
@@ -581,9 +631,10 @@ def _merge_chi2(hs, rh, ms):
     return chixy, jnp.zeros_like(chixy)
 
 
-def _merge(h, ok, mask, chi, ms):
+def _merge(h, ok, mask, chi, ms, hc=None):
     """MergeHelices over the seed list (Positive helices first, then Negative), the stock list-erase loop: returns
-    the surviving helices' mask [n]."""
+    the surviving helices' mask [n]. hc [n]: the seed's time cluster has a calo cluster (HelixSeed::caloCluster()
+    is the time cluster's); with UseCalo a seed with one beats an overlapping seed without, before the hit counts."""
     n = ok.shape[0]
     nh = jnp.sum(jnp.where(mask, h["nsh"][None, :], 0), axis=1)
     nover = jnp.sum(jnp.where(mask[:, None, :] & mask[None, :, :], h["nsh"][None, None, :], 0), axis=2)
@@ -591,10 +642,16 @@ def _merge(h, ok, mask, chi, ms):
     def comp(i, j):                                      # 0 unique, 1 first better, 2 second better
         minh = jnp.minimum(nh[i], nh[j])
         over = (nover[i, j] >= ms["minnover"]) & (nover[i, j].astype(F32) / minh.astype(F32) > ms["minfrac"])
+        if hc is not None and ms.get("usecalo", True):
+            c1, c2 = hc[i] & ~hc[j], hc[j] & ~hc[i]
+            return jnp.where(over, jnp.where(c1, 1, jnp.where(c2, 2, jnp.where(first_(i, j), 1, 2))), 0)
+        return jnp.where(over, jnp.where(first_(i, j), 1, 2), 0)
+
+    def first_(i, j):
         first = ((nh[i] > nh[j]) & (nh[i] - nh[j] > ms["deltanh"])) | \
             (~((nh[j] > nh[i]) & (nh[j] - nh[i] > ms["deltanh"])) & ~((nh[i] > nh[j]) & (nh[i] - nh[j] > ms["deltanh"])) &
              (chi[i] < chi[j]))
-        return jnp.where(over, jnp.where(first, 1, 2), 0)
+        return first
 
     def nxt(alive, k):                                   # first alive index > k (n when none)
         cand = alive & (jnp.arange(n) > k)
@@ -618,10 +675,10 @@ def _merge(h, ok, mask, chi, ms):
     return alive
 
 
-def _event(h, per, idx, s, ms, fz):
+def _event(h, per, idx, s, ms, fz, tcc=None):
     """One event: panel hits h (each [H], collection order) and the finder results of its clusters `per`
     [C, niter, ...] on the cluster slots idx [C, L] -> merged helix seeds [M] with the HelixFilter / KalSeedFilter
-    quantities."""
+    quantities. tcc [C]: the time cluster has a calo cluster (MergeHelices UseCalo)."""
     H = h["x"].shape[0]
     L = idx.shape[-1]
     seeds = jax.tree.map(lambda a: a.reshape((-1,) + a.shape[2:]), per)                    # (cluster, iteration)
@@ -640,7 +697,10 @@ def _event(h, per, idx, s, ms, fz):
     rh = _robust(cat)
     chixy, chizphi = _merge_chi2(hs, rh, ms)
     gm = cat["gmask"] & sel[:, None]
-    alive = _merge(h, sel, gm, chixy + chizphi, ms)
+    hcl = None
+    if tcc is not None:                                  # each seed's time cluster (the list is (cluster, iteration))
+        hcl = tcc[(jnp.arange(2 * seeds["ok"].shape[0]) % seeds["ok"].shape[0]) // per["ok"].shape[1]]
+    alive = _merge(h, sel, gm, chixy + chizphi, ms, hcl)
     mask = gm & alive[:, None]
     nsh = jnp.sum(jnp.where(mask, h["nsh"][None, :], 0), axis=1)
     # HelixTool: first / last hit z in hit order, loops in double, the faces the helix crosses inside the tracker
@@ -650,7 +710,8 @@ def _event(h, per, idx, s, ms, fz):
     lam, R = rh["lambda"], rh["R"]
     nloops = _f(jnp.abs(_d(zl - zf) / _m(_d(lam), 2., math.pi)))
     lam_d = jnp.where(lam != 0, _d(lam), 1.0)
-    az = jnp.where(lam[:, None] != 0, _f(_d(rh["fz0"])[:, None] + _d(jnp.asarray(fz, F32))[None, :] / lam_d[:, None]),
+    zf_l = jnp.broadcast_to(_d(jnp.asarray(fz, F32))[None, :], (lam_d.shape[0], len(fz)))
+    az = jnp.where(lam[:, None] != 0, _f(_d(rh["fz0"])[:, None] + _div(zf_l, lam_d[:, None])),
                    np.float32(0))
     px = rh["ccx"][:, None] + _m(R[:, None], _f(jnp.cos(_d(az))))
     py = rh["ccy"][:, None] + _m(R[:, None], _f(jnp.sin(_d(az))))
@@ -663,36 +724,97 @@ def _event(h, per, idx, s, ms, fz):
             "R": R, "rcent": rh["rcent"], "fcent": rh["fcent"], "lambda": lam,
             "p": _m(jnp.sqrt(_m(R, R) + _m(lam, lam)), MM2MEV), "pt": _m(R, MM2MEV), "d0": rh["rcent"] - R,
             "chi2xy": chixy, "chi2zphi": chizphi, "nsh": nsh.astype(F32), "nloops": nloops,
-            "hitratio": nsh.astype(F32) / expected, "tandip": jnp.abs(lam) / R}
+            "hitratio": nsh.astype(F32) / expected, "tandip": jnp.abs(lam) / R,
+            # for the KalSeed fit (kinkal.device_lanes): fz0, the seed's hits in HelixSeed::hits() order, its cluster
+            "fz0": rh["fz0"], "hits": jnp.where(valid, hit, -1).astype(jnp.int32),
+            "t0": cat["fbt"],                                   # HelixSeed::_t0: the z-t fit intercept (fitb_zt_)
+            "cluster": ((jnp.arange(2 * n) % n) // per["ok"].shape[1]).astype(jnp.int32)}
 
 
-def helices(ph, tc, s, ms, fz):
+def helices(ph, tc, s, ms, fz, cl=None, cgeo=None):
     """Panel hits [E, H] + time clusters [E, C] (with the TimeCluster hit order `tc["order"]`) -> merged mpr helix
-    seeds [E, M], `overflow` [E] (time clusters with more hits than CLUSTER_HITS: their finder result would be
-    truncated, so they are counted) and `fallback` [E] (a hit sort this port does not reproduce). The finder runs on
-    the valid clusters only, gathered up to one per event, else on every cluster in the same call."""
+    seeds [E, M], `overflow` [E] (time clusters with more hits than the last of CLUSTER_TIERS: their finder result
+    would be truncated, so they are counted) and `fallback` [E] (a hit sort this port does not reproduce). The finder runs on
+    the valid clusters only, gathered up to one per event, else on every cluster in the same call. With the calo
+    clusters cl [E, CL] (disk, cog_x, cog_y, energy, time) and the calo geometry cgeo (disk origins, disp), each time
+    cluster's calo cluster (tc["calo"]) enters the finder where stock uses it (CaloClusterMinE, CaloClusterWeight)."""
     ft = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
     with strict(ph["sid"]):
-        out = _helices(ph, tc, s, ms, fz)
+        out = _helices(ph, tc, s, ms, fz, cl, cgeo)
     return {k: (v.astype(ft) if jnp.issubdtype(v.dtype, jnp.floating) else v) for k, v in out.items()}
 
 
-def _helices(ph, tc, s, ms, fz):
-    upanel = ((ph["sid"] >> 10) * 6 + ((ph["sid"] & 0x380) >> 7)).astype(jnp.int32)
-    h = {"x": ph["x"], "y": ph["y"], "z": ph["z"], "time": ph["time"], "nsh": ph["ncombo"], "uvar": ph["uvar"],
-         "vvar": ph["vvar"], "udx": ph["udx"], "udy": ph["udy"], "edep": ph["edep"], "upanel": upanel}
-    h = {k: (v.astype(F32) if k not in ("nsh", "upanel") else v.astype(jnp.int32)) for k, v in h.items()}
-    mem = tc["members"] & ph["valid"][:, None, :] & tc["valid"][:, :, None]
+def _calo_inputs(tc, cl, cgeo, s):
+    """Per (event, time cluster): the calo cluster as the finder reads it (on: energyDep > CaloClusterMinE; its
+    cog3Vector x, y; its tracker position mu2eToTracker(diskFFToMu2e(cog)) in double; its time)."""
+    E, C = tc["valid"].shape
+    if cl is None or tc.get("calo") is None or cgeo is None:
+        z = jnp.zeros((E, C))
+        return {"on": jnp.zeros((E, C), bool), "cogx": z, "cogy": z, "tx": z, "ty": z, "tz": z,
+                "time": jnp.zeros((E, C), F32)}
+    icl = jnp.asarray(tc["calo"]).astype(jnp.int32)
+    ci = jnp.clip(icl, 0, cl["disk"].shape[1] - 1)
+    g = lambda a: jnp.take_along_axis(jnp.asarray(a), ci, axis=1)
+    disk = jnp.clip(g(cl["disk"]).astype(jnp.int32), 0, 1)
+    cx, cy = _d(g(cl["cog_x"])), _d(g(cl["cog_y"]))
+    org = jnp.asarray(np.asarray(cgeo["origin"], np.float64))[disk]                 # [E, C, 3]
+    from .exact import g as _gd
+    lx, ly, lz = _gd(cx + 0.0), _gd(cy + 0.0), _gd(0.0 + jnp.zeros_like(cx) + float(cgeo["disp"]))
+    tx = _gd(_gd(org[..., 0] + lx) - (-3904.0))                                       # DetectorSystem origin
+    ty = _gd(_gd(org[..., 1] + ly) - 0.0)
+    tz = _gd(_gd(org[..., 2] + lz) - 10171.0)
+    on = jnp.asarray(tc["valid"]) & (icl >= 0) & (_f(g(cl["energy"])) > s["ccmine"])
+    return {"on": on, "cogx": cx, "cogy": cy, "tx": tx, "ty": ty, "tz": tz, "time": _f(g(cl["time"]))}
+
+
+def _pad_slots(r, LX):
+    """A finder result's per-slot arrays (mask, rank: the last axis) padded to LX slots (no hit; rank LX)."""
+    def pad(k, a):
+        if k not in ("mask", "rank") or a.shape[-1] == LX:
+            return a
+        w = LX - a.shape[-1]
+        return jnp.concatenate([a, jnp.full(a.shape[:-1] + (w,), False if k == "mask" else LX, a.dtype)], axis=-1)
+    return {k: pad(k, v) for k, v in r.items()}
+
+
+def _tier(per, h, mem, idx, cc, sel, Lt, s):
+    """The time clusters sel [E*C], one at a time, on their first Lt hits in TimeCluster order: their finder results
+    replace those in per (flat [E*C, ...], LX = idx.shape[-1] slots)."""
+    E, C, _ = mem.shape
+    LX = idx.shape[-1]
+    order = jnp.nonzero(sel, size=E * C, fill_value=0)[0]
+    nb = jnp.sum(sel).astype(jnp.int32)
+
+    def body(st):
+        i, per = st
+        f = order[i]
+        e, c = f // C, f % C
+        ix = idx[e, c, :Lt]
+        r = _cluster({k: v[e][ix] for k, v in h.items()}, mem[e, c][ix], s, {k: v[f] for k, v in cc.items()})
+        r = _pad_slots(r, LX)
+        return i + 1, jax.tree.map(lambda a, b: a.at[f].set(b.astype(a.dtype)), per, r)
+
+    return jax.lax.while_loop(lambda st: st[0] < nb, body, (jnp.int32(0), per))[1]
+
+
+def _clusters(h, mem, order, cc, s):
+    """findHelicesInTC on every time cluster: hits h [E, H], cluster members mem [E, C, H] and their TimeCluster order,
+    calo inputs cc [E, C] -> (per [E, C, niter, ...] with LX slots, the slots' hits idx [E, C, LX], overflow [E],
+    fallback [E]). The clusters with at most CLUSTER_TIERS[0] hits run batched; each larger one runs alone in the
+    smallest tier that holds it, so that every cluster up to the last tier sees all its hits, as stock does."""
     E, C, H = mem.shape
-    L = min(H, CLUSTER_HITS)
-    key = jnp.where(mem, tc["order"].astype(jnp.int64), jnp.int64(1) << 40)
-    idx = jnp.argsort(key, axis=2, stable=True)[:, :, :L]                            # each cluster's hits, TC order
-    hc = jax.tree.map(lambda a: jax.vmap(lambda v, ix: v[ix])(a, idx), h)            # [E, C, L]
-    vc = jnp.take_along_axis(mem, idx, axis=2)
-    overflow = jnp.sum(jnp.sum(mem, axis=2) > L, axis=1)
-    run = jax.vmap(lambda hh, vv: _cluster(hh, vv, s))
+    tiers = sorted({min(H, t) for t in CLUSTER_TIERS})
+    L, LX = tiers[0], tiers[-1]
+    key = jnp.where(mem, order.astype(jnp.int64), jnp.int64(1) << 40)
+    idx = jnp.argsort(key, axis=2, stable=True)[:, :, :LX]                           # each cluster's hits, TC order
+    hc = jax.tree.map(lambda a: jax.vmap(lambda v, ix: v[ix])(a, idx[:, :, :L]), h)  # [E, C, L]
+    vc = jnp.take_along_axis(mem, idx[:, :, :L], axis=2)
+    cnt = jnp.sum(mem, axis=2)
+    overflow = jnp.sum(cnt > LX, axis=1)
+    run = jax.vmap(lambda hh, vv, cc: _cluster(hh, vv, s, cc))
     flat_h = jax.tree.map(lambda a: a.reshape((E * C, L)), hc)
     flat_v = vc.reshape(E * C, L)
+    flat_c = jax.tree.map(lambda a: a.reshape(E * C), cc)
     use = jnp.any(flat_v, axis=1)
     K = E
 
@@ -700,15 +822,32 @@ def _helices(ph, tc, s, ms, fz):
         sel = jnp.nonzero(use, size=K, fill_value=E * C)[0]
         ok = sel < E * C
         si = jnp.minimum(sel, E * C - 1)
-        r = run(jax.tree.map(lambda a: a[si], flat_h), flat_v[si] & ok[:, None])
+        r = run(jax.tree.map(lambda a: a[si], flat_h), flat_v[si] & ok[:, None], jax.tree.map(lambda a: a[si], flat_c))
         empty = jax.tree.map(lambda a: jnp.zeros((E * C,) + a.shape[1:], a.dtype), r)
         return jax.tree.map(lambda e, a: e.at[jnp.where(ok, si, E * C)].set(a, mode="drop"), empty, r)
 
     def full():
-        return run(flat_h, flat_v)
+        return run(flat_h, flat_v, flat_c)
 
-    per = jax.lax.cond(jnp.sum(use) <= K, gathered, full)
+    per = _pad_slots(jax.lax.cond(jnp.sum(use) <= K, gathered, full), LX)
+    n = cnt.reshape(E * C)
+    for lo, t in zip(tiers[:-1], tiers[1:]):
+        per = _tier(per, h, mem, idx, flat_c, (n > lo) & ((n <= t) | (t == LX)), t, s)
     fallback = jnp.any(per.pop("fallback").reshape(E, C), axis=1)
     per = jax.tree.map(lambda a: a.reshape((E, C) + a.shape[1:]), per)
-    out = jax.vmap(lambda hh, pp, ix: _event(hh, pp, ix, s, ms, fz))(h, per, idx)
+    return per, idx, overflow, fallback
+
+
+def _helices(ph, tc, s, ms, fz, cl=None, cgeo=None):
+    upanel = ((ph["sid"] >> 10) * 6 + ((ph["sid"] & 0x380) >> 7)).astype(jnp.int32)
+    h = {"x": ph["x"], "y": ph["y"], "z": ph["z"], "time": ph["time"], "nsh": ph["ncombo"], "uvar": ph["uvar"],
+         "vvar": ph["vvar"], "udx": ph["udx"], "udy": ph["udy"], "edep": ph["edep"], "upanel": upanel}
+    h = {k: (v.astype(F32) if k not in ("nsh", "upanel") else v.astype(jnp.int32)) for k, v in h.items()}
+    mem = tc["members"] & ph["valid"][:, None, :] & tc["valid"][:, :, None]
+    per, idx, overflow, fallback = _clusters(h, mem, tc["order"], _calo_inputs(tc, cl, cgeo, s), s)
+    if tc.get("calo") is not None:                       # HelixSeed::caloCluster(): the time cluster's (any energy)
+        tcc = jnp.asarray(tc["valid"]) & (jnp.asarray(tc["calo"]).astype(jnp.int32) >= 0)
+        out = jax.vmap(lambda hh, pp, ix, cc: _event(hh, pp, ix, s, ms, fz, cc))(h, per, idx, tcc)
+    else:
+        out = jax.vmap(lambda hh, pp, ix: _event(hh, pp, ix, s, ms, fz))(h, per, idx)
     return {**out, "overflow": overflow, "fallback": fallback}

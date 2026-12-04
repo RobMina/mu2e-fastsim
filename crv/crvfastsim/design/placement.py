@@ -6,7 +6,8 @@ and each other. ``place`` finds, within configured ranges, a placement in which 
 
   modules   each sector is the union of its G4 mother parts (one box per layer across all modules, read-out ends
             grown by CMBOffset + CMBHalfThickness, each absorber gap, the strongback and the cover sheet; per length
-            segment and filler), plus its FEB boxes; tilted modules use their axis-aligned hull;
+            segment and filler), plus its FEB boxes; tilted modules use their axis-aligned hull; interlocked prisms
+            leave the teeth they share across a closed-up sector boundary to the successor (interlock_trim);
   shifts    each stock sector (with its segments and filler) moves along its layer direction by -shift, within
             +-``max_shift``. Its hard obstacles are the fixed envelope (envelope.py), the sectors that face it along
             its layer direction in the stock geometry, and the sheets it does not push. Within the free range it
@@ -121,6 +122,7 @@ class Parts:
     group: np.ndarray         # [n] stock sector index
     volume: list              # Offline sector volume name (segments <S>s<k>, fillers <P>s9<k>)
     feb: np.ndarray           # [n] bool
+    layer: np.ndarray | None = None   # [n] int: the layer of a bar box, -1 for plates, absorbers and FEBs
 
     def __len__(self):
         return len(self.lo)
@@ -128,11 +130,50 @@ class Parts:
     def take(self, m):
         m = np.asarray(m)
         idx = np.flatnonzero(m) if m.dtype == bool else m.astype(np.int64)
-        return Parts(self.lo[idx], self.hi[idx], self.group[idx], [self.volume[i] for i in idx], self.feb[idx])
+        return Parts(self.lo[idx], self.hi[idx], self.group[idx], [self.volume[i] for i in idx], self.feb[idx],
+                     None if self.layer is None else self.layer[idx])
 
     def moved(self, t):
         """Parts translated by t [n_groups, 3] per group."""
-        return Parts(self.lo + t[self.group], self.hi + t[self.group], self.group, self.volume, self.feb)
+        return Parts(self.lo + t[self.group], self.hi + t[self.group], self.group, self.volume, self.feb, self.layer)
+
+
+def interlock_trim(parts, c0, names, width):
+    """Parts of an interlocked prism design (module.Design.interlock) with the closed-up chain boundaries cleared.
+
+    Interlocked prisms continue their pattern across a closed-up sector boundary (layout.close_up_offsets): the
+    successor's first prism sits in the predecessor's last tooth, so their axis-aligned boxes overlap along the gap
+    direction by w / 2 - g L / t (16.7 mm for 30 x 42.38, 14.8 mm for 40 x 20) although the prisms do not. Offline
+    builds prism sectors without sector or layer mother volumes, so only the bar boxes interleave: the strongback,
+    cover and absorbers span the counters' share (sector_parts) and keep a gap of g L / t. For every stock chain
+    (layout.sector_chains on the stock counters c0) the predecessor's bar boxes are clipped, layer by layer (the
+    layers are staggered along the gap direction), where the successor's bar boxes of the same layer start; the
+    shared teeth stay inside the successor's boxes, so anything else that reaches them is still
+    an overlap, and every plate, absorber and FEB is checked as it is. An overlap deeper than half a base plus 5 mm
+    is not an interlock and is left to the check."""
+    if parts.layer is None:
+        raise ValueError("interlock_trim needs Parts.layer (sector_parts records it)")
+    lo, hi = parts.lo.copy(), parts.hi.copy()
+    for b, a in L.sector_chains(c0).items():
+        ga, gb = names.index(a), names.index(b)
+        g = np.asarray(c0[f"crs.gapDirection{a}"], float)
+        ax = int(np.argmax(np.abs(g)))
+        for j in np.unique(parts.layer[parts.layer >= 0]):
+            ia = np.flatnonzero((parts.group == ga) & (parts.layer == j))
+            ib = np.flatnonzero((parts.group == gb) & (parts.layer == j))
+            if not len(ia) or not len(ib):
+                continue
+            if g[ax] > 0:                        # the successor follows along +gap: clip the predecessor's high end
+                start = lo[ib, ax].min()
+                d = hi[ia, ax].max() - start
+                if 0.0 < d <= 0.5 * width + 5.0:
+                    hi[ia, ax] = np.maximum(np.minimum(hi[ia, ax], start), lo[ia, ax])
+            else:
+                start = hi[ib, ax].max()
+                d = start - lo[ia, ax].min()
+                if 0.0 < d <= 0.5 * width + 5.0:
+                    lo[ia, ax] = np.minimum(np.maximum(lo[ia, ax], start), hi[ia, ax])
+    return Parts(lo, hi, parts.group, parts.volume, parts.feb, parts.layer)
 
 
 def _aabb(center, half_world):
@@ -140,8 +181,14 @@ def _aabb(center, half_world):
 
 
 def sector_parts(dg, c, stock):
-    """The G4 mother parts and FEB boxes of every sector of a design geometry (module docstring)."""
-    lo, hi, grp, vol, feb = [], [], [], [], []
+    """The G4 mother parts and FEB boxes of every sector of a design geometry (module docstring). Interlocked prisms
+    (Offline: no sector or layer mother volumes): the strongback and cover span the counters' share, w / 4 beyond the
+    first and last prism centre of the segment's layer (CosmicRayShieldMaker::makeSingleSector), not the prisms'
+    bounding box."""
+    lo, hi, grp, vol, feb, lay = [], [], [], [], [], []
+    lock = dg.design.profile == "triangle" and dg.design.interlock
+    w_lock = (float(c["crs.scintillatorBarWidth"]) if dg.design.width is None else float(dg.design.width)) \
+        if lock else 0.0
     cmb = float(c.get("crs.CMBOffset", 0.0)) + float(c.get("crs.CMBHalfThickness", 0.0))
     sb, al = float(c.get("crs.strongBackThickness", 0.0)), float(c.get("crs.aluminumSheetThickness", 0.0))
     t = float(c["crs.scintillatorBarThickness"]) if dg.design.thickness is None else float(dg.design.thickness)
@@ -174,14 +221,17 @@ def sector_parts(dg, c, stock):
                     lo1[al_] -= cmb
                 if s1:
                     hi1[al_] += cmb
-                lo.append(lo1); hi.append(hi1); grp.append(g); vol.append(name); feb.append(False)
+                lo.append(lo1); hi.append(hi1); grp.append(g); vol.append(name); feb.append(False); lay.append(layer)
                 if nl > 1 and not only and (layer == 0 and sb > 0 or layer == nl - 1 and al > 0):
                     th, sd = (sb, -1.0) if layer == 0 else (al, 1.0)
                     c0 = 0.5 * (lo0 + hi0)
                     h0 = 0.5 * (hi0 - lo0)
                     c0[an] += sd * sgn * 0.5 * (t + th)
                     h0[an] = 0.5 * th
+                    if lock:                       # the plate spans the counters' share, not the prisms' box
+                        h0[aw] -= 0.25 * w_lock
                     lo.append(c0 - h0); hi.append(c0 + h0); grp.append(g); vol.append(name); feb.append(False)
+                    lay.append(-1)
                 if layer == nl - 1 and nl > 1 and not only and any(nfeb) and febh.any():
                     for m in np.unique(dg.module[bl]):
                         bm = bl[dg.module[bl] == m]
@@ -200,7 +250,7 @@ def sector_parts(dg, c, stock):
                                     h = np.zeros(3)
                                     h[an], h[aw], h[al_] = febh
                                     lo.append(cen - h); hi.append(cen + h); grp.append(g)
-                                    vol.append(f"{name}:FEB"); feb.append(True)
+                                    vol.append(f"{name}:FEB"); feb.append(True); lay.append(-1)
         a = np.flatnonzero(dg.abs_sector == s)
         if len(a) and not only:
             ha = np.abs(dg.abs_halflen[a] @ A)
@@ -210,7 +260,9 @@ def sector_parts(dg, c, stock):
                 h = ha[key == kk]
                 lo.append((dg.abs_center[aa] - h).min(0)); hi.append((dg.abs_center[aa] + h).max(0))
                 grp.append(g); vol.append(nm if nseg == 1 or par != nm else f"{nm}s0"); feb.append(False)
-    return Parts(np.array(lo), np.array(hi), np.array(grp, np.int64), vol, np.array(feb, bool))
+                lay.append(-1)
+    return Parts(np.array(lo), np.array(hi), np.array(grp, np.int64), vol, np.array(feb, bool),
+                 np.array(lay, np.int64))
 
 
 def _box_sep(alo, ahi, blo, bhi):
@@ -253,6 +305,9 @@ class _World:
         text = L.counters_text(design, L.Placement(), base_text, self.lcfg)
         self.dg = L.build(design, text, None, self.lcfg)
         self.parts = sector_parts(self.dg, G.parse_simpleconfig(text), self.names)
+        if design.profile == "triangle" and design.interlock:
+            w = design.width if design.width is not None else float(self.c0["crs.scintillatorBarWidth"])
+            self.parts = interlock_trim(self.parts, self.c0, self.names, float(w))
         self.stock = stock if stock is not None else self
         if stock is None:                       # the stock world: stock separations and sheet sides
             self._stock_tables()
