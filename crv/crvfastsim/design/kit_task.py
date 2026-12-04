@@ -296,10 +296,21 @@ def mounted_body(code_pin, tables):
     exit (tables: the kit's _TABLES block; out/cleanup.txt is required by results), the sample read from
     <fnal_data>/crv_design/ and checked against SAMPLE_SHA256, then the same run as the Slurm route."""
     cases = "".join(f'  {k}) MU=@fnal_data@/crv_design/{SAMPLES[k]}; SHA={SAMPLE_SHA256[k]};;\n' for k in SAMPLES)
-    run = BODY.replace("MU=@sample_path@\n", "").replace("@sample_sha256@", "$SHA")
+    run = (BODY.replace("MU=@sample_path@\n", "").replace("@sample_sha256@", "$SHA")
+           .replace("@table_mode@", "scaled"))           # native tables are UVA-resident only (mounted_resources)
     return ("@runtime_a@" + code_pin + "export JAX_PLATFORMS=cpu OMP_NUM_THREADS=2\n"
             + tables.replace("@tables@", " ".join(TABLES))
             + "case @p_sample@ in\n" + cases + '  *) echo "unknown sample"; exit 2;;\nesac\n' + run)
+
+
+def mounted_resources(params, resources_cls):
+    """The mounted-route (EAF) request, which the UVA delegate never asks for (it sizes its own). The native table
+    sets are endpoint-resident on UVA only, so the mounted body runs the scaled stock tables and refuses table_mode
+    native here (and with it the triangles, which need it)."""
+    if params.get("table_mode") == "native":
+        raise ValueError("crv_design: table_mode native (and with it profile triangle) runs on the UVA route only; "
+                         "its counter tables are not on FNAL storage")
+    return resources_cls(**RESOURCES)
 
 
 def _check(params):
@@ -315,7 +326,7 @@ def register(tasks, task_cls, resources_cls, delegates=None, mounted=None):
         mounted = {"code_pin": kit._CODE_PIN, "tables": kit._TABLES}
     tasks["crv_design"] = task_cls(params=PARAMS, metrics=METRICS, resources=resources_cls(**RESOURCES),
                                    body=mounted_body(mounted["code_pin"], mounted["tables"]), defaults=dict(DEFAULTS),
-                                   check=_check)
+                                   check=_check, sizer=lambda p: mounted_resources(p, resources_cls))
     if delegates is not None:
         from . import kit_uva
         delegates["crv_design"] = kit_uva.Delegate

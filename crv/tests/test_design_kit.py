@@ -251,7 +251,7 @@ def test_eaf_renders_the_mounted_body(tmp_path):
 
 def test_eaf_refuses_what_the_slurm_route_refuses(tmp_path):
     kit = _eaf(tmp_path)
-    for bad in ({**P, "profile": "triangle"}, {**P, "sample": "nope"}, {**P, "spare_layers": 1.0},
+    for bad in ({**P, "profile": "triangle"}, TRI, {**P, "sample": "nope"}, {**P, "spare_layers": 1.0},
                 {**P, "place_remedies": "thin:thinU:Outer CRV-U:10"}):
         with pytest.raises(ValueError):
             kit.render(bad)
