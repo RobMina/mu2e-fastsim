@@ -63,6 +63,8 @@ class FomConfig:
                                      # Offline's finder searches one sector type (sector_type_groups), each hit with
                                      # its own sector's cuts; () = every sector alone (veto.p_miss)
     prism_finder_positions: str = "weighted"   # triangular prisms: the finder's layer position (veto.finder_factor)
+    time_window: object = None   # veto.TimeWindowConfig: the finder's coincidence time window (veto.p_miss timing);
+                                 # None = no time window (the k-of-N, threshold and finder cuts only)
     placement: object = None   # placement.PlacementConfig: lay the design out (layout.py) and place it in the
                                # detector envelope (placement.py), scoring every placed variant; None = module.build
                                # on the stock sector positions, no envelope
@@ -174,9 +176,12 @@ def finder_config(dg, cuts, bars, prism_positions="weighted"):
                 min_pe=np.array([cuts[n].min_cluster_pes for n in names], float))
 
 
-def sector_pe(dg, ctx, idx, pos, p, cfg, dtype):
-    """Expected PE [m, 2] for the crossing rows (idx [m, 2] track, bar; pos [m, 6] local in/out)."""
+def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None):
+    """Expected PE [m, 2] for the crossing rows (idx [m, 2] track, bar; pos [m, 6] local in/out). times: None, or an
+    optics.DELAY_STATS key: (pe, t [m, 2], var [m, 2]) with the photon arrival time per end from the muon's entry
+    into the counter (optics.arrival_moments)."""
     pe = np.zeros((len(idx), 2), dtype)
+    tm, tv = np.zeros((len(idx), 2)), np.zeros((len(idx), 2))
     sec = dg.sector[idx[:, 1]]
     native = cfg.table_mode == "native"
     for s, name in enumerate(dg.sector_names):
@@ -187,13 +192,75 @@ def sector_pe(dg, ctx, idx, pos, p, cfg, dtype):
         tab = ctx.table_for(name, native)
         if native:
             orient = dg.orient[idx[r, 1]] if dg.orient is not None else np.zeros(len(r), np.int64)
-            pe[r] = O.expected_pe_native(pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab,
-                                         sc.yield_per_mev, dg.stock_fiber[s], M.readout_sides(sc.reflector), orient,
-                                         cfg, dtype)
-            continue
-        pe[r] = O.expected_pe(pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab, sc.yield_per_mev,
-                              dg.fiber_diameter[s], dg.stock_fiber[s], M.readout_sides(sc.reflector), cfg, dtype)
-    return pe
+            o = O.expected_pe_native(pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab,
+                                     sc.yield_per_mev, dg.stock_fiber[s], M.readout_sides(sc.reflector), orient,
+                                     cfg, dtype, times=times)
+        else:
+            o = O.expected_pe(pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab, sc.yield_per_mev,
+                              dg.fiber_diameter[s], dg.stock_fiber[s], M.readout_sides(sc.reflector), cfg, dtype,
+                              times=times)
+        if times is None:
+            pe[r] = o
+        else:
+            pe[r], tm[r], tv[r] = o
+    return pe if times is None else (pe, tm, tv)
+
+
+FIBER_SIGNAL_SPEED = 140.0   # mm/ns, CrvCoincidenceFinder fiberSignalSpeed (CRVReco prolog_v12)
+
+
+def timing_config(dg, cuts, idx, pos, muons, tm, tv, groups, tw, prism_positions="weighted"):
+    """veto.p_miss `timing` argument. Per crossing end: the muon's time at the counter entry (path / c from the
+    line's origin) + the arrival time from the entry (sector_pe times), shifted as CrvCoincidenceFinder shifts every
+    pulse to the outermost end of its sector type (the members of one coincidence group; side 0: (own side-0 end -
+    the group's lowest) / fiberSignalSpeed, side 1 mirrored). Windows: each sector's max_dt, or tw.windows /
+    tw.type_windows. FEB per crossing: Offline bar index x 4 channels // channels_per_feb. chain: the crossing is a
+    prism whose layer hit is the chain's PE-weighted mean (prism_positions "weighted"); other counters give one hit per
+    SiPM pulse."""
+    from . import veto as V
+    names = list(dg.sector_names)
+    bar, trk = idx[:, 1], idx[:, 0]
+    sec = dg.sector[bar]
+    cw = dg.center[bar] + np.einsum("mi,mij->mj", np.asarray(pos[:, :3], np.float64), dg.axes[sec])
+    o, d = np.asarray(muons["origin"], np.float64), np.asarray(muons["direction"], np.float64)
+    t0 = np.einsum("mi,mi->m", cw - o[trk], d[trk]) / O.C_MM_NS
+    nsec = len(names)
+    lo, hi = np.full(nsec, np.inf), np.full(nsec, -np.inf)
+    for s in range(nsec):
+        b = np.flatnonzero(dg.sector == s)
+        if len(b):
+            zl = dg.center[b] @ dg.axes[s][2]
+            lo[s], hi[s] = (zl - dg.halflen[b, 2]).min(), (zl + dg.halflen[b, 2]).max()
+    grp = V.group_index(names, groups)
+    rep = np.arange(nsec) if grp is None else grp
+    glo, ghi = np.full(nsec, np.inf), np.full(nsec, -np.inf)
+    np.minimum.at(glo, rep, lo)
+    np.maximum.at(ghi, rep, hi)
+    shift = np.stack([np.where(np.isfinite(lo), lo - glo[rep], 0.0), np.where(np.isfinite(hi), ghi[rep] - hi, 0.0)],
+                     1) / FIBER_SIGNAL_SPEED                                         # [nsec, 2]
+    over = dict(tw.windows)
+    unknown = set(over) - set(names)
+    if unknown:
+        raise ValueError(f"time_window.windows names unknown sectors {sorted(unknown)}")
+    from . import layout as L
+    stock = [n for n in names if not (n.endswith(L.FILLER) and n[:-len(L.FILLER)] in names)]
+    for pre, w in tw.type_windows:
+        for n in names:
+            if n not in dict(tw.windows) and L.parent_of(n, stock).startswith(pre):
+                over[n] = w
+    window = np.array([float(over.get(n, cuts[n].max_dt)) for n in names])
+    return dict(t=t0[:, None] + np.asarray(tm, np.float64) + shift[sec], var=np.asarray(tv, np.float64),
+                window=window, cfg=tw, feb=offline_bar_index(dg)[bar] * 4 // int(tw.channels_per_feb),
+                chain=dg.triangle[bar] & (prism_positions == "weighted"))
+
+
+def offline_bar_index(dg):
+    """Offline's bar index of every design bar [nbars]: Offline numbers bars by sector, segment (its own sector),
+    module, layer, counter; the design orders sector, module, segment, layer, counter."""
+    order = np.lexsort((dg.counter, dg.layer, dg.module, dg.segment, dg.sector))
+    out = np.empty(len(order), np.int64)
+    out[order] = np.arange(len(order))
+    return out
 
 
 def light_yield(dg, ctx, cfg):
@@ -314,7 +381,11 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
         keep, stopped = V.stack_range(dg, muons["origin"], muons["direction"], muons["p"], idx, pos,
                                       proxy_entry_t(muons["origin"], muons["direction"]))
         idx, pos = idx[keep], pos[keep]
-    pe = sector_pe(dg, ctx, idx, pos, np.asarray(muons["p"], np.float64), o1, dtype)
+    tw = cfg.time_window
+    if tw is None:
+        pe = sector_pe(dg, ctx, idx, pos, np.asarray(muons["p"], np.float64), o1, dtype)
+    else:
+        pe, tm, tv = sector_pe(dg, ctx, idx, pos, np.asarray(muons["p"], np.float64), o1, dtype, times=tw.stat)
     names = dg.sector_names
     req = _stock_required(ctx.cuts)
     thr0 = np.array([ctx.cuts[nm].pe_threshold for nm in names], np.float64)
@@ -324,7 +395,9 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     pm, (gt, gs, pc) = V.p_miss(n, idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
                                 finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions)
                                 if cfg.finder_cuts else None,
-                                V.group_index(names, groups))
+                                V.group_index(names, groups),
+                                None if tw is None else timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, groups, tw,
+                                                                         cfg.prism_finder_positions))
     covered = np.zeros(n, bool)
     covered[idx[:, 0]] = True
     ymax = np.full(n, -np.inf)
