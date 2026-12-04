@@ -64,7 +64,7 @@ def validate(params: Dict[str, Any]) -> Dict[str, Any]:
     if p["time_window"] not in ("",) + kit_task.TIME_WINDOWS:
         raise ValueError(f"crv_design: time_window must be one of {kit_task.TIME_WINDOWS} or empty")
     if not p["time_window"] and any(p[k] != "" for k in kit_task.WINDOW_SECTORS):
-        raise ValueError(f"crv_design: {tuple(kit_task.WINDOW_SECTORS)} need time_window stock")
+        raise ValueError(f"crv_design: {tuple(kit_task.WINDOW_SECTORS)} need a time_window")
     kit_task.remedy_words(p["place_remedies"])
     if p["place_remedies"] and not p["place_policy"]:
         raise ValueError("crv_design: place_remedies need a place_policy")

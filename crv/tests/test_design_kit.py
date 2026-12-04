@@ -138,6 +138,9 @@ def test_time_window_params():
     tw = KT.time_window("stock", ["window_side=15.0", "window_top="])
     assert isinstance(tw, V.TimeWindowConfig) and tw.type_windows == (("R", 15.0), ("L", 15.0)) and not tw.windows
     assert KT.time_window("stock", ["window_side=None", "window_top=None"]).type_windows == ()
+    assert tw.feb_phase_ns == 0.0 and tw.offset_sd == 0.0                 # the data have no MC timing terms
+    mc = KT.time_window("offline_mc", ["window_side=15.0", "window_top="])
+    assert (mc.feb_phase_ns, mc.offset_sd) == (12.5, 0.95) and mc.type_windows == tw.type_windows
     for mode, pairs in (("", ["window_side=15"]), ("wide", []), ("stock", ["window_side=0"]),
                         ("stock", ["window_x=3"])):
         with pytest.raises(ValueError):

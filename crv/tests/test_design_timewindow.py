@@ -88,7 +88,8 @@ def test_jitter_grows_with_photon_variance_over_pe():
 def test_feb_phase_is_shared_within_a_feb():
     # two layers, no other jitter: on one FEB the phase cancels, on two FEBs |U1 - U2| <= W has 1 - (1 - W / P)^2
     pe = np.array([[200.0, 0], [200.0, 0]])
-    cfg = V.TimeWindowConfig(sigma0=0.0, sigma0_chain=0.0, c=0.0, offset_sd=0.0, n_samples=100_000)
+    cfg = V.TimeWindowConfig(sigma0=0.0, sigma0_chain=0.0, c=0.0, offset_sd=0.0, n_samples=100_000,
+                             feb_phase_ns=12.5)
     args = (np.zeros(2, np.int64), np.arange(2), pe, np.zeros((2, 2)), np.zeros((2, 2)), 1, 2, np.array([8.0]),
             np.array([2]), np.array([5.0]), cfg)
     assert V.time_window_factor(*args, feb=np.array([7, 7]))[0] == 1.0

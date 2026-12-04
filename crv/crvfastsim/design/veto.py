@@ -197,6 +197,8 @@ class TimeWindowConfig:
     hit at the PE-weighted mean over its crossed counters; a single counter gives one hit per SiPM pulse, so the
     combination search picks among them. A hit's time is the photon arrival time of its counter end
     (optics.arrival_moments ``stat``), plus
+      - a Gaussian jitter (below), and two terms that only Offline's MC has (off by default, OFFLINE_MC sets them to
+        compare with Offline references; the data have neither):
       - the FEB sampling phase: CrvWaveformsGenerator draws per event and FEB a digitisation-point shift
         U(0, feb_phase_ns) that the reco (CrvRecoPulsesFinder) does not add back, so every pulse of one FEB is shifted
         by it; FEBs are blocks of channels_per_feb consecutive channels, 4 per counter in Offline's bar order
@@ -213,9 +215,9 @@ class TimeWindowConfig:
     sigma0_chain: float = 2.0   # ns: the same for a prism chain's PE-weighted hit time (fitted to the finder
                                 # replica's FEB-phase losses on the triangle reference; pair-residual fit 1.2)
     c: float = 0.75             # pulse-time jitter per photon-statistics sigma (sqrt(var / n)); fitted 0.80 / 0.71
-    feb_phase_ns: float = 12.5  # CRVDigitizationPeriod: range of the per-FEB, per-event shift; 0 = none
+    feb_phase_ns: float = 0.0   # Offline MC only: range of the per-FEB, per-event shift (12.5 = CRVDigitizationPeriod)
     channels_per_feb: int = 64
-    offset_sd: float = 0.95     # ns per channel: the DB time offsets (CRVCalib timeOffset spread); 0 = none
+    offset_sd: float = 0.0      # Offline MC only: ns per channel, the DB time offsets (0.95 = CRVCalib timeOffset sd)
     n_samples: int = 64         # time samples per (track, sector or group) that the window may cut
     seed: int = 12345           # common random numbers: the same samples for every design of a run
     screen_sigma: float = 5.0   # a side whose candidate times +- screen_sigma sigma fit in the window always passes
@@ -225,6 +227,8 @@ class TimeWindowConfig:
     type_windows: tuple = ()    # (name prefix, window ns): every sector whose stock parent (placed fillers: the
                                 # sector they fill) starts with the prefix, e.g. (("R", 15), ("L", 15)); windows wins
 
+
+OFFLINE_MC = dict(feb_phase_ns=12.5, offset_sd=0.95)   # TimeWindowConfig terms of Offline's MC (pilot references)
 
 _MAX_PATTERN_LAYERS = 10
 

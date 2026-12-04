@@ -187,7 +187,8 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  "place_remedies": Parameter("string", role="scenario", allow_empty=True),
                  # coincidence grouping of the finder model (empty = every sector alone; sector_type = Offline's)
                  "coinc_groups": Parameter("string", role="scenario", choices=COINC_GROUPS, allow_empty=True),
-                 # the finder's coincidence time window (empty = none; stock = each sector's maxTimeDifference) and
+                 # the finder's coincidence time window (empty = none; stock = each sector's maxTimeDifference;
+                 # offline_mc = stock with Offline MC's per-FEB phase and DB offsets, for Offline comparisons) and
                  # the side / top sectors' windows (empty = stock 10 / 20 ns)
                  "time_window": Parameter("string", role="scenario", choices=TIME_WINDOWS, allow_empty=True),
                  **{k: Parameter("number", "ns", "scenario", 0, 1000, exclusive_minimum=True, allow_empty=True)

@@ -56,7 +56,7 @@ COST_WEIGHTS = {"cost_w_scint": "scint_m3", "cost_w_channels": "channels", "cost
 PLACE = ("place_policy", "place_stagger_max", "place_clearance", "place_max_trim", "place_max_shift", "place_remedies")
 PLACE_POLICIES = ("first", "each")       # = placement.POLICIES (tested)
 COINC_GROUPS = ("sector_type",)          # coinc_groups values (empty = every sector alone)
-TIME_WINDOWS = ("stock",)                # time_window values (empty = no time window)
+TIME_WINDOWS = ("stock", "offline_mc")  # time_window values (empty = no time window; offline_mc adds the MC terms)
 WINDOW_SECTORS = {"window_side": ("R", "L"), "window_top": ("T",)}   # param -> stock sector-name initials
 DESIGN_STRINGS = ("absorber_material", "profile")   # string-valued module.Design keys
 PROFILES = ("rect", "triangle")                    # = module.PROFILES (tested)
@@ -221,7 +221,9 @@ def coincidence_groups(mode, counters):
 def time_window(mode, pairs):
     """fom.FomConfig.time_window from the time_window and window_* params: None when empty; "stock" with each
     sector's max_dt, the window_* values (ns, "k=v" pairs, empty = stock) replacing it in the sectors whose stock
-    parent starts with the param's initials (veto.TimeWindowConfig.type_windows)."""
+    parent starts with the param's initials (veto.TimeWindowConfig.type_windows); "offline_mc" the same plus the
+    timing terms only Offline's MC has (veto.OFFLINE_MC: per-FEB digitisation phase, DB offsets), to compare with
+    Offline references."""
     vals = {}
     for kv in pairs:
         k, _, v = kv.partition("=")
@@ -233,13 +235,14 @@ def time_window(mode, pairs):
                 raise ValueError(f"crv_design: {k} must be > 0 ns, got {v}")
     if not mode:
         if vals:
-            raise ValueError(f"crv_design: {sorted(vals)} need time_window stock")
+            raise ValueError(f"crv_design: {sorted(vals)} need a time_window")
         return None
     if mode not in TIME_WINDOWS:
         raise ValueError(f"crv_design: time_window {mode!r}: expected one of {TIME_WINDOWS} or empty")
     from . import veto as V
+    extra = V.OFFLINE_MC if mode == "offline_mc" else {}
     return V.TimeWindowConfig(type_windows=tuple((init, vals[k]) for k, inits in WINDOW_SECTORS.items() if k in vals
-                                                 for init in inits))
+                                                 for init in inits), **extra)
 
 
 def run(argv=None):
