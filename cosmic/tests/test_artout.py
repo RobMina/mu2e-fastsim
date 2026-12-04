@@ -142,7 +142,9 @@ def test_split_dump(tmp_path):
     sgs = trees["sgsteps"]
     stripped = sgs[sgs.ev % ao.STRIDE == 0]
     family = sgs[sgs.ev % ao.STRIDE == 1]
-    assert set(stripped.sp) == {1} and sorted(family.sp) == [1, 1, 4]   # the rest of the event in both
+    # the rest of the event in both, the family's own steps only in its event
+    assert set(stripped.sp) == {1} and family.ev.nunique() == 3
+    assert all(sorted(g.sp) == [1, 1, 4] for _, g in family.groupby("ev"))
     assert len(trees["particles"]) == 4 * len(fam)                         # whole SimParticle tree in each event
     assert set(trees["surfsteps"].ev % ao.STRIDE) == {1}
     assert live.livetime_s.tolist() == [2.0] and live.gen_count.tolist() == [100]

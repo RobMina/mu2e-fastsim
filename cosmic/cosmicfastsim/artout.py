@@ -191,7 +191,7 @@ def write_art_tables(path: str, families: pd.DataFrame, livetime: pd.DataFrame, 
     out = {t: _with_run_subrun(_stream(df, stream, t), fam, t) for t, df in trees.items() if df is not None}
     summary["rows"] = check_events(out, fam)
     numeric = {FAMILIES: fam, LIVETIME: live, **out}
-    numeric = {t: df[[c for c in df.columns if df[c].dtype != object]].reset_index(drop=True)
+    numeric = {t: df[[c for c in df.columns if pd.api.types.is_numeric_dtype(df[c].dtype)]].reset_index(drop=True)
                for t, df in numeric.items()}
     write(path, numeric, as_ttree=True)
     return summary
