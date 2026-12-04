@@ -215,8 +215,9 @@ def split_dump(dump_paths, rng: np.random.Generator, max_events: int | None = No
                factor: int = 10, negative_every: int = 5, stride: int = STRIDE):
     """Split the events of a dumped dts file (StrawGasStepTableDumper with writeCosmicTables) into synthetic families.
 
-    In each source event up to max_families direct daughters of a primary whose family (the daughter and everything
-    below it) has a tracker step become families at weight 1/factor; in every negative_every-th source event with two
+    In each source event up to max_families daughters of the primary's trunk (the primary and its same-species
+    continuations) whose family (the daughter and everything below it) has a tracker step become families at weight
+    1/factor; in every negative_every-th source event with two
     families they get 0.75 each, so its stripped event's weight is negative. As upstream, the stripped event holds the
     steps of everything outside the families, a family event those plus the family's own, and every output event the
     whole SimParticle and GenParticle collections of its source event. The weights test the bookkeeping only: they do
@@ -240,8 +241,20 @@ def split_dump(dump_paths, rng: np.random.Generator, max_events: int | None = No
     t = {k: pick(v) for k, v in raw.items() if k != "subruns"}
     parts = t["particles"]
 
-    prim = parts.loc[parts["isprim"] != 0, src_key + ["key"]].rename(columns={"key": "parent"})
-    cand = parts[parts["isprim"] == 0].merge(prim, on=src_key + ["parent"])[src_key + ["key"]].copy()
+    # the trunk: each primary and its continuations of the same species (the stage-2 restart of a stage-1 muon is
+    # a daughter of the stage-1 particle); its other daughters are the candidate families, as upstream, where the
+    # families are the interactions of the muon and the muon itself is in every output event
+    front = parts.loc[parts["isprim"] != 0, src_key + ["key", "pdg"]]
+    trunk = [front]
+    edges = parts[src_key + ["key", "parent", "pdg"]]
+    while len(front):
+        kids = edges.merge(front.rename(columns={"key": "parent", "pdg": "ppdg"}), on=src_key + ["parent"])
+        front = kids.loc[kids["pdg"] == kids["ppdg"], src_key + ["key", "pdg"]]
+        trunk.append(front)
+    trunk = pd.concat(trunk, ignore_index=True).drop_duplicates(src_key + ["key"])[src_key + ["key"]]
+    cand = edges.merge(trunk.rename(columns={"key": "parent"}), on=src_key + ["parent"])
+    cand = cand.merge(trunk.assign(_trunk=True), on=src_key + ["key"], how="left")
+    cand = cand.loc[cand["_trunk"].isna(), src_key + ["key"]].copy()
     cand["fam"] = cand["key"]
     members = _descendants(parts, cand)
     hit = members.merge(t["sgsteps"][src_key + ["sp"]].rename(columns={"sp": "key"}).drop_duplicates(), on=src_key + ["key"])

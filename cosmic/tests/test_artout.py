@@ -103,18 +103,23 @@ def test_steps_keyed_by_ev_only(tmp_path):
                             {k: v.drop(columns=["run", "subrun"]) for k, v in trees2.items()})
 
 
-def _dump(path, both=False):
+def _dump(path, both=False, restart=False):
     """A dumper output (StrawGasStepTableDumper, writeCosmicTables) of three source events: a muon (key 1) with two
-    daughters (2, 3); 2 has a granddaughter 4 with tracker steps, 3 has none (with both: 3 has one too)."""
+    daughters (2, 3); 2 has a granddaughter 4 with tracker steps, 3 has none (with both: 3 has one too). With restart
+    the muon (1) is the stage-1 primary and its continuation 5 (same species) the parent of 2 and 3 and the owner of
+    the muon's tracker steps, as in a stage-2 dts."""
     from mu2efastsim.tables import write
     ev = [(1430, 5, e) for e in (11, 12, 13)]
     state = {c: 0.0 for c in ao.PARTICLE_STATE}
     parts = [dict(run=r, subrun=s, event=e, key=k, parent=p, pdg=g, isprim=int(k == 1), genidx=0 if k == 1 else -1,
                   ccode=56 if k == 1 else 2, scode=0, **state)
-             for r, s, e in ev for k, p, g in ((1, -1, 13), (2, 1, 11), (3, 1, 22), (4, 2, 11))]
+             for r, s, e in ev for k, p, g in
+             (((1, -1, 13), (5, 1, 13), (2, 5, 11), (3, 5, 22), (4, 2, 11)) if restart else
+              ((1, -1, 13), (2, 1, 11), (3, 1, 22), (4, 2, 11)))]
+    mu = 5 if restart else 1
     sgs = [dict(run=r, subrun=s, event=e, plane=0, panel=0, straw=i, shape=0, ion=0, sp=sp, eion=1e-3, len=5.0,
                 width=0.1, x0=0.0, y0=0.0, z0=0.0, x1=0.0, y1=0.0, z1=0.0, px=0.0, py=0.0, pz=100.0, t=500.0)
-           for r, s, e in ev for i, sp in enumerate((1, 1, 4, 3) if both else (1, 1, 4))]
+           for r, s, e in ev for i, sp in enumerate((mu, mu, 4, 3) if both else (mu, mu, 4))]
     crv = [dict(run=r, subrun=s, event=e, bar=1, sp=1, edep=5.0, x0=0.0, y0=0.0, z0=0.0, x1=0.0, y1=0.0, z1=0.0,
                 px0=0.0, py0=0.0, pz0=0.0, p1=0.0, len=1.0, t0=1.0, t1=2.0) for r, s, e in ev]
     calo = [dict(run=r, subrun=s, event=e, volume=3, sp=sp, n_compress=1, time=600.0, energy_g4=1.0, energy_birks=1.0,
@@ -150,6 +155,17 @@ def test_split_dump(tmp_path):
     assert live.livetime_s.tolist() == [2.0] and live.gen_count.tolist() == [100]
     res = ao.write_art_tables(str(tmp_path / "out.root"), fam, live, trees, event_weight_sum=1.0)
     assert res["n_events"] == 6 and res["n_family_events"] == 3
+
+
+def test_split_dump_follows_the_muon_restart(tmp_path):
+    dump = str(tmp_path / "dump.root")
+    _dump(dump, restart=True)
+    fam, _, trees = ao.split_dump(dump, np.random.default_rng(0), factor=10)
+    # the continuation 5 is the muon, not a family: its steps are in the stripped event, daughter 2 is the family
+    assert sorted(fam.j.unique()) == [0, 1]
+    sgs = trees["sgsteps"]
+    assert set(sgs[sgs.ev % ao.STRIDE == 0].sp) == {5}
+    assert all(sorted(g.sp) == [4, 5, 5] for _, g in sgs[sgs.ev % ao.STRIDE == 1].groupby("ev"))
 
 
 def test_split_dump_negative_weights(tmp_path):
