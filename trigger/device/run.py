@@ -250,9 +250,12 @@ def cmd_decide(args):
     batch = args.batch if args.batch is not None else cpu.get("batch", 512)
     hmin = args.hmin if args.hmin is not None else cpu.get("hmin", 64)
     compact = args.compact if args.compact is not None else cpu.get("compact", False)
+    if args.kalfit:
+        compact = False
     ch = chainmod.Chain(cfg, cond, args.tc_mva, response=resp, debug=args.check_hits, precision=args.precision,
                         compact=compact, pairs=args.pairs, mpr=args.mpr,
-                        deltafinder=args.deltafinder)
+                        deltafinder=args.deltafinder, kalfit=args.kalfit, kf_geometry=args.kf_geometry,
+                        kf_maps=args.kf_maps)
     report, device, stages, stage_flags, path_vars = {}, {}, {}, {}, {}
     t_dev = 0.0
     for dump in args.dump:
@@ -380,6 +383,12 @@ def main(argv=None):
                    help="run the TrigFlagPH DeltaFinder port: its Background / EnergySelection flags reach the stages that read them")
     d.add_argument("--mpr", action="store_true",
                    help="also evaluate the mpr paths (RobustMultiHelixFinder port; slow: ~0.5 s per event on a CPU)")
+    d.add_argument("--kalfit", action="store_true",
+                   help="fit the KalSeeds on the device (LoopHelixFit port) for the paths whose helix seeds come from "
+                        "an exact port, and apply KalSeedFilter to them (needs --kf-geometry and --kf-maps)")
+    d.add_argument("--kf-geometry", help="with --kalfit: StrawHitTableDumper conditions dump with the aligned straw "
+                                         "axes (default: $TRIGGER_KF_GEOM)")
+    d.add_argument("--kf-maps", help="with --kalfit: the field-map directory (default: $TRIGGER_KF_MAPS)")
     d.add_argument("--check-hits", action="store_true")
     d.add_argument("--offspill-tree", help="with --check-hits: dumper tree of TrigOffSpMakeSH/PH (e.g. w8offsp) to check "
                                             "the cst paths' off-spill hits against")

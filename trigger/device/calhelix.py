@@ -1233,6 +1233,8 @@ def helices(ph, tcs, cl, S, G, fz, K=None, L=CHF_HITS):
     ft = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
     with strict(ph["sid"]):
         outs = _helices(ph, tcs, cl, S, G, fz, K, L)
+        if ft == jnp.float32:                            # TrkT0's double t0 for the fit lanes, as 32-bit words
+            outs = [{**o, "t0_bits": jax.lax.bitcast_convert_type(o["t0"].astype(F64), jnp.uint32)} for o in outs]
     conv = lambda v: v.astype(ft) if jnp.issubdtype(v.dtype, jnp.floating) else \
         (v.astype(I32) if v.dtype == I64 else v)
     return [{k: conv(v) for k, v in o.items()} for o in outs]

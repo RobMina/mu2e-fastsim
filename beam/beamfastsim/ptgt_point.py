@@ -36,12 +36,16 @@ TS_SIGNAL = (13, -211)        # mu- and pi- at the TS entrance (the board object
 # The Stickman family (--stickman R0 R1 R2 LENGTH A0 A2): the Offline Stickman v1.0 target of --stickman-geom with the
 # 6D plate profile of the Mu2eBO plate study, its thickness profile set by the total length and the end ratios
 # (ptgt_deck.stickman_length_6d), in Inconel718 (the caller passes the Inconel bank and the Offline PS map).
+# --stickman-t R0 R1 R2 T0 T1 T2 gives the same profile by its thickness control points, the knobs of Mu2eBO's
+# prodtarget6d study (no length bound: the stack and its mother grow with the plates).
 STICKMAN_MATERIAL = "Inconel718"
 STICKMAN_RHO = 8.19           # g/cm3, Inconel718: the core mass of a plate for the plate dose
 # Display only: the device's peak plate dose -> the Mu2eG4 board's (log-log fit on the Stickman V0 designs with the
 # BertiniAs11_2 Inconel bank, both dtypes: 7 % rms). The device deposits EM energy locally (an upper bound, x3.2-4.5
 # here); the search ranks on the device value, whose order matches the board's (Spearman 0.97-0.98).
 DOSE_CAL = (3.892505e-03, 0.7748)
+STICKMAN_FAMILY = {"length": "stickman", "t": "stickman6d"}   # stickman_form -> design family (keys, queue requests)
+MIN_PLATE_MM = 0.5            # thinnest plate a profile may reach (as ptgt_deck.stickman_length_6d)
 
 
 def _sha256(path, block=1 << 20):
@@ -59,12 +63,13 @@ def field_map_sha(header):
 
 
 def design_key(rod, pot, seed, dtype, bank_hash, slab_hash, map_sha, envelope=ENVELOPE, slabs=SLABS, stickman=None,
-               geom_sha=None):
+               geom_sha=None, stickman_form="length"):
     """Cache key of the TS-entrance states of one design: everything the chain's output depends on. A Stickman design
-    (stickman, the geometry file's geom_sha) replaces the rod; rod keys are unchanged."""
+    (stickman, the geometry file's geom_sha) replaces the rod; rod keys are unchanged. stickman_form "t" (the
+    control points R0 R1 R2 T0 T1 T2) keys as family stickman6d; the length form's keys are unchanged."""
     from mu2efastsim.library import hashing
     shape = (dict(rod=[round(float(v), 6) for v in rod]) if stickman is None else
-             dict(family="stickman", stickman=[round(float(v), 6) for v in stickman], geom=geom_sha))
+             dict(family=STICKMAN_FAMILY[stickman_form], stickman=[round(float(v), 6) for v in stickman], geom=geom_sha))
     return hashing.digest(dict(version=CACHE_VERSION, **shape, pot=int(pot),
                                seed=int(seed), dtype=str(dtype), bank=bank_hash, slab_bank=slab_hash, map=map_sha,
                                envelope={k: list(v) if isinstance(v, tuple) else v for k, v in envelope.items()},
@@ -75,8 +80,14 @@ def stickman_plates(a):
     """(r_ctrl, t_ctrl, rOut, thickness, lug, length) of the Stickman design a.stickman on a.stickman_geom."""
     from beamfastsim import ptgt_deck
     cfg = ptgt_deck.read_simpleconfig(a.stickman_geom)
-    r_ctrl, t_ctrl = ptgt_deck.stickman_length_6d(cfg, a.stickman[:3], *a.stickman[3:])
+    if getattr(a, "stickman_form", "length") == "t":
+        r_ctrl, t_ctrl = tuple(float(v) for v in a.stickman[:3]), tuple(float(v) for v in a.stickman[3:])
+    else:
+        r_ctrl, t_ctrl = ptgt_deck.stickman_length_6d(cfg, a.stickman[:3], *a.stickman[3:])
     r, th, lug = ptgt_deck.stickman_6d(r_ctrl, t_ctrl, n=int(cfg["targetPS_numberOfPlates"]))
+    if th.min() < MIN_PLATE_MM or r.min() <= 0:
+        raise ValueError(f"Stickman profile r {r_ctrl}, t {t_ctrl} reaches a plate thinner than {MIN_PLATE_MM} mm "
+                         "or a radius <= 0")
     ends = 2.0 * (float(cfg["targetPS_supportRingLength"]) + 2.0 * float(cfg["targetPS_spacerHalfLength"]))
     return r_ctrl, t_ctrl, r, th, lug, ends + float(lug.sum())
 
@@ -86,7 +97,9 @@ def design_record(a):
     if getattr(a, "stickman", None) is None:
         return dict(rod=list(a.rod))
     r_ctrl, t_ctrl, *_, length = stickman_plates(a)
-    return dict(stickman=list(a.stickman), r_ctrl=list(r_ctrl), t_ctrl=list(t_ctrl), length_mm=length)
+    form = getattr(a, "stickman_form", "length")
+    return dict(**({} if form == "length" else dict(stickman_form=form)), stickman=list(a.stickman),
+                r_ctrl=list(r_ctrl), t_ctrl=list(t_ctrl), length_mm=length)
 
 
 def chain_argv(a, out):
@@ -191,6 +204,8 @@ def main(argv=None):
     ap.add_argument("--rod", nargs=4, type=float, metavar=("TLENGTH", "R_UP", "R_MID", "R_DN"))
     ap.add_argument("--stickman", nargs=6, type=float, metavar=("R0", "R1", "R2", "LENGTH", "A0", "A2"),
                     help="a Stickman design (see STICKMAN_MATERIAL) instead of a rod; needs --stickman-geom")
+    ap.add_argument("--stickman-t", nargs=6, type=float, metavar=("R0", "R1", "R2", "T0", "T1", "T2"),
+                    help="a Stickman design by its radius and thickness control points (Mu2eBO prodtarget6d)")
     ap.add_argument("--stickman-geom", help="the Offline Stickman geometry file (ProductionTarget_Stickman_v1_0.txt)")
     ap.add_argument("--pot", type=int, required=True)
     ap.add_argument("--seed", type=int, default=1)
@@ -214,13 +229,17 @@ def main(argv=None):
     ap.add_argument("--ds-map")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
-    if (a.rod is None) == (a.stickman is None):
-        ap.error("give exactly one of --rod and --stickman")
+    if sum(v is not None for v in (a.rod, a.stickman, a.stickman_t)) != 1:
+        ap.error("give exactly one of --rod, --stickman and --stickman-t")
+    a.stickman_form = "t" if a.stickman_t is not None else "length"
+    if a.stickman_t is not None:
+        a.stickman = a.stickman_t
     if a.pot < 1 or (a.rod is not None and min(a.rod) <= 0) or (a.stickman is not None and min(a.stickman) <= 0):
         ap.error("need --pot >= 1 and a positive design")
     if a.queue:
         from beamfastsim import ptgt_queue
-        shape = dict(rod=list(a.rod)) if a.rod is not None else dict(family="stickman", stickman=list(a.stickman))
+        shape = (dict(rod=list(a.rod)) if a.rod is not None else
+                 dict(family=STICKMAN_FAMILY[a.stickman_form], stickman=list(a.stickman)))
         req = dict(**shape, pot=a.pot, seed=a.seed, dtype=a.dtype, platform=a.platform,
                    data_sha256=json.loads(a.data_sha256) if a.data_sha256 else None)
         m = ptgt_queue.submit_and_wait(a.queue, req, a.out, wait_s=a.wait_s)
@@ -239,7 +258,8 @@ def main(argv=None):
     bank_hash = ptgt_device.Bank.load(a.bank).lib.content_hash
     slab_hash = ptgt_device.Bank.load(a.slab_bank).lib.content_hash
     key = design_key(a.rod, a.pot, a.seed, a.dtype, bank_hash, slab_hash, field_map_sha(a.ps_map),
-                     stickman=a.stickman, geom_sha=_sha256(a.stickman_geom) if a.stickman is not None else None)
+                     stickman=a.stickman, geom_sha=_sha256(a.stickman_geom) if a.stickman is not None else None,
+                     stickman_form=a.stickman_form)
     ref, cached, chain_s = states(a, key, ptgt_chain_jax.main)
     t0 = time.perf_counter()
     tsdevice.main(tsdevice_argv(a, ref, out / "tsdevice.npz"))

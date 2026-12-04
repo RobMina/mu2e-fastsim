@@ -43,6 +43,9 @@ class Task:
     defaults: Dict[str, Any] = field(default_factory=dict)   # optional params (absent from a call: this value)
     # the request for one call's validated params, when it depends on them (beam_edep_cpu: the electrons); else resources
     sizer: Optional[Callable[[Dict[str, Any]], Resources]] = None
+    # the task's own checks of one call's validated params (crv_design: the triangle refusal, remedies); raises
+    # ValueError. Its delegates run them too, so a mounted body refuses the same points.
+    check: Optional[Callable[[Dict[str, Any]], Any]] = None
 
     def resources_for(self, params: Dict[str, Any]) -> Resources:
         return self.sizer(params) if self.sizer else self.resources
@@ -66,6 +69,14 @@ for f in @tables@; do
   T python -m mu2efastsim.cvmfsget mu2e.opensciencegrid.org /DataFiles/CRVConditions/v6_0/$f "$L/$f" >/dev/null || { echo "fetch $f failed"; exit 3; }
 done
 ls -la "$L"
+"""
+
+# A mounted body (EAF) runs the shared code checkout $M2FS_CODE in place of a code snapshot: the job refuses a checkout
+# with uncommitted changes and records its commit in out/code.txt, which `results` returns as metadata["code"], so a
+# board row traces to the code it ran.
+_CODE_PIN = """git -C "$M2FS_CODE" rev-parse HEAD > /dev/null 2>&1 || { echo "code checkout $M2FS_CODE is not a git tree"; exit 2; }
+[ -z "$(git -C "$M2FS_CODE" status --porcelain --untracked-files=no)" ] || { echo "code checkout $M2FS_CODE has uncommitted changes"; exit 2; }
+git -C "$M2FS_CODE" log -1 --format="commit %H%nsubject %s" > "$M2FS_OUT/code.txt"
 """
 
 # json -> metrics.json helper run inside the image: flattens chosen keys of the task's JSON outputs
@@ -277,15 +288,19 @@ try:
 except ImportError:
     _beam_task = None
 if _beam_task is not None:
-    _beam_task.register(TASKS, Task, Resources, FNAL_TASKS)
+    _beam_task.register(TASKS, Task, Resources, FNAL_TASKS, mounted=dict(code_pin=_CODE_PIN))
     if hasattr(_beam_task, "register_delegate"):
         _beam_task.register_delegate(DELEGATES)
 
 TABLE_TASKS = {"response_bench", "v4_response", "chain", "regression"}   # stage Mu2e-internal tables: cleanup record required
 DELEGATED_ONLY: set = set()   # tasks whose job body only their endpoint delegate renders (plain render refuses them)
-for _t in ("ptgt_point", "ptgt_stickman"):   # beam: the body needs the delegate's staging and the endpoint data
+# DELEGATED_ONLY tasks whose Task.body is a real body for an endpoint that mounts FNAL storage (EAF): rendered there,
+# refused elsewhere without a delegate
+MOUNTED_BODIES: set = set()
+for _t in ("ptgt_point", "ptgt_stickman", "ptgt_stickman6d"):   # beam: the UVA delegate, or the mounted body on EAF
     if _t in TASKS:
         DELEGATED_ONLY.add(_t)
+        MOUNTED_BODIES.add(_t)
 
 # CRV response tuning (crv package, crvfastsim.kit_task): task crv_response, one point of every chain.KNOBS knob scored
 # against the KPP data reference. Registered when crvfastsim is importable: inputs read in place on FNAL endpoints (EAF),
@@ -316,9 +331,11 @@ try:
 except ImportError:
     _crv_design_task = None
 if _crv_design_task is not None:
-    _crv_design_task.register(TASKS, Task, Resources, delegates=DELEGATES)
+    _crv_design_task.register(TASKS, Task, Resources, delegates=DELEGATES,
+                              mounted=dict(code_pin=_CODE_PIN, tables=_TABLES))
     TABLE_TASKS.add("crv_design")
-    DELEGATED_ONLY.add("crv_design")   # the body needs the delegate's pinned sample and code snapshot
+    DELEGATED_ONLY.add("crv_design")   # a Slurm delegate (code snapshot, sample fingerprint), or the mounted body
+    MOUNTED_BODIES.add("crv_design")   # on EAF (shared checkout pinned by _CODE_PIN, sample sha256 pinned in the kit)
 
 
 def _arg(v) -> str:
@@ -393,7 +410,10 @@ class FastsimKit:
 
     def _parameters(self, params):
         t = self._task(params)
-        return {"task": params["task"], **validate_parameters(params["task"], params, t.params, t.defaults)}
+        p = validate_parameters(params["task"], params, t.params, t.defaults)
+        if t.check is not None:
+            t.check(dict(p))
+        return {"task": params["task"], **p}
 
     @property
     def sif(self) -> str:
@@ -407,13 +427,14 @@ class FastsimKit:
     def render(self, params: Dict[str, Any], geometry=None) -> Tuple[str, Resources]:
         params = self._parameters(params)
         t = self._task(params)
-        if params["task"] in DELEGATED_ONLY:
-            raise ValueError(f"fastsimkit: task {params['task']!r} runs only through its endpoint delegate; "
-                             f"{getattr(self.ep, 'name', '?')!r} has none")
+        fnal = getattr(self.ep, "fnal_data", None)
+        if params["task"] in DELEGATED_ONLY and not (fnal and params["task"] in MOUNTED_BODIES):
+            raise ValueError(f"fastsimkit: task {params['task']!r} runs only through its endpoint delegate"
+                             + (" or on an endpoint that mounts FNAL storage (eaf)" if params["task"] in MOUNTED_BODIES
+                                else "") + f"; {getattr(self.ep, 'name', '?')!r} has none")
         if any(params.get(k, 1.0) != 1.0 for k in ("ds_bscale", "tsd_bscale")):
             raise ValueError(f"fastsimkit: {params['task']}: field-map scales (ds_bscale, tsd_bscale) run on the "
                              f"streaming route (UVA) only; {getattr(self.ep, 'name', '?')!r} renders none")
-        fnal = getattr(self.ep, "fnal_data", None)
         if params["task"] in FNAL_TASKS and not fnal:
             raise ValueError(f"fastsimkit: task {params['task']!r} reads Mu2e-internal inputs in place and needs an "
                              f"endpoint that mounts FNAL storage (eaf); {getattr(self.ep, 'name', '?')!r} does not")
@@ -613,10 +634,14 @@ class FastsimKit:
         metrics = {k: float(v) for k, v in raw_metrics.items()}
         if hasattr(self.ep, "after_results"):      # EAF: launch the next queued point, or stop an idle server
             self.ep.after_results(handle)
+        meta = {"endpoint": self.ep.name, "job_id": s.job_id, "site_state": s.site_state}
+        code = self.out_root / handle / "out" / "code.txt"
+        if code.is_file():                          # a mounted body's code pin (_CODE_PIN)
+            meta["code"] = dict(line.split(" ", 1) for line in code.read_text().splitlines() if " " in line)
         return {"metrics": metrics,
                 "files": [{"name": p.name, "uri": p.resolve().as_uri(), "kind": "text"} for p in files
                           if p.suffix in (".json", ".txt", ".out", ".log")],
-                "metadata": {"endpoint": self.ep.name, "job_id": s.job_id, "site_state": s.site_state}}
+                "metadata": meta}
 
     def cancel(self, handle) -> Dict[str, Any]:
         if self._is_cp(handle=handle):
@@ -636,6 +661,8 @@ class FastsimKit:
             routes = ["eaf"] if name in FNAL_TASKS else ["eaf", "uva"]
             if name in DELEGATES:
                 routes = ["eaf", "uva", *getattr(DELEGATES[name], "routes", ())]
+            if name in DELEGATED_ONLY:     # its delegate's routes, plus eaf only where a mounted body exists
+                routes = [*getattr(DELEGATES.get(name), "routes", ("uva",))] + (["eaf"] if name in MOUNTED_BODIES else [])
             tasks[name] = {"params": {k: v.describe() for k, v in schema(name, task.params).items()},
                            "defaults": dict(task.defaults), "required": sorted(set(task.params) - set(task.defaults)),
                            "endpoints": routes, "file_kinds": [], "inputs_supported": False,

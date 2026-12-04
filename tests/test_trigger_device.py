@@ -921,3 +921,188 @@ def test_mpr_cluster_matches_the_stock_walk():
                 g, r = np.float32(got[{"x": "cx", "y": "cy"}.get(k, k)][c, it]), np.float32(w[k])
                 assert g == r, f"{c} {it} {k}: {g!r} != {r!r}"
     assert kept >= 6
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_mpr_large_clusters_see_all_their_hits(monkeypatch, x64):
+    """mpr._clusters routes each time cluster by its hit count: up to the first of CLUSTER_TIERS batched, larger ones
+    one at a time in the smallest tier that holds them, so a cluster larger than the batched slots still matches the
+    stock walk on all its hits (stock has no limit); one past the last tier keeps its first hits and is counted in
+    overflow. Small tiers here (16, 32, 48) stand for (64, 128, 256); float32 and float64 chain inputs."""
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+    sys_path = str(Path(__file__).parent)
+    if sys_path not in sys.path:
+        sys.path.insert(0, sys_path)
+    import mpr_reference as ref
+    from trigger.device import mpr
+    monkeypatch.setattr(mpr, "CLUSTER_TIERS", (16, 32, 48))
+    s = mpr.settings(MPR_CFG)
+    rng = np.random.default_rng(53)
+    sizes = [(14, 45), (30, 60), (40, 12)]                              # per event: its two clusters' hit counts
+    E, C, H = len(sizes), 2, 112
+    keys = ("x", "y", "z", "time", "nsh", "uvar", "vvar", "udx", "udy", "edep", "upanel")
+    h = {k: np.zeros((E, H), np.float32 if k not in ("nsh", "upanel") else np.int32) for k in keys}
+    h["upanel"][:] = 1 << 20
+    mem = np.zeros((E, C, H), bool)
+    order = np.zeros((E, C, H), np.int64)
+    want = {}
+    for e, sz in enumerate(sizes):
+        at = 0
+        for c, n in enumerate(sz):
+            hel = 1 if (e + c) % 2 else -1
+            while True:                                             # two tracks for the larger clusters
+                hs = [(rng.uniform(-150, 150), rng.uniform(-150, 150), rng.uniform(200, 320),
+                       sg * hel * rng.uniform(170, 300), rng.uniform(0, 6)) for sg in ((1, -1) if n > 36 else (1,))]
+                hx, m = _mpr_cluster(rng, n, hs)
+                if m.all():
+                    break
+            for k in keys:
+                h[k][e, at:at + n] = hx[k]
+            mem[e, c, at:at + n] = True
+            order[e, c, at:at + n] = np.arange(n) * 3 + 7               # the TimeCluster order: slot order
+            local = {k: h[k][e] for k in keys}
+            want[e, c] = ref.find_helices_in_tc(local, list(range(at, at + min(n, 48))), s)
+            at += n
+    dt = jnp.float64 if x64 else jnp.float32
+
+    def fn(h, mem, order):
+        hh = {k: (v.astype(mpr.F32) if k not in ("nsh", "upanel") else v.astype(jnp.int32)) for k, v in h.items()}
+        with mpr.strict(hh["upanel"]):
+            cc = jax.tree.map(lambda a: jnp.broadcast_to(jnp.asarray(a), (E, C)), mpr.NO_CC)
+            return mpr._clusters(hh, mem, order, cc, s)
+    with jax.enable_x64(x64):
+        hin = {k: jnp.asarray(v, dt if v.dtype == np.float32 else jnp.int32) for k, v in h.items()}
+        per, idx, ovf, fb = jax.tree.map(np.asarray, jax.jit(fn)(hin, jnp.asarray(mem), jnp.asarray(order)))
+    assert idx.shape[-1] == 48 and not fb.any()
+    assert ovf.tolist() == [0, 1, 0]
+    kept = 0
+    for (e, c), w in want.items():
+        w = w + [None] * (s["niter"] - len(w))
+        for it, r in enumerate(w):
+            assert bool(per["ok"][e, c, it]) == (r is not None), (e, c, it)
+            if r is None:
+                continue
+            kept += 1
+            got = sorted(idx[e, c][np.flatnonzero(per["mask"][e, c, it])].tolist())
+            assert int(per["hel"][e, c, it]) == r["hel"] and int(per["nsh"][e, c, it]) == r["nsh"], (e, c, it)
+            assert got == r["hits"], (e, c, it)
+            for k in ("x", "y", "r", "fa", "fb", "fbt"):
+                g, q = np.float32(per[{"x": "cx", "y": "cy"}.get(k, k)][e, c, it]), np.float32(r[k])
+                assert g == q, f"{e} {c} {it} {k}: {g!r} != {q!r}"
+    assert kept >= 4
+
+
+def test_mpr_cluster_with_calo_cluster_matches_the_stock_walk():
+    """As test_mpr_cluster_matches_the_stock_walk, with the time cluster's calo cluster in the finder where stock uses
+    it (energyDep > CaloClusterMinE: the circle's and helix's straw-hit counts with CaloClusterWeight, init_dzdp's
+    count, the z-phi and z-t fits): calo clusters on the helix at the calorimeter z, off it, and below the energy cut."""
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+    sys_path = str(Path(__file__).parent)
+    if sys_path not in sys.path:
+        sys.path.insert(0, sys_path)
+    import mpr_reference as ref
+    from trigger.device import mpr
+    s = mpr.settings(MPR_CFG)
+    rng = np.random.default_rng(37)
+    L = 48
+    cases, ccs = [], []
+    for c in range(16):
+        hel = 1 if c % 2 else -1
+        cx, cy, R, lam, fz0 = (rng.uniform(-150, 150), rng.uniform(-150, 150), rng.uniform(200, 320),
+                               hel * rng.uniform(170, 300), rng.uniform(0, 6))
+        cases.append(_mpr_cluster(rng, L, [(cx, cy, R, lam, fz0)], order="random" if c % 3 == 0 else "tc"))
+        zc = 1780.0 + rng.normal(0, 30)                          # the calorimeter front face, tracker frame
+        ph = fz0 + zc / lam + (0.0 if c % 4 else rng.uniform(0.5, 2.0))   # every 4th off the helix in phi
+        tx, ty = cx + R * np.cos(ph) + rng.normal(0, 5), cy + R * np.sin(ph) + rng.normal(0, 5)
+        ccs.append({"on": bool(c % 8 != 5), "cogx": float(tx) + 1e-3, "cogy": float(ty) - 1e-3, "tx": float(tx),
+                    "ty": float(ty), "tz": float(zc), "time": np.float32(600 + zc / 250 + rng.normal(0, 1))})
+    hs = {k: jnp.asarray(np.stack([c[0][k] for c in cases])) for k in cases[0][0]}
+    ms = jnp.asarray(np.stack([c[1] for c in cases]))
+    cs = {k: jnp.asarray(np.array([c[k] for c in ccs])) for k in ccs[0]}
+    cs["time"] = cs["time"].astype(jnp.float32)
+
+    def one(h, m, cc):
+        with mpr.strict(h["upanel"]):
+            return mpr._cluster(h, m, s, cc)
+    got = jax.tree.map(np.asarray, jax.jit(jax.vmap(one))(hs, ms, cs))
+    kept = with_calo = 0
+    for c, (h, m) in enumerate(cases):
+        want = ref.find_helices_in_tc(h, list(np.flatnonzero(m)), s, ccs[c])
+        want += [None] * (s["niter"] - len(want))
+        for it, w in enumerate(want):
+            assert bool(got["ok"][c, it]) == (w is not None), (c, it)
+            if w is None:
+                continue
+            kept += 1
+            with_calo += ccs[c]["on"]
+            assert int(got["hel"][c, it]) == w["hel"] and int(got["nsh"][c, it]) == w["nsh"], (c, it)
+            assert sorted(np.flatnonzero(got["mask"][c, it]).tolist()) == w["hits"], (c, it)
+            for k in ("x", "y", "r", "fa", "fb", "fbt"):
+                g, r = np.float32(got[{"x": "cx", "y": "cy"}.get(k, k)][c, it]), np.float32(w[k])
+                assert g == r, f"{c} {it} {k}: {g!r} != {r!r}"
+    assert kept >= 8 and with_calo >= 5
+
+
+def test_mpr_merge_with_calo_clusters_matches_merge_helices():
+    """mpr._merge against the MergeHelices list-erase loop: overlapping seeds from time clusters with and without a
+    calo cluster (UseCalo: the seed with one wins before the straw-hit counts and chi-squared), UseCalo false, and no
+    calo information (every seed without one)."""
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+    sys_path = str(Path(__file__).parent)
+    if sys_path not in sys.path:
+        sys.path.insert(0, sys_path)
+    import mpr_reference as ref
+    from trigger.device import mpr
+    rng = np.random.default_rng(41)
+    H, n = 48, 10
+    checked = calo_decided = 0
+    for t in range(60):
+        nsh = rng.integers(1, 3, H)
+        base = rng.random(H) < 0.6
+        masks = np.stack([base ^ (rng.random(H) < rng.uniform(0.0, 0.4)) for _ in range(n)])
+        chi = rng.uniform(0, 20, n).astype(np.float32)
+        hc = rng.random(n) < 0.4
+        ok = rng.random(n) < 0.85
+        for usecalo, hcin in ((True, hc), (False, hc), (True, None)):
+            ms = {**mpr.merge_settings({"deltanh": int(rng.integers(2, 8))}), "usecalo": usecalo}
+            got = jax.jit(lambda m, c, o, hh: mpr._merge({"nsh": jnp.asarray(nsh)}, o, m, c, ms, hh))(
+                jnp.asarray(masks), jnp.asarray(chi), jnp.asarray(ok), None if hcin is None else jnp.asarray(hcin))
+            want = ref.merge_helices(nsh, masks, chi, np.zeros(n, bool) if hcin is None else hcin, ok, ms)
+            assert np.flatnonzero(np.asarray(got)).tolist() == sorted(want), (t, usecalo, hcin is None)
+            checked += 1
+        nocalo = ref.merge_helices(nsh, masks, chi, hc, ok, {**ms, "usecalo": False})
+        calo_decided += sorted(nocalo) != sorted(ref.merge_helices(nsh, masks, chi, hc, ok, {**ms, "usecalo": True}))
+    assert checked == 180 and calo_decided >= 5
+
+
+def test_mpr_divisions_by_a_scalar_are_ieee():
+    """mpr._div divides by a broadcast scalar and by a constant as the C++ IEEE division does, in float32 and
+    float64 (XLA compiles the plain division as a reciprocal product, an ulp off in about a third of the cases):
+    the z-phi line's (z - fb) / fa, the loop count's / 6.283185 and the Compton bin's / ClusteringPhiBin."""
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+    from trigger.device import mpr
+    rng = np.random.default_rng(3)
+    z = rng.uniform(-1600, 1600, 4096).astype(np.float32)
+    fa = np.float32(187.3)
+    phi = rng.uniform(0, 6.28318, 4096).astype(np.float32)
+
+    w = z / np.float32(100.0)                                   # loop-count arguments, a few loops
+
+    def fn(z, fa, phi, w):
+        with mpr.strict(jnp.zeros(2, jnp.int32)):
+            return (mpr._div(z, fa), mpr._div(z.astype(jnp.float64), 6.283185), mpr._div(phi, np.float32(0.1)),
+                    mpr._loops(w))
+    q, r, b, nl = jax.device_get(jax.jit(fn)(z, fa, phi, w))
+    assert np.array_equal(q, z / fa)
+    assert np.array_equal(r, z.astype(np.float64) / 6.283185)
+    assert np.array_equal(b, phi / np.float32(0.1))
+    x = w.astype(np.float64) / 6.283185
+    assert np.array_equal(nl, np.where(np.abs(x - np.trunc(x)) >= 0.5, np.trunc(x) + np.sign(x), np.trunc(x)))

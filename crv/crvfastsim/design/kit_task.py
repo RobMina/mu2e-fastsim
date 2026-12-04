@@ -79,6 +79,12 @@ DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "i
 # dev10m/dev60m: device CRY Run 2 + device overburden (design.device_sample, float64), 10M / 60M CRY events
 SAMPLES = {"run2_ce_proxy_v1": "run2_ce_proxy_v1.npz", "run2_ce_entry_v1": "run2_ce_entry_v1.npz",
            "run2_ce_entry_dev10m_v1": "run2_ce_entry_dev10m_v1.npz", "run2_ce_entry_dev60m_v1": "run2_ce_entry_dev60m_v1.npz"}
+# sha256 of each sample file, for the mounted (EAF) route, which has no endpoint shell to fingerprint it at submit:
+# the job checks its file against this pin (the Slurm route pins the fingerprint it takes at submit instead)
+SAMPLE_SHA256 = {"run2_ce_proxy_v1": "d89093f32a1b0b9104d8d5c2c6718f975bf90f97fb1be65761e5d74b1cd10868",
+                 "run2_ce_entry_v1": "3f7239d0cc8383650bd622fdee1fb8f3b9d14bead2ccd6675c6a23d4438a4230",
+                 "run2_ce_entry_dev10m_v1": "3c3768134278f7503b9f7f664bbc77f3876fed2f94e7fc6d366277095741e6a0",
+                 "run2_ce_entry_dev60m_v1": "493bd882ba96d876c279f0aa8dfbed2f001e26d10e5262548324aeea664c4fe7"}
 METRICS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncovered_fraction", "stopped_fraction",
            "deadtime_rate_ratio",
            "ly_margin", "cost", "cost_scint", "cost_channels", "cost_absorber", "cost_fiber", "n_muons", "n_bars",
@@ -284,10 +290,32 @@ def run(argv=None):
     return 0
 
 
-def register(tasks, task_cls, resources_cls, delegates=None):
-    """Add crv_design to a fastsimkit TASKS dict; with `delegates`, its Slurm-over-SSH handler (kit_uva)."""
+def mounted_body(code_pin, tables):
+    """The job body on an endpoint that mounts FNAL storage (EAF): the shared code checkout (code_pin: the kit's
+    _CODE_PIN refuses uncommitted changes and records the commit), the Run 2 tables fetched into tmpfs and deleted on
+    exit (tables: the kit's _TABLES block; out/cleanup.txt is required by results), the sample read from
+    <fnal_data>/crv_design/ and checked against SAMPLE_SHA256, then the same run as the Slurm route."""
+    cases = "".join(f'  {k}) MU=@fnal_data@/crv_design/{SAMPLES[k]}; SHA={SAMPLE_SHA256[k]};;\n' for k in SAMPLES)
+    run = BODY.replace("MU=@sample_path@\n", "").replace("@sample_sha256@", "$SHA")
+    return ("@runtime_a@" + code_pin + "export JAX_PLATFORMS=cpu OMP_NUM_THREADS=2\n"
+            + tables.replace("@tables@", " ".join(TABLES))
+            + "case @p_sample@ in\n" + cases + '  *) echo "unknown sample"; exit 2;;\nesac\n' + run)
+
+
+def _check(params):
+    from . import kit_uva
+    kit_uva.validate(params)
+
+
+def register(tasks, task_cls, resources_cls, delegates=None, mounted=None):
+    """Add crv_design to a fastsimkit TASKS dict; with `delegates`, its Slurm-over-SSH handler (kit_uva). mounted: the
+    kit's {"code_pin", "tables"} shell blocks for the mounted (EAF) body (default: read from mu2efastsim.endpoints.kit)."""
+    if mounted is None:
+        from mu2efastsim.endpoints import kit
+        mounted = {"code_pin": kit._CODE_PIN, "tables": kit._TABLES}
     tasks["crv_design"] = task_cls(params=PARAMS, metrics=METRICS, resources=resources_cls(**RESOURCES),
-                                   body=BODY, defaults=dict(DEFAULTS))
+                                   body=mounted_body(mounted["code_pin"], mounted["tables"]), defaults=dict(DEFAULTS),
+                                   check=_check)
     if delegates is not None:
         from . import kit_uva
         delegates["crv_design"] = kit_uva.Delegate

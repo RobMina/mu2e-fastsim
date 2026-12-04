@@ -65,6 +65,7 @@ ORDER_NONE = np.int32(2 ** 30)                     # timecluster's order key of 
 DETECTOR_SYSTEM_Z0 = 10171.0                       # mu2e.detectorSystemZ0 (geom_run1_a.txt), mm
 OVF_HITS, OVF_SLOTS = 1, 2
 MAX_NSH = 8                                        # ComboHit::MaxNCombo: straw hits per panel hit
+STATUS_SAVED = 0x400CF                             # HelixSeed status bits common to every saved seed (see _one_tc)
 _INF = np.float32(np.inf)
 
 
@@ -812,27 +813,30 @@ def _fit_helix(h, st, go, S):
 
     def outer(c):
         st, niter, _, fzch, first = c
-        st, _, xych, _ = jax.lax.while_loop(lambda c: c[3] | (c[0]["cok"] & (c[1] < mx) & c[2]), xy_body,
-                                            (st, I32(0), jnp.bool_(True), jnp.bool_(True)))
+        st, nxy, xych, _ = jax.lax.while_loop(lambda c: c[3] | (c[0]["cok"] & (c[1] < mx) & c[2]), xy_body,
+                                              (st, I32(0), jnp.bool_(True), jnp.bool_(True)))
         low = st["nxysh"] < S["minnsh"]
         st = {**st, "cok": st["cok"] & ~low}
+        # TrkFitFlag::circleConverged: set / cleared on every outer pass that keeps circleOK
+        st = {**st, "ccv": jnp.where(st["cok"], nxy < mx, st["ccv"])}
         niter = jnp.where(low, mx, niter)
         doz = st["cok"]
-        stz, _, fzc, _ = jax.lax.while_loop(lambda c: c[3] | (c[0]["pok"] & (c[1] < mx) & c[2]), fz_body,
-                                            (st, I32(0), jnp.bool_(False), doz))
+        stz, nfz, fzc, _ = jax.lax.while_loop(lambda c: c[3] | (c[0]["pok"] & (c[1] < mx) & c[2]), fz_body,
+                                              (st, I32(0), jnp.bool_(False), doz))
         lowz = doz & (stz["nzphish"] < S["minnsh"])
         stz = {**stz, "pok": stz["pok"] & ~lowz}
+        stz = {**stz, "pcv": jnp.where(stz["pok"], nfz < mx, stz["pcv"])}          # TrkFitFlag::phizConverged
         st = _w(doz, stz, st)
         fzch = jnp.where(doz, fzc, fzch)
         niter = jnp.where(lowz, mx, niter) + 1
         return st, niter, fzch | xych, fzch, jnp.bool_(False)
 
-    st, _, _, _, _ = jax.lax.while_loop(
+    st, niter, _, _, _ = jax.lax.while_loop(
         lambda c: c[4] | (_good_helix(c[0], S) & (c[1] < mx) & c[2]), outer,
         (st, I32(0), jnp.bool_(True), jnp.bool_(True), go))
     hok = go & _good_helix(st, S) & st["cok"] & st["pok"]
     st = _w(hok, _update_t0(h, st, S), st)
-    return {**st, "hok": hok}
+    return {**st, "hok": hok, "hcv": hok & (niter < mx)}                         # TrkFitFlag::helixConverged
 
 
 # --- one time cluster -------------------------------------------------------------------------------------------------
@@ -849,7 +853,8 @@ def _one_tc(h, S):
           "radius": np.float32(-1), "lam": np.float32(0), "fz0": np.float32(0), "chi2xy": np.float32(0),
           "chi2zphi": np.float32(0), "cinit": jnp.bool_(False), "cok": jnp.bool_(False),
           "pinit": jnp.bool_(False), "pok": jnp.bool_(False), "hok": jnp.bool_(False), "nxysh": I32(0),
-          "nzphish": I32(0), "t0": _d(h["t0"]), "t0err": _d(h["t0err"]), "hel": I32(0)}
+          "nzphish": I32(0), "t0": _d(h["t0"]), "t0err": _d(h["t0err"]), "hel": I32(0),
+          "ccv": jnp.bool_(False), "pcv": jnp.bool_(False)}
     st, nt0 = _fit_circle(h, st, S["tcon_init"], go, S)
     go2 = go & st["cok"]
     sts = jax.tree.map(lambda a: jnp.stack([a, a]), st)
@@ -867,6 +872,10 @@ def _one_tc(h, S):
                      jnp.where(pas[0], 0, 1))
     sel = jax.tree.map(lambda a: a[pick], {**r, "mask": mask, "edep_avg": edep})
     sel["ok"] = go2 & jnp.any(pas)
+    # HelixSeed::_status of a saved seed: hitsOK, circleOK, phizOK, helixOK, circleInit, phizInit and bit 18 (the
+    # constant 0x400CF of every saved stock seed), plus the three convergence bits of fitHelix
+    sel["status"] = (STATUS_SAVED | jnp.where(sel["ccv"], 1 << 8, 0) | jnp.where(sel["pcv"], 1 << 9, 0)
+                     | jnp.where(sel["hcv"], 1 << 10, 0)).astype(I32)
     sel["dropped"] = jnp.sum(r["hok"] & ~pas).astype(I32)
     sel["ntrip0"] = nt0
     return sel
@@ -960,7 +969,7 @@ def _helices(ph, tc, cl, S, K, NH, B):
     ok = jnp.arange(K)[None, :] < jnp.minimum(nseed, K)[:, None]
     tk = lambda a: a[rows, src]
     out = {k: jnp.where(ok, tk(r[k]), jnp.zeros((), r[k].dtype)) for k in (
-        "t0", "t0err", "rcent", "fcent", "radius", "lam", "fz0", "chi2xy", "chi2zphi", "edep_avg", "hel")}
+        "t0", "t0err", "rcent", "fcent", "radius", "lam", "fz0", "chi2xy", "chi2zphi", "edep_avg", "hel", "status")}
     out["lambda"] = out.pop("lam")
     out["helicity"] = out.pop("hel")
     out["edep"] = out["edep_avg"]
@@ -997,6 +1006,8 @@ def helices(ph, tc, cl, S, K=K_SEEDS, NH=TC_HITS, B=LANES):
     ft = F64 if jax.config.jax_enable_x64 else F32
     with strict(ph["ncombo"]):
         out, diag = _helices(ph, tc, cl, S, K, NH, B)
+        if ft == F32:                                    # TrkT0's double t0 for the fit lanes, as 32-bit words
+            out["t0_bits"] = jax.lax.bitcast_convert_type(out["t0"].astype(F64), jnp.uint32)
     conv = lambda v: v.astype(ft) if jnp.issubdtype(v.dtype, jnp.floating) else \
         (v.astype(I32) if v.dtype == I64 else v)
     return {k: conv(v) for k, v in out.items()}, diag
@@ -1051,7 +1062,7 @@ def merge(seeds, H, S, fz):
     of the UseCalo comparison. H is the panel-hit axis length, fz the face z of the hit ratio."""
     ft = F64 if jax.config.jax_enable_x64 else F32
     with strict(seeds["nsh"]):
-        sd = {k: v for k, v in seeds.items() if k not in ("overflow", "nseeds")}
+        sd = {k: v for k, v in seeds.items() if k not in ("overflow", "nseeds", "t0_bits")}
         sd = {k: (_f(v) if jnp.issubdtype(v.dtype, jnp.floating) and k not in ("t0", "t0err") else v)
               for k, v in sd.items()}
         sd["t0"] = _d(sd["t0"])
@@ -1063,6 +1074,8 @@ def merge(seeds, H, S, fz):
             return o
 
         out = jax.vmap(one)(sd)
+        if "t0_bits" in seeds:                           # the same slots: the seeds' double t0 words, unrounded
+            out["t0_bits"] = seeds["t0_bits"]
     conv = lambda v: v.astype(ft) if jnp.issubdtype(v.dtype, jnp.floating) else \
         (v.astype(I32) if v.dtype == I64 else v)
     return {k: conv(v) for k, v in out.items()}

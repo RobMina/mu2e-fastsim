@@ -75,6 +75,7 @@ Where each workflow writes it:
 | W7 | the timer report only (the device chain has no command) |
 | W8 | `trigger.device.run decide`: the decide JSON |
 | W9 | `crvfastsim.design evaluate`: the metrics JSON (`approximations`) |
+| W10 | not yet: the chain has no command; `cosmicfastsim.weights.run_muon(scheme=)` takes the level |
 
 Every workflow also writes the entry to the timer report.
 
@@ -89,7 +90,7 @@ python3 -m mu2efastsim.approximations crvfastsim --record W5 --approx-preset fid
 The table is generated from the declarations; a test keeps it in sync. To regenerate it:
 
 ```bash
-python3 -m mu2efastsim.approximations beamfastsim crvfastsim crvfastsim.design calofastsim mixing trigger
+python3 -m mu2efastsim.approximations beamfastsim crvfastsim crvfastsim.design calofastsim mixing trigger cosmicfastsim
 ```
 
 The alternative column says what gives the stock result. For an approximation with no switch, it gives the stock
@@ -110,6 +111,9 @@ behaviour and any stock-art route outside the chain's levels:
 | W1 | `highland_gaussian_scattering` (no switch) | always on | - | no level | Gaussian Highland, no single-scattering tails (stock: Geant4 Urban MSC) | - |
 | W1 | `stopped_pion_and_capture_products` (no switch) | always on | - | no level | stopped-pion daughters, muon capture and decay electrons not produced | - |
 | W1 | `ds_layer_physics` (no switch) | always on | - | no level | thin-plane foils with per-layer Highland and restricted loss (stock: Geant4 in the foil geometry) | - |
+| W10 | `secondary_weights`: weights of the muons' hard secondaries (muIoni, muBrems, muPairProd above the secondary cut): split (W1, upstream's Mu2eG4ProcessCopier copies per G4Region with its maxEnergy rule and the two decay streams), forced (W2, one forced interaction per process and region crossing at weight the integral of the rate, the analog secondaries there dropped), or analog (every interaction once) | split, forced, analog | forced | split | none: Production's split stage 2 (S2ResamplerSplitMain / MuDIF + FamilySplitSource); stock S2Resampler is the analog level | cosmicfastsim.weights.run_muon(scheme=) |
+| W10 | `photonuclear_secondaries` (no switch) | always on | - | no level | muon photonuclear interactions change the muon at their mean loss and make no secondaries (stock: G4MuonVDNuclearModel final states) | - |
+| W10 | `muon_secondaries_below_cut` (no switch) | always on | - | no level | muon secondaries below the 80 MeV soft-kill energy are not made, also in the calorimeter region where stock keeps them | - |
 | W2-W4 | `calo_albedo`: tracker returns from the calorimeter (backscatter): sampled from a Geant4-built library, or none; the NumPy tracker has no albedo | library, none | none | library | none: Geant4 transport through the calorimeter; no stock path in the chain (the library is built from it) | cetracker --albedo (device tracker); DeviceChain(albedo=) |
 | W2-W4 | `straw_wall`: straw wall material: counted only on chords that cross the gas (default), or the complete outer-minus-gas wall with wall-only chords | gas_chords, complete | gas_chords | complete | none: Geant4 straw walls; the complete wall is the closer model | cetracker --complete-outer-wall; DeviceChain(complete_outer_wall=) |
 | W2-W4 | `tracker_rows`: the response layer's StrawGasStep rows per track (nrow): from the tracker and albedo transport (default), or drawn from a library of the default chain's rows per (|p|, tan dip, r_max) cell of the entry helix, without the tracker transport (track observables only: no steps, digis or delta rays) | transported, sampled | transported | transported | none: Geant4 tracker steps; the transported rows are the closer model (the library is built from them) | DeviceChain(nrow_library=); bench entry cetracker:bench_run (not the cetracker CLI, which writes steps) |
@@ -245,3 +249,5 @@ behaviour and any stock-art route outside the chain's levels:
     slot). Clusters bitwise identical run twice and after a fresh compile, both dtypes.
   - **Caveat:** on a second look at already-used held-out files the nearest rule flagged the cluster count per event
     on the front population (chi2/ndf 7.22, threshold 3.08); not seen on the development files or the fresh split.
+
+- **W10.** `secondary_weights` changes no expectation: `split` reproduces upstream's split stage 2 (copies per G4Region, the maxEnergy rule, the main and decay streams, one family per copied secondary), `forced` forces one interaction per process and region crossing at weight the integral of the rate (the analog secondaries there dropped), and `analog` makes every interaction once. They differ in variance per muon and in the number of family events (cosmic/tests/test_weights.py checks the expectations and that `forced` has the lowest variance). The two fixed entries become switches when the photonuclear secondaries and the soft secondaries in the calorimeter region are added.
