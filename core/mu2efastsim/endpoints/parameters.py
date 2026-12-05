@@ -158,8 +158,9 @@ def schema(task: str, names) -> dict[str, Parameter]:
                 specs[key] = number(0, 1 if key == "cross_talk" else None, optional=True, role="calibration",
                                     unit="V" if key in ("min_voltage", "wf_noise") else "1")
     elif task == "crv_design":
-        from crvfastsim.design.kit_task import (ABSORBER_MATERIALS, COINC_GROUPS, PLACE_POLICIES, PROFILES,
-                                                    SAMPLES, TABLE_MODES, TIME_WINDOWS, WINDOW_SECTORS)
+        from crvfastsim.design.kit_task import (ABSORBER_MATERIALS, COINC_GROUPS, DEADTIME_CALIBRATIONS,
+                                                    DEADTIME_RUNGS, PLACE_POLICIES, PROFILES, SAMPLES, TABLE_MODES,
+                                                    TIME_WINDOWS, WINDOW_SECTORS)
 
         def knob(kind, lo, hi, unit):   # empty = the stock value of each sector
             return Parameter(kind, unit, "physics_design", lo, hi, allow_empty=True)
@@ -199,7 +200,12 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  # the side / top sectors' windows (empty = stock 10 / 20 ns)
                  "time_window": Parameter("string", role="scenario", choices=TIME_WINDOWS, allow_empty=True),
                  **{k: Parameter("number", "ns", "scenario", 0, 1000, exclusive_minimum=True, allow_empty=True)
-                    for k in WINDOW_SECTORS}}
+                    for k in WINDOW_SECTORS},
+                 # the stock deadtime ladder's per-sector, per-k calibration (endpoint-resident; empty = the rate
+                 # model alone) and its rung
+                 "deadtime_calibration": Parameter("string", role="calibration", choices=tuple(DEADTIME_CALIBRATIONS),
+                                                   allow_empty=True),
+                 "deadtime_rung": Parameter("string", role="calibration", choices=DEADTIME_RUNGS)}
     else:
         raise ValueError(f"fastsimkit: task {task!r} has no parameter schema")
     if task in SCALED_TASKS:
