@@ -444,7 +444,7 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     if cfg.optics.table_mode == "native":
         out["native_table_substitutions"] = dict(ctx.native_substitutions)
         out["profile"] = design.profile
-    for k_ in ("deadtime", "deadtime_sector", "calibration_source"):
+    for k_ in ("deadtime", "deadtime_sector", "deadtime_group", "k_source", "calibration_source"):
         if k_ in dt:
             out[k_] = dt[k_]
     return out

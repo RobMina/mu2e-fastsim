@@ -283,6 +283,31 @@ def test_deadtime_calibration_and_absorber(counters):
     assert hot["deadtime"] > 0.25 and hot["deadtime_rate_ratio"] > 3.0
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_deadtime_per_k_calibration(counters, dtype):
+    """Schema 2: the measured stock deadtime at the design's k is used when the layer count is the stock one; a new
+    layer count is extrapolated from the stock k; groups are the Poisson union of their sectors."""
+    ctx = _ctx(counters)
+    cal = {"source": "synthetic", "rung": "standard",
+           "sector": {"A": {"k": {"2": 0.08, "3": 0.06, "4": 0.01}, "f_acc": 0.5},
+                      "B": {"k": {"3": 0.04, "4": 0.005}, "f_acc": 0.5}}}
+    mu = _muons(200)
+    nom = F.evaluate(M.Design(), mu, ctx, calibration=cal, dtype=dtype)
+    assert math.isclose(nom["deadtime"], 1 - 0.94 * 0.96, rel_tol=1e-9)
+    assert nom["deadtime_sector"] == pytest.approx({"A": 0.06, "B": 0.04}, rel=1e-9)
+    assert nom["deadtime_group"] == pytest.approx({"A": 0.06, "B": 0.04}, rel=1e-9)
+    assert nom["k_source"] == {"A": "measured", "B": "measured"}
+    four = F.evaluate(M.Design(coincidence_layers=4), mu, ctx, calibration=cal, dtype=dtype)
+    assert math.isclose(four["deadtime"], 1 - 0.99 * 0.995, rel_tol=1e-9)
+    assert math.isclose(four["deadtime_rate_ratio"],
+                        math.log(0.99 * 0.995) / math.log(0.94 * 0.96), rel_tol=1e-9)
+    five = F.evaluate(M.Design(n_layers=5), mu, ctx, calibration=cal, dtype=dtype)
+    assert five["k_source"] == {"A": "extrapolated", "B": "extrapolated"} and 0 < five["deadtime"] < 1
+    old = F.evaluate(M.Design(), mu, ctx, calibration={"source": "s", "deadtime": {"A": 0.06, "B": 0.04}},
+                     dtype=dtype)
+    assert math.isclose(old["deadtime"], nom["deadtime"], rel_tol=1e-12)
+
+
 def test_cli_geometry_and_evaluate(counters, tmp_path, monkeypatch):
     from crvfastsim.design import __main__ as CLI
     out = tmp_path / "g.json"
