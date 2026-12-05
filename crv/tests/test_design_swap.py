@@ -118,7 +118,8 @@ def test_layers_keep_the_stock_footprints(counters, rep):
     lo, hi = _local(sw.dg, b, env.sector)
     old = sw.removed_bars
     olo, ohi = _local(dg0, old, env.sector)
-    stock = [(olo[dg0.layer[old] == j, 1].min(), ohi[dg0.layer[old] == j, 1].max()) for j in range(4)]
+    order = sorted(range(4), key=lambda j: olo[dg0.layer[old] == j, 0].min())     # stock layers from the bottom up
+    stock = [(olo[dg0.layer[old] == j, 1].min(), ohi[dg0.layer[old] == j, 1].max()) for j in order]
     n = rep.n_layers
     for j in range(n):
         r = sw.dg.layer[b] == j
