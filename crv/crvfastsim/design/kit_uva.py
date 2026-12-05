@@ -144,9 +144,12 @@ class CrvDesignJob:
                 f'CODE={code}; MUD=$(dirname "$(readlink -f @sample_path@)")\n'
                 f'A() {{ apptainer exec --cleanenv --env "{env}" -B "$M2FS_OUT" -B "$CODE" --pwd "$CODE" @sif@ "$@"; }}\n'
                 'echo "host $(hostname) job ${SLURM_JOB_ID:-none} cpus ${SLURM_CPUS_PER_TASK:-?} out $M2FS_OUT"\n')
-        nc = bool(p.get("swap_modules"))   # module swaps: the stock scores, shared by the jobs (swap.nominal)
+        # module swaps: the stock scores (swap.nominal), shared by every job of the kit's work dir (the parent of the
+        # job dir), so only the first job of a configuration computes them
+        nc = bool(p.get("swap_modules"))
         if nc:
-            head += 'NC="$(dirname "$M2FS_OUT")/crv_nominal_cache"; mkdir -p "$NC" || exit 3\n'
+            head += ('NC="$(dirname "$(readlink -f "${M2FS_JOB_DIR:-$(dirname "$M2FS_OUT")}")")/crv_nominal_cache"; '
+                     'mkdir -p "$NC" || exit 3\n')
         rt_t = (f'T() {{ apptainer exec --cleanenv --env "{env},CRVFS_LOOKUP_DIR=$L'
                 + (',CRVFS_NOMINAL_CACHE=$NC' if nc else '') + '" -B "$L" -B "$M2FS_OUT" '
                 '-B "$CODE" -B "$MUD"' + (' -B "$NAT"' if nat else '') + (' -B "$NC"' if nc else '')

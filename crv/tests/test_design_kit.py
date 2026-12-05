@@ -322,7 +322,8 @@ def test_swap_submit(tmp_path):
     assert subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True).returncode == 0
     assert "swap_modules=T4.m6,T4.m7,R2.m3" in body and "n_swap=2 " in body and "rep_stack=split" in body
     assert "--table-mode scaled" in body and "NAT=" not in body
-    assert 'NC="$(dirname "$M2FS_OUT")/crv_nominal_cache"' in body and "CRVFS_NOMINAL_CACHE=$NC" in body
+    assert 'NC="$(dirname "$(readlink -f "${M2FS_JOB_DIR:-$(dirname "$M2FS_OUT")}")")/crv_nominal_cache"' in body
+    assert "CRVFS_NOMINAL_CACHE=$NC" in body
     rec = json.loads((kit.out_root.parent / "crv_design" / "s1.json").read_text())
     assert rec["resources"]["mem_gb"] == KT.RESOURCES_SWAP["mem_gb"]
     site, ep, kit = make(tmp_path / "t")
