@@ -126,7 +126,7 @@ def test_layers_keep_the_stock_footprints(counters, rep):
         if rep.stack == "split":
             want = stock[j // (n // 4)]
         else:
-            f = j * 3 / (n - 1)
+            f = j / (n - 1)
             want = tuple(stock[0][i] + f * (stock[3][i] - stock[0][i]) for i in (0, 1))
         assert lo[r, 1].min() == pytest.approx(want[0], abs=1e-6)
         assert hi[r, 1].max() == pytest.approx(want[1], abs=1e-6)
