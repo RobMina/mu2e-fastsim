@@ -214,7 +214,7 @@ def test_scaled_prisms_at_the_reference_section_equal_native(counters):
     # a smaller prism read on the reference table: light scales with the path (thickness) and the perimeter ratio
     c = S.evaluate({("A", 1): dataclasses.replace(sca, thickness=15.0, width=30.0)}, mu, ctx, cfg, nom=nom,
                    ref_prism=(19.8, 40.0))
-    expect = 15.0 / 19.8 * (S.prism_perimeter(19.8, 40.0) / S.prism_perimeter(15.0, 30.0)) ** cfg.alpha_g
+    expect = 15.0 / 19.8 * (S.prism_perimeter(19.8, 40.0) / S.prism_perimeter(15.0, 30.0)) ** cfg.optics.alpha_g
     assert c["ly_ratio"] / b["ly_ratio"] == pytest.approx(expect, rel=1e-4)
 
 
