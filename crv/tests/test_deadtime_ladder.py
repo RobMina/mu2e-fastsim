@@ -117,3 +117,23 @@ def test_factorised_sector_rung():
     assert ev["E1"] == pytest.approx(0.5)
     f = S.factorised({"R1": 0.0, "T3": 0.25, "E1": 0.5, "U": 0.25}, red)
     assert f["sector"]["E1"] == pytest.approx(0.25) and f["total"] == pytest.approx(0.75)
+
+
+def test_sector_assignment_along_long_counters(tmp_path):
+    """Positions anywhere along a counter (metres from its centre) go to that counter's sector; no type match: -1."""
+    import importlib.util
+    from pathlib import Path
+    from crvfastsim.deadtime.sectors import SectorMap
+    spec = importlib.util.spec_from_file_location("td", Path(__file__).with_name("test_design.py"))
+    td = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(td)
+    p = tmp_path / "crv_counters_types.txt"
+    p.write_text(td.COUNTERS + "int crs.sectorTypeA = 1;\nint crs.sectorTypeB = 1;\n")
+    sm = SectorMap(str(p))
+    rng = np.random.default_rng(2)
+    b = rng.integers(0, len(sm.bar_sector), 400)
+    u = rng.uniform(-0.95, 0.95, (400, 3))
+    pts = sm.center[b] + u * sm.halflen[b]                       # inside the counter, anywhere along it
+    got = sm.assign(pts, np.ones(400, np.int64), frame="mu2e")
+    assert (got == sm.bar_sector[b]).all()
+    assert (sm.assign(pts[:5], np.full(5, 7), frame="mu2e") == -1).all()
