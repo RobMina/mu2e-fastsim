@@ -32,6 +32,14 @@ float64 give identical vetoes on the test samples.
 - `sectors.SectorMap(counters_file).annotate(coinc)` adds the sector of each coincidence (the ntuple has only its
   sector type and PE-weighted position, in the detector frame) and the stock k of that sector.
 
+## Design API
+
+`crvfastsim.deadtime.api.evaluate(design, ctx, calibration, rung="qualB")` returns the deadtime of a design point
+without a muon sample: `deadtime`, `deadtime_sector`, `deadtime_group` (by `crs.sectorType`), `k_source`,
+`rate_ratio` and the rung. `calibration` is a schema-2 block (`design.md`), a JSON path, or the output of
+`python -m crvfastsim.deadtime.scan OUT.json SKIMS... --counters FILE`, which holds one block per rung. Placed
+layouts go through `design.fom.evaluate(..., calibration=...)`, which gives the same deadtime keys.
+
 ## Status
 
 The ladder reproduction on the full stock sample, the per-sector and per-k calibration it produces for

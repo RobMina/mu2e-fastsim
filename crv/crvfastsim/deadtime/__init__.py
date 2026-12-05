@@ -7,6 +7,8 @@ PE/cluster thresholds of the last rung.
 - ``ladder``: the selection, the veto rule and its rungs; vectorised, float32 or float64.
 - ``nts``: EventNtuple skim (uproot) to the flat arrays ``ladder`` reads.
 - ``sectors``: coincidence position and sector type to a sector name, from an Offline counters file.
+- ``scan``: definition scan of the ladder and the schema-2 calibration it yields.
+- ``api``: deadtime of a design point from that calibration (``design.deadtime`` rate model).
 
 See ``crv/docs/deadtime-mc.md``.
 """

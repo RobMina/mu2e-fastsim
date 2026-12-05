@@ -412,6 +412,22 @@ double crs.sectorTypeR2F = 1;
     assert V.group_index(["R1", "R2", "T1", "R2F"], g).tolist() == [0, 0, 2, 0]
 
 
+@pytest.mark.parametrize("design", [M.Design(), M.Design(coincidence_layers=4), M.Design(n_layers=5)])
+def test_deadtime_api_matches_fom(counters, design):
+    """crvfastsim.deadtime.api (no muons) gives fom.evaluate's deadtime; scan outputs select the rung's block."""
+    from crvfastsim.deadtime import api
+    ctx = _ctx(counters)
+    block = {"source": "synthetic", "rung": "qualB",
+             "sector": {"A": {"k": {"3": 0.06, "4": 0.01}}, "B": {"k": {"3": 0.04, "4": 0.005}}}}
+    scan_out = {"calibration": {"standard": dict(block, rung="standard"), "qualB": block}}
+    a = api.evaluate(design, ctx, scan_out, rung="qualB")
+    f = F.evaluate(design, _muons(200), ctx, calibration=block)
+    assert a["rung"] == "qualB" and a["deadtime"] == pytest.approx(f["deadtime"], rel=1e-12)
+    assert a["deadtime_group"] == pytest.approx(f["deadtime_group"], rel=1e-12) and a["k_source"] == f["k_source"]
+    with pytest.raises(ValueError):
+        api.load_calibration({"calibration": {"standard": block}}, rung="none")
+
+
 def test_deadtime_groups_from_sector_type():
     """Deadtime groups follow crs.sectorType, not the name: a placed segment or filler joins its parent's type."""
     text = """vector<string> crs.sectorNames = {"R1", "R1s90", "T4F", "X1", "Z1"};
