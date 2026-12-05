@@ -35,6 +35,10 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
   coinc_groups  empty = every sector searched alone for coincidences (as before); "sector_type": Offline's
                 CrvCoincidenceFinder grouping, every sector searched with the others of its crs.sectorType, each hit
                 with its own sector's cuts (fom.sector_type_groups; placed fillers join their parent's group)
+  time_window   empty = no coincidence time window (as before); "stock": the finder's time window on the layer
+                pulse times (veto.TimeWindowConfig, calibrated defaults), each sector's maxTimeDifference
+  window_side, window_top  ns, with time_window stock: the window of the side (R, L) or top (T) sectors and their
+                placed fillers; empty = the stock 10 / 20 ns
 Metrics: METRICS (inefficiency and its error, deadtime_rate_ratio, ly_margin, cost and its four terms, ...); with a
 placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy).
 """
@@ -52,6 +56,8 @@ COST_WEIGHTS = {"cost_w_scint": "scint_m3", "cost_w_channels": "channels", "cost
 PLACE = ("place_policy", "place_stagger_max", "place_clearance", "place_max_trim", "place_max_shift", "place_remedies")
 PLACE_POLICIES = ("first", "each")       # = placement.POLICIES (tested)
 COINC_GROUPS = ("sector_type",)          # coinc_groups values (empty = every sector alone)
+TIME_WINDOWS = ("stock", "offline_mc")  # time_window values (empty = no time window; offline_mc adds the MC terms)
+WINDOW_SECTORS = {"window_side": ("R", "L"), "window_top": ("T",)}   # param -> stock sector-name initials
 DESIGN_STRINGS = ("absorber_material", "profile")   # string-valued module.Design keys
 PROFILES = ("rect", "triangle")                    # = module.PROFILES (tested)
 TABLE_MODES = ("native",)                          # table_mode values (empty = scaled stock tables)
@@ -66,7 +72,7 @@ NATIVE_SETS = {
 }
 FIXED = ("absorber_material", "profile", "interlock", "table_mode",
          "sample", "dtype", "pe_scale", "kappa", "f_acc", "beta", "aging_c1", "aging_ref",
-         "max_muons") + tuple(COST_WEIGHTS) + PLACE + ("coinc_groups",)
+         "max_muons") + tuple(COST_WEIGHTS) + PLACE + ("coinc_groups", "time_window") + tuple(WINDOW_SECTORS)
 PARAMS = KNOBS + FIXED
 DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "interlock": "",
             "table_mode": "",
@@ -74,7 +80,7 @@ DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "i
             "pe_scale": 0.847, "kappa": 1.0, "f_acc": 0.5, "beta": 1.0, "aging_c1": 0.94 ** 5, "aging_ref": 0.86,
             "max_muons": 0, **{k: "" for k in COST_WEIGHTS}, "place_policy": "", "place_stagger_max": 60.0,
             "place_clearance": 3.0, "place_max_trim": 120.0, "place_max_shift": 500.0, "place_remedies": "",
-            "coinc_groups": ""}
+            "coinc_groups": "", "time_window": "", **{k: "" for k in WINDOW_SECTORS}}
 # file names under the endpoint's crv_design data dir: generated lines (v1) or CRV-entry states (design.sample);
 # dev10m/dev60m: device CRY Run 2 + device overburden (design.device_sample, float64), 10M / 60M CRY events
 SAMPLES = {"run2_ce_proxy_v1": "run2_ce_proxy_v1.npz", "run2_ce_entry_v1": "run2_ce_entry_v1.npz",
@@ -106,7 +112,8 @@ BODY = ('MU=@sample_path@\n'
                                                                "aging_c1", "aging_ref", "max_muons"))
         + " --design " + " ".join(f"{k}=@p_{k}@" for k in KNOBS + DESIGN_STRINGS + ("interlock",))
         + " --cost-weights " + " ".join(f"{k}=@p_{k}@" for k in COST_WEIGHTS)
-        + " " + " ".join(f"--{k.replace('_', '-')} @p_{k}@" for k in PLACE + ("coinc_groups",))
+        + " " + " ".join(f"--{k.replace('_', '-')} @p_{k}@" for k in PLACE + ("coinc_groups", "time_window"))
+        + " --windows " + " ".join(f"{k}=@p_{k}@" for k in WINDOW_SECTORS)
         + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}"'
         + ' > "$M2FS_OUT/point.txt" 2>&1 || { tail -20 "$M2FS_OUT/point.txt"; exit 6; }\n'
         'tail -c 400 "$M2FS_OUT/point.txt"\n')
@@ -217,6 +224,33 @@ def coincidence_groups(mode, counters):
     return fom.sector_type_groups(counters)
 
 
+def time_window(mode, pairs):
+    """fom.FomConfig.time_window from the time_window and window_* params: None when empty; "stock" with each
+    sector's max_dt, the window_* values (ns, "k=v" pairs, empty = stock) replacing it in the sectors whose stock
+    parent starts with the param's initials (veto.TimeWindowConfig.type_windows); "offline_mc" the same plus the
+    timing terms only Offline's MC has (veto.OFFLINE_MC: per-FEB digitisation phase, DB offsets), to compare with
+    Offline references."""
+    vals = {}
+    for kv in pairs:
+        k, _, v = kv.partition("=")
+        if k not in WINDOW_SECTORS:
+            raise ValueError(f"crv_design: unknown window param {k!r}")
+        if v not in ("", "None"):
+            vals[k] = float(v)
+            if not vals[k] > 0:
+                raise ValueError(f"crv_design: {k} must be > 0 ns, got {v}")
+    if not mode:
+        if vals:
+            raise ValueError(f"crv_design: {sorted(vals)} need a time_window")
+        return None
+    if mode not in TIME_WINDOWS:
+        raise ValueError(f"crv_design: time_window {mode!r}: expected one of {TIME_WINDOWS} or empty")
+    from . import veto as V
+    extra = V.OFFLINE_MC if mode == "offline_mc" else {}
+    return V.TimeWindowConfig(type_windows=tuple((init, vals[k]) for k, inits in WINDOW_SECTORS.items() if k in vals
+                                                 for init in inits), **extra)
+
+
 def run(argv=None):
     """The job side: evaluate one design point, write eval.json and metrics.json into --out."""
     import argparse
@@ -246,6 +280,8 @@ def run(argv=None):
         p.add_argument("--" + k.replace("_", "-"), type=float, default=DEFAULTS[k])
     p.add_argument("--place-remedies", default="")
     p.add_argument("--coinc-groups", default="", choices=("",) + COINC_GROUPS)
+    p.add_argument("--time-window", default="", choices=("",) + TIME_WINDOWS)
+    p.add_argument("--windows", nargs="*", default=[])
     p.add_argument("--table-mode", default="scaled", choices=("scaled", "native"),
                    help="optics: stock tables scaled to the counter, or the counters' own tables (--native-lookup-dir)")
     p.add_argument("--native-lookup-dir", default="", help="the design counters' own tables (table mode native)")
@@ -268,6 +304,7 @@ def run(argv=None):
                         placement=placement_config(a.place_policy, a.place_stagger_max, a.place_clearance,
                                                    a.place_max_trim, a.place_max_shift, a.place_remedies),
                         coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters))
+    cfg = dataclasses.replace(cfg, time_window=time_window(a.time_window, a.windows))
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
     muons = dict(origin=z["origin"][:n], direction=z["direction"][:n], p=z["p"][:n])

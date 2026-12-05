@@ -65,9 +65,15 @@ def pe_per_arrival(s=SI.SiPMConfig()):
     return fire * active / (1.0 - s.cross_talk)
 
 
+DELAY_STATS = ("mean", "m2", "q10", "q50")   # TableModel.dstat keys: per-bin photon delay moments and quantiles [ns]
+C_MM_NS = 299.792458                          # muon speed (beta = 1) along the chord [mm/ns]
+
+
 @dataclass
 class TableModel:
-    """Arrival probability at SiPM 0 of one lookup table on its (|x|, y, z) scintillation grid."""
+    """Arrival probability at SiPM 0 of one lookup table on its (|x|, y, z) scintillation grid, and (dstat) the
+    per-bin photon delay statistics of the same grid (from_lookup; None for test doubles: arrival times then carry
+    only the propagation along the counter, d * inv_v, with no spread)."""
     name: str
     prob: np.ndarray       # [nx, ny, nz]
     ex: np.ndarray
@@ -78,20 +84,23 @@ class TableModel:
     reflector: int
     fold_x: bool = True    # the table holds |x| (stock); False: signed x (triangular counters)
     fold_y: bool = False   # the table holds |y| (triangular counters: one fiber on the symmetry axis)
+    inv_v: float = 1.0 / 170.0   # inverse signal speed along the counter [ns/mm] (table_propagation for real tables)
+    dstat: dict = None     # DELAY_STATS -> [nx, ny, nz] float64 (delay_stats)
 
     @classmethod
     def from_lookup(cls, L):
         E = L.edges
         nx, ny, nz = len(E["x"]) - 1, len(E["y"]) - 1, len(E["z"]) - 1
         p = L.tables["scint"].prob.astype(np.float64).reshape(nx, ny, nz)
+        inv_v, atten = PH.table_propagation(L)
         return cls(L.name, p, E["x"], E["y"], E["z"], (L.half_thickness, L.half_width, L.half_length),
-                   PH.table_propagation(L)[1], int(L.reflector), bool(E["x"][0] >= 0), bool(E["y"][0] >= 0))
+                   atten, int(L.reflector), bool(E["x"][0] >= 0), bool(E["y"][0] >= 0), float(inv_v),
+                   {k: v.reshape(nx, ny, nz) for k, v in delay_stats(L).items()})
 
     def perimeter(self):
         return 4.0 * (self.half[0] + self.half[1])
 
-    def prob_at(self, x, y, d, dtype=np.float64):
-        """Arrival probability at the SiPM of the -z end for table-frame |x|, y and distance d from that end."""
+    def _bin(self, x, y, d):
         zt = d - self.half[2]
         zlast = 0.5 * (self.ez[-2] + self.ez[-1])
         beyond = zt > zlast
@@ -100,9 +109,68 @@ class TableModel:
         yq = np.abs(y) if self.fold_y else y
         bx, by, bz = (PH.find_bin(self.ex, xq), PH.find_bin(self.ey, yq), PH.find_bin(self.ez, zq))
         ok = (bx >= 0) & (by >= 0) & (bz >= 0)
-        p = np.where(ok, self.prob[np.maximum(bx, 0), np.maximum(by, 0), np.maximum(bz, 0)], 0.0)
-        p = np.where(beyond, p * np.exp(-(zt - zlast) / self.atten), p)
+        return (np.maximum(bx, 0), np.maximum(by, 0), np.maximum(bz, 0)), ok, np.where(beyond, zt - zlast, 0.0)
+
+    def prob_at(self, x, y, d, dtype=np.float64):
+        """Arrival probability at the SiPM of the -z end for table-frame |x|, y and distance d from that end."""
+        b, ok, extra = self._bin(x, y, d)
+        p = np.where(ok, self.prob[b], 0.0)
+        p = np.where(extra > 0, p * np.exp(-extra / self.atten), p)
         return p.astype(dtype)
+
+    def delay_at(self, x, y, d, stat="mean"):
+        """Photon delay statistic (DELAY_STATS; "m2" the second moment) [ns] at the same points as prob_at: the bin's
+        value, beyond the table's length shifted by the extra propagation (extra distance x inv_v)."""
+        b, ok, extra = self._bin(x, y, d)
+        s = extra * self.inv_v
+        if self.dstat is None:                          # test doubles: propagation only, no spread
+            t = (d * self.inv_v).astype(np.float64)
+            return t * t if stat == "m2" else t
+        if stat == "m2":
+            mu = np.where(ok, self.dstat["mean"][b], 0.0)
+            return np.where(ok, self.dstat["m2"][b], 0.0) + 2 * mu * s + s * s
+        return np.where(ok, self.dstat[stat][b], 0.0) + s
+
+
+def delay_stats(L, chunk=1 << 18):
+    """Per-bin photon delay statistics of the scintillation table [N] (float64): mean, second moment and the 10 % and
+    50 % quantiles of the delay (weights index = delay in ns, as the stock sampler draws them; the bin centre i + 0.5
+    for the quantiles' interpolation). With a fibre-emission decay time tau (0 in the v6 tables) the Gamma(n, tau)
+    emission delays are added: mean + E[n] tau, second moment by the variance E[n] tau^2 + Var(n) tau^2, quantiles
+    shifted by E[n] tau. Bins with no weights get 0."""
+    T = L.tables["scint"]
+    n = len(T.prob)
+    out = {k: np.zeros(n) for k in DELAY_STATS}
+    for a in range(0, n, chunk):
+        w = T.delays[a:a + chunk].astype(np.float64)
+        s = w.sum(1)
+        ok = s > 0
+        sn = np.where(ok, s, 1.0)
+        i = np.arange(w.shape[1], dtype=np.float64)
+        mu = (w @ i) / sn
+        m2 = (w @ (i * i)) / sn
+        c = np.cumsum(w, 1) / sn[:, None]
+        for q, key in ((0.1, "q10"), (0.5, "q50")):
+            j = np.argmax(c >= q, axis=1)
+            cprev = np.where(j > 0, c[np.arange(len(j)), np.maximum(j - 1, 0)], 0.0)
+            cj = c[np.arange(len(j)), j]
+            frac = np.where(cj > cprev, (q - cprev) / np.where(cj > cprev, cj - cprev, 1.0), 0.5)
+            out[key][a:a + chunk] = np.where(ok, j + frac, 0.0)
+        out["mean"][a:a + chunk] = np.where(ok, mu, 0.0)
+        out["m2"][a:a + chunk] = np.where(ok, m2, 0.0)
+    tau = float(getattr(L, "fiber_decay_time", 0.0) or 0.0)
+    if tau > 0:
+        e = T.emis.astype(np.float64)
+        es = np.where(e.sum(1) > 0, e.sum(1), 1.0)
+        j = np.arange(e.shape[1], dtype=np.float64)
+        en = (e @ j) / es
+        evar = (e @ (j * j)) / es - en * en
+        mu0 = out["mean"].copy()
+        out["mean"] = mu0 + en * tau
+        out["m2"] = out["m2"] - mu0 ** 2 + (en * tau ** 2 + evar * tau ** 2) + out["mean"] ** 2
+        out["q10"] = out["q10"] + en * tau
+        out["q50"] = out["q50"] + en * tau
+    return out
 
 
 def capture_factor(t, w, d, d_stock, tab, cfg):
@@ -114,16 +182,18 @@ def capture_factor(t, w, d, d_stock, tab, cfg):
 
 
 def expected_pe(local_in, local_out, halflen, p_mu, table, yield_per_mev, d, d_stock, sides, cfg=OpticsConfig(),
-                dtype=np.float64):
+                dtype=np.float64, times=None):
     """[n, 2] expected PE at the -l end (side 0) and the +l end (side 1), summed over the two fibers, for chords from
     local_in to local_out (counter-local thickness, width, length, mm) of counters with half lengths halflen [n, 3];
-    p_mu [n] muon momentum [MeV/c]; sides: the read-out sides (module.readout_sides). Unread sides are 0."""
+    p_mu [n] muon momentum [MeV/c]; sides: the read-out sides (module.readout_sides). Unread sides are 0.
+    times: None, or a DELAY_STATS key: also return the photon arrival time at each end relative to the chord's entry
+    (arrival_moments): (pe, t [n, 2], var [n, 2])."""
     local_in, local_out = np.asarray(local_in, dtype), np.asarray(local_out, dtype)
     halflen = np.asarray(halflen, dtype)
     n = len(local_in)
     out = np.zeros((n, 2), dtype)
     if n == 0:
-        return out
+        return out if times is None else (out, np.zeros((n, 2)), np.zeros((n, 2)))
     path = np.linalg.norm(local_out - local_in, axis=1)
     dedx = eloss.dedx_restricted(materials.POLYSTYRENE, np.asarray(p_mu, np.float64), np.inf)
     nphot = (yield_per_mev * cfg.photon_yield_scale * dedx * path).astype(dtype)
@@ -140,7 +210,44 @@ def expected_pe(local_in, local_out, halflen, p_mu, table, yield_per_mev, d, d_s
         dist = (pts[..., 2] + halflen[:, None, 2]) if side == 0 else (halflen[:, None, 2] - pts[..., 2])
         p = table.prob_at(xt, yt, dist, dtype) + table.prob_at(xt, -yt, dist, dtype)   # SiPMs of both fibers
         out[:, side] = scale * np.where(inside, p, 0).sum(1)
-    return out
+    if times is None:
+        return out
+    t, v = arrival_moments(table, xt, (yt, -yt), pts, local_in, local_out, halflen, inside, sides, times, dtype)
+    return out, t, v
+
+
+def arrival_moments(table, xt, yts, pts, local_in, local_out, halflen, inside, sides, stat="mean",
+                    dtype=np.float64):
+    """Photon arrival time at each read-out end of a chord [n, 2] (ns, from the muon's entry into the counter) and
+    its variance [n, 2]: the arrival-probability-weighted mixture over the chord's points (and fibers, yts) of the
+    muon's flight time to the point (f x path / c) plus the bin's photon delay (TableModel.delay_at ``stat``; the
+    variance from the delay's second moment). Unread ends and chords with no light: 0, 0."""
+    n = len(pts)
+    t_out, v_out = np.zeros((n, 2)), np.zeros((n, 2))
+    path = np.linalg.norm(np.asarray(local_out, np.float64) - np.asarray(local_in, np.float64), axis=1)
+    f = (np.arange(N_SAMPLES) + 0.5) / N_SAMPLES
+    tof = (path[:, None] * f[None, :]) / C_MM_NS                                         # [n, K]
+    for side in sides:
+        dist = (pts[..., 2] + halflen[:, None, 2]) if side == 0 else (halflen[:, None, 2] - pts[..., 2])
+        sw = st = s2 = 0.0
+        for yt in yts:
+            w = np.where(inside, table.prob_at(xt, yt, dist, np.float64), 0.0)
+            dt = table.delay_at(xt, yt, dist, stat) + tof
+            m2 = table.delay_at(xt, yt, dist, "m2") + 2 * tof * table.delay_at(xt, yt, dist, "mean") + tof * tof
+            sw, st, s2 = sw + w.sum(1), st + (w * dt).sum(1), s2 + (w * m2).sum(1)
+        lit = sw > 0
+        swn = np.where(lit, sw, 1.0)
+        t_out[:, side] = np.where(lit, st / swn, 0.0)
+        m2mix = np.where(lit, s2 / swn, 0.0)
+        mu = t_out[:, side]
+        if stat != "mean":           # the spread is about the mixture mean, whatever location statistic t is
+            sm = 0.0
+            for yt in yts:
+                w = np.where(inside, table.prob_at(xt, yt, dist, np.float64), 0.0)
+                sm = sm + (w * (table.delay_at(xt, yt, dist, "mean") + tof)).sum(1)
+            mu = np.where(lit, sm / swn, 0.0)
+        v_out[:, side] = np.maximum(m2mix - mu ** 2, 0.0)
+    return t_out.astype(dtype), v_out.astype(dtype)
 
 
 def light_yield_profile(halflen, table, yield_per_mev, d, d_stock, sides, cfg=OpticsConfig(), npos=25,
@@ -177,16 +284,16 @@ def check_native_table(table, halflen, triangle):
 
 
 def expected_pe_native(local_in, local_out, halflen, p_mu, table, yield_per_mev, d_stock, sides, orient,
-                       cfg=OpticsConfig(), dtype=np.float64):
+                       cfg=OpticsConfig(), dtype=np.float64, times=None):
     """expected_pe with the counter's own table (``table_mode`` "native", module docstring). orient [n]: 0 for
     rectangles (two fibers, the table frame is the counter frame), +1 / -1 for triangular prisms (one fiber; table
-    x = orient u + T / 6, |y|). Points in the coating give no light."""
+    x = orient u + T / 6, |y|). Points in the coating give no light. times: as expected_pe."""
     local_in, local_out = np.asarray(local_in, dtype), np.asarray(local_out, dtype)
     halflen = np.asarray(halflen, dtype)
     n = len(local_in)
     out = np.zeros((n, 2), dtype)
     if n == 0:
-        return out
+        return out if times is None else (out, np.zeros((n, 2)), np.zeros((n, 2)))
     orient = np.asarray(orient)
     tri = bool(orient[0] != 0)
     coat = check_native_table(table, np.asarray(halflen[0], np.float64), tri)
@@ -211,7 +318,11 @@ def expected_pe_native(local_in, local_out, halflen, p_mu, table, yield_per_mev,
         if not tri:
             p = p + table.prob_at(xt, -yt, dist, dtype)                                # SiPMs of both fibers
         out[:, side] = scale * np.where(inside, p, 0).sum(1)
-    return out
+    if times is None:
+        return out
+    t, v = arrival_moments(table, xt, (yt,) if tri else (yt, -yt), pts, local_in, local_out, halflen, inside, sides,
+                           times, dtype)
+    return out, t, v
 
 
 def light_yield_profile_native(halflen, table, yield_per_mev, d_stock, sides, triangle, cfg=OpticsConfig(),

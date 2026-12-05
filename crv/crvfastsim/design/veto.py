@@ -26,6 +26,8 @@ time and distance cuts are not applied (one muon: hits in time, neighbouring cou
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 from scipy.special import pdtr
 
@@ -186,6 +188,260 @@ def p_coincidence(mu_layer_side, thr, k):
     return cum[np.arange(g), np.asarray(k, np.int64)]
 
 
+@dataclass(frozen=True)
+class TimeWindowConfig:
+    """The coincidence time window of CrvCoincidenceFinder (checkCombination: the hits of one combination, all on one
+    read-out side, lie within the sector's maxTimeDifference), applied as a factor on P_coinc (time_window_factor).
+
+    Hits the finder may combine, per layer and side (time_window_factor): a prism chain (weightedLayerPositions) is one
+    hit at the PE-weighted mean over its crossed counters; a single counter gives one hit per SiPM pulse, so the
+    combination search picks among them. A hit's time is the photon arrival time of its counter end
+    (optics.arrival_moments ``stat``), plus
+      - a Gaussian jitter (below), and two terms that only Offline's MC has (off by default, OFFLINE_MC sets them to
+        compare with Offline references; the data have neither):
+      - the FEB sampling phase: CrvWaveformsGenerator draws per event and FEB a digitisation-point shift
+        U(0, feb_phase_ns) that the reco (CrvRecoPulsesFinder) does not add back, so every pulse of one FEB is shifted
+        by it; FEBs are blocks of channels_per_feb consecutive channels, 4 per counter in Offline's bar order
+        (sector, segment, module, layer, counter), as the channel maps of the cross-check references;
+      - the DB time offsets, which the reco adds but the generator does not (useTimeOffsetDB false / true): a fixed
+        offset per channel, here Gaussian with offset_sd per channel (a chain hit averages sipms_per_end channels);
+      - a Gaussian jitter of variance sigma0^2 (sigma0_chain^2 for a chain) + c^2 var / n (var: the photon
+        arrival-time variance, n: the hit's expected PE, for a chain at least the PE threshold, for a SiPM pulse its
+        share of the end's PE), the pulse fit.
+    sigma0 and c are calibrated to Offline's reco pulses of the pilot references, sigma0_chain to the FEB-phase losses
+    of the pilot's finder replica on them (the PR describes it)."""
+    stat: str = "q10"           # optics.DELAY_STATS location statistic of the pulse time (fits Offline best)
+    sigma0: float = 1.0         # ns: jitter of one SiPM pulse at infinite PE (pulse fit); fitted 0.6 (rect)
+    sigma0_chain: float = 2.0   # ns: the same for a prism chain's PE-weighted hit time (fitted to the finder
+                                # replica's FEB-phase losses on the triangle reference; pair-residual fit 1.2)
+    c: float = 0.75             # pulse-time jitter per photon-statistics sigma (sqrt(var / n)); fitted 0.80 / 0.71
+    feb_phase_ns: float = 0.0   # Offline MC only: range of the per-FEB, per-event shift (12.5 = CRVDigitizationPeriod)
+    channels_per_feb: int = 64
+    offset_sd: float = 0.0      # Offline MC only: ns per channel, the DB time offsets (0.95 = CRVCalib timeOffset sd)
+    n_samples: int = 64         # time samples per (track, sector or group) that the window may cut
+    seed: int = 12345           # common random numbers: the same samples for every design of a run
+    screen_sigma: float = 5.0   # a side whose candidate times +- screen_sigma sigma fit in the window always passes
+    sipms_per_end: int = 2      # single counters: one finder hit per SiPM pulse (stock: 2 SiPMs per counter end)
+    candidate_min_frac: float = 0.5   # single counters: an end gives hits if its PE >= this x the PE threshold
+    windows: tuple = ()         # (sector, window ns) overrides of the sector cuts' max_dt; () = the cuts' values
+    type_windows: tuple = ()    # (name prefix, window ns): every sector whose stock parent (placed fillers: the
+                                # sector they fill) starts with the prefix, e.g. (("R", 15), ("L", 15)); windows wins
+
+
+OFFLINE_MC = dict(feb_phase_ns=12.5, offset_sd=0.95)   # TimeWindowConfig terms of Offline's MC (pilot references)
+
+_MAX_PATTERN_LAYERS = 10
+
+
+def _candidates(gi, layer, pe, tt, vv, thr_x, chain, feb, cfg, ng, nmax):
+    """The finder's hits per (group, layer, side): candidate times the combination search may pick one of.
+    Prism chains (chain True, weightedLayerPositions): one hit per layer, the PE-weighted mean over the chain's counter
+    ends. Single counters (stock finder): one hit per SiPM (cfg.sipms_per_end per end) of every crossed counter whose
+    end has at least cfg.candidate_min_frac of the PE threshold (the most-lit end always counts), each with its own
+    jitter. Returns per side lists of (g, l, T, var, crossing [r] or -1 for a chain, weight rows for the FEB phase)."""
+    m = len(gi)
+    lx = np.asarray(layer, np.int64)
+    rows = []
+    jbase = cfg.sigma0 ** 2
+    for sd in (0, 1):
+        p_s, t_s, v_s = pe[:, sd], tt[:, sd], vv[:, sd]
+        out = dict(g=[], l=[], T=[], V=[], x=[], w=[], cid=[])
+        ch = np.flatnonzero(chain & (p_s > 0))
+        if len(ch):
+            key = gi[ch] * nmax + lx[ch]
+            uk, inv = np.unique(key, return_inverse=True)
+            inv = inv.ravel()
+            mu = np.bincount(inv, p_s[ch], len(uk))
+            T = np.bincount(inv, p_s[ch] * t_s[ch], len(uk)) / mu
+            n_eff = np.maximum(p_s[ch], np.maximum(thr_x[ch], 1.0))
+            jv = (cfg.sigma0_chain ** 2 + cfg.c ** 2 * v_s[ch] / n_eff
+                  + cfg.offset_sd ** 2 / max(int(cfg.sipms_per_end), 1))
+            V = np.bincount(inv, p_s[ch] ** 2 * jv, len(uk)) / mu ** 2
+            out["g"].append(uk // nmax); out["l"].append(uk % nmax); out["T"].append(T); out["V"].append(V)
+            out["cid"].append(np.arange(len(uk)))
+            out["x"].append((ch, inv, p_s[ch] / mu[inv]))                 # chain members and their PE weights
+        single = np.flatnonzero(~chain & (p_s > 0))
+        if len(single):
+            key = gi[single] * nmax + lx[single]
+            top = np.zeros(ng * nmax)
+            np.maximum.at(top, key, p_s[single])
+            keep = (p_s[single] >= cfg.candidate_min_frac * thr_x[single]) | (p_s[single] >= top[key])
+            sx = single[keep]
+            ns = max(int(cfg.sipms_per_end), 1)
+            n1 = np.maximum(p_s[sx] / ns, 1.0)
+            jv = jbase + cfg.c ** 2 * v_s[sx] / n1 + cfg.offset_sd ** 2
+            for _ in range(ns):
+                out["g"].append(gi[sx]); out["l"].append(lx[sx]); out["T"].append(t_s[sx]); out["V"].append(jv)
+                out["cid"].append(None)
+                out["x"].append((sx, None, None))
+        rows.append(out)
+    return rows
+
+
+def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g, k_g, window_g, cfg, feb=None,
+                       chain=None):
+    """P(k-of-N coincidence with the time window) / P(the same without it), per group [ng] (float64).
+
+    gi, layer [m]: group index and layer of every crossing; pe_sides, t_sides, var_sides [m, 2]: expected PE, arrival
+    time (absolute, with the finder's shift to the sector type's outermost end) and its photon-statistics variance per
+    counter end; thr_g [ng] or [ng, N], k_g [ng], window_g [ng] ns; feb [m]: each crossing's FEB (None: no FEB
+    phase); chain [m] bool: the crossing is a prism of a weightedLayerPositions chain (None: every crossing is).
+    Per side, layer j is hit with p_j = P(PE >= thr) (Poisson); a hit layer offers the finder's candidate hits
+    (_candidates: one per prism chain, one per SiPM pulse of single counters), each at a time ~ N(T, s^2)
+    (TimeWindowConfig) plus its FEB's phase. The side has a coincidence if some candidate's time to that time + window
+    holds a candidate of at least k hit layers (checkCombination over the finder's one-hit-per-layer combinations); a
+    coincidence on either side counts (the finder searches each side). Hit patterns and jitter are independent per
+    side given the track; the FEB phase is common to both ends (one FEB reads both sides), so the union over sides is
+    taken per time sample. Hit patterns are summed exactly (2^N), the times sampled (cfg.n_samples, common random
+    numbers). A side whose candidate times fit in the window by cfg.screen_sigma sigma always passes, and a group
+    whose sides all pass gets exactly 1. The ratio keeps the k-of-N model's own layer rule (either end) in P_coinc."""
+    f = np.ones(ng)
+    if not len(gi) or ng == 0:
+        return f
+    if nmax > _MAX_PATTERN_LAYERS:
+        raise ValueError(f"time window: at most {_MAX_PATTERN_LAYERS} layers per group, got {nmax}")
+    gi = np.asarray(gi, np.int64)
+    lx = np.asarray(layer, np.int64)
+    pe = np.asarray(pe_sides, np.float64)
+    tt = np.asarray(t_sides, np.float64)
+    vv = np.asarray(var_sides, np.float64)
+    chain = np.ones(len(gi), bool) if chain is None else np.asarray(chain, bool)
+    mu = np.zeros((ng, nmax, 2))
+    np.add.at(mu, (gi, lx), pe)
+    thr = np.asarray(thr_g, np.float64)
+    thr_l = np.broadcast_to((thr[:, None] if thr.ndim == 1 else thr)[:, :, None], (ng, nmax, 2))
+    thr_x = thr_l[gi, lx, 0]
+    lit = mu > 0
+    p = np.where(lit, 1.0 - pdtr(np.ceil(thr_l) - 1.0, np.where(lit, mu, 1.0)), 0.0)   # [g, N, 2]
+    W = np.asarray(window_g, np.float64)
+    phase = float(cfg.feb_phase_ns) if feb is not None else 0.0
+    febx = np.zeros(len(gi), np.int64) if feb is None else np.asarray(feb, np.int64)
+    cand = _candidates(gi, lx, pe, tt, vv, thr_x, chain, febx, cfg, ng, nmax)
+    # flatten the candidates per side: g, l, T, sd, and FEB weights (member crossing, weight)
+    C = []
+    for sd in (0, 1):
+        o = cand[sd]
+        g_, l_, T_, V_, mem = [], [], [], [], []
+        base = 0
+        for gg, ll, TT, VV, xx in zip(o["g"], o["l"], o["T"], o["V"], o["x"]):
+            g_.append(gg); l_.append(ll); T_.append(TT); V_.append(VV)
+            xs, inv, w = xx
+            if inv is None:                                       # one crossing per candidate
+                mem.append((np.arange(len(xs)) + base, xs, np.ones(len(xs))))
+            else:
+                mem.append((inv + base, xs, w))
+            base += len(gg)
+        if base:
+            C.append(dict(g=np.concatenate(g_), l=np.concatenate(l_), T=np.concatenate(T_),
+                          S=np.sqrt(np.concatenate(V_)), mc=np.concatenate([a for a, _, _ in mem]),
+                          mx=np.concatenate([b for _, b, _ in mem]), mw=np.concatenate([c for _, _, c in mem])))
+        else:
+            C.append(None)
+    # screening: every candidate of the side within the window (with the phase spread when > 1 FEB)
+    multi = np.zeros(ng, bool)
+    if phase > 0:
+        u = np.unique(np.stack([gi, febx], 1), axis=0)
+        multi = np.bincount(u[:, 0], minlength=ng) > 1
+    safe = np.ones((ng, 2), bool)
+    for sd in (0, 1):
+        c = C[sd]
+        if c is None:
+            continue
+        big = np.full(ng, -np.inf)
+        small = np.full(ng, np.inf)
+        np.maximum.at(big, c["g"], c["T"] + cfg.screen_sigma * c["S"])
+        np.minimum.at(small, c["g"], c["T"] - cfg.screen_sigma * c["S"])
+        safe[:, sd] = ~((big - small + np.where(multi, phase, 0.0)) > W)
+    todo = np.flatnonzero(~safe.all(1))
+    if not len(todo):
+        return f
+    P = 1 << nmax
+    B = np.arange(P, dtype=np.int64)
+    bits = ((B[:, None] >> np.arange(nmax)) & 1).astype(bool)                # [P, N]
+    pop = bits.sum(1)
+    k = np.asarray(k_g, np.int64)
+    rng = np.random.default_rng(cfg.seed)
+    S_ = int(cfg.n_samples)
+    # per side: candidate slots per group in todo
+    slots = []
+    for sd in (0, 1):
+        c = C[sd]
+        if c is None:
+            slots.append(None)
+            continue
+        sel = np.flatnonzero(np.isin(c["g"], todo))
+        pos = np.searchsorted(todo, c["g"][sel])
+        o = np.lexsort((sel, pos))
+        sel, pos = sel[o], pos[o]
+        first = np.searchsorted(pos, np.arange(len(todo)))
+        slot = np.arange(len(sel)) - first[pos]
+        slots.append(dict(sel=sel, pos=pos, slot=slot, K=int(slot.max()) + 1 if len(sel) else 1))
+    Kmax = max(s_["K"] for s_ in slots if s_ is not None)
+    chunk = max(1, int(2_000_000 // (S_ * P * max(Kmax, nmax))))
+    # FEB slot per (todo position, FEB)
+    fx = np.flatnonzero(np.isin(gi, todo))
+    fpos = np.searchsorted(todo, gi[fx])
+    fkey = fpos * (1 << 32) + febx[fx]
+    ufk, finv = np.unique(fkey, return_inverse=True)
+    ffirst = np.searchsorted(ufk // (1 << 32), np.arange(len(todo)))
+    fslot_of_x = np.full(len(gi), -1, np.int64)
+    fslot_of_x[fx] = finv.ravel() - ffirst[fpos]
+    KF = int(fslot_of_x[fx].max()) + 1 if len(fx) else 1
+    for a in range(0, len(todo), chunk):
+        g = todo[a:a + chunk]
+        nc = len(g)
+        U = rng.random((nc, S_, KF)) * phase if phase > 0 else np.zeros((nc, S_, KF))
+        q_win = np.zeros((nc, S_, 2))
+        p_now = np.zeros((nc, 2))
+        zall = rng.standard_normal((nc, S_, 2, Kmax))
+        for side in (0, 1):
+            ps = p[g, :, side]                                                   # [c, N]
+            pb = np.where(bits[None], ps[:, None, :], 1.0 - ps[:, None, :]).prod(2)   # [c, P]
+            enough = pop[None, :] >= k[g][:, None]
+            p_now[:, side] = (pb * enough).sum(1)
+            c, sl = C[side], slots[side]
+            if c is None or safe[g, side].all() or sl is None:
+                q_win[:, :, side] = p_now[:, side, None]
+                continue
+            lo_, hi_ = np.searchsorted(sl["pos"], a), np.searchsorted(sl["pos"], a + nc)
+            ci, cp, cs = sl["sel"][lo_:hi_], sl["pos"][lo_:hi_] - a, sl["slot"][lo_:hi_]
+            K = int(cs.max()) + 1 if len(cs) else 1
+            valid = np.zeros((nc, K), bool)
+            valid[cp, cs] = True
+            lay = np.zeros((nc, K), np.int64)
+            lay[cp, cs] = c["l"][ci]
+            T = np.zeros((nc, K)); S = np.zeros((nc, K))
+            T[cp, cs] = c["T"][ci]; S[cp, cs] = c["S"][ci]
+            # FEB weights per candidate: A [c, K, KF]
+            A = np.zeros((nc, K, KF))
+            if phase > 0:
+                inv_slot = np.full(len(c["g"]), -1, np.int64)
+                inv_slot[ci] = cs
+                mm = inv_slot[c["mc"]] >= 0
+                mc, mx, mw = c["mc"][mm], c["mx"][mm], c["mw"][mm]
+                mpos = np.searchsorted(todo, gi[mx]) - a
+                ok_ = (mpos >= 0) & (mpos < nc)
+                np.add.at(A, (mpos[ok_], inv_slot[mc[ok_]], fslot_of_x[mx[ok_]]), mw[ok_])
+            ts = T[:, None, :] + S[:, None, :] * zall[:, :, side, :K] + np.einsum("csf,ckf->csk", U, A)   # [c, S, K]
+            ts = np.where(valid[:, None, :], ts, np.nan)
+            Wg = W[g][:, None, None, None]
+            inw = (ts[:, :, None, :] >= ts[:, :, :, None]) & (ts[:, :, None, :] <= ts[:, :, :, None] + Wg)  # [c,S,a,j]
+            lbit = (np.int64(1) << lay)                                          # [c, K]
+            mem = np.where(inw, lbit[:, None, None, :], 0)
+            mem = np.bitwise_or.reduce(mem, axis=3)                              # [c, S, a] layers in window
+            ok = np.zeros((nc, S_, P), bool)
+            for w in range(K):
+                cnt = pop[B[None, None, :] & mem[:, :, w, None]]
+                ok |= (valid[:, w, None, None] & bits.T[lay[:, w]][:, None, :]      # pattern holds the anchor
+                       & (cnt >= k[g][:, None, None]))
+            qs = np.einsum("cp,csp->cs", pb, ok.astype(np.float64))
+            q_win[:, :, side] = np.where(safe[g, side, None], p_now[:, side, None], qs)
+        num = (1.0 - (1.0 - q_win[..., 0]) * (1.0 - q_win[..., 1])).mean(1)
+        den = 1.0 - (1.0 - p_now[:, 0]) * (1.0 - p_now[:, 1])
+        f[g] = np.where(den > 0, np.minimum(num / np.where(den > 0, den, 1.0), 1.0), 1.0)
+    return f
+
+
 def finder_positions(dg, bars):
     """Hit positions of the stock finder for designed bars: (x, y) = the counter centre along the width and the
     thickness direction, in Mu2e coordinates of the sector's stock axes (CrvCoincidenceFinder uses the world
@@ -281,13 +537,18 @@ def group_index(names, groups=None):
     return np.array([first[label[n]] for n in names], np.int64)
 
 
-def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_sec, finder=None, group=None):
+def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_sec, finder=None, group=None,
+           timing=None):
     """Per track P(no sector coincidence) [n_tracks] and per (track, sector) P_coinc rows (track, sector, p).
     track, sector, layer [m] per crossing; pe_sides [m, 2]. finder: None (k-of-N and threshold only) or dict(dg,
     bar [m], min_slope, max_slope, max_slope_diff, min_pe [nsec]) to apply the finder's slope and cluster-PE cuts
     (finder_factor). group: None (every sector alone) or [nsec] the coincidence group of each sector
     (group_index); the members' cuts combine per hit as in the module docstring. With groups, P_coinc is per
-    (track, group) and the returned rows are per (track, crossed member sector), each with its group's P_coinc."""
+    (track, group) and the returned rows are per (track, crossed member sector), each with its group's P_coinc.
+    timing: None (no time window) or dict(t [m, 2], var [m, 2], window [nsec] ns, cfg TimeWindowConfig, optional
+    feb [m] FEB per crossing, optional chain [m] the crossing is a prism of a weightedLayerPositions chain): the
+    finder's coincidence time window as a factor on P_coinc (time_window_factor); a group's window is the widest of
+    its crossed members' (checkCombination takes the largest maxTimeDifference of the combination's hits)."""
     nsec = len(n_layers_sec)
     nmax = int(np.max(n_layers_sec)) if nsec else 1
     out = np.ones(n_tracks)
@@ -329,6 +590,15 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
         pc = pc * finder_factor(grp, layer, finder["bar"], pe_sides, finder["dg"], ug, k_g, cut_g["min_slope"],
                                 cut_g["max_slope"], cut_g["max_slope_diff"], cut_g["min_pe"],
                                 finder.get("prism_positions", "weighted"))
+    if timing is not None:
+        win = np.asarray(timing["window"], np.float64)
+        if group is None:
+            win_g = win[gs]
+        else:
+            win_g = np.full(len(ug), -np.inf)
+            np.maximum.at(win_g, gi, win[sector])
+        pc = pc * time_window_factor(gi, layer, pe_sides, timing["t"], timing["var"], len(ug), nmax, thr_g, k_g,
+                                     win_g, timing["cfg"], timing.get("feb"), timing.get("chain"))
     gt = ug // nsec
     np.multiply.at(out, gt, 1.0 - pc)
     if group is None:
