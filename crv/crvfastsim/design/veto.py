@@ -423,18 +423,25 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
                 ok_ = (mpos >= 0) & (mpos < nc)
                 np.add.at(A, (mpos[ok_], inv_slot[mc[ok_]], fslot_of_x[mx[ok_]]), mw[ok_])
             ts = T[:, None, :] + S[:, None, :] * zall[:, :, side, :K] + np.einsum("csf,ckf->csk", U, A)   # [c, S, K]
-            ts = np.where(valid[:, None, :], ts, np.nan)
-            Wg = W[g][:, None, None, None]
-            inw = (ts[:, :, None, :] >= ts[:, :, :, None]) & (ts[:, :, None, :] <= ts[:, :, :, None] + Wg)  # [c,S,a,j]
-            lbit = (np.int64(1) << lay)                                          # [c, K]
-            mem = np.where(inw, lbit[:, None, None, :], 0)
-            mem = np.bitwise_or.reduce(mem, axis=3)                              # [c, S, a] layers in window
-            ok = np.zeros((nc, S_, P), bool)
-            for w in range(K):
-                cnt = pop[B[None, None, :] & mem[:, :, w, None]]
-                ok |= (valid[:, w, None, None] & bits.T[lay[:, w]][:, None, :]      # pattern holds the anchor
-                       & (cnt >= k[g][:, None, None]))
-            qs = np.einsum("cp,csp->cs", pb, ok.astype(np.float64))
+            # a sample whose candidates all lie within the window passes as without it (qs = p_now): the earliest
+            # candidate of a pattern's layers anchors a combination that holds a candidate of every one of them (a
+            # layer with p > 0 always has one). Only the other samples need the combination search.
+            Wc = W[g]
+            spread = (np.where(valid[:, None, :], ts, -np.inf).max(2)
+                      - np.where(valid[:, None, :], ts, np.inf).min(2))              # [c, S]; -inf: no candidate
+            qs = np.repeat(p_now[:, side, None], S_, axis=1)
+            bc, bs = np.nonzero((spread > Wc[:, None]) | (k[g] < 1)[:, None])
+            if len(bc):
+                tb = np.where(valid[bc], ts[bc, bs], np.nan)                         # [b, K]
+                inw = (tb[:, None, :] >= tb[:, :, None]) & (tb[:, None, :] <= tb[:, :, None] + Wc[bc][:, None, None])
+                lbit = (np.int64(1) << lay)[bc]                                      # [b, K]
+                mem = np.bitwise_or.reduce(np.where(inw, lbit[:, None, :], 0), axis=2)   # [b, a] layers in window
+                ok = np.zeros((len(bc), P), bool)
+                kb = k[g][bc][:, None]
+                for w in range(K):
+                    cnt = pop[B[None, :] & mem[:, w, None]]
+                    ok |= valid[bc, w, None] & bits.T[lay[bc, w]] & (cnt >= kb)  # pattern holds the anchor
+                qs[bc, bs] = np.einsum("bp,bp->b", pb[bc], ok.astype(np.float64))
             q_win[:, :, side] = np.where(safe[g, side, None], p_now[:, side, None], qs)
         num = (1.0 - (1.0 - q_win[..., 0]) * (1.0 - q_win[..., 1])).mean(1)
         den = 1.0 - (1.0 - p_now[:, 0]) * (1.0 - p_now[:, 1])
