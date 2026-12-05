@@ -169,6 +169,8 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  "width": knob("number", 2, 200, "mm"), "max_length": knob("number", 0, 10000, "mm"),
                  "absorber": knob("number", 0, 200, "mm"), "tilt_deg": knob("number", 0, 79.9, "deg"),
                  "fiber_diameter": knob("number", 0.2, 5, "mm"), "pe_threshold": knob("number", 0.5, 100, "PE"),
+                 # mm across the bars from one layer to the next (empty = crs.layerOffset; re-tiled when placed)
+                 "layer_offset": knob("number", 0, 500, "mm"),
                  "absorber_material": Parameter("string", role="physics_design", choices=ABSORBER_MATERIALS,
                                                 allow_empty=True),
                  # counter cross-section (empty = rectangular; "triangle" needs table_mode native, kit_uva.validate)
@@ -191,6 +193,7 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  "place_clearance": number(0, 50, unit="mm", role="scenario"),
                  "place_max_trim": number(0, 2000, unit="mm", role="scenario"),
                  "place_max_shift": number(0, 2000, unit="mm", role="scenario", positive=True),
+                 "place_tie_walls": integer(0, 1, role="scenario"),
                  "place_remedies": Parameter("string", role="scenario", allow_empty=True),
                  # coincidence grouping of the finder model (empty = every sector alone; sector_type = Offline's)
                  "coinc_groups": Parameter("string", role="scenario", choices=COINC_GROUPS, allow_empty=True),

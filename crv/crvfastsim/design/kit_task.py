@@ -8,7 +8,9 @@ pinned by sha256 in the submission manifest and checked by the job before use (d
 
 Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
   design knobs  n_layers, thickness, width, max_length, absorber, tilt_deg, fiber_diameter, counters_per_module,
-                coincidence_layers or spare_layers (k = N - spare in every sector), pe_threshold (module.Design)
+                coincidence_layers or spare_layers (k = N - spare in every sector), pe_threshold, layer_offset
+                (module.Design; layer_offset: mm across the bars from one layer to the next, re-tiled by layout.py
+                when placed, with the gap census of gaps.py against the stock offset)
   absorber_material  G4_Al, MildSteel, G4_Pb, G4_POLYETHYLENE or empty (stock); one mode spec per material
   profile       empty or "rect" (rectangular counters); "triangle" (interleaved prisms, module.py) needs
                 table_mode native
@@ -29,6 +31,7 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
                 lay the design out and place it in the detector envelope (design.placement), scoring every placed
                 variant ("each": the base placement, or every remedy alone when it does not place)
   place_stagger_max, place_clearance, place_max_trim, place_max_shift  placement ranges [mm] (PlacementConfig)
+  place_tie_walls  1: the sectors of one wall (D1..D4) move together in the placement (PlacementConfig.tie_walls)
   place_remedies  ';'-separated remedies, move:<name>:<S1>,<S2>:<dx>,<dy>,<dz>:<max_mm> (move sectors),
                 thin:<name>:<sheet>|<sheet>:<min_mm> (thin borated-poly sheets; sheet = G4 name, type<k> or label
                 text) or movethin:<name>:<S1>,<S2>:<dx>,<dy>,<dz>:<max_mm>:<sheet>|<sheet>:<min_mm> (both)
@@ -40,7 +43,8 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
   window_side, window_top  ns, with time_window stock: the window of the side (R, L) or top (T) sectors and their
                 placed fillers; empty = the stock 10 / 20 ns
 Metrics: METRICS (inefficiency and its error, deadtime_rate_ratio, ly_margin, cost and its four terms, ...); with a
-placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy).
+placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy);
+with layer_offset also CENSUS_METRICS (the offset, gap census ok and its violations, counters added by the re-tiling).
 """
 from __future__ import annotations
 
@@ -48,12 +52,14 @@ import re
 
 # static names only: the kit process imports this module without numpy
 INT_KNOBS = ("n_layers", "counters_per_module", "coincidence_layers", "spare_layers")
-FLOAT_KNOBS = ("thickness", "width", "max_length", "absorber", "tilt_deg", "fiber_diameter", "pe_threshold")
+FLOAT_KNOBS = ("thickness", "width", "max_length", "absorber", "tilt_deg", "fiber_diameter", "pe_threshold",
+               "layer_offset")
 KNOBS = INT_KNOBS + FLOAT_KNOBS
 ABSORBER_MATERIALS = ("G4_Al", "MildSteel", "G4_Pb", "G4_POLYETHYLENE")   # = module.ABSORBER_MATERIALS (tested)
 COST_WEIGHTS = {"cost_w_scint": "scint_m3", "cost_w_channels": "channels", "cost_w_absorber": "absorber_t",
                 "cost_w_fiber": "fiber_m_mm2"}   # param -> fom.COST_TERMS key
-PLACE = ("place_policy", "place_stagger_max", "place_clearance", "place_max_trim", "place_max_shift", "place_remedies")
+PLACE = ("place_policy", "place_stagger_max", "place_clearance", "place_max_trim", "place_max_shift", "place_tie_walls",
+         "place_remedies")
 PLACE_POLICIES = ("first", "each")       # = placement.POLICIES (tested)
 COINC_GROUPS = ("sector_type",)          # coinc_groups values (empty = every sector alone)
 TIME_WINDOWS = ("stock", "offline_mc")  # time_window values (empty = no time window; offline_mc adds the MC terms)
@@ -79,7 +85,8 @@ DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "i
             "sample": "run2_ce_proxy_v1", "dtype": "float64",
             "pe_scale": 0.847, "kappa": 1.0, "f_acc": 0.5, "beta": 1.0, "aging_c1": 0.94 ** 5, "aging_ref": 0.86,
             "max_muons": 0, **{k: "" for k in COST_WEIGHTS}, "place_policy": "", "place_stagger_max": 60.0,
-            "place_clearance": 3.0, "place_max_trim": 120.0, "place_max_shift": 500.0, "place_remedies": "",
+            "place_clearance": 3.0, "place_max_trim": 120.0, "place_max_shift": 500.0, "place_tie_walls": 0,
+            "place_remedies": "",
             "coinc_groups": "", "time_window": "", **{k: "" for k in WINDOW_SECTORS}}
 # file names under the endpoint's crv_design data dir: generated lines (v1) or CRV-entry states (design.sample);
 # dev10m/dev60m: device CRY Run 2 + device overburden (design.device_sample, float64), 10M / 60M CRY events
@@ -98,7 +105,8 @@ METRICS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncovere
 PLACEMENT_METRICS = ("placement_feasible", "placement_shift_max_abs_mm", "placement_sheet_move_max_mm",
                      "placement_sheet_min_thickness_mm", "placement_shield_modified", "placement_remedy_mm",
                      "placement_n_variants")
-METRICS = METRICS + PLACEMENT_METRICS
+CENSUS_METRICS = ("layer_offset_mm", "gap_census_ok", "gap_census_n_violations", "offset_extension_counters")
+METRICS = METRICS + PLACEMENT_METRICS + CENSUS_METRICS
 TABLES = tuple(f"LookupTable_{t}" for t in ("1045_1", "1550_1", "2100_1", "2370_1", "3040_0", "3200_0", "4550_0",
                                              "5000_1", "5700_0", "6000_0", "6000_1", "6900_1"))
 RESOURCES = dict(cores=2, mem_gb=8, gpus=0, gpu_type="", minutes=30)
@@ -198,10 +206,14 @@ def metrics_of(r):
                  placement_shield_modified=pl["shield_modified"],
                  placement_remedy_mm=(pl["remedy"] or {}).get("amount_mm", 0.0),
                  placement_n_variants=len(r["placement_variants"]))
+    if "gap_census" in r:                      # only with Design.layer_offset
+        gc = r["gap_census"]
+        m.update(layer_offset_mm=gc["layer_offset_mm"], gap_census_ok=gc["ok"],
+                 gap_census_n_violations=gc["n_violations"], offset_extension_counters=gc["extension_counters"])
     return {k: float(v) for k, v in m.items()}
 
 
-def placement_config(policy, stagger_max, clearance, max_trim, max_shift, remedies):
+def placement_config(policy, stagger_max, clearance, max_trim, max_shift, remedies, tie_walls=0):
     """fom.FomConfig.placement from the place_* params; None when policy is empty."""
     if not policy:
         return None
@@ -210,7 +222,8 @@ def placement_config(policy, stagger_max, clearance, max_trim, max_shift, remedi
     stag = tuple(sorted({top - 10.0 * i for i in range(int(top // 10.0) + 1)} | {0.0}, reverse=True)) if top > 0 \
         else (0.0,)
     return P.PlacementConfig(stagger_mm=stag, clearance=float(clearance), max_trim=float(max_trim),
-                             max_shift=float(max_shift), remedies=P.parse_remedies(remedies), policy=policy)
+                             max_shift=float(max_shift), remedies=P.parse_remedies(remedies), policy=policy,
+                             tie_walls=bool(int(float(tie_walls or 0))))
 
 
 def coincidence_groups(mode, counters):
@@ -278,6 +291,7 @@ def run(argv=None):
     p.add_argument("--place-policy", default="", choices=("",) + PLACE_POLICIES)
     for k in ("place_stagger_max", "place_clearance", "place_max_trim", "place_max_shift"):
         p.add_argument("--" + k.replace("_", "-"), type=float, default=DEFAULTS[k])
+    p.add_argument("--place-tie-walls", type=float, default=DEFAULTS["place_tie_walls"])
     p.add_argument("--place-remedies", default="")
     p.add_argument("--coinc-groups", default="", choices=("",) + COINC_GROUPS)
     p.add_argument("--time-window", default="", choices=("",) + TIME_WINDOWS)
@@ -302,7 +316,8 @@ def run(argv=None):
                         aging_c1=a.aging_c1, aging_ref=a.aging_ref, cost_weights=cost_weights(a.cost_weights),
                         finder_cuts=not a.no_finder_cuts, prism_finder_positions=a.prism_finder_positions,
                         placement=placement_config(a.place_policy, a.place_stagger_max, a.place_clearance,
-                                                   a.place_max_trim, a.place_max_shift, a.place_remedies),
+                                                   a.place_max_trim, a.place_max_shift, a.place_remedies,
+                                                   a.place_tie_walls),
                         coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters))
     cfg = dataclasses.replace(cfg, time_window=time_window(a.time_window, a.windows))
     z = np.load(a.muons)

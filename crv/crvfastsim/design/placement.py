@@ -21,6 +21,10 @@ and each other. ``place`` finds, within configured ranges, a placement in which 
             design is always feasible;
   FEBs      a sector whose FEB boxes overlap anything drops them (``drop_febs``; no FEB material in the fast model);
   stagger   the joint stagger is the largest of ``stagger_mm`` that places;
+  offset    a re-tiled layer offset (layout.offset_plan) is tried with each slack fraction of ``offset_anchors``
+            at the low end of the chains; the feasible one that moves the other sectors least is kept;
+  walls     ``tie_walls``: every sector of a wall (same layer and gap directions, layer 0 in one plane: D1..D4,
+            R1..R6, ...) shares one shift, so a moved end cap stays one plane;
   remedies  when the base placement is infeasible, a remedy is a range: a world move of named sectors along a
             direction up to ``max_mm`` (e.g. the top sectors downstream) or a sheet thinned down to
             ``min_thickness``. Each takes the smallest amount that places. Policy "each" returns the base placement
@@ -98,12 +102,16 @@ class PlacementConfig:
     max_iter: int = 40
     tie_chains: bool = True         # sectors that follow each other in stock (layout.sector_chains: T1..T5, ...)
                                     # share one shift, so their plane has no step; False = each sector alone
+    tie_walls: bool = False         # every sector of a wall shares one shift (wall_groups: D1..D4, R1..R6, ...)
+    offset_anchors: tuple = (0.0, 0.5, 1.0)   # Design.layer_offset re-tiling: LayoutConfig.offset_anchor candidates
 
     def __post_init__(self):
         if self.policy not in POLICIES:
             raise ValueError(f"policy must be one of {POLICIES}")
         if not self.stagger_mm:
             raise ValueError("stagger_mm needs at least one candidate")
+        if not self.offset_anchors or any(not 0.0 <= a <= 1.0 for a in self.offset_anchors):
+            raise ValueError("offset_anchors needs candidates in [0, 1]")
         if self.clearance < 0 or self.sheet_clearance < 0 or self.max_trim < 0 or not self.max_shift > 0:
             raise ValueError("clearances and max_trim must be >= 0, max_shift > 0")
         names = [r.name for r in self.remedies]
@@ -295,9 +303,11 @@ def _intervals_union(t0, t1):
 class _World:
     """A laid-out design (zero shifts) and what its placement is checked against."""
 
-    def __init__(self, design, base_text, env, cfg, stagger, stock=None):
+    def __init__(self, design, base_text, env, cfg, stagger, stock=None, anchor=None):
         self.design, self.cfg, self.env = design, cfg, env
         self.lcfg = dataclasses.replace(cfg.layout, stagger_mm=float(stagger))
+        if anchor is not None:
+            self.lcfg = dataclasses.replace(self.lcfg, offset_anchor=float(anchor))
         self.c0 = G.parse_simpleconfig(base_text)
         self.base_text = base_text
         self.names = list(self.c0["crs.sectorNames"])
@@ -422,15 +432,18 @@ class _Solver:
         self.shift = np.zeros(ng)
         self.no_feb = set()
         self.has = np.array([np.any(world.parts.group == g) for g in range(ng)])
-        self.ties = []                                   # index sets sharing one shift (PlacementConfig.tie_chains)
-        if self.cfg.tie_chains:
+        self.ties = []                       # index sets sharing one shift (PlacementConfig.tie_chains, tie_walls)
+        if self.cfg.tie_chains or self.cfg.tie_walls:
             root = list(range(ng))
 
             def find(i):
                 while root[i] != i:
                     i = root[i]
                 return i
-            for b, a in L.sector_chains(world.c0).items():
+            pairs = list(L.sector_chains(world.c0).items()) if self.cfg.tie_chains else []
+            if self.cfg.tie_walls:
+                pairs += [(nm, grp[0]) for grp in L.wall_groups(world.c0) for nm in grp[1:]]
+            for b, a in pairs:
                 root[find(world.names.index(b))] = find(world.names.index(a))
             sets = {}
             for g in range(ng):
@@ -806,6 +819,7 @@ class Placed:
         moved = [abs(s["moved_mm"]) for s in self.sheets.values()]
         return dict(
             feasible=self.feasible, variant=self.label, remedy=self.remedy, stagger_mm=self.stagger_mm,
+            offset_anchor=self.layout.offset_anchor,
             **self.placement.as_dict(), sheets=self.sheets, n_violations=len(self.violations),
             violations=self.violations[:50], iterations=self.iterations, unsolved=self.unsolved,
             shield_modified=self.shield_modified, deadtime_shield_uncalibrated=self.shield_modified,
@@ -846,13 +860,14 @@ def _sheet_report(world, sheets):
     return out
 
 
-def _attempt(design, base_text, env, cfg, stock, stagger, moves=None, thickness=None, remedy=None, worlds=None):
+def _attempt(design, base_text, env, cfg, stock, stagger, moves=None, thickness=None, remedy=None, worlds=None,
+             anchor=None):
     t0 = time.perf_counter()
-    key = float(stagger)
+    key = (float(stagger), anchor)
     if worlds is not None and key in worlds:
         w = worlds[key]
     else:
-        w = _World(design, base_text, env, cfg, stagger, stock)
+        w = _World(design, base_text, env, cfg, stagger, stock, anchor)
         if worlds is not None:
             worlds[key] = w
     sv = _Solver(w, moves, thickness).run()
@@ -894,22 +909,42 @@ def _layout_conflicts(p, world):
     return out
 
 
+def _anchors(design, cfg):
+    """The offset_anchor candidates: cfg.offset_anchors for a re-tiled Design.layer_offset, else the layout's own."""
+    if design.layer_offset is not None and cfg.layout.offset_retile:
+        return tuple(dict.fromkeys(float(a) for a in cfg.offset_anchors))
+    return (None,)
+
+
+def _moved_mm(p):
+    """How far a placement moves the sectors: the largest |shift| and the largest world move."""
+    return max([abs(v) for v in p.placement.shifts.values()] + [float(np.linalg.norm(v)) for v in
+                                                                 p.placement.moves.values()] + [0.0])
+
+
 def _base(design, base_text, env, cfg, stock, cache):
-    """The base placement at the largest joint stagger that places, else (and for the remedies) at the largest one
-    without layout conflicts (_layout_conflicts), which remedies do not resolve."""
+    """The base placement at the largest joint stagger that places (for a re-tiled layer offset: with the slack
+    anchor that moves the sectors least), else (and for the remedies) at the largest one without layout conflicts
+    (_layout_conflicts), which remedies do not resolve. Returns (Placed, (stagger, anchor))."""
     stags = sorted(set(cfg.stagger_mm), reverse=True)
+    anchors = _anchors(design, cfg)
     tried = {}
     for st in stags:
-        tried[st] = _attempt(design, base_text, env, cfg, stock, st, worlds=cache)
-        if tried[st].feasible:
-            return tried[st], st
-    use = next((st for st in stags if not _layout_conflicts(tried[st], cache[st])), min(stags))
+        for an in anchors:
+            tried[st, an] = _attempt(design, base_text, env, cfg, stock, st, worlds=cache, anchor=an)
+        ok = [an for an in anchors if tried[st, an].feasible]
+        if ok:
+            an = min(ok, key=lambda a: (round(_moved_mm(tried[st, a]), 3), anchors.index(a)))
+            return tried[st, an], (st, an)
+    use = next(((st, an) for st in stags for an in anchors if not _layout_conflicts(tried[st, an], cache[st, an])),
+               (min(stags), anchors[0]))
     return tried[use], use
 
 
-def _with_remedy(design, base_text, env, cfg, stock, cache, r, stagger):
+def _with_remedy(design, base_text, env, cfg, stock, cache, r, key):
     """The smallest amount of remedy r that places (coarse steps, then bisection to 0.5 mm); for a move with
-    thinning, the least thinning over the move steps, then the smallest move."""
+    thinning, the least thinning over the move steps, then the smallest move. key: (stagger, offset anchor) of the
+    base placement."""
     js = [_sheet_index(env, x) for x in r.sheets]
     t0s = {j: 2 * env.sheets[j].half[env.sheets[j].axis] for j in js}
 
@@ -926,7 +961,7 @@ def _with_remedy(design, base_text, env, cfg, stock, cache, r, stagger):
         if js:
             rem.update(sheets=list(r.sheets), thin_mm=round(float(x), 3),
                        thickness_mm={env.sheets[j].name: round(float(kw["thickness"][j]), 3) for j in js})
-        return _attempt(design, base_text, env, cfg, stock, stagger, worlds=cache, remedy=rem, **kw)
+        return _attempt(design, base_text, env, cfg, stock, key[0], worlds=cache, remedy=rem, anchor=key[1], **kw)
 
     def smallest(f, top):
         """Smallest x in (0, top] with f(x) feasible: (Placed, found)."""
@@ -978,12 +1013,12 @@ def place(design, counters=M.RUN2_COUNTERS, cfg=PlacementConfig(), env=None):
     env = env or E.Envelope.load(c0, cfg.upstream, cfg.downstream, cfg.hall, cfg.movable_material)
     stock = _World(M.Design(), base_text, env, cfg, 0.0)
     cache = {}
-    base, stagger = _base(design, base_text, env, cfg, stock, cache)
+    base, key = _base(design, base_text, env, cfg, stock, cache)
     out = [base]
     if base.feasible:
         return out
     for r in cfg.remedies:
-        p = _with_remedy(design, base_text, env, cfg, stock, cache, r, stagger)
+        p = _with_remedy(design, base_text, env, cfg, stock, cache, r, key)
         out.append(p)
         if p.feasible and cfg.policy == "first":
             break
@@ -991,14 +1026,14 @@ def place(design, counters=M.RUN2_COUNTERS, cfg=PlacementConfig(), env=None):
 
 
 def check(design, placement, counters=M.RUN2_COUNTERS, cfg=PlacementConfig(), stagger_mm=0.0, thickness=None,
-          env=None, solve=False):
+          env=None, solve=False, offset_anchor=None):
     """Violations of a given placement (shifts, moves, no_feb; sheets placed by the push rule, thickness {sheet
     selector: mm}): the check alone, no solving. Used to test hand-made placements against the envelope."""
     base_text = L.read_text(counters)
     c0 = G.parse_simpleconfig(base_text)
     env = env or E.Envelope.load(c0, cfg.upstream, cfg.downstream, cfg.hall, cfg.movable_material)
     stock = _World(M.Design(), base_text, env, cfg, 0.0)
-    w = _World(design, base_text, env, cfg, stagger_mm, stock)
+    w = _World(design, base_text, env, cfg, stagger_mm, stock, offset_anchor)
     th = {_sheet_index(env, k): float(v) for k, v in (thickness or {}).items()}
     sv = _Solver(w, placement.moves, th)
     for n, s in placement.shifts.items():

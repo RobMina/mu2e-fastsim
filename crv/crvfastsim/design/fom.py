@@ -293,7 +293,23 @@ def evaluate(design, muons, ctx=None, cfg=FomConfig(), calibration=None, dtype=n
     yields = {n: s.yield_per_mev for n, s in ctx.sectors.items()}
     dg = M.build(design, ctx.counters, yields)
     dg0 = nominal or M.build(M.Design(), ctx.counters, yields)
-    return _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0)
+    r = _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0)
+    if design.layer_offset is not None:        # on the stock positions: no re-tiling
+        from . import gaps as GP
+        ref = dg0 if GP.reference(design) == M.Design() else M.build(GP.reference(design), ctx.counters, yields)
+        r["gap_census"] = gap_census(design, dg, ref, ctx.counters, [])
+    return r
+
+
+def gap_census(design, dg, ref, counters, plans):
+    """gaps.compare of a layer-offset design against its reference (the same design at the stock offset), with the
+    offset and the counters the re-tiling added (layout.offset_plan of each chain)."""
+    from . import gaps as GP
+    from . import layout as L
+    c0 = GP.stock_config(counters)
+    r = GP.compare(dg, ref, c0)
+    return dict(r, layer_offset_mm=float(L.layer_offset(c0, design)),
+                extension_counters=int(sum(p["extra_counters"] for p in plans)), offset_retile=plans)
 
 
 def _check_optics(design, cfg):
@@ -365,9 +381,29 @@ def evaluate_placed(design, muons, ctx=None, cfg=FomConfig(), calibration=None, 
              deadtime_shield_uncalibrated=v.shield_modified, **{k: scores[id(v)][k] for k in keys if id(v) in scores})
         for v in variants]
     best["placement_wall_s"] = t_place
+    if design.layer_offset is not None:
+        best["gap_census"] = _placed_census(design, best_v, dg0, ctx, cfg)
     best["counters_text"] = best_v.text
     best["wall_s"] = time.perf_counter() - t0
     return best
+
+
+def _placed_census(design, v, dg0, ctx, cfg):
+    """gap_census of a placed variant against its reference: the stock layout when only the offset differs from the
+    nominal design, else the same design at the stock offset placed with the same configuration."""
+    from . import gaps as GP
+    from . import layout as L
+    from . import placement as P
+    dg = L.build(design, v.text, None, v.layout)
+    ref_design = GP.reference(design)
+    if ref_design == M.Design():
+        ref = dg0
+    else:
+        rv = P.place(ref_design, ctx.counters, dataclasses.replace(cfg.placement, remedies=()))
+        rv = next((x for x in rv if x.feasible), rv[0])
+        ref = L.build(ref_design, rv.text, None, rv.layout)
+    plans = L.offset_plan(GP.stock_config(ctx.counters), design, v.layout)
+    return gap_census(design, dg, ref, ctx.counters, plans)
 
 
 def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None, parent=None):
