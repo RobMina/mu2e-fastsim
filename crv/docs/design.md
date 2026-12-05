@@ -191,6 +191,49 @@ together, each hit with its own sector's cuts, and placed fillers join their par
 on placed geometry means `place_policy` and `coinc_groups=sector_type` together. (The G1 crvd04 Geant4 references
 were built on the v3 layout rules, before the default rules above, so they do not validate the default layout.)
 
+## Module swaps (`swap.py`)
+
+A swap keeps the stock CRV and replaces chosen modules (`<sector>.m<index>`, module index along the gap direction) by
+modules of the same envelope: the stock module's length and position, its counters' span along the gap direction, its
+stack thickness (4 x 19.80 mm counters and 3 x 9.525 mm aluminium, 107.775 mm) and its layer-offset direction.
+`swap.Replacement` sets what goes inside: N layers in a uniform stack (counter thickness from `thickness` or
+`scint_share`, aluminium gaps filling the rest) or the `split` stack (each stock layer as N / 4 counters, stock
+aluminium between the groups), rectangles of the width that fills the span with `counters` per layer (or of a given
+`width`, as many as fit, centred), or prisms of a given base (`profile="triangle"`, as many as fit, `flip` alternates
+the pattern from layer to layer), the k-of-N rule and PE threshold, and the optics (`scaled`: the parent sector's
+stock table scaled to the counter, or, for prisms, a reference prism table mapped affinely onto the design prism;
+`native`: the counter's own table). Every layer keeps the footprint of the stock layer it replaces (split stack: both
+halves at that layer's offset; uniform stack: from stock layer 0's to stock layer 3's offset in equal steps), so the
+module tiles with its stock neighbours layer by layer as the stock module does; `layer_offset` sets a uniform step
+instead. Each swapped module is a pseudo-sector with its parent's response, cuts and table length; it joins its
+parent's coincidence group when it is rectangular with the stock layer count. Other modules (`mixed`): `alone`
+searches them on their own with their own k of N, `slots` maps their layers onto the parent's layer slots (layer j
+of N to slot floor(4 j / N), the PE of a slot's layers added) and searches them with the sector type and its k, and
+`either` (default) takes the smaller P_miss of the two per muon, an upper bound on P_miss when the finder runs both
+searches. `Replacement()` rebuilds the stock module bit for bit (tested), and with sector-type groups its figures
+equal the stock ones exactly.
+
+Only muons whose line crosses a swapped envelope can change, so `swap.evaluate` scores the stock design once
+(`swap.nominal`) and re-scores only those (exact; `full=True` re-scores every muon and gives the same numbers,
+tested). The stock scores can be cached on disk (`swap.nominal(cache_dir=...)`, CLI `--nominal-cache`, kit jobs
+`CRVFS_NOMINAL_CACHE`, set by the UVA kit to a directory beside the job outputs), keyed by the content of the muon
+arrays, the stock tables, the context, the configuration, the dtype and the scoring source, so the points of a
+campaign score the stock design once (about 12 minutes on two cores for 885k muons). Outputs: the inefficiency and its paired change against stock, the deadtime rate ratio (per pseudo-sector,
+relative to the identity swap), the cost proxy of the whole CRV and of the swapped modules over the stock ones,
+channels added, and the light-yield margin of the swapped modules over their parent's stock counter. `swap.rank`
+attributes the stock inefficiency to modules: per module, the gain a perfect module would bring (the P_miss of the
+muons crossing its envelope), the gap and edge crossings (fewer than k of its layers crossed), and a greedy order.
+
+```bash
+python -m crvfastsim.design.swap rank --muons M.npz --lookup-dir L --dtype float64 --out rank.json
+python -m crvfastsim.design.swap evaluate --muons M.npz --lookup-dir L --dtype float64 \
+    --modules T4.m6,T4.m7 --rep '{"n_layers": 8, "stack": "split", "coincidence_layers": 6}' --out swap.json
+python -m crvfastsim.design.swap curve ... --modules <order> --reps '{"split8": {...}}' --max-n 15 --out curve.json
+```
+
+Kit: `crv_design` with `swap_modules` (the order), `n_swap` and `rep_*` (kit_task docstring); prisms name their
+endpoint-resident table set (`rep_table_set`).
+
 ## Comparison with stock (`stockcmp.py`)
 
 Input: the TFileService files of a stock job that ran the CrvStepTableDumper (`dump/`) and the CrvRecoTableDumper

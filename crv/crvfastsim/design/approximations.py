@@ -23,5 +23,14 @@ WORKFLOW = Workflow(
                          "about the DS axis)",
         "deadtime_rate_model": "stock CRV response and reco on beam-background frames in the design geometry "
                                "(here: accidental and correlated rates calibrated at the nominal design)",
+        "swap_scaled_prisms": "the lookup table of each prism section from the stock optical simulation (here, in a "
+                              "module swap with prism optics 'scaled': a reference prism table read at the affinely "
+                              "mapped point, the light carried by the true path and the perimeter ratio; optics "
+                              "'native' reads the section's own table)",
+        "swap_coincidence_groups": "a coincidence finder for the swapped modules (here: rectangular modules with the"
+                                   " stock layer count join their sector type, as the stock finder does; others, by "
+                                   "default, the better of a search alone with their own k of N and a search with "
+                                   "their sector type over the parent's layer slots, an upper bound on P_miss when "
+                                   "both run; swap --mixed alone or slots for either search only)",
     },
 )
