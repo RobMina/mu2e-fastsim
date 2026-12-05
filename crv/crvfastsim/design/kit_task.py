@@ -282,21 +282,10 @@ def time_window(mode, pairs):
                                                  for init in inits), **extra)
 
 
-def run(argv=None):
-    """The job side: evaluate one design point, write eval.json and metrics.json into --out."""
+def parser(prog="python -m crvfastsim.design.kit_task run"):
+    """The job-side arguments (run; scan.py adds its own)."""
     import argparse
-    import dataclasses
-    import json
-    import os
-
-    import numpy as np
-
-    from . import deadtime as DT
-    from . import fom
-    from . import module as M
-    from . import optics as O
-    from .approximations import WORKFLOW
-    p = argparse.ArgumentParser(prog="python -m crvfastsim.design.kit_task run")
+    p = argparse.ArgumentParser(prog=prog)
     p.add_argument("--out", required=True)
     p.add_argument("--muons", required=True)
     p.add_argument("--lookup-dir", required=True)
@@ -324,8 +313,18 @@ def run(argv=None):
                    help="diagnostic: k-of-N and threshold only (FomConfig.finder_cuts False)")
     p.add_argument("--native-model-scale", type=float, default=None,
                    help="native tables: optical-model scale (default optics.V6_OVER_CURRENT)")
-    a = p.parse_args(argv)
-    design = M.Design(**design_dict(a.design))
+    return p
+
+
+def setup(a):
+    """(ctx, cfg, muons) of parsed job arguments: the scoring set-up every point of a job shares."""
+    import dataclasses
+
+    import numpy as np
+
+    from . import deadtime as DT
+    from . import fom
+    from . import optics as O
     remedy_words(a.place_remedies)
     ctx = fom.Context(lookup_dir=a.lookup_dir, native_lookup_dir=a.native_lookup_dir or None)
     native = {} if a.table_mode == "scaled" else dict(
@@ -342,12 +341,34 @@ def run(argv=None):
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
     muons = dict(origin=z["origin"][:n], direction=z["direction"][:n], p=z["p"][:n])
-    r = fom.evaluate(design, muons, ctx, cfg, None, np.float64 if a.dtype == "float64" else np.float32)
+    return ctx, cfg, muons
+
+
+def check_tables(r, a):
+    """Stop the job when the point read a substituted lookup table."""
     if r["table_substitutions"]:
         raise SystemExit(f"crv_design: lookup tables missing from {a.lookup_dir}: {sorted(r['table_substitutions'])}")
     if r.get("native_table_substitutions"):
         raise SystemExit(f"crv_design: native tables missing from {a.native_lookup_dir}: "
                          f"{sorted(r['native_table_substitutions'])}")
+
+
+def run(argv=None):
+    """The job side: evaluate one design point, write eval.json and metrics.json into --out."""
+    import dataclasses
+    import json
+    import os
+
+    import numpy as np
+
+    from . import fom
+    from . import module as M
+    from .approximations import WORKFLOW
+    a = parser().parse_args(argv)
+    design = M.Design(**design_dict(a.design))
+    ctx, cfg, muons = setup(a)
+    r = fom.evaluate(design, muons, ctx, cfg, None, np.float64 if a.dtype == "float64" else np.float32)
+    check_tables(r, a)
     if "counters_text" in r:                   # the placed layout: what a stock reference of this point is built on
         with open(os.path.join(a.out, "crv_counters_placed.txt"), "w") as f:
             f.write(r.pop("counters_text"))

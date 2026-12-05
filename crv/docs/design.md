@@ -14,6 +14,8 @@ python -m crvfastsim.design closure --muons muons.npz --dtype float64 --lookup-d
     --photon-map DIR/photonMap.root --mode mean|sampled --out closure.json    # optics model vs the full chain
 python -m crvfastsim.design stockcmp STOCK.root ... --dtype float64 [--design D] [--gen GEN.root ...] \
     [--geometry-check] --out stockcmp.json                                    # paired comparison with stock
+python -m crvfastsim.design.scan --designs points.json --pe-thresholds 8 12 --refs run2 --out DIR \
+    [kit_task run arguments]                                  # many points in one job, paired differences
 ```
 
 ## Design knobs (`module.Design`)
@@ -74,6 +76,14 @@ the placed counters text describes the module boxes only.
 | `coincidence` | per sector, the rule used: "k of N, threshold PE" |
 | `ly_margin` | min over sectors of the design's minimum light yield along its longest counter (better end, normal incidence, aged by `aging_c1`) over the nominal design's (aged by `aging_ref`) |
 | `cost`, `cost_rel`, `cost_terms` | scintillator volume [m^3], channels, absorber mass [t], fiber length x diameter^2 [m mm^2], each over the nominal design; `cost` is their mean |
+| `inefficiency_pe` | with `FomConfig.extra_pe_thresholds`: the inefficiency, its error and per-sector split at each listed threshold (one value in every sector), on the same crossings and expected PE; the other metrics stay at the design's thresholds |
+| `p_miss` | with `FomConfig.keep_p_miss`: P_miss per muon (float32, NaN for muons that stop) per threshold label, for paired comparisons (not JSON) |
+
+**Paired scans (`scan.py`).** Every point of a list is scored in one job with the kit job's set-up
+(`kit_task.setup`), at the design thresholds and at `--pe-thresholds`; each point gets the paired difference
+mean(P_miss - P_miss_ref) and its standard error against each reference point (`--refs`). The points share the muons,
+so the paired error is much smaller than the combined error of two separate points (`compare`), which is an upper
+bound. Use it to measure how wide a minimum is: scan a family of designs along one parameter and compare neighbours.
 
 The muon sample (`muons`) is the CRY muons whose line passes through a cylinder about the detector-solenoid axis
 from the stopping target to the tracker end (`fom.PROXY`), a geometric stand-in for the CE-like selection. With
@@ -289,6 +299,10 @@ with an end at or above threshold against the model's mean probability; the frac
 coincidence cluster against the mean P_coinc. `--geometry-check` places every stock CrvStep in the design bar of the
 same index (1.0 = the stock geometry is the design's). `--gen` (dumps of every generated event) adds the paired
 CE-proxy inefficiency; events the stock job dropped for having no CRV steps count as stock misses.
+`by_chord` (per sector and overall) bins the layer rows by the model's total chord in the layer (adjacent counters
+summed): short chords are the corner crossings next to module joints and counter edges that small layer offsets rely
+on. The closure (`closure.py`) has the same breakdown against the full photon + SiPM chain; with `--mode sampled` its
+full arm carries the energy-loss fluctuations of thin crossings that the model's Poisson mean leaves out.
 
 Reference numbers (stock Offline, Run 2 conditions, 3 GeV muons on a top module, 33,334 per angle): stock/model PE
 0.847 +- 0.001 at 0, 15 and 30 degrees from the counter normal, while the PE itself grows by 16 %. The tilt

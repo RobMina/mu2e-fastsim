@@ -1,0 +1,163 @@
+"""Scoring at extra PE thresholds on the same crossings (FomConfig.extra_pe_thresholds), per-muon P_miss for paired
+comparisons (keep_p_miss, scan.py), and the chord-length breakdown of the PE closure and stock comparison
+(closure.chord_bins). Synthetic counters, both dtypes."""
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from crvfastsim.design import closure as CL                              # noqa: E402
+from crvfastsim.design import fom as F                                   # noqa: E402
+from crvfastsim.design import kit_task as KT                             # noqa: E402
+from crvfastsim.design import module as M                                # noqa: E402
+from crvfastsim.design import optics as O                                # noqa: E402
+from crvfastsim.design import scan as S                                  # noqa: E402
+from crvfastsim.design import stockcmp as SC                             # noqa: E402
+from crvfastsim.design import veto as V                                  # noqa: E402
+from test_design import COUNTERS, _ctx, _muons                           # noqa: E402
+
+DTYPES = [np.float32, np.float64]
+
+
+@pytest.fixture
+def counters(tmp_path):
+    p = tmp_path / "crv_counters_test.txt"
+    p.write_text(COUNTERS)
+    return str(p)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_extra_thresholds_equal_a_design_at_that_threshold(counters, dtype):
+    mu = _muons(3000, seed=21)
+    d = M.Design(layer_shifts=(0.0, 20.0, 40.0, 20.0))
+    r = F.evaluate(d, mu, _ctx(counters), F.FomConfig(extra_pe_thresholds=(5.0, 12.0)), dtype=dtype)
+    base = F.evaluate(d, mu, _ctx(counters), dtype=dtype)
+    assert r["inefficiency"] == base["inefficiency"]                   # the design's own thresholds are untouched
+    assert r["deadtime_rate_ratio"] == base["deadtime_rate_ratio"] and "inefficiency_pe" not in base
+    assert set(r["inefficiency_pe"]) == {"5", "12"}
+    for t in (5.0, 12.0):
+        one = F.evaluate(M.Design(layer_shifts=d.layer_shifts, pe_threshold=t), mu, _ctx(counters), dtype=dtype)
+        got = r["inefficiency_pe"][f"{t:g}"]
+        assert got["inefficiency"] == pytest.approx(one["inefficiency"], rel=1e-12)
+        assert got["inefficiency_err"] == pytest.approx(one["inefficiency_err"], rel=1e-12)
+        assert got["inefficiency_sector"] == pytest.approx(one["inefficiency_sector"], rel=1e-12)
+    # a higher threshold loses more muons
+    assert r["inefficiency_pe"]["12"]["inefficiency"] >= r["inefficiency_pe"]["5"]["inefficiency"]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_keep_p_miss_is_the_inefficiency_per_muon(counters, dtype):
+    mu = _muons(3000, seed=22)
+    r = F.evaluate(M.Design(), mu, _ctx(counters), F.FomConfig(keep_p_miss=True, extra_pe_thresholds=(12.0,)),
+                   dtype=dtype)
+    pm = r["p_miss"]
+    assert set(pm) == {"design", "12"} and all(q.dtype == np.float32 and len(q) == 3000 for q in pm.values())
+    assert float(np.nanmean(pm["design"].astype(np.float64))) == pytest.approx(r["inefficiency"], rel=1e-5)
+    assert float(np.nanmean(pm["12"].astype(np.float64))) == pytest.approx(
+        r["inefficiency_pe"]["12"]["inefficiency"], rel=1e-5)
+    assert np.isnan(pm["design"]).sum() == round(r["stopped_fraction"] * 3000)
+
+
+def test_pe_threshold_results_agree_between_dtypes(counters):
+    mu = _muons(3000, seed=23)
+    cfg = F.FomConfig(extra_pe_thresholds=(8.0, 12.0))
+    d = M.Design(layer_shifts=(0.0, 25.68, 12.84, 38.52))
+    r64 = F.evaluate(d, mu, _ctx(counters), cfg, dtype=np.float64)
+    r32 = F.evaluate(d, mu, _ctx(counters), cfg, dtype=np.float32)
+    for lab in ("8", "12"):
+        a, b = r64["inefficiency_pe"][lab], r32["inefficiency_pe"][lab]
+        assert b["inefficiency"] == pytest.approx(a["inefficiency"], rel=1e-3, abs=1e-6)
+
+
+def test_paired_difference():
+    a = np.array([0.1, 0.2, np.nan, 0.4, 0.0], np.float32)
+    b = np.array([0.0, 0.2, 0.3, np.nan, 0.1], np.float32)
+    d, se, n = S.paired(a, b)
+    diff = np.array([0.1, 0.0, -0.1])
+    assert n == 3 and d == pytest.approx(diff.mean(), abs=1e-7)
+    assert se == pytest.approx(diff.std(ddof=1) / np.sqrt(3), rel=1e-6)
+    assert S.paired(a[:1], b[:1])[2] == 1 and np.isnan(S.paired(a[:1], b[:1])[0])
+
+
+def test_scan_pairs_every_point_with_the_references(counters, tmp_path, monkeypatch):
+    mu = _muons(2000, seed=24)
+    ctx = _ctx(counters)
+    monkeypatch.setattr(KT, "setup", lambda a: (ctx, F.FomConfig(), mu))
+    pts = [dict(label="uniform", design=["layer_offset=42"]),
+           dict(label="chevron", design=["layer_shift_1=20", "layer_shift_2=40", "layer_shift_3=20"]),
+           dict(label="flat", design=["layer_offset=0"])]
+    (tmp_path / "pts.json").write_text(json.dumps(pts))
+    args = ["--out", str(tmp_path), "--muons", "x.npz", "--lookup-dir", "x", "--dtype", "float64",
+            "--pe-scale", "1", "--kappa", "1", "--f-acc", "0.5", "--beta", "1", "--aging-c1", "1", "--aging-ref", "1",
+            "--designs", str(tmp_path / "pts.json"), "--pe-thresholds", "12", "--refs", "uniform", "flat",
+            "--save-p-miss"]
+    assert S.main(args) == 0
+    out = json.loads((tmp_path / "scan.json").read_text())
+    rows = {r["label"]: r for r in out["rows"]}
+    assert [r["label"] for r in out["rows"]] == ["uniform", "chevron", "flat"] and out["refs"] == ["uniform", "flat"]
+    for lab, r in rows.items():
+        assert set(r["paired"]) == {"uniform", "flat"} and set(r["paired"]["flat"]) == {"design", "12"}
+        if lab != "chevron":                       # a reference against itself
+            assert r["paired"][lab]["design"]["d_ineff"] == 0.0
+        z = np.load(tmp_path / f"p_miss_{lab}.npz")
+        for ref in ("uniform", "flat"):
+            q = np.load(tmp_path / f"p_miss_{ref}.npz")
+            for t in ("design", "12"):
+                d, se, n = S.paired(z[t], q[t])
+                assert r["paired"][ref][t]["d_ineff"] == pytest.approx(d, abs=1e-15)
+        # the paired difference is the difference of the inefficiencies when no muon stops
+        if r["stopped_fraction"] == 0.0 and rows["uniform"]["stopped_fraction"] == 0.0:
+            assert r["paired"]["uniform"]["design"]["d_ineff"] == pytest.approx(
+                r["inefficiency"] - rows["uniform"]["inefficiency"], abs=1e-6)
+    assert rows["chevron"]["gap_census"]["layer_shifts_mm"] == [0.0, 20.0, 40.0, 20.0]
+
+
+def test_scan_refuses_unknown_references(counters, tmp_path, monkeypatch):
+    (tmp_path / "pts.json").write_text(json.dumps([dict(label="a", design=[])]))
+    monkeypatch.setattr(KT, "setup", lambda a: pytest.fail("no scoring before the check"))
+    args = ["--out", str(tmp_path), "--muons", "x", "--lookup-dir", "x", "--dtype", "float32", "--pe-scale", "1",
+            "--kappa", "1", "--f-acc", "0.5", "--beta", "1", "--aging-c1", "1", "--aging-ref", "1",
+            "--designs", str(tmp_path / "pts.json"), "--refs", "b"]
+    with pytest.raises(SystemExit):
+        S.main(args)
+
+
+def test_chord_bins():
+    chord = np.array([1.0, 3.0, 4.0, 19.8, 25.0, 50.0])
+    hit = np.array([0, 1, 0, 1, 1, 1], bool)
+    p = np.array([0.2, 0.6, 0.4, 0.99, 1.0, 1.0])
+    pa = np.array([1.0, 9.0, 3.0, 40.0, 50.0, 90.0])
+    pb = np.array([2.0, 9.0, 3.0, 40.0, 50.0, 100.0])
+    out = CL.chord_bins(chord, hit, p, pa, pb)
+    assert sum(b["rows"] for b in out) == 6
+    b25 = next(b for b in out if b["chord_lo_mm"] == 2.0)
+    assert b25["rows"] == 2 and b25["hit_a"] == 0.5 and b25["hit_b"] == pytest.approx(0.5)
+    assert b25["pe_ratio"] == 1.0
+    assert out[-1]["chord_hi_mm"] == np.inf and out[-1]["pe_ratio"] == pytest.approx(0.9)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_stockcmp_by_chord_closes_on_the_model_itself(counters, dtype):
+    """Stock arm = the model's own expected PE: every chord bin has PE ratio 1 and covers every layer row."""
+    ctx = _ctx(counters)
+    mu = _muons(500, seed=7)
+    dg = M.build(M.Design(), counters, {n: s.yield_per_mev for n, s in ctx.sectors.items()})
+    idx, pos = V.sector_crossings(dg, mu["origin"], mu["direction"])
+    pe = F.sector_pe(dg, ctx, idx, pos, mu["p"], O.OpticsConfig(), np.float64)
+    ev, bar, side, pv = idx[:, 0], np.repeat(idx[:, 1], 2), np.tile([0, 1], len(idx)), pe.reshape(-1)
+    keep = pv > 0
+    pev = np.repeat(ev, 2)[keep]
+    pulses = dict(event=pev, idx=np.zeros(keep.sum(), np.int64), bar=bar[keep], side=side[keep], pe=pv[keep])
+    first = np.unique(pev * 16 + dg.sector[pulses["bar"]], return_index=True)[1]
+    clusters = dict(event=pev[first], cluster=np.arange(len(first)), bar=pulses["bar"][first])
+    stock = dict(n_events=len(mu["p"]), muons=dict(event=np.arange(len(mu["p"])), **mu), pulses=pulses,
+                 clusters=clusters)
+    out = SC.compare(stock, M.Design(), ctx, dtype=dtype)
+    assert out["by_chord"]
+    for b in out["by_chord"]:
+        assert b["pe_ratio"] == pytest.approx(1.0, rel=1e-5)
+    for s in out["sectors"].values():
+        assert sum(b["rows"] for b in s["by_chord"]) >= sum(r["rows"] for r in s["pe"]) > 0

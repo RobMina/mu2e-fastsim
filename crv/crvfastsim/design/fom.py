@@ -8,7 +8,13 @@
   ly_margin          min over sectors of the design's minimum light yield along the counter (better end, normal
                      incidence, aged by ``aging_c1``) over the nominal design's (aged by ``aging_ref``);
   cost               mean of the four cost terms (module.cost_terms), each normalised to the nominal design, or
-                     with FomConfig.cost_weights their weighted mean (sum w_k term_k / sum w_k), e.g. by price.
+                     with FomConfig.cost_weights their weighted mean (sum w_k term_k / sum w_k), e.g. by price;
+  inefficiency_pe    with FomConfig.extra_pe_thresholds: the inefficiency (and its per-sector split) at each listed
+                     threshold, one PE threshold in every sector, on the same crossings and expected PE (the
+                     deadtime and the other figures stay at the design's thresholds).
+With FomConfig.keep_p_miss the result also carries ``p_miss``: {label: float32 [n] P_miss per muon, NaN for the
+muons that stop}, label "design" for the design's thresholds and the threshold for each extra one, for paired
+comparisons of designs on the same muons (not JSON: pop it before writing).
 The nominal design is the Design() of the same counters file, run through the same code.
 """
 from __future__ import annotations
@@ -68,6 +74,9 @@ class FomConfig:
     placement: object = None   # placement.PlacementConfig: lay the design out (layout.py) and place it in the
                                # detector envelope (placement.py), scoring every placed variant; None = module.build
                                # on the stock sector positions, no envelope
+    extra_pe_thresholds: tuple = ()   # PE thresholds (one value in every sector) also scored for the inefficiency
+                                      # (``inefficiency_pe``), on the same crossings
+    keep_p_miss: bool = False  # return the per-muon P_miss arrays (``p_miss``) for paired comparisons
 
 
 def proxy_entry_t(origin, direction, proxy=PROXY):
@@ -434,12 +443,16 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     thr = np.full_like(thr0, design.pe_threshold) if design.pe_threshold is not None else thr0
     k = np.array([V.required_layers(int(dg.n_layers[s]), req[nm], design.coincidence_layers, design.spare_layers)
                   for s, nm in enumerate(names)])
-    pm, (gt, gs, pc) = V.p_miss(n, idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
-                                finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions)
-                                if cfg.finder_cuts else None,
-                                V.group_index(names, groups),
-                                None if tw is None else timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, groups, tw,
-                                                                         cfg.prism_finder_positions))
+    fcfg = finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions) if cfg.finder_cuts else None
+    gidx = V.group_index(names, groups)
+    tcfg = None if tw is None else timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, groups, tw,
+                                                 cfg.prism_finder_positions)
+
+    def p_miss_at(th):
+        return V.p_miss(n, idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, th, k, fcfg, gidx,
+                        tcfg)
+
+    pm, (gt, gs, pc) = p_miss_at(thr)
     covered = np.zeros(n, bool)
     covered[idx[:, 0]] = True
     ymax = np.full(n, -np.inf)
@@ -454,6 +467,13 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     nl_ = max(int(live.sum()), 1)
     per = {nm: float(pm[(top == s) & live].sum() / nl_) for s, nm in enumerate(names)}
     se = float(pm[live].std(ddof=1) / np.sqrt(nl_)) if nl_ > 1 else float("nan")
+    pms = {"design": pm}
+    for t in cfg.extra_pe_thresholds:
+        pms[f"{float(t):g}"] = p_miss_at(np.full_like(thr0, float(t)))[0]
+    extra = {lab: dict(inefficiency=float(q[live].mean()) if live.any() else float("nan"),
+                       inefficiency_err=float(q[live].std(ddof=1) / np.sqrt(nl_)) if nl_ > 1 else float("nan"),
+                       inefficiency_sector={nm: float(q[(top == s) & live].sum() / nl_) for s, nm in enumerate(names)})
+             for lab, q in pms.items() if lab != "design"}
     # light yield (C1) and deadtime
     c1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_c1)
     c0 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_ref)
@@ -489,4 +509,8 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     for k_ in ("deadtime", "deadtime_sector", "calibration_source"):
         if k_ in dt:
             out[k_] = dt[k_]
+    if extra:
+        out["inefficiency_pe"] = extra
+    if cfg.keep_p_miss:
+        out["p_miss"] = {lab: np.where(live, q, np.nan).astype(np.float32) for lab, q in pms.items()}
     return out
