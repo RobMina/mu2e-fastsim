@@ -458,8 +458,9 @@ def run_swap(a, sw):
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
     muons = dict(origin=z["origin"][:n], direction=z["direction"][:n], p=z["p"][:n])
-    r = S.evaluate({m: rep for m in mods}, muons, ctx, cfg, np.float64 if a.dtype == "float64" else np.float32,
-                   ref_prism=ref)
+    dt = np.float64 if a.dtype == "float64" else np.float32
+    nom = S.nominal(muons, ctx, cfg, dt, cache_dir=os.environ.get("CRVFS_NOMINAL_CACHE") or None)   # exact
+    r = S.evaluate({m: rep for m in mods}, muons, ctx, cfg, dt, nom=nom, ref_prism=ref)
     if r["table_substitutions"] or r["native_table_substitutions"]:
         raise SystemExit(f"crv_design: lookup tables missing: {r['table_substitutions']} "
                          f"{r['native_table_substitutions']}")

@@ -208,7 +208,10 @@ module bit for bit (tested), and with sector-type groups its figures equal the s
 
 Only muons whose line crosses a swapped envelope can change, so `swap.evaluate` scores the stock design once
 (`swap.nominal`) and re-scores only those (exact; `full=True` re-scores every muon and gives the same numbers,
-tested). Outputs: the inefficiency and its paired change against stock, the deadtime rate ratio (per pseudo-sector,
+tested). The stock scores can be cached on disk (`swap.nominal(cache_dir=...)`, CLI `--nominal-cache`, kit jobs
+`CRVFS_NOMINAL_CACHE`, set by the UVA kit to a directory beside the job outputs), keyed by the content of the muon
+arrays, the stock tables, the context, the configuration, the dtype and the scoring source, so the points of a
+campaign score the stock design once (about 12 minutes on two cores for 885k muons). Outputs: the inefficiency and its paired change against stock, the deadtime rate ratio (per pseudo-sector,
 relative to the identity swap), the cost proxy of the whole CRV and of the swapped modules over the stock ones,
 channels added, and the light-yield margin of the swapped modules over their parent's stock counter. `swap.rank`
 attributes the stock inefficiency to modules: per module, the gain a perfect module would bring (the P_miss of the

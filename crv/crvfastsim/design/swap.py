@@ -30,7 +30,9 @@ grouping (measured by ``evaluate(..., Replacement())``).
 Speed: a muon whose line does not cross a swapped module's envelope crosses exactly the same counters and absorbers
 as in the stock design, so its P_miss, stack range and highest sector are the stock ones. ``evaluate`` scores the
 stock design once (``Nominal``, reusable across points) and re-scores only the muons that cross a swapped envelope;
-``full=True`` re-scores every muon (equal results, tested). This is exact, not an approximation.
+``full=True`` re-scores every muon (equal results, tested). This is exact, not an approximation. ``nominal`` can
+keep the stock scores in a cache directory (``cache_dir``), keyed by the muon arrays, the stock tables, the context,
+the configuration, the dtype and the source of the scoring modules, so a campaign scores the stock design once.
 
 Figures of merit (as fom.evaluate, on the swapped CRV): inefficiency and its paired change against stock (with the
 standard error of the per-muon difference), the deadtime rate ratio (deadtime.py terms per pseudo-sector, the
@@ -47,7 +49,10 @@ order of modules by the gain a set of perfect modules would give.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import math
+import os
+import pickle
 import time
 from dataclasses import dataclass
 
@@ -541,12 +546,56 @@ class Nominal:
     n: int
 
 
-def nominal(muons, ctx=None, cfg=F.FomConfig(), dtype=np.float64):
+def _file_digest(path, h):
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+
+
+def nominal_key(muons, ctx, cfg, dtype):
+    """Content key of the stock scores: muon arrays, stock tables, context, configuration, dtype, scoring source."""
+    from ..response import lookup
+    h = hashlib.sha256(b"swap-nominal-v1")
+    for k in ("origin", "direction", "p"):
+        a = np.ascontiguousarray(muons[k])
+        h.update(f"{k}{a.dtype}{a.shape}".encode())
+        h.update(a.tobytes())
+    h.update(repr((np.dtype(dtype).name, ctx.counters, sorted(ctx.sectors.items()), sorted(ctx.cuts.items()),
+                   cfg)).encode())
+    d = ctx.lookup_dir or lookup.lookup_dir()
+    for t in sorted({s.table for s in ctx.sectors.values()}):
+        f = os.path.join(d, "LookupTable_" + t)
+        h.update(t.encode())
+        if os.path.exists(f):
+            _file_digest(f, h)
+        elif ctx.tables.get(t) is not None:       # a table given in memory (tests)
+            h.update(pickle.dumps(ctx.tables[t]))
+    here = os.path.dirname(os.path.abspath(__file__))
+    for m in ("swap.py", "fom.py", "veto.py", "optics.py", "module.py", "layout.py"):
+        if os.path.exists(os.path.join(here, m)):
+            _file_digest(os.path.join(here, m), h)
+    return h.hexdigest()[:32]
+
+
+def nominal(muons, ctx=None, cfg=F.FomConfig(), dtype=np.float64, cache_dir=None):
+    """The stock design scored on ``muons``; with ``cache_dir``, loaded from / saved to nominal_<key>.npz there."""
     ctx = ctx or F.Context()
     yields = {nm: s.yield_per_mev for nm, s in ctx.sectors.items()}
     dg0 = M.build(M.Design(), ctx.counters, yields)
+    path = os.path.join(cache_dir, f"nominal_{nominal_key(muons, ctx, cfg, dtype)}.npz") if cache_dir else None
+    if path and os.path.exists(path):
+        z = np.load(path)
+        sc = Scored(z["pm"], z["stopped"], z["top"].astype(object), z["idx"], [str(x) for x in z["names"]])
+        return Nominal(dg0, sc, len(muons["p"]))
     sw0 = Swapped(dg0, {}, np.zeros(0, np.int64), np.zeros(0, np.int64))
-    return Nominal(dg0, score(sw0, muons, ctx, cfg, dtype), len(muons["p"]))
+    sc = score(sw0, muons, ctx, cfg, dtype)
+    if path:
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp.npz"
+        np.savez(tmp, pm=sc.pm, stopped=sc.stopped, top=np.asarray(sc.top, str), idx=sc.idx,
+                 names=np.asarray(sc.names, str))
+        os.replace(tmp, path)
+    return Nominal(dg0, sc, len(muons["p"]))
 
 
 def envelope_boxes(dg, keys, env, pad=1.0, extra=None):
@@ -778,6 +827,7 @@ def _common(p):
     p.add_argument("--coinc-groups", default="sector_type", choices=("", "sector_type"))
     p.add_argument("--time-window", default="stock", choices=("", "stock", "offline_mc"))
     p.add_argument("--max-muons", type=int, default=0)
+    p.add_argument("--nominal-cache", default="", help="directory of cached stock scores (swap.nominal)")
     p.add_argument("--out", required=True)
 
 
@@ -816,7 +866,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     ctx, cfg, muons, dtype, ref = _setup(a)
     t0 = time.perf_counter()
-    nom = nominal(muons, ctx, cfg, dtype)
+    nom = nominal(muons, ctx, cfg, dtype, cache_dir=a.nominal_cache or None)
     head = dict(cmd=a.cmd, muons=a.muons, dtype=np.dtype(dtype).name, n_muons=len(muons["p"]),
                 fom=dataclasses.asdict(cfg), wall_nominal_s=time.perf_counter() - t0)
     if a.cmd == "rank":

@@ -148,6 +148,30 @@ def test_nominal_equals_fom_evaluate(counters, dtype, groups):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_nominal_cache_round_trip(counters, dtype, tmp_path):
+    mu = _muons(3000)
+    cfg = F.FomConfig(coincidence_groups=GROUPS)
+    cache = str(tmp_path / "cache")
+    a = S.nominal(mu, _ctx(counters), cfg, dtype)
+    b = S.nominal(mu, _ctx(counters), cfg, dtype, cache_dir=cache)          # scored and saved
+    assert len(list((tmp_path / "cache").glob("nominal_*.npz"))) == 1
+    c = S.nominal(mu, _ctx(counters), cfg, dtype, cache_dir=cache)          # loaded
+    for x in (b, c):
+        for k in ("pm", "stopped", "idx"):
+            np.testing.assert_array_equal(getattr(x.scored, k), getattr(a.scored, k))
+        assert list(x.scored.top) == list(a.scored.top) and x.scored.names == a.scored.names
+    rep = S.Replacement(n_layers=8, stack="split")
+    r0 = S.evaluate({("A", 1): rep}, mu, _ctx(counters), cfg, dtype, nom=a)
+    r1 = S.evaluate({("A", 1): rep}, mu, _ctx(counters), cfg, dtype, nom=c)
+    for k in ("inefficiency", "inefficiency_stock", "delta_inefficiency", "deadtime_rate_ratio", "ly_margin"):
+        assert r0[k] == r1[k], k
+    key = S.nominal_key(mu, _ctx(counters), cfg, dtype)
+    assert S.nominal_key(_muons(3000, seed=2), _ctx(counters), cfg, dtype) != key
+    assert S.nominal_key(mu, _ctx(counters), F.FomConfig(), dtype) != key
+    assert S.nominal_key(mu, _ctx(counters), cfg, np.float32 if dtype == np.float64 else np.float64) != key
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_identity_swap_grouped_is_exact(counters, dtype):
     mu = _muons(3000)
     cfg = F.FomConfig(coincidence_groups=GROUPS)
