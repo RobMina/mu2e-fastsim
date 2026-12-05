@@ -438,11 +438,14 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
             # the same holds when the earliest candidate of every layer lies within the window (a window starting
             # at the earliest of them then holds a candidate of every layer), which ignores later duplicates
             Wc = W[g]
-            first = np.full((nc, S_, nmax), np.inf)
-            for l_ in range(nmax):
-                sel_l = valid & (lay == l_)
-                if sel_l.any():
-                    first[:, :, l_] = np.where(sel_l[:, None, :], ts, np.inf).min(2)
+            # candidates by (group, layer, rank in the layer): one scatter, one min
+            lc = c["l"][ci]
+            o_ = np.lexsort((cs, lc, cp))
+            key = cp[o_] * nmax + lc[o_]
+            rank = np.arange(len(o_)) - np.searchsorted(key, key)
+            tl = np.full((nc, nmax, int(rank.max()) + 1 if len(rank) else 1, S_), np.inf)
+            tl[cp[o_], lc[o_], rank] = ts.transpose(0, 2, 1)[cp[o_], cs[o_]]
+            first = tl.min(2).transpose(0, 2, 1)                                     # [c, S, N]
             has = np.isfinite(first)
             spread = (np.where(has, first, -np.inf).max(2) - first.min(2))           # [c, S]; -inf: no candidate
             qs = np.repeat(p_now[:, side, None], S_, axis=1)
