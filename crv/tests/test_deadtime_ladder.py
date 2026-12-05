@@ -103,3 +103,17 @@ def test_float32_matches_float64_on_random_sample():
     r32 = L.ladder(rows, tt, c, NAMES, dtype=np.float32, window=(-150.0, 150.0))
     for k in r64:
         assert r32[k]["n_vetoed"] == r64[k]["n_vetoed"]
+
+
+def test_factorised_sector_rung():
+    from crvfastsim.deadtime import scan as S
+    t = np.full(4, 1000.0)
+    rows, tt = L.select(_tracks(4, t), dict(n=4, trig=np.ones(4, bool)))
+    # E1 (index 2): two vetoing coincidences, one below its 280 PE threshold; U (3): one, above 70
+    c = _coinc([0, 1, 2, 3], [2, 2, 3, 1], [950.0, 950.0, 950.0, 950.0], pe=[200.0, 400.0, 100.0, 300.0])
+    red = S.reduction_fractions(rows, tt, c, NAMES, L.VetoRule(), {"E1": 280.0, "U": 70.0}, "coinc")
+    assert red["E1"] == pytest.approx(0.5) and red["U"] == pytest.approx(0.0) and red["R1"] is None
+    ev = S.reduction_fractions(rows, tt, c, NAMES, L.VetoRule(), {"E1": 280.0}, "event")
+    assert ev["E1"] == pytest.approx(0.5)
+    f = S.factorised({"R1": 0.0, "T3": 0.25, "E1": 0.5, "U": 0.25}, red)
+    assert f["sector"]["E1"] == pytest.approx(0.25) and f["total"] == pytest.approx(0.75)
