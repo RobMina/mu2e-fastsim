@@ -157,7 +157,8 @@ def test_stockcmp_by_chord_closes_on_the_model_itself(counters, dtype):
                  clusters=clusters)
     out = SC.compare(stock, M.Design(), ctx, dtype=dtype)
     assert out["by_chord"]
+    tol = 1e-5 if dtype == np.float64 else 1e-3              # float32 crossings move the PE by ~1e-4
     for b in out["by_chord"]:
-        assert b["pe_ratio"] == pytest.approx(1.0, rel=1e-5)
+        assert b["pe_ratio"] == pytest.approx(1.0, rel=tol)
     for s in out["sectors"].values():
         assert sum(b["rows"] for b in s["by_chord"]) >= sum(r["rows"] for r in s["pe"]) > 0
