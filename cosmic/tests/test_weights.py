@@ -4,6 +4,8 @@ import numpy as np
 import pytest
 
 from hepsimkernels import materials as M
+from hepsimkernels import munuclear as N
+from hepsimkernels import musecondaries as S
 
 from cosmicfastsim import split as SP
 from cosmicfastsim import weights as W
@@ -61,7 +63,8 @@ def test_stage1_copies():
 def test_families_weights_add_to_the_stream_weight():
     rng = np.random.default_rng(3)
     path = W.Path.line(LAYERS)
-    res = [W.run_muon(rng, MATS, path, T0, scheme="split", decays=False) for _ in range(60)]
+    res = [W.run_muon(rng, MATS, path, T0, scheme="split", decays=False, photonuclear="mean_loss")
+           for _ in range(60)]
     ev, rows = W.families(res, "split")
     for n in np.unique(ev["n"]):
         m = ev["n"] == n
@@ -83,7 +86,8 @@ def _draws(scheme, reg, n, e):
 def _check_schemes(scheme, n, layers=LAYERS):
     rng = np.random.default_rng({"analog": 1, "split": 2, "forced": 3}[scheme])
     path = W.Path.line(layers)
-    res = [W.run_muon(rng, MATS, path, T0, scheme=scheme, decays=False, forced_regions=FORCED_REGIONS)
+    res = [W.run_muon(rng, MATS, path, T0, scheme=scheme, decays=False, forced_regions=FORCED_REGIONS,
+                        photonuclear="mean_loss")
            for _ in range(n)]
     exp, _ = _expected(layers, T0)
     checked = set()
@@ -119,7 +123,8 @@ def test_forced_has_lower_variance_than_split_and_analog():
     sel = lambda s: (s["pdg"] == 11) & (s["ke"] > 80.0) & (s["ke"] < 200.0)
     var = {}
     for scheme, n in (("analog", 2000), ("split", 400), ("forced", 400)):
-        res = [W.run_muon(rng, MATS, path, T0, scheme=scheme, decays=False) for _ in range(n)]
+        res = [W.run_muon(rng, MATS, path, T0, scheme=scheme, decays=False, photonuclear="mean_loss")
+               for _ in range(n)]
         var[scheme] = _weighted(res, sel)[2].var()
     assert var["forced"] < var["split"] < var["analog"]
 
@@ -133,7 +138,8 @@ def test_decay_streams_add_up_to_the_analog_decay_rate():
     tau_path = 4000.0 * W.MMU / (p * W.C_MM_NS)
     expect = -np.expm1(-tau_path / SP.TAU_MU_NS)
     n = 4000
-    run = lambda stream: W.run_muon(rng, MATS, path, tk, scheme="split", stream=stream, step_max=4000.0)
+    run = lambda stream: W.run_muon(rng, MATS, path, tk, scheme="split", stream=stream, step_max=4000.0,
+                                    photonuclear="mean_loss")
     mudif = [run("mudif") for _ in range(n)]
     main = [run("main") for _ in range(n)]
     c_mudif = np.array([r.stream_weight * r.sec["weight"][r.sec["process"] == SP.DECAY].sum() if r.keep else 0.0
@@ -145,3 +151,53 @@ def test_decay_streams_add_up_to_the_analog_decay_rate():
     assert c_main.sum() == 0                                  # every decay in the path is before the window: dropped
     assert all(r.sec["forced"][r.sec["process"] == SP.DECAY].all() for r in mudif)
     assert all(abs(r.stream_weight - SP.decay_stream_weight()) < 1e-12 for r in mudif)
+
+
+@pytest.fixture(scope="module")
+def ci_lib():
+    return N.library(N.CI_NAME)          # Al, Fe, Cu, Pb, both signs: shipped in git
+
+
+def test_nuclear_secondaries(ci_lib):
+    rng = np.random.default_rng(11)
+    n_sec = 0
+    for _ in range(300):
+        eps, pdg, ke, d = W.nuclear(rng, M.COPPER, 2.0e4, [0.0, 0.0, 1.0], SP.SOFT_KILL_KE, -1, ci_lib)
+        assert 0 < eps < 2.0e4
+        assert set(pdg.tolist()) <= {22, 11, -11} and (ke > SP.SOFT_KILL_KE).all()
+        np.testing.assert_allclose(np.linalg.norm(d, axis=1), 1.0, rtol=1e-12)
+        n_sec += ke.size
+    assert n_sec > 0
+
+
+def test_photonuclear_switch_moves_the_loss(ci_lib, monkeypatch):
+    """With the rate scaled up (plumbing, not physics): library makes Poisson(rate L) muonNuclear interactions per
+    muon, their secondaries at weight 1 in every scheme, and its continuous loss leaves the photonuclear part out."""
+    for tk in (2e3, 2e4):
+        assert W.continuous_dedx(M.LEAD, tk, 80.0, False) < W.continuous_dedx(M.LEAD, tk, 80.0, True)
+    rate = 2e-3                                                          # per mm
+    monkeypatch.setattr(N, "nuclear_rate_per_mm", lambda mat, tkin, mass=W.MMU: np.full(np.size(tkin), rate))
+    path = W.Path.line([(0, "DS2Vacuum", 200.0)])
+    rng = np.random.default_rng(12)
+    for scheme in ("split", "forced"):
+        res = [W.run_muon(rng, MATS, path, T0, scheme=scheme, decays=False, nuc_lib=ci_lib) for _ in range(400)]
+        nuc = [r.sec["process"] == W.NUCLEAR for r in res]
+        assert all((r.sec["weight"][m] == 1.0).all() and not r.sec["forced"][m].any() for r, m in zip(res, nuc))
+        assert sum(m.sum() for m in nuc) > 0
+        mean = np.mean([r.extra["n_nuclear"] for r in res])
+        assert abs(mean - rate * 200.0) < 4.5 * np.sqrt(rate * 200.0 / 400)
+    off = [W.run_muon(rng, MATS, path, T0, scheme="split", decays=False, photonuclear="mean_loss") for _ in range(50)]
+    assert all((r.sec["process"] != W.NUCLEAR).all() and r.extra.get("n_nuclear", 0) == 0 for r in off)
+
+
+def test_pair_xs_switch():
+    for tk in (1.0e3, 1.1e3):
+        assert W.rates(M.COPPER, tk, 80.0, "table")[2] < W.rates(M.COPPER, tk, 80.0, "model")[2]
+    np.testing.assert_allclose(W.rates(M.COPPER, 3e4, 80.0, "table")[2], W.rates(M.COPPER, 3e4, 80.0, "model")[2],
+                               rtol=0.01)
+    for xs in W.PAIR_XS:                         # the cached lambda table gives musecondaries' rate exactly
+        for tk in (900.0, 1.1e3, 5e3, 3e5):
+            assert W.rates(M.COPPER, tk, 80.0, xs)[2] == pytest.approx(
+                S.pair_rate_per_mm(M.COPPER, np.array([tk]), 80.0, xs=xs)[0], rel=1e-13, abs=0.0)
+    with pytest.raises(ValueError):
+        W.run_muon(np.random.default_rng(0), MATS, W.Path.line(LAYERS[:1]), T0, pair_xs="other")
