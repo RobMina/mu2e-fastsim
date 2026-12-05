@@ -205,12 +205,13 @@ def test_run2_placed_offset_keeps_every_gap(run2, off):
     r = GP.compare(dg, dg0, c0)
     assert r["ok"], r["violations"][:5]
     plans = L.offset_plan(c0, design, v.layout)
-    assert sum(p["extra_counters"] for p in plans) == 6 and len(plans) == 3
+    pairs = math.ceil(3 * abs(off - 42.0) / PAIR - 1e-9)                  # whole pairs per chain (0 mm: 2)
+    assert len(plans) == 3 and all(p["extra_counters"] == 2 * pairs for p in plans)
     d = {v.placement.shifts.get(s, 0.0) for s in ("D1", "D2", "D3", "D4")}
     assert len(d) == 1                                         # tie_walls: D1..D4 move together
     census = F._placed_census(design, v, dg0, types.SimpleNamespace(counters=M.RUN2_COUNTERS),
                               F.FomConfig(placement=TIED))
-    assert census["ok"] and census["extension_counters"] == 6 and census["layer_offset_mm"] == off
+    assert census["ok"] and census["extension_counters"] == 6 * pairs and census["layer_offset_mm"] == off
 
 
 def test_run2_stock_positions_widen_the_cracks(run2):
