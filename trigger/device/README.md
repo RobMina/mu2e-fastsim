@@ -368,9 +368,10 @@ helices.
 transcribes it: the seed from the helix (goodHelix, charge, field at the helix centre), straw hits, straw crossings
 and the calo hit, the field domains (BFieldMap::rangeInTolerance with the Mau13 maps), the Kalman passes over the
 effect list (measurements, materials, domain walls) with FitState's lazy parameter / weight conversions, Cholesky
-with the Bunch-Kaufman fallback, CADSHU and BkgANNSHU (the SOFIE net with OpenBLAS's fused multiply-adds), the
-StrawXingUpdater, MatEnv's energy loss and scattering, the meta-iterations and the extension, goodFit, and
-KKFit::createSeed's KalSeed (every stored field). Stock doubles are float64 and stock floats float32 in either
+with the Bunch-Kaufman fallback, CADSHU and BkgANNSHU (the SOFIE net with OpenBLAS's fused multiply-adds; its output
+is kept when subnormal, which XLA's CPU float division would flush to 0), the StrawXingUpdater, MatEnv's energy loss
+and scattering, the meta-iterations and the extension, goodFit, and KKFit::createSeed's KalSeed (every stored
+field). Stock doubles are float64 and stock floats float32 in either
 precision of the chain, the seeds' TrkT0 t0 included (in float32 the helix finders also return it as 32-bit words,
 `t0_bits`, which the fit lanes read); products are rounded on their own and divisions keep their quotients (XLA's fused
 multiply-adds and reciprocal rewrites are blocked, see the module docstring). XLA's CPU double sin, cos, atan2, log,
