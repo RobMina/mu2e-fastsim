@@ -168,6 +168,7 @@ def test_submit_renders_a_cpu_job_and_results_need_the_cleanup(tmp_path):
     assert f'echo "{SHA}  $MU" | sha256sum -c -' in body and "/path/to/slurm/crv_design_data/run2_ce_proxy_v1.npz" in body
     assert all(t in body for t in KT.TABLES) and "cleanup.txt" in body
     assert "n_layers=5 " in body and "thickness=''" in body and "--dtype float64" in body
+    assert "--table-mode scaled" in body and "NAT=" not in body and '-B "$NAT"' not in body
     assert "--cost-weights cost_w_scint=''" in body                        # empty = equal weights
     assert "/path/to/slurm/crv_design_code_kit/snap" in body
     j = ep.state.get("d1").job_id
@@ -186,6 +187,41 @@ def test_results_refused_without_cleanup_record(tmp_path):
     site.state[ep.state.get("d2").job_id] = "COMPLETED"
     with pytest.raises(ValueError, match="cleanup"):
         kit.results("d2")
+
+
+TRI = {"task": "crv_design", "n_layers": 6.0, "spare_layers": 1.0, "thickness": 30.0, "width": 42.38,
+       "fiber_diameter": 1.548, "absorber": 9.79, "max_length": 5984.0, "profile": "triangle", "interlock": 1.0,
+       "table_mode": "native", "place_policy": "first", "coinc_groups": "sector_type"}
+
+
+def test_native_sets():
+    assert set(KT.TABLE_MODES) == {"native"} and all(c["profile"] in KT.PROFILES for c in KT.NATIVE_SETS.values())
+    assert KT.native_set(KU.validate(TRI)) == "tri_t30p00_w42p38_f1p5_h12p75"
+    assert KT.native_set(KU.validate({**TRI, "thickness": 20.0, "width": 40.0})) == "tri_t20p00_w40p00_f1p5_h8p50"
+    for bad in ({"thickness": ""}, {"fiber_diameter": 1.4}, {"profile": "rect"}):     # no set for these counters
+        with pytest.raises(ValueError):
+            KT.native_set({**TRI, **bad})
+    for bad in ({"table_mode": "scaled"}, {"interlock": 2.0}, {"profile": "rect"}, {"interlock": 1.0, "tilt_deg": 5.0}):
+        with pytest.raises(ValueError):
+            KU.validate({**TRI, **bad})
+
+
+def test_triangle_submit_pins_the_native_tables(tmp_path):
+    site, ep, kit = make(tmp_path)
+    assert kit.check("t1", TRI, [], [])["ok"]
+    kit.submit("t1", TRI, [], [])
+    body = site.body
+    assert subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True).returncode == 0
+    nat = "/path/to/slurm/crv_design_data/tables/tri_t30p00_w42p38_f1p5_h12p75"
+    assert f"NAT={nat}" in body and '-B "$NAT"' in body
+    assert all(f'echo "{SHA}  $NAT/{t}" | sha256sum -c -' in body for t in KT.TABLES)
+    assert body.index(f'$NAT/{KT.TABLES[0]}') < body.index("kit_task run")            # checked before use
+    assert '--table-mode native --native-lookup-dir "${NAT:-}"' in body
+    assert "profile=triangle" in body and "interlock=1" in body
+    rec = json.loads((kit.out_root.parent / "crv_design" / "t1.json").read_text())
+    files = rec["manifest"]["inputs"]["files"]
+    assert [f["src"] for f in files[1:]] == [f"tables/tri_t30p00_w42p38_f1p5_h12p75/{t}" for t in KT.TABLES]
+    assert rec["resources"]["mem_gb"] == KT.RESOURCES_TRIANGLE["mem_gb"] == 18
 
 
 def _eaf(tmp_path):
@@ -215,7 +251,7 @@ def test_eaf_renders_the_mounted_body(tmp_path):
 
 def test_eaf_refuses_what_the_slurm_route_refuses(tmp_path):
     kit = _eaf(tmp_path)
-    for bad in ({**P, "profile": "triangle"}, {**P, "sample": "nope"}, {**P, "spare_layers": 1.0},
+    for bad in ({**P, "profile": "triangle"}, TRI, {**P, "sample": "nope"}, {**P, "spare_layers": 1.0},
                 {**P, "place_remedies": "thin:thinU:Outer CRV-U:10"}):
         with pytest.raises(ValueError):
             kit.render(bad)
