@@ -37,7 +37,8 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
   place_tie_walls  1: the sectors of one wall (D1..D4) move together in the placement (PlacementConfig.tie_walls)
   place_offset_ends  layer_offset re-tiling where a chain's low end has no room (PlacementConfig.offset_ends): empty
                 or "strict" (nothing gives), "clip" (the chain stops short at that end), "notch" (the fixed
-                shielding is cut back; sectors in the way still clip)
+                shielding is cut back; sectors in the way still clip) or "clip_shield" (clip only against the
+                fixed shielding; sectors in the way move as in strict)
   place_remedies  ';'-separated remedies, move:<name>:<S1>,<S2>:<dx>,<dy>,<dz>:<max_mm> (move sectors),
                 thin:<name>:<sheet>|<sheet>:<min_mm> (thin borated-poly sheets; sheet = G4 name, type<k> or label
                 text) or movethin:<name>:<S1>,<S2>:<dx>,<dy>,<dz>:<max_mm>:<sheet>|<sheet>:<min_mm> (both)
@@ -68,7 +69,7 @@ COST_WEIGHTS = {"cost_w_scint": "scint_m3", "cost_w_channels": "channels", "cost
                 "cost_w_fiber": "fiber_m_mm2"}   # param -> fom.COST_TERMS key
 PLACE = ("place_policy", "place_stagger_max", "place_clearance", "place_max_trim", "place_max_shift", "place_tie_walls",
          "place_offset_ends", "place_remedies")
-OFFSET_ENDS = ("strict", "clip", "notch")   # = placement.OFFSET_ENDS (tested)
+OFFSET_ENDS = ("strict", "clip", "notch", "clip_shield")   # = placement.OFFSET_ENDS (tested)
 PLACE_POLICIES = ("first", "each")       # = placement.POLICIES (tested)
 COINC_GROUPS = ("sector_type",)          # coinc_groups values (empty = every sector alone)
 TIME_WINDOWS = ("stock", "offline_mc")  # time_window values (empty = no time window; offline_mc adds the MC terms)

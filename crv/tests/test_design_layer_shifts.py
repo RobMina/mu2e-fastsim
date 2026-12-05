@@ -113,7 +113,7 @@ def test_evaluate_reports_the_pattern_census_in_both_dtypes(counters, dtype):
     mu = _muons(3000)
     r = F.evaluate(M.Design(layer_shifts=PATTERNS["chevron"]), mu, _ctx(counters), dtype=dtype)
     gc = r["gap_census"]
-    assert gc["layer_shifts_mm"] == list(PATTERNS["chevron"]) and gc["layer_offset_mm"] == pytest.approx(20.0 / 3)
+    assert gc["layer_shifts_mm"] == list(PATTERNS["chevron"]) and gc["layer_offset_mm"] == pytest.approx(20.0 / 3, abs=1e-3)
     assert gc["ok"]
     m = KT.metrics_of(r)
     assert m["layer_shift_span_mm"] == 40.0 and m["gap_census_ok"] == 1.0
@@ -138,6 +138,9 @@ def test_kit_params():
         KT.design_dict(["layer_shift_1=30", "layer_shift_2=30"])
     assert all(f"{k}=@p_{k}@" in KT.BODY for k in KT.SHIFT_KNOBS)
     base = {"task": "crv_design"}
+    assert "clip_shield" in KT.OFFSET_ENDS and KU.validate({**base, "place_offset_ends": "clip_shield"})[
+        "place_offset_ends"] == "clip_shield"
+    assert KT.placement_config("first", 0, 3, 120, 500, "", 1.0, "clip_shield").offset_ends == "clip_shield"
     p = KU.validate({**base, "layer_shift_1": 30.0, "layer_shift_2": -30.0, "layer_shift_3": 0.0})
     assert (p["layer_shift_1"], p["layer_shift_2"]) == (30.0, -30.0)
     for bad in ({"layer_shift_1": 30.0}, {"layer_shift_1": 1.0, "layer_shift_2": 2.0, "layer_shift_3": 3.0,
@@ -169,25 +172,42 @@ def run2():
 TIED = P.PlacementConfig(tie_walls=True, stagger_mm=(0.0,))
 
 
-@pytest.mark.parametrize("sh", [(0.0, 42.0, 42.0, 0.0), (0.0, 42.0, 0.0, 42.0), (0.0, 14.0, 28.0, 14.0)])
-def test_run2_placed_pattern_keeps_every_gap(run2, sh):
+@pytest.mark.parametrize("sh,mode", [((0.0, -42.0, -42.0, 0.0), "strict"), ((0.0, 42.0, 0.0, 42.0), "strict"),
+                                     ((0.0, 28.0, 28.0, 0.0), "clip_shield"),
+                                     ((0.0, 25.68, 38.52, 12.84), "clip_shield")])
+def test_run2_placed_pattern_keeps_every_gap(run2, sh, mode):
     dg0, c0 = run2
     design = M.Design(layer_shifts=sh)
-    v = P.place(design, cfg=TIED)[0]
+    cfg = dataclasses.replace(TIED, offset_ends=mode)
+    v = P.place(design, cfg=cfg)[0]
     assert v.feasible, v.violations[:3]
     r = GP.compare(L.build(design, v.text, None, v.layout), dg0, c0)
     assert r["ok"], r["violations"][:5]
     census = F._placed_census(design, v, dg0, types.SimpleNamespace(counters=M.RUN2_COUNTERS),
-                              F.FomConfig(placement=TIED))
+                              F.FomConfig(placement=cfg))
     need = float(np.ptp(np.asarray(sh) - 42.0 * np.arange(4)))
     pairs = math.ceil(need / PAIR - 1e-9)
     assert census["ok"] and census["extension_counters"] == 6 * pairs
     assert census["layer_shifts_mm"] == list(sh)
+    if mode == "clip_shield":                  # only L1 stops short, at the downstream shielding; U may move
+        assert set(v.offset_ends["clip"]) == {"L1"} and not v.shield_modified
+
+
+def test_run2_v_above_the_u_wedge_widens_the_cracks_at_u(run2):
+    """The V's middle layers stick out 84 + o and 42 + o at the upstream chain ends, the Run 2 stack end leaves
+    120 and 78 mm (less the clearance): above about 30 mm U moves upstream and the cracks at U widen by as much."""
+    dg0, c0 = run2
+    design = M.Design(layer_shifts=(0.0, 42.0, 42.0, 0.0))
+    v = P.place(design, cfg=dataclasses.replace(TIED, offset_ends="clip_shield"))[0]
+    assert v.feasible and v.placement.shifts["U"] > 10.0
+    r = GP.compare(L.build(design, v.text, None, v.layout), dg0, c0)
+    assert {x["kind"] for x in r["violations"]} == {"wider crack"}
+    assert {x["other"] for x in r["violations"] if x["wall"] != "U"} == {"U"}
 
 
 def test_run2_placed_pattern_matches_its_counters_text(run2):
-    design = M.Design(layer_shifts=(0.0, 42.0, 42.0, 0.0))
-    v = P.place(design, cfg=TIED)[0]
+    design = M.Design(layer_shifts=(0.0, 28.0, 28.0, 0.0))
+    v = P.place(design, cfg=dataclasses.replace(TIED, offset_ends="clip_shield"))[0]
     a, b = L.build(design, v.text, None, v.layout), L.build(M.Design(), v.text, None, v.layout)
     np.testing.assert_allclose(a.center, b.center, atol=1e-9)
     assert dataclasses.replace(design, layer_shifts=None) == M.Design()

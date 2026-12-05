@@ -239,6 +239,8 @@ shielding, and T1 / R1 reach U from about 53 mm. Three modes:
 - `clip`: the sectors a chain's low end faces (U) stay in place; a chain whose low end overlaps anything moves toward
   its high end by the overlap (`LayoutConfig.offset_clip`): its layers stop short of their reference low edge there,
   it keeps the same extension, and the end wall at its high end (D) moves for it. Repeated until nothing overlaps.
+- `clip_shield`: as `clip`, but only overlaps with the fixed shielding clip a chain; sectors in the way (U) move
+  as in `strict` (per-layer patterns, below).
 - `notch`: as `clip` for overlaps with sectors, but an overlap with the fixed shielding cuts that shielding volume back
   by the overlap instead (`envelope.cut_back` on its face toward the chain). The pieces and depths are in
   `placement.offset_ends`, and `shield_modified` flags the deadtime as uncalibrated (no shielding term).
@@ -261,7 +263,14 @@ What changes is the same as for the uniform offset: the module footprint is `max
 and at the free ends of a chain layer j moves by `u_j = s_j - j x reference` (times the sign of the offset direction
 along the gap direction). `offset_plan` re-tiles the chains with `max u - min u` of extra length, rounded up to a
 counter pair, and the census, `offset_ends` and the placement treat a pattern exactly as a scalar offset.
-Which layers stick out at a chain end depends on the pattern, so each one is placed and censused on its own.
+Which layers stick out at a chain end depends on the pattern: at the low end layer j sticks out `max u - u_j`
+beyond its reference edge. On Run 2 the stack ends of T and R meet the flat U with per-layer cracks of about 162, 120,
+78 and 36 mm (layers 0 to 3), so a pattern meets U with no wider crack only if each layer's protrusion fits inside
+that wedge (less the clearance): the V `(0, o, o, 0)` sticks out `(126, 84 + o, 42 + o, 0)` and fits up to about
+30 mm; above that U moves upstream and every crack at U widens by as much. The inverted V `(0, -o, -o, 0)` sticks out
+`(126, 42, 0, 0)` and fits at 42 mm. At L1's low end the downstream shielding leaves no room for most patterns:
+`offset_ends="clip_shield"` stops the chain short there only (a free end, not censused; `offset_clip_max_mm`) and
+lets U move as in `strict`, where `clip` and `notch` hold U.
 
 Kit params `layer_shift_1`, `layer_shift_2`, `layer_shift_3` (all three or none, 4-layer designs, not with
 `layer_offset`) set the pattern; the metrics add `layer_shift_span_mm` (`max s - min s`), and `layer_offset_mm` is the
