@@ -6,7 +6,7 @@ the DS geometry (cosmicfastsim.dsgeometry.DeviceDSGeometry) in a field bank (bea
 any object with evaluate(x) -> (B [n, 3] in T, covered [n])). Per step and lane:
 
 * the chord: one RK4 step (tsdevice._rk4) of length h = min(step_mm, 0.1 of the bending radius, the sagitta cap
-  sqrt(8 R chord_mm), the path to the decay, the path limit), shortened (at most SHRINK_ROUNDS rounds) until its
+  sqrt(8 R chord_mm), the path to the decay, the path limit, the reach of the grid cell it starts in), shortened (at most SHRINK_ROUNDS rounds) until its
   material length is at most material_step_mm and its mean continuous loss at most loss_fraction of the kinetic
   energy (the reference's step_max and frac_max);
 * the chord's path length per label (DeviceDSGeometry.columns); a label gives a material and a G4Region;
@@ -306,6 +306,7 @@ class Stepper:
         d_dec = (st.tau_d - st.tau) * pm * C_MM_NS / MMU
         h = jnp.minimum(jnp.minimum(s.step_mm, 0.1 * R), jnp.sqrt(8 * R * s.chord_mm))
         h = jnp.minimum(jnp.minimum(h, s.max_path_mm - st.path), d_dec)
+        h = jnp.minimum(h, geom.reach_at(st.x).astype(dt))        # the chord stays within its grid cell's reach
         h = jnp.where(live, jnp.maximum(h, 0.0), 0.0)
         dec_lim = live & (h >= d_dec)
 
