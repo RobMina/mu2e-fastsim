@@ -1,0 +1,96 @@
+"""Step re-binning: stock CRV energy deposits re-assigned to a design's counters (the per-design deadtime route that
+needs no new transport).
+
+Each CrvStep (start and end points, energy, times) is cut into ``m`` equal pieces; every piece is placed in the
+design counter that contains its midpoint (rectangular box, or triangular prism for ``orient`` != 0) and pieces in no
+counter are dropped. Energy and time are shared linearly along the step.
+
+Validity: the deposits stay where the stock transport put them, so the result is close to a re-simulation only when
+the design keeps scintillator where stock has it (finer counters, other profiles, counter or module offsets inside
+the stock module envelope). Scintillator in new places (extra layers, moved modules) sees no deposits; absorber or
+shielding changes are not modelled. ``coverage`` reports the fraction of stock deposit energy kept, the
+first check of a design's eligibility.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+
+
+def _candidates(dg, pts, k):
+    from scipy.spatial import cKDTree
+    tree = cKDTree(dg.center)
+    kk = min(k, dg.nbars)
+    _, idx = tree.query(pts, k=kk)
+    return idx.reshape(len(pts), kk)
+
+
+def locate(dg, pts, k=8, dtype=np.float64):
+    """[n] design counter containing each Mu2e point [n, 3] (-1: none). The k nearest counter centres are tested."""
+    pts = np.asarray(pts, dtype)
+    out = np.full(len(pts), -1, np.int64)
+    if len(pts) == 0:
+        return out
+    cand = _candidates(dg, pts, k)
+    tri = dg.triangle
+    for j in range(cand.shape[1]):
+        b = cand[:, j]
+        todo = out < 0
+        if not todo.any():
+            break
+        b_t = b[todo]
+        ax = dg.axes[dg.sector[b_t]].astype(dtype)                       # [n, 3, 3]
+        d = np.einsum("nij,nj->ni", ax, pts[todo] - dg.center[b_t].astype(dtype))
+        h = dg.halflen[b_t].astype(dtype)
+        inside = np.all(np.abs(d) <= h, axis=1)
+        if tri.any():
+            o = np.where(tri[b_t], dg.orient[b_t], 0).astype(dtype)
+            t = o * d[:, 0] / h[:, 0]                                      # +1 at the apex, -1 at the base
+            inside &= (o == 0) | (np.abs(d[:, 1]) <= h[:, 1] * (1 - t) / 2)
+        hit = np.flatnonzero(todo)[inside]
+        out[hit] = b_t[inside]
+    return out
+
+
+def rebin(steps, dg, m=4, k=8, dtype=np.float64):
+    """Steps re-assigned to dg's counters. steps: dict of arrays x0, y0, z0, x1, y1, z1, t0, t1, edep and any per-step
+    keys to carry (e.g. ev, sp, pdg). Returns (pieces dict with bar, sector, layer, x, y, z, t, edep and the carried
+    keys, coverage = kept / total energy)."""
+    a = np.stack([np.asarray(steps[c], dtype) for c in ("x0", "y0", "z0")], 1)
+    b = np.stack([np.asarray(steps[c], dtype) for c in ("x1", "y1", "z1")], 1)
+    n = len(a)
+    f = (np.arange(m, dtype=dtype) + 0.5) / m                              # piece midpoints along the step
+    pts = (a[:, None, :] + f[None, :, None] * (b - a)[:, None, :]).reshape(n * m, 3)
+    bar = locate(dg, pts, k, dtype)
+    ok = bar >= 0
+    e = np.asarray(steps["edep"], dtype)
+    t0 = np.asarray(steps["t0"], dtype)
+    t1 = np.asarray(steps["t1"], dtype)
+    tt = (t0[:, None] + f[None, :] * (t1 - t0)[:, None]).reshape(-1)
+    src = np.repeat(np.arange(n), m)
+    out = dict(bar=bar[ok], sector=dg.sector[bar[ok]], layer=dg.layer[bar[ok]], x=pts[ok, 0], y=pts[ok, 1],
+               z=pts[ok, 2], t=tt[ok], edep=(np.repeat(e, m) / m)[ok], step=src[ok])
+    for key, v in steps.items():
+        if key in ("x0", "y0", "z0", "x1", "y1", "z1", "t0", "t1", "edep", "bar"):
+            continue
+        v = np.asarray(v)
+        if v.shape[:1] == (n,):
+            out[key] = v[src[ok]]
+    tot = float(e.sum())
+    return out, (float(out["edep"].sum()) / tot if tot > 0 else float("nan"))
+
+
+def coverage(steps, dg, m=4, k=8, by_sector_of=None):
+    """Fraction of stock deposit energy that lands in dg's counters, in total and per stock sector (by_sector_of
+    [nsteps]: stock sector name of each step)."""
+    pieces, tot = rebin(steps, dg, m, k)
+    if by_sector_of is None:
+        return dict(total=tot)
+    e = np.asarray(steps["edep"], float)
+    sec = np.asarray(by_sector_of)
+    kept = np.bincount(pieces["step"], weights=pieces["edep"], minlength=len(e))
+    per = {}
+    for s in np.unique(sec):
+        msk = sec == s
+        per[str(s)] = float(kept[msk].sum() / e[msk].sum()) if e[msk].sum() > 0 else float("nan")
+    return dict(total=tot, sector=per)
