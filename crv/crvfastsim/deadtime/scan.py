@@ -88,7 +88,9 @@ def _score(r_std, r_gate):
     return abs(r_std["total"] - L.STOCK_TOTAL["standard"]) / 0.01 + abs(drop - 0.226) / 0.02, drop
 
 
-def scan(sample, counters, sel=L.Selection(), dtype=np.float64):
+def scan(sample, counters, sel=L.Selection(), dtype=np.float64, rule=None):
+    """rule: dict(window=(lo, hi), time_field=...) for the ladder and calibration; None = the best-scoring
+    window of the scan (a diagnostic: the stock definition is window (0, 150) on the cluster time)."""
     sm = SectorMap(counters)
     coinc = sm.annotate(sample["coinc"])
     names = sm.names
@@ -106,8 +108,9 @@ def scan(sample, counters, sel=L.Selection(), dtype=np.float64):
                                    gate_drop=drop, score=sc))
         if best is None or sc < best[0]:
             best = (sc, ov)
-    ov = best[1]
-    res["best"] = dict(window=list(ov["window"]), time_field=ov["time_field"], score=best[0])
+    res["best"] = dict(window=list(best[1]["window"]), time_field=best[1]["time_field"], score=best[0])
+    ov = best[1] if rule is None else dict(window=tuple(rule["window"]), time_field=rule["time_field"])
+    res["rule"] = dict(window=list(ov["window"]), time_field=ov["time_field"])
     # 2. the ladder at the best window, both quality modes, f32 check
     lad = L.ladder(rows, t_trk, coinc, names, dtype=dtype, **ov)
     res["ladder"] = {k: _brief(v) for k, v in lad.items()}
@@ -167,13 +170,19 @@ def main(argv=None):
     ap.add_argument("skims", nargs="+")
     ap.add_argument("--counters", default="Offline/Mu2eG4/geom/crv_counters_v09.txt")
     ap.add_argument("--dtype", choices=("float32", "float64"), default="float64")
+    ap.add_argument("--window", nargs=2, type=float, default=(0.0, 150.0),
+                    help="lo hi on t_trk - t_c for the ladder and calibration (stock: 0 150)")
+    ap.add_argument("--time-field", default="time", choices=("time", "tstart", "tend"))
+    ap.add_argument("--best-fit", action="store_true", help="use the best-scoring scan window instead")
     a = ap.parse_args(argv)
     s = nts.load(a.skims)
-    res = scan(s, a.counters, dtype=np.dtype(a.dtype))
+    rule = None if a.best_fit else dict(window=a.window, time_field=a.time_field)
+    res = scan(s, a.counters, dtype=np.dtype(a.dtype), rule=rule)
     with open(a.out, "w") as f:
         json.dump(res, f, indent=1, default=float)
-    b = res["best"]
-    print(f"{a.out}: {res['n_selected']} selected; best window {b['window']} on {b['time_field']}; ladder "
+    b, r = res["best"], res["rule"]
+    print(f"{a.out}: {res['n_selected']} selected; rule {r['window']} on {r['time_field']} (best fit {b['window']} on "
+          f"{b['time_field']}); ladder "
           + ", ".join(f"{k} {v['total']:.4f}" for k, v in res["ladder"].items()))
 
 
