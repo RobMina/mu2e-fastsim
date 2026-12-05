@@ -299,10 +299,15 @@ def test_swap_params():
     assert S.Replacement.from_dict(tri) == S.Replacement(profile="triangle", optics="native", thickness=20.0,
                                                         width=40.0, flip=True, coincidence_layers=3)
     assert KT.swap_dict(["swap_modules=", "rep_n_layers=8"]) == {}
+    q = KU.validate({**SWAP, "swap_rect_finder": "most_lit", "swap_mixed": "alone"})
+    sq = KT.swap_dict([f"{k}={q[k]}" for k in KT.SWAP])
+    assert sq["swap_rect_finder"] == "most_lit" and sq["swap_mixed"] == "alone"
+    assert "rect_finder" not in KT.replacement_dict(sq) and "mixed" not in KT.replacement_dict(sq)
     for bad in ({"swap_modules": "T4m6"}, {"swap_modules": "T4.m6,T4.m6"}, {"n_swap": 4.0}, {"n_layers": 6.0},
                 {"place_policy": "first"}, {"rep_coincidence_layers": 5.0}, {"rep_stack": "pairs"},
                 {"rep_profile": "triangle"}, {"rep_optics": "native"}, {"rep_table_set": "nope"},
-                {"rep_thickness": 9.0, "rep_scint_share": 0.7}, {"table_mode": "native"}):
+                {"rep_thickness": 9.0, "rep_scint_share": 0.7}, {"table_mode": "native"},
+                {"swap_rect_finder": "all"}, {"swap_mixed": "both"}):
         with pytest.raises(ValueError):
             KU.validate({**SWAP, **bad})
     with pytest.raises(ValueError):

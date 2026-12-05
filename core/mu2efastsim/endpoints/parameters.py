@@ -213,7 +213,11 @@ def schema(task: str, names) -> dict[str, Parameter]:
                                         allow_empty=True),
                  "rep_profile": Parameter("string", role="physics_design", choices=PROFILES, allow_empty=True),
                  "rep_optics": Parameter("string", role="fidelity", choices=("scaled", "native"), allow_empty=True),
-                 "rep_table_set": Parameter("string", role="fidelity", choices=tuple(NATIVE_SETS), allow_empty=True)}
+                 "rep_table_set": Parameter("string", role="fidelity", choices=tuple(NATIVE_SETS), allow_empty=True),
+                 "swap_rect_finder": Parameter("string", role="fidelity", choices=("any", "most_lit"),
+                                               allow_empty=True),
+                 "swap_mixed": Parameter("string", role="fidelity", choices=("either", "alone", "slots"),
+                                         allow_empty=True)}
     else:
         raise ValueError(f"fastsimkit: task {task!r} has no parameter schema")
     if task in SCALED_TASKS:

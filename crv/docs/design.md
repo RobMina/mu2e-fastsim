@@ -56,7 +56,11 @@ counters, and the finder adds the PE of a counter and its neighbours, so the lay
 per-counter threshold, which would lose the light split between the two prisms). The finder's slope test uses one
 position per layer: for prisms (no stock finder exists) it is the PE-weighted mean of the crossed prisms' centres
 (`FomConfig.prism_finder_positions="weighted"`, as prism detectors reconstruct it); the stock most-lit-counter rule
-(`"most_lit"`) jumps between the several prisms an inclined track crosses and fails the slope cut far more often.
+(`"most_lit"`) jumps between the several prisms an inclined track crosses and fails the slope cut far more often. For
+rectangles the default is that stock rule; `FomConfig.rect_finder="any"` searches as `CrvCoincidenceFinder` does:
+every subset of at least k layers and every combination of one crossed counter per layer (those reaching the PE
+threshold on one end, plus the most-lit) for one that passes the slope tests. Narrow counters need it: a shallow
+track crosses three or four 25 mm counters per layer and the most-lit one jumps between them (module swaps use it).
 `interlock=True` continues the prism pattern across module, filler and closed-up sector boundaries. Cost: a prism has half its box's
 scintillator, one fiber and one channel per read-out end. Deadtime: the prism volume and half-base area enter the
 singles and correlated terms; the model is not calibrated for prisms (nor in k). Offline has no triangular counter:

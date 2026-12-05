@@ -44,10 +44,13 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
                 are emptied and refilled inside their stock envelope by the replacement rep_*
   n_swap        modules swapped (the first n of swap_modules; empty = all)
   rep_*         swap.Replacement: rep_n_layers, rep_stack (uniform / split), rep_thickness or rep_scint_share,
-                rep_counters, rep_width (prisms), rep_profile, rep_coincidence_layers or rep_spare_layers (k = N -
-                spare), rep_pe_threshold, rep_fiber_diameter, rep_flip (0/1), rep_optics (scaled / native),
+                rep_counters, rep_width (prisms; rectangles of that width), rep_profile, rep_coincidence_layers
+                or rep_spare_layers (k = N - spare), rep_pe_threshold, rep_fiber_diameter, rep_flip (0/1), rep_optics (scaled / native),
                 rep_table_set (a NATIVE_SETS name: native prisms read it, scaled prisms read it as the reference
                 prism; empty for rectangles on the scaled stock tables)
+  swap_rect_finder  the finder for rectangles, stock and swapped alike: any (default, Offline's search over hit
+                combinations) or most_lit (the most-lit counter per layer); swap_mixed  the search of swapped
+                modules with another layer count: either (default), alone or slots (swap.evaluate)
 Metrics: METRICS (inefficiency and its error, deadtime_rate_ratio, ly_margin, cost and its four terms, ...); with a
 placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy).
 """
@@ -82,7 +85,10 @@ NATIVE_SETS = {
 # module swap (design.swap): knobs and fixed strings; numpy-free names here, the job builds swap.Replacement
 SWAP_INT = ("n_swap", "rep_n_layers", "rep_counters", "rep_coincidence_layers", "rep_spare_layers", "rep_flip")
 SWAP_FLOAT = ("rep_thickness", "rep_scint_share", "rep_width", "rep_pe_threshold", "rep_fiber_diameter")
-SWAP_STRINGS = ("swap_modules", "rep_stack", "rep_profile", "rep_optics", "rep_table_set")
+SWAP_STRINGS = ("swap_modules", "rep_stack", "rep_profile", "rep_optics", "rep_table_set", "swap_rect_finder",
+                "swap_mixed")
+SWAP_CHOICES = {"rep_stack": ("uniform", "split"), "rep_profile": PROFILES, "rep_optics": ("scaled", "native"),
+                "swap_rect_finder": ("any", "most_lit"), "swap_mixed": ("either", "alone", "slots")}
 SWAP = SWAP_INT + SWAP_FLOAT + SWAP_STRINGS
 SWAP_METRICS = ("inefficiency_stock", "delta_inefficiency", "delta_inefficiency_err", "gain", "module_cost",
                 "channels_added", "ly_ratio", "n_affected", "n_swap", "rep_thickness_mm", "rep_width_mm",
@@ -204,7 +210,7 @@ def check_swap(p):
         raise ValueError("crv_design: give rep_coincidence_layers or rep_spare_layers, not both")
     if p.get("rep_thickness", "") != "" and p.get("rep_scint_share", "") != "":
         raise ValueError("crv_design: give rep_thickness or rep_scint_share, not both")
-    for k, allowed in (("rep_stack", ("uniform", "split")), ("rep_profile", PROFILES), ("rep_optics", ("scaled", "native"))):
+    for k, allowed in SWAP_CHOICES.items():
         if p.get(k, "") not in ("",) + tuple(allowed):
             raise ValueError(f"crv_design: {k} must be one of {allowed} or empty")
     ts = p.get("rep_table_set", "")
@@ -454,13 +460,15 @@ def run_swap(a, sw):
                         aging_c1=a.aging_c1, aging_ref=a.aging_ref, cost_weights=cost_weights(a.cost_weights),
                         finder_cuts=not a.no_finder_cuts, prism_finder_positions=a.prism_finder_positions,
                         coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters),
-                        time_window=time_window(a.time_window, a.windows))
+                        time_window=time_window(a.time_window, a.windows),
+                        rect_finder=sw.get("swap_rect_finder") or "any")
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
     muons = dict(origin=z["origin"][:n], direction=z["direction"][:n], p=z["p"][:n])
     dt = np.float64 if a.dtype == "float64" else np.float32
     nom = S.nominal(muons, ctx, cfg, dt, cache_dir=os.environ.get("CRVFS_NOMINAL_CACHE") or None)   # exact
-    r = S.evaluate({m: rep for m in mods}, muons, ctx, cfg, dt, nom=nom, ref_prism=ref)
+    r = S.evaluate({m: rep for m in mods}, muons, ctx, cfg, dt, nom=nom, ref_prism=ref,
+                   mixed=sw.get("swap_mixed") or "either")
     if r["table_substitutions"] or r["native_table_substitutions"]:
         raise SystemExit(f"crv_design: lookup tables missing: {r['table_substitutions']} "
                          f"{r['native_table_substitutions']}")

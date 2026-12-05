@@ -154,6 +154,36 @@ def test_mixed_layer_counts_search(counters, dtype):
         S.evaluate({("A", 1): S.Replacement()}, mu, ctx, cfg, dtype, nom=nom, mixed="both")
 
 
+def test_any_combination_search():
+    from crvfastsim.design import veto as V
+    # second layer: the most-lit counter gives slope 4 (window -6..3), its neighbour slope 1
+    assert V._any_combination([[0.0], [40.0, 10.0]], [[0.0], [10.0, 10.0]], 2, -6, 3, 3) is True
+    assert V._any_combination([[0.0], [40.0]], [[0.0], [10.0]], 2, -6, 3, 3) is False
+    # 2 of 3 layers: the middle layer is off the line, the outer two pass
+    assert V._any_combination([[0.0], [100.0], [20.0]], [[0.0], [10.0], [20.0]], 2, -6, 3, 3) is True
+    assert V._any_combination([[0.0], [100.0], [20.0]], [[0.0], [10.0], [20.0]], 3, -6, 3, 3) is False
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_rect_finder_any_only_recovers(counters, dtype):
+    """Offline's combination search passes every track the most-lit rule passes; the identity swap stays exact."""
+    mu = _muons(4000)
+    ctx = _ctx(counters)
+    lit = F.FomConfig(coincidence_groups=GROUPS)
+    anyc = F.FomConfig(coincidence_groups=GROUPS, rect_finder="any")
+    a = S.nominal(mu, ctx, lit, dtype)
+    b = S.nominal(mu, ctx, anyc, dtype)
+    assert np.all(b.scored.pm <= a.scored.pm + 1e-12)
+    r = S.evaluate({("A", 1): S.Replacement(), ("B", 0): S.Replacement()}, mu, ctx, anyc, dtype, nom=b)
+    assert abs(r["delta_inefficiency"]) < 1e-12
+    for rep in (S.Replacement(counters=32), S.Replacement(n_layers=8, stack="split")):
+        r1 = S.evaluate({("A", 1): rep}, mu, ctx, lit, dtype, nom=a)
+        r2 = S.evaluate({("A", 1): rep}, mu, ctx, anyc, dtype, nom=b)
+        assert r2["inefficiency"] <= r1["inefficiency"] + 1e-15
+    with pytest.raises(ValueError):
+        S.nominal(mu, ctx, F.FomConfig(rect_finder="best"), dtype)
+
+
 def test_stacks():
     env = S.Envelope(0, 0, 0.0, 4 * 19.8 + 3 * 9.525, 0.0, -42.0, 822.84, 0.0, 1000.0, 4, 19.8, 51.34, 16,
                      (9.525,) * 3)

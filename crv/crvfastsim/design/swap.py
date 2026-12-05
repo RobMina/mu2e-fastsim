@@ -10,8 +10,9 @@ direction. A replacement (``Replacement``) sets what goes inside:
   default t keeps the stock total of scintillator, N t = 4 x 19.80), or "split" (each stock layer becomes N / 4
   counters with no absorber between them and the stock aluminium between the groups: 8 layers of 9.90 mm);
 - the counters of a layer: rectangles of width derived to fill the stock span with ``counters`` per layer (stock gap
-  pattern; or of a given ``width``, as many as fit, centred), or triangular prisms of base ``width`` and height t (module.py, profile "triangle", interleaved apex up /
-  apex down every width / 2), as many as fit (centred); ``flip`` starts every other layer apex-down;
+  pattern; or of a given ``width``, as many as fit, centred), or triangular prisms of base ``width`` and height t
+  (module.py, profile "triangle", interleaved apex up / apex down every width / 2), as many as fit (centred);
+  ``flip`` starts every other layer apex-down;
 - the layer offset along the stock offset direction: by default every layer keeps the footprint of the stock layer
   it replaces, so the module tiles with its stock neighbours layer by layer as the stock module does (split stack:
   both halves of a stock layer at that layer's offset; uniform stack: 0 to 3 x 42 mm in N - 1 equal steps, 42 mm per
@@ -571,7 +572,8 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
     names = dg.sector_names
     _, thr, k = rules(sw, ctx)
     pm, _ = V.p_miss(n, idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
-                     F.finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions) if cfg.finder_cuts else None,
+                     F.finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.rect_finder)
+                     if cfg.finder_cuts else None,
                      V.group_index(names, grp),
                      None if tw is None else F.timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, grp, tw,
                                                              cfg.prism_finder_positions))
@@ -582,7 +584,7 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
         for si, pi in todo.items():          # the sector finder's rule: the parent's k of its layer slots
             k2[si] = k[pi]
         pm2, _ = V.p_miss(n, idx[:, 0], dg2.sector[idx[:, 1]], dg2.layer[idx[:, 1]], pe, dg2.n_layers, thr, k2,
-                          F.finder_config(dg2, ctx.cuts, idx[:, 1], cfg.prism_finder_positions)
+                          F.finder_config(dg2, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.rect_finder)
                           if cfg.finder_cuts else None,
                           V.group_index(names, grp2),
                           None if tw is None else F.timing_config(dg2, ctx.cuts, idx, pos, muons, tm, tv, grp2, tw,
@@ -893,6 +895,8 @@ def _common(p):
     p.add_argument("--time-window", default="stock", choices=("", "stock", "offline_mc"))
     p.add_argument("--max-muons", type=int, default=0)
     p.add_argument("--nominal-cache", default="", help="directory of cached stock scores (swap.nominal)")
+    p.add_argument("--rect-finder", default="any", choices=V.RECT_FINDER,
+                   help="rectangles: Offline's search over hit combinations (any) or the most-lit counter per layer")
     p.add_argument("--mixed", default="either", choices=MIXED,
                    help="search of swapped modules not grouped with their parent (module docstring)")
     p.add_argument("--out", required=True)
@@ -903,7 +907,7 @@ def _setup(a):
     ctx = F.Context(lookup_dir=a.lookup_dir, native_lookup_dir=a.native_lookup_dir or None)
     cfg = F.FomConfig(optics=O.OpticsConfig(pe_scale=a.pe_scale),
                       coincidence_groups=K.coincidence_groups(a.coinc_groups, ctx.counters),
-                      time_window=K.time_window(a.time_window, []))
+                      time_window=K.time_window(a.time_window, []), rect_finder=a.rect_finder)
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
     muons = dict(origin=z["origin"][:n], direction=z["direction"][:n], p=z["p"][:n])

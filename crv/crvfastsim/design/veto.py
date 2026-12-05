@@ -474,14 +474,46 @@ def _slope_ok(gid, x, y, lo, hi, msd, ng):
     return ok & ~((smax - smin) > msd)
 
 
-def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min_pe, prism_positions="weighted"):
+RECT_FINDER = ("most_lit", "any")
+ANY_MAX_COMBINATIONS = 20000     # per (track, group): above it the most-lit result stands
+
+
+def _any_combination(xs, ys, k, lo, hi, msd):
+    """Offline's CrvCoincidenceFinder search: some subset of >= k layers and one candidate hit per layer whose
+    consecutive slopes are in [lo, hi] with spread <= msd. xs, ys: per layer (in layer order) the candidates."""
+    import itertools
+    n = len(xs)
+    tried = 0
+    for size in range(n, max(int(k), 1) - 1, -1):
+        for sub in itertools.combinations(range(n), size):
+            for pick in itertools.product(*(range(len(xs[i])) for i in sub)):
+                tried += 1
+                if tried > ANY_MAX_COMBINATIONS:
+                    return None
+                px = [xs[i][j] for i, j in zip(sub, pick)]
+                py = [ys[i][j] for i, j in zip(sub, pick)]
+                sl = [(px[a + 1] - px[a]) / (py[a + 1] - py[a]) for a in range(size - 1)]
+                if all(lo <= v <= hi for v in sl) and (not sl or max(sl) - min(sl) <= msd):
+                    return True
+    return False
+
+
+def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min_pe, prism_positions="weighted",
+                  rect_finder="most_lit", thr_grp=None):
     """Finder cuts the k-of-N rule leaves out, per (track, sector) group of `groups` (sorted keys of grp): the slope
     test on the most-lit crossed counter of each layer (if it fails and more than k layers are crossed, the first or
     the last layer may be dropped, as the finder may choose k of N) times P(cluster PE >= min_pe), Poisson about
     the summed expected PE. lo, hi, msd, min_pe, k_grp per group. Returns the factor per group.
     Triangular prisms (no stock finder exists for them): a track crosses several prisms per layer, so the layer's hit
     position is the PE-weighted mean of their centres (prism_positions "weighted", as prism detectors reconstruct
-    it); "most_lit" keeps the stock rule (diagnostic: its position jumps between prisms and fails the slope cut)."""
+    it); "most_lit" keeps the stock rule (diagnostic: its position jumps between prisms and fails the slope cut).
+    Rectangles: rect_finder "most_lit" (default) tests the most-lit counter of each layer as above; "any" is
+    Offline's search (CrvCoincidenceFinder tries every combination of one hit per layer over every subset of >= k
+    layers): a group the most-lit test fails passes if any such combination of its crossed rectangles that reach the
+    PE threshold on one end (thr_grp, the most-lit counter always included) passes the slope tests. Tracks crossing
+    several narrow counters per layer need it: their most-lit counter jumps between neighbours."""
+    if rect_finder not in RECT_FINDER:
+        raise ValueError(f"rect_finder must be one of {RECT_FINDER}")
     gi = np.searchsorted(groups, np.asarray(grp, np.int64))
     pet = np.asarray(pe_sides, np.float64).sum(1)
     order = np.lexsort((-pet, np.asarray(layer), gi))
@@ -512,6 +544,28 @@ def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min
     for drop in (is_first, is_last):
         keep = ~drop
         ok |= _slope_ok(g[keep], x[keep], y[keep], lo, hi, msd, ng) & (nl - 1 >= k_grp)
+    if rect_finder == "any" and not ok.all():
+        bar_a = np.asarray(bar)
+        tri_a = dg.triangle[bar_a] if dg.orient is not None else np.zeros(len(bar_a), bool)
+        xa, ya = finder_positions(dg, bar_a)
+        side = np.asarray(pe_sides, np.float64).max(1)
+        cand = np.zeros(len(bar_a), bool)
+        cand[rows] = True                                        # the most-lit counter of every layer
+        if thr_grp is not None:
+            cand |= side >= np.asarray(thr_grp, np.float64)[gi]
+        lay_a = np.asarray(layer)
+        for gg in np.flatnonzero(~ok):
+            r = np.flatnonzero((gi == gg) & cand)
+            if tri_a[r].any():                                   # prisms keep their own position rule
+                continue
+            ls = np.unique(lay_a[r])
+            xs = [xa[r[lay_a[r] == L_]] for L_ in ls]
+            ys = [ya[r[lay_a[r] == L_]] for L_ in ls]
+            if all(len(v) == 1 for v in xs) and len(ls) <= k_grp[gg]:
+                continue                                         # nothing the most-lit test did not try
+            res = _any_combination(xs, ys, k_grp[gg], lo[gg], hi[gg], msd[gg])
+            if res:
+                ok[gg] = True
     tot = np.zeros(ng)
     np.add.at(tot, gi, pet)
     m = np.ceil(np.asarray(min_pe, np.float64))
@@ -590,7 +644,8 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
     if finder is not None:
         pc = pc * finder_factor(grp, layer, finder["bar"], pe_sides, finder["dg"], ug, k_g, cut_g["min_slope"],
                                 cut_g["max_slope"], cut_g["max_slope_diff"], cut_g["min_pe"],
-                                finder.get("prism_positions", "weighted"))
+                                finder.get("prism_positions", "weighted"), finder.get("rect_finder", "most_lit"),
+                                thr_g if np.ndim(thr_g) == 1 else np.min(thr_g, axis=1))
     if timing is not None:
         win = np.asarray(timing["window"], np.float64)
         if group is None:
