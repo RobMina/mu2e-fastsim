@@ -11,6 +11,9 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
                 coincidence_layers or spare_layers (k = N - spare in every sector), pe_threshold, layer_offset
                 (module.Design; layer_offset: mm across the bars from one layer to the next, re-tiled by layout.py
                 when placed, with the gap census of gaps.py against the stock offset)
+  layer_shift_1, layer_shift_2, layer_shift_3  a per-layer offset pattern instead of layer_offset (all three or none):
+                the shift of layers 1-3 from layer 0 along the offset direction, mm (module.Design.layer_shifts
+                (0, s1, s2, s3); 4 layers; re-tiled and censused like layer_offset)
   absorber_material  G4_Al, MildSteel, G4_Pb, G4_POLYETHYLENE or empty (stock); one mode spec per material
   profile       empty or "rect" (rectangular counters); "triangle" (interleaved prisms, module.py) needs
                 table_mode native
@@ -47,7 +50,8 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
                 placed fillers; empty = the stock 10 / 20 ns
 Metrics: METRICS (inefficiency and its error, deadtime_rate_ratio, ly_margin, cost and its four terms, ...); with a
 placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy);
-with layer_offset also CENSUS_METRICS (the offset, gap census ok and its violations, counters added by the re-tiling).
+with layer_offset or layer_shift_* also CENSUS_METRICS (the offset (the mean step of a pattern), the span of the
+per-layer shifts, gap census ok and its violations, counters added by the re-tiling).
 """
 from __future__ import annotations
 
@@ -55,8 +59,9 @@ import re
 
 # static names only: the kit process imports this module without numpy
 INT_KNOBS = ("n_layers", "counters_per_module", "coincidence_layers", "spare_layers")
+SHIFT_KNOBS = ("layer_shift_1", "layer_shift_2", "layer_shift_3")   # -> module.Design.layer_shifts (0, s1, s2, s3)
 FLOAT_KNOBS = ("thickness", "width", "max_length", "absorber", "tilt_deg", "fiber_diameter", "pe_threshold",
-               "layer_offset")
+               "layer_offset") + SHIFT_KNOBS
 KNOBS = INT_KNOBS + FLOAT_KNOBS
 ABSORBER_MATERIALS = ("G4_Al", "MildSteel", "G4_Pb", "G4_POLYETHYLENE")   # = module.ABSORBER_MATERIALS (tested)
 COST_WEIGHTS = {"cost_w_scint": "scint_m3", "cost_w_channels": "channels", "cost_w_absorber": "absorber_t",
@@ -109,8 +114,8 @@ METRICS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncovere
 PLACEMENT_METRICS = ("placement_feasible", "placement_shift_max_abs_mm", "placement_sheet_move_max_mm",
                      "placement_sheet_min_thickness_mm", "placement_shield_modified", "placement_remedy_mm",
                      "placement_n_variants")
-CENSUS_METRICS = ("layer_offset_mm", "gap_census_ok", "gap_census_n_violations", "offset_extension_counters",
-                  "offset_clip_max_mm", "offset_notch_max_mm")
+CENSUS_METRICS = ("layer_offset_mm", "layer_shift_span_mm", "gap_census_ok", "gap_census_n_violations",
+                  "offset_extension_counters", "offset_clip_max_mm", "offset_notch_max_mm")
 METRICS = METRICS + PLACEMENT_METRICS + CENSUS_METRICS
 TABLES = tuple(f"LookupTable_{t}" for t in ("1045_1", "1550_1", "2100_1", "2370_1", "3040_0", "3200_0", "4550_0",
                                              "5000_1", "5700_0", "6000_0", "6000_1", "6900_1"))
@@ -160,6 +165,11 @@ def design_dict(pairs):
             out[k] = bool(int(float(v)))
             continue
         out[k] = v if k in DESIGN_STRINGS else (int(float(v)) if k in INT_KNOBS else float(v))
+    shifts = [out.pop(k) for k in SHIFT_KNOBS if k in out]
+    if shifts and len(shifts) != len(SHIFT_KNOBS):
+        raise ValueError(f"crv_design: set all of {SHIFT_KNOBS} or none")
+    if shifts:
+        out["layer_shifts"] = (0.0, *shifts)
     return out
 
 
@@ -213,7 +223,8 @@ def metrics_of(r):
                  placement_n_variants=len(r["placement_variants"]))
     if "gap_census" in r:                      # only with Design.layer_offset
         gc = r["gap_census"]
-        m.update(layer_offset_mm=gc["layer_offset_mm"], gap_census_ok=gc["ok"],
+        m.update(layer_offset_mm=gc["layer_offset_mm"],
+                 layer_shift_span_mm=max(gc["layer_shifts_mm"]) - min(gc["layer_shifts_mm"]), gap_census_ok=gc["ok"],
                  gap_census_n_violations=gc["n_violations"], offset_extension_counters=gc["extension_counters"],
                  offset_clip_max_mm=gc["clip_max_mm"], offset_notch_max_mm=gc["notch_max_mm"])
     return {k: float(v) for k, v in m.items()}

@@ -31,6 +31,7 @@ python -m crvfastsim.design stockcmp STOCK.root ... --dtype float64 [--design D]
 | `spare_layers` | instead of `coincidence_layers`: k = N - spare_layers in every sector (follows per-sector layer counts) | unset |
 | `pe_threshold` | PE per layer and read-out end for a hit, every sector | stock threshold of each sector (8 PE in Run 2) |
 | `layer_offset` | across-bar offset of one layer from the next [mm] (below) | stock `crs.layerOffset` (42 mm), scaled with `width`, `n_layers` |
+| `layer_shifts` | per-layer offset pattern instead: shift of layer j from layer 0 along the offset direction [mm], first entry 0 (below) | `j x layer_offset` |
 | `profile` | counter cross-section: `rect`, or `triangle` (interleaved prisms, below; needs `table_mode` native) | `rect` |
 
 The default `Design()` reproduces the stock bars exactly (`module.to_crv_geometry` against
@@ -246,6 +247,29 @@ Below the stock offset the three modes give the same placement. On Run 2, `clip`
 60 mm: at 45 and 50 mm the census stays clean (L1 clipped, or the shielding cut back, by 3 x (offset - 42) mm); above
 about 53 mm the stack end, slanted by 3 x offset across its four layers, no longer fits against the flat U with every
 per-layer crack at its stock width, so T1 / R1 are clipped at U and the census reports the wider cracks at U and D.
+
+### Per-layer offset patterns (`Design.layer_shifts`)
+
+`layer_shifts = (0, s1, s2, s3)` places layer j at `s_j` along the offset direction instead of `j x layer_offset`;
+the uniform offset `o` is `(0, o, 2o, 3o)` and gives the same bars. Every module of a sector keeps the same pattern
+and the module pitch, so within each layer the modules are still separated by the stock gaps whatever the pattern:
+modules nest into each other along their shaped edges. A parallelogram (uniform offset) nests as parallelograms, a
+V `(0, o, o, 0)` or inverted V `(0, -o, -o, 0)` as chevrons, a zigzag `(0, o, 0, o)` as a sawtooth. The absorber
+between layers j and j + 1 follows layer j, as in Offline.
+
+What changes is the same as for the uniform offset: the module footprint is `max s - min s` wider than one layer,
+and at the free ends of a chain layer j moves by `u_j = s_j - j x reference` (times the sign of the offset direction
+along the gap direction). `offset_plan` re-tiles the chains with `max u - min u` of extra length, rounded up to a
+counter pair, and the census, `offset_ends` and the placement treat a pattern exactly as a scalar offset.
+Which layers stick out at a chain end depends on the pattern, so each one is placed and censused on its own.
+
+Kit params `layer_shift_1`, `layer_shift_2`, `layer_shift_3` (all three or none, 4-layer designs, not with
+`layer_offset`) set the pattern; the metrics add `layer_shift_span_mm` (`max s - min s`), and `layer_offset_mm` is the
+mean step `s3 / 3`. A counters text carries the pattern as `vector<double> crs.layerShifts` (one entry per layer;
+`crs.layerOffset` keeps the reference). Offline's `CosmicRayShieldMaker` reads only `crs.layerOffset`: a stock
+geometry of a pattern needs it to read `crs.layerShifts` as well (`layerOffsets[j] += (s_j - s_{j-1}) x
+offsetDirection`); an Offline that does not would silently build the reference, so check its bar positions against
+`module.build` before using it.
 
 ## Comparison with stock (`stockcmp.py`)
 

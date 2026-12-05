@@ -1002,8 +1002,9 @@ def _with_ends(design, base_text, env, cfg, stock, cache, st, an, **kw):
 
 
 def _anchors(design, cfg):
-    """The offset_anchor candidates: cfg.offset_anchors for a re-tiled Design.layer_offset, else the layout's own."""
-    if design.layer_offset is not None and cfg.layout.offset_retile:
+    """The offset_anchor candidates: cfg.offset_anchors for a re-tiled Design.layer_offset or layer_shifts, else the
+    layout's own."""
+    if M.has_offset(design) and cfg.layout.offset_retile:
         return tuple(dict.fromkeys(float(a) for a in cfg.offset_anchors))
     return (None,)
 

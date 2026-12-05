@@ -294,7 +294,7 @@ def evaluate(design, muons, ctx=None, cfg=FomConfig(), calibration=None, dtype=n
     dg = M.build(design, ctx.counters, yields)
     dg0 = nominal or M.build(M.Design(), ctx.counters, yields)
     r = _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0)
-    if design.layer_offset is not None:        # on the stock positions: no re-tiling
+    if M.has_offset(design):                   # on the stock positions: no re-tiling
         from . import gaps as GP
         ref = dg0 if GP.reference(design) == M.Design() else M.build(GP.reference(design), ctx.counters, yields)
         r["gap_census"] = gap_census(design, dg, ref, ctx.counters, [])
@@ -303,14 +303,16 @@ def evaluate(design, muons, ctx=None, cfg=FomConfig(), calibration=None, dtype=n
 
 def gap_census(design, dg, ref, counters, plans, notch=None):
     """gaps.compare of a layer-offset design against its reference (the same design at the stock offset), with the
-    offset, the counters the re-tiling added and its clips (layout.offset_plan of each chain), and the shielding
-    cut back for it (placement offset_ends notch: {piece: mm})."""
+    per-layer shifts and their mean step (layer_offset_mm: the offset of a uniform pattern), the counters the
+    re-tiling added and its clips (layout.offset_plan of each chain), and the shielding cut back for it (placement
+    offset_ends notch: {piece: mm})."""
     from . import gaps as GP
     from . import layout as L
     c0 = GP.stock_config(counters)
     r = GP.compare(dg, ref, c0)
     notch = dict(notch or {})
-    return dict(r, layer_offset_mm=float(L.layer_offset(c0, design)),
+    sh = L.layer_shifts(c0, design)
+    return dict(r, layer_offset_mm=round(L.mean_step(sh), 4), layer_shifts_mm=[round(float(x), 4) for x in sh],
                 extension_counters=int(sum(p["extra_counters"] for p in plans)), offset_retile=plans,
                 clip_max_mm=float(max([p.get("clip_mm", 0.0) for p in plans] + [0.0])),
                 notch_max_mm=float(max(list(notch.values()) + [0.0])), notch=notch)
@@ -385,7 +387,7 @@ def evaluate_placed(design, muons, ctx=None, cfg=FomConfig(), calibration=None, 
              deadtime_shield_uncalibrated=v.shield_modified, **{k: scores[id(v)][k] for k in keys if id(v) in scores})
         for v in variants]
     best["placement_wall_s"] = t_place
-    if design.layer_offset is not None:
+    if M.has_offset(design):
         best["gap_census"] = _placed_census(design, best_v, dg0, ctx, cfg)
     best["counters_text"] = best_v.text
     best["wall_s"] = time.perf_counter() - t0

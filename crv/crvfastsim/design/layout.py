@@ -18,18 +18,21 @@ the rules of the G1 option-B stock references (user 2026-11-20/21), with every c
             sectors, so the stock sector indices are unchanged;
   offset    crs.layerOffset = min(offset_stock x w / w_stock, offset_stock x (N_stock - 1) / (N - 1)): the stock
             fraction of a counter width, never more total stagger than stock; Design.layer_offset sets it instead;
-  re-tile   with Design.layer_offset (``offset_retile``): layer j of a chain of staggered sectors (the sectors of one
-            wall with a non-zero offset direction: T1..T5, R1..R6, L1..L3) moves by j x (offset - reference) along the
-            gap direction, so at each free end of the chain some layers would leave a strip the reference covered.
+            Design.layer_shifts sets a per-layer pattern instead (written as crs.layerShifts; crs.layerOffset keeps
+            the reference value);
+  re-tile   with Design.layer_offset or layer_shifts (``offset_retile``): layer j of a chain of staggered sectors
+            (the sectors of one wall with a non-zero offset direction: T1..T5, R1..R6, L1..L3) moves by u_j =
+            s_j - j x reference (s_j its shift from layer 0: j x offset, or layer_shifts[j]) along the offset
+            direction, so at each free end of the chain some layers would leave a strip the reference covered.
             Every layer must still cover at least its reference extent (offset_plan): the chain moves along its gap
             direction and its high end module gets 2 m more counters (no new module joint), the length
-            (N - 1) |offset - reference| rounded up to a counter pair; the rest of that pair (the slack) sticks out
-            at the low end (fraction ``offset_anchor``) and at the high end. The layers that stick out may need the
-            facing sectors (U, D1..D4) to move: placement.py solves it, gaps.py checks the result. Where the low end
-            has no room (``offset_clip``, set by placement.py's offset_ends "clip" / "notch"), the chain moves that
-            many mm further toward its high end: its layers stop short of their reference low edge by up to that
-            much; it keeps the same extension (its high end follows the end wall the other chains push) and the
-            slack goes to the high end;
+            max u - min u ((N - 1) |offset - reference| for a scalar offset) rounded up to a counter pair; the rest
+            of that pair (the slack) sticks out at the low end (fraction ``offset_anchor``) and at the high end. The
+            layers that stick out may need the facing sectors (U, D1..D4) to move: placement.py solves it, gaps.py
+            checks the result. Where the low end has no room (``offset_clip``, set by placement.py's offset_ends "clip"
+            / "notch"), the chain moves that many mm further toward its high end: its layers stop short of their
+            reference low edge by up to that much; it keeps the same extension (its high end follows the end wall the
+            other chains push) and the slack goes to the high end;
   segments  off by default (``split``): every sector keeps its stock counter length, as nominal Run 2, and
             Design.max_length is ignored by the layout. With split=True a sector longer than Design.max_length is
             split along its length; segments read at both ends need
@@ -123,7 +126,8 @@ def segment_gap(c, cfg=LayoutConfig()):
 
 
 def layer_offset(c, design):
-    """crs.layerOffset of a design on the stock counters c (module docstring): Design.layer_offset, else the rule."""
+    """crs.layerOffset of a design on the stock counters c (module docstring): Design.layer_offset, else the rule
+    (also for Design.layer_shifts, whose reference it is)."""
     if design.layer_offset is not None:
         return round(float(design.layer_offset), 3)
     off0, w0, n0 = float(c["crs.layerOffset"]), float(c["crs.scintillatorBarWidth"]), int(c["crs.nLayers"])
@@ -240,6 +244,19 @@ def close_up_offsets(c, w, cfg=LayoutConfig(), profile="rect"):
     return {k: v for k, v in out.items() if v > 1e-9}
 
 
+def layer_shifts(c, design):
+    """Per-layer shifts along the offset direction of a design on the stock counters c (mm, layer 0 at 0, one entry
+    per layer of the design): Design.layer_shifts, else j x layer_offset."""
+    n = int(design.n_layers or (len(design.layer_shifts) if design.layer_shifts else c["crs.nLayers"]))
+    return M.shifts_of(design, layer_offset(c, design), n)
+
+
+def mean_step(shifts):
+    """The mean layer-to-layer step of a shift pattern, (s_last - s_0) / (N - 1): the scalar offset of a uniform one."""
+    s = np.asarray(shifts, float)
+    return float((s[-1] - s[0]) / (len(s) - 1)) if len(s) > 1 else 0.0
+
+
 def wall_groups(c, tol=1.0, singletons=False):
     """Stock sectors grouped by wall: the same layer and gap directions and layer 0 in the same plane (within tol mm
     along the layer direction): [[names]] in counters-file order; walls of one sector only with singletons."""
@@ -279,17 +296,18 @@ def offset_chains(c, tol=1.0):
 
 
 def offset_plan(c, design, cfg=LayoutConfig()):
-    """The re-tiling of every staggered chain for Design.layer_offset (module docstring), on the stock counters c:
+    """The re-tiling of every staggered chain for Design.layer_offset or layer_shifts (module docstring), on the
+    stock counters c:
     per chain {sectors, end (the sector whose last module grows), extra_counters, shift (mm along the gap
     direction, every sector of the chain), slack, per-layer shift u_j, low / high protrusion, clip and the largest
-    shortfall of a layer at the low end}. Empty without Design.layer_offset, with offset_retile off or at the
-    reference offset."""
-    if design.layer_offset is None or not cfg.offset_retile:
+    shortfall of a layer at the low end}. Empty without either knob, with offset_retile off or at the reference
+    pattern."""
+    if not M.has_offset(design) or not cfg.offset_retile:
         return []
     import dataclasses as _dc
-    ref = layer_offset(c, _dc.replace(design, layer_offset=None))
-    d_off = float(layer_offset(c, design)) - ref
-    if abs(d_off) < 1e-9:
+    base = _dc.replace(design, layer_offset=None, layer_shifts=None)
+    d_sh = layer_shifts(c, design) - np.arange(len(layer_shifts(c, design))) * layer_offset(c, base)
+    if np.all(np.abs(d_sh) < 1e-9):
         return []
     w0 = float(c["crs.scintillatorBarWidth"])
     if design.profile != "rect" or (design.width is not None and abs(design.width - w0) > 1e-9):
@@ -301,8 +319,10 @@ def offset_plan(c, design, cfg=LayoutConfig()):
     clips = {k: float(v) for k, v in cfg.offset_clip}
     for secs, g, sig in offset_chains(c):
         nl = max(int(design.n_layers or c.get(f"crs.nLayers{nm}", n_glob)) for nm in secs)
-        u = np.arange(nl) * d_off * sig                                  # layer j's move along g
-        need = float(u.max() - u.min())                                  # (N - 1) |offset - reference|
+        if len(d_sh) != nl:
+            raise ValueError(f"layer_shifts has {len(d_sh)} entries for the {nl} layers of {secs[0]}")
+        u = d_sh * sig                                                   # layer j's move along g
+        need = float(u.max() - u.min())                                  # (N - 1) |offset - reference| if uniform
         clip = clips.get(secs[0], 0.0)
         need_len = need                  # also when clipped: the high end tracks the other chains at the end wall
         extra = 2 * int(math.ceil(need_len / quantum - 1e-9))
@@ -424,6 +444,11 @@ def counters_text(design, placement=None, base=M.RUN2_COUNTERS, cfg=LayoutConfig
     w = design.width or float(c["crs.scintillatorBarWidth"])
     off = layer_offset(c, design)
     t.set("crs.layerOffset", off, "dbl")
+    shifts = None
+    if design.layer_shifts is not None:                  # the per-layer pattern (CosmicRayShieldMaker needs to read it)
+        shifts = [round(float(x), 4) for x in design.layer_shifts]
+        t.text = _set_decl(t.text, "vector<double>", "crs.layerShifts", "{" + ", ".join(f"{x:.10g}" for x in shifts)
+                           + "}")
     for sec, s in placement.shifts.items():
         ldir = np.asarray(c[f"crs.layerDirection{sec}"], float)
         t.set(f"crs.firstCounter{sec}", np.asarray(t.get(f"crs.firstCounter{sec}"), float) - float(s) * ldir, "vec")
@@ -454,6 +479,8 @@ def counters_text(design, placement=None, base=M.RUN2_COUNTERS, cfg=LayoutConfig
                 t.set(f"crs.scintillatorBarLength{nm}", L2, "dbl")
                 lengthened[nm] = L2
     staggered = {}
+    if cfg.stagger_mm > 0 and lengthened and design.layer_shifts is not None:
+        raise NotImplementedError("a joint stagger rides on offsetDirection: not with Design.layer_shifts")
     if cfg.stagger_mm > 0 and lengthened and not off > 0:
         raise ValueError("a joint stagger needs crs.layerOffset > 0: it is a length component of offsetDirection")
     if cfg.stagger_mm > 0 and lengthened:
@@ -503,7 +530,8 @@ def counters_text(design, placement=None, base=M.RUN2_COUNTERS, cfg=LayoutConfig
         text += "\nbool crs.layoutJointTiling = true;\n"
     if fillers:
         text = _write_fillers(text, names, fillers)
-    meta = dict(layer_offset=off, segment_gap=gap, close_up={k: round(v, 3) for k, v in closed.items()},
+    meta = dict(layer_offset=off, layer_shifts=shifts, segment_gap=gap,
+                close_up={k: round(v, 3) for k, v in closed.items()},
                 lengthened=lengthened, stagger_mm=cfg.stagger_mm,
                 stagger_anchor=staggered, feb_scale=f, fillers={k: v[0] for k, v in fillers.items()},
                 offset_retile=plans,
