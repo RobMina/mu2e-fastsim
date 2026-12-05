@@ -277,3 +277,54 @@ def test_eaf_refuses_what_the_slurm_route_refuses(tmp_path):
         with pytest.raises(ValueError):
             kit.render(bad)
         assert not kit.check("c2", bad, [], [])["ok"]
+
+
+def test_uva_resources_by_profile_placement_and_window():
+    base = dict(KT.DEFAULTS)
+    assert KU.CrvDesignJob.resources(base).mem_gb == KT.RESOURCES["mem_gb"] == 8
+    assert KU.CrvDesignJob.resources({**base, "place_policy": "first"}).mem_gb == KT.RESOURCES_PLACED["mem_gb"] == 20
+    assert KU.CrvDesignJob.resources({**base, "time_window": "stock"}).mem_gb == 20
+    assert KU.CrvDesignJob.resources({**base, "time_window": "stock"}).minutes == 60
+    assert KU.CrvDesignJob.resources({**base, "profile": "triangle", "place_policy": "first"}).mem_gb == 18
+
+
+def test_deadtime_calibration_params():
+    assert KU.validate(P)["deadtime_calibration"] == "" and KU.validate(P)["deadtime_rung"] == "qualB"
+    assert KU.validate({**P, "deadtime_calibration": "stock_v1", "deadtime_rung": "standard"})["deadtime_rung"] == "standard"
+    for bad in ({"deadtime_calibration": "nope"}, {"deadtime_calibration": "stock_v1", "deadtime_rung": "nope"}):
+        with pytest.raises(ValueError):
+            KU.validate({**P, **bad})
+    assert set(KT.DEADTIME_METRICS) <= set(KT.METRICS)
+
+
+def test_deadtime_calibration_submit_pins_the_file(tmp_path):
+    site, ep, kit = make(tmp_path)
+    q = {**P, "deadtime_calibration": "stock_v1"}
+    assert kit.check("dc1", q, [], [])["ok"]
+    kit.submit("dc1", q, [], [])
+    body = site.body
+    assert subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True).returncode == 0
+    dtc = "/path/to/slurm/crv_design_data/" + KT.DEADTIME_CALIBRATIONS["stock_v1"]
+    assert f"DTC={dtc}" in body and '-B "$DTC"' in body
+    assert f'echo "{SHA}  $DTC" | sha256sum -c -' in body
+    assert body.index("$DTC\" | sha256sum") < body.index("kit_task run")              # checked before use
+    assert '--deadtime-calibration "${DTC:-}" --deadtime-rung qualB' in body
+    rec = json.loads((kit.out_root.parent / "crv_design" / "dc1.json").read_text())
+    assert rec["manifest"]["inputs"]["files"][-1]["src"] == KT.DEADTIME_CALIBRATIONS["stock_v1"]
+    kit.submit("dc0", P, [], [])                                              # none: no file, empty argument
+    assert "DTC=" not in site.body and '-B "$DTC"' not in site.body and '--deadtime-calibration "${DTC:-}"' in site.body
+
+
+def test_deadtime_metrics_only_with_a_calibration():
+    r = dict(inefficiency=1e-4, inefficiency_err=1e-5, inefficiency_covered=1e-4, uncovered_fraction=0.0,
+             stopped_fraction=0.0, deadtime_rate_ratio=0.5, ly_margin=1.1, cost=1.0, n_muons=10, n_bars=5, wall_s=1.0,
+             cost_rel=dict(scint_m3=1.0, channels=1.0, absorber_t=1.0, fiber_m_mm2=1.0))
+    assert "deadtime" not in KT.metrics_of(r)
+    m = KT.metrics_of({**r, "deadtime": 0.1, "k_source": {"U": "measured", "R1": "extrapolated", "T1": "extrapolated"}})
+    assert m["deadtime"] == pytest.approx(0.1) and m["deadtime_n_extrapolated"] == 2.0
+
+
+def test_eaf_refuses_a_deadtime_calibration(tmp_path):
+    kit = _eaf(tmp_path)
+    with pytest.raises(ValueError, match="deadtime_calibration"):
+        kit.render({**P, "deadtime_calibration": "stock_v1"})
