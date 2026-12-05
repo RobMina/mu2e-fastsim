@@ -28,7 +28,9 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
   place_policy  empty = no placement (module.build on the stock sector positions, as before); "first" or "each":
                 lay the design out and place it in the detector envelope (design.placement), scoring every placed
                 variant ("each": the base placement, or every remedy alone when it does not place)
-  place_stagger_max, place_clearance, place_max_trim, place_max_shift  placement ranges [mm] (PlacementConfig)
+  place_stagger_max, place_clearance, place_max_trim, place_max_shift  placement ranges [mm] (PlacementConfig);
+                the joint stagger is the largest of place_stagger_max, then 10 mm steps down to 0, that places (a
+                study may vary place_stagger_max as a knob; placement_stagger_mm reports the stagger used)
   place_remedies  ';'-separated remedies, move:<name>:<S1>,<S2>:<dx>,<dy>,<dz>:<max_mm> (move sectors),
                 thin:<name>:<sheet>|<sheet>:<min_mm> (thin borated-poly sheets; sheet = G4 name, type<k> or label
                 text) or movethin:<name>:<S1>,<S2>:<dx>,<dy>,<dz>:<max_mm>:<sheet>|<sheet>:<min_mm> (both)
@@ -40,7 +42,8 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
   window_side, window_top  ns, with time_window stock: the window of the side (R, L) or top (T) sectors and their
                 placed fillers; empty = the stock 10 / 20 ns
 Metrics: METRICS (inefficiency and its error, deadtime_rate_ratio, ly_margin, cost and its four terms, ...); with a
-placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy).
+placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy,
+joint stagger).
 """
 from __future__ import annotations
 
@@ -101,7 +104,7 @@ METRICS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncovere
            "wall_s")
 PLACEMENT_METRICS = ("placement_feasible", "placement_shift_max_abs_mm", "placement_sheet_move_max_mm",
                      "placement_sheet_min_thickness_mm", "placement_shield_modified", "placement_remedy_mm",
-                     "placement_n_variants")
+                     "placement_n_variants", "placement_stagger_mm")
 METRICS = METRICS + PLACEMENT_METRICS
 TABLES = tuple(f"LookupTable_{t}" for t in ("1045_1", "1550_1", "2100_1", "2370_1", "3040_0", "3200_0", "4550_0",
                                              "5000_1", "5700_0", "6000_0", "6000_1", "6900_1"))
@@ -202,7 +205,7 @@ def metrics_of(r):
                  placement_sheet_min_thickness_mm=pl["sheet_min_thickness_mm"],
                  placement_shield_modified=pl["shield_modified"],
                  placement_remedy_mm=(pl["remedy"] or {}).get("amount_mm", 0.0),
-                 placement_n_variants=len(r["placement_variants"]))
+                 placement_n_variants=len(r["placement_variants"]), placement_stagger_mm=pl["stagger_mm"])
     return {k: float(v) for k, v in m.items()}
 
 
