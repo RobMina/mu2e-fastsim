@@ -65,6 +65,7 @@ def validate(params: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(f"crv_design: time_window must be one of {kit_task.TIME_WINDOWS} or empty")
     if not p["time_window"] and any(p[k] != "" for k in kit_task.WINDOW_SECTORS):
         raise ValueError(f"crv_design: {tuple(kit_task.WINDOW_SECTORS)} need a time_window")
+    kit_task.check_swap(p)
     kit_task.remedy_words(p["place_remedies"])
     if p["place_remedies"] and not p["place_policy"]:
         raise ValueError("crv_design: place_remedies need a place_policy")
@@ -101,6 +102,8 @@ class CrvDesignJob:
 
     def native_dir(self, p):
         """The point's endpoint-resident native table set directory ("" in table mode scaled)."""
+        if p.get("swap_modules") and p.get("rep_table_set"):       # a module swap's prism tables
+            return f"{self.data.rstrip('/')}/tables/{p['rep_table_set']}"
         if p["table_mode"] != "native":
             return ""
         return f"{self.data.rstrip('/')}/tables/{kit_task.native_set(p)}"
@@ -123,6 +126,9 @@ class CrvDesignJob:
 
     @staticmethod
     def resources(p):
+        if p.get("swap_modules"):
+            return Resources(**(kit_task.RESOURCES_TRIANGLE if p.get("rep_profile") == "triangle"
+                                else kit_task.RESOURCES_SWAP))
         return Resources(**(kit_task.RESOURCES_TRIANGLE if p["profile"] == "triangle" else kit_task.RESOURCES))
 
     def render(self, p, manifest=None):

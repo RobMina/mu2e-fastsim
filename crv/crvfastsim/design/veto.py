@@ -496,8 +496,9 @@ def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min
         sw, sx = np.zeros(gl.max() + 1), np.zeros(gl.max() + 1)
         np.add.at(sw, gl, w)
         np.add.at(sx, gl, w * xa)
-        x = (sx / sw)[gl[rows]]
-        y = ya[rows]
+        tri = dg.triangle[np.asarray(bar)[rows]]      # mixed geometries (swap.py): rectangles keep the stock rule
+        x = np.where(tri, (sx / sw)[gl[rows]], x)
+        y = np.where(tri, ya[rows], y)
     elif prism_positions not in ("weighted", "most_lit"):
         raise ValueError("prism_positions must be 'weighted' or 'most_lit'")
     g = gi[rows]
