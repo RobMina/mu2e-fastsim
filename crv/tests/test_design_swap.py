@@ -47,7 +47,8 @@ def _native_ctx(counters, t=19.8, w=40.0, tri=True):
 REPS = [S.Replacement(counters=32), S.Replacement(n_layers=8), S.Replacement(n_layers=8, stack="split"),
         S.Replacement(n_layers=6, thickness=12.0, counters=24, coincidence_layers=4),
         S.Replacement(profile="triangle", width=40.0, thickness=19.8, optics="native"),
-        S.Replacement(n_layers=3, profile="triangle", width=42.38, thickness=30.0, flip=True)]
+        S.Replacement(n_layers=3, profile="triangle", width=42.38, thickness=30.0, flip=True),
+        S.Replacement(n_layers=3, thickness=30.0, width=42.38)]
 
 
 def test_identity_swap_rebuilds_the_stock_module(counters):
@@ -103,6 +104,55 @@ def test_replacements_stay_in_the_stock_envelope(counters, rep):
         assert set(np.unique(sw.dg.orient[b])) == {-1, 1}
 
 
+@pytest.mark.parametrize("rep", [S.Replacement(), S.Replacement(counters=24), S.Replacement(counters=48),
+                                 S.Replacement(n_layers=8, stack="split"), S.Replacement(n_layers=6),
+                                 S.Replacement(n_layers=3, thickness=30.0)], ids=lambda r: f"{r.n_layers}{r.stack}"
+                                                                                        f"{r.counters}")
+def test_layers_keep_the_stock_footprints(counters, rep):
+    """A swapped module tiles with its stock neighbours layer by layer: layer j of a split stack covers stock layer
+    j // 2's footprint, a uniform stack runs from stock layer 0's to stock layer 3's in equal steps."""
+    dg0 = _dg0(counters)
+    env = S.envelopes(dg0)[("A", 1)]
+    sw = S.build({("A", 1): rep}, dg0, counters)
+    b = np.flatnonzero(sw.dg.sector == sw.pseudo["A.m1"]["index"])
+    lo, hi = _local(sw.dg, b, env.sector)
+    old = sw.removed_bars
+    olo, ohi = _local(dg0, old, env.sector)
+    stock = [(olo[dg0.layer[old] == j, 1].min(), ohi[dg0.layer[old] == j, 1].max()) for j in range(4)]
+    n = rep.n_layers
+    for j in range(n):
+        r = sw.dg.layer[b] == j
+        if rep.stack == "split":
+            want = stock[j // (n // 4)]
+        else:
+            f = j * 3 / (n - 1)
+            want = tuple(stock[0][i] + f * (stock[3][i] - stock[0][i]) for i in (0, 1))
+        assert lo[r, 1].min() == pytest.approx(want[0], abs=1e-6)
+        assert hi[r, 1].max() == pytest.approx(want[1], abs=1e-6)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_mixed_layer_counts_search(counters, dtype):
+    """Modules of another layer count: 'either' is the per-muon minimum of 'alone' and 'slots'; a module with the
+    stock layer count is grouped with its parent whatever the mode."""
+    mu = _muons(4000)
+    ctx = _ctx(counters)
+    cfg = F.FomConfig(coincidence_groups=GROUPS)
+    nom = S.nominal(mu, ctx, cfg, dtype)
+    for rep in (S.Replacement(n_layers=8, stack="split"), S.Replacement(n_layers=6, coincidence_layers=4)):
+        sw = {("A", 1): rep, ("A", 2): rep}
+        r = {m: S.evaluate(sw, mu, ctx, cfg, dtype, nom=nom, mixed=m) for m in S.MIXED}
+        assert r["either"]["inefficiency"] <= min(r["alone"]["inefficiency"], r["slots"]["inefficiency"]) + 1e-15
+        assert r["either"]["slot_searched"] == r["slots"]["slot_searched"] == ["A.m1", "A.m2"]
+        assert r["alone"]["slot_searched"] == [] and r["either"]["grouped_with_parent"] == []
+    r = {m: S.evaluate({("A", 1): S.Replacement(counters=32)}, mu, ctx, cfg, dtype, nom=nom, mixed=m)
+         for m in S.MIXED}
+    assert r["alone"]["inefficiency"] == r["slots"]["inefficiency"] == r["either"]["inefficiency"]
+    assert r["either"]["grouped_with_parent"] == ["A.m1"] and r["either"]["slot_searched"] == []
+    with pytest.raises(ValueError):
+        S.evaluate({("A", 1): S.Replacement()}, mu, ctx, cfg, dtype, nom=nom, mixed="both")
+
+
 def test_stacks():
     env = S.Envelope(0, 0, 0.0, 4 * 19.8 + 3 * 9.525, 0.0, -42.0, 822.84, 0.0, 1000.0, 4, 19.8, 51.34, 16,
                      (9.525,) * 3)
@@ -124,7 +174,8 @@ def test_replacement_validation():
     with pytest.raises(ValueError):
         S.Replacement(profile="triangle")
     with pytest.raises(ValueError):
-        S.Replacement(width=30.0)
+        S.Replacement(flip=True)
+    assert S.Replacement(width=30.0).width == 30.0          # rectangles of a given width, as many as fit
     with pytest.raises(ValueError):
         S.Replacement(n_layers=4, coincidence_layers=5)
     with pytest.raises(ValueError):

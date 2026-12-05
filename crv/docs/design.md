@@ -198,13 +198,20 @@ modules of the same envelope: the stock module's length and position, its counte
 stack thickness (4 x 19.80 mm counters and 3 x 9.525 mm aluminium, 107.775 mm) and its layer-offset direction.
 `swap.Replacement` sets what goes inside: N layers in a uniform stack (counter thickness from `thickness` or
 `scint_share`, aluminium gaps filling the rest) or the `split` stack (each stock layer as N / 4 counters, stock
-aluminium between the groups), rectangles of the width that fills the span with `counters` per layer, or prisms of a
-given base (`profile="triangle"`, as many as fit, `flip` alternates the pattern from layer to layer), the k-of-N rule
-and PE threshold, and the optics (`scaled`: the parent sector's stock table scaled to the counter, or, for prisms, a
-reference prism table mapped affinely onto the design prism; `native`: the counter's own table). Each swapped module
-is a pseudo-sector with its parent's response, cuts and table length; it joins its parent's coincidence group when
-it is rectangular with the stock layer count, and is searched alone otherwise. `Replacement()` rebuilds the stock
-module bit for bit (tested), and with sector-type groups its figures equal the stock ones exactly.
+aluminium between the groups), rectangles of the width that fills the span with `counters` per layer (or of a given
+`width`, as many as fit, centred), or prisms of a given base (`profile="triangle"`, as many as fit, `flip` alternates
+the pattern from layer to layer), the k-of-N rule and PE threshold, and the optics (`scaled`: the parent sector's
+stock table scaled to the counter, or, for prisms, a reference prism table mapped affinely onto the design prism;
+`native`: the counter's own table). Every layer keeps the footprint of the stock layer it replaces (split stack: both
+halves at that layer's offset; uniform stack: from stock layer 0's to stock layer 3's offset in equal steps), so the
+module tiles with its stock neighbours layer by layer as the stock module does; `layer_offset` sets a uniform step
+instead. Each swapped module is a pseudo-sector with its parent's response, cuts and table length; it joins its
+parent's coincidence group when it is rectangular with the stock layer count. Other modules (`mixed`): `alone`
+searches them on their own with their own k of N, `slots` maps their layers onto the parent's layer slots (layer j
+of N to slot floor(4 j / N), the PE of a slot's layers added) and searches them with the sector type and its k, and
+`either` (default) takes the smaller P_miss of the two per muon, an upper bound on P_miss when the finder runs both
+searches. `Replacement()` rebuilds the stock module bit for bit (tested), and with sector-type groups its figures
+equal the stock ones exactly.
 
 Only muons whose line crosses a swapped envelope can change, so `swap.evaluate` scores the stock design once
 (`swap.nominal`) and re-scores only those (exact; `full=True` re-scores every muon and gives the same numbers,

@@ -10,10 +10,12 @@ direction. A replacement (``Replacement``) sets what goes inside:
   default t keeps the stock total of scintillator, N t = 4 x 19.80), or "split" (each stock layer becomes N / 4
   counters with no absorber between them and the stock aluminium between the groups: 8 layers of 9.90 mm);
 - the counters of a layer: rectangles of width derived to fill the stock span with ``counters`` per layer (stock gap
-  pattern), or triangular prisms of base ``width`` and height t (module.py, profile "triangle", interleaved apex up /
+  pattern; or of a given ``width``, as many as fit, centred), or triangular prisms of base ``width`` and height t (module.py, profile "triangle", interleaved apex up /
   apex down every width / 2), as many as fit (centred); ``flip`` starts every other layer apex-down;
-- the layer offset along the stock offset direction: ``layer_offset`` or the scaled stock rule of layout.py
-  (min(42 w / 51.34, 42 x 3 / (N - 1)) mm per layer), so the module stays inside the stock footprint;
+- the layer offset along the stock offset direction: by default every layer keeps the footprint of the stock layer
+  it replaces, so the module tiles with its stock neighbours layer by layer as the stock module does (split stack:
+  both halves of a stock layer at that layer's offset; uniform stack: 0 to 3 x 42 mm in N - 1 equal steps, 42 mm per
+  layer for N = 4); ``layer_offset`` sets a uniform step instead;
 - the coincidence rule: k of N (``coincidence_layers``; default N minus the stock spare layers) and ``pe_threshold``;
 - the optics: rectangles read the parent sector's stock table scaled to the counter (optics "scaled", the campaign
   default) or the counter's own table ("native"); prisms read their own table ("native", the cross-section must be
@@ -22,8 +24,12 @@ direction. A replacement (``Replacement``) sets what goes inside:
 
 Each swapped module becomes its own pseudo-sector ``<S>.m<m>`` (sector axes, SiPM response, cuts, lookup-table length
 and reflector of S). Its coincidences are searched together with its parent's sector type when it is rectangular
-with the parent's layer count (the stock finder matches layers by index), and alone otherwise; a track that crosses a
-swapped and a stock module then has two chances, each needing its own k layers. An identity swap (``Replacement()``,
+with the parent's layer count (the stock finder matches layers by index). Otherwise (``mixed``, switchable):
+"alone" searches it on its own with its own k of N, so a track that crosses it and a stock neighbour needs k layers
+in one of them; "slots" maps its layers onto the parent's layer slots (layer j of N to slot floor(j N0 / N), the PE
+of a slot's layers added, as the stock finder adds the hits of one layer) and searches it with the parent's sector
+type and k; "either" (default) takes the smaller P_miss of the two per muon, an upper bound on P_miss when both
+searches run (P(miss both) <= min). An identity swap (``Replacement()``,
 the stock module itself) rebuilds the stock bars exactly; its only difference from the stock evaluation is that
 grouping (measured by ``evaluate(..., Replacement())``).
 
@@ -68,6 +74,7 @@ from . import veto as V
 
 STACKS = ("uniform", "split")
 OPTICS = ("scaled", "native")
+MIXED = ("either", "alone", "slots")
 SEP = ".m"
 
 
@@ -79,12 +86,12 @@ class Replacement:
     thickness: float | None = None           # counter (prism height) [mm]; None: scint_share x stack / N
     scint_share: float | None = None         # uniform stack: N t / stack thickness; None: the stock share (0.735)
     counters: int | None = None              # counters per layer; None: stock (rect) / as many prisms as fit
-    width: float | None = None               # prism base [mm] (triangle only; rectangles fill the span)
+    width: float | None = None               # prism base [mm]; rectangles: None fills the span with ``counters``
     profile: str = "rect"
     coincidence_layers: int | None = None    # k of N; None: N minus the stock spare layers of the parent sector
     pe_threshold: float | None = None        # PE per layer and end; None: the parent sector's
     fiber_diameter: float | None = None      # mm, scaled rectangular optics only; None: the parent's stock fiber
-    layer_offset: float | None = None        # mm per layer along the stock offset direction; None: scaled rule
+    layer_offset: float | None = None        # mm per layer along the stock offset direction; None: stock footprints
     flip: bool = False                       # prisms: every other layer starts apex-down
     optics: str = "scaled"                   # "scaled" or "native" (module docstring)
 
@@ -117,8 +124,6 @@ class Replacement:
             if self.fiber_diameter is not None:
                 raise ValueError("prisms read their own (or a reference prism) table: fiber_diameter is not a knob")
         else:
-            if self.width is not None:
-                raise ValueError("rectangular replacements take counters per layer, not a width")
             if self.flip:
                 raise ValueError("flip is for prisms")
         if self.optics == "native" and self.fiber_diameter is not None:
@@ -240,10 +245,16 @@ def stack(rep, env):
     return t, [(max(a, 0.0), True)] * (N - 1)
 
 
-def stock_layer_offset(c, w, n):
-    """The scaled stock layer offset of layout.py for counters of width w (prism base for triangles), n layers."""
-    off0, w0, n0 = float(c["crs.layerOffset"]), float(c["crs.scintillatorBarWidth"]), int(c["crs.nLayers"])
-    return round(min(off0 * w / w0, off0 * (n0 - 1) / max(n - 1, 1)), 3)
+def layer_shifts(rep, env):
+    """Shift of each replacement layer along the stock offset direction [mm, >= 0] (module docstring): the stock
+    footprints (split: the stock layer's; uniform: 0 .. (N0 - 1) x step in N - 1 equal steps) or j x layer_offset."""
+    n, n0, step = rep.n_layers, env.n_layers, abs(env.off_step)
+    if rep.layer_offset is not None:
+        return [j * float(rep.layer_offset) for j in range(n)]
+    if rep.stack == "split":
+        m = n // n0
+        return [(j // m) * step for j in range(n)]
+    return [j * step * (n0 - 1) / max(n - 1, 1) for j in range(n)]
 
 
 def counters_of(rep, env, c):
@@ -257,6 +268,17 @@ def counters_of(rep, env, c):
         cg, span = M.counter_offsets(n, w, gs, gl, "triangle")
         if span > env.span + 1e-6:
             raise ValueError(f"{n} prisms of base {w} mm span {span:.2f} mm, more than the module's {env.span:.2f}")
+        return n, w, cg + (env.span - span) / 2.0, span
+    if rep.width is not None:                     # counters of a given width, as many as fit (or ``counters``), centred
+        w = float(rep.width)
+        n = rep.counters or max((m for m in range(1, 1000)
+                                 if M.counter_offsets(m, w, gs, gl, "rect")[1] <= env.span + 1e-6), default=0)
+        if n < 1:
+            raise ValueError(f"counters of width {w} mm do not fit the {env.span:.2f} mm module span")
+        cg, span = M.counter_offsets(n, w, gs, gl, "rect")
+        if span > env.span + 1e-6:
+            raise ValueError(f"{n} counters of width {w} mm span {span:.2f} mm, more than the module's "
+                             f"{env.span:.2f}")
         return n, w, cg + (env.span - span) / 2.0, span
     n = rep.counters or env.counters
     gsum = M.counter_offsets(n, 1.0, gs, gl, "rect")[1] - n
@@ -297,10 +319,11 @@ def build(swaps, dg0, counters=M.RUN2_COUNTERS):
             keep_abs[ab[inside]] = False
         t, gaps = stack(rep, e)
         n, w, cg, span = counters_of(rep, e, c)
-        off = rep.layer_offset if rep.layer_offset is not None else stock_layer_offset(c, w, rep.n_layers)
+        shifts = layer_shifts(rep, e)
         sign = math.copysign(1.0, e.off_step) if e.off_step != 0 else 0.0
         if sign == 0.0:
-            off = 0.0
+            shifts = [0.0] * rep.n_layers
+        off = round(shifts[-1] / max(rep.n_layers - 1, 1), 3)
         tri = rep.profile == "triangle"
         tri_any |= tri
         si = len(names) + len(pseudo)
@@ -309,7 +332,7 @@ def build(swaps, dg0, counters=M.RUN2_COUNTERS):
         ic = np.arange(n)
         o_base = np.where(ic % 2 == 0, 1, -1) if tri else np.zeros(n, np.int64)
         for j in range(rep.n_layers):
-            g0 = e.g_low + j * sign * off
+            g0 = e.g_low + sign * shifts[j]
             loc = np.stack([np.full(n, npos + t / 2), g0 + cg + w / 2, np.full(n, e.l_center)], 1)
             new["center"].append(loc @ A)
             new["halflen"].append(np.tile([t / 2, w / 2, e.l_half], (n, 1)))
@@ -328,7 +351,7 @@ def build(swaps, dg0, counters=M.RUN2_COUNTERS):
                     anew["halflen"].append(np.array([gap / 2, span / 2, e.l_half]))
                 npos += t + gap
         pseudo[nm] = dict(parent=sec, index=si, module=mod, envelope=e, rep=rep, t=t, w=w, counters=n,
-                          gaps=gaps, layer_offset=off, span=span)
+                          gaps=gaps, layer_offset=off, layer_shifts=[round(x, 3) for x in shifts], span=span)
         axes.append(A)
         nl_out.append(rep.n_layers)
         fib0.append(float(dg0.stock_fiber[s]))
@@ -502,8 +525,32 @@ class Scored:
     names: list
 
 
-def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None):
-    """P_miss per muon of a swapped (or stock: Swapped with no pseudo-sectors) design, as fom._score computes it."""
+def slot_view(sw, base):
+    """The "slots" search of the pseudo-sectors not grouped with their parent (module docstring): (geometry with
+    their layers mapped onto the parent's layer slots and the parent's layer count, groups with them in the
+    parent's group, {pseudo index: parent index}); None when there are none."""
+    if not base:
+        return None
+    g, joined = dict(base), {n_ for n_, _ in groups(sw, base)}
+    names = list(sw.dg.sector_names)
+    todo = {p["index"]: names.index(p["parent"]) for n_, p in sw.pseudo.items()
+            if n_ not in joined and p["parent"] in g}
+    if not todo:
+        return None
+    layer, nl = sw.dg.layer.copy(), sw.dg.n_layers.copy()
+    for si, pi in todo.items():
+        b = sw.dg.sector == si
+        layer[b] = (layer[b] * int(nl[pi])) // int(nl[si])
+        nl[si] = nl[pi]
+    extra = tuple((names[si], g[names[pi]]) for si, pi in todo.items())
+    return dataclasses.replace(sw.dg, layer=layer, n_layers=nl), tuple(groups(sw, base)) + extra, todo
+
+
+def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either"):
+    """P_miss per muon of a swapped (or stock: Swapped with no pseudo-sectors) design, as fom._score computes it;
+    ``mixed``: the search of pseudo-sectors not grouped with their parent (module docstring)."""
+    if mixed not in MIXED:
+        raise ValueError(f"mixed must be one of {MIXED}")
     dg = sw.dg
     ctx = context(ctx, sw)
     grp = groups(sw, cfg.coincidence_groups)
@@ -528,6 +575,19 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None):
                      V.group_index(names, grp),
                      None if tw is None else F.timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, grp, tw,
                                                              cfg.prism_finder_positions))
+    sv = slot_view(sw, cfg.coincidence_groups) if mixed != "alone" else None
+    if sv is not None:
+        dg2, grp2, todo = sv
+        k2 = k.copy()
+        for si, pi in todo.items():          # the sector finder's rule: the parent's k of its layer slots
+            k2[si] = k[pi]
+        pm2, _ = V.p_miss(n, idx[:, 0], dg2.sector[idx[:, 1]], dg2.layer[idx[:, 1]], pe, dg2.n_layers, thr, k2,
+                          F.finder_config(dg2, ctx.cuts, idx[:, 1], cfg.prism_finder_positions)
+                          if cfg.finder_cuts else None,
+                          V.group_index(names, grp2),
+                          None if tw is None else F.timing_config(dg2, ctx.cuts, idx, pos, muons, tm, tv, grp2, tw,
+                                                                  cfg.prism_finder_positions))
+        pm = pm2 if mixed == "slots" else np.minimum(pm, pm2)
     top = np.full(n, -1)
     if len(idx):
         cy = dg.center[idx[:, 1], 1]
@@ -650,9 +710,11 @@ def cost_subset(dg, bars, absb, refl, density):
     return dict(scint_m3=vol, channels=channels, absorber_t=absmass, fiber_m_mm2=fiber)
 
 
-def evaluate(swaps, muons, ctx=None, cfg=F.FomConfig(), dtype=np.float64, nom=None, full=False, ref_prism=None):
+def evaluate(swaps, muons, ctx=None, cfg=F.FomConfig(), dtype=np.float64, nom=None, full=False, ref_prism=None,
+             mixed="either"):
     """Figures of merit of a swap (module docstring). swaps: {(sector, module): Replacement}; nom: a Nominal of the
-    same muons, ctx and cfg (made when None); full: re-score every muon instead of the affected ones only."""
+    same muons, ctx and cfg (made when None); full: re-score every muon instead of the affected ones only; mixed:
+    the search of swapped modules not grouped with their parent ("either", "alone", "slots")."""
     t0 = time.perf_counter()
     ctx = ctx or F.Context()
     if cfg.placement is not None:
@@ -673,7 +735,7 @@ def evaluate(swaps, muons, ctx=None, cfg=F.FomConfig(), dtype=np.float64, nom=No
     else:
         trk, _ = crossing_rows(dg0, *envelope_boxes(dg0, keys, env, extra=ext), muons)
         aff = np.unique(trk)
-    s1 = score(sw, _sub(muons, aff), ctx, cfg, dtype, ref_prism)
+    s1 = score(sw, _sub(muons, aff), ctx, cfg, dtype, ref_prism, mixed)
     s0 = nom.scored
     pm, stopped, top = s0.pm.copy(), s0.stopped.copy(), s0.top.copy()
     pm[aff], stopped[aff], top[aff] = s1.pm, s1.stopped, s1.top
@@ -742,6 +804,9 @@ def evaluate(swaps, muons, ctx=None, cfg=F.FomConfig(), dtype=np.float64, nom=No
         coincidence={nm: f"{int(k[p['index']])} of {int(sw.dg.n_layers[p['index']])}, {thr[p['index']]:g} PE"
                      for nm, p in sw.pseudo.items()},
         grouped_with_parent=sorted(n_ for n_, _ in groups(sw, cfg.coincidence_groups) if n_ in sw.pseudo),
+        mixed=mixed, slot_searched=sorted(sw.dg.sector_names[i] for i in
+                                          (slot_view(sw, cfg.coincidence_groups) or ((), (), {}))[2])
+        if mixed != "alone" else [],
         table_substitutions=dict(ctx.substitutions), native_table_substitutions=dict(ctx.native_substitutions),
         dtype=np.dtype(dtype).name, wall_nominal_s=t_nom, wall_s=time.perf_counter() - t0)
 
@@ -828,6 +893,8 @@ def _common(p):
     p.add_argument("--time-window", default="stock", choices=("", "stock", "offline_mc"))
     p.add_argument("--max-muons", type=int, default=0)
     p.add_argument("--nominal-cache", default="", help="directory of cached stock scores (swap.nominal)")
+    p.add_argument("--mixed", default="either", choices=MIXED,
+                   help="search of swapped modules not grouped with their parent (module docstring)")
     p.add_argument("--out", required=True)
 
 
@@ -867,7 +934,7 @@ def main(argv=None):
     ctx, cfg, muons, dtype, ref = _setup(a)
     t0 = time.perf_counter()
     nom = nominal(muons, ctx, cfg, dtype, cache_dir=a.nominal_cache or None)
-    head = dict(cmd=a.cmd, muons=a.muons, dtype=np.dtype(dtype).name, n_muons=len(muons["p"]),
+    head = dict(cmd=a.cmd, muons=a.muons, dtype=np.dtype(dtype).name, n_muons=len(muons["p"]), mixed=a.mixed,
                 fom=dataclasses.asdict(cfg), wall_nominal_s=time.perf_counter() - t0)
     if a.cmd == "rank":
         out = dict(head, **rank(muons, ctx, cfg, dtype, nom=nom, top_n=a.top))
@@ -876,14 +943,15 @@ def main(argv=None):
         rj = json.loads(a.rep)
         reps = [Replacement.from_dict(x) for x in (rj if isinstance(rj, list) else [rj] * len(mods))]
         out = dict(head, **evaluate(dict(zip(mods, reps)), muons, ctx, cfg, dtype, nom=nom, full=a.full,
-                                    ref_prism=ref))
+                                    ref_prism=ref, mixed=a.mixed))
     else:
         mods = parse_modules(a.modules)[:a.max_n]
         rows = []
         for label, d in json.loads(a.reps).items():
             rep = Replacement.from_dict(d)
             for k in range(1, len(mods) + 1):
-                r = evaluate({m: rep for m in mods[:k]}, muons, ctx, cfg, dtype, nom=nom, ref_prism=ref)
+                r = evaluate({m: rep for m in mods[:k]}, muons, ctx, cfg, dtype, nom=nom, ref_prism=ref,
+                             mixed=a.mixed)
                 rows.append(dict(label=label, n_swapped=k, **{x: r[x] for x in (
                     "inefficiency", "inefficiency_err", "delta_inefficiency", "delta_inefficiency_err", "gain",
                     "deadtime_rate_ratio", "cost", "module_cost", "channels_added", "ly_margin", "ly_ratio",

@@ -27,9 +27,10 @@ WORKFLOW = Workflow(
                               "module swap with prism optics 'scaled': a reference prism table read at the affinely "
                               "mapped point, the light carried by the true path and the perimeter ratio; optics "
                               "'native' reads the section's own table)",
-        "swap_coincidence_groups": "a coincidence finder for the swapped modules (here: a swapped module with another"
-                                   " layer count, or prisms, is searched for coincidences alone with its own k of N; "
-                                   "rectangular modules with the stock layer count join their sector type, as the "
-                                   "stock finder does)",
+        "swap_coincidence_groups": "a coincidence finder for the swapped modules (here: rectangular modules with the"
+                                   " stock layer count join their sector type, as the stock finder does; others, by "
+                                   "default, the better of a search alone with their own k of N and a search with "
+                                   "their sector type over the parent's layer slots, an upper bound on P_miss when "
+                                   "both run; swap --mixed alone or slots for either search only)",
     },
 )
