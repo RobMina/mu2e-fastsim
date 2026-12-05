@@ -189,7 +189,7 @@ def cmd_gaps(a):
     design = _design(a.design)
     ref_design = GP.reference(design)
     if a.placed:
-        cfg = P.PlacementConfig(tie_walls=a.tie_walls)
+        cfg = P.PlacementConfig(tie_walls=a.tie_walls, offset_ends=a.offset_ends)
         v = P.place(design, a.counters, cfg)[0]
         dg = L.build(design, v.text, None, v.layout)
         if ref_design == M.Design():
@@ -201,15 +201,16 @@ def cmd_gaps(a):
         place = v.summary()
     else:
         dg, ref, plans, place = M.build(design, a.counters), M.build(ref_design, a.counters), [], None
-    out = fom.gap_census(design, dg, ref, a.counters, plans)
+    out = fom.gap_census(design, dg, ref, a.counters, plans, (place or {}).get("offset_ends", {}).get("notch"))
     if place is not None:
-        out["placement"] = {k: place[k] for k in ("feasible", "offset_anchor", "shifts", "n_violations", "violations")
-                            if k in place}
+        out["placement"] = {k: place[k] for k in ("feasible", "offset_anchor", "offset_ends", "shifts", "n_violations",
+                                                  "violations") if k in place}
     text = json.dumps(out, indent=1, default=float)
     if a.out:
         with open(a.out, "w") as f:
             f.write(text + "\n")
-    print(json.dumps({k: out[k] for k in ("ok", "n_violations", "layer_offset_mm", "extension_counters")}))
+    print(json.dumps({k: out[k] for k in ("ok", "n_violations", "layer_offset_mm", "extension_counters",
+                                          "clip_max_mm", "notch_max_mm")}))
     if not out["ok"] or (place is not None and not place["feasible"]):
         raise SystemExit(1)
 
@@ -258,6 +259,8 @@ def main(argv=None):
     gp.add_argument("--counters", default=RUN2_COUNTERS)
     gp.add_argument("--placed", action="store_true", help="lay the design out and place it (re-tiles layer_offset)")
     gp.add_argument("--tie-walls", action="store_true", help="placement: the sectors of one wall move together")
+    gp.add_argument("--offset-ends", default="strict", choices=("strict", "clip", "notch"),
+                    help="placement: a chain's low end without room (PlacementConfig.offset_ends)")
     gp.add_argument("--out")
     gp.set_defaults(func=cmd_gaps)
     e = sub.add_parser("evaluate", help="figures of merit of one design point")

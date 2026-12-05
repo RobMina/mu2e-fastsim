@@ -301,15 +301,19 @@ def evaluate(design, muons, ctx=None, cfg=FomConfig(), calibration=None, dtype=n
     return r
 
 
-def gap_census(design, dg, ref, counters, plans):
+def gap_census(design, dg, ref, counters, plans, notch=None):
     """gaps.compare of a layer-offset design against its reference (the same design at the stock offset), with the
-    offset and the counters the re-tiling added (layout.offset_plan of each chain)."""
+    offset, the counters the re-tiling added and its clips (layout.offset_plan of each chain), and the shielding
+    cut back for it (placement offset_ends notch: {piece: mm})."""
     from . import gaps as GP
     from . import layout as L
     c0 = GP.stock_config(counters)
     r = GP.compare(dg, ref, c0)
+    notch = dict(notch or {})
     return dict(r, layer_offset_mm=float(L.layer_offset(c0, design)),
-                extension_counters=int(sum(p["extra_counters"] for p in plans)), offset_retile=plans)
+                extension_counters=int(sum(p["extra_counters"] for p in plans)), offset_retile=plans,
+                clip_max_mm=float(max([p.get("clip_mm", 0.0) for p in plans] + [0.0])),
+                notch_max_mm=float(max(list(notch.values()) + [0.0])), notch=notch)
 
 
 def _check_optics(design, cfg):
@@ -403,7 +407,7 @@ def _placed_census(design, v, dg0, ctx, cfg):
         rv = next((x for x in rv if x.feasible), rv[0])
         ref = L.build(ref_design, rv.text, None, rv.layout)
     plans = L.offset_plan(GP.stock_config(ctx.counters), design, v.layout)
-    return gap_census(design, dg, ref, ctx.counters, plans)
+    return gap_census(design, dg, ref, ctx.counters, plans, v.offset_ends.get("notch"))
 
 
 def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None, parent=None):

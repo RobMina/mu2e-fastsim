@@ -25,7 +25,11 @@ the rules of the G1 option-B stock references (user 2026-11-20/21), with every c
             direction and its high end module gets 2 m more counters (no new module joint), the length
             (N - 1) |offset - reference| rounded up to a counter pair; the rest of that pair (the slack) sticks out
             at the low end (fraction ``offset_anchor``) and at the high end. The layers that stick out may need the
-            facing sectors (U, D1..D4) to move: placement.py solves it, gaps.py checks the result;
+            facing sectors (U, D1..D4) to move: placement.py solves it, gaps.py checks the result. Where the low end
+            has no room (``offset_clip``, set by placement.py's offset_ends "clip" / "notch"), the chain moves that
+            many mm further toward its high end: its layers stop short of their reference low edge by up to that
+            much; it keeps the same extension (its high end follows the end wall the other chains push) and the
+            slack goes to the high end;
   segments  off by default (``split``): every sector keeps its stock counter length, as nominal Run 2, and
             Design.max_length is ignored by the layout. With split=True a sector longer than Design.max_length is
             split along its length; segments read at both ends need
@@ -81,6 +85,8 @@ class LayoutConfig:
     offset_retile: bool = True         # Design.layer_offset: keep every layer's reference extent at the chain ends
                                        # (module docstring, offset_plan); False = the sectors at their stock positions
     offset_anchor: float = 0.0         # fraction of the re-tiling slack that sticks out at the low end of a chain
+    offset_clip: tuple = ()            # ((first sector of a chain, mm), ...): the chain moves this much further
+                                       # toward its high end (its low end has no room; module docstring)
 
     def __post_init__(self):
         if self.segment_gap is not None and not self.segment_gap >= 0:
@@ -89,6 +95,8 @@ class LayoutConfig:
             raise ValueError("stagger_mm must be >= 0")
         if not 0.0 <= self.offset_anchor <= 1.0:
             raise ValueError("offset_anchor must be in [0, 1]")
+        if any(not (isinstance(k, str) and float(v) >= 0.0) for k, v in self.offset_clip):
+            raise ValueError("offset_clip: (sector, mm >= 0) pairs")
 
 
 @dataclass
@@ -273,8 +281,9 @@ def offset_chains(c, tol=1.0):
 def offset_plan(c, design, cfg=LayoutConfig()):
     """The re-tiling of every staggered chain for Design.layer_offset (module docstring), on the stock counters c:
     per chain {sectors, end (the sector whose last module grows), extra_counters, shift (mm along the gap
-    direction, every sector of the chain), slack, per-layer shift u_j, low / high protrusion}. Empty without
-    Design.layer_offset, with offset_retile off or at the reference offset."""
+    direction, every sector of the chain), slack, per-layer shift u_j, low / high protrusion, clip and the largest
+    shortfall of a layer at the low end}. Empty without Design.layer_offset, with offset_retile off or at the
+    reference offset."""
     if design.layer_offset is None or not cfg.offset_retile:
         return []
     import dataclasses as _dc
@@ -289,14 +298,17 @@ def offset_plan(c, design, cfg=LayoutConfig()):
     quantum = 2 * w0 + float(c["crs.gapLarge"]) + float(c["crs.gapSmall"])   # a counter pair in a module
     n_glob = int(c["crs.nLayers"])
     plans = []
+    clips = {k: float(v) for k, v in cfg.offset_clip}
     for secs, g, sig in offset_chains(c):
         nl = max(int(design.n_layers or c.get(f"crs.nLayers{nm}", n_glob)) for nm in secs)
         u = np.arange(nl) * d_off * sig                                  # layer j's move along g
         need = float(u.max() - u.min())                                  # (N - 1) |offset - reference|
-        extra = 2 * int(math.ceil(need / quantum - 1e-9))
+        clip = clips.get(secs[0], 0.0)
+        need_len = need                  # also when clipped: the high end tracks the other chains at the end wall
+        extra = 2 * int(math.ceil(need_len / quantum - 1e-9))
         length = extra / 2 * quantum
-        slack = length - need
-        shift = -float(u.max()) - cfg.offset_anchor * slack
+        slack = length - need_len
+        shift = -float(u.max()) + clip - (cfg.offset_anchor * slack if clip == 0.0 else 0.0)
         ends = {nm: float(np.asarray(c[f"crs.firstCounter{nm}"], float) @ g) + stock_extent(c, nm) for nm in secs}
         end = max(secs, key=lambda nm: ends[nm])
         plans.append(dict(sectors=list(secs), end=end, extra_counters=extra, extension_mm=round(length, 4),
@@ -304,6 +316,7 @@ def offset_plan(c, design, cfg=LayoutConfig()):
                                                                                                  for x in u],
                           protrude_low_mm=round(float(-(shift + u.min())), 4),
                           protrude_high_mm=round(float(shift + length + u.max()), 4), n_layers=nl,
+                          clip_mm=round(clip, 4), low_short_mm=round(max(0.0, float((u + shift).max())), 4),
                           gap_direction=[float(x) for x in g]))
     return plans
 

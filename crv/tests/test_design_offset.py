@@ -128,6 +128,31 @@ def test_offset_anchor_moves_the_slack(counters):
         L.LayoutConfig(offset_anchor=1.5)
 
 
+def test_offset_clip_moves_the_chain_toward_its_high_end(counters):
+    c0 = GP.stock_config(counters)
+    d = M.Design(layer_offset=60.0)
+    a0 = {p["sectors"][0]: p for p in L.offset_plan(c0, d)}
+    a1 = {p["sectors"][0]: p for p in L.offset_plan(c0, d, L.LayoutConfig(offset_clip=(("A", 10.0),)))}
+    assert a1["A"]["shift_mm"] == pytest.approx(a0["A"]["shift_mm"] + 10.0)
+    assert a1["A"]["extra_counters"] == a0["A"]["extra_counters"]           # the high end still follows the others
+    assert a1["A"]["clip_mm"] == 10.0 and a1["A"]["low_short_mm"] == pytest.approx(10.0)
+    assert a0["A"]["low_short_mm"] == 0.0 and a1["B"] == a0["B"]            # other chains unchanged
+    with pytest.raises(ValueError):
+        L.LayoutConfig(offset_clip=(("A", -1.0),))
+
+
+def test_cut_back_moves_one_face_of_every_piece_of_a_volume():
+    ps = E.PieceSet.boxes(["blk", "blk", "other"], [[0, 0, 0], [0, 0, 0], [0, 0, 0]],
+                          [[10, 10, 100], [10, 10, 60], [10, 10, 100]])
+    cut = E.cut_back(ps, [("blk", 20.0, 2, 1)])
+    np.testing.assert_allclose(cut.hi[:, 2], [80.0, 60.0, 100.0])                # the face of blk moves back 20 mm
+    np.testing.assert_allclose(cut.lo, ps.lo)
+    low = E.cut_back(ps, [("other", 5.0, 2, -1)])
+    assert low.lo[2, 2] == 5.0 and np.array_equal(low.hi, ps.hi)
+    with pytest.raises(ValueError):
+        E.cut_back(ps, [("blk", 200.0, 2, 1)])
+
+
 def test_offset_plan_refuses_other_counters(counters):
     with pytest.raises(NotImplementedError):
         L.offset_plan(GP.stock_config(counters), M.Design(layer_offset=30.0, width=40.0))
@@ -162,11 +187,17 @@ def test_kit_params():
     assert "layer_offset=@p_layer_offset@" in KT.BODY and "--place-tie-walls @p_place_tie_walls@" in KT.BODY
     assert KT.placement_config("first", 0, 3, 120, 500, "", 1.0).tie_walls
     assert not KT.placement_config("first", 0, 3, 120, 500, "").tie_walls
+    assert KT.OFFSET_ENDS == P.OFFSET_ENDS and "--place-offset-ends @p_place_offset_ends@" in KT.BODY
+    assert KT.placement_config("first", 0, 3, 120, 500, "", 1.0, "notch").offset_ends == "notch"
+    assert KT.placement_config("first", 0, 3, 120, 500, "").offset_ends == "strict"
     from mu2efastsim.endpoints import parameters as PR
     p = PR.validate("crv_design", {"task": "crv_design", "layer_offset": 30.0, "place_tie_walls": 1.0},
                     KT.PARAMS, KT.DEFAULTS)
     assert p["layer_offset"] == 30.0 and p["place_tie_walls"] == 1
-    for bad in ({"layer_offset": -1.0}, {"layer_offset": 501.0}, {"place_tie_walls": 2.0}):
+    assert PR.validate("crv_design", {"task": "crv_design", "place_offset_ends": "clip"}, KT.PARAMS,
+                       KT.DEFAULTS)["place_offset_ends"] == "clip"
+    for bad in ({"layer_offset": -1.0}, {"layer_offset": 501.0}, {"place_tie_walls": 2.0},
+                {"place_offset_ends": "trim"}):
         with pytest.raises(ValueError):
             PR.validate("crv_design", {"task": "crv_design", **bad}, KT.PARAMS, KT.DEFAULTS)
 
@@ -223,3 +254,48 @@ def test_run2_stock_positions_widen_the_cracks(run2):
 def test_run2_offset_above_the_room_does_not_place(run2):
     v = P.place(M.Design(layer_offset=50.0), cfg=TIED)[0]
     assert not v.feasible                                      # L1's top layer reaches the downstream shielding
+
+
+def _ends(off, mode):
+    design = M.Design(layer_offset=off)
+    v = P.place(design, cfg=dataclasses.replace(TIED, offset_ends=mode))[0]
+    return design, v
+
+
+def test_run2_clip_and_notch_agree_with_strict_below_the_stock_offset(run2):
+    s = P.place(M.Design(layer_offset=30.0), cfg=TIED)[0]
+    for mode in ("clip", "notch"):
+        _, v = _ends(30.0, mode)
+        assert v.feasible and v.offset_ends == dict(mode=mode, clip={}, notch={})
+        assert v.placement.shifts == s.placement.shifts and v.text == s.text
+
+
+@pytest.mark.parametrize("off", [45.0, 50.0])
+def test_run2_clip_and_notch_place_above_the_stock_offset(run2, off):
+    dg0, c0 = run2
+    deep = 3 * (off - 42.0)                                    # how far L1's top layer reaches into the shielding
+    for mode in ("clip", "notch"):
+        design, v = _ends(off, mode)
+        assert v.feasible, v.violations[:3]
+        r = GP.compare(L.build(design, v.text, None, v.layout), dg0, c0)
+        assert r["ok"], r["violations"][:5]
+        if mode == "clip":                                     # the L chain stops short at the shielding
+            assert set(v.offset_ends["clip"]) == {"L1"} and v.offset_ends["clip"]["L1"] == pytest.approx(deep, abs=0.2)
+            assert not v.offset_ends["notch"] and not v.shield_modified
+        else:                                                  # the shielding is cut back instead
+            assert not v.offset_ends["clip"] and v.shield_modified
+            n = v.offset_ends["notch"]
+            assert max(n.values()) == pytest.approx(deep, abs=0.2) and "ExtShieldDownstreamBox_45" in n
+        census = F._placed_census(design, v, dg0, types.SimpleNamespace(counters=M.RUN2_COUNTERS),
+                                  F.FomConfig(placement=dataclasses.replace(TIED, offset_ends=mode)))
+        assert census["clip_max_mm"] == pytest.approx(max(v.offset_ends["clip"].values(), default=0.0), abs=1e-3)
+        assert census["notch_max_mm"] == pytest.approx(max(v.offset_ends["notch"].values(), default=0.0), abs=1e-3)
+
+
+def test_run2_sixty_mm_places_with_wider_corner_cracks_only(run2):
+    dg0, c0 = run2
+    design, v = _ends(60.0, "clip")
+    assert v.feasible and v.offset_ends["clip"]["T1"] > 0 and v.offset_ends["clip"]["R1"] > 0
+    assert v.placement.shifts.get("U", 0.0) == 0.0             # U holds; the T and R chains stop short at it
+    r = GP.compare(L.build(design, v.text, None, v.layout), dg0, c0)
+    assert not r["ok"] and {x["kind"] for x in r["violations"]} == {"wider crack"}

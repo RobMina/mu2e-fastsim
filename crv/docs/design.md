@@ -230,10 +230,22 @@ shielding) are reported (`free_ends`, out and back per end) but not checked. `fo
 result whenever `layer_offset` is set (kit metrics `gap_census_ok`, `gap_census_n_violations`,
 `offset_extension_counters`, `layer_offset_mm`).
 
-**Run 2 room.** With `tie_walls` the placement re-tiles offsets from 0 to 42 mm with a clean census. Above the stock
-offset the chain ends grow towards their end caps: the top layer of L1 sits 2.9 mm from the downstream external
-shielding, so L1 no longer fits from about 45 mm, and from about 55 mm U has to move and the E-U and T/R-U cracks
-widen. Scores above 42 mm are therefore off the strict rule: report them flagged, with their census.
+**Chain ends without room** (`PlacementConfig.offset_ends`, kit `place_offset_ends`). Above the stock offset the
+chains grow toward their low-end caps. On Run 2 the top layer of L1 sits 2.9 mm from the downstream external
+shielding, and T1 / R1 reach U from about 53 mm. Three modes:
+- `strict` (default): every layer keeps at least its reference extent; the facing sectors move, or nothing places.
+  On Run 2 this re-tiles 0 to 42 mm with a clean census.
+- `clip`: the sectors a chain's low end faces (U) stay in place; a chain whose low end overlaps anything moves toward
+  its high end by the overlap (`LayoutConfig.offset_clip`): its layers stop short of their reference low edge there,
+  it keeps the same extension, and the end wall at its high end (D) moves for it. Repeated until nothing overlaps.
+- `notch`: as `clip` for overlaps with sectors, but an overlap with the fixed shielding cuts that shielding volume back
+  by the overlap instead (`envelope.cut_back` on its face toward the chain). The pieces and depths are in
+  `placement.offset_ends`, and `shield_modified` flags the deadtime as uncalibrated (no shielding term).
+
+Below the stock offset the three modes give the same placement. On Run 2, `clip` and `notch` place every offset to
+60 mm: at 45 and 50 mm the census stays clean (L1 clipped, or the shielding cut back, by 3 x (offset - 42) mm); above
+about 53 mm the stack end, slanted by 3 x offset across its four layers, no longer fits against the flat U with every
+per-layer crack at its stock width, so T1 / R1 are clipped at U and the census reports the wider cracks at U and D.
 
 ## Comparison with stock (`stockcmp.py`)
 
