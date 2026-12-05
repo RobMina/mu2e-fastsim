@@ -426,7 +426,11 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     if parent is not None:                             # placed layouts: fillers belong to their parent sector
         ly0 = ly0[[list(dg0.sector_names).index(parent[n]) for n in names]]
         terms = _merge_fillers(terms, parent)
-    dt = DT.evaluate(terms, terms0, cfg.deadtime, calibration)
+    try:                                               # deadtime groups by crs.sectorType of the stock counters
+        tgroups = DT.type_groups(ctx.counters) if calibration is not None and ctx.counters else None
+    except (KeyError, OSError, FileNotFoundError):
+        tgroups = None
+    dt = DT.evaluate(terms, terms0, cfg.deadtime, calibration, groups=tgroups)
     # cost
     refl = {nm: ctx.sectors[nm].reflector for nm in names}
     dens = materials.get(dg.absorber_material).rho

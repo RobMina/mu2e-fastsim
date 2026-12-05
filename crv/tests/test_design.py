@@ -412,6 +412,20 @@ double crs.sectorTypeR2F = 1;
     assert V.group_index(["R1", "R2", "T1", "R2F"], g).tolist() == [0, 0, 2, 0]
 
 
+def test_deadtime_groups_from_sector_type():
+    """Deadtime groups follow crs.sectorType, not the name: a placed segment or filler joins its parent's type."""
+    text = """vector<string> crs.sectorNames = {"R1", "R1s90", "T4F", "X1", "Z1"};
+int crs.sectorTypeR1 = 1;
+int crs.sectorTypeR1s90 = 1;
+int crs.sectorTypeT4F = 3;
+int crs.sectorTypeX1 = 5;
+int crs.sectorTypeZ1 = 9;
+"""
+    g = DT.type_groups(text)
+    assert g == {"R1": "R", "R1s90": "R", "T4F": "T", "X1": "U", "Z1": "type9"}
+    assert DT.group_of("X1", g) == "U" and DT.group_of("E2") == "E"
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_evaluate_coincidence_groups(counters, dtype):
     mu = _muons(3000, seed=12)

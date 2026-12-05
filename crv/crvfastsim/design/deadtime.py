@@ -66,11 +66,24 @@ def _acc(t, lam, roads):
 
 
 GROUPS = ("R", "L", "T", "E", "U", "D", "C")
+TYPE_GROUP = {1: "R", 2: "L", 3: "T", 4: "E", 5: "U", 6: "D", 7: "C"}   # crs.sectorType -> group
 
 
-def group_of(name):
-    """Sector-type group of a sector (or filler) name: its leading letter (R, L, T, E, U, D, C)."""
-    return name[0]
+def type_groups(counters):
+    """{sector: group} from a counters file or text: crs.sectorType 1-7 = R, L, T, E, U, D, C (other types:
+    "type<t>"). Placed filler and segment sectors carry their parent's crs.sectorType, so they land in its group."""
+    from .fom import sector_type_groups
+    out = {}
+    for n, t in sector_type_groups(counters):
+        k = int(t[len("type"):])
+        out[n] = TYPE_GROUP.get(k, t)
+    return out
+
+
+def group_of(name, groups=None):
+    """Sector-type group of a sector: from ``groups`` ({sector: group}, type_groups) when it holds the sector, else
+    the name's leading letter (a fallback for synthetic layouts without crs.sectorType)."""
+    return groups[name] if groups and name in groups else name[0]
 
 
 def _calibrated_rates(calibration, names, k0, k, n0, n, dt_veto):
@@ -99,7 +112,7 @@ def _calibrated_rates(calibration, names, k0, k, n0, n, dt_veto):
     return R, Rn, base, src
 
 
-def evaluate(terms, terms0, cfg=DeadtimeConfig(), calibration=None):
+def evaluate(terms, terms0, cfg=DeadtimeConfig(), calibration=None, groups=None):
     """dict: rate_ratio (always), and with a calibration deadtime, its per-sector rates and calibration source.
     terms / terms0: sector_terms of the design and of the nominal design. calibration: {"source": str,
     "deadtime": {sector: fraction} or "total": fraction (spread over sectors by area)}, or schema 2
@@ -107,7 +120,7 @@ def evaluate(terms, terms0, cfg=DeadtimeConfig(), calibration=None):
     used directly at the design's k when its layer count is the stock one (then only volume, light-yield, area and
     absorber terms scale), else carried from the stock k by the accidental combinatorics (k_source
     "extrapolated"). With a calibration the result also has deadtime_group (sector-type groups, Poisson union of
-    their sectors) and k_source."""
+    their sectors; ``groups`` {sector: group} from type_groups, else leading letters) and k_source."""
     names = [t["name"] for t in terms0]
     a0 = np.array([t["area"] for t in terms0])
     src = None if calibration is None else calibration.get("source", "")
@@ -142,7 +155,8 @@ def evaluate(terms, terms0, cfg=DeadtimeConfig(), calibration=None):
     if calibration is not None:
         grp = {}
         for n, r in per.items():
-            grp[group_of(n)] = grp.get(group_of(n), 0.0) + r
+            g = group_of(n, groups)
+            grp[g] = grp.get(g, 0.0) + r
         out.update(deadtime=1.0 - math.exp(-cfg.dt_veto * r_new), calibration_source=src,
                    deadtime_sector={n: 1.0 - math.exp(-cfg.dt_veto * r) for n, r in per.items()},
                    deadtime_group={g: 1.0 - math.exp(-cfg.dt_veto * r) for g, r in grp.items()},
