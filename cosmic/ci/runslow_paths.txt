@@ -4,3 +4,5 @@
 # weighting schemes (NumPy reference) and the upstream split constants
 ^cosmicfastsim/(weights|split)\.py$
 ^ci/runslow
+# stage-C transport against the reference on the slab
+^cosmicfastsim/stagec_jax\.py$
