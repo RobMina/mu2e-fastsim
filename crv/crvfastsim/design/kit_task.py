@@ -111,6 +111,9 @@ TABLES = tuple(f"LookupTable_{t}" for t in ("1045_1", "1550_1", "2100_1", "2370_
 RESOURCES = dict(cores=2, mem_gb=8, gpus=0, gpu_type="", minutes=30)
 # prisms carry twice the counters: float64 scoring of the 885k-muon sample peaked at 13.5 GB (G1, 2026-12-01)
 RESOURCES_TRIANGLE = dict(RESOURCES, mem_gb=18)
+# placed or time-windowed rectangles on the 885k-muon sample: R3 placed scoring (no window) peaked at 10.5 GB and the
+# kit's 8 GB ran out of memory with the time window (G1, 2026-12-05)
+RESOURCES_PLACED = dict(RESOURCES, mem_gb=16)
 
 BODY = ('MU=@sample_path@\n'
         'echo "@sample_sha256@  $MU" | sha256sum -c - > /dev/null || { echo "sample $MU does not match its pin"; exit 3; }\n'

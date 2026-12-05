@@ -307,3 +307,11 @@ def test_eaf_refuses_what_the_slurm_route_refuses(tmp_path):
         with pytest.raises(ValueError):
             kit.render(bad)
         assert not kit.check("c2", bad, [], [])["ok"]
+
+
+def test_uva_resources_by_profile_placement_and_window():
+    base = dict(KT.DEFAULTS)
+    assert KU.CrvDesignJob.resources(base).mem_gb == KT.RESOURCES["mem_gb"] == 8
+    assert KU.CrvDesignJob.resources({**base, "place_policy": "first"}).mem_gb == KT.RESOURCES_PLACED["mem_gb"] == 16
+    assert KU.CrvDesignJob.resources({**base, "time_window": "stock"}).mem_gb == 16
+    assert KU.CrvDesignJob.resources({**base, "profile": "triangle", "place_policy": "first"}).mem_gb == 18
