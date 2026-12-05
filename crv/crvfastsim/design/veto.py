@@ -429,13 +429,22 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
                 mpos = np.searchsorted(todo, gi[mx]) - a
                 ok_ = (mpos >= 0) & (mpos < nc)
                 np.add.at(A, (mpos[ok_], inv_slot[mc[ok_]], fslot_of_x[mx[ok_]]), mw[ok_])
-            ts = T[:, None, :] + S[:, None, :] * zall[:, :, side, :K] + np.einsum("csf,ckf->csk", U, A)   # [c, S, K]
+            ts = T[:, None, :] + S[:, None, :] * zall[:, :, side, :K]                               # [c, S, K]
+            if phase > 0:
+                ts = ts + np.einsum("csf,ckf->csk", U, A)
             # a sample whose candidates all lie within the window passes as without it (qs = p_now): the earliest
             # candidate of a pattern's layers anchors a combination that holds a candidate of every one of them (a
             # layer with p > 0 always has one). Only the other samples need the combination search.
+            # the same holds when the earliest candidate of every layer lies within the window (a window starting
+            # at the earliest of them then holds a candidate of every layer), which ignores later duplicates
             Wc = W[g]
-            spread = (np.where(valid[:, None, :], ts, -np.inf).max(2)
-                      - np.where(valid[:, None, :], ts, np.inf).min(2))              # [c, S]; -inf: no candidate
+            first = np.full((nc, S_, nmax), np.inf)
+            for l_ in range(nmax):
+                sel_l = valid & (lay == l_)
+                if sel_l.any():
+                    first[:, :, l_] = np.where(sel_l[:, None, :], ts, np.inf).min(2)
+            has = np.isfinite(first)
+            spread = (np.where(has, first, -np.inf).max(2) - first.min(2))           # [c, S]; -inf: no candidate
             qs = np.repeat(p_now[:, side, None], S_, axis=1)
             bc, bs = np.nonzero((spread > Wc[:, None]) | (k[g] < 1)[:, None])
             if len(bc):
