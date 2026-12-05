@@ -18,10 +18,20 @@ WORKFLOW = Workflow(
                                "counter end, Poisson, no visible-energy fluctuations, calibrated at nominal)",
         "coincidence_rule": "stock CrvCoincidenceFinder with time, slope and distance cuts (here: k-of-N layers, "
                             "same-plus-adjacent PE threshold, the slope window and minimum cluster PE on the "
-                            "most-lit counter per layer; no time or distance cuts)",
+                            "most-lit counter per layer, or with FomConfig.rect_finder 'any' on every combination "
+                            "of the crossed counters as the stock finder searches them; no time or distance cuts)",
         "ce_like_proxy": "CE-like track selection on full Geant4 + reco cosmics (here: lines through a cylinder "
                          "about the DS axis)",
         "deadtime_rate_model": "stock CRV response and reco on beam-background frames in the design geometry "
                                "(here: accidental and correlated rates calibrated at the nominal design)",
+        "swap_scaled_prisms": "the lookup table of each prism section from the stock optical simulation (here, in a "
+                              "module swap with prism optics 'scaled': a reference prism table read at the affinely "
+                              "mapped point, the light carried by the true path and the perimeter ratio; optics "
+                              "'native' reads the section's own table)",
+        "swap_coincidence_groups": "a coincidence finder for the swapped modules (here: rectangular modules with the"
+                                   " stock layer count join their sector type, as the stock finder does; others, by "
+                                   "default, the better of a search alone with their own k of N and a search with "
+                                   "their sector type over the parent's layer slots, an upper bound on P_miss when "
+                                   "both run; swap --mixed alone or slots for either search only)",
     },
 )

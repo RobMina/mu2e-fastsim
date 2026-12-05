@@ -65,6 +65,7 @@ def validate(params: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(f"crv_design: time_window must be one of {kit_task.TIME_WINDOWS} or empty")
     if not p["time_window"] and any(p[k] != "" for k in kit_task.WINDOW_SECTORS):
         raise ValueError(f"crv_design: {tuple(kit_task.WINDOW_SECTORS)} need a time_window")
+    kit_task.check_swap(p)
     kit_task.remedy_words(p["place_remedies"])
     if p["place_remedies"] and not p["place_policy"]:
         raise ValueError("crv_design: place_remedies need a place_policy")
@@ -101,6 +102,8 @@ class CrvDesignJob:
 
     def native_dir(self, p):
         """The point's endpoint-resident native table set directory ("" in table mode scaled)."""
+        if p.get("swap_modules") and p.get("rep_table_set"):       # a module swap's prism tables
+            return f"{self.data.rstrip('/')}/tables/{p['rep_table_set']}"
         if p["table_mode"] != "native":
             return ""
         return f"{self.data.rstrip('/')}/tables/{kit_task.native_set(p)}"
@@ -123,6 +126,9 @@ class CrvDesignJob:
 
     @staticmethod
     def resources(p):
+        if p.get("swap_modules"):
+            return Resources(**(kit_task.RESOURCES_TRIANGLE if p.get("rep_profile") == "triangle"
+                                else kit_task.RESOURCES_SWAP))
         return Resources(**(kit_task.RESOURCES_TRIANGLE if p["profile"] == "triangle" else kit_task.RESOURCES))
 
     def render(self, p, manifest=None):
@@ -138,8 +144,16 @@ class CrvDesignJob:
                 f'CODE={code}; MUD=$(dirname "$(readlink -f @sample_path@)")\n'
                 f'A() {{ apptainer exec --cleanenv --env "{env}" -B "$M2FS_OUT" -B "$CODE" --pwd "$CODE" @sif@ "$@"; }}\n'
                 'echo "host $(hostname) job ${SLURM_JOB_ID:-none} cpus ${SLURM_CPUS_PER_TASK:-?} out $M2FS_OUT"\n')
-        rt_t = (f'T() {{ apptainer exec --cleanenv --env "{env},CRVFS_LOOKUP_DIR=$L" -B "$L" -B "$M2FS_OUT" '
-                '-B "$CODE" -B "$MUD"' + (' -B "$NAT"' if nat else '') + ' --pwd "$CODE" @sif@ "$@"; }')
+        # module swaps: the stock scores (swap.nominal), shared by every job of the kit's work dir (the parent of the
+        # job dir), so only the first job of a configuration computes them
+        nc = bool(p.get("swap_modules"))
+        if nc:
+            head += ('NC="$(dirname "$(readlink -f "${M2FS_JOB_DIR:-$(dirname "$M2FS_OUT")}")")/crv_nominal_cache"; '
+                     'mkdir -p "$NC" || exit 3\n')
+        rt_t = (f'T() {{ apptainer exec --cleanenv --env "{env},CRVFS_LOOKUP_DIR=$L'
+                + (',CRVFS_NOMINAL_CACHE=$NC' if nc else '') + '" -B "$L" -B "$M2FS_OUT" '
+                '-B "$CODE" -B "$MUD"' + (' -B "$NAT"' if nat else '') + (' -B "$NC"' if nc else '')
+                + ' --pwd "$CODE" @sif@ "$@"; }')
         check = ""
         if nat:
             shas = ([f["sha256"] for f in manifest["inputs"]["files"][1:]] if manifest

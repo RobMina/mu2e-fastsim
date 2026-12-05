@@ -63,6 +63,8 @@ class FomConfig:
                                      # Offline's finder searches one sector type (sector_type_groups), each hit with
                                      # its own sector's cuts; () = every sector alone (veto.p_miss)
     prism_finder_positions: str = "weighted"   # triangular prisms: the finder's layer position (veto.finder_factor)
+    rect_finder: str = "most_lit"   # rectangles: the most-lit counter per layer, or "any" combination of the crossed
+                                    # counters as Offline's finder searches them (veto.finder_factor)
     time_window: object = None   # veto.TimeWindowConfig: the finder's coincidence time window (veto.p_miss timing);
                                  # None = no time window (the k-of-N, threshold and finder cuts only)
     placement: object = None   # placement.PlacementConfig: lay the design out (layout.py) and place it in the
@@ -166,10 +168,10 @@ def _stock_required(cuts):
     return {n: int(c.coincidence_layers) for n, c in cuts.items()}
 
 
-def finder_config(dg, cuts, bars, prism_positions="weighted"):
+def finder_config(dg, cuts, bars, prism_positions="weighted", rect_finder="most_lit"):
     """veto.p_miss `finder` argument: the sector cuts' slope window, slope difference and minimum cluster PE."""
     names = dg.sector_names
-    return dict(dg=dg, bar=bars, prism_positions=prism_positions,
+    return dict(dg=dg, bar=bars, prism_positions=prism_positions, rect_finder=rect_finder,
                 min_slope=np.array([cuts[n].min_slope for n in names], float),
                 max_slope=np.array([cuts[n].max_slope for n in names], float),
                 max_slope_diff=np.array([cuts[n].max_slope_diff for n in names], float),
@@ -393,7 +395,7 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     k = np.array([V.required_layers(int(dg.n_layers[s]), req[nm], design.coincidence_layers, design.spare_layers)
                   for s, nm in enumerate(names)])
     pm, (gt, gs, pc) = V.p_miss(n, idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
-                                finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions)
+                                finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.rect_finder)
                                 if cfg.finder_cuts else None,
                                 V.group_index(names, groups),
                                 None if tw is None else timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, groups, tw,
