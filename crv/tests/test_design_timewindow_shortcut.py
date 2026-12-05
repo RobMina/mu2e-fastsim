@@ -1,5 +1,5 @@
 """veto.time_window_factor: the per-sample shortcut (a sample whose candidates all lie within the window passes as
-without it) gives the same factors as the full combination search it replaces (frozen below), on random groups of
+without it) and the pattern table for up to 6 layers give the same factors as the full combination search it replaces (frozen below), on random groups of
 single counters and prism chains, with and without Offline MC's FEB phase, narrow and wide windows."""
 import numpy as np
 import pytest
@@ -179,13 +179,14 @@ def _groups(rng, ng, nmax, chain_frac, spread_ns):
 @pytest.mark.parametrize("chain_frac", [0.0, 1.0, 0.5])
 @pytest.mark.parametrize("window", [4.0, 10.0, 25.0])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_shortcut_matches_full_search(phase, chain_frac, window, dtype):
-    rng = np.random.default_rng(int(window * 10 + 100 * chain_frac + phase))
-    ng, nmax = 60, 6
+@pytest.mark.parametrize("nmax", [4, 6, 7])          # 7 layers: the general combination search
+def test_shortcut_matches_full_search(phase, chain_frac, window, dtype, nmax):
+    rng = np.random.default_rng(int(window * 10 + 100 * chain_frac + phase + 1000 * nmax))
+    ng = 60
     gi, layer, pe, t, var, chain, feb = _groups(rng, ng, nmax, chain_frac, spread_ns=2.5)
     pe, t, var = pe.astype(dtype), t.astype(dtype), var.astype(dtype)
     thr = np.full(ng, 8.0)
-    k = rng.integers(3, nmax + 1, ng)
+    k = rng.integers(min(3, nmax), nmax + 1, ng)
     win = np.full(ng, window)
     cfg = V.TimeWindowConfig(feb_phase_ns=phase, n_samples=32, screen_sigma=1.0)
     fb = feb if phase > 0 else None

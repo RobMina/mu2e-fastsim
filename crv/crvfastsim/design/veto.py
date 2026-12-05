@@ -360,6 +360,13 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     bits = ((B[:, None] >> np.arange(nmax)) & 1).astype(bool)                # [P, N]
     pop = bits.sum(1)
     k = np.asarray(k_g, np.int64)
+    # up to 6 layers: the patterns that pass for a window holding layer set M, as a 64-bit set, TB[k, M]
+    TB = PB = None
+    if P <= 64 and len(k) and k.min() >= 1:
+        PB = np.arange(P, dtype=np.uint64)
+        n_in = pop[B[:, None] & B[None, :]]                                    # [M, pattern]
+        TB = np.stack([np.bitwise_or.reduce(np.where(n_in >= kk, np.uint64(1) << PB[None, :], np.uint64(0)), axis=1)
+                       for kk in range(int(k.max()) + 1)])                     # [k, M]
     rng = np.random.default_rng(cfg.seed)
     S_ = int(cfg.n_samples)
     # per side: candidate slots per group in todo
@@ -436,11 +443,17 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
                 inw = (tb[:, None, :] >= tb[:, :, None]) & (tb[:, None, :] <= tb[:, :, None] + Wc[bc][:, None, None])
                 lbit = (np.int64(1) << lay)[bc]                                      # [b, K]
                 mem = np.bitwise_or.reduce(np.where(inw, lbit[:, None, :], 0), axis=2)   # [b, a] layers in window
-                ok = np.zeros((len(bc), P), bool)
-                kb = k[g][bc][:, None]
-                for w in range(K):
-                    cnt = pop[B[None, :] & mem[:, w, None]]
-                    ok |= valid[bc, w, None] & bits.T[lay[bc, w]] & (cnt >= kb)  # pattern holds the anchor
+                if TB is not None:
+                    # a pattern passes iff some window holds candidates of >= k of its layers (the earliest such
+                    # candidate of a pattern layer then anchors one): OR of the passing-pattern sets of the windows
+                    okb = np.bitwise_or.reduce(TB[k[g][bc][:, None], mem], axis=1)            # [b] uint64
+                    ok = ((okb[:, None] >> PB[None, :]) & np.uint64(1)).astype(np.float64)  # [b, P]
+                else:
+                    ok = np.zeros((len(bc), P), bool)
+                    kb = k[g][bc][:, None]
+                    for w in range(K):
+                        cnt = pop[B[None, :] & mem[:, w, None]]
+                        ok |= valid[bc, w, None] & bits.T[lay[bc, w]] & (cnt >= kb)  # pattern holds the anchor
                 qs[bc, bs] = np.einsum("bp,bp->b", pb[bc], ok.astype(np.float64))
             q_win[:, :, side] = np.where(safe[g, side, None], p_now[:, side, None], qs)
         num = (1.0 - (1.0 - q_win[..., 0]) * (1.0 - q_win[..., 1])).mean(1)
