@@ -22,6 +22,10 @@ inside booleans (`signed_local` here). The approximation is the n-gon of round s
 `chord_tol`; equal-area polygons), polycone sections as tubes (hepsimkernels.world), and the solids still not
 supported (skipped, listed in `skipped`); cut planes of cutTubes are ignored.
 
+Tracker straws: `from_gdml(straws=STAGE_C_STRAWS)` leaves the straw volumes out of the pieces and models them as exact
+coaxial cylinders (cosmicfastsim.straws), one label per layer (gas, wall, metal coats, wire, plating); both twins add
+their paths and labels.
+
 Materials: `gdml_materials` reads the GDML's material table (density, MEE, element fractions); `materials_lookup`
 takes the registry's material when it has the name, else the GDML's.
 
@@ -476,34 +480,55 @@ class DSGeometry:
     lo: np.ndarray
     hi: np.ndarray
     skipped: dict = field(default_factory=dict)
+    straws: object = None          # cosmicfastsim.straws.Straws, or None
+    straw_label: np.ndarray = None  # [layers] label of each straw layer
 
     @classmethod
     def from_gdml(cls, gdml_path, mothers=None, bbox=None, roots=REGION_ROOTS, ngon=WD.NGON, exclude=None,
-                  chord_tol=None):
+                  chord_tol=None, straws=None):
         """The pieces of the placed volumes `mothers` (logical volume names, or one name; each with everything below
         it), overlapping bbox ((lo, hi) global corners, mm); default: every volume of the world. exclude, chord_tol:
-        as subtree_pieces."""
+        as subtree_pieces. straws: the straw volume name (cosmicfastsim.straws), modelled as exact cylinders and
+        left out of the pieces."""
+        if straws:
+            exclude = re.escape(straws) if not exclude else f"(?:{exclude})|{re.escape(straws)}"
         pieces, skipped = subtree_pieces(gdml_path, mothers, bbox, ngon, exclude, chord_tol)
-        if not pieces:
+        st = None
+        if straws:
+            from . import straws as ST
+            st = ST.Straws.from_gdml(gdml_path, straws, mothers, bbox)
+            skipped = {k: v for k, v in skipped.items() if k[0] != straws}
+        if not pieces and st is None:
             raise ValueError(f"no material volumes for {mothers} in {gdml_path}")
-        return cls.from_pieces(pieces, region_of_volumes(gdml_path, roots), skipped)
+        return cls.from_pieces(pieces, region_of_volumes(gdml_path, roots), skipped, st)
 
     @classmethod
-    def from_pieces(cls, pieces, regions, skipped=None):
-        keys = sorted({p[1] for p in pieces})
+    def from_pieces(cls, pieces, regions, skipped=None, straws=None):
+        keys = sorted({p[1] for p in pieces} | set(straws.keys if straws is not None else ()))
         labels = [VACUUM] + keys
         idx = {k: i for i, k in enumerate(labels)}
         vol = [VACUUM] + [k.split("|")[0] for k in keys]
         mat = [VACUUM] + [k.split("|")[1] for k in keys]
         reg = [DEFAULT_REGION] + [regions.get(v, DEFAULT_REGION) for v in vol[1:]]
-        kmax = max(len(p[2]) for p in pieces)
+        kmax = max([len(p[2]) for p in pieces] + [1])
         planes = np.zeros((len(pieces), kmax, 4))
         planes[:, :, 3] = 1.0                                         # 0 . x <= 1: always true
         for i, p in enumerate(pieces):
             planes[i, :len(p[2])] = p[2]
+        lo = np.array([p[3] for p in pieces], float).reshape(-1, 3)
+        hi = np.array([p[4] for p in pieces], float).reshape(-1, 3)
         return cls(labels, vol, mat, reg, np.array([p[0] for p in pieces], np.int64),
-                   np.array([idx[p[1]] for p in pieces], np.int64), planes,
-                   np.array([p[3] for p in pieces], float), np.array([p[4] for p in pieces], float), skipped or {})
+                   np.array([idx[p[1]] for p in pieces], np.int64), planes, lo, hi, skipped or {}, straws,
+                   None if straws is None else np.array([idx[k] for k in straws.keys], np.int64))
+
+    def extent(self):
+        """(lo, hi) [3] of the pieces and straws."""
+        lo, hi = [self.lo], [self.hi]
+        if self.straws is not None:
+            slo, shi = self.straws.box()
+            lo.append(slo)
+            hi.append(shi)
+        return np.concatenate(lo).min(0), np.concatenate(hi).max(0)
 
     def __len__(self):
         return len(self.sign)
@@ -533,7 +558,11 @@ class DSGeometry:
         """[n] label of each point (0: vacuum)."""
         c = self._counts(x)
         best = np.argmax(c, axis=1)
-        return np.where(c[np.arange(len(c)), best] > 0, best, 0)
+        out = np.where(c[np.arange(len(c)), best] > 0, best, 0)
+        if self.straws is not None:
+            lay = self.straws.locate_layer(x)
+            out = np.where(lay > 0, self.straw_label[np.maximum(lay - 1, 0)], out)
+        return out
 
     def columns(self, x0, x1):
         """[n, L] path length per label along the chords x0 -> x1 (label 0: the rest of the chord)."""
@@ -547,6 +576,10 @@ class DSGeometry:
             t = clip(self.planes[q][None], x0[rows], x1[rows])
             out[rows, self.label[q]] += self.sign[q] * t
         out = np.clip(out, 0.0, None) * L[:, None]
+        if self.straws is not None:
+            sl = self.straws.layer_columns(x0, x1)
+            for j, lab in enumerate(self.straw_label):
+                out[:, lab] += sl[:, j]
         out[:, 0] = np.clip(L - out[:, 1:].sum(1), 0.0, None)
         return out
 
@@ -604,8 +637,8 @@ def build_grid(geom, cell=100.0, reach=100.0, cap=128, depth=4, gain=0.6):
     """Grid of the geometry's pieces (see Grid). A piece is listed in a node when its box overlaps the node grown by
     the node's reach and no face plane of the piece separates it from that cube. A node splits only when the mean
     of its octants' lists is at most `gain` of its own (else large pieces cover the octants too)."""
-    lo = geom.lo.min(0) - reach
-    hi = geom.hi.max(0) + reach
+    lo, hi = geom.extent()
+    lo, hi = lo - reach, hi + reach
     shape = np.maximum(np.ceil((hi - lo) / cell).astype(int), 1)
     a = np.floor((geom.lo - reach - lo) / cell).astype(int).clip(0, shape - 1)
     b = np.floor((geom.hi + reach - lo) / cell).astype(int).clip(0, shape - 1)
@@ -713,6 +746,11 @@ class DeviceDSGeometry:
                 np.r_[items, mine.size]), C=C, empty=mine.size, planes=jnp.asarray(P, dt),
                 sign=jnp.asarray(np.r_[geom.sign[mine], 0]), label=jnp.asarray(np.r_[geom.label[mine], 0])))
         self.max_candidates = sum(b["C"] for b in self.buckets)
+        self.straws = None
+        if geom.straws is not None:                              # exact straws on the level-0 cells (reach: reach)
+            from .straws import DeviceStraws
+            self.straws = DeviceStraws(geom.straws, g.origin, g.cell, g.shape, reach, dt)
+            self.straw_label = jnp.asarray(geom.straw_label)
 
     def _node(self, x):
         import jax.numpy as jnp
@@ -762,29 +800,36 @@ class DeviceDSGeometry:
         """[n] label of each point x [n, 3] (0: vacuum)."""
         import jax.numpy as jnp
         eps = 1e-9 if x.dtype == jnp.float64 else 1e-4
-        cnt = 0
+        cnt = jnp.zeros((x.shape[0], self.n_labels), jnp.int32)
         for b, c in self._cands(x):
             P = b["planes"].astype(x.dtype)[c]                         # [n, C, K, 4]
             inside = jnp.all(jnp.einsum("nckj,nj->nck", P[..., :3], x) <= P[..., 3] + eps, axis=-1)
             cnt = cnt + self._labels(b, c, jnp.where(inside, b["sign"][c], 0))
         best = jnp.argmax(cnt, axis=-1)
-        return jnp.where(jnp.take_along_axis(cnt, best[:, None], 1)[:, 0] > 0, best, 0)
+        out = jnp.where(jnp.take_along_axis(cnt, best[:, None], 1)[:, 0] > 0, best, 0)
+        if self.straws is not None:
+            lay = self.straws.locate_layer(x)
+            out = jnp.where(lay > 0, self.straw_label[jnp.maximum(lay - 1, 0)], out)
+        return out
 
     def columns(self, x0, x1):
         """[n, L] path length per label along the chords x0 -> x1 [n, 3] (label 0: the rest), candidates of x0's
         leaf."""
         import jax.numpy as jnp
         L = jnp.linalg.norm(x1 - x0, axis=-1)
-        out = 0
+        out = jnp.zeros((x0.shape[0], self.n_labels), x0.dtype)
         for b, c in self._cands(x0):
             t = clip(b["planes"].astype(x0.dtype)[c], x0[:, None], x1[:, None], jnp)
             out = out + self._labels(b, c, b["sign"][c].astype(x0.dtype) * t)
         out = jnp.clip(out, 0.0, None) * L[:, None]
+        if self.straws is not None:
+            out = out.at[:, self.straw_label].add(self.straws.layer_columns(x0, x1))
         rest = jnp.clip(L - out[:, 1:].sum(1), 0.0, None)
         return out.at[:, 0].set(rest)
 
 
-STAGE_C_EXCLUDE = r"TrackerStraw.*|TrackerWire.*"    # the straws: 20,736 x 7 nested tubes (a model of their own)
+STAGE_C_EXCLUDE = r"TrackerStraw.*|TrackerWire.*"    # the straws' volumes: left out of the pieces
+STAGE_C_STRAWS = "TrackerStrawGas"                   # the straws (20,736 x 7 nested tubes): cosmicfastsim.straws
 STAGE_C_MOTHERS = ("DSUpEndWallShell", "DSOuterCryoShell", "DSInnerCryoShell", "DSDownEndWallShell",
                    "DSCryoVacuumRegion", "DS1Vacuum", "DS2Vacuum", "DS3Vacuum", "TS5Vacuum", "Coll51")
 
@@ -817,7 +862,20 @@ def summary(geom, materials=None, cell=100.0, reach=100.0, cap=128, depth=4):
                                                       for r in np.unique(g.reach[leaves])},
                 candidates_per_bucket={f"<={b}": dict(max=int(c.max()) if c.size else 0, mean=float(c.mean()) if c.size
                                                       else 0.0) for b, c in zip(BUCKETS, cnt)},
-                max_candidates=int(tot.max()), mean_candidates=float(tot.mean()))
+                max_candidates=int(tot.max()), mean_candidates=float(tot.mean()), straws=_straw_summary(geom, g, reach))
+
+
+def _straw_summary(geom, g, reach):
+    st = geom.straws
+    if st is None:
+        return None
+    from .straws import panel_candidates
+    cand = panel_candidates(st, g.origin, g.cell, g.shape, reach)
+    lo, hi = st.box()
+    return dict(panels=int(len(st.count)), straws=st.n_straws, layers=dict(zip(st.keys, np.diff(st.radii).tolist())),
+                outer_radius=st.rmax, window=st.window(reach + 2 * st.rmax), panels_per_cell=dict(
+                    max=int(cand.shape[1]), mean=float((cand >= 0).sum(1).mean())),
+                box=[lo.min(0).tolist(), hi.max(0).tolist()])
 
 
 def main(argv=None):
@@ -831,6 +889,7 @@ def main(argv=None):
     ap.add_argument("--cell", type=float, default=100.0)
     ap.add_argument("--reach", type=float, default=100.0)
     ap.add_argument("--exclude", default=STAGE_C_EXCLUDE, help="regular expression of volumes left out ('' = none)")
+    ap.add_argument("--straws", default=STAGE_C_STRAWS, help="straw volume modelled as exact cylinders ('' = none)")
     ap.add_argument("--chord-tol", type=float, default=None, help="mm: polygon sides per solid (default: --ngon)")
     ap.add_argument("--cap", type=int, default=128, help="candidates per grid leaf before it splits")
     ap.add_argument("--depth", type=int, default=4, help="most octant levels below the level-0 cells")
@@ -839,7 +898,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     t0 = time.perf_counter()
     geom = DSGeometry.from_gdml(a.gdml, [m for m in a.mothers.split(",") if m] or None, ngon=a.ngon,
-                                exclude=a.exclude or None, chord_tol=a.chord_tol)
+                                exclude=a.exclude or None, chord_tol=a.chord_tol, straws=a.straws or None)
     s = summary(geom, materials_lookup(a.gdml), cell=a.cell, reach=a.reach, cap=a.cap, depth=a.depth)
     s["build_seconds"] = time.perf_counter() - t0
     if a.probe:
