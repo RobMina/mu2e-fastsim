@@ -40,6 +40,43 @@ without a muon sample: `deadtime`, `deadtime_sector`, `deadtime_group` (by `crs.
 `python -m crvfastsim.deadtime.scan OUT.json SKIMS... --counters FILE`, which holds one block per rung. Placed
 layouts go through `design.fom.evaluate(..., calibration=...)`, which gives the same deadtime keys.
 
+## Fast chain (`fastmc`)
+
+`python -m crvfastsim.deadtime.fastmc --pools MANIFEST.json --tracks TTRK.npz --bunches N --out OUT.json` produces
+the ladder from pool CRV steps instead of a stock ntuple:
+
+1. `load_pool`: one `CrvStepTableDumper` file of a pool (`crv/steps`, `crv/particles`) and the `EventLister` census of
+   the same job (empty events included), giving steps per pool event and each step's particle pdg.
+2. `draw`: per microbunch, the proton intensity (truncated lognormal, beam-primary weighted), a Poisson number of
+   donor events per stream (mean = intensity x the stream's SimEfficiencies2 chain, x 1000 for MuStopPileup), and
+   the donors' steps. Pool step times already carry the proton-pulse offsets.
+3. `event_timing`: the event-window bunch times of `EventWindowMarkerProducer` (MC: -200 ns plus a clock phase that
+   steps by -5 ns per bunch; reconstructed: MC + N(0, 0.5 ns); 68 or 67 ticks).
+4. `respond`: `onspill.run` (photons, SiPM, waveforms, digis, pulses, coincidence finder) with run configuration
+   `run2_v09`, then a cluster table with the EventNtuple quantities the ladder uses (time, start, end, PE, hits,
+   PE per layer and per layer and side).
+5. `deadtime_ladder`: each microbunch is paired with `tracks_per_bunch` track times drawn from the stock selected
+   tracks (`TTRK.npz`, from the stock skims); `err_bunch` is the error with the bunch as the independent unit.
+
+Stock configuration reproduced (the reference sample's lineage):
+
+| Piece | Stock | Fast |
+|---|---|---|
+| Geometry of the steps and the response | crv_counters_v09 (Offline v10_41_00) | `run2_v09` |
+| Photon yields, scale | CRVResponse prolog_v11: 28573 / 30442 / 39794 / 23811, x 0.91 | same |
+| SiPM, waveform, digitiser, pulse reco | prolog_v11 / CRVReco prolog_v12 (v13_00_04) | same values (fastsim defaults) |
+| Coincidence cuts | CRVReco prolog_v12 sectorConfig, usePulseOverlaps false | `RUN2_CUTS` (identical) |
+| Thermal noise | 0.1 MHz per SiPM | same (`--no-thermal` turns it off) |
+| Intensity | ProtonBunchIntensityLogNormal: mean 3.93e7, SDF 0.6, cut 2.36e8 | same |
+| Donor rates | SimEfficiencies2 of MDC2020_best v1_3, MuStopPileup prescale 1000 | same values |
+| Donor order | sequential from a random skip over ~50 files per stream | `randomReplace` over the loaded pool (`--pool-mode sequential` available) |
+| Conditions | MDC2020_best CRV calibration, status, photon-yield deviations, time offsets | nominal (all channels live, no deviations, no offsets) |
+
+Approximations (`fastmc.Approximations`): donor reuse mode, nominal conditions, thermal noise, and the independent
+pairing of a microbunch with stock track times (exact when the coincidences of a microbunch do not depend on its
+conversion electron, which holds: the electron does not reach the CRV). The pool statistics, not the response,
+limit the precision: see the pool note in the status below.
+
 ## Status
 
 The ladder reproduction on the full stock sample, the per-sector and per-k calibration it produces for

@@ -1,0 +1,449 @@
+"""Fast MC CRV deadtime: pool CRV steps mixed with the stock law, the fast CRV response and finder, then the stock
+deadtime ladder against the conversion-electron track-time distribution.
+
+Stock reference (the DocDB 58017 sample, nts.mu2e.CeEndpointMix2BBTriggered.MDC2020-001):
+  digitisation  MDC2020aw (Offline v10_41_00): CRVResponse prolog_v11 on crv_counters_v09, Mix.fcl + TwoBB.fcl
+                (PBISim lognormal: extendedMean 3.93e7, SDF 0.6, cutMax 2.36e8, beam primary), SimEfficiencies2 of
+                MDC2020_best v1_3 (conditions cid 107), MuStopPileup prescale 1000, EventTiming
+                TimeFromProtonsToDRMarker 200 ns, 25 ns clock, 5 on-spill phase bins;
+  reconstruction MDC2020bf (Offline v13_00_04): CRVReco prolog_v12 (usePulseOverlaps false), the cuts of
+                runconfig.RUN2_CUTS.
+Pools: MDC2020p MuStopPileupCat, EleBeamFlashCat, MuBeamFlashCat, NeutralsFlashCat; their step times already carry
+the proton-pulse offsets (CompressDetStepMCs), so frames are overlaid without an extra offset.
+
+Pipeline (each step a function, so a study can stop at any stage):
+  load_pool       one CrvStepTableDumper file + its EventLister census -> Pool (steps, pdg per step, event offsets)
+  draw            per microbunch: intensity, Poisson multiplicity per stream, donor events -> mixed steps
+  event_timing    the stock EventWindowMarker bunch times (MC and reconstructed) and event lengths
+  respond         onspill CRV response, reco pulses and coincidence finder in chunks -> coincidence table
+  deadtime_ladder the ladder of ``ladder.RUNGS`` with track times drawn from the stock selected tracks
+
+Switchable approximations (``Approximations``), each with its fidelity cost and speed gain in deadtime-mc.md:
+pool reuse mode, nominal conditions, thermal noise, independent track-time pairing.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from . import ladder as L
+from .sectors import SectorMap
+
+STREAMS = ("MuStopPileup", "EleBeamFlash", "MuBeamFlash", "NeutralsFlash")
+POOL_DATASET = {"MuStopPileup": "MuStopPileupCat", "EleBeamFlash": "EleBeamFlashCat",
+                "MuBeamFlash": "MuBeamFlashCat", "NeutralsFlash": "NeutralsFlashCat"}
+CRV_FIELDS = ("bar", "sp", "t0", "t1", "edep", "x0", "y0", "z0", "x1", "y1", "z1", "px0", "py0", "pz0", "p1", "len")
+IDS = ("run", "subrun", "event")
+
+
+@dataclass(frozen=True)
+class StockLaw:
+    """The stock mixing law and event timing of the reference campaign (values in the module docstring)."""
+    extended_mean: float = 3.93e7
+    sdf: float = 0.6
+    cut_max: float = 2.36e8
+    stop_prescale: float = 1000.0
+    efficiencies: dict = field(default_factory=lambda: dict(
+        MuBeamCat=0.00434661193223865, EleBeamCat=0.164631937638753, NeutralsCat=0.66796258,
+        MuminusStopsCat=0.000358368658965344, MuBeamFlashCat=0.00559090231039679,
+        EleBeamFlashCat=0.000128954204328717, NeutralsFlashCat=0.000229256568610944,
+        MuStopPileupCat=0.0218192285))
+    t_dr_marker: float = 200.0       # ns, TimeFromProtonsToDRMarker
+    clock: float = 25.0              # ns, nominal DAQ clock tick
+    onspill_bins: int = 5            # phase bins per clock tick (the 68 -> 67 tick cycle)
+    max_ticks: int = 68              # on-spill event length in ticks
+    reco_pbtime_err: float = 0.5     # ns, EWMProducer RecoFromMCTruthErr
+    period: float = 1695.0           # ns, microbunch period
+
+    def rates(self):
+        """Mean donor events per proton, per stream (product of the SimEfficiencies2 chain, prescale on stops)."""
+        chains = {"MuStopPileup": ("MuBeamCat", "MuminusStopsCat", "MuStopPileupCat"),
+                  "EleBeamFlash": ("EleBeamCat", "EleBeamFlashCat"), "MuBeamFlash": ("MuBeamCat", "MuBeamFlashCat"),
+                  "NeutralsFlash": ("NeutralsCat", "NeutralsFlashCat")}
+        out = {}
+        for s, tags in chains.items():
+            f = float(np.prod([np.float32(self.efficiencies[t]) for t in tags], dtype=np.float64))
+            out[s] = f * (self.stop_prescale if s == "MuStopPileup" else 1.0)
+        return out
+
+    def intensity(self, rng, n, beam_primary=True):
+        """Protons per microbunch: truncated lognormal, weighted by x for a beam primary (the CE comes from a stopped
+        muon), rounded to integers (stock ProtonBunchIntensityLogNormal)."""
+        from scipy.special import ndtr, ndtri
+        s = np.sqrt(-np.log(self.sdf))
+        mu = np.log(self.extended_mean) - 0.5 * s * s + (s * s if beam_primary else 0.0)
+        hi = ndtr((np.log(self.cut_max) - mu) / s)
+        p = np.clip(hi * rng.random(n), np.nextafter(0.0, 1.0), np.nextafter(1.0, 0.0))
+        return np.rint(np.minimum(np.exp(mu + s * ndtri(p)), self.cut_max)).astype(np.int64)
+
+
+@dataclass(frozen=True)
+class Approximations:
+    """Switches of the fast chain against the stock; the defaults are the reference fast configuration."""
+    pool_mode: str = "randomReplace"   # donors drawn with replacement from the loaded pool ("sequential": stock)
+    nominal_conditions: bool = True    # nominal CRV calibration, all channels live (stock: MDC2020_best DB tables)
+    thermal_noise: bool = True         # SiPM thermal noise at the stock 0.1 MHz (False: no noise, faster)
+    tracks_per_bunch: int = 8          # stock track times paired with each fast microbunch (independent draws)
+
+
+# ------------------------------------------------------------------------------------------------------------ pools
+@dataclass
+class Pool:
+    name: str
+    stream: str
+    steps: dict            # column -> [nsteps] (CRV_FIELDS + pdg), rows ordered by pool event
+    first: np.ndarray      # [nevents + 1] step offsets per pool event (census order, empty events included)
+
+    @property
+    def nevents(self):
+        return len(self.first) - 1
+
+
+def read_census(log_path):
+    """[n, 3] (run, subrun, event) of every event the dump job saw, from its EventLister lines."""
+    m = re.findall(r"^Event:\s*\d+ run:\s*(\d+) subRun:\s*(\d+) event:\s*(\d+)\s*$", Path(log_path).read_text(),
+                   flags=re.MULTILINE)
+    return np.asarray(m, dtype=np.int64).reshape(-1, 3)
+
+
+def _key(ids):
+    ids = np.asarray(ids, np.int64)
+    return (ids[:, 0] << 42) | (ids[:, 1] << 21) | ids[:, 2]
+
+
+def load_pool(root_path, log_path, stream, name=None):
+    """One dumped pool file -> Pool. Steps keep their order within an event; pdg is the step's particle's."""
+    import uproot
+    census = read_census(log_path)
+    ck = _key(census)
+    if len(np.unique(ck)) != len(ck):
+        raise ValueError(f"{log_path}: duplicate census events")
+    with uproot.open(root_path) as f:
+        st = f["crv/steps"].arrays([*IDS, *CRV_FIELDS], library="np")
+        pa = f["crv/particles"].arrays([*IDS, "key", "pdg"], library="np")
+    sk = _key(np.column_stack([st[k] for k in IDS]))
+    order = np.argsort(ck, kind="stable")
+    ev = order[np.clip(np.searchsorted(ck[order], sk), 0, len(ck) - 1)]
+    if len(sk) and np.any(ck[ev] != sk):
+        raise ValueError(f"{root_path}: steps of events outside the census")
+    # pdg by (census event, particle key): one int64 key per pair (census index above bit 40, key below)
+    pkey = pa["key"].astype(np.int64)
+    sp = st["sp"].astype(np.int64)
+    if (len(pkey) and pkey.max() >= 1 << 40) or (len(sp) and sp.max() >= 1 << 40):
+        raise ValueError(f"{root_path}: particle keys beyond 2**40")
+    pev = order[np.clip(np.searchsorted(ck[order], _key(np.column_stack([pa[k] for k in IDS]))), 0, len(ck) - 1)]
+    pair = (pev.astype(np.int64) << 40) | pkey
+    want = (ev.astype(np.int64) << 40) | sp
+    pord = np.argsort(pair, kind="stable")
+    j = pord[np.clip(np.searchsorted(pair[pord], want), 0, max(len(pord) - 1, 0))] if len(pord) else want
+    ok = pair[j] == want if len(pord) else np.zeros(len(want), bool)
+    if not ok.all():
+        raise ValueError(f"{root_path}: {int((~ok).sum())} steps without their particle")
+    pdg = pa["pdg"].astype(np.int64)[j]
+    srt = np.argsort(ev, kind="stable")
+    steps = {k: np.asarray(st[k])[srt] for k in CRV_FIELDS}
+    steps["pdg"] = pdg[srt]
+    first = np.r_[0, np.cumsum(np.bincount(ev, minlength=len(census)))]
+    return Pool(name or Path(root_path).stem, stream, steps, first)
+
+
+# ------------------------------------------------------------------------------------------------------------ mixing
+def draw(pools, n, rng, law=StockLaw(), approx=Approximations(), cursor=None):
+    """n microbunches -> (steps dict with run/subrun/event keys, intensity [n], donors per stream [n, 4]).
+    pools: {stream: [Pool, ...]}; a stream's files form one pool, drawn with replacement (approx.pool_mode
+    "randomReplace") or sequentially from a random start as the stock mixer does ("sequential")."""
+    rates = law.rates()
+    inten = law.intensity(rng, n)
+    mult = rng.poisson(inten[:, None] * np.array([rates[s] for s in STREAMS])[None, :])
+    cols, evs = [], []
+    cursor = dict(cursor or {})
+    for js, s in enumerate(STREAMS):
+        plist = pools.get(s, [])
+        if not plist:
+            raise ValueError(f"no pool for stream {s}")
+        sizes = np.array([p.nevents for p in plist], np.int64)
+        base = np.r_[0, np.cumsum(sizes)]
+        total = int(mult[:, js].sum())
+        if approx.pool_mode == "randomReplace":
+            donor = rng.integers(base[-1], size=total)
+        elif approx.pool_mode == "sequential":
+            c = cursor.get(s, int(rng.integers(base[-1])))
+            donor = (c + np.arange(total)) % base[-1]
+            cursor[s] = int((c + total) % base[-1])
+        else:
+            raise ValueError("pool_mode: randomReplace or sequential")
+        owner = np.repeat(np.arange(n), mult[:, js])
+        f = np.searchsorted(base, donor, side="right") - 1
+        local = donor - base[f]
+        for ip, p in enumerate(plist):
+            sel = f == ip
+            if not sel.any():
+                continue
+            a, b = p.first[local[sel]], p.first[local[sel] + 1]
+            cnt = b - a
+            if cnt.sum() == 0:
+                continue
+            idx = np.repeat(a - np.r_[0, np.cumsum(cnt)[:-1]], cnt) + np.arange(cnt.sum())
+            cols.append({k: v[idx] for k, v in p.steps.items()})
+            evs.append(np.repeat(owner[sel], cnt))
+    if cols:
+        steps = {k: np.concatenate([c[k] for c in cols]) for k in cols[0]}
+        ev = np.concatenate(evs)
+    else:
+        steps = {k: np.zeros(0) for k in (*CRV_FIELDS, "pdg")}
+        ev = np.zeros(0, np.int64)
+    o = np.argsort(ev, kind="stable")
+    steps = {k: v[o] for k, v in steps.items()}
+    steps.update(run=np.ones(len(o), np.int64), subrun=np.zeros(len(o), np.int64), event=ev[o].astype(np.int64))
+    return steps, inten, mult, cursor
+
+
+def event_timing(n, rng, law=StockLaw(), phase0=None):
+    """onspill.EventTiming of n microbunches: MC bunch time -T + phase (EventWindowMarkerProducer: phase cycles in
+    -clock/bins steps from a random initial phase per run), reconstructed = MC + N(0, err), length 68 or 67 ticks."""
+    from crvfastsim import onspill
+    phase0 = -rng.random() if phase0 is None else phase0
+    shift = -law.clock / law.onspill_bins
+    ph = phase0 * law.clock + (np.arange(n) % law.onspill_bins) * shift
+    ph = np.where(ph < -law.clock, ph + law.clock, ph)
+    length = np.where(ph < -law.clock - shift, (law.max_ticks - 1) * law.clock, law.max_ticks * law.clock)
+    mc = -law.t_dr_marker + ph
+    reco = mc + rng.normal(0.0, law.reco_pbtime_err, n)
+    keys = np.column_stack([np.ones(n, np.int64), np.zeros(n, np.int64), np.arange(n, dtype=np.int64)])
+    return onspill.EventTiming(keys, mc, reco, length, law.period)
+
+
+# ------------------------------------------------------------------------------------------------------------ response
+def setup(rc_name="run2_v09", approx=Approximations()):
+    """(rc, geom, counters_cfg, cond, cfg, tabs, pmap) for the onspill chain."""
+    from crvfastsim import runconfig
+    from crvfastsim.response import lookup, photons_jax, sipm
+    rc = runconfig.get(rc_name)
+    geom, counters = rc.geometry(), rc.counters_cfg()
+    if not approx.nominal_conditions:
+        raise NotImplementedError("stock DB conditions: export MDC2020_best CRVCalib/CRVPhoton first")
+    cond = runconfig.nominal_conditions(geom)
+    cfg = rc.chain_config(jax=True)
+    cfg = dataclasses.replace(cfg, sipm=dataclasses.replace(cfg.sipm, thermal_rate=1e-4 if approx.thermal_noise
+                                                             else 0.0))
+    with lookup.pinned(rc.asset_pin_map()):
+        tabs, pmap = photons_jax.load_device_tables(cfg.response), sipm.photon_map()
+    return rc, geom, counters, cond, cfg, tabs, pmap
+
+
+def _frame(steps, rows):
+    import pandas as pd
+    return pd.DataFrame({k: steps[k][rows] for k in (*IDS, *CRV_FIELDS)})
+
+
+def _rss_gb():
+    try:
+        import resource
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6      # Linux: kB
+    except Exception:  # pragma: no cover
+        return float("nan")
+
+
+def respond(steps, timing, env, seed, chunk=64, timers=None, verbose=False):
+    """Mixed steps -> coincidence table (ev, stype, time, tstart, tend, pe, nhits, nlayers, pe_layer [n, 4],
+    pe_side [n, 8], pos [n, 3] Mu2e frame, bar of the first member). Events are timing rows."""
+    import jax
+    from crvfastsim import onspill
+    rc, geom, counters, cond, cfg, tabs, pmap = env
+    ev = np.asarray(steps["event"], np.int64)
+    n = len(timing.keys)
+    outs = []
+    timers = timers if timers is not None else {}
+    for a in range(0, n, chunk):
+        b = min(a + chunk, n)
+        rows = np.arange(np.searchsorted(ev, a), np.searchsorted(ev, b))
+        t = onspill.EventTiming(timing.keys[a:b], timing.mc_pbtime[a:b], timing.reco_pbtime[a:b],
+                                timing.event_length[a:b], timing.period)
+        rng = np.random.default_rng(np.random.SeedSequence([seed, a]))
+        out = onspill.run(_frame(steps, rows), steps["pdg"][rows].astype(np.int64), geom, cond, cfg, rng, timing=t,
+                          counters_cfg=counters, key=jax.random.fold_in(jax.random.key(seed), a), tabs=tabs,
+                          pmap=pmap, timers=timers, detail=True)
+        if verbose:
+            print(json.dumps({"chunk": [a, b], "steps": int(len(rows)), "charges": int(len(out["Q"]["time"])),
+                              "digis": int(len(out["D"]["adc"])) if "adc" in out["D"] else None,
+                              "max_rss_gb": round(_rss_gb(), 2)}), flush=True)
+        for c in out["clusters"]:
+            c = dict(c)
+            c["cl_event"] = np.asarray(c["cl_event"], np.int64) + a
+            c["mem_event"] = np.asarray(c["mem_event"], np.int64) + a
+            c["pulses"] = dict(c["pulses"], ev=np.asarray(c["pulses"]["ev"], np.int64) + a)
+            outs.append(c)
+    return coinc_table(outs, geom)
+
+
+CL = ("cl_event", "cl_type", "cl_pe", "cl_start", "cl_end", "cl_avgtime", "cl_pos", "mem_idx", "mem_event")
+PL = ("ev", "idx", "bar", "sipm", "pe")
+
+
+def _concat(outs):
+    """Chunk outputs -> one cluster table (mem_cl renumbered) and one pulse table (cl_start/cl_end kept)."""
+    C = {k: [] for k in (*CL, "mem_cl")}
+    P = {k: [] for k in PL}
+    off = 0
+    for o in outs:
+        for k in CL:
+            C[k].append(np.asarray(o[k]).reshape(-1, 3) if k == "cl_pos" else np.asarray(o[k]))
+        C["mem_cl"].append(np.asarray(o["mem_cl"], np.int64) + off)
+        off += len(o["cl_event"])
+        for k in PL:
+            P[k].append(np.asarray(o["pulses"][k]))
+    C = {k: (np.concatenate(v) if v else np.zeros((0, 3) if k == "cl_pos" else 0)) for k, v in C.items()}
+    return C, {k: (np.concatenate(v) if v else np.zeros(0)) for k, v in P.items()}
+
+
+def coinc_table(outs, geom):
+    C, P = _concat(outs)
+    ncl = len(C["cl_event"])
+    ev_p = np.asarray(P["ev"], np.int64)
+    pkey = ev_p * (1 << 20) + np.asarray(P["idx"], np.int64)
+    po = np.argsort(pkey, kind="stable")
+    mkey = np.asarray(C["mem_event"], np.int64) * (1 << 20) + np.asarray(C["mem_idx"], np.int64)
+    if len(po):
+        j = po[np.clip(np.searchsorted(pkey[po], mkey), 0, len(po) - 1)]
+        ok = pkey[j] == mkey
+    else:
+        j, ok = np.zeros(0, np.int64), np.zeros(0, bool)
+    j, mcl = j[ok], np.asarray(C["mem_cl"], np.int64)[ok]
+    bar = np.asarray(P["bar"], np.int64)[j]
+    lay = np.asarray(geom.layer, np.int64)[bar]
+    side = np.asarray(P["sipm"], np.int64)[j] % 2
+    pe = np.asarray(P["pe"], float)[j]
+    pel = np.zeros((ncl, 4))
+    np.add.at(pel, (mcl, lay), pe)
+    pes = np.zeros((ncl, 8))
+    np.add.at(pes, (mcl, lay * 2 + side), pe)
+    lh = np.zeros((ncl, 4), bool)
+    lh[mcl, lay] = True
+    firstbar = np.full(ncl, -1, np.int64)
+    firstbar[mcl[::-1]] = bar[::-1]
+    return dict(ev=np.asarray(C["cl_event"], np.int64), stype=np.asarray(C["cl_type"], np.int64),
+                time=np.asarray(C["cl_avgtime"], float), tstart=np.asarray(C["cl_start"], float),
+                tend=np.asarray(C["cl_end"], float), pe=np.asarray(C["cl_pe"], float),
+                nhits=np.bincount(mcl, minlength=ncl).astype(np.int64), nlayers=lh.sum(1).astype(np.int64),
+                pe_layer=pel, pe_side=pes, pos=np.asarray(C["cl_pos"], float).reshape(-1, 3), bar=firstbar)
+
+
+# ------------------------------------------------------------------------------------------------------------ ladder
+def deadtime_ladder(coinc, n, t_trk_pool, rng, counters, approx=Approximations(), dtype=np.float64):
+    """Ladder over n fast microbunches, each paired with approx.tracks_per_bunch stock track times drawn from
+    t_trk_pool (the stock selected tracks' entrance times). The pairing is independent: the coincidences of a
+    microbunch do not depend on its conversion electron."""
+    sm = SectorMap(counters)
+    c = sm.annotate(dict(coinc), frame="mu2e")
+    m = int(approx.tracks_per_bunch)
+    t = rng.choice(np.asarray(t_trk_pool, float), size=n * m, replace=True)
+    rows = np.arange(n * m)
+    rep = {k: (np.repeat(v, m, axis=0) if np.ndim(v) else v) for k, v in c.items()}
+    rep["ev"] = (np.repeat(c["ev"], m) * m + np.tile(np.arange(m), len(c["ev"]))).astype(np.int64)
+    lad = L.ladder(rows, t, rep, sm.names, dtype=dtype)
+    # binomial errors on n * m pairs understate the error: the bunch, not the pair, is the independent unit
+    for r in lad.values():
+        r["err_bunch"] = float(r["err"] * np.sqrt(m)) if np.isfinite(r["err"]) else float("nan")
+    return lad, sm.names, c
+
+
+def per_bunch_rates(coinc, n, names):
+    """Coincidences per microbunch per sector (all times), the pool-independent check against the stock skim."""
+    s = np.asarray(coinc["sector"], np.int64)
+    cnt = np.bincount(s[s >= 0], minlength=len(names))
+    return {nm: float(cnt[i] / n) for i, nm in enumerate(names)}
+
+
+# ------------------------------------------------------------------------------------------------------------ CLI
+def _pools_from_manifest(path):
+    """manifest JSON: [{"stream": ..., "root": ..., "log": ...}, ...] -> {stream: [Pool]}."""
+    out = {}
+    for e in json.loads(Path(path).read_text()):
+        out.setdefault(e["stream"], []).append(load_pool(e["root"], e["log"], e["stream"]))
+    return out
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--pools", type=Path, required=True, help="manifest JSON of dumped pool files")
+    ap.add_argument("--tracks", type=Path, required=True, help="npz with t_trk: stock selected track times")
+    ap.add_argument("--bunches", type=int, default=2000)
+    ap.add_argument("--batch", type=int, default=1000, help="microbunches mixed and responded per batch")
+    ap.add_argument("--chunk", type=int, default=64)
+    ap.add_argument("--seed", type=int, default=20261206)
+    ap.add_argument("--rc", default="run2_v09")
+    ap.add_argument("--pool-mode", default="randomReplace")
+    ap.add_argument("--no-thermal", action="store_true")
+    ap.add_argument("--tracks-per-bunch", type=int, default=8)
+    ap.add_argument("--save-coinc", type=Path)
+    ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--out", type=Path, required=True)
+    a = ap.parse_args(argv)
+    from hepsimkernels import precision
+    approx = Approximations(pool_mode=a.pool_mode, thermal_noise=not a.no_thermal,
+                            tracks_per_bunch=a.tracks_per_bunch)
+    t0 = time.perf_counter()
+    pools = _pools_from_manifest(a.pools)
+    t_load = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    env = setup(a.rc, approx)
+    t_setup = time.perf_counter() - t0
+    rng = np.random.default_rng(a.seed)
+    law = StockLaw()
+    parts, n_steps, t_mix, t_resp, timers, cursor, inten_all, mult_all = [], 0, 0.0, 0.0, {}, None, [], []
+    timing_all = event_timing(a.bunches, rng, law)
+    for b0 in range(0, a.bunches, a.batch):
+        b1 = min(b0 + a.batch, a.bunches)
+        t0 = time.perf_counter()
+        steps, inten, mult, cursor = draw(pools, b1 - b0, rng, law, approx, cursor)
+        t_mix += time.perf_counter() - t0
+        n_steps += len(steps["event"])
+        inten_all.append(inten), mult_all.append(mult)
+        from crvfastsim import onspill
+        tm = onspill.EventTiming(timing_all.keys[:b1 - b0], timing_all.mc_pbtime[b0:b1],
+                                 timing_all.reco_pbtime[b0:b1], timing_all.event_length[b0:b1], law.period)
+        t0 = time.perf_counter()
+        if a.verbose:
+            per = np.bincount(steps["event"], minlength=b1 - b0)
+            print(json.dumps({"batch": [b0, b1], "steps": int(per.sum()),
+                              "steps_per_bunch_q": np.quantile(per, [0.1, 0.5, 0.9, 1.0]).tolist(),
+                              "donors_mean": mult.mean(0).round(1).tolist(), "max_rss_gb": round(_rss_gb(), 2)}),
+                  flush=True)
+        c = respond(steps, tm, env, a.seed + b0, a.chunk, timers, a.verbose)
+        t_resp += time.perf_counter() - t0
+        c["ev"] = c["ev"] + b0
+        parts.append(c)
+        print(json.dumps({"bunches_done": b1, "coinc": int(len(c["ev"])), "response_s": round(t_resp, 1)}),
+              flush=True)
+    coinc = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+    t_trk = np.load(a.tracks)["t_trk"]
+    lad, names, coinc = deadtime_ladder(coinc, a.bunches, t_trk, rng, env[0].counters, approx)
+    inten = np.concatenate(inten_all)
+    mult = np.concatenate(mult_all)
+    rep = dict(bunches=a.bunches, rc=a.rc, precision=precision.NAME, approximations=dataclasses.asdict(approx),
+               seed=a.seed, steps=n_steps, steps_per_bunch=n_steps / a.bunches, coinc=int(len(coinc["ev"])),
+               intensity_mean=float(inten.mean()), donors_per_bunch=dict(zip(STREAMS, mult.mean(0).tolist())),
+               pool_events={s: int(sum(p.nevents for p in v)) for s, v in pools.items()},
+               timing_s=dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp),
+               bunches_per_s_response=a.bunches / t_resp if t_resp else None, stages=timers,
+               coinc_per_bunch=per_bunch_rates(coinc, a.bunches, names),
+               unassigned=float(np.mean(coinc["sector"] < 0)) if len(coinc["sector"]) else 0.0,
+               ladder={k: dict(total=v["total"], err=v["err"], err_bunch=v["err_bunch"], sector=v["sector"],
+                               sector_err=v["sector_err"]) for k, v in lad.items()})
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(rep, indent=1, default=lambda x: x.item() if hasattr(x, "item") else str(x)))
+    if a.save_coinc:
+        np.savez_compressed(a.save_coinc, n=a.bunches, **{k: v for k, v in coinc.items()})
+    print(json.dumps({k: rep[k] for k in ("bunches", "steps_per_bunch", "coinc", "bunches_per_s_response")}))
+    print(json.dumps({k: v["total"] for k, v in rep["ladder"].items()}))
+
+
+if __name__ == "__main__":
+    main()
