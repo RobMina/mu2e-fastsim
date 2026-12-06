@@ -82,6 +82,45 @@ records it. Coincidence finder: groups that overflow the largest JAX tier are re
 microbunch and sector type only (`fallback_pairs`; the finder is independent per sector type), with the vectorised
 PE filter and combination check (same result as the loop reference).
 
+## Per-design MC (`designmc`, `fastmc --designs`)
+
+A design that keeps the stock envelope (the steps were simulated in the stock counters) gets its deadtime from the
+same pool steps: `--design FIELDS` (one design, next to the full chain or alone with `--design-only`) or
+`--designs FILE.json` (`{name: module.Design fields or "nominal"}`: every design on the same bunches and the same
+response draws, so ratios between designs carry little statistical noise). Per batch, `designmc.respond`:
+
+1. `rebin`: the steps re-assigned to the design's counters. A step longer than `split_mm` (default 5 mm) is cut into
+   `m = 4` pieces; shorter ones (99 % of pool steps) keep one piece at their midpoint. A step without a post-step
+   time takes its pre-step time. Coverage (energy kept / energy deposited) goes in the report.
+2. `deposit_pe`: expected PE and mean photon arrival delay at each read-out end from the design optics
+   (`fom.sector_pe` at one point per deposit, normalised by the reference chord's dE/dx).
+3. `make_pulses`: arrivals at one end closer than `merge_ns` join one pulse; the end's PE is shared binomially by its
+   two SiPMs (`sipm = side + 2 x fiber`); each SiPM's count is Poisson; SiPM pulses below `zs_pe` (5.5 PE: the
+   27.5 mV zero-suppression threshold over the 4.99 mV single-PE peak) are dropped; times fold into the bunch,
+   gate to the digitisation window and shift by `t_offset`.
+4. `find`: the stock coincidence finder (JAX tiers with the NumPy fallback) with the design's k and PE threshold.
+
+`DesignResponse` holds the switches: `split_mm` (0: every step in `m` pieces), `cluster_mm` / `cluster_xy_mm` /
+`cluster_ns` (deposit clustering before the optics, off by default), `zs_pe`, `sipms_per_end`, `pe_scale`,
+`t_offset`. Measured on three mixed microbunches (nominal design, exact = every step in four pieces):
+
+| Setting | Deposits | Expected PE (total) | PE per channel above 5.5 PE, 1-99 % | Host time |
+|---|---|---|---|---|
+| exact | 2.55 M | 1 | 1 | 1 |
+| `split_mm = 5` | 0.65 M | +0.7 % | 0.93-1.27 (median 1.000) | 1/14 |
+| `split_mm = 5`, clusters 10 x 2 mm, 2 ns | 0.53 M | +0.9 % | 0.90-1.32 | 1/14 |
+
+Clustering is off by default: it saves little once short steps keep one piece, and averaging positions across a
+counter moves light where the response has mm-scale structure near the fibres.
+
+## Analytic models (`models`)
+
+`python -m crvfastsim.deadtime.models --runs RUNS.json --out SCORES.json` scores cheap deadtime models against the
+per-design MC. Each model is calibrated per sector on the nominal design's MC (schema 1, so a change of k is carried
+by the model, never read from a measurement): method F with `f_acc = 0.5`, pure k-of-N accidentals (`f_acc = 1`),
+penetrating showers only (`f_acc = 0`), rate scaling by scintillator volume, and method F with `f_acc` fitted to the
+other designs (leave-one-out). Scores on ratios to nominal: bias, spread, Spearman rank correlation and mean pull.
+
 ## Status
 
 The ladder reproduction on the full stock sample, the per-sector and per-k calibration it produces for

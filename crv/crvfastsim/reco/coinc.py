@@ -128,8 +128,8 @@ DENSE_CLUSTER_MAX = 6000   # _find_clusters: hits up to which the adjacency is o
 def _find_clusters(hits, max_dt, opposite=False, dt_opp=0.0):
     """Stock findClusters on a list of hit dicts (order matters): the same clusters, members in the same order, as
     the loop reference _find_clusters_ref. The link test (|dx| <= max(maxd) and |dt| < max_dt, + dt_opp across
-    sides) is one adjacency matrix; the scan order of the reference (repeated passes over the remaining hits, a hit
-    joining when it links to any member found so far) is replayed with a membership mask."""
+    sides) is one adjacency matrix; clusters are its connected components, ordered by their first hit, and the member
+    order of the reference's repeated passes is replayed per component (_scan_order)."""
     hits = list(hits)
     n = len(hits)
     if n < 3 or n > DENSE_CLUSTER_MAX:
@@ -143,28 +143,49 @@ def _find_clusters(hits, max_dt, opposite=False, dt_opp=0.0):
         mt = np.where(side[:, None] != side[None, :], max_dt + dt_opp, mt)
     adj = (np.abs(x[:, None] - x[None, :]) <= np.maximum(md[:, None], md[None, :])) & \
           (np.abs(t[:, None] - t[None, :]) < mt)
-    remaining = list(range(n))
-    member = np.zeros(n, bool)
+    from scipy.sparse.csgraph import connected_components
+    _, lab = connected_components(adj, directed=False)
+    by = np.argsort(lab, kind="stable")             # hits of each component, in collection order
+    cuts = np.flatnonzero(np.diff(lab[by])) + 1
+    comps = sorted(np.split(by, cuts), key=lambda g: g[0])   # clusters in the order of their first hit
     clusters = []
-    while remaining:
-        first = remaining.pop(0)
-        order = [first]
-        member[first] = True
-        grown = True
-        while grown:
-            grown = False
-            keep = []
-            for i in remaining:
-                if adj[i, member].any():
-                    order.append(i)
-                    member[i] = True
-                    grown = True
-                else:
-                    keep.append(i)
-            remaining = keep
-        member[order] = False
-        clusters.append([hits[i] for i in order])
+    for idx in comps:
+        if len(idx) <= 2:                           # one hit, or two linked hits: collection order
+            clusters.append([hits[i] for i in idx])
+            continue
+        clusters.append([hits[i] for i in idx[_scan_order(adj[np.ix_(idx, idx)])]])
     return clusters
+
+
+def _scan_order(A):
+    """Member order of the reference scan on one connected component (adjacency A, hits in collection order): the
+    first hit, then per pass the remaining hits that link to an earlier member or, scanning forward, to a hit that
+    joined earlier in the same pass, each pass in collection order."""
+    m = len(A)
+    member = np.zeros(m, bool)
+    member[0] = True
+    rem = ~member
+    order = [np.array([0])]
+    pos = np.arange(m)
+    while rem.any():
+        r = np.flatnonzero(rem)
+        joined = np.zeros(m, bool)
+        joined[r[A[np.ix_(r, np.flatnonzero(member))].any(1)]] = True
+        while True:                                 # forward closure within the pass
+            cand = np.flatnonzero(rem & ~joined)
+            jj = np.flatnonzero(joined)
+            if not len(cand) or not len(jj):
+                break
+            new = cand[(A[np.ix_(cand, jj)] & (jj[None, :] < pos[cand][:, None])).any(1)]
+            if not len(new):
+                break
+            joined[new] = True
+        if not joined.any():                        # cannot happen inside a component
+            raise RuntimeError("findClusters replay: a component did not grow")
+        order.append(np.flatnonzero(joined))
+        member |= joined
+        rem &= ~joined
+    return np.concatenate(order)
 
 
 def _find_clusters_ref(hits, max_dt, opposite=False, dt_opp=0.0):

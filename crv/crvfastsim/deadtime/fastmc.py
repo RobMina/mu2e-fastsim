@@ -448,6 +448,8 @@ def main(argv=None):
     ap.add_argument("--design", help="design.module.Design fields as JSON (a file or inline), or 'nominal': also "
                                      "run the per-design deposit response (designmc) on the same mixed bunches")
     ap.add_argument("--design-only", action="store_true", help="skip the full chain (designs off the stock layout)")
+    ap.add_argument("--design-finder", choices=("numpy", "jax"), default="numpy",
+                    help="coincidence finder of the design MC (design pulses overflow the JAX tiers: NumPy is faster)")
     ap.add_argument("--designs", type=Path, default=None,
                     help="JSON {name: Design fields or \"nominal\"}: every design on the same bunches and response draws")
     ap.add_argument("--design-response", default="{}", help="designmc.DesignResponse fields as JSON")
@@ -503,7 +505,8 @@ def main(argv=None):
         for nm, (dg, ctx, optics, dcfg) in dsns:
             t0 = time.perf_counter()
             drng = np.random.default_rng(np.random.SeedSequence([a.seed, b0, 1]))   # common draws for every design
-            cd, cov = DM.respond(steps, tm, dg, ctx, optics, drng, dcfg, a.chunk, timers=dtimers[nm])
+            cd, cov = DM.respond(steps, tm, dg, ctx, optics, drng, dcfg, a.chunk,
+                                 use_jax=a.design_finder == "jax", timers=dtimers[nm])
             kept[nm] += cov * float(np.sum(steps["edep"])) if np.isfinite(cov) else 0.0
             dtimers[nm]["response_s"] = dtimers[nm].get("response_s", 0.0) + time.perf_counter() - t0
             cd["ev"] = cd["ev"] + b0
@@ -543,6 +546,7 @@ def main(argv=None):
         dlad, dnames, dc = deadtime_ladder(dc, a.bunches, t_trk, np.random.default_rng([a.seed, 2]), counters, approx)
         dcs[nm] = dc
         block = dict(design=dataclasses.asdict(st[0].design), response=dataclasses.asdict(st[3]),
+                     finder=a.design_finder,
                      table_mode=a.table_mode, coverage=kept[nm] / tot_e if tot_e > 0 else None,
                      coinc=int(len(dc["ev"])), stages=dtimers[nm],
                      bunches_per_s_response=a.bunches / dtimers[nm]["response_s"],
