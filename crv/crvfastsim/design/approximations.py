@@ -10,8 +10,11 @@ WORKFLOW = Workflow(
     fixed={
         "primary_muon_lines": "Geant4 transport of CRY muons with secondaries (here: primary muons only, carried to "
                               "the CRV plane through the world by the fast stage-C transport when the sample has "
-                              "CRV-entry states, then straight lines with the mean loss in the designed stack; no "
-                              "scattering inside the CRV, no secondaries)",
+                              "CRV-entry states, then straight lines with the stock range-out loss in the designed "
+                              "stack (bars, absorbers, module sheets; straggled stop point), by default with no "
+                              "material between the MSC plane and the bars (FomConfig.below / --below-gdml: the "
+                              "stock below-plane material on the lines, or as scattered replicas); no scattering "
+                              "inside the CRV, no secondaries)",
         "scaled_optics": "photon lookup tables made by the stock optical simulation for each counter cross-section, "
                          "fiber and length (here: the nearest stock table, scaled; fiber via the stock yield ratio)",
         "expected_pe_poisson": "stock photons, SiPM, waveforms and pulse reco on Geant4 steps (here: expected PE per "
