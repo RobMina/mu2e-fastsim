@@ -193,6 +193,10 @@ def test_device_twin_float64(geom):
     np.testing.assert_array_equal(np.asarray(jax.jit(d.locate)(jnp.asarray(x0))), geom.locate(x0))
     np.testing.assert_allclose(np.asarray(jax.jit(d.columns)(jnp.asarray(x0), jnp.asarray(x1))),
                                geom.columns(x0, x1), rtol=1e-10, atol=1e-9)
+    fr = rng.uniform(0, 1, (len(x0), 4))
+    pts = x0[:, None] + fr[..., None] * (x1 - x0)[:, None]
+    np.testing.assert_array_equal(np.asarray(jax.jit(d.locate_chord)(jnp.asarray(x0), jnp.asarray(pts))),
+                                  geom.locate(pts.reshape(-1, 3)).reshape(len(x0), 4))
 
 
 FLOAT32 = r'''

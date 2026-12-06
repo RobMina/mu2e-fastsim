@@ -17,7 +17,7 @@ any object with evaluate(x) -> (B [n, 3] in T, covered [n])). Per step and lane:
 * discrete interactions counted as Geant4 counts them: per process (muIoni, muBrems, muPairProd, muonNuclear) a
   remaining number of interaction lengths; the chord's Lambda = sum over labels of rate x length is taken off it, and
   when it is used up the process fires once on that chord, in a label drawn with probability rate x length, at a
-  point of that label on the chord (rejection with locate, LOCATE_TRIES tries), and the next length is drawn minus
+  point of that label on the chord (rejection with locate_chord, LOCATE_TRIES tries), and the next length is drawn minus
   the rest of the chord's Lambda (a second interaction of one process on one chord moves to the next chord with
   material: the count is kept, its place moves);
 * the secondaries: muIoni / muBrems / muPairProd through weights_jax.split_samples with the label's G4Region copies
@@ -441,7 +441,7 @@ class Stepper:
             x0j, d01 = st.x[jj], xn[jj] - st.x[jj]
             fr = jax.random.uniform(kpos, (s.slots, LOCATE_TRIES), dtype=dt)
             pts = x0j[:, None, :] + fr[..., None] * d01[:, None, :]
-            hit = geom.locate(pts.reshape(-1, 3)).reshape(s.slots, LOCATE_TRIES) == lb[:, None]
+            hit = geom.locate_chord(x0j, pts) == lb[:, None]
             first = jnp.argmax(hit, axis=1)
             fsel = jnp.take_along_axis(fr, first[:, None], 1)[:, 0]
             pos = x0j + fsel[:, None] * d01
