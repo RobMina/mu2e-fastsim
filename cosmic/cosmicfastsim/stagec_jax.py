@@ -519,7 +519,11 @@ class Stepper:
 
     def chunk(self, steps):
         """Jitted (key, Lanes, Emission) -> (Lanes, Emission) over `steps` steps. The field's, geometry's and
-        physics' arrays are passed as arguments (hoist), not compiled in; `.lower(key, st, buf)` lowers it."""
+        physics' arrays are passed as arguments (hoist), not compiled in; `.lower(key, st, buf)` lowers it. One per
+        `steps` and Stepper, so later transports reuse its compilation (the tables are taken at the first call)."""
+        cache = self.__dict__.setdefault("_chunks", {})
+        if steps in cache:
+            return cache[steps]
         leaves, rebuild = hoist((self.field, self.geom, self.phys))
 
         def run(key, st, buf, leaves):
@@ -534,6 +538,7 @@ class Stepper:
         def call(key, st, buf):
             return f(key, st, buf, leaves)
         call.lower = lambda key, st, buf: f.lower(key, st, buf, leaves)
+        cache[steps] = call
         return call
 
 
@@ -563,4 +568,70 @@ def transport(stepper, lanes, key, chunk=16, max_chunks=100000):
     em = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
     fin = {f: np.asarray(getattr(st, f)) for f in Lanes._fields}
     return fin, em, dict(chunks=c + 1, stream_weight=stream_weight(stepper.s),
+                         fates={FATES[i]: int((fin["fate"] == i).sum()) for i in range(len(FATES))})
+
+
+def transport_stream(stepper, x, p3, t, charge, key_init, key, weight=None, lanes=1024, chunk=16, max_chunks=10**7):
+    """Step the N muons x [N, 3], p3 [N, 3], t [N], charge [N] (weight [N] or None) through `lanes` device lanes:
+    after every chunk each lane whose muon has finished takes the next muon of the queue, so the lanes stay busy
+    while the longest muons run. Returns what transport returns, with the final state indexed by muon and the
+    emissions' mu the muon's index; info adds refills and occupancy (the fraction of lane-steps that advanced a
+    muon: steps / (chunks x chunk x lanes)).
+
+    The first `lanes` muons start from initial(key_init, ...), so with lanes >= N this is transport(stepper,
+    initial(key_init, x, p3, t, charge, weight), key) bit for bit; a refill after chunk c draws its decay times and
+    interaction lengths from fold_in(key_init, c + 1), so the sample depends on `lanes` (not its distribution)."""
+    s = stepper.s
+    x, p3, t, charge = (np.asarray(a) for a in (x, p3, t, charge))
+    weight = None if weight is None else np.asarray(weight)
+    n = len(x)
+    if n == 0:
+        raise ValueError("no muons")
+    nl = min(int(lanes), n)
+    dt = dprec.FLOAT
+
+    def fresh(k, ids):
+        sel = np.maximum(ids, 0)
+        ln = initial(k, x[sel], p3[sel], t[sel], charge[sel], None if weight is None else weight[sel], s=s, dtype=dt)
+        return ln._replace(mu=jnp.asarray(sel, jnp.int32))
+
+    run = stepper.chunk(chunk)
+    held = np.arange(nl)                         # muon in each lane; -1: none
+    st = fresh(key_init, held)
+    nxt, refills = nl, 0
+    fin = None
+    parts = []
+    for c in range(max_chunks):
+        buf = empty_emission(s.buffer, st.x.dtype)
+        st, buf = run(jax.random.fold_in(key, c), st, buf)
+        if int(buf.lost):
+            raise RuntimeError(f"emission buffer overflow: {int(buf.lost)} rows lost (buffer {s.buffer})")
+        parts.append(_host(buf, stepper.phys.regions))
+        done = (np.asarray(st.fate) != LIVE) & (held >= 0)
+        if not done.any():
+            continue
+        host = {f: np.asarray(getattr(st, f)) for f in Lanes._fields}
+        if fin is None:
+            fin = {f: np.zeros((n,) + v.shape[1:], v.dtype) for f, v in host.items()}
+        for f, v in host.items():
+            fin[f][held[done]] = v[done]
+        held[done] = -1
+        k = min(int(done.sum()), n - nxt)
+        if k:
+            to = np.flatnonzero(done)[:k]
+            ids = np.full(nl, -1)
+            ids[to] = np.arange(nxt, nxt + k)
+            new = fresh(jax.random.fold_in(key_init, c + 1), ids)
+            m = jnp.asarray(ids >= 0)
+            st = Lanes(*[jnp.where(m.reshape((-1,) + (1,) * (a.ndim - 1)), b, a) for a, b in zip(st, new)])
+            held[to] = ids[to]
+            nxt += k
+            refills += k
+        if (held < 0).all():
+            break
+    else:
+        raise RuntimeError(f"{int((held >= 0).sum())} muons still live after {max_chunks} chunks")
+    em = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+    return fin, em, dict(chunks=c + 1, stream_weight=stream_weight(s), refills=refills,
+                         occupancy=float(fin["steps"].sum()) / ((c + 1) * chunk * nl),
                          fates={FATES[i]: int((fin["fate"] == i).sum()) for i in range(len(FATES))})
