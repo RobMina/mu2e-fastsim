@@ -442,10 +442,9 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     return f
 
 
-def finder_positions(dg, bars):
-    """Hit positions of the stock finder for designed bars: (x, y) = the counter centre along the width and the
-    thickness direction, in Mu2e coordinates of the sector's stock axes (CrvCoincidenceFinder uses the world
-    components); a tilted module uses its own (rotated) width and thickness axes with the same signs."""
+def finder_axes(dg, bars):
+    """The finder's (x, y) axes per bar [m, 3] each: the sector's width and thickness unit vectors with the signs of
+    its stock axes (finder_positions)."""
     bars = np.asarray(bars, np.int64)
     th = np.radians(dg.design.tilt_deg)
     A = dg.axes[dg.sector[bars]]                              # rows n_t, g_t, l (tilted)
@@ -453,8 +452,17 @@ def finder_positions(dg, bars):
     g0 = np.sin(th) * A[:, 0] + np.cos(th) * A[:, 1]
     sn = np.sign(n0[np.arange(len(bars)), np.abs(n0).argmax(1)])
     sg = np.sign(g0[np.arange(len(bars)), np.abs(g0).argmax(1)])
+    return sg[:, None] * A[:, 1], sn[:, None] * A[:, 0]
+
+
+def finder_positions(dg, bars):
+    """Hit positions of the stock finder for designed bars: (x, y) = the counter centre along the width and the
+    thickness direction, in Mu2e coordinates of the sector's stock axes (CrvCoincidenceFinder uses the world
+    components); a tilted module uses its own (rotated) width and thickness axes with the same signs."""
+    bars = np.asarray(bars, np.int64)
+    ax, ay = finder_axes(dg, bars)
     c = dg.center[bars]
-    return np.einsum("mi,mi->m", c, sg[:, None] * A[:, 1]), np.einsum("mi,mi->m", c, sn[:, None] * A[:, 0])
+    return np.einsum("mi,mi->m", c, ax), np.einsum("mi,mi->m", c, ay)
 
 
 def _slope_ok(gid, x, y, lo, hi, msd, ng):
@@ -474,14 +482,17 @@ def _slope_ok(gid, x, y, lo, hi, msd, ng):
     return ok & ~((smax - smin) > msd)
 
 
-def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min_pe, prism_positions="weighted"):
+def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min_pe, prism_positions="weighted",
+                  x_corr=None):
     """Finder cuts the k-of-N rule leaves out, per (track, sector) group of `groups` (sorted keys of grp): the slope
     test on the most-lit crossed counter of each layer (if it fails and more than k layers are crossed, the first or
     the last layer may be dropped, as the finder may choose k of N) times P(cluster PE >= min_pe), Poisson about
     the summed expected PE. lo, hi, msd, min_pe, k_grp per group. Returns the factor per group.
     Triangular prisms (no stock finder exists for them): a track crosses several prisms per layer, so the layer's hit
     position is the PE-weighted mean of their centres (prism_positions "weighted", as prism detectors reconstruct
-    it); "most_lit" keeps the stock rule (diagnostic: its position jumps between prisms and fails the slope cut)."""
+    it); "most_lit" keeps the stock rule (diagnostic: its position jumps between prisms and fails the slope cut).
+    x_corr: None, or [nbars] mm subtracted from each counter's finder x before the slope tests (fom.finder_x_correction:
+    a finder that knows the design's per-layer shifts)."""
     gi = np.searchsorted(groups, np.asarray(grp, np.int64))
     pet = np.asarray(pe_sides, np.float64).sum(1)
     order = np.lexsort((-pet, np.asarray(layer), gi))
@@ -500,6 +511,8 @@ def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min
         y = ya[rows]
     elif prism_positions not in ("weighted", "most_lit"):
         raise ValueError("prism_positions must be 'weighted' or 'most_lit'")
+    if x_corr is not None:                                      # the same layer shift for every counter of a layer
+        x = x - np.asarray(x_corr, np.float64)[np.asarray(bar)[rows]]
     g = gi[rows]
     ng = len(groups)
     nl = np.bincount(g, minlength=ng)
@@ -589,7 +602,7 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
     if finder is not None:
         pc = pc * finder_factor(grp, layer, finder["bar"], pe_sides, finder["dg"], ug, k_g, cut_g["min_slope"],
                                 cut_g["max_slope"], cut_g["max_slope_diff"], cut_g["min_pe"],
-                                finder.get("prism_positions", "weighted"))
+                                finder.get("prism_positions", "weighted"), finder.get("x_corr"))
     if timing is not None:
         win = np.asarray(timing["window"], np.float64)
         if group is None:

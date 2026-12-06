@@ -162,3 +162,51 @@ def test_stockcmp_by_chord_closes_on_the_model_itself(counters, dtype):
         assert b["pe_ratio"] == pytest.approx(1.0, rel=tol)
     for s in out["sectors"].values():
         assert sum(b["rows"] for b in s["by_chord"]) >= sum(r["rows"] for r in s["pe"]) > 0
+
+
+def test_finder_correction_is_the_departure_from_the_stock_offset(counters):
+    nominal = M.build(M.Design(), counters)
+    assert not F.finder_x_correction(nominal, counters).any()
+    stock = M.build(M.Design(layer_offset=42.0), counters)
+    np.testing.assert_allclose(F.finder_x_correction(stock, counters), 0.0, atol=1e-12)
+    d = M.Design(layer_shifts=(0.0, 30.0, 30.0, 0.0))
+    dg = M.build(d, counters)
+    corr = F.finder_x_correction(dg, counters)
+    u = np.array([0.0, 30.0, 30.0, 0.0]) - 42.0 * np.arange(4)
+    np.testing.assert_allclose(np.abs(corr), np.abs(u[dg.layer]), atol=1e-12)   # offsetDirection on the width axis
+    # removing it puts the layers back on the stock steps: the finder x of layer j moves by j x 42 x (sign)
+    x, _ = V.finder_positions(dg, np.arange(dg.nbars))
+    x0, _ = V.finder_positions(stock, np.arange(stock.nbars))
+    np.testing.assert_allclose(x - corr, x0, atol=1e-9)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_finder_arms(counters, dtype):
+    mu = _muons(3000, seed=25)
+    cfg = F.FomConfig(extra_pe_thresholds=(12.0,), finder_arms=("corrected", "off"), keep_p_miss=True)
+    nom = F.evaluate(M.Design(), mu, _ctx(counters), cfg, dtype=dtype)
+    pe = nom["inefficiency_pe"]
+    assert set(pe) == {"12", "design|corrected", "12|corrected", "design|off", "12|off"}
+    # nothing to correct on the nominal design
+    assert pe["design|corrected"]["inefficiency"] == nom["inefficiency"]
+    assert pe["12|corrected"]["inefficiency"] == pe["12"]["inefficiency"]
+    for d in (M.Design(), M.Design(layer_shifts=(0.0, 30.0, 30.0, 0.0)), M.Design(layer_offset=9.0)):
+        r = F.evaluate(d, mu, _ctx(counters), cfg, dtype=dtype)
+        q = r["p_miss"]
+        for t in ("design", "12"):
+            # without the finder cuts no muon is missed more often (finder_factor <= 1)
+            assert np.all(q[f"{t}|off"] <= q[t] + 1e-6) and np.all(q[f"{t}|off"] <= q[f"{t}|corrected"] + 1e-6)
+    with pytest.raises(ValueError):
+        F.evaluate(M.Design(), mu, _ctx(counters), F.FomConfig(finder_arms=("wide",)), dtype=dtype)
+
+
+def test_corrected_finder_of_a_pattern_sees_the_stock_slopes(counters):
+    """The corrected finder's slopes for a V are those of the stock offset: a muon crossing the same counters by index
+    has the same corrected x in both."""
+    d = M.Design(layer_shifts=(0.0, 30.0, 30.0, 0.0))
+    dg, st = M.build(d, counters), M.build(M.Design(), counters)
+    assert dg.nbars == st.nbars and np.array_equal(dg.layer, st.layer)
+    x, y = V.finder_positions(dg, np.arange(dg.nbars))
+    xs, ys = V.finder_positions(st, np.arange(st.nbars))
+    np.testing.assert_allclose(x - F.finder_x_correction(dg, counters), xs, atol=1e-9)
+    np.testing.assert_allclose(y, ys, atol=1e-9)

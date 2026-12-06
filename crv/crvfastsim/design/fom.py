@@ -11,7 +11,8 @@
                      with FomConfig.cost_weights their weighted mean (sum w_k term_k / sum w_k), e.g. by price;
   inefficiency_pe    with FomConfig.extra_pe_thresholds: the inefficiency (and its per-sector split) at each listed
                      threshold, one PE threshold in every sector, on the same crossings and expected PE (the
-                     deadtime and the other figures stay at the design's thresholds).
+                     deadtime and the other figures stay at the design's thresholds); with FomConfig.finder_arms
+                     also each threshold ("design" or the value) with each finder arm, labelled "<threshold>|<arm>".
 With FomConfig.keep_p_miss the result also carries ``p_miss``: {label: float32 [n] P_miss per muon, NaN for the
 muons that stop}, label "design" for the design's thresholds and the threshold for each extra one, for paired
 comparisons of designs on the same muons (not JSON: pop it before writing).
@@ -77,6 +78,10 @@ class FomConfig:
     extra_pe_thresholds: tuple = ()   # PE thresholds (one value in every sector) also scored for the inefficiency
                                       # (``inefficiency_pe``), on the same crossings
     keep_p_miss: bool = False  # return the per-muon P_miss arrays (``p_miss``) for paired comparisons
+    finder_arms: tuple = ()    # extra finder variants scored on the same crossings at every threshold
+                               # (``inefficiency_pe`` labels "<threshold>|<arm>"): "corrected" = a finder that removes
+                               # the design's per-layer shifts relative to the stock offset before its slope tests
+                               # (finder_x_correction), "off" = no slope or cluster-PE cuts (k-of-N only)
 
 
 def proxy_entry_t(origin, direction, proxy=PROXY):
@@ -183,6 +188,31 @@ def finder_config(dg, cuts, bars, prism_positions="weighted"):
                 max_slope=np.array([cuts[n].max_slope for n in names], float),
                 max_slope_diff=np.array([cuts[n].max_slope_diff for n in names], float),
                 min_pe=np.array([cuts[n].min_cluster_pes for n in names], float))
+
+
+FINDER_ARMS = ("corrected", "off")   # FomConfig.finder_arms (fom docstring)
+
+
+def finder_x_correction(dg, counters, parent=None):
+    """[nbars] mm to subtract from each counter's finder x (veto.finder_factor x_corr): the design's departure of
+    layer j from the stock uniform offset, (s_j - j x crs.layerOffset) along the sector's offsetDirection, projected
+    on the finder's x axis. The corrected finder sees the layer-to-layer slopes it was tuned on with the stock offset,
+    for any shift pattern or uniform offset; zero for the nominal design and for sectors without an offset direction.
+    parent: {sector: stock sector} for the fillers of a placed layout."""
+    from . import gaps as GP
+    from . import layout as L
+    corr = np.zeros(dg.nbars)
+    if not M.has_offset(dg.design):
+        return corr
+    c = GP.stock_config(counters)
+    sh = np.asarray(L.layer_shifts(c, dg.design), float)
+    u = sh - np.arange(len(sh)) * float(c["crs.layerOffset"])
+    ax, _ = V.finder_axes(dg, np.arange(dg.nbars))
+    for s, name in enumerate(dg.sector_names):
+        odir = np.asarray(c[f"crs.offsetDirection{(parent or {}).get(name, name)}"], float)
+        b = np.flatnonzero(dg.sector == s)
+        corr[b] = u[np.minimum(dg.layer[b], len(u) - 1)] * (ax[b] @ odir)
+    return corr
 
 
 def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None):
@@ -448,11 +478,20 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     tcfg = None if tw is None else timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, groups, tw,
                                                  cfg.prism_finder_positions)
 
-    def p_miss_at(th):
-        return V.p_miss(n, idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, th, k, fcfg, gidx,
+    def p_miss_at(th, finder=fcfg):
+        return V.p_miss(n, idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, th, k, finder, gidx,
                         tcfg)
 
     pm, (gt, gs, pc) = p_miss_at(thr)
+    arms = {}
+    for arm in cfg.finder_arms:
+        if arm not in FINDER_ARMS:
+            raise ValueError(f"finder_arms: {arm!r} is not one of {FINDER_ARMS}")
+        if arm == "off":
+            arms[arm] = None
+        else:
+            base = fcfg or finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions)
+            arms[arm] = dict(base, x_corr=finder_x_correction(dg, ctx.counters, parent))
     covered = np.zeros(n, bool)
     covered[idx[:, 0]] = True
     ymax = np.full(n, -np.inf)
@@ -470,6 +509,10 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     pms = {"design": pm}
     for t in cfg.extra_pe_thresholds:
         pms[f"{float(t):g}"] = p_miss_at(np.full_like(thr0, float(t)))[0]
+    for arm, fa in arms.items():
+        pms[f"design|{arm}"] = p_miss_at(thr, fa)[0]
+        for t in cfg.extra_pe_thresholds:
+            pms[f"{float(t):g}|{arm}"] = p_miss_at(np.full_like(thr0, float(t)), fa)[0]
     extra = {lab: dict(inefficiency=float(q[live].mean()) if live.any() else float("nan"),
                        inefficiency_err=float(q[live].std(ddof=1) / np.sqrt(nl_)) if nl_ > 1 else float("nan"),
                        inefficiency_sector={nm: float(q[(top == s) & live].sum() / nl_) for s, nm in enumerate(names)})

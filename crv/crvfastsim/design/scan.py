@@ -5,7 +5,8 @@ python -m crvfastsim.design.scan --designs points.json --pe-thresholds 8 12 --re
 points.json: a list of {"label": str, "design": ["knob=value", ...]} (the kit's --design words, kit_task.design_dict).
 Every point is scored with the same set-up as one kit job (kit_task.setup: muons, optics, placement, coincidence
 grouping, time window) and FomConfig.extra_pe_thresholds, so each point also reports its inefficiency at one PE
-threshold in every sector for each listed value. The reference points (--refs, default the first) keep their per-muon
+threshold in every sector for each listed value, and with --finder-arms each threshold with each finder variant
+(labels "<threshold>|corrected" or "|off"). The reference points (--refs, default the first) keep their per-muon
 P_miss in memory (they are scored first); every point then gets, for each reference and each threshold label
 ("design" or the value), the paired inefficiency difference mean(P_miss - P_miss_ref) over the muons that reach the
 CE-like region in both, with its paired standard error. Same muons in every point, so the paired error is the one that
@@ -71,6 +72,8 @@ def main(argv=None):
     p.add_argument("--designs", required=True, help="JSON list of {label, design: [knob=value, ...]}")
     p.add_argument("--pe-thresholds", type=float, nargs="*", default=[],
                    help="extra PE thresholds, one value in every sector (FomConfig.extra_pe_thresholds)")
+    p.add_argument("--finder-arms", nargs="*", default=[], choices=("corrected", "off"),
+                   help="extra finder variants on the same crossings at every threshold (FomConfig.finder_arms)")
     p.add_argument("--refs", nargs="*", default=None, help="labels of the reference points (default: the first)")
     p.add_argument("--save-p-miss", action="store_true", help="write p_miss_<label>.npz per point")
     a = p.parse_args(argv)
@@ -85,7 +88,8 @@ def main(argv=None):
         raise SystemExit(f"scan: reference labels not in the points: {sorted(missing)}")
     designs = [M.Design(**KT.design_dict(pt["design"])) for pt in points]     # all validated before any scoring
     ctx, cfg, muons = KT.setup(a)
-    cfg = dataclasses.replace(cfg, extra_pe_thresholds=tuple(a.pe_thresholds), keep_p_miss=True)
+    cfg = dataclasses.replace(cfg, extra_pe_thresholds=tuple(a.pe_thresholds), finder_arms=tuple(a.finder_arms),
+                              keep_p_miss=True)
     dtype = np.float64 if a.dtype == "float64" else np.float32
     order = [labels.index(r) for r in refs_wanted] + [i for i, lab in enumerate(labels) if lab not in refs_wanted]
     refs, rows, t0 = {}, {}, time.perf_counter()
