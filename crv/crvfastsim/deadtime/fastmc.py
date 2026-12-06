@@ -319,11 +319,12 @@ def coinc_table(outs, geom):
     lay = np.asarray(geom.layer, np.int64)[bar]
     side = np.asarray(P["sipm"], np.int64)[j] % 2
     pe = np.asarray(P["pe"], float)[j]
-    pel = np.zeros((ncl, 4))
+    nl = max(4, int(np.max(geom.layer)) + 1)     # designs may have more than 4 layers
+    pel = np.zeros((ncl, nl))
     np.add.at(pel, (mcl, lay), pe)
-    pes = np.zeros((ncl, 8))
+    pes = np.zeros((ncl, 2 * nl))
     np.add.at(pes, (mcl, lay * 2 + side), pe)
-    lh = np.zeros((ncl, 4), bool)
+    lh = np.zeros((ncl, nl), bool)
     lh[mcl, lay] = True
     firstbar = np.full(ncl, -1, np.int64)
     firstbar[mcl[::-1]] = bar[::-1]
@@ -369,6 +370,33 @@ def _pools_from_manifest(path):
     return out
 
 
+def _ladder_rep(lad):
+    return {k: dict(total=v["total"], err=v["err"], err_bunch=v["err_bunch"], sector=v["sector"],
+                    sector_err=v["sector_err"]) for k, v in lad.items()}
+
+
+def _design_setup(a):
+    """(design geometry, fom.Context, OpticsConfig, DesignResponse) of --design on the run configuration's counters."""
+    from crvfastsim import runconfig
+    from ..design import fom as F
+    from ..design import module as M
+    from ..design import optics as O
+    from . import designmc as DM
+    rc = runconfig.REGISTRY[a.rc]
+    spec = a.design or "nominal"
+    if spec == "nominal":
+        fields = {}
+    else:
+        p = Path(spec)
+        fields = json.loads(p.read_text() if p.exists() else spec)
+    design = M.Design(**fields)
+    ctx = F.Context(counters=rc.counters, sectors=dict(rc.sectors), cuts=dict(rc.cuts),
+                    native_lookup_dir=a.native_lookup_dir)
+    dg = M.build(design, ctx.counters, {n: s.yield_per_mev for n, s in ctx.sectors.items()})
+    optics = O.OpticsConfig(photon_yield_scale=rc.photon_yield_scale, table_mode=a.table_mode)
+    return dg, ctx, optics, DM.DesignResponse(**json.loads(a.design_response))
+
+
 def _precision():
     """The device precision module through mu2efastsim, so MU2EFS_DEVICE_FLOAT applies (importing
     hepsimkernels.precision first reads the unprefixed setting and fixes float32 for the whole process)."""
@@ -392,6 +420,12 @@ def main(argv=None):
     ap.add_argument("--save-coinc", type=Path)
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--design", help="design.module.Design fields as JSON (a file or inline), or 'nominal': also "
+                                     "run the per-design deposit response (designmc) on the same mixed bunches")
+    ap.add_argument("--design-only", action="store_true", help="skip the full chain (designs off the stock layout)")
+    ap.add_argument("--design-response", default="{}", help="designmc.DesignResponse fields as JSON")
+    ap.add_argument("--table-mode", default="scaled", help="design optics: scaled stock tables or native tables")
+    ap.add_argument("--native-lookup-dir", default=None)
     a = ap.parse_args(argv)
     precision = _precision()
     approx = Approximations(pool_mode=a.pool_mode, thermal_noise=not a.no_thermal,
@@ -400,8 +434,10 @@ def main(argv=None):
     pools = _pools_from_manifest(a.pools)
     t_load = time.perf_counter() - t0
     t0 = time.perf_counter()
-    env = setup(a.rc, approx)
+    env = None if a.design_only else setup(a.rc, approx)
     t_setup = time.perf_counter() - t0
+    dsn = _design_setup(a) if (a.design or a.design_only) else None
+    dparts, dtimers, kept, tot_e = [], {}, 0.0, 0.0
     rng = np.random.default_rng(a.seed)
     law = StockLaw()
     parts, n_steps, t_mix, t_resp, timers, cursor, inten_all, mult_all = [], 0, 0.0, 0.0, {}, None, [], []
@@ -423,36 +459,72 @@ def main(argv=None):
                               "steps_per_bunch_q": np.quantile(per, [0.1, 0.5, 0.9, 1.0]).tolist(),
                               "donors_mean": mult.mean(0).round(1).tolist(), "max_rss_gb": round(_rss_gb(), 2)}),
                   flush=True)
-        c = respond(steps, tm, env, a.seed + b0, a.chunk, timers, a.verbose)
+        c = respond(steps, tm, env, a.seed + b0, a.chunk, timers, a.verbose) if env is not None else None
         t_resp += time.perf_counter() - t0
-        c["ev"] = c["ev"] + b0
-        parts.append(c)
-        print(json.dumps({"bunches_done": b1, "coinc": int(len(c["ev"])), "response_s": round(t_resp, 1),
+        if c is not None:
+            c["ev"] = c["ev"] + b0
+            parts.append(c)
+        if dsn is not None:
+            from . import designmc as DM
+            from . import rebin as RB
+            t0 = time.perf_counter()
+            dg, ctx, optics, dcfg = dsn
+            drng = np.random.default_rng(np.random.SeedSequence([a.seed, b0, 1]))
+            cd, cov = DM.respond(steps, tm, dg, ctx, optics, drng, dcfg, a.chunk, timers=dtimers)
+            e = float(np.sum(steps["edep"]))
+            kept, tot_e = kept + cov * e, tot_e + e
+            dtimers["response_s"] = dtimers.get("response_s", 0.0) + time.perf_counter() - t0
+            cd["ev"] = cd["ev"] + b0
+            dparts.append(cd)
+        print(json.dumps({"bunches_done": b1, "coinc": int(len(c["ev"])) if c is not None else None,
+                          **({"design_coinc": int(len(dparts[-1]["ev"])), "design_s": round(dtimers["response_s"], 1)}
+                             if dsn is not None else {}),
+                          "response_s": round(t_resp, 1),
                           "max_rss_gb": round(_rss_gb(), 2),
                           **({"stages_s": {k: round(v, 1) for k, v in timers.items()
                                            if k.endswith("_s") and isinstance(v, float)}} if a.verbose else {})}),
               flush=True)
-    coinc = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
     t_trk = np.load(a.tracks)["t_trk"]
-    lad, names, coinc = deadtime_ladder(coinc, a.bunches, t_trk, rng, env[0].counters, approx)
+    from crvfastsim import runconfig
+    counters = runconfig.REGISTRY[a.rc].counters
+    if parts:
+        coinc = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+        lad, names, coinc = deadtime_ladder(coinc, a.bunches, t_trk, np.random.default_rng([a.seed, 2]), counters,
+                                            approx)
     inten = np.concatenate(inten_all)
     mult = np.concatenate(mult_all)
     rep = dict(bunches=a.bunches, rc=a.rc, precision=precision.NAME, approximations=dataclasses.asdict(approx),
-               seed=a.seed, steps=n_steps, steps_per_bunch=n_steps / a.bunches, coinc=int(len(coinc["ev"])),
+               seed=a.seed, steps=n_steps, steps_per_bunch=n_steps / a.bunches,
                intensity_mean=float(inten.mean()), donors_per_bunch=dict(zip(STREAMS, mult.mean(0).tolist())),
                pool_events={s: int(sum(p.nevents for p in v)) for s, v in pools.items()},
-               timing_s=dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp),
-               bunches_per_s_response=a.bunches / t_resp if t_resp else None, stages=timers,
-               coinc_per_bunch=per_bunch_rates(coinc, a.bunches, names),
-               unassigned=float(np.mean(coinc["sector"] < 0)) if len(coinc["sector"]) else 0.0,
-               ladder={k: dict(total=v["total"], err=v["err"], err_bunch=v["err_bunch"], sector=v["sector"],
-                               sector_err=v["sector_err"]) for k, v in lad.items()})
+               timing_s=dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp))
+    if parts:
+        rep.update(coinc=int(len(coinc["ev"])), bunches_per_s_response=a.bunches / t_resp if t_resp else None,
+                   stages=timers, coinc_per_bunch=per_bunch_rates(coinc, a.bunches, names),
+                   unassigned=float(np.mean(coinc["sector"] < 0)) if len(coinc["sector"]) else 0.0,
+                   ladder=_ladder_rep(lad))
+    if dsn is not None:
+        dc = {k: np.concatenate([p[k] for p in dparts]) for k in dparts[0]}
+        dlad, dnames, dc = deadtime_ladder(dc, a.bunches, t_trk, np.random.default_rng([a.seed, 2]), counters, approx)
+        rep["design"] = dict(design=dataclasses.asdict(dsn[0].design), response=dataclasses.asdict(dsn[3]),
+                             table_mode=a.table_mode, coverage=kept / tot_e if tot_e > 0 else None,
+                             coinc=int(len(dc["ev"])), stages=dtimers,
+                             bunches_per_s_response=a.bunches / dtimers["response_s"],
+                             coinc_per_bunch=per_bunch_rates(dc, a.bunches, dnames),
+                             unassigned=float(np.mean(dc["sector"] < 0)) if len(dc["sector"]) else 0.0,
+                             ladder=_ladder_rep(dlad))
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(rep, indent=1, default=lambda x: x.item() if hasattr(x, "item") else str(x)))
-    if a.save_coinc:
+    if a.save_coinc and parts:
         np.savez_compressed(a.save_coinc, n=a.bunches, **{k: v for k, v in coinc.items()})
-    print(json.dumps({k: rep[k] for k in ("bunches", "steps_per_bunch", "coinc", "bunches_per_s_response")}))
-    print(json.dumps({k: v["total"] for k, v in rep["ladder"].items()}))
+    if a.save_coinc and dsn is not None:
+        np.savez_compressed(a.save_coinc.with_name(a.save_coinc.stem + "_design.npz"), n=a.bunches, **dc)
+    print(json.dumps({k: rep.get(k) for k in ("bunches", "steps_per_bunch", "coinc", "bunches_per_s_response")}))
+    if parts:
+        print(json.dumps({k: v["total"] for k, v in rep["ladder"].items()}))
+    if dsn is not None:
+        print(json.dumps({"design": {k: v["total"] for k, v in rep["design"]["ladder"].items()},
+                          "coverage": rep["design"]["coverage"], "coinc": rep["design"]["coinc"]}))
 
 
 if __name__ == "__main__":

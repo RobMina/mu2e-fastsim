@@ -1,0 +1,164 @@
+"""Per-design deadtime MC (deadtime.designmc): finder geometry of a design equals the stock finder's on the nominal
+layout, deposit PE adds up to the chord model, pulse merging and timing, and an end-to-end coincidence."""
+import numpy as np
+import pytest
+
+from crvfastsim import geometry as G
+from crvfastsim import onspill
+from crvfastsim.deadtime import designmc as D
+from crvfastsim.design import fom as F
+from crvfastsim.design import module as M
+from crvfastsim.design import optics as O
+from crvfastsim.reco import coinc as C
+from crvfastsim.response import photons as PH
+
+COUNTERS = """
+vector<string> crs.sectorNames = {"A", "B"};
+int crs.nLayers = 4;
+double crs.scintillatorBarThickness = 19.80;
+double crs.scintillatorBarWidth = 51.34;
+double crs.layerOffset = 42;
+double crs.gapLarge = 0.2;
+double crs.gapSmall = 0.0;
+double crs.gapBetweenModules = 3.66;
+vector<double> crs.gapBetweenLayers = {9.525, 9.525, 9.525};
+string crs.absorberMaterialName = "G4_Al";
+vector<double> crs.layerDirectionA = {0, 1, 0};
+vector<double> crs.gapDirectionA = {0, 0, 1};
+vector<double> crs.offsetDirectionA = {0, 0, -1};
+double crs.scintillatorBarLengthA = 3000;
+int crs.nModulesA = 3;
+int crs.nCountersPerModuleA = 16;
+vector<double> crs.firstCounterA = {0, 3000, 0};
+int crs.sectorTypeA = 3;
+int crs.precedingSectorForA = -1;
+bool crs.sipmsAtSide0A = true;
+bool crs.sipmsAtSide1A = true;
+vector<double> crs.layerDirectionB = {0, 1, 0};
+vector<double> crs.gapDirectionB = {0, 0, 1};
+vector<double> crs.offsetDirectionB = {0, 0, -1};
+double crs.scintillatorBarLengthB = 3000;
+int crs.nModulesB = 2;
+int crs.nCountersPerModuleB = 16;
+vector<double> crs.firstCounterB = {0, 3000, 2600};
+int crs.sectorTypeB = 3;
+int crs.precedingSectorForB = 0;
+bool crs.sipmsAtSide0B = true;
+bool crs.sipmsAtSide1B = false;
+"""
+
+
+@pytest.fixture
+def counters(tmp_path):
+    p = tmp_path / "crv_counters_test.txt"
+    p.write_text(COUNTERS)
+    return str(p)
+
+
+def _table(name="3000_0", reflector=0, length=3000.0):
+    ex = np.linspace(0, 9.64, 5)
+    ey = np.linspace(-25.42, 25.42, 9)
+    ez = np.linspace(-length / 2, length / 2, 31)
+    zc = 0.5 * (ez[1:] + ez[:-1]) + length / 2
+    prob = np.ones((4, 8, 30)) * 0.0005 * np.exp(-zc / 4000.0)[None, None, :]
+    return O.TableModel(name, prob, ex, ey, ez, (9.64, 25.42, length / 2), 4000.0, reflector)
+
+
+def _ctx(counters):
+    sec = {"A": PH.SectorConfig("3000_0", 0, 30482.0), "B": PH.SectorConfig("3000_1", 1, 30482.0)}
+    cuts = {n: C.SectorCuts(8, 10, 20, -6, 6, 3, 3, 0, 250, 0) for n in sec}
+    ctx = F.Context(counters=counters, sectors=sec, cuts=cuts)
+    ctx.tables = {"3000_0": _table(), "3000_1": _table("3000_1", 1)}
+    return ctx
+
+
+def test_sector_geom_equals_stock_finder_geometry(counters):
+    dg = M.build(M.Design(), counters)
+    got = D.sector_geom(dg, counters)
+    geo = G.from_offline_config(counters)
+    ref = C.sector_geom(geo, G.parse_simpleconfig(open(counters).read()))
+    assert got.sector_names == ref.sector_names
+    for k in ("sector", "layer", "counter_in_type", "length_dir", "sector_type", "sipms_side0", "sipms_side1"):
+        assert np.array_equal(np.asarray(getattr(got, k)), np.asarray(getattr(ref, k))), k
+    for k in ("x", "y", "pos", "pos_side0", "pos_side1"):
+        np.testing.assert_allclose(getattr(got, k), getattr(ref, k), atol=1e-6, err_msg=k)
+
+
+def test_deposit_pe_adds_up_to_the_chord_model(counters):
+    """A chord through one counter cut into 8 deposits (dE/dx x piece length) gives the chord's expected PE."""
+    from mu2efastsim import eloss, materials
+    ctx = _ctx(counters)
+    dg = M.build(M.Design(), counters)
+    bar = 5
+    s = dg.sector[bar]
+    h = dg.halflen[bar]
+    a_loc = np.array([-h[0] * 0.999, 3.0, 400.0])
+    b_loc = np.array([h[0] * 0.999, -2.0, 420.0])
+    p = 1500.0
+    ref = F.sector_pe(dg, ctx, np.array([[0, bar]]), np.concatenate([a_loc, b_loc])[None], np.array([p]),
+                      O.OpticsConfig(), np.float64)
+    f = (np.arange(8) + 0.5) / 8
+    loc = a_loc[None] + f[:, None] * (b_loc - a_loc)[None]
+    world = dg.center[bar] + loc @ dg.axes[s]
+    dedx = float(eloss.dedx_restricted(materials.POLYSTYRENE, np.array([p]), np.inf)[0])
+    seg = np.linalg.norm(b_loc - a_loc) / 8
+    pieces = dict(bar=np.full(8, bar), x=world[:, 0], y=world[:, 1], z=world[:, 2], edep=np.full(8, dedx * seg))
+    pe, delay = D.deposit_pe(pieces, dg, ctx, O.OpticsConfig())
+    np.testing.assert_allclose(pe.sum(0), ref[0], rtol=2e-3)
+    assert (delay[:, 0] > 0).all() and (delay[:, 1] > 0).all()
+
+
+def _timing(n, mc=-210.0, reco=-210.3):
+    keys = np.stack([np.zeros(n, int), np.zeros(n, int), np.arange(n)], 1)
+    return onspill.EventTiming(keys, np.full(n, mc), np.full(n, reco), np.full(n, 68.0))
+
+
+def test_make_pulses_merging_window_and_timing():
+    pieces = dict(event=np.array([0, 0, 0, 0, 1, 0]), bar=np.array([3, 3, 3, 3, 3, 4]),
+                  t=np.array([500.0, 505.0, 520.0, 600.0, 500.0, 50.0]))
+    pe = np.array([[1e4, 0], [1e4, 0], [1e4, 0], [1e4, 0], [1e4, 0], [1e4, 0]])
+    delay = np.zeros((6, 2))
+    P = D.make_pulses(pieces, pe, delay, _timing(2), np.random.default_rng(1), D.DesignResponse(merge_ns=20.0))
+    # event 0 bar 3: {500, 505, 520} one pulse, {600} a second; bar 4 at 50 - 210 folds to 1535 > 1500: gated out
+    assert P["ev"].tolist() == [0, 0, 1] and P["bar"].tolist() == [3, 3, 3] and P["sipm"].tolist() == [0, 0, 0]
+    np.testing.assert_allclose(P["time"][0], (500 + 505 + 520) / 3 - 210 + 210.3, rtol=1e-12)
+    np.testing.assert_allclose(P["time"][1], 600 - 210 + 210.3)
+    assert abs(P["pe"][0] / 3e4 - 1) < 0.05 and abs(P["pe"][1] / 1e4 - 1) < 0.05
+    assert P["idx"].tolist() == [0, 1, 0]
+
+
+def test_respond_finds_the_four_layer_crossing(counters):
+    """Steps of one vertical particle through the four layers of a sector A counter column -> one coincidence; the
+    same steps 3 m away (outside every counter) -> coverage drops, no coincidence."""
+    ctx = _ctx(counters)
+    dg = M.build(M.Design(), counters)
+    col = np.flatnonzero((dg.sector == 0) & (dg.module == 1) & (dg.counter == 20))
+    rows = []
+    for b in col:
+        c = dg.center[b]
+        rows.append((c[0], c[1] + 9.0, c[2] + 3.0, c[0], c[1] - 9.0, c[2] + 3.0, 700.0, 700.1, 6.0, 0))
+    rows += [(r[0] + 3000, r[1], r[2], r[3] + 3000, r[4], r[5], r[6], r[7], r[8], 1) for r in rows]
+    a = np.array(rows)
+    steps = {k: a[:, i] for i, k in enumerate(("x0", "y0", "z0", "x1", "y1", "z1", "t0", "t1", "edep"))}
+    steps["event"] = a[:, 9].astype(np.int64)
+    tab, cov = D.respond(steps, _timing(2), dg, ctx, O.OpticsConfig(), np.random.default_rng(3), use_jax=False)
+    assert cov == pytest.approx(0.5)
+    assert tab["ev"].tolist() == [0]
+    assert tab["nlayers"][0] == 4 and tab["stype"][0] == 3
+    assert 600.0 < tab["time"][0] < 800.0
+
+
+@pytest.mark.parametrize("profile", ["rect", "triangle"])
+def test_locate_points_near_counter_ends(counters, profile):
+    """Points anywhere along metres-long counters, ends included, map to their counter (candidates from length
+    samples, not counter centres)."""
+    from crvfastsim.deadtime import rebin as R
+    dg = M.build(M.Design(profile=profile), counters)
+    rng = np.random.default_rng(9)
+    b = np.repeat(np.arange(dg.nbars), 3)
+    u = np.stack([rng.uniform(-0.2, 0.2, len(b)), rng.uniform(-0.2, 0.2, len(b)),
+                  rng.choice([-0.995, -0.5, 0.5, 0.995], len(b))], 1)
+    if profile == "triangle":       # stay inside the prism: near the centroid line across, any position along
+        u[:, :2] *= 0.3
+    pts = dg.center[b] + np.einsum("ni,nij->nj", u * dg.halflen[b], dg.axes[dg.sector[b]])
+    assert (R.locate(dg, pts) == b).all()

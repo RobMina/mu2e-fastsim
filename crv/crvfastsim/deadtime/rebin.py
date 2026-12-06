@@ -17,16 +17,41 @@ import numpy as np
 
 
 
+SAMPLE_MM = 100.0   # spacing of the candidate sample points along each counter's length
+
+
+def _samples(dg, step=SAMPLE_MM):
+    """Points along every counter's length axis (spacing <= step, ends included) and the counter of each point. A
+    point in a counter lies within step / 2 along the length (and its half width and thickness across) of one of its
+    counter's samples, so counter centres alone (metres apart on long counters) are not used as candidates."""
+    L = dg.halflen[:, 2]
+    n = np.maximum(np.ceil(2 * L / step).astype(np.int64), 1) + 1
+    bar = np.repeat(np.arange(dg.nbars), n)
+    first = np.r_[0, np.cumsum(n)[:-1]]
+    f = (np.arange(len(bar)) - np.repeat(first, n)) / np.repeat(n - 1, n).clip(1) * 2 - 1      # -1 .. 1
+    f = np.where(np.repeat(n, n) == 1, 0.0, f)
+    ldir = dg.axes[dg.sector[bar], 2]
+    return dg.center[bar] + (f * L[bar])[:, None] * ldir, bar
+
+
 def _candidates(dg, pts, k):
+    """[n, k'] candidate counters of each point: the counters of its k nearest length samples (repeats allowed)."""
     from scipy.spatial import cKDTree
-    tree = cKDTree(dg.center)
-    kk = min(k, dg.nbars)
+    key = id(dg)
+    cache = _candidates.__dict__.setdefault("cache", {})
+    if key not in cache or cache[key][0] is not dg:
+        sp, sb = _samples(dg)
+        cache.clear()
+        cache[key] = (dg, cKDTree(sp), sb)
+    _, tree, sb = cache[key]
+    kk = min(k, len(sb))
     _, idx = tree.query(pts, k=kk)
-    return idx.reshape(len(pts), kk)
+    return sb[idx.reshape(len(pts), kk)]
 
 
-def locate(dg, pts, k=8, dtype=np.float64):
-    """[n] design counter containing each Mu2e point [n, 3] (-1: none). The k nearest counter centres are tested."""
+def locate(dg, pts, k=16, dtype=np.float64):
+    """[n] design counter containing each Mu2e point [n, 3] (-1: none). The counters of the k nearest length samples
+    (_samples) are tested."""
     pts = np.asarray(pts, dtype)
     out = np.full(len(pts), -1, np.int64)
     if len(pts) == 0:
@@ -52,7 +77,7 @@ def locate(dg, pts, k=8, dtype=np.float64):
     return out
 
 
-def rebin(steps, dg, m=4, k=8, dtype=np.float64):
+def rebin(steps, dg, m=4, k=16, dtype=np.float64):
     """Steps re-assigned to dg's counters. steps: dict of arrays x0, y0, z0, x1, y1, z1, t0, t1, edep and any per-step
     keys to carry (e.g. ev, sp, pdg). Returns (pieces dict with bar, sector, layer, x, y, z, t, edep and the carried
     keys, coverage = kept / total energy)."""
@@ -80,7 +105,7 @@ def rebin(steps, dg, m=4, k=8, dtype=np.float64):
     return out, (float(out["edep"].sum()) / tot if tot > 0 else float("nan"))
 
 
-def coverage(steps, dg, m=4, k=8, by_sector_of=None):
+def coverage(steps, dg, m=4, k=16, by_sector_of=None):
     """Fraction of stock deposit energy that lands in dg's counters, in total and per stock sector (by_sector_of
     [nsteps]: stock sector name of each step)."""
     pieces, tot = rebin(steps, dg, m, k)
