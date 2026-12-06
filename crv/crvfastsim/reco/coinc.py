@@ -312,9 +312,36 @@ def _attach_opposite_side_pulses(clusters, hits, max_dt):
         clusters[cluster].append(hits[candidate])
 
 
-def find_event(pulses, G, status, cfg=FinderConfig(), vectorized=False):
+def _pe_filter_vec(H, side, chunk=4_000_000):
+    """The hits of one side of H that pass the adjacent-counter PE threshold (vectorised twin of the loop in
+    find_event, same result: each sum adds the same PE values in the same collection order)."""
+    sel = [h for h in H if h["side"] == side]
+    if not sel:
+        return []
+    lay = np.array([h["layer"] for h in sel])
+    cnt = np.array([h["counter"] for h in sel])
+    t = np.array([h["t"] for h in sel])
+    pe = np.array([h["pe"] for h in sel])
+    mdt = np.array([h["cuts"].max_dt_adjacent for h in sel])
+    thr = np.array([h["cuts"].pe_threshold for h in sel])
+    n = len(sel)
+    keep = np.zeros(n, bool)
+    step = max(1, chunk // n)
+    for a in range(0, n, step):
+        b = min(a + step, n)
+        near = (lay[None, :] == lay[a:b, None]) & (np.abs(t[None, :] - t[a:b, None]) <= mdt[a:b, None])
+        d = cnt[None, :] - cnt[a:b, None]
+        # sequential (cumulative) sums in collection order: x + 0.0 is exact, so the last element is the loop's sum
+        sums = [np.cumsum(np.where(near & (d == k), pe[None, :], 0.0), axis=1)[:, -1] for k in (0, -1, 1)]
+        same, adj1, adj2 = sums
+        keep[a:b] = (same + adj1 >= thr[a:b]) | (same + adj2 >= thr[a:b])
+    return [h for h, k in zip(sel, keep) if k]
+
+
+def find_event(pulses, G, status, cfg=FinderConfig(), vectorized=False, types=None):
     """pulses: dict of arrays for ONE event in collection order (idx, bar, sipm, time, pe, seq). Returns cluster rows.
-    vectorized: numpy-broadcast combination check (same result; for the large events the JAX twin hands back)."""
+    vectorized: numpy-broadcast PE filter and combination check (same result; for the large events the JAX twin hands
+    back). types: only these sector types (the finder is independent per sector type); None for all."""
     check = _check_coincidence_vec if vectorized else _check_coincidence
     lim = _type_limits(G, cfg)
     hits = {}
@@ -327,6 +354,8 @@ def find_event(pulses, G, status, cfg=FinderConfig(), vectorized=False):
         if name not in cfg.cuts:
             continue
         t_type = int(G.sector_type[s])
+        if types is not None and t_type not in types:
+            continue
         sipm = int(pulses["sipm"][i])
         side = sipm % 2
         t = float(pulses["time"][i])
@@ -351,6 +380,12 @@ def find_event(pulses, G, status, cfg=FinderConfig(), vectorized=False):
         coinc = []
         filtered = []
         for side in (0, 1):
+            if vectorized:
+                filt = _pe_filter_vec(H, side)
+                filtered.extend(filt)
+                for cl in _find_clusters(filt, L["max_dt"]):
+                    coinc += check(cl, cfg)
+                continue
             filt = []
             for h in H:
                 if h["side"] != side:

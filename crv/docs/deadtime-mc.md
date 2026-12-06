@@ -77,6 +77,11 @@ pairing of a microbunch with stock track times (exact when the coincidences of a
 conversion electron, which holds: the electron does not reach the CRV). The pool statistics, not the response,
 limit the precision: see the pool note in the status below.
 
+Precision: `MU2EFS_DEVICE_FLOAT=float32|float64` sets the device float of the response; the report's `precision`
+records it. Coincidence finder: groups that overflow the largest JAX tier are redone by the NumPy finder for that
+microbunch and sector type only (`fallback_pairs`; the finder is independent per sector type), with the vectorised
+PE filter and combination check (same result as the loop reference).
+
 ## Status
 
 The ladder reproduction on the full stock sample, the per-sector and per-k calibration it produces for

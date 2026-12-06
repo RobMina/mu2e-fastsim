@@ -104,3 +104,17 @@ def test_ladder_pairing_counts_each_bunch_m_times(dtype, monkeypatch):
                                       M.Approximations(tracks_per_bunch=3), dtype=dtype)
     assert lad["standard"]["total"] == pytest.approx(1 / n)          # one of four bunches vetoed, every pairing
     assert lad["standard"]["n"] == n * 3
+
+
+@pytest.mark.parametrize("name", ["float32", "float64"])
+def test_cli_precision_follows_mu2efs_env(name):
+    """fastmc's report precision is the device precision MU2EFS_DEVICE_FLOAT asks for (fresh process: the setting
+    is read once, at the first import of the precision module)."""
+    import os
+    import subprocess
+    import sys
+    env = {**os.environ, "MU2EFS_DEVICE_FLOAT": name}
+    env.pop("HEPSIMK_DEVICE_FLOAT", None)
+    code = "from crvfastsim.deadtime import fastmc; print(fastmc._precision().NAME)"
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    assert out.stdout.strip().splitlines()[-1] == name

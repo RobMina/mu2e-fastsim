@@ -369,6 +369,13 @@ def _pools_from_manifest(path):
     return out
 
 
+def _precision():
+    """The device precision module through mu2efastsim, so MU2EFS_DEVICE_FLOAT applies (importing
+    hepsimkernels.precision first reads the unprefixed setting and fixes float32 for the whole process)."""
+    from mu2efastsim import precision
+    return precision
+
+
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -386,7 +393,7 @@ def main(argv=None):
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
-    from hepsimkernels import precision
+    precision = _precision()
     approx = Approximations(pool_mode=a.pool_mode, thermal_noise=not a.no_thermal,
                             tracks_per_bunch=a.tracks_per_bunch)
     t0 = time.perf_counter()
