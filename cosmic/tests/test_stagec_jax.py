@@ -50,10 +50,15 @@ def ci_lib():
     return N.library(N.CI_NAME)
 
 
-def run_device(geom, s, x, p3, charge, box=BOX, b=(0.0, 0.0, 0.0), lib=None, seed=0, chunk=16, lanes=None):
-    """transport of all muons at once, or transport_stream through `lanes` lanes."""
+def stepper(geom, s, box=BOX, b=(0.0, 0.0, 0.0), lib=None):
     ph = SC.Physics(geom, s, materials=M.get, nuc_lib=lib)
-    st = SC.Stepper(Uniform(b), DG.DeviceDSGeometry(geom, cell=100.0, reach=100.0), ph, box=box)
+    return SC.Stepper(Uniform(b), DG.DeviceDSGeometry(geom, cell=100.0, reach=100.0), ph, box=box)
+
+
+def run_device(geom, s, x, p3, charge, box=BOX, b=(0.0, 0.0, 0.0), lib=None, seed=0, chunk=16, lanes=None, st=None):
+    """transport of all muons at once, or transport_stream through `lanes` lanes; st: a Stepper to reuse (its
+    compiled chunk with it)."""
+    st = stepper(geom, s, box, b, lib) if st is None else st
     if lanes is not None:
         return SC.transport_stream(st, x, p3, np.zeros(len(x)), charge, jax.random.PRNGKey(seed),
                                    jax.random.PRNGKey(seed + 1), lanes=lanes, chunk=chunk)
@@ -122,9 +127,10 @@ def test_stream_is_transport_when_the_lanes_hold_every_muon(ci_lib):
     """lanes >= N: transport_stream is transport bit for bit (random losses, Highland, fluctuations)."""
     s = SC.Settings(scheme="analog", decays=False, msc="highland", fluct=True, slots=64, buffer=1 << 14)
     x, p3, q = straight(48, 3e3)
-    ref = run_device(slab_geometry(), s, x, p3, q, lib=ci_lib, chunk=4)
+    st = stepper(slab_geometry(), s, lib=ci_lib)
+    ref = run_device(None, s, x, p3, q, chunk=4, st=st)
     for lanes in (48, 64):
-        got = run_device(slab_geometry(), s, x, p3, q, lib=ci_lib, chunk=4, lanes=lanes)
+        got = run_device(None, s, x, p3, q, chunk=4, lanes=lanes, st=st)
         for a, b in ((ref[0], got[0]), (ref[1], got[1])):
             assert a.keys() == b.keys()
             for k in a:
@@ -142,8 +148,9 @@ def test_stream_refills_straight_lines_in_vacuum():
     q = np.where(np.arange(n) % 2 == 0, -1.0, 1.0)
     s = SC.Settings(decays=False, msc="none", fluct=False, slots=8, buffer=64)
     box = ((-5000,) * 3, (5000,) * 3)
-    fa, ea, ia = run_device(geom, s, np.zeros((n, 3)), p3, q, box=box, chunk=8)
-    fb, eb, ib = run_device(geom, s, np.zeros((n, 3)), p3, q, box=box, chunk=8, lanes=6)
+    st = stepper(geom, s, box)
+    fa, ea, ia = run_device(None, s, np.zeros((n, 3)), p3, q, chunk=8, st=st)
+    fb, eb, ib = run_device(None, s, np.zeros((n, 3)), p3, q, chunk=8, lanes=6, st=st)
     assert ea["ke"].size == eb["ke"].size == 0
     assert ia["fates"]["exited"] == ib["fates"]["exited"] == n and ib["refills"] == n - 6
     assert len(np.unique(fa["steps"])) > 3
