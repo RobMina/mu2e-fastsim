@@ -282,14 +282,14 @@ def test_arms_reuse_the_time_window_factor_unchanged(counters, dtype):
 def test_line_slope_test_unit():
     """veto._line_ok: hits that one straight line crosses pass whatever the layer pattern; a kinked set fails; the
     window applies to the slopes of the lines that cross every counter."""
-    hx, hy = np.full(4, 25.0), np.full(4, 10.0)
+    pitch = 51.34
+    hx, hy = np.full(4, pitch / 2), np.full(4, 10.0)   # abutting counters: every x is in one of them
     y = np.arange(4) * 30.0
     lo, hi = np.array([-6.0]), np.array([6.0])
     g = np.zeros(4, np.int64)
     for shifts in ((0, 42, 84, 126), (0, 14, 14, 0), (0, 25.68, 38.52, 12.84), (0, 25.68, 12.84, 38.52)):
         for b in (0.0, 0.3, -1.2, 2.5):            # a straight track; each layer's hit counter is the one it crosses
             xt = 7.0 + b * y
-            pitch = 51.34
             x = np.array([s_ + pitch * np.round((xt_ - s_) / pitch) for xt_, s_ in zip(xt, shifts)])
             assert np.all(np.abs(x - xt) <= hx)
             assert V._line_ok(g, x, y, hx, hy, lo, hi, 1)[0]
