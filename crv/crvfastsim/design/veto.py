@@ -394,6 +394,19 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     fslot_of_x = np.full(len(gi), -1, np.int64)
     fslot_of_x[fx] = finv.ravel() - ffirst[fpos]
     KF = int(fslot_of_x[fx].max()) + 1 if len(fx) else 1
+    # FEB members of the todo candidates per side, by todo position (stable: the candidates' member order)
+    if phase > 0:
+        for sd in (0, 1):
+            c, sl = C[sd], slots[sd]
+            if c is None or sl is None:
+                continue
+            cpos = np.full(len(c["g"]), -1, np.int64)
+            cslot = np.full(len(c["g"]), -1, np.int64)
+            cpos[sl["sel"]], cslot[sl["sel"]] = sl["pos"], sl["slot"]
+            mm = cpos[c["mc"]] >= 0
+            o_ = np.argsort(cpos[c["mc"][mm]], kind="stable")
+            sl.update(m_pos=cpos[c["mc"][mm]][o_], m_slot=cslot[c["mc"][mm]][o_],
+                      m_f=fslot_of_x[c["mx"][mm]][o_], m_w=c["mw"][mm][o_])
     for a in range(0, len(todo), chunk):
         g = todo[a:a + chunk]
         nc = len(g)
@@ -419,19 +432,24 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
             lay[cp, cs] = c["l"][ci]
             T = np.zeros((nc, K)); S = np.zeros((nc, K))
             T[cp, cs] = c["T"][ci]; S[cp, cs] = c["S"][ci]
-            # FEB weights per candidate: A [c, K, KF]
-            A = np.zeros((nc, K, KF))
-            if phase > 0:
-                inv_slot = np.full(len(c["g"]), -1, np.int64)
-                inv_slot[ci] = cs
-                mm = inv_slot[c["mc"]] >= 0
-                mc, mx, mw = c["mc"][mm], c["mx"][mm], c["mw"][mm]
-                mpos = np.searchsorted(todo, gi[mx]) - a
-                ok_ = (mpos >= 0) & (mpos < nc)
-                np.add.at(A, (mpos[ok_], inv_slot[mc[ok_]], fslot_of_x[mx[ok_]]), mw[ok_])
             ts = T[:, None, :] + S[:, None, :] * zall[:, :, side, :K]                               # [c, S, K]
             if phase > 0:
-                ts = ts + np.einsum("csf,ckf->csk", U, A)
+                # FEB phase of each candidate: the weighted phases of its member crossings' FEBs
+                m0, m1 = np.searchsorted(sl["m_pos"], a), np.searchsorted(sl["m_pos"], a + nc)
+                mp, ms, mf, mw = sl["m_pos"][m0:m1] - a, sl["m_slot"][m0:m1], sl["m_f"][m0:m1], sl["m_w"][m0:m1]
+                key = mp * K + ms
+                if np.all(mw == 1.0) and np.bincount(key, minlength=nc * K).max(initial=0) <= 1:
+                    # one member of weight 1 per candidate: its FEB's phase (= the weighted sum below, exactly)
+                    fk = np.zeros(nc * K, np.int64)
+                    fk[key] = mf
+                    hk = np.zeros(nc * K, bool)
+                    hk[key] = True
+                    sh = np.take_along_axis(U, fk.reshape(nc, 1, K), axis=2)                         # [c, S, K]
+                    ts = ts + np.where(hk.reshape(nc, 1, K), sh, 0.0)
+                else:                                                                          # prism chains
+                    A = np.zeros((nc, K, KF))                                                  # [c, K, KF]
+                    np.add.at(A, (mp, ms, mf), mw)
+                    ts = ts + np.einsum("csf,ckf->csk", U, A)
             # a sample whose candidates all lie within the window passes as without it (qs = p_now): the earliest
             # candidate of a pattern's layers anchors a combination that holds a candidate of every one of them (a
             # layer with p > 0 always has one). Only the other samples need the combination search.
