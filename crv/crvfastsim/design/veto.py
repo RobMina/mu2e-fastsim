@@ -551,7 +551,7 @@ def group_index(names, groups=None):
 
 
 def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_sec, finder=None, group=None,
-           timing=None):
+           timing=None, tw_cache=None):
     """Per track P(no sector coincidence) [n_tracks] and per (track, sector) P_coinc rows (track, sector, p).
     track, sector, layer [m] per crossing; pe_sides [m, 2]. finder: None (k-of-N and threshold only) or dict(dg,
     bar [m], min_slope, max_slope, max_slope_diff, min_pe [nsec]) to apply the finder's slope and cluster-PE cuts
@@ -561,7 +561,10 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
     timing: None (no time window) or dict(t [m, 2], var [m, 2], window [nsec] ns, cfg TimeWindowConfig, optional
     feb [m] FEB per crossing, optional chain [m] the crossing is a prism of a weightedLayerPositions chain): the
     finder's coincidence time window as a factor on P_coinc (time_window_factor); a group's window is the widest of
-    its crossed members' (checkCombination takes the largest maxTimeDifference of the combination's hits)."""
+    its crossed members' (checkCombination takes the largest maxTimeDifference of the combination's hits).
+    tw_cache: None, or a dict shared by calls on the same crossings, timing and group that differ only in thresholds
+    or finder cuts: the time-window factor (which does not depend on the finder cuts) is computed once per
+    (thresholds, k) and reused (the same numbers: its time samples use common random numbers)."""
     nsec = len(n_layers_sec)
     nmax = int(np.max(n_layers_sec)) if nsec else 1
     out = np.ones(n_tracks)
@@ -610,8 +613,14 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
         else:
             win_g = np.full(len(ug), -np.inf)
             np.maximum.at(win_g, gi, win[sector])
-        pc = pc * time_window_factor(gi, layer, pe_sides, timing["t"], timing["var"], len(ug), nmax, thr_g, k_g,
+        key = (np.ascontiguousarray(thr_sec).tobytes(), np.ascontiguousarray(k_sec).tobytes())
+        twf = None if tw_cache is None else tw_cache.get(key)
+        if twf is None:
+            twf = time_window_factor(gi, layer, pe_sides, timing["t"], timing["var"], len(ug), nmax, thr_g, k_g,
                                      win_g, timing["cfg"], timing.get("feb"), timing.get("chain"))
+            if tw_cache is not None:
+                tw_cache[key] = twf
+        pc = pc * twf
     gt = ug // nsec
     np.multiply.at(out, gt, 1.0 - pc)
     if group is None:

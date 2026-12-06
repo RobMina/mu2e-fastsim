@@ -11,8 +11,8 @@ reference points (--refs, default the first) keep their per-muon P_miss in memor
 then gets, for each reference and each threshold label ("design" or the value), the paired inefficiency difference
 mean(P_miss - P_miss_ref) over the muons that reach the CE-like region in both, with its paired standard error. Same
 muons in every point, so the paired error is the one that decides small differences (compare_points' combined error is
-an upper bound). Writes scan.json (one row per point) into --out, and with --save-p-miss p_miss_<label>.npz (float32
-per threshold label).
+an upper bound). Writes scan.json (one row per point, rewritten after every point; "complete" once all are in) into
+--out, and with --save-p-miss p_miss_<label>.npz (float32 per threshold label).
 """
 from __future__ import annotations
 
@@ -25,8 +25,8 @@ import numpy as np
 
 from . import kit_task as KT
 
-ROW_KEYS = ("inefficiency", "inefficiency_err", "inefficiency_sector", "inefficiency_pe", "stopped_fraction",
-            "uncovered_fraction", "n_bars", "wall_s")
+ROW_KEYS = ("inefficiency", "inefficiency_err", "inefficiency_sector", "inefficiency_pe", "p_miss_timing_s",
+            "stopped_fraction", "uncovered_fraction", "n_bars", "wall_s")
 
 
 def paired(a, b):
@@ -102,6 +102,18 @@ def main(argv=None):
     dtype = np.float64 if a.dtype == "float64" else np.float32
     order = [labels.index(r) for r in refs_wanted] + [i for i, lab in enumerate(labels) if lab not in refs_wanted]
     refs, rows, t0 = {}, {}, time.perf_counter()
+
+    def write(rows, complete):
+        """scan.json after every point (complete False until the last): a job that runs out of time keeps its rows."""
+        out = dict(dtype=a.dtype, muons=os.path.basename(a.muons), n_muons=len(muons["p"]), refs=refs_wanted,
+                   pe_thresholds=list(a.pe_thresholds), finder_arms=list(a.finder_arms), complete=complete,
+                   rows=[rows[i] for i in range(len(points)) if i in rows],
+                   config=dict(fom={k: v for k, v in dataclasses.asdict(cfg).items() if k != "keep_p_miss"}),
+                   approximations=WORKFLOW.select("default").record(), wall_s=time.perf_counter() - t0)
+        tmp = os.path.join(a.out, "scan.json.tmp")
+        with open(tmp, "w") as f:
+            json.dump(out, f, indent=1, default=float)
+        os.replace(tmp, os.path.join(a.out, "scan.json"))
     for i in order:
         r = fom.evaluate(designs[i], muons, ctx, cfg, None, dtype)
         KT.check_tables(r, a)
@@ -114,15 +126,12 @@ def main(argv=None):
         rows[i]["paired"] = paired_block(pm, refs) if len(refs) == len(refs_wanted) else None
         if a.save_p_miss:
             np.savez_compressed(os.path.join(a.out, f"p_miss_{labels[i]}.npz"), **pm)
-        print(json.dumps(dict(label=labels[i], inefficiency=r["inefficiency"], wall_s=r["wall_s"])), flush=True)
-    for lab in refs_wanted:                    # the references are scored first: pair them once all are in
-        rows[labels.index(lab)]["paired"] = paired_block(refs[lab], refs)
-    out = dict(dtype=a.dtype, muons=os.path.basename(a.muons), n_muons=len(muons["p"]), refs=refs_wanted,
-               pe_thresholds=list(a.pe_thresholds), rows=[rows[i] for i in range(len(points))],
-               config=dict(fom={k: v for k, v in dataclasses.asdict(cfg).items() if k != "keep_p_miss"}),
-               approximations=WORKFLOW.select("default").record(), wall_s=time.perf_counter() - t0)
-    with open(os.path.join(a.out, "scan.json"), "w") as f:
-        json.dump(out, f, indent=1, default=float)
+        print(json.dumps(dict(label=labels[i], inefficiency=r["inefficiency"], wall_s=r["wall_s"],
+                              p_miss_timing_s=r.get("p_miss_timing_s"))), flush=True)
+        if len(refs) == len(refs_wanted):      # the references are scored first: pair them once all are in
+            for lab in refs_wanted:
+                rows[labels.index(lab)]["paired"] = paired_block(refs[lab], refs)
+        write(rows, complete=len(rows) == len(points))
     return 0
 
 

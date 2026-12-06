@@ -514,9 +514,15 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     tcfg = None if tw is None else timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, groups, tw,
                                                  cfg.prism_finder_positions)
 
-    def p_miss_at(th, finder=fcfg):
-        return V.p_miss(n, idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, th, k, finder, gidx,
-                        tcfg)
+    tw_cache = {}                       # time-window factor per threshold set, shared by the finder arms
+    timing_s = {}
+
+    def p_miss_at(th, finder=fcfg, label="design"):
+        t0_ = time.perf_counter()
+        r_ = V.p_miss(n, idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, th, k, finder, gidx,
+                      tcfg, tw_cache)
+        timing_s[label] = time.perf_counter() - t0_
+        return r_
 
     pm, (gt, gs, pc) = p_miss_at(thr)
     arms = {}
@@ -550,11 +556,11 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     se = float(pm[live].std(ddof=1) / np.sqrt(nl_)) if nl_ > 1 else float("nan")
     pms = {"design": pm}
     for t in cfg.extra_pe_thresholds:
-        pms[f"{float(t):g}"] = p_miss_at(np.full_like(thr0, float(t)))[0]
+        pms[f"{float(t):g}"] = p_miss_at(np.full_like(thr0, float(t)), label=f"{float(t):g}")[0]
     for arm, fa in arms.items():
-        pms[f"design|{arm}"] = p_miss_at(thr, fa)[0]
+        pms[f"design|{arm}"] = p_miss_at(thr, fa, f"design|{arm}")[0]
         for t in cfg.extra_pe_thresholds:
-            pms[f"{float(t):g}|{arm}"] = p_miss_at(np.full_like(thr0, float(t)), fa)[0]
+            pms[f"{float(t):g}|{arm}"] = p_miss_at(np.full_like(thr0, float(t)), fa, f"{float(t):g}|{arm}")[0]
     extra = {lab: dict(inefficiency=float(q[live].mean()) if live.any() else float("nan"),
                        inefficiency_err=float(q[live].std(ddof=1) / np.sqrt(nl_)) if nl_ > 1 else float("nan"),
                        inefficiency_sector={nm: float(q[(top == s) & live].sum() / nl_) for s, nm in enumerate(names)})
@@ -596,6 +602,8 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
             out[k_] = dt[k_]
     if extra:
         out["inefficiency_pe"] = extra
+        out["p_miss_timing_s"] = timing_s         # seconds per P_miss pass (the first pass of a threshold set pays
+                                                  # the time-window factor, the arms after it reuse it)
     if cfg.keep_p_miss:
         out["p_miss"] = {lab: np.where(live, q, np.nan).astype(np.float32) for lab, q in pms.items()}
     return out

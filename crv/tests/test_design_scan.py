@@ -250,3 +250,26 @@ def test_finder_arm_combinations(counters, dtype):
             np.testing.assert_array_equal(q["design|corrected+slope:A=-0.05:0.05"], q["design|slope:A=-0.05:0.05"])
     with pytest.raises(ValueError):
         F.evaluate(M.Design(), mu, ctx, F.FomConfig(finder_arms=("slope:Z9=-1:1",)), dtype=dtype)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_arms_reuse_the_time_window_factor_unchanged(counters, dtype):
+    """With a time window the arms share one time-window factor per threshold set (veto.p_miss tw_cache): each arm's
+    P_miss equals a job scored with that finder alone, at every threshold."""
+    import dataclasses
+    mu, ctx = _muons(3000, seed=29), _ctx(counters)
+    tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 0.5), ("B", 0.5)))
+    d = M.Design(layer_shifts=(0.0, 30.0, 30.0, 0.0))
+    cfg = F.FomConfig(time_window=tw, extra_pe_thresholds=(12.0,), finder_arms=("slope:A=-9:9", "off"),
+                      keep_p_miss=True)
+    r = F.evaluate(d, mu, ctx, cfg, dtype=dtype)
+    assert set(r["p_miss_timing_s"]) == {"design", "12", "design|slope:A=-9:9", "12|slope:A=-9:9", "design|off",
+                                         "12|off"}
+    one = dataclasses.replace(cfg, finder_arms=())
+    wide = F.evaluate(d, mu, ctx, dataclasses.replace(one, slope_windows=(("A", -9.0, 9.0),)), dtype=dtype)
+    off = F.evaluate(d, mu, ctx, dataclasses.replace(one, finder_cuts=False), dtype=dtype)
+    for t in ("design", "12"):
+        np.testing.assert_array_equal(r["p_miss"][f"{t}|slope:A=-9:9"], wide["p_miss"][t])
+        np.testing.assert_array_equal(r["p_miss"][f"{t}|off"], off["p_miss"][t])
+    plain = F.evaluate(d, mu, ctx, F.FomConfig(time_window=tw), dtype=dtype)
+    assert r["inefficiency"] == plain["inefficiency"] and r["inefficiency"] > 0
