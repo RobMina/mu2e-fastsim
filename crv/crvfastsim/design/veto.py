@@ -482,8 +482,71 @@ def _slope_ok(gid, x, y, lo, hi, msd, ng):
     return ok & ~((smax - smin) > msd)
 
 
+SLOPE_TESTS = ("stock", "line")   # finder_factor slope_test
+LINE_TOL_MM = 1e-6                 # _line_ok: rounding allowance on the counters' half widths (a grazing crossing)
+
+
+def finder_half_extents(dg, bars):
+    """Half extents (hx, hy) [m] of designed bars along the finder's x (width) and y (thickness) axes: the bar box's
+    half lengths projected on each axis (exact for untilted rectangular counters; the bounding box otherwise)."""
+    bars = np.asarray(bars, np.int64)
+    ax, ay = finder_axes(dg, bars)
+    h = np.abs(np.asarray(dg.halflen, np.float64)[bars])
+    return np.einsum("mi,mi->m", h, np.abs(ax)), np.einsum("mi,mi->m", h, np.abs(ay))
+
+
+def _line_ok(gid, x, y, hx, hy, lo, hi, ng):
+    """Per group (rows sorted by group, then layer; one row per hit layer): True if one straight line x = a + b y
+    crosses every hit counter (the box x +- hx, y +- hy around each hit position) with its slope b in [lo, hi].
+    The slope test of a finder that reads the counters' positions and sizes, so a straight muon passes whatever the
+    layers' relative positions; it replaces the stock consecutive-slope window and spread tests (_slope_ok), whose
+    quantisation (a hit counter's centre is up to half a width from the track) depends on the layer pattern.
+    A line crosses counter i iff |x_i - a - b y_i| <= hx_i + |b| hy_i; one a serves every counter iff every pair
+    (i, j) satisfies |dx - b dy| <= (hx_i + hx_j) + |b| (hy_i + hy_j) (dx, dy = j minus i), linear in b on each
+    side of zero, so the slopes allowed are at most two intervals (b >= 0, b <= 0), intersected with [lo, hi].
+    Counters of different layers must not overlap in y (|dy| > hy_i + hy_j); thicker overlaps are clipped to 0.9 |dy|.
+    Groups with one layer pass. lo/hi per group."""
+    gid = np.asarray(gid, np.int64)
+    ok = np.ones(ng, bool)
+    if len(gid) < 2:
+        return ok
+    n_g = np.bincount(gid, minlength=ng)
+    start = np.r_[0, np.cumsum(n_g)[:-1]]
+    pos = np.arange(len(gid)) - start[gid]
+    ii, jj = [], []
+    for d in range(1, int(n_g.max())):                         # every pair (i, i + d) inside a group
+        i = np.flatnonzero(pos + d < n_g[gid])
+        ii.append(i)
+        jj.append(i + d)
+    if not ii:
+        return ok
+    i, j = np.concatenate(ii), np.concatenate(jj)
+    pg = gid[i]
+    dx, dy = x[j] - x[i], y[j] - y[i]
+    sgn = np.where(dy < 0, -1.0, 1.0)                           # orient each pair so that dy > 0
+    dx, dy = dx * sgn, dy * sgn
+    H = hx[i] + hx[j] + LINE_TOL_MM
+    T = np.minimum(hy[i] + hy[j], 0.9 * dy)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        lo_p, hi_p = (dx - H) / (dy + T), (dx + H) / (dy - T)  # b >= 0
+        lo_n, hi_n = (dx - H) / (dy - T), (dx + H) / (dy + T)  # b <= 0
+    bad = ~(dy > 0)                                             # two hits in one plane: no slope constraint
+    lo_p, lo_n = np.where(bad, -np.inf, lo_p), np.where(bad, -np.inf, lo_n)
+    hi_p, hi_n = np.where(bad, np.inf, hi_p), np.where(bad, np.inf, hi_n)
+    Lp, Up = np.maximum(np.full(ng, 0.0), lo), np.full(ng, np.inf)
+    Ln, Un = np.full(ng, -np.inf), np.minimum(np.full(ng, 0.0), hi)
+    np.maximum.at(Lp, pg, lo_p)
+    np.minimum.at(Up, pg, hi_p)
+    np.maximum.at(Ln, pg, lo_n)
+    np.minimum.at(Un, pg, hi_n)
+    Up, Ln = np.minimum(Up, hi), np.maximum(Ln, lo)
+    has = n_g > 1
+    ok[has] = ((Lp <= Up) | (Ln <= Un))[has]
+    return ok
+
+
 def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min_pe, prism_positions="weighted",
-                  x_corr=None):
+                  x_corr=None, slope_test="stock"):
     """Finder cuts the k-of-N rule leaves out, per (track, sector) group of `groups` (sorted keys of grp): the slope
     test on the most-lit crossed counter of each layer (if it fails and more than k layers are crossed, the first or
     the last layer may be dropped, as the finder may choose k of N) times P(cluster PE >= min_pe), Poisson about
@@ -492,7 +555,15 @@ def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min
     position is the PE-weighted mean of their centres (prism_positions "weighted", as prism detectors reconstruct
     it); "most_lit" keeps the stock rule (diagnostic: its position jumps between prisms and fails the slope cut).
     x_corr: None, or [nbars] mm subtracted from each counter's finder x before the slope tests (fom.finder_x_correction:
-    a finder that knows the design's per-layer shifts)."""
+    a finder that knows the design's per-layer shifts).
+    slope_test: "stock" (Offline's CrvCoincidenceFinder: consecutive-layer slopes of the hit counters' centres in
+    [lo, hi], spread <= msd; _slope_ok) or "line" (one straight line through every hit counter, its slope in
+    [lo, hi]; _line_ok: the slope cut of a finder that uses the counters' positions and sizes, for designs whose
+    layers do not step uniformly; msd and x_corr are not used)."""
+    if slope_test not in SLOPE_TESTS:
+        raise ValueError(f"slope_test must be one of {SLOPE_TESTS}")
+    if slope_test == "line" and x_corr is not None:
+        raise ValueError("slope_test 'line' uses the counters' own positions: x_corr does not apply")
     gi = np.searchsorted(groups, np.asarray(grp, np.int64))
     pet = np.asarray(pe_sides, np.float64).sum(1)
     order = np.lexsort((-pet, np.asarray(layer), gi))
@@ -516,14 +587,22 @@ def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min
     g = gi[rows]
     ng = len(groups)
     nl = np.bincount(g, minlength=ng)
-    ok = _slope_ok(g, x, y, lo, hi, msd, ng)
+    if slope_test == "line":
+        hx, hy = finder_half_extents(dg, np.asarray(bar)[rows])
+
+        def test(keep):
+            return _line_ok(g[keep], x[keep], y[keep], hx[keep], hy[keep], lo, hi, ng)
+    else:
+        def test(keep):
+            return _slope_ok(g[keep], x[keep], y[keep], lo, hi, msd, ng)
+    ok = test(np.ones(len(g), bool))
     start = np.r_[0, np.cumsum(nl)[:-1]]
     is_first, is_last = np.zeros(len(g), bool), np.zeros(len(g), bool)
     is_first[start[nl > 0]] = True
     is_last[(start + nl - 1)[nl > 0]] = True
     for drop in (is_first, is_last):
         keep = ~drop
-        ok |= _slope_ok(g[keep], x[keep], y[keep], lo, hi, msd, ng) & (nl - 1 >= k_grp)
+        ok |= test(keep) & (nl - 1 >= k_grp)
     tot = np.zeros(ng)
     np.add.at(tot, gi, pet)
     m = np.ceil(np.asarray(min_pe, np.float64))
@@ -554,10 +633,11 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
            timing=None, tw_cache=None):
     """Per track P(no sector coincidence) [n_tracks] and per (track, sector) P_coinc rows (track, sector, p).
     track, sector, layer [m] per crossing; pe_sides [m, 2]. finder: None (k-of-N and threshold only) or dict(dg,
-    bar [m], min_slope, max_slope, max_slope_diff, min_pe [nsec]) to apply the finder's slope and cluster-PE cuts
-    (finder_factor). group: None (every sector alone) or [nsec] the coincidence group of each sector
-    (group_index); the members' cuts combine per hit as in the module docstring. With groups, P_coinc is per
-    (track, group) and the returned rows are per (track, crossed member sector), each with its group's P_coinc.
+    bar [m], min_slope, max_slope, max_slope_diff, min_pe [nsec]; optional prism_positions, x_corr, slope_test) to
+    apply the finder's slope and cluster-PE cuts (finder_factor). group: None (every sector alone) or [nsec] the
+    coincidence group of each sector (group_index); the members' cuts combine per hit as in the module docstring.
+    With groups, P_coinc is per (track, group) and the returned rows are per (track, crossed member sector), each
+    with its group's P_coinc.
     timing: None (no time window) or dict(t [m, 2], var [m, 2], window [nsec] ns, cfg TimeWindowConfig, optional
     feb [m] FEB per crossing, optional chain [m] the crossing is a prism of a weightedLayerPositions chain): the
     finder's coincidence time window as a factor on P_coinc (time_window_factor); a group's window is the widest of
@@ -605,7 +685,8 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
     if finder is not None:
         pc = pc * finder_factor(grp, layer, finder["bar"], pe_sides, finder["dg"], ug, k_g, cut_g["min_slope"],
                                 cut_g["max_slope"], cut_g["max_slope_diff"], cut_g["min_pe"],
-                                finder.get("prism_positions", "weighted"), finder.get("x_corr"))
+                                finder.get("prism_positions", "weighted"), finder.get("x_corr"),
+                                finder.get("slope_test", "stock"))
     if timing is not None:
         win = np.asarray(timing["window"], np.float64)
         if group is None:

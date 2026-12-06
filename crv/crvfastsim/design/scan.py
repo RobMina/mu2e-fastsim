@@ -6,7 +6,7 @@ points.json: a list of {"label": str, "design": ["knob=value", ...]} (the kit's 
 Every point is scored with the same set-up as one kit job (kit_task.setup: muons, optics, placement, coincidence
 grouping, time window) and FomConfig.extra_pe_thresholds, so each point also reports its inefficiency at one PE
 threshold in every sector for each listed value, and with --finder-arms each threshold with each finder variant
-(labels "<threshold>|<arm>", arms such as corrected, off, nospread, slope:T3=-6:6 and their + combinations). The
+(labels "<threshold>|<arm>", arms such as line, corrected, off, nospread, slope:T3=-6:6 and their + combinations). The
 reference points (--refs, default the first) keep their per-muon P_miss in memory (they are scored first); every point
 then gets, for each reference and each threshold label ("design" or the value), the paired inefficiency difference
 mean(P_miss - P_miss_ref) over the muons that reach the CE-like region in both, with its paired standard error. Same
@@ -75,7 +75,8 @@ def main(argv=None):
                    help="extra PE thresholds, one value in every sector (FomConfig.extra_pe_thresholds)")
     p.add_argument("--finder-arms", nargs="*", default=[],
                    help="extra finder variants on the same crossings at every threshold (FomConfig.finder_arms): "
-                        "corrected, off, nospread, slope:SEC=MIN:MAX[,...], joined by + (fom.parse_finder_arm)")
+                        "line, stock, corrected, off, nospread, slope:SEC=MIN:MAX[,...], joined by + "
+                        "(fom.parse_finder_arm)")
     p.add_argument("--refs", nargs="*", default=None, help="labels of the reference points (default: the first)")
     p.add_argument("--save-p-miss", action="store_true", help="write p_miss_<label>.npz per point")
     a = p.parse_args(argv)

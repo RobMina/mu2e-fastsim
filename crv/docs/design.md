@@ -77,7 +77,7 @@ the placed counters text describes the module boxes only.
 | `ly_margin` | min over sectors of the design's minimum light yield along its longest counter (better end, normal incidence, aged by `aging_c1`) over the nominal design's (aged by `aging_ref`) |
 | `cost`, `cost_rel`, `cost_terms` | scintillator volume [m^3], channels, absorber mass [t], fiber length x diameter^2 [m mm^2], each over the nominal design; `cost` is their mean |
 | `inefficiency_pe` | with `FomConfig.extra_pe_thresholds`: the inefficiency, its error and per-sector split at each listed threshold (one value in every sector), on the same crossings and expected PE; the other metrics stay at the design's thresholds |
-| `inefficiency_pe["<thr>|<arm>"]` | with `FomConfig.finder_arms`: each threshold ("design" or the value) with a finder variant on the same crossings: `corrected` subtracts the design's per-layer departure from the stock uniform offset (`fom.finder_x_correction`, along offsetDirection projected on the finder's x axis) before the slope tests: a diagnostic, not a better finder (it removes the shift for muons that hit the same counter index in every layer but biases the interior crossings, whose hit counters already follow the track; for uniform offsets below 42 mm it scores worse than the stock finder); `off` drops the slope and cluster-PE cuts (k-of-N only, a lower bound); `nospread` drops only the slope-difference cut; `slope:SEC=MIN:MAX[,...]` replaces those stock sectors' slope windows on top of `FomConfig.slope_windows` (as the kit's `slope_windows`, fillers included); words combine with `+` (`corrected+slope:T3=-6:6`, `slope:T3=-6:6+nospread`; `off` stands alone; `fom.parse_finder_arm`) |
+| `inefficiency_pe["<thr>|<arm>"]` | with `FomConfig.finder_arms`: each threshold ("design" or the value) with a finder variant on the same crossings: `corrected` subtracts the design's per-layer departure from the stock uniform offset (`fom.finder_x_correction`, along offsetDirection projected on the finder's x axis) before the slope tests: a diagnostic, not a better finder (it removes the shift for muons that hit the same counter index in every layer but biases the interior crossings, whose hit counters already follow the track; for uniform offsets below 42 mm it scores worse than the stock finder); `off` drops the slope and cluster-PE cuts (k-of-N only, a lower bound); `nospread` drops only the slope-difference cut; `slope:SEC=MIN:MAX[,...]` replaces those stock sectors' slope windows on top of `FomConfig.slope_windows` (as the kit's `slope_windows`, fillers included); `line` / `stock` select the slope test (line slope test below; default `FomConfig.finder_slope_test`); words combine with `+` (`corrected+slope:T3=-6:6`, `slope:T3=-6:6+nospread`, `line+slope:T3=-6:6`; `off` stands alone; `corrected` and `nospread` only with the stock test; `fom.parse_finder_arm`) |
 | `p_miss` | with `FomConfig.keep_p_miss`: P_miss per muon (float32, NaN for muons that stop) per threshold label, for paired comparisons (not JSON) |
 
 **Paired scans (`scan.py`).** Every point of a list is scored in one job with the kit job's set-up
@@ -93,8 +93,18 @@ counter width, so in the interior a layer shift only changes the quantization of
 whose shifts differ by ds, deviations of ds / 29.325 mm or (ds - w) / 29.325 mm); muons that hit the same counter index
 in every layer (module ends, corners) see the shift in full, and a window edge can cross such a population (T3 at
 14.4 mm for uniform offsets). A pattern gives the pairs different quantization (V at 42 mm: +1.43, 0, -1.43 at the
-extremes, a spread of 2.86 of the allowed 3). Score offset studies with `finder_arms=("off", "slope:T3=-6:6")` (and
-other windows where they bite) next to the stock finder to separate geometry from finder tuning.
+extremes, a spread of 2.86 of the allowed 3); quarter-pitch chevrons and zigzags put straight muons outside the
+spread and the windows (the stock test loses ~7e-3 on them where the geometry alone loses ~1e-5).
+
+**Line slope test** (`FomConfig.finder_slope_test="line"`, kit `--finder-slope-test line`, arm word `line`;
+`veto._line_ok`). The slope cut fixed for designs whose layers do not step uniformly: the hits pass if one straight
+line crosses every hit counter (its centre +- half width along the finder's x, +- half thickness along y, from the
+geometry the finder already reads) with a slope inside the sector's window. It replaces the consecutive-slope window
+and the spread test, keeps the per-sector windows, and does not depend on the layer pattern: a straight muon's hit
+counters always admit its own line, so only its slope is tested; hits that no straight line crosses fail (stricter
+than the spread limit of 3, which allows ~44 mm kinks between layers). k-of-N layer dropping is as in the stock test.
+`stock` (the default) keeps Offline's test. The accidental-coincidence rate of the line test is not in the deadtime
+model. Score offset studies with the line test next to `off` (geometry only) and the stock finder.
 
 The muon sample (`muons`) is the CRY muons whose line passes through a cylinder about the detector-solenoid axis
 from the stopping target to the tracker end (`fom.PROXY`), a geometric stand-in for the CE-like selection. With

@@ -213,12 +213,16 @@ def test_corrected_finder_of_a_pattern_sees_the_stock_slopes(counters):
 
 
 def test_parse_finder_arm():
-    assert F.parse_finder_arm("corrected") == dict(off=False, corrected=True, nospread=False, slope_windows=())
+    assert F.parse_finder_arm("corrected") == dict(off=False, corrected=True, nospread=False, slope_test=None,
+                                                   slope_windows=())
+    assert F.parse_finder_arm("line+slope:T3=-6:6")["slope_test"] == "line"
+    assert F.parse_finder_arm("stock+nospread")["slope_test"] == "stock"
     w = F.parse_finder_arm("corrected+slope:T3=-6:6,R1=-5:5+nospread")
     assert w["corrected"] and w["nospread"] and w["slope_windows"] == (("T3", -6.0, 6.0), ("R1", -5.0, 5.0))
     assert F.parse_finder_arm("off")["off"]
     for bad in ("wide", "off+corrected", "corrected+corrected", "slope:", "slope:T3=6:-6", "", "nospread+",
-                "slope:T3=-6:6+slope:R1=-5:5"):
+                "slope:T3=-6:6+slope:R1=-5:5", "line+stock", "line+nospread", "line+corrected", "line+line",
+                "off+line"):
         with pytest.raises(ValueError):
             F.parse_finder_arm(bad)
 
@@ -273,3 +277,57 @@ def test_arms_reuse_the_time_window_factor_unchanged(counters, dtype):
         np.testing.assert_array_equal(r["p_miss"][f"{t}|off"], off["p_miss"][t])
     plain = F.evaluate(d, mu, ctx, F.FomConfig(time_window=tw), dtype=dtype)
     assert r["inefficiency"] == plain["inefficiency"] and r["inefficiency"] > 0
+
+
+def test_line_slope_test_unit():
+    """veto._line_ok: hits that one straight line crosses pass whatever the layer pattern; a kinked set fails; the
+    window applies to the slopes of the lines that cross every counter."""
+    hx, hy = np.full(4, 25.0), np.full(4, 10.0)
+    y = np.arange(4) * 30.0
+    lo, hi = np.array([-6.0]), np.array([6.0])
+    g = np.zeros(4, np.int64)
+    for shifts in ((0, 42, 84, 126), (0, 14, 14, 0), (0, 25.68, 38.52, 12.84), (0, 25.68, 12.84, 38.52)):
+        for b in (0.0, 0.3, -1.2, 2.5):            # a straight track; each layer's hit counter is the one it crosses
+            xt = 7.0 + b * y
+            pitch = 51.34
+            x = np.array([s_ + pitch * np.round((xt_ - s_) / pitch) for xt_, s_ in zip(xt, shifts)])
+            assert np.all(np.abs(x - xt) <= hx)
+            assert V._line_ok(g, x, y, hx, hy, lo, hi, 1)[0]
+    x = np.array([0.0, 0.0, 120.0, 0.0])           # no line crosses all four
+    assert not V._line_ok(g, x, y, hx, hy, lo, hi, 1)[0]
+    x = 2.0 * y                                     # slope 2, outside a [-1, 1] window by more than the tolerance
+    assert not V._line_ok(g, x, y, hx, hy, np.array([-1.0]), np.array([1.0]), 1)[0]
+    assert V._line_ok(g, x, y, hx, hy, np.array([1.5]), np.array([2.5]), 1)[0]
+    assert V._line_ok(np.zeros(1, np.int64), x[:1], y[:1], hx[:1], hy[:1], lo, hi, 1)[0]   # one layer passes
+    two = np.r_[g, np.ones(4, np.int64)]            # two groups, one fails
+    xx = np.r_[np.zeros(4), [0.0, 0.0, 120.0, 0.0]]
+    np.testing.assert_array_equal(V._line_ok(two, xx, np.r_[y, y], np.r_[hx, hx], np.r_[hy, hy],
+                                             np.r_[lo, lo], np.r_[hi, hi], 2), [True, False])
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_line_slope_test_passes_every_straight_muon(counters, dtype):
+    """With windows wide open the line test never rejects a muon (its hit counters are the ones it crosses, on any
+    layer pattern), so it equals the stock finder without its slope and spread cuts; at the stock windows it misses
+    no muon more often than with them wide open; switchable through FomConfig.finder_slope_test and the arm word."""
+    import dataclasses
+    mu, ctx = _muons(3000, seed=31), _ctx(counters)
+    wide = "slope:A=-100000:100000,B=-100000:100000"
+    arms = (f"line+{wide}", f"nospread+{wide}", "line", "stock")
+    cfg = F.FomConfig(extra_pe_thresholds=(12.0,), finder_arms=arms, keep_p_miss=True)
+    for d in (M.Design(), M.Design(layer_shifts=(0.0, 30.0, 30.0, 0.0)),
+              M.Design(layer_shifts=(0.0, 25.68, 38.52, 12.84)), M.Design(layer_shifts=(0.0, 25.68, 12.84, 38.52))):
+        r = F.evaluate(d, mu, ctx, cfg, dtype=dtype)
+        q = r["p_miss"]
+        for t in ("design", "12"):
+            ok = np.isfinite(q[t])
+            np.testing.assert_allclose(q[f"{t}|line+{wide}"][ok], q[f"{t}|nospread+{wide}"][ok], rtol=0, atol=1e-6)
+            assert np.all(q[f"{t}|line"][ok] >= q[f"{t}|line+{wide}"][ok] - 1e-6)
+            np.testing.assert_array_equal(q[f"{t}|stock"], q[t])
+        line = F.evaluate(d, mu, ctx, dataclasses.replace(cfg, finder_arms=(), finder_slope_test="line"), dtype=dtype)
+        np.testing.assert_array_equal(line["p_miss"]["12"], q["12|line"])
+        assert line["inefficiency"] == r["inefficiency_pe"]["design|line"]["inefficiency"]
+    with pytest.raises(ValueError):
+        F.evaluate(M.Design(), mu, ctx, F.FomConfig(finder_slope_test="line", finder_arms=("nospread",)), dtype=dtype)
+    with pytest.raises(ValueError):
+        F.evaluate(M.Design(), mu, ctx, F.FomConfig(finder_slope_test="kinked"), dtype=dtype)

@@ -84,7 +84,11 @@ class FomConfig:
     finder_arms: tuple = ()    # extra finder variants scored on the same crossings at every threshold
                                # (``inefficiency_pe`` labels "<threshold>|<arm>"; parse_finder_arm): e.g. "off" = no
                                # slope or cluster-PE cuts (k-of-N only), "slope:T3=-6:6" = a wider window, "corrected"
-                               # = finder_x_correction (a diagnostic)
+                               # = finder_x_correction (a diagnostic), "line" / "stock" = that slope test
+    finder_slope_test: str = "stock"   # the finder's slope test (veto.finder_factor slope_test): "stock" = Offline's
+                                       # consecutive-slope window and spread cuts on the hit counters' centres; "line"
+                                       # = one straight line through every hit counter with its slope in the window
+                                       # (the slope cut fixed for layers that do not step uniformly)
 
 
 def proxy_entry_t(origin, direction, proxy=PROXY):
@@ -183,8 +187,9 @@ def _stock_required(cuts):
     return {n: int(c.coincidence_layers) for n, c in cuts.items()}
 
 
-def finder_config(dg, cuts, bars, prism_positions="weighted", slope_windows=(), parent=None):
-    """veto.p_miss `finder` argument: the sector cuts' slope window, slope difference and minimum cluster PE.
+def finder_config(dg, cuts, bars, prism_positions="weighted", slope_windows=(), parent=None, slope_test="stock"):
+    """veto.p_miss `finder` argument: the sector cuts' slope window, slope difference and minimum cluster PE, and the
+    slope test (veto.SLOPE_TESTS).
     slope_windows: (stock sector, min, max) replacing the slope window of that sector and of every sector whose
     parent (placed fillers; parent: {sector: stock sector}, None = every sector its own) it is."""
     names = dg.sector_names
@@ -196,35 +201,44 @@ def finder_config(dg, cuts, bars, prism_positions="weighted", slope_windows=(), 
         if not hit:
             raise ValueError(f"finder_config: slope window for {sec!r}, which the layout does not have")
         lo[hit], hi[hit] = a, b
-    return dict(dg=dg, bar=bars, prism_positions=prism_positions, min_slope=lo, max_slope=hi,
+    if slope_test not in V.SLOPE_TESTS:
+        raise ValueError(f"finder_config: slope_test must be one of {V.SLOPE_TESTS}")
+    return dict(dg=dg, bar=bars, prism_positions=prism_positions, slope_test=slope_test, min_slope=lo, max_slope=hi,
                 max_slope_diff=np.array([cuts[n].max_slope_diff for n in names], float),
                 min_pe=np.array([cuts[n].min_cluster_pes for n in names], float))
 
 
-FINDER_ARMS = ("corrected", "off", "nospread", "slope:")   # FomConfig.finder_arms words (parse_finder_arm)
+# FomConfig.finder_arms words (parse_finder_arm)
+FINDER_ARMS = ("corrected", "off", "nospread", "line", "stock", "slope:")
 
 
 def parse_finder_arm(spec):
     """One FomConfig.finder_arms entry: words joined by "+", checked without numpy. "corrected": the finder subtracts
     the design's layer shifts (finder_x_correction); "nospread": no max_slope_diff cut; "slope:SEC=MIN:MAX[,...]":
     those stock sectors' slope windows replaced on top of FomConfig.slope_windows (kit_task.slope_windows syntax);
-    "off": no slope or cluster-PE cuts at all (alone). E.g. "corrected+slope:T3=-6:6", "slope:T3=-6:6+nospread".
-    Returns dict(off, corrected, nospread, slope_windows). Raises ValueError."""
+    "off": no slope or cluster-PE cuts at all (alone); "line" / "stock": that slope test (veto.finder_factor;
+    without either the arm keeps FomConfig.finder_slope_test). corrected and nospread change the stock test only, so
+    they do not combine with line. E.g. "corrected+slope:T3=-6:6", "slope:T3=-6:6+nospread", "line+slope:T3=-6:6".
+    Returns dict(off, corrected, nospread, slope_test (None = the config's), slope_windows). Raises ValueError."""
     from .kit_task import slope_windows as parse_windows
     words = [w for w in str(spec).split("+")]
-    out = dict(off=False, corrected=False, nospread=False, slope_windows=())
+    out = dict(off=False, corrected=False, nospread=False, slope_test=None, slope_windows=())
     for w in words:
         if w in ("off", "corrected", "nospread") and not out[w]:
             out[w] = True
+        elif w in ("line", "stock") and out["slope_test"] is None:
+            out["slope_test"] = w
         elif w.startswith("slope:") and not out["slope_windows"]:
             out["slope_windows"] = parse_windows(w[len("slope:"):])
             if not out["slope_windows"]:
                 raise ValueError(f"finder_arms: {spec!r}: empty slope window list")
         else:
-            raise ValueError(f"finder_arms: {spec!r}: {w!r} is not one of corrected, off, nospread, slope:SEC=MIN:MAX "
-                             "(each once, joined by +)")
+            raise ValueError(f"finder_arms: {spec!r}: {w!r} is not one of corrected, off, nospread, line, stock, "
+                             "slope:SEC=MIN:MAX (each once, one of line and stock, joined by +)")
     if out["off"] and len(words) > 1:
         raise ValueError(f"finder_arms: {spec!r}: off drops every finder cut, it takes no other word")
+    if out["slope_test"] == "line" and (out["corrected"] or out["nospread"]):
+        raise ValueError(f"finder_arms: {spec!r}: corrected and nospread change the stock slope test, not line")
     return out
 
 
@@ -510,8 +524,8 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     thr = np.full_like(thr0, design.pe_threshold) if design.pe_threshold is not None else thr0
     k = np.array([V.required_layers(int(dg.n_layers[s]), req[nm], design.coincidence_layers, design.spare_layers)
                   for s, nm in enumerate(names)])
-    fcfg = (finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows, parent)
-            if cfg.finder_cuts else None)
+    fcfg = (finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows, parent,
+                          cfg.finder_slope_test) if cfg.finder_cuts else None)
     gidx = V.group_index(names, groups)
     tcfg = None if tw is None else timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, groups, tw,
                                                  cfg.prism_finder_positions)
@@ -535,8 +549,12 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
             continue
         sw = dict((sec, (a, b)) for sec, a, b in cfg.slope_windows)
         sw.update((sec, (a, b)) for sec, a, b in w["slope_windows"])
+        test = w["slope_test"] or cfg.finder_slope_test
+        if test == "line" and (w["corrected"] or w["nospread"]):
+            raise ValueError(f"finder_arms: {arm!r}: corrected and nospread change the stock slope test, and "
+                             "finder_slope_test is line")
         fa = finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions,
-                           tuple((sec, a, b) for sec, (a, b) in sw.items()), parent)
+                           tuple((sec, a, b) for sec, (a, b) in sw.items()), parent, test)
         if w["corrected"]:
             fa["x_corr"] = finder_x_correction(dg, ctx.counters, parent)
         if w["nospread"]:

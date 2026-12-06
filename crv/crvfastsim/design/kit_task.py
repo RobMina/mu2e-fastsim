@@ -336,6 +336,9 @@ def parser(prog="python -m crvfastsim.design.kit_task run"):
     p.add_argument("--native-lookup-dir", default="", help="the design counters' own tables (table mode native)")
     p.add_argument("--prism-finder-positions", default="weighted", choices=("weighted", "most_lit"),
                    help="triangular prisms: the finder's layer position (PE-weighted mean, or the stock most-lit counter)")
+    p.add_argument("--finder-slope-test", default="stock", choices=("stock", "line"),
+                   help="the finder's slope test: stock (Offline's consecutive-slope window and spread cuts) or line "
+                        "(one straight line through every hit counter, its slope in the window; FomConfig)")
     p.add_argument("--no-finder-cuts", action="store_true",
                    help="diagnostic: k-of-N and threshold only (FomConfig.finder_cuts False)")
     p.add_argument("--native-model-scale", type=float, default=None,
@@ -370,7 +373,10 @@ def setup(a):
                                                    a.place_max_trim, a.place_max_shift, a.place_remedies,
                                                    a.place_tie_walls, a.place_offset_ends),
                         coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters))
-    cfg = dataclasses.replace(cfg, time_window=time_window(a.time_window, a.windows), slope_windows=sw)
+    if a.finder_slope_test != "stock" and a.no_finder_cuts:
+        raise SystemExit("crv_design: finder_slope_test needs the finder cuts")
+    cfg = dataclasses.replace(cfg, time_window=time_window(a.time_window, a.windows), slope_windows=sw,
+                              finder_slope_test=a.finder_slope_test)
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
     muons = dict(origin=z["origin"][:n], direction=z["direction"][:n], p=z["p"][:n])
