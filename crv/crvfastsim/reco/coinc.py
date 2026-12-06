@@ -207,6 +207,38 @@ def _check_coincidence(cluster, cfg):
     return [keep[k] for k in sorted(keep)]   # stock: a set ordered by the pulse Ptr (collection index)
 
 
+def _combos(by_layer, n, T, max_dt, chunk):
+    """[m, n] hit-index combinations (one hit per layer, n distinct layers) that can pass the time cut, in blocks of at
+    most `chunk` rows. A passing combination spans at most max_dt, so it lies inside one of the windows
+    [k max_dt, (k + 2) max_dt); dense layer sets are split into those windows (a combination may come out of two
+    windows: callers take maxima, so repeats change nothing). Memory stays bounded whatever the occupancy (the full
+    grid of a busy 4-layer group is 1e9 rows)."""
+    for layers in combinations(range(N_LAYERS), n):
+        sets = [np.array(by_layer[l], np.int64) for l in layers]
+        if any(len(q) == 0 for q in sets):
+            continue
+        if np.prod([len(q) for q in sets], dtype=float) <= chunk or not np.isfinite(max_dt) or max_dt <= 0:
+            blocks = [sets]
+        else:
+            tt = np.concatenate([T[q] for q in sets])
+            tt = tt[np.isfinite(tt)]
+            if not len(tt):
+                continue
+            k0, k1 = int(np.floor(tt.min() / max_dt)), int(np.floor(tt.max() / max_dt))
+            blocks = []
+            for k in range(k0, k1 + 1):
+                lo, hi = k * max_dt, (k + 2) * max_dt
+                b = [q[(T[q] >= lo) & (T[q] < hi)] for q in sets]
+                if all(len(q) for q in b):
+                    blocks.append(b)
+        for b in blocks:
+            shape = tuple(len(q) for q in b)
+            total = int(np.prod(shape, dtype=np.int64))
+            for a in range(0, total, chunk):
+                idx = np.unravel_index(np.arange(a, min(a + chunk, total)), shape)
+                yield np.stack([q[i] for q, i in zip(b, idx)], -1)
+
+
 def _check_coincidence_vec(cluster, cfg, chunk=2_000_000):
     """_check_coincidence with numpy broadcasting over the layer combinations (uniform cuts in the cluster only)."""
     c = cluster[0]["cuts"]
@@ -218,32 +250,26 @@ def _check_coincidence_vec(cluster, cfg, chunk=2_000_000):
     by_layer = [[i for i, h in enumerate(cluster) if h["layer"] == l] for l in range(N_LAYERS)]
     X = np.array([h["x"] for h in cluster]); Y = np.array([h["y"] for h in cluster]); T = np.array([h["t"] for h in cluster])
     wid = np.full(len(cluster), -np.inf)
-    for layers in combinations(range(N_LAYERS), n):
-        sets = [np.array(by_layer[l], np.int64) for l in layers]
-        if any(len(q) == 0 for q in sets):
+    for cb in _combos(by_layer, n, T, c.max_dt, chunk):
+        x, y, t = X[cb], Y[cb], T[cb]
+        ok = ~(t.max(1) - t.min(1) > c.max_dt)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sl = (x[:, 1:] - x[:, :-1]) / (y[:, 1:] - y[:, :-1])
+        ok &= ~((sl < c.min_slope) | (sl > c.max_slope)).any(1)
+        if n > 2:
+            ok &= ~(np.abs(sl[:, 0] - sl[:, 1]) > c.max_slope_diff)
+        if n > 3:
+            ok &= ~((np.abs(sl[:, 0] - sl[:, 2]) > c.max_slope_diff) | (np.abs(sl[:, 1] - sl[:, 2]) > c.max_slope_diff))
+        cb, x = cb[ok], x[ok]
+        if not len(cb):
             continue
-        grid = np.stack(np.meshgrid(*sets, indexing="ij"), -1).reshape(-1, n)
-        for a in range(0, len(grid), chunk):
-            cb = grid[a:a + chunk]
-            x, y, t = X[cb], Y[cb], T[cb]
-            ok = ~(t.max(1) - t.min(1) > c.max_dt)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                sl = (x[:, 1:] - x[:, :-1]) / (y[:, 1:] - y[:, :-1])
-            ok &= ~((sl < c.min_slope) | (sl > c.max_slope)).any(1)
-            if n > 2:
-                ok &= ~(np.abs(sl[:, 0] - sl[:, 1]) > c.max_slope_diff)
-            if n > 3:
-                ok &= ~((np.abs(sl[:, 0] - sl[:, 2]) > c.max_slope_diff) | (np.abs(sl[:, 1] - sl[:, 2]) > c.max_slope_diff))
-            cb, x = cb[ok], x[ok]
-            if not len(cb):
-                continue
-            o = np.argsort(x, axis=1, kind="stable")
-            xs, hs = np.take_along_axis(x, o, 1), np.take_along_axis(cb, o, 1)
-            gap = np.diff(xs, axis=1)
-            w = np.zeros_like(xs)
-            w[:, 1:] = gap
-            w[:, :-1] = np.maximum(w[:, :-1], gap)
-            np.maximum.at(wid, hs.ravel(), w.ravel())
+        o = np.argsort(x, axis=1, kind="stable")
+        xs, hs = np.take_along_axis(x, o, 1), np.take_along_axis(cb, o, 1)
+        gap = np.diff(xs, axis=1)
+        w = np.zeros_like(xs)
+        w[:, 1:] = gap
+        w[:, :-1] = np.maximum(w[:, :-1], gap)
+        np.maximum.at(wid, hs.ravel(), w.ravel())
     out = []
     for i in np.flatnonzero(wid > -np.inf):
         hh = dict(cluster[i])

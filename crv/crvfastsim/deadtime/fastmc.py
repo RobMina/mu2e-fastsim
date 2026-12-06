@@ -420,7 +420,10 @@ def main(argv=None):
         t_resp += time.perf_counter() - t0
         c["ev"] = c["ev"] + b0
         parts.append(c)
-        print(json.dumps({"bunches_done": b1, "coinc": int(len(c["ev"])), "response_s": round(t_resp, 1)}),
+        print(json.dumps({"bunches_done": b1, "coinc": int(len(c["ev"])), "response_s": round(t_resp, 1),
+                          "max_rss_gb": round(_rss_gb(), 2),
+                          **({"stages_s": {k: round(v, 1) for k, v in timers.items()
+                                           if k.endswith("_s") and isinstance(v, float)}} if a.verbose else {})}),
               flush=True)
     coinc = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
     t_trk = np.load(a.tracks)["t_trk"]
