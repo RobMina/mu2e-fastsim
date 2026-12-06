@@ -204,7 +204,9 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  # the side / top sectors' windows (empty = stock 10 / 20 ns)
                  "time_window": Parameter("string", role="scenario", choices=TIME_WINDOWS, allow_empty=True),
                  **{k: Parameter("number", "ns", "scenario", 0, 1000, exclusive_minimum=True, allow_empty=True)
-                    for k in WINDOW_SECTORS}}
+                    for k in WINDOW_SECTORS},
+                 # the finder's slope windows replacing the stock ones per sector, "T3=-6:6,..." (empty = stock)
+                 "slope_windows": Parameter("string", role="scenario", allow_empty=True)}
     else:
         raise ValueError(f"fastsimkit: task {task!r} has no parameter schema")
     if task in SCALED_TASKS:

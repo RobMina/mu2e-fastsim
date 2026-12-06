@@ -45,6 +45,8 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
                 pulse times (veto.TimeWindowConfig, calibrated defaults), each sector's maxTimeDifference
   window_side, window_top  ns, with time_window stock: the window of the side (R, L) or top (T) sectors and their
                 placed fillers; empty = the stock 10 / 20 ns
+  slope_windows  empty = Offline's stock finder slope windows (as before); "T3=-6:6,R1=-5:5": the named stock
+                sectors' slope window (minSlope:maxSlope) replaced, their placed fillers included (fom.FomConfig)
 Metrics: METRICS (inefficiency and its error, deadtime_rate_ratio, ly_margin, cost and its four terms, ...); with a
 placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy);
 with layer_offset also CENSUS_METRICS (the offset, gap census ok and its violations, counters added by the re-tiling).
@@ -80,9 +82,10 @@ NATIVE_SETS = {
     "tri_t20p00_w40p00_f1p5_h8p50": dict(profile="triangle", thickness=20.0, width=40.0, fiber_diameter=1.548,
                                          fiber_x=1.833333),
 }
-FIXED = ("absorber_material", "profile", "interlock", "table_mode",
+FIXED = (("absorber_material", "profile", "interlock", "table_mode",
          "sample", "dtype", "pe_scale", "kappa", "f_acc", "beta", "aging_c1", "aging_ref",
          "max_muons") + tuple(COST_WEIGHTS) + PLACE + ("coinc_groups", "time_window") + tuple(WINDOW_SECTORS)
+         + ("slope_windows",))
 PARAMS = KNOBS + FIXED
 DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "interlock": "",
             "table_mode": "",
@@ -91,7 +94,7 @@ DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "i
             "max_muons": 0, **{k: "" for k in COST_WEIGHTS}, "place_policy": "", "place_stagger_max": 60.0,
             "place_clearance": 3.0, "place_max_trim": 120.0, "place_max_shift": 500.0, "place_tie_walls": 0,
             "place_offset_ends": "", "place_remedies": "",
-            "coinc_groups": "", "time_window": "", **{k: "" for k in WINDOW_SECTORS}}
+            "coinc_groups": "", "time_window": "", **{k: "" for k in WINDOW_SECTORS}, "slope_windows": ""}
 # file names under the endpoint's crv_design data dir: generated lines (v1) or CRV-entry states (design.sample);
 # dev10m/dev60m: device CRY Run 2 + device overburden (design.device_sample, float64), 10M / 60M CRY events
 SAMPLES = {"run2_ce_proxy_v1": "run2_ce_proxy_v1.npz", "run2_ce_entry_v1": "run2_ce_entry_v1.npz",
@@ -127,6 +130,7 @@ BODY = ('MU=@sample_path@\n'
         + " --cost-weights " + " ".join(f"{k}=@p_{k}@" for k in COST_WEIGHTS)
         + " " + " ".join(f"--{k.replace('_', '-')} @p_{k}@" for k in PLACE + ("coinc_groups", "time_window"))
         + " --windows " + " ".join(f"{k}=@p_{k}@" for k in WINDOW_SECTORS)
+        + " --slope-windows @p_slope_windows@"
         + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}"'
         + ' > "$M2FS_OUT/point.txt" 2>&1 || { tail -20 "$M2FS_OUT/point.txt"; exit 6; }\n'
         'tail -c 400 "$M2FS_OUT/point.txt"\n')
@@ -270,6 +274,27 @@ def time_window(mode, pairs):
                                                  for init in inits), **extra)
 
 
+_SLOPE = re.compile(r"^([A-Z][A-Za-z0-9]*)=([-+]?\d+(?:\.\d*)?):([-+]?\d+(?:\.\d*)?)$")
+
+
+def slope_windows(text):
+    """fom.FomConfig.slope_windows from the slope_windows param, checked without numpy: () when empty; else
+    "SECTOR=MIN:MAX" items, comma-separated (e.g. "T3=-6:6"), each replacing that stock sector's finder slope window
+    (Offline's minSlope / maxSlope, dz per layer step over the layer pitch). Raises ValueError."""
+    out = []
+    for it in (x.strip() for x in (text or "").split(",")):
+        if not it:
+            continue
+        m = _SLOPE.match(it)
+        if not m or not float(m.group(2)) < float(m.group(3)):
+            raise ValueError(f"crv_design: slope window {it!r}: expected SECTOR=MIN:MAX with MIN < MAX, e.g. T3=-6:6")
+        out.append((m.group(1), float(m.group(2)), float(m.group(3))))
+    names = [n for n, _, _ in out]
+    if len(set(names)) != len(names):
+        raise ValueError("crv_design: slope_windows names each sector once")
+    return tuple(out)
+
+
 def run(argv=None):
     """The job side: evaluate one design point, write eval.json and metrics.json into --out."""
     import argparse
@@ -303,6 +328,8 @@ def run(argv=None):
     p.add_argument("--coinc-groups", default="", choices=("",) + COINC_GROUPS)
     p.add_argument("--time-window", default="", choices=("",) + TIME_WINDOWS)
     p.add_argument("--windows", nargs="*", default=[])
+    p.add_argument("--slope-windows", default="",
+                   help="finder slope windows replacing the stock ones, SECTOR=MIN:MAX,...")
     p.add_argument("--table-mode", default="scaled", choices=("scaled", "native"),
                    help="optics: stock tables scaled to the counter, or the counters' own tables (--native-lookup-dir)")
     p.add_argument("--native-lookup-dir", default="", help="the design counters' own tables (table mode native)")
@@ -316,6 +343,12 @@ def run(argv=None):
     design = M.Design(**design_dict(a.design))
     remedy_words(a.place_remedies)
     ctx = fom.Context(lookup_dir=a.lookup_dir, native_lookup_dir=a.native_lookup_dir or None)
+    sw = slope_windows(a.slope_windows)
+    unknown = sorted(set(n for n, _, _ in sw) - set(ctx.cuts))
+    if unknown:
+        raise SystemExit(f"crv_design: slope_windows: no stock sector {unknown}")
+    if sw and a.no_finder_cuts:
+        raise SystemExit("crv_design: slope_windows need the finder cuts")
     native = {} if a.table_mode == "scaled" else dict(
         table_mode="native", **({} if a.native_model_scale is None else {"native_model_scale": a.native_model_scale}))
     cfg = fom.FomConfig(optics=O.OpticsConfig(pe_scale=a.pe_scale, **native),
@@ -326,7 +359,7 @@ def run(argv=None):
                                                    a.place_max_trim, a.place_max_shift, a.place_remedies,
                                                    a.place_tie_walls, a.place_offset_ends),
                         coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters))
-    cfg = dataclasses.replace(cfg, time_window=time_window(a.time_window, a.windows))
+    cfg = dataclasses.replace(cfg, time_window=time_window(a.time_window, a.windows), slope_windows=sw)
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
     muons = dict(origin=z["origin"][:n], direction=z["direction"][:n], p=z["p"][:n])
