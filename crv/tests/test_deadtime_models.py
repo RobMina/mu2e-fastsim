@@ -1,5 +1,6 @@
 """Analytic deadtime models (deadtime.models): every model reproduces its nominal calibration, the models move the
 way their physics says, and the scores (bias, spread, Spearman, pull) are what they claim."""
+import dataclasses
 import math
 
 import numpy as np
@@ -59,3 +60,24 @@ def test_score_bias_spread_and_pull():
     assert s["spread"] == pytest.approx(np.std([0.1, -0.1], ddof=1))
     assert s["spearman"] == pytest.approx(1.0)
     assert s["pull"] == pytest.approx(np.mean([0.05 / 0.05, -0.2 / 0.1]))
+
+
+@pytest.mark.parametrize("model", ["F", "kofN", "depth", "rate"])
+def test_sector_without_light_yield(counters, model):
+    """A stock sector with zero light yield (run2_v09's inner cryo sectors) and zero calibrated deadtime: every model
+    still predicts, and that sector contributes nothing."""
+    ctx = _ctx(counters)
+    ctx.sectors["B"] = dataclasses.replace(ctx.sectors["B"], yield_per_mev=0.0)
+    cal = DM.calibration_from({"A": 0.02, "B": 0.0})
+    got = DM.predict(M.Design(), ctx, cal, model)
+    assert got == pytest.approx(0.02, rel=1e-9)
+    assert DM.predict(M.Design(coincidence_layers=2), ctx, cal, model) >= 0.0
+
+
+def test_score_uses_each_sides_nominal():
+    """A model whose nominal is off by a constant factor (e.g. sectors combined as independent) scores as exact."""
+    mc = {"nominal": 0.10, "a": 0.05, "b": 0.20}
+    err = {"nominal": 0.001, "a": 0.005, "b": 0.01}
+    pred = {n: 1.18 * v for n, v in mc.items()}
+    s = DM.score(pred, mc, err)
+    assert s["bias"] == pytest.approx(0.0, abs=1e-12) and s["spread"] == pytest.approx(0.0, abs=1e-12)

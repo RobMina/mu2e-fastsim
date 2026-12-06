@@ -7,7 +7,8 @@ the model, never read from a measurement) and predicts every other design:
   depth  method F with f_acc = 0: penetrating showers only (area, absorber attenuation), no k dependence;
   rate   rate scaling: each sector's rate times its scintillator volume ratio (no k, no light yield);
   F_loo  method F with f_acc fitted to the other designs (leave-one-out), the best F can do without this design.
-Scores over the non-nominal designs, on ratios to nominal r = D / D_nominal: bias = mean(r_model / r_MC - 1),
+Scores over the non-nominal designs, on ratios to nominal r = D / D_nominal (the model's over its own nominal,
+the MC's over the MC nominal): bias = mean(r_model / r_MC - 1),
 spread = std of the same, Spearman rank correlation of model and MC deadtime (nominal included), and the mean pull
 (r_model - r_MC) / sigma_MC.
 
@@ -57,7 +58,8 @@ def _rate_scaling(design, ctx, calibration, nominal=None):
     for a, b in zip(t1, t0):
         d0 = float(calibration["deadtime"].get(b["name"], 0.0))
         r0 = -math.log(max(1.0 - d0, 1e-300)) / dt_veto
-        tot += r0 * (a["n_roads"] * a["N"] * a["vol"]) / (b["n_roads"] * b["N"] * b["vol"])
+        den = b["n_roads"] * b["N"] * b["vol"]
+        tot += r0 * (a["n_roads"] * a["N"] * a["vol"]) / den if den > 0 and r0 > 0 else 0.0
     return 1.0 - math.exp(-dt_veto * tot)
 
 
@@ -93,7 +95,8 @@ def score(pred, mc, mc_err, nominal="nominal"):
     """Bias, spread, Spearman and mean pull of predicted deadtimes against the MC (dicts keyed by design)."""
     names = [n for n in mc if n != nominal and n in pred]
     d0 = mc[nominal]
-    rm = np.array([pred[n] / d0 for n in names])
+    p0 = pred.get(nominal, d0)                  # each side's own nominal: the model's union of sectors need not
+    rm = np.array([pred[n] / p0 for n in names])  # equal the MC's event-level total
     rt = np.array([mc[n] / d0 for n in names])
     se = np.array([math.hypot(mc_err[n] / d0, mc[n] * mc_err[nominal] / d0 ** 2) for n in names])
     rel = rm / rt - 1.0
