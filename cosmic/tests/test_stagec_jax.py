@@ -114,6 +114,33 @@ def test_slab_against_reference(ci_lib, scheme, tkin, fluct):
     compare_slab(n, n, tkin, scheme, ci_lib, fluct)
 
 
+def test_chunk_takes_tables_as_arguments(ci_lib):
+    """The chunk passes the field's, geometry's and physics' arrays as arguments (hoist) and gives what a jit that
+    closes over them gives, bit for bit."""
+    s = SC.Settings(photonuclear="library")
+    geom = slab_geometry()
+    ph = SC.Physics(geom, s, materials=M.get, nuc_lib=ci_lib)
+    st = SC.Stepper(Uniform((0.0, 0.0, 1.0)), DG.DeviceDSGeometry(geom, cell=100.0, reach=100.0), ph, box=BOX)
+    leaves, rebuild = SC.hoist((st.field, st.geom, st.phys))
+    assert any(x is ph.sec.br_s for x in leaves) and any(x is ph.nuc.prod_p for x in leaves)
+    field, dgeom, phys = rebuild(iter(leaves))
+    assert phys.sec.br_s is ph.sec.br_s and dgeom.buckets[0]["planes"] is st.geom.buckets[0]["planes"]
+    x, p3, q = straight(64, 5e3)
+    lanes = SC.initial(jax.random.PRNGKey(0), x, p3, np.zeros(64), q, s=s)
+    buf = SC.empty_emission(s.buffer, lanes.x.dtype)
+    key = jax.random.PRNGKey(4)
+    run = st.chunk(8)
+    new = run(key, lanes, buf)
+
+    @jax.jit
+    def closed(key, lanes, buf):
+        return jax.lax.fori_loop(0, 8, lambda i, c: st.step(jax.random.fold_in(key, i), *c), (lanes, buf))
+    old = closed(key, lanes, buf)
+    for a, b in zip(jax.tree_util.tree_leaves(new), jax.tree_util.tree_leaves(old)):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    assert run.lower(key, lanes, buf) is not None
+
+
 def test_helix_uniform_field():
     """Vacuum in 1 T along z: the transverse radius and the pitch stay the helix's."""
     geom = DG.DSGeometry.from_pieces([box_piece("Far|G4_Al", (4000, 4000, 4000), (4100, 4100, 4100))], {})

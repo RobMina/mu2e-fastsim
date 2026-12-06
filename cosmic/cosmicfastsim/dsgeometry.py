@@ -812,6 +812,29 @@ class DeviceDSGeometry:
             out = jnp.where(lay > 0, self.straw_label[jnp.maximum(lay - 1, 0)], out)
         return out
 
+    def locate_chord(self, x0, pts):
+        """[n, T] labels of the points pts [n, T, 3] on the chords from x0 [n, 3] (each within reach_at(x0) of x0),
+        tested against the candidates of x0's leaf as columns() does: one gather of the candidates per chord, the
+        points one at a time (lax.scan), so the memory is that of one locate of n points, not of n T."""
+        import jax
+        import jax.numpy as jnp
+        eps = 1e-9 if x0.dtype == jnp.float64 else 1e-4
+        cands = self._cands(x0)
+        Ps = [b["planes"].astype(x0.dtype)[c] for b, c in cands]                  # [n, C, K, 4] per bucket
+
+        def one(_, x):
+            cnt = jnp.zeros((x.shape[0], self.n_labels), jnp.int32)
+            for (b, c), P in zip(cands, Ps):
+                inside = jnp.all(jnp.einsum("nckj,nj->nck", P[..., :3], x) <= P[..., 3] + eps, axis=-1)
+                cnt = cnt + self._labels(b, c, jnp.where(inside, b["sign"][c], 0))
+            best = jnp.argmax(cnt, axis=-1)
+            out = jnp.where(jnp.take_along_axis(cnt, best[:, None], 1)[:, 0] > 0, best, 0)
+            if self.straws is not None:
+                lay = self.straws.locate_layer(x)
+                out = jnp.where(lay > 0, self.straw_label[jnp.maximum(lay - 1, 0)], out)
+            return None, out
+        return jax.lax.scan(one, None, jnp.swapaxes(pts, 0, 1))[1].T
+
     def columns(self, x0, x1):
         """[n, L] path length per label along the chords x0 -> x1 [n, 3] (label 0: the rest), candidates of x0's
         leaf."""

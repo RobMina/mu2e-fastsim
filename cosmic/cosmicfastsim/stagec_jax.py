@@ -17,7 +17,7 @@ any object with evaluate(x) -> (B [n, 3] in T, covered [n])). Per step and lane:
 * discrete interactions counted as Geant4 counts them: per process (muIoni, muBrems, muPairProd, muonNuclear) a
   remaining number of interaction lengths; the chord's Lambda = sum over labels of rate x length is taken off it, and
   when it is used up the process fires once on that chord, in a label drawn with probability rate x length, at a
-  point of that label on the chord (rejection with locate, LOCATE_TRIES tries), and the next length is drawn minus
+  point of that label on the chord (rejection with locate_chord, LOCATE_TRIES tries), and the next length is drawn minus
   the rest of the chord's Lambda (a second interaction of one process on one chord moves to the next chord with
   material: the count is kept, its place moves);
 * the secondaries: muIoni / muBrems / muPairProd through weights_jax.split_samples with the label's G4Region copies
@@ -35,6 +35,7 @@ fixed buffer (Emission) that `transport` drains between chunks of steps.
 The forced scheme (W2) is not on the device: cosmicfastsim.weights.run_muon has it. Every function computes in the
 dtype of the lanes' positions (`initial`: the device float, hepsimkernels.precision). Units: MeV, mm, ns, T.
 """
+import copy
 from typing import NamedTuple
 
 import numpy as np
@@ -261,6 +262,39 @@ def _gather(mask, slots):
     return idx, jnp.minimum(idx, n - 1), idx < n
 
 
+_OWN = ("cosmicfastsim", "beamfastsim", "mu2efastsim", "hepsimkernels", "__main__")
+
+
+def hoist(obj):
+    """(leaves, rebuild): the jax arrays reachable from obj through NamedTuples, tuples, lists, dicts and the
+    attributes of this project's objects, and rebuild(iterator of leaves) -> a shallow copy of obj with them in
+    place. A jitted function that takes the leaves as arguments, instead of closing over obj, keeps the tables out
+    of the compiled program: XLA would otherwise hold them as constants (and fold casts of them into new ones)."""
+    if isinstance(obj, jax.Array):
+        return [obj], lambda it: next(it)
+    if isinstance(obj, tuple) and hasattr(obj, "_fields"):
+        parts = [hoist(v) for v in obj]
+        return [x for p in parts for x in p[0]], lambda it: type(obj)(*[p[1](it) for p in parts])
+    if isinstance(obj, (tuple, list)):
+        parts = [hoist(v) for v in obj]
+        return [x for p in parts for x in p[0]], lambda it: type(obj)(p[1](it) for p in parts)
+    if isinstance(obj, dict):
+        parts = {k: hoist(v) for k, v in obj.items()}
+        return [x for p in parts.values() for x in p[0]], lambda it: {k: p[1](it) for k, p in parts.items()}
+    if hasattr(obj, "__dict__") and not isinstance(obj, type) and type(obj).__module__.split(".")[0] in _OWN:
+        parts = {k: hoist(v) for k, v in vars(obj).items()}
+        if not any(p[0] for p in parts.values()):
+            return [], lambda it: obj
+
+        def rebuild(it):
+            new = copy.copy(obj)
+            for k, p in parts.items():
+                object.__setattr__(new, k, p[1](it))          # frozen dataclasses (NucTable) included
+            return new
+        return [x for p in parts.values() for x in p[0]], rebuild
+    return [], lambda it: obj
+
+
 class Stepper:
     """One step of every lane, (key, Lanes, Emission) -> (Lanes, Emission), for a field, a DeviceDSGeometry and its
     Physics. box: (lo, hi) of the domain (default the geometry's pieces' box): a lane whose chord ends outside it
@@ -407,7 +441,7 @@ class Stepper:
             x0j, d01 = st.x[jj], xn[jj] - st.x[jj]
             fr = jax.random.uniform(kpos, (s.slots, LOCATE_TRIES), dtype=dt)
             pts = x0j[:, None, :] + fr[..., None] * d01[:, None, :]
-            hit = geom.locate(pts.reshape(-1, 3)).reshape(s.slots, LOCATE_TRIES) == lb[:, None]
+            hit = geom.locate_chord(x0j, pts) == lb[:, None]
             first = jnp.argmax(hit, axis=1)
             fsel = jnp.take_along_axis(fr, first[:, None], 1)[:, 0]
             pos = x0j + fsel[:, None] * d01
@@ -484,12 +518,23 @@ class Stepper:
         return new, buf
 
     def chunk(self, steps):
-        """jit-able (key, Lanes, Emission) -> (Lanes, Emission) over `steps` steps."""
-        def run(key, st, buf):
+        """Jitted (key, Lanes, Emission) -> (Lanes, Emission) over `steps` steps. The field's, geometry's and
+        physics' arrays are passed as arguments (hoist), not compiled in; `.lower(key, st, buf)` lowers it."""
+        leaves, rebuild = hoist((self.field, self.geom, self.phys))
+
+        def run(key, st, buf, leaves):
+            me = copy.copy(self)
+            me.field, me.geom, me.phys = rebuild(iter(leaves))
+
             def body(i, c):
-                return self.step(jax.random.fold_in(key, i), *c)
+                return me.step(jax.random.fold_in(key, i), *c)
             return lax.fori_loop(0, steps, body, (st, buf))
-        return jax.jit(run)
+        f = jax.jit(run)
+
+        def call(key, st, buf):
+            return f(key, st, buf, leaves)
+        call.lower = lambda key, st, buf: f.lower(key, st, buf, leaves)
+        return call
 
 
 def _host(buf, regions):

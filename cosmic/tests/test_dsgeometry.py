@@ -359,6 +359,10 @@ def test_adaptive_grid_matches_the_reference():
     x1 = x + u / np.linalg.norm(u, axis=1)[:, None] * (reach * rng.uniform(0.2, 1.0, len(x)))[:, None]
     np.testing.assert_allclose(np.asarray(d.columns(jnp.asarray(x), jnp.asarray(x1))), geom.columns(x, x1),
                                atol=1e-9)
+    fr = rng.uniform(0, 1, (len(x), 5))                         # points on the chords, located from x's leaf
+    pts = x[:, None] + fr[..., None] * (x1 - x)[:, None]
+    np.testing.assert_array_equal(np.asarray(d.locate_chord(jnp.asarray(x), jnp.asarray(pts))),
+                                  geom.locate(pts.reshape(-1, 3)).reshape(len(x), 5))
 
 
 def _even_odd(v, p):
