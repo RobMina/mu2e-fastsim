@@ -289,7 +289,7 @@ def hoist(obj):
         def rebuild(it):
             new = copy.copy(obj)
             for k, p in parts.items():
-                setattr(new, k, p[1](it))
+                object.__setattr__(new, k, p[1](it))          # frozen dataclasses (NucTable) included
             return new
         return [x for p in parts.values() for x in p[0]], rebuild
     return [], lambda it: obj
