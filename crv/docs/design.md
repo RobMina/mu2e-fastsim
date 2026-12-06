@@ -100,7 +100,13 @@ transport: straggled loss, Highland scattering to the MSC plane) and start on th
 muons that range out above it are dropped. Inside the CRV each muon loses the mean (Bethe) energy in the designed
 counters and absorbers in path order (`veto.stack_range`): crossings after it stops are dropped, and a muon that
 stops before the CE-like region is left out of the inefficiency (it cannot reach the tracker; `stopped_fraction`).
-The P_coinc of a sector also carries the finder's slope window and minimum cluster PE (`veto.finder_factor`).
+The P_coinc of a sector also carries the finder's slope window and minimum cluster PE (`veto.finder_factor`). The slope
+windows are Offline's per sector (`prolog_v11`, set for the stock 42 mm layer offset; T3 is -4 to 3 where T4/T5
+are -6 to 6). `FomConfig.slope_windows` (kit param `slope_windows`, e.g. `T3=-6:6`) replaces a stock sector's window,
+its placed fillers included; empty keeps the stock windows. The finder's slope uses counter centres, so with another
+layer offset a muon's apparent slope moves by whole counter pitches plus the offset: a window tuned for 42 mm can cut
+steep muons at other offsets. A wider window also passes more accidental coincidences, which the deadtime model
+(counter rates) does not include.
 
 ### Device sample (`device_sample.py`, `entry_jax.py`)
 

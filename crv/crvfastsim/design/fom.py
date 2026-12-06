@@ -72,6 +72,8 @@ class FomConfig:
     prism_finder_positions: str = "weighted"   # triangular prisms: the finder's layer position (veto.finder_factor)
     time_window: object = None   # veto.TimeWindowConfig: the finder's coincidence time window (veto.p_miss timing);
                                  # None = no time window (the k-of-N, threshold and finder cuts only)
+    slope_windows: tuple = ()   # (stock sector, min_slope, max_slope): the finder's slope window of that sector and
+                                # its placed fillers replaced (finder_config); () = Offline's stock windows
     placement: object = None   # placement.PlacementConfig: lay the design out (layout.py) and place it in the
                                # detector envelope (placement.py), scoring every placed variant; None = module.build
                                # on the stock sector positions, no envelope
@@ -180,12 +182,20 @@ def _stock_required(cuts):
     return {n: int(c.coincidence_layers) for n, c in cuts.items()}
 
 
-def finder_config(dg, cuts, bars, prism_positions="weighted"):
-    """veto.p_miss `finder` argument: the sector cuts' slope window, slope difference and minimum cluster PE."""
+def finder_config(dg, cuts, bars, prism_positions="weighted", slope_windows=(), parent=None):
+    """veto.p_miss `finder` argument: the sector cuts' slope window, slope difference and minimum cluster PE.
+    slope_windows: (stock sector, min, max) replacing the slope window of that sector and of every sector whose
+    parent (placed fillers; parent: {sector: stock sector}, None = every sector its own) it is."""
     names = dg.sector_names
-    return dict(dg=dg, bar=bars, prism_positions=prism_positions,
-                min_slope=np.array([cuts[n].min_slope for n in names], float),
-                max_slope=np.array([cuts[n].max_slope for n in names], float),
+    lo = np.array([cuts[n].min_slope for n in names], float)
+    hi = np.array([cuts[n].max_slope for n in names], float)
+    par = [n if parent is None else parent.get(n, n) for n in names]
+    for sec, a, b in slope_windows:
+        hit = [i for i, p in enumerate(par) if p == sec]
+        if not hit:
+            raise ValueError(f"finder_config: slope window for {sec!r}, which the layout does not have")
+        lo[hit], hi[hit] = a, b
+    return dict(dg=dg, bar=bars, prism_positions=prism_positions, min_slope=lo, max_slope=hi,
                 max_slope_diff=np.array([cuts[n].max_slope_diff for n in names], float),
                 min_pe=np.array([cuts[n].min_cluster_pes for n in names], float))
 
@@ -473,7 +483,8 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     thr = np.full_like(thr0, design.pe_threshold) if design.pe_threshold is not None else thr0
     k = np.array([V.required_layers(int(dg.n_layers[s]), req[nm], design.coincidence_layers, design.spare_layers)
                   for s, nm in enumerate(names)])
-    fcfg = finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions) if cfg.finder_cuts else None
+    fcfg = (finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows, parent)
+            if cfg.finder_cuts else None)
     gidx = V.group_index(names, groups)
     tcfg = None if tw is None else timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, groups, tw,
                                                  cfg.prism_finder_positions)
@@ -490,7 +501,8 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
         if arm == "off":
             arms[arm] = None
         else:
-            base = fcfg or finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions)
+            base = fcfg or finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows,
+                                         parent)
             arms[arm] = dict(base, x_corr=finder_x_correction(dg, ctx.counters, parent))
     covered = np.zeros(n, bool)
     covered[idx[:, 0]] = True
