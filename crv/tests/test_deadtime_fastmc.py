@@ -110,6 +110,7 @@ def test_ladder_pairing_counts_each_bunch_m_times(dtype, monkeypatch):
 def test_cli_precision_follows_mu2efs_env(name):
     """fastmc's report precision is the device precision MU2EFS_DEVICE_FLOAT asks for (fresh process: the setting
     is read once, at the first import of the precision module)."""
+    pytest.importorskip("jax")      # the device precision module needs JAX
     import os
     import subprocess
     import sys
