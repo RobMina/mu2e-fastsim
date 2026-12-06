@@ -210,3 +210,43 @@ def test_corrected_finder_of_a_pattern_sees_the_stock_slopes(counters):
     xs, ys = V.finder_positions(st, np.arange(st.nbars))
     np.testing.assert_allclose(x - F.finder_x_correction(dg, counters), xs, atol=1e-9)
     np.testing.assert_allclose(y, ys, atol=1e-9)
+
+
+def test_parse_finder_arm():
+    assert F.parse_finder_arm("corrected") == dict(off=False, corrected=True, nospread=False, slope_windows=())
+    w = F.parse_finder_arm("corrected+slope:T3=-6:6,R1=-5:5+nospread")
+    assert w["corrected"] and w["nospread"] and w["slope_windows"] == (("T3", -6.0, 6.0), ("R1", -5.0, 5.0))
+    assert F.parse_finder_arm("off")["off"]
+    for bad in ("wide", "off+corrected", "corrected+corrected", "slope:", "slope:T3=6:-6", "", "nospread+",
+                "slope:T3=-6:6+slope:R1=-5:5"):
+        with pytest.raises(ValueError):
+            F.parse_finder_arm(bad)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_finder_arm_combinations(counters, dtype):
+    """A slope arm equals a job scored with those windows; widening or dropping a cut never misses a muon more often,
+    narrowing never less; corrected combines with a slope arm."""
+    import dataclasses
+    mu, ctx = _muons(3000, seed=27), _ctx(counters)
+    arms = ("slope:A=-0.05:0.05", "slope:A=-9:9", "nospread", "slope:A=-9:9+nospread", "corrected+slope:A=-0.05:0.05",
+            "off")
+    cfg = F.FomConfig(extra_pe_thresholds=(12.0,), finder_arms=arms, keep_p_miss=True)
+    for d in (M.Design(), M.Design(layer_shifts=(0.0, 30.0, 30.0, 0.0))):
+        r = F.evaluate(d, mu, ctx, cfg, dtype=dtype)
+        q = r["p_miss"]
+        job = F.evaluate(d, mu, ctx, dataclasses.replace(cfg, finder_arms=(), slope_windows=(("A", -0.05, 0.05),)),
+                         dtype=dtype)
+        assert r["inefficiency_pe"]["design|slope:A=-0.05:0.05"]["inefficiency"] == job["inefficiency"]
+        np.testing.assert_array_equal(q["12|slope:A=-0.05:0.05"], job["p_miss"]["12"])
+        for t in ("design", "12"):
+            ok = np.isfinite(q[t])
+            assert np.all(q[f"{t}|slope:A=-0.05:0.05"][ok] >= q[t][ok] - 1e-6)
+            assert np.all(q[f"{t}|slope:A=-9:9"][ok] <= q[t][ok] + 1e-6)
+            assert np.all(q[f"{t}|nospread"][ok] <= q[t][ok] + 1e-6)
+            assert np.all(q[f"{t}|slope:A=-9:9+nospread"][ok] <= q[f"{t}|slope:A=-9:9"][ok] + 1e-6)
+            assert np.all(q[f"{t}|off"][ok] <= q[f"{t}|slope:A=-9:9+nospread"][ok] + 1e-6)
+        if d.layer_shifts is None:            # nothing to correct on the nominal design
+            np.testing.assert_array_equal(q["design|corrected+slope:A=-0.05:0.05"], q["design|slope:A=-0.05:0.05"])
+    with pytest.raises(ValueError):
+        F.evaluate(M.Design(), mu, ctx, F.FomConfig(finder_arms=("slope:Z9=-1:1",)), dtype=dtype)

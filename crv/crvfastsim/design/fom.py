@@ -12,7 +12,8 @@
   inefficiency_pe    with FomConfig.extra_pe_thresholds: the inefficiency (and its per-sector split) at each listed
                      threshold, one PE threshold in every sector, on the same crossings and expected PE (the
                      deadtime and the other figures stay at the design's thresholds); with FomConfig.finder_arms
-                     also each threshold ("design" or the value) with each finder arm, labelled "<threshold>|<arm>".
+                     also each threshold ("design" or the value) with each finder arm, labelled "<threshold>|<arm>"
+                     (arms: parse_finder_arm, e.g. "corrected", "off", "slope:T3=-6:6+nospread").
 With FomConfig.keep_p_miss the result also carries ``p_miss``: {label: float32 [n] P_miss per muon, NaN for the
 muons that stop}, label "design" for the design's thresholds and the threshold for each extra one, for paired
 comparisons of designs on the same muons (not JSON: pop it before writing).
@@ -200,7 +201,31 @@ def finder_config(dg, cuts, bars, prism_positions="weighted", slope_windows=(), 
                 min_pe=np.array([cuts[n].min_cluster_pes for n in names], float))
 
 
-FINDER_ARMS = ("corrected", "off")   # FomConfig.finder_arms (fom docstring)
+FINDER_ARMS = ("corrected", "off", "nospread", "slope:")   # FomConfig.finder_arms words (parse_finder_arm)
+
+
+def parse_finder_arm(spec):
+    """One FomConfig.finder_arms entry: words joined by "+", checked without numpy. "corrected": the finder subtracts
+    the design's layer shifts (finder_x_correction); "nospread": no max_slope_diff cut; "slope:SEC=MIN:MAX[,...]":
+    those stock sectors' slope windows replaced on top of FomConfig.slope_windows (kit_task.slope_windows syntax);
+    "off": no slope or cluster-PE cuts at all (alone). E.g. "corrected+slope:T3=-6:6", "slope:T3=-6:6+nospread".
+    Returns dict(off, corrected, nospread, slope_windows). Raises ValueError."""
+    from .kit_task import slope_windows as parse_windows
+    words = [w for w in str(spec).split("+")]
+    out = dict(off=False, corrected=False, nospread=False, slope_windows=())
+    for w in words:
+        if w in ("off", "corrected", "nospread") and not out[w]:
+            out[w] = True
+        elif w.startswith("slope:") and not out["slope_windows"]:
+            out["slope_windows"] = parse_windows(w[len("slope:"):])
+            if not out["slope_windows"]:
+                raise ValueError(f"finder_arms: {spec!r}: empty slope window list")
+        else:
+            raise ValueError(f"finder_arms: {spec!r}: {w!r} is not one of corrected, off, nospread, slope:SEC=MIN:MAX "
+                             "(each once, joined by +)")
+    if out["off"] and len(words) > 1:
+        raise ValueError(f"finder_arms: {spec!r}: off drops every finder cut, it takes no other word")
+    return out
 
 
 def finder_x_correction(dg, counters, parent=None):
@@ -496,14 +521,19 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     pm, (gt, gs, pc) = p_miss_at(thr)
     arms = {}
     for arm in cfg.finder_arms:
-        if arm not in FINDER_ARMS:
-            raise ValueError(f"finder_arms: {arm!r} is not one of {FINDER_ARMS}")
-        if arm == "off":
+        w = parse_finder_arm(arm)
+        if w["off"]:
             arms[arm] = None
-        else:
-            base = fcfg or finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows,
-                                         parent)
-            arms[arm] = dict(base, x_corr=finder_x_correction(dg, ctx.counters, parent))
+            continue
+        sw = dict((sec, (a, b)) for sec, a, b in cfg.slope_windows)
+        sw.update((sec, (a, b)) for sec, a, b in w["slope_windows"])
+        fa = finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions,
+                           tuple((sec, a, b) for sec, (a, b) in sw.items()), parent)
+        if w["corrected"]:
+            fa["x_corr"] = finder_x_correction(dg, ctx.counters, parent)
+        if w["nospread"]:
+            fa["max_slope_diff"] = np.full_like(fa["max_slope_diff"], np.inf)
+        arms[arm] = fa
     covered = np.zeros(n, bool)
     covered[idx[:, 0]] = True
     ymax = np.full(n, -np.inf)
