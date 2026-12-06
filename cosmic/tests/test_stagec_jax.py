@@ -50,9 +50,18 @@ def ci_lib():
     return N.library(N.CI_NAME)
 
 
-def run_device(geom, s, x, p3, charge, box=BOX, b=(0.0, 0.0, 0.0), lib=None, seed=0, chunk=16):
+def stepper(geom, s, box=BOX, b=(0.0, 0.0, 0.0), lib=None):
     ph = SC.Physics(geom, s, materials=M.get, nuc_lib=lib)
-    st = SC.Stepper(Uniform(b), DG.DeviceDSGeometry(geom, cell=100.0, reach=100.0), ph, box=box)
+    return SC.Stepper(Uniform(b), DG.DeviceDSGeometry(geom, cell=100.0, reach=100.0), ph, box=box)
+
+
+def run_device(geom, s, x, p3, charge, box=BOX, b=(0.0, 0.0, 0.0), lib=None, seed=0, chunk=16, lanes=None, st=None):
+    """transport of all muons at once, or transport_stream through `lanes` lanes; st: a Stepper to reuse (its
+    compiled chunk with it)."""
+    st = stepper(geom, s, box, b, lib) if st is None else st
+    if lanes is not None:
+        return SC.transport_stream(st, x, p3, np.zeros(len(x)), charge, jax.random.PRNGKey(seed),
+                                   jax.random.PRNGKey(seed + 1), lanes=lanes, chunk=chunk)
     lanes = SC.initial(jax.random.PRNGKey(seed), x, p3, np.zeros(len(x)), charge, s=s)
     return SC.transport(st, lanes, jax.random.PRNGKey(seed + 1), chunk=chunk)
 
@@ -74,9 +83,9 @@ def per_muon(proc, weight, mu, n, name, weighted):
     return np.bincount(mu[k], weights=weight[k] if weighted else None, minlength=n)[:n]
 
 
-def compare_slab(n_dev, n_ref, tkin, scheme, lib, fluct=False):
+def compare_slab(n_dev, n_ref, tkin, scheme, lib, fluct=False, lanes=None):
     s = SC.Settings(scheme=scheme, decays=False, msc="none", fluct=fluct, slots=256, buffer=1 << 18)
-    fin, em, info = run_device(slab_geometry(), s, *straight(n_dev, tkin), lib=lib)
+    fin, em, info = run_device(slab_geometry(), s, *straight(n_dev, tkin), lib=lib, lanes=lanes)
     assert info["fates"]["exited"] == n_dev, info
     assert fin["waits"].sum() == 0
     ref = run_reference(n_ref, tkin, scheme, lib, fluct=fluct)
@@ -100,11 +109,57 @@ def compare_slab(n_dev, n_ref, tkin, scheme, lib, fluct=False):
         f = em["forced"]
         assert np.all(em["weight"][f] == pytest.approx(1.0 / SP.SPLIT_FACTOR))
         assert np.all(em["ke"][f] <= SP.MAX_ENERGY_DS2)
-    return fin, em
+    return fin, em, info
 
 
 def test_slab_analog_quick(ci_lib):
     compare_slab(200, 200, 3e3, "analog", ci_lib)
+
+
+def test_stream_slab_against_reference(ci_lib):
+    """Refilled lanes give the reference's secondaries and loss: 200 muons through 48 lanes."""
+    fin, em, info = compare_slab(200, 200, 3e3, "analog", ci_lib, lanes=48)
+    assert info["refills"] == 152
+    assert set(np.unique(em["mu"])) <= set(range(200)) and np.all(fin["mu"] == np.arange(200))
+
+
+def test_stream_is_transport_when_the_lanes_hold_every_muon(ci_lib):
+    """lanes >= N: transport_stream is transport bit for bit (random losses, Highland, fluctuations)."""
+    s = SC.Settings(scheme="analog", decays=False, msc="highland", fluct=True, slots=64, buffer=1 << 14)
+    x, p3, q = straight(48, 3e3)
+    st = stepper(slab_geometry(), s, lib=ci_lib)
+    ref = run_device(None, s, x, p3, q, chunk=4, st=st)
+    for lanes in (48, 64):
+        got = run_device(None, s, x, p3, q, chunk=4, lanes=lanes, st=st)
+        for a, b in ((ref[0], got[0]), (ref[1], got[1])):
+            assert a.keys() == b.keys()
+            for k in a:
+                np.testing.assert_array_equal(a[k], b[k], err_msg=k)
+        assert got[2]["refills"] == 0 and got[2]["chunks"] == ref[2]["chunks"]
+
+
+def test_stream_refills_straight_lines_in_vacuum():
+    """Field-free vacuum, muons of different path lengths to the box: through 6 lanes every muon ends where it
+    ends in one transport of all of them, and the lanes are busier."""
+    geom = DG.DSGeometry.from_pieces([box_piece("Far|G4_Al", (4000, 4000, 4000), (4100, 4100, 4100))], {})
+    n = 20
+    ang = np.linspace(0.05, 1.5, n)
+    p3 = 2e3 * np.stack([np.sin(ang), np.zeros(n), np.cos(ang)], 1)
+    q = np.where(np.arange(n) % 2 == 0, -1.0, 1.0)
+    s = SC.Settings(decays=False, msc="none", fluct=False, slots=8, buffer=64)
+    box = ((-5000,) * 3, (5000,) * 3)
+    st = stepper(geom, s, box)
+    fa, ea, ia = run_device(None, s, np.zeros((n, 3)), p3, q, chunk=8, st=st)
+    fb, eb, ib = run_device(None, s, np.zeros((n, 3)), p3, q, chunk=8, lanes=6, st=st)
+    assert ea["ke"].size == eb["ke"].size == 0
+    assert ia["fates"]["exited"] == ib["fates"]["exited"] == n and ib["refills"] == n - 6
+    assert len(np.unique(fa["steps"])) > 3
+    np.testing.assert_array_equal(fb["mu"], np.arange(n))
+    np.testing.assert_array_equal(fb["steps"], fa["steps"])
+    for k in ("x", "u", "t", "path", "tkin"):
+        np.testing.assert_allclose(fb[k], fa[k], rtol=1e-12, atol=1e-9, err_msg=k)
+    occ_all = fa["steps"].sum() / (ia["chunks"] * 8 * n)
+    assert ib["occupancy"] > occ_all
 
 
 @pytest.mark.slow
@@ -130,6 +185,7 @@ def test_chunk_takes_tables_as_arguments(ci_lib):
     buf = SC.empty_emission(s.buffer, lanes.x.dtype)
     key = jax.random.PRNGKey(4)
     run = st.chunk(8)
+    assert st.chunk(8) is run and st.chunk(4) is not run
     new = run(key, lanes, buf)
 
     @jax.jit
@@ -208,8 +264,8 @@ import test_stagec_jax as T
 assert dprec.SINGLE
 lib = N.library(N.CI_NAME)
 s = SC.Settings(scheme="analog", decays=False, msc="highland", fluct=True, slots=256, buffer=1 << 18)
-fin, em, info = T.run_device(T.slab_geometry(), s, *T.straight(400, 3e3), lib=lib)
-assert info["fates"]["exited"] == 400, info
+fin, em, info = T.run_device(T.slab_geometry(), s, *T.straight(400, 3e3), lib=lib, lanes=160)
+assert info["fates"]["exited"] == 400 and info["refills"] == 240, info
 assert fin["x"].dtype == np.float32 and em["ke"].dtype == np.float32
 geom = DG.DSGeometry.from_pieces([T.box_piece("Far|G4_Al", (4000, 4000, 4000), (4100, 4100, 4100))], {})
 p3 = np.array([[500.0, 0.0, 100.0]])
