@@ -544,7 +544,7 @@ class Stepper:
 
 def _host(buf, regions):
     k = int(buf.count)
-    a = lambda x: np.asarray(x)[:k]
+    a = lambda x: np.array(np.asarray(x)[:k])   # a copy: a view would keep the whole buffer alive per chunk
     return dict(pdg=a(buf.pdg), ke=a(buf.ke), dir=a(buf.dir), pos=a(buf.pos), t=a(buf.t), tau=a(buf.tau),
                 weight=a(buf.weight), forced=a(buf.forced), process=np.array(PROCESSES, object)[a(buf.proc)],
                 region=np.array(regions, object)[a(buf.region)], mu=a(buf.mu))

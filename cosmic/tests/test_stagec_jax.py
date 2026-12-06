@@ -197,6 +197,14 @@ def test_chunk_takes_tables_as_arguments(ci_lib):
     assert run.lower(key, lanes, buf) is not None
 
 
+def test_host_rows_do_not_hold_the_buffer():
+    """_host copies the filled rows: a view of the buffer would keep every chunk's whole buffer in memory."""
+    buf = SC.empty_emission(1 << 12, jnp.float64)._replace(count=jnp.asarray(3, jnp.int32))
+    rows = SC._host(buf, ["a"])
+    for k, v in rows.items():
+        assert len(v) == 3 and v.base is None, k
+
+
 def test_helix_uniform_field():
     """Vacuum in 1 T along z: the transverse radius and the pitch stay the helix's."""
     geom = DG.DSGeometry.from_pieces([box_piece("Far|G4_Al", (4000, 4000, 4000), (4100, 4100, 4100))], {})
