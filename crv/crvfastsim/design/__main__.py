@@ -1,5 +1,5 @@
-"""python -m crvfastsim.design {muons, entrycmp, subset, geometry, evaluate, closure, stockcmp, compare}: CRV module
-design points
+"""python -m crvfastsim.design {muons, entrycmp, subset, geometry, gaps, evaluate, closure, stockcmp, compare}: CRV
+module design points
 (docs/design.md)."""
 from __future__ import annotations
 
@@ -178,6 +178,43 @@ def _write(path, obj):
     print(text)
 
 
+def cmd_gaps(a):
+    """Gap census of a design against the same design at the stock layer offset (gaps.compare); exit 1 if any gap is
+    new or wider."""
+    from . import fom
+    from . import gaps as GP
+    from . import layout as L
+    from . import module as M
+    from . import placement as P
+    design = _design(a.design)
+    ref_design = GP.reference(design)
+    if a.placed:
+        cfg = P.PlacementConfig(tie_walls=a.tie_walls, offset_ends=a.offset_ends)
+        v = P.place(design, a.counters, cfg)[0]
+        dg = L.build(design, v.text, None, v.layout)
+        if ref_design == M.Design():
+            ref = M.build(ref_design, a.counters)
+        else:
+            rv = P.place(ref_design, a.counters, cfg)[0]
+            ref = L.build(ref_design, rv.text, None, rv.layout)
+        plans = L.offset_plan(GP.stock_config(a.counters), design, v.layout)
+        place = v.summary()
+    else:
+        dg, ref, plans, place = M.build(design, a.counters), M.build(ref_design, a.counters), [], None
+    out = fom.gap_census(design, dg, ref, a.counters, plans, (place or {}).get("offset_ends", {}).get("notch"))
+    if place is not None:
+        out["placement"] = {k: place[k] for k in ("feasible", "offset_anchor", "offset_ends", "shifts", "n_violations",
+                                                  "violations") if k in place}
+    text = json.dumps(out, indent=1, default=float)
+    if a.out:
+        with open(a.out, "w") as f:
+            f.write(text + "\n")
+    print(json.dumps({k: out[k] for k in ("ok", "n_violations", "layer_offset_mm", "extension_counters",
+                                          "clip_max_mm", "notch_max_mm")}))
+    if not out["ok"] or (place is not None and not place["feasible"]):
+        raise SystemExit(1)
+
+
 def main(argv=None):
     from .module import RUN2_COUNTERS
     p = argparse.ArgumentParser(prog="python -m crvfastsim.design", description=__doc__)
@@ -216,6 +253,16 @@ def main(argv=None):
     g.add_argument("--counters", default=RUN2_COUNTERS)
     g.add_argument("--out")
     g.set_defaults(func=cmd_geometry)
+    gp = sub.add_parser("gaps", help="gap census of a design against the stock layer offset (exit 1: a gap is new "
+                                     "or wider)")
+    gp.add_argument("--design", help="JSON object or file (module.Design keys); absent = nominal")
+    gp.add_argument("--counters", default=RUN2_COUNTERS)
+    gp.add_argument("--placed", action="store_true", help="lay the design out and place it (re-tiles layer_offset)")
+    gp.add_argument("--tie-walls", action="store_true", help="placement: the sectors of one wall move together")
+    gp.add_argument("--offset-ends", default="strict", choices=("strict", "clip", "notch"),
+                    help="placement: a chain's low end without room (PlacementConfig.offset_ends)")
+    gp.add_argument("--out")
+    gp.set_defaults(func=cmd_gaps)
     e = sub.add_parser("evaluate", help="figures of merit of one design point")
     e.add_argument("--design", help="JSON object or file (module.Design keys); absent = nominal")
     e.add_argument("--muons", required=True, help="npz from the muons subcommand")
