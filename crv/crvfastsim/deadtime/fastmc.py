@@ -380,26 +380,46 @@ def _ladder_rep(lad):
                     sector_err=v["sector_err"]) for k, v in lad.items()}
 
 
-def _design_setup(a):
-    """(design geometry, fom.Context, OpticsConfig, DesignResponse) of --design on the run configuration's counters."""
+def _design_setup(a, spec=None, ctx=None):
+    """(design geometry, fom.Context, OpticsConfig, DesignResponse) of a design spec ("nominal", a JSON path or
+    string of module.Design fields; default --design) on the run configuration's counters. ctx: a Context to share
+    (its lookup tables load once)."""
     from crvfastsim import runconfig
     from ..design import fom as F
     from ..design import module as M
     from ..design import optics as O
     from . import designmc as DM
     rc = runconfig.REGISTRY[a.rc]
-    spec = a.design or "nominal"
-    if spec == "nominal":
+    spec = spec if spec is not None else (a.design or "nominal")
+    if isinstance(spec, dict):
+        fields = spec
+    elif spec == "nominal":
         fields = {}
     else:
         p = Path(spec)
         fields = json.loads(p.read_text() if p.exists() else spec)
     design = M.Design(**fields)
-    ctx = F.Context(counters=rc.counters, sectors=dict(rc.sectors), cuts=dict(rc.cuts),
-                    native_lookup_dir=a.native_lookup_dir)
+    ctx = ctx or F.Context(counters=rc.counters, sectors=dict(rc.sectors), cuts=dict(rc.cuts),
+                           native_lookup_dir=a.native_lookup_dir)
     dg = M.build(design, ctx.counters, {n: s.yield_per_mev for n, s in ctx.sectors.items()})
     optics = O.OpticsConfig(photon_yield_scale=rc.photon_yield_scale, table_mode=a.table_mode)
     return dg, ctx, optics, DM.DesignResponse(**json.loads(a.design_response))
+
+
+def _design_setups(a):
+    """[(name, _design_setup)] of --designs (JSON {name: fields or "nominal"}) or of --design; one shared Context."""
+    if a.designs is not None:
+        specs = json.loads(Path(a.designs).read_text())
+    elif a.design or a.design_only:
+        specs = {"design": a.design or "nominal"}
+    else:
+        return []
+    out, ctx = [], None
+    for name, spec in specs.items():
+        st = _design_setup(a, spec, ctx)
+        ctx = st[1]
+        out.append((name, st))
+    return out
 
 
 def _precision():
@@ -428,6 +448,8 @@ def main(argv=None):
     ap.add_argument("--design", help="design.module.Design fields as JSON (a file or inline), or 'nominal': also "
                                      "run the per-design deposit response (designmc) on the same mixed bunches")
     ap.add_argument("--design-only", action="store_true", help="skip the full chain (designs off the stock layout)")
+    ap.add_argument("--designs", type=Path, default=None,
+                    help="JSON {name: Design fields or \"nominal\"}: every design on the same bunches and response draws")
     ap.add_argument("--design-response", default="{}", help="designmc.DesignResponse fields as JSON")
     ap.add_argument("--table-mode", default="scaled", help="design optics: scaled stock tables or native tables")
     ap.add_argument("--native-lookup-dir", default=None)
@@ -443,8 +465,11 @@ def main(argv=None):
     t0 = time.perf_counter()
     env = None if a.design_only else setup(a.rc, approx)
     t_setup = time.perf_counter() - t0
-    dsn = _design_setup(a) if (a.design or a.design_only) else None
-    dparts, dtimers, kept, tot_e = [], {}, 0.0, 0.0
+    dsns = _design_setups(a)
+    dparts = {nm: [] for nm, _ in dsns}
+    dtimers = {nm: {} for nm, _ in dsns}
+    kept = {nm: 0.0 for nm, _ in dsns}
+    tot_e = 0.0
     rng = np.random.default_rng(a.seed)
     law = StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
                    if a.intensity_from else None)
@@ -472,21 +497,21 @@ def main(argv=None):
         if c is not None:
             c["ev"] = c["ev"] + b0
             parts.append(c)
-        if dsn is not None:
+        if dsns:
             from . import designmc as DM
-            from . import rebin as RB
+            tot_e += float(np.sum(steps["edep"]))
+        for nm, (dg, ctx, optics, dcfg) in dsns:
             t0 = time.perf_counter()
-            dg, ctx, optics, dcfg = dsn
-            drng = np.random.default_rng(np.random.SeedSequence([a.seed, b0, 1]))
-            cd, cov = DM.respond(steps, tm, dg, ctx, optics, drng, dcfg, a.chunk, timers=dtimers)
-            e = float(np.sum(steps["edep"]))
-            kept, tot_e = kept + cov * e, tot_e + e
-            dtimers["response_s"] = dtimers.get("response_s", 0.0) + time.perf_counter() - t0
+            drng = np.random.default_rng(np.random.SeedSequence([a.seed, b0, 1]))   # common draws for every design
+            cd, cov = DM.respond(steps, tm, dg, ctx, optics, drng, dcfg, a.chunk, timers=dtimers[nm])
+            kept[nm] += cov * float(np.sum(steps["edep"])) if np.isfinite(cov) else 0.0
+            dtimers[nm]["response_s"] = dtimers[nm].get("response_s", 0.0) + time.perf_counter() - t0
             cd["ev"] = cd["ev"] + b0
-            dparts.append(cd)
+            dparts[nm].append(cd)
         print(json.dumps({"bunches_done": b1, "coinc": int(len(c["ev"])) if c is not None else None,
-                          **({"design_coinc": int(len(dparts[-1]["ev"])), "design_s": round(dtimers["response_s"], 1)}
-                             if dsn is not None else {}),
+                          **({"design_coinc": {nm: int(len(dparts[nm][-1]["ev"])) for nm, _ in dsns},
+                              "design_s": {nm: round(dtimers[nm]["response_s"], 1) for nm, _ in dsns}}
+                             if dsns else {}),
                           "response_s": round(t_resp, 1),
                           "max_rss_gb": round(_rss_gb(), 2),
                           **({"stages_s": {k: round(v, 1) for k, v in timers.items()
@@ -512,28 +537,37 @@ def main(argv=None):
                    stages=timers, coinc_per_bunch=per_bunch_rates(coinc, a.bunches, names),
                    unassigned=float(np.mean(coinc["sector"] < 0)) if len(coinc["sector"]) else 0.0,
                    ladder=_ladder_rep(lad))
-    if dsn is not None:
-        dc = {k: np.concatenate([p[k] for p in dparts]) for k in dparts[0]}
+    dcs = {}
+    for nm, st in dsns:
+        dc = {k: np.concatenate([p[k] for p in dparts[nm]]) for k in dparts[nm][0]}
         dlad, dnames, dc = deadtime_ladder(dc, a.bunches, t_trk, np.random.default_rng([a.seed, 2]), counters, approx)
-        rep["design"] = dict(design=dataclasses.asdict(dsn[0].design), response=dataclasses.asdict(dsn[3]),
-                             table_mode=a.table_mode, coverage=kept / tot_e if tot_e > 0 else None,
-                             coinc=int(len(dc["ev"])), stages=dtimers,
-                             bunches_per_s_response=a.bunches / dtimers["response_s"],
-                             coinc_per_bunch=per_bunch_rates(dc, a.bunches, dnames),
-                             unassigned=float(np.mean(dc["sector"] < 0)) if len(dc["sector"]) else 0.0,
-                             ladder=_ladder_rep(dlad))
+        dcs[nm] = dc
+        block = dict(design=dataclasses.asdict(st[0].design), response=dataclasses.asdict(st[3]),
+                     table_mode=a.table_mode, coverage=kept[nm] / tot_e if tot_e > 0 else None,
+                     coinc=int(len(dc["ev"])), stages=dtimers[nm],
+                     bunches_per_s_response=a.bunches / dtimers[nm]["response_s"],
+                     coinc_per_bunch=per_bunch_rates(dc, a.bunches, dnames),
+                     unassigned=float(np.mean(dc["sector"] < 0)) if len(dc["sector"]) else 0.0,
+                     ladder=_ladder_rep(dlad))
+        if a.designs is None:
+            rep["design"] = block
+        else:
+            rep.setdefault("designs", {})[nm] = block
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(rep, indent=1, default=lambda x: x.item() if hasattr(x, "item") else str(x)))
     if a.save_coinc and parts:
         np.savez_compressed(a.save_coinc, n=a.bunches, **{k: v for k, v in coinc.items()})
-    if a.save_coinc and dsn is not None:
-        np.savez_compressed(a.save_coinc.with_name(a.save_coinc.stem + "_design.npz"), n=a.bunches, **dc)
+    for nm, dc in dcs.items():
+        if a.save_coinc:
+            suffix = "_design" if a.designs is None else f"_design_{nm}"
+            np.savez_compressed(a.save_coinc.with_name(a.save_coinc.stem + suffix + ".npz"), n=a.bunches, **dc)
     print(json.dumps({k: rep.get(k) for k in ("bunches", "steps_per_bunch", "coinc", "bunches_per_s_response")}))
     if parts:
         print(json.dumps({k: v["total"] for k, v in rep["ladder"].items()}))
-    if dsn is not None:
-        print(json.dumps({"design": {k: v["total"] for k, v in rep["design"]["ladder"].items()},
-                          "coverage": rep["design"]["coverage"], "coinc": rep["design"]["coinc"]}))
+    blocks = {"design": rep["design"]} if "design" in rep else rep.get("designs", {})
+    for nm, blk in blocks.items():
+        print(json.dumps({nm: {k: v["total"] for k, v in blk["ladder"].items()}, "coverage": blk["coverage"],
+                          "coinc": blk["coinc"]}))
 
 
 if __name__ == "__main__":

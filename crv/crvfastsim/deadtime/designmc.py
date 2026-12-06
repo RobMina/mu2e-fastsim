@@ -33,7 +33,11 @@ from ..reco import coinc as C
 
 @dataclass(frozen=True)
 class DesignResponse:
-    m: int = 4                    # pieces per step
+    m: int = 4                    # pieces per step longer than split_mm (shorter steps: one piece)
+    split_mm: float = 5.0         # 0: every step in m pieces
+    cluster_mm: float = 0.0       # deposits of one event in one counter within one cell (cluster_xy_mm across it,
+    cluster_xy_mm: float = 2.0    # cluster_mm along it) and one cluster_ns time bin join before the optics
+    cluster_ns: float = 2.0       # (energy-weighted position and time); cluster_mm 0: no clustering
     merge_ns: float = 20.0        # arrivals at one counter end closer than this to the previous one join its pulse
     p_ref: float = 1000.0         # MeV/c: momentum of the reference chord (its dE/dx is divided out)
     pe_scale: float = 1.0         # pulse PE scale (calibrated at the nominal design against the full chain)
@@ -123,6 +127,38 @@ def finder_cuts(dg, cuts):
 
 
 # ------------------------------------------------------------------------------------------------------- response
+def consolidate(pieces, dg, cluster_mm=10.0, cluster_ns=2.0, cluster_xy_mm=2.0, period=1695.0):
+    """Pieces of one event in one counter that fall in the same cell (cluster_xy_mm across the counter, cluster_mm
+    along it) and cluster_ns time bin joined into one: summed edep, edep-weighted x, y, z, t. Expected PE adds, so
+    only the position and time inside a cell are averaged (the light response varies on mm scales across a counter,
+    near the fibres: keep cluster_xy_mm small). Time bins are taken on the time folded into the bunch (period), as
+    the pulses are."""
+    n = len(pieces["bar"])
+    if n == 0 or cluster_mm <= 0 or cluster_ns <= 0:
+        return pieces
+    ev = np.asarray(pieces["event"], np.int64)
+    bar = np.asarray(pieces["bar"], np.int64)
+    t = np.asarray(pieces["t"], np.float64)
+    loc = piece_local(pieces, dg)
+    cell = np.floor(loc / np.array([cluster_xy_mm, cluster_xy_mm, cluster_mm])).astype(np.int64)
+    tb = np.floor(np.mod(np.nan_to_num(t, nan=0.0), period) / cluster_ns).astype(np.int64)   # folded: pool times
+                                                          # reach 1e36 ns (long-lived decays)
+    o = np.lexsort((tb, cell[:, 2], cell[:, 1], cell[:, 0], bar, ev))
+    ev, bar, cell, tb = ev[o], bar[o], cell[o], tb[o]
+    new = np.r_[True, (ev[1:] != ev[:-1]) | (bar[1:] != bar[:-1]) | np.any(cell[1:] != cell[:-1], axis=1)
+                | (tb[1:] != tb[:-1])]
+    st = np.flatnonzero(new)
+    w = np.asarray(pieces["edep"], np.float64)[o]
+    W = np.add.reduceat(w, st)
+    safe = np.where(W > 0, W, 1.0)
+    out = dict(event=ev[st], bar=bar[st], sector=dg.sector[bar[st]], layer=dg.layer[bar[st]], edep=W)
+    for k in ("x", "y", "z", "t"):
+        v = np.asarray(pieces[k], np.float64)[o]
+        mean = np.add.reduceat(v * w, st) / safe
+        out[k] = np.where(W > 0, mean, v[st])
+    return out
+
+
 def piece_local(pieces, dg):
     """Counter-local coordinates (thickness, width, length) of each piece [n, 3]."""
     b = np.asarray(pieces["bar"], np.int64)
@@ -144,7 +180,8 @@ def deposit_pe(pieces, dg, ctx, optics, cfg=DesignResponse(), dtype=np.float64):
     b[:, 2] += half
     idx = np.stack([np.zeros(n, np.int64), np.asarray(pieces["bar"], np.int64)], 1)
     p = np.array([cfg.p_ref])
-    pe, tm, _ = F.sector_pe(dg, ctx, idx, np.concatenate([a, b], 1), p, optics, dtype, times="mean")
+    pe, tm, _ = F.sector_pe(dg, ctx, idx, np.concatenate([a, b], 1), p, optics, dtype, times="mean",
+                             n_samples=1)            # a point deposit: the 1 mm chord at its midpoint
     dedx = float(eloss.dedx_restricted(materials.POLYSTYRENE, np.array([cfg.p_ref]), np.inf)[0])
     scale = np.asarray(pieces["edep"], np.float64) / (dedx * 2 * half)
     return (pe * scale[:, None]).astype(dtype), np.asarray(tm, np.float64)
@@ -257,7 +294,8 @@ def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10,
         r = slice(np.searchsorted(ev, a), np.searchsorted(ev, b))
         s = {k: np.asarray(steps[k])[r] for k in ("x0", "y0", "z0", "x1", "y1", "z1", "t0", "t1", "edep", "event")}
         t0 = _time.perf_counter()
-        pieces, cov = RB.rebin(s, dg, m=cfg.m)
+        pieces, cov = RB.rebin(s, dg, m=cfg.m, split_mm=cfg.split_mm)
+        pieces = consolidate(pieces, dg, cfg.cluster_mm, cfg.cluster_ns, cfg.cluster_xy_mm, cfg.period)
         e = float(np.sum(s["edep"]))
         kept += cov * e if np.isfinite(cov) else 0.0
         tot += e
@@ -271,4 +309,5 @@ def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10,
         for k, v in (("rebin_s", t1 - t0), ("optics_s", t2 - t1), ("pulses_s", t3 - t2), ("finder_s", t4 - t3)):
             timers[k] = timers.get(k, 0.0) + v
         timers["pulses"] = timers.get("pulses", 0) + len(P["ev"])
+        timers["deposits"] = timers.get("deposits", 0) + len(pieces["bar"])
     return FM.coinc_table(outs, dg), (kept / tot if tot > 0 else float("nan"))

@@ -176,10 +176,10 @@ def finder_config(dg, cuts, bars, prism_positions="weighted"):
                 min_pe=np.array([cuts[n].min_cluster_pes for n in names], float))
 
 
-def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None):
+def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None, n_samples=O.N_SAMPLES):
     """Expected PE [m, 2] for the crossing rows (idx [m, 2] track, bar; pos [m, 6] local in/out). times: None, or an
     optics.DELAY_STATS key: (pe, t [m, 2], var [m, 2]) with the photon arrival time per end from the muon's entry
-    into the counter (optics.arrival_moments)."""
+    into the counter (optics.arrival_moments). n_samples: points per chord (optics.expected_pe)."""
     pe = np.zeros((len(idx), 2), dtype)
     tm, tv = np.zeros((len(idx), 2)), np.zeros((len(idx), 2))
     sec = dg.sector[idx[:, 1]]
@@ -194,11 +194,11 @@ def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None):
             orient = dg.orient[idx[r, 1]] if dg.orient is not None else np.zeros(len(r), np.int64)
             o = O.expected_pe_native(pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab,
                                      sc.yield_per_mev, dg.stock_fiber[s], M.readout_sides(sc.reflector), orient,
-                                     cfg, dtype, times=times)
+                                     cfg, dtype, times=times, n_samples=n_samples)
         else:
             o = O.expected_pe(pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab, sc.yield_per_mev,
                               dg.fiber_diameter[s], dg.stock_fiber[s], M.readout_sides(sc.reflector), cfg, dtype,
-                              times=times)
+                              times=times, n_samples=n_samples)
         if times is None:
             pe[r] = o
         else:

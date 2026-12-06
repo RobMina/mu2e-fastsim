@@ -182,3 +182,87 @@ def test_sipm_split_and_zero_suppression():
     m0 = np.isin(allp["sipm"], (0, 2))
     # without suppression every non-empty share is a pulse: mean PE of Poisson(6) given >= 1
     assert allp["pe"][m0].mean() == pytest.approx(6.0 / (1 - np.exp(-6.0)), rel=0.03)
+
+
+def test_rebin_split_only_long_steps(counters):
+    """With split_mm only steps longer than it are cut into m pieces; energy and step identity are kept."""
+    from crvfastsim.deadtime import rebin as R
+    dg = M.build(M.Design(), counters)
+    c = dg.center[7]
+    ax = dg.axes[dg.sector[7]]
+    a = np.array([c, c, c])
+    b = a + np.array([[0.0, 0.0, 400.0], [0.0, 2.0, 0.0], [0.1, 0.0, 0.0]]) @ ax     # local (thickness, width, length)
+    steps = dict(x0=a[:, 0], y0=a[:, 1], z0=a[:, 2], x1=b[:, 0], y1=b[:, 1], z1=b[:, 2], t0=np.zeros(3),
+                 t1=np.ones(3), edep=np.array([1.0, 2.0, 3.0]), event=np.array([0, 1, 2]))
+    exact, cov0 = R.rebin(steps, dg, m=4)
+    fast, cov1 = R.rebin(steps, dg, m=4, split_mm=5.0)
+    lens = np.linalg.norm(b - a, axis=1)
+    assert len(exact["bar"]) == 12 and len(fast["bar"]) == int(np.where(lens > 5.0, 4, 1).sum())
+    assert cov0 == pytest.approx(cov1) and fast["edep"].sum() == pytest.approx(exact["edep"].sum())
+    np.testing.assert_allclose(np.bincount(fast["event"], fast["edep"]), np.bincount(exact["event"], exact["edep"]))
+
+
+def test_consolidate_conserves_energy_and_weights_positions(counters):
+    dg = M.build(M.Design(), counters)
+    c = dg.center[9]
+    ax = dg.axes[dg.sector[9]]
+    loc = np.array([[0, 0.2, 100.0], [0, 1.5, 103.0], [0, 0.2, 100.0], [0, 0.2, 135.0], [0, 0.2, 100.0]])
+    w = c + loc @ ax
+    pieces = dict(event=np.array([0, 0, 0, 0, 1]), bar=np.full(5, 9), x=w[:, 0], y=w[:, 1], z=w[:, 2],
+                  t=np.array([500.0, 500.5, 530.0, 500.2, 500.0]), edep=np.array([1.0, 3.0, 2.0, 1.0, 1.0]))
+    out = D.consolidate(pieces, dg, 10.0, 2.0)
+    # joined: the first two (same event, 2 x 2 x 10 mm cell, 2 ns bin); apart: a later time, 35 mm along, another event
+    assert len(out["bar"]) == 4 and out["edep"].sum() == pytest.approx(8.0)
+    j = np.flatnonzero(out["edep"] == 4.0)[0]
+    np.testing.assert_allclose(D.piece_local({k: out[k][j:j + 1] for k in ("bar", "x", "y", "z")}, dg)[0],
+                               (loc[0] * 1 + loc[1] * 3) / 4, atol=1e-9)
+    assert out["t"][j] == pytest.approx((500.0 + 3 * 500.5) / 4)
+    assert D.consolidate(pieces, dg, 0.0, 2.0) is pieces
+    moved = dict(pieces, y=pieces["y"].copy())
+    w2 = c + np.array([0, 2.5, 103.0]) @ ax                     # 2.3 mm across from the first: another cell
+    moved["x"], moved["y"], moved["z"] = moved["x"].copy(), moved["y"], moved["z"].copy()
+    moved["x"][1], moved["y"][1], moved["z"][1] = w2
+    assert len(D.consolidate(moved, dg, 10.0, 2.0)["bar"]) == 5
+
+
+def test_rebin_missing_end_time_uses_the_start_time(counters):
+    from crvfastsim.deadtime import rebin as R
+    dg = M.build(M.Design(), counters)
+    c = dg.center[3]
+    steps = dict(x0=c[:1], y0=c[1:2], z0=c[2:3], x1=c[:1], y1=c[1:2], z1=c[2:3] + 0.1, t0=np.array([700.0]),
+                 t1=np.array([np.nan]), edep=np.array([1.0]), event=np.array([0]))
+    p, _ = R.rebin(steps, dg, m=4)
+    np.testing.assert_allclose(p["t"], 700.0)
+
+
+def test_table_bin_cache_matches_fresh_lookups():
+    tab = _table()
+    rng = np.random.default_rng(2)
+    x, y, d = rng.uniform(0, 9, 50), rng.uniform(-25, 25, 50), rng.uniform(0, 3000, 50)
+    first = tab.prob_at(x, y, d)
+    assert tab._bin(x, y, d) is tab._bin(x, y, d)                       # same arrays: the cached bins
+    np.testing.assert_array_equal(tab.prob_at(x, y, d), first)
+    d2 = d[::-1].copy()                                                 # other arrays: binned afresh
+    np.testing.assert_array_equal(tab.prob_at(x, y, d2), _table().prob_at(x, y, d2))
+
+
+def test_design_setups_share_one_context(counters, tmp_path, monkeypatch):
+    """fastmc --designs: every design gets its own geometry on one shared Context (tables load once)."""
+    import json
+    from types import SimpleNamespace
+    from crvfastsim import runconfig
+    from crvfastsim.deadtime import fastmc as FM
+    ctx = _ctx(counters)
+    monkeypatch.setitem(runconfig.REGISTRY, "test_rc", SimpleNamespace(counters=counters, sectors=ctx.sectors,
+                                                                       cuts=ctx.cuts, photon_yield_scale=1.0))
+    p = tmp_path / "designs.json"
+    p.write_text(json.dumps({"nominal": "nominal", "k4": {"coincidence_layers": 4}}))
+    a = SimpleNamespace(rc="test_rc", design=None, design_only=True, designs=p, native_lookup_dir=None,
+                        table_mode="scaled", design_response='{"zs_pe": 6.0}')
+    st = FM._design_setups(a)
+    assert [n for n, _ in st] == ["nominal", "k4"]
+    assert st[0][1][1] is st[1][1][1]
+    assert st[0][1][0].design.coincidence_layers is None and st[1][1][0].design.coincidence_layers == 4
+    assert st[1][1][3].zs_pe == 6.0
+    a.designs = None
+    assert [n for n, _ in FM._design_setups(a)] == ["design"]

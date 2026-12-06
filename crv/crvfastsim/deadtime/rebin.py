@@ -49,14 +49,24 @@ def _candidates(dg, pts, k):
     return sb[idx.reshape(len(pts), kk)]
 
 
-def locate(dg, pts, k=16, dtype=np.float64):
+def locate(dg, pts, k=16, dtype=np.float64, k_first=4):
     """[n] design counter containing each Mu2e point [n, 3] (-1: none). The counters of the k nearest length samples
-    (_samples) are tested."""
+    (_samples) are tested: first the k_first nearest, then all k for the points still unplaced."""
     pts = np.asarray(pts, dtype)
     out = np.full(len(pts), -1, np.int64)
     if len(pts) == 0:
         return out
-    cand = _candidates(dg, pts, k)
+    if 0 < k_first < k:
+        out = _locate_in(dg, pts, _candidates(dg, pts, k_first), out, dtype)
+        rest = np.flatnonzero(out < 0)
+        if len(rest):
+            out[rest] = _locate_in(dg, pts[rest], _candidates(dg, pts[rest], k), out[rest], dtype)
+        return out
+    return _locate_in(dg, pts, _candidates(dg, pts, k), out, dtype)
+
+
+def _locate_in(dg, pts, cand, out, dtype):
+    """out with each unplaced point (-1) set to the first candidate counter [n, k'] that contains it."""
     tri = dg.triangle
     for j in range(cand.shape[1]):
         b = cand[:, j]
@@ -77,24 +87,32 @@ def locate(dg, pts, k=16, dtype=np.float64):
     return out
 
 
-def rebin(steps, dg, m=4, k=16, dtype=np.float64):
+def rebin(steps, dg, m=4, k=16, dtype=np.float64, split_mm=0.0):
     """Steps re-assigned to dg's counters. steps: dict of arrays x0, y0, z0, x1, y1, z1, t0, t1, edep and any per-step
     keys to carry (e.g. ev, sp, pdg). Returns (pieces dict with bar, sector, layer, x, y, z, t, edep and the carried
-    keys, coverage = kept / total energy)."""
+    keys, coverage = kept / total energy). Each step is cut into m pieces; with split_mm > 0 only steps longer than
+    split_mm are (shorter ones keep one piece at their midpoint: almost all pool steps are sub-mm)."""
     a = np.stack([np.asarray(steps[c], dtype) for c in ("x0", "y0", "z0")], 1)
     b = np.stack([np.asarray(steps[c], dtype) for c in ("x1", "y1", "z1")], 1)
     n = len(a)
-    f = (np.arange(m, dtype=dtype) + 0.5) / m                              # piece midpoints along the step
-    pts = (a[:, None, :] + f[None, :, None] * (b - a)[:, None, :]).reshape(n * m, 3)
+    if split_mm > 0:
+        mi = np.where(np.linalg.norm(b - a, axis=1) > split_mm, m, 1)
+    else:
+        mi = np.full(n, m)
+    src = np.repeat(np.arange(n), mi)
+    first = np.cumsum(mi) - mi
+    f = ((np.arange(len(src)) - first[src]) + 0.5) / mi[src]             # piece midpoints along the step
+    f = f.astype(dtype)
+    pts = a[src] + f[:, None] * (b - a)[src]
     bar = locate(dg, pts, k, dtype)
     ok = bar >= 0
     e = np.asarray(steps["edep"], dtype)
     t0 = np.asarray(steps["t0"], dtype)
     t1 = np.asarray(steps["t1"], dtype)
-    tt = (t0[:, None] + f[None, :] * (t1 - t0)[:, None]).reshape(-1)
-    src = np.repeat(np.arange(n), m)
+    t1 = np.where(np.isnan(t1), t0, t1)                                   # pool steps without a post-step time
+    tt = t0[src] + f * (t1 - t0)[src]
     out = dict(bar=bar[ok], sector=dg.sector[bar[ok]], layer=dg.layer[bar[ok]], x=pts[ok, 0], y=pts[ok, 1],
-               z=pts[ok, 2], t=tt[ok], edep=(np.repeat(e, m) / m)[ok], step=src[ok])
+               z=pts[ok, 2], t=tt[ok], edep=(e[src] / mi[src])[ok], step=src[ok])
     for key, v in steps.items():
         if key in ("x0", "y0", "z0", "x1", "y1", "z1", "t0", "t1", "edep", "bar"):
             continue
