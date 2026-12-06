@@ -60,6 +60,7 @@ class StockLaw:
     max_ticks: int = 68              # on-spill event length in ticks
     reco_pbtime_err: float = 0.5     # ns, EWMProducer RecoFromMCTruthErr
     period: float = 1695.0           # ns, microbunch period
+    empirical: tuple | None = None   # protons per microbunch to resample instead of the lognormal (intensity())
 
     def rates(self):
         """Mean donor events per proton, per stream (product of the SimEfficiencies2 chain, prescale on stops)."""
@@ -74,7 +75,11 @@ class StockLaw:
 
     def intensity(self, rng, n, beam_primary=True):
         """Protons per microbunch: truncated lognormal, weighted by x for a beam primary (the CE comes from a stopped
-        muon), rounded to integers (stock ProtonBunchIntensityLogNormal)."""
+        muon), rounded to integers (stock ProtonBunchIntensityLogNormal). With ``empirical`` set: drawn with
+        replacement from those values instead (e.g. the reference sample's own evtinfomc.nprotons, whose trigger
+        selection shifts the law)."""
+        if self.empirical is not None:
+            return rng.choice(np.asarray(self.empirical, np.int64), n, replace=True)
         from scipy.special import ndtr, ndtri
         s = np.sqrt(-np.log(self.sdf))
         mu = np.log(self.extended_mean) - 0.5 * s * s + (s * s if beam_primary else 0.0)
@@ -426,6 +431,8 @@ def main(argv=None):
     ap.add_argument("--design-response", default="{}", help="designmc.DesignResponse fields as JSON")
     ap.add_argument("--table-mode", default="scaled", help="design optics: scaled stock tables or native tables")
     ap.add_argument("--native-lookup-dir", default=None)
+    ap.add_argument("--intensity-from", type=Path, default=None,
+                    help="npz with 'nprotons': resample these intensities (the reference sample's) instead of the law")
     a = ap.parse_args(argv)
     precision = _precision()
     approx = Approximations(pool_mode=a.pool_mode, thermal_noise=not a.no_thermal,
@@ -439,7 +446,8 @@ def main(argv=None):
     dsn = _design_setup(a) if (a.design or a.design_only) else None
     dparts, dtimers, kept, tot_e = [], {}, 0.0, 0.0
     rng = np.random.default_rng(a.seed)
-    law = StockLaw()
+    law = StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
+                   if a.intensity_from else None)
     parts, n_steps, t_mix, t_resp, timers, cursor, inten_all, mult_all = [], 0, 0.0, 0.0, {}, None, [], []
     timing_all = event_timing(a.bunches, rng, law)
     for b0 in range(0, a.bunches, a.batch):
@@ -495,6 +503,7 @@ def main(argv=None):
     mult = np.concatenate(mult_all)
     rep = dict(bunches=a.bunches, rc=a.rc, precision=precision.NAME, approximations=dataclasses.asdict(approx),
                seed=a.seed, steps=n_steps, steps_per_bunch=n_steps / a.bunches,
+               intensity_law="empirical" if law.empirical is not None else "lognormal",
                intensity_mean=float(inten.mean()), donors_per_bunch=dict(zip(STREAMS, mult.mean(0).tolist())),
                pool_events={s: int(sum(p.nevents for p in v)) for s, v in pools.items()},
                timing_s=dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp))

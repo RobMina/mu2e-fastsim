@@ -10,10 +10,13 @@ module keeps the stock mixing and replaces the response by a deposit-level model
    scaled-table or native-table model the design figures of merit use), evaluated on a 1 mm chord through the piece
    and scaled to the piece's deposit (deposit / (dE/dx(p_ref) x 1 mm)); the photon arrival time per end from the same
    tables (mean delay) plus the piece time.
-4. ``make_pulses``: per counter end, pieces whose arrivals follow each other within ``merge_ns`` form one pulse: PE ~ Poisson(sum of expected PE) x ``pe_scale``, time = expected-PE-weighted mean arrival + ``t_offset``,
-   folded into the bunch and gated to the digitisation window like the full chain (``onspill``), then shifted by the
-   reconstructed bunch time. No thermal noise, no waveform fit: those are the rung's approximations, and
-   ``pe_scale`` / ``t_offset`` are calibrated on the nominal design against the full chain (``closure``).
+4. ``make_pulses``: per counter end, pieces whose arrivals follow each other within ``merge_ns`` form one pulse:
+   PE ~ Poisson(sum of expected PE x ``pe_scale``), shared binomially by the end's SiPMs (one per fiber; Offline
+   SiPM numbering: side + 2 x fiber), each SiPM pulse kept if it reaches ``zs_pe`` (the digitiser's zero suppression
+   in PE); time = expected-PE-weighted mean arrival + ``t_offset``, folded into the bunch and gated to the
+   digitisation window like the full chain (``onspill``), then shifted by the reconstructed bunch time. No thermal
+   noise, no waveform fit: those are the rung's approximations, and ``pe_scale`` / ``t_offset`` are calibrated on the
+   nominal design against the full chain (paired run, ``fastmc --design``).
 5. The stock coincidence finder (``reco.coinc_jax``, NumPy fallback) on the design's ``SectorGeom`` (``sector_geom``),
    then the coincidence table and the stock ladder of ``fastmc``.
 
@@ -34,6 +37,9 @@ class DesignResponse:
     merge_ns: float = 20.0        # arrivals at one counter end closer than this to the previous one join its pulse
     p_ref: float = 1000.0         # MeV/c: momentum of the reference chord (its dE/dx is divided out)
     pe_scale: float = 1.0         # pulse PE scale (calibrated at the nominal design against the full chain)
+    zs_pe: float = 5.5            # PE per SiPM pulse below which it is zero-suppressed: minVoltage 27.5 mV / the 1PE
+                                  # template peak 4.99 mV (CRVResponse prolog_v12, singlePEWaveform_v3, stretch 1.047)
+    sipms_per_end: int = 2        # the PE of an end is shared binomially by its SiPMs (one per fiber)
     t_offset: float = 0.0         # ns: reconstructed pulse time minus mean photon arrival (calibrated likewise)
     window: tuple = (200.0, 1500.0)   # digitisation window in the bunch, as onspill (stock 200-1500 ns)
     period: float = 1695.0
@@ -145,8 +151,8 @@ def deposit_pe(pieces, dg, ctx, optics, cfg=DesignResponse(), dtype=np.float64):
 
 
 def make_pulses(pieces, pe, delay, timing, rng, cfg=DesignResponse()):
-    """Pulses per counter end (one SiPM per end: sipm = side): dict ev, idx, bar, sipm, time, pe, seq, sorted by event
-    with collection order (bar, sipm, time) inside. timing: onspill.EventTiming of the bunches (row = event)."""
+    """SiPM pulses: dict ev, idx, bar, sipm, time, pe, seq, sorted by event with collection order (bar, sipm, time)
+    inside. timing: onspill.EventTiming of the bunches (row = event)."""
     ev = np.asarray(pieces["event"], np.int64)
     n = len(ev)
     out = {k: np.zeros(0, np.int64 if k in ("ev", "idx", "bar", "sipm", "seq") else np.float64)
@@ -178,10 +184,22 @@ def make_pulses(pieces, pe, delay, timing, rng, cfg=DesignResponse()):
     sipm = np.concatenate([r[2] for r in rows])
     t = np.concatenate([r[3] for r in rows])
     lam = np.concatenate([r[4] for r in rows])
-    npe = rng.poisson(lam * cfg.pe_scale).astype(np.float64)
+    npe = rng.poisson(lam * cfg.pe_scale)
+    k = int(cfg.sipms_per_end)
+    if k > 1:                     # binomial shares, one SiPM per fiber: sipm = side + 2 x fiber
+        parts, left = [], npe.copy()
+        for f in range(k - 1):
+            x = rng.binomial(left, 1.0 / (k - f))
+            parts.append(x)
+            left = left - x
+        parts.append(left)
+        e, bar, t = np.tile(e, k), np.tile(bar, k), np.tile(t, k)
+        sipm = np.concatenate([sipm + 2 * f for f in range(k)])
+        npe = np.concatenate(parts)
+    npe = npe.astype(np.float64)
     tb = np.mod(t + timing.mc_pbtime[e], timing.period)          # digitisation time in the bunch (onspill fold)
     lo, hi = cfg.window
-    ok = (npe > 0) & (tb >= lo) & (tb < hi)
+    ok = (npe > 0) & (npe >= cfg.zs_pe) & (tb >= lo) & (tb < hi)
     e, bar, sipm, npe = e[ok], bar[ok], sipm[ok], npe[ok]
     t = tb[ok] - timing.reco_pbtime[e] + cfg.t_offset            # reconstructed bunch correction, pulse offset
     o = np.lexsort((t, sipm, bar, e))

@@ -47,3 +47,16 @@ def test_combos_bounded_and_complete():
                 for d in np.flatnonzero((t[3] >= tt.max() - 20) & (t[3] <= tt.min() + 20)):
                     want.add((by_layer[0][a], by_layer[1][b], by_layer[2][c], by_layer[3][d]))
     assert want and want <= got
+
+
+@pytest.mark.parametrize("n,opposite,seed", [(3, False, 1), (40, False, 2), (300, True, 3), (900, False, 4),
+                                            (900, True, 5)])
+def test_find_clusters_matches_loop_reference(n, opposite, seed):
+    """Vectorised findClusters: same clusters with members in the same order as the loop reference."""
+    rng = np.random.default_rng(seed)
+    hits = [dict(idx=i, x=float(rng.uniform(0, 3000)), t=float(rng.uniform(0, 1500)), side=int(rng.integers(2)),
+                 maxd=float(rng.choice([50.0, 250.0]))) for i in range(n)]
+    for max_dt in (5.0, 20.0, 60.0):
+        got = C._find_clusters(hits, max_dt, opposite, 21.4)
+        ref = C._find_clusters_ref(hits, max_dt, opposite, 21.4)
+        assert [[h["idx"] for h in c] for c in got] == [[h["idx"] for h in c] for c in ref]

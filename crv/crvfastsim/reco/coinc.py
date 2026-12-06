@@ -122,8 +122,53 @@ def _type_limits(G, cfg):
     return out
 
 
+DENSE_CLUSTER_MAX = 6000   # _find_clusters: hits up to which the adjacency is one dense matrix
+
+
 def _find_clusters(hits, max_dt, opposite=False, dt_opp=0.0):
-    """Stock findClusters on a list of hit dicts (order matters)."""
+    """Stock findClusters on a list of hit dicts (order matters): the same clusters, members in the same order, as
+    the loop reference _find_clusters_ref. The link test (|dx| <= max(maxd) and |dt| < max_dt, + dt_opp across
+    sides) is one adjacency matrix; the scan order of the reference (repeated passes over the remaining hits, a hit
+    joining when it links to any member found so far) is replayed with a membership mask."""
+    hits = list(hits)
+    n = len(hits)
+    if n < 3 or n > DENSE_CLUSTER_MAX:
+        return _find_clusters_ref(hits, max_dt, opposite, dt_opp)
+    x = np.array([h["x"] for h in hits], float)
+    t = np.array([h["t"] for h in hits], float)
+    md = np.array([h["maxd"] for h in hits], float)
+    mt = np.full((n, n), float(max_dt))
+    if opposite:
+        side = np.array([h["side"] for h in hits])
+        mt = np.where(side[:, None] != side[None, :], max_dt + dt_opp, mt)
+    adj = (np.abs(x[:, None] - x[None, :]) <= np.maximum(md[:, None], md[None, :])) & \
+          (np.abs(t[:, None] - t[None, :]) < mt)
+    remaining = list(range(n))
+    member = np.zeros(n, bool)
+    clusters = []
+    while remaining:
+        first = remaining.pop(0)
+        order = [first]
+        member[first] = True
+        grown = True
+        while grown:
+            grown = False
+            keep = []
+            for i in remaining:
+                if adj[i, member].any():
+                    order.append(i)
+                    member[i] = True
+                    grown = True
+                else:
+                    keep.append(i)
+            remaining = keep
+        member[order] = False
+        clusters.append([hits[i] for i in order])
+    return clusters
+
+
+def _find_clusters_ref(hits, max_dt, opposite=False, dt_opp=0.0):
+    """Stock findClusters on a list of hit dicts (order matters): the loop reference."""
     hits = list(hits)
     clusters = []
     while hits:

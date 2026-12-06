@@ -118,7 +118,8 @@ def test_make_pulses_merging_window_and_timing():
                   t=np.array([500.0, 505.0, 520.0, 600.0, 500.0, 50.0]))
     pe = np.array([[1e4, 0], [1e4, 0], [1e4, 0], [1e4, 0], [1e4, 0], [1e4, 0]])
     delay = np.zeros((6, 2))
-    P = D.make_pulses(pieces, pe, delay, _timing(2), np.random.default_rng(1), D.DesignResponse(merge_ns=20.0))
+    P = D.make_pulses(pieces, pe, delay, _timing(2), np.random.default_rng(1),
+                      D.DesignResponse(merge_ns=20.0, sipms_per_end=1, zs_pe=0.0))
     # event 0 bar 3: {500, 505, 520} one pulse, {600} a second; bar 4 at 50 - 210 folds to 1535 > 1500: gated out
     assert P["ev"].tolist() == [0, 0, 1] and P["bar"].tolist() == [3, 3, 3] and P["sipm"].tolist() == [0, 0, 0]
     np.testing.assert_allclose(P["time"][0], (500 + 505 + 520) / 3 - 210 + 210.3, rtol=1e-12)
@@ -162,3 +163,22 @@ def test_locate_points_near_counter_ends(counters, profile):
         u[:, :2] *= 0.3
     pts = dg.center[b] + np.einsum("ni,nij->nj", u * dg.halflen[b], dg.axes[dg.sector[b]])
     assert (R.locate(dg, pts) == b).all()
+
+
+def test_sipm_split_and_zero_suppression():
+    """Each end's PE is shared by its two SiPMs (sipm = side + 2 x fiber); SiPM pulses below zs_pe are dropped."""
+    n = 4000
+    pieces = dict(event=np.zeros(n, np.int64), bar=np.arange(n), t=np.full(n, 600.0))
+    pe = np.stack([np.full(n, 12.0), np.full(n, 3.0)], 1)
+    P = D.make_pulses(pieces, pe, np.zeros((n, 2)), _timing(1), np.random.default_rng(4), D.DesignResponse())
+    s0 = np.isin(P["sipm"], (0, 2))
+    assert set(P["sipm"].tolist()) <= {0, 1, 2, 3} and (P["pe"] >= 5.5).all()
+    # side 0: 12 PE shared by two SiPMs; a SiPM keeps its pulse when its share reaches 6 (P(Poisson(6) >= 6) = 0.55)
+    assert s0.sum() / (2 * n) == pytest.approx(0.554, abs=0.02)
+    # side 1: 3 PE in all, so a SiPM share of 6 or more is rare (P(Poisson(1.5) >= 6) = 0.0045)
+    assert (~s0).sum() / (2 * n) < 0.01
+    allp = D.make_pulses(pieces, pe, np.zeros((n, 2)), _timing(1), np.random.default_rng(4),
+                         D.DesignResponse(zs_pe=0.0))
+    m0 = np.isin(allp["sipm"], (0, 2))
+    # without suppression every non-empty share is a pulse: mean PE of Poisson(6) given >= 1
+    assert allp["pe"][m0].mean() == pytest.approx(6.0 / (1 - np.exp(-6.0)), rel=0.03)

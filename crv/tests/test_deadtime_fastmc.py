@@ -119,3 +119,10 @@ def test_cli_precision_follows_mu2efs_env(name):
     code = "from crvfastsim.deadtime import fastmc; print(fastmc._precision().NAME)"
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
     assert out.stdout.strip().splitlines()[-1] == name
+
+
+def test_empirical_intensity_resamples_the_given_values():
+    law = M.StockLaw(empirical=(10, 20, 30))
+    x = law.intensity(np.random.default_rng(1), 3000)
+    assert set(np.unique(x).tolist()) == {10, 20, 30} and x.dtype == np.int64
+    assert x.mean() == pytest.approx(20, rel=0.03)
