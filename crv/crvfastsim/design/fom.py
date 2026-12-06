@@ -82,9 +82,9 @@ class FomConfig:
                                       # (``inefficiency_pe``), on the same crossings
     keep_p_miss: bool = False  # return the per-muon P_miss arrays (``p_miss``) for paired comparisons
     finder_arms: tuple = ()    # extra finder variants scored on the same crossings at every threshold
-                               # (``inefficiency_pe`` labels "<threshold>|<arm>"): "corrected" = a finder that removes
-                               # the design's per-layer shifts relative to the stock offset before its slope tests
-                               # (finder_x_correction), "off" = no slope or cluster-PE cuts (k-of-N only)
+                               # (``inefficiency_pe`` labels "<threshold>|<arm>"; parse_finder_arm): e.g. "off" = no
+                               # slope or cluster-PE cuts (k-of-N only), "slope:T3=-6:6" = a wider window, "corrected"
+                               # = finder_x_correction (a diagnostic)
 
 
 def proxy_entry_t(origin, direction, proxy=PROXY):
@@ -231,8 +231,10 @@ def parse_finder_arm(spec):
 def finder_x_correction(dg, counters, parent=None):
     """[nbars] mm to subtract from each counter's finder x (veto.finder_factor x_corr): the design's departure of
     layer j from the stock uniform offset, (s_j - j x crs.layerOffset) along the sector's offsetDirection, projected
-    on the finder's x axis. The corrected finder sees the layer-to-layer slopes it was tuned on with the stock offset,
-    for any shift pattern or uniform offset; zero for the nominal design and for sectors without an offset direction.
+    on the finder's x axis; zero for the nominal design and for sectors without an offset direction. A diagnostic:
+    it restores the stock slopes of muons that hit the same counter index in every layer (module ends, corners), but
+    hit counters elsewhere already follow the track, so it biases their slopes by the same amount (for uniform offsets
+    below 42 mm it scores worse than the stock finder). Not a model of a finder that reads the layer shifts.
     parent: {sector: stock sector} for the fillers of a placed layout."""
     from . import gaps as GP
     from . import layout as L
