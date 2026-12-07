@@ -380,6 +380,8 @@ def _ladder_rep(lad):
                     sector_err=v["sector_err"]) for k, v in lad.items()}
 
 
+SWAP_ENERGY_INDICATIVE = 0.90   # a swapped module keeping less of the stock deposit energy removes enough
+                                # scintillator that the stock showers no longer match: in scope, but indicative
 SWAP_COVERAGE_MIN = 0.98   # every swapped module's volume inside stock scintillator, and the global coverage:
                            # re-binning is exact above this (designmc module docstring); below, new transport. The
                            # per-module energy coverage is reported: deposits in the design's own new gaps are
@@ -614,7 +616,8 @@ def main(argv=None):
             # coinc_per_bunch count it twice; the ladder (vetoed events) does not
             block.update(coinc_counts_both_searches=len(ex["searches"]) > 1)
             block.update(swap=ex["swap"], module_coverage=mc, module_volume_inside_min=vol, module_energy_min=en,
-                         in_scope=bool(vol >= SWAP_COVERAGE_MIN and glob >= SWAP_COVERAGE_MIN))
+                         in_scope=bool(vol >= SWAP_COVERAGE_MIN and glob >= SWAP_COVERAGE_MIN),
+                         indicative=bool(en < SWAP_ENERGY_INDICATIVE))
         if a.designs is None:
             rep["design"] = block
         else:
