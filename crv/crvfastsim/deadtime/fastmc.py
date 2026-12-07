@@ -436,8 +436,7 @@ def _swap_setup(a, sp, ctx=None):
     sctx = S.context(ctx, sw)
     ref = tuple(float(x) for x in sp["ref_prism"]) if sp.get("ref_prism") else None
     mixed = sp.get("mixed", "either")
-    notes = {}
-    searches = DM.swap_searches(sw, sctx, ctx.counters, F.sector_type_groups(ctx.counters), mixed, notes)
+    searches = DM.swap_searches(sw, sctx, ctx.counters, F.sector_type_groups(ctx.counters), mixed)
 
     def pe_fn(idx, pos, p, cfg, dtype, times=None, n_samples=O.N_SAMPLES):
         return S.sector_pe(sw, sctx, idx, pos, p, cfg, dtype, times=times, ref_prism=ref, n_samples=n_samples)
@@ -445,7 +444,7 @@ def _swap_setup(a, sp, ctx=None):
     optics = O.OpticsConfig(photon_yield_scale=rc.photon_yield_scale, table_mode=a.table_mode)
     extra = dict(sw=sw, dg0=dg0, searches=searches, pe_fn=pe_fn, base_ctx=ctx, step_cov={},
                  swap=dict(sp, mixed=mixed, n_swapped=len(mods),
-                           replacements=[r.as_dict() for r in reps], searches=len(searches), notes=notes),
+                           replacements=[r.as_dict() for r in reps], searches=len(searches)),
                  volume_inside=DM.swap_volume_inside(sw, dg0))
     return sw.dg, sctx, optics, DM.DesignResponse(**json.loads(a.design_response)), extra
 

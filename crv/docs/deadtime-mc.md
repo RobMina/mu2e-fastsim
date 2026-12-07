@@ -129,6 +129,10 @@ geometry, with three swap pieces:
   type and k), or `either` (default): both searches, their coincidences united, since a bunch is vetoed when either
   fires (the swap figures of merit take the smaller P_miss of the two for the same reason). The slots search keeps
   only clusters with a hit in a slot-mapped module; `coinc_per_bunch` counts the clusters of both searches.
+- more than 4 layers (layers split in depth): the stock finder combines at most 4 layers. A design sector with more
+  gets the same rule over its own layers (`reco.coinc`: k of N, every slope pair within maxSlopeDifference; for 2-4
+  layers exactly the stock checks), as the swap figures of merit search it. NumPy finder only (`--design-finder
+  numpy`, the default); the JAX twin refuses such a design.
 
 A swapped module's counters are numbered apart from its neighbours', so the finder's adjacent-counter PE sum does
 not cross the module boundary (an approximation at the module edges).

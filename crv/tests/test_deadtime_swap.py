@@ -1,7 +1,6 @@
 """Per-design deadtime MC of module swaps (deadtime.designmc with design.swap): an identity swap gives the stock
-coincidences, a module with other layers is searched alone and on its parent's layer slots with the coincidences
-united, a split-layer module (8 layers, beyond the stock finder) on the slots only, the per-module validity numbers,
-and fastmc's swap spec."""
+coincidences, a module with other layers (3, or 8 split, beyond the stock finder's 4) is searched alone and on its
+parent's layer slots with the coincidences united, the per-module validity numbers, and fastmc's swap spec."""
 import json
 from types import SimpleNamespace
 
@@ -23,12 +22,12 @@ def counters(tmp_path):
     return str(p)
 
 
-def _swap(counters, rep, mixed="either", notes=None):
+def _swap(counters, rep, mixed="either"):
     ctx = _ctx(counters)
     dg0 = M.build(M.Design(), counters)
     sw = S.build({("A", 1): rep}, dg0, counters)
     sctx = S.context(ctx, sw)
-    searches = D.swap_searches(sw, sctx, counters, F.sector_type_groups(counters), mixed, notes)
+    searches = D.swap_searches(sw, sctx, counters, F.sector_type_groups(counters), mixed)
 
     def pe_fn(idx, pos, p, cfg, dtype, times=None, n_samples=O.N_SAMPLES):
         return S.sector_pe(sw, sctx, idx, pos, p, cfg, dtype, times=times, n_samples=n_samples)
@@ -93,27 +92,50 @@ def test_fewer_layers_searched_alone_and_on_slots(counters, dtype):
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_split_layers_searched_on_slots(counters, dtype):
-    """Each stock layer split in two (8 x 9.9 mm): more layers than the stock finder combines, so "alone" refuses;
-    under "either" the alone search is dropped (k >= 5 of 8 covers the parent's 3 of 4 slots) and the slots search
-    keeps every cluster: the swapped column on the parent's type and 4 slots, the stock column as stock."""
+def test_split_layers_searched_alone_and_on_slots(counters, dtype):
+    """Each stock layer split in two (8 x 9.9 mm): the alone search runs the finder over the module's own 8 layers
+    (k of 8); the column through it fires alone (own type, 8 layers) and on the parent's 4 slots, the stock column
+    once. The JAX finder (4 layers) refuses the design."""
     rep = S.Replacement(n_layers=8, stack="split")
-    with pytest.raises(ValueError, match="cannot search alone"):
-        _swap(counters, rep, "alone")
-    notes = {}
-    _, _, _, _, searches, _ = _swap(counters, rep, "either", notes)
-    assert len(searches) == 1 and searches[0].keep is None and "A.m1" in notes
-    for mixed in ("slots", "either"):
-        _, t = _respond(counters, rep, mixed, dtype)
-        assert t["ev"].tolist() == [0, 1] and t["stype"].tolist() == [3, 3] and t["nlayers"].tolist() == [4, 4]
+    out = {}
+    for mixed in ("alone", "slots", "either"):
+        searches, out[mixed] = _respond(counters, rep, mixed, dtype)
+        assert len(searches) == (2 if mixed == "either" else 1)
+    a, s, e = out["alone"], out["slots"], out["either"]
+    assert a["ev"].tolist() == [0, 1] and a["stype"].tolist() == [1000, 3] and a["nlayers"].tolist() == [8, 4]
+    assert s["ev"].tolist() == [0, 1] and s["stype"].tolist() == [3, 3] and s["nlayers"].tolist() == [4, 4]
+    assert e["ev"].tolist() == [0, 0, 1] and sorted(e["stype"][:2].tolist()) == [3, 1000]
+    assert e["pe_layer"].shape[1] == 8
+    ctx, dg0, sw, sctx, searches, pe_fn = _swap(counters, rep, "alone")
+    with pytest.raises(ValueError, match="JAX finder"):
+        D.respond(_columns(dg0), _timing(2), sw.dg, sctx, O.OpticsConfig(), np.random.default_rng(3), use_jax=True,
+                  searches=searches, pe_fn=pe_fn, dtype=dtype)
 
 
-def test_split_layers_refused_when_not_contained(counters):
-    """A split module whose k leaves an alone coincidence outside the parent's k slots is refused."""
-    kp = int(_ctx(counters).cuts["A"].coincidence_layers)
-    rep = S.Replacement(n_layers=8, stack="split", coincidence_layers=2 * (kp - 1))
-    with pytest.raises(ValueError, match="not contained"):
-        _swap(counters, rep, "either")
+@pytest.mark.parametrize("k,fires", [(6, True), (7, False)])
+def test_split_layers_k_of_8(counters, k, fires):
+    """The alone search of a split module counts its own layers: a particle through 6 of its 8 layers (short steps
+    at the counters' centres, two layers skipped) fires k = 6, not k = 7."""
+    rep = S.Replacement(n_layers=8, stack="split", coincidence_layers=k)
+    ctx, dg0, sw, sctx, searches, pe_fn = _swap(counters, rep, "alone")
+    si = list(sw.dg.sector_names).index("A.m1")
+    cs = np.unique(sw.dg.counter[sw.dg.sector == si])
+    col = np.flatnonzero((sw.dg.sector == si) & (sw.dg.counter == cs[len(cs) // 2]))
+    assert len(col) == 8 and sorted(sw.dg.layer[col].tolist()) == list(range(8))
+    rows = []
+    for b in col:
+        if int(sw.dg.layer[b]) in (0, 5):
+            continue
+        c = sw.dg.center[b]
+        rows.append((c[0], c[1] + 3.0, c[2] + 3.0, c[0], c[1] - 3.0, c[2] + 3.0, 700.0, 700.1, 6.0, 0))
+    a = np.array(rows)
+    steps = {q: a[:, i] for i, q in enumerate(("x0", "y0", "z0", "x1", "y1", "z1", "t0", "t1", "edep"))}
+    steps["event"] = a[:, 9].astype(np.int64)
+    tab, _ = D.respond(steps, _timing(1), sw.dg, sctx, O.OpticsConfig(), np.random.default_rng(3), use_jax=False,
+                       searches=searches, pe_fn=pe_fn)
+    assert (tab["ev"].tolist() == [0]) == fires
+    if fires:
+        assert tab["nlayers"].tolist() == [6] and tab["stype"].tolist() == [1000]
 
 
 def test_swap_cuts_take_the_replacement_rule(counters):
@@ -175,8 +197,7 @@ def test_fastmc_swap_spec(counters, tmp_path, monkeypatch):
     st = dict(FM._design_setups(a))
     dg, sctx, _, _, ex = st["split"]
     assert "A.m1" in dg.sector_names and "A.m0" not in dg.sector_names
-    assert len(ex["searches"]) == 1 and ex["swap"]["n_swapped"] == 1 and ex["swap"]["mixed"] == "either"
-    assert "A.m1" in ex["swap"]["notes"]
+    assert len(ex["searches"]) == 2 and ex["swap"]["n_swapped"] == 1 and ex["swap"]["mixed"] == "either"
     assert ex["base_ctx"] is st["nominal"][1] is st["k4"][1]
     assert "A.m1" in sctx.cuts and "A.m1" not in st["nominal"][1].cuts
     assert ex["volume_inside"]["A.m1"] == pytest.approx(1.0)

@@ -9,7 +9,10 @@ Per event and sector type (EX, T1, T2, taggers):
      in list order (order-dependent, as stock)
   4. checkCoincidence per cluster: combinations of 2/3/4 hits in distinct layers within the time window, slopes
      dx/dy within [minSlope, maxSlope] and pairwise within maxSlopeDifference; hits of passing combinations are kept,
-     with maxDistance widened to the largest gap to a neighbour in a passing combination
+     with maxDistance widened to the largest gap to a neighbour in a passing combination. Beyond the stock: a design
+     sector with more than N_LAYERS = 4 layers (granular modules, layers split in depth) gets the same rule over its
+     own layers, k of N with every slope pair checked (for 2-4 layers exactly the stock checks); the JAX twin is
+     4-layer only
   5. findClusters on the coincidence hits of both sides (opposite sides get + 2*halfLength/fiberSpeed)
   6. addOppositeSidePulses: attach filtered first pulses on missing opposite counter ends
   7. clusterProperties: PE sum, PE-weighted position, layers, slope, side PEs/times, hit time and position
@@ -23,7 +26,23 @@ import os
 import numpy as np
 import pandas as pd
 
-N_LAYERS = 4
+N_LAYERS = 4      # the stock module; design sectors may have more (_n_layers)
+
+
+def _n_layers(cluster):
+    """Layer slots of a cluster: the stock 4, or more for a design sector with more layers."""
+    return max(N_LAYERS, 1 + max(h["layer"] for h in cluster))
+
+
+def _need(n, nmin, nmax):
+    """Combination size n is checked for a cluster whose hits ask for nmin..nmax layers (stock for n <= 4)."""
+    if n == 2:
+        return nmin == 2
+    if n == 3:
+        return nmin <= 3 <= nmax
+    if n == 4:
+        return nmax == 4
+    return nmin <= n <= nmax
 
 
 @dataclass(frozen=True)
@@ -234,9 +253,7 @@ def _check_combination(combo):
             return False
         slopes.append(s)
     n = len(combo)
-    if n > 2 and abs(slopes[0] - slopes[1]) > msd:
-        return False
-    if n > 3 and (abs(slopes[0] - slopes[2]) > msd or abs(slopes[1] - slopes[2]) > msd):
+    if any(abs(a - b) > msd for a, b in combinations(slopes, 2)):   # stock: (0,1), and (0,2), (1,2) for 4 hits
         return False
     srt = sorted(combo, key=lambda h: h["x"])
     for i, h in enumerate(srt):
@@ -250,7 +267,8 @@ def _check_combination(combo):
 def _check_coincidence(cluster, cfg):
     if not cluster:
         return []
-    by_layer = [[] for _ in range(N_LAYERS)]
+    nl = _n_layers(cluster)
+    by_layer = [[] for _ in range(nl)]
     for h in cluster:
         hh = dict(h)
         hh["maxd"] = h["cuts"].final_max_distance
@@ -260,10 +278,10 @@ def _check_coincidence(cluster, cfg):
     if len(cluster) > cfg.big_cluster_threshold and sum(1 for l in by_layer if l) >= nmin:
         return list(cluster)
     keep = {}
-    for n, need in ((2, nmin == 2), (3, nmin <= 3 <= nmax), (4, nmax == 4)):
-        if not need:
+    for n in range(2, nl + 1):
+        if not _need(n, nmin, nmax):
             continue
-        for layers in combinations(range(N_LAYERS), n):
+        for layers in combinations(range(nl), n):
             for combo in product(*(by_layer[l] for l in layers)):
                 if all(h["cuts"].coincidence_layers > n for h in combo):
                     continue
@@ -279,7 +297,7 @@ def _combos(by_layer, n, T, max_dt, chunk):
     [k max_dt, (k + 2) max_dt); dense layer sets are split into those windows (a combination may come out of two
     windows: callers take maxima, so repeats change nothing). Memory stays bounded whatever the occupancy (the full
     grid of a busy 4-layer group is 1e9 rows)."""
-    for layers in combinations(range(N_LAYERS), n):
+    for layers in combinations(range(len(by_layer)), n):
         sets = [np.array(by_layer[l], np.int64) for l in layers]
         if any(len(q) == 0 for q in sets):
             continue
@@ -313,7 +331,7 @@ def _check_coincidence_vec(cluster, cfg, chunk=2_000_000):
     if len(cluster) > cfg.big_cluster_threshold and len({h["layer"] for h in cluster}) >= c.coincidence_layers:
         return list(cluster)
     n = c.coincidence_layers
-    by_layer = [[i for i, h in enumerate(cluster) if h["layer"] == l] for l in range(N_LAYERS)]
+    by_layer = [[i for i, h in enumerate(cluster) if h["layer"] == l] for l in range(_n_layers(cluster))]
     X = np.array([h["x"] for h in cluster]); Y = np.array([h["y"] for h in cluster]); T = np.array([h["t"] for h in cluster])
     wid = np.full(len(cluster), -np.inf)
     for cb in _combos(by_layer, n, T, c.max_dt, chunk):
@@ -322,10 +340,8 @@ def _check_coincidence_vec(cluster, cfg, chunk=2_000_000):
         with np.errstate(divide="ignore", invalid="ignore"):
             sl = (x[:, 1:] - x[:, :-1]) / (y[:, 1:] - y[:, :-1])
         ok &= ~((sl < c.min_slope) | (sl > c.max_slope)).any(1)
-        if n > 2:
-            ok &= ~(np.abs(sl[:, 0] - sl[:, 1]) > c.max_slope_diff)
-        if n > 3:
-            ok &= ~((np.abs(sl[:, 0] - sl[:, 2]) > c.max_slope_diff) | (np.abs(sl[:, 1] - sl[:, 2]) > c.max_slope_diff))
+        for i, j in combinations(range(n - 1), 2):   # stock: (0,1), and (0,2), (1,2) for 4 hits
+            ok &= ~(np.abs(sl[:, i] - sl[:, j]) > c.max_slope_diff)
         cb, x = cb[ok], x[ok]
         if not len(cb):
             continue
