@@ -113,6 +113,34 @@ response draws, so ratios between designs carry little statistical noise). Per b
 Clustering is off by default: it saves little once short steps keep one piece, and averaging positions across a
 counter moves light where the response has mm-scale structure near the fibres.
 
+### Module swaps (`{"swap": ...}` in `--designs`)
+
+A design entry `{"swap": {"modules": "R5.m0,E1.m0,...", "n_swap": n, "rep": {swap.Replacement fields}, "mixed":
+"either", "ref_prism": [t, w]}}` scores a module swap (`design.swap`, `design.md` "Module swaps"): the stock CRV with
+the first `n_swap` listed modules refilled inside their envelope. The chain is the one above on the swapped
+geometry, with three swap pieces:
+
+- optics: `swap.sector_pe` (scaled or native rectangles; native or reference-scaled prisms, `ref_prism` and
+  `--native-lookup-dir`);
+- cuts: each swapped module's own k and PE threshold (`swap.rules`);
+- searches (`designmc.swap_searches`): a module grouped with its parent (rectangles with the parent's layer count)
+  joins the parent's sector type. Any other is searched `alone` (its own sector type 1000+, its own k and
+  threshold), on its parent's layer `slots` (`swap.slot_view`: layer j of N on slot floor(j N0 / N), the parent's
+  type and k), or `either` (default): both searches, their coincidences united, since a bunch is vetoed when either
+  fires (the swap figures of merit take the smaller P_miss of the two for the same reason). The slots search keeps
+  only clusters with a hit in a slot-mapped module; `coinc_per_bunch` counts the clusters of both searches.
+
+A swapped module's counters are numbered apart from its neighbours', so the finder's adjacent-counter PE sum does
+not cross the module boundary (an approximation at the module edges).
+
+Validity is per swapped module, in the report's `module_coverage`: `volume_inside`, the share of its new counters'
+volume inside stock scintillator, and `energy`, the share of the stock deposits in its old counters that land in its
+new ones. `in_scope` is both at least 0.98 for every swapped module (`fastmc.SWAP_COVERAGE_MIN`). The pool steps
+hold scintillator deposits only: scintillator added where stock had aluminium or air (more or thicker layers,
+prisms reaching into the absorber) holds none, and the aluminium's secondaries are the stock ones, so those designs
+need new transport; the global `coverage` does not see them. Narrower rectangles, split layers and prisms inside
+the stock layers are in scope.
+
 ## Analytic models (`models`)
 
 `python -m crvfastsim.deadtime.models --runs RUNS.json --out SCORES.json` scores cheap deadtime models against the
