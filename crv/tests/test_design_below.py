@@ -1,0 +1,348 @@
+"""crvfastsim.design.below: material between the MSC plane and the bars as replica tracks of the affected muons
+(FomConfig.below). Synthetic counters file, lookup tables and a slab world only."""
+import dataclasses
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mu2efastsim import eloss, materials                                 # noqa: E402
+from crvfastsim.design import below as BL                                # noqa: E402
+from crvfastsim.design import fom as F                                   # noqa: E402
+from crvfastsim.design import module as M                                # noqa: E402
+from crvfastsim.design import swap as S                                  # noqa: E402
+from crvfastsim.design import veto as V                                  # noqa: E402
+from test_design import COUNTERS, _ctx, _muons                           # noqa: E402
+
+DTYPES = [np.float64, np.float32]
+
+
+@pytest.fixture
+def counters(tmp_path):
+    p = tmp_path / "crv_counters_test.txt"
+    p.write_text(COUNTERS)
+    return str(p)
+
+
+class SlabWorld(BL.BelowWorld):
+    """One horizontal slab y in [ya, yb] of one material, in place of a GDML world."""
+
+    def __init__(self, ya, yb, mat=materials.CONCRETE_MARS):
+        self.ya, self.yb, self.name = ya, yb, mat.name
+        self.n_pieces, self.pieces, self.tubes = 1, None, []
+        self.mats = [mat.name]
+        self.material = {mat.name: mat}
+        self.substituted, self.from_gdml = [], []
+        self.x0 = {mat.name: eloss.radiation_length_mm(mat)}
+        self._range = {}
+
+    def column(self, o, d, t, moments=False):
+        o, d = np.asarray(o, float), np.asarray(d, float)
+        t = np.asarray(t, float) * np.ones(len(o))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sa, sb = (self.ya - o[:, 1]) / d[:, 1], (self.yb - o[:, 1]) / d[:, 1]
+        inside = (o[:, 1] >= self.ya) & (o[:, 1] <= self.yb)
+        a = np.where(d[:, 1] == 0, np.where(inside, 0.0, np.inf), np.minimum(sa, sb))
+        b = np.where(d[:, 1] == 0, np.where(inside, np.inf, -np.inf), np.maximum(sa, sb))
+        lo, hi = np.maximum(a, 0.0), np.minimum(b, t)
+        ok = hi > lo
+        lo, hi = np.where(ok, lo, 0.0), np.where(ok, hi, 0.0)
+        ln = hi - lo
+        if not ok.any():
+            return {}
+        if not moments:
+            return {self.name: ln}
+        return {self.name: (ln, (hi ** 2 - lo ** 2) / 2, (hi ** 3 - lo ** 3) / 3)}
+
+
+def _straight(mu, aff, R=3):
+    """Replicas that are the muons' own straight lines (one unbounded segment each)."""
+    aff = np.asarray(aff, np.int64)
+    k = len(aff)
+    return BL.Replicas(len(mu["p"]), R, aff, np.arange(k * R), np.repeat(mu["origin"][aff], R, 0),
+                       np.repeat(mu["direction"][aff], R, 0), np.full(k * R, 1e9), np.repeat(mu["p"][aff], R),
+                       np.zeros(k * R))
+
+
+def _with(mu, rp):
+    out = dict(mu)
+    out["below"] = rp
+    return out
+
+
+def test_no_replicas_is_the_straight_view():
+    mu = _muons(50)
+    assert BL.track_view(mu).straight
+    assert BL.track_view(_with(mu, _straight(mu, []))).straight
+    tv = BL.track_view(_with(mu, _straight(mu, [3, 7])))
+    assert not tv.straight and tv.n == 50 and tv.n_rep == 50 + 6
+    np.testing.assert_allclose(np.bincount(tv.rep_muon, weights=tv.rep_w), 1.0)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_straight_replicas_reproduce_the_straight_score(counters, dtype):
+    mu = _muons(3000)
+    ctx = _ctx(counters)
+    a = F.evaluate(M.Design(), mu, ctx, F.FomConfig(), dtype=dtype)
+    b = F.evaluate(M.Design(), _with(mu, _straight(mu, np.arange(0, 3000, 3))), ctx, F.FomConfig(), dtype=dtype)
+    assert a["inefficiency"] > 0
+    for k in ("inefficiency", "inefficiency_covered", "uncovered_fraction", "stopped_fraction"):
+        assert b[k] == pytest.approx(a[k], rel=1e-9, abs=1e-12), k
+    for nm in a["inefficiency_sector"]:
+        assert b["inefficiency_sector"][nm] == pytest.approx(a["inefficiency_sector"][nm], rel=1e-9, abs=1e-12)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_straight_replicas_reproduce_the_swap_score(counters, dtype):
+    mu = _muons(3000)
+    ctx = _ctx(counters)
+    cfg = F.FomConfig()
+    sw = {("A", 1): S.Replacement(counters=32)}
+    a = S.evaluate(sw, mu, ctx, cfg, dtype, nom=S.nominal(mu, ctx, cfg, dtype))
+    mb = _with(mu, _straight(mu, np.arange(1, 3000, 4)))
+    b = S.evaluate(sw, mb, ctx, cfg, dtype, nom=S.nominal(mb, ctx, cfg, dtype))
+    for k in ("inefficiency", "inefficiency_stock", "delta_inefficiency", "stopped_fraction"):
+        assert b[k] == pytest.approx(a[k], rel=1e-9, abs=1e-12), k
+    assert b["n_affected"] >= a["n_affected"]
+
+
+def test_cut_replicas_stop_and_weigh(counters):
+    """A replica that ends before the CE-like region stops its muon's share (its line enters the region)."""
+    dg0 = M.build(M.Design(), counters)
+    o = np.array([[F.PROXY["x"], 6000.0, 8000.0]] * 3)
+    d = np.array([[0.0, -1.0, 0.0]] * 3)
+    mu = dict(origin=o, direction=d, p=np.full(3, 2000.0))
+    rp = _straight(mu, [0, 1], R=2)
+    rp.length[:2] = 100.0                     # muon 0: both replicas end 100 mm below the plane
+    rp.length[2] = 100.0                      # muon 1: one of two
+    tv = BL.track_view(_with(mu, rp))
+    idx, pos = BL.crossings(dg0, tv, np.float64)
+    for stack in (True, False):
+        rc = BL.stack_reach(dg0, tv, idx, pos, stack=stack)
+        _, lw = BL.per_muon(rc, np.zeros(rc.n_rep))
+        np.testing.assert_allclose(lw, [0.0, 0.5, 1.0])
+
+
+def _vertical_A(counters, ke):
+    """Muons straight down through sector A (4 layers along +y) with kinetic energies ke [MeV]."""
+    from mu2efastsim import eloss as E
+    dg = M.build(M.Design(), counters)
+    ke = np.asarray(ke, float)
+    o = np.tile([-500.0, 6000.0, 1000.0], (len(ke), 1))
+    d = np.tile([0.0, -1.0, 0.0], (len(ke), 1))
+    mu = dict(origin=o, direction=d, p=np.sqrt((ke + E.MMU) ** 2 - E.MMU ** 2))
+    tv = BL.track_view(mu)
+    idx, pos = BL.crossings(dg, tv, np.float64)
+    a = dg.sector[idx[:, 1]] == 0
+    return dg, mu, tv, idx[a], pos[a]
+
+
+def _reached_layers(dg, rc, idx):
+    """Expected number of distinct layers reached per muon."""
+    out = np.zeros(rc.n)
+    for r in range(rc.n_rep):
+        rows = rc.uniq[rc.rows[rc.rep == r]]
+        out[rc.rep_muon[r]] += rc.rep_w[r] * len(np.unique(dg.layer[idx[rows, 1]]))
+    return out
+
+
+def test_module_sheets_follow_offline(counters):
+    dg = M.build(M.Design(), counters)
+    sec, cen, hl = BL.module_sheets(dg)
+    assert len(sec) == 2 * (3 + 2)                          # two sheets per module, sectors A (3) and B (2)
+    a = np.flatnonzero(sec == 0)
+    loc = cen[a] @ dg.axes[0].T
+    bars = np.flatnonzero(dg.sector == 0)
+    n_bars = dg.center[bars] @ dg.axes[0].T
+    lo0 = (n_bars[:, 0] - dg.halflen[bars, 0]).min()
+    hi3 = (n_bars[:, 0] + dg.halflen[bars, 0]).max()
+    thick = np.sort(np.unique(np.round(2 * hl[a, 0], 3)))
+    np.testing.assert_allclose(thick, [BL.SHEET_THIN_MM, BL.SHEET_STRONGBACK_MM])
+    sb = a[np.isclose(2 * hl[a, 0], BL.SHEET_STRONGBACK_MM)]
+    np.testing.assert_allclose((cen[sb] @ dg.axes[0].T)[:, 0], lo0 - BL.SHEET_STRONGBACK_MM / 2)
+    th = a[np.isclose(2 * hl[a, 0], BL.SHEET_THIN_MM)]
+    np.testing.assert_allclose((cen[th] @ dg.axes[0].T)[:, 0], hi3 + BL.SHEET_THIN_MM / 2)
+
+
+def test_range_tables_invert():
+    tabs = BL._tables([materials.POLYSTYRENE, materials.get("G4_Al"), materials.CONCRETE_MARS])
+    rt = BL._RangeTables(tabs)
+    T = np.array([1.0, 10.0, 100.0, 1000.0, 5000.0, 20.0, 30.0, 300.0, 7.0])   # Bethe: no rise below ~3 MeV in Al
+    c = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+    np.testing.assert_allclose(rt.energy(rt.range(T, c), c), T, rtol=1e-6)
+    assert np.all(np.diff(rt.rg, axis=1) >= 0)
+
+
+def test_in_module_range_out(counters):
+    """A slow muon stops inside the module: it reaches fewer layers, the more slowly the fewer, weights sum to 1;
+    a fast one reaches all four at weight 1."""
+    ke = np.r_[5000.0, np.linspace(3.0, 90.0, 88)]
+    dg, mu, tv, idx, pos = _vertical_A(counters, ke)
+    rc = BL.stack_reach(dg, tv, idx, pos)
+    np.testing.assert_allclose(np.bincount(rc.rep_muon, weights=rc.rep_w, minlength=rc.n), 1.0, atol=1e-12)
+    nl = _reached_layers(dg, rc, idx)
+    assert nl[0] == pytest.approx(4.0)
+    assert np.all(np.diff(nl[1:]) >= -1e-9) and nl[1] < 1.0 and nl[-1] == pytest.approx(4.0)
+    assert 0 < (np.abs(nl[1:] - np.round(nl[1:])) > 1e-3).sum()   # straggling: some muons split between layer sets
+    _, lw = BL.per_muon(rc, np.zeros(rc.n_rep))
+    # lines that miss the region stop when they stop in the stack
+    assert lw[0] == 1.0 and lw[1] == 0.0 and lw[-1] == 1.0
+    # light: the stopping bar's path is cut, |p| falls through the stack
+    fast = rc.rep[rc.rows] == 0
+    assert np.all(rc.p[rc.rows[fast]] > 4000.0)
+    # the mean model is veto.stack_range
+    old = BL.stack_reach(dg, tv, idx, pos, model="mean")
+    keep, stopped = V.stack_range(dg, mu["origin"], mu["direction"], mu["p"], idx, pos,
+                                  F.proxy_entry_t(mu["origin"], mu["direction"]))
+    np.testing.assert_array_equal(old.uniq, np.flatnonzero(keep))
+    np.testing.assert_array_equal(old.stopped, stopped)
+    assert _reached_layers(dg, old, idx)[5] >= nl[5]        # no sheets, no dE/dx rise: the mean model goes deeper
+
+
+def test_world_path_slows_and_stops(counters):
+    """Concrete on the straight line before the module (mode range): fewer layers for a slow muon, none when it ranges
+    out in the concrete, unchanged for a fast one."""
+    ke = np.array([5000.0, 80.0, 80.0, 30.0])
+    dg, mu, tv, idx, pos = _vertical_A(counters, ke)
+    wp = BL.WorldPath(4, ("CONCRETE_MARS",), np.array([1, 2, 3]), np.full(3, 1000.0, np.float32),
+                      np.array([100.0, 100.0, 1000.0], np.float32), np.zeros(3, np.int16))
+    tw = BL.track_view(dict(mu, world=wp.subset(np.arange(4))))
+    assert tw.world is not None
+    r0 = BL.stack_reach(dg, tv, idx, pos)
+    r1 = BL.stack_reach(dg, tw, idx, pos)
+    n0, n1 = _reached_layers(dg, r0, idx), _reached_layers(dg, r1, idx)
+    assert n1[0] == pytest.approx(4.0) and n0[0] == pytest.approx(4.0)
+    assert n1[1] < n0[1] and n1[3] == 0.0
+    assert BL.WorldPath.subset(wp, np.array([3, 1])).muon.tolist() == [0, 1]
+
+
+GDML_MATS = """<gdml><materials>
+    <element name="H0x1"><atom value="1.008"/></element>
+    <material name="BoratedPE0x3e2cc90" state="solid">
+      <T unit="K" value="293.15"/>
+      <MEE unit="eV" value="57.3188495114806"/>
+      <D unit="g/cm3" value="0.95"/>
+      <fraction n="0.13566" ref="H0x3e07dd0"/>
+      <fraction n="0.81434" ref="C0x3e080f0"/>
+      <fraction n="0.05" ref="B0x3e17340"/>
+    </material>
+    <material name="Mix0x2" state="solid">
+      <MEE unit="eV" value="100"/>
+      <D unit="g/cm3" value="2.0"/>
+      <fraction n="0.5" ref="BoratedPE0x3e2cc90"/>
+      <fraction n="0.5" ref="Fe0x9"/>
+    </material>
+    <material name="Odd0x3" state="solid">
+      <MEE unit="eV" value="100"/>
+      <D unit="g/cm3" value="2.0"/>
+      <fraction n="1" ref="Unobtainium0x9"/>
+    </material>
+</materials></gdml>
+"""
+
+
+def test_unknown_materials_come_from_the_gdml(counters, tmp_path):
+    """A world material without fastsim constants is built from its GDML block (density, I, fractions; material refs
+    expanded); concrete only when the block cannot be built; the definitions travel with the WorldPath."""
+    g = tmp_path / "w.gdml"
+    g.write_text(GDML_MATS)
+    pe = BL.gdml_material(str(g), "BoratedPE")
+    assert pe.rho == 0.95 and pe.I_eV == pytest.approx(57.3188495114806)
+    assert pe.fractions == pytest.approx({"H": 0.13566, "C": 0.81434, "B": 0.05})
+    mix = BL.gdml_material(str(g), "Mix")
+    assert mix.fractions["Fe"] == pytest.approx(0.5) and mix.fractions["C"] == pytest.approx(0.40717)
+    got, conc = BL.resolve_materials(str(g), ["G4_Al", "BoratedPE", "Odd", "Missing"])
+    assert got["G4_Al"] is materials.get("G4_Al") and got["BoratedPE"].rho == 0.95
+    assert conc == ["Missing", "Odd"] and got["Odd"] is materials.CONCRETE_MARS
+    # same areal path: 300 mm of PE (0.95) slows a 120 MeV muon less than 300 mm of concrete (2.35)
+    defs = '[["BoratedPE", 0.95, 57.3188495114806, {"H": 0.13566, "C": 0.81434, "B": 0.05}]]'
+    ke = np.array([120.0, 120.0])
+    dg, mu, tv, idx, pos = _vertical_A(counters, ke)
+    reach = []
+    for name, d in (("BoratedPE", defs), ("CONCRETE_MARS", "[]")):
+        wp = BL.WorldPath(2, (name,), np.array([0, 1]), np.full(2, 1000.0, np.float32), np.full(2, 300.0, np.float32),
+                          np.zeros(2, np.int16), d)
+        wp.save(tmp_path / "wp.npz")
+        wp = BL.WorldPath.load(tmp_path / "wp.npz")
+        assert wp.materials()[0].rho == (0.95 if name == "BoratedPE" else materials.CONCRETE_MARS.rho)
+        reach.append(_reached_layers(dg, BL.stack_reach(dg, BL.track_view(dict(mu, world=wp)), idx, pos), idx)[0])
+    assert reach[0] > reach[1]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_stack_models_agree_for_fast_muons(counters, dtype):
+    mu = _muons(3000)
+    ctx = _ctx(counters)
+    a = F.evaluate(M.Design(), mu, ctx, F.FomConfig(stack_model="mean"), dtype=dtype)
+    b = F.evaluate(M.Design(), mu, ctx, F.FomConfig(), dtype=dtype)
+    assert a["stopped_fraction"] == b["stopped_fraction"] == 0.0
+    assert b["inefficiency"] == pytest.approx(a["inefficiency"], rel=0.05)
+
+
+def test_subset_keeps_each_muons_replicas():
+    mu = _muons(40)
+    rp = _straight(mu, [2, 5, 11, 30], R=2)
+    rp.length[:] = np.arange(len(rp.length)) + 1.0
+    sel = np.array([30, 5, 6])
+    sub = rp.subset(sel)
+    assert sub.n == 3 and list(sub.aff) == [0, 1]
+    np.testing.assert_array_equal(sub.length, [7.0, 8.0, 3.0, 4.0])
+    np.testing.assert_array_equal(sub.seg_rep, [0, 1, 2, 3])
+
+
+def test_save_load_roundtrip(tmp_path):
+    mu = _muons(20)
+    rp = _straight(mu, [1, 4])
+    rp.save(tmp_path / "r.npz")
+    q = BL.Replicas.load(tmp_path / "r.npz")
+    for f in dataclasses.fields(rp):
+        np.testing.assert_array_equal(getattr(q, f.name), getattr(rp, f.name))
+
+
+def _vertical(n, p, x=0.0):
+    o = np.tile([x, 0.0, 0.0], (n, 1))
+    d = np.tile([0.0, -1.0, 0.0], (n, 1))
+    return o, d, np.full(n, float(p))
+
+
+def test_transport_ranges_out_at_the_csda_range():
+    bw = SlabWorld(-3000.0, -1000.0)
+    o, d, p = _vertical(400, 300.0)
+    lo, hi = np.array([-5000.0, -4000.0, -5000.0]), np.array([5000.0, 1.0, 5000.0])
+    rng = np.random.default_rng(3)
+    seg, dist, pc, stopped = BL.transport_replicas(rng, bw, o, d, p, lo, hi, step=200.0)
+    assert stopped.all()
+    r = bw.range_mm(bw.name, np.array([300.0]))[0]
+    depth = dist - 1000.0 - 0.0                # the slab starts 1 m down; air loss above it is tiny at this |p|
+    assert np.mean(depth) == pytest.approx(r, rel=0.03)
+    assert 0.01 < np.std(depth) / np.mean(depth) < 0.08     # straggled (RANGE_STRAGGLE 3.3 % plus the slab steps)
+    # each replica's segments are contiguous in path
+    for k in range(0, 400, 97):
+        s = np.flatnonzero(seg[0] == k)
+        np.testing.assert_allclose(seg[5][s][1:], (seg[5] + seg[3])[s][:-1], atol=1e-6)
+
+
+def test_transport_scatters_as_highland():
+    bw = SlabWorld(-1500.0, -1000.0)
+    o, d, p = _vertical(4000, 5000.0)
+    lo, hi = np.array([-5000.0, -2000.0, -5000.0]), np.array([5000.0, 1.0, 5000.0])
+    seg, dist, pc, stopped = BL.transport_replicas(np.random.default_rng(4), bw, o, d, p, lo, hi, step=600.0)
+    assert not stopped.any()
+    last = np.r_[seg[0][1:] != seg[0][:-1], True]
+    dx = seg[2][last][:, 0]
+    x = 500.0 / bw.x0[bw.name]
+    th0 = 13.6 / 5000.0 * np.sqrt(x) * (1 + 0.038 * np.log(x))
+    assert np.std(dx) == pytest.approx(th0, rel=0.1)
+    assert np.mean(pc) < 5000.0                 # it lost energy in the slab
+
+
+def test_affected_only_where_material_is_met():
+    bw = SlabWorld(-1500.0, -1000.0)
+    o = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    d = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0]])             # down through the slab; sideways above it
+    lo, hi = np.array([-5000.0, -2000.0, -5000.0]), np.array([5000.0, 1.0, 5000.0])
+    aff = BL.affected(bw, o, d, np.array([3000.0, 3000.0]), lo, hi, 0.02, 2.0)
+    np.testing.assert_array_equal(aff, [True, False])

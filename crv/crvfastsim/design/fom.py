@@ -14,6 +14,7 @@ The nominal design is the Design() of the same counters file, run through the sa
 from __future__ import annotations
 
 import dataclasses
+import os
 import time
 from dataclasses import dataclass, field
 
@@ -55,14 +56,19 @@ class FomConfig:
     aging_c1: float = 0.94 ** 5   # Mu2e-II end of run (6 %/yr, 5 yr)
     aging_ref: float = 0.86    # nominal Run 2 counter at the end of Mu2e
     finder_cuts: bool = True   # the finder's slope and minimum-cluster-PE cuts in P_coinc (veto.finder_factor)
-    stack_range: bool = True   # muons lose energy in the designed stack (veto.stack_range); those that stop before
-                               # the CE-like region are left out of the inefficiency (they cannot reach the tracker)
+    stack_range: bool = True   # muons lose energy in the designed stack; those that stop before the CE-like region
+                               # are left out of the inefficiency (they cannot reach the tracker)
+    stack_model: str = "range_out"   # below.stack_reach: "range_out" (stock range_out: bars, absorbers and module
+                                     # sheets in path order, CSDA range tables, straggled stop point) or "mean"
+                                     # (veto.stack_range: mean loss at the entry |p|, no sheets; straight lines only)
     cost_weights: tuple = ()   # (cost term, weight) pairs over COST_TERMS: cost = sum w_k rel_k / sum w_k;
                                # () = the plain mean of the four terms (equal weights)
     coincidence_groups: tuple = ()   # (sector, group label) pairs: sectors searched together for coincidences, as
                                      # Offline's finder searches one sector type (sector_type_groups), each hit with
                                      # its own sector's cuts; () = every sector alone (veto.p_miss)
     prism_finder_positions: str = "weighted"   # triangular prisms: the finder's layer position (veto.finder_factor)
+    rect_finder: str = "most_lit"   # rectangles: the most-lit counter per layer, or "any" combination of the crossed
+                                    # counters as Offline's finder searches them (veto.finder_factor)
     time_window: object = None   # veto.TimeWindowConfig: the finder's coincidence time window (veto.p_miss timing);
                                  # None = no time window (the k-of-N, threshold and finder cuts only)
     slope_windows: tuple = ()   # (stock sector, min_slope, max_slope): the finder's slope window of that sector and
@@ -70,6 +76,26 @@ class FomConfig:
     placement: object = None   # placement.PlacementConfig: lay the design out (layout.py) and place it in the
                                # detector envelope (placement.py), scoring every placed variant; None = module.build
                                # on the stock sector positions, no envelope
+    below: object = None   # below.BelowConfig: material between the MSC plane and the bars (the stock tier-1 chain:
+                           # straggled loss, range-out, Highland at material centroids) as replica tracks of the
+                           # affected muons; None = straight lines from the MSC plane (no material below it)
+
+
+def attach_below(muons, cfg, dg0, cache_dir=None, log=None):
+    """With cfg.below, add the below-plane material (design-independent, below.py) to the muons: mode "range" the world
+    along the straight lines (muons['world'], below.build_world), mode "replicas" the replica tracks of the affected
+    muons (muons['below'], below.build_replicas). cache_dir defaults to $CRVFS_BELOW_CACHE. Returns muons."""
+    if cfg.below is None or muons.get("below") is not None or muons.get("world") is not None:
+        return muons
+    from . import below as BL
+    cache_dir = cache_dir or os.environ.get("CRVFS_BELOW_CACHE")
+    if cfg.below.mode == "replicas":
+        muons["below"] = BL.build_replicas(muons, cfg.below, dg0, cache_dir, log)
+    elif cfg.below.mode == "range":
+        muons["world"] = BL.build_world(muons, cfg.below, dg0, cache_dir, log)
+    else:
+        raise ValueError(f"below mode {cfg.below.mode!r}: expected 'range' or 'replicas'")
+    return muons
 
 
 def proxy_entry_t(origin, direction, proxy=PROXY):
@@ -168,10 +194,11 @@ def _stock_required(cuts):
     return {n: int(c.coincidence_layers) for n, c in cuts.items()}
 
 
-def finder_config(dg, cuts, bars, prism_positions="weighted", slope_windows=(), parent=None):
+def finder_config(dg, cuts, bars, prism_positions="weighted", slope_windows=(), parent=None, rect_finder="most_lit"):
     """veto.p_miss `finder` argument: the sector cuts' slope window, slope difference and minimum cluster PE.
     slope_windows: (stock sector, min, max) replacing the slope window of that sector and of every sector whose
-    parent (placed fillers; parent: {sector: stock sector}, None = every sector its own) it is."""
+    parent (placed fillers; parent: {sector: stock sector}, None = every sector its own) it is. rect_finder:
+    veto.p_miss's rectangle search ("most_lit" or "any")."""
     names = dg.sector_names
     lo = np.array([cuts[n].min_slope for n in names], float)
     hi = np.array([cuts[n].max_slope for n in names], float)
@@ -181,7 +208,7 @@ def finder_config(dg, cuts, bars, prism_positions="weighted", slope_windows=(), 
         if not hit:
             raise ValueError(f"finder_config: slope window for {sec!r}, which the layout does not have")
         lo[hit], hi[hit] = a, b
-    return dict(dg=dg, bar=bars, prism_positions=prism_positions, min_slope=lo, max_slope=hi,
+    return dict(dg=dg, bar=bars, prism_positions=prism_positions, rect_finder=rect_finder, min_slope=lo, max_slope=hi,
                 max_slope_diff=np.array([cuts[n].max_slope_diff for n in names], float),
                 min_pe=np.array([cuts[n].min_cluster_pes for n in names], float))
 
@@ -303,6 +330,7 @@ def evaluate(design, muons, ctx=None, cfg=FomConfig(), calibration=None, dtype=n
     yields = {n: s.yield_per_mev for n, s in ctx.sectors.items()}
     dg = M.build(design, ctx.counters, yields)
     dg0 = nominal or M.build(M.Design(), ctx.counters, yields)
+    attach_below(muons, cfg, dg0)
     r = _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0)
     if design.layer_offset is not None:        # on the stock positions: no re-tiling
         from . import gaps as GP
@@ -370,6 +398,7 @@ def evaluate_placed(design, muons, ctx=None, cfg=FomConfig(), calibration=None, 
     t_place = time.perf_counter() - t0
     yields = {n: s.yield_per_mev for n, s in ctx.sectors.items()}
     dg0 = nominal or M.build(M.Design(), ctx.counters, yields)
+    attach_below(muons, cfg, dg0)
     stock = list(dg0.sector_names)
     scored = [v for v in variants if v.feasible] or variants[:1]
     results = []
@@ -424,30 +453,38 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     """The figures of merit of design geometry dg against the nominal dg0 (module docstring)."""
     groups = cfg.coincidence_groups if groups is None else groups
     o1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_o1)
-    idx, pos = V.sector_crossings(dg, muons["origin"], muons["direction"], dtype)
-    n = len(muons["p"])
-    stopped = np.zeros(n, bool)
-    if cfg.stack_range:
-        keep, stopped = V.stack_range(dg, muons["origin"], muons["direction"], muons["p"], idx, pos,
-                                      proxy_entry_t(muons["origin"], muons["direction"]))
-        idx, pos = idx[keep], pos[keep]
+    from . import below as BL
+    tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
+    idx, pos = BL.crossings(dg, tv, dtype)
+    rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range)   # the stack: rows reached, sub-tracks
+    idx_u = idx[rc.uniq]
+    lines = muons if tv.straight else dict(origin=tv.origin, direction=tv.direction)
+    pe_idx = np.stack([np.arange(len(idx_u)), idx_u[:, 1]], 1)    # light per reached row at its own |p|
     tw = cfg.time_window
     if tw is None:
-        pe = sector_pe(dg, ctx, idx, pos, np.asarray(muons["p"], np.float64), o1, dtype)
+        pe = sector_pe(dg, ctx, pe_idx, rc.pos, rc.p, o1, dtype)[rc.rows]
     else:
-        pe, tm, tv = sector_pe(dg, ctx, idx, pos, np.asarray(muons["p"], np.float64), o1, dtype, times=tw.stat)
+        pe, tm, tvar = sector_pe(dg, ctx, pe_idx, rc.pos, rc.p, o1, dtype, times=tw.stat)
+        pe, tm, tvar = pe[rc.rows], tm[rc.rows], tvar[rc.rows]
+    idx, pos = idx_u[rc.rows], rc.pos[rc.rows]
+    n, trow, stopped = rc.n_rep, rc.rep, rc.stopped
     names = dg.sector_names
     req = _stock_required(ctx.cuts)
     thr0 = np.array([ctx.cuts[nm].pe_threshold for nm in names], np.float64)
     thr = np.full_like(thr0, design.pe_threshold) if design.pe_threshold is not None else thr0
     k = np.array([V.required_layers(int(dg.n_layers[s]), req[nm], design.coincidence_layers, design.spare_layers)
                   for s, nm in enumerate(names)])
-    pm, (gt, gs, pc) = V.p_miss(n, idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
+    pm, (gt, gs, pc) = V.p_miss(n, trow, dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
                                 finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows,
-                                              parent) if cfg.finder_cuts else None,
+                                              parent, cfg.rect_finder) if cfg.finder_cuts else None,
                                 V.group_index(names, groups),
-                                None if tw is None else timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, groups, tw,
-                                                                         cfg.prism_finder_positions))
+                                None if tw is None else timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, groups,
+                                                                         tw, cfg.prism_finder_positions))
+    pm, lw = BL.per_muon(rc, pm)              # sub-tracks -> muons: P_miss over the live ones, live weight
+    if not rc.identity:
+        stopped = lw < 0.5
+        idx = np.stack([rc.rep_muon[trow], idx[:, 1]], 1) if len(idx) else idx
+        n = rc.n
     covered = np.zeros(n, bool)
     covered[idx[:, 0]] = True
     ymax = np.full(n, -np.inf)
@@ -459,9 +496,22 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
         last = np.r_[idx[order[1:], 0] != idx[order[:-1], 0], True]
         top[idx[order[last], 0]] = dg.sector[idx[order[last], 1]]
     live = ~stopped                                    # muons that reach the CE-like region
-    nl_ = max(int(live.sum()), 1)
-    per = {nm: float(pm[(top == s) & live].sum() / nl_) for s, nm in enumerate(names)}
-    se = float(pm[live].std(ddof=1) / np.sqrt(nl_)) if nl_ > 1 else float("nan")
+    if rc.identity:
+        nl_ = max(int(live.sum()), 1)
+        per = {nm: float(pm[(top == s) & live].sum() / nl_) for s, nm in enumerate(names)}
+        se = float(pm[live].std(ddof=1) / np.sqrt(nl_)) if nl_ > 1 else float("nan")
+        ineff = float(pm[live].mean()) if live.any() else float("nan")
+        ineff_cov = float(pm[covered & live].sum() / nl_)
+        unc = float((~covered[live]).mean())
+        stop_frac = float(stopped.mean())
+    else:                                              # replicas: live weights
+        nl_ = max(float(lw.sum()), 1e-300)
+        per = {nm: float((lw * pm)[top == s].sum() / nl_) for s, nm in enumerate(names)}
+        ineff = float((lw * pm).sum() / nl_) if lw.sum() > 0 else float("nan")
+        se = float(np.sqrt((lw * (pm - ineff) ** 2).sum()) / nl_)
+        ineff_cov = float((lw * pm)[covered].sum() / nl_)
+        unc = float(lw[~covered].sum() / nl_)
+        stop_frac = float(1.0 - lw.mean())
     # light yield (C1) and deadtime
     c1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_c1)
     c0 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_ref)
@@ -487,9 +537,8 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     ct, ct0 = M.cost_terms(dg, refl, dens), M.cost_terms(dg0, refl, materials.get(dg0.absorber_material).rho)
     rel = {k_: (ct[k_] / ct0[k_] if ct0[k_] else 1.0) for k_ in ct}
     out = dict(
-        inefficiency=float(pm[live].mean()) if live.any() else float("nan"), inefficiency_err=se,
-        inefficiency_covered=float(pm[covered & live].sum() / nl_), uncovered_fraction=float((~covered[live]).mean()),
-        inefficiency_sector=per, n_muons=n, n_crossings=int(len(idx)), stopped_fraction=float(stopped.mean()),
+        inefficiency=ineff, inefficiency_err=se, inefficiency_covered=ineff_cov, uncovered_fraction=unc,
+        inefficiency_sector=per, n_muons=n, n_crossings=int(len(idx)), stopped_fraction=stop_frac,
         deadtime_rate_ratio=dt["rate_ratio"], ly_min=dict(zip(names, ly.tolist())),
         ly_margin=float(np.min(ly / ly0)), cost=cost_of(rel, cfg.cost_weights), cost_terms=ct, cost_rel=rel,
         n_bars=int(dg.nbars), module_pitch=dict(zip(names, dg.module_pitch.tolist())),

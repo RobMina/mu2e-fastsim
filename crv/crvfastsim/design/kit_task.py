@@ -47,6 +47,18 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
                 placed fillers; empty = the stock 10 / 20 ns
   slope_windows  empty = Offline's stock finder slope windows (as before); "T3=-6:6,R1=-5:5": the named stock
                 sectors' slope window (minSlope:maxSlope) replaced, their placed fillers included (fom.FomConfig)
+  swap_modules  empty = the design above (as before); "S.m<i>,...": a module swap (design.swap) on the stock Run 2
+                CRV instead (every design knob, placement and table_mode empty): the first n_swap modules of the list
+                are emptied and refilled inside their stock envelope by the replacement rep_*
+  n_swap        modules swapped (the first n of swap_modules; empty = all)
+  rep_*         swap.Replacement: rep_n_layers, rep_stack (uniform / split), rep_thickness or rep_scint_share,
+                rep_counters, rep_width (prisms; rectangles of that width), rep_profile, rep_coincidence_layers
+                or rep_spare_layers (k = N - spare), rep_pe_threshold, rep_fiber_diameter, rep_flip (0/1), rep_optics (scaled / native),
+                rep_table_set (a NATIVE_SETS name: native prisms read it, scaled prisms read it as the reference
+                prism; empty for rectangles on the scaled stock tables)
+  swap_rect_finder  the finder for rectangles, stock and swapped alike: any (default, Offline's search over hit
+                combinations) or most_lit (the most-lit counter per layer); swap_mixed  the search of swapped
+                modules with another layer count: either (default), alone or slots (swap.evaluate)
 Metrics: METRICS (inefficiency and its error, deadtime_rate_ratio, ly_margin, cost and its four terms, ...); with a
 placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy);
 with layer_offset also CENSUS_METRICS (the offset, gap census ok and its violations, counters added by the re-tiling).
@@ -82,11 +94,23 @@ NATIVE_SETS = {
     "tri_t20p00_w40p00_f1p5_h8p50": dict(profile="triangle", thickness=20.0, width=40.0, fiber_diameter=1.548,
                                          fiber_x=1.833333),
 }
+# module swap (design.swap): knobs and fixed strings; numpy-free names here, the job builds swap.Replacement
+SWAP_INT = ("n_swap", "rep_n_layers", "rep_counters", "rep_coincidence_layers", "rep_spare_layers", "rep_flip")
+SWAP_FLOAT = ("rep_thickness", "rep_scint_share", "rep_width", "rep_pe_threshold", "rep_fiber_diameter")
+SWAP_STRINGS = ("swap_modules", "rep_stack", "rep_profile", "rep_optics", "rep_table_set", "swap_rect_finder",
+                "swap_mixed")
+SWAP_CHOICES = {"rep_stack": ("uniform", "split"), "rep_profile": PROFILES, "rep_optics": ("scaled", "native"),
+                "swap_rect_finder": ("any", "most_lit"), "swap_mixed": ("either", "alone", "slots")}
+SWAP = SWAP_INT + SWAP_FLOAT + SWAP_STRINGS
+SWAP_METRICS = ("inefficiency_stock", "delta_inefficiency", "delta_inefficiency_err", "gain", "module_cost",
+                "channels_added", "ly_ratio", "n_affected", "n_swap", "rep_thickness_mm", "rep_width_mm",
+                "rep_counters_per_layer")
+_MODULE = re.compile(r"^[A-Za-z][A-Za-z0-9]*\.m[0-9]+$")
 FIXED = (("absorber_material", "profile", "interlock", "table_mode",
          "sample", "dtype", "pe_scale", "kappa", "f_acc", "beta", "aging_c1", "aging_ref",
          "max_muons") + tuple(COST_WEIGHTS) + PLACE + ("coinc_groups", "time_window") + tuple(WINDOW_SECTORS)
-         + ("slope_windows",))
-PARAMS = KNOBS + FIXED
+         + ("slope_windows", "below"))
+PARAMS = KNOBS + FIXED + SWAP
 DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "interlock": "",
             "table_mode": "",
             "sample": "run2_ce_proxy_v1", "dtype": "float64",
@@ -94,11 +118,15 @@ DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "i
             "max_muons": 0, **{k: "" for k in COST_WEIGHTS}, "place_policy": "", "place_stagger_max": 60.0,
             "place_clearance": 3.0, "place_max_trim": 120.0, "place_max_shift": 500.0, "place_tie_walls": 0,
             "place_offset_ends": "", "place_remedies": "",
-            "coinc_groups": "", "time_window": "", **{k: "" for k in WINDOW_SECTORS}, "slope_windows": ""}
+            "coinc_groups": "", "time_window": "", **{k: "" for k in WINDOW_SECTORS}, "slope_windows": "",
+            **{k: "" for k in SWAP}, "below": ""}
 # file names under the endpoint's crv_design data dir: generated lines (v1) or CRV-entry states (design.sample);
 # dev10m/dev60m: device CRY Run 2 + device overburden (design.device_sample, float64), 10M / 60M CRY events
 SAMPLES = {"run2_ce_proxy_v1": "run2_ce_proxy_v1.npz", "run2_ce_entry_v1": "run2_ce_entry_v1.npz",
            "run2_ce_entry_dev10m_v1": "run2_ce_entry_dev10m_v1.npz", "run2_ce_entry_dev60m_v1": "run2_ce_entry_dev60m_v1.npz"}
+# the material between the MSC plane and the bars (FomConfig.below, mode range): param below names the geometry, a GDML
+# file under the endpoint's crv_design data dir (UVA route only); empty = straight lines below the plane
+BELOW_GDML = {"run2_v10": "geometry/mu2e_run2_v10.gdml"}
 # sha256 of each sample file, for the mounted (EAF) route, which has no endpoint shell to fingerprint it at submit:
 # the job checks its file against this pin (the Slurm route pins the fingerprint it takes at submit instead)
 SAMPLE_SHA256 = {"run2_ce_proxy_v1": "d89093f32a1b0b9104d8d5c2c6718f975bf90f97fb1be65761e5d74b1cd10868",
@@ -114,12 +142,14 @@ PLACEMENT_METRICS = ("placement_feasible", "placement_shift_max_abs_mm", "placem
                      "placement_n_variants")
 CENSUS_METRICS = ("layer_offset_mm", "gap_census_ok", "gap_census_n_violations", "offset_extension_counters",
                   "offset_clip_max_mm", "offset_notch_max_mm")
-METRICS = METRICS + PLACEMENT_METRICS + CENSUS_METRICS
+METRICS = METRICS + PLACEMENT_METRICS + CENSUS_METRICS + SWAP_METRICS
 TABLES = tuple(f"LookupTable_{t}" for t in ("1045_1", "1550_1", "2100_1", "2370_1", "3040_0", "3200_0", "4550_0",
                                              "5000_1", "5700_0", "6000_0", "6000_1", "6900_1"))
 RESOURCES = dict(cores=2, mem_gb=8, gpus=0, gpu_type="", minutes=30)
 # prisms carry twice the counters: float64 scoring of the 885k-muon sample peaked at 13.5 GB (G1, 2026-12-01)
 RESOURCES_TRIANGLE = dict(RESOURCES, mem_gb=18)
+# a swap scores the stock CRV on the whole sample, then the muons crossing the swapped envelopes again
+RESOURCES_SWAP = dict(RESOURCES, mem_gb=16)
 
 BODY = ('MU=@sample_path@\n'
         'echo "@sample_sha256@  $MU" | sha256sum -c - > /dev/null || { echo "sample $MU does not match its pin"; exit 3; }\n'
@@ -131,7 +161,8 @@ BODY = ('MU=@sample_path@\n'
         + " " + " ".join(f"--{k.replace('_', '-')} @p_{k}@" for k in PLACE + ("coinc_groups", "time_window"))
         + " --windows " + " ".join(f"{k}=@p_{k}@" for k in WINDOW_SECTORS)
         + " --slope-windows @p_slope_windows@"
-        + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}"'
+        + " --swap " + " ".join(f"{k}=@p_{k}@" for k in SWAP)
+        + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}" --below-gdml "${BELOW_GDML:-}"'
         + ' > "$M2FS_OUT/point.txt" 2>&1 || { tail -20 "$M2FS_OUT/point.txt"; exit 6; }\n'
         'tail -c 400 "$M2FS_OUT/point.txt"\n')
 
@@ -165,6 +196,81 @@ def design_dict(pairs):
             continue
         out[k] = v if k in DESIGN_STRINGS else (int(float(v)) if k in INT_KNOBS else float(v))
     return out
+
+
+def swap_dict(pairs):
+    """The swap params from KEY=VALUE words (empty value = omitted); {} when swap_modules is empty."""
+    out = {}
+    for w in pairs:
+        k, _, v = w.partition("=")
+        if k not in SWAP:
+            raise ValueError(f"crv_design: unknown swap key {k!r}")
+        if v in ("", "None"):
+            continue
+        out[k] = v if k in SWAP_STRINGS else (int(float(v)) if k in SWAP_INT else float(v))
+    return out if out.get("swap_modules") else {}
+
+
+def check_swap(p):
+    """Numpy-free checks of a point's swap params (validated params, '' = unset); raises ValueError."""
+    mods = [x.strip() for x in str(p.get("swap_modules", "")).split(",") if x.strip()]
+    if not mods:
+        if any(p.get(k, "") != "" for k in SWAP):
+            raise ValueError("crv_design: rep_* and n_swap need swap_modules")
+        return
+    bad = [m for m in mods if not _MODULE.match(m)]
+    if bad or len(set(mods)) != len(mods):
+        raise ValueError(f"crv_design: swap_modules must be unique <sector>.m<index> names, got {bad or mods}")
+    if any(p.get(k, "") != "" for k in KNOBS + ("absorber_material", "profile", "interlock", "table_mode")) \
+            or p.get("place_policy"):
+        raise ValueError("crv_design: a module swap acts on the stock CRV: design knobs, profile, table_mode and "
+                         "placement must be empty")
+    if p.get("n_swap", "") != "" and not 1 <= int(p["n_swap"]) <= len(mods):
+        raise ValueError(f"crv_design: n_swap must be 1..{len(mods)}")
+    if p.get("rep_coincidence_layers", "") != "" and p.get("rep_spare_layers", "") != "":
+        raise ValueError("crv_design: give rep_coincidence_layers or rep_spare_layers, not both")
+    if p.get("rep_thickness", "") != "" and p.get("rep_scint_share", "") != "":
+        raise ValueError("crv_design: give rep_thickness or rep_scint_share, not both")
+    for k, allowed in SWAP_CHOICES.items():
+        if p.get(k, "") not in ("",) + tuple(allowed):
+            raise ValueError(f"crv_design: {k} must be one of {allowed} or empty")
+    ts = p.get("rep_table_set", "")
+    if ts and ts not in NATIVE_SETS:
+        raise ValueError(f"crv_design: rep_table_set must be one of {sorted(NATIVE_SETS)}")
+    if p.get("rep_profile") == "triangle" and not ts:
+        raise ValueError("crv_design: triangular replacements need rep_table_set (their own or a reference prism)")
+    if p.get("rep_optics") == "native" and not ts:
+        raise ValueError("crv_design: rep_optics native needs rep_table_set")
+
+
+def replacement_dict(sw):
+    """swap.Replacement keys from swap_dict output (native prisms take their section from the table set)."""
+    rep = {}
+    for k in SWAP:
+        if k.startswith("rep_") and k in sw and k not in ("rep_spare_layers", "rep_table_set"):
+            rep[k[4:]] = sw[k]
+    if "flip" in rep:
+        rep["flip"] = bool(rep["flip"])
+    ts = sw.get("rep_table_set")
+    if ts and rep.get("profile") == "triangle" and rep.get("optics", "scaled") == "native":
+        rep.setdefault("thickness", NATIVE_SETS[ts]["thickness"])
+        rep.setdefault("width", NATIVE_SETS[ts]["width"])
+    if "rep_spare_layers" in sw:
+        rep["coincidence_layers"] = int(rep.get("n_layers", 4)) - int(sw["rep_spare_layers"])
+    return rep
+
+
+def swap_metrics_of(r, n_swap):
+    m = {k: r[k] for k in ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncovered_fraction",
+                           "stopped_fraction", "deadtime_rate_ratio", "ly_margin", "cost", "n_muons", "n_bars",
+                           "wall_s", "inefficiency_stock", "delta_inefficiency", "delta_inefficiency_err", "gain",
+                           "module_cost", "channels_added", "ly_ratio", "n_affected")}
+    m.update(cost_scint=r["cost_rel"]["scint_m3"], cost_channels=r["cost_rel"]["channels"],
+             cost_absorber=r["cost_rel"]["absorber_t"], cost_fiber=r["cost_rel"]["fiber_m_mm2"], n_swap=n_swap)
+    rep = next(iter(r["replacement"].values()))
+    m.update(rep_thickness_mm=rep["thickness_mm"], rep_width_mm=rep["width_mm"],
+             rep_counters_per_layer=rep["counters_per_layer"])
+    return {k: float(v) for k, v in m.items()}
 
 
 def cost_weights(pairs):
@@ -245,6 +351,14 @@ def coincidence_groups(mode, counters):
         raise ValueError(f"crv_design: coinc_groups {mode!r}: expected one of {COINC_GROUPS} or empty")
     from . import fom
     return fom.sector_type_groups(counters)
+
+
+def below_config(gdml, replicas=0):
+    """fom.FomConfig.below from --below-gdml / --below-replicas: None when no GDML is given."""
+    if not gdml:
+        return None
+    from . import below as BL
+    return BL.config(gdml, replicas)
 
 
 def time_window(mode, pairs):
@@ -339,7 +453,16 @@ def run(argv=None):
                    help="diagnostic: k-of-N and threshold only (FomConfig.finder_cuts False)")
     p.add_argument("--native-model-scale", type=float, default=None,
                    help="native tables: optical-model scale (default optics.V6_OVER_CURRENT)")
+    p.add_argument("--below-gdml", default="", help="model the material between the MSC plane and the bars "
+                   "(FomConfig.below) from this GDML; empty = straight lines below the plane")
+    p.add_argument("--below-replicas", type=int, default=0, help="with --below-gdml: 0 = the material on the straight "
+                   "lines as range-out (mode range); R > 0 = R scattered replica tracks per affected muon "
+                   "(mode replicas)")
+    p.add_argument("--swap", nargs="*", default=[], help="module swap params KEY=VALUE (swap_modules, n_swap, rep_*)")
     a = p.parse_args(argv)
+    sw = swap_dict(a.swap)
+    if sw:
+        return run_swap(a, sw)
     design = M.Design(**design_dict(a.design))
     remedy_words(a.place_remedies)
     ctx = fom.Context(lookup_dir=a.lookup_dir, native_lookup_dir=a.native_lookup_dir or None)
@@ -359,7 +482,8 @@ def run(argv=None):
                                                    a.place_max_trim, a.place_max_shift, a.place_remedies,
                                                    a.place_tie_walls, a.place_offset_ends),
                         coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters))
-    cfg = dataclasses.replace(cfg, time_window=time_window(a.time_window, a.windows), slope_windows=sw)
+    cfg = dataclasses.replace(cfg, time_window=time_window(a.time_window, a.windows), slope_windows=sw,
+                              below=below_config(a.below_gdml, a.below_replicas))
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
     muons = dict(origin=z["origin"][:n], direction=z["direction"][:n], p=z["p"][:n])
@@ -382,6 +506,57 @@ def run(argv=None):
     return 0
 
 
+def run_swap(a, sw):
+    """The job side of a module swap (swap_modules set): swap.evaluate, eval.json and metrics.json into --out."""
+    import dataclasses
+    import json
+    import os
+
+    import numpy as np
+
+    from . import deadtime as DT
+    from . import fom
+    from . import optics as O
+    from . import swap as S
+    from .approximations import WORKFLOW
+    check_swap({**{k: "" for k in SWAP + KNOBS}, **sw, **design_dict(a.design),
+                "place_policy": a.place_policy})
+    mods = S.parse_modules(sw["swap_modules"])
+    mods = mods[:sw.get("n_swap", len(mods))]
+    rep = S.Replacement.from_dict(replacement_dict(sw))
+    ts = sw.get("rep_table_set")
+    ref = (NATIVE_SETS[ts]["thickness"], NATIVE_SETS[ts]["width"]) if ts else None
+    ctx = fom.Context(lookup_dir=a.lookup_dir, native_lookup_dir=a.native_lookup_dir or None)
+    optics = O.OpticsConfig(pe_scale=a.pe_scale,
+                            **({} if a.native_model_scale is None else {"native_model_scale": a.native_model_scale}))
+    cfg = fom.FomConfig(optics=optics, deadtime=DT.DeadtimeConfig(kappa=a.kappa, f_acc=a.f_acc, beta=a.beta),
+                        aging_c1=a.aging_c1, aging_ref=a.aging_ref, cost_weights=cost_weights(a.cost_weights),
+                        finder_cuts=not a.no_finder_cuts, prism_finder_positions=a.prism_finder_positions,
+                        coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters),
+                        time_window=time_window(a.time_window, a.windows),
+                        rect_finder=sw.get("swap_rect_finder") or "any",
+                        below=below_config(a.below_gdml, a.below_replicas))
+    z = np.load(a.muons)
+    n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
+    muons = dict(origin=z["origin"][:n], direction=z["direction"][:n], p=z["p"][:n])
+    dt = np.float64 if a.dtype == "float64" else np.float32
+    nom = S.nominal(muons, ctx, cfg, dt, cache_dir=os.environ.get("CRVFS_NOMINAL_CACHE") or None)   # exact
+    r = S.evaluate({m: rep for m in mods}, muons, ctx, cfg, dt, nom=nom, ref_prism=ref,
+                   mixed=sw.get("swap_mixed") or "either")
+    if r["table_substitutions"] or r["native_table_substitutions"]:
+        raise SystemExit(f"crv_design: lookup tables missing: {r['table_substitutions']} "
+                         f"{r['native_table_substitutions']}")
+    r["config"] = dict(fom=dataclasses.asdict(cfg), muons=os.path.basename(a.muons), swap=sw)
+    r["approximations"] = WORKFLOW.select("default").record()
+    m = swap_metrics_of(r, len(mods))
+    with open(os.path.join(a.out, "eval.json"), "w") as f:
+        json.dump(r, f, indent=1, default=float)
+    with open(os.path.join(a.out, "metrics.json"), "w") as f:
+        json.dump(m, f)
+    print(json.dumps(m))
+    return 0
+
+
 def mounted_body(code_pin, tables):
     """The job body on an endpoint that mounts FNAL storage (EAF): the shared code checkout (code_pin: the kit's
     _CODE_PIN refuses uncommitted changes and records the commit), the Run 2 tables fetched into tmpfs and deleted on
@@ -399,7 +574,10 @@ def mounted_resources(params, resources_cls):
     """The mounted-route (EAF) request, which the UVA delegate never asks for (it sizes its own). The native table
     sets are endpoint-resident on UVA only, so the mounted body runs the scaled stock tables and refuses table_mode
     native here (and with it the triangles, which need it)."""
-    if params.get("table_mode") == "native":
+    if params.get("below"):
+        raise ValueError("crv_design: below (the material below the MSC plane) runs on the UVA route only; its GDML "
+                         "is endpoint-resident there")
+    if params.get("table_mode") == "native" or (params.get("swap_modules") and params.get("rep_table_set")):
         raise ValueError("crv_design: table_mode native (and with it profile triangle) runs on the UVA route only; "
                          "its counter tables are not on FNAL storage")
     return resources_cls(**RESOURCES)
