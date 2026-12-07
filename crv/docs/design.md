@@ -107,6 +107,9 @@ the design, so it is built once per sample and cached (`$CRVFS_BELOW_CACHE` or t
   `transport.scattered_crossings` treats a gap); every design scores the replicas as extra lines, and a muon's P_miss
   is the mean over its live replicas. R times the lines of those muons: for studies of the scattering.
 `rank` keeps the boolean live flag (live weight >= 0.5).
+Kit param `below` (UVA route): empty = no material; `run2_v10` = the stock Run 2 GDML at
+`<crv_design data>/geometry/mu2e_run2_v10.gdml` (`kit_task.BELOW_GDML`), sha256-pinned at submit like the sample;
+the job caches the world path beside the nominal cache, so a campaign builds it once (mode range only).
 The P_coinc of a sector also carries the finder's slope window and minimum cluster PE (`veto.finder_factor`).
 
 ### Device sample (`device_sample.py`, `entry_jax.py`)

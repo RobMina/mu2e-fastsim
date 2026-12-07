@@ -96,7 +96,8 @@ SWAP_METRICS = ("inefficiency_stock", "delta_inefficiency", "delta_inefficiency_
 _MODULE = re.compile(r"^[A-Za-z][A-Za-z0-9]*\.m[0-9]+$")
 FIXED = ("absorber_material", "profile", "interlock", "table_mode",
          "sample", "dtype", "pe_scale", "kappa", "f_acc", "beta", "aging_c1", "aging_ref",
-         "max_muons") + tuple(COST_WEIGHTS) + PLACE + ("coinc_groups", "time_window") + tuple(WINDOW_SECTORS)
+         "max_muons") + tuple(COST_WEIGHTS) + PLACE + ("coinc_groups", "time_window") + tuple(WINDOW_SECTORS) \
+    + ("below",)
 PARAMS = KNOBS + FIXED + SWAP
 DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "interlock": "",
             "table_mode": "",
@@ -104,11 +105,15 @@ DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "i
             "pe_scale": 0.847, "kappa": 1.0, "f_acc": 0.5, "beta": 1.0, "aging_c1": 0.94 ** 5, "aging_ref": 0.86,
             "max_muons": 0, **{k: "" for k in COST_WEIGHTS}, "place_policy": "", "place_stagger_max": 60.0,
             "place_clearance": 3.0, "place_max_trim": 120.0, "place_max_shift": 500.0, "place_remedies": "",
-            "coinc_groups": "", "time_window": "", **{k: "" for k in WINDOW_SECTORS}, **{k: "" for k in SWAP}}
+            "coinc_groups": "", "time_window": "", **{k: "" for k in WINDOW_SECTORS}, **{k: "" for k in SWAP},
+            "below": ""}
 # file names under the endpoint's crv_design data dir: generated lines (v1) or CRV-entry states (design.sample);
 # dev10m/dev60m: device CRY Run 2 + device overburden (design.device_sample, float64), 10M / 60M CRY events
 SAMPLES = {"run2_ce_proxy_v1": "run2_ce_proxy_v1.npz", "run2_ce_entry_v1": "run2_ce_entry_v1.npz",
            "run2_ce_entry_dev10m_v1": "run2_ce_entry_dev10m_v1.npz", "run2_ce_entry_dev60m_v1": "run2_ce_entry_dev60m_v1.npz"}
+# the material between the MSC plane and the bars (FomConfig.below, mode range): param below names the geometry, a GDML
+# file under the endpoint's crv_design data dir (UVA route only); empty = straight lines below the plane
+BELOW_GDML = {"run2_v10": "geometry/mu2e_run2_v10.gdml"}
 # sha256 of each sample file, for the mounted (EAF) route, which has no endpoint shell to fingerprint it at submit:
 # the job checks its file against this pin (the Slurm route pins the fingerprint it takes at submit instead)
 SAMPLE_SHA256 = {"run2_ce_proxy_v1": "d89093f32a1b0b9104d8d5c2c6718f975bf90f97fb1be65761e5d74b1cd10868",
@@ -141,7 +146,7 @@ BODY = ('MU=@sample_path@\n'
         + " " + " ".join(f"--{k.replace('_', '-')} @p_{k}@" for k in PLACE + ("coinc_groups", "time_window"))
         + " --windows " + " ".join(f"{k}=@p_{k}@" for k in WINDOW_SECTORS)
         + " --swap " + " ".join(f"{k}=@p_{k}@" for k in SWAP)
-        + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}"'
+        + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}" --below-gdml "${BELOW_GDML:-}"'
         + ' > "$M2FS_OUT/point.txt" 2>&1 || { tail -20 "$M2FS_OUT/point.txt"; exit 6; }\n'
         'tail -c 400 "$M2FS_OUT/point.txt"\n')
 
@@ -515,6 +520,9 @@ def mounted_resources(params, resources_cls):
     """The mounted-route (EAF) request, which the UVA delegate never asks for (it sizes its own). The native table
     sets are endpoint-resident on UVA only, so the mounted body runs the scaled stock tables and refuses table_mode
     native here (and with it the triangles, which need it)."""
+    if params.get("below"):
+        raise ValueError("crv_design: below (the material below the MSC plane) runs on the UVA route only; its GDML "
+                         "is endpoint-resident there")
     if params.get("table_mode") == "native" or (params.get("swap_modules") and params.get("rep_table_set")):
         raise ValueError("crv_design: table_mode native (and with it profile triangle) runs on the UVA route only; "
                          "its counter tables are not on FNAL storage")

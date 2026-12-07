@@ -158,8 +158,9 @@ def schema(task: str, names) -> dict[str, Parameter]:
                 specs[key] = number(0, 1 if key == "cross_talk" else None, optional=True, role="calibration",
                                     unit="V" if key in ("min_voltage", "wf_noise") else "1")
     elif task == "crv_design":
-        from crvfastsim.design.kit_task import (ABSORBER_MATERIALS, COINC_GROUPS, NATIVE_SETS, PLACE_POLICIES,
-                                                    PROFILES, SAMPLES, TABLE_MODES, TIME_WINDOWS, WINDOW_SECTORS)
+        from crvfastsim.design.kit_task import (ABSORBER_MATERIALS, BELOW_GDML, COINC_GROUPS, NATIVE_SETS,
+                                                    PLACE_POLICIES, PROFILES, SAMPLES, TABLE_MODES, TIME_WINDOWS,
+                                                    WINDOW_SECTORS)
 
         def knob(kind, lo, hi, unit):   # empty = the stock value of each sector
             return Parameter(kind, unit, "physics_design", lo, hi, allow_empty=True)
@@ -200,6 +201,9 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  "time_window": Parameter("string", role="scenario", choices=TIME_WINDOWS, allow_empty=True),
                  **{k: Parameter("number", "ns", "scenario", 0, 1000, exclusive_minimum=True, allow_empty=True)
                     for k in WINDOW_SECTORS},
+                 # the material between the MSC plane and the bars (empty = none, straight lines; a name = its
+                 # endpoint-resident GDML, kit_task.BELOW_GDML; UVA route only)
+                 "below": Parameter("string", role="fidelity", choices=tuple(BELOW_GDML), allow_empty=True),
                  # module swap (crvfastsim.design.swap; empty swap_modules = none): modules, how many, replacement
                  "swap_modules": Parameter("string", role="physics_design", allow_empty=True),
                  "n_swap": knob("integer", 1, 200, "count"), "rep_n_layers": knob("integer", 1, 16, "count"),
