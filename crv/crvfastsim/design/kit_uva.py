@@ -65,6 +65,8 @@ def validate(params: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(f"crv_design: time_window must be one of {kit_task.TIME_WINDOWS} or empty")
     if not p["time_window"] and any(p[k] != "" for k in kit_task.WINDOW_SECTORS):
         raise ValueError(f"crv_design: {tuple(kit_task.WINDOW_SECTORS)} need a time_window")
+    if p["below"] not in ("",) + tuple(kit_task.BELOW_GDML):
+        raise ValueError(f"crv_design: below must be one of {sorted(kit_task.BELOW_GDML)} or empty")
     kit_task.check_swap(p)
     kit_task.remedy_words(p["place_remedies"])
     if p["place_remedies"] and not p["place_policy"]:
@@ -108,6 +110,10 @@ class CrvDesignJob:
             return ""
         return f"{self.data.rstrip('/')}/tables/{kit_task.native_set(p)}"
 
+    def below_path(self, p):
+        """The point's endpoint-resident GDML of the material below the MSC plane ("" when below is empty)."""
+        return f"{self.data.rstrip('/')}/{kit_task.BELOW_GDML[p['below']]}" if p.get("below") else ""
+
     def inputs(self, p):
         """The pinned endpoint-resident input set (the muon sample, then the native tables in kit_task.TABLES
         order): fingerprinted on the endpoint now."""
@@ -121,6 +127,11 @@ class CrvDesignJob:
             for t in kit_task.TABLES:
                 tf = parse_fingerprint(self.ep._sh(fingerprint_command(f"{nat}/{t}"), timeout=600))
                 files.append({"src": f"{rel}/{t}", "dest": f"{rel}/{t}", **tf, "argv": []})
+        bg = self.below_path(p)
+        if bg:
+            gf = parse_fingerprint(self.ep._sh(fingerprint_command(bg), timeout=600))
+            rel = kit_task.BELOW_GDML[p["below"]]
+            files.append({"src": rel, "dest": rel, **gf, "argv": []})
         return {"source": {"host": getattr(self.ep, "host", ""), "root": self.data}, "files": files,
                 "policy": "endpoint-resident; sha256 pinned at submit and checked by the job"}
 
@@ -146,13 +157,17 @@ class CrvDesignJob:
                 'echo "host $(hostname) job ${SLURM_JOB_ID:-none} cpus ${SLURM_CPUS_PER_TASK:-?} out $M2FS_OUT"\n')
         # module swaps: the stock scores (swap.nominal), shared by every job of the kit's work dir (the parent of the
         # job dir), so only the first job of a configuration computes them
-        nc = bool(p.get("swap_modules"))
+        # the below-plane world path (FomConfig.below) is design-independent: cached in the same directory
+        bg = self.below_path(p)
+        nc = bool(p.get("swap_modules")) or bool(bg)
         if nc:
             head += ('NC="$(dirname "$(readlink -f "${M2FS_JOB_DIR:-$(dirname "$M2FS_OUT")}")")/crv_nominal_cache"; '
                      'mkdir -p "$NC" || exit 3\n')
         rt_t = (f'T() {{ apptainer exec --cleanenv --env "{env},CRVFS_LOOKUP_DIR=$L'
-                + (',CRVFS_NOMINAL_CACHE=$NC' if nc else '') + '" -B "$L" -B "$M2FS_OUT" '
+                + (',CRVFS_NOMINAL_CACHE=$NC' if nc else '') + (',CRVFS_BELOW_CACHE=$NC' if bg else '')
+                + '" -B "$L" -B "$M2FS_OUT" '
                 '-B "$CODE" -B "$MUD"' + (' -B "$NAT"' if nat else '') + (' -B "$NC"' if nc else '')
+                + (' -B "$(dirname "$BELOW_GDML")"' if bg else '')
                 + ' --pwd "$CODE" @sif@ "$@"; }')
         check = ""
         if nat:
@@ -162,6 +177,12 @@ class CrvDesignJob:
                 f'echo "{h}  $NAT/{t}" | sha256sum -c - > /dev/null || '
                 f'{{ echo "native table {t} does not match its pin"; exit 3; }}\n'
                 for t, h in zip(kit_task.TABLES, shas))
+        if bg:
+            gsha = ([f["sha256"] for f in manifest["inputs"]["files"]
+                     if f["src"] == kit_task.BELOW_GDML[p["below"]]][0] if manifest else "0" * 64)
+            check += (f"BELOW_GDML={shlex.quote(bg)}\n"
+                      f'echo "{gsha}  $BELOW_GDML" | sha256sum -c - > /dev/null || '
+                      '{ echo "below GDML does not match its pin"; exit 3; }\n')
         body = head + check + K._TABLES.replace("@runtime_t@", rt_t).replace("@tables@", " ".join(kit_task.TABLES)) \
             + kit_task.BODY
         subs = {"sif": shlex.quote(manifest["image"]["path"] if manifest else self.kit.sif),

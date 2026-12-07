@@ -336,3 +336,28 @@ def test_swap_submit(tmp_path):
     assert rec["resources"]["mem_gb"] == KT.RESOURCES_TRIANGLE["mem_gb"]
     with pytest.raises(ValueError):
         KT.mounted_resources(SWAP_TRI, kitmod.Resources)
+
+
+def test_below_param(tmp_path):
+    """below names the endpoint-resident GDML of the material below the MSC plane: pinned, bound, cached with the
+    nominal scores, passed as --below-gdml; empty leaves the body without it; the mounted route refuses it."""
+    assert KU.validate({**SWAP})["below"] == ""
+    with pytest.raises(ValueError):
+        KU.validate({**SWAP, "below": "run1"})
+    site, ep, kit = make(tmp_path)
+    kit.submit("b1", {**SWAP, "below": "run2_v10"}, [], [])
+    body = site.body
+    assert subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True).returncode == 0
+    assert "BELOW_GDML=/path/to/slurm/crv_design_data/geometry/mu2e_run2_v10.gdml" in body
+    assert '$BELOW_GDML" | sha256sum -c -' in body and "CRVFS_BELOW_CACHE=$NC" in body
+    assert '-B "$(dirname "$BELOW_GDML")"' in body and '--below-gdml "${BELOW_GDML:-}"' in body
+    rec = json.loads((kit.out_root.parent / "crv_design" / "b1.json").read_text())
+    assert [f["src"] for f in rec["manifest"]["inputs"]["files"]][-1] == KT.BELOW_GDML["run2_v10"]
+    site, ep, kit = make(tmp_path / "d")
+    kit.submit("b2", {**P, "below": "run2_v10"}, [], [])          # a design point: the world cache needs NC too
+    assert "CRVFS_BELOW_CACHE=$NC" in site.body and "crv_nominal_cache" in site.body
+    site, ep, kit = make(tmp_path / "n")
+    kit.submit("b3", SWAP, [], [])
+    assert "BELOW_GDML=" not in site.body and "CRVFS_BELOW_CACHE" not in site.body
+    with pytest.raises(ValueError):
+        KT.mounted_resources({**SWAP, "below": "run2_v10"}, dict)
