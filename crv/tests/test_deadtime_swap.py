@@ -79,8 +79,8 @@ def _respond(counters, rep, mixed, dtype):
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_fewer_layers_searched_alone_and_on_slots(counters, dtype):
     """Three thicker layers in the stock module: the alone search (own sector type, 3 layers) fires on the column
-    through the swapped module and the stock column; the slots search keeps only swapped-module clusters; either
-    unites both."""
+    through the swapped module and the stock column; "slots" alone searches the whole design on the parent's slots;
+    under "either" the slots search keeps only swapped-module clusters, so the stock column is found once."""
     rep = S.Replacement(n_layers=3)
     out = {}
     for mixed in ("alone", "slots", "either"):
@@ -88,8 +88,8 @@ def test_fewer_layers_searched_alone_and_on_slots(counters, dtype):
         assert len(searches) == (2 if mixed == "either" else 1)
     a, s, e = out["alone"], out["slots"], out["either"]
     assert a["ev"].tolist() == [0, 1] and a["stype"].tolist() == [1000, 3] and a["nlayers"].tolist() == [3, 4]
-    assert set(s["ev"].tolist()) <= {0} and set(s["stype"].tolist()) <= {3}
-    assert sorted(e["ev"].tolist()) == sorted(a["ev"].tolist() + s["ev"].tolist())
+    assert 1 in s["ev"].tolist() and set(s["stype"].tolist()) == {3} and set(s["nlayers"].tolist()) <= {3, 4}
+    assert e["ev"].tolist().count(1) == 1 and set(e["ev"].tolist()) == {0, 1} and 1000 in e["stype"].tolist()
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
