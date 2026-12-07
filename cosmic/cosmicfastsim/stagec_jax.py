@@ -36,6 +36,7 @@ The forced scheme (W2) is not on the device: cosmicfastsim.weights.run_muon has 
 dtype of the lanes' positions (`initial`: the device float, hepsimkernels.precision). Units: MeV, mm, ns, T.
 """
 import copy
+import time
 from typing import NamedTuple
 
 import numpy as np
@@ -571,8 +572,22 @@ def transport(stepper, lanes, key, chunk=16, max_chunks=100000):
                          fates={FATES[i]: int((fin["fate"] == i).sum()) for i in range(len(FATES))})
 
 
+def _resized(stepper, slots):
+    """The stepper with buckets of `slots` lanes (shares its tables; its own compiled chunks)."""
+    cache = stepper.__dict__.setdefault("_resized", {})
+    if slots == stepper.s.slots:
+        return stepper
+    if slots not in cache:
+        new = copy.copy(stepper)
+        new.s = stepper.s._replace(slots=slots)
+        new.__dict__.pop("_chunks", None)
+        new.__dict__.pop("_resized", None)
+        cache[slots] = new
+    return cache[slots]
+
+
 def transport_stream(stepper, x, p3, t, charge, key_init, key, weight=None, lanes=1024, chunk=16, max_chunks=10**7,
-                     shrink=None, progress=None):
+                     shrink=None, progress=None, max_chunk=256, min_lanes=1):
     """Step the N muons x [N, 3], p3 [N, 3], t [N], charge [N] (weight [N] or None) through `lanes` device lanes:
     after every chunk each lane whose muon has finished takes the next muon of the queue, so the lanes stay busy
     while the longest muons run. Returns what transport returns, with the final state indexed by muon and the
@@ -586,7 +601,10 @@ def transport_stream(stepper, x, p3, t, charge, key_init, key, weight=None, lane
     shrink (an int >= 2, or None: off): once the queue is empty, every chunk costs the full lane count however few
     muons are still live, and the longest muons run for hundreds of steps. With shrink, whenever the live muons fit
     in 1/shrink of the lanes they are gathered into that many lanes (one compile per lane shape), so the drain costs
-    in proportion to the muons left. It changes the random draws after the first shrink, not their distribution.
+    in proportion to the muons left. The bucket size `slots` shrinks by the same factor (its cost per step does not
+    depend on the lanes), and the chunk grows by it (up to max_chunk steps), so the few muons that run to
+    max_steps do not pay the per-chunk overhead thousands of times. Lanes never shrink below min_lanes. It changes
+    the random draws after the first shrink, not their distribution.
     progress: print a status line every `progress` chunks."""
     s = stepper.s
     x, p3, t, charge = (np.asarray(a) for a in (x, p3, t, charge))
@@ -602,7 +620,9 @@ def transport_stream(stepper, x, p3, t, charge, key_init, key, weight=None, lane
         ln = initial(k, x[sel], p3[sel], t[sel], charge[sel], None if weight is None else weight[sel], s=s, dtype=dt)
         return ln._replace(mu=jnp.asarray(sel, jnp.int32))
 
-    run = stepper.chunk(chunk)
+    steps = chunk
+    run = stepper.chunk(steps)
+    t_start = time.perf_counter()
     held = np.arange(nl)                         # muon in each lane; -1: none
     st = fresh(key_init, held)
     nxt, refills, lane_steps, shapes = nl, 0, 0, [nl]
@@ -611,11 +631,14 @@ def transport_stream(stepper, x, p3, t, charge, key_init, key, weight=None, lane
     for c in range(max_chunks):
         buf = empty_emission(s.buffer, st.x.dtype)
         st, buf = run(jax.random.fold_in(key, c), st, buf)
-        lane_steps += chunk * len(held)
+        lane_steps += steps * len(held)
         if int(buf.lost):
             raise RuntimeError(f"emission buffer overflow: {int(buf.lost)} rows lost (buffer {s.buffer})")
         parts.append(_host(buf, stepper.phys.regions))
         done = (np.asarray(st.fate) != LIVE) & (held >= 0)
+        if progress and (c + 1) % progress == 0:
+            print(f"chunk {c + 1} ({time.perf_counter() - t_start:.0f} s): queued {n - nxt}, live "
+                  f"{int((held >= 0).sum()) - int(done.sum())} in {len(held)} lanes x {steps} steps", flush=True)
         if not done.any():
             continue
         host = {f: np.asarray(getattr(st, f)) for f in Lanes._fields}
@@ -639,7 +662,7 @@ def transport_stream(stepper, x, p3, t, charge, key_init, key, weight=None, lane
             break
         live = held >= 0
         size = len(held)
-        while shrink and nxt >= n and size // shrink >= max(int(live.sum()), 1):
+        while shrink and nxt >= n and size // shrink >= max(int(live.sum()), min_lanes, 1):
             size //= shrink
         if size < len(held):                     # live lanes first, finished ones (frozen) as padding
             keep = np.r_[np.flatnonzero(live), np.flatnonzero(~live)][:size]
@@ -647,8 +670,8 @@ def transport_stream(stepper, x, p3, t, charge, key_init, key, weight=None, lane
             st = Lanes(*[a[j] for a in st])
             held = held[keep]
             shapes.append(size)
-        if progress and (c + 1) % progress == 0:
-            print(f"chunk {c + 1}: queued {n - nxt}, live {int((held >= 0).sum())} in {len(held)} lanes", flush=True)
+            steps = min(chunk * (nl // size), max(max_chunk, chunk))
+            run = _resized(stepper, max(1, s.slots * size // nl)).chunk(steps)
     else:
         raise RuntimeError(f"{int((held >= 0).sum())} muons still live after {max_chunks} chunks")
     em = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}

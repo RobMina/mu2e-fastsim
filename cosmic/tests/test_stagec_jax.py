@@ -167,6 +167,7 @@ def test_stream_refills_straight_lines_in_vacuum():
     assert ib["occupancy"] > occ_all
     fc, ec, ic = run_device(None, s, np.zeros((n, 3)), p3, q, chunk=8, lanes=8, st=st, shrink=2)
     assert ic["lane_shapes"][0] == 8 and len(ic["lane_shapes"]) > 1 and ec["ke"].size == 0
+    assert set(st._resized) <= {1, 2, 4} and all(r.s.slots < s.slots for r in st._resized.values())
     np.testing.assert_array_equal(fc["mu"], np.arange(n))
     np.testing.assert_array_equal(fc["steps"], fa["steps"])
     for k in ("x", "u", "t", "path", "tkin"):
