@@ -305,6 +305,37 @@ def test_line_slope_test_unit():
                                              np.r_[lo, lo], np.r_[hi, hi], 2), [True, False])
 
 
+@pytest.mark.parametrize("design", [M.Design(), M.Design(layer_shifts=(0.0, 25.68, 12.84, 38.52)),
+                                    M.Design(tilt_deg=20.0)])
+def test_finder_half_extents_are_the_counter_width_and_thickness(counters, design):
+    """veto.finder_half_extents: in every sector (counters along x, y or z; tilted or not) a rectangular counter's box
+    along the finder's x is its half width and along y its half thickness, never its half length (dg.halflen is local
+    thickness, width, length; the finder axes are Mu2e vectors)."""
+    dg = M.build(design, counters)
+    bars = np.arange(dg.nbars)
+    hx, hy = V.finder_half_extents(dg, bars)
+    np.testing.assert_allclose(hx, dg.halflen[:, 1], rtol=0, atol=1e-9)
+    np.testing.assert_allclose(hy, dg.halflen[:, 0], rtol=0, atol=1e-9)
+    assert np.all(hx < dg.halflen[:, 2])
+    assert len(np.unique(dg.sector)) == len(dg.sector_names)    # every sector of the test geometry is covered
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_line_slope_test_cuts_slopes_outside_the_window(counters, dtype):
+    """The line test is a slope cut: with a window far from the muons' slopes it rejects most muons the k-of-N rule
+    keeps (a counter box a half length wide in x would let such slopes through), and every muon it keeps is also kept
+    with the window wide open."""
+    mu, ctx = _muons(3000, seed=37), _ctx(counters)
+    far, wide = "slope:A=50:51,B=50:51", "slope:A=-100000:100000,B=-100000:100000"
+    cfg = F.FomConfig(finder_arms=(f"line+{far}", f"line+{wide}", "off"), keep_p_miss=True)
+    q = F.evaluate(M.Design(), mu, ctx, cfg, dtype=dtype)["p_miss"]
+    kept = np.isfinite(q["design"]) & (q["design|off"] < 0.5)
+    assert kept.sum() > 50
+    lost = q[f"design|line+{far}"][kept] - q["design|off"][kept]
+    assert np.mean(lost > 0.5) > 0.5
+    assert np.all(q[f"design|line+{far}"][kept] >= q[f"design|line+{wide}"][kept] - 1e-6)
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_line_slope_test_passes_every_straight_muon(counters, dtype):
     """With windows wide open the line test never rejects a muon (its hit counters are the ones it crosses, on any

@@ -471,11 +471,15 @@ LINE_TOL_MM = 1e-6                 # _line_ok: rounding allowance on the counter
 
 def finder_half_extents(dg, bars):
     """Half extents (hx, hy) [m] of designed bars along the finder's x (width) and y (thickness) axes: the bar box's
-    half lengths projected on each axis (exact for untilted rectangular counters; the bounding box otherwise)."""
+    half lengths, which are local (thickness, width, length) along the sector's rows of dg.axes, projected on each
+    axis (sum_j h_j |A_j . a|): the half width and half thickness for rectangular counters, tilted or not (the finder
+    axes are the tilted width and thickness axes); the bounding box's extent for prisms."""
     bars = np.asarray(bars, np.int64)
     ax, ay = finder_axes(dg, bars)
     h = np.abs(np.asarray(dg.halflen, np.float64)[bars])
-    return np.einsum("mi,mi->m", h, np.abs(ax)), np.einsum("mi,mi->m", h, np.abs(ay))
+    A = np.asarray(dg.axes, np.float64)[dg.sector[bars]]     # [m, 3 local rows, 3 Mu2e]
+    return (np.einsum("mj,mj->m", h, np.abs(np.einsum("mji,mi->mj", A, ax))),
+            np.einsum("mj,mj->m", h, np.abs(np.einsum("mji,mi->mj", A, ay))))
 
 
 def _line_ok(gid, x, y, hx, hy, lo, hi, ng):
