@@ -158,28 +158,54 @@ class Search:
     keep: object = None
 
 
-def swap_searches(sw, ctx, counters, base, mixed="either"):
+def swap_searches(sw, ctx, counters, base, mixed="either", notes=None):
     """The coincidence searches of a module swap (module docstring). ctx: swap.context(ctx, sw); base: the stock
     groups (fom.sector_type_groups); mixed: "alone", "slots" or "either" (swap.MIXED). The slots search keeps only
-    clusters with a hit in a slot-mapped module: the others repeat the alone search."""
+    clusters with a hit in a slot-mapped module (the others repeat the alone search).
+
+    The stock finder (reco.coinc, as Offline's) combines at most N_LAYERS = 4 layers, so a module with more layers
+    cannot be searched alone. Under "either" its alone search is dropped when the slots search contains it: any k of
+    its N layers cover at least ceil(k N0 / N) of the parent's N0 slots, so with ceil(k N0 / N) >= the parent's k
+    every alone coincidence is a slots coincidence (split layers: k >= 5 of 8 covers 3 of 4). Otherwise, and under
+    "alone", it is refused. notes: a dict that receives {module: why its alone search was dropped}."""
     from ..design import swap as S
     if mixed not in S.MIXED:
         raise ValueError(f"mixed must be one of {S.MIXED}")
+    names = list(sw.dg.sector_names)
     parent = {n: p["parent"] for n, p in sw.pseudo.items()}
     _, thr, k = S.rules(sw, ctx)
     joined = {n for n, _ in S.groups(sw, base)}
-    types = {n: 1000 + i for i, n in enumerate(n for n in sw.pseudo if n not in joined)}
-    alone = Search(sector_geom(sw.dg, counters, parent, types), finder_cuts(sw.dg, ctx.cuts, k, thr), sw.dg)
+    lone = [n for n in sw.pseudo if n not in joined]
+    types = {n: 1000 + i for i, n in enumerate(lone)}
+    wide = [n for n in lone if int(sw.dg.n_layers[names.index(n)]) > C.N_LAYERS]
+    if wide and mixed == "alone":
+        raise ValueError(f"{wide}: more than {C.N_LAYERS} layers, which the stock finder cannot search alone")
     sv = S.slot_view(sw, base) if mixed != "alone" else None
+    drop = set()
+    if wide and mixed == "either":
+        for n in wide:
+            i, pi = names.index(n), names.index(parent[n])
+            n_l, n0 = int(sw.dg.n_layers[i]), int(sw.dg.n_layers[pi])
+            if sv is None or i not in sv[2] or -(-int(k[i]) * n0 // n_l) < int(k[pi]):
+                raise ValueError(f"{n}: {n_l} layers, k {int(k[i])}: its alone search (more than {C.N_LAYERS} "
+                                 f"layers) is not contained in the slots search (parent k {int(k[pi])} of {n0})")
+            drop.add(n)
+            if notes is not None:
+                notes[n] = (f"alone search dropped: {int(k[i])} of {n_l} layers cover at least "
+                            f"{-(-int(k[i]) * n0 // n_l)} of {n0} slots >= the parent's k {int(k[pi])}")
+    cuts = finder_cuts(sw.dg, ctx.cuts, k, thr)
+    alone = Search(sector_geom(sw.dg, counters, parent, types), {n: c for n, c in cuts.items() if n not in drop},
+                   sw.dg)
     if sv is None:
         return [alone]
     dg2, _, todo = sv
     k2 = k.copy()
     for si, pi in todo.items():          # the parent's k on its layer slots, as swap.score
         k2[si] = k[pi]
+    only_slots = mixed == "slots" or (drop and set(lone) == drop)
     slots = Search(sector_geom(dg2, counters, parent), finder_cuts(dg2, ctx.cuts, k2, thr), dg2,
-                   np.isin(sw.dg.sector, list(todo)))
-    return [slots] if mixed == "slots" else [alone, slots]
+                   None if only_slots else np.isin(sw.dg.sector, list(todo)))
+    return [slots] if only_slots else [alone, slots]
 
 
 def swap_volume_inside(sw, dg0, n_per_bar=256, seed=0):
