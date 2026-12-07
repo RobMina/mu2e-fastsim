@@ -65,6 +65,8 @@ class FomConfig:
     prism_finder_positions: str = "weighted"   # triangular prisms: the finder's layer position (veto.finder_factor)
     time_window: object = None   # veto.TimeWindowConfig: the finder's coincidence time window (veto.p_miss timing);
                                  # None = no time window (the k-of-N, threshold and finder cuts only)
+    slope_windows: tuple = ()   # (stock sector, min_slope, max_slope): the finder's slope window of that sector and
+                                # its placed fillers replaced (finder_config); () = Offline's stock windows
     placement: object = None   # placement.PlacementConfig: lay the design out (layout.py) and place it in the
                                # detector envelope (placement.py), scoring every placed variant; None = module.build
                                # on the stock sector positions, no envelope
@@ -166,12 +168,20 @@ def _stock_required(cuts):
     return {n: int(c.coincidence_layers) for n, c in cuts.items()}
 
 
-def finder_config(dg, cuts, bars, prism_positions="weighted"):
-    """veto.p_miss `finder` argument: the sector cuts' slope window, slope difference and minimum cluster PE."""
+def finder_config(dg, cuts, bars, prism_positions="weighted", slope_windows=(), parent=None):
+    """veto.p_miss `finder` argument: the sector cuts' slope window, slope difference and minimum cluster PE.
+    slope_windows: (stock sector, min, max) replacing the slope window of that sector and of every sector whose
+    parent (placed fillers; parent: {sector: stock sector}, None = every sector its own) it is."""
     names = dg.sector_names
-    return dict(dg=dg, bar=bars, prism_positions=prism_positions,
-                min_slope=np.array([cuts[n].min_slope for n in names], float),
-                max_slope=np.array([cuts[n].max_slope for n in names], float),
+    lo = np.array([cuts[n].min_slope for n in names], float)
+    hi = np.array([cuts[n].max_slope for n in names], float)
+    par = [n if parent is None else parent.get(n, n) for n in names]
+    for sec, a, b in slope_windows:
+        hit = [i for i, p in enumerate(par) if p == sec]
+        if not hit:
+            raise ValueError(f"finder_config: slope window for {sec!r}, which the layout does not have")
+        lo[hit], hi[hit] = a, b
+    return dict(dg=dg, bar=bars, prism_positions=prism_positions, min_slope=lo, max_slope=hi,
                 max_slope_diff=np.array([cuts[n].max_slope_diff for n in names], float),
                 min_pe=np.array([cuts[n].min_cluster_pes for n in names], float))
 
@@ -293,7 +303,27 @@ def evaluate(design, muons, ctx=None, cfg=FomConfig(), calibration=None, dtype=n
     yields = {n: s.yield_per_mev for n, s in ctx.sectors.items()}
     dg = M.build(design, ctx.counters, yields)
     dg0 = nominal or M.build(M.Design(), ctx.counters, yields)
-    return _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0)
+    r = _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0)
+    if design.layer_offset is not None:        # on the stock positions: no re-tiling
+        from . import gaps as GP
+        ref = dg0 if GP.reference(design) == M.Design() else M.build(GP.reference(design), ctx.counters, yields)
+        r["gap_census"] = gap_census(design, dg, ref, ctx.counters, [])
+    return r
+
+
+def gap_census(design, dg, ref, counters, plans, notch=None):
+    """gaps.compare of a layer-offset design against its reference (the same design at the stock offset), with the
+    offset, the counters the re-tiling added and its clips (layout.offset_plan of each chain), and the shielding
+    cut back for it (placement offset_ends notch: {piece: mm})."""
+    from . import gaps as GP
+    from . import layout as L
+    c0 = GP.stock_config(counters)
+    r = GP.compare(dg, ref, c0)
+    notch = dict(notch or {})
+    return dict(r, layer_offset_mm=float(L.layer_offset(c0, design)),
+                extension_counters=int(sum(p["extra_counters"] for p in plans)), offset_retile=plans,
+                clip_max_mm=float(max([p.get("clip_mm", 0.0) for p in plans] + [0.0])),
+                notch_max_mm=float(max(list(notch.values()) + [0.0])), notch=notch)
 
 
 def _check_optics(design, cfg):
@@ -365,9 +395,29 @@ def evaluate_placed(design, muons, ctx=None, cfg=FomConfig(), calibration=None, 
              deadtime_shield_uncalibrated=v.shield_modified, **{k: scores[id(v)][k] for k in keys if id(v) in scores})
         for v in variants]
     best["placement_wall_s"] = t_place
+    if design.layer_offset is not None:
+        best["gap_census"] = _placed_census(design, best_v, dg0, ctx, cfg)
     best["counters_text"] = best_v.text
     best["wall_s"] = time.perf_counter() - t0
     return best
+
+
+def _placed_census(design, v, dg0, ctx, cfg):
+    """gap_census of a placed variant against its reference: the stock layout when only the offset differs from the
+    nominal design, else the same design at the stock offset placed with the same configuration."""
+    from . import gaps as GP
+    from . import layout as L
+    from . import placement as P
+    dg = L.build(design, v.text, None, v.layout)
+    ref_design = GP.reference(design)
+    if ref_design == M.Design():
+        ref = dg0
+    else:
+        rv = P.place(ref_design, ctx.counters, dataclasses.replace(cfg.placement, remedies=()))
+        rv = next((x for x in rv if x.feasible), rv[0])
+        ref = L.build(ref_design, rv.text, None, rv.layout)
+    plans = L.offset_plan(GP.stock_config(ctx.counters), design, v.layout)
+    return gap_census(design, dg, ref, ctx.counters, plans, v.offset_ends.get("notch"))
 
 
 def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None, parent=None):
@@ -393,8 +443,8 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     k = np.array([V.required_layers(int(dg.n_layers[s]), req[nm], design.coincidence_layers, design.spare_layers)
                   for s, nm in enumerate(names)])
     pm, (gt, gs, pc) = V.p_miss(n, idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
-                                finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions)
-                                if cfg.finder_cuts else None,
+                                finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows,
+                                              parent) if cfg.finder_cuts else None,
                                 V.group_index(names, groups),
                                 None if tw is None else timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, groups, tw,
                                                                          cfg.prism_finder_positions))
