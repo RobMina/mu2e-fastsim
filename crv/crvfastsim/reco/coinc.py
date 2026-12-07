@@ -323,6 +323,48 @@ def _combos(by_layer, n, T, max_dt, chunk):
                 yield np.stack([q[i] for q, i in zip(b, idx)], -1)
 
 
+def _passing(by_layer, n, X, Y, T, c, chunk):
+    """[m, n] hit-index combinations (one hit per layer, n distinct layers in layer order) that pass the stock
+    checks: time span <= max_dt, each consecutive slope within [min_slope, max_slope], every slope pair within
+    max_slope_diff. Built one layer at a time, dropping a partial combination as soon as it fails: every check on a
+    prefix is a check on the full combination, so the passing set is the full enumeration's (same arithmetic, same
+    NaN handling), at a cost set by the partial combinations that survive and not by the product of the hit counts
+    (k of 8 split layers in a busy module). Joins in blocks of at most `chunk` rows."""
+    for layers in combinations(range(len(by_layer)), n):
+        sets = [np.asarray(by_layer[l], np.int64) for l in layers]
+        if any(len(q) == 0 for q in sets):
+            continue
+        cb = sets[0][:, None]
+        S = np.empty((len(cb), 0))
+        tmin = T[cb[:, 0]]
+        tmax = tmin.copy()
+        for p in range(1, n):
+            nxt = sets[p]
+            step = max(1, chunk // len(nxt))
+            parts = []
+            for a in range(0, len(cb), step):
+                cbb, Sb, tmn, tmx = cb[a:a + step], S[a:a + step], tmin[a:a + step], tmax[a:a + step]
+                r = np.repeat(np.arange(len(cbb)), len(nxt))
+                h = np.tile(nxt, len(cbb))
+                tn = T[h]
+                mn, mx = np.minimum(tmn[r], tn), np.maximum(tmx[r], tn)
+                ok = ~(mx - mn > c.max_dt)
+                prev = cbb[r, -1]
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    sl = (X[h] - X[prev]) / (Y[h] - Y[prev])
+                ok &= ~((sl < c.min_slope) | (sl > c.max_slope))
+                for q in range(Sb.shape[1]):
+                    ok &= ~(np.abs(sl - Sb[r, q]) > c.max_slope_diff)
+                r = r[ok]
+                parts.append((np.concatenate([cbb[r], h[ok][:, None]], 1), np.concatenate([Sb[r], sl[ok][:, None]], 1),
+                              mn[ok], mx[ok]))
+            cb, S, tmin, tmax = (np.concatenate([q[i] for q in parts]) for i in range(4))
+            if not len(cb):
+                break
+        for a in range(0, len(cb), chunk):
+            yield cb[a:a + chunk]
+
+
 def _check_coincidence_vec(cluster, cfg, chunk=2_000_000):
     """_check_coincidence with numpy broadcasting over the layer combinations (uniform cuts in the cluster only)."""
     c = cluster[0]["cuts"]
@@ -334,17 +376,8 @@ def _check_coincidence_vec(cluster, cfg, chunk=2_000_000):
     by_layer = [[i for i, h in enumerate(cluster) if h["layer"] == l] for l in range(_n_layers(cluster))]
     X = np.array([h["x"] for h in cluster]); Y = np.array([h["y"] for h in cluster]); T = np.array([h["t"] for h in cluster])
     wid = np.full(len(cluster), -np.inf)
-    for cb in _combos(by_layer, n, T, c.max_dt, chunk):
-        x, y, t = X[cb], Y[cb], T[cb]
-        ok = ~(t.max(1) - t.min(1) > c.max_dt)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            sl = (x[:, 1:] - x[:, :-1]) / (y[:, 1:] - y[:, :-1])
-        ok &= ~((sl < c.min_slope) | (sl > c.max_slope)).any(1)
-        for i, j in combinations(range(n - 1), 2):   # stock: (0,1), and (0,2), (1,2) for 4 hits
-            ok &= ~(np.abs(sl[:, i] - sl[:, j]) > c.max_slope_diff)
-        cb, x = cb[ok], x[ok]
-        if not len(cb):
-            continue
+    for cb in _passing(by_layer, n, X, Y, T, c, chunk):
+        x = X[cb]
         o = np.argsort(x, axis=1, kind="stable")
         xs, hs = np.take_along_axis(x, o, 1), np.take_along_axis(cb, o, 1)
         gap = np.diff(xs, axis=1)

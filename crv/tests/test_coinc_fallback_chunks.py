@@ -30,6 +30,27 @@ def test_blocked_fallback_matches_reference(layers, per_layer, t_span):
         assert np.allclose([h["maxd"] for h in got], [h["maxd"] for h in ref])
 
 
+@pytest.mark.parametrize("n_layers,k,per_layer,t_span", [(8, 6, 5, 60.0), (8, 5, 4, 40.0), (5, 3, 8, 200.0)])
+def test_more_layers_match_reference(n_layers, k, per_layer, t_span):
+    """A design sector with more than 4 layers (k of N): the pruned vectorised search gives the per-combination
+    reference (every slope pair checked)."""
+    rng = np.random.default_rng(n_layers * 10 + k)
+    cuts = C.SectorCuts(8, 10, 20, -6, 6, 3, k, 0, 250, 0)
+    cl, i = [], 0
+    for lay in range(n_layers):
+        for _ in range(per_layer):
+            cl.append(dict(idx=i, layer=lay, x=float(rng.normal(0.0, 15.0)), y=10.0 * lay + float(rng.normal(0, 0.5)),
+                           t=float(rng.uniform(0.0, t_span)), cuts=cuts))
+            i += 1
+    cfg = C.FinderConfig()
+    ref = C._check_coincidence([dict(h) for h in cl], cfg)
+    assert ref, "test cluster should have passing combinations"
+    for chunk in (5, 64, 2_000_000):
+        got = C._check_coincidence_vec([dict(h) for h in cl], cfg, chunk=chunk)
+        assert [h["idx"] for h in got] == [h["idx"] for h in ref]
+        assert np.allclose([h["maxd"] for h in got], [h["maxd"] for h in ref])
+
+
 def test_combos_bounded_and_complete():
     rng = np.random.default_rng(5)
     T = rng.uniform(0, 1000, 400)
