@@ -86,15 +86,25 @@ mean(P_miss - P_miss_ref) and its standard error against each reference point (`
 so the paired error is much smaller than the combined error of two separate points (`compare`), which is an upper
 bound. Use it to measure how wide a minimum is: scan a family of designs along one parameter and compare neighbours.
 
-**Finder slope cuts and layer offsets.** The stock finder tests the slopes between the most-lit counters of
-consecutive layers against per-sector windows (T1/T2 [-5, 2], T3 [-4, 3], R1 [-2, 5], L1 [-5, 3], E [0, 3], others
-+-6) and their spread against 3, all tuned with the stock 42 mm offset. Hit counters follow the track to within half a
-counter width, so in the interior a layer shift only changes the quantization of the measured slopes (per layer pair
-whose shifts differ by ds, deviations of ds / 29.325 mm or (ds - w) / 29.325 mm); muons that hit the same counter index
-in every layer (module ends, corners) see the shift in full, and a window edge can cross such a population (T3 at
-14.4 mm for uniform offsets). A pattern gives the pairs different quantization (V at 42 mm: +1.43, 0, -1.43 at the
-extremes, a spread of 2.86 of the allowed 3); quarter-pitch chevrons and zigzags put straight muons outside the
-spread and the windows (the stock test loses ~7e-3 on them where the geometry alone loses ~1e-5).
+**Finder slope cuts and layer offsets.** The stock slope test (`FomConfig.finder_slope_test="stock"`,
+`veto._combination_ok`) follows Offline's `CrvCoincidenceFinder` (filterHits, checkCoincidence, checkCombination).
+It searches each read-out side on its own. Its hits are the crossed counters whose end has at least half the layer's
+expected PE threshold, the layer's most-lit end always counting, at their counter centres: an approximation of
+Offline's per-pulse threshold (about 3.5 PE per SiPM) plus same-or-adjacent-counter sum, fixed per crossing instead
+of Poisson per event. `FomConfig.finder_hit_frac` switches it (default: the time window's
+`TimeWindowConfig.candidate_min_frac`, 0.5, the same candidates the time-window model uses; 0 = every end with light). It tries every combination of one hit in each of k layers, any k of the N
+layers, and passes if the slopes dx/dy between consecutive chosen layers are inside the per-sector window (T1/T2
+[-5, 2], T3 [-4, 3], R1 [-2, 5], L1 [-5, 3], E [0, 3], others +-6) and their spread is at most 3 (if fewer than k
+layers have light, all of them are used). The windows were tuned with the stock 42 mm offset.
+Counter centres quantize the measured slopes: per layer pair whose shifts differ by ds, the deviations are
+ds / 29.325 mm or (ds - w) / 29.325 mm, and a layer pattern gives the pairs different quantization (V at 42 mm:
++1.43, 0, -1.43 at the extremes, a spread of 2.86 of the allowed 3). A muon that crosses one counter per layer has one
+slope per pair, so a window or spread edge can cut it at some offsets. A steep muon crosses two or three counters per
+layer, and the combination search usually finds neighbouring counters whose slopes follow the track.
+Before this search the model tested only the most-lit counter of each layer, dropping only the first or the last
+layer. That missed steep muons that Offline's finder keeps: on the stock Geant4 + Offline cross-check of the layer
+offset scan (uniform 15 mm and a zigzag), it missed 9 events that Offline caught, and the search catches all 9. Offset
+and pattern scans scored with the earlier test (its T3 step at 14.4 mm and its zigzag losses) need rescoring.
 
 **Line slope test** (`FomConfig.finder_slope_test="line"`, kit `--finder-slope-test line`, arm word `line`;
 `veto._line_ok`). The slope cut fixed for designs whose layers do not step uniformly: the hits pass if one straight
@@ -102,7 +112,8 @@ line crosses every hit counter (its centre +- half width along the finder's x, +
 geometry the finder already reads) with a slope inside the sector's window. It replaces the consecutive-slope window
 and the spread test, keeps the per-sector windows, and does not depend on the layer pattern: a straight muon's hit
 counters always admit its own line, so only its slope is tested; hits that no straight line crosses fail (stricter
-than the spread limit of 3, which allows ~44 mm kinks between layers). k-of-N layer dropping is as in the stock test.
+than the spread limit of 3, which allows ~44 mm kinks between layers). It tests the most-lit counter of each layer and
+may drop the first or the last layer for k of N (the stock test searches every combination).
 `stock` (the default) keeps Offline's test. The accidental-coincidence rate of the line test is not in the deadtime
 model. Score offset studies with the line test next to `off` (geometry only) and the stock finder.
 
