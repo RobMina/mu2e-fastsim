@@ -71,6 +71,7 @@ from . import deadtime as DT
 from . import fom as F
 from . import module as M
 from . import optics as O
+from . import below as BL
 from . import veto as V
 
 STACKS = ("uniform", "split")
@@ -524,6 +525,7 @@ class Scored:
     top: np.ndarray
     idx: np.ndarray
     names: list
+    lw: object = None      # live weight per muon (below-plane material replicas: the live share); None = ~stopped
 
 
 def slot_view(sw, base):
@@ -556,26 +558,27 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
     ctx = context(ctx, sw)
     grp = groups(sw, cfg.coincidence_groups)
     o1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_o1)
-    origin, direction = np.asarray(muons["origin"]), np.asarray(muons["direction"])
-    p = np.asarray(muons["p"], np.float64)
-    n = len(p)
-    idx, pos = V.sector_crossings(dg, origin, direction, dtype)
-    stopped = np.zeros(n, bool)
-    if cfg.stack_range:
-        keep, stopped = V.stack_range(dg, origin, direction, p, idx, pos, F.proxy_entry_t(origin, direction))
-        idx, pos = idx[keep], pos[keep]
+    tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
+    idx, pos = BL.crossings(dg, tv, dtype)
+    rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range)   # the stack: rows reached, sub-tracks
+    idx_u = idx[rc.uniq]
+    lines = muons if tv.straight else dict(origin=tv.origin, direction=tv.direction)
+    pe_idx = np.stack([np.arange(len(idx_u)), idx_u[:, 1]], 1)    # light per reached row at its own |p|
     tw = cfg.time_window
     if tw is None:
-        pe = sector_pe(sw, ctx, idx, pos, p, o1, dtype, ref_prism=ref_prism)
+        pe = sector_pe(sw, ctx, pe_idx, rc.pos, rc.p, o1, dtype, ref_prism=ref_prism)[rc.rows]
     else:
-        pe, tm, tv = sector_pe(sw, ctx, idx, pos, p, o1, dtype, times=tw.stat, ref_prism=ref_prism)
+        pe, tm, tvar = sector_pe(sw, ctx, pe_idx, rc.pos, rc.p, o1, dtype, times=tw.stat, ref_prism=ref_prism)
+        pe, tm, tvar = pe[rc.rows], tm[rc.rows], tvar[rc.rows]
+    idx, pos = idx_u[rc.rows], rc.pos[rc.rows]
+    n, trow, stopped = rc.n_rep, rc.rep, rc.stopped
     names = dg.sector_names
     _, thr, k = rules(sw, ctx)
-    pm, _ = V.p_miss(n, idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
+    pm, _ = V.p_miss(n, trow, dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
                      F.finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.rect_finder)
                      if cfg.finder_cuts else None,
                      V.group_index(names, grp),
-                     None if tw is None else F.timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, grp, tw,
+                     None if tw is None else F.timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, grp, tw,
                                                              cfg.prism_finder_positions))
     sv = slot_view(sw, cfg.coincidence_groups) if mixed != "alone" else None
     if sv is not None:
@@ -583,13 +586,19 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
         k2 = k.copy()
         for si, pi in todo.items():          # the sector finder's rule: the parent's k of its layer slots
             k2[si] = k[pi]
-        pm2, _ = V.p_miss(n, idx[:, 0], dg2.sector[idx[:, 1]], dg2.layer[idx[:, 1]], pe, dg2.n_layers, thr, k2,
+        pm2, _ = V.p_miss(n, trow, dg2.sector[idx[:, 1]], dg2.layer[idx[:, 1]], pe, dg2.n_layers, thr, k2,
                           F.finder_config(dg2, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.rect_finder)
                           if cfg.finder_cuts else None,
                           V.group_index(names, grp2),
-                          None if tw is None else F.timing_config(dg2, ctx.cuts, idx, pos, muons, tm, tv, grp2, tw,
+                          None if tw is None else F.timing_config(dg2, ctx.cuts, idx, pos, lines, tm, tvar, grp2, tw,
                                                                   cfg.prism_finder_positions))
         pm = pm2 if mixed == "slots" else np.minimum(pm, pm2)
+    lw = None
+    if not rc.identity:                       # sub-tracks -> muons: P_miss over the live ones, live weight
+        pm, lw = BL.per_muon(rc, pm)
+        stopped = lw < 0.5
+        idx = np.stack([rc.rep_muon[trow], idx[:, 1]], 1) if len(idx) else idx
+        n = rc.n
     top = np.full(n, -1)
     if len(idx):
         cy = dg.center[idx[:, 1], 1]
@@ -597,7 +606,7 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
         last = np.r_[idx[order[1:], 0] != idx[order[:-1], 0], True]
         top[idx[order[last], 0]] = dg.sector[idx[order[last], 1]]
     tn = np.array(list(names) + [""], dtype=object)[np.where(top >= 0, top, len(names))]
-    return Scored(pm, stopped, tn, idx, list(names))
+    return Scored(pm, stopped, tn, idx, list(names), lw)
 
 
 @dataclass
@@ -622,6 +631,15 @@ def nominal_key(muons, ctx, cfg, dtype):
         a = np.ascontiguousarray(muons[k])
         h.update(f"{k}{a.dtype}{a.shape}".encode())
         h.update(a.tobytes())
+    rp = muons.get("below")
+    if rp is not None:                        # below-plane replicas (FomConfig.below): their segments
+        for k in ("aff", "seg_rep", "start", "direction", "length", "p", "offset"):
+            h.update(np.ascontiguousarray(getattr(rp, k)).tobytes())
+    wp = muons.get("world")
+    if wp is not None:                        # below-plane material on the straight lines (FomConfig.below "range")
+        h.update(repr(wp.mats).encode())
+        for k in ("muon", "t", "L", "mat"):
+            h.update(np.ascontiguousarray(getattr(wp, k)).tobytes())
     h.update(repr((np.dtype(dtype).name, ctx.counters, sorted(ctx.sectors.items()), sorted(ctx.cuts.items()),
                    cfg)).encode())
     d = ctx.lookup_dir or lookup.lookup_dir()
@@ -633,7 +651,7 @@ def nominal_key(muons, ctx, cfg, dtype):
         elif ctx.tables.get(t) is not None:       # a table given in memory (tests)
             h.update(pickle.dumps(ctx.tables[t]))
     here = os.path.dirname(os.path.abspath(__file__))
-    for m in ("swap.py", "fom.py", "veto.py", "optics.py", "module.py", "layout.py"):
+    for m in ("swap.py", "fom.py", "veto.py", "optics.py", "module.py", "layout.py", "below.py"):
         if os.path.exists(os.path.join(here, m)):
             _file_digest(os.path.join(here, m), h)
     return h.hexdigest()[:32]
@@ -644,10 +662,12 @@ def nominal(muons, ctx=None, cfg=F.FomConfig(), dtype=np.float64, cache_dir=None
     ctx = ctx or F.Context()
     yields = {nm: s.yield_per_mev for nm, s in ctx.sectors.items()}
     dg0 = M.build(M.Design(), ctx.counters, yields)
+    F.attach_below(muons, cfg, dg0, cache_dir)
     path = os.path.join(cache_dir, f"nominal_{nominal_key(muons, ctx, cfg, dtype)}.npz") if cache_dir else None
     if path and os.path.exists(path):
         z = np.load(path)
-        sc = Scored(z["pm"], z["stopped"], z["top"].astype(object), z["idx"], [str(x) for x in z["names"]])
+        sc = Scored(z["pm"], z["stopped"], z["top"].astype(object), z["idx"], [str(x) for x in z["names"]],
+                    z["lw"] if "lw" in z.files else None)
         return Nominal(dg0, sc, len(muons["p"]))
     sw0 = Swapped(dg0, {}, np.zeros(0, np.int64), np.zeros(0, np.int64))
     sc = score(sw0, muons, ctx, cfg, dtype)
@@ -655,7 +675,7 @@ def nominal(muons, ctx=None, cfg=F.FomConfig(), dtype=np.float64, cache_dir=None
         os.makedirs(cache_dir, exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp.npz"
         np.savez(tmp, pm=sc.pm, stopped=sc.stopped, top=np.asarray(sc.top, str), idx=sc.idx,
-                 names=np.asarray(sc.names, str))
+                 names=np.asarray(sc.names, str), **({} if sc.lw is None else dict(lw=sc.lw)))
         os.replace(tmp, path)
     return Nominal(dg0, sc, len(muons["p"]))
 
@@ -697,7 +717,11 @@ def crossing_rows(dg, sec, cen, hl, muons):
 
 
 def _sub(muons, sel):
-    return {k: np.asarray(muons[k])[sel] for k in ("origin", "direction", "p")}
+    out = {k: np.asarray(muons[k])[sel] for k in ("origin", "direction", "p")}
+    for k in ("below", "world"):              # below-plane material (FomConfig.below)
+        if muons.get(k) is not None:
+            out[k] = muons[k].subset(sel)
+    return out
 
 
 def cost_subset(dg, bars, absb, refl, density):
@@ -726,6 +750,7 @@ def evaluate(swaps, muons, ctx=None, cfg=F.FomConfig(), dtype=np.float64, nom=No
         raise ValueError("nominal was scored on another muon sample")
     t_nom = time.perf_counter() - t0
     dg0 = nom.dg0
+    F.attach_below(muons, cfg, dg0)
     sw = build(swaps, dg0, ctx.counters)
     names = sw.dg.sector_names
     env = envelopes(dg0)
@@ -737,16 +762,35 @@ def evaluate(swaps, muons, ctx=None, cfg=F.FomConfig(), dtype=np.float64, nom=No
     else:
         trk, _ = crossing_rows(dg0, *envelope_boxes(dg0, keys, env, extra=ext), muons)
         aff = np.unique(trk)
+        if muons.get("below") is not None:    # replicas may scatter into an envelope the straight line misses
+            aff = np.union1d(aff, muons["below"].aff)
     s1 = score(sw, _sub(muons, aff), ctx, cfg, dtype, ref_prism, mixed)
     s0 = nom.scored
     pm, stopped, top = s0.pm.copy(), s0.stopped.copy(), s0.top.copy()
     pm[aff], stopped[aff], top[aff] = s1.pm, s1.stopped, s1.top
-    live, live0 = ~stopped, ~s0.stopped
-    nl, nl0 = max(int(live.sum()), 1), max(int(live0.sum()), 1)
-    both = live & live0
-    diff = np.where(both, pm, 0.0) - np.where(both, s0.pm, 0.0)
-    ineff, ineff0 = float(pm[live].mean()), float(s0.pm[live0].mean())
-    per = {nm: float(pm[(top == nm) & live].sum() / nl) for nm in names}
+    if s0.lw is None and s1.lw is None:
+        live, live0 = ~stopped, ~s0.stopped
+        nl, nl0 = max(int(live.sum()), 1), max(int(live0.sum()), 1)
+        both = live & live0
+        diff = np.where(both, pm, 0.0) - np.where(both, s0.pm, 0.0)
+        ineff, ineff0 = float(pm[live].mean()), float(s0.pm[live0].mean())
+        per = {nm: float(pm[(top == nm) & live].sum() / nl) for nm in names}
+        ineff_err = float(pm[live].std(ddof=1) / math.sqrt(nl)) if nl > 1 else float("nan")
+        ineff_cov = float(pm[live & (top != "")].sum() / nl)
+        unc = float((top[live] == "").mean()) if live.any() else float("nan")
+        stop_frac = float(stopped.mean())
+    else:                                     # below-plane replicas: live weights
+        lw0 = s0.lw if s0.lw is not None else (~s0.stopped).astype(float)
+        lw = lw0.copy()
+        lw[aff] = s1.lw if s1.lw is not None else (~s1.stopped).astype(float)
+        nl, nl0 = max(float(lw.sum()), 1e-300), max(float(lw0.sum()), 1e-300)
+        diff = lw * lw0 * (pm - s0.pm)
+        ineff, ineff0 = float((lw * pm).sum() / nl), float((lw0 * s0.pm).sum() / nl0)
+        per = {nm: float((lw * pm)[top == nm].sum() / nl) for nm in names}
+        ineff_err = float(math.sqrt(float((lw * (pm - ineff) ** 2).sum())) / nl)
+        ineff_cov = float((lw * pm)[top != ""].sum() / nl)
+        unc = float(lw[top == ""].sum() / nl)
+        stop_frac = float(1.0 - lw.mean())
     # light yield, deadtime, cost
     ctx2 = context(ctx, sw)
     c1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_c1)
@@ -783,13 +827,12 @@ def evaluate(swaps, muons, ctx=None, cfg=F.FomConfig(), dtype=np.float64, nom=No
     cm0 = cost_subset(dg0, sw.removed_bars, sw.removed_abs, refl0, dens)
     mrel = {k_: (cm[k_] / cm0[k_] if cm0[k_] else (1.0 if cm[k_] == 0 else float("inf"))) for k_ in cm}
     return dict(
-        inefficiency=ineff, inefficiency_err=float(pm[live].std(ddof=1) / math.sqrt(nl)) if nl > 1 else float("nan"),
+        inefficiency=ineff, inefficiency_err=ineff_err,
         inefficiency_stock=ineff0, delta_inefficiency=float(diff.sum() / nl0),
         delta_inefficiency_err=float(diff.std(ddof=1) * math.sqrt(n) / nl0) if n > 1 else float("nan"),
         gain=float(1.0 - ineff / ineff0) if ineff0 > 0 else float("nan"),
-        inefficiency_covered=float(pm[live & (top != "")].sum() / nl),
-        uncovered_fraction=float((top[live] == "").mean()) if live.any() else float("nan"),
-        inefficiency_sector=per, n_muons=n, n_affected=int(len(aff)), stopped_fraction=float(stopped.mean()),
+        inefficiency_covered=ineff_cov, uncovered_fraction=unc,
+        inefficiency_sector=per, n_muons=n, n_affected=int(len(aff)), stopped_fraction=stop_frac,
         deadtime_rate_ratio=dt["rate_ratio"], ly_margin=ly_margin, ly_ratio=ly_ratio,
         ly_min={nm: float(ly[p["index"]]) for nm, p in sw.pseudo.items()},
         cost=F.cost_of(rel, cfg.cost_weights), cost_terms=ct, cost_rel=rel,
@@ -899,6 +942,11 @@ def _common(p):
                    help="rectangles: Offline's search over hit combinations (any) or the most-lit counter per layer")
     p.add_argument("--mixed", default="either", choices=MIXED,
                    help="search of swapped modules not grouped with their parent (module docstring)")
+    p.add_argument("--below-gdml", default="", help="model the material between the MSC plane and the bars "
+                   "(FomConfig.below) from this GDML; empty = straight lines below the plane")
+    p.add_argument("--below-replicas", type=int, default=0, help="with --below-gdml: 0 = the material on the straight "
+                   "lines as range-out (mode range); R > 0 = R scattered replica tracks per affected muon "
+                   "(mode replicas)")
     p.add_argument("--out", required=True)
 
 
@@ -907,7 +955,8 @@ def _setup(a):
     ctx = F.Context(lookup_dir=a.lookup_dir, native_lookup_dir=a.native_lookup_dir or None)
     cfg = F.FomConfig(optics=O.OpticsConfig(pe_scale=a.pe_scale),
                       coincidence_groups=K.coincidence_groups(a.coinc_groups, ctx.counters),
-                      time_window=K.time_window(a.time_window, []), rect_finder=a.rect_finder)
+                      time_window=K.time_window(a.time_window, []), rect_finder=a.rect_finder,
+                      below=BL.config(a.below_gdml, a.below_replicas))
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
     muons = dict(origin=z["origin"][:n], direction=z["direction"][:n], p=z["p"][:n])

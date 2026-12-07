@@ -80,9 +80,33 @@ The muon sample (`muons`) is the CRY muons whose line passes through a cylinder 
 from the stopping target to the tracker end (`fom.PROXY`), a geometric stand-in for the CE-like selection. With
 `--world GDML` (`sample.py`) the muons are first carried through the world material above the CRV (the fast stage-C
 transport: straggled loss, Highland scattering to the MSC plane) and start on that plane with their momentum there;
-muons that range out above it are dropped. Inside the CRV each muon loses the mean (Bethe) energy in the designed
-counters and absorbers in path order (`veto.stack_range`): crossings after it stops are dropped, and a muon that
-stops before the CE-like region is left out of the inefficiency (it cannot reach the tracker; `stopped_fraction`).
+muons that range out above it are dropped. Inside the CRV each muon's kinetic energy is carried through the designed
+counters, the absorbers and the two aluminium sheets of every module (12.7 mm strongback on the layer-0 face, 3.175 mm
+sheet on the last layer's face, as Offline's CosmicRayShieldMaker; `below.module_sheets`) in path order with the
+stock CSDA range tables (`transport._range_loss`, as the stock range_out): the light of a counter uses |p| at the
+middle of its path, a muon stops where its range runs out (the stopping counter's path is cut there), and the stop
+point is straggled by `RANGE_STRAGGLE` (3.3 % of the range, in g/cm2): a layer near the stop is reached with a
+probability, so the muon becomes a few weighted sub-tracks, one per layer set it may reach (`below.stack_reach`). A
+muon that stops before the CE-like region is left out of the inefficiency (it cannot reach the tracker); its live
+weight is the share of its sub-tracks that get there (`stopped_fraction` = 1 - mean live weight).
+`FomConfig(stack_model="mean")` keeps the earlier model (`veto.stack_range`: the mean Bethe loss at the entry |p|, no
+sheets, no straggling).
+
+By default nothing lies between the MSC plane and the bars: the concrete shielding, the detector solenoid, the
+calorimeter and the floor are not on the lines. `FomConfig.below` (`--below-gdml GDML` on `kit_task run` and `swap`)
+adds that material as the stock tier-1 chain sees it (`transport.load_below`): the GDML world below the plane inside
+the CRV bars' box plus a margin, CRV volumes excluded; materials without fastsim constants are built from their GDML
+`<material>` block (density, mean excitation energy, element fractions) instead of the stock loader's concrete. It does not depend on
+the design, so it is built once per sample and cached (`$CRVFS_BELOW_CACHE` or the nominal cache dir). Two modes:
+- `range` (default): the material along each straight line in 500 mm steps, each material at its centroid
+  (`below.build_world`), joins the stack in the same range-out chain: a muon that stops in the concrete between two
+  sectors fires only the sectors before it, and one that stops before the CE-like region is not counted. No
+  scattering.
+- `replicas` (`--below-replicas R`): muons whose line meets enough material get R material-only transports with
+  straggled loss and Highland scattering at each step's x/X0 centroid (`below.transport_replicas`, as
+  `transport.scattered_crossings` treats a gap); every design scores the replicas as extra lines, and a muon's P_miss
+  is the mean over its live replicas. R times the lines of those muons: for studies of the scattering.
+`rank` keeps the boolean live flag (live weight >= 0.5).
 The P_coinc of a sector also carries the finder's slope window and minimum cluster PE (`veto.finder_factor`).
 
 ### Device sample (`device_sample.py`, `entry_jax.py`)

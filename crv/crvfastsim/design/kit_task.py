@@ -326,6 +326,14 @@ def coincidence_groups(mode, counters):
     return fom.sector_type_groups(counters)
 
 
+def below_config(gdml, replicas=0):
+    """fom.FomConfig.below from --below-gdml / --below-replicas: None when no GDML is given."""
+    if not gdml:
+        return None
+    from . import below as BL
+    return BL.config(gdml, replicas)
+
+
 def time_window(mode, pairs):
     """fom.FomConfig.time_window from the time_window and window_* params: None when empty; "stock" with each
     sector's max_dt, the window_* values (ns, "k=v" pairs, empty = stock) replacing it in the sectors whose stock
@@ -393,6 +401,11 @@ def run(argv=None):
                    help="diagnostic: k-of-N and threshold only (FomConfig.finder_cuts False)")
     p.add_argument("--native-model-scale", type=float, default=None,
                    help="native tables: optical-model scale (default optics.V6_OVER_CURRENT)")
+    p.add_argument("--below-gdml", default="", help="model the material between the MSC plane and the bars "
+                   "(FomConfig.below) from this GDML; empty = straight lines below the plane")
+    p.add_argument("--below-replicas", type=int, default=0, help="with --below-gdml: 0 = the material on the straight "
+                   "lines as range-out (mode range); R > 0 = R scattered replica tracks per affected muon "
+                   "(mode replicas)")
     p.add_argument("--swap", nargs="*", default=[], help="module swap params KEY=VALUE (swap_modules, n_swap, rep_*)")
     a = p.parse_args(argv)
     sw = swap_dict(a.swap)
@@ -410,7 +423,8 @@ def run(argv=None):
                         placement=placement_config(a.place_policy, a.place_stagger_max, a.place_clearance,
                                                    a.place_max_trim, a.place_max_shift, a.place_remedies),
                         coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters))
-    cfg = dataclasses.replace(cfg, time_window=time_window(a.time_window, a.windows))
+    cfg = dataclasses.replace(cfg, time_window=time_window(a.time_window, a.windows),
+                              below=below_config(a.below_gdml, a.below_replicas))
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
     muons = dict(origin=z["origin"][:n], direction=z["direction"][:n], p=z["p"][:n])
@@ -461,7 +475,8 @@ def run_swap(a, sw):
                         finder_cuts=not a.no_finder_cuts, prism_finder_positions=a.prism_finder_positions,
                         coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters),
                         time_window=time_window(a.time_window, a.windows),
-                        rect_finder=sw.get("swap_rect_finder") or "any")
+                        rect_finder=sw.get("swap_rect_finder") or "any",
+                        below=below_config(a.below_gdml, a.below_replicas))
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
     muons = dict(origin=z["origin"][:n], direction=z["direction"][:n], p=z["p"][:n])
