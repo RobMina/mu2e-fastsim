@@ -281,6 +281,7 @@ def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10,
             dtype=np.float64):
     """Mixed pool steps (fastmc.draw) -> coincidence table on the design (fastmc.coinc_table columns) and the
     deposit coverage (kept / total deposit energy). dtype: the deposit PE arithmetic (float32 or float64)."""
+    dtype = np.dtype(dtype).type          # the optics take the scalar type (np.float32), not a dtype instance
     import time as _time
     from . import fastmc as FM
     from . import rebin as RB

@@ -459,7 +459,7 @@ def main(argv=None):
                     help="npz with 'nprotons': resample these intensities (the reference sample's) instead of the law")
     a = ap.parse_args(argv)
     precision = _precision()
-    fdt = np.dtype(precision.NAME)     # host arithmetic of the design MC and the ladder follows the device precision
+    fdt = np.dtype(precision.NAME).type   # host arithmetic of the design MC and the ladder follows the device precision
     approx = Approximations(pool_mode=a.pool_mode, thermal_noise=not a.no_thermal,
                             tracks_per_bunch=a.tracks_per_bunch)
     t0 = time.perf_counter()

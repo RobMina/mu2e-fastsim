@@ -164,7 +164,7 @@ def test_respond_float32_matches_float64(counters):
     assert p32.dtype == np.float32
     np.testing.assert_allclose(p32, p64, rtol=1e-5)
     out = [D.respond(steps, _timing(1), dg, ctx, O.OpticsConfig(), np.random.default_rng(3), use_jax=False, dtype=dt)
-           for dt in (np.float64, np.float32)]
+           for dt in (np.float64, np.dtype("float32"))]     # a dtype instance, as fastmc may pass
     assert out[0][0]["ev"].tolist() == out[1][0]["ev"].tolist() == [0]
     assert out[0][0]["nlayers"][0] == out[1][0]["nlayers"][0] == 4
 
