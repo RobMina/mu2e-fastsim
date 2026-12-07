@@ -7,6 +7,7 @@ default of the cosmic chain changes.
 ```bash
 python -m crvfastsim.design muons GEN.root ... --out muons.npz            # CE-like proxy muons from CRY gen tables
 python -m crvfastsim.design geometry --design '{"tilt_deg": 15}'           # build and summarise a design
+python -m crvfastsim.design gaps --design '{"layer_offset": 30}' --placed --tie-walls   # gap census vs stock offset
 python -m crvfastsim.design evaluate --design design.json --muons muons.npz --dtype float64 \
     [--lookup-dir DIR] [--calibration deadtime.json] [--kappa K] --out metrics.json
 python -m crvfastsim.design closure --muons muons.npz --dtype float64 --lookup-dir DIR \
@@ -29,6 +30,7 @@ python -m crvfastsim.design stockcmp STOCK.root ... --dtype float64 [--design D]
 | `coincidence_layers` | k of the k-of-N layer rule (at most the layer count of every sector) | stock: N minus the stock spare layers (3 of 4, 4 of 4 where stock asks for all four) |
 | `spare_layers` | instead of `coincidence_layers`: k = N - spare_layers in every sector (follows per-sector layer counts) | unset |
 | `pe_threshold` | PE per layer and read-out end for a hit, every sector | stock threshold of each sector (8 PE in Run 2) |
+| `layer_offset` | across-bar offset of one layer from the next [mm] (below) | stock `crs.layerOffset` (42 mm), scaled with `width`, `n_layers` |
 | `profile` | counter cross-section: `rect`, or `triangle` (interleaved prisms, below; needs `table_mode` native) | `rect` |
 
 The default `Design()` reproduces the stock bars exactly (`module.to_crv_geometry` against
@@ -79,7 +81,13 @@ transport: straggled loss, Highland scattering to the MSC plane) and start on th
 muons that range out above it are dropped. Inside the CRV each muon loses the mean (Bethe) energy in the designed
 counters and absorbers in path order (`veto.stack_range`): crossings after it stops are dropped, and a muon that
 stops before the CE-like region is left out of the inefficiency (it cannot reach the tracker; `stopped_fraction`).
-The P_coinc of a sector also carries the finder's slope window and minimum cluster PE (`veto.finder_factor`).
+The P_coinc of a sector also carries the finder's slope window and minimum cluster PE (`veto.finder_factor`). The slope
+windows are Offline's per sector (`prolog_v11`, set for the stock 42 mm layer offset; T3 is -4 to 3 where T4/T5
+are -6 to 6). `FomConfig.slope_windows` (kit param `slope_windows`, e.g. `T3=-6:6`) replaces a stock sector's window,
+its placed fillers included; empty keeps the stock windows. The finder's slope uses counter centres, so with another
+layer offset a muon's apparent slope moves by whole counter pitches plus the offset: a window tuned for 42 mm can cut
+steep muons at other offsets. A wider window also passes more accidental coincidences, which the deadtime model
+(counter rates) does not include.
 
 ### Device sample (`device_sample.py`, `entry_jax.py`)
 
@@ -205,6 +213,60 @@ Offline's CrvCoincidenceFinder grouping (`fom.sector_type_groups`): sectors of o
 together, each hit with its own sector's cuts, and placed fillers join their parent's group. Scoring the design loop
 on placed geometry means `place_policy` and `coinc_groups=sector_type` together. (The G1 crvd04 Geant4 references
 were built on the v3 layout rules, before the default rules above, so they do not validate the default layout.)
+
+### Layer offset (`Design.layer_offset`, `gaps.py`)
+
+Offline builds every module of a staggered sector (T, R, L on Run 2) as nested parallelograms: layer j sits
+`j x layerOffset` along `offsetDirection`, and the module pitch does not depend on the offset, so the gaps between
+modules within a layer are the stock gaps at any offset. What changes is the footprint: every module, and therefore
+every sector, grows by `(nLayers - 1) x |layerOffset - stock|` along the layers. On stock positions (no placement)
+the stack ends move against their neighbours and the end cracks widen.
+
+With a placement, `layout.py` re-tiles every chain of staggered sectors (`layout.offset_chains`: T1..T5, R1..R6,
+L1..L3) so that each layer still covers its stock extent at both chain ends (`offset_plan`):
+- the chain gets `extra` counters per layer, a whole number of counter pairs (2 x width + gapLarge + gapSmall, the
+  quantum of a module's counter count), at least `(nLayers - 1) x |delta offset|`; the sector at the chain's high end
+  takes them in its last module (a one-module filler `<sector>F` with the extra counters replaces it), so no new
+  joint appears;
+- every sector of the chain shifts along the gap direction so that no layer falls short of its stock extent; the
+  slack of the pair quantum goes to the low end (`LayoutConfig.offset_anchor`, 0 to 1) and to the high end.
+  `PlacementConfig.offset_anchors` lists the candidates; the feasible one with the smallest sector moves wins.
+
+Only rectangular counters at the stock width are re-tiled (other designs raise `NotImplementedError` with an offset
+set). The sectors the chains end on (U, D, E) may move along their own layer direction as the placement needs;
+`PlacementConfig.tie_walls` (kit: `place_tie_walls`) moves the sectors of one wall (D1..D4) together.
+
+**Gap census** (`gaps.compare`, CLI `python -m crvfastsim.design gaps`): the placed geometry against the same design
+at the stock offset (`gaps.reference`). Per wall (sectors with the same layer and gap directions and layer 0 in one
+plane) and layer it unions the bars across the counter length bands and reports
+- *uncovered*: the reference covers where the design does not;
+- *new joint* / *wider joint*: a hole wider than `gapLarge` that the reference does not have, or has narrower;
+- *wider glue gap*: a gap up to `gapLarge` wider than the reference's;
+- *overlap*, *plane step* (a sector's layer 0 off its wall's plane);
+- *wider crack*: per layer, the distance between two walls that are within 300 mm of each other in the reference
+  (the corners: T and R against U and D, E against U, ...) grows.
+
+`ok` is true when there are none. Layer ends that face no other wall (free ends, e.g. a sector edge against the
+shielding) are reported (`free_ends`, out and back per end) but not checked. `fom.evaluate` adds `gap_census` to the
+result whenever `layer_offset` is set (kit metrics `gap_census_ok`, `gap_census_n_violations`,
+`offset_extension_counters`, `layer_offset_mm`).
+
+**Chain ends without room** (`PlacementConfig.offset_ends`, kit `place_offset_ends`). Above the stock offset the
+chains grow toward their low-end caps. On Run 2 the top layer of L1 sits 2.9 mm from the downstream external
+shielding, and T1 / R1 reach U from about 53 mm. Three modes:
+- `strict` (default): every layer keeps at least its reference extent; the facing sectors move, or nothing places.
+  On Run 2 this re-tiles 0 to 42 mm with a clean census.
+- `clip`: the sectors a chain's low end faces (U) stay in place; a chain whose low end overlaps anything moves toward
+  its high end by the overlap (`LayoutConfig.offset_clip`): its layers stop short of their reference low edge there,
+  it keeps the same extension, and the end wall at its high end (D) moves for it. Repeated until nothing overlaps.
+- `notch`: as `clip` for overlaps with sectors, but an overlap with the fixed shielding cuts that shielding volume back
+  by the overlap instead (`envelope.cut_back` on its face toward the chain). The pieces and depths are in
+  `placement.offset_ends`, and `shield_modified` flags the deadtime as uncalibrated (no shielding term).
+
+Below the stock offset the three modes give the same placement. On Run 2, `clip` and `notch` place every offset to
+60 mm: at 45 and 50 mm the census stays clean (L1 clipped, or the shielding cut back, by 3 x (offset - 42) mm); above
+about 53 mm the stack end, slanted by 3 x offset across its four layers, no longer fits against the flat U with every
+per-layer crack at its stock width, so T1 / R1 are clipped at U and the census reports the wider cracks at U and D.
 
 ## Comparison with stock (`stockcmp.py`)
 

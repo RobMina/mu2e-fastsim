@@ -38,7 +38,7 @@ jobs:
   suite:
     name: suite (${{ matrix.suite }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90    # the cosmic suite takes ~45-50 min on a typical runner and up to 1.75x that on a slow one
     permissions:
       contents: read
       actions: write    # .github/jax_cache_prune.sh deletes this suite's older caches after a save on main
