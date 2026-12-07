@@ -189,3 +189,51 @@ def test_dim_single_counter_ends_give_no_hits():
     assert V.time_window_factor(*args, chain=np.zeros(3, bool))[0] == pytest.approx(0.0, abs=1e-12)
     cfg_all = V.TimeWindowConfig(sigma0=0.01, sigma0_chain=0.01, c=0.0, offset_sd=0.0, candidate_min_frac=0.0)
     assert V.time_window_factor(*(args[:-1] + (cfg_all,)), chain=np.zeros(3, bool))[0] == pytest.approx(1.0)
+
+
+def test_keyed_random_numbers_are_uniform_and_normal():
+    key = V.track_keys(np.arange(6.0).reshape(2, 3), np.eye(3)[:2], np.array([100.0, 200.0]))
+    assert key.dtype == np.uint64 and key[0] != key[1]
+    u = V._keyed_uniform(key, 0, (20_000, 3))
+    assert u.shape == (2, 20_000, 3) and (u > 0).all() and (u < 1).all()
+    assert abs(u.mean() - 0.5) < 0.005 and abs(u.var() - 1 / 12) < 0.002
+    z = V._keyed_normal(key, 1, (20_000, 2))
+    assert abs(z.mean()) < 0.02 and abs(z.std() - 1.0) < 0.02
+    # an element's value depends on its key and indices only, not on the array's width
+    np.testing.assert_array_equal(V._keyed_uniform(key, 0, (5, 2)), V._keyed_uniform(key, 0, (5, 7))[:, :, :2])
+    np.testing.assert_array_equal(V._keyed_normal(key, 1, (5, 2, 3)), V._keyed_normal(key, 1, (5, 2, 9))[..., :3])
+
+
+def test_keyed_samples_match_the_gaussian_difference():
+    s, w = 3.0, 5.0
+    pe_s = np.array([[200.0, 0.0], [200.0, 0.0]])
+    cfg = V.TimeWindowConfig(sigma0=s, sigma0_chain=s, c=0.0, offset_sd=0.0, n_samples=200_000)
+    got = V.time_window_factor(np.zeros(2, np.int64), np.arange(2), pe_s, np.zeros((2, 2)), np.zeros((2, 2)), 1, 2,
+                               np.array([8.0]), np.array([2]), np.array([w]), cfg,
+                               key_g=np.array([12345], np.uint64))[0]
+    assert abs(got - math.erf(w / (2 * s))) < 0.005
+
+
+def test_keyed_samples_do_not_depend_on_the_batch():
+    """With track keys a group's factor is the same alone, in a batch, or with the batch reordered (a subset rescore
+    reproduces the full one); without keys the samples follow the batch order."""
+    times = [[0.0, 4.0, 1.0], [0.0, 6.0, 2.0], [0.0, 3.0, 5.0]]
+    keys = np.array([11, 22, 33], np.uint64)
+    cfg = V.TimeWindowConfig(sigma0=2.0, sigma0_chain=2.0, c=0.0, offset_sd=0.0, n_samples=256, feb_phase_ns=12.5)
+
+    def run(groups, keyed=True):
+        gi = np.repeat(np.arange(len(groups)), 3)
+        lay = np.tile(np.arange(3), len(groups))
+        t = np.repeat(np.concatenate([times[g] for g in groups])[:, None], 2, 1)
+        pe = np.tile([[30.0, 30.0]], (len(gi), 1))
+        feb = np.tile([0, 0, 1], len(groups))
+        ng = len(groups)
+        return V.time_window_factor(gi, lay, pe, t, np.zeros((len(gi), 2)), ng, 3, np.full(ng, 8.0), np.full(ng, 2),
+                                    np.full(ng, 3.0), cfg, feb=feb, key_g=keys[groups] if keyed else None)
+
+    full = run([0, 1, 2])
+    assert (full < 1).all()
+    for g in range(3):
+        assert run([g])[0] == full[g]
+    np.testing.assert_array_equal(run([2, 0, 1]), full[[2, 0, 1]])
+    assert run([1], keyed=False)[0] != run([0, 1, 2], keyed=False)[1]

@@ -988,6 +988,22 @@ def _within(counts):
     return np.arange(tot) - np.repeat(np.cumsum(counts) - counts, counts)
 
 
+def sub_track_keys(muons, reach):
+    """uint64 key per sub-track of the Reach: its muon's veto.track_keys (from the muon's own state) and its ordinal
+    among the muon's sub-tracks, so the time-window samples of a muon do not depend on the sample it is scored in."""
+    from . import veto as V
+    km = V.track_keys(muons["origin"], muons["direction"], muons["p"])
+    rm = np.asarray(reach.rep_muon, np.int64)
+    if not len(rm):
+        return np.zeros(0, np.uint64)
+    o = np.argsort(rm, kind="stable")
+    first = np.r_[True, rm[o][1:] != rm[o][:-1]]
+    st = np.flatnonzero(first)
+    ordinal = np.empty(len(rm), np.uint64)
+    ordinal[o] = (np.arange(len(rm)) - np.repeat(st, np.diff(np.r_[st, len(rm)]))).astype(np.uint64)
+    return V._mix(km[rm] ^ V._mix(ordinal))
+
+
 def per_muon(reach, pm_sub):
     """(P_miss [n], live weight [n]) of the muons from their sub-tracks: P_miss averaged over the live sub-tracks
     (all of them when none is live), live weight = the weighted share of live sub-tracks."""
