@@ -380,8 +380,10 @@ def _ladder_rep(lad):
                     sector_err=v["sector_err"]) for k, v in lad.items()}
 
 
-SWAP_COVERAGE_MIN = 0.98   # a swapped module's energy coverage and volume inside stock scintillator: re-binning
-                           # is exact for it above this (designmc module docstring); below, new transport
+SWAP_COVERAGE_MIN = 0.98   # every swapped module's volume inside stock scintillator, and the global coverage:
+                           # re-binning is exact above this (designmc module docstring); below, new transport. The
+                           # per-module energy coverage is reported: deposits in the design's own new gaps are
+                           # dropped as in a segment gap, a property of the design, not a missing transport
 
 
 def _design_setup(a, spec=None, ctx=None):
@@ -605,9 +607,11 @@ def main(argv=None):
         if "sw" in ex:
             mc = {n: dict(energy=(v[0] / v[1]) if v[1] > 0 else None, energy_total_mev=v[1],
                           volume_inside=ex["volume_inside"][n]) for n, v in ex["step_cov"].items()}
-            worst = min([x for m in mc.values() for x in (m["energy"], m["volume_inside"]) if x is not None] or [1.0])
-            block.update(swap=ex["swap"], module_coverage=mc, module_coverage_min=worst,
-                         in_scope=bool(worst >= SWAP_COVERAGE_MIN))
+            vol = min([m["volume_inside"] for m in mc.values()] or [1.0])
+            en = min([m["energy"] for m in mc.values() if m["energy"] is not None] or [1.0])
+            glob = block["coverage"] if block["coverage"] is not None else 1.0
+            block.update(swap=ex["swap"], module_coverage=mc, module_volume_inside_min=vol, module_energy_min=en,
+                         in_scope=bool(vol >= SWAP_COVERAGE_MIN and glob >= SWAP_COVERAGE_MIN))
         if a.designs is None:
             rep["design"] = block
         else:

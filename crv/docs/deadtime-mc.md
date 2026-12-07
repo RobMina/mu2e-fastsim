@@ -139,11 +139,13 @@ not cross the module boundary (an approximation at the module edges).
 
 Validity is per swapped module, in the report's `module_coverage`: `volume_inside`, the share of its new counters'
 volume inside stock scintillator, and `energy`, the share of the stock deposits in its old counters that land in its
-new ones. `in_scope` is both at least 0.98 for every swapped module (`fastmc.SWAP_COVERAGE_MIN`). The pool steps
-hold scintillator deposits only: scintillator added where stock had aluminium or air (more or thicker layers,
-prisms reaching into the absorber) holds none, and the aluminium's secondaries are the stock ones, so those designs
-need new transport; the global `coverage` does not see them. Narrower rectangles, split layers and prisms inside
-the stock layers are in scope.
+new ones. `in_scope` is `volume_inside` at least 0.98 for every swapped module and the global `coverage` at least
+0.98 (`fastmc.SWAP_COVERAGE_MIN`). The pool steps hold scintillator deposits only: scintillator added where stock
+had aluminium or air (more or thicker layers, prisms reaching into the absorber) holds none, and the aluminium's
+secondaries are the stock ones, so those designs need new transport; the global `coverage` does not see them.
+`energy` below 1 with `volume_inside` 1 is the design's own new gaps (narrower counters): their deposits are
+dropped as in a segment gap, which is the design, so it is reported (`module_energy_min`) and does not set
+`in_scope`. Narrower rectangles, split layers and prisms inside the stock layers are in scope.
 
 ## Analytic models (`models`)
 
