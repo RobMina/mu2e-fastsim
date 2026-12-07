@@ -610,6 +610,9 @@ def main(argv=None):
             vol = min([m["volume_inside"] for m in mc.values()] or [1.0])
             en = min([m["energy"] for m in mc.values() if m["energy"] is not None] or [1.0])
             glob = block["coverage"] if block["coverage"] is not None else 1.0
+            # "either": a coincidence on a module searched alone is also found by the slots search, so coinc and
+            # coinc_per_bunch count it twice; the ladder (vetoed events) does not
+            block.update(coinc_counts_both_searches=len(ex["searches"]) > 1)
             block.update(swap=ex["swap"], module_coverage=mc, module_volume_inside_min=vol, module_energy_min=en,
                          in_scope=bool(vol >= SWAP_COVERAGE_MIN and glob >= SWAP_COVERAGE_MIN))
         if a.designs is None:

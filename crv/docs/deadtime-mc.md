@@ -128,7 +128,9 @@ geometry, with three swap pieces:
   threshold), on its parent's layer `slots` (`swap.slot_view`: layer j of N on slot floor(j N0 / N), the parent's
   type and k), or `either` (default): both searches, their coincidences united, since a bunch is vetoed when either
   fires (the swap figures of merit take the smaller P_miss of the two for the same reason). The slots search keeps
-  only clusters with a hit in a slot-mapped module; `coinc_per_bunch` counts the clusters of both searches.
+  only clusters with a hit in a slot-mapped module; `coinc_per_bunch` counts the clusters of both searches, so a
+  coincidence on a module searched alone that the slots search also finds counts twice there (the report flags it,
+  `coinc_counts_both_searches`); the ladder counts vetoed events and is not affected.
 - more than 4 layers (layers split in depth): the stock finder combines at most 4 layers. A design sector with more
   gets the same rule over its own layers (`reco.coinc`: k of N, every slope pair within maxSlopeDifference; for 2-4
   layers exactly the stock checks), as the swap figures of merit search it. NumPy finder only (`--design-finder
