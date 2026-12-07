@@ -69,6 +69,7 @@ LIVE, STOPPED, DECAYED, EXITED, FIELD_MISSING, PATH_LIMIT = range(6)
 FATES = ("live", "stopped", "decayed", "exited", "field_missing", "path_limit")
 PROCESSES = SP.PROCESSES + (W.NUCLEAR, SP.DECAY)      # emission process codes 0..4
 SHRINK_ROUNDS = 8
+SKIP_EMPTY = True          # buckets no lane fills are skipped (lax.cond); read when a chunk is traced
 LOCATE_TRIES = 8
 NO_DECAY = 1e30
 SCHEMES = ("split", "analog")
@@ -484,7 +485,8 @@ class Stepper:
 
                 return buf, transfer, mu_dir
             # a bucket no lane fills is skipped: on a GPU its samplers' loops cost a fixed time per step
-            buf, transfer, mu_dir = lax.cond(jnp.any(use), one, lambda c: c, (buf, transfer, mu_dir))
+            c = (buf, transfer, mu_dir)
+            buf, transfer, mu_dir = lax.cond(jnp.any(use), one, lambda c: c, c) if SKIP_EMPTY else one(c)
 
         T_new = jnp.maximum(Tl - dE - transfer, 0.0)
 
@@ -507,7 +509,7 @@ class Stepper:
                          rep(st.tau_d[jj]), (wc[..., 0] * st.weight[jj][:, None]).reshape(-1), forced.reshape(-1),
                          jnp.full(k.shape, 4, jnp.int32), rep(lab_reg[geom.locate(xn[jj])]), rep(st.mu[jj]))
             return buf
-        buf = lax.cond(jnp.any(use), decays, lambda c: c, buf)
+        buf = lax.cond(jnp.any(use), decays, lambda c: c, buf) if SKIP_EMPTY else decays(buf)
 
         # the new state (deferred lanes keep theirs)
         rn = -jnp.log(jax.random.uniform(ks[4], (n, 4), dtype=dt, minval=jnp.finfo(dt).tiny))
