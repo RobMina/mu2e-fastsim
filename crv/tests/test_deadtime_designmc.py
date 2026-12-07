@@ -149,6 +149,26 @@ def test_respond_finds_the_four_layer_crossing(counters):
     assert 600.0 < tab["time"][0] < 800.0
 
 
+def test_respond_float32_matches_float64(counters):
+    """The run precision reaches the design MC: float32 deposit PE are float32 and give the float64 coincidences."""
+    ctx = _ctx(counters)
+    dg = M.build(M.Design(), counters)
+    col = np.flatnonzero((dg.sector == 0) & (dg.module == 1) & (dg.counter == 20))
+    a = np.array([(dg.center[b][0], dg.center[b][1] + 9.0, dg.center[b][2] + 3.0, dg.center[b][0],
+                   dg.center[b][1] - 9.0, dg.center[b][2] + 3.0, 700.0, 700.1, 6.0, 0) for b in col])
+    steps = {k: a[:, i] for i, k in enumerate(("x0", "y0", "z0", "x1", "y1", "z1", "t0", "t1", "edep"))}
+    steps["event"] = a[:, 9].astype(np.int64)
+    pieces = dict(bar=col, x=a[:, 0], y=a[:, 1] - 9.0, z=a[:, 2], edep=a[:, 8])
+    p64, _ = D.deposit_pe(pieces, dg, ctx, O.OpticsConfig(), dtype=np.float64)
+    p32, _ = D.deposit_pe(pieces, dg, ctx, O.OpticsConfig(), dtype=np.float32)
+    assert p32.dtype == np.float32
+    np.testing.assert_allclose(p32, p64, rtol=1e-5)
+    out = [D.respond(steps, _timing(1), dg, ctx, O.OpticsConfig(), np.random.default_rng(3), use_jax=False, dtype=dt)
+           for dt in (np.float64, np.float32)]
+    assert out[0][0]["ev"].tolist() == out[1][0]["ev"].tolist() == [0]
+    assert out[0][0]["nlayers"][0] == out[1][0]["nlayers"][0] == 4
+
+
 @pytest.mark.parametrize("profile", ["rect", "triangle"])
 def test_locate_points_near_counter_ends(counters, profile):
     """Points anywhere along metres-long counters, ends included, map to their counter (candidates from length

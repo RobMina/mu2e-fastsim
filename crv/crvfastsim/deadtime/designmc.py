@@ -277,9 +277,10 @@ def find(P, G, cuts, nbars, fcfg=None, use_jax=True):
     return out
 
 
-def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10, use_jax=True, timers=None):
+def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10, use_jax=True, timers=None,
+            dtype=np.float64):
     """Mixed pool steps (fastmc.draw) -> coincidence table on the design (fastmc.coinc_table columns) and the
-    deposit coverage (kept / total deposit energy)."""
+    deposit coverage (kept / total deposit energy). dtype: the deposit PE arithmetic (float32 or float64)."""
     import time as _time
     from . import fastmc as FM
     from . import rebin as RB
@@ -300,7 +301,7 @@ def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10,
         kept += cov * e if np.isfinite(cov) else 0.0
         tot += e
         t1 = _time.perf_counter()
-        pe, delay = deposit_pe(pieces, dg, ctx, optics, cfg)
+        pe, delay = deposit_pe(pieces, dg, ctx, optics, cfg, dtype)
         t2 = _time.perf_counter()
         P = make_pulses(pieces, pe, delay, timing, rng, cfg)
         t3 = _time.perf_counter()

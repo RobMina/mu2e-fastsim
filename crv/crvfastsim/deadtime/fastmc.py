@@ -459,6 +459,7 @@ def main(argv=None):
                     help="npz with 'nprotons': resample these intensities (the reference sample's) instead of the law")
     a = ap.parse_args(argv)
     precision = _precision()
+    fdt = np.dtype(precision.NAME)     # host arithmetic of the design MC and the ladder follows the device precision
     approx = Approximations(pool_mode=a.pool_mode, thermal_noise=not a.no_thermal,
                             tracks_per_bunch=a.tracks_per_bunch)
     t0 = time.perf_counter()
@@ -506,7 +507,7 @@ def main(argv=None):
             t0 = time.perf_counter()
             drng = np.random.default_rng(np.random.SeedSequence([a.seed, b0, 1]))   # common draws for every design
             cd, cov = DM.respond(steps, tm, dg, ctx, optics, drng, dcfg, a.chunk,
-                                 use_jax=a.design_finder == "jax", timers=dtimers[nm])
+                                 use_jax=a.design_finder == "jax", timers=dtimers[nm], dtype=fdt)
             kept[nm] += cov * float(np.sum(steps["edep"])) if np.isfinite(cov) else 0.0
             dtimers[nm]["response_s"] = dtimers[nm].get("response_s", 0.0) + time.perf_counter() - t0
             cd["ev"] = cd["ev"] + b0
@@ -526,7 +527,7 @@ def main(argv=None):
     if parts:
         coinc = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
         lad, names, coinc = deadtime_ladder(coinc, a.bunches, t_trk, np.random.default_rng([a.seed, 2]), counters,
-                                            approx)
+                                            approx, fdt)
     inten = np.concatenate(inten_all)
     mult = np.concatenate(mult_all)
     rep = dict(bunches=a.bunches, rc=a.rc, precision=precision.NAME, approximations=dataclasses.asdict(approx),
@@ -543,7 +544,8 @@ def main(argv=None):
     dcs = {}
     for nm, st in dsns:
         dc = {k: np.concatenate([p[k] for p in dparts[nm]]) for k in dparts[nm][0]}
-        dlad, dnames, dc = deadtime_ladder(dc, a.bunches, t_trk, np.random.default_rng([a.seed, 2]), counters, approx)
+        dlad, dnames, dc = deadtime_ladder(dc, a.bunches, t_trk, np.random.default_rng([a.seed, 2]), counters, approx,
+                                           fdt)
         dcs[nm] = dc
         block = dict(design=dataclasses.asdict(st[0].design), response=dataclasses.asdict(st[3]),
                      finder=a.design_finder,
