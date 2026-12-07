@@ -571,7 +571,8 @@ def transport(stepper, lanes, key, chunk=16, max_chunks=100000):
                          fates={FATES[i]: int((fin["fate"] == i).sum()) for i in range(len(FATES))})
 
 
-def transport_stream(stepper, x, p3, t, charge, key_init, key, weight=None, lanes=1024, chunk=16, max_chunks=10**7):
+def transport_stream(stepper, x, p3, t, charge, key_init, key, weight=None, lanes=1024, chunk=16, max_chunks=10**7,
+                     shrink=None, progress=None):
     """Step the N muons x [N, 3], p3 [N, 3], t [N], charge [N] (weight [N] or None) through `lanes` device lanes:
     after every chunk each lane whose muon has finished takes the next muon of the queue, so the lanes stay busy
     while the longest muons run. Returns what transport returns, with the final state indexed by muon and the
@@ -580,7 +581,13 @@ def transport_stream(stepper, x, p3, t, charge, key_init, key, weight=None, lane
 
     The first `lanes` muons start from initial(key_init, ...), so with lanes >= N this is transport(stepper,
     initial(key_init, x, p3, t, charge, weight), key) bit for bit; a refill after chunk c draws its decay times and
-    interaction lengths from fold_in(key_init, c + 1), so the sample depends on `lanes` (not its distribution)."""
+    interaction lengths from fold_in(key_init, c + 1), so the sample depends on `lanes` (not its distribution).
+
+    shrink (an int >= 2, or None: off): once the queue is empty, every chunk costs the full lane count however few
+    muons are still live, and the longest muons run for hundreds of steps. With shrink, whenever the live muons fit
+    in 1/shrink of the lanes they are gathered into that many lanes (one compile per lane shape), so the drain costs
+    in proportion to the muons left. It changes the random draws after the first shrink, not their distribution.
+    progress: print a status line every `progress` chunks."""
     s = stepper.s
     x, p3, t, charge = (np.asarray(a) for a in (x, p3, t, charge))
     weight = None if weight is None else np.asarray(weight)
@@ -598,12 +605,13 @@ def transport_stream(stepper, x, p3, t, charge, key_init, key, weight=None, lane
     run = stepper.chunk(chunk)
     held = np.arange(nl)                         # muon in each lane; -1: none
     st = fresh(key_init, held)
-    nxt, refills = nl, 0
+    nxt, refills, lane_steps, shapes = nl, 0, 0, [nl]
     fin = None
     parts = []
     for c in range(max_chunks):
         buf = empty_emission(s.buffer, st.x.dtype)
         st, buf = run(jax.random.fold_in(key, c), st, buf)
+        lane_steps += chunk * len(held)
         if int(buf.lost):
             raise RuntimeError(f"emission buffer overflow: {int(buf.lost)} rows lost (buffer {s.buffer})")
         parts.append(_host(buf, stepper.phys.regions))
@@ -619,7 +627,7 @@ def transport_stream(stepper, x, p3, t, charge, key_init, key, weight=None, lane
         k = min(int(done.sum()), n - nxt)
         if k:
             to = np.flatnonzero(done)[:k]
-            ids = np.full(nl, -1)
+            ids = np.full(len(held), -1)
             ids[to] = np.arange(nxt, nxt + k)
             new = fresh(jax.random.fold_in(key_init, c + 1), ids)
             m = jnp.asarray(ids >= 0)
@@ -629,9 +637,21 @@ def transport_stream(stepper, x, p3, t, charge, key_init, key, weight=None, lane
             refills += k
         if (held < 0).all():
             break
+        live = held >= 0
+        size = len(held)
+        while shrink and nxt >= n and size // shrink >= max(int(live.sum()), 1):
+            size //= shrink
+        if size < len(held):                     # live lanes first, finished ones (frozen) as padding
+            keep = np.r_[np.flatnonzero(live), np.flatnonzero(~live)][:size]
+            j = jnp.asarray(keep)
+            st = Lanes(*[a[j] for a in st])
+            held = held[keep]
+            shapes.append(size)
+        if progress and (c + 1) % progress == 0:
+            print(f"chunk {c + 1}: queued {n - nxt}, live {int((held >= 0).sum())} in {len(held)} lanes", flush=True)
     else:
         raise RuntimeError(f"{int((held >= 0).sum())} muons still live after {max_chunks} chunks")
     em = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
-    return fin, em, dict(chunks=c + 1, stream_weight=stream_weight(s), refills=refills,
-                         occupancy=float(fin["steps"].sum()) / ((c + 1) * chunk * nl),
+    return fin, em, dict(chunks=c + 1, stream_weight=stream_weight(s), refills=refills, lane_shapes=shapes,
+                         occupancy=float(fin["steps"].sum()) / lane_steps,
                          fates={FATES[i]: int((fin["fate"] == i).sum()) for i in range(len(FATES))})

@@ -55,13 +55,15 @@ def stepper(geom, s, box=BOX, b=(0.0, 0.0, 0.0), lib=None):
     return SC.Stepper(Uniform(b), DG.DeviceDSGeometry(geom, cell=100.0, reach=100.0), ph, box=box)
 
 
-def run_device(geom, s, x, p3, charge, box=BOX, b=(0.0, 0.0, 0.0), lib=None, seed=0, chunk=16, lanes=None, st=None):
+def run_device(geom, s, x, p3, charge, box=BOX, b=(0.0, 0.0, 0.0), lib=None, seed=0, chunk=16, lanes=None, st=None,
+               shrink=None):
     """transport of all muons at once, or transport_stream through `lanes` lanes; st: a Stepper to reuse (its
     compiled chunk with it)."""
     st = stepper(geom, s, box, b, lib) if st is None else st
     if lanes is not None:
         return SC.transport_stream(st, x, p3, np.zeros(len(x)), charge, jax.random.PRNGKey(seed),
-                                   jax.random.PRNGKey(seed + 1), lanes=lanes, chunk=chunk)
+                                   jax.random.PRNGKey(seed + 1), lanes=lanes, chunk=chunk,
+                                   shrink=shrink)
     lanes = SC.initial(jax.random.PRNGKey(seed), x, p3, np.zeros(len(x)), charge, s=s)
     return SC.transport(st, lanes, jax.random.PRNGKey(seed + 1), chunk=chunk)
 
@@ -83,9 +85,9 @@ def per_muon(proc, weight, mu, n, name, weighted):
     return np.bincount(mu[k], weights=weight[k] if weighted else None, minlength=n)[:n]
 
 
-def compare_slab(n_dev, n_ref, tkin, scheme, lib, fluct=False, lanes=None):
+def compare_slab(n_dev, n_ref, tkin, scheme, lib, fluct=False, lanes=None, shrink=None):
     s = SC.Settings(scheme=scheme, decays=False, msc="none", fluct=fluct, slots=256, buffer=1 << 18)
-    fin, em, info = run_device(slab_geometry(), s, *straight(n_dev, tkin), lib=lib, lanes=lanes)
+    fin, em, info = run_device(slab_geometry(), s, *straight(n_dev, tkin), lib=lib, lanes=lanes, shrink=shrink)
     assert info["fates"]["exited"] == n_dev, info
     assert fin["waits"].sum() == 0
     ref = run_reference(n_ref, tkin, scheme, lib, fluct=fluct)
@@ -116,10 +118,13 @@ def test_slab_analog_quick(ci_lib):
     compare_slab(200, 200, 3e3, "analog", ci_lib)
 
 
-def test_stream_slab_against_reference(ci_lib):
-    """Refilled lanes give the reference's secondaries and loss: 200 muons through 48 lanes."""
-    fin, em, info = compare_slab(200, 200, 3e3, "analog", ci_lib, lanes=48)
+@pytest.mark.parametrize("shrink", [None, 4])
+def test_stream_slab_against_reference(ci_lib, shrink):
+    """Refilled lanes give the reference's secondaries and loss: 200 muons through 48 lanes (with shrink: the
+    drain gathered into 12 and 3 lanes)."""
+    fin, em, info = compare_slab(200, 200, 3e3, "analog", ci_lib, lanes=48, shrink=shrink)
     assert info["refills"] == 152
+    assert (len(info["lane_shapes"]) > 1) == (shrink is not None), info["lane_shapes"]
     assert set(np.unique(em["mu"])) <= set(range(200)) and np.all(fin["mu"] == np.arange(200))
 
 
@@ -160,6 +165,12 @@ def test_stream_refills_straight_lines_in_vacuum():
         np.testing.assert_allclose(fb[k], fa[k], rtol=1e-12, atol=1e-9, err_msg=k)
     occ_all = fa["steps"].sum() / (ia["chunks"] * 8 * n)
     assert ib["occupancy"] > occ_all
+    fc, ec, ic = run_device(None, s, np.zeros((n, 3)), p3, q, chunk=8, lanes=8, st=st, shrink=2)
+    assert ic["lane_shapes"][0] == 8 and len(ic["lane_shapes"]) > 1 and ec["ke"].size == 0
+    np.testing.assert_array_equal(fc["mu"], np.arange(n))
+    np.testing.assert_array_equal(fc["steps"], fa["steps"])
+    for k in ("x", "u", "t", "path", "tkin"):
+        np.testing.assert_allclose(fc[k], fa[k], rtol=1e-12, atol=1e-9, err_msg=k)
 
 
 @pytest.mark.slow
