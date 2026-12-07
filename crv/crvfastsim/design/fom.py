@@ -86,9 +86,14 @@ class FomConfig:
                                # slope or cluster-PE cuts (k-of-N only), "slope:T3=-6:6" = a wider window, "corrected"
                                # = finder_x_correction (a diagnostic), "line" / "stock" = that slope test
     finder_slope_test: str = "stock"   # the finder's slope test (veto.finder_factor slope_test): "stock" = Offline's
-                                       # consecutive-slope window and spread cuts on the hit counters' centres; "line"
+                                       # consecutive-slope window and spread cuts on the hit counters' centres, over
+                                       # every k-layer combination of hits per read-out side; "line"
                                        # = one straight line through every hit counter with its slope in the window
                                        # (the slope cut fixed for layers that do not step uniformly)
+    finder_hit_frac: float = None   # stock slope test: a crossed counter end is a finder hit if its expected PE is
+                                    # >= this x the layer's PE threshold (the layer's most-lit end always is); None =
+                                    # time_window.candidate_min_frac, else veto.TimeWindowConfig's (0.5); 0 = every
+                                    # end with light (veto.finder_factor candidate_min_frac)
 
 
 def proxy_entry_t(origin, direction, proxy=PROXY):
@@ -526,6 +531,8 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
                   for s, nm in enumerate(names)])
     fcfg = (finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows, parent,
                           cfg.finder_slope_test) if cfg.finder_cuts else None)
+    if fcfg is not None and cfg.finder_hit_frac is not None:
+        fcfg["candidate_min_frac"] = float(cfg.finder_hit_frac)
     gidx = V.group_index(names, groups)
     tcfg = None if tw is None else timing_config(dg, ctx.cuts, idx, pos, muons, tm, tv, groups, tw,
                                                  cfg.prism_finder_positions)
@@ -555,6 +562,8 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
                              "finder_slope_test is line")
         fa = finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions,
                            tuple((sec, a, b) for sec, (a, b) in sw.items()), parent, test)
+        if cfg.finder_hit_frac is not None:
+            fa["candidate_min_frac"] = float(cfg.finder_hit_frac)
         if w["corrected"]:
             fa["x_corr"] = finder_x_correction(dg, ctx.counters, parent)
         if w["nospread"]:
