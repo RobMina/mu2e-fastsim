@@ -26,6 +26,11 @@ from mu2efastsim import eloss, materials
 from mu2efastsim import world as world_mod
 
 CRV_PREFIX = ("CRS",)
+# tube volumes the shell model leaves out (with their daughters): the straws and wires (thousands of thin tubes, tracker
+# fastsim's own) and the calorimeter mother (boxes and boolean solids the shell model cannot hold; its crystals and
+# plates come from the box pieces, as in tracker fastsim's INTERIOR_SKIP)
+TUBE_SKIP = ("TrackerStraw", "TrackerWire", "CalorimeterMother")
+AFFECT = ("material", "all")
 _GDML_MATS = {}
 
 
@@ -331,6 +336,8 @@ class BelowConfig:
     f_min: float = 0.02
     sy_min_mm: float = 2.0
     tubes: bool = False          # also the tube / polycone shells (the DS region); the stock chain has none
+    tube_skip: tuple = TUBE_SKIP  # tube volumes dropped with their daughters (tracker straws, calorimeter)
+    affect: str = "material"     # replicas for: "material" (affected(): enough material met) or "all" muons
 
 
 def config(gdml, replicas=0):
@@ -471,7 +478,8 @@ def world_key(muons, cfg, dg):
         a = np.ascontiguousarray(np.asarray(muons[k], np.float64))
         h.update(f"{k}{a.shape}".encode())
         h.update(a.tobytes())
-    h.update(repr((cfg.margin_mm, cfg.crv_pad_mm, cfg.step_mm, cfg.tubes)).encode())
+    h.update(repr((cfg.margin_mm, cfg.crv_pad_mm, cfg.step_mm, cfg.tubes) +
+                  ((cfg.tube_skip,) if cfg.tubes else ())).encode())
     with open(cfg.gdml, "rb") as f:
         for c in iter(lambda: f.read(1 << 22), b""):
             h.update(c)
@@ -493,7 +501,7 @@ def build_world(muons, cfg, dg, cache_dir=None, log=None, chunk=50_000):
     n = len(o)
     blo, bhi = bars_box(dg, cfg.margin_mm)
     y_plane = float(o[:, 1].max()) + 1.0 if n else 0.0
-    bw = BelowWorld(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes)
+    bw = BelowWorld(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
     mats = tuple(bw.mats)
     mid = {m: i for i, m in enumerate(mats)}
     t_end = np.minimum(_t_end(dg, o, d, cfg.crv_pad_mm), exit_t(o, d, blo, bhi))
@@ -576,9 +584,12 @@ def build_replicas(muons, cfg, dg, cache_dir=None, log=None):
     p = np.asarray(muons["p"], np.float64)
     blo, bhi = bars_box(dg, cfg.margin_mm)
     y_plane = float(o[:, 1].max()) + 1.0 if len(o) else 0.0
-    bw = BelowWorld(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes)
+    bw = BelowWorld(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
     lo, hi = bars_box(dg, cfg.crv_pad_mm)
-    aff = np.flatnonzero(affected(bw, o, d, p, lo, hi, cfg.f_min, cfg.sy_min_mm))
+    if cfg.affect not in AFFECT:
+        raise ValueError(f"below affect {cfg.affect!r}: expected one of {AFFECT}")
+    aff = np.arange(len(p)) if cfg.affect == "all" else \
+        np.flatnonzero(affected(bw, o, d, p, lo, hi, cfg.f_min, cfg.sy_min_mm))
     if log:
         log(f"below: {len(aff)} of {len(p)} muons affected ({bw.n_pieces} pieces, materials {bw.mats})")
     R = int(cfg.replicas)
