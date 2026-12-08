@@ -395,6 +395,8 @@ def test_jax_crossings_of_replica_segments(counters, dtype):
     assert not tv.straight and len(tv.t0) > tv.n_rep           # several segments per replica
     a = BL.crossings(dg, tv, dtype, "numpy")
     b = BL.crossings(dg, tv, dtype, "jax")
+    c = BL.crossings(dg, tv, dtype)                             # default "auto": jax on replica segments
+    np.testing.assert_array_equal(b[0], c[0])
     assert len(a[0]) > 500
     np.testing.assert_array_equal(a[0], b[0])
     np.testing.assert_array_equal(a[1], b[1])
@@ -408,10 +410,11 @@ def test_jax_backend_scores_the_same(counters, dtype):
     mu = {k: mb[k] for k in ("origin", "direction", "p")}
     ctx = _ctx(counters)
     for m in (mu, mb):                                          # straight lines, then the scattered replicas
-        a = F.evaluate(M.Design(), m, ctx, F.FomConfig(), dtype=dtype)
-        b = F.evaluate(M.Design(), m, ctx, F.FomConfig(crossings_backend="jax"), dtype=dtype)
-        for k in ("inefficiency", "inefficiency_covered", "uncovered_fraction", "stopped_fraction", "n_crossings"):
-            assert b[k] == a[k], k
+        a = F.evaluate(M.Design(), m, ctx, F.FomConfig(crossings_backend="numpy"), dtype=dtype)
+        for be in ("jax", "auto"):
+            b = F.evaluate(M.Design(), m, ctx, F.FomConfig(crossings_backend=be), dtype=dtype)
+            for k in ("inefficiency", "inefficiency_covered", "uncovered_fraction", "stopped_fraction", "n_crossings"):
+                assert b[k] == a[k], (be, k)
 
 
 def test_replicas_are_the_default_below_model(tmp_path):

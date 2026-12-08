@@ -658,15 +658,18 @@ def track_view(muons):
                      F.proxy_hits(o, d)[rep_muon])
 
 
-CROSSINGS_BACKENDS = ("numpy", "jax")
+CROSSINGS_BACKENDS = ("auto", "numpy", "jax")
 
 
-def crossings(dg, tv, dtype, backend="numpy"):
+def crossings(dg, tv, dtype, backend="auto"):
     """veto.sector_crossings on the view's lines, rows outside their segment's window dropped. backend "jax": the
-    slab, window and compaction on the device (segments_jax.sector_crossings; the same rows)."""
+    slab, window and compaction on the device (segments_jax.sector_crossings; the same rows); "auto": jax on a view
+    with replica segments (several times faster there), numpy on straight lines (no gain)."""
     from . import veto as V
     if backend not in CROSSINGS_BACKENDS:
         raise ValueError(f"crossings backend {backend!r}: expected one of {CROSSINGS_BACKENDS}")
+    if backend == "auto":
+        backend = "numpy" if tv.straight else "jax"
     if backend == "jax":
         from . import segments_jax as SJ
         idx, pos = SJ.sector_crossings(dg, tv.origin, tv.direction, None if tv.straight else tv.t0,

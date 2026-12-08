@@ -112,7 +112,9 @@ the design, so it is built once per sample and cached (`$CRVFS_BELOW_CACHE` or t
   No scattering.
 `FomConfig.crossings_backend` "jax" finds the bar crossings of the lines and replica segments on the JAX device
 (`segments_jax`: slab and time window per sector on the device, exact rows rebuilt on the host); it gives the same
-rows as "numpy" (`veto.sector_crossings`) in float32 and float64.
+rows as "numpy" (`veto.sector_crossings`) in float32 and float64. The default "auto" uses jax for replicas (crossings
+about 8x (float64) to 16x (float32) faster on one CPU core, the whole replica scoring about 1.7x) and numpy for
+straight lines (no gain). With replicas the scoring is then led by the time-window factor (`veto.p_miss`).
 `rank` keeps the boolean live flag (live weight >= 0.5).
 Kit param `below` (UVA route): empty = no material; `run2_v10` = the stock Run 2 GDML at
 `<crv_design data>/geometry/mu2e_run2_v10.gdml` (`kit_task.BELOW_GDML`), sha256-pinned at submit like the sample;
