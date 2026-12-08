@@ -77,6 +77,8 @@ class FomConfig:
     below: object = None   # below.BelowConfig: material between the MSC plane and the bars (the stock tier-1 chain:
                            # straggled loss, range-out, Highland at material centroids) as replica tracks of the
                            # affected muons; None = straight lines from the MSC plane (no material below it)
+    crossings_backend: str = "numpy"   # bar crossings of the lines and replica segments: "numpy" (veto.sector_crossings)
+                                       # or "jax" (segments_jax: slab and window on the device; the same rows)
 
 
 def attach_below(muons, cfg, dg0, cache_dir=None, log=None):
@@ -405,7 +407,7 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     o1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_o1)
     from . import below as BL
     tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
-    idx, pos = BL.crossings(dg, tv, dtype)
+    idx, pos = BL.crossings(dg, tv, dtype, cfg.crossings_backend)
     rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range)   # the stack: rows reached, sub-tracks
     idx_u = idx[rc.uniq]
     lines = muons if tv.straight else dict(origin=tv.origin, direction=tv.direction)

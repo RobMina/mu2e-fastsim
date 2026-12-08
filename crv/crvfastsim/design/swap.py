@@ -559,7 +559,7 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
     grp = groups(sw, cfg.coincidence_groups)
     o1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_o1)
     tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
-    idx, pos = BL.crossings(dg, tv, dtype)
+    idx, pos = BL.crossings(dg, tv, dtype, cfg.crossings_backend)
     rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range)   # the stack: rows reached, sub-tracks
     idx_u = idx[rc.uniq]
     lines = muons if tv.straight else dict(origin=tv.origin, direction=tv.direction)

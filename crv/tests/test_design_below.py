@@ -346,3 +346,69 @@ def test_affected_only_where_material_is_met():
     lo, hi = np.array([-5000.0, -2000.0, -5000.0]), np.array([5000.0, 1.0, 5000.0])
     aff = BL.affected(bw, o, d, np.array([3000.0, 3000.0]), lo, hi, 0.02, 2.0)
     np.testing.assert_array_equal(aff, [True, False])
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# crossings backend "jax" (segments_jax): the rows of the numpy path
+
+def _scattered(counters, n=600, seed=11):
+    """Muons scattered in a concrete slab above the counters (several segments per replica): (dg, muons with
+    'below', their track view)."""
+    mu = _muons(n)
+    bw = SlabWorld(4000.0, 5000.0)                              # 1 m of concrete between the start and the bars
+    dg = M.build(M.Design(), counters)
+    lo, hi = BL.bars_box(dg, 1000.0)
+    R = 3
+    o, d, p = (np.repeat(mu[k], R, 0) for k in ("origin", "direction", "p"))
+    seg, _, _, _ = BL.transport_replicas(np.random.default_rng(seed), bw, o, d, p, lo, hi, step=250.0)
+    mb = _with(mu, BL.Replicas(n, R, np.arange(n), *seg))
+    return dg, mb, BL.track_view(mb)
+
+
+def _rows(idx, pos):
+    o = np.lexsort((idx[:, 1], idx[:, 0]))
+    return idx[o], pos[o]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("design", ["rect", "tri"])
+def test_jax_crossings_are_the_numpy_rows(counters, dtype, design):
+    from crvfastsim.design import segments_jax as SJ
+    des = M.Design() if design == "rect" else M.Design(n_layers=4, thickness=30.0, width=42.38, profile="triangle")
+    dg = M.build(des, counters)
+    mu = _muons(3000)
+    a = V.sector_crossings(dg, mu["origin"], mu["direction"], dtype)
+    b = SJ.sector_crossings(dg, mu["origin"], mu["direction"], dtype=dtype)
+    assert len(a[0]) > 1000
+    np.testing.assert_array_equal(a[0], b[0])                  # same rows in the same order
+    np.testing.assert_array_equal(a[1], b[1])
+    assert b[1].dtype == np.dtype(dtype)
+    # forced overflow: the lines with more candidates than the capacity go to the numpy path
+    c = SJ.sector_crossings(dg, mu["origin"], mu["direction"], dtype=dtype, capacity=1)
+    np.testing.assert_array_equal(_rows(*a)[0], _rows(*c)[0])
+    np.testing.assert_array_equal(_rows(*a)[1], _rows(*c)[1])
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_jax_crossings_of_replica_segments(counters, dtype):
+    dg, _, tv = _scattered(counters)
+    assert not tv.straight and len(tv.t0) > tv.n_rep           # several segments per replica
+    a = BL.crossings(dg, tv, dtype, "numpy")
+    b = BL.crossings(dg, tv, dtype, "jax")
+    assert len(a[0]) > 500
+    np.testing.assert_array_equal(a[0], b[0])
+    np.testing.assert_array_equal(a[1], b[1])
+    with pytest.raises(ValueError):
+        BL.crossings(dg, tv, dtype, "cuda")
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_jax_backend_scores_the_same(counters, dtype):
+    _, mb, _ = _scattered(counters, n=400)
+    mu = {k: mb[k] for k in ("origin", "direction", "p")}
+    ctx = _ctx(counters)
+    for m in (mu, mb):                                          # straight lines, then the scattered replicas
+        a = F.evaluate(M.Design(), m, ctx, F.FomConfig(), dtype=dtype)
+        b = F.evaluate(M.Design(), m, ctx, F.FomConfig(crossings_backend="jax"), dtype=dtype)
+        for k in ("inefficiency", "inefficiency_covered", "uncovered_fraction", "stopped_fraction", "n_crossings"):
+            assert b[k] == a[k], k
