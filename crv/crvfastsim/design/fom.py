@@ -77,8 +77,9 @@ class FomConfig:
     below: object = None   # below.BelowConfig: material between the MSC plane and the bars (the stock tier-1 chain:
                            # straggled loss, range-out, Highland at material centroids) as replica tracks of the
                            # affected muons; None = straight lines from the MSC plane (no material below it)
-    crossings_backend: str = "numpy"   # bar crossings of the lines and replica segments: "numpy" (veto.sector_crossings)
-                                       # or "jax" (segments_jax: slab and window on the device; the same rows)
+    crossings_backend: str = "numpy"   # bar crossings of the lines and replica segments: "numpy"
+                                       # (veto.sector_crossings) or "jax" (segments_jax: slab and window on the
+                                       # device; the same rows)
 
 
 def attach_below(muons, cfg, dg0, cache_dir=None, log=None):

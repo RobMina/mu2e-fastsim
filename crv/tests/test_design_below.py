@@ -412,3 +412,14 @@ def test_jax_backend_scores_the_same(counters, dtype):
         b = F.evaluate(M.Design(), m, ctx, F.FomConfig(crossings_backend="jax"), dtype=dtype)
         for k in ("inefficiency", "inefficiency_covered", "uncovered_fraction", "stopped_fraction", "n_crossings"):
             assert b[k] == a[k], k
+
+
+def test_replicas_are_the_default_below_model(tmp_path):
+    from crvfastsim.design import kit_task as K
+    g = tmp_path / "w.gdml"
+    g.write_text("<gdml/>")
+    assert K.BELOW_REPLICAS == BL.REPLICAS
+    c = BL.config(str(g))
+    assert (c.mode, c.replicas, c.tubes, c.affect) == ("replicas", BL.REPLICAS, False, "material")
+    assert BL.config(str(g), 0).mode == "range"
+    assert K.below_config(str(g)).mode == "replicas" and K.below_config("") is None

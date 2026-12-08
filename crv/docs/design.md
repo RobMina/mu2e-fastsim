@@ -98,18 +98,25 @@ adds that material as the stock tier-1 chain sees it (`transport.load_below`): t
 the CRV bars' box plus a margin, CRV volumes excluded; materials without fastsim constants are built from their GDML
 `<material>` block (density, mean excitation energy, element fractions) instead of the stock loader's concrete. It does not depend on
 the design, so it is built once per sample and cached (`$CRVFS_BELOW_CACHE` or the nominal cache dir). Two modes:
-- `range` (default): the material along each straight line in 500 mm steps, each material at its centroid
-  (`below.build_world`), joins the stack in the same range-out chain: a muon that stops in the concrete between two
-  sectors fires only the sectors before it, and one that stops before the CE-like region is not counted. No
-  scattering.
-- `replicas` (`--below-replicas R`): muons whose line meets enough material get R material-only transports with
-  straggled loss and Highland scattering at each step's x/X0 centroid (`below.transport_replicas`, as
+- `replicas` (default, `--below-replicas R`, R = 16): muons whose line meets enough material get R material-only
+  transports with straggled loss and Highland scattering at each step's x/X0 centroid (`below.transport_replicas`, as
   `transport.scattered_crossings` treats a gap); every design scores the replicas as extra lines, and a muon's P_miss
-  is the mean over its live replicas. R times the lines of those muons: for studies of the scattering.
+  is the mean over its live replicas. Scattering moves lines onto counters they missed and, more often in Run 2, off
+  counters at sector edges. Toggles (`BelowConfig`): `affect` "material" (default: lines whose straight path loses at
+  least `f_min` of their range or scatters by at least `sy_min_mm`) or "all"; `tubes` (default off) adds the tube and
+  polycone shells of the DS region (`tube_skip` drops the straws, wires and calorimeter) at about 14 times the replica
+  build cost, with no significant change in the coincidence; `step_mm` 500 (250 changes nothing significant).
+- `range` (`--below-replicas 0`): the material along each straight line in 500 mm steps, each material at its
+  centroid (`below.build_world`), joins the stack in the same range-out chain: a muon that stops in the concrete
+  between two sectors fires only the sectors before it, and one that stops before the CE-like region is not counted.
+  No scattering.
+`FomConfig.crossings_backend` "jax" finds the bar crossings of the lines and replica segments on the JAX device
+(`segments_jax`: slab and time window per sector on the device, exact rows rebuilt on the host); it gives the same
+rows as "numpy" (`veto.sector_crossings`) in float32 and float64.
 `rank` keeps the boolean live flag (live weight >= 0.5).
 Kit param `below` (UVA route): empty = no material; `run2_v10` = the stock Run 2 GDML at
 `<crv_design data>/geometry/mu2e_run2_v10.gdml` (`kit_task.BELOW_GDML`), sha256-pinned at submit like the sample;
-the job caches the world path beside the nominal cache, so a campaign builds it once (mode range only).
+the job caches the replicas (or the world path) beside the nominal cache, so a campaign builds them once.
 The P_coinc of a sector also carries the finder's slope window and minimum cluster PE (`veto.finder_factor`).
 
 ### Device sample (`device_sample.py`, `entry_jax.py`)

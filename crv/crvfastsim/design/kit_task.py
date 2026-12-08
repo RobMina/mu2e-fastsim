@@ -111,9 +111,10 @@ DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "i
 # dev10m/dev60m: device CRY Run 2 + device overburden (design.device_sample, float64), 10M / 60M CRY events
 SAMPLES = {"run2_ce_proxy_v1": "run2_ce_proxy_v1.npz", "run2_ce_entry_v1": "run2_ce_entry_v1.npz",
            "run2_ce_entry_dev10m_v1": "run2_ce_entry_dev10m_v1.npz", "run2_ce_entry_dev60m_v1": "run2_ce_entry_dev60m_v1.npz"}
-# the material between the MSC plane and the bars (FomConfig.below, mode range): param below names the geometry, a GDML
-# file under the endpoint's crv_design data dir (UVA route only); empty = straight lines below the plane
+# the material between the MSC plane and the bars (FomConfig.below, scattered replicas): param below names the geometry,
+# a GDML file under the endpoint's crv_design data dir (UVA route only); empty = straight lines below the plane
 BELOW_GDML = {"run2_v10": "geometry/mu2e_run2_v10.gdml"}
+BELOW_REPLICAS = 16   # replicas per affected muon (below.REPLICAS; kept here so the CLI does not import below)
 # sha256 of each sample file, for the mounted (EAF) route, which has no endpoint shell to fingerprint it at submit:
 # the job checks its file against this pin (the Slurm route pins the fingerprint it takes at submit instead)
 SAMPLE_SHA256 = {"run2_ce_proxy_v1": "d89093f32a1b0b9104d8d5c2c6718f975bf90f97fb1be65761e5d74b1cd10868",
@@ -331,7 +332,7 @@ def coincidence_groups(mode, counters):
     return fom.sector_type_groups(counters)
 
 
-def below_config(gdml, replicas=0):
+def below_config(gdml, replicas=BELOW_REPLICAS):
     """fom.FomConfig.below from --below-gdml / --below-replicas: None when no GDML is given."""
     if not gdml:
         return None
@@ -408,9 +409,9 @@ def run(argv=None):
                    help="native tables: optical-model scale (default optics.V6_OVER_CURRENT)")
     p.add_argument("--below-gdml", default="", help="model the material between the MSC plane and the bars "
                    "(FomConfig.below) from this GDML; empty = straight lines below the plane")
-    p.add_argument("--below-replicas", type=int, default=0, help="with --below-gdml: 0 = the material on the straight "
-                   "lines as range-out (mode range); R > 0 = R scattered replica tracks per affected muon "
-                   "(mode replicas)")
+    p.add_argument("--below-replicas", type=int, default=BELOW_REPLICAS,
+                   help="with --below-gdml: R > 0 = R scattered replica tracks per affected muon (mode replicas, the "
+                   "default); 0 = the material on the straight lines as range-out, no scattering (mode range)")
     p.add_argument("--swap", nargs="*", default=[], help="module swap params KEY=VALUE (swap_modules, n_swap, rep_*)")
     a = p.parse_args(argv)
     sw = swap_dict(a.swap)

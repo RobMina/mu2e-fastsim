@@ -31,6 +31,7 @@ CRV_PREFIX = ("CRS",)
 # plates come from the box pieces, as in tracker fastsim's INTERIOR_SKIP)
 TUBE_SKIP = ("TrackerStraw", "TrackerWire", "CalorimeterMother")
 AFFECT = ("material", "all")
+REPLICAS = 16   # default replicas per affected muon (config, --below-replicas)
 _GDML_MATS = {}
 
 
@@ -340,9 +341,10 @@ class BelowConfig:
     affect: str = "material"     # replicas for: "material" (affected(): enough material met) or "all" muons
 
 
-def config(gdml, replicas=0):
-    """BelowConfig for a GDML path (None when empty): mode "range", or "replicas" with `replicas` > 0. The GDML is
-    identified by its content in the cache key, not by its path."""
+def config(gdml, replicas=REPLICAS):
+    """BelowConfig for a GDML path (None when empty): mode "replicas" with `replicas` > 0 (the default: the below-plane
+    scattering model), mode "range" (straight lines, no scattering) with 0. The GDML is identified by its content in the
+    cache key, not by its path."""
     if not gdml:
         return None
     if replicas > 0:

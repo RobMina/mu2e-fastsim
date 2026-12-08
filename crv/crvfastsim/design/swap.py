@@ -945,9 +945,9 @@ def _common(p):
                    help="search of swapped modules not grouped with their parent (module docstring)")
     p.add_argument("--below-gdml", default="", help="model the material between the MSC plane and the bars "
                    "(FomConfig.below) from this GDML; empty = straight lines below the plane")
-    p.add_argument("--below-replicas", type=int, default=0, help="with --below-gdml: 0 = the material on the straight "
-                   "lines as range-out (mode range); R > 0 = R scattered replica tracks per affected muon "
-                   "(mode replicas)")
+    p.add_argument("--below-replicas", type=int, default=BL.REPLICAS,
+                   help="with --below-gdml: R > 0 = R scattered replica tracks per affected muon (mode replicas, the "
+                   "default); 0 = the material on the straight lines as range-out, no scattering (mode range)")
     p.add_argument("--out", required=True)
 
 
