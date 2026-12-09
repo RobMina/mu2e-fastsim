@@ -124,9 +124,15 @@ the crossings, the stack, the light and the time window.
 Kit param `below` (UVA route): empty = no material; `run2_v10` = the stock Run 2 GDML at
 `<crv_design data>/geometry/mu2e_run2_v10.gdml` (`kit_task.BELOW_GDML`), sha256-pinned at submit like the sample;
 kit param `below_replicas` (default 16; 0 = mode range) sets the replicas, and the job caches them (or the world
-path) beside the nominal cache, so a campaign builds them once. A replica point scores at most 50,000 muons (25,000
-with prisms; larger samples need `max_muons`), and its request grows with its muons from measured kit jobs
-(`kit_task.below_resources`: about 1.5 GB + 0.8 GB per 1,000 muons and up to 50 ms per muon cold, with 1.5x headroom).
+path) beside the nominal cache, so a campaign builds them once. Scoring runs in blocks of `FomConfig.block_muons`
+muons (default 5,000; 0 = all at once): crossings, stack, light and P_miss of one block at a time, joined per muon.
+Every per-muon value depends on the muon alone (its own time-sample keys, stack weights and replicas), so the result is
+the one-call result exactly, and memory no longer grows with the sample beyond the stored replicas (about 15 MB per
+1,000 muons at R = 16). The replica build likewise transports 50,000 affected muons at a time (`below.BUILD_BLOCK`;
+block i > 0 draws from the stream (seed, i), so a sample of one block keeps its replicas and cache key). A replica
+point's request comes from measured kit jobs (`kit_task.below_resources`: about 1.5 GB + 0.9 GB per 1,000 muons of a
+block + 25 MB per 1,000 muons of the sample, swap +0.5 GB, and up to 50 ms per muon cold, with 1.5x headroom; prisms
+twice the block term and time). The time still grows with the muons.
 The P_coinc of a sector also carries the finder's slope window and minimum cluster PE (`veto.finder_factor`).
 
 ### Device sample (`device_sample.py`, `entry_jax.py`)

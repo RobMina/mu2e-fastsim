@@ -352,6 +352,11 @@ def config(gdml, replicas=REPLICAS):
     return BelowConfig(gdml=os.path.abspath(gdml))
 
 
+def _sorted(a):
+    a = np.asarray(a)
+    return len(a) < 2 or bool((a[1:] >= a[:-1]).all())
+
+
 @dataclass
 class Replicas:
     """Material-only replicas of the affected muons of a sample (positions `aff` in the sample, R each): segments
@@ -387,6 +392,17 @@ class Replicas:
         s, sr = s[o], sr[o]
         return Replicas(len(sel), self.R, new_aff, sr, self.start[s], self.direction[s], self.length[s], self.p[s],
                         self.offset[s])
+
+    def block(self, a, b):
+        """subset(range(a, b)) without a pass over every segment: affected muons and segments are in order (as
+        build_replicas and subset leave them), so the block's are a contiguous run."""
+        if not (_sorted(self.aff) and _sorted(self.seg_rep)):
+            return self.subset(np.arange(a, b))
+        k0, k1 = np.searchsorted(self.aff, [a, b])
+        s0, s1 = np.searchsorted(self.seg_rep, [k0 * self.R, k1 * self.R])
+        s = slice(s0, s1)
+        return Replicas(b - a, self.R, self.aff[k0:k1] - a, self.seg_rep[s] - k0 * self.R, self.start[s],
+                        self.direction[s], self.length[s], self.p[s], self.offset[s])
 
     def save(self, path):
         np.savez(path, n=self.n, R=self.R, aff=self.aff, seg_rep=self.seg_rep, start=self.start,
@@ -449,6 +465,14 @@ class WorldPath:
         o = np.lexsort((self.t[k], nm))
         k = k[o]
         return WorldPath(len(sel), self.mats, nm[o], self.t[k], self.L[k], self.mat[k], self.defs)
+
+    def block(self, a, b):
+        """subset(range(a, b)): elements are sorted by muon, so the block's are a contiguous run."""
+        if not _sorted(self.muon):
+            return self.subset(np.arange(a, b))
+        e0, e1 = np.searchsorted(self.muon, [a, b])
+        e = slice(e0, e1)
+        return WorldPath(b - a, self.mats, self.muon[e] - a, self.t[e], self.L[e], self.mat[e], self.defs)
 
     def save(self, path):
         np.savez(path, n=self.n, mats=np.array(self.mats), muon=self.muon, t=self.t, L=self.L, mat=self.mat,
@@ -561,6 +585,8 @@ def affected(bw, origin, direction, p, lo, hi, f_min, sy_min, chunk=100_000):
 
 def replicas_key(muons, cfg, dg):
     h = hashlib.sha256(b"below-replicas-v1")
+    if len(muons["p"]) > BUILD_BLOCK:         # blocks after the first draw from their own streams
+        h.update(f"build-block{BUILD_BLOCK}".encode())
     for k in ("origin", "direction", "p"):
         a = np.ascontiguousarray(np.asarray(muons[k], np.float64))
         h.update(f"{k}{a.shape}".encode())
@@ -573,6 +599,10 @@ def replicas_key(muons, cfg, dg):
     with open(os.path.abspath(__file__), "rb") as f:
         h.update(f.read())
     return h.hexdigest()[:32]
+
+
+BUILD_BLOCK = 50_000   # affected muons transported together (block i > 0: rng seeded (seed, i)); a sample with
+                       # fewer gets the replicas of one call
 
 
 def build_replicas(muons, cfg, dg, cache_dir=None, log=None):
@@ -595,9 +625,17 @@ def build_replicas(muons, cfg, dg, cache_dir=None, log=None):
     if log:
         log(f"below: {len(aff)} of {len(p)} muons affected ({bw.n_pieces} pieces, materials {bw.mats})")
     R = int(cfg.replicas)
-    rng = np.random.default_rng(cfg.seed)
-    ro, rd, rp = np.repeat(o[aff], R, 0), np.repeat(d[aff], R, 0), np.repeat(p[aff], R)
-    seg, _, _, _ = transport_replicas(rng, bw, ro, rd, rp, lo, hi, step=cfg.step_mm)
+    parts = []
+    for i, a in enumerate(range(0, len(aff), BUILD_BLOCK)):   # blocks bound the transport's memory
+        ka = aff[a:a + BUILD_BLOCK]
+        rng = np.random.default_rng(cfg.seed if i == 0 else [cfg.seed, i])
+        ro, rd, rp = np.repeat(o[ka], R, 0), np.repeat(d[ka], R, 0), np.repeat(p[ka], R)
+        seg, _, _, _ = transport_replicas(rng, bw, ro, rd, rp, lo, hi, step=cfg.step_mm)
+        parts.append((seg[0] + a * R,) + tuple(seg[1:]))
+        if log and len(aff) > BUILD_BLOCK:
+            log(f"below: replicas of {min(a + BUILD_BLOCK, len(aff))} of {len(aff)} affected muons")
+    seg = tuple(np.concatenate([q[j] for q in parts]) for j in range(6)) if parts else \
+        (np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0), np.zeros(0), np.zeros(0))
     rep = Replicas(len(p), R, aff, *seg)
     if path:
         os.makedirs(cache_dir, exist_ok=True)

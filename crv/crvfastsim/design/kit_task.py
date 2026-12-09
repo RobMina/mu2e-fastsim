@@ -139,13 +139,14 @@ RESOURCES = dict(cores=2, mem_gb=8, gpus=0, gpu_type="", minutes=30)
 # prisms carry twice the counters: float64 scoring of the 885k-muon sample peaked at 13.5 GB (G1, 2026-12-01)
 RESOURCES_TRIANGLE = dict(RESOURCES, mem_gb=18)
 # below-plane replicas (below, below_replicas > 0): measured on 2 cores, R16, sector_type groups, stock time window,
-# float64, a cold job (it builds the replicas; later jobs load them): peak 12.9 GB / 5.7 min (14,968 entry muons),
-# 24.5 GB / 11.4 min (30,000 entry muons), 14.6 GB / 14.7 min (18,287 proxy lines), swap 17.5 GB / 13.3 min (20,000).
-# Memory ~1.5 GB + 0.8 GB per 1k muons (swap +1 GB), time up to 50 ms per muon; requested with 1.5x headroom,
-# prisms (twice the counters, not measured) at twice the per-muon terms. Points above the cap need max_muons.
-BELOW_GB = (1.5, 0.8, 1.0)          # GB: base, per 1k muons, swap extra
+# float64, a cold job (it builds the replicas; later jobs load them), muons scored in blocks of fom.BLOCK_MUONS:
+# peak 6.7 GB / 10.6 min (30,000 entry muons), 8.8 GB / 50.5 min (120,000), swap 6.5 GB / 15.0 min (20,000); one
+# call over all muons had peaked at 24.5 GB (30,000). Memory ~1.5 GB + 0.9 GB per 1k muons of one block + 25 MB per
+# 1k muons of the sample (the stored replicas) (swap +0.5 GB), time up to 50 ms per muon (14.7 min for 18,287 proxy
+# lines); requested with 1.5x headroom, prisms (twice the counters, not measured) at twice the block term and time.
+BELOW_GB = (1.5, 0.9, 0.025, 0.5)   # GB: base, per 1k muons of a block, per 1k muons of the sample, swap extra
+BELOW_BLOCK = 5000                  # fom.BLOCK_MUONS
 BELOW_MS_PER_MUON = 50.0
-BELOW_MAX_MUONS = 50_000            # rectangles; prisms half (memory ~63 GB requested at the cap)
 # a swap scores the stock CRV on the whole sample, then the muons crossing the swapped envelopes again
 RESOURCES_SWAP = dict(RESOURCES, mem_gb=16)
 
@@ -367,24 +368,14 @@ def below_replicas_on(p):
     return bool(p.get("below")) and int(p.get("below_replicas") or 0) > 0
 
 
-def check_below(p):
-    """below_replicas: the point's muons within the cap (BELOW_MAX_MUONS, half for prisms); raises ValueError."""
-    if not below_replicas_on(p):
-        return
-    cap = BELOW_MAX_MUONS // (2 if _prisms(p) else 1)
-    n = below_muons(p)
-    if n > cap:
-        raise ValueError(f"crv_design: below_replicas scores at most {cap} muons per point ({n} here): set max_muons "
-                         f"<= {cap} or below_replicas 0")
-
-
 def below_resources(p, base):
     """The request of a below_replicas point: base raised to the measured replica memory and cold-job time (with 1.5x
-    headroom) for its muons (below_muons)."""
+    headroom) for its muons (below_muons), scored in blocks of BELOW_BLOCK."""
     k = 2.0 if _prisms(p) else 1.0
     n = below_muons(p)
-    gb0, gb_k, gb_swap = BELOW_GB
-    mem = math.ceil(1.5 * (gb0 + k * gb_k * n / 1000 + (gb_swap if p.get("swap_modules") else 0.0)))
+    gb0, gb_block, gb_mu, gb_swap = BELOW_GB
+    mem = math.ceil(1.5 * (gb0 + k * gb_block * min(n, BELOW_BLOCK) / 1000 + gb_mu * n / 1000
+                           + (gb_swap if p.get("swap_modules") else 0.0)))
     minutes = math.ceil(1.5 * k * BELOW_MS_PER_MUON * n / 60_000 + 5)
     return dict(base, mem_gb=max(base["mem_gb"], mem), minutes=max(base["minutes"], minutes))
 

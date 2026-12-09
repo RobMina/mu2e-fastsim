@@ -550,10 +550,29 @@ def slot_view(sw, base):
 
 
 def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either"):
-    """P_miss per muon of a swapped (or stock: Swapped with no pseudo-sectors) design, as fom._score computes it;
-    ``mixed``: the search of pseudo-sectors not grouped with their parent (module docstring)."""
+    """P_miss per muon of a swapped (or stock: Swapped with no pseudo-sectors) design, as fom._score computes it, in
+    blocks of cfg.block_muons muons; ``mixed``: the search of pseudo-sectors not grouped with their parent (module
+    docstring)."""
     if mixed not in MIXED:
         raise ValueError(f"mixed must be one of {MIXED}")
+    parts = []
+    for b in F.muon_blocks(len(muons["p"]), cfg.block_muons):
+        sc = _score_block(sw, F.sub_muons(muons, b), ctx, cfg, dtype, ref_prism, mixed)
+        if len(sc.idx):
+            sc.idx[:, 0] += b.start
+        parts.append(sc)
+    if len(parts) == 1:
+        return parts[0]
+    lw = None
+    if any(sc.lw is not None for sc in parts):  # one block with replicas: live weights for all (as one call gives)
+        lw = np.concatenate([sc.lw if sc.lw is not None else (~sc.stopped).astype(float) for sc in parts])
+    return Scored(np.concatenate([sc.pm for sc in parts]), np.concatenate([sc.stopped for sc in parts]),
+                  np.concatenate([sc.top for sc in parts]), np.concatenate([sc.idx for sc in parts]),
+                  parts[0].names, lw)
+
+
+def _score_block(sw, muons, ctx, cfg, dtype, ref_prism, mixed):
+    """score on one block of muons."""
     dg = sw.dg
     ctx = context(ctx, sw)
     grp = groups(sw, cfg.coincidence_groups)
@@ -719,12 +738,7 @@ def crossing_rows(dg, sec, cen, hl, muons):
     return rows[:, 0].astype(np.int64), rows[:, 1].astype(np.int64)
 
 
-def _sub(muons, sel):
-    out = {k: np.asarray(muons[k])[sel] for k in ("origin", "direction", "p")}
-    for k in ("below", "world"):              # below-plane material (FomConfig.below)
-        if muons.get(k) is not None:
-            out[k] = muons[k].subset(sel)
-    return out
+_sub = F.sub_muons
 
 
 def cost_subset(dg, bars, absb, refl, density):

@@ -67,7 +67,6 @@ def validate(params: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(f"crv_design: {tuple(kit_task.WINDOW_SECTORS)} need a time_window")
     if p["below"] not in ("",) + tuple(kit_task.BELOW_GDML):
         raise ValueError(f"crv_design: below must be one of {sorted(kit_task.BELOW_GDML)} or empty")
-    kit_task.check_below(p)
     kit_task.check_swap(p)
     kit_task.remedy_words(p["place_remedies"])
     if p["place_remedies"] and not p["place_policy"]:

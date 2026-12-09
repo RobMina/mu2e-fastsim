@@ -365,18 +365,25 @@ def test_below_param(tmp_path):
         KT.mounted_resources({**SWAP, "below": "run2_v10"}, dict)
 
 
-def test_below_replicas_resources_and_cap():
-    """below_replicas points get the measured replica memory and time for their muons; above the cap they need
-    max_muons (or below_replicas 0, the straight-line material at the base request)."""
+def test_below_replicas_resources():
+    """below_replicas points get the replica memory and time measured with block scoring (memory nearly flat in the
+    muons) for their muons, at any sample size; below_replicas 0 keeps the base request."""
+    from crvfastsim.design import fom as F
+    assert KT.BELOW_BLOCK == F.BLOCK_MUONS
     base = KU.CrvDesignJob.resources(KU.validate({**P}))
     assert KU.CrvDesignJob.resources(KU.validate({**P, "below": "run2_v10", "below_replicas": 0})) == base
+    dev = {**P, "below": "run2_v10", "sample": "run2_ce_entry_dev10m_v1"}
+    for n, gb, minutes in ((30000, 6.7, 10.6), (120000, 8.8, 50.5)):            # measured cold jobs
+        r = KU.CrvDesignJob.resources(KU.validate({**dev, "max_muons": n}))
+        assert r.mem_gb == math.ceil(1.5 * (1.5 + 0.9 * 5 + 0.025 * n / 1000))
+        assert r.mem_gb >= 1.5 * gb and r.minutes >= 1.5 * minutes
     r = KU.CrvDesignJob.resources(KU.validate({**P, "below": "run2_v10"}))          # proxy sample, 18,287 muons
-    assert r.mem_gb == math.ceil(1.5 * (1.5 + 0.8 * 18.287)) and r.minutes == max(base.minutes, math.ceil(1.5 * 50 * 18287 / 60000 + 5))
-    assert r.mem_gb > 1.5 * 14.6 and r.minutes > 1.5 * 14.7                     # above the measured cold job
+    assert r.minutes == max(base.minutes, math.ceil(1.5 * 50 * 18287 / 60000 + 5)) and r.minutes > 1.5 * 14.7
     s = KU.CrvDesignJob.resources(KU.validate({**SWAP, "below": "run2_v10", "max_muons": 20000}))
-    assert s.mem_gb > 1.5 * 17.5 and s.minutes > 13.3
-    with pytest.raises(ValueError, match="max_muons"):
-        KU.validate({**SWAP, "below": "run2_v10"})                              # 885k muons
-    KU.validate({**SWAP, "below": "run2_v10", "below_replicas": 0})
-    with pytest.raises(ValueError, match="at most 25000"):
-        KU.validate({**TRI, "below": "run2_v10", "sample": "run2_ce_entry_dev10m_v1", "max_muons": 30000})
+    assert s.mem_gb >= 1.5 * 6.5 and s.minutes >= 1.5 * 15.0
+    full = KU.CrvDesignJob.resources(KU.validate({**SWAP, "below": "run2_v10"}))  # 885k muons: no cap
+    assert full.mem_gb == math.ceil(1.5 * (1.5 + 4.5 + 0.025 * 885.295 + 0.5)) < 64
+    t = KU.CrvDesignJob.resources(KU.validate({**TRI, "below": "run2_v10", "sample": "run2_ce_entry_dev10m_v1",
+                                               "max_muons": 30000}))
+    assert t.mem_gb >= math.ceil(1.5 * (1.5 + 9.0 + 0.75)) and t.minutes == math.ceil(1.5 * 2 * 50 * 30000 / 60000 + 5)
+
