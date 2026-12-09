@@ -80,6 +80,8 @@ class FomConfig:
     crossings_backend: str = "auto"    # bar crossings of the lines and replica segments: "numpy"
                                        # (veto.sector_crossings), "jax" (segments_jax: slab and window on the
                                        # device; the same rows) or "auto" (jax for replicas, numpy for lines)
+    time_window_backend: str = "auto"  # the time window's window search (veto.time_window_factor): "numpy", "jax"
+                                       # (timewindow_jax: the same samples, equal up to float rounding) or "auto"
 
 
 def attach_below(muons, cfg, dg0, cache_dir=None, log=None):
@@ -238,7 +240,8 @@ def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None):
 FIBER_SIGNAL_SPEED = 140.0   # mm/ns, CrvCoincidenceFinder fiberSignalSpeed (CRVReco prolog_v12)
 
 
-def timing_config(dg, cuts, idx, pos, muons, tm, tv, groups, tw, prism_positions="weighted", key=None):
+def timing_config(dg, cuts, idx, pos, muons, tm, tv, groups, tw, prism_positions="weighted", key=None,
+                  backend="numpy"):
     """veto.p_miss `timing` argument. Per crossing end: the muon's time at the counter entry (path / c from the
     line's origin) + the arrival time from the entry (sector_pe times), shifted as CrvCoincidenceFinder shifts every
     pulse to the outermost end of its sector type (the members of one coincidence group; side 0: (own side-0 end -
@@ -246,7 +249,7 @@ def timing_config(dg, cuts, idx, pos, muons, tm, tv, groups, tw, prism_positions
     tw.type_windows. FEB per crossing: Offline bar index x 4 channels // channels_per_feb. chain: the crossing is a
     prism whose layer hit is the chain's PE-weighted mean (prism_positions "weighted"); other counters give one hit per
     SiPM pulse. key [m]: each crossing's track key (below.sub_track_keys), so its time samples do not depend on the
-    batch (veto.time_window_factor key_g)."""
+    batch (veto.time_window_factor key_g). backend: veto.time_window_factor's."""
     from . import veto as V
     names = list(dg.sector_names)
     bar, trk = idx[:, 1], idx[:, 0]
@@ -281,7 +284,7 @@ def timing_config(dg, cuts, idx, pos, muons, tm, tv, groups, tw, prism_positions
     window = np.array([float(over.get(n, cuts[n].max_dt)) for n in names])
     return dict(t=t0[:, None] + np.asarray(tm, np.float64) + shift[sec], var=np.asarray(tv, np.float64),
                 window=window, cfg=tw, feb=offline_bar_index(dg)[bar] * 4 // int(tw.channels_per_feb),
-                chain=dg.triangle[bar] & (prism_positions == "weighted"), key=key)
+                chain=dg.triangle[bar] & (prism_positions == "weighted"), key=key, backend=backend)
 
 
 def offline_bar_index(dg):
@@ -433,7 +436,9 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
                                 V.group_index(names, groups),
                                 None if tw is None else timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, groups,
                                                                          tw, cfg.prism_finder_positions,
-                                                                         BL.sub_track_keys(muons, rc)[trow]))
+                                                                         BL.sub_track_keys(muons, rc)[trow],
+                                                                         BL.resolve_backend(cfg.time_window_backend,
+                                                                                            tv.straight)))
     pm, lw = BL.per_muon(rc, pm)              # sub-tracks -> muons: P_miss over the live ones, live weight
     if not rc.identity:
         stopped = lw < 0.5

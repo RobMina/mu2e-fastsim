@@ -573,6 +573,7 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
     idx, pos = idx_u[rc.rows], rc.pos[rc.rows]
     n, trow, stopped = rc.n_rep, rc.rep, rc.stopped
     tkey = BL.sub_track_keys(muons, rc)[trow] if tw is not None else None   # batch-independent time samples
+    twb = BL.resolve_backend(cfg.time_window_backend, tv.straight)
     names = dg.sector_names
     _, thr, k = rules(sw, ctx)
     pm, _ = V.p_miss(n, trow, dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
@@ -580,7 +581,7 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
                      if cfg.finder_cuts else None,
                      V.group_index(names, grp),
                      None if tw is None else F.timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, grp, tw,
-                                                             cfg.prism_finder_positions, tkey))
+                                                             cfg.prism_finder_positions, tkey, twb))
     sv = slot_view(sw, cfg.coincidence_groups) if mixed != "alone" else None
     if sv is not None:
         dg2, grp2, todo = sv
@@ -592,7 +593,7 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
                           if cfg.finder_cuts else None,
                           V.group_index(names, grp2),
                           None if tw is None else F.timing_config(dg2, ctx.cuts, idx, pos, lines, tm, tvar, grp2, tw,
-                                                                  cfg.prism_finder_positions, tkey))
+                                                                  cfg.prism_finder_positions, tkey, twb))
         pm = pm2 if mixed == "slots" else np.minimum(pm, pm2)
     lw = None
     if not rc.identity:                       # sub-tracks -> muons: P_miss over the live ones, live weight

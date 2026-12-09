@@ -661,15 +661,20 @@ def track_view(muons):
 CROSSINGS_BACKENDS = ("auto", "numpy", "jax")
 
 
+def resolve_backend(backend, straight):
+    """A scoring backend (crossings, time window): "auto" is "jax" on a view with replica segments (several times
+    faster there) and "numpy" on straight lines (no gain); "numpy" and "jax" as given."""
+    if backend not in CROSSINGS_BACKENDS:
+        raise ValueError(f"backend {backend!r}: expected one of {CROSSINGS_BACKENDS}")
+    return ("numpy" if straight else "jax") if backend == "auto" else backend
+
+
 def crossings(dg, tv, dtype, backend="auto"):
     """veto.sector_crossings on the view's lines, rows outside their segment's window dropped. backend "jax": the
     slab, window and compaction on the device (segments_jax.sector_crossings; the same rows); "auto": jax on a view
     with replica segments (several times faster there), numpy on straight lines (no gain)."""
     from . import veto as V
-    if backend not in CROSSINGS_BACKENDS:
-        raise ValueError(f"crossings backend {backend!r}: expected one of {CROSSINGS_BACKENDS}")
-    if backend == "auto":
-        backend = "numpy" if tv.straight else "jax"
+    backend = resolve_backend(backend, tv.straight)
     if backend == "jax":
         from . import segments_jax as SJ
         idx, pos = SJ.sector_crossings(dg, tv.origin, tv.direction, None if tv.straight else tv.t0,

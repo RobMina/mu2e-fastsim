@@ -325,8 +325,11 @@ def _keyed_normal(key, stream, shape):
     return np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2)
 
 
+TIME_WINDOW_BACKENDS = ("numpy", "jax")
+
+
 def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g, k_g, window_g, cfg, feb=None,
-                       chain=None, key_g=None):
+                       chain=None, key_g=None, backend="numpy"):
     """P(k-of-N coincidence with the time window) / P(the same without it), per group [ng] (float64).
 
     gi, layer [m]: group index and layer of every crossing; pe_sides, t_sides, var_sides [m, 2]: expected PE, arrival
@@ -344,7 +347,11 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     whose sides all pass gets exactly 1. The ratio keeps the k-of-N model's own layer rule (either end) in P_coinc.
     key_g [ng] uint64 (track_keys of each group's track): each group's time samples come from its key and cfg.seed
     alone, so a group gets the same samples in any batch (a subset rescore reproduces the full one) and every group
-    of one track the same (common random numbers); None: one cfg.seed stream over the groups in batch order."""
+    of one track the same (common random numbers); None: one cfg.seed stream over the groups in batch order.
+    backend "jax": the window search and the pattern sum on the device (timewindow_jax; the same samples, the factor
+    equal up to float rounding of the pattern sum, and batch-independent with keys)."""
+    if backend not in TIME_WINDOW_BACKENDS:
+        raise ValueError(f"time window backend {backend!r}: expected one of {TIME_WINDOW_BACKENDS}")
     f = np.ones(ng)
     if not len(gi) or ng == 0:
         return f
@@ -428,6 +435,10 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
         slots.append(dict(sel=sel, pos=pos, slot=slot, K=int(slot.max()) + 1 if len(sel) else 1))
     Kmax = max(s_["K"] for s_ in slots if s_ is not None)
     chunk = max(1, int(2_000_000 // (S_ * P * max(Kmax, nmax))))
+    if backend == "jax":
+        from . import timewindow_jax as TJ
+        k_pad = TJ.pad_k(Kmax)
+        chunk = TJ.chunk_groups(S_, P, k_pad)
     # FEB slot per (todo position, FEB)
     fx = np.flatnonzero(np.isin(gi, todo))
     fpos = np.searchsorted(todo, gi[fx])
@@ -479,6 +490,10 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
                 np.add.at(A, (mpos[ok_], inv_slot[mc[ok_]], fslot_of_x[mx[ok_]]), mw[ok_])
             ts = T[:, None, :] + S[:, None, :] * zall[:, :, side, :K] + np.einsum("csf,ckf->csk", U, A)   # [c, S, K]
             ts = np.where(valid[:, None, :], ts, np.nan)
+            if backend == "jax":
+                qs = TJ.window_q(ts, lay, valid, W[g], k[g], pb, nmax, k_pad, chunk)
+                q_win[:, :, side] = np.where(safe[g, side, None], p_now[:, side, None], qs)
+                continue
             Wg = W[g][:, None, None, None]
             inw = (ts[:, :, None, :] >= ts[:, :, :, None]) & (ts[:, :, None, :] <= ts[:, :, :, None] + Wg)  # [c,S,a,j]
             lbit = (np.int64(1) << lay)                                          # [c, K]
@@ -657,7 +672,8 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
     (track, group) and the returned rows are per (track, crossed member sector), each with its group's P_coinc.
     timing: None (no time window) or dict(t [m, 2], var [m, 2], window [nsec] ns, cfg TimeWindowConfig, optional
     feb [m] FEB per crossing, optional chain [m] the crossing is a prism of a weightedLayerPositions chain, optional
-    key [m] uint64 the crossing's track key, track_keys: batch-independent time samples): the
+    key [m] uint64 the crossing's track key, track_keys: batch-independent time samples, optional backend "numpy" or
+    "jax", time_window_factor): the
     finder's coincidence time window as a factor on P_coinc (time_window_factor); a group's window is the widest of
     its crossed members' (checkCombination takes the largest maxTimeDifference of the combination's hits)."""
     nsec = len(n_layers_sec)
@@ -714,7 +730,8 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
             key_g = np.zeros(len(ug), np.uint64)
             key_g[np.asarray(gi).ravel()] = np.asarray(timing["key"], np.uint64)
         pc = pc * time_window_factor(gi, layer, pe_sides, timing["t"], timing["var"], len(ug), nmax, thr_g, k_g,
-                                     win_g, timing["cfg"], timing.get("feb"), timing.get("chain"), key_g)
+                                     win_g, timing["cfg"], timing.get("feb"), timing.get("chain"), key_g,
+                                     timing.get("backend", "numpy"))
     gt = ug // nsec
     np.multiply.at(out, gt, 1.0 - pc)
     if group is None:
