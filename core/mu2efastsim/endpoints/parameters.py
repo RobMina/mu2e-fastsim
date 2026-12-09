@@ -204,6 +204,8 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  # the material between the MSC plane and the bars (empty = none, straight lines; a name = its
                  # endpoint-resident GDML, kit_task.BELOW_GDML; UVA route only)
                  "below": Parameter("string", role="fidelity", choices=tuple(BELOW_GDML), allow_empty=True),
+                 # with below: scattered replica tracks per affected muon (0 = the material on the straight lines)
+                 "below_replicas": integer(0, 64),
                  # module swap (crvfastsim.design.swap; empty swap_modules = none): modules, how many, replacement
                  "swap_modules": Parameter("string", role="physics_design", allow_empty=True),
                  "n_swap": knob("integer", 1, 200, "count"), "rep_n_layers": knob("integer", 1, 16, "count"),

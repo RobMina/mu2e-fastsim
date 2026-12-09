@@ -67,6 +67,7 @@ def validate(params: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(f"crv_design: {tuple(kit_task.WINDOW_SECTORS)} need a time_window")
     if p["below"] not in ("",) + tuple(kit_task.BELOW_GDML):
         raise ValueError(f"crv_design: below must be one of {sorted(kit_task.BELOW_GDML)} or empty")
+    kit_task.check_below(p)
     kit_task.check_swap(p)
     kit_task.remedy_words(p["place_remedies"])
     if p["place_remedies"] and not p["place_policy"]:
@@ -138,9 +139,12 @@ class CrvDesignJob:
     @staticmethod
     def resources(p):
         if p.get("swap_modules"):
-            return Resources(**(kit_task.RESOURCES_TRIANGLE if p.get("rep_profile") == "triangle"
-                                else kit_task.RESOURCES_SWAP))
-        return Resources(**(kit_task.RESOURCES_TRIANGLE if p["profile"] == "triangle" else kit_task.RESOURCES))
+            base = kit_task.RESOURCES_TRIANGLE if p.get("rep_profile") == "triangle" else kit_task.RESOURCES_SWAP
+        else:
+            base = kit_task.RESOURCES_TRIANGLE if p["profile"] == "triangle" else kit_task.RESOURCES
+        if kit_task.below_replicas_on(p):
+            base = kit_task.below_resources(p, base)
+        return Resources(**base)
 
     def render(self, p, manifest=None):
         from mu2efastsim.endpoints import kit as K

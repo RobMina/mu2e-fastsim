@@ -56,6 +56,7 @@ placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinne
 """
 from __future__ import annotations
 
+import math
 import re
 
 # static names only: the kit process imports this module without numpy
@@ -97,7 +98,7 @@ _MODULE = re.compile(r"^[A-Za-z][A-Za-z0-9]*\.m[0-9]+$")
 FIXED = ("absorber_material", "profile", "interlock", "table_mode",
          "sample", "dtype", "pe_scale", "kappa", "f_acc", "beta", "aging_c1", "aging_ref",
          "max_muons") + tuple(COST_WEIGHTS) + PLACE + ("coinc_groups", "time_window") + tuple(WINDOW_SECTORS) \
-    + ("below",)
+    + ("below", "below_replicas")
 PARAMS = KNOBS + FIXED + SWAP
 DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "interlock": "",
             "table_mode": "",
@@ -106,7 +107,7 @@ DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "i
             "max_muons": 0, **{k: "" for k in COST_WEIGHTS}, "place_policy": "", "place_stagger_max": 60.0,
             "place_clearance": 3.0, "place_max_trim": 120.0, "place_max_shift": 500.0, "place_remedies": "",
             "coinc_groups": "", "time_window": "", **{k: "" for k in WINDOW_SECTORS}, **{k: "" for k in SWAP},
-            "below": ""}
+            "below": "", "below_replicas": 16}
 # file names under the endpoint's crv_design data dir: generated lines (v1) or CRV-entry states (design.sample);
 # dev10m/dev60m: device CRY Run 2 + device overburden (design.device_sample, float64), 10M / 60M CRY events
 SAMPLES = {"run2_ce_proxy_v1": "run2_ce_proxy_v1.npz", "run2_ce_entry_v1": "run2_ce_entry_v1.npz",
@@ -115,8 +116,9 @@ SAMPLES = {"run2_ce_proxy_v1": "run2_ce_proxy_v1.npz", "run2_ce_entry_v1": "run2
 # a GDML file under the endpoint's crv_design data dir (UVA route only); empty = straight lines below the plane
 BELOW_GDML = {"run2_v10": "geometry/mu2e_run2_v10.gdml"}
 BELOW_REPLICAS = 16   # replicas per affected muon (below.REPLICAS; kept here so the CLI does not import below)
-# kit jobs (BODY) pass --below-replicas 0: the material on the straight lines (mode range) until RESOURCES are sized for
-# replicas (their build is ~30 ms per muon on one core, their scoring ~1/20 of the straight lines' rate)
+# muons per sample (the muon count a below_replicas point scores: its resources and cap, below_resources)
+SAMPLE_MUONS = {"run2_ce_proxy_v1": 18287, "run2_ce_entry_v1": 14968, "run2_ce_entry_dev10m_v1": 147863,
+                "run2_ce_entry_dev60m_v1": 885295}
 # sha256 of each sample file, for the mounted (EAF) route, which has no endpoint shell to fingerprint it at submit:
 # the job checks its file against this pin (the Slurm route pins the fingerprint it takes at submit instead)
 SAMPLE_SHA256 = {"run2_ce_proxy_v1": "d89093f32a1b0b9104d8d5c2c6718f975bf90f97fb1be65761e5d74b1cd10868",
@@ -136,6 +138,14 @@ TABLES = tuple(f"LookupTable_{t}" for t in ("1045_1", "1550_1", "2100_1", "2370_
 RESOURCES = dict(cores=2, mem_gb=8, gpus=0, gpu_type="", minutes=30)
 # prisms carry twice the counters: float64 scoring of the 885k-muon sample peaked at 13.5 GB (G1, 2026-12-01)
 RESOURCES_TRIANGLE = dict(RESOURCES, mem_gb=18)
+# below-plane replicas (below, below_replicas > 0): measured on 2 cores, R16, sector_type groups, stock time window,
+# float64, a cold job (it builds the replicas; later jobs load them): peak 12.9 GB / 5.7 min (14,968 entry muons),
+# 24.5 GB / 11.4 min (30,000 entry muons), 14.6 GB / 14.7 min (18,287 proxy lines), swap 17.5 GB / 13.3 min (20,000).
+# Memory ~1.5 GB + 0.8 GB per 1k muons (swap +1 GB), time up to 50 ms per muon; requested with 1.5x headroom,
+# prisms (twice the counters, not measured) at twice the per-muon terms. Points above the cap need max_muons.
+BELOW_GB = (1.5, 0.8, 1.0)          # GB: base, per 1k muons, swap extra
+BELOW_MS_PER_MUON = 50.0
+BELOW_MAX_MUONS = 50_000            # rectangles; prisms half (memory ~63 GB requested at the cap)
 # a swap scores the stock CRV on the whole sample, then the muons crossing the swapped envelopes again
 RESOURCES_SWAP = dict(RESOURCES, mem_gb=16)
 
@@ -149,7 +159,7 @@ BODY = ('MU=@sample_path@\n'
         + " " + " ".join(f"--{k.replace('_', '-')} @p_{k}@" for k in PLACE + ("coinc_groups", "time_window"))
         + " --windows " + " ".join(f"{k}=@p_{k}@" for k in WINDOW_SECTORS)
         + " --swap " + " ".join(f"{k}=@p_{k}@" for k in SWAP)
-        + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}" --below-gdml "${BELOW_GDML:-}" --below-replicas 0'
+        + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}" --below-gdml "${BELOW_GDML:-}" --below-replicas @p_below_replicas@'
         + ' > "$M2FS_OUT/point.txt" 2>&1 || { tail -20 "$M2FS_OUT/point.txt"; exit 6; }\n'
         'tail -c 400 "$M2FS_OUT/point.txt"\n')
 
@@ -340,6 +350,43 @@ def below_config(gdml, replicas=BELOW_REPLICAS):
         return None
     from . import below as BL
     return BL.config(gdml, replicas)
+
+
+def below_muons(p):
+    """Muons a point scores: its sample's, or max_muons when smaller."""
+    n = SAMPLE_MUONS[p["sample"]]
+    m = int(p.get("max_muons") or 0)
+    return n if m <= 0 else min(m, n)
+
+
+def _prisms(p):
+    return p.get("profile") == "triangle" or bool(p.get("swap_modules") and p.get("rep_profile") == "triangle")
+
+
+def below_replicas_on(p):
+    return bool(p.get("below")) and int(p.get("below_replicas") or 0) > 0
+
+
+def check_below(p):
+    """below_replicas: the point's muons within the cap (BELOW_MAX_MUONS, half for prisms); raises ValueError."""
+    if not below_replicas_on(p):
+        return
+    cap = BELOW_MAX_MUONS // (2 if _prisms(p) else 1)
+    n = below_muons(p)
+    if n > cap:
+        raise ValueError(f"crv_design: below_replicas scores at most {cap} muons per point ({n} here): set max_muons "
+                         f"<= {cap} or below_replicas 0")
+
+
+def below_resources(p, base):
+    """The request of a below_replicas point: base raised to the measured replica memory and cold-job time (with 1.5x
+    headroom) for its muons (below_muons)."""
+    k = 2.0 if _prisms(p) else 1.0
+    n = below_muons(p)
+    gb0, gb_k, gb_swap = BELOW_GB
+    mem = math.ceil(1.5 * (gb0 + k * gb_k * n / 1000 + (gb_swap if p.get("swap_modules") else 0.0)))
+    minutes = math.ceil(1.5 * k * BELOW_MS_PER_MUON * n / 60_000 + 5)
+    return dict(base, mem_gb=max(base["mem_gb"], mem), minutes=max(base["minutes"], minutes))
 
 
 def time_window(mode, pairs):
