@@ -25,9 +25,10 @@ jax.config.update("jax_enable_x64", True)
 ELEMENTS = 1 << 24     # [groups, samples, candidates, patterns] elements per device call
 
 
-def pad_k(k):
-    """Candidate slots padded to a power of two (at least 2)."""
-    return 1 << max(1, int(np.ceil(np.log2(max(int(k), 2)))))
+def _pow2(n, lo=1):
+    """Smallest power of two >= max(n, lo) (elementwise)."""
+    n = np.maximum(np.asarray(n, np.int64), lo)
+    return np.left_shift(1, np.ceil(np.log2(n)).astype(np.int64))
 
 
 def chunk_groups(n_samples, n_patterns, k_pad):
@@ -55,28 +56,40 @@ def _window_q(ts, lay, valid, W, k, pb, nmax):
     return jax.lax.fori_loop(0, P, add, jnp.zeros(ok.shape[:2], jnp.float64))
 
 
-def window_q(ts, lay, valid, W, k, pb, nmax, k_pad, chunk):
+def window_q(ts, lay, valid, W, k, pb, nmax):
     """q [c, S] (float64): P(a k-layer coincidence within the window) per group and time sample, from ts [c, S, K]
-    (NaN: empty slot), lay [c, K], valid [c, K], W [c] ns, k [c], pb [c, 2^nmax] (P of each hit pattern)."""
+    (NaN: empty slot), lay [c, K], valid [c, K] (a group's candidates in its first slots), W [c] ns, k [c],
+    pb [c, 2^nmax] (P of each hit pattern). Groups are bucketed by their own candidate count (padded to a power of two),
+    so a few crowded groups do not widen the rest; each bucket runs in device calls of a power-of-two group count."""
     c, S, K = ts.shape
-    if K > k_pad:
-        raise ValueError(f"time window jax: {K} candidate slots > padding {k_pad}")
     out = np.empty((c, S))
-    for a in range(0, c, chunk):
-        n = min(chunk, c - a)
-        t_ = np.full((chunk, S, k_pad), np.nan)
-        t_[:n, :, :K] = ts[a:a + n]
-        l_ = np.zeros((chunk, k_pad), np.int32)
-        l_[:n, :K] = lay[a:a + n]
-        v_ = np.zeros((chunk, k_pad), bool)
-        v_[:n, :K] = valid[a:a + n]
-        w_ = np.zeros(chunk)
-        w_[:n] = W[a:a + n]
-        kk = np.full(chunk, 1 << 30, np.int32)
-        kk[:n] = np.minimum(np.asarray(k[a:a + n], np.int64), 1 << 30)
-        p_ = np.zeros((chunk, pb.shape[1]))
-        p_[:n] = pb[a:a + n]
-        q = _window_q(jnp.asarray(t_), jnp.asarray(l_), jnp.asarray(v_), jnp.asarray(w_), jnp.asarray(kk),
-                      jnp.asarray(p_), int(nmax))
-        out[a:a + n] = np.asarray(q)[:n]
+    if not c:
+        return out
+    P = 1 << int(nmax)
+    kb = _pow2(valid.sum(1), 2)
+    kk = np.minimum(np.asarray(k, np.int64), 1 << 30).astype(np.int32)
+    for b in np.unique(kb):
+        rows = np.flatnonzero(kb == b)
+        b = int(b)
+        kc = min(b, K)
+        ch = chunk_groups(S, P, b)
+        for a in range(0, len(rows), ch):
+            r = rows[a:a + ch]
+            n = len(r)
+            m = min(ch, int(_pow2(n)))
+            t_ = np.full((m, S, b), np.nan)
+            t_[:n, :, :kc] = ts[r, :, :kc]
+            l_ = np.zeros((m, b), np.int32)
+            l_[:n, :kc] = lay[r, :kc]
+            v_ = np.zeros((m, b), bool)
+            v_[:n, :kc] = valid[r, :kc]
+            w_ = np.zeros(m)
+            w_[:n] = W[r]
+            k_ = np.full(m, 1 << 30, np.int32)
+            k_[:n] = kk[r]
+            p_ = np.zeros((m, P))
+            p_[:n] = pb[r]
+            q = _window_q(jnp.asarray(t_), jnp.asarray(l_), jnp.asarray(v_), jnp.asarray(w_), jnp.asarray(k_),
+                          jnp.asarray(p_), int(nmax))
+            out[r] = np.asarray(q)[:n]
     return out

@@ -435,10 +435,9 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
         slots.append(dict(sel=sel, pos=pos, slot=slot, K=int(slot.max()) + 1 if len(sel) else 1))
     Kmax = max(s_["K"] for s_ in slots if s_ is not None)
     chunk = max(1, int(2_000_000 // (S_ * P * max(Kmax, nmax))))
-    if backend == "jax":
-        from . import timewindow_jax as TJ
-        k_pad = TJ.pad_k(Kmax)
-        chunk = TJ.chunk_groups(S_, P, k_pad)
+    if backend == "jax":                      # host chunks bound the host arrays [c, S, 2, Kmax]; the device buckets
+        from . import timewindow_jax as TJ    # the groups by their own candidate count (timewindow_jax.window_q)
+        chunk = max(1, int(TJ.ELEMENTS // (4 * S_ * Kmax)))
     # FEB slot per (todo position, FEB)
     fx = np.flatnonzero(np.isin(gi, todo))
     fpos = np.searchsorted(todo, gi[fx])
@@ -491,7 +490,7 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
             ts = T[:, None, :] + S[:, None, :] * zall[:, :, side, :K] + np.einsum("csf,ckf->csk", U, A)   # [c, S, K]
             ts = np.where(valid[:, None, :], ts, np.nan)
             if backend == "jax":
-                qs = TJ.window_q(ts, lay, valid, W[g], k[g], pb, nmax, k_pad, chunk)
+                qs = TJ.window_q(ts, lay, valid, W[g], k[g], pb, nmax)
                 q_win[:, :, side] = np.where(safe[g, side, None], p_now[:, side, None], qs)
                 continue
             Wg = W[g][:, None, None, None]
