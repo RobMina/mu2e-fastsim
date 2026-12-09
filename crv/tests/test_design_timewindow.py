@@ -257,10 +257,10 @@ def _random_groups(seed=5, ng=60, nmax=4):
 @pytest.mark.parametrize("keyed", [True, False])
 @pytest.mark.parametrize("phase", [0.0, 12.5])
 def test_jax_window_matches_numpy(keyed, phase):
-    """backend "jax" (timewindow_jax): the same samples and window logic, equal up to the rounding of the pattern
-    sum."""
+    """backend "jax" (timewindow_jax): the same samples and window logic, equal up to float rounding; 300 groups
+    span several of numpy's chunks (unkeyed, its rng stream is drawn per chunk)."""
     pytest.importorskip("jax")
-    a = _random_groups()
+    a = _random_groups(ng=300)
     if not keyed:
         a["key_g"] = None
     cfg = V.TimeWindowConfig(n_samples=128, feb_phase_ns=phase, offset_sd=0.5 if phase else 0.0)
@@ -315,3 +315,5 @@ def test_jax_keyed_draws_are_the_numpy_ones():
     for stream in (0, 2, 3):
         np.testing.assert_array_equal(np.asarray(TJ._uniform(jnp.asarray(kk), stream, jnp.asarray(ctr))),
                                       V._keyed_uniform(kk, stream, (8, 2, 16)))
+    np.testing.assert_allclose(np.asarray(TJ._normal(jnp.asarray(kk), 1, jnp.asarray(ctr))),
+                               V._keyed_normal(kk, 1, (8, 2, 16)), rtol=1e-13, atol=1e-13)

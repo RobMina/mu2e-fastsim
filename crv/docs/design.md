@@ -123,7 +123,8 @@ the crossings, the stack, the light and the time window.
 `rank` keeps the boolean live flag (live weight >= 0.5).
 Kit param `below` (UVA route): empty = no material; `run2_v10` = the stock Run 2 GDML at
 `<crv_design data>/geometry/mu2e_run2_v10.gdml` (`kit_task.BELOW_GDML`), sha256-pinned at submit like the sample;
-the job caches the replicas (or the world path) beside the nominal cache, so a campaign builds them once.
+kit jobs run mode range (`--below-replicas 0`) until their resources are sized for replicas; the job
+caches the world path beside the nominal cache, so a campaign builds it once.
 The P_coinc of a sector also carries the finder's slope window and minimum cluster PE (`veto.finder_factor`).
 
 ### Device sample (`device_sample.py`, `entry_jax.py`)

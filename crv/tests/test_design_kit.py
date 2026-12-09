@@ -351,6 +351,7 @@ def test_below_param(tmp_path):
     assert "BELOW_GDML=/path/to/slurm/crv_design_data/geometry/mu2e_run2_v10.gdml" in body
     assert '$BELOW_GDML" | sha256sum -c -' in body and "CRVFS_BELOW_CACHE=$NC" in body
     assert '-B "$(dirname "$BELOW_GDML")"' in body and '--below-gdml "${BELOW_GDML:-}"' in body
+    assert '--below-gdml "${BELOW_GDML:-}" --below-replicas 0' in body      # kit jobs: mode range until sized
     rec = json.loads((kit.out_root.parent / "crv_design" / "b1.json").read_text())
     assert [f["src"] for f in rec["manifest"]["inputs"]["files"]][-1] == KT.BELOW_GDML["run2_v10"]
     site, ep, kit = make(tmp_path / "d")

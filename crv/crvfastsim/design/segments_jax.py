@@ -43,8 +43,9 @@ def _slab(o, d, lo, hi):
 def _sector_reach(o, d, t0, t1, A, lo, hi, dtype):
     """[nsec, n] bool: the window of each line meets each sector's bar box (A [nsec, 3, 3] rows = sector axes)."""
     o, d = o.astype(dtype), d.astype(dtype)
-    ol = jnp.einsum("sij,nj->sni", A.astype(dtype), o)
-    dl = jnp.einsum("sij,nj->sni", A.astype(dtype), d)
+    hp = jax.lax.Precision.HIGHEST                 # no TF32 / bf16 passes on GPUs: full float32 / float64
+    ol = jnp.einsum("sij,nj->sni", A.astype(dtype), o, precision=hp)
+    dl = jnp.einsum("sij,nj->sni", A.astype(dtype), d, precision=hp)
 
     def one(oo, dd, l_, h_):
         ti, to = _slab(oo, dd, l_[None].astype(dtype), h_[None].astype(dtype))
@@ -109,9 +110,14 @@ def sector_crossings(dg, origin, direction, t0=None, t1=None, dtype=np.float64, 
         if not len(tk):
             continue
         Am = dg.axes[s].astype(dtype)
-        o, d = origin[tk] @ Am.T, direction[tk] @ Am.T
         c, h, bars = cens[j], hls[j], bars_of[j]
         lo, hi = c - h, c + h
+        O, D = origin @ Am.T, direction @ Am.T                   # all lines, as veto.sector_crossings (same rounding)
+        _, box = V._box_hits(O[tk], D[tk], lo.min(0), hi.max(0))   # and its sector-box prefilter in dtype
+        tk = tk[box]
+        if not len(tk):
+            continue
+        o, d = O[tk], D[tk]
         m = len(tk)
         mp = _pad(m)
         ol = np.zeros((mp, 3), dtype); ol[:m] = o

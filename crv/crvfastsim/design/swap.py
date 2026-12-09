@@ -652,7 +652,9 @@ def nominal_key(muons, ctx, cfg, dtype):
         elif ctx.tables.get(t) is not None:       # a table given in memory (tests)
             h.update(pickle.dumps(ctx.tables[t]))
     here = os.path.dirname(os.path.abspath(__file__))
-    for m in ("swap.py", "fom.py", "veto.py", "optics.py", "module.py", "layout.py", "below.py"):
+    h.update(repr(("jax", V.jax_available())).encode())     # what the "auto" backends resolve to
+    for m in ("swap.py", "fom.py", "veto.py", "optics.py", "module.py", "layout.py", "below.py", "segments_jax.py",
+              "timewindow_jax.py"):
         if os.path.exists(os.path.join(here, m)):
             _file_digest(os.path.join(here, m), h)
     return h.hexdigest()[:32]

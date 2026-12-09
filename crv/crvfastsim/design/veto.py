@@ -326,6 +326,18 @@ def _keyed_normal(key, stream, shape):
 
 
 TIME_WINDOW_BACKENDS = ("numpy", "jax", "auto")
+_JAX = []
+
+
+def jax_available():
+    """JAX imports (the "auto" backends fall back to numpy when it does not)."""
+    if not _JAX:
+        try:
+            import jax  # noqa: F401
+            _JAX.append(True)
+        except Exception:
+            _JAX.append(False)
+    return _JAX[0]
 
 
 def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g, k_g, window_g, cfg, feb=None,
@@ -354,8 +366,7 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     if backend not in TIME_WINDOW_BACKENDS:
         raise ValueError(f"time window backend {backend!r}: expected one of {TIME_WINDOW_BACKENDS}")
     if backend == "auto":
-        import importlib.util
-        backend = "jax" if importlib.util.find_spec("jax") is not None else "numpy"
+        backend = "jax" if jax_available() else "numpy"
     f = np.ones(ng)
     if not len(gi) or ng == 0:
         return f
@@ -439,9 +450,10 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
         slots.append(dict(sel=sel, pos=pos, slot=slot, K=int(slot.max()) + 1 if len(sel) else 1))
     Kmax = max(s_["K"] for s_ in slots if s_ is not None)
     chunk = max(1, int(2_000_000 // (S_ * P * max(Kmax, nmax))))
-    if backend == "jax":                      # host chunks bound the host arrays [c, S, 2, Kmax]; the device buckets
-        from . import timewindow_jax as TJ    # the groups by their own candidate count (timewindow_jax.window_q)
-        chunk = max(1, int(TJ.ELEMENTS // (4 * S_ * Kmax)))
+    if backend == "jax":                      # the device buckets the groups by their own candidate count
+        from . import timewindow_jax as TJ
+        if key_g is not None:                 # keyed: host chunks only bound the host arrays [c, K, KF]; unkeyed keeps
+            chunk = max(1, int(TJ.ELEMENTS // (4 * S_ * Kmax)))   # numpy's chunks (its rng stream is drawn per chunk)
     # FEB slot per (todo position, FEB)
     fx = np.flatnonzero(np.isin(gi, todo))
     fpos = np.searchsorted(todo, gi[fx])

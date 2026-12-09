@@ -115,6 +115,8 @@ SAMPLES = {"run2_ce_proxy_v1": "run2_ce_proxy_v1.npz", "run2_ce_entry_v1": "run2
 # a GDML file under the endpoint's crv_design data dir (UVA route only); empty = straight lines below the plane
 BELOW_GDML = {"run2_v10": "geometry/mu2e_run2_v10.gdml"}
 BELOW_REPLICAS = 16   # replicas per affected muon (below.REPLICAS; kept here so the CLI does not import below)
+# kit jobs (BODY) pass --below-replicas 0: the material on the straight lines (mode range) until RESOURCES are sized for
+# replicas (their build is ~30 ms per muon on one core, their scoring ~1/20 of the straight lines' rate)
 # sha256 of each sample file, for the mounted (EAF) route, which has no endpoint shell to fingerprint it at submit:
 # the job checks its file against this pin (the Slurm route pins the fingerprint it takes at submit instead)
 SAMPLE_SHA256 = {"run2_ce_proxy_v1": "d89093f32a1b0b9104d8d5c2c6718f975bf90f97fb1be65761e5d74b1cd10868",
@@ -147,7 +149,7 @@ BODY = ('MU=@sample_path@\n'
         + " " + " ".join(f"--{k.replace('_', '-')} @p_{k}@" for k in PLACE + ("coinc_groups", "time_window"))
         + " --windows " + " ".join(f"{k}=@p_{k}@" for k in WINDOW_SECTORS)
         + " --swap " + " ".join(f"{k}=@p_{k}@" for k in SWAP)
-        + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}" --below-gdml "${BELOW_GDML:-}"'
+        + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}" --below-gdml "${BELOW_GDML:-}" --below-replicas 0'
         + ' > "$M2FS_OUT/point.txt" 2>&1 || { tail -20 "$M2FS_OUT/point.txt"; exit 6; }\n'
         'tail -c 400 "$M2FS_OUT/point.txt"\n')
 

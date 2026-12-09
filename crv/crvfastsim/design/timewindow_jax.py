@@ -34,8 +34,8 @@ def _pow2(n, lo=1):
 
 
 def chunk_groups(n_samples, n_patterns, k_pad):
-    """Groups per device call: a power of two with [groups, samples, k_pad, patterns] within ELEMENTS."""
-    g = max(1, ELEMENTS // max(1, int(n_samples) * int(n_patterns) * int(k_pad)))
+    """Groups per device call: a power of two with [groups, samples, k_pad, max(k_pad, patterns)] within ELEMENTS."""
+    g = max(1, ELEMENTS // max(1, int(n_samples) * max(int(n_patterns), int(k_pad)) * int(k_pad)))
     return 1 << int(np.floor(np.log2(g)))
 
 
@@ -57,19 +57,24 @@ def _uniform(kk, stream, ctr):
     return ((h >> jnp.uint64(11)).astype(jnp.float64) + 0.5) * 2.0 ** -53
 
 
+def _normal(kk, stream, ctr):
+    """veto._keyed_normal: Box-Muller on the uniform streams 2 stream and 2 stream + 1."""
+    u1, u2 = _uniform(kk, 2 * stream, ctr), _uniform(kk, 2 * stream + 1, ctr)
+    return jnp.sqrt(-2.0 * jnp.log(u1)) * jnp.cos(2.0 * jnp.pi * u2)
+
+
 @partial(jax.jit, static_argnames=("side", "nmax", "n_samples", "use_phase"))
 def _window_q_keyed(kk, T, Sd, A, phase, lay, valid, W, k, pb, side, nmax, n_samples, use_phase):
     b, kf = T.shape[1], A.shape[2]
     s_ = jnp.arange(n_samples, dtype=jnp.uint64)
     j_ = jnp.arange(b, dtype=jnp.uint64)
     ctr = (s_[:, None] << jnp.uint64(40)) | (jnp.uint64(side) << jnp.uint64(20)) | j_[None, :]   # (S, 2, Kmax) index
-    u1, u2 = _uniform(kk, 2, ctr), _uniform(kk, 3, ctr)                             # veto._keyed_normal stream 1
-    z = jnp.sqrt(-2.0 * jnp.log(u1)) * jnp.cos(2.0 * jnp.pi * u2)                   # [G, S, b]
+    z = _normal(kk, 1, ctr)                                                          # [G, S, b], stream 1
     ts = T[:, None, :] + Sd[:, None, :] * z
     if use_phase:
         f_ = jnp.arange(kf, dtype=jnp.uint64)
         U = _uniform(kk, 0, (s_[:, None] << jnp.uint64(20)) | f_[None, :]) * phase  # [G, S, KF]
-        ts = ts + jnp.einsum("gsf,gkf->gsk", U, A)
+        ts = ts + jnp.einsum("gsf,gkf->gsk", U, A, precision=jax.lax.Precision.HIGHEST)
     ts = jnp.where(valid[:, None, :], ts, jnp.nan)
     return _q(ts, lay, valid, W, k, pb, nmax)
 

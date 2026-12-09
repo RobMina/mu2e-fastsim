@@ -661,19 +661,14 @@ def track_view(muons):
 CROSSINGS_BACKENDS = ("auto", "numpy", "jax")
 
 
-def jax_available():
-    """JAX is installed (the "auto" backends fall back to numpy without it)."""
-    import importlib.util
-    return importlib.util.find_spec("jax") is not None
-
-
 def resolve_backend(backend, straight):
     """The crossings backend: "auto" is "jax" on a view with replica segments (several times faster there) when JAX
     is installed, else "numpy" (straight lines: no gain); "numpy" and "jax" as given."""
     if backend not in CROSSINGS_BACKENDS:
         raise ValueError(f"backend {backend!r}: expected one of {CROSSINGS_BACKENDS}")
     if backend == "auto":
-        return "jax" if not straight and jax_available() else "numpy"
+        from . import veto as V
+        return "jax" if not straight and V.jax_available() else "numpy"
     return backend
 
 

@@ -435,6 +435,7 @@ def test_replicas_are_the_default_below_model(tmp_path):
 def test_jax_time_window_on_replicas(counters, dtype):
     """The scattered replicas with the finder's time window: backend jax (the default) equals numpy up to float
     rounding."""
+    pytest.importorskip("jax")
     from crvfastsim.design import veto as V
     _, mb, _ = _scattered(counters, n=400)
     ctx = _ctx(counters)
