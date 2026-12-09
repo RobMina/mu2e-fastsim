@@ -80,8 +80,9 @@ class FomConfig:
     crossings_backend: str = "auto"    # bar crossings of the lines and replica segments: "numpy"
                                        # (veto.sector_crossings), "jax" (segments_jax: slab and window on the
                                        # device; the same rows) or "auto" (jax for replicas, numpy for lines)
-    time_window_backend: str = "auto"  # the time window's window search (veto.time_window_factor): "numpy", "jax"
-                                       # (timewindow_jax: the same samples, equal up to float rounding) or "auto"
+    time_window_backend: str = "jax"   # the time window's samples and window search (veto.time_window_factor):
+                                       # "jax" (timewindow_jax: equal to "numpy" up to float rounding, about 2x
+                                       # (lines) to 4x (replicas) faster) or "numpy"
 
 
 def attach_below(muons, cfg, dg0, cache_dir=None, log=None):
@@ -437,8 +438,7 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
                                 None if tw is None else timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, groups,
                                                                          tw, cfg.prism_finder_positions,
                                                                          BL.sub_track_keys(muons, rc)[trow],
-                                                                         BL.resolve_backend(cfg.time_window_backend,
-                                                                                            tv.straight)))
+                                                                         cfg.time_window_backend))
     pm, lw = BL.per_muon(rc, pm)              # sub-tracks -> muons: P_miss over the live ones, live weight
     if not rc.identity:
         stopped = lw < 0.5

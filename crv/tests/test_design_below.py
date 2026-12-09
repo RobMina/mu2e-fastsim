@@ -430,8 +430,8 @@ def test_replicas_are_the_default_below_model(tmp_path):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_jax_time_window_on_replicas(counters, dtype):
-    """The scattered replicas with the finder's time window: backend auto (jax on replicas) equals numpy up to the
-    rounding of the pattern sum."""
+    """The scattered replicas with the finder's time window: backend jax (the default) equals numpy up to float
+    rounding."""
     from crvfastsim.design import veto as V
     _, mb, _ = _scattered(counters, n=400)
     ctx = _ctx(counters)

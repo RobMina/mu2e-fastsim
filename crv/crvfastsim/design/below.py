@@ -662,8 +662,8 @@ CROSSINGS_BACKENDS = ("auto", "numpy", "jax")
 
 
 def resolve_backend(backend, straight):
-    """A scoring backend (crossings, time window): "auto" is "jax" on a view with replica segments (several times
-    faster there) and "numpy" on straight lines (no gain); "numpy" and "jax" as given."""
+    """The crossings backend: "auto" is "jax" on a view with replica segments (several times faster there) and
+    "numpy" on straight lines (no gain); "numpy" and "jax" as given."""
     if backend not in CROSSINGS_BACKENDS:
         raise ValueError(f"backend {backend!r}: expected one of {CROSSINGS_BACKENDS}")
     return ("numpy" if straight else "jax") if backend == "auto" else backend

@@ -290,8 +290,10 @@ def test_evaluate_time_window_backends_agree(counters, dtype):
     ctx, mu = _ctx(counters), _muons(3000)
     tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 2.0), ("B", 2.0)))
     r = {be: F.evaluate(F.M.Design(), mu, ctx, F.FomConfig(time_window=tw, time_window_backend=be), dtype=dtype)
-         for be in ("numpy", "jax", "auto")}
-    assert r["auto"]["inefficiency"] == r["numpy"]["inefficiency"]          # straight lines: auto is numpy
+         for be in ("numpy", "jax")}
+    assert F.FomConfig().time_window_backend == "jax"
+    with pytest.raises(ValueError):
+        F.evaluate(F.M.Design(), mu, ctx, F.FomConfig(time_window=tw, time_window_backend="auto"), dtype=dtype)
     assert r["jax"]["inefficiency"] == pytest.approx(r["numpy"]["inefficiency"], rel=1e-12)
     assert r["jax"]["inefficiency"] > F.evaluate(F.M.Design(), mu, ctx, F.FomConfig(), dtype=dtype)["inefficiency"]
 

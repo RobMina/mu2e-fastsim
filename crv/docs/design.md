@@ -114,7 +114,12 @@ the design, so it is built once per sample and cached (`$CRVFS_BELOW_CACHE` or t
 (`segments_jax`: slab and time window per sector on the device, exact rows rebuilt on the host); it gives the same
 rows as "numpy" (`veto.sector_crossings`) in float32 and float64. The default "auto" uses jax for replicas (crossings
 about 8x (float64) to 16x (float32) faster on one CPU core, the whole replica scoring about 1.7x) and numpy for
-straight lines (no gain). With replicas the scoring is then led by the time-window factor (`veto.p_miss`).
+straight lines (no gain). `FomConfig.time_window_backend` "jax" (default) runs the finder's time window
+(`veto.time_window_factor`) on the device (`timewindow_jax`): each group's keyed time samples (the same splitmix64
+draws as the host) for its own candidate slots, the window search and the hit-pattern sum, groups bucketed by their
+candidate count. It equals "numpy" up to float rounding (in practice the same P_miss) and does not depend on the
+batch; about 2x faster on straight lines and 4x on replicas (one CPU core). Replica scoring is then shared between
+the crossings, the stack, the light and the time window.
 `rank` keeps the boolean live flag (live weight >= 0.5).
 Kit param `below` (UVA route): empty = no material; `run2_v10` = the stock Run 2 GDML at
 `<crv_design data>/geometry/mu2e_run2_v10.gdml` (`kit_task.BELOW_GDML`), sha256-pinned at submit like the sample;
