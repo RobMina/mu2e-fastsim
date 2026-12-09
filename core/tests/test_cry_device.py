@@ -108,6 +108,35 @@ def test_device_source_admission():
             D.DeviceCosmicSource(config, seed=seed, require_gpu=False)
 
 
+def test_raw_batch_limit_follows_the_device_float():
+    # float64 batches up to cryjax's 1e6 showers; float32 keeps 1e5 (its clock rounding grows with the batch's span)
+    config = CosmicConfig((0,20000,0), (-100,-5000,-100), (100,10000,100),
+                          (-200000,-10000,-200000), (200000,15000,200000), "fixture")
+    top = D.MAX_RAW_BATCH[D.FLOAT]
+    assert top == (1000000 if D.FLOAT == "float64" else 100000)
+    with pytest.raises(ValueError, match="raw batch"):
+        D.DeviceCosmicSource(config, raw_batch=top + 1, require_gpu=False)
+    assert D.default_selected_capacity(100000) == 8192 and D.default_selected_capacity(1) == 8192
+    assert D.default_selected_capacity(1000000) == 81920
+
+
+def test_large_raw_batch_generates_in_float64(setup):
+    # a float64 batch above the old 100k cap runs, sizes its selected rows by default, and keeps the stock rate
+    if D.FLOAT != "float64":
+        pytest.skip("float32 keeps the 100k cap")
+    config = CosmicConfig((0,20000,0), (-10000,-5000,-10000), (10000,10000,10000),
+                          (-200000,-10000,-200000), (200000,15000,200000), "fixture")
+    with D.DeviceCosmicSource(config, seed=21, raw_batch=250000, table=TABLE, require_gpu=False) as big:
+        assert big.selected_capacity == D.default_selected_capacity(250000) > 8192
+        g, s, _ = big.generate(3000)
+    with D.DeviceCosmicSource(config, seed=21, raw_batch=50000, table=TABLE, require_gpu=False) as small:
+        g2, s2, _ = small.generate(3000)
+    # same accepted events in a live time that differs only by Poisson scatter (different streams)
+    r, r2 = 3000 / s.livetime.iloc[0], 3000 / s2.livetime.iloc[0]
+    assert abs(r / r2 - 1) < 5 * np.sqrt(2 / 3000)
+    assert abs(len(g) / len(g2) - 1) < 0.1
+
+
 def test_accepted_pool_overflow_and_host_boundary(setup):
     config = CosmicConfig((0,20000,0), (-10000,-5000,-10000), (10000,10000,10000),
                           (-200000,-10000,-200000), (200000,15000,200000), "fixture")

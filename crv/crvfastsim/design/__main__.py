@@ -35,7 +35,7 @@ def cmd_muons(a):
         if a.gen or not a.world or not a.events:
             raise SystemExit("--device-cry takes no gen tables and needs --world and --events")
         m = device_sample.build(a.device_cry, a.world, a.counters, a.events, a.seed, chunk=a.chunk, proxy=proxy,
-                                require_gpu=not a.allow_cpu, selected_capacity=a.selected_capacity,
+                                require_gpu=not a.allow_cpu, selected_capacity=a.selected_capacity, raw_batch=a.raw_batch,
                                 transport_batch=a.transport_batch, backend=a.transport)
         device_sample.save(a.out, m, proxy)
         extra = {k: v for k, v in m.items() if k.startswith("n_") or k in ("y_plane", "live_seconds", "provenance")}
@@ -234,7 +234,10 @@ def main(argv=None):
                    help="generate CRY on the device with this CosmicCRY preset instead of reading gen tables")
     m.add_argument("--events", type=int, help="--device-cry: accepted CRY events to generate")
     m.add_argument("--chunk", type=int, default=200000, help="--device-cry: accepted events per CRY chunk")
-    m.add_argument("--selected-capacity", type=int, default=8192, help="--device-cry: selected rows per raw batch")
+    m.add_argument("--selected-capacity", type=int, default=None,
+                   help="--device-cry: selected rows per raw batch (default: cry_device.default_selected_capacity)")
+    m.add_argument("--raw-batch", type=int, default=100000,
+                   help="--device-cry: raw CRY showers per device call (float64 up to 1e6; float32 up to 1e5)")
     m.add_argument("--transport-batch", type=int, default=4096)
     m.add_argument("--allow-cpu", action="store_true", help="--device-cry on the JAX CPU backend (tests only)")
     m.set_defaults(func=cmd_muons)

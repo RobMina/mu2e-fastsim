@@ -17,7 +17,7 @@ from . import sample as S
 
 
 def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY, require_gpu=True,
-          selected_capacity=8192, transport_batch=4096, backend="jax"):
+          selected_capacity=None, transport_batch=4096, backend="jax", raw_batch=100000):
     """dict of the sample arrays (as sample.crv_entry_states, concatenated over chunks) plus generation provenance."""
     from mu2efastsim.cosmic_cry import PRESETS
     from mu2efastsim.cry_device import DeviceCosmicSource
@@ -31,7 +31,8 @@ def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY,
         ew.device(transport_batch)
     setup_s = time.perf_counter() - t0
     parts, live, gen_s, tr_s, receipt = [], 0.0, 0.0, 0.0, {}
-    with DeviceCosmicSource(config, seed=seed, require_gpu=require_gpu, selected_capacity=selected_capacity) as src:
+    with DeviceCosmicSource(config, seed=seed, require_gpu=require_gpu, selected_capacity=selected_capacity,
+                            raw_batch=raw_batch) as src:
         for i, start in enumerate(range(0, events, chunk)):
             n = min(chunk, events - start)
             a = time.perf_counter()
@@ -49,7 +50,7 @@ def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY,
     out["live_seconds"] = live
     keep = ("generator", "sampling", "device", "particle_capacity", "selected_capacity", "device_batches",
             "device_setup_s", "device_kernel_wall_s", "device_copy_wall_s", "rng", "cosmic_config")
-    out["provenance"] = dict(preset=preset, seed=seed, events=events, chunk=chunk, transport=backend,
+    out["provenance"] = dict(preset=preset, seed=seed, events=events, chunk=chunk, raw_batch=raw_batch, transport=backend,
                              transport_batch=transport_batch,
                              concrete_substituted=ew.device().substituted if backend == "jax" else None, precision=dprec.provenance(),
                              setup_s=setup_s, generation_s=gen_s, transport_s=tr_s,

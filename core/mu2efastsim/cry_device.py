@@ -144,12 +144,28 @@ def _config(config):
             "mass": jnp.asarray([MASS[p] for p in pdgs])}
 
 
+# Largest raw batch per device call. Each call costs a fixed few ms on a GPU (48 ns per raw shower at 100k showers on
+# A40, A6000 and A100 alike), so larger calls amortise it. float64 goes to cryjax's limit; float32 stays at 100k,
+# because a batch's clock runs in the device float and the stock delay (t - clock) is rounded at the clock's ulp:
+# ~0.4 ns at 100k showers (5 ms of live time), ~4 ns at 1M.
+MAX_RAW_BATCH = {"float64": 1000000, "float32": 100000}
+
+
+def default_selected_capacity(raw_batch):
+    """Selected rows per raw batch: 8192 up to 100k showers (the run2 preset selects ~430 per 100k), then in
+    proportion. Overflow fails closed (the batch is refused), it never drops rows."""
+    return max(8192, -(-8192 * raw_batch // 100000))
+
+
 class DeviceCosmicSource(CosmicSource):
     """Device-generated accepted primaries; host buffering is the existing NumPy-chain boundary."""
-    def __init__(self, config, seed=1, *, raw_batch=100000, particle_capacity=None, selected_capacity=8192,
+    def __init__(self, config, seed=1, *, raw_batch=100000, particle_capacity=None, selected_capacity=None,
                  table=None, require_gpu=True):
-        if type(seed) is not int or not 0 <= seed < 2**64 or type(raw_batch) is not int or not 1 <= raw_batch <= 100000:
-            raise ValueError("invalid device CRY seed/raw batch")
+        top = MAX_RAW_BATCH.get(FLOAT, 100000)
+        if type(seed) is not int or not 0 <= seed < 2**64 or type(raw_batch) is not int or not 1 <= raw_batch <= top:
+            raise ValueError(f"invalid device CRY seed/raw batch (raw batch 1..{top} in {FLOAT})")
+        if selected_capacity is None:
+            selected_capacity = default_selected_capacity(raw_batch)
         if require_gpu and jax.default_backend() != "gpu":
             raise ValueError("on-device CRY requires the GPU backend; CPU is test-only")
         self.capacity = 4*raw_batch if particle_capacity is None else particle_capacity

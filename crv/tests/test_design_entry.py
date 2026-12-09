@@ -125,8 +125,8 @@ def test_device_build_bookkeeping(monkeypatch, tmp_path):
     calls = []
 
     class Source:
-        def __init__(self, config, seed, require_gpu, selected_capacity):
-            assert config == "cfg" and not require_gpu and selected_capacity == 99
+        def __init__(self, config, seed, require_gpu, selected_capacity, raw_batch):
+            assert config == "cfg" and not require_gpu and selected_capacity == 99 and raw_batch == 100000
             self.subrun = []
 
         def __enter__(self):
