@@ -1,15 +1,17 @@
 """The window search of veto.time_window_factor on the JAX device (time window backend "jax").
 
-The host keeps everything that sets the numbers: candidates, screening, the keyed random samples and the sampled hit
-times ts [groups, samples, candidates] (float64, NaN for an empty slot). The device runs the part that dominates the
-numpy path, per side and time sample:
+The host keeps the candidates, the screening, the FEB weights and the hit patterns' probabilities. With track keys
+(the scoring's path) the device draws each group's keyed samples (veto._keyed_normal / _keyed_uniform: splitmix64 on
+uint64, Box-Muller) for its own candidate slots only and forms the hit times (window_q_keyed); without keys the host
+draws them and passes the times (window_q). Then, per side and time sample:
   1. the layers in the window of every anchor candidate (bitwise OR over the candidates within anchor + window);
   2. every hit pattern (2^N) that holds the anchor's layer and at least k layers of that window;
   3. q = sum over patterns of P(pattern) [pattern passes], summed in pattern order (lax.fori_loop).
-Steps 1 and 2 are integer and comparison logic on the same float64 times, so they equal numpy's exactly; step 3 sums in
-a fixed order per group, so a group's q does not depend on the batch (a subset rescore reproduces the full one), and
-differs from numpy's einsum only by float rounding (~1e-16 relative). Shapes are padded to powers of two (few
-compiles).
+Steps 1 and 2 are integer and comparison logic on float64 times; step 3 sums in a fixed order per group. A group's q
+does not depend on the batch (a subset rescore reproduces the full one). It differs from numpy's only by float
+rounding: of the pattern sum (~1e-16 relative), and with device draws of log / cos / sqrt in the samples (an ulp),
+which moves a sampled time across a window edge only with probability ~1e-16. Groups are bucketed by their own
+candidate count and padded to powers of two (few compiles).
 """
 from __future__ import annotations
 
@@ -37,8 +39,47 @@ def chunk_groups(n_samples, n_patterns, k_pad):
     return 1 << int(np.floor(np.log2(g)))
 
 
+_GOLD, _MIX1, _MIX2 = np.uint64(0x9E3779B97F4A7C15), np.uint64(0xBF58476D1CE4E5B9), np.uint64(0x94D049BB133111EB)
+
+
+def _mix(x):
+    """splitmix64 finaliser on uint64 (veto._mix; uint64 arithmetic wraps)."""
+    x = x + _GOLD
+    x = (x ^ (x >> np.uint64(30))) * _MIX1
+    x = (x ^ (x >> np.uint64(27))) * _MIX2
+    return x ^ (x >> np.uint64(31))
+
+
+def _uniform(kk, stream, ctr):
+    """veto._keyed_uniform: kk [G] uint64, ctr [...] uint64 counters -> [G, ...] in (0, 1)."""
+    base = _mix(kk ^ _mix(jnp.asarray(np.uint64(stream))))
+    h = _mix(base.reshape((-1,) + (1,) * ctr.ndim) ^ _mix(ctr)[None])
+    return ((h >> jnp.uint64(11)).astype(jnp.float64) + 0.5) * 2.0 ** -53
+
+
+@partial(jax.jit, static_argnames=("side", "nmax", "n_samples", "use_phase"))
+def _window_q_keyed(kk, T, Sd, A, phase, lay, valid, W, k, pb, side, nmax, n_samples, use_phase):
+    b, kf = T.shape[1], A.shape[2]
+    s_ = jnp.arange(n_samples, dtype=jnp.uint64)
+    j_ = jnp.arange(b, dtype=jnp.uint64)
+    ctr = (s_[:, None] << jnp.uint64(40)) | (jnp.uint64(side) << jnp.uint64(20)) | j_[None, :]   # (S, 2, Kmax) index
+    u1, u2 = _uniform(kk, 2, ctr), _uniform(kk, 3, ctr)                             # veto._keyed_normal stream 1
+    z = jnp.sqrt(-2.0 * jnp.log(u1)) * jnp.cos(2.0 * jnp.pi * u2)                   # [G, S, b]
+    ts = T[:, None, :] + Sd[:, None, :] * z
+    if use_phase:
+        f_ = jnp.arange(kf, dtype=jnp.uint64)
+        U = _uniform(kk, 0, (s_[:, None] << jnp.uint64(20)) | f_[None, :]) * phase  # [G, S, KF]
+        ts = ts + jnp.einsum("gsf,gkf->gsk", U, A)
+    ts = jnp.where(valid[:, None, :], ts, jnp.nan)
+    return _q(ts, lay, valid, W, k, pb, nmax)
+
+
 @partial(jax.jit, static_argnames=("nmax",))
 def _window_q(ts, lay, valid, W, k, pb, nmax):
+    return _q(ts, lay, valid, W, k, pb, nmax)
+
+
+def _q(ts, lay, valid, W, k, pb, nmax):
     P = 1 << nmax
     B = jnp.arange(P, dtype=jnp.int32)
     lbit = jnp.left_shift(jnp.int32(1), lay)                                         # [G, K]
@@ -91,5 +132,55 @@ def window_q(ts, lay, valid, W, k, pb, nmax):
             p_[:n] = pb[r]
             q = _window_q(jnp.asarray(t_), jnp.asarray(l_), jnp.asarray(v_), jnp.asarray(w_), jnp.asarray(k_),
                           jnp.asarray(p_), int(nmax))
+            out[r] = np.asarray(q)[:n]
+    return out
+
+
+def window_q_keyed(kk, side, T, Sd, A, phase, lay, valid, W, k, pb, nmax, n_samples):
+    """q [c, S] as window_q, with the keyed samples drawn on the device: kk [c] uint64 (the group keys mixed with the
+    seed, as veto.time_window_factor), T, Sd [c, K] the candidates' mean time and sd on this side, A [c, K, KF] their
+    FEB weights (used when phase > 0)."""
+    c, K = T.shape
+    S = int(n_samples)
+    out = np.empty((c, S))
+    if not c:
+        return out
+    P = 1 << int(nmax)
+    use_phase = bool(phase > 0)
+    kf = int(_pow2(A.shape[2])) if use_phase else 1
+    kb = _pow2(valid.sum(1), 2)
+    kk_ = np.minimum(np.asarray(k, np.int64), 1 << 30).astype(np.int32)
+    kk = np.asarray(kk, np.uint64)
+    for b in np.unique(kb):
+        rows = np.flatnonzero(kb == b)
+        b = int(b)
+        kc = min(b, K)
+        ch = chunk_groups(S, P, b)
+        for a in range(0, len(rows), ch):
+            r = rows[a:a + ch]
+            n = len(r)
+            m = min(ch, int(_pow2(n)))
+            key = np.zeros(m, np.uint64)
+            key[:n] = kk[r]
+            t_ = np.zeros((m, b))
+            t_[:n, :kc] = T[r, :kc]
+            s_ = np.zeros((m, b))
+            s_[:n, :kc] = Sd[r, :kc]
+            a_ = np.zeros((m, b, kf))
+            if use_phase:
+                a_[:n, :kc, :A.shape[2]] = A[r, :kc]
+            l_ = np.zeros((m, b), np.int32)
+            l_[:n, :kc] = lay[r, :kc]
+            v_ = np.zeros((m, b), bool)
+            v_[:n, :kc] = valid[r, :kc]
+            w_ = np.zeros(m)
+            w_[:n] = W[r]
+            k_ = np.full(m, 1 << 30, np.int32)
+            k_[:n] = kk_[r]
+            p_ = np.zeros((m, P))
+            p_[:n] = pb[r]
+            q = _window_q_keyed(jnp.asarray(key), jnp.asarray(t_), jnp.asarray(s_), jnp.asarray(a_), float(phase),
+                                jnp.asarray(l_), jnp.asarray(v_), jnp.asarray(w_), jnp.asarray(k_), jnp.asarray(p_),
+                                int(side), int(nmax), S, use_phase)
             out[r] = np.asarray(q)[:n]
     return out

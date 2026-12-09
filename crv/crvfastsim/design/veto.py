@@ -455,8 +455,9 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
             zall = rng.standard_normal((nc, S_, 2, Kmax))
         else:
             kk = _mix(np.asarray(key_g, np.uint64)[g] ^ _mix(np.uint64(cfg.seed)))
-            U = _keyed_uniform(kk, 0, (S_, KF)) * phase if phase > 0 else np.zeros((nc, S_, KF))
-            zall = _keyed_normal(kk, 1, (S_, 2, Kmax))
+            if backend != "jax":                      # jax: drawn on the device per group (window_q_keyed)
+                U = _keyed_uniform(kk, 0, (S_, KF)) * phase if phase > 0 else np.zeros((nc, S_, KF))
+                zall = _keyed_normal(kk, 1, (S_, 2, Kmax))
         q_win = np.zeros((nc, S_, 2))
         p_now = np.zeros((nc, 2))
         for side in (0, 1):
@@ -487,6 +488,10 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
                 mpos = np.searchsorted(todo, gi[mx]) - a
                 ok_ = (mpos >= 0) & (mpos < nc)
                 np.add.at(A, (mpos[ok_], inv_slot[mc[ok_]], fslot_of_x[mx[ok_]]), mw[ok_])
+            if backend == "jax" and key_g is not None:
+                qs = TJ.window_q_keyed(kk, side, T, S, A, phase, lay, valid, W[g], k[g], pb, nmax, S_)
+                q_win[:, :, side] = np.where(safe[g, side, None], p_now[:, side, None], qs)
+                continue
             ts = T[:, None, :] + S[:, None, :] * zall[:, :, side, :K] + np.einsum("csf,ckf->csk", U, A)   # [c, S, K]
             ts = np.where(valid[:, None, :], ts, np.nan)
             if backend == "jax":

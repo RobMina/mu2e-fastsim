@@ -294,3 +294,16 @@ def test_evaluate_time_window_backends_agree(counters, dtype):
     assert r["auto"]["inefficiency"] == r["numpy"]["inefficiency"]          # straight lines: auto is numpy
     assert r["jax"]["inefficiency"] == pytest.approx(r["numpy"]["inefficiency"], rel=1e-12)
     assert r["jax"]["inefficiency"] > F.evaluate(F.M.Design(), mu, ctx, F.FomConfig(), dtype=dtype)["inefficiency"]
+
+
+def test_jax_keyed_draws_are_the_numpy_ones():
+    """timewindow_jax draws the keyed uniforms bit for bit as veto._keyed_uniform, the normals to an ulp."""
+    import jax.numpy as jnp
+    from crvfastsim.design import timewindow_jax as TJ
+    kk = V._mix(np.arange(1, 40, dtype=np.uint64))
+    s_, sd, j_ = np.meshgrid(np.arange(8, dtype=np.uint64), np.arange(2, dtype=np.uint64),
+                             np.arange(16, dtype=np.uint64), indexing="ij")
+    ctr = (s_ << np.uint64(40)) | (sd << np.uint64(20)) | j_
+    for stream in (0, 2, 3):
+        np.testing.assert_array_equal(np.asarray(TJ._uniform(jnp.asarray(kk), stream, jnp.asarray(ctr))),
+                                      V._keyed_uniform(kk, stream, (8, 2, 16)))
