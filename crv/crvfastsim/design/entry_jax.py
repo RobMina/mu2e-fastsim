@@ -43,6 +43,7 @@ class EntryTransport:
         world, self.substituted = host_material_rule(world)
         self.dev = TJ.DeviceTransport(geom, world, stage="C", batch_size=batch_size)
         self.y_plane, self.batch_size = self.dev.y, batch_size
+        self.in_flight = 64       # batches launched before their results are copied back (bounds device memory)
         self.kernel = dprec.jit(self._batch)
 
     def _batch(self, key, o, d, p, active):
@@ -60,13 +61,25 @@ class EntryTransport:
         key = jax.random.key(int(seed) & 0xffffffff)
         out = [np.zeros((n, 3)), np.zeros((n, 3)), np.zeros(n), np.zeros(n, bool)]
         b = self.batch_size
+        pending = []
+
+        def drain():                      # copy the launched batches back (in launch order)
+            for start, m, res in pending:
+                res = dprec.host(jax.device_get(res))
+                for k in range(4):
+                    out[k][start:start + m] = res[k][:m]
+            pending.clear()
+
         for i, start in enumerate(range(0, n, b)):
             m = min(b, n - start)
             ob = np.zeros((b, 3)); ob[:, 1] = self.y_plane + 1.0; ob[:m] = o[start:start + m]
             db = np.zeros((b, 3)); db[:, 1] = -1.0; db[:m] = d[start:start + m]
             pb = np.full(b, 1000.0); pb[:m] = p[start:start + m]
-            res = dprec.host(jax.device_get(self.kernel(jax.random.fold_in(key, i), jnp.asarray(ob), jnp.asarray(db),
-                                                        jnp.asarray(pb), jnp.arange(b) < m)))
-            for k in range(4):
-                out[k][start:start + m] = res[k][:m]
+            # launched without waiting: the host pads the next batch while the device runs this one (same keys and
+            # inputs, so the same results as copying each batch back before the next)
+            pending.append((start, m, self.kernel(jax.random.fold_in(key, i), jnp.asarray(ob), jnp.asarray(db),
+                                                  jnp.asarray(pb), jnp.arange(b) < m)))
+            if len(pending) >= self.in_flight:
+                drain()
+        drain()
         return tuple(out)

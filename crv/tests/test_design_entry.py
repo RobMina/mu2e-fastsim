@@ -82,6 +82,24 @@ def test_device_world_matches_host_reference():
         np.testing.assert_array_equal(a, b)
 
 
+def test_batches_in_flight_do_not_change_the_result():
+    # run() launches batches before copying earlier ones back; copying each one back first (in_flight 1, the earlier
+    # loop) gives the same arrays bit for bit, with a short last batch
+    ew = _prepared()
+    g = _gen(9000, seed=4)
+    o = g[["x", "y", "z"]].to_numpy()
+    p0 = np.linalg.norm(g[["px", "py", "pz"]].to_numpy(), axis=1)
+    d = g[["px", "py", "pz"]].to_numpy() / p0[:, None]
+    et = ew.device(batch_size=1024)
+    runs = []
+    for k in (1, 3, 64):
+        et.in_flight = k
+        runs.append(et.run(o, d, p0, seed=13))
+    for r in runs[1:]:
+        for a, b in zip(r, runs[0]):
+            np.testing.assert_array_equal(a, b)
+
+
 def test_crv_entry_states_backends_agree_and_count():
     ew = _prepared()
     g = _gen(30000, seed=7)
