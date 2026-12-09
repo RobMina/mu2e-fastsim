@@ -373,6 +373,7 @@ def _rows(idx, pos):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("design", ["rect", "tri"])
 def test_jax_crossings_are_the_numpy_rows(counters, dtype, design):
+    pytest.importorskip("jax")
     from crvfastsim.design import segments_jax as SJ
     des = M.Design() if design == "rect" else M.Design(n_layers=4, thickness=30.0, width=42.38, profile="triangle")
     dg = M.build(des, counters)
@@ -391,6 +392,7 @@ def test_jax_crossings_are_the_numpy_rows(counters, dtype, design):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_jax_crossings_of_replica_segments(counters, dtype):
+    pytest.importorskip("jax")
     dg, _, tv = _scattered(counters)
     assert not tv.straight and len(tv.t0) > tv.n_rep           # several segments per replica
     a = BL.crossings(dg, tv, dtype, "numpy")
@@ -406,6 +408,7 @@ def test_jax_crossings_of_replica_segments(counters, dtype):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_jax_backend_scores_the_same(counters, dtype):
+    pytest.importorskip("jax")
     _, mb, _ = _scattered(counters, n=400)
     mu = {k: mb[k] for k in ("origin", "direction", "p")}
     ctx = _ctx(counters)

@@ -259,6 +259,7 @@ def _random_groups(seed=5, ng=60, nmax=4):
 def test_jax_window_matches_numpy(keyed, phase):
     """backend "jax" (timewindow_jax): the same samples and window logic, equal up to the rounding of the pattern
     sum."""
+    pytest.importorskip("jax")
     a = _random_groups()
     if not keyed:
         a["key_g"] = None
@@ -272,6 +273,7 @@ def test_jax_window_matches_numpy(keyed, phase):
 
 
 def test_jax_window_does_not_depend_on_the_batch():
+    pytest.importorskip("jax")
     a = _random_groups(seed=9, ng=24)
     cfg = V.TimeWindowConfig(n_samples=64, feb_phase_ns=12.5)
     full = V.time_window_factor(cfg=cfg, backend="jax", **a)
@@ -287,19 +289,23 @@ def test_jax_window_does_not_depend_on_the_batch():
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_evaluate_time_window_backends_agree(counters, dtype):
+    pytest.importorskip("jax")
     ctx, mu = _ctx(counters), _muons(3000)
     tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 2.0), ("B", 2.0)))
     r = {be: F.evaluate(F.M.Design(), mu, ctx, F.FomConfig(time_window=tw, time_window_backend=be), dtype=dtype)
          for be in ("numpy", "jax")}
-    assert F.FomConfig().time_window_backend == "jax"
+    assert F.FomConfig().time_window_backend == "auto"
+    assert F.evaluate(F.M.Design(), mu, ctx, F.FomConfig(time_window=tw), dtype=dtype)["inefficiency"] == \
+        r["jax"]["inefficiency"]                                           # auto is jax when installed
     with pytest.raises(ValueError):
-        F.evaluate(F.M.Design(), mu, ctx, F.FomConfig(time_window=tw, time_window_backend="auto"), dtype=dtype)
+        F.evaluate(F.M.Design(), mu, ctx, F.FomConfig(time_window=tw, time_window_backend="cuda"), dtype=dtype)
     assert r["jax"]["inefficiency"] == pytest.approx(r["numpy"]["inefficiency"], rel=1e-12)
     assert r["jax"]["inefficiency"] > F.evaluate(F.M.Design(), mu, ctx, F.FomConfig(), dtype=dtype)["inefficiency"]
 
 
 def test_jax_keyed_draws_are_the_numpy_ones():
     """timewindow_jax draws the keyed uniforms bit for bit as veto._keyed_uniform, the normals to an ulp."""
+    pytest.importorskip("jax")
     import jax.numpy as jnp
     from crvfastsim.design import timewindow_jax as TJ
     kk = V._mix(np.arange(1, 40, dtype=np.uint64))

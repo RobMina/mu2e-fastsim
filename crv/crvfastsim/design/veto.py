@@ -325,7 +325,7 @@ def _keyed_normal(key, stream, shape):
     return np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2)
 
 
-TIME_WINDOW_BACKENDS = ("numpy", "jax")
+TIME_WINDOW_BACKENDS = ("numpy", "jax", "auto")
 
 
 def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g, k_g, window_g, cfg, feb=None,
@@ -348,10 +348,14 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     key_g [ng] uint64 (track_keys of each group's track): each group's time samples come from its key and cfg.seed
     alone, so a group gets the same samples in any batch (a subset rescore reproduces the full one) and every group
     of one track the same (common random numbers); None: one cfg.seed stream over the groups in batch order.
-    backend "jax": the window search and the pattern sum on the device (timewindow_jax; the same samples, the factor
-    equal up to float rounding of the pattern sum, and batch-independent with keys)."""
+    backend "jax": the samples (with keys), the window search and the pattern sum on the device (timewindow_jax; the
+    factor equal up to float rounding, and batch-independent with keys); "auto": jax when JAX is installed, else numpy.
+    """
     if backend not in TIME_WINDOW_BACKENDS:
         raise ValueError(f"time window backend {backend!r}: expected one of {TIME_WINDOW_BACKENDS}")
+    if backend == "auto":
+        import importlib.util
+        backend = "jax" if importlib.util.find_spec("jax") is not None else "numpy"
     f = np.ones(ng)
     if not len(gi) or ng == 0:
         return f

@@ -79,10 +79,11 @@ class FomConfig:
                            # affected muons; None = straight lines from the MSC plane (no material below it)
     crossings_backend: str = "auto"    # bar crossings of the lines and replica segments: "numpy"
                                        # (veto.sector_crossings), "jax" (segments_jax: slab and window on the
-                                       # device; the same rows) or "auto" (jax for replicas, numpy for lines)
-    time_window_backend: str = "jax"   # the time window's samples and window search (veto.time_window_factor):
+                                       # device; the same rows) or "auto" (jax for replicas when installed, numpy
+                                       # for lines)
+    time_window_backend: str = "auto"  # the time window's samples and window search (veto.time_window_factor):
                                        # "jax" (timewindow_jax: equal to "numpy" up to float rounding, about 2x
-                                       # (lines) to 4x (replicas) faster) or "numpy"
+                                       # (lines) to 4x (replicas) faster), "numpy", or "auto" (jax when installed)
 
 
 def attach_below(muons, cfg, dg0, cache_dir=None, log=None):

@@ -112,9 +112,9 @@ the design, so it is built once per sample and cached (`$CRVFS_BELOW_CACHE` or t
   No scattering.
 `FomConfig.crossings_backend` "jax" finds the bar crossings of the lines and replica segments on the JAX device
 (`segments_jax`: slab and time window per sector on the device, exact rows rebuilt on the host); it gives the same
-rows as "numpy" (`veto.sector_crossings`) in float32 and float64. The default "auto" uses jax for replicas (crossings
+rows as "numpy" (`veto.sector_crossings`) in float32 and float64. The default "auto" uses jax for replicas when JAX is installed (crossings
 about 8x (float64) to 16x (float32) faster on one CPU core, the whole replica scoring about 1.7x) and numpy for
-straight lines (no gain). `FomConfig.time_window_backend` "jax" (default) runs the finder's time window
+straight lines (no gain). `FomConfig.time_window_backend` "jax" (the default "auto" when JAX is installed; numpy without it) runs the finder's time window
 (`veto.time_window_factor`) on the device (`timewindow_jax`): each group's keyed time samples (the same splitmix64
 draws as the host) for its own candidate slots, the window search and the hit-pattern sum, groups bucketed by their
 candidate count. It equals "numpy" up to float rounding (in practice the same P_miss) and does not depend on the
