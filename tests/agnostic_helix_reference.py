@@ -31,7 +31,7 @@ import math
 
 import numpy as np
 
-from mpr_reference import poly_atan2
+from mpr_reference import poly_atan2, std_sort  # noqa: F401  (std_sort: used below and by the tests)
 
 f = np.float32
 TWOPI = 2. * math.pi                           # static constexpr double _twopi = 2.*M_PI
@@ -46,104 +46,6 @@ DIRECTIONS = {"downstream", "upstream", "unknown"}
 DETECTOR_SYSTEM_Z0 = 10171.0                       # mu2e.detectorSystemZ0 (geom_run1_a.txt), mm
 
 
-def std_sort(a, less, diag=None):
-    """libstdc++ (GCC 13) std::sort on the list a, in place: introsort (median of three to the first element,
-    unguarded Hoare partition, threshold 16) whose ranges past the depth limit 2 lg(n) are heap sorted
-    (std::__partial_sort(first, last, last): __make_heap, then __sort_heap, with __adjust_heap / __push_heap), then
-    the final insertion sort. `diag["heap_sort"]` counts the heap-sorted ranges."""
-    def lg(n):
-        return n.bit_length() - 1
-
-    def move_median_to_first(r, x, y, z):
-        if less(a[x], a[y]):
-            if less(a[y], a[z]): a[r], a[y] = a[y], a[r]
-            elif less(a[x], a[z]): a[r], a[z] = a[z], a[r]
-            else: a[r], a[x] = a[x], a[r]
-        elif less(a[x], a[z]): a[r], a[x] = a[x], a[r]
-        elif less(a[y], a[z]): a[r], a[z] = a[z], a[r]
-        else: a[r], a[y] = a[y], a[r]
-
-    def partition(first, last, pivot):
-        while True:
-            while less(a[first], a[pivot]): first += 1
-            last -= 1
-            while less(a[pivot], a[last]): last -= 1
-            if not first < last:
-                return first
-            a[first], a[last] = a[last], a[first]
-            first += 1
-
-    def adjust_heap(first, hole, length, value):
-        top = second = hole
-        while second < (length - 1) // 2:
-            second = 2 * (second + 1)
-            if less(a[first + second], a[first + second - 1]):
-                second -= 1
-            a[first + hole] = a[first + second]
-            hole = second
-        if (length & 1) == 0 and second == (length - 2) // 2:
-            second = 2 * (second + 1)
-            a[first + hole] = a[first + second - 1]
-            hole = second - 1
-        parent = (hole - 1) // 2                                     # __push_heap
-        while hole > top and less(a[first + parent], value):
-            a[first + hole] = a[first + parent]
-            hole = parent
-            parent = (hole - 1) // 2
-        a[first + hole] = value
-
-    def heap_sort(first, last):
-        length = last - first
-        if length >= 2:                                              # __make_heap
-            parent = (length - 2) // 2
-            while True:
-                adjust_heap(first, parent, length, a[first + parent])
-                if parent == 0:
-                    break
-                parent -= 1
-        while last - first > 1:                                      # __sort_heap: __pop_heap(first, last, last)
-            last -= 1
-            value = a[last]
-            a[last] = a[first]
-            adjust_heap(first, 0, last - first, value)
-        if diag is not None:
-            diag["heap_sort"] = diag.get("heap_sort", 0) + 1
-
-    def introsort(first, last, depth):
-        while last - first > 16:
-            if depth == 0:
-                heap_sort(first, last)
-                return
-            depth -= 1
-            mid = first + (last - first) // 2
-            move_median_to_first(first, first + 1, mid, last - 1)
-            cut = partition(first + 1, last, first)
-            introsort(cut, last, depth)
-            last = cut
-
-    def linear_insert(i):
-        v = a[i]; j = i - 1
-        while less(v, a[j]):
-            a[j + 1] = a[j]; j -= 1
-        a[j + 1] = v
-
-    def insertion(first, last):
-        for i in range(first + 1, last):
-            if less(a[i], a[first]):
-                v = a[i]; a[first + 1:i + 1] = a[first:i]; a[first] = v
-            else:
-                linear_insert(i)
-
-    n = len(a)
-    if n:
-        introsort(0, n, lg(n) * 2)
-        if n > 16:
-            insertion(0, 16)
-            for i in range(16, n):
-                linear_insert(i)
-        else:
-            insertion(0, n)
-    return a
 
 
 def _div(a, b):

@@ -22,8 +22,12 @@ event at the secondary's weight; the stripped event is written at 1 - the sum of
 (FamilySplitSource; two families never share an event). `families` builds that table.
 
 The muon's continuous loss is the restricted ionisation below the cut (hepsimkernels.eloss) plus the mean radiative
-loss below the cut (brems and pairs) and the whole photonuclear loss at its mean (photonuclear secondaries are not
-made here); with ``fluct`` the ionisation part is fluctuated (Urban). The muon's direction is not deflected (no
+loss below the cut (brems and pairs); with ``fluct`` the ionisation part is fluctuated (Urban). Photonuclear
+interactions (`photonuclear`): ``library`` (default, as stock: G4MuonNuclearProcess) makes them discrete at Geant4's
+rate (hepsimkernels.munuclear), the muon losing eps, with their e+-/gamma above the cut from the Geant4 library, at
+weight 1 in every scheme (upstream's copier splits only muIoni, muBrems, muPairProd and Decay); ``mean_loss`` adds
+the whole photonuclear loss to the continuous loss and makes no secondaries. `pair_xs` picks the muPairProd rate:
+Geant4's lambda table (``table``, default, as stock) or the model's cross section (``model``). The muon's direction is not deflected (no
 multiple scattering, no recoil): this reference checks the schemes, the transport adds the rest.
 Units: MeV, mm, ns.
 """
@@ -31,6 +35,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from hepsimkernels import eloss as E
+from hepsimkernels import munuclear as N
 from hepsimkernels import muradiative as R
 from hepsimkernels import musecondaries as S
 
@@ -40,6 +45,9 @@ C_MM_NS = 299.792458
 MMU = S.MMU
 ME = S.ME
 SCHEMES = ("analog", "split", "forced")
+PHOTONUCLEAR = ("library", "mean_loss")
+PAIR_XS = S.PAIR_XS
+NUCLEAR = "muonNuclear"
 STREAMS = ("analog", "main", "mudif")
 T_STOP = 1.0                      # MeV: below this the muon is stopped (decays at rest are not followed)
 
@@ -87,9 +95,9 @@ _TK = np.geomspace(1.0, 1e8, 321)
 _RAD = {}
 
 
-def _rad_restricted(mat, cut):
-    """[nT] mean radiative loss per mm below the cut (brems, pairs) plus the whole photonuclear loss."""
-    key = (mat.name, float(cut))
+def _rad_restricted(mat, cut, nuclear=True):
+    """[nT] mean radiative loss per mm below the cut (brems, pairs), plus the whole photonuclear loss if `nuclear`."""
+    key = (mat.name, float(cut), bool(nuclear))
     if key in _RAD:
         return _RAD[key]
     out = np.zeros(_TK.size)
@@ -100,27 +108,61 @@ def _rad_restricted(mat, cut):
         f = np.zeros(v.size)
         below = v * e <= cut
         f[below] = R.dsigma_dv_per_mm(mat, e, v[below], processes=("brems", "pair"))
-        f = f + R.dsigma_dv_per_mm(mat, e, v, processes=("nuclear",))
+        if nuclear:
+            f = f + R.dsigma_dv_per_mm(mat, e, v, processes=("nuclear",))
         g = e * v * v * f
         out[i] = np.sum(0.5 * (g[1:] + g[:-1]) * np.diff(lv))
     _RAD[key] = out
     return out
 
 
-def continuous_dedx(mat, tkin, cut):
-    """Mean continuous loss [MeV/mm] below the secondary cut (ionisation, radiative) for kinetic energies tkin."""
+def continuous_dedx(mat, tkin, cut, nuclear=True):
+    """Mean continuous loss [MeV/mm] below the secondary cut (ionisation, radiative; with `nuclear` the whole
+    photonuclear loss) for kinetic energies tkin."""
     tkin = np.asarray(tkin, float)
     p = np.sqrt(tkin * (tkin + 2 * MMU))
     ion = E.dedx_restricted(mat, p, cut)
-    rad = np.interp(np.log(tkin), np.log(_TK), _rad_restricted(mat, float(cut)))
+    rad = np.interp(np.log(tkin), np.log(_TK), _rad_restricted(mat, float(cut), nuclear))
     return ion + rad
 
 
-def rates(mat, tkin, cut):
-    """[3] interactions above the cut per mm: muIoni, muBrems, muPairProd."""
+_PAIR_TABLE = {}
+
+
+def _pair_rate(mat, t, cut, pair_xs):
+    """musecondaries.pair_rate_per_mm at the default table cut, with Geant4's lambda table built once per material
+    (pair_rate_per_mm rebuilds it on every call)."""
+    model = S.pair_model_rate_per_mm(mat, t, cut)
+    if pair_xs == "model":
+        return model
+    if mat.name not in _PAIR_TABLE:
+        _PAIR_TABLE[mat.name] = S.pair_lambda_table(mat, S.PAIR_MIN_ENERGY)
+    x, y, d = _PAIR_TABLE[mat.name]
+    tab = np.maximum(S.g4_log_vector_value(x, y, d, t), 0.0)
+    mod = S.pair_model_rate_per_mm(mat, t, S.PAIR_MIN_ENERGY)
+    return model * np.where(mod > 0, tab / np.where(mod > 0, mod, 1.0), 0.0)
+
+
+def rates(mat, tkin, cut, pair_xs="table"):
+    """[3] interactions above the cut per mm: muIoni, muBrems, muPairProd (pair_xs: musecondaries.pair_rate_per_mm)."""
+    if pair_xs not in PAIR_XS:
+        raise ValueError(f"pair_xs must be one of {PAIR_XS}")
     t = np.array([tkin], float)
     return np.array([S.delta_rate_per_mm(mat, t, cut)[0], S.brems_rate_per_mm(mat, t, cut)[0],
-                     S.pair_rate_per_mm(mat, t, cut)[0]])
+                     _pair_rate(mat, t, cut, pair_xs)[0]])
+
+
+def nuclear(rng, mat, tkin, u, cut, charge=-1, lib=None):
+    """One muonNuclear interaction (hepsimkernels.munuclear, the library's hadronic vertex): (eps, pdg [k], ke [k],
+    dir [k, 3]) for its e+-/gamma above the kinetic-energy cut."""
+    lib = N.library() if lib is None else lib
+    ns = N.sample_nuclear(rng, mat, np.array([float(tkin)]), np.asarray(u, float)[None, :], cut=lib.pmin, lib=lib,
+                          mu_pdg=13 if charge < 0 else -13)
+    m = np.where(ns.pdg == 22, 0.0, ME)
+    ke = ns.energy - m
+    k = ke > cut
+    pm = np.linalg.norm(ns.p[k], axis=1)
+    return float(ns.eps[0]), ns.pdg[k], ke[k], ns.p[k] / pm[:, None]
 
 
 # --- one interaction, n samples -------------------------------------------------------------------------------------
@@ -187,12 +229,18 @@ PROC_NAMES = SP.PROCESSES
 
 def run_muon(rng, mats, path, tkin0, charge=-1, scheme="split", stream="main", cut=SP.SOFT_KILL_KE, copies=None,
              forced_regions=None, decay_window=SP.DECAY_WINDOW_NS, decay_copies=None, step_max=10.0,
-             frac_max=0.02, fluct=False, decays=True):
+             frac_max=0.02, fluct=False, decays=True, photonuclear="library", nuc_lib=None, pair_xs="table"):
     """Carry one muon along `path`. copies: {region: split.Copies} for ``split`` (default split.region_copies());
     forced_regions: the regions where ``forced`` forces (default: the keys of copies); decay_copies: split.Copies of
-    the decay stream (default split.decay_copies() for split, Copies() for forced)."""
+    the decay stream (default split.decay_copies() for split, Copies() for forced); photonuclear, pair_xs: the
+    switches of the module docstring (nuc_lib: a munuclear library, default munuclear.library())."""
     if scheme not in SCHEMES or stream not in STREAMS:
         raise ValueError(f"scheme {scheme!r} / stream {stream!r}")
+    if photonuclear not in PHOTONUCLEAR or pair_xs not in PAIR_XS:
+        raise ValueError(f"photonuclear {photonuclear!r} / pair_xs {pair_xs!r}")
+    discrete_nuc = photonuclear == "library"
+    if discrete_nuc and nuc_lib is None:
+        nuc_lib = N.library()
     copies = SP.region_copies() if copies is None else copies
     forced_regions = set(copies) if forced_regions is None else set(forced_regions)
     if decay_copies is None:
@@ -211,6 +259,7 @@ def run_muon(rng, mats, path, tkin0, charge=-1, scheme="split", stream="main", c
         tau_d = float(rng.exponential(SP.TAU_MU_NS))
     decayed = False
     nsteps = 0
+    n_nuc = 0
     # forced-scheme reservoirs: per process (Lambda, chosen state) of the current crossing
     res = None
 
@@ -241,7 +290,7 @@ def run_muon(rng, mats, path, tkin0, charge=-1, scheme="split", stream="main", c
         rule = copies.get(reg, SP.Copies()) if scheme == "split" else SP.Copies()
         s0, L = 0.0, float(path.length[iseg])
         while s0 < L and tkin > T_STOP and not decayed:
-            dedx = float(continuous_dedx(mat, tkin, cut))
+            dedx = float(continuous_dedx(mat, tkin, cut, not discrete_nuc))
             h = min(step_max, L - s0, frac_max * tkin / max(dedx, 1e-30))
             p_mag = np.sqrt(tkin * (tkin + 2 * MMU))
             dtau = h * MMU / (p_mag * C_MM_NS)
@@ -265,7 +314,7 @@ def run_muon(rng, mats, path, tkin0, charge=-1, scheme="split", stream="main", c
                 tkin = tkin_d
                 tau = tau_d
                 break
-            lam = rates(mat, tkin, cut) * h
+            lam = rates(mat, tkin, cut, pair_xs) * h
             if forced_here:
                 for p in range(3):
                     if lam[p] > 0:
@@ -284,6 +333,14 @@ def run_muon(rng, mats, path, tkin0, charge=-1, scheme="split", stream="main", c
                         continue
                     for i, j, w, forced in copies_of(pdg, ke, d, SP.Copies(n, rule.max_energy)):
                         out.add(pdg[i, j], ke[i, j], d[i, j], xa + s * u, tau, w, forced, PROC_NAMES[p], reg)
+            if discrete_nuc:
+                for _ in range(rng.poisson(float(N.nuclear_rate_per_mm(mat, np.array([tkin]))[0]) * h)):
+                    s = rng.random() * h
+                    eps, pdg, ke, d = nuclear(rng, mat, tkin, u, cut, charge, nuc_lib)
+                    transfer += eps
+                    n_nuc += 1
+                    for j in range(ke.size):
+                        out.add(pdg[j], ke[j], d[j], xa + s * u, tau, 1.0, False, NUCLEAR, reg)
             dE = dedx * h
             if fluct:
                 dE = float(E.sample_loss(rng, mat, np.array([p_mag]), np.array([h]), cut)[0])
@@ -297,7 +354,8 @@ def run_muon(rng, mats, path, tkin0, charge=-1, scheme="split", stream="main", c
     flush(res)
     if stream == "mudif" and not decayed and tkin <= T_STOP:
         keep = False                                      # it would decay at rest: not a decay in flight
-    return Result(out.table(), keep=keep, stream_weight=float(sw), tkin_end=tkin, decayed=decayed, n_steps=nsteps)
+    return Result(out.table(), keep=keep, stream_weight=float(sw), tkin_end=tkin, decayed=decayed, n_steps=nsteps,
+                  extra={"n_nuclear": n_nuc})
 
 
 def families(results, scheme, stream="main", run=1, subrun=0, first_event=1):

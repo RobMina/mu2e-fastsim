@@ -46,7 +46,7 @@ import numpy as np
 
 from .calhelix import _cint, _lsq, _merge_event, _or, _seqsum, _terms as _t4, _mask
 from .exact import g as _g, m as _m, strict
-from .mpr import SORT_THRESHOLD, _argmax, _d, _f, _round, poly_atan2
+from .mpr import SORT_THRESHOLD, _argmax, _d, _f, _heap_sort, _round, poly_atan2
 from .tzcluster import _chi2dof, _dydx, _terms as _t2raw, _y0
 
 F32, F64, I32, I64 = jnp.float32, jnp.float64, jnp.int32, jnp.int64
@@ -213,53 +213,6 @@ def _w(c, a, b):
 
 
 # --- the z sort: std::sort with the heap-sort fallback ------------------------------------------------------------
-
-def _heap_sort(a, f, l, key, on):
-    """std::__partial_sort(first, last, last) on the slots [f, l) of the arrangement a (operator< on key): __make_heap,
-    then __sort_heap, through __adjust_heap and __push_heap; a no-op where `on` is false."""
-    ln = jnp.where(on, l - f, 0).astype(I32)
-
-    def adjust(a, hole, length, value):
-        top = hole
-
-        def c1(c):
-            return c[2] < (length - 1) // 2
-
-        def b1(c):
-            a, hole, second = c
-            second = 2 * (second + 1)
-            second = jnp.where(key[a[f + second]] < key[a[f + second - 1]], second - 1, second)
-            return a.at[f + hole].set(a[f + second]), second, second
-
-        a, hole, second = jax.lax.while_loop(c1, b1, (a, hole, hole))
-        ev = ((length & 1) == 0) & (second == (length - 2) // 2)
-        s2 = 2 * (second + 1)
-        a = jnp.where(ev, a.at[f + hole].set(a[jnp.maximum(f + s2 - 1, 0)]), a)
-        hole = jnp.where(ev, s2 - 1, hole)
-        par = lambda h: jnp.maximum(h - 1, 0) // 2
-
-        def c2(c):
-            a, hole = c
-            return (hole > top) & (key[a[f + par(hole)]] < key[value])
-
-        def b2(c):
-            a, hole = c
-            return a.at[f + hole].set(a[f + par(hole)]), par(hole)
-
-        a, hole = jax.lax.while_loop(c2, b2, (a, hole))
-        return a.at[f + hole].set(value)
-
-    p0 = (ln - 2) // 2
-    a = jax.lax.fori_loop(0, jnp.where(ln >= 2, p0 + 1, 0),
-                          lambda t, a: adjust(a, p0 - t, ln, a[f + p0 - t]), a)
-
-    def pop(t, a):
-        last = l - 1 - t
-        value = a[last]
-        return adjust(a.at[last].set(a[f]), I32(0), last - f, value)
-
-    return jax.lax.fori_loop(0, jnp.maximum(ln - 1, 0), pop, a)
-
 
 def _zsort(key, sel):
     """mpr._stock_sort (libstdc++ std::sort by `key` with operator<, the selected slots taken in slot order) with the
