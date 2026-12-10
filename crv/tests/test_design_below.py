@@ -617,10 +617,11 @@ def test_replica_backend_choice_and_cache_key(counters, tmp_path):
     mu = _muons(30, seed=4)
     dg = M.build(M.Design(), counters)
     a = BL.BelowConfig(gdml=str(g), mode="replicas", backend="numpy")
-    assert BL.replicas_key(mu, a, dg) != BL.replicas_key(mu, dataclasses.replace(a, backend="jax"), dg)
     # the world does not depend on the replica backend
     assert BL.world_key(mu, a, dg) == BL.world_key(mu, dataclasses.replace(a, backend="jax"), dg)
     tubes = BoxWorld((materials.CONCRETE_MARS, 4000.0, 5000.0))
     tubes.tubes = [("CONCRETE_MARS",)]
     with pytest.raises(NotImplementedError, match="tube"):
         BL.device_transport(tubes, *BL.bars_box(dg, 1000.0))
+    pytest.importorskip("jax")                # the jax key hashes the device kernel sources
+    assert BL.replicas_key(mu, a, dg) != BL.replicas_key(mu, dataclasses.replace(a, backend="jax"), dg)
