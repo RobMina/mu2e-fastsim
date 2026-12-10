@@ -43,7 +43,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from mu2efastsim import ehelix, eloss, eloss_jax
+from mu2efastsim import decays_jax, ehelix, eloss, eloss_jax
 
 from . import geometry as dsgeometry, simpleconfig, transport as dst, tsphysics as phys
 from .tstransport import FATES as TS_FATES
@@ -785,15 +785,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
         pion = at_decay & ~mu
         # pi -> mu nu, isotropic in the pion rest frame (tsphysics.decay_pions)
         kc, kp, kl = jax.random.split(k_dec, 3)
-        costh = jax.random.uniform(kc, pm.shape, _fdt(), -1.0, 1.0)
-        phi = jax.random.uniform(kp, pm.shape, _fdt(), 0.0, 2 * np.pi)
-        sinth = jnp.sqrt(jnp.maximum(1 - costh * costh, 0.0))
-        dirn = jnp.stack([sinth * jnp.cos(phi), sinth * jnp.sin(phi), costh], 1)
-        pstar = (phys.MPI - phys.MMU) * (phys.MPI + phys.MMU) / (2 * phys.MPI)
-        rest = pstar * dirn
-        epi = jnp.hypot(jnp.linalg.norm(p, axis=1), phys.MPI)
-        proj = jnp.sum(p * rest, axis=1) / (epi + phys.MPI)
-        pmu = rest + ((jnp.hypot(pstar, phys.MMU) + proj) / phys.MPI)[:, None] * p
+        pmu = decays_jax.two_body_massless(kc, kp, p, phys.MPI, phys.MMU, _fdt())
         p = jnp.where(pion[:, None], pmu, p)
         pdg = jnp.where(pion, -13 * jnp.sign(st.pdg), st.pdg)
         remaining = jnp.where(pion, jax.random.exponential(kl, pm.shape, _fdt()) * phys.TAU_MU_NS, remaining)

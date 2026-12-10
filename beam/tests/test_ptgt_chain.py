@@ -7,6 +7,7 @@ import pytest
 from beamfastsim import ptgt_bank as PB
 from beamfastsim import ptgt_chain as C
 from beamfastsim import ptgt_device as D
+from mu2efastsim import decays as DK
 from mu2efastsim import library as L
 
 MATS = ("G4_W",)
@@ -61,7 +62,7 @@ def test_pion_decay_momentum_and_energy():
 
 def test_kaon_three_body_conserves_momentum_at_rest():
     rng = np.random.default_rng(2)
-    m = C._three_body(C.MASS[321], [C.MASS[211], C.MASS[211], C.MASS[211]], 500, rng)
+    m = DK.three_body(C.MASS[321], [C.MASS[211], C.MASS[211], C.MASS[211]], 500, rng)
     assert np.allclose(m.sum(axis=1), 0.0, atol=1e-6)
     e = np.sqrt((m ** 2).sum(-1) + C.MASS[211] ** 2).sum(1)
     assert np.allclose(e, C.MASS[321], rtol=1e-9)

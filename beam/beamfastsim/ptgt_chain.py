@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from mu2efastsim import decays as DK
+
 from beamfastsim import ptgt_device as D
 
 C_MM_NS = 299.792458
@@ -39,6 +41,7 @@ K_CHANNELS = (                        # (BR, products for K+; K- is the charge c
     (0.03352, (111, -13)),
     (0.0507, ()),                      # pi0 e+ nu: nothing recorded downstream
 )
+CHANNELS = {211: ((1.0, (-13,)),), 321: K_CHANNELS}   # decay order: pions, then kaons (hepsimkernels.decays.decay)
 
 
 def mass(pdg):
@@ -158,109 +161,17 @@ def _rk4(xx, u, p, q, h, bfield):
     return xn, un / np.linalg.norm(un, axis=1, keepdims=True)
 
 
-def _two_body(M, m1, m2, n, rng):
-    """Momenta [n, 2, 3] of an isotropic two-body decay at rest."""
-    pst = np.sqrt(max((M ** 2 - (m1 + m2) ** 2) * (M ** 2 - (m1 - m2) ** 2), 0.0)) / (2 * M)
-    d = _iso(n, rng) * pst
-    return np.stack([d, -d], axis=1)
-
-
-def _three_body(M, ms, n, rng):
-    """Uniform phase-space three-body decay at rest (accept-reject on the Dalitz plane); momenta [n, 3, 3]."""
-    m1, m2, m3 = ms
-    out = np.zeros((n, 3, 3))
-    todo = np.arange(n)
-    while todo.size:
-        k = todo.size
-        lo, hi = (m1 + m2) ** 2, (M - m3) ** 2
-        m12 = np.sqrt(lo + (hi - lo) * rng.random(k))
-        # momenta in the 12 frame and of 3 in the rest frame
-        q = np.sqrt(np.maximum((m12 ** 2 - (m1 + m2) ** 2) * (m12 ** 2 - (m1 - m2) ** 2), 0)) / (2 * m12)
-        p3 = np.sqrt(np.maximum((M ** 2 - (m12 + m3) ** 2) * (M ** 2 - (m12 - m3) ** 2), 0)) / (2 * M)
-        pmax = np.sqrt(((M ** 2 - (m1 + m2 + m3) ** 2) * (M ** 2 - (m1 + m2 - m3) ** 2)) ) / (2 * M) + 1e-12
-        qmax = np.sqrt(((M - m3) ** 2 - (m1 + m2) ** 2) * ((M - m3) ** 2 - (m1 - m2) ** 2)) / (2 * (M - m3)) + 1e-12
-        ok = rng.random(k) < (q * p3) / (qmax * pmax)
-        i = todo[ok]
-        m12, q, p3 = m12[ok], q[ok], p3[ok]
-        kk = i.size
-        d3 = _iso(kk, rng)
-        P3 = d3 * p3[:, None]
-        dq = _iso(kk, rng)
-        e1 = np.sqrt(q ** 2 + m1 ** 2)
-        e2 = np.sqrt(q ** 2 + m2 ** 2)
-        # boost the 12 pair (momentum -P3, mass m12) from its rest frame
-        P12 = -P3
-        E12 = np.sqrt(m12 ** 2 + p3 ** 2)
-        for j, (e, pv) in enumerate(((e1, dq * q[:, None]), (e2, -dq * q[:, None]))):
-            out[i, j] = _boost(e, pv, P12, E12, m12)
-        out[i, 2] = P3
-        todo = todo[~ok]
-    return out
-
-
-def _iso(n, rng):
-    c = 2 * rng.random(n) - 1
-    s = np.sqrt(1 - c * c)
-    ph = 2 * np.pi * rng.random(n)
-    return np.stack([s * np.cos(ph), s * np.sin(ph), c], 1)
-
-
-def _boost(e, pv, P, E, M):
-    """Boost (e, pv) from the rest frame of a system of momentum P, energy E, mass M; returns the momentum."""
-    b = P / E[:, None]
-    g = E / M
-    bp = np.sum(b * pv, axis=1)
-    b2 = np.sum(b * b, axis=1)
-    coef = np.where(b2 > 0, (g - 1) * bp / np.where(b2 > 0, b2, 1.0), 0.0) + g * e
-    return pv + coef[:, None] * b
+def _keep(code):
+    return code in RECORD or abs(code) in (211, 321)
 
 
 def decay(pdg, x, u, p, t, rng):
-    """Daughters (pdg, x, u, p, t, parent row) of decaying pi+- and K+- lanes (muons are not decayed here)."""
-    out = dict(pdg=[], x=[], u=[], p=[], t=[], parent=[])
-    m0 = mass(pdg)
-    E = np.hypot(p, m0)
-    P = u * p[:, None]
-
-    def emit(idx, codes, moms):
-        for j, c in enumerate(codes):
-            if c not in RECORD and abs(c) not in (211, 321):
-                continue
-            pv = _boost(np.hypot(np.linalg.norm(moms[:, j], axis=1), MASS[c]), moms[:, j], P[idx], E[idx], m0[idx])
-            pa = np.linalg.norm(pv, axis=1)
-            out["pdg"].append(np.full(idx.size, c)); out["x"].append(x[idx]); out["t"].append(t[idx])
-            out["u"].append(pv / np.maximum(pa, 1e-300)[:, None]); out["p"].append(pa); out["parent"].append(idx)
-
-    pi = np.flatnonzero(np.abs(pdg) == 211)
-    if pi.size:
-        s = np.sign(pdg[pi])
-        moms = _two_body(MASS[211], MASS[13], 0.0, pi.size, rng)
-        for sign in (1, -1):
-            k = pi[s == sign]
-            if k.size:
-                emit(k, (-13 * sign, 0), moms[s == sign])
-    ka = np.flatnonzero(np.abs(pdg) == 321)
-    if ka.size:
-        cum = np.cumsum([br for br, _ in K_CHANNELS])
-        ch = np.searchsorted(cum / cum[-1], rng.random(ka.size), side="right")
-        for c, (_, codes) in enumerate(K_CHANNELS):
-            for sign in (1, -1):
-                k = ka[(ch == c) & (np.sign(pdg[ka]) == sign)]
-                if not k.size or not codes:
-                    continue
-                cc = tuple(sign * a if a != 111 else 111 for a in codes)
-                ms = [MASS[a] for a in cc]
-                if len(cc) == 1:          # mu nu
-                    moms = _two_body(MASS[321], ms[0], 0.0, k.size, rng)
-                    emit(k, cc, moms)
-                elif len(cc) == 2:
-                    moms = _two_body(MASS[321], ms[0], ms[1], k.size, rng)
-                    emit(k, cc, moms)
-                else:
-                    emit(k, cc, _three_body(MASS[321], ms, k.size, rng))
-    empty = dict(x=np.zeros((0, 3)), u=np.zeros((0, 3)), pdg=np.zeros(0, np.int64), parent=np.zeros(0, np.int64),
-                 p=np.zeros(0), t=np.zeros(0))
-    return {kk: (np.concatenate(v) if v else empty[kk]) for kk, v in out.items()}
+    """Daughters (pdg, x, u, p, t, parent row) of decaying pi+- and K+- lanes (muons are not decayed here):
+    hepsimkernels.decays.decay with CHANNELS and MASS, keeping recorded species and charged pions and kaons."""
+    d = DK.decay(rng, pdg, u, p, CHANNELS, MASS, keep=_keep)
+    idx = d["parent"]
+    pa = np.linalg.norm(d["pvec"], axis=1)
+    return dict(pdg=d["pdg"], x=x[idx], u=d["pvec"] / np.maximum(pa, 1e-300)[:, None], p=pa, t=t[idx], parent=idx)
 
 
 def primaries(n, target, rng, sigma=1.0, ke=8000.0, offset=0.5):
