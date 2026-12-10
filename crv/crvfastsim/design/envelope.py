@@ -341,6 +341,34 @@ class PieceSet:
                         sum((s.kind for s in sets), []))
 
 
+def cut_back(ps, cuts):
+    """A copy of ps with volumes cut back: cuts [(volume, depth mm, axis, sign)], the volume's face on the +sign side
+    of the axis moved back by depth: every piece of the volume is intersected with that half-space (the other face
+    projections are kept, so separation tests stay conservative)."""
+    lo, hi, plo, phi = ps.lo.copy(), ps.hi.copy(), ps.plo.copy(), ps.phi.copy()
+    for vol, depth, axis, sign in cuts:
+        idx = [i for i, v in enumerate(ps.volume) if v == vol]
+        if not idx:
+            raise ValueError(f"cut_back: no volume {vol}")
+        face = max(sign * (hi[i, axis] if sign > 0 else lo[i, axis]) for i in idx) - depth   # new face, signed
+        for i in idx:
+            cut = sign * (hi[i, axis] if sign > 0 else lo[i, axis]) - face
+            if cut <= 0:
+                continue
+            if sign > 0:
+                hi[i, axis] -= cut
+            else:
+                lo[i, axis] += cut
+            for k, n in enumerate(ps.normals[i]):
+                if n[axis] * sign > 0.999:
+                    phi[i, k] -= cut
+                elif n[axis] * sign < -0.999:
+                    plo[i, k] += cut
+            if hi[i, axis] < lo[i, axis]:
+                raise ValueError(f"cut_back: {vol} cut through ({depth} mm)")
+    return PieceSet(list(ps.volume), lo, hi, ps.normals.copy(), plo, phi, list(ps.kind))
+
+
 def _axes(blo, bhi, ps, pad):
     """Box (inflated by pad) and piece projections on every axis: (box centre, box radius, piece lo, piece hi) each
     [nb, np, 3 + K]; padded normals get an always-overlapping interval."""
