@@ -479,14 +479,14 @@ FOM_KEYS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncover
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("timing", [False, True])
+@pytest.mark.parametrize("timing", [False, True, "auto"])
 def test_blocks_do_not_change_the_score(counters, dtype, timing):
     """Scoring in muon blocks (FomConfig.block_muons) gives the one-call figures of merit and per-muon P_miss exactly:
     straight lines, and replicas with straight blocks among them; with and without the time window."""
     mu, mb = _half_scattered(counters)
     ctx = _ctx(counters)
     tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 2.0), ("B", 2.0))) if timing else None
-    one = F.FomConfig(time_window=tw, time_window_backend="numpy", block_muons=0)
+    one = F.FomConfig(time_window=tw, time_window_backend="auto" if timing == "auto" else "numpy", block_muons=0)
     sw = {("A", 1): S.Replacement(n_layers=8, stack="split", coincidence_layers=6)}
     dg0 = M.build(M.Design(), ctx.counters, {nm: s.yield_per_mev for nm, s in ctx.sectors.items()})
     sw0 = S.Swapped(dg0, {}, np.zeros(0, np.int64), np.zeros(0, np.int64))

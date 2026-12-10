@@ -396,7 +396,9 @@ class Replicas:
     def block(self, a, b):
         """subset(range(a, b)) without a pass over every segment: affected muons and segments are in order (as
         build_replicas and subset leave them), so the block's are a contiguous run."""
-        if not (_sorted(self.aff) and _sorted(self.seg_rep)):
+        if getattr(self, "_ordered", None) is None:     # checked once per instance, not per block
+            self._ordered = _sorted(self.aff) and _sorted(self.seg_rep)
+        if not self._ordered:
             return self.subset(np.arange(a, b))
         k0, k1 = np.searchsorted(self.aff, [a, b])
         s0, s1 = np.searchsorted(self.seg_rep, [k0 * self.R, k1 * self.R])
@@ -468,7 +470,9 @@ class WorldPath:
 
     def block(self, a, b):
         """subset(range(a, b)): elements are sorted by muon, so the block's are a contiguous run."""
-        if not _sorted(self.muon):
+        if getattr(self, "_ordered", None) is None:
+            self._ordered = _sorted(self.muon)
+        if not self._ordered:
             return self.subset(np.arange(a, b))
         e0, e1 = np.searchsorted(self.muon, [a, b])
         e = slice(e0, e1)

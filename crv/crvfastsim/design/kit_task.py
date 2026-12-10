@@ -161,11 +161,16 @@ RESOURCES_TRIANGLE = dict(RESOURCES, mem_gb=18)
 # float64, a cold job (it builds the replicas; later jobs load them), muons scored in blocks of fom.BLOCK_MUONS:
 # peak 6.7 GB / 10.6 min (30,000 entry muons), 8.8 GB / 50.5 min (120,000), swap 6.5 GB / 15.0 min (20,000); one
 # call over all muons had peaked at 24.5 GB (30,000). Memory ~1.5 GB + 0.9 GB per 1k muons of one block + 25 MB per
-# 1k muons of the sample (the stored replicas) (swap +0.5 GB), time up to 50 ms per muon (14.7 min for 18,287 proxy
-# lines); requested with 1.5x headroom, prisms (twice the counters, not measured) at twice the block term and time.
-BELOW_GB = (1.5, 0.9, 0.025, 0.5)   # GB: base, per 1k muons of a block, per 1k muons of the sample, swap extra
+# 1k muons of the sample (the stored replicas and per-muon results), time up to 50 ms per muon (14.7 min for 18,287
+# proxy lines); requested with 1.5x headroom, prisms (twice the counters, not measured) at twice the block term and
+# time. A swap rescores the muons of the swapped envelopes from a copy of their replicas (swap.evaluate _sub): +0.5 GB
+# and 1.5x the per-1k-muon term for the copy and its temporaries, and twice the time (45 ms per muon measured for
+# 20,000 entry muons; larger swaps and proxy swaps not measured).
+BELOW_GB = (1.5, 0.9, 0.025, 0.5, 1.5)   # GB: base, per 1k muons of a block, per 1k muons of the sample, swap extra,
+                                         # swap copy (times the per-1k-muon term)
 BELOW_BLOCK = 5000                  # fom.BLOCK_MUONS
 BELOW_MS_PER_MUON = 50.0
+BELOW_SWAP_TIME = 2.0
 # a swap scores the stock CRV on the whole sample, then the muons crossing the swapped envelopes again
 RESOURCES_SWAP = dict(RESOURCES, mem_gb=16)
 
@@ -400,10 +405,11 @@ def below_resources(p, base):
     headroom) for its muons (below_muons), scored in blocks of BELOW_BLOCK."""
     k = 2.0 if _prisms(p) else 1.0
     n = below_muons(p)
-    gb0, gb_block, gb_mu, gb_swap = BELOW_GB
+    swap = bool(p.get("swap_modules"))
+    gb0, gb_block, gb_mu, gb_swap, swap_copy = BELOW_GB
     mem = math.ceil(1.5 * (gb0 + k * gb_block * min(n, BELOW_BLOCK) / 1000 + gb_mu * n / 1000
-                           + (gb_swap if p.get("swap_modules") else 0.0)))
-    minutes = math.ceil(1.5 * k * BELOW_MS_PER_MUON * n / 60_000 + 5)
+                           + ((gb_swap + swap_copy * gb_mu * n / 1000) if swap else 0.0)))
+    minutes = math.ceil(1.5 * k * (BELOW_SWAP_TIME if swap else 1.0) * BELOW_MS_PER_MUON * n / 60_000 + 5)
     return dict(base, mem_gb=max(base["mem_gb"], mem), minutes=max(base["minutes"], minutes))
 
 
