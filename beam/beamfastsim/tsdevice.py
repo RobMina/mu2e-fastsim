@@ -47,6 +47,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from mu2efastsim import ehelix, eloss, eloss_jax
+from hepsimkernels import ehelix_jax as HJ, field_jax as FJ, transport_jax as TJ
 
 from . import geometry as dsgeometry, simpleconfig, transport as dst, tsphysics as phys
 from .tstransport import FATES as TS_FATES
@@ -358,72 +359,15 @@ class DeviceGeometry:
 
 # ---------------------------------------------------------------- field bank (tsfield.FieldBank -> jnp)
 
-class DeviceField:
-    """First-containing-map field bank on the device: one gather per corner from the concatenated grids."""
-
-    def __init__(self, maps, scale=1.0):
-        """maps: list of (lo, spacing, n, grid[nx,ny,nz,3], reflect_y)."""
-        if not maps:
-            raise ValueError("field bank needs at least one map")
-        self.scale = float(scale)
-        lo, sp, n, hi, base, refl, flats = [], [], [], [], [], [], []
-        offset = 0
-        for l, d, nn, g, r in maps:
-            l, d, nn = np.asarray(l, float), np.asarray(d, float), np.asarray(nn, int)
-            if r and l[1] != 0:
-                raise ValueError("Y-reflected map must start at y=0")
-            lo.append(l), sp.append(d), n.append(nn), hi.append(l + d * (nn - 1)), refl.append(bool(r))
-            base.append(offset)
-            flats.append(np.asarray(g, float).reshape(-1, 3))
-            offset += flats[-1].shape[0]
-        self.lo, self.sp, self.hi = (jnp.asarray(np.array(a)) for a in (lo, sp, hi))
-        self.n = jnp.asarray(np.array(n))
-        self.gmax = jnp.asarray(np.nextafter((np.array(n) - 1).astype(float), 0))
-        self.base = jnp.asarray(np.array(base))
-        self.reflect = jnp.asarray(np.array(refl))
-        self.grid = jnp.asarray(np.concatenate(flats))
-        self.max_field_t = float(abs(self.scale) * max(np.linalg.norm(np.max(np.abs(f), axis=0)) for f in flats))
-
-    def with_grid(self, grid):
-        """The same bank reading its field values from `grid` (a traced argument inside a jitted function, so the
-        maps are not compiled into the executable as constants)."""
-        out = object.__new__(DeviceField)
-        out.__dict__.update(self.__dict__)
-        out.grid = grid
-        return out
+class DeviceField(FJ.FieldBank):
+    """The TS/DS field bank on the device: hepsimkernels.field_jax.FieldBank (first containing map, the G4BL y
+    reflection, coverage) read from a Mu2e field config."""
 
     @classmethod
     def from_config(cls, config, offline_root, maps_dir):
         params = simpleconfig.read(str(config), str(offline_root))
-        maps = []
-        for name in params["bfield.innerMaps"] + params["bfield.outerMaps"]:
-            header = Path(maps_dir) / Path(name).name
-            lo, d, n, grid = ehelix.read_g4bl(str(header))
-            maps.append((lo, d, n, grid, "extendY flip=By" in header.read_text()))
-        return cls(maps, params["bfield.scaleFactor"])
-
-    def evaluate(self, x):
-        """B (N,3) [T] and covered (N,) with fixed first-containing precedence and the By flip below y=0."""
-        pos = jnp.where(self.reflect[None, :, None],
-                        jnp.stack([x[:, 0], jnp.abs(x[:, 1]), x[:, 2]], 1)[:, None, :], x[:, None, :])
-        inmap = jnp.all((pos >= self.lo) & (pos <= self.hi), axis=2)           # (N, maps)
-        covered = jnp.any(inmap, axis=1)
-        k = jnp.argmax(inmap, axis=1)
-        u = jnp.clip((pos[jnp.arange(x.shape[0]), k] - self.lo[k]) / self.sp[k], 0, self.gmax[k])
-        i = jnp.floor(u).astype(jnp.int64)
-        f = u - i
-        n = self.n[k]
-        b = jnp.zeros_like(x)
-        for dx in (0, 1):
-            for dy in (0, 1):
-                for dz in (0, 1):
-                    w = ((f[:, 0] if dx else 1 - f[:, 0]) * (f[:, 1] if dy else 1 - f[:, 1])
-                         * (f[:, 2] if dz else 1 - f[:, 2]))
-                    j = ((i[:, 0] + dx) * n[:, 1] + i[:, 1] + dy) * n[:, 2] + i[:, 2] + dz
-                    b = b + w[:, None] * self.grid[self.base[k] + j]
-        flip = self.reflect[k] & (x[:, 1] < 0)
-        b = b.at[:, 1].multiply(jnp.where(flip, -1.0, 1.0))
-        return self.scale * jnp.where(covered[:, None], b, 0.0), covered
+        names = params["bfield.innerMaps"] + params["bfield.outerMaps"]
+        return cls.from_g4bl([Path(maps_dir) / Path(n).name for n in names], params["bfield.scaleFactor"])
 
 
 # ---------------------------------------------------------------- TS stepper
@@ -474,41 +418,10 @@ def _lifetime(pdg):
     return jnp.where(jnp.abs(pdg) == 211, phys.TAU_PI_NS, phys.TAU_MU_NS)
 
 
-def _rk4(field, x, u, kq, h, b0, relative=False):
-    """One RK4 step; returns (end point, or the increment when relative, unit direction, field coverage)."""
-    h = h[:, None]
-
-    def du(xx, uu):
-        b, ok = field.evaluate(xx)
-        return kq[:, None] * jnp.cross(uu, b), ok
-
-    k1u = kq[:, None] * jnp.cross(u, b0)
-    k2x = u + 0.5 * h * k1u
-    k2u, ok2 = du(x + 0.5 * h * u, u + 0.5 * h * k1u)
-    k3x = u + 0.5 * h * k2u
-    k3u, ok3 = du(x + 0.5 * h * k2x, u + 0.5 * h * k2u)
-    k4x = u + h * k3u
-    k4u, ok4 = du(x + h * k3x, u + h * k3u)
-    inc = h / 6 * (u + 2 * k2x + 2 * k3x + k4x)
-    un = u + h / 6 * (k1u + 2 * k2u + 2 * k3u + k4u)
-    return (inc if relative else x + inc), un / jnp.linalg.norm(un, axis=1, keepdims=True), ok2 & ok3 & ok4
-
-
 def _hermite(x0, u0, x1, u1, h, f):
     f2, f3 = f * f, f * f * f
     return ((2 * f3 - 3 * f2 + 1) * x0 + (f3 - 2 * f2 + f) * h[:, None] * u0
             + (-2 * f3 + 3 * f2) * x1 + (f3 - f2) * h[:, None] * u1)
-
-
-def _highland_var(p, x_prev, x_new, mass):
-    p = jnp.maximum(p, 1e-3)
-    beta2 = p * p / (p * p + mass * mass)
-
-    def g(x):
-        x = jnp.maximum(x, 0.0)
-        return jnp.where(x > 0, x * (1 + 0.038 * jnp.log(jnp.maximum(x, 1e-30) / beta2)) ** 2, 0.0)
-
-    return (13.6 ** 2 / (beta2 * p * p)) * jnp.maximum(g(x_new) - g(x_prev), 0.0)
 
 
 def _first_round(field, geom, x0, u, kq, b0, live, h, xn, un, ok, cols, sc, it=0, margin=1e-6, relative=False,
@@ -518,7 +431,7 @@ def _first_round(field, geom, x0, u, kq, b0, live, h, xn, un, ok, cols, sc, it=0
     changed = live & (sc < 1)
     shrink = sc * (1 - margin)
     h = jnp.where(changed, h * jnp.where(it >= 5, jnp.minimum(0.5, shrink), shrink), h)
-    xn2, un2, ok2 = _rk4(field, x0, u, kq, h, b0, relative)
+    xn2, un2, ok2 = HJ.rk4(field, x0, u, kq, h, b0, relative)
     pick = changed[:, None]
     kw = {} if solid_fraction is None else {"solid_fraction": solid_fraction}
     c2 = geom.columns_d(x0, xn2, **kw) if relative else geom.columns(x0, xn2, **kw)
@@ -581,7 +494,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
 
         # material caps: shorten the step until no lane is over a cap; lanes still over a cap after SHRINK_ROUNDS end
         # as `unconverged` and are counted
-        xn, un, ok = _rk4(field, st.x, u, kq, h, b0, rel)        # increment when rel (float32)
+        xn, un, ok = HJ.rk4(field, st.x, u, kq, h, b0, rel)        # increment when rel (float32)
         cols = cols_of(st.x, xn)
         if s.vacuum_step_mm > s.step_mm:
             # opt-in vacuum step: the long trial replaces the step_mm step only when its chord crosses no material,
@@ -591,7 +504,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
             hv = jnp.minimum(jnp.minimum(s.vacuum_step_mm, s.max_path_mm - st.path), decay_path)
             hv = jnp.minimum(jnp.minimum(hv, 0.1 * radius), jnp.sqrt(8 * radius * s.vacuum_chord_mm))
             hv = jnp.where(live, hv, 0.0)
-            xv, uv, okv = _rk4(field, st.x, u, kq, hv, b0, rel)
+            xv, uv, okv = HJ.rk4(field, st.x, u, kq, hv, b0, rel)
             colsv = cols_of(st.x, xv)
             endv = st.x + xv if rel else xv
             accept = live & okv & (hv > h) & (jnp.sum(colsv, axis=1) <= 0) & (endv[:, 2] < geom.z_end)
@@ -621,7 +534,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
                 changed = live_ & (sc < 1)
                 shrink = sc * (1 - margin)
                 h_ = jnp.where(changed, h_ * jnp.where(it >= 5, jnp.minimum(0.5, shrink), shrink), h_)
-                xn2, un2, ok2 = _rk4(field, x0, u_, kq_, h_, b0_, rel)
+                xn2, un2, ok2 = HJ.rk4(field, x0, u_, kq_, h_, b0_, rel)
                 pick = changed[:, None]
                 return (h_, jnp.where(pick, xn2, xn_), jnp.where(pick, un2, un_), jnp.where(changed, ok2, ok_),
                         jnp.where(pick, cols_of(x0, xn2), cols_), it + 1)
@@ -678,7 +591,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
         hc = jnp.where(cross, h * fr, h)
         kc = min(n_lanes, max(gather_floor(), int(np.ceil(n_lanes * cross_fraction))))
         if kc >= n_lanes:
-            xc, uc, okc = _rk4(field, st.x, u, kq, hc, b0, rel)
+            xc, uc, okc = HJ.rk4(field, st.x, u, kq, hc, b0, rel)
             pick = cross[:, None]
             if rel:
                 ec = xc.at[:, 2].set(geom.z_end - st.x[:, 2])
@@ -694,7 +607,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
             idx = jnp.nonzero(cross, size=kc, fill_value=n_lanes)[0]
             j = jnp.minimum(idx, n_lanes - 1)
             x0j = st.x[j]
-            xc, uc, okc = _rk4(field, x0j, u[j], kq[j], hc[j], b0[j], rel)
+            xc, uc, okc = HJ.rk4(field, x0j, u[j], kq[j], hc[j], b0[j], rel)
             if rel:
                 ec = xc.at[:, 2].set(geom.z_end - x0j[:, 2])
                 e = e.at[idx].set(ec, mode="drop")
@@ -754,7 +667,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
                 d = newp / pas[:, None]
                 x0m = x0_mm[m]
                 prev = hist[lanes, m]
-                var = _highland_var(pas, prev, prev + length / x0m, mass)
+                var = TJ.highland_var_increment(pas, prev, prev + length / x0m, mass)
                 kick = jax.random.normal(mkeys[2 * slot + 1], d.shape, _fdt())
                 kick = kick - jnp.sum(kick * d, axis=1)[:, None] * d
                 d = d + jnp.sqrt(var)[:, None] * kick
