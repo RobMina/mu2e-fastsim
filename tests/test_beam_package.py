@@ -15,7 +15,9 @@ def test_package_data_exists():
 
 
 def test_every_third_party_import_is_declared():
-    declared = {d.split("[")[0].split(">")[0].split("=")[0].strip() for d in PROJECT["project"]["dependencies"]}
+    declared = {d.split("[")[0].split(">")[0].split("=")[0].split("@")[0].strip()
+                for d in PROJECT["project"]["dependencies"]}
+    declared |= {d.replace("-", "") for d in declared}     # distribution name -> import name (hep-simkernels)
     declared |= {d for extra in PROJECT["project"]["optional-dependencies"].values() for d in extra}
     seen = set()
     for path in (BEAM / "beamfastsim").rglob("*.py"):
