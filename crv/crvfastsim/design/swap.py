@@ -964,6 +964,9 @@ def _common(p):
     p.add_argument("--below-replicas", type=int, default=BL.REPLICAS,
                    help="with --below-gdml: R > 0 = R scattered replica tracks per affected muon (mode replicas, the "
                    "default); 0 = the material on the straight lines as range-out, no scattering (mode range)")
+    p.add_argument("--below-backend", default="auto", choices=BL.BACKENDS,
+                   help="with --below-replicas > 0: build the replicas on the device (jax), on the host (numpy, the "
+                   "reference), or auto (jax when JAX has a GPU)")
     p.add_argument("--out", required=True)
 
 
@@ -973,7 +976,7 @@ def _setup(a):
     cfg = F.FomConfig(optics=O.OpticsConfig(pe_scale=a.pe_scale),
                       coincidence_groups=K.coincidence_groups(a.coinc_groups, ctx.counters),
                       time_window=K.time_window(a.time_window, []), rect_finder=a.rect_finder,
-                      below=BL.config(a.below_gdml, a.below_replicas))
+                      below=BL.config(a.below_gdml, a.below_replicas, a.below_backend))
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
     muons = dict(origin=z["origin"][:n], direction=z["direction"][:n], p=z["p"][:n])
