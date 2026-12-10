@@ -72,6 +72,7 @@ def validate(params: Dict[str, Any]) -> Dict[str, Any]:
     if p["deadtime_rung"] not in kit_task.DEADTIME_RUNGS:
         raise ValueError(f"crv_design: deadtime_rung must be one of {kit_task.DEADTIME_RUNGS}")
     kit_task.remedy_words(p["place_remedies"])
+    kit_task.slope_windows(p["slope_windows"])
     if p["place_remedies"] and not p["place_policy"]:
         raise ValueError("crv_design: place_remedies need a place_policy")
     return p

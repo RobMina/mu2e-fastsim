@@ -159,8 +159,8 @@ def schema(task: str, names) -> dict[str, Parameter]:
                                     unit="V" if key in ("min_voltage", "wf_noise") else "1")
     elif task == "crv_design":
         from crvfastsim.design.kit_task import (ABSORBER_MATERIALS, COINC_GROUPS, DEADTIME_CALIBRATIONS,
-                                                    DEADTIME_RUNGS, PLACE_POLICIES, PROFILES, SAMPLES, TABLE_MODES,
-                                                    TIME_WINDOWS, WINDOW_SECTORS)
+                                                    DEADTIME_RUNGS, OFFSET_ENDS, PLACE_POLICIES, PROFILES, SAMPLES,
+                                                    TABLE_MODES, TIME_WINDOWS, WINDOW_SECTORS)
 
         def knob(kind, lo, hi, unit):   # empty = the stock value of each sector
             return Parameter(kind, unit, "physics_design", lo, hi, allow_empty=True)
@@ -170,6 +170,8 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  "width": knob("number", 2, 200, "mm"), "max_length": knob("number", 0, 10000, "mm"),
                  "absorber": knob("number", 0, 200, "mm"), "tilt_deg": knob("number", 0, 79.9, "deg"),
                  "fiber_diameter": knob("number", 0.2, 5, "mm"), "pe_threshold": knob("number", 0.5, 100, "PE"),
+                 # mm across the bars from one layer to the next (empty = crs.layerOffset; re-tiled when placed)
+                 "layer_offset": knob("number", 0, 500, "mm"),
                  "absorber_material": Parameter("string", role="physics_design", choices=ABSORBER_MATERIALS,
                                                 allow_empty=True),
                  # counter cross-section (empty = rectangular; "triangle" needs table_mode native, kit_uva.validate)
@@ -192,6 +194,9 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  "place_clearance": number(0, 50, unit="mm", role="scenario"),
                  "place_max_trim": number(0, 2000, unit="mm", role="scenario"),
                  "place_max_shift": number(0, 2000, unit="mm", role="scenario", positive=True),
+                 "place_tie_walls": integer(0, 1, role="scenario"),
+                 # layer_offset re-tiling where a chain's low end has no room (empty = strict)
+                 "place_offset_ends": Parameter("string", role="scenario", choices=OFFSET_ENDS, allow_empty=True),
                  "place_remedies": Parameter("string", role="scenario", allow_empty=True),
                  # coincidence grouping of the finder model (empty = every sector alone; sector_type = Offline's)
                  "coinc_groups": Parameter("string", role="scenario", choices=COINC_GROUPS, allow_empty=True),
@@ -201,6 +206,8 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  "time_window": Parameter("string", role="scenario", choices=TIME_WINDOWS, allow_empty=True),
                  **{k: Parameter("number", "ns", "scenario", 0, 1000, exclusive_minimum=True, allow_empty=True)
                     for k in WINDOW_SECTORS},
+                 # the finder's slope windows replacing the stock ones per sector, "T3=-6:6,..." (empty = stock)
+                 "slope_windows": Parameter("string", role="scenario", allow_empty=True),
                  # the stock deadtime ladder's per-sector, per-k calibration (endpoint-resident; empty = the rate
                  # model alone) and its rung
                  "deadtime_calibration": Parameter("string", role="calibration", choices=tuple(DEADTIME_CALIBRATIONS),
