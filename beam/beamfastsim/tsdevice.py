@@ -138,9 +138,6 @@ def shrink_levels():
 PLANE_TOL_F32 = 1e-2   # mm; float32 rounding of Mu2e coordinates near z = 4179 mm is ~5e-4 mm
 
 
-_DTYPE = "float64"    # chain dtype of build_chain when none is given (set_dtype)
-
-
 def _check_dtype(dtype):
     if dtype not in ("float32", "float64"):
         raise ValueError("dtype must be float32 or float64")
@@ -155,13 +152,6 @@ def precision_scope(dtype):
     process-wide switch did, while the process flag stays on: the hepsimkernels precision contract (x64 on in both
     modes) holds for every other stage in the same process."""
     return jax.enable_x64(_check_dtype(dtype) == "float64")
-
-
-def set_dtype(dtype):
-    """float64 (default) or float32: the dtype of chains build_chain makes afterwards without one. It no longer
-    switches JAX x64 for the process (precision_scope does that per chain); load_chain takes its dtype directly."""
-    global _DTYPE
-    _DTYPE = _check_dtype(dtype)
 
 
 _INF = jnp.inf
@@ -1071,21 +1061,24 @@ class Chain(NamedTuple):
 
 
 def build_chain(ts_field, ts_geom, ds_fm, ds_geom, settings=Settings(), ds_prm=dst.Params(), ts_chunk=256,
-                pool=None, dtype=None):
+                pool=None, dtype="float64"):
     """Compile-ready chain from device field/geometry objects (DeviceField, DeviceGeometry, DS FieldMap on device,
     DS BeamGeometry), which the caller builds inside precision_scope(dtype) (load_chain does). pool: TS lanes in
     flight (default: all inputs at once). Buckets of at most TAIL_LANES lanes run the tail_layout() chunk. dtype:
-    float64 or float32 (default: set_dtype's, float64)."""
-    tail = (TAIL_LANES, make_ts_chunk(ts_field, ts_geom, settings, ts_chunk, tail_layout())) if TAIL_LANES > 0 \
-        else None
-    return Chain(make_ts_chunk(ts_field, ts_geom, settings, ts_chunk), ts_geom,
-                 make_ds_chunk(ds_fm, ds_geom, ds_prm), ds_prm, pool, tail, _check_dtype(dtype or _DTYPE))
+    float64 or float32; the chunks (and the DS tables make_ds_chunk puts on the device) are built in its
+    precision_scope, and the field/geometry tables must already be in that dtype."""
+    with precision_scope(dtype):
+        tail = (TAIL_LANES, make_ts_chunk(ts_field, ts_geom, settings, ts_chunk, tail_layout())) \
+            if TAIL_LANES > 0 else None
+        return Chain(make_ts_chunk(ts_field, ts_geom, settings, ts_chunk), ts_geom,
+                     make_ds_chunk(ds_fm, ds_geom, ds_prm), ds_prm, pool, tail, dtype)
 
 
 def run_chain(chain, x, p, t, pdg, seed=20261107):
     """TS entrance states -> stops, all on the device. Returns (TSState, DS State); the DS state is per input lane
     (fate 9 and foil -1 for lanes that did not enter the DS as muons). Target stops: DS fate == 1. Runs in
-    precision_scope(chain.dtype)."""
+    precision_scope(chain.dtype); the returned arrays carry the chain's dtypes, but jnp arithmetic on them after the
+    call runs with x64 on (a float32 array meeting a non-weak float64 operand promotes to float64)."""
     with precision_scope(chain.dtype):
         key = jax.random.PRNGKey(seed)
         k_ts, k_ds = jax.random.split(key)
@@ -1222,8 +1215,7 @@ def bench_prepare(n, seed=None):
         idx = np.arange(n) % rows
     else:
         idx = np.random.default_rng([20261108, int(seed)]).integers(0, rows, size=n)
-    # inputs on the device in the chain's dtypes, as the chain makes them (a stand-in chain without one: set_dtype's)
-    with precision_scope(getattr(chain, "dtype", _DTYPE)):
+    with precision_scope(chain.dtype):      # inputs on the device in the chain's dtypes, as the chain makes them
         data = tuple(jnp.asarray(ref[k][idx]) for k in ("x", "p", "t", "pdg"))
     return (chain, data) if seed is None else (chain, data, int(seed))
 
