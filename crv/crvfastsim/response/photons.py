@@ -17,12 +17,22 @@ Per step and simulated SiPM (stock loop, MakeCrvPhotons::MakePhotons):
      table (table_propagation).
 Arrivals are drawn as Binomial(n, p) per substep and photon type (the stock code draws n Bernoullis: same law).
 Vectorised over steps x SiPMs x substeps in chunks; no per-step loops.
+
+Steps 3 and 4 (the substep loop over a table: membership, bins, Binomial arrivals, delay draws) and the generic helpers
+(beta, Cerenkov yield, findBin, photon-number draws) live in scint-fibre-fastsim (scintfibrefastsim.response.arrivals);
+this module keeps the Mu2e layer: sector configuration, step inputs, mirroring to the four SiPMs, light propagation
+relative to the tables, and the domain census.
 """
 from dataclasses import dataclass, field
 
 import numpy as np
 
+from scintfibrefastsim.response import arrivals as _arr
+from scintfibrefastsim.response.arrivals import beta_of, cerenkov_per_mm, find_bin  # noqa: F401  (re-exported)
+
 from . import lookup
+
+assert tuple(lookup.TABLES) == _arr.TABLES
 
 PRECISION_MM = 0.1
 
@@ -77,151 +87,25 @@ def particle_props(pdg):
     return m, q, known
 
 
-def beta_of(p0, p1, mass):
-    """Stock beta: from the mean of the start and end energies; massless -> 1."""
-    e = 0.5 * (np.sqrt(p0 ** 2 + mass ** 2) + np.sqrt(p1 ** 2 + mass ** 2))
-    with np.errstate(divide="ignore", invalid="ignore"):
-        g = np.where(mass > 0, e / np.where(mass > 0, mass, 1.0), np.inf)
-        return np.sqrt(np.clip(1.0 - 1.0 / g ** 2, 0.0, 1.0))
-
-
-def cerenkov_per_mm(beta, charge, cmap):
-    """Stock GetAverageNumberOfCerenkovPhotons: linear in beta from (0, 0) through the map, flat beyond its end."""
-    b = np.r_[0.0, cmap[:, 0]]
-    n = np.r_[0.0, cmap[:, 1]]
-    return np.interp(beta, b, n, right=n[-1]) * np.abs(charge)
-
-
-def find_bin(edges, v):
-    """Stock findBin: the first i with edges[i] <= v <= edges[i+1] (both inclusive); -1 if outside."""
-    i = np.searchsorted(edges, v, side="left")
-    i = np.where(v == edges[0], 1, i)
-    return np.where((i >= 1) & (i <= len(edges) - 1), i - 1, -1)
-
-
-def _draw_counts(avg, rng):
-    """Stock GetNumberOfPhotonsFromAverage before the division: Gauss(avg, sqrt avg) if avg > 10, else Poisson."""
-    out = np.zeros(len(avg))
-    big = avg > 10.0
-    out[big] = rng.normal(avg[big], np.sqrt(avg[big]))
-    out[~big] = rng.poisson(np.maximum(avg[~big], 0.0))
-    return out
-
-
-def _per_substep(avg, nsub, rng):
-    return np.maximum(np.rint(_draw_counts(avg, rng) / nsub), 0).astype(np.int64)
-
-
-ROW_CHUNK = 1 << 18   # arrivals per cumulative-table block: bounds the [rows, bins] temporaries, same result
-
-
-def _first_above(table, bins, thr):
-    """Per row, the number of cumulative table entries below thr, over blocks of ROW_CHUNK rows."""
-    out = np.empty(len(bins), np.int64)
-    for a in range(0, len(bins), ROW_CHUNK):
-        b = min(a + ROW_CHUNK, len(bins))
-        cum = np.cumsum(table[bins[a:b]].astype(np.int32), axis=1)
-        out[a:b] = (cum < thr[a:b, None]).sum(axis=1)
-    return out
-
-
-def _sample_delays(T, bins, rng):
-    """Delay index per arrival: first j with u * sum <= cumsum_j (stock GetRandomTime), u ~ U[0, 1)."""
-    thr = rng.random(len(bins)) * T.delay_sum[bins]
-    return _first_above(T.delays, bins, thr).astype(float)
-
-
-def _sample_emissions(T, bins, rng):
-    thr = rng.random(len(bins)) * T.emis_sum[bins]
-    return _first_above(T.emis, bins, thr)
+_draw_counts = _arr.draw_counts       # Gauss(avg, sqrt avg) if avg > 10, else Poisson (GetNumberOfPhotonsFromAverage)
+_per_substep = _arr.per_substep
+_sample_delays = _arr.sample_delays   # first j with u * sum <= cumsum_j (stock GetRandomTime)
+_sample_emissions = _arr.sample_emissions
 
 
 def _inside_scint(L, x, y, z):
-    ax, ay = np.abs(x), np.abs(y)
-    ok = (ax < L.half_thickness) & (ay < L.half_width) & (np.abs(z) < L.half_length)
-    ell = (ax / L.hole_radius_x) ** 2 + ((ay - L.fiber_separation / 2) / L.hole_radius_y) ** 2
-    ok &= ell >= 1.0
-    cx, cy = L.half_thickness - L.corner_radius, L.half_width - L.corner_radius
-    corner = (ax > cx) & (ay > cy) & (np.hypot(ax - cx, ay - cy) > L.corner_radius)
-    return ok & ~corner
+    return _arr.inside_scint(L, x, y, z)
 
 
 def _inside_fiber(L, x, y, z, dx, dy):
     """In a fibre: (flag, r, phi); phi is the angle between the step direction and the radius vector in (x, y)."""
-    ok = np.abs(z) < L.half_length
-    r0 = np.hypot(x, y + L.fiber_separation / 2)
-    r1 = np.hypot(x, y - L.fiber_separation / 2)
-    in0, in1 = r0 <= L.fiber_radius, r1 <= L.fiber_radius
-    ry = np.where(in1, y - L.fiber_separation / 2, y + L.fiber_separation / 2)
-    r = np.where(in1, r1, r0)
-    norm = np.hypot(dx, dy) * r
-    cosang = np.where(norm > 0, (dx * x + dy * ry) / np.where(norm > 0, norm, 1.0), 1.0)
-    phi = np.where(norm > 0, np.arccos(np.clip(cosang, -1.0, 1.0)), 0.0)
-    return ok & (in0 | in1), r, phi
+    return _arr.inside_fiber(L, x, y, z, dx, dy)
 
 
 def _substep_photons(L, rows, rng, max_sub=4_000_000):
     """rows: dict of per-(step, SiPM) arrays (local start/end, t0, t1, n per substep per type, beta, devfactor, out
-    channel, step index). Returns (step index, channel, time) of the arriving photons."""
-    nsub = rows["nsub"]
-    out_s, out_c, out_t = [], [], []
-    starts = np.r_[0, np.cumsum(nsub)]
-    # chunk boundaries on rows so each chunk has <= max_sub substeps
-    cuts = [0]
-    while cuts[-1] < len(nsub):
-        nxt = int(np.searchsorted(starts, starts[cuts[-1]] + max_sub, side="right")) - 1
-        cuts.append(max(nxt, cuts[-1] + 1))
-    E = L.edges
-    nb = {k: len(v) - 1 for k, v in E.items()}
-    Ts, Tc, Tf = (L.tables[k] for k in lookup.TABLES)
-    mu = rows.get("mu")
-    if mu is not None and not np.any(mu):
-        mu = None
-    for a, b in zip(cuts[:-1], cuts[1:]):
-        n = nsub[a:b]
-        ri = np.repeat(np.arange(a, b), n)
-        k = np.arange(len(ri)) - np.repeat(starts[a:b] - starts[a], n)
-        frac = (k + 0.5) / nsub[ri]
-        p = rows["s"][ri] + rows["d"][ri] * frac[:, None]
-        t = rows["t0"][ri] + (rows["t1"][ri] - rows["t0"][ri]) * frac
-        x, y, z = p[:, 0], p[:, 1], p[:, 2]
-        insc = _inside_scint(L, x, y, z)
-        infb, r, phi = _inside_fiber(L, x, y, z, rows["d"][ri, 0], rows["d"][ri, 1])
-        infb &= ~insc
-        bx, by, bz = find_bin(E["x"], np.abs(x)), find_bin(E["y"], y), find_bin(E["z"], z)
-        bb = find_bin(E["beta"], rows["beta"][ri])
-        geo = (bx >= 0) & (by >= 0) & (bz >= 0)
-        sbin = np.where(insc & geo, bz + by * nb["z"] + bx * nb["y"] * nb["z"], -1)
-        cbin = np.where(insc & geo & (bb >= 0), bb + bz * nb["beta"] + by * nb["z"] * nb["beta"]
-                        + bx * nb["y"] * nb["z"] * nb["beta"], -1)
-        bth, bph, br = find_bin(E["theta"], rows["theta"][ri]), find_bin(E["phi"], phi), find_bin(E["r"], r)
-        fok = infb & (bb >= 0) & (bth >= 0) & (bph >= 0) & (br >= 0) & (bz >= 0)
-        fbin = np.where(fok, bz + br * nb["z"] + bph * nb["r"] * nb["z"] + bth * nb["phi"] * nb["r"] * nb["z"]
-                        + bb * nb["theta"] * nb["phi"] * nb["r"] * nb["z"], -1)
-        for T, bins, ncol in ((Ts, sbin, "n_scint"), (Tc, cbin, "n_ck_s"), (Tf, fbin, "n_ck_f")):
-            m = bins >= 0
-            if not m.any():
-                continue
-            nn = rows[ncol][ri[m]]
-            pr = T.prob[bins[m]].astype(float) * rows["dev"][ri[m]]
-            if mu is not None:
-                pr = pr * np.exp(-mu[ri[m]] * z[m])
-            pr = np.minimum(pr, 1.0)
-            narr = rng.binomial(nn, pr)
-            if not narr.any():
-                continue
-            sel = np.repeat(np.flatnonzero(m), narr)
-            bsel = np.repeat(bins[m], narr)
-            tt = t[sel] + _sample_delays(T, bsel, rng)
-            if L.fiber_decay_time > 0:
-                ne = _sample_emissions(T, bsel, rng)
-                tt += rng.gamma(np.maximum(ne, 1e-12), L.fiber_decay_time) * (ne > 0)
-            out_s.append(rows["step"][ri[sel]])
-            out_c.append(rows["chan"][ri[sel]])
-            out_t.append(tt)
-    if not out_s:
-        return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0)
-    return np.concatenate(out_s), np.concatenate(out_c), np.concatenate(out_t)
+    channel, step index). Returns (step index, channel, time) of the arriving photons (arrivals.substep_photons)."""
+    return _arr.substep_photons(L, rows, rng, max_sub=max_sub)
 
 
 _TABLE_PROP = {}
