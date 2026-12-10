@@ -17,7 +17,19 @@ the rules of the G1 option-B stock references (user 2026-11-20/21), with every c
             parent's directions, length, SiPM sides, joint stagger and cuts, no FEB boxes; appended after the stock
             sectors, so the stock sector indices are unchanged;
   offset    crs.layerOffset = min(offset_stock x w / w_stock, offset_stock x (N_stock - 1) / (N - 1)): the stock
-            fraction of a counter width, never more total stagger than stock;
+            fraction of a counter width, never more total stagger than stock; Design.layer_offset sets it instead;
+  re-tile   with Design.layer_offset (``offset_retile``): layer j of a chain of staggered sectors (the sectors of one
+            wall with a non-zero offset direction: T1..T5, R1..R6, L1..L3) moves by j x (offset - reference) along the
+            gap direction, so at each free end of the chain some layers would leave a strip the reference covered.
+            Every layer must still cover at least its reference extent (offset_plan): the chain moves along its gap
+            direction and its high end module gets 2 m more counters (no new module joint), the length
+            (N - 1) |offset - reference| rounded up to a counter pair; the rest of that pair (the slack) sticks out
+            at the low end (fraction ``offset_anchor``) and at the high end. The layers that stick out may need the
+            facing sectors (U, D1..D4) to move: placement.py solves it, gaps.py checks the result. Where the low end
+            has no room (``offset_clip``, set by placement.py's offset_ends "clip" / "notch"), the chain moves that
+            many mm further toward its high end: its layers stop short of their reference low edge by up to that
+            much; it keeps the same extension (its high end follows the end wall the other chains push) and the
+            slack goes to the high end;
   segments  off by default (``split``): every sector keeps its stock counter length, as nominal Run 2, and
             Design.max_length is ignored by the layout. With split=True a sector longer than Design.max_length is
             split along its length; segments read at both ends need
@@ -70,12 +82,21 @@ class LayoutConfig:
                                        # the nominal geometry does not have); False = stock counter lengths
     close_up: bool = True              # close up stock-adjacent sectors (module docstring); False = each sector at
                                        # its stock firstCounter, leaving its end strip open at the boundary
+    offset_retile: bool = True         # Design.layer_offset: keep every layer's reference extent at the chain ends
+                                       # (module docstring, offset_plan); False = the sectors at their stock positions
+    offset_anchor: float = 0.0         # fraction of the re-tiling slack that sticks out at the low end of a chain
+    offset_clip: tuple = ()            # ((first sector of a chain, mm), ...): the chain moves this much further
+                                       # toward its high end (its low end has no room; module docstring)
 
     def __post_init__(self):
         if self.segment_gap is not None and not self.segment_gap >= 0:
             raise ValueError("segment_gap must be >= 0")
         if not self.stagger_mm >= 0:
             raise ValueError("stagger_mm must be >= 0")
+        if not 0.0 <= self.offset_anchor <= 1.0:
+            raise ValueError("offset_anchor must be in [0, 1]")
+        if any(not (isinstance(k, str) and float(v) >= 0.0) for k, v in self.offset_clip):
+            raise ValueError("offset_clip: (sector, mm >= 0) pairs")
 
 
 @dataclass
@@ -102,7 +123,9 @@ def segment_gap(c, cfg=LayoutConfig()):
 
 
 def layer_offset(c, design):
-    """crs.layerOffset of a design on the stock counters c (module docstring)."""
+    """crs.layerOffset of a design on the stock counters c (module docstring): Design.layer_offset, else the rule."""
+    if design.layer_offset is not None:
+        return round(float(design.layer_offset), 3)
     off0, w0, n0 = float(c["crs.layerOffset"]), float(c["crs.scintillatorBarWidth"]), int(c["crs.nLayers"])
     w = design.width or w0
     n = design.n_layers or n0
@@ -215,6 +238,87 @@ def close_up_offsets(c, w, cfg=LayoutConfig(), profile="rect"):
     for nm in c["crs.sectorNames"]:
         off(nm)
     return {k: v for k, v in out.items() if v > 1e-9}
+
+
+def wall_groups(c, tol=1.0, singletons=False):
+    """Stock sectors grouped by wall: the same layer and gap directions and layer 0 in the same plane (within tol mm
+    along the layer direction): [[names]] in counters-file order; walls of one sector only with singletons."""
+    walls = {}
+    for nm in c["crs.sectorNames"]:
+        n = np.asarray(c[f"crs.layerDirection{nm}"], float)
+        g = np.asarray(c[f"crs.gapDirection{nm}"], float)
+        key = (tuple(np.round(n, 6)), tuple(np.round(g, 6)),
+               round(float(np.asarray(c[f"crs.firstCounter{nm}"], float) @ n) / tol))
+        walls.setdefault(key, []).append(nm)
+    return [v for v in walls.values() if singletons or len(v) > 1]
+
+
+def offset_chains(c, tol=1.0):
+    """The chains of staggered sectors: per wall (same layer, gap and offset directions, layer 0 in the same plane
+    within tol mm), the stock sectors whose offset direction has a component along the gap direction, ordered by
+    their start along it. [(sector names, unit gap direction, offset component along it)]."""
+    names = list(c["crs.sectorNames"])
+    vec = lambda k: np.asarray(c[k], float)                          # noqa: E731
+    walls = {}
+    for nm in names:
+        g = vec(f"crs.gapDirection{nm}")
+        g = g / np.linalg.norm(g)
+        sig = float(vec(f"crs.offsetDirection{nm}") @ g)
+        if abs(sig) < 1e-9:
+            continue
+        n = vec(f"crs.layerDirection{nm}")
+        key = (tuple(np.round(n, 6)), tuple(np.round(g, 6)), tuple(np.round(vec(f"crs.offsetDirection{nm}"), 6)),
+               round(float(vec(f"crs.firstCounter{nm}") @ n) / tol))
+        walls.setdefault(key, []).append(nm)
+    out = []
+    for key, secs in walls.items():
+        g = np.asarray(key[1], float)
+        secs = sorted(secs, key=lambda nm: float(vec(f"crs.firstCounter{nm}") @ g))
+        out.append((secs, g, float(vec(f"crs.offsetDirection{secs[0]}") @ g)))
+    return out
+
+
+def offset_plan(c, design, cfg=LayoutConfig()):
+    """The re-tiling of every staggered chain for Design.layer_offset (module docstring), on the stock counters c:
+    per chain {sectors, end (the sector whose last module grows), extra_counters, shift (mm along the gap
+    direction, every sector of the chain), slack, per-layer shift u_j, low / high protrusion, clip and the largest
+    shortfall of a layer at the low end}. Empty without Design.layer_offset, with offset_retile off or at the
+    reference offset."""
+    if design.layer_offset is None or not cfg.offset_retile:
+        return []
+    import dataclasses as _dc
+    ref = layer_offset(c, _dc.replace(design, layer_offset=None))
+    d_off = float(layer_offset(c, design)) - ref
+    if abs(d_off) < 1e-9:
+        return []
+    w0 = float(c["crs.scintillatorBarWidth"])
+    if design.profile != "rect" or (design.width is not None and abs(design.width - w0) > 1e-9):
+        raise NotImplementedError("offset re-tiling keeps the stock module tiling: rectangular counters of the stock "
+                                  "width only")
+    quantum = 2 * w0 + float(c["crs.gapLarge"]) + float(c["crs.gapSmall"])   # a counter pair in a module
+    n_glob = int(c["crs.nLayers"])
+    plans = []
+    clips = {k: float(v) for k, v in cfg.offset_clip}
+    for secs, g, sig in offset_chains(c):
+        nl = max(int(design.n_layers or c.get(f"crs.nLayers{nm}", n_glob)) for nm in secs)
+        u = np.arange(nl) * d_off * sig                                  # layer j's move along g
+        need = float(u.max() - u.min())                                  # (N - 1) |offset - reference|
+        clip = clips.get(secs[0], 0.0)
+        need_len = need                  # also when clipped: the high end tracks the other chains at the end wall
+        extra = 2 * int(math.ceil(need_len / quantum - 1e-9))
+        length = extra / 2 * quantum
+        slack = length - need_len
+        shift = -float(u.max()) + clip - (cfg.offset_anchor * slack if clip == 0.0 else 0.0)
+        ends = {nm: float(np.asarray(c[f"crs.firstCounter{nm}"], float) @ g) + stock_extent(c, nm) for nm in secs}
+        end = max(secs, key=lambda nm: ends[nm])
+        plans.append(dict(sectors=list(secs), end=end, extra_counters=extra, extension_mm=round(length, 4),
+                          shift_mm=round(shift, 4), slack_mm=round(slack, 4), layer_shift_mm=[round(float(x), 4)
+                                                                                                 for x in u],
+                          protrude_low_mm=round(float(-(shift + u.min())), 4),
+                          protrude_high_mm=round(float(shift + length + u.max()), 4), n_layers=nl,
+                          clip_mm=round(clip, 4), low_short_mm=round(max(0.0, float((u + shift).max())), 4),
+                          gap_direction=[float(x) for x in g]))
+    return plans
 
 
 def _length_axis(c, name):
@@ -332,6 +436,12 @@ def counters_text(design, placement=None, base=M.RUN2_COUNTERS, cfg=LayoutConfig
         g = np.asarray(c[f"crs.gapDirection{sec}"], float)
         t.set(f"crs.firstCounter{sec}", np.asarray(t.get(f"crs.firstCounter{sec}"), float) - dz * g / np.linalg.norm(g),
               "vec")
+    plans = offset_plan(c, design, cfg)
+    for pl in plans:                                     # re-tiling: the chain moves along its gap direction
+        g = np.asarray(pl["gap_direction"], float)
+        for sec in pl["sectors"]:
+            t.set(f"crs.firstCounter{sec}", np.asarray(t.get(f"crs.firstCounter{sec}"), float) + pl["shift_mm"] * g,
+                  "vec")
     gap = segment_gap(c, cfg)
     mx = float(design.max_length or 0.0) if cfg.split else 0.0
     lengthened = {}
@@ -365,7 +475,6 @@ def counters_text(design, placement=None, base=M.RUN2_COUNTERS, cfg=LayoutConfig
     for sec in placement.no_feb:
         t.set(f"crs.FEBBoxesAtSide0{sec}", 0, "int")
         t.set(f"crs.FEBBoxesAtSide1{sec}", 0, "int")
-    text = t.text
     fillers = {}
     if cfg.fillers:
         for nm in names:
@@ -374,12 +483,30 @@ def counters_text(design, placement=None, base=M.RUN2_COUNTERS, cfg=LayoutConfig
                                  prof)
             if kf >= 2:
                 fillers[nm + FILLER] = (kf, nm, n * module_pitch(c, k, w, prof))
+    for pl in plans:                                     # re-tiling: the chain's last module grows
+        nm, extra = pl["end"], pl["extra_counters"]
+        if not extra:
+            continue
+        if nm + FILLER in fillers:                       # an end-strip filler is the last module: it grows
+            kf, par, sh = fillers[nm + FILLER]
+            fillers[nm + FILLER] = (kf + extra, par, sh)
+            continue
+        n = int(c[f"crs.nModules{nm}"])
+        k = int(c[f"crs.nCountersPerModule{nm}"])
+        if n > 1:
+            t.set(f"crs.nModules{nm}", n - 1, "int")
+            fillers[nm + FILLER] = (k + extra, nm, (n - 1) * module_pitch(c, k, w, prof))
+        else:
+            t.set(f"crs.nCountersPerModule{nm}", k + extra, "int")
+    text = t.text
+    if cfg.fillers:
         text += "\nbool crs.layoutJointTiling = true;\n"
-        if fillers:
-            text = _write_fillers(text, names, fillers)
+    if fillers:
+        text = _write_fillers(text, names, fillers)
     meta = dict(layer_offset=off, segment_gap=gap, close_up={k: round(v, 3) for k, v in closed.items()},
                 lengthened=lengthened, stagger_mm=cfg.stagger_mm,
                 stagger_anchor=staggered, feb_scale=f, fillers={k: v[0] for k, v in fillers.items()},
+                offset_retile=plans,
                 **placement.as_dict())
     return f"// crvfastsim.design.layout: {json.dumps(meta)}\n" + text
 
