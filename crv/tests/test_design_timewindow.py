@@ -237,3 +237,47 @@ def test_keyed_samples_do_not_depend_on_the_batch():
         assert run([g])[0] == full[g]
     np.testing.assert_array_equal(run([2, 0, 1]), full[[2, 0, 1]])
     assert run([1], keyed=False)[0] != run([0, 1, 2], keyed=False)[1]
+
+
+def test_groups_of_one_track_draw_independent_samples(monkeypatch):
+    """Each coincidence group of a track is keyed by the track and its group (the first sector's name), so two groups of
+    one muon do not share their jitter and phase samples (shared samples correlate the group factors and bias the
+    product of misses up); the same group keeps its key when the design numbers its sectors differently."""
+    seen = []
+    real = V.time_window_factor
+
+    def spy(*a, **k):
+        seen.append(np.array(a[-1]))
+        return real(*a, **k)
+
+    monkeypatch.setattr(V, "time_window_factor", spy)
+    pe = np.full((4, 2), 200.0)
+    tim = dict(t=np.zeros((4, 2)), var=np.full((4, 2), 4.0), window=np.array([5.0, 5.0]), cfg=V.TimeWindowConfig(),
+               key=np.full(4, 123, np.uint64), salt=V.name_salts(["A", "B"]))
+    V.p_miss(1, np.zeros(4, np.int64), np.array([0, 0, 1, 1]), np.array([0, 1, 0, 1]), pe, np.array([2, 2]),
+             np.array([8.0, 8.0]), np.array([2, 2]), timing=tim)
+    assert len(seen[-1]) == 2 and seen[-1][0] != seen[-1][1]
+    key_b = seen[-1][1]
+    tim1 = dict(tim, t=np.zeros((2, 2)), var=np.full((2, 2), 4.0), window=np.array([5.0]),
+                key=np.full(2, 123, np.uint64), salt=V.name_salts(["B"]))
+    V.p_miss(1, np.zeros(2, np.int64), np.zeros(2, np.int64), np.array([0, 1]), pe[:2], np.array([2]),
+             np.array([8.0]), np.array([2]), timing=tim1)
+    assert seen[-1][0] == key_b                          # group B alone, now sector 0: the same key
+    tim.pop("salt")                                       # no names: salted by the group index, still distinct
+    V.p_miss(1, np.zeros(4, np.int64), np.array([0, 0, 1, 1]), np.array([0, 1, 0, 1]), pe, np.array([2, 2]),
+             np.array([8.0, 8.0]), np.array([2, 2]), timing=tim)
+    assert seen[-1][0] != seen[-1][1]
+
+
+def test_sub_track_keys_follow_the_line_not_the_stack():
+    """Sub-tracks are the stack's weighted alternatives of one line (straight or replica): they share the line's key,
+    and a line keeps its key when another design's stack splits the muon's lines differently."""
+    from types import SimpleNamespace
+    from crvfastsim.design import below as BL
+    mu = dict(origin=np.array([[0.0, 6000.0, 0.0]]), direction=np.array([[0.0, -1.0, 0.0]]), p=np.array([1000.0]))
+    a = BL.sub_track_keys(mu, SimpleNamespace(rep_muon=np.zeros(4, np.int64), sub_rep=np.array([0, 0, 1, 2])))
+    b = BL.sub_track_keys(mu, SimpleNamespace(rep_muon=np.zeros(4, np.int64), sub_rep=np.array([0, 1, 2, 2])))
+    assert a[0] == a[1] and b[2] == b[3]
+    assert [a[0], a[2], a[3]] == [b[0], b[1], b[2]] and len({a[0], a[2], a[3]}) == 3
+    old = BL.sub_track_keys(mu, SimpleNamespace(rep_muon=np.zeros(4, np.int64), sub_rep=None))
+    assert len(set(old.tolist())) == 4 and old[0] == a[0]
