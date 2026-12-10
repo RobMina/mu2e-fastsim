@@ -74,6 +74,10 @@ class Tube:
         dz = jnp.where(hi > lo, hi - lo, 1.0)
         return (jnp.linalg.norm(d, axis=1) * jnp.where(hi > lo, overlap / dz, 0.0))[:, None]
 
+    def columns_d(self, a, d):
+        """The float32 (relative-step) form: from a start point and the step increment."""
+        return self.columns(a, a + d)
+
 
 class Zero:
     max_field_t = 0.0
