@@ -117,8 +117,9 @@ def _rounds_jax(cell, times, n_cells, threshold):
     m = len(cell)
     if m == 0:
         return np.zeros(0, np.int64)
-    size = 1 << int(np.ceil(np.log2(m)))
-    cells = 1 << int(np.ceil(np.log2(n_cells + 1)))
+    from hepsimkernels.device.shapes import pow2
+    size = pow2(m)
+    cells = pow2(n_cells + 1)
     pad_cell = np.full(size, cells - 1, np.int64)
     pad_cell[:m] = cell
     pad_t = np.zeros(size, np.float32)

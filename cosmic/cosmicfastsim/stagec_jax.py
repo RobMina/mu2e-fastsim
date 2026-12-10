@@ -52,6 +52,8 @@ from hepsimkernels import munuclear as N
 from hepsimkernels import munuclear_jax as NJ
 from hepsimkernels import musecondaries_jax as SJ
 from hepsimkernels import precision as dprec
+from hepsimkernels.device.hoist import hoist, register_package
+from hepsimkernels.device.lanes import gather as _gather, rank_fit as _rank_fit
 
 from . import dsgeometry as DG
 from . import split as SP
@@ -254,48 +256,8 @@ def _highland_var(p, x_prev, x_new, mass):
     return (13.6 ** 2 / (beta2 * p * p)) * jnp.maximum(g(x_new) - g(x_prev), 0.0)
 
 
-def _rank_fit(sel, slots):
-    """sel [n] -> (fits [n]: among the first `slots` selected lanes)."""
-    return sel & (jnp.cumsum(sel.astype(jnp.int32)) <= slots)
-
-
-def _gather(mask, slots):
-    n = mask.shape[0]
-    idx = jnp.nonzero(mask, size=slots, fill_value=n)[0]
-    return idx, jnp.minimum(idx, n - 1), idx < n
-
-
-_OWN = ("cosmicfastsim", "beamfastsim", "mu2efastsim", "hepsimkernels", "__main__")
-
-
-def hoist(obj):
-    """(leaves, rebuild): the jax arrays reachable from obj through NamedTuples, tuples, lists, dicts and the
-    attributes of this project's objects, and rebuild(iterator of leaves) -> a shallow copy of obj with them in
-    place. A jitted function that takes the leaves as arguments, instead of closing over obj, keeps the tables out
-    of the compiled program: XLA would otherwise hold them as constants (and fold casts of them into new ones)."""
-    if isinstance(obj, jax.Array):
-        return [obj], lambda it: next(it)
-    if isinstance(obj, tuple) and hasattr(obj, "_fields"):
-        parts = [hoist(v) for v in obj]
-        return [x for p in parts for x in p[0]], lambda it: type(obj)(*[p[1](it) for p in parts])
-    if isinstance(obj, (tuple, list)):
-        parts = [hoist(v) for v in obj]
-        return [x for p in parts for x in p[0]], lambda it: type(obj)(p[1](it) for p in parts)
-    if isinstance(obj, dict):
-        parts = {k: hoist(v) for k, v in obj.items()}
-        return [x for p in parts.values() for x in p[0]], lambda it: {k: p[1](it) for k, p in parts.items()}
-    if hasattr(obj, "__dict__") and not isinstance(obj, type) and type(obj).__module__.split(".")[0] in _OWN:
-        parts = {k: hoist(v) for k, v in vars(obj).items()}
-        if not any(p[0] for p in parts.values()):
-            return [], lambda it: obj
-
-        def rebuild(it):
-            new = copy.copy(obj)
-            for k, p in parts.items():
-                object.__setattr__(new, k, p[1](it))          # frozen dataclasses (NucTable) included
-            return new
-        return [x for p in parts.values() for x in p[0]], rebuild
-    return [], lambda it: obj
+for _package in ("cosmicfastsim", "beamfastsim", "mu2efastsim"):
+    register_package(_package)        # hoist walks this project's objects (hepsimkernels and __main__ by default)
 
 
 class Stepper:
