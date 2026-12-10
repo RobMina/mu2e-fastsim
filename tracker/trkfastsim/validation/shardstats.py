@@ -27,67 +27,8 @@ import json
 import os
 
 import numpy as np
-
-
-def batch_var(x):
-    """Variance of the sum over shards of x (N, B): N/(N-1) sum_s (x_sb - mean_b)^2."""
-    n = x.shape[0]
-    return n / (n - 1.0) * ((x - x.mean(0)) ** 2).sum(0)
-
-
-def batch_var_rows(x):
-    """batch_var of x (F, N, B) along the shard axis."""
-    n = x.shape[1]
-    return n / (n - 1.0) * ((x - x.mean(1, keepdims=True)) ** 2).sum(1)
-
-
-def bias_factor(n):
-    """(N-3)/(N-1): makes the null mean of chi2/ndf 1 for a Student t with N-1 dof."""
-    return (n - 3.0) / (n - 1.0)
-
-
-def t2_mean(D, S2, n):
-    """chi2/ndf = mean over bins of D^2 / var, var from the sum S2 of squares and the sum D over n shards."""
-    var = n / (n - 1.0) * (S2 - D ** 2 / n)
-    return (D ** 2 / np.maximum(var, 1e-12)).mean(-1)
-
-
-def flips(nflip, n, seed=20261101):
-    """Random sign vectors (nflip, n), shared by every histogram of a comparison."""
-    return np.random.default_rng(seed).integers(0, 2, size=(nflip, n), dtype=np.int8).astype(np.float64) * 2 - 1
-
-
-def gamma_fit(t):
-    """Shape and scale matching the mean and variance of a null sample; None for a null without spread."""
-    m, v = float(t.mean()), float(t.var())
-    return None if v <= 0 or m <= 0 else (m * m / v, v / m)
-
-
-def family_limits(obs, null, alpha):
-    """Per-histogram limits with family-wise rate alpha: gamma tails equalise the histograms and the alpha quantile of
-    the per-flip minimum p fixes the common p, so the rate holds whatever the true tails are."""
-    from scipy.special import gammaincc
-    from scipy.stats import gamma
-    fits = {k: gamma_fit(t) for k, t in null.items()}
-    use = [k for k in null if fits[k] is not None]
-    out = {}
-    if not use:
-        return {k: {"threshold": None, "p": None, "flag": False} for k in null}, {"p_per_hist": None}
-    minp = np.stack([gammaincc(fits[k][0], null[k] / fits[k][1]) for k in use]).min(0)
-    pstar = float(np.quantile(minp, alpha))
-    for k in null:
-        if fits[k] is None:
-            out[k] = {"threshold": None, "p": None, "flag": False}
-            continue
-        a, sc = fits[k]
-        lim, pv = float(gamma.isf(pstar, a, scale=sc)), float(gammaincc(a, obs[k] / sc))
-        out[k] = {"threshold": lim, "p": pv, "flag": bool(obs[k] > lim),
-                  "p_flip": float((1 + (null[k] >= obs[k]).sum()) / (len(minp) + 1)),
-                  "p_family": float((1 + (minp <= pv).sum()) / (len(minp) + 1)),
-                  "z_null": float((obs[k] - null[k].mean()) / null[k].std())}
-    tail = float(np.mean([(null[k] > out[k]["threshold"]).mean() for k in use]))
-    return out, {"p_per_hist": pstar, "effective_trials": alpha / pstar if pstar > 0 else None,
-                 "empirical_tail_at_limit": tail}
+from hepsimbench.nulls import (batch_var, batch_var_rows, bias_factor, family_limits, flips,  # noqa: F401
+                               gamma_fit, t2_mean)
 
 
 class Shards:
