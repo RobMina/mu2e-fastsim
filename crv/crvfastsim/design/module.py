@@ -8,6 +8,11 @@ first-counter position and the stock extent along g and l.
 - Counters follow the stock layout formula (CosmicRayShieldMaker): within a module they alternate the small and large
   gaps, modules are separated by the module gap, layer j sits at j (thickness + absorber) along n plus j times the
   layer offset along the offset direction. The default Design reproduces the stock bars exactly.
+- ``layer_offset`` sets that across-bar stagger from one layer to the next (stock: crs.layerOffset). The module pitch
+  does not depend on it (as in CosmicRayShieldMaker): every layer of a module moves by the same j x offset, so
+  neighbouring modules nest like parallelograms and each layer keeps the stock counter and module gaps; the module's
+  footprint across the bars grows by (n_layers - 1) x offset. Here the sectors stay at their stock positions, so the
+  free ends of each chain of sectors change (layout.py re-tiles them so no layer loses coverage; gaps.py checks it).
 - Modules are re-tiled to cover the stock sector extent along g; a sector longer than ``max_length`` is split along l
   into equal segments, each a counter with its own SiPMs.
 - A tilted module is rotated by ``tilt_deg`` about l through its centre (n' = cos n + sin g, g' = cos g - sin n), so
@@ -61,6 +66,7 @@ class Design:
     pe_threshold: float | None = None      # PE per layer-end for a hit; None = the stock threshold of each sector
     profile: str = "rect"                  # counter cross-section: "rect" or "triangle" (module docstring)
     interlock: bool = False                # triangle: neighbouring modules interlock (module docstring)
+    layer_offset: float | None = None      # mm across the bars from one layer to the next; None = crs.layerOffset
 
     def __post_init__(self):
         if self.n_layers is not None and not 1 <= self.n_layers <= 12:
@@ -91,6 +97,9 @@ class Design:
             raise ValueError(f"absorber_material must be one of {ABSORBER_MATERIALS}")
         if self.profile not in PROFILES:
             raise ValueError(f"profile must be one of {PROFILES}")
+        if self.layer_offset is not None and not (math.isfinite(self.layer_offset)
+                                                  and 0.0 <= self.layer_offset <= 500.0):
+            raise ValueError("layer_offset must be in [0, 500] mm")
         if self.interlock and (self.profile != "triangle" or self.tilt_deg != 0.0):
             raise ValueError("interlock needs profile 'triangle' and no tilt")
 
@@ -197,7 +206,7 @@ def build(design=Design(), counters=RUN2_COUNTERS, sector_yields=None):
     g_small, g_large, g_mod = float(c["crs.gapSmall"]), float(c["crs.gapLarge"]), float(c["crs.gapBetweenModules"])
     n_glob = int(c["crs.nLayers"])
     gaps_stock = list(np.atleast_1d(c["crs.gapBetweenLayers"]).astype(float))
-    off = float(c["crs.layerOffset"])
+    off = float(c["crs.layerOffset"]) if design.layer_offset is None else float(design.layer_offset)
     mat = design.absorber_material or c.get("crs.absorberMaterialName", "G4_Al")
     t = design.thickness or t_s
     w = design.width or w_s
