@@ -126,6 +126,42 @@ def _summarise(gen, live, config):
     return {"events": n, "particles": len(gen), "live_seconds": live, "metrics": result, "histograms": hist}
 
 
+METHOD = ("Welch t across independent shards; bins require >=20 particles per arm; Bonferroni across all tested bins; "
+          "descriptive, no predeclared admission band")
+
+
+def _statistics(native, stock):
+    """(metrics, histograms, spectra) of the generated (native/device) shards against the stock shards, in this
+    report's layout, from cryjax.compare: shard-mean ratios (errors None for one shard) and, with two or more shards
+    per arm, per-bin Welch tests (bins with >= 20 particles per arm, estimated as mean count per event times the arm's
+    events) with a Bonferroni family over all tested bins."""
+    from cryjax.compare import compare_metrics, compare_spectra
+    metrics = {key: {"native": m["a"], "stock": m["b"], "native_se": m["a_se"], "stock_se": m["b_se"],
+                     "ratio": m["ratio"], "ratio_se": m["ratio_se"]}
+               for key, m in compare_metrics(native, stock).items()}
+    hkeys = sorted(set.intersection(*[set(row["histograms"]) for row in stock + native]))
+    tests, family = (compare_spectra(native, stock, min_count=20, normalized="counts_per_event", size="events")
+                     if len(native) > 1 and len(stock) > 1 else (None, None))
+    hist, spectra = {}, {}
+    for key in hkeys:
+        if tests is None:
+            mean = {arm: np.array([row["histograms"][key]["counts_per_event"] for row in rows]).mean(axis=0).tolist()
+                    for arm, rows in (("native", native), ("stock", stock))}
+            hist[key] = {"edges": stock[0]["histograms"][key]["edges"], **mean, "difference_se": None}
+            continue
+        t = tests[key]
+        hist[key] = {"edges": stock[0]["histograms"][key]["edges"], "native": t["a"], "stock": t["b"],
+                     "difference_se": t["difference_se"], "tested_bins": t["tested_index"],
+                     "welch_pvalues": t["pvalues"]}
+        spectra[key] = {"tested_bins": t["tested_bins"], "max_abs_t": t["max_abs_t"],
+                        "min_unadjusted_p": t["min_p"], "per_event_L1_difference": t["l1_difference"],
+                        "bonferroni_min_p": t["bonferroni_min_p"]}
+    if family is not None:
+        spectra["family_summary"] = {"tested_bins": family["tested_bins"],
+                                     "minimum_bonferroni_p": family["bonferroni_min_p"], "method": METHOD}
+    return metrics, hist, spectra
+
+
 def compare(references, gdml, events, seed, native_out=None, native_inputs=None, backend="native", preset="extracted",
             shards=None):
     if backend not in ("native", "device"):
@@ -163,54 +199,7 @@ def compare(references, gdml, events, seed, native_out=None, native_inputs=None,
         native.append(_summarise(ng, float(ns.livetime.sum()), config))
         if native_out:
             tables.write(str(Path(native_out) / f"gen.native.{i:04d}.root"), {"gen": ng, "subruns": ns}, as_ttree=True)
-    keys = sorted(set.intersection(*[set(row["metrics"]) for row in stock + native]))
-    metrics = {}
-    for key in keys:
-        a = np.array([row["metrics"][key] for row in native])
-        b = np.array([row["metrics"][key] for row in stock])
-        ea = float(a.std(ddof=1)/np.sqrt(len(a))) if len(a) > 1 else None
-        eb = float(b.std(ddof=1)/np.sqrt(len(b))) if len(b) > 1 else None
-        ratio = float(a.mean()/b.mean()) if b.mean() else None
-        er = (float(np.hypot(ea/b.mean(), a.mean()*eb/b.mean()**2))
-              if ea is not None and eb is not None and b.mean() else None)
-        metrics[key] = {"native": float(a.mean()), "stock": float(b.mean()),
-                        "native_se": ea, "stock_se": eb, "ratio": ratio, "ratio_se": er}
-    hist = {}
-    hkeys = sorted(set.intersection(*[set(row["histograms"]) for row in stock+native]))
-    for key in hkeys:
-        a = np.array([row["histograms"][key]["counts_per_event"] for row in native])
-        b = np.array([row["histograms"][key]["counts_per_event"] for row in stock])
-        se = np.sqrt(a.var(axis=0, ddof=1)/len(a) + b.var(axis=0, ddof=1)/len(b)) if len(a)>1 else None
-        hist[key] = {"edges": stock[0]["histograms"][key]["edges"],
-                     "native": a.mean(axis=0).tolist(), "stock": b.mean(axis=0).tolist(),
-                     "difference_se": se.tolist() if se is not None else None}
-    spectra = {}
-    if len(native) > 1:
-        from scipy.stats import t as student_t
-        tested = []
-        for key in hkeys:
-            a = np.array([row["histograms"][key]["counts_per_event"] for row in native])
-            b = np.array([row["histograms"][key]["counts_per_event"] for row in stock])
-            va, vb = a.var(axis=0, ddof=1)/len(a), b.var(axis=0, ddof=1)/len(b)
-            populated = ((a.mean(axis=0)*sum(x["events"] for x in native) >= 20)
-                         & (b.mean(axis=0)*sum(x["events"] for x in stock) >= 20) & ((va+vb) > 0))
-            diff = a.mean(axis=0)-b.mean(axis=0)
-            stat = np.abs(diff[populated])/np.sqrt((va+vb)[populated])
-            dof = ((va+vb)[populated]**2
-                   / (va[populated]**2/(len(a)-1) + vb[populated]**2/(len(b)-1)))
-            pvalue = 2*student_t.sf(stat, dof)
-            tested.extend(pvalue.tolist())
-            hist[key]["tested_bins"] = np.flatnonzero(populated).tolist()
-            hist[key]["welch_pvalues"] = pvalue.tolist()
-            spectra[key] = {"tested_bins": len(stat), "max_abs_t": float(stat.max()) if len(stat) else None,
-                            "min_unadjusted_p": float(pvalue.min()) if len(stat) else None,
-                            "per_event_L1_difference": float(np.abs(diff).sum())}
-        family = len(tested)
-        for key in spectra:
-            pv = hist[key]["welch_pvalues"]
-            spectra[key]["bonferroni_min_p"] = min(1.0, min(pv)*family) if pv else None
-        spectra["family_summary"] = {"tested_bins": family, "minimum_bonferroni_p": min(1.0,min(tested)*family) if tested else None,
-                                      "method": "Welch t across independent shards; bins require >=20 particles per arm; Bonferroni across all tested bins; descriptive, no predeclared admission band"}
+    metrics, hist, spectra = _statistics(native, stock)
     return {"backend": backend, "config": preset, "spectra_summary": spectra,
             "error_method": "independent native/stock shard means; sample-SE over shards, no pairing; K=1 errors indeterminate",
             "native_events": sum(x["events"] for x in native), "stock_events": sum(x["events"] for x in stock),

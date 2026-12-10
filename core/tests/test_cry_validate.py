@@ -1,6 +1,7 @@
 """Exposure and target-position summaries use every generated primary and accepted event."""
 import numpy as np
 import pandas as pd
+import pytest
 
 from mu2efastsim.cosmic_cry import CosmicConfig
 from mu2efastsim.cry_validate import _summarise
@@ -37,3 +38,97 @@ def test_world_edges_follow_the_config():
     assert other["x"][0] == -100 and other["z"][-1] == 60
     ext = _world_edges(CosmicConfig((0, 20, 0), (-10, -10, -10), (10, 10, 10), *box, EXTRACTED_V04_GDML_SHA256))
     assert ext["x"][0] == -155000 and ext["z"][-1] == 180000
+
+
+def _main_statistics(native, stock):
+    """The statistics block of cry_validate.compare at main 6bdf5392, verbatim, before it moved to cryjax.compare."""
+    keys = sorted(set.intersection(*[set(row["metrics"]) for row in stock + native]))
+    metrics = {}
+    for key in keys:
+        a = np.array([row["metrics"][key] for row in native])
+        b = np.array([row["metrics"][key] for row in stock])
+        ea = float(a.std(ddof=1)/np.sqrt(len(a))) if len(a) > 1 else None
+        eb = float(b.std(ddof=1)/np.sqrt(len(b))) if len(b) > 1 else None
+        ratio = float(a.mean()/b.mean()) if b.mean() else None
+        er = (float(np.hypot(ea/b.mean(), a.mean()*eb/b.mean()**2))
+              if ea is not None and eb is not None and b.mean() else None)
+        metrics[key] = {"native": float(a.mean()), "stock": float(b.mean()),
+                        "native_se": ea, "stock_se": eb, "ratio": ratio, "ratio_se": er}
+    hist = {}
+    hkeys = sorted(set.intersection(*[set(row["histograms"]) for row in stock+native]))
+    for key in hkeys:
+        a = np.array([row["histograms"][key]["counts_per_event"] for row in native])
+        b = np.array([row["histograms"][key]["counts_per_event"] for row in stock])
+        se = np.sqrt(a.var(axis=0, ddof=1)/len(a) + b.var(axis=0, ddof=1)/len(b)) if len(a)>1 else None
+        hist[key] = {"edges": stock[0]["histograms"][key]["edges"],
+                     "native": a.mean(axis=0).tolist(), "stock": b.mean(axis=0).tolist(),
+                     "difference_se": se.tolist() if se is not None else None}
+    spectra = {}
+    if len(native) > 1:
+        from scipy.stats import t as student_t
+        tested = []
+        for key in hkeys:
+            a = np.array([row["histograms"][key]["counts_per_event"] for row in native])
+            b = np.array([row["histograms"][key]["counts_per_event"] for row in stock])
+            va, vb = a.var(axis=0, ddof=1)/len(a), b.var(axis=0, ddof=1)/len(b)
+            populated = ((a.mean(axis=0)*sum(x["events"] for x in native) >= 20)
+                         & (b.mean(axis=0)*sum(x["events"] for x in stock) >= 20) & ((va+vb) > 0))
+            diff = a.mean(axis=0)-b.mean(axis=0)
+            stat = np.abs(diff[populated])/np.sqrt((va+vb)[populated])
+            dof = ((va+vb)[populated]**2
+                   / (va[populated]**2/(len(a)-1) + vb[populated]**2/(len(b)-1)))
+            pvalue = 2*student_t.sf(stat, dof)
+            tested.extend(pvalue.tolist())
+            hist[key]["tested_bins"] = np.flatnonzero(populated).tolist()
+            hist[key]["welch_pvalues"] = pvalue.tolist()
+            spectra[key] = {"tested_bins": len(stat), "max_abs_t": float(stat.max()) if len(stat) else None,
+                            "min_unadjusted_p": float(pvalue.min()) if len(stat) else None,
+                            "per_event_L1_difference": float(np.abs(diff).sum())}
+        family = len(tested)
+        for key in spectra:
+            pv = hist[key]["welch_pvalues"]
+            spectra[key]["bonferroni_min_p"] = min(1.0, min(pv)*family) if pv else None
+        spectra["family_summary"] = {"tested_bins": family, "minimum_bonferroni_p": min(1.0,min(tested)*family) if tested else None,
+                                      "method": "Welch t across independent shards; bins require >=20 particles per arm; Bonferroni across all tested bins; descriptive, no predeclared admission band"}
+    return metrics, hist, spectra
+
+
+def _shards(seed, k, shift=0.0):
+    """Shard summaries in _summarise's layout: unequal event counts, sparse bins near the 20-particle threshold,
+    an empty bin and a constant bin (zero spread)."""
+    rng = np.random.default_rng(seed)
+    out = []
+    for _ in range(k):
+        n = int(rng.integers(300, 900))
+        hist = {}
+        for name, lam in (("13:ke", np.r_[np.linspace(.5, 3, 20), [0.0, 0.004, 0.006]]),
+                          ("22:t", np.linspace(.01, .2, 12)), ("multiplicity", np.array([.9, .08, .02]))):
+            counts = rng.poisson(lam * (1 + shift) * n).astype(float)
+            counts[-1:] = 0 if name == "22:t" else counts[-1:]
+            hist[name] = {"edges": list(range(len(lam))), "counts_per_event": (counts / n).tolist()}
+        hist["const"] = {"edges": [0, 1], "counts_per_event": [1.0, 0.5]}
+        out.append({"events": n, "metrics": {"accepted_per_s": float(rng.normal(10, .3)), "rate_pdg_13":
+                    float(rng.normal(7 * (1 + shift), .2)), "zero": 0.0}, "histograms": hist})
+    return out
+
+
+@pytest.mark.parametrize("k_native,k_stock,shift", [(3, 4, 0.0), (5, 2, 0.05), (2, 2, 0.0), (1, 3, 0.0), (1, 1, 0.0),
+                                                     (6, 6, 0.2)])
+def test_statistics_identical_to_main(k_native, k_stock, shift):
+    """cryjax.compare gives this report's statistics byte for byte (same JSON text) as the code it replaced."""
+    import json
+    from mu2efastsim.cry_validate import _statistics
+    native, stock = _shards(1, k_native, shift), _shards(2, k_stock)
+    assert json.dumps(_statistics(native, stock)) == json.dumps(_main_statistics(native, stock))
+
+
+def test_one_stock_shard_has_no_spectrum_tests():
+    """The one declared difference: several generated shards against ONE stock shard. Main ran the Welch block anyway
+    (NaN stock spread: every bin untested, NaN difference errors); now the spectra are skipped and the errors None."""
+    from mu2efastsim.cry_validate import _statistics
+    native, stock = _shards(1, 3), _shards(2, 1)
+    metrics, hist, spectra = _statistics(native, stock)
+    old = _main_statistics(native, stock)
+    assert metrics == old[0] and spectra == {}
+    assert all(old[2][k]["tested_bins"] == 0 for k in old[2] if k != "family_summary")
+    assert all(h["difference_se"] is None for h in hist.values())
