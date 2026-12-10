@@ -31,6 +31,7 @@ import re
 from pathlib import Path
 
 import numpy as np
+from hepsimbench.paired import paired_ratio
 
 FRAME_OFFSET = np.array([3904.0, 0.0, -7929.0])   # Mu2e = G4beamline + offset [mm]
 TREE = "VirtualDetector/Coll_01_DetIn"
@@ -216,14 +217,13 @@ def load_meta(path):
 
 
 def ratio_error(num, den):
-    """Ratio of sums sum(num)/sum(den) and its error from the per-shard spread (n/(n-1) linearised estimator)."""
+    """Ratio of sums sum(num)/sum(den) and its error from the per-shard spread (hepsimbench.paired.paired_ratio)."""
     num, den = np.asarray(num, float), np.asarray(den, float)
     r = num.sum() / den.sum()
-    n = len(num)
-    if n < 2:
+    if len(num) < 2:
         return r, float("nan")
-    var = n / (n - 1) * np.sum((num - r * den) ** 2) / den.sum() ** 2
-    return float(r), float(np.sqrt(var))
+    q = paired_ratio(den, num)
+    return float(r), float("nan") if q["ratio_se"] is None else q["ratio_se"]
 
 
 def score(reference, outputs, batch=None):

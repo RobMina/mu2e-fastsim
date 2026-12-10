@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from hepsimbench.paired import paired_ratio
 
 BINS = {"momentum": np.arange(0., 201., 10.), "elapsed_time": np.arange(0., 501., 20.)}
 MUONS = {"mu-": 13, "mu+": -13}
@@ -67,20 +68,14 @@ def _json(x):
 
 
 def _paired(stock, fast, n):
-    """Estimating-equation errors for counts of shape (shards, ...)."""
+    """Estimating-equation errors for counts of shape (shards, ...) (hepsimbench.paired.paired_ratio, per bin with the
+    shard exposure n; the residuals are cross-multiplied, so exactly proportional counts keep zero variance)."""
     s, f = np.asarray(stock, float), np.asarray(fast, float)
     S, F, N, K = s.sum(0), f.sum(0), float(np.sum(n)), len(n)
-    cohort = np.asarray(n).reshape((K,) + (1,) * (s.ndim - 1))
+    q = paired_ratio(s.reshape(K, -1), f.reshape(K, -1), exposure=np.asarray(n, float))
+    shape = np.shape(S)
+    ratio, err, ratio_se = (np.asarray(q[k]).reshape(shape) for k in ("ratio", "difference_se", "ratio_se"))
     delta = (F - S) / N if N else np.full_like(S, np.nan)
-    ratio = np.divide(F, S, out=np.full_like(S, np.nan), where=S > 0)
-    def se(residual, denominator):
-        if K < 2:
-            return np.full_like(S, np.nan)
-        variance = K / (K - 1) * np.sum(residual ** 2, axis=0)
-        return np.divide(np.sqrt(variance), denominator, out=np.full_like(S, np.nan),
-                         where=np.asarray(denominator) > 0)
-    # Cross-multiplication preserves zero variance for exactly proportional counts.
-    err = se((f - s) * N - (F - S) * cohort, N * N)
     pull = np.divide(delta, err, out=np.full_like(S, np.nan), where=err > 0)
     pull = np.where((err == 0) & (delta == 0), 0., pull)
     singular = (err == 0) & (delta != 0) & np.isfinite(delta)
@@ -88,7 +83,7 @@ def _paired(stock, fast, n):
             "stock_fraction": _json(S / N if N else np.full_like(S, np.nan)),
             "fast_fraction": _json(F / N if N else np.full_like(F, np.nan)),
             "difference": _json(delta), "difference_se": _json(err),
-            "ratio": _json(ratio), "ratio_se": _json(se(f * S - F * s, S * S)),
+            "ratio": _json(ratio), "ratio_se": _json(ratio_se),
             "pull": _json(pull), "zero_variance_nonzero_difference": singular.tolist()}
 
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from time import perf_counter
 
 import numpy as np
+from hepsimbench.match import index_of
 
 EVENT = ("run", "subrun", "event")
 PRODUCT = (*EVENT, "product")
@@ -42,16 +43,8 @@ def keys(table, fields):
 
 
 def join(left, right):
-    """Vectorized left join; missing = -1, ambiguous targets fail explicitly."""
-    if not len(right):
-        return np.full(len(left), -1, dtype=np.int64)
-    order = np.argsort(right)
-    sorted_right = right[order]
-    if np.any(sorted_right[1:] == sorted_right[:-1]):
-        raise ValueError("Duplicate/ambiguous join target")
-    pos = np.searchsorted(sorted_right, left)
-    safe = np.minimum(pos, len(right) - 1)
-    return np.where((pos < len(right)) & (sorted_right[safe] == left), order[safe], -1)
+    """Vectorized left join; missing = -1, ambiguous targets fail explicitly (hepsimbench.match.index_of)."""
+    return index_of(left, right)
 
 
 def matched(index, mask):

@@ -13,6 +13,7 @@ import re
 import time
 import awkward as ak
 import numpy as np
+from hepsimbench.match import index_of
 import uproot
 
 IDS = ("run", "subrun", "evt", "trk")
@@ -59,16 +60,8 @@ def _keys(x):
 
 
 def lookup(index, query):
-    """Exact structured-key join, -1 for absent keys; duplicate index is an error."""
-    k, q = _keys(index), _keys(query)
-    order = np.argsort(k)
-    k = k[order]
-    if np.any(k[1:] == k[:-1]):
-        raise ValueError("duplicate particle/event keys")
-    if not len(k):
-        return np.full(len(q), -1, dtype=np.int64)
-    pos = np.minimum(np.searchsorted(k, q), len(k) - 1)
-    return np.where(k[pos] == q, order[pos], -1)
+    """Exact structured-key join, -1 for absent keys; duplicate index is an error (hepsimbench.match.index_of)."""
+    return index_of(_keys(query), _keys(index))
 
 
 def subset(a, take):

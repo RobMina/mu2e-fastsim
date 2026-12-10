@@ -20,6 +20,7 @@ import glob
 import json
 
 import numpy as np
+from hepsimbench.paired import paired_ratio
 
 from mu2efastsim.eslab_g4 import chi2, summary
 
@@ -72,13 +73,14 @@ def fast_plane(paths, starts):
 
 
 def ratio_by_shard(k_stock, k_fast, n):
-    """Per-generated yields of both arms and R = sum k_fast / sum k_stock with the shard-residual error."""
+    """Per-generated yields of both arms and R = sum k_fast / sum k_stock with the shard-residual error
+    (hepsimbench.paired.paired_ratio, one unit per shard)."""
     k_stock, k_fast, n = (np.asarray(v, float) for v in (k_stock, k_fast, n))
     S, F, N = k_stock.sum(), k_fast.sum(), n.sum()
-    R = F / S if S > 0 and N > 0 else None
-    m = k_stock.size
-    err = np.sqrt(m / (m - 1) * ((k_fast - R * k_stock) ** 2).sum()) / S if R is not None and m > 1 else None
-    return dict(shards=int(m), generated=int(N), stock=int(S), fast=int(F),
+    q = paired_ratio(k_stock, k_fast)
+    R = q["ratio"] if N > 0 else None
+    err = q["ratio_se"] if R is not None else None
+    return dict(shards=int(k_stock.size), generated=int(N), stock=int(S), fast=int(F),
                 y_stock=S / N if N > 0 else None, y_fast=F / N if N > 0 else None,
                 y_stock_err=np.sqrt(S) / N if N > 0 else None, y_fast_err=np.sqrt(F) / N if N > 0 else None,
                 ratio=R, ratio_err=err)

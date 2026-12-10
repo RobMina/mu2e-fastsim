@@ -11,6 +11,7 @@ from pathlib import Path
 import time
 
 import numpy as np
+from hepsimbench.paired import paired_ratio
 
 from . import rpcspec as S
 
@@ -53,21 +54,17 @@ def starts(window, out, repeats=1, seed=1):
 
 
 def clustered_ratio(stock, fast, exposure):
-    """Ratio and yield difference with paired per-shard residual errors."""
+    """Ratio and yield difference with paired per-shard residual errors (hepsimbench.paired.paired_ratio)."""
     stock, fast, exposure = (np.asarray(v, float) for v in (stock, fast, exposure))
     if (stock.ndim != 1 or stock.size == 0 or stock.shape != fast.shape or stock.shape != exposure.shape
             or np.any(exposure <= 0) or np.any(stock < 0) or np.any(fast < 0)):
         raise ValueError("need nonnegative per-shard counts and positive common exposure")
-    m, ns, nf, n = len(stock), stock.sum(), fast.sum(), exposure.sum()
-    ratio = nf / ns if ns > 0 else None
-    delta = (nf - ns) / n
-    def err(residual, norm):
-        return float(np.sqrt(m / (m - 1) * np.sum(residual ** 2)) / norm) if m > 1 else None
-    return dict(shards=m, exposure=int(n), stock_count=float(ns), fast_count=float(nf),
+    q = paired_ratio(stock, fast, exposure=exposure)
+    ns, nf, n = q["ref"], q["cand"], exposure.sum()
+    return dict(shards=q["units"], exposure=int(n), stock_count=float(ns), fast_count=float(nf),
                 stock_yield=float(ns / n), fast_yield=float(nf / n),
-                ratio=float(ratio) if ratio is not None else None,
-                ratio_error=err(fast - ratio * stock, ns) if ratio is not None else None,
-                difference=float(delta), difference_error=err(fast - stock - delta * exposure, n),
+                ratio=q["ratio"], ratio_error=q["ratio_se"],
+                difference=q["difference"], difference_error=q["difference_se"],
                 per_shard_stock=stock.tolist(), per_shard_fast=fast.tolist(),
                 per_shard_exposure=exposure.tolist())
 
