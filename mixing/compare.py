@@ -1,6 +1,7 @@
 """Paired per-event occupancy statistics for straw digis and CRV pulses."""
 import numpy as np
 import awkward as ak
+from hepsimbench.paired import paired_mean
 
 
 def occupancy(channel_ids, channel_to_bin, n_bins):
@@ -27,21 +28,16 @@ def occupancy(channel_ids, channel_to_bin, n_bins):
 
 
 def paired_counts(stock, fast):
-    """Difference, ratio and paired errors per bin; caller aligns the event IDs."""
+    """Difference, ratio and paired errors per bin; caller aligns the event IDs (hepsimbench.paired.paired_mean)."""
     stock, fast = np.asarray(stock, dtype=float), np.asarray(fast, dtype=float)
     if stock.ndim != 2 or stock.shape != fast.shape or stock.shape[0] < 2:
         raise ValueError("two or more paired events with equal event-by-bin shapes required")
     if np.any(~np.isfinite(stock)) or np.any(~np.isfinite(fast)) or np.any(stock < 0) or np.any(fast < 0):
         raise ValueError("counts must be finite and nonnegative")
     n = stock.shape[0]
-    reference, candidate = stock.mean(axis=0), fast.mean(axis=0)
-    diff = fast - stock
-    se = diff.std(axis=0, ddof=1) / np.sqrt(n)
-    ratio = np.divide(candidate, reference, out=np.full_like(reference, np.nan), where=reference > 0)
-    influence = fast - stock * ratio
-    ratio_se = np.divide(influence.std(axis=0, ddof=1) / np.sqrt(n), reference,
-                         out=np.full_like(reference, np.nan), where=reference > 0)
-    difference = diff.mean(axis=0)
+    q = paired_mean(stock, fast)
+    reference, candidate, ratio, ratio_se = q["ref"], q["cand"], q["ratio"], q["ratio_se"]
+    difference, se = q["difference"], q["difference_se"]
     pull = np.divide(difference, se, out=np.full_like(se, np.nan), where=se > 0)
     deterministic = (se == 0) & (difference != 0)
     pull[deterministic] = np.copysign(np.inf, difference[deterministic])

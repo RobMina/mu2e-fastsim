@@ -8,6 +8,7 @@ from pathlib import Path
 import time
 
 import numpy as np
+from hepsimbench.paired import batch_var, jackknife_ratio
 import uproot
 
 from .export import EVENT, join, keys, read
@@ -52,36 +53,20 @@ def apply_response(backend, steps, query, event_conditions, lru, *, start, end, 
 
 
 def paired_mean(fast, stock, group):
-    """Paired block-jackknife error; empty means and unavailable errors are None."""
+    """Paired block-jackknife error; empty means and unavailable errors are None (hepsimbench.paired.jackknife_ratio
+    of the differences over unit weights)."""
     fast, stock = np.asarray(fast, float), np.asarray(stock, float)
     if not len(fast):
         return dict(fast=None, stock=None, difference=None, error=None)
-    unique, inverse = np.unique(group, return_inverse=True)
-    total = np.bincount(inverse)
     delta = fast - stock
-    sums = np.bincount(inverse, weights=delta)
-    if len(unique) < 2 or np.any(len(delta) - total == 0):
-        error = None
-    else:
-        leave = (delta.sum() - sums) / (len(delta) - total)
-        error = float(np.sqrt((len(unique) - 1) / len(unique) * np.sum((leave - leave.mean()) ** 2)))
+    _, error = jackknife_ratio(delta, np.ones(len(delta)), group)
     return dict(fast=float(fast.mean()), stock=float(stock.mean()), difference=float(delta.mean()), error=error)
 
 
 def paired_ratio(fast, stock, group):
-    fast, stock = np.asarray(fast, float), np.asarray(stock, float)
-    unique, inverse = np.unique(group, return_inverse=True)
-    fs = np.bincount(inverse, weights=fast)
-    ss = np.bincount(inverse, weights=stock)
-    if stock.sum() == 0:
-        return dict(ratio=None, error=None)
-    denominator = stock.sum() - ss
-    if len(unique) < 2 or np.any(denominator == 0):
-        error = None
-    else:
-        leave = (fast.sum() - fs) / denominator
-        error = float(np.sqrt((len(unique) - 1) / len(unique) * np.sum((leave - leave.mean()) ** 2)))
-    return dict(ratio=float(fast.sum() / stock.sum()), error=error)
+    """sum(fast)/sum(stock) with the delete-one-block jackknife error (hepsimbench.paired.jackknife_ratio)."""
+    ratio, error = jackknife_ratio(fast, stock, group)
+    return dict(ratio=ratio, error=error)
 
 
 def paired_hist(fast, stock, group, edges):
@@ -90,7 +75,7 @@ def paired_hist(fast, stock, group, edges):
     f = np.histogram2d(inverse, fast, bins=(xedges, edges))[0]
     s = np.histogram2d(inverse, stock, bins=(xedges, edges))[0]
     delta = f - s
-    variance = len(unique) * np.var(delta, axis=0, ddof=1) if len(unique) > 1 else np.full(len(edges) - 1, np.nan)
+    variance = batch_var(delta) if len(unique) > 1 else np.full(len(edges) - 1, np.nan)
     difference = delta.sum(axis=0)
     usable = variance > 0
     pull = np.divide(difference, np.sqrt(variance), out=np.full(len(difference), np.nan), where=usable)
