@@ -9,7 +9,7 @@ description = "Geant4-free CRV simulation and fast CRV reconstruction for the Mu
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 dependencies = ["mu2efastsim", "numpy", "pandas", "uproot", "awkward", "matplotlib", "scipy", "pyyaml", "pyarrow",
-                "scint-fibre-fastsim @ git+https://github.com/RobMina/scint-fibre-fastsim.git@39af8f2f5e375ba9d52cc8599d725597deccc7bd"]
+                "scint-fibre-fastsim @ git+https://github.com/RobMina/scint-fibre-fastsim.git@ccdbc5126d46fc75527d6e67fb7e3e5153eb219f"]
 
 [project.optional-dependencies]
 jax = ["jax"]
