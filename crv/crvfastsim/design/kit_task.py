@@ -420,6 +420,17 @@ def slope_windows(text):
     return tuple(out)
 
 
+def checked_slope_windows(a, ctx):
+    """slope_windows of the job, checked against the stock sectors and the finder cuts."""
+    sw = slope_windows(a.slope_windows)
+    unknown = sorted(set(n for n, _, _ in sw) - set(ctx.cuts))
+    if unknown:
+        raise SystemExit(f"crv_design: slope_windows: no stock sector {unknown}")
+    if sw and a.no_finder_cuts:
+        raise SystemExit("crv_design: slope_windows need the finder cuts")
+    return sw
+
+
 def run(argv=None):
     """The job side: evaluate one design point, write eval.json and metrics.json into --out."""
     import argparse
@@ -477,12 +488,7 @@ def run(argv=None):
     design = M.Design(**design_dict(a.design))
     remedy_words(a.place_remedies)
     ctx = fom.Context(lookup_dir=a.lookup_dir, native_lookup_dir=a.native_lookup_dir or None)
-    sw = slope_windows(a.slope_windows)
-    unknown = sorted(set(n for n, _, _ in sw) - set(ctx.cuts))
-    if unknown:
-        raise SystemExit(f"crv_design: slope_windows: no stock sector {unknown}")
-    if sw and a.no_finder_cuts:
-        raise SystemExit("crv_design: slope_windows need the finder cuts")
+    sw = checked_slope_windows(a, ctx)
     native = {} if a.table_mode == "scaled" else dict(
         table_mode="native", **({} if a.native_model_scale is None else {"native_model_scale": a.native_model_scale}))
     cfg = fom.FomConfig(optics=O.OpticsConfig(pe_scale=a.pe_scale, **native),
@@ -546,6 +552,7 @@ def run_swap(a, sw):
                         coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters),
                         time_window=time_window(a.time_window, a.windows),
                         rect_finder=sw.get("swap_rect_finder") or "any",
+                        slope_windows=checked_slope_windows(a, ctx),
                         below=below_config(a.below_gdml, a.below_replicas))
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
@@ -588,7 +595,10 @@ def mounted_resources(params, resources_cls):
     if params.get("below"):
         raise ValueError("crv_design: below (the material below the MSC plane) runs on the UVA route only; its GDML "
                          "is endpoint-resident there")
-    if params.get("table_mode") == "native" or (params.get("swap_modules") and params.get("rep_table_set")):
+    if params.get("swap_modules") and params.get("rep_table_set"):
+        raise ValueError("crv_design: rep_table_set (native counter tables) runs on the UVA route only; "
+                         "its counter tables are not on FNAL storage")
+    if params.get("table_mode") == "native":
         raise ValueError("crv_design: table_mode native (and with it profile triangle) runs on the UVA route only; "
                          "its counter tables are not on FNAL storage")
     return resources_cls(**RESOURCES)

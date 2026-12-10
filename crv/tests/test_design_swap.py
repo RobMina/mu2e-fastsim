@@ -324,6 +324,47 @@ def test_scaled_prisms_at_the_reference_section_equal_native(counters):
     assert c["ly_ratio"] / b["ly_ratio"] == pytest.approx(expect, rel=1e-4)
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_identity_swap_ungrouped_is_exact(counters, dtype):
+    """With no coincidence groups (the kit default) the swapped module is searched with its own parent sector."""
+    mu = _muons(3000)
+    r = S.evaluate({("A", 1): S.Replacement(), ("B", 0): S.Replacement()}, mu, _ctx(counters), F.FomConfig(), dtype)
+    assert r["grouped_with_parent"] == ["A.m1", "B.m0"]
+    assert r["inefficiency"] == pytest.approx(r["inefficiency_stock"], rel=1e-9, abs=1e-15)
+    assert abs(r["delta_inefficiency"]) < 1e-12
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_swap_takes_the_parent_slope_window(counters, dtype):
+    """slope_windows reach the swap path: a pseudo-sector takes its parent's window, so the identity swap stays exact
+    under a narrow window, and the window does change the score."""
+    mu = _muons(3000)
+    ctx = _ctx(counters)
+    reps = {("A", 1): S.Replacement(), ("B", 0): S.Replacement()}
+    base = S.evaluate(reps, mu, ctx, F.FomConfig(), dtype)
+    cfg = dataclasses.replace(F.FomConfig(), slope_windows=(("A", -0.05, 0.05),))
+    r = S.evaluate(reps, mu, ctx, cfg, dtype)
+    assert r["inefficiency_stock"] > base["inefficiency_stock"]
+    assert r["inefficiency"] == pytest.approx(r["inefficiency_stock"], rel=1e-9, abs=1e-15)
+
+
+def test_emptied_sector_keeps_each_sector_k(counters, monkeypatch):
+    """A sector emptied by the swap has no deadtime term; the remaining terms keep their own k (by name)."""
+    seen = {}
+
+    def capture(terms, terms0, *a, **kw):
+        seen["terms"], seen["terms0"] = terms, terms0
+        return real(terms, terms0, *a, **kw)
+
+    real = S.DT.evaluate
+    monkeypatch.setattr(S.DT, "evaluate", capture)
+    rep = S.Replacement(n_layers=8, stack="split", coincidence_layers=6)
+    S.evaluate({("B", 0): rep, ("B", 1): rep}, _muons(2000), _ctx(counters), F.FomConfig())
+    k = {t["name"]: t["k"] for t in seen["terms"]}
+    assert "B" not in k and k["B.m0"] == k["B.m1"] == 6
+    assert k["A"] == {t["name"]: t["k"] for t in seen["terms0"]}["A"]
+
+
 def test_emptied_sector(counters):
     mu = _muons(3000)
     ctx = _ctx(counters)

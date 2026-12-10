@@ -394,12 +394,11 @@ def context(ctx, sw):
 
 def groups(sw, base):
     """Coincidence groups of a swapped design: the base pairs (e.g. fom.sector_type_groups), plus each rectangular
-    pseudo-sector with its parent's layer count in its parent's group; others alone."""
-    if not base:
-        return ()
+    pseudo-sector with its parent's layer count in its parent's group (the parent alone when base does not list it,
+    as veto.group_index labels an unlisted sector by its name); others alone."""
     g = dict(base)
-    extra = tuple((n, g[p["parent"]]) for n, p in sw.pseudo.items()
-                  if p["parent"] in g and p["rep"].profile == "rect" and p["rep"].n_layers == p["envelope"].n_layers)
+    extra = tuple((n, g.get(p["parent"], p["parent"])) for n, p in sw.pseudo.items()
+                  if p["rep"].profile == "rect" and p["rep"].n_layers == p["envelope"].n_layers)
     return tuple(base) + extra
 
 
@@ -532,12 +531,9 @@ def slot_view(sw, base):
     """The "slots" search of the pseudo-sectors not grouped with their parent (module docstring): (geometry with
     their layers mapped onto the parent's layer slots and the parent's layer count, groups with them in the
     parent's group, {pseudo index: parent index}); None when there are none."""
-    if not base:
-        return None
     g, joined = dict(base), {n_ for n_, _ in groups(sw, base)}
     names = list(sw.dg.sector_names)
-    todo = {p["index"]: names.index(p["parent"]) for n_, p in sw.pseudo.items()
-            if n_ not in joined and p["parent"] in g}
+    todo = {p["index"]: names.index(p["parent"]) for n_, p in sw.pseudo.items() if n_ not in joined}
     if not todo:
         return None
     layer, nl = sw.dg.layer.copy(), sw.dg.n_layers.copy()
@@ -545,7 +541,7 @@ def slot_view(sw, base):
         b = sw.dg.sector == si
         layer[b] = (layer[b] * int(nl[pi])) // int(nl[si])
         nl[si] = nl[pi]
-    extra = tuple((names[si], g[names[pi]]) for si, pi in todo.items())
+    extra = tuple((names[si], g.get(names[pi], names[pi])) for si, pi in todo.items())
     return dataclasses.replace(sw.dg, layer=layer, n_layers=nl), tuple(groups(sw, base)) + extra, todo
 
 
@@ -557,6 +553,7 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
     dg = sw.dg
     ctx = context(ctx, sw)
     grp = groups(sw, cfg.coincidence_groups)
+    parent = {n_: p["parent"] for n_, p in sw.pseudo.items()}   # slope windows: a pseudo-sector takes its parent's
     o1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_o1)
     tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
     idx, pos = BL.crossings(dg, tv, dtype)
@@ -575,7 +572,8 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
     names = dg.sector_names
     _, thr, k = rules(sw, ctx)
     pm, _ = V.p_miss(n, trow, dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
-                     F.finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, rect_finder=cfg.rect_finder)
+                     F.finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows, parent,
+                                     cfg.rect_finder)
                      if cfg.finder_cuts else None,
                      V.group_index(names, grp),
                      None if tw is None else F.timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, grp, tw,
@@ -587,7 +585,8 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
         for si, pi in todo.items():          # the sector finder's rule: the parent's k of its layer slots
             k2[si] = k[pi]
         pm2, _ = V.p_miss(n, trow, dg2.sector[idx[:, 1]], dg2.layer[idx[:, 1]], pe, dg2.n_layers, thr, k2,
-                          F.finder_config(dg2, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, rect_finder=cfg.rect_finder)
+                          F.finder_config(dg2, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows, parent,
+                                     cfg.rect_finder)
                           if cfg.finder_cuts else None,
                           V.group_index(names, grp2),
                           None if tw is None else F.timing_config(dg2, ctx.cuts, idx, pos, lines, tm, tvar, grp2, tw,
@@ -811,10 +810,11 @@ def evaluate(swaps, muons, ctx=None, cfg=F.FomConfig(), dtype=np.float64, nom=No
     thr0 = np.array([ctx2.cuts[nm].pe_threshold for nm in names])
     terms = DT.sector_terms(sw.dg, ctx2.cuts, ly_mev, req, thr / thr0)
     terms0 = DT.sector_terms(sw_id.dg, ctx2.cuts, ly0_mev, req)
-    for t_, kk in zip(terms, k):
-        t_["k"] = int(kk)
-    for t_, kk in zip(terms0, k_id):
-        t_["k"] = int(kk)
+    k_of, k_id_of = dict(zip(names, k)), dict(zip(names, k_id))   # by name: sector_terms skips emptied sectors
+    for t_ in terms:
+        t_["k"] = int(k_of[t_["name"]])
+    for t_ in terms0:
+        t_["k"] = int(k_id_of[t_["name"]])
     dt = DT.evaluate(terms, terms0, cfg.deadtime, None)
     refl = {nm: ctx2.sectors[nm].reflector for nm in names}
     dens = materials.get(dg0.absorber_material).rho
