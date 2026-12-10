@@ -312,6 +312,33 @@ def test_jax_inversions_and_prob(x64):
         assert float(pr(jnp.asarray(chi), jnp.asarray(nd))) == K.tmath_prob(chi, nd)
 
 
+def test_jax_materials_vs_reference(x64):
+    """The straw materials of the fit (hepsimkernels.fitmaterial, the kinkal ops hook) against the transcription's
+    MatEnv / DetMaterial on the shipped lists: every DetMaterial constant equal, and the device energy loss, its
+    variance, the scattering-angle variance and the radiation fraction bit for bit."""
+    import jax.numpy as jnp
+    from mu2efastsim import fitmaterial as FM
+    from trigger.device import kinkal as KJ
+    data = str(ROOT / "trigger" / "device" / "data")
+    db = K.MaterialDB(data)
+    env = FM.MatEnv.from_dir(data)
+    cfg = dict(elossmode=1, solid=9.99999e-1, gas=9.999999e-1, ebrehms=3e-2)
+    for name in ("straw-gas", "straw-wall", "straw-wire", "Kapton"):
+        ref = db.det(name)
+        M = KJ.det_material(env.material(name), cfg)
+        for k, v in M.items():
+            assert v == getattr(ref, k), (name, k)
+        f = _jit_strict(lambda p, l, mass, M=M: (KJ.energy_loss(M, p, l, mass), KJ.energy_loss_var(M, p, l, mass),
+                                                 KJ.scatter_angle_var(M, p, l, mass), KJ.radiation_fraction(M, l)))
+        for mass in (KJ.ELECTRON_MASS, 105.6583755, 139.57039):
+            for p in (0.0, 1.7, 40.0, 104.97, 250.0, 3000.0):
+                for l in (0.0153, 0.4, 2.5, 31.0):                 # the fit calls them for l > 0 only
+                    got = [float(x) for x in f(jnp.asarray(p), jnp.asarray(l), jnp.asarray(mass))]
+                    exp = [ref.energyLoss(p, l, mass), ref.energyLossVar(p, l, mass),
+                           ref.scatterAngleVar(p, l, mass), ref.radiationFraction(l)]
+                    assert got == exp, (name, mass, p, l, got, exp)
+
+
 def test_jax_loophelix_vs_reference(x64):
     import jax.numpy as jnp
     from trigger.device import kinkal as KJ

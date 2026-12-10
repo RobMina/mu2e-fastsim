@@ -13,7 +13,8 @@ from mu2efastsim import bfield_scale, materials
 
 ROOT = Path(__file__).resolve().parents[1]
 MOVED = ("eloss", "eloss_jax", "eioni", "emsc", "ebrem", "eannihil", "muradiative", "muradiative_jax", "eslab",
-         "eslab_jax", "slab_jax", "transport", "world", "ehelix", "crossings", "precision", "determinism")
+         "eslab_jax", "slab_jax", "transport", "world", "ehelix", "crossings", "precision", "determinism", "fitmaterial",
+         "fitmaterial_jax")
 FORMER_ORDER = ("G4_POLYSTYRENE", "G4_Al", "G4_AIR", "CONCRETE_MARS", "MBOverburden", "MildSteel", "ShieldingConcrete",
                 "G4_Cu", "G4_Si", "Electronics2", "CuW1090", "Al6061", "Al7075", "BronzeC938", "TrackerManifold", "G10",
                 "Electronics", "G4_POLYETHYLENE", "G4_SILICON_DIOXIDE", "G4_MYLAR", "G4_W", "G4_Au", "G4_Pb",
