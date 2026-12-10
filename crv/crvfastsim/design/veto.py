@@ -367,8 +367,10 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     numbers). A side whose candidate times fit in the window by cfg.screen_sigma sigma always passes, and a group
     whose sides all pass gets exactly 1. The ratio keeps the k-of-N model's own layer rule (either end) in P_coinc.
     key_g [ng] uint64 (track_keys of each group's track): each group's time samples come from its key and cfg.seed
-    alone, so a group gets the same samples in any batch (a subset rescore reproduces the full one) and every group
-    of one track the same (common random numbers); None: one cfg.seed stream over the groups in batch order.
+    alone, so a group gets the same samples in any batch and in every design (a subset rescore reproduces the full
+    one: common random numbers). p_miss salts key_g per group (name_salts of the group's first sector), so the groups
+    of one track draw independent samples; sub-tracks of one line share them. None: one cfg.seed stream over the
+    groups in batch order.
     backend "jax": the samples (with keys), the window search and the pattern sum on the device (timewindow_jax; the
     factor equal up to float rounding, and batch-independent with keys); "auto": jax when JAX is installed, else numpy.
     """
