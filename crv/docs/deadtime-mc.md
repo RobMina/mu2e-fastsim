@@ -40,6 +40,87 @@ without a muon sample: `deadtime`, `deadtime_sector`, `deadtime_group` (by `crs.
 `python -m crvfastsim.deadtime.scan OUT.json SKIMS... --counters FILE`, which holds one block per rung. Placed
 layouts go through `design.fom.evaluate(..., calibration=...)`, which gives the same deadtime keys.
 
+## Fast chain (`fastmc`)
+
+`python -m crvfastsim.deadtime.fastmc --pools MANIFEST.json --tracks TTRK.npz --bunches N --out OUT.json` produces
+the ladder from pool CRV steps instead of a stock ntuple:
+
+1. `load_pool`: one `CrvStepTableDumper` file of a pool (`crv/steps`, `crv/particles`) and the `EventLister` census of
+   the same job (empty events included), giving steps per pool event and each step's particle pdg.
+2. `draw`: per microbunch, the proton intensity (truncated lognormal, beam-primary weighted), a Poisson number of
+   donor events per stream (mean = intensity x the stream's SimEfficiencies2 chain, x 1000 for MuStopPileup), and
+   the donors' steps. Pool step times already carry the proton-pulse offsets.
+3. `event_timing`: the event-window bunch times of `EventWindowMarkerProducer` (MC: -200 ns plus a clock phase that
+   steps by -5 ns per bunch; reconstructed: MC + N(0, 0.5 ns); 68 or 67 ticks).
+4. `respond`: `onspill.run` (photons, SiPM, waveforms, digis, pulses, coincidence finder) with run configuration
+   `run2_v09`, then a cluster table with the EventNtuple quantities the ladder uses (time, start, end, PE, hits,
+   PE per layer and per layer and side).
+5. `deadtime_ladder`: each microbunch is paired with `tracks_per_bunch` track times drawn from the stock selected
+   tracks (`TTRK.npz`, from the stock skims); `err_bunch` is the error with the bunch as the independent unit.
+
+Stock configuration reproduced (the reference sample's lineage):
+
+| Piece | Stock | Fast |
+|---|---|---|
+| Geometry of the steps and the response | crv_counters_v09 (Offline v10_41_00) | `run2_v09` |
+| Photon yields, scale | CRVResponse prolog_v11: 28573 / 30442 / 39794 / 23811, x 0.91 | same |
+| SiPM, waveform, digitiser, pulse reco | prolog_v11 / CRVReco prolog_v12 (v13_00_04) | same values (fastsim defaults) |
+| Coincidence cuts | CRVReco prolog_v12 sectorConfig, usePulseOverlaps false | `RUN2_CUTS` (identical) |
+| Thermal noise | 0.1 MHz per SiPM | same (`--no-thermal` turns it off) |
+| Intensity | ProtonBunchIntensityLogNormal: mean 3.93e7, SDF 0.6, cut 2.36e8 | same |
+| Donor rates | SimEfficiencies2 of MDC2020_best v1_3, MuStopPileup prescale 1000 | same values |
+| Donor order | sequential from a random skip over ~50 files per stream | `randomReplace` over the loaded pool (`--pool-mode sequential` available) |
+| Conditions | MDC2020_best CRV calibration, status, photon-yield deviations, time offsets | nominal (all channels live, no deviations, no offsets) |
+
+Approximations (`fastmc.Approximations`): donor reuse mode, nominal conditions, thermal noise, and the independent
+pairing of a microbunch with stock track times (exact when the coincidences of a microbunch do not depend on its
+conversion electron, which holds: the electron does not reach the CRV). The pool statistics, not the response,
+limit the precision: see the pool note in the status below.
+
+Precision: `MU2EFS_DEVICE_FLOAT=float32|float64` sets the device float of the response; the report's `precision`
+records it. Coincidence finder: groups that overflow the largest JAX tier are redone by the NumPy finder for that
+microbunch and sector type only (`fallback_pairs`; the finder is independent per sector type), with the vectorised
+PE filter and combination check (same result as the loop reference).
+
+## Per-design MC (`designmc`, `fastmc --designs`)
+
+A design that keeps the stock envelope (the steps were simulated in the stock counters) gets its deadtime from the
+same pool steps: `--design FIELDS` (one design, next to the full chain or alone with `--design-only`) or
+`--designs FILE.json` (`{name: module.Design fields or "nominal"}`: every design on the same bunches and the same
+response draws, so ratios between designs carry little statistical noise). Per batch, `designmc.respond`:
+
+1. `rebin`: the steps re-assigned to the design's counters. A step longer than `split_mm` (default 5 mm) is cut into
+   `m = 4` pieces; shorter ones (99 % of pool steps) keep one piece at their midpoint. A step without a post-step
+   time takes its pre-step time. Coverage (energy kept / energy deposited) goes in the report.
+2. `deposit_pe`: expected PE and mean photon arrival delay at each read-out end from the design optics
+   (`fom.sector_pe` at one point per deposit, normalised by the reference chord's dE/dx).
+3. `make_pulses`: arrivals at one end closer than `merge_ns` join one pulse; the end's PE is shared binomially by its
+   two SiPMs (`sipm = side + 2 x fiber`); each SiPM's count is Poisson; SiPM pulses below `zs_pe` (5.5 PE: the
+   27.5 mV zero-suppression threshold over the 4.99 mV single-PE peak) are dropped; times fold into the bunch,
+   gate to the digitisation window and shift by `t_offset`.
+4. `find`: the stock coincidence finder (JAX tiers with the NumPy fallback) with the design's k and PE threshold.
+
+`DesignResponse` holds the switches: `split_mm` (0: every step in `m` pieces), `cluster_mm` / `cluster_xy_mm` /
+`cluster_ns` (deposit clustering before the optics, off by default), `zs_pe`, `sipms_per_end`, `pe_scale`,
+`t_offset`. Measured on three mixed microbunches (nominal design, exact = every step in four pieces):
+
+| Setting | Deposits | Expected PE (total) | PE per channel above 5.5 PE, 1-99 % | Host time |
+|---|---|---|---|---|
+| exact | 2.55 M | 1 | 1 | 1 |
+| `split_mm = 5` | 0.65 M | +0.7 % | 0.93-1.27 (median 1.000) | 1/14 |
+| `split_mm = 5`, clusters 10 x 2 mm, 2 ns | 0.53 M | +0.9 % | 0.90-1.32 | 1/14 |
+
+Clustering is off by default: it saves little once short steps keep one piece, and averaging positions across a
+counter moves light where the response has mm-scale structure near the fibres.
+
+## Analytic models (`models`)
+
+`python -m crvfastsim.deadtime.models --runs RUNS.json --out SCORES.json` scores cheap deadtime models against the
+per-design MC. Each model is calibrated per sector on the nominal design's MC (schema 1, so a change of k is carried
+by the model, never read from a measurement): method F with `f_acc = 0.5`, pure k-of-N accidentals (`f_acc = 1`),
+penetrating showers only (`f_acc = 0`), rate scaling by scintillator volume, and method F with `f_acc` fitted to the
+other designs (leave-one-out). Scores on ratios to nominal: bias, spread, Spearman rank correlation and mean pull.
+
 ## Status
 
 The ladder reproduction on the full stock sample, the per-sector and per-k calibration it produces for

@@ -112,6 +112,12 @@ def _calibrated_rates(calibration, names, k0, k, n0, n, dt_veto):
     return R, Rn, base, src
 
 
+def _ratio(a, b):
+    """a / b, or 1 where the stock design has none of it (e.g. a sector without light yield): such a sector's
+    calibrated rate is zero, so the ratio never changes the result."""
+    return a / b if b > 0 else 1.0
+
+
 def evaluate(terms, terms0, cfg=DeadtimeConfig(), calibration=None, groups=None):
     """dict: rate_ratio (always), and with a calibration deadtime, its per-sector rates and calibration source.
     terms / terms0: sector_terms of the design and of the nominal design. calibration: {"source": str,
@@ -145,9 +151,9 @@ def evaluate(terms, terms0, cfg=DeadtimeConfig(), calibration=None, groups=None)
         f_acc = fac[t0["name"]]
         acc0, cor0 = f_acc * R0, (1 - f_acc) * R0
         lam0 = (acc0 / max(_acc(tb, 1.0, cfg.roads), 1e-300)) ** (1.0 / tb["k"]) if acc0 > 0 else 0.0
-        lam = lam0 * cfg.kappa * (t["vol"] / t0["vol"]) * (t["ly"] / t0["ly"]) ** cfg.beta
+        lam = lam0 * cfg.kappa * _ratio(t["vol"], t0["vol"]) * _ratio(t["ly"], t0["ly"]) ** cfg.beta if lam0 > 0 else 0.0
         acc = _acc(t, lam, cfg.roads)
-        cor = cor0 * cfg.kappa * (t["area"] / t0["area"]) * (t["trans"] / t0["trans"] if t0["trans"] > 0 else 1.0)
+        cor = cor0 * cfg.kappa * _ratio(t["area"], t0["area"]) * _ratio(t["trans"], t0["trans"]) if cor0 > 0 else 0.0
         per[t["name"]] = acc + cor
         r_nom += Rn[t0["name"]]                        # the stock design at its own k
         r_new += acc + cor
