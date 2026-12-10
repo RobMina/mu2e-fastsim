@@ -455,8 +455,9 @@ def world_key(muons, cfg, dg):
         for c in iter(lambda: f.read(1 << 22), b""):
             h.update(c)
     h.update(np.ascontiguousarray(bars_box(dg)).tobytes())
-    with open(os.path.abspath(__file__), "rb") as f:
-        h.update(f.read())
+    for src in (os.path.abspath(__file__), materials.__file__):     # the Mu2e material definitions shape the world too
+        with open(src, "rb") as f:
+            h.update(f.read())
     return h.hexdigest()[:32]
 
 
@@ -542,12 +543,12 @@ def replicas_key(muons, cfg, dg):
         for c in iter(lambda: f.read(1 << 22), b""):
             h.update(c)
     h.update(np.ascontiguousarray(bars_box(dg)).tobytes())
-    # every kernel source the replicas depend on: this module, the crv transport shims and all of hep-simkernels (the
+    # every source the replicas depend on: this module, the crv transport shim, the Mu2e materials and all of hep-simkernels (the
     # transport, world column, energy loss, radiative loss and materials live there; a pin bump changes the key)
     import hepsimkernels
     from .. import transport as crv_tr
     hsk = os.path.dirname(os.path.abspath(hepsimkernels.__file__))
-    srcs = [os.path.abspath(__file__), crv_tr.__file__]
+    srcs = [os.path.abspath(__file__), crv_tr.__file__, materials.__file__]   # + the Mu2e material definitions
     srcs += sorted(os.path.join(r, f) for r, _, fs in os.walk(hsk) for f in fs if f.endswith(".py"))
     if backend == "jax":
         import jax

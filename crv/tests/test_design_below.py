@@ -669,3 +669,28 @@ def test_replica_backend_choice_and_cache_key(counters, tmp_path, monkeypatch):
     assert BL.replicas_key(mu, a, dg) != kj
     monkeypatch.setattr(dprec, "NAME", "float64" if dprec.NAME == "float32" else "float32")
     assert BL.replicas_key(mu, j, dg) != kj
+
+
+def test_device_build_replicas_in_blocks(counters, tmp_path, monkeypatch):
+    """build_replicas on the device backend: blocks continue the device batches (first_batch), the replica index offset
+    of each block is applied to the device output, segments stay in replica order, and a rebuild is identical."""
+    pytest.importorskip("jax")
+    g = tmp_path / "w.gdml"
+    g.write_text("<gdml/>")
+    bw = BoxWorld((materials.CONCRETE_MARS, 4000.0, 5000.0), (materials.BY_NAME["MildSteel"], 3000.0, 3200.0))
+    monkeypatch.setattr(BL, "BelowWorld", lambda *a, **k: bw)
+    mu = _muons(120, seed=3)
+    dg = M.build(M.Design(), counters)
+    cfg = BL.BelowConfig(gdml=str(g), mode="replicas", replicas=3, affect="all", backend="jax")
+    one = BL.build_replicas(mu, cfg, dg)
+    assert (np.diff(one.seg_rep) >= 0).all() and set(one.seg_rep.tolist()) == set(range(120 * 3))
+    monkeypatch.setattr(BL, "BUILD_BLOCK", 50)
+    blk, again = BL.build_replicas(mu, cfg, dg), BL.build_replicas(mu, cfg, dg)
+    assert (np.diff(blk.seg_rep) >= 0).all() and set(blk.seg_rep.tolist()) == set(range(120 * 3))
+    for f in ("seg_rep", "start", "direction", "length", "p", "offset"):
+        np.testing.assert_array_equal(getattr(blk, f), getattr(again, f), err_msg=f)
+    # every replica's segments are contiguous along its path, in each block
+    for k in (0, 149, 150, 299, 300, 359):
+        s = np.flatnonzero(blk.seg_rep == k)
+        np.testing.assert_allclose(blk.offset[s][1:], (blk.offset + blk.length)[s][:-1], rtol=1e-5, atol=1e-3)
+
