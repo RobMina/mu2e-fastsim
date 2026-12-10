@@ -9,6 +9,8 @@ import numpy as np
 import pandas as pd
 
 from . import tier1b as T
+from hepsimkernels.device.rng import DeviceRandom, ReplayRandom  # noqa: F401  (this module's streams)
+from hepsimkernels.device.shapes import bucket, pad_rows
 from mu2efastsim import precision as dprec
 
 dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLOAT
@@ -19,15 +21,6 @@ def _jax():
     jax.config.update("jax_enable_x64", True)
     import jax.numpy as jnp
     return jax, jnp
-
-
-def _bucket(n):
-    return max(1, 1 << (max(int(n), 1) - 1).bit_length())
-
-
-def _pad(a, size, value=0):
-    a = np.asarray(a)
-    return np.pad(a, [(0, size - len(a))] + [(0, 0)] * (a.ndim - 1), constant_values=value)
 
 
 def _array_frame(frame):
@@ -274,37 +267,6 @@ def _closest(pos, u, lo, hi):
     dist, tb = dist.T, tb.T
     g = j.where(j.any(dist == 0, axis=1), j.argmin(j.where(dist == 0, tb, j.inf), axis=1), j.argmin(dist, axis=1))
     return g, dist[j.arange(len(pos)), g], tb[j.arange(len(pos)), g]
-
-
-class DeviceRandom:
-    """Independent JAX uniform stream with optional recording for reference replay."""
-    def __init__(self, seed, record=False):
-        jax, _ = _jax()
-        self.key = jax.random.key(int(seed))
-        self.draws = [] if record else None
-
-    def random(self, n):
-        jax, j = _jax()
-        self.key, key = jax.random.split(self.key)
-        out = jax.random.uniform(key, (int(n),), dtype=dprec.FLOAT)
-        if self.draws is not None:
-            self.draws.append(np.asarray(out))
-        return out
-
-
-class ReplayRandom:
-    """Shape-checked fixed uniforms, usable by both the reference and device sampler."""
-    def __init__(self, draws):
-        self.draws, self.index = draws, 0
-
-    def random(self, n):
-        if self.index >= len(self.draws):
-            raise ValueError("replay exhausted")
-        out = self.draws[self.index]
-        self.index += 1
-        if np.shape(out) != (n,):
-            raise ValueError(f"replay draw shape {np.shape(out)} != {(n,)}")
-        return out
 
 
 def _expand(frame, key, picks):
@@ -620,7 +582,7 @@ class DeviceTier1b:
         from .tier1b_metadata_jax import crossing_arrays
         arrays = crossing_arrays(fx)
         n = len(fx)
-        uniforms = j.pad(j.asarray(rng.random(n)), (0, _bucket(n) - n))
+        uniforms = j.pad(j.asarray(rng.random(n)), (0, bucket(n) - n))
         selection = self.plan_descendants(arrays, uniforms)
         val = self._collect_blocks(selection, "main")
         ix, rows = val["ix"], val["rows"]
@@ -664,7 +626,7 @@ class DeviceTier1b:
         from .tier1b_metadata_jax import crossing_arrays
         arrays = crossing_arrays(fx)
         n = len(fx)
-        uniforms = j.pad(j.asarray(rng.random(n)), (0, _bucket(n) - n))
+        uniforms = j.pad(j.asarray(rng.random(n)), (0, bucket(n) - n))
         selection = self.plan_anchored(arrays, uniforms)
         parts = []
         for component, plan in (("main", selection["plan"]), ("entered", selection["entered"])):
@@ -701,7 +663,7 @@ class DeviceTier1b:
     def unvisited(self, fx, rng, metadata):
         _, j = _jax()
         n = len(fx)
-        uniforms = j.pad(j.asarray(rng.random(n)), (0, _bucket(n) - n))
+        uniforms = j.pad(j.asarray(rng.random(n)), (0, bucket(n) - n))
         selection = self.plan_unvisited(metadata, uniforms)
         val = self._collect_blocks(selection, "unvisited")
         lev = np.asarray(selection["level"])[:n]
@@ -738,9 +700,9 @@ class DeviceTier1b:
         mu = T.muon_rays(gen)
         crossed = pd.MultiIndex.from_frame(fast_steps[T.KEY].drop_duplicates().astype(np.int64))
         cand = mu[~pd.MultiIndex.from_frame(mu[T.KEY].astype(np.int64)).isin(crossed)].reset_index(drop=True)
-        size = _bucket(len(cand))
-        group, dist, _ = self.closest(j.asarray(_pad(cand[["x", "y", "z"]].to_numpy(), size)),
-                                       j.asarray(_pad(cand[["px", "py", "pz"]].to_numpy(), size)), *self.boxes)
+        size = bucket(len(cand))
+        group, dist, _ = self.closest(j.asarray(pad_rows(cand[["x", "y", "z"]].to_numpy(), size)),
+                                       j.asarray(pad_rows(cand[["px", "py", "pz"]].to_numpy(), size)), *self.boxes)
         group, dist = group[:len(cand)], dist[:len(cand)]
         db = j.where(dist <= 0, 0, 1 + j.searchsorted(j.asarray(T.NM_D_EDGES), dist, side="right"))
         kb = j.where(group == 0, j.searchsorted(j.asarray(T.NM_KE_EDGES), j.asarray(cand.ke.to_numpy()), side="right"), 0)

@@ -16,6 +16,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
+from hepsimkernels.device.shapes import bucket
 from mu2efastsim import precision as dprec
 
 from . import photons, photons_jax, sipm_jax
@@ -24,9 +25,7 @@ dprec.register(__name__)
 
 I64_MAX = np.iinfo(np.int64).max
 
-
-def _bucket(n, lo=1 << 12):
-    return max(lo, 1 << int(np.ceil(np.log2(max(n, 1)))))
+MIN_BUCKET = 1 << 12
 
 
 @jax.jit
@@ -54,20 +53,20 @@ def _photon_pieces(steps, pdg, geom, cfg, device_tables, deviation, rng, key, ca
         k = sub
         for a, b in zip(cuts[:-1], cuts[1:]):
             R = b - a
-            RB = photons_jax._bucket(R) if caps is None else caps.size("photon_rows", R, photons_jax._bucket(R))
+            RB = bucket(R, photons_jax.MIN_BUCKET) if caps is None else caps.size("photon_rows", R, bucket(R, photons_jax.MIN_BUCKET))
             pad = RB - R
             chunk = {n: jnp.asarray(np.pad(rows[n][a:b], ((0, pad), (0, 0)))) for n in ("s", "d")}
             for n in photons_jax.ROW_KEYS:
                 chunk[n] = jnp.asarray(np.pad(photons_jax._row(rows, n)[a:b], (0, pad)))
             chunk["nsub"] = jnp.asarray(np.pad(nsub[a:b], (0, pad)))
             ns = int(nsub[a:b].sum())
-            SB = photons_jax._bucket(ns) if caps is None else caps.size("photon_substeps", ns, photons_jax._bucket(ns))
+            SB = bucket(ns, photons_jax.MIN_BUCKET) if caps is None else caps.size("photon_substeps", ns, bucket(ns, photons_jax.MIN_BUCKET))
             k, ka, kb = jax.random.split(k, 3)
             narr, gbin, t, ri = photons_jax._kernel_a(chunk, ka, dt.edges, dt.prob, SB, dt.nb, dt.const, dt.offsets)
             total = int(narr.sum())
             if total == 0:
                 continue
-            AB = photons_jax._bucket(total)
+            AB = bucket(total, photons_jax.MIN_BUCKET)
             if caps is not None:
                 AB = caps.size("photon_arrivals", total, AB)
             tt, rr, _ = photons_jax._kernel_b(narr, gbin, t, ri, kb, dt.cum, dt.dsum, AB)
@@ -146,7 +145,7 @@ def _sorted_charges(pieces, caps):
     host path makes (per-chunk downloads, concatenation, np.lexsort), without them."""
     total = sum(n for _, n in pieces)
     width = max(p[0].shape[0] for p, _ in pieces)
-    size = caps.size("charges", total + width, _bucket(total) + _bucket(width))
+    size = caps.size("charges", total + width, bucket(total, MIN_BUCKET) + bucket(width, MIN_BUCKET))
     bufs, off = [], 0
     for i in range(5):
         bufs.append(jnp.zeros(size, pieces[0][0][i].dtype))
@@ -195,9 +194,9 @@ def charges(steps, pdg, geom, cond, cfg, rng, key, tabs, pmap, status, event_key
         timers["photons_s"] = timers.get("photons_s", 0.0) + _time.perf_counter() - t0
         return empty
     total = sum(p[3] for p in pieces)
-    size = _bucket(total) + _bucket(min(max(total, 1), max_photons))   # room for every chunk window [a, a + NB)
+    size = bucket(total, MIN_BUCKET) + bucket(min(max(total, 1), max_photons), MIN_BUCKET)   # room for every chunk window [a, a + NB)
     if caps is not None:
-        NBmax = caps.cap("sipm_photons") or _bucket(min(max(total, 1), max_photons))
+        NBmax = caps.cap("sipm_photons") or bucket(min(max(total, 1), max_photons), MIN_BUCKET)
         size = caps.size("photon_buffer", total + NBmax, size)
     (s, c, t), n = _concat(pieces, size)
     if int(jnp.max(jnp.where(jnp.arange(size) < n, c, 0))) >= chan_mult:
