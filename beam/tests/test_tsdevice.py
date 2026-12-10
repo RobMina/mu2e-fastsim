@@ -338,6 +338,57 @@ def test_float64_shortening_defaults(monkeypatch):
     assert dev.shrink_levels() == (0.3, 0.25, 0.00390625)
 
 
+def _host(state):
+    return state._replace(**{k: np.asarray(v) for k, v in state._asdict().items()})
+
+
+@pytest.mark.parametrize("p", [20.0, 100.0])
+def test_float32_scope_matches_the_former_process_switch(p):
+    """A float32 TS run in precision_scope gives exactly the arrays the former process-wide x64-off switch
+    (set_dtype("float32")) gave, in the same dtypes, and leaves the process flag on (the hepsimkernels precision
+    contract) for every other stage of the process. p = 20 MeV/c ranges out in the slab; 100 MeV/c crosses it
+    (loss sampling and scattering kicks)."""
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.1)
+    assert jax.config.jax_enable_x64
+    with dev.precision_scope("float32"):
+        assert not jax.config.jax_enable_x64
+        scoped = _host(_run(Tube(slab=20.0), 13, p, n=64, settings=settings))
+    assert jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", False)     # the former set_dtype("float32")
+    try:
+        former = _host(_run(Tube(slab=20.0), 13, p, n=64, settings=settings))
+    finally:
+        jax.config.update("jax_enable_x64", True)
+    assert scoped.x.dtype == np.float32 and scoped.pdg.dtype == np.int32
+    for name in dev.TSState._fields:
+        a, b = getattr(scoped, name), getattr(former, name)
+        assert a.dtype == b.dtype, name
+        np.testing.assert_array_equal(a, b, err_msg=name)
+
+
+def test_float64_scope_is_the_default_run():
+    """precision_scope("float64") changes nothing: x64 is already on for the process."""
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.1)
+    plain = _host(_run(Tube(slab=20.0), 13, 100.0, n=64, settings=settings))
+    with dev.precision_scope("float64"):
+        scoped = _host(_run(Tube(slab=20.0), 13, 100.0, n=64, settings=settings))
+    assert plain.x.dtype == np.float64
+    for name in dev.TSState._fields:
+        np.testing.assert_array_equal(getattr(scoped, name), getattr(plain, name), err_msg=name)
+
+
+def test_set_dtype_keeps_the_process_x64_flag(monkeypatch):
+    """set_dtype only sets the default dtype of later chains; the dtype rides on the chain."""
+    monkeypatch.setattr(dev, "_DTYPE", dev._DTYPE)
+    dev.set_dtype("float32")
+    assert jax.config.jax_enable_x64 and dev._DTYPE == "float32"
+    with pytest.raises(ValueError):
+        dev.set_dtype("float16")
+    with pytest.raises(ValueError):
+        dev.precision_scope("bfloat16")
+    assert dev.Chain(None, None, None, None).dtype == "float64"
+
+
 def test_load_references_and_stream_split(tmp_path, monkeypatch):
     paths = []
     for i, n in enumerate((3, 5)):
