@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from crvfastsim.design import fom as F                                   # noqa: E402
 from crvfastsim.design import module as M                                # noqa: E402
 from crvfastsim.design import swap as S                                  # noqa: E402
+from crvfastsim.design import veto as V                                  # noqa: E402
 from test_design import COUNTERS, _ctx, _muons                           # noqa: E402
 from test_design_triangle import _rect_table, _tri_table                 # noqa: E402
 
@@ -416,3 +417,25 @@ def test_finder_positions_of_mixed_geometries(counters):
     in_a = np.isin(np.arange(len(mu["p"])), stock.idx[dg0.sector[stock.idx[:, 1]] == 0, 0])
     assert (away & in_a).sum() > 100
     np.testing.assert_allclose(mixed.pm[away], stock.pm[away], rtol=1e-12)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_subset_rescore_equals_full_with_the_time_window(counters, dtype):
+    """The time window's sampled factor is keyed by each muon's own state, so the affected-subset rescore and an
+    identity-geometry rescore reproduce the nominal exactly (a batch-ordered stream did not)."""
+    mu = _muons(3000)
+    ctx = _ctx(counters)
+    tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 0.5), ("B", 0.5)))
+    cfg = F.FomConfig(finder_cuts=False, time_window=tw)
+    nom = S.nominal(mu, ctx, cfg, dtype)
+    assert nom.scored.pm.mean() > S.nominal(mu, ctx, dataclasses.replace(cfg, time_window=None), dtype).scored.pm.mean()
+    sw = {("A", 1): S.Replacement(n_layers=8, stack="split", coincidence_layers=6)}
+    a = S.evaluate(sw, mu, ctx, cfg, dtype, nom=nom)
+    b = S.evaluate(sw, mu, ctx, cfg, dtype, nom=nom, full=True)
+    assert 0 < a["n_affected"] < b["n_affected"]
+    for k in ("inefficiency", "delta_inefficiency"):
+        assert a[k] == pytest.approx(b[k], rel=1e-12, abs=1e-15), k
+    sw0 = S.Swapped(nom.dg0, {}, np.zeros(0, np.int64), np.zeros(0, np.int64))
+    sel = np.arange(0, len(mu["p"]), 3)
+    part = S.score(sw0, S._sub(mu, sel), ctx, cfg, dtype)
+    np.testing.assert_allclose(part.pm, nom.scored.pm[sel], rtol=1e-12, atol=1e-15)

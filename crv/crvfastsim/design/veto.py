@@ -26,6 +26,7 @@ time and distance cuts are not applied (one muon: hits in time, neighbouring cou
 """
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -278,8 +279,63 @@ def _candidates(gi, layer, pe, tt, vv, thr_x, chain, feb, cfg, ng, nmax):
     return rows
 
 
+_GOLD = np.uint64(0x9E3779B97F4A7C15)
+_MIX1, _MIX2 = np.uint64(0xBF58476D1CE4E5B9), np.uint64(0x94D049BB133111EB)
+
+
+def _mix(x):
+    """splitmix64 finaliser of uint64 values (wrapping arithmetic)."""
+    x = np.asarray(x, np.uint64)
+    with np.errstate(over="ignore"):
+        x = x + _GOLD
+        x = (x ^ (x >> np.uint64(30))) * _MIX1
+        x = (x ^ (x >> np.uint64(27))) * _MIX2
+    return x ^ (x >> np.uint64(31))
+
+
+def track_keys(origin, direction, p):
+    """uint64 key per track from its own state (origin, direction, p as float64 bits): the same track gets the same key
+    in any sample or subset of it (time_window_factor key_g). Exact duplicate rows share a key (and so their samples),
+    and a state rounded to float32 elsewhere is another key."""
+    cols = [np.asarray(origin, np.float64)[:, j] for j in range(3)] + \
+        [np.asarray(direction, np.float64)[:, j] for j in range(3)] + [np.asarray(p, np.float64)]
+    h = np.full(len(cols[-1]), np.uint64(0x243F6A8885A308D3))
+    for c in cols:
+        h = _mix(h ^ np.ascontiguousarray(c).view(np.uint64))
+    return h
+
+
+def name_salts(names):
+    """uint64 salt per sector name (p_miss timing "salt"): a coincidence group's samples are keyed by its track and
+    the name of its first sector, which does not move when a design adds or renumbers sectors."""
+    return np.array([int.from_bytes(hashlib.sha256(str(n).encode()).digest()[:8], "little") for n in names],
+                    np.uint64)
+
+
+def _keyed_uniform(key, stream, shape):
+    """Uniforms in (0, 1] [len(key), *shape] (1 only when rounding: about 2^-53): element (i, j0, j1, ..) from key i, the stream and the indices at fixed
+    bit strides (20 bits per trailing index, so a group's draws do not depend on how wide the array is)."""
+    ctr = np.zeros(shape, np.uint64)
+    for ax, n_ in enumerate(shape):
+        if n_ >= 1 << 20:
+            raise ValueError("keyed random numbers: at most 2^20 per index")
+        sh = [1] * len(shape)
+        sh[ax] = n_
+        ctr = ctr | (np.arange(n_, dtype=np.uint64).reshape(sh) << np.uint64(20 * (len(shape) - 1 - ax)))
+    base = _mix(np.asarray(key, np.uint64) ^ _mix(np.uint64(stream)))
+    h = _mix(base.reshape((-1,) + (1,) * len(shape)) ^ _mix(ctr))
+    return ((h >> np.uint64(11)).astype(np.float64) + 0.5) * 2.0 ** -53
+
+
+def _keyed_normal(key, stream, shape):
+    """Standard normals [len(key), *shape] (Box-Muller on two keyed uniform streams)."""
+    u1 = _keyed_uniform(key, 2 * stream, shape)
+    u2 = _keyed_uniform(key, 2 * stream + 1, shape)
+    return np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2)
+
+
 def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g, k_g, window_g, cfg, feb=None,
-                       chain=None):
+                       chain=None, key_g=None):
     """P(k-of-N coincidence with the time window) / P(the same without it), per group [ng] (float64).
 
     gi, layer [m]: group index and layer of every crossing; pe_sides, t_sides, var_sides [m, 2]: expected PE, arrival
@@ -294,7 +350,12 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     side given the track; the FEB phase is common to both ends (one FEB reads both sides), so the union over sides is
     taken per time sample. Hit patterns are summed exactly (2^N), the times sampled (cfg.n_samples, common random
     numbers). A side whose candidate times fit in the window by cfg.screen_sigma sigma always passes, and a group
-    whose sides all pass gets exactly 1. The ratio keeps the k-of-N model's own layer rule (either end) in P_coinc."""
+    whose sides all pass gets exactly 1. The ratio keeps the k-of-N model's own layer rule (either end) in P_coinc.
+    key_g [ng] uint64 (track_keys of each group's track): each group's time samples come from its key and cfg.seed
+    alone, so a group gets the same samples in any batch and in every design (a subset rescore reproduces the full
+    one: common random numbers). p_miss salts key_g per group (name_salts of the group's first sector), so the groups
+    of one track draw independent samples; sub-tracks of one line share them. None: one cfg.seed stream over the
+    groups in batch order."""
     f = np.ones(ng)
     if not len(gi) or ng == 0:
         return f
@@ -410,10 +471,15 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     for a in range(0, len(todo), chunk):
         g = todo[a:a + chunk]
         nc = len(g)
-        U = rng.random((nc, S_, KF)) * phase if phase > 0 else np.zeros((nc, S_, KF))
+        if key_g is None:
+            U = rng.random((nc, S_, KF)) * phase if phase > 0 else np.zeros((nc, S_, KF))
+            zall = rng.standard_normal((nc, S_, 2, Kmax))
+        else:
+            kk = _mix(np.asarray(key_g, np.uint64)[g] ^ _mix(np.uint64(cfg.seed)))
+            U = _keyed_uniform(kk, 0, (S_, KF)) * phase if phase > 0 else np.zeros((nc, S_, KF))
+            zall = _keyed_normal(kk, 1, (S_, 2, Kmax))
         q_win = np.zeros((nc, S_, 2))
         p_now = np.zeros((nc, 2))
-        zall = rng.standard_normal((nc, S_, 2, Kmax))
         for side in (0, 1):
             ps = p[g, :, side]                                                   # [c, N]
             pb = np.where(bits[None], ps[:, None, :], 1.0 - ps[:, None, :]).prod(2)   # [c, P]
@@ -651,7 +717,8 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
     (group_index); the members' cuts combine per hit as in the module docstring. With groups, P_coinc is per
     (track, group) and the returned rows are per (track, crossed member sector), each with its group's P_coinc.
     timing: None (no time window) or dict(t [m, 2], var [m, 2], window [nsec] ns, cfg TimeWindowConfig, optional
-    feb [m] FEB per crossing, optional chain [m] the crossing is a prism of a weightedLayerPositions chain): the
+    feb [m] FEB per crossing, optional chain [m] the crossing is a prism of a weightedLayerPositions chain, optional
+    key [m] uint64 the crossing's track key, track_keys: batch-independent time samples): the
     finder's coincidence time window as a factor on P_coinc (time_window_factor); a group's window is the widest of
     its crossed members' (checkCombination takes the largest maxTimeDifference of the combination's hits)."""
     nsec = len(n_layers_sec)
@@ -703,8 +770,17 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
         else:
             win_g = np.full(len(ug), -np.inf)
             np.maximum.at(win_g, gi, win[sector])
+        key_g = None
+        if timing.get("key") is not None:            # per crossing: its track's key (track_keys)
+            key_g = np.zeros(len(ug), np.uint64)
+            key_g[np.asarray(gi).ravel()] = np.asarray(timing["key"], np.uint64)
+            # salted by the group (its first sector's name, timing "salt"; else its index), so the groups of one
+            # track draw independent samples
+            salt = timing.get("salt")
+            salt = _mix(np.arange(nsec, dtype=np.uint64)) if salt is None else np.asarray(salt, np.uint64)
+            key_g = _mix(key_g ^ salt[ug % nsec])
         pc = pc * time_window_factor(gi, layer, pe_sides, timing["t"], timing["var"], len(ug), nmax, thr_g, k_g,
-                                     win_g, timing["cfg"], timing.get("feb"), timing.get("chain"))
+                                     win_g, timing["cfg"], timing.get("feb"), timing.get("chain"), key_g)
     gt = ug // nsec
     np.multiply.at(out, gt, 1.0 - pc)
     if group is None:

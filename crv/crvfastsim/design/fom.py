@@ -246,14 +246,15 @@ def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None):
 FIBER_SIGNAL_SPEED = 140.0   # mm/ns, CrvCoincidenceFinder fiberSignalSpeed (CRVReco prolog_v12)
 
 
-def timing_config(dg, cuts, idx, pos, muons, tm, tv, groups, tw, prism_positions="weighted"):
+def timing_config(dg, cuts, idx, pos, muons, tm, tv, groups, tw, prism_positions="weighted", key=None):
     """veto.p_miss `timing` argument. Per crossing end: the muon's time at the counter entry (path / c from the
     line's origin) + the arrival time from the entry (sector_pe times), shifted as CrvCoincidenceFinder shifts every
     pulse to the outermost end of its sector type (the members of one coincidence group; side 0: (own side-0 end -
     the group's lowest) / fiberSignalSpeed, side 1 mirrored). Windows: each sector's max_dt, or tw.windows /
     tw.type_windows. FEB per crossing: Offline bar index x 4 channels // channels_per_feb. chain: the crossing is a
     prism whose layer hit is the chain's PE-weighted mean (prism_positions "weighted"); other counters give one hit per
-    SiPM pulse."""
+    SiPM pulse. key [m]: each crossing's track key (below.sub_track_keys), so its time samples do not depend on the
+    batch (veto.time_window_factor key_g)."""
     from . import veto as V
     names = list(dg.sector_names)
     bar, trk = idx[:, 1], idx[:, 0]
@@ -288,7 +289,7 @@ def timing_config(dg, cuts, idx, pos, muons, tm, tv, groups, tw, prism_positions
     window = np.array([float(over.get(n, cuts[n].max_dt)) for n in names])
     return dict(t=t0[:, None] + np.asarray(tm, np.float64) + shift[sec], var=np.asarray(tv, np.float64),
                 window=window, cfg=tw, feb=offline_bar_index(dg)[bar] * 4 // int(tw.channels_per_feb),
-                chain=dg.triangle[bar] & (prism_positions == "weighted"))
+                chain=dg.triangle[bar] & (prism_positions == "weighted"), key=key, salt=V.name_salts(names))
 
 
 def offline_bar_index(dg):
@@ -479,7 +480,8 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
                                               parent, cfg.rect_finder) if cfg.finder_cuts else None,
                                 V.group_index(names, groups),
                                 None if tw is None else timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, groups,
-                                                                         tw, cfg.prism_finder_positions))
+                                                                         tw, cfg.prism_finder_positions,
+                                                                         BL.sub_track_keys(muons, rc)[trow]))
     pm, lw = BL.per_muon(rc, pm)              # sub-tracks -> muons: P_miss over the live ones, live weight
     if not rc.identity:
         stopped = lw < 0.5

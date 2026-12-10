@@ -716,7 +716,8 @@ class Reach:
     """The crossings a design scores after the stack: rows `uniq` of the crossing table that some sub-track reaches,
     with their local in/out (the stopping bar's cut at the mean stop) and |p| at the middle of the traversed path;
     the expanded rows (`rows` into uniq, `rep` the sub-track) and per sub-track its muon, weight and whether it stops
-    before the CE-like region. identity: one sub-track per muon with weight 1 (rep = muon)."""
+    before the CE-like region, and its track-view row (sub_rep: the line or replica it is an alternative of). identity:
+    one sub-track per muon with weight 1 (rep = muon)."""
     uniq: np.ndarray
     pos: np.ndarray
     p: np.ndarray
@@ -727,6 +728,7 @@ class Reach:
     stopped: np.ndarray
     n: int
     identity: bool
+    sub_rep: np.ndarray = None
 
     @property
     def n_rep(self):
@@ -805,7 +807,7 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True):
             keep, stopped = np.ones(m_rows, bool), np.zeros(n_rep, bool)
         u = np.flatnonzero(keep)
         return Reach(u, pos[u], np.asarray(tv.p, np.float64)[idx[u, 0]], np.arange(len(u)), idx[u, 0].astype(np.int64),
-                     np.arange(n_rep), np.ones(n_rep), stopped, tv.n, True)
+                     np.arange(n_rep), np.ones(n_rep), stopped, tv.n, True, np.arange(n_rep))
     origin = np.asarray(tv.origin, np.float64)
     direction = np.asarray(tv.direction, np.float64)
     ke_seg = np.sqrt(np.asarray(tv.p, np.float64) ** 2 + eloss.MMU ** 2) - eloss.MMU
@@ -978,7 +980,7 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True):
     rows = inv[np.searchsorted(kb, rows_b)]
     identity = bool(tv.straight and (nsub == 1).all())
     return Reach(uniq[o_u], pos_u[o_u].astype(pos.dtype), p_mid[kb][o_u], rows, rep_e.astype(np.int64), sub_muon,
-                 sub_w, stopped, tv.n, identity)
+                 sub_w, stopped, tv.n, identity, np.repeat(np.arange(n_rep), nsub))
 
 
 def _within(counts):
@@ -986,6 +988,27 @@ def _within(counts):
     counts = np.asarray(counts, np.int64)
     tot = int(counts.sum())
     return np.arange(tot) - np.repeat(np.cumsum(counts) - counts, counts)
+
+
+def sub_track_keys(muons, reach):
+    """uint64 key per sub-track of the Reach: its muon's veto.track_keys (from the muon's own state) and the ordinal of
+    its line or replica among the muon's (sub_rep), so the time-window samples of a muon depend neither on the sample it
+    is scored in nor on the design: the stack splits a line into weighted alternatives (sub-tracks), which share their
+    line's samples. Without sub_rep: the ordinal among the muon's sub-tracks."""
+    from . import veto as V
+    km = V.track_keys(muons["origin"], muons["direction"], muons["p"])
+    rm = np.asarray(reach.rep_muon, np.int64)
+    if not len(rm):
+        return np.zeros(0, np.uint64)
+    line = np.arange(len(rm)) if reach.sub_rep is None else np.asarray(reach.sub_rep, np.int64)
+    o = np.lexsort((line, rm))
+    rs, ls = rm[o], line[o]
+    new_m = np.r_[True, rs[1:] != rs[:-1]]
+    new_l = new_m | np.r_[True, ls[1:] != ls[:-1]]
+    rank = np.cumsum(new_l) - 1                       # distinct lines so far
+    ordinal = np.empty(len(rm), np.uint64)
+    ordinal[o] = (rank - np.maximum.accumulate(np.where(new_m, rank, 0))).astype(np.uint64)
+    return V._mix(km[rm] ^ V._mix(ordinal))
 
 
 def per_muon(reach, pm_sub):
