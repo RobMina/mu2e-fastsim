@@ -3,6 +3,7 @@ job body (tables to tmpfs, pinned sample, no GPU) and the results contract, on a
 import dataclasses
 import io
 import json
+import math
 import re
 import shlex
 import subprocess
@@ -307,6 +308,122 @@ def test_eaf_refuses_what_the_slurm_route_refuses(tmp_path):
         with pytest.raises(ValueError):
             kit.render(bad)
         assert not kit.check("c2", bad, [], [])["ok"]
+
+
+SWAP = {"task": "crv_design", "swap_modules": "T4.m6,T4.m7,R2.m3", "n_swap": 2.0, "rep_n_layers": 8.0,
+        "rep_stack": "split", "rep_spare_layers": 2.0, "sample": "run2_ce_entry_dev60m_v1",
+        "coinc_groups": "sector_type", "time_window": "stock"}
+SWAP_TRI = {**SWAP, "rep_n_layers": 4.0, "rep_stack": "", "rep_spare_layers": 1.0, "rep_profile": "triangle",
+            "rep_optics": "native", "rep_table_set": "tri_t20p00_w40p00_f1p5_h8p50", "rep_flip": 1.0}
+
+
+def test_swap_params():
+    from crvfastsim.design import swap as S
+    assert set(KT.SWAP_METRICS) <= set(KT.METRICS) and set(KT.SWAP) <= set(KT.PARAMS)
+    p = KU.validate(SWAP)
+    assert p["n_swap"] == 2 and p["rep_stack"] == "split"
+    words = [f"{k}={'' if p[k] == '' else p[k]}" for k in KT.SWAP]
+    sw = KT.swap_dict(words)
+    rep = S.Replacement.from_dict(KT.replacement_dict(sw))
+    assert rep == S.Replacement(n_layers=8, stack="split", coincidence_layers=6)
+    tri = KT.replacement_dict(KT.swap_dict([f"{k}={v}" for k, v in KU.validate(SWAP_TRI).items() if k in KT.SWAP]))
+    assert S.Replacement.from_dict(tri) == S.Replacement(profile="triangle", optics="native", thickness=20.0,
+                                                        width=40.0, flip=True, coincidence_layers=3)
+    assert KT.swap_dict(["swap_modules=", "rep_n_layers=8"]) == {}
+    q = KU.validate({**SWAP, "swap_rect_finder": "most_lit", "swap_mixed": "alone"})
+    sq = KT.swap_dict([f"{k}={q[k]}" for k in KT.SWAP])
+    assert sq["swap_rect_finder"] == "most_lit" and sq["swap_mixed"] == "alone"
+    assert "rect_finder" not in KT.replacement_dict(sq) and "mixed" not in KT.replacement_dict(sq)
+    for bad in ({"swap_modules": "T4m6"}, {"swap_modules": "T4.m6,T4.m6"}, {"n_swap": 4.0}, {"n_layers": 6.0},
+                {"place_policy": "first"}, {"rep_coincidence_layers": 5.0}, {"rep_stack": "pairs"},
+                {"rep_profile": "triangle"}, {"rep_optics": "native"}, {"rep_table_set": "nope"},
+                {"rep_thickness": 9.0, "rep_scint_share": 0.7}, {"table_mode": "native"},
+                {"swap_rect_finder": "all"}, {"swap_mixed": "both"}):
+        with pytest.raises(ValueError):
+            KU.validate({**SWAP, **bad})
+    with pytest.raises(ValueError):
+        KU.validate({"task": "crv_design", "rep_n_layers": 8.0})              # rep_* without swap_modules
+
+
+def test_swap_submit(tmp_path):
+    site, ep, kit = make(tmp_path)
+    assert kit.check("s1", SWAP, [], [])["ok"]
+    kit.submit("s1", SWAP, [], [])
+    body = site.body
+    assert subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True).returncode == 0
+    assert "swap_modules=T4.m6,T4.m7,R2.m3" in body and "n_swap=2 " in body and "rep_stack=split" in body
+    assert "--table-mode scaled" in body and "NAT=" not in body
+    assert 'NC="$(dirname "$(readlink -f "${M2FS_JOB_DIR:-$(dirname "$M2FS_OUT")}")")/crv_nominal_cache"' in body
+    assert "CRVFS_NOMINAL_CACHE=$NC" in body
+    rec = json.loads((kit.out_root.parent / "crv_design" / "s1.json").read_text())
+    assert rec["resources"]["mem_gb"] == KT.RESOURCES_SWAP["mem_gb"]
+    site, ep, kit = make(tmp_path / "t")
+    kit.submit("s2", SWAP_TRI, [], [])
+    nat = "/path/to/slurm/crv_design_data/tables/tri_t20p00_w40p00_f1p5_h8p50"
+    assert f"NAT={nat}" in site.body and '--table-mode native --native-lookup-dir "${NAT:-}"' in site.body
+    rec = json.loads((kit.out_root.parent / "crv_design" / "s2.json").read_text())
+    assert [f["src"] for f in rec["manifest"]["inputs"]["files"][1:]] == \
+        [f"tables/tri_t20p00_w40p00_f1p5_h8p50/{t}" for t in KT.TABLES]
+    assert rec["resources"]["mem_gb"] == KT.RESOURCES_TRIANGLE["mem_gb"]
+    with pytest.raises(ValueError):
+        KT.mounted_resources(SWAP_TRI, kitmod.Resources)
+
+
+def test_below_param(tmp_path):
+    """below names the endpoint-resident GDML of the material below the MSC plane: pinned, bound, cached with the
+    nominal scores, passed as --below-gdml; empty leaves the body without it; the mounted route refuses it."""
+    assert KU.validate({**SWAP})["below"] == ""
+    with pytest.raises(ValueError):
+        KU.validate({**SWAP, "below": "run1"})
+    site, ep, kit = make(tmp_path)
+    kit.submit("b1", {**SWAP, "below": "run2_v10", "max_muons": 20000}, [], [])
+    body = site.body
+    assert subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True).returncode == 0
+    assert "BELOW_GDML=/path/to/slurm/crv_design_data/geometry/mu2e_run2_v10.gdml" in body
+    assert '$BELOW_GDML" | sha256sum -c -' in body and "CRVFS_BELOW_CACHE=$NC" in body
+    assert '-B "$(dirname "$BELOW_GDML")"' in body and '--below-gdml "${BELOW_GDML:-}"' in body
+    assert "--below-replicas 16" in body                                   # replicas by default (below_replicas)
+    rec = json.loads((kit.out_root.parent / "crv_design" / "b1.json").read_text())
+    assert [f["src"] for f in rec["manifest"]["inputs"]["files"]][-1] == KT.BELOW_GDML["run2_v10"]
+    site, ep, kit = make(tmp_path / "d")
+    kit.submit("b2", {**P, "below": "run2_v10"}, [], [])          # a design point: the world cache needs NC too
+    assert "CRVFS_BELOW_CACHE=$NC" in site.body and "crv_nominal_cache" in site.body
+    site, ep, kit = make(tmp_path / "n")
+    kit.submit("b3", SWAP, [], [])
+    assert "BELOW_GDML=" not in site.body and "CRVFS_BELOW_CACHE" not in site.body
+    with pytest.raises(ValueError):
+        KT.mounted_resources({**SWAP, "below": "run2_v10"}, dict)
+
+
+def test_below_replicas_resources():
+    """below_replicas points get the replica memory and time measured with block scoring (memory nearly flat in the
+    muons) for their muons, at any sample size; below_replicas 0 keeps the base request."""
+    from crvfastsim.design import fom as F
+    assert KT.BELOW_BLOCK == F.BLOCK_MUONS
+    base = KU.CrvDesignJob.resources(KU.validate({**P}))
+    assert KU.CrvDesignJob.resources(KU.validate({**P, "below": "run2_v10", "below_replicas": 0})) == base
+    dev = {**P, "below": "run2_v10", "sample": "run2_ce_entry_dev10m_v1"}
+    for n, gb, minutes in ((30000, 6.7, 10.6), (120000, 8.8, 50.5)):            # measured cold jobs
+        r = KU.CrvDesignJob.resources(KU.validate({**dev, "max_muons": n}))
+        assert r.mem_gb == math.ceil(1.5 * (1.5 + 0.9 * 5 + 0.025 * n / 1000))
+        assert r.mem_gb >= 1.5 * gb and r.minutes >= 1.5 * minutes
+    r = KU.CrvDesignJob.resources(KU.validate({**P, "below": "run2_v10"}))          # proxy sample, 18,287 muons
+    assert r.minutes == max(base.minutes, math.ceil(1.5 * 50 * 18287 / 60000 + 5)) and r.minutes > 1.5 * 14.7
+    s = KU.CrvDesignJob.resources(KU.validate({**SWAP, "below": "run2_v10", "max_muons": 20000}))
+    assert s.mem_gb >= 1.5 * 6.5 and s.minutes >= 1.5 * 15.0                    # measured swap
+    assert s.mem_gb == max(KT.RESOURCES_SWAP["mem_gb"], math.ceil(1.5 * (1.5 + 4.5 + 2.5 * 0.025 * 20 + 0.5)))
+    assert s.minutes == math.ceil(1.5 * 2 * 50 * 20000 / 60000 + 5)
+    full = KU.CrvDesignJob.resources(KU.validate({**SWAP, "below": "run2_v10"}))  # 885k muons: no cap
+    assert full.mem_gb == math.ceil(1.5 * (1.5 + 4.5 + 2.5 * 0.025 * 885.295 + 0.5))
+    assert full.minutes == math.ceil(1.5 * 2 * 50 * 885295 / 60000 + 5)
+    t = KU.CrvDesignJob.resources(KU.validate({**TRI, "below": "run2_v10", "sample": "run2_ce_entry_dev10m_v1",
+                                               "max_muons": 30000}))
+    assert t.mem_gb >= math.ceil(1.5 * (1.5 + 9.0 + 0.75)) and t.minutes == math.ceil(1.5 * 2 * 50 * 30000 / 60000 + 5)
+
+
+def test_sample_tables_agree():
+    """Every sample has a file, a checksum and a muon count."""
+    assert set(KT.SAMPLES) == set(KT.SAMPLE_MUONS) == set(KT.SAMPLE_SHA256)
 
 
 def test_uva_resources_by_profile_placement_and_window():

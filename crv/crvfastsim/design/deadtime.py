@@ -37,13 +37,16 @@ class DeadtimeConfig:
 
 
 def sector_terms(dg, sector_cuts, ly_per_mev, stock_required, thr_ratio=None):
-    """Per sector: (n_roads, N, k, tau, counter volume [mm^3], sector area [mm^2], absorber transmission).
+    """Per sector with counters: (n_roads, N, k, tau, counter volume [mm^3], sector area [mm^2], absorber
+    transmission).
     k follows dg.design.coincidence_layers (veto.required_layers); thr_ratio [nsec]: design PE threshold over the
     stock threshold (a higher threshold acts like a lower light yield on the singles rate)."""
     from .veto import required_layers
     out = []
     for s, name in enumerate(dg.sector_names):
         b = dg.sector == s
+        if not b.any():                  # a sector emptied by a module swap (swap.py): no counters, no rate
+            continue
         nl = int(dg.n_layers[s])
         k = int(required_layers(nl, stock_required[name], dg.design.coincidence_layers, dg.design.spare_layers))
         n_roads = int(b.sum() // nl)
