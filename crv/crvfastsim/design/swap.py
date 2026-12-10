@@ -575,7 +575,7 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
     names = dg.sector_names
     _, thr, k = rules(sw, ctx)
     pm, _ = V.p_miss(n, trow, dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
-                     F.finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.rect_finder)
+                     F.finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, rect_finder=cfg.rect_finder)
                      if cfg.finder_cuts else None,
                      V.group_index(names, grp),
                      None if tw is None else F.timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, grp, tw,
@@ -587,7 +587,7 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
         for si, pi in todo.items():          # the sector finder's rule: the parent's k of its layer slots
             k2[si] = k[pi]
         pm2, _ = V.p_miss(n, trow, dg2.sector[idx[:, 1]], dg2.layer[idx[:, 1]], pe, dg2.n_layers, thr, k2,
-                          F.finder_config(dg2, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.rect_finder)
+                          F.finder_config(dg2, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, rect_finder=cfg.rect_finder)
                           if cfg.finder_cuts else None,
                           V.group_index(names, grp2),
                           None if tw is None else F.timing_config(dg2, ctx.cuts, idx, pos, lines, tm, tvar, grp2, tw,
