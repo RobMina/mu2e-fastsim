@@ -17,8 +17,7 @@ import argparse
 
 import numpy as np
 
-import mu2efastsim  # noqa: F401  (installs the MU2EFS settings prefix before hepsimkernels)
-from hepsimkernels import xcom
+from mu2efastsim import xcom      # hepsimkernels.xcom
 from mu2efastsim.library import manifest as LM
 from mu2efastsim.library import store as LS
 from mu2efastsim.library.axes import Axis

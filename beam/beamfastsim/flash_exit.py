@@ -10,8 +10,7 @@ for every existing import; stock_time_selection (the stock Mu2e detector-step ti
 """
 import numpy as np
 
-import mu2efastsim  # noqa: F401,E402  (installs the MU2EFS settings prefix before hepsimkernels)
-from hepsimkernels.geometry.annulus_exit import (  # noqa: E402,F401  (foil_exit moved to hep-simkernels)
+from mu2efastsim.geometry.annulus_exit import (  # noqa: F401  (hepsimkernels.geometry.annulus_exit)
     INNER_HOLE, INVALID, OUTER_RIM, Z_MINUS, Z_PLUS, foil_exit,
 )
 
