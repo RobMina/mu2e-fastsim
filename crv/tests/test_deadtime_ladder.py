@@ -80,6 +80,27 @@ def test_layer_threshold_kth_highest_per_side():
     assert r["n_vetoed"] == 2
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_no_selected_event(dtype):
+    c = _coinc([0, 1], [1, 3], [750.0, 700.0])
+    r = L.deadtime(np.zeros(0, np.int64), np.zeros(0), c, L.VetoRule(), NAMES, dtype)
+    assert r["n"] == 0 and r["n_vetoed"] == 0 and np.isnan(r["total"])
+
+
+def test_unassigned_coincidences_counted():
+    rows, tt = L.select(_tracks(2, [800.0, 900.0]), dict(n=2, trig=np.ones(2, bool)))
+    c = _coinc([0, 1], [-1, 1], [750.0, 850.0])
+    r = L.deadtime(rows, tt, c, L.VetoRule(), NAMES)
+    assert r["n_vetoed"] == 2 and r["n_veto_coinc_unassigned"] == 1
+
+
+def test_select_first_passing_track_time():
+    tr = _tracks(4, [1000.0, 600.0, 900.0, 950.0])
+    tr["ev"] = np.array([0, 0, 1, 1])               # event 0: the 600 ns track fails t0, event 1: two pass
+    rows, t = L.select(tr, dict(n=2, trig=np.ones(2, bool)), L.Selection(single=False))
+    assert rows.tolist() == [0, 1] and t.tolist() == [1000.0, 900.0]
+
+
 def test_selection_cuts():
     tr = _tracks(5, [1000.0, 600.0, 1000.0, 1000.0, 1000.0])
     tr["trkqual"][2] = 0.1

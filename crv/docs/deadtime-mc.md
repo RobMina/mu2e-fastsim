@@ -99,6 +99,7 @@ response draws, so ratios between designs carry little statistical noise). Per b
    27.5 mV zero-suppression threshold over the 4.99 mV single-PE peak) are dropped; times fold into the bunch,
    gate to the digitisation window and shift by `t_offset`.
 4. `find`: the stock coincidence finder (JAX tiers with the NumPy fallback) with the design's k and PE threshold.
+   The finder has four layer slots per module: `respond` refuses a design with more than four layers.
 
 `DesignResponse` holds the switches: `split_mm` (0: every step in `m` pieces), `cluster_mm` / `cluster_xy_mm` /
 `cluster_ns` (deposit clustering before the optics, off by default), `zs_pe`, `sipms_per_end`, `pe_scale`,
