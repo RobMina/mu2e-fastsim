@@ -410,10 +410,25 @@ def test_below_replicas_resources():
     r = KU.CrvDesignJob.resources(KU.validate({**P, "below": "run2_v10"}))          # proxy sample, 18,287 muons
     assert r.minutes == max(base.minutes, math.ceil(1.5 * 50 * 18287 / 60000 + 5)) and r.minutes > 1.5 * 14.7
     s = KU.CrvDesignJob.resources(KU.validate({**SWAP, "below": "run2_v10", "max_muons": 20000}))
-    assert s.mem_gb >= 1.5 * 6.5 and s.minutes >= 1.5 * 15.0
+    assert s.mem_gb >= 1.5 * 6.5 and s.minutes >= 1.5 * 15.0                    # measured swap
+    assert s.mem_gb == max(KT.RESOURCES_SWAP["mem_gb"], math.ceil(1.5 * (1.5 + 4.5 + 2.5 * 0.025 * 20 + 0.5)))
+    assert s.minutes == math.ceil(1.5 * 2 * 50 * 20000 / 60000 + 5)
     full = KU.CrvDesignJob.resources(KU.validate({**SWAP, "below": "run2_v10"}))  # 885k muons: no cap
-    assert full.mem_gb == math.ceil(1.5 * (1.5 + 4.5 + 0.025 * 885.295 + 0.5)) < 64
+    assert full.mem_gb == math.ceil(1.5 * (1.5 + 4.5 + 2.5 * 0.025 * 885.295 + 0.5))
+    assert full.minutes == math.ceil(1.5 * 2 * 50 * 885295 / 60000 + 5)
     t = KU.CrvDesignJob.resources(KU.validate({**TRI, "below": "run2_v10", "sample": "run2_ce_entry_dev10m_v1",
                                                "max_muons": 30000}))
     assert t.mem_gb >= math.ceil(1.5 * (1.5 + 9.0 + 0.75)) and t.minutes == math.ceil(1.5 * 2 * 50 * 30000 / 60000 + 5)
 
+
+def test_sample_tables_agree():
+    """Every sample has a file, a checksum and a muon count."""
+    assert set(KT.SAMPLES) == set(KT.SAMPLE_MUONS) == set(KT.SAMPLE_SHA256)
+
+
+def test_uva_resources_by_profile_placement_and_window():
+    base = dict(KT.DEFAULTS)
+    assert KU.CrvDesignJob.resources(base).mem_gb == KT.RESOURCES["mem_gb"] == 8
+    assert KU.CrvDesignJob.resources({**base, "place_policy": "first"}).mem_gb == KT.RESOURCES_PLACED["mem_gb"] == 16
+    assert KU.CrvDesignJob.resources({**base, "time_window": "stock"}).mem_gb == 16
+    assert KU.CrvDesignJob.resources({**base, "profile": "triangle", "place_policy": "first"}).mem_gb == 18

@@ -321,7 +321,8 @@ def timing_config(dg, cuts, idx, pos, muons, tm, tv, groups, tw, prism_positions
     window = np.array([float(over.get(n, cuts[n].max_dt)) for n in names])
     return dict(t=t0[:, None] + np.asarray(tm, np.float64) + shift[sec], var=np.asarray(tv, np.float64),
                 window=window, cfg=tw, feb=offline_bar_index(dg)[bar] * 4 // int(tw.channels_per_feb),
-                chain=dg.triangle[bar] & (prism_positions == "weighted"), key=key, backend=backend)
+                chain=dg.triangle[bar] & (prism_positions == "weighted"), key=key, salt=V.name_salts(names),
+                backend=backend)
 
 
 def offline_bar_index(dg):

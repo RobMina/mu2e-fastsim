@@ -140,8 +140,12 @@ class CrvDesignJob:
     def resources(p):
         if p.get("swap_modules"):
             base = kit_task.RESOURCES_TRIANGLE if p.get("rep_profile") == "triangle" else kit_task.RESOURCES_SWAP
+        elif p["profile"] == "triangle":
+            base = kit_task.RESOURCES_TRIANGLE
+        elif p.get("place_policy") or p.get("time_window"):
+            base = kit_task.RESOURCES_PLACED
         else:
-            base = kit_task.RESOURCES_TRIANGLE if p["profile"] == "triangle" else kit_task.RESOURCES
+            base = kit_task.RESOURCES
         if kit_task.below_replicas_on(p):
             base = kit_task.below_resources(p, base)
         return Resources(**base)

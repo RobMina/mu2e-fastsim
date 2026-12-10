@@ -129,12 +129,13 @@ kit param `below_replicas` (default 16; 0 = mode range) sets the replicas, and t
 path) beside the nominal cache, so a campaign builds them once. Scoring runs in blocks of `FomConfig.block_muons`
 muons (default 5,000; 0 = all at once): crossings, stack, light and P_miss of one block at a time, joined per muon.
 Every per-muon value depends on the muon alone (its own time-sample keys, stack weights and replicas), so the result is
-the one-call result exactly, and memory no longer grows with the sample beyond the stored replicas (about 15 MB per
-1,000 muons at R = 16). The replica build likewise transports 50,000 affected muons at a time (`below.BUILD_BLOCK`;
+the one-call result exactly, and memory no longer grows with the sample beyond the stored replicas and per-muon results
+(about 15 MB per 1,000 muons of replica segments at R = 16; 25 MB per 1,000 muons measured in all). The replica build likewise transports 50,000 affected muons at a time (`below.BUILD_BLOCK`;
 block i > 0 draws from the stream (seed, i), so a sample of one block keeps its replicas and cache key). A replica
 point's request comes from measured kit jobs (`kit_task.below_resources`: about 1.5 GB + 0.9 GB per 1,000 muons of a
-block + 25 MB per 1,000 muons of the sample, swap +0.5 GB, and up to 50 ms per muon cold, with 1.5x headroom; prisms
-twice the block term and time). The time still grows with the muons.
+block + 25 MB per 1,000 muons of the sample, and up to 50 ms per muon cold, with 1.5x headroom; prisms twice the block
+term and time; a swap +0.5 GB, 1.5x the per-muon term for its copy of the rescored muons' replicas, and twice the
+time). The time still grows with the muons.
 The P_coinc of a sector also carries the finder's slope window and minimum cluster PE (`veto.finder_factor`). The slope
 windows are Offline's per sector (`prolog_v11`, set for the stock 42 mm layer offset; T3 is -4 to 3 where T4/T5
 are -6 to 6). `FomConfig.slope_windows` (kit param `slope_windows`, e.g. `T3=-6:6`) replaces a stock sector's window,
