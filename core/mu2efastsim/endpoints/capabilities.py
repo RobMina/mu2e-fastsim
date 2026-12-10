@@ -266,6 +266,10 @@ def describe_tasks(tasks, chainpoint_module):
         elif task == "crv_design":
             _set(metrics, [n for n in metrics if n.startswith("placement_")], "conditional",
                  "Returned only with place_policy set (the design is placed in the detector envelope).")
+            _set(metrics, [n for n in ("deadtime", "deadtime_n_extrapolated") if n in metrics], "conditional",
+                 "Returned only with deadtime_calibration set (the stock deadtime ladder's calibration).")
+            rules.append(_rule({"deadtime_calibration": ["", None]}, unavailable=["deadtime", "deadtime_n_extrapolated"],
+                               reason="deadtime and deadtime_n_extrapolated need a deadtime_calibration."))
         result[task] = {"metrics": metrics, "metric_rules": rules, "metric_patterns": patterns,
                         "configurations": configs, "route_requirements": _routes(task),
                         "file_kinds": ["geom"] if task in ("beam_point", "beam_sob", "beam_edep", "beam_edep_cpu",

@@ -173,9 +173,13 @@ class CrvDesignJob:
                 f'{{ echo "native table {t} does not match its pin"; exit 3; }}\n'
                 for t, h in zip(kit_task.TABLES, shas))
         if dtc:
-            h = manifest["inputs"]["files"][-1]["sha256"] if manifest else "0" * 64
+            rel = kit_task.DEADTIME_CALIBRATIONS[p["deadtime_calibration"]]
+            h = (next(f["sha256"] for f in manifest["inputs"]["files"] if f["src"] == rel) if manifest
+                 else "0" * 64)
             check += (f"DTC={shlex.quote(dtc)}\n" + f'echo "{h}  $DTC" | sha256sum -c - > /dev/null || '
                       '{ echo "deadtime calibration $DTC does not match its pin"; exit 3; }\n')
+        else:                                  # never a DTC inherited from the submitting environment
+            check += "DTC=''\n"
         body = head + check + K._TABLES.replace("@runtime_t@", rt_t).replace("@tables@", " ".join(kit_task.TABLES)) \
             + kit_task.BODY
         subs = {"sif": shlex.quote(manifest["image"]["path"] if manifest else self.kit.sif),

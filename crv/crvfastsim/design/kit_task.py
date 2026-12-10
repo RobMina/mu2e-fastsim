@@ -52,7 +52,9 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
   deadtime_calibration  empty = the rate model alone (deadtime_rate_ratio, as before); a DEADTIME_CALIBRATIONS name:
                 the stock deadtime ladder's per-sector, per-k calibration (crvfastsim.deadtime, schema 2), an
                 endpoint-resident file pinned by sha256 like the sample; the point then also reports its absolute
-                deadtime and how many sectors carry it from another k (deadtime_n_extrapolated)
+                deadtime and how many sectors carry it from another k (deadtime_n_extrapolated); its
+                deadtime_rate_ratio then comes from the calibration's per-sector, per-k rates instead of the
+                rate model, so campaigns do not mix points with and without one
   deadtime_rung the calibration's rung (DEADTIME_RUNGS, default qualB)
 Metrics: METRICS (inefficiency and its error, deadtime_rate_ratio, ly_margin, cost and its four terms, ...); with a
 placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy,
@@ -405,9 +407,10 @@ def run(argv=None):
     if "counters_text" in r:                   # the placed layout: what a stock reference of this point is built on
         with open(os.path.join(a.out, "crv_counters_placed.txt"), "w") as f:
             f.write(r.pop("counters_text"))
-    r["config"] = dict(fom=dataclasses.asdict(cfg), muons=os.path.basename(a.muons), design=design.as_dict(),
-                       deadtime_calibration=os.path.basename(a.deadtime_calibration) or None,
-                       deadtime_rung=a.deadtime_rung if cal is not None else None)
+    r["config"] = dict(fom=dataclasses.asdict(cfg), muons=os.path.basename(a.muons), design=design.as_dict())
+    if cal is not None:                        # only with a calibration: eval.json is unchanged without one
+        r["config"].update(deadtime_calibration=os.path.basename(a.deadtime_calibration),
+                           deadtime_rung=cal.get("rung", a.deadtime_rung))
     r["approximations"] = WORKFLOW.select("default").record()
     with open(os.path.join(a.out, "eval.json"), "w") as f:
         json.dump(r, f, indent=1, default=float)
@@ -424,7 +427,8 @@ def mounted_body(code_pin, tables):
     <fnal_data>/crv_design/ and checked against SAMPLE_SHA256, then the same run as the Slurm route."""
     cases = "".join(f'  {k}) MU=@fnal_data@/crv_design/{SAMPLES[k]}; SHA={SAMPLE_SHA256[k]};;\n' for k in SAMPLES)
     run = (BODY.replace("MU=@sample_path@\n", "").replace("@sample_sha256@", "$SHA")
-           .replace("@table_mode@", "scaled"))           # native tables are UVA-resident only (mounted_resources)
+           .replace("@table_mode@", "scaled")            # native tables are UVA-resident only (mounted_resources)
+           .replace('"${DTC:-}"', "''"))                 # no calibration here, never one from the environment
     return ("@runtime_a@" + code_pin + "export JAX_PLATFORMS=cpu OMP_NUM_THREADS=2\n"
             + tables.replace("@tables@", " ".join(TABLES))
             + "case @p_sample@ in\n" + cases + '  *) echo "unknown sample"; exit 2;;\nesac\n' + run)
