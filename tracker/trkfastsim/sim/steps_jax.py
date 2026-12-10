@@ -31,6 +31,7 @@ from jax import lax
 from mu2efastsim import eloss, eloss_jax, materials, slab_jax
 from mu2efastsim import muradiative_jax as RJ
 from mu2efastsim import transport as tr
+from hepsimkernels import msc_jax as MJ, transport_jax as TJ
 
 from trkfastsim import crossings, devfloat as df, geometry
 from trkfastsim.sim import steps as st
@@ -135,64 +136,6 @@ def _p_of(tk):
     return jnp.sqrt((tk + MMU) ** 2 - MMU ** 2)
 
 
-def _highland_var(p, x_prev, x_new):
-    p = jnp.maximum(p, 1e-3)
-    beta2 = p * p / (p * p + MMU * MMU)
-
-    def g(x):
-        x = jnp.maximum(x, 0.0)
-        return jnp.where(x > 0, x * (1 + 0.038 * jnp.log(jnp.maximum(x, 1e-30) / beta2)) ** 2, 0.0)
-
-    return (13.6 ** 2 / (beta2 * p * p)) * jnp.maximum(g(x_new) - g(x_prev), 0.0)
-
-
-def _tail_threshold(chic2, theta0, tail_k):
-    th0 = jnp.maximum(theta0, 1e-12)
-    if tail_k is not None:
-        return tail_k * th0
-    r = jnp.maximum(chic2 / th0 ** 2, df.TINY)
-    lr = jnp.log(2 * r)
-
-    def body(_, u):
-        h = 4 * jnp.log(u) - 0.5 * u * u - lr
-        return jnp.maximum(u - h / (4 / u - u), 2.0)
-
-    return lax.fori_loop(0, 30, body, jnp.full_like(r, 6.0)) * th0
-
-
-def _kink_core(z, V, w1, w2):
-    """steps._kink_core from given normals z [B, 4] (z_t = z[:, :2], z_y = z[:, 2:])."""
-    a = jnp.sqrt(V)
-    b = jnp.sqrt(jnp.clip(V * w2 - (V * w1) ** 2 / jnp.maximum(V, 1e-30), 0, None))
-    dth = z[:, :2] * a[:, None]
-    dy = z[:, :2] * (V * w1 / jnp.maximum(a, 1e-30))[:, None] + z[:, 2:] * b[:, None]
-    return dth, dy, a
-
-
-def _kink(pos, d, dth, dy):
-    """steps._kink."""
-    ref = jnp.where(jnp.abs(d[:, [0]]) < 0.9, jnp.array([[1.0, 0, 0]]), jnp.array([[0, 0, 1.0]]))
-    u = jnp.cross(d, ref)
-    u = u / jnp.linalg.norm(u, axis=1)[:, None]
-    v = jnp.cross(d, u)
-    dn = d + u * jnp.tan(dth[:, [0]]) + v * jnp.tan(dth[:, [1]])
-    dn = dn / jnp.linalg.norm(dn, axis=1)[:, None]
-    return pos + u * dy[:, [0]] + v * dy[:, [1]], dn
-
-
-def _poisson_small(lam, u, n):
-    """Inverse-CDF Poisson counts capped at n (for means << 1); also whether the cap was reached."""
-    pmf = jnp.exp(-lam)
-    cdf = pmf
-    k = jnp.zeros(lam.shape, jnp.int32)
-    for j in range(n):
-        above = u > cdf
-        k = k + above
-        pmf = pmf * lam / (j + 1)
-        cdf = cdf + pmf
-    return k, u > cdf
-
-
 def _group_tail(T, key, L, p, a, tail_k):
     """Single-scattering tail [B, 2] of kink groups (steps._group_tail): L [B, M] path per material, p [B] |p|.
 
@@ -203,15 +146,15 @@ def _group_tail(T, key, L, p, a, tail_k):
     x2 = T["coef_nuc"][None] * L / pb2[:, None]
     xn = _dot(x2, jnp.ones(x2.shape[1]))
     che = _dot(L, T["coef_el"]) / pb2
-    th_min = _tail_threshold(xn + che, a, tail_k)
+    th_min = MJ.tail_threshold(xn + che, a, tail_k)
     ia = 1.0 / jnp.maximum(th_min, 1e-12) ** 2
     bn, be = 1.0 / tr.THETA_TAIL_MAX ** 2, 1.0 / tr.ME_OVER_MMU ** 2
     lam_n = jnp.clip(xn * (ia - bn), 0, None)
     lam_e = jnp.clip(che * (ia - be), 0, None)
     B = p.shape[0]
     u = jax.vmap(lambda k: jax.random.uniform(k, (2 + 7 * N_TAIL,), df.FLOAT))(key)
-    nn, ovn = _poisson_small(lam_n, u[:, 0], N_TAIL)
-    ne, ove = _poisson_small(lam_e, u[:, 1], N_TAIL)
+    nn, ovn = MJ.poisson_small(lam_n, u[:, 0], N_TAIL)
+    ne, ove = MJ.poisson_small(lam_e, u[:, 1], N_TAIL)
     r = u[:, 2:].reshape(B, 7, N_TAIL)
     j = jnp.arange(N_TAIL)[None]
     # nuclear proposals: angle, material, form-factor thinning, azimuth
@@ -876,10 +819,10 @@ def _kink_step(T, cfg, S, done, rec, kb, lane, rows, fm, has, cut, col_fm, x_fm,
     S2 = _dot(jnp.where(member, xs_m * h_seg ** 2 + xt * h_str ** 2, 0.0), one)
     w1, w2 = S1 / jnp.maximum(X, 1e-30), S2 / jnp.maximum(X, 1e-30)
     p_k = _p_of(tk0 - lost - lseg)
-    V = _highland_var(p_k, xcum, xcum + X)
+    V = TJ.highland_var_increment(p_k, xcum, xcum + X, MMU)
     ki = jax.vmap(jax.random.fold_in)(S["key"][lane], jnp.full(lane.shape, it, jnp.uint32))
     z = jax.vmap(lambda kk: jax.random.normal(jax.random.fold_in(kk, KEY_CORE), (4,), df.FLOAT))(ki)
-    dth, dy, a = _kink_core(z, V, w1, w2)
+    dth, dy, a = MJ.kink_core(z, V, w1, w2)
     ntail = jnp.zeros((), jnp.int32)
     tover = jnp.zeros((), jnp.int32)
     if tail:
@@ -891,7 +834,7 @@ def _kink_step(T, cfg, S, done, rec, kb, lane, rows, fm, has, cut, col_fm, x_fm,
         dy = dy + tt * w1[:, None]
     back = jnp.where(cut, 0.0, jnp.minimum(st.KINK_BACKOFF_MM, 0.5 * seg_fm))
     end = o + d * (s_kink - back)[:, None]
-    pos, dn = _kink(end, d, dth, dy)
+    pos, dn = TJ.kick(end, d, dth, dy)
     pos, pover = _exit_gas_backwards(T, cfg, pos, dn)
     ks = S["nkink"][lane]
     kmask = go & (ks < KK)
@@ -995,13 +938,13 @@ def _exit_step(T, cfg, S, kb, lane, go, seg, col, m1, m2, lost, it, tail, tail_k
     alive = tk - lost > 0.5
     pk = _p_of(jnp.maximum(tk - lost, 0.0))
     pm = 0.5 * (p + pk)
-    V = _highland_var(jnp.maximum(pm, 1.0), xc, xc + X)
+    V = TJ.highland_var_increment(jnp.maximum(pm, 1.0), xc, xc + X, MMU)
     Xs = jnp.maximum(X, 1e-30)
     w1 = jnp.clip(seg - sm1 / Xs, 0.0, seg)
     w2 = jnp.clip(seg ** 2 - 2 * seg * sm1 / Xs + sm2 / Xs, w1 ** 2, seg ** 2)
     ki = jax.vmap(jax.random.fold_in)(S["key"][lane], jnp.full(lane.shape, it, jnp.uint32))
     z = jax.vmap(lambda kk: jax.random.normal(jax.random.fold_in(kk, KEY_CORE), (4,), df.FLOAT))(ki)
-    dth, dy, a = _kink_core(z, V, w1, w2)
+    dth, dy, a = MJ.kink_core(z, V, w1, w2)
     tover = jnp.zeros((), jnp.int32)
     if tail:
         Lall = jnp.concatenate([col, jnp.zeros((col.shape[0], cfg.m_all - cfg.m_sup))], 1)
@@ -1015,7 +958,7 @@ def _exit_step(T, cfg, S, kb, lane, go, seg, col, m1, m2, lost, it, tail, tail_k
     dth = jnp.where(alive[:, None], dth, 0.0)
     dy = jnp.where(alive[:, None], dy, 0.0)
     end = o + d * seg[:, None]
-    pos, dn = _kink(end, d, dth, dy)
+    pos, dn = TJ.kick(end, d, dth, dy)
     rec = real & alive
     ks = S["nk"][lane]
     kmask = rec & (ks < KX)
