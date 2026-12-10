@@ -219,12 +219,42 @@ def test_native_sets():
     assert set(KT.TABLE_MODES) == {"native"} and all(c["profile"] in KT.PROFILES for c in KT.NATIVE_SETS.values())
     assert KT.native_set(KU.validate(TRI)) == "tri_t30p00_w42p38_f1p5_h12p75"
     assert KT.native_set(KU.validate({**TRI, "thickness": 20.0, "width": 40.0})) == "tri_t20p00_w40p00_f1p5_h8p50"
-    for bad in ({"thickness": ""}, {"fiber_diameter": 1.4}, {"profile": "rect"}):     # no set for these counters
+    for bad in ({"thickness": ""}, {"fiber_diameter": 1.4}, {"profile": "rect", "width": 40.0}):   # no set for these
         with pytest.raises(ValueError):
             KT.native_set({**TRI, **bad})
     for bad in ({"table_mode": "scaled"}, {"interlock": 2.0}, {"profile": "rect"}, {"interlock": 1.0, "tilt_deg": 5.0}):
         with pytest.raises(ValueError):
             KU.validate({**TRI, **bad})
+
+
+RECT = {"task": "crv_design", "n_layers": 6.0, "spare_layers": 1.0, "thickness": 30.0, "width": 42.38176960069378,
+        "fiber_diameter": 1.5476644391794123, "absorber": 9.787286247705008, "max_length": 5984.115381891362,
+        "table_mode": "native", "place_policy": "first", "coinc_groups": "sector_type"}
+
+
+def test_native_sets_rectangles():
+    """The rectangle sets match their design's unrounded campaign knobs (within tol), and only their own profile."""
+    assert KT.native_set(KU.validate(RECT)) == "t30p00_w42p38_f1p5_s21p46"
+    assert KT.native_set(KU.validate({**RECT, "profile": "rect"})) == "t30p00_w42p38_f1p5_s21p46"
+    for bad in ({"width": 42.40}, {"fiber_diameter": 1.56}, {"thickness": 29.98}):
+        with pytest.raises(ValueError, match="no native table set"):
+            KT.native_set({**RECT, **bad})
+    with pytest.raises(ValueError, match="no native table set"):            # design B: no Run 2-length set
+        KT.native_set({**RECT, "width": 44.92, "fiber_diameter": 1.672})
+    for name, c in KT.NATIVE_SETS.items():
+        assert KT.native_set({**c, "profile": c["profile"]}) == name          # every set finds itself
+        if c["profile"] == "triangle":
+            assert c.get("tol", KT.NATIVE_TOL) == KT.NATIVE_TOL                  # prisms stay exact
+
+
+def test_rect_native_submit_pins_its_tables(tmp_path):
+    site, ep, kit = make(tmp_path)
+    assert kit.check("r1", RECT, [], [])["ok"]
+    kit.submit("r1", RECT, [], [])
+    body = site.body
+    nat = "/path/to/slurm/crv_design_data/tables/t30p00_w42p38_f1p5_s21p46"
+    assert f"NAT={nat}" in body and '--table-mode native --native-lookup-dir "${NAT:-}"' in body
+    assert all(f'echo "{SHA}  $NAT/{t}" | sha256sum -c -' in body for t in KT.TABLES)
 
 
 def test_triangle_submit_pins_the_native_tables(tmp_path):

@@ -426,3 +426,55 @@ def test_jax_kalseeds_vs_stock(dump, precision):
         assert n > 5
     finally:
         jax.config.update("jax_enable_x64", old)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_jax_bkg_ann_vs_reference(precision):
+    """kinkal.bkg_ann (the BkgANN net) against the transcription's TrainBkg inference, output bits equal: random
+    inputs, and inputs along rays where the sigmoid's float quotient is subnormal (stock keeps it, e.g. a stored
+    _bkgqual of 6.47e-39; XLA's CPU float division would flush it to 0) or 0 (expf overflow)."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import kinkal as KJ
+    old = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        path = str(ROOT / "trigger" / "device" / "data" / "TrainBkgTrigger.dat")
+        ref = K.BkgANN(path)
+        layers = KJ.load_bkg_ann(path)
+
+        def z_of(x):                                              # the reference's pre-sigmoid output
+            v = [np.float32(a) for a in x]
+            for li, (w, b) in enumerate(ref.layers):
+                v = ref._dense(v, w, b)
+                if li < 3:
+                    v = [a if a > 0 else np.float32(0.0) for a in v]
+            return float(v[0])
+        rng = np.random.default_rng(11)
+        xs = [rng.uniform([0, 0, 0, -20, 0, 300], [5, 2.5, 1, 20, 600, 700]).astype(np.float32) for _ in range(40)]
+        for _ in range(400):                                      # rays from a point: bisect z into the window
+            x0 = rng.uniform([0, 0, 0, -20, 0, 300], [5, 2.5, 1, 20, 600, 700])
+            u = rng.normal(size=6)
+            lo, hi = 0.0, 1e4
+            if not (z_of(x0) > -87.0 and z_of(x0 + hi * u) < -89.0):
+                continue
+            for _ in range(80):
+                mid = 0.5 * (lo + hi)
+                z = z_of(x0 + mid * u)
+                if -88.6 < z < -87.4:
+                    break
+                lo, hi = (mid, hi) if z > -88.0 else (lo, mid)
+            xs.append((x0 + mid * u).astype(np.float32))
+            xs.append((x0 + hi * u).astype(np.float32))
+            if len(xs) > 70:
+                break
+        f = _jit_strict(lambda x: KJ._f(KJ.bkg_ann(layers, x)))
+        sub = 0
+        for x in xs:
+            want = np.float32(ref.infer([float(v) for v in x]))
+            got = np.float32(np.asarray(f(jnp.asarray(x.astype(np.float64)))))
+            assert got.view(np.int32) == want.view(np.int32), (x, got, want)
+            sub += bool(0 < want < np.finfo(np.float32).tiny)
+        assert sub >= 3, sub
+    finally:
+        jax.config.update("jax_enable_x64", old)

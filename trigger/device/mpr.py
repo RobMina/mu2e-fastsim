@@ -188,12 +188,60 @@ def _seg_scan(vals, flags, fn, reverse=False):
 
 # --- std::sort ------------------------------------------------------------------------------------------------------
 
+def _heap_sort(a, f, l, key, on):
+    """std::__partial_sort(first, last, last) on the slots [f, l) of the arrangement a (operator< on key): __make_heap,
+    then __sort_heap, through __adjust_heap and __push_heap; a no-op where `on` is false."""
+    ln = jnp.where(on, l - f, 0).astype(jnp.int32)
+
+    def adjust(a, hole, length, value):
+        top = hole
+
+        def c1(c):
+            return c[2] < (length - 1) // 2
+
+        def b1(c):
+            a, hole, second = c
+            second = 2 * (second + 1)
+            second = jnp.where(key[a[f + second]] < key[a[f + second - 1]], second - 1, second)
+            return a.at[f + hole].set(a[f + second]), second, second
+
+        a, hole, second = jax.lax.while_loop(c1, b1, (a, hole, hole))
+        ev = ((length & 1) == 0) & (second == (length - 2) // 2)
+        s2 = 2 * (second + 1)
+        a = jnp.where(ev, a.at[f + hole].set(a[jnp.maximum(f + s2 - 1, 0)]), a)
+        hole = jnp.where(ev, s2 - 1, hole)
+        par = lambda h: jnp.maximum(h - 1, 0) // 2
+
+        def c2(c):
+            a, hole = c
+            return (hole > top) & (key[a[f + par(hole)]] < key[value])
+
+        def b2(c):
+            a, hole = c
+            return a.at[f + hole].set(a[f + par(hole)]), par(hole)
+
+        a, hole = jax.lax.while_loop(c2, b2, (a, hole))
+        return a.at[f + hole].set(value)
+
+    p0 = (ln - 2) // 2
+    a = jax.lax.fori_loop(0, jnp.where(ln >= 2, p0 + 1, 0),
+                          lambda t, a: adjust(a, p0 - t, ln, a[f + p0 - t]), a)
+
+    def pop(t, a):
+        last = l - 1 - t
+        value = a[last]
+        return adjust(a.at[last].set(a[f]), jnp.int32(0), last - f, value)
+
+    return jax.lax.fori_loop(0, jnp.maximum(ln - 1, 0), pop, a)
+
+
 def _stock_sort(key, sel):
     """The order libstdc++'s std::sort (GCC 13 / 14) gives the selected slots, taken in slot order, by `key` with
     operator<: introsort (median of three to the first element, unguarded Hoare partition, recursion above 16
     elements), then the final insertion sort, which is stable and so equals a stable sort of the arrangement the
-    partitions leave. Returns (perm, n, fallback): perm [L] lists the selected slots in that order, then the others;
-    fallback is True where introsort would have switched to heap sort (depth limit), which this does not reproduce."""
+    partitions leave; a range that reaches the depth limit is heap sorted (`_heap_sort`), as libstdc++ does. Returns
+    (perm, n, heap): perm [L] lists the selected slots in that order, then the others; heap is True when a range was
+    heap sorted."""
     L = sel.shape[0]
     n = jnp.sum(sel).astype(jnp.int32)
     a = jnp.argsort(~sel, stable=True).astype(jnp.int32)               # selected slots first, in slot order
@@ -240,7 +288,9 @@ def _stock_sort(key, sel):
         top = top - 1
         f, l, d = sf[top], sl[top], sd[top]
         big = (l - f) > SORT_THRESHOLD
-        fb = fb | (big & (d == 0))
+        heap = big & (d == 0)
+        a = _heap_sort(a, f, l, key, heap)                             # std::__partial_sort(first, last, last)
+        fb = fb | heap
         go = big & (d > 0)
         a2, cut = partition(a, f, l, go)
         a = jnp.where(go, a2, a)
@@ -511,7 +561,7 @@ def _helix(h, cx, cy, r, chits, hel, s, cc=NO_CC):
 def _cluster(h, members, s, cc=NO_CC):
     """findHelicesInTC on one time cluster, its hits in the stock TimeCluster order: per track iteration, the kept
     helix (or none), as arrays [niter] (ok, helicity, nsh, cx, cy, r, fa, fb), hit masks [niter, H] and each hit's
-    position in that iteration's hit order (rank [niter, H]), plus `fallback` (a sort this port does not cover).
+    position in that iteration's hit order (rank [niter, H]), plus `fallback` (a panel sort heap sorted a range).
     Call it inside `strict`."""
     H = members.shape[0]
     outs = []
@@ -732,12 +782,13 @@ def _event(h, per, idx, s, ms, fz, tcc=None):
 
 
 def helices(ph, tc, s, ms, fz, cl=None, cgeo=None):
-    """Panel hits [E, H] + time clusters [E, C] (with the TimeCluster hit order `tc["order"]`) -> merged mpr helix
-    seeds [E, M], `overflow` [E] (time clusters with more hits than the last of CLUSTER_TIERS: their finder result
-    would be truncated, so they are counted) and `fallback` [E] (a hit sort this port does not reproduce). The finder runs on
-    the valid clusters only, gathered up to one per event, else on every cluster in the same call. With the calo
-    clusters cl [E, CL] (disk, cog_x, cog_y, energy, time) and the calo geometry cgeo (disk origins, disp), each time
-    cluster's calo cluster (tc["calo"]) enters the finder where stock uses it (CaloClusterMinE, CaloClusterWeight)."""
+    """Panel hits [E, H] + time clusters [E, C] (with the TimeCluster hit order `tc["order"]`) -> merged mpr helix seeds
+    [E, M], `overflow` [E] (time clusters with more hits than the last of CLUSTER_TIERS: their finder result would
+    be truncated, so they are counted) and `fallback` [E] (a panel sort took libstdc++'s heap-sort fallback, which
+    the port reproduces). The finder runs on the valid clusters only, gathered up to one per event, else on every
+    cluster in the same call. With the calo clusters cl [E, CL] (disk, cog_x, cog_y, energy, time) and the calo
+    geometry cgeo (disk origins, disp), each time cluster's calo cluster (tc["calo"]) enters the finder where stock
+    uses it (CaloClusterMinE, CaloClusterWeight)."""
     ft = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
     with strict(ph["sid"]):
         out = _helices(ph, tc, s, ms, fz, cl, cgeo)

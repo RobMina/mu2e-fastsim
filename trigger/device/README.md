@@ -103,8 +103,8 @@ These hold in both precisions; `float32` / `float64` change only the inputs. `te
 transcription of `findHelicesInTC` with these semantics, and the unit test requires the port to match it bit for bit.
 Each time cluster's hits are gathered into 64 slots, and the finder runs on all the clusters of a batch at once; a
 cluster with more hits runs alone with 128 or 256 slots (`CLUSTER_TIERS`), so it sees all its hits as in stock
-(`<path>:overflow` counts clusters with more than 256 hits, which keep their first 256). Where the sort would
-reach its heap-sort fallback, the port uses a stable sort instead (`<path>:fallback` counts these events). The seed fit
+(`<path>:overflow` counts clusters with more than 256 hits, which keep their first 256). Where the sort reaches
+its depth limit, the port heap sorts the range as libstdc++ does (`<path>:fallback` counts these events). The seed fit
 and its cuts use the response layer: one scalar KalSeed factor from the development shards (`ks` = stock KS/HS over
 device KS/HS = 0.9909), in both shipped response files.
 
@@ -368,10 +368,11 @@ helices.
 transcribes it: the seed from the helix (goodHelix, charge, field at the helix centre), straw hits, straw crossings
 and the calo hit, the field domains (BFieldMap::rangeInTolerance with the Mau13 maps), the Kalman passes over the
 effect list (measurements, materials, domain walls) with FitState's lazy parameter / weight conversions, Cholesky
-with the Bunch-Kaufman fallback, CADSHU and BkgANNSHU (the SOFIE net with OpenBLAS's fused multiply-adds), the
-StrawXingUpdater, MatEnv's energy loss and scattering (hep-simkernels `fitmaterial`/`fitmaterial_jax`, run with this
-module's stock-exact arithmetic through their `ops` hook), the meta-iterations and the extension, goodFit, and
-KKFit::createSeed's KalSeed (every stored field). Stock doubles are float64 and stock floats float32 in either
+with the Bunch-Kaufman fallback, CADSHU and BkgANNSHU (the SOFIE net with OpenBLAS's fused multiply-adds; its output
+is kept when subnormal, which XLA's CPU float division would flush to 0), the StrawXingUpdater, MatEnv's energy loss
+and scattering (hep-simkernels `fitmaterial`/`fitmaterial_jax`, run with this module's stock-exact arithmetic through
+their `ops` hook), the meta-iterations and the extension, goodFit, and KKFit::createSeed's KalSeed (every stored
+field). Stock doubles are float64 and stock floats float32 in either
 precision of the chain, the seeds' TrkT0 t0 included (in float32 the helix finders also return it as 32-bit words,
 `t0_bits`, which the fit lanes read); products are rounded on their own and divisions keep their quotients (XLA's fused
 multiply-adds and reciprocal rewrites are blocked, see the module docstring). XLA's CPU double sin, cos, atan2, log,
