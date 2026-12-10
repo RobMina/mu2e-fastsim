@@ -1,7 +1,8 @@
 """Vectorised crossings of straight tracks with finite straw cylinders: a coarse panel-slab cull, then ray-cylinder.
 
 For a track o + s d (unit d) and a straw (mid m, unit axis a, radius r, half length h): with w = o - m,
-u = d - (d.a) a, v = w - (w.a) a, the chord solves |v + s u|^2 = r^2; the chord is then clipped to |(o + s d - m).a| <= h.
+u = d - (d.a) a, v = w - (w.a) a, the chord solves |v + s u|^2 = r^2; the chord is then clipped to |(o + s d - m).a| <= h
+(hepsimkernels.cylinders.line_cylinder; containment: cylinders.contains).
 Only straws of panels whose bounding box the track enters are tested, so the dense test is [tracks, 96] per panel.
 JAX is not used yet (numpy throughout); the chunking keeps memory bounded.
 """
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from hepsimkernels import cylinders
 from mu2efastsim import crossings as box
 
 
@@ -47,32 +49,8 @@ def straw_crossings(origin, direction, geom, chunk: int = 8192, index=None):
             continue
         it = np.repeat(pc[:, 0].astype(np.int64), straws_of.shape[1])
         js = straws_of[pc[:, 1].astype(np.int64)].ravel()
-        w = o[it] - geom.mid[js]
-        a = geom.dir[js]
-        dd = d[it]
-        da = np.einsum("ij,ij->i", dd, a)
-        wa = np.einsum("ij,ij->i", w, a)
-        u = dd - da[:, None] * a
-        v = w - wa[:, None] * a
-        A = np.einsum("ij,ij->i", u, u)
-        B = 2 * np.einsum("ij,ij->i", u, v)
-        C = np.einsum("ij,ij->i", v, v) - geom.radius ** 2
-        disc = B * B - 4 * A * C
-        par = A <= 1e-15                                   # parallel to the axis: inside the gas iff C <= 0
-        ok = np.where(par, C <= 0, disc > 0)
-        sq = np.sqrt(np.where(ok & ~par, disc, 0.0))
-        A_ = np.where(par, 1.0, A)
-        s0 = np.where(par, -np.inf, (-B - sq) / (2 * A_))
-        s1 = np.where(par, np.inf, (-B + sq) / (2 * A_))
-        # clip to the straw length: axial coordinate wa + s da within [-h, h]
-        h = geom.halflen[js]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            z0, z1 = (-h - wa) / da, (h - wa) / da
-        zl = np.where(np.abs(da) > 1e-12, np.minimum(z0, z1), -np.inf)
-        zh = np.where(np.abs(da) > 1e-12, np.maximum(z0, z1), np.inf)
-        inside_len = (np.abs(da) > 1e-12) | (np.abs(wa) <= h)
-        s_in, s_out = np.maximum(np.maximum(s0, zl), 0.0), np.minimum(s1, zh)
-        keep = ok & inside_len & (s_out > s_in)
+        s_in, s_out, keep = cylinders.line_cylinder(o[it], d[it], geom.mid[js], geom.dir[js], geom.halflen[js],
+                                                    geom.radius)
         out.append(np.stack([idx[it[keep]], js[keep], s_in[keep], s_out[keep]], 1))
     if not out:
         return np.zeros((0, 4))
@@ -97,10 +75,7 @@ def point_straw(points, geom, chunk: int = 65536):
             continue
         ii = np.repeat(ip, straws_of.shape[1])
         js = straws_of[pp].ravel()
-        w = x[ii] - geom.mid[js]
-        wa = np.einsum("ij,ij->i", w, geom.dir[js])
-        r2 = np.einsum("ij,ij->i", w, w) - wa * wa
-        ok = (r2 <= geom.radius ** 2) & (np.abs(wa) <= geom.halflen[js])
+        ok = cylinders.contains(x[ii], geom.mid[js], geom.dir[js], geom.halflen[js], geom.radius)
         out[c0 + ii[ok]] = js[ok]
     return out
 
