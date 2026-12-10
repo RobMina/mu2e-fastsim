@@ -23,6 +23,7 @@ import jax
 import jax.numpy as jnp
 from jax import random
 
+from hepsimkernels.device.shapes import bucket
 from trkfastsim import devfloat as df
 from trkfastsim.digi import digi_clusters_jax as DC
 from trkfastsim.digi import digi_jax as DJ
@@ -107,8 +108,8 @@ def _parts(c, cap, batch, elec):
 
 
 def _b(n, lo=256):
-    """Power-of-two bucket of a size."""
-    return max(lo, 1 << int(np.ceil(np.log2(max(int(n), 1)))))
+    """Power-of-two bucket of a size (hepsimkernels.device.shapes.bucket, floored at 256 by default)."""
+    return bucket(int(n), lo)
 
 
 def _padto(a, n, value=0):
