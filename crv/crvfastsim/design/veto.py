@@ -26,6 +26,7 @@ time and distance cuts are not applied (one muon: hits in time, neighbouring cou
 """
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -294,7 +295,8 @@ def _mix(x):
 
 def track_keys(origin, direction, p):
     """uint64 key per track from its own state (origin, direction, p as float64 bits): the same track gets the same key
-    in any sample or subset of it (time_window_factor key_g)."""
+    in any sample or subset of it (time_window_factor key_g). Exact duplicate rows share a key (and so their samples),
+    and a state rounded to float32 elsewhere is another key."""
     cols = [np.asarray(origin, np.float64)[:, j] for j in range(3)] + \
         [np.asarray(direction, np.float64)[:, j] for j in range(3)] + [np.asarray(p, np.float64)]
     h = np.full(len(cols[-1]), np.uint64(0x243F6A8885A308D3))
@@ -303,8 +305,15 @@ def track_keys(origin, direction, p):
     return h
 
 
+def name_salts(names):
+    """uint64 salt per sector name (p_miss timing "salt"): a coincidence group's samples are keyed by its track and
+    the name of its first sector, which does not move when a design adds or renumbers sectors."""
+    return np.array([int.from_bytes(hashlib.sha256(str(n).encode()).digest()[:8], "little") for n in names],
+                    np.uint64)
+
+
 def _keyed_uniform(key, stream, shape):
-    """Uniforms in (0, 1) [len(key), *shape]: element (i, j0, j1, ..) from key i, the stream and the indices at fixed
+    """Uniforms in (0, 1] [len(key), *shape] (1 only when rounding: about 2^-53): element (i, j0, j1, ..) from key i, the stream and the indices at fixed
     bit strides (20 bits per trailing index, so a group's draws do not depend on how wide the array is)."""
     ctr = np.zeros(shape, np.uint64)
     for ax, n_ in enumerate(shape):
@@ -749,6 +758,11 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
         if timing.get("key") is not None:            # per crossing: its track's key (track_keys)
             key_g = np.zeros(len(ug), np.uint64)
             key_g[np.asarray(gi).ravel()] = np.asarray(timing["key"], np.uint64)
+            # salted by the group (its first sector's name, timing "salt"; else its index), so the groups of one
+            # track draw independent samples
+            salt = timing.get("salt")
+            salt = _mix(np.arange(nsec, dtype=np.uint64)) if salt is None else np.asarray(salt, np.uint64)
+            key_g = _mix(key_g ^ salt[ug % nsec])
         pc = pc * time_window_factor(gi, layer, pe_sides, timing["t"], timing["var"], len(ug), nmax, thr_g, k_g,
                                      win_g, timing["cfg"], timing.get("feb"), timing.get("chain"), key_g,
                                      timing.get("backend", "numpy"))
