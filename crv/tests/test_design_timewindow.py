@@ -239,6 +239,86 @@ def test_keyed_samples_do_not_depend_on_the_batch():
     assert run([1], keyed=False)[0] != run([0, 1, 2], keyed=False)[1]
 
 
+def _random_groups(seed=5, ng=60, nmax=4):
+    rng = np.random.default_rng(seed)
+    n_per = rng.integers(1, 9, ng)
+    gi = np.repeat(np.arange(ng), n_per)
+    m = len(gi)
+    lay = rng.integers(0, nmax, m)
+    pe = rng.uniform(2.0, 60.0, (m, 2)) * (rng.random((m, 2)) > 0.1)
+    t = rng.normal(0.0, 4.0, (m, 1)) + rng.normal(0.0, 1.0, (m, 2))
+    var = rng.uniform(0.0, 20.0, (m, 2))
+    return dict(gi=gi, layer=lay, pe_sides=pe, t_sides=t, var_sides=var, ng=ng, nmax=nmax,
+                thr_g=np.full(ng, 8.0), k_g=rng.integers(2, 4, ng), window_g=rng.uniform(3.0, 10.0, ng),
+                feb=rng.integers(0, 3, m), chain=rng.random(m) < 0.4,
+                key_g=rng.integers(1, 1 << 62, ng).astype(np.uint64))
+
+
+@pytest.mark.parametrize("keyed", [True, False])
+@pytest.mark.parametrize("phase", [0.0, 12.5])
+def test_jax_window_matches_numpy(keyed, phase):
+    """backend "jax" (timewindow_jax): the same samples and window logic, equal up to float rounding; 300 groups
+    span several of numpy's chunks (unkeyed, its rng stream is drawn per chunk)."""
+    pytest.importorskip("jax")
+    a = _random_groups(ng=300)
+    if not keyed:
+        a["key_g"] = None
+    cfg = V.TimeWindowConfig(n_samples=128, feb_phase_ns=phase, offset_sd=0.5 if phase else 0.0)
+    f_np = V.time_window_factor(cfg=cfg, **a)
+    f_jx = V.time_window_factor(cfg=cfg, backend="jax", **a)
+    assert (f_np < 1).sum() > 10
+    np.testing.assert_allclose(f_jx, f_np, rtol=1e-12, atol=1e-14)
+    with pytest.raises(ValueError):
+        V.time_window_factor(cfg=cfg, backend="cuda", **a)
+
+
+def test_jax_window_does_not_depend_on_the_batch():
+    pytest.importorskip("jax")
+    a = _random_groups(seed=9, ng=24)
+    cfg = V.TimeWindowConfig(n_samples=64, feb_phase_ns=12.5)
+    full = V.time_window_factor(cfg=cfg, backend="jax", **a)
+    sub = np.array([3, 17, 5])
+    keep = np.isin(a["gi"], sub)
+    remap = np.full(a["ng"], -1)
+    remap[sub] = np.arange(len(sub))
+    b = dict(a, gi=remap[a["gi"][keep]], layer=a["layer"][keep], pe_sides=a["pe_sides"][keep],
+             t_sides=a["t_sides"][keep], var_sides=a["var_sides"][keep], feb=a["feb"][keep], chain=a["chain"][keep],
+             ng=len(sub), thr_g=a["thr_g"][sub], k_g=a["k_g"][sub], window_g=a["window_g"][sub], key_g=a["key_g"][sub])
+    np.testing.assert_array_equal(V.time_window_factor(cfg=cfg, backend="jax", **b), full[sub])
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_evaluate_time_window_backends_agree(counters, dtype):
+    pytest.importorskip("jax")
+    ctx, mu = _ctx(counters), _muons(3000)
+    tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 2.0), ("B", 2.0)))
+    r = {be: F.evaluate(F.M.Design(), mu, ctx, F.FomConfig(time_window=tw, time_window_backend=be), dtype=dtype)
+         for be in ("numpy", "jax")}
+    assert F.FomConfig().time_window_backend == "auto"
+    assert F.evaluate(F.M.Design(), mu, ctx, F.FomConfig(time_window=tw), dtype=dtype)["inefficiency"] == \
+        r["jax"]["inefficiency"]                                           # auto is jax when installed
+    with pytest.raises(ValueError):
+        F.evaluate(F.M.Design(), mu, ctx, F.FomConfig(time_window=tw, time_window_backend="cuda"), dtype=dtype)
+    assert r["jax"]["inefficiency"] == pytest.approx(r["numpy"]["inefficiency"], rel=1e-12)
+    assert r["jax"]["inefficiency"] > F.evaluate(F.M.Design(), mu, ctx, F.FomConfig(), dtype=dtype)["inefficiency"]
+
+
+def test_jax_keyed_draws_are_the_numpy_ones():
+    """timewindow_jax draws the keyed uniforms bit for bit as veto._keyed_uniform, the normals to an ulp."""
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from crvfastsim.design import timewindow_jax as TJ
+    kk = V._mix(np.arange(1, 40, dtype=np.uint64))
+    s_, sd, j_ = np.meshgrid(np.arange(8, dtype=np.uint64), np.arange(2, dtype=np.uint64),
+                             np.arange(16, dtype=np.uint64), indexing="ij")
+    ctr = (s_ << np.uint64(40)) | (sd << np.uint64(20)) | j_
+    for stream in (0, 2, 3):
+        np.testing.assert_array_equal(np.asarray(TJ._uniform(jnp.asarray(kk), stream, jnp.asarray(ctr))),
+                                      V._keyed_uniform(kk, stream, (8, 2, 16)))
+    np.testing.assert_allclose(np.asarray(TJ._normal(jnp.asarray(kk), 1, jnp.asarray(ctr))),
+                               V._keyed_normal(kk, 1, (8, 2, 16)), rtol=1e-13, atol=1e-13)
+
+
 def test_groups_of_one_track_draw_independent_samples(monkeypatch):
     """Each coincidence group of a track is keyed by the track and its group (the first sector's name), so two groups of
     one muon do not share their jitter and phase samples (shared samples correlate the group factors and bias the

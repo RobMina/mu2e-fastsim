@@ -3,6 +3,7 @@ job body (tables to tmpfs, pinned sample, no GPU) and the results contract, on a
 import dataclasses
 import io
 import json
+import math
 import re
 import shlex
 import subprocess
@@ -375,12 +376,13 @@ def test_below_param(tmp_path):
     with pytest.raises(ValueError):
         KU.validate({**SWAP, "below": "run1"})
     site, ep, kit = make(tmp_path)
-    kit.submit("b1", {**SWAP, "below": "run2_v10"}, [], [])
+    kit.submit("b1", {**SWAP, "below": "run2_v10", "max_muons": 20000}, [], [])
     body = site.body
     assert subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True).returncode == 0
     assert "BELOW_GDML=/path/to/slurm/crv_design_data/geometry/mu2e_run2_v10.gdml" in body
     assert '$BELOW_GDML" | sha256sum -c -' in body and "CRVFS_BELOW_CACHE=$NC" in body
     assert '-B "$(dirname "$BELOW_GDML")"' in body and '--below-gdml "${BELOW_GDML:-}"' in body
+    assert "--below-replicas 16" in body                                   # replicas by default (below_replicas)
     rec = json.loads((kit.out_root.parent / "crv_design" / "b1.json").read_text())
     assert [f["src"] for f in rec["manifest"]["inputs"]["files"]][-1] == KT.BELOW_GDML["run2_v10"]
     site, ep, kit = make(tmp_path / "d")
@@ -391,6 +393,37 @@ def test_below_param(tmp_path):
     assert "BELOW_GDML=" not in site.body and "CRVFS_BELOW_CACHE" not in site.body
     with pytest.raises(ValueError):
         KT.mounted_resources({**SWAP, "below": "run2_v10"}, dict)
+
+
+def test_below_replicas_resources():
+    """below_replicas points get the replica memory and time measured with block scoring (memory nearly flat in the
+    muons) for their muons, at any sample size; below_replicas 0 keeps the base request."""
+    from crvfastsim.design import fom as F
+    assert KT.BELOW_BLOCK == F.BLOCK_MUONS
+    base = KU.CrvDesignJob.resources(KU.validate({**P}))
+    assert KU.CrvDesignJob.resources(KU.validate({**P, "below": "run2_v10", "below_replicas": 0})) == base
+    dev = {**P, "below": "run2_v10", "sample": "run2_ce_entry_dev10m_v1"}
+    for n, gb, minutes in ((30000, 6.7, 10.6), (120000, 8.8, 50.5)):            # measured cold jobs
+        r = KU.CrvDesignJob.resources(KU.validate({**dev, "max_muons": n}))
+        assert r.mem_gb == math.ceil(1.5 * (1.5 + 0.9 * 5 + 0.025 * n / 1000))
+        assert r.mem_gb >= 1.5 * gb and r.minutes >= 1.5 * minutes
+    r = KU.CrvDesignJob.resources(KU.validate({**P, "below": "run2_v10"}))          # proxy sample, 18,287 muons
+    assert r.minutes == max(base.minutes, math.ceil(1.5 * 50 * 18287 / 60000 + 5)) and r.minutes > 1.5 * 14.7
+    s = KU.CrvDesignJob.resources(KU.validate({**SWAP, "below": "run2_v10", "max_muons": 20000}))
+    assert s.mem_gb >= 1.5 * 6.5 and s.minutes >= 1.5 * 15.0                    # measured swap
+    assert s.mem_gb == max(KT.RESOURCES_SWAP["mem_gb"], math.ceil(1.5 * (1.5 + 4.5 + 2.5 * 0.025 * 20 + 0.5)))
+    assert s.minutes == math.ceil(1.5 * 2 * 50 * 20000 / 60000 + 5)
+    full = KU.CrvDesignJob.resources(KU.validate({**SWAP, "below": "run2_v10"}))  # 885k muons: no cap
+    assert full.mem_gb == math.ceil(1.5 * (1.5 + 4.5 + 2.5 * 0.025 * 885.295 + 0.5))
+    assert full.minutes == math.ceil(1.5 * 2 * 50 * 885295 / 60000 + 5)
+    t = KU.CrvDesignJob.resources(KU.validate({**TRI, "below": "run2_v10", "sample": "run2_ce_entry_dev10m_v1",
+                                               "max_muons": 30000}))
+    assert t.mem_gb >= math.ceil(1.5 * (1.5 + 9.0 + 0.75)) and t.minutes == math.ceil(1.5 * 2 * 50 * 30000 / 60000 + 5)
+
+
+def test_sample_tables_agree():
+    """Every sample has a file, a checksum and a muon count."""
+    assert set(KT.SAMPLES) == set(KT.SAMPLE_MUONS) == set(KT.SAMPLE_SHA256)
 
 
 def test_uva_resources_by_profile_placement_and_window():
