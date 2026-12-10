@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from hepsimkernels import ehelix_jax as HJ, msc_jax as MJ
 from mu2efastsim import eloss, eloss_jax
 
 from . import fieldmap, geometry
@@ -58,52 +59,10 @@ class State(NamedTuple):
     nfoil: object   # (N,) int: foil crossings
 
 
-def _deriv(fm, x, u, kq):
-    return u, kq[:, None] * jnp.cross(u, fieldmap.field(fm, x))
-
-
-def _rk4(fm, x, u, kq, h):
-    k1x, k1u = _deriv(fm, x, u, kq)
-    k2x, k2u = _deriv(fm, x + 0.5 * h * k1x, u + 0.5 * h * k1u, kq)
-    k3x, k3u = _deriv(fm, x + 0.5 * h * k2x, u + 0.5 * h * k2u, kq)
-    k4x, k4u = _deriv(fm, x + h * k3x, u + h * k3u, kq)
-    xn = x + h / 6 * (k1x + 2 * k2x + 2 * k3x + k4x)
-    un = u + h / 6 * (k1u + 2 * k2u + 2 * k3u + k4u)
-    return xn, un / jnp.linalg.norm(un, axis=1, keepdims=True)
-
-
-def _orthonormal(u):
-    a = jnp.where(jnp.abs(u[:, 2:3]) < 0.9, jnp.array([0.0, 0.0, 1.0]), jnp.array([1.0, 0.0, 0.0]))
-    e1 = jnp.cross(u, a)
-    e1 = e1 / jnp.linalg.norm(e1, axis=1, keepdims=True)
-    return e1, jnp.cross(u, e1)
-
-
 def _layer(key, mat_c, x0_mm, p, u, length, active, prm):
-    """Energy loss in slices and one Highland kick for lanes crossing a layer of `length` mm; returns (p, u, stopped)."""
-    kl, km = jax.random.split(key)
-    dl = length / prm.n_slices
-    pk = p
-    for s in range(prm.n_slices):
-        loss = eloss_jax._sample(jax.random.fold_in(kl, s), mat_c, pk, dl, prm.tcut, jnp.asarray(eloss.MMU))
-        tk = jnp.sqrt(pk * pk + eloss.MMU ** 2) - eloss.MMU - loss
-        tk = jnp.maximum(tk, 0.0)
-        pk = jnp.sqrt(tk * (tk + 2 * eloss.MMU))
-    tk_out = jnp.sqrt(pk * pk + eloss.MMU ** 2) - eloss.MMU
-    stopped = active & (tk_out < T_STOP)
-    p_new = jnp.where(active, pk, p)
-    if prm.msc:
-        pm = jnp.sqrt(jnp.maximum(p * p_new, 1.0))            # geometric mean momentum over the layer
-        e = jnp.sqrt(pm * pm + eloss.MMU ** 2)
-        beta = pm / e
-        xx = jnp.maximum(jnp.minimum(length, 1e6) / x0_mm, 1e-12)
-        th0 = 13.6 / (beta * pm) * jnp.sqrt(xx) * (1 + 0.038 * jnp.log(xx / beta ** 2))
-        g = jax.random.normal(km, (p.shape[0], 2), jnp.float64) * th0[:, None]
-        e1, e2 = _orthonormal(u)
-        un = u + g[:, :1] * e1 + g[:, 1:] * e2
-        un = un / jnp.linalg.norm(un, axis=1, keepdims=True)
-        u = jnp.where((active & ~stopped)[:, None], un, u)
-    return p_new, u, stopped
+    """Energy loss in slices and one Highland kick for lanes crossing a layer of `length` mm (hepsimkernels
+    msc_jax.thin_layer); returns (p, u, stopped)."""
+    return MJ.thin_layer(key, mat_c, x0_mm, p, u, length, active, prm.n_slices, prm.tcut, prm.msc, eloss.MMU, T_STOP)
 
 
 _CACHE = {}
@@ -138,7 +97,7 @@ def _build(geom, prm, chunk):
         key, kl = jax.random.split(key)
         alive = st.fate == 0
         kq = K_LORENTZ * st.q / jnp.maximum(st.p, 1e-3)
-        xn, un = _rk4(fm, st.x, st.u, kq, h)
+        xn, un, _ = HJ.rk4(partial(fieldmap.field, fm), st.x, st.u, kq, jnp.full(st.p.shape, h, st.x.dtype))
         xn = jnp.where(alive[:, None], xn, st.x)
         un = jnp.where(alive[:, None], un, st.u)
         z0, z1 = st.x[:, 2], xn[:, 2]

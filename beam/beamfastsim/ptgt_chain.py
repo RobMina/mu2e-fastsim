@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from mu2efastsim import ehelix
+
 from beamfastsim import ptgt_device as D
 
 C_MM_NS = 299.792458
@@ -140,22 +142,6 @@ def slab_cross(sbank, mat, pdg, p, u, thickness, rng, n_sub=SLAB_SUBSTEPS):
     un = D.rotate_secondaries(np.stack([np.sin(th), np.zeros(p.size), np.cos(th)], 1), u, rng.random(p.size) * 2 * np.pi)
     un /= np.linalg.norm(un, axis=1, keepdims=True)
     return pn, un, absorbed | stopped
-
-
-def _rk4(xx, u, p, q, h, bfield):
-    """One RK4 step of length h for unit directions u (du/ds = K q / p u x B)."""
-    k = K_FIELD * q / p
-
-    def f(xp, up):
-        return up, k[:, None] * np.cross(up, bfield(xp))
-
-    x1, u1 = f(xx, u)
-    x2, u2 = f(xx + 0.5 * h[:, None] * x1, u + 0.5 * h[:, None] * u1)
-    x3, u3 = f(xx + 0.5 * h[:, None] * x2, u + 0.5 * h[:, None] * u2)
-    x4, u4 = f(xx + h[:, None] * x3, u + h[:, None] * u3)
-    xn = xx + h[:, None] / 6.0 * (x1 + 2 * x2 + 2 * x3 + x4)
-    un = u + h[:, None] / 6.0 * (u1 + 2 * u2 + 2 * u3 + u4)
-    return xn, un / np.linalg.norm(un, axis=1, keepdims=True)
 
 
 def _two_body(M, m1, m2, n, rng):
@@ -443,7 +429,7 @@ def run(bank, target, bfield, env, prim, rng, st=Stepping(), enclosure=None, sla
             xn, un = x0v + hv[:, None] * L["u"][i], L["u"][i].copy()
             if np.any(ch):
                 c = np.flatnonzero(ch)
-                xn[c], un[c] = _rk4(x0v[c], L["u"][i[c]], L["p"][i[c]], q[i[c]], hv[c], bfield)
+                xn[c], un[c] = ehelix.rk4(x0v[c], L["u"][i[c]], L["p"][i[c]], q[i[c]], bfield, hv[c])
             # target re-entry along the chord
             if np.any(near):
                 nn = np.flatnonzero(near)
