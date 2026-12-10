@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import awkward as ak
 import numpy as np
+from hepsimbench.paired import paired_ratio
 from scipy.special import pdtr
 
 from .. import tables as T
@@ -63,12 +64,11 @@ def read_stock(paths):
 
 
 def _ratio(a, b):
-    """Ratio of sums of paired samples a, b with its delta-method standard error."""
-    sa, sb, n = float(a.sum()), float(b.sum()), len(a)
-    if n < 2 or sb <= 0:
+    """Ratio of sums of paired samples a, b with its delta-method standard error (hepsimbench.paired.paired_ratio)."""
+    if len(a) < 2 or float(b.sum()) <= 0:
         return float("nan"), float("nan")
-    r = sa / sb
-    return r, float(np.std(a - r * b, ddof=1) * np.sqrt(n) / sb)
+    q = paired_ratio(b, a)
+    return q["ratio"], q["ratio_se"]
 
 
 def compare(stock, design=M.Design(), ctx=None, cfg=F.FomConfig(), dtype=np.float64, sectors=None):
