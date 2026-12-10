@@ -247,7 +247,7 @@ def test_groups_of_one_track_draw_independent_samples(monkeypatch):
     real = V.time_window_factor
 
     def spy(*a, **k):
-        seen.append(np.array(a[-1]))
+        seen.append(np.array(a[13]))                     # key_g
         return real(*a, **k)
 
     monkeypatch.setattr(V, "time_window_factor", spy)
