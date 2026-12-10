@@ -122,7 +122,8 @@ def _type_limits(G, cfg):
     return out
 
 
-DENSE_CLUSTER_MAX = 6000   # _find_clusters: hits up to which the adjacency is one dense matrix
+DENSE_CLUSTER_MAX = 6000   # _find_clusters: hits up to which the adjacency is one dense (boolean) matrix
+ADJ_BLOCK = 512            # _find_clusters: rows of the adjacency built at a time
 
 
 def _find_clusters(hits, max_dt, opposite=False, dt_opp=0.0):
@@ -137,12 +138,17 @@ def _find_clusters(hits, max_dt, opposite=False, dt_opp=0.0):
     x = np.array([h["x"] for h in hits], float)
     t = np.array([h["t"] for h in hits], float)
     md = np.array([h["maxd"] for h in hits], float)
-    mt = np.full((n, n), float(max_dt))
-    if opposite:
-        side = np.array([h["side"] for h in hits])
-        mt = np.where(side[:, None] != side[None, :], max_dt + dt_opp, mt)
-    adj = (np.abs(x[:, None] - x[None, :]) <= np.maximum(md[:, None], md[None, :])) & \
-          (np.abs(t[:, None] - t[None, :]) < mt)
+    side = np.array([h["side"] for h in hits]) if opposite else None
+    adj = np.empty((n, n), bool)
+    for a in range(0, n, ADJ_BLOCK):                # row blocks: float temporaries stay [ADJ_BLOCK, n]
+        r = slice(a, min(a + ADJ_BLOCK, n))
+        blk = np.abs(x[r, None] - x[None, :]) <= np.maximum(md[r, None], md[None, :])
+        dtb = np.abs(t[r, None] - t[None, :])
+        if opposite:
+            blk &= np.where(side[r, None] != side[None, :], dtb < max_dt + dt_opp, dtb < max_dt)
+        else:
+            blk &= dtb < max_dt
+        adj[r] = blk
     from scipy.sparse.csgraph import connected_components
     _, lab = connected_components(adj, directed=False)
     by = np.argsort(lab, kind="stable")             # hits of each component, in collection order

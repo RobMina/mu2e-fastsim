@@ -9,6 +9,7 @@ coincidence refers to that row.
 from __future__ import annotations
 
 import argparse
+import os
 
 import numpy as np
 
@@ -100,7 +101,7 @@ def save(path, s):
 
 def load(path):
     """Inverse of save; several paths are concatenated with event rows offset (each skim numbers rows from 0)."""
-    paths = [path] if isinstance(path, str) else list(path)
+    paths = [path] if isinstance(path, (str, os.PathLike)) else list(path)
     parts, ev0 = [], 0
     for p in paths:
         d = np.load(p, allow_pickle=False)

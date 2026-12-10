@@ -100,18 +100,42 @@ adds that material as the stock tier-1 chain sees it (`transport.load_below`): t
 the CRV bars' box plus a margin, CRV volumes excluded; materials without fastsim constants are built from their GDML
 `<material>` block (density, mean excitation energy, element fractions) instead of the stock loader's concrete. It does not depend on
 the design, so it is built once per sample and cached (`$CRVFS_BELOW_CACHE` or the nominal cache dir). Two modes:
-- `range` (default): the material along each straight line in 500 mm steps, each material at its centroid
-  (`below.build_world`), joins the stack in the same range-out chain: a muon that stops in the concrete between two
-  sectors fires only the sectors before it, and one that stops before the CE-like region is not counted. No
-  scattering.
-- `replicas` (`--below-replicas R`): muons whose line meets enough material get R material-only transports with
-  straggled loss and Highland scattering at each step's x/X0 centroid (`below.transport_replicas`, as
+- `replicas` (default, `--below-replicas R`, R = 16): muons whose line meets enough material get R material-only
+  transports with straggled loss and Highland scattering at each step's x/X0 centroid (`below.transport_replicas`, as
   `transport.scattered_crossings` treats a gap); every design scores the replicas as extra lines, and a muon's P_miss
-  is the mean over its live replicas. R times the lines of those muons: for studies of the scattering.
+  is the mean over its live replicas. Scattering moves lines onto counters they missed and, more often in Run 2, off
+  counters at sector edges. Toggles (`BelowConfig`): `affect` "material" (default: lines whose straight path loses at
+  least `f_min` of their range or scatters by at least `sy_min_mm`) or "all"; `tubes` (default off) adds the tube and
+  polycone shells of the DS region (`tube_skip` drops the straws, wires and calorimeter) at about 14 times the replica
+  build cost, with no significant change in the coincidence; `step_mm` 500 (250 changes nothing significant).
+- `range` (`--below-replicas 0`): the material along each straight line in 500 mm steps, each material at its
+  centroid (`below.build_world`), joins the stack in the same range-out chain: a muon that stops in the concrete
+  between two sectors fires only the sectors before it, and one that stops before the CE-like region is not counted.
+  No scattering.
+`FomConfig.crossings_backend` "jax" finds the bar crossings of the lines and replica segments on the JAX device
+(`segments_jax`: slab and time window per sector on the device, exact rows rebuilt on the host); it gives the same
+rows as "numpy" (`veto.sector_crossings`) in float32 and float64. The default "auto" uses jax for replicas when JAX is installed (crossings
+about 8x (float64) to 16x (float32) faster on one CPU core, the whole replica scoring about 1.7x) and numpy for
+straight lines (no gain). `FomConfig.time_window_backend` "jax" (the default "auto" when JAX is installed; numpy without it) runs the finder's time window
+(`veto.time_window_factor`) on the device (`timewindow_jax`): each group's keyed time samples (the same splitmix64
+draws as the host) for its own candidate slots, the window search and the hit-pattern sum, groups bucketed by their
+candidate count. It equals "numpy" up to float rounding (in practice the same P_miss) and does not depend on the
+batch; about 2x faster on straight lines and 4x on replicas (one CPU core). Replica scoring is then shared between
+the crossings, the stack, the light and the time window.
 `rank` keeps the boolean live flag (live weight >= 0.5).
 Kit param `below` (UVA route): empty = no material; `run2_v10` = the stock Run 2 GDML at
 `<crv_design data>/geometry/mu2e_run2_v10.gdml` (`kit_task.BELOW_GDML`), sha256-pinned at submit like the sample;
-the job caches the world path beside the nominal cache, so a campaign builds it once (mode range only).
+kit param `below_replicas` (default 16; 0 = mode range) sets the replicas, and the job caches them (or the world
+path) beside the nominal cache, so a campaign builds them once. Scoring runs in blocks of `FomConfig.block_muons`
+muons (default 5,000; 0 = all at once): crossings, stack, light and P_miss of one block at a time, joined per muon.
+Every per-muon value depends on the muon alone (its own time-sample keys, stack weights and replicas), so the result is
+the one-call result exactly, and memory no longer grows with the sample beyond the stored replicas and per-muon results
+(about 15 MB per 1,000 muons of replica segments at R = 16; 25 MB per 1,000 muons measured in all). The replica build likewise transports 50,000 affected muons at a time (`below.BUILD_BLOCK`;
+block i > 0 draws from the stream (seed, i), so a sample of one block keeps its replicas and cache key). A replica
+point's request comes from measured kit jobs (`kit_task.below_resources`: about 1.5 GB + 0.9 GB per 1,000 muons of a
+block + 25 MB per 1,000 muons of the sample, and up to 50 ms per muon cold, with 1.5x headroom; prisms twice the block
+term and time; a swap +0.5 GB, 1.5x the per-muon term for its copy of the rescored muons' replicas, and twice the
+time). The time still grows with the muons.
 The P_coinc of a sector also carries the finder's slope window and minimum cluster PE (`veto.finder_factor`). The slope
 windows are Offline's per sector (`prolog_v11`, set for the stock 42 mm layer offset; T3 is -4 to 3 where T4/T5
 are -6 to 6). `FomConfig.slope_windows` (kit param `slope_windows`, e.g. `T3=-6:6`) replaces a stock sector's window,

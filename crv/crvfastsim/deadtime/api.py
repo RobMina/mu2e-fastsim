@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 
 import numpy as np
 
@@ -23,7 +24,7 @@ RUNG_DEFAULT = "qualB"
 
 def load_calibration(cal, rung=RUNG_DEFAULT):
     """A schema-2 (or schema-1) calibration dict from a dict or JSON path; scan outputs give the block of ``rung``."""
-    if isinstance(cal, str):
+    if isinstance(cal, (str, os.PathLike)):
         with open(cal) as f:
             cal = json.load(f)
     if "calibration" in cal and isinstance(cal["calibration"], dict):

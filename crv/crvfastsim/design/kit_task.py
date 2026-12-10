@@ -75,6 +75,7 @@ the re-tiling); with a deadtime calibration also DEADTIME_METRICS.
 """
 from __future__ import annotations
 
+import math
 import re
 
 # static names only: the kit process imports this module without numpy
@@ -127,7 +128,7 @@ _MODULE = re.compile(r"^[A-Za-z][A-Za-z0-9]*\.m[0-9]+$")
 FIXED = (("absorber_material", "profile", "interlock", "table_mode",
          "sample", "dtype", "pe_scale", "kappa", "f_acc", "beta", "aging_c1", "aging_ref",
          "max_muons") + tuple(COST_WEIGHTS) + PLACE + ("coinc_groups", "time_window") + tuple(WINDOW_SECTORS)
-         + ("slope_windows", "below", "deadtime_calibration", "deadtime_rung"))
+         + ("slope_windows", "below", "below_replicas", "deadtime_calibration", "deadtime_rung"))
 PARAMS = KNOBS + FIXED + SWAP
 DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "interlock": "",
             "table_mode": "",
@@ -137,15 +138,19 @@ DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "i
             "place_clearance": 3.0, "place_max_trim": 120.0, "place_max_shift": 500.0, "place_tie_walls": 0,
             "place_offset_ends": "", "place_remedies": "",
             "coinc_groups": "", "time_window": "", **{k: "" for k in WINDOW_SECTORS}, "slope_windows": "",
-            **{k: "" for k in SWAP}, "below": "",
+            **{k: "" for k in SWAP}, "below": "", "below_replicas": 16,
             "deadtime_calibration": "", "deadtime_rung": "qualB"}
 # file names under the endpoint's crv_design data dir: generated lines (v1) or CRV-entry states (design.sample);
 # dev10m/dev60m: device CRY Run 2 + device overburden (design.device_sample, float64), 10M / 60M CRY events
 SAMPLES = {"run2_ce_proxy_v1": "run2_ce_proxy_v1.npz", "run2_ce_entry_v1": "run2_ce_entry_v1.npz",
            "run2_ce_entry_dev10m_v1": "run2_ce_entry_dev10m_v1.npz", "run2_ce_entry_dev60m_v1": "run2_ce_entry_dev60m_v1.npz"}
-# the material between the MSC plane and the bars (FomConfig.below, mode range): param below names the geometry, a GDML
-# file under the endpoint's crv_design data dir (UVA route only); empty = straight lines below the plane
+# the material between the MSC plane and the bars (FomConfig.below, scattered replicas): param below names the geometry,
+# a GDML file under the endpoint's crv_design data dir (UVA route only); empty = straight lines below the plane
 BELOW_GDML = {"run2_v10": "geometry/mu2e_run2_v10.gdml"}
+BELOW_REPLICAS = 16   # replicas per affected muon (below.REPLICAS; kept here so the CLI does not import below)
+# muons per sample (the muon count a below_replicas point scores: its resources, below_resources)
+SAMPLE_MUONS = {"run2_ce_proxy_v1": 18287, "run2_ce_entry_v1": 14968, "run2_ce_entry_dev10m_v1": 147863,
+                "run2_ce_entry_dev60m_v1": 885295}
 # sha256 of each sample file, for the mounted (EAF) route, which has no endpoint shell to fingerprint it at submit:
 # the job checks its file against this pin (the Slurm route pins the fingerprint it takes at submit instead)
 SAMPLE_SHA256 = {"run2_ce_proxy_v1": "d89093f32a1b0b9104d8d5c2c6718f975bf90f97fb1be65761e5d74b1cd10868",
@@ -168,6 +173,20 @@ TABLES = tuple(f"LookupTable_{t}" for t in ("1045_1", "1550_1", "2100_1", "2370_
 RESOURCES = dict(cores=2, mem_gb=8, gpus=0, gpu_type="", minutes=30)
 # prisms carry twice the counters: float64 scoring of the 885k-muon sample peaked at 13.5 GB (G1, 2026-12-01)
 RESOURCES_TRIANGLE = dict(RESOURCES, mem_gb=18)
+# below-plane replicas (below, below_replicas > 0): measured on 2 cores, R16, sector_type groups, stock time window,
+# float64, a cold job (it builds the replicas; later jobs load them), muons scored in blocks of fom.BLOCK_MUONS:
+# peak 6.7 GB / 10.6 min (30,000 entry muons), 8.8 GB / 50.5 min (120,000), swap 6.5 GB / 15.0 min (20,000); one
+# call over all muons had peaked at 24.5 GB (30,000). Memory ~1.5 GB + 0.9 GB per 1k muons of one block + 25 MB per
+# 1k muons of the sample (the stored replicas and per-muon results), time up to 50 ms per muon (14.7 min for 18,287
+# proxy lines); requested with 1.5x headroom, prisms (twice the counters, not measured) at twice the block term and
+# time. A swap rescores the muons of the swapped envelopes from a copy of their replicas (swap.evaluate _sub): +0.5 GB
+# and 1.5x the per-1k-muon term for the copy and its temporaries, and twice the time (45 ms per muon measured for
+# 20,000 entry muons; larger swaps and proxy swaps not measured).
+BELOW_GB = (1.5, 0.9, 0.025, 0.5, 1.5)   # GB: base, per 1k muons of a block, per 1k muons of the sample, swap extra,
+                                         # swap copy (times the per-1k-muon term)
+BELOW_BLOCK = 5000                  # fom.BLOCK_MUONS
+BELOW_MS_PER_MUON = 50.0
+BELOW_SWAP_TIME = 2.0
 # a swap scores the stock CRV on the whole sample, then the muons crossing the swapped envelopes again
 RESOURCES_SWAP = dict(RESOURCES, mem_gb=16)
 # placed or time-windowed rectangles on the 885k-muon sample: R3 placed scoring (no window) peaked at 10.5 GB and the
@@ -186,7 +205,7 @@ BODY = ('MU=@sample_path@\n'
         + " --windows " + " ".join(f"{k}=@p_{k}@" for k in WINDOW_SECTORS)
         + " --slope-windows @p_slope_windows@"
         + " --swap " + " ".join(f"{k}=@p_{k}@" for k in SWAP)
-        + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}" --below-gdml "${BELOW_GDML:-}"'
+        + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}" --below-gdml "${BELOW_GDML:-}" --below-replicas @p_below_replicas@'
         + ' --deadtime-calibration "${DTC:-}" --deadtime-rung @p_deadtime_rung@'
         + ' > "$M2FS_OUT/point.txt" 2>&1 || { tail -20 "$M2FS_OUT/point.txt"; exit 6; }\n'
         'tail -c 400 "$M2FS_OUT/point.txt"\n')
@@ -382,12 +401,40 @@ def coincidence_groups(mode, counters):
     return fom.sector_type_groups(counters)
 
 
-def below_config(gdml, replicas=0):
+def below_config(gdml, replicas=BELOW_REPLICAS):
     """fom.FomConfig.below from --below-gdml / --below-replicas: None when no GDML is given."""
     if not gdml:
         return None
     from . import below as BL
     return BL.config(gdml, replicas)
+
+
+def below_muons(p):
+    """Muons a point scores: its sample's, or max_muons when smaller."""
+    n = SAMPLE_MUONS[p["sample"]]
+    m = int(p.get("max_muons") or 0)
+    return n if m <= 0 else min(m, n)
+
+
+def _prisms(p):
+    return p.get("profile") == "triangle" or bool(p.get("swap_modules") and p.get("rep_profile") == "triangle")
+
+
+def below_replicas_on(p):
+    return bool(p.get("below")) and int(p.get("below_replicas") or 0) > 0
+
+
+def below_resources(p, base):
+    """The request of a below_replicas point: base raised to the measured replica memory and cold-job time (with 1.5x
+    headroom) for its muons (below_muons), scored in blocks of BELOW_BLOCK."""
+    k = 2.0 if _prisms(p) else 1.0
+    n = below_muons(p)
+    swap = bool(p.get("swap_modules"))
+    gb0, gb_block, gb_mu, gb_swap, swap_copy = BELOW_GB
+    mem = math.ceil(1.5 * (gb0 + k * gb_block * min(n, BELOW_BLOCK) / 1000 + gb_mu * n / 1000
+                           + ((gb_swap + swap_copy * gb_mu * n / 1000) if swap else 0.0)))
+    minutes = math.ceil(1.5 * k * (BELOW_SWAP_TIME if swap else 1.0) * BELOW_MS_PER_MUON * n / 60_000 + 5)
+    return dict(base, mem_gb=max(base["mem_gb"], mem), minutes=max(base["minutes"], minutes))
 
 
 def time_window(mode, pairs):
@@ -497,9 +544,9 @@ def run(argv=None):
                    help="native tables: optical-model scale (default optics.V6_OVER_CURRENT)")
     p.add_argument("--below-gdml", default="", help="model the material between the MSC plane and the bars "
                    "(FomConfig.below) from this GDML; empty = straight lines below the plane")
-    p.add_argument("--below-replicas", type=int, default=0, help="with --below-gdml: 0 = the material on the straight "
-                   "lines as range-out (mode range); R > 0 = R scattered replica tracks per affected muon "
-                   "(mode replicas)")
+    p.add_argument("--below-replicas", type=int, default=BELOW_REPLICAS,
+                   help="with --below-gdml: R > 0 = R scattered replica tracks per affected muon (mode replicas, the "
+                   "default); 0 = the material on the straight lines as range-out, no scattering (mode range)")
     p.add_argument("--swap", nargs="*", default=[], help="module swap params KEY=VALUE (swap_modules, n_swap, rep_*)")
     a = p.parse_args(argv)
     sw = swap_dict(a.swap)

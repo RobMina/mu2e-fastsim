@@ -41,15 +41,45 @@ def test_stock_rates_and_intensity():
 @pytest.mark.parametrize("mode", ["randomReplace", "sequential"])
 def test_draw_overlays_whole_donor_events(mode):
     rng = np.random.default_rng(2)
-    pools = {s: [_pool(s, rng.integers(0, 4, 50), rng), _pool(s, rng.integers(0, 3, 30), rng)] for s in M.STREAMS}
+    pools, blk_size, blk_stream, bar_blk = {}, [], [], []
+    for js, s in enumerate(M.STREAMS):
+        pools[s] = []
+        for hi, nev in ((4, 50), (3, 30)):
+            lengths = rng.integers(1, hi, nev)                 # no empty donor: every drawn donor leaves steps
+            p = _pool(s, lengths, rng)
+            p.steps["bar"] = p.steps["bar"] + len(bar_blk)    # bars unique over all pools
+            bar_blk += list(len(blk_size) + np.repeat(np.arange(nev), lengths))
+            blk_size += list(lengths)
+            blk_stream += [js] * nev
+            pools[s].append(p)
+    blk_size, blk_stream, bar_blk = np.array(blk_size), np.array(blk_stream), np.array(bar_blk)
     law = M.StockLaw(extended_mean=2e5, cut_max=2e6)
-    steps, inten, mult, cur = M.draw(pools, 25, rng, law, M.Approximations(pool_mode=mode))
-    assert len(inten) == 25 and mult.shape == (25, 4)
-    assert np.all(np.diff(steps["event"]) >= 0) and steps["event"].max() < 25
+    n = 25
+    steps, inten, mult, cur = M.draw(pools, n, rng, law, M.Approximations(pool_mode=mode))
+    assert len(inten) == n and mult.shape == (n, 4) and mult.sum() > 0
+    assert np.all(np.diff(steps["event"]) >= 0) and steps["event"].max() < n
     for k in (*M.CRV_FIELDS, "pdg", "run", "subrun"):
         assert len(steps[k]) == len(steps["event"])
-    # each donor contributes all its steps: bars (unique per pool) appear in whole donor blocks
+    # each donor contributes all its steps: per (event, donor) every bar of the donor appears equally often
+    ev, bar = np.asarray(steps["event"], np.int64), np.asarray(steps["bar"], np.int64)
+    blk = bar_blk[bar]
+    nb, nbar = len(blk_size), len(bar_blk)
+    keys, cnt = np.unique(ev * nb + blk, return_counts=True)
+    assert np.all(cnt % blk_size[keys % nb] == 0)
+    copies = dict(zip(keys.tolist(), (cnt // blk_size[keys % nb]).tolist()))
+    bk, bc = np.unique(ev * nbar + bar, return_counts=True)
+    assert all(c == copies[int(k // nbar) * nb + int(bar_blk[k % nbar])] for k, c in zip(bk, bc))
+    # and the donors drawn per event and stream are the stock multiplicities
+    nd = np.zeros((n, 4), np.int64)
+    np.add.at(nd, (keys // nb, blk_stream[keys % nb]), cnt // blk_size[keys % nb])
+    np.testing.assert_array_equal(nd, mult)
     assert set(cur) == (set(M.STREAMS) if mode == "sequential" else set())
+
+
+def test_key_range():
+    assert M._key([[1, 2, 3]])[0] == (1 << 42) | (2 << 21) | 3
+    with pytest.raises(ValueError):
+        M._key([[1, 1 << 21, 3]])
 
 
 def test_event_timing_matches_stock_marker():

@@ -111,8 +111,9 @@ def select(tracks, events, sel=Selection()):
         keep &= np.bincount(ev[up], minlength=n) == 0
     rows = np.flatnonzero(keep)
     first = np.full(n, -1, np.int64)
-    idx = np.flatnonzero(ok)[::-1]          # reversed so the first passing track of each event wins
-    first[ev[idx]] = idx
+    idx = np.flatnonzero(ok)
+    u, i0 = np.unique(ev[idx], return_index=True)   # the first passing track of each event
+    first[u] = idx[i0]
     return rows.astype(np.int64), t[first[rows]].astype(np.float64)
 
 
@@ -169,7 +170,9 @@ def deadtime(rows, t_trk, coinc, rule, sector_names, dtype=np.float64):
     rows [m]: selected event rows (coinc["ev"] uses the same numbering); t_trk [m]: their track times.
     coinc: dict of per-coincidence arrays ev, sector (index into sector_names, -1 unknown), k, time, tstart, tend,
     pe, nhits, pe_layer [n, 4], pe_side [n, 8] (index layer * 2 + side, as EventNtuple sidePEsPerLayer).
-    Returns dict(total, err, n, n_vetoed, n_removed, sector {name: fraction}, sector_err, sector_coinc_per_event)."""
+    Returns dict(total, err, n, n_vetoed, n_removed, n_veto_coinc_unassigned, sector {name: fraction}, sector_err,
+    sector_coinc_per_event). n_veto_coinc_unassigned: vetoing coincidences with sector -1 (no sector box within reach);
+    they veto under every rung and skip the sector_pe threshold, so a large count flags a geometry problem."""
     dt = np.dtype(dtype).type
     ok, qfail = coinc_pass(coinc, rule, sector_names, dtype)
     n_all = int(np.max(rows) + 1) if len(rows) else 0
@@ -188,7 +191,7 @@ def deadtime(rows, t_trk, coinc, rule, sector_names, dtype=np.float64):
     d = np.zeros(len(cev), dtype)
     d[insel] = ttrk[cs[insel]] - tc[insel]
     veto = ok & insel & (d > dt(rule.window[0])) & (d < dt(rule.window[1]))
-    veto &= alive[np.where(insel, cs, 0)]
+    veto[veto] = alive[cs[veto]]                    # no index into alive when no event is selected
     vev = np.zeros(m, bool)
     vev[cs[veto]] = True
     nkeep = int(alive.sum())
@@ -201,7 +204,8 @@ def deadtime(rows, t_trk, coinc, rule, sector_names, dtype=np.float64):
     ncs = np.bincount(sec[vs], minlength=nsec)
     tot = nv / nkeep if nkeep else float("nan")
     out = dict(total=tot, err=float(np.sqrt(tot * (1 - tot) / nkeep)) if nkeep else float("nan"), n=nkeep,
-               n_vetoed=nv, n_removed=m - nkeep, sector={}, sector_err={}, sector_coinc_per_event={})
+               n_vetoed=nv, n_removed=m - nkeep, n_veto_coinc_unassigned=int((veto & (sec < 0)).sum()),
+               sector={}, sector_err={}, sector_coinc_per_event={})
     for s, name in enumerate(sector_names):
         f = per[s] / nkeep if nkeep else float("nan")
         out["sector"][name] = float(f)

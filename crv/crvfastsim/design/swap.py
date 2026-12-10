@@ -546,17 +546,36 @@ def slot_view(sw, base):
 
 
 def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either"):
-    """P_miss per muon of a swapped (or stock: Swapped with no pseudo-sectors) design, as fom._score computes it;
-    ``mixed``: the search of pseudo-sectors not grouped with their parent (module docstring)."""
+    """P_miss per muon of a swapped (or stock: Swapped with no pseudo-sectors) design, as fom._score computes it, in
+    blocks of cfg.block_muons muons; ``mixed``: the search of pseudo-sectors not grouped with their parent (module
+    docstring)."""
     if mixed not in MIXED:
         raise ValueError(f"mixed must be one of {MIXED}")
+    parts = []
+    for b in F.muon_blocks(len(muons["p"]), cfg.block_muons):
+        sc = _score_block(sw, F.sub_muons(muons, b), ctx, cfg, dtype, ref_prism, mixed)
+        if len(sc.idx):
+            sc.idx[:, 0] += b.start
+        parts.append(sc)
+    if len(parts) == 1:
+        return parts[0]
+    lw = None
+    if any(sc.lw is not None for sc in parts):  # one block with replicas: live weights for all (as one call gives)
+        lw = np.concatenate([sc.lw if sc.lw is not None else (~sc.stopped).astype(float) for sc in parts])
+    return Scored(np.concatenate([sc.pm for sc in parts]), np.concatenate([sc.stopped for sc in parts]),
+                  np.concatenate([sc.top for sc in parts]), np.concatenate([sc.idx for sc in parts]),
+                  parts[0].names, lw)
+
+
+def _score_block(sw, muons, ctx, cfg, dtype, ref_prism, mixed):
+    """score on one block of muons."""
     dg = sw.dg
     ctx = context(ctx, sw)
     grp = groups(sw, cfg.coincidence_groups)
     parent = {n_: p["parent"] for n_, p in sw.pseudo.items()}   # slope windows: a pseudo-sector takes its parent's
     o1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_o1)
     tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
-    idx, pos = BL.crossings(dg, tv, dtype)
+    idx, pos = BL.crossings(dg, tv, dtype, cfg.crossings_backend)
     rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range)   # the stack: rows reached, sub-tracks
     idx_u = idx[rc.uniq]
     lines = muons if tv.straight else dict(origin=tv.origin, direction=tv.direction)
@@ -578,7 +597,7 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
                      if cfg.finder_cuts else None,
                      V.group_index(names, grp),
                      None if tw is None else F.timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, grp, tw,
-                                                             cfg.prism_finder_positions, tkey))
+                                                             cfg.prism_finder_positions, tkey, cfg.time_window_backend))
     sv = slot_view(sw, cfg.coincidence_groups) if mixed != "alone" else None
     if sv is not None:
         dg2, grp2, todo = sv
@@ -591,7 +610,7 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
                           if cfg.finder_cuts else None,
                           V.group_index(names, grp2),
                           None if tw is None else F.timing_config(dg2, ctx.cuts, idx, pos, lines, tm, tvar, grp2, tw,
-                                                                  cfg.prism_finder_positions, tkey))
+                                                                  cfg.prism_finder_positions, tkey, cfg.time_window_backend))
         pm = pm2 if mixed == "slots" else np.minimum(pm, pm2)
     lw = None
     if not rc.identity:                       # sub-tracks -> muons: P_miss over the live ones, live weight
@@ -651,7 +670,9 @@ def nominal_key(muons, ctx, cfg, dtype):
         elif ctx.tables.get(t) is not None:       # a table given in memory (tests)
             h.update(pickle.dumps(ctx.tables[t]))
     here = os.path.dirname(os.path.abspath(__file__))
-    for m in ("swap.py", "fom.py", "veto.py", "optics.py", "module.py", "layout.py", "below.py"):
+    h.update(repr(("jax", V.jax_available())).encode())     # what the "auto" backends resolve to
+    for m in ("swap.py", "fom.py", "veto.py", "optics.py", "module.py", "layout.py", "below.py", "segments_jax.py",
+              "timewindow_jax.py"):
         if os.path.exists(os.path.join(here, m)):
             _file_digest(os.path.join(here, m), h)
     return h.hexdigest()[:32]
@@ -716,12 +737,7 @@ def crossing_rows(dg, sec, cen, hl, muons):
     return rows[:, 0].astype(np.int64), rows[:, 1].astype(np.int64)
 
 
-def _sub(muons, sel):
-    out = {k: np.asarray(muons[k])[sel] for k in ("origin", "direction", "p")}
-    for k in ("below", "world"):              # below-plane material (FomConfig.below)
-        if muons.get(k) is not None:
-            out[k] = muons[k].subset(sel)
-    return out
+_sub = F.sub_muons
 
 
 def cost_subset(dg, bars, absb, refl, density):
@@ -945,9 +961,9 @@ def _common(p):
                    help="search of swapped modules not grouped with their parent (module docstring)")
     p.add_argument("--below-gdml", default="", help="model the material between the MSC plane and the bars "
                    "(FomConfig.below) from this GDML; empty = straight lines below the plane")
-    p.add_argument("--below-replicas", type=int, default=0, help="with --below-gdml: 0 = the material on the straight "
-                   "lines as range-out (mode range); R > 0 = R scattered replica tracks per affected muon "
-                   "(mode replicas)")
+    p.add_argument("--below-replicas", type=int, default=BL.REPLICAS,
+                   help="with --below-gdml: R > 0 = R scattered replica tracks per affected muon (mode replicas, the "
+                   "default); 0 = the material on the straight lines as range-out, no scattering (mode range)")
     p.add_argument("--out", required=True)
 
 

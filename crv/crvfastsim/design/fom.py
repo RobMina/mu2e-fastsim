@@ -48,6 +48,28 @@ def cost_of(rel, weights=()):
 PROXY = dict(x=-3904.0, y=0.0, r=800.0, z0=5400.0, z1=11800.0)
 
 
+BLOCK_MUONS = 5000   # FomConfig.block_muons: replicas peak near 0.8 GB per 1k muons in a block (rectangles)
+
+
+def muon_blocks(n, size):
+    """Consecutive slices of n muons, `size` each (one slice when size <= 0 or n <= size)."""
+    size = int(size) if size and size > 0 else max(n, 1)
+    return [slice(a, min(a + size, n)) for a in range(0, n, size)] or [slice(0, 0)]
+
+
+def sub_muons(muons, sel):
+    """The muons at positions sel (a slice or indices): their lines and below-plane material (FomConfig.below)."""
+    out = {k: np.asarray(muons[k])[sel] for k in ("origin", "direction", "p")}
+    for k in ("below", "world"):
+        if muons.get(k) is not None:
+            if isinstance(sel, slice) and sel.indices(len(muons["p"]))[2] == 1:
+                a, b, _ = sel.indices(len(muons["p"]))
+                out[k] = muons[k].block(a, b)
+            else:
+                out[k] = muons[k].subset(np.arange(len(muons["p"]))[sel] if isinstance(sel, slice) else sel)
+    return out
+
+
 @dataclass(frozen=True)
 class FomConfig:
     optics: O.OpticsConfig = field(default_factory=O.OpticsConfig)
@@ -79,6 +101,15 @@ class FomConfig:
     below: object = None   # below.BelowConfig: material between the MSC plane and the bars (the stock tier-1 chain:
                            # straggled loss, range-out, Highland at material centroids) as replica tracks of the
                            # affected muons; None = straight lines from the MSC plane (no material below it)
+    crossings_backend: str = "auto"    # bar crossings of the lines and replica segments: "numpy"
+                                       # (veto.sector_crossings), "jax" (segments_jax: slab and window on the
+                                       # device; the same rows) or "auto" (jax for replicas when installed, numpy
+                                       # for lines)
+    time_window_backend: str = "auto"  # the time window's samples and window search (veto.time_window_factor):
+                                       # "jax" (timewindow_jax: equal to "numpy" up to float rounding, about 2x
+                                       # (lines) to 4x (replicas) faster), "numpy", or "auto" (jax when installed)
+    block_muons: int = BLOCK_MUONS     # muons scored together (crossings, stack, light, P_miss), so memory does not
+                                       # grow with the sample; per-muon results do not depend on it. 0 = all at once
 
 
 def attach_below(muons, cfg, dg0, cache_dir=None, log=None):
@@ -246,7 +277,8 @@ def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None, n_samples=O.N_SAMPLE
 FIBER_SIGNAL_SPEED = 140.0   # mm/ns, CrvCoincidenceFinder fiberSignalSpeed (CRVReco prolog_v12)
 
 
-def timing_config(dg, cuts, idx, pos, muons, tm, tv, groups, tw, prism_positions="weighted", key=None):
+def timing_config(dg, cuts, idx, pos, muons, tm, tv, groups, tw, prism_positions="weighted", key=None,
+                  backend="numpy"):
     """veto.p_miss `timing` argument. Per crossing end: the muon's time at the counter entry (path / c from the
     line's origin) + the arrival time from the entry (sector_pe times), shifted as CrvCoincidenceFinder shifts every
     pulse to the outermost end of its sector type (the members of one coincidence group; side 0: (own side-0 end -
@@ -254,7 +286,7 @@ def timing_config(dg, cuts, idx, pos, muons, tm, tv, groups, tw, prism_positions
     tw.type_windows. FEB per crossing: Offline bar index x 4 channels // channels_per_feb. chain: the crossing is a
     prism whose layer hit is the chain's PE-weighted mean (prism_positions "weighted"); other counters give one hit per
     SiPM pulse. key [m]: each crossing's track key (below.sub_track_keys), so its time samples do not depend on the
-    batch (veto.time_window_factor key_g)."""
+    batch (veto.time_window_factor key_g). backend: veto.time_window_factor's."""
     from . import veto as V
     names = list(dg.sector_names)
     bar, trk = idx[:, 1], idx[:, 0]
@@ -289,7 +321,8 @@ def timing_config(dg, cuts, idx, pos, muons, tm, tv, groups, tw, prism_positions
     window = np.array([float(over.get(n, cuts[n].max_dt)) for n in names])
     return dict(t=t0[:, None] + np.asarray(tm, np.float64) + shift[sec], var=np.asarray(tv, np.float64),
                 window=window, cfg=tw, feb=offline_bar_index(dg)[bar] * 4 // int(tw.channels_per_feb),
-                chain=dg.triangle[bar] & (prism_positions == "weighted"), key=key, salt=V.name_salts(names))
+                chain=dg.triangle[bar] & (prism_positions == "weighted"), key=key, salt=V.name_salts(names),
+                backend=backend)
 
 
 def offline_bar_index(dg):
@@ -450,13 +483,14 @@ def _placed_census(design, v, dg0, ctx, cfg):
     return gap_census(design, dg, ref, ctx.counters, plans, v.offset_ends.get("notch"))
 
 
-def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None, parent=None):
-    """The figures of merit of design geometry dg against the nominal dg0 (module docstring)."""
-    groups = cfg.coincidence_groups if groups is None else groups
+def _block_scores(dg, muons, ctx, cfg, dtype, groups, thr, k, parent=None):
+    """Per muon of one block (FomConfig.block_muons): P_miss, live weight, stopped, covered (crosses a bar), the sector
+    of its highest crossed bar (-1: none); the crossing count, and whether every muon is one unweighted sub-track
+    (below.Reach.identity). Every value depends on the muon alone, not on the rest of the block."""
     o1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_o1)
     from . import below as BL
     tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
-    idx, pos = BL.crossings(dg, tv, dtype)
+    idx, pos = BL.crossings(dg, tv, dtype, cfg.crossings_backend)
     rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range)   # the stack: rows reached, sub-tracks
     idx_u = idx[rc.uniq]
     lines = muons if tv.straight else dict(origin=tv.origin, direction=tv.direction)
@@ -470,18 +504,14 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     idx, pos = idx_u[rc.rows], rc.pos[rc.rows]
     n, trow, stopped = rc.n_rep, rc.rep, rc.stopped
     names = dg.sector_names
-    req = _stock_required(ctx.cuts)
-    thr0 = np.array([ctx.cuts[nm].pe_threshold for nm in names], np.float64)
-    thr = np.full_like(thr0, design.pe_threshold) if design.pe_threshold is not None else thr0
-    k = np.array([V.required_layers(int(dg.n_layers[s]), req[nm], design.coincidence_layers, design.spare_layers)
-                  for s, nm in enumerate(names)])
-    pm, (gt, gs, pc) = V.p_miss(n, trow, dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
-                                finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows,
-                                              parent, cfg.rect_finder) if cfg.finder_cuts else None,
-                                V.group_index(names, groups),
-                                None if tw is None else timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, groups,
-                                                                         tw, cfg.prism_finder_positions,
-                                                                         BL.sub_track_keys(muons, rc)[trow]))
+    pm, _ = V.p_miss(n, trow, dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
+                     finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows, parent,
+                                   cfg.rect_finder) if cfg.finder_cuts else None,
+                     V.group_index(names, groups),
+                     None if tw is None else timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, groups,
+                                                           tw, cfg.prism_finder_positions,
+                                                           BL.sub_track_keys(muons, rc)[trow],
+                                                           cfg.time_window_backend))
     pm, lw = BL.per_muon(rc, pm)              # sub-tracks -> muons: P_miss over the live ones, live weight
     if not rc.identity:
         stopped = lw < 0.5
@@ -489,16 +519,33 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
         n = rc.n
     covered = np.zeros(n, bool)
     covered[idx[:, 0]] = True
-    ymax = np.full(n, -np.inf)
-    cy = dg.center[idx[:, 1], 1]
-    np.maximum.at(ymax, idx[:, 0], cy)
     top = np.full(n, -1)
     if len(idx):
+        cy = dg.center[idx[:, 1], 1]
         order = np.lexsort((cy, idx[:, 0]))
         last = np.r_[idx[order[1:], 0] != idx[order[:-1], 0], True]
         top[idx[order[last], 0]] = dg.sector[idx[order[last], 1]]
+    return dict(pm=pm, lw=lw, stopped=stopped, covered=covered, top=top, n_crossings=len(idx),
+                identity=rc.identity)
+
+
+def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None, parent=None):
+    """The figures of merit of design geometry dg against the nominal dg0 (module docstring)."""
+    groups = cfg.coincidence_groups if groups is None else groups
+    names = dg.sector_names
+    req = _stock_required(ctx.cuts)
+    thr0 = np.array([ctx.cuts[nm].pe_threshold for nm in names], np.float64)
+    thr = np.full_like(thr0, design.pe_threshold) if design.pe_threshold is not None else thr0
+    k = np.array([V.required_layers(int(dg.n_layers[s]), req[nm], design.coincidence_layers, design.spare_layers)
+                  for s, nm in enumerate(names)])
+    parts = [_block_scores(dg, sub_muons(muons, b), ctx, cfg, dtype, groups, thr, k, parent)
+             for b in muon_blocks(len(muons["p"]), cfg.block_muons)]
+    identity = all(b["identity"] for b in parts)
+    pm, lw, stopped, covered, top = (np.concatenate([b[x] for b in parts])
+                                     for x in ("pm", "lw", "stopped", "covered", "top"))
+    n, n_cross = len(pm), sum(b["n_crossings"] for b in parts)
     live = ~stopped                                    # muons that reach the CE-like region
-    if rc.identity:
+    if identity:
         nl_ = max(int(live.sum()), 1)
         per = {nm: float(pm[(top == s) & live].sum() / nl_) for s, nm in enumerate(names)}
         se = float(pm[live].std(ddof=1) / np.sqrt(nl_)) if nl_ > 1 else float("nan")
@@ -540,7 +587,7 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     rel = {k_: (ct[k_] / ct0[k_] if ct0[k_] else 1.0) for k_ in ct}
     out = dict(
         inefficiency=ineff, inefficiency_err=se, inefficiency_covered=ineff_cov, uncovered_fraction=unc,
-        inefficiency_sector=per, n_muons=n, n_crossings=int(len(idx)), stopped_fraction=stop_frac,
+        inefficiency_sector=per, n_muons=n, n_crossings=int(n_cross), stopped_fraction=stop_frac,
         deadtime_rate_ratio=dt["rate_ratio"], ly_min=dict(zip(names, ly.tolist())),
         ly_margin=float(np.min(ly / ly0)), cost=cost_of(rel, cfg.cost_weights), cost_terms=ct, cost_rel=rel,
         n_bars=int(dg.nbars), module_pitch=dict(zip(names, dg.module_pitch.tolist())),

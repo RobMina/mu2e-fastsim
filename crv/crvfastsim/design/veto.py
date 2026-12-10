@@ -334,8 +334,23 @@ def _keyed_normal(key, stream, shape):
     return np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2)
 
 
+TIME_WINDOW_BACKENDS = ("numpy", "jax", "auto")
+_JAX = []
+
+
+def jax_available():
+    """JAX imports (the "auto" backends fall back to numpy when it does not)."""
+    if not _JAX:
+        try:
+            import jax  # noqa: F401
+            _JAX.append(True)
+        except Exception:
+            _JAX.append(False)
+    return _JAX[0]
+
+
 def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g, k_g, window_g, cfg, feb=None,
-                       chain=None, key_g=None):
+                       chain=None, key_g=None, backend="numpy"):
     """P(k-of-N coincidence with the time window) / P(the same without it), per group [ng] (float64).
 
     gi, layer [m]: group index and layer of every crossing; pe_sides, t_sides, var_sides [m, 2]: expected PE, arrival
@@ -355,7 +370,14 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     alone, so a group gets the same samples in any batch and in every design (a subset rescore reproduces the full
     one: common random numbers). p_miss salts key_g per group (name_salts of the group's first sector), so the groups
     of one track draw independent samples; sub-tracks of one line share them. None: one cfg.seed stream over the
-    groups in batch order."""
+    groups in batch order.
+    backend "jax": the samples (with keys), the window search and the pattern sum on the device (timewindow_jax; the
+    factor equal up to float rounding, and batch-independent with keys); "auto": jax when JAX is installed, else numpy.
+    """
+    if backend not in TIME_WINDOW_BACKENDS:
+        raise ValueError(f"time window backend {backend!r}: expected one of {TIME_WINDOW_BACKENDS}")
+    if backend == "auto":
+        backend = "jax" if jax_available() else "numpy"
     f = np.ones(ng)
     if not len(gi) or ng == 0:
         return f
@@ -446,6 +468,10 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
         slots.append(dict(sel=sel, pos=pos, slot=slot, K=int(slot.max()) + 1 if len(sel) else 1))
     Kmax = max(s_["K"] for s_ in slots if s_ is not None)
     chunk = max(1, int(2_000_000 // (S_ * P * max(Kmax, nmax))))
+    if backend == "jax":                      # the device buckets the groups by their own candidate count
+        from . import timewindow_jax as TJ
+        if key_g is not None:                 # keyed: host chunks only bound the host arrays [c, K, KF]; unkeyed keeps
+            chunk = max(1, int(TJ.ELEMENTS // (4 * S_ * Kmax)))   # numpy's chunks (its rng stream is drawn per chunk)
     # FEB slot per (todo position, FEB)
     fx = np.flatnonzero(np.isin(gi, todo))
     fpos = np.searchsorted(todo, gi[fx])
@@ -476,8 +502,9 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
             zall = rng.standard_normal((nc, S_, 2, Kmax))
         else:
             kk = _mix(np.asarray(key_g, np.uint64)[g] ^ _mix(np.uint64(cfg.seed)))
-            U = _keyed_uniform(kk, 0, (S_, KF)) * phase if phase > 0 else np.zeros((nc, S_, KF))
-            zall = _keyed_normal(kk, 1, (S_, 2, Kmax))
+            if backend != "jax":                      # jax: drawn on the device per group (window_q_keyed)
+                U = _keyed_uniform(kk, 0, (S_, KF)) * phase if phase > 0 else np.zeros((nc, S_, KF))
+                zall = _keyed_normal(kk, 1, (S_, 2, Kmax))
         q_win = np.zeros((nc, S_, 2))
         p_now = np.zeros((nc, 2))
         for side in (0, 1):
@@ -498,11 +525,19 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
             lay[cp, cs] = c["l"][ci]
             T = np.zeros((nc, K)); S = np.zeros((nc, K))
             T[cp, cs] = c["T"][ci]; S[cp, cs] = c["S"][ci]
+            if phase > 0:
+                m0, m1 = np.searchsorted(sl["m_pos"], a), np.searchsorted(sl["m_pos"], a + nc)
+                mp, ms, mf, mw = sl["m_pos"][m0:m1] - a, sl["m_slot"][m0:m1], sl["m_f"][m0:m1], sl["m_w"][m0:m1]
+            if backend == "jax" and key_g is not None:
+                A = np.zeros((nc, K, KF))                                                      # [c, K, KF]
+                if phase > 0:
+                    np.add.at(A, (mp, ms, mf), mw)
+                qs = TJ.window_q_keyed(kk, side, T, S, A, phase, lay, valid, W[g], k[g], pb, nmax, S_)
+                q_win[:, :, side] = np.where(safe[g, side, None], p_now[:, side, None], qs)
+                continue
             ts = T[:, None, :] + S[:, None, :] * zall[:, :, side, :K]                               # [c, S, K]
             if phase > 0:
                 # FEB phase of each candidate: the weighted phases of its member crossings' FEBs
-                m0, m1 = np.searchsorted(sl["m_pos"], a), np.searchsorted(sl["m_pos"], a + nc)
-                mp, ms, mf, mw = sl["m_pos"][m0:m1] - a, sl["m_slot"][m0:m1], sl["m_f"][m0:m1], sl["m_w"][m0:m1]
                 key = mp * K + ms
                 if np.all(mw == 1.0) and np.bincount(key, minlength=nc * K).max(initial=0) <= 1:
                     # one member of weight 1 per candidate: its FEB's phase (= the weighted sum below, exactly)
@@ -516,6 +551,10 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
                     A = np.zeros((nc, K, KF))                                                  # [c, K, KF]
                     np.add.at(A, (mp, ms, mf), mw)
                     ts = ts + np.einsum("csf,ckf->csk", U, A)
+            if backend == "jax":
+                qs = TJ.window_q(np.where(valid[:, None, :], ts, np.nan), lay, valid, W[g], k[g], pb, nmax)
+                q_win[:, :, side] = np.where(safe[g, side, None], p_now[:, side, None], qs)
+                continue
             # a sample whose candidates all lie within the window passes as without it (qs = p_now): the earliest
             # candidate of a pattern's layers anchors a combination that holds a candidate of every one of them (a
             # layer with p > 0 always has one). Only the other samples need the combination search.
@@ -718,7 +757,8 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
     (track, group) and the returned rows are per (track, crossed member sector), each with its group's P_coinc.
     timing: None (no time window) or dict(t [m, 2], var [m, 2], window [nsec] ns, cfg TimeWindowConfig, optional
     feb [m] FEB per crossing, optional chain [m] the crossing is a prism of a weightedLayerPositions chain, optional
-    key [m] uint64 the crossing's track key, track_keys: batch-independent time samples): the
+    key [m] uint64 the crossing's track key, track_keys: batch-independent time samples, optional backend "numpy" or
+    "jax", time_window_factor): the
     finder's coincidence time window as a factor on P_coinc (time_window_factor); a group's window is the widest of
     its crossed members' (checkCombination takes the largest maxTimeDifference of the combination's hits)."""
     nsec = len(n_layers_sec)
@@ -780,7 +820,8 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
             salt = _mix(np.arange(nsec, dtype=np.uint64)) if salt is None else np.asarray(salt, np.uint64)
             key_g = _mix(key_g ^ salt[ug % nsec])
         pc = pc * time_window_factor(gi, layer, pe_sides, timing["t"], timing["var"], len(ug), nmax, thr_g, k_g,
-                                     win_g, timing["cfg"], timing.get("feb"), timing.get("chain"), key_g)
+                                     win_g, timing["cfg"], timing.get("feb"), timing.get("chain"), key_g,
+                                     timing.get("backend", "numpy"))
     gt = ug // nsec
     np.multiply.at(out, gt, 1.0 - pc)
     if group is None:

@@ -131,18 +131,18 @@ def consolidate(pieces, dg, cluster_mm=10.0, cluster_ns=2.0, cluster_xy_mm=2.0, 
     """Pieces of one event in one counter that fall in the same cell (cluster_xy_mm across the counter, cluster_mm
     along it) and cluster_ns time bin joined into one: summed edep, edep-weighted x, y, z, t. Expected PE adds, so
     only the position and time inside a cell are averaged (the light response varies on mm scales across a counter,
-    near the fibres: keep cluster_xy_mm small). Time bins are taken on the time folded into the bunch (period), as
-    the pulses are."""
+    near the fibres: keep cluster_xy_mm small). Time bins and the averaged time are taken on the time folded into the
+    bunch (period), as the pulses are; the output t is folded."""
     n = len(pieces["bar"])
     if n == 0 or cluster_mm <= 0 or cluster_ns <= 0:
         return pieces
     ev = np.asarray(pieces["event"], np.int64)
     bar = np.asarray(pieces["bar"], np.int64)
-    t = np.asarray(pieces["t"], np.float64)
+    tf = np.mod(np.nan_to_num(np.asarray(pieces["t"], np.float64), nan=0.0), period)   # folded: pool times reach
+                                                          # 1e36 ns (long-lived decays); make_pulses folds again
     loc = piece_local(pieces, dg)
     cell = np.floor(loc / np.array([cluster_xy_mm, cluster_xy_mm, cluster_mm])).astype(np.int64)
-    tb = np.floor(np.mod(np.nan_to_num(t, nan=0.0), period) / cluster_ns).astype(np.int64)   # folded: pool times
-                                                          # reach 1e36 ns (long-lived decays)
+    tb = np.floor(tf / cluster_ns).astype(np.int64)
     o = np.lexsort((tb, cell[:, 2], cell[:, 1], cell[:, 0], bar, ev))
     ev, bar, cell, tb = ev[o], bar[o], cell[o], tb[o]
     new = np.r_[True, (ev[1:] != ev[:-1]) | (bar[1:] != bar[:-1]) | np.any(cell[1:] != cell[:-1], axis=1)
@@ -153,7 +153,7 @@ def consolidate(pieces, dg, cluster_mm=10.0, cluster_ns=2.0, cluster_xy_mm=2.0, 
     safe = np.where(W > 0, W, 1.0)
     out = dict(event=ev[st], bar=bar[st], sector=dg.sector[bar[st]], layer=dg.layer[bar[st]], edep=W)
     for k in ("x", "y", "z", "t"):
-        v = np.asarray(pieces[k], np.float64)[o]
+        v = (tf if k == "t" else np.asarray(pieces[k], np.float64))[o]   # t: pieces a period apart share a bin
         mean = np.add.reduceat(v * w, st) / safe
         out[k] = np.where(W > 0, mean, v[st])
     return out
@@ -286,6 +286,10 @@ def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10,
     from . import fastmc as FM
     from . import rebin as RB
     timers = timers if timers is not None else {}
+    nl = int(np.max(dg.n_layers))
+    if nl > C.N_LAYERS:            # the finder's layer slots: a 5th layer would be dropped or read as the other side
+        raise ValueError(f"design MC: {nl} layers per module; the stock finder (reco.coinc) handles at most "
+                         f"{C.N_LAYERS}")
     G = sector_geom(dg, ctx.counters)
     cuts = finder_cuts(dg, ctx.cuts)
     ev = np.asarray(steps["event"], np.int64)
