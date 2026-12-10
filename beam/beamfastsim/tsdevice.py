@@ -1222,7 +1222,8 @@ def bench_prepare(n, seed=None):
         idx = np.arange(n) % rows
     else:
         idx = np.random.default_rng([20261108, int(seed)]).integers(0, rows, size=n)
-    with precision_scope(chain.dtype):      # inputs on the device in the chain's dtypes, as the chain makes them
+    # inputs on the device in the chain's dtypes, as the chain makes them (a stand-in chain without one: set_dtype's)
+    with precision_scope(getattr(chain, "dtype", _DTYPE)):
         data = tuple(jnp.asarray(ref[k][idx]) for k in ("x", "p", "t", "pdg"))
     return (chain, data) if seed is None else (chain, data, int(seed))
 
