@@ -101,9 +101,9 @@ class TableModel:
         return 4.0 * (self.half[0] + self.half[1])
 
     def bins(self, x, y, d):
-        """The table bins of the points (x, y, d) as prob_at and delay_at look them up: ((bx, by, bz), ok, extra
-        distance beyond the table's length). Pass it back as ``bins=`` to reuse one lookup for several statistics of
-        the same points."""
+        """The table bins of the points (x, y, d) as prob_at and delay_at look them up: (flat bin index into the
+        [nx, ny, nz] tables, ok, extra distance beyond the table's length). Pass it back as ``bins=`` to reuse one
+        lookup for several statistics of the same points."""
         return self._bin(x, y, d)
 
     def _bin(self, x, y, d):
@@ -115,13 +115,14 @@ class TableModel:
         yq = np.abs(y) if self.fold_y else y
         bx, by, bz = (PH.find_bin(self.ex, xq), PH.find_bin(self.ey, yq), PH.find_bin(self.ez, zq))
         ok = (bx >= 0) & (by >= 0) & (bz >= 0)
-        return (np.maximum(bx, 0), np.maximum(by, 0), np.maximum(bz, 0)), ok, np.where(beyond, zt - zlast, 0.0)
+        flat = np.ravel_multi_index((np.maximum(bx, 0), np.maximum(by, 0), np.maximum(bz, 0)), self.prob.shape)
+        return flat, ok, np.where(beyond, zt - zlast, 0.0)       # one int64 per point (not three): scoring memory
 
     def prob_at(self, x, y, d, dtype=np.float64, bins=None):
         """Arrival probability at the SiPM of the -z end for table-frame |x|, y and distance d from that end.
         bins: None, or self.bins(x, y, d) of the same points."""
         b, ok, extra = self._bin(x, y, d) if bins is None else bins
-        p = np.where(ok, self.prob[b], 0.0)
+        p = np.where(ok, np.take(self.prob, b), 0.0)
         p = np.where(extra > 0, p * np.exp(-extra / self.atten), p)
         return p.astype(dtype)
 
@@ -135,9 +136,9 @@ class TableModel:
             t = (d * self.inv_v).astype(np.float64)
             return t * t if stat == "m2" else t
         if stat == "m2":
-            mu = np.where(ok, self.dstat["mean"][b], 0.0)
-            return np.where(ok, self.dstat["m2"][b], 0.0) + 2 * mu * s + s * s
-        return np.where(ok, self.dstat[stat][b], 0.0) + s
+            mu = np.where(ok, np.take(self.dstat["mean"], b), 0.0)
+            return np.where(ok, np.take(self.dstat["m2"], b), 0.0) + 2 * mu * s + s * s
+        return np.where(ok, np.take(self.dstat[stat], b), 0.0) + s
 
 
 def delay_stats(L, chunk=1 << 18):
@@ -214,19 +215,29 @@ def expected_pe(local_in, local_out, halflen, p_mu, table, yield_per_mev, d, d_s
     inside = (np.abs(pts[..., 0]) < core_t[:, None]) & (np.abs(pts[..., 1]) < core_w[:, None])
     xt = pts[..., 0] * (table.half[0] / core_t[:, None])
     yt = pts[..., 1] * (table.half[1] / core_w[:, None])
-    lookups = {}
+    yts = (yt, -yt)                                                                     # SiPMs of both fibers
+    return _light_per_side(table, xt, yts, pts, local_in, local_out, halflen, inside, sides, scale, out, times, dtype)
+
+
+def _light_per_side(table, xt, yts, pts, local_in, local_out, halflen, inside, sides, scale, out, times, dtype):
+    """Expected PE (and with times the arrival moments) of each read-out side, one side at a time: one table lookup
+    per point and fiber serves the probability and every delay statistic, and only one side's lookups are alive."""
+    n = len(pts)
+    t_all, v_all = np.zeros((n, 2)), np.zeros((n, 2))
     for side in sides:
         dist = (pts[..., 2] + halflen[:, None, 2]) if side == 0 else (halflen[:, None, 2] - pts[..., 2])
+        lookups = {(side, k): _lookup(table, xt, y, dist) for k, y in enumerate(yts)}
         p = 0
-        for k, y in enumerate((yt, -yt)):                                               # SiPMs of both fibers
-            lookups[side, k] = _lookup(table, xt, y, dist)
+        for k in range(len(yts)):
             p = p + lookups[side, k][1].astype(dtype)
         out[:, side] = scale * np.where(inside, p, 0).sum(1)
+        if times is not None:
+            t, v = arrival_moments(table, xt, yts, pts, local_in, local_out, halflen, inside, (side,), times, dtype,
+                                   lookups)
+            t_all[:, side], v_all[:, side] = t[:, side], v[:, side]
     if times is None:
         return out
-    t, v = arrival_moments(table, xt, (yt, -yt), pts, local_in, local_out, halflen, inside, sides, times, dtype,
-                           lookups)
-    return out, t, v
+    return out, t_all.astype(dtype), v_all.astype(dtype)
 
 
 def _lookup(table, x, y, d):
@@ -336,18 +347,7 @@ def expected_pe_native(local_in, local_out, halflen, p_mu, table, yield_per_mev,
         xt, yt = pts[..., 0], pts[..., 1]
         inside = (np.abs(xt) < table.half[0]) & (np.abs(yt) < table.half[1])
     yts = (yt,) if tri else (yt, -yt)                                                  # rectangles: both fibers
-    lookups = {}
-    for side in sides:
-        dist = (pts[..., 2] + halflen[:, None, 2]) if side == 0 else (halflen[:, None, 2] - pts[..., 2])
-        p = 0
-        for k, y in enumerate(yts):
-            lookups[side, k] = _lookup(table, xt, y, dist)
-            p = p + lookups[side, k][1].astype(dtype)
-        out[:, side] = scale * np.where(inside, p, 0).sum(1)
-    if times is None:
-        return out
-    t, v = arrival_moments(table, xt, yts, pts, local_in, local_out, halflen, inside, sides, times, dtype, lookups)
-    return out, t, v
+    return _light_per_side(table, xt, yts, pts, local_in, local_out, halflen, inside, sides, scale, out, times, dtype)
 
 
 def light_yield_profile_native(halflen, table, yield_per_mev, d_stock, sides, triangle, cfg=OpticsConfig(),
