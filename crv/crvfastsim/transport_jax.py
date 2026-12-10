@@ -5,7 +5,6 @@ rules, unsliced MSC momentum and generated-beta clock. RNG streams differ.
 World preparation and table assembly are host operations; numeric batches remain
 on the selected JAX device until the host tier-1b boundary.
 """
-from functools import partial
 import time
 
 import numpy as np

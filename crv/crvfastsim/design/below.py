@@ -99,8 +99,8 @@ def resolve_materials(gdml, names):
 
 
 def _range_table(mat):
-    """(T [MeV], CSDA range [mm]) of a muon in `mat`: the stock range table (crvfastsim.transport._range_loss, Bethe
-    from 15 MeV/c with the residual range below it)."""
+    """(T [MeV], CSDA range [mm]) of a muon in `mat`: the stock range table (hep-simkernels transport.range_table
+    through crvfastsim.transport._range_loss, Bethe from 15 MeV/c with the residual range below it)."""
     from .. import transport as TR
     TR._range_loss(mat, np.array([100.0]), np.array([0.0]))
     return TR._RANGE_TABLES[getattr(mat, "name", id(mat))]
@@ -219,11 +219,14 @@ BACKENDS = ("auto", "numpy", "jax")
 DEVICE_BATCH = 8192   # replicas per device batch (the device RNG streams depend on it: part of the cache key)
 
 
-def replica_backend(backend):
-    """The replica-build backend: "auto" is "jax" when JAX has an accelerator, else "numpy"; others as given."""
+def replica_backend(backend, tubes=False):
+    """The replica-build backend: "auto" is "jax" when JAX has an accelerator and the world has no tube / polycone
+    shells (they have no device column yet), else "numpy"; others as given."""
     if backend not in BACKENDS:
         raise ValueError(f"below backend {backend!r}: expected one of {BACKENDS}")
     if backend == "auto":
+        if tubes:
+            return "numpy"
         from . import veto as V
         if not V.jax_available():
             return "numpy"
@@ -533,19 +536,25 @@ def replicas_key(muons, cfg, dg):
         a = np.ascontiguousarray(np.asarray(muons[k], np.float64))
         h.update(f"{k}{a.shape}".encode())
         h.update(a.tobytes())
-    backend = replica_backend(cfg.backend)
+    backend = replica_backend(cfg.backend, cfg.tubes)
     h.update(repr(replace(cfg, gdml="", backend=backend)).encode())   # the GDML by its content, below
     with open(cfg.gdml, "rb") as f:
         for c in iter(lambda: f.read(1 << 22), b""):
             h.update(c)
     h.update(np.ascontiguousarray(bars_box(dg)).tobytes())
-    from mu2efastsim import transport as core_tr
-    srcs = [os.path.abspath(__file__), core_tr.__file__]       # the transport itself lives in hep-simkernels
+    # every kernel source the replicas depend on: this module, the crv transport shims and all of hep-simkernels (the
+    # transport, world column, energy loss, radiative loss and materials live there; a pin bump changes the key)
+    import hepsimkernels
+    from .. import transport as crv_tr
+    hsk = os.path.dirname(os.path.abspath(hepsimkernels.__file__))
+    srcs = [os.path.abspath(__file__), crv_tr.__file__]
+    srcs += sorted(os.path.join(r, f) for r, _, fs in os.walk(hsk) for f in fs if f.endswith(".py"))
     if backend == "jax":
-        from mu2efastsim import precision as dprec, transport_jax as HT, world_jax as WJ
+        import jax
+        from mu2efastsim import precision as dprec
         from .. import eloss_transport_jax as sampling
-        srcs += [HT.__file__, WJ.__file__, sampling.__file__]
-        h.update(f"jax {dprec.NAME} batch{DEVICE_BATCH}".encode())
+        srcs.append(sampling.__file__)
+        h.update(f"jax {jax.__version__} {dprec.NAME} matmul {dprec.MATMUL} batch{DEVICE_BATCH}".encode())
     for src in srcs:
         with open(src, "rb") as f:
             h.update(f.read())
@@ -571,7 +580,7 @@ def build_replicas(muons, cfg, dg, cache_dir=None, log=None):
     lo, hi = bars_box(dg, cfg.crv_pad_mm)
     if cfg.affect not in AFFECT:
         raise ValueError(f"below affect {cfg.affect!r}: expected one of {AFFECT}")
-    backend = replica_backend(cfg.backend)
+    backend = replica_backend(cfg.backend, cfg.tubes)
     st = device_transport(bw, lo, hi, cfg.step_mm) if backend == "jax" else None
     if cfg.affect == "all":
         aff = np.arange(len(p))

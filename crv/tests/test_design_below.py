@@ -1,6 +1,7 @@
 """crvfastsim.design.below: material between the MSC plane and the bars as replica tracks of the affected muons
 (FomConfig.below). Synthetic counters file, lookup tables and a slab world only."""
 import dataclasses
+import os
 import sys
 from pathlib import Path
 
@@ -627,7 +628,7 @@ def test_device_affected_is_the_host_affected(counters):
     assert (dev != host).mean() <= (0.002 if dprec.SINGLE else 0.0)
 
 
-def test_replica_backend_choice_and_cache_key(counters, tmp_path):
+def test_replica_backend_choice_and_cache_key(counters, tmp_path, monkeypatch):
     g = tmp_path / "w.gdml"
     g.write_text("<gdml/>")
     with pytest.raises(ValueError):
@@ -643,5 +644,28 @@ def test_replica_backend_choice_and_cache_key(counters, tmp_path):
     tubes.tubes = [("CONCRETE_MARS",)]
     with pytest.raises(NotImplementedError, match="tube"):
         BL.device_transport(tubes, *BL.bars_box(dg, 1000.0))
-    pytest.importorskip("jax")                # the jax key hashes the device kernel sources
-    assert BL.replicas_key(mu, a, dg) != BL.replicas_key(mu, dataclasses.replace(a, backend="jax"), dg)
+    # auto never picks the device for a world with tube shells (no device column): the NumPy build, the NumPy key
+    t = dataclasses.replace(a, backend="auto", tubes=True)
+    assert BL.replica_backend("auto", tubes=True) == "numpy"
+    assert BL.replicas_key(mu, t, dg) == BL.replicas_key(mu, dataclasses.replace(t, backend="numpy"), dg)
+    # the key follows the hep-simkernels sources (not only the transport module): change one byte of muradiative
+    import hepsimkernels.muradiative as MR
+    k0 = BL.replicas_key(mu, a, dg)
+    real_open = open
+
+    def changed_open(path, mode="r", *args, **kw):
+        f = real_open(path, mode, *args, **kw)
+        if os.path.abspath(str(path)) == os.path.abspath(MR.__file__) and "b" in mode:
+            import io
+            return io.BytesIO(f.read() + b"#")
+        return f
+    monkeypatch.setattr(BL, "open", changed_open, raising=False)
+    assert BL.replicas_key(mu, a, dg) != k0
+    monkeypatch.undo()
+    pytest.importorskip("jax")                # the jax key hashes the device kernel sources and the device dtype
+    from mu2efastsim import precision as dprec
+    j = dataclasses.replace(a, backend="jax")
+    kj = BL.replicas_key(mu, j, dg)
+    assert BL.replicas_key(mu, a, dg) != kj
+    monkeypatch.setattr(dprec, "NAME", "float64" if dprec.NAME == "float32" else "float32")
+    assert BL.replicas_key(mu, j, dg) != kj
