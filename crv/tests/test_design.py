@@ -435,9 +435,12 @@ def test_stack_range_stops_slow_muons(counters):
     fast, slow = keep[idx[:, 0] == 0], keep[idx[:, 0] == 1]
     assert fast.all() and fast.size == 4 and 1 <= slow.sum() < 4 and stopped.tolist() == [False, True]
     mu = _muons()
-    on, off = F.evaluate(M.Design(), mu, _ctx(counters)), F.evaluate(M.Design(), mu, _ctx(counters),
-                                                                     F.FomConfig(stack_range=False))
+    mean = F.FomConfig(stack_model="mean")
+    on, off = F.evaluate(M.Design(), mu, _ctx(counters), mean), F.evaluate(M.Design(), mu, _ctx(counters),
+                                                                           F.FomConfig(stack_range=False))
     assert on["stopped_fraction"] == 0.0 and on["inefficiency"] == pytest.approx(off["inefficiency"], rel=1e-12)
+    rng = F.evaluate(M.Design(), mu, _ctx(counters))          # stock range_out: |p| falls through the stack
+    assert rng["stopped_fraction"] == 0.0 and rng["inefficiency"] == pytest.approx(off["inefficiency"], rel=0.05)
 
 
 def test_stockcmp_bookkeeping(counters):

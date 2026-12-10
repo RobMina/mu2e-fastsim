@@ -266,6 +266,9 @@ def describe_tasks(tasks, chainpoint_module):
         elif task == "crv_design":
             _set(metrics, [n for n in metrics if n.startswith("placement_")], "conditional",
                  "Returned only with place_policy set (the design is placed in the detector envelope).")
+            from crvfastsim.design.kit_task import SWAP_METRICS
+            _set(metrics, [n for n in metrics if n in SWAP_METRICS], "conditional",
+                 "Returned only with swap_modules set (a module swap on the stock CRV).")
         result[task] = {"metrics": metrics, "metric_rules": rules, "metric_patterns": patterns,
                         "configurations": configs, "route_requirements": _routes(task),
                         "file_kinds": ["geom"] if task in ("beam_point", "beam_sob", "beam_edep", "beam_edep_cpu",
