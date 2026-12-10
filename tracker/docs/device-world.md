@@ -51,7 +51,8 @@ Use a pinned, clean core checkout on both devices. `scripts/jax_steps_cpu.sh OUT
 `CORE_DIR` and a persistent `JAX_COMPILATION_CACHE_DIR`, uses one CPU core and stops at the first failed shard.
 The GPU arm runs `jaxcheck --cross` against those tables as a job body on any `hependpoints` endpoint (the kit's
 streamed `tracker_point` task, or `python -m mu2efastsim.endpoints.eaf submit` on EAF). CPU-JAX reference tables
-must come from matching sources, configuration, seed and input ordering. Missing optional cross tables do not count as a successful comparison.
+must come from matching sources, configuration, seed and input ordering. Missing optional cross tables do not count
+as a successful comparison.
 
 `jaxcheck` writes actual generated event counts separately from generator-particle rows. Its legacy step-level
 mean errors, histogram errors and independent-bin occupancy chi-square are descriptive: a muon's repeated steps
