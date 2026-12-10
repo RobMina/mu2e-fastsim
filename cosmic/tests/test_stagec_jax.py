@@ -209,6 +209,24 @@ def test_chunk_takes_tables_as_arguments(ci_lib):
     assert run.lower(key, lanes, buf) is not None
 
 
+def test_skipping_empty_buckets_is_bit_identical(ci_lib, monkeypatch):
+    """Buckets no lane fills are skipped (SKIP_EMPTY, lax.cond): the same chunk without the skip gives the same lanes
+    and rows, bit for bit (split scheme, decays, muonNuclear library, Highland, fluctuations, 1 T)."""
+    s = SC.Settings(photonuclear="library", slots=16, buffer=1 << 14)
+    geom = slab_geometry()
+    x, p3, q = straight(64, 5e3)
+    lanes = SC.initial(jax.random.PRNGKey(0), x, p3, np.zeros(64), q, s=s)
+    key = jax.random.PRNGKey(4)
+    out = {}
+    for skip in (True, False):
+        monkeypatch.setattr(SC, "SKIP_EMPTY", skip)
+        st = stepper(geom, s, b=(0.0, 0.0, 1.0), lib=ci_lib)
+        out[skip] = st.chunk(24)(key, lanes, SC.empty_emission(s.buffer, lanes.x.dtype))
+    assert int(out[True][1].count) > 0                     # some buckets fired
+    for a, b in zip(jax.tree_util.tree_leaves(out[True]), jax.tree_util.tree_leaves(out[False])):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
 def test_host_rows_do_not_hold_the_buffer():
     """_host copies the filled rows: a view of the buffer would keep every chunk's whole buffer in memory."""
     buf = SC.empty_emission(1 << 12, jnp.float64)._replace(count=jnp.asarray(3, jnp.int32))

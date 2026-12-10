@@ -31,7 +31,8 @@ lane:
   split.decay_copies in the mudif stream; main drops the event (keep False) when the muon decays inside the window.
 
 Lanes that fire or decay are gathered into fixed buckets per (process, copy factor), `slots` lanes each; a lane that
-does not fit waits for the next step with its state unchanged (counted in `waits`). The e+-/gamma rows go into a
+does not fit waits for the next step with its state unchanged (counted in `waits`). A bucket no lane fills is skipped
+(lax.cond), so a step pays for the samplers of the processes that fired only. The e+-/gamma rows go into a
 fixed buffer (Emission) that `transport` drains between chunks of steps.
 
 The forced scheme (W2) is not on the device: cosmicfastsim.weights.run_muon has it. Every function computes in the
@@ -72,6 +73,7 @@ LIVE, STOPPED, DECAYED, EXITED, FIELD_MISSING, PATH_LIMIT = range(6)
 FATES = ("live", "stopped", "decayed", "exited", "field_missing", "path_limit")
 PROCESSES = SP.PROCESSES + (W.NUCLEAR, SP.DECAY)      # emission process codes 0..4
 SHRINK_ROUNDS = 8
+SKIP_EMPTY = True          # buckets no lane fills are skipped (lax.cond); read when a chunk is traced
 LOCATE_TRIES = 8
 NO_DECAY = 1e30
 SCHEMES = ("split", "analog")
@@ -406,66 +408,80 @@ class Stepper:
 
         kb = jax.random.split(ks[3], len(buckets))
         for b, (p, g, sel) in enumerate(buckets):
-            idx, jj, valid = _gather(sel & go, s.slots)
             if p == 4:
                 continue                         # decays after the loss, below
-            kpos, kdraw = jax.random.split(kb[b])
-            lb = lab[jj, p]
-            x0j, d01 = st.x[jj], xn[jj] - st.x[jj]
-            fr = jax.random.uniform(kpos, (s.slots, LOCATE_TRIES), dtype=dt)
-            pts = x0j[:, None, :] + fr[..., None] * d01[:, None, :]
-            hit = geom.locate_chord(x0j, pts) == lb[:, None]
-            first = jnp.argmax(hit, axis=1)
-            fsel = jnp.take_along_axis(fr, first[:, None], 1)[:, 0]
-            pos = x0j + fsel[:, None] * d01
-            t_i = st.t[jj] + fsel * h[jj] / v[jj]
-            tau_i = st.tau[jj] + fsel * dtau[jj]
-            mat = lab_mat[lb]
-            reg = lab_reg[lb]
-            if p < 3:
-                d = WJ.split_samples(kdraw, ph.sec, p, Tl[jj], mat, st.u[jj], jnp.full(s.slots, g, jnp.int32),
-                                     lab_maxe[lb], g)
-                keep = d["keep"] & valid[:, None, None]
-                k = keep.reshape(-1)
-                rep = lambda a: jnp.broadcast_to(a[:, None, None], keep.shape).reshape(-1)
-                rep3 = lambda a: jnp.broadcast_to(a[:, None, None, :], keep.shape + (3,)).reshape(-1, 3)
-                buf = _write(buf, k, d["pdg"].reshape(-1), d["ke"].reshape(-1), d["dir"].reshape(-1, 3), rep3(pos),
-                             rep(t_i), rep(tau_i), (d["weight"] * st.weight[jj][:, None, None]).reshape(-1),
-                             d["forced"].reshape(-1), jnp.full(k.shape, p, jnp.int32), rep(reg), rep(st.mu[jj]))
-                transfer = transfer.at[idx].add(jnp.where(valid, d["transfer"], 0.0).astype(dt), mode="drop")
-            else:
-                nlane = NJ.sample(kdraw, ph.nuc, Tl[jj], st.u[jj], mat, plus=st.charge[jj] > 0)
-                m_out = jnp.where(nlane.pdg == 22, 0.0, ME)
-                ke = (nlane.energy - m_out).astype(dt)
-                keep = nlane.mask & (ke > ph.cut) & valid[:, None]
-                k = keep.reshape(-1)
-                Kn = keep.shape[1]
-                rep = lambda a: jnp.broadcast_to(a[:, None], keep.shape).reshape(-1)
-                pd = nlane.p / jnp.maximum(jnp.linalg.norm(nlane.p, axis=-1, keepdims=True), 1e-30)
-                buf = _write(buf, k, nlane.pdg.reshape(-1), ke.reshape(-1), pd.reshape(-1, 3).astype(dt),
-                             jnp.repeat(pos, Kn, axis=0), rep(t_i), rep(tau_i), rep(st.weight[jj]),
-                             jnp.zeros(k.shape, bool), jnp.full(k.shape, 3, jnp.int32), rep(reg), rep(st.mu[jj]))
-                transfer = transfer.at[idx].add(jnp.where(valid, nlane.eps, 0.0).astype(dt), mode="drop")
-                rot = jnp.where(valid[:, None], nlane.mu_dir.astype(dt), un[jj])
-                mu_dir = mu_dir.at[idx].set(rot, mode="drop")
+            use = sel & go
+
+            def one(c, p=p, g=g, b=b, use=use):
+                buf, transfer, mu_dir = c
+                idx, jj, valid = _gather(use, s.slots)
+                kpos, kdraw = jax.random.split(kb[b])
+                lb = lab[jj, p]
+                x0j, d01 = st.x[jj], xn[jj] - st.x[jj]
+                fr = jax.random.uniform(kpos, (s.slots, LOCATE_TRIES), dtype=dt)
+                pts = x0j[:, None, :] + fr[..., None] * d01[:, None, :]
+                hit = geom.locate_chord(x0j, pts) == lb[:, None]
+                first = jnp.argmax(hit, axis=1)
+                fsel = jnp.take_along_axis(fr, first[:, None], 1)[:, 0]
+                pos = x0j + fsel[:, None] * d01
+                t_i = st.t[jj] + fsel * h[jj] / v[jj]
+                tau_i = st.tau[jj] + fsel * dtau[jj]
+                mat = lab_mat[lb]
+                reg = lab_reg[lb]
+                if p < 3:
+                    d = WJ.split_samples(kdraw, ph.sec, p, Tl[jj], mat, st.u[jj], jnp.full(s.slots, g, jnp.int32),
+                                         lab_maxe[lb], g)
+                    keep = d["keep"] & valid[:, None, None]
+                    k = keep.reshape(-1)
+                    rep = lambda a: jnp.broadcast_to(a[:, None, None], keep.shape).reshape(-1)
+                    rep3 = lambda a: jnp.broadcast_to(a[:, None, None, :], keep.shape + (3,)).reshape(-1, 3)
+                    buf = _write(buf, k, d["pdg"].reshape(-1), d["ke"].reshape(-1), d["dir"].reshape(-1, 3), rep3(pos),
+                                 rep(t_i), rep(tau_i), (d["weight"] * st.weight[jj][:, None, None]).reshape(-1),
+                                 d["forced"].reshape(-1), jnp.full(k.shape, p, jnp.int32), rep(reg), rep(st.mu[jj]))
+                    transfer = transfer.at[idx].add(jnp.where(valid, d["transfer"], 0.0).astype(dt), mode="drop")
+                else:
+                    nlane = NJ.sample(kdraw, ph.nuc, Tl[jj], st.u[jj], mat, plus=st.charge[jj] > 0)
+                    m_out = jnp.where(nlane.pdg == 22, 0.0, ME)
+                    ke = (nlane.energy - m_out).astype(dt)
+                    keep = nlane.mask & (ke > ph.cut) & valid[:, None]
+                    k = keep.reshape(-1)
+                    Kn = keep.shape[1]
+                    rep = lambda a: jnp.broadcast_to(a[:, None], keep.shape).reshape(-1)
+                    pd = nlane.p / jnp.maximum(jnp.linalg.norm(nlane.p, axis=-1, keepdims=True), 1e-30)
+                    buf = _write(buf, k, nlane.pdg.reshape(-1), ke.reshape(-1), pd.reshape(-1, 3).astype(dt),
+                                 jnp.repeat(pos, Kn, axis=0), rep(t_i), rep(tau_i), rep(st.weight[jj]),
+                                 jnp.zeros(k.shape, bool), jnp.full(k.shape, 3, jnp.int32), rep(reg), rep(st.mu[jj]))
+                    transfer = transfer.at[idx].add(jnp.where(valid, nlane.eps, 0.0).astype(dt), mode="drop")
+                    rot = jnp.where(valid[:, None], nlane.mu_dir.astype(dt), un[jj])
+                    mu_dir = mu_dir.at[idx].set(rot, mode="drop")
+
+                return buf, transfer, mu_dir
+            # a bucket no lane fills is skipped: on a GPU its samplers' loops cost a fixed time per step
+            c = (buf, transfer, mu_dir)
+            buf, transfer, mu_dir = lax.cond(jnp.any(use), one, lambda c: c, c) if SKIP_EMPTY else one(c)
 
         T_new = jnp.maximum(Tl - dE - transfer, 0.0)
 
         # decays at the end of the step
         p, g, sel = buckets[-1]
-        idx, jj, valid = _gather(sel & go, s.slots)
-        pmu = jnp.sqrt(T_new[jj] * (T_new[jj] + 2 * MMU))[:, None] * mu_dir[jj]
-        ke, plab = SJ.sample_decay(kb[-1], jnp.repeat(pmu, g, axis=0))
-        ke = ke.reshape(s.slots, g, 1).astype(dt)
-        keep, wc, forced = WJ.copy_rule(ke, jnp.full(s.slots, g, jnp.int32), jnp.full(s.slots, ph.decay_maxe, dt))
-        keep = keep & valid[:, None, None]
-        k = keep.reshape(-1)
-        rep = lambda a: jnp.repeat(a, g, axis=0)
-        pdg_e = jnp.where(st.charge[jj] < 0, 11, -11).astype(jnp.int32)
-        dl = plab / jnp.maximum(jnp.linalg.norm(plab, axis=-1, keepdims=True), 1e-30)
-        buf = _write(buf, k, rep(pdg_e), ke.reshape(-1), dl.astype(dt), rep(xn[jj]), rep(st.t[jj] + h[jj] / v[jj]),
-                     rep(st.tau_d[jj]), (wc[..., 0] * st.weight[jj][:, None]).reshape(-1), forced.reshape(-1),
-                     jnp.full(k.shape, 4, jnp.int32), rep(lab_reg[geom.locate(xn[jj])]), rep(st.mu[jj]))
+        use = sel & go
+
+        def decays(buf):
+            idx, jj, valid = _gather(use, s.slots)
+            pmu = jnp.sqrt(T_new[jj] * (T_new[jj] + 2 * MMU))[:, None] * mu_dir[jj]
+            ke, plab = SJ.sample_decay(kb[-1], jnp.repeat(pmu, g, axis=0))
+            ke = ke.reshape(s.slots, g, 1).astype(dt)
+            keep, wc, forced = WJ.copy_rule(ke, jnp.full(s.slots, g, jnp.int32), jnp.full(s.slots, ph.decay_maxe, dt))
+            keep = keep & valid[:, None, None]
+            k = keep.reshape(-1)
+            rep = lambda a: jnp.repeat(a, g, axis=0)
+            pdg_e = jnp.where(st.charge[jj] < 0, 11, -11).astype(jnp.int32)
+            dl = plab / jnp.maximum(jnp.linalg.norm(plab, axis=-1, keepdims=True), 1e-30)
+            buf = _write(buf, k, rep(pdg_e), ke.reshape(-1), dl.astype(dt), rep(xn[jj]), rep(st.t[jj] + h[jj] / v[jj]),
+                         rep(st.tau_d[jj]), (wc[..., 0] * st.weight[jj][:, None]).reshape(-1), forced.reshape(-1),
+                         jnp.full(k.shape, 4, jnp.int32), rep(lab_reg[geom.locate(xn[jj])]), rep(st.mu[jj]))
+            return buf
+        buf = lax.cond(jnp.any(use), decays, lambda c: c, buf) if SKIP_EMPTY else decays(buf)
 
         # the new state (deferred lanes keep theirs)
         rn = -jnp.log(jax.random.uniform(ks[4], (n, 4), dtype=dt, minval=jnp.finfo(dt).tiny))
