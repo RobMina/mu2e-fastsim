@@ -12,7 +12,8 @@ then gets, for each reference and each threshold label ("design" or the value), 
 mean(P_miss - P_miss_ref) over the muons that reach the CE-like region in both, with its paired standard error. Same
 muons in every point, so the paired error is the one that decides small differences (compare_points' combined error is
 an upper bound). Writes scan.json (one row per point, rewritten after every point; "complete" once all are in) into
---out, and with --save-p-miss p_miss_<label>.npz (float32 per threshold label).
+--out, and with --save-p-miss p_miss_<label>.npz (float32 per threshold label; with below-plane replicas also
+live_weight, each muon's weight in the inefficiency and in the paired differences).
 """
 from __future__ import annotations
 
@@ -29,24 +30,36 @@ ROW_KEYS = ("inefficiency", "inefficiency_err", "inefficiency_sector", "ineffici
             "stopped_fraction", "uncovered_fraction", "n_bars", "wall_s")
 
 
-def paired(a, b):
-    """mean(a - b) and its standard error over the entries finite in both (P_miss arrays, NaN = stopped)."""
+def paired(a, b, wa=None, wb=None):
+    """mean(a - b) and its standard error over the entries finite in both (P_miss arrays, NaN = stopped), and their
+    count. With live weights (fom p_miss_weight, below-plane replicas) each muon counts with min(wa, wb), as the
+    inefficiency weights it (the same muons live in both designs when the stacks match)."""
     m = np.isfinite(a) & np.isfinite(b)
-    n = int(m.sum())
-    if n < 2:
-        return float("nan"), float("nan"), n
     d = a[m].astype(np.float64) - b[m].astype(np.float64)
-    return float(d.mean()), float(d.std(ddof=1) / np.sqrt(n)), n
+    if wa is None and wb is None:
+        n = int(m.sum())
+        if n < 2:
+            return float("nan"), float("nan"), n
+        return float(d.mean()), float(d.std(ddof=1) / np.sqrt(n)), n
+    one = np.ones(len(a))
+    w = np.minimum(one if wa is None else np.asarray(wa, np.float64), one if wb is None else np.asarray(wb, np.float64))
+    w = w[m]
+    n, sw = int((w > 0).sum()), float(w.sum())
+    if n < 2 or sw <= 0:
+        return float("nan"), float("nan"), n
+    mean = float((w * d).sum() / sw)
+    return mean, float(np.sqrt((w ** 2 * (d - mean) ** 2).sum()) / sw), n
 
 
-def paired_block(p_miss, refs):
-    """{ref: {threshold label: paired difference}} of one point's P_miss arrays against each reference's."""
+def paired_block(p_miss, refs, weight=None, ref_weights=None):
+    """{ref: {threshold label: paired difference}} of one point's P_miss arrays against each reference's (weights:
+    the point's and each reference's live weights, None without replicas)."""
     out = {}
     for ref, pm_ref in refs.items():
         out[ref] = {}
         for lab, q in p_miss.items():
             if lab in pm_ref:
-                d, se, n = paired(q, pm_ref[lab])
+                d, se, n = paired(q, pm_ref[lab], weight, (ref_weights or {}).get(ref))
                 out[ref][lab] = dict(d_ineff=d, d_ineff_err=se, n=n)
     return out
 
@@ -85,7 +98,10 @@ def main(argv=None):
     labels = [pt["label"] for pt in points]
     if len(set(labels)) != len(labels):
         raise SystemExit("scan: duplicate labels")
-    refs_wanted = a.refs if a.refs is not None else labels[:1]
+    bad = [lab for lab in labels if not lab or "/" in lab or lab.startswith(".")]
+    if bad:
+        raise SystemExit(f"scan: labels name the p_miss_<label>.npz files: {bad}")
+    refs_wanted = list(dict.fromkeys(a.refs)) if a.refs is not None else labels[:1]
     missing = set(refs_wanted) - set(labels)
     if missing:
         raise SystemExit(f"scan: reference labels not in the points: {sorted(missing)}")
@@ -102,7 +118,7 @@ def main(argv=None):
                               keep_p_miss=True)
     dtype = np.float64 if a.dtype == "float64" else np.float32
     order = [labels.index(r) for r in refs_wanted] + [i for i, lab in enumerate(labels) if lab not in refs_wanted]
-    refs, rows, t0 = {}, {}, time.perf_counter()
+    refs, rows, weights, t0 = {}, {}, {}, time.perf_counter()
 
     def write(rows, complete):
         """scan.json after every point (complete False until the last): a job that runs out of time keeps its rows."""
@@ -119,19 +135,24 @@ def main(argv=None):
         r = fom.evaluate(designs[i], muons, ctx, cfg, None, dtype)
         KT.check_tables(r, a)
         pm = r.pop("p_miss")
+        wt = r.pop("p_miss_weight", None)
         r.pop("counters_text", None)
+        weights[labels[i]] = wt
         if labels[i] in refs_wanted:
             refs[labels[i]] = pm
         rows[i] = row_of(labels[i], r)
         rows[i]["design"] = designs[i].as_dict()
-        rows[i]["paired"] = paired_block(pm, refs) if len(refs) == len(refs_wanted) else None
+        rows[i]["paired"] = (paired_block(pm, refs, wt, {k: weights[k] for k in refs})
+                             if len(refs) == len(refs_wanted) else None)
         if a.save_p_miss:
-            np.savez_compressed(os.path.join(a.out, f"p_miss_{labels[i]}.npz"), **pm)
+            np.savez_compressed(os.path.join(a.out, f"p_miss_{labels[i]}.npz"),
+                                **pm, **({} if wt is None else {"live_weight": wt}))
         print(json.dumps(dict(label=labels[i], inefficiency=r["inefficiency"], wall_s=r["wall_s"],
                               p_miss_timing_s=r.get("p_miss_timing_s"))), flush=True)
         if len(refs) == len(refs_wanted):      # the references are scored first: pair them once all are in
             for lab in refs_wanted:
-                rows[labels.index(lab)]["paired"] = paired_block(refs[lab], refs)
+                rows[labels.index(lab)]["paired"] = paired_block(refs[lab], refs, weights[lab],
+                                                                 {k: weights[k] for k in refs})
         write(rows, complete=len(rows) == len(points))
     return 0
 

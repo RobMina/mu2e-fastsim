@@ -706,7 +706,8 @@ def _slope_ok(gid, x, y, lo, hi, msd, ng):
 
 
 FINDER_MAX_HITS = 8        # _combination_ok: candidate hits kept per (group, layer, side), the most-lit first
-_COMBO_CHUNK = 1 << 22     # _combination_ok: combinations per chunk of groups
+_COMBO_CHUNK = 1 << 22     # _combination_ok: combinations per chunk of groups; a k-layer search keeps at most
+                           # _COMBO_CHUNK ** (1 / k) hits per layer (8 hits up to k = 7)
 
 
 def _combination_ok(gid, layer, x, y, lo, hi, msd, m, ng, nmax):
@@ -765,7 +766,8 @@ def _combination_search(ok, gm, has, X, Y, lo, hi, msd, mm, nmax):
     """_combination_ok's search for groups gm (all with combination size mm): sets ok[g] where some mm-layer subset
     and one hit per layer pass (ok, has [n, nmax], X, Y [n, nmax, C] (NaN = no hit), lo, hi, msd [n])."""
     from itertools import combinations
-    C = X.shape[2]
+    C = min(X.shape[2], max(1, int(_COMBO_CHUNK ** (1.0 / mm))))   # combinations per group <= _COMBO_CHUNK: beyond
+    X, Y = X[:, :, :C], Y[:, :, :C]                                 # it only the most-lit hits of each layer
     step = max(1, _COMBO_CHUNK // C ** mm)
     for subset in combinations(range(nmax), mm):
         sub = gm[has[gm][:, list(subset)].all(1) & ~ok[gm]]

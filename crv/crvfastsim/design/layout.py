@@ -319,9 +319,13 @@ def offset_plan(c, design, cfg=LayoutConfig()):
     clips = {k: float(v) for k, v in cfg.offset_clip}
     for secs, g, sig in offset_chains(c):
         nl = max(int(design.n_layers or c.get(f"crs.nLayers{nm}", n_glob)) for nm in secs)
-        if len(d_sh) != nl:
+        if design.layer_shifts is None:                                  # a scalar offset: j x its step, every chain
+            d_j = np.arange(nl) * (layer_offset(c, design) - layer_offset(c, base))
+        elif len(d_sh) != nl:
             raise ValueError(f"layer_shifts has {len(d_sh)} entries for the {nl} layers of {secs[0]}")
-        u = d_sh * sig                                                   # layer j's move along g
+        else:
+            d_j = d_sh
+        u = d_j * sig                                                    # layer j's move along g
         need = float(u.max() - u.min())                                  # (N - 1) |offset - reference| if uniform
         clip = clips.get(secs[0], 0.0)
         need_len = need                  # also when clipped: the high end tracks the other chains at the end wall

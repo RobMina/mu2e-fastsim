@@ -16,7 +16,9 @@
                      (arms: parse_finder_arm, e.g. "corrected", "off", "slope:T3=-6:6+nospread").
 With FomConfig.keep_p_miss the result also carries ``p_miss``: {label: float32 [n] P_miss per muon, NaN for the
 muons that stop}, label "design" for the design's thresholds and the threshold for each extra one, for paired
-comparisons of designs on the same muons (not JSON: pop it before writing).
+comparisons of designs on the same muons (not JSON: pop it before writing). With below-plane replicas (not every muon
+one unweighted track) P_miss is NaN only where no replica lives, and ``p_miss_weight`` (float32 [n]) carries each
+muon's live weight, the weight it has in the inefficiency.
 The nominal design is the Design() of the same counters file, run through the same code.
 """
 from __future__ import annotations
@@ -643,6 +645,8 @@ def _finder_cfg(dg, ctx, bars, cfg, parent, slope_windows=None, slope_test=None)
                        cfg.slope_windows if slope_windows is None else slope_windows, parent, cfg.rect_finder,
                        slope_test=cfg.finder_slope_test if slope_test is None else slope_test)
     if cfg.finder_hit_frac is not None:
+        if not 0.0 <= float(cfg.finder_hit_frac) <= 1.0:
+            raise ValueError(f"finder_hit_frac must be in [0, 1], not {cfg.finder_hit_frac}")
         fc["candidate_min_frac"] = float(cfg.finder_hit_frac)
     return fc
 
@@ -756,5 +760,9 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
         out["p_miss_timing_s"] = timing_s         # seconds per P_miss pass (the first pass of a threshold set pays
                                                   # the time-window factor, the arms after it reuse it)
     if cfg.keep_p_miss:
-        out["p_miss"] = {lab: np.where(live, q, np.nan).astype(np.float32) for lab, q in pms.items()}
+        if identity:
+            out["p_miss"] = {lab: np.where(live, q, np.nan).astype(np.float32) for lab, q in pms.items()}
+        else:                        # replicas: each muon counts with its live weight (summary), NaN where none lives
+            out["p_miss"] = {lab: np.where(lw > 0, q, np.nan).astype(np.float32) for lab, q in pms.items()}
+            out["p_miss_weight"] = lw.astype(np.float32)
     return out

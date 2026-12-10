@@ -624,6 +624,8 @@ def run_swap(a, sw):
                 "place_policy": a.place_policy})
     mods = S.parse_modules(sw["swap_modules"])
     mods = mods[:sw.get("n_swap", len(mods))]
+    if a.finder_slope_test != "stock" and a.no_finder_cuts:
+        raise SystemExit("crv_design: finder_slope_test needs the finder cuts")
     rep = S.Replacement.from_dict(replacement_dict(sw))
     ts = sw.get("rep_table_set")
     ref = (NATIVE_SETS[ts]["thickness"], NATIVE_SETS[ts]["width"]) if ts else None
@@ -636,7 +638,7 @@ def run_swap(a, sw):
                         coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters),
                         time_window=time_window(a.time_window, a.windows),
                         rect_finder=sw.get("swap_rect_finder") or "any",
-                        slope_windows=checked_slope_windows(a, ctx),
+                        slope_windows=checked_slope_windows(a, ctx), finder_slope_test=a.finder_slope_test,
                         below=below_config(a.below_gdml, a.below_replicas))
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
