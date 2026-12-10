@@ -47,7 +47,7 @@ No Mu2e-internal data or results are stored here; the field maps, geometry and r
 | `beamfastsim/cereference.py`, `cecompare.py` | Geant4 CeEndpoint reference table from `ReadVirtualDetector` trees; fast vs Geant4 at the entry plane (filter-implying selection, energy MPV/FWHM/tail fractions); `--mode pair`: two fast runs of the same starts (e.g. device vs NumPy) with paired errors |
 | `fcl/g4ref_mubeam_ntpart.fcl`, `art/run_g4ref.sh` | stock DS stage of SimJob MDC2025ac with a per-muon tree |
 | `art/run_fast_cpu.sh` | g4table + field check + fast run + comparison on a GPVM core |
-| `art/eaf_beam.sh` | the same plus a benchmark on an EAF A100 slice (`core/eaf/eafhub.py run`) |
+| `art/eaf_beam.sh` | the same plus a benchmark on an EAF A100 slice (`python -m mu2efastsim.endpoints.eaf submit`, a one-line job script calling it with `"$M2FS_OUT"`) |
 
 ```bash
 # GPVM: G4 reference (stock DS stage, ~12 ms/muon), then the fast arm on the same muons
