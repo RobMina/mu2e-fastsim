@@ -141,7 +141,11 @@ class CrvDesignJob:
         if p.get("swap_modules"):
             return Resources(**(kit_task.RESOURCES_TRIANGLE if p.get("rep_profile") == "triangle"
                                 else kit_task.RESOURCES_SWAP))
-        return Resources(**(kit_task.RESOURCES_TRIANGLE if p["profile"] == "triangle" else kit_task.RESOURCES))
+        if p["profile"] == "triangle":
+            return Resources(**kit_task.RESOURCES_TRIANGLE)
+        if p.get("place_policy") or p.get("time_window"):
+            return Resources(**kit_task.RESOURCES_PLACED)
+        return Resources(**kit_task.RESOURCES)
 
     def render(self, p, manifest=None):
         from mu2efastsim.endpoints import kit as K
