@@ -210,6 +210,10 @@ class DeviceCosmicSource(CosmicSource):
         self.accepted_from_overenergy += int(host["carried"])
         self.batches += 1
 
+    def _available(self):
+        """Accepted events filled so far, staged batches included."""
+        return len(self.clocks) + self._pending_events
+
     def _flush(self):
         """Join the filled batches into buffer/clocks (the same rows, slots and dtypes as joining them one by one)."""
         if not self._frames:
@@ -222,11 +226,7 @@ class DeviceCosmicSource(CosmicSource):
     def generate(self, count, **kw):
         if self.closed or self.failed:
             raise RuntimeError("device CRY source is closed or failed")
-        if isinstance(count, int) and not isinstance(count, bool):
-            while len(self.clocks) + self._pending_events < count:
-                self._fill()
-        self._flush()
-        gen, subruns, receipt = super().generate(count, **kw)
+        gen, subruns, receipt = super().generate(count, **kw)     # fills until _available() >= count, then _flush
         receipt.update(generator="jax-cry-1.7", sampling=self.sampling, device=str(self.device),
                        particle_capacity=self.capacity, selected_capacity=self.selected_capacity,
                        device_batches=self.batches, device_setup_s=self.setup_s,

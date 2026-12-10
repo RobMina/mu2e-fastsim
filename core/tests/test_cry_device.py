@@ -196,6 +196,22 @@ def test_batched_host_join_equals_the_per_batch_join(setup):
     np.testing.assert_array_equal(clk, oclk)
 
 
+def test_one_filling_loop_counts_staged_batches(setup):
+    # the base generate is the only filling loop: it counts the device source's staged batches (_available) and joins
+    # them once (_flush); counts it rejects (numpy integers, bools) raise before any batch is filled, never spin
+    config = CosmicConfig((0,20000,0), (-10000,-5000,-10000), (10000,10000,10000),
+                          (-200000,-10000,-200000), (200000,15000,200000), "fixture")
+    with D.DeviceCosmicSource(config, seed=3, raw_batch=5000, selected_capacity=2048, table=TABLE,
+                              require_gpu=False) as source:
+        for bad in (np.int64(10), True, 0):
+            with pytest.raises(ValueError):
+                source.generate(bad)
+        assert source.batches == 0
+        gen, _, _ = source.generate(30)
+        assert source._pending_events == 0 and not source._frames
+        assert source._available() == len(source.clocks) and gen.event.nunique() <= 30
+
+
 @pytest.mark.pr_params("0")
 @pytest.mark.parametrize("species", range(7))
 def test_conditional_energy_sampler_shared_primary_and_exact_pdf_pmf(setup, species):
