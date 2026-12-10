@@ -69,6 +69,7 @@ def validate(params: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(f"crv_design: below must be one of {sorted(kit_task.BELOW_GDML)} or empty")
     kit_task.check_swap(p)
     kit_task.remedy_words(p["place_remedies"])
+    kit_task.slope_windows(p["slope_windows"])
     if p["place_remedies"] and not p["place_policy"]:
         raise ValueError("crv_design: place_remedies need a place_policy")
     return p

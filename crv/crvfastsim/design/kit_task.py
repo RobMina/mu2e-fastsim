@@ -8,7 +8,9 @@ pinned by sha256 in the submission manifest and checked by the job before use (d
 
 Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
   design knobs  n_layers, thickness, width, max_length, absorber, tilt_deg, fiber_diameter, counters_per_module,
-                coincidence_layers or spare_layers (k = N - spare in every sector), pe_threshold (module.Design)
+                coincidence_layers or spare_layers (k = N - spare in every sector), pe_threshold, layer_offset
+                (module.Design; layer_offset: mm across the bars from one layer to the next, re-tiled by layout.py
+                when placed, with the gap census of gaps.py against the stock offset)
   absorber_material  G4_Al, MildSteel, G4_Pb, G4_POLYETHYLENE or empty (stock); one mode spec per material
   profile       empty or "rect" (rectangular counters); "triangle" (interleaved prisms, module.py) needs
                 table_mode native
@@ -29,6 +31,10 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
                 lay the design out and place it in the detector envelope (design.placement), scoring every placed
                 variant ("each": the base placement, or every remedy alone when it does not place)
   place_stagger_max, place_clearance, place_max_trim, place_max_shift  placement ranges [mm] (PlacementConfig)
+  place_tie_walls  1: the sectors of one wall (D1..D4) move together in the placement (PlacementConfig.tie_walls)
+  place_offset_ends  layer_offset re-tiling where a chain's low end has no room (PlacementConfig.offset_ends): empty
+                or "strict" (nothing gives), "clip" (the chain stops short at that end), "notch" (the fixed
+                shielding is cut back; sectors in the way still clip)
   place_remedies  ';'-separated remedies, move:<name>:<S1>,<S2>:<dx>,<dy>,<dz>:<max_mm> (move sectors),
                 thin:<name>:<sheet>|<sheet>:<min_mm> (thin borated-poly sheets; sheet = G4 name, type<k> or label
                 text) or movethin:<name>:<S1>,<S2>:<dx>,<dy>,<dz>:<max_mm>:<sheet>|<sheet>:<min_mm> (both)
@@ -39,6 +45,8 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
                 pulse times (veto.TimeWindowConfig, calibrated defaults), each sector's maxTimeDifference
   window_side, window_top  ns, with time_window stock: the window of the side (R, L) or top (T) sectors and their
                 placed fillers; empty = the stock 10 / 20 ns
+  slope_windows  empty = Offline's stock finder slope windows (as before); "T3=-6:6,R1=-5:5": the named stock
+                sectors' slope window (minSlope:maxSlope) replaced, their placed fillers included (fom.FomConfig)
   swap_modules  empty = the design above (as before); "S.m<i>,...": a module swap (design.swap) on the stock Run 2
                 CRV instead (every design knob, placement and table_mode empty): the first n_swap modules of the list
                 are emptied and refilled inside their stock envelope by the replacement rep_*
@@ -52,7 +60,8 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
                 combinations) or most_lit (the most-lit counter per layer); swap_mixed  the search of swapped
                 modules with another layer count: either (default), alone or slots (swap.evaluate)
 Metrics: METRICS (inefficiency and its error, deadtime_rate_ratio, ly_margin, cost and its four terms, ...); with a
-placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy).
+placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy);
+with layer_offset also CENSUS_METRICS (the offset, gap census ok and its violations, counters added by the re-tiling).
 """
 from __future__ import annotations
 
@@ -61,12 +70,15 @@ import re
 
 # static names only: the kit process imports this module without numpy
 INT_KNOBS = ("n_layers", "counters_per_module", "coincidence_layers", "spare_layers")
-FLOAT_KNOBS = ("thickness", "width", "max_length", "absorber", "tilt_deg", "fiber_diameter", "pe_threshold")
+FLOAT_KNOBS = ("thickness", "width", "max_length", "absorber", "tilt_deg", "fiber_diameter", "pe_threshold",
+               "layer_offset")
 KNOBS = INT_KNOBS + FLOAT_KNOBS
 ABSORBER_MATERIALS = ("G4_Al", "MildSteel", "G4_Pb", "G4_POLYETHYLENE")   # = module.ABSORBER_MATERIALS (tested)
 COST_WEIGHTS = {"cost_w_scint": "scint_m3", "cost_w_channels": "channels", "cost_w_absorber": "absorber_t",
                 "cost_w_fiber": "fiber_m_mm2"}   # param -> fom.COST_TERMS key
-PLACE = ("place_policy", "place_stagger_max", "place_clearance", "place_max_trim", "place_max_shift", "place_remedies")
+PLACE = ("place_policy", "place_stagger_max", "place_clearance", "place_max_trim", "place_max_shift", "place_tie_walls",
+         "place_offset_ends", "place_remedies")
+OFFSET_ENDS = ("strict", "clip", "notch")   # = placement.OFFSET_ENDS (tested)
 PLACE_POLICIES = ("first", "each")       # = placement.POLICIES (tested)
 COINC_GROUPS = ("sector_type",)          # coinc_groups values (empty = every sector alone)
 TIME_WINDOWS = ("stock", "offline_mc")  # time_window values (empty = no time window; offline_mc adds the MC terms)
@@ -76,12 +88,16 @@ PROFILES = ("rect", "triangle")                    # = module.PROFILES (tested)
 TABLE_MODES = ("native",)                          # table_mode values (empty = scaled stock tables)
 # endpoint-resident table sets (table_mode native) under <crv_design data>/tables/<name>/, the TABLES names of the
 # Run 2 lengths, generated by crvfastsim.lookupgen for the counter below (fiber_x: the fibre's offset from the
-# prism's centroid towards its apex, mm; the table's provenance records it)
+# prism's centroid towards its apex, mm; the table's provenance records it). tol (mm, default NATIVE_TOL): how far a
+# point's thickness, width and fiber_diameter may be from the set's. The rectangle set was generated at its design's
+# knobs rounded to 0.01 mm (design A of the stock checks), so it serves that point's unrounded campaign knobs too.
+NATIVE_TOL = 1e-6
 NATIVE_SETS = {
     "tri_t30p00_w42p38_f1p5_h12p75": dict(profile="triangle", thickness=30.0, width=42.38, fiber_diameter=1.548,
                                           fiber_x=2.75),
     "tri_t20p00_w40p00_f1p5_h8p50": dict(profile="triangle", thickness=20.0, width=40.0, fiber_diameter=1.548,
                                          fiber_x=1.833333),
+    "t30p00_w42p38_f1p5_s21p46": dict(profile="rect", thickness=30.0, width=42.38, fiber_diameter=1.548, tol=0.01),
 }
 # module swap (design.swap): knobs and fixed strings; numpy-free names here, the job builds swap.Replacement
 SWAP_INT = ("n_swap", "rep_n_layers", "rep_counters", "rep_coincidence_layers", "rep_spare_layers", "rep_flip")
@@ -95,19 +111,20 @@ SWAP_METRICS = ("inefficiency_stock", "delta_inefficiency", "delta_inefficiency_
                 "channels_added", "ly_ratio", "n_affected", "n_swap", "rep_thickness_mm", "rep_width_mm",
                 "rep_counters_per_layer")
 _MODULE = re.compile(r"^[A-Za-z][A-Za-z0-9]*\.m[0-9]+$")
-FIXED = ("absorber_material", "profile", "interlock", "table_mode",
+FIXED = (("absorber_material", "profile", "interlock", "table_mode",
          "sample", "dtype", "pe_scale", "kappa", "f_acc", "beta", "aging_c1", "aging_ref",
-         "max_muons") + tuple(COST_WEIGHTS) + PLACE + ("coinc_groups", "time_window") + tuple(WINDOW_SECTORS) \
-    + ("below", "below_replicas")
+         "max_muons") + tuple(COST_WEIGHTS) + PLACE + ("coinc_groups", "time_window") + tuple(WINDOW_SECTORS)
+         + ("slope_windows", "below", "below_replicas"))
 PARAMS = KNOBS + FIXED + SWAP
 DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "interlock": "",
             "table_mode": "",
             "sample": "run2_ce_proxy_v1", "dtype": "float64",
             "pe_scale": 0.847, "kappa": 1.0, "f_acc": 0.5, "beta": 1.0, "aging_c1": 0.94 ** 5, "aging_ref": 0.86,
             "max_muons": 0, **{k: "" for k in COST_WEIGHTS}, "place_policy": "", "place_stagger_max": 60.0,
-            "place_clearance": 3.0, "place_max_trim": 120.0, "place_max_shift": 500.0, "place_remedies": "",
-            "coinc_groups": "", "time_window": "", **{k: "" for k in WINDOW_SECTORS}, **{k: "" for k in SWAP},
-            "below": "", "below_replicas": 16}
+            "place_clearance": 3.0, "place_max_trim": 120.0, "place_max_shift": 500.0, "place_tie_walls": 0,
+            "place_offset_ends": "", "place_remedies": "",
+            "coinc_groups": "", "time_window": "", **{k: "" for k in WINDOW_SECTORS}, "slope_windows": "",
+            **{k: "" for k in SWAP}, "below": "", "below_replicas": 16}
 # file names under the endpoint's crv_design data dir: generated lines (v1) or CRV-entry states (design.sample);
 # dev10m/dev60m: device CRY Run 2 + device overburden (design.device_sample, float64), 10M / 60M CRY events
 SAMPLES = {"run2_ce_proxy_v1": "run2_ce_proxy_v1.npz", "run2_ce_entry_v1": "run2_ce_entry_v1.npz",
@@ -116,7 +133,7 @@ SAMPLES = {"run2_ce_proxy_v1": "run2_ce_proxy_v1.npz", "run2_ce_entry_v1": "run2
 # a GDML file under the endpoint's crv_design data dir (UVA route only); empty = straight lines below the plane
 BELOW_GDML = {"run2_v10": "geometry/mu2e_run2_v10.gdml"}
 BELOW_REPLICAS = 16   # replicas per affected muon (below.REPLICAS; kept here so the CLI does not import below)
-# muons per sample (the muon count a below_replicas point scores: its resources and cap, below_resources)
+# muons per sample (the muon count a below_replicas point scores: its resources, below_resources)
 SAMPLE_MUONS = {"run2_ce_proxy_v1": 18287, "run2_ce_entry_v1": 14968, "run2_ce_entry_dev10m_v1": 147863,
                 "run2_ce_entry_dev60m_v1": 885295}
 # sha256 of each sample file, for the mounted (EAF) route, which has no endpoint shell to fingerprint it at submit:
@@ -132,7 +149,9 @@ METRICS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncovere
 PLACEMENT_METRICS = ("placement_feasible", "placement_shift_max_abs_mm", "placement_sheet_move_max_mm",
                      "placement_sheet_min_thickness_mm", "placement_shield_modified", "placement_remedy_mm",
                      "placement_n_variants")
-METRICS = METRICS + PLACEMENT_METRICS + SWAP_METRICS
+CENSUS_METRICS = ("layer_offset_mm", "gap_census_ok", "gap_census_n_violations", "offset_extension_counters",
+                  "offset_clip_max_mm", "offset_notch_max_mm")
+METRICS = METRICS + PLACEMENT_METRICS + CENSUS_METRICS + SWAP_METRICS
 TABLES = tuple(f"LookupTable_{t}" for t in ("1045_1", "1550_1", "2100_1", "2370_1", "3040_0", "3200_0", "4550_0",
                                              "5000_1", "5700_0", "6000_0", "6000_1", "6900_1"))
 RESOURCES = dict(cores=2, mem_gb=8, gpus=0, gpu_type="", minutes=30)
@@ -159,6 +178,7 @@ BODY = ('MU=@sample_path@\n'
         + " --cost-weights " + " ".join(f"{k}=@p_{k}@" for k in COST_WEIGHTS)
         + " " + " ".join(f"--{k.replace('_', '-')} @p_{k}@" for k in PLACE + ("coinc_groups", "time_window"))
         + " --windows " + " ".join(f"{k}=@p_{k}@" for k in WINDOW_SECTORS)
+        + " --slope-windows @p_slope_windows@"
         + " --swap " + " ".join(f"{k}=@p_{k}@" for k in SWAP)
         + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}" --below-gdml "${BELOW_GDML:-}" --below-replicas @p_below_replicas@'
         + ' > "$M2FS_OUT/point.txt" 2>&1 || { tail -20 "$M2FS_OUT/point.txt"; exit 6; }\n'
@@ -174,8 +194,9 @@ def native_set(p):
             raise ValueError(f"crv_design: table_mode native needs {k} (the counter of a NATIVE_SETS entry)")
         want[k] = float(p[k])
     for name, c in NATIVE_SETS.items():
-        if c["profile"] == want["profile"] and all(abs(c[k] - want[k]) < 1e-6 for k in ("thickness", "width",
-                                                                                       "fiber_diameter")):
+        tol = c.get("tol", NATIVE_TOL)
+        if c["profile"] == want["profile"] and all(abs(c[k] - want[k]) <= tol for k in ("thickness", "width",
+                                                                                      "fiber_diameter")):
             return name
     raise ValueError(f"crv_design: no native table set for {want}; sets: {sorted(NATIVE_SETS)}")
 
@@ -319,10 +340,15 @@ def metrics_of(r):
                  placement_shield_modified=pl["shield_modified"],
                  placement_remedy_mm=(pl["remedy"] or {}).get("amount_mm", 0.0),
                  placement_n_variants=len(r["placement_variants"]))
+    if "gap_census" in r:                      # only with Design.layer_offset
+        gc = r["gap_census"]
+        m.update(layer_offset_mm=gc["layer_offset_mm"], gap_census_ok=gc["ok"],
+                 gap_census_n_violations=gc["n_violations"], offset_extension_counters=gc["extension_counters"],
+                 offset_clip_max_mm=gc["clip_max_mm"], offset_notch_max_mm=gc["notch_max_mm"])
     return {k: float(v) for k, v in m.items()}
 
 
-def placement_config(policy, stagger_max, clearance, max_trim, max_shift, remedies):
+def placement_config(policy, stagger_max, clearance, max_trim, max_shift, remedies, tie_walls=0, offset_ends=""):
     """fom.FomConfig.placement from the place_* params; None when policy is empty."""
     if not policy:
         return None
@@ -331,7 +357,8 @@ def placement_config(policy, stagger_max, clearance, max_trim, max_shift, remedi
     stag = tuple(sorted({top - 10.0 * i for i in range(int(top // 10.0) + 1)} | {0.0}, reverse=True)) if top > 0 \
         else (0.0,)
     return P.PlacementConfig(stagger_mm=stag, clearance=float(clearance), max_trim=float(max_trim),
-                             max_shift=float(max_shift), remedies=P.parse_remedies(remedies), policy=policy)
+                             max_shift=float(max_shift), remedies=P.parse_remedies(remedies), policy=policy,
+                             tie_walls=bool(int(float(tie_walls or 0))), offset_ends=offset_ends or "strict")
 
 
 def coincidence_groups(mode, counters):
@@ -407,6 +434,27 @@ def time_window(mode, pairs):
                                                  for init in inits), **extra)
 
 
+_SLOPE = re.compile(r"^([A-Z][A-Za-z0-9]*)=([-+]?\d+(?:\.\d*)?):([-+]?\d+(?:\.\d*)?)$")
+
+
+def slope_windows(text):
+    """fom.FomConfig.slope_windows from the slope_windows param, checked without numpy: () when empty; else
+    "SECTOR=MIN:MAX" items, comma-separated (e.g. "T3=-6:6"), each replacing that stock sector's finder slope window
+    (Offline's minSlope / maxSlope, dz per layer step over the layer pitch). Raises ValueError."""
+    out = []
+    for it in (x.strip() for x in (text or "").split(",")):
+        if not it:
+            continue
+        m = _SLOPE.match(it)
+        if not m or not float(m.group(2)) < float(m.group(3)):
+            raise ValueError(f"crv_design: slope window {it!r}: expected SECTOR=MIN:MAX with MIN < MAX, e.g. T3=-6:6")
+        out.append((m.group(1), float(m.group(2)), float(m.group(3))))
+    names = [n for n, _, _ in out]
+    if len(set(names)) != len(names):
+        raise ValueError("crv_design: slope_windows names each sector once")
+    return tuple(out)
+
+
 def run(argv=None):
     """The job side: evaluate one design point, write eval.json and metrics.json into --out."""
     import argparse
@@ -434,10 +482,14 @@ def run(argv=None):
     p.add_argument("--place-policy", default="", choices=("",) + PLACE_POLICIES)
     for k in ("place_stagger_max", "place_clearance", "place_max_trim", "place_max_shift"):
         p.add_argument("--" + k.replace("_", "-"), type=float, default=DEFAULTS[k])
+    p.add_argument("--place-tie-walls", type=float, default=DEFAULTS["place_tie_walls"])
+    p.add_argument("--place-offset-ends", default="", choices=("",) + OFFSET_ENDS)
     p.add_argument("--place-remedies", default="")
     p.add_argument("--coinc-groups", default="", choices=("",) + COINC_GROUPS)
     p.add_argument("--time-window", default="", choices=("",) + TIME_WINDOWS)
     p.add_argument("--windows", nargs="*", default=[])
+    p.add_argument("--slope-windows", default="",
+                   help="finder slope windows replacing the stock ones, SECTOR=MIN:MAX,...")
     p.add_argument("--table-mode", default="scaled", choices=("scaled", "native"),
                    help="optics: stock tables scaled to the counter, or the counters' own tables (--native-lookup-dir)")
     p.add_argument("--native-lookup-dir", default="", help="the design counters' own tables (table mode native)")
@@ -460,6 +512,12 @@ def run(argv=None):
     design = M.Design(**design_dict(a.design))
     remedy_words(a.place_remedies)
     ctx = fom.Context(lookup_dir=a.lookup_dir, native_lookup_dir=a.native_lookup_dir or None)
+    sw = slope_windows(a.slope_windows)
+    unknown = sorted(set(n for n, _, _ in sw) - set(ctx.cuts))
+    if unknown:
+        raise SystemExit(f"crv_design: slope_windows: no stock sector {unknown}")
+    if sw and a.no_finder_cuts:
+        raise SystemExit("crv_design: slope_windows need the finder cuts")
     native = {} if a.table_mode == "scaled" else dict(
         table_mode="native", **({} if a.native_model_scale is None else {"native_model_scale": a.native_model_scale}))
     cfg = fom.FomConfig(optics=O.OpticsConfig(pe_scale=a.pe_scale, **native),
@@ -467,9 +525,10 @@ def run(argv=None):
                         aging_c1=a.aging_c1, aging_ref=a.aging_ref, cost_weights=cost_weights(a.cost_weights),
                         finder_cuts=not a.no_finder_cuts, prism_finder_positions=a.prism_finder_positions,
                         placement=placement_config(a.place_policy, a.place_stagger_max, a.place_clearance,
-                                                   a.place_max_trim, a.place_max_shift, a.place_remedies),
+                                                   a.place_max_trim, a.place_max_shift, a.place_remedies,
+                                                   a.place_tie_walls, a.place_offset_ends),
                         coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters))
-    cfg = dataclasses.replace(cfg, time_window=time_window(a.time_window, a.windows),
+    cfg = dataclasses.replace(cfg, time_window=time_window(a.time_window, a.windows), slope_windows=sw,
                               below=below_config(a.below_gdml, a.below_replicas))
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
