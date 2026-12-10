@@ -30,7 +30,9 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
   place_policy  empty = no placement (module.build on the stock sector positions, as before); "first" or "each":
                 lay the design out and place it in the detector envelope (design.placement), scoring every placed
                 variant ("each": the base placement, or every remedy alone when it does not place)
-  place_stagger_max, place_clearance, place_max_trim, place_max_shift  placement ranges [mm] (PlacementConfig)
+  place_stagger_max, place_clearance, place_max_trim, place_max_shift  placement ranges [mm] (PlacementConfig);
+                the joint stagger is the largest of place_stagger_max, then 10 mm steps down to 0, that places (a
+                study may vary place_stagger_max as a knob; placement_stagger_mm reports the stagger used)
   place_tie_walls  1: the sectors of one wall (D1..D4) move together in the placement (PlacementConfig.tie_walls)
   place_offset_ends  layer_offset re-tiling where a chain's low end has no room (PlacementConfig.offset_ends): empty
                 or "strict" (nothing gives), "clip" (the chain stops short at that end), "notch" (the fixed
@@ -60,8 +62,9 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
                 combinations) or most_lit (the most-lit counter per layer); swap_mixed  the search of swapped
                 modules with another layer count: either (default), alone or slots (swap.evaluate)
 Metrics: METRICS (inefficiency and its error, deadtime_rate_ratio, ly_margin, cost and its four terms, ...); with a
-placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy);
-with layer_offset also CENSUS_METRICS (the offset, gap census ok and its violations, counters added by the re-tiling).
+placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy,
+joint stagger); with layer_offset also CENSUS_METRICS (the offset, gap census ok and its violations, counters added by
+the re-tiling).
 """
 from __future__ import annotations
 
@@ -143,7 +146,7 @@ METRICS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncovere
            "wall_s")
 PLACEMENT_METRICS = ("placement_feasible", "placement_shift_max_abs_mm", "placement_sheet_move_max_mm",
                      "placement_sheet_min_thickness_mm", "placement_shield_modified", "placement_remedy_mm",
-                     "placement_n_variants")
+                     "placement_n_variants", "placement_stagger_mm")
 CENSUS_METRICS = ("layer_offset_mm", "gap_census_ok", "gap_census_n_violations", "offset_extension_counters",
                   "offset_clip_max_mm", "offset_notch_max_mm")
 METRICS = METRICS + PLACEMENT_METRICS + CENSUS_METRICS + SWAP_METRICS
@@ -154,6 +157,9 @@ RESOURCES = dict(cores=2, mem_gb=8, gpus=0, gpu_type="", minutes=30)
 RESOURCES_TRIANGLE = dict(RESOURCES, mem_gb=18)
 # a swap scores the stock CRV on the whole sample, then the muons crossing the swapped envelopes again
 RESOURCES_SWAP = dict(RESOURCES, mem_gb=16)
+# placed or time-windowed rectangles on the 885k-muon sample: R3 placed scoring (no window) peaked at 10.5 GB and the
+# kit's 8 GB ran out of memory with the time window (G1, 2026-12-05)
+RESOURCES_PLACED = dict(RESOURCES, mem_gb=16)
 
 BODY = ('MU=@sample_path@\n'
         'echo "@sample_sha256@  $MU" | sha256sum -c - > /dev/null || { echo "sample $MU does not match its pin"; exit 3; }\n'
@@ -325,7 +331,7 @@ def metrics_of(r):
                  placement_sheet_min_thickness_mm=pl["sheet_min_thickness_mm"],
                  placement_shield_modified=pl["shield_modified"],
                  placement_remedy_mm=(pl["remedy"] or {}).get("amount_mm", 0.0),
-                 placement_n_variants=len(r["placement_variants"]))
+                 placement_n_variants=len(r["placement_variants"]), placement_stagger_mm=pl["stagger_mm"])
     if "gap_census" in r:                      # only with Design.layer_offset
         gc = r["gap_census"]
         m.update(layer_offset_mm=gc["layer_offset_mm"], gap_census_ok=gc["ok"],
@@ -414,6 +420,17 @@ def slope_windows(text):
     return tuple(out)
 
 
+def checked_slope_windows(a, ctx):
+    """slope_windows of the job, checked against the stock sectors and the finder cuts."""
+    sw = slope_windows(a.slope_windows)
+    unknown = sorted(set(n for n, _, _ in sw) - set(ctx.cuts))
+    if unknown:
+        raise SystemExit(f"crv_design: slope_windows: no stock sector {unknown}")
+    if sw and a.no_finder_cuts:
+        raise SystemExit("crv_design: slope_windows need the finder cuts")
+    return sw
+
+
 def run(argv=None):
     """The job side: evaluate one design point, write eval.json and metrics.json into --out."""
     import argparse
@@ -471,12 +488,7 @@ def run(argv=None):
     design = M.Design(**design_dict(a.design))
     remedy_words(a.place_remedies)
     ctx = fom.Context(lookup_dir=a.lookup_dir, native_lookup_dir=a.native_lookup_dir or None)
-    sw = slope_windows(a.slope_windows)
-    unknown = sorted(set(n for n, _, _ in sw) - set(ctx.cuts))
-    if unknown:
-        raise SystemExit(f"crv_design: slope_windows: no stock sector {unknown}")
-    if sw and a.no_finder_cuts:
-        raise SystemExit("crv_design: slope_windows need the finder cuts")
+    sw = checked_slope_windows(a, ctx)
     native = {} if a.table_mode == "scaled" else dict(
         table_mode="native", **({} if a.native_model_scale is None else {"native_model_scale": a.native_model_scale}))
     cfg = fom.FomConfig(optics=O.OpticsConfig(pe_scale=a.pe_scale, **native),
@@ -540,6 +552,7 @@ def run_swap(a, sw):
                         coincidence_groups=coincidence_groups(a.coinc_groups, ctx.counters),
                         time_window=time_window(a.time_window, a.windows),
                         rect_finder=sw.get("swap_rect_finder") or "any",
+                        slope_windows=checked_slope_windows(a, ctx),
                         below=below_config(a.below_gdml, a.below_replicas))
     z = np.load(a.muons)
     n = len(z["p"]) if a.max_muons <= 0 else min(a.max_muons, len(z["p"]))
@@ -582,7 +595,10 @@ def mounted_resources(params, resources_cls):
     if params.get("below"):
         raise ValueError("crv_design: below (the material below the MSC plane) runs on the UVA route only; its GDML "
                          "is endpoint-resident there")
-    if params.get("table_mode") == "native" or (params.get("swap_modules") and params.get("rep_table_set")):
+    if params.get("swap_modules") and params.get("rep_table_set"):
+        raise ValueError("crv_design: rep_table_set (native counter tables) runs on the UVA route only; "
+                         "its counter tables are not on FNAL storage")
+    if params.get("table_mode") == "native":
         raise ValueError("crv_design: table_mode native (and with it profile triangle) runs on the UVA route only; "
                          "its counter tables are not on FNAL storage")
     return resources_cls(**RESOURCES)

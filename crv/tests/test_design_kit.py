@@ -391,3 +391,11 @@ def test_below_param(tmp_path):
     assert "BELOW_GDML=" not in site.body and "CRVFS_BELOW_CACHE" not in site.body
     with pytest.raises(ValueError):
         KT.mounted_resources({**SWAP, "below": "run2_v10"}, dict)
+
+
+def test_uva_resources_by_profile_placement_and_window():
+    base = dict(KT.DEFAULTS)
+    assert KU.CrvDesignJob.resources(base).mem_gb == KT.RESOURCES["mem_gb"] == 8
+    assert KU.CrvDesignJob.resources({**base, "place_policy": "first"}).mem_gb == KT.RESOURCES_PLACED["mem_gb"] == 16
+    assert KU.CrvDesignJob.resources({**base, "time_window": "stock"}).mem_gb == 16
+    assert KU.CrvDesignJob.resources({**base, "profile": "triangle", "place_policy": "first"}).mem_gb == 18
