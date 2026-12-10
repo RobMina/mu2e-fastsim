@@ -394,3 +394,44 @@ def test_column_eq_subsegments_match_one_segment():
         solid += length
     ref += pf.range.scale("G4_AIR") * np.clip(t - solid, 0, None)
     assert np.allclose(eq, ref, rtol=1e-9, atol=1e-6) and (solid > 0).sum() > 50
+
+
+def test_device_features_match_numpy():
+    """device_features (hepsimkernels reach_jax + world_jax on the device) against features: margins and energies
+    at the entry agree to rounding, decisions are equal (the tests run the device in float64)."""
+    pytest.importorskip("jax")
+    from hepsimkernels import precision as dprec
+    rng = np.random.default_rng(12)
+    world = [("CONCRETE_MARS", q[1], q[2], q[3]) for q in _slab_world()]
+    envs = [cp.Envelope.box("cube", "crv", (-1000, -1000, -1000), (1000, 1000, 1000)),
+            cp.Envelope.cylinder("tube", "trk", (300.0, -500.0, 2000.0), 2, 600.0, 1500.0),
+            cp.Envelope.cylinder("disk", "calo", (-2000.0, 0.0, 0.0), 0, 800.0, 200.0)]
+    pf = cp.Prefilter(envs, world)
+    n = 3000
+    x = rng.uniform(-6000, 6000, n)
+    z = rng.uniform(-6000, 6000, n)
+    tk = np.exp(rng.uniform(np.log(50.0), np.log(2e4), n))
+    pdg = np.where(rng.uniform(size=n) < 0.8, 13, 22) * np.where(rng.uniform(size=n) < 0.5, 1, -1)
+    m = np.array([cp.MASS[abs(p)] for p in pdg])
+    e = tk + m
+    p = np.sqrt(e * e - m * m)
+    dirs = np.column_stack([rng.normal(0, 0.4, n), -np.ones(n), rng.normal(0, 0.4, n)])
+    dirs /= np.linalg.norm(dirs, axis=1)[:, None]
+    prims = {"event": np.arange(n, dtype=np.int64) // 2, "pdg": pdg.astype(np.int32), "x": x,
+             "y": np.full(n, 6000.0), "z": z, "px": p * dirs[:, 0], "py": p * dirs[:, 1], "pz": p * dirs[:, 2],
+             "e": e}
+    margins = [0.0, 300.0, 1000.0]
+    ref = pf.features(prims, margins)
+    got = pf.device_features(prims, margins, batch=1024)
+    assert np.array_equal(np.isfinite(got.margin_star), np.isfinite(ref.margin_star))
+    fin = np.isfinite(ref.margin_star)
+    tol = 1e-5 if dprec.FLOAT == np.float64 else 0.05
+    assert np.allclose(got.margin_star[fin], ref.margin_star[fin], rtol=0, atol=tol)
+    both = np.isfinite(ref.tk_env) & np.isfinite(got.tk_env)
+    assert np.array_equal(np.isnan(got.tk_env), np.isnan(ref.tk_env)) and both.sum() > 500
+    assert np.allclose(got.tk_env[both], ref.tk_env[both], rtol=1e-6 if dprec.FLOAT == np.float64 else 1e-3,
+                       atol=1e-6 if dprec.FLOAT == np.float64 else 0.5)
+    for prm in (cp.Params(margin_mm=300.0, min_muon_ke_mev=0.0), cp.Params(margin_mm=0.0, min_muon_ke_mev=None),
+                cp.Params(margin_mm=1000.0, min_muon_ke_mev=100.0, nonmuon="threshold", nonmuon_min_ke_mev=500.0)):
+        agree = cp.decide_primaries(got, prm) == cp.decide_primaries(ref, prm)
+        assert agree.mean() >= (1.0 if dprec.FLOAT == np.float64 else 0.999), prm
