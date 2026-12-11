@@ -35,8 +35,8 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from hepsimbench.paired import shard_hist as _shard_hist  # noqa: F401
-from hepsimbench.score import shards_entry as _shards  # noqa: F401
+from hepsimbench.paired import shard_hist as _shard_hist
+from hepsimbench.score import shards_entry as _shards
 
 WORKFLOW = "B1"
 E_MIN = 10.0

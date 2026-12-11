@@ -28,7 +28,11 @@ def occupancy(channel_ids, channel_to_bin, n_bins):
 
 
 def paired_counts(stock, fast):
-    """Difference, ratio and paired errors per bin; caller aligns the event IDs (hepsimbench.paired.paired_mean)."""
+    """Difference, ratio and paired errors per bin; caller aligns the event IDs (hepsimbench.paired.paired_mean).
+
+    stock, fast: per-event integer counts (events x bins). The paired residuals are cross-multiplied, so counts that
+    differ by a constant, or are in exact proportion, give exactly zero difference or ratio errors (for non-integer
+    values the same holds, where rounding residue used to leave ~1e-17)."""
     stock, fast = np.asarray(stock, dtype=float), np.asarray(fast, dtype=float)
     if stock.ndim != 2 or stock.shape != fast.shape or stock.shape[0] < 2:
         raise ValueError("two or more paired events with equal event-by-bin shapes required")
