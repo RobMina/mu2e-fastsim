@@ -106,6 +106,8 @@ def value_sum(edges, r, c):
 
 def compare(sh, ref, cand, keys=None, nflip=20000, alpha=0.01, nboot=500, shape=False, chunk=500, shards=None):
     """One comparison: paired chi2/ndf (bias factor applied), sign-flip null, family-wise limits, sizes."""
+    if nflip < 1:
+        raise ValueError("nflip must be at least 1 (the limits come from the sign-flip null)")
     s = common_shards(sh, ref, cand) if shards is None else np.asarray(shards)
     n = len(s)
     if n < 4:
@@ -191,6 +193,8 @@ def pulls(sh, ref, cand, keys=None, shards=None):
 def split_null(sh, arm, keys=None, nsplit=4000, seed=7, alpha=0.01):
     """Half of an arm's shards against the other half (no shared primaries), per-arm batch variances. Random halves
     give the reference distribution; the fixed first-vs-second and even-vs-odd splits are the tests."""
+    if nsplit < 1:
+        raise ValueError("nsplit must be at least 1 (the limits come from the random-split null)")
     s = sh.shards(arm)
     n = len(s)
     nh = n // 2

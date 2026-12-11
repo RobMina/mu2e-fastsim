@@ -311,9 +311,7 @@ def _jack_ratio(fn, xf, gf, xr, gr, ng):
         if not (np.isfinite(fa) and np.isfinite(fb)) or fb == 0:
             return ratio, float("nan")
         rk.append(fa / fb)
-    rk = np.array(rk)
-    g = len(rk)
-    return ratio, float(jackknife_se(rk))
+    return ratio, float(jackknife_se(np.array(rk)))
 
 
 def _per_key(keys, vals, q):
