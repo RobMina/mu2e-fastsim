@@ -1,6 +1,7 @@
 """crvfastsim.design.below: material between the MSC plane and the bars as replica tracks of the affected muons
 (FomConfig.below). Synthetic counters file, lookup tables and a slab world only."""
 import dataclasses
+import os
 import sys
 from pathlib import Path
 
@@ -537,7 +538,7 @@ def test_replicas_build_in_blocks(counters, tmp_path, monkeypatch):
     monkeypatch.setattr(BL, "BelowWorld", lambda *a, **k: SlabWorld(4000.0, 5000.0))
     mu = _muons(120, seed=3)
     dg = M.build(M.Design(), counters)
-    cfg = BL.BelowConfig(gdml=str(g), mode="replicas", replicas=3, affect="all")
+    cfg = BL.BelowConfig(gdml=str(g), mode="replicas", replicas=3, affect="all", backend="numpy")
     blo, bhi = BL.bars_box(dg, cfg.crv_pad_mm)
 
     def direct(sel, seed):
@@ -560,3 +561,133 @@ def test_replicas_build_in_blocks(counters, tmp_path, monkeypatch):
         part = blk.block(a, b)
         for j, f in enumerate(("seg_rep", "start", "direction", "length", "p", "offset")):
             np.testing.assert_array_equal(getattr(part, f), seg[j], err_msg=f"{f} block {i}")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# replica build backend "jax": hep-simkernels transport_jax.StepTransport on the BelowWorld's pieces
+
+class BoxWorld(BL.BelowWorld):
+    """Horizontal slabs (material, y_bottom, y_top) as convex pieces (a world.PieceSet), the form BelowWorld holds."""
+
+    def __init__(self, *layers):
+        from mu2efastsim import world as W
+        pieces = []
+        for m, ya, yb in layers:
+            lo, hi = np.array([-1e5, ya, -1e5]), np.array([1e5, yb, 1e5])
+            planes = [[1, 0, 0, hi[0]], [-1, 0, 0, -lo[0]], [0, 1, 0, hi[1]], [0, -1, 0, -lo[1]], [0, 0, 1, hi[2]],
+                      [0, 0, -1, -lo[2]]]
+            pieces.append((m.name, planes, lo, hi))
+        self.pieces = W.PieceSet(pieces).build_grid(250.0)
+        self.n_pieces, self.tubes = len(pieces), []
+        self.mats = sorted({m.name for m, _, _ in layers})
+        self.material = {m.name: m for m, _, _ in layers}
+        self.substituted, self.from_gdml = [], []
+        self.x0 = {k: eloss.radiation_length_mm(v) for k, v in self.material.items()}
+        self._range = {}
+
+
+def _box_case(counters, n=2000, seed=21):
+    mu = _muons(n, seed=seed)
+    bw = BoxWorld((materials.CONCRETE_MARS, 4000.0, 5000.0), (materials.BY_NAME["MildSteel"], 3000.0, 3200.0))
+    dg = M.build(M.Design(), counters)
+    lo, hi = BL.bars_box(dg, 1000.0)
+    return mu, bw, lo, hi
+
+
+def test_device_replicas_have_the_host_distributions(counters):
+    pytest.importorskip("jax")
+    mu, bw, lo, hi = _box_case(counters)
+    R = 3
+    o, d, p = (np.repeat(mu[k], R, 0) for k in ("origin", "direction", "p"))
+    ref = BL.transport_replicas(np.random.default_rng(5), bw, o, d, p, lo, hi, step=250.0)
+    got = BL.device_transport(bw, lo, hi, step=250.0, batch_size=2048).run(o, d, p, 5)
+    n = len(p)
+    (sr, _, pr, st_r), (sg, _, pg, st_g) = ref, got
+    assert np.array_equal(np.unique(sg[0]), np.arange(n)) and (np.diff(sg[0]) >= 0).all()
+    f = st_r.mean()
+    assert abs(st_g.mean() - f) < 4 * np.sqrt(2 * max(f * (1 - f), 1e-3) / n)
+    assert np.mean(pg[~st_g]) == pytest.approx(np.mean(pr[~st_r]), rel=0.02)
+    assert len(sg[0]) / n == pytest.approx(len(sr[0]) / n, abs=0.1)
+    # the replicas score like the host's (live weight of the sample)
+    rg, rr = BL.Replicas(len(mu["p"]), R, np.arange(len(mu["p"])), *sg), BL.Replicas(len(mu["p"]), R,
+                                                                                      np.arange(len(mu["p"])), *sr)
+    assert rg.length.sum() == pytest.approx(rr.length.sum(), rel=0.03)
+
+
+def test_device_affected_is_the_host_affected(counters):
+    pytest.importorskip("jax")
+    from mu2efastsim import precision as dprec
+    mu, bw, lo, hi = _box_case(counters, n=3000, seed=22)
+    o, d, p = (np.asarray(mu[k], np.float64) for k in ("origin", "direction", "p"))
+    host = BL.affected(bw, o, d, p, lo, hi, 0.02, 2.0)
+    dev = BL.device_affected(BL.device_transport(bw, lo, hi), o, d, p, lo, hi, 0.02, 2.0)
+    assert 0 < host.sum() < len(p)
+    assert (dev != host).mean() <= (0.002 if dprec.SINGLE else 0.0)
+
+
+def test_replica_backend_choice_and_cache_key(counters, tmp_path, monkeypatch):
+    g = tmp_path / "w.gdml"
+    g.write_text("<gdml/>")
+    with pytest.raises(ValueError):
+        BL.replica_backend("cuda")
+    assert BL.replica_backend("numpy") == "numpy" and BL.replica_backend("jax") == "jax"
+    assert BL.config(str(g), 16, "jax").backend == "jax" and BL.config(str(g)).backend == "auto"
+    mu = _muons(30, seed=4)
+    dg = M.build(M.Design(), counters)
+    a = BL.BelowConfig(gdml=str(g), mode="replicas", backend="numpy")
+    # the world does not depend on the replica backend
+    assert BL.world_key(mu, a, dg) == BL.world_key(mu, dataclasses.replace(a, backend="jax"), dg)
+    tubes = BoxWorld((materials.CONCRETE_MARS, 4000.0, 5000.0))
+    tubes.tubes = [("CONCRETE_MARS",)]
+    with pytest.raises(NotImplementedError, match="tube"):
+        BL.device_transport(tubes, *BL.bars_box(dg, 1000.0))
+    # auto never picks the device for a world with tube shells (no device column): the NumPy build, the NumPy key
+    t = dataclasses.replace(a, backend="auto", tubes=True)
+    assert BL.replica_backend("auto", tubes=True) == "numpy"
+    assert BL.replicas_key(mu, t, dg) == BL.replicas_key(mu, dataclasses.replace(t, backend="numpy"), dg)
+    # the key follows the hep-simkernels sources (not only the transport module): change one byte of muradiative
+    import hepsimkernels.muradiative as MR
+    k0 = BL.replicas_key(mu, a, dg)
+    real_open = open
+
+    def changed_open(path, mode="r", *args, **kw):
+        f = real_open(path, mode, *args, **kw)
+        if os.path.abspath(str(path)) == os.path.abspath(MR.__file__) and "b" in mode:
+            import io
+            return io.BytesIO(f.read() + b"#")
+        return f
+    monkeypatch.setattr(BL, "open", changed_open, raising=False)
+    assert BL.replicas_key(mu, a, dg) != k0
+    monkeypatch.undo()
+    pytest.importorskip("jax")                # the jax key hashes the device kernel sources and the device dtype
+    from mu2efastsim import precision as dprec
+    j = dataclasses.replace(a, backend="jax")
+    kj = BL.replicas_key(mu, j, dg)
+    assert BL.replicas_key(mu, a, dg) != kj
+    monkeypatch.setattr(dprec, "NAME", "float64" if dprec.NAME == "float32" else "float32")
+    assert BL.replicas_key(mu, j, dg) != kj
+
+
+def test_device_build_replicas_in_blocks(counters, tmp_path, monkeypatch):
+    """build_replicas on the device backend: blocks continue the device batches (first_batch), the replica index offset
+    of each block is applied to the device output, segments stay in replica order, and a rebuild is identical."""
+    pytest.importorskip("jax")
+    g = tmp_path / "w.gdml"
+    g.write_text("<gdml/>")
+    bw = BoxWorld((materials.CONCRETE_MARS, 4000.0, 5000.0), (materials.BY_NAME["MildSteel"], 3000.0, 3200.0))
+    monkeypatch.setattr(BL, "BelowWorld", lambda *a, **k: bw)
+    mu = _muons(120, seed=3)
+    dg = M.build(M.Design(), counters)
+    cfg = BL.BelowConfig(gdml=str(g), mode="replicas", replicas=3, affect="all", backend="jax")
+    one = BL.build_replicas(mu, cfg, dg)
+    assert (np.diff(one.seg_rep) >= 0).all() and set(one.seg_rep.tolist()) == set(range(120 * 3))
+    monkeypatch.setattr(BL, "BUILD_BLOCK", 50)
+    blk, again = BL.build_replicas(mu, cfg, dg), BL.build_replicas(mu, cfg, dg)
+    assert (np.diff(blk.seg_rep) >= 0).all() and set(blk.seg_rep.tolist()) == set(range(120 * 3))
+    for f in ("seg_rep", "start", "direction", "length", "p", "offset"):
+        np.testing.assert_array_equal(getattr(blk, f), getattr(again, f), err_msg=f)
+    # every replica's segments are contiguous along its path, in each block
+    for k in (0, 149, 150, 299, 300, 359):
+        s = np.flatnonzero(blk.seg_rep == k)
+        np.testing.assert_allclose(blk.offset[s][1:], (blk.offset + blk.length)[s][:-1], rtol=1e-5, atol=1e-3)
+
