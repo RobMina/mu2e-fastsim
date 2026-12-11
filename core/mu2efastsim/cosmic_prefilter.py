@@ -255,6 +255,18 @@ class RangeTable(reach.RangeTable):
     def __init__(self, ref=REF_MATERIAL, p_ref=P_REF, n=reach.TABLE_POINTS, densities=None):
         super().__init__(ref, p_ref, n, densities, materials.BY_NAME)
 
+    def scales_quiet(self, names):
+        """(scales(names), the names scale() would add to `unknown`) without recording anything: the device path
+        packs every world material up front and records the unknown ones only once it computes a column, as
+        features() does."""
+        saved, unknown = dict(self._scale), set(self.unknown)
+        try:
+            out = self.scales(names)
+            new = self.unknown - unknown
+        finally:
+            self._scale, self.unknown = saved, unknown
+        return out, new
+
 
 def gdml_densities(gdml_path):
     """{material name (pointer suffix stripped): density in g/cm3} of a GDML file."""
@@ -373,13 +385,14 @@ class Prefilter:
         pf.range.densities.update(gdml_densities(gdml_path))
         return pf
 
-    def _cast(self, primaries):
-        o = np.column_stack([primaries["x"], primaries["y"], primaries["z"]]).astype(self.dtype)
+    def _cast(self, primaries, dtype=None):
+        dtype = self.dtype if dtype is None else np.dtype(dtype)
+        o = np.column_stack([primaries["x"], primaries["y"], primaries["z"]]).astype(dtype)
         p = np.column_stack([primaries["px"], primaries["py"], primaries["pz"]]).astype(np.float64)
         pn = np.linalg.norm(p, axis=1)
         if np.any(pn <= 0):
             raise ValueError("primary with zero momentum")
-        return o, (p / pn[:, None]).astype(self.dtype)
+        return o, (p / pn[:, None]).astype(dtype)
 
     def margin_star(self, o, d):
         out = np.full((len(o), len(TERMS)), np.inf, self.dtype)
@@ -450,16 +463,20 @@ class Prefilter:
         The host only batches and launches: the tables go to the device once, each batch of `batch` primaries once,
         and per batch one read of the per-(term, margin) counts and longest paths sizes the column calls, and one
         read returns the results. Only the primaries that need a column are gathered for it, in power-of-two row and
-        sub-segment counts (few compiled shapes), and at most DEVICE_SEGMENTS sub-segments go through one column_grid
-        call: memory per call is [DEVICE_SEGMENTS, world materials] plus [batch, envelopes, ...] for the margins.
-        Every unregistered world material is listed in `unknown` (the whole world is packed), also when no column
-        reaches it."""
+        sub-segment counts (few compiled shapes; `batch` is rounded up to a power of two), and at most DEVICE_SEGMENTS
+        sub-segments go through one column_grid call: memory per call is [DEVICE_SEGMENTS, world materials] plus
+        [batch, envelopes, ...] for the margins. The primaries go to the device float from float64 (not through the
+        Prefilter dtype). Once a column is computed, every unregistered world material is listed in `unknown` (the
+        whole world is packed)."""
         from hepsimkernels import precision as dprec, reach_jax as RJ
         import jax
         import jax.numpy as jnp
         fdt = np.dtype(dprec.FLOAT)
+        if self.t_max > DEVICE_SEGMENTS * SUBSEGMENT_MM:
+            raise ValueError(f"device_features: t_max above {DEVICE_SEGMENTS * SUBSEGMENT_MM} mm (memory bound)")
+        batch = _pow2(int(batch), 1)
         margins = np.asarray(sorted(set(float(m) for m in margins)), fdt)
-        o_all, d_all = self._cast(primaries)
+        o_all, d_all = self._cast(primaries, fdt)
         pdg = np.asarray(primaries["pdg"], np.int32)
         tk_all = kinetic_energy(pdg, primaries["e"]).astype(fdt)
         dev = self._device_tables()
@@ -467,6 +484,7 @@ class Prefilter:
         ms_out = np.empty((n_all, nterm), fdt)
         tk_out = np.full((n_all, nterm, nm), np.nan, fdt)
         mj = jnp.asarray(margins)
+        column = False
         for b0 in range(0, n_all, batch):
             n = min(batch, n_all - b0)
             size = min(batch, _pow2(n, 1024))                                   # few shapes: few compiles
@@ -486,6 +504,7 @@ class Prefilter:
                 for j in range(nm):
                     if not count[k, j]:
                         continue
+                    column = True
                     idx = jnp.nonzero(need[:, k, j], size=min(size, _pow2(int(count[k, j]), 256)), fill_value=size)[0]
                     row = jnp.minimum(idx, size - 1)
                     tt = jnp.where(idx < size, t[row, k, j], 0.0)
@@ -494,6 +513,8 @@ class Prefilter:
             ms_h, ke_h = jax.device_get((ms, ke))
             ms_out[b0:b0 + n] = ms_h[:n]
             tk_out[b0:b0 + n] = ke_h[:n]
+        if column and self.world is not None:
+            self.range.unknown |= dev["unknown"]
         return Features(np.asarray(primaries["event"], np.int64), pdg, tk_all, ms_out, margins, tk_out, fdt.name,
                         sorted(self.range.unknown))
 
@@ -512,7 +533,8 @@ class Prefilter:
                "cyl_term": np.array([TERMS.index(e.term) for e in cyls], np.int64),
                "boxes": put(RJ.pack_boxes([e.lo for e in boxes], [e.hi for e in boxes])) if boxes else None,
                "cyls": None,
-               "tk": put(self.range.tk), "r": put(self.range.r), "air": self.range.scale(materials.AIR.name)}
+               "tk": put(self.range.tk), "r": put(self.range.r), "air": self.range.scale(materials.AIR.name),
+               "unknown": set()}
         if cyls:
             c = RJ.pack_cylinders([e.center for e in cyls], [e.axis for e in cyls], [e.radius for e in cyls],
                                   [e.half for e in cyls])
@@ -525,7 +547,8 @@ class Prefilter:
             dev["world"] = put(data)
             dev["grid"] = put(WJ.pack_grid(lo, hi, lo.min(0), hi.max(0), SUBSEGMENT_MM))
             dev["names"] = names
-            dev["scales"] = put(self.range.scales(names))
+            scales, dev["unknown"] = self.range.scales_quiet(names)
+            dev["scales"] = put(scales)
         self._dev = dev
         return dev
 
