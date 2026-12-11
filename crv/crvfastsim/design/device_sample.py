@@ -3,7 +3,8 @@ the overburden by the device stage-C transport (entry_jax), then the CE-like pro
 
 The CRY source runs in chunks of accepted events; each chunk's selected primaries cross to the host once (the existing
 CRY boundary), the preselected muons go back to the device for the world transport, and only the proxy muons are kept.
-entry_compare compares two such samples (or a device sample with the host one) per generated CRY event.
+entry_compare compares two such samples (or a device sample with the host one) per generated CRY event and per live
+second; merge joins independent shards (distinct seeds and runs) into one sample.
 """
 from __future__ import annotations
 
@@ -17,8 +18,10 @@ from . import sample as S
 
 
 def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY, require_gpu=True,
-          selected_capacity=8192, transport_batch=4096, backend="jax"):
-    """dict of the sample arrays (as sample.crv_entry_states, concatenated over chunks) plus generation provenance."""
+          selected_capacity=8192, transport_batch=4096, backend="jax", run=1400):
+    """dict of the sample arrays (as sample.crv_entry_states, concatenated over chunks) plus generation provenance.
+
+    run: the run number of every event (event_key column 0); shards meant to be merged take distinct runs."""
     from mu2efastsim.cosmic_cry import PRESETS
     from mu2efastsim.cry_device import DeviceCosmicSource
     from mu2efastsim import precision as dprec
@@ -35,7 +38,7 @@ def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY,
         for i, start in enumerate(range(0, events, chunk)):
             n = min(chunk, events - start)
             a = time.perf_counter()
-            gen, subruns, receipt = src.generate(n, subrun=i + 1)
+            gen, subruns, receipt = src.generate(n, run=run, subrun=i + 1)
             b = time.perf_counter()
             rng = np.random.default_rng(np.random.SeedSequence([seed, i, 0x454E54]))
             parts.append(S.crv_entry_states(gen, gdml, counters, rng, proxy, backend=backend, prepared=ew))
@@ -49,7 +52,7 @@ def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY,
     out["live_seconds"] = live
     keep = ("generator", "sampling", "device", "particle_capacity", "selected_capacity", "device_batches",
             "device_setup_s", "device_kernel_wall_s", "device_copy_wall_s", "rng", "cosmic_config")
-    out["provenance"] = dict(preset=preset, seed=seed, events=events, chunk=chunk, transport=backend,
+    out["provenance"] = dict(preset=preset, seed=seed, run=run, events=events, chunk=chunk, transport=backend,
                              transport_batch=transport_batch,
                              concrete_substituted=ew.device().substituted if backend == "jax" else None, precision=dprec.provenance(),
                              setup_s=setup_s, generation_s=gen_s, transport_s=tr_s,
@@ -97,9 +100,14 @@ def entry_compare(paths, n_events=None):
         n = len(z["p"])
         rate, rate_ref = n / ne, len(ref["p"]) / ref_n
         ratio = rate / rate_ref
+        err = np.sqrt(1 / max(n, 1) + 1 / max(len(ref["p"]), 1))
         rec = {"path": path, "selected": n, "generated_events": ne, "rate_per_event": rate,
-               "rate_ratio": ratio, "rate_ratio_err": ratio * np.sqrt(1 / max(n, 1) + 1 / max(len(ref["p"]), 1)),
-               "spectra": {}}
+               "rate_ratio": ratio, "rate_ratio_err": ratio * err, "spectra": {}}
+        if "live_seconds" in z and "live_seconds" in ref:     # device CRY samples: per live second as well
+            live, live_ref = float(z["live_seconds"]), float(ref["live_seconds"])
+            lr = (n / live) / (len(ref["p"]) / live_ref)
+            rec.update(live_seconds=live, rate_per_live_second=n / live, live_rate_ratio=lr,
+                       live_rate_ratio_err=lr * err)
         for k, edges in BINS.items():
             if c[k] is None or rc[k] is None:
                 continue
@@ -136,12 +144,66 @@ def subset(path, chunks, out):
     return m
 
 
+_SAME = ("preset", "chunk", "transport", "transport_batch", "concrete_substituted")
+
+
+def merge(paths, out):
+    """Independent device-CRY shards as one sample: arrays concatenated in the given order, n_* and live_seconds summed,
+    provenance of every shard kept (path, sha256, seed, run, events, muons, live seconds and its own provenance).
+
+    The shards must agree on preset, chunk, transport, proxy, states, y_plane and device float, and differ in seed and
+    in run (event_key column 0, one run per shard), so the merged event keys of different shards never collide."""
+    import hashlib
+    if len(paths) < 2:
+        raise ValueError("merge needs at least two shards")
+    shards, arrays, sums = [], {k: [] for k in ("origin", "direction", "p", "p_generated", "event_key")}, {}
+    first = None
+    for path in paths:
+        with open(path, "rb") as f:
+            sha = hashlib.sha256(f.read()).hexdigest()
+        z = dict(np.load(path, allow_pickle=False))
+        prov = json.loads(str(z["provenance"]))
+        if "seed" not in prov or "live_seconds" not in z:
+            raise ValueError(f"{path}: not a device-CRY sample (no seed or live_seconds)")
+        runs = np.unique(z["event_key"][:, 0])
+        if len(runs) != 1:
+            raise ValueError(f"{path}: a shard holds one run, found {runs.tolist()}")
+        sig = dict({k: prov.get(k) for k in _SAME}, proxy=str(z["proxy"]), states=str(z["states"]),
+                   y_plane=float(z["y_plane"]), device_float=prov.get("precision", {}).get("device_float"))
+        if first is None:
+            first = sig
+        elif sig != first:
+            bad = sorted(k for k in sig if sig[k] != first[k])
+            raise ValueError(f"{path}: differs from {paths[0]} in {bad}")
+        shards.append(dict(path=str(path), sha256=sha, seed=prov["seed"], run=int(runs[0]), events=prov.get("events"),
+                           muons=int(len(z["p"])), n_generated_events=int(z["n_generated_events"]),
+                           live_seconds=float(z["live_seconds"]), provenance=prov))
+        for k in arrays:
+            arrays[k].append(z[k])
+        for k, v in z.items():
+            if k.startswith("n_") or k == "live_seconds":
+                sums[k] = sums.get(k, 0) + v.item()
+    for key in ("seed", "run"):
+        vals = [s[key] for s in shards]
+        if len(set(vals)) != len(vals):
+            raise ValueError(f"shards repeat a {key}: {vals}")
+    m = {k: np.concatenate(v) for k, v in arrays.items()}
+    m.update({k: (float(v) if k == "live_seconds" else int(v)) for k, v in sums.items()})
+    m["y_plane"] = first["y_plane"]
+    m["provenance"] = dict({k: first[k] for k in _SAME}, device_float=first["device_float"],
+                           events=sum(s["n_generated_events"] for s in shards), merged_from=shards)
+    save(out, m, json.loads(first["proxy"]))
+    return m
+
+
 def summary_lines(cmp):
     """Compact text of an entry_compare result: per sample the rate ratio and each spectrum's chi2/ndf and KS p."""
     lines = []
     for s in cmp["samples"]:
+        live = (f", per live second {s['live_rate_ratio']:.4f} +- {s['live_rate_ratio_err']:.4f}"
+                if "live_rate_ratio" in s else "")
         lines.append(f"{s['path']}: {s['selected']} of {s['generated_events']} events, rate ratio "
-                     f"{s['rate_ratio']:.4f} +- {s['rate_ratio_err']:.4f}")
+                     f"{s['rate_ratio']:.4f} +- {s['rate_ratio_err']:.4f}{live}")
         for k, v in s["spectra"].items():
             lines.append(f"  {k:12s} chi2/ndf {v['chi2']:.1f}/{v['ndf']} (p {v['chi2_p']})  KS p {v['ks_p']}  "
                          f"mean {v['mean']} vs {v['reference_mean']}")

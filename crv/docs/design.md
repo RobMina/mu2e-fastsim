@@ -197,7 +197,11 @@ preselected muons through the overburden with the stage-C device world transport
 proxy is Run 2-specific. Materials without loss constants above the plane (`G4_C`, `G4_Fe`, `Scintillator` in Run 2)
 are transported as concrete, the host `world_loss` rule; the sample provenance lists them. `--transport jax` on gen
 tables runs the same transport on stock CRY; `entrycmp` compares samples per generated CRY event; `subset` takes the
-first chunks of a device sample.
+first chunks of a device sample. Large samples are built as independent shards, each with its own `--seed` and
+`--run` (the run is column 0 of `event_key`, so keys of different shards never collide), then joined with
+`merge`: arrays concatenated, `n_*` counts and `live_seconds` summed, and every shard's path, sha256, seed, run and
+provenance kept. `merge` refuses shards that repeat a seed or a run or differ in preset, chunk, transport, proxy or
+device float. `entrycmp` reports the rate ratio per CRY event and, for device samples, per live second.
 
 Checks (UVA, 2026-11-23): on the 1M stock Run 2 gen tables the device transport keeps 14,984 (float64) / 14,977
 (float32) muons against the host's 14,968, every CRV-entry spectrum (p, generated p, cos zenith, azimuth, x, z at the

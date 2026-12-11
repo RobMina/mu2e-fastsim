@@ -135,10 +135,10 @@ def test_device_build_bookkeeping(monkeypatch, tmp_path):
         def __exit__(self, *a):
             return False
 
-        def generate(self, n, subrun):
+        def generate(self, n, run, subrun):
             self.subrun.append(subrun)
-            g = _gen(n, seed=subrun)
-            g["subrun"] = subrun
+            g = _gen(n, seed=subrun + 7 * run)
+            g["run"], g["subrun"] = run, subrun
             return g, pd.DataFrame({"livetime": [0.5 * n]}), {"generator": "jax-cry-1.7", "device": "cpu"}
 
     import mu2efastsim.cosmic_cry as CC
@@ -167,6 +167,36 @@ def test_device_build_bookkeeping(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="cannot take"):
         DS.subset(path, 3, small)
     assert any("rate ratio" in s for s in DS.summary_lines(DS.entry_compare([str(path), str(small)])))
+    assert out["provenance"]["run"] == 1400 and set(out["event_key"][:, 0]) == {1400}
+
+    shard2 = tmp_path / "s_r2.npz"
+    out2 = DS.build("run2", "x.gdml", "c.txt", 25000, seed=5, chunk=10000, require_gpu=False, selected_capacity=99,
+                    run=1501)
+    DS.save(shard2, out2, F.PROXY)
+    merged = tmp_path / "m.npz"
+    m = DS.merge([str(path), str(shard2)], merged)
+    z = np.load(merged)
+    assert len(z["p"]) == len(out["p"]) + len(out2["p"]) and int(z["n_generated_events"]) == 50000
+    assert float(z["live_seconds"]) == 25000.0
+    assert int(z["n_preselected"]) == out["n_preselected"] + out2["n_preselected"]
+    assert np.array_equal(z["event_key"], np.concatenate([out["event_key"], out2["event_key"]]))
+    prov = json.loads(str(z["provenance"]))
+    assert [s["run"] for s in prov["merged_from"]] == [1400, 1501] and prov["events"] == 50000
+    assert [s["seed"] for s in prov["merged_from"]] == [4, 5] and len(prov["merged_from"][0]["sha256"]) == 64
+    cmp = DS.entry_compare([str(merged), str(path)])["samples"][1]
+    assert cmp["live_rate_ratio"] == pytest.approx(cmp["rate_ratio"])   # live time 0.5 s per event in both
+    assert m["live_seconds"] == 25000.0
+    with pytest.raises(ValueError, match="repeat a seed"):
+        DS.merge([str(path), str(path)], tmp_path / "bad.npz")
+    same_run = tmp_path / "s_r3.npz"
+    DS.save(same_run, dict(out2, provenance=dict(out2["provenance"], seed=6),
+                           event_key=out2["event_key"] * [0, 1, 1] + [1400, 0, 0]), F.PROXY)
+    with pytest.raises(ValueError, match="repeat a run"):
+        DS.merge([str(path), str(same_run)], tmp_path / "bad.npz")
+    other = tmp_path / "s_r4.npz"
+    DS.save(other, dict(out2, provenance=dict(out2["provenance"], seed=7, run=1502, chunk=5000)), F.PROXY)
+    with pytest.raises(ValueError, match="chunk"):
+        DS.merge([str(path), str(other)], tmp_path / "bad.npz")
 
 
 def test_materials_without_constants_follow_the_host_rule():
