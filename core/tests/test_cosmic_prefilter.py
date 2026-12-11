@@ -522,15 +522,16 @@ import mu2efastsim  # noqa: F401  (first: the MU2EFS_ settings)
 from hepsimkernels import precision as dprec, reach_jax as RJ, world_jax as WJ
 import test_cosmic_prefilter as T
 assert dprec.SINGLE
-seen = set()                     # float dtypes reaching the device kernels (before their own cast)
+seen = set()     # (kernel, float dtype) of the arrays reaching the device kernels, before their own cast; scalars
+                 # (Python floats, weakly typed inside a trace) do not promote and are left out
 
 
 def spy(mod, name):
     f = getattr(mod, name)
 
     def call(*a, **k):
-        seen.update(str(x.dtype) for x in list(a) + list(k.values())
-                    if hasattr(x, "dtype") and np.issubdtype(x.dtype, np.floating))
+        seen.update((name, str(x.dtype)) for x in list(a) + list(k.values())
+                    if getattr(x, "ndim", 0) >= 1 and np.issubdtype(x.dtype, np.floating))
         return f(*a, **k)
     setattr(mod, name, call)
 
@@ -540,7 +541,7 @@ for mod, name in ((WJ, "column_grid"), (RJ, "ke_after"), (RJ, "equivalent_length
     spy(mod, name)
 for case in ("full", "long"):
     T._check_device(case, *T._device_case(case))
-assert seen == {"float32"}, seen
+assert seen and all(dt == "float32" for _, dt in seen), sorted(seen)
 print("ok")
 '''
 
