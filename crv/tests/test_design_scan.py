@@ -1,7 +1,6 @@
 """Scoring at extra PE thresholds on the same crossings (FomConfig.extra_pe_thresholds), per-muon P_miss for paired
 comparisons (keep_p_miss, scan.py), and the chord-length breakdown of the PE closure and stock comparison
 (closure.chord_bins). Synthetic counters, both dtypes."""
-import json
 import sys
 from pathlib import Path
 
