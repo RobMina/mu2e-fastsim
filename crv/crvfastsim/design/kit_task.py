@@ -727,6 +727,113 @@ def _check(params):
     kit_uva.validate(params)
 
 
+# fastsimkit task plugin (mu2efastsim.endpoints.plugins): the task, how the kit treats it, its parameter schema, its
+# endpoint routes and its conditional metrics.
+KIT_TASKS = ("crv_design",)
+KIT_FLAGS = {"crv_design": ("tables", "delegated_only", "mounted_body")}
+
+
+def parameter_schema(task, names):
+    """fastsimkit parameter schema of crv_design (mu2efastsim.endpoints.plugins): {param: Parameter} for PARAMS."""
+    from mu2efastsim.endpoints.parameters import Parameter, enum, integer, number
+
+    def knob(kind, lo, hi, unit):   # empty = the stock value of each sector
+        return Parameter(kind, unit, "physics_design", lo, hi, allow_empty=True)
+    specs = {"n_layers": knob("integer", 1, 12, "count"), "counters_per_module": knob("integer", 2, 64, "count"),
+             "coincidence_layers": knob("integer", 1, 12, "count"),
+             "spare_layers": knob("integer", 0, 11, "count"), "thickness": knob("number", 2, 100, "mm"),
+             "width": knob("number", 2, 200, "mm"), "max_length": knob("number", 0, 10000, "mm"),
+             "absorber": knob("number", 0, 200, "mm"), "tilt_deg": knob("number", 0, 79.9, "deg"),
+             "fiber_diameter": knob("number", 0.2, 5, "mm"), "pe_threshold": knob("number", 0.5, 100, "PE"),
+             # mm across the bars from one layer to the next (empty = crs.layerOffset; re-tiled when placed)
+             "layer_offset": knob("number", 0, 500, "mm"),
+             # per-layer pattern instead: shift of layer j from layer 0 along the offset direction (all three or
+             # none; 4-layer designs; V (0, o, o, 0), zigzag (0, o, 0, o), ...; not with layer_offset)
+             **{f"layer_shift_{j}": knob("number", -500, 500, "mm") for j in (1, 2, 3)},
+             "absorber_material": Parameter("string", role="physics_design", choices=ABSORBER_MATERIALS,
+                                            allow_empty=True),
+             # counter cross-section (empty = rectangular; "triangle" needs table_mode native, kit_uva.validate)
+             "profile": Parameter("string", role="physics_design", choices=PROFILES, allow_empty=True),
+             # interlocked prism modules (triangle, no tilt; empty = 0)
+             "interlock": Parameter("integer", "1", "physics_design", 0, 1, allow_empty=True),
+             # lookup tables (empty = scaled stock tables; native = the design's own endpoint-resident tables)
+             "table_mode": Parameter("string", role="fidelity", choices=TABLE_MODES, allow_empty=True),
+             "sample": enum(*SAMPLES, role="fidelity"), "dtype": enum("float64", "float32", role="fidelity"),
+             "pe_scale": number(0, role="calibration", positive=True), "kappa": number(0, role="scenario"),
+             "f_acc": number(0, 1, role="calibration"), "beta": number(0, role="calibration"),
+             "aging_c1": number(0, 1, role="scenario", positive=True),
+             "aging_ref": number(0, 1, role="calibration", positive=True), "max_muons": integer(0),
+             # cost-proxy weights per term (empty = the plain mean of the four terms; set all or none)
+             **{k: Parameter("number", "1", "scenario", 0, None, allow_empty=True)
+                for k in ("cost_w_scint", "cost_w_channels", "cost_w_absorber", "cost_w_fiber")},
+             # detector-envelope placement (crvfastsim.design.placement; empty policy = none)
+             "place_policy": Parameter("string", role="scenario", choices=PLACE_POLICIES, allow_empty=True),
+             "place_stagger_max": number(0, 500, unit="mm", role="scenario"),
+             "place_clearance": number(0, 50, unit="mm", role="scenario"),
+             "place_max_trim": number(0, 2000, unit="mm", role="scenario"),
+             "place_max_shift": number(0, 2000, unit="mm", role="scenario", positive=True),
+             "place_tie_walls": integer(0, 1, role="scenario"),
+             # layer_offset re-tiling where a chain's low end has no room (empty = strict)
+             "place_offset_ends": Parameter("string", role="scenario", choices=OFFSET_ENDS, allow_empty=True),
+             "place_remedies": Parameter("string", role="scenario", allow_empty=True),
+             # coincidence grouping of the finder model (empty = every sector alone; sector_type = Offline's)
+             "coinc_groups": Parameter("string", role="scenario", choices=COINC_GROUPS, allow_empty=True),
+             # the finder's coincidence time window (empty = none; stock = each sector's maxTimeDifference;
+             # offline_mc = stock with Offline MC's per-FEB phase and DB offsets, for Offline comparisons) and
+             # the side / top sectors' windows (empty = stock 10 / 20 ns)
+             "time_window": Parameter("string", role="scenario", choices=TIME_WINDOWS, allow_empty=True),
+             **{k: Parameter("number", "ns", "scenario", 0, 1000, exclusive_minimum=True, allow_empty=True)
+                for k in WINDOW_SECTORS},
+             # the finder's slope windows replacing the stock ones per sector, "T3=-6:6,..." (empty = stock)
+             "slope_windows": Parameter("string", role="scenario", allow_empty=True),
+             # the material between the MSC plane and the bars (empty = none, straight lines; a name = its
+             # endpoint-resident GDML, kit_task.BELOW_GDML; UVA route only)
+             "below": Parameter("string", role="fidelity", choices=tuple(BELOW_GDML), allow_empty=True),
+             # with below: scattered replica tracks per affected muon (0 = the material on the straight lines)
+             "below_replicas": integer(0, 64),
+             # module swap (crvfastsim.design.swap; empty swap_modules = none): modules, how many, replacement
+             "swap_modules": Parameter("string", role="physics_design", allow_empty=True),
+             "n_swap": knob("integer", 1, 200, "count"), "rep_n_layers": knob("integer", 1, 16, "count"),
+             "rep_counters": knob("integer", 1, 200, "count"),
+             "rep_coincidence_layers": knob("integer", 1, 16, "count"),
+             "rep_spare_layers": knob("integer", 0, 15, "count"), "rep_flip": knob("integer", 0, 1, "1"),
+             "rep_thickness": knob("number", 2, 110, "mm"), "rep_scint_share": knob("number", 0.01, 1, "1"),
+             "rep_width": knob("number", 2, 200, "mm"), "rep_pe_threshold": knob("number", 0.5, 100, "PE"),
+             "rep_fiber_diameter": knob("number", 0.2, 5, "mm"),
+             "rep_stack": Parameter("string", role="physics_design", choices=("uniform", "split"),
+                                    allow_empty=True),
+             "rep_profile": Parameter("string", role="physics_design", choices=PROFILES, allow_empty=True),
+             "rep_optics": Parameter("string", role="fidelity", choices=("scaled", "native"), allow_empty=True),
+             "rep_table_set": Parameter("string", role="fidelity", choices=tuple(NATIVE_SETS), allow_empty=True),
+             "swap_rect_finder": Parameter("string", role="fidelity", choices=("any", "most_lit"),
+                                           allow_empty=True),
+             "swap_mixed": Parameter("string", role="fidelity", choices=("either", "alone", "slots"),
+                                     allow_empty=True),
+             # the stock deadtime ladder's per-sector, per-k calibration (endpoint-resident; empty = the rate
+             # model alone) and its rung
+             "deadtime_calibration": Parameter("string", role="calibration", choices=tuple(DEADTIME_CALIBRATIONS),
+                                               allow_empty=True),
+             "deadtime_rung": Parameter("string", role="calibration", choices=DEADTIME_RUNGS)}
+    return specs
+
+
+def routes(task):
+    """The EAF body, or the Slurm delegate that needs the endpoint's shell (kit_uva)."""
+    return [{"name": "mounted", "requires": ["fnal_data"]}, {"name": "shell", "requires": ["shell"]}]
+
+
+def describe_capabilities(task, metrics, rules, set_status, rule):
+    """crv_design's conditional metrics and metric rules (mu2efastsim.endpoints.capabilities)."""
+    set_status(metrics, [n for n in metrics if n.startswith("placement_")], "conditional",
+               "Returned only with place_policy set (the design is placed in the detector envelope).")
+    set_status(metrics, [n for n in ("deadtime", "deadtime_n_extrapolated") if n in metrics], "conditional",
+               "Returned only with deadtime_calibration set (the stock deadtime ladder's calibration).")
+    rules.append(rule({"deadtime_calibration": ["", None]}, unavailable=["deadtime", "deadtime_n_extrapolated"],
+                      reason="deadtime and deadtime_n_extrapolated need a deadtime_calibration."))
+    set_status(metrics, [n for n in metrics if n in SWAP_METRICS], "conditional",
+               "Returned only with swap_modules set (a module swap on the stock CRV).")
+
+
 def register(tasks, task_cls, resources_cls, delegates=None, mounted=None):
     """Add crv_design to a fastsimkit TASKS dict; with `delegates`, its Slurm-over-SSH handler (kit_uva). mounted: the
     kit's {"code_pin", "tables"} shell blocks for the mounted (EAF) body (default: read from mu2efastsim.endpoints.kit)."""

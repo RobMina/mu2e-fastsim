@@ -11,6 +11,8 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from . import plugins
+
 
 @dataclass(frozen=True)
 class Parameter:
@@ -157,88 +159,8 @@ def schema(task: str, names) -> dict[str, Parameter]:
             elif key in ("cross_talk", "min_voltage", "wf_noise", "background_scale", "photon_yield_scale"):
                 specs[key] = number(0, 1 if key == "cross_talk" else None, optional=True, role="calibration",
                                     unit="V" if key in ("min_voltage", "wf_noise") else "1")
-    elif task == "crv_design":
-        from crvfastsim.design.kit_task import (ABSORBER_MATERIALS, BELOW_GDML, COINC_GROUPS, DEADTIME_CALIBRATIONS,
-                                                    DEADTIME_RUNGS, NATIVE_SETS, OFFSET_ENDS, PLACE_POLICIES, PROFILES,
-                                                    SAMPLES, TABLE_MODES, TIME_WINDOWS, WINDOW_SECTORS)
-
-        def knob(kind, lo, hi, unit):   # empty = the stock value of each sector
-            return Parameter(kind, unit, "physics_design", lo, hi, allow_empty=True)
-        specs = {"n_layers": knob("integer", 1, 12, "count"), "counters_per_module": knob("integer", 2, 64, "count"),
-                 "coincidence_layers": knob("integer", 1, 12, "count"),
-                 "spare_layers": knob("integer", 0, 11, "count"), "thickness": knob("number", 2, 100, "mm"),
-                 "width": knob("number", 2, 200, "mm"), "max_length": knob("number", 0, 10000, "mm"),
-                 "absorber": knob("number", 0, 200, "mm"), "tilt_deg": knob("number", 0, 79.9, "deg"),
-                 "fiber_diameter": knob("number", 0.2, 5, "mm"), "pe_threshold": knob("number", 0.5, 100, "PE"),
-                 # mm across the bars from one layer to the next (empty = crs.layerOffset; re-tiled when placed)
-                 "layer_offset": knob("number", 0, 500, "mm"),
-                 # per-layer pattern instead: shift of layer j from layer 0 along the offset direction (all three or
-                 # none; 4-layer designs; V (0, o, o, 0), zigzag (0, o, 0, o), ...; not with layer_offset)
-                 **{f"layer_shift_{j}": knob("number", -500, 500, "mm") for j in (1, 2, 3)},
-                 "absorber_material": Parameter("string", role="physics_design", choices=ABSORBER_MATERIALS,
-                                                allow_empty=True),
-                 # counter cross-section (empty = rectangular; "triangle" needs table_mode native, kit_uva.validate)
-                 "profile": Parameter("string", role="physics_design", choices=PROFILES, allow_empty=True),
-                 # interlocked prism modules (triangle, no tilt; empty = 0)
-                 "interlock": Parameter("integer", "1", "physics_design", 0, 1, allow_empty=True),
-                 # lookup tables (empty = scaled stock tables; native = the design's own endpoint-resident tables)
-                 "table_mode": Parameter("string", role="fidelity", choices=TABLE_MODES, allow_empty=True),
-                 "sample": enum(*SAMPLES, role="fidelity"), "dtype": enum("float64", "float32", role="fidelity"),
-                 "pe_scale": number(0, role="calibration", positive=True), "kappa": number(0, role="scenario"),
-                 "f_acc": number(0, 1, role="calibration"), "beta": number(0, role="calibration"),
-                 "aging_c1": number(0, 1, role="scenario", positive=True),
-                 "aging_ref": number(0, 1, role="calibration", positive=True), "max_muons": integer(0),
-                 # cost-proxy weights per term (empty = the plain mean of the four terms; set all or none)
-                 **{k: Parameter("number", "1", "scenario", 0, None, allow_empty=True)
-                    for k in ("cost_w_scint", "cost_w_channels", "cost_w_absorber", "cost_w_fiber")},
-                 # detector-envelope placement (crvfastsim.design.placement; empty policy = none)
-                 "place_policy": Parameter("string", role="scenario", choices=PLACE_POLICIES, allow_empty=True),
-                 "place_stagger_max": number(0, 500, unit="mm", role="scenario"),
-                 "place_clearance": number(0, 50, unit="mm", role="scenario"),
-                 "place_max_trim": number(0, 2000, unit="mm", role="scenario"),
-                 "place_max_shift": number(0, 2000, unit="mm", role="scenario", positive=True),
-                 "place_tie_walls": integer(0, 1, role="scenario"),
-                 # layer_offset re-tiling where a chain's low end has no room (empty = strict)
-                 "place_offset_ends": Parameter("string", role="scenario", choices=OFFSET_ENDS, allow_empty=True),
-                 "place_remedies": Parameter("string", role="scenario", allow_empty=True),
-                 # coincidence grouping of the finder model (empty = every sector alone; sector_type = Offline's)
-                 "coinc_groups": Parameter("string", role="scenario", choices=COINC_GROUPS, allow_empty=True),
-                 # the finder's coincidence time window (empty = none; stock = each sector's maxTimeDifference;
-                 # offline_mc = stock with Offline MC's per-FEB phase and DB offsets, for Offline comparisons) and
-                 # the side / top sectors' windows (empty = stock 10 / 20 ns)
-                 "time_window": Parameter("string", role="scenario", choices=TIME_WINDOWS, allow_empty=True),
-                 **{k: Parameter("number", "ns", "scenario", 0, 1000, exclusive_minimum=True, allow_empty=True)
-                    for k in WINDOW_SECTORS},
-                 # the finder's slope windows replacing the stock ones per sector, "T3=-6:6,..." (empty = stock)
-                 "slope_windows": Parameter("string", role="scenario", allow_empty=True),
-                 # the material between the MSC plane and the bars (empty = none, straight lines; a name = its
-                 # endpoint-resident GDML, kit_task.BELOW_GDML; UVA route only)
-                 "below": Parameter("string", role="fidelity", choices=tuple(BELOW_GDML), allow_empty=True),
-                 # with below: scattered replica tracks per affected muon (0 = the material on the straight lines)
-                 "below_replicas": integer(0, 64),
-                 # module swap (crvfastsim.design.swap; empty swap_modules = none): modules, how many, replacement
-                 "swap_modules": Parameter("string", role="physics_design", allow_empty=True),
-                 "n_swap": knob("integer", 1, 200, "count"), "rep_n_layers": knob("integer", 1, 16, "count"),
-                 "rep_counters": knob("integer", 1, 200, "count"),
-                 "rep_coincidence_layers": knob("integer", 1, 16, "count"),
-                 "rep_spare_layers": knob("integer", 0, 15, "count"), "rep_flip": knob("integer", 0, 1, "1"),
-                 "rep_thickness": knob("number", 2, 110, "mm"), "rep_scint_share": knob("number", 0.01, 1, "1"),
-                 "rep_width": knob("number", 2, 200, "mm"), "rep_pe_threshold": knob("number", 0.5, 100, "PE"),
-                 "rep_fiber_diameter": knob("number", 0.2, 5, "mm"),
-                 "rep_stack": Parameter("string", role="physics_design", choices=("uniform", "split"),
-                                        allow_empty=True),
-                 "rep_profile": Parameter("string", role="physics_design", choices=PROFILES, allow_empty=True),
-                 "rep_optics": Parameter("string", role="fidelity", choices=("scaled", "native"), allow_empty=True),
-                 "rep_table_set": Parameter("string", role="fidelity", choices=tuple(NATIVE_SETS), allow_empty=True),
-                 "swap_rect_finder": Parameter("string", role="fidelity", choices=("any", "most_lit"),
-                                               allow_empty=True),
-                 "swap_mixed": Parameter("string", role="fidelity", choices=("either", "alone", "slots"),
-                                         allow_empty=True),
-                 # the stock deadtime ladder's per-sector, per-k calibration (endpoint-resident; empty = the rate
-                 # model alone) and its rung
-                 "deadtime_calibration": Parameter("string", role="calibration", choices=tuple(DEADTIME_CALIBRATIONS),
-                                                   allow_empty=True),
-                 "deadtime_rung": Parameter("string", role="calibration", choices=DEADTIME_RUNGS)}
+    elif plugins.for_task(task) is not None:     # a kit task plugin's own schema (endpoints.plugins)
+        specs = plugins.for_task(task).parameter_schema(task, names)
     else:
         raise ValueError(f"fastsimkit: task {task!r} has no parameter schema")
     if task in SCALED_TASKS:
