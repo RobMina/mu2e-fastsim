@@ -11,7 +11,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-CLEAR = ("XLA_FLAGS", "MU2EFS_DEVICE_LOOPS", "MU2EFS_GRAPH_CONCURRENCY", "MU2EFS_DEVICE_DETERMINISTIC")
+CLEAR = ("XLA_FLAGS", "MU2EFS_DEVICE_LOOPS", "MU2EFS_GRAPH_CONCURRENCY", "MU2EFS_DEVICE_DETERMINISTIC",
+         "HEPSIMKERNELS_DEVLOOPS_OWN")
 LOOPS = "--xla_gpu_enable_command_buffer=+CONDITIONAL,+WHILE"
 CONC = "--xla_gpu_graph_enable_concurrent_region=true"
 

@@ -22,6 +22,7 @@ import re
 import awkward as ak
 import numpy as np
 import pandas as pd
+from hepsimbench.stats import chi2_normalized, mean_se
 import uproot
 
 TREE = "EventNtuple/ntuple"
@@ -137,19 +138,13 @@ def _me(x):
     x = x[np.isfinite(x)]
     if len(x) < 2:
         return [float("nan"), float("nan"), int(len(x))]
-    return [float(x.mean()), float(x.std(ddof=1) / np.sqrt(len(x))), int(len(x))]
+    return [*mean_se(x), int(len(x))]
 
 
 def _chi2(a, b, edges):
     a, b = (np.asarray(v, float) for v in (a, b))
-    ha, _ = np.histogram(a[np.isfinite(a)], edges)
-    hb, _ = np.histogram(b[np.isfinite(b)], edges)
-    na, nb = ha.sum(), hb.sum()
-    if not na or not nb:
-        return {"chi2": float("nan"), "ndf": 0}
-    var = ha / na ** 2 + hb / nb ** 2
-    ok = var > 0
-    return {"chi2": float(((ha / na - hb / nb)[ok] ** 2 / var[ok]).sum()), "ndf": int(ok.sum())}
+    chi2, ndf = chi2_normalized(np.histogram(a[np.isfinite(a)], edges)[0], np.histogram(b[np.isfinite(b)], edges)[0])
+    return {"chi2": chi2, "ndf": ndf}
 
 
 def _robust(x):

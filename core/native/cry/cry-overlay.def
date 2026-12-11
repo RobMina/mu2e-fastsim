@@ -3,14 +3,15 @@ From: {{ BASE_IMAGE }}
 Stage: crybuild
 
 %files
-    native/cry/cry_shim.cc /opt/cry-build/cry_shim.cc
     mu2efastsim/cry_native.py /opt/cry-build/cry_native.py
     tests/test_cry_native.py /opt/cry-build/test_cry_native.py
 
 %post
     set -eu
     cd /opt/cry-build
-    test -r cry_shim.cc
+    # the shim source is cryjax's (installed in the base image as a core dependency); no copy is kept in this repo
+    python3 -c 'import sys; from importlib import resources; sys.stdout.buffer.write(resources.files("cryjax").joinpath("native/cry_shim.cc").read_bytes())' > cry_shim.cc
+    test -s cry_shim.cc
     test -r cry_native.py
     test -r test_cry_native.py
     apt-get update -qq
@@ -36,6 +37,7 @@ Stage: crybuild
     sha256sum cry_v1.7.tar.gz cry_shim.cc cry_native.py test_cry_native.py > /opt/cry/BUILD.sha256
     g++ --version > /opt/cry/COMPILER.txt
     printf '%s\n' 'CRY 1.7; https://nuclear.llnl.gov/simulation/cry_v1.7.tar.gz' 'Raw shower backend only; Mu2e projection/acceptance and stock validation pending.' > /opt/cry/VERSION
+    python3 -c 'import cryjax; print("shim from cryjax", cryjax.__version__)' >> /opt/cry/VERSION
     chmod -R a+rX /opt/cry
 
 Bootstrap: localimage

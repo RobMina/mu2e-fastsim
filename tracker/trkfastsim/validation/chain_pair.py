@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from hepsimbench.paired import batch_var, paired_hist as _paired_hist
 
 
 def _shards(report):
@@ -27,7 +28,7 @@ def paired_counts(a, b, names):
         cb = np.array([s["counts"][k] for s in b], float)
         d = cb - ca
         tot = ca.sum()
-        se = np.sqrt(S / (S - 1) * ((d - d.mean()) ** 2).sum()) if S > 1 else float("nan")
+        se = np.sqrt(batch_var(d)) if S > 1 else float("nan")
         out[k] = {"A": int(ca.sum()), "B": int(cb.sum()), "rel": float(d.sum() / tot) if tot else 0.0,
                   "rel_se": float(se / tot) if tot else 0.0, "identical_shards": int((d == 0).sum())}
         out[k]["pull"] = out[k]["rel"] / out[k]["rel_se"] if out[k]["rel_se"] > 0 else 0.0
@@ -35,18 +36,11 @@ def paired_counts(a, b, names):
 
 
 def paired_hist(a, b, name, min_count=20):
+    """Paired per-shard chi2 of one histogram (hepsimbench.paired.paired_hist)."""
     ha = np.array([s["histograms"][name] for s in a], float)
     hb = np.array([s["histograms"][name] for s in b], float)
-    S = len(a)
-    d = hb - ha
-    D = d.sum(0)
-    var = S / (S - 1) * ((d - d.mean(0)) ** 2).sum(0)
-    m = (var > 0) & (ha.sum(0) >= min_count)
-    ndf = int(m.sum())
-    chi2 = float((D[m] ** 2 / var[m]).sum())
-    return {"chi2": chi2, "ndf": ndf, "chi2_ndf": chi2 / ndf if ndf else 0.0,
-            "expected_chi2_ndf": (S - 1) / (S - 3) if S > 3 else float("nan"),
-            "identical": bool(np.array_equal(ha, hb))}
+    r = _paired_hist(ha, hb, min_count)
+    return {k: r[k] for k in ("chi2", "ndf", "chi2_ndf", "expected_chi2_ndf", "identical")}
 
 
 def compare(ref, cand, null=None, min_count=20):

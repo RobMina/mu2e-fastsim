@@ -16,6 +16,7 @@ import jax.numpy as jnp
 from . import photons, photons_jax, sipm_jax
 from .sipm import NPIX
 from .contract import require_complete, validate_sipm
+from hepsimkernels.device.budget import batch_bounds as _batch_bounds, memory_budget
 from mu2efastsim import precision as dprec
 
 dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLOAT
@@ -110,36 +111,17 @@ BUDGET_MARGIN = 0.85        # plan for 85 % of the power-of-two slot count: a ba
 def photon_budget(device=None, fraction=MEM_FRACTION, reserve=0):
     """Photons per batch that fit the device's free memory less `reserve` bytes, or None when the device reports no
     memory (CPU: use BATCH_STEPS). device_sipm rounds its slots up to a power of two, so the budget is the largest
-    power of two that fits."""
-    d = device or jax.devices()[0]
-    ms = d.memory_stats() if hasattr(d, "memory_stats") else None
-    if not ms or "bytes_limit" not in ms:
-        return None
-    free = ms["bytes_limit"] - ms.get("bytes_in_use", 0) - reserve
-    n = int(fraction * free / SIPM_BYTES_PER_SLOT)
-    return int(BUDGET_MARGIN * min(MAX_PHOTONS, max(MIN_PHOTONS, 1 << max(n, 1).bit_length() - 1)))
+    power of two that fits (hepsimkernels.device.budget.memory_budget at SIPM_BYTES_PER_SLOT)."""
+    return memory_budget(SIPM_BYTES_PER_SLOT, device or jax.devices()[0], fraction, reserve, MIN_PHOTONS, MAX_PHOTONS,
+                         BUDGET_MARGIN)
 
 
 def batch_bounds(ev_key, est, budget=None, batch_steps=BATCH_STEPS):
     """Step-index cuts [a, b) of whole events (ev_key sorted): at most batch_steps steps and, when budget is given, at
     most budget estimated photons per batch (the memory cap). An event over either limit gets a batch of its own.
-    The step limit stays because larger batches run slower per photon (EAF 1g.10gb, 2026-10-21)."""
-    starts = np.flatnonzero(np.r_[True, ev_key[1:] != ev_key[:-1]])
-    ends = np.r_[starts[1:], len(ev_key)]
-    if not len(starts):
-        return []
-    cum_st = ends.astype(float)                               # steps up to the end of each event
-    cum_ph = np.cumsum(np.add.reduceat(est, starts)) if budget is not None else None
-    out, i = [], 0
-    while i < len(starts):
-        j = int(np.searchsorted(cum_st, starts[i] + batch_steps, side="right"))
-        if cum_ph is not None:
-            base = cum_ph[i - 1] if i else 0.0
-            j = min(j, int(np.searchsorted(cum_ph, base + budget, side="right")))
-        j = max(j, i + 1)
-        out.append((int(starts[i]), int(ends[j - 1])))
-        i = j
-    return out
+    The step limit stays because larger batches run slower per photon (EAF 1g.10gb, 2026-10-21).
+    (hepsimkernels.device.budget.batch_bounds)"""
+    return _batch_bounds(ev_key, est, budget, batch_steps)
 
 
 def photon_estimate(steps, geom, rcfg):

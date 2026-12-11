@@ -13,6 +13,7 @@ import jax
 from scintfibrefastsim.backends import sipm_pixel_jax as _lib
 
 from .sipm import NPIX
+from hepsimkernels.device.shapes import bucket
 from mu2efastsim import precision as dprec
 
 dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLOAT
@@ -28,6 +29,7 @@ LONG_LL = _lib.LONG_LL        # ... and their length (retried once with measured
 LONG_CELLS_MAX = _lib.LONG_CELLS_MAX
 DRAWS = _lib.DRAWS
 _bucket = _lib.bucket
+MIN_BUCKET = 1 << 12      # default bucket floor (as hepsimkernels.device.shapes.bucket callers use it)
 device_buckets = _lib.device_buckets
 
 

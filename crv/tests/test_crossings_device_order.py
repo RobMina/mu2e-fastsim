@@ -35,3 +35,4 @@ def test_bounded_selection_keeps_stable_rank_and_overflow(capacity):
     for a, b in zip(cand[:4], (order, entry, exit_, valid)):
         np.testing.assert_array_equal(a, np.asarray(b))
     assert cand.overflow == bool(jnp.any(hit.sum(1) > capacity))
+    assert isinstance(cand, jc.Crossings) and cand._fields[0] == "bar"   # the CRV result type stays
