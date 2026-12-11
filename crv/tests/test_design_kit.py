@@ -1,8 +1,10 @@
 """fastsimkit task crv_design (crvfastsim.design.kit_task / kit_uva): registration, parameter domain, the rendered CPU
 job body (tables to tmpfs, pinned sample, no GPU) and the results contract, on a fake Slurm site. No Mu2e inputs."""
 import dataclasses
+import hashlib
 import io
 import json
+import math
 import re
 import shlex
 import subprocess
@@ -47,8 +49,9 @@ def _site(monkeypatch):
 class Site:
     """Fake ssh runner: sbatch, squeue/sacct, the sample fingerprint and the result tar."""
 
-    def __init__(self, cleanup=True):
+    def __init__(self, cleanup=True, per_path=False):
         self.next_id, self.state, self.dirs, self.manifests, self.cleanup = 8000, {}, {}, {}, cleanup
+        self.per_path = per_path                # each fingerprinted path gets its own sha (pin_of)
         self.body = ""
 
     def __call__(self, cmd, stdin, timeout):
@@ -64,7 +67,7 @@ class Site:
             self.manifests[self.dirs[j]] = json.loads(shlex.split(line)[2])
             out = f"{j}\n".encode()
         elif s.startswith("python3 -c"):
-            out = json.dumps({"md5": "ef" * 16, "sha256": SHA, "size": 123}).encode()
+            out = json.dumps({"md5": "ef" * 16, "sha256": pin_of(s) if self.per_path else SHA, "size": 123}).encode()
         elif s.startswith("squeue"):
             j = s.split("-j ")[1].split()[0]
             out = f"{self.state[j]}|None\n".encode() if self.state[j] in ("PENDING", "RUNNING") else b""
@@ -87,8 +90,13 @@ class Site:
         return subprocess.CompletedProcess(cmd, 0, out, b"")
 
 
-def make(tmp_path, cleanup=True):
-    site = Site(cleanup)
+def pin_of(command):
+    """The fake site's per-path sha256: a digest of the fingerprint command, which names the path."""
+    return hashlib.sha256(command.encode()).hexdigest()
+
+
+def make(tmp_path, cleanup=True, per_path=False):
+    site = Site(cleanup, per_path)
     ep = SlurmSSHEndpoint(runner=site, state_dir=tmp_path / "jobs", workdir="/path/to/slurm/kit")
     kit = FastsimKit(endpoint=ep, state_dir=tmp_path / "kit", sif="/x/m.sif")
     return site, ep, kit
@@ -100,7 +108,7 @@ P = {"task": "crv_design", "n_layers": 5.0, "absorber": 20.0, "tilt_deg": 10.0, 
 def test_static_names_match_the_package():
     assert KT.ABSORBER_MATERIALS == M.ABSORBER_MATERIALS
     fields = {f.name for f in dataclasses.fields(M.Design)}
-    assert set(KT.KNOBS) | {"absorber_material"} <= fields
+    assert (set(KT.KNOBS) - set(KT.SHIFT_KNOBS)) | {"absorber_material", "layer_shifts"} <= fields
     assert set(KT.TABLES) == {f"LookupTable_{s.table}" for s in RC.RUN2_SECTORS.values()}
     assert "crv_design" in kitmod.TASKS and "crv_design" in kitmod.DELEGATES and "crv_design" in kitmod.TABLE_TASKS
     assert kitmod.TASKS["crv_design"].resources.gpus == 0 and "crv_design" in kitmod.DELEGATED_ONLY
@@ -219,12 +227,42 @@ def test_native_sets():
     assert set(KT.TABLE_MODES) == {"native"} and all(c["profile"] in KT.PROFILES for c in KT.NATIVE_SETS.values())
     assert KT.native_set(KU.validate(TRI)) == "tri_t30p00_w42p38_f1p5_h12p75"
     assert KT.native_set(KU.validate({**TRI, "thickness": 20.0, "width": 40.0})) == "tri_t20p00_w40p00_f1p5_h8p50"
-    for bad in ({"thickness": ""}, {"fiber_diameter": 1.4}, {"profile": "rect"}):     # no set for these counters
+    for bad in ({"thickness": ""}, {"fiber_diameter": 1.4}, {"profile": "rect", "width": 40.0}):   # no set for these
         with pytest.raises(ValueError):
             KT.native_set({**TRI, **bad})
     for bad in ({"table_mode": "scaled"}, {"interlock": 2.0}, {"profile": "rect"}, {"interlock": 1.0, "tilt_deg": 5.0}):
         with pytest.raises(ValueError):
             KU.validate({**TRI, **bad})
+
+
+RECT = {"task": "crv_design", "n_layers": 6.0, "spare_layers": 1.0, "thickness": 30.0, "width": 42.38176960069378,
+        "fiber_diameter": 1.5476644391794123, "absorber": 9.787286247705008, "max_length": 5984.115381891362,
+        "table_mode": "native", "place_policy": "first", "coinc_groups": "sector_type"}
+
+
+def test_native_sets_rectangles():
+    """The rectangle sets match their design's unrounded campaign knobs (within tol), and only their own profile."""
+    assert KT.native_set(KU.validate(RECT)) == "t30p00_w42p38_f1p5_s21p46"
+    assert KT.native_set(KU.validate({**RECT, "profile": "rect"})) == "t30p00_w42p38_f1p5_s21p46"
+    for bad in ({"width": 42.40}, {"fiber_diameter": 1.56}, {"thickness": 29.98}):
+        with pytest.raises(ValueError, match="no native table set"):
+            KT.native_set({**RECT, **bad})
+    with pytest.raises(ValueError, match="no native table set"):            # design B: no Run 2-length set
+        KT.native_set({**RECT, "width": 44.92, "fiber_diameter": 1.672})
+    for name, c in KT.NATIVE_SETS.items():
+        assert KT.native_set({**c, "profile": c["profile"]}) == name          # every set finds itself
+        if c["profile"] == "triangle":
+            assert c.get("tol", KT.NATIVE_TOL) == KT.NATIVE_TOL                  # prisms stay exact
+
+
+def test_rect_native_submit_pins_its_tables(tmp_path):
+    site, ep, kit = make(tmp_path)
+    assert kit.check("r1", RECT, [], [])["ok"]
+    kit.submit("r1", RECT, [], [])
+    body = site.body
+    nat = "/path/to/slurm/crv_design_data/tables/t30p00_w42p38_f1p5_s21p46"
+    assert f"NAT={nat}" in body and '--table-mode native --native-lookup-dir "${NAT:-}"' in body
+    assert all(f'echo "{SHA}  $NAT/{t}" | sha256sum -c -' in body for t in KT.TABLES)
 
 
 def test_triangle_submit_pins_the_native_tables(tmp_path):
@@ -345,12 +383,13 @@ def test_below_param(tmp_path):
     with pytest.raises(ValueError):
         KU.validate({**SWAP, "below": "run1"})
     site, ep, kit = make(tmp_path)
-    kit.submit("b1", {**SWAP, "below": "run2_v10"}, [], [])
+    kit.submit("b1", {**SWAP, "below": "run2_v10", "max_muons": 20000}, [], [])
     body = site.body
     assert subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True).returncode == 0
     assert "BELOW_GDML=/path/to/slurm/crv_design_data/geometry/mu2e_run2_v10.gdml" in body
     assert '$BELOW_GDML" | sha256sum -c -' in body and "CRVFS_BELOW_CACHE=$NC" in body
     assert '-B "$(dirname "$BELOW_GDML")"' in body and '--below-gdml "${BELOW_GDML:-}"' in body
+    assert "--below-replicas 16" in body                                   # replicas by default (below_replicas)
     rec = json.loads((kit.out_root.parent / "crv_design" / "b1.json").read_text())
     assert [f["src"] for f in rec["manifest"]["inputs"]["files"]][-1] == KT.BELOW_GDML["run2_v10"]
     site, ep, kit = make(tmp_path / "d")
@@ -361,3 +400,191 @@ def test_below_param(tmp_path):
     assert "BELOW_GDML=" not in site.body and "CRVFS_BELOW_CACHE" not in site.body
     with pytest.raises(ValueError):
         KT.mounted_resources({**SWAP, "below": "run2_v10"}, dict)
+
+
+def test_below_replicas_resources():
+    """below_replicas points get the replica memory and time measured with block scoring (memory nearly flat in the
+    muons) for their muons, at any sample size; below_replicas 0 keeps the base request."""
+    from crvfastsim.design import fom as F
+    assert KT.BELOW_BLOCK == F.BLOCK_MUONS
+    base = KU.CrvDesignJob.resources(KU.validate({**P}))
+    assert KU.CrvDesignJob.resources(KU.validate({**P, "below": "run2_v10", "below_replicas": 0})) == base
+    dev = {**P, "below": "run2_v10", "sample": "run2_ce_entry_dev10m_v1"}
+    for n, gb, minutes in ((30000, 6.7, 10.6), (120000, 8.8, 50.5)):            # measured cold jobs
+        r = KU.CrvDesignJob.resources(KU.validate({**dev, "max_muons": n}))
+        assert r.mem_gb == math.ceil(1.5 * (1.5 + 0.9 * 5 + 0.025 * n / 1000))
+        assert r.mem_gb >= 1.5 * gb and r.minutes >= 1.5 * minutes
+    r = KU.CrvDesignJob.resources(KU.validate({**P, "below": "run2_v10"}))          # proxy sample, 18,287 muons
+    assert r.minutes == max(base.minutes, math.ceil(1.5 * 50 * 18287 / 60000 + 5)) and r.minutes > 1.5 * 14.7
+    s = KU.CrvDesignJob.resources(KU.validate({**SWAP, "below": "run2_v10", "max_muons": 20000}))
+    assert s.mem_gb >= 1.5 * 6.5 and s.minutes >= 1.5 * 15.0                    # measured swap
+    assert s.mem_gb == max(KT.RESOURCES_SWAP["mem_gb"], math.ceil(1.5 * (1.5 + 4.5 + 2.5 * 0.025 * 20 + 0.5)))
+    assert s.minutes == math.ceil(1.5 * 2 * 50 * 20000 / 60000 + 5)
+    full = KU.CrvDesignJob.resources(KU.validate({**SWAP, "below": "run2_v10"}))  # 885k muons: no cap
+    assert full.mem_gb == math.ceil(1.5 * (1.5 + 4.5 + 2.5 * 0.025 * 885.295 + 0.5))
+    assert full.minutes == math.ceil(1.5 * 2 * 50 * 885295 / 60000 + 5)
+    t = KU.CrvDesignJob.resources(KU.validate({**TRI, "below": "run2_v10", "sample": "run2_ce_entry_dev10m_v1",
+                                               "max_muons": 30000}))
+    assert t.mem_gb >= math.ceil(1.5 * (1.5 + 9.0 + 0.75)) and t.minutes == math.ceil(1.5 * 2 * 50 * 30000 / 60000 + 5)
+
+
+def test_sample_tables_agree():
+    """Every sample has a file, a checksum and a muon count."""
+    assert set(KT.SAMPLES) == set(KT.SAMPLE_MUONS) == set(KT.SAMPLE_SHA256)
+
+
+def test_uva_resources_by_profile_placement_and_window():
+    base = dict(KT.DEFAULTS)
+    assert KU.CrvDesignJob.resources(base).mem_gb == KT.RESOURCES["mem_gb"] == 8
+    assert KU.CrvDesignJob.resources({**base, "place_policy": "first"}).mem_gb == KT.RESOURCES_PLACED["mem_gb"] == 20
+    assert KU.CrvDesignJob.resources({**base, "time_window": "stock"}).mem_gb == 20
+    assert KU.CrvDesignJob.resources({**base, "time_window": "stock"}).minutes == 60
+    assert KU.CrvDesignJob.resources({**base, "profile": "triangle", "place_policy": "first"}).mem_gb == 18
+
+
+def test_deadtime_calibration_params():
+    assert KU.validate(P)["deadtime_calibration"] == "" and KU.validate(P)["deadtime_rung"] == "qualB"
+    assert KU.validate({**P, "deadtime_calibration": "stock_v1", "deadtime_rung": "standard"})["deadtime_rung"] == "standard"
+    for bad in ({"deadtime_calibration": "nope"}, {"deadtime_calibration": "stock_v1", "deadtime_rung": "nope"}):
+        with pytest.raises(ValueError):
+            KU.validate({**P, **bad})
+    assert set(KT.DEADTIME_METRICS) <= set(KT.METRICS)
+
+
+def test_deadtime_calibration_submit_pins_the_file(tmp_path):
+    site, ep, kit = make(tmp_path)
+    q = {**P, "deadtime_calibration": "stock_v1"}
+    assert kit.check("dc1", q, [], [])["ok"]
+    kit.submit("dc1", q, [], [])
+    body = site.body
+    assert subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True).returncode == 0
+    dtc = "/path/to/slurm/crv_design_data/" + KT.DEADTIME_CALIBRATIONS["stock_v1"]
+    assert f"DTC={dtc}" in body and '-B "$DTC"' in body
+    assert f'echo "{SHA}  $DTC" | sha256sum -c -' in body
+    assert body.index("$DTC\" | sha256sum") < body.index("kit_task run")              # checked before use
+    assert '--deadtime-calibration "${DTC:-}" --deadtime-rung qualB' in body
+    rec = json.loads((kit.out_root.parent / "crv_design" / "dc1.json").read_text())
+    assert rec["manifest"]["inputs"]["files"][-1]["src"] == KT.DEADTIME_CALIBRATIONS["stock_v1"]
+    kit.submit("dc0", P, [], [])                                  # none: no file, DTC emptied, never inherited
+    assert "DTC=''\n" in site.body and "DTC=/" not in site.body and '-B "$DTC"' not in site.body
+    assert site.body.index("DTC=''") < site.body.index('--deadtime-calibration "${DTC:-}"')
+    assert subprocess.run(["bash", "-n"], input=site.body.encode(), capture_output=True).returncode == 0
+
+
+def test_native_tables_and_calibration_pin_each_file(tmp_path):
+    site, ep, kit = make(tmp_path, per_path=True)
+    q = {**RECT, "deadtime_calibration": "stock_v1"}
+    assert kit.check("nd1", q, [], [])["ok"]
+    kit.submit("nd1", q, [], [])
+    body = site.body
+    assert subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True).returncode == 0
+    data = "/path/to/slurm/crv_design_data"
+    nat = f"{data}/tables/t30p00_w42p38_f1p5_s21p46"
+    dtc = f"{data}/" + KT.DEADTIME_CALIBRATIONS["stock_v1"]
+    pins = {"$MU": pin_of(KU.fingerprint_command(f"{data}/{KT.SAMPLES[RECT.get('sample', 'run2_ce_proxy_v1')]}")),
+            "$DTC": pin_of(KU.fingerprint_command(dtc)),
+            **{f"$NAT/{t}": pin_of(KU.fingerprint_command(f"{nat}/{t}")) for t in KT.TABLES}}
+    assert len(set(pins.values())) == len(pins)                               # every file its own sha
+    for where, h in pins.items():
+        assert f'echo "{h}  {where}" | sha256sum -c -' in body, where
+    rec = json.loads((kit.out_root.parent / "crv_design" / "nd1.json").read_text())
+    srcs = [f["src"] for f in rec["manifest"]["inputs"]["files"]]
+    assert srcs[1:1 + len(KT.TABLES)] == [f"tables/t30p00_w42p38_f1p5_s21p46/{t}" for t in KT.TABLES]
+    assert srcs[-1] == KT.DEADTIME_CALIBRATIONS["stock_v1"] and len(srcs) == 2 + len(KT.TABLES)
+
+
+def test_mounted_body_never_reads_a_calibration():
+    body = KT.mounted_body("", "@tables@")
+    assert "--deadtime-calibration '' --deadtime-rung @p_deadtime_rung@" in body and "DTC" not in body
+
+
+def test_deadtime_rungs_match_the_calibration_scan():
+    import inspect
+
+    from crvfastsim.deadtime import api, scan
+    assert KT.DEADTIME_RUNGS == inspect.signature(scan.calibration).parameters["rungs"].default
+    assert KT.DEFAULTS["deadtime_rung"] == api.RUNG_DEFAULT
+
+
+def test_deadtime_metrics_are_conditional_on_a_calibration():
+    from types import SimpleNamespace
+
+    from mu2efastsim.endpoints import capabilities as C, chainpoint
+    # the UVA delegate's route: crv_design runs where the endpoint has a shell (or mounted FNAL data); a stream-only
+    # endpoint has no crv_design route and every metric would be unavailable
+    ep = SimpleNamespace(name="uva", _sh=lambda *a, **k: pytest.fail("remote I/O"))
+    plain = C.resolve("crv_design", KU.validate(P), ep, kitmod.TASKS, chainpoint)
+    assert plain["route"]["supported"] and plain["route"]["name"] == "shell"
+    cal = C.resolve("crv_design", KU.validate({**P, "deadtime_calibration": "stock_v1"}), ep, kitmod.TASKS, chainpoint)
+    for name in KT.DEADTIME_METRICS:
+        assert plain["metrics"][name]["availability"] == "unavailable"
+        assert cal["metrics"][name]["availability"] == "conditional"
+    with pytest.raises(ValueError, match="unavailable"):
+        C.require_metrics(["deadtime"], plain)
+
+
+@pytest.mark.parametrize("with_cal", [False, True])
+def test_run_passes_the_calibration_and_records_it(tmp_path, monkeypatch, with_cal):
+    np = pytest.importorskip("numpy")
+    from crvfastsim.deadtime import api
+    from crvfastsim.design import fom
+    seen = {}
+
+    class Ctx:
+        cuts, counters = {}, None
+
+        def __init__(self, **kw):
+            pass
+
+    def evaluate(design, muons, ctx, cfg, cal, dtype):
+        seen["cal"] = cal
+        r = dict(inefficiency=1e-4, inefficiency_err=1e-5, inefficiency_covered=1e-4, uncovered_fraction=0.0,
+                 stopped_fraction=0.0, deadtime_rate_ratio=0.5, ly_margin=1.1, cost=1.0, n_muons=len(muons["p"]),
+                 n_bars=5, wall_s=1.0, cost_rel=dict(scint_m3=1.0, channels=1.0, absorber_t=1.0, fiber_m_mm2=1.0),
+                 table_substitutions=[])
+        if cal is not None:
+            r.update(deadtime=0.02, k_source={"R1": "measured", "T1": "extrapolated"})
+        return r
+
+    monkeypatch.setattr(fom, "Context", Ctx)
+    monkeypatch.setattr(fom, "evaluate", evaluate)
+    monkeypatch.setattr(api, "load_calibration", lambda path, rung: {"rung": "standard", "src": path})
+    mu = tmp_path / "mu.npz"
+    np.savez(mu, origin=np.zeros((3, 3)), direction=np.tile([0.0, -1.0, 0.0], (3, 1)), p=np.full(3, 1000.0))
+    out = tmp_path / "out"
+    out.mkdir()
+    argv = ["--out", str(out), "--muons", str(mu), "--lookup-dir", str(tmp_path), "--dtype", "float64",
+            "--pe-scale", "0.847", "--kappa", "1", "--f-acc", "0.5", "--beta", "1", "--aging-c1", "0.7",
+            "--aging-ref", "0.86"]
+    if with_cal:
+        argv += ["--deadtime-calibration", str(tmp_path / "cal.json"), "--deadtime-rung", "standard"]
+    assert KT.run(argv) == 0
+    ev = json.loads((out / "eval.json").read_text())
+    m = json.loads((out / "metrics.json").read_text())
+    if with_cal:
+        assert seen["cal"] == {"rung": "standard", "src": str(tmp_path / "cal.json")}
+        assert ev["config"]["deadtime_calibration"] == "cal.json" and ev["config"]["deadtime_rung"] == "standard"
+        assert m["deadtime"] == pytest.approx(0.02) and m["deadtime_n_extrapolated"] == 1.0
+    else:
+        assert seen["cal"] is None and "deadtime" not in m
+        assert "deadtime_calibration" not in ev["config"] and "deadtime_rung" not in ev["config"]
+
+
+def test_deadtime_metrics_only_with_a_calibration():
+    r = dict(inefficiency=1e-4, inefficiency_err=1e-5, inefficiency_covered=1e-4, uncovered_fraction=0.0,
+             stopped_fraction=0.0, deadtime_rate_ratio=0.5, ly_margin=1.1, cost=1.0, n_muons=10, n_bars=5, wall_s=1.0,
+             cost_rel=dict(scint_m3=1.0, channels=1.0, absorber_t=1.0, fiber_m_mm2=1.0))
+    assert "deadtime" not in KT.metrics_of(r)
+    m = KT.metrics_of({**r, "deadtime": 0.1, "k_source": {"U": "measured", "R1": "extrapolated", "T1": "extrapolated"}})
+    assert m["deadtime"] == pytest.approx(0.1) and m["deadtime_n_extrapolated"] == 2.0
+
+
+def test_eaf_refuses_a_deadtime_calibration(tmp_path):
+    kit = _eaf(tmp_path)
+    with pytest.raises(ValueError, match="deadtime_calibration"):
+        kit.render({**P, "deadtime_calibration": "stock_v1"})
+
+
+def test_deadtime_calibration_refused_with_a_module_swap():
+    with pytest.raises(ValueError, match="module swap"):
+        KU.validate({"task": "crv_design", "swap_modules": "T1.m0", "deadtime_calibration": "stock_v1"})

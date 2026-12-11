@@ -245,6 +245,27 @@ def test_consolidate_conserves_energy_and_weights_positions(counters):
     assert len(D.consolidate(moved, dg, 10.0, 2.0)["bar"]) == 5
 
 
+def test_consolidate_folds_times_a_period_apart(counters):
+    dg = M.build(M.Design(), counters)
+    c = dg.center[9]
+    w = np.tile(c, (2, 1))
+    pieces = dict(event=np.zeros(2, np.int64), bar=np.full(2, 9), x=w[:, 0], y=w[:, 1], z=w[:, 2],
+                  t=np.array([100.0, 100.0 + 1695.0]), edep=np.ones(2))
+    out = D.consolidate(pieces, dg, 10.0, 2.0, period=1695.0)
+    assert len(out["bar"]) == 1 and out["t"][0] == pytest.approx(100.0)
+
+
+def test_respond_more_than_four_layers_needs_the_numpy_finder(counters):
+    """reco.coinc takes a design sector's own layer count; the JAX finder is 4-layer only and refuses the design."""
+    ctx = _ctx(counters)
+    dg = M.build(M.Design(n_layers=5, thickness=15.0), counters)
+    steps = {k: np.zeros(0) for k in ("x0", "y0", "z0", "x1", "y1", "z1", "t0", "t1", "edep")}
+    steps["event"] = np.zeros(0, np.int64)
+    with pytest.raises(ValueError, match="layer"):
+        D.respond(steps, _timing(1), dg, ctx, O.OpticsConfig(), np.random.default_rng(0), use_jax=True)
+    D.respond(steps, _timing(1), dg, ctx, O.OpticsConfig(), np.random.default_rng(0), use_jax=False)
+
+
 def test_rebin_missing_end_time_uses_the_start_time(counters):
     from crvfastsim.deadtime import rebin as R
     dg = M.build(M.Design(), counters)

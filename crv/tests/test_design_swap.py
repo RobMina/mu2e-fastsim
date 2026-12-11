@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from crvfastsim.design import fom as F                                   # noqa: E402
 from crvfastsim.design import module as M                                # noqa: E402
 from crvfastsim.design import swap as S                                  # noqa: E402
+from crvfastsim.design import veto as V                                  # noqa: E402
 from test_design import COUNTERS, _ctx, _muons                           # noqa: E402
 from test_design_triangle import _rect_table, _tri_table                 # noqa: E402
 
@@ -169,7 +170,7 @@ def test_rect_finder_any_only_recovers(counters, dtype):
     """Offline's combination search passes every track the most-lit rule passes; the identity swap stays exact."""
     mu = _muons(4000)
     ctx = _ctx(counters)
-    lit = F.FomConfig(coincidence_groups=GROUPS)
+    lit = F.FomConfig(coincidence_groups=GROUPS, rect_finder="most_lit")
     anyc = F.FomConfig(coincidence_groups=GROUPS, rect_finder="any")
     a = S.nominal(mu, ctx, lit, dtype)
     b = S.nominal(mu, ctx, anyc, dtype)
@@ -324,6 +325,47 @@ def test_scaled_prisms_at_the_reference_section_equal_native(counters):
     assert c["ly_ratio"] / b["ly_ratio"] == pytest.approx(expect, rel=1e-4)
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_identity_swap_ungrouped_is_exact(counters, dtype):
+    """With no coincidence groups (the kit default) the swapped module is searched with its own parent sector."""
+    mu = _muons(3000)
+    r = S.evaluate({("A", 1): S.Replacement(), ("B", 0): S.Replacement()}, mu, _ctx(counters), F.FomConfig(), dtype)
+    assert r["grouped_with_parent"] == ["A.m1", "B.m0"]
+    assert r["inefficiency"] == pytest.approx(r["inefficiency_stock"], rel=1e-9, abs=1e-15)
+    assert abs(r["delta_inefficiency"]) < 1e-12
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_swap_takes_the_parent_slope_window(counters, dtype):
+    """slope_windows reach the swap path: a pseudo-sector takes its parent's window, so the identity swap stays exact
+    under a narrow window, and the window does change the score."""
+    mu = _muons(3000)
+    ctx = _ctx(counters)
+    reps = {("A", 1): S.Replacement(), ("B", 0): S.Replacement()}
+    base = S.evaluate(reps, mu, ctx, F.FomConfig(), dtype)
+    cfg = dataclasses.replace(F.FomConfig(), slope_windows=(("A", -0.05, 0.05),))
+    r = S.evaluate(reps, mu, ctx, cfg, dtype)
+    assert r["inefficiency_stock"] > base["inefficiency_stock"]
+    assert r["inefficiency"] == pytest.approx(r["inefficiency_stock"], rel=1e-9, abs=1e-15)
+
+
+def test_emptied_sector_keeps_each_sector_k(counters, monkeypatch):
+    """A sector emptied by the swap has no deadtime term; the remaining terms keep their own k (by name)."""
+    seen = {}
+
+    def capture(terms, terms0, *a, **kw):
+        seen["terms"], seen["terms0"] = terms, terms0
+        return real(terms, terms0, *a, **kw)
+
+    real = S.DT.evaluate
+    monkeypatch.setattr(S.DT, "evaluate", capture)
+    rep = S.Replacement(n_layers=8, stack="split", coincidence_layers=6)
+    S.evaluate({("B", 0): rep, ("B", 1): rep}, _muons(2000), _ctx(counters), F.FomConfig())
+    k = {t["name"]: t["k"] for t in seen["terms"]}
+    assert "B" not in k and k["B.m0"] == k["B.m1"] == 6
+    assert k["A"] == {t["name"]: t["k"] for t in seen["terms0"]}["A"]
+
+
 def test_emptied_sector(counters):
     mu = _muons(3000)
     ctx = _ctx(counters)
@@ -375,3 +417,25 @@ def test_finder_positions_of_mixed_geometries(counters):
     in_a = np.isin(np.arange(len(mu["p"])), stock.idx[dg0.sector[stock.idx[:, 1]] == 0, 0])
     assert (away & in_a).sum() > 100
     np.testing.assert_allclose(mixed.pm[away], stock.pm[away], rtol=1e-12)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_subset_rescore_equals_full_with_the_time_window(counters, dtype):
+    """The time window's sampled factor is keyed by each muon's own state, so the affected-subset rescore and an
+    identity-geometry rescore reproduce the nominal exactly (a batch-ordered stream did not)."""
+    mu = _muons(3000)
+    ctx = _ctx(counters)
+    tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 0.5), ("B", 0.5)))
+    cfg = F.FomConfig(finder_cuts=False, time_window=tw)
+    nom = S.nominal(mu, ctx, cfg, dtype)
+    assert nom.scored.pm.mean() > S.nominal(mu, ctx, dataclasses.replace(cfg, time_window=None), dtype).scored.pm.mean()
+    sw = {("A", 1): S.Replacement(n_layers=8, stack="split", coincidence_layers=6)}
+    a = S.evaluate(sw, mu, ctx, cfg, dtype, nom=nom)
+    b = S.evaluate(sw, mu, ctx, cfg, dtype, nom=nom, full=True)
+    assert 0 < a["n_affected"] < b["n_affected"]
+    for k in ("inefficiency", "delta_inefficiency"):
+        assert a[k] == pytest.approx(b[k], rel=1e-12, abs=1e-15), k
+    sw0 = S.Swapped(nom.dg0, {}, np.zeros(0, np.int64), np.zeros(0, np.int64))
+    sel = np.arange(0, len(mu["p"]), 3)
+    part = S.score(sw0, S._sub(mu, sel), ctx, cfg, dtype)
+    np.testing.assert_allclose(part.pm, nom.scored.pm[sel], rtol=1e-12, atol=1e-15)

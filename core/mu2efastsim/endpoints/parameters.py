@@ -158,9 +158,9 @@ def schema(task: str, names) -> dict[str, Parameter]:
                 specs[key] = number(0, 1 if key == "cross_talk" else None, optional=True, role="calibration",
                                     unit="V" if key in ("min_voltage", "wf_noise") else "1")
     elif task == "crv_design":
-        from crvfastsim.design.kit_task import (ABSORBER_MATERIALS, BELOW_GDML, COINC_GROUPS, NATIVE_SETS,
-                                                    OFFSET_ENDS, PLACE_POLICIES, PROFILES, SAMPLES, TABLE_MODES,
-                                                    TIME_WINDOWS, WINDOW_SECTORS)
+        from crvfastsim.design.kit_task import (ABSORBER_MATERIALS, BELOW_GDML, COINC_GROUPS, DEADTIME_CALIBRATIONS,
+                                                    DEADTIME_RUNGS, NATIVE_SETS, OFFSET_ENDS, PLACE_POLICIES, PROFILES,
+                                                    SAMPLES, TABLE_MODES, TIME_WINDOWS, WINDOW_SECTORS)
 
         def knob(kind, lo, hi, unit):   # empty = the stock value of each sector
             return Parameter(kind, unit, "physics_design", lo, hi, allow_empty=True)
@@ -172,6 +172,9 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  "fiber_diameter": knob("number", 0.2, 5, "mm"), "pe_threshold": knob("number", 0.5, 100, "PE"),
                  # mm across the bars from one layer to the next (empty = crs.layerOffset; re-tiled when placed)
                  "layer_offset": knob("number", 0, 500, "mm"),
+                 # per-layer pattern instead: shift of layer j from layer 0 along the offset direction (all three or
+                 # none; 4-layer designs; V (0, o, o, 0), zigzag (0, o, 0, o), ...; not with layer_offset)
+                 **{f"layer_shift_{j}": knob("number", -500, 500, "mm") for j in (1, 2, 3)},
                  "absorber_material": Parameter("string", role="physics_design", choices=ABSORBER_MATERIALS,
                                                 allow_empty=True),
                  # counter cross-section (empty = rectangular; "triangle" needs table_mode native, kit_uva.validate)
@@ -211,6 +214,8 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  # the material between the MSC plane and the bars (empty = none, straight lines; a name = its
                  # endpoint-resident GDML, kit_task.BELOW_GDML; UVA route only)
                  "below": Parameter("string", role="fidelity", choices=tuple(BELOW_GDML), allow_empty=True),
+                 # with below: scattered replica tracks per affected muon (0 = the material on the straight lines)
+                 "below_replicas": integer(0, 64),
                  # module swap (crvfastsim.design.swap; empty swap_modules = none): modules, how many, replacement
                  "swap_modules": Parameter("string", role="physics_design", allow_empty=True),
                  "n_swap": knob("integer", 1, 200, "count"), "rep_n_layers": knob("integer", 1, 16, "count"),
@@ -228,7 +233,12 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  "swap_rect_finder": Parameter("string", role="fidelity", choices=("any", "most_lit"),
                                                allow_empty=True),
                  "swap_mixed": Parameter("string", role="fidelity", choices=("either", "alone", "slots"),
-                                         allow_empty=True)}
+                                         allow_empty=True),
+                 # the stock deadtime ladder's per-sector, per-k calibration (endpoint-resident; empty = the rate
+                 # model alone) and its rung
+                 "deadtime_calibration": Parameter("string", role="calibration", choices=tuple(DEADTIME_CALIBRATIONS),
+                                                   allow_empty=True),
+                 "deadtime_rung": Parameter("string", role="calibration", choices=DEADTIME_RUNGS)}
     else:
         raise ValueError(f"fastsimkit: task {task!r} has no parameter schema")
     if task in SCALED_TASKS:

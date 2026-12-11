@@ -109,6 +109,26 @@ def test_straight_replicas_reproduce_the_swap_score(counters, dtype):
     assert b["n_affected"] >= a["n_affected"]
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_replica_subset_rescore_equals_full_with_the_time_window(counters, dtype):
+    """Distinct replica lines with the time window on: the swap's affected-subset rescore reproduces the full one, so
+    the keyed samples follow each replica line (sub_rep), not its position in the batch."""
+    mu = _muons(3000)
+    ctx = _ctx(counters)
+    rp = _straight(mu, np.arange(1, 3000, 4))
+    d = rp.direction + np.random.default_rng(7).normal(0.0, 0.01, rp.direction.shape)
+    rp.direction = d / np.linalg.norm(d, axis=1, keepdims=True)
+    mb = _with(mu, rp)
+    tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 0.5), ("B", 0.5)))
+    cfg = F.FomConfig(finder_cuts=False, time_window=tw)
+    nom = S.nominal(mb, ctx, cfg, dtype)
+    sw = {("A", 1): S.Replacement(n_layers=8, stack="split", coincidence_layers=6)}
+    a = S.evaluate(sw, mb, ctx, cfg, dtype, nom=nom)
+    b = S.evaluate(sw, mb, ctx, cfg, dtype, nom=nom, full=True)
+    assert 0 < a["n_affected"] < b["n_affected"]
+    for k in ("inefficiency", "delta_inefficiency"):
+        assert a[k] == pytest.approx(b[k], rel=1e-12, abs=1e-15), k
+
 def test_cut_replicas_stop_and_weigh(counters):
     """A replica that ends before the CE-like region stops its muon's share (its line enters the region)."""
     dg0 = M.build(M.Design(), counters)
@@ -346,3 +366,200 @@ def test_affected_only_where_material_is_met():
     lo, hi = np.array([-5000.0, -2000.0, -5000.0]), np.array([5000.0, 1.0, 5000.0])
     aff = BL.affected(bw, o, d, np.array([3000.0, 3000.0]), lo, hi, 0.02, 2.0)
     np.testing.assert_array_equal(aff, [True, False])
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# crossings backend "jax" (segments_jax): the rows of the numpy path
+
+def _scattered(counters, n=600, seed=11):
+    """Muons scattered in a concrete slab above the counters (several segments per replica): (dg, muons with
+    'below', their track view)."""
+    mu = _muons(n)
+    bw = SlabWorld(4000.0, 5000.0)                              # 1 m of concrete between the start and the bars
+    dg = M.build(M.Design(), counters)
+    lo, hi = BL.bars_box(dg, 1000.0)
+    R = 3
+    o, d, p = (np.repeat(mu[k], R, 0) for k in ("origin", "direction", "p"))
+    seg, _, _, _ = BL.transport_replicas(np.random.default_rng(seed), bw, o, d, p, lo, hi, step=250.0)
+    mb = _with(mu, BL.Replicas(n, R, np.arange(n), *seg))
+    return dg, mb, BL.track_view(mb)
+
+
+def _rows(idx, pos):
+    o = np.lexsort((idx[:, 1], idx[:, 0]))
+    return idx[o], pos[o]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("design", ["rect", "tri"])
+def test_jax_crossings_are_the_numpy_rows(counters, dtype, design):
+    pytest.importorskip("jax")
+    from crvfastsim.design import segments_jax as SJ
+    des = M.Design() if design == "rect" else M.Design(n_layers=4, thickness=30.0, width=42.38, profile="triangle")
+    dg = M.build(des, counters)
+    mu = _muons(3000)
+    a = V.sector_crossings(dg, mu["origin"], mu["direction"], dtype)
+    b = SJ.sector_crossings(dg, mu["origin"], mu["direction"], dtype=dtype)
+    assert len(a[0]) > 1000
+    np.testing.assert_array_equal(a[0], b[0])                  # same rows in the same order
+    np.testing.assert_array_equal(a[1], b[1])
+    assert b[1].dtype == np.dtype(dtype)
+    # forced overflow: the lines with more candidates than the capacity go to the numpy path
+    c = SJ.sector_crossings(dg, mu["origin"], mu["direction"], dtype=dtype, capacity=1)
+    np.testing.assert_array_equal(_rows(*a)[0], _rows(*c)[0])
+    np.testing.assert_array_equal(_rows(*a)[1], _rows(*c)[1])
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_jax_crossings_of_replica_segments(counters, dtype):
+    pytest.importorskip("jax")
+    dg, _, tv = _scattered(counters)
+    assert not tv.straight and len(tv.t0) > tv.n_rep           # several segments per replica
+    a = BL.crossings(dg, tv, dtype, "numpy")
+    b = BL.crossings(dg, tv, dtype, "jax")
+    c = BL.crossings(dg, tv, dtype)                             # default "auto": jax on replica segments
+    np.testing.assert_array_equal(b[0], c[0])
+    assert len(a[0]) > 500
+    np.testing.assert_array_equal(a[0], b[0])
+    np.testing.assert_array_equal(a[1], b[1])
+    with pytest.raises(ValueError):
+        BL.crossings(dg, tv, dtype, "cuda")
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_jax_backend_scores_the_same(counters, dtype):
+    pytest.importorskip("jax")
+    _, mb, _ = _scattered(counters, n=400)
+    mu = {k: mb[k] for k in ("origin", "direction", "p")}
+    ctx = _ctx(counters)
+    for m in (mu, mb):                                          # straight lines, then the scattered replicas
+        a = F.evaluate(M.Design(), m, ctx, F.FomConfig(crossings_backend="numpy"), dtype=dtype)
+        for be in ("jax", "auto"):
+            b = F.evaluate(M.Design(), m, ctx, F.FomConfig(crossings_backend=be), dtype=dtype)
+            for k in ("inefficiency", "inefficiency_covered", "uncovered_fraction", "stopped_fraction", "n_crossings"):
+                assert b[k] == a[k], (be, k)
+
+
+def test_replicas_are_the_default_below_model(tmp_path):
+    from crvfastsim.design import kit_task as K
+    g = tmp_path / "w.gdml"
+    g.write_text("<gdml/>")
+    assert K.BELOW_REPLICAS == BL.REPLICAS
+    c = BL.config(str(g))
+    assert (c.mode, c.replicas, c.tubes, c.affect) == ("replicas", BL.REPLICAS, False, "material")
+    assert BL.config(str(g), 0).mode == "range"
+    assert K.below_config(str(g)).mode == "replicas" and K.below_config("") is None
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_jax_time_window_on_replicas(counters, dtype):
+    """The scattered replicas with the finder's time window: backend jax (the default) equals numpy up to float
+    rounding."""
+    pytest.importorskip("jax")
+    from crvfastsim.design import veto as V
+    _, mb, _ = _scattered(counters, n=400)
+    ctx = _ctx(counters)
+    tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 2.0), ("B", 2.0)))
+    a = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw, time_window_backend="numpy"), dtype=dtype)
+    b = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw), dtype=dtype)
+    assert b["inefficiency"] == pytest.approx(a["inefficiency"], rel=1e-12)
+    assert b["n_crossings"] == a["n_crossings"]
+
+
+def _half_scattered(counters, n=300, seed=5):
+    """Muons whose first half has scattered replicas (several segments each) and whose second half stays straight
+    lines, so blocks of the second half are straight (below.Reach.identity) while the sample is not."""
+    mu = _muons(n, seed=seed)
+    bw = SlabWorld(4000.0, 5000.0)
+    dg = M.build(M.Design(), counters)
+    lo, hi = BL.bars_box(dg, 1000.0)
+    R, aff = 3, np.arange(n // 2)
+    o, d, p = (np.repeat(mu[k][aff], R, 0) for k in ("origin", "direction", "p"))
+    seg, _, _, _ = BL.transport_replicas(np.random.default_rng(seed), bw, o, d, p, lo, hi, step=250.0)
+    return mu, _with(mu, BL.Replicas(n, R, aff, *seg))
+
+
+def test_block_is_the_subset(counters):
+    _, mb = _half_scattered(counters)
+    rp = mb["below"]
+    for a, b in ((0, 37), (37, 150), (140, 160), (150, 300), (0, 300)):
+        x, y = rp.block(a, b), rp.subset(np.arange(a, b))
+        for f in ("n", "R", "aff", "seg_rep", "start", "direction", "length", "p", "offset"):
+            np.testing.assert_array_equal(getattr(x, f), getattr(y, f), err_msg=f"{f} {a}:{b}")
+    wp = BL.WorldPath(6, ("CONCRETE_MARS",), np.array([0, 0, 2, 3, 3, 5]), np.arange(6, dtype=np.float32),
+                      np.ones(6, np.float32), np.zeros(6, np.int16))
+    for a, b in ((0, 2), (2, 4), (1, 6)):
+        x, y = wp.block(a, b), wp.subset(np.arange(a, b))
+        for f in ("n", "muon", "t", "L", "mat"):
+            np.testing.assert_array_equal(getattr(x, f), getattr(y, f), err_msg=f"{f} {a}:{b}")
+
+
+FOM_KEYS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncovered_fraction", "inefficiency_sector",
+            "n_muons", "n_crossings", "stopped_fraction")
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("timing", [False, True, "auto"])
+def test_blocks_do_not_change_the_score(counters, dtype, timing):
+    """Scoring in muon blocks (FomConfig.block_muons) gives the one-call figures of merit and per-muon P_miss exactly:
+    straight lines, and replicas with straight blocks among them; with and without the time window."""
+    mu, mb = _half_scattered(counters)
+    ctx = _ctx(counters)
+    tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 2.0), ("B", 2.0))) if timing else None
+    one = F.FomConfig(time_window=tw, time_window_backend="auto" if timing == "auto" else "numpy", block_muons=0)
+    sw = {("A", 1): S.Replacement(n_layers=8, stack="split", coincidence_layers=6)}
+    dg0 = M.build(M.Design(), ctx.counters, {nm: s.yield_per_mev for nm, s in ctx.sectors.items()})
+    sw0 = S.Swapped(dg0, {}, np.zeros(0, np.int64), np.zeros(0, np.int64))
+    for m in (mu, mb):
+        a = F.evaluate(M.Design(), m, ctx, one, dtype=dtype)
+        sa = S.score(sw0, m, ctx, one, dtype)
+        ea = S.evaluate(sw, m, ctx, one, dtype)
+        for size in (37, 150, 1000):
+            cfg = dataclasses.replace(one, block_muons=size)
+            b = F.evaluate(M.Design(), m, ctx, cfg, dtype=dtype)
+            for k in FOM_KEYS:
+                assert b[k] == a[k], (size, k)
+            sb = S.score(sw0, m, ctx, cfg, dtype)
+            for f in ("pm", "stopped", "top", "lw"):
+                x, y = getattr(sb, f), getattr(sa, f)
+                assert (x is None) == (y is None), (size, f)
+                if x is not None:
+                    np.testing.assert_array_equal(x, y, err_msg=f"{size} {f}")
+            np.testing.assert_array_equal(np.unique(sb.idx, axis=0), np.unique(sa.idx, axis=0))
+            eb = S.evaluate(sw, m, ctx, cfg, dtype)
+            for k in ("inefficiency", "inefficiency_stock", "delta_inefficiency", "stopped_fraction", "n_affected"):
+                assert eb[k] == ea[k], (size, k)
+
+
+def test_replicas_build_in_blocks(counters, tmp_path, monkeypatch):
+    """build_replicas transports affected muons in blocks of BUILD_BLOCK: a sample of one block is the one-call
+    transport, block i > 0 draws from the stream (seed, i); segments stay in replica order; the cache key changes only
+    for samples above one block."""
+    g = tmp_path / "w.gdml"
+    g.write_text("<gdml/>")
+    monkeypatch.setattr(BL, "BelowWorld", lambda *a, **k: SlabWorld(4000.0, 5000.0))
+    mu = _muons(120, seed=3)
+    dg = M.build(M.Design(), counters)
+    cfg = BL.BelowConfig(gdml=str(g), mode="replicas", replicas=3, affect="all")
+    blo, bhi = BL.bars_box(dg, cfg.crv_pad_mm)
+
+    def direct(sel, seed):
+        o, d, p = (np.repeat(mu[k][sel], 3, 0) for k in ("origin", "direction", "p"))
+        return BL.transport_replicas(np.random.default_rng(seed), SlabWorld(4000.0, 5000.0), o, d, p, blo, bhi,
+                                     step=cfg.step_mm)[0]
+
+    one = BL.build_replicas(mu, cfg, dg)
+    seg = direct(slice(None), cfg.seed)
+    for j, f in enumerate(("seg_rep", "start", "direction", "length", "p", "offset")):
+        np.testing.assert_array_equal(getattr(one, f), seg[j], err_msg=f)
+    k_all, k_small = BL.replicas_key(mu, cfg, dg), BL.replicas_key(_muons(40, seed=3), cfg, dg)
+    monkeypatch.setattr(BL, "BUILD_BLOCK", 50)
+    assert BL.replicas_key(mu, cfg, dg) != k_all
+    assert BL.replicas_key(_muons(40, seed=3), cfg, dg) == k_small
+    blk = BL.build_replicas(mu, cfg, dg)
+    assert (np.diff(blk.seg_rep) >= 0).all() and set(blk.seg_rep.tolist()) == set(range(120 * 3))
+    for i, (a, b) in enumerate(((0, 50), (50, 100), (100, 120))):
+        seg = direct(slice(a, b), cfg.seed if i == 0 else [cfg.seed, i])
+        part = blk.block(a, b)
+        for j, f in enumerate(("seg_rep", "start", "direction", "length", "p", "offset")):
+            np.testing.assert_array_equal(getattr(part, f), seg[j], err_msg=f"{f} block {i}")

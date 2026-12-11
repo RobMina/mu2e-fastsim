@@ -1937,9 +1937,21 @@ def load_bkg_ann(path):
             (t["tensor_dense3kernel0"].reshape(12, 1), t["tensor_dense3bias0"])]
 
 
+def _f_in_d(x):
+    """float(x) of a double x, held in a double: subnormal floats included (as _f), without a float32 value that the
+    CPU's denormals-are-zero mode would read as 0 in the next operation."""
+    a = jnp.abs(x)
+    sub = (a < 2.0 ** -126) & (a > 0)
+    m = jnp.round(jnp.where(sub, a, 0.0) * 2.0 ** 149)                 # ties to even, exact in double
+    return jnp.where(sub, jnp.copysign(_g(m * 2.0 ** -149), x), x.astype(F32).astype(F64))
+
+
 def bkg_ann(layers, x):
-    """TrainBkg.hxx inference: x [6] float -> float; OpenBLAS sgemm's fused multiply-adds in k order (exact: a float
-    product fits a double), bias added in float, relu, sigmoid 1 / (1 + expf(-x))."""
+    """TrainBkg.hxx inference: x [6] float -> the float output, held in a double; OpenBLAS sgemm's fused
+    multiply-adds in k order (exact: a float product fits a double), bias added in float, relu, sigmoid
+    1 / (1 + expf(-x)). The float quotient is subnormal for -x in about (87.3, 88.7), and XLA's CPU float division
+    flushes it to 0: the quotient is taken in double and rounded to float by hand (the double rounding is innocuous
+    for a quotient: 53 >= 2 * 24 + 2 bits)."""
     from .mva import expf
     x = _f(x)
     for li, (w, b) in enumerate(layers):
@@ -1950,7 +1962,7 @@ def bkg_ann(layers, x):
         x = acc + Bb
         if li < 3:
             x = jnp.where(x > 0, x, np.float32(0.0))
-    return np.float32(1) / (np.float32(1) + expf(-x[0]))
+    return _f_in_d(_dv(1.0, _d(np.float32(1) + expf(-x[0]))))
 
 
 # ----------------------------------------------------------------------------- settings (host, per fit label)

@@ -299,3 +299,26 @@ def test_run2_sixty_mm_places_with_wider_corner_cracks_only(run2):
     assert v.placement.shifts.get("U", 0.0) == 0.0             # U holds; the T and R chains stop short at it
     r = GP.compare(L.build(design, v.text, None, v.layout), dg0, c0)
     assert not r["ok"] and {x["kind"] for x in r["violations"]} == {"wider crack"}
+
+
+def test_run2_clip_shield_agrees_with_strict_below_and_with_clip_above_the_stock_offset(run2):
+    """clip_shield clips a chain only at the fixed shielding and leaves U free: below 42 mm it is strict, at 45 and
+    50 mm (only L1 reaches the shielding, nothing reaches U) it is clip."""
+    s = P.place(M.Design(layer_offset=30.0), cfg=TIED)[0]
+    _, v = _ends(30.0, "clip_shield")
+    assert v.feasible and v.placement.shifts == s.placement.shifts and v.text == s.text
+    for off in (45.0, 50.0):
+        _, c = _ends(off, "clip")
+        _, v = _ends(off, "clip_shield")
+        assert v.feasible, v.violations[:3]
+        assert set(v.offset_ends["clip"]) == {"L1"} and not v.shield_modified
+        assert v.offset_ends["clip"]["L1"] == pytest.approx(c.offset_ends["clip"]["L1"], abs=1e-6)
+        assert v.placement.shifts == c.placement.shifts and v.text == c.text
+
+
+def test_run2_clip_shield_moves_u_where_clip_stops_the_chains_short(run2):
+    """At 60 mm clip stops T1 and R1 short at U; clip_shield moves U instead and clips only L1 at the shielding."""
+    _, v = _ends(60.0, "clip_shield")
+    assert v.feasible, v.violations[:3]
+    assert set(v.offset_ends["clip"]) == {"L1"} and not v.shield_modified
+    assert abs(v.placement.shifts.get("U", 0.0)) > 0.0

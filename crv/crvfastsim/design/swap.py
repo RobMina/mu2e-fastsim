@@ -394,12 +394,11 @@ def context(ctx, sw):
 
 def groups(sw, base):
     """Coincidence groups of a swapped design: the base pairs (e.g. fom.sector_type_groups), plus each rectangular
-    pseudo-sector with its parent's layer count in its parent's group; others alone."""
-    if not base:
-        return ()
+    pseudo-sector with its parent's layer count in its parent's group (the parent alone when base does not list it,
+    as veto.group_index labels an unlisted sector by its name); others alone."""
     g = dict(base)
-    extra = tuple((n, g[p["parent"]]) for n, p in sw.pseudo.items()
-                  if p["parent"] in g and p["rep"].profile == "rect" and p["rep"].n_layers == p["envelope"].n_layers)
+    extra = tuple((n, g.get(p["parent"], p["parent"])) for n, p in sw.pseudo.items()
+                  if p["rep"].profile == "rect" and p["rep"].n_layers == p["envelope"].n_layers)
     return tuple(base) + extra
 
 
@@ -537,12 +536,9 @@ def slot_view(sw, base):
     """The "slots" search of the pseudo-sectors not grouped with their parent (module docstring): (geometry with
     their layers mapped onto the parent's layer slots and the parent's layer count, groups with them in the
     parent's group, {pseudo index: parent index}); None when there are none."""
-    if not base:
-        return None
     g, joined = dict(base), {n_ for n_, _ in groups(sw, base)}
     names = list(sw.dg.sector_names)
-    todo = {p["index"]: names.index(p["parent"]) for n_, p in sw.pseudo.items()
-            if n_ not in joined and p["parent"] in g}
+    todo = {p["index"]: names.index(p["parent"]) for n_, p in sw.pseudo.items() if n_ not in joined}
     if not todo:
         return None
     layer, nl = sw.dg.layer.copy(), sw.dg.n_layers.copy()
@@ -550,21 +546,41 @@ def slot_view(sw, base):
         b = sw.dg.sector == si
         layer[b] = (layer[b] * int(nl[pi])) // int(nl[si])
         nl[si] = nl[pi]
-    extra = tuple((names[si], g[names[pi]]) for si, pi in todo.items())
+    extra = tuple((names[si], g.get(names[pi], names[pi])) for si, pi in todo.items())
     return dataclasses.replace(sw.dg, layer=layer, n_layers=nl), tuple(groups(sw, base)) + extra, todo
 
 
 def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either"):
-    """P_miss per muon of a swapped (or stock: Swapped with no pseudo-sectors) design, as fom._score computes it;
-    ``mixed``: the search of pseudo-sectors not grouped with their parent (module docstring)."""
+    """P_miss per muon of a swapped (or stock: Swapped with no pseudo-sectors) design, as fom._score computes it, in
+    blocks of cfg.block_muons muons; ``mixed``: the search of pseudo-sectors not grouped with their parent (module
+    docstring)."""
     if mixed not in MIXED:
         raise ValueError(f"mixed must be one of {MIXED}")
+    parts = []
+    for b in F.muon_blocks(len(muons["p"]), cfg.block_muons):
+        sc = _score_block(sw, F.sub_muons(muons, b), ctx, cfg, dtype, ref_prism, mixed)
+        if len(sc.idx):
+            sc.idx[:, 0] += b.start
+        parts.append(sc)
+    if len(parts) == 1:
+        return parts[0]
+    lw = None
+    if any(sc.lw is not None for sc in parts):  # one block with replicas: live weights for all (as one call gives)
+        lw = np.concatenate([sc.lw if sc.lw is not None else (~sc.stopped).astype(float) for sc in parts])
+    return Scored(np.concatenate([sc.pm for sc in parts]), np.concatenate([sc.stopped for sc in parts]),
+                  np.concatenate([sc.top for sc in parts]), np.concatenate([sc.idx for sc in parts]),
+                  parts[0].names, lw)
+
+
+def _score_block(sw, muons, ctx, cfg, dtype, ref_prism, mixed):
+    """score on one block of muons."""
     dg = sw.dg
     ctx = context(ctx, sw)
     grp = groups(sw, cfg.coincidence_groups)
+    parent = {n_: p["parent"] for n_, p in sw.pseudo.items()}   # slope windows: a pseudo-sector takes its parent's
     o1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_o1)
     tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
-    idx, pos = BL.crossings(dg, tv, dtype)
+    idx, pos = BL.crossings(dg, tv, dtype, cfg.crossings_backend)
     rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range)   # the stack: rows reached, sub-tracks
     idx_u = idx[rc.uniq]
     lines = muons if tv.straight else dict(origin=tv.origin, direction=tv.direction)
@@ -577,15 +593,14 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
         pe, tm, tvar = pe[rc.rows], tm[rc.rows], tvar[rc.rows]
     idx, pos = idx_u[rc.rows], rc.pos[rc.rows]
     n, trow, stopped = rc.n_rep, rc.rep, rc.stopped
+    tkey = BL.sub_track_keys(muons, rc)[trow] if tw is not None else None   # batch-independent time samples
     names = dg.sector_names
     _, thr, k = rules(sw, ctx)
     pm, _ = V.p_miss(n, trow, dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
-                     F.finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions,
-                                     rect_finder=cfg.rect_finder)
-                     if cfg.finder_cuts else None,
+                     F._finder_cfg(dg, ctx, idx[:, 1], cfg, parent) if cfg.finder_cuts else None,
                      V.group_index(names, grp),
                      None if tw is None else F.timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, grp, tw,
-                                                             cfg.prism_finder_positions))
+                                                             cfg.prism_finder_positions, tkey, cfg.time_window_backend))
     sv = slot_view(sw, cfg.coincidence_groups) if mixed != "alone" else None
     if sv is not None:
         dg2, grp2, todo = sv
@@ -593,12 +608,10 @@ def score(sw, muons, ctx, cfg, dtype=np.float64, ref_prism=None, mixed="either")
         for si, pi in todo.items():          # the sector finder's rule: the parent's k of its layer slots
             k2[si] = k[pi]
         pm2, _ = V.p_miss(n, trow, dg2.sector[idx[:, 1]], dg2.layer[idx[:, 1]], pe, dg2.n_layers, thr, k2,
-                          F.finder_config(dg2, ctx.cuts, idx[:, 1], cfg.prism_finder_positions,
-                                          rect_finder=cfg.rect_finder)
-                          if cfg.finder_cuts else None,
+                          F._finder_cfg(dg2, ctx, idx[:, 1], cfg, parent) if cfg.finder_cuts else None,
                           V.group_index(names, grp2),
                           None if tw is None else F.timing_config(dg2, ctx.cuts, idx, pos, lines, tm, tvar, grp2, tw,
-                                                                  cfg.prism_finder_positions))
+                                                                  cfg.prism_finder_positions, tkey, cfg.time_window_backend))
         pm = pm2 if mixed == "slots" else np.minimum(pm, pm2)
     lw = None
     if not rc.identity:                       # sub-tracks -> muons: P_miss over the live ones, live weight
@@ -658,7 +671,9 @@ def nominal_key(muons, ctx, cfg, dtype):
         elif ctx.tables.get(t) is not None:       # a table given in memory (tests)
             h.update(pickle.dumps(ctx.tables[t]))
     here = os.path.dirname(os.path.abspath(__file__))
-    for m in ("swap.py", "fom.py", "veto.py", "optics.py", "module.py", "layout.py", "below.py"):
+    h.update(repr(("jax", V.jax_available())).encode())     # what the "auto" backends resolve to
+    for m in ("swap.py", "fom.py", "veto.py", "optics.py", "module.py", "layout.py", "below.py", "segments_jax.py",
+              "timewindow_jax.py"):
         if os.path.exists(os.path.join(here, m)):
             _file_digest(os.path.join(here, m), h)
     return h.hexdigest()[:32]
@@ -723,12 +738,7 @@ def crossing_rows(dg, sec, cen, hl, muons):
     return rows[:, 0].astype(np.int64), rows[:, 1].astype(np.int64)
 
 
-def _sub(muons, sel):
-    out = {k: np.asarray(muons[k])[sel] for k in ("origin", "direction", "p")}
-    for k in ("below", "world"):              # below-plane material (FomConfig.below)
-        if muons.get(k) is not None:
-            out[k] = muons[k].subset(sel)
-    return out
+_sub = F.sub_muons
 
 
 def cost_subset(dg, bars, absb, refl, density):
@@ -818,10 +828,11 @@ def evaluate(swaps, muons, ctx=None, cfg=F.FomConfig(), dtype=np.float64, nom=No
     thr0 = np.array([ctx2.cuts[nm].pe_threshold for nm in names])
     terms = DT.sector_terms(sw.dg, ctx2.cuts, ly_mev, req, thr / thr0)
     terms0 = DT.sector_terms(sw_id.dg, ctx2.cuts, ly0_mev, req)
-    for t_, kk in zip(terms, k):
-        t_["k"] = int(kk)
-    for t_, kk in zip(terms0, k_id):
-        t_["k"] = int(kk)
+    k_of, k_id_of = dict(zip(names, k)), dict(zip(names, k_id))   # by name: sector_terms skips emptied sectors
+    for t_ in terms:
+        t_["k"] = int(k_of[t_["name"]])
+    for t_ in terms0:
+        t_["k"] = int(k_id_of[t_["name"]])
     dt = DT.evaluate(terms, terms0, cfg.deadtime, None)
     refl = {nm: ctx2.sectors[nm].reflector for nm in names}
     dens = materials.get(dg0.absorber_material).rho
@@ -951,9 +962,9 @@ def _common(p):
                    help="search of swapped modules not grouped with their parent (module docstring)")
     p.add_argument("--below-gdml", default="", help="model the material between the MSC plane and the bars "
                    "(FomConfig.below) from this GDML; empty = straight lines below the plane")
-    p.add_argument("--below-replicas", type=int, default=0, help="with --below-gdml: 0 = the material on the straight "
-                   "lines as range-out (mode range); R > 0 = R scattered replica tracks per affected muon "
-                   "(mode replicas)")
+    p.add_argument("--below-replicas", type=int, default=BL.REPLICAS,
+                   help="with --below-gdml: R > 0 = R scattered replica tracks per affected muon (mode replicas, the "
+                   "default); 0 = the material on the straight lines as range-out, no scattering (mode range)")
     p.add_argument("--out", required=True)
 
 

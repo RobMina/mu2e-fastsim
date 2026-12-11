@@ -118,7 +118,10 @@ def read_census(log_path):
 
 
 def _key(ids):
-    ids = np.asarray(ids, np.int64)
+    """(run, subrun, event) -> one int64, 21 bits each."""
+    ids = np.asarray(ids, np.int64).reshape(-1, 3)
+    if len(ids) and (ids.min() < 0 or ids.max() >= 1 << 21):
+        raise ValueError("run, subrun and event must lie in [0, 2**21) for the packed key")
     return (ids[:, 0] << 42) | (ids[:, 1] << 21) | ids[:, 2]
 
 
@@ -332,7 +335,8 @@ def coinc_table(outs, geom):
     lh = np.zeros((ncl, nl), bool)
     lh[mcl, lay] = True
     firstbar = np.full(ncl, -1, np.int64)
-    firstbar[mcl[::-1]] = bar[::-1]
+    u, i0 = np.unique(mcl, return_index=True)       # each cluster's first member
+    firstbar[u] = bar[i0]
     return dict(ev=np.asarray(C["cl_event"], np.int64), stype=np.asarray(C["cl_type"], np.int64),
                 time=np.asarray(C["cl_avgtime"], float), tstart=np.asarray(C["cl_start"], float),
                 tend=np.asarray(C["cl_end"], float), pe=np.asarray(C["cl_pe"], float),

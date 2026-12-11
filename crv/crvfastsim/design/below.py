@@ -26,6 +26,12 @@ from mu2efastsim import eloss, materials
 from mu2efastsim import world as world_mod
 
 CRV_PREFIX = ("CRS",)
+# tube volumes the shell model leaves out (with their daughters): the straws and wires (thousands of thin tubes, tracker
+# fastsim's own) and the calorimeter mother (boxes and boolean solids the shell model cannot hold; its crystals and
+# plates come from the box pieces, as in tracker fastsim's INTERIOR_SKIP)
+TUBE_SKIP = ("TrackerStraw", "TrackerWire", "CalorimeterMother")
+AFFECT = ("material", "all")
+REPLICAS = 16   # default replicas per affected muon (config, --below-replicas)
 _GDML_MATS = {}
 
 
@@ -331,16 +337,24 @@ class BelowConfig:
     f_min: float = 0.02
     sy_min_mm: float = 2.0
     tubes: bool = False          # also the tube / polycone shells (the DS region); the stock chain has none
+    tube_skip: tuple = TUBE_SKIP  # tube volumes dropped with their daughters (tracker straws, calorimeter)
+    affect: str = "material"     # replicas for: "material" (affected(): enough material met) or "all" muons
 
 
-def config(gdml, replicas=0):
-    """BelowConfig for a GDML path (None when empty): mode "range", or "replicas" with `replicas` > 0. The GDML is
-    identified by its content in the cache key, not by its path."""
+def config(gdml, replicas=REPLICAS):
+    """BelowConfig for a GDML path (None when empty): mode "replicas" with `replicas` > 0 (the default: the below-plane
+    scattering model), mode "range" (straight lines, no scattering) with 0. The GDML is identified by its content in the
+    cache key, not by its path."""
     if not gdml:
         return None
     if replicas > 0:
         return BelowConfig(gdml=os.path.abspath(gdml), mode="replicas", replicas=int(replicas))
     return BelowConfig(gdml=os.path.abspath(gdml))
+
+
+def _sorted(a):
+    a = np.asarray(a)
+    return len(a) < 2 or bool((a[1:] >= a[:-1]).all())
 
 
 @dataclass
@@ -378,6 +392,19 @@ class Replicas:
         s, sr = s[o], sr[o]
         return Replicas(len(sel), self.R, new_aff, sr, self.start[s], self.direction[s], self.length[s], self.p[s],
                         self.offset[s])
+
+    def block(self, a, b):
+        """subset(range(a, b)) without a pass over every segment: affected muons and segments are in order (as
+        build_replicas and subset leave them), so the block's are a contiguous run."""
+        if getattr(self, "_ordered", None) is None:     # checked once per instance, not per block
+            self._ordered = _sorted(self.aff) and _sorted(self.seg_rep)
+        if not self._ordered:
+            return self.subset(np.arange(a, b))
+        k0, k1 = np.searchsorted(self.aff, [a, b])
+        s0, s1 = np.searchsorted(self.seg_rep, [k0 * self.R, k1 * self.R])
+        s = slice(s0, s1)
+        return Replicas(b - a, self.R, self.aff[k0:k1] - a, self.seg_rep[s] - k0 * self.R, self.start[s],
+                        self.direction[s], self.length[s], self.p[s], self.offset[s])
 
     def save(self, path):
         np.savez(path, n=self.n, R=self.R, aff=self.aff, seg_rep=self.seg_rep, start=self.start,
@@ -441,6 +468,16 @@ class WorldPath:
         k = k[o]
         return WorldPath(len(sel), self.mats, nm[o], self.t[k], self.L[k], self.mat[k], self.defs)
 
+    def block(self, a, b):
+        """subset(range(a, b)): elements are sorted by muon, so the block's are a contiguous run."""
+        if getattr(self, "_ordered", None) is None:
+            self._ordered = _sorted(self.muon)
+        if not self._ordered:
+            return self.subset(np.arange(a, b))
+        e0, e1 = np.searchsorted(self.muon, [a, b])
+        e = slice(e0, e1)
+        return WorldPath(b - a, self.mats, self.muon[e] - a, self.t[e], self.L[e], self.mat[e], self.defs)
+
     def save(self, path):
         np.savez(path, n=self.n, mats=np.array(self.mats), muon=self.muon, t=self.t, L=self.L, mat=self.mat,
                  defs=np.array(self.defs))
@@ -471,7 +508,8 @@ def world_key(muons, cfg, dg):
         a = np.ascontiguousarray(np.asarray(muons[k], np.float64))
         h.update(f"{k}{a.shape}".encode())
         h.update(a.tobytes())
-    h.update(repr((cfg.margin_mm, cfg.crv_pad_mm, cfg.step_mm, cfg.tubes)).encode())
+    h.update(repr((cfg.margin_mm, cfg.crv_pad_mm, cfg.step_mm, cfg.tubes) +
+                  ((cfg.tube_skip,) if cfg.tubes else ())).encode())
     with open(cfg.gdml, "rb") as f:
         for c in iter(lambda: f.read(1 << 22), b""):
             h.update(c)
@@ -493,7 +531,7 @@ def build_world(muons, cfg, dg, cache_dir=None, log=None, chunk=50_000):
     n = len(o)
     blo, bhi = bars_box(dg, cfg.margin_mm)
     y_plane = float(o[:, 1].max()) + 1.0 if n else 0.0
-    bw = BelowWorld(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes)
+    bw = BelowWorld(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
     mats = tuple(bw.mats)
     mid = {m: i for i, m in enumerate(mats)}
     t_end = np.minimum(_t_end(dg, o, d, cfg.crv_pad_mm), exit_t(o, d, blo, bhi))
@@ -551,6 +589,8 @@ def affected(bw, origin, direction, p, lo, hi, f_min, sy_min, chunk=100_000):
 
 def replicas_key(muons, cfg, dg):
     h = hashlib.sha256(b"below-replicas-v1")
+    if len(muons["p"]) > BUILD_BLOCK:         # blocks after the first draw from their own streams
+        h.update(f"build-block{BUILD_BLOCK}".encode())
     for k in ("origin", "direction", "p"):
         a = np.ascontiguousarray(np.asarray(muons[k], np.float64))
         h.update(f"{k}{a.shape}".encode())
@@ -565,6 +605,10 @@ def replicas_key(muons, cfg, dg):
     return h.hexdigest()[:32]
 
 
+BUILD_BLOCK = 50_000   # affected muons transported together (block i > 0: rng seeded (seed, i)); a sample with
+                       # fewer gets the replicas of one call
+
+
 def build_replicas(muons, cfg, dg, cache_dir=None, log=None):
     """Replicas of the muons that the below-plane material affects (BelowConfig), for design geometry dg's CRV box
     (the stock box: designs stay near it); with cache_dir loaded from / saved to below_<key>.npz there."""
@@ -576,15 +620,26 @@ def build_replicas(muons, cfg, dg, cache_dir=None, log=None):
     p = np.asarray(muons["p"], np.float64)
     blo, bhi = bars_box(dg, cfg.margin_mm)
     y_plane = float(o[:, 1].max()) + 1.0 if len(o) else 0.0
-    bw = BelowWorld(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes)
+    bw = BelowWorld(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
     lo, hi = bars_box(dg, cfg.crv_pad_mm)
-    aff = np.flatnonzero(affected(bw, o, d, p, lo, hi, cfg.f_min, cfg.sy_min_mm))
+    if cfg.affect not in AFFECT:
+        raise ValueError(f"below affect {cfg.affect!r}: expected one of {AFFECT}")
+    aff = np.arange(len(p)) if cfg.affect == "all" else \
+        np.flatnonzero(affected(bw, o, d, p, lo, hi, cfg.f_min, cfg.sy_min_mm))
     if log:
         log(f"below: {len(aff)} of {len(p)} muons affected ({bw.n_pieces} pieces, materials {bw.mats})")
     R = int(cfg.replicas)
-    rng = np.random.default_rng(cfg.seed)
-    ro, rd, rp = np.repeat(o[aff], R, 0), np.repeat(d[aff], R, 0), np.repeat(p[aff], R)
-    seg, _, _, _ = transport_replicas(rng, bw, ro, rd, rp, lo, hi, step=cfg.step_mm)
+    parts = []
+    for i, a in enumerate(range(0, len(aff), BUILD_BLOCK)):   # blocks bound the transport's memory
+        ka = aff[a:a + BUILD_BLOCK]
+        rng = np.random.default_rng(cfg.seed if i == 0 else [cfg.seed, i])
+        ro, rd, rp = np.repeat(o[ka], R, 0), np.repeat(d[ka], R, 0), np.repeat(p[ka], R)
+        seg, _, _, _ = transport_replicas(rng, bw, ro, rd, rp, lo, hi, step=cfg.step_mm)
+        parts.append((seg[0] + a * R,) + tuple(seg[1:]))
+        if log and len(aff) > BUILD_BLOCK:
+            log(f"below: replicas of {min(a + BUILD_BLOCK, len(aff))} of {len(aff)} affected muons")
+    seg = tuple(np.concatenate([q[j] for q in parts]) for j in range(6)) if parts else \
+        (np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0), np.zeros(0), np.zeros(0))
     rep = Replicas(len(p), R, aff, *seg)
     if path:
         os.makedirs(cache_dir, exist_ok=True)
@@ -645,10 +700,32 @@ def track_view(muons):
                      F.proxy_hits(o, d)[rep_muon])
 
 
-def crossings(dg, tv, dtype):
-    """veto.sector_crossings on the view's lines, rows outside their segment's window dropped."""
+CROSSINGS_BACKENDS = ("auto", "numpy", "jax")
+
+
+def resolve_backend(backend, straight):
+    """The crossings backend: "auto" is "jax" on a view with replica segments (several times faster there) when JAX
+    is installed, else "numpy" (straight lines: no gain); "numpy" and "jax" as given."""
+    if backend not in CROSSINGS_BACKENDS:
+        raise ValueError(f"backend {backend!r}: expected one of {CROSSINGS_BACKENDS}")
+    if backend == "auto":
+        from . import veto as V
+        return "jax" if not straight and V.jax_available() else "numpy"
+    return backend
+
+
+def crossings(dg, tv, dtype, backend="auto"):
+    """veto.sector_crossings on the view's lines, rows outside their segment's window dropped. backend "jax": the
+    slab, window and compaction on the device (segments_jax.sector_crossings; the same rows); "auto": jax on a view
+    with replica segments (several times faster there), numpy on straight lines (no gain)."""
     from . import veto as V
-    idx, pos = V.sector_crossings(dg, tv.origin, tv.direction, dtype)
+    backend = resolve_backend(backend, tv.straight)
+    if backend == "jax":
+        from . import segments_jax as SJ
+        idx, pos = SJ.sector_crossings(dg, tv.origin, tv.direction, None if tv.straight else tv.t0,
+                                       None if tv.straight else tv.t1, dtype)
+    else:
+        idx, pos = V.sector_crossings(dg, tv.origin, tv.direction, dtype)
     if tv.straight or not len(idx):
         return idx, pos
     t = _row_t(dg, tv, idx, pos)
@@ -716,7 +793,8 @@ class Reach:
     """The crossings a design scores after the stack: rows `uniq` of the crossing table that some sub-track reaches,
     with their local in/out (the stopping bar's cut at the mean stop) and |p| at the middle of the traversed path;
     the expanded rows (`rows` into uniq, `rep` the sub-track) and per sub-track its muon, weight and whether it stops
-    before the CE-like region. identity: one sub-track per muon with weight 1 (rep = muon)."""
+    before the CE-like region, and its track-view row (sub_rep: the line or replica it is an alternative of). identity:
+    one sub-track per muon with weight 1 (rep = muon)."""
     uniq: np.ndarray
     pos: np.ndarray
     p: np.ndarray
@@ -727,6 +805,7 @@ class Reach:
     stopped: np.ndarray
     n: int
     identity: bool
+    sub_rep: np.ndarray = None
 
     @property
     def n_rep(self):
@@ -805,7 +884,7 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True):
             keep, stopped = np.ones(m_rows, bool), np.zeros(n_rep, bool)
         u = np.flatnonzero(keep)
         return Reach(u, pos[u], np.asarray(tv.p, np.float64)[idx[u, 0]], np.arange(len(u)), idx[u, 0].astype(np.int64),
-                     np.arange(n_rep), np.ones(n_rep), stopped, tv.n, True)
+                     np.arange(n_rep), np.ones(n_rep), stopped, tv.n, True, np.arange(n_rep))
     origin = np.asarray(tv.origin, np.float64)
     direction = np.asarray(tv.direction, np.float64)
     ke_seg = np.sqrt(np.asarray(tv.p, np.float64) ** 2 + eloss.MMU ** 2) - eloss.MMU
@@ -978,7 +1057,7 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True):
     rows = inv[np.searchsorted(kb, rows_b)]
     identity = bool(tv.straight and (nsub == 1).all())
     return Reach(uniq[o_u], pos_u[o_u].astype(pos.dtype), p_mid[kb][o_u], rows, rep_e.astype(np.int64), sub_muon,
-                 sub_w, stopped, tv.n, identity)
+                 sub_w, stopped, tv.n, identity, np.repeat(np.arange(n_rep), nsub))
 
 
 def _within(counts):
@@ -986,6 +1065,27 @@ def _within(counts):
     counts = np.asarray(counts, np.int64)
     tot = int(counts.sum())
     return np.arange(tot) - np.repeat(np.cumsum(counts) - counts, counts)
+
+
+def sub_track_keys(muons, reach):
+    """uint64 key per sub-track of the Reach: its muon's veto.track_keys (from the muon's own state) and the ordinal of
+    its line or replica among the muon's (sub_rep), so the time-window samples of a muon depend neither on the sample it
+    is scored in nor on the design: the stack splits a line into weighted alternatives (sub-tracks), which share their
+    line's samples. Without sub_rep: the ordinal among the muon's sub-tracks."""
+    from . import veto as V
+    km = V.track_keys(muons["origin"], muons["direction"], muons["p"])
+    rm = np.asarray(reach.rep_muon, np.int64)
+    if not len(rm):
+        return np.zeros(0, np.uint64)
+    line = np.arange(len(rm)) if reach.sub_rep is None else np.asarray(reach.sub_rep, np.int64)
+    o = np.lexsort((line, rm))
+    rs, ls = rm[o], line[o]
+    new_m = np.r_[True, rs[1:] != rs[:-1]]
+    new_l = new_m | np.r_[True, ls[1:] != ls[:-1]]
+    rank = np.cumsum(new_l) - 1                       # distinct lines so far
+    ordinal = np.empty(len(rm), np.uint64)
+    ordinal[o] = (rank - np.maximum.accumulate(np.where(new_m, rank, 0))).astype(np.uint64)
+    return V._mix(km[rm] ^ V._mix(ordinal))
 
 
 def per_muon(reach, pm_sub):

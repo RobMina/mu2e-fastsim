@@ -342,5 +342,5 @@ class DeviceStraws:
         s = jnp.sum(w * a, -1)
         rho = jnp.sqrt(jnp.sum((w - s[..., None] * a) ** 2, -1))
         ins = valid & (jnp.abs(s) <= self.half.astype(dt)[pan[..., None], k]) & (rho < self.rmax)
-        lay = jnp.searchsorted(self.radii.astype(dt), rho, side="right")
+        lay = jnp.searchsorted(self.radii.astype(dt), rho, side="right", method="compare_all")   # no loop
         return jnp.max(jnp.where(ins, lay, 0), axis=(1, 2))
