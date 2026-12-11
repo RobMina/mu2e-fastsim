@@ -963,7 +963,7 @@ def transit_length(SM, doca, dirdot):
 # The material database and DetMaterial's loss and scattering are hepsimkernels.fitmaterial(_jax); the fit runs them
 # with the stock-exact arithmetic of this module through their `ops` hook. Mu2e keeps the list files (data/) and the
 # KinKalMaterial FHiCL values (settings()).
-_FM_OPS = _fmj.Ops(g=_g, m=_m, dv=_dv, pow=_pow, sqrt=_sqrt)
+_FM_OPS = _fmj.Ops(g=_g, m=_m, dv=_dv, pow=_pow, sqrt=_sqrt, log=jnp.log)
 # the electron radiative loss of the stock KinKal (v03_09_00), before v3.10.0's form (hepsimkernels.fitmaterial)
 ERAD_MODEL = "legacy"
 
