@@ -1,0 +1,24 @@
+# An official CosmicSignal dts file -> every table the art injection reads (StrawGasStepTableDumper with
+# writeCosmicTables): particles, gen, sgsteps, crvsteps, calosteps, surfsteps, vdsteps, trajpts, subruns (whole
+# CosmicLivetime + GenEventCount). cosmicfastsim.artout split then splits its events into synthetic families for the
+# art round trip (run_roundtrip.sh).
+#include "Offline/fcl/minimalMessageService.fcl"
+process_name : cosmicdump
+source : { module_type : RootInput }
+services : {
+  message : @local::default_message
+  TFileService : { fileName : "cosmic_dump.root" }
+  GlobalConstantsService : { inputFile : "Offline/GlobalConstantsService/data/globalConstants_01.txt" }
+}
+physics : {
+  analyzers : {
+    dump : {
+      module_type : StrawGasStepTableDumper
+      genParticles : "compressDetStepMCs"
+      livetime : "CosmicResampler:mixed"
+      writeCosmicTables : true
+    }
+  }
+  e1 : [ dump ]
+  end_paths : [ e1 ]
+}

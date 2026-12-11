@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 
 import numpy as np
+from hepsimbench.paired import bootstrap_shapes
 import uproot
 
 from .compare import CRV_ONLY
@@ -45,104 +46,10 @@ def _options(replicas, batch_size, confidence, seed):
 
 
 def bootstrap_region(ref, cand, *, replicas=10000, seed=12345, batch_size=256, confidence=0.95):
-    """Bootstrap (shards, bins) arrays with identical multinomial weights per arm.
-
-    No per-event/bin/replica Python loops: only bounded matrix batches. Bin RMS
-    is sqrt(mean((D* - D_observed)**2)), not an independent-bin standard error.
-    """
-    _options(replicas, batch_size, confidence, seed)
-    a, b = np.asarray(ref, dtype=float), np.asarray(cand, dtype=float)
-    if a.ndim != 2 or a.shape != b.shape or a.shape[0] < 2 or a.shape[1] < 1:
-        raise ValueError("need matching (>=2 shards, >=1 bins) arrays")
-    _finite(a, "reference values")
-    _finite(b, "candidate values")
-    if (a < 0).any() or (b < 0).any():
-        raise ValueError("negative bin values are not probability shapes")
-    with np.errstate(over="raise", invalid="raise", divide="raise"):
-        try:
-            return _bootstrap(a, b, replicas, seed, batch_size, confidence)
-        except FloatingPointError as exc:
-            raise ValueError("numeric overflow in bootstrap") from exc
-
-
-def _bootstrap(a, b, replicas, seed, batch_size, confidence):
-    n, bins = a.shape
-    total_a, total_b = a.sum(axis=0), b.sum(axis=0)
-    sa, sb = float(total_a.sum()), float(total_b.sum())
-    _finite(np.array([sa, sb]), "aggregate totals")
-    observed_ratio = sb / sa if sa > 0 else None
-    delta = total_b / sb - total_a / sa if sa > 0 and sb > 0 else None
-    observed_tv = float(np.abs(delta).sum() / 2) if delta is not None else None
-    ratios, tvs, null_tvs = np.empty(replicas), np.empty(replicas), np.empty(replicas)
-    nr = ns = zero_a = zero_b = zero_both = 0
-    squares, shifts = np.zeros(bins), np.zeros(bins)
-    rng = np.random.default_rng(seed)
-    for start in range(0, replicas, batch_size):
-        size = min(batch_size, replicas - start)
-        weights = rng.multinomial(n, np.full(n, 1 / n), size=size)
-        ar, br = weights @ a, weights @ b
-        ta, tb = ar.sum(axis=1), br.sum(axis=1)
-        _finite(ta, "bootstrap reference totals")
-        _finite(tb, "bootstrap candidate totals")
-        za, zb = ta == 0, tb == 0
-        zero_a += int(za.sum())
-        zero_b += int(zb.sum())
-        zero_both += int((za & zb).sum())
-        valid_r, valid_s = ~za, ~(za | zb)
-        cr, cs = int(valid_r.sum()), int(valid_s.sum())
-        ratios[nr:nr + cr] = tb[valid_r] / ta[valid_r]
-        nr += cr
-        if delta is not None and cs:
-            dstar = br[valid_s] / tb[valid_s, None] - ar[valid_s] / ta[valid_s, None]
-            centered = dstar - delta
-            tvs[ns:ns + cs] = np.abs(dstar).sum(axis=1) / 2
-            null_tvs[ns:ns + cs] = np.abs(centered).sum(axis=1) / 2
-            squares += np.square(centered).sum(axis=0)
-            shifts += centered.sum(axis=0)
-            ns += cs
-    alpha = (1 - confidence) / 2
-
-    def interval(values):
-        return np.quantile(values, [alpha, 1 - alpha]).tolist() if len(values) else None
-
-    def status(valid, observed):
-        if observed is None:
-            return "undefined_observed_zero_total"
-        if valid == 0:
-            return "undefined_all_replicas"
-        return "conditional_on_defined_replicas" if valid < replicas else "estimated"
-
-    ratio = dict(status=status(nr, observed_ratio), value=observed_ratio,
-                 relative_difference=observed_ratio - 1 if observed_ratio is not None else None,
-                 percentile_ci=interval(ratios[:nr]), valid_replicas=nr,
-                 undefined_zero_reference_replicas=zero_a)
-    shape = dict(status=status(ns, observed_tv), total_variation=observed_tv,
-                 percentile_tv_ci=interval(tvs[:ns]), valid_replicas=ns,
-                 undefined_zero_either_total_replicas=zero_a + zero_b - zero_both,
-                 ref_fraction=total_a / sa if sa else None,
-                 cand_fraction=total_b / sb if sb else None,
-                 fraction_difference=delta,
-                 fraction_difference_bootstrap_rms=np.sqrt(squares / ns) if ns else None,
-                 fraction_difference_bootstrap_bias=shifts / ns if ns else None,
-                 centered_tv_null=None)
-    if ns:
-        exceedances = int(np.count_nonzero(null_tvs[:ns] >= observed_tv))
-        tail = (exceedances + 1) / (ns + 1)
-        shape["centered_tv_null"] = dict(
-            status="conditional_on_defined_replicas" if ns < replicas else "approximate_diagnostic",
-            definition="T0*=0.5*sum(abs((q*-p*)-(q-p))); compare to observed TV",
-            quantile_probabilities=[0.5, 0.9, 0.95, 0.99],
-            quantiles=np.quantile(null_tvs[:ns], [0.5, 0.9, 0.95, 0.99]),
-            mean=float(null_tvs[:ns].mean()), rms=float(np.sqrt(np.square(null_tvs[:ns]).mean())),
-            exceedances=exceedances, valid_replicas=ns,
-            tail_probability_plus_one=tail,
-            monte_carlo_se_approx=float(np.sqrt(tail * (1 - tail) / ns)),
-            minimum_tail_resolution=1 / (ns + 1),
-            interpretation="Unadjusted centered-bootstrap diagnostic, not exact p-value; no acceptance threshold.")
-    result = dict(shards=n, bins=bins, total_ref=sa, total_cand=sb,
-                  total_difference=sb - sa, rate_ratio=ratio, shape=shape,
-                  zero_total_replicas=dict(ref=zero_a, cand=zero_b, both=zero_both),
-                  shard_totals_ref=a.sum(axis=1), shard_totals_cand=b.sum(axis=1))
+    """Bootstrap (shards, bins) arrays with identical multinomial weights per arm (hepsimbench.paired.bootstrap_shapes),
+    JSON-safe. Bin RMS is sqrt(mean((D* - D_observed)**2)), not an independent-bin standard error."""
+    _options(replicas, batch_size, confidence, seed)      # this module's option contract (plain ints)
+    result = bootstrap_shapes(ref, cand, replicas=replicas, seed=seed, batch_size=batch_size, confidence=confidence)
     if _has_nonfinite(result):
         raise ValueError("nonfinite arithmetic in bootstrap summaries")
     return _json_safe(result)

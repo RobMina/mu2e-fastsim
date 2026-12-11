@@ -190,6 +190,14 @@ class CosmicSource:
                 self.buffer, self.clocks = selected, clocks
         self.raw_offset += len(batch.cumulative_seconds)
 
+    def _available(self):
+        """Accepted events filled so far; generate fills until `count` are available. A subclass that stages filled
+        batches before they reach buffer/clocks counts them here and joins them in _flush."""
+        return len(self.clocks)
+
+    def _flush(self):
+        """Make every filled event visible in buffer/clocks (the base _fill writes them there directly)."""
+
     def generate(self, count, *, run=1400, subrun=1, first_event=1):
         """Return (gen DataFrame, subruns DataFrame, receipt); no file dependency or per-event Python loop."""
         if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
@@ -199,8 +207,9 @@ class CosmicSource:
             raise ValueError("event identifiers must be nonnegative int32")
         if first_event < 1 or first_event + count > 2**31:
             raise ValueError("event range overflows int32")
-        while len(self.clocks) < count:
+        while self._available() < count:
             self._fill()
+        self._flush()
         use = self.buffer.slot.to_numpy() < count
         gen = self.buffer.loc[use].copy()
         self.buffer = self.buffer.loc[~use].copy()

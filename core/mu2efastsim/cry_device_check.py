@@ -1,26 +1,16 @@
-"""GPU-only CRY generation timing and conditional/raw checks against the C++ reference."""
+"""GPU-only CRY generation timing: raw device draws and the C++ reference (cryjax.timing), then the Mu2e accepted
+passes (projection and stock selection on the device, DeviceCosmicSource)."""
 import argparse
 import json
 from pathlib import Path
 import time
 
 import jax
-import numpy as np
+from cryjax.timing import time_device, time_native
 
-from . import cry_device as D, cry_tables as T
+from . import cry_device as D
 from .cosmic_cry import PRESETS
 from .cry_native import CrySource
-
-
-def _raw_summary(r):
-    mask = np.asarray(r["mask"])
-    return {"showers": len(r["clocks"]), "particles": int(r["particles"]),
-            "mean_multiplicity": float(np.mean(r["multiplicity"])),
-            "multiplicity_p99": float(np.quantile(r["multiplicity"], .99)),
-            "max_multiplicity": int(np.max(r["multiplicity"])),
-            "dt_s": float(r["clocks"][-1]),
-            "rates": {str(p): float(np.sum(np.asarray(r["pdg"])[mask] == p)/float(r["clocks"][-1]))
-                       for p in (*T.PDG, -13, -11, -211, -321)}}
 
 
 def main():
@@ -37,31 +27,10 @@ def main():
     results = {"devices": [str(d) for d in jax.devices()], "raw": [], "accepted_passes": []}
     tables, meta = D.device_tables()
     results["tables"] = meta
-    key = jax.random.key(7981)
-    before = 0.0
-    for i in range(a.repeat):
-        start = time.perf_counter()
-        r = D.raw(tables, jax.random.fold_in(key, i), 0., showers=100000, capacity=400000)
-        jax.block_until_ready(r)
-        elapsed = time.perf_counter()-start
-        if r["overflow"] or r["invalid_pdf"]:
-            raise RuntimeError("invalid/overflow raw device batch")
-        summary = _raw_summary(jax.device_get(r))
-        summary["wall_s"] = elapsed
-        results["raw"].append(summary)
-    start = time.perf_counter()
-    with CrySource(seed=1445) as source:
-        init = time.perf_counter()-start
-        start = time.perf_counter()
-        raw = source.next_showers(100000)
-        elapsed = time.perf_counter()-start
-    ids = raw.particles["pdg"]
-    counts = np.bincount(raw.particles["shower"].astype(np.int64), minlength=100000)
-    results["raw_cpp"] = {"init_s": init, "wall_s": elapsed, "particles": len(ids),
-                           "mean_multiplicity": float(np.mean(counts)),
-                           "max_multiplicity": int(np.max(counts)), "dt_s": raw.live_seconds,
-                           "rates": {str(p): float(np.sum(ids == p)/raw.live_seconds)
-                                     for p in (*T.PDG, -13, -11, -211, -321)}}
+    # raw draws in the device float (fresh fold_in key per pass) and the C++ reference: cryjax.timing
+    results["raw"] = time_device(tables, jax.random.key(7981), showers=100000, capacity=400000, repeat=a.repeat,
+                                 dtype=D.FLOAT)
+    results["raw_cpp"] = time_native(lambda: CrySource(seed=1445), 100000)
     with D.DeviceCosmicSource(config, seed=64201) as source:
         for i in range(a.repeat):
             start = time.perf_counter()

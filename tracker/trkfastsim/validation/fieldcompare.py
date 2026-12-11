@@ -168,15 +168,8 @@ def _straw_index(sgs, geom):
 
 
 def _hist_chi2(a, b, edges):
-    ha, _ = np.histogram(a, edges)
-    hb, _ = np.histogram(b, edges)
-    na, nb = ha.sum(), hb.sum()
-    if na == 0 or nb == 0:
-        return dict(chi2=float("nan"), ndf=0)
-    fa, fb = ha / na, hb / nb
-    var = ha / na ** 2 + hb / nb ** 2
-    ok = var > 0
-    return dict(chi2=float(((fa - fb)[ok] ** 2 / var[ok]).sum()), ndf=int(ok.sum()))
+    chi2, ndf = stats.chi2_normalized(np.histogram(a, edges)[0], np.histogram(b, edges)[0])
+    return dict(chi2=chi2, ndf=ndf)
 
 
 def _mean_err(x):
@@ -184,7 +177,7 @@ def _mean_err(x):
     x = x[np.isfinite(x)]
     if len(x) < 2:
         return [float("nan"), float("nan"), int(len(x))]
-    return [float(x.mean()), float(x.std(ddof=1) / np.sqrt(len(x))), int(len(x))]
+    return [*stats.mean_se(x), int(len(x))]
 
 
 def _mpv(x):

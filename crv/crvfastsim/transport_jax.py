@@ -5,7 +5,6 @@ rules, unsliced MSC momentum and generated-beta clock. RNG streams differ.
 World preparation and table assembly are host operations; numeric batches remain
 on the selected JAX device until the host tier-1b boundary.
 """
-from functools import partial
 import time
 
 import numpy as np
@@ -16,6 +15,7 @@ from jax import lax
 
 from mu2efastsim import eloss, eloss_jax as ej, materials, transport as ct, world as wm
 from mu2efastsim import muradiative_jax as RJ
+from mu2efastsim import transport_jax as HT, world_jax as WJ
 from . import tables
 from . import transport as nt
 from .crossings_jax import crossings, slab
@@ -28,59 +28,18 @@ RAD_FOLD = 0x52414401      # radiative stream of a world slab: fold_in(slab key,
 jax.config.update("jax_enable_x64", True)
 
 
-def p_after(p, loss):
-    tk = jnp.sqrt(p * p + eloss.MMU ** 2) - eloss.MMU - loss
-    return jnp.sqrt(jnp.maximum((jnp.maximum(tk, 0.) + eloss.MMU) ** 2 - eloss.MMU ** 2, 0.))
+# generic device kernels from hep-simkernels: |p| after a loss, the sliced slab loss (with this package's fast Urban
+# sampler, eloss_transport_jax) and the convex-piece column
+p_after = HT.p_after
 
 
-@dprec.jit
 def slab_loss(key, c, p, length):
-    """Core slab_loss slicing, stopping and mean-tail rules with fixed-shape lanes."""
-    tk0 = jnp.sqrt(p * p + eloss.MMU ** 2) - eloss.MMU
-    def cond(state):
-        i, left, lost = state
-        return (i < ct.N_SLICES_MAX) & jnp.any((left > 0) & (tk0 - lost > ct.TK_STOP))
-    def body(state):
-        i, left, lost = state
-        tk = tk0 - lost
-        go = (left > 0) & (tk > ct.TK_STOP)
-        pg = jnp.sqrt(jnp.maximum((jnp.maximum(tk, 0.) + eloss.MMU) ** 2 - eloss.MMU ** 2, 1e-6))
-        dd = ej.dedx_restricted(c, pg, 1e9)
-        fine = ct.SLICE_FRAC * tk / jnp.maximum(dd, 1e-30)
-        step = jnp.where(tk > 3. * dd * left, left / ct.MAX_SLICES_PER_SLAB, fine)
-        step = jnp.minimum(left, jnp.maximum(step, fine))
-        step = jnp.where(left <= step * 1.0001, left, step)
-        step = jnp.where(go, step, 0.)
-        dl = sampling.sample_loss(jax.random.fold_in(key, i), c, pg, step, 1e9)
-        dl = jnp.where(dl >= tk, dd * step, dl)
-        return i + 1, left - step, lost + jnp.where(go, dl, 0.)
-    _, left, lost = lax.while_loop(cond, body, (0, length, jnp.zeros_like(p)))
-    rest = (left > 0) & (tk0 - lost > ct.TK_STOP)
-    pg = jnp.sqrt(jnp.maximum((jnp.maximum(tk0 - lost, 0.) + eloss.MMU) ** 2 - eloss.MMU ** 2, 1e-6))
-    lost += jnp.where(rest, ej.dedx_restricted(c, pg, 1e9) * left, 0.)
-    return jnp.where(tk0 - lost <= ct.TK_STOP, tk0, jnp.minimum(lost, tk0))
+    """hep-simkernels transport_jax.slab_loss (core slab_loss slicing, stopping and mean-tail rules with fixed-shape
+    lanes) drawing each slice with eloss_transport_jax.sample_loss."""
+    return HT.slab_loss(key, c, p, length, sampling.sample_loss)
 
 
-@partial(dprec.jit, static_argnames=("nmats",))
-def column(o, d, length, planes, mat, lo, hi, nmats):
-    """Convex-piece clipping, reduced per material without host sparse compaction."""
-    enter = jnp.zeros((len(o), len(mat)))
-    leave = jnp.broadcast_to(length[:, None], enter.shape)
-    outside = jnp.zeros(enter.shape, bool)
-    def clip(k, state):
-        a, b, bad = state
-        n, dd = planes[:, k, :3], planes[:, k, 3]
-        den = d @ n.T
-        num = dd[None] - o @ n.T
-        s = num / jnp.where(den == 0., 1., den)
-        return (jnp.maximum(a, jnp.where(den < 0, s, -jnp.inf)),
-                jnp.minimum(b, jnp.where(den > 0, s, jnp.inf)), bad | ((den == 0.) & (num < 0.)))
-    enter, leave, outside = lax.fori_loop(0, planes.shape[1], clip, (enter, leave, outside))
-    box_in, box_out = slab(o, d, lo, hi)
-    box_hit = jnp.minimum(box_out, length[:, None]) > jnp.maximum(box_in, 0.)
-    lengths = jnp.where(outside | ~box_hit, 0., jnp.maximum(leave - enter, 0.))
-    return (jnp.stack([jnp.where(mat[None] == k, lengths, 0.).sum(1) for k in range(nmats)], axis=1)
-            if nmats else jnp.zeros((len(o), 0), dprec.FLOAT))
+column = WJ.column   # (o, d, length, planes, mat, lo, hi, nmats): path length per material
 
 
 def pack(pieces):
