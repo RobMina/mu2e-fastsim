@@ -234,6 +234,7 @@ def main(argv=None):
                 prof.enable()
             if counter:
                 counter.reset()
+            # the lambda keeps devchain.run's own sync= apart from timed's sync=
             r, wall = timed(lambda: devchain.run(gen, ctx, a.seed, b, digi_compact=compact, shape_growth=a.shape_growth,
                                                  step_settings=step_settings))
             if prof:
