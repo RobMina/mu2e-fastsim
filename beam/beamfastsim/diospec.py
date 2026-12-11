@@ -21,6 +21,8 @@ import json
 
 import numpy as np
 
+from mu2efastsim.decays import isotropic  # noqa: F401  (D.isotropic: uniform unit vectors)
+
 ME = 0.510998910               # MeV: electron mass (Offline ParticleList)
 TAU_MU_AL = 864.0              # ns: physicsParams.Al.decayTime
 DIO_CODE = 166                 # ProcessCode mu2eMuonDecayAtRest
@@ -84,13 +86,6 @@ class Spectrum:
 def momentum(E, m=ME):
     """|p| from total energy, as DIOGenerator: E sqrt(1 - (m/E)^2)."""
     return E * np.sqrt(1.0 - (m / E) ** 2)
-
-
-def isotropic(rng, n):
-    ct = rng.uniform(-1.0, 1.0, n)
-    ph = rng.uniform(0.0, 2 * np.pi, n)
-    st = np.sqrt(1 - ct * ct)
-    return np.stack([st * np.cos(ph), st * np.sin(ph), ct], axis=1)
 
 
 def stops_table(paths, tree="mutree/ntpart"):

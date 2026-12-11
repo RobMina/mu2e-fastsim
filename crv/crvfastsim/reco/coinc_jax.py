@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 
 from . import coinc as C
+from hepsimkernels.device.shapes import bucket
 from mu2efastsim import precision as dprec
 
 dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLOAT
@@ -456,10 +457,6 @@ HIT_LO = 1024        # smallest hit buffer of a device-packed batch (power-of-tw
 DENSE_KEYS = ("valid", "idx", "side", "bar", "sipm", "first", "layer", "counter", "x", "y", "t", "pe", "pos", "cut")
 
 
-def _p2(n, lo=1):
-    return max(lo, 1 << max(int(n) - 1, 0).bit_length())
-
-
 def _device_tables(G, tables):
     """Per-bar and per-channel lookups of pack() on the device (float64; uploaded once per tables dict)."""
     d = tables.get("_device")
@@ -509,7 +506,7 @@ def _launch(hit, rows, col, n, H, K, batch, P, D, tables, caps=None):
     for b, a in enumerate(starts):
         lo, hi = bounds[b], bounds[b + 1]
         m = int(hi - lo)
-        M = _p2(m, HIT_LO)
+        M = bucket(m, HIT_LO)
         if caps is not None:
             M = caps.size("coinc_hits", m, M, q=H)
         slot = np.full(M, batch * H, np.int64)

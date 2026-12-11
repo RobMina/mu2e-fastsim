@@ -99,11 +99,12 @@ def metadata(x, g):
 
 def crossing_arrays(frame):
     """Compatibility ingress for host tables; device callers can supply this mapping directly."""
-    from .tier1b_jax import _bucket, _jax, _pad
+    from hepsimkernels.device.shapes import bucket, pad_rows
+    from .tier1b_jax import _jax
     _, j = _jax()
-    n, size = len(frame), _bucket(len(frame))
-    out = {c: j.asarray(_pad(frame[c].to_numpy().astype(np.int64), size)) for c in T.KEY + ["sp", "bar"]}
-    out.update({c: j.asarray(_pad(frame[v].to_numpy(), size)) for c, v in
+    n, size = len(frame), bucket(len(frame))
+    out = {c: j.asarray(pad_rows(frame[c].to_numpy().astype(np.int64), size)) for c in T.KEY + ["sp", "bar"]}
+    out.update({c: j.asarray(pad_rows(frame[v].to_numpy(), size)) for c, v in
                 (("entry", ["x0", "y0", "z0"]), ("exit", ["x1", "y1", "z1"]),
                  ("mom", ["px0", "py0", "pz0"]), ("t0", "t0"), ("length", "len"))})
     out["valid"] = j.arange(size) < n
