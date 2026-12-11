@@ -285,12 +285,12 @@ FINDER_ARMS = ("corrected", "off", "nospread", "line", "stock", "slope:")
 def parse_finder_arm(spec):
     """One FomConfig.finder_arms entry: words joined by "+", checked without numpy. "corrected": the finder subtracts
     the design's layer shifts (finder_x_correction); "nospread": no max_slope_diff cut; "slope:SEC=MIN:MAX[,...]":
-    those stock sectors' slope windows replaced on top of FomConfig.slope_windows (kit_task.slope_windows syntax);
+    those stock sectors' slope windows replaced on top of FomConfig.slope_windows (knobs.slope_windows syntax);
     "off": no slope or cluster-PE cuts at all (alone); "line" / "stock": that slope test (veto.finder_factor;
     without either the arm keeps FomConfig.finder_slope_test). corrected and nospread change the stock test only, so
     they do not combine with line. E.g. "corrected+slope:T3=-6:6", "slope:T3=-6:6+nospread", "line+slope:T3=-6:6".
     Returns dict(off, corrected, nospread, slope_test (None = the config's), slope_windows). Raises ValueError."""
-    from .kit_task import slope_windows as parse_windows
+    from .knobs import slope_windows as parse_windows
     words = [w for w in str(spec).split("+")]
     out = dict(off=False, corrected=False, nospread=False, slope_test=None, slope_windows=())
     for w in words:
