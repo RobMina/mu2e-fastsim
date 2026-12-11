@@ -4,7 +4,8 @@ This intentionally synchronises every profiled kernel and is not a throughput
 benchmark. Use alongside a separate uninstrumented warm repeat.
 """
 from contextlib import contextmanager
-import time
+
+from hepsimbench.bench import device_sync, timed
 
 
 @contextmanager
@@ -13,18 +14,14 @@ def stage_profile(enabled):
     if not enabled:
         yield receipt
         return
-    import jax
     from trkfastsim.digi import digi_jax as dj, digi_clusters_jax as dc
 
     def measure(fun, name, device=True):
         def call(*args, **kwargs):
-            start = time.perf_counter()
-            result = fun(*args, **kwargs)
-            if device:
-                jax.block_until_ready(result)
+            result, seconds = timed(lambda: fun(*args, **kwargs), sync=device_sync if device else None)
             row = receipt.setdefault(name, {"calls": 0, "seconds": 0.})
             row["calls"] += 1
-            row["seconds"] += time.perf_counter() - start
+            row["seconds"] += seconds
             return result
         return call
 

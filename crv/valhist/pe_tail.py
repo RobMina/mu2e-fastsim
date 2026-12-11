@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from hepsimbench.paired import batch_var
 import pandas as pd
 import uproot
 
@@ -73,7 +74,6 @@ def main():
     arms = list(res)
     ref = res[arms[0]]
     print("PE class edges", PE_EDGES.tolist(), "; class", CLASSES, "; counts per arm, ratio to the first with shard-jackknife error")
-    n = len(shards)
     for pc in sorted(ref.pc.unique()):
         for cl in sorted(ref.cl.unique()):
             r0 = ref[(ref.pc == pc) & (ref.cl == cl)]
@@ -85,7 +85,7 @@ def main():
                 q = res[a2]
                 q = q[(q.pc == pc) & (q.cl == cl)]
                 d = q.groupby("shard").n.sum().reindex(shards).fillna(0).to_numpy() - r0.groupby("shard").n.sum().reindex(shards).fillna(0).to_numpy()
-                c.append(f"{a2} {q.n.sum() / r0.n.sum():6.3f}+-{np.sqrt(n / (n - 1) * ((d - d.mean()) ** 2).sum()) / r0.n.sum():.3f}")
+                c.append(f"{a2} {q.n.sum() / r0.n.sum():6.3f}+-{np.sqrt(batch_var(d)) / r0.n.sum():.3f}")
             print(" ".join(c))
     if a.out:
         Path(a.out).write_text(json.dumps({k: v.to_dict(orient="list") for k, v in res.items()}))
