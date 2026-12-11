@@ -396,18 +396,23 @@ def test_column_eq_subsegments_match_one_segment():
     assert np.allclose(eq, ref, rtol=1e-9, atol=1e-6) and (solid > 0).sum() > 50
 
 
-def test_device_features_match_numpy():
-    """device_features (hepsimkernels reach_jax + world_jax on the device) against features: margins and energies
-    at the entry agree to rounding, decisions are equal (the tests run the device in float64)."""
-    pytest.importorskip("jax")
-    from hepsimkernels import precision as dprec
-    rng = np.random.default_rng(12)
+def _device_case(case, seed=12, n=3000):
+    """(features, device_features) of one synthetic geometry: 'full' (box + two cylinders, a concrete slab and an
+    unregistered material known only by its density), 'box_no_world' (one crv box, no material: trk and calo have no
+    envelope), 'cylinders' (cylinders only, the two-material world) or 'long' (the full geometry seen from 40 m, so
+    the column takes many sub-segments, with a small DEVICE_SEGMENTS: several column_grid calls per gather)."""
+    rng = np.random.default_rng(seed)
     world = [("CONCRETE_MARS", q[1], q[2], q[3]) for q in _slab_world()]
-    envs = [cp.Envelope.box("cube", "crv", (-1000, -1000, -1000), (1000, 1000, 1000)),
-            cp.Envelope.cylinder("tube", "trk", (300.0, -500.0, 2000.0), 2, 600.0, 1500.0),
+    world.append(("Unregistered_dense", np.array([[1, 0, 0, 1500], [-1, 0, 0, 500], [0, 1, 0, 4500],
+                                                  [0, -1, 0, -3500], [0, 0, 1, 1500], [0, 0, -1, 500]], float),
+                  np.array([-500.0, 3500, -500]), np.array([1500.0, 4500, 1500])))
+    box = cp.Envelope.box("cube", "crv", (-1000, -1000, -1000), (1000, 1000, 1000))
+    cyls = [cp.Envelope.cylinder("tube", "trk", (300.0, -500.0, 2000.0), 2, 600.0, 1500.0),
             cp.Envelope.cylinder("disk", "calo", (-2000.0, 0.0, 0.0), 0, 800.0, 200.0)]
-    pf = cp.Prefilter(envs, world)
-    n = 3000
+    envs, wp, y0 = {"full": ([box] + cyls, world, 6000.0), "box_no_world": ([box], None, 6000.0),
+                    "cylinders": (cyls, world, 6000.0), "long": ([box] + cyls, world, 40000.0)}[case]
+    pf = cp.Prefilter(envs, wp)
+    pf.range.densities["Unregistered_dense"] = 2 * cp.REF_MATERIAL.rho
     x = rng.uniform(-6000, 6000, n)
     z = rng.uniform(-6000, 6000, n)
     tk = np.exp(rng.uniform(np.log(50.0), np.log(2e4), n))
@@ -415,23 +420,79 @@ def test_device_features_match_numpy():
     m = np.array([cp.MASS[abs(p)] for p in pdg])
     e = tk + m
     p = np.sqrt(e * e - m * m)
-    dirs = np.column_stack([rng.normal(0, 0.4, n), -np.ones(n), rng.normal(0, 0.4, n)])
+    spread = 0.4 * 6000.0 / y0
+    dirs = np.column_stack([rng.normal(0, spread, n), -np.ones(n), rng.normal(0, spread, n)])
     dirs /= np.linalg.norm(dirs, axis=1)[:, None]
     prims = {"event": np.arange(n, dtype=np.int64) // 2, "pdg": pdg.astype(np.int32), "x": x,
-             "y": np.full(n, 6000.0), "z": z, "px": p * dirs[:, 0], "py": p * dirs[:, 1], "pz": p * dirs[:, 2],
+             "y": np.full(n, y0), "z": z, "px": p * dirs[:, 0], "py": p * dirs[:, 1], "pz": p * dirs[:, 2],
              "e": e}
     margins = [0.0, 300.0, 1000.0]
     ref = pf.features(prims, margins)
-    got = pf.device_features(prims, margins, batch=1024)
+    saved = cp.DEVICE_SEGMENTS
+    cp.DEVICE_SEGMENTS = 1 << 12 if case == "long" else saved
+    try:
+        got = pf.device_features(prims, margins, batch=1024)
+    finally:
+        cp.DEVICE_SEGMENTS = saved
+    return ref, got
+
+
+def _check_device(case, ref, got):
+    from hepsimkernels import precision as dprec
+    single = dprec.FLOAT == np.float32
+    assert got.dtype == dprec.NAME and got.margin_star.dtype == dprec.FLOAT and got.tk_env.dtype == dprec.FLOAT
     assert np.array_equal(np.isfinite(got.margin_star), np.isfinite(ref.margin_star))
+    if case == "box_no_world":
+        assert np.isinf(ref.margin_star[:, 1:]).all()                    # trk and calo: no envelope
     fin = np.isfinite(ref.margin_star)
-    tol = 1e-5 if dprec.FLOAT == np.float64 else 0.05
+    tol = (0.1 if case == "long" else 0.05) if single else 1e-5   # float32: the ternary search and |o| ~ 40 m
     assert np.allclose(got.margin_star[fin], ref.margin_star[fin], rtol=0, atol=tol)
     both = np.isfinite(ref.tk_env) & np.isfinite(got.tk_env)
-    assert np.array_equal(np.isnan(got.tk_env), np.isnan(ref.tk_env)) and both.sum() > 500
-    assert np.allclose(got.tk_env[both], ref.tk_env[both], rtol=1e-6 if dprec.FLOAT == np.float64 else 1e-3,
-                       atol=1e-6 if dprec.FLOAT == np.float64 else 0.5)
+    flips = np.isnan(got.tk_env) != np.isnan(ref.tk_env)                 # float32: entries within rounding of a margin
+    assert flips.sum() <= (3 if single else 0) and both.sum() > 100, (case, flips.sum(), both.sum())
+    # float32: a muon within rounding of ranging out may land on the other side (-1 vs a few MeV)
+    off = ~np.isclose(got.tk_env[both], ref.tk_env[both], rtol=1e-3 if single else 1e-6, atol=0.5 if single else 1e-6)
+    assert off.sum() <= (3 if single else 0), (case, off.sum())
+    if case != "box_no_world":
+        assert "Unregistered_dense" in ref.unknown_materials and "Unregistered_dense" in got.unknown_materials
     for prm in (cp.Params(margin_mm=300.0, min_muon_ke_mev=0.0), cp.Params(margin_mm=0.0, min_muon_ke_mev=None),
                 cp.Params(margin_mm=1000.0, min_muon_ke_mev=100.0, nonmuon="threshold", nonmuon_min_ke_mev=500.0)):
         agree = cp.decide_primaries(got, prm) == cp.decide_primaries(ref, prm)
-        assert agree.mean() >= (1.0 if dprec.FLOAT == np.float64 else 0.999), prm
+        assert agree.mean() >= (0.999 if single else 1.0), (case, prm)
+
+
+@pytest.mark.parametrize("case", ("full", "box_no_world", "cylinders", "long"))
+def test_device_features_match_numpy(case):
+    """device_features (hepsimkernels reach_jax + world_jax on the device) against features: margins and energies
+    at the entry agree to rounding, decisions are equal (the suite runs the device in float64; float32 below)."""
+    pytest.importorskip("jax")
+    _check_device(case, *_device_case(case))
+
+
+DEVICE_FLOAT32 = r'''
+import sys
+sys.path.insert(0, sys.argv[1])
+import mu2efastsim  # noqa: F401  (first: the MU2EFS_ settings)
+from hepsimkernels import precision as dprec
+import test_cosmic_prefilter as T
+assert dprec.SINGLE
+for case in ("full", "long"):
+    T._check_device(case, *T._device_case(case))
+print("ok")
+'''
+
+
+def test_device_features_float32():
+    """The device path in the production device float (float32), in a fresh interpreter."""
+    pytest.importorskip("jax")
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    tests = Path(__file__).resolve().parent
+    env = {k: v for k, v in os.environ.items() if not k.endswith("_DEVICE_FLOAT")}
+    env.update(MU2EFS_DEVICE_FLOAT="float32",
+               PYTHONPATH=os.pathsep.join([str(tests.parent), str(tests), env.get("PYTHONPATH", "")]))
+    r = subprocess.run([sys.executable, "-c", DEVICE_FLOAT32, str(tests)], env=env, capture_output=True, text=True,
+                       timeout=900)
+    assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stderr[-3000:]

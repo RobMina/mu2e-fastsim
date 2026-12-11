@@ -47,6 +47,7 @@ from . import world as world_mod
 TERMS = ("trk", "calo", "crv")
 EXTRACTED_SELECTION = {"trk": (r"TrackerMother",), "calo": (r"CaloDisk_\d+",), "crv": (r"CRSmother_CRV_\w+",)}
 SUBSEGMENT_MM = 2000.0           # longest piece of a path handed to world.PieceSet.column (see Prefilter.column_eq)
+DEVICE_SEGMENTS = 1 << 18          # device_features: most sub-segments per world_jax.column_grid call (memory bound)
 T_MAX = reach.T_MAX              # mm: longest straight path considered (the CRY world box is ~2.4e5 mm wide)
 P_REF = 500.0                    # MeV/c: momentum at which each material's dE/dx is scaled to concrete
 REF_MATERIAL = materials.CONCRETE_MARS
@@ -200,6 +201,11 @@ def _placement(pv, R, t):
     return R @ world_mod._rot(pv.find("rotation")), R @ pos + t
 
 
+def _pow2(n, least):
+    """Smallest power of two >= max(n, least) (device shapes from a few buckets)."""
+    return 1 << int(np.ceil(np.log2(max(n, least, 1))))
+
+
 # ----------------------------------------------------------------------------------------------- geometry
 # The margin and entry primitives live in hep-simkernels (hepsimkernels.reach, device twin reach_jax); the Envelope
 # wrappers below only unpack an envelope into their arguments.
@@ -215,7 +221,9 @@ def cylinder_required_margin(o, d, env, t_max=T_MAX):
 
 
 def cylinder_entry(o, d, env, m, t_max=T_MAX):
-    """Entry parameter t >= 0 into the cylinder grown by m (inf when it misses): reach.cylinder_entry."""
+    """Entry parameter t >= 0 into the cylinder grown by m (inf when it misses): reach.cylinder_entry. A margin that
+    makes the radius or the half length negative leaves nothing to enter (inf); the copy this replaced could report
+    an entry there. Margins >= 0 are unchanged."""
     return reach.cylinder_entry(o, d, env.center, env.axis, env.radius, env.half, m, t_max)
 
 
@@ -241,7 +249,8 @@ def entry(o, d, env, m, t_max=T_MAX):
 class RangeTable(reach.RangeTable):
     """hepsimkernels.reach.RangeTable in REF_MATERIAL at P_REF, scaling with the Mu2e material registry
     (mu2efastsim.materials): the CSDA range of a muon from the full mean dE/dx and the concrete-equivalent length of
-    a material column."""
+    a material column. A material without constants whose GDML density is exactly 0 scales by 0 (the copy this
+    replaced counted it as concrete); Geant4 GDML writes vacuum with a small positive density."""
 
     def __init__(self, ref=REF_MATERIAL, p_ref=P_REF, n=reach.TABLE_POINTS, densities=None):
         super().__init__(ref, p_ref, n, densities, materials.BY_NAME)
@@ -431,70 +440,97 @@ class Prefilter:
                         sorted(self.range.unknown))
 
     def device_features(self, primaries, margins, batch=1 << 13):
-        """features() on the device (hepsimkernels.reach_jax and world_jax): margins and entries of every envelope
-        at once, the material column through world_jax.column_grid in sub-segments of SUBSEGMENT_MM, the
-        concrete-equivalent length and the energy left, in the device float (mu2efastsim.precision). Same Features
-        layout; host work is only the batching. The cylinder ternary search and the column follow the NumPy
-        reference to rounding, so decisions agree except for margins or energies within rounding of a threshold."""
-        from hepsimkernels import precision as dprec, reach_jax as RJ, world_jax as WJ
+        """features() on the device (hepsimkernels.reach_jax and world_jax), computed in the device float
+        (mu2efastsim.precision; the Features carry its dtype): margins and entries of every envelope at once, the
+        material column through world_jax.column_grid in sub-segments of SUBSEGMENT_MM, the concrete-equivalent
+        length and the energy left. Same Features layout and NaN convention. The cylinder ternary search and the
+        column follow the NumPy reference to rounding, so decisions agree except for margins or energies within
+        rounding of a threshold.
+
+        The host only batches and launches: the tables go to the device once, each batch of `batch` primaries once,
+        and per batch one read of the per-(term, margin) counts and longest paths sizes the column calls, and one
+        read returns the results. Only the primaries that need a column are gathered for it, in power-of-two row and
+        sub-segment counts (few compiled shapes), and at most DEVICE_SEGMENTS sub-segments go through one column_grid
+        call: memory per call is [DEVICE_SEGMENTS, world materials] plus [batch, envelopes, ...] for the margins.
+        Every unregistered world material is listed in `unknown` (the whole world is packed), also when no column
+        reaches it."""
+        from hepsimkernels import precision as dprec, reach_jax as RJ
+        import jax
         import jax.numpy as jnp
-        margins = np.asarray(sorted(set(float(m) for m in margins)), self.dtype)
+        fdt = np.dtype(dprec.FLOAT)
+        margins = np.asarray(sorted(set(float(m) for m in margins)), fdt)
         o_all, d_all = self._cast(primaries)
         pdg = np.asarray(primaries["pdg"], np.int32)
-        tk_all = kinetic_energy(pdg, primaries["e"]).astype(self.dtype)
+        tk_all = kinetic_energy(pdg, primaries["e"]).astype(fdt)
         dev = self._device_tables()
-        n_all = len(o_all)
-        ms_out = np.empty((n_all, len(TERMS)), self.dtype)
-        tk_out = np.full((n_all, len(TERMS), len(margins)), np.nan, self.dtype)
+        n_all, nterm, nm = len(o_all), len(TERMS), len(margins)
+        ms_out = np.empty((n_all, nterm), fdt)
+        tk_out = np.full((n_all, nterm, nm), np.nan, fdt)
+        mj = jnp.asarray(margins)
         for b0 in range(0, n_all, batch):
             n = min(batch, n_all - b0)
-            size = min(batch, max(1024, 1 << int(np.ceil(np.log2(n)))))      # few shapes: no recompiles per batch
+            size = min(batch, _pow2(n, 1024))                                   # few shapes: few compiles
             pad = lambda x: np.concatenate([x, np.repeat(x[-1:], size - n, 0)])  # noqa: E731
-            o, d = pad(o_all[b0:b0 + n]), pad(d_all[b0:b0 + n])
-            mu = pad(np.abs(pdg[b0:b0 + n]) == MUON) & (np.arange(size) < n)
-            tk = pad(tk_all[b0:b0 + n])
-            ms = self._device_margins(RJ, dev, o, d)
-            ms_out[b0:b0 + n] = np.asarray(ms)[:n]
-            for j, m in enumerate(margins):
-                t = self._device_entries(RJ, dev, o, d, float(m))                         # [size, 3]
-                need = np.asarray(mu[:, None] & (np.asarray(ms) <= m) & np.isfinite(np.asarray(t)))
-                if not need.any():
-                    continue
-                for k in range(len(TERMS)):
-                    sel = need[:, k]
-                    if not sel.any():
+            o = jnp.asarray(pad(o_all[b0:b0 + n]), fdt)
+            d = jnp.asarray(pad(d_all[b0:b0 + n]), fdt)
+            tk = jnp.asarray(pad(tk_all[b0:b0 + n]), fdt)
+            mu = jnp.asarray(pad(np.abs(pdg[b0:b0 + n]) == MUON) & (np.arange(size) < n))
+            ms = self._device_margins(RJ, dev, o, d)                                       # [size, T]
+            t = (jnp.stack([self._device_entries(RJ, dev, o, d, float(m)) for m in margins], -1) if nm else
+                 jnp.zeros((size, nterm, 0), fdt))                                         # [size, T, M]
+            need = mu[:, None, None] & (ms[:, :, None] <= mj) & jnp.isfinite(t)
+            t = jnp.where(need, t, 0.0)
+            count, tmax = jax.device_get((need.sum(0), t.max(0)))                       # sizes of the column calls
+            ke = jnp.full((size, nterm, nm), jnp.nan, fdt)
+            for k in range(nterm):
+                for j in range(nm):
+                    if not count[k, j]:
                         continue
-                    tt = jnp.where(jnp.asarray(sel), t[:, k], 0.0)
-                    eq = self._device_column_eq(RJ, WJ, dev, o, d, tt)
-                    ke = np.asarray(RJ.ke_after(jnp.asarray(tk, dprec.FLOAT), eq, dev["tk"], dev["r"]))[:n]
-                    tk_out[b0:b0 + n, k, j] = np.where(sel[:n], ke, np.nan)
-        return Features(np.asarray(primaries["event"], np.int64), pdg, tk_all, ms_out, margins, tk_out,
-                        self.dtype.name, sorted(self.range.unknown))
+                    idx = jnp.nonzero(need[:, k, j], size=min(size, _pow2(int(count[k, j]), 256)), fill_value=size)[0]
+                    row = jnp.minimum(idx, size - 1)
+                    tt = jnp.where(idx < size, t[row, k, j], 0.0)
+                    eq = self._device_column_eq(RJ, dev, o[row], d[row], tt, float(tmax[k, j]))
+                    ke = ke.at[idx, k, j].set(RJ.ke_after(tk[row], eq, dev["tk"], dev["r"]), mode="drop")
+            ms_h, ke_h = jax.device_get((ms, ke))
+            ms_out[b0:b0 + n] = ms_h[:n]
+            tk_out[b0:b0 + n] = ke_h[:n]
+        return Features(np.asarray(primaries["event"], np.int64), pdg, tk_all, ms_out, margins, tk_out, fdt.name,
+                        sorted(self.range.unknown))
 
     def _device_tables(self):
-        """Packed envelopes, world and range table for device_features (built once per Prefilter)."""
+        """Packed envelopes, world and range table for device_features, on the device in the device float (built
+        once per Prefilter). Cylinders keep their envelope's bounding box (as required_margin)."""
         if getattr(self, "_dev", None) is not None:
             return self._dev
-        from hepsimkernels import reach_jax as RJ, world_jax as WJ
+        import jax
+        import jax.numpy as jnp
+        from hepsimkernels import precision as dprec, reach_jax as RJ, world_jax as WJ
+        put = lambda x: jax.tree_util.tree_map(jnp.asarray, dprec.dev(x))  # noqa: E731
         boxes = [e for e in self.envelopes if e.axis < 0]
         cyls = [e for e in self.envelopes if e.axis >= 0]
         dev = {"box_term": np.array([TERMS.index(e.term) for e in boxes], np.int64),
                "cyl_term": np.array([TERMS.index(e.term) for e in cyls], np.int64),
-               "boxes": RJ.pack_boxes([e.lo for e in boxes], [e.hi for e in boxes]) if boxes else None,
-               "cyls": RJ.pack_cylinders([e.center for e in cyls], [e.axis for e in cyls], [e.radius for e in cyls],
-                                         [e.half for e in cyls]) if cyls else None,
-               "tk": self.range.tk, "r": self.range.r, "air": self.range.scale(materials.AIR.name)}
+               "boxes": put(RJ.pack_boxes([e.lo for e in boxes], [e.hi for e in boxes])) if boxes else None,
+               "cyls": None,
+               "tk": put(self.range.tk), "r": put(self.range.r), "air": self.range.scale(materials.AIR.name)}
+        if cyls:
+            c = RJ.pack_cylinders([e.center for e in cyls], [e.axis for e in cyls], [e.radius for e in cyls],
+                                  [e.half for e in cyls])
+            lo = np.array([e.lo for e in cyls], float)
+            hi = np.array([e.hi for e in cyls], float)
+            dev["cyls"] = put(c[:5] + (lo, hi))
         if self.world is not None:
             data, names = WJ.pack(self.world)
             lo, hi = data[2], data[3]
-            dev["world"] = data
-            dev["grid"] = WJ.pack_grid(lo, hi, lo.min(0), hi.max(0), SUBSEGMENT_MM)
+            dev["world"] = put(data)
+            dev["grid"] = put(WJ.pack_grid(lo, hi, lo.min(0), hi.max(0), SUBSEGMENT_MM))
             dev["names"] = names
-            dev["scales"] = self.range.scales(names)
+            dev["scales"] = put(self.range.scales(names))
         self._dev = dev
         return dev
 
     def _device_margins(self, RJ, dev, o, d):
+        import jax.numpy as jnp
         cols, terms = [], []
         if dev["boxes"] is not None:
             cols.append(RJ.box_required_margin(o, d, *dev["boxes"], self.t_max))
@@ -503,10 +539,10 @@ class Prefilter:
             c = dev["cyls"]
             cols.append(RJ.cylinder_required_margin_bounded(o, d, *c[:5], c[5], c[6], CYL_EXACT_UP_TO, self.t_max))
             terms.append(dev["cyl_term"])
-        import jax.numpy as jnp
         return RJ.group_min(jnp.concatenate(cols, 1), np.concatenate(terms), len(TERMS))
 
     def _device_entries(self, RJ, dev, o, d, m):
+        import jax.numpy as jnp
         cols, terms = [], []
         if dev["boxes"] is not None:
             cols.append(RJ.box_entry(o, d, *dev["boxes"], m, self.t_max))
@@ -514,25 +550,29 @@ class Prefilter:
         if dev["cyls"] is not None:
             cols.append(RJ.cylinder_entry(o, d, *dev["cyls"][:5], m, self.t_max))
             terms.append(dev["cyl_term"])
-        import jax.numpy as jnp
         return RJ.group_min(jnp.concatenate(cols, 1), np.concatenate(terms), len(TERMS))
 
-    def _device_column_eq(self, RJ, WJ, dev, o, d, t):
-        """Concrete-equivalent length [n] of o -> o + t d on the device: sub-segments of SUBSEGMENT_MM through the
-        world grid (as column_eq), per-material sums, air for the rest."""
+    def _device_column_eq(self, RJ, dev, o, d, t, tmax):
+        """Concrete-equivalent length [rows] of o -> o + t d on the device (rows a power of two, t <= tmax): a
+        power-of-two number of sub-segments of SUBSEGMENT_MM through the world grid (as column_eq; empty ones add
+        nothing), at most DEVICE_SEGMENTS per column_grid call, per-material sums, air for the rest."""
         import jax.numpy as jnp
-        from hepsimkernels import precision as dprec
+        from hepsimkernels import precision as dprec, world_jax as WJ
+        fdt = np.dtype(dprec.FLOAT)
         if self.world is None:
-            return RJ.equivalent_length(jnp.zeros((len(o), 0), dprec.FLOAT), jnp.zeros(0, dprec.FLOAT), t,
-                                        dev["air"])
-        nsub = max(int(np.ceil(float(jnp.max(t)) / SUBSEGMENT_MM)), 1)       # one scalar sync: the shape
-        k = jnp.arange(nsub, dtype=dprec.FLOAT)
-        start = (k * SUBSEGMENT_MM)[None, :]                                  # [1, K]
-        seg = jnp.clip(t[:, None] - start, 0, SUBSEGMENT_MM).reshape(-1)
-        oo = (jnp.asarray(o)[:, None, :] + start[..., None] * jnp.asarray(d)[:, None, :]).reshape(-1, 3)
-        dd = jnp.repeat(jnp.asarray(d), nsub, 0)
-        per = WJ.column_grid(oo, dd, seg, *dev["world"], *dev["grid"], len(dev["names"]), SUBSEGMENT_MM)
-        lengths = per.reshape(len(o), nsub, -1).sum(1)
+            return RJ.equivalent_length(jnp.zeros((len(o), 0), fdt), jnp.zeros(0, fdt), t, dev["air"])
+        nsub = _pow2(int(np.ceil(tmax / SUBSEGMENT_MM)), 1)
+        chunk = max(min(len(o), DEVICE_SEGMENTS // nsub), 1)          # both powers of two: chunk divides len(o)
+        start = (jnp.arange(nsub, dtype=fdt) * SUBSEGMENT_MM)[None, :]                       # [1, K]
+        lengths = []
+        for r0 in range(0, len(o), chunk):
+            oc, dc, tc = o[r0:r0 + chunk], d[r0:r0 + chunk], t[r0:r0 + chunk]
+            seg = jnp.clip(tc[:, None] - start, 0, SUBSEGMENT_MM).reshape(-1)
+            oo = (oc[:, None, :] + start[..., None] * dc[:, None, :]).reshape(-1, 3)
+            per = WJ.column_grid(oo, jnp.repeat(dc, nsub, 0), seg, *dev["world"], *dev["grid"], len(dev["names"]),
+                                 SUBSEGMENT_MM)
+            lengths.append(per.reshape(len(oc), nsub, -1).sum(1))
+        lengths = lengths[0] if len(lengths) == 1 else jnp.concatenate(lengths)
         return RJ.equivalent_length(lengths, dev["scales"], t, dev["air"])
 
     def decide(self, primaries, params):
@@ -554,11 +594,11 @@ def decide_primaries(f, params):
     mu = np.abs(f.pdg) == MUON
     geo = f.margin_star[:, terms] <= params.margin_mm
     if params.min_muon_ke_mev is None:
-        reach = geo
+        reached = geo
     else:
         te = f.tk_env[:, terms, j]
-        reach = geo & (np.nan_to_num(te, nan=-np.inf) >= params.min_muon_ke_mev)
-    keep_mu = mu & reach.any(1)
+        reached = geo & (np.nan_to_num(te, nan=-np.inf) >= params.min_muon_ke_mev)
+    keep_mu = mu & reached.any(1)
     if params.nonmuon == "always":
         keep_nm = ~mu
     else:
