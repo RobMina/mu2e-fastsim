@@ -143,6 +143,50 @@ def test_cut_world_is_the_world_built_short(worlds, counters):
         np.testing.assert_allclose(a[m] + rm[i], b[m], atol=1e-6)
 
 
+def test_without_cuts_the_cut_world_is_the_below_world(worlds, counters):
+    """CutWorld re-implements BelowWorld's selection: with no cuts the two are the same world."""
+    dg = M.build(M.Design(), counters)
+    blo, bhi = BL.bars_box(dg, 2000.0)
+    cw = BC.CutWorld(worlds[0], blo, bhi, 6001.0, ())
+    bw = BL.BelowWorld(worlds[0], blo, bhi, 6001.0)
+    assert cw.removed is None and cw.n_pieces == bw.n_pieces and cw.mats == bw.mats
+    assert cw.substituted == bw.substituted and cw.from_gdml == bw.from_gdml
+    np.testing.assert_array_equal(cw.pieces.P, bw.pieces.P)
+    np.testing.assert_array_equal(cw.pieces.lo, bw.pieces.lo)
+    o, d, t = _lines(500, seed=3)
+    a, b = cw.column(o, d, t), bw.column(o, d, t)
+    for m in bw.mats:
+        np.testing.assert_array_equal(a[m], b[m])
+
+
+def test_untouched_muons_transport_alike_in_both_worlds(worlds, counters):
+    """The claim behind keeping their replicas: the affected muons the touched test leaves out, transported on one
+    stream through the uncut and the cut world, give the same segments (no step of theirs looks up removed material)."""
+    mu = _muons(400, seed=4)
+    dg = M.build(M.Design(), counters)
+    cfg = _cfg(worlds[0])
+    base = BL.build_replicas(mu, cfg, dg)
+    blo, bhi = BL.bars_box(dg, cfg.margin_mm)
+    lo, hi = BL.bars_box(dg, cfg.crv_pad_mm)
+    cw = BC.CutWorld(cfg.gdml, blo, bhi, 6001.0, CUTS)
+    bw = BL.BelowWorld(cfg.gdml, blo, bhi, 6001.0)
+    tm = BC.touched(cw, base, mu["origin"], mu["direction"], lo, hi, cfg.step_mm)
+    keep = np.setdiff1d(base.aff, tm)
+    assert len(keep) > 50 and len(tm) > 10
+    o, d, p = (np.repeat(mu[k][keep], 4, 0) for k in ("origin", "direction", "p"))
+    a = BL.transport_replicas(np.random.default_rng(77), bw, o, d, p, lo, hi, step=cfg.step_mm)
+    b = BL.transport_replicas(np.random.default_rng(77), cw, o, d, p, lo, hi, step=cfg.step_mm)
+    for x, y in zip(a[0], b[0]):
+        np.testing.assert_allclose(x, y, rtol=0, atol=1e-9)
+    for x, y in zip(a[1:], b[1:]):
+        np.testing.assert_allclose(x, y, rtol=0, atol=1e-9)
+    # the touched ones do differ (they cross the removed material)
+    o, d, p = (np.repeat(mu[k][tm], 4, 0) for k in ("origin", "direction", "p"))
+    a = BL.transport_replicas(np.random.default_rng(77), bw, o, d, p, lo, hi, step=cfg.step_mm)
+    b = BL.transport_replicas(np.random.default_rng(77), cw, o, d, p, lo, hi, step=cfg.step_mm)
+    assert len(a[0][0]) != len(b[0][0]) or not np.allclose(a[0][4], b[0][4])
+
+
 def test_a_cut_volume_the_gdml_lacks_is_refused(worlds, counters):
     dg = M.build(M.Design(), counters)
     blo, bhi = BL.bars_box(dg, 2000.0)
@@ -188,7 +232,8 @@ def test_cut_replicas_redo_only_the_muons_the_cut_can_change(worlds, counters):
         return s.p[last]
     a, b = last_p(rep, redo), last_p(full, redo)
     assert len(a) == len(b) == len(redo) * cfg.replicas
-    assert abs(a.mean() - b.mean()) < 4 * np.hypot(a.std(), b.std()) / np.sqrt(len(a))
+    dm = (a - b).reshape(len(redo), cfg.replicas).mean(1)                              # per-muon mean difference
+    assert abs(dm.mean()) < 4 * dm.std(ddof=1) / np.sqrt(len(dm))
     assert not np.array_equal(a, last_p(base, redo))                                    # they did change
 
 
@@ -214,8 +259,10 @@ def test_no_cuts_keep_the_base_replicas_and_cache(worlds, counters, tmp_path):
     assert info2 == info
     for f in ("aff", "seg_rep", "start", "direction", "length", "p", "offset"):
         np.testing.assert_array_equal(getattr(again, f), getattr(rep, f))
-    other = BC.cut_key(BL.replicas_key(mu, cfg, dg), CUTS[:1])
-    assert other != BC.cut_key(BL.replicas_key(mu, cfg, dg), CUTS)
+    other = BC.cut_key(BL.replicas_key(mu, cfg, dg), CUTS[:1], base)
+    assert other != BC.cut_key(BL.replicas_key(mu, cfg, dg), CUTS, base)
+    sub = base.subset(np.arange(100))                                                   # another base: another delta
+    assert BC.cut_key("k", CUTS, sub) != BC.cut_key("k", CUTS, base)
 
 
 def test_the_below_module_does_not_depend_on_the_cuts():

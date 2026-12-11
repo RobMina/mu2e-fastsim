@@ -111,12 +111,18 @@ class CutWorld(BL.BelowWorld):
         lo, hi = np.asarray(lo, float), np.asarray(hi, float)
         self.cuts = canonical(cuts)
         names = []
-        pieces = world_mod.load(gdml_path, y_min=lo[1], names=names)
-        absent = sorted({gdml_volume(c[0]) for c in self.cuts} - set(names))
-        absent_gdml = [nm for nm in absent if not _has_volume(gdml_path, nm)]
+        pieces = world_mod.load(gdml_path, names=names)
+        wanted = {gdml_volume(c[0]) for c in self.cuts}
+        absent_gdml = sorted(nm for nm in wanted - set(names) if not _has_volume(gdml_path, nm))
         if absent_gdml:
             raise ValueError(f"below cuts: the GDML has no volume {absent_gdml}")
-        live = [c for c in self.cuts if gdml_volume(c[0]) not in absent]   # the rest lie below the box
+        unbuilt = sorted(wanted - set(names))
+        if unbuilt:                               # in the GDML, but no box / xtru piece world.load can build
+            raise ValueError(f"below cuts: no pieces of {unbuilt} (solids world.load does not build); not cut")
+        low = [q[3][1] < lo[1] for q in pieces]   # as world.load's y_min: entirely below the box
+        pieces = [q for q, b in zip(pieces, low) if not b]
+        names = [nm for nm, b in zip(names, low) if not b]
+        live = [c for c in self.cuts if gdml_volume(c[0]) in set(names)]   # the rest lie below the box
         # BelowWorld's selection on the uncut pieces: the cut world is that world less what the cuts remove
         base = [not nm.startswith(BL.CRV_PREFIX) and q[0] != "G4_POLYSTYRENE" and q[2][1] < y_plane
                 and (q[3] > lo).all() and (q[2] < hi).all() for q, nm in zip(pieces, names)]
@@ -204,9 +210,22 @@ def merge(base, drop, new):
                        cat(base.offset, new.offset))
 
 
-def cut_key(base_key, cuts):
-    h = hashlib.sha256(b"below-cuts-v1")
+def base_digest(rep):
+    """sha256 of the replicas the touched test reads (affected muons and segments): a delta is merged only into the
+    replicas it was computed against."""
+    h = hashlib.sha256(f"{rep.n} {rep.R}".encode())
+    for a in (rep.aff, rep.seg_rep, rep.start, rep.direction, rep.length):
+        a = np.ascontiguousarray(np.asarray(a))
+        h.update(f"{a.dtype}{a.shape}".encode())
+        h.update(a.tobytes())
+    return h.hexdigest()
+
+
+def cut_key(base_key, cuts, base=None):
+    h = hashlib.sha256(b"below-cuts-v2")
     h.update(base_key.encode())
+    if base is not None:
+        h.update(base_digest(base).encode())
     h.update(repr(canonical(cuts)).encode())
     h.update(repr((TOUCH_PAD_MM, NOTCH_STREAM, BL.BUILD_BLOCK)).encode())
     with open(os.path.abspath(__file__), "rb") as f:
@@ -229,7 +248,7 @@ def build_cut_replicas(muons, cfg, dg, cuts, cache_dir=None, log=None, base=None
         return base, dict(cuts=[], touched=0, recomputed=0, dropped=0)
     path = None
     if cache_dir:
-        path = os.path.join(cache_dir, f"below_cut_{cut_key(BL.replicas_key(muons, cfg, dg), cuts)}.npz")
+        path = os.path.join(cache_dir, f"below_cut_{cut_key(BL.replicas_key(muons, cfg, dg), cuts, base)}.npz")
     o = np.asarray(muons["origin"], np.float64)
     d = np.asarray(muons["direction"], np.float64)
     p = np.asarray(muons["p"], np.float64)
