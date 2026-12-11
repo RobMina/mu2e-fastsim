@@ -14,9 +14,9 @@ from hepsimlib.capture import accounting as _generic
 from hepsimlib.capture.accounting import (BOOST_ULPS, DECAY, DECLARED, DESTROYING, ELECTRON, EM, KILLED,  # noqa: F401
                                           MASS_ROUNDING, MUONS, NEUTRINOS, PHOTON, POSITRON, PROTON, TRANSPORT,
                                           electron_mass_bound)
+from hepsimlib.capture.tables import require
 
 from . import capture
-from .saved_g4 import require
 
 
 def report(tables, links, expected_events, *, rtol=1e-9, atol=1e-9):

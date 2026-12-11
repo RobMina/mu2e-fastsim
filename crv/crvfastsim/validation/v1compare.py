@@ -18,10 +18,10 @@ Per-crossing statistics come from the histograms (mean from sums, MPV from the e
 """
 import json
 import os
-import warnings
 
 import matplotlib.pyplot as plt
 import numpy as np
+from hepsimbench.stats import mpv_fit_hist, ratio_band_hist, valid_hist as _valid_hist
 
 from mu2efastsim import plots
 
@@ -99,80 +99,16 @@ def _merge_into(tot, d):
         tot["dt"][g] = (np.asarray(tot["dt"][g]) + np.asarray(d["dt"][g])).tolist()
 
 
-def _valid_hist(h):
-    return bool(np.all(np.isfinite(h)) and np.all(h >= 0) and np.isfinite(h.sum()) and h.sum() > 0)
-
-
 def _hist_mpv(h, edges, lo_q=0.15, hi_q=0.70):
-    """Fit the unchanged Moyal core; reject unsupported fits before applying the 2-sigma allowance."""
-    from scipy.optimize import OptimizeWarning, curve_fit
-    h = np.asarray(h, float)
-    c = 0.5 * (edges[:-1] + edges[1:])
-    result = {"valid": False, "reason": None, "mpv": None, "error": None, "nbins_fit": 0}
-    if not _valid_hist(h) or h.sum() < 100:
-        return dict(result, reason="invalid_or_insufficient_histogram")
-    cdf = np.cumsum(h) / h.sum()
-    sel = (cdf >= lo_q) & (cdf <= hi_q) & (h > 0)
-    result["nbins_fit"] = int(sel.sum())
-    if sel.sum() < 4:
-        return dict(result, reason="insufficient_fit_bins")
-    lo, hi = float(c[sel][0]), float(c[sel][-1])
-    width = hi - lo
-    result["range"] = [lo, hi]
-
-    def moyal(x, a, mu, sig):
-        z = (x - mu) / sig
-        return a * np.exp(-0.5 * (z + np.exp(-z)))
-
-    k = int(np.argmax(np.where(sel, h, 0)))
-    p0 = (h[k] / np.exp(-0.5), c[k], 0.15 * c[k])
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", OptimizeWarning)
-            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-                par, cov = curve_fit(moyal, c[sel], h[sel], p0=p0, sigma=np.sqrt(h[sel]),
-                                     absolute_sigma=True, maxfev=5000)
-    except (RuntimeError, ValueError, TypeError, OptimizeWarning):
-        return dict(result, reason="fit_failed")
-    result["parameters"] = np.asarray(par).tolist()
-    if not np.all(np.isfinite(par)) or par[0] <= 0 or par[2] <= 0 or par[1] <= 0 or not lo <= par[1] <= hi:
-        return dict(result, reason="unphysical_or_out_of_core_fit")
-    if not np.all(np.isfinite(cov)) or not np.allclose(cov, cov.T) or np.any(np.linalg.eigvalsh(cov) <= 0):
-        return dict(result, reason="invalid_covariance")
-    error = float(np.sqrt(cov[1, 1]))
-    scale_error = float(np.sqrt(cov[2, 2]))
-    result.update(mpv=float(par[1]), error=error, scale_error=scale_error)
-    if par[2] > width or error > width or scale_error > width:
-        return dict(result, reason="unidentified_core_fit")
-    return dict(result, valid=True)
+    """Fit the unchanged Moyal core; reject unsupported fits before applying the 2-sigma allowance
+    (hepsimbench.stats.mpv_fit_hist)."""
+    return mpv_fit_hist(h, edges, lo_q, hi_q)
 
 
 def _hist_ratio_band(hf, hr, edges, q=(0.05, 0.95), min_ref=400):
-    """Binned-ratio check on fixed-edge histograms, rebinned to 20 bins over the reference's q-range."""
-    hf, hr = np.asarray(hf, float), np.asarray(hr, float)
-    result = {"max_abs_dev": None, "max_abs_dev_minus_2sigma": None, "chi2_ndf": None,
-              "nbins_used": 0, "valid": False, "reason": None}
-    if not _valid_hist(hf) or not _valid_hist(hr):
-        return dict(result, reason="invalid_or_empty_histogram")
-    cdf = np.cumsum(hr) / hr.sum()
-    lo_i, hi_i = int(np.searchsorted(cdf, q[0])), int(np.searchsorted(cdf, q[1])) + 1
-    groups = np.array_split(np.arange(lo_i, min(hi_i, len(hr))), 20)
-    rf = np.array([hf[g].sum() for g in groups if len(g)])
-    rr = np.array([hr[g].sum() for g in groups if len(g)])
-    ok = rr >= min_ref
-    result.update(nbins_used=int(ok.sum()), range=[float(edges[lo_i]), float(edges[min(hi_i, len(hr))])])
-    if not ok.any():
-        return dict(result, reason="no_populated_comparison_bins")
-    if np.any(rf[ok] == 0):
-        return dict(result, reason="empty_candidate_comparison_bin")
-    r = (rf[ok] / hf.sum()) / (rr[ok] / hr.sum())
-    err = r * np.sqrt(1 / rf[ok] + 1 / rr[ok])
-    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        chi2 = float(np.sum(((r - 1) / err) ** 2) / ok.sum())
-    if not np.isfinite(chi2):
-        return dict(result, reason="nonfinite_ratio_statistic")
-    return dict(result, valid=True, chi2_ndf=chi2, max_abs_dev=float(np.abs(r - 1).max()),
-                max_abs_dev_minus_2sigma=float(np.maximum(np.abs(r - 1) - 2 * err, 0).max()))
+    """Binned-ratio check on fixed-edge histograms, rebinned to 20 bins over the reference's q-range
+    (hepsimbench.stats.ratio_band_hist)."""
+    return ratio_band_hist(hf, hr, edges, q, 20, min_ref)
 
 
 def _within(value, limit):

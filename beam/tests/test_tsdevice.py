@@ -74,6 +74,10 @@ class Tube:
         dz = jnp.where(hi > lo, hi - lo, 1.0)
         return (jnp.linalg.norm(d, axis=1) * jnp.where(hi > lo, overlap / dz, 0.0))[:, None]
 
+    def columns_d(self, a, d):
+        """The float32 (relative-step) form: from a start point and the step increment."""
+        return self.columns(a, a + d)
+
 
 class Zero:
     max_field_t = 0.0
@@ -336,6 +340,90 @@ def test_float64_shortening_defaults(monkeypatch):
     assert dev.SHRINK_LEVELS_F64 == dev.SHRINK_LEVELS_F32 == (0.3, 0.015625, 0.00390625)
     monkeypatch.setattr(dev, "SHRINK_LEVELS", (0.3, 0.25, 0.00390625))
     assert dev.shrink_levels() == (0.3, 0.25, 0.00390625)
+
+
+def _host(state):
+    return state._replace(**{k: np.asarray(v) for k, v in state._asdict().items()})
+
+
+@pytest.mark.parametrize("p", [20.0, 100.0])
+def test_float32_scope_matches_the_former_process_switch(p):
+    """A float32 TS run in precision_scope gives exactly the arrays the former process-wide x64-off switch
+    (set_dtype("float32")) gave, in the same dtypes, and leaves the process flag on (the hepsimkernels precision
+    contract) for every other stage of the process. p = 20 MeV/c ranges out in the slab; 100 MeV/c crosses it
+    (loss sampling and scattering kicks)."""
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.1)
+    assert jax.config.jax_enable_x64
+    with dev.precision_scope("float32"):
+        assert not jax.config.jax_enable_x64
+        scoped = _host(_run(Tube(slab=20.0), 13, p, n=64, settings=settings))
+    keep = jax.config.jax_enable_x64
+    assert keep
+    jax.config.update("jax_enable_x64", False)     # the former set_dtype("float32")
+    try:
+        former = _host(_run(Tube(slab=20.0), 13, p, n=64, settings=settings))
+    finally:
+        jax.config.update("jax_enable_x64", keep)
+    assert scoped.x.dtype == np.float32 and scoped.pdg.dtype == np.int32
+    for name in dev.TSState._fields:
+        a, b = getattr(scoped, name), getattr(former, name)
+        assert a.dtype == b.dtype, name
+        np.testing.assert_array_equal(a, b, err_msg=name)
+
+
+def test_float64_scope_is_the_default_run():
+    """precision_scope("float64") changes nothing: x64 is already on for the process."""
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.1)
+    plain = _host(_run(Tube(slab=20.0), 13, 100.0, n=64, settings=settings))
+    with dev.precision_scope("float64"):
+        scoped = _host(_run(Tube(slab=20.0), 13, 100.0, n=64, settings=settings))
+    assert plain.x.dtype == np.float64
+    for name in dev.TSState._fields:
+        np.testing.assert_array_equal(getattr(scoped, name), getattr(plain, name), err_msg=name)
+
+
+def test_precision_scope_and_chain_dtype():
+    """Only float32 and float64 chains; a chain runs in float64 unless built otherwise; the scope is undone."""
+    with pytest.raises(ValueError):
+        dev.precision_scope("bfloat16")
+    with pytest.raises(ValueError):
+        dev.build_chain(None, None, None, None, dtype="float16")
+    assert dev.Chain(None, None, None, None).dtype == "float64"
+    assert not hasattr(dev, "set_dtype")
+    assert jax.config.jax_enable_x64
+
+
+@pytest.mark.parametrize("dtype,fdt,idt", [("float32", np.float32, np.int32), ("float64", np.float64, np.int64)])
+def test_chain_entry_points_run_in_the_chain_scope(monkeypatch, dtype, fdt, idt):
+    """run_chain, run_ds_only and bench_prepare enter precision_scope(chain.dtype): both stages see the chain's x64
+    setting and float dtype, and bench inputs land on the device in the chain's dtypes; the flag is back on after."""
+    seen = []
+
+    def fake_ts(chunk, geom, x, p, t, pdg, key, pool=None, tail=None):
+        seen.append(("ts", jax.config.jax_enable_x64, dev._fdt()))
+        n, f = len(pdg), dev._fdt()
+        vec, sca, idx = jnp.zeros((n, 3), f), jnp.zeros(n, f), jnp.zeros(n, jnp.int32)
+        return dev.TSState(x=vec, p=vec, t=sca, pdg=jnp.asarray(pdg), fate=jnp.full(n, dev.DS), path=sca,
+                           remaining=sca, decayed=idx, steps=idx, hist=jnp.zeros((n, 0), f), mpath=jnp.zeros((n, 0), f),
+                           waits=idx)
+
+    def fake_ds(chunk, prm, x, p3, t, q, tau_max, enter, key, min_bucket=256):
+        seen.append(("ds", jax.config.jax_enable_x64, dev._fdt(), jnp.asarray(tau_max).dtype))
+        return "ds"
+
+    monkeypatch.setattr(dev, "transport_ts", fake_ts)
+    monkeypatch.setattr(dev, "transport_ds", fake_ds)
+    chain = dev.Chain(None, None, None, None, dtype=dtype)
+    x64 = dtype == "float64"
+    x, p, t, pdg = np.zeros((4, 3)), np.ones((4, 3)), np.zeros(4), np.full(4, 13)
+    dev.run_chain(chain, x, p, t, pdg)
+    dev.run_ds_only(chain, x, p, t, pdg, np.ones(4, bool))
+    assert seen == [("ts", x64, fdt), ("ds", x64, fdt, fdt), ("ds", x64, fdt, fdt)]
+    assert jax.config.jax_enable_x64
+    ref = {"x": np.arange(12.0).reshape(4, 3), "p": np.ones((4, 3)), "t": np.arange(4.0), "pdg": np.arange(4)}
+    monkeypatch.setattr(dev, "_bench_resident", lambda: (ref, chain))
+    _, data = dev.bench_prepare(6)
+    assert [a.dtype for a in data] == [fdt, fdt, fdt, idt]
 
 
 def test_load_references_and_stream_split(tmp_path, monkeypatch):

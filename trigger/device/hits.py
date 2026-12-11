@@ -18,7 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from trkfastsim.reco.hitreco import CENTRAL_WIRE_POS, EBIN, ERRFAC, FLAG, SLFAC, WBUF, unique_straw
-from trkfastsim.reco.hitreco_jax import bucket
+from hepsimkernels.device.shapes import bucket
 
 from . import exact
 from .exact import g as _g, m as _m

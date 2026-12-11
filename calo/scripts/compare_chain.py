@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+from hepsimbench.paired import bootstrap
 
 from calofastsim import stockio
 from calofastsim.chain import run_chain
@@ -65,19 +66,15 @@ def cluster_metrics(e, tail=10.0):
 
 
 def bootstrap_diff(fe, se, n_boot=200, seed=7):
-    """Paired event bootstrap of fast - stock for peak, width and low-tail fraction."""
-    rng = np.random.default_rng(seed)
+    """Paired event bootstrap of fast - stock for peak, width and low-tail fraction (hepsimbench.paired.bootstrap)."""
     keys = ("peak", "width", "low_tail", "core_median", "core_halfwidth_16_84")
     base = {k: cluster_metrics(fe)[k] - cluster_metrics(se)[k] for k in keys}
-    samples = {k: [] for k in base}
-    for _ in range(n_boot):
-        i = rng.integers(0, fe.size, fe.size)
-        try:
-            mf, ms = cluster_metrics(fe[i]), cluster_metrics(se[i])
-        except (RuntimeError, ValueError, TypeError):
-            continue
-        for k in base:
-            samples[k].append(mf[k] - ms[k])
+
+    def diff(i):
+        mf, ms = cluster_metrics(fe[i]), cluster_metrics(se[i])
+        return {k: mf[k] - ms[k] for k in keys}
+    reps = bootstrap(diff, fe.size, n_boot, seed)
+    samples = {k: [r[k] for r in reps] for k in keys}
     return {k: {"diff": float(base[k]), "err": float(np.std(samples[k])), "n_boot": len(samples[k])} for k in base}
 
 

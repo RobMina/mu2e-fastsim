@@ -26,6 +26,7 @@ time and distance cuts are not applied (one muon: hits in time, neighbouring cou
 """
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -278,8 +279,78 @@ def _candidates(gi, layer, pe, tt, vv, thr_x, chain, feb, cfg, ng, nmax):
     return rows
 
 
+_GOLD = np.uint64(0x9E3779B97F4A7C15)
+_MIX1, _MIX2 = np.uint64(0xBF58476D1CE4E5B9), np.uint64(0x94D049BB133111EB)
+
+
+def _mix(x):
+    """splitmix64 finaliser of uint64 values (wrapping arithmetic)."""
+    x = np.asarray(x, np.uint64)
+    with np.errstate(over="ignore"):
+        x = x + _GOLD
+        x = (x ^ (x >> np.uint64(30))) * _MIX1
+        x = (x ^ (x >> np.uint64(27))) * _MIX2
+    return x ^ (x >> np.uint64(31))
+
+
+def track_keys(origin, direction, p):
+    """uint64 key per track from its own state (origin, direction, p as float64 bits): the same track gets the same key
+    in any sample or subset of it (time_window_factor key_g). Exact duplicate rows share a key (and so their samples),
+    and a state rounded to float32 elsewhere is another key."""
+    cols = [np.asarray(origin, np.float64)[:, j] for j in range(3)] + \
+        [np.asarray(direction, np.float64)[:, j] for j in range(3)] + [np.asarray(p, np.float64)]
+    h = np.full(len(cols[-1]), np.uint64(0x243F6A8885A308D3))
+    for c in cols:
+        h = _mix(h ^ np.ascontiguousarray(c).view(np.uint64))
+    return h
+
+
+def name_salts(names):
+    """uint64 salt per sector name (p_miss timing "salt"): a coincidence group's samples are keyed by its track and
+    the name of its first sector, which does not move when a design adds or renumbers sectors."""
+    return np.array([int.from_bytes(hashlib.sha256(str(n).encode()).digest()[:8], "little") for n in names],
+                    np.uint64)
+
+
+def _keyed_uniform(key, stream, shape):
+    """Uniforms in (0, 1] [len(key), *shape] (1 only when rounding: about 2^-53): element (i, j0, j1, ..) from key i, the stream and the indices at fixed
+    bit strides (20 bits per trailing index, so a group's draws do not depend on how wide the array is)."""
+    ctr = np.zeros(shape, np.uint64)
+    for ax, n_ in enumerate(shape):
+        if n_ >= 1 << 20:
+            raise ValueError("keyed random numbers: at most 2^20 per index")
+        sh = [1] * len(shape)
+        sh[ax] = n_
+        ctr = ctr | (np.arange(n_, dtype=np.uint64).reshape(sh) << np.uint64(20 * (len(shape) - 1 - ax)))
+    base = _mix(np.asarray(key, np.uint64) ^ _mix(np.uint64(stream)))
+    h = _mix(base.reshape((-1,) + (1,) * len(shape)) ^ _mix(ctr))
+    return ((h >> np.uint64(11)).astype(np.float64) + 0.5) * 2.0 ** -53
+
+
+def _keyed_normal(key, stream, shape):
+    """Standard normals [len(key), *shape] (Box-Muller on two keyed uniform streams)."""
+    u1 = _keyed_uniform(key, 2 * stream, shape)
+    u2 = _keyed_uniform(key, 2 * stream + 1, shape)
+    return np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2)
+
+
+TIME_WINDOW_BACKENDS = ("numpy", "jax", "auto")
+_JAX = []
+
+
+def jax_available():
+    """JAX imports (the "auto" backends fall back to numpy when it does not)."""
+    if not _JAX:
+        try:
+            import jax  # noqa: F401
+            _JAX.append(True)
+        except Exception:
+            _JAX.append(False)
+    return _JAX[0]
+
+
 def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g, k_g, window_g, cfg, feb=None,
-                       chain=None):
+                       chain=None, key_g=None, backend="numpy"):
     """P(k-of-N coincidence with the time window) / P(the same without it), per group [ng] (float64).
 
     gi, layer [m]: group index and layer of every crossing; pe_sides, t_sides, var_sides [m, 2]: expected PE, arrival
@@ -294,7 +365,19 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     side given the track; the FEB phase is common to both ends (one FEB reads both sides), so the union over sides is
     taken per time sample. Hit patterns are summed exactly (2^N), the times sampled (cfg.n_samples, common random
     numbers). A side whose candidate times fit in the window by cfg.screen_sigma sigma always passes, and a group
-    whose sides all pass gets exactly 1. The ratio keeps the k-of-N model's own layer rule (either end) in P_coinc."""
+    whose sides all pass gets exactly 1. The ratio keeps the k-of-N model's own layer rule (either end) in P_coinc.
+    key_g [ng] uint64 (track_keys of each group's track): each group's time samples come from its key and cfg.seed
+    alone, so a group gets the same samples in any batch and in every design (a subset rescore reproduces the full
+    one: common random numbers). p_miss salts key_g per group (name_salts of the group's first sector), so the groups
+    of one track draw independent samples; sub-tracks of one line share them. None: one cfg.seed stream over the
+    groups in batch order.
+    backend "jax": the samples (with keys), the window search and the pattern sum on the device (timewindow_jax; the
+    factor equal up to float rounding, and batch-independent with keys); "auto": jax when JAX is installed, else numpy.
+    """
+    if backend not in TIME_WINDOW_BACKENDS:
+        raise ValueError(f"time window backend {backend!r}: expected one of {TIME_WINDOW_BACKENDS}")
+    if backend == "auto":
+        backend = "jax" if jax_available() else "numpy"
     f = np.ones(ng)
     if not len(gi) or ng == 0:
         return f
@@ -360,6 +443,13 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     bits = ((B[:, None] >> np.arange(nmax)) & 1).astype(bool)                # [P, N]
     pop = bits.sum(1)
     k = np.asarray(k_g, np.int64)
+    # up to 6 layers: the patterns that pass for a window holding layer set M, as a 64-bit set, TB[k, M]
+    TB = PB = None
+    if P <= 64 and len(k) and k.min() >= 1:
+        PB = np.arange(P, dtype=np.uint64)
+        n_in = pop[B[:, None] & B[None, :]]                                    # [M, pattern]
+        TB = np.stack([np.bitwise_or.reduce(np.where(n_in >= kk, np.uint64(1) << PB[None, :], np.uint64(0)), axis=1)
+                       for kk in range(int(k.max()) + 1)])                     # [k, M]
     rng = np.random.default_rng(cfg.seed)
     S_ = int(cfg.n_samples)
     # per side: candidate slots per group in todo
@@ -378,6 +468,10 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
         slots.append(dict(sel=sel, pos=pos, slot=slot, K=int(slot.max()) + 1 if len(sel) else 1))
     Kmax = max(s_["K"] for s_ in slots if s_ is not None)
     chunk = max(1, int(2_000_000 // (S_ * P * max(Kmax, nmax))))
+    if backend == "jax":                      # the device buckets the groups by their own candidate count
+        from . import timewindow_jax as TJ
+        if key_g is not None:                 # keyed: host chunks only bound the host arrays [c, K, KF]; unkeyed keeps
+            chunk = max(1, int(TJ.ELEMENTS // (4 * S_ * Kmax)))   # numpy's chunks (its rng stream is drawn per chunk)
     # FEB slot per (todo position, FEB)
     fx = np.flatnonzero(np.isin(gi, todo))
     fpos = np.searchsorted(todo, gi[fx])
@@ -387,13 +481,32 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     fslot_of_x = np.full(len(gi), -1, np.int64)
     fslot_of_x[fx] = finv.ravel() - ffirst[fpos]
     KF = int(fslot_of_x[fx].max()) + 1 if len(fx) else 1
+    # FEB members of the todo candidates per side, by todo position (stable: the candidates' member order)
+    if phase > 0:
+        for sd in (0, 1):
+            c, sl = C[sd], slots[sd]
+            if c is None or sl is None:
+                continue
+            cpos = np.full(len(c["g"]), -1, np.int64)
+            cslot = np.full(len(c["g"]), -1, np.int64)
+            cpos[sl["sel"]], cslot[sl["sel"]] = sl["pos"], sl["slot"]
+            mm = cpos[c["mc"]] >= 0
+            o_ = np.argsort(cpos[c["mc"][mm]], kind="stable")
+            sl.update(m_pos=cpos[c["mc"][mm]][o_], m_slot=cslot[c["mc"][mm]][o_],
+                      m_f=fslot_of_x[c["mx"][mm]][o_], m_w=c["mw"][mm][o_])
     for a in range(0, len(todo), chunk):
         g = todo[a:a + chunk]
         nc = len(g)
-        U = rng.random((nc, S_, KF)) * phase if phase > 0 else np.zeros((nc, S_, KF))
+        if key_g is None:
+            U = rng.random((nc, S_, KF)) * phase if phase > 0 else np.zeros((nc, S_, KF))
+            zall = rng.standard_normal((nc, S_, 2, Kmax))
+        else:
+            kk = _mix(np.asarray(key_g, np.uint64)[g] ^ _mix(np.uint64(cfg.seed)))
+            if backend != "jax":                      # jax: drawn on the device per group (window_q_keyed)
+                U = _keyed_uniform(kk, 0, (S_, KF)) * phase if phase > 0 else np.zeros((nc, S_, KF))
+                zall = _keyed_normal(kk, 1, (S_, 2, Kmax))
         q_win = np.zeros((nc, S_, 2))
         p_now = np.zeros((nc, 2))
-        zall = rng.standard_normal((nc, S_, 2, Kmax))
         for side in (0, 1):
             ps = p[g, :, side]                                                   # [c, N]
             pb = np.where(bits[None], ps[:, None, :], 1.0 - ps[:, None, :]).prod(2)   # [c, P]
@@ -412,29 +525,71 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
             lay[cp, cs] = c["l"][ci]
             T = np.zeros((nc, K)); S = np.zeros((nc, K))
             T[cp, cs] = c["T"][ci]; S[cp, cs] = c["S"][ci]
-            # FEB weights per candidate: A [c, K, KF]
-            A = np.zeros((nc, K, KF))
             if phase > 0:
-                inv_slot = np.full(len(c["g"]), -1, np.int64)
-                inv_slot[ci] = cs
-                mm = inv_slot[c["mc"]] >= 0
-                mc, mx, mw = c["mc"][mm], c["mx"][mm], c["mw"][mm]
-                mpos = np.searchsorted(todo, gi[mx]) - a
-                ok_ = (mpos >= 0) & (mpos < nc)
-                np.add.at(A, (mpos[ok_], inv_slot[mc[ok_]], fslot_of_x[mx[ok_]]), mw[ok_])
-            ts = T[:, None, :] + S[:, None, :] * zall[:, :, side, :K] + np.einsum("csf,ckf->csk", U, A)   # [c, S, K]
-            ts = np.where(valid[:, None, :], ts, np.nan)
-            Wg = W[g][:, None, None, None]
-            inw = (ts[:, :, None, :] >= ts[:, :, :, None]) & (ts[:, :, None, :] <= ts[:, :, :, None] + Wg)  # [c,S,a,j]
-            lbit = (np.int64(1) << lay)                                          # [c, K]
-            mem = np.where(inw, lbit[:, None, None, :], 0)
-            mem = np.bitwise_or.reduce(mem, axis=3)                              # [c, S, a] layers in window
-            ok = np.zeros((nc, S_, P), bool)
-            for w in range(K):
-                cnt = pop[B[None, None, :] & mem[:, :, w, None]]
-                ok |= (valid[:, w, None, None] & bits.T[lay[:, w]][:, None, :]      # pattern holds the anchor
-                       & (cnt >= k[g][:, None, None]))
-            qs = np.einsum("cp,csp->cs", pb, ok.astype(np.float64))
+                m0, m1 = np.searchsorted(sl["m_pos"], a), np.searchsorted(sl["m_pos"], a + nc)
+                mp, ms, mf, mw = sl["m_pos"][m0:m1] - a, sl["m_slot"][m0:m1], sl["m_f"][m0:m1], sl["m_w"][m0:m1]
+            if backend == "jax" and key_g is not None:
+                A = np.zeros((nc, K, KF))                                                      # [c, K, KF]
+                if phase > 0:
+                    np.add.at(A, (mp, ms, mf), mw)
+                qs = TJ.window_q_keyed(kk, side, T, S, A, phase, lay, valid, W[g], k[g], pb, nmax, S_)
+                q_win[:, :, side] = np.where(safe[g, side, None], p_now[:, side, None], qs)
+                continue
+            ts = T[:, None, :] + S[:, None, :] * zall[:, :, side, :K]                               # [c, S, K]
+            if phase > 0:
+                # FEB phase of each candidate: the weighted phases of its member crossings' FEBs
+                key = mp * K + ms
+                if np.all(mw == 1.0) and np.bincount(key, minlength=nc * K).max(initial=0) <= 1:
+                    # one member of weight 1 per candidate: its FEB's phase (= the weighted sum below, exactly)
+                    fk = np.zeros(nc * K, np.int64)
+                    fk[key] = mf
+                    hk = np.zeros(nc * K, bool)
+                    hk[key] = True
+                    sh = np.take_along_axis(U, fk.reshape(nc, 1, K), axis=2)                         # [c, S, K]
+                    ts = ts + np.where(hk.reshape(nc, 1, K), sh, 0.0)
+                else:                                                                          # prism chains
+                    A = np.zeros((nc, K, KF))                                                  # [c, K, KF]
+                    np.add.at(A, (mp, ms, mf), mw)
+                    ts = ts + np.einsum("csf,ckf->csk", U, A)
+            if backend == "jax":
+                qs = TJ.window_q(np.where(valid[:, None, :], ts, np.nan), lay, valid, W[g], k[g], pb, nmax)
+                q_win[:, :, side] = np.where(safe[g, side, None], p_now[:, side, None], qs)
+                continue
+            # a sample whose candidates all lie within the window passes as without it (qs = p_now): the earliest
+            # candidate of a pattern's layers anchors a combination that holds a candidate of every one of them (a
+            # layer with p > 0 always has one). Only the other samples need the combination search.
+            # the same holds when the earliest candidate of every layer lies within the window (a window starting
+            # at the earliest of them then holds a candidate of every layer), which ignores later duplicates
+            Wc = W[g]
+            # candidates by (group, layer, rank in the layer): one scatter, one min
+            lc = c["l"][ci]
+            o_ = np.lexsort((cs, lc, cp))
+            key = cp[o_] * nmax + lc[o_]
+            rank = np.arange(len(o_)) - np.searchsorted(key, key)
+            tl = np.full((nc, nmax, int(rank.max()) + 1 if len(rank) else 1, S_), np.inf)
+            tl[cp[o_], lc[o_], rank] = ts.transpose(0, 2, 1)[cp[o_], cs[o_]]
+            first = tl.min(2).transpose(0, 2, 1)                                     # [c, S, N]
+            has = np.isfinite(first)
+            spread = (np.where(has, first, -np.inf).max(2) - first.min(2))           # [c, S]; -inf: no candidate
+            qs = np.repeat(p_now[:, side, None], S_, axis=1)
+            bc, bs = np.nonzero((spread > Wc[:, None]) | (k[g] < 1)[:, None])
+            if len(bc):
+                tb = np.where(valid[bc], ts[bc, bs], np.nan)                         # [b, K]
+                inw = (tb[:, None, :] >= tb[:, :, None]) & (tb[:, None, :] <= tb[:, :, None] + Wc[bc][:, None, None])
+                lbit = (np.int64(1) << lay)[bc]                                      # [b, K]
+                mem = np.bitwise_or.reduce(np.where(inw, lbit[:, None, :], 0), axis=2)   # [b, a] layers in window
+                if TB is not None:
+                    # a pattern passes iff some window holds candidates of >= k of its layers (the earliest such
+                    # candidate of a pattern layer then anchors one): OR of the passing-pattern sets of the windows
+                    okb = np.bitwise_or.reduce(TB[k[g][bc][:, None], mem], axis=1)            # [b] uint64
+                    ok = ((okb[:, None] >> PB[None, :]) & np.uint64(1)).astype(np.float64)  # [b, P]
+                else:
+                    ok = np.zeros((len(bc), P), bool)
+                    kb = k[g][bc][:, None]
+                    for w in range(K):
+                        cnt = pop[B[None, :] & mem[:, w, None]]
+                        ok |= valid[bc, w, None] & bits.T[lay[bc, w]] & (cnt >= kb)  # pattern holds the anchor
+                qs[bc, bs] = np.einsum("bp,bp->b", pb[bc], ok.astype(np.float64))
             q_win[:, :, side] = np.where(safe[g, side, None], p_now[:, side, None], qs)
         num = (1.0 - (1.0 - q_win[..., 0]) * (1.0 - q_win[..., 1])).mean(1)
         den = 1.0 - (1.0 - p_now[:, 0]) * (1.0 - p_now[:, 1])
@@ -442,10 +597,9 @@ def time_window_factor(gi, layer, pe_sides, t_sides, var_sides, ng, nmax, thr_g,
     return f
 
 
-def finder_positions(dg, bars):
-    """Hit positions of the stock finder for designed bars: (x, y) = the counter centre along the width and the
-    thickness direction, in Mu2e coordinates of the sector's stock axes (CrvCoincidenceFinder uses the world
-    components); a tilted module uses its own (rotated) width and thickness axes with the same signs."""
+def finder_axes(dg, bars):
+    """The finder's (x, y) axes per bar [m, 3] each: the sector's width and thickness unit vectors with the signs of
+    its stock axes (finder_positions)."""
     bars = np.asarray(bars, np.int64)
     th = np.radians(dg.design.tilt_deg)
     A = dg.axes[dg.sector[bars]]                              # rows n_t, g_t, l (tilted)
@@ -453,13 +607,90 @@ def finder_positions(dg, bars):
     g0 = np.sin(th) * A[:, 0] + np.cos(th) * A[:, 1]
     sn = np.sign(n0[np.arange(len(bars)), np.abs(n0).argmax(1)])
     sg = np.sign(g0[np.arange(len(bars)), np.abs(g0).argmax(1)])
+    return sg[:, None] * A[:, 1], sn[:, None] * A[:, 0]
+
+
+def finder_positions(dg, bars):
+    """Hit positions of the stock finder for designed bars: (x, y) = the counter centre along the width and the
+    thickness direction, in Mu2e coordinates of the sector's stock axes (CrvCoincidenceFinder uses the world
+    components); a tilted module uses its own (rotated) width and thickness axes with the same signs."""
+    bars = np.asarray(bars, np.int64)
+    ax, ay = finder_axes(dg, bars)
     c = dg.center[bars]
-    return np.einsum("mi,mi->m", c, sg[:, None] * A[:, 1]), np.einsum("mi,mi->m", c, sn[:, None] * A[:, 0])
+    return np.einsum("mi,mi->m", c, ax), np.einsum("mi,mi->m", c, ay)
+
+
+SLOPE_TESTS = ("stock", "line")   # finder_factor slope_test
+LINE_TOL_MM = 1e-6                 # _line_ok: rounding allowance on the counters' half widths (a grazing crossing)
+
+
+def finder_half_extents(dg, bars):
+    """Half extents (hx, hy) [m] of designed bars along the finder's x (width) and y (thickness) axes: the bar box's
+    half lengths, which are local (thickness, width, length) along the sector's rows of dg.axes, projected on each
+    axis (sum_j h_j |A_j . a|): the half width and half thickness for rectangular counters, tilted or not (the finder
+    axes are the tilted width and thickness axes); the bounding box's extent for prisms."""
+    bars = np.asarray(bars, np.int64)
+    ax, ay = finder_axes(dg, bars)
+    h = np.abs(np.asarray(dg.halflen, np.float64)[bars])
+    A = np.asarray(dg.axes, np.float64)[dg.sector[bars]]     # [m, 3 local rows, 3 Mu2e]
+    return (np.einsum("mj,mj->m", h, np.abs(np.einsum("mji,mi->mj", A, ax))),
+            np.einsum("mj,mj->m", h, np.abs(np.einsum("mji,mi->mj", A, ay))))
+
+
+def _line_ok(gid, x, y, hx, hy, lo, hi, ng):
+    """Per group (rows sorted by group, then layer; one row per hit layer): True if one straight line x = a + b y
+    crosses every hit counter (the box x +- hx, y +- hy around each hit position) with its slope b in [lo, hi].
+    The slope test of a finder that reads the counters' positions and sizes, so a straight muon passes whatever the
+    layers' relative positions; it replaces the stock consecutive-slope window and spread tests (_combination_ok), whose
+    quantisation (a hit counter's centre is up to half a width from the track) depends on the layer pattern.
+    A line crosses counter i iff |x_i - a - b y_i| <= hx_i + |b| hy_i; one a serves every counter iff every pair
+    (i, j) satisfies |dx - b dy| <= (hx_i + hx_j) + |b| (hy_i + hy_j) (dx, dy = j minus i), linear in b on each
+    side of zero, so the slopes allowed are at most two intervals (b >= 0, b <= 0), intersected with [lo, hi].
+    Counters of different layers must not overlap in y (|dy| > hy_i + hy_j); thicker overlaps are clipped to 0.9 |dy|.
+    Groups with one layer pass. lo/hi per group."""
+    gid = np.asarray(gid, np.int64)
+    ok = np.ones(ng, bool)
+    if len(gid) < 2:
+        return ok
+    n_g = np.bincount(gid, minlength=ng)
+    start = np.r_[0, np.cumsum(n_g)[:-1]]
+    pos = np.arange(len(gid)) - start[gid]
+    ii, jj = [], []
+    for d in range(1, int(n_g.max())):                         # every pair (i, i + d) inside a group
+        i = np.flatnonzero(pos + d < n_g[gid])
+        ii.append(i)
+        jj.append(i + d)
+    if not ii:
+        return ok
+    i, j = np.concatenate(ii), np.concatenate(jj)
+    pg = gid[i]
+    dx, dy = x[j] - x[i], y[j] - y[i]
+    sgn = np.where(dy < 0, -1.0, 1.0)                           # orient each pair so that dy > 0
+    dx, dy = dx * sgn, dy * sgn
+    H = hx[i] + hx[j] + LINE_TOL_MM
+    T = np.minimum(hy[i] + hy[j], 0.9 * dy)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        lo_p, hi_p = (dx - H) / (dy + T), (dx + H) / (dy - T)  # b >= 0
+        lo_n, hi_n = (dx - H) / (dy - T), (dx + H) / (dy + T)  # b <= 0
+    bad = ~(dy > 0)                                             # two hits in one plane: no slope constraint
+    lo_p, lo_n = np.where(bad, -np.inf, lo_p), np.where(bad, -np.inf, lo_n)
+    hi_p, hi_n = np.where(bad, np.inf, hi_p), np.where(bad, np.inf, hi_n)
+    Lp, Up = np.maximum(np.full(ng, 0.0), lo), np.full(ng, np.inf)
+    Ln, Un = np.full(ng, -np.inf), np.minimum(np.full(ng, 0.0), hi)
+    np.maximum.at(Lp, pg, lo_p)
+    np.minimum.at(Up, pg, hi_p)
+    np.maximum.at(Ln, pg, lo_n)
+    np.minimum.at(Un, pg, hi_n)
+    Up, Ln = np.minimum(Up, hi), np.maximum(Ln, lo)
+    has = n_g > 1
+    ok[has] = ((Lp <= Up) | (Ln <= Un))[has]
+    return ok
 
 
 def _slope_ok(gid, x, y, lo, hi, msd, ng):
     """Per group (rows sorted by group, then layer; one row per hit layer): consecutive slopes dx/dy all in [lo, hi]
-    with spread <= msd (the stock pairwise slope-difference test). Groups with one layer pass. lo/hi/msd per group."""
+    with spread <= msd (the stock pairwise slope-difference test). Groups with one layer pass. lo/hi/msd per group.
+    rect_finder "most_lit" (finder_factor)."""
     ok = np.ones(ng, bool)
     same = gid[1:] == gid[:-1]
     if not same.any():
@@ -474,43 +705,239 @@ def _slope_ok(gid, x, y, lo, hi, msd, ng):
     return ok & ~((smax - smin) > msd)
 
 
-def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min_pe, prism_positions="weighted"):
+FINDER_MAX_HITS = 8        # _combination_ok: candidate hits kept per (group, layer, side), the most-lit first
+_COMBO_CHUNK = 1 << 22     # _combination_ok: combinations per chunk of groups; a k-layer search keeps at most
+                           # _COMBO_CHUNK ** (1 / k) hits per layer (8 hits up to k = 7)
+
+
+def _combination_ok(gid, layer, x, y, lo, hi, msd, m, ng, nmax):
+    """Offline's CrvCoincidenceFinder::checkCombination over every combination, per group [ng] bool.
+
+    gid, layer, x, y [r]: the candidate hits of one read-out side (any number per (group, layer); the first
+    FINDER_MAX_HITS of each in row order are used, so pass them most-lit first). m [ng]: the combination size (k layers;
+    checkCoincidence tries every k-of-4 layer subset and one hit per layer in it; a larger passing set implies a
+    passing k-subset, since a slope across skipped layers is a weighted mean of the consecutive slopes it spans).
+    A combination passes if its consecutive slopes dx/dy (layers in increasing order) are in [lo, hi] and their
+    spread is <= msd (lo, hi, msd per group). Groups with hits in fewer than m layers fail; with m <= 1 a group
+    passes if it has a hit."""
+    gid = np.asarray(gid, np.int64)
+    layer = np.asarray(layer, np.int64)
+    ok = np.zeros(ng, bool)
+    if not len(gid):
+        return ok
+    key = gid * nmax + layer
+    order = np.argsort(key, kind="stable")
+    k_o = key[order]
+    start = np.r_[True, k_o[1:] != k_o[:-1]]
+    first = np.maximum.accumulate(np.where(start, np.arange(len(k_o)), 0))
+    slot = np.arange(len(k_o)) - first
+    keep = slot < FINDER_MAX_HITS
+    order, slot = order[keep], slot[keep]
+    has = np.zeros((ng, nmax), bool)
+    has[gid[order], layer[order]] = True
+    ncl = has.sum(1)
+    m = np.broadcast_to(np.asarray(m, np.int64), (ng,))
+    ok[(ncl >= 1) & (m <= 1)] = True
+    todo = np.flatnonzero((m >= 2) & (ncl >= m))
+    if not len(todo):
+        return ok
+    pos = np.full(ng, -1)                  # the groups to search, compacted
+    pos[todo] = np.arange(len(todo))
+    r = pos[gid[order]] >= 0
+    order, slot = order[r], slot[r]
+    C = int(slot.max()) + 1
+    t = pos[gid[order]]
+    X = np.full((len(todo), nmax, C), np.nan)
+    Y = np.full((len(todo), nmax, C), np.nan)
+    X[t, layer[order], slot] = np.asarray(x, np.float64)[order]
+    Y[t, layer[order], slot] = np.asarray(y, np.float64)[order]
+    lo, hi, msd = (np.broadcast_to(np.asarray(v, np.float64), (ng,))[todo] for v in (lo, hi, msd))
+    has, m_t, ok_t = has[todo], m[todo], np.zeros(len(todo), bool)
+    more = np.isfinite(X[:, :, 1:]).any((1, 2))
+    for cu in sorted({1, C}):              # the most-lit hits first (cheap), every hit only where they fail
+        for mm in np.unique(m_t):
+            gm = np.flatnonzero((m_t == mm) & ~ok_t & (more if cu > 1 else True))
+            _combination_search(ok_t, gm, has, X[:, :, :cu], Y[:, :, :cu], lo, hi, msd, int(mm), nmax)
+    ok[todo] = ok_t
+    return ok
+
+
+def _combination_search(ok, gm, has, X, Y, lo, hi, msd, mm, nmax):
+    """_combination_ok's search for groups gm (all with combination size mm): sets ok[g] where some mm-layer subset
+    and one hit per layer pass (ok, has [n, nmax], X, Y [n, nmax, C] (NaN = no hit), lo, hi, msd [n])."""
+    from itertools import combinations
+    C = min(X.shape[2], max(1, int(_COMBO_CHUNK ** (1.0 / mm))))   # combinations per group <= _COMBO_CHUNK: beyond
+    X, Y = X[:, :, :C], Y[:, :, :C]                                 # it only the most-lit hits of each layer
+    step = max(1, _COMBO_CHUNK // C ** mm)
+    for subset in combinations(range(nmax), mm):
+        sub = gm[has[gm][:, list(subset)].all(1) & ~ok[gm]]
+        for c0 in range(0, len(sub), step):
+            g = sub[c0:c0 + step]
+            lo_, hi_ = lo[g], hi[g]
+            good = smin = smax = None
+            for d in range(mm - 1):
+                la, lb = subset[d], subset[d + 1]
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    s = (X[g, lb][:, None, :] - X[g, la][:, :, None]) / (Y[g, lb][:, None, :] - Y[g, la][:, :, None])
+                w = (s >= lo_[:, None, None]) & (s <= hi_[:, None, None])            # NaN (no hit) fails
+                shape = (len(g),) + (1,) * d + (C, C)
+                s, w = s.reshape(shape), w.reshape(shape)
+                if good is None:
+                    good, smin, smax = w, s, s
+                else:
+                    good = good[..., None] & w
+                    smin = np.minimum(smin[..., None], s)
+                    smax = np.maximum(smax[..., None], s)
+            good = good & ((smax - smin) <= msd[g].reshape((-1,) + (1,) * (good.ndim - 1)))
+            ok[g] |= good.reshape(len(g), -1).any(1)
+
+
+RECT_FINDER = ("any", "most_lit")    # finder_factor rect_finder: Offline's search (_combination_ok), or the most-lit
+                                     # counter of each layer (_slope_ok)
+ANY_MAX_COMBINATIONS = 20000     # _any_combination: combinations tried before it gives up (returns None)
+
+
+def _any_combination(xs, ys, k, lo, hi, msd):
+    """Offline's CrvCoincidenceFinder search for one group, one hit at a time (a scalar reference for tests;
+    finder_factor uses the vectorised _combination_ok): some subset of >= k layers and one candidate hit per layer
+    whose consecutive slopes are in [lo, hi] with spread <= msd. xs, ys: per layer (in layer order) the candidates.
+    None if more than ANY_MAX_COMBINATIONS combinations would be needed."""
+    import itertools
+    n = len(xs)
+    tried = 0
+    for size in range(n, max(int(k), 1) - 1, -1):
+        for sub in itertools.combinations(range(n), size):
+            for pick in itertools.product(*(range(len(xs[i])) for i in sub)):
+                tried += 1
+                if tried > ANY_MAX_COMBINATIONS:
+                    return None
+                px = [xs[i][j] for i, j in zip(sub, pick)]
+                py = [ys[i][j] for i, j in zip(sub, pick)]
+                sl = [(px[a + 1] - px[a]) / (py[a + 1] - py[a]) for a in range(size - 1)]
+                if all(lo <= v <= hi for v in sl) and (not sl or max(sl) - min(sl) <= msd):
+                    return True
+    return False
+
+
+def finder_factor(grp, layer, bar, pe_sides, dg, groups, k_grp, lo, hi, msd, min_pe, prism_positions="weighted",
+                  x_corr=None, slope_test="stock", thr=None, candidate_min_frac=None, rect_finder="any"):
     """Finder cuts the k-of-N rule leaves out, per (track, sector) group of `groups` (sorted keys of grp): the slope
-    test on the most-lit crossed counter of each layer (if it fails and more than k layers are crossed, the first or
-    the last layer may be dropped, as the finder may choose k of N) times P(cluster PE >= min_pe), Poisson about
-    the summed expected PE. lo, hi, msd, min_pe, k_grp per group. Returns the factor per group.
+    test times P(cluster PE >= min_pe), Poisson about the summed expected PE. lo, hi, msd, min_pe, k_grp per group.
+    Returns the factor per group.
+    slope_test "stock": Offline's CrvCoincidenceFinder (filterHits per read-out side, checkCoincidence,
+    checkCombination): per side, the finder's hits are the crossed counters whose end has at least candidate_min_frac
+    x the layer's PE threshold thr (the most-lit end of the layer always counts; the time-window model's
+    candidates, TimeWindowConfig.candidate_min_frac, default when None), at their counter centres; the group passes if
+    on either side some k-layer subset (any layers, not only dropping the first or the last; all its layers with light
+    if fewer than k) with one hit per layer has consecutive slopes dx/dy in [lo, hi] and spread <= msd
+    (_combination_ok); a side with hits in fewer layers fails. thr: None (every crossed counter
+    with light at that end is a hit), [ng] or [ng, N] per group (and layer).
+    slope_test "line": one straight line through the most-lit crossed counter of each layer (if it fails and more
+    than k layers are crossed, the first or the last layer may be dropped), its slope in [lo, hi] (_line_ok: the slope
+    cut of a finder that uses the counters' positions and sizes, for designs whose layers do not step uniformly; msd,
+    thr and x_corr are not used).
     Triangular prisms (no stock finder exists for them): a track crosses several prisms per layer, so the layer's hit
-    position is the PE-weighted mean of their centres (prism_positions "weighted", as prism detectors reconstruct
-    it); "most_lit" keeps the stock rule (diagnostic: its position jumps between prisms and fails the slope cut)."""
+    position is the PE-weighted mean of their centres, one hit per layer (prism_positions "weighted", as prism
+    detectors reconstruct it); "most_lit" uses the most-lit prism of each layer as its one hit (diagnostic: its
+    position jumps between prisms and fails the slope cut). In a mixed geometry (swap.py) the rectangles keep their
+    own rule, and a group with a prism crossing takes the prisms' one hit per layer.
+    rect_finder (slope_test "stock"): "any" (default) is Offline's search above; "most_lit" is the earlier model, the
+    most-lit crossed counter of each layer (if it fails and more than k layers are crossed, the first or the last
+    layer may be dropped; _slope_ok), for every group, prisms included, and thr / candidate_min_frac are not used.
+    x_corr: None, or [nbars] mm subtracted from each counter's finder x before the slope tests (fom.finder_x_correction:
+    a finder that knows the design's per-layer shifts)."""
+    if slope_test not in SLOPE_TESTS:
+        raise ValueError(f"slope_test must be one of {SLOPE_TESTS}")
+    if rect_finder not in RECT_FINDER:
+        raise ValueError(f"rect_finder must be one of {RECT_FINDER}")
+    if slope_test == "line" and x_corr is not None:
+        raise ValueError("slope_test 'line' uses the counters' own positions: x_corr does not apply")
     gi = np.searchsorted(groups, np.asarray(grp, np.int64))
-    pet = np.asarray(pe_sides, np.float64).sum(1)
-    order = np.lexsort((-pet, np.asarray(layer), gi))
-    g_o, l_o = gi[order], np.asarray(layer)[order]
+    bar = np.asarray(bar)
+    layer = np.asarray(layer)
+    pes = np.asarray(pe_sides, np.float64)
+    pet = pes.sum(1)
+    order = np.lexsort((-pet, layer, gi))
+    g_o, l_o = gi[order], layer[order]
     first = np.r_[True, (g_o[1:] != g_o[:-1]) | (l_o[1:] != l_o[:-1])]
     rows = order[first]                                         # one crossing per (group, layer), by group, layer
-    x, y = finder_positions(dg, np.asarray(bar)[rows])
-    if dg.orient is not None and prism_positions == "weighted":
-        xa, ya = finder_positions(dg, np.asarray(bar))
-        gl = np.unique(np.stack([gi, np.asarray(layer)], 1), axis=0, return_inverse=True)[1].ravel()
+    x, y = finder_positions(dg, bar[rows])
+    prisms = dg.orient is not None and prism_positions == "weighted"
+    if prisms:
+        xa, ya = finder_positions(dg, bar)
+        gl = np.unique(np.stack([gi, layer], 1), axis=0, return_inverse=True)[1].ravel()
         w = np.maximum(pet, 1e-12)
         sw, sx = np.zeros(gl.max() + 1), np.zeros(gl.max() + 1)
         np.add.at(sw, gl, w)
         np.add.at(sx, gl, w * xa)
-        x = (sx / sw)[gl[rows]]
-        y = ya[rows]
+        tri = dg.triangle[np.asarray(bar)[rows]]      # mixed geometries (swap.py): rectangles keep the stock rule
+        x = np.where(tri, (sx / sw)[gl[rows]], x)
+        y = np.where(tri, ya[rows], y)
     elif prism_positions not in ("weighted", "most_lit"):
         raise ValueError("prism_positions must be 'weighted' or 'most_lit'")
+    if x_corr is not None:                                      # the same layer shift for every counter of a layer
+        x = x - np.asarray(x_corr, np.float64)[bar[rows]]
     g = gi[rows]
     ng = len(groups)
     nl = np.bincount(g, minlength=ng)
-    ok = _slope_ok(g, x, y, lo, hi, msd, ng)
-    start = np.r_[0, np.cumsum(nl)[:-1]]
-    is_first, is_last = np.zeros(len(g), bool), np.zeros(len(g), bool)
-    is_first[start[nl > 0]] = True
-    is_last[(start + nl - 1)[nl > 0]] = True
-    for drop in (is_first, is_last):
-        keep = ~drop
-        ok |= _slope_ok(g[keep], x[keep], y[keep], lo, hi, msd, ng) & (nl - 1 >= k_grp)
+    if slope_test == "line":
+        hx, hy = finder_half_extents(dg, bar[rows])
+
+        def test(keep):
+            return _line_ok(g[keep], x[keep], y[keep], hx[keep], hy[keep], lo, hi, ng)
+        ok = test(np.ones(len(g), bool))
+        start = np.r_[0, np.cumsum(nl)[:-1]]
+        is_first, is_last = np.zeros(len(g), bool), np.zeros(len(g), bool)
+        is_first[start[nl > 0]] = True
+        is_last[(start + nl - 1)[nl > 0]] = True
+        for drop in (is_first, is_last):
+            keep = ~drop
+            ok |= test(keep) & (nl - 1 >= k_grp)
+    elif rect_finder == "most_lit":
+        ok = _slope_ok(g, x, y, lo, hi, msd, ng)
+        start = np.r_[0, np.cumsum(nl)[:-1]]
+        is_first, is_last = np.zeros(len(g), bool), np.zeros(len(g), bool)
+        is_first[start[nl > 0]] = True
+        is_last[(start + nl - 1)[nl > 0]] = True
+        for drop in (is_first, is_last):
+            keep = ~drop
+            ok |= _slope_ok(g[keep], x[keep], y[keep], lo, hi, msd, ng) & (nl - 1 >= k_grp)
+    else:
+        nmax = int(layer.max()) + 1 if len(layer) else 1
+        ok = np.zeros(ng, bool)
+        lit_l = np.zeros(ng * nmax, bool)                       # combination size: k, or every layer with light
+        lit_l[(gi * nmax + layer)[pet > 0]] = True
+        m_g = np.minimum(np.asarray(k_grp, np.int64), lit_l.reshape(ng, nmax).sum(1))
+        tri_g = np.zeros(ng, bool)                              # groups with a prism crossing
+        if dg.orient is not None:
+            tri_g[gi[dg.triangle[bar]]] = True
+        if tri_g.any():                                         # prisms: one hit per layer (no stock finder)
+            lr = layer[rows]
+            for sd in (0, 1):
+                side_pe = np.zeros(ng * nmax)
+                np.add.at(side_pe, gi * nmax + layer, pes[:, sd])
+                lit = (side_pe[g * nmax + lr] > 0) & tri_g[g]
+                ok |= _combination_ok(g[lit], lr[lit], x[lit], y[lit], lo, hi, msd, m_g, ng, nmax)
+        if not tri_g.all():                                     # rectangles: every candidate counter per side
+            xa, ya = finder_positions(dg, bar)
+            if x_corr is not None:
+                xa = xa - np.asarray(x_corr, np.float64)[bar]
+            if candidate_min_frac is None:
+                candidate_min_frac = TimeWindowConfig.candidate_min_frac
+            if thr is None:
+                thr_x = np.zeros(len(gi))
+            else:
+                thr = np.asarray(thr, np.float64)
+                thr_x = thr[gi] if thr.ndim == 1 else thr[gi, layer]
+            key = gi * nmax + layer
+            for sd in (0, 1):
+                p_s = pes[:, sd]
+                top = np.zeros(ng * nmax)
+                np.maximum.at(top, key, p_s)
+                cand = (p_s > 0) & ((p_s >= candidate_min_frac * thr_x) | (p_s >= top[key])) & ~tri_g[gi]
+                c = np.flatnonzero(cand)
+                c = c[np.lexsort((-p_s[c], layer[c], gi[c]))]   # most-lit first per (group, layer)
+                ok |= _combination_ok(gi[c], layer[c], xa[c], ya[c], lo, hi, msd, m_g, ng, nmax)
     tot = np.zeros(ng)
     np.add.at(tot, gi, pet)
     m = np.ceil(np.asarray(min_pe, np.float64))
@@ -538,17 +965,25 @@ def group_index(names, groups=None):
 
 
 def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_sec, finder=None, group=None,
-           timing=None):
+           timing=None, tw_cache=None):
     """Per track P(no sector coincidence) [n_tracks] and per (track, sector) P_coinc rows (track, sector, p).
     track, sector, layer [m] per crossing; pe_sides [m, 2]. finder: None (k-of-N and threshold only) or dict(dg,
-    bar [m], min_slope, max_slope, max_slope_diff, min_pe [nsec]) to apply the finder's slope and cluster-PE cuts
-    (finder_factor). group: None (every sector alone) or [nsec] the coincidence group of each sector
-    (group_index); the members' cuts combine per hit as in the module docstring. With groups, P_coinc is per
-    (track, group) and the returned rows are per (track, crossed member sector), each with its group's P_coinc.
+    bar [m], min_slope, max_slope, max_slope_diff, min_pe [nsec]; optional prism_positions, x_corr, slope_test,
+    rect_finder, candidate_min_frac (default: timing's, else TimeWindowConfig's)) to apply the finder's slope and cluster-PE cuts
+    (finder_factor, with the layer thresholds thr_sec as the finder's hit thresholds). group: None (every sector
+    alone) or [nsec] the coincidence group of each sector (group_index); the members' cuts combine per hit as in the
+    module docstring.
+    With groups, P_coinc is per (track, group) and the returned rows are per (track, crossed member sector), each
+    with its group's P_coinc.
     timing: None (no time window) or dict(t [m, 2], var [m, 2], window [nsec] ns, cfg TimeWindowConfig, optional
-    feb [m] FEB per crossing, optional chain [m] the crossing is a prism of a weightedLayerPositions chain): the
+    feb [m] FEB per crossing, optional chain [m] the crossing is a prism of a weightedLayerPositions chain, optional
+    key [m] uint64 the crossing's track key, track_keys: batch-independent time samples, optional backend "numpy" or
+    "jax", time_window_factor): the
     finder's coincidence time window as a factor on P_coinc (time_window_factor); a group's window is the widest of
-    its crossed members' (checkCombination takes the largest maxTimeDifference of the combination's hits)."""
+    its crossed members' (checkCombination takes the largest maxTimeDifference of the combination's hits).
+    tw_cache: None, or a dict shared by calls on the same crossings, timing and group that differ only in thresholds
+    or finder cuts: the time-window factor (which does not depend on the finder cuts) is computed once per
+    (thresholds, k) and reused (the same numbers: its time samples use common random numbers)."""
     nsec = len(n_layers_sec)
     nmax = int(np.max(n_layers_sec)) if nsec else 1
     out = np.ones(n_tracks)
@@ -587,9 +1022,11 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
             cut_g[kk] = o
     pc = p_coincidence(mu, thr_g, k_g)
     if finder is not None:
+        frac = finder.get("candidate_min_frac", None if timing is None else timing["cfg"].candidate_min_frac)
         pc = pc * finder_factor(grp, layer, finder["bar"], pe_sides, finder["dg"], ug, k_g, cut_g["min_slope"],
                                 cut_g["max_slope"], cut_g["max_slope_diff"], cut_g["min_pe"],
-                                finder.get("prism_positions", "weighted"))
+                                finder.get("prism_positions", "weighted"), finder.get("x_corr"),
+                                finder.get("slope_test", "stock"), thr_g, frac, finder.get("rect_finder", "any"))
     if timing is not None:
         win = np.asarray(timing["window"], np.float64)
         if group is None:
@@ -597,8 +1034,24 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
         else:
             win_g = np.full(len(ug), -np.inf)
             np.maximum.at(win_g, gi, win[sector])
-        pc = pc * time_window_factor(gi, layer, pe_sides, timing["t"], timing["var"], len(ug), nmax, thr_g, k_g,
-                                     win_g, timing["cfg"], timing.get("feb"), timing.get("chain"))
+        key_g = None
+        if timing.get("key") is not None:            # per crossing: its track's key (track_keys)
+            key_g = np.zeros(len(ug), np.uint64)
+            key_g[np.asarray(gi).ravel()] = np.asarray(timing["key"], np.uint64)
+            # salted by the group (its first sector's name, timing "salt"; else its index), so the groups of one
+            # track draw independent samples
+            salt = timing.get("salt")
+            salt = _mix(np.arange(nsec, dtype=np.uint64)) if salt is None else np.asarray(salt, np.uint64)
+            key_g = _mix(key_g ^ salt[ug % nsec])
+        key = (np.ascontiguousarray(thr_sec).tobytes(), np.ascontiguousarray(k_sec).tobytes())
+        twf = None if tw_cache is None else tw_cache.get(key)
+        if twf is None:
+            twf = time_window_factor(gi, layer, pe_sides, timing["t"], timing["var"], len(ug), nmax, thr_g, k_g,
+                                     win_g, timing["cfg"], timing.get("feb"), timing.get("chain"), key_g,
+                                     timing.get("backend", "numpy"))
+            if tw_cache is not None:
+                tw_cache[key] = twf
+        pc = pc * twf
     gt = ug // nsec
     np.multiply.at(out, gt, 1.0 - pc)
     if group is None:

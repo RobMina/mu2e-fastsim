@@ -11,6 +11,8 @@ import tempfile
 from urllib.parse import quote, urlparse
 from urllib.request import urlopen
 
+from .library.hashing import file_sha256 as digest  # noqa: F401  (inputs.digest, used by check and inventory)
+
 
 BLOCK = 1024 * 1024
 
@@ -30,14 +32,6 @@ def under(root, name):
     if not dest.resolve().is_relative_to(root):
         raise ValueError(f"path escapes root: {name}")
     return dest
-
-
-def digest(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for block in iter(lambda: stream.read(BLOCK), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def validate(obj):
