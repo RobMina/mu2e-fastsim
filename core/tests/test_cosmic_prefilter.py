@@ -443,7 +443,7 @@ def _check_device(case, ref, got):
     assert got.dtype == dprec.NAME and got.margin_star.dtype == dprec.FLOAT and got.tk_env.dtype == dprec.FLOAT
     assert np.array_equal(np.isfinite(got.margin_star), np.isfinite(ref.margin_star))
     if case == "box_no_world":
-        assert np.isinf(ref.margin_star[:, 1:]).all()                    # trk and calo: no envelope
+        assert np.isinf(ref.margin_star[:, [cp.TERMS.index("trk"), cp.TERMS.index("calo")]]).all()   # no envelope
     fin = np.isfinite(ref.margin_star)
     tol = (0.1 if case == "long" else 0.05) if single else 1e-5   # float32: the ternary search and |o| ~ 40 m
     assert np.allclose(got.margin_star[fin], ref.margin_star[fin], rtol=0, atol=tol)
