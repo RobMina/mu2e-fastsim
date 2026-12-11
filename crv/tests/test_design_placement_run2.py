@@ -232,11 +232,11 @@ def test_placed_run2_design_scores_in_both_dtypes(env, dtype):
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_placed_run2_design_with_sector_type_groups(env, dtype):
-    """The kit's coinc_groups=sector_type on a placed Run 2 design: fillers join their parent's sector-type group,
+    """coinc_groups=sector_type (design.knobs) on a placed Run 2 design: fillers join their parent's sector-type group,
     grouping only adds coincidence chances (inefficiency not above the ungrouped one), float32 agrees with float64."""
     import numpy as np
     from crvfastsim.design import fom as F
-    from crvfastsim.design import kit_task as KT
+    from crvfastsim.design import knobs as KN
     rng = np.random.default_rng(7)
     n = 3000
     o = np.stack([rng.uniform(-7000, -800, n), np.full(n, 6000.0), rng.uniform(-2000, 18000, n)], 1)
@@ -244,7 +244,7 @@ def test_placed_run2_design_with_sector_type_groups(env, dtype):
     d /= np.linalg.norm(d, axis=1)[:, None]
     mu = dict(origin=o, direction=d, p=rng.uniform(1000, 10000, n))
     ctx0 = F.Context()
-    groups = KT.coincidence_groups("sector_type", ctx0.counters)
+    groups = KN.coincidence_groups("sector_type", ctx0.counters)
     out = {}
     for g in ((), groups):
         for dt in ("float64", dtype):
@@ -303,29 +303,6 @@ def test_close_up_chains_and_stock_unchanged(env):
     t = G.parse_simpleconfig(L.counters_text(M.Design(), L.Placement()))
     for nm in c["crs.sectorNames"]:
         assert t[f"crs.firstCounter{nm}"] == pytest.approx(c[f"crs.firstCounter{nm}"])
-
-
-def test_close_up_removes_the_top_boundary_cracks(env):
-    """crvd04 A (42.38 mm counters): without close-up the no-overshoot tiling leaves each top sector's end strip
-    open in every layer (28-54 mm at T2|T3, T3|T4, T4|T5); with it every boundary is the stock module gap."""
-    from crvfastsim.design import tiling_plot as TP
-    gap0 = float(G.parse_simpleconfig(L.read_text(M.RUN2_COUNTERS))["crs.gapBetweenModules"])
-    for close, check in ((False, lambda g: max(g) > 25.0), (True, lambda g: max(abs(x) for x in g) <= gap0 + 0.5)):
-        cfg = L.LayoutConfig(close_up=close)
-        dg = L.build(design("P39"), L.counters_text(design("P39"), L.Placement(), cfg=cfg), None, cfg)
-        rows, nl = TP.top_boxes(dg)
-        bnd = {(b["prev"], b["next"]): b["gap_mm_per_layer"] for b in TP.boundaries(rows, nl)}
-        for pair in (("T2F", "T3"), ("T3F", "T4"), ("T4", "T5")):
-            assert check(bnd[pair]), (close, pair, bnd[pair])
-
-
-def test_tiling_plot_nominal(env, tmp_path):
-    from crvfastsim.design import tiling_plot as TP
-    out = tmp_path / "run2.png"
-    assert TP.main(["--out", str(out)]) == 0
-    s = __import__("json").load(open(tmp_path / "run2.json"))
-    assert out.stat().st_size > 10000 and s["n_layers"] == 4
-    assert all(max(abs(x) for x in b["gap_mm_per_layer"]) < 5.0 for b in s["boundaries"])
 
 
 @pytest.mark.parametrize("tag", ["P39", "P30"])

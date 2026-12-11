@@ -1,4 +1,7 @@
 // Dump the tracker truth of a dts file to flat ROOT TTrees: the reference tables for mu2e-tracker-fastsim.
+// writeCosmicTables (opt-in): also the CrvSteps (crvsteps, the CrvStepTableDumper step columns) and CaloShowerSteps
+// (calosteps, the calofastsim.artsteps columns) of the same SimParticles, and the whole CosmicLivetime and the
+// GenEventCount in subruns: every table the fast cosmic chain's art injection (cosmic/art) reads.
 #include <algorithm>
 #include <string>
 #include <utility>
@@ -12,7 +15,10 @@
 #include "canvas/Utilities/InputTag.h"
 #include "fhiclcpp/types/Atom.h"
 
+#include "Offline/MCDataProducts/inc/CaloShowerStep.hh"
 #include "Offline/MCDataProducts/inc/CosmicLivetime.hh"
+#include "Offline/MCDataProducts/inc/CrvStep.hh"
+#include "Offline/MCDataProducts/inc/GenEventCount.hh"
 #include "Offline/MCDataProducts/inc/GenParticle.hh"
 #include "Offline/MCDataProducts/inc/MCTrajectory.hh"
 #include "Offline/MCDataProducts/inc/PrimaryParticle.hh"
@@ -36,6 +42,10 @@ class StrawGasStepTableDumper : public art::EDAnalyzer {
     fhicl::Atom<art::InputTag> livetime{fhicl::Name("livetime"), art::InputTag("generate")};
     fhicl::Atom<bool> writeSteps{fhicl::Name("writeSteps"), true};          // false: gen + subruns only (gen stream)
     fhicl::Atom<bool> writeTrajectories{fhicl::Name("writeTrajectories"), true};
+    fhicl::Atom<bool> writeCosmicTables{fhicl::Name("writeCosmicTables"), false};   // crvsteps, calosteps, full subruns
+    fhicl::Atom<art::InputTag> crvSteps{fhicl::Name("crvSteps"), art::InputTag("compressDetStepMCs")};
+    fhicl::Atom<art::InputTag> caloShowerSteps{fhicl::Name("caloShowerSteps"), art::InputTag("compressDetStepMCs")};
+    fhicl::Atom<art::InputTag> genEventCount{fhicl::Name("genEventCount"), art::InputTag("genCounter")};
   };
   using Parameters = art::EDAnalyzer::Table<Config>;
   explicit StrawGasStepTableDumper(const Parameters& conf);
@@ -50,7 +60,7 @@ class StrawGasStepTableDumper : public art::EDAnalyzer {
   }
   Config conf_;
   TTree *sgs_{nullptr}, *ss_{nullptr}, *traj_{nullptr}, *vd_{nullptr}, *parts_{nullptr}, *gens_{nullptr},
-      *subruns_{nullptr};
+      *subruns_{nullptr}, *crv_{nullptr}, *calo_{nullptr};
   unsigned run_{0}, subrun_{0}, event_{0};
   // StrawGasStep row (positions in the detector frame, as stored by StrawSD)
   int nsgs_{0}, sid_{0}, plane_{0}, panel_{0}, straw_{0}, upanel_{0}, shape_{0}, ion_{0}, sp_{0};
@@ -77,6 +87,17 @@ class StrawGasStepTableDumper : public art::EDAnalyzer {
   // subrun row
   double livetime_{0};
   unsigned long long primaries_{0};
+  float area_{0}, lowE_{0}, highE_{0}, flux_{0};
+  long long genCount_{-1};
+  // CrvStep row (Mu2e frame)
+  int bar_{0}, csp_{0};
+  float cedep_{0}, cx0_{0}, cy0_{0}, cz0_{0}, cx1_{0}, cy1_{0}, cz1_{0}, cpx0_{0}, cpy0_{0}, cpz0_{0}, cp1_{0}, clen_{0};
+  double ct0_{0}, ct1_{0};
+  // CaloShowerStep row (position in the crystal frame, as stored)
+  int kvol_{0}, ksp_{0};
+  unsigned kncomp_{0};
+  double ktime_{0}, kx_{0}, ky_{0}, kz_{0};
+  float keg4_{0}, kebirks_{0}, kpin_{0};
 };
 
 StrawGasStepTableDumper::StrawGasStepTableDumper(const Parameters& conf) : art::EDAnalyzer(conf), conf_(conf()) {}
@@ -99,7 +120,25 @@ void StrawGasStepTableDumper::beginJob() {
   subruns_->Branch("subrun", &subrun_);
   subruns_->Branch("livetime", &livetime_);
   subruns_->Branch("primaries", &primaries_);
+  if (conf_.writeCosmicTables()) {
+    branches<float>(subruns_, {{"area", &area_}, {"low_e", &lowE_}, {"high_e", &highE_}, {"flux_constant", &flux_}});
+    subruns_->Branch("gen_count", &genCount_);
+  }
   if (!conf_.writeSteps()) return;
+  if (conf_.writeCosmicTables()) {
+    crv_ = tfs->make<TTree>("crvsteps", "CrvSteps (Mu2e frame)");
+    ids(crv_);
+    branches<int>(crv_, {{"bar", &bar_}, {"sp", &csp_}});
+    branches<float>(crv_, {{"edep", &cedep_}, {"x0", &cx0_}, {"y0", &cy0_}, {"z0", &cz0_}, {"x1", &cx1_}, {"y1", &cy1_},
+                           {"z1", &cz1_}, {"px0", &cpx0_}, {"py0", &cpy0_}, {"pz0", &cpz0_}, {"p1", &cp1_}, {"len", &clen_}});
+    branches<double>(crv_, {{"t0", &ct0_}, {"t1", &ct1_}});
+    calo_ = tfs->make<TTree>("calosteps", "CaloShowerSteps (crystal frame)");
+    ids(calo_);
+    branches<int>(calo_, {{"volume", &kvol_}, {"sp", &ksp_}});
+    calo_->Branch("n_compress", &kncomp_);
+    branches<double>(calo_, {{"time", &ktime_}, {"pos_x", &kx_}, {"pos_y", &ky_}, {"pos_z", &kz_}});
+    branches<float>(calo_, {{"energy_g4", &keg4_}, {"energy_birks", &kebirks_}, {"momentum_in", &kpin_}});
+  }
 
   sgs_ = tfs->make<TTree>("sgsteps", "StrawGasSteps (detector frame)");
   ids(sgs_);
@@ -248,6 +287,49 @@ void StrawGasStepTableDumper::analyze(const art::Event& event) {
     }
   }
 
+  if (crv_) {
+    art::Handle<CrvStepCollection> ch;
+    if (event.getByLabel(conf_.crvSteps(), ch)) {
+      for (auto const& c : *ch) {
+        bar_ = c.barIndex().asInt();
+        csp_ = c.simParticle().isNonnull() ? int(c.simParticle().key()) : -1;
+        cedep_ = c.visibleEDep();
+        ct0_ = c.startTime();
+        ct1_ = c.endTime();
+        cx0_ = c.startPos().x();
+        cy0_ = c.startPos().y();
+        cz0_ = c.startPos().z();
+        cx1_ = c.endPos().x();
+        cy1_ = c.endPos().y();
+        cz1_ = c.endPos().z();
+        cpx0_ = c.startMom().x();
+        cpy0_ = c.startMom().y();
+        cpz0_ = c.startMom().z();
+        cp1_ = c.endMom();
+        clen_ = c.pathLength();
+        crv_->Fill();
+      }
+    }
+  }
+  if (calo_) {
+    art::Handle<CaloShowerStepCollection> kh;
+    if (event.getByLabel(conf_.caloShowerSteps(), kh)) {
+      for (auto const& k : *kh) {
+        kvol_ = k.volumeG4ID();
+        ksp_ = k.simParticle().isNonnull() ? int(k.simParticle().key()) : -1;
+        kncomp_ = k.nCompress();
+        ktime_ = k.time();
+        keg4_ = k.energyDepG4();
+        kebirks_ = k.energyDepBirks();
+        kpin_ = k.momentumIn();
+        kx_ = k.position().x();
+        ky_ = k.position().y();
+        kz_ = k.position().z();
+        calo_->Fill();
+      }
+    }
+  }
+
   std::vector<size_t> mcprim;
   art::Handle<PrimaryParticle> pph;
   if (event.getByLabel(conf_.primaryParticle(), pph))
@@ -289,6 +371,15 @@ void StrawGasStepTableDumper::endSubRun(const art::SubRun& subrun) {
   subrun.getByLabel(conf_.livetime(), lh);
   livetime_ = lh.isValid() ? lh->liveTime() : -1;
   primaries_ = lh.isValid() ? lh->primaries() : 0;
+  if (conf_.writeCosmicTables()) {
+    area_ = lh.isValid() ? lh->area() : 0;
+    lowE_ = lh.isValid() ? lh->lowE() : 0;
+    highE_ = lh.isValid() ? lh->highE() : 0;
+    flux_ = lh.isValid() ? lh->fluxConstant() : 0;
+    art::Handle<GenEventCount> gc;
+    subrun.getByLabel(conf_.genEventCount(), gc);
+    genCount_ = gc.isValid() ? (long long)gc->count() : -1;
+  }
   subruns_->Fill();
 }
 
