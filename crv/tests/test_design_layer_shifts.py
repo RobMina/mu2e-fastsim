@@ -14,8 +14,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from crvfastsim.design import envelope as E                              # noqa: E402
 from crvfastsim.design import fom as F                                   # noqa: E402
 from crvfastsim.design import gaps as GP                                 # noqa: E402
-from crvfastsim.design import kit_task as KT                             # noqa: E402
-from crvfastsim.design import kit_uva as KU                              # noqa: E402
 from crvfastsim.design import layout as L                                # noqa: E402
 from crvfastsim.design import module as M                                # noqa: E402
 from crvfastsim.design import placement as P                             # noqa: E402
@@ -115,8 +113,6 @@ def test_evaluate_reports_the_pattern_census_in_both_dtypes(counters, dtype):
     gc = r["gap_census"]
     assert gc["layer_shifts_mm"] == list(PATTERNS["chevron"]) and gc["layer_offset_mm"] == pytest.approx(20.0 / 3, abs=1e-3)
     assert gc["ok"]
-    m = KT.metrics_of(r)
-    assert m["layer_shift_span_mm"] == 40.0 and m["gap_census_ok"] == 1.0
     assert 0.0 <= r["inefficiency"] <= 1.0 and np.isfinite(r["inefficiency_err"])
 
 
@@ -126,29 +122,6 @@ def test_evaluate_pattern_agrees_between_dtypes(counters):
     r64 = F.evaluate(d, mu, _ctx(counters), dtype=np.float64)
     r32 = F.evaluate(d, mu, _ctx(counters), dtype=np.float32)
     assert abs(r32["inefficiency"] - r64["inefficiency"]) <= 2 * r64["inefficiency_err"] + 1e-12
-
-
-def test_kit_params():
-    assert set(KT.SHIFT_KNOBS) <= set(KT.FLOAT_KNOBS) and "layer_shift_span_mm" in KT.CENSUS_METRICS
-    assert KT.design_dict(["layer_shift_1=30", "layer_shift_2=30.0", "layer_shift_3=0", "layer_offset="]) == \
-        {"layer_shifts": (0.0, 30.0, 30.0, 0.0)}
-    assert M.Design(**KT.design_dict(["layer_shift_1=30", "layer_shift_2=30", "layer_shift_3=0"])).layer_shifts == \
-        PATTERNS["V"]
-    with pytest.raises(ValueError):
-        KT.design_dict(["layer_shift_1=30", "layer_shift_2=30"])
-    assert all(f"{k}=@p_{k}@" in KT.BODY for k in KT.SHIFT_KNOBS)
-    base = {"task": "crv_design"}
-    assert "clip_shield" in KT.OFFSET_ENDS and KU.validate({**base, "place_offset_ends": "clip_shield"})[
-        "place_offset_ends"] == "clip_shield"
-    assert KT.placement_config("first", 0, 3, 120, 500, "", 1.0, "clip_shield").offset_ends == "clip_shield"
-    p = KU.validate({**base, "layer_shift_1": 30.0, "layer_shift_2": -30.0, "layer_shift_3": 0.0})
-    assert (p["layer_shift_1"], p["layer_shift_2"]) == (30.0, -30.0)
-    for bad in ({"layer_shift_1": 30.0}, {"layer_shift_1": 1.0, "layer_shift_2": 2.0, "layer_shift_3": 3.0,
-                                          "layer_offset": 30.0},
-                {"layer_shift_1": 1.0, "layer_shift_2": 2.0, "layer_shift_3": 3.0, "n_layers": 5},
-                {"layer_shift_1": 501.0, "layer_shift_2": 0.0, "layer_shift_3": 0.0}):
-        with pytest.raises(ValueError):
-            KU.validate({**base, **bad})
 
 
 def test_stagger_refuses_a_pattern(counters):

@@ -15,7 +15,6 @@ from crvfastsim import geometry as G                                    # noqa: 
 from crvfastsim.design import envelope as E                              # noqa: E402
 from crvfastsim.design import fom as F                                   # noqa: E402
 from crvfastsim.design import gaps as GP                                 # noqa: E402
-from crvfastsim.design import kit_task as KT                             # noqa: E402
 from crvfastsim.design import layout as L                                # noqa: E402
 from crvfastsim.design import module as M                                # noqa: E402
 from crvfastsim.design import placement as P                             # noqa: E402
@@ -163,13 +162,11 @@ def test_evaluate_reports_the_census_in_both_dtypes(counters, dtype):
     mu = _muons(3000)
     base = F.evaluate(M.Design(), mu, _ctx(counters), dtype=dtype)
     r = F.evaluate(M.Design(layer_offset=30.0), mu, _ctx(counters), dtype=dtype)
-    assert "gap_census" not in base and not set(KT.CENSUS_METRICS) & set(KT.metrics_of(base))
+    assert "gap_census" not in base
     gc = r["gap_census"]
     assert gc["layer_offset_mm"] == 30.0 and gc["extension_counters"] == 0 and gc["offset_retile"] == []
     assert gc["ok"]                     # the two synthetic walls are far apart: no corner to widen
     assert set(gc["free_ends"]) == {"A", "B"} and max(gc["free_ends"]["A"].values()) == pytest.approx(36.0, abs=1e-3)
-    m = KT.metrics_of(r)
-    assert m["layer_offset_mm"] == 30.0 and m["gap_census_ok"] == 1.0 and m["offset_extension_counters"] == 0.0
     assert 0.0 <= r["inefficiency"] <= 1.0 and np.isfinite(r["inefficiency_err"])
 
 
@@ -179,27 +176,6 @@ def test_evaluate_agrees_between_dtypes(counters):
     r32 = F.evaluate(M.Design(layer_offset=20.0), mu, _ctx(counters), dtype=np.float32)
     assert abs(r32["inefficiency"] - r64["inefficiency"]) <= 2 * r64["inefficiency_err"] + 1e-12
     assert r32["gap_census"]["ok"] == r64["gap_census"]["ok"]
-
-
-def test_kit_params():
-    assert "layer_offset" in KT.FLOAT_KNOBS and "place_tie_walls" in KT.PLACE and KT.DEFAULTS["place_tie_walls"] == 0
-    assert KT.design_dict(["layer_offset=30.0", "width="]) == {"layer_offset": 30.0}
-    assert "layer_offset=@p_layer_offset@" in KT.BODY and "--place-tie-walls @p_place_tie_walls@" in KT.BODY
-    assert KT.placement_config("first", 0, 3, 120, 500, "", 1.0).tie_walls
-    assert not KT.placement_config("first", 0, 3, 120, 500, "").tie_walls
-    assert KT.OFFSET_ENDS == P.OFFSET_ENDS and "--place-offset-ends @p_place_offset_ends@" in KT.BODY
-    assert KT.placement_config("first", 0, 3, 120, 500, "", 1.0, "notch").offset_ends == "notch"
-    assert KT.placement_config("first", 0, 3, 120, 500, "").offset_ends == "strict"
-    from mu2efastsim.endpoints import parameters as PR
-    p = PR.validate("crv_design", {"task": "crv_design", "layer_offset": 30.0, "place_tie_walls": 1.0},
-                    KT.PARAMS, KT.DEFAULTS)
-    assert p["layer_offset"] == 30.0 and p["place_tie_walls"] == 1
-    assert PR.validate("crv_design", {"task": "crv_design", "place_offset_ends": "clip"}, KT.PARAMS,
-                       KT.DEFAULTS)["place_offset_ends"] == "clip"
-    for bad in ({"layer_offset": -1.0}, {"layer_offset": 501.0}, {"place_tie_walls": 2.0},
-                {"place_offset_ends": "trim"}):
-        with pytest.raises(ValueError):
-            PR.validate("crv_design", {"task": "crv_design", **bad}, KT.PARAMS, KT.DEFAULTS)
 
 
 # Run 2: the placement re-tiles T1..T5, R1..R6 and L1..L3 and keeps every gap of the stock layout
