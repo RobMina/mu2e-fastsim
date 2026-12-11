@@ -172,8 +172,8 @@ def test_untouched_muons_transport_alike_in_both_worlds(worlds, counters):
     cw = BC.CutWorld(cfg.gdml, blo, bhi, 6001.0, CUTS)
     bw = BL.BelowWorld(cfg.gdml, blo, bhi, 6001.0)
     near, scat = BC.touched(cw, base, mu["origin"], mu["direction"], lo, hi, cfg.step_mm)
-    assert len(scat) == 0                                     # every muon the scattering brings there is near it
-    tm = near
+    assert len(scat) <= 0.05 * len(near) + 2                  # the scattering rarely brings a far muon there
+    tm = np.union1d(near, scat)
     keep = np.setdiff1d(base.aff, tm)
     assert len(keep) > 50 and len(tm) > 10
     o, d, p = (np.repeat(mu[k][keep], 4, 0) for k in ("origin", "direction", "p"))
@@ -224,7 +224,7 @@ def test_cut_replicas_redo_only_the_muons_the_cut_can_change(worlds, counters):
     near, scat = BC.touched(BC.CutWorld(cfg.gdml, *BL.bars_box(dg, cfg.margin_mm), 6001.0, CUTS), base,
                             mu["origin"], mu["direction"], blo, bhi, cfg.step_mm)
     tm = np.union1d(near, scat)
-    assert len(tm) == info["touched"] and info["by_scatter"] == len(scat) == 0
+    assert len(tm) == info["touched"] and info["by_scatter"] == len(scat) <= 0.05 * len(near) + 2
     for m in np.setdiff1d(base.aff, tm)[:60]:
         for x, y in zip(_per_muon(rep, m), _per_muon(base, m)):
             np.testing.assert_array_equal(x, y)

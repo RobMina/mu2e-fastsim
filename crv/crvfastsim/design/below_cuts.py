@@ -32,7 +32,7 @@ from mu2efastsim import world as world_mod
 
 from . import below as BL
 
-LINE_PAD_MM = 200.0          # muons carried again: straight line within this of the removed material (deterministic)
+LINE_PAD_MM = 500.0          # muons carried again: straight line within this of the removed material (deterministic)
 TOUCH_PAD_MM = 1.0           # the removed region grown by this in the check of the kept replicas (rounding at faces)
 NOTCH_STREAM = 0x4E4F5443    # random stream of the replicas carried again ("NOTC"), with the seed and the block
 _EPS = 1e-9
