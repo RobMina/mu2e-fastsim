@@ -339,7 +339,7 @@ def test_jax_materials_vs_reference(x64):
                     assert np.array_equal(np.array(got).view(np.int64), np.array(exp, float).view(np.int64)), \
                         (name, mass, p, l, got, exp)                     # bit patterns (+0.0 is not -0.0)
             # path length 0 (the fit masks it, pl > 0): std::max(0.0, sig2) gives 0 where 0/0 made sig2 NaN
-            assert float(KJ.scatter_angle_var(M, jnp.asarray(104.97), jnp.asarray(0.0), jnp.asarray(mass))) == 0.0
+            assert float(f(jnp.asarray(104.97), jnp.asarray(0.0), jnp.asarray(mass))[2]) == 0.0
 
 
 def test_jax_loophelix_vs_reference(x64):
