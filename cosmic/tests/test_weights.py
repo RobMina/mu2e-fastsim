@@ -30,7 +30,8 @@ def _same(a, b):
                                                       ("analog", "analog", LAYERS, T0)])
 def test_run_muon_is_the_library_with_the_upstream_split(scheme, stream, layers, tk):
     """The defaults are the upstream cosmic split: the same draws, bit for bit, as variance_reduction.run_muon called
-    with split.region_copies(), the decay copies, SOFT_KILL_KE, the decay window and Geant4's muon lifetime."""
+    with split.region_copies(), the decay copies, SOFT_KILL_KE, the decay window and Geant4's muon lifetime (the
+    chain's mudif stream is the library's forced_decay)."""
     path = W.Path.line(layers)
     dc = SP.decay_copies() if scheme == "split" else SP.Copies()
     lib = N.library(N.CI_NAME)            # Al, Fe, Cu, Pb (in git); the air path runs with the mean photonuclear loss
@@ -38,14 +39,23 @@ def test_run_muon_is_the_library_with_the_upstream_split(scheme, stream, layers,
     for seed in range(3):
         a = W.run_muon(np.random.default_rng(seed), MATS, path, tk, scheme=scheme, stream=stream, nuc_lib=lib,
                        photonuclear=pn, step_max=50.0 if stream == "mudif" else 10.0)
-        b = V.run_muon(np.random.default_rng(seed), MATS, path, tk, cut=SP.SOFT_KILL_KE, scheme=scheme, stream=stream,
-                       copies=SP.region_copies(), decay_window=SP.DECAY_WINDOW_NS, decay_copies=dc,
+        b = V.run_muon(np.random.default_rng(seed), MATS, path, tk, cut=SP.SOFT_KILL_KE, scheme=scheme,
+                       stream={"mudif": "forced_decay"}.get(stream, stream), copies=SP.region_copies(),
+                       decay_window=SP.DECAY_WINDOW_NS, decay_copies=dc,
                        tau_mu=SP.TAU_MU_NS, nuc_lib=lib, photonuclear=pn, step_max=50.0 if stream == "mudif" else 10.0)
         _same(a, b)
-    ea, ra = W.families([a], scheme)
-    eb, rb = V.families([b], scheme, stride=SP.STRIDE)
+    ea, ra = W.families([a], scheme, stream)
+    eb, rb = V.families([b], scheme, stream, stride=SP.STRIDE)
     for k in ea:
         np.testing.assert_array_equal(ea[k], eb[k])
+    assert set(ea["stream"]) <= {stream}                 # the chain's name (mudif) on the events, as artout expects
+
+
+def test_streams_are_the_chain_names():
+    assert W.STREAMS == ("analog", "main", "mudif") and "mudif" not in V.STREAMS
+    assert SP.decay_stream_weight() == V.forced_decay_weight(SP.DECAY_WINDOW_NS, SP.TAU_MU_NS)
+    with pytest.raises(ValueError, match="stream"):
+        W.run_muon(np.random.default_rng(0), MATS, W.Path.line(LAYERS), T0, stream="forced_decay")
 
 
 def test_split_copies_are_the_library_entries():

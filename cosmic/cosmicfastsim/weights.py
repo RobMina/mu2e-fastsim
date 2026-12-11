@@ -39,12 +39,15 @@ Units: MeV, mm, ns.
 from hepsimkernels import eloss as E  # noqa: F401  (weights.E: the eloss kernels, as before)
 from hepsimkernels import variance_reduction as V
 from hepsimkernels.variance_reduction import (C_MM_NS, ME, MMU, NUCLEAR, PAIR_XS, PHOTONUCLEAR, SCHEMES,  # noqa: F401
-                                              STREAMS, T_STOP, Path, Result, continuous_dedx, copies_of, draw,
-                                              nuclear, rates)
+                                              T_STOP, Path, Result, continuous_dedx, copies_of, draw, nuclear,
+                                              rates)
 
 from . import split as SP
 
 PROC_NAMES = SP.PROCESSES
+# the chain's stream names; the library calls the upstream mudif stream (decay forced within the window) forced_decay
+STREAMS = ("analog", "main", "mudif")
+_LIBRARY_STREAM = {"analog": "analog", "main": "main", "mudif": "forced_decay"}
 _TK = V.TK                        # nodes of the radiative-loss table (stagec_jax tabulates continuous_dedx on them)
 _rad_restricted = V.rad_restricted
 
@@ -57,18 +60,20 @@ def run_muon(rng, mats, path, tkin0, charge=-1, scheme="split", stream="main", c
     of copies); decay_copies: split.Copies of the decay stream (default split.decay_copies() for split, Copies() for
     forced); photonuclear, pair_xs: the switches of the module docstring (nuc_lib: a munuclear library, default
     munuclear.library())."""
+    if stream not in _LIBRARY_STREAM:
+        raise ValueError(f"stream {stream!r} must be one of {STREAMS}")
     copies = SP.region_copies() if copies is None else copies
     if decay_copies is None:
         decay_copies = SP.decay_copies() if scheme == "split" else SP.Copies()
-    return V.run_muon(rng, mats, path, tkin0, cut=cut, charge=charge, scheme=scheme, stream=stream, copies=copies,
-                      forced_regions=forced_regions, decay_window=decay_window, decay_copies=decay_copies,
-                      tau_mu=SP.TAU_MU_NS, step_max=step_max, frac_max=frac_max, fluct=fluct, decays=decays,
-                      photonuclear=photonuclear, nuc_lib=nuc_lib, pair_xs=pair_xs)
+    return V.run_muon(rng, mats, path, tkin0, cut=cut, charge=charge, scheme=scheme, stream=_LIBRARY_STREAM[stream],
+                      copies=copies, forced_regions=forced_regions, decay_window=decay_window,
+                      decay_copies=decay_copies, tau_mu=SP.TAU_MU_NS, step_max=step_max, frac_max=frac_max,
+                      fluct=fluct, decays=decays, photonuclear=photonuclear, nuc_lib=nuc_lib, pair_xs=pair_xs)
 
 
 def families(results, scheme, stream="main", run=1, subrun=0, first_event=1):
     """FamilySplitSource on the per-muon results (variance_reduction.families at the upstream stride split.STRIDE):
-    (events, rows); event numbers n * STRIDE + j."""
+    (events, rows); event numbers n * STRIDE + j. The events carry the chain's stream name (main or mudif)."""
     return V.families(results, scheme, stream, stride=SP.STRIDE, run=run, subrun=subrun, first_event=first_event)
 
 
