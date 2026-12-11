@@ -969,7 +969,7 @@ def _common(p):
 
 
 def _setup(a):
-    from . import kit_task as K
+    from . import knobs as K
     ctx = F.Context(lookup_dir=a.lookup_dir, native_lookup_dir=a.native_lookup_dir or None)
     cfg = F.FomConfig(optics=O.OpticsConfig(pe_scale=a.pe_scale),
                       coincidence_groups=K.coincidence_groups(a.coinc_groups, ctx.counters),

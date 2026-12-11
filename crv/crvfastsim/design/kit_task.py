@@ -83,6 +83,9 @@ from __future__ import annotations
 import math
 import re
 
+from .knobs import (COINC_GROUPS, TIME_WINDOWS, WINDOW_SECTORS, coincidence_groups, slope_windows,  # noqa: F401
+                    time_window)   # noqa: F401  (the knob parsers the simulation shares, design.knobs)
+
 # static names only: the kit process imports this module without numpy
 INT_KNOBS = ("n_layers", "counters_per_module", "coincidence_layers", "spare_layers")
 SHIFT_KNOBS = ("layer_shift_1", "layer_shift_2", "layer_shift_3")   # -> module.Design.layer_shifts (0, s1, s2, s3)
@@ -96,9 +99,6 @@ PLACE = ("place_policy", "place_stagger_max", "place_clearance", "place_max_trim
          "place_offset_ends", "place_remedies")
 OFFSET_ENDS = ("strict", "clip", "notch", "clip_shield")   # = placement.OFFSET_ENDS (tested)
 PLACE_POLICIES = ("first", "each")       # = placement.POLICIES (tested)
-COINC_GROUPS = ("sector_type",)          # coinc_groups values (empty = every sector alone)
-TIME_WINDOWS = ("stock", "offline_mc")  # time_window values (empty = no time window; offline_mc adds the MC terms)
-WINDOW_SECTORS = {"window_side": ("R", "L"), "window_top": ("T",)}   # param -> stock sector-name initials
 DESIGN_STRINGS = ("absorber_material", "profile")   # string-valued module.Design keys
 PROFILES = ("rect", "triangle")                    # = module.PROFILES (tested)
 TABLE_MODES = ("native",)                          # table_mode values (empty = scaled stock tables)
@@ -402,17 +402,6 @@ def placement_config(policy, stagger_max, clearance, max_trim, max_shift, remedi
                              tie_walls=bool(int(float(tie_walls or 0))), offset_ends=offset_ends or "strict")
 
 
-def coincidence_groups(mode, counters):
-    """fom.FomConfig.coincidence_groups from the coinc_groups param: () when empty, Offline's sector-type grouping
-    of the counters file for "sector_type"."""
-    if not mode:
-        return ()
-    if mode not in COINC_GROUPS:
-        raise ValueError(f"crv_design: coinc_groups {mode!r}: expected one of {COINC_GROUPS} or empty")
-    from . import fom
-    return fom.sector_type_groups(counters)
-
-
 def below_config(gdml, replicas=BELOW_REPLICAS):
     """fom.FomConfig.below from --below-gdml / --below-replicas: None when no GDML is given."""
     if not gdml:
@@ -447,54 +436,6 @@ def below_resources(p, base):
                            + ((gb_swap + swap_copy * gb_mu * n / 1000) if swap else 0.0)))
     minutes = math.ceil(1.5 * k * (BELOW_SWAP_TIME if swap else 1.0) * BELOW_MS_PER_MUON * n / 60_000 + 5)
     return dict(base, mem_gb=max(base["mem_gb"], mem), minutes=max(base["minutes"], minutes))
-
-
-def time_window(mode, pairs):
-    """fom.FomConfig.time_window from the time_window and window_* params: None when empty; "stock" with each
-    sector's max_dt, the window_* values (ns, "k=v" pairs, empty = stock) replacing it in the sectors whose stock
-    parent starts with the param's initials (veto.TimeWindowConfig.type_windows); "offline_mc" the same plus the
-    timing terms only Offline's MC has (veto.OFFLINE_MC: per-FEB digitisation phase, DB offsets), to compare with
-    Offline references."""
-    vals = {}
-    for kv in pairs:
-        k, _, v = kv.partition("=")
-        if k not in WINDOW_SECTORS:
-            raise ValueError(f"crv_design: unknown window param {k!r}")
-        if v not in ("", "None"):
-            vals[k] = float(v)
-            if not vals[k] > 0:
-                raise ValueError(f"crv_design: {k} must be > 0 ns, got {v}")
-    if not mode:
-        if vals:
-            raise ValueError(f"crv_design: {sorted(vals)} need a time_window")
-        return None
-    if mode not in TIME_WINDOWS:
-        raise ValueError(f"crv_design: time_window {mode!r}: expected one of {TIME_WINDOWS} or empty")
-    from . import veto as V
-    extra = V.OFFLINE_MC if mode == "offline_mc" else {}
-    return V.TimeWindowConfig(type_windows=tuple((init, vals[k]) for k, inits in WINDOW_SECTORS.items() if k in vals
-                                                 for init in inits), **extra)
-
-
-_SLOPE = re.compile(r"^([A-Z][A-Za-z0-9]*)=([-+]?\d+(?:\.\d*)?):([-+]?\d+(?:\.\d*)?)$")
-
-
-def slope_windows(text):
-    """fom.FomConfig.slope_windows from the slope_windows param, checked without numpy: () when empty; else
-    "SECTOR=MIN:MAX" items, comma-separated (e.g. "T3=-6:6"), each replacing that stock sector's finder slope window
-    (Offline's minSlope / maxSlope, dz per layer step over the layer pitch). Raises ValueError."""
-    out = []
-    for it in (x.strip() for x in (text or "").split(",")):
-        if not it:
-            continue
-        m = _SLOPE.match(it)
-        if not m or not float(m.group(2)) < float(m.group(3)):
-            raise ValueError(f"crv_design: slope window {it!r}: expected SECTOR=MIN:MAX with MIN < MAX, e.g. T3=-6:6")
-        out.append((m.group(1), float(m.group(2)), float(m.group(3))))
-    names = [n for n, _, _ in out]
-    if len(set(names)) != len(names):
-        raise ValueError("crv_design: slope_windows names each sector once")
-    return tuple(out)
 
 
 def checked_slope_windows(a, ctx):

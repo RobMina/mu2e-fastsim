@@ -597,3 +597,12 @@ def test_crv_design_is_the_in_tree_kit_plugin():
     assert plugins.for_task("crv_design") is KT
     assert "crv_design" in kit.TASKS
     assert {"crv_design"} <= kit.TABLE_TASKS & kit.DELEGATED_ONLY & kit.MOUNTED_BODIES
+
+
+def test_the_knob_parsers_live_in_design_knobs():
+    """fom and swap read the knob parsers from design.knobs (no kit import); the kit re-exports the same objects."""
+    from crvfastsim.design import knobs
+    for name in ("COINC_GROUPS", "TIME_WINDOWS", "WINDOW_SECTORS", "coincidence_groups", "time_window",
+                 "slope_windows"):
+        assert getattr(KT, name) is getattr(knobs, name)
+    assert knobs.slope_windows("T3=-6:6, R1=-2:3") == (("T3", -6.0, 6.0), ("R1", -2.0, 3.0))
