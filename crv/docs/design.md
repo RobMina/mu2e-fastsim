@@ -363,6 +363,15 @@ shielding, and T1 / R1 reach U from about 53 mm. Three modes:
 - `notch`: as `clip` for overlaps with sectors, but an overlap with the fixed shielding cuts that shielding volume back
   by the overlap instead (`envelope.cut_back` on its face toward the chain). The pieces and depths are in
   `placement.offset_ends`, and `shield_modified` flags the deadtime as uncalibrated (no shielding term).
+  `Placed.notch_cuts` holds each cut as a half-space (volume, depth, axis, sign, face; `envelope.cut_faces` on the
+  stock envelope). With below-plane replicas the variant is scored in the world with the same volumes cut
+  (`below_cuts`: every GDML piece of the volume, under the same Mu2eG4 name, intersected with the half-space). Only
+  the muons that can see the removed material are carried again, through the cut world, on their own random stream.
+  These are the affected muons whose line to the transport box exit, or one of whose replica segments extended by
+  one step, meets it. Every other muon keeps its replicas, which no step could change. The cut replicas are cached
+  as `below_cut_<key>.npz` next to the design-independent ones (key: theirs, the cuts and `below_cuts.py`). `below.py`
+  does not depend on the cuts, so its keys and caches stay as they are. Mode `range` with notch cuts is refused: its
+  straight-line world is not cut.
 
 Below the stock offset the three modes give the same placement. On Run 2, `clip` and `notch` place every offset to
 60 mm: at 45 and 50 mm the census stays clean (L1 clipped, or the shielding cut back, by 3 x (offset - 42) mm); above
