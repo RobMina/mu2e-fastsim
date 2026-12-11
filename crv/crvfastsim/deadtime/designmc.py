@@ -21,6 +21,20 @@ module keeps the stock mixing and replaces the response by a deposit-level model
    then the coincidence table and the stock ladder of ``fastmc``.
 
 Valid where re-binning is valid (``rebin`` docstring): designs that keep scintillator where stock has it.
+
+Module swaps (``design.swap``: the stock CRV with chosen modules refilled inside their envelope) run the same chain
+on the swapped geometry with the swap's own optics (``swap.sector_pe``: scaled or native rectangles, native or
+reference-scaled prisms), each swapped module's k and PE threshold (``swap.rules``) and the swap's coincidence
+searches (``swap_searches``): a module grouped with its parent (rectangles with the parent's layer count) joins the
+parent's sector type; any other is searched "alone" (its own sector type, k and threshold), on its parent's layer
+"slots" (``swap.slot_view``: the parent's type and k), or "either": both, their coincidences united, since a bunch
+is vetoed when either search fires (the deadtime counterpart of the P_miss minimum the swap figures of merit take).
+Approximation: a swapped module's counters are numbered apart from its neighbours', so the finder's adjacent-counter
+PE sum does not cross the module boundary. Validity per swapped module (``swap_volume_inside``,
+``swap_step_coverage``): the share of its new counters' volume inside stock scintillator and the share of the stock
+deposits in its old counters that land in its new ones; both near 1 means re-binning is exact for it. Scintillator
+added where stock had aluminium or air holds no pool deposits (they were never tracked there), and the global
+``coverage`` does not see it.
 """
 from __future__ import annotations
 
@@ -56,21 +70,24 @@ def _counters_values(counters):
     return G.parse_simpleconfig(LA.read_text(counters))
 
 
-def sector_geom(dg, counters):
+def sector_geom(dg, counters, parent=None, types=None):
     """coinc.SectorGeom of a design (boxes or prisms): counters numbered across the sectors of one sector type as the
     stock finder does (crs.precedingSectorFor), positions along width and thickness in Mu2e coordinates, read-out end
     positions along the length. Sectors absent from the counters file (fillers, segments) take their parent's
-    settings and follow it in the chain."""
+    settings and follow it in the chain. parent: {sector: stock sector} for sectors layout.parent_of does not know
+    (module swaps' pseudo-sectors); types: {sector: finder sector type} overriding the counters file's."""
     from ..design import layout as LA
     c = _counters_values(counters)
     names = list(dg.sector_names)
     stock = [n for n in names if f"crs.sectorType{n}" in c]
 
     def key(n):
+        if parent and n in parent:
+            return parent[n]
         return n if n in stock else LA.parent_of(n, stock)
 
     ns = len(names)
-    st = np.array([int(c[f"crs.sectorType{key(n)}"]) for n in names])
+    st = np.array([int(types[n]) if types and n in types else int(c[f"crs.sectorType{key(n)}"]) for n in names])
     per_layer = np.array([int(dg.counter[dg.sector == s].max()) + 1 if (dg.sector == s).any() else 0
                           for s in range(ns)])
     # Offline numbering: a stock sector's counters follow those of its precedingSectorFor chain (design counts per
@@ -108,9 +125,10 @@ def sector_geom(dg, counters):
                         st, names, p0, p1, side0, side1)
 
 
-def finder_cuts(dg, cuts):
+def finder_cuts(dg, cuts, k=None, thr=None):
     """Finder cuts per design sector name (fillers and segments take their parent's), with the design's PE threshold
-    and its k of N (design.veto.required_layers) when the design sets them."""
+    and its k of N (design.veto.required_layers) when the design sets them. k, thr: per design sector index,
+    replacing both (module swaps: swap.rules)."""
     from dataclasses import replace
     from ..design import layout as LA
     from ..design import veto as V
@@ -119,11 +137,141 @@ def finder_cuts(dg, cuts):
     out = {}
     for s, n in enumerate(dg.sector_names):
         c = cuts[n if n in cuts else LA.parent_of(n, stock)]
-        k = int(V.required_layers(int(dg.n_layers[s]), int(c.coincidence_layers), d.coincidence_layers,
+        if k is not None:
+            out[n] = replace(c, coincidence_layers=int(k[s]),
+                             pe_threshold=float(thr[s]) if thr is not None else c.pe_threshold)
+            continue
+        kk = int(V.required_layers(int(dg.n_layers[s]), int(c.coincidence_layers), d.coincidence_layers,
                                   d.spare_layers))
-        out[n] = replace(c, coincidence_layers=k,
+        out[n] = replace(c, coincidence_layers=kk,
                          **({"pe_threshold": float(d.pe_threshold)} if d.pe_threshold is not None else {}))
     return out
+
+
+@dataclass
+class Search:
+    """One coincidence search of the design MC: finder geometry G and cuts per sector, the geometry whose layers the
+    coincidence table reads (dg), and keep [nbars]: a cluster is kept only with a hit on such a bar (None: all)."""
+    G: object
+    cuts: dict
+    dg: object
+    keep: object = None
+
+
+def swap_searches(sw, ctx, counters, base, mixed="either"):
+    """The coincidence searches of a module swap (module docstring). ctx: swap.context(ctx, sw); base: the stock
+    groups (fom.sector_type_groups); mixed: "alone", "slots" or "either" (swap.MIXED). The slots search keeps only
+    clusters with a hit in a slot-mapped module (the others repeat the alone search) when both run. A module with
+    more than 4 layers is searched alone with its own k of N (reco.coinc beyond the stock; NumPy finder only)."""
+    from ..design import swap as S
+    if mixed not in S.MIXED:
+        raise ValueError(f"mixed must be one of {S.MIXED}")
+    parent = {n: p["parent"] for n, p in sw.pseudo.items()}
+    _, thr, k = S.rules(sw, ctx)
+    joined = {n for n, _ in S.groups(sw, base)}
+    types = {n: 1000 + i for i, n in enumerate(n for n in sw.pseudo if n not in joined)}
+    alone = Search(sector_geom(sw.dg, counters, parent, types), finder_cuts(sw.dg, ctx.cuts, k, thr), sw.dg)
+    sv = S.slot_view(sw, base) if mixed != "alone" else None
+    if sv is None:
+        return [alone]
+    dg2, _, todo = sv
+    k2 = k.copy()
+    for si, pi in todo.items():          # the parent's k on its layer slots, as swap.score
+        k2[si] = k[pi]
+    only = mixed == "slots"
+    slots = Search(sector_geom(dg2, counters, parent), finder_cuts(dg2, ctx.cuts, k2, thr), dg2,
+                   None if only else np.isin(sw.dg.sector, list(todo)))
+    return [slots] if only else [alone, slots]
+
+
+def swap_volume_inside(sw, dg0, n_per_bar=256, seed=0):
+    """{pseudo-sector: share of its counters' volume inside stock scintillator (any counter of dg0)}: points uniform
+    in each counter (drawn in its bounding box and kept where the swapped geometry places them in that counter, so
+    prisms too)."""
+    from . import rebin as RB
+    rng = np.random.default_rng(seed)
+    out = {}
+    for n, p in sw.pseudo.items():
+        bars = np.flatnonzero(sw.dg.sector == p["index"])
+        loc = rng.uniform(-1.0, 1.0, (len(bars), n_per_bar, 3)) * sw.dg.halflen[bars][:, None, :]
+        pts = (sw.dg.center[bars][:, None, :] + loc @ sw.dg.axes[p["index"]]).reshape(-1, 3)
+        own = RB.locate(sw.dg, pts) == np.repeat(bars, n_per_bar)
+        out[n] = float(np.mean(RB.locate(dg0, pts[own]) >= 0)) if own.any() else float("nan")
+    return out
+
+
+def swap_step_coverage(steps, sw, dg0, acc=None):
+    """Accumulate {pseudo-sector: [kept, total]} deposit energy of steps (at their midpoints) in the stock counters
+    the swap removed from that module (total) and the part of it inside the module's new counters (kept)."""
+    from . import rebin as RB
+    acc = {} if acc is None else acc
+    if not sw.pseudo:
+        return acc
+    mid = 0.5 * (np.stack([np.asarray(steps[c], np.float64) for c in ("x0", "y0", "z0")], 1)
+                 + np.stack([np.asarray(steps[c], np.float64) for c in ("x1", "y1", "z1")], 1))
+    e = np.asarray(steps["edep"], np.float64)
+    removed = np.zeros(dg0.nbars, bool)
+    removed[np.asarray(sw.removed_bars, np.int64)] = True
+    near = np.zeros(len(mid), bool)            # cheap pre-selection: inside a removed bar's bounding sphere
+    rb = np.flatnonzero(removed)
+    for s in np.unique(dg0.sector[rb]):
+        b = rb[dg0.sector[rb] == s]
+        lo = (dg0.center[b] - np.linalg.norm(dg0.halflen[b], axis=1)[:, None]).min(0)
+        hi = (dg0.center[b] + np.linalg.norm(dg0.halflen[b], axis=1)[:, None]).max(0)
+        near |= np.all((mid >= lo) & (mid <= hi), axis=1)
+    i = np.flatnonzero(near)
+    b0 = RB.locate(dg0, mid[i])
+    j = b0 >= 0
+    i, b0 = i[j], b0[j]
+    j = removed[b0]
+    i, b0 = i[j], b0[j]
+    b1 = RB.locate(sw.dg, mid[i])
+    for n, p in sw.pseudo.items():
+        m = (dg0.sector[b0] == dg0.sector_names.index(p["parent"])) & (dg0.module[b0] == p["module"])
+        a = acc.setdefault(n, [0.0, 0.0])
+        a[1] += float(e[i[m]].sum())
+        a[0] += float(e[i[m]][(b1[m] >= 0) & (sw.dg.sector[np.maximum(b1[m], 0)] == p["index"])].sum())
+    return acc
+
+
+def _keep_clusters(out, keep):
+    """A find() output reduced to the clusters with at least one member on a bar where keep is True."""
+    P = out["pulses"]
+    ncl = len(out["cl_event"])
+    if ncl == 0:
+        return out
+    pkey = np.asarray(P["ev"], np.int64) * (1 << 20) + np.asarray(P["idx"], np.int64)
+    po = np.argsort(pkey, kind="stable")
+    mcl = np.asarray(out["mem_cl"], np.int64)
+    mkey = np.asarray(out["mem_event"], np.int64) * (1 << 20) + np.asarray(out["mem_idx"], np.int64)
+    j = po[np.clip(np.searchsorted(pkey[po], mkey), 0, len(po) - 1)] if len(po) else np.zeros(0, np.int64)
+    hit = (pkey[j] == mkey) & keep[np.asarray(P["bar"], np.int64)[j]] if len(po) else np.zeros(len(mcl), bool)
+    ok = np.zeros(ncl, bool)
+    ok[mcl[hit]] = True
+    new = np.cumsum(ok) - 1
+    res = {k: np.asarray(v)[ok] for k, v in out.items() if k.startswith("cl_")}
+    m = ok[mcl]
+    res.update(mem_cl=new[mcl[m]], mem_idx=np.asarray(out["mem_idx"])[m], mem_event=np.asarray(out["mem_event"])[m],
+               pulses=P)
+    return res
+
+
+def _union(tables):
+    """Coincidence tables of several searches as one (events in order; per-layer columns padded to the widest)."""
+    if len(tables) == 1:
+        return tables[0]
+    nl = max(t["pe_layer"].shape[1] for t in tables)
+    out = {}
+    for k in tables[0]:
+        if k == "pe_layer":
+            parts = [np.pad(t[k], ((0, 0), (0, nl - t[k].shape[1]))) for t in tables]
+        elif k == "pe_side":
+            parts = [np.pad(t[k], ((0, 0), (0, 2 * nl - t[k].shape[1]))) for t in tables]
+        else:
+            parts = [t[k] for t in tables]
+        out[k] = np.concatenate(parts)
+    o = np.argsort(out["ev"], kind="stable")
+    return {k: v[o] for k, v in out.items()}
 
 
 # ------------------------------------------------------------------------------------------------------- response
@@ -166,8 +314,10 @@ def piece_local(pieces, dg):
     return np.einsum("nij,nj->ni", dg.axes[dg.sector[b]], pts - dg.center[b])
 
 
-def deposit_pe(pieces, dg, ctx, optics, cfg=DesignResponse(), dtype=np.float64):
-    """Expected PE [n, 2] and mean photon arrival delay [n, 2] (ns after the deposit) at the two ends of each piece."""
+def deposit_pe(pieces, dg, ctx, optics, cfg=DesignResponse(), dtype=np.float64, pe_fn=None):
+    """Expected PE [n, 2] and mean photon arrival delay [n, 2] (ns after the deposit) at the two ends of each piece.
+    pe_fn(idx, pos, p, optics, dtype, times=, n_samples=): the design optics (default fom.sector_pe on dg; module
+    swaps: swap.sector_pe)."""
     from mu2efastsim import eloss, materials
     from ..design import fom as F
     n = len(pieces["bar"])
@@ -180,8 +330,11 @@ def deposit_pe(pieces, dg, ctx, optics, cfg=DesignResponse(), dtype=np.float64):
     b[:, 2] += half
     idx = np.stack([np.zeros(n, np.int64), np.asarray(pieces["bar"], np.int64)], 1)
     p = np.array([cfg.p_ref])
-    pe, tm, _ = F.sector_pe(dg, ctx, idx, np.concatenate([a, b], 1), p, optics, dtype, times="mean",
-                             n_samples=1)            # a point deposit: the 1 mm chord at its midpoint
+    if pe_fn is None:
+        def pe_fn(*x, **kw):
+            return F.sector_pe(dg, ctx, *x, **kw)
+    pe, tm, _ = pe_fn(idx, np.concatenate([a, b], 1), p, optics, dtype, times="mean",
+                      n_samples=1)                   # a point deposit: the 1 mm chord at its midpoint
     dedx = float(eloss.dedx_restricted(materials.POLYSTYRENE, np.array([cfg.p_ref]), np.inf)[0])
     scale = np.asarray(pieces["edep"], np.float64) / (dedx * 2 * half)
     return (pe * scale[:, None]).astype(dtype), np.asarray(tm, np.float64)
@@ -252,6 +405,8 @@ def find(P, G, cuts, nbars, fcfg=None, use_jax=True):
     fcfg = fcfg or C.FinderConfig(cuts=dict(cuts))
     status = np.zeros(nbars * 4, np.int64)
     cols = [P[k] for k in ("idx", "bar", "sipm", "time", "pe", "seq")]
+    if use_jax and int(np.max(G.layer)) >= C.N_LAYERS:
+        raise ValueError(f"the JAX finder is {C.N_LAYERS}-layer only: use the NumPy finder for this design")
     if use_jax:
         from ..reco import coinc_jax as J
         out = J.finish(J.find_async(P["ev"], *cols, G, status, fcfg, with_pos=True))
@@ -278,23 +433,20 @@ def find(P, G, cuts, nbars, fcfg=None, use_jax=True):
 
 
 def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10, use_jax=True, timers=None,
-            dtype=np.float64):
+            dtype=np.float64, searches=None, pe_fn=None):
     """Mixed pool steps (fastmc.draw) -> coincidence table on the design (fastmc.coinc_table columns) and the
-    deposit coverage (kept / total deposit energy). dtype: the deposit PE arithmetic (float32 or float64)."""
+    deposit coverage (kept / total deposit energy). dtype: the deposit PE arithmetic (float32 or float64).
+    searches: [Search] whose coincidences are united (default: the stock finder on dg; module swaps:
+    swap_searches); pe_fn: deposit_pe's optics."""
     dtype = np.dtype(dtype).type          # the optics take the scalar type (np.float32), not a dtype instance
     import time as _time
     from . import fastmc as FM
     from . import rebin as RB
     timers = timers if timers is not None else {}
-    nl = int(np.max(dg.n_layers))
-    if nl > C.N_LAYERS:            # the finder's layer slots: a 5th layer would be dropped or read as the other side
-        raise ValueError(f"design MC: {nl} layers per module; the stock finder (reco.coinc) handles at most "
-                         f"{C.N_LAYERS}")
-    G = sector_geom(dg, ctx.counters)
-    cuts = finder_cuts(dg, ctx.cuts)
+    searches = searches or [Search(sector_geom(dg, ctx.counters), finder_cuts(dg, ctx.cuts), dg)]
     ev = np.asarray(steps["event"], np.int64)
     n = len(timing.keys)
-    outs, kept, tot = [], 0.0, 0.0
+    outs, kept, tot = [[] for _ in searches], 0.0, 0.0
     for a in range(0, n, chunk):
         b = min(a + chunk, n)
         r = slice(np.searchsorted(ev, a), np.searchsorted(ev, b))
@@ -306,14 +458,17 @@ def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10,
         kept += cov * e if np.isfinite(cov) else 0.0
         tot += e
         t1 = _time.perf_counter()
-        pe, delay = deposit_pe(pieces, dg, ctx, optics, cfg, dtype)
+        pe, delay = deposit_pe(pieces, dg, ctx, optics, cfg, dtype, pe_fn)
         t2 = _time.perf_counter()
         P = make_pulses(pieces, pe, delay, timing, rng, cfg)
         t3 = _time.perf_counter()
-        outs.append(find(P, G, cuts, dg.nbars, use_jax=use_jax))
+        for i, sr in enumerate(searches):
+            o = find(P, sr.G, sr.cuts, dg.nbars, use_jax=use_jax)
+            outs[i].append(o if sr.keep is None else _keep_clusters(o, sr.keep))
         t4 = _time.perf_counter()
         for k, v in (("rebin_s", t1 - t0), ("optics_s", t2 - t1), ("pulses_s", t3 - t2), ("finder_s", t4 - t3)):
             timers[k] = timers.get(k, 0.0) + v
         timers["pulses"] = timers.get("pulses", 0) + len(P["ev"])
         timers["deposits"] = timers.get("deposits", 0) + len(pieces["bar"])
-    return FM.coinc_table(outs, dg), (kept / tot if tot > 0 else float("nan"))
+    table = _union([FM.coinc_table(o, sr.dg) for o, sr in zip(outs, searches)])
+    return table, (kept / tot if tot > 0 else float("nan"))

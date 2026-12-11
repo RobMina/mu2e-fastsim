@@ -384,10 +384,19 @@ def _ladder_rep(lad):
                     sector_err=v["sector_err"]) for k, v in lad.items()}
 
 
+SWAP_ENERGY_INDICATIVE = 0.90   # a swapped module keeping less of the stock deposit energy removes enough
+                                # scintillator that the stock showers no longer match: in scope, but indicative
+SWAP_COVERAGE_MIN = 0.98   # every swapped module's volume inside stock scintillator, and the global coverage:
+                           # re-binning is exact above this (designmc module docstring); below, new transport. The
+                           # per-module energy coverage is reported: deposits in the design's own new gaps are
+                           # dropped as in a segment gap, a property of the design, not a missing transport
+
+
 def _design_setup(a, spec=None, ctx=None):
-    """(design geometry, fom.Context, OpticsConfig, DesignResponse) of a design spec ("nominal", a JSON path or
-    string of module.Design fields; default --design) on the run configuration's counters. ctx: a Context to share
-    (its lookup tables load once)."""
+    """(design geometry, fom.Context, OpticsConfig, DesignResponse, extra) of a design spec ("nominal", a JSON path
+    or string of module.Design fields, or {"swap": ...}: _swap_setup; default --design) on the run configuration's
+    counters. ctx: a Context to share (its lookup tables load once); extra: {} for a design, the swap's pieces for a
+    module swap (with "base_ctx", the Context to share)."""
     from crvfastsim import runconfig
     from ..design import fom as F
     from ..design import module as M
@@ -395,6 +404,8 @@ def _design_setup(a, spec=None, ctx=None):
     from . import designmc as DM
     rc = runconfig.REGISTRY[a.rc]
     spec = spec if spec is not None else (a.design or "nominal")
+    if isinstance(spec, dict) and "swap" in spec:
+        return _swap_setup(a, spec["swap"], ctx)
     if isinstance(spec, dict):
         fields = spec
     elif spec == "nominal":
@@ -407,7 +418,43 @@ def _design_setup(a, spec=None, ctx=None):
                            native_lookup_dir=a.native_lookup_dir)
     dg = M.build(design, ctx.counters, {n: s.yield_per_mev for n, s in ctx.sectors.items()})
     optics = O.OpticsConfig(photon_yield_scale=rc.photon_yield_scale, table_mode=a.table_mode)
-    return dg, ctx, optics, DM.DesignResponse(**json.loads(a.design_response))
+    return dg, ctx, optics, DM.DesignResponse(**json.loads(a.design_response)), {}
+
+
+def _swap_setup(a, sp, ctx=None):
+    """_design_setup of a module swap (design.swap) on the stock design: sp = {"modules": "S.m<i>,...", "n_swap": n
+    (the first n; default all), "rep": swap.Replacement dict (or a list, one per module), "mixed": "either" | "alone"
+    | "slots" (designmc.swap_searches; default "either"), "ref_prism": [thickness, base] of the native prism tables
+    for reference-scaled prisms}. Native tables come from --native-lookup-dir."""
+    from crvfastsim import runconfig
+    from ..design import fom as F
+    from ..design import module as M
+    from ..design import optics as O
+    from ..design import swap as S
+    from . import designmc as DM
+    rc = runconfig.REGISTRY[a.rc]
+    ctx = ctx or F.Context(counters=rc.counters, sectors=dict(rc.sectors), cuts=dict(rc.cuts),
+                           native_lookup_dir=a.native_lookup_dir)
+    dg0 = M.build(M.Design(), ctx.counters, {n: s.yield_per_mev for n, s in ctx.sectors.items()})
+    mods = S.parse_modules(sp["modules"])
+    mods = mods[:int(sp["n_swap"])] if sp.get("n_swap") else mods
+    rj = sp.get("rep", {})
+    reps = [S.Replacement.from_dict(x) for x in (rj if isinstance(rj, list) else [rj] * len(mods))]
+    sw = S.build(dict(zip(mods, reps)), dg0, ctx.counters)
+    sctx = S.context(ctx, sw)
+    ref = tuple(float(x) for x in sp["ref_prism"]) if sp.get("ref_prism") else None
+    mixed = sp.get("mixed", "either")
+    searches = DM.swap_searches(sw, sctx, ctx.counters, F.sector_type_groups(ctx.counters), mixed)
+
+    def pe_fn(idx, pos, p, cfg, dtype, times=None, n_samples=O.N_SAMPLES):
+        return S.sector_pe(sw, sctx, idx, pos, p, cfg, dtype, times=times, ref_prism=ref, n_samples=n_samples)
+
+    optics = O.OpticsConfig(photon_yield_scale=rc.photon_yield_scale, table_mode=a.table_mode)
+    extra = dict(sw=sw, dg0=dg0, searches=searches, pe_fn=pe_fn, base_ctx=ctx, step_cov={},
+                 swap=dict(sp, mixed=mixed, n_swapped=len(mods),
+                           replacements=[r.as_dict() for r in reps], searches=len(searches)),
+                 volume_inside=DM.swap_volume_inside(sw, dg0))
+    return sw.dg, sctx, optics, DM.DesignResponse(**json.loads(a.design_response)), extra
 
 
 def _design_setups(a):
@@ -421,7 +468,7 @@ def _design_setups(a):
     out, ctx = [], None
     for name, spec in specs.items():
         st = _design_setup(a, spec, ctx)
-        ctx = st[1]
+        ctx = st[4].get("base_ctx", st[1])
         out.append((name, st))
     return out
 
@@ -507,11 +554,14 @@ def main(argv=None):
         if dsns:
             from . import designmc as DM
             tot_e += float(np.sum(steps["edep"]))
-        for nm, (dg, ctx, optics, dcfg) in dsns:
+        for nm, (dg, ctx, optics, dcfg, ex) in dsns:
             t0 = time.perf_counter()
             drng = np.random.default_rng(np.random.SeedSequence([a.seed, b0, 1]))   # common draws for every design
             cd, cov = DM.respond(steps, tm, dg, ctx, optics, drng, dcfg, a.chunk,
-                                 use_jax=a.design_finder == "jax", timers=dtimers[nm], dtype=fdt)
+                                 use_jax=a.design_finder == "jax", timers=dtimers[nm], dtype=fdt,
+                                 searches=ex.get("searches"), pe_fn=ex.get("pe_fn"))
+            if "sw" in ex:
+                DM.swap_step_coverage(steps, ex["sw"], ex["dg0"], ex["step_cov"])
             kept[nm] += cov * float(np.sum(steps["edep"])) if np.isfinite(cov) else 0.0
             dtimers[nm]["response_s"] = dtimers[nm].get("response_s", 0.0) + time.perf_counter() - t0
             cd["ev"] = cd["ev"] + b0
@@ -559,6 +609,19 @@ def main(argv=None):
                      coinc_per_bunch=per_bunch_rates(dc, a.bunches, dnames),
                      unassigned=float(np.mean(dc["sector"] < 0)) if len(dc["sector"]) else 0.0,
                      ladder=_ladder_rep(dlad))
+        ex = st[4]
+        if "sw" in ex:
+            mc = {n: dict(energy=(v[0] / v[1]) if v[1] > 0 else None, energy_total_mev=v[1],
+                          volume_inside=ex["volume_inside"][n]) for n, v in ex["step_cov"].items()}
+            vol = min([m["volume_inside"] for m in mc.values()] or [1.0])
+            en = min([m["energy"] for m in mc.values() if m["energy"] is not None] or [1.0])
+            glob = block["coverage"] if block["coverage"] is not None else 1.0
+            # "either": a coincidence on a module searched alone is also found by the slots search, so coinc and
+            # coinc_per_bunch count it twice; the ladder (vetoed events) does not
+            block.update(coinc_counts_both_searches=len(ex["searches"]) > 1)
+            block.update(swap=ex["swap"], module_coverage=mc, module_volume_inside_min=vol, module_energy_min=en,
+                         in_scope=bool(vol >= SWAP_COVERAGE_MIN and glob >= SWAP_COVERAGE_MIN),
+                         indicative=bool(en < SWAP_ENERGY_INDICATIVE))
         if a.designs is None:
             rep["design"] = block
         else:
