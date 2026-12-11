@@ -1,5 +1,5 @@
 """Kit task plugins (endpoints.plugins): discovery, an entry point replacing an in-tree plugin, and the schema, routes
-and capabilities the kit takes from a plugin."""
+and capabilities the kit takes from a plugin (crv_design as the in-tree plugin: crv/tests/test_design_kit.py)."""
 from types import SimpleNamespace
 
 import pytest
@@ -63,11 +63,3 @@ def test_a_task_without_a_plugin_keeps_the_plain_route(fake_plugins):
     with pytest.raises(ValueError, match="no parameter schema"):
         PA.schema("toy", ("width",))
 
-
-def test_crv_design_is_the_in_tree_plugin():
-    pytest.importorskip("crvfastsim", reason="crv on PYTHONPATH")
-    from mu2efastsim.endpoints import kit
-    plugins.by_task.cache_clear()
-    assert plugins.for_task("crv_design").__name__ == "crvfastsim.design.kit_task"
-    assert "crv_design" in kit.TASKS
-    assert {"crv_design"} <= kit.TABLE_TASKS & kit.DELEGATED_ONLY & kit.MOUNTED_BODIES

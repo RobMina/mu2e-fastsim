@@ -588,3 +588,12 @@ def test_eaf_refuses_a_deadtime_calibration(tmp_path):
 def test_deadtime_calibration_refused_with_a_module_swap():
     with pytest.raises(ValueError, match="module swap"):
         KU.validate({"task": "crv_design", "swap_modules": "T1.m0", "deadtime_calibration": "stock_v1"})
+
+
+def test_crv_design_is_the_in_tree_kit_plugin():
+    """The kit registers crv_design through endpoints.plugins (the in-tree plugin), with its three kit flags."""
+    from mu2efastsim.endpoints import kit, plugins
+    plugins.by_task.cache_clear()
+    assert plugins.for_task("crv_design") is KT
+    assert "crv_design" in kit.TASKS
+    assert {"crv_design"} <= kit.TABLE_TASKS & kit.DELEGATED_ONLY & kit.MOUNTED_BODIES
