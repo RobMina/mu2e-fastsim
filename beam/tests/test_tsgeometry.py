@@ -144,15 +144,20 @@ def _chord(g, a, b, key):
     return g.columns(np.atleast_2d(a), np.atleast_2d(b))[key]
 
 
-def test_selection_and_complete_compositions(geometry, tmp_path):
+def test_geometry_registers_no_element(tmp_path):
+    """Geometry keeps its compositions to itself: building it leaves the shared element table as it was (As, an
+    element of the fixture in no shared table, is not added; no existing entry is overwritten)."""
+    path = tmp_path / 'synthetic.gdml'
+    ET.ElementTree(_fixture()).write(path)
+    before = dict(materials.ELEMENTS)
+    Geometry(path)
+    assert materials.ELEMENTS == before
+    assert 'As' not in materials.ELEMENTS
+
+
+def test_selection_and_complete_compositions(geometry):
     g = geometry
     assert len(g._vacuum) == 5 and len(g._matter) == 13 and len(g.materials) == 7
-    # No global registration: As (in no shared element table) stays out of it, and building the geometry again
-    # leaves the shared table unchanged.
-    assert 'As' not in materials.ELEMENTS
-    before = dict(materials.ELEMENTS)
-    Geometry(tmp_path / 'synthetic.gdml')
-    assert materials.ELEMENTS == before
     for m in g.materials.values():
         assert isinstance(m, materials.Material)
         assert sum(m.fractions.values()) == pytest.approx(1)
