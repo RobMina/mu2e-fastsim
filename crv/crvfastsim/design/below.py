@@ -99,8 +99,8 @@ def resolve_materials(gdml, names):
 
 
 def _range_table(mat):
-    """(T [MeV], CSDA range [mm]) of a muon in `mat`: the stock range table (crvfastsim.transport._range_loss, Bethe
-    from 15 MeV/c with the residual range below it)."""
+    """(T [MeV], CSDA range [mm]) of a muon in `mat`: the stock range table (hep-simkernels transport.range_table
+    through crvfastsim.transport._range_loss, Bethe from 15 MeV/c with the residual range below it)."""
     from .. import transport as TR
     TR._range_loss(mat, np.array([100.0]), np.array([0.0]))
     return TR._RANGE_TABLES[getattr(mat, "name", id(mat))]
@@ -193,10 +193,8 @@ class BelowWorld:
 
 def exit_t(o, d, lo, hi):
     """Path parameter where each line leaves the box [lo, hi] (0 when it starts outside going away)."""
-    with np.errstate(divide="ignore", invalid="ignore"):
-        ta, tb = (lo - o) / d, (hi - o) / d
-    t = np.nan_to_num(np.maximum(ta, tb), nan=np.inf, posinf=np.inf, neginf=-np.inf).min(1)
-    return np.clip(t, 0.0, None)
+    from mu2efastsim import transport as core_tr
+    return core_tr.box_exit(o, d, lo, hi)
 
 
 def transport_replicas(rng, bw, o, d, p, lo, hi, step=500.0, max_iter=400):
@@ -204,114 +202,56 @@ def transport_replicas(rng, bw, o, d, p, lo, hi, step=500.0, max_iter=400):
     of at most `step` mm, straggled loss per material (stock slab_loss, materials in name order), range-out, and
     Highland scattering of the step's material at its x/X0 centroid (angle plus the displacement spread about the
     centroid, cumulative x/X0 for the log term), as transport.scattered_crossings treats the gap between two bars.
-    Air gives the mean loss at the starting |p| and no scattering.
+    Air gives the mean loss at the starting |p| and no scattering. The NumPy reference of hep-simkernels
+    (transport.step_transport) on the BelowWorld's column; the device backend is device_transport.
 
     Returns segments (replica [s], start [s, 3], direction [s, 3], length [s], |p| at start [s], path offset [s]) in
     order per replica, and per replica: path length travelled, |p| at the end, stopped (ranged out inside the box)."""
     from mu2efastsim import transport as core_tr
-    from .. import transport as TR
-    n = len(o)
-    pos, dirn = np.array(o, float), np.array(d, float)
-    pc = np.array(p, float)
-    dist, xcum = np.zeros(n), np.zeros(n)
-    stopped = np.zeros(n, bool)
-    dedx_air = eloss.dedx_restricted(materials.AIR, np.maximum(pc, 1.0), 1e9)
-    seg_start, seg_dist, seg_p = pos.copy(), np.zeros(n), pc.copy()     # current open segment of each track
-    rows = []
-    active = np.flatnonzero(pc > 1.0)
-    for _ in range(max_iter):
-        if not len(active):
-            break
-        a = active
-        rem = exit_t(pos[a], dirn[a], lo, hi)
-        go = rem > 1e-6
-        a, rem = a[go], rem[go]
-        if not len(a):
-            break
-        L = np.minimum(rem, step)
-        col = bw.column(pos[a], dirn[a], L, moments=True)
-        xs, s1, s2, solid = np.zeros(len(a)), np.zeros(len(a)), np.zeros(len(a)), np.zeros(len(a))
-        p_in = pc[a].copy()
-        live = np.ones(len(a), bool)
-        stop_at = np.full(len(a), np.inf)
-        for m in sorted(col):
-            ln, m1, m2 = col[m]
-            hit = np.flatnonzero((ln > 0) & live)
-            if not len(hit):
-                continue
-            q = a[hit]
-            tk0 = np.sqrt(pc[q] ** 2 + eloss.MMU ** 2) - eloss.MMU
-            mat = bw.material[m]
-            loss = core_tr.slab_loss(rng, mat, pc[q], ln[hit])
-            # near the end of the range (stock range_out): the CSDA range straggled by RANGE_STRAGGLE
-            rl = TR._range_loss(mat, pc[q], ln[hit])
-            near = np.flatnonzero(rl > TR.RANGE_NEAR * tk0)
-            g = np.zeros(len(q))
-            if len(near):
-                g[near] = rng.standard_normal(len(near))
-                loss[near] = TR._range_loss(mat, pc[q[near]], ln[hit][near], g[near])
-            out = loss >= tk0
-            if out.any():                                   # ranged out: stop at the (straggled) range past the
-                h = hit[out]                                # material's entry (exact for one interval per step)
-                r = bw.range_mm(m, pc[q[out]]) * np.maximum(1 + TR.RANGE_STRAGGLE * g[out], 0.0)
-                entry = np.maximum(m1[h] / ln[h] - ln[h] / 2, 0.0)
-                stop_at[h] = np.minimum(stop_at[h], entry + np.clip(r, 0.0, ln[h]))
-                live[h] = False
-            pc[q] = core_tr._p_after(pc[q], loss)
-            if out.any():
-                pc[a[h]] = 0.0
-            xs += ln / bw.x0[m]
-            s1 += m1 / bw.x0[m]
-            s2 += m2 / bw.x0[m]
-            solid += ln
-        air = np.clip(L - solid, 0.0, None)
-        pc[a[live]] = core_tr._p_after(pc[a[live]], dedx_air[a[live]] * air[live])
-        # ranged out in this step: close the segment at the stop point
-        dead = np.flatnonzero(~live)
-        if len(dead):
-            q = a[dead]
-            sl = np.minimum(stop_at[dead], L[dead])
-            rows.append((q, seg_start[q].copy(), dirn[q].copy(), (dist[q] - seg_dist[q]) + sl, seg_p[q].copy(),
-                         seg_dist[q].copy()))
-            dist[q] += sl
-            stopped[q] = True
-        keep = np.flatnonzero(live)
-        a, L, xs, s1, s2, p_in = a[keep], L[keep], xs[keep], s1[keep], s2[keep], p_in[keep]
-        sc = xs > 0
-        # no material in the step: move on, the segment stays open
-        q = a[~sc]
-        pos[q] += dirn[q] * L[~sc][:, None]
-        dist[q] += L[~sc]
-        # material: kink at its x/X0 centroid, close the segment there, open the next one after the kick
-        q = a[sc]
-        if len(q):
-            x_, c1, c2 = xs[sc], s1[sc] / xs[sc], s2[sc] / xs[sc]
-            var = core_tr.highland_var_increment(np.sqrt(p_in[sc] * np.maximum(pc[q], 1.0)), xcum[q], xcum[q] + x_)
-            dth, dy = TR._msc_sample(rng, var, np.zeros(len(q)), np.maximum(c2 - c1 ** 2, 0.0))
-            xcum[q] += x_
-            kink = pos[q] + dirn[q] * c1[:, None]
-            rows.append((q, seg_start[q].copy(), dirn[q].copy(), (dist[q] - seg_dist[q]) + c1, seg_p[q].copy(),
-                         seg_dist[q].copy()))
-            dist[q] += c1
-            pos[q], dirn[q] = TR._kick(kink, dirn[q], dth, dy)
-            seg_start[q], seg_dist[q], seg_p[q] = pos[q].copy(), dist[q].copy(), pc[q].copy()
-            rest = L[sc] - c1                               # the step's material after the centroid is already charged:
-            pos[q] += dirn[q] * rest[:, None]               # cross the rest of the step on the turned line
-            dist[q] += rest
-        active = a[pc[a] > 1.0]
-    else:
-        raise RuntimeError(f"transport_replicas: tracks still inside the box after {max_iter} steps")
-    # the open segments of the tracks that left the box (or never moved): to the box exit
-    op = np.flatnonzero(~stopped)
-    if len(op):
-        rows.append((op, seg_start[op].copy(), dirn[op].copy(), (dist[op] - seg_dist[op]) +
-                     exit_t(pos[op], dirn[op], lo, hi), seg_p[op].copy(), seg_dist[op].copy()))
-    rep = np.concatenate([r[0] for r in rows]) if rows else np.zeros(0, np.int64)
-    rank = np.concatenate([np.full(len(r[0]), i) for i, r in enumerate(rows)]) if rows else np.zeros(0, np.int64)
-    out = [np.concatenate([r[j] for r in rows]) if rows else np.zeros((0, 3) if j in (1, 2) else 0) for j in range(6)]
-    order = np.lexsort((rank, rep))
-    seg = tuple(v[order] for v in out)
-    return seg, dist, pc, stopped
+    return core_tr.step_transport(rng, lambda o_, d_, t_: bw.column(o_, d_, t_, moments=True), bw.material, o, d, p,
+                                  lo, hi, step=step, max_iter=max_iter)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# device backend: hep-simkernels transport_jax.StepTransport on the BelowWorld's pieces
+
+BACKENDS = ("auto", "numpy", "jax")
+DEVICE_BATCH = 8192   # replicas per device batch (the device RNG streams depend on it: part of the cache key)
+
+
+def replica_backend(backend, tubes=False):
+    """The replica-build backend: "auto" is "jax" when JAX has an accelerator and the world has no tube / polycone
+    shells (they have no device column yet), else "numpy"; others as given."""
+    if backend not in BACKENDS:
+        raise ValueError(f"below backend {backend!r}: expected one of {BACKENDS}")
+    if backend == "auto":
+        if tubes:
+            return "numpy"
+        from . import veto as V
+        if not V.jax_available():
+            return "numpy"
+        import jax
+        return "jax" if jax.default_backend() != "cpu" else "numpy"
+    return backend
+
+
+def device_transport(bw, lo, hi, step=500.0, batch_size=DEVICE_BATCH):
+    """hep-simkernels StepTransport of a BelowWorld's pieces to the box [lo, hi], drawing slab slices with this
+    package's fast Urban sampler (eloss_transport_jax). The tube / polycone shells have no device column: fails closed."""
+    if bw.tubes:
+        raise NotImplementedError("below backend jax: the tube / polycone shells (BelowConfig.tubes) have no device "
+                                  "column yet; use backend numpy")
+    from mu2efastsim import transport_jax as HT
+    from .. import eloss_transport_jax as sampling
+    return HT.StepTransport(bw.pieces, bw.material, lo, hi, step=step, batch_size=batch_size,
+                            sampler=sampling.sample_loss)
+
+
+def device_affected(st, origin, direction, p, lo, hi, f_min, sy_min):
+    """affected() on the device: the straight line's material to the box exit (StepTransport.line_material)."""
+    t = exit_t(origin, direction, lo, hi)
+    f, _, sy = st.line_material(origin, direction, p, t)
+    return (f >= f_min) | (sy >= sy_min)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -339,16 +279,17 @@ class BelowConfig:
     tubes: bool = False          # also the tube / polycone shells (the DS region); the stock chain has none
     tube_skip: tuple = TUBE_SKIP  # tube volumes dropped with their daughters (tracker straws, calorimeter)
     affect: str = "material"     # replicas for: "material" (affected(): enough material met) or "all" muons
+    backend: str = "auto"        # replica build: "jax" (device), "numpy" (host reference), "auto" (jax on a GPU)
 
 
-def config(gdml, replicas=REPLICAS):
+def config(gdml, replicas=REPLICAS, backend="auto"):
     """BelowConfig for a GDML path (None when empty): mode "replicas" with `replicas` > 0 (the default: the below-plane
     scattering model), mode "range" (straight lines, no scattering) with 0. The GDML is identified by its content in the
     cache key, not by its path."""
     if not gdml:
         return None
     if replicas > 0:
-        return BelowConfig(gdml=os.path.abspath(gdml), mode="replicas", replicas=int(replicas))
+        return BelowConfig(gdml=os.path.abspath(gdml), mode="replicas", replicas=int(replicas), backend=backend)
     return BelowConfig(gdml=os.path.abspath(gdml))
 
 
@@ -514,8 +455,9 @@ def world_key(muons, cfg, dg):
         for c in iter(lambda: f.read(1 << 22), b""):
             h.update(c)
     h.update(np.ascontiguousarray(bars_box(dg)).tobytes())
-    with open(os.path.abspath(__file__), "rb") as f:
-        h.update(f.read())
+    for src in (os.path.abspath(__file__), materials.__file__):     # the Mu2e material definitions shape the world too
+        with open(src, "rb") as f:
+            h.update(f.read())
     return h.hexdigest()[:32]
 
 
@@ -595,13 +537,28 @@ def replicas_key(muons, cfg, dg):
         a = np.ascontiguousarray(np.asarray(muons[k], np.float64))
         h.update(f"{k}{a.shape}".encode())
         h.update(a.tobytes())
-    h.update(repr(replace(cfg, gdml="")).encode())   # the GDML by its content, below
+    backend = replica_backend(cfg.backend, cfg.tubes)
+    h.update(repr(replace(cfg, gdml="", backend=backend)).encode())   # the GDML by its content, below
     with open(cfg.gdml, "rb") as f:
         for c in iter(lambda: f.read(1 << 22), b""):
             h.update(c)
     h.update(np.ascontiguousarray(bars_box(dg)).tobytes())
-    with open(os.path.abspath(__file__), "rb") as f:
-        h.update(f.read())
+    # every source the replicas depend on: this module, the crv transport shim, the Mu2e materials and all of hep-simkernels (the
+    # transport, world column, energy loss, radiative loss and materials live there; a pin bump changes the key)
+    import hepsimkernels
+    from .. import transport as crv_tr
+    hsk = os.path.dirname(os.path.abspath(hepsimkernels.__file__))
+    srcs = [os.path.abspath(__file__), crv_tr.__file__, materials.__file__]   # + the Mu2e material definitions
+    srcs += sorted(os.path.join(r, f) for r, _, fs in os.walk(hsk) for f in fs if f.endswith(".py"))
+    if backend == "jax":
+        import jax
+        from mu2efastsim import precision as dprec
+        from .. import eloss_transport_jax as sampling
+        srcs.append(sampling.__file__)
+        h.update(f"jax {jax.__version__} {dprec.NAME} matmul {dprec.MATMUL} batch{DEVICE_BATCH}".encode())
+    for src in srcs:
+        with open(src, "rb") as f:
+            h.update(f.read())
     return h.hexdigest()[:32]
 
 
@@ -624,17 +581,29 @@ def build_replicas(muons, cfg, dg, cache_dir=None, log=None):
     lo, hi = bars_box(dg, cfg.crv_pad_mm)
     if cfg.affect not in AFFECT:
         raise ValueError(f"below affect {cfg.affect!r}: expected one of {AFFECT}")
-    aff = np.arange(len(p)) if cfg.affect == "all" else \
-        np.flatnonzero(affected(bw, o, d, p, lo, hi, cfg.f_min, cfg.sy_min_mm))
+    backend = replica_backend(cfg.backend, cfg.tubes)
+    st = device_transport(bw, lo, hi, cfg.step_mm) if backend == "jax" else None
+    if cfg.affect == "all":
+        aff = np.arange(len(p))
+    elif st is not None:
+        aff = np.flatnonzero(device_affected(st, o, d, p, lo, hi, cfg.f_min, cfg.sy_min_mm))
+    else:
+        aff = np.flatnonzero(affected(bw, o, d, p, lo, hi, cfg.f_min, cfg.sy_min_mm))
     if log:
-        log(f"below: {len(aff)} of {len(p)} muons affected ({bw.n_pieces} pieces, materials {bw.mats})")
+        log(f"below: {len(aff)} of {len(p)} muons affected ({bw.n_pieces} pieces, materials {bw.mats}; "
+            f"backend {backend})")
     R = int(cfg.replicas)
     parts = []
+    used = 0                                                  # device batches drawn so far (their RNG streams)
     for i, a in enumerate(range(0, len(aff), BUILD_BLOCK)):   # blocks bound the transport's memory
         ka = aff[a:a + BUILD_BLOCK]
-        rng = np.random.default_rng(cfg.seed if i == 0 else [cfg.seed, i])
         ro, rd, rp = np.repeat(o[ka], R, 0), np.repeat(d[ka], R, 0), np.repeat(p[ka], R)
-        seg, _, _, _ = transport_replicas(rng, bw, ro, rd, rp, lo, hi, step=cfg.step_mm)
+        if st is not None:
+            seg, _, _, _ = st.run(ro, rd, rp, cfg.seed, first_batch=used)
+            used += st.n_batches(len(rp))
+        else:
+            rng = np.random.default_rng(cfg.seed if i == 0 else [cfg.seed, i])
+            seg, _, _, _ = transport_replicas(rng, bw, ro, rd, rp, lo, hi, step=cfg.step_mm)
         parts.append((seg[0] + a * R,) + tuple(seg[1:]))
         if log and len(aff) > BUILD_BLOCK:
             log(f"below: replicas of {min(a + BUILD_BLOCK, len(aff))} of {len(aff)} affected muons")

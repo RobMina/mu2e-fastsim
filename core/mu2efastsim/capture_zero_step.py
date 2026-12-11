@@ -16,10 +16,11 @@ import numpy as np
 import pandas as pd
 import uproot
 
+from hepsimlib.capture.tables import frame, match, require, unique
+
 from . import capture
 from .capture_callbacks import _schema as _capture_schema
 from .capture_lifecycle import VECTORS, _integer
-from .saved_g4 import frame, match, require, unique
 
 CALLBACKS, EVENTS, SIMS = "zeroStepCallbacks", "zeroStepEvents", "zeroStepSims"
 PATHS = {CALLBACKS: "g4run/zeroStepCallbacks", EVENTS: "finalization/zeroStepEvents",
