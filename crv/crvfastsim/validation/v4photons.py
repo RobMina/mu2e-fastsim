@@ -17,6 +17,7 @@ Optionally --max-steps to bound the stock loop. --jax: the fast arm is the JAX t
 import time
 
 import numpy as np
+from hepsimbench.paired import cdf_shift  # noqa: F401  (V4 time criterion; re-exported for v4sipm)
 
 from mu2efastsim import plots
 
@@ -27,39 +28,6 @@ from ..analyses.census import SECTOR_GROUP
 GROUPS = ("EX", "T1", "T2", "M")
 THRESH = {"pe_per_sipm_rel": 0.005, "time_quantile_ns": 0.2}
 DEFAULT_COUNTERS = "Offline/Mu2eG4/geom/crv_counters_extracted_v04.txt"
-
-
-def cdf_shift(tf, ts, cf=None, cs=None, levels=(0.1, 0.5, 0.9), window=1.0):
-    """V4 time criterion: horizontal distance between the fast and reference CDFs at the reference's quantiles,
-    shift = -(F_fast(t_q) - F_ref(t_q)) / f(t_q), f = reference density over t_q +- window; and its standard error.
-
-    tf, ts: delays [ns]; cf, cs: cluster ids (event keys) of each entry. The error is cluster-robust (photons of one
-    event share steps, so they are not independent) and paired by cluster across the two arms (same steps in both):
-    var(F_fast - F_ref) = sum_c d_c^2 with d_c = (k_f,c - F_f n_f,c) / N_f - (k_s,c - F_s n_s,c) / N_s, where k counts the
-    cluster's entries below t_q. Without cluster ids each entry is its own cluster (binomial, too small for photons).
-    Returns (shift [L], error [L])."""
-    tf, ts = np.asarray(tf, float), np.asarray(ts, float)
-    srt_f, srt_s = np.sort(tf), np.sort(ts)
-    qs = np.quantile(srt_s, levels)
-
-    def cdf(a, x):
-        return np.searchsorted(a, x, side="right") / len(a)
-    dens = np.maximum((cdf(srt_s, qs + window) - cdf(srt_s, qs - window)) / (2.0 * window), 1e-12)
-    Ff, Fs = cdf(srt_f, qs), cdf(srt_s, qs)
-    shift = -(Ff - Fs) / dens
-    cf = np.arange(len(tf)) if cf is None else np.asarray(cf)
-    cs = (np.arange(len(ts)) + len(tf)) if cs is None else np.asarray(cs)
-    keys, inv = np.unique(np.concatenate([cf, cs]), return_inverse=True)
-    i_f, i_s = inv[:len(tf)], inv[len(tf):]
-    nf_c = np.bincount(i_f, minlength=len(keys)).astype(float)
-    ns_c = np.bincount(i_s, minlength=len(keys)).astype(float)
-    err = np.empty(len(qs))
-    for j, q in enumerate(qs):                      # three levels: a short loop, vectorised over clusters
-        kf_c = np.bincount(i_f, weights=(tf <= q).astype(float), minlength=len(keys))
-        ks_c = np.bincount(i_s, weights=(ts <= q).astype(float), minlength=len(keys))
-        d = (kf_c - Ff[j] * nf_c) / len(tf) - (ks_c - Fs[j] * ns_c) / len(ts)
-        err[j] = np.sqrt(np.sum(d * d)) / dens[j]
-    return shift, err
 
 
 def time_check(shift, err):

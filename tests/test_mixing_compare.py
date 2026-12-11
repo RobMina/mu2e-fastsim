@@ -39,3 +39,9 @@ def test_bad_occupancy_map_and_unpaired_shapes():
         occupancy(ak.Array([[9]]), np.arange(4), 4)
     with pytest.raises(ValueError):
         paired_counts(np.zeros((2, 3)), np.zeros((3, 2)))
+
+
+def test_proportional_counts_have_exactly_zero_ratio_error():
+    stock = np.array([[21.], [15.], [21.], [18.], [3.], [6.]])
+    r = paired_counts(stock, stock / 3)
+    assert r["ratio"][0] == pytest.approx(1 / 3) and r["ratio_error"][0] == 0.0

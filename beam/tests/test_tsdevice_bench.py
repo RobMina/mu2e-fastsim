@@ -6,6 +6,8 @@ jax = pytest.importorskip("jax")
 
 from beamfastsim import tsdevice as dev  # noqa: E402
 
+CHAIN = dev.Chain(None, None, None, None)    # resident stand-in: bench_prepare reads only its dtype (float64)
+
 
 @pytest.fixture
 def fake_resident(monkeypatch):
@@ -13,7 +15,7 @@ def fake_resident(monkeypatch):
     ref = {"x": np.arange(30.0).reshape(10, 3), "p": np.arange(30.0).reshape(10, 3) + 100, "t": np.arange(10.0),
            "pdg": np.arange(10)}
     monkeypatch.setattr(dev, "load_references", lambda paths, limit=None: loads.append(("ref", paths)) or ref)
-    monkeypatch.setattr(dev, "load_chain", lambda *a, **kw: loads.append(("chain", kw)) or "chain")
+    monkeypatch.setattr(dev, "load_chain", lambda *a, **kw: loads.append(("chain", kw)) or CHAIN)
     for name in ("TSDEV_REFERENCE", "TSDEV_GDML", "TSDEV_FIELD_CONFIG", "TSDEV_OFFLINE_ROOT", "TSDEV_MAPS",
                  "TSDEV_DS_GEOM", "TSDEV_DS_OFFLINE_ROOT", "TSDEV_DS_MAP"):
         monkeypatch.setenv(name, name.lower())
@@ -23,7 +25,7 @@ def fake_resident(monkeypatch):
 
 def test_fixed_inputs_tile_the_references(fake_resident):
     chain, (x, p, t, pdg) = dev.bench_prepare(25)
-    assert chain == "chain" and np.array_equal(np.asarray(pdg), np.arange(25) % 10)
+    assert chain is CHAIN and np.array_equal(np.asarray(pdg), np.arange(25) % 10)
 
 
 def test_fresh_inputs_draw_per_seed_and_load_once(fake_resident):

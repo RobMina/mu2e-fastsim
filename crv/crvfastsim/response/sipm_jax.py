@@ -21,6 +21,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from .sipm import NPIX
+from hepsimkernels.device.shapes import bucket
 from mu2efastsim import precision as dprec
 
 dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLOAT
@@ -30,9 +31,7 @@ jax.config.update("jax_enable_x64", True)
 GENERATIONS = 3
 NP2 = NPIX * NPIX
 
-
-def _bucket(n, lo=1 << 12):
-    return max(lo, 1 << int(np.ceil(np.log2(max(n, 1)))))
+MIN_BUCKET = 1 << 12
 
 
 @partial(dprec.jit, static_argnames=("M", "nx", "ny"))
@@ -191,8 +190,8 @@ def device_sipm(slot, t, valid, key, cum, ncol, dead, q_ct, vov, tau, p1, p2, ca
 def long_buckets(r):
     """Long-table shapes (SL, LL) that fit the measured long streams of a device_sipm result (two scalar syncs), or
     None when that table would exceed LONG_CELLS_MAX (send the chunk to the host path)."""
-    SL = _bucket(int(r["n_long_streams"]), LONG_SL)
-    LL = _bucket(int(r["max_long_stream"]), LONG_LL)
+    SL = bucket(int(r["n_long_streams"]), LONG_SL)
+    LL = bucket(int(r["max_long_stream"]), LONG_LL)
     return None if SL * LL > LONG_CELLS_MAX else (SL, LL)
 
 
@@ -225,7 +224,7 @@ def device_buckets(n_photons, cfg, NB=None):
     q_ct = (1.0 - (1.0 - cfg.cross_talk) ** 0.25) / cfg.p_fire(cfg.overvoltage)
     if NB is not None and NB < n_photons:
         raise ValueError(f"sipm_jax: photon capacity {NB} < {n_photons} photons")
-    NB = _bucket(n_photons) if NB is None else int(NB)
+    NB = bucket(n_photons, MIN_BUCKET) if NB is None else int(NB)
     Ms, prev = [], NB
     for _ in range(GENERATIONS):
         mu = 4 * q_ct * prev

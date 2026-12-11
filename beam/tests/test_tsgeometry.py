@@ -147,7 +147,7 @@ def _chord(g, a, b, key):
 def test_selection_and_complete_compositions(geometry):
     g = geometry
     assert len(g._vacuum) == 5 and len(g._matter) == 13 and len(g.materials) == 7
-    assert not {'As', 'V', 'Mo', 'P', 'S'} & materials.ELEMENTS.keys()
+    assert 'As' not in materials.ELEMENTS   # an element only the GDML defines (hep-simkernels has P, S, V, Mo)
     for m in g.materials.values():
         assert isinstance(m, materials.Material)
         assert sum(m.fractions.values()) == pytest.approx(1)

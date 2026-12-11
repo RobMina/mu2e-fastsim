@@ -46,8 +46,8 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from mu2efastsim import decays_jax, ehelix, eloss, eloss_jax
 from hepsimkernels.device import lanes
-from mu2efastsim import ehelix, eloss, eloss_jax
 
 from . import geometry as dsgeometry, simpleconfig, transport as dst, tsphysics as phys
 from .tstransport import FATES as TS_FATES
@@ -139,9 +139,6 @@ def shrink_levels():
 PLANE_TOL_F32 = 1e-2   # mm; float32 rounding of Mu2e coordinates near z = 4179 mm is ~5e-4 mm
 
 
-_DTYPE = "float64"    # chain dtype of build_chain when none is given (set_dtype)
-
-
 def _check_dtype(dtype):
     if dtype not in ("float32", "float64"):
         raise ValueError("dtype must be float32 or float64")
@@ -156,13 +153,6 @@ def precision_scope(dtype):
     process-wide switch did, while the process flag stays on: the hepsimkernels precision contract (x64 on in both
     modes) holds for every other stage in the same process."""
     return jax.enable_x64(_check_dtype(dtype) == "float64")
-
-
-def set_dtype(dtype):
-    """float64 (default) or float32: the dtype of chains build_chain makes afterwards without one. It no longer
-    switches JAX x64 for the process (precision_scope does that per chain); load_chain takes its dtype directly."""
-    global _DTYPE
-    _DTYPE = _check_dtype(dtype)
 
 
 _INF = jnp.inf
@@ -809,15 +799,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
         pion = at_decay & ~mu
         # pi -> mu nu, isotropic in the pion rest frame (tsphysics.decay_pions)
         kc, kp, kl = jax.random.split(k_dec, 3)
-        costh = jax.random.uniform(kc, pm.shape, _fdt(), -1.0, 1.0)
-        phi = jax.random.uniform(kp, pm.shape, _fdt(), 0.0, 2 * np.pi)
-        sinth = jnp.sqrt(jnp.maximum(1 - costh * costh, 0.0))
-        dirn = jnp.stack([sinth * jnp.cos(phi), sinth * jnp.sin(phi), costh], 1)
-        pstar = (phys.MPI - phys.MMU) * (phys.MPI + phys.MMU) / (2 * phys.MPI)
-        rest = pstar * dirn
-        epi = jnp.hypot(jnp.linalg.norm(p, axis=1), phys.MPI)
-        proj = jnp.sum(p * rest, axis=1) / (epi + phys.MPI)
-        pmu = rest + ((jnp.hypot(pstar, phys.MMU) + proj) / phys.MPI)[:, None] * p
+        pmu = decays_jax.two_body_massless(kc, kp, p, phys.MPI, phys.MMU, _fdt())
         p = jnp.where(pion[:, None], pmu, p)
         pdg = jnp.where(pion, -13 * jnp.sign(st.pdg), st.pdg)
         remaining = jnp.where(pion, jax.random.exponential(kl, pm.shape, _fdt()) * phys.TAU_MU_NS, remaining)
@@ -952,21 +934,24 @@ class Chain(NamedTuple):
 
 
 def build_chain(ts_field, ts_geom, ds_fm, ds_geom, settings=Settings(), ds_prm=dst.Params(), ts_chunk=256,
-                pool=None, dtype=None):
+                pool=None, dtype="float64"):
     """Compile-ready chain from device field/geometry objects (DeviceField, DeviceGeometry, DS FieldMap on device,
     DS BeamGeometry), which the caller builds inside precision_scope(dtype) (load_chain does). pool: TS lanes in
     flight (default: all inputs at once). Buckets of at most TAIL_LANES lanes run the tail_layout() chunk. dtype:
-    float64 or float32 (default: set_dtype's, float64)."""
-    tail = (TAIL_LANES, make_ts_chunk(ts_field, ts_geom, settings, ts_chunk, tail_layout())) if TAIL_LANES > 0 \
-        else None
-    return Chain(make_ts_chunk(ts_field, ts_geom, settings, ts_chunk), ts_geom,
-                 make_ds_chunk(ds_fm, ds_geom, ds_prm), ds_prm, pool, tail, _check_dtype(dtype or _DTYPE))
+    float64 or float32; the chunks (and the DS tables make_ds_chunk puts on the device) are built in its
+    precision_scope, and the field/geometry tables must already be in that dtype."""
+    with precision_scope(dtype):
+        tail = (TAIL_LANES, make_ts_chunk(ts_field, ts_geom, settings, ts_chunk, tail_layout())) \
+            if TAIL_LANES > 0 else None
+        return Chain(make_ts_chunk(ts_field, ts_geom, settings, ts_chunk), ts_geom,
+                     make_ds_chunk(ds_fm, ds_geom, ds_prm), ds_prm, pool, tail, dtype)
 
 
 def run_chain(chain, x, p, t, pdg, seed=20261107):
     """TS entrance states -> stops, all on the device. Returns (TSState, DS State); the DS state is per input lane
     (fate 9 and foil -1 for lanes that did not enter the DS as muons). Target stops: DS fate == 1. Runs in
-    precision_scope(chain.dtype)."""
+    precision_scope(chain.dtype); the returned arrays carry the chain's dtypes, but jnp arithmetic on them after the
+    call runs with x64 on (a float32 array meeting a non-weak float64 operand promotes to float64)."""
     with precision_scope(chain.dtype):
         key = jax.random.PRNGKey(seed)
         k_ts, k_ds = jax.random.split(key)

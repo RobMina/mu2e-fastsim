@@ -11,7 +11,7 @@ import numpy as np
 
 from . import linefind
 from .hitreco import unique_straw
-from .hitreco_jax import bucket
+from hepsimkernels.device.shapes import bucket
 
 jax.config.update("jax_enable_x64", True)
 

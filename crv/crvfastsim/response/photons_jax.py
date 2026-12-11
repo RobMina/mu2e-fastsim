@@ -17,6 +17,7 @@ import jax
 import jax.numpy as jnp
 
 from . import lookup, photons
+from hepsimkernels.device.shapes import bucket
 from mu2efastsim import precision as dprec
 
 dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLOAT
@@ -24,10 +25,6 @@ dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLO
 jax.config.update("jax_enable_x64", True)
 
 MIN_BUCKET = 1 << 12
-
-
-def _bucket(n):
-    return max(MIN_BUCKET, 1 << int(np.ceil(np.log2(max(n, 1)))))
 
 
 class _NB(dict):
@@ -142,7 +139,7 @@ def substep_photons(dt, rows, key, max_sub=1 << 22):
     out_s, out_c, out_t = [], [], []
     for a, b in zip(cuts[:-1], cuts[1:]):
         R = b - a
-        RB = _bucket(R)
+        RB = bucket(R, MIN_BUCKET)
         pad = RB - R
         chunk = {}
         for kname in ("s", "d"):
@@ -150,13 +147,13 @@ def substep_photons(dt, rows, key, max_sub=1 << 22):
         for kname in ROW_KEYS:
             chunk[kname] = jnp.asarray(np.pad(_row(rows, kname)[a:b], (0, pad)))
         chunk["nsub"] = jnp.asarray(np.pad(nsub[a:b], (0, pad)))  # padded rows have 0 substeps
-        SB = _bucket(int(nsub[a:b].sum()))
+        SB = bucket(int(nsub[a:b].sum()), MIN_BUCKET)
         key, ka, kb = jax.random.split(key, 3)
         narr, gbin, t, ri = _kernel_a(chunk, ka, dt.edges, dt.prob, SB, dt.nb, dt.const, dt.offsets)
         total = int(narr.sum())
         if total == 0:
             continue
-        tt, rr, valid = _kernel_b(narr, gbin, t, ri, kb, dt.cum, dt.dsum, _bucket(total))
+        tt, rr, valid = _kernel_b(narr, gbin, t, ri, kb, dt.cum, dt.dsum, bucket(total, MIN_BUCKET))
         tt, rr = dprec.host(tt)[:total], np.asarray(rr)[:total] + a
         out_s.append(rows["step"][rr])
         out_c.append(rows["chan"][rr])
@@ -219,16 +216,16 @@ def device_photons(dt, rows, key, row_step_offset=0, split=None):
     photon numbers x mean arrival probability), not from a host sync. Returns dict of device arrays + overflow flag."""
     nsub = rows["nsub"]
     R = len(nsub)
-    RB = _bucket(R)
+    RB = bucket(R, MIN_BUCKET)
     pad = RB - R
     chunk = {k: jnp.asarray(np.pad(rows[k], ((0, pad), (0, 0)))) for k in ("s", "d")}
     for k in ROW_KEYS:
         chunk[k] = jnp.asarray(np.pad(_row(rows, k), (0, pad)))
     chunk["nsub"] = jnp.asarray(np.pad(nsub, (0, pad)))
-    SB = _bucket(int(nsub.sum()))
+    SB = bucket(int(nsub.sum()), MIN_BUCKET)
     ntot = float(((rows["n_scint"] + rows["n_ck_s"] + rows["n_ck_f"]) * nsub * np.minimum(rows["dev"], 1.0)).sum())
     mu = ntot * dt.p_typical                             # expected arrivals; overflow is flagged and redone
-    AB = _bucket(int(ARRIVAL_SAFETY * mu + 8 * np.sqrt(mu) + 4096))
+    AB = bucket(int(ARRIVAL_SAFETY * mu + 8 * np.sqrt(mu) + 4096), MIN_BUCKET)
     step = jnp.asarray(np.pad(rows["step"] + row_step_offset, (0, pad)))
     chan = jnp.asarray(np.pad(rows["chan"], (0, pad)))
     fn = _photons_device_split if (_use_split() if split is None else split) else _photons_device
