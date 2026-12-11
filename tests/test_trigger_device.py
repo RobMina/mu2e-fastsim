@@ -875,6 +875,52 @@ def test_mpr_stock_sort_matches_libstdcxx():
     assert (np.sum(sel, axis=1) > 16).sum() > 100
 
 
+@pytest.mark.parametrize("x64", [False, True])
+def test_mpr_stock_sort_heap_fallback_matches_libstdcxx(x64):
+    """mpr._stock_sort past the introsort depth limit: McIlroy's adversary keys, tie-heavy keys and the TimeCluster
+    pattern (panel-sorted hits with a recovered hit appended, which drives median-of-three introsort to its depth
+    limit: cosmic event 1430|9332|367704 sorts so in each finder iteration) make libstdc++ heap sort a range; the
+    device order equals the transcription's slot for slot, and `heap` says when a range was heap sorted."""
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+    sys_path = str(Path(__file__).parent)
+    if sys_path not in sys.path:
+        sys.path.insert(0, sys_path)
+    import mpr_reference as ref
+    from test_trigger_device_aprhelix import _antiqsort
+    from trigger.device import mpr
+    rng = np.random.default_rng(29)
+    L = 128
+    cases = []
+    for n in (40, 64, 100, 128):
+        key = np.full(L, 1 << 20, np.int32)
+        key[:n] = np.asarray(_antiqsort(n), np.int32)
+        sel = np.arange(L) < n
+        cases.append((key, sel))
+    for n in (20, 57, 90, 120):
+        key = rng.integers(0, 6, L).astype(np.int32)
+        sel = np.zeros(L, bool)
+        sel[rng.choice(L, n, replace=False)] = True
+        cases.append((key, sel))
+    for n in (40, 61, 84, 127):                   # TimeCluster order: by panel (2-4 hits each), a recovered hit last
+        run = np.sort(rng.choice(np.arange(5, 216), n - 1)).astype(np.int32)
+        key = np.full(L, 1 << 20, np.int32)
+        key[:n] = np.concatenate([run, [rng.integers(0, 5)]])
+        cases.append((key, np.arange(L) < n))
+    with jax.enable_x64(x64):
+        fn = jax.jit(mpr._stock_sort)
+        heaps = 0
+        for key, sel in cases:
+            d = {}
+            want = ref.std_sort([int(i) for i in np.flatnonzero(sel)], lambda a, b: key[a] < key[b], d)
+            perm, n, heap = jax.device_get(fn(jnp.asarray(key), jnp.asarray(sel)))
+            assert int(n) == len(want) and [int(i) for i in perm[:len(want)]] == want
+            assert bool(heap) == (d.get("heap_sort", 0) > 0)
+            heaps += int(bool(heap))
+    assert heaps >= 2, heaps
+
+
 def test_mpr_cluster_matches_the_stock_walk():
     """mpr._cluster (the RobustMultiHelixFinder port on one time cluster) against the literal transcription of the
     stock findHelicesInTC: per track iteration, kept or not, helicity, straw hits and hit set equal, and the circle

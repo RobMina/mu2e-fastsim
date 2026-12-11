@@ -1,0 +1,5 @@
+# muse work area: backing link, the copied tracker package and build products (setup_area.sh)
+backing
+TrkFastSim/
+build/
+.musebuild*

@@ -1,0 +1,57 @@
+# The fast cosmic chain's kept events -> a dts file in the form of the upstream split CosmicSignal sample
+# (Mu2e/Production JobConfig/cosmic/S2FamilySplitMain.fcl output), for stock digitization, reconstruction and EventNtuple.
+# One stream (main or mudif) per job: each is its own dataset with its own CosmicLivetime.
+#   FamilyTableSource       families + livetime -> events n * 4000 + j, EventWeight "FamilySplit",
+#                           SubRun CosmicLivetime "CosmicResampler:mixed" (and GenEventCount "genCounter")
+#   compressDetStepMCs      StrawGasStepsFromTable on the same file: SimParticles, GenParticles (CosmicCRY),
+#                           StrawGasSteps, CrvSteps, CaloShowerSteps, SurfaceSteps, MCTrajectories, empty VD steps
+#   FindMCPrimary           the primary, as in stage 2 (Production JobConfig/cosmic/S2Resampler.fcl)
+# The process name is the stage-2 one, as in S2FamilySplitMain.fcl, so stock configurations that name
+# compressDetStepMCs::CosmicS2 (digitize/cosmic_epilog.fcl) find the steps.
+# Usage: mu2e -c CosmicFastSim/fcl/tables_to_dts.fcl -s cosmic_tables.root -o dts.owner.CosmicFastSignal.version.sequencer.art
+# (-s sets the source's fileNames; the step producer reads the same file: set trkTableFile to it, run_roundtrip.sh does)
+#include "Offline/fcl/standardServices.fcl"
+#include "Offline/CommonMC/fcl/prolog.fcl"
+process_name : CosmicS2
+source : {
+  module_type : FamilyTableSource
+  fileNames : [ "cosmic_tables.root" ]
+  stride : 4000
+  weightLabel : "FamilySplit"
+  livetimeLabel : "CosmicResampler"
+  livetimeInstance : "mixed"
+  genCountLabel : "genCounter"
+  eventWeightSum : -1   # the device keeps < 1 % of the events, so a source event's weights need not add up here
+}
+services : @local::Services.Core
+physics : {
+  producers : {
+    compressDetStepMCs : {
+      module_type : StrawGasStepsFromTable
+      trkTableFile : "cosmic_tables.root"
+      crvTableFile : ""
+      eventColumn : "ev"
+      makeGenParticles : true
+      genId : "CosmicCRY"
+      useProcessCodes : true
+      trkKeyOffset : 0
+      primaryKey : 1
+      makeTrajectories : true
+    }
+    FindMCPrimary : {
+      @table::CommonMC.FindMCPrimary
+      SimParticles : "compressDetStepMCs"
+      PrimaryGenIds : [ "CosmicCRY", "CosmicCORSIKA" ]
+    }
+  }
+  InjectPath : [ compressDetStepMCs, FindMCPrimary ]
+  trigger_paths : [ InjectPath ]
+  EndPath : [ PrimaryOutput ]
+  end_paths : [ EndPath ]
+}
+outputs : {
+  PrimaryOutput : {
+    module_type : RootOutput
+    fileName : "dts.owner.CosmicFastSignal.version.sequencer.art"
+  }
+}
