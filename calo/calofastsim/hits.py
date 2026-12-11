@@ -117,6 +117,7 @@ def _rounds_jax(cell, times, n_cells, threshold):
     m = len(cell)
     if m == 0:
         return np.zeros(0, np.int64)
+    import mu2efastsim  # noqa: F401  (first: the kernels then read the MU2EFS_ settings)
     from hepsimkernels.device.shapes import pow2
     size = pow2(m)
     cells = pow2(n_cells + 1)

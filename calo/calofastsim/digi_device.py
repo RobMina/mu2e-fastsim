@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import numpy as np
 
+import mu2efastsim  # noqa: F401  (first: the kernels then read the MU2EFS_ settings, not the library defaults)
 from hepsimkernels.device.shapes import bucket
 
 from .digi import DigiConfig, extract_digis, noise_pedestal
