@@ -7,6 +7,10 @@ import pytest
 pytest.importorskip('jax')
 from crvfastsim.reco import coinc as C
 from crvfastsim.reco import coinc_jax as J
+from mu2efastsim import precision as dprec
+
+# exact parity in float64; float32 device output agrees to its own rounding (positions/times of ~1e3 mm/ns)
+TOL = dict(rtol=1e-6, atol=1e-3) if dprec.SINGLE else dict(rtol=1e-12, atol=1e-10)
 
 
 def geometry():
@@ -40,7 +44,7 @@ def run(p, cfg=None, tiers=((32, 8, 2),), split=False, G=None):
         members = set(out['mem_idx'][out['mem_cl'] == i])
         r = next(r for r in ref if set(r['pulses']) == members)
         for name in ('pe', 'start', 'end', 'slope', 'avgtime', 'poscalc', 'pos'):
-            np.testing.assert_allclose(out['cl_' + name][i], r[name], rtol=1e-12, atol=1e-10)
+            np.testing.assert_allclose(out['cl_' + name][i], r[name], **TOL)
     return ref, out
 
 
@@ -63,13 +67,14 @@ def test_full_finder_attachment_and_fallback(split, tiers):
 def test_disabled_is_runtime_data():
     p = pulses(basic())
     a, _ = run(p)
-    cache = J.find_dense._cache_size()
+    cache = getattr(J.find_dense, 'jitted', J.find_dense)._cache_size()
     b, _ = run(p, replace(C.FinderConfig(), add_opposite_side_pulses=False))
-    assert J.find_dense._cache_size() == cache
+    assert getattr(J.find_dense, 'jitted', J.find_dense)._cache_size() == cache
     assert len(a[0]['pulses']) == 6 and len(b[0]['pulses']) == 4
 
 
-@pytest.mark.parametrize('time,attached', [(130., False), (np.nextafter(130., 0.), True)])
+@pytest.mark.parametrize('time,attached', [(130., False), pytest.param(np.nextafter(130., 0.), True, marks=pytest.mark.skipif(
+    bool(dprec.SINGLE), reason='a 1-ulp float64 boundary is not representable in float32'))])
 def test_strict_window(time, attached):
     ref, _ = run(pulses(basic()[:4] + [(0, 1, time, 10., 0)]))
     assert (4 in ref[0]['pulses']) == attached

@@ -14,6 +14,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import numpy as np
+from hepsimbench.bench import timed
 
 from mu2efastsim import precision as dprec
 
@@ -376,13 +377,11 @@ def run(inputs, outdir=None, repeat=2, seed=1, reuse_context=None, **kwargs):
             folder = destination / f"pass_{index:03d}"
             folder.mkdir()
             recorder = Recorder(folder, seed, provenance, reuse_assets=reuse_context)
-            a = time.perf_counter()
             device_kw = {"transport_context": transport_context} if transport_context is not None else {}
             if tier1b_context is not None:
                 device_kw["tier1b_context"] = tier1b_context
-            result = runchain.run(files, str(folder), seed=seed, benchmark=recorder, prepared=prepared,
-                                  **device_kw, **kwargs)
-            elapsed = time.perf_counter() - a
+            result, elapsed = timed(lambda: runchain.run(files, str(folder), seed=seed, benchmark=recorder,
+                                                         prepared=prepared, **device_kw, **kwargs))
             if kwargs.get("jax"):
                 _, actual_device = accelerator(True)
                 if actual_device["response"] != device["response"]:

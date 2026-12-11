@@ -194,9 +194,9 @@ def compare(dg, ref, c0, near=NEAR):
 
 
 def reference(design):
-    """The reference design of a census: the same design at its reference layer offset."""
+    """The reference design of a census: the same design at its reference layer offset (uniform, no layer_shifts)."""
     import dataclasses
-    return dataclasses.replace(design, layer_offset=None)
+    return dataclasses.replace(design, layer_offset=None, layer_shifts=None)
 
 
 def stock_config(counters=M.RUN2_COUNTERS):

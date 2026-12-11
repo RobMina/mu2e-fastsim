@@ -18,6 +18,7 @@ import awkward as ak
 import numpy as np
 import pandas as pd
 import uproot
+from mu2efastsim.library.hashing import file_sha256 as _sha256
 
 from .frames import CRV_FIELDS, IDS, TRACKER_FIELDS, FrameBatch, overlay, read_event_log, read_frames
 from .sampling import CHAINS, STREAMS, BunchLaw, draw_multiplicities, select_frames, stock_rates
@@ -54,15 +55,6 @@ def _source(spec, base, label):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{label}.{key} must be a nonempty path")
     return {key: str((base / value).resolve()) for key, value in spec.items()}
-
-
-def _sha256(path):
-    """Hash source bytes with bounded IO buffers, independently of ROOT size."""
-    digest = hashlib.sha256()
-    with open(path, "rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _validate_native_products(path):
