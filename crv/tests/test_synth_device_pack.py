@@ -23,7 +23,7 @@ def test_gather_tw_equals_pack(seed):
     cid = waveform.charge_clusters(rows, t, cfg)
     first = np.flatnonzero(np.r_[True, cid[1:] != cid[:-1]])
     nq = np.bincount(cid)
-    qb = cli._p2(nq)
+    qb = cli._p2(nq)   # hepsimkernels.device.shapes.buckets
     dev = (jnp.asarray(t, dtype=jnp.float64), jnp.asarray(q / cfg.single_pe_reference_charge, dtype=jnp.float64))
     for Qb in np.unique(qb):
         c = np.flatnonzero(qb == Qb)[::2]                                    # every other cluster of this Q
