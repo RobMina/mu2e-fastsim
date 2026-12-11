@@ -29,8 +29,9 @@ File format (JSON)::
 """
 import argparse
 import json
-import math
 from pathlib import Path
+
+from hepsimkernels.device import capacity as _capacity
 
 FORMAT = "crvfastsim-capacities-1"
 PACKAGED = Path(__file__).resolve().parent / "configs"
@@ -39,26 +40,16 @@ SCALARS = ("steps", "photon_block_rows", "photon_rows", "photon_substeps", "phot
 FIXED = ("sipm_photons",)   # set by hand (the SiPM chunk size), not derived from demand
 CLAMP = {"photon_substeps": 1 << 22}   # hard per-chunk limits of the kernels (photons_jax max_sub): never above
 PER_Q = ("synth_rows", "synth_samples", "coinc_hits")
+STEPS = {"refit_samples": 8, "synth_samples": 8}   # sample lengths rounded up to 8
 
 
-def _p2(n, lo=1):
-    return max(lo, 1 << max(int(n) - 1, 0).bit_length())
+class Capacities(_capacity.Capacities):
+    """Shapes from a capacity file plus a usage recorder (max demand per buffer) and overflow counts
+    (hepsimkernels.device.capacity.Capacities with the runchain buffers; per-Q buffers keyed by q)."""
 
-
-class Capacities:
-    """Shapes from a capacity file plus a usage recorder (max demand per buffer) and overflow counts."""
-
-    def __init__(self, spec=None, record=False):
-        spec = dict(spec or {})
-        if spec and spec.get("format") != FORMAT:
-            raise ValueError(f"capacity file format {spec.get('format')!r}, expected {FORMAT!r}")
-        unknown = set(spec) - set(SCALARS) - set(PER_Q) - {"format", "margin", "census", "note"}
-        if unknown:
-            raise ValueError(f"unknown capacity entries {sorted(unknown)}")
-        self.spec = spec
-        self.record = record or not spec
-        self.usage = {}
-        self.overflow = {}
+    FORMAT = FORMAT
+    SCALARS = SCALARS
+    KEYED = PER_Q
 
     @classmethod
     def load(cls, path, record=False):
@@ -68,59 +59,11 @@ class Capacities:
             p = PACKAGED / f"capacities_{path}_runchain.json"
         return cls(json.loads(p.read_text()), record=record)
 
-    def note(self, name, demand):
-        if self.record:
-            self.usage[name] = max(self.usage.get(name, 0), int(demand))
-
-    def cap(self, name, q=None):
-        """The file's capacity for a buffer (per Q for synth_*), or None."""
-        cap = self.spec.get(name)
-        if isinstance(cap, dict):
-            cap = cap.get(str(q))
-        return None if cap is None else int(cap)
-
-    def overflowed(self, name, count=1, q=None):
-        key = name if q is None else f"{name}/{q}"
-        self.overflow[key] = self.overflow.get(key, 0) + int(count)
-
-    def size(self, name, demand, bucket, q=None):
-        """Shape for a call needing `demand`: the file's capacity, or `bucket` (the default path's shape) when the
-        file has none for this buffer or the demand exceeds it (counted as an overflow)."""
-        key = name if q is None else f"{name}/{q}"
-        self.note(key, demand)
-        cap = self.spec.get(name)
-        if isinstance(cap, dict):
-            cap = cap.get(str(q))
-        if cap is None:
-            return bucket
-        if demand > cap:
-            self.overflow[key] = self.overflow.get(key, 0) + 1
-            return bucket
-        return int(cap)
-
-    def report(self):
-        return {"usage": dict(sorted(self.usage.items())), "overflow": dict(sorted(self.overflow.items()))}
-
 
 def derive(usage, margin=1.25, census="", fixed=None):
     """Capacity file from the largest recorded demand per buffer (x margin; sample lengths rounded up to 8)."""
-    if margin < 1:
-        raise ValueError("margin must be at least 1")
-    out = {"format": FORMAT, "margin": margin, "census": census}
-    grow = lambda v, step=1: -(-int(math.ceil(margin * v)) // step) * step
-    for name, value in usage.items():
-        base, _, q = name.partition("/")
-        if base in FIXED:
-            continue
-        if base in SCALARS:
-            out[base] = min(grow(value, 8 if base == "refit_samples" else 1), CLAMP.get(base, 1 << 62))
-        elif base in PER_Q:
-            out.setdefault(base, {})[q] = grow(value, 8 if base == "synth_samples" else 1)
-    out.update(fixed or {})
-    for base in PER_Q:
-        if base in out:
-            out[base] = dict(sorted(out[base].items(), key=lambda kv: int(kv[0])))
-    return out
+    return _capacity.derive(usage, margin, census, fixed, format=FORMAT, scalars=SCALARS, keyed=PER_Q, skip=FIXED,
+                            clamp=CLAMP, steps=STEPS)
 
 
 def main(argv=None):
