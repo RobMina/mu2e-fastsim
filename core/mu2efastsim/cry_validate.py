@@ -133,8 +133,8 @@ METHOD = ("Welch t across independent shards; bins require >=20 particles per ar
 def _statistics(native, stock):
     """(metrics, histograms, spectra) of the generated (native/device) shards against the stock shards, in this
     report's layout, from cryjax.compare: shard-mean ratios (errors None for one shard) and, with two or more shards
-    per arm, per-bin Welch tests (bins with >= 20 particles per arm, estimated as mean count per event times the arm's
-    events) with a Bonferroni family over all tested bins."""
+    per arm, per-bin Welch tests (bins with >= 20 particles per arm: each shard's count per event times its events,
+    summed) with a Bonferroni family over all tested bins."""
     from cryjax.compare import compare_metrics, compare_spectra
     metrics = {key: {"native": m["a"], "stock": m["b"], "native_se": m["a_se"], "stock_se": m["b_se"],
                      "ratio": m["ratio"], "ratio_se": m["ratio_se"]}

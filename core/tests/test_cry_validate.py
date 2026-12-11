@@ -1,4 +1,6 @@
 """Exposure and target-position summaries use every generated primary and accepted event."""
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -40,8 +42,10 @@ def test_world_edges_follow_the_config():
     assert ext["x"][0] == -155000 and ext["z"][-1] == 180000
 
 
-def _main_statistics(native, stock):
-    """The statistics block of cry_validate.compare at main 6bdf5392, verbatim, before it moved to cryjax.compare."""
+def _main_statistics(native, stock, exact_counts=True):
+    """The statistics block of cry_validate.compare at main 6bdf5392, verbatim, before it moved to cryjax.compare,
+    except the particle count of the >=20 gate: ``exact_counts`` sums each shard's normalised count times its own
+    events (the declared fix); False keeps main's mean x total events, wrong for unequal shard sizes."""
     keys = sorted(set.intersection(*[set(row["metrics"]) for row in stock + native]))
     metrics = {}
     for key in keys:
@@ -71,8 +75,14 @@ def _main_statistics(native, stock):
             a = np.array([row["histograms"][key]["counts_per_event"] for row in native])
             b = np.array([row["histograms"][key]["counts_per_event"] for row in stock])
             va, vb = a.var(axis=0, ddof=1)/len(a), b.var(axis=0, ddof=1)/len(b)
-            populated = ((a.mean(axis=0)*sum(x["events"] for x in native) >= 20)
-                         & (b.mean(axis=0)*sum(x["events"] for x in stock) >= 20) & ((va+vb) > 0))
+            if exact_counts:
+                na = np.sum([np.asarray(x["histograms"][key]["counts_per_event"], dtype=float)*x["events"]
+                             for x in native], axis=0)
+                nb = np.sum([np.asarray(x["histograms"][key]["counts_per_event"], dtype=float)*x["events"]
+                             for x in stock], axis=0)
+            else:
+                na, nb = a.mean(axis=0)*sum(x["events"] for x in native), b.mean(axis=0)*sum(x["events"] for x in stock)
+            populated = (na >= 20) & (nb >= 20) & ((va+vb) > 0)
             diff = a.mean(axis=0)-b.mean(axis=0)
             stat = np.abs(diff[populated])/np.sqrt((va+vb)[populated])
             dof = ((va+vb)[populated]**2
@@ -115,7 +125,8 @@ def _shards(seed, k, shift=0.0):
 @pytest.mark.parametrize("k_native,k_stock,shift", [(3, 4, 0.0), (5, 2, 0.05), (2, 2, 0.0), (1, 3, 0.0), (1, 1, 0.0),
                                                      (6, 6, 0.2)])
 def test_statistics_identical_to_main(k_native, k_stock, shift):
-    """cryjax.compare gives this report's statistics byte for byte (same JSON text) as the code it replaced."""
+    """cryjax.compare gives this report's statistics byte for byte (same JSON text) as the code it replaced, with the
+    declared count fix."""
     import json
     from mu2efastsim.cry_validate import _statistics
     native, stock = _shards(1, k_native, shift), _shards(2, k_stock)
@@ -132,3 +143,19 @@ def test_one_stock_shard_has_no_spectrum_tests():
     assert metrics == old[0] and spectra == {}
     assert all(old[2][k]["tested_bins"] == 0 for k in old[2] if k != "family_summary")
     assert all(h["difference_se"] is None for h in hist.values())
+
+
+def test_unequal_shards_count_each_at_its_own_size():
+    """The declared count fix: 15 particles in a 10-event shard and none in a 1000-event one are 15 particles (below
+    the gate), where main's mean x total events made them 757 and tested the bin."""
+    from mu2efastsim.cry_validate import _statistics
+
+    def shard(events, per_event):
+        return {"events": events, "metrics": {"m": per_event + 1.0},
+                "histograms": {"h": {"edges": [0, 1], "counts_per_event": [per_event]}}}
+    native = [shard(10, 1.5), shard(1000, 0.0)]
+    stock = [shard(500, 0.5), shard(500, 0.6), shard(500, 0.4)]
+    metrics, hist, spectra = _statistics(native, stock)
+    assert spectra["h"]["tested_bins"] == 0 and hist["h"]["tested_bins"] == []
+    assert _main_statistics(native, stock, exact_counts=False)[2]["h"]["tested_bins"] == 1
+    assert json.dumps((metrics, hist, spectra)) == json.dumps(_main_statistics(native, stock))

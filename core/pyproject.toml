@@ -21,10 +21,10 @@ requires-python = ">=3.10"
 # hep-simkernels (import name hepsimkernels): the Geant4-matched physics kernels behind mu2efastsim.eloss, .emsc,
 # .ebrem, .eslab*, .transport, .world, .precision, ... (Mu2e materials and hooks in mu2efastsim); same pin as ci/.
 dependencies = ["numpy", "pandas", "uproot", "matplotlib", "scipy", "hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@caa585711a3610fa8746fc16ab729f74b2f401b6",
-                "cryjax @ git+https://github.com/RobMina/cryjax.git@45c7294db2e337d6b68ac41e12396d772f8840fb",
+                "cryjax @ git+https://github.com/RobMina/cryjax.git@ff2b32c8b54e327d0edd461f4b4982f152c1ecd9",
                 "hep-simlib @ git+https://github.com/RobMina/hep-simlib.git@b5868350f789f49dfc174110e72d55a40758de67",
                 "hep-simbench @ git+https://github.com/RobMina/hep-simbench.git@5d3eab140474f29301269df19bebec0cd387a261",
-                "hep-simkernels @ git+https://github.com/RobMina/hep-simkernels.git@10b93915f2c32974ed06b0e31e719ba9ec1902f8"]
+                "hep-simkernels @ git+https://github.com/RobMina/hep-simkernels.git@33fdb0d2d6ef6a2cac73d26f4eceefa7e0d3873d"]
 
 [project.optional-dependencies]
 jax = ["jax"]
