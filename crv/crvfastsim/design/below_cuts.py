@@ -242,26 +242,18 @@ def build_cut_replicas(muons, cfg, dg, cuts, cache_dir=None, log=None, base=None
                                             recomputed=int(z["recomputed"]), dropped=int(z["dropped"]))
     bw = CutWorld(cfg.gdml, blo, bhi, y_plane, cuts, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
     tm = touched(bw, base, o, d, lo, hi, cfg.step_mm)
-    backend = BL.replica_backend(cfg.backend, cfg.tubes)
-    st = BL.device_transport(bw, lo, hi, cfg.step_mm) if backend == "jax" and bw.pieces is not None and len(tm) \
-        else None
+    # this fastsim has the host (numpy) replica build only
     if not len(tm) or cfg.affect == "all":
         aff = tm
-    elif st is not None:
-        aff = tm[BL.device_affected(st, o[tm], d[tm], p[tm], lo, hi, cfg.f_min, cfg.sy_min_mm)]
     else:
         aff = tm[BL.affected(bw, o[tm], d[tm], p[tm], lo, hi, cfg.f_min, cfg.sy_min_mm)]
     R = int(base.R)
-    parts, used = [], 0
+    parts = []
     for i, a in enumerate(range(0, len(aff), BL.BUILD_BLOCK)):
         ka = aff[a:a + BL.BUILD_BLOCK]
         ro, rd, rp = np.repeat(o[ka], R, 0), np.repeat(d[ka], R, 0), np.repeat(p[ka], R)
-        if st is not None:
-            seg, _, _, _ = st.run(ro, rd, rp, cfg.seed ^ NOTCH_STREAM, first_batch=used)
-            used += st.n_batches(len(rp))
-        else:
-            rng = np.random.default_rng([cfg.seed, NOTCH_STREAM, i])
-            seg, _, _, _ = BL.transport_replicas(rng, bw, ro, rd, rp, lo, hi, step=cfg.step_mm)
+        rng = np.random.default_rng([cfg.seed, NOTCH_STREAM, i])
+        seg, _, _, _ = BL.transport_replicas(rng, bw, ro, rd, rp, lo, hi, step=cfg.step_mm)
         parts.append((seg[0] + a * R,) + tuple(seg[1:]))
     seg = tuple(np.concatenate([q[j] for q in parts]) for j in range(6)) if parts else \
         (np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0), np.zeros(0), np.zeros(0))

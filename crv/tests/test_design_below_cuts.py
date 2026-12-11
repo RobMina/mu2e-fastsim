@@ -150,8 +150,8 @@ def test_a_cut_volume_the_gdml_lacks_is_refused(worlds, counters):
         BC.CutWorld(worlds[0], blo, bhi, 6001.0, (("ExtShieldDownstreamBox_99", 10.0, 2, 1, 0.0),))
 
 
-def _cfg(gdml, R=4, backend="numpy"):
-    return BL.BelowConfig(gdml=gdml, mode="replicas", replicas=R, backend=backend)
+def _cfg(gdml, R=4):
+    return BL.BelowConfig(gdml=gdml, mode="replicas", replicas=R)
 
 
 def _per_muon(rep, m):
@@ -245,24 +245,6 @@ def test_placed_notch_scores_the_cut_world(worlds, counters, dtype):
     r64 = F.evaluate(M.Design(), cut, ctx, cfg, dtype=np.float64)
     assert np.isfinite(r["inefficiency"]) and r["inefficiency"] > 0
     assert abs(r["inefficiency"] - r64["inefficiency"]) <= 2 * r64["inefficiency_err"] + 1e-12
-
-
-def test_jax_backend_builds_the_cut_replicas(worlds, counters):
-    pytest.importorskip("jax")
-    mu = _muons(300, seed=12)
-    dg = M.build(M.Design(), counters)
-    cfg = _cfg(worlds[0], backend="jax")
-    base = BL.build_replicas(mu, cfg, dg)
-    rep, info = BC.build_cut_replicas(mu, cfg, dg, CUTS, base=base)
-    full = BL.build_replicas(mu, dataclasses.replace(cfg, gdml=worlds[1]), dg)
-    assert info["touched"] > 0
-    np.testing.assert_array_equal(rep.aff, full.aff)
-    keep = np.setdiff1d(base.aff, BC.touched(BC.CutWorld(cfg.gdml, *BL.bars_box(dg, cfg.margin_mm), 6001.0, CUTS),
-                                             base, mu["origin"], mu["direction"], *BL.bars_box(dg, cfg.crv_pad_mm),
-                                             cfg.step_mm))
-    for m in keep[:40]:
-        for x, y in zip(_per_muon(rep, m), _per_muon(base, m)):
-            np.testing.assert_array_equal(x, y)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
