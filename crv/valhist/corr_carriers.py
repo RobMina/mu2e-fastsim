@@ -19,6 +19,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from hepsimbench.paired import batch_var
 import pandas as pd
 
 from crvfastsim import geometry, tables, tier1b as T
@@ -251,7 +252,7 @@ def report(paths):
         h = np.asarray([r["nstep"] for r in rows], float)
         n = len(h)
         d = h - first
-        v = n / (n - 1) * ((d - d.mean(0)) ** 2).sum(0)
+        v = batch_var(d)
         q = v > 0
         print(f"{a:>10} {(d.sum(0)[q] ** 2 / v[q]).sum() / q.sum() * (n - 3) / (n - 1):6.2f}")
     for a, rows in arms.items():

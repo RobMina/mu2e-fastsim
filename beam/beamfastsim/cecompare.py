@@ -12,6 +12,7 @@ import glob
 import json
 
 import numpy as np
+from mu2efastsim.paired import binomial_ratio, paired_mean
 
 from mu2efastsim.eslab_g4 import chi2, quantile_edges, summary
 
@@ -98,9 +99,9 @@ def observables(geom, field, s):
 
 
 def _ratio(k1, n1, k2, n2):
-    a, b = k1 / n1, k2 / n2
-    ea, eb = np.sqrt(a * (1 - a) / n1), np.sqrt(b * (1 - b) / n2)
-    return dict(g4=a, g4_err=ea, fast=b, fast_err=eb, ratio=b / a, ratio_err=b / a * np.hypot(ea / a, eb / b))
+    q = binomial_ratio(k1, n1, k2, n2)
+    return dict(g4=q["ref"], g4_err=q["ref_err"], fast=q["cand"], fast_err=q["cand_err"], ratio=q["ratio"],
+                ratio_err=q["ratio_err"])
 
 
 def compare(ref, fast_glob, geom, field, mode):
@@ -147,17 +148,17 @@ def compare(ref, fast_glob, geom, field, mode):
 
 
 def _paired_mean(a, b):
-    """Mean of b - a over the same starts with its standard error, and b.mean() / a.mean() with the paired error."""
+    """Mean of b - a over the same starts with its standard error, and b.mean() / a.mean() with the paired error
+    (errors from mu2efastsim.paired.paired_mean: var(b/a) = var(b - r a) / (n a^2) by the delta method)."""
     a, b = np.asarray(a, float), np.asarray(b, float)
     d = b - a
     n = d.size
     ma, mb = a.mean(), b.mean()
-    sd = d.std(ddof=1) / np.sqrt(n) if n > 1 else np.nan
     ratio = mb / ma if ma > 0 else np.nan
-    # delta method on the ratio of correlated means: var(b/a) = var(b - r a) / (n a^2)
-    rerr = (b - ratio * a).std(ddof=1) / (np.sqrt(n) * ma) if n > 1 and ma > 0 else np.nan
-    return dict(base=float(ma), cand=float(mb), diff=float(d.mean()), diff_err=float(sd), ratio=float(ratio),
-                ratio_err=float(rerr))
+    q = paired_mean(a, b) if n > 1 else None
+    nan = lambda v: np.nan if v is None else float(v)
+    return dict(base=float(ma), cand=float(mb), diff=float(d.mean()), diff_err=nan(q["difference_se"]) if q else np.nan,
+                ratio=float(ratio), ratio_err=nan(q["ratio_se"]) if q and ma > 0 else np.nan)
 
 
 def pair(base_glob, cand_glob, geom, field):

@@ -1,5 +1,11 @@
-"""Dependency-free validation of emitted independent native-CRY shard exposures."""
-import math
+"""Validation of emitted independent native-CRY shard exposures.
+
+The generic checks (device sampling provenance, seed uniqueness, exact live-time sum) are cryjax.receipts; this module
+adds the Mu2e receipt fields (cosmic configuration, CosmicTimeOffset, over-energy carry, art event ranges) and keeps
+its error messages.
+"""
+from cryjax.receipts import Exposure, is_positive_finite as _positive_finite, sampling_settings, valid_device_receipt
+from cryjax.receipts import valid_sampling
 
 
 GENERATOR = "native-cry-1.7"
@@ -12,15 +18,6 @@ def _integer(value, lower, upper):
     return type(value) is int and lower <= value <= upper
 
 
-def _positive_finite(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(value) and value > 0
-    except OverflowError:
-        return False
-
-
 def merge_receipts(records):
     """Refuse mixed/duplicate native shards; legacy all-table records retain their contract."""
     native = ["native_generator" in r for r in records]
@@ -28,23 +25,18 @@ def merge_receipts(records):
         return {}
     if not all(native):
         raise ValueError("native generator merge: cannot mix native and table shards")
-    receipts, seeds, ranges, signature = [], set(), {}, None
+    # the device sampling Mu2e uses: the sea-level table, 300 m subbox, latitude 41.8, 2021-06-21 (cry_tables.load)
+    sea_level = sampling_settings(altitude_m=0, latitude=41.8, date="2021-06-21")
+    receipts, exposure, ranges, signature = [], Exposure(), {}, None
     for record in records:
         receipt = record["native_generator"]
         if not isinstance(receipt, dict) or receipt.get("generator") not in (GENERATOR, DEVICE_GENERATOR):
             raise ValueError("native generator merge: invalid generator receipt")
-        if receipt["generator"] == DEVICE_GENERATOR:
-            from .cry_constants import SEA_LEVEL_SHA256
-            sampling = receipt.get("sampling")
-            if (not isinstance(sampling, dict) or sampling.get("table_sha256") != SEA_LEVEL_SHA256
-                    or sampling.get("subbox_m") != 300.0 or sampling.get("date") != "2021-06-21"
-                    or sampling.get("latitude") != 41.8 or not _positive_finite(sampling.get("lifetime_s"))
-                    or not isinstance(receipt.get("rng"), str) or not receipt["rng"].startswith("jax threefry2x32")
-                    or not isinstance(receipt.get("device"), str)
-                    or not receipt["device"].startswith(("cuda:", "gpu:"))
-                    or not _integer(receipt.get("particle_capacity"), 1, 2**31-1)
-                    or not _integer(receipt.get("selected_capacity"), 1, 2**31-1)):
-                raise ValueError("native generator merge: invalid device sampling provenance")
+        if receipt["generator"] == DEVICE_GENERATOR and not (
+                valid_sampling(receipt.get("sampling"), sea_level)
+                and valid_device_receipt(receipt, capacities=("particle_capacity", "selected_capacity"),
+                                         devices=("cuda:", "gpu:"))):
+            raise ValueError("native generator merge: invalid device sampling provenance")
         count, seed, live = (receipt.get(k) for k in ("accepted_events", "seed", "live_seconds"))
         if (not _integer(count, 1, 2**20 - 1) or not _integer(seed, 0, 2**64 - 1)
                 or not _positive_finite(live)
@@ -69,13 +61,13 @@ def merge_receipts(records):
                 or not _integer(first, 1, 2**20 - 1) or not _integer(last, first, 2**20 - 1)
                 or last - first + 1 != count):
             raise ValueError("native generator merge: invalid packed event range")
-        if seed in seeds:
+        if seed in exposure.seeds:
             raise ValueError("native generator merge: repeated fresh-source seed")
         for a, b in ranges.get(subrun, []):
             if first <= b and a <= last:
                 raise ValueError("native generator merge: overlapping event identifiers")
         ranges.setdefault(subrun, []).append((first, last))
-        seeds.add(seed)
+        exposure.add(seed, live)
         receipts.append(receipt)
-    return {"generator": signature["generator"], "live_seconds": math.fsum(r["live_seconds"] for r in receipts),
+    return {"generator": signature["generator"], "live_seconds": exposure.live_seconds,
             "native_generators": receipts}

@@ -16,6 +16,10 @@ python -m crvfastsim.design stockcmp STOCK.root ... --dtype float64 [--design D]
     [--geometry-check] --out stockcmp.json                                    # paired comparison with stock
 ```
 
+The optimiser's kit task `crv_design` (one design point per job), the paired scan driver and the tiling figure live in
+[mu2e-crv-design](https://github.com/RobMina/mu2e-crv-design) (`crvdesign.kit.task`, `crvdesign.scan`, `crvdesign.plotting.tiling`), which registers the
+task with fastsimkit through the `mu2efastsim.kit_tasks` entry point. "Kit" below means that task.
+
 ## Design knobs (`module.Design`)
 
 | Key | Meaning | Default |
@@ -31,6 +35,7 @@ python -m crvfastsim.design stockcmp STOCK.root ... --dtype float64 [--design D]
 | `spare_layers` | instead of `coincidence_layers`: k = N - spare_layers in every sector (follows per-sector layer counts) | unset |
 | `pe_threshold` | PE per layer and read-out end for a hit, every sector | stock threshold of each sector (8 PE in Run 2) |
 | `layer_offset` | across-bar offset of one layer from the next [mm] (below) | stock `crs.layerOffset` (42 mm), scaled with `width`, `n_layers` |
+| `layer_shifts` | per-layer offset pattern instead: shift of layer j from layer 0 along the offset direction [mm], first entry 0 (below) | `j x layer_offset` |
 | `profile` | counter cross-section: `rect`, or `triangle` (interleaved prisms, below; needs `table_mode` native) | `rect` |
 
 The default `Design()` reproduces the stock bars exactly (`module.to_crv_geometry` against
@@ -58,7 +63,11 @@ counters, and the finder adds the PE of a counter and its neighbours, so the lay
 per-counter threshold, which would lose the light split between the two prisms). The finder's slope test uses one
 position per layer: for prisms (no stock finder exists) it is the PE-weighted mean of the crossed prisms' centres
 (`FomConfig.prism_finder_positions="weighted"`, as prism detectors reconstruct it); the stock most-lit-counter rule
-(`"most_lit"`) jumps between the several prisms an inclined track crosses and fails the slope cut far more often.
+(`"most_lit"`) jumps between the several prisms an inclined track crosses and fails the slope cut far more often. For
+rectangles the default is that stock rule; `FomConfig.rect_finder="any"` searches as `CrvCoincidenceFinder` does:
+every subset of at least k layers and every combination of one crossed counter per layer (those reaching the PE
+threshold on one end, plus the most-lit) for one that passes the slope tests. Narrow counters need it: a shallow
+track crosses three or four 25 mm counters per layer and the most-lit one jumps between them (module swaps use it).
 `interlock=True` continues the prism pattern across module, filler and closed-up sector boundaries. Cost: a prism has half its box's
 scintillator, one fiber and one channel per read-out end. Deadtime: the prism volume and half-base area enter the
 singles and correlated terms; the model is not calibrated for prisms (nor in k). Offline has no triangular counter:
@@ -73,14 +82,104 @@ the placed counters text describes the module boxes only.
 | `coincidence` | per sector, the rule used: "k of N, threshold PE" |
 | `ly_margin` | min over sectors of the design's minimum light yield along its longest counter (better end, normal incidence, aged by `aging_c1`) over the nominal design's (aged by `aging_ref`) |
 | `cost`, `cost_rel`, `cost_terms` | scintillator volume [m^3], channels, absorber mass [t], fiber length x diameter^2 [m mm^2], each over the nominal design; `cost` is their mean |
+| `inefficiency_pe` | with `FomConfig.extra_pe_thresholds`: the inefficiency, its error and per-sector split at each listed threshold (one value in every sector), on the same crossings and expected PE; the other metrics stay at the design's thresholds |
+| `inefficiency_pe["<thr>|<arm>"]` | with `FomConfig.finder_arms`: each threshold ("design" or the value) with a finder variant on the same crossings: `corrected` subtracts the design's per-layer departure from the stock uniform offset (`fom.finder_x_correction`, along offsetDirection projected on the finder's x axis) before the slope tests: a diagnostic, not a better finder (it removes the shift for muons that hit the same counter index in every layer but biases the interior crossings, whose hit counters already follow the track; for uniform offsets below 42 mm it scores worse than the stock finder); `off` drops the slope and cluster-PE cuts (k-of-N only, a lower bound); `nospread` drops only the slope-difference cut; `slope:SEC=MIN:MAX[,...]` replaces those stock sectors' slope windows on top of `FomConfig.slope_windows` (as the kit's `slope_windows`, fillers included); `line` / `stock` select the slope test (line slope test below; default `FomConfig.finder_slope_test`); words combine with `+` (`corrected+slope:T3=-6:6`, `slope:T3=-6:6+nospread`, `line+slope:T3=-6:6`; `off` stands alone; `corrected` and `nospread` only with the stock test; `fom.parse_finder_arm`) |
+| `p_miss` | with `FomConfig.keep_p_miss`: P_miss per muon (float32, NaN for muons that stop) per threshold label, for paired comparisons (not JSON) |
+
+**Paired scans (`crvdesign.scan`).** Every point of a list is scored in one job with the kit job's set-up, at the design thresholds and at `--pe-thresholds`; each point gets the paired difference
+mean(P_miss - P_miss_ref) and its standard error against each reference point (`--refs`). The points share the muons,
+so the paired error is much smaller than the combined error of two separate points (`compare`), which is an upper
+bound. Use it to measure how wide a minimum is: scan a family of designs along one parameter and compare neighbours.
+
+**Finder slope cuts and layer offsets.** The stock slope test (`FomConfig.finder_slope_test="stock"`,
+`veto._combination_ok`) follows Offline's `CrvCoincidenceFinder` (filterHits, checkCoincidence, checkCombination).
+It searches each read-out side on its own. Its hits are the crossed counters whose end has at least half the layer's
+expected PE threshold, the layer's most-lit end always counting, at their counter centres: an approximation of
+Offline's per-pulse threshold (about 3.5 PE per SiPM) plus same-or-adjacent-counter sum, fixed per crossing instead
+of Poisson per event. `FomConfig.finder_hit_frac` switches it (default: the time window's
+`TimeWindowConfig.candidate_min_frac`, 0.5, the same candidates the time-window model uses; 0 = every end with light). It tries every combination of one hit in each of k layers, any k of the N
+layers, and passes if the slopes dx/dy between consecutive chosen layers are inside the per-sector window (T1/T2
+[-5, 2], T3 [-4, 3], R1 [-2, 5], L1 [-5, 3], E [0, 3], others +-6) and their spread is at most 3 (if fewer than k
+layers have light, all of them are used). The windows were tuned with the stock 42 mm offset.
+Counter centres quantize the measured slopes: per layer pair whose shifts differ by ds, the deviations are
+ds / 29.325 mm or (ds - w) / 29.325 mm, and a layer pattern gives the pairs different quantization (V at 42 mm:
++1.43, 0, -1.43 at the extremes, a spread of 2.86 of the allowed 3). A muon that crosses one counter per layer has one
+slope per pair, so a window or spread edge can cut it at some offsets. A steep muon crosses two or three counters per
+layer, and the combination search usually finds neighbouring counters whose slopes follow the track.
+Before this search the model tested only the most-lit counter of each layer, dropping only the first or the last
+layer. That missed steep muons that Offline's finder keeps: on the stock Geant4 + Offline cross-check of the layer
+offset scan (uniform 15 mm and a zigzag), it missed 9 events that Offline caught, and the search catches all 9. Offset
+and pattern scans scored with the earlier test (its T3 step at 14.4 mm and its zigzag losses) need rescoring.
+
+**Line slope test** (`FomConfig.finder_slope_test="line"`, kit `--finder-slope-test line`, arm word `line`;
+`veto._line_ok`). The slope cut fixed for designs whose layers do not step uniformly: the hits pass if one straight
+line crosses every hit counter (its centre +- half width along the finder's x, +- half thickness along y, from the
+geometry the finder already reads) with a slope inside the sector's window. It replaces the consecutive-slope window
+and the spread test, keeps the per-sector windows, and does not depend on the layer pattern: a straight muon's hit
+counters always admit its own line, so only its slope is tested; hits that no straight line crosses fail (stricter
+than the spread limit of 3, which allows ~44 mm kinks between layers). It tests the most-lit counter of each layer and
+may drop the first or the last layer for k of N (the stock test searches every combination).
+`stock` (the default) keeps Offline's test. The accidental-coincidence rate of the line test is not in the deadtime
+model. Score offset studies with the line test next to `off` (geometry only) and the stock finder.
 
 The muon sample (`muons`) is the CRY muons whose line passes through a cylinder about the detector-solenoid axis
 from the stopping target to the tracker end (`fom.PROXY`), a geometric stand-in for the CE-like selection. With
 `--world GDML` (`sample.py`) the muons are first carried through the world material above the CRV (the fast stage-C
 transport: straggled loss, Highland scattering to the MSC plane) and start on that plane with their momentum there;
-muons that range out above it are dropped. Inside the CRV each muon loses the mean (Bethe) energy in the designed
-counters and absorbers in path order (`veto.stack_range`): crossings after it stops are dropped, and a muon that
-stops before the CE-like region is left out of the inefficiency (it cannot reach the tracker; `stopped_fraction`).
+muons that range out above it are dropped. Inside the CRV each muon's kinetic energy is carried through the designed
+counters, the absorbers and the two aluminium sheets of every module (12.7 mm strongback on the layer-0 face, 3.175 mm
+sheet on the last layer's face, as Offline's CosmicRayShieldMaker; `below.module_sheets`) in path order with the
+stock CSDA range tables (`transport._range_loss`, as the stock range_out): the light of a counter uses |p| at the
+middle of its path, a muon stops where its range runs out (the stopping counter's path is cut there), and the stop
+point is straggled by `RANGE_STRAGGLE` (3.3 % of the range, in g/cm2): a layer near the stop is reached with a
+probability, so the muon becomes a few weighted sub-tracks, one per layer set it may reach (`below.stack_reach`). A
+muon that stops before the CE-like region is left out of the inefficiency (it cannot reach the tracker); its live
+weight is the share of its sub-tracks that get there (`stopped_fraction` = 1 - mean live weight).
+`FomConfig(stack_model="mean")` keeps the earlier model (`veto.stack_range`: the mean Bethe loss at the entry |p|, no
+sheets, no straggling).
+
+By default nothing lies between the MSC plane and the bars: the concrete shielding, the detector solenoid, the
+calorimeter and the floor are not on the lines. `FomConfig.below` (`--below-gdml GDML` on `kit_task run` and `swap`)
+adds that material as the stock tier-1 chain sees it (`transport.load_below`): the GDML world below the plane inside
+the CRV bars' box plus a margin, CRV volumes excluded; materials without fastsim constants are built from their GDML
+`<material>` block (density, mean excitation energy, element fractions) instead of the stock loader's concrete. It does not depend on
+the design, so it is built once per sample and cached (`$CRVFS_BELOW_CACHE` or the nominal cache dir). Two modes:
+- `replicas` (default, `--below-replicas R`, R = 16): muons whose line meets enough material get R material-only
+  transports with straggled loss and Highland scattering at each step's x/X0 centroid (`below.transport_replicas`, as
+  `transport.scattered_crossings` treats a gap); every design scores the replicas as extra lines, and a muon's P_miss
+  is the mean over its live replicas. Scattering moves lines onto counters they missed and, more often in Run 2, off
+  counters at sector edges. Toggles (`BelowConfig`): `affect` "material" (default: lines whose straight path loses at
+  least `f_min` of their range or scatters by at least `sy_min_mm`) or "all"; `tubes` (default off) adds the tube and
+  polycone shells of the DS region (`tube_skip` drops the straws, wires and calorimeter) at about 14 times the replica
+  build cost, with no significant change in the coincidence; `step_mm` 500 (250 changes nothing significant).
+- `range` (`--below-replicas 0`): the material along each straight line in 500 mm steps, each material at its
+  centroid (`below.build_world`), joins the stack in the same range-out chain: a muon that stops in the concrete
+  between two sectors fires only the sectors before it, and one that stops before the CE-like region is not counted.
+  No scattering.
+`FomConfig.crossings_backend` "jax" finds the bar crossings of the lines and replica segments on the JAX device
+(`segments_jax`: slab and time window per sector on the device, exact rows rebuilt on the host); it gives the same
+rows as "numpy" (`veto.sector_crossings`) in float32 and float64. The default "auto" uses jax for replicas when JAX is installed (crossings
+about 8x (float64) to 16x (float32) faster on one CPU core, the whole replica scoring about 1.7x) and numpy for
+straight lines (no gain). `FomConfig.time_window_backend` "jax" (the default "auto" when JAX is installed; numpy without it) runs the finder's time window
+(`veto.time_window_factor`) on the device (`timewindow_jax`): each group's keyed time samples (the same splitmix64
+draws as the host) for its own candidate slots, the window search and the hit-pattern sum, groups bucketed by their
+candidate count. It equals "numpy" up to float rounding (in practice the same P_miss) and does not depend on the
+batch; about 2x faster on straight lines and 4x on replicas (one CPU core). Replica scoring is then shared between
+the crossings, the stack, the light and the time window.
+`rank` keeps the boolean live flag (live weight >= 0.5).
+Kit param `below` (UVA route): empty = no material; `run2_v10` = the stock Run 2 GDML at
+`<crv_design data>/geometry/mu2e_run2_v10.gdml` (the kit's `BELOW_GDML`), sha256-pinned at submit like the sample;
+kit param `below_replicas` (default 16; 0 = mode range) sets the replicas, and the job caches them (or the world
+path) beside the nominal cache, so a campaign builds them once. Scoring runs in blocks of `FomConfig.block_muons`
+muons (default 5,000; 0 = all at once): crossings, stack, light and P_miss of one block at a time, joined per muon.
+Every per-muon value depends on the muon alone (its own time-sample keys, stack weights and replicas), so the result is
+the one-call result exactly, and memory no longer grows with the sample beyond the stored replicas and per-muon results
+(about 15 MB per 1,000 muons of replica segments at R = 16; 25 MB per 1,000 muons measured in all). The replica build likewise transports 50,000 affected muons at a time (`below.BUILD_BLOCK`;
+block i > 0 draws from the stream (seed, i), so a sample of one block keeps its replicas and cache key). A replica
+point's request comes from measured kit jobs (the kit's `below_resources`: about 1.5 GB + 0.9 GB per 1,000 muons of a
+block + 25 MB per 1,000 muons of the sample, and up to 50 ms per muon cold, with 1.5x headroom; prisms twice the block
+term and time; a swap +0.5 GB, 1.5x the per-muon term for its copy of the rescored muons' replicas, and twice the
+time). The time still grows with the muons.
 The P_coinc of a sector also carries the finder's slope window and minimum cluster PE (`veto.finder_factor`). The slope
 windows are Offline's per sector (`prolog_v11`, set for the stock 42 mm layer offset; T3 is -4 to 3 where T4/T5
 are -6 to 6). `FomConfig.slope_windows` (kit param `slope_windows`, e.g. `T3=-6:6`) replaces a stock sector's window,
@@ -144,6 +243,21 @@ absorber transmission for 1 MeV photons). A higher PE threshold lowers the singl
 (`{"source": ..., "deadtime": {sector: fraction}}` or `{"total": fraction}`) holds the stock nominal deadtime; it is
 an input, not part of this repository.
 
+Calibration schema 2 holds the measured stock deadtime per sector at several k (from the stock ladder,
+`crvfastsim.deadtime`, see `deadtime-mc.md`):
+
+```json
+{"source": "...", "rung": "standard",
+ "sector": {"U": {"k": {"2": 0.10, "3": 0.095, "4": 0.094}, "f_acc": 0.5}, "...": {}}}
+```
+
+A design with the stock layer count takes the measured value at its own k directly (`k_source` "measured"; only
+volume, light-yield, area and absorber terms then scale); a new layer count is carried from the stock k by the
+accidental combinatorics (`k_source` "extrapolated"). With a calibration the result also has `deadtime_group`: the
+sector-type groups R, L, T, E, U, D, C (`crs.sectorType` 1-7 of the counters file, `deadtime.type_groups`; placed
+filler and segment sectors carry their parent's type), each the Poisson union of its sectors. Layouts without
+`crs.sectorType` fall back to the sector name's leading letter.
+
 ## Placement in the detector envelope (`layout.py`, `envelope.py`, `placement.py`)
 
 By default `fom.evaluate` re-tiles every sector on its stock position (`module.build`) and ignores everything around
@@ -191,7 +305,7 @@ reproduced by `LayoutConfig(split=True, close_up=False)` with `PlacementConfig(t
   boundaries (they collect at the chain's last end);
 - tied chains: such sectors share one shift, so the top plane has no step.
 
-`python -m crvfastsim.design.tiling_plot` draws the top sectors seen from above (layers a vertical track crosses, module
+`crvdesign.plotting.tiling` (mu2e-crv-design) draws the top sectors seen from above (layers a vertical track crosses, module
 outlines, zooms on the sector boundaries) for the nominal geometry or a design, placed or on stock positions.
 **Coincidence grouping** (kit: `coinc_groups`). Empty (the default) searches every sector alone. `sector_type` is
 Offline's CrvCoincidenceFinder grouping (`fom.sector_type_groups`): sectors of one `crs.sectorType` are searched
@@ -244,6 +358,8 @@ shielding, and T1 / R1 reach U from about 53 mm. Three modes:
 - `clip`: the sectors a chain's low end faces (U) stay in place; a chain whose low end overlaps anything moves toward
   its high end by the overlap (`LayoutConfig.offset_clip`): its layers stop short of their reference low edge there,
   it keeps the same extension, and the end wall at its high end (D) moves for it. Repeated until nothing overlaps.
+- `clip_shield`: as `clip`, but only overlaps with the fixed shielding clip a chain; sectors in the way (U) move
+  as in `strict` (per-layer patterns, below).
 - `notch`: as `clip` for overlaps with sectors, but an overlap with the fixed shielding cuts that shielding volume back
   by the overlap instead (`envelope.cut_back` on its face toward the chain). The pieces and depths are in
   `placement.offset_ends`, and `shield_modified` flags the deadtime as uncalibrated (no shielding term).
@@ -252,6 +368,78 @@ Below the stock offset the three modes give the same placement. On Run 2, `clip`
 60 mm: at 45 and 50 mm the census stays clean (L1 clipped, or the shielding cut back, by 3 x (offset - 42) mm); above
 about 53 mm the stack end, slanted by 3 x offset across its four layers, no longer fits against the flat U with every
 per-layer crack at its stock width, so T1 / R1 are clipped at U and the census reports the wider cracks at U and D.
+
+### Per-layer offset patterns (`Design.layer_shifts`)
+
+`layer_shifts = (0, s1, s2, s3)` places layer j at `s_j` along the offset direction instead of `j x layer_offset`;
+the uniform offset `o` is `(0, o, 2o, 3o)` and gives the same bars. Every module of a sector keeps the same pattern
+and the module pitch, so within each layer the modules are still separated by the stock gaps whatever the pattern:
+modules nest into each other along their shaped edges. A parallelogram (uniform offset) nests as parallelograms, a
+V `(0, o, o, 0)` or inverted V `(0, -o, -o, 0)` as chevrons, a zigzag `(0, o, 0, o)` as a sawtooth. The absorber
+between layers j and j + 1 follows layer j, as in Offline.
+
+What changes is the same as for the uniform offset: the module footprint is `max s - min s` wider than one layer,
+and at the free ends of a chain layer j moves by `u_j = s_j - j x reference` (times the sign of the offset direction
+along the gap direction). `offset_plan` re-tiles the chains with `max u - min u` of extra length, rounded up to a
+counter pair, and the census, `offset_ends` and the placement treat a pattern exactly as a scalar offset.
+Which layers stick out at a chain end depends on the pattern: at the low end layer j sticks out `max u - u_j`
+beyond its reference edge. On Run 2 the stack ends of T and R meet the flat U with per-layer cracks of about 162, 120,
+78 and 36 mm (layers 0 to 3), so a pattern meets U with no wider crack only if each layer's protrusion fits inside
+that wedge (less the clearance): the V `(0, o, o, 0)` sticks out `(126, 84 + o, 42 + o, 0)` and fits up to about
+30 mm; above that U moves upstream and every crack at U widens by as much. The inverted V `(0, -o, -o, 0)` sticks out
+`(126, 42, 0, 0)` and fits at 42 mm. At L1's low end the downstream shielding leaves no room for most patterns:
+`offset_ends="clip_shield"` stops the chain short there only (a free end, not censused; `offset_clip_max_mm`) and
+lets U move as in `strict`, where `clip` and `notch` hold U.
+
+Kit params `layer_shift_1`, `layer_shift_2`, `layer_shift_3` (all three or none, 4-layer designs, not with
+`layer_offset`) set the pattern; the metrics add `layer_shift_span_mm` (`max s - min s`), and `layer_offset_mm` is the
+mean step `s3 / 3`. A counters text carries the pattern as `vector<double> crs.layerShifts` (one entry per layer;
+`crs.layerOffset` keeps the reference). Offline's `CosmicRayShieldMaker` reads only `crs.layerOffset`: a stock
+geometry of a pattern needs it to read `crs.layerShifts` as well (`layerOffsets[j] += (s_j - s_{j-1}) x
+offsetDirection`); an Offline that does not would silently build the reference, so check its bar positions against
+`module.build` before using it.
+## Module swaps (`swap.py`)
+
+A swap keeps the stock CRV and replaces chosen modules (`<sector>.m<index>`, module index along the gap direction) by
+modules of the same envelope: the stock module's length and position, its counters' span along the gap direction, its
+stack thickness (4 x 19.80 mm counters and 3 x 9.525 mm aluminium, 107.775 mm) and its layer-offset direction.
+`swap.Replacement` sets what goes inside: N layers in a uniform stack (counter thickness from `thickness` or
+`scint_share`, aluminium gaps filling the rest) or the `split` stack (each stock layer as N / 4 counters, stock
+aluminium between the groups), rectangles of the width that fills the span with `counters` per layer (or of a given
+`width`, as many as fit, centred), or prisms of a given base (`profile="triangle"`, as many as fit, `flip` alternates
+the pattern from layer to layer), the k-of-N rule and PE threshold, and the optics (`scaled`: the parent sector's
+stock table scaled to the counter, or, for prisms, a reference prism table mapped affinely onto the design prism;
+`native`: the counter's own table). Every layer keeps the footprint of the stock layer it replaces (split stack: both
+halves at that layer's offset; uniform stack: from stock layer 0's to stock layer 3's offset in equal steps), so the
+module tiles with its stock neighbours layer by layer as the stock module does; `layer_offset` sets a uniform step
+instead. Each swapped module is a pseudo-sector with its parent's response, cuts and table length; it joins its
+parent's coincidence group when it is rectangular with the stock layer count. Other modules (`mixed`): `alone`
+searches them on their own with their own k of N, `slots` maps their layers onto the parent's layer slots (layer j
+of N to slot floor(4 j / N), the PE of a slot's layers added) and searches them with the sector type and its k, and
+`either` (default) takes the smaller P_miss of the two per muon, an upper bound on P_miss when the finder runs both
+searches. `Replacement()` rebuilds the stock module bit for bit (tested), and with sector-type groups its figures
+equal the stock ones exactly.
+
+Only muons whose line crosses a swapped envelope can change, so `swap.evaluate` scores the stock design once
+(`swap.nominal`) and re-scores only those (exact; `full=True` re-scores every muon and gives the same numbers,
+tested). The stock scores can be cached on disk (`swap.nominal(cache_dir=...)`, CLI `--nominal-cache`, kit jobs
+`CRVFS_NOMINAL_CACHE`, set by the UVA kit to a directory beside the job outputs), keyed by the content of the muon
+arrays, the stock tables, the context, the configuration, the dtype and the scoring source, so the points of a
+campaign score the stock design once (about 12 minutes on two cores for 885k muons). Outputs: the inefficiency and its paired change against stock, the deadtime rate ratio (per pseudo-sector,
+relative to the identity swap), the cost proxy of the whole CRV and of the swapped modules over the stock ones,
+channels added, and the light-yield margin of the swapped modules over their parent's stock counter. `swap.rank`
+attributes the stock inefficiency to modules: per module, the gain a perfect module would bring (the P_miss of the
+muons crossing its envelope), the gap and edge crossings (fewer than k of its layers crossed), and a greedy order.
+
+```bash
+python -m crvfastsim.design.swap rank --muons M.npz --lookup-dir L --dtype float64 --out rank.json
+python -m crvfastsim.design.swap evaluate --muons M.npz --lookup-dir L --dtype float64 \
+    --modules T4.m6,T4.m7 --rep '{"n_layers": 8, "stack": "split", "coincidence_layers": 6}' --out swap.json
+python -m crvfastsim.design.swap curve ... --modules <order> --reps '{"split8": {...}}' --max-n 15 --out curve.json
+```
+
+Kit: `crv_design` with `swap_modules` (the order), `n_swap` and `rep_*` (the kit task's docstring); prisms name their
+endpoint-resident table set (`rep_table_set`).
 
 ## Comparison with stock (`stockcmp.py`)
 
@@ -262,6 +450,10 @@ with an end at or above threshold against the model's mean probability; the frac
 coincidence cluster against the mean P_coinc. `--geometry-check` places every stock CrvStep in the design bar of the
 same index (1.0 = the stock geometry is the design's). `--gen` (dumps of every generated event) adds the paired
 CE-proxy inefficiency; events the stock job dropped for having no CRV steps count as stock misses.
+`by_chord` (per sector and overall) bins the layer rows by the model's total chord in the layer (adjacent counters
+summed): short chords are the corner crossings next to module joints and counter edges that small layer offsets rely
+on. The closure (`closure.py`) has the same breakdown against the full photon + SiPM chain; with `--mode sampled` its
+full arm carries the energy-loss fluctuations of thin crossings that the model's Poisson mean leaves out.
 
 Reference numbers (stock Offline, Run 2 conditions, 3 GeV muons on a top module, 33,334 per angle): stock/model PE
 0.847 +- 0.001 at 0, 15 and 30 degrees from the counter normal, while the PE itself grows by 16 %. The tilt

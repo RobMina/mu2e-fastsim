@@ -30,6 +30,7 @@ import os
 
 import numpy as np
 import pandas as pd
+from hepsimbench.paired import jackknife_se
 
 from mu2efastsim import stats
 from trkfastsim import geometry, tables as T
@@ -329,7 +330,7 @@ def _tree_report(TM):
             reps = [_cov_summary(total(lab, d, g)) for g in groups if g in TM[lab]]
             for k in [k for k in full if k == "r" or k.startswith("same_tree_share")]:
                 v = np.array([r[k] for r in reps if k in r])
-                full[k + "_err"] = float(np.sqrt((len(v) - 1) / len(v) * ((v - v.mean()) ** 2).sum())) if len(v) > 1 else float("nan")
+                full[k + "_err"] = float(jackknife_se(v)) if len(v) > 1 else float("nan")
             row[lab] = full
         if TM["fast"] and TM["g4"]:
             rf = _cov_summary(total("fast", d))["r"] / _cov_summary(total("g4", d))["r"]
@@ -339,7 +340,7 @@ def _tree_report(TM):
                 if "r" in a and "r" in b:
                     v.append(a["r"] / b["r"])
             v = np.array(v)
-            row["r_ratio_fast_over_g4"] = [float(rf), float(np.sqrt((len(v) - 1) / len(v) * ((v - v.mean()) ** 2).sum()))
+            row["r_ratio_fast_over_g4"] = [float(rf), float(jackknife_se(v))
                                            if len(v) > 1 else float("nan")]
         rep[d] = row
     for lab in ("fast", "g4"):
@@ -383,7 +384,7 @@ def _jack(num_f, den_f, num_r, den_r):
             rk.append((tot(nf, k) / tot(df_, k)) / (tot(nr, k) / tot(dr, k)))
     rk = np.array(rk)
     g = len(rk)
-    err = float(np.sqrt((g - 1) / g * ((rk - rk.mean()) ** 2).sum())) if g > 1 else float("nan")
+    err = float(jackknife_se(rk)) if g > 1 else float("nan")
     return float(R - 1), err
 
 

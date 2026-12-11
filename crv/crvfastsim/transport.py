@@ -203,26 +203,8 @@ def _next_crossing(o, d, geom, exclude):
     return it[first], bar[first], t_in[first], t_out[first]
 
 
-def _msc_sample(rng, var, e1, e2):
-    """Correlated (angle, displacement) [n, 2] in two transverse planes for scattering of variance var [rad^2] spread
-    along a segment with E[lever] = e1 and E[lever^2] = e2 (lever = distance from the scattering point to the segment
-    end): theta ~ N(0, var), y = theta e1 + N(0, var (e2 - e1^2)) (the PDG slab case is e1 = L/2, e2 = L^2/3)."""
-    z_t = rng.standard_normal((len(var), 2))
-    z_y = rng.standard_normal((len(var), 2))
-    a = np.sqrt(np.maximum(var, 0.0))
-    dth = z_t * a[:, None]
-    dy = dth * e1[:, None] + z_y * (a * np.sqrt(np.maximum(e2 - e1 ** 2, 0.0)))[:, None]
-    return dth, dy
-
-
-def _kick(pos, d, dth, dy):
-    """Turn direction d by the plane angles dth and displace pos by dy, in two planes perpendicular to d."""
-    ref = np.where(np.abs(d[:, [0]]) < 0.9, np.array([[1.0, 0, 0]]), np.array([[0, 0, 1.0]]))
-    u = np.cross(d, ref)
-    u /= np.linalg.norm(u, axis=1)[:, None]
-    v = np.cross(d, u)
-    dn = d + u * np.tan(dth[:, [0]]) + v * np.tan(dth[:, [1]])
-    return pos + u * dy[:, [0]] + v * dy[:, [1]], dn / np.linalg.norm(dn, axis=1)[:, None]
+# correlated (angle, displacement) sampling and the kick: hep-simkernels transport (generic since 2026-12)
+from mu2efastsim.transport import msc_sample as _msc_sample, kick as _kick   # noqa: E402
 
 
 def scattered_crossings(rng, o, d, p_base, x_above, geom, below, cut, max_iter=1000):
@@ -335,31 +317,9 @@ def scattered_crossings(rng, o, d, p_base, x_above, geom, below, cut, max_iter=1
 # range_out (default for extracted_v04, runconfig.range_out): the muon's kinetic energy near the end of its range
 SUBSTEP_FRACTION = 0.1   # mean loss over the bar above this fraction of the kinetic energy: sub-step the bar
 SUBSTEP_N = 10
-_RANGE_TABLES = {}
-RANGE_STRAGGLE = 0.033   # muon range straggling sigma_R / R (Bohr: ~1.1 % for protons x sqrt(m_p / m_mu))
-RANGE_NEAR = 0.3         # mean loss above this fraction of the kinetic energy: straggle the range, not the energy
-
-
-def _range_loss(mat, p, length, g=None):
-    """Mean kinetic-energy loss [MeV] over `length` [mm] from the CSDA range of the full mean dE/dx: T(R(T) - length),
-    the whole kinetic energy when the muon ranges out inside. With g (standard normals) the range is straggled,
-    R (1 + RANGE_STRAGGLE g)."""
-    key = getattr(mat, "name", id(mat))
-    if key not in _RANGE_TABLES:
-        # Bethe is not valid below ~1 MeV (it turns negative near 1 MeV/c): start at 15 MeV/c, with the residual
-        # range there T0 / (2 dE/dx(T0)) (dE/dx keeps rising below), and R linear to 0 at T = 0
-        pg = np.geomspace(15.0, 1e6, 4000)
-        tg = np.sqrt(pg ** 2 + eloss.MMU ** 2) - eloss.MMU
-        inv = 1.0 / eloss.dedx_restricted(mat, pg, 1e9)
-        rg = 0.5 * tg[0] * inv[0] + np.r_[0.0, np.cumsum(0.5 * (inv[1:] + inv[:-1]) * np.diff(tg))]
-        _RANGE_TABLES[key] = (np.r_[0.0, tg], np.r_[0.0, rg])
-    tg, rg = _RANGE_TABLES[key]
-    tin = np.sqrt(np.asarray(p, float) ** 2 + eloss.MMU ** 2) - eloss.MMU
-    r0 = np.interp(tin, tg, rg)
-    if g is not None:
-        r0 = r0 * np.maximum(1 + RANGE_STRAGGLE * g, 0.0)
-    rout = r0 - np.asarray(length, float)
-    return tin - np.where(rout > 0, np.interp(rout, rg, tg), 0.0)
+# CSDA range table, range straggling and the range-out loss: hep-simkernels transport (generic since 2026-12)
+from mu2efastsim.transport import (RANGE_NEAR, RANGE_STRAGGLE, _RANGE_TABLES,  # noqa: E402,F401
+                                   range_loss as _range_loss)
 
 
 def _delta_energy(rng, p, length, cut):
