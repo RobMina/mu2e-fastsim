@@ -157,11 +157,13 @@ def _matrix(arm, name, edges):
 def rate(a, b):
     """Cluster fills per generated event, not an exposure-corrected physical rate (hepsimbench.paired.paired_ratio,
     every event its own unit)."""
-    q = paired_ratio(np.asarray(a, float), np.asarray(b, float))
-    n, ta, tb, se = q['units'], q['ref'], q['cand'], q['difference_se']
-    result = dict(total_ref=ta, total_cand=tb, total_difference=q['difference'],
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    q = paired_ratio(a, b)
+    n, ta, tb = len(a), float(a.sum()), float(b.sum())
+    se = np.nan if q['difference_se'] is None else q['difference_se']   # one event: NaN, as before
+    result = dict(total_ref=ta, total_cand=tb, total_difference=tb - ta,
                   total_difference_se=se, mean_ref=ta / n, mean_cand=tb / n,
-                  mean_difference=q['difference'] / n, mean_difference_se=se / n,
+                  mean_difference=(tb - ta) / n, mean_difference_se=se / n,
                   relative_difference=None, relative_se=None)
     if ta > 0:
         result.update(relative_difference=q['ratio'] - 1, relative_se=q['ratio_se'])

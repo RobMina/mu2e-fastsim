@@ -48,6 +48,7 @@ def _options(replicas, batch_size, confidence, seed):
 def bootstrap_region(ref, cand, *, replicas=10000, seed=12345, batch_size=256, confidence=0.95):
     """Bootstrap (shards, bins) arrays with identical multinomial weights per arm (hepsimbench.paired.bootstrap_shapes),
     JSON-safe. Bin RMS is sqrt(mean((D* - D_observed)**2)), not an independent-bin standard error."""
+    _options(replicas, batch_size, confidence, seed)      # this module's option contract (plain ints)
     result = bootstrap_shapes(ref, cand, replicas=replicas, seed=seed, batch_size=batch_size, confidence=confidence)
     if _has_nonfinite(result):
         raise ValueError("nonfinite arithmetic in bootstrap summaries")
