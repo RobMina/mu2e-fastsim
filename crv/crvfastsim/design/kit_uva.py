@@ -7,7 +7,8 @@ FASTSIMKIT_CRV_DESIGN_BRANCH if set, else at FASTSIMKIT_CRV_DESIGN_CODE_REF, def
 manifest and checked by the job before use. The Run 2 lookup tables are fetched per job from the CVMFS Stratum-1 into
 node tmpfs and deleted on exit (the kit's _TABLES block; out/cleanup.txt is required by `results`). With table_mode
 native the design counters' own tables (kit_task.NATIVE_SETS) are endpoint-resident too, under <data>/tables/<set>/,
-each file sha256-pinned in the manifest and checked by the job before use.
+each file sha256-pinned in the manifest and checked by the job before use. A deadtime calibration
+(kit_task.DEADTIME_CALIBRATIONS) is an endpoint-resident file under <data>/ as well, pinned and checked the same way.
 """
 from __future__ import annotations
 
@@ -72,9 +73,17 @@ def validate(params: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(f"crv_design: time_window must be one of {kit_task.TIME_WINDOWS} or empty")
     if not p["time_window"] and any(p[k] != "" for k in kit_task.WINDOW_SECTORS):
         raise ValueError(f"crv_design: {tuple(kit_task.WINDOW_SECTORS)} need a time_window")
+    if p["deadtime_calibration"] not in ("",) + tuple(kit_task.DEADTIME_CALIBRATIONS):
+        raise ValueError(f"crv_design: deadtime_calibration must be one of {sorted(kit_task.DEADTIME_CALIBRATIONS)} "
+                         "or empty")
+    if p["deadtime_rung"] not in kit_task.DEADTIME_RUNGS:
+        raise ValueError(f"crv_design: deadtime_rung must be one of {kit_task.DEADTIME_RUNGS}")
     if p["below"] not in ("",) + tuple(kit_task.BELOW_GDML):
         raise ValueError(f"crv_design: below must be one of {sorted(kit_task.BELOW_GDML)} or empty")
     kit_task.check_swap(p)
+    if p["swap_modules"] and p["deadtime_calibration"]:
+        raise ValueError("crv_design: deadtime_calibration scores a design, not a module swap; leave it empty with "
+                         "swap_modules")
     kit_task.remedy_words(p["place_remedies"])
     kit_task.slope_windows(p["slope_windows"])
     if p["place_remedies"] and not p["place_policy"]:
@@ -118,13 +127,19 @@ class CrvDesignJob:
             return ""
         return f"{self.data.rstrip('/')}/tables/{kit_task.native_set(p)}"
 
+    def calibration_path(self, p):
+        """The point's endpoint-resident deadtime calibration file ("" without one)."""
+        if not p["deadtime_calibration"]:
+            return ""
+        return f"{self.data.rstrip('/')}/{kit_task.DEADTIME_CALIBRATIONS[p['deadtime_calibration']]}"
+
     def below_path(self, p):
         """The point's endpoint-resident GDML of the material below the MSC plane ("" when below is empty)."""
         return f"{self.data.rstrip('/')}/{kit_task.BELOW_GDML[p['below']]}" if p.get("below") else ""
 
     def inputs(self, p):
         """The pinned endpoint-resident input set (the muon sample, then the native tables in kit_task.TABLES
-        order): fingerprinted on the endpoint now."""
+        order, then the deadtime calibration): fingerprinted on the endpoint now."""
         path = self.sample_path(p)
         fp = parse_fingerprint(self.ep._sh(fingerprint_command(path), timeout=600))
         name = kit_task.SAMPLES[p["sample"]]
@@ -140,6 +155,11 @@ class CrvDesignJob:
             gf = parse_fingerprint(self.ep._sh(fingerprint_command(bg), timeout=600))
             rel = kit_task.BELOW_GDML[p["below"]]
             files.append({"src": rel, "dest": rel, **gf, "argv": []})
+        dtc = self.calibration_path(p)
+        if dtc:
+            rel = dtc[len(self.data.rstrip("/")) + 1:]
+            cf = parse_fingerprint(self.ep._sh(fingerprint_command(dtc), timeout=600))
+            files.append({"src": rel, "dest": rel, **cf, "argv": []})
         return {"source": {"host": getattr(self.ep, "host", ""), "root": self.data}, "files": files,
                 "policy": "endpoint-resident; sha256 pinned at submit and checked by the job"}
 
@@ -162,6 +182,7 @@ class CrvDesignJob:
         res = self.resources(p)
         K.admit_resources(self.ep, res)
         nat = self.native_dir(p)
+        dtc = self.calibration_path(p)
         code = shlex.quote(manifest["code"]["path"] if manifest else self.code)
         sha = manifest["inputs"]["files"][0]["sha256"] if manifest else "0" * 64
         env = "PYTHONPATH=$CODE/core:$CODE/crv,JAX_PLATFORMS=cpu,OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-1}"
@@ -181,12 +202,12 @@ class CrvDesignJob:
         rt_t = (f'T() {{ apptainer exec --cleanenv --env "{env},CRVFS_LOOKUP_DIR=$L'
                 + (',CRVFS_NOMINAL_CACHE=$NC' if nc else '') + (',CRVFS_BELOW_CACHE=$NC' if bg else '')
                 + '" -B "$L" -B "$M2FS_OUT" '
-                '-B "$CODE" -B "$MUD"' + (' -B "$NAT"' if nat else '') + (' -B "$NC"' if nc else '')
+                '-B "$CODE" -B "$MUD"' + (' -B "$NAT"' if nat else '') + (' -B "$DTC"' if dtc else '') + (' -B "$NC"' if nc else '')
                 + (' -B "$(dirname "$BELOW_GDML")"' if bg else '')
                 + ' --pwd "$CODE" @sif@ "$@"; }')
         check = ""
         if nat:
-            shas = ([f["sha256"] for f in manifest["inputs"]["files"][1:]] if manifest
+            shas = ([f["sha256"] for f in manifest["inputs"]["files"][1:1 + len(kit_task.TABLES)]] if manifest
                     else ["0" * 64] * len(kit_task.TABLES))
             check = f"NAT={shlex.quote(nat)}\n" + "".join(
                 f'echo "{h}  $NAT/{t}" | sha256sum -c - > /dev/null || '
@@ -198,6 +219,14 @@ class CrvDesignJob:
             check += (f"BELOW_GDML={shlex.quote(bg)}\n"
                       f'echo "{gsha}  $BELOW_GDML" | sha256sum -c - > /dev/null || '
                       '{ echo "below GDML does not match its pin"; exit 3; }\n')
+        if dtc:
+            rel = kit_task.DEADTIME_CALIBRATIONS[p["deadtime_calibration"]]
+            h = (next(f["sha256"] for f in manifest["inputs"]["files"] if f["src"] == rel) if manifest
+                 else "0" * 64)
+            check += (f"DTC={shlex.quote(dtc)}\n" + f'echo "{h}  $DTC" | sha256sum -c - > /dev/null || '
+                      '{ echo "deadtime calibration $DTC does not match its pin"; exit 3; }\n')
+        else:                                  # never a DTC inherited from the submitting environment
+            check += "DTC=''\n"
         body = head + check + K._TABLES.replace("@runtime_t@", rt_t).replace("@tables@", " ".join(kit_task.TABLES)) \
             + kit_task.BODY
         subs = {"sif": shlex.quote(manifest["image"]["path"] if manifest else self.kit.sif),

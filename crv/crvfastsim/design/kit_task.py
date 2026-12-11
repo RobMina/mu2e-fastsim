@@ -65,10 +65,18 @@ Params (Mu2eBO sends numbers as floats; empty = the stock value of each sector)
   swap_rect_finder  the finder for rectangles, stock and swapped alike: any (default, Offline's search over hit
                 combinations) or most_lit (the most-lit counter per layer); swap_mixed  the search of swapped
                 modules with another layer count: either (default), alone or slots (swap.evaluate)
+  deadtime_calibration  empty = the rate model alone (deadtime_rate_ratio, as before); a DEADTIME_CALIBRATIONS name:
+                the stock deadtime ladder's per-sector, per-k calibration (crvfastsim.deadtime, schema 2), an
+                endpoint-resident file pinned by sha256 like the sample; the point then also reports its absolute
+                deadtime and how many sectors carry it from another k (deadtime_n_extrapolated); its
+                deadtime_rate_ratio then comes from the calibration's per-sector, per-k rates instead of the
+                rate model, so campaigns do not mix points with and without one
+  deadtime_rung the calibration's rung (DEADTIME_RUNGS, default qualB)
 Metrics: METRICS (inefficiency and its error, deadtime_rate_ratio, ly_margin, cost and its four terms, ...); with a
 placement also PLACEMENT_METRICS (feasible, largest shift, sheet move and thinnest sheet, shield modified, remedy,
 joint stagger); with layer_offset or layer_shift_* also CENSUS_METRICS (the offset (the mean step of a pattern), the
-span of the per-layer shifts, gap census ok and its violations, counters added by the re-tiling).
+span of the per-layer shifts, gap census ok and its violations, counters added by the re-tiling); with a deadtime
+calibration also DEADTIME_METRICS.
 """
 from __future__ import annotations
 
@@ -107,6 +115,10 @@ NATIVE_SETS = {
                                          fiber_x=1.833333),
     "t30p00_w42p38_f1p5_s21p46": dict(profile="rect", thickness=30.0, width=42.38, fiber_diameter=1.548, tol=0.01),
 }
+# endpoint-resident deadtime calibrations (schema 2, crvfastsim.deadtime.scan output) under <crv_design data>/; the
+# file holds measured stock deadtime, so it lives on the endpoint, not in this repository
+DEADTIME_CALIBRATIONS = {"stock_v1": "deadtime/crv_deadtime_calibration_v1.json"}
+DEADTIME_RUNGS = ("standard", "start1680", "qualB")
 # module swap (design.swap): knobs and fixed strings; numpy-free names here, the job builds swap.Replacement
 SWAP_INT = ("n_swap", "rep_n_layers", "rep_counters", "rep_coincidence_layers", "rep_spare_layers", "rep_flip")
 SWAP_FLOAT = ("rep_thickness", "rep_scint_share", "rep_width", "rep_pe_threshold", "rep_fiber_diameter")
@@ -122,7 +134,7 @@ _MODULE = re.compile(r"^[A-Za-z][A-Za-z0-9]*\.m[0-9]+$")
 FIXED = (("absorber_material", "profile", "interlock", "table_mode",
          "sample", "dtype", "pe_scale", "kappa", "f_acc", "beta", "aging_c1", "aging_ref",
          "max_muons") + tuple(COST_WEIGHTS) + PLACE + ("coinc_groups", "time_window") + tuple(WINDOW_SECTORS)
-         + ("slope_windows", "below", "below_replicas"))
+         + ("slope_windows", "below", "below_replicas", "deadtime_calibration", "deadtime_rung"))
 PARAMS = KNOBS + FIXED + SWAP
 DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "interlock": "",
             "table_mode": "",
@@ -132,7 +144,8 @@ DEFAULTS = {**{k: "" for k in KNOBS}, "absorber_material": "", "profile": "", "i
             "place_clearance": 3.0, "place_max_trim": 120.0, "place_max_shift": 500.0, "place_tie_walls": 0,
             "place_offset_ends": "", "place_remedies": "",
             "coinc_groups": "", "time_window": "", **{k: "" for k in WINDOW_SECTORS}, "slope_windows": "",
-            **{k: "" for k in SWAP}, "below": "", "below_replicas": 16}
+            **{k: "" for k in SWAP}, "below": "", "below_replicas": 16,
+            "deadtime_calibration": "", "deadtime_rung": "qualB"}
 # file names under the endpoint's crv_design data dir: generated lines (v1) or CRV-entry states (design.sample);
 # dev10m/dev60m: device CRY Run 2 + device overburden (design.device_sample, float64), 10M / 60M CRY events
 SAMPLES = {"run2_ce_proxy_v1": "run2_ce_proxy_v1.npz", "run2_ce_entry_v1": "run2_ce_entry_v1.npz",
@@ -159,7 +172,8 @@ PLACEMENT_METRICS = ("placement_feasible", "placement_shift_max_abs_mm", "placem
                      "placement_n_variants", "placement_stagger_mm")
 CENSUS_METRICS = ("layer_offset_mm", "layer_shift_span_mm", "gap_census_ok", "gap_census_n_violations",
                   "offset_extension_counters", "offset_clip_max_mm", "offset_notch_max_mm")
-METRICS = METRICS + PLACEMENT_METRICS + CENSUS_METRICS + SWAP_METRICS
+DEADTIME_METRICS = ("deadtime", "deadtime_n_extrapolated")
+METRICS = METRICS + PLACEMENT_METRICS + CENSUS_METRICS + SWAP_METRICS + DEADTIME_METRICS
 TABLES = tuple(f"LookupTable_{t}" for t in ("1045_1", "1550_1", "2100_1", "2370_1", "3040_0", "3200_0", "4550_0",
                                              "5000_1", "5700_0", "6000_0", "6000_1", "6900_1"))
 RESOURCES = dict(cores=2, mem_gb=8, gpus=0, gpu_type="", minutes=30)
@@ -183,7 +197,8 @@ BELOW_SWAP_TIME = 2.0
 RESOURCES_SWAP = dict(RESOURCES, mem_gb=16)
 # placed or time-windowed rectangles on the 885k-muon sample: R3 placed scoring (no window) peaked at 10.5 GB and the
 # kit's 8 GB ran out of memory with the time window (G1, 2026-12-05)
-RESOURCES_PLACED = dict(RESOURCES, mem_gb=16)
+# float64 with the time window peaked at 13.6 GB and took 11 min (fast window, R5 2026-12-05): 20 GB, 60 min
+RESOURCES_PLACED = dict(RESOURCES, mem_gb=20, minutes=60)
 
 BODY = ('MU=@sample_path@\n'
         'echo "@sample_sha256@  $MU" | sha256sum -c - > /dev/null || { echo "sample $MU does not match its pin"; exit 3; }\n'
@@ -197,6 +212,7 @@ BODY = ('MU=@sample_path@\n'
         + " --slope-windows @p_slope_windows@"
         + " --swap " + " ".join(f"{k}=@p_{k}@" for k in SWAP)
         + ' --table-mode @table_mode@ --native-lookup-dir "${NAT:-}" --below-gdml "${BELOW_GDML:-}" --below-replicas @p_below_replicas@'
+        + ' --deadtime-calibration "${DTC:-}" --deadtime-rung @p_deadtime_rung@'
         + ' > "$M2FS_OUT/point.txt" 2>&1 || { tail -20 "$M2FS_OUT/point.txt"; exit 6; }\n'
         'tail -c 400 "$M2FS_OUT/point.txt"\n')
 
@@ -353,6 +369,9 @@ def metrics_of(r):
                            "deadtime_rate_ratio", "ly_margin", "cost", "n_muons", "n_bars", "wall_s")}
     m.update(cost_scint=r["cost_rel"]["scint_m3"], cost_channels=r["cost_rel"]["channels"],
              cost_absorber=r["cost_rel"]["absorber_t"], cost_fiber=r["cost_rel"]["fiber_m_mm2"])
+    if "deadtime" in r:                        # only with a deadtime calibration
+        m.update(deadtime=r["deadtime"],
+                 deadtime_n_extrapolated=sum(v == "extrapolated" for v in r.get("k_source", {}).values()))
     if "placement" in r:                       # only with a placement: the default metrics are unchanged
         pl = r["placement"]
         m.update(placement_feasible=pl["feasible"], placement_shift_max_abs_mm=pl["shift_max_abs_mm"],
@@ -516,6 +535,8 @@ def parser(prog="python -m crvfastsim.design.kit_task run"):
     p.add_argument("--table-mode", default="scaled", choices=("scaled", "native"),
                    help="optics: stock tables scaled to the counter, or the counters' own tables (--native-lookup-dir)")
     p.add_argument("--native-lookup-dir", default="", help="the design counters' own tables (table mode native)")
+    p.add_argument("--deadtime-calibration", default="", help="schema-2 deadtime calibration file (empty: none)")
+    p.add_argument("--deadtime-rung", default="qualB", choices=DEADTIME_RUNGS)
     p.add_argument("--prism-finder-positions", default="weighted", choices=("weighted", "most_lit"),
                    help="triangular prisms: the finder's layer position (PE-weighted mean, or the stock most-lit counter)")
     p.add_argument("--finder-slope-test", default="stock", choices=("stock", "line"),
@@ -592,12 +613,19 @@ def run(argv=None):
         return run_swap(a, sw)
     design = M.Design(**design_dict(a.design))
     ctx, cfg, muons = setup(a)
-    r = fom.evaluate(design, muons, ctx, cfg, None, np.float64 if a.dtype == "float64" else np.float32)
+    cal = None
+    if a.deadtime_calibration:
+        from ..deadtime.api import load_calibration
+        cal = load_calibration(a.deadtime_calibration, a.deadtime_rung)
+    r = fom.evaluate(design, muons, ctx, cfg, cal, np.float64 if a.dtype == "float64" else np.float32)
     check_tables(r, a)
     if "counters_text" in r:                   # the placed layout: what a stock reference of this point is built on
         with open(os.path.join(a.out, "crv_counters_placed.txt"), "w") as f:
             f.write(r.pop("counters_text"))
     r["config"] = dict(fom=dataclasses.asdict(cfg), muons=os.path.basename(a.muons), design=design.as_dict())
+    if cal is not None:                        # only with a calibration: eval.json is unchanged without one
+        r["config"].update(deadtime_calibration=os.path.basename(a.deadtime_calibration),
+                           deadtime_rung=cal.get("rung", a.deadtime_rung))
     r["approximations"] = WORKFLOW.select("default").record()
     with open(os.path.join(a.out, "eval.json"), "w") as f:
         json.dump(r, f, indent=1, default=float)
@@ -668,7 +696,8 @@ def mounted_body(code_pin, tables):
     <fnal_data>/crv_design/ and checked against SAMPLE_SHA256, then the same run as the Slurm route."""
     cases = "".join(f'  {k}) MU=@fnal_data@/crv_design/{SAMPLES[k]}; SHA={SAMPLE_SHA256[k]};;\n' for k in SAMPLES)
     run = (BODY.replace("MU=@sample_path@\n", "").replace("@sample_sha256@", "$SHA")
-           .replace("@table_mode@", "scaled"))           # native tables are UVA-resident only (mounted_resources)
+           .replace("@table_mode@", "scaled")            # native tables are UVA-resident only (mounted_resources)
+           .replace('"${DTC:-}"', "''"))                 # no calibration here, never one from the environment
     return ("@runtime_a@" + code_pin + "export JAX_PLATFORMS=cpu OMP_NUM_THREADS=2\n"
             + tables.replace("@tables@", " ".join(TABLES))
             + "case @p_sample@ in\n" + cases + '  *) echo "unknown sample"; exit 2;;\nesac\n' + run)
@@ -687,6 +716,9 @@ def mounted_resources(params, resources_cls):
     if params.get("table_mode") == "native":
         raise ValueError("crv_design: table_mode native (and with it profile triangle) runs on the UVA route only; "
                          "its counter tables are not on FNAL storage")
+    if params.get("deadtime_calibration"):
+        raise ValueError("crv_design: deadtime_calibration runs on the UVA route only; the calibration file is "
+                         "endpoint-resident there")
     return resources_cls(**RESOURCES)
 
 
