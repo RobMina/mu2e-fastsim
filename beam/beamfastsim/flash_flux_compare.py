@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-from hepsimbench.paired import paired_ratio
+from mu2efastsim.paired import paired_ratio
 
 from .flash_flux import _identity_rows
 

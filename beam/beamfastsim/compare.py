@@ -5,7 +5,7 @@ import json
 import os
 
 import numpy as np
-from hepsimbench.paired import binomial_ratio
+from mu2efastsim.paired import binomial_ratio
 
 from . import transport
 

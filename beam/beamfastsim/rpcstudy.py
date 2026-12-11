@@ -11,7 +11,7 @@ from pathlib import Path
 import time
 
 import numpy as np
-from hepsimbench.paired import paired_ratio
+from mu2efastsim.paired import paired_ratio
 
 from . import rpcspec as S
 
@@ -60,7 +60,7 @@ def clustered_ratio(stock, fast, exposure):
             or np.any(exposure <= 0) or np.any(stock < 0) or np.any(fast < 0)):
         raise ValueError("need nonnegative per-shard counts and positive common exposure")
     q = paired_ratio(stock, fast, exposure=exposure)
-    ns, nf, n = q["ref"], q["cand"], exposure.sum()
+    ns, nf, n = stock.sum(), fast.sum(), exposure.sum()
     return dict(shards=q["units"], exposure=int(n), stock_count=float(ns), fast_count=float(nf),
                 stock_yield=float(ns / n), fast_yield=float(nf / n),
                 ratio=q["ratio"], ratio_error=q["ratio_se"],

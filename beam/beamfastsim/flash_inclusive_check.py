@@ -11,7 +11,7 @@ from pathlib import Path
 from time import perf_counter
 
 import numpy as np
-from hepsimbench.match import index_of
+from mu2efastsim.match import index_of
 
 EVENT = ("run", "subrun", "event")
 PRODUCT = (*EVENT, "product")
@@ -43,8 +43,11 @@ def keys(table, fields):
 
 
 def join(left, right):
-    """Vectorized left join; missing = -1, ambiguous targets fail explicitly (hepsimbench.match.index_of)."""
-    return index_of(left, right)
+    """Vectorized left join; missing = -1, ambiguous targets fail explicitly (mu2efastsim.match.index_of)."""
+    try:
+        return index_of(left, right)
+    except ValueError as exc:
+        raise ValueError("Duplicate/ambiguous join target") from exc
 
 
 def matched(index, mask):

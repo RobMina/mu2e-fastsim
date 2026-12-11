@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-from hepsimbench.paired import paired_ratio
+from mu2efastsim.paired import paired_ratio
 
 BINS = {"momentum": np.arange(0., 201., 10.), "elapsed_time": np.arange(0., 501., 20.)}
 MUONS = {"mu-": 13, "mu+": -13}
@@ -72,7 +72,8 @@ def _paired(stock, fast, n):
     shard exposure n; the residuals are cross-multiplied, so exactly proportional counts keep zero variance)."""
     s, f = np.asarray(stock, float), np.asarray(fast, float)
     S, F, N, K = s.sum(0), f.sum(0), float(np.sum(n)), len(n)
-    q = paired_ratio(s.reshape(K, -1), f.reshape(K, -1), exposure=np.asarray(n, float))
+    width = int(np.prod(s.shape[1:]))                 # explicit: reshape(K, -1) fails for K == 0 shards
+    q = paired_ratio(s.reshape(K, width), f.reshape(K, width), exposure=np.asarray(n, float))
     shape = np.shape(S)
     ratio, err, ratio_se = (np.asarray(q[k]).reshape(shape) for k in ("ratio", "difference_se", "ratio_se"))
     delta = (F - S) / N if N else np.full_like(S, np.nan)

@@ -12,7 +12,7 @@ import glob
 import json
 
 import numpy as np
-from hepsimbench.paired import binomial_ratio, paired_mean
+from mu2efastsim.paired import binomial_ratio, paired_mean
 
 from mu2efastsim.eslab_g4 import chi2, quantile_edges, summary
 
@@ -149,15 +149,16 @@ def compare(ref, fast_glob, geom, field, mode):
 
 def _paired_mean(a, b):
     """Mean of b - a over the same starts with its standard error, and b.mean() / a.mean() with the paired error
-    (hepsimbench.paired.paired_mean: var(b/a) = var(b - r a) / (n a^2) by the delta method)."""
+    (errors from mu2efastsim.paired.paired_mean: var(b/a) = var(b - r a) / (n a^2) by the delta method)."""
     a, b = np.asarray(a, float), np.asarray(b, float)
-    n = a.size
-    q = paired_mean(a, b)
-    ma, mb = q["ref"], q["cand"]
+    d = b - a
+    n = d.size
+    ma, mb = a.mean(), b.mean()
+    ratio = mb / ma if ma > 0 else np.nan
+    q = paired_mean(a, b) if n > 1 else None
     nan = lambda v: np.nan if v is None else float(v)
-    return dict(base=float(ma), cand=float(mb), diff=nan(q["difference"]),
-                diff_err=nan(q["difference_se"]) if n > 1 else np.nan, ratio=float(mb / ma) if ma > 0 else np.nan,
-                ratio_err=nan(q["ratio_se"]) if n > 1 and ma > 0 else np.nan)
+    return dict(base=float(ma), cand=float(mb), diff=float(d.mean()), diff_err=nan(q["difference_se"]) if q else np.nan,
+                ratio=float(ratio), ratio_err=nan(q["ratio_se"]) if q and ma > 0 else np.nan)
 
 
 def pair(base_glob, cand_glob, geom, field):

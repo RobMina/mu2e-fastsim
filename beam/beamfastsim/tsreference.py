@@ -13,7 +13,7 @@ import re
 import time
 import awkward as ak
 import numpy as np
-from hepsimbench.match import index_of
+from mu2efastsim.match import index_of
 import uproot
 
 IDS = ("run", "subrun", "evt", "trk")

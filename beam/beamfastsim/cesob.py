@@ -32,7 +32,7 @@ import os
 from dataclasses import dataclass
 
 import numpy as np
-from hepsimbench.paired import jackknife  # noqa: F401  (delete-one-group jackknife, re-exported)
+from mu2efastsim.paired import jackknife
 
 from mu2efastsim import ehelix, eioni
 
@@ -193,6 +193,8 @@ def sob_metrics(h, n_selected, n_gen, stops_per_gen, dio_pdf, upstream_eff=UPSTR
              n_gen=float(n_gen))
     return m
 
+
+# --- calorimeter acceptance ------------------------------------------------------------------------------------------
 
 CSI_MIP_MEV_PER_MM = 1.243 * 4.51 / 10.0   # minimum-ionising loss in CsI [MeV/mm] (PDG: 1.243 MeV cm2/g, 4.51 g/cm3)
 CSI_PATH_MIN = CALO_EDEP_VIS_MEV / CSI_MIP_MEV_PER_MM   # 17.8 mm: CsI path that gives 10 MeV at minimum ionisation

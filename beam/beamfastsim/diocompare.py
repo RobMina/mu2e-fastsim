@@ -20,7 +20,7 @@ import glob
 import json
 
 import numpy as np
-from hepsimbench.paired import paired_ratio
+from mu2efastsim.paired import paired_ratio
 
 from mu2efastsim.eslab_g4 import chi2, summary
 
@@ -78,7 +78,7 @@ def ratio_by_shard(k_stock, k_fast, n):
     k_stock, k_fast, n = (np.asarray(v, float) for v in (k_stock, k_fast, n))
     S, F, N = k_stock.sum(), k_fast.sum(), n.sum()
     q = paired_ratio(k_stock, k_fast)
-    R = q["ratio"] if N > 0 else None
+    R = F / S if S > 0 and N > 0 else None
     err = q["ratio_se"] if R is not None else None
     return dict(shards=int(k_stock.size), generated=int(N), stock=int(S), fast=int(F),
                 y_stock=S / N if N > 0 else None, y_fast=F / N if N > 0 else None,

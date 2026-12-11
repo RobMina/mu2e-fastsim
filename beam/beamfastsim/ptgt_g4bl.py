@@ -31,7 +31,7 @@ import re
 from pathlib import Path
 
 import numpy as np
-from hepsimbench.paired import paired_ratio
+from mu2efastsim.paired import paired_ratio
 
 FRAME_OFFSET = np.array([3904.0, 0.0, -7929.0])   # Mu2e = G4beamline + offset [mm]
 TREE = "VirtualDetector/Coll_01_DetIn"
