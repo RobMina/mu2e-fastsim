@@ -9,9 +9,10 @@ import awkward as ak
 import numpy as np
 import pandas as pd
 
+from hepsimlib.capture.tables import frame, match, require, unique
+
 from . import capture
 from .capture_lifecycle import BOOL, FLOAT, STR, VECTORS, _integer
-from .saved_g4 import frame, match, require, unique
 
 CASES = np.array([
     "boundary-inward-inside", "boundary-outward-inside", "boundary-inward-outside",

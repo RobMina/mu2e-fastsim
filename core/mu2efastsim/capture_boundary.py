@@ -7,8 +7,9 @@ from pathlib import Path
 
 import numpy as np
 
+from hepsimlib.capture.tables import require
+
 from . import capture
-from .saved_g4 import require
 
 CASES = ("owned-inward-on-surface", "owned-outward-zero-length-exit", "exit-at-birth",
          "entry-step-child-starting-inside", "entry-step-child-starting-outside")

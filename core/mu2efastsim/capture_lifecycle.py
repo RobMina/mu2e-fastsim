@@ -8,8 +8,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from hepsimlib.capture.tables import frame, match, require, unique
+
 from . import capture
-from .saved_g4 import frame, match, require, unique
 
 KINDS = ("stacking-rejection", "internal-filter")
 CLI_KINDS = (*KINDS, "stacking-recovery")
