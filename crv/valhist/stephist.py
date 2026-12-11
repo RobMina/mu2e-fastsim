@@ -20,6 +20,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from hepsimbench.paired import clustered_counts
 import pandas as pd
 
 from crvfastsim import tables
@@ -63,12 +64,8 @@ def values(s):
 
 
 def clustered(ev, idx, nb):
-    """Entries per bin and the exact clustered second moment sum_e n_eb^2."""
-    n = np.bincount(idx, minlength=nb).astype(float)
-    if not len(idx):
-        return n, np.zeros(nb)
-    u, c = np.unique(np.asarray(ev, np.int64) * nb + idx, return_counts=True)
-    return n, np.bincount(u % nb, weights=c.astype(float) ** 2, minlength=nb)
+    """Entries per bin and the exact clustered second moment sum_e n_eb^2 (hepsimbench.paired.clustered_counts)."""
+    return clustered_counts(ev, idx, nb)
 
 
 _GEOM = {}

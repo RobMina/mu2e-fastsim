@@ -29,6 +29,7 @@ import os
 import time
 
 import numpy as np
+from hepsimbench.paired import chi2ndf, clustered_hist as ev_bin_counts, paired_sumsq  # noqa: F401
 
 from trkfastsim.reco import combo, hitreco
 
@@ -63,33 +64,9 @@ def _restrict(d, keep_ev):
     return out
 
 
-def chi2ndf(n1, n2, var=None):
-    """sum (n1 - n2)^2 / var over the bins with var > 0, / their number (var default n1 + n2)."""
-    n1, n2 = np.asarray(n1, float), np.asarray(n2, float)
-    v = n1 + n2 if var is None else np.asarray(var, float)
-    nz = v > 0
-    return float(((n1[nz] - n2[nz]) ** 2 / v[nz]).sum() / max(nz.sum(), 1)), int(nz.sum())
-
-
-def ev_bin_counts(x, ev, bins):
-    """Histogram of x with its per-(event, bin) counts: (N_b, sum_e n_eb^2, keys ev * nbin + b, n_eb)."""
-    nb = len(bins) - 1
-    b = np.searchsorted(bins, x, side="right") - 1
-    b = np.where(x == bins[-1], nb - 1, b)                 # numpy.histogram: last bin closed
-    m = (b >= 0) & (b < nb) & np.isfinite(x)
-    k, n = np.unique(np.asarray(ev, np.int64)[m] * nb + b[m], return_counts=True)
-    N = np.bincount(k % nb, weights=n, minlength=nb)
-    V = np.bincount(k % nb, weights=n.astype(float) ** 2, minlength=nb)
-    return N, V, k, n
-
-
 def paired_var(h1, h2, nb):
-    """sum_events (n1_eb - n2_eb)^2 per bin, from two ev_bin_counts results."""
-    k = np.concatenate([h1[2], h2[2]])
-    w = np.concatenate([h1[3], -h2[3]]).astype(float)
-    u, inv = np.unique(k, return_inverse=True)
-    d = np.bincount(inv, weights=w)
-    return np.bincount(u % nb, weights=d * d, minlength=nb)
+    """sum_events (n1_eb - n2_eb)^2 per bin, from two ev_bin_counts results (hepsimbench.paired.paired_sumsq)."""
+    return paired_sumsq(h1, h2, nb)
 
 
 def _q(a, qs=(0.05, 0.16, 0.5, 0.84, 0.95)):

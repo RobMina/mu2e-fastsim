@@ -32,6 +32,7 @@ import os
 from dataclasses import dataclass
 
 import numpy as np
+from mu2efastsim.paired import jackknife
 
 from mu2efastsim import ehelix, eioni
 
@@ -191,15 +192,6 @@ def sob_metrics(h, n_selected, n_gen, stops_per_gen, dio_pdf, upstream_eff=UPSTR
              box_frac_selected=m["signal_rate"] / (NPOT * BR * sig_eff), n_selected=float(n_selected),
              n_gen=float(n_gen))
     return m
-
-
-def jackknife(fn, groups):
-    """Jackknife standard error of fn(mask) over the distinct values of `groups` (mask keeps all but one group)."""
-    g = np.unique(groups)
-    if g.size < 2:
-        return float("nan")
-    v = np.array([fn(groups != k) for k in g])
-    return float(np.sqrt((g.size - 1) / g.size * ((v - v.mean()) ** 2).sum()))
 
 
 # --- calorimeter acceptance ------------------------------------------------------------------------------------------
