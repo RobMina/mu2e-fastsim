@@ -45,6 +45,9 @@ def synth_dense(T, W, n, t_start, keep, tmpl, key, L, zs, precision, noise, min_
                             window_end=window_end, stock_scan=stock_scan, dtype=dprec.FLOAT)
 
 
+synth_dense._cache_size = _lib.synth_dense._cache_size     # the compile cache of the jitted kernel it calls
+
+
 def synthesize(chan, time, charge, tdc0_of_chan, cfg=WaveformConfig(), window=(0.0, 1e5), rng_key=None, Q=None,
                L=None, *, stock_scan=False):
     """Same contract as waveform.synthesize (noise from a JAX key; None = no noise).

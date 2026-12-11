@@ -44,7 +44,8 @@ def long_buckets(r):
 def run_device_sipm(args, cfg, *, pixel_override=None, draws="offset"):
     """device_sipm with the default long table, retried once with measured buckets on a stream overflow."""
     return _lib.run_device_sipm(args, cfg, pixel_override=pixel_override, draws=draws, dtype=dprec.FLOAT,
-                                tables=(STREAM_L, LONG_SL, LONG_LL))
+                                tables=(STREAM_L, LONG_SL, LONG_LL),
+                                device=lambda *a, **k: device_sipm(*a, **k))   # this module's, read at call time
 
 
 def _run(args, cfg, **kwargs):
