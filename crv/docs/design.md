@@ -366,9 +366,12 @@ shielding, and T1 / R1 reach U from about 53 mm. Three modes:
   `Placed.notch_cuts` holds each cut as a half-space (volume, depth, axis, sign, face; `envelope.cut_faces` on the
   stock envelope). With below-plane replicas the variant is scored in the world with the same volumes cut
   (`below_cuts`: every GDML piece of the volume, under the same Mu2eG4 name, intersected with the half-space). Only
-  the muons that can see the removed material are carried again, through the cut world, on their own random stream.
-  These are the affected muons whose line to the transport box exit, or one of whose replica segments extended by
-  one step, meets it. Every other muon keeps its replicas, which no step could change. The cut replicas are cached
+  the affected muons whose straight line to the transport box exit (extended by one step) passes within 200 mm of the
+  removed material are carried again, through the cut world, on their own random stream. That selection does not
+  depend on the replicas' random draws, so redoing those muons is exact. Every other muon keeps its replicas, since no
+  step of theirs looks up the removed material. Any of them whose replicas still reach it (a segment extended by one
+  step) is carried again too; that would bias the result by about their rate, which is reported (`by_scatter`) and
+  is expected to be 0. The cut replicas are cached
   as a delta (the touched muons and their new replicas) in `below_cut_<key>.npz` next to the design-independent
   ones (key: theirs, the cuts and `below_cuts.py`). `below.py`
   does not depend on the cuts, so its keys and caches stay as they are. Mode `range` with notch cuts is refused: its

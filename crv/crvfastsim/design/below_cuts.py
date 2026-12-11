@@ -32,7 +32,8 @@ from mu2efastsim import world as world_mod
 
 from . import below as BL
 
-TOUCH_PAD_MM = 1.0           # the removed region grown by this in the touched test (rounding at its faces)
+LINE_PAD_MM = 200.0          # muons carried again: straight line within this of the removed material (deterministic)
+TOUCH_PAD_MM = 1.0           # the removed region grown by this in the check of the kept replicas (rounding at faces)
 NOTCH_STREAM = 0x4E4F5443    # random stream of the replicas carried again ("NOTC"), with the seed and the block
 _EPS = 1e-9
 
@@ -173,19 +174,23 @@ def _meets(ps, o, d, t, chunk=100_000):
 
 
 def touched(world, rep, origin, direction, lo, hi, step):
-    """The affected muons (sample positions, sorted) of the base replicas `rep` that can see the material the cuts
-    removed: their straight line to the exit of [lo, hi] or a replica segment extended by `step` meets it (grown by
-    TOUCH_PAD_MM)."""
+    """(near, by_scatter): affected muons (sample positions, sorted) of the base replicas `rep` to carry again.
+    near: the straight line to the exit of [lo, hi], extended by `step`, passes within LINE_PAD_MM of the material the
+    cuts removed: a selection that does not depend on the replicas' random draws, so carrying them again is exact.
+    by_scatter: the other affected muons whose replicas nevertheless see it (a segment extended by `step` meets it,
+    grown by TOUCH_PAD_MM): their replicas cannot be kept; carried again unconditioned they bias the result by about
+    their rate, which is reported (none expected with LINE_PAD_MM well above the scattering displacement)."""
+    z = np.zeros(0, np.int64)
     if world.removed is None or not len(rep.aff):
-        return np.zeros(0, np.int64)
-    ps = _grown(world.removed, TOUCH_PAD_MM)
+        return z, z
     o, d = origin[rep.aff], direction[rep.aff]
-    hit = _meets(ps, o, d, BL.exit_t(o, d, lo, hi))
+    near = _meets(_grown(world.removed, LINE_PAD_MM), o, d, BL.exit_t(o, d, lo, hi) + step)
+    hit = np.zeros(len(rep.aff), bool)
     if len(rep.seg_rep):
-        sh = _meets(ps, np.asarray(rep.start, float), np.asarray(rep.direction, float),
-                    np.asarray(rep.length, float) + step)
+        sh = _meets(_grown(world.removed, TOUCH_PAD_MM), np.asarray(rep.start, float),
+                    np.asarray(rep.direction, float), np.asarray(rep.length, float) + step)
         hit[np.unique(rep.seg_rep[sh] // rep.R)] = True
-    return rep.aff[hit]
+    return rep.aff[near], rep.aff[hit & ~near]
 
 
 def merge(base, drop, new):
@@ -227,7 +232,7 @@ def cut_key(base_key, cuts, base=None):
     if base is not None:
         h.update(base_digest(base).encode())
     h.update(repr(canonical(cuts)).encode())
-    h.update(repr((TOUCH_PAD_MM, NOTCH_STREAM, BL.BUILD_BLOCK)).encode())
+    h.update(repr((LINE_PAD_MM, TOUCH_PAD_MM, NOTCH_STREAM, BL.BUILD_BLOCK)).encode())
     with open(os.path.abspath(__file__), "rb") as f:
         h.update(f.read())
     return h.hexdigest()[:32]
@@ -245,7 +250,7 @@ def build_cut_replicas(muons, cfg, dg, cuts, cache_dir=None, log=None, base=None
     if base is None:
         base = BL.build_replicas(muons, cfg, dg, cache_dir, log)
     if not cuts:
-        return base, dict(cuts=[], touched=0, recomputed=0, dropped=0)
+        return base, dict(cuts=[], touched=0, recomputed=0, dropped=0, by_scatter=0)
     path = None
     if cache_dir:
         path = os.path.join(cache_dir, f"below_cut_{cut_key(BL.replicas_key(muons, cfg, dg), cuts, base)}.npz")
@@ -260,9 +265,10 @@ def build_cut_replicas(muons, cfg, dg, cuts, cache_dir=None, log=None, base=None
         tm = z["touched"]
         new = BL.Replicas(len(p), int(z["R"]), z["aff"], z["seg_rep"], z["start"], z["direction"], z["length"],
                           z["p"], z["offset"])
-        return merge(base, tm, new), _info(cuts, tm, new.aff)
+        return merge(base, tm, new), _info(cuts, tm, new.aff, int(z["by_scatter"]))
     bw = CutWorld(cfg.gdml, blo, bhi, y_plane, cuts, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
-    tm = touched(bw, base, o, d, lo, hi, cfg.step_mm)
+    near, scat = touched(bw, base, o, d, lo, hi, cfg.step_mm)
+    tm = np.union1d(near, scat).astype(np.int64)
     # this fastsim has the host (numpy) replica build only
     if not len(tm) or cfg.affect == "all":
         aff = tm
@@ -280,19 +286,20 @@ def build_cut_replicas(muons, cfg, dg, cuts, cache_dir=None, log=None, base=None
         (np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0), np.zeros(0), np.zeros(0))
     new = BL.Replicas(len(p), R, aff.astype(np.int64), *seg)
     rep = merge(base, tm, new)
-    info = _info(cuts, tm, aff)
+    info = _info(cuts, tm, aff, len(scat))
     if log:
         log(f"below cuts {[c[0] for c in cuts]}: {bw.n_removed} pieces cut, {len(tm)} of {len(base.aff)} affected "
-            f"muons can see the removed material, {len(aff)} carried again, {len(tm) - len(aff)} now unaffected")
+            f"muons near the removed material ({len(scat)} only by scattering), {len(aff)} carried again, "
+            f"{len(tm) - len(aff)} now unaffected")
     if path:
         os.makedirs(cache_dir, exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp.npz"
-        np.savez(tmp, touched=tm, R=R, aff=new.aff, seg_rep=new.seg_rep, start=new.start, direction=new.direction,
+        np.savez(tmp, touched=tm, by_scatter=len(scat), R=R, aff=new.aff, seg_rep=new.seg_rep, start=new.start, direction=new.direction,
                  length=new.length, p=new.p, offset=new.offset)
         os.replace(tmp, path)
     return rep, info
 
 
-def _info(cuts, tm, aff):
+def _info(cuts, tm, aff, by_scatter=0):
     return dict(cuts=[list(c) for c in cuts], touched=int(len(tm)), recomputed=int(len(aff)),
-                dropped=int(len(tm) - len(aff)))
+                dropped=int(len(tm) - len(aff)), by_scatter=int(by_scatter))
