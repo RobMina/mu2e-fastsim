@@ -42,8 +42,7 @@ KEY = tables.KEY
 
 
 def _err_mean(x):
-    x = np.asarray(x, float)
-    return float(x.mean()), float(x.std(ddof=1) / np.sqrt(len(x))) if len(x) > 1 else float("nan")
+    return stats.mean_se(x)
 
 
 def _cmp_mean(a, b):

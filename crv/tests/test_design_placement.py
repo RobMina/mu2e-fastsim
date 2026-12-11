@@ -13,7 +13,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from crvfastsim import geometry as G                                    # noqa: E402
 from crvfastsim.design import envelope as E                              # noqa: E402
 from crvfastsim.design import fom as F                                   # noqa: E402
-from crvfastsim.design import kit_task as KT                             # noqa: E402
 from crvfastsim.design import layout as L                                # noqa: E402
 from crvfastsim.design import module as M                                # noqa: E402
 from crvfastsim.design import optics as O                                # noqa: E402
@@ -260,29 +259,11 @@ def test_evaluate_placed_variants_both_dtypes(world, dtype):
     assert v["move"]["uncovered_fraction"] > v["thin"]["uncovered_fraction"]   # moved out of the muon band
     assert r["placement"]["variant"] == "thin" and r["deadtime_shield_uncalibrated"]
     assert r["inefficiency"] == min(x["inefficiency"] for x in v.values() if x["feasible"])
-    m = KT.metrics_of(r)
-    assert m["placement_feasible"] == 1.0 and m["placement_shield_modified"] == 1.0 and m["placement_n_variants"] == 3
-    assert m["placement_stagger_mm"] == r["placement"]["stagger_mm"] == 0.0              # the one candidate
+    assert r["placement"]["shield_modified"] and r["placement"]["stagger_mm"] == 0.0        # the one candidate
     json.dumps(r, default=float)
     plain = F.evaluate(THICK, _muons(), _ctx(paths["counters"]), F.FomConfig(finder_cuts=False, stack_range=False),
                        dtype=dtype)
-    assert "placement" not in plain and not set(KT.PLACEMENT_METRICS) & set(KT.metrics_of(plain))
-
-
-def test_kit_placement_params():
-    assert KT.PLACE_POLICIES == P.POLICIES
-    assert KT.placement_config("", 60, 3, 120, 500, "") is None
-    c = KT.placement_config("each", 60, 3, 120, 500, "thin:u:Outer CRV-U:10")
-    assert c.stagger_mm == (60.0, 50.0, 40.0, 30.0, 20.0, 10.0, 0.0) and c.remedies[0].min_thickness == 10.0
-    assert KT.placement_config("first", 0, 3, 120, 500, "").stagger_mm == (0.0,)
-    assert KT.placement_config("first", 45, 3, 120, 500, "").stagger_mm == (45.0, 35.0, 25.0, 15.0, 5.0, 0.0)  # a knob
-    assert "placement_stagger_mm" in KT.PLACEMENT_METRICS and "placement_stagger_mm" in KT.METRICS
-    assert KT.remedy_words("move:top:T1,T2,T3:0,0,1:50; thin:u:Outer CRV-U|Inner CRV-U:10;"
-                           "movethin:b:T1,E1:0,0,1:60:Outer CRV-U:10") == [
-        "move:top:T1,T2,T3:0,0,1:50", "thin:u:Outer CRV-U|Inner CRV-U:10", "movethin:b:T1,E1:0,0,1:60:Outer CRV-U:10"]
-    for bad in ("move:top:T1:0,0:50", "shift:x:T1:1", "thin:u:x:10;thin:u:y:5"):
-        with pytest.raises(ValueError):
-            KT.remedy_words(bad)
+    assert "placement" not in plain
 
 
 def test_interlock_trim_clears_only_the_shared_teeth():

@@ -5,6 +5,10 @@ becomes one CrvStep (visible energy: Bethe mean, or a sampled Geant4-like loss) 
 photon and SiPM stages (response.photons, response.sipm). Per (muon, bar, end) the full-chain PE is compared with the
 model's expected PE; per (muon, sector, layer) the fraction of layers above the sector threshold with the model's
 Poisson probability; per (muon, sector) the coincidence fraction with P_coinc. Fits pe_scale (sum full / sum model).
+``by_chord``: the layer rows of all closed sectors binned by the muon's total chord in the layer (its crossings of
+that layer's counters, adjacent counters summed as the finder sums them; CHORD_BINS_MM), with the full-chain and model
+layer-hit fractions and PE sums per bin. Short chords are the corner crossings next to gaps that small layer offsets
+rely on; with mode 'sampled' the full arm carries the sampled energy-loss fluctuations the model's Poisson mean lacks.
 Sectors whose stock table is absent are skipped (the full chain cannot read a counter longer than its table).
 Each muon gets its own time slot (MUON_SPACING_NS apart), so SiPM pixel recovery never couples two muons: the
 full chain sees each muon as its own event, as the per-muon model does.
@@ -26,6 +30,7 @@ from . import fom as F
 from . import module as M
 from . import veto as V
 
+CHORD_BINS_MM = (0.0, 2.0, 5.0, 10.0, 15.0, 19.0, 21.0, 30.0, np.inf)   # 19.8 mm: normal incidence, one counter
 MUON_SPACING_NS = 1000.0     # >> SiPM recovery (13.3 ns) and trap lifetimes (50 ns)
 T0_NS = 500.0
 
@@ -89,6 +94,7 @@ def run(design, muons, ctx, cfg=F.FomConfig(), photon_map=None, mode="mean", see
     out = dict(mode=mode, n_crossings=int(len(idx)), sectors={}, dtype=np.dtype(dtype).name)
     req = F._stock_required(ctx.cuts)
     sec = dg.sector[idx[:, 1]]
+    rows = []                                          # per sector: chord, full hit, model P(hit), full PE, model PE
     for s in ok:
         r = sec == s
         if not r.any():
@@ -106,6 +112,9 @@ def run(design, muons, ctx, cfg=F.FomConfig(), photon_map=None, mode="mean", see
         np.add.at(ml, ki, model[r] * (ratio if mode == "mean" else 1.0))
         hit_full = (fl >= thr).any(1)
         p_model = 1 - np.where(ml > 0, pdtr(np.ceil(thr) - 1, ml), 1.0).prod(1)
+        lc = np.zeros(len(uk))
+        np.add.at(lc, ki, path[r])
+        rows.append((lc, hit_full, p_model, fl.sum(1), ml.sum(1)))
         out["sectors"][nm] = dict(
             table=ctx.sectors[nm].table, crossings=int(r.sum()), pe_ratio=float(ratio),
             pe_ratio_err=float(per.std(ddof=1) / np.sqrt(r.sum())) if r.sum() > 1 else float("nan"),
@@ -117,4 +126,24 @@ def run(design, muons, ctx, cfg=F.FomConfig(), photon_map=None, mode="mean", see
     tot_m = sum(v["pe_model_mean"] * v["crossings"] for v in out["sectors"].values())
     out["pe_scale_fit"] = float(tot_f / tot_m) if tot_m else float("nan")
     out["skipped_sectors"] = [n for s, n in enumerate(names) if s not in ok]
+    out["by_chord"] = chord_bins(*(np.concatenate(c) for c in zip(*rows))) if rows else []
+    return out
+
+
+def chord_bins(chord, hit_a, p_b, pe_a, pe_b, bins=CHORD_BINS_MM):
+    """Layer rows binned by chord [mm]: rows, arm a's hit fraction (0/1 per row) and arm b's mean P(hit) with the
+    paired standard error of their difference, and the PE sums of both arms with their ratio a / b."""
+    out = []
+    for lo, hi in zip(bins[:-1], bins[1:]):
+        m = (chord >= lo) & (chord < hi)
+        nm = int(m.sum())
+        if not nm:
+            continue
+        d = hit_a[m].astype(np.float64) - p_b[m]
+        sb = float(pe_b[m].sum())
+        out.append(dict(chord_lo_mm=float(lo), chord_hi_mm=float(hi), rows=nm, hit_a=float(hit_a[m].mean()),
+                        hit_b=float(p_b[m].mean()),
+                        hit_diff_err=float(d.std(ddof=1) / np.sqrt(nm)) if nm > 1 else float("nan"),
+                        pe_a=float(pe_a[m].sum()), pe_b=sb,
+                        pe_ratio=float(pe_a[m].sum() / sb) if sb > 0 else float("nan")))
     return out
