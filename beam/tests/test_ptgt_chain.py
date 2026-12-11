@@ -62,7 +62,7 @@ def test_pion_decay_momentum_and_energy():
 
 def test_kaon_three_body_conserves_momentum_at_rest():
     rng = np.random.default_rng(2)
-    m = DK.three_body(C.MASS[321], [C.MASS[211], C.MASS[211], C.MASS[211]], 500, rng)
+    m = DK.three_body(C.MASS[321], [C.MASS[211], C.MASS[211], C.MASS[211]], 500, rng, phase_space=C.PHASE_SPACE)
     assert np.allclose(m.sum(axis=1), 0.0, atol=1e-6)
     e = np.sqrt((m ** 2).sum(-1) + C.MASS[211] ** 2).sum(1)
     assert np.allclose(e, C.MASS[321], rtol=1e-9)
