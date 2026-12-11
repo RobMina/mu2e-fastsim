@@ -6,7 +6,8 @@ publishing tables; capacity is a resource limit, never a physics cut.
 """
 from typing import NamedTuple
 
-from hepsimkernels.crossings_jax import slab, topk  # noqa: F401
+import mu2efastsim  # noqa: F401  (first: it sets the MU2EFS_ settings prefix of hepsimkernels)
+from hepsimkernels.crossings_jax import slab, topk  # noqa: F401  (slab: re-exported for callers)
 
 
 class Crossings(NamedTuple):

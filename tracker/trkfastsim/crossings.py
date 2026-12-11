@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from mu2efastsim import crossings as box   # first: mu2efastsim sets the MU2EFS_ settings prefix of hepsimkernels
 from hepsimkernels import cylinders
-from mu2efastsim import crossings as box
 
 
 def panel_boxes(geom, pad=None):
