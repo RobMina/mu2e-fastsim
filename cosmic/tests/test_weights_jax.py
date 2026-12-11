@@ -26,7 +26,7 @@ CUT = SP.SOFT_KILL_KE
 def test_weights_jax_is_the_library():
     assert WJ is VJ
     for name in ("draw", "copy_rule", "split_samples", "Reservoir", "reservoir", "reservoir_update", "reservoir_emit",
-                 "stripped_weights"):
+                 "reservoir_flush", "stripped_weights"):
         assert hasattr(WJ, name), name
 
 
@@ -46,8 +46,8 @@ for k in ("ke", "dir", "weight", "transfer"):
 res = WJ.reservoir(n, jnp.float32)
 res = WJ.reservoir_update(res, jax.random.PRNGKey(1), f32(np.full((n, 3), 0.1)), f32(np.full(n, 5e3)),
                           f32(np.tile([0.0, 0.0, 1.0], (n, 1))), f32(np.zeros((n, 3))), f32(np.ones(n)), f32(np.zeros(n)),
-                          jnp.ones(n, bool))
-e = WJ.reservoir_emit(jax.random.PRNGKey(2), tab, res, jnp.zeros(n, int), 2)
+                          jnp.ones(n, bool), jnp.zeros(n, jnp.int32))
+e = WJ.reservoir_emit(jax.random.PRNGKey(2), tab, res, 2)
 assert e["ke"].dtype == np.float32 and bool(jnp.all(jnp.isfinite(e["dir"])))
 np.savez(OUT, ke=np.asarray(d["ke"])[np.asarray(d["keep"])])
 print("ok")
