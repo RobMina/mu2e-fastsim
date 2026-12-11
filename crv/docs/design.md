@@ -369,7 +369,8 @@ shielding, and T1 / R1 reach U from about 53 mm. Three modes:
   the muons that can see the removed material are carried again, through the cut world, on their own random stream.
   These are the affected muons whose line to the transport box exit, or one of whose replica segments extended by
   one step, meets it. Every other muon keeps its replicas, which no step could change. The cut replicas are cached
-  as `below_cut_<key>.npz` next to the design-independent ones (key: theirs, the cuts and `below_cuts.py`). `below.py`
+  as a delta (the touched muons and their new replicas) in `below_cut_<key>.npz` next to the design-independent
+  ones (key: theirs, the cuts and `below_cuts.py`). `below.py`
   does not depend on the cuts, so its keys and caches stay as they are. Mode `range` with notch cuts is refused: its
   straight-line world is not cut.
 

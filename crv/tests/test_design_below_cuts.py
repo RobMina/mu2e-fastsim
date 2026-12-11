@@ -208,7 +208,8 @@ def test_no_cuts_keep_the_base_replicas_and_cache(worlds, counters, tmp_path):
     rep, info = BC.build_cut_replicas(mu, cfg, dg, CUTS, str(cache), base=base)
     assert (cache / files[0]).read_bytes() == before
     cut_files = sorted(set(os.listdir(cache)) - set(files))
-    assert len(cut_files) == 2 and all(f.startswith("below_cut_") for f in cut_files)
+    assert len(cut_files) == 1 and cut_files[0].startswith("below_cut_")
+    assert (cache / cut_files[0]).stat().st_size < len(before)          # the delta only, not a copy of the base
     again, info2 = BC.build_cut_replicas(mu, cfg, dg, reversed(CUTS), str(cache))       # the same cuts, from cache
     assert info2 == info
     for f in ("aff", "seg_rep", "start", "direction", "length", "p", "offset"):

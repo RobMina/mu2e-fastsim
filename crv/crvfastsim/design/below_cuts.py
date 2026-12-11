@@ -217,8 +217,9 @@ def cut_key(base_key, cuts):
 def build_cut_replicas(muons, cfg, dg, cuts, cache_dir=None, log=None, base=None):
     """Replicas of the muons in the below-plane world with the cuts applied (mode "replicas"): the design-independent
     replicas (`base`, else below.build_replicas with the same cache), the muons the cuts can change carried again
-    through the cut world (CutWorld; affected test in it, their own random stream); with cache_dir loaded from / saved
-    to below_cut_<key>.npz there. Returns (Replicas, info dict). No cuts: the base replicas."""
+    through the cut world (CutWorld; affected test in it, their own random stream); with cache_dir the delta (the
+    touched muons and their new replicas, merged into the base on load) loaded from / saved to below_cut_<key>.npz
+    there. Returns (Replicas, info dict). No cuts: the base replicas."""
     cuts = canonical(cuts)
     if cfg.mode != "replicas":
         raise NotImplementedError(f"below cuts in mode {cfg.mode!r}: only mode 'replicas' cuts the world")
@@ -235,11 +236,12 @@ def build_cut_replicas(muons, cfg, dg, cuts, cache_dir=None, log=None, base=None
     blo, bhi = BL.bars_box(dg, cfg.margin_mm)
     y_plane = float(o[:, 1].max()) + 1.0 if len(o) else 0.0
     lo, hi = BL.bars_box(dg, cfg.crv_pad_mm)
-    info_path = path[:-4] + ".info.npz" if path else None
-    if path and os.path.exists(path) and os.path.exists(info_path):
-        z = np.load(info_path)
-        return BL.Replicas.load(path), dict(cuts=[list(c) for c in cuts], touched=int(z["touched"]),
-                                            recomputed=int(z["recomputed"]), dropped=int(z["dropped"]))
+    if path and os.path.exists(path):                 # the delta: the touched muons and their new replicas
+        z = np.load(path)
+        tm = z["touched"]
+        new = BL.Replicas(len(p), int(z["R"]), z["aff"], z["seg_rep"], z["start"], z["direction"], z["length"],
+                          z["p"], z["offset"])
+        return merge(base, tm, new), _info(cuts, tm, new.aff)
     bw = CutWorld(cfg.gdml, blo, bhi, y_plane, cuts, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
     tm = touched(bw, base, o, d, lo, hi, cfg.step_mm)
     # this fastsim has the host (numpy) replica build only
@@ -259,17 +261,19 @@ def build_cut_replicas(muons, cfg, dg, cuts, cache_dir=None, log=None, base=None
         (np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0), np.zeros(0), np.zeros(0))
     new = BL.Replicas(len(p), R, aff.astype(np.int64), *seg)
     rep = merge(base, tm, new)
-    info = dict(cuts=[list(c) for c in cuts], touched=int(len(tm)), recomputed=int(len(aff)),
-                dropped=int(len(tm) - len(aff)))
+    info = _info(cuts, tm, aff)
     if log:
         log(f"below cuts {[c[0] for c in cuts]}: {bw.n_removed} pieces cut, {len(tm)} of {len(base.aff)} affected "
             f"muons can see the removed material, {len(aff)} carried again, {len(tm) - len(aff)} now unaffected")
     if path:
         os.makedirs(cache_dir, exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp.npz"
-        rep.save(tmp)
-        tmpi = f"{info_path}.{os.getpid()}.tmp.npz"
-        np.savez(tmpi, touched=info["touched"], recomputed=info["recomputed"], dropped=info["dropped"])
-        os.replace(tmpi, info_path)
+        np.savez(tmp, touched=tm, R=R, aff=new.aff, seg_rep=new.seg_rep, start=new.start, direction=new.direction,
+                 length=new.length, p=new.p, offset=new.offset)
         os.replace(tmp, path)
     return rep, info
+
+
+def _info(cuts, tm, aff):
+    return dict(cuts=[list(c) for c in cuts], touched=int(len(tm)), recomputed=int(len(aff)),
+                dropped=int(len(tm) - len(aff)))
