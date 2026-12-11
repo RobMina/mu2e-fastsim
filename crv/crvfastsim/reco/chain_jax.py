@@ -16,6 +16,7 @@ import numpy as np
 from . import coinc as C
 from . import coinc_jax as CJ
 from . import pulsefit, pulsefit_jax as PJ
+from hepsimkernels.device.shapes import bucket
 from mu2efastsim import precision as dprec
 
 dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLOAT
@@ -45,17 +46,13 @@ REFIT_ROUNDS = 16        # device refit: pulse rounds (static); a pulse in the l
 REFIT_MIN_L = 16         # device refit: smallest padded waveform length
 
 
-def _bucket(n, lo):
-    return max(lo, 1 << int(np.ceil(np.log2(max(n, 1)))))
-
-
 def _device_refit(W, g, cfg_np, caps=None):
     """Waveforms g (W rows) through the dense JAX fit at full length (power-of-two padded) with REFIT_ROUNDS rounds.
     Returns (flat pulses wf/seq/pe/time with wf indexing g, mask of g still needing the numpy refit)."""
     import jax.numpy as jnp
     n = W["n"][g]
-    L2 = _bucket(int(n.max()), REFIT_MIN_L)
-    R = _bucket(len(g), 1024)
+    L2 = bucket(int(n.max()), REFIT_MIN_L)
+    R = bucket(len(g), 1024)
     if caps is not None:   # fixed shapes (crvfastsim.capacity): rows only pad, samples must hold every waveform
         L2 = caps.size("refit_samples", int(n.max()), L2)
         R = caps.size("refit_rows", len(g), R)

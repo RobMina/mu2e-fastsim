@@ -11,17 +11,7 @@ Stage-1 e+-, gammas of 80 MeV/c - 10 GeV/c enter 14 times at 1/14 (an event with
 FamilySplitSource writes each forced particle (a weight below its parent's by an integer factor) and its descendants
 with the rest of the event, at that particle's weight, and the stripped event at 1 - the sum, as event n * 4000 + j.
 """
-from dataclasses import dataclass
-
-PROCESSES = ("muIoni", "muBrems", "muPairProd")
-DECAY = "Decay"
-
-
-@dataclass(frozen=True)
-class Copies:
-    """One processCopies entry: factor N (1: made once) and maxEnergy [MeV] (0: no limit)."""
-    factor: int = 1
-    max_energy: float = 0.0
+from hepsimkernels.variance_reduction import DECAY, PROCESSES, Copies  # noqa: F401  (a processCopies entry)
 
 
 SPLIT_FACTOR = 100                # CosmicSplitFactor: DS2Vacuum
