@@ -16,11 +16,24 @@ Stock model, per SiPM (an event queue in time order):
     (ThermalRate, 0 in the production extracted digitisation: digitize/NoField.fcl) are also ported.
 The run configurations set SiPMConfig.pixel_id to the release of their stock reference (runconfig).
 """
+import numpy as np
+
 from scintfibrefastsim.backends import sipm_pixel as _lib
 from scintfibrefastsim.backends.sipm_pixel import PIXEL_IDS, SiPMConfig, draw_pixels  # noqa: F401  (re-exported)
 
 NPIX = 41  # pixel ids 0..40 (lrint of a coordinate in [0, 40] can give 40; truncation gives 0..39)
 assert _lib.npix_of(SiPMConfig()) == NPIX
+
+
+def check_grid(cfg, who="sipm"):
+    """The CRV chain (dead masks, thermal and override pixel ids) encodes pixels on the fixed NPIX-wide grid, and the
+    library sizes its grid from the config (npix_of): refuse a config whose grid is not that one."""
+    for n in (cfg.n_pixels_x, cfg.n_pixels_y):
+        if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or not 1 <= n < NPIX:
+            raise ValueError(f"{who}: pixel dimensions must be integers in 1..{NPIX - 1}")
+    if _lib.npix_of(cfg) != NPIX:
+        raise ValueError(f"{who}: pixel dimensions must have max(n_pixels_x, n_pixels_y) == {NPIX - 1} "
+                         f"(the Mu2e {NPIX}-wide pixel grid)")
 
 
 def load_photon_map(path=None, pin=None):
@@ -66,5 +79,6 @@ def simulate(chan, time, photon, pmap, cfg, rng, t_end=1e5, t_start=0.0, thermal
     thermal_chans: channels that get thermal noise (all simulated SiPMs in the stock module); ignored if the rate is 0.
     Returns dict of arrays per charge: chan, time, charge (C), pe, photon (-1 for dark noise).
     """
+    check_grid(cfg)
     return _lib.simulate(chan, time, photon, pmap, cfg, rng, t_end=t_end, t_start=t_start,
                          thermal_chans=thermal_chans, chunk=chunk)

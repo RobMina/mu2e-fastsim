@@ -26,6 +26,8 @@ dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLO
 
 jax.config.update("jax_enable_x64", True)
 
+# Read-only aliases of the library's constants and helpers: the library reads its own, so rebinding these here
+# changes only this module's callers (device_crv, resident), not substep_photons / device_photons.
 MIN_BUCKET = _lib.MIN_BUCKET
 ARRIVAL_SAFETY = _lib.ARRIVAL_SAFETY  # kernel-B buffer = 1.25 x expected arrivals + 8 sigma + 4096; overflow flagged
 ROW_KEYS = _lib.ROW_KEYS

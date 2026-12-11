@@ -12,14 +12,16 @@ import jax
 
 from scintfibrefastsim.backends import sipm_pixel_jax as _lib
 
+from . import sipm as SI
 from .sipm import NPIX
-from hepsimkernels.device.shapes import bucket
 from mu2efastsim import precision as dprec
 
 dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLOAT
 
 jax.config.update("jax_enable_x64", True)
 
+# Aliases of the library's constants. STREAM_L, LONG_SL and LONG_LL are read here at call time (tests rebind them);
+# the others are read-only (device_buckets / long_buckets read the library's own).
 GENERATIONS = _lib.GENERATIONS
 NP2 = NPIX * NPIX
 CT_SAFETY = _lib.CT_SAFETY
@@ -68,8 +70,6 @@ def simulate(chan, time, photon, pmap, cfg, rng, key, t_end=1e5, max_photons=1 <
     Returns the same dict (host arrays); dark hits and their descendants have photon id -1.
     Chunks that overflow are redone with the numpy port only when thermal_rate is zero.
     """
-    for n in (cfg.n_pixels_x, cfg.n_pixels_y):
-        if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or not 1 <= n <= NPIX:
-            raise ValueError(f"sipm_jax: pixel dimensions must be integers in 1..{NPIX}")
+    SI.check_grid(cfg, "sipm_jax")
     return _lib.simulate(chan, time, photon, pmap, cfg, rng, key, t_end, max_photons, t_start=t_start,
                          thermal_chans=thermal_chans, dtype=dprec.FLOAT, host_fallback=_host_fallback, run=_run)
