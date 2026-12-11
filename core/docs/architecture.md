@@ -44,7 +44,7 @@ record semantics and the staged path from synthetic tests to geometry-variation 
 Some CRV-specific kit task code still lives in `endpoints/`; it is being moved to the CRV repository.
 
 A kit task can come from a package outside this repository: `endpoints/plugins.py` finds task plugins through the
-entry-point group `mu2efastsim.kit_tasks`, and in-tree ones (`crvfastsim.design.kit_task`, task `crv_design`) by import.
+entry-point group `mu2efastsim.kit_tasks` (`crv_design`: `crvdesign.kit.task` in mu2e-crv-design); `IN_TREE` lists plugins kept in this repository (none today).
 A plugin registers its tasks and supplies their parameter schema, endpoint routes and conditional metrics, so the kit,
 `parameters` and `capabilities` hold no task-specific code for it; an entry point replaces the in-tree plugin of the
 same task.

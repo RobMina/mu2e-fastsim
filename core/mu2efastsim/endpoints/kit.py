@@ -325,9 +325,9 @@ if _tracker_task is not None:
     TABLE_TASKS.add("tracker_point")  # scratch EventNtuple cleanup is mandatory
 
 # Task plugins (endpoints.plugins): tasks from packages outside mu2efastsim, found through the entry-point group
-# mu2efastsim.kit_tasks or in-tree. crv_design (crvfastsim.design.kit_task, W9: CRV module design points, one CPU job
-# per point, Run 2 lookup tables fetched per job into tmpfs) is one: a Slurm delegate (design.kit_uva: code snapshot,
-# sample fingerprint) or the mounted body on EAF (shared checkout pinned by _CODE_PIN, sample sha256 pinned in the kit).
+# mu2efastsim.kit_tasks. crv_design (W9: CRV module design points, one CPU job per point, Run 2 lookup tables fetched
+# per job into tmpfs) is one, from mu2e-crv-design (crvdesign.kit.task): a Slurm delegate (code snapshots, sample
+# fingerprint) or the mounted body on EAF (shared checkouts pinned by _CODE_PIN, sample sha256 pinned in the task).
 _PLUGIN_SETS = {"tables": TABLE_TASKS, "delegated_only": DELEGATED_ONLY, "mounted_body": MOUNTED_BODIES}
 for _plugin in plugins.modules():
     _plugin.register(TASKS, Task, Resources, delegates=DELEGATES, mounted=dict(code_pin=_CODE_PIN, tables=_TABLES))

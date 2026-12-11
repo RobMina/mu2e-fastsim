@@ -14,9 +14,11 @@ python -m crvfastsim.design closure --muons muons.npz --dtype float64 --lookup-d
     --photon-map DIR/photonMap.root --mode mean|sampled --out closure.json    # optics model vs the full chain
 python -m crvfastsim.design stockcmp STOCK.root ... --dtype float64 [--design D] [--gen GEN.root ...] \
     [--geometry-check] --out stockcmp.json                                    # paired comparison with stock
-python -m crvfastsim.design.scan --designs points.json --pe-thresholds 8 12 --refs run2 --out DIR \
-    [kit_task run arguments]                                  # many points in one job, paired differences
 ```
+
+The optimiser's kit task `crv_design` (one design point per job), the paired scan driver and the tiling figure live in
+[mu2e-crv-design](https://github.com/RobMina/mu2e-crv-design) (`crvdesign.kit.task`, `crvdesign.scan`, `crvdesign.plotting.tiling`), which registers the
+task with fastsimkit through the `mu2efastsim.kit_tasks` entry point. "Kit" below means that task.
 
 ## Design knobs (`module.Design`)
 
@@ -84,8 +86,7 @@ the placed counters text describes the module boxes only.
 | `inefficiency_pe["<thr>|<arm>"]` | with `FomConfig.finder_arms`: each threshold ("design" or the value) with a finder variant on the same crossings: `corrected` subtracts the design's per-layer departure from the stock uniform offset (`fom.finder_x_correction`, along offsetDirection projected on the finder's x axis) before the slope tests: a diagnostic, not a better finder (it removes the shift for muons that hit the same counter index in every layer but biases the interior crossings, whose hit counters already follow the track; for uniform offsets below 42 mm it scores worse than the stock finder); `off` drops the slope and cluster-PE cuts (k-of-N only, a lower bound); `nospread` drops only the slope-difference cut; `slope:SEC=MIN:MAX[,...]` replaces those stock sectors' slope windows on top of `FomConfig.slope_windows` (as the kit's `slope_windows`, fillers included); `line` / `stock` select the slope test (line slope test below; default `FomConfig.finder_slope_test`); words combine with `+` (`corrected+slope:T3=-6:6`, `slope:T3=-6:6+nospread`, `line+slope:T3=-6:6`; `off` stands alone; `corrected` and `nospread` only with the stock test; `fom.parse_finder_arm`) |
 | `p_miss` | with `FomConfig.keep_p_miss`: P_miss per muon (float32, NaN for muons that stop) per threshold label, for paired comparisons (not JSON) |
 
-**Paired scans (`scan.py`).** Every point of a list is scored in one job with the kit job's set-up
-(`kit_task.setup`), at the design thresholds and at `--pe-thresholds`; each point gets the paired difference
+**Paired scans (`crvdesign.scan`).** Every point of a list is scored in one job with the kit job's set-up, at the design thresholds and at `--pe-thresholds`; each point gets the paired difference
 mean(P_miss - P_miss_ref) and its standard error against each reference point (`--refs`). The points share the muons,
 so the paired error is much smaller than the combined error of two separate points (`compare`), which is an upper
 bound. Use it to measure how wide a minimum is: scan a family of designs along one parameter and compare neighbours.
@@ -167,7 +168,7 @@ batch; about 2x faster on straight lines and 4x on replicas (one CPU core). Repl
 the crossings, the stack, the light and the time window.
 `rank` keeps the boolean live flag (live weight >= 0.5).
 Kit param `below` (UVA route): empty = no material; `run2_v10` = the stock Run 2 GDML at
-`<crv_design data>/geometry/mu2e_run2_v10.gdml` (`kit_task.BELOW_GDML`), sha256-pinned at submit like the sample;
+`<crv_design data>/geometry/mu2e_run2_v10.gdml` (the kit's `BELOW_GDML`), sha256-pinned at submit like the sample;
 kit param `below_replicas` (default 16; 0 = mode range) sets the replicas, and the job caches them (or the world
 path) beside the nominal cache, so a campaign builds them once. Scoring runs in blocks of `FomConfig.block_muons`
 muons (default 5,000; 0 = all at once): crossings, stack, light and P_miss of one block at a time, joined per muon.
@@ -175,7 +176,7 @@ Every per-muon value depends on the muon alone (its own time-sample keys, stack 
 the one-call result exactly, and memory no longer grows with the sample beyond the stored replicas and per-muon results
 (about 15 MB per 1,000 muons of replica segments at R = 16; 25 MB per 1,000 muons measured in all). The replica build likewise transports 50,000 affected muons at a time (`below.BUILD_BLOCK`;
 block i > 0 draws from the stream (seed, i), so a sample of one block keeps its replicas and cache key). A replica
-point's request comes from measured kit jobs (`kit_task.below_resources`: about 1.5 GB + 0.9 GB per 1,000 muons of a
+point's request comes from measured kit jobs (the kit's `below_resources`: about 1.5 GB + 0.9 GB per 1,000 muons of a
 block + 25 MB per 1,000 muons of the sample, and up to 50 ms per muon cold, with 1.5x headroom; prisms twice the block
 term and time; a swap +0.5 GB, 1.5x the per-muon term for its copy of the rescored muons' replicas, and twice the
 time). The time still grows with the muons.
@@ -304,7 +305,7 @@ reproduced by `LayoutConfig(split=True, close_up=False)` with `PlacementConfig(t
   boundaries (they collect at the chain's last end);
 - tied chains: such sectors share one shift, so the top plane has no step.
 
-`python -m crvfastsim.design.tiling_plot` draws the top sectors seen from above (layers a vertical track crosses, module
+`crvdesign.plotting.tiling` (mu2e-crv-design) draws the top sectors seen from above (layers a vertical track crosses, module
 outlines, zooms on the sector boundaries) for the nominal geometry or a design, placed or on stock positions.
 **Coincidence grouping** (kit: `coinc_groups`). Empty (the default) searches every sector alone. `sector_type` is
 Offline's CrvCoincidenceFinder grouping (`fom.sector_type_groups`): sectors of one `crs.sectorType` are searched
@@ -437,7 +438,7 @@ python -m crvfastsim.design.swap evaluate --muons M.npz --lookup-dir L --dtype f
 python -m crvfastsim.design.swap curve ... --modules <order> --reps '{"split8": {...}}' --max-n 15 --out curve.json
 ```
 
-Kit: `crv_design` with `swap_modules` (the order), `n_swap` and `rep_*` (kit_task docstring); prisms name their
+Kit: `crv_design` with `swap_modules` (the order), `n_swap` and `rep_*` (the kit task's docstring); prisms name their
 endpoint-resident table set (`rep_table_set`).
 
 ## Comparison with stock (`stockcmp.py`)

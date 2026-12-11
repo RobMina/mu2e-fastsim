@@ -35,9 +35,9 @@ from typing import Dict, Optional
 
 GROUP = "mu2efastsim.kit_tasks"
 
-# Plugins still in this repository, imported when their package is importable. crv_design stays here until it moves
-# to its own package, which then registers it through GROUP.
-IN_TREE = ("crvfastsim.design.kit_task",)
+# Plugins kept in this repository, imported when their package is importable. None today: crv_design moved to
+# mu2e-crv-design (crvdesign.kit.task), which registers it through GROUP.
+IN_TREE = ()
 
 
 def _entry_point_modules():

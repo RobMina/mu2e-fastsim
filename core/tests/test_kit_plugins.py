@@ -1,5 +1,5 @@
 """Kit task plugins (endpoints.plugins): discovery, an entry point replacing an in-tree plugin, and the schema, routes
-and capabilities the kit takes from a plugin (crv_design as the in-tree plugin: crv/tests/test_design_kit.py)."""
+and capabilities the kit takes from a plugin (crv_design, the real plugin, is tested in mu2e-crv-design)."""
 from types import SimpleNamespace
 
 import pytest
