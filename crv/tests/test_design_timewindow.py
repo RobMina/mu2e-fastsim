@@ -319,6 +319,61 @@ def test_jax_keyed_draws_are_the_numpy_ones():
                                V._keyed_normal(kk, 1, (8, 2, 16)), rtol=1e-13, atol=1e-13)
 
 
+class _NoReuse(O.TableModel):
+    """Every prob_at / delay_at call looks its bins up again (the lookups before bins= existed)."""
+    def bins(self, x, y, d):
+        return None
+
+
+def _random_table(rng, fold_x=True, fold_y=False, half=(9.75, 24.75, 2000.0), cls=O.TableModel):
+    nx, ny, nz = 7, 9, 41
+    ex = np.linspace(0 if fold_x else -half[0], half[0], nx + 1)
+    ey = np.linspace(0 if fold_y else -half[1], half[1], ny + 1)
+    ez = np.linspace(-half[2], half[2], nz + 1)
+    sh = (nx, ny, nz)
+    m = rng.uniform(5, 40, sh)
+    dstat = {"mean": m, "m2": m * m + rng.uniform(1, 9, sh), "q10": 0.5 * m, "q50": 0.9 * m}
+    return cls("r", rng.uniform(0, 1e-3, sh), ex, ey, ez, half, 4000.0, 0, fold_x, fold_y, 1 / 170.0, dstat)
+
+
+def _chords(rng, n, hl):
+    a = rng.uniform(-1, 1, (n, 3)) * hl
+    b = rng.uniform(-1, 1, (n, 3)) * hl
+    a[:, 0], b[:, 0] = -hl[0], hl[0]
+    return a, b, np.broadcast_to(hl, (n, 3)), rng.uniform(200, 5000, n)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("stat", ["mean", "q50"])
+def test_one_bin_lookup_per_fiber_gives_the_same_light_and_times(dtype, stat):
+    rng = np.random.default_rng(11)
+    tab = _random_table(rng)
+    ref = _NoReuse(**{k: getattr(tab, k) for k in tab.__dataclass_fields__})
+    hl = np.array([10.0, 25.0, 2200.0])                 # 200 mm of the chords' length lie beyond the table
+    a, b, h, p = _chords(rng, 500, hl)
+    got = O.expected_pe(a, b, h, p, tab, 10.0, 1.8, 1.4, (0, 1), dtype=dtype, times=stat)
+    want = O.expected_pe(a, b, h, p, ref, 10.0, 1.8, 1.4, (0, 1), dtype=dtype, times=stat)
+    for g, w in zip(got, want):
+        assert g.dtype == w.dtype and np.array_equal(g, w)
+    assert np.array_equal(O.expected_pe(a, b, h, p, tab, 10.0, 1.8, 1.4, (1,), dtype=dtype),
+                          O.expected_pe(a, b, h, p, ref, 10.0, 1.8, 1.4, (1,), dtype=dtype))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("tri", [False, True])
+def test_one_bin_lookup_per_fiber_in_native_tables(dtype, tri):
+    rng = np.random.default_rng(12)
+    hl = np.array([10.0, 25.0, 2200.0])
+    tab = _random_table(rng, fold_x=not tri, fold_y=tri, half=(hl[0] - 0.25, hl[1] - 0.25, 2000.0))
+    ref = _NoReuse(**{k: getattr(tab, k) for k in tab.__dataclass_fields__})
+    a, b, h, p = _chords(rng, 500, hl)
+    orient = rng.choice([-1, 1], 500) if tri else np.zeros(500, int)
+    got = O.expected_pe_native(a, b, h, p, tab, 10.0, 1.4, (0, 1), orient, dtype=dtype, times="q50")
+    want = O.expected_pe_native(a, b, h, p, ref, 10.0, 1.4, (0, 1), orient, dtype=dtype, times="q50")
+    for g, w in zip(got, want):
+        assert g.dtype == w.dtype and np.array_equal(g, w)
+
+
 def test_groups_of_one_track_draw_independent_samples(monkeypatch):
     """Each coincidence group of a track is keyed by the track and its group (the first sector's name), so two groups of
     one muon do not share their jitter and phase samples (shared samples correlate the group factors and bias the

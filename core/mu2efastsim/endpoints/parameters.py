@@ -172,6 +172,9 @@ def schema(task: str, names) -> dict[str, Parameter]:
                  "fiber_diameter": knob("number", 0.2, 5, "mm"), "pe_threshold": knob("number", 0.5, 100, "PE"),
                  # mm across the bars from one layer to the next (empty = crs.layerOffset; re-tiled when placed)
                  "layer_offset": knob("number", 0, 500, "mm"),
+                 # per-layer pattern instead: shift of layer j from layer 0 along the offset direction (all three or
+                 # none; 4-layer designs; V (0, o, o, 0), zigzag (0, o, 0, o), ...; not with layer_offset)
+                 **{f"layer_shift_{j}": knob("number", -500, 500, "mm") for j in (1, 2, 3)},
                  "absorber_material": Parameter("string", role="physics_design", choices=ABSORBER_MATERIALS,
                                                 allow_empty=True),
                  # counter cross-section (empty = rectangular; "triangle" needs table_mode native, kit_uva.validate)

@@ -108,7 +108,7 @@ P = {"task": "crv_design", "n_layers": 5.0, "absorber": 20.0, "tilt_deg": 10.0, 
 def test_static_names_match_the_package():
     assert KT.ABSORBER_MATERIALS == M.ABSORBER_MATERIALS
     fields = {f.name for f in dataclasses.fields(M.Design)}
-    assert set(KT.KNOBS) | {"absorber_material"} <= fields
+    assert (set(KT.KNOBS) - set(KT.SHIFT_KNOBS)) | {"absorber_material", "layer_shifts"} <= fields
     assert set(KT.TABLES) == {f"LookupTable_{s.table}" for s in RC.RUN2_SECTORS.values()}
     assert "crv_design" in kitmod.TASKS and "crv_design" in kitmod.DELEGATES and "crv_design" in kitmod.TABLE_TASKS
     assert kitmod.TASKS["crv_design"].resources.gpus == 0 and "crv_design" in kitmod.DELEGATED_ONLY
@@ -510,8 +510,11 @@ def test_deadtime_metrics_are_conditional_on_a_calibration():
     from types import SimpleNamespace
 
     from mu2efastsim.endpoints import capabilities as C, chainpoint
-    ep = SimpleNamespace(name="uva", stream_in=lambda *a: pytest.fail("remote I/O"))
+    # the UVA delegate's route: crv_design runs where the endpoint has a shell (or mounted FNAL data); a stream-only
+    # endpoint has no crv_design route and every metric would be unavailable
+    ep = SimpleNamespace(name="uva", _sh=lambda *a, **k: pytest.fail("remote I/O"))
     plain = C.resolve("crv_design", KU.validate(P), ep, kitmod.TASKS, chainpoint)
+    assert plain["route"]["supported"] and plain["route"]["name"] == "shell"
     cal = C.resolve("crv_design", KU.validate({**P, "deadtime_calibration": "stock_v1"}), ep, kitmod.TASKS, chainpoint)
     for name in KT.DEADTIME_METRICS:
         assert plain["metrics"][name]["availability"] == "unavailable"

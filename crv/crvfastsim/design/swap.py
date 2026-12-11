@@ -592,9 +592,7 @@ def _score_block(sw, muons, ctx, cfg, dtype, ref_prism, mixed):
     names = dg.sector_names
     _, thr, k = rules(sw, ctx)
     pm, _ = V.p_miss(n, trow, dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
-                     F.finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows, parent,
-                                     cfg.rect_finder)
-                     if cfg.finder_cuts else None,
+                     F._finder_cfg(dg, ctx, idx[:, 1], cfg, parent) if cfg.finder_cuts else None,
                      V.group_index(names, grp),
                      None if tw is None else F.timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, grp, tw,
                                                              cfg.prism_finder_positions, tkey, cfg.time_window_backend))
@@ -605,9 +603,7 @@ def _score_block(sw, muons, ctx, cfg, dtype, ref_prism, mixed):
         for si, pi in todo.items():          # the sector finder's rule: the parent's k of its layer slots
             k2[si] = k[pi]
         pm2, _ = V.p_miss(n, trow, dg2.sector[idx[:, 1]], dg2.layer[idx[:, 1]], pe, dg2.n_layers, thr, k2,
-                          F.finder_config(dg2, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows, parent,
-                                     cfg.rect_finder)
-                          if cfg.finder_cuts else None,
+                          F._finder_cfg(dg2, ctx, idx[:, 1], cfg, parent) if cfg.finder_cuts else None,
                           V.group_index(names, grp2),
                           None if tw is None else F.timing_config(dg2, ctx.cuts, idx, pos, lines, tm, tvar, grp2, tw,
                                                                   cfg.prism_finder_positions, tkey, cfg.time_window_backend))
