@@ -17,6 +17,8 @@ from pathlib import Path
 import re
 import stat
 
+from . import plugins
+
 
 _SCOPE = {
     "kind": "implementation_support",
@@ -120,8 +122,9 @@ def _routes(task):
     if task in ("ptgt_point", "ptgt_stickman", "ptgt_stickman6d"):     # EAF body, or the UVA delegate (kit_uva)
         return [{"name": "mounted", "requires": ["fnal_data"]},
                 {"name": "streaming", "requires": ["stream_in", "no_fnal_data"]}]
-    if task == "crv_design":            # EAF body, or the Slurm delegate that needs the endpoint's shell (design.kit_uva)
-        return [{"name": "mounted", "requires": ["fnal_data"]}, {"name": "shell", "requires": ["shell"]}]
+    plugin = plugins.for_task(task)
+    if plugin is not None and hasattr(plugin, "routes"):    # a kit task plugin's routes (crv_design: EAF body or shell)
+        return plugin.routes(task)
     return [{"name": "plain", "requires": []}]
 
 
@@ -263,9 +266,8 @@ def describe_tasks(tasks, chainpoint_module):
                  "Only returned when the corresponding V4 diagnostic JSON exists; pass=0 alone is still returned.")
         elif task == "reco_bench":
             _set(metrics, metrics, "conditional", "Metric must be present in the producer's benchmark JSON.")
-        elif task == "crv_design":
-            _set(metrics, [n for n in metrics if n.startswith("placement_")], "conditional",
-                 "Returned only with place_policy set (the design is placed in the detector envelope).")
+        elif plugins.for_task(task) is not None and hasattr(plugins.for_task(task), "describe_capabilities"):
+            plugins.for_task(task).describe_capabilities(task, metrics, rules, _set, _rule)
         result[task] = {"metrics": metrics, "metric_rules": rules, "metric_patterns": patterns,
                         "configurations": configs, "route_requirements": _routes(task),
                         "file_kinds": ["geom"] if task in ("beam_point", "beam_sob", "beam_edep", "beam_edep_cpu",
