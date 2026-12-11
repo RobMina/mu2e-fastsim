@@ -964,11 +964,14 @@ def transit_length(SM, doca, dirdot):
 # with the stock-exact arithmetic of this module through their `ops` hook. Mu2e keeps the list files (data/) and the
 # KinKalMaterial FHiCL values (settings()).
 _FM_OPS = _fmj.Ops(g=_g, m=_m, dv=_dv, pow=_pow, sqrt=_sqrt)
+# the electron radiative loss of the stock KinKal (v03_09_00), before v3.10.0's form (hepsimkernels.fitmaterial)
+ERAD_MODEL = "legacy"
 
 
 def det_material(mp, cfg):
     """DetMaterial's constants (host) for the device energy loss and scattering; cfg: the KinKalMaterial values."""
-    return _fm.det_material(mp, elossmode=cfg["elossmode"], solid=cfg["solid"], gas=cfg["gas"], ebrems=cfg["ebrehms"])
+    return _fm.det_material(mp, elossmode=cfg["elossmode"], solid=cfg["solid"], gas=cfg["gas"], ebrems=cfg["ebrehms"],
+                            erad_model=ERAD_MODEL)
 
 
 def energy_loss(M, mom, pathlen, mass):
