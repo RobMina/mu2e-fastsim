@@ -68,6 +68,21 @@ def test_kaon_three_body_conserves_momentum_at_rest():
     assert np.allclose(e, C.MASS[321], rtol=1e-9)
 
 
+def test_kaon_decays_keep_the_legacy_three_body_draws():
+    """K+- decays use hepsimkernels' legacy_m12sq three-body sampling (the chain's draws before the move), not flat."""
+    assert C.PHASE_SPACE == "legacy_m12sq"
+    n = 4000
+    pdg = np.where(np.arange(n) % 2 == 0, 321, -321)
+    u = np.tile([0.0, 0.0, 1.0], (n, 1))
+    p = np.full(n, 400.0)
+    d = C.decay(pdg, np.zeros((n, 3)), u, p, np.zeros(n), np.random.default_rng(3))
+    ref = DK.decay(np.random.default_rng(3), pdg, u, p, C.CHANNELS, C.MASS, keep=C._keep, phase_space="legacy_m12sq")
+    flat = DK.decay(np.random.default_rng(3), pdg, u, p, C.CHANNELS, C.MASS, keep=C._keep, phase_space="flat")
+    assert np.array_equal(d["parent"], ref["parent"]) and np.array_equal(d["pdg"], ref["pdg"])
+    np.testing.assert_array_equal(d["p"], np.linalg.norm(ref["pvec"], axis=1))
+    assert not np.array_equal(ref["pvec"], flat["pvec"])            # the three-body channels draw differently
+
+
 def test_rk4_helix_radius_in_uniform_field():
     p, bz = 100.0, 4.0
     r = p / (C.K_FIELD * bz)

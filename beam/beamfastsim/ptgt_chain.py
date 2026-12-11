@@ -11,8 +11,9 @@ Model, per lane (mm, MeV/c, ns, Mu2e frame):
     cap, Highland scattering, cuts with local deposit), plus a first-order field kick and a decay-length limit;
   * in vacuum: RK4 in the field (charged) or straight lines (neutral), step `h_vac`, `h_near` near the target; a
     chord that meets the target re-enters it at the crossing point;
-  * decays in flight with a proper time sampled at birth: pi -> mu nu; K -> mu nu, pi pi0, 3 pi, pi pi0 pi0,
-    pi0 mu nu (three-body decays: uniform phase space, an approximation), pi0 e nu (no charged mu/pi: dropped);
+  * decays in flight with a proper time sampled at birth: pi -> mu nu; K -> mu nu, pi pi0, 3 pi, pi pi0 pi0
+    (three-body: no matrix element, m12^2 uniform as before, PHASE_SPACE; an approximation), pi0 mu nu (decayed as
+    pi0 mu, two-body without the neutrino: an approximation), pi0 e nu (no charged mu/pi: dropped);
     muons are kept to the plane (their decay in the PS is a loss);
   * the envelope absorbs a lane whose radius about the axis exceeds r(z) (no scattering back from the HRS: an
     approximation), lanes going upstream past z_min are dropped, and every lane that crosses the record plane is
@@ -42,6 +43,9 @@ K_CHANNELS = (                        # (BR, products for K+; K- is the charge c
     (0.0507, ()),                      # pi0 e+ nu: nothing recorded downstream
 )
 CHANNELS = {211: ((1.0, (-13,)),), 321: K_CHANNELS}   # decay order: pions, then kaons (hepsimkernels.decays.decay)
+# three-body sampling of the K -> 3 pi channels: the draws this chain has always made (m12^2 uniform), kept bit for bit;
+# hepsimkernels' default, "flat", is uniform in phase space
+PHASE_SPACE = "legacy_m12sq"
 
 
 def mass(pdg):
@@ -167,8 +171,9 @@ def _keep(code):
 
 def decay(pdg, x, u, p, t, rng):
     """Daughters (pdg, x, u, p, t, parent row) of decaying pi+- and K+- lanes (muons are not decayed here):
-    hepsimkernels.decays.decay with CHANNELS and MASS, keeping recorded species and charged pions and kaons."""
-    d = DK.decay(rng, pdg, u, p, CHANNELS, MASS, keep=_keep)
+    hepsimkernels.decays.decay with CHANNELS, MASS and PHASE_SPACE, keeping recorded species and charged pions and
+    kaons."""
+    d = DK.decay(rng, pdg, u, p, CHANNELS, MASS, keep=_keep, phase_space=PHASE_SPACE)
     idx = d["parent"]
     pa = np.linalg.norm(d["pvec"], axis=1)
     return dict(pdg=d["pdg"], x=x[idx], u=d["pvec"] / np.maximum(pa, 1e-300)[:, None], p=pa, t=t[idx], parent=idx)
