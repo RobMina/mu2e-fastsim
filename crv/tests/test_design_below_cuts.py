@@ -160,8 +160,9 @@ def test_without_cuts_the_cut_world_is_the_below_world(worlds, counters):
 
 
 def test_untouched_muons_transport_alike_in_both_worlds(worlds, counters):
-    """The claim behind keeping their replicas: the affected muons the touched test leaves out, transported on one
-    stream through the uncut and the cut world, give the same segments (no step of theirs looks up removed material)."""
+    """The claim behind keeping their replicas: the affected muons whose lines stay away from the removed material
+    (a selection that does not use the replicas' draws), transported on a fresh stream through the uncut and the cut
+    world, give the same segments (no step of theirs looks up removed material)."""
     mu = _muons(400, seed=4)
     dg = M.build(M.Design(), counters)
     cfg = _cfg(worlds[0])
@@ -170,7 +171,9 @@ def test_untouched_muons_transport_alike_in_both_worlds(worlds, counters):
     lo, hi = BL.bars_box(dg, cfg.crv_pad_mm)
     cw = BC.CutWorld(cfg.gdml, blo, bhi, 6001.0, CUTS)
     bw = BL.BelowWorld(cfg.gdml, blo, bhi, 6001.0)
-    tm = BC.touched(cw, base, mu["origin"], mu["direction"], lo, hi, cfg.step_mm)
+    near, scat = BC.touched(cw, base, mu["origin"], mu["direction"], lo, hi, cfg.step_mm)
+    assert len(scat) == 0                                     # every muon the scattering brings there is near it
+    tm = near
     keep = np.setdiff1d(base.aff, tm)
     assert len(keep) > 50 and len(tm) > 10
     o, d, p = (np.repeat(mu[k][keep], 4, 0) for k in ("origin", "direction", "p"))
@@ -218,9 +221,10 @@ def test_cut_replicas_redo_only_the_muons_the_cut_can_change(worlds, counters):
     np.testing.assert_array_equal(rep.aff, full.aff)                                    # the affected test agrees
     assert (np.diff(rep.aff) > 0).all() and (np.diff(rep.seg_rep) >= 0).all()
     blo, bhi = BL.bars_box(dg, cfg.crv_pad_mm)
-    tm = BC.touched(BC.CutWorld(cfg.gdml, *BL.bars_box(dg, cfg.margin_mm), 6001.0, CUTS), base,
-                    mu["origin"], mu["direction"], blo, bhi, cfg.step_mm)
-    assert len(tm) == info["touched"]
+    near, scat = BC.touched(BC.CutWorld(cfg.gdml, *BL.bars_box(dg, cfg.margin_mm), 6001.0, CUTS), base,
+                            mu["origin"], mu["direction"], blo, bhi, cfg.step_mm)
+    tm = np.union1d(near, scat)
+    assert len(tm) == info["touched"] and info["by_scatter"] == len(scat) == 0
     for m in np.setdiff1d(base.aff, tm)[:60]:
         for x, y in zip(_per_muon(rep, m), _per_muon(base, m)):
             np.testing.assert_array_equal(x, y)
@@ -305,9 +309,9 @@ def test_jax_backend_builds_the_cut_replicas(worlds, counters):
     full = BL.build_replicas(mu, dataclasses.replace(cfg, gdml=worlds[1]), dg)
     assert info["touched"] > 0
     np.testing.assert_array_equal(rep.aff, full.aff)
-    keep = np.setdiff1d(base.aff, BC.touched(BC.CutWorld(cfg.gdml, *BL.bars_box(dg, cfg.margin_mm), 6001.0, CUTS),
-                                             base, mu["origin"], mu["direction"], *BL.bars_box(dg, cfg.crv_pad_mm),
-                                             cfg.step_mm))
+    keep = np.setdiff1d(base.aff, np.union1d(*BC.touched(
+        BC.CutWorld(cfg.gdml, *BL.bars_box(dg, cfg.margin_mm), 6001.0, CUTS), base, mu["origin"], mu["direction"],
+        *BL.bars_box(dg, cfg.crv_pad_mm), cfg.step_mm)))
     for m in keep[:40]:
         for x, y in zip(_per_muon(rep, m), _per_muon(base, m)):
             np.testing.assert_array_equal(x, y)
