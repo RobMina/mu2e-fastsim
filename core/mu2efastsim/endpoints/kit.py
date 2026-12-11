@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import EndpointError, Resources, get
 from mu2efastsim import site
 from .parameters import schema, validate as validate_parameters
-from . import capabilities, geometry as geometry_artifacts
+from . import capabilities, geometry as geometry_artifacts, plugins
 from .artifacts import digest
 from .submission import read_json, durable_json, submission_lock
 
@@ -324,18 +324,16 @@ if _tracker_task is not None:
     _tracker_task.register_delegate(DELEGATES)
     TABLE_TASKS.add("tracker_point")  # scratch EventNtuple cleanup is mandatory
 
-# CRV module design points (crvfastsim.design, W9): task crv_design, one CPU job per point, Run 2 lookup tables fetched
-# per job into tmpfs (cleanup record required); registered when crvfastsim is importable (delegate design.kit_uva).
-try:
-    from crvfastsim.design import kit_task as _crv_design_task
-except ImportError:
-    _crv_design_task = None
-if _crv_design_task is not None:
-    _crv_design_task.register(TASKS, Task, Resources, delegates=DELEGATES,
-                              mounted=dict(code_pin=_CODE_PIN, tables=_TABLES))
-    TABLE_TASKS.add("crv_design")
-    DELEGATED_ONLY.add("crv_design")   # a Slurm delegate (code snapshot, sample fingerprint), or the mounted body
-    MOUNTED_BODIES.add("crv_design")   # on EAF (shared checkout pinned by _CODE_PIN, sample sha256 pinned in the kit)
+# Task plugins (endpoints.plugins): tasks from packages outside mu2efastsim, found through the entry-point group
+# mu2efastsim.kit_tasks or in-tree. crv_design (crvfastsim.design.kit_task, W9: CRV module design points, one CPU job
+# per point, Run 2 lookup tables fetched per job into tmpfs) is one: a Slurm delegate (design.kit_uva: code snapshot,
+# sample fingerprint) or the mounted body on EAF (shared checkout pinned by _CODE_PIN, sample sha256 pinned in the kit).
+_PLUGIN_SETS = {"tables": TABLE_TASKS, "delegated_only": DELEGATED_ONLY, "mounted_body": MOUNTED_BODIES}
+for _plugin in plugins.modules():
+    _plugin.register(TASKS, Task, Resources, delegates=DELEGATES, mounted=dict(code_pin=_CODE_PIN, tables=_TABLES))
+    for _task, _flags in getattr(_plugin, "KIT_FLAGS", {}).items():
+        for _flag in _flags:
+            _PLUGIN_SETS[_flag].add(_task)
 
 
 def _arg(v) -> str:
