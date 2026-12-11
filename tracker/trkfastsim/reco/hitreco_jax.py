@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from hepsimkernels.device.shapes import bucket
+from hepsimkernels.device.shapes import bucket as _bucket
 
 from .hitreco import CENTRAL_WIRE_POS, EBIN, ERRFAC, FLAG, SH_SETTINGS, SLFAC, WBUF, unique_panel, unique_straw
 
@@ -19,6 +19,12 @@ SH_KEYS = ("minT", "maxT", "minE", "maxE", "minR", "maxR")
 
 
 HIT_LO = 1024   # smallest padded digi count (power-of-two buckets above: a run of batches compiles a few shapes)
+
+
+def bucket(n, lo=HIT_LO):
+    """Padded size: next power of two (>= lo), so a run of batches compiles a handful of shapes
+    (hepsimkernels.device.shapes.bucket with this module's floor as the default)."""
+    return _bucket(n, lo)
 
 
 def pack_digis(d, npre, n_pad=None, ns_pad=None):
