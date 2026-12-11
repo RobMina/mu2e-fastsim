@@ -259,7 +259,7 @@ def main(argv=None):
     gp.add_argument("--counters", default=RUN2_COUNTERS)
     gp.add_argument("--placed", action="store_true", help="lay the design out and place it (re-tiles layer_offset)")
     gp.add_argument("--tie-walls", action="store_true", help="placement: the sectors of one wall move together")
-    gp.add_argument("--offset-ends", default="strict", choices=("strict", "clip", "notch"),
+    gp.add_argument("--offset-ends", default="strict", choices=("strict", "clip", "notch", "clip_shield"),
                     help="placement: a chain's low end without room (PlacementConfig.offset_ends)")
     gp.add_argument("--out")
     gp.set_defaults(func=cmd_gaps)

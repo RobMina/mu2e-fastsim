@@ -11,18 +11,11 @@ import tempfile
 
 import numpy as np
 import pandas as pd
+from mu2efastsim.library.hashing import file_sha256 as _sha
 
 from .context_audit import content_fingerprint
 
 SCHEMA = 1
-
-
-def _sha(path):
-    result = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            result.update(block)
-    return result.hexdigest()
 
 
 def identity(spec, geom):

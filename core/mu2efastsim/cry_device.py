@@ -170,6 +170,7 @@ class DeviceCosmicSource(CosmicSource):
         self.raw_offset = self.overenergy_showers = self.accepted_from_overenergy = self.batches = 0
         self.last_time = self.kernel_wall_s = self.copy_wall_s = 0.0
         self.buffer, self.clocks = pd.DataFrame(), np.empty(0)
+        self._frames, self._clock_parts, self._pending_events = [], [], 0   # filled batches not yet in buffer/clocks
         self.closed = False
         self.failed = False
         self.device = next(iter(self.pending_device.devices()))
@@ -200,18 +201,32 @@ class DeviceCosmicSource(CosmicSource):
         self.before = offset + np.float64(host["before_next"])
         n, events = int(host["row_count"]), int(host["events"])
         frame = pd.DataFrame(host["rows"][:n], columns=["pdg", "e", "x", "y", "z", "px", "py", "pz", "t"])
-        frame["slot"] = host["slots"][:n]+len(self.clocks)
-        self.buffer = pd.concat([self.buffer, frame], ignore_index=True) if len(self.buffer) else frame
-        self.clocks = np.concatenate([self.clocks, offset + host["clocks"][:events].astype(np.float64)])
+        frame["slot"] = host["slots"][:n]+len(self.clocks)+self._pending_events
+        self._frames.append(frame)        # joined once per generate call (_flush): one concat, not one per batch
+        self._clock_parts.append(offset + host["clocks"][:events].astype(np.float64))
+        self._pending_events += events
         self.raw_offset += self.raw_batch
         self.overenergy_showers += int(host["overenergy"])
         self.accepted_from_overenergy += int(host["carried"])
         self.batches += 1
 
+    def _available(self):
+        """Accepted events filled so far, staged batches included."""
+        return len(self.clocks) + self._pending_events
+
+    def _flush(self):
+        """Join the filled batches into buffer/clocks (the same rows, slots and dtypes as joining them one by one)."""
+        if not self._frames:
+            return
+        parts = ([self.buffer] if len(self.buffer) else []) + self._frames
+        self.buffer = pd.concat(parts, ignore_index=True) if len(parts) > 1 else parts[0]
+        self.clocks = np.concatenate([self.clocks] + self._clock_parts)
+        self._frames, self._clock_parts, self._pending_events = [], [], 0
+
     def generate(self, count, **kw):
         if self.closed or self.failed:
             raise RuntimeError("device CRY source is closed or failed")
-        gen, subruns, receipt = super().generate(count, **kw)
+        gen, subruns, receipt = super().generate(count, **kw)     # fills until _available() >= count, then _flush
         receipt.update(generator="jax-cry-1.7", sampling=self.sampling, device=str(self.device),
                        particle_capacity=self.capacity, selected_capacity=self.selected_capacity,
                        device_batches=self.batches, device_setup_s=self.setup_s,
