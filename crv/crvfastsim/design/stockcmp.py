@@ -11,6 +11,8 @@ Per sector, paired over events:
   pe            stock PE (pulses on the sector's counters) over the model's, per layer and read-out end, as the ratio
                 of sums with its paired standard error (events where the model crosses that layer);
   layer_hit     fraction of (event, layer) rows with an end at or above the PE threshold, stock vs model mean P;
+  by_chord      the layer_hit rows binned by the model's total chord in the layer (closure.chord_bins; arm a stock,
+                arm b the model): short chords are the corner crossings next to gaps;
   coincidence   fraction of events with a stock coincidence cluster in the sector (a member pulse on one of its
                 counters) vs the model's mean P_coinc, over events whose muons cross the sector.
 Electrons, photons and secondaries reach the stock arm only; the model has primary muons (W9 primary_muon_lines).
@@ -24,6 +26,7 @@ from scipy.special import pdtr
 
 from .. import tables as T
 from ..reco import reftables as RT
+from . import closure as CL
 from . import fom as F
 from . import module as M
 from . import veto as V
@@ -87,6 +90,8 @@ def compare(stock, design=M.Design(), ctx=None, cfg=F.FomConfig(), dtype=np.floa
     nev, nl = stock["n_events"], int(dg.n_layers.max())
     ev_x = mu["event"][idx[:, 0]]
     sec_x, lay_x = dg.sector[idx[:, 1]], dg.layer[idx[:, 1]]
+    path = np.linalg.norm(np.asarray(pos[:, 3:], np.float64) - np.asarray(pos[:, :3], np.float64), axis=1)
+    all_rows = []
     pu, cl = stock["pulses"], stock["clusters"]
     sec_p, lay_p = dg.sector[pu["bar"]], dg.layer[pu["bar"]]
     # the model's P_coinc per (muon, sector), with the finder cuts when the config has them, combined per event
@@ -94,7 +99,7 @@ def compare(stock, design=M.Design(), ctx=None, cfg=F.FomConfig(), dtype=np.floa
     k_s = np.array([int(V.required_layers(int(dg.n_layers[s]), req[nm], design.coincidence_layers,
                                           design.spare_layers)) for s, nm in enumerate(names)])
     _, (gt, gs, pcm) = V.p_miss(len(mu["p"]), idx[:, 0], sec_x, lay_x, pe, dg.n_layers, thr_s, k_s,
-                                F.finder_config(dg, ctx.cuts, idx[:, 1]) if cfg.finder_cuts else None,
+                                F._finder_cfg(dg, ctx, idx[:, 1], cfg, None) if cfg.finder_cuts else None,
                                 V.group_index(names, cfg.coincidence_groups))
     miss_es = np.ones((nev, len(names)))
     np.multiply.at(miss_es, (mu["event"][gt], gs), 1.0 - pcm)
@@ -130,6 +135,10 @@ def compare(stock, design=M.Design(), ctx=None, cfg=F.FomConfig(), dtype=np.floa
         p_end = 1.0 - np.where(fast > 0, pdtr(np.ceil(thr) - 1.0, fast), 1.0)
         p_hit = 1.0 - (1.0 - p_end).prod(2)
         ph = p_hit[rows[:, 0], rows[:, 1]]
+        chord = np.zeros((nev, nl))
+        np.add.at(chord, (ev_x[xs], lay_x[xs]), path[xs])
+        lc = chord[rows[:, 0], rows[:, 1]]
+        all_rows.append((lc, hit_st, ph, st[rows[:, 0], rows[:, 1]].sum(1), fast[rows[:, 0], rows[:, 1]].sum(1)))
         evs = np.unique(ev_x[xs])
         pc = 1.0 - miss_es[evs, s]
         has_cl = np.zeros(nev, bool)
@@ -142,7 +151,9 @@ def compare(stock, design=M.Design(), ctx=None, cfg=F.FomConfig(), dtype=np.floa
             layer_hit_diff_err=float(np.std(hit_st - ph, ddof=1) / np.sqrt(len(ph))) if len(ph) > 1 else float("nan"),
             coinc_stock=float(c_st.mean()), coinc_model=float(pc.mean()),
             coinc_diff_err=float(np.std(c_st - pc, ddof=1) / np.sqrt(len(pc))) if len(pc) > 1 else float("nan"),
-            miss_stock=int((~c_st).sum()), miss_model=float((1 - pc).sum()))
+            miss_stock=int((~c_st).sum()), miss_model=float((1 - pc).sum()),
+            by_chord=CL.chord_bins(*all_rows[-1]))
+    out["by_chord"] = CL.chord_bins(*(np.concatenate(c) for c in zip(*all_rows))) if all_rows else []
     return out
 
 
@@ -209,7 +220,7 @@ def inefficiency(stock, gen_paths, design=M.Design(), ctx=None, cfg=F.FomConfig(
     k = np.array([V.required_layers(int(dg.n_layers[s]), req[nm], design.coincidence_layers, design.spare_layers)
                   for s, nm in enumerate(names)])
     pm, _ = V.p_miss(len(p), idx[:, 0], dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
-                     F.finder_config(dg, ctx.cuts, idx[:, 1]) if cfg.finder_cuts else None,
+                     F._finder_cfg(dg, ctx, idx[:, 1], cfg, None) if cfg.finder_cuts else None,
                      V.group_index(names, cfg.coincidence_groups))
     ue, inv = np.unique(ek, return_inverse=True)
     pm_ev = np.ones(len(ue))

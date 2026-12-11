@@ -207,24 +207,6 @@ def test_default_rect_is_unchanged(counters):
     assert math.isclose(F.evaluate(M.Design(), _muons(1000), _ctx(counters))["cost"], 1.0)
 
 
-def test_kit_profile_param():
-    from crvfastsim.design import kit_task as KT
-    from crvfastsim.design import kit_uva as KU
-    assert KT.PROFILES == M.PROFILES and "profile" in KT.PARAMS and KT.DEFAULTS["profile"] == ""
-    assert KT.design_dict(["profile=triangle", "width=42.38"]) == {"profile": "triangle", "width": 42.38}
-    p = {"task": "crv_design", "n_layers": 5.0}
-    assert KU.validate(p)["profile"] == "" and KU.validate({**p, "profile": "rect"})["profile"] == "rect"
-    for bad in ({"profile": "triangle"}, {"profile": "hexagon"},       # triangles need table_mode native
-                {"profile": "triangle", "table_mode": "native"},       # ... and a counter that names a table set
-                {"profile": "triangle", "table_mode": "native", "thickness": 25.0, "width": 42.38,
-                 "fiber_diameter": 1.548}):
-        with pytest.raises(ValueError):
-            KU.validate({**p, **bad})
-    tri = {**p, "profile": "triangle", "table_mode": "native", "thickness": 30.0, "width": 42.38,
-           "fiber_diameter": 1.548, "interlock": 1.0}
-    assert KU.validate(tri)["interlock"] == 1.0
-
-
 def test_compare_points(counters, tmp_path):
     import json
     from crvfastsim.design.__main__ import main

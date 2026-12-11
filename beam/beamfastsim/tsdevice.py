@@ -28,6 +28,9 @@ CLI (one process; three passes with the shared warm-rate timer when --bench is g
       --out chain.npz [--arm fast|stock-ds|saved-ts --saved fast.npz] [--pool LANES]
 Several --reference files stream through one resident pass (stream_chain): the lane pool refills from the next
 file, so compilation and the slow-lane tail are paid once per job.
+Precision: --dtype float64 (default) or float32. A chain builds and runs in precision_scope(dtype), which turns JAX
+x64 off for a float32 chain on the current thread only; the process keeps x64 on, as the hepsimkernels precision
+contract requires of every other stage.
 """
 import argparse
 from functools import partial
@@ -135,12 +138,22 @@ def shrink_levels():
 PLANE_TOL_F32 = 1e-2   # mm; float32 rounding of Mu2e coordinates near z = 4179 mm is ~5e-4 mm
 
 
-def set_dtype(dtype):
-    """float64 (default) or float32 for every device array of the chain, TS and DS stages alike. float32 switches
-    JAX x64 off for the process, so call it before building device tables or arrays (load_chain does)."""
+def _check_dtype(dtype):
     if dtype not in ("float32", "float64"):
         raise ValueError("dtype must be float32 or float64")
-    jax.config.update("jax_enable_x64", dtype == "float64")
+    return dtype
+
+
+def precision_scope(dtype):
+    """Context in which a chain of this dtype builds its device tables and runs: JAX x64 on for float64, off for
+    float32, for the current thread only (jax.enable_x64; the setting is part of the jit cache key). The float32
+    chain is written for x64-off defaults throughout (array creators without a dtype, int32 indices, the DS stepper
+    `transport`, whose jnp.float64 becomes float32), so the scope keeps its arithmetic exactly as the former
+    process-wide switch did, while the process flag stays on: the hepsimkernels precision contract (x64 on in both
+    modes) holds for every other stage in the same process."""
+    return jax.enable_x64(_check_dtype(dtype) == "float64")
+
+
 _INF = jnp.inf
 
 
@@ -435,7 +448,7 @@ class Settings(NamedTuple):
 
 
 def _fdt():
-    """The device float dtype: float64 with JAX x64 on, float32 with it off (set_dtype)."""
+    """The device float dtype: float64 with JAX x64 on, float32 with it off (inside precision_scope("float32"))."""
     return jnp.zeros(()).dtype
 
 
@@ -1044,29 +1057,36 @@ class Chain(NamedTuple):
     ds_prm: object
     pool: object = None
     ts_tail: object = None      # (lanes, chunk function) for the drain tail, or None
+    dtype: str = "float64"      # float64 or float32: the precision_scope the chain runs in
 
 
 def build_chain(ts_field, ts_geom, ds_fm, ds_geom, settings=Settings(), ds_prm=dst.Params(), ts_chunk=256,
-                pool=None):
+                pool=None, dtype="float64"):
     """Compile-ready chain from device field/geometry objects (DeviceField, DeviceGeometry, DS FieldMap on device,
-    DS BeamGeometry). pool: TS lanes in flight (default: all inputs at once). Buckets of at most TAIL_LANES lanes run
-    the tail_layout() chunk."""
-    tail = (TAIL_LANES, make_ts_chunk(ts_field, ts_geom, settings, ts_chunk, tail_layout())) if TAIL_LANES > 0 \
-        else None
-    return Chain(make_ts_chunk(ts_field, ts_geom, settings, ts_chunk), ts_geom,
-                 make_ds_chunk(ds_fm, ds_geom, ds_prm), ds_prm, pool, tail)
+    DS BeamGeometry), which the caller builds inside precision_scope(dtype) (load_chain does). pool: TS lanes in
+    flight (default: all inputs at once). Buckets of at most TAIL_LANES lanes run the tail_layout() chunk. dtype:
+    float64 or float32; the chunks (and the DS tables make_ds_chunk puts on the device) are built in its
+    precision_scope, and the field/geometry tables must already be in that dtype."""
+    with precision_scope(dtype):
+        tail = (TAIL_LANES, make_ts_chunk(ts_field, ts_geom, settings, ts_chunk, tail_layout())) \
+            if TAIL_LANES > 0 else None
+        return Chain(make_ts_chunk(ts_field, ts_geom, settings, ts_chunk), ts_geom,
+                     make_ds_chunk(ds_fm, ds_geom, ds_prm), ds_prm, pool, tail, dtype)
 
 
 def run_chain(chain, x, p, t, pdg, seed=20261107):
     """TS entrance states -> stops, all on the device. Returns (TSState, DS State); the DS state is per input lane
-    (fate 9 and foil -1 for lanes that did not enter the DS as muons). Target stops: DS fate == 1."""
-    key = jax.random.PRNGKey(seed)
-    k_ts, k_ds = jax.random.split(key)
-    ts = transport_ts(chain.ts_chunk, chain.ts_geom, x, p, t, pdg, k_ts, pool=chain.pool, tail=chain.ts_tail)
-    enter = (ts.fate == DS) & (jnp.abs(ts.pdg) == 13)
-    ds = transport_ds(chain.ds_chunk, chain.ds_prm, ts.x, ts.p, ts.t, _charge(ts.pdg),
-                      jnp.where(enter, ts.remaining, _INF), enter, k_ds)
-    return ts, ds
+    (fate 9 and foil -1 for lanes that did not enter the DS as muons). Target stops: DS fate == 1. Runs in
+    precision_scope(chain.dtype); the returned arrays carry the chain's dtypes, but jnp arithmetic on them after the
+    call runs with x64 on (a float32 array meeting a non-weak float64 operand promotes to float64)."""
+    with precision_scope(chain.dtype):
+        key = jax.random.PRNGKey(seed)
+        k_ts, k_ds = jax.random.split(key)
+        ts = transport_ts(chain.ts_chunk, chain.ts_geom, x, p, t, pdg, k_ts, pool=chain.pool, tail=chain.ts_tail)
+        enter = (ts.fate == DS) & (jnp.abs(ts.pdg) == 13)
+        ds = transport_ds(chain.ds_chunk, chain.ds_prm, ts.x, ts.p, ts.t, _charge(ts.pdg),
+                          jnp.where(enter, ts.remaining, _INF), enter, k_ds)
+        return ts, ds
 
 
 def stream_chain(chain, batches, seed=20261107):
@@ -1086,12 +1106,14 @@ def stream_chain(chain, batches, seed=20261107):
 
 
 def run_ds_only(chain, x, p, t, pdg, enter, seed=20261107):
-    """The DS stage alone from given DS-entrance states (e.g. stock), fresh muon lifetimes."""
-    key = jax.random.PRNGKey(seed)
-    k_tau, k_ds = jax.random.split(key)
-    x, p, t, pdg = (jnp.asarray(a) for a in (x, p, t, pdg))
-    tau = jax.random.exponential(k_tau, (x.shape[0],), _fdt()) * phys.TAU_MU_NS
-    return transport_ds(chain.ds_chunk, chain.ds_prm, x, p, t, _charge(pdg), tau, jnp.asarray(enter), k_ds)
+    """The DS stage alone from given DS-entrance states (e.g. stock), fresh muon lifetimes; in
+    precision_scope(chain.dtype)."""
+    with precision_scope(chain.dtype):
+        key = jax.random.PRNGKey(seed)
+        k_tau, k_ds = jax.random.split(key)
+        x, p, t, pdg = (jnp.asarray(a) for a in (x, p, t, pdg))
+        tau = jax.random.exponential(k_tau, (x.shape[0],), _fdt()) * phys.TAU_MU_NS
+        return transport_ds(chain.ds_chunk, chain.ds_prm, x, p, t, _charge(pdg), tau, jnp.asarray(enter), k_ds)
 
 
 # ---------------------------------------------------------------- inputs, bench entry points, CLI
@@ -1115,18 +1137,19 @@ def cache_every_compile():
 def load_chain(gdml, field_config, offline_root, maps, ds_geom_file, ds_offline_root, ds_map,
                settings=Settings(), ds_prm=dst.Params(), pool=None, dtype="float64"):
     """Device chain from the TS GDML, the TS field configuration and maps, the DS geometry and the DS field map
-    (with a persistent compilation cache configured, every compile is cached: cache_every_compile)."""
+    (with a persistent compilation cache configured, every compile is cached: cache_every_compile). The device
+    tables are built in precision_scope(dtype), and the chain runs in it (run_chain, stream_chain, run_ds_only)."""
     from mu2efastsim import devloops
     from . import fieldmap
     from .tsgeometry import Geometry
     devloops.select("W1")                      # the W1 command-buffer settings, if no JAX backend exists yet
     cache_every_compile()
-    set_dtype(dtype)
-    tsg = DeviceGeometry(Geometry(gdml))
-    tsf = DeviceField.from_config(field_config, offline_root, maps)
-    dsg = dsgeometry.from_offline(ds_geom_file, ds_offline_root)
-    fm = fieldmap.to_device(fieldmap.load(ds_map))
-    return build_chain(tsf, tsg, fm, dsg, settings, ds_prm, ts_chunk=TS_CHUNK, pool=pool)
+    with precision_scope(dtype):
+        tsg = DeviceGeometry(Geometry(gdml))
+        tsf = DeviceField.from_config(field_config, offline_root, maps)
+        dsg = dsgeometry.from_offline(ds_geom_file, ds_offline_root)
+        fm = fieldmap.to_device(fieldmap.load(ds_map))
+        return build_chain(tsf, tsg, fm, dsg, settings, ds_prm, ts_chunk=TS_CHUNK, pool=pool, dtype=dtype)
 
 
 def load_reference(path, limit=None):
@@ -1192,7 +1215,8 @@ def bench_prepare(n, seed=None):
         idx = np.arange(n) % rows
     else:
         idx = np.random.default_rng([20261108, int(seed)]).integers(0, rows, size=n)
-    data = tuple(jnp.asarray(ref[k][idx]) for k in ("x", "p", "t", "pdg"))
+    with precision_scope(chain.dtype):      # inputs on the device in the chain's dtypes, as the chain makes them
+        data = tuple(jnp.asarray(ref[k][idx]) for k in ("x", "p", "t", "pdg"))
     return (chain, data) if seed is None else (chain, data, int(seed))
 
 

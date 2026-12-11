@@ -13,6 +13,11 @@ first-counter position and the stock extent along g and l.
   neighbouring modules nest like parallelograms and each layer keeps the stock counter and module gaps; the module's
   footprint across the bars grows by (n_layers - 1) x offset. Here the sectors stay at their stock positions, so the
   free ends of each chain of sectors change (layout.py re-tiles them so no layer loses coverage; gaps.py checks it).
+- ``layer_shifts`` generalizes it to any per-layer pattern: layer j moves by layer_shifts[j] along the offset
+  direction (layer_shifts[0] = 0; the scalar offset o is (0, o, 2o, ...)). Every module of a sector keeps the same
+  pattern and the pitch, so each layer keeps the stock gaps and neighbouring modules still nest: a V pattern such
+  as (0, o, o, 0) gives chevron-shaped module edges that fit into the neighbour's chevron. A counters file may carry
+  the pattern as ``crs.layerShifts`` (read when the design sets neither knob).
 - Modules are re-tiled to cover the stock sector extent along g; a sector longer than ``max_length`` is split along l
   into equal segments, each a counter with its own SiPMs.
 - A tilted module is rotated by ``tilt_deg`` about l through its centre (n' = cos n + sin g, g' = cos g - sin n), so
@@ -67,6 +72,8 @@ class Design:
     profile: str = "rect"                  # counter cross-section: "rect" or "triangle" (module docstring)
     interlock: bool = False                # triangle: neighbouring modules interlock (module docstring)
     layer_offset: float | None = None      # mm across the bars from one layer to the next; None = crs.layerOffset
+    layer_shifts: tuple | None = None      # mm along the offset direction of layer j from layer 0 (first entry 0);
+                                           # None = j x layer_offset (module docstring)
 
     def __post_init__(self):
         if self.n_layers is not None and not 1 <= self.n_layers <= 12:
@@ -102,6 +109,22 @@ class Design:
             raise ValueError("layer_offset must be in [0, 500] mm")
         if self.interlock and (self.profile != "triangle" or self.tilt_deg != 0.0):
             raise ValueError("interlock needs profile 'triangle' and no tilt")
+        if self.layer_shifts is not None:
+            try:
+                sh = tuple(float(x) for x in self.layer_shifts)
+            except (TypeError, ValueError):
+                raise ValueError("layer_shifts must be a sequence of numbers") from None
+            object.__setattr__(self, "layer_shifts", sh)          # lists (JSON) become a hashable tuple
+            if not 2 <= len(sh) <= 12:
+                raise ValueError("layer_shifts needs 2..12 entries (one per layer)")
+            if not all(math.isfinite(x) and abs(x) <= 500.0 for x in sh):
+                raise ValueError("layer_shifts must be finite and within +-500 mm")
+            if sh[0] != 0.0:
+                raise ValueError("layer_shifts[0] must be 0 (shifts are relative to layer 0)")
+            if self.layer_offset is not None:
+                raise ValueError("give layer_offset or layer_shifts, not both")
+            if self.n_layers is not None and self.n_layers != len(sh):
+                raise ValueError("layer_shifts needs one entry per layer (n_layers)")
 
     @classmethod
     def from_dict(cls, d):
@@ -149,6 +172,25 @@ class DesignGeometry:
     def local(self, x, s):
         """Mu2e points or vectors [..., 3] in sector s's local frame."""
         return np.asarray(x) @ self.axes[s].T
+
+
+def has_offset(design):
+    """The design sets the layer offset pattern (layer_offset or layer_shifts): it is re-tiled when placed and gets
+    a gap census."""
+    return design.layer_offset is not None or design.layer_shifts is not None
+
+
+def shifts_of(design, off, nl, counters_shifts=None):
+    """Per-layer shifts along the offset direction [nl] (mm, layer 0 at 0): Design.layer_shifts, else the counters
+    file's crs.layerShifts (when the design sets no layer_offset either), else j x off."""
+    vec = design.layer_shifts
+    if vec is None and design.layer_offset is None and counters_shifts is not None:
+        vec = tuple(np.atleast_1d(counters_shifts).astype(float))
+    if vec is None:
+        return np.arange(nl) * float(off)
+    if len(vec) != nl:
+        raise ValueError(f"layer_shifts has {len(vec)} entries for {nl} layers")
+    return np.asarray(vec, float)
 
 
 def stock_fiber_mm(yield_per_mev):
@@ -244,9 +286,12 @@ def build(design=Design(), counters=RUN2_COUNTERS, sector_yields=None):
         cg, span_mod = counter_offsets(ncnt, w, g_small, g_large, design.profile)
         lock = tri and design.interlock
         orient = np.where(ic % 2 == 0, 1, -1) if tri else np.zeros(ncnt, np.int64)
+        sh = shifts_of(design, off, nl, c.get("crs.layerShifts"))
+        step = np.full(nl, off) if design.layer_shifts is None and (
+            design.layer_offset is not None or "crs.layerShifts" not in c) else np.diff(sh, prepend=0.0)
         lay = np.zeros((nl, 3))
         for j in range(1, nl):
-            lay[j] = lay[j - 1] + t * ldir + (0.0 if counters_only else gaps[j - 1]) * ldir + off * odir
+            lay[j] = lay[j - 1] + t * ldir + (0.0 if counters_only else gaps[j - 1]) * ldir + step[j] * odir
         nseg = max(1, math.ceil(length / design.max_length - 1e-9)) if design.max_length > 0 else 1
         lseg = (length - (nseg - 1) * design.segment_gap) / nseg
         zseg = -length / 2 + lseg / 2 + np.arange(nseg) * (lseg + design.segment_gap)
