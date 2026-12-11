@@ -53,14 +53,16 @@ def _photon_pieces(steps, pdg, geom, cfg, device_tables, deviation, rng, key, ca
         k = sub
         for a, b in zip(cuts[:-1], cuts[1:]):
             R = b - a
-            RB = bucket(R, photons_jax.MIN_BUCKET) if caps is None else caps.size("photon_rows", R, bucket(R, photons_jax.MIN_BUCKET))
+            RB = bucket(R, photons_jax.MIN_BUCKET)
+            RB = RB if caps is None else caps.size("photon_rows", R, RB)
             pad = RB - R
             chunk = {n: jnp.asarray(np.pad(rows[n][a:b], ((0, pad), (0, 0)))) for n in ("s", "d")}
             for n in photons_jax.ROW_KEYS:
                 chunk[n] = jnp.asarray(np.pad(photons_jax._row(rows, n)[a:b], (0, pad)))
             chunk["nsub"] = jnp.asarray(np.pad(nsub[a:b], (0, pad)))
             ns = int(nsub[a:b].sum())
-            SB = bucket(ns, photons_jax.MIN_BUCKET) if caps is None else caps.size("photon_substeps", ns, bucket(ns, photons_jax.MIN_BUCKET))
+            SB = bucket(ns, photons_jax.MIN_BUCKET)
+            SB = SB if caps is None else caps.size("photon_substeps", ns, SB)
             k, ka, kb = jax.random.split(k, 3)
             narr, gbin, t, ri = photons_jax._kernel_a(chunk, ka, dt.edges, dt.prob, SB, dt.nb, dt.const, dt.offsets)
             total = int(narr.sum())
@@ -194,7 +196,7 @@ def charges(steps, pdg, geom, cond, cfg, rng, key, tabs, pmap, status, event_key
         timers["photons_s"] = timers.get("photons_s", 0.0) + _time.perf_counter() - t0
         return empty
     total = sum(p[3] for p in pieces)
-    size = bucket(total, MIN_BUCKET) + bucket(min(max(total, 1), max_photons), MIN_BUCKET)   # room for every chunk window [a, a + NB)
+    size = bucket(total, MIN_BUCKET) + bucket(min(max(total, 1), max_photons), MIN_BUCKET)  # chunk windows [a, a+NB)
     if caps is not None:
         NBmax = caps.cap("sipm_photons") or bucket(min(max(total, 1), max_photons), MIN_BUCKET)
         size = caps.size("photon_buffer", total + NBmax, size)
