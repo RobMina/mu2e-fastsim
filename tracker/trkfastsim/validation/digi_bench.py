@@ -7,10 +7,10 @@ usage: PYTHONPATH=core:tracker python3 scripts/digi_bench.py [nevents] [repeats]
 import argparse
 import json
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
+from hepsimbench.bench import timed
 
 from trkfastsim.digi import digitize as DG                                       # noqa: E402
 from trkfastsim.digi import digicond as DC                                   # noqa: E402
@@ -72,9 +72,7 @@ def main(argv=None):
     reproducible = True
     for i in range(rep):
         rng = np.random.default_rng(args.seed) if args.backend == "numpy" else jax.random.key(args.seed)
-        t0 = time.perf_counter()
-        d = digitize(st, nev, c, rng)
-        dt = time.perf_counter() - t0  # Both backends return host NumPy arrays, synchronising device work.
+        d, dt = timed(digitize, st, nev, c, rng)  # host NumPy arrays from both backends; device work synchronised
         if first is None:
             first = d
         else:
