@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import uproot
+from hepsimlib.capture.tables import frame, match, require, unique  # noqa: F401  (the shared table helpers)
 
 EVENT = ["run", "subrun", "event"]
 COLLECTION = [*EVENT, "product_id"]
@@ -21,27 +22,6 @@ def read(path, directory="dump"):
     """Read the highest ROOT tree cycles from one bounded export file."""
     with uproot.open(path) as root:
         return {name: root[f"{directory}/{name}"].arrays(library="np") for name in TABLES}
-
-
-def frame(table, columns):
-    return pd.DataFrame({k: table[k] for k in columns})
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def unique(table, columns, label):
-    data = frame(table, columns)
-    require(not data.duplicated().any(), f"duplicate {label} identity")
-    return data
-
-
-def match(left, right, on, label):
-    merged = left.merge(right, on=on, how="left", validate="many_to_one", indicator=True)
-    require(merged["_merge"].eq("both").all(), f"unmatched {label} identity")
-    return merged.drop(columns="_merge")
 
 
 def census(tables):

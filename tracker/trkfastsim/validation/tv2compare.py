@@ -27,6 +27,7 @@ import os
 
 import awkward as ak
 import numpy as np
+from hepsimbench.paired import jackknife_se
 import uproot
 
 from mu2efastsim import stats
@@ -310,9 +311,7 @@ def _jack_ratio(fn, xf, gf, xr, gr, ng):
         if not (np.isfinite(fa) and np.isfinite(fb)) or fb == 0:
             return ratio, float("nan")
         rk.append(fa / fb)
-    rk = np.array(rk)
-    g = len(rk)
-    return ratio, float(np.sqrt((g - 1) / g * ((rk - rk.mean()) ** 2).sum()))
+    return ratio, float(jackknife_se(np.array(rk)))
 
 
 def _per_key(keys, vals, q):

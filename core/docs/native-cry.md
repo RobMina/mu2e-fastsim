@@ -12,6 +12,8 @@ opt-in reference implementation, not an independently certified production defau
 ## User-run Apptainer build
 
 `native/cry/cry-overlay.def` extends an existing fastsim SIF without modifying it.
+The shim source is cryjax's `cryjax/native/cry_shim.cc`, read from the cryjax package installed in the base
+image (a core dependency); this repository keeps no copy.
 Run from the core checkout root on an allocated CPU node with Apptainer, user
 namespaces/fakeroot, and outbound HTTPS to Debian package mirrors and LLNL.
 No privileged host install is needed. It compiles in a temporary build stage;
@@ -145,7 +147,7 @@ of California, LLNL UCRL-CODE-227323. The recipe preserves it and the additional
 LLNL/DOE notice linked from it:
 <https://nuclear.llnl.gov/simulations/additional_bsd.html>. Both are in
 `/opt/cry/share/licenses/`; the runtime label records the third-party licence.
-The original adapter/shim remain under this repository's Apache-2.0 licence.
+The original adapter remains under this repository's Apache-2.0 licence; the shim under cryjax's.
 No CRY source or tables are vendored into this repository.
 
 ## Raw API and limits

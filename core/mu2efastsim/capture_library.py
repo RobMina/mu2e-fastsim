@@ -16,9 +16,9 @@ from pathlib import Path
 from hepsimlib.capture import bank as _bank
 from hepsimlib.capture.bank import (EXIT_REASONS, PLACEMENT_ATOL, SUPPLIED_FIELDS, VOLUME_LABELS,  # noqa: F401
                                     _concat, _dataset, _inventory, _same_inventory, _volumes, inventory_hash)
+from hepsimlib.capture.tables import require
 
 from . import capture, component_response as cr  # noqa: F401  (component_response installs the Mu2e profile)
-from .saved_g4 import require
 
 EVENT = capture.EVENT
 
