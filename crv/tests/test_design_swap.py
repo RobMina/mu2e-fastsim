@@ -170,7 +170,7 @@ def test_rect_finder_any_only_recovers(counters, dtype):
     """Offline's combination search passes every track the most-lit rule passes; the identity swap stays exact."""
     mu = _muons(4000)
     ctx = _ctx(counters)
-    lit = F.FomConfig(coincidence_groups=GROUPS)
+    lit = F.FomConfig(coincidence_groups=GROUPS, rect_finder="most_lit")
     anyc = F.FomConfig(coincidence_groups=GROUPS, rect_finder="any")
     a = S.nominal(mu, ctx, lit, dtype)
     b = S.nominal(mu, ctx, anyc, dtype)

@@ -8,7 +8,17 @@
   ly_margin          min over sectors of the design's minimum light yield along the counter (better end, normal
                      incidence, aged by ``aging_c1``) over the nominal design's (aged by ``aging_ref``);
   cost               mean of the four cost terms (module.cost_terms), each normalised to the nominal design, or
-                     with FomConfig.cost_weights their weighted mean (sum w_k term_k / sum w_k), e.g. by price.
+                     with FomConfig.cost_weights their weighted mean (sum w_k term_k / sum w_k), e.g. by price;
+  inefficiency_pe    with FomConfig.extra_pe_thresholds: the inefficiency (and its per-sector split) at each listed
+                     threshold, one PE threshold in every sector, on the same crossings and expected PE (the
+                     deadtime and the other figures stay at the design's thresholds); with FomConfig.finder_arms
+                     also each threshold ("design" or the value) with each finder arm, labelled "<threshold>|<arm>"
+                     (arms: parse_finder_arm, e.g. "corrected", "off", "slope:T3=-6:6+nospread").
+With FomConfig.keep_p_miss the result also carries ``p_miss``: {label: float32 [n] P_miss per muon, NaN for the
+muons that stop}, label "design" for the design's thresholds and the threshold for each extra one, for paired
+comparisons of designs on the same muons (not JSON: pop it before writing). With below-plane replicas (not every muon
+one unweighted track) P_miss is NaN only where no replica lives, and ``p_miss_weight`` (float32 [n]) carries each
+muon's live weight, the weight it has in the inefficiency.
 The nominal design is the Design() of the same counters file, run through the same code.
 """
 from __future__ import annotations
@@ -89,8 +99,9 @@ class FomConfig:
                                      # Offline's finder searches one sector type (sector_type_groups), each hit with
                                      # its own sector's cuts; () = every sector alone (veto.p_miss)
     prism_finder_positions: str = "weighted"   # triangular prisms: the finder's layer position (veto.finder_factor)
-    rect_finder: str = "most_lit"   # rectangles: the most-lit counter per layer, or "any" combination of the crossed
-                                    # counters as Offline's finder searches them (veto.finder_factor)
+    rect_finder: str = "any"   # rectangles, stock slope test: "any" combination of the crossed counters per read-out
+                               # side, as Offline's finder searches them, or the earlier "most_lit" counter per layer
+                               # (veto.finder_factor)
     time_window: object = None   # veto.TimeWindowConfig: the finder's coincidence time window (veto.p_miss timing);
                                  # None = no time window (the k-of-N, threshold and finder cuts only)
     slope_windows: tuple = ()   # (stock sector, min_slope, max_slope): the finder's slope window of that sector and
@@ -98,6 +109,22 @@ class FomConfig:
     placement: object = None   # placement.PlacementConfig: lay the design out (layout.py) and place it in the
                                # detector envelope (placement.py), scoring every placed variant; None = module.build
                                # on the stock sector positions, no envelope
+    extra_pe_thresholds: tuple = ()   # PE thresholds (one value in every sector) also scored for the inefficiency
+                                      # (``inefficiency_pe``), on the same crossings
+    keep_p_miss: bool = False  # return the per-muon P_miss arrays (``p_miss``) for paired comparisons
+    finder_arms: tuple = ()    # extra finder variants scored on the same crossings at every threshold
+                               # (``inefficiency_pe`` labels "<threshold>|<arm>"; parse_finder_arm): e.g. "off" = no
+                               # slope or cluster-PE cuts (k-of-N only), "slope:T3=-6:6" = a wider window, "corrected"
+                               # = finder_x_correction (a diagnostic), "line" / "stock" = that slope test
+    finder_slope_test: str = "stock"   # the finder's slope test (veto.finder_factor slope_test): "stock" = Offline's
+                                       # consecutive-slope window and spread cuts on the hit counters' centres, over
+                                       # every k-layer combination of hits per read-out side; "line"
+                                       # = one straight line through every hit counter with its slope in the window
+                                       # (the slope cut fixed for layers that do not step uniformly)
+    finder_hit_frac: float = None   # stock slope test: a crossed counter end is a finder hit if its expected PE is
+                                    # >= this x the layer's PE threshold (the layer's most-lit end always is); None =
+                                    # time_window.candidate_min_frac, else veto.TimeWindowConfig's (0.5); 0 = every
+                                    # end with light (veto.finder_factor candidate_min_frac)
     below: object = None   # below.BelowConfig: material between the MSC plane and the bars (the stock tier-1 chain:
                            # straggled loss, range-out, Highland at material centroids) as replica tracks of the
                            # affected muons; None = straight lines from the MSC plane (no material below it)
@@ -225,8 +252,10 @@ def _stock_required(cuts):
     return {n: int(c.coincidence_layers) for n, c in cuts.items()}
 
 
-def finder_config(dg, cuts, bars, prism_positions="weighted", slope_windows=(), parent=None, rect_finder="most_lit"):
-    """veto.p_miss `finder` argument: the sector cuts' slope window, slope difference and minimum cluster PE.
+def finder_config(dg, cuts, bars, prism_positions="weighted", slope_windows=(), parent=None, rect_finder="any",
+                  slope_test="stock"):
+    """veto.p_miss `finder` argument: the sector cuts' slope window, slope difference and minimum cluster PE, the
+    rectangles' search (rect_finder, veto.RECT_FINDER) and the slope test (veto.SLOPE_TESTS).
     slope_windows: (stock sector, min, max) replacing the slope window of that sector and of every sector whose
     parent (placed fillers; parent: {sector: stock sector}, None = every sector its own) it is. rect_finder:
     veto.p_miss's rectangle search ("most_lit" or "any")."""
@@ -239,15 +268,78 @@ def finder_config(dg, cuts, bars, prism_positions="weighted", slope_windows=(), 
         if not hit:
             raise ValueError(f"finder_config: slope window for {sec!r}, which the layout does not have")
         lo[hit], hi[hit] = a, b
-    return dict(dg=dg, bar=bars, prism_positions=prism_positions, rect_finder=rect_finder, min_slope=lo, max_slope=hi,
+    if slope_test not in V.SLOPE_TESTS:
+        raise ValueError(f"finder_config: slope_test must be one of {V.SLOPE_TESTS}")
+    if rect_finder not in V.RECT_FINDER:
+        raise ValueError(f"finder_config: rect_finder must be one of {V.RECT_FINDER}")
+    return dict(dg=dg, bar=bars, prism_positions=prism_positions, rect_finder=rect_finder, slope_test=slope_test,
+                min_slope=lo, max_slope=hi,
                 max_slope_diff=np.array([cuts[n].max_slope_diff for n in names], float),
                 min_pe=np.array([cuts[n].min_cluster_pes for n in names], float))
 
 
-def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None):
+# FomConfig.finder_arms words (parse_finder_arm)
+FINDER_ARMS = ("corrected", "off", "nospread", "line", "stock", "slope:")
+
+
+def parse_finder_arm(spec):
+    """One FomConfig.finder_arms entry: words joined by "+", checked without numpy. "corrected": the finder subtracts
+    the design's layer shifts (finder_x_correction); "nospread": no max_slope_diff cut; "slope:SEC=MIN:MAX[,...]":
+    those stock sectors' slope windows replaced on top of FomConfig.slope_windows (knobs.slope_windows syntax);
+    "off": no slope or cluster-PE cuts at all (alone); "line" / "stock": that slope test (veto.finder_factor;
+    without either the arm keeps FomConfig.finder_slope_test). corrected and nospread change the stock test only, so
+    they do not combine with line. E.g. "corrected+slope:T3=-6:6", "slope:T3=-6:6+nospread", "line+slope:T3=-6:6".
+    Returns dict(off, corrected, nospread, slope_test (None = the config's), slope_windows). Raises ValueError."""
+    from .knobs import slope_windows as parse_windows
+    words = [w for w in str(spec).split("+")]
+    out = dict(off=False, corrected=False, nospread=False, slope_test=None, slope_windows=())
+    for w in words:
+        if w in ("off", "corrected", "nospread") and not out[w]:
+            out[w] = True
+        elif w in ("line", "stock") and out["slope_test"] is None:
+            out["slope_test"] = w
+        elif w.startswith("slope:") and not out["slope_windows"]:
+            out["slope_windows"] = parse_windows(w[len("slope:"):])
+            if not out["slope_windows"]:
+                raise ValueError(f"finder_arms: {spec!r}: empty slope window list")
+        else:
+            raise ValueError(f"finder_arms: {spec!r}: {w!r} is not one of corrected, off, nospread, line, stock, "
+                             "slope:SEC=MIN:MAX (each once, one of line and stock, joined by +)")
+    if out["off"] and len(words) > 1:
+        raise ValueError(f"finder_arms: {spec!r}: off drops every finder cut, it takes no other word")
+    if out["slope_test"] == "line" and (out["corrected"] or out["nospread"]):
+        raise ValueError(f"finder_arms: {spec!r}: corrected and nospread change the stock slope test, not line")
+    return out
+
+
+def finder_x_correction(dg, counters, parent=None):
+    """[nbars] mm to subtract from each counter's finder x (veto.finder_factor x_corr): the design's departure of
+    layer j from the stock uniform offset, (s_j - j x crs.layerOffset) along the sector's offsetDirection, projected
+    on the finder's x axis; zero for the nominal design and for sectors without an offset direction. A diagnostic:
+    it restores the stock slopes of muons that hit the same counter index in every layer (module ends, corners), but
+    hit counters elsewhere already follow the track, so it biases their slopes by the same amount (for uniform offsets
+    below 42 mm it scores worse than the stock finder). Not a model of a finder that reads the layer shifts.
+    parent: {sector: stock sector} for the fillers of a placed layout."""
+    from . import gaps as GP
+    from . import layout as L
+    corr = np.zeros(dg.nbars)
+    if not M.has_offset(dg.design):
+        return corr
+    c = GP.stock_config(counters)
+    sh = np.asarray(L.layer_shifts(c, dg.design), float)
+    u = sh - np.arange(len(sh)) * float(c["crs.layerOffset"])
+    ax, _ = V.finder_axes(dg, np.arange(dg.nbars))
+    for s, name in enumerate(dg.sector_names):
+        odir = np.asarray(c[f"crs.offsetDirection{(parent or {}).get(name, name)}"], float)
+        b = np.flatnonzero(dg.sector == s)
+        corr[b] = u[np.minimum(dg.layer[b], len(u) - 1)] * (ax[b] @ odir)
+    return corr
+
+
+def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None, n_samples=O.N_SAMPLES):
     """Expected PE [m, 2] for the crossing rows (idx [m, 2] track, bar; pos [m, 6] local in/out). times: None, or an
     optics.DELAY_STATS key: (pe, t [m, 2], var [m, 2]) with the photon arrival time per end from the muon's entry
-    into the counter (optics.arrival_moments)."""
+    into the counter (optics.arrival_moments). n_samples: points per chord (optics.expected_pe)."""
     pe = np.zeros((len(idx), 2), dtype)
     tm, tv = np.zeros((len(idx), 2)), np.zeros((len(idx), 2))
     sec = dg.sector[idx[:, 1]]
@@ -262,11 +354,11 @@ def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None):
             orient = dg.orient[idx[r, 1]] if dg.orient is not None else np.zeros(len(r), np.int64)
             o = O.expected_pe_native(pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab,
                                      sc.yield_per_mev, dg.stock_fiber[s], M.readout_sides(sc.reflector), orient,
-                                     cfg, dtype, times=times)
+                                     cfg, dtype, times=times, n_samples=n_samples)
         else:
             o = O.expected_pe(pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab, sc.yield_per_mev,
                               dg.fiber_diameter[s], dg.stock_fiber[s], M.readout_sides(sc.reflector), cfg, dtype,
-                              times=times)
+                              times=times, n_samples=n_samples)
         if times is None:
             pe[r] = o
         else:
@@ -366,7 +458,7 @@ def evaluate(design, muons, ctx=None, cfg=FomConfig(), calibration=None, dtype=n
     dg0 = nominal or M.build(M.Design(), ctx.counters, yields)
     attach_below(muons, cfg, dg0)
     r = _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0)
-    if design.layer_offset is not None:        # on the stock positions: no re-tiling
+    if M.has_offset(design):                   # on the stock positions: no re-tiling
         from . import gaps as GP
         ref = dg0 if GP.reference(design) == M.Design() else M.build(GP.reference(design), ctx.counters, yields)
         r["gap_census"] = gap_census(design, dg, ref, ctx.counters, [])
@@ -375,14 +467,16 @@ def evaluate(design, muons, ctx=None, cfg=FomConfig(), calibration=None, dtype=n
 
 def gap_census(design, dg, ref, counters, plans, notch=None):
     """gaps.compare of a layer-offset design against its reference (the same design at the stock offset), with the
-    offset, the counters the re-tiling added and its clips (layout.offset_plan of each chain), and the shielding
-    cut back for it (placement offset_ends notch: {piece: mm})."""
+    per-layer shifts and their mean step (layer_offset_mm: the offset of a uniform pattern), the counters the
+    re-tiling added and its clips (layout.offset_plan of each chain), and the shielding cut back for it (placement
+    offset_ends notch: {piece: mm})."""
     from . import gaps as GP
     from . import layout as L
     c0 = GP.stock_config(counters)
     r = GP.compare(dg, ref, c0)
     notch = dict(notch or {})
-    return dict(r, layer_offset_mm=float(L.layer_offset(c0, design)),
+    sh = L.layer_shifts(c0, design)
+    return dict(r, layer_offset_mm=round(L.mean_step(sh), 4), layer_shifts_mm=[round(float(x), 4) for x in sh],
                 extension_counters=int(sum(p["extra_counters"] for p in plans)), offset_retile=plans,
                 clip_max_mm=float(max([p.get("clip_mm", 0.0) for p in plans] + [0.0])),
                 notch_max_mm=float(max(list(notch.values()) + [0.0])), notch=notch)
@@ -458,7 +552,7 @@ def evaluate_placed(design, muons, ctx=None, cfg=FomConfig(), calibration=None, 
              deadtime_shield_uncalibrated=v.shield_modified, **{k: scores[id(v)][k] for k in keys if id(v) in scores})
         for v in variants]
     best["placement_wall_s"] = t_place
-    if design.layer_offset is not None:
+    if M.has_offset(design):
         best["gap_census"] = _placed_census(design, best_v, dg0, ctx, cfg)
     best["counters_text"] = best_v.text
     best["wall_s"] = time.perf_counter() - t0
@@ -504,15 +598,31 @@ def _block_scores(dg, muons, ctx, cfg, dtype, groups, thr, k, parent=None):
     idx, pos = idx_u[rc.rows], rc.pos[rc.rows]
     n, trow, stopped = rc.n_rep, rc.rep, rc.stopped
     names = dg.sector_names
-    pm, _ = V.p_miss(n, trow, dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
-                     finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows, parent,
-                                   cfg.rect_finder) if cfg.finder_cuts else None,
-                     V.group_index(names, groups),
-                     None if tw is None else timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, groups,
-                                                           tw, cfg.prism_finder_positions,
-                                                           BL.sub_track_keys(muons, rc)[trow],
-                                                           cfg.time_window_backend))
-    pm, lw = BL.per_muon(rc, pm)              # sub-tracks -> muons: P_miss over the live ones, live weight
+    fcfg = _finder_cfg(dg, ctx, idx[:, 1], cfg, parent) if cfg.finder_cuts else None
+    gidx = V.group_index(names, groups)
+    tcfg = None if tw is None else timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, groups, tw,
+                                                 cfg.prism_finder_positions, BL.sub_track_keys(muons, rc)[trow],
+                                                 cfg.time_window_backend)
+    tw_cache, timing_s = {}, {}       # the time-window factor per threshold set, shared by the finder arms
+
+    def p_miss_at(th, finder, label):
+        t0_ = time.perf_counter()
+        q = V.p_miss(n, trow, dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, th, k, finder, gidx, tcfg,
+                     tw_cache)[0]
+        timing_s[label] = time.perf_counter() - t0_
+        return q
+
+    raw = {"design": p_miss_at(thr, fcfg, "design")}
+    for t in cfg.extra_pe_thresholds:
+        raw[f"{float(t):g}"] = p_miss_at(np.full_like(thr, float(t)), fcfg, f"{float(t):g}")
+    for arm, fa in _finder_arms(dg, ctx, idx[:, 1], cfg, parent).items():
+        raw[f"design|{arm}"] = p_miss_at(thr, fa, f"design|{arm}")
+        for t in cfg.extra_pe_thresholds:
+            raw[f"{float(t):g}|{arm}"] = p_miss_at(np.full_like(thr, float(t)), fa, f"{float(t):g}|{arm}")
+    pms = {}
+    for lab, q in raw.items():                # sub-tracks -> muons: P_miss over the live ones, live weight
+        pms[lab], lw = BL.per_muon(rc, q)
+    pm = pms["design"]
     if not rc.identity:
         stopped = lw < 0.5
         idx = np.stack([rc.rep_muon[trow], idx[:, 1]], 1) if len(idx) else idx
@@ -526,7 +636,42 @@ def _block_scores(dg, muons, ctx, cfg, dtype, groups, thr, k, parent=None):
         last = np.r_[idx[order[1:], 0] != idx[order[:-1], 0], True]
         top[idx[order[last], 0]] = dg.sector[idx[order[last], 1]]
     return dict(pm=pm, lw=lw, stopped=stopped, covered=covered, top=top, n_crossings=len(idx),
-                identity=rc.identity)
+                identity=rc.identity, pms=pms, timing_s=timing_s)
+
+
+def _finder_cfg(dg, ctx, bars, cfg, parent, slope_windows=None, slope_test=None):
+    """finder_config of the scored design with FomConfig's finder settings (finder_hit_frac included)."""
+    fc = finder_config(dg, ctx.cuts, bars, cfg.prism_finder_positions,
+                       cfg.slope_windows if slope_windows is None else slope_windows, parent, cfg.rect_finder,
+                       slope_test=cfg.finder_slope_test if slope_test is None else slope_test)
+    if cfg.finder_hit_frac is not None:
+        if not 0.0 <= float(cfg.finder_hit_frac) <= 1.0:
+            raise ValueError(f"finder_hit_frac must be in [0, 1], not {cfg.finder_hit_frac}")
+        fc["candidate_min_frac"] = float(cfg.finder_hit_frac)
+    return fc
+
+
+def _finder_arms(dg, ctx, bars, cfg, parent):
+    """{arm: veto.p_miss finder argument (None = no finder cuts)} of FomConfig.finder_arms (parse_finder_arm)."""
+    arms = {}
+    for arm in cfg.finder_arms:
+        w = parse_finder_arm(arm)
+        if w["off"]:
+            arms[arm] = None
+            continue
+        sw = dict((sec, (a, b)) for sec, a, b in cfg.slope_windows)
+        sw.update((sec, (a, b)) for sec, a, b in w["slope_windows"])
+        test = w["slope_test"] or cfg.finder_slope_test
+        if test == "line" and (w["corrected"] or w["nospread"]):
+            raise ValueError(f"finder_arms: {arm!r}: corrected and nospread change the stock slope test, and "
+                             "finder_slope_test is line")
+        fa = _finder_cfg(dg, ctx, bars, cfg, parent, tuple((sec, a, b) for sec, (a, b) in sw.items()), test)
+        if w["corrected"]:
+            fa["x_corr"] = finder_x_correction(dg, ctx.counters, parent)
+        if w["nospread"]:
+            fa["max_slope_diff"] = np.full_like(fa["max_slope_diff"], np.inf)
+        arms[arm] = fa
+    return arms
 
 
 def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None, parent=None):
@@ -543,24 +688,39 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     identity = all(b["identity"] for b in parts)
     pm, lw, stopped, covered, top = (np.concatenate([b[x] for b in parts])
                                      for x in ("pm", "lw", "stopped", "covered", "top"))
+    pms = {lab: np.concatenate([b["pms"][lab] for b in parts]) for lab in parts[0]["pms"]}
+    timing_s = {lab: float(sum(b["timing_s"].get(lab, 0.0) for b in parts)) for lab in parts[0]["timing_s"]}
     n, n_cross = len(pm), sum(b["n_crossings"] for b in parts)
     live = ~stopped                                    # muons that reach the CE-like region
+
+    def summary(q):
+        """(inefficiency, its error, per sector) of per-muon P_miss q."""
+        if identity:
+            nl_ = max(int(live.sum()), 1)
+            return (float(q[live].mean()) if live.any() else float("nan"),
+                    float(q[live].std(ddof=1) / np.sqrt(nl_)) if nl_ > 1 else float("nan"),
+                    {nm: float(q[(top == s) & live].sum() / nl_) for s, nm in enumerate(names)})
+        nl_ = max(float(lw.sum()), 1e-300)             # replicas: live weights
+        mean = float((lw * q).sum() / nl_) if lw.sum() > 0 else float("nan")
+        return (mean, float(np.sqrt((lw * (q - mean) ** 2).sum()) / nl_),
+                {nm: float((lw * q)[top == s].sum() / nl_) for s, nm in enumerate(names)})
+
+    ineff, se, per = summary(pm)
     if identity:
         nl_ = max(int(live.sum()), 1)
-        per = {nm: float(pm[(top == s) & live].sum() / nl_) for s, nm in enumerate(names)}
-        se = float(pm[live].std(ddof=1) / np.sqrt(nl_)) if nl_ > 1 else float("nan")
-        ineff = float(pm[live].mean()) if live.any() else float("nan")
         ineff_cov = float(pm[covered & live].sum() / nl_)
         unc = float((~covered[live]).mean())
         stop_frac = float(stopped.mean())
-    else:                                              # replicas: live weights
+    else:
         nl_ = max(float(lw.sum()), 1e-300)
-        per = {nm: float((lw * pm)[top == s].sum() / nl_) for s, nm in enumerate(names)}
-        ineff = float((lw * pm).sum() / nl_) if lw.sum() > 0 else float("nan")
-        se = float(np.sqrt((lw * (pm - ineff) ** 2).sum()) / nl_)
         ineff_cov = float((lw * pm)[covered].sum() / nl_)
         unc = float(lw[~covered].sum() / nl_)
         stop_frac = float(1.0 - lw.mean())
+    extra = {}
+    for lab, q in pms.items():
+        if lab != "design":
+            a_, e_, s_ = summary(q)
+            extra[lab] = dict(inefficiency=a_, inefficiency_err=e_, inefficiency_sector=s_)
     # light yield (C1) and deadtime
     c1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_c1)
     c0 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_ref)
@@ -575,7 +735,11 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     if parent is not None:                             # placed layouts: fillers belong to their parent sector
         ly0 = ly0[[list(dg0.sector_names).index(parent[n]) for n in names]]
         terms = _merge_fillers(terms, parent)
-    dt = DT.evaluate(terms, terms0, cfg.deadtime, calibration)
+    try:                                               # deadtime groups by crs.sectorType of the stock counters
+        tgroups = DT.type_groups(ctx.counters) if calibration is not None and ctx.counters else None
+    except (KeyError, OSError, FileNotFoundError):
+        tgroups = None
+    dt = DT.evaluate(terms, terms0, cfg.deadtime, calibration, groups=tgroups)
     # cost
     refl = {nm: ctx.sectors[nm].reflector for nm in names}
     dens = materials.get(dg.absorber_material).rho
@@ -592,7 +756,17 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     if cfg.optics.table_mode == "native":
         out["native_table_substitutions"] = dict(ctx.native_substitutions)
         out["profile"] = design.profile
-    for k_ in ("deadtime", "deadtime_sector", "calibration_source"):
+    for k_ in ("deadtime", "deadtime_sector", "deadtime_group", "k_source", "calibration_source"):
         if k_ in dt:
             out[k_] = dt[k_]
+    if extra:
+        out["inefficiency_pe"] = extra
+        out["p_miss_timing_s"] = timing_s         # seconds per P_miss pass (the first pass of a threshold set pays
+                                                  # the time-window factor, the arms after it reuse it)
+    if cfg.keep_p_miss:
+        if identity:
+            out["p_miss"] = {lab: np.where(live, q, np.nan).astype(np.float32) for lab, q in pms.items()}
+        else:                        # replicas: each muon counts with its live weight (summary), NaN where none lives
+            out["p_miss"] = {lab: np.where(lw > 0, q, np.nan).astype(np.float32) for lab, q in pms.items()}
+            out["p_miss_weight"] = lw.astype(np.float32)
     return out

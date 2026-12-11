@@ -416,7 +416,8 @@ def prism_perimeter(t, w):
     return w + 2.0 * math.hypot(w / 2.0, t)
 
 
-def _tri_scaled_pe(pos_in, pos_out, halflen, p_mu, tab, ref, sc, d_stock, sides, orient, cfg, dtype, times):
+def _tri_scaled_pe(pos_in, pos_out, halflen, p_mu, tab, ref, sc, d_stock, sides, orient, cfg, dtype, times,
+                   n_samples=O.N_SAMPLES):
     """Expected PE of design prisms read on a reference prism table ref=(t, w): the chord mapped affinely onto the
     reference prism, the light scaled back to the true path, times (P_ref / P_design)^alpha_g."""
     hl = np.asarray(halflen, np.float64)
@@ -424,7 +425,8 @@ def _tri_scaled_pe(pos_in, pos_out, halflen, p_mu, tab, ref, sc, d_stock, sides,
     k = np.stack([sx, sy, np.ones(len(sx))], 1).astype(dtype)
     a, b = np.asarray(pos_in, dtype) * k, np.asarray(pos_out, dtype) * k
     href = np.stack([np.full(len(hl), ref[0] / 2), np.full(len(hl), ref[1] / 2), hl[:, 2]], 1)
-    o = O.expected_pe_native(a, b, href, p_mu, tab, sc.yield_per_mev, d_stock, sides, orient, cfg, dtype, times=times)
+    o = O.expected_pe_native(a, b, href, p_mu, tab, sc.yield_per_mev, d_stock, sides, orient, cfg, dtype, times=times,
+                             n_samples=n_samples)
     pe = o if times is None else o[0]
     l_true = np.linalg.norm(np.asarray(pos_out, np.float64) - np.asarray(pos_in, np.float64), axis=1)
     l_ref = np.linalg.norm(np.asarray(b, np.float64) - np.asarray(a, np.float64), axis=1)
@@ -434,8 +436,9 @@ def _tri_scaled_pe(pos_in, pos_out, halflen, p_mu, tab, ref, sc, d_stock, sides,
     return pe if times is None else (pe, o[1], o[2])
 
 
-def sector_pe(sw, ctx, idx, pos, p, cfg, dtype, times=None, ref_prism=None):
-    """fom.sector_pe with each sector's own optics (_mode)."""
+def sector_pe(sw, ctx, idx, pos, p, cfg, dtype, times=None, ref_prism=None, n_samples=O.N_SAMPLES):
+    """fom.sector_pe with each sector's own optics (_mode). n_samples: points along each chord (1 for the point
+    deposits of the deadtime design MC)."""
     dg = sw.dg
     pe = np.zeros((len(idx), 2), dtype)
     tm, tv = np.zeros((len(idx), 2)), np.zeros((len(idx), 2))
@@ -451,15 +454,17 @@ def sector_pe(sw, ctx, idx, pos, p, cfg, dtype, times=None, ref_prism=None):
         orient = dg.orient[idx[r, 1]] if dg.orient is not None else np.zeros(len(r), np.int64)
         if mode == "scaled":
             o = O.expected_pe(pos[r, :3], pos[r, 3:], hl, p[idx[r, 0]], ctx.table_for(name), sc.yield_per_mev,
-                              dg.fiber_diameter[s], dg.stock_fiber[s], sides, cfg, dtype, times=times)
+                              dg.fiber_diameter[s], dg.stock_fiber[s], sides, cfg, dtype, times=times,
+                              n_samples=n_samples)
         elif mode == "native":
             o = O.expected_pe_native(pos[r, :3], pos[r, 3:], hl, p[idx[r, 0]], ctx.table_for(name, True),
-                                     sc.yield_per_mev, dg.stock_fiber[s], sides, orient, cfg, dtype, times=times)
+                                     sc.yield_per_mev, dg.stock_fiber[s], sides, orient, cfg, dtype, times=times,
+                                     n_samples=n_samples)
         else:
             if ref_prism is None:
                 raise ValueError("scaled prisms need ref_prism (thickness, width) of the native table set")
             o = _tri_scaled_pe(pos[r, :3], pos[r, 3:], hl, p[idx[r, 0]], ctx.table_for(name, True), ref_prism, sc,
-                               dg.stock_fiber[s], sides, orient, cfg, dtype, times)
+                               dg.stock_fiber[s], sides, orient, cfg, dtype, times, n_samples)
         if times is None:
             pe[r] = o
         else:
@@ -592,9 +597,7 @@ def _score_block(sw, muons, ctx, cfg, dtype, ref_prism, mixed):
     names = dg.sector_names
     _, thr, k = rules(sw, ctx)
     pm, _ = V.p_miss(n, trow, dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, thr, k,
-                     F.finder_config(dg, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows, parent,
-                                     cfg.rect_finder)
-                     if cfg.finder_cuts else None,
+                     F._finder_cfg(dg, ctx, idx[:, 1], cfg, parent) if cfg.finder_cuts else None,
                      V.group_index(names, grp),
                      None if tw is None else F.timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, grp, tw,
                                                              cfg.prism_finder_positions, tkey, cfg.time_window_backend))
@@ -605,9 +608,7 @@ def _score_block(sw, muons, ctx, cfg, dtype, ref_prism, mixed):
         for si, pi in todo.items():          # the sector finder's rule: the parent's k of its layer slots
             k2[si] = k[pi]
         pm2, _ = V.p_miss(n, trow, dg2.sector[idx[:, 1]], dg2.layer[idx[:, 1]], pe, dg2.n_layers, thr, k2,
-                          F.finder_config(dg2, ctx.cuts, idx[:, 1], cfg.prism_finder_positions, cfg.slope_windows, parent,
-                                     cfg.rect_finder)
-                          if cfg.finder_cuts else None,
+                          F._finder_cfg(dg2, ctx, idx[:, 1], cfg, parent) if cfg.finder_cuts else None,
                           V.group_index(names, grp2),
                           None if tw is None else F.timing_config(dg2, ctx.cuts, idx, pos, lines, tm, tvar, grp2, tw,
                                                                   cfg.prism_finder_positions, tkey, cfg.time_window_backend))
@@ -971,7 +972,7 @@ def _common(p):
 
 
 def _setup(a):
-    from . import kit_task as K
+    from . import knobs as K
     ctx = F.Context(lookup_dir=a.lookup_dir, native_lookup_dir=a.native_lookup_dir or None)
     cfg = F.FomConfig(optics=O.OpticsConfig(pe_scale=a.pe_scale),
                       coincidence_groups=K.coincidence_groups(a.coinc_groups, ctx.counters),
