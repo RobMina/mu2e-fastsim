@@ -107,6 +107,15 @@ class TableModel:
         return self._bin(x, y, d)
 
     def _bin(self, x, y, d):
+        """Table bins of the points (cached for the last x, y, d arrays: prob_at and delay_at bin the same points)."""
+        last = self.__dict__.get("_bin_last")
+        if last is not None and last[0] is x and last[1] is y and last[2] is d:
+            return last[3]
+        res = self._bin_eval(x, y, d)
+        self.__dict__["_bin_last"] = (x, y, d, res)
+        return res
+
+    def _bin_eval(self, x, y, d):
         zt = d - self.half[2]
         zlast = 0.5 * (self.ez[-2] + self.ez[-1])
         beyond = zt > zlast
@@ -191,12 +200,12 @@ def capture_factor(t, w, d, d_stock, tab, cfg):
 
 
 def expected_pe(local_in, local_out, halflen, p_mu, table, yield_per_mev, d, d_stock, sides, cfg=OpticsConfig(),
-                dtype=np.float64, times=None):
+                dtype=np.float64, times=None, n_samples=N_SAMPLES):
     """[n, 2] expected PE at the -l end (side 0) and the +l end (side 1), summed over the two fibers, for chords from
     local_in to local_out (counter-local thickness, width, length, mm) of counters with half lengths halflen [n, 3];
     p_mu [n] muon momentum [MeV/c]; sides: the read-out sides (module.readout_sides). Unread sides are 0.
     times: None, or a DELAY_STATS key: also return the photon arrival time at each end relative to the chord's entry
-    (arrival_moments): (pe, t [n, 2], var [n, 2])."""
+    (arrival_moments): (pe, t [n, 2], var [n, 2]). n_samples: points per chord (1 for a point deposit)."""
     local_in, local_out = np.asarray(local_in, dtype), np.asarray(local_out, dtype)
     halflen = np.asarray(halflen, dtype)
     n = len(local_in)
@@ -209,8 +218,8 @@ def expected_pe(local_in, local_out, halflen, p_mu, table, yield_per_mev, d, d_s
     core_t = halflen[:, 0] - COATING[0]
     core_w = halflen[:, 1] - COATING[1]
     cap = capture_factor(2 * float(halflen[0, 0]), 2 * float(halflen[0, 1]), d, d_stock, table, cfg)
-    scale = nphot * dtype(cap * pe_per_arrival() * cfg.pe_scale * cfg.aging) / N_SAMPLES
-    f = (np.arange(N_SAMPLES, dtype=dtype) + 0.5) / N_SAMPLES
+    scale = nphot * dtype(cap * pe_per_arrival() * cfg.pe_scale * cfg.aging) / n_samples
+    f = (np.arange(n_samples, dtype=dtype) + 0.5) / n_samples
     pts = local_in[:, None, :] + (local_out - local_in)[:, None, :] * f[None, :, None]   # [n, K, 3]
     inside = (np.abs(pts[..., 0]) < core_t[:, None]) & (np.abs(pts[..., 1]) < core_w[:, None])
     xt = pts[..., 0] * (table.half[0] / core_t[:, None])
@@ -257,7 +266,7 @@ def arrival_moments(table, xt, yts, pts, local_in, local_out, halflen, inside, s
     n = len(pts)
     t_out, v_out = np.zeros((n, 2)), np.zeros((n, 2))
     path = np.linalg.norm(np.asarray(local_out, np.float64) - np.asarray(local_in, np.float64), axis=1)
-    f = (np.arange(N_SAMPLES) + 0.5) / N_SAMPLES
+    f = (np.arange(pts.shape[1]) + 0.5) / pts.shape[1]
     tof = (path[:, None] * f[None, :]) / C_MM_NS                                         # [n, K]
     for side in sides:
         dist = (pts[..., 2] + halflen[:, None, 2]) if side == 0 else (halflen[:, None, 2] - pts[..., 2])
@@ -318,7 +327,7 @@ def check_native_table(table, halflen, triangle):
 
 
 def expected_pe_native(local_in, local_out, halflen, p_mu, table, yield_per_mev, d_stock, sides, orient,
-                       cfg=OpticsConfig(), dtype=np.float64, times=None):
+                       cfg=OpticsConfig(), dtype=np.float64, times=None, n_samples=N_SAMPLES):
     """expected_pe with the counter's own table (``table_mode`` "native", module docstring). orient [n]: 0 for
     rectangles (two fibers, the table frame is the counter frame), +1 / -1 for triangular prisms (one fiber; table
     x = orient u + T / 6, |y|). Points in the coating give no light. times: as expected_pe."""
@@ -334,8 +343,8 @@ def expected_pe_native(local_in, local_out, halflen, p_mu, table, yield_per_mev,
     path = np.linalg.norm(local_out - local_in, axis=1)
     dedx = eloss.dedx_restricted(materials.POLYSTYRENE, np.asarray(p_mu, np.float64), np.inf)
     nphot = (native_yield(yield_per_mev, d_stock, cfg) * cfg.photon_yield_scale * dedx * path).astype(dtype)
-    scale = nphot * dtype(pe_per_arrival() * cfg.pe_scale * cfg.aging * cfg.native_model_scale) / N_SAMPLES
-    f = (np.arange(N_SAMPLES, dtype=dtype) + 0.5) / N_SAMPLES
+    scale = nphot * dtype(pe_per_arrival() * cfg.pe_scale * cfg.aging * cfg.native_model_scale) / n_samples
+    f = (np.arange(n_samples, dtype=dtype) + 0.5) / n_samples
     pts = local_in[:, None, :] + (local_out - local_in)[:, None, :] * f[None, :, None]   # [n, K, 3]
     if tri:
         t, w = 2 * halflen[:, None, 0], 2 * halflen[:, None, 1]

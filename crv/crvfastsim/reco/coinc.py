@@ -122,8 +122,80 @@ def _type_limits(G, cfg):
     return out
 
 
+DENSE_CLUSTER_MAX = 6000   # _find_clusters: hits up to which the adjacency is one dense (boolean) matrix
+ADJ_BLOCK = 512            # _find_clusters: rows of the adjacency built at a time
+
+
 def _find_clusters(hits, max_dt, opposite=False, dt_opp=0.0):
-    """Stock findClusters on a list of hit dicts (order matters)."""
+    """Stock findClusters on a list of hit dicts (order matters): the same clusters, members in the same order, as
+    the loop reference _find_clusters_ref. The link test (|dx| <= max(maxd) and |dt| < max_dt, + dt_opp across
+    sides) is one adjacency matrix; clusters are its connected components, ordered by their first hit, and the member
+    order of the reference's repeated passes is replayed per component (_scan_order)."""
+    hits = list(hits)
+    n = len(hits)
+    if n < 3 or n > DENSE_CLUSTER_MAX:
+        return _find_clusters_ref(hits, max_dt, opposite, dt_opp)
+    x = np.array([h["x"] for h in hits], float)
+    t = np.array([h["t"] for h in hits], float)
+    md = np.array([h["maxd"] for h in hits], float)
+    side = np.array([h["side"] for h in hits]) if opposite else None
+    adj = np.empty((n, n), bool)
+    for a in range(0, n, ADJ_BLOCK):                # row blocks: float temporaries stay [ADJ_BLOCK, n]
+        r = slice(a, min(a + ADJ_BLOCK, n))
+        blk = np.abs(x[r, None] - x[None, :]) <= np.maximum(md[r, None], md[None, :])
+        dtb = np.abs(t[r, None] - t[None, :])
+        if opposite:
+            blk &= np.where(side[r, None] != side[None, :], dtb < max_dt + dt_opp, dtb < max_dt)
+        else:
+            blk &= dtb < max_dt
+        adj[r] = blk
+    from scipy.sparse.csgraph import connected_components
+    _, lab = connected_components(adj, directed=False)
+    by = np.argsort(lab, kind="stable")             # hits of each component, in collection order
+    cuts = np.flatnonzero(np.diff(lab[by])) + 1
+    comps = sorted(np.split(by, cuts), key=lambda g: g[0])   # clusters in the order of their first hit
+    clusters = []
+    for idx in comps:
+        if len(idx) <= 2:                           # one hit, or two linked hits: collection order
+            clusters.append([hits[i] for i in idx])
+            continue
+        clusters.append([hits[i] for i in idx[_scan_order(adj[np.ix_(idx, idx)])]])
+    return clusters
+
+
+def _scan_order(A):
+    """Member order of the reference scan on one connected component (adjacency A, hits in collection order): the
+    first hit, then per pass the remaining hits that link to an earlier member or, scanning forward, to a hit that
+    joined earlier in the same pass, each pass in collection order."""
+    m = len(A)
+    member = np.zeros(m, bool)
+    member[0] = True
+    rem = ~member
+    order = [np.array([0])]
+    pos = np.arange(m)
+    while rem.any():
+        r = np.flatnonzero(rem)
+        joined = np.zeros(m, bool)
+        joined[r[A[np.ix_(r, np.flatnonzero(member))].any(1)]] = True
+        while True:                                 # forward closure within the pass
+            cand = np.flatnonzero(rem & ~joined)
+            jj = np.flatnonzero(joined)
+            if not len(cand) or not len(jj):
+                break
+            new = cand[(A[np.ix_(cand, jj)] & (jj[None, :] < pos[cand][:, None])).any(1)]
+            if not len(new):
+                break
+            joined[new] = True
+        if not joined.any():                        # cannot happen inside a component
+            raise RuntimeError("findClusters replay: a component did not grow")
+        order.append(np.flatnonzero(joined))
+        member |= joined
+        rem &= ~joined
+    return np.concatenate(order)
+
+
+def _find_clusters_ref(hits, max_dt, opposite=False, dt_opp=0.0):
+    """Stock findClusters on a list of hit dicts (order matters): the loop reference."""
     hits = list(hits)
     clusters = []
     while hits:
@@ -207,6 +279,38 @@ def _check_coincidence(cluster, cfg):
     return [keep[k] for k in sorted(keep)]   # stock: a set ordered by the pulse Ptr (collection index)
 
 
+def _combos(by_layer, n, T, max_dt, chunk):
+    """[m, n] hit-index combinations (one hit per layer, n distinct layers) that can pass the time cut, in blocks of at
+    most `chunk` rows. A passing combination spans at most max_dt, so it lies inside one of the windows
+    [k max_dt, (k + 2) max_dt); dense layer sets are split into those windows (a combination may come out of two
+    windows: callers take maxima, so repeats change nothing). Memory stays bounded whatever the occupancy (the full
+    grid of a busy 4-layer group is 1e9 rows)."""
+    for layers in combinations(range(N_LAYERS), n):
+        sets = [np.array(by_layer[l], np.int64) for l in layers]
+        if any(len(q) == 0 for q in sets):
+            continue
+        if np.prod([len(q) for q in sets], dtype=float) <= chunk or not np.isfinite(max_dt) or max_dt <= 0:
+            blocks = [sets]
+        else:
+            tt = np.concatenate([T[q] for q in sets])
+            tt = tt[np.isfinite(tt)]
+            if not len(tt):
+                continue
+            k0, k1 = int(np.floor(tt.min() / max_dt)), int(np.floor(tt.max() / max_dt))
+            blocks = []
+            for k in range(k0, k1 + 1):
+                lo, hi = k * max_dt, (k + 2) * max_dt
+                b = [q[(T[q] >= lo) & (T[q] < hi)] for q in sets]
+                if all(len(q) for q in b):
+                    blocks.append(b)
+        for b in blocks:
+            shape = tuple(len(q) for q in b)
+            total = int(np.prod(shape, dtype=np.int64))
+            for a in range(0, total, chunk):
+                idx = np.unravel_index(np.arange(a, min(a + chunk, total)), shape)
+                yield np.stack([q[i] for q, i in zip(b, idx)], -1)
+
+
 def _check_coincidence_vec(cluster, cfg, chunk=2_000_000):
     """_check_coincidence with numpy broadcasting over the layer combinations (uniform cuts in the cluster only)."""
     c = cluster[0]["cuts"]
@@ -218,32 +322,26 @@ def _check_coincidence_vec(cluster, cfg, chunk=2_000_000):
     by_layer = [[i for i, h in enumerate(cluster) if h["layer"] == l] for l in range(N_LAYERS)]
     X = np.array([h["x"] for h in cluster]); Y = np.array([h["y"] for h in cluster]); T = np.array([h["t"] for h in cluster])
     wid = np.full(len(cluster), -np.inf)
-    for layers in combinations(range(N_LAYERS), n):
-        sets = [np.array(by_layer[l], np.int64) for l in layers]
-        if any(len(q) == 0 for q in sets):
+    for cb in _combos(by_layer, n, T, c.max_dt, chunk):
+        x, y, t = X[cb], Y[cb], T[cb]
+        ok = ~(t.max(1) - t.min(1) > c.max_dt)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sl = (x[:, 1:] - x[:, :-1]) / (y[:, 1:] - y[:, :-1])
+        ok &= ~((sl < c.min_slope) | (sl > c.max_slope)).any(1)
+        if n > 2:
+            ok &= ~(np.abs(sl[:, 0] - sl[:, 1]) > c.max_slope_diff)
+        if n > 3:
+            ok &= ~((np.abs(sl[:, 0] - sl[:, 2]) > c.max_slope_diff) | (np.abs(sl[:, 1] - sl[:, 2]) > c.max_slope_diff))
+        cb, x = cb[ok], x[ok]
+        if not len(cb):
             continue
-        grid = np.stack(np.meshgrid(*sets, indexing="ij"), -1).reshape(-1, n)
-        for a in range(0, len(grid), chunk):
-            cb = grid[a:a + chunk]
-            x, y, t = X[cb], Y[cb], T[cb]
-            ok = ~(t.max(1) - t.min(1) > c.max_dt)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                sl = (x[:, 1:] - x[:, :-1]) / (y[:, 1:] - y[:, :-1])
-            ok &= ~((sl < c.min_slope) | (sl > c.max_slope)).any(1)
-            if n > 2:
-                ok &= ~(np.abs(sl[:, 0] - sl[:, 1]) > c.max_slope_diff)
-            if n > 3:
-                ok &= ~((np.abs(sl[:, 0] - sl[:, 2]) > c.max_slope_diff) | (np.abs(sl[:, 1] - sl[:, 2]) > c.max_slope_diff))
-            cb, x = cb[ok], x[ok]
-            if not len(cb):
-                continue
-            o = np.argsort(x, axis=1, kind="stable")
-            xs, hs = np.take_along_axis(x, o, 1), np.take_along_axis(cb, o, 1)
-            gap = np.diff(xs, axis=1)
-            w = np.zeros_like(xs)
-            w[:, 1:] = gap
-            w[:, :-1] = np.maximum(w[:, :-1], gap)
-            np.maximum.at(wid, hs.ravel(), w.ravel())
+        o = np.argsort(x, axis=1, kind="stable")
+        xs, hs = np.take_along_axis(x, o, 1), np.take_along_axis(cb, o, 1)
+        gap = np.diff(xs, axis=1)
+        w = np.zeros_like(xs)
+        w[:, 1:] = gap
+        w[:, :-1] = np.maximum(w[:, :-1], gap)
+        np.maximum.at(wid, hs.ravel(), w.ravel())
     out = []
     for i in np.flatnonzero(wid > -np.inf):
         hh = dict(cluster[i])
@@ -286,9 +384,36 @@ def _attach_opposite_side_pulses(clusters, hits, max_dt):
         clusters[cluster].append(hits[candidate])
 
 
-def find_event(pulses, G, status, cfg=FinderConfig(), vectorized=False):
+def _pe_filter_vec(H, side, chunk=4_000_000):
+    """The hits of one side of H that pass the adjacent-counter PE threshold (vectorised twin of the loop in
+    find_event, same result: each sum adds the same PE values in the same collection order)."""
+    sel = [h for h in H if h["side"] == side]
+    if not sel:
+        return []
+    lay = np.array([h["layer"] for h in sel])
+    cnt = np.array([h["counter"] for h in sel])
+    t = np.array([h["t"] for h in sel])
+    pe = np.array([h["pe"] for h in sel])
+    mdt = np.array([h["cuts"].max_dt_adjacent for h in sel])
+    thr = np.array([h["cuts"].pe_threshold for h in sel])
+    n = len(sel)
+    keep = np.zeros(n, bool)
+    step = max(1, chunk // n)
+    for a in range(0, n, step):
+        b = min(a + step, n)
+        near = (lay[None, :] == lay[a:b, None]) & (np.abs(t[None, :] - t[a:b, None]) <= mdt[a:b, None])
+        d = cnt[None, :] - cnt[a:b, None]
+        # sequential (cumulative) sums in collection order: x + 0.0 is exact, so the last element is the loop's sum
+        sums = [np.cumsum(np.where(near & (d == k), pe[None, :], 0.0), axis=1)[:, -1] for k in (0, -1, 1)]
+        same, adj1, adj2 = sums
+        keep[a:b] = (same + adj1 >= thr[a:b]) | (same + adj2 >= thr[a:b])
+    return [h for h, k in zip(sel, keep) if k]
+
+
+def find_event(pulses, G, status, cfg=FinderConfig(), vectorized=False, types=None):
     """pulses: dict of arrays for ONE event in collection order (idx, bar, sipm, time, pe, seq). Returns cluster rows.
-    vectorized: numpy-broadcast combination check (same result; for the large events the JAX twin hands back)."""
+    vectorized: numpy-broadcast PE filter and combination check (same result; for the large events the JAX twin hands
+    back). types: only these sector types (the finder is independent per sector type); None for all."""
     check = _check_coincidence_vec if vectorized else _check_coincidence
     lim = _type_limits(G, cfg)
     hits = {}
@@ -301,6 +426,8 @@ def find_event(pulses, G, status, cfg=FinderConfig(), vectorized=False):
         if name not in cfg.cuts:
             continue
         t_type = int(G.sector_type[s])
+        if types is not None and t_type not in types:
+            continue
         sipm = int(pulses["sipm"][i])
         side = sipm % 2
         t = float(pulses["time"][i])
@@ -325,6 +452,12 @@ def find_event(pulses, G, status, cfg=FinderConfig(), vectorized=False):
         coinc = []
         filtered = []
         for side in (0, 1):
+            if vectorized:
+                filt = _pe_filter_vec(H, side)
+                filtered.extend(filt)
+                for cl in _find_clusters(filt, L["max_dt"]):
+                    coinc += check(cl, cfg)
+                continue
             filt = []
             for h in H:
                 if h["side"] != side:

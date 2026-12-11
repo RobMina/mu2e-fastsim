@@ -109,6 +109,26 @@ def test_straight_replicas_reproduce_the_swap_score(counters, dtype):
     assert b["n_affected"] >= a["n_affected"]
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_replica_subset_rescore_equals_full_with_the_time_window(counters, dtype):
+    """Distinct replica lines with the time window on: the swap's affected-subset rescore reproduces the full one, so
+    the keyed samples follow each replica line (sub_rep), not its position in the batch."""
+    mu = _muons(3000)
+    ctx = _ctx(counters)
+    rp = _straight(mu, np.arange(1, 3000, 4))
+    d = rp.direction + np.random.default_rng(7).normal(0.0, 0.01, rp.direction.shape)
+    rp.direction = d / np.linalg.norm(d, axis=1, keepdims=True)
+    mb = _with(mu, rp)
+    tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 0.5), ("B", 0.5)))
+    cfg = F.FomConfig(finder_cuts=False, time_window=tw)
+    nom = S.nominal(mb, ctx, cfg, dtype)
+    sw = {("A", 1): S.Replacement(n_layers=8, stack="split", coincidence_layers=6)}
+    a = S.evaluate(sw, mb, ctx, cfg, dtype, nom=nom)
+    b = S.evaluate(sw, mb, ctx, cfg, dtype, nom=nom, full=True)
+    assert 0 < a["n_affected"] < b["n_affected"]
+    for k in ("inefficiency", "delta_inefficiency"):
+        assert a[k] == pytest.approx(b[k], rel=1e-12, abs=1e-15), k
+
 def test_cut_replicas_stop_and_weigh(counters):
     """A replica that ends before the CE-like region stops its muon's share (its line enters the region)."""
     dg0 = M.build(M.Design(), counters)
@@ -479,14 +499,14 @@ FOM_KEYS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncover
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("timing", [False, True])
+@pytest.mark.parametrize("timing", [False, True, "auto"])
 def test_blocks_do_not_change_the_score(counters, dtype, timing):
     """Scoring in muon blocks (FomConfig.block_muons) gives the one-call figures of merit and per-muon P_miss exactly:
     straight lines, and replicas with straight blocks among them; with and without the time window."""
     mu, mb = _half_scattered(counters)
     ctx = _ctx(counters)
     tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 2.0), ("B", 2.0))) if timing else None
-    one = F.FomConfig(time_window=tw, time_window_backend="numpy", block_muons=0)
+    one = F.FomConfig(time_window=tw, time_window_backend="auto" if timing == "auto" else "numpy", block_muons=0)
     sw = {("A", 1): S.Replacement(n_layers=8, stack="split", coincidence_layers=6)}
     dg0 = M.build(M.Design(), ctx.counters, {nm: s.yield_per_mev for nm, s in ctx.sectors.items()})
     sw0 = S.Swapped(dg0, {}, np.zeros(0, np.int64), np.zeros(0, np.int64))

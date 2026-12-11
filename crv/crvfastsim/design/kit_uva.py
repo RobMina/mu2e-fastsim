@@ -61,6 +61,13 @@ def validate(params: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("crv_design: interlock must be 0, 1 or empty")
     if p["interlock"] not in ("", 0, 0.0) and (p["profile"] != "triangle" or p["tilt_deg"] not in ("", 0, 0.0)):
         raise ValueError("crv_design: interlock needs profile triangle and no tilt")
+    shifts = [k for k in kit_task.SHIFT_KNOBS if p[k] != ""]
+    if shifts and len(shifts) != len(kit_task.SHIFT_KNOBS):
+        raise ValueError(f"crv_design: set all of {kit_task.SHIFT_KNOBS} or none")
+    if shifts and p["layer_offset"] != "":
+        raise ValueError("crv_design: give layer_offset or layer_shift_1..3, not both")
+    if shifts and p["n_layers"] not in ("", 4, 4.0):
+        raise ValueError("crv_design: layer_shift_1..3 describe 4-layer modules")
     if p["time_window"] not in ("",) + kit_task.TIME_WINDOWS:
         raise ValueError(f"crv_design: time_window must be one of {kit_task.TIME_WINDOWS} or empty")
     if not p["time_window"] and any(p[k] != "" for k in kit_task.WINDOW_SECTORS):
@@ -140,8 +147,12 @@ class CrvDesignJob:
     def resources(p):
         if p.get("swap_modules"):
             base = kit_task.RESOURCES_TRIANGLE if p.get("rep_profile") == "triangle" else kit_task.RESOURCES_SWAP
+        elif p["profile"] == "triangle":
+            base = kit_task.RESOURCES_TRIANGLE
+        elif p.get("place_policy") or p.get("time_window"):
+            base = kit_task.RESOURCES_PLACED
         else:
-            base = kit_task.RESOURCES_TRIANGLE if p["profile"] == "triangle" else kit_task.RESOURCES
+            base = kit_task.RESOURCES
         if kit_task.below_replicas_on(p):
             base = kit_task.below_resources(p, base)
         return Resources(**base)
