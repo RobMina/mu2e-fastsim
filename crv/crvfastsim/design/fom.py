@@ -244,10 +244,10 @@ def finder_config(dg, cuts, bars, prism_positions="weighted", slope_windows=(), 
                 min_pe=np.array([cuts[n].min_cluster_pes for n in names], float))
 
 
-def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None):
+def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None, n_samples=O.N_SAMPLES):
     """Expected PE [m, 2] for the crossing rows (idx [m, 2] track, bar; pos [m, 6] local in/out). times: None, or an
     optics.DELAY_STATS key: (pe, t [m, 2], var [m, 2]) with the photon arrival time per end from the muon's entry
-    into the counter (optics.arrival_moments)."""
+    into the counter (optics.arrival_moments). n_samples: points per chord (optics.expected_pe)."""
     pe = np.zeros((len(idx), 2), dtype)
     tm, tv = np.zeros((len(idx), 2)), np.zeros((len(idx), 2))
     sec = dg.sector[idx[:, 1]]
@@ -262,11 +262,11 @@ def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None):
             orient = dg.orient[idx[r, 1]] if dg.orient is not None else np.zeros(len(r), np.int64)
             o = O.expected_pe_native(pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab,
                                      sc.yield_per_mev, dg.stock_fiber[s], M.readout_sides(sc.reflector), orient,
-                                     cfg, dtype, times=times)
+                                     cfg, dtype, times=times, n_samples=n_samples)
         else:
             o = O.expected_pe(pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab, sc.yield_per_mev,
                               dg.fiber_diameter[s], dg.stock_fiber[s], M.readout_sides(sc.reflector), cfg, dtype,
-                              times=times)
+                              times=times, n_samples=n_samples)
         if times is None:
             pe[r] = o
         else:
@@ -575,7 +575,11 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     if parent is not None:                             # placed layouts: fillers belong to their parent sector
         ly0 = ly0[[list(dg0.sector_names).index(parent[n]) for n in names]]
         terms = _merge_fillers(terms, parent)
-    dt = DT.evaluate(terms, terms0, cfg.deadtime, calibration)
+    try:                                               # deadtime groups by crs.sectorType of the stock counters
+        tgroups = DT.type_groups(ctx.counters) if calibration is not None and ctx.counters else None
+    except (KeyError, OSError, FileNotFoundError):
+        tgroups = None
+    dt = DT.evaluate(terms, terms0, cfg.deadtime, calibration, groups=tgroups)
     # cost
     refl = {nm: ctx.sectors[nm].reflector for nm in names}
     dens = materials.get(dg.absorber_material).rho
@@ -592,7 +596,7 @@ def _score(design, dg, dg0, muons, ctx, cfg, calibration, dtype, t0, groups=None
     if cfg.optics.table_mode == "native":
         out["native_table_substitutions"] = dict(ctx.native_substitutions)
         out["profile"] = design.profile
-    for k_ in ("deadtime", "deadtime_sector", "calibration_source"):
+    for k_ in ("deadtime", "deadtime_sector", "deadtime_group", "k_source", "calibration_source"):
         if k_ in dt:
             out[k_] = dt[k_]
     return out

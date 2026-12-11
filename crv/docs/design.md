@@ -199,6 +199,21 @@ absorber transmission for 1 MeV photons). A higher PE threshold lowers the singl
 (`{"source": ..., "deadtime": {sector: fraction}}` or `{"total": fraction}`) holds the stock nominal deadtime; it is
 an input, not part of this repository.
 
+Calibration schema 2 holds the measured stock deadtime per sector at several k (from the stock ladder,
+`crvfastsim.deadtime`, see `deadtime-mc.md`):
+
+```json
+{"source": "...", "rung": "standard",
+ "sector": {"U": {"k": {"2": 0.10, "3": 0.095, "4": 0.094}, "f_acc": 0.5}, "...": {}}}
+```
+
+A design with the stock layer count takes the measured value at its own k directly (`k_source` "measured"; only
+volume, light-yield, area and absorber terms then scale); a new layer count is carried from the stock k by the
+accidental combinatorics (`k_source` "extrapolated"). With a calibration the result also has `deadtime_group`: the
+sector-type groups R, L, T, E, U, D, C (`crs.sectorType` 1-7 of the counters file, `deadtime.type_groups`; placed
+filler and segment sectors carry their parent's type), each the Poisson union of its sectors. Layouts without
+`crs.sectorType` fall back to the sector name's leading letter.
+
 ## Placement in the detector envelope (`layout.py`, `envelope.py`, `placement.py`)
 
 By default `fom.evaluate` re-tiles every sector on its stock position (`module.build`) and ignores everything around
