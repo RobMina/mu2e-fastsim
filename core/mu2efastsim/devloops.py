@@ -49,12 +49,15 @@ the user put in XLA_FLAGS for either flag is left alone (except the CE-chain com
 
 XLA reads XLA_FLAGS when JAX creates its first backend. `apply()` runs when the `mu2efastsim` package is imported (as
 for determinism.py): it appends a flag only when its setting is forced on (1). A workflow entry point then calls
-`select(workflow)` before it creates a JAX backend (mu2efastsim.bench does, from --workflow; beamfastsim.cetracker
-for W2; beamfastsim.tsdevice for W1; mixing.device_backend for W6). The first select of a process decides; a later
+`select(workflow)` before it creates a JAX backend (mu2efastsim.bench does, from --workflow or a forced option;
+without either the entry point's own select decides; beamfastsim.cetracker for W2; beamfastsim.tsdevice for W1;
+mixing.device_backend for W6). The first select of a process decides; a later
 one changes a setting only with an explicit argument. A select after a JAX backend exists cannot change anything: it
 is recorded as `late`, with a warning when it would have. `state()` and `concurrency_state()` (recorded by
-`precision.provenance()` and the bench report) give the setting, the workflow, what decided it and the flag value XLA
-sees. Standard library only.
+`precision.provenance()` and the bench report) give the setting, the workflow, what decided it (workflow, setting,
+flag, or user when a user XLA_FLAGS value stands) and the flag value XLA sees. The tokens added here are listed in
+HEPSIMKERNELS_DEVLOOPS_OWN, which child processes inherit with XLA_FLAGS: a child records them as flag_source
+"inherited" and can reselect them for its own workflow (they are not the user's). Standard library only.
 
 This module registers WORKFLOWS below and the CE chain (W2-W4) as hepsimkernels.devloops.EXCLUSIVE, then aliases
 itself to that module (one state per process); CE_CHAIN is the set of those workflows.
@@ -77,7 +80,8 @@ WORKFLOWS = {
     "W7": (False, False),
     "W8": (True, False),
 }
-# workflows that run the CE chain, which hangs with device loops and concurrency both on
+# workflows that run the CE chain, which hangs with device loops and concurrency both on (a fixed set: EXCLUSIVE is
+# registered from it below)
 CE_CHAIN = {"W2", "W3", "W4"}
 
 _module.register(WORKFLOWS, {w: "the CE chain" for w in sorted(CE_CHAIN)})
