@@ -34,7 +34,8 @@ def merge_receipts(records):
             raise ValueError("native generator merge: invalid generator receipt")
         if receipt["generator"] == DEVICE_GENERATOR and not (
                 valid_sampling(receipt.get("sampling"), sea_level)
-                and valid_device_receipt(receipt, capacities=("particle_capacity", "selected_capacity"))):
+                and valid_device_receipt(receipt, capacities=("particle_capacity", "selected_capacity"),
+                                         devices=("cuda:", "gpu:"))):
             raise ValueError("native generator merge: invalid device sampling provenance")
         count, seed, live = (receipt.get(k) for k in ("accepted_events", "seed", "live_seconds"))
         if (not _integer(count, 1, 2**20 - 1) or not _integer(seed, 0, 2**64 - 1)

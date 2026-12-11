@@ -45,7 +45,8 @@ def test_world_edges_follow_the_config():
 def _main_statistics(native, stock, exact_counts=True):
     """The statistics block of cry_validate.compare at main 6bdf5392, verbatim, before it moved to cryjax.compare,
     except the particle count of the >=20 gate: ``exact_counts`` sums each shard's normalised count times its own
-    events (the declared fix); False keeps main's mean x total events, wrong for unequal shard sizes."""
+    events, rounded to the integer it is (the declared fix); False keeps main's mean x total events, wrong for
+    unequal shard sizes and, by float rounding, at exactly 20 particles."""
     keys = sorted(set.intersection(*[set(row["metrics"]) for row in stock + native]))
     metrics = {}
     for key in keys:
@@ -76,10 +77,10 @@ def _main_statistics(native, stock, exact_counts=True):
             b = np.array([row["histograms"][key]["counts_per_event"] for row in stock])
             va, vb = a.var(axis=0, ddof=1)/len(a), b.var(axis=0, ddof=1)/len(b)
             if exact_counts:
-                na = np.sum([np.asarray(x["histograms"][key]["counts_per_event"], dtype=float)*x["events"]
-                             for x in native], axis=0)
-                nb = np.sum([np.asarray(x["histograms"][key]["counts_per_event"], dtype=float)*x["events"]
-                             for x in stock], axis=0)
+                na = np.rint(np.sum([np.asarray(x["histograms"][key]["counts_per_event"], dtype=float)*x["events"]
+                                     for x in native], axis=0))
+                nb = np.rint(np.sum([np.asarray(x["histograms"][key]["counts_per_event"], dtype=float)*x["events"]
+                                     for x in stock], axis=0))
             else:
                 na, nb = a.mean(axis=0)*sum(x["events"] for x in native), b.mean(axis=0)*sum(x["events"] for x in stock)
             populated = (na >= 20) & (nb >= 20) & ((va+vb) > 0)
@@ -103,13 +104,13 @@ def _main_statistics(native, stock, exact_counts=True):
     return metrics, hist, spectra
 
 
-def _shards(seed, k, shift=0.0):
+def _shards(seed, k, shift=0.0, events=None):
     """Shard summaries in _summarise's layout: unequal event counts, sparse bins near the 20-particle threshold,
     an empty bin and a constant bin (zero spread)."""
     rng = np.random.default_rng(seed)
     out = []
     for _ in range(k):
-        n = int(rng.integers(300, 900))
+        n = events or int(rng.integers(300, 900))
         hist = {}
         for name, lam in (("13:ke", np.r_[np.linspace(.5, 3, 20), [0.0, 0.004, 0.006]]),
                           ("22:t", np.linspace(.01, .2, 12)), ("multiplicity", np.array([.9, .08, .02]))):
@@ -134,15 +135,17 @@ def test_statistics_identical_to_main(k_native, k_stock, shift):
 
 
 def test_one_stock_shard_has_no_spectrum_tests():
-    """The one declared difference: several generated shards against ONE stock shard. Main ran the Welch block anyway
-    (NaN stock spread: every bin untested, NaN difference errors); now the spectra are skipped and the errors None."""
+    """Declared difference (a): several generated shards against ONE stock shard. Main ran the Welch block anyway, with
+    NaN stock spread (every bin untested, NaN difference errors); now the same report with the errors None."""
     from mu2efastsim.cry_validate import _statistics
     native, stock = _shards(1, 3), _shards(2, 1)
     metrics, hist, spectra = _statistics(native, stock)
     old = _main_statistics(native, stock)
-    assert metrics == old[0] and spectra == {}
+    assert json.dumps(metrics) == json.dumps(old[0]) and json.dumps(spectra) == json.dumps(old[2])
     assert all(old[2][k]["tested_bins"] == 0 for k in old[2] if k != "family_summary")
-    assert all(h["difference_se"] is None for h in hist.values())
+    for key, h in hist.items():
+        assert h["difference_se"] is None and all(np.isnan(old[1][key]["difference_se"]))
+        assert json.dumps({**h, "difference_se": 0}) == json.dumps({**old[1][key], "difference_se": 0})
 
 
 def test_unequal_shards_count_each_at_its_own_size():
@@ -159,3 +162,20 @@ def test_unequal_shards_count_each_at_its_own_size():
     assert spectra["h"]["tested_bins"] == 0 and hist["h"]["tested_bins"] == []
     assert _main_statistics(native, stock, exact_counts=False)[2]["h"]["tested_bins"] == 1
     assert json.dumps((metrics, hist, spectra)) == json.dumps(_main_statistics(native, stock))
+
+
+
+def test_equal_shards_match_main_up_to_threshold_rounding():
+    """Equal shard sizes against main as it is (mean x total events): identical, except a bin whose count is exactly
+    20 particles, which main's float product can put just below the gate (declared difference (b))."""
+    from mu2efastsim.cry_validate import _statistics
+    for seed, (kn, ks) in enumerate(((2, 2), (4, 3), (6, 5))):
+        native, stock = _shards(10 + seed, kn, events=500), _shards(20 + seed, ks, events=500)
+        new, old = _statistics(native, stock), _main_statistics(native, stock, exact_counts=False)
+        moved = {(k, b) for k in new[1] for b in set(new[1][k]["tested_bins"]) ^ set(old[1][k]["tested_bins"])}
+        for key, b in moved:
+            counts = [sum(r["histograms"][key]["counts_per_event"][b]*r["events"] for r in arm)
+                      for arm in (native, stock)]
+            assert any(abs(c - 20) < 1e-6 for c in counts) and all(round(c) >= 20 for c in counts)
+        if not moved:
+            assert json.dumps(new) == json.dumps(old)

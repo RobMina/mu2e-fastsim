@@ -134,13 +134,15 @@ def _statistics(native, stock):
     """(metrics, histograms, spectra) of the generated (native/device) shards against the stock shards, in this
     report's layout, from cryjax.compare: shard-mean ratios (errors None for one shard) and, with two or more shards
     per arm, per-bin Welch tests (bins with >= 20 particles per arm: each shard's count per event times its events,
-    summed) with a Bonferroni family over all tested bins."""
+    summed) with a Bonferroni family over all tested bins. Several generated shards against one stock shard keep the
+    spectrum entries (no tested bins, the L1 difference) with difference errors None."""
     from cryjax.compare import compare_metrics, compare_spectra
     metrics = {key: {"native": m["a"], "stock": m["b"], "native_se": m["a_se"], "stock_se": m["b_se"],
                      "ratio": m["ratio"], "ratio_se": m["ratio_se"]}
                for key, m in compare_metrics(native, stock).items()}
     hkeys = sorted(set.intersection(*[set(row["histograms"]) for row in stock + native]))
-    tests, family = (compare_spectra(native, stock, min_count=20, normalized="counts_per_event", size="events")
+    # the counts are integers rebuilt from counts per event (float rounding either side): the gate at 19.5 is >= 20
+    tests, family = (compare_spectra(native, stock, min_count=19.5, normalized="counts_per_event", size="events")
                      if len(native) > 1 and len(stock) > 1 else (None, None))
     hist, spectra = {}, {}
     for key in hkeys:
@@ -148,6 +150,11 @@ def _statistics(native, stock):
             mean = {arm: np.array([row["histograms"][key]["counts_per_event"] for row in rows]).mean(axis=0).tolist()
                     for arm, rows in (("native", native), ("stock", stock))}
             hist[key] = {"edges": stock[0]["histograms"][key]["edges"], **mean, "difference_se": None}
+            if len(native) > 1:          # one stock shard: no spread, so no tested bins; the shape difference stays
+                hist[key].update(tested_bins=[], welch_pvalues=[])
+                l1 = float(np.abs(np.array(mean["native"]) - np.array(mean["stock"])).sum())
+                spectra[key] = {"tested_bins": 0, "max_abs_t": None, "min_unadjusted_p": None,
+                                "per_event_L1_difference": l1, "bonferroni_min_p": None}
             continue
         t = tests[key]
         hist[key] = {"edges": stock[0]["histograms"][key]["edges"], "native": t["a"], "stock": t["b"],
@@ -159,6 +166,8 @@ def _statistics(native, stock):
     if family is not None:
         spectra["family_summary"] = {"tested_bins": family["tested_bins"],
                                      "minimum_bonferroni_p": family["bonferroni_min_p"], "method": METHOD}
+    elif len(native) > 1:
+        spectra["family_summary"] = {"tested_bins": 0, "minimum_bonferroni_p": None, "method": METHOD}
     return metrics, hist, spectra
 
 

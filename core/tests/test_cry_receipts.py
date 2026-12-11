@@ -75,3 +75,33 @@ def test_device_receipts_do_not_merge_with_cpu_generator():
     del first["native_generator"]["sampling"]
     with pytest.raises(ValueError, match="sampling provenance"):
         merge_receipts([first])
+
+
+def _device_record():
+    from mu2efastsim.cry_receipts import DEVICE_GENERATOR
+    first = record()
+    first["native_generator"].update(
+        generator=DEVICE_GENERATOR, rng="jax threefry2x32", device="cuda:0", particle_capacity=400000,
+        selected_capacity=8192,
+        sampling={"table_sha256": "b5227d8c1d38ab249a3b238456a67a60c9a9a5b6f91f748562f4a517390dca75",
+                  "subbox_m": 300., "date": "2021-06-21", "latitude": 41.8, "lifetime_s": 5e-8})
+    return first
+
+
+@pytest.mark.parametrize("field,value", [
+    ("device", "rocm:0"), ("device", "cpu:0"), ("device", 0), ("rng", "mt19937"),
+    ("particle_capacity", 0), ("particle_capacity", 2**31), ("particle_capacity", True), ("selected_capacity", 8192.),
+    ("sampling.table_sha256", "0"*64), ("sampling.subbox_m", 200.), ("sampling.date", "2021-06-22"),
+    ("sampling.latitude", 41.9), ("sampling.lifetime_s", 0.), ("sampling.lifetime_s", float("inf")),
+    ("sampling.lifetime_s", True)])
+def test_device_provenance_fields_are_checked(field, value):
+    """Each device sampling field is checked as on main (GPU devices cuda:/gpu: only, int32 capacities, the sea-level
+    table, 300 m subbox, date, latitude and a positive finite lifetime)."""
+    first = _device_record()
+    assert merge_receipts([first])["live_seconds"] == 0.25
+    target = first["native_generator"]
+    if field.startswith("sampling."):
+        target, field = target["sampling"], field.split(".", 1)[1]
+    target[field] = value
+    with pytest.raises(ValueError, match="sampling provenance"):
+        merge_receipts([first])
