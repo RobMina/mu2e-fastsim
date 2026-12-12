@@ -123,6 +123,7 @@ def test_delay_and_emission_blocks_match_one_block(monkeypatch):
     """Row blocks of the cumulative-table search give the single-block result and draw the same uniforms."""
     from types import SimpleNamespace
     from crvfastsim.response import photons as P
+    from scintfibrefastsim.response import arrivals
     g = np.random.default_rng(5)
     delays = g.integers(0, 50, size=(40, 33)).astype(np.int16)
     emis = g.integers(0, 9, size=(40, 7)).astype(np.int16)
@@ -131,7 +132,7 @@ def test_delay_and_emission_blocks_match_one_block(monkeypatch):
     bins = g.integers(0, 40, size=1001)
     ref = {}
     for chunk in (1 << 18, 7):
-        monkeypatch.setattr(P, "ROW_CHUNK", chunk)
+        monkeypatch.setattr(arrivals, "ROW_CHUNK", chunk)      # the block size of the library search
         rng = np.random.default_rng(11)
         d, e = P._sample_delays(T, bins, rng), P._sample_emissions(T, bins, rng)
         u = np.random.default_rng(11).random(2 * len(bins))

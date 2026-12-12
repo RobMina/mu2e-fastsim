@@ -11,6 +11,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hepsimkernels.device.shapes import tier
 
 import os
 
@@ -73,11 +74,9 @@ def unpack(packed, layout):
 
 def pair_bucket(n, total):
     """Padded pair count of the compact path: the smallest of total / 4, total / 2 and total (total = the batch's
-    cluster slots) that holds n pairs, so each hit-axis size compiles at most three shapes per stage."""
-    for k in (total // 4, total // 2):
-        if n <= k:
-            return max(k, 1)
-    return total
+    cluster slots) that holds n pairs, so each hit-axis size compiles at most three shapes per stage
+    (hepsimkernels.device.shapes.tier)."""
+    return tier(n, total, (4, 2))
 
 
 class Chain:

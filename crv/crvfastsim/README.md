@@ -90,14 +90,17 @@ the Eagle work area for a test and deleted after it). `photons.py` is a vectoris
 and the per-channel `CRVPhoton` deviations (CSV from `dbTool`, `Sim_best v1_5`); steps with a NaN time are skipped as in
 the stock module. Photon numbers per step and type are drawn once (Gauss above 10, else Poisson, divided over 0.1 mm
 substeps), arrivals as Binomial(n, p) per substep and type (the stock code draws n Bernoullis: same law).
-`photons_jax.py` is the JAX twin (two jitted kernels, fixed power-of-two buckets, float64; bit-identical per key).
+`photons_jax.py` is the JAX twin (two jitted kernels, fixed power-of-two buckets, in the device float; bit-identical
+per key). The substep loop, the SiPM pixel model and the waveform front end (NumPy references and JAX twins) live in
+scint-fibre-fastsim (`scintfibrefastsim.response.arrivals`, `.backends.sipm_pixel`, `.backends.waveform`); the modules
+here keep the Mu2e layer (tables, sectors, mirroring, photon map, template file, FEB clock) and the names.
 `bench.py` times the substep kernel on synthetic tables (no Mu2e-internal input).
 `sipm.py` ports `MakeCrvSiPMCharges` (production extracted settings: 40 x 40 pixels with the 4 x 4 centre dead, photon
 map `photonMap.root`, Vov 3 V, tau 13.3 ns, avalanche p1 0.607 p2 2.7, cross-talk 0.04, ThermalRate 0 from
 `digitize/NoField.fcl`, traps 0). It is vectorised across SiPMs: step k handles photon k of every SiPM, then its
 cross-talk cascade breadth-first (m hits on one pixel in one generation fire with 1 - (1 - p)^m, the stock serial
-order). `sipm_jax.py` is the JAX twin: a `lax.scan` over photon index with 3 cross-talk generations of width 4 (thermal
-noise and traps not in the twin).
+order). `sipm_jax.py` is the JAX twin: per-pixel streams with 3 cross-talk generations, a short scan per stream and a
+fixed point over the active set (thermal noise opt-in, traps not in the twin).
 
 **Tier 1b library** (`tier1b.py`). Tier 1a writes only the primary muon. Tier 1b adds what G4 also makes: the muon's
 descendants (deltas above the production cut, decay electrons) and the non-muon CRY primaries with their showers,

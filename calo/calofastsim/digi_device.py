@@ -12,14 +12,13 @@ from __future__ import annotations
 
 import numpy as np
 
+import mu2efastsim  # noqa: F401  (first: the kernels then read the MU2EFS_ settings, not the library defaults)
+from hepsimkernels.device.shapes import bucket
+
 from .digi import DigiConfig, extract_digis, noise_pedestal
 from .pulse import N_STEPS, PulseCache
 
 _CACHE = {}
-
-
-def _bucket(n, floor):
-    return max(floor, 1 << int(np.ceil(np.log2(max(n, 1)))))
 
 
 def _kernel(pulse: PulseCache, cfg: DigiConfig, n_pe, n_rows, noise_size):
@@ -88,7 +87,7 @@ def digitize_device(row, pe_time, pbtime, scale, n_rows, pulse: PulseCache, cfg:
     time32 = sample_times(pe_time, pbtime, cfg, marker)
     n_pe = time32.size
     w = (np.ones(n_pe) if weight is None else np.asarray(weight, np.float64)) * np.asarray(scale, np.float64)
-    pe_pad, row_pad = _bucket(n_pe, 1 << 16), _bucket(n_rows, 1 << 10)
+    pe_pad, row_pad = bucket(n_pe, 1 << 16), bucket(n_rows, 1 << 10)
     noise = np.zeros(1) if noise_wf is None else np.asarray(noise_wf, np.float64)
     ck = (id(pulse), cfg, pe_pad, row_pad, noise.size)
     if ck not in _CACHE:

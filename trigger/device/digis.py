@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from trkfastsim.reco.hitreco_jax import bucket
+from hepsimkernels.device.shapes import bucket
 
 
 def check_sorted(ev, sid):

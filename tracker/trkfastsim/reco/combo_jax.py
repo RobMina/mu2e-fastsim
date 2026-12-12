@@ -12,7 +12,7 @@ import numpy as np
 
 from .combo import MAXNCOMBO, PH_SETTINGS, SEL
 from .hitreco import FLAG
-from .hitreco_jax import bucket
+from hepsimkernels.device.shapes import bucket
 
 jax.config.update("jax_enable_x64", True)
 
