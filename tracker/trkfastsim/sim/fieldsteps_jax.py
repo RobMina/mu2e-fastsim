@@ -43,6 +43,7 @@ from jax import lax
 
 from mu2efastsim import ebrem, eioni, eloss, eloss_jax, materials
 from mu2efastsim import eslab_jax as SJ
+from hepsimkernels import ehelix_jax as HJ, field_jax as FJ, msc_jax as MJ, transport_jax as TJ
 
 from trkfastsim import crossings
 from trkfastsim.sim import fieldsteps as fs
@@ -261,41 +262,9 @@ class Tracker:
 # --------------------------------------------------------------------------- device pieces
 
 def _field(T, fn, x):
-    """ehelix.grid_field on the device: trilinear on the regular grid, zero outside (detector frame)."""
-    n = jnp.asarray(fn)
-    uu = (x - T["flo"]) / T["fd"]
-    i = jnp.floor(uu).astype(jnp.int32)
-    inside = jnp.all((i >= 0) & (i < n - 1), axis=1)
-    i = jnp.clip(i, 0, n - 2)
-    f = uu - i
-    B = T["fB"]
-    out = jnp.zeros_like(x)
-    for dx in (0, 1):
-        wx = f[:, 0] if dx else 1 - f[:, 0]
-        for dy in (0, 1):
-            wy = f[:, 1] if dy else 1 - f[:, 1]
-            for dz in (0, 1):
-                wz = f[:, 2] if dz else 1 - f[:, 2]
-                out = out + (wx * wy * wz)[:, None] * B[i[:, 0] + dx, i[:, 1] + dy, i[:, 2] + dz]
-    return jnp.where(inside[:, None], out, 0.0)
-
-
-def _helix(x, u, p, q, B, s):
-    """ehelix.helix."""
-    bm = jnp.linalg.norm(B, axis=1)
-    bh = jnp.where(bm[:, None] > 0, B / jnp.where(bm > 0, bm, 1.0)[:, None], jnp.array([0.0, 0.0, 1.0], x.dtype))
-    upar = (u * bh).sum(1)
-    uperp = u - upar[:, None] * bh
-    w = jnp.cross(uperp, bh)
-    ks = KB * q * bm / p * s
-    small = jnp.abs(ks) < 1e-6
-    k2 = ks * ks
-    ksn = jnp.where(small, 1.0, ks)
-    s1 = jnp.where(small, 1 - k2 / 6, jnp.sin(ksn) / ksn)
-    c1 = jnp.where(small, ks / 2 - ks * k2 / 24, (1 - jnp.cos(ksn)) / ksn)
-    xn = x + (upar * s)[:, None] * bh + (s * s1)[:, None] * uperp + (s * c1)[:, None] * w
-    un = upar[:, None] * bh + jnp.cos(ks)[:, None] * uperp + jnp.sin(ks)[:, None] * w
-    return xn, un / jnp.linalg.norm(un, axis=1, keepdims=True)
+    """ehelix.grid_field on the device (hepsimkernels.field_jax.grid_field): trilinear on the regular grid, zero
+    outside (detector frame)."""
+    return FJ.grid_field(FJ.GridMap(T["flo"], T["fd"], jnp.asarray(fn), T["fB"]), x)
 
 
 def _leaving(T, env, x, u):
@@ -562,28 +531,6 @@ def _electron_loss(key, Tb, mc, lnt0, dlnt, p, ln, col, nd=ND, nb=NB, positron=F
     return jnp.minimum(lost, T), dcap, bcap
 
 
-def _highland_var(p, x_prev, x_new):
-    """transport.highland_var_increment for electrons."""
-    p = jnp.maximum(p, 1e-3)
-    beta2 = p * p / (p * p + ME * ME)
-
-    def gg(x):
-        x = jnp.maximum(x, 0.0)
-        return jnp.where(x > 0, x * (1 + 0.038 * jnp.log(jnp.maximum(x, 1e-30) / beta2)) ** 2, 0.0)
-
-    return (13.6 ** 2 / (beta2 * p * p)) * jnp.maximum(gg(x_new) - gg(x_prev), 0.0)
-
-
-def _kink_dir(d, dth):
-    """steps._kink without the displacement."""
-    ref = jnp.where(jnp.abs(d[:, [0]]) < 0.9, jnp.array([[1.0, 0, 0]], d.dtype), jnp.array([[0, 0, 1.0]], d.dtype))
-    u = jnp.cross(d, ref)
-    u = u / jnp.linalg.norm(u, axis=1)[:, None]
-    v = jnp.cross(d, u)
-    dn = d + u * jnp.tan(dth[:, [0]]) + v * jnp.tan(dth[:, [1]])
-    return dn / jnp.linalg.norm(dn, axis=1)[:, None]
-
-
 # --------------------------------------------------------------------------- the chord loop
 
 def _state(x, u, p, t, active):
@@ -617,9 +564,9 @@ def _chord(tk_, s, rec, lane, key, it):
     rho = jnp.where(bm0 > 0, p / jnp.maximum(KB * bm0, 1e-30), jnp.inf)
     h = jnp.minimum(jnp.minimum(cfg.chord_mm, jnp.sqrt(8.0 * rho * cfg.sagitta_mm)), cfg.max_path_mm - s["path"])
     h = jnp.maximum(h, 1e-3)
-    xm, _ = _helix(x, u, p, q, B0, 0.5 * h)
+    xm, _ = HJ.helix(x, u, p, q, B0, 0.5 * h)
     B = _field(T, fn, xm)
-    xn, un = _helix(x, u, p, q, B, h)
+    xn, un = HJ.helix(x, u, p, q, B, h)
     cv = xn - x
     L = jnp.maximum(jnp.linalg.norm(cv, axis=1), 1e-12)
     c = cv / L[:, None]
@@ -689,12 +636,12 @@ def _chord(tk_, s, rec, lane, key, it):
         X = (ln_all * T["invx0"][None, :M]).sum(1)
         kk = (X > 0) & ~dead & go
         pm = 0.5 * (p + pn)
-        V = _highland_var(jnp.maximum(pm, 1.0), s["xcum"], s["xcum"] + jnp.where(kk, X, 0.0))
+        V = TJ.highland_var_increment(jnp.maximum(pm, 1.0), s["xcum"], s["xcum"] + jnp.where(kk, X, 0.0), ME)
         z = jax.random.normal(ks[1], (n, 2), dt)
         dth = z * jnp.sqrt(V)[:, None]
         th = jnp.hypot(dth[:, 0], dth[:, 1])
         dth = jnp.where((th > 0.5)[:, None], dth * (0.5 / jnp.maximum(th, 1e-30))[:, None], dth)
-        un = jnp.where(kk[:, None], _kink_dir(un, dth), un)
+        un = jnp.where(kk[:, None], MJ.kink_dir(un, dth), un)
         xcum = s["xcum"] + X
     else:
         xcum = s["xcum"]
