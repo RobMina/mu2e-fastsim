@@ -631,8 +631,10 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
         raise ValueError("negative photon probability scale")
     s = cfg.sipm
     for v in (s.n_pixels_x, s.n_pixels_y):
-        if type(v) is not int or not 1 <= v <= SI.NPIX:
+        if type(v) is not int or not 1 <= v < SI.NPIX:
             raise ValueError("invalid SiPM pixel dimensions")
+    if max(s.n_pixels_x, s.n_pixels_y) != SI.NPIX - 1:        # the library's grid (npix_of) must be SI.NPIX wide
+        raise ValueError("invalid SiPM pixel dimensions: the CRV pixel grid is fixed at max(n_pixels) == 40")
     inactive = np.asarray(s.inactive)
     if inactive.size and (inactive.ndim != 2 or inactive.shape[1] != 2 or inactive.dtype.kind not in "iu"):
         raise ValueError("inactive SiPM pixels must be integer pairs")
@@ -644,7 +646,7 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     if not np.isfinite(1400 * s.thermal_rate / s.p_fire(s.overvoltage)):
         raise ValueError("nonfinite thermal Poisson mean")
     pmap = np.asarray(pmap, float)
-    if pmap.ndim != 2 or min(pmap.shape) < 1 or max(pmap.shape) >= SI.NPIX or not np.isfinite(pmap).all() or np.any(pmap < 0) or pmap.sum() <= 0:
+    if pmap.ndim != 2 or min(pmap.shape) < 1 or pmap.shape[0] > s.n_pixels_x or pmap.shape[1] > s.n_pixels_y or not np.isfinite(pmap).all() or np.any(pmap < 0) or pmap.sum() <= 0:
         raise ValueError("invalid optical pixel map")
     w = cfg.waveform if cfg.waveform is not None else WF.WaveformConfig()
     if w.samples_zs != 12:
