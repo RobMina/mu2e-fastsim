@@ -11,6 +11,8 @@ Sources (Offline v13_39_00):
   run1b_v01      Run 1A's CRV (geom_run1_b_v01 includes geom_run1_a and does not override the CRV); own world (relocated
                  tracker, field off).
   run2_v10       crv_counters_v10 (23 sectors), CRVResponse/CRVReco prolog_v12 (per-sector tables, yields, cuts).
+  run2_v09       the MDC2020 stock digitisation: crv_counters_v09 (25 sectors), CRVResponse prolog_v11 (v10_41_00),
+                 the run2_v10 cuts (CRVReco prolog_v12 of v13_00_04); used by the deadtime chain on recorded steps.
 Tier 1b: the library was built on extracted v04 G4 (EX/T1/T2/taggers). Other configurations map every sector to the
 library group of the same counter kind (lib_group); the non-muon showers keep absolute extracted bar positions, so they
 are off outside extracted_v04 (showers=False; ~15 % of the CRV visible energy, mostly events of their own).
@@ -209,7 +211,29 @@ RUN2_V10 = RunConfig(
     delta_cut_mev=0.361, below_world=True, below_margin=20000.0,
     geom_text="Offline/Mu2eG4/geom/geom_run2.txt")   # asset_pins: the Run 2 per-sector tables are not in the pinned set yet
 
-REGISTRY = {rc.name: rc for rc in (EXTRACTED_V04, RUN1A_V01, RUN1B_V01, RUN2_V10)}
+# Run 2 as the MDC2020 stock samples were digitised (MDC2020aw, Offline v10_41_00): crv_counters_v09 (25 sectors: the
+# CRV-Cryo-Inner modules C1, C2 stay in the geometry with scintillation yield 0; C3, C4 are v10's C1, C2), CRVResponse
+# prolog_v11 yields (28573 / 30442 / 39794 / 23811) and photonYieldScaleFactor 0.91. Reconstruction (MDC2020bf, Offline
+# v13_00_04, CRVReco prolog_v12, usePulseOverlaps false) has v10's cuts; C3, C4 take v10's C1, C2 cuts.
+_R2V09 = dict(zip(
+    ["R1", "R2", "R3", "R4", "R5", "R6", "L1", "L2", "L3", "T1", "T2", "T3", "T4", "T5", "E1", "E2", "U",
+     "D1", "D2", "D3", "D4", "C1", "C2", "C3", "C4"],
+    zip(["4550_0", "4550_0", "1045_1", "3040_0", "4550_0", "3200_0", "4550_0", "4550_0", "3200_0", "6000_1", "6000_1",
+         "6000_0", "6000_0", "6000_0", "5000_1", "5000_1", "6900_1", "5700_0", "2370_1", "2370_1", "5700_0", "900_1",
+         "900_1", "2100_1", "1550_1"],
+        [0, 0, -1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, -1, -1, 1, 0, 1, -1, 0, 1, -1, -1, -1],
+        [28573, 28573, 30442, 28573, 28573, 28573, 28573, 28573, 28573, 30442, 30442, 39794, 39794, 30442, 23811,
+         23811, 23811, 28573, 28573, 28573, 28573, 0, 0, 28573, 28573])))
+RUN2_V09_SECTORS = {n: PH.SectorConfig(t, r, float(y)) for n, (t, r, y) in _R2V09.items()}
+RUN2_V09_CUTS = {**RUN2_CUTS, "C3": RUN2_CUTS["C1"], "C4": RUN2_CUTS["C2"]}
+RUN2_V09 = RunConfig(
+    "run2_v09", "Offline/Mu2eG4/geom/crv_counters_v09.txt", f"{GEOM_DIR}/mu2e_run2_v10.gdml",
+    RUN2_V09_SECTORS, 0.91, RUN2_V09_CUTS, False, ONSPILL_WINDOW, lib_group={n: "EX" for n in RUN2_V09_SECTORS},
+    showers=False, delta_cut_mev=0.361, below_world=True, below_margin=20000.0,
+    geom_text="Offline/Mu2eG4/geom/geom_2021_PhaseI_v03.txt", feb_phase_key="feb")   # gdml: no v09 export; the
+    # deadtime chain starts from recorded steps and never transports
+
+REGISTRY = {rc.name: rc for rc in (EXTRACTED_V04, RUN1A_V01, RUN1B_V01, RUN2_V10, RUN2_V09)}
 DEFAULT = "extracted_v04"
 
 

@@ -24,6 +24,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from hepsimkernels import ehelix_jax as HJ
+from mu2efastsim import decays_jax as DJ
 
 from beamfastsim import fieldmap
 from beamfastsim import ptgt_chain as C
@@ -326,23 +327,6 @@ def frame_rotate(pl, d, phi):
     return ua * pr[:, 0:1] + va * pr[:, 1:2] + d * pr[:, 2:3]
 
 
-def _iso(key, n, dtype):
-    k1, k2 = jax.random.split(key)
-    c = 2 * jax.random.uniform(k1, (n,), dtype) - 1
-    s = jnp.sqrt(jnp.maximum(1 - c * c, 0.0))
-    ph = 2 * jnp.pi * jax.random.uniform(k2, (n,), dtype)
-    return jnp.stack([s * jnp.cos(ph), s * jnp.sin(ph), c], 1)
-
-
-def _boost(e, pv, P, E, M):
-    b = P / E[:, None]
-    g = E / M
-    bp = jnp.sum(b * pv, axis=1)
-    b2 = jnp.sum(b * b, axis=1)
-    coef = jnp.where(b2 > 0, (g - 1) * bp / jnp.where(b2 > 0, b2, 1.0), 0.0) + g * e
-    return pv + coef[:, None] * b
-
-
 # ------------------------------------------------------------------------------------------------ one step
 
 SLAB_SUBSTEPS = C.SLAB_SUBSTEPS
@@ -609,13 +593,12 @@ def _step(S, cfg, carry, key):
     m_d = jnp.asarray(MASS_SP, dt)[jnp.clip(dsp, 0, len(D.SPECIES) - 1)]
     # rest-frame momentum: exact two-body for pi -> mu nu, K -> mu nu, K -> pi pi0; three-body channels use the
     # mean daughter momentum of uniform phase space with an isotropic direction (approximation; < 6 % of K decays)
-    def p2(Mp, m1, m2):
-        return jnp.sqrt(jnp.maximum((Mp ** 2 - (m1 + m2) ** 2) * (Mp ** 2 - (m1 - m2) ** 2), 0.0)) / (2 * Mp)
+    p2 = DJ.two_body_momentum
     MK, MPI, MMU, MPI0 = C.MASS[321], C.MASS[211], C.MASS[13], C.MASS[111]
     pst = jnp.where(is_pi_par, p2(MPI, MMU, 0.0), jnp.where(chl == 0, p2(MK, MMU, 0.0), jnp.where(chl == 1, p2(MK, MPI, MPI0),
                     jnp.where(chl == 2, 0.13, jnp.where(chl == 3, 0.13, 0.15)) * MK)))
-    dirr = _iso(ks[9], M, dt)
-    pd = _boost(jnp.hypot(pst, m_d), dirr * pst[:, None], P, Epar, par_m)
+    dirr = DJ.isotropic(ks[9], M, dt)
+    pd = DJ.boost(jnp.hypot(pst, m_d), dirr * pst[:, None], P, Epar, par_m)
     pvec = jnp.where(is_dec[:, None], pd, pvec)
     sp_e = jnp.where(is_dec, dsp, sp_e)
     pa = jnp.linalg.norm(pvec, axis=1)

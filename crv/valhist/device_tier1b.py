@@ -12,17 +12,8 @@ import pandas as pd
 
 from crvfastsim import geometry, tables, tier1b as T, tier1b_assets
 from crvfastsim.tier1b_jax import DeviceRandom, DeviceTier1b, ReplayRandom
+from hepsimkernels.device.rng import RecordRandom  # noqa: F401  (NumPy stream with recorded draws)
 from . import deck_rule as R, descendant_audit as A, descendant_topology as D, device_tier1b_moments as M, placement_closure as P, stephist as H, steplayers as S
-
-
-class RecordRandom:
-    def __init__(self, seed):
-        self.rng, self.draws = np.random.default_rng(seed), []
-
-    def random(self, n):
-        x = self.rng.random(n)
-        self.draws.append(x)
-        return x
 
 
 def compare_frames(a, b):

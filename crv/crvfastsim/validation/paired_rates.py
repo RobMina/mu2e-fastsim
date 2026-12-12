@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+from hepsimbench.match import as_void
+from hepsimbench.paired import paired_ratio as _paired
 import uproot
 
 from .pilot import digest, tree_inventory
@@ -14,24 +16,22 @@ def event_keys(a):
 
 
 def records(keys):
-    return np.ascontiguousarray(keys).view(np.dtype((np.void, keys.dtype.itemsize * keys.shape[1]))).ravel()
+    return as_void(keys)
 
 
 def paired_ratio(a, b):
-    """Delta-method paired ratio SE from independent event units, including zero-activity events."""
+    """Delta-method paired ratio SE from independent event units, including zero-activity events
+    (hepsimbench.paired.paired_ratio, every event its own unit)."""
     a, b = np.asarray(a, float), np.asarray(b, float)
     if a.shape != b.shape or a.ndim != 1 or len(a) < 2 or not np.isfinite(a).all() or not np.isfinite(b).all():
         raise ValueError('paired arrays must be finite, same-sized one-dimensional arrays with at least two events')
-    n = len(a)
-    total_a, total_b = float(a.sum()), float(b.sum())
-    result = dict(events=n, total_ref=total_a, total_cand=total_b, mean_ref=float(a.mean()),
-                  mean_cand=float(b.mean()), difference=total_b - total_a,
-                  difference_se=float(np.sqrt(n * np.var(b - a, ddof=1))))
+    q = _paired(a, b)
+    n, total_a, total_b = q['units'], q['ref'], q['cand']
+    result = dict(events=n, total_ref=total_a, total_cand=total_b, mean_ref=total_a / n,
+                  mean_cand=total_b / n, difference=q['difference'], difference_se=q['difference_se'])
     if total_a <= 0:
         return dict(**result, relative_difference=None, relative_se=None, status='undefined_zero_reference')
-    ratio = total_b / total_a
-    return dict(**result, relative_difference=ratio - 1,
-                relative_se=float(np.sqrt(n * np.var(b - ratio * a, ddof=1)) / total_a), status='descriptive')
+    return dict(**result, relative_difference=q['ratio'] - 1, relative_se=q['ratio_se'], status='descriptive')
 
 
 def read(path):

@@ -7,6 +7,8 @@ import pytest
 from beamfastsim import ptgt_bank as PB
 from beamfastsim import ptgt_chain as C
 from beamfastsim import ptgt_device as D
+from mu2efastsim import decays as DK
+from mu2efastsim import ehelix
 from mu2efastsim import library as L
 
 MATS = ("G4_W",)
@@ -61,10 +63,25 @@ def test_pion_decay_momentum_and_energy():
 
 def test_kaon_three_body_conserves_momentum_at_rest():
     rng = np.random.default_rng(2)
-    m = C._three_body(C.MASS[321], [C.MASS[211], C.MASS[211], C.MASS[211]], 500, rng)
+    m = DK.three_body(C.MASS[321], [C.MASS[211], C.MASS[211], C.MASS[211]], 500, rng, phase_space=C.PHASE_SPACE)
     assert np.allclose(m.sum(axis=1), 0.0, atol=1e-6)
     e = np.sqrt((m ** 2).sum(-1) + C.MASS[211] ** 2).sum(1)
     assert np.allclose(e, C.MASS[321], rtol=1e-9)
+
+
+def test_kaon_decays_keep_the_legacy_three_body_draws():
+    """K+- decays use hepsimkernels' legacy_m12sq three-body sampling (the chain's draws before the move), not flat."""
+    assert C.PHASE_SPACE == "legacy_m12sq"
+    n = 4000
+    pdg = np.where(np.arange(n) % 2 == 0, 321, -321)
+    u = np.tile([0.0, 0.0, 1.0], (n, 1))
+    p = np.full(n, 400.0)
+    d = C.decay(pdg, np.zeros((n, 3)), u, p, np.zeros(n), np.random.default_rng(3))
+    ref = DK.decay(np.random.default_rng(3), pdg, u, p, C.CHANNELS, C.MASS, keep=C._keep, phase_space="legacy_m12sq")
+    flat = DK.decay(np.random.default_rng(3), pdg, u, p, C.CHANNELS, C.MASS, keep=C._keep, phase_space="flat")
+    assert np.array_equal(d["parent"], ref["parent"]) and np.array_equal(d["pdg"], ref["pdg"])
+    np.testing.assert_array_equal(d["p"], np.linalg.norm(ref["pvec"], axis=1))
+    assert not np.array_equal(ref["pvec"], flat["pvec"])            # the three-body channels draw differently
 
 
 def test_rk4_helix_radius_in_uniform_field():
@@ -72,7 +89,7 @@ def test_rk4_helix_radius_in_uniform_field():
     r = p / (C.K_FIELD * bz)
     x = np.zeros((1, 3)); u = np.array([[1.0, 0.0, 0.0]])
     for _ in range(200):
-        x, u = C._rk4(x, u, np.array([p]), np.array([1.0]), np.array([1.0]), _uniform(bz))
+        x, u = ehelix.rk4(x, u, np.array([p]), np.array([1.0]), _uniform(bz), np.array([1.0]))
     # the circle passes through the origin with its centre on the y axis at distance r
     cy = np.sign(np.mean(x[:, 1])) * r
     assert abs(np.hypot(x[0, 0], x[0, 1] - cy) - r) < 1e-6 * r

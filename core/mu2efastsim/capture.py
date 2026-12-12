@@ -18,28 +18,20 @@ import awkward as ak
 import numpy as np
 import uproot
 
-from hepsimlib.capture import audit as _generic
+from hepsimlib.capture import audit as _generic, tables as _tables
 from hepsimlib.capture.audit import check_links, same, state_equal  # noqa: F401  (re-exported for the capture_* modules)
-from hepsimlib.capture.tables import fnv1a, vectors  # noqa: F401
+# The schema-1 layout and helpers shared with every recorder; re-exported for the capture_* modules.
+from hepsimlib.capture.tables import (EVENT, FLOATS, LINK_FIELDS, LINKS, MANIFEST_FIELDS, PROCESS_CLASSES,  # noqa: F401
+                                      STATE, STATES, TABLES, TRACK, fnv1a, frame, is_process_field, match,
+                                      process_class, require, unique, vectors)
 
-from .saved_g4 import frame, match, require, unique
-
-EVENT = ["run", "subrun", "event"]
-TRACK = [*EVENT, "track"]
-TABLES = ("events", "tracks", "steps", "classifications", "volumes")
-STATES = {"tracks": ("begin_", "end_", "entrance_"), "steps": ("pre_", "post_"),
-          "classifications": ("state_",)}
-FLOATS = "x y z px py pz lx ly lz lpx lpy lpz energy kinetic mass charge time properTime weight".split()
-STATE = [*FLOATS, "volume", "placement", "material", "process", "stepStatus"]
+# The Mu2eG4 events table carries the record, status and kill fields as well; the other tables are schema 1's.
 FIELDS = {
+    **_tables.FIELDS,
     "events": "schema geometryTag physicsTag envelope translation rotation halfSize complete bankAdmissible "
               "recordComplete recordBankAdmissible recordRun recordSubrun recordEvent capturePresent statusPresent "
               "eventIDsMatch errors validationErrors nTracks nSteps nClassifications nVolumes nErrors g4Status "
               "statusClean nG4Tracks overflowSimParticles nKilledStepLimit nKilledByFieldPropagator cpuTime realTime",
-    "tracks": "index track parent steps secondaries pdg status reason entered ended creator stopProcess",
-    "steps": "index track number secondaries deposit nonIonizingDeposit length trackStatus preInside postInside firstExit",
-    "classifications": "index track parent pdg status killed",
-    "volumes": "index id copy name logical motherLogical material solid density translation rotation",
 }
 # Written by newer dumps; captures without them are still read and audited.
 OPTIONAL_FIELDS = {"events": ("nNaturalBoundaryStops",)}
@@ -47,27 +39,12 @@ INT64 = set(EVENT + "index track parent steps secondaries number id copy recordR
             "nTracks nSteps nClassifications nVolumes nErrors nNaturalBoundaryStops".split())
 # Mu2eG4TrackingAction exempts only these from its field-propagator count when their range is below rangeToIgnore.
 FIELD_KILL_EXEMPT_PDG = (11, 2212)
-LINKS = ("links", "manifest")
-LINK_FIELDS = "index track parent creatorStep bornOnSurface exitAtBirth".split()
-MANIFEST_FIELDS = "linksPresent linksIDsMatch schema g4Version manifest manifestHash nLinks nBirthExits".split()
-# Geant4 builds G4CoupledTransportation instead of G4Transportation whenever a G4ScoringManager exists.
-PROCESS_CLASSES = {"CoupledTransportation": "Transportation"}
 # Mu2eG4's own resource kill (a step-limit or special-cuts kill) is never a physical outcome.
 RESOURCE_PROCESSES = ("mu2eSpecialCutsProcess",)
 # Event fields only Mu2eG4 writes: checked by mu2e_checks, not by the generic audit.
 MU2E_EVENT_FIELDS = ("recordComplete recordBankAdmissible recordRun recordSubrun recordEvent capturePresent "
                      "statusPresent eventIDsMatch validationErrors g4Status statusClean overflowSimParticles "
                      "nKilledStepLimit nKilledByFieldPropagator").split()
-
-
-def is_process_field(field):
-    """True for capture fields that hold a Geant4 process name."""
-    return field in ("creator", "stopProcess") or field.endswith("process")
-
-
-def process_class(values):
-    """Map Geant4 process names to their process class; transport variants form one class."""
-    return np.array([PROCESS_CLASSES.get(str(v), str(v)) for v in np.ravel(values)], dtype=object).reshape(np.shape(values))
 
 
 def read(path, directory="dump"):

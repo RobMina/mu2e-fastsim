@@ -27,6 +27,7 @@ import argparse
 import json
 
 import numpy as np
+from hepsimbench.paired import clustered_counts
 import pandas as pd
 
 from crvfastsim import geometry, tables
@@ -337,14 +338,9 @@ def booking_edges(path=None):
 
 
 def posfill(ev, v, edges):
-    """Counts with flow (ROOT bin numbering) and w2 = sum over events of the squared per-event bin count."""
-    nb = len(edges) + 1
-    idx = np.searchsorted(edges, v, side="right")
-    n = np.bincount(idx, minlength=nb).astype(float)
-    if not len(v):
-        return n, np.zeros(nb)
-    u, c = np.unique(np.asarray(ev, np.int64) * nb + idx, return_counts=True)
-    return n, np.bincount(u % nb, weights=c.astype(float) ** 2, minlength=nb)
+    """Counts with flow (ROOT bin numbering) and w2 = sum over events of the squared per-event bin count
+    (hepsimbench.paired.clustered_counts)."""
+    return clustered_counts(ev, np.searchsorted(edges, v, side="right"), len(edges) + 1)
 
 
 def posstat(n1, w1, n2, w2):

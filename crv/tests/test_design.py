@@ -283,6 +283,31 @@ def test_deadtime_calibration_and_absorber(counters):
     assert hot["deadtime"] > 0.25 and hot["deadtime_rate_ratio"] > 3.0
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_deadtime_per_k_calibration(counters, dtype):
+    """Schema 2: the measured stock deadtime at the design's k is used when the layer count is the stock one; a new
+    layer count is extrapolated from the stock k; groups are the Poisson union of their sectors."""
+    ctx = _ctx(counters)
+    cal = {"source": "synthetic", "rung": "standard",
+           "sector": {"A": {"k": {"2": 0.08, "3": 0.06, "4": 0.01}, "f_acc": 0.5},
+                      "B": {"k": {"3": 0.04, "4": 0.005}, "f_acc": 0.5}}}
+    mu = _muons(200)
+    nom = F.evaluate(M.Design(), mu, ctx, calibration=cal, dtype=dtype)
+    assert math.isclose(nom["deadtime"], 1 - 0.94 * 0.96, rel_tol=1e-9)
+    assert nom["deadtime_sector"] == pytest.approx({"A": 0.06, "B": 0.04}, rel=1e-9)
+    assert nom["deadtime_group"] == pytest.approx({"A": 0.06, "B": 0.04}, rel=1e-9)
+    assert nom["k_source"] == {"A": "measured", "B": "measured"}
+    four = F.evaluate(M.Design(coincidence_layers=4), mu, ctx, calibration=cal, dtype=dtype)
+    assert math.isclose(four["deadtime"], 1 - 0.99 * 0.995, rel_tol=1e-9)
+    assert math.isclose(four["deadtime_rate_ratio"],
+                        math.log(0.99 * 0.995) / math.log(0.94 * 0.96), rel_tol=1e-9)
+    five = F.evaluate(M.Design(n_layers=5), mu, ctx, calibration=cal, dtype=dtype)
+    assert five["k_source"] == {"A": "extrapolated", "B": "extrapolated"} and 0 < five["deadtime"] < 1
+    old = F.evaluate(M.Design(), mu, ctx, calibration={"source": "s", "deadtime": {"A": 0.06, "B": 0.04}},
+                     dtype=dtype)
+    assert math.isclose(old["deadtime"], nom["deadtime"], rel_tol=1e-12)
+
+
 def test_cli_geometry_and_evaluate(counters, tmp_path, monkeypatch):
     from crvfastsim.design import __main__ as CLI
     out = tmp_path / "g.json"
@@ -387,6 +412,66 @@ double crs.sectorTypeR2F = 1;
     assert V.group_index(["R1", "R2", "T1", "R2F"], g).tolist() == [0, 0, 2, 0]
 
 
+@pytest.mark.parametrize("design", [M.Design(), M.Design(coincidence_layers=4), M.Design(n_layers=5)])
+def test_deadtime_api_matches_fom(counters, design):
+    """crvfastsim.deadtime.api (no muons) gives fom.evaluate's deadtime; scan outputs select the rung's block."""
+    from crvfastsim.deadtime import api
+    ctx = _ctx(counters)
+    block = {"source": "synthetic", "rung": "qualB",
+             "sector": {"A": {"k": {"3": 0.06, "4": 0.01}}, "B": {"k": {"3": 0.04, "4": 0.005}}}}
+    scan_out = {"calibration": {"standard": dict(block, rung="standard"), "qualB": block}}
+    a = api.evaluate(design, ctx, scan_out, rung="qualB")
+    f = F.evaluate(design, _muons(200), ctx, calibration=block)
+    assert a["rung"] == "qualB" and a["deadtime"] == pytest.approx(f["deadtime"], rel=1e-12)
+    assert a["deadtime_group"] == pytest.approx(f["deadtime_group"], rel=1e-12) and a["k_source"] == f["k_source"]
+    with pytest.raises(ValueError):
+        api.load_calibration({"calibration": {"standard": block}}, rung="none")
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_rebin_steps(counters, dtype):
+    """Step re-binning: points inside a counter map to it; a finer design in the same envelope keeps the deposits; a
+    step across two counters splits its energy; triangular prisms keep only their half of the box."""
+    from crvfastsim.deadtime import rebin as R
+    dg = M.build(M.Design(), counters)
+    rng = np.random.default_rng(5)
+    b = rng.integers(0, dg.nbars, 300)
+    u = rng.uniform(-0.9, 0.9, (300, 3)) * dg.halflen[b]
+    pts = dg.center[b] + np.einsum("ni,nij->nj", u, dg.axes[dg.sector[b]])
+    assert (R.locate(dg, pts, dtype=dtype) == b).all()
+    steps = dict(x0=pts[:, 0], y0=pts[:, 1], z0=pts[:, 2], x1=pts[:, 0], y1=pts[:, 1], z1=pts[:, 2],
+                 t0=np.zeros(300), t1=np.ones(300), edep=np.ones(300), ev=np.arange(300))
+    fine = M.build(M.Design(width=dg.halflen[0, 1], counters_per_module=32), counters)   # half-width counters
+    pieces, cov = R.rebin(steps, fine, dtype=dtype)
+    assert cov > 0.95 and fine.nbars > 1.8 * dg.nbars and set(pieces["ev"]) <= set(range(300))
+    # one step from the centre of counter 0 to the centre of its neighbour in the same layer: energy split in two
+    s0 = dg.sector[0]
+    nb = np.flatnonzero((dg.sector == s0) & (dg.layer == dg.layer[0]) & (dg.counter == dg.counter[0] + 1))[0]
+    c0, c1 = dg.center[0], dg.center[nb]
+    one = dict(x0=[c0[0]], y0=[c0[1]], z0=[c0[2]], x1=[c1[0]], y1=[c1[1]], z1=[c1[2]], t0=[0.0], t1=[1.0],
+               edep=[2.0])
+    p1, _ = R.rebin(one, dg, m=8, dtype=dtype)
+    got = {int(k): float(v) for k, v in zip(*np.unique(p1["bar"], return_inverse=False, return_counts=True))}
+    assert set(got) == {0, int(nb)} and p1["edep"].sum() == pytest.approx(2.0, rel=1e-6)
+    tri = M.build(M.Design(profile="triangle"), counters)
+    pt, ct = R.rebin(steps, tri, dtype=dtype)
+    assert 0 < ct <= 1 + 1e-6 and tri.triangle[pt["bar"]].all()
+
+
+def test_deadtime_groups_from_sector_type():
+    """Deadtime groups follow crs.sectorType, not the name: a placed segment or filler joins its parent's type."""
+    text = """vector<string> crs.sectorNames = {"R1", "R1s90", "T4F", "X1", "Z1"};
+int crs.sectorTypeR1 = 1;
+int crs.sectorTypeR1s90 = 1;
+int crs.sectorTypeT4F = 3;
+int crs.sectorTypeX1 = 5;
+int crs.sectorTypeZ1 = 9;
+"""
+    g = DT.type_groups(text)
+    assert g == {"R1": "R", "R1s90": "R", "T4F": "T", "X1": "U", "Z1": "type9"}
+    assert DT.group_of("X1", g) == "U" and DT.group_of("E2") == "E"
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_evaluate_coincidence_groups(counters, dtype):
     mu = _muons(3000, seed=12)
@@ -435,9 +520,12 @@ def test_stack_range_stops_slow_muons(counters):
     fast, slow = keep[idx[:, 0] == 0], keep[idx[:, 0] == 1]
     assert fast.all() and fast.size == 4 and 1 <= slow.sum() < 4 and stopped.tolist() == [False, True]
     mu = _muons()
-    on, off = F.evaluate(M.Design(), mu, _ctx(counters)), F.evaluate(M.Design(), mu, _ctx(counters),
-                                                                     F.FomConfig(stack_range=False))
+    mean = F.FomConfig(stack_model="mean")
+    on, off = F.evaluate(M.Design(), mu, _ctx(counters), mean), F.evaluate(M.Design(), mu, _ctx(counters),
+                                                                           F.FomConfig(stack_range=False))
     assert on["stopped_fraction"] == 0.0 and on["inefficiency"] == pytest.approx(off["inefficiency"], rel=1e-12)
+    rng = F.evaluate(M.Design(), mu, _ctx(counters))          # stock range_out: |p| falls through the stack
+    assert rng["stopped_fraction"] == 0.0 and rng["inefficiency"] == pytest.approx(off["inefficiency"], rel=0.05)
 
 
 def test_stockcmp_bookkeeping(counters):

@@ -3,7 +3,8 @@
 Shapes are static so XLA compiles once per (W, L): waveforms are padded to L samples and batched to W rows; up to
 P = RecoConfig.max_pulses rounds per waveform; the fit window is a fixed PW = samples_before + samples_after + 1 + G
 slots with a mask (G covers plateaus; longer plateaus are flagged `window_overflow` and should go to the numpy path).
-Every step mirrors pulsefit.py (which mirrors Offline MakeCrvRecoPulses), in float64:
+Every step mirrors pulsefit.py (which mirrors Offline MakeCrvRecoPulses), in the device float of MU2EFS_DEVICE_FLOAT
+(dprec.FLOAT: float32 by default, float64 on request; crv/docs/device-precision.md):
   peak finder: a lax.scan over samples carrying (found, rising, peakStart, peakEnd) per waveform
   fit window: masked gathers instead of the stepwise monotonic walk
   fit: fixed-iteration Levenberg-Marquardt in Minuit's sine-mapped coordinates, then Gauss-Newton polish steps

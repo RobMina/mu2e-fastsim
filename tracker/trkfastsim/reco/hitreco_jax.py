@@ -8,6 +8,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from hepsimkernels.device.shapes import bucket as _bucket
+
 from .hitreco import CENTRAL_WIRE_POS, EBIN, ERRFAC, FLAG, SH_SETTINGS, SLFAC, WBUF, unique_panel, unique_straw
 
 jax.config.update("jax_enable_x64", True)
@@ -16,15 +18,19 @@ F32, F64 = jnp.float32, jnp.float64
 SH_KEYS = ("minT", "maxT", "minE", "maxE", "minR", "maxR")
 
 
-def bucket(n, lo=1024):
-    """Padded size: next power of two (>= lo), so a run of batches compiles a handful of shapes."""
-    return max(lo, 1 << int(np.ceil(np.log2(max(n, 1)))))
+HIT_LO = 1024   # smallest padded digi count (power-of-two buckets above: a run of batches compiles a few shapes)
+
+
+def bucket(n, lo=HIT_LO):
+    """Padded size: next power of two (>= lo), so a run of batches compiles a handful of shapes
+    (hepsimkernels.device.shapes.bucket with this module's floor as the default)."""
+    return _bucket(n, lo)
 
 
 def pack_digis(d, npre, n_pad=None, ns_pad=None):
     """Flat digi arrays (hitreco.read_digis) -> padded device inputs; host glue, O(n)."""
     n = len(d["ev"])
-    n_pad = n_pad or bucket(n)
+    n_pad = n_pad or bucket(n, HIT_LO)
     ns = int(d["nadc"].max()) if n else npre + 1
     ns_pad = ns_pad or max(ns, npre + 1)
     start = np.concatenate([[0], np.cumsum(d["nadc"])[:-1]]).astype(np.int64)
