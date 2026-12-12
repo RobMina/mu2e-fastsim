@@ -16,7 +16,7 @@ cryjax @ git+https://github.com/RobMina/cryjax.git@ff2b32c8b54e327d0edd461f4b498
 # hep-simlib: the library core and component banks (mu2efastsim.library, component_response); same pin as pyproject.toml
 hep-simlib @ git+https://github.com/RobMina/hep-simlib.git@ced6253dec54fc3444b38fdf1ceb02b53d87045c
 # hep-simbench: scorer, timer, approximation registry, stats (mu2efastsim.bench/approximations/stats, benchmarks/); same pin as pyproject.toml
-hep-simbench @ git+https://github.com/RobMina/hep-simbench.git@419ccac2ad5f1a5121b97fb27efbffb6b28ac2fe
+hep-simbench @ git+https://github.com/RobMina/hep-simbench.git@4d0533f11e88115b52f7bd50a37c10a02947d9db
 # hep-simkernels: the physics kernels (mu2efastsim.eloss, .materials, .precision, ...); same pin as pyproject.toml
 hep-simkernels @ git+https://github.com/RobMina/hep-simkernels.git@4d4abf70e9f05de4c59c00e9dcf7082e0ed7bb01
 # scint-fibre-fastsim: experiment-neutral lookupgen.core and the CRV photon-arrival, SiPM and waveform kernels
