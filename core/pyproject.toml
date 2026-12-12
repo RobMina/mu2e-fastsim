@@ -21,7 +21,7 @@ requires-python = ">=3.10"
 # robust statistics behind mu2efastsim.bench, .approximations, .stats and benchmarks/; same pin as ci/requirements.txt.
 # hep-simkernels (import name hepsimkernels): the Geant4-matched physics kernels behind mu2efastsim.eloss, .emsc,
 # .ebrem, .eslab*, .transport, .world, .precision, ... (Mu2e materials and hooks in mu2efastsim); same pin as ci/.
-dependencies = ["numpy", "pandas", "uproot", "matplotlib", "scipy", "hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@21a3ce38967f08f6e3cee0b32fb2ec0cbbe65ebb",
+dependencies = ["numpy", "pandas", "uproot", "matplotlib", "scipy", "hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@f201e0b7f29a4e8cc432c9d05a087dd44bbc88d1",
                 "cryjax @ git+https://github.com/RobMina/cryjax.git@1db0414fa968ae6f844bd34a570e45cf82b30aed",
                 "hep-simlib @ git+https://github.com/RobMina/hep-simlib.git@8d0dfcf0a2cc0cd411321094052a640ad716d54c",
                 "hep-simbench @ git+https://github.com/RobMina/hep-simbench.git@d4525b270b3e32b2ed013de9a15ef97445ecd9f0",

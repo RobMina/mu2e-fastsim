@@ -408,6 +408,8 @@ class FastsimKit(_kit.Kit):
         self._sif = value
 
     def render(self, params: Dict[str, Any], geometry=None) -> Tuple[str, Resources]:
+        """The library's render, under the ``geometry=`` keyword that Mu2e callers pass (the library names it
+        ``handoff``)."""
         return super().render(params, geometry)
 
     def refuse_render(self, params):

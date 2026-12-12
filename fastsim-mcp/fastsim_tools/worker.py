@@ -14,7 +14,8 @@ It holds ``mcp_workers/<name>.lock`` (flock) for its lifetime, so there is at mo
 one exits at once. It ends when every job is terminal and fetched, or after ``max_hours``. The server respawns a
 worker that died before the point was done (``Backend.track``). The worker itself is hependpoints.pointworker; this
 module runs it on fastsim_tools.backend.Backend, with the poll interval and lifetime from
-$FASTSIM_MCP_WORKER_POLL_S (30 s) and $FASTSIM_MCP_WORKER_MAX_H (48 h).
+$FASTSIM_MCP_WORKER_POLL_S (30 s) and $FASTSIM_MCP_WORKER_MAX_H (48 h). The first backend error ends the point
+(``max_errors=1``), so a refused submit reaches run_design_point at once.
 """
 from __future__ import annotations
 
@@ -34,7 +35,8 @@ def _backend(state_dir: str):
 
 def main(argv: Optional[list] = None) -> int:
     return _pointworker.main(argv, _backend, prog="python -m fastsim_tools.worker",
-                             description=__doc__.split("\n")[0], poll_var=POLL_VAR, max_hours_var=MAX_HOURS_VAR)
+                             description=__doc__.split("\n")[0], poll_var=POLL_VAR, max_hours_var=MAX_HOURS_VAR,
+                             max_errors=1)   # a backend error ends the point at once: run_design_point reports it
 
 
 if __name__ == "__main__":
