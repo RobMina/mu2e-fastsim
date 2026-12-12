@@ -40,6 +40,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from hepsimkernels import reach
+from hepsimkernels.device import shapes
 
 from . import eloss, materials
 from . import world as world_mod
@@ -95,8 +96,7 @@ class Envelope:
         return cls(name, term, tuple(c - h), tuple(c + h), int(axis), tuple(c), float(radius), float(half))
 
 
-def _strip(n):
-    return re.sub(r"0x[0-9a-f]+$", "", n)
+_strip = world_mod._strip        # GDML name without its 0x pointer suffix (hep-simkernels world)
 
 
 def _mm(solid):
@@ -202,8 +202,10 @@ def _placement(pv, R, t):
 
 
 def _pow2(n, least):
-    """Smallest power of two >= max(n, least) (device shapes from a few buckets)."""
-    return 1 << int(np.ceil(np.log2(max(n, least, 1))))
+    """Smallest power of two >= max(n, least) (device shapes from a few buckets): hep-simkernels device.shapes.bucket,
+    max(least, shapes.pow2(n)) in exact integer arithmetic, which is that power of two because every `least` used here
+    is a power of two."""
+    return shapes.bucket(n, least)
 
 
 # ----------------------------------------------------------------------------------------------- geometry
