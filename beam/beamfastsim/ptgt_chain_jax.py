@@ -23,6 +23,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from hepsimkernels import ehelix_jax as HJ
 from mu2efastsim import decays_jax as DJ
 
 from beamfastsim import fieldmap
@@ -326,18 +327,6 @@ def frame_rotate(pl, d, phi):
     return ua * pr[:, 0:1] + va * pr[:, 1:2] + d * pr[:, 2:3]
 
 
-def _rk4(fm, x, u, k, h):
-    def f(xp, up):
-        return up, k[:, None] * jnp.cross(up, fieldmap.field(fm, xp))
-    x1, u1 = f(x, u)
-    x2, u2 = f(x + 0.5 * h[:, None] * x1, u + 0.5 * h[:, None] * u1)
-    x3, u3 = f(x + 0.5 * h[:, None] * x2, u + 0.5 * h[:, None] * u2)
-    x4, u4 = f(x + h[:, None] * x3, u + h[:, None] * u3)
-    xn = x + h[:, None] / 6.0 * (x1 + 2 * x2 + 2 * x3 + x4)
-    un = u + h[:, None] / 6.0 * (u1 + 2 * u2 + 2 * u3 + u4)
-    return xn, un / jnp.linalg.norm(un, axis=1, keepdims=True)
-
-
 # ------------------------------------------------------------------------------------------------ one step
 
 SLAB_SUBSTEPS = C.SLAB_SUBSTEPS
@@ -459,7 +448,7 @@ def _step(S, cfg, carry, key):
     tn = distance_in(S, cfg, xl, dl)                              # neutral: straight to the next entry, or out
     hv = jnp.where(charged, hv, jnp.where(jnp.isfinite(tn), tn + cfg.nudge, 0.0))
     hv = jnp.minimum(hv, d_dec)
-    xv, uv = _rk4(S.fm, L.x, L.u, C.K_FIELD * q / L.p, jnp.where(charged, hv, 0.0))
+    xv, uv, _ = HJ.rk4(partial(fieldmap.field, S.fm), L.x, L.u, C.K_FIELD * q / L.p, jnp.where(charged, hv, 0.0))
     xv = jnp.where(charged[:, None], xv, L.x + hv[:, None] * L.u)
     uv = jnp.where(charged[:, None], uv, L.u)
     chord = xv - L.x

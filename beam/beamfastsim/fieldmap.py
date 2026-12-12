@@ -2,14 +2,16 @@
 
 Binary layout (Offline BFieldManagerMaker::readG4BLBinary): 4-byte 0xDEADBEEF marker, then Hep3Vector doubles
 (Bx, By, Bz in T) for every grid point, index ix*ny*nz + iy*nz + iz. Interpolation as BFGridMap::interpolateTriLinear;
-points outside the grid get B = 0.
+points outside the grid get B = 0. The map type and the lookup are hepsimkernels.field_jax (GridMap, grid_field); the
+Mu2e part kept here is the reader with the opt-in per-map scale of mu2efastsim.bfield_scale (applied in float64,
+before the cast).
 """
 import os
 import re
-from typing import NamedTuple
 
 import numpy as np
 
+from hepsimkernels import field_jax as FJ
 from mu2efastsim import bfield_scale
 
 import jax
@@ -19,12 +21,7 @@ jax.config.update("jax_enable_x64", True)
 
 MARKER = 0xDEADBEEF
 
-
-class FieldMap(NamedTuple):
-    lo: object      # (3,) grid origin [mm]
-    d: object       # (3,) spacing [mm]
-    n: object       # (3,) int points per axis
-    B: object       # (nx, ny, nz, 3) [T]
+FieldMap = FJ.GridMap      # (lo, d, n, B): hepsimkernels.field_jax.GridMap
 
 
 def read_header(path):
@@ -59,19 +56,4 @@ def to_device(fm):
     return FieldMap(jnp.asarray(fm.lo), jnp.asarray(fm.d), jnp.asarray(fm.n), jnp.asarray(fm.B))
 
 
-def field(fm, pos):
-    """B [T] at positions pos (N, 3) [mm], Mu2e frame; zero outside the grid."""
-    u = (pos - fm.lo) / fm.d
-    i = jnp.floor(u).astype(jnp.int32)
-    inside = jnp.all((i >= 0) & (i < fm.n - 1), axis=-1)
-    i = jnp.clip(i, 0, fm.n - 2)
-    f = u - i
-    out = jnp.zeros(pos.shape, fm.B.dtype)
-    for dx in (0, 1):
-        wx = f[:, 0] if dx else 1 - f[:, 0]
-        for dy in (0, 1):
-            wy = f[:, 1] if dy else 1 - f[:, 1]
-            for dz in (0, 1):
-                wz = f[:, 2] if dz else 1 - f[:, 2]
-                out = out + (wx * wy * wz)[:, None] * fm.B[i[:, 0] + dx, i[:, 1] + dy, i[:, 2] + dz]
-    return jnp.where(inside[:, None], out, 0.0)
+field = FJ.grid_field      # B [T] at positions (N, 3) [mm], zero outside the grid (Offline interpolateTriLinear)

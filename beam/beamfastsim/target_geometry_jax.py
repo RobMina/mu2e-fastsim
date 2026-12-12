@@ -10,6 +10,7 @@ import jax.numpy as jnp
 from jax import lax
 import numpy as np
 
+from hepsimkernels import field_jax as FJ
 from mu2efastsim import eioni
 from mu2efastsim import eslab_jax as SJ
 from . import cechain as C
@@ -65,17 +66,8 @@ def device_maps(headers, dtype=np.float64):
 
 
 def field(maps, const, x):
-    """Sample the first containing field map, or broadcast a constant field."""
-    if not maps:
-        return jnp.broadcast_to(jnp.asarray(const, x.dtype), x.shape)
-    out = jnp.zeros(x.shape, x.dtype)
-    todo = jnp.ones(x.shape[0], bool)
-    for fm in maps:
-        hi = fm.lo + fm.d * (fm.n - 1).astype(x.dtype)
-        inside = todo & jnp.all((x >= fm.lo) & (x < hi), axis=1)
-        out = jnp.where(inside[:, None], FM.field(fm, x), out)
-        todo = todo & ~inside
-    return out
+    """Sample the first containing field map, or broadcast a constant field (hepsimkernels.field_jax.first_containing)."""
+    return FJ.first_containing(maps, x, const)
 
 
 def momentum(T):
