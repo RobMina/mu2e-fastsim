@@ -352,17 +352,23 @@ def _member_reference(pulses, clusters_np):
     return rows
 
 
-@pytest.mark.parametrize("tiers", [None, [[2, 6], [2, 8]]])
-def test_cluster_fields_match_numpy_members(setup, tiers):
+@pytest.mark.parametrize("tiers,compensated", [(None, False), ([[2, 6], [2, 8]], False), (None, True)])
+def test_cluster_fields_match_numpy_members(setup, tiers, compensated):
     """The member columns of every resident cluster equal those built from the NumPy finder's member pulses, in the
-    single hit buffer and in coinc_tiers rows."""
+    single hit buffer and in coinc_tiers rows. compensated: the SiPM 2 channels carry a compensation status bit, so
+    the finder doubles the SiPM 0 pulses' PE in the cluster PE; the member columns keep the pulses' own PE."""
     events = [3, 7, 0, 5, 2, 8]
     _, timing = inputs(events=len(events))
     pulses = _pulses_per_event(events)
     pulses["pe"] = np.where(pulses["mask"], 10. + np.arange(len(pulses["pe"])) % 5, 0.)    # distinct PE per pulse
     caps = capacity(cluster_fields="on", **({"coinc_hits": 16} if tiers is None else
                                             {"coinc_hits": 4, "coinc_tiers": tiers}))
-    model = adapter(setup, caps)
+    cond = setup[1]
+    if compensated:
+        status = np.zeros_like(cond.status)
+        status[np.arange(4) * 4 + 2] = 1 << _compensated_bit(setup)
+        cond = replace(cond, status=status)
+    model = adapter(setup, caps, cond=cond)
     out, errors = run(model.clusters, pulses, timing, model.assets)
     assert not any(errors.values()), errors
     geometry = CO.sector_geom(setup[0], setup[3])
@@ -370,7 +376,7 @@ def test_cluster_fields_match_numpy_members(setup, tiers):
     for ev in range(len(events)):
         selected = pulses["mask"] & (pulses["ev"] == ev)
         p = {k: v[selected] for k, v in pulses.items() if k not in ("mask", "ev")}
-        expected.extend((ev, c) for c in CO.find_event(p, geometry, setup[1].status, model.fcfg))
+        expected.extend((ev, c) for c in CO.find_event(p, geometry, cond.status, model.fcfg))
     ref = _member_reference(pulses, expected)
     keep = np.flatnonzero(out["mask"])
     assert len(keep) == len(ref) > 0
@@ -380,6 +386,14 @@ def test_cluster_fields_match_numpy_members(setup, tiers):
         assert out["nhits"][row] == r["nhits"]
         for name in ("tstart", "tend", "pe_layer", "pe_side"):
             np.testing.assert_allclose(np.asarray(out[name])[row], r[name], rtol=2e-6, atol=1e-5, err_msg=name)
+    if compensated:      # the cluster PE is compensated, the member columns are not
+        assert np.any(np.asarray(out["pe"])[keep] > np.asarray(out["pe_layer"])[keep].sum(1) + 1.)
+
+
+def _compensated_bit(setup):
+    """The first status bit the finder compensates for (FinderConfig.compensate_status_bits)."""
+    cfg = setup[2].finder if setup[2].finder is not None else CO.FinderConfig()
+    return int(cfg.compensate_status_bits[0])
 
 
 @pytest.mark.slow   # its own full-apply compile (thermal_rate=0)
