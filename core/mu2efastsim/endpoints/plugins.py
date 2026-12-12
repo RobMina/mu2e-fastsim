@@ -4,7 +4,8 @@ A plugin is a module that adds tasks to fastsimkit. It is found through the entr
 (an installed package declares ``[project.entry-points."mu2efastsim.kit_tasks"] <name> = "<package.module>"``) or, for
 plugins still in this repository, through IN_TREE (imported when importable, as the umbrella's packages are put on
 PYTHONPATH rather than installed). A plugin from an entry point replaces an in-tree plugin that registers the same
-task, so a task can move to its own package without the kit noticing.
+task, so a task can move to its own package without the kit noticing. The discovery is hependpoints.plugins.TaskPlugins;
+this module names the group, the in-tree plugins and the kit's plugin contract.
 
 The module provides:
 
@@ -27,11 +28,10 @@ The module provides:
 """
 from __future__ import annotations
 
-import functools
-import importlib
-from importlib import metadata
 from types import ModuleType
-from typing import Dict, Optional
+from typing import Dict, List, Optional
+
+from hependpoints.plugins import TaskPlugins
 
 GROUP = "mu2efastsim.kit_tasks"
 
@@ -40,50 +40,39 @@ GROUP = "mu2efastsim.kit_tasks"
 IN_TREE = ()
 
 
-def _entry_point_modules():
-    try:
-        eps = metadata.entry_points(group=GROUP)
-    except TypeError:                       # Python < 3.10
-        eps = metadata.entry_points().get(GROUP, ())
-    return [ep.load() for ep in sorted(eps, key=lambda ep: ep.name)]
+def _entry_point_modules() -> List[ModuleType]:
+    return TaskPlugins(GROUP).entry_point_modules()
 
 
-def _in_tree_modules():
-    out = []
-    for name in IN_TREE:
-        try:
-            out.append(importlib.import_module(name))
-        except ImportError:
-            pass
-    return out
+def _in_tree_modules() -> List[ModuleType]:
+    return TaskPlugins(GROUP, IN_TREE).in_tree_modules()
 
 
-@functools.lru_cache(maxsize=None)
+class _Plugins(TaskPlugins):
+    """Discovery through this module's functions (read at each resolution, so tests can replace them)."""
+
+    def entry_point_modules(self) -> List[ModuleType]:
+        return _entry_point_modules()
+
+    def in_tree_modules(self) -> List[ModuleType]:
+        return _in_tree_modules()
+
+
+_PLUGINS = _Plugins(GROUP, IN_TREE, label="fastsimkit")
+
+
 def by_task() -> Dict[str, ModuleType]:
-    """{task: plugin module}; an entry-point plugin replaces an in-tree plugin of the same task."""
-    out: Dict[str, ModuleType] = {}
-    for module in _entry_point_modules():
-        for task in module.KIT_TASKS:
-            if task in out and out[task] is not module:
-                raise ValueError(f"fastsimkit: task {task!r} registered by both {out[task].__name__} and "
-                                 f"{module.__name__} (entry points {GROUP!r})")
-            out[task] = module
-    for module in _in_tree_modules():
-        if any(task in out for task in module.KIT_TASKS):
-            continue                        # moved: its package registers it
-        for task in module.KIT_TASKS:
-            out[task] = module
-    return out
+    """{task: plugin module}; an entry-point plugin replaces an in-tree plugin of the same task (resolved once)."""
+    return _PLUGINS.by_task()
 
 
-def modules():
+by_task.cache_clear = _PLUGINS.clear        # forget the resolved plugins (the next call discovers them again)
+
+
+def modules() -> List[ModuleType]:
     """The plugin modules, each once, in first-task order."""
-    seen = []
-    for module in by_task().values():
-        if module not in seen:
-            seen.append(module)
-    return seen
+    return _PLUGINS.modules()
 
 
 def for_task(task: str) -> Optional[ModuleType]:
-    return by_task().get(task)
+    return _PLUGINS.for_task(task)

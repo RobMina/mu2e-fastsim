@@ -5,35 +5,29 @@ Descriptors are additive to the kit's historical flat metric list. Conditional
 requests are admitted, then checked against actual results; no metric is filtered.
 Only explicitly configured, locally visible files are inspected (never PNFS,
 symlink targets, remote endpoints, directory scans, or physics-data contents).
+The contract mechanics (rules, patterns, routes, requested-metric admission, result
+checks) are hependpoints.capabilities'; this module holds the Mu2e task tables.
 """
 from __future__ import annotations
 
 from copy import deepcopy
 import importlib
 import json
-import math
-import os
-from pathlib import Path
-import re
-import stat
+import os  # noqa: F401  (tests patch capabilities.os.lstat, the call hependpoints.capabilities.local_file makes)
+
+from hependpoints import capabilities as _hep
 
 from . import plugins
 
-
-_SCOPE = {
-    "kind": "implementation_support",
-    "physics_commissioned": False,
-    "availability": "Returned by a successful task; not a physics-validity envelope.",
-    "conditional": "Admitted provisionally; requested results must exist and be finite and nonsentinel.",
-    "files": "Local presence observations only; no remote probing or lifetime guarantee.",
-}
+LABEL = "fastsimkit"
+_SCOPE = _hep.SCOPE
 _EXTRACTED = tuple(f"clusters_per_generated_{s}" for s in ("EX", "T1", "T2", "M"))
 _STOP_PROFILE = ("stops_foil_mean", "stop_r_mean", "stop_frac_upstream_half")
 _DEADTIME = ("deadtime", "deadtime_err", "deadtime_full", "deadtime_full_lo", "deadtime_full_hi",
              "deadtime_selected")
 _LOOKUP_IDS = ("6000_0", "2370_1", "3200_0")
 _TYPE_PATTERN = r"clusters_per_generated_type[1-9][0-9]*"
-_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_NAME = _hep.NAME
 _COUNTS = {
     "events", "generated_events", "accepted_events", "events_with_steps", "jobs_ok", "library_reused_jobs",
     "stops", "muons", "foils", "n_terms", "pytest_failed", "vetoed", "selected", "passing_gate",
@@ -81,14 +75,15 @@ def _unit(name):
     return "1"  # fractions, relative deviations, chi2/ndf-like scores and boolean flags
 
 
-def _metric(name, status="available", reason="Returned on successful task completion."):
-    return {"availability": status, "unit": _unit(name), "reason": reason}
+def _metric(name, status="available", reason=_hep.RETURNED):
+    return _hep.metric(_unit(name), status, reason)
 
 
-def _set(metrics, names, status, reason):
-    for name in names:
-        if name in metrics:
-            metrics[name].update(availability=status, reason=reason)
+_set = _hep.set_status
+_rule = _hep.rule
+_matches = _hep.matches
+_lookup = _hep.lookup
+_finite = _hep.finite
 
 
 def _crv_manifest():
@@ -99,10 +94,6 @@ def _crv_manifest():
         return None
     terms = getattr(module, "TERMS", None)
     return tuple(terms) if terms is not None else None
-
-
-def _rule(when, *, unavailable=(), conditional=(), reason):
-    return {"when": when, "unavailable": list(unavailable), "conditional": list(conditional), "reason": reason}
 
 
 def _routes(task):
@@ -276,8 +267,14 @@ def describe_tasks(tasks, chainpoint_module):
     return result
 
 
-def _matches(when, params):
-    return all(params.get(name) in values for name, values in when.items())
+_LOCAL_FILE = {
+    "no_root": "No locally configured FNAL data root.",
+    "bad_root": "FNAL data root is not a local filesystem path.",
+    "refused": "PNFS/relative-path inspection is refused; no local availability observation.",
+    "root_invisible": "Configured FNAL root is not visible on this host.",
+    "absent_below": "Required file is absent under the locally visible FNAL root: {relative}.",
+    "symlink": "Symlink traversal is refused (may lead to PNFS or nonlocal storage).",
+}
 
 
 def _local_file(root, relative):
@@ -286,56 +283,19 @@ def _local_file(root, relative):
     An absent mount root is unknown, not evidence that an endpoint lacks the file.
     Once that root is locally visible, a missing exact child is negative evidence.
     """
-    if not root:
-        return "unknown", "No locally configured FNAL data root."
-    try:
-        root = Path(os.path.normpath(os.fspath(root)))
-    except TypeError:
-        return "unknown", "FNAL data root is not a local filesystem path."
-    target = root / relative
-    if not root.is_absolute() or "pnfs" in target.parts:
-        return "unknown", "PNFS/relative-path inspection is refused; no local availability observation."
-    current = Path(target.anchor)
-    root_depth = len(root.parts)
-    for depth, part in enumerate(target.parts[1:], 2):
-        current /= part
-        try:
-            info = os.lstat(current)
-        except FileNotFoundError:
-            if depth <= root_depth:
-                return "unknown", "Configured FNAL root is not visible on this host."
-            return "absent", f"Required file is absent under the locally visible FNAL root: {relative}."
-        except OSError:
-            return "unknown", "Local visibility could not be established."
-        if stat.S_ISLNK(info.st_mode):
-            return "unknown", "Symlink traversal is refused (may lead to PNFS or nonlocal storage)."
-        if current != target and not stat.S_ISDIR(info.st_mode):
-            return "unknown", "Configured path is not a locally visible directory."
-    if not stat.S_ISREG(info.st_mode):
-        return "absent", f"Required regular file is absent: {relative}."
-    return "present", f"Observed local file {relative}; runtime readability and contents remain unchecked."
+    return _hep.local_file(root, relative, refused_parts=("pnfs",), messages=_LOCAL_FILE)
+
+
+# Route requirements: what an endpoint has (a "no_<feature>" requirement needs its absence).
+_FEATURES = {"fnal_data": lambda ep: bool(getattr(ep, "fnal_data", None)),
+             "stream_in": lambda ep: hasattr(ep, "stream_in"),
+             "stage_file": lambda ep: hasattr(ep, "stage_file"),
+             "shell": lambda ep: hasattr(ep, "_sh")}
+_UNSUPPORTED = "No supported endpoint route for this configuration (tables=all requires mounted FNAL/EAF)."
 
 
 def _route(task, endpoint, params):
-    mounted = bool(getattr(endpoint, "fnal_data", None))
-    streaming = hasattr(endpoint, "stream_in")
-    staged = hasattr(endpoint, "stage_file")
-    shell = hasattr(endpoint, "_sh")
-    for route in _routes(task):
-        requirements = route["requires"]
-        if ("fnal_data" in requirements and not mounted or
-                "no_fnal_data" in requirements and mounted or
-                "stream_in" in requirements and not streaming or
-                "stage_file" in requirements and not staged or
-                "shell" in requirements and not shell or
-                not _matches(route.get("when", {}), params)):
-            continue
-        return {"name": route["name"], "supported": True, "requirements": requirements,
-                "endpoint": getattr(endpoint, "name", "unknown"),
-                "reason": "Endpoint capabilities satisfy the registered route; not a live readiness check."}
-    return {"name": "unavailable", "supported": False, "requirements": _routes(task),
-            "endpoint": getattr(endpoint, "name", "unknown"),
-            "reason": "No supported endpoint route for this configuration (tables=all requires mounted FNAL/EAF)."}
+    return _hep.route(_routes(task), endpoint, params, _FEATURES, _UNSUPPORTED)
 
 
 def resolve(task, params, endpoint, tasks, chainpoint_module):
@@ -350,55 +310,35 @@ def resolve(task, params, endpoint, tasks, chainpoint_module):
     if task not in descriptors:
         raise ValueError(f"fastsimkit: unknown capability task {task!r}")
     descriptor = descriptors[task]
-    metrics = descriptor["metrics"]
     configuration = deepcopy({k: v for k, v in params.items() if k != "task"})
     if task == "crv_response" and configuration.get("response_config"):
         value = configuration["response_config"]
         if isinstance(value, str):
             configuration["response_config"] = json.loads(value)
-    for rule in descriptor["metric_rules"]:
-        if _matches(rule["when"], params):
-            for status in ("unavailable", "conditional"):
-                _set(metrics, rule[status], status, rule["reason"])
-    patterns = [dict(p, availability=p["status"]) for p in descriptor["metric_patterns"] if _matches(p["when"], params)]
-    route = _route(task, endpoint, params)
-    stream_only = ("input_wait_s", "inputs_reused") if task == "crv_response" else ("input_wait_s",)
-    if task in ("beam_point", "beam_sob", "beam_edep", "beam_edep_cpu", "beam_centuple", "crv_response"):
-        _set(metrics, stream_only, "available" if route["name"] == "streaming" else "unavailable",
-             "Emitted by the streaming delegate only." if route["name"] == "streaming" else
-             "Mounted/plain routes do not produce streaming wait or cache-reuse metrics.")
-    if task == "veto_c4":
-        observed, reason = _local_file(getattr(endpoint, "fnal_data", None),
-                                       "deadtime_run1a/ce_mix1bb_dev_sel.parquet")
-        _set(metrics, _DEADTIME, "unavailable" if observed == "absent" else "conditional",
-             reason + " Requires sufficient selected tracks/frames and finite runtime output.")
-    if task == "chain":
-        observations = [_local_file(getattr(endpoint, "fnal_data", None),
-                                    f"v2_fastC_v1/ref.001400_{i:08d}.root")
-                        for i in range(11, 11 + params.get("shards", 1))]
-        absent = all(s == "absent" for s, _ in observations)
-        reason = ("No held-out G4 reference files exist under the locally visible FNAL root." if absent else
-                  "G4 reference availability is conditional: " + observations[0][1] +
-                  " A readable reference with nonzero cluster rates is required at runtime.")
-        _set(metrics, ("max_abs_cluster_rate_rel",), "unavailable" if absent else "conditional", reason)
-    if not route["supported"]:
-        _set(metrics, metrics, "unavailable", route["reason"])
-        for pattern in patterns:
-            pattern.update(availability="unavailable", status="unavailable", reason=route["reason"])
-    return {"task": task, "metrics": metrics, "metric_patterns": patterns, "configuration": configuration,
-            "configurations": descriptor["configurations"], "route": route,
-            "validation_scope": descriptor["validation_scope"], "file_kinds": descriptor["file_kinds"]}
 
+    def adjust(metrics, route):
+        stream_only = ("input_wait_s", "inputs_reused") if task == "crv_response" else ("input_wait_s",)
+        if task in ("beam_point", "beam_sob", "beam_edep", "beam_edep_cpu", "beam_centuple", "crv_response"):
+            _set(metrics, stream_only, "available" if route["name"] == "streaming" else "unavailable",
+                 "Emitted by the streaming delegate only." if route["name"] == "streaming" else
+                 "Mounted/plain routes do not produce streaming wait or cache-reuse metrics.")
+        if task == "veto_c4":
+            observed, reason = _local_file(getattr(endpoint, "fnal_data", None),
+                                           "deadtime_run1a/ce_mix1bb_dev_sel.parquet")
+            _set(metrics, _DEADTIME, "unavailable" if observed == "absent" else "conditional",
+                 reason + " Requires sufficient selected tracks/frames and finite runtime output.")
+        if task == "chain":
+            observations = [_local_file(getattr(endpoint, "fnal_data", None),
+                                        f"v2_fastC_v1/ref.001400_{i:08d}.root")
+                            for i in range(11, 11 + params.get("shards", 1))]
+            absent = all(s == "absent" for s, _ in observations)
+            reason = ("No held-out G4 reference files exist under the locally visible FNAL root." if absent else
+                      "G4 reference availability is conditional: " + observations[0][1] +
+                      " A readable reference with nonzero cluster rates is required at runtime.")
+            _set(metrics, ("max_abs_cluster_rate_rel",), "unavailable" if absent else "conditional", reason)
 
-def _lookup(name, resolved):
-    metric = resolved["metrics"].get(name)
-    if metric is not None:
-        return metric
-    for pattern in resolved.get("metric_patterns", []):
-        if re.fullmatch(pattern["pattern"], name):
-            return {"availability": pattern.get("availability", pattern.get("status", "conditional")),
-                    "unit": pattern["unit"], "reason": pattern["reason"]}
-    return None
+    return _hep.resolve(task, descriptor, params, _route(task, endpoint, params), configuration=configuration,
+                        adjust=adjust)
 
 
 def require_metrics(requested, resolved):
@@ -407,32 +347,7 @@ def require_metrics(requested, resolved):
     Conditional metrics remain explicitly conditional in ``resolved``. This does
     not materialize a dynamic sector census or promote conditional availability.
     """
-    if requested is None:
-        return []
-    if not isinstance(requested, (list, tuple)):
-        raise ValueError("fastsimkit: requested metrics must be a list of names")
-    seen = set()
-    for name in requested:
-        if not isinstance(name, str) or not _NAME.fullmatch(name):
-            raise ValueError(f"fastsimkit: invalid requested metric name {name!r}")
-        if name in seen:
-            raise ValueError(f"fastsimkit: duplicate requested metric {name!r}")
-        seen.add(name)
-        metric = _lookup(name, resolved)
-        if metric is None:
-            raise ValueError(f"fastsimkit: unknown requested metric {name!r}")
-        if metric["availability"] == "unavailable":
-            raise ValueError(f"fastsimkit: requested metric {name!r} unavailable: {metric['reason']}")
-    return sorted(seen)
-
-
-def _finite(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(value)
-    except (OverflowError, ValueError):
-        return False
+    return _hep.require_metrics(requested, resolved, label=LABEL)
 
 
 def validate_results(metrics, requested, resolved):
@@ -442,47 +357,9 @@ def validate_results(metrics, requested, resolved):
     non-extracted chain points. Availability is not evidence that a finite output
     was actually observed, so even available requested metrics are rechecked.
     """
-    names = require_metrics(requested, resolved)
-    if not isinstance(metrics, dict):
-        raise ValueError("fastsimkit: results metrics must be an object")
-    for name in names:
-        if name not in metrics:
-            raise ValueError(f"fastsimkit: requested metric {name!r} missing from results")
-        value = metrics[name]
-        if not _finite(value):
-            raise ValueError(f"fastsimkit: requested metric {name!r} must be a finite number")
-        check = _lookup(name, resolved).get("runtime_check", {})
-        if value in check.get("reject_values", ()):
-            raise ValueError(f"fastsimkit: requested metric {name!r} is an unavailable-population sentinel")
-        population = check.get("positive_metric")
-        if population and (not _finite(metrics.get(population)) or metrics[population] <= 0):
-            raise ValueError(f"fastsimkit: requested metric {name!r} requires {population} > 0")
-        if ("minimum" in check and value < check["minimum"] or
-                "maximum" in check and value > check["maximum"]):
-            raise ValueError(f"fastsimkit: requested metric {name!r} outside its result domain")
+    _hep.validate_results(metrics, requested, resolved, label=LABEL)
 
 
 def contract_results(metrics, requested, resolved):
     """Represent absent optional outputs explicitly, without emitting NaN/sentinels to BO."""
-    validate_results(metrics, requested, resolved)
-    output, unavailable = {}, {}
-    for name, value in metrics.items():
-        spec = _lookup(name, resolved)
-        if spec is not None and spec["availability"] == "unavailable":
-            unavailable[name] = spec["reason"]
-            continue
-        try:
-            if spec is not None:
-                validate_results(metrics, [name], resolved)
-            elif not _finite(value):
-                raise ValueError(f"unrecognized nonfinite result metric {name!r}")
-        except ValueError as exc:
-            if spec is None or spec["availability"] != "conditional":
-                raise
-            unavailable[name] = str(exc)
-            continue
-        output[name] = value
-    for name, spec in resolved["metrics"].items():
-        if name not in metrics and spec["availability"] != "available":
-            unavailable.setdefault(name, spec["reason"])
-    return output, unavailable
+    return _hep.contract_results(metrics, requested, resolved, label=LABEL)

@@ -1,4 +1,5 @@
-"""Dependency-free parameter admission for the kit and its streaming delegates.
+"""Dependency-free parameter admission for the kit and its streaming delegates: the Mu2e task schemas on
+hependpoints.parameters (Parameter, integer/number/enum, validate).
 
 These are structural/physical input domains, not commissioned physics envelopes.
 Numbers must be JSON numbers; whole-valued floats remain compatible with Mu2eBO.
@@ -6,60 +7,34 @@ Empty strings retain the CRV task's existing omitted-knob convention.
 """
 from __future__ import annotations
 
-import math
+from functools import partial
 import re
-from dataclasses import asdict, dataclass
 from typing import Any
+
+from hependpoints import parameters as _hep
 
 from . import plugins
 
+LABEL = "fastsimkit"
 
-@dataclass(frozen=True)
-class Parameter:
-    type: str
-    unit: str = "1"
-    role: str = "execution"
-    minimum: float | int | None = None
-    maximum: float | int | None = None
-    exclusive_minimum: bool = False
-    choices: tuple = ()
-    allow_empty: bool = False
+
+class Parameter(_hep.Parameter):
+    """hependpoints.parameters.Parameter with the kit's prefix and two Mu2e types: ``crv_response_config`` (inline
+    JSON, canonicalized by crvfastsim.response_config) and ``geometry`` (a beam/geom name or an FNAL-storage path)."""
+    LABEL = LABEL
 
     def parse(self, task: str, name: str, value: Any):
-        prefix = f"fastsimkit: {task} {name}"
+        prefix = f"{LABEL}: {task} {name}"
         if self.allow_empty and isinstance(value, str) and value == "":
             return ""
-        if self.type in ("integer", "number"):
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError(f"{prefix} must be a finite {self.type}, got {value!r}")
-            if isinstance(value, float) and not math.isfinite(value):
-                raise ValueError(f"{prefix} must be finite, got {value!r}")
-            if self.type == "integer" and isinstance(value, float) and not value.is_integer():
-                raise ValueError(f"{prefix} must be a whole number, got {value!r}")
-            if self.minimum is not None and (value < self.minimum or
-                                             (self.exclusive_minimum and value == self.minimum)):
-                op = ">" if self.exclusive_minimum else ">="
-                raise ValueError(f"{prefix} must be {op} {self.minimum}, got {value!r}")
-            if self.maximum is not None and value > self.maximum:
-                raise ValueError(f"{prefix} must be <= {self.maximum}, got {value!r}")
-            if self.type == "integer":
-                value = int(value)
-            else:
-                try:
-                    value = float(value)
-                except OverflowError:
-                    raise ValueError(f"{prefix} must be representable as a finite number") from None
-        elif self.type == "crv_response_config":
+        if self.type == "crv_response_config":
             from crvfastsim import response_config
             if not isinstance(value, (str, dict)):
                 raise ValueError(f"{prefix} must be a JSON object or inline JSON string")
             if isinstance(value, str) and value and not value.lstrip().startswith('{'):
                 raise ValueError(f"{prefix} must be inline JSON, not a kit-host file path")
             return response_config.canonical(response_config.parse(value, kit=True))
-        elif not isinstance(value, str):
-            raise ValueError(f"{prefix} must be a string, got {value!r}")
-        if self.choices and value not in self.choices:
-            raise ValueError(f"{prefix} must be one of {list(self.choices)}, got {value!r}")
+        value = super().parse(task, name, value)
         if self.type == "geometry":
             if not re.fullmatch(r"[A-Za-z0-9_./-]+", value) or ".." in value.split("/"):
                 raise ValueError(f"{prefix} must be a plain geometry name or path")
@@ -75,22 +50,10 @@ class Parameter:
                 raise ValueError(f"{prefix} must be nominal or a .txt file name under beam/geom")
         return value
 
-    def describe(self):
-        result = asdict(self)
-        result["choices"] = list(self.choices)
-        return result
 
-
-def integer(minimum=0, maximum=None, *, unit="count", role="fidelity"):
-    return Parameter("integer", unit, role, minimum, maximum)
-
-
-def number(minimum=None, maximum=None, *, unit="1", role="analysis", positive=False, optional=False):
-    return Parameter("number", unit, role, minimum, maximum, positive, allow_empty=optional)
-
-
-def enum(*choices, role="scenario"):
-    return Parameter("string", role=role, choices=choices)
+integer = partial(_hep.integer, cls=Parameter)
+number = partial(_hep.number, cls=Parameter)
+enum = partial(_hep.enum, cls=Parameter)
 
 
 def schema(task: str, names) -> dict[str, Parameter]:
@@ -181,17 +144,7 @@ SCALED_TASKS = ("beam_point", "beam_sob", "beam_edep", "beam_edep_cpu")
 
 def validate(task: str, params: dict, names, defaults=None) -> dict:
     """Fill defaults and enforce the same task domain before either endpoint dispatch."""
-    if not isinstance(params, dict) or any(not isinstance(k, str) for k in params):
-        raise ValueError("fastsimkit: params must be an object with string keys")
-    defaults = defaults or {}
-    extra = sorted(set(params) - set(names) - {"task"})
-    missing = sorted(set(names) - set(params) - set(defaults))
-    if extra or missing:
-        raise ValueError(f"fastsimkit: task {task!r} takes {list(names)}; extra {extra}, missing {missing}")
-    if "task" in params and params["task"] != task:
-        raise ValueError(f"fastsimkit: expected task {task!r}")
-    specs = schema(task, names)
-    out = {key: specs[key].parse(task, key, params.get(key, defaults.get(key))) for key in names}
+    out = _hep.validate(task, params, names, defaults, schema=schema, label=LABEL)
     for key in FIELD_SCALES:
         if out.get(key) == 1.0:
             del out[key]

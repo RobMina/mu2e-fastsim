@@ -16,39 +16,28 @@ mu2efastsim.site and each endpoint module.
 """
 from __future__ import annotations
 
-import json
 import os
 import shlex
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, Tuple
 
-from . import EndpointError, Resources, get
+from hependpoints import kit as _kit
+
+from . import Resources, get
 from mu2efastsim import site
 from .parameters import schema, validate as validate_parameters
 from . import capabilities, geometry as geometry_artifacts, plugins
-from .artifacts import digest
-from .submission import read_json, durable_json, submission_lock
 
 VERSION = "1"
-POLL_MS = 60_000
+POLL_MS = _kit.POLL_MS
 
-
-@dataclass(frozen=True)
-class Task:
-    params: Tuple[str, ...]
-    metrics: Tuple[str, ...]
-    resources: Resources
-    body: str           # bash; @sif@ and @p_<param>@ are substituted (shell-quoted); writes $M2FS_OUT/metrics.json
-    defaults: Dict[str, Any] = field(default_factory=dict)   # optional params (absent from a call: this value)
-    # the request for one call's validated params, when it depends on them (beam_edep_cpu: the electrons); else resources
-    sizer: Optional[Callable[[Dict[str, Any]], Resources]] = None
-    # the task's own checks of one call's validated params (crv_design: the triangle refusal, remedies); raises
-    # ValueError. Its delegates run them too, so a mounted body refuses the same points.
-    check: Optional[Callable[[Dict[str, Any]], Any]] = None
-
-    def resources_for(self, params: Dict[str, Any]) -> Resources:
-        return self.sizer(params) if self.sizer else self.resources
+# A task: params, metrics, resources, body (bash; @sif@ and @p_<param>@ are substituted, shell-quoted; writes
+# $M2FS_OUT/metrics.json), defaults, sizer (the request for one call's validated params, when it depends on them:
+# beam_edep_cpu's electrons) and check (the task's own checks of validated params, e.g. crv_design's triangle refusal;
+# its delegates run them too, so a mounted body refuses the same points). hependpoints.kit.Task.
+Task = _kit.Task
+_arg = _kit.arg                       # a param as a command-line word (200000.0 -> 200000)
+admit_resources = _kit.admit_resources   # an endpoint's pure resource policy, as a ValueError refusal
 
 
 _COMMON = """module load apptainer >/dev/null 2>&1
@@ -336,47 +325,39 @@ for _plugin in plugins.modules():
             _PLUGIN_SETS[_flag].add(_task)
 
 
-def _arg(v) -> str:
-    """A param as a command-line word; Mu2eBO sends every "number" as a float, so 200000.0 becomes 200000."""
-    if isinstance(v, float) and v.is_integer():
-        return str(int(v))
-    return str(v)
+class FastsimKit(_kit.Kit):
+    """The Mu2e evaluator kit: hependpoints.kit.Kit with the fast-chain task tables, the chain_point fan-out, the
+    endpoint delegates, the beam-target geometry handoff and the Mu2e refusals."""
+    label = "fastsimkit"
+    poll_ms = POLL_MS
+    resources_type = Resources
+    handoff = geometry_artifacts.HANDOFF
+    handoff_placeholder = "@geometry_setup@"
+    handoff_suffix = 'GEOM="$M2FS_GEOMETRY"\n'
+    placeholders = ("@p_", "@sif@", "@tables@", "@metrics_py@", "@runtime_", "@fnal_data@")
+    target_fields = ("host", "account", "partition", "workdir", "fnal_data")
 
-
-def admit_resources(endpoint, resources):
-    """Run an endpoint's pure resource policy before preparing code or recording work."""
-    if hasattr(endpoint, "admit_resources"):
-        try:
-            endpoint.admit_resources(resources)
-        except EndpointError as exc:
-            raise ValueError(str(exc)) from exc
-
-
-class FastsimKit:
     def __init__(self, endpoint=None, state_dir: str | Path | None = None, sif: str | None = None):
-        root = Path(state_dir or os.environ.get("FASTSIMKIT_STATE_DIR", "~/.mu2efastsim/kit")).expanduser()
-        self.out_root = root / "out"
-        self.out_root.mkdir(parents=True, exist_ok=True)
         self._sif = sif
+        self._cp = None
+        super().__init__(endpoint, state_dir or os.environ.get("FASTSIMKIT_STATE_DIR", "~/.mu2efastsim/kit"))
+
+    @property
+    def tasks(self):
+        return TASKS
+
+    @property
+    def delegates(self):
+        return DELEGATES
+
+    def make_endpoint(self, root):
         name = os.environ.get("FASTSIMKIT_ENDPOINT", "uva")
         kw = {}
         gpu_type = os.environ.get("FASTSIMKIT_GPU_TYPE")
         if gpu_type and name in ("uva", "slurm_ssh"):     # auto (default), none (each task's own card), or a type name
             kw["gpu_type"] = None if gpu_type == "none" else gpu_type
-        self.ep = endpoint or get(name, state_dir=root / "jobs",
-                                  max_su_per_job=float(os.environ.get("FASTSIMKIT_MAX_SU_PER_JOB", "500")), **kw)
-        self._cp = None
-        self._delegates: Dict[str, Any] = {}
-
-    def _delegate(self, params=None, handle=None):
-        """Handler for a delegated task on this endpoint, or None (plain rendered task)."""
-        task = params.get("task") if params is not None else self._task_of(handle)
-        factory = DELEGATES.get(task)
-        if factory is None or not factory.applies(self.ep):
-            return None
-        if task not in self._delegates:
-            self._delegates[task] = factory.make(self)
-        return self._delegates[task]
+        return get(name, state_dir=root / "jobs",
+                   max_su_per_job=float(os.environ.get("FASTSIMKIT_MAX_SU_PER_JOB", "500")), **kw)
 
     @property
     def chain_point(self):
@@ -391,27 +372,23 @@ class FastsimKit:
             return params.get("task") == "chain_point"
         return self._task_of(handle) == "chain_point"
 
-    @staticmethod
-    def _task(params: Dict[str, Any]) -> Task:
-        if not isinstance(params, dict) or any(not isinstance(k, str) for k in params):
-            raise ValueError("fastsimkit: params must be an object with string keys")
-        name = params.get("task")
-        if not isinstance(name, str) or name not in TASKS:
-            raise ValueError(f"fastsimkit: unknown task {name!r}; choose from {sorted(TASKS)}")
-        t = TASKS[name]
-        extra = set(params) - set(t.params) - {"task"}
-        missing = set(t.params) - set(params) - set(t.defaults)
-        if extra or missing:
-            raise ValueError(f"fastsimkit: task {name!r} takes {list(t.params)}; extra {sorted(extra)}, "
-                             f"missing {sorted(missing)}")
-        return t
+    def _admit_params(self, params):
+        if self._is_cp(params):
+            handler = self.chain_point
+            from .chainpoint import validate
+            return {"task": "chain_point", **validate(params)}, handler
+        return super()._admit_params(params)
 
-    def _parameters(self, params):
-        t = self._task(params)
-        p = validate_parameters(params["task"], params, t.params, t.defaults)
-        if t.check is not None:
-            t.check(dict(p))
-        return {"task": params["task"], **p}
+    def _handler(self, handle):
+        if self._is_cp(handle=handle):
+            return self.chain_point
+        return self._delegate(handle=handle)
+
+    def schema(self, task, names):
+        return schema(task, names)
+
+    def validate_parameters(self, task, params, names, defaults):
+        return validate_parameters(task, params, names, defaults)
 
     @property
     def sif(self) -> str:
@@ -423,8 +400,9 @@ class FastsimKit:
         self._sif = value
 
     def render(self, params: Dict[str, Any], geometry=None) -> Tuple[str, Resources]:
-        params = self._parameters(params)
-        t = self._task(params)
+        return super().render(params, geometry)
+
+    def refuse_render(self, params):
         fnal = getattr(self.ep, "fnal_data", None)
         if params["task"] in DELEGATED_ONLY and not (fnal and params["task"] in MOUNTED_BODIES):
             raise ValueError(f"fastsimkit: task {params['task']!r} runs only through its endpoint delegate"
@@ -436,218 +414,38 @@ class FastsimKit:
         if params["task"] in FNAL_TASKS and not fnal:
             raise ValueError(f"fastsimkit: task {params['task']!r} reads Mu2e-internal inputs in place and needs an "
                              f"endpoint that mounts FNAL storage (eaf); {getattr(self.ep, 'name', '?')!r} does not")
+
+    def template(self, task, params):
         rt = self.ep.runtime() if hasattr(self.ep, "runtime") else APPTAINER_RUNTIME
-        body = t.body.replace("@runtime_a@", rt["a"]).replace("@runtime_t@", rt["t"])
-        if geometry is not None:
-            if params["task"] not in geometry_artifacts.GEOMETRY_TASKS or "@geometry_setup@" not in body:
-                raise ValueError("fastsimkit: task does not support geometry handoff")
-            setup = geometry_artifacts.stage_shell(geometry) + 'GEOM="$M2FS_GEOMETRY"\n'
-        else:
-            setup = ""
+        return task.body.replace("@runtime_a@", rt["a"]).replace("@runtime_t@", rt["t"])
+
+    def substitutions(self, task, params, body):
+        fnal = getattr(self.ep, "fnal_data", None)
         subs = {**({"sif": shlex.quote(self.sif)} if "@sif@" in body else {}),
-                **{f"p_{k}": shlex.quote(_arg(params.get(k, t.defaults.get(k)))) for k in t.params}}
+                **super().substitutions(task, params, body)}
         if fnal:
             subs["fnal_data"] = shlex.quote(fnal)
-        for k, v in subs.items():
-            body = body.replace(f"@{k}@", v)
-        if any(s in body for s in ("@p_", "@sif@", "@tables@", "@metrics_py@", "@runtime_", "@fnal_data@")):
-            raise ValueError(f"fastsimkit: unfilled placeholder in task {params['task']!r}")
-        body = body.replace("@geometry_setup@", setup)
-        res = t.resources_for(params)
-        admit_resources(self.ep, res)
-        return body, res
+        return subs
 
-    # -- contract ------------------------------------------------------------------------------------------------
-    def _admit(self, name, params, files, inputs, requested_metrics=None):
-        import re
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
-            raise ValueError(f"fastsimkit: bad handle {name!r}")
-        if not isinstance(params, dict) or any(not isinstance(k, str) for k in params):
-            raise ValueError("fastsimkit: params must be an object with string keys")
-        ref = geometry_artifacts.reference(files, inputs, params)
-        if ref is not None:
-            params = {**params, "geom": "nominal"}
-        if self._is_cp(params):
-            handler = self.chain_point
-            from .chainpoint import validate
-            params = {"task": "chain_point", **validate(params)}
-        else:
-            params = self._parameters(params)
-            handler = self._delegate(params=params)
-        known = self._task_of(name)
-        if known and known != params["task"]:
-            raise ValueError(f"fastsimkit: {name!r} already belongs to task {known!r}")
-        rendered = None
-        old = self._request(name)
-        if old is None:
-            if handler is not None:
-                result = handler.check(name, params)
-                if not result["ok"]:
-                    raise ValueError(result["message"])
-            else:
-                rendered = self.render(params)
+    def capabilities(self, task, params):
         from . import chainpoint
-        if old is None and known and (ref is not None or requested_metrics is not None):
-            raise ValueError("fastsimkit: cannot attach a new contract to an already submitted legacy handle")
-        cap = old["capabilities"] if old else capabilities.resolve(params["task"], params, self.ep, TASKS, chainpoint)
-        names = capabilities.require_metrics(requested_metrics, cap)
-        if old is not None:
-            self._resolve_request(name, params, ref, names, old)
-            if handler is not None and hasattr(handler, "check_binding"):
-                handler.check_binding(name, params, old["geometry"])
-        return params, handler, rendered, ref, cap, names
+        return capabilities.resolve(task, params, self.ep, TASKS, chainpoint)
 
-    def _request_path(self, name):
-        return self.out_root.parent / "requests" / f"{name}.json"
+    def require_metrics(self, requested, cap):
+        return capabilities.require_metrics(requested, cap)
 
-    def _request(self, name):
-        path = self._request_path(name)
-        record = read_json(path)
-        if record is None:
-            if path.exists():
-                raise ValueError("fastsimkit: corrupt request record")
-            return None
-        if (not isinstance(record, dict) or record.get("schema_version") != 1
-                or record.get("request_sha") != digest({k: v for k, v in record.items() if k != "request_sha"})):
-            raise ValueError("fastsimkit: corrupt request record")
-        return record
+    def contract_results(self, metrics, requested, cap):
+        return capabilities.contract_results(metrics, requested, cap)
 
-    def _target(self):
-        return {"endpoint": self.ep.name, **{k: str(getattr(self.ep, k, "")) for k in
-                ("host", "account", "partition", "workdir", "fnal_data")}}
-
-    def _resolve_request(self, name, params, ref, names, old):
-        if old is not None:
-            if old["params"] != params or old["requested_metrics"] != names or old["target"] != self._target():
-                raise ValueError("fastsimkit: request differs from the bound parameters, metrics or endpoint")
-            if geometry_artifacts.identity(ref) != geometry_artifacts.identity(old["geometry"]):
-                raise ValueError("fastsimkit: geometry differs from the bound request")
-            return geometry_artifacts.resolve(ref, saved=old["geometry"])
-        return geometry_artifacts.resolve(ref)
-
-    def check(self, name, params, files, inputs, requested_metrics=None) -> Dict[str, Any]:
-        try:
-            p, handler, rendered, ref, cap, names = self._admit(name, params, files, inputs, requested_metrics)
-            old = self._request(name)
-            artifact = self._resolve_request(name, p, ref, names, old)
-            if artifact is not None and handler is None and old is None:
-                self.render(p, geometry=artifact)
-        except (ValueError, EndpointError) as e:
-            return {"ok": False, "message": str(e)}
-        result = {"ok": True, "message": ""}
-        if requested_metrics is not None or ref is not None:
-            result.update(capabilities=old["capabilities"] if old else cap,
-                          geometry=geometry_artifacts.identity(artifact))
-        return result
-
-    def _task_of(self, handle) -> str:
-        p = self.out_root.parent / "tasks" / f"{handle}.txt"
-        return p.read_text().strip() if p.exists() else ""
-
-    def submit(self, name, params, files, inputs, requested_metrics=None) -> Dict[str, Any]:
-        from dataclasses import asdict
-        p, handler, rendered, ref, cap, names = self._admit(name, params, files, inputs, requested_metrics)
-        with submission_lock(self.out_root.parent / "requests", name):
-            old = self._request(name)
-            artifact = self._resolve_request(name, p, ref, names, old)
-            record = old
-            if record is None and (requested_metrics is not None or artifact is not None):
-                if self._task_of(name):
-                    raise ValueError("fastsimkit: cannot attach a new contract to an already submitted legacy handle")
-                if handler is None:
-                    rendered = self.render(p, geometry=artifact)
-                record = {"schema_version": 1, "params": p, "requested_metrics": names,
-                          "geometry": artifact, "capabilities": cap, "target": self._target(),
-                          "body": rendered[0] if handler is None else None,
-                          "resources": asdict(rendered[1]) if handler is None else None}
-                record["request_sha"] = digest(record)
-                durable_json(self._request_path(name), record)
-            if handler is not None:
-                self._record_task(name, p["task"])
-                if artifact is not None:
-                    return handler.submit(name, p, geometry=artifact)
-                return handler.submit(name, p)
-            script, res = rendered if record is None else (record["body"], Resources(**record["resources"]))
-            try:
-                self.ep.submit(name, script, res)
-            except EndpointError as e:
-                raise ValueError(str(e)) from e
-            self._record_task(name, p["task"])
-        return {"handle": name}
-
-    def _record_task(self, name, task):
-        tdir = self.out_root.parent / "tasks"
-        tdir.mkdir(parents=True, exist_ok=True)
-        (tdir / f"{name}.txt").write_text(task)
-
-    def status(self, handle) -> Dict[str, Any]:
-        if self._is_cp(handle=handle):
-            return self.chain_point.status(handle)
-        d = self._delegate(handle=handle)
-        if d is not None:
-            return d.status(handle)
-        s = self.ep.status(handle)
-        return {"state": s.state, "message": f"{s.site_state} {s.message}".strip(),
-                "poll_ms": POLL_MS if s.state == "working" else 0, "progress": None}
-
-    def results(self, handle) -> Dict[str, Any]:
-        result = self._results(handle)
-        record = self._request(handle)
-        if record is not None:
-            result["metrics"], unavailable = capabilities.contract_results(
-                result["metrics"], record["requested_metrics"], record["capabilities"])
-            result["metadata"]["unavailable_metrics"] = unavailable
-            result["metadata"].update(requested_metrics=record["requested_metrics"],
-                                       capabilities=record["capabilities"])
-            if record["geometry"] is not None:
-                ref = geometry_artifacts.verify_result(self.out_root / handle / "out", record["geometry"])
-                # The geometry FileRef comes first, so files_from forwards the reusable artifact. A task's data
-                # product (beam_edep's EdepAna ROOT file) stays after it: a downstream analysis step reads it
-                # (select it there by name, e.g. Mu2eBO's input_glob). Text diagnostics move to metadata.
-                result["metadata"]["diagnostic_files"] = [f for f in result["files"] if f.get("kind") == "text"]
-                result["files"] = [ref] + [f for f in result["files"] if f.get("kind") != "text"]
-                result["metadata"]["geometry"] = geometry_artifacts.identity(record["geometry"])
-        return result
-
-    def _results(self, handle) -> Dict[str, Any]:
-        if self._is_cp(handle=handle):
-            return self.chain_point.results(handle)
-        d = self._delegate(handle=handle)
-        if d is not None:
-            return d.results(handle)
-        s = self.ep.status(handle)
-        if s.state != "completed":
-            raise ValueError(f"fastsimkit: {handle!r} is {s.state}, not completed")
-        files = self.ep.fetch(handle, self.out_root)
-        mpath = self.out_root / handle / "out" / "metrics.json"
-        if not mpath.exists():
-            raise ValueError(f"fastsimkit: {handle!r} wrote no out/metrics.json")
-        if self._task_of(handle) in TABLE_TASKS and not (self.out_root / handle / "out" / "cleanup.txt").exists():
+    def check_output(self, handle, out):
+        if self._task_of(handle) in TABLE_TASKS and not (out / "cleanup.txt").exists():
             raise ValueError(f"fastsimkit: {handle!r} staged Mu2e-internal tables but wrote no cleanup record")
-        raw_metrics = json.loads(mpath.read_text())
-        if self._task_of(handle) == "tracker_point":
-            _tracker_task.validate_metrics(raw_metrics)
-            if not (mpath.parent / "provenance.json").is_file():
-                raise ValueError("fastsimkit: tracker_point wrote no provenance.json")
-        metrics = {k: float(v) for k, v in raw_metrics.items()}
-        if hasattr(self.ep, "after_results"):      # EAF: launch the next queued point, or stop an idle server
-            self.ep.after_results(handle)
-        meta = {"endpoint": self.ep.name, "job_id": s.job_id, "site_state": s.site_state}
-        code = self.out_root / handle / "out" / "code.txt"
-        if code.is_file():                          # a mounted body's code pin (_CODE_PIN)
-            meta["code"] = dict(line.split(" ", 1) for line in code.read_text().splitlines() if " " in line)
-        return {"metrics": metrics,
-                "files": [{"name": p.name, "uri": p.resolve().as_uri(), "kind": "text"} for p in files
-                          if p.suffix in (".json", ".txt", ".out", ".log")],
-                "metadata": meta}
 
-    def cancel(self, handle) -> Dict[str, Any]:
-        if self._is_cp(handle=handle):
-            return self.chain_point.cancel(handle)
-        d = self._delegate(handle=handle)
-        if d is not None:
-            return d.cancel(handle)
-        return {"state": self.ep.cancel(handle)}
+    def check_metrics(self, handle, metrics, out):
+        if self._task_of(handle) == "tracker_point":
+            _tracker_task.validate_metrics(metrics)
+            if not (out / "provenance.json").is_file():
+                raise ValueError("fastsimkit: tracker_point wrote no provenance.json")
 
     @staticmethod
     def describe() -> Dict[str, Any]:
@@ -691,37 +489,8 @@ class FastsimKit:
 
 
 def make_server(kit: FastsimKit):
-    from mcp.server.mcpserver import MCPServer
-
-    server = MCPServer(name="fastsimkit", version=VERSION)
-
-    @server.tool(structured_output=True)
-    def submit(name: str, params: dict[str, Any], files: list[dict[str, Any]],
-               inputs: list[dict[str, Any]], requested_metrics: list[str] | None = None) -> dict[str, Any]:
-        return kit.submit(name, params, files, inputs, requested_metrics)
-
-    @server.tool(structured_output=True)
-    def status(handle: str) -> dict[str, Any]:
-        return kit.status(handle)
-
-    @server.tool(structured_output=True)
-    def results(handle: str) -> dict[str, Any]:
-        return kit.results(handle)
-
-    @server.tool(structured_output=True)
-    def check(name: str, params: dict[str, Any], files: list[dict[str, Any]],
-              inputs: list[dict[str, Any]], requested_metrics: list[str] | None = None) -> dict[str, Any]:
-        return kit.check(name, params, files, inputs, requested_metrics)
-
-    @server.tool(structured_output=True)
-    def describe() -> dict[str, Any]:
-        return kit.describe()
-
-    @server.tool(structured_output=True)
-    def cancel(handle: str) -> dict[str, Any]:
-        return kit.cancel(handle)
-
-    return server
+    """The kit as an MCP server (hependpoints.kit.make_server; needs the optional mcp package)."""
+    return _kit.make_server(kit, name="fastsimkit", version=VERSION)
 
 
 def main() -> int:
