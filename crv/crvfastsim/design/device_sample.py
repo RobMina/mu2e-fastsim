@@ -2,7 +2,10 @@
 the overburden by the device stage-C transport (entry_jax), then the CE-like proxy (sample.crv_entry_states).
 
 The CRY source runs in chunks of accepted events; each chunk's selected primaries cross to the host once (the existing
-CRY boundary), the preselected muons go back to the device for the world transport, and only the proxy muons are kept.
+CRY boundary), the preselected muons of all chunks go back to the device together for the world transport
+(EntryTransport.run_many: each chunk keeps its own seed and batch keys, so the rows are those of one transport per
+chunk), and only the proxy muons are kept. The overburden world and its device kernels are built once per process
+(per GDML, counters and batch size) and reused by later builds.
 entry_compare compares two such samples (or a device sample with the host one) per generated CRY event and per live
 second; merge joins independent shards (distinct seeds and runs) into one sample.
 """
@@ -35,6 +38,18 @@ def _world(gdml, counters):
     c = S.G.find_counters(counters)
     return {"gdml": os.path.basename(str(gdml)), "gdml_sha256": _sha256(gdml),
             "counters": os.path.basename(str(c)), "counters_sha256": _sha256(c)}
+
+
+_ENTRY = {}     # (EntryWorld factory, world inputs, transport batch) -> EntryWorld: GDML load and kernels once per process
+
+
+def _entry_world(gdml, counters, world, backend, transport_batch):
+    key = (S.EntryWorld, world["gdml_sha256"], world["counters_sha256"], transport_batch if backend == "jax" else None)
+    if key not in _ENTRY:
+        _ENTRY[key] = ew = S.EntryWorld(gdml, counters)
+        if backend == "jax":
+            ew.device(transport_batch)
+    return _ENTRY[key]
 
 
 def _code():
@@ -71,13 +86,14 @@ def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY,
     from mu2efastsim import precision as dprec
     if events < 1 or chunk < 1:
         raise ValueError("events and chunk must be positive")
+    if backend not in ("jax", "numpy"):
+        raise ValueError(f"unknown entry-state backend: {backend}")
     config = PRESETS[preset](gdml)
+    world = _world(gdml, counters)
     t0 = time.perf_counter()
-    ew = S.EntryWorld(gdml, counters)
-    if backend == "jax":
-        ew.device(transport_batch)
+    ew = _entry_world(gdml, counters, world, backend, transport_batch)
     setup_s = time.perf_counter() - t0
-    parts, live, gen_s, tr_s, receipt = [], 0.0, 0.0, 0.0, {}
+    parts, pending, live, gen_s, tr_s, receipt = [], [], 0.0, 0.0, 0.0, {}
     with DeviceCosmicSource(config, seed=seed, require_gpu=require_gpu, selected_capacity=selected_capacity) as src:
         for i, start in enumerate(range(0, events, chunk)):
             n = min(chunk, events - start)
@@ -85,10 +101,21 @@ def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY,
             gen, subruns, receipt = src.generate(n, run=run, subrun=i + 1)
             b = time.perf_counter()
             rng = np.random.default_rng(np.random.SeedSequence([seed, i, 0x454E54]))
-            parts.append(S.crv_entry_states(gen, gdml, counters, rng, proxy, backend=backend, prepared=ew))
+            if backend == "jax":     # crv_entry_states' preselection and seed draw; the transport of all chunks below
+                pre = S.preselect(gen, proxy)
+                pending.append((pre, int(rng.integers(0, 2 ** 32, dtype=np.uint64))))
+            else:
+                parts.append(S.crv_entry_states(gen, gdml, counters, rng, proxy, backend=backend, prepared=ew))
             tr_s += time.perf_counter() - b
             gen_s += b - a
             live += float(subruns.livetime.sum())
+    if pending:
+        b = time.perf_counter()
+        dev = ew.device()
+        res = dev.run_many([(q["o"], q["d"], q["p"], sd) for q, sd in pending])
+        parts = [S.finish(q, *r, ew.y_plane, proxy, concrete_substituted=dev.substituted)
+                 for (q, _), r in zip(pending, res)]
+        tr_s += time.perf_counter() - b
     out = {k: np.concatenate([p[k] for p in parts]) for k in ("origin", "direction", "p", "p_generated", "event_key")}
     for k in _COUNTS:
         out[k] = int(sum(p[k] for p in parts))
@@ -97,7 +124,7 @@ def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY,
     keep = ("generator", "sampling", "device", "particle_capacity", "selected_capacity", "device_batches",
             "device_setup_s", "device_kernel_wall_s", "device_copy_wall_s", "rng", "cosmic_config")
     out["provenance"] = dict(preset=preset, seed=seed, run=run, events=events, chunk=chunk, transport=backend,
-                             transport_batch=transport_batch, world=_world(gdml, counters), code=_code(),
+                             transport_batch=transport_batch, world=world, code=_code(),
                              concrete_substituted=ew.device().substituted if backend == "jax" else None, precision=dprec.provenance(),
                              setup_s=setup_s, generation_s=gen_s, transport_s=tr_s,
                              cry={k: receipt[k] for k in keep if k in receipt})
