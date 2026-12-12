@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
-import math
+from functools import partial
 import shlex
 import threading
 import time
@@ -49,6 +49,8 @@ from .slurm_ssh import su_estimate
 from . import artifacts
 from .snapshots import prepare_code
 from .submission import submission_lock
+from . import staging
+from .staging import FnalSource  # noqa: F401  (old import path)
 
 PARAMS = ("shards", "files_per_job", "shard_offset", "max_events", "seed", "wall_minutes", "gen_set", "run_config",
           "chain_flags", "tier1b", "gen_events")
@@ -104,68 +106,26 @@ LIMITS = {"shards": (1, 32), "files_per_job": (1, 25), "shard_offset": (0, 99), 
           "run_config": (0, max(RUN_CONFIGS)), "chain_flags": (0, sum(CHAIN_FLAGS)), "tier1b": (0, len(TIER1B_PARAM) - 1),
           "gen_events": (0, 2**20 - 1)}
 
-BODY = """@common@@tables@CODE=@code@
+# the library once per node (hependpoints.staging.node_cache_shell): /dev/shm/crvfs_lib_<user>_<key>, one holder
+# file per job, deleted by the last holder; the job announces node, tmpfs dir, library dir and its state in the inbox
+LIB_CACHE, LIB_LOCK = "/dev/shm/crvfs_lib_${USER}_@libmd5@", "/dev/shm/crvfs_lib_${USER}.lock"
+BODY = ("""@common@@tables@CODE=@code@
 C() { apptainer exec --nv --cleanenv --env "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0},CRVFS_LOOKUP_DIR=$L,CRVFS_DATA=$L,CRVFS_OFFLINE_CACHE=$L/offline,PYTHONPATH=$CODE/crv:$CODE/core:$CODE/tracker" -B "$L" -B /dev/shm -B "$M2FS_OUT" -B "$CODE" --pwd "$CODE" @sif@ "$@"; }
 C python -c "import crvfastsim.analyses.runchain as r; assert hasattr(r, 'merge')" || { echo "runchain --emit missing in $CODE"; exit 5; }
 @native_probe@# library once per node: /dev/shm/crvfs_lib_<user>_<md5>, one holder file per job, deleted by the last holder (flock);
 # holders of jobs that left the queue are dropped first, so a killed job cannot keep the copy alive
-S=/dev/shm/crvfs_lib_${USER}_@libmd5@; LOCK=/dev/shm/crvfs_lib_${USER}.lock; J=${SLURM_JOB_ID:-0}
-lib_hold() { ( flock 9; mkdir -p "$S/holders"; chmod 700 "$S"
-  for h in "$S"/holders/*; do [ -e "$h" ] || continue; squeue -h -j "${h##*/}" -o %i 2>/dev/null | grep -q . || rm -f "$h"; done
-  touch "$S/holders/$J" ) 9>"$LOCK"; }
-lib_release() { ( flock 9; rm -f "$S/holders/$J"; [ -z "$(ls -A "$S/holders" 2>/dev/null)" ] && { rm -rf "$S"; echo "$(date -Is) $(hostname) deleted node library $S" >> "$M2FS_OUT/cleanup.txt"; } ) 9>"$LOCK"; }
-trap 'lib_release; rm -rf "$L"; echo "$(date -Is) $(hostname) deleted $L" >> "$M2FS_OUT/cleanup.txt"' EXIT
-lib_hold
-LIBSTATE=$( [ -f "$S/ready" ] && echo have || echo need )
-echo "$(hostname) $L $S $LIBSTATE" > "$(dirname "$M2FS_OUT")/inbox"      # read by the kit, which then streams the inputs in
-tw=$SECONDS; while [ $((SECONDS-tw)) -lt @waits@ ]; do [ -f "$L/ready" ] && [ -f "$S/ready" ] && break; sleep 5; done
-[ -f "$L/ready" ] && [ -f "$S/ready" ] || { echo "no input arrived within @waits@ s"; exit 3; }
-echo "{\\"input_wait_s\\": $((SECONDS-tw)), \\"wait_budget_s\\": @waits@, \\"library\\": \\"$LIBSTATE\\"}" > "$M2FS_OUT/wait.json"
-@gen_setup@
+"""
+        + staging.node_cache_shell(LIB_CACHE, LIB_LOCK, "lib_hold", "lib_release", "node library")
+        + staging.cleanup_trap("L", first="lib_release; ") + "lib_hold\n"
+        + staging.cache_state_shell("LIBSTATE", "$S/ready")
+        + staging.inbox_shell(("$L", "$S", "$LIBSTATE"))
+        + staging.wait_shell(("$L/ready", "$S/ready"), "@waits@", 5)
+        + staging.wait_record_shell({"wait_budget_s": "@waits@", "library": '"$LIBSTATE"'})
+        + """@gen_setup@
 C python -m crvfastsim runchain "${GEN[@]}" @genopts@ @tier1b@ @conds@ \\
   --gdml "$L/@gdml@" --jax --seed @seed@ @maxev@ @runcfg@ --emit "$M2FS_OUT/shard.json" --outdir "$M2FS_OUT/chain" > "$M2FS_OUT/chain.txt" 2>&1 || exit 6
 echo '{}' > "$M2FS_OUT/metrics.json"
-"""
-
-
-class FnalSource:
-    """Where the Mu2e-internal inputs live: read with `ssh <host> cat`, never copied to the kit host's disk.
-    ``host`` defaults to $FASTSIMKIT_FNAL_HOST and ``root`` to mu2efastsim.site.crv_data()."""
-
-    def __init__(self, host: str | None = None, root: str | None = None, runner=None):
-        self._host, self.root = host, (root or site.crv_data()).rstrip("/")
-        self.runner = runner
-
-    @property
-    def host(self) -> str:
-        return self._host or site.fnal_host()
-
-    @host.setter
-    def host(self, value: str) -> None:     # explicit retarget: overrides $FASTSIMKIT_FNAL_HOST for this source
-        self._host = value
-
-    def path(self, rel: str) -> str:
-        return f"{self.root}/{rel}"
-
-    def argv(self, rel: str) -> List[str]:
-        return ["ssh", "-o", "BatchMode=yes", self.host, "cat " + shlex.quote(self.path(rel))]
-
-    def md5(self, rel: str) -> str:
-        import subprocess
-        p = (self.runner or subprocess.run)(["ssh", "-o", "BatchMode=yes", self.host, "md5sum " + shlex.quote(self.path(rel))],
-                                            capture_output=True, timeout=600)
-        if p.returncode:
-            raise EndpointError(f"chain_point: md5sum of {rel} on {self.host} failed: {p.stderr[-200:]!r}")
-        return p.stdout.decode().split()[0]
-
-    def fingerprint(self, rel: str) -> dict:
-        import subprocess
-        cmd = artifacts.fingerprint_command(self.path(rel))
-        p = (self.runner or subprocess.run)(["ssh", "-o", "BatchMode=yes", self.host, cmd],
-                                            capture_output=True, timeout=900)
-        if p.returncode:
-            raise EndpointError(f"artifact fingerprint failed for {rel}: {p.stderr[-200:]!r}")
-        return artifacts.parse_fingerprint(p.stdout.decode())
+""")
 
 
 def validate(params: Dict[str, Any]) -> Dict[str, int]:
@@ -236,22 +196,11 @@ def small_inputs(p: Dict[str, int]) -> List[str]:
 
 
 def wait_budget_s(p: Dict[str, int], mbps: Optional[float] = None) -> int:
-    """Job-side input deadline [s]: slack + point bytes at the assumed kit-host link rate, at least WAIT_FLOOR_S."""
-    import os
-    if mbps is None:
-        mbps = os.environ.get("FASTSIMKIT_STREAM_MBPS", STREAM_MBPS)
-    try:
-        if isinstance(mbps, bool):
-            raise ValueError
-        mbps = float(mbps)
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError("fastsimkit: FASTSIMKIT_STREAM_MBPS must be a finite positive number") from None
-    if not math.isfinite(mbps) or mbps <= 0:
-        raise ValueError("fastsimkit: FASTSIMKIT_STREAM_MBPS must be a finite positive number")
-    wait = WAIT_SLACK_S + point_bytes(p) / (mbps * 1e6)
-    if not math.isfinite(wait):
-        raise ValueError("fastsimkit: FASTSIMKIT_STREAM_MBPS is too small for a finite input wait budget")
-    return int(max(WAIT_FLOOR_S, wait))
+    """Job-side input deadline [s]: slack + point bytes at the assumed kit-host link rate, at least WAIT_FLOOR_S
+    (hependpoints.staging.wait_budget_s; the rate from mbps, else $FASTSIMKIT_STREAM_MBPS, else STREAM_MBPS)."""
+    knobs = {"env": "FASTSIMKIT_STREAM_MBPS", "default": STREAM_MBPS, "label": "fastsimkit"}
+    rate = staging.stream_rate(mbps, **knobs)              # the rate is checked before the point is sized
+    return staging.wait_budget_s(point_bytes(p), rate, floor_s=WAIT_FLOOR_S, slack_s=WAIT_SLACK_S, **knobs)
 
 
 def chain_estimate_s(p: Dict[str, int]) -> float:
@@ -273,7 +222,7 @@ def gen_files(p: Dict[str, int], k: int) -> List[str]:
     return [pat.format(subruns[(o + k * f + i) % len(subruns)]) for i in range(f)]
 
 
-class ChainPoint:
+class ChainPoint(staging.StreamedTask):
     def __init__(self, kit, source: Optional[FnalSource] = None, code: Optional[str] = None, code_ref: str = "main",
                  background: bool = True, poll_s: float = 20.0, streams: int = 2):
         import os
@@ -290,7 +239,7 @@ class ChainPoint:
         self.dir = Path(kit.out_root).parent / "chain_point"
         self.dir.mkdir(parents=True, exist_ok=True)
         self._threads: Dict[str, threading.Thread] = {}
-        self._node_lib: Dict[str, threading.Lock] = {}     # one library stream per node at a time
+        self._nodes = staging.NodeLocks()                  # one library stream per node at a time
         self._lock = threading.Lock()
 
     # -- records -------------------------------------------------------------------------------------------------
@@ -304,12 +253,6 @@ class ChainPoint:
     def subs(self, name) -> List[str]:
         r = self.record(name)
         return [f"{name}.j{k}" for k in range(r["params"]["shards"])] if r else []
-
-    def _mark(self, sub, what, text=""):
-        (self.dir / f"{sub}.{what}").write_text(text)
-
-    def _has(self, sub, what) -> bool:
-        return (self.dir / f"{sub}.{what}").exists()
 
     # -- rendering -----------------------------------------------------------------------------------------------
     def _require_streaming(self):
@@ -433,24 +376,7 @@ class ChainPoint:
         if "manifest" not in (self.record(name) or {}):
             return
         for k, sub in enumerate(self.subs(name)):
-            if self._has(sub, "streamed") or self._has(sub, "streamerr"):
-                continue
-            if not self.background:
-                self.stream_step(name, k)
-                continue
-            with self._lock:
-                t = self._threads.get(sub)
-                if t is None or not t.is_alive():
-                    t = threading.Thread(target=self._stream_loop, args=(name, k), daemon=True)
-                    self._threads[sub] = t
-                    t.start()
-
-    def _stream_loop(self, name, k):
-        sub = self.subs(name)[k]
-        while not (self._has(sub, "streamed") or self._has(sub, "streamerr")):
-            if self.stream_step(name, k) == "gone":
-                return
-            time.sleep(self.poll_s)
+            self._stream(sub, name, k)
 
     def stream_step(self, name, k) -> str:
         """One attempt for sub-job k: 'waiting' (not started yet), 'gone' (left the queue), 'streamed', 'error'."""
@@ -458,7 +384,7 @@ class ChainPoint:
         st = self.ep.status(sub)
         if st.state != "working":
             return "gone"
-        inbox = self.ep.read_file(sub, "inbox").split()
+        inbox = staging.read_inbox(self.ep, sub)
         if len(inbox) < 2:
             return "waiting"
         host, tmp = inbox[0], inbox[1]
@@ -467,56 +393,37 @@ class ChainPoint:
         p = rec["params"]
         entries = {f["src"]: f for f in rec["manifest"]["inputs"]["files"]}
         lib = library_files(p)
-        from concurrent.futures import ThreadPoolExecutor
+        verify = lambda *a: artifacts.verify_cache(*a)      # noqa: E731  (looked up per call: tests patch it)
 
-        def one(rel):   # the library is the long pole; the small files and gen tables go alongside it
+        def one(rel, into=None):   # the library is the long pole; the small files and gen tables go alongside it
             entry = entries[rel]
-            want = entry["md5"]
-            with self._chan:
-                got = self.ep.stream_in(sub, host, f"{tmp}/{Path(rel).name}", entry["argv"])
-            if got != want:
-                raise EndpointError(f"md5 mismatch for {rel}: {got} != {want}")
+            staging.stream_file(self.ep, sub, host, f"{into or tmp}/{Path(rel).name}", entry["argv"], entry["md5"], rel,
+                                channel=self._chan)
+
         def library():   # once per node: the first sub-job there streams it, later ones find it (or wait for it)
             if shared is None:
                 for rel in lib:
                     one(rel)
                 return
-            cache_key = artifacts.digest([getattr(self.ep, "host", ""), host, shared])
-            with self._node_lib.setdefault(host, threading.Lock()), submission_lock(self.dir / ".cache-writers", cache_key):
-                have = self.ep.run_on_node(sub, host, f"test -f {shlex.quote(shared)}/ready && echo have || true").strip()
-                if have == "have":
-                    if not artifacts.verify_cache(self.ep, sub, host, shared, [entries[src] for src in lib]):
-                        raise EndpointError("cached library differs from pinned manifest")
-                    self._mark(sub, "libreused", host)
-                    return
-                for rel in lib:
-                    want = entries[rel]["md5"]
-                    with self._chan:
-                        got = self.ep.stream_in(sub, host, f"{shared}/{Path(rel).name}", entries[rel]["argv"])
-                    if got != want:
-                        raise EndpointError(f"md5 mismatch for {rel}: {got} != {want}")
-                if not artifacts.verify_cache(self.ep, sub, host, shared, [entries[src] for src in lib]):
-                    raise EndpointError("streamed library differs from pinned manifest")
-                self.ep.run_on_node(sub, host, f"touch {shlex.quote(shared)}/ready")
-                self._mark(sub, "libstreamed", host)
+            with self._nodes.hold(self.dir / ".cache-writers", staging.node_cache_key(self.ep, host, shared),
+                                  local_key=host):
+                state = staging.stage_dir(self.ep, sub, host, shared, [entries[src] for src in lib],
+                                          lambda: [one(rel, shared) for rel in lib], verify=verify,
+                                          ready_error="cached library differs from pinned manifest",
+                                          streamed_error="streamed library differs from pinned manifest")
+                self._mark(sub, "libreused" if state == "have" else "libstreamed", host)
 
         try:
             with submission_lock(self.dir / ".stage-writers", sub):
                 used = small_inputs(p) + gen_files(p, k) + (lib if shared is None else [])
-                have = self.ep.run_on_node(sub, host, f"test -f {shlex.quote(tmp)}/ready && echo have || true").strip()
-                if have == "have":
-                    if not artifacts.verify_cache(self.ep, sub, host, tmp, [entries[src] for src in used]):
-                        raise EndpointError("ready shard inputs differ from pinned manifest; refusing overwrite")
-                    if shared is not None and not artifacts.verify_cache(self.ep, sub, host, shared, [entries[src] for src in lib]):
-                        raise EndpointError("ready shared library differs from pinned manifest")
-                else:
-                    with ThreadPoolExecutor(max_workers=self.streams) as ex:
-                        futs = [ex.submit(library)] + [ex.submit(one, rel) for rel in small_inputs(p) + gen_files(p, k)]
-                        for f in futs:
-                            f.result()
-                    if not artifacts.verify_cache(self.ep, sub, host, tmp, [entries[src] for src in used]):
-                        raise EndpointError("streamed inputs differ from pinned manifest")
-                    self.ep.run_on_node(sub, host, f"touch {shlex.quote(tmp)}/ready")
+                fill = lambda: staging.parallel(                # noqa: E731
+                    [library] + [partial(one, rel) for rel in small_inputs(p) + gen_files(p, k)], self.streams)
+                state = staging.stage_dir(self.ep, sub, host, tmp, [entries[src] for src in used], fill, verify=verify,
+                                          ready_error="ready shard inputs differ from pinned manifest; refusing overwrite",
+                                          streamed_error="streamed inputs differ from pinned manifest")
+                if (state == "have" and shared is not None
+                        and not verify(self.ep, sub, host, shared, [entries[src] for src in lib])):
+                    raise EndpointError("ready shared library differs from pinned manifest")
         except EndpointError as e:
             self._mark(sub, "streamerr", str(e))
             self.ep.cancel(sub)
@@ -558,8 +465,7 @@ class ChainPoint:
         for index, sub in enumerate(self.subs(name)):
             fs = self.ep.fetch(sub, self.kit.out_root)
             out = Path(self.kit.out_root) / sub / "out"
-            if not (out / "cleanup.txt").exists():
-                raise ValueError(f"fastsimkit: {sub!r} staged Mu2e-internal inputs but wrote no cleanup record")
+            staging.require_receipt(out, sub)
             if "manifest" in rec:
                 artifacts.verify_result(out, rec["manifest"])
             s = json.loads((out / "shard.json").read_text())

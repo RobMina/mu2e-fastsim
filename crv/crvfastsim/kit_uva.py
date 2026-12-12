@@ -32,47 +32,20 @@ from pathlib import Path
 from typing import Any, Dict
 
 from mu2efastsim.endpoints import EndpointError, Resources
-from mu2efastsim.endpoints.chainpoint import FnalSource
+from mu2efastsim.endpoints import staging
+from mu2efastsim.endpoints.staging import FnalSource
 from mu2efastsim.endpoints.artifacts import (binding, checked_record, input_digest, make_manifest, resolve_image,
                                            resolve_inputs, runtime_prefix, verify_cache, verify_result)
 from mu2efastsim.endpoints.snapshots import prepare_code
-from mu2efastsim.endpoints.submission import submission_lock
 
 from . import kit_task
 
 # Each stream is an ssh channel to the FNAL host and one to the endpoint, both on one ControlMaster per host, which sshd
 # caps at MaxSessions (10, see chainpoint): at most FASTSIMKIT_MAX_CHANNELS streams and md5 calls across all points of the
 # kit process (4: q=4 points starting together refused sessions at 6 streams plus md5 calls plus polling, crvpb03/04).
-class _Slots:
-    """Cross-process semaphore: N lock files under FASTSIMKIT_CHANNEL_DIR, one held (flock) per open channel. Every
-    point is its own kit process (one graph.run per point), so an in-process cap cannot bound the ssh sessions."""
-
-    def __init__(self, n, root):
-        self.n, self.root = max(1, n), Path(os.path.expanduser(root))
-        self._local = threading.local()
-
-    def __enter__(self):
-        import fcntl
-        self.root.mkdir(parents=True, exist_ok=True)
-        while True:
-            for i in range(self.n):
-                fh = open(self.root / f"slot{i}", "a")
-                try:
-                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    fh.close()
-                    continue
-                self._local.__dict__.setdefault("held", []).append(fh)
-                return self
-            time.sleep(0.5)
-
-    def __exit__(self, *exc):
-        import fcntl
-        fh = self._local.held.pop()
-        fcntl.flock(fh, fcntl.LOCK_UN)
-        fh.close()
-
-
+# Every point is its own kit process (one graph.run per point), so the cap is hependpoints' cross-process ChannelSlots
+# (one flock'ed slot file per channel under FASTSIMKIT_CHANNEL_DIR).
+_Slots = staging.ChannelSlots     # old name
 CHANNELS = _Slots(int(os.environ.get("FASTSIMKIT_MAX_CHANNELS", 4)),
                   os.environ.get("FASTSIMKIT_CHANNEL_DIR", "~/.mu2efastsim/ssh_slots"))
 RETRIES, RETRY_S = int(os.environ.get("FASTSIMKIT_STREAM_RETRIES", 3)), 20.0   # per file, before the point fails
@@ -82,19 +55,14 @@ WAIT_S = 1800          # input wait: ~530 MB through the kit host at >= 1 MB/s (
 # Inputs once per node: /dev/shm/crvfs_resp_<user>_<key> (key = SHA256 of the pinned input set), one holder per job,
 # deleted by the last holder (flock); holders of jobs that left the queue are dropped first. Knobs do not change the
 # inputs, so every later point of the same period on that node finds them ready and streams nothing.
-WAIT = r'''S=/dev/shm/crvfs_resp_${USER}_@inkey@; LOCK=/dev/shm/crvfs_resp_${USER}.lock; J=${SLURM_JOB_ID:-0}
-in_hold() { ( flock 9; mkdir -p "$S/holders" "$S/in"; chmod 700 "$S"
-  for h in "$S"/holders/*; do [ -e "$h" ] || continue; squeue -h -j "${h##*/}" -o %i 2>/dev/null | grep -q . || rm -f "$h"; done
-  touch "$S/holders/$J" ) 9>"$LOCK"; }
-in_release() { ( flock 9; rm -f "$S/holders/$J"; [ -z "$(ls -A "$S/holders" 2>/dev/null)" ] && { rm -rf "$S"; echo "$(date -Is) $(hostname) deleted node inputs $S" >> "$M2FS_OUT/cleanup.txt"; } ) 9>"$LOCK"; }
-trap 'in_release; rm -rf "$L"; echo "$(date -Is) $(hostname) deleted $L" >> "$M2FS_OUT/cleanup.txt"' EXIT
-in_hold; ln -sfn "$S/in" "$L/in"
-INSTATE=$( [ -f "$S/in/ready" ] && echo have || echo need )
-echo "$(hostname) $S/in $INSTATE" > "$(dirname "$M2FS_OUT")/inbox"     # read by the kit, which streams the inputs if needed
-tw=$SECONDS; while [ $((SECONDS-tw)) -lt @waits@ ]; do [ -f "$S/in/ready" ] && break; sleep 3; done
-[ -f "$S/in/ready" ] || { echo "no input arrived within @waits@ s"; exit 3; }
-echo "{\"input_wait_s\": $((SECONDS-tw)), \"inputs\": \"$INSTATE\"}" > "$M2FS_OUT/wait.json"
-'''
+WAIT = (staging.node_cache_shell("/dev/shm/crvfs_resp_${USER}_@inkey@", "/dev/shm/crvfs_resp_${USER}.lock",
+                                 "in_hold", "in_release", "node inputs", subdirs=("in",))
+        + staging.cleanup_trap("L", first="in_release; ") + 'in_hold; ln -sfn "$S/in" "$L/in"\n'
+        + staging.cache_state_shell("INSTATE", "$S/in/ready")
+        + staging.inbox_shell(("$S/in", "$INSTATE"),
+                              comment="     # read by the kit, which streams the inputs if needed")
+        + staging.wait_shell(("$S/in/ready",), "@waits@", 3)
+        + staging.wait_record_shell({"inputs": '"$INSTATE"'}))
 
 
 def validate(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -117,7 +85,7 @@ class Delegate:
         return CrvResponseStream(kit)
 
 
-class CrvResponseStream:
+class CrvResponseStream(staging.StreamedTask):
     def __init__(self, kit, source=None, code=None, background=True, poll_s=10.0):
         self.kit, self.ep = kit, kit.ep
         self.source = source or FnalSource(site.require("FASTSIMKIT_FNAL_HOST"),
@@ -130,7 +98,7 @@ class CrvResponseStream:
         self.dir.mkdir(parents=True, exist_ok=True)
         self._threads: Dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
-        self._node: Dict[str, threading.Lock] = {}      # one input stream per (node, cache) at a time
+        self._nodes = staging.NodeLocks()               # one input stream per (node, cache) at a time
         self.streams = int(os.environ.get("FASTSIMKIT_STREAMS", 3))      # parallel file streams per point
         self.device_float = os.environ.get("FASTSIMKIT_DEVICE_FLOAT") or "float32"    # MU2EFS_DEVICE_FLOAT of the jobs
         if self.device_float not in ("float64", "float32"):
@@ -145,12 +113,6 @@ class CrvResponseStream:
             return value
         scratch = site.setting("FASTSIMKIT_SCRATCH")
         return scratch + "/jaxcache" if scratch else ""
-
-    def _mark(self, name, what, text=""):
-        (self.dir / f"{name}.{what}").write_text(text)
-
-    def _has(self, name, what) -> bool:
-        return (self.dir / f"{name}.{what}").exists()
 
     def _rec(self, name):
         p = self.dir / f"{name}.json"
@@ -243,30 +205,14 @@ class CrvResponseStream:
     def ensure_streaming(self, name):
         if "manifest" not in (self._rec(name) or {}):
             return
-        if self._has(name, "streamed") or self._has(name, "streamerr"):
-            return
-        if not self.background:
-            self.stream_step(name)
-            return
-        with self._lock:
-            t = self._threads.get(name)
-            if t is None or not t.is_alive():
-                t = threading.Thread(target=self._loop, args=(name,), daemon=True)
-                self._threads[name] = t
-                t.start()
-
-    def _loop(self, name):
-        while not (self._has(name, "streamed") or self._has(name, "streamerr")):
-            if self.stream_step(name) == "gone":
-                return
-            time.sleep(self.poll_s)
+        self._stream(name, name)
 
     def stream_step(self, name) -> str:
         """One attempt: 'waiting' (job not started), 'gone' (left the queue), 'streamed', 'error'."""
         st = self.ep.status(name)
         if st.state != "working":
             return "gone"
-        inbox = self.ep.read_file(name, "inbox").split()
+        inbox = staging.read_inbox(self.ep, name)
         if len(inbox) < 2:
             return "waiting"
         host, tmp = inbox[0], inbox[1]
@@ -276,39 +222,15 @@ class CrvResponseStream:
                 raise ValueError("legacy streaming record has no artifact manifest")
             entries = rec["manifest"]["inputs"]["files"]
             import hashlib
-            # State-root locks serialize cooperating cache writers on the same endpoint and node.
+            # State-root locks serialize cooperating cache writers on the same endpoint and node (this key keeps the
+            # lock-file names of existing state roots).
             key = hashlib.sha256(f"{getattr(self.ep, 'host', '')} {host} {tmp}".encode()).hexdigest()
-            with self._lock:
-                node_lock = self._node.setdefault(key, threading.Lock())
-            with node_lock, submission_lock(self.dir / ".cache-writers", key):
-                have = self.ep.run_on_node(name, host, f"test -f {shlex.quote(tmp)}/ready && echo have || true").strip()
-                if have == "have":
-                    if not verify_cache(self.ep, name, host, tmp, entries):
-                        raise ValueError("ready input cache does not match the bound manifest; refusing overwrite")
+            with self._nodes.hold(self.dir / ".cache-writers", key):
+                items = sorted(entries, key=lambda entry: -entry["size"])     # the largest first
+                fill = lambda: staging.stream_entries(self.ep, name, host, tmp, items, streams=self.streams,  # noqa: E731
+                                                      channel=CHANNELS, retries=RETRIES, retry_s=RETRY_S)
+                if staging.stage_dir(self.ep, name, host, tmp, entries, fill, verify=verify_cache) == "have":
                     self._mark(name, "inputsreused", host)
-                else:
-                    from concurrent.futures import ThreadPoolExecutor
-
-                    def one(entry):
-                        for attempt in range(RETRIES + 1):
-                            try:
-                                with CHANNELS:
-                                    got = self.ep.stream_in(name, host, f"{tmp}/{entry['dest']}", entry["argv"])
-                            except EndpointError:
-                                if attempt == RETRIES:
-                                    raise
-                                time.sleep(RETRY_S * (attempt + 1))
-                                continue
-                            if got != entry["md5"]:
-                                raise ValueError(f"md5 mismatch for {entry['src']}: {got} != {entry['md5']}")
-                            return
-                    items = sorted(entries, key=lambda entry: -entry["size"])
-                    with ThreadPoolExecutor(max_workers=self.streams) as ex:
-                        for future in [ex.submit(one, entry) for entry in items]:
-                            future.result()
-                    if not verify_cache(self.ep, name, host, tmp, entries):
-                        raise ValueError("streamed input cache does not match the bound manifest")
-                    self.ep.run_on_node(name, host, f"touch {shlex.quote(tmp)}/ready")
         except (EndpointError, ValueError, KeyError) as e:
             self._mark(name, "streamerr", str(e))
             self.ep.cancel(name)
@@ -331,8 +253,7 @@ class CrvResponseStream:
             raise ValueError(f"fastsimkit: {name!r} is {s.state}, not completed")
         files = self.ep.fetch(name, self.kit.out_root)
         out = Path(self.kit.out_root) / name / "out"
-        if not (out / "cleanup.txt").exists():
-            raise ValueError(f"fastsimkit: {name!r} staged Mu2e-internal inputs but wrote no cleanup record")
+        staging.require_receipt(out, name)
         mpath = out / "metrics.json"
         if not mpath.exists():
             raise ValueError(f"fastsimkit: {name!r} wrote no out/metrics.json")
