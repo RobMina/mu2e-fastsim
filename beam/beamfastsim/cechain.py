@@ -29,6 +29,7 @@ import numpy as np
 
 from mu2efastsim import eioni, eslab, ehelix
 from mu2efastsim import materials as M
+from mu2efastsim.decays import isotropic  # noqa: F401  (C.isotropic: uniform unit vectors)
 
 from . import geometry as G
 
@@ -449,13 +450,6 @@ def transport(rng, geom, field, x0, u0, p0, t0, h=10.0, s_max=30000.0, msc=True,
     if z_record is None:
         return Result(fate, x, u, T, t, s, nfoil, nipa, nopa, nring)
     return Result(fate, x, u, T, t, s, nfoil, nipa, nopa, nring, rec_ok, rec_x, rec_u, rec_T, rec_t)
-
-
-def isotropic(rng, n):
-    ct = rng.uniform(-1.0, 1.0, n)
-    ph = rng.uniform(0.0, 2 * np.pi, n)
-    st = np.sqrt(1 - ct * ct)
-    return np.stack([st * np.cos(ph), st * np.sin(ph), ct], axis=1)
 
 
 def from_stops(rng, x_stop, t_stop, n, p=P_CE_AL, tau=TAU_MU_AL):

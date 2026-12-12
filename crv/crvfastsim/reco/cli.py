@@ -17,6 +17,7 @@ import time
 import awkward as ak
 import numpy as np
 
+from hepsimkernels.device.shapes import buckets as _p2   # vectorized power-of-two buckets
 from mu2efastsim import match, plots, stats
 from . import compare, pulsefit, reftables, waveform
 
@@ -609,10 +610,6 @@ def _synth_jax_batched(WJ, Q, tdc0_row, cfg, batch, noise=0.0, seed=0):
 
 
 SYNTH_BUCKET_GIB = 2.0   # [C, Q, L] float64 per call in _synth_jax_bucketed
-
-
-def _p2(x):
-    return (2 ** np.ceil(np.log2(np.maximum(x, 1)))).astype(np.int64)
 
 
 def _synth_jax_bucketed(WJ, Q, tdc0_row, cfg, noise=0.0, seed=0, budget_gib=SYNTH_BUCKET_GIB, window=(0.0, 1e5),

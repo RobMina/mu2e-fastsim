@@ -35,6 +35,8 @@ import sys
 from pathlib import Path
 
 import numpy as np
+from hepsimbench.paired import shard_hist as _shard_hist
+from hepsimbench.score import shards_entry as _shards
 
 WORKFLOW = "B1"
 E_MIN = 10.0
@@ -84,14 +86,6 @@ def shape_from_hits(hit_cluster, energy, x, y, n_clusters: int) -> dict:
     for k, v in (("mxx", dx * dx), ("myy", dy * dy), ("mxy", dx * dy)):
         out[k] = np.bincount(hc, weights=e * v, minlength=n_clusters) / ws
     return out
-
-
-def _shard_hist(shard, values, edges, n_shards):
-    return np.histogram2d(shard, values, bins=[np.arange(n_shards + 1) - 0.5, edges])[0]
-
-
-def _shards(name_rows: np.ndarray) -> dict:
-    return {f"b{i:05d}": [float(v) for v in row] for i, row in enumerate(name_rows)}
 
 
 def arm(clusters: dict, hits: dict | None, n_events: int, block: int = 100) -> tuple[dict, dict]:

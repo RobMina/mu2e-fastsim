@@ -8,6 +8,7 @@ from pathlib import Path
 
 import awkward as ak
 import numpy as np
+from hepsimbench.paired import paired_ratio
 import pandas as pd
 
 from . import VetoCard, vetoed
@@ -29,26 +30,21 @@ def align(reference, candidate):
 
 
 def paired_rate(stock, fast, groups):
-    """Count ratios and differences with paired cluster-robust errors by input shard."""
+    """Count ratios and differences with paired cluster-robust errors by input shard (hepsimbench.paired.paired_ratio:
+    shard-clustered, the difference per selected track)."""
     stock, fast = np.asarray(stock, float), np.asarray(fast, float)
     groups = np.asarray(groups)
     if stock.shape != fast.shape or stock.ndim != 1 or groups.shape != stock.shape:
         raise ValueError("stock, fast and shard arrays must be aligned one-dimensional arrays")
-    _, inverse = np.unique(groups, return_inverse=True)
-    n = np.bincount(inverse).astype(float)
-    a = np.bincount(inverse, weights=fast)
-    b = np.bincount(inverse, weights=stock)
-    size, shards = len(stock), len(n)
-    ratio = float(a.sum() / b.sum()) if b.sum() else None
-    difference = float((a.sum() - b.sum()) / size) if size else None
-    ratio_se = difference_se = None
-    if shards > 1:
-        factor = shards / (shards - 1)
-        if ratio is not None:
-            ratio_se = float(np.sqrt(factor * np.sum((a - ratio * b) ** 2)) / b.sum())
-        difference_se = float(np.sqrt(factor * np.sum((a - b - difference * n) ** 2)) / size)
-    return dict(stock=int(b.sum()), fast=int(a.sum()), n=size, shards=shards,
-                ratio=ratio, ratio_se=ratio_se, difference=difference, difference_se=difference_se)
+    size = len(stock)
+    q = paired_ratio(stock, fast, clusters=groups, exposure=np.ones(size)) if size else None
+    shards = q["units"] if q else 0
+    ratio = q["ratio"] if q else None
+    difference = q["difference"] if q else None
+    multi = shards > 1
+    return dict(stock=int(q["ref"]) if q else 0, fast=int(q["cand"]) if q else 0, n=size, shards=shards,
+                ratio=ratio, ratio_se=q["ratio_se"] if multi and ratio is not None else None,
+                difference=difference, difference_se=q["difference_se"] if multi else None)
 
 
 def compare(selection, card, fast=None, pmin=85., pmax=200., sectors=(), edges=None):

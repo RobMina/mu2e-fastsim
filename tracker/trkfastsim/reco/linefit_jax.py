@@ -7,6 +7,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from hepsimkernels.device.shapes import bucket
+
 from .linefit import C, MMU, MOM
 
 jax.config.update("jax_enable_x64", True)
@@ -137,7 +139,7 @@ def _pad_hits(H, n_pad):
 def fit(x0, H, drift, niter=8, drift_dt=False, use_tot=True, use_long=True, n_pad=None, chunk=65536):
     """numpy-in, numpy-out wrapper with the linefit.fit keys (x, cov, chi2, ndof, doca, dT)."""
     N = H["active"].shape[1]
-    n_pad = n_pad or max(16, 1 << int(np.ceil(np.log2(max(N, 1)))))
+    n_pad = n_pad or bucket(N, 16)
     Hp = _pad_hits(H, n_pad)
     d = {k: jnp.asarray(np.asarray(drift[k], np.float64)) for k in DRIFT_KEYS}
     outs = []
@@ -278,7 +280,7 @@ SCHEDULE = ((20.0, 1.0, 3.0), (10.0, 1.0, 3.0), (5.0, 1.0, 3.0), (5.0, 1.0, 3.0)
 def track_bucket(n, chunk, lo=64):
     """Padded track count of a fit call: next power of two (>= lo, <= chunk), so a stream of inputs compiles a few
     shapes; the padding repeats the last track and is trimmed (tracks are fitted independently)."""
-    return min(chunk, max(lo, 1 << int(np.ceil(np.log2(max(n, 1))))))
+    return min(chunk, bucket(n, lo))
 
 
 def fit_own_states(x0, H, drift, niter=4, use_tot=True, use_long=True, schedule=SCHEDULE, n_pad=None, chunk=32768):

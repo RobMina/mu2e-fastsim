@@ -26,6 +26,7 @@ from pathlib import Path
 import awkward as ak
 import numpy as np
 import pandas as pd
+from hepsimbench.paired import merge_tail as _merge_tail, paired_shape as _paired_shape
 import uproot
 
 from .. import runconfig, tables, tier1b
@@ -53,40 +54,14 @@ def paired_ratio(f, r):
 
 def merge_tail(F, R, min_ref=MIN_REF):
     """Merge bins from the top down until every merged bin's reference sum is at least min_ref (the last group joins
-    its lower neighbour). Returns (F, R, groups: list of original bin indices per merged bin)."""
-    tot = R.sum(0)
-    groups, cur, acc = [], [], 0.0
-    for b in range(len(tot) - 1, -1, -1):
-        cur.insert(0, b)
-        acc += tot[b]
-        if acc >= min_ref:
-            groups.insert(0, cur)
-            cur, acc = [], 0.0
-    if cur:
-        if groups:
-            groups[0] = cur + groups[0]
-        else:
-            groups = [cur]
-    merge = lambda X: np.stack([X[:, g].sum(1) for g in groups], 1)
-    return merge(F), merge(R), groups
+    its lower neighbour). Returns (F, R, groups: list of original bin indices per merged bin). hepsimbench.paired."""
+    return _merge_tail(F, R, min_ref)
 
 
 def paired_shape(F, R, n_shards=None):
     """Per (tail-merged) bin: summed difference, its paired per-shard error and pull; chi2/ndf over bins with a nonzero
-    error, with its null expectation (n - 1)/(n - 3) for t-distributed pulls of n shards."""
-    F, R = np.asarray(F, float), np.asarray(R, float)
-    F, R, groups = merge_tail(F, R)
-    n = len(F)
-    d = F - R
-    D = d.sum(0)
-    se = np.sqrt(n * d.var(0, ddof=1)) if n > 1 else np.zeros(D.shape)
-    ok = se > 0
-    pull = np.where(ok, D / np.where(ok, se, 1), 0.0)
-    return {"fast": F.sum(0).tolist(), "ref": R.sum(0).tolist(), "diff_err": se.tolist(), "pull": pull.tolist(),
-            "bins": groups, "zero_error_bins": [groups[i] for i in np.flatnonzero(~ok)],
-            "chi2_ndf": float((pull[ok] ** 2).mean()) if ok.any() else np.nan, "ndf": int(ok.sum()),
-            "chi2_ndf_null": (n - 1) / (n - 3) if n > 3 else np.nan,
-            "max_abs_pull": float(np.abs(pull[ok]).max()) if ok.any() else np.nan}
+    error, with its null expectation (n - 1)/(n - 3) for t-distributed pulls of n shards (hepsimbench.paired)."""
+    return _paired_shape(F, R, MIN_REF)
 
 
 def _hist(v, edges, w=None):

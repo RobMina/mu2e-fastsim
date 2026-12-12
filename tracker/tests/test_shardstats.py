@@ -172,3 +172,11 @@ def test_run_shard_range(tmp_path):
     res = SS.run([str(p)], str(tmp_path / "o"), pairs=["r:c"], shard_range=[21, 40], nflip=200)
     m = res["comparisons"]["c_vs_r"]["meta"]
     assert m["N"] == 20 and m["shard_range"] == [21, 40]
+
+
+def test_empty_null_is_refused():
+    # without flips (or splits) there is no null to set limits from: refuse instead of reporting no flags
+    with pytest.raises(ValueError, match="nflip"):
+        SS.compare(None, "a", "b", nflip=0)
+    with pytest.raises(ValueError, match="nsplit"):
+        SS.split_null(None, "a", nsplit=0)

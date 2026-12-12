@@ -9,7 +9,7 @@ spin-zero pions (the spin-zero corrections are missing).
 """
 import numpy as np
 
-from mu2efastsim import eloss, materials, transport
+from mu2efastsim import decays, eloss, materials, transport
 
 MPI = 139.57039
 MMU = eloss.MMU
@@ -18,41 +18,38 @@ TAU_MU_NS = 2196.9811
 C_MM_NS = 299.792458
 TK_STOP_MEV = 0.2
 _TCUT_MEV = 1e9
+_MASSES = {211: MPI, -211: MPI, 13: MMU, -13: MMU}
+_LIFETIMES = {211: TAU_PI_NS, -211: TAU_PI_NS, 13: TAU_MU_NS, -13: TAU_MU_NS}
 
 __all__ = ["MPI", "MMU", "TAU_PI_NS", "TAU_MU_NS", "C_MM_NS", "TK_STOP_MEV",
            "mass_mev", "lifetime_ns", "sample_proper_lifetime", "decay_pions", "material_step"]
 
 
-def _is_pion(pdg):
-    pdg = np.asarray(pdg)
-    if not np.all(np.isin(pdg, (-211, -13, 13, 211))):
-        raise ValueError("pdg must contain only charged pions (+/-211) or muons (+/-13)")
-    return np.abs(pdg) == 211
-
-
 def mass_mev(pdg):
-    """Invariant masses for scalar/array PDG IDs; other species raise ValueError.
+    """Invariant masses for scalar/array PDG IDs of charged pions and muons; other species raise ValueError
+    (hepsimkernels.decays.mass_mev on this module's table).
 
     PDG +211 is pi+, -211 pi-, +13 mu-, -13 mu+. Charge signs must not be
     inferred uniformly from sign(pdg); daughter IDs are the driver's job.
     """
-    return np.where(_is_pion(pdg), MPI, MMU)
+    return decays.mass_mev(pdg, _MASSES)
 
 
 def lifetime_ns(pdg):
     """Mean vacuum proper lifetimes [ns], same for both charges; shape follows pdg."""
-    return np.where(_is_pion(pdg), TAU_PI_NS, TAU_MU_NS)
+    return decays.lifetime_ns(pdg, _LIFETIMES)
 
 
 def sample_proper_lifetime(rng, pdg):
-    """Independent exponential proper lifetimes [ns], shape follows scalar/array pdg.
+    """Independent exponential proper lifetimes [ns], shape follows scalar/array pdg
+    (hepsimkernels.decays.sample_proper_lifetime).
 
     Draw once per particle and integrate d(proper time) = mass * ds / (p*c)
     along its flight. At fixed momentum, lab time = gamma * proper time and
     decay distance = (p/mass) * c * proper time. At rest, lab and proper time
     coincide; this sampler does not implement muon capture or decay daughters.
     """
-    return rng.exponential(lifetime_ns(pdg))
+    return decays.sample_proper_lifetime(rng, pdg, _LIFETIMES)
 
 
 def _momenta(pvec):
@@ -73,7 +70,8 @@ def _lanes(value, n, name):
 
 
 def decay_pions(rng, pvec):
-    """Return (muon_pvec, neutrino_pvec), each (N, 3), from pi+- -> mu+- nu.
+    """Return (muon_pvec, neutrino_pvec), each (N, 3), from pi+- -> mu+- nu
+    (hepsimkernels.decays.two_body_massless with MPI, MMU).
 
     Isotropic two-body emission in the pion rest frame with exact MPI/MMU and
     a massless neutrino; no muon polarisation is tracked. The Lorentz boost is
@@ -81,19 +79,7 @@ def decay_pions(rng, pvec):
     -211 -> (+13, -14); these are mu+/nu_mu and mu-/anti-nu_mu respectively.
     Input pvec is not modified; an empty batch is supported.
     """
-    pvec = _momenta(pvec)
-    costh = rng.uniform(-1.0, 1.0, len(pvec))
-    phi = rng.uniform(0.0, 2 * np.pi, len(pvec))
-    sinth = np.sqrt(np.maximum(1 - costh * costh, 0.0))
-    direction = np.column_stack((sinth * np.cos(phi), sinth * np.sin(phi), costh))
-    pstar = (MPI - MMU) * (MPI + MMU) / (2 * MPI)
-    rest_mu = pstar * direction
-    emu = np.hypot(pstar, MMU)
-    epi = np.hypot(np.linalg.norm(pvec, axis=1), MPI)
-    projection = np.sum(pvec * rest_mu, axis=1) / (epi + MPI)
-    mu = rest_mu + ((emu + projection) / MPI)[:, None] * pvec
-    nu = -rest_mu + ((pstar - projection) / MPI)[:, None] * pvec
-    return mu, nu
+    return decays.two_body_massless(rng, pvec, MPI, MMU)
 
 
 def material_step(rng, mat, pvec, pdg, length_mm, thickness_x0_before=0):

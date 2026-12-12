@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from hepsimbench.paired import batch_var
 import uproot
 
 from crvfastsim.validation import compare as C
@@ -75,16 +76,16 @@ def score(ref, cand, shards):
         var = (kf[coll][0] * s1 + kf[coll][1] * s2) if coll else (s1 + s2)
         chi = float(((s1 - s2)[m] ** 2 / var[m]).sum() / m.sum())
         d = (b - a)[:, 1:-1]
-        vp = n / (n - 1) * ((d - d.mean(0)) ** 2).sum(0)
+        vp = batch_var(d)
         q = vp > 0
         pair = float(((s2 - s1)[q] ** 2 / vp[q]).sum() / max(q.sum(), 1)) * (n - 3) / (n - 1)
         t = (b.sum(1) - a.sum(1))
         res[k] = {"chi2": chi, "paired": pair, "bins": int(m.sum()), "n_ref": float(a.sum()), "n_cand": float(b.sum()),
-                  "rel": float(t.sum() / a.sum()), "rel_se": float(np.sqrt(n / (n - 1) * ((t - t.mean()) ** 2).sum()) / a.sum())}
+                  "rel": float(t.sum() / a.sum()), "rel_se": float(np.sqrt(batch_var(t)) / a.sum())}
     p, c = np.stack([r[PE][0] for r in ref]), np.stack([r[PE][0] for r in cand])
     d = c[:, -1] - p[:, -1]
     res["_overflow"] = {"ref": float(p[:, -1].sum()), "cand": float(c[:, -1].sum()), "ratio": float(c[:, -1].sum() / p[:, -1].sum()),
-                        "ratio_se": float(np.sqrt(n / (n - 1) * ((d - d.mean()) ** 2).sum()) / p[:, -1].sum())}
+                        "ratio_se": float(np.sqrt(batch_var(d)) / p[:, -1].sum())}
     return res
 
 
@@ -93,7 +94,7 @@ def detail(ref, cand, key, n):
     a = np.stack([r[key][0] for r in ref])[:, 1:-1]
     b = np.stack([r[key][0] for r in cand])[:, 1:-1]
     d = b - a
-    se = np.sqrt(n / (n - 1) * ((d - d.mean(0)) ** 2).sum(0))
+    se = np.sqrt(batch_var(d))
     e = ref[0][key][1]
     s1 = a.sum(0)
     return [(float(e[i]), float(e[i + 1]), float(s1[i]), float(b.sum(0)[i] / s1[i]), float(se[i] / s1[i]))

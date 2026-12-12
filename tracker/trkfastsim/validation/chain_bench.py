@@ -19,6 +19,7 @@ import resource
 import time
 
 import numpy as np
+from hepsimbench.bench import timed
 
 from mu2efastsim import tables
 from trkfastsim.kit import devchain
@@ -231,12 +232,11 @@ def main(argv=None):
                 jax.profiler.start_trace(str(a.outdir / f"trace_{gi:03d}"), create_perfetto_trace=True)
             if prof:
                 prof.enable()
-            t = time.perf_counter()
             if counter:
                 counter.reset()
-            r = devchain.run(gen, ctx, a.seed, b, digi_compact=compact, shape_growth=a.shape_growth,
-                             step_settings=step_settings)
-            wall = time.perf_counter() - t
+            # the lambda keeps devchain.run's own sync= apart from timed's sync=
+            r, wall = timed(lambda: devchain.run(gen, ctx, a.seed, b, digi_compact=compact, shape_growth=a.shape_growth,
+                                                 step_settings=step_settings))
             if prof:
                 prof.disable()
             if tracing:
