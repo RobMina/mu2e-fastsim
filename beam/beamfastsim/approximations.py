@@ -20,14 +20,17 @@ W1 = Workflow(
             stock="stock DS-entrance states of the reference (art ReadVirtualDetector) feed the DS stage",
             switch="tsdevice --arm (CLI only; the bench entry runs the condensed chain)"),
         Approximation(
-            "ts_vacuum_step", "TS stage step length in vacuum: the fixed step everywhere (default), or a long step "
-            "(up to 20 mm, at most 0.1 rad of turning and a 0.25 mm sagitta) where its chord crosses no material, "
-            "stays inside the envelope and does not reach the DS plane",
-            levels=("fixed", "long"), default="fixed", sets={"long": {"vacuum_step": 20.0}}, fast="long",
+            "ts_vacuum_step", "TS stage step length in vacuum: a long step where its chord crosses no material, "
+            "stays inside the envelope and does not reach the DS plane, up to 20 mm and capped at a 0.25 mm sagitta "
+            "(default, sagitta), the same with at most 0.1 rad of turning (long), or the fixed step everywhere "
+            "(fixed)",
+            levels=("sagitta", "long", "fixed"), default="sagitta",
+            sets={"long": {"vacuum_turn_cap": 0.1}, "fixed": {"vacuum_step": 0.0}}, fast="sagitta",
             fidelity="fixed", alternative=NONE,
-            stock="Geant4 takes field-limited steps in vacuum (deltaChord 0.25 mm); the fixed 2.5 mm step is the "
-                  "closer, slower model",
-            switch="tsdevice --vacuum-step; bench_chain(vacuum_step=); Settings.vacuum_step_mm"),
+            stock="Geant4 takes field-limited steps in vacuum (deltaChord 0.25 mm), as the sagitta level does; the "
+                  "fixed 2.5 mm step integrates the field more finely, at about twice the cost",
+            switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=); "
+                   "Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
     ),
     fixed={
         "pion_nuclear_interactions": "not modelled: pions reaching the DS are counted, not transported",
