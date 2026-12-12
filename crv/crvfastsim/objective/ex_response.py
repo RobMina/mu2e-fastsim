@@ -35,8 +35,11 @@ import hashlib
 import json
 
 import numpy as np
+from hepsimlib.fit.channels import profile_slope
+from hepsimlib.fit.fisher import covariance as _free_covariance
+from hepsimlib.fit.fisher import mean_gauge_matrix
+from hepsimlib.fit.optimize import lbfgsb, newton_polish
 from hepsimlib.likelihood.censored import CrossingPrediction, Selection, censored_nll, p_selected
-from scipy.optimize import minimize
 
 SCHEMA = "mu2e-crv-ex-response-v2"
 GLOBAL = ("inv_attenuation_per_m", "slowness_ns_per_m", "log_sigma_log_pe", "log_sigma_time_ns",
@@ -50,24 +53,15 @@ NG = 6
 # Positive-only closed form (formerly charge_time_calib)
 
 def _profile(index, nchan, distance, residual, weights):
-    """Weighted least squares of residual = intercept[channel] + slope * distance, intercepts profiled."""
-    weight_sum = np.bincount(index, weights=weights, minlength=nchan)
-    if not np.isfinite(weight_sum).all() or np.any(weight_sum <= 0):
-        raise ValueError("each fitted channel needs a recorded pulse with finite positive weight; "
-                         "exclude unsupported channels using fit data only")
-    xd = np.bincount(index, weights=weights * distance, minlength=nchan) / weight_sum
-    yd = np.bincount(index, weights=weights * residual, minlength=nchan) / weight_sum
-    x, y = distance - xd[index], residual - yd[index]
-    denominator = np.dot(weights, x * x)
-    if not np.isfinite(denominator) or denominator <= np.finfo(float).eps * np.dot(weights, distance * distance):
-        raise ValueError("the shared slope requires within-channel distance variation")
-    slope = np.dot(weights * x, y) / denominator
-    intercepts = yd - slope * xd
-    errors = y - slope * x
-    rms = np.sqrt(np.average(errors**2, weights=weights))
-    dof = max(len(index) - nchan - 1, 1)
-    slope_err = np.sqrt(np.dot(weights, errors**2) / dof / denominator)
-    return slope, intercepts, rms, slope_err
+    """Weighted least squares of residual = intercept[channel] + slope * distance, intercepts profiled
+    (hepsimlib.fit.channels.profile_slope)."""
+    try:
+        return profile_slope(index, nchan, distance, residual, weights)
+    except ValueError as exc:
+        if "positive weight" in str(exc):
+            raise ValueError("each fitted channel needs a recorded pulse with finite positive weight; "
+                             "exclude unsupported channels using fit data only") from exc
+        raise ValueError("the shared slope requires within-channel distance variation") from exc
 
 
 def profile_fit(channel, distance_mm, pe, expected_pe, time_ns, expected_time_ns, *, charge_weight=None,
@@ -241,27 +235,13 @@ def _hessian(theta, d, nchan, ref, free_global):
 
 def _gauge(nchan):
     """Linear map from (globals, g, o) to the reported (globals, log_scale, log_gain, time_zero, time_offset)."""
-    P = NG + 2 * nchan
-    T = np.zeros((P + 2, P))
-    T[:NG, :NG] = np.eye(NG)
-    mean = np.full(nchan, 1 / nchan)
-    T[NG, NG:NG + nchan] = mean
-    T[NG + 1:NG + 1 + nchan, NG:NG + nchan] = np.eye(nchan) - mean
-    T[NG + 1 + nchan, NG + nchan:] = mean
-    T[NG + 2 + nchan:, NG + nchan:] = np.eye(nchan) - mean
-    return T
+    return mean_gauge_matrix(NG, nchan, 2)
 
 
 def _covariance(H, free):
-    cov = np.zeros_like(H)
-    Hf = H[np.ix_(free, free)]
-    try:
-        chol = np.linalg.cholesky(Hf)
-    except np.linalg.LinAlgError:
-        return None
-    inv = np.linalg.inv(chol)
-    cov[np.ix_(free, free)] = inv.T @ inv
-    return cov
+    """Inverse of the free block of H (hepsimlib.fit.fisher.covariance); None when it is not positive definite."""
+    cov = _free_covariance(H, fixed=~free)
+    return None if np.isnan(cov).all() else cov
 
 
 REPORTED = ("delta_attenuation_per_mm", "delta_slowness_ns_per_mm", "sigma_log_pe", "sigma_time_ns",
@@ -329,72 +309,32 @@ MAX_SCALED_GRADIENT = 1e-2   # convergence: largest |gradient| x (start curvatur
 
 def _optimize(theta, free, d, nchan, ref):
     """L-BFGS-B on the summed NLL in parameters scaled by their start curvature, with box limits on the widths,
-    the excess noise and the walk (the walk box keeps corr(log PE, time) inside the bivariate rule's range)."""
+    the excess noise and the walk (the walk box keeps corr(log PE, time) inside the bivariate rule's range).
+    hepsimlib.fit.optimize.lbfgsb; the walk and excess noise snap to an edge they are pushed against."""
     H0 = _hessian(theta, d, nchan, ref, free[:NG])
     diag = np.diag(H0)[free]
     scale = 1 / np.sqrt(np.where(np.isfinite(diag) & (diag > 0), diag, 1.))
-    base = theta.copy()
-    def full(u):
-        t = base.copy()
-        t[free] = base[free] + scale * u
-        return t
 
-    def loss(u):
-        terms, grad = _nll(full(u), d, nchan, ref)
-        return terms.sum(), grad[free] * scale
+    def value_and_grad(t):
+        terms, grad = _nll(t, d, nchan, ref)
+        return terms.sum(), grad
 
     sq_max = float(np.exp(_charge_width(_eta(theta, d, nchan)[:, 0], theta[2], theta[5])[0]).max())
     walk_max = 0.9 * MAX_CORRELATION / np.sqrt(1 - MAX_CORRELATION ** 2) * np.exp(theta[3]) / sq_max
     limits = {2: (-7., 3.), 3: (-7., 3.), 4: (-walk_max, walk_max), 5: (0., 20.)}
-    bounds = [tuple((b - base[k]) / scale[i] for b in limits[k]) if k in limits else (None, None)
-              for i, k in enumerate(np.flatnonzero(free))]
-    result = minimize(loss, np.zeros(free.sum()), jac=True, method="L-BFGS-B", bounds=bounds,
-                      options={"maxiter": 3000, "ftol": 1e-15, "gtol": 1e-7, "maxcor": 30})
-    theta = full(result.x)
-    # A boxed parameter within 1e-3 of its (scaled) sigma of an edge, with the gradient pushing outward, is at it.
-    grad = _nll(theta, d, nchan, ref)[1]
-    index = {k: i for i, k in enumerate(np.flatnonzero(free))}
-    at_bound = []
-    for k in (4, 5):
-        if not free[k]:
-            continue
-        lo, hi = limits[k]
-        sk = scale[index[k]]
-        if ((theta[k] - lo) / sk < 1e-3 and grad[k] > 0) or ((hi - theta[k]) / sk < 1e-3 and grad[k] < 0):
-            at_bound.append(k)
-            theta[k] = lo if (theta[k] - lo) / sk < 1e-3 else hi
+    # A boxed walk or excess noise within 1e-3 of its (scaled) sigma of an edge, gradient pushing outward, is at it.
+    theta, result, at_bound = lbfgsb(value_and_grad, theta, free, scale, limits=limits, snap=(4, 5), snap_tol=1e-3,
+                                     options={"maxiter": 3000, "ftol": 1e-15, "gtol": 1e-7, "maxcor": 30})
     return theta, dict(scale=np.r_[scale], free=free.copy(), message=result.message, nit=result.nit,
                        limits={k: limits[k] for k in (4, 5)}), at_bound
 
 
 def _newton_polish(theta, free, d, nchan, ref, limits, steps=4):
     """Active-set Newton steps with the assembled Hessian after L-BFGS-B, kept while the NLL decreases. A boxed
-    parameter whose step would cross its edge is held at the edge (returned in the second list)."""
-    free = free.copy()
-    pinned = []
-    f = _nll(theta, d, nchan, ref)[0].sum()
-    for _ in range(steps + 2):
-        H = _hessian(theta, d, nchan, ref, free[:NG])[np.ix_(free, free)]
-        g = _nll(theta, d, nchan, ref)[1][free]
-        try:
-            step = np.linalg.solve(H, g)
-        except np.linalg.LinAlgError:
-            break
-        trial = theta.copy()
-        trial[free] -= step
-        crossed = [k for k in limits if free[k] and not limits[k][0] <= trial[k] <= limits[k][1]]
-        if crossed:
-            for k in crossed:
-                theta[k] = min(max(trial[k], limits[k][0]), limits[k][1])
-                free[k] = False
-                pinned.append(k)
-            f = _nll(theta, d, nchan, ref)[0].sum()
-            continue
-        ft = _nll(trial, d, nchan, ref)[0].sum()
-        if not np.isfinite(ft) or ft > f:
-            break
-        theta, f = trial, ft
-    return theta, pinned
+    parameter whose step would cross its edge is held at the edge (returned in the second list).
+    hepsimlib.fit.optimize.newton_polish."""
+    return newton_polish(lambda t: _nll(t, d, nchan, ref)[0].sum(), lambda t: _nll(t, d, nchan, ref)[1],
+                         lambda t, f: _hessian(t, d, nchan, ref, f[:NG]), theta, free, limits, steps)
 
 
 def fit(rows, *, sigma_log_pe=None, sigma_time_ns=None, excess_noise="fit", fit_widths=True, walk=True,
