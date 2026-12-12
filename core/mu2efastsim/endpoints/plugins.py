@@ -4,7 +4,7 @@ A plugin is a module that adds tasks to fastsimkit. It is found through the entr
 (an installed package declares ``[project.entry-points."mu2efastsim.kit_tasks"] <name> = "<package.module>"``) or, for
 plugins still in this repository, through IN_TREE (imported when importable, as the umbrella's packages are put on
 PYTHONPATH rather than installed). A plugin from an entry point replaces an in-tree plugin that registers the same
-task, so a task can move to its own package without the kit noticing. The discovery is hependpoints.plugins.TaskPlugins;
+task (the in-tree module is then skipped whole), so a task can move to its own package without the kit noticing. The discovery is hependpoints.plugins.TaskPlugins;
 this module names the group, the in-tree plugins and the kit's plugin contract.
 
 The module provides:
@@ -55,7 +55,9 @@ class _Plugins(TaskPlugins):
         return _entry_point_modules()
 
     def in_tree_modules(self) -> List[ModuleType]:
-        return _in_tree_modules()
+        # An in-tree module with any task an entry point registers is skipped whole (moved), not task by task.
+        taken = {task for module in _entry_point_modules() for task in module.KIT_TASKS}
+        return [module for module in _in_tree_modules() if not taken.intersection(module.KIT_TASKS)]
 
 
 _PLUGINS = _Plugins(GROUP, IN_TREE, label="fastsimkit")
