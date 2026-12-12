@@ -38,7 +38,7 @@ def test_crv_world_energy_arguments(monkeypatch, banded, edges):
         air.append(momentum.copy())
         return np.full_like(momentum, 2.)
 
-    monkeypatch.setattr(T, "slab_loss", slab)
+    monkeypatch.setattr(T.core_tr, "slab_loss", slab)
     monkeypatch.setattr(eloss, "dedx_restricted", dedx)
     out = T.world_loss(np.random.default_rng(1), np.tile([0., 3., 0.], (len(p), 1)),
                        np.tile([0., -1., 0.], (len(p), 1)), p, world, edges)
@@ -80,7 +80,7 @@ def test_crv_world_stopped_lane_stays_stopped(monkeypatch):
         seen.append(momentum.copy())
         return _kinetic(momentum)
 
-    monkeypatch.setattr(T, "slab_loss", slab)
+    monkeypatch.setattr(T.core_tr, "slab_loss", slab)
     out = T.world_loss(np.random.default_rng(1), np.tile([0., 2., 0.], (2, 1)),
                        np.tile([0., -1., 0.], (2, 1)), p, pieces, [2., 0.])
     np.testing.assert_allclose(seen[1], 0., atol=1e-6)
@@ -100,7 +100,7 @@ def test_world_air_before_solid_and_mixed_survival(monkeypatch, transport):
         kinetic = np.sqrt(momentum ** 2 + eloss.MMU ** 2) - eloss.MMU
         return np.where(momentum < 100., kinetic, 5.)
 
-    monkeypatch.setattr(transport, "slab_loss", slab)
+    monkeypatch.setattr(T.core_tr, "slab_loss", slab)
     monkeypatch.setattr(eloss, "dedx_restricted", lambda mat, p, cut: np.full_like(p, 2.))
     world = [_piece(materials.ALUMINIUM.name, 1., 2.)]
     out = transport.world_loss(np.random.default_rng(1), o, d, p, world, [3., 2., 1., 0.])
