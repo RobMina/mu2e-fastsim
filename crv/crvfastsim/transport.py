@@ -138,7 +138,8 @@ def load_below(gdml_path, geom, y_plane=None, margin=2000.0):
 def banded_world(world, edges=None):
     """core BandedWorld of a stage-C piece list, with each band's materials in first-appearance order (mat_order =
     core first_appearance_order, one list per band of `edges`), the order the piece-list path draws its slab losses in,
-    so both give the same steps for a seed. Call world_loss with the same edges (core raises ValueError otherwise)."""
+    so both give the same steps for a seed. Call world_loss with the same edges (core raises ValueError only when the band
+    count differs; other edges with the same count pass unchecked)."""
     edges = BAND_EDGES_Y if edges is None else np.asarray(edges, float)
     bw = core_tr.BandedWorld(world, edges)
     bw.mat_order = core_tr.first_appearance_order(world, edges)

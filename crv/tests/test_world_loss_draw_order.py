@@ -60,3 +60,11 @@ def test_banded_order_differs_from_the_sorted_order():
     a = fork_world_loss(np.random.default_rng(9), o, d, p, T.banded_world(PIECES, T.BAND_EDGES_Y), T.BAND_EDGES_Y)
     b = core_tr.world_loss(np.random.default_rng(9), o, d, p, world, T.BAND_EDGES_Y)
     assert not np.array_equal(a[0], b[0])
+
+
+def test_banded_world_mat_order_is_the_former_first_appearance_lists():
+    """banded_world's mat_order (core first_appearance_order) equals the comprehension crv's banded_world used before."""
+    edges = T.BAND_EDGES_Y
+    old = [list(dict.fromkeys(q[0] for q in PIECES if q[3][1] >= edges[k + 1] and q[2][1] <= edges[k]))
+           for k in range(len(edges) - 1)]
+    assert T.banded_world(PIECES, edges).mat_order == old

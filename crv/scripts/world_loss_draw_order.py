@@ -71,9 +71,9 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     t0 = time.time()
-    banded, _ = T.load_world(a.gdml, banded=True)
-    pieces = banded._pieces
-    edges = banded.edges
+    pieces, _ = T.load_world(a.gdml, banded=False)
+    edges = T.band_edges(T.Y_MSC_PLANE)
+    banded = T.banded_world(pieces, edges)              # what load_world(banded=True) returns
     o, d, p = muons(pieces, a.n, a.seed)
     rec = {"gdml": os.path.basename(a.gdml), "device_float": os.environ.get("MU2EFS_DEVICE_FLOAT", "unset"),
            "pieces": len(pieces), "bands": len(edges) - 1, "seed": a.seed}
