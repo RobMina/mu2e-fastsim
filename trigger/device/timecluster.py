@@ -667,7 +667,10 @@ def refine_pairs(ev, sd, oks, s, net, K, cnet=None):
 def _lanes(n):
     """Gathered clusters per mapped step for n clusters: LANES when set; else 1 on a CPU backend (each cluster runs
     its own loop counts) and all n on other backends (one vmapped step: its masked loops run as long as the slowest
-    cluster, and a GPU runs the clusters side by side instead of n sequential steps of small kernels)."""
+    cluster, and a GPU runs the clusters side by side instead of n sequential steps of small kernels). The backend is
+    jax.default_backend() at trace time: a jit placed on another device gets that backend's lane count (same results,
+    other speed). All n lanes means memory in n x hits (a vmapped lax.cond runs both branches); n is the pair capacity
+    K, E x producers per group on the default path, 8 times that with calo-seeded clusters."""
     if LANES is not None:
         return max(1, int(LANES))
     return 1 if jax.default_backend() == "cpu" else max(1, n)
