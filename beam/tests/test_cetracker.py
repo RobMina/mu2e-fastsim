@@ -317,6 +317,10 @@ def test_bench_run_starts_runs_pairs_unless_rpc_legs_electron(monkeypatch):
     assert seen[-1][0] == 1 and seen[-1][1] is None
     H.bench_run_starts((g, None, 3, None))                        # DIO: no positron leg
     assert seen[-1][1] is None
+    H.bench_run_starts((g, gp, 3, None), digis=False)             # no digis: the electron only, exact
+    assert seen[-1][1] is None
+    H.bench_run_starts((g, gp, 3, None), digis=False, rpc_pmin=60.0)
+    assert seen[-1][1] is None and seen[-1][2] == {"rpc_pmin": 60.0}
     with pytest.raises(ValueError, match="rpc_legs"):
         H.bench_run_starts((g, gp, 3, None), rpc_legs="positron")
 

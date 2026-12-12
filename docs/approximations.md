@@ -176,6 +176,10 @@ behaviour and any stock-art route outside the chain's levels:
     generated capture (250,000 pairs) the ratio is 0.987 / 0.975 +- 0.023. The generator-file bench entry
     (`cetracker:bench_prepare_starts`, `bench_run_starts`) runs pairs for an RPC file; DIO and CE births have no
     positron. The `cetracker` CLI writes the electron's injector table and records `electron` for an RPC file.
+    Without digis (the track-observable and tracker-entry boundary) the positron leg changes no track observable or
+    tracker-entry state, only the merged straw steps, so `bench_run_starts(digis=False)` runs the electron only at
+    either level: an exact speed setting. A run of the real chain on production RPC births checks that the pair and
+    the electron give bit-identical observables and entry states without digis, in both dtypes.
   - The albedo levels act on the device tracker; the NumPy tracker has none.
   - `straw_wall=complete` is the existing opt-in complete outer wall.
   - `tracker_rows=sampled` (opt-in, by name only) draws each track's rows (`nrow`, read by the response layer only

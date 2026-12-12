@@ -811,7 +811,9 @@ def bench_prepare_starts(n, seed=None):
 def bench_run_starts(prepared, seed=1, digis=True, rpc_legs="pair", rpc_pmin=None, **chain_kw):
     """mu2efastsim.bench entry point for generator-file births (bench_prepare_starts): the whole device chain on the
     prepared births. An RPC file runs pair events (both legs, transport_pair) unless rpc_legs="electron" (W4
-    approximation rpc_legs); a DIO file has no positrons and runs the electrons. rpc_pmin (W4 approximation rpc_pmin,
+    approximation rpc_legs); a DIO file has no positrons and runs the electrons. With digis=False an RPC file runs the
+    electron only whatever rpc_legs says (an exact speed setting): without digis the positron leg changes no track
+    observable or tracker-entry state, only the merged straw steps. rpc_pmin (W4 approximation rpc_pmin,
     opt-in): only the events whose electron birth has |p| >= rpc_pmin run (run(rpc_pmin=)); the timer still counts every
     prepared birth. Returns the device outputs the timer waits on."""
     if rpc_legs not in RPC_LEGS:
@@ -820,7 +822,8 @@ def bench_run_starts(prepared, seed=1, digis=True, rpc_legs="pair", rpc_pmin=Non
     if s is not None:
         seed = s
     pmin = {} if rpc_pmin is None else {"rpc_pmin": float(rpc_pmin)}
-    res = run(births, seed, digis=digis, positrons=positrons if rpc_legs == "pair" else None, **pmin, **chain_kw)
+    pair = rpc_legs == "pair" and digis                 # no digis: the positron leg changes no observable (exact)
+    res = run(births, seed, digis=digis, positrons=positrons if pair else None, **pmin, **chain_kw)
     return dict(track=res.get("track"), nrow=res.get("nrow"),
                 steps_len=None if res.get("tracker") is None else res["tracker"].steps["len"],
                 digis=None if "digis" not in res else res["digis"]["adc"])
