@@ -49,7 +49,10 @@ def _entry_world(gdml, counters, world, backend, transport_batch):
         _ENTRY[key] = ew = S.EntryWorld(gdml, counters)
         if backend == "jax":
             ew.device(transport_batch)
-    return _ENTRY[key]
+    ew = _ENTRY[key]
+    if backend == "jax" and ew.device().batch_size != transport_batch:
+        raise RuntimeError("cached entry world holds another transport batch size")
+    return ew
 
 
 def _code():
@@ -124,7 +127,8 @@ def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY,
     keep = ("generator", "sampling", "device", "particle_capacity", "selected_capacity", "device_batches",
             "device_setup_s", "device_kernel_wall_s", "device_copy_wall_s", "rng", "cosmic_config")
     out["provenance"] = dict(preset=preset, seed=seed, run=run, events=events, chunk=chunk, transport=backend,
-                             transport_batch=transport_batch, world=world, code=_code(),
+                             transport_batch=transport_batch,
+                             transport_group=ew.device().group if backend == "jax" else None, world=world, code=_code(),
                              concrete_substituted=ew.device().substituted if backend == "jax" else None, precision=dprec.provenance(),
                              setup_s=setup_s, generation_s=gen_s, transport_s=tr_s,
                              cry={k: receipt[k] for k in keep if k in receipt})

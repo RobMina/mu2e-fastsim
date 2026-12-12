@@ -36,10 +36,15 @@ def host_material_rule(world):
     return (TR.banded_world(sub, world.edges) if banded else sub), unknown
 
 
-class EntryTransport:
-    """World constants on the device (one DeviceTransport, stage C); reuse it for every gen chunk of a sample."""
+GROUP_ROWS = 131072   # rows per run_many program (group = GROUP_ROWS // batch_size batches): bounds its device memory
 
-    def __init__(self, geom, world, batch_size=4096, group=32):
+
+class EntryTransport:
+    """World constants on the device (one DeviceTransport, stage C); reuse it for every gen chunk of a sample.
+    group: batches per run_many program (default GROUP_ROWS // batch_size, at least 1)."""
+
+    def __init__(self, geom, world, batch_size=4096, group=None):
+        group = max(1, GROUP_ROWS // batch_size) if group is None and batch_size >= 1 else group
         if batch_size < 1 or group < 1:
             raise ValueError("batch_size and group must be positive")
         world, self.substituted = host_material_rule(world)
@@ -93,27 +98,27 @@ class EntryTransport:
         (seed, batch index), go through one vmapped program per group of `group` batches (a short last group is padded
         with inactive batches, so one program shape serves every call)."""
         b, g = self.batch_size, self.group
-        outs, items = [], []      # items: (job, start, m, key data, padded batch)
+        lines, outs, items = [], [], []      # items: (job, start, m, key data); batches padded one group at a time
         for j, (o, d, p, seed) in enumerate(jobs):
-            o, d, p = self._lines(o, d, p)
-            n = len(p)
+            lines.append(self._lines(o, d, p))
+            n = len(lines[-1][2])
             outs.append([np.zeros((n, 3)), np.zeros((n, 3)), np.zeros(n), np.zeros(n, bool)])
             key = jax.random.key(int(seed) & 0xffffffff)
             for i, start in enumerate(range(0, n, b)):
-                m = min(b, n - start)
-                items.append((j, start, m, np.asarray(jax.random.key_data(jax.random.fold_in(key, i))),
-                              self._pad(o, d, p, start, m)))
+                items.append((j, start, min(b, n - start),
+                              np.asarray(jax.random.key_data(jax.random.fold_in(key, i)))))
         for first in range(0, len(items), g):
             part = items[first:first + g]
-            pad = g - len(part)
-            kd = np.stack([it[3] for it in part] + [part[0][3]] * pad)
-            ob, db, pb = (np.stack([it[4][q] for it in part] + [part[0][4][q]] * pad) for q in range(3))
+            part = part + [part[0]] * (g - len(part))           # padding batches: inactive below
+            kd = np.stack([it[3] for it in part])
+            pads = [self._pad(*lines[j], start, m) for j, start, m, _ in part]
+            ob, db, pb = (np.stack([x[q] for x in pads]) for q in range(3))
             act = np.zeros((g, b), bool)
-            for r, it in enumerate(part):
+            for r, it in enumerate(items[first:first + g]):
                 act[r, :it[2]] = True
             res = dprec.host(jax.device_get(self.kernel_many(jnp.asarray(kd), jnp.asarray(ob), jnp.asarray(db),
                                                              jnp.asarray(pb), jnp.asarray(act))))
-            for r, (j, start, m, _, _) in enumerate(part):
+            for r, (j, start, m, _) in enumerate(items[first:first + g]):
                 for k in range(4):
                     outs[j][k][start:start + m] = res[k][r, :m]
         return [tuple(x) for x in outs]

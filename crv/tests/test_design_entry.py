@@ -176,7 +176,12 @@ def test_build_rows_are_the_per_chunk_entry_states(monkeypatch, tmp_path):
     # crv_entry_states per chunk with the chunk's own rng, row for row
     gdml, counters, ew = _mock_build(monkeypatch, tmp_path)
     made = []
-    monkeypatch.setattr(S, "EntryWorld", lambda gdml, counters: made.append(gdml) or ew)
+
+    def factory(g, c):                                  # the first world is ew (the reference below uses it)
+        made.append(g)
+        return ew if len(made) == 1 else _prepared()
+
+    monkeypatch.setattr(S, "EntryWorld", factory)
     out = DS.build("run2", gdml, counters, 25000, seed=4, chunk=10000, require_gpu=False, selected_capacity=99)
     ref = []
     for i, n in enumerate((10000, 10000, 5000)):
@@ -192,9 +197,11 @@ def test_build_rows_are_the_per_chunk_entry_states(monkeypatch, tmp_path):
     again = DS.build("run2", gdml, counters, 25000, seed=4, chunk=10000, require_gpu=False, selected_capacity=99)
     np.testing.assert_array_equal(again["origin"], out["origin"])
     assert made == [gdml]                               # one world per process for the same inputs and batch
-    DS.build("run2", gdml, counters, 5000, seed=4, chunk=10000, require_gpu=False, selected_capacity=99,
-             transport_batch=1024)
+    small = DS.build("run2", gdml, counters, 5000, seed=4, chunk=10000, require_gpu=False, selected_capacity=99,
+                     transport_batch=1024)
     assert made == [gdml, gdml]                         # a new batch size builds its own
+    assert (small["provenance"]["transport_batch"], small["provenance"]["transport_group"]) == (1024, 128)
+    assert (out["provenance"]["transport_batch"], out["provenance"]["transport_group"]) == (4096, 32)
 
 
 def test_device_build_bookkeeping(monkeypatch, tmp_path):
