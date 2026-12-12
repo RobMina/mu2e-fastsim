@@ -283,3 +283,11 @@ def test_near_tracker_accepts_shallow_lines_that_cross_the_stack_below_the_plane
     assert S.near_tracker(o, d, g, 100.0, margin=100.0).tolist() == [True]
     o2 = np.array([[0.0, 100.0, 3000.0]]) - d * 1000.0    # crosses y = -300 at z = 2000: never near
     assert S.near_tracker(o2, d, g, 100.0, margin=100.0).tolist() == [False]
+
+
+def test_pointer_strip_is_the_library_one():
+    from mu2efastsim import world
+    assert G._strip is world._strip
+    assert G._strip("StrawPanelEnvelope0xabc123") == "StrawPanelEnvelope"
+    assert G._strip("A0xABC") == "A0xABC" and G._strip("A0x1fB") == "A0x1fB"      # lower-case hex suffix only
+    assert G._strip("V0x1f_2") == "V0x1f_2" and G._strip("Plain") == "Plain"      # only at the end
