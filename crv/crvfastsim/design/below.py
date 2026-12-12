@@ -825,7 +825,7 @@ def _phi(z):
     return 0.5 * (1.0 + np.sign(z) * y)
 
 
-def stack_reach(dg, tv, idx, pos, model="range_out", stack=True):
+def stack_reach(dg, tv, idx, pos, model="range_out", stack=True, backend="numpy", dtype=np.float64):
     """The designed stack on the view's lines (Reach). model "range_out" (stock range_out): the bars (polystyrene),
     absorbers (the design's material) and module sheets (G4_Al, module_sheets) in path order; the kinetic energy at
     each from the CSDA range tables (transport._range_loss: T(R(T) - L)), the stop point straggled by RANGE_STRAGGLE
@@ -833,12 +833,15 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True):
     sub-tracks, one per reachable layer set. "mean": veto.stack_range (mean loss at the entry |p|, no sheets; straight
     lines only). A sub-track stops when it does not reach the CE-like region (its muon's line enters it) or, when the
     line misses that region, when it stops in the stack; replicas also stop where the world stopped them. stack False:
-    no stack material (the world's stops only)."""
+    no stack material (the world's stops only). backend: the absorber and sheet crossings, "numpy" (veto._paths) or
+    "jax" (segments_jax.box_paths: candidates on the device in `dtype`, the same rows in each segment's window), or
+    "auto" as for the bar crossings (resolve_backend)."""
     from . import fom as F
     from . import veto as V
     from .. import transport as TR
     if model not in STACK_MODELS:
         raise ValueError(f"stack model must be one of {STACK_MODELS}")
+    paths_jax = resolve_backend(backend, tv.straight) == "jax"   # checked here: every model and stack setting
     n_seg = len(tv.p)
     n_rep = tv.n_rep
     m_rows = len(idx)
@@ -866,7 +869,11 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True):
         for code, (bs, bc, bh) in ((1, (dg.abs_sector, dg.abs_center, dg.abs_halflen)), (2, (ssec, scen, shl))):
             if not len(bs):
                 continue
-            ab = V._paths(dg.axes, bs, bc, bh, origin, direction)
+            if paths_jax:
+                from . import segments_jax as SJ
+                ab = SJ.box_paths(dg.axes, bs, bc, bh, origin, direction, tv.t0, tv.t1, dtype)
+            else:
+                ab = V._paths(dg.axes, bs, bc, bh, origin, direction)
             sa = ab[:, 0].astype(np.int64)
             ok = (ab[:, 2] >= tv.t0[sa]) & (ab[:, 2] < tv.t1[sa]) & (ab[:, 3] > ab[:, 2])
             ab, sa = ab[ok], sa[ok]
