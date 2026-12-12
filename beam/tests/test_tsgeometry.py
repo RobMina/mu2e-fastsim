@@ -321,7 +321,7 @@ def test_tube_and_torus_safety_handles_inner_shell_and_phi():
     np.testing.assert_allclose(tube.safety(np.array([[3., 0, 0], [4., 0, 4], [1., 0, 0],
                                                     [6., 0, 0], [3., 0, 6]])), [1, 1, 0, 0, 0], atol=2e-8)
     element = ET.Element('torus', name='torus', rmin='0', rmax='2', rtor='10',
-                         startphi='270', deltaphi='90')
+                         startphi='270', deltaphi='90', aunit='deg')
     torus = _Solid(element, {}, vacuum=True)
     assert torus.safety(np.array([[10., 0, 0], [0, -10., 0], [-10., 0, 0]])).max() == 0
     p = np.array([[10 / np.sqrt(2), -10 / np.sqrt(2), 0]])
