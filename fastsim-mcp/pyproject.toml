@@ -14,7 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # the kit host: the endpoint adapters (run_design_point, job_status, fetch_outputs)
-kit = ["hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@681faa154fbfbf168b4fb24ecd95d669acdc989c"]
+kit = ["hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@291c0b7201654d2a2cffc16fb87225aaf8a5c3d2"]
 
 [tool.mcp-server]
 tool_modules = ["fastsim_tools"]
