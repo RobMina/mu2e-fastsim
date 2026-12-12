@@ -52,6 +52,10 @@ def test_errors_and_empty(tmp_path):
         bank([[np.nan, 0, 0]])
     with pytest.raises(ValueError):
         FieldBank([header(tmp_path, "bad", offset=(0, 1, 0), reflect=True)])
+    with pytest.raises(ValueError, match="start at y=0"):       # checked before the next (missing) map is read
+        FieldBank([header(tmp_path, "bad2", offset=(0, 1, 0), reflect=True), tmp_path / "missing.header"])
+    again = FieldBank.from_g4bl([header(tmp_path, "a")])
+    assert type(again) is FieldBank and np.array_equal(again([[0, 0, 0]]), bank([[0, 0, 0]]))
 
 
 def test_shifted_upper_map_face(tmp_path):

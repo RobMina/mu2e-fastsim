@@ -25,9 +25,10 @@ class FieldBank(_field.FieldBank):
     headers in the given order, the reflection read from each header."""
 
     def __init__(self, headers, scale=1.0):
-        if not np.isfinite(scale):
+        if not np.isfinite(scale):                 # before any file is read, as the base checks it first too
             raise ValueError("field scale must be finite")
-        super().__init__([(*ehelix.read_g4bl(str(h)), _field.reflects_y(h)) for h in headers], scale)
+        # a generator: each map is read, then checked by the base, in order (a bad map fails before later reads)
+        super().__init__(((*ehelix.read_g4bl(str(h)), _field.reflects_y(h)) for h in headers), scale)
 
     @classmethod
     def from_g4bl(cls, headers, scale=1.0):
