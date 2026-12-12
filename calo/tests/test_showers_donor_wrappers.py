@@ -15,9 +15,11 @@ from calofastsim.showers import library as L
 @pytest.fixture
 def jnp():
     jax = pytest.importorskip("jax")
+    previous = jax.config.read("jax_enable_x64")
     jax.config.update("jax_enable_x64", True)
     import jax.numpy as jnp
-    return jnp
+    yield jnp
+    jax.config.update("jax_enable_x64", previous)
 
 
 # ---- frozen copies: host ----------------------------------------------------------------------------------------
@@ -64,7 +66,7 @@ def _old_radius_pool(rows, radius, query_radius, neighbors):
 
 
 def _old_library_draw(library, entries, rng, radius_neighbors=0):
-    """showers.library.sample up to the gather (donors, fallback, offsets, entry rows, pool sizes)."""
+    """showers.library.sample through the gather (donors, fallback, offsets, entry rows, gathered steps, pool sizes)."""
     binning = L.Binning(*(library["bins_" + k] for k in ("energy", "cosine", "radius")))
     query, outside = _old_cells(entries["energy"], entries["cosine"], entries["radius"], binning)
     n = len(query)
@@ -110,7 +112,10 @@ def _old_library_draw(library, entries, rng, radius_neighbors=0):
     length[supported] = np.diff(library["offsets"])[donors[supported]]
     offsets = np.r_[0, np.cumsum(length)]
     row = np.repeat(np.arange(n), length)
-    out = dict(donor=donors, fallback=fallback, supported=supported, offsets=offsets, entry=row)
+    source = library["offsets"][donors[row]] + np.arange(offsets[-1]) - np.repeat(offsets[:-1], length)
+    out = {k.removeprefix("step_"): v[source] for k, v in library.items()
+           if k.startswith("step_") and not k.startswith("step_relative_")}
+    out.update(donor=donors, fallback=fallback, supported=supported, offsets=offsets, entry=row)
     if radius_neighbors:
         out.update(radius_pool_size=radius_pool_size, bin_pool_size=bin_pool_size)
     return out
@@ -254,8 +259,10 @@ def _old_entrant_draw(library, queries, rng, *, key_neighbors=0, psi_bins=None, 
     length[supported] = np.diff(library["offsets"])[donors[supported]]
     offsets = np.r_[0, np.cumsum(length)]
     row = np.repeat(np.arange(n), length)
+    source = library["offsets"][donors[row]] + np.arange(offsets[-1]) - np.repeat(offsets[:-1], length)
     return dict(donor=donors, fallback=fallback, supported=supported, offsets=offsets, entry=row, far=far_mask,
-                distance=entry_distance)
+                distance=entry_distance, donor_crystal=library["step_crystal"][source],
+                disk=library["step_disk"][source])
 
 
 def _old_nearest_cell_table(library, disk_ids, binning):
