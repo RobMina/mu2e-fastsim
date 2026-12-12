@@ -19,20 +19,17 @@ Tiers: per PR (no option), nightly (``--runslow``: per-PR + slow), weekly (``--r
   only. The float32 production default has its own tests (float32 subprocesses); ``MU2EFS_DEVICE_FLOAT=float32`` runs a
   whole suite in float32 mode.
 
+The hooks and the checker are hep-simlib's (hepsimlib.testing.pytest_plugin, hepsimlib.testing.sitepaths); this module
+sets the Mu2e environment defaults before them and holds the Mu2e user-name hashes and path prefixes.
+
 Selecting the tests a change affects is ``python -m mu2efastsim.testselect`` (see that module).
 
 ``check_site_paths`` is the site-path and user-name scan every repository's ``tests/test_no_site_paths.py`` runs.
 """
-import fnmatch
-import gc
 import hashlib
 import os
-import re
-import subprocess
 import sys
 from pathlib import Path
-
-import pytest
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 os.environ.setdefault("MU2EFS_DEVICE_FLOAT", "float64")
@@ -40,47 +37,9 @@ if "mu2efastsim.precision" in sys.modules and sys.modules["mu2efastsim.precision
     raise RuntimeError("mu2efastsim.precision was imported before the test hooks; import mu2efastsim.testing first")
 
 
-def pytest_addoption(parser):
-    parser.addoption("--runslow", action="store_true", default=False,
-                     help="also run @pytest.mark.slow statistical validations (large samples, GB-scale memory)")
-    parser.addoption("--runweekly", action="store_true", default=False,
-                     help="also run @pytest.mark.weekly validations (tens of minutes; not selected by --runslow)")
-
-
-def pytest_configure(config):
-    config.addinivalue_line("markers", "slow: large-sample statistical validation; skipped unless --runslow")
-    config.addinivalue_line("markers", "pr_params(*ids): parameter ids kept per PR; the other ids are slow")
-    config.addinivalue_line("markers", "weekly: validation too long for the nightly run; skipped unless --runweekly")
-
-
-@pytest.hookimpl(tryfirst=True)
-def pytest_collection_modifyitems(config, items):
-    for item in items:
-        keep = item.get_closest_marker("pr_params")
-        callspec = getattr(item, "callspec", None)
-        if keep is not None and callspec is not None and callspec.id not in keep.args:
-            item.add_marker(pytest.mark.slow)
-    selected = config.getoption("-m") or ""
-    runslow = config.getoption("--runslow") or "slow" in selected
-    runweekly = config.getoption("--runweekly") or "weekly" in selected
-    skip_slow = pytest.mark.skip(reason="slow validation: run with --runslow")
-    skip_weekly = pytest.mark.skip(reason="weekly validation: run with --runweekly")
-    for item in items:
-        if "weekly" in item.keywords:
-            if not runweekly:
-                item.add_marker(skip_weekly)
-        elif "slow" in item.keywords and not runslow:
-            item.add_marker(skip_slow)
-
-
-@pytest.fixture(autouse=True, scope="module")
-def _release_jax_caches():
-    """Drop compiled programs and their buffers when a test module finishes."""
-    yield
-    jax = sys.modules.get("jax")
-    if jax is not None:
-        jax.clear_caches()
-    gc.collect()
+from hepsimlib.testing import sitepaths as _sp  # noqa: E402  (after the environment defaults above)
+from hepsimlib.testing.pytest_plugin import (pytest_addoption, pytest_collection_modifyitems,  # noqa: E402,F401
+                                             pytest_configure, release_jax_caches as _release_jax_caches)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -95,107 +54,36 @@ def _release_jax_caches():
 # User names, matched as whole alphanumeric tokens (case-insensitive) by SHA-256, so the names never appear here.
 USER_NAME_SHA256 = frozenset({"4baf0263de48597ccb579ba119bb6d2f8fea4bba418326f375a4853462ab82fa",
                               "05436ea5391c8a9c46f09d1200e8669806543032d865c86649dfacc9293603f4"})
-_TOKEN = re.compile(r"[A-Za-z0-9]+")
 
 
-class UserNames:
-    """search() like a compiled pattern: the first token whose SHA-256 is in ``hashes``, or None."""
+class UserNames(_sp.UserNames):
+    """search() like a compiled pattern: the first token whose SHA-256 is in ``hashes`` (default: the names above)."""
 
     def __init__(self, hashes=USER_NAME_SHA256):
-        self.hashes = hashes
-
-    def search(self, line):
-        for m in _TOKEN.finditer(line):
-            if hashlib.sha256(m.group(0).lower().encode()).hexdigest() in self.hashes:
-                return m
-        return None
+        super().__init__(hashes)
 
 
 _PREFIXES = ("exp", "pnfs", "scratch", "sfs", "lus", "eagle", "grand", "flare", "home", "nashome", "Users", "project",
              "projects", "gpfs", "lustre", "wclustre", "global", "data1", "work")
 # start of a path: right after file:// or not after a word, a dot, ~, }, $ or / (so ${VAR:-/exp/x} is still caught)
-_START = r"(?:(?<=://)|(?<![\w.~}$/]))"
-SITE_PATH = re.compile(_START + r"/(?:" + "|".join(_PREFIXES) + r")(?=/|\b)(?!/[\"'])")
-TMP_DIR = re.compile(_START + r"/tmp/(?![\w.-]*\.XXXXXX)[A-Za-z0-9_$]")
-HOME_DIR = re.compile(r"~/(?!\.)[A-Za-z0-9_]")
-SITE_PATTERNS = (UserNames(), SITE_PATH, TMP_DIR, HOME_DIR)
-_SKIP_DIRS = (".git", "__pycache__", ".pytest_cache", ".venv")
+SITE_PATH = _sp.site_path_pattern(_PREFIXES)
+TMP_DIR, HOME_DIR = _sp.TMP_DIR, _sp.HOME_DIR
+SITE_PATTERNS = (UserNames(USER_NAME_SHA256), SITE_PATH, TMP_DIR, HOME_DIR)
+_ignored = _sp.ignored_by
 
 
 def _site_path_hit(line, patterns=SITE_PATTERNS):
-    for rx in patterns:
-        m = rx.search(line)
-        if m:
-            return m
-    return None
-
-
-def _repo_files(root, skip_top):
-    try:
-        # tracked plus untracked, not ignored, so a check before `git add` sees new files; submodules are not entered
-        out = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root,
-                             check=True, capture_output=True).stdout
-        names = [n for n in out.decode().split("\0") if n and n.split("/")[0] not in skip_top]
-        if names:
-            return [root / n for n in names]
-    except (OSError, subprocess.CalledProcessError):
-        pass
-    # no git (e.g. inside an image): walk the tree, leaving out what the top-level .gitignore names (site.env, outputs)
-    ignored = _gitignore_patterns(root)
-    found = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        here = Path(dirpath)
-        top = here == root
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not (top and d in skip_top)
-                       and not _ignored(here / d, root, ignored, True)]
-        found.extend(here / f for f in filenames if f not in _SKIP_DIRS and not _ignored(here / f, root, ignored, False))
-    return found
-
-
-def _gitignore_patterns(root):
-    try:
-        lines = (root / ".gitignore").read_text().splitlines()
-    except OSError:
-        return []
-    return [ln.strip() for ln in lines if ln.strip() and not ln.lstrip().startswith(("#", "!"))]
-
-
-def _ignored(path, root, patterns, is_dir):
-    rel = path.relative_to(root).as_posix()
-    for pat in patterns:
-        if pat.endswith("/"):
-            if not is_dir:
-                continue
-            pat = pat.rstrip("/")
-        pat = pat.lstrip("/")
-        if fnmatch.fnmatch(path.name, pat) or fnmatch.fnmatch(rel, pat):
-            return True
-    return False
+    return _sp.site_path_hit(line, patterns)
 
 
 def check_site_paths(root, skip_top=(), skip_files=()):
-    """List "file:line: match in text" for every user name or site path in the repository at ``root``.
+    """List "file:line: match in text" for every user name or site path in the repository at ``root``
+    (hepsimlib.testing.sitepaths with the patterns above).
 
     ``skip_top``: top-level directories to leave out (e.g. nested repositories). This module and
     ``skip_files`` are not scanned. Binary files are skipped.
     """
-    root = Path(root).resolve()
-    skip = {Path(__file__).resolve(), *(Path(f).resolve() for f in skip_files)}
-    bad = []
-    for path in _repo_files(root, tuple(skip_top)):
-        if not path.is_file() or path.resolve() in skip:
-            continue
-        try:
-            data = path.read_bytes()
-        except OSError:
-            continue
-        if b"\0" in data[:8192]:
-            continue
-        for lineno, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
-            m = _site_path_hit(line)
-            if m:
-                bad.append(f"{path.relative_to(root)}:{lineno}: {m.group(0)!r} in {line.strip()[:120]}")
-    return bad
+    return _sp.check_site_paths(root, SITE_PATTERNS, skip_top=skip_top, skip_files=(__file__, *skip_files))
 
 
 def site_path_self_test():
