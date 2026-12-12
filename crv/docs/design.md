@@ -197,7 +197,15 @@ preselected muons through the overburden with the stage-C device world transport
 proxy is Run 2-specific. Materials without loss constants above the plane (`G4_C`, `G4_Fe`, `Scintillator` in Run 2)
 are transported as concrete, the host `world_loss` rule; the sample provenance lists them. `--transport jax` on gen
 tables runs the same transport on stock CRY; `entrycmp` compares samples per generated CRY event; `subset` takes the
-first chunks of a device sample.
+first chunks of a device sample. Large samples are built as independent shards, each with its own `--seed` and
+`--run` (the run is column 0 of `event_key`, so keys of different shards never collide), then joined with
+`merge`: arrays concatenated, `n_*` counts and `live_seconds` summed, and every shard's path, sha256, seed, run and
+provenance kept. Each build records its overburden (GDML and counters sha256) and code versions (cryjax, mu2efastsim,
+crvfastsim, hep-simkernels: version and git commit). `merge` refuses shards that repeat a seed or a run, hold more
+than one run, are themselves merged, or differ in preset, chunk, transport or transport batch, concrete substitution,
+overburden, code versions, CRY config or sampling tables, proxy, states, y_plane, device float or the set of `n_*`
+counts; `subset` refuses merged samples. `entrycmp` reports the rate ratio per CRY event and, for device samples, per
+live second.
 
 Checks (UVA, 2026-11-23): on the 1M stock Run 2 gen tables the device transport keeps 14,984 (float64) / 14,977
 (float32) muons against the host's 14,968, every CRV-entry spectrum (p, generated p, cos zenith, azimuth, x, z at the
@@ -205,6 +213,15 @@ plane) within chi2 p >= 0.85. Device CRY + device transport, 60M CRY events (A40
 885,295 / 883,432 muons, per event 0.986 +- 0.008 / 0.984 +- 0.008 of the host sample (its 15k muons set the error),
 spectra within chi2 p >= 0.06; float32 / float64 0.998 +- 0.0015. Kit samples `run2_ce_entry_dev10m_v1` (first 10M
 events, 147,863 muons) and `run2_ce_entry_dev60m_v1` (885,295) are the float64 builds.
+
+Ten times larger (UVA, 2026-12-11): 10 shards of 60M CRY events (seeds 2026121100+k, runs 1500+k; one A40 each,
+22-26 / 18-19 min per shard in float64 / float32) merged to 600M events: 8,854,462 / 8,858,313 muons in 7,100 s of
+live time. Against the 60M sample of the same float, per event and per live second: 1.0002 +- 0.0011 (float64) /
+1.0027 +- 0.0011 (float32; that 60M float32 sample sits 0.998 +- 0.0015 below its float64 twin);
+spectra chi2 p >= 0.06 / >= 0.02. float32 / float64 at 600M: 1.0004 +- 0.0005, spectra p >= 0.03 (cos zenith;
+KS p 0.09). The float32 run needs cryjax with float64 bin lookups (RobMina/cryjax#7): on the old pin one
+float32 batch of the 600M stream stopped on an undefined PDF row. Kit sample `run2_ce_entry_dev600m_v1` is the
+float64 build. Scoring a design on it costs about ten times the 60M sample.
 
 Against stock Geant4 + CRV reco on a thick-absorber Run 2 sample (25.4 mm Al per gap, 1M CRY events), over CE-like
 events whose stock muon reached the detector region: stock 0.115 % (14 of 12,176) against the model's 0.177 %, a
@@ -363,6 +380,19 @@ shielding, and T1 / R1 reach U from about 53 mm. Three modes:
 - `notch`: as `clip` for overlaps with sectors, but an overlap with the fixed shielding cuts that shielding volume back
   by the overlap instead (`envelope.cut_back` on its face toward the chain). The pieces and depths are in
   `placement.offset_ends`, and `shield_modified` flags the deadtime as uncalibrated (no shielding term).
+  `Placed.notch_cuts` holds each cut as a half-space (volume, depth, axis, sign, face; `envelope.cut_faces` on the
+  stock envelope). With below-plane replicas the variant is scored in the world with the same volumes cut
+  (`below_cuts`: every GDML piece of the volume, under the same Mu2eG4 name, intersected with the half-space). Only
+  the affected muons whose straight line to the transport box exit (extended by one step) passes within 500 mm of the
+  removed material are carried again, through the cut world, on their own random stream. That selection does not
+  depend on the replicas' random draws, so redoing those muons is exact. Every other muon keeps its replicas, since no
+  step of theirs looks up the removed material. Any of them whose replicas still reach it (a segment extended by one
+  step) is carried again too; that would bias the result by about their rate, which is reported (`by_scatter`) and
+  is expected to be 0. The cut replicas are cached
+  as a delta (the touched muons and their new replicas) in `below_cut_<key>.npz` next to the design-independent
+  ones (key: theirs, the cuts and `below_cuts.py`). `below.py`
+  does not depend on the cuts, so its keys and caches stay as they are. Mode `range` with notch cuts is refused: its
+  straight-line world is not cut.
 
 Below the stock offset the three modes give the same placement. On Run 2, `clip` and `notch` place every offset to
 60 mm: at 45 and 50 mm the census stays clean (L1 clipped, or the shielding cut back, by 3 x (offset - 42) mm); above

@@ -341,6 +341,20 @@ class PieceSet:
                         sum((s.kind for s in sets), []))
 
 
+def cut_faces(ps, cuts):
+    """The half-spaces of cut_back: [(volume, depth mm, axis, sign, face)] for cuts [(volume, depth, axis, sign)],
+    face the signed coordinate of the volume's new face (what remains of it has sign * x[axis] <= face): its face on
+    the +sign side of the axis in ps, moved back by depth."""
+    out = []
+    for vol, depth, axis, sign in cuts:
+        idx = [i for i, v in enumerate(ps.volume) if v == vol]
+        if not idx:
+            raise ValueError(f"cut_back: no volume {vol}")
+        face = max(sign * (ps.hi[i, axis] if sign > 0 else ps.lo[i, axis]) for i in idx) - depth
+        out.append((vol, float(depth), int(axis), int(sign), float(face)))
+    return out
+
+
 def cut_back(ps, cuts):
     """A copy of ps with volumes cut back: cuts [(volume, depth mm, axis, sign)], the volume's face on the +sign side
     of the axis moved back by depth: every piece of the volume is intersected with that half-space (the other face
