@@ -22,6 +22,7 @@ import json
 import math
 
 import numpy as np
+from mu2efastsim.stats import spearman   # Spearman rank correlation, average ranks for ties
 
 from ..design import deadtime as DT
 from ..design import fom as F
@@ -72,23 +73,6 @@ def predict(design, ctx, calibration, model, f_acc=None, optics=None, nominal=No
         raise ValueError(f"model {model!r} needs f_acc")
     cfg = dataclasses.replace(DT.DeadtimeConfig(), f_acc=float(fa))
     return float(api.evaluate(design, ctx, calibration, cfg=cfg, optics=optics, nominal=nominal)["deadtime"])
-
-
-def spearman(a, b):
-    """Spearman rank correlation (average ranks for ties)."""
-    def rank(x):
-        x = np.asarray(x, float)
-        order = np.argsort(x, kind="mergesort")
-        r = np.empty(len(x))
-        r[order] = np.arange(len(x), dtype=float)
-        for v in np.unique(x):
-            m = x == v
-            r[m] = r[m].mean()
-        return r
-    ra, rb = rank(a), rank(b)
-    if ra.std() == 0 or rb.std() == 0:
-        return float("nan")
-    return float(np.corrcoef(ra, rb)[0, 1])
 
 
 def score(pred, mc, mc_err, nominal="nominal"):
