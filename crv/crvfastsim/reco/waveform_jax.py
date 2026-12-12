@@ -2,116 +2,50 @@
 
 Host side (cheap, numpy): charges are grouped into the stock charge clusters (waveform.charge_clusters) and packed
 into a [C, Q] matrix of (time, charge) per cluster, padded; cluster start times follow the stock rule (first FEB tick
-after first charge - 12.5 ns). Device side (this module): every charge adds charge/refCharge * template(t_sample -
+after first charge - 12.5 ns). Device side (scintfibrefastsim.backends.waveform_jax, here at the FEB clock and in the
+device float of MU2EFS_DEVICE_FLOAT, dprec.FLOAT): every charge adds charge/refCharge * template(t_sample -
 t_charge) to the L samples of its cluster (a dense [C, Q, L] gather from the 1PE template, summed over Q), optional
 Gaussian noise, the minVoltage zero-suppression window, and ADC conversion. The digi split (12-sample digis starting
 where the window opens, scan resumes after each digi) is a lax.scan over samples. Outputs are dense [C, L] samples,
 ADCs and digi-start flags; `to_digis` turns them into waveform.synthesize's per-digi dict on the host.
 """
-from functools import partial
-
 import numpy as np
 
 import jax
-import jax.numpy as jnp
-from jax import lax
+
+from scintfibrefastsim.backends import waveform_jax as _lib
 
 from .pulsefit import PERIOD
-from .waveform import WaveformConfig, charge_clusters, single_pe_template
+from .waveform import N_DIGI_PERIODS_GAP, WaveformConfig, charge_clusters, single_pe_template  # noqa: F401
 from mu2efastsim import precision as dprec
 
 dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLOAT
 
 jax.config.update("jax_enable_x64", True)
 
+gather_tw = _lib.gather_tw   # float64 gather of pack()'s T and W on the device
+
 
 def pack(chan, time, charge, tdc0_of_chan, cfg=WaveformConfig(), Q=None, L=None):
     """Host packing: clusters -> padded (t, q) matrices, start times and keep flags. Returns a dict of numpy arrays."""
     tmpl = single_pe_template(cfg.single_pe_file, cfg.single_pe_precision, cfg.single_pe_stretch,
                               cfg.single_pe_max_time)
-    cid = charge_clusters(chan, time, cfg)
-    C = int(cid[-1]) + 1 if len(cid) else 0
-    first = np.flatnonzero(np.r_[True, cid[1:] != cid[:-1]]) if C else np.zeros(0, np.int64)
-    nq = np.bincount(cid, minlength=C)
-    pos = np.arange(len(cid)) - first[cid]
-    Qm = int(nq.max()) if C else 1
-    Q = Q or Qm
-    if Qm > Q:
-        raise ValueError(f"cluster with {Qm} charges > Q={Q}")
-    cchan = chan[first]
-    tdc0 = tdc0_of_chan(cchan) if callable(tdc0_of_chan) else np.asarray(tdc0_of_chan)[cchan]
-    t_start = np.ceil((time[first] - PERIOD - tdc0) / PERIOD) * PERIOD + tdc0
-    span = np.zeros(C)
-    np.maximum.at(span, cid, time - time[first][cid])
-    need = int(np.ceil((span.max() if C else 0) + cfg.single_pe_max_time) / PERIOD) + 2 + cfg.samples_zs if C else 1
-    L = L or need
-    T = np.zeros((C, Q))
-    W = np.zeros((C, Q))
-    T[cid, pos] = time
-    W[cid, pos] = charge / cfg.single_pe_reference_charge
-    keep = nq * tmpl.max() >= cfg.min_voltage
-    est = np.floor((span + cfg.single_pe_max_time) / PERIOD).astype(np.int64)
-    return dict(T=T, W=W, n=nq, t_start=t_start, tdc0=tdc0, keep=keep, chan=cchan, est=est, L=L, tmpl=tmpl)
+    return _lib.pack(chan, time, charge, tdc0_of_chan, cfg, tmpl, period=PERIOD, gap_periods=N_DIGI_PERIODS_GAP,
+                     Q=Q, L=L)
 
 
-@partial(jax.jit, static_argnames=("Q",))
-def gather_tw(time, w, first, n, Q):
-    """pack()'s T and W [C, Q] on the device: cluster c's charges are entries first[c] : first[c] + n[c] of the
-    charges in (chan, time) order (rows with n = 0 are padding); w = charge / single_pe_reference_charge, divided on
-    the host as pack() does (XLA's float64 division is not NumPy's on every backend). A gather only (float64), so the
-    same values; synth_dense casts them to the device float as it does pack()'s arrays."""
-    j = jnp.arange(Q)
-    ok = j[None, :] < n[:, None]
-    idx = jnp.where(ok, first[:, None] + j[None, :], 0)
-    T = jnp.where(ok, time.astype(jnp.float64)[idx], jnp.float64(0))
-    W = jnp.where(ok, w.astype(jnp.float64)[idx], jnp.float64(0))
-    return T, W
-
-
-@partial(dprec.jit, static_argnames=("L", "zs", "stock_scan"))
 def synth_dense(T, W, n, t_start, keep, tmpl, key, L, zs, precision, noise, min_voltage, adc_conv, pedestal, adc_lo,
                 adc_hi, *, window_start=None, window_end=None, stock_scan=False):
-    """Dense waveforms, ADCs and digi starts for C clusters. T, W [C,Q]; n, t_start, keep [C].
-    L (samples), zs (digi length) and stock_scan are compile-time; other numeric parameters are data.
-    key: one PRNG key (noise drawn over [C, L]; it changes when C or L does) or one raw key per cluster [C, 2]
-    (cluster c's noise is normal(key[c], (L,)): prefix-stable in L, independent of the other rows).
-    Default mode uses an ungated scan. Opt-in stock_scan gates candidate starts inclusively before advancing
-    by zs samples. window_start/window_end are scalar times (None = unbounded), used only in stock_scan mode;
-    accepted digi tails are not cropped at window_end."""
-    C, Q = T.shape
-    qmask = jnp.arange(Q)[None, :] < n[:, None]
-    ts = t_start[:, None] + jnp.arange(L, dtype=dprec.FLOAT)[None, :] * PERIOD                       # [C, L]
-    dt = ts[:, None, :] - T[:, :, None]                                           # [C, Q, L]
-    ti = jnp.rint(dt / precision).astype(jnp.int64)
-    ok = (dt >= 0) & (ti < tmpl.shape[0]) & qmask[:, :, None]
-    contrib = jnp.where(ok, tmpl[jnp.clip(ti, 0, tmpl.shape[0] - 1)] * W[:, :, None], 0.0)
-    wave = contrib.sum(1)
-    last = jnp.where(ok, jnp.arange(L)[None, None, :] + 1, 0).max((1, 2))
-    if key.ndim == 2:   # one key per cluster [C, 2]: a cluster's noise depends on its key only, not on C, Q or L
-        z = jax.vmap(lambda k: jax.random.normal(k, (L,)))(key)
-    else:
-        z = jax.random.normal(key, wave.shape)
-    wave = wave + noise * z * (jnp.arange(L)[None, :] < last[:, None])
-    valid = jnp.arange(L)[None, :] < last[:, None]
-    above = (wave > min_voltage) & valid
-    pad = jnp.zeros((C, 2), bool)
-    ap = jnp.concatenate([pad, above, pad], 1)
-    win = ap[:, 0:L] | ap[:, 1:L + 1] | ap[:, 2:L + 2] | ap[:, 3:L + 3] | ap[:, 4:L + 4]
-    win = win & valid & keep[:, None]
+    """Dense waveforms, ADCs and digi starts for C clusters (scintfibrefastsim waveform_jax.synth_dense at the FEB
+    clock, in the device float). T, W [C,Q]; n, t_start, keep [C]. L (samples), zs (digi length) and stock_scan are
+    compile-time; other numeric parameters are data. key: one PRNG key or one raw key per cluster [C, 2].
+    window_start/window_end (None = unbounded) gate digi starts only in stock_scan mode."""
+    return _lib.synth_dense(T, W, n, t_start, keep, tmpl, key, L, zs, precision, noise, min_voltage, adc_conv,
+                            pedestal, adc_lo, adc_hi, period=PERIOD, window_start=window_start,
+                            window_end=window_end, stock_scan=stock_scan, dtype=dprec.FLOAT)
 
-    def step(next_i, i):
-        start = win[:, i] & (next_i <= i)
-        if stock_scan:
-            if window_start is not None:
-                start = start & (ts[:, i] >= window_start)
-            if window_end is not None:
-                start = start & (ts[:, i] <= window_end)
-        return jnp.where(start, i + zs, next_i), start
 
-    _, starts = lax.scan(step, jnp.zeros(C, jnp.int64), jnp.arange(L))
-    starts = starts.T                                                              # [C, L]
-    adc = jnp.clip((wave * adc_conv + pedestal + 0.5).astype(jnp.int16), adc_lo, adc_hi)
-    return wave, adc, starts, last
+synth_dense._cache_size = _lib.synth_dense._cache_size     # the compile cache of the jitted kernel it calls
 
 
 def synthesize(chan, time, charge, tdc0_of_chan, cfg=WaveformConfig(), window=(0.0, 1e5), rng_key=None, Q=None,
@@ -132,18 +66,4 @@ def synthesize(chan, time, charge, tdc0_of_chan, cfg=WaveformConfig(), window=(0
 
 def to_digis(pk, wave, adc, starts, last, cfg, window):
     """Dense device outputs -> per-digi dict (host), digis outside the digitisation window dropped as stock."""
-    r, i0 = np.nonzero(starts)
-    tstart = pk["t_start"][r] + i0 * PERIOD
-    inwin = (tstart >= window[0]) & (tstart <= window[1])
-    r, i0, tstart = r[inwin], i0[inwin], tstart[inwin]
-    L = wave.shape[1]
-    length = np.maximum(pk["est"], last)
-    cols = i0[:, None] + np.arange(cfg.samples_zs)[None, :]
-    ok = cols < np.minimum(length[r, None], L)
-    volt = np.where(ok, wave[r[:, None], np.minimum(cols, L - 1)], 0.0)
-    adcd = np.clip((volt * cfg.adc_conversion + cfg.pedestal + 0.5).astype(np.int16), cfg.min_adc, cfg.max_adc)
-    tdc0 = pk["tdc0"][r]
-    order = np.lexsort((tstart, pk["chan"][r]))
-    return {"chan": pk["chan"][r][order], "start": tstart[order], "tdc0": tdc0[order],
-            "starttdc": np.rint((tstart - tdc0) / PERIOD).astype(np.int64)[order], "volt": volt[order],
-            "adc": adcd[order]}
+    return _lib.to_digis(pk, wave, adc, starts, last, cfg, window, period=PERIOD)

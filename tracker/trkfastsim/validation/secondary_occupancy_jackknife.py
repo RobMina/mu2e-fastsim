@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from hepsimbench.paired import jackknife_se
 from trkfastsim.validation import occupancy as O
 
 
@@ -36,7 +37,7 @@ def difference_error(candidate, base, candidate_reps, base_reps):
              and all(k == candidate['covariance_rank'] for k in ranks)
              and all(k == base['covariance_rank'] for k in base_ranks)
              and all(r.get('support_stable', True) for r in rows))
-    error = np.sqrt((len(reps) - 1) / len(reps) * ((reps - reps.mean()) ** 2).sum()) if valid else None
+    error = jackknife_se(reps) if valid else None
     return {'difference': float(delta) if np.isfinite(delta) else None,
             'error': float(error) if error is not None else None, 'available': bool(valid),
             'candidate_rank': candidate['covariance_rank'], 'baseline_rank': base['covariance_rank'],

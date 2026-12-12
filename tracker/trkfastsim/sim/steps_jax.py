@@ -28,6 +28,9 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from hepsimkernels.device import shapes
+from hepsimkernels.device.rng import key_from  # noqa: F401  (JAX key from one NumPy draw)
+from hepsimkernels.device.sums import onehot_sum as _qsum, ordered_dot as _dot, quantize, seg_reduce as _seg_reduce
 from mu2efastsim import eloss, eloss_jax, materials, slab_jax
 from mu2efastsim import muradiative_jax as RJ
 from mu2efastsim import transport as tr
@@ -84,22 +87,8 @@ def _rows(n):
 
 def _bucket(n, lo=64, hi=None):
     """Padded size for n entries: lo * SHAPE_GROWTH**k >= n (lo a power of two); never above the power-of-two size of
-    `hi` (the most entries the call can have)."""
-    n = max(int(n), 1)
-    b = max(lo, 1 << (n - 1).bit_length())
-    if SHAPE_GROWTH == 2:
-        return b
-    t = lo
-    while t < n:
-        t *= SHAPE_GROWTH
-    if hi is not None:
-        t = min(t, max(b, 1 << (max(int(hi), 1) - 1).bit_length()))
-    return t
-
-
-def key_from(rng):
-    """JAX key from one draw of the numpy generator, before any device transport."""
-    return jax.random.key(int(rng.integers(0, 2 ** 62)))
+    `hi` (the most entries the call can have). hepsimkernels.device.shapes.bucket with this module's SHAPE_GROWTH."""
+    return shapes.bucket(int(n), lo, SHAPE_GROWTH, None if hi is None else int(hi))
 
 
 def to_plane(*args, **kwargs):
@@ -353,27 +342,8 @@ def _coax_windows(T, cfg, o, d, L, valid):
 
 
 def _q(x, k):
-    return jnp.round(x * QSCALE[k]).astype(jnp.int64)
-
-
-def _qsum(q, oh, axis):
-    """Integer sum over `axis` of q into the one-hot material slots oh (exact)."""
-    return jnp.sum(jnp.where(oh, q[..., None], 0), axis)
-
-
-def _seg_reduce(q, cstart, cend):
-    """Sums of contiguous runs [cstart, cend) of rows of the int64 array q [T, M]: cumsum difference, exact (wrap-around
-    of the running sum cancels in the difference)."""
-    cs = jnp.concatenate([jnp.zeros((1,) + q.shape[1:], q.dtype), jnp.cumsum(q, 0)], 0)
-    return cs[cend] - cs[cstart]
-
-
-def _dot(x, w):
-    """x [..., M] . w [M] summed in a fixed order (no batch-dependent contraction)."""
-    out = x[..., 0] * w[0]
-    for i in range(1, x.shape[-1]):
-        out = out + x[..., i] * w[i]
-    return out
+    """x in int64 fixed point at QSCALE[k] (hepsimkernels.device.sums: exact, order-independent sums)."""
+    return quantize(x, QSCALE[k])
 
 
 @partial(df.jit, static_argnames=("cfg", "TB", "moments"))

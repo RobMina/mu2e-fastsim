@@ -15,6 +15,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 import jax.scipy.special  # noqa: F401
+from hepsimlib import response as HR
 
 from trkfastsim.recoresp import table as RT
 
@@ -87,23 +88,17 @@ def apply(tb, key, has_entry, nrow, x, p, t=None, observables="quality"):
     nq = tb.icdf.shape[-1]
     k1, k2 = jax.random.split(key)
     u = jax.random.uniform(k1, (2, x.shape[0]), dt)
-    z = jnp.einsum("nij,nj->in", tb.chol[bn, bt], jax.random.normal(k2, (x.shape[0], K), dt))
-    uc = jax.scipy.special.ndtr(z)
+    uc = HR.copula_uniforms_jax(tb.chol[bn, bt], jax.random.normal(k2, (x.shape[0], K), dt))
     eff = tb.eff_fit[bn, bt]
     if t is not None and tb.time_eff is not None:
         eff = eff * tb.time_eff[_bin(tb.time_edges, t)]
     fit = has_entry & (u[0] < eff)
     qual = fit & (u[1] < tb.eff_q[bn, bt])
-    f = jnp.clip((nq - 1) * jnp.arccos(jnp.clip(1.0 - 2.0 * uc, -1.0, 1.0)) / jnp.pi, 0.0, nq - 1.000001)
-    i = f.astype(jnp.int32)
-    w = f - i
     kk = jnp.arange(K)[:, None]
-    draw = tb.icdf[kk, bn[None], bt[None], i] * (1 - w) + tb.icdf[kk, bn[None], bt[None], i + 1] * w
+    draw = HR.sample_jax(tb.icdf, (kk, bn[None], bt[None]), uc)
     if tb.pool_res is not None:      # empirical joint draw (tables built with pools): own key, one pool row per event
         up = jax.random.uniform(jax.random.fold_in(key, 11), (x.shape[0],), dt)
-        cnt = tb.pool_count[bn, bt]
-        j = tb.pool_start[bn, bt] + jnp.minimum((up * cnt).astype(jnp.int32), jnp.maximum(cnt - 1, 0))
-        pr = tb.pool_idx[jnp.clip(j, 0, tb.pool_idx.shape[0] - 1)]
+        pr = HR.pool_pick_jax(tb.pool_start[bn, bt], tb.pool_count[bn, bt], tb.pool_idx, up)
         draw = tb.pool_res[pr].T
         if tb.pool_dir is not None:  # all-track pools: the quality selection on the drawn track, at run time
             qual = fit & tb.pool_dir[pr] & (draw[4] > tb.cuts[6])
@@ -115,9 +110,7 @@ def apply(tb, key, has_entry, nrow, x, p, t=None, observables="quality"):
         (obs["rmax"] >= c[4]) & (obs["rmax"] <= c[5])
     if t is not None and tb.icdf_dt0 is not None:   # own key: the draws above are unchanged
         ut = jax.random.uniform(jax.random.fold_in(key, 7), (x.shape[0],), dt)
-        ft = jnp.clip((nq - 1) * jnp.arccos(jnp.clip(1.0 - 2.0 * ut, -1.0, 1.0)) / jnp.pi, 0.0, nq - 1.000001)
-        it_ = ft.astype(jnp.int32)
-        wt = ft - it_
+        it_, wt = HR.interp_index_jax(ut, nq)
         obs["t0"] = t + tb.icdf_dt0[bn, bt, it_] * (1 - wt) + tb.icdf_dt0[bn, bt, it_ + 1] * wt
     if observables not in ("quality", "fit"):
         raise ValueError("observables: 'quality' or 'fit'")

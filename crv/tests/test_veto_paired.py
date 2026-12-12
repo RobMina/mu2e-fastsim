@@ -86,3 +86,12 @@ def test_cli_stock_only(tmp_path):
     assert r["vetoed"]["k"] == 3 and r["inefficiency"]["k"] == 1
     assert "fast" not in r
     assert (tmp_path / "out/crv_veto.png").exists()
+
+
+def test_difference_exactly_proportional_to_shard_tracks_has_zero_error():
+    # per-shard differences 7 and 7 on 25 tracks each: the cross-multiplied residual is exactly zero
+    stock = np.zeros(50, bool)
+    fast = np.zeros(50, bool)
+    fast[:7] = fast[25:32] = True
+    r = paired_rate(stock, fast, np.repeat([0, 1], 25))
+    assert r["difference"] == pytest.approx(14 / 50) and r["difference_se"] == 0.0
