@@ -677,6 +677,7 @@ def nominal_key(muons, ctx, cfg, dtype):
               "timewindow_jax.py"):
         if os.path.exists(os.path.join(here, m)):
             _file_digest(os.path.join(here, m), h)
+    _file_digest(O._O.__file__, h)                          # the optics model itself (scintfibrefastsim)
     return h.hexdigest()[:32]
 
 
