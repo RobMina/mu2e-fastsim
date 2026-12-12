@@ -57,10 +57,10 @@ More: [`docs/running.md`](docs/running.md) (install, input verification, the kit
 | Path | Content |
 |---|---|
 | `mu2efastsim/eloss.py`, `eloss_jax.py`, `materials.py`, `transport.py` | energy loss, fluctuations, materials, multiple scattering and slab loss |
-| `mu2efastsim/ebrem.py`, `eioni.py`, `emsc.py`, `eannihil.py`, `eslab.py`, `eslab_g4.py`, `data/` | electrons and positrons: bremsstrahlung (Seltzer-Berger tables), ionisation, multiple scattering, annihilation, slab crossing, Geant4 comparison |
+| `mu2efastsim/ebrem.py`, `eioni.py`, `emsc.py`, `eannihil.py`, `eslab.py`, `eslab_g4.py`, `data/` | electrons and positrons: bremsstrahlung (Seltzer-Berger tables), ionisation, multiple scattering, annihilation, slab crossing, Geant4 comparison (`eslab_g4`: the Mu2eG4 readback reader over `hepsimkernels.slabcompare`) |
 | `mu2efastsim/eslab_jax.py` | device (JAX) twin of the slab stepper: tables from the NumPy models, fixed-shape lanes, follows the input float |
 | `mu2efastsim/ehelix.py` | charged-track stepping in a magnetic field: exact helix, RK4, path to a plane, G4BL field-map lookup, vacuum propagation |
-| `mu2efastsim/world.py`, `worldcensus.py`, `crossings.py` | GDML world, its census, ray-box crossings (NumPy or JAX) |
+| `mu2efastsim/world.py`, `worldcensus.py`, `crossings.py` | GDML world, its census (`hepsimkernels.worldcensus`), ray-box crossings (NumPy or JAX) |
 | `mu2efastsim/tables.py`, `match.py`, `stats.py`, `plots.py` | table I/O in the art dumper layout, key joins, statistics, plots |
 | `mu2efastsim/cry_*.py`, `cosmic_cry.py`, `native/cry/` | CRY 1.7 native adapter and container recipe, device sampler, validation |
 | `mu2efastsim/endpoints/` | Mu2e configuration of the [hep-endpoints](https://github.com/RobMina/hep-endpoints) adapters (Slurm over ssh with automatic GPU type: MIG slice for one-GPU jobs up to 32 GB; EAF; kit host only) and the Mu2eBO kit |
