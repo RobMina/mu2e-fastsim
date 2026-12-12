@@ -29,6 +29,7 @@ import json
 import os
 
 import numpy as np
+from mu2efastsim.paired import paired_mean
 
 KEY = ["run", "subrun", "event"]
 TREE = "EventNtuple/ntuple"
@@ -156,15 +157,19 @@ def reduce(paths, subruns=None):
 
 
 def paired(a, b):
-    """Paired comparison of per-event indicators (or values) a (arm) and b (reference) on the same events."""
+    """Paired comparison of per-event indicators (or values) a (arm) and b (reference) on the same events (errors
+    from mu2efastsim.paired.paired_mean)."""
     a, b = np.asarray(a, float), np.asarray(b, float)
     n = a.size
     d = a - b
     ma, mb = a.mean(), b.mean()
     r = ma / mb if mb > 0 else np.nan
+    q = paired_mean(b, a) if n > 1 else None
     se = lambda x: float(x.std(ddof=1) / np.sqrt(n)) if n > 1 else np.nan
+    nan = lambda v: np.nan if v is None else float(v)
     return dict(n=int(n), arm=float(ma), arm_err=se(a), ref=float(mb), ref_err=se(b), diff=float(d.mean()),
-                diff_err=se(d), ratio=float(r), ratio_err=se(a - r * b) / mb if mb > 0 else np.nan,
+                diff_err=nan(q["difference_se"]) if q else np.nan, ratio=float(r),
+                ratio_err=nan(q["ratio_se"]) if q and mb > 0 else np.nan,
                 arm_count=float(a.sum()), ref_count=float(b.sum()))
 
 

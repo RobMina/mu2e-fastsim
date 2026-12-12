@@ -18,7 +18,7 @@ def test_recipe_staging_and_shell_syntax():
         assert dest.startswith("/opt/cry-build/")
     sections = recipe.split("%post\n")[1:]
     assert len(sections) == 2
-    assert sections[0].index("test -r cry_shim.cc") < sections[0].index("apt-get")
+    assert sections[0].index("test -s cry_shim.cc") < sections[0].index("apt-get")
     for section in sections:
         script = section.split("\nBootstrap:", 1)[0].split("\n%", 1)[0]
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)

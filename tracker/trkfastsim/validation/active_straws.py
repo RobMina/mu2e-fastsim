@@ -5,6 +5,7 @@ from pathlib import Path
 
 import awkward as ak
 import numpy as np
+from hepsimbench.stats import mean_se
 import pandas as pd
 import uproot
 
@@ -13,8 +14,8 @@ KEY = ["run", "subrun", "event"]
 
 def mean_error(values):
     values = np.asarray(values, float)
-    return {"value": float(values.mean()) if len(values) else None,
-            "error": float(values.std(ddof=1) / np.sqrt(len(values))) if len(values) > 1 else None,
+    mean, se = mean_se(values)
+    return {"value": mean if len(values) else None, "error": se if len(values) > 1 else None,
             "events": len(values)}
 
 

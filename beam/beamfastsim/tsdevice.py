@@ -28,6 +28,9 @@ CLI (one process; three passes with the shared warm-rate timer when --bench is g
       --out chain.npz [--arm fast|stock-ds|saved-ts --saved fast.npz] [--pool LANES]
 Several --reference files stream through one resident pass (stream_chain): the lane pool refills from the next
 file, so compilation and the slow-lane tail are paid once per job.
+Precision: --dtype float64 (default) or float32. A chain builds and runs in precision_scope(dtype), which turns JAX
+x64 off for a float32 chain on the current thread only; the process keeps x64 on, as the hepsimkernels precision
+contract requires of every other stage.
 """
 import argparse
 from functools import partial
@@ -43,7 +46,8 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from mu2efastsim import ehelix, eloss, eloss_jax
+from mu2efastsim import decays_jax, ehelix, eloss, eloss_jax
+from hepsimkernels.device import lanes
 
 from . import geometry as dsgeometry, simpleconfig, transport as dst, tsphysics as phys
 from .tstransport import FATES as TS_FATES
@@ -135,12 +139,22 @@ def shrink_levels():
 PLANE_TOL_F32 = 1e-2   # mm; float32 rounding of Mu2e coordinates near z = 4179 mm is ~5e-4 mm
 
 
-def set_dtype(dtype):
-    """float64 (default) or float32 for every device array of the chain, TS and DS stages alike. float32 switches
-    JAX x64 off for the process, so call it before building device tables or arrays (load_chain does)."""
+def _check_dtype(dtype):
     if dtype not in ("float32", "float64"):
         raise ValueError("dtype must be float32 or float64")
-    jax.config.update("jax_enable_x64", dtype == "float64")
+    return dtype
+
+
+def precision_scope(dtype):
+    """Context in which a chain of this dtype builds its device tables and runs: JAX x64 on for float64, off for
+    float32, for the current thread only (jax.enable_x64; the setting is part of the jit cache key). The float32
+    chain is written for x64-off defaults throughout (array creators without a dtype, int32 indices, the DS stepper
+    `transport`, whose jnp.float64 becomes float32), so the scope keeps its arithmetic exactly as the former
+    process-wide switch did, while the process flag stays on: the hepsimkernels precision contract (x64 on in both
+    modes) holds for every other stage in the same process."""
+    return jax.enable_x64(_check_dtype(dtype) == "float64")
+
+
 _INF = jnp.inf
 
 
@@ -435,7 +449,7 @@ class Settings(NamedTuple):
 
 
 def _fdt():
-    """The device float dtype: float64 with JAX x64 on, float32 with it off (set_dtype)."""
+    """The device float dtype: float64 with JAX x64 on, float32 with it off (inside precision_scope("float32"))."""
     return jnp.zeros(()).dtype
 
 
@@ -785,15 +799,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
         pion = at_decay & ~mu
         # pi -> mu nu, isotropic in the pion rest frame (tsphysics.decay_pions)
         kc, kp, kl = jax.random.split(k_dec, 3)
-        costh = jax.random.uniform(kc, pm.shape, _fdt(), -1.0, 1.0)
-        phi = jax.random.uniform(kp, pm.shape, _fdt(), 0.0, 2 * np.pi)
-        sinth = jnp.sqrt(jnp.maximum(1 - costh * costh, 0.0))
-        dirn = jnp.stack([sinth * jnp.cos(phi), sinth * jnp.sin(phi), costh], 1)
-        pstar = (phys.MPI - phys.MMU) * (phys.MPI + phys.MMU) / (2 * phys.MPI)
-        rest = pstar * dirn
-        epi = jnp.hypot(jnp.linalg.norm(p, axis=1), phys.MPI)
-        proj = jnp.sum(p * rest, axis=1) / (epi + phys.MPI)
-        pmu = rest + ((jnp.hypot(pstar, phys.MMU) + proj) / phys.MPI)[:, None] * p
+        pmu = decays_jax.two_body_massless(kc, kp, p, phys.MPI, phys.MMU, _fdt())
         p = jnp.where(pion[:, None], pmu, p)
         pdg = jnp.where(pion, -13 * jnp.sign(st.pdg), st.pdg)
         remaining = jnp.where(pion, jax.random.exponential(kl, pm.shape, _fdt()) * phys.TAU_MU_NS, remaining)
@@ -815,139 +821,19 @@ def make_ts_step(field, geom, s, layout=Layout()):
 
 # ---------------------------------------------------------------- resident chunked driver
 
-def _next_pow2(n, floor):
-    return max(floor, 1 << int(np.ceil(np.log2(max(n, 1)))))
-
-
-def _tree(f, *trees):
-    return jax.tree_util.tree_map(f, *trees)
-
-
-@partial(jax.jit, donate_argnums=0)
-def _scatter(result, rows, cur):
-    return _tree(lambda r, c: r.at[rows].set(c, mode="drop"), result, cur)
-
-
-@jax.jit
-def _refill(cur, rows, full, live, nl, k, nxt):
-    """Live lanes first, then the next k inputs (from full) into the following slots; returns the mask of slots
-    left empty (inputs exhausted)."""
-    order = jnp.argsort(~live, stable=True)
-    cur, rows = _tree(lambda a: a[order], cur), rows[order]
-    pos = jnp.arange(rows.shape[0])
-    fill = (pos >= nl) & (pos < nl + k)
-    src = jnp.clip(nxt + pos - nl, 0, full[0].shape[0] - 1)
-    cur = _tree(lambda c, f: jnp.where(fill.reshape((-1,) + (1,) * (c.ndim - 1)), f[src], c), cur, full)
-    return cur, jnp.where(fill, src, rows), pos >= nl + k
-
-
-@partial(jax.jit, static_argnums=(4, 5, 6))
-def _compact(cur, rows, live, nl, n, m, kill):
-    """The first m slots after a stable sort that puts live lanes first; slots past the live count are killed and
-    their rows set out of range (n, dropped on scatter)."""
-    order = jnp.argsort(~live, stable=True)[:m]
-    cur = _tree(lambda a: a[order], cur)
-    pad = jnp.arange(m) >= nl
-    return kill(cur, pad), jnp.where(pad, n, rows[order])
-
-
 WARM_LADDER = os.environ.get("TSDEV_WARM_LADDER", "1") != "0"
-_WARMED = set()
-
-
-def ladder(size, min_bucket):
-    """Every lane-bucket size run_resident can run: the starting size, then each power of two from min_bucket
-    below it (compaction picks the smallest power of two >= the live count, floored at min_bucket)."""
-    out, m = [size], min_bucket
-    while m < size:
-        out.append(m)
-        m *= 2
-    return sorted(set(out), reverse=True)
-
-
-def _chunk_for(run_chunk, tail):
-    """The chunk function of a bucket size: tail = (lanes, chunk function) for buckets of at most `lanes` lanes."""
-    if tail is None:
-        return lambda m: run_chunk
-    lanes, tail_chunk = tail
-    return lambda m: tail_chunk if m <= lanes else run_chunk
-
-
-def _warm(run_chunk, state, live_of, kill, key, size, min_bucket, result, tail=None):
-    """Compile every bucket size of the ladder once, on killed lanes (no result changes: their rows are out of
-    range), so that new inputs whose tails reach other sizes never compile during a run."""
-    n = state[0].shape[0]
-    chunk_of = _chunk_for(run_chunk, tail)
-    sig = (run_chunk, tail, live_of, kill, n, size, min_bucket,
-           tuple((a.shape[1:], str(a.dtype)) for a in jax.tree_util.tree_leaves(state)))
-    if sig in _WARMED:
-        return result
-    sizes = ladder(size, min_bucket)
-    dead = kill(_tree(lambda a: a[:size], state), jnp.ones(size, bool))
-    for i, s in enumerate(sizes):
-        cur = _tree(lambda a: a[:s], dead)
-        rows = jnp.where(jnp.ones(s, bool), n, jnp.arange(s))
-        cur = chunk_of(s)(jax.random.fold_in(key, i), cur)
-        result = _scatter(result, rows, cur)
-        live = live_of(cur)
-        int(jnp.sum(live))
-        for m in sizes[i + 1:]:
-            _compact(cur, rows, live, 0, n, m, kill)
-    _WARMED.add(sig)
-    return result
+ladder = lanes.ladder
 
 
 def run_resident(run_chunk, state, live_of, kill, key, max_chunks=100000, min_bucket=1024, pool=None,
                  strict=True, warm_ladder=False, tail=None):
-    """Run a jitted chunk function (key, state) -> state over every lane of `state`, all on the device.
-
-    A pool of `pool` lanes (default: all) runs at a time; after each chunk finished lanes are replaced by the next
-    inputs, and once the inputs are exhausted the live lanes are compacted into power-of-two buckets. Only the live
-    count crosses to the host. Returns the full-size final state and the number of lane-chunks run. After max_chunks
-    with live lanes: raise when strict, else return them still live (the caller labels them).
-
-    warm_ladder: compile every bucket size of the ladder before the first chunk (once per chunk function, input
-    size and pool), so the run never compiles on new data; kill and live_of must then be stable functions (they
-    key the compile cache). The results are the same either way.
-
-    tail: (lanes, chunk function) run instead of run_chunk on buckets of at most `lanes` lanes (same signature; e.g.
-    the same physics with a layout for few lanes)."""
-    n = state[0].shape[0]
-    size = n if pool is None or pool >= n else int(pool)
-    result = _tree(jnp.copy, state)
-    if warm_ladder:
-        result = _warm(run_chunk, state, live_of, kill, jax.random.fold_in(key, -1 & 0x7FFFFFFF), size, min_bucket,
-                       result, tail)
-    chunk_of = _chunk_for(run_chunk, tail)
-    rows = jnp.arange(size)
-    cur = _tree(lambda a: a[:size], state)
-    nxt, lane_chunks = size, 0
-    progress = os.environ.get("TSDEV_PROGRESS")
-    t0 = time.perf_counter()
-    for it in range(max_chunks):
-        cur = chunk_of(rows.shape[0])(jax.random.fold_in(key, it), cur)
-        lane_chunks += rows.shape[0]
-        result = _scatter(result, rows, cur)
-        live = live_of(cur)
-        nl = int(jnp.sum(live))
-        if progress:
-            print(f"chunk {it} lanes {rows.shape[0]} live {nl} next {nxt}/{n} t {time.perf_counter() - t0:.2f}s",
-                  flush=True)
-        if nxt < n:
-            k = min(rows.shape[0] - nl, n - nxt)
-            cur, rows, pad = _refill(cur, rows, state, live, jnp.int64(nl), jnp.int64(k), jnp.int64(nxt))
-            nxt += k
-            if nxt >= n:
-                cur, rows = kill(cur, pad), jnp.where(pad, n, rows)
-            continue
-        if nl == 0:
-            return result, lane_chunks
-        m = _next_pow2(nl, min_bucket)
-        if m < rows.shape[0]:
-            cur, rows = _compact(cur, rows, live, nl, n, m, kill)     # padded rows out of range: dropped on scatter
-    if strict:
-        raise RuntimeError("chunk limit reached with live lanes")
-    return result, lane_chunks
+    """Run a jitted chunk function (key, state) -> state over every lane of `state`, all on the device: the resident
+    lane pool hepsimkernels.device.lanes.run_resident (refill, compaction into power-of-two buckets of at least
+    min_bucket, optional warm ladder, tail chunk); see there. Returns the full-size final state and the number of
+    lane-chunks run. TSDEV_PROGRESS (any value) prints one line per chunk."""
+    return lanes.run_resident(run_chunk, state, live_of, kill, key, max_chunks=max_chunks, min_bucket=min_bucket,
+                              pool=pool, strict=strict, warm_ladder=warm_ladder, tail=tail,
+                              progress=bool(os.environ.get("TSDEV_PROGRESS")))
 
 
 def make_ts_chunk(field, geom, s, chunk=256, layout=Layout()):
@@ -1044,29 +930,36 @@ class Chain(NamedTuple):
     ds_prm: object
     pool: object = None
     ts_tail: object = None      # (lanes, chunk function) for the drain tail, or None
+    dtype: str = "float64"      # float64 or float32: the precision_scope the chain runs in
 
 
 def build_chain(ts_field, ts_geom, ds_fm, ds_geom, settings=Settings(), ds_prm=dst.Params(), ts_chunk=256,
-                pool=None):
+                pool=None, dtype="float64"):
     """Compile-ready chain from device field/geometry objects (DeviceField, DeviceGeometry, DS FieldMap on device,
-    DS BeamGeometry). pool: TS lanes in flight (default: all inputs at once). Buckets of at most TAIL_LANES lanes run
-    the tail_layout() chunk."""
-    tail = (TAIL_LANES, make_ts_chunk(ts_field, ts_geom, settings, ts_chunk, tail_layout())) if TAIL_LANES > 0 \
-        else None
-    return Chain(make_ts_chunk(ts_field, ts_geom, settings, ts_chunk), ts_geom,
-                 make_ds_chunk(ds_fm, ds_geom, ds_prm), ds_prm, pool, tail)
+    DS BeamGeometry), which the caller builds inside precision_scope(dtype) (load_chain does). pool: TS lanes in
+    flight (default: all inputs at once). Buckets of at most TAIL_LANES lanes run the tail_layout() chunk. dtype:
+    float64 or float32; the chunks (and the DS tables make_ds_chunk puts on the device) are built in its
+    precision_scope, and the field/geometry tables must already be in that dtype."""
+    with precision_scope(dtype):
+        tail = (TAIL_LANES, make_ts_chunk(ts_field, ts_geom, settings, ts_chunk, tail_layout())) \
+            if TAIL_LANES > 0 else None
+        return Chain(make_ts_chunk(ts_field, ts_geom, settings, ts_chunk), ts_geom,
+                     make_ds_chunk(ds_fm, ds_geom, ds_prm), ds_prm, pool, tail, dtype)
 
 
 def run_chain(chain, x, p, t, pdg, seed=20261107):
     """TS entrance states -> stops, all on the device. Returns (TSState, DS State); the DS state is per input lane
-    (fate 9 and foil -1 for lanes that did not enter the DS as muons). Target stops: DS fate == 1."""
-    key = jax.random.PRNGKey(seed)
-    k_ts, k_ds = jax.random.split(key)
-    ts = transport_ts(chain.ts_chunk, chain.ts_geom, x, p, t, pdg, k_ts, pool=chain.pool, tail=chain.ts_tail)
-    enter = (ts.fate == DS) & (jnp.abs(ts.pdg) == 13)
-    ds = transport_ds(chain.ds_chunk, chain.ds_prm, ts.x, ts.p, ts.t, _charge(ts.pdg),
-                      jnp.where(enter, ts.remaining, _INF), enter, k_ds)
-    return ts, ds
+    (fate 9 and foil -1 for lanes that did not enter the DS as muons). Target stops: DS fate == 1. Runs in
+    precision_scope(chain.dtype); the returned arrays carry the chain's dtypes, but jnp arithmetic on them after the
+    call runs with x64 on (a float32 array meeting a non-weak float64 operand promotes to float64)."""
+    with precision_scope(chain.dtype):
+        key = jax.random.PRNGKey(seed)
+        k_ts, k_ds = jax.random.split(key)
+        ts = transport_ts(chain.ts_chunk, chain.ts_geom, x, p, t, pdg, k_ts, pool=chain.pool, tail=chain.ts_tail)
+        enter = (ts.fate == DS) & (jnp.abs(ts.pdg) == 13)
+        ds = transport_ds(chain.ds_chunk, chain.ds_prm, ts.x, ts.p, ts.t, _charge(ts.pdg),
+                          jnp.where(enter, ts.remaining, _INF), enter, k_ds)
+        return ts, ds
 
 
 def stream_chain(chain, batches, seed=20261107):
@@ -1086,12 +979,14 @@ def stream_chain(chain, batches, seed=20261107):
 
 
 def run_ds_only(chain, x, p, t, pdg, enter, seed=20261107):
-    """The DS stage alone from given DS-entrance states (e.g. stock), fresh muon lifetimes."""
-    key = jax.random.PRNGKey(seed)
-    k_tau, k_ds = jax.random.split(key)
-    x, p, t, pdg = (jnp.asarray(a) for a in (x, p, t, pdg))
-    tau = jax.random.exponential(k_tau, (x.shape[0],), _fdt()) * phys.TAU_MU_NS
-    return transport_ds(chain.ds_chunk, chain.ds_prm, x, p, t, _charge(pdg), tau, jnp.asarray(enter), k_ds)
+    """The DS stage alone from given DS-entrance states (e.g. stock), fresh muon lifetimes; in
+    precision_scope(chain.dtype)."""
+    with precision_scope(chain.dtype):
+        key = jax.random.PRNGKey(seed)
+        k_tau, k_ds = jax.random.split(key)
+        x, p, t, pdg = (jnp.asarray(a) for a in (x, p, t, pdg))
+        tau = jax.random.exponential(k_tau, (x.shape[0],), _fdt()) * phys.TAU_MU_NS
+        return transport_ds(chain.ds_chunk, chain.ds_prm, x, p, t, _charge(pdg), tau, jnp.asarray(enter), k_ds)
 
 
 # ---------------------------------------------------------------- inputs, bench entry points, CLI
@@ -1115,18 +1010,19 @@ def cache_every_compile():
 def load_chain(gdml, field_config, offline_root, maps, ds_geom_file, ds_offline_root, ds_map,
                settings=Settings(), ds_prm=dst.Params(), pool=None, dtype="float64"):
     """Device chain from the TS GDML, the TS field configuration and maps, the DS geometry and the DS field map
-    (with a persistent compilation cache configured, every compile is cached: cache_every_compile)."""
+    (with a persistent compilation cache configured, every compile is cached: cache_every_compile). The device
+    tables are built in precision_scope(dtype), and the chain runs in it (run_chain, stream_chain, run_ds_only)."""
     from mu2efastsim import devloops
     from . import fieldmap
     from .tsgeometry import Geometry
     devloops.select("W1")                      # the W1 command-buffer settings, if no JAX backend exists yet
     cache_every_compile()
-    set_dtype(dtype)
-    tsg = DeviceGeometry(Geometry(gdml))
-    tsf = DeviceField.from_config(field_config, offline_root, maps)
-    dsg = dsgeometry.from_offline(ds_geom_file, ds_offline_root)
-    fm = fieldmap.to_device(fieldmap.load(ds_map))
-    return build_chain(tsf, tsg, fm, dsg, settings, ds_prm, ts_chunk=TS_CHUNK, pool=pool)
+    with precision_scope(dtype):
+        tsg = DeviceGeometry(Geometry(gdml))
+        tsf = DeviceField.from_config(field_config, offline_root, maps)
+        dsg = dsgeometry.from_offline(ds_geom_file, ds_offline_root)
+        fm = fieldmap.to_device(fieldmap.load(ds_map))
+        return build_chain(tsf, tsg, fm, dsg, settings, ds_prm, ts_chunk=TS_CHUNK, pool=pool, dtype=dtype)
 
 
 def load_reference(path, limit=None):
@@ -1192,7 +1088,8 @@ def bench_prepare(n, seed=None):
         idx = np.arange(n) % rows
     else:
         idx = np.random.default_rng([20261108, int(seed)]).integers(0, rows, size=n)
-    data = tuple(jnp.asarray(ref[k][idx]) for k in ("x", "p", "t", "pdg"))
+    with precision_scope(chain.dtype):      # inputs on the device in the chain's dtypes, as the chain makes them
+        data = tuple(jnp.asarray(ref[k][idx]) for k in ("x", "p", "t", "pdg"))
     return (chain, data) if seed is None else (chain, data, int(seed))
 
 

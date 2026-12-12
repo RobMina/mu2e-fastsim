@@ -37,11 +37,17 @@ record semantics and the staged path from synthetic tests to geometry-variation 
 | tables and comparisons | `tables`, `match`, `stats`, `plots` | every fast-vs-stock comparison |
 | CRY cosmic generator | `cry_native`, `cry_device`, `cosmic_cry`, `cry_tables`, `cry_validate`, `cry_receipts` | CRV `runchain --gen native|device` (opt-in) |
 | public files over HTTP | `cvmfsget` | geometry and conditions on hosts without a CVMFS mount |
-| endpoints and the kit | `endpoints/` (`slurm_ssh`, `eaf`, `submission`, `artifacts`, `snapshots`: Mu2e configuration (`mu2e_config`) of the hep-endpoints adapters; `kit`, `parameters`, `geometry`, `chainpoint`) and the job scripts `uva/`, `aurora/`, `iri/`, `eaf/` | Mu2eBO (`fastsimkit`), the throughput campaigns; kit host only (needs hep-endpoints) |
+| endpoints and the kit | `endpoints/` (`slurm_ssh`, `eaf`, `submission`, `artifacts`, `snapshots`: Mu2e configuration (`mu2e_config`) of the hep-endpoints adapters; `kit`, `parameters`, `plugins`, `geometry`, `chainpoint`) and the job scripts `uva/`, `aurora/`, `iri/`, `eaf/` | Mu2eBO (`fastsimkit`), the throughput campaigns; kit host only (needs hep-endpoints) |
 | site configuration | `site`, `inputs` | every command that needs a path, host or account |
 | tests | `testing`, `testselect`, `ci/` | the test suites and CI of every package |
 
 Some CRV-specific kit task code still lives in `endpoints/`; it is being moved to the CRV repository.
+
+A kit task can come from a package outside this repository: `endpoints/plugins.py` finds task plugins through the
+entry-point group `mu2efastsim.kit_tasks` (`crv_design`: `crvdesign.kit.task` in mu2e-crv-design); `IN_TREE` lists plugins kept in this repository (none today).
+A plugin registers its tasks and supplies their parameter schema, endpoint routes and conditional metrics, so the kit,
+`parameters` and `capabilities` hold no task-specific code for it; an entry point replaces the in-tree plugin of the
+same task.
 
 ## Design rules
 

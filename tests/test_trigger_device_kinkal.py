@@ -312,6 +312,36 @@ def test_jax_inversions_and_prob(x64):
         assert float(pr(jnp.asarray(chi), jnp.asarray(nd))) == K.tmath_prob(chi, nd)
 
 
+def test_jax_materials_vs_reference(x64):
+    """The straw materials of the fit (hepsimkernels.fitmaterial, the kinkal ops hook) against the transcription's
+    MatEnv / DetMaterial on the shipped lists: every DetMaterial constant equal, and the device energy loss, its
+    variance, the scattering-angle variance and the radiation fraction bit for bit."""
+    import jax.numpy as jnp
+    from mu2efastsim import fitmaterial as FM
+    from trigger.device import kinkal as KJ
+    data = str(ROOT / "trigger" / "device" / "data")
+    db = K.MaterialDB(data)
+    env = FM.MatEnv.from_dir(data)
+    cfg = dict(elossmode=1, solid=9.99999e-1, gas=9.999999e-1, ebrehms=3e-2)
+    for name in ("straw-gas", "straw-wall", "straw-wire", "Kapton"):
+        ref = db.det(name)
+        M = KJ.det_material(env.material(name), cfg)
+        for k, v in M.items():
+            assert v == getattr(ref, k), (name, k)
+        f = _jit_strict(lambda p, l, mass, M=M: (KJ.energy_loss(M, p, l, mass), KJ.energy_loss_var(M, p, l, mass),
+                                                 KJ.scatter_angle_var(M, p, l, mass), KJ.radiation_fraction(M, l)))
+        for mass in (KJ.ELECTRON_MASS, 105.6583755, 139.57039):
+            for p in (0.0, 1.7, 40.0, 104.97, 250.0, 3000.0):
+                for l in (0.0153, 0.4, 2.5, 31.0):                 # the fit calls them for l > 0 only
+                    got = [float(x) for x in f(jnp.asarray(p), jnp.asarray(l), jnp.asarray(mass))]
+                    exp = [ref.energyLoss(p, l, mass), ref.energyLossVar(p, l, mass),
+                           ref.scatterAngleVar(p, l, mass), ref.radiationFraction(l)]
+                    assert np.array_equal(np.array(got).view(np.int64), np.array(exp, float).view(np.int64)), \
+                        (name, mass, p, l, got, exp)                     # bit patterns (+0.0 is not -0.0)
+            # path length 0 (the fit masks it, pl > 0): std::max(0.0, sig2) gives 0 where 0/0 made sig2 NaN
+            assert float(f(jnp.asarray(104.97), jnp.asarray(0.0), jnp.asarray(mass))[2]) == 0.0
+
+
 def test_jax_loophelix_vs_reference(x64):
     import jax.numpy as jnp
     from trigger.device import kinkal as KJ
@@ -397,5 +427,57 @@ def test_jax_kalseeds_vs_stock(dump, precision):
                         assert _same(o["chit"][q], v), ("chit", q)
             n += 1
         assert n > 5
+    finally:
+        jax.config.update("jax_enable_x64", old)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_jax_bkg_ann_vs_reference(precision):
+    """kinkal.bkg_ann (the BkgANN net) against the transcription's TrainBkg inference, output bits equal: random
+    inputs, and inputs along rays where the sigmoid's float quotient is subnormal (stock keeps it, e.g. a stored
+    _bkgqual of 6.47e-39; XLA's CPU float division would flush it to 0) or 0 (expf overflow)."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import kinkal as KJ
+    old = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        path = str(ROOT / "trigger" / "device" / "data" / "TrainBkgTrigger.dat")
+        ref = K.BkgANN(path)
+        layers = KJ.load_bkg_ann(path)
+
+        def z_of(x):                                              # the reference's pre-sigmoid output
+            v = [np.float32(a) for a in x]
+            for li, (w, b) in enumerate(ref.layers):
+                v = ref._dense(v, w, b)
+                if li < 3:
+                    v = [a if a > 0 else np.float32(0.0) for a in v]
+            return float(v[0])
+        rng = np.random.default_rng(11)
+        xs = [rng.uniform([0, 0, 0, -20, 0, 300], [5, 2.5, 1, 20, 600, 700]).astype(np.float32) for _ in range(40)]
+        for _ in range(400):                                      # rays from a point: bisect z into the window
+            x0 = rng.uniform([0, 0, 0, -20, 0, 300], [5, 2.5, 1, 20, 600, 700])
+            u = rng.normal(size=6)
+            lo, hi = 0.0, 1e4
+            if not (z_of(x0) > -87.0 and z_of(x0 + hi * u) < -89.0):
+                continue
+            for _ in range(80):
+                mid = 0.5 * (lo + hi)
+                z = z_of(x0 + mid * u)
+                if -88.6 < z < -87.4:
+                    break
+                lo, hi = (mid, hi) if z > -88.0 else (lo, mid)
+            xs.append((x0 + mid * u).astype(np.float32))
+            xs.append((x0 + hi * u).astype(np.float32))
+            if len(xs) > 70:
+                break
+        f = _jit_strict(lambda x: KJ._f(KJ.bkg_ann(layers, x)))
+        sub = 0
+        for x in xs:
+            want = np.float32(ref.infer([float(v) for v in x]))
+            got = np.float32(np.asarray(f(jnp.asarray(x.astype(np.float64)))))
+            assert got.view(np.int32) == want.view(np.int32), (x, got, want)
+            sub += bool(0 < want < np.finfo(np.float32).tiny)
+        assert sub >= 3, sub
     finally:
         jax.config.update("jax_enable_x64", old)

@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax, random
 
+from hepsimkernels.device.rng import gamma_kept, gamma_one as _gamma_one
 from trkfastsim import devfloat as df
 from trkfastsim.digi import digitize as reference
 df.register(__name__)   # follows the core device float when TRKFASTSIM_DEVICE_FLOAT=core
@@ -90,15 +91,6 @@ GAMMA_SPLIT = None
 GAMMA_CHUNK = 1024
 
 
-def _gamma_one():
-    """jax.random's per-element gamma sampler (key, alpha, log_space), or None if this JAX has none (split off)."""
-    try:
-        from jax._src.random import core as jr
-    except ImportError:
-        import jax._src.random as jr
-    return getattr(jr, "_gamma_one", None)
-
-
 def _gamma_split_on():
     on = GAMMA_SPLIT if GAMMA_SPLIT is not None else not _c("GPU")
     return bool(on) and _gamma_one() is not None
@@ -122,7 +114,6 @@ def _gamma_bits(c, keys, ne, chunk=None):
     """_gamma(random.split(key, 3)[0], aval) of blocks of clusters, on the lanes the gain keeps (ne < nGainGauss; the
     other lanes hold 0), as the integer bits of _gamma's result so that a float32-mode kernel takes them unrounded.
     keys [B] block keys (raw uint32 [B, 2] or typed), ne [B, L] -> [B, L] (see GAMMA_SPLIT)."""
-    gamma_one = _gamma_one()
     draw, result, bits = _gamma_dtypes()
     k1 = jax.vmap(lambda k: random.split(k, 3)[0])(keys)
     if not jnp.issubdtype(k1.dtype, jax.dtypes.prng_key):
@@ -131,25 +122,7 @@ def _gamma_bits(c, keys, ne, chunk=None):
     lanes = jax.vmap(lambda k: random.split(k, L))(k1).reshape(-1)   # jax.random.gamma's per-element keys
     alpha = _aval(c, ne).astype(draw).reshape(-1)
     use = (ne < c.nGainGauss).reshape(-1)
-    n = B * L
-    u = use.astype(jnp.int64)
-    nuse = u.sum()
-    at = jnp.where(use, jnp.cumsum(u) - 1, nuse + jnp.cumsum(1 - u) - 1)      # kept lanes first, each group in order
-    order = jnp.zeros(n, jnp.int64).at[at].set(jnp.arange(n, dtype=jnp.int64))
-    chunk = min(int(GAMMA_CHUNK if chunk is None else chunk), n)
-    nch = -(-n // chunk)
-    lane = jnp.arange(nch * chunk)
-    src = jnp.where(lane < n, jnp.concatenate([order, jnp.zeros(nch * chunk - n, jnp.int64)]), 0)
-    kept = (use[src] & (lane < n)).reshape(nch, chunk)
-    zero = jnp.zeros(chunk, draw)
-
-    def one(args):
-        k, a, m = args
-        return lax.cond(jnp.any(m), lambda: jax.vmap(lambda kk, aa: gamma_one(kk, aa, log_space=False))(k, a),
-                        lambda: zero)
-
-    out = lax.map(one, (lanes[src].reshape(nch, chunk), alpha[src].reshape(nch, chunk), kept)).reshape(-1)[:n]
-    g = jnp.where(use, jnp.zeros(n, draw).at[order].set(out), 0).astype(result)
+    g = gamma_kept(lanes, alpha, use, GAMMA_CHUNK if chunk is None else chunk).astype(result)
     return lax.bitcast_convert_type(g, bits).reshape(B, L)
 
 

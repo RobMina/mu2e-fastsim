@@ -60,9 +60,11 @@ class LS:
         return (self.sy * self.sx2 - self.sx * self.sxy) / d if abs(d) > 1e-6 else f(0)
 
 
-def std_sort(a, less):
-    """libstdc++ (GCC 13) std::sort on the list a, in place: introsort (median of three, unguarded Hoare partition,
-    threshold 16) then the final insertion sort. Not stable for more than 16 elements."""
+def std_sort(a, less, diag=None):
+    """libstdc++ (GCC 13) std::sort on the list a, in place: introsort (median of three to the first element,
+    unguarded Hoare partition, threshold 16) whose ranges past the depth limit 2 lg(n) are heap sorted
+    (std::__partial_sort(first, last, last): __make_heap, then __sort_heap, with __adjust_heap / __push_heap), then
+    the final insertion sort. `diag["heap_sort"]` counts the heap-sorted ranges."""
     def lg(n):
         return n.bit_length() - 1
 
@@ -85,10 +87,47 @@ def std_sort(a, less):
             a[first], a[last] = a[last], a[first]
             first += 1
 
+    def adjust_heap(first, hole, length, value):
+        top = second = hole
+        while second < (length - 1) // 2:
+            second = 2 * (second + 1)
+            if less(a[first + second], a[first + second - 1]):
+                second -= 1
+            a[first + hole] = a[first + second]
+            hole = second
+        if (length & 1) == 0 and second == (length - 2) // 2:
+            second = 2 * (second + 1)
+            a[first + hole] = a[first + second - 1]
+            hole = second - 1
+        parent = (hole - 1) // 2                                     # __push_heap
+        while hole > top and less(a[first + parent], value):
+            a[first + hole] = a[first + parent]
+            hole = parent
+            parent = (hole - 1) // 2
+        a[first + hole] = value
+
+    def heap_sort(first, last):
+        length = last - first
+        if length >= 2:                                              # __make_heap
+            parent = (length - 2) // 2
+            while True:
+                adjust_heap(first, parent, length, a[first + parent])
+                if parent == 0:
+                    break
+                parent -= 1
+        while last - first > 1:                                      # __sort_heap: __pop_heap(first, last, last)
+            last -= 1
+            value = a[last]
+            a[last] = a[first]
+            adjust_heap(first, 0, last - first, value)
+        if diag is not None:
+            diag["heap_sort"] = diag.get("heap_sort", 0) + 1
+
     def introsort(first, last, depth):
         while last - first > 16:
             if depth == 0:
-                raise NotImplementedError("heap sort fallback")
+                heap_sort(first, last)
+                return
             depth -= 1
             mid = first + (last - first) // 2
             move_median_to_first(first, first + 1, mid, last - 1)
