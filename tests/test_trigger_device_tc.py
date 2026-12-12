@@ -246,10 +246,14 @@ def test_pair_lanes_give_the_same_clusters(precision, tmp_path, monkeypatch):
     jax.config.update("jax_enable_x64", precision == "float64")
     E = len(evs)
     cl = _cl_pack(cl)
+    K = 16 * E
+    ncand = sum(int(np.asarray(jax.jit(lambda p, c, s=s: TC.candidates(p, s, _cl_unpack(c)))(ph, cl)[2]).sum())
+                for s in ss)
+    assert 0 < ncand <= K, ncand                     # the pairs branch (not the full fallback) runs
     res = {}
     for lanes in (1, 3, 10 ** 6):
         monkeypatch.setattr(TC, "LANES", lanes)
-        pairs = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi_pairs(p, ss, dnets[0], 2 * E,
+        pairs = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi_pairs(p, ss, dnets[0], K,
                                                                                  _cl_unpack(c), dnets[1]))(ph, cl))
         cand = jax.jit(lambda p, c: TC.candidates(p, ss[0], _cl_unpack(c)))(ph, cl)
         comp = jax.device_get(jax.jit(lambda c_: TC.refine_pairs(*c_, ss[0], dnets[0], E * 4, dnets[1]))(cand))
