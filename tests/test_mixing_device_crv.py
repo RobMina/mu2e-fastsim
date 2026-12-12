@@ -317,6 +317,71 @@ def test_coincidence_tiers_equal_one_wide_buffer(setup):
             adapter(setup, capacity(coinc_hits=4, coinc_tiers=bad))
 
 
+FIELDS = ("tstart", "tend", "nhits", "pe_layer", "pe_side")
+
+
+def test_cluster_fields_off_by_default_and_unchanged(setup):
+    """cluster_fields is opt-in: off, the clusters carry no extra columns; on, the shared columns are unchanged."""
+    _, timing = inputs(events=3)
+    pulses = _pulses_per_event([5, 8, 3])
+    off, on = adapter(setup), adapter(setup, capacity(cluster_fields="on"))
+    assert "cluster_fields" not in off.metadata and on.metadata["cluster_fields"] == "on"
+    a, ea = run(off.clusters, pulses, timing, off.assets)
+    b, eb = run(on.clusters, pulses, timing, on.assets)
+    assert not any(ea.values()) and not any(eb.values())
+    assert not set(FIELDS) & set(a) and set(FIELDS) <= set(b)
+    for name in a:
+        np.testing.assert_array_equal(np.asarray(a[name]), np.asarray(b[name]), err_msg=name)
+    with pytest.raises(ValueError, match="cluster_fields"):
+        adapter(setup, capacity(cluster_fields="yes"))
+
+
+def _member_reference(pulses, clusters_np):
+    """tstart, tend, nhits, pe_layer, pe_side of NumPy find_event clusters from their member pulses, as
+    deadtime.fastmc.coinc_table builds them (layer = bar here, side = sipm % 2, the pulses' own PE)."""
+    rows = []
+    for ev, c in clusters_np:
+        sel = np.flatnonzero(pulses["mask"] & (pulses["ev"] == ev))
+        by_idx = {int(pulses["idx"][i]): i for i in sel}
+        mem = np.array([by_idx[int(i)] for i in c["pulses"]])
+        lay, side, pe = pulses["bar"][mem], pulses["sipm"][mem] % 2, pulses["pe"][mem]
+        pl, ps = np.zeros(4), np.zeros(8)
+        np.add.at(pl, lay, pe)
+        np.add.at(ps, lay * 2 + side, pe)
+        rows.append(dict(tstart=c["start"], tend=c["end"], nhits=len(mem), pe_layer=pl, pe_side=ps))
+    return rows
+
+
+@pytest.mark.parametrize("tiers", [None, [[2, 6], [2, 8]]])
+def test_cluster_fields_match_numpy_members(setup, tiers):
+    """The member columns of every resident cluster equal those built from the NumPy finder's member pulses, in the
+    single hit buffer and in coinc_tiers rows."""
+    events = [3, 7, 0, 5, 2, 8]
+    _, timing = inputs(events=len(events))
+    pulses = _pulses_per_event(events)
+    pulses["pe"] = np.where(pulses["mask"], 10. + np.arange(len(pulses["pe"])) % 5, 0.)    # distinct PE per pulse
+    caps = capacity(cluster_fields="on", **({"coinc_hits": 16} if tiers is None else
+                                            {"coinc_hits": 4, "coinc_tiers": tiers}))
+    model = adapter(setup, caps)
+    out, errors = run(model.clusters, pulses, timing, model.assets)
+    assert not any(errors.values()), errors
+    geometry = CO.sector_geom(setup[0], setup[3])
+    expected = []
+    for ev in range(len(events)):
+        selected = pulses["mask"] & (pulses["ev"] == ev)
+        p = {k: v[selected] for k, v in pulses.items() if k not in ("mask", "ev")}
+        expected.extend((ev, c) for c in CO.find_event(p, geometry, setup[1].status, model.fcfg))
+    ref = _member_reference(pulses, expected)
+    keep = np.flatnonzero(out["mask"])
+    assert len(keep) == len(ref) > 0
+    assert sum(r["nhits"] for r in ref) > len(ref)          # clusters with several members
+    for row, (ev, _), r in zip(keep, expected, ref):
+        assert out["ev"][row] == ev
+        assert out["nhits"][row] == r["nhits"]
+        for name in ("tstart", "tend", "pe_layer", "pe_side"):
+            np.testing.assert_allclose(np.asarray(out[name])[row], r[name], rtol=2e-6, atol=1e-5, err_msg=name)
+
+
 @pytest.mark.slow   # its own full-apply compile (thermal_rate=0)
 def test_empty_and_malformed_live_lanes(setup):
     cfg = replace(setup[2], sipm=replace(setup[2].sipm, thermal_rate=0.))
