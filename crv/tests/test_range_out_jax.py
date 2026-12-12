@@ -101,6 +101,8 @@ import numpy as np, jax, jax.numpy as j
 from crvfastsim import range_out_jax as R, transport as T
 from mu2efastsim import eloss as E, materials as M, precision as dprec
 
+dprec.register(__name__)   # as range_out_jax: its creators follow MU2EFS_DEVICE_FLOAT (the old table was built there)
+
 def old_table(mat):
     T._range_loss(mat, np.zeros(0), np.zeros(0))
     return tuple(j.asarray(a) for a in T._RANGE_TABLES[getattr(mat, "name", id(mat))])
