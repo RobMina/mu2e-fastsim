@@ -26,47 +26,41 @@ CONFIG.json is a `mixing.device_bench` configuration (its `out` is not used); th
 configuration's signal events.
 """
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 
 import numpy as np
+from hepsimlib.library.hashing import content_hash, digest
 
-VERSION = 1                     # bump when the table's content or layout changes
+VERSION = 2                     # bump when the table's content, layout or key changes (2: key digests are
+                                # hepsimlib.library.hashing content_hash/digest; version-1 tables are refused)
 SHIFT_TOLERANCE = 1e-6          # ns: a job's shift must equal one of the table's copy shifts to this
 FIELDS = ("frame", "copy", "sid", "tdc", "tot", "adc", "pmp", "t_analog", "jitter", "dtime")
 
 
-def _digest(arrays):
-    h = hashlib.sha256()
-    for a in arrays:
-        a = np.ascontiguousarray(a)
-        h.update(f"{a.dtype.str}{a.shape}".encode())
-        h.update(a.tobytes())
-    return h.hexdigest()
-
-
 def pools_digest(data, pools):
-    """sha256 of the reused donor pools: their event IDs, tracker step counts and tracker step columns."""
+    """Content hash (hepsimlib.library.hashing.content_hash) of the reused donor pools: per pool, its event IDs,
+    tracker step counts and tracker step columns, named "<pool>/ids", "<pool>/steps", "<pool>/columns/<column>"."""
     trk = data["collections"]["tracker"]
     offsets, columns = trk["offsets"], trk["columns"]
-    parts = []
+    parts = {}
     for k in pools:
         lo, hi = int(data["starts"][k]), int(data["starts"][k] + data["sizes"][k])
         if "ids" in data:
-            parts.append(np.asarray(data["ids"][lo:hi], np.uint64))
-        parts.append(np.diff(offsets[lo:hi + 1]).astype(np.int64))
+            parts[f"{k}/ids"] = np.asarray(data["ids"][lo:hi], np.uint64)
+        parts[f"{k}/steps"] = np.diff(offsets[lo:hi + 1]).astype(np.int64)
         r0, r1 = int(offsets[lo]), int(offsets[hi])
-        parts += [np.asarray(columns[name][r0:r1]) for name in sorted(columns)]
-    return _digest(parts)
+        parts.update({f"{k}/columns/{name}": np.asarray(columns[name][r0:r1]) for name in columns})
+    return content_hash(parts)
 
 
 def conditions_digest(c):
-    """sha256 of the tracker conditions (scalars and arrays)."""
-    scalars = json.dumps({k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in c.s.items()}, sort_keys=True,
-                         default=str)
-    return hashlib.sha256(scalars.encode() + _digest([np.asarray(c.a[k]) for k in sorted(c.a)]).encode()).hexdigest()
+    """sha256 of the tracker conditions: the canonical JSON (hepsimlib.library.hashing.digest) of the scalars and the
+    content hash of the arrays. The scalars must be finite JSON values: a NaN, an infinity or a non-JSON scalar
+    raises (version 1 hashed them as text)."""
+    scalars = {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in c.s.items()}
+    return digest({"scalars": scalars, "arrays": content_hash(c.a)}, length=None)
 
 
 def table_key(c, capacities, data, seed, rows_capacity):
@@ -81,7 +75,7 @@ def table_key(c, capacities, data, seed, rows_capacity):
              "phases": caps.phases, "periods": caps.periods}
     return {"version": VERSION, "tracker_seed": int(seed), "tracker_float": devfloat.NAME,
             "pools": pools_digest(data, caps.reused_pools()), "conditions": conditions_digest(c),
-            "setup": hashlib.sha256(json.dumps(setup, sort_keys=True).encode()).hexdigest()}
+            "setup": digest(setup, length=None)}
 
 
 def _small(a):

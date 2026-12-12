@@ -1,4 +1,5 @@
-"""Content identity of tier-1b libraries: per tree and column, a hash of dtype, shape and bytes.
+"""Content identity of tier-1b libraries: per tree and column, hepsimlib.library.hashing.array_hash (name, dtype,
+shape, bytes).
 
     python3 scripts/library_identity.py A.root B.root     prints differing trees/columns; exit 1 if any differ
     python3 scripts/library_identity.py build --run-config NAME --gen G.root [...] --out L.root STEPS.root [...]
@@ -6,11 +7,10 @@
         default build path on donors with several muons per event, for an identity check between code versions
 """
 import argparse
-import hashlib
 import json
 import sys
 
-import numpy as np
+from hepsimlib.library.hashing import array_hash
 
 from crvfastsim import tier1b
 from mu2efastsim import tables as core_tables
@@ -21,8 +21,8 @@ def digests(path):
     for tree in tier1b.LIB_TREES:
         frame = core_tables.read(path, tree)
         for col in frame.columns:
-            a = np.ascontiguousarray(frame[col].to_numpy())
-            out[f"{tree}.{col}"] = hashlib.sha256(f"{a.dtype}{a.shape}".encode() + a.tobytes()).hexdigest()
+            a = frame[col].to_numpy()
+            out[f"{tree}.{col}"] = array_hash(f"{tree}.{col}", a.astype(str) if a.dtype.hasobject else a)
         out[f"{tree}#rows"] = str(len(frame))
     return out
 

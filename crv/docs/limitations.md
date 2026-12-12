@@ -88,7 +88,8 @@ PE tail above 2000 PE (0.923 +- 0.014 -> 0.991 +- 0.014), and the adjacent-layer
   differs between runs on every card tested (MIG slice, A100, RTX PRO 6000), float64 in digi voltages. A shared warm
   compilation cache hides this only for the jobs that load from it.
 - The prepared library cache has no eviction: its key binds every source file, so each code version writes a new 3.1 GiB
-  entry under `CRVFS_PREPARED_LIBRARY_CACHE`.
+  entry under `CRVFS_PREPARED_LIBRARY_CACHE`. Entries of an older cache `SCHEMA` (schema 1: the key before
+  hepsimlib hashing) are never reused either; delete them by hand.
 - P1 (about 1.9 ms per accepted event on one core) was measured on a shared host and has to be re-measured on an idle
   one.
 - Named-configuration V2 ([named-response.md](named-response.md)) groups the metrics by sector type; its overall status

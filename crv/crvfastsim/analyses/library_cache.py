@@ -1,6 +1,5 @@
 """Content-bound, non-pickle cache of an unchanged fully attached host library."""
 import dataclasses
-import hashlib
 import importlib.metadata
 import json
 import os
@@ -11,18 +10,19 @@ import tempfile
 
 import numpy as np
 import pandas as pd
-from mu2efastsim.library.hashing import file_sha256 as _sha
+from hepsimlib.library.hashing import digest, file_sha256 as _sha
 
 from .context_audit import content_fingerprint
 
-SCHEMA = 1
+SCHEMA = 2   # 2: the entry key is hepsimlib.library.hashing.digest of the identity (schema-1 entries are not reused)
 
 
 def identity(spec, geom):
     import crvfastsim
+    import hepsimlib
     import mu2efastsim
     sources = {}
-    for package in (crvfastsim, mu2efastsim):
+    for package in (crvfastsim, mu2efastsim, hepsimlib):   # hepsimlib: the content fingerprint and the hashes
         root = Path(package.__file__).parent
         for path in sorted(root.rglob("*")):
             if path.is_file() and path.suffix in (".py", ".json") and not path.name.startswith("._"):
@@ -129,7 +129,7 @@ def load(spec, geom, directory, loader):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     expected = identity(spec, geom)
-    key = hashlib.sha256(json.dumps(expected, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    key = digest(expected, length=None)
     root = directory / key
     if root.exists():
         return _read(root, expected)
