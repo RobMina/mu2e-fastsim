@@ -30,6 +30,7 @@ import hashlib
 from dataclasses import dataclass
 
 import numpy as np
+from hepsimlib.likelihood.coincidence import p_at_least_k
 from scipy.special import pdtr
 
 from mu2efastsim import crossings as XC
@@ -178,15 +179,7 @@ def p_coincidence(mu_layer_side, thr, k):
     kk = (np.ceil(thr) - 1.0)[:, None, None] if thr.ndim == 1 else (np.ceil(thr) - 1.0)[:, :, None]
     below = np.where(mu > 0, pdtr(kk, mu), 1.0)            # P(N <= thr - 1) per end
     p = 1.0 - below.prod(2)                                 # [g, N]
-    g, n = p.shape
-    dist = np.zeros((g, n + 1))
-    dist[:, 0] = 1.0
-    for j in range(n):
-        q = p[:, j:j + 1]
-        dist[:, 1:] = dist[:, 1:] * (1 - q) + dist[:, :-1] * q
-        dist[:, 0] *= (1 - q[:, 0])
-    cum = np.cumsum(dist[:, ::-1], axis=1)[:, ::-1]         # cum[:, m] = P(>= m)
-    return cum[np.arange(g), np.asarray(k, np.int64)]
+    return p_at_least_k(p, k)                               # exact Poisson-binomial over the layers
 
 
 @dataclass(frozen=True)
