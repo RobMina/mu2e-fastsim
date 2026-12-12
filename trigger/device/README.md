@@ -614,6 +614,18 @@ host in 4 copies instead of about 170, and W8 turns device loops on. Second job,
 Device loops on and off give the same decisions on the GPU, bit for bit, and the same as the CPU: 39,000 events x 21
 paths in each dtype.
 
+The exact TimeClusterFinder port runs each gathered cluster's loops (P^2 median, MVA refinement, recovery) with its
+own iteration counts. On a CPU the gathered clusters run one after the other; on a GPU they run side by side, in one
+vmapped step (`timecluster.LANES` / `_lanes`; one after the other there is a sequential scan of 2 x batch steps of
+small kernels). Same job, NVIDIA A100-SXM4-80GB, 13,000 fresh events per pass, batch 1024, median of 3 runs:
+
+| time-cluster lanes on the GPU | float32 (events/s) | float64 (events/s) |
+|---|---|---|
+| one after the other | 557 | 592 |
+| side by side (default) | 23,419 | 20,207 |
+
+The decisions are the same bit for bit (39,000 events x 25 paths in each dtype, on the GPU).
+
 ## Data provenance (track fit)
 
 `data/ElementsList.data`, `data/IsotopesList.data` and `data/MaterialsList.data` are Mu2e Offline v13_41_01's
