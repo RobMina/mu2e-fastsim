@@ -128,10 +128,10 @@ class FomConfig:
     below: object = None   # below.BelowConfig: material between the MSC plane and the bars (the stock tier-1 chain:
                            # straggled loss, range-out, Highland at material centroids) as replica tracks of the
                            # affected muons; None = straight lines from the MSC plane (no material below it)
-    crossings_backend: str = "auto"    # bar crossings of the lines and replica segments: "numpy"
-                                       # (veto.sector_crossings), "jax" (segments_jax: slab and window on the
-                                       # device; the same rows) or "auto" (jax for replicas when installed, numpy
-                                       # for lines)
+    crossings_backend: str = "auto"    # bar, absorber and sheet crossings of the lines and replica segments:
+                                       # "numpy" (veto.sector_crossings, veto._paths), "jax" (segments_jax: slab
+                                       # and window on the device; the same rows) or "auto" (jax for replicas when
+                                       # installed, numpy for lines)
     time_window_backend: str = "auto"  # the time window's samples and window search (veto.time_window_factor):
                                        # "jax" (timewindow_jax: equal to "numpy" up to float rounding, about 2x
                                        # (lines) to 4x (replicas) faster), "numpy", or "auto" (jax when installed)
@@ -605,7 +605,8 @@ def _block_scores(dg, muons, ctx, cfg, dtype, groups, thr, k, parent=None):
     from . import below as BL
     tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
     idx, pos = BL.crossings(dg, tv, dtype, cfg.crossings_backend)
-    rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range)   # the stack: rows reached, sub-tracks
+    rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range,
+                         cfg.crossings_backend, dtype)   # the stack: rows reached, sub-tracks
     idx_u = idx[rc.uniq]
     lines = muons if tv.straight else dict(origin=tv.origin, direction=tv.direction)
     pe_idx = np.stack([np.arange(len(idx_u)), idx_u[:, 1]], 1)    # light per reached row at its own |p|
