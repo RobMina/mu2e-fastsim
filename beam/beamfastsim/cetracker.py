@@ -335,6 +335,8 @@ class DeviceChain:
     no deltas; a call with digis and digi_cond is refused; the albedo option has no effect on nrow, the library
     holds the default chain's rows). track_observables: "quality" (default: the track observables are NaN unless the
     fit passes the quality) or, opt-in, "fit" (kept for every fitted track; same draws)).
+    ce_trip, ce_device_loop: cechain_jax.transport's trip and device_loop (launch settings of the CE-chain loop; the
+    same results).
 
     Births taken from a primary dts (e.g. CeEndpoint) are conditioned on Geant4's own transport of them passing the
     dts PrimaryFilter; this chain transports them afresh, so some of them fail it here (an entry with few or no step
@@ -345,7 +347,8 @@ class DeviceChain:
                  response=None, digi_cond=None, dtype="float64", origin=ORIGIN, chord_mm=10.0, lanes=None,
                  ce_unroll=True, ce_shrink=2, digi_chunk=8000, resident_digis=True, complete_outer_wall=False,
                  albedo="default", albedo_species="all", albedo_max_chords=8192, deltas=None, response_config=None,
-                 response_cuts=None, nrow_library=None, track_observables="quality", digi_electronics="default"):
+                 response_cuts=None, nrow_library=None, track_observables="quality", digi_electronics="default",
+                 ce_trip=1, ce_device_loop=None):
         if track_observables not in ("quality", "fit"):
             raise ValueError("track_observables: 'quality' or 'fit'")
         self.track_observables = track_observables
@@ -362,6 +365,8 @@ class DeviceChain:
         self.lanes = lanes
         self.ce_unroll = ce_unroll
         self.ce_shrink = ce_shrink                 # cechain_jax compaction: bucket shrink factor (2 = its default)
+        self.ce_trip = int(ce_trip)                # cechain_jax: loop iterations per device-loop trip (same results)
+        self.ce_device_loop = ce_device_loop       # cechain_jax: True runs its loop on the device (same results)
         self.digi_chunk = digi_chunk
         self.resident_digis = resident_digis       # trkfastsim.digi.digi_resident: same digis, packing on the device
         if isinstance(digi_electronics, str) and digi_electronics == "default":
@@ -449,7 +454,8 @@ class DeviceChain:
         tic = time.perf_counter()
         r = cechain_jax.transport(jax.random.fold_in(key, 0), self.cg, self.maps, x, u, p, t0, h=10.0,
                                   dtype=self.dt, lanes=self.lanes, unroll=self.ce_unroll, shrink=self.ce_shrink,
-                                  device_out=True, positron=bool(positron))
+                                  device_out=True, positron=bool(positron), trip=self.ce_trip,
+                                  device_loop=self.ce_device_loop)
         t_ce = time.perf_counter() - tic
         has = r.fate == cechain.PLANE
         T = r.T

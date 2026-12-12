@@ -208,3 +208,31 @@ def test_positron_foil_births_agree_with_the_numpy_chain():
     pa, pb = a.fate == C.PLANE, b.fate == C.PLANE
     T0 = np.hypot(C.P_CE_AL, 0.511) - 0.511
     assert np.median(T0 - b.T[pb]) == pytest.approx(np.median(T0 - a.T[pa]), rel=0.15)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_trip_and_device_loop_give_the_same_result(dtype):
+    # several iterations per loop trip (a chunk that is not a multiple of the trip, refills from a queue of starts)
+    # and the per-program device loop run the same iterations: every output bit for bit as trip=1, in foils (draws)
+    rng = np.random.default_rng(11)
+    g = _geom(foil_z=tuple(5800.0 + 22.0 * np.arange(3)), ipa=(300.0, 0.5, 6000.0, 7000.0), ring=9.525)
+    n = 200
+    k = rng.integers(0, 3, n)
+    r = np.sqrt(rng.uniform(21.5 ** 2, 75.0 ** 2, n))
+    ph = rng.uniform(0, 2 * np.pi, n)
+    x = np.stack([AXIS + r * np.cos(ph), r * np.sin(ph), g.beam.foil_z[k] + rng.uniform(-0.05, 0.05, n)], axis=1)
+    u = C.isotropic(rng, n)
+    kw = dict(min_bucket=64, lanes=64, chunk=30, dtype=dtype)
+    sa = {}
+    a = CJ.transport(jax.random.PRNGKey(4), g, [0.0, 0.0, 1.0], x, u, C.P_CE_AL, 0.0, stats=sa, **kw)
+    assert (a.nfoil >= 1).any() and (a.nslab > 0).any() and sa["refills"] > 0
+    for extra in (dict(trip=4), dict(device_loop=True)):
+        sb = {}
+        b = CJ.transport(jax.random.PRNGKey(4), g, [0.0, 0.0, 1.0], x, u, C.P_CE_AL, 0.0, stats=sb, **kw, **extra)
+        assert sb["iterations"] == sa["iterations"] and sb["rounds"] == sa["rounds"], extra
+        for f in C.Result._fields:
+            va, vb = getattr(a, f), getattr(b, f)
+            if va is None:
+                assert vb is None
+                continue
+            assert np.array_equal(np.asarray(vb), np.asarray(va)), (extra, f)

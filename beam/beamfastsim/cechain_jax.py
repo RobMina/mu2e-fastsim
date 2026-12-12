@@ -117,23 +117,33 @@ def _lane_tables(layout, g):
     return SJ.LaneTables(tab, mc_type(*g["lt_mc"]), *g["lt_rows"])
 
 
-def _run_options():
+def _run_options(device_loop=None):
     """Compiler options of the transport loop. With device loops and concurrent graph regions both on in XLA_FLAGS
     (a process that set them itself instead of selecting a CE-chain workflow, devloops.select), the loop waits
     forever on its iteration count on a GPU, so it then compiles without command buffers (same results; the rest
-    of the process keeps its flags). Otherwise no options."""
-    if jax.default_backend() != "gpu" or not devloops.loops_with_concurrency():
+    of the process keeps its flags). device_loop=True (opt-in): this loop alone runs on the device (command buffers
+    with loops and conditionals, concurrent regions off for this program, which avoids the hang above), whatever
+    the process setting; same kernels, launched differently. Otherwise no options."""
+    if jax.default_backend() != "gpu":
+        return None
+    if device_loop:
+        return {"xla_gpu_enable_command_buffer": "+WHILE,+CONDITIONAL", "xla_gpu_graph_enable_concurrent_region": False}
+    if not devloops.loops_with_concurrency():
         return None
     warnings.warn("cechain_jax: device loops and concurrent graph regions are both on (XLA_FLAGS); the transport "
                   "loop compiles without command buffers, since it hangs with both", RuntimeWarning, stacklevel=3)
     return {"xla_gpu_enable_command_buffer": ""}
 
 
-def _build(layout, dt, h, s_max, msc, layer_field, shell_curvature, z_record, unroll, const_field, positron=False):
+def _build(layout, dt, h, s_max, msc, layer_field, shell_curvature, z_record, unroll, const_field, positron=False,
+           trip=1, device_loop=None):
     """init and run of the chain for one layout (geometry_inputs) and policy; the geometry is an argument, so every
-    geometry of the same layout shares the compiled functions. Both take env = (field maps, geometry arrays)."""
+    geometry of the same layout shares the compiled functions. Both take env = (field maps, geometry arrays).
+    trip: iterations per trip of the device loop (unrolled; each guarded by the loop condition, so the iterations
+    run are those of trip=1); device_loop: _run_options."""
     key = (layout, np.dtype(dt).name, h, s_max, msc, layer_field, shell_curvature, z_record, unroll,
-           None if const_field is None else tuple(np.asarray(const_field, float)), bool(positron))
+           None if const_field is None else tuple(np.asarray(const_field, float)), bool(positron), int(trip),
+           device_loop)
     if key in _BUILT:
         return _BUILT[key]
     n_types, t_ipa, t_opa, t_ring = layout[:4]
@@ -146,7 +156,7 @@ def _build(layout, dt, h, s_max, msc, layer_field, shell_curvature, z_record, un
         maps, g = env
         return make(g)[0](maps, x, u, T, t, k0, zl)
 
-    @partial(jax.jit, static_argnames=("m_cand", "m_slab"), compiler_options=_run_options())
+    @partial(jax.jit, static_argnames=("m_cand", "m_slab"), compiler_options=_run_options(device_loop))
     def run(env, key, st, n_it, m_cand, m_slab):
         maps, g = env
         step = make(g)[1]
@@ -157,7 +167,17 @@ def _build(layout, dt, h, s_max, msc, layer_field, shell_curvature, z_record, un
 
         def body(c):
             i, s = c
-            return i + 1, step(maps, key, s, m_cand, m_slab)
+            if trip == 1:
+                return i + 1, step(maps, key, s, m_cand, m_slab)
+            # trip iterations per loop trip (fewer loop predicates to the host when loops run from the host): each
+            # after the first steps only while the loop condition holds, so the state is that of trip=1
+            i, s = i + 1, step(maps, key, s, m_cand, m_slab)
+            for _ in range(trip - 1):
+                go = cond((i, s))
+                s1 = step(maps, key, s, m_cand, m_slab)
+                s = jax.tree_util.tree_map(lambda a, b: jnp.where(go, a, b), s1, s)
+                i = i + go.astype(i.dtype)
+            return i, s
         return lax.while_loop(cond, body, (jnp.int32(0), st))
 
     out = (jax.jit(init), run)
@@ -393,7 +413,8 @@ def _copy_out(final, st, src, dst):
 
 def transport(key, geom, field, x0, u0, p0, t0, h=10.0, s_max=30000.0, msc=True, layer_field=True, z_record=None,
               shell_curvature=True, dtype=np.float64, chunk=256, min_bucket=64, cand_frac=0.125, slab_frac=0.5,
-              unroll=False, lanes=None, shrink=2, stats=None, device_out=False, positron=False):
+              unroll=False, lanes=None, shrink=2, stats=None, device_out=False, positron=False, trip=1,
+              device_loop=None):
     """cechain.transport on the device. key: jax.random key; field: a constant 3-vector [T] or a tuple of device
     FieldMaps (device_maps). chunk: iterations per launch; between launches finished lanes are copied out and, while
     starts remain, refilled with new starts (lanes: lane count, a power of two, default all starts at once); then
@@ -405,13 +426,17 @@ def transport(key, geom, field, x0, u0, p0, t0, h=10.0, s_max=30000.0, msc=True,
     vacuum steps, slab steps and waits (nvac, nslab, nstall). stats (dict): filled with iterations, rounds and
     lane-iterations. device_out (opt-in): the per-lane outputs are gathered on the device and returned as device
     arrays (same values; the host reads only the lane fates between launches). positron (opt-in): carry positrons
-    (charge +1, positron layer tables), as cechain.transport(positron=True)."""
+    (charge +1, positron layer tables), as cechain.transport(positron=True). trip (opt-in): loop iterations per
+    trip of the device loop, unrolled (fewer loop predicates read by the host when device loops are off; the same
+    iterations and results as trip=1, a larger compile). device_loop (opt-in): True runs this loop on the device
+    (per-program command buffers with loops, concurrent regions off for it) whatever the process setting."""
     dt = np.dtype(dtype)
     maps, const = (tuple(field), None) if isinstance(field, (tuple, list)) and field and \
         isinstance(field[0], FM.FieldMap) else ((), np.asarray(field, float))
     layout, garr = geometry_inputs(geom, dt, bool(msc), bool(positron))
     init, run = _build(layout, dt, float(h), float(s_max), bool(msc), bool(layer_field), bool(shell_curvature),
-                       None if z_record is None else float(z_record), unroll, const, bool(positron))
+                       None if z_record is None else float(z_record), unroll, const, bool(positron),
+                       int(trip), None if device_loop is None else bool(device_loop))
     env = (maps, garr)
     b = geom.beam
     x = np.array(x0, float)
