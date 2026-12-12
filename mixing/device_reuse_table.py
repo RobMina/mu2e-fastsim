@@ -41,7 +41,7 @@ FIELDS = ("frame", "copy", "sid", "tdc", "tot", "adc", "pmp", "t_analog", "jitte
 
 def pools_digest(data, pools):
     """Content hash (hepsimlib.library.hashing.content_hash) of the reused donor pools: per pool, its event IDs,
-    tracker step counts and tracker step columns, named "<pool>/ids", "<pool>/steps", "<pool>/<column>"."""
+    tracker step counts and tracker step columns, named "<pool>/ids", "<pool>/steps", "<pool>/columns/<column>"."""
     trk = data["collections"]["tracker"]
     offsets, columns = trk["offsets"], trk["columns"]
     parts = {}
@@ -51,13 +51,14 @@ def pools_digest(data, pools):
             parts[f"{k}/ids"] = np.asarray(data["ids"][lo:hi], np.uint64)
         parts[f"{k}/steps"] = np.diff(offsets[lo:hi + 1]).astype(np.int64)
         r0, r1 = int(offsets[lo]), int(offsets[hi])
-        parts.update({f"{k}/{name}": np.asarray(columns[name][r0:r1]) for name in columns})
+        parts.update({f"{k}/columns/{name}": np.asarray(columns[name][r0:r1]) for name in columns})
     return content_hash(parts)
 
 
 def conditions_digest(c):
     """sha256 of the tracker conditions: the canonical JSON (hepsimlib.library.hashing.digest) of the scalars and the
-    content hash of the arrays. Scalars must be JSON values (NaN refused), as Conditions.save writes them."""
+    content hash of the arrays. The scalars must be finite JSON values: a NaN, an infinity or a non-JSON scalar
+    raises (version 1 hashed them as text)."""
     scalars = {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in c.s.items()}
     return digest({"scalars": scalars, "arrays": content_hash(c.a)}, length=None)
 

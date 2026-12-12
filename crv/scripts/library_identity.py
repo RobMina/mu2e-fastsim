@@ -21,7 +21,8 @@ def digests(path):
     for tree in tier1b.LIB_TREES:
         frame = core_tables.read(path, tree)
         for col in frame.columns:
-            out[f"{tree}.{col}"] = array_hash(f"{tree}.{col}", frame[col].to_numpy())
+            a = frame[col].to_numpy()
+            out[f"{tree}.{col}"] = array_hash(f"{tree}.{col}", a.astype(str) if a.dtype.hasobject else a)
         out[f"{tree}#rows"] = str(len(frame))
     return out
 

@@ -1,8 +1,9 @@
 """Per-stage, per-column content hashes of runchain passes: does the chain repeat run to run, and where not.
 
 Wraps the stage functions without changing them (transport, tier-1b sampling, photons, SiPM charges, charges, digis,
-reco waveforms, clusters) and hashes every returned column (dtype, shape, bytes). `--repeat N` runs each shard N times
-in one process; `--dump DIR` also saves every stage output as .npz for `diff`.
+reco waveforms, clusters) and hashes every returned column (hepsimlib array_hash: name, dtype, shape, bytes; object
+columns as strings). `--repeat N` runs each shard N times in one process; `--dump DIR` also saves every stage output
+as .npz for `diff`.
 
     python3 scripts/chain_identity.py run --inputs-root ROOT --out A.json --shards 22 24 [--jax ...] [--dump DIR]
     python3 scripts/chain_identity.py compare A.json [B.json]        first differing stage and columns per shard pass
@@ -29,7 +30,8 @@ def columns(obj, prefix=""):
     out = {}
     if isinstance(obj, pd.DataFrame):
         for c in obj.columns:
-            out[f"{prefix}{c}"] = obj[c].to_numpy()
+            a = obj[c].to_numpy()
+            out[f"{prefix}{c}"] = a.astype(str) if a.dtype.hasobject else a     # labels by value, not pointers
     elif isinstance(obj, dict):
         for k in sorted(obj, key=str):
             out.update(columns(obj[k], f"{prefix}{k}."))
