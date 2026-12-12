@@ -23,7 +23,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from hepsimlib.fit.batched import bounded_lm_jax, to_external, to_internal
+from hepsimlib.fit.batched import bounded_lm_jax
 
 from .pulsefit import E, PERIOD, RecoConfig
 from mu2efastsim import precision as dprec
@@ -111,9 +111,6 @@ def _window(y, n, ps, pe, found, sb, sa):
     fs = jnp.where(found & (ps - fs > 1), fs + 1, fs)
     fe = jnp.where(found & (fe - pe > 1), fe - 1, fe)
     return fs, fe
-
-
-_to_ext, _to_int = to_external, to_internal   # Minuit's sine map (hepsimlib.fit.batched)
 
 
 def _fit(t, y, w, p0, lo, hi, lm_iter, gn_iter):
