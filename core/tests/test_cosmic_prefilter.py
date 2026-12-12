@@ -560,3 +560,16 @@ def test_device_features_float32():
     r = subprocess.run([sys.executable, "-c", DEVICE_FLOAT32, str(tests)], env=env, capture_output=True, text=True,
                        timeout=900)
     assert r.returncode == 0 and r.stdout.strip().endswith("ok"), r.stderr[-3000:]
+
+
+def test_gdml_helpers_are_the_library_ones():
+    """_strip is hep-simkernels world._strip; _pow2 (device.shapes.bucket) equals the former float-log formula on the
+    sizes and power-of-two floors the pre-filter uses."""
+    from mu2efastsim import world
+    assert cp._strip is world._strip
+    assert cp._strip("TrackerMother0x7f3a9c") == "TrackerMother"
+    assert cp._strip("A0xABC") == "A0xABC" and cp._strip("A0x1fB") == "A0x1fB"      # lower-case hex suffix only
+    assert cp._strip("V0x1f_2") == "V0x1f_2" and cp._strip("Plain") == "Plain"      # only at the end
+    for least in (1, 256, 1024):
+        for n in list(range(0, 5000)) + [2 ** k + e for k in range(12, 40) for e in (-1, 0, 1)]:
+            assert cp._pow2(n, least) == 1 << int(np.ceil(np.log2(max(n, least, 1)))), (n, least)

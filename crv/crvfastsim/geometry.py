@@ -15,6 +15,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from mu2efastsim.world import _strip as _strip_ptr   # GDML name without its 0x pointer suffix
+
 OFFLINE_ROOTS = tuple(r for r in (os.environ.get("CRVFS_OFFLINE_ROOT"),
                                    "/cvmfs/mu2e.opensciencegrid.org/Musings/Offline/v13_39_00") if r)
 
@@ -188,10 +190,6 @@ def from_offline_config(path: str) -> CRVGeometry:
 
 
 _BAR = re.compile(r"^CRSScintillatorBar_(\d+)_(\d+)_(\d+)_(\d+)(?:0x[0-9a-f]+)?$")
-
-
-def _strip_ptr(name: str) -> str:
-    return re.sub(r"0x[0-9a-f]+$", "", name)
 
 
 def gdml_global_placements(path: str):
