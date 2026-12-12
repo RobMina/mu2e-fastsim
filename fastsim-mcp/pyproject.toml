@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 dependencies = [
     "mcp[cli]>=1.27",
     "pydantic>=2,<3",
-    "hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@291c0b7201654d2a2cffc16fb87225aaf8a5c3d2",
+    "hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@3e0efa7807ee7fbcfdb388c00df4642a26cedf50",
 ]
 
 [project.optional-dependencies]
