@@ -581,7 +581,8 @@ def _score_block(sw, muons, ctx, cfg, dtype, ref_prism, mixed):
     o1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_o1)
     tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
     idx, pos = BL.crossings(dg, tv, dtype, cfg.crossings_backend)
-    rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range)   # the stack: rows reached, sub-tracks
+    rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range,
+                         cfg.crossings_backend, dtype)   # the stack: rows reached, sub-tracks
     idx_u = idx[rc.uniq]
     lines = muons if tv.straight else dict(origin=tv.origin, direction=tv.direction)
     pe_idx = np.stack([np.arange(len(idx_u)), idx_u[:, 1]], 1)    # light per reached row at its own |p|
