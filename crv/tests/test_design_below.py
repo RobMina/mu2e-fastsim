@@ -441,6 +441,56 @@ def test_jax_backend_scores_the_same(counters, dtype):
                 assert b[k] == a[k], (be, k)
 
 
+def _window_rows(ab, tv):
+    """veto._paths rows (track, box, t_in, t_out) whose entry lies in the track's window, as stack_reach keeps them."""
+    sa = ab[:, 0].astype(np.int64)
+    ok = (ab[:, 2] >= tv.t0[sa]) & (ab[:, 2] < tv.t1[sa]) & (ab[:, 3] > ab[:, 2])
+    return ab[ok]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("view", ["straight", "replicas"])
+def test_jax_box_paths_are_the_numpy_rows(counters, dtype, view):
+    """segments_jax.box_paths: veto._paths' rows in each segment's window (absorbers and module sheets), the same values
+    in the same order, also when every line overflows the candidate capacity."""
+    pytest.importorskip("jax")
+    from crvfastsim.design import segments_jax as SJ
+    _, mb, tv = _scattered(counters)
+    if view == "straight":
+        tv = BL.track_view({k: mb[k] for k in ("origin", "direction", "p")})
+    dg = M.build(M.Design(absorber=20.0), counters)               # absorbers between the layers
+    assert len(dg.abs_sector)
+    o, d = np.asarray(tv.origin, np.float64), np.asarray(tv.direction, np.float64)
+    sets = [BL.module_sheets(dg), (dg.abs_sector, dg.abs_center, dg.abs_halflen)]
+    n_rows = 0
+    for bs, bc, bh in sets:
+        a = _window_rows(V._paths(dg.axes, bs, bc, bh, o, d), tv)
+        for cap in (SJ.CAPACITY, 1):
+            b = _window_rows(SJ.box_paths(dg.axes, bs, bc, bh, o, d, tv.t0, tv.t1, dtype, capacity=cap), tv)
+            np.testing.assert_array_equal(a, b)
+        n_rows += len(a)
+    assert n_rows > 200
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_jax_stack_reach_is_the_numpy_reach(counters, dtype):
+    """stack_reach with the absorber and sheet crossings on the device: every field of the Reach as with numpy."""
+    pytest.importorskip("jax")
+    dg, _, tv = _scattered(counters)
+    idx, pos = BL.crossings(dg, tv, dtype, "numpy")
+    for stack in (True, False):
+        a = BL.stack_reach(dg, tv, idx, pos, stack=stack)
+        for be in ("jax", "auto"):
+            b = BL.stack_reach(dg, tv, idx, pos, stack=stack, backend=be, dtype=dtype)
+            for f in dataclasses.fields(BL.Reach):
+                va, vb = getattr(a, f.name), getattr(b, f.name)
+                if isinstance(va, np.ndarray):
+                    np.testing.assert_array_equal(va, vb, err_msg=f"{be} {f.name}")
+                else:
+                    assert va == vb, (be, f.name)
+    assert not a.identity and a.stopped.any()
+
+
 def test_replicas_are_the_default_below_model(tmp_path):
     g = tmp_path / "w.gdml"
     g.write_text("<gdml/>")
