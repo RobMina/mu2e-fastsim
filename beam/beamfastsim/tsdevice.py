@@ -160,145 +160,21 @@ _INF = jnp.inf
 
 # ---------------------------------------------------------------- geometry (tsgeometry.Geometry -> jnp)
 
-def _ratio(num, den):
-    ok = jnp.abs(den) > 1e-15
-    return jnp.where(ok, num / jnp.where(ok, den, 1.0), _INF)
+from hepsimkernels import csg_jax  # noqa: E402  (the exact CSG navigator's device twin)
 
 
-def _mm(a, b):
-    """a @ b with a contracted 3-vector axis, written elementwise so that XLA fuses it with its neighbours (a
-    (N,3)@(3,3) matmul is a separate library call per use, which dominates the per-step latency)."""
-    if np.ndim(b) == 1:
-        return a[..., 0] * b[0] + a[..., 1] * b[1] + a[..., 2] * b[2]
-    return a[..., 0, None] * b[0] + a[..., 1, None] * b[1] + a[..., 2, None] * b[2]
-
-
-def _contains(s, p):
-    """tsgeometry._Solid.contains on (K,3) jnp points."""
-    if s.tag in ("subtraction", "intersection", "union"):
-        a, b = _contains(s.a, p), _contains(s.b, _mm(p - s.t, s.R))
-        return a & ~b if s.tag == "subtraction" else (a & b if s.tag == "intersection" else a | b)
-    if s.tag in ("box", "xtru"):
-        hit = jnp.zeros(p.shape[0], bool)
-        for q in s.planes:
-            hit = hit | jnp.all(_mm(p, q[:, :3].T) <= q[:, 3] + 1e-10, axis=1)
-        return hit
-    radial = jnp.hypot(p[:, 0], p[:, 1])
-    r = jnp.hypot(radial - s.extent, p[:, 2]) if s.tag == "torus" else radial
-    ok = ((r >= s.rmin - 1e-10) & (r <= s.rmax + 1e-10) if s.vacuum else (r >= s.rmin) & (r < s.rmax))
-    if s.tag == "tube":
-        ok = ok & (jnp.abs(p[:, 2]) <= s.extent + 1e-10)
-    if s.width < 2 * np.pi - 1e-12:
-        phi = jnp.mod(jnp.arctan2(p[:, 1], p[:, 0]) - s.phi, 2 * np.pi)
-        ok = ok & ((phi <= s.width + 1e-12) | (phi >= 2 * np.pi - 1e-12))
-    return ok
-
-
-def _cuts(s, o, d):
-    """tsgeometry._Solid.cuts: chord parameters of every surface root, (N, k)."""
-    if s.tag in ("subtraction", "intersection", "union"):
-        return jnp.concatenate([_cuts(s.a, o, d), _cuts(s.b, _mm(o - s.t, s.R), _mm(d, s.R))], axis=1)
-    if s.tag in ("box", "xtru"):
-        q = np.concatenate(s.planes)
-        return _ratio(q[:, 3] - _mm(o, q[:, :3].T), _mm(d, q[:, :3].T))
-    cuts = [_ratio(-s.extent - o[:, 2], d[:, 2]), _ratio(s.extent - o[:, 2], d[:, 2])]
-    a = jnp.sum(d[:, :2] ** 2, axis=1)
-    b = jnp.sum(o[:, :2] * d[:, :2], axis=1)
-    for r in (s.rmin, s.rmax):
-        disc = b * b - a * (jnp.sum(o[:, :2] ** 2, axis=1) - r * r)
-        root = jnp.sqrt(jnp.maximum(disc, 0))
-        cuts += [jnp.where(disc >= 0, _ratio(-b + sg * root, a), _INF) for sg in (-1, 1)]
-    if s.width < 2 * np.pi - 1e-12:
-        for phi in (s.phi, s.phi + s.width):
-            n = np.array([-np.sin(phi), np.cos(phi), 0.0])
-            cuts.append(_ratio(-_mm(o, n), _mm(d, n)))
-    return jnp.stack(cuts, axis=1)
-
-
-class DeviceGeometry:
-    """Device twin of a tsgeometry.Geometry: inside(x) and columns(x0, x1) -> (N, M) mm per material."""
+class DeviceGeometry(csg_jax.DeviceNavigator):
+    """Device twin of a tsgeometry.Geometry: inside(x) and columns(x0, x1) -> (N, M) mm per material
+    (hepsimkernels.csg_jax.DeviceNavigator), plus the materials' X0 and loss constants and the TS planes. The
+    generic-solid bucket defaults to SOLID_FRACTION and the gather floor to gather_floor()."""
 
     def __init__(self, geometry):
-        self.names = list(geometry.materials)
+        super().__init__(geometry)
         self.materials = [geometry.materials[k] for k in self.names]
         self.x0 = np.array([m.x0_mm if hasattr(m, "x0_mm") else eloss.radiation_length_mm(m)
                             for m in self.materials])
         self.consts = [eloss_jax.consts(m) for m in self.materials]
-        self._vacuum = list(geometry._vacuum)
-        matter = [(s, R, t, self.names.index(key), *s.bounds()) for s, R, t, key in geometry._matter]
-        plain = [m for m in matter if m[0].tag == "tube" and m[0].width >= 2 * np.pi - 1e-12]
-        self._matter = [m for m in matter if not (m[0].tag == "tube" and m[0].width >= 2 * np.pi - 1e-12)]
-        # plain full-phi tubes: one vectorised analytic interval computation (no sort)
-        self._tubes = None
-        if plain:
-            R = np.stack([m[1] for m in plain])
-            t = np.stack([m[2] for m in plain])
-            self._tubes = dict(R=R, tR=np.einsum("sj,sjk->sk", t, R), material=np.array([m[3] for m in plain]),
-                               rmin=jnp.asarray([m[0].rmin for m in plain]), rmax=jnp.asarray([m[0].rmax for m in plain]),
-                               ez=jnp.asarray([m[0].extent for m in plain]),
-                               )
         self.z_start, self.z_end = float(geometry.z_start), float(geometry.z_end)
-
-    def inside(self, x):
-        hit = jnp.zeros(x.shape[0], bool)
-        for s, R, t in self._vacuum:
-            hit = hit | _contains(s, _mm(x - t, R))
-        return hit
-
-    def _tube_columns(self, x0, delta, length):
-        """Straight-chord lengths in every plain tube at once: |[0,1] & z-slab & r<=rmax| - |... & r<rmin|."""
-        T = self._tubes
-        R = T["R"]                                      # (S, 3, 3) numpy constants
-        o = sum(x0[:, None, j, None] * R[None, :, j, :] for j in range(3)) - T["tR"][None]
-        d = sum(delta[:, None, j, None] * R[None, :, j, :] for j in range(3))
-        big = 1e300
-        dz = d[..., 2]
-        zs = jnp.abs(dz) > 1e-15
-        za = jnp.where(zs, (-T["ez"] - o[..., 2]) / jnp.where(zs, dz, 1.0), -big)
-        zb = jnp.where(zs, (T["ez"] - o[..., 2]) / jnp.where(zs, dz, 1.0), big)
-        inz = jnp.abs(o[..., 2]) <= T["ez"]
-        lo = jnp.where(zs, jnp.minimum(za, zb), jnp.where(inz, -big, big))
-        hi = jnp.where(zs, jnp.maximum(za, zb), jnp.where(inz, big, -big))
-        lo, hi = jnp.maximum(lo, 0.0), jnp.minimum(hi, 1.0)
-        a = d[..., 0] ** 2 + d[..., 1] ** 2
-        b = o[..., 0] * d[..., 0] + o[..., 1] * d[..., 1]
-        c0 = o[..., 0] ** 2 + o[..., 1] ** 2
-
-        def disk(r):
-            disc = b * b - a * (c0 - r * r)
-            moving = a > 1e-30
-            root = jnp.sqrt(jnp.maximum(disc, 0.0))
-            s0 = jnp.where(moving, (-b - root) / jnp.where(moving, a, 1.0), jnp.where(c0 <= r * r, -big, big))
-            s1 = jnp.where(moving, (-b + root) / jnp.where(moving, a, 1.0), jnp.where(c0 <= r * r, big, -big))
-            empty = moving & (disc < 0)
-            return jnp.where(empty, big, s0), jnp.where(empty, -big, s1)
-
-        o0, o1 = disk(T["rmax"])
-        i0, i1 = disk(T["rmin"])
-        outer = jnp.clip(jnp.minimum(hi, o1) - jnp.maximum(lo, o0), 0.0, None)
-        inner = jnp.clip(jnp.minimum(jnp.minimum(hi, o1), i1) - jnp.maximum(jnp.maximum(lo, o0), i0), 0.0, None)
-        inner = jnp.where(T["rmin"] > 0, inner, 0.0)
-        per = length[:, None] * (outer - inner)          # (N, S): one material per tube
-        return jnp.stack([jnp.sum(jnp.where(T["material"][None] == m, per, 0.0), axis=1)
-                          for m in range(len(self.names))], axis=1)
-
-    @staticmethod
-    def _generic_add(s, o, d, length):
-        """Straight-chord length inside one generic solid (local frame). Every surface root splits the chord; each
-        distinct root opens an interval that ends at the next larger root, and the interval's midpoint decides
-        whether it is inside. No sort: the next root is a fused min over all roots."""
-        n = o.shape[0]
-        c = jnp.clip(jnp.concatenate([jnp.zeros((n, 1)), _cuts(s, o, d), jnp.ones((n, 1))], axis=1), 0, 1)
-        k = c.shape[1]
-        ci, cj = c[:, :, None], c[:, None, :]
-        nxt = jnp.min(jnp.where(cj > ci, cj, 2.0), axis=2)
-        earlier = np.arange(k)[None, :] < np.arange(k)[:, None]          # [i, j]: j < i
-        first = ~jnp.any((cj == ci) & earlier[None], axis=2)
-        valid = first & (nxt <= 1.0)
-        mid = jnp.where(valid, 0.5 * (c + nxt), 0.0)
-        p = o[:, None, :] + mid[:, :, None] * d[:, None, :]
-        mask = _contains(s, p.reshape(-1, 3)).reshape(mid.shape)
-        return length * jnp.sum(jnp.where(valid & mask, nxt - c, 0.0), axis=1)
 
     def columns(self, x0, x1, solid_fraction=None):
         """(N, M) straight-chord material lengths: analytic for the plain tubes, sort-free intervals otherwise.
@@ -308,43 +184,7 @@ class DeviceGeometry:
     def columns_d(self, x0, delta, solid_fraction=None):
         """columns() of the chord from x0 along the increment delta (exact in float32, where x1 - x0 is not)."""
         sf = SOLID_FRACTION if solid_fraction is None else solid_fraction
-        length = jnp.linalg.norm(delta, axis=1)
-        out = jnp.zeros((x0.shape[0], len(self.names)))
-        if self._tubes is not None:
-            out = out + self._tube_columns(x0, delta, length)
-        n = x0.shape[0]
-        kb = n if sf <= 0 or not self._matter else \
-            min(n, max(gather_floor(), int(np.ceil(n * sf))))
-        local, cands = [], []
-        for s, R, t, m, lo, hi in self._matter:
-            o, d = _mm(x0 - t, R), _mm(delta, R)
-            local.append((s, m, o, d))
-            cands.append(jnp.all((jnp.maximum(o, o + d) >= lo - 1e-9) & (jnp.minimum(o, o + d) <= hi + 1e-9), axis=1))
-
-        def solids(o_d, length, cands):
-            return [jnp.where(c, self._generic_add(s, o, d, length), 0.0) for (s, m, _, _), (o, d), c
-                    in zip(local, o_d, cands)]
-
-        every = lambda _: jnp.stack(solids([(o, d) for _, _, o, d in local], length, cands), axis=1)
-        if kb >= n or not self._matter:
-            per = every(None) if self._matter else None
-        else:
-            # the interval searches on the lanes that are a candidate of any generic solid, gathered into a bucket
-            # of kb lanes; when more lanes are candidates, on every lane (one device-side branch). Per-lane
-            # arithmetic is the same either way.
-            anyc = jnp.any(jnp.stack(cands), axis=0)
-
-            def bucket(_):
-                idx = jnp.nonzero(anyc, size=kb, fill_value=n)[0]
-                j = jnp.minimum(idx, n - 1)
-                v = jnp.stack(solids([(o[j], d[j]) for _, _, o, d in local], length[j], [c[j] for c in cands]),
-                              axis=1)
-                return jnp.zeros((n, len(local)), length.dtype).at[idx].set(v, mode="drop")
-
-            per = lax.cond(jnp.sum(anyc) <= kb, bucket, every, None)
-        for k, (_, m, _, _) in enumerate(local):
-            out = out.at[:, m].add(per[:, k])
-        return out
+        return super().columns_d(x0, delta, sf, gather_floor())
 
 
 # ---------------------------------------------------------------- field bank (tsfield.FieldBank -> jnp)
