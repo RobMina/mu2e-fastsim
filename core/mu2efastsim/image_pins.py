@@ -6,13 +6,14 @@ image, or a venv. When the snapshot's ``core/ci/requirements.txt`` pins a newer 
 used to fail later with an ImportError or an AttributeError, after its inputs were staged. The kit bodies run this file
 first, by path, so a stale runtime stops at once with the package, the installed commit and the pinned one.
 
-    python core/mu2efastsim/image_pins.py core/ci/requirements.txt     # exit 0 = match, 4 = stale or missing
+    python core/mu2efastsim/image_pins.py core/ci/requirements.txt     # exit 0 = match, 4 = a stale pin
 
 Standard library only, and run by path (not ``-m``), so it works however stale the runtime is: importing the
 ``mu2efastsim`` package would import hep-simkernels first. It sees the same sys.path as the job's imports (site-packages,
-user site, PYTHONPATH). Only ``name @ git+URL@<commit>`` lines are checked. A package
-installed without git provenance (an editable or local install) is reported and passes: the guard catches a runtime
-built from other pins, not a development install.
+user site, PYTHONPATH). Only ``name @ git+URL@<commit>`` lines are checked, and only a commit that differs from its pin
+fails: a package that is not installed, or installed without git provenance (an editable or local install), is reported
+and passes (a job that imports it fails on the import itself, naming it). The guard catches a runtime built from other
+pins, not a partial or development install. KIT_HOST_ONLY packages are skipped: jobs never import them.
 """
 from __future__ import annotations
 
@@ -22,6 +23,8 @@ import sys
 from importlib import metadata
 
 EXIT_STALE = 4
+# pinned in core/ci/requirements.txt for the kit host only (core/pyproject.toml): a job never imports it
+KIT_HOST_ONLY = frozenset({"hep-endpoints"})
 _PIN = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*@\s*git\+\S+?@([0-9a-fA-F]{7,40})\s*(?:#.*)?$")
 
 
@@ -49,14 +52,16 @@ def installed_commit(name: str):
     return True, commit.lower() if commit else None
 
 
-def compare(pins: dict, lookup=installed_commit) -> tuple:
-    """(problems, notes): problems = missing packages and commits that differ from the pin; notes = packages that are
-    installed without git provenance (not checked)."""
+def compare(pins: dict, lookup=installed_commit, skip=KIT_HOST_ONLY) -> tuple:
+    """(problems, notes): problems = installed commits that differ from the pin; notes = packages that are not
+    installed, or installed without git provenance (not checked). Names in `skip` are not looked at."""
     problems, notes = [], []
     for name, want in sorted(pins.items()):
+        if name in skip:
+            continue
         present, have = lookup(name)
         if not present:
-            problems.append(f"{name}: not installed (pinned {want[:12]})")
+            notes.append(f"{name}: not installed, not checked (pinned {want[:12]})")
         elif have is None:
             notes.append(f"{name}: installed without git provenance, not checked (pinned {want[:12]})")
         elif not (have.startswith(want) or want.startswith(have)):
@@ -71,7 +76,7 @@ def main(argv=None) -> int:
         return 2
     with open(argv[0]) as f:
         pins = git_pins(f.read())
-    problems, notes = compare(pins)
+    problems, notes = compare(pins, lookup=installed_commit)
     for n in notes:
         print(f"image pins: {n}")
     if problems:
@@ -80,7 +85,7 @@ def main(argv=None) -> int:
             print(f"  {p}")
         print("image pins: refresh the image from these pins (container/README.md) or run an older code snapshot")
         return EXIT_STALE
-    print(f"image pins: {len(pins)} git pins match")
+    print(f"image pins: {len(pins) - len(notes) - len(set(pins) & KIT_HOST_ONLY)} git pins match")
     return 0
 
 

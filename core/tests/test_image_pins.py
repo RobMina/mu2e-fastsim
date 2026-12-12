@@ -27,15 +27,17 @@ def test_parse_skips_plain_and_comment_lines():
     assert P.git_pins(text) == {"foo": SHA}
 
 
-@pytest.mark.parametrize("have,problem", [((True, SHA), False), ((True, "f" * 40), True), ((False, None), True)])
-def test_compare_flags_mismatch_and_missing(have, problem):
+@pytest.mark.parametrize("have,problem,note", [((True, SHA), False, False), ((True, "f" * 40), True, False),
+                                               ((False, None), False, True), ((True, None), False, True)])
+def test_compare_fails_only_a_different_commit(have, problem, note):
+    # not installed / no git provenance: noted, not failed (a job that imports it fails on the import, naming it)
     problems, notes = P.compare({"foo": SHA}, lookup=lambda name: have)
-    assert bool(problems) is problem and not notes
+    assert bool(problems) is problem and bool(notes) is note
 
 
-def test_compare_notes_installs_without_git_provenance():
-    problems, notes = P.compare({"foo": SHA}, lookup=lambda name: (True, None))
-    assert not problems and len(notes) == 1
+def test_compare_skips_kit_host_only_packages():
+    problems, notes = P.compare({"hep-endpoints": SHA}, lookup=lambda name: (True, "f" * 40))
+    assert not problems and not notes
 
 
 def test_main_matches_this_environment():
@@ -54,9 +56,22 @@ def test_guard_line_stops_a_stale_runtime_with_exit_4(tmp_path):
     (tmp_path / "core" / "mu2efastsim").mkdir(parents=True)
     (tmp_path / "core" / "ci").mkdir()
     shutil.copy(GUARD, tmp_path / "core" / "mu2efastsim" / "image_pins.py")
-    (tmp_path / "core" / "ci" / "requirements.txt").write_text(f"no-such-dist-for-pins @ git+https://h/x.git@{SHA}\n")
+    # hep-simkernels is installed from its git pin (CI, the image): pin it to a commit it does not have
+    if P.installed_commit("hep-simkernels")[1] is None:
+        pytest.skip("hep-simkernels is not installed from a git pin here")
+    (tmp_path / "core" / "ci" / "requirements.txt").write_text(f"hep-simkernels @ git+https://h/x.git@{SHA}\n")
     r = _run_guard(tmp_path)
-    assert r.returncode == 4 and "after" not in r.stdout and "no-such-dist-for-pins: not installed" in r.stdout
+    assert r.returncode == 4 and "after" not in r.stdout
+    assert "hep-simkernels: runtime has" in r.stdout and "image pin check failed" in r.stdout
+
+
+def test_main_returns_4_on_a_different_commit(tmp_path, monkeypatch):
+    req = tmp_path / "req.txt"
+    req.write_text(f"foo @ git+https://h/foo.git@{SHA}\nhep-endpoints @ git+https://h/e.git@{SHA}\n")
+    monkeypatch.setattr(P, "installed_commit", lambda name: (True, "f" * 40))
+    assert P.main([str(req)]) == P.EXIT_STALE
+    monkeypatch.setattr(P, "installed_commit", lambda name: (True, SHA))
+    assert P.main([str(req)]) == 0
 
 
 def test_guard_line_is_skipped_by_code_that_predates_it(tmp_path):

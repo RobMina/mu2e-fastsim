@@ -54,9 +54,10 @@ class Task:
 # Job-side guard, first command in the runtime (run from the code root): the installed git-pinned packages must match the
 # code's core/ci/requirements.txt (mu2efastsim/image_pins.py), else exit 4 with the stale packages, before any input is
 # staged. Run by path (no package import), on the same sys.path as the job's imports; skipped when the code predates it.
+# Being the first command in the container, it also stops a runtime that does not start (missing image, failed bind).
 PIN_GUARD = ('python -c "import os, runpy, sys; p = \'core/mu2efastsim/image_pins.py\'; '
              'sys.argv = [p, \'core/ci/requirements.txt\']; os.path.exists(p) and runpy.run_path(p, run_name=\'__main__\')"'
-             ' || exit 4\n')
+             ' || { echo "image pin check failed: stale pins (above) or the runtime did not start"; exit 4; }\n')
 
 _COMMON = """module load apptainer >/dev/null 2>&1
 M2FS_OUT=$(readlink -f "$M2FS_OUT")   # the scratch area may be a symlink (UVA): bind the real path
