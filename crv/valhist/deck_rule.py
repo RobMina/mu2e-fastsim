@@ -22,6 +22,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from mu2efastsim import stats as S
 
 from . import stephist as H
 
@@ -36,7 +37,7 @@ def clustering_factor(nstep):
     c = 0.5 * (edges[:-1] + edges[1:])
     v = np.asarray(nstep, float)[1:-1]
     m = c > 0.5
-    return float((v[m] * c[m] ** 2).sum() / max((v[m] * c[m]).sum(), 1e-300))
+    return S.compound_factor(v[m], c[m])
 
 
 def variance_kind(key):
@@ -77,7 +78,7 @@ def compare(ref, cand, floor_ref=None, floor_cand=None):
         if floor_ref is not None and floor_cand is not None and key in floor_ref and key in floor_cand:
             floor = statistic(floor_ref, floor_cand, key)[0]
         r["floor_chi2ndf"] = floor
-        r["threshold"] = max(2.0, 3.0 * floor) if floor is not None else 2.0
+        r["threshold"] = S.floor_threshold(floor)
         r["flag"] = value is not None and value > r["threshold"]
         out[key] = r
     return out

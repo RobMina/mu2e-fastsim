@@ -26,6 +26,7 @@ from pathlib import Path
 
 import numpy as np
 import uproot
+from mu2efastsim import stats as hstats
 
 CRV_ONLY = r"^(crvDigiDQM|crvRecoDQM|dqmCrv)/|^Validation/Crv"
 MULT = re.compile(r"(^|/)(N[A-Z]\w*|NDigis\w*|NPulse\w*|NClus|NStep|\w*PerEvt\w*|nEvents\w*)(;\d+)?$")
@@ -115,27 +116,13 @@ def flow(f, k):
 
 
 def stats(n1, n2, edges, drop_zero=False):
+    """hepsimbench.stats.hist_summary of two histograms; drop_zero leaves out the bin that holds 0."""
     if drop_zero:
         keep = ~((edges[:-1] <= 0) & (edges[1:] > 0))
-        n1, n2, edges_c = n1[keep], n2[keep], (edges[:-1][keep] + edges[1:][keep]) / 2
+        n1, n2, centres = n1[keep], n2[keep], (edges[:-1][keep] + edges[1:][keep]) / 2
     else:
-        edges_c = (edges[:-1] + edges[1:]) / 2
-    s = n1 + n2
-    m = s > 0
-    t1, t2 = n1.sum(), n2.sum()
-    out = {"n_ref": float(t1), "n_cand": float(t2), "bins": int(m.sum())}
-    if t1 == 0 and t2 == 0:
-        return {**out, "status": "both_empty"}
-    if t1 == 0 or t2 == 0:
-        return {**out, "status": "one_empty"}
-    chi2 = float(((n1[m] - n2[m]) ** 2 / s[m]).sum())
-    pull = (n1[m] - n2[m]) / np.sqrt(s[m])
-    c1, c2 = np.cumsum(n1) / t1, np.cumsum(n2) / t2
-    mu1, mu2 = (edges_c * n1).sum() / t1, (edges_c * n2).sum() / t2
-    w = edges_c.max() - edges_c.min() or 1.0
-    return {**out, "status": "ok", "chi2ndf": chi2 / max(int(m.sum()), 1), "ks": float(np.abs(c1 - c2).max()),
-            "total_rel": float((t2 - t1) / t1), "mean_shift_rel_width": float((mu2 - mu1) / w),
-            "max_abs_pull": float(np.abs(pull).max())}
+        centres = (edges[:-1] + edges[1:]) / 2
+    return hstats.hist_summary(n1, n2, centres)
 
 
 def compare(ref, cand, outdir, floor=None, drop_zero=False, labels=("ref", "cand"), pdf=False, select=CRV_ONLY):
@@ -173,7 +160,7 @@ def compare(ref, cand, outdir, floor=None, drop_zero=False, labels=("ref", "cand
             continue
         f0 = fl.get(k, {}).get("chi2ndf")
         r["floor_chi2ndf"] = f0
-        r["flag"] = r["chi2ndf"] > max(2.0, 3.0 * f0) if f0 is not None else r["chi2ndf"] > 2.0
+        r["flag"] = r["chi2ndf"] > hstats.floor_threshold(f0)
     sets = {}
     for k, r in res.items():
         top = k.split("/")[0]

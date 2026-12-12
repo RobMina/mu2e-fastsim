@@ -30,6 +30,7 @@ import time
 
 import numpy as np
 from hepsimbench.paired import chi2ndf, clustered_hist as ev_bin_counts, paired_sumsq  # noqa: F401
+from hepsimbench.stats import floor_threshold
 
 from trkfastsim.reco import combo, hitreco
 
@@ -289,7 +290,7 @@ def run(inputs, outdir, ref=None, floor=None, hit_cond=None, f2=False, drift_sou
                       "paired": chi2ndf(hn[0], hr[0], paired_var(hn, hr, nb))}
         for stat in ("deck", "deck_ev", "paired"):
             fl = row["floor"][stat][0] if "floor" in row else None
-            lim = max(2.0, 3.0 * fl) if fl is not None else 2.0
+            lim = floor_threshold(fl)
             row.setdefault("limit", {})[stat] = lim
             row.setdefault("flag", {})[stat] = bool(row["fast"][stat][0] > lim)
         table[h] = row
