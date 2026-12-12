@@ -10,7 +10,7 @@ pyarrow==25.0.0
 PyYAML==6.0.3
 pytest==9.1.1
 # hep-endpoints: the endpoint adapters under mu2efastsim.endpoints (kit host only); same pin as pyproject.toml
-hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@caa585711a3610fa8746fc16ab729f74b2f401b6
+hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@681faa154fbfbf168b4fb24ecd95d669acdc989c
 # cryjax: the experiment-neutral CRY 1.7 tables, device sampler and shim binding (mu2efastsim.cry_* import it)
 cryjax @ git+https://github.com/RobMina/cryjax.git@ff2b32c8b54e327d0edd461f4b4982f152c1ecd9
 # hep-simlib: the library core and component banks (mu2efastsim.library, component_response); same pin as pyproject.toml
