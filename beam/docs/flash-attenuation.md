@@ -1,6 +1,7 @@
 # Aluminium: original-photon uncollided attenuation
 
-`beamfastsim.flash_attenuation` supplies an **untuned survival probability for
+`beamfastsim.flash_attenuation` (the aluminium table on hep-simkernels' `hepsimkernels.xcom`, which handles any
+XCOM element) supplies an **untuned survival probability for
 no interaction**, not the total outgoing photon flux. Every interaction removes
 the original photon from this component, including coherent scattering. There is
 no scattering redistribution, fluorescence, secondary production, buildup,

@@ -14,7 +14,8 @@ from mu2efastsim import bfield_scale, materials
 ROOT = Path(__file__).resolve().parents[1]
 MOVED = ("eloss", "eloss_jax", "eioni", "emsc", "ebrem", "eannihil", "muradiative", "muradiative_jax", "eslab",
          "eslab_jax", "slab_jax", "transport", "world", "ehelix", "crossings", "precision", "determinism", "devloops",
-         "decays", "decays_jax", "fitmaterial", "fitmaterial_jax")
+         "decays", "decays_jax", "fitmaterial", "fitmaterial_jax",
+         "xcom", "xcom_jax", "photon_source_jax")
 FORMER_ORDER = ("G4_POLYSTYRENE", "G4_Al", "G4_AIR", "CONCRETE_MARS", "MBOverburden", "MildSteel", "ShieldingConcrete",
                 "G4_Cu", "G4_Si", "Electronics2", "CuW1090", "Al6061", "Al7075", "BronzeC938", "TrackerManifold", "G10",
                 "Electronics", "G4_POLYETHYLENE", "G4_SILICON_DIOXIDE", "G4_MYLAR", "G4_W", "G4_Au", "G4_Pb",
@@ -40,7 +41,8 @@ def _same_module(mu2e_name, kernel_name):
 def test_import_paths_are_the_hepsimkernels_modules():
     for name in MOVED:
         _same_module(f"mu2efastsim.{name}", f"hepsimkernels.{name}")
-    _same_module("mu2efastsim.geometry.annulus_jax", "hepsimkernels.geometry.annulus_jax")
+    for name in ("annulus_jax", "annulus_exit", "annulus_exit_jax"):
+        _same_module(f"mu2efastsim.geometry.{name}", f"hepsimkernels.geometry.{name}")
 
 
 def test_devloops_carries_the_mu2e_table():
