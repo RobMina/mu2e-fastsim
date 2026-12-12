@@ -57,11 +57,13 @@ def _profile(index, nchan, distance, residual, weights):
     (hepsimlib.fit.channels.profile_slope)."""
     try:
         return profile_slope(index, nchan, distance, residual, weights)
-    except ValueError as exc:
+    except ValueError as exc:      # the Mu2e wording of the two refusals; anything else as raised
         if "positive weight" in str(exc):
             raise ValueError("each fitted channel needs a recorded pulse with finite positive weight; "
                              "exclude unsupported channels using fit data only") from exc
-        raise ValueError("the shared slope requires within-channel distance variation") from exc
+        if "within-channel" in str(exc):
+            raise ValueError("the shared slope requires within-channel distance variation") from exc
+        raise
 
 
 def profile_fit(channel, distance_mm, pe, expected_pe, time_ns, expected_time_ns, *, charge_weight=None,
