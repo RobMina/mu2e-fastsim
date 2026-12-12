@@ -32,3 +32,22 @@ apptainer exec --nv mu2efastsim.sif crvfastsim reco-bench synthetic --stage chai
 `SQUASHFS_PROCS` (default the job's CPUs). Its own defaults follow the node's RAM and CPU count, not the job's: on a
 376 GB UVA node it sized its caches at ~96 GB and was killed inside a 32 GB job.
 
+## Refreshing the pins without a full build
+
+Jobs that run a code snapshot from `PYTHONPATH` import the experiment-neutral packages (hep-simkernels, hep-simlib,
+hep-simbench, scint-fibre-fastsim, cryjax, hep-endpoints) from the image, so the image goes stale when
+`core/ci/requirements.txt` moves those pins, not when the repository code moves. `refresh_pins.sh` rebuilds only that
+layer on top of an existing image (`pins-overlay.def`): the repository snapshot and the git-pinned packages are replaced
+and reinstalled without dependencies; Python, JAX and the CUDA wheels, the third-party packages and the data stay the
+base's. No CUDA wheel download, so the time is mostly the squashfs repack.
+
+```bash
+container/refresh_pins.sh /path/to/mu2efastsim.sif /path/to/mu2efastsim-<commit>.sif   # new image; base untouched
+```
+
+- It refuses (exit 3) when the third-party lines of `core/ci/requirements.txt` differ from the base image's, and the
+  build fails when a new pin needs a dependency the base lacks (`pip check`, ignoring the wheels `build.sh` trims): run
+  `build.sh` in both cases.
+- `%test` checks every installed git-pinned package against its pin; `/opt/mu2e-fastsim/VERSION` names the commit, the
+  base image's commit and the variant.
+- Build one image per variant: the overlay keeps its base's variant (a CPU base gives a CPU image).
