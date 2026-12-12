@@ -106,7 +106,7 @@ LIMITS = {"shards": (1, 32), "files_per_job": (1, 25), "shard_offset": (0, 99), 
 
 BODY = """@common@@tables@CODE=@code@
 C() { apptainer exec --nv --cleanenv --env "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0},CRVFS_LOOKUP_DIR=$L,CRVFS_DATA=$L,CRVFS_OFFLINE_CACHE=$L/offline,PYTHONPATH=$CODE/crv:$CODE/core:$CODE/tracker" -B "$L" -B /dev/shm -B "$M2FS_OUT" -B "$CODE" --pwd "$CODE" @sif@ "$@"; }
-C python -c "import crvfastsim.analyses.runchain as r; assert hasattr(r, 'merge')" || { echo "runchain --emit missing in $CODE"; exit 5; }
+C @pin_guard@C python -c "import crvfastsim.analyses.runchain as r; assert hasattr(r, 'merge')" || { echo "runchain --emit missing in $CODE"; exit 5; }
 @native_probe@# library once per node: /dev/shm/crvfs_lib_<user>_<md5>, one holder file per job, deleted by the last holder (flock);
 # holders of jobs that left the queue are dropped first, so a killed job cannot keep the copy alive
 S=/dev/shm/crvfs_lib_${USER}_@libmd5@; LOCK=/dev/shm/crvfs_lib_${USER}.lock; J=${SLURM_JOB_ID:-0}
@@ -318,12 +318,12 @@ class ChainPoint:
                              f"(slurm_ssh); {getattr(self.ep, 'name', '?')!r} cannot")
 
     def render(self, p: Dict[str, int], k: int, manifest=None):
-        from .kit import _COMMON, _TABLES, APPTAINER_RUNTIME
+        from .kit import _COMMON, _TABLES, APPTAINER_RUNTIME, PIN_GUARD
         self._require_streaming()
         sif = shlex.quote(manifest["image"]["path"] if manifest else self.kit.sif)
         rc = RUN_CONFIGS[p.get("run_config", 0)]
         tables = _TABLES.replace("@tables@", " ".join(f"LookupTable_{t}" for t in rc[2]) + " photonMap.root")
-        body = BODY.replace("@common@", _COMMON).replace("@tables@", tables)
+        body = BODY.replace("@common@", _COMMON).replace("@tables@", tables).replace("@pin_guard@", PIN_GUARD)
         body = body.replace("@runtime_a@", APPTAINER_RUNTIME["a"]).replace("@runtime_t@", APPTAINER_RUNTIME["t"])
         conds = (f'--calib "$L/{Path(rc[3][0]).name}" --deviation "$L/{Path(rc[3][1]).name}"' if rc[3]
                  else "--calib nominal")
