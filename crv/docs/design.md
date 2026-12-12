@@ -200,8 +200,12 @@ tables runs the same transport on stock CRY; `entrycmp` compares samples per gen
 first chunks of a device sample. Large samples are built as independent shards, each with its own `--seed` and
 `--run` (the run is column 0 of `event_key`, so keys of different shards never collide), then joined with
 `merge`: arrays concatenated, `n_*` counts and `live_seconds` summed, and every shard's path, sha256, seed, run and
-provenance kept. `merge` refuses shards that repeat a seed or a run or differ in preset, chunk, transport, proxy or
-device float. `entrycmp` reports the rate ratio per CRY event and, for device samples, per live second.
+provenance kept. Each build records its overburden (GDML and counters sha256) and code versions (cryjax, mu2efastsim,
+crvfastsim, hep-simkernels: version and git commit). `merge` refuses shards that repeat a seed or a run, hold more
+than one run, are themselves merged, or differ in preset, chunk, transport or transport batch, concrete substitution,
+overburden, code versions, CRY config or sampling tables, proxy, states, y_plane, device float or the set of `n_*`
+counts; `subset` refuses merged samples. `entrycmp` reports the rate ratio per CRY event and, for device samples, per
+live second.
 
 Checks (UVA, 2026-11-23): on the 1M stock Run 2 gen tables the device transport keeps 14,984 (float64) / 14,977
 (float32) muons against the host's 14,968, every CRV-entry spectrum (p, generated p, cos zenith, azimuth, x, z at the

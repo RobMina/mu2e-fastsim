@@ -17,6 +17,50 @@ from . import fom as F
 from . import sample as S
 
 
+_COUNTS = ("n_generated_muons", "n_generated_events", "n_preselected", "n_ranged_out", "n_selected_generated_lines")
+
+
+def _sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 22), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _world(gdml, counters):
+    """The overburden inputs of a build: GDML and counters file names and sha256 (counters resolved as EntryWorld does)."""
+    import os
+    c = S.G.find_counters(counters)
+    return {"gdml": os.path.basename(str(gdml)), "gdml_sha256": _sha256(gdml),
+            "counters": os.path.basename(str(c)), "counters_sha256": _sha256(c)}
+
+
+def _code():
+    """Versions of the packages that make the sample: distribution version and, for a git checkout, its HEAD commit."""
+    import importlib
+    import importlib.metadata as md
+    import subprocess
+    from pathlib import Path
+    out = {}
+    for mod, dist in (("cryjax", "cryjax"), ("mu2efastsim", "mu2efastsim"), ("crvfastsim", None),
+                      ("hep_simkernels", "hep-simkernels")):
+        rec = {}
+        try:
+            rec["version"] = md.version(dist) if dist else None
+        except md.PackageNotFoundError:
+            rec["version"] = None
+        try:
+            where = Path(importlib.import_module(mod).__file__).resolve().parent
+            r = subprocess.run(["git", "-C", str(where), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10)
+            rec["commit"] = r.stdout.strip() if r.returncode == 0 else None
+        except Exception:
+            rec["commit"] = None
+        out[mod] = rec
+    return out
+
+
 def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY, require_gpu=True,
           selected_capacity=8192, transport_batch=4096, backend="jax", run=1400):
     """dict of the sample arrays (as sample.crv_entry_states, concatenated over chunks) plus generation provenance.
@@ -46,14 +90,14 @@ def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY,
             gen_s += b - a
             live += float(subruns.livetime.sum())
     out = {k: np.concatenate([p[k] for p in parts]) for k in ("origin", "direction", "p", "p_generated", "event_key")}
-    for k in ("n_generated_muons", "n_generated_events", "n_preselected", "n_ranged_out", "n_selected_generated_lines"):
+    for k in _COUNTS:
         out[k] = int(sum(p[k] for p in parts))
     out["y_plane"] = parts[0]["y_plane"]
     out["live_seconds"] = live
     keep = ("generator", "sampling", "device", "particle_capacity", "selected_capacity", "device_batches",
             "device_setup_s", "device_kernel_wall_s", "device_copy_wall_s", "rng", "cosmic_config")
     out["provenance"] = dict(preset=preset, seed=seed, run=run, events=events, chunk=chunk, transport=backend,
-                             transport_batch=transport_batch,
+                             transport_batch=transport_batch, world=_world(gdml, counters), code=_code(),
                              concrete_substituted=ew.device().substituted if backend == "jax" else None, precision=dprec.provenance(),
                              setup_s=setup_s, generation_s=gen_s, transport_s=tr_s,
                              cry={k: receipt[k] for k in keep if k in receipt})
@@ -132,6 +176,8 @@ def subset(path, chunks, out):
     shorter run with the same seed and chunk size."""
     z = dict(np.load(path, allow_pickle=False))
     prov = json.loads(str(z["provenance"]))
+    if "merged_from" in prov:
+        raise ValueError(f"{path} is a merged sample: take the subset of one of its shards")
     chunk, events = int(prov["chunk"]), int(prov["events"])
     if chunks < 1 or chunks * chunk > events:
         raise ValueError(f"{path} holds {events} events in chunks of {chunk}: cannot take {chunks} chunks")
@@ -144,38 +190,50 @@ def subset(path, chunks, out):
     return m
 
 
-_SAME = ("preset", "chunk", "transport", "transport_batch", "concrete_substituted")
+_SAME = ("preset", "chunk", "transport", "transport_batch", "concrete_substituted", "world", "code")
+_SAME_CRY = ("cosmic_config", "sampling")
+
+
+def _signature(z, prov):
+    """What shards of one sample must share. Keys a shard's provenance lacks (world, code: shards built before they
+    were recorded) compare as None, so they match only shards that lack them too."""
+    return dict({k: prov.get(k) for k in _SAME}, **{k: prov.get("cry", {}).get(k) for k in _SAME_CRY},
+                proxy=str(z["proxy"]), states=str(z["states"]), y_plane=float(z["y_plane"]),
+                device_float=prov.get("precision", {}).get("device_float"),
+                counts=sorted(k for k in z if k.startswith("n_")))
 
 
 def merge(paths, out):
     """Independent device-CRY shards as one sample: arrays concatenated in the given order, n_* and live_seconds summed,
     provenance of every shard kept (path, sha256, seed, run, events, muons, live seconds and its own provenance).
 
-    The shards must agree on preset, chunk, transport, proxy, states, y_plane and device float, and differ in seed and
-    in run (event_key column 0, one run per shard), so the merged event keys of different shards never collide."""
-    import hashlib
+    The shards must agree on preset, chunk, transport and transport batch, concrete substitution, overburden (GDML and
+    counters sha256), code versions, CRY config and sampling tables, proxy, states, y_plane, device float and the set
+    of n_* counts, and differ in seed and in run (event_key column 0, one run per shard), so the merged event keys of
+    different shards never collide. Merged samples are not merged again (merge their shards instead)."""
     if len(paths) < 2:
         raise ValueError("merge needs at least two shards")
     shards, arrays, sums = [], {k: [] for k in ("origin", "direction", "p", "p_generated", "event_key")}, {}
     first = None
     for path in paths:
-        with open(path, "rb") as f:
-            sha = hashlib.sha256(f.read()).hexdigest()
+        sha = _sha256(path)
         z = dict(np.load(path, allow_pickle=False))
         prov = json.loads(str(z["provenance"]))
+        if "merged_from" in prov:
+            raise ValueError(f"{path} is already a merged sample: merge its shards instead")
         if "seed" not in prov or "live_seconds" not in z:
             raise ValueError(f"{path}: not a device-CRY sample (no seed or live_seconds)")
-        runs = np.unique(z["event_key"][:, 0])
-        if len(runs) != 1:
-            raise ValueError(f"{path}: a shard holds one run, found {runs.tolist()}")
-        sig = dict({k: prov.get(k) for k in _SAME}, proxy=str(z["proxy"]), states=str(z["states"]),
-                   y_plane=float(z["y_plane"]), device_float=prov.get("precision", {}).get("device_float"))
+        runs = np.unique(z["event_key"][:, 0]).tolist()
+        run = int(prov["run"]) if "run" in prov else (runs[0] if len(runs) == 1 else None)
+        if run is None or runs not in ([], [run]):
+            raise ValueError(f"{path}: a shard holds one run, found {runs} (provenance run {prov.get('run')})")
+        sig = _signature(z, prov)
         if first is None:
             first = sig
         elif sig != first:
             bad = sorted(k for k in sig if sig[k] != first[k])
             raise ValueError(f"{path}: differs from {paths[0]} in {bad}")
-        shards.append(dict(path=str(path), sha256=sha, seed=prov["seed"], run=int(runs[0]), events=prov.get("events"),
+        shards.append(dict(path=str(path), sha256=sha, seed=prov["seed"], run=run, events=prov.get("events"),
                            muons=int(len(z["p"])), n_generated_events=int(z["n_generated_events"]),
                            live_seconds=float(z["live_seconds"]), provenance=prov))
         for k in arrays:
@@ -191,6 +249,7 @@ def merge(paths, out):
     m.update({k: (float(v) if k == "live_seconds" else int(v)) for k, v in sums.items()})
     m["y_plane"] = first["y_plane"]
     m["provenance"] = dict({k: first[k] for k in _SAME}, device_float=first["device_float"],
+                           cry={k: first[k] for k in _SAME_CRY},
                            events=sum(s["n_generated_events"] for s in shards), merged_from=shards)
     save(out, m, json.loads(first["proxy"]))
     return m

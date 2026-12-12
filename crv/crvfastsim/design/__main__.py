@@ -29,13 +29,16 @@ def cmd_muons(a):
     from . import fom
     proxy = dict(fom.PROXY, r=a.proxy_r, z0=a.proxy_z[0], z1=a.proxy_z[1])
     cols = ["pdg", "x", "y", "z", "px", "py", "pz"]
+    if a.run is not None and not a.device_cry:
+        raise SystemExit("--run sets the run of a --device-cry sample")
     if a.device_cry:                                 # CRY and the overburden on the device, no gen tables
         from . import device_sample
         if a.gen or not a.world or not a.events:
             raise SystemExit("--device-cry takes no gen tables and needs --world and --events")
         m = device_sample.build(a.device_cry, a.world, a.counters, a.events, a.seed, chunk=a.chunk, proxy=proxy,
                                 require_gpu=not a.allow_cpu, selected_capacity=a.selected_capacity,
-                                transport_batch=a.transport_batch, backend=a.transport, run=a.run)
+                                transport_batch=a.transport_batch, backend=a.transport,
+                                run=1400 if a.run is None else a.run)
         device_sample.save(a.out, m, proxy)
         extra = {k: v for k, v in m.items() if k.startswith("n_") or k in ("y_plane", "live_seconds", "provenance")}
     elif a.world:                                    # CRV-entry states: world material + scattering to the MSC plane
@@ -242,7 +245,8 @@ def main(argv=None):
     m.add_argument("--chunk", type=int, default=200000, help="--device-cry: accepted events per CRY chunk")
     m.add_argument("--selected-capacity", type=int, default=8192, help="--device-cry: selected rows per raw batch")
     m.add_argument("--transport-batch", type=int, default=4096)
-    m.add_argument("--run", type=int, default=1400, help="--device-cry: run number of the events (one per shard)")
+    m.add_argument("--run", type=int, default=None,
+                   help="--device-cry: run number of the events (one per shard; default 1400)")
     m.add_argument("--allow-cpu", action="store_true", help="--device-cry on the JAX CPU backend (tests only)")
     m.set_defaults(func=cmd_muons)
     ec = sub.add_parser("entrycmp", help="rate and spectra of CRV-entry samples against the first, per CRY event")
