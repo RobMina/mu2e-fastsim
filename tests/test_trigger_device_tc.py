@@ -268,6 +268,56 @@ def test_pair_lanes_give_the_same_clusters(precision, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_loop_unroll_and_refine_chunks_give_the_same_clusters(precision, tmp_path, monkeypatch):
+    """The P^2 median and clusterMean loops at 1, 3 and 4 samples per iteration, and the refinement's MVA on the
+    members 3 rows at a time (several chunks) or on every hit (REFINE_CAP above the hit axis), give bit-identical
+    clusters, in the full, pairs and compact paths; so do the pair capacity tiers (a capacity of 2 pairs: the next
+    tier or the full path); the sample refines and recovers."""
+    jax = pytest.importorskip("jax")
+    from trigger.device import timecluster as TC
+    _, dnets = _nets(tmp_path)
+    m = {**TCF, "MinKeepHitMVA": 0.45, "MinAddHitMVA": 0.55}
+    ft = np.float64 if precision == "float64" else np.float32
+    evs = _events()
+    ph, cl = _arrays(evs, ft)
+    ss = [{**TC.settings(m, pitch=p), "order": True} for p in PITCHES]
+    jax.config.update("jax_enable_x64", precision == "float64")
+    E = len(evs)
+    cl = _cl_pack(cl)
+    res = {}
+    for unroll, cap in ((1, 10 ** 6), (3, 10 ** 6), (4, 3), (1, 3)):
+        monkeypatch.setattr(TC, "UNROLL", unroll)
+        monkeypatch.setattr(TC, "REFINE_CAP", cap)
+        full = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi(p, ss, dnets[0], _cl_unpack(c),
+                                                                          dnets[1]))(ph, cl))
+        pairs = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi_pairs(p, ss, dnets[0], 16 * E,
+                                                                                 _cl_unpack(c), dnets[1]))(ph, cl))
+        cand = jax.jit(lambda p, c: TC.candidates(p, ss[0], _cl_unpack(c)))(ph, cl)
+        comp = jax.device_get(jax.jit(lambda c_: TC.refine_pairs(*c_, ss[0], dnets[0], E * 4, dnets[1]))(cand))
+        res[unroll, cap] = full + pairs + [comp]
+    ref = res[1, 10 ** 6]
+    for key, r in res.items():
+        for a, b in zip(ref, r):
+            for k in a:
+                x, y = np.asarray(a[k]), np.asarray(b[k])
+                assert x.dtype == y.dtype and x.shape == y.shape and x.tobytes() == y.tobytes(), (key, k)
+    assert int(np.asarray(ref[0]["members"]).sum(-1).max()) > 3      # clusters with more members than a chunk
+    # pair capacity tiers: a capacity below the candidate count takes the next tier (or the full path)
+    monkeypatch.setattr(TC, "UNROLL", 1)
+    monkeypatch.setattr(TC, "REFINE_CAP", 10 ** 6)
+    for tiers in ((1,), (1, 2, 4), (1, 10 ** 4)):
+        monkeypatch.setattr(TC, "PAIR_TIERS", tiers)
+        got = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi_pairs(p, ss, dnets[0], 2, _cl_unpack(c),
+                                                                               dnets[1]))(ph, cl))
+        for a, b in zip(ref[len(PITCHES):2 * len(PITCHES)], got):    # the clusters (the full path fills the
+            assert np.array_equal(a["overflow"], b["overflow"])     # empty slots otherwise)
+            for e in range(E):
+                _same(_unpack(b, e, TC.ORDER_NONE), _unpack(a, e, TC.ORDER_NONE))
+    monkeypatch.setattr(TC, "UNROLL", None)
+    assert TC._unroll() == (1 if jax.default_backend() == "cpu" else 4)
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_weighted_p_square_median_matches_the_transcription(precision):
     """boost's weighted P^2 median on the device equals the transcription's for 1..60 float samples with integer
     weights, with and without a final double sample of weight 10 (the calo cog)."""
