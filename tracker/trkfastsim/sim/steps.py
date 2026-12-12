@@ -164,6 +164,12 @@ class TrackerInterior(kinked.KinkedTransport):
     """
 
     SPLIT_PROBES = 16
+    # KinkedTransport's settings as class defaults too, so interiors built with __new__ (fieldsteps.interior, test
+    # stubs) transport as before
+    material = staticmethod(materials.get)
+    mass = eloss.MMU
+    kink_max = 0.6          # = EXIT_KINK_MAX (checked below its definition)
+    split_probes = SPLIT_PROBES
 
     def __init__(self, gdml_path, geom, nsub=8, pad=300.0, calo=True):
         super().__init__(material=materials.get, mass=eloss.MMU, kink_max=EXIT_KINK_MAX, split_probes=self.SPLIT_PROBES)
@@ -530,6 +536,7 @@ class TrackerInterior(kinked.KinkedTransport):
 
 ENVELOPE_PAD_MM = 0.0   # exit_scatter stops this far beyond the tracker VD envelope
 EXIT_KINK_MAX = 0.6     # rad: largest space angle of one exit_scatter kink (G4 exit deflections q99.9 ~ 0.6 rad)
+assert TrackerInterior.kink_max == EXIT_KINK_MAX
 
 
 def _envelope_exit(o, d):
