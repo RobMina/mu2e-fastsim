@@ -202,8 +202,9 @@ def _placement(pv, R, t):
 
 
 def _pow2(n, least):
-    """Smallest power of two >= max(n, least) (device shapes from a few buckets): hep-simkernels device.shapes.bucket
-    (exact integer arithmetic; the same as max(least, shapes.pow2(n)) for the power-of-two `least` used here)."""
+    """Smallest power of two >= max(n, least) (device shapes from a few buckets): hep-simkernels device.shapes.bucket,
+    max(least, shapes.pow2(n)) in exact integer arithmetic, which is that power of two because every `least` used here
+    is a power of two."""
     return shapes.bucket(n, least)
 
 

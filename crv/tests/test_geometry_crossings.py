@@ -66,3 +66,5 @@ def test_pointer_strip_is_the_library_one():
     from mu2efastsim import world
     assert geo._strip_ptr is world._strip
     assert geo._strip_ptr("CRSScintillatorBar_1_0_2_70x55d1c0") == "CRSScintillatorBar_1_0_2_7"
+    assert geo._strip_ptr("A0xABC") == "A0xABC" and geo._strip_ptr("A0x1fB") == "A0x1fB"      # lower-case hex suffix only
+    assert geo._strip_ptr("V0x1f_2") == "V0x1f_2" and geo._strip_ptr("Plain") == "Plain"      # only at the end
