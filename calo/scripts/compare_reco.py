@@ -12,6 +12,7 @@ from pathlib import Path
 
 import awkward as ak
 import numpy as np
+from hepsimbench.stats import residual_summary
 
 from calofastsim import stockio
 from calofastsim.cluster import Geometry, make_clusters
@@ -84,11 +85,12 @@ def pair_by_digi(fast, stock, tmax=5.0):
 
 
 def resid_stats(a, b, rel=False):
-    d = (a - b) / np.where(b != 0, b, 1) if rel else a - b
-    q = np.percentile(d, [1, 16, 50, 84, 99]) if d.size else [np.nan] * 5
-    return {"n": int(d.size), "mean": float(np.mean(d)) if d.size else None, "rms": float(np.std(d)) if d.size else None,
-            "q01_16_50_84_99": [float(v) for v in q], "frac_abs_lt_1pct" if rel else "frac_abs_lt_0p1":
-                float(np.mean(np.abs(d) < (0.01 if rel else 0.1))) if d.size else None}
+    """hepsimbench.stats.residual_summary in this script's JSON layout (None for an empty sample)."""
+    r = residual_summary(a, b, rel=rel, tol=0.01 if rel else 0.1)
+    empty = not r["n"]
+    return {"n": r["n"], "mean": None if empty else r["mean"], "rms": None if empty else r["rms"],
+            "q01_16_50_84_99": r["quantiles"], "frac_abs_lt_1pct" if rel else "frac_abs_lt_0p1":
+                None if empty else r["frac_within"]}
 
 
 def compare_reco_digis(digis, reco, pbt, pos, pulse, cfg=FitConfig()):
