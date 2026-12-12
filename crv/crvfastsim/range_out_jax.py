@@ -4,6 +4,7 @@ import jax.numpy as j
 from jax import lax
 
 from mu2efastsim import eloss as E, eloss_jax as ej, materials as M
+from mu2efastsim import transport as core_tr, transport_jax as core_tj
 from . import eloss_transport_jax as sampling, transport as T
 from mu2efastsim import precision as dprec
 
@@ -13,20 +14,15 @@ jax.config.update("jax_enable_x64", True)
 
 
 def table(mat):
-    """Prepare the exact NumPy reference interpolation knots once, not per event."""
-    import numpy as np
-    T._range_loss(mat, np.zeros(0), np.zeros(0))
-    return tuple(j.asarray(a) for a in T._RANGE_TABLES[getattr(mat, "name", id(mat))])
+    """Prepare the exact NumPy reference interpolation knots once, not per event: hep-simkernels
+    transport.range_table(mat) as device arrays (created here, so they follow the device float)."""
+    return tuple(j.asarray(a) for a in core_tr.range_table(mat))
 
 
 def range_loss(p, length, knots, normal=None):
-    tin = j.sqrt(p * p + E.MMU ** 2) - E.MMU
-    tg, rg = knots
-    r0 = j.interp(tin, tg, rg)
-    if normal is not None:
-        r0 *= j.maximum(1 + T.RANGE_STRAGGLE * normal, 0.)
-    rout = r0 - length
-    return tin - j.where(rout > 0, j.interp(rout, rg, tg), 0.)
+    """hep-simkernels transport_jax.range_loss in this module's argument order (knots = table(mat); normal: standard
+    normals that straggle the range)."""
+    return core_tj.range_loss(*knots, p, length, normal)
 
 
 def delta_rate(p, cut):
