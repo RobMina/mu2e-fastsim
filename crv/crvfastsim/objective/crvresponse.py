@@ -20,9 +20,9 @@ in units of the half length; side 0 is the low end):
 Objective (objective()): per histogram a size-free shape distance, the triangular discrimination
 D = sum_i (p_i - q_i)^2 / (p_i + q_i) of the two parent shapes p (candidate) and q (reference), estimated from the
 counts a, b (entries A, B) with the multinomial sampling bias removed from the numerator:
-(p^ - q^)^2 - p^ (1 - p^)/(A - 1) - q^ (1 - q^)/(B - 1), p^ = a/A, q^ = b/B (hepsimbench.stats.tri_disc). D does not
-depend on A or B (the ROOT Chi2Test UU chi2/ndf it replaces grew with the sample size, and its bins where one sample
-is nearly empty scaled with A/B). It is quoted on the chi2/ndf scale of two N0-entry histograms, chi2ndf = 1 + N0 D/ndf
+(p^ - q^)^2 - p^ (1 - p^)/(A - 1) - q^ (1 - q^)/(B - 1), p^ = a/A, q^ = b/B, A - 1 and B - 1 floored at 1
+(hepsimbench.stats.tri_disc). D does not depend on A or B (the ROOT Chi2Test UU chi2/ndf it replaces grew with the
+sample size, and its bins where one sample is nearly empty scaled with A/B). It is quoted on the chi2/ndf scale of two N0-entry histograms, chi2ndf = 1 + N0 D/ndf
 (1 = identical shapes; noise can take it below 1). sigma is its statistical noise from Poisson resampling of the
 candidate (sigma: the obs_noise a BO needs) and of the reference (sigma_ref: common to every BO point, a
 bias rather than point-to-point noise; large only when the reference histogram is small). Per slot,
@@ -38,7 +38,7 @@ import os
 
 import awkward as ak
 import numpy as np
-from hepsimbench.stats import chi2_uu, tri_disc  # noqa: F401  (tri_disc: part of this module's API)
+from hepsimbench.stats import chi2_uu, tri_disc
 
 from . import bars as G
 from . import crvline as CL
