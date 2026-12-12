@@ -57,8 +57,10 @@ def region_of_volumes(gdml_path, roots=REGION_ROOTS):
 
 
 def subtree_pieces(gdml_path, mothers=None, bbox=None, ngon=WD.NGON, exclude=None, chord_tol=None, **kw):
-    """hepsimkernels.gdml.subtree_pieces with Mu2e's copy indices stripped from volume names."""
-    return GD.subtree_pieces(gdml_path, mothers, bbox, ngon, exclude, chord_tol, copy=COPY, **kw)
+    """hepsimkernels.gdml.subtree_pieces with Mu2e's copy indices stripped from volume names (unless `copy` is
+    given)."""
+    kw.setdefault("copy", COPY)
+    return GD.subtree_pieces(gdml_path, mothers, bbox, ngon, exclude, chord_tol, **kw)
 
 
 def gdml_materials(gdml_path):
@@ -138,6 +140,7 @@ def _device_class():
                 return self.exact_label
 
         DeviceDSGeometry.__module__ = __name__
+        DeviceDSGeometry.__qualname__ = "DeviceDSGeometry"
         _DEVICE = DeviceDSGeometry
     return _DEVICE
 
@@ -146,6 +149,10 @@ def __getattr__(name):
     if name == "DeviceDSGeometry":
         return _device_class()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | {"DeviceDSGeometry"})
 
 
 STAGE_C_EXCLUDE = r"TrackerStraw.*|TrackerWire.*"    # the straws' volumes: left out of the pieces
