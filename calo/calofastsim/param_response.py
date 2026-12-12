@@ -75,12 +75,16 @@ def build(energy, has_hit, ratio, dt, v, *, e_edges=E_EDGES, v_edges=V_EDGES, po
     p_in = has_hit[inside & hi].mean()
     try:        # hit fraction per v bin over p_in, capped at 1; empty bins take the nearest filled bin's value
         surv, vcount = HR.binned_fraction(has_hit, v, v_edges, mask=hi, reference=p_in)
-    except ValueError:
+    except ValueError as exc:
+        if "every bin is empty" not in str(exc):
+            raise
         raise ValueError("no training cells near the window end") from None
     energy, has_hit, ratio, dt = energy[inside], has_hit[inside], ratio[inside], dt[inside]
     try:        # at most pool_max cells per energy bin; an empty bin borrows the nearest filled bin's pool
         start, count, rows, empty = HR.pool_bins(energy, e_edges, pool_max, seed=seed)
-    except ValueError:
+    except ValueError as exc:
+        if "every bin is empty" not in str(exc):
+            raise
         raise ValueError("no training cells") from None
     return dict(schema=np.int64(SCHEMA), e_edges=np.asarray(e_edges, float), start=start, count=count,
                 has_hit=has_hit[rows], ratio=ratio[rows].astype(np.float32), dt=dt[rows].astype(np.float32),
