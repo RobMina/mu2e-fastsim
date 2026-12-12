@@ -22,7 +22,9 @@ response (CAL1: Sim_crystal, CsI pulse, readout noise, propagation table) on the
 of the main deposit (``core_window`` 6 ns, :func:`cells`): a crystal's late or early deposits no longer shift its
 time, so its hit stays in time with its cluster. The first table ("v1", ``DEFAULT_V1``) used all the deposits of
 the cell; it gave about 1 % of events an extra cluster above 10 MeV (a crystal split off in time).
-data/README.md records the inputs of both.
+data/README.md records the inputs of both. The generic pieces are hep-simlib's: the pool build and the survival
+curve (hepsimlib.response.pool_bins, binned_fraction), the pool pick (pool_pick_jax) and the cell sums
+(hepsimlib.cells.segment_cells_jax).
 
 The table is a library of the shared core (mu2efastsim.library, core/docs/libraries.md): save() embeds a manifest,
 the frozen v1 file has the sidecar data/digi_response_run1a.manifest.json, load() checks the manifest, the
@@ -33,6 +35,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
+from hepsimlib import cells as HC
+from hepsimlib import response as HR
 
 from mu2efastsim.library import axes as LA
 from mu2efastsim.library import store as LS
@@ -69,39 +73,15 @@ def build(energy, has_hit, ratio, dt, v, *, e_edges=E_EDGES, v_edges=V_EDGES, po
     inside = v < v_edges[0]
     hi = energy > SURVIVAL_E_MIN
     p_in = has_hit[inside & hi].mean()
-    nv = len(v_edges) - 1
-    vb = np.searchsorted(v_edges, v, side="right") - 1
-    surv = np.full(nv, np.nan)
-    vcount = np.zeros(nv, np.int64)
-    for k in range(nv):
-        m = hi & (vb == k)
-        vcount[k] = m.sum()
-        if m.any():
-            surv[k] = min(1.0, has_hit[m].mean() / p_in)
-    if np.isnan(surv).all():
-        raise ValueError("no training cells near the window end")
-    filled = np.flatnonzero(~np.isnan(surv))
-    surv = surv[filled[np.argmin(np.abs(filled[None, :] - np.arange(nv)[:, None]), axis=1)]]
+    try:        # hit fraction per v bin over p_in, capped at 1; empty bins take the nearest filled bin's value
+        surv, vcount = HR.binned_fraction(has_hit, v, v_edges, mask=hi, reference=p_in)
+    except ValueError:
+        raise ValueError("no training cells near the window end") from None
     energy, has_hit, ratio, dt = energy[inside], has_hit[inside], ratio[inside], dt[inside]
-    nb = len(e_edges) - 1
-    b = np.clip(np.searchsorted(e_edges, energy, side="right") - 1, 0, nb - 1)
-    rng = np.random.default_rng(seed)
-    start, count, idx = np.zeros(nb, np.int64), np.zeros(nb, np.int64), []
-    for k in range(nb):
-        rows = np.flatnonzero(b == k)
-        if len(rows) > pool_max:
-            rows = np.sort(rng.choice(rows, pool_max, replace=False))
-        start[k], count[k] = sum(len(i) for i in idx), len(rows)
-        idx.append(rows)
-    empty = count == 0
-    if empty.all():
-        raise ValueError("no training cells")
-    # an empty bin borrows the nearest filled bin's pool
-    filled = np.flatnonzero(~empty)
-    for k in np.flatnonzero(empty):
-        j = filled[np.argmin(np.abs(filled - k))]
-        start[k], count[k] = start[j], count[j]
-    rows = np.concatenate(idx)
+    try:        # at most pool_max cells per energy bin; an empty bin borrows the nearest filled bin's pool
+        start, count, rows, empty = HR.pool_bins(energy, e_edges, pool_max, seed=seed)
+    except ValueError:
+        raise ValueError("no training cells") from None
     return dict(schema=np.int64(SCHEMA), e_edges=np.asarray(e_edges, float), start=start, count=count,
                 has_hit=has_hit[rows], ratio=ratio[rows].astype(np.float32), dt=dt[rows].astype(np.float32),
                 v_edges=np.asarray(v_edges, float), survival=surv, survival_count=vcount,
@@ -296,47 +276,8 @@ def cells(ev, crystal, energy, time, keep, n_crystals, n_cells, core_window=None
     ``core_window=None``: E and T are the energy and energy-weighted time of all the cell's steps. With a window
     (ns), they are those of the steps within ``core_window`` of the cell's energy-weighted median step time (the
     cell's main deposit, the one the template fit's highest-energy hit follows); later or earlier deposits of the
-    cell are left out.
-
-    One sort of the steps by (cell key, time) gives the cells (contiguous segments), their count and the median;
-    the sums run over the sorted segments."""
-    import jax
-    import jax.numpy as jnp
-    big = jnp.iinfo(jnp.int64).max
-    k = jnp.where(keep, ev.astype(jnp.int64) * n_crystals + crystal.astype(jnp.int64), big)
-    t = time.astype(jnp.float64)
-    order = jnp.argsort(k, stable=True) if core_window is None else jnp.lexsort((t, k))
-    ks, es, ts = k[order], energy.astype(jnp.float64)[order], t[order]
-    valid = ks != big
-    new = valid & jnp.concatenate([jnp.ones(1, bool), ks[1:] != ks[:-1]])
-    seg = jnp.cumsum(new) - 1                         # cell rank of each sorted step
-    distinct = jnp.sum(new)
-    found = valid & (seg < n_cells)
-    sg = jnp.where(found, seg, n_cells)               # non-decreasing: found steps first, in cell order
-    ukey = jnp.full(n_cells + 1, big, jnp.int64).at[jnp.where(new & found, seg, n_cells)].set(ks)[:n_cells]
-
-    def ssum(v):
-        return jax.ops.segment_sum(v, sg, num_segments=n_cells + 1, indices_are_sorted=True)[:n_cells]
-
-    ef = jnp.where(found, es, 0.0)
-    E = ssum(ef)
-    if core_window is None:
-        ET = ssum(ef * ts)
-    else:
-        # the energy-weighted median: the first step (in time) where the cell's cumulative energy reaches half
-        sc = jnp.minimum(sg, n_cells - 1)
-        cum = jnp.cumsum(ef)
-        base = jax.ops.segment_min(jnp.where(found, cum - ef, jnp.inf), sg, num_segments=n_cells + 1,
-                                   indices_are_sorted=True)[:n_cells]
-        at_med = found & (cum - base[sc] >= 0.5 * E[sc])
-        t_med = jax.ops.segment_min(jnp.where(at_med, ts, jnp.inf), sg, num_segments=n_cells + 1,
-                                    indices_are_sorted=True)[:n_cells]
-        ec = jnp.where(found & (jnp.abs(ts - t_med[sc]) <= core_window), ef, 0.0)
-        E, ET = ssum(ec), ssum(ec * ts)
-    ok = (ukey != big) & (E > 0)
-    T = jnp.where(ok, ET / jnp.where(E > 0, E, 1.0), 0.0)
-    return ok, jnp.where(ok, ukey // n_crystals, 0), jnp.where(ok, ukey % n_crystals, 0), E, T, \
-        jnp.maximum(distinct - n_cells, 0)
+    cell are left out. hepsimlib.cells.segment_cells_jax with the crystals as channels."""
+    return HC.segment_cells_jax(ev, crystal, energy, time, keep, n_crystals, n_cells, core_window=core_window)
 
 
 def draw(tb: DeviceTable, key, ok, E, T, v):
@@ -347,8 +288,8 @@ def draw(tb: DeviceTable, key, ok, E, T, v):
     b = jnp.clip(jnp.searchsorted(tb.log_edges, jnp.log(jnp.maximum(E, 1e-30)), side="right") - 1, 0, nb - 1)
     k1, k2 = jax.random.split(key)
     u = jax.random.uniform(k1, E.shape, jnp.float64)
-    cnt = tb.count[b]
-    j = tb.start[b] + jnp.minimum((u * cnt).astype(jnp.int32), cnt - 1)
+    # no count is 0 (empty bins borrow a pool), so maximum(count - 1, 0) is count - 1: the original pick, unchanged
+    j = HR.pool_pick_jax(tb.start[b], tb.count[b], None, u)
     nv = tb.survival.shape[0]
     vb = jnp.searchsorted(tb.v_edges, v, side="right") - 1
     s = jnp.where(vb < 0, 1.0, tb.survival[jnp.clip(vb, 0, nv - 1)])
