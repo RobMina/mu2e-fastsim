@@ -25,7 +25,7 @@ requires-python = ">=3.10"
 # .ebrem, .eslab*, .transport, .world, .precision, ... (Mu2e materials and hooks in mu2efastsim); same pin as ci/.
 dependencies = ["numpy", "pandas", "uproot", "matplotlib", "scipy", "hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@caa585711a3610fa8746fc16ab729f74b2f401b6",
                 "cryjax @ git+https://github.com/RobMina/cryjax.git@ff2b32c8b54e327d0edd461f4b4982f152c1ecd9",
-                "hep-simlib @ git+https://github.com/RobMina/hep-simlib.git@fb2c1e1ec1906adfc21e0744282fa93786008e8b",
+                "hep-simlib @ git+https://github.com/RobMina/hep-simlib.git@ec1f6dd5985dc5150a7d1b1664fd274b147ed0a3",
                 "hep-simbench @ git+https://github.com/RobMina/hep-simbench.git@947bee495131635ce35e6c303e74468904e4c8cc",
                 "hep-simkernels @ git+https://github.com/RobMina/hep-simkernels.git@4d4abf70e9f05de4c59c00e9dcf7082e0ed7bb01"]
 

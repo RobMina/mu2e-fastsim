@@ -12,10 +12,11 @@ from hepsimlib.library.inputs import *  # noqa: F401,F403
 from hepsimlib.library.inputs import main as _main
 
 PROG = "python3 -m mu2efastsim.inputs"
+DESCRIPTION = "Explicit, checksum-pinned input inventory, verification and opt-in local/HTTPS fetch."   # as before
 
 
 def main(argv=None):
-    return _main(argv, prog=PROG)
+    return _main(argv, prog=PROG, description=DESCRIPTION)
 
 
 if __name__ == "__main__":
