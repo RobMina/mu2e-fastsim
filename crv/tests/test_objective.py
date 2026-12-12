@@ -1,5 +1,5 @@
 """crvfastsim.objective: the size-free shape term does not grow with the sample size, is ~1 for identical shapes, and
-the module imports with numpy/awkward only (the Mu2eBO / grid contract)."""
+the module imports with numpy, awkward and hep-simbench (the Mu2eBO / grid contract)."""
 import numpy as np
 
 from crvfastsim.objective import crvresponse as R
