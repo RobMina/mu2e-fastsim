@@ -23,6 +23,8 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from hepsimlib.fit.batched import bounded_lm_jax, to_external, to_internal
+
 from .pulsefit import E, PERIOD, RecoConfig
 from mu2efastsim import precision as dprec
 
@@ -111,86 +113,25 @@ def _window(y, n, ps, pe, found, sb, sa):
     return fs, fe
 
 
-def _to_ext(u, lo, hi):
-    return lo + (hi - lo) * (jnp.sin(u) + 1.0) * 0.5
-
-
-def _to_int(p, lo, hi):
-    return jnp.arcsin(jnp.clip(2.0 * (p - lo) / (hi - lo) - 1.0, -1.0, 1.0))
+_to_ext, _to_int = to_external, to_internal   # Minuit's sine map (hepsimlib.fit.batched)
 
 
 def _fit(t, y, w, p0, lo, hi, lm_iter, gn_iter):
-    """Batched bounded Gumbel least squares (as pulsefit.fit_gumbel). t, y, w [K,PW]; p0, lo, hi [K,3]."""
-    eye = jnp.eye(3)
+    """Batched bounded Gumbel least squares (as pulsefit.fit_gumbel). t, y, w [K,PW]; p0, lo, hi [K,3].
 
-    def rj(u):
-        p = _to_ext(u, lo, hi)
+    The fixed-iteration Levenberg-Marquardt and Gauss-Newton polish are hepsimlib.fit.batched.bounded_lm_jax; this
+    gives it the Gumbel template A exp(-z - exp(-z)), z = (t - mu) / b, and its Jacobian in (A, mu, b)."""
+    def model(p):
         A, mu, b = p[:, 0:1], p[:, 1:2], p[:, 2:3]
         z = (t - mu) / b
         ez = jnp.exp(-z)
         g = jnp.exp(-z - ez)
         f = A * g
-        r = (y - f) * w
         dfdz = f * (ez - 1.0)
-        dpdu = (hi - lo) * 0.5 * jnp.cos(u)
-        J = jnp.stack([g * dpdu[:, 0:1], dfdz * (-1.0 / b) * dpdu[:, 1:2], dfdz * (-z / b) * dpdu[:, 2:3]], -1)
-        return r, J * w[..., None]
+        return y - f, jnp.stack([g, dfdz * (-1.0 / b), dfdz * (-z / b)], -1)
 
-    def solve(M, v):
-        return jnp.linalg.solve(M, v[..., None])[..., 0]
-
-    u0 = _to_int(p0, lo, hi)
-    r0, J0 = rj(u0)
-    c0 = (r0 * r0).sum(1)
-    lam0 = jnp.full(t.shape[0], 1e-3)
-
-    def lm(carry, _):
-        u, r, J, chi2, lam = carry
-        JTJ = jnp.einsum("kpi,kpj->kij", J, J)
-        JTr = jnp.einsum("kpi,kp->ki", J, r)
-        D = jnp.einsum("kii->ki", JTJ)
-        du = solve(JTJ + lam[:, None, None] * (D[:, :, None] * eye + 1e-12 * eye), JTr)
-        du = jnp.where(jnp.isfinite(du), du, 0.0)
-        un = u + du
-        rn, Jn = rj(un)
-        cn = (rn * rn).sum(1)
-        better = cn < chi2
-        u = jnp.where(better[:, None], un, u)
-        r = jnp.where(better[:, None], rn, r)
-        J = jnp.where(better[:, None, None], Jn, J)
-        chi2 = jnp.where(better, cn, chi2)
-        lam = jnp.clip(jnp.where(better, lam * 0.3, lam * 10.0), 1e-9, 1e9)
-        return (u, r, J, chi2, lam), None
-
-    (u, r, J, chi2, _), _ = lax.scan(lm, (u0, r0, J0, c0, lam0), None, length=lm_iter)
-
-    def gn(carry, _):
-        u, r, J, chi2 = carry
-        JTJ = jnp.einsum("kpi,kpj->kij", J, J)
-        JTr = jnp.einsum("kpi,kp->ki", J, r)
-        du = solve(JTJ + 1e-12 * eye, JTr)
-        du = jnp.where(jnp.isfinite(du), du, 0.0)
-        for s in (1.0, 0.5, 0.25, 0.125):
-            un = u + s * du
-            rn, Jn = rj(un)
-            cn = (rn * rn).sum(1)
-            better = cn < chi2
-            u = jnp.where(better[:, None], un, u)
-            r = jnp.where(better[:, None], rn, r)
-            J = jnp.where(better[:, None, None], Jn, J)
-            chi2 = jnp.where(better, cn, chi2)
-            du = jnp.where(better[:, None], 0.0, du)
-        return (u, r, J, chi2), None
-
-    (u, r, J, chi2), _ = lax.scan(gn, (u, r, J, chi2), None, length=gn_iter)
-    JTJ = jnp.einsum("kpi,kpj->kij", J, J)
-    JTr = jnp.einsum("kpi,kp->ki", J, r)
-    step = solve(JTJ + 1e-12 * eye, JTr)
-    edm = 0.5 * jnp.einsum("ki,ki->k", JTr, step)
-    eig = jnp.linalg.eigvalsh(JTJ)
-    hess_ok = eig[:, 0] > 1e-12 * jnp.maximum(eig[:, -1], dprec.TINY)
-    conv = jnp.isfinite(edm) & (edm <= 1e-3 * jnp.maximum(chi2, 1.0))
-    return _to_ext(u, lo, hi), chi2, conv, hess_ok
+    fit = bounded_lm_jax(model, p0, lo, hi, weights=w, lm_iterations=lm_iter, gn_iterations=gn_iter, tiny=dprec.TINY)
+    return fit.params, fit.chi2, fit.converged, fit.hess_ok
 
 
 def reconstruct_dense(adc, n, start_tdc, pedestal_db, calib_area, calib_height, cfg=RecoConfig(), bounded=False):
