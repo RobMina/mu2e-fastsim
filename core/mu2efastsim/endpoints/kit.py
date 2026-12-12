@@ -51,10 +51,18 @@ class Task:
         return self.sizer(params) if self.sizer else self.resources
 
 
+# Job-side guard, first command in the runtime (run from the code root): the installed git-pinned packages must match the
+# code's core/ci/requirements.txt (mu2efastsim/image_pins.py), else exit 4 with the stale packages, before any input is
+# staged. Run by path (no package import), on the same sys.path as the job's imports; skipped when the code predates it.
+# Being the first command in the container, it also stops a runtime that does not start (missing image, failed bind).
+PIN_GUARD = ('python -c "import os, runpy, sys; p = \'core/mu2efastsim/image_pins.py\'; '
+             'sys.argv = [p, \'core/ci/requirements.txt\']; os.path.exists(p) and runpy.run_path(p, run_name=\'__main__\')"'
+             ' || { echo "image pin check failed: stale pins (above) or the runtime did not start"; exit 4; }\n')
+
 _COMMON = """module load apptainer >/dev/null 2>&1
 M2FS_OUT=$(readlink -f "$M2FS_OUT")   # the scratch area may be a symlink (UVA): bind the real path
 @runtime_a@echo "host $(hostname) job ${SLURM_JOB_ID:-none} out $M2FS_OUT"; nvidia-smi -L
-A python -c "import jax, sys; print(jax.devices()); sys.exit(jax.default_backend() != 'gpu')" || { echo "JAX not on the GPU"; exit 5; }
+A """ + PIN_GUARD + """A python -c "import jax, sys; print(jax.devices()); sys.exit(jax.default_backend() != 'gpu')" || { echo "JAX not on the GPU"; exit 5; }
 """
 
 # Copy-compute-delete (E9): the CRVConditions tables are Mu2e-internal. They are fetched per job from the CVMFS
