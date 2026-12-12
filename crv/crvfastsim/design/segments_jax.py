@@ -13,6 +13,10 @@ dtype-rounded inputs exactly as veto.sector_crossings' kernel does (mu2efastsim.
 exit and clips prisms the same way, and below.crossings applies the window on the clipped entry, so the rows are those
 of the numpy path in both dtypes. A line with more than `capacity` candidates in one sector is redone on the numpy path
 (no truncation).
+
+box_paths is the same for the stack's other boxes (absorbers, module sheets; below.stack_reach): veto._paths' rows
+(track, box, t_in, t_out), the device nominating the candidates of each line's window and the host recomputing each
+candidate's slab in float64 as mu2efastsim.crossings does, so the rows in the window are veto._paths' rows.
 """
 from __future__ import annotations
 
@@ -70,7 +74,50 @@ def _sector_bars(o, d, t0, t1, valid, lo, hi, dtype, capacity):
 
 
 def _pad(n, step=BUCKET):
-    return max(step, -(-n // step) * step)
+    """Padded row count: step x 1, 1.5, 2, 3, 4, 6, ... (at most 1.5x the rows), so blocks of varying size share a few
+    compiled shapes."""
+    s = step
+    while n > s:
+        if n <= s * 3 // 2:
+            return s * 3 // 2
+        s *= 2
+    return s
+
+
+def _candidates(o, d, t0, t1, lo, hi, dtype, jdt, capacity):
+    """Candidate (line, box) pairs of lines o + t d [m, 3] (box frame, dtype) against boxes [lo, hi] [B, 3]: the device
+    nominates, per line, the crossings of the grown boxes that overlap its window [t0, t1) (padded), at most `capacity`
+    of them; a line with more is redone on the numpy path (all its crossings). A superset of the exact rows in the
+    window; the caller recomputes each pair's slab exactly. Returns (line [k], box [k]) int64."""
+    from mu2efastsim import crossings as XC
+    m = len(o)
+    mp = _pad(m)
+    ol = np.zeros((mp, 3), dtype); ol[:m] = o
+    dl = np.ones((mp, 3), dtype); dl[:m] = d
+    valid = np.zeros(mp, bool); valid[:m] = True
+    w0 = np.zeros(mp); w0[:m] = t0
+    w1 = np.full(mp, 1e30); w1[:m] = np.minimum(t1, 1e30)
+    bar, ti, ok, cnt = (np.asarray(x) for x in _sector_bars(ol, dl, w0, w1, valid, lo - GROW_MM, hi + GROW_MM,
+                                                             jdt, capacity))
+    bar, ok, cnt = bar[:m], ok[:m], cnt[:m]
+    over = np.flatnonzero(cnt > capacity)
+    r, k = np.nonzero(ok & (cnt <= capacity)[:, None])
+    it, ib = r.astype(np.int64), bar[r, k].astype(np.int64)
+    if len(over):                                             # overflow: those lines on the numpy path
+        x = XC.crossings(o[over], d[over], lo, hi)
+        if len(x):
+            it = np.r_[it, over[x[:, 0].astype(np.int64)]]
+            ib = np.r_[ib, x[:, 1].astype(np.int64)]
+    return it, ib
+
+
+def _exact_slab(o, d, lo, hi):
+    """(t_in >= 0, t_out) of rows o, d [k, 3] through boxes [lo, hi] [k, 3], in float64 from the given inputs, as
+    mu2efastsim.crossings computes them (slab_crossings, then t_in clipped at 0)."""
+    o64, d64 = np.asarray(o, np.float64), np.asarray(d, np.float64)
+    inv = 1.0 / np.where(d64 == 0.0, 1e-300, d64)
+    a_, b_ = (np.asarray(lo, np.float64) - o64) * inv, (np.asarray(hi, np.float64) - o64) * inv
+    return np.maximum(np.minimum(a_, b_).max(1), 0.0), np.maximum(a_, b_).min(1)
 
 
 def sector_crossings(dg, origin, direction, t0=None, t1=None, dtype=np.float64, capacity=CAPACITY):
@@ -78,7 +125,6 @@ def sector_crossings(dg, origin, direction, t0=None, t1=None, dtype=np.float64, 
     bar; pos [m, 6] local entry, exit). Rows are those of veto.sector_crossings restricted to crossings whose device
     entry is within WINDOW_PAD_MM of the window (the caller applies the window exactly, below.crossings)."""
     from . import veto as V
-    from mu2efastsim import crossings as XC
     origin = np.asarray(origin, dtype)
     direction = np.asarray(direction, dtype)
     n = len(origin)
@@ -118,34 +164,13 @@ def sector_crossings(dg, origin, direction, t0=None, t1=None, dtype=np.float64, 
         if not len(tk):
             continue
         o, d = O[tk], D[tk]
-        m = len(tk)
-        mp = _pad(m)
-        ol = np.zeros((mp, 3), dtype); ol[:m] = o
-        dl = np.ones((mp, 3), dtype); dl[:m] = d
-        valid = np.zeros(mp, bool); valid[:m] = True
-        w0 = np.zeros(mp); w0[:m] = t0[tk]
-        w1 = np.full(mp, 1e30); w1[:m] = np.minimum(t1[tk], 1e30)
-        bar, ti, ok, cnt = (np.asarray(x) for x in _sector_bars(ol, dl, w0, w1, valid, lo - GROW_MM, hi + GROW_MM,
-                                                                 jdt, capacity))
-        bar, ti, ok, cnt = bar[:m], ti[:m], ok[:m], cnt[:m]
-        over = np.flatnonzero(cnt > capacity)
-        r, k = np.nonzero(ok & (cnt <= capacity)[:, None])
-        it, ib = r, bar[r, k].astype(np.int64)
-        if len(over):                                             # overflow: those lines on the numpy path
-            x = XC.crossings(o[over], d[over], lo, hi)
-            if len(x):
-                it = np.r_[it, over[x[:, 0].astype(np.int64)]]
-                ib = np.r_[ib, x[:, 1].astype(np.int64)]
+        it, ib = _candidates(o, d, t0[tk], t1[tk], lo, hi, dtype, jdt, capacity)
         if not len(it):
             continue
         # exact rows as veto.sector_crossings: the row's own slab in float64 from the dtype-rounded inputs, as
         # mu2efastsim.crossings computes it, then local entry / exit in dtype
         oo, dd = o[it], d[it]
-        o64, d64 = oo.astype(np.float64), dd.astype(np.float64)
-        inv = 1.0 / np.where(d64 == 0.0, 1e-300, d64)
-        a_, b_ = (lo[ib].astype(np.float64) - o64) * inv, (hi[ib].astype(np.float64) - o64) * inv
-        tin = np.maximum(np.minimum(a_, b_).max(1), 0.0)
-        tout = np.maximum(a_, b_).min(1)
+        tin, tout = _exact_slab(oo, dd, lo[ib], hi[ib])
         keep = tout > tin
         it, ib, oo, dd, tin, tout = it[keep], ib[keep], oo[keep], dd[keep], tin[keep], tout[keep]
         order = np.lexsort((ib, it))
@@ -161,3 +186,60 @@ def sector_crossings(dg, origin, direction, t0=None, t1=None, dtype=np.float64, 
     if not idx:
         return np.zeros((0, 2), np.int64), np.zeros((0, 6), dtype)
     return np.concatenate(idx), np.concatenate(pos).astype(dtype)
+
+
+def box_paths(axes, box_sector, center, halflen, origin, direction, t0=None, t1=None, dtype=np.float64,
+              capacity=CAPACITY):
+    """veto._paths on the device for lines with windows [t0, t1) (None: whole lines): rows (track, box, t_in, t_out)
+    [m, 4] float64 of the lines o + t d through boxes given in their sectors' frames (axes [nsec, 3, 3], box_sector,
+    center [B, 3] global, halflen [B, 3] local). Every row of veto._paths whose entry lies in its line's window is
+    returned, with the same values and in the same order (sector, track, box); rows outside the window may be left
+    out. dtype: the device float of the candidate search only (the rows are float64, as veto._paths gives them)."""
+    from . import veto as V
+    origin = np.asarray(origin, np.float64)
+    direction = np.asarray(direction, np.float64)
+    box_sector = np.asarray(box_sector, np.int64)
+    n = len(origin)
+    t0 = np.zeros(n) if t0 is None else np.asarray(t0, np.float64)
+    t1 = np.full(n, np.inf) if t1 is None else np.asarray(t1, np.float64)
+    secs = [int(s) for s in np.unique(box_sector)]
+    if not n or not secs:
+        return np.zeros((0, 4))
+    jdt = jnp.float64 if np.dtype(dtype) == np.float64 else jnp.float32
+    A = np.stack([np.asarray(axes[s], np.float64) for s in secs])
+    boxes_of, los, his, blo, bhi = [], [], [], [], []
+    for s in secs:                                   # veto._paths' box frames, in float64
+        boxes = np.flatnonzero(box_sector == s)
+        c, h = np.asarray(center, np.float64)[boxes] @ np.asarray(axes[s], np.float64).T, \
+            np.asarray(halflen, np.float64)[boxes]
+        boxes_of.append(boxes), los.append(c - h), his.append(c + h)
+        blo.append((c - h).min(0) - GROW_MM), bhi.append((c + h).max(0) + GROW_MM)
+    npad = _pad(n)
+    op = np.zeros((npad, 3)); op[:n] = origin
+    dp = np.ones((npad, 3)); dp[:n] = direction
+    t0p = np.zeros(npad); t0p[:n] = t0
+    t1p = np.full(npad, -1e30); t1p[:n] = np.minimum(t1, 1e30)   # padding rows: empty window
+    reach = np.asarray(_sector_reach(op, dp, t0p, t1p, A, np.asarray(blo), np.asarray(bhi), jdt))[:, :n]
+    out = []
+    for j, s in enumerate(secs):
+        tk = np.flatnonzero(reach[j])
+        if not len(tk):
+            continue
+        Am = np.asarray(axes[s], np.float64)
+        O, D = origin @ Am.T, direction @ Am.T       # all lines, as veto._paths (the same rounding)
+        lo, hi = los[j], his[j]
+        _, keep = V._box_hits(O[tk], D[tk], lo.min(0), hi.max(0))   # and its sector-box prefilter
+        tk = tk[keep]
+        if not len(tk):
+            continue
+        o, d = O[tk], D[tk]
+        it, ib = _candidates(o, d, t0[tk], t1[tk], lo, hi, dtype, jdt, capacity)
+        if not len(it):
+            continue
+        tin, tout = _exact_slab(o[it], d[it], lo[ib], hi[ib])
+        ok = tout > tin
+        it, ib, tin, tout = it[ok], ib[ok], tin[ok], tout[ok]
+        order = np.lexsort((ib, it))
+        it, ib, tin, tout = it[order], ib[order], tin[order], tout[order]
+        out.append(np.stack([tk[it].astype(np.float64), boxes_of[j][ib].astype(np.float64), tin, tout], 1))
+    return np.concatenate(out) if out else np.zeros((0, 4))

@@ -851,6 +851,8 @@ class Placed:
     unsolved: list = field(default_factory=list)
     wall_s: float = 0.0
     offset_ends: dict = field(default_factory=dict)   # mode, clip {chain: mm}, notch {fixed piece: mm}
+    notch_cuts: tuple = ()   # offset_ends notch: the fixed volumes cut back, ((volume, mm, axis, sign, face), ...) as
+                             # envelope.cut_faces on the stock envelope (the below-plane world cuts the same: below_cuts)
 
     @property
     def shield_modified(self):
@@ -931,7 +933,8 @@ def _attempt(design, base_text, env, cfg, stock, stagger, moves=None, thickness=
                   remedy=remedy, text=text, layout=w.lcfg, iterations=sv.iterations, unsolved=sv.unsolved,
                   wall_s=time.perf_counter() - t0,
                   offset_ends={} if ends is None else dict(mode=cfg.offset_ends, clip=dict(ends[0]),
-                                                           notch={n[0]: n[1] for n in ends[1]}))
+                                                           notch={n[0]: n[1] for n in ends[1]}),
+                  notch_cuts=tuple(E.cut_faces(env.fixed, ends[1])) if ends is not None and ends[1] else ())
 
 
 def _layout_conflicts(p, world):
