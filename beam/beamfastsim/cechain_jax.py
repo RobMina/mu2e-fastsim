@@ -119,7 +119,7 @@ def _lane_tables(layout, g):
 
 # command-buffer types of device_loop=True: XLA's GPU defaults plus loops and conditionals (a per-program option takes
 # the full list; the "+WHILE" form is XLA_FLAGS syntax only)
-DEVICE_LOOP_TYPES = "FUSION,CUBLAS,CUBLASLT,CUSTOM_CALL,CUDNN,DYNAMIC_SLICE_FUSION,DYNAMIC_SLICE_COPY_FUSION,WHILE,CONDITIONAL"
+DEVICE_LOOP_TYPES = "FUSION,CUBLAS,CUBLASLT,CUSTOM_CALL,CUDNN,DYNAMIC_SLICE_FUSION,WHILE,CONDITIONAL"
 
 
 def _run_options(device_loop=None):
