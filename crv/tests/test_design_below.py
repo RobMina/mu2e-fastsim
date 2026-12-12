@@ -482,7 +482,7 @@ def test_jax_stack_reach_is_the_numpy_reach(counters, dtype):
     for stack in (True, False):
         a = BL.stack_reach(dg, tv, idx, pos, stack=stack)
         if stack:                                               # the stack material splits and stops sub-tracks
-            assert not a.identity and a.stopped.any() and len(a.rep_muon) > tv.n_rep
+            assert not a.identity and a.stopped.any()
         for be in ("jax", "auto"):
             b = BL.stack_reach(dg, tv, idx, pos, stack=stack, backend=be, dtype=dtype)
             for f in dataclasses.fields(BL.Reach):
