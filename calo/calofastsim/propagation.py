@@ -1,6 +1,8 @@
 """Stock table lookup with supplied uniforms, not an analytic propagation model."""
 import numpy as np
 
+from hepsimlib.expected.sampling import cdf_bin
+
 
 def build_cdf(contents):
     """Build float32 sequential depth-slice CDFs from regular TH2 bin contents.
@@ -57,12 +59,5 @@ def propagation_time(depth, uniforms, cdf, times, dz):
     if np.any(~np.isfinite(truncated) | (truncated < -(2**31)) | (truncated >= 2**31)):
         raise ValueError("stock depth quotient must be representable as signed int32")
     row = np.clip(truncated, 0, len(cdf) - 1).astype(np.int64)
-    lo = np.zeros(row.shape, dtype=np.int64)
-    hi = np.full(row.shape, cdf.shape[1], dtype=np.int64)
-    for _ in range(cdf.shape[1].bit_length()):
-        mid = (lo + hi) // 2
-        less = cdf[row, np.minimum(mid, cdf.shape[1] - 1)] < u
-        active = lo < hi
-        lo = np.where(active & less, mid + 1, lo)
-        hi = np.where(active & ~less, mid, hi)
+    lo = cdf_bin(cdf, row, u)                     # first bin with cdf >= u (side='left'), fixed halvings
     return times[np.minimum(lo, len(times) - 1)]

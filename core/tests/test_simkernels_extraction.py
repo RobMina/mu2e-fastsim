@@ -14,7 +14,8 @@ from mu2efastsim import bfield_scale, materials
 ROOT = Path(__file__).resolve().parents[1]
 MOVED = ("eloss", "eloss_jax", "eioni", "emsc", "ebrem", "eannihil", "muradiative", "muradiative_jax", "eslab",
          "eslab_jax", "slab_jax", "transport", "world", "ehelix", "crossings", "precision", "determinism", "devloops",
-         "decays", "decays_jax", "fitmaterial", "fitmaterial_jax")
+         "decays", "decays_jax", "fitmaterial", "fitmaterial_jax",
+         "worldcensus")
 FORMER_ORDER = ("G4_POLYSTYRENE", "G4_Al", "G4_AIR", "CONCRETE_MARS", "MBOverburden", "MildSteel", "ShieldingConcrete",
                 "G4_Cu", "G4_Si", "Electronics2", "CuW1090", "Al6061", "Al7075", "BronzeC938", "TrackerManifold", "G10",
                 "Electronics", "G4_POLYETHYLENE", "G4_SILICON_DIOXIDE", "G4_MYLAR", "G4_W", "G4_Au", "G4_Pb",
@@ -48,6 +49,14 @@ def test_devloops_carries_the_mu2e_table():
     assert devloops.WORKFLOWS["W1"] == (True, True) and devloops.WORKFLOWS["W8"] == (True, False)
     assert devloops.CE_CHAIN == {"W2", "W3", "W4"} and set(devloops.EXCLUSIVE) == devloops.CE_CHAIN
     assert devloops.settings.name("DEVICE_LOOPS") == "MU2EFS_DEVICE_LOOPS"
+
+
+def test_slab_comparisons_are_the_hepsimkernels_ones():
+    """eslab_g4 keeps only the Mu2eG4 readback reader (tracker slabcheck: tracker/tests/test_slabcheck_library.py)."""
+    from hepsimkernels import slabcompare
+    from mu2efastsim import eslab_g4
+    for name in ("cuts_from_log", "run_fast", "compare_samples", "table", "chi2", "summary", "Sample"):
+        assert getattr(eslab_g4, name) is getattr(slabcompare, name)
 
 
 def test_settings_keep_the_mu2e_names_and_hooks():
