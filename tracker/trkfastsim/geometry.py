@@ -28,7 +28,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from mu2efastsim.world import _rot
+from mu2efastsim.world import _rot, _strip
 
 NPLANES, NPANELS, NSTRAWS = 36, 6, 96
 # DetectorSystem origin in the Mu2e frame, extracted geometry (geom_run1_a_stickman.txt solenoidOffset 3904;
@@ -44,11 +44,6 @@ def to_mu2e(x, origin=DETECTOR_ORIGIN_EXTRACTED):
     return np.asarray(x, float) + origin
 _PANEL = re.compile(r"^Panel(\d+)_(\d+)$")
 _GAS = re.compile(r"^TrackerStrawGas_(\d+)_(\d+)_(\d+)$")
-_STRIP = re.compile(r"0x[0-9a-f]+$")
-
-
-def _strip(n):
-    return _STRIP.sub("", n)
 
 
 def straw_id(plane, panel, straw):

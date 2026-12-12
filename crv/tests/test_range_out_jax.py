@@ -92,3 +92,20 @@ def test_stage_c_range_schema_and_repeat():
         J.transport(a, g, np.random.default_rng(33), stage="C", prepared=dev, range_out=False)
     with pytest.raises(ValueError, match="stage C"):
         J.DeviceTransport(g, stage="A", range_out=True)
+
+
+def test_range_loss_is_the_library_kernel():
+    """table / range_loss are hep-simkernels transport.range_table / transport_jax.range_loss (bit for bit)."""
+    from mu2efastsim import transport as core_tr, transport_jax as core_tj
+    mat = M.BY_NAME["G4_Al"]
+    knots = R.table(mat)
+    for got, ref in zip(knots, core_tr.range_table(mat)):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(ref).astype(np.asarray(got).dtype))
+    dt = knots[0].dtype
+    p = j.asarray(np.geomspace(1, 1e5, 128), dt)
+    length = j.asarray(np.geomspace(.01, 10000, 128), dt)
+    normal = j.asarray(np.linspace(-3, 3, 128), dt)
+    for g in (None, normal):
+        got = jax.jit(R.range_loss)(p, length, knots, g)
+        ref = jax.jit(core_tj.range_loss)(*knots, p, length, g)
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))

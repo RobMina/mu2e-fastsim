@@ -60,3 +60,9 @@ def test_numpy_and_jax_backends_agree(g):
     a = cx.crossings(o, d, g, backend="numpy")
     b = cx.crossings(o, d, g, backend="jax")
     assert a.shape == b.shape and np.array_equal(a[:, :2], b[:, :2]) and np.allclose(a[:, 2:], b[:, 2:], rtol=0, atol=1e-9)
+
+
+def test_pointer_strip_is_the_library_one():
+    from mu2efastsim import world
+    assert geo._strip_ptr is world._strip
+    assert geo._strip_ptr("CRSScintillatorBar_1_0_2_70x55d1c0") == "CRSScintillatorBar_1_0_2_7"
