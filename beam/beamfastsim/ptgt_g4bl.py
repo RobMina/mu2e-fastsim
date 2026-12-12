@@ -32,6 +32,7 @@ from pathlib import Path
 
 import numpy as np
 from mu2efastsim.paired import paired_ratio
+from hepsimkernels import ehelix
 
 FRAME_OFFSET = np.array([3904.0, 0.0, -7929.0])   # Mu2e = G4beamline + offset [mm]
 TREE = "VirtualDetector/Coll_01_DetIn"
@@ -101,48 +102,13 @@ def to_mu2e(x_g4bl):
     return np.asarray(x_g4bl, dtype=float) + FRAME_OFFSET
 
 
-def _helix_rhs(field, x, p, q):
-    """d(x, p, t)/dz in a static field, z as the independent variable (requires pz > 0)."""
-    b = field(x)
-    pz = p[:, 2]
-    dx = np.stack([p[:, 0] / pz, p[:, 1] / pz, np.ones_like(pz)], axis=1)
-    dp = (K_FIELD * q / pz)[:, None] * np.cross(p, b)
-    return dx, dp
-
-
 def helix_to_plane(x, p, t, pdg, z_target, field, step_mm=1.0, pz_floor=1.0):
-    """Carry states from their z to z_target through `field` (B[N,3] tesla from x[N,3] mm), vacuum, RK4 in z.
+    """Carry states from their z to z_target through `field` (B[N,3] tesla from x[N,3] mm), vacuum, RK4 in z
+    (hepsimkernels.ehelix.rk4_to_z with the species' charge and mass).
 
     Returns x, p, t at the plane and a bool `returned` for lanes whose pz fell below pz_floor [MeV/c] on the way
     (they would not reach the plane forward; the caller drops them and counts them)."""
-    x, p = np.array(x, dtype=float), np.array(p, dtype=float)
-    t = np.array(t, dtype=float)
-    q, m = charge(pdg), mass(pdg)
-    dz_total = z_target - x[:, 2]
-    if np.any(dz_total < 0):
-        raise ValueError("helix_to_plane carries states downstream only")
-    nstep = max(1, int(np.ceil(np.max(dz_total, initial=0.0) / step_mm)))
-    h = dz_total / nstep
-    returned = p[:, 2] < pz_floor
-    for _ in range(nstep):
-        live = ~returned
-        if not live.any():
-            break
-        xl, pl, hl, ql = x[live], p[live], h[live][:, None], q[live]
-        k1x, k1p = _helix_rhs(field, xl, pl, ql)
-        k2x, k2p = _helix_rhs(field, xl + 0.5 * hl * k1x, pl + 0.5 * hl * k1p, ql)
-        k3x, k3p = _helix_rhs(field, xl + 0.5 * hl * k2x, pl + 0.5 * hl * k2p, ql)
-        k4x, k4p = _helix_rhs(field, xl + hl * k3x, pl + hl * k3p, ql)
-        xn = xl + hl / 6.0 * (k1x + 2 * k2x + 2 * k3x + k4x)
-        pn = pl + hl / 6.0 * (k1p + 2 * k2p + 2 * k3p + k4p)
-        # |p| is conserved by the field: ds/dz = |p|/pz, trapezoidal in 1/pz (exact when pz is constant)
-        pabs = np.linalg.norm(pl, axis=1)
-        ds = hl[:, 0] * pabs * 0.5 * (1.0 / pl[:, 2] + 1.0 / np.maximum(pn[:, 2], pz_floor))
-        t[live] += ds * np.hypot(pabs, m[live]) / (pabs * C_MM_NS)
-        x[live], p[live] = xn, pn
-        returned[live] |= pn[:, 2] < pz_floor
-    x[:, 2] = np.where(returned, x[:, 2], z_target)
-    return x, p, t, returned
+    return ehelix.rk4_to_z(field, x, p, t, charge(pdg), mass(pdg), z_target, step_mm, pz_floor)
 
 
 def build(files, z_target, mode="translate", point=0, events=None, field=None, reader=read_plane):
