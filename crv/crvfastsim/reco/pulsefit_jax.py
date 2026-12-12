@@ -7,6 +7,7 @@ Every step mirrors pulsefit.py (which mirrors Offline MakeCrvRecoPulses), in the
 (dprec.FLOAT: float32 by default, float64 on request; crv/docs/device-precision.md):
   peak finder: a lax.scan over samples carrying (found, rising, peakStart, peakEnd) per waveform
   fit window: masked gathers instead of the stepwise monotonic walk
+  (both, with the near-threshold test, Gumbel shape and std::round, from scintfibrefastsim.backends.pulses_jax)
   fit: fixed-iteration Levenberg-Marquardt in Minuit's sine-mapped coordinates, then Gauss-Newton polish steps
   failed-fit rule, fallback values, rounded subtraction, failure propagation
 Outputs are dense [W, P] arrays plus a count per waveform; `to_flat` turns them into pulsefit's flat dict on the host.
@@ -22,6 +23,9 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 from jax import lax
+
+from scintfibrefastsim.backends.pulses_jax import find_peak as _peak, fit_window as _window, gumbel as _gumbel
+from scintfibrefastsim.backends.pulses_jax import near_peak as _near_peak, round_half_away as jnp_round_half_away
 
 from .pulsefit import E, PERIOD, RecoConfig
 from mu2efastsim import precision as dprec
@@ -39,76 +43,6 @@ KNOBS = ("min_adc_difference", "default_beta", "min_beta", "max_beta", "max_time
 def knobs_of(cfg):
     """The traced physics settings of a RecoConfig as float64 device scalars."""
     return {k: jnp.asarray(float(getattr(cfg, k)), dprec.FLOAT) for k in KNOBS}
-
-
-def _near_peak(y, valid, thr, edge):
-    yv = jnp.where(valid, y, -1e9)
-    pad = jnp.full((y.shape[0], 1), -1e9)
-    left = jnp.concatenate([pad, yv[:, :-1]], 1)
-    right = jnp.concatenate([yv[:, 1:], pad], 1)
-    return (valid & (yv >= left) & (yv > right) & (jnp.abs(yv - thr) <= edge)).any(1)
-
-
-def _gumbel(t, A, mu, b):
-    z = (t - mu) / b
-    return A * jnp.exp(-z - jnp.exp(-z))
-
-
-def _peak(y, n, start, active, min_adc, bound=None):
-    """One FindNextPeak for all rows: y [W,L], n/start [W] int, active [W] bool.
-
-    bound: None scans all L samples; a traced count scans only the first min(bound, L) (steps past every row's n change
-    nothing, so bound = max(n) gives the same result)."""
-    W, L = y.shape
-
-    def step(c, b):
-        found, rising, ps, pe, done = c
-        live = (~done) & (b > start) & (b < n) & (b >= 1)
-        prev = y[:, jnp.maximum(b - 1, 0)]
-        cur = y[:, b]
-        up = live & (prev < cur)
-        rising = rising | up
-        ps = jnp.where(up, b, ps)
-        pe = jnp.where(up, b, pe)
-        flat = live & (prev == cur) & rising
-        pe = jnp.where(flat, b, pe)
-        down = live & (prev > cur) & rising
-        ype = jnp.take_along_axis(y, pe[:, None], 1)[:, 0]
-        hit = down & (ype > min_adc)
-        found = found | hit
-        done = done | hit
-        rising = rising & ~(down & ~hit)
-        return (found, rising, ps, pe, done), None
-
-    z = jnp.zeros(W, bool)
-    zi = jnp.zeros(W, jnp.int64)
-    if bound is None:
-        (found, _, ps, pe, _), _ = lax.scan(step, (z, z, zi, zi, ~active), jnp.arange(L))
-    else:
-        found, _, ps, pe, _ = lax.fori_loop(jnp.int64(0), jnp.minimum(bound, L).astype(jnp.int64),
-                                            lambda b, c: step(c, b)[0], (z, z, zi, zi, ~active))
-    return found, ps, pe
-
-
-def _window(y, n, ps, pe, found, sb, sa):
-    """Fit window [fs, fe] of FindNextPeak, vectorised: monotonic run lengths before/after the peak, then trimming."""
-    W, L = y.shape
-    # before: i = ps-1 down to ps-sb while y[i] <= y[i+1]; also stops after i == 0
-    k_b = jnp.arange(1, sb + 1)[None, :]
-    ib = ps[:, None] - k_b
-    okb = (ib >= 0) & (jnp.take_along_axis(y, jnp.clip(ib, 0, L - 1), 1) <=
-                       jnp.take_along_axis(y, jnp.clip(ib + 1, 0, L - 1), 1))
-    runb = jnp.cumprod(okb, axis=1).sum(1)
-    fs = jnp.where(runb > 0, ps - runb, ps - 1)
-    k_a = jnp.arange(1, sa + 1)[None, :]
-    ia = pe[:, None] + k_a
-    oka = (ia < n[:, None]) & (jnp.take_along_axis(y, jnp.clip(ia - 1, 0, L - 1), 1) >=
-                               jnp.take_along_axis(y, jnp.clip(ia, 0, L - 1), 1))
-    runa = jnp.cumprod(oka, axis=1).sum(1)
-    fe = jnp.where(runa > 0, pe + runa, pe + 1)
-    fs = jnp.where(found & (ps - fs > 1), fs + 1, fs)
-    fe = jnp.where(found & (fe - pe > 1), fe - 1, fe)
-    return fs, fe
 
 
 def _to_ext(u, lo, hi):
@@ -291,11 +225,6 @@ class _Knobs:
     """Attribute access to the traced knob dict inside the kernel (cfg.min_beta etc., as in pulsefit.py)."""
     def __init__(self, d):
         self.__dict__.update(d)
-
-
-def jnp_round_half_away(x):
-    """std::round (jnp.round rounds half to even)."""
-    return jnp.sign(x) * jnp.floor(jnp.abs(x) + 0.5)
 
 
 def to_flat(dense):
