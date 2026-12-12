@@ -22,8 +22,14 @@ From: @BASE@
     find / -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 
 %test
+    # %test runs under /bin/sh without -e: stop at the first failing check, so a mismatch fails the build and apptainer test
+    set -e
+    head -3 /opt/mu2e-fastsim/VERSION
     python -c "import mu2efastsim, crvfastsim, crvfastsim.cli, crvfastsim.reco.chain_jax, jax; print('jax', jax.__version__)"
     python -c "import pyarrow, scipy, yaml, hependpoints; print('pyarrow', pyarrow.__version__)"
+    git --version
+    cd /opt/cry/data && sha256sum -c /opt/cry/DATA.sha256
+    python -c "from mu2efastsim import cry_tables; cry_tables.load(); print('device CRY table verified')"
     python - <<'EOF'
 import json, re, importlib.metadata as md
 pin = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*@\s*git\+\S+?@([0-9a-fA-F]{7,40})")
@@ -37,4 +43,3 @@ for line in open("/opt/mu2e-fastsim/core/ci/requirements.txt"):
         bad += have != want
 raise SystemExit(f"{bad} packages differ from their pins" if bad else 0)
 EOF
-    head -3 /opt/mu2e-fastsim/VERSION
