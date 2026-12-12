@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
+from hependpoints.gpugate import GpuGate
 from pydantic import BaseModel, Field, validate_call
 
 from . import approximations_doc, catalog
@@ -102,40 +103,19 @@ def describe_approximations(
 
 
 GPU_CAP_VAR = "FASTSIM_MCP_GPU_HOURS_CAP"
+_GATE = GpuGate(cap_var=GPU_CAP_VAR, approve_flag="allow_gpu")      # hependpoints.gpugate
 
 
 def gpu_hours_cap() -> float:
     """The most GPU-hours (at the jobs' wall-time limits) one tool call may request: ${GPU_CAP_VAR}, default 0 (GPU
     jobs off). A site setting, so an agent cannot raise it."""
-    raw = os.environ.get(GPU_CAP_VAR, "0") or "0"
-    try:
-        cap = float(raw)
-    except ValueError:
-        raise ValueError(f"{GPU_CAP_VAR}={raw!r} is not a number") from None
-    return cap if cap > 0 else 0.0
+    return _GATE.cap()
 
 
 def _gpu_guard(size: Dict[str, Any], allow_gpu: bool, dry_run: bool) -> Optional[ToolResult]:
     """None when a GPU request may go ahead; otherwise the reply that stops it (with the request size)."""
-    cap = gpu_hours_cap()
-    meta = {"gpu_request": size, "gpu_hours_cap": cap}
-    want = size["gpu_hours_requested"]
-    text = (f"{size['jobs']} GPU job(s) of {size['gpus_per_job']} {size['gpu_type']}, "
-            f"{want} GPU-h at the wall limits")
-    if size["gpu_hours_expected"]:
-        lo, hi = size["gpu_hours_expected"]
-        text += f", {lo}-{hi} GPU-h expected"
-    if cap == 0:
-        return ToolResult(status="error", metadata=meta,
-                          message=f"GPU jobs are off on this server ({GPU_CAP_VAR} unset or 0). Request: {text}.")
-    if want > cap:
-        return ToolResult(status="error", metadata=meta,
-                          message=f"request exceeds the configured cap of {cap} GPU-h ({GPU_CAP_VAR}): {text}.")
-    if not allow_gpu and not dry_run:
-        return ToolResult(status="needs_approval", metadata=meta,
-                          message=(f"not submitted: {text}. Get the user's approval for this request, then call "
-                                   "again with allow_gpu=true."))
-    return None
+    stop = _GATE.check(size, allow_gpu, dry_run)
+    return None if stop is None else ToolResult(status=stop.status, message=stop.message, metadata=stop.metadata)
 
 
 def _submit(name: str, request: Dict[str, Any], reqs: List[Dict[str, Any]], files: List[Dict[str, Any]],

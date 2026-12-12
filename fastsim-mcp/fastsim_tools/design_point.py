@@ -12,6 +12,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from hependpoints.gpugate import request_size
+
 BASE = "Offline/Mu2eG4/geom/geom_common.txt"          # the one base include the kit admits
 FORMAT = "offline_simpleconfig"
 RENDERER = "fastsim_tools.design_point.render_target/1"
@@ -209,18 +211,9 @@ def expected_minutes(stage_name: str, electrons: int, dtype: Optional[str], devi
 
 def gpu_request(jobs: List[Dict[str, Any]], gpus: int, minutes: int,
                 expected: Iterable[Optional[Tuple[float, float]]], gpu_type: str = "a100") -> Dict[str, Any]:
-    """The size of a GPU request: jobs, GPU-hours at the wall-time limits (the most it can use) and expected."""
-    exp = list(expected)
-    known = all(e is not None for e in exp)
-    return {
-        "jobs": len(jobs), "gpus_per_job": gpus, "gpu_type": gpu_type, "wall_limit_minutes_per_job": minutes,
-        "gpu_hours_requested": round(len(jobs) * gpus * minutes / 60, 2),
-        "gpu_hours_expected": ([round(sum(e[0] for e in exp) * gpus / 60, 2),
-                                round(sum(min(e[1], minutes) for e in exp) * gpus / 60, 2)] if known else None),
-        "expected_minutes_per_job": exp if known else None,
-        "basis": ("requested = jobs x GPUs x wall limit (the cap is checked against this); expected = the measured "
-                  "rates of the docs, queue not included" + ("" if known else "; not measured for this task")),
-    }
+    """The size of a GPU request: jobs, GPU-hours at the wall-time limits (the most it can use) and expected
+    (hependpoints.gpugate.request_size)."""
+    return request_size(jobs, gpus, minutes, expected, gpu_type)
 
 
 def summarise(stage: str, dtype: Optional[str], result: Mapping[str, Any]) -> Dict[str, Any]:

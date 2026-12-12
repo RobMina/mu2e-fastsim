@@ -69,14 +69,15 @@ the job ids, 120).
 
 ## Running it
 
-The server process is a kit host: it needs this checkout (core and beam), `mcp` and `pydantic`, and, for the compute
-tools, `hep-endpoints` (`pip install '.[kit]'`) and ssh access to the compute endpoint and the FNAL input host. Site
+The server process is a kit host: it needs this checkout (core and beam), `mcp`, `pydantic` and `hep-endpoints` (the
+server scaffold, the GPU gate, the detached worker and the endpoint adapters), and, for the compute tools, ssh access
+to the compute endpoint and the FNAL input host. Site
 settings (hosts, account, work areas, the image) come from the environment or a site file of `NAME=value` lines, as
 for every kit user (`site.env.example`). Discovery tools need none of it.
 
 ```bash
 cd fastsim-mcp
-python -m venv venv && venv/bin/pip install 'mcp[cli]>=1.27' 'pydantic>=2,<3' '.[kit]'
+python -m venv venv && venv/bin/pip install 'mcp[cli]>=1.27' 'pydantic>=2,<3' .
 venv/bin/python -m fastsim_mcp_server --site-env /path/to/site.env            # stdio
 venv/bin/python examples/smoke_client.py transcript.json \
   --point '{"name": "demo1", "electrons": 5000}' -- --site-env /path/to/site.env

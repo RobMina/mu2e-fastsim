@@ -7,14 +7,16 @@ name = "mu2e-fastsim-mcp"
 version = "0.1.0"
 description = "MCP server exposing the Mu2e fast simulation as agent tools"
 requires-python = ">=3.11"
+# hep-endpoints: the server scaffold (mcpserver), the GPU gate (gpugate), the detached worker (pointworker) and the
+# endpoint adapters of the kit host (run_design_point, job_status, fetch_outputs); same pin as core/pyproject.toml
 dependencies = [
     "mcp[cli]>=1.27",
     "pydantic>=2,<3",
+    "hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@291c0b7201654d2a2cffc16fb87225aaf8a5c3d2",
 ]
 
 [project.optional-dependencies]
-# the kit host: the endpoint adapters (run_design_point, job_status, fetch_outputs)
-kit = ["hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@291c0b7201654d2a2cffc16fb87225aaf8a5c3d2"]
+kit = []          # hep-endpoints is a base dependency now; kept so '.[kit]' still installs
 
 [tool.mcp-server]
 tool_modules = ["fastsim_tools"]

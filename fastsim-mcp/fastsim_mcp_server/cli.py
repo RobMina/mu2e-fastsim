@@ -3,42 +3,19 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
-import shlex
 import sys
 from pathlib import Path
 
-from .server import run_server
+from hependpoints import mcpserver as _mcpserver
 
-ASSIGN = re.compile(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+from .server import run_server
 
 
 def load_site_env(path: str | Path, environ=os.environ) -> list[str]:
-    """Set the plain ``NAME=value`` (or ``export NAME=value``) lines of a site file in ``environ``.
-
-    Comments and blank lines are skipped; a value is read as one shell word (quotes removed) with ``$NAME`` and
-    ``${NAME}`` of variables set earlier expanded. Anything else (commands, functions) is refused: the file is
-    configuration, not a script. Variables already set in the environment win, so an MCP client's ``env`` block
-    overrides the file. Returns the names it set."""
-    names = []
-    for n, line in enumerate(Path(path).expanduser().read_text().splitlines(), 1):
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        m = ASSIGN.match(line)
-        if m is None:
-            raise ValueError(f"{path}:{n}: not a NAME=value line")
-        name, raw = m.groups()
-        if name == "PYTHONPATH":   # read only at interpreter start: set it in the client's env instead
-            continue
-        words = shlex.split(raw, comments=True)
-        if len(words) > 1:
-            raise ValueError(f"{path}:{n}: value of {name} is more than one word")
-        value = words[0] if words else ""
-        value = re.sub(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", lambda k: environ.get(k.group(1), ""), value)
-        if not environ.get(name):
-            environ[name] = value
-            names.append(name)
-    return names
+    """Set the plain ``NAME=value`` (or ``export NAME=value``) lines of a site file in ``environ``
+    (hependpoints.mcpserver.load_site_env): commands are refused, the environment wins over the file and PYTHONPATH
+    (read only at interpreter start: set it in the client's env instead) is skipped. Returns the names it set."""
+    return _mcpserver.load_site_env(path, environ)
 
 
 def build_parser() -> argparse.ArgumentParser:
