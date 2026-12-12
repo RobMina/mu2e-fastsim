@@ -13,7 +13,7 @@ import json
 import os
 
 import numpy as np
-import pandas as pd
+from hepsimlib.capture import ancestry
 
 from mu2efastsim import plots
 
@@ -27,22 +27,15 @@ DEFAULT_COUNTERS = "Offline/Mu2eG4/geom/crv_counters_extracted_v04.txt"
 
 
 def primary_of(parts):
-    """For every particle row, the key and pdg of its primary ancestor (same event); -1 where the chain breaks."""
+    """For every particle row, the key and pdg of its primary ancestor (same event); -1 where the chain breaks.
+
+    The genealogy is hepsimlib.capture.ancestry (a parent that is not in the table makes a primary)."""
     p = parts[tables.KEY + ["key", "parent", "pdg"]].copy()
     p["uid"] = np.arange(len(p))
-    lut = p.set_index(tables.KEY + ["key"]).uid
-    par_uid = lut.reindex(pd.MultiIndex.from_frame(p[tables.KEY + ["parent"]])).to_numpy()
-    par_uid = np.where(np.isnan(par_uid), -1, par_uid).astype(np.int64)
-    cur = np.arange(len(p))
-    for _ in range(MAX_DEPTH):
-        nxt = par_uid[cur]
-        step = nxt >= 0
-        if not step.any():
-            break
-        cur = np.where(step, nxt, cur)
-    is_root = par_uid[cur] < 0
-    p["prim_key"] = np.where(is_root, p.key.to_numpy()[cur], -1)
-    p["prim_pdg"] = np.where(is_root, p.pdg.to_numpy()[cur], 0)
+    top = ancestry.root_rows(ancestry.parent_rows(p, tables.KEY, track="key"), MAX_DEPTH)
+    is_root = top >= 0
+    p["prim_key"] = np.where(is_root, p.key.to_numpy()[top], -1)
+    p["prim_pdg"] = np.where(is_root, p.pdg.to_numpy()[top], 0)
     return p
 
 

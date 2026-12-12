@@ -67,8 +67,8 @@ More: [`docs/running.md`](docs/running.md) (install, input verification, the kit
 | `mu2efastsim/precision.py` | device float of the JAX kernels (`MU2EFS_DEVICE_FLOAT`), scoped to registered modules and `precision.jit` kernels |
 | `mu2efastsim/determinism.py` | GPU run-to-run determinism: appends `--xla_gpu_autotune_level=0` to `XLA_FLAGS` when the package is imported (`MU2EFS_DEVICE_DETERMINISTIC=0` turns it off) |
 | `mu2efastsim/devloops.py` | GPU command-buffer settings per workflow: device-side loops (`--xla_gpu_enable_command_buffer=+CONDITIONAL,+WHILE`) and concurrent graph regions (`--xla_gpu_graph_enable_concurrent_region=true`); at import only forced values (`=1`) are appended; `select(workflow, loops, concurrency)` (from `mu2efastsim.bench --workflow`, `beamfastsim.cetracker` W2, `beamfastsim.tsdevice` W1, `mixing.device_backend` W6) sets both from `WORKFLOWS` (measured rates in the module docstring) before the first JAX backend; `CE_CHAIN` (W2-W4) never gets both on |
-| `mu2efastsim/site.py`, `inputs.py` | site configuration from the environment; input manifest check and fetch |
-| `mu2efastsim/testing.py`, `testselect.py`, `ci/` | shared pytest hooks, the site-path checker, test selection, CI pins and helpers |
+| `mu2efastsim/site.py`, `inputs.py` | site configuration from the environment; input manifest check and fetch (hep-simlib's `hepsimlib.library.inputs` under the Mu2e command name) |
+| `mu2efastsim/testing.py`, `testselect.py`, `ci/` | shared pytest hooks, the site-path checker, test selection (hep-simlib's `hepsimlib.testing.select` under the Mu2e command name), CI pins and helpers |
 | `uva/`, `aurora/`, `iri/`, `eaf/` | endpoint job scripts (UVA Slurm, ALCF Aurora, ALCF Polaris IRI, Fermilab EAF) |
 | `tests/` | pytest suite |
 
