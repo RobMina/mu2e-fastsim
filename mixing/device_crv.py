@@ -19,10 +19,13 @@ CAPACITIES = ("substeps", "photons", "thermal", "ct1", "ct2", "ct3", "pixel_shor
               "waveform_samples", "digis", "reco_waveforms", "reco_samples", "pulse_rounds",
               "coinc_hits", "coinc_combinations")
 OPTIONS = {"waveform": ("dense", "scatter"), "digi_starts": ("dense", "rows"), "pulse_scan": ("dense", "bounded"),
-           "thermal_counters": ("all", "hit")}
+           "thermal_counters": ("all", "hit"), "cluster_fields": ("off", "on")}
 # the default of each option: the exact restructures (digi_starts "rows", pulse_scan "bounded") are on, "dense" stays
 # selectable as their equality reference; waveform "dense" and thermal_counters "all" (no approximation) as before
-DEFAULTS = {"waveform": "dense", "digi_starts": "rows", "pulse_scan": "bounded", "thermal_counters": "all"}
+# cluster_fields "on" adds the member-derived columns a deadtime ladder reads (tstart, tend, nhits, pe_layer, pe_side);
+# "off" (default) leaves the program and its outputs as they were
+DEFAULTS = {"waveform": "dense", "digi_starts": "rows", "pulse_scan": "bounded", "thermal_counters": "all",
+            "cluster_fields": "off"}
 STEP_FLOATS = ("edep", "x0", "y0", "z0", "x1", "y1", "z1", "px0", "py0", "pz0", "p1", "len")
 PERIOD = 1695.0
 
@@ -48,6 +51,20 @@ def _step_gate(t0, t1, mc, lo=200.0, hi=1500.0):
     a, b = _fold(t0 + mc), _fold(t1 + mc)
     return (jnp.isfinite(t0) & jnp.isfinite(t1) &
             ~(((a < lo - 100) & (b < lo - 100)) | ((a > hi) & (b > hi)) | ((a > hi) & (b < lo - 100))))
+
+
+def _member_fields(label, layer, side, pe):
+    """Per root hit of a find_dense row [G, H]: member count, PE per layer [G*H, 4] and per layer and side [G*H, 8]
+    (index layer * 2 + side, as EventNtuple sidePEsPerLayer), summed over the hits labelled with that root. pe: the
+    pulses' own PE (as the host coincidence table sums them), not the finder's compensated PE."""
+    G, H = label.shape
+    target = jnp.where(label >= 0, label, H)
+    g = jnp.arange(G)[:, None]
+    nhits = jnp.zeros((G, H), jnp.int64).at[g, target].add(1, mode="drop")
+    pe_layer = jnp.zeros((G, H, CO.N_LAYERS), pe.dtype).at[g, target, layer].add(pe, mode="drop")
+    pe_side = jnp.zeros((G, H, 2 * CO.N_LAYERS), pe.dtype).at[g, target, layer * 2 + side].add(pe, mode="drop")
+    return dict(nhits=nhits.ravel(), pe_layer=pe_layer.reshape(G * H, CO.N_LAYERS),
+                pe_side=pe_side.reshape(G * H, 2 * CO.N_LAYERS))
 
 
 def _groups(new, mask):
@@ -142,6 +159,7 @@ class Adapter:
     pulse_mode: str = "bounded"
     thermal_mode: str = "all"
     coinc_tiers: tuple = ()
+    cluster_fields: str = "off"
     kind: str = "physics"
     support: tuple = ("crv_digis", "crv_reco")
 
@@ -156,6 +174,7 @@ class Adapter:
                     **({"pulse_scan": self.pulse_mode} if self.pulse_mode != "dense" else {}),
                     **({"thermal_counters": self.thermal_mode} if self.thermal_mode != "all" else {}),
                     **({"coinc_tiers": [list(t) for t in self.coinc_tiers]} if self.coinc_tiers else {}),
+                    **({"cluster_fields": self.cluster_fields} if self.cluster_fields != "off" else {}),
                     unsupported=["traps", "NZS", "background", "fused response"],
                     validation="local kernel/packing tests; no production closure or memory qualification")
 
@@ -414,6 +433,15 @@ class Adapter:
                          crv_pulse_rounds=jnp.any((n > 0) & p["rounds_exhausted"]),
                          crv_pulse_window=jnp.any((n > 0) & p["window_overflow"]))
 
+    def _fields(self, result, args, pulse_pe, reference):
+        """The optional ladder columns of one find_dense call (cluster_fields "on"), else none. Start and end are the
+        earliest and latest member hit times, in absolute time like the cluster time."""
+        if self.cluster_fields != "on":
+            return {}
+        shift = reference[:, None] if dprec.SINGLE else 0.
+        return dict(tstart=(result["start"] + shift).ravel(), tend=(result["end"] + shift).ravel(),
+                    **_member_fields(result["label"], args["layer"], args["side"], pulse_pe()))
+
     def clusters(self, p, timing, assets, report=False):
         """Pack event/type groups on device and call the physical coincidence kernel."""
         if self.coinc_tiers:
@@ -456,7 +484,8 @@ class Adapter:
             outputs.append(dict(mask=(result["root"] & timing["event_mask"][:, None]).ravel(),
                     ev=jnp.repeat(jnp.arange(B), H), sectortype=jnp.full(B * H, stype, jnp.int64),
                     pe=result["pe"].ravel(), time=time.ravel(), poscalc=result["poscalc"].ravel(),
-                    x=position[:, 0], y=position[:, 1], z=position[:, 2]))
+                    x=position[:, 0], y=position[:, 1], z=position[:, 2],
+                    **self._fields(result, args, lambda: dense(p["pe"]), reference)))
         out = {name: jnp.concatenate([o[name] for o in outputs]) for name in outputs[0]}
         if report:
             out["usage"] = {"coinc_hits": hits_used}
@@ -525,7 +554,8 @@ class Adapter:
                                   rank=jnp.tile(jnp.arange(H, dtype=jnp.int64), G),
                                   sectortype=jnp.full(G * H, stype, jnp.int64),
                                   pe=result["pe"].ravel(), time=time.ravel(), poscalc=result["poscalc"].ravel(),
-                                  x=position[:, 0], y=position[:, 1], z=position[:, 2]))
+                                  x=position[:, 0], y=position[:, 1], z=position[:, 2],
+                                  **self._fields(result, args, lambda: dense(p["pe"]), reference)))
             part = {name: jnp.concatenate([q[name] for q in parts]) for name in parts[0]}
             # the single buffer's order: clusters by (event, rank of the root hit), empty rows after
             size = part["mask"].size
@@ -579,6 +609,9 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     "rows" (digi starts listed from the rows that hold one, and the scatter synthesis' gated scan stops at the longest
     waveform) and `pulse_scan` "bounded" (pulse-fit peak scans stop at the longest reco waveform, rounds stop once no
     waveform found a pulse).
+    Optional outputs: `cluster_fields` "on" adds to the clusters the columns a deadtime ladder reads: tstart and tend
+    (earliest and latest member hit time), nhits (members), pe_layer [n, 4] and pe_side [n, 8] (members' pulse PE per
+    layer, and per layer and side); "off" (default) computes and returns none of them.
     Approximation (on in the W6 default capacity file; the code default stays "all"): `thermal_counters` "hit" draws SiPM thermal noise (dark counts) only on the four SiPMs of
     the counters that have an in-window step in the event, instead of on every SiPM ("all", default). A counter with
     no step then has no thermal hits; with the Run 1A conditions such counters carried no digi in real mixed batches.
@@ -717,4 +750,5 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     return Adapter(assets, cap, tuple(blocks), tuple(statics),
                    tuple((int(t), p.ld, p.ns, p.uniform) for t, p in params.items()),
                    cfg, w, pcfg, fcfg, geom.nbars, len(ufeb), pmap.shape[1], options["waveform"],
-                   options["digi_starts"], options["pulse_scan"], options["thermal_counters"], tiers or ())
+                   options["digi_starts"], options["pulse_scan"], options["thermal_counters"], tiers or (),
+                   options["cluster_fields"])
