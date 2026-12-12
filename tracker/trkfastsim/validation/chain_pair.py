@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 from hepsimbench.paired import batch_var, paired_hist as _paired_hist
+from hepsimbench.stats import floor_threshold
 
 
 def _shards(report):
@@ -68,7 +69,7 @@ def compare(ref, cand, null=None, min_count=20):
         out["null"] = {"backends": rc["backends"], "seed": rc["seed"], "counts": paired_counts(a, c, names),
                        "hists": {h: paired_hist(a, c, h, min_count) for h in hists}}
         out["flags"] = sorted(h for h in hists if out["hists"][h]["chi2_ndf"] >
-                              max(2.0, 3.0 * out["null"]["hists"][h]["chi2_ndf"]))
+                              floor_threshold(out["null"]["hists"][h]["chi2_ndf"]))
     return out
 
 
