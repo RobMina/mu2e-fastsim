@@ -156,6 +156,23 @@ def attach_below(muons, cfg, dg0, cache_dir=None, log=None):
     return muons
 
 
+def _cut_below(muons, cfg, dg0, placed, cache_dir=None):
+    """(muons, info) for scoring a placed variant: with below-plane replicas and a placement that cuts the fixed
+    shielding back (Placed.notch_cuts, offset_ends notch), the muons with the replicas of the cut world
+    (below_cuts.build_cut_replicas: the muons the cuts can change carried again) and what was redone; else the muons
+    as they are and None. Mode "range" has no cut world: refused rather than scored in shielding the design removed."""
+    cuts = getattr(placed, "notch_cuts", ())
+    if cfg.below is None or not cuts:
+        return muons, None
+    if cfg.below.mode != "replicas":
+        raise NotImplementedError("below mode 'range' with offset_ends notch: the straight-line world is not cut back; "
+                                  "use below replicas (> 0)")
+    from . import below_cuts as BC
+    cache_dir = cache_dir or os.environ.get("CRVFS_BELOW_CACHE")
+    rep, info = BC.build_cut_replicas(muons, cfg.below, dg0, cuts, cache_dir, base=muons.get("below"))
+    return dict(muons, below=rep), info
+
+
 def proxy_entry_t(origin, direction, proxy=PROXY):
     """Path parameter where each line enters the proxy cylinder (inf for lines that miss it)."""
     o = np.asarray(origin, np.float64) - [proxy["x"], proxy["y"], 0.0]
@@ -535,7 +552,10 @@ def evaluate_placed(design, muons, ctx=None, cfg=FomConfig(), calibration=None, 
         dg = L.build(design, v.text, yields, v.layout)
         parent = {n: L.parent_of(n, stock) for n in dg.sector_names}
         ctx_v, groups = _with_fillers(ctx, cfg, dg.sector_names, parent)
-        r = _score(design, dg, dg0, muons, ctx_v, cfg, calibration, dtype, ts, groups=groups, parent=parent)
+        mu_v, cut_info = _cut_below(muons, cfg, dg0, v)
+        r = _score(design, dg, dg0, mu_v, ctx_v, cfg, calibration, dtype, ts, groups=groups, parent=parent)
+        if cut_info is not None:
+            r["below_cuts"] = cut_info
         r["placement"] = dict(v.summary(), shield_overlay=v.shield_overlay())
         r["deadtime_shield_uncalibrated"] = bool(v.shield_modified)
         results.append((v, r))
