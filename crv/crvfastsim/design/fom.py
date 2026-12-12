@@ -128,10 +128,10 @@ class FomConfig:
     below: object = None   # below.BelowConfig: material between the MSC plane and the bars (the stock tier-1 chain:
                            # straggled loss, range-out, Highland at material centroids) as replica tracks of the
                            # affected muons; None = straight lines from the MSC plane (no material below it)
-    crossings_backend: str = "auto"    # bar crossings of the lines and replica segments: "numpy"
-                                       # (veto.sector_crossings), "jax" (segments_jax: slab and window on the
-                                       # device; the same rows) or "auto" (jax for replicas when installed, numpy
-                                       # for lines)
+    crossings_backend: str = "auto"    # bar, absorber and sheet crossings of the lines and replica segments:
+                                       # "numpy" (veto.sector_crossings, veto._paths), "jax" (segments_jax: slab
+                                       # and window on the device; the same rows) or "auto" (jax for replicas when
+                                       # installed, numpy for lines)
     time_window_backend: str = "auto"  # the time window's samples and window search (veto.time_window_factor):
                                        # "jax" (timewindow_jax: equal to "numpy" up to float rounding, about 2x
                                        # (lines) to 4x (replicas) faster), "numpy", or "auto" (jax when installed)
@@ -154,6 +154,23 @@ def attach_below(muons, cfg, dg0, cache_dir=None, log=None):
     else:
         raise ValueError(f"below mode {cfg.below.mode!r}: expected 'range' or 'replicas'")
     return muons
+
+
+def _cut_below(muons, cfg, dg0, placed, cache_dir=None):
+    """(muons, info) for scoring a placed variant: with below-plane replicas and a placement that cuts the fixed
+    shielding back (Placed.notch_cuts, offset_ends notch), the muons with the replicas of the cut world
+    (below_cuts.build_cut_replicas: the muons the cuts can change carried again) and what was redone; else the muons
+    as they are and None. Mode "range" has no cut world: refused rather than scored in shielding the design removed."""
+    cuts = getattr(placed, "notch_cuts", ())
+    if cfg.below is None or not cuts:
+        return muons, None
+    if cfg.below.mode != "replicas":
+        raise NotImplementedError("below mode 'range' with offset_ends notch: the straight-line world is not cut back; "
+                                  "use below replicas (> 0)")
+    from . import below_cuts as BC
+    cache_dir = cache_dir or os.environ.get("CRVFS_BELOW_CACHE")
+    rep, info = BC.build_cut_replicas(muons, cfg.below, dg0, cuts, cache_dir, base=muons.get("below"))
+    return dict(muons, below=rep), info
 
 
 def proxy_entry_t(origin, direction, proxy=PROXY):
@@ -535,7 +552,10 @@ def evaluate_placed(design, muons, ctx=None, cfg=FomConfig(), calibration=None, 
         dg = L.build(design, v.text, yields, v.layout)
         parent = {n: L.parent_of(n, stock) for n in dg.sector_names}
         ctx_v, groups = _with_fillers(ctx, cfg, dg.sector_names, parent)
-        r = _score(design, dg, dg0, muons, ctx_v, cfg, calibration, dtype, ts, groups=groups, parent=parent)
+        mu_v, cut_info = _cut_below(muons, cfg, dg0, v)
+        r = _score(design, dg, dg0, mu_v, ctx_v, cfg, calibration, dtype, ts, groups=groups, parent=parent)
+        if cut_info is not None:
+            r["below_cuts"] = cut_info
         r["placement"] = dict(v.summary(), shield_overlay=v.shield_overlay())
         r["deadtime_shield_uncalibrated"] = bool(v.shield_modified)
         results.append((v, r))
@@ -585,7 +605,8 @@ def _block_scores(dg, muons, ctx, cfg, dtype, groups, thr, k, parent=None):
     from . import below as BL
     tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
     idx, pos = BL.crossings(dg, tv, dtype, cfg.crossings_backend)
-    rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range)   # the stack: rows reached, sub-tracks
+    rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range,
+                         cfg.crossings_backend, dtype)   # the stack: rows reached, sub-tracks
     idx_u = idx[rc.uniq]
     lines = muons if tv.straight else dict(origin=tv.origin, direction=tv.direction)
     pe_idx = np.stack([np.arange(len(idx_u)), idx_u[:, 1]], 1)    # light per reached row at its own |p|

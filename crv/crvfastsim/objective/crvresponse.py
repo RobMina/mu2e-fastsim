@@ -19,9 +19,10 @@ in units of the half length; side 0 is the low end):
                                                                                                 [thermal rate, crosstalk]
 Objective (objective()): per histogram a size-free shape distance, the triangular discrimination
 D = sum_i (p_i - q_i)^2 / (p_i + q_i) of the two parent shapes p (candidate) and q (reference), estimated from the
-counts a, b (entries A, B) with the Poisson bias removed from the numerator: (a/A - b/B)^2 - a/A^2 - b/B^2. D does not
-depend on A or B (the ROOT Chi2Test UU chi2/ndf it replaces grew with the sample size, and its bins where one sample
-is nearly empty scaled with A/B). It is quoted on the chi2/ndf scale of two N0-entry histograms, chi2ndf = 1 + N0 D/ndf
+counts a, b (entries A, B) with the multinomial sampling bias removed from the numerator:
+(p^ - q^)^2 - p^ (1 - p^)/(A - 1) - q^ (1 - q^)/(B - 1), p^ = a/A, q^ = b/B, A - 1 and B - 1 floored at 1
+(hepsimbench.stats.tri_disc). D does not depend on A or B (the ROOT Chi2Test UU chi2/ndf it replaces grew with the
+sample size, and its bins where one sample is nearly empty scaled with A/B). It is quoted on the chi2/ndf scale of two N0-entry histograms, chi2ndf = 1 + N0 D/ndf
 (1 = identical shapes; noise can take it below 1). sigma is its statistical noise from Poisson resampling of the
 candidate (sigma: the obs_noise a BO needs) and of the reference (sigma_ref: common to every BO point, a
 bias rather than point-to-point noise; large only when the reference histogram is small). Per slot,
@@ -37,6 +38,7 @@ import os
 
 import awkward as ak
 import numpy as np
+from hepsimbench.stats import chi2_uu, tri_disc
 
 from . import bars as G
 from . import crvline as CL
@@ -290,30 +292,14 @@ def merge_states(states):
     return T
 
 
-def chi2_shape(a, b):
-    """Two-sample homogeneity chi2 of unweighted histograms (ROOT Chi2Test "UU"): sum over bins filled in either of
-    (sqrt(B/A) a - sqrt(A/B) b)^2 / (a + b); a bin empty in one sample is bounded by the other's statistics, so a
-    large reference does not inflate it. Returns (chi2, ndf)."""
-    a, b = np.asarray(a, float).ravel(), np.asarray(b, float).ravel()
-    A, B = a.sum(), b.sum()
-    if A <= 0 or B <= 0:
-        return 0.0, 0
-    m = (a + b) > 0
-    num = (np.sqrt(B / A) * a[m] - np.sqrt(A / B) * b[m]) ** 2
-    return float((num / (a[m] + b[m])).sum()), int(m.sum() - 1)
+chi2_shape = chi2_uu        # ROOT Chi2Test "UU" two-sample chi2 (hepsimbench.stats.chi2_uu), returns (chi2, ndf)
 
 
 N_BOOT = 64                           # Poisson resamplings of the candidate for sigma
 
 
-def tri_disc(a, b):
-    """Bias-corrected triangular discrimination of count arrays a [..., n], b [n]; returns D^ per leading index."""
-    a, b = np.asarray(a, float), np.asarray(b, float)
-    A, B = a.sum(-1, keepdims=True), b.sum()
-    pa, qb = a / A, b / B
-    den = pa + qb
-    num = (pa - qb) ** 2 - a / A ** 2 - b / B ** 2
-    return np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0).sum(-1)
+# tri_disc: the bias-corrected triangular discrimination of hepsimbench.stats (a [..., n] vs b [n], one value per
+# leading index), with the multinomial bias correction p (1 - p) / (A - 1) of each unit-normalised shape.
 
 
 def shape_term(a, b, n0=N0, rng=None):
