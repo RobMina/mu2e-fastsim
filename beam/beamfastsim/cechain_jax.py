@@ -117,6 +117,11 @@ def _lane_tables(layout, g):
     return SJ.LaneTables(tab, mc_type(*g["lt_mc"]), *g["lt_rows"])
 
 
+# command-buffer types of device_loop=True: XLA's GPU defaults plus loops and conditionals (a per-program option takes
+# the full list; the "+WHILE" form is XLA_FLAGS syntax only)
+DEVICE_LOOP_TYPES = "FUSION,CUBLAS,CUBLASLT,CUSTOM_CALL,CUDNN,DYNAMIC_SLICE_FUSION,DYNAMIC_SLICE_COPY_FUSION,WHILE,CONDITIONAL"
+
+
 def _run_options(device_loop=None):
     """Compiler options of the transport loop. With device loops and concurrent graph regions both on in XLA_FLAGS
     (a process that set them itself instead of selecting a CE-chain workflow, devloops.select), the loop waits
@@ -127,7 +132,7 @@ def _run_options(device_loop=None):
     if jax.default_backend() != "gpu":
         return None
     if device_loop:
-        return {"xla_gpu_enable_command_buffer": "+WHILE,+CONDITIONAL", "xla_gpu_graph_enable_concurrent_region": False}
+        return {"xla_gpu_enable_command_buffer": DEVICE_LOOP_TYPES, "xla_gpu_graph_enable_concurrent_region": False}
     if not devloops.loops_with_concurrency():
         return None
     warnings.warn("cechain_jax: device loops and concurrent graph regions are both on (XLA_FLAGS); the transport "
