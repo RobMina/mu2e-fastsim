@@ -231,6 +231,43 @@ def test_time_clusters_match_the_transcription(precision, tmp_path):
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_pair_lanes_give_the_same_clusters(precision, tmp_path, monkeypatch):
+    """The gathered clusters one per mapped step (the CPU default), three per step and all at once (vmapped: the GPU
+    default) give bit-identical clusters in the pairs and compact paths; the backend default is 1 on a CPU and all of
+    them elsewhere."""
+    jax = pytest.importorskip("jax")
+    from trigger.device import timecluster as TC
+    _, dnets = _nets(tmp_path)
+    m = {**TCF, "MinKeepHitMVA": 0.45, "MinAddHitMVA": 0.55}
+    ft = np.float64 if precision == "float64" else np.float32
+    evs = _events()
+    ph, cl = _arrays(evs, ft)
+    ss = [{**TC.settings(m, pitch=p), "order": True} for p in PITCHES]
+    jax.config.update("jax_enable_x64", precision == "float64")
+    E = len(evs)
+    cl = _cl_pack(cl)
+    res = {}
+    for lanes in (1, 3, 10 ** 6):
+        monkeypatch.setattr(TC, "LANES", lanes)
+        pairs = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi_pairs(p, ss, dnets[0], 2 * E,
+                                                                                 _cl_unpack(c), dnets[1]))(ph, cl))
+        cand = jax.jit(lambda p, c: TC.candidates(p, ss[0], _cl_unpack(c)))(ph, cl)
+        comp = jax.device_get(jax.jit(lambda c_: TC.refine_pairs(*c_, ss[0], dnets[0], E * 4, dnets[1]))(cand))
+        res[lanes] = pairs + [comp]
+    for lanes in (3, 10 ** 6):
+        for a, b in zip(res[1], res[lanes]):
+            assert a.keys() == b.keys()
+            for k in a:
+                x, y = np.asarray(a[k]), np.asarray(b[k])
+                assert x.dtype == y.dtype and x.shape == y.shape and x.tobytes() == y.tobytes(), (lanes, k)
+    assert sum(int(np.asarray(r["valid"]).sum()) for r in res[1]) >= 12
+    monkeypatch.setattr(TC, "LANES", None)
+    assert TC._lanes(7) == (1 if jax.default_backend() == "cpu" else 7)
+    monkeypatch.setattr(TC, "LANES", 0)
+    assert TC._lanes(7) == 1
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_weighted_p_square_median_matches_the_transcription(precision):
     """boost's weighted P^2 median on the device equals the transcription's for 1..60 float samples with integer
     weights, with and without a final double sample of weight 10 (the calo cog)."""
