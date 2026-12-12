@@ -46,3 +46,12 @@ def test_diff_reports_changed_elements(tmp_path, capsys):
     row = json.loads(capsys.readouterr().out)["stages"]["digis"]
     assert list(row) == ["0|volt"] and row["0|volt"]["changed"] == 1
     assert row["0|volt"]["max_abs"] == pytest.approx(2 ** -52)
+
+
+def test_compare_refuses_records_of_another_digest_version(tmp_path):
+    same = {"stages": {"digis": [{"adc": "h1"}]}}
+    (tmp_path / "old.json").write_text(json.dumps({"passes": {"22#0": same}}))                  # before digest_version
+    (tmp_path / "new.json").write_text(json.dumps({"digest_version": ci.DIGEST_VERSION, "passes": {"22#0": same}}))
+    with pytest.raises(SystemExit, match="digest version"):
+        ci.compare(argparse.Namespace(a=str(tmp_path / "old.json"), b=str(tmp_path / "new.json")))
+    assert ci.digest(np.arange(3), "a") != ci.digest(np.arange(3), "b")                           # the name is hashed

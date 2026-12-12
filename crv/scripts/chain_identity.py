@@ -11,7 +11,6 @@ in one process; `--dump DIR` also saves every stage output as .npz for `diff`.
 """
 import argparse
 import functools
-import hashlib
 import json
 import sys
 from pathlib import Path
@@ -19,7 +18,9 @@ from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+from hepsimlib.library.hashing import array_hash
 
+DIGEST_VERSION = 2   # 2: hepsimlib.library.hashing.array_hash of (column name, array); records without it are 1
 STAGES = ("transport", "tier1b", "photons", "sipm", "charges", "digis", "reco_waveforms", "clusters")
 
 
@@ -46,11 +47,9 @@ def columns(obj, prefix=""):
     return out
 
 
-def digest(a):
-    a = np.ascontiguousarray(a)
-    h = hashlib.sha256(f"{a.dtype.str}{a.shape}".encode())
-    h.update(a.tobytes())
-    return h.hexdigest()
+def digest(a, name=""):
+    """hepsimlib.library.hashing.array_hash of one column: its name, dtype, shape and bytes."""
+    return array_hash(name, a)
 
 
 def run(a):
@@ -67,7 +66,7 @@ def run(a):
         def call(*args, **kw):
             out = f(*args, **kw)
             cols = columns(pick(out))
-            current.setdefault(stage, []).append({k: digest(v) for k, v in cols.items()})
+            current.setdefault(stage, []).append({k: digest(v, k) for k, v in cols.items()})
             if a.dump:
                 dumps.setdefault(stage, []).append(cols)
             return out
@@ -111,7 +110,7 @@ def run(a):
         for p in patches:
             p.stop()
     with open(a.out, "x") as f:
-        json.dump({"args": vars(a), "passes": record}, f, indent=1)
+        json.dump({"digest_version": DIGEST_VERSION, "args": vars(a), "passes": record}, f, indent=1)
 
 
 def _changed(x, y):
@@ -127,7 +126,11 @@ def compare(a):
         x = {t: p[t.split("#")[0] + "#0"] for t in p if not t.endswith("#0")}
         y = {t: p[t] for t in x}
     else:
-        x, y = (json.loads(Path(p).read_text())["passes"] for p in (a.a, a.b))
+        ra, rb = (json.loads(Path(p).read_text()) for p in (a.a, a.b))
+        va, vb = (r.get("digest_version", 1) for r in (ra, rb))
+        if va != vb:
+            raise SystemExit(f"{a.a} has digest version {va}, {a.b} {vb}: rerun the older one with this script")
+        x, y = ra["passes"], rb["passes"]
     rows, first = {}, {}
     for t in sorted(set(x) | set(y)):
         if t not in x or t not in y:
