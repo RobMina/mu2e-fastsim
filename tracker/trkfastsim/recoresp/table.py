@@ -52,15 +52,18 @@ domain_counts() counts the entries outside the bins and the entries served by a 
 from pathlib import Path
 
 import numpy as np
+from hepsimlib import response as HR
 
 from mu2efastsim.library import axes as LA
 from mu2efastsim.library import store as LS
 from mu2efastsim.library.domain import DomainCounter
+from mu2efastsim.library.hashing import file_sha256 as _sha256
+from mu2efastsim.library.registry import Registry, RegistryError
 
 KB = 0.299792458
 NROW_EDGES = (0, 10, 14, 16, 18, 20, 22, 24, 26, 28, 30, 35, 40, 45, 50, 60, 80, 120, 1_000_000)
 TANDIP_EDGES = (-1e9, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.9, 1.0, 1.1, 1e9)
-NQ = 129                                     # inverse-CDF nodes
+NQ = HR.NQ                                   # inverse-CDF nodes (129)
 RES = ("dp", "dtandip", "dd0", "drmax")      # residuals reco - truth
 QUAL = ("fitcon", "chi2ndf", "nactive")      # fit-quality outputs
 EXTRA = ("dt0",)                             # drawn on their own (outside the copula): t0 at the front - entry time
@@ -68,12 +71,14 @@ TIME_EDGES = (0.0, 150.0, 175.0, 200.0, 210.0, 220.0, 230.0, 240.0, 250.0, 275.0
 T_PLATEAU = 300.0       # entry times from here on are past the digitisation-window turn-on
 CE_CUTS = dict(tandip=(0.5774, 1.0), d0=(-80.0, 105.0), rmax=(450.0, 680.0), fitcon=1e-3)
 POOL_MAX = 20000        # pools=True: largest stored pool per bin (merged bins keep a subsample)
-POOL_SEED = 20261109
+POOL_SEED = HR.POOL_SEED                      # 20261109
 
-
-def qnodes(nq=NQ):
-    """Probabilities of the inverse-CDF nodes: 0.5 (1 - cos(pi k / (nq - 1))), denser in both tails."""
-    return 0.5 * (1.0 - np.cos(np.pi * np.arange(nq) / (nq - 1)))
+# The inverse CDFs, the Gaussian copula and the pool and knob mixing are hepsimlib.response's (ported from here).
+qnodes = HR.qnodes
+_icdf = HR.icdf
+_normal_scores = HR.normal_scores
+_copula = HR.copula
+_node = HR.node
 
 
 def entry_truth(x, p, axis_xy, bz, q=-1.0):
@@ -87,32 +92,6 @@ def entry_truth(x, p, axis_xy, bz, q=-1.0):
     cy = x[:, 1] - axis_xy[1] - s * R * p[:, 0] / ptn
     rc = np.hypot(cx, cy)
     return np.linalg.norm(p, axis=1), p[:, 2] / ptn, np.abs(rc - R), rc + R
-
-
-def _icdf(v, nq=NQ):
-    """Inverse CDF of the sample v at qnodes (linear between the order statistics at (i - 0.5) / m, clamped)."""
-    v = np.sort(np.asarray(v, float))
-    m = len(v)
-    pp = (np.arange(m) + 0.5) / m
-    return np.interp(qnodes(nq), pp, v)
-
-
-def _normal_scores(v):
-    from scipy.special import ndtri
-    r = np.argsort(np.argsort(v, kind="stable"), kind="stable")
-    return ndtri((r + 0.5) / len(v))
-
-
-def _copula(rows):
-    """Cholesky factor of the correlation of the normal scores of the columns of rows [m, K] (ridge 1e-6)."""
-    K = rows.shape[1]
-    if len(rows) < 3:
-        return np.eye(K)
-    z = np.stack([_normal_scores(rows[:, k]) for k in range(K)], 1)
-    c = np.corrcoef(z, rowvar=False)
-    c = np.where(np.isfinite(c), c, 0.0)
-    np.fill_diagonal(c, 1.0)
-    return np.linalg.cholesky(c + 1e-6 * np.eye(K))
 
 
 def build(df, nrow_edges=NROW_EDGES, tandip_edges=TANDIP_EDGES, min_count=40, min_eff=10, axis_xy=(-3904.0, 0.0),
@@ -183,13 +162,13 @@ def build(df, nrow_edges=NROW_EDGES, tandip_edges=TANDIP_EDGES, min_count=40, mi
         for j in range(nt):
             sel_e = pools(i, j)
             count[i, j] = int(sel_e[0].sum())
-            lv = next(k for k, s_ in enumerate(sel_e) if s_.sum() >= min_eff or k == len(sel_e) - 1)
+            lv = HR.widen(sel_e, min_eff)
             s = sel_e[lv]
             eff_fit[i, j] = fit[s].mean() if s.any() else 0.0
-            lq0 = next(k for k, s_ in enumerate(sel_e) if (s_ & fit).sum() >= min_eff or k == len(sel_e) - 1)
+            lq0 = HR.widen([s_ & fit for s_ in sel_e], min_eff)
             eff_q[i, j] = qual[sel_e[lq0]].sum() / max(fit[sel_e[lq0]].sum(), 1)
             sel_q = [sq & qual for sq in sel_e]
-            lq = next(k for k, s_ in enumerate(sel_q) if s_.sum() >= min_count or k == len(sel_q) - 1)
+            lq = HR.widen(sel_q, min_count)
             level[i, j] = max(lv, lq)
             for k in RES + QUAL + tuple(extra):
                 icdf[k][i, j] = _icdf(res[k][sel_q[lq]])
@@ -197,7 +176,7 @@ def build(df, nrow_edges=NROW_EDGES, tandip_edges=TANDIP_EDGES, min_count=40, mi
             if keep_pools:
                 if all_tracks:
                     sel_p = [sq & fit for sq in sel_e]
-                    lp = next(k for k, s_ in enumerate(sel_p) if s_.sum() >= min_count or k == len(sel_p) - 1)
+                    lp = HR.widen(sel_p, min_count)
                     ix = pos[np.flatnonzero(sel_p[lp])]
                 else:
                     ix = pos[np.flatnonzero(sel_q[lq])]
@@ -325,42 +304,20 @@ def cache_dir():
 
 
 def registry(path=REGISTRY):
-    import json
-    p = Path(path)
-    return json.loads(p.read_text()) if p.exists() else {}
-
-
-def _sha256(path):
-    import hashlib
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""):
-            h.update(b)
-    return h.hexdigest()
+    """The registry's entries {stock-input hash: entry} (hepsimlib.library.registry; a missing file gives {})."""
+    return Registry.read(path).entries
 
 
 def fetch(h, reg=None):
     """Path of the registered table of stock-input hash h in the cache, downloaded from its URL if missing; the
-    sha256 is checked either way."""
-    import urllib.request
+    sha256 is checked either way (hepsimlib.library.registry.Registry.fetch)."""
     reg = registry() if reg is None else reg
     if h not in reg:
         raise KeyError(f"stock-input hash {h} is not in the response table registry")
-    e = reg[h]
-    p = cache_dir() / e["file"]
-    if not p.exists():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".part")
-        with urllib.request.urlopen(e["url"]) as r, open(tmp, "wb") as f:
-            while True:
-                b = r.read(1 << 20)
-                if not b:
-                    break
-                f.write(b)
-        tmp.replace(p)
-    if _sha256(p) != e["sha256"]:
-        raise ValueError(f"{p}: sha256 differs from the registry entry of {h}")
-    return p
+    try:
+        return Registry(entries=reg, cache=cache_dir()).fetch(h)
+    except RegistryError as exc:
+        raise ValueError(str(exc)) from None
 
 
 def resolve(response, reg=None):
@@ -482,60 +439,20 @@ def interpolate(lo, hi, w, seed=POOL_SEED):
     """The response at a fraction w in [0, 1] between two tables built on the same events and bins with a continuous
     stock knob at two grid values (e.g. a threshold scale): efficiencies, inverse CDFs and copula factors linear in w;
     pools the mixture (1 - w) lo + w hi, as a fixed-seed resample of both pools of each bin (all-track pools stay
-    all-track). The result has no config hash (it is not a stock configuration)."""
-    w = float(w)
-    if not 0.0 <= w <= 1.0:
-        raise ValueError("w must be in [0, 1]")
-    for k in ("nrow_edges", "tandip_edges", "qnodes", "count", "cuts", "axis_xy"):
-        if not np.array_equal(lo[k], hi[k]):
-            raise ValueError(f"tables differ in {k}: not built on the same events and bins")
-    if ("pool_res" in lo) != ("pool_res" in hi) or ("pool_dir" in lo) != ("pool_dir" in hi):
-        raise ValueError("both tables need the same pool kind")
-    out = {k: v for k, v in lo.items() if k not in ("config", "config_hash", "reference")}
-    for k in ["eff_fit", "eff_q", "chol", "time_eff"] + [k for k in lo if k.startswith("icdf_")]:
-        if k in lo:
-            out[k] = (1.0 - w) * np.asarray(lo[k], float) + w * np.asarray(hi[k], float)
-    out["level"] = np.maximum(lo["level"], hi["level"])
-    out["reference"] = np.array(f"interpolated, w = {w:g} between [{lo.get('config_hash', '')}] "
+    all-track). The result has no config hash (it is not a stock configuration). hepsimlib.response.interpolate."""
+    out = HR.interpolate(lo, hi, w,
+                         linear=["eff_fit", "eff_q", "chol", "time_eff"] + [k for k in lo if k.startswith("icdf_")],
+                         same=("nrow_edges", "tandip_edges", "qnodes", "count", "cuts", "axis_xy"), maximum=("level",),
+                         drop=("config", "config_hash", "reference"), rows=("pool_res", "pool_dir"), seed=seed)
+    out["reference"] = np.array(f"interpolated, w = {float(w):g} between [{lo.get('config_hash', '')}] "
                                 f"{lo.get('reference', '')} and [{hi.get('config_hash', '')}] {hi.get('reference', '')}")
-    if "pool_res" not in lo:
-        return out
-    rng = np.random.default_rng(seed)
-    na = len(lo["pool_res"])
-    out["pool_res"] = np.concatenate([lo["pool_res"], hi["pool_res"]])
-    if "pool_dir" in lo:
-        out["pool_dir"] = np.concatenate([lo["pool_dir"], hi["pool_dir"]])
-    idx, start, count = [], np.zeros_like(lo["pool_start"]), np.zeros_like(lo["pool_count"])
-    for i in range(lo["pool_start"].shape[0]):
-        for j in range(lo["pool_start"].shape[1]):
-            a = lo["pool_idx"][lo["pool_start"][i, j]:lo["pool_start"][i, j] + lo["pool_count"][i, j]]
-            b = hi["pool_idx"][hi["pool_start"][i, j]:hi["pool_start"][i, j] + hi["pool_count"][i, j]] + na
-            n = len(a) + len(b)
-            kb = int(round(w * n)) if len(b) else 0
-            ka = n - kb if len(a) else 0
-            kb = n - ka
-            pick = [x[rng.permutation(len(x))[np.arange(k) % len(x)]] for x, k in ((a, ka), (b, kb)) if k]
-            ix = np.sort(np.concatenate(pick)) if pick else np.zeros(0, np.int64)
-            start[i, j], count[i, j] = sum(len(x) for x in idx), len(ix)
-            idx.append(ix)
-    out["pool_idx"] = np.concatenate(idx).astype(np.int32)
-    out["pool_start"], out["pool_count"] = start, count
     return out
 
 
 def at_knob(grid, value):
     """The response at a knob value from tables on a grid {knob value: table}: the two neighbouring grid tables,
     interpolated. Valid range: the grid's span; outside it, ValueError."""
-    xs = sorted(float(x) for x in grid)
-    v = float(value)
-    if not xs[0] <= v <= xs[-1]:
-        raise ValueError(f"knob value {v} outside the grid [{xs[0]}, {xs[-1]}]")
-    tab = {float(k): t for k, t in grid.items()}
-    if v in tab:
-        return tab[v]
-    k = int(np.searchsorted(xs, v))
-    lo, hi = xs[k - 1], xs[k]
-    return interpolate(tab[lo], tab[hi], (v - lo) / (hi - lo))
+    return HR.at_knob(grid, value, interpolate)
 
 
 def with_cuts(tab, tandip=None, d0=None, rmax=None, fitcon=None):
@@ -560,17 +477,8 @@ def with_cuts(tab, tandip=None, d0=None, rmax=None, fitcon=None):
     return {**tab, "cuts": c}
 
 
-def _node(u, nq):
-    """Fractional node index of the probability u on the qnodes grid."""
-    return (nq - 1) * np.arccos(np.clip(1.0 - 2.0 * u, -1.0, 1.0)) / np.pi
-
-
 def _sample(icdf, bn, bt, u):
-    nq = icdf.shape[-1]
-    f = np.clip(_node(u, nq), 0.0, nq - 1.000001)
-    i = f.astype(np.int64)
-    w = f - i
-    return icdf[bn, bt, i] * (1 - w) + icdf[bn, bt, i + 1] * w
+    return HR.sample(icdf, (bn, bt), u)
 
 
 def apply_numpy(tab, rng, has_entry, nrow, x, p, q=-1.0, t=None):
@@ -579,9 +487,8 @@ def apply_numpy(tab, rng, has_entry, nrow, x, p, q=-1.0, t=None):
     ne, nt = tab["eff_fit"].shape
     bn = np.clip(np.digitize(nrow, tab["nrow_edges"]) - 1, 0, ne - 1)
     bt = np.clip(np.digitize(td, tab["tandip_edges"]) - 1, 0, nt - 1)
-    from scipy.special import ndtr
     u = rng.random((2, len(nrow)))
-    z = np.einsum("nij,nj->in", tab["chol"][bn, bt], rng.standard_normal((len(nrow), len(RES + QUAL))))
+    normals = rng.standard_normal((len(nrow), len(RES + QUAL)))
     eff = tab["eff_fit"][bn, bt]
     if t is not None and "time_eff" in tab:
         eff = eff * tab["time_eff"][np.clip(np.digitize(t, tab["time_edges"]) - 1, 0, len(tab["time_eff"]) - 1)]
@@ -589,15 +496,14 @@ def apply_numpy(tab, rng, has_entry, nrow, x, p, q=-1.0, t=None):
     qual = fit & (u[1] < tab["eff_q"][bn, bt])
     if "pool_res" in tab:      # empirical joint draw: one reference track's vector of the bin pool (own stream)
         up = np.random.Generator(rng.bit_generator.jumped()).random(len(nrow))   # does not advance rng (t0 unchanged)
-        cnt = tab["pool_count"][bn, bt]
-        j = tab["pool_start"][bn, bt] + np.minimum((up * cnt).astype(np.int64), np.maximum(cnt - 1, 0))
-        pr = tab["pool_idx"][np.minimum(j, len(tab["pool_idx"]) - 1)]
+        pr = HR.pool_pick(tab["pool_start"][bn, bt], tab["pool_count"][bn, bt], tab["pool_idx"], up)
         row = tab["pool_res"][pr]
         draw = {k: row[:, i] for i, k in enumerate(RES + QUAL)}
         if "pool_dir" in tab:  # all-track pools: the quality selection on the drawn track, at run time
             qual = fit & tab["pool_dir"][pr] & (draw["fitcon"] > tab["cuts"][6])
     else:
-        draw = {k: _sample(tab[f"icdf_{k}"], bn, bt, ndtr(z[i])) for i, k in enumerate(RES + QUAL)}
+        uc = HR.copula_uniforms(tab["chol"][bn, bt], normals)
+        draw = {k: _sample(tab[f"icdf_{k}"], bn, bt, uc[i]) for i, k in enumerate(RES + QUAL)}
     c = tab["cuts"]
     obs = dict(fit=fit, qual=qual, p_true=ptrue, p_reco=ptrue + draw["dp"], tandip=td + draw["dtandip"],
                d0=d0 + draw["dd0"], rmax=rmax + draw["drmax"], fitcon=draw["fitcon"], chi2ndf=draw["chi2ndf"],

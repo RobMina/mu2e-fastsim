@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 
 from . import coinc as C
+from hepsimkernels.device.shapes import bucket
 from mu2efastsim import precision as dprec
 
 dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLOAT
@@ -456,10 +457,6 @@ HIT_LO = 1024        # smallest hit buffer of a device-packed batch (power-of-tw
 DENSE_KEYS = ("valid", "idx", "side", "bar", "sipm", "first", "layer", "counter", "x", "y", "t", "pe", "pos", "cut")
 
 
-def _p2(n, lo=1):
-    return max(lo, 1 << max(int(n) - 1, 0).bit_length())
-
-
 def _device_tables(G, tables):
     """Per-bar and per-channel lookups of pack() on the device (float64; uploaded once per tables dict)."""
     d = tables.get("_device")
@@ -509,7 +506,7 @@ def _launch(hit, rows, col, n, H, K, batch, P, D, tables, caps=None):
     for b, a in enumerate(starts):
         lo, hi = bounds[b], bounds[b + 1]
         m = int(hi - lo)
-        M = _p2(m, HIT_LO)
+        M = bucket(m, HIT_LO)
         if caps is not None:
             M = caps.size("coinc_hits", m, M, q=H)
         slot = np.full(M, batch * H, np.int64)
@@ -696,7 +693,7 @@ class _Finish:
                     timers[f"promoted_H{H}"] = timers.get(f"promoted_H{H}", 0) + len(tg)
                     ov = self.take(d, arr, tg, tt)
                     ti += 1
-                self.redo.update(_to_ev(meta)(ov).tolist())
+                self.redo.update((e, tt) for e in _to_ev(meta)(ov).tolist())
         self.pend = {}
 
     def complete(self, fallback=True):
@@ -705,7 +702,7 @@ class _Finish:
         tiers = h["tiers"]
         for m in h["jobs"]:   # groups larger than the last tier never ran
             if m.get("meta"):
-                self.redo.update(_to_ev(m)(m["gev"][m["tier"] >= len(tiers)]).tolist())
+                self.redo.update((e, m["tt"]) for e in _to_ev(m)(m["gev"][m["tier"] >= len(tiers)]).tolist())
         rows, mems = self.rows, self.mems
         cat = lambda L, k: np.concatenate([x[k] for x in L]) if L else np.zeros(0)
         out = {k: cat(rows, k) for k in ("cl_event", "cl_type", "cl_pe", "cl_start", "cl_end", "cl_slope",
@@ -713,11 +710,12 @@ class _Finish:
         out.update({k: cat(mems, k) for k in ("mem_cl", "mem_idx", "mem_event")})
         if h.get("with_pos"):
             out["cl_pos"] = np.concatenate([x["cl_pos"] for x in rows]) if rows else np.zeros((0, 3))
-        redo = np.array(sorted(self.redo), np.int64)
-        out["fallback_events"] = redo
-        if fallback and len(redo):
+        pairs = np.array(sorted(self.redo), np.int64).reshape(-1, 2)
+        out["fallback_events"] = np.unique(pairs[:, 0])
+        out["fallback_pairs"] = pairs
+        if fallback and len(pairs):
             t0 = _time.perf_counter()
-            _replace_with_numpy(out, redo, *h["cols"], h["G"], h["status"], h["cfg"])
+            _replace_with_numpy(out, pairs, *h["cols"], h["G"], h["status"], h["cfg"])
             timers = h["timers"]
             timers["fallback_s"] = timers.get("fallback_s", 0.0) + _time.perf_counter() - t0
         return out
@@ -772,7 +770,7 @@ def _promote(states):
                                             cur[i], tt)
                 ti += 1
             for i, ov in cur.items():
-                states[i].redo.update(_to_ev(states[i].meta[tt])(ov).tolist())
+                states[i].redo.update((e, tt) for e in _to_ev(states[i].meta[tt])(ov).tolist())
     for s in states:
         s.pend = {}
 
@@ -806,9 +804,16 @@ def find(ev, idx, bar, sipm, time, pe, seq, G, status, cfg=C.FinderConfig(), tie
                              device_pack=device_pack), fallback)
 
 
-def _replace_with_numpy(out, redo, ev, idx, bar, sipm, time, pe, seq, G, status, cfg):
-    """Drop the JAX clusters of the redo events and append coinc.find_event results for them."""
-    keep_cl = ~np.isin(out["cl_event"], redo)
+def _replace_with_numpy(out, pairs, ev, idx, bar, sipm, time, pe, seq, G, status, cfg):
+    """Drop the JAX clusters of the redo (event, sector type) pairs and append coinc.find_event results for them (the
+    finder is independent per sector type, so the other types of the event keep their JAX clusters)."""
+    pairs = np.asarray(pairs, np.int64).reshape(-1, 2)
+    pairs = pairs[np.lexsort((pairs[:, 1], pairs[:, 0]))]
+    if len(out["cl_event"]):
+        code = out["cl_event"].astype(np.int64) * (1 << 16) + out["cl_type"].astype(np.int64)
+        keep_cl = ~np.isin(code, pairs[:, 0] * (1 << 16) + pairs[:, 1])
+    else:
+        keep_cl = np.zeros(0, bool)
     newid = np.cumsum(keep_cl) - 1
     km = keep_cl[out["mem_cl"].astype(np.int64)] if len(out["mem_cl"]) else np.zeros(0, bool)
     pos = "cl_pos" in out
@@ -817,13 +822,15 @@ def _replace_with_numpy(out, redo, ev, idx, bar, sipm, time, pe, seq, G, status,
         out[k] = out[k][keep_cl]
     out["mem_cl"] = newid[out["mem_cl"].astype(np.int64)[km]]
     out["mem_idx"], out["mem_event"] = out["mem_idx"][km], out["mem_event"][km]
+    redo, first = np.unique(pairs[:, 0], return_index=True)
+    types = np.split(pairs[:, 1], first[1:])
     lo, hi = np.searchsorted(ev, redo), np.searchsorted(ev, redo, side="right")
     add = {k: [] for k in ("cl_event", "cl_type", "cl_pe", "cl_start", "cl_end", "cl_slope", "cl_avgtime",
                            "cl_poscalc", "mem_cl", "mem_idx", "mem_event")}
     nxt = len(out["cl_event"])
-    for e, a, b in zip(redo, lo, hi):
+    for e, tts, a, b in zip(redo, types, lo, hi):
         p = dict(idx=idx[a:b], bar=bar[a:b], sipm=sipm[a:b], time=time[a:b], pe=pe[a:b], seq=seq[a:b])
-        for r in C.find_event(p, G, status, cfg, vectorized=True):
+        for r in C.find_event(p, G, status, cfg, vectorized=True, types=set(tts.tolist())):
             for k, src in (("cl_type", "sectortype"), ("cl_pe", "pe"), ("cl_start", "start"), ("cl_end", "end"),
                            ("cl_slope", "slope"), ("cl_avgtime", "avgtime"), ("cl_poscalc", "poscalc")):
                 add[k].append(r[src])

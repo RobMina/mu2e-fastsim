@@ -30,7 +30,9 @@ and each other. ``place`` finds, within configured ranges, a placement in which 
             edge there); "notch" does the same for overlaps with sectors, but cuts the fixed shielding a chain's low
             end reaches back by the overlap instead (envelope.cut_back on the piece's face toward the chain; the
             pieces and depths are reported, ``shield_modified``). Both repeat until nothing at a chain's low end
-            overlaps;
+            overlaps; "clip_shield" clips a chain only where its low end reaches the fixed shielding and lets the
+            sectors in the way (U) move as in strict (a per-layer pattern can need both: L1 against the downstream
+            shielding, U a few mm upstream for T1 / R1);
   walls     ``tie_walls``: every sector of a wall (same layer and gap directions, layer 0 in one plane: D1..D4,
             R1..R6, ...) shares one shift, so a moved end cap stays one plane;
   remedies  when the base placement is infeasible, a remedy is a range: a world move of named sectors along a
@@ -57,7 +59,7 @@ from . import layout as L
 from . import module as M
 
 POLICIES = ("first", "each")
-OFFSET_ENDS = ("strict", "clip", "notch")
+OFFSET_ENDS = ("strict", "clip", "notch", "clip_shield")
 TOL = 1e-6
 
 
@@ -339,7 +341,7 @@ class _World:
         self.stock = stock if stock is not None else self
         if stock is None:                       # the stock world: stock separations and sheet sides
             self._stock_tables()
-        self.pinned = self.stock.low_end_walls() if ends is not None else set()
+        self.pinned = self.stock.low_end_walls() if ends is not None and cfg.offset_ends != "clip_shield" else set()
 
     def low_end_walls(self, tol=1.0):
         """Groups outside the offset chains that a chain's first sector faces at its low end along the chain's gap
@@ -849,6 +851,8 @@ class Placed:
     unsolved: list = field(default_factory=list)
     wall_s: float = 0.0
     offset_ends: dict = field(default_factory=dict)   # mode, clip {chain: mm}, notch {fixed piece: mm}
+    notch_cuts: tuple = ()   # offset_ends notch: the fixed volumes cut back, ((volume, mm, axis, sign, face), ...) as
+                             # envelope.cut_faces on the stock envelope (the below-plane world cuts the same: below_cuts)
 
     @property
     def shield_modified(self):
@@ -929,7 +933,8 @@ def _attempt(design, base_text, env, cfg, stock, stagger, moves=None, thickness=
                   remedy=remedy, text=text, layout=w.lcfg, iterations=sv.iterations, unsolved=sv.unsolved,
                   wall_s=time.perf_counter() - t0,
                   offset_ends={} if ends is None else dict(mode=cfg.offset_ends, clip=dict(ends[0]),
-                                                           notch={n[0]: n[1] for n in ends[1]}))
+                                                           notch={n[0]: n[1] for n in ends[1]}),
+                  notch_cuts=tuple(E.cut_faces(env.fixed, ends[1])) if ends is not None and ends[1] else ())
 
 
 def _layout_conflicts(p, world):
@@ -981,6 +986,8 @@ def _with_ends(design, base_text, env, cfg, stock, cache, st, an, **kw):
         for v in p.violations:
             if v["kind"] not in ("sector-envelope", "sector-sector"):
                 continue
+            if cfg.offset_ends == "clip_shield" and not (v["kind"] == "sector-envelope" and {v["a"], v["b"]} & fixed):
+                continue                       # sectors in the way move (strict); only the shielding clips
             for x, y in ((v["a"], v["b"]), (v["b"], v["a"])):
                 sec = _sector_of(x, stock.names)
                 if sec not in firsts:
@@ -1002,8 +1009,9 @@ def _with_ends(design, base_text, env, cfg, stock, cache, st, an, **kw):
 
 
 def _anchors(design, cfg):
-    """The offset_anchor candidates: cfg.offset_anchors for a re-tiled Design.layer_offset, else the layout's own."""
-    if design.layer_offset is not None and cfg.layout.offset_retile:
+    """The offset_anchor candidates: cfg.offset_anchors for a re-tiled Design.layer_offset or layer_shifts, else the
+    layout's own."""
+    if M.has_offset(design) and cfg.layout.offset_retile:
         return tuple(dict.fromkeys(float(a) for a in cfg.offset_anchors))
     return (None,)
 

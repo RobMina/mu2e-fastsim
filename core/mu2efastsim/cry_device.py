@@ -1,10 +1,11 @@
 """JAX CRY 1.7 correlated shower sampling and stock Mu2e selection on the device.
 
 The raw-shower sampler (tables on the device, inverse-CDF draws, `raw`) lives in the experiment-neutral package
-cryjax (cryjax.device, extracted from this module on 2026-11-18); this module keeps the Mu2e part: the stock
-CosmicCRY projection onto the extracted geometry, the energy cuts, the over-energy carry and the CosmicTimeOffset,
-fused with `raw` in one program (`accepted`). The device float follows mu2efastsim.precision, passed to cryjax
-explicitly. Host code parses/uploads pinned PDF tables; it never draws showers for this backend.
+cryjax (cryjax.device, extracted from this module on 2026-11-18), and so do the stock CosmicCRY projection, the
+energy cuts, the over-energy carry and the CosmicTimeOffset (cryjax.projection_device, moved 2026-12-11). This module
+keeps the Mu2e part: the Mu2e frame (cosmic_cry.AXES) and boxes (cosmic_cry.CosmicConfig), the device float, and the
+fusion of `raw` and `select` in one program (`accepted`). The device float follows mu2efastsim.precision, passed to
+cryjax explicitly. Host code parses/uploads pinned PDF tables; it never draws showers for this backend.
 
 Live-time clock: each device batch starts its clock at 0 and the running total is a float64 offset on the host, as in
 cryjax.device.DeviceSource, so a float32 device float never accumulates live time across batches. The stock time
@@ -18,14 +19,15 @@ import time
 
 import jax
 import jax.numpy as jnp
-from jax import lax
 import numpy as np
 import pandas as pd
 
 from cryjax import device as _device
 from cryjax.device import DevicePdf, draw, inverse  # noqa: F401
+from cryjax import projection_device as _projection_device
+from cryjax.projection_device import intersection  # noqa: F401
 from . import cry_tables
-from .cosmic_cry import CosmicSource, MASS
+from .cosmic_cry import AXES, CosmicSource, MASS
 from . import precision as dprec
 
 dprec.register(__name__)
@@ -56,69 +58,15 @@ def raw(t, key, before, *, showers, capacity):
     return _device.raw(t, key, before, showers=showers, capacity=capacity, dtype=FLOAT)
 
 
-def intersection(position, direction, lower, upper):
-    """Five full-line faces; fixed axis loop is unrolled during tracing."""
-    result = jnp.zeros_like(position)
-    highest = jnp.full(position.shape[0], -jnp.inf)
-    for axis, plane in ((1, upper[1]), (2, lower[2]), (2, upper[2]), (0, lower[0]), (0, upper[0])):
-        scale = (plane-position[:, axis])/jnp.where(direction[:, axis] != 0, direction[:, axis], 1)
-        point = (position + scale[:, None]*direction).at[:, axis].set(plane)
-        other = np.array([i for i in range(3) if i != axis])
-        hit = ((direction[:, axis] != 0) & jnp.all(point[:, other] >= lower[other], axis=1)
-               & jnp.all(point[:, other] <= upper[other], axis=1) & (point[:, 1] > highest))
-        result = jnp.where(hit[:, None], point, result)
-        highest = jnp.where(hit, point[:, 1], highest)
-    return result, jnp.isfinite(highest)
-
-
 @partial(dprec.jit, static_argnames=("showers", "selected_capacity"))
 def select(r, cfg, key, pending, pending_count, *, showers, selected_capacity):
-    """Stock selection/grouping of a device raw batch; exposed separately for deterministic parity tests.
+    """Stock selection/grouping of a device raw batch (cryjax.projection_device.select in the Mu2e frame and the
+    device float); exposed separately for deterministic parity tests.
 
     ``r["delay"]`` is the stock time column's shower delay (s); ``r["clocks"]`` are returned as given (batch-local).
     """
-    mass_index = jnp.searchsorted(cfg["mass_pdg"], jnp.abs(r["pdg"]))
-    mass = cfg["mass"][mass_index]
-    energy = r["ke"]+mass
-    above = r["mask"] & (r["ke"] >= cfg["min_ke"])
-    sums = jnp.zeros(showers).at[r["shower"]].add(jnp.where(above, energy, 0))
-    position = r["position"][:, jnp.array([1, 2, 0])]*1000+cfg["reference"]
-    direction = r["direction"][:, jnp.array([1, 2, 0])]
-    _, hit = intersection(position, direction, cfg["target_lo"], cfg["target_hi"])
-    position, world_hit = intersection(position, direction, cfg["world_lo"], cfg["world_hi"])
-    keep = above & hit
-    selected = jnp.sum(keep)
-    indices = jnp.nonzero(keep, size=selected_capacity, fill_value=0)[0]
-    rows = jnp.concatenate([r["pdg"][:, None], energy[:, None], position,
-                            jnp.sqrt(jnp.maximum(energy**2-mass**2, 0))[:, None]*direction,
-                            r["delay"][:, None]], axis=1)[indices]
-    low = sums < cfg["max_shower"]
-    terminal = lax.associative_scan(jnp.minimum, jnp.where(low, jnp.arange(showers), showers), reverse=True)
-    targets = terminal[r["shower"][indices]]
-    rows = jnp.concatenate([pending, rows])
-    targets = jnp.concatenate([jnp.full(selected_capacity, terminal[0]), targets])
-    valid = jnp.concatenate([jnp.arange(selected_capacity) < pending_count,
-                             jnp.arange(selected_capacity) < selected])
-    complete = valid & (targets < showers)
-    counts = jnp.zeros(showers+1, jnp.int32).at[targets].add(complete.astype(jnp.int32))
-    event = counts[:-1] > 0
-    ranks = jnp.cumsum(event)-1
-    slot = ranks[jnp.minimum(targets, showers-1)]
-    offsets = (cfg["offset_lo"] + uniform(key, 15, (showers,))*(cfg["offset_hi"]-cfg["offset_lo"])).astype(jnp.float32)
-    timed = rows.at[:, -1].add(offsets[jnp.minimum(targets, showers-1)].astype(dprec.FLOAT))
-    output_index = jnp.nonzero(complete, size=selected_capacity, fill_value=0)[0]
-    pending_mask = valid & (targets == showers)
-    pending_index = jnp.nonzero(pending_mask, size=selected_capacity, fill_value=0)[0]
-    clock_index = jnp.nonzero(event, size=selected_capacity, fill_value=0)[0]
-    output_count, n_pending = jnp.sum(complete), jnp.sum(pending_mask)
-    n_events = jnp.sum(event)
-    overflow = r["overflow"] | (selected > selected_capacity) | (output_count > selected_capacity) | (n_pending > selected_capacity)
-    return {"rows": timed[output_index], "slots": slot[output_index], "row_count": output_count,
-            "clocks": r["clocks"][clock_index], "events": n_events, "before_next": r["clocks"][-1],
-            "pending": rows[pending_index], "pending_count": n_pending, "particles": r["particles"],
-            "overflow": overflow, "invalid_pdf": r["invalid_pdf"],
-            "world_miss": jnp.any(keep & ~world_hit), "overenergy": jnp.sum(~low),
-            "carried": jnp.sum(keep & (terminal[r["shower"]] != r["shower"]))}
+    return _projection_device.select(r, cfg, key, pending, pending_count, showers=showers,
+                                     selected_capacity=selected_capacity, axes=AXES, dtype=FLOAT)
 
 
 @partial(dprec.jit, static_argnames=("showers", "capacity", "selected_capacity"))
@@ -135,13 +83,7 @@ def accepted(t, cfg, key, before, pending, pending_count, *, showers, capacity, 
 
 
 def _config(config):
-    pdgs = np.array(sorted(MASS))
-    return {"reference": jnp.asarray(config.reference_mm), "target_lo": jnp.asarray(config.target_min_mm),
-            "target_hi": jnp.asarray(config.target_max_mm), "world_lo": jnp.asarray(config.world_min_mm),
-            "world_hi": jnp.asarray(config.world_max_mm), "min_ke": jnp.asarray(config.min_ke_mev),
-            "max_shower": jnp.asarray(config.max_shower_mev), "offset_lo": jnp.asarray(config.offset_ns[0]),
-            "offset_hi": jnp.asarray(config.offset_ns[1]), "mass_pdg": jnp.asarray(pdgs),
-            "mass": jnp.asarray([MASS[p] for p in pdgs])}
+    return _projection_device.device_config(config, MASS)
 
 
 class DeviceCosmicSource(CosmicSource):
@@ -170,6 +112,7 @@ class DeviceCosmicSource(CosmicSource):
         self.raw_offset = self.overenergy_showers = self.accepted_from_overenergy = self.batches = 0
         self.last_time = self.kernel_wall_s = self.copy_wall_s = 0.0
         self.buffer, self.clocks = pd.DataFrame(), np.empty(0)
+        self._frames, self._clock_parts, self._pending_events = [], [], 0   # filled batches not yet in buffer/clocks
         self.closed = False
         self.failed = False
         self.device = next(iter(self.pending_device.devices()))
@@ -200,18 +143,32 @@ class DeviceCosmicSource(CosmicSource):
         self.before = offset + np.float64(host["before_next"])
         n, events = int(host["row_count"]), int(host["events"])
         frame = pd.DataFrame(host["rows"][:n], columns=["pdg", "e", "x", "y", "z", "px", "py", "pz", "t"])
-        frame["slot"] = host["slots"][:n]+len(self.clocks)
-        self.buffer = pd.concat([self.buffer, frame], ignore_index=True) if len(self.buffer) else frame
-        self.clocks = np.concatenate([self.clocks, offset + host["clocks"][:events].astype(np.float64)])
+        frame["slot"] = host["slots"][:n]+len(self.clocks)+self._pending_events
+        self._frames.append(frame)        # joined once per generate call (_flush): one concat, not one per batch
+        self._clock_parts.append(offset + host["clocks"][:events].astype(np.float64))
+        self._pending_events += events
         self.raw_offset += self.raw_batch
         self.overenergy_showers += int(host["overenergy"])
         self.accepted_from_overenergy += int(host["carried"])
         self.batches += 1
 
+    def _available(self):
+        """Accepted events filled so far, staged batches included."""
+        return len(self.clocks) + self._pending_events
+
+    def _flush(self):
+        """Join the filled batches into buffer/clocks (the same rows, slots and dtypes as joining them one by one)."""
+        if not self._frames:
+            return
+        parts = ([self.buffer] if len(self.buffer) else []) + self._frames
+        self.buffer = pd.concat(parts, ignore_index=True) if len(parts) > 1 else parts[0]
+        self.clocks = np.concatenate([self.clocks] + self._clock_parts)
+        self._frames, self._clock_parts, self._pending_events = [], [], 0
+
     def generate(self, count, **kw):
         if self.closed or self.failed:
             raise RuntimeError("device CRY source is closed or failed")
-        gen, subruns, receipt = super().generate(count, **kw)
+        gen, subruns, receipt = super().generate(count, **kw)     # fills until _available() >= count, then _flush
         receipt.update(generator="jax-cry-1.7", sampling=self.sampling, device=str(self.device),
                        particle_capacity=self.capacity, selected_capacity=self.selected_capacity,
                        device_batches=self.batches, device_setup_s=self.setup_s,

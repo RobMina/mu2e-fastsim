@@ -13,7 +13,8 @@ from mu2efastsim import bfield_scale, materials
 
 ROOT = Path(__file__).resolve().parents[1]
 MOVED = ("eloss", "eloss_jax", "eioni", "emsc", "ebrem", "eannihil", "muradiative", "muradiative_jax", "eslab",
-         "eslab_jax", "slab_jax", "transport", "world", "ehelix", "crossings", "precision", "determinism",
+         "eslab_jax", "slab_jax", "transport", "world", "ehelix", "crossings", "precision", "determinism", "devloops",
+         "decays", "decays_jax", "fitmaterial", "fitmaterial_jax",
          "xcom", "xcom_jax", "photon_source_jax")
 FORMER_ORDER = ("G4_POLYSTYRENE", "G4_Al", "G4_AIR", "CONCRETE_MARS", "MBOverburden", "MildSteel", "ShieldingConcrete",
                 "G4_Cu", "G4_Si", "Electronics2", "CuW1090", "Al6061", "Al7075", "BronzeC938", "TrackerManifold", "G10",
@@ -42,6 +43,13 @@ def test_import_paths_are_the_hepsimkernels_modules():
         _same_module(f"mu2efastsim.{name}", f"hepsimkernels.{name}")
     for name in ("annulus_jax", "annulus_exit", "annulus_exit_jax"):
         _same_module(f"mu2efastsim.geometry.{name}", f"hepsimkernels.geometry.{name}")
+
+
+def test_devloops_carries_the_mu2e_table():
+    from mu2efastsim import devloops
+    assert devloops.WORKFLOWS["W1"] == (True, True) and devloops.WORKFLOWS["W8"] == (True, False)
+    assert devloops.CE_CHAIN == {"W2", "W3", "W4"} and set(devloops.EXCLUSIVE) == devloops.CE_CHAIN
+    assert devloops.settings.name("DEVICE_LOOPS") == "MU2EFS_DEVICE_LOOPS"
 
 
 def test_settings_keep_the_mu2e_names_and_hooks():

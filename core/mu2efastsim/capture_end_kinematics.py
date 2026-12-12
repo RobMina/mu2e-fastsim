@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 import uproot
 
-from .saved_g4 import require
+from hepsimlib.capture.tables import require
 
 TREE = "fixture/endKinematics"
 CASE_NAMES = np.array([
