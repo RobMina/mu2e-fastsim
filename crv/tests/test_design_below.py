@@ -478,8 +478,11 @@ def test_jax_stack_reach_is_the_numpy_reach(counters, dtype):
     pytest.importorskip("jax")
     dg, _, tv = _scattered(counters)
     idx, pos = BL.crossings(dg, tv, dtype, "numpy")
+    assert len(dg.abs_sector) and len(BL.module_sheets(dg)[0])   # absorbers and sheets for box_paths to cross
     for stack in (True, False):
         a = BL.stack_reach(dg, tv, idx, pos, stack=stack)
+        if stack:                                               # the stack material splits and stops sub-tracks
+            assert not a.identity and a.stopped.any() and len(a.rep_muon) > tv.n_rep
         for be in ("jax", "auto"):
             b = BL.stack_reach(dg, tv, idx, pos, stack=stack, backend=be, dtype=dtype)
             for f in dataclasses.fields(BL.Reach):
@@ -488,7 +491,8 @@ def test_jax_stack_reach_is_the_numpy_reach(counters, dtype):
                     np.testing.assert_array_equal(va, vb, err_msg=f"{be} {f.name}")
                 else:
                     assert va == vb, (be, f.name)
-    assert not a.identity and a.stopped.any()
+    with pytest.raises(ValueError):
+        BL.stack_reach(dg, tv, idx, pos, stack=False, backend="cuda")
 
 
 def test_replicas_are_the_default_below_model(tmp_path):

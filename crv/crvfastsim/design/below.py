@@ -841,6 +841,7 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True, backend="numpy"
     from .. import transport as TR
     if model not in STACK_MODELS:
         raise ValueError(f"stack model must be one of {STACK_MODELS}")
+    paths_jax = resolve_backend(backend, tv.straight) == "jax"   # checked here: every model and stack setting
     n_seg = len(tv.p)
     n_rep = tv.n_rep
     m_rows = len(idx)
@@ -864,7 +865,6 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True, backend="numpy"
     L_bar = np.linalg.norm(np.asarray(pos[:, 3:] - pos[:, :3], np.float64), axis=1) if m_rows else np.zeros(0)
     parts = [(idx[:, 0].astype(np.int64), t_bar, L_bar, np.zeros(m_rows, np.int64), np.arange(m_rows))]
     if stack:
-        paths_jax = resolve_backend(backend, tv.straight) == "jax"
         ssec, scen, shl = module_sheets(dg)
         for code, (bs, bc, bh) in ((1, (dg.abs_sector, dg.abs_center, dg.abs_halflen)), (2, (ssec, scen, shl))):
             if not len(bs):
