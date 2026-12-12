@@ -33,6 +33,7 @@ import os
 import awkward as ak
 import matplotlib.pyplot as plt
 import numpy as np
+from hepsimbench.stats import hist_median as _hist_median, ratio_band_content
 
 from mu2efastsim import match, plots
 
@@ -236,38 +237,15 @@ def _merge_into(tot, d):
 
 
 def hist_median(h, edges):
-    """Median by linear interpolation in the cumulative histogram, and its large-sample error 1/(2 f(m) sqrt(N))."""
-    h = np.asarray(h, float)
-    n = h.sum()
-    if n < 50:
-        return float("nan"), float("nan")
-    cdf = np.r_[0.0, np.cumsum(h)] / n
-    m = float(np.interp(0.5, cdf, edges))
-    k = min(int(np.searchsorted(edges, m, "right")) - 1, len(h) - 1)
-    lo, hi = max(k - 5, 0), min(k + 6, len(h))
-    dens = h[lo:hi].sum() / n / (edges[hi] - edges[lo])
-    return m, float(1.0 / (2.0 * dens * np.sqrt(n))) if dens > 0 else float("nan")
+    """Median by linear interpolation in the cumulative histogram, and its large-sample error 1/(2 f(m) sqrt(N))
+    (hepsimbench.stats.hist_median)."""
+    return _hist_median(h, edges, 50)
 
 
 def ratio_band(hf, hr, edges, lo, hi, nbins=20, min_ref=100):
-    """fast/ref of unit-normalised spectra in nbins of equal reference content over [lo, hi)."""
-    hf, hr = np.asarray(hf, float), np.asarray(hr, float)
-    i0, i1 = int(np.searchsorted(edges, lo)), int(np.searchsorted(edges, hi))
-    hf, hr = hf[i0:i1], hr[i0:i1]
-    if hr.sum() < nbins * min_ref:
-        return {"max_abs_dev": None, "max_abs_dev_minus_2sigma": None, "chi2_ndf": None, "nbins_used": 0}
-    cdf = np.cumsum(hr) / hr.sum()
-    cut = np.searchsorted(cdf, np.arange(1, nbins) / nbins)
-    rf = np.array([a.sum() for a in np.split(hf, cut)])
-    rr = np.array([a.sum() for a in np.split(hr, cut)])
-    ok = rr >= min_ref
-    if not ok.any():
-        return {"max_abs_dev": None, "max_abs_dev_minus_2sigma": None, "chi2_ndf": None, "nbins_used": 0}
-    r = (rf[ok] / max(hf.sum(), 1)) / (rr[ok] / hr.sum())
-    err = r * np.sqrt(1 / np.maximum(rf[ok], 1) + 1 / rr[ok])
-    return {"max_abs_dev": float(np.abs(r - 1).max()),
-            "max_abs_dev_minus_2sigma": float(np.maximum(np.abs(r - 1) - 2 * err, 0).max()),
-            "chi2_ndf": float(np.sum(np.divide((r - 1) ** 2, err ** 2, out=np.full_like(r, np.inf), where=err > 0)) / ok.sum()), "nbins_used": int(ok.sum())}
+    """fast/ref of unit-normalised spectra in nbins of equal reference content over [lo, hi)
+    (hepsimbench.stats.ratio_band_content)."""
+    return ratio_band_content(hf, hr, edges, lo, hi, nbins, min_ref)
 
 
 def bar_rates(nf, nr, ef, er):

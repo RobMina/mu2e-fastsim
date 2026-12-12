@@ -10,7 +10,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from crvfastsim.design import fom as F                                   # noqa: E402
-from crvfastsim.design import kit_task as KT                             # noqa: E402
 from crvfastsim.design import module as M                                # noqa: E402
 from test_design import COUNTERS, _ctx, _muons                           # noqa: E402
 
@@ -20,20 +19,6 @@ def counters(tmp_path):
     p = tmp_path / "crv_counters_test.txt"
     p.write_text(COUNTERS)
     return str(p)
-
-
-def test_kit_param_parses_and_refuses():
-    assert KT.slope_windows("") == () and KT.slope_windows(None) == ()
-    assert KT.slope_windows("T3=-6:6, R1=-5.5:5.") == (("T3", -6.0, 6.0), ("R1", -5.5, 5.0))
-    for bad in ("T3=6:-6", "T3=-6", "T3:-6:6", "t3=-6:6", "T3=-6:6,T3=-5:5", "T3=a:6", "T3=-6:6:7"):
-        with pytest.raises(ValueError):
-            KT.slope_windows(bad)
-    assert "slope_windows" in KT.FIXED and KT.DEFAULTS["slope_windows"] == ""
-    assert "--slope-windows @p_slope_windows@" in KT.BODY
-    from mu2efastsim.endpoints import parameters as PR
-    p = PR.validate("crv_design", {"task": "crv_design", "slope_windows": "T3=-6:6"}, KT.PARAMS, KT.DEFAULTS)
-    assert p["slope_windows"] == "T3=-6:6"
-    assert PR.validate("crv_design", {"task": "crv_design"}, KT.PARAMS, KT.DEFAULTS)["slope_windows"] == ""
 
 
 def _cuts(lo, hi):

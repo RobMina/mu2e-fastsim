@@ -42,8 +42,9 @@ def test_replay_shape_and_exhaustion():
     r = ReplayRandom([np.zeros(2)])
     with pytest.raises(ValueError, match="shape"):
         r.random(1)
+    np.testing.assert_array_equal(r.random(2), np.zeros(2))   # a shape error leaves the draw in place
     with pytest.raises(ValueError, match="exhausted"):
-        r.random(0)
+        r.random(2)
 
 
 def test_device_random_repeatable_and_uniform():

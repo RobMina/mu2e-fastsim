@@ -7,11 +7,14 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import pandas as pd
 
+from cryjax import projection as _projection
+from cryjax.projection import highest_intersection  # noqa: F401  (five-face line test, Mu2e y up: up=1 default)
+
 from .cry_native import CrySource
 from .cry_receipts import EXTRACTED_V04_GDML_SHA256, RUN2_V10_GDML_SHA256
 
-MASS = {11: 0.510998910, 13: 105.658367, 22: 0.0, 211: 139.57018,
-        321: 493.677, 2112: 939.56536, 2212: 938.27203}
+MASS = _projection.MASS_MEV
+AXES = (1, 2, 0)            # Mu2e frame: x, y, z = CRY y, z, x (y up), as CosmicCRY maps CRY's showers
 COLUMNS = ["run", "subrun", "event", "idx", "pdg", "genid", "x", "y", "z", "px", "py", "pz", "e", "t"]
 
 
@@ -90,53 +93,11 @@ def _world_box(gdml, sha256, label):
     return digest, lower, upper
 
 
-def highest_intersection(position, direction, lower, upper):
-    """Five-face full-line intersections, inclusive edges, highest y; no floor or forward-ray cut."""
-    position, direction = np.asarray(position, float), np.asarray(direction, float)
-    lower, upper = np.asarray(lower, float), np.asarray(upper, float)
-    result = np.full_like(position, np.nan)
-    highest = np.full(len(position), -np.inf)
-    for axis, plane in ((1, upper[1]), (2, lower[2]), (2, upper[2]), (0, lower[0]), (0, upper[0])):
-        scale = np.divide(plane - position[:, axis], direction[:, axis],
-                          out=np.zeros(len(position)), where=direction[:, axis] != 0)
-        point = position + scale[:, None] * direction
-        point[:, axis] = plane
-        other = [a for a in range(3) if a != axis]
-        hit = ((direction[:, axis] != 0) & np.all(point[:, other] >= lower[other], axis=1)
-               & np.all(point[:, other] <= upper[other], axis=1))
-        use = hit & (point[:, 1] > highest)
-        result[use], highest[use] = point[use], point[use, 1]
-    return result, np.isfinite(highest)
-
-
 def project(batch, config):
-    """Vectorised stock per-particle cut/map and per-raw-shower energy, before shower acceptance."""
-    rows = batch.particles
-    rows = rows[rows["ke"] >= config.min_ke_mev]
-    pdg = rows["pdg"]
-    mass = np.zeros(len(rows))
-    known = np.zeros(len(rows), bool)
-    for p, m in MASS.items():
-        keep = np.abs(pdg) == p
-        mass[keep], known[keep] = m, True
-    if not np.all(known):
-        raise ValueError("unknown CRY particle mass")
-    energy = rows["ke"] + mass
-    shower = rows["shower"].astype(np.int64)
-    sums = np.bincount(shower, weights=energy, minlength=len(batch.cumulative_seconds))
-    position = np.column_stack([rows["y"], rows["z"], rows["x"]]) * 1000 + config.reference_mm
-    direction = np.column_stack([rows["v"], rows["w"], rows["u"]])
-    _, hit = highest_intersection(position, direction, config.target_min_mm, config.target_max_mm)
-    position, world_hit = highest_intersection(position[hit], direction[hit], config.world_min_mm, config.world_max_mm)
-    if not np.all(world_hit):
-        raise RuntimeError("target-intersecting particle misses stock world projection")
-    momentum = np.sqrt(energy[hit] * energy[hit] - mass[hit] * mass[hit])[:, None] * direction[hit]
-    selected = pd.DataFrame({"shower": shower[hit], "pdg": pdg[hit], "e": energy[hit],
-                             "t": rows["t"][hit] - batch.cumulative_seconds[shower[hit]]})
-    for j, a in enumerate("xyz"):
-        selected[a] = position[:, j]
-        selected["p" + a] = momentum[:, j]
-    return selected, sums
+    """Vectorised stock per-particle cut/map and per-raw-shower energy, before shower acceptance
+    (cryjax.projection.project in the Mu2e frame, as a DataFrame)."""
+    rows, sums = _projection.project(batch, config, AXES)
+    return pd.DataFrame(rows), sums
 
 
 class CosmicSource:
@@ -190,6 +151,14 @@ class CosmicSource:
                 self.buffer, self.clocks = selected, clocks
         self.raw_offset += len(batch.cumulative_seconds)
 
+    def _available(self):
+        """Accepted events filled so far; generate fills until `count` are available. A subclass that stages filled
+        batches before they reach buffer/clocks counts them here and joins them in _flush."""
+        return len(self.clocks)
+
+    def _flush(self):
+        """Make every filled event visible in buffer/clocks (the base _fill writes them there directly)."""
+
     def generate(self, count, *, run=1400, subrun=1, first_event=1):
         """Return (gen DataFrame, subruns DataFrame, receipt); no file dependency or per-event Python loop."""
         if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
@@ -199,8 +168,9 @@ class CosmicSource:
             raise ValueError("event identifiers must be nonnegative int32")
         if first_event < 1 or first_event + count > 2**31:
             raise ValueError("event range overflows int32")
-        while len(self.clocks) < count:
+        while self._available() < count:
             self._fill()
+        self._flush()
         use = self.buffer.slot.to_numpy() < count
         gen = self.buffer.loc[use].copy()
         self.buffer = self.buffer.loc[~use].copy()

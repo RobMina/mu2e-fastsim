@@ -5,13 +5,9 @@ import json
 import os
 
 import numpy as np
+from mu2efastsim.paired import binomial_ratio
 
 from . import transport
-
-
-def _binom(k, n):
-    f = k / n
-    return f, np.sqrt(f * (1 - f) / n)
 
 
 def run(g, f, geom, outdir):
@@ -23,11 +19,10 @@ def run(g, f, geom, outdir):
     neg = g["q"] < 0
     m = {"n_muons": n, "n_mu_minus": int(neg.sum())}
     for lab, sel in (("all", np.ones(n, bool)), ("mu_minus", neg)):
-        fg, eg = _binom(g_stop[sel].sum(), sel.sum())
-        ff, ef = _binom(f_stop[sel].sum(), sel.sum())
-        m[f"stop_frac_g4_{lab}"], m[f"stop_frac_fast_{lab}"] = fg, ff
-        m[f"stop_frac_ratio_{lab}"] = ff / fg
-        m[f"stop_frac_ratio_err_{lab}"] = (ff / fg) * np.hypot(eg / fg, ef / ff)
+        q = binomial_ratio(g_stop[sel].sum(), sel.sum(), f_stop[sel].sum(), sel.sum())
+        m[f"stop_frac_g4_{lab}"], m[f"stop_frac_fast_{lab}"] = q["ref"], q["cand"]
+        m[f"stop_frac_ratio_{lab}"] = q["ratio"]
+        m[f"stop_frac_ratio_err_{lab}"] = q["ratio_err"]
     m["fast_fates"] = {transport.FATES[k]: int(v) for k, v in zip(*np.unique(f["fate"], return_counts=True))}
     m["g4_end_codes"] = {int(k): int(v) for k, v in zip(*np.unique(g["codestop"], return_counts=True))}
     m["g4_at_rest_not_in_foil"] = int((g["at_rest"] & ~g_stop).sum())

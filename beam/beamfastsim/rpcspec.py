@@ -12,17 +12,11 @@ import json
 
 import numpy as np
 
+from mu2efastsim.decays import isotropic  # uniform unit vectors on the sphere
+
 ME = 0.510998910
 MPI = 139.57018
 M_AL = 26.981539 * 931.494028
-
-
-def isotropic(rng, n):
-    """Uniform unit vectors on the sphere."""
-    z = rng.uniform(-1, 1, n)
-    phi = rng.uniform(0, 2 * np.pi, n)
-    r = np.sqrt(np.maximum(0, 1 - z * z))
-    return np.column_stack((r * np.cos(phi), r * np.sin(phi), z))
 
 
 def bistirlich(energy):

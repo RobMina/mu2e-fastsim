@@ -170,6 +170,48 @@ def test_live_time_does_not_depend_on_the_clock_start(setup):
     np.testing.assert_allclose(times[1000.0], times[0.0], rtol=0, atol=0.016)
 
 
+def test_batched_host_join_equals_the_per_batch_join(setup):
+    # generate joins the filled device batches once per call; joining after every batch (the earlier code) must give
+    # the same tables, live times and buffered remainder, bit for bit, across calls that carry events over
+    import pandas as pd
+    config = CosmicConfig((0,20000,0), (-10000,-5000,-10000), (10000,10000,10000),
+                          (-200000,-10000,-200000), (200000,15000,200000), "fixture")
+
+    class PerBatch(D.DeviceCosmicSource):
+        def _fill(self):
+            super()._fill()
+            self._flush()
+
+    out = {}
+    for cls in (D.DeviceCosmicSource, PerBatch):
+        with cls(config, seed=11, raw_batch=5000, selected_capacity=2048, table=TABLE, require_gpu=False) as source:
+            calls = [source.generate(n, subrun=k+1) for k, n in enumerate((40, 170, 5, 260))]
+            out[cls] = (calls, source.batches, source.buffer.copy(), source.clocks.copy())
+    (new, nb, buf, clk), (old, ob, obuf, oclk) = out[D.DeviceCosmicSource], out[PerBatch]
+    assert nb == ob and nb > 8                          # several batches per call
+    for (g, s, _), (go, so, _) in zip(new, old):
+        pd.testing.assert_frame_equal(g, go, check_exact=True)
+        pd.testing.assert_frame_equal(s, so, check_exact=True)
+    pd.testing.assert_frame_equal(buf.reset_index(drop=True), obuf.reset_index(drop=True), check_exact=True)
+    np.testing.assert_array_equal(clk, oclk)
+
+
+def test_one_filling_loop_counts_staged_batches(setup):
+    # the base generate is the only filling loop: it counts the device source's staged batches (_available) and joins
+    # them once (_flush); counts it rejects (numpy integers, bools) raise before any batch is filled, never spin
+    config = CosmicConfig((0,20000,0), (-10000,-5000,-10000), (10000,10000,10000),
+                          (-200000,-10000,-200000), (200000,15000,200000), "fixture")
+    with D.DeviceCosmicSource(config, seed=3, raw_batch=5000, selected_capacity=2048, table=TABLE,
+                              require_gpu=False) as source:
+        for bad in (np.int64(10), True, 0):
+            with pytest.raises(ValueError):
+                source.generate(bad)
+        assert source.batches == 0
+        gen, _, _ = source.generate(30)
+        assert source._pending_events == 0 and not source._frames
+        assert source._available() == len(source.clocks) and gen.event.nunique() <= 30
+
+
 @pytest.mark.pr_params("0")
 @pytest.mark.parametrize("species", range(7))
 def test_conditional_energy_sampler_shared_primary_and_exact_pdf_pmf(setup, species):

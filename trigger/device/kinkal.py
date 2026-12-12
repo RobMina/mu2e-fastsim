@@ -45,6 +45,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from mu2efastsim import fitmaterial as _fm, fitmaterial_jax as _fmj
+
 from .exact import g as _g, m as _m, strict
 
 F32, F64, I32, I64 = jnp.float32, jnp.float64, jnp.int32, jnp.int64
@@ -957,398 +959,36 @@ def transit_length(SM, doca, dirdot):
     return _g(_g(2.0 * _sqrt(SM["orad"] * SM["orad"] - _g(d * d))) * angle_factor(dirdot))
 
 
-class _U:
-    pi = 3.14159265358979323846
-    twopi = 2 * pi
-    millimeter = 1.
-    centimeter = 10. * millimeter
-    cm3 = centimeter * centimeter * centimeter
-    meter = 1000. * millimeter
-    m = meter
-    m2 = meter * meter
-    nanosecond = 1.
-    second = 1.e+9 * nanosecond
-    s = second
-    eplus = 1.
-    e_SI = 1.602176487e-19
-    coulomb = eplus / e_SI
-    megaelectronvolt = 1.
-    electronvolt = 1.e-6 * megaelectronvolt
-    kiloelectronvolt = 1.e-3 * megaelectronvolt
-    joule = electronvolt / e_SI
-    MeV, eV, keV = megaelectronvolt, electronvolt, kiloelectronvolt
-    kilogram = joule * second * second / (meter * meter)
-    gram = 1.e-3 * kilogram
-    g = gram
-    ampere = coulomb / second
-    megavolt = megaelectronvolt / eplus
-    volt = 1.e-6 * megavolt
-    weber = volt * second
-    henry = weber / ampere
-    newton = joule / meter
-    hep_pascal = newton / m2
-    atmosphere = 101325 * hep_pascal
-    kelvin = 1.
-    mole = 1.
-    Avogadro = 6.02214179e+23 / mole
-    c_light = 2.99792458e+8 * m / s
-    c_squared = c_light * c_light
-    h_Planck = 6.62606896e-34 * joule * s
-    hbar_Planck = h_Planck / twopi
-    hbarc = hbar_Planck * c_light
-    hbarc_squared = hbarc * hbarc
-    e_squared = eplus * eplus
-    electron_mass_c2 = 0.510998910 * MeV
-    proton_mass_c2 = 938.272013 * MeV
-    mu0 = 4 * pi * 1.e-7 * henry / m
-    epsilon0 = 1. / (c_squared * mu0)
-    elm_coupling = e_squared / (4 * pi * epsilon0)
-    fine_structure_const = elm_coupling / hbarc
-    classic_electr_radius = elm_coupling / electron_mass_c2
-    alpha_rcl2 = fine_structure_const * classic_electr_radius * classic_electr_radius
-    twopi_mc2_rcl2 = twopi * electron_mass_c2 * classic_electr_radius * classic_electr_radius
-    STP_Temperature = 273.15 * kelvin
-    STP_Pressure = 1. * atmosphere
-    universe_mean_density = 1.e-25 * g / cm3
-
-
-def _hround(x):
-    a = abs(x)
-    r = math.floor(a)
-    if a - r >= 0.5:
-        r += 1.0
-    return math.copysign(r, x)
-
-
-class _Elm:
-    """MatEnv ElmPropObj."""
-
-    def __init__(self, z, a):
-        U = _U
-        self.Z, self.A = float(z), float(a)
-        k1, k2, k3, k4 = 0.0083, 0.20206, 0.0020, 0.0369
-        az2 = (U.fine_structure_const * self.Z) * (U.fine_structure_const * self.Z)
-        az4 = az2 * az2
-        coulomb = (k1 * az4 + k2 + 1. / (1. + az2)) * az2 - (k3 * az4 + k4) * az4
-        logZ3 = math.log(self.Z) / 3.
-        iz = int(_hround(self.Z)) - 1
-        if iz <= 3:
-            Lrad, Lprad = [5.31, 4.79, 4.74, 4.71][iz], [6.144, 5.621, 5.805, 5.924][iz]
-        else:
-            Lrad, Lprad = math.log(184.15) - logZ3, math.log(1194.) - 2 * logZ3
-        self.radTsai = 4 * U.alpha_rcl2 * self.Z * (self.Z * (Lrad - coulomb) + Lprad)
-        self.meanExciEnergy = 16. * math.pow(self.Z, 0.9) * U.eV
-        self.taul = 2. * U.MeV / U.proton_mass_c2
-        rate = self.meanExciEnergy / U.electron_mass_c2
-        rate2 = rate * rate
-        self.shell = [(1.10289e5 + 5.14781e8 * rate) * rate2, (7.93805e3 - 2.22565e7 * rate) * rate2,
-                      (-9.92256e1 + 2.10823e5 * rate) * rate2]
-
-
-def _read_tagged(path, tag):
-    with open(path) as fh:
-        lines = fh.read().split("\n")
-    for i, line in enumerate(lines):
-        if tag in line:
-            return lines[i + 1:]
-    raise ValueError(f"{tag} not found in {path}")
-
-
-class _MatDB:
-    """MatEnv MatDBInfo / RecoMatFactory over ElementsList.data and MaterialsList.data."""
-
-    def __init__(self, data_dir):
-        self.elements = {}
-        toks = " ".join(_read_tagged(os.path.join(data_dir, "ElementsList.data"), "Elements_list")).split()
-        i = 0
-        while i < len(toks):
-            name, z, a, niso = toks[i], int(toks[i + 2]), float(toks[i + 3]), int(toks[i + 4])
-            i += 5 + 2 * niso
-            self.elements[name] = (z, a)
-        self.materials = {}
-        for line in _read_tagged(os.path.join(data_dir, "MaterialsList.data"), "Materials_list"):
-            parts = line.split()
-            if not parts or "#" in parts[0]:
-                continue
-            name, dens, nc = parts[0], float(parts[1]), int(parts[4])
-            k = 5
-            comps = []
-            for _ in range(abs(nc)):
-                comps.append((float(parts[k]), parts[k + 1], int(parts[k + 2])))
-                k += 3
-            radlen, temp, press, state = float(parts[k]), float(parts[k + 3]), float(parts[k + 4]), parts[k + 5]
-            emode = -1
-            for t in parts[k + 6:]:
-                try:
-                    float(t)
-                except ValueError:
-                    emode = {"mpv": 0, "moyalmean": 1, "bethemean": 2}[t.lower()]
-            self.materials[name] = dict(density=dens, ncomp=nc, comps=comps, radlen=radlen, temp=temp, press=press,
-                                        state=state, elossmode=emode)
-        self._elm, self._mtr = {}, {}
-
-    def elm(self, name):
-        if name not in self._elm:
-            self._elm[name] = _Elm(*self.elements[name])
-        return self._elm[name]
-
-    def mtr(self, name):
-        if name not in self._mtr:
-            self._mtr[name] = _Mtr(self, name)
-        return self._mtr[name]
-
-
-class _Mtr:
-    """MatEnv MtrPropObj (ComputeDerivedQuantities)."""
-
-    def __init__(self, db, name):
-        U = _U
-        m = db.materials[name]
-        self.density = m["density"]
-        self.radLength = m["radlen"]
-        self.elossMode = m["elossmode"]
-        self.temp = m["temp"] + U.STP_Temperature
-        self.pressure = m["press"] * U.atmosphere
-        self.state = m["state"]
-        if self.density * U.g / U.cm3 < U.universe_mean_density:
-            self.density = U.universe_mean_density / (U.g / U.cm3)
-        nc = m["ncomp"]
-        if nc == 0 or self.state == "undefined":
-            raise ValueError(f"material {name} outside the transcribed MatEnv")
-        self.maxn = abs(nc)
-        self.elements, self.fractions, self.atoms = [], [], None
-        self.ncomp = 0
-        for (w, cname, iflg) in m["comps"]:
-            if iflg == 0:
-                if nc > 0:
-                    self._add_element(db.elm(cname), w)
-                else:
-                    self._add_atoms(db.elm(cname), int(w))
-            else:
-                self._add_material(db.mtr(cname), w)
-
-    def _add_element(self, e, frac):
-        if e in self.elements:
-            self.fractions[self.elements.index(e)] += frac
-        else:
-            self.elements.append(e)
-            self.fractions.append(frac)
-        self.ncomp += 1
-        if self.ncomp == self.maxn:
-            self._derive()
-
-    def _add_material(self, mat, frac):
-        for e, f2 in zip(mat.elements, mat.fractions):
-            if e in self.elements:
-                self.fractions[self.elements.index(e)] += frac * f2
-            else:
-                self.elements.append(e)
-                self.fractions.append(frac * f2)
-        self.ncomp += 1
-        if self.ncomp == self.maxn:
-            self._derive()
-
-    def _add_atoms(self, e, n):
-        if self.atoms is None:
-            self.atoms = []
-        self.elements.append(e)
-        self.atoms.append(n)
-        self.ncomp += 1
-        if len(self.elements) == self.maxn:
-            Amol = 0.
-            for k, el in enumerate(self.elements):
-                Amol += self.atoms[k] * el.A
-            self.fractions = [self.atoms[k] * el.A / Amol for k, el in enumerate(self.elements)]
-            self._derive()
-
-    def _derive(self):
-        U = _U
-        density = self.density * U.g / U.cm3
-        self.nAtoms = []
-        self.totAtoms = self.totElect = 0.
-        for k, el in enumerate(self.elements):
-            n = U.Avogadro * density * self.fractions[k] / (el.A * (U.g / U.mole))
-            self.nAtoms.append(n)
-            self.totAtoms += n
-            self.totElect += n * el.Z
-        self.dEdxFactor = 10 * (U.twopi_mc2_rcl2 * self.totElect) / self.density
-        if self.radLength < 0:
-            radinv = 0.0
-            for k, el in enumerate(self.elements):
-                radinv += self.nAtoms[k] * el.radTsai
-            self.radLength = (DBL_MAX if radinv <= 0.0 else 1. / radinv)
-            self.radLength *= self.density / 10.
-        self.taul = self.elements[0].taul
-        lme = 0.
-        for k, el in enumerate(self.elements):
-            lme += self.nAtoms[k] * el.Z * math.log(el.meanExciEnergy)
-        lme /= self.totElect
-        self.meanExciEnergy = math.exp(lme)
-        self.shell = []
-        for j in range(3):
-            v = 0.
-            for k, el in enumerate(self.elements):
-                v += self.nAtoms[k] * el.shell[j]
-            self.shell.append(v / self.totElect)
-        Cd2 = 4 * U.pi * U.hbarc_squared * U.classic_electr_radius
-        twoln10 = 2. * math.log(10.)
-        self.cdensity = 1. + math.log(self.meanExciEnergy * self.meanExciEnergy / (Cd2 * self.totElect))
-        if self.state in ("solid", "liquid"):
-            icase = 0 if self.meanExciEnergy < 100. * U.keV else 1
-            self.x0 = 0.2 if self.cdensity < [3.681, 5.215][icase] else 0.326 * self.cdensity - [1.0, 1.5][icase]
-            self.x1 = [2.0, 3.0][icase]
-            self.mdens = 3.0
-            if len(self.elements) == 1 and self.getZ() == 1:
-                self.x0, self.x1, self.mdens = 0.425, 2.0, 5.949
-        if self.state == "gas":
-            ClimiG = [10., 10.5, 11., 11.5, 12.25, 13.804]
-            icase = 5
-            self.x0, self.x1, self.mdens = 0.326 * self.cdensity - 2.5, 5.0, 3.
-            while icase > 0 and self.cdensity < ClimiG[icase]:
-                icase -= 1
-            self.x0, self.x1 = [1.6, 1.7, 1.8, 1.9, 2.0, 2.0][icase], [4.0, 4.0, 4.0, 4.0, 4.0, 5.0][icase]
-            if len(self.elements) == 1 and self.getZ() in (1., 2.):
-                raise ValueError("H / He gas outside the transcribed MatEnv")
-            DensitySTP = self.density * U.STP_Pressure * self.temp / (self.pressure * U.STP_Temperature)
-            ParCorr = math.log(self.density / DensitySTP)
-            self.cdensity -= ParCorr
-            self.x0 -= ParCorr / twoln10
-            self.x1 -= ParCorr / twoln10
-        Xa = self.cdensity / twoln10
-        self.adens = twoln10 * (Xa - self.x0) / math.pow((self.x1 - self.x0), self.mdens)
-
-    def getZ(self):
-        if len(self.elements) > 1:
-            z = 0.0
-            for k, el in enumerate(self.elements):
-                z += self.nAtoms[k] / self.totAtoms * el.Z
-            return z
-        return self.elements[0].Z
-
-    def getA(self):
-        if len(self.elements) > 1:
-            a = 0.0
-            for k, el in enumerate(self.elements):
-                a += self.nAtoms[k] / self.totAtoms * el.A
-            return a
-        return self.elements[0].A
-
-
-E_MASS = 5.10998910E-01                      # DetMaterial::e_mass_
+# ------------------------------------------------------------------ 12. MatEnv / DetMaterial (hep-simkernels)
+# The material database and DetMaterial's loss and scattering are hepsimkernels.fitmaterial(_jax); the fit runs them
+# with the stock-exact arithmetic of this module through their `ops` hook. Mu2e keeps the list files (data/) and the
+# KinKalMaterial FHiCL values (settings()).
+_FM_OPS = _fmj.Ops(g=_g, m=_m, dv=_dv, pow=_pow, sqrt=_sqrt, log=jnp.log)
+# the electron radiative loss of the stock KinKal (v03_09_00), before v3.10.0's form (hepsimkernels.fitmaterial)
+ERAD_MODEL = "legacy"
 
 
 def det_material(mp, cfg):
-    """DetMaterial's constants (host) for the device energy loss and scattering."""
-    cm = 10.0
-    d = {"elossmode": mp.elossMode if mp.elossMode >= 0 else cfg["elossmode"], "za": mp.getZ() / mp.getA(),
-         "zeff": mp.getZ(), "aeff": mp.getA(), "radthick": mp.radLength / cm / cm, "eexc": mp.meanExciEnergy,
-         "x0": mp.x0, "x1": mp.x1, "delta0": mp.dEdxFactor, "afactor": mp.adens, "mpower": mp.mdens,
-         "bigc": mp.cdensity, "density": mp.density / cm / cm / cm, "taul": mp.taul, "shell": list(mp.shell)}
-    if d["elossmode"] == 2:
-        raise ValueError("bethemean energy loss outside the transcribed MatEnv")
-    alpha = 1.0 / 137.036
-    d["chic2"] = 1.57e1 * d["zeff"] * (d["zeff"] + 1) / d["aeff"]
-    d["chia2_1"] = 2.007e-5 * math.pow(d["zeff"], 2.0 / 3.0)
-    d["chia2_2"] = 3.34 * _sq(d["zeff"] * alpha)
-    d["scatterfrac"] = cfg["gas"] if (mp.state == "gas" and mp.density < 0.01) else cfg["solid"]
-    ymax = cfg["ebrehms"]
-    d["erad"] = (d["density"] / d["radthick"]) * (4.0 * ymax - 2.0 * _sq(ymax) + math.pow(ymax, 3))
-    d["eradvar"] = _sq(d["density"] / d["radthick"]) * (2.0 * _sq(ymax) / 3.0 - 4.0 * math.pow(ymax, 3) / 9.0 +
-                                                        math.pow(ymax, 4) / 4.0)
-    return d
-
-
-def _mat_beta(mom, mass):
-    return _dv(mom, _sqrt(_g(mom * mom) + _g(mass * mass)))
-
-
-def _mat_gamma(mom, mass):
-    return _dv(_sqrt(_g(mom * mom) + _g(mass * mass)), mass)
-
-
-def _xi(M, beta, pathlen):
-    return _dv(_m(0.153536e2, M["za"], M["density"], jnp.abs(pathlen)), _g(beta * beta))
-
-
-def _density_correction(M, bg2):
-    twoln10 = 2.0 * math.log(10.)
-    x = _dv(jnp.log(bg2), twoln10)
-    lowx = (_g(M["delta0"] * _pow(10.0, _g(2 * (x - M["x0"])))) if M["delta0"] > 0 else jnp.zeros_like(x))
-    delta = _g(twoln10 * x) - M["bigc"]
-    delta = jnp.where(x < M["x1"], delta + _g(M["afactor"] * _pow(M["x1"] - x, M["mpower"])), delta)
-    return jnp.where(x < M["x0"], lowx, delta)
-
-
-def _shell_correction(M, bg2, tau):
-    bg2lim, taulim = 0.0169, 8.4146e-3
-    sh_hi = jnp.zeros_like(bg2)
-    x = jnp.ones_like(bg2)
-    for k in range(3):
-        x = _g(x * bg2)
-        sh_hi = sh_hi + _dv(M["shell"][k], x)
-    sh_lo = 0.0
-    xl = 1.0
-    for k in range(2):
-        xl *= bg2lim
-        sh_lo += M["shell"][k] / xl
-    sh_lo = _g(sh_lo * _dv(jnp.log(_dv(tau, M["taul"])), math.log(taulim / M["taul"])))
-    return jnp.where(bg2 > bg2lim, sh_hi, sh_lo)
-
-
-def _mpv(M, mom, pathlen, mass):
-    pathlen = jnp.abs(pathlen)
-    beta = _mat_beta(mom, mass)
-    gamma = _mat_gamma(mom, mass)
-    tau = gamma - 1
-    beta2 = _g(beta * beta)
-    bg2 = _g(beta2 * _g(gamma * gamma))
-    xi = _xi(M, beta, pathlen)
-    deltap = jnp.log(_dv(_m(2. * E_MASS, bg2), M["eexc"])) + jnp.log(_dv(xi, M["eexc"]))
-    deltap = deltap - beta2
-    deltap = deltap + 0.200
-    deltap = deltap - (_density_correction(M, bg2) + _shell_correction(M, bg2, tau))
-    return _g(deltap * -xi)
+    """DetMaterial's constants (host) for the device energy loss and scattering; cfg: the KinKalMaterial values."""
+    return _fm.det_material(mp, elossmode=cfg["elossmode"], solid=cfg["solid"], gas=cfg["gas"], ebrems=cfg["ebrehms"],
+                            erad_model=ERAD_MODEL)
 
 
 def energy_loss(M, mom, pathlen, mass):
     """DetMaterial::energyLoss (ionization: Moyal mean or MPV, plus the electron's radiative loss)."""
-    beta = _mat_beta(mom, mass)
-    xi = _xi(M, beta, pathlen)
-    dp = _mpv(M, mom, pathlen, mass)
-    if M["elossmode"] == 1:
-        mm = 0.57721566490153286 + math.log(2)
-        ion = _g(-1.0 * (jnp.abs(dp) + _g(xi * mm)))
-    else:
-        ion = dp
-    r = jnp.where(mom > 0.0, ion, 0.0)
-    rad = jnp.abs(mass - E_MASS) < 1e-3
-    return jnp.where(rad, r + _g(_g(-mom * pathlen) * M["erad"]), r)
+    return _fmj.energy_loss(M, mom, pathlen, mass, _FM_OPS)
 
 
 def energy_loss_var(M, mom, pathlen, mass):
-    pisqrt2 = math.pi / math.sqrt(2.0)
-    el = _g(pisqrt2 * _xi(M, _mat_beta(mom, mass), jnp.abs(pathlen)))
-    r = jnp.where(mom > 0.0, _g(el * el), 0.0)
-    mp = _g(mom * pathlen)
-    return jnp.where(jnp.abs(mass - E_MASS) < 1e-3, r + _g(_g(mp * mp) * M["eradvar"]), r)
+    return _fmj.energy_loss_var(M, mom, pathlen, mass, _FM_OPS)
 
 
 def scatter_angle_var(M, mom, pathlen, mass):
-    beta = _mat_beta(mom, mass)
-    invmom2 = _dv(1.0, _g(mom * mom))
-    invb2 = _dv(1.0, _g(beta * beta))
-    path = _g(jnp.abs(pathlen) * M["density"])
-    chic2 = _m(M["chic2"], path, invb2, invmom2)
-    chia2 = _m(M["chia2_1"], 1.0 + _g(M["chia2_2"] * invb2), invmom2)
-    omega = _dv(chic2, chia2)
-    v = _g((0.5 / (1 - M["scatterfrac"])) * omega)
-    sig2factor = 1.0 / (1 + M["scatterfrac"] * M["scatterfrac"])
-    sig2 = _m(sig2factor, chic2, _dv(_g((1 + v) * jnp.log(1 + v)), v) - 1)
-    return jnp.where(mom > 0.0, jnp.maximum(0.0, sig2), 1.0)
+    return _fmj.scatter_angle_var(M, mom, pathlen, mass, _FM_OPS)
 
 
 def radiation_fraction(M, pathlen):
-    return _dv(_g(M["density"] * pathlen), M["radthick"])
+    return _fmj.radiation_fraction(M, pathlen, _FM_OPS)
 
 
 # ------------------------------------------------------------------- 9. inversions (Cholesky, Bunch-Kaufman)
@@ -1937,9 +1577,21 @@ def load_bkg_ann(path):
             (t["tensor_dense3kernel0"].reshape(12, 1), t["tensor_dense3bias0"])]
 
 
+def _f_in_d(x):
+    """float(x) of a double x, held in a double: subnormal floats included (as _f), without a float32 value that the
+    CPU's denormals-are-zero mode would read as 0 in the next operation."""
+    a = jnp.abs(x)
+    sub = (a < 2.0 ** -126) & (a > 0)
+    m = jnp.round(jnp.where(sub, a, 0.0) * 2.0 ** 149)                 # ties to even, exact in double
+    return jnp.where(sub, jnp.copysign(_g(m * 2.0 ** -149), x), x.astype(F32).astype(F64))
+
+
 def bkg_ann(layers, x):
-    """TrainBkg.hxx inference: x [6] float -> float; OpenBLAS sgemm's fused multiply-adds in k order (exact: a float
-    product fits a double), bias added in float, relu, sigmoid 1 / (1 + expf(-x))."""
+    """TrainBkg.hxx inference: x [6] float -> the float output, held in a double; OpenBLAS sgemm's fused
+    multiply-adds in k order (exact: a float product fits a double), bias added in float, relu, sigmoid
+    1 / (1 + expf(-x)). The float quotient is subnormal for -x in about (87.3, 88.7), and XLA's CPU float division
+    flushes it to 0: the quotient is taken in double and rounded to float by hand (the double rounding is innocuous
+    for a quotient: 53 >= 2 * 24 + 2 bits)."""
     from .mva import expf
     x = _f(x)
     for li, (w, b) in enumerate(layers):
@@ -1950,7 +1602,7 @@ def bkg_ann(layers, x):
         x = acc + Bb
         if li < 3:
             x = jnp.where(x > 0, x, np.float32(0.0))
-    return np.float32(1) / (np.float32(1) + expf(-x[0]))
+    return _f_in_d(_dv(1.0, _d(np.float32(1) + expf(-x[0]))))
 
 
 # ----------------------------------------------------------------------------- settings (host, per fit label)
@@ -2045,8 +1697,8 @@ def settings(menu_cfg, fit_label, data_dir, bkg_path=None):
     km = menu_cfg["services"]["GeometryService"]["KinKalMaterial"]
     cfgm = dict(elossmode=int(km["IonizationEnergyLossMode"]), solid=float(km["SolidScatteringFraction"]),
                 gas=float(km["GasScatteringFraction"]), ebrehms=float(km["ElectronBrehmsFraction"]))
-    db = _MatDB(data_dir)
-    mats = {k: det_material(db.mtr(km[n]), cfgm) for k, n in (("wall", "strawWallMaterialName"),
+    db = _fm.MatEnv.from_dir(data_dir)
+    mats = {k: det_material(db.material(km[n]), cfgm) for k, n in (("wall", "strawWallMaterialName"),
                                                                 ("gas", "strawGasMaterialName"),
                                                                 ("wire", "strawWireMaterialName"))}
     return {"label": fit_label, "fdir": m["FitDirection"], "minp": float(np.float32(float(m["HelixMask"]["MinHelixMom"]))),

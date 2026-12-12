@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from mu2efastsim.paired import paired_ratio
 
 from .flash_flux import _identity_rows
 
@@ -16,20 +17,22 @@ SCOPE = "Primary brems, uncollided first emitting-foil exit; no cascades/annihil
 
 
 def paired(low, high, n):
-    """Ratio of sums with paired residual SE; unrepresented events are known zeros."""
+    """Ratio of sums with paired residual SE; unrepresented events are known zeros
+    (hepsimbench.paired.paired_ratio with units=n)."""
     low, high = np.asarray(low, float), np.asarray(high, float)
     if (low.ndim != 1 or low.shape != high.shape or isinstance(n, bool) or
             not np.isfinite(n) or int(n) != n or n < max(1, len(low))):
         raise ValueError("Invalid paired arrays or source-event denominator")
     if not (np.isfinite(low).all() and np.isfinite(high).all()) or np.any(low < 0) or np.any(high < 0):
         raise ValueError("Totals must be finite and nonnegative")
-    a, b = float(low.sum()), float(high.sum())
-    ratio = b / a if a else None
-    se = float(np.sqrt(n / (n - 1) * np.sum((high - ratio * low) ** 2)) / a) if a and n > 1 else None
+    n = int(n)
+    q = paired_ratio(low, high, units=n)
+    a, b = q["ref"], q["cand"]
     mean_se = lambda x: float(np.sqrt(max(0., np.sum(x*x) - x.sum()**2/n) / (n*(n-1)))) if n > 1 else None
     return dict(low_sum=a, high_sum=b, low_per_event=a/n, high_per_event=b/n,
-                low_se=mean_se(low), high_se=mean_se(high), ratio=ratio, ratio_se=se,
-                events=int(n), status="unmeasurable: zero low arm" if not a else "ok" if n > 1 else "SE unavailable: one event")
+                low_se=mean_se(low), high_se=mean_se(high), ratio=q["ratio"] if a else None,
+                ratio_se=q["ratio_se"] if a and n > 1 else None,
+                events=n, status="unmeasurable: zero low arm" if not a else "ok" if n > 1 else "SE unavailable: one event")
 
 
 def read_arm(path, n):

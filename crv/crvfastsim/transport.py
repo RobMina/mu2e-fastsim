@@ -73,52 +73,10 @@ BAND_EDGES_Y = np.array([15400.0, 12000.0, 10000.0, 9000.0, 8000.0, 7000.0, 6000
 
 
 def world_loss(rng, o, d, p, world, edges=None):
-    """Material between o and the MSC plane: (|p| at the plane, total x/X0, survived?, x/X0 per height band,
-    path distance from each band's centre to the plane).
-
-    Loss per material is integrated in slices (slab_loss); materials without constants are treated as concrete. Bands
-    in height (BAND_EDGES_Y) locate where the scattering happens, so the lateral spread at the plane uses the right
-    lever arm (concrete 1-3 m above the CRV scatters with a short arm; the air above it with a long one).
-    """
-    edges = BAND_EDGES_Y if edges is None else edges
-    L = (o[:, 1] - edges[-1]) / -d[:, 1]
-    nb = len(edges) - 1
-    band_xx0 = np.zeros((len(p), nb))
-    band_h = np.zeros((len(p), nb))
-    loss = np.zeros(len(p))
-    x0_air = eloss.radiation_length_mm(materials.AIR)
-    for k in range(nb):
-        y_top, y_bot = edges[k], edges[k + 1]
-        s_top = np.clip((o[:, 1] - y_top) / -d[:, 1], 0, L)
-        s_bot = np.clip((o[:, 1] - y_bot) / -d[:, 1], 0, L)
-        seg = s_bot - s_top
-        if not (seg > 0).any():
-            continue
-        if isinstance(world, core_tr.BandedWorld):   # pre-banded grid (same columns, vectorised over pieces)
-            band_pieces = world.band(k)
-        else:
-            band_pieces = [q for q in world if q[3][1] >= y_bot and q[2][1] <= y_top]
-        act = np.flatnonzero(seg > 0)
-        col = {} if not len(band_pieces) else {
-            k: np.bincount(act, weights=v, minlength=len(p))
-            for k, v in world_mod.column(band_pieces, (o + d * s_top[:, None])[act], d[act], seg[act]).items()}
-        solid = np.zeros(len(p))
-        order = world.mat_order[k] if hasattr(world, "mat_order") else list(col)   # the piece list's order: same draws
-        for name, c in ((m, col[m]) for m in order if m in col):
-            if not c.any():
-                continue
-            mat = materials.BY_NAME.get(name, materials.CONCRETE_MARS)
-            hit = np.flatnonzero(c > 0)
-            loss[hit] += slab_loss(rng, mat, core_tr._p_after(p[hit], loss[hit]), c[hit])
-            band_xx0[:, k] += c / eloss.radiation_length_mm(mat)
-            solid += c
-        air = np.clip(seg - solid, 0, None)
-        loss += eloss.dedx_restricted(materials.AIR, np.maximum(core_tr._p_after(p, loss), 1.0), 1e9) * air
-        band_xx0[:, k] += air / x0_air
-        band_h[:, k] = L - 0.5 * (s_top + s_bot)
-    tk = np.sqrt(p ** 2 + eloss.MMU ** 2) - eloss.MMU - loss
-    p_plane = core_tr._p_after(p, loss)
-    return p_plane, band_xx0.sum(1), tk > 0.5, band_xx0, band_h
+    """Material between o and the MSC plane (mu2efastsim.transport.world_loss with the CRV bands BAND_EDGES_Y by default):
+    (|p| at the plane, total x/X0, survived?, x/X0 per height band, path distance from each band's centre to the plane).
+    A banded_world draws its materials in the piece list's order (mat_order), so both give the same steps for a seed."""
+    return core_tr.world_loss(rng, o, d, p, world, BAND_EDGES_Y if edges is None else edges)
 
 
 def all_primary_muons(gen):
@@ -178,12 +136,13 @@ def load_below(gdml_path, geom, y_plane=None, margin=2000.0):
 
 
 def banded_world(world, edges=None):
-    """core BandedWorld of a stage-C piece list, with each band's materials in first-appearance order (mat_order), the
-    order the piece-list path draws its slab losses in, so both give the same steps for a seed."""
+    """core BandedWorld of a stage-C piece list, with each band's materials in first-appearance order (mat_order =
+    core first_appearance_order, one list per band of `edges`), the order the piece-list path draws its slab losses in,
+    so both give the same steps for a seed. Call world_loss with the same edges (core raises ValueError only when the band
+    count differs; other edges with the same count pass unchecked)."""
     edges = BAND_EDGES_Y if edges is None else np.asarray(edges, float)
     bw = core_tr.BandedWorld(world, edges)
-    bw.mat_order = [list(dict.fromkeys(q[0] for q in world if q[3][1] >= edges[k + 1] and q[2][1] <= edges[k]))
-                    for k in range(len(edges) - 1)]
+    bw.mat_order = core_tr.first_appearance_order(world, edges)
     return bw
 
 
@@ -203,26 +162,8 @@ def _next_crossing(o, d, geom, exclude):
     return it[first], bar[first], t_in[first], t_out[first]
 
 
-def _msc_sample(rng, var, e1, e2):
-    """Correlated (angle, displacement) [n, 2] in two transverse planes for scattering of variance var [rad^2] spread
-    along a segment with E[lever] = e1 and E[lever^2] = e2 (lever = distance from the scattering point to the segment
-    end): theta ~ N(0, var), y = theta e1 + N(0, var (e2 - e1^2)) (the PDG slab case is e1 = L/2, e2 = L^2/3)."""
-    z_t = rng.standard_normal((len(var), 2))
-    z_y = rng.standard_normal((len(var), 2))
-    a = np.sqrt(np.maximum(var, 0.0))
-    dth = z_t * a[:, None]
-    dy = dth * e1[:, None] + z_y * (a * np.sqrt(np.maximum(e2 - e1 ** 2, 0.0)))[:, None]
-    return dth, dy
-
-
-def _kick(pos, d, dth, dy):
-    """Turn direction d by the plane angles dth and displace pos by dy, in two planes perpendicular to d."""
-    ref = np.where(np.abs(d[:, [0]]) < 0.9, np.array([[1.0, 0, 0]]), np.array([[0, 0, 1.0]]))
-    u = np.cross(d, ref)
-    u /= np.linalg.norm(u, axis=1)[:, None]
-    v = np.cross(d, u)
-    dn = d + u * np.tan(dth[:, [0]]) + v * np.tan(dth[:, [1]])
-    return pos + u * dy[:, [0]] + v * dy[:, [1]], dn / np.linalg.norm(dn, axis=1)[:, None]
+# correlated (angle, displacement) sampling and the kick: hep-simkernels transport (generic since 2026-12)
+from mu2efastsim.transport import msc_sample as _msc_sample, kick as _kick   # noqa: E402
 
 
 def scattered_crossings(rng, o, d, p_base, x_above, geom, below, cut, max_iter=1000):
@@ -335,31 +276,9 @@ def scattered_crossings(rng, o, d, p_base, x_above, geom, below, cut, max_iter=1
 # range_out (default for extracted_v04, runconfig.range_out): the muon's kinetic energy near the end of its range
 SUBSTEP_FRACTION = 0.1   # mean loss over the bar above this fraction of the kinetic energy: sub-step the bar
 SUBSTEP_N = 10
-_RANGE_TABLES = {}
-RANGE_STRAGGLE = 0.033   # muon range straggling sigma_R / R (Bohr: ~1.1 % for protons x sqrt(m_p / m_mu))
-RANGE_NEAR = 0.3         # mean loss above this fraction of the kinetic energy: straggle the range, not the energy
-
-
-def _range_loss(mat, p, length, g=None):
-    """Mean kinetic-energy loss [MeV] over `length` [mm] from the CSDA range of the full mean dE/dx: T(R(T) - length),
-    the whole kinetic energy when the muon ranges out inside. With g (standard normals) the range is straggled,
-    R (1 + RANGE_STRAGGLE g)."""
-    key = getattr(mat, "name", id(mat))
-    if key not in _RANGE_TABLES:
-        # Bethe is not valid below ~1 MeV (it turns negative near 1 MeV/c): start at 15 MeV/c, with the residual
-        # range there T0 / (2 dE/dx(T0)) (dE/dx keeps rising below), and R linear to 0 at T = 0
-        pg = np.geomspace(15.0, 1e6, 4000)
-        tg = np.sqrt(pg ** 2 + eloss.MMU ** 2) - eloss.MMU
-        inv = 1.0 / eloss.dedx_restricted(mat, pg, 1e9)
-        rg = 0.5 * tg[0] * inv[0] + np.r_[0.0, np.cumsum(0.5 * (inv[1:] + inv[:-1]) * np.diff(tg))]
-        _RANGE_TABLES[key] = (np.r_[0.0, tg], np.r_[0.0, rg])
-    tg, rg = _RANGE_TABLES[key]
-    tin = np.sqrt(np.asarray(p, float) ** 2 + eloss.MMU ** 2) - eloss.MMU
-    r0 = np.interp(tin, tg, rg)
-    if g is not None:
-        r0 = r0 * np.maximum(1 + RANGE_STRAGGLE * g, 0.0)
-    rout = r0 - np.asarray(length, float)
-    return tin - np.where(rout > 0, np.interp(rout, rg, tg), 0.0)
+# CSDA range table, range straggling and the range-out loss: hep-simkernels transport (generic since 2026-12)
+from mu2efastsim.transport import (RANGE_NEAR, RANGE_STRAGGLE, _RANGE_TABLES,  # noqa: E402,F401
+                                   range_loss as _range_loss)
 
 
 def _delta_energy(rng, p, length, cut):
@@ -382,8 +301,7 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
       msc_tail: single-scattering (screened Rutherford) tail per height band above the Gaussian core
         (mu2efastsim.transport.single_scatter_tail; tail_k = threshold in units of theta0, None = density crossing);
       sliced_msc: each band scatters with its own |p| (band_p) instead of the column's geometric mean.
-    Both come from the shared core world_loss (the tracker's --msc-tail / --sliced-msc); the default path keeps the
-    CRV's own world_loss.
+    Both come from the shared core world_loss (the tracker's --msc-tail / --sliced-msc), as does the default path.
     all_muons (default True since 2026-10-23): transport every generated muon, not only the first of each event (CRY
     makes 0.3 % multi-muon events, which carried 2.5 GeV of the 7.3 GeV G4-minus-fast CRV energy on g4ref_v1 11-20).
     Muon i of an event gets SimParticle key i (1 = the first muon, so single-muon events are unchanged); steps point to
