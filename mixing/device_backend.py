@@ -15,6 +15,9 @@ import awkward as ak
 import numpy as np
 import uproot
 
+import mu2efastsim  # noqa: F401  (first, so hep-simkernels reads the MU2EFS_ settings)
+from hepsimkernels.device import audit
+
 from . import device_occupancy
 from .device_source import Layout, pack_source, sample_overlay
 from .fast_detectors import save_sampling, write_output
@@ -44,24 +47,8 @@ class Source(StreamSource):
         self._batch_index += 1
 
 
-def _audit_program(program):
-    """Reject host callbacks, including pure callbacks nested in compiled control flow."""
-    if isinstance(program, (tuple, list)):
-        for child in program:
-            _audit_program(child)
-    elif isinstance(program, dict):
-        for child in program.values():
-            _audit_program(child)
-    elif hasattr(program, "eqns"):
-        if program.effects:
-            raise ValueError("device program has effects/host callbacks")
-        for equation in program.eqns:
-            name = equation.primitive.name.lower()
-            if any(token in name for token in ("callback", "infeed", "outfeed")):
-                raise ValueError(f"device program contains host operation: {name}")
-            _audit_program(equation.params)
-    elif hasattr(program, "jaxpr"):
-        _audit_program(program.jaxpr)
+# Reject host callbacks, including pure callbacks nested in compiled control flow.
+_audit_program = audit.check_device_only
 
 
 class Backend:
