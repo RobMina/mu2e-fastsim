@@ -16,7 +16,7 @@ from typing import Mapping, Optional, Sequence
 from hependpoints import staging as _staging
 from hependpoints.staging import (ChannelSlots, NodeLocks, StagingError, StreamedTask, cache_state_shell,  # noqa: F401
                                   node_cache_key, parallel, read_inbox, stage_dir, stream_entries, stream_file,
-                                  stream_rate, wait_shell)
+                                  stream_rate, wait_budget_s, wait_shell)
 
 from mu2efastsim import site
 
