@@ -92,3 +92,57 @@ def test_stage_c_range_schema_and_repeat():
         J.transport(a, g, np.random.default_rng(33), stage="C", prepared=dev, range_out=False)
     with pytest.raises(ValueError, match="stage C"):
         J.DeviceTransport(g, stage="A", range_out=True)
+
+
+# the crv range-out kernel as it was before it moved to hep-simkernels (frozen reference for the swap)
+_FROZEN = """
+import json, sys
+import numpy as np, jax, jax.numpy as j
+from crvfastsim import range_out_jax as R, transport as T
+from mu2efastsim import eloss as E, materials as M, precision as dprec
+
+dprec.register(__name__)   # as range_out_jax: its creators follow MU2EFS_DEVICE_FLOAT (the old table was built there)
+
+def old_table(mat):
+    T._range_loss(mat, np.zeros(0), np.zeros(0))
+    return tuple(j.asarray(a) for a in T._RANGE_TABLES[getattr(mat, "name", id(mat))])
+
+def old_range_loss(p, length, knots, normal=None):
+    tin = j.sqrt(p * p + E.MMU ** 2) - E.MMU
+    tg, rg = knots
+    r0 = j.interp(tin, tg, rg)
+    if normal is not None:
+        r0 *= j.maximum(1 + T.RANGE_STRAGGLE * normal, 0.)
+    rout = r0 - length
+    return tin - j.where(rout > 0, j.interp(rout, rg, tg), 0.)
+
+mat = M.BY_NAME["G4_Al"]
+new, old = R.table(mat), old_table(mat)
+assert all(a.dtype == b.dtype and np.array_equal(np.asarray(a), np.asarray(b)) for a, b in zip(new, old))
+dt = new[0].dtype
+p = j.asarray(np.geomspace(1, 1e5, 257), dt)
+length = j.asarray(np.geomspace(.01, 10000, 257), dt)
+normal = j.asarray(np.linspace(-3, 3, 257), dt)
+for g in (None, normal):
+    a = np.asarray(jax.jit(R.range_loss)(p, length, new, g))
+    b = np.asarray(jax.jit(old_range_loss)(p, length, old, g))
+    assert a.dtype == b.dtype and np.array_equal(a.view(np.uint8), b.view(np.uint8)), g is None
+print(dprec.FLOAT.name, dt)
+"""
+
+
+@pytest.mark.parametrize("device_float", ["float64", "float32"])
+def test_range_out_matches_the_former_crv_kernel(device_float):
+    """table / range_loss (now hep-simkernels transport.range_table / transport_jax.range_loss) give the former crv
+    knots and losses bit for bit, with and without straggling, in each device float (fresh process per setting)."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    env = {k: v for k, v in os.environ.items() if k != "HEPSIMKERNELS_ENV_PREFIX"}
+    env["MU2EFS_DEVICE_FLOAT"] = device_float
+    root = str(Path(__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = os.pathsep.join(q for q in (root, os.environ.get("PYTHONPATH", "")) if q)
+    r = subprocess.run([sys.executable, "-c", _FROZEN], capture_output=True, text=True, timeout=300, env=env)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split()[0] == device_float
