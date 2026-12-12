@@ -185,6 +185,15 @@ behaviour and any stock-art route outside the chain's levels:
     transported rows on the same births and keys (100,000 each of CE, DIO and RPC electrons, both dtypes), the fit,
     quality and CE-selected efficiencies agree within their paired errors (CE selection: CE -0.2 / +0.2 +- 0.17 %,
     DIO -0.1 / +0.1 +- 0.22 %, RPC -0.8 / -0.5 +- 0.5 %, float64 / float32), and so do the observable shapes.
+  - `rpc_pmin=fiducial` (opt-in, by name only) runs only the RPC events whose electron birth has |p| >= 60 MeV/c (the
+    W4 fiducial cut on the tracker-entry momentum), and of their positrons those at or above it; the default `all`
+    runs every birth. Energy is only lost on the way to the tracker, so no dropped event can pass the W4 fiducial
+    selection: the W4 fiducial observables are unchanged exactly. What is lost is the tracker-entry records of the
+    dropped events (about 59% of the production RPC electron births) and the straw rows and digis of the few of them
+    that reach the tracker (about 0.15% leave any rows), plus the positron steps below the cut, so it does not serve
+    trigger or digi studies. At equal batch (500,000 births per call) and equal dtype it runs 2.1x the rate of the
+    default pair chain in float32; in float64 the default does not fit in memory at that batch, while `rpc_pmin`
+    does. `run(rpc_pmin=)` returns the kept events' outputs with their input `rows` and the `generated` count.
   - The response layer is not a level. Its default tables are measured on the full Geant4 events and draw residuals
     and quality jointly from reference tracks (pools); the CE-only tables (`DeviceChain(response="ceonly")`) remain
     available by name.

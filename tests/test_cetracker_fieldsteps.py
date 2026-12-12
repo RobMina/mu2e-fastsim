@@ -151,3 +151,44 @@ def test_transport_pair_appends_the_positron_rows_to_each_event():
     ch.transport = bad
     with pytest.raises(ValueError, match="positron births"):
         ch.transport_pair("e-", "e+", 7)
+
+
+def test_transport_pair_with_positron_rows_merges_each_positron_into_its_event():
+    """rpc_pmin: a positron leg of some events only; positron_rows names each positron's electron row."""
+    jnp = pytest.importorskip("jax.numpy")
+    from trkfastsim.sim import fieldsteps_jax as FJ
+    R = FJ.R_CAP
+
+    def leg(rows, tag):
+        n = len(rows)
+        valid = np.zeros((n, R), bool)
+        for i, k in enumerate(rows):
+            valid[i, :k] = True
+        steps = {"valid": jnp.asarray(valid), "t": jnp.asarray(np.where(valid, tag, 0.0))}
+        trk = FJ.Result(steps, {"x": jnp.zeros(n)}, {})
+        return dict(has_entry=jnp.ones(n, bool), x=jnp.zeros((n, 3)), p=jnp.zeros((n, 3)), t=jnp.zeros(n),
+                    nrow=jnp.asarray(rows), nrow_dts=jnp.asarray(rows) - 1, tracker=trk, cechain=None, timing={})
+
+    ch = object.__new__(H.DeviceChain)
+    calls = []
+
+    def fake(births, seed, positron=False):
+        calls.append(positron)
+        return leg([3, 1], 2.0) if positron else leg([5, 2, 4], 1.0)
+    ch.transport = fake
+    res = ch.transport_pair(["e-"] * 3, ["e+"] * 2, 7, positron_rows=[2, 0])
+    assert calls == [False, True]
+    v = np.asarray(res["tracker"].steps["valid"])
+    t = np.asarray(res["tracker"].steps["t"])
+    assert list(v.sum(1)) == [6, 2, 7]                       # event 0 gets the second positron, event 2 the first
+    assert (t[2, :4] == 1.0).all() and (t[2, 4:7] == 2.0).all() and (t[0, 5] == 2.0)
+    assert list(np.asarray(res["nrow"])) == [5, 2, 4]           # the electron's rows feed the response
+    assert list(np.asarray(res["nrow_dts"])) == [4 + 0, 1, 3 + 2]
+    assert list(res["positron"]["rows"]) == [2, 0] and res["pair"]["dropped"] == 0
+
+    calls.clear()
+    res = ch.transport_pair(["e-"] * 3, [], 7, positron_rows=[])   # no positron kept: the electron leg alone
+    assert calls == [False] and res["positron"] == {} and res["pair"]["dropped"] == 0
+    for rows in ([0, 0], [0, 3], [-1, 1], [1]):
+        with pytest.raises(ValueError, match="positron_rows"):
+            ch.transport_pair(["e-"] * 3, ["e+"] * 2, 7, positron_rows=rows)

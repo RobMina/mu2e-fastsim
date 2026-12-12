@@ -111,6 +111,7 @@ def births_from_stops(rng, stops, keys):
 
 PAIR_COLUMNS = ("positron_p", "positron_u")    # the positron of each pair in an RPC generator file (rpcspec, rpcstudy)
 RPC_LEGS = ("pair", "electron")                 # W4 approximation rpc_legs: both leptons (default) or the electron only
+RPC_PMIN_FIDUCIAL = 60.0                        # [MeV/c] W4 approximation rpc_pmin=fiducial: the W4 fiducial cut
 
 
 def has_pairs(src):
@@ -634,14 +635,19 @@ class DeviceChain:
         return RD.apply(self.resp, jax.random.fold_in(jax.random.PRNGKey(seed), 2), res["has_entry"], res["nrow"],
                         res["x"], res["p"], res["t"], observables=self.track_observables)
 
-    def transport_pair(self, births, positrons, seed):
+    def transport_pair(self, births, positrons, seed, positron_rows=None):
         """Pair events: the electron births and, one per event in the same order, the positron births, each leg
         through transport (the positron with positron=True); the positron leg's straw steps (with its albedo and
         deltas) are appended to the event's rows (albedo.merge_records; beyond R_CAP dropped and counted). Returns the
         electron leg's dict with the merged tracker steps and nrow_dts (both legs), `positron` (the positron leg's
-        has_entry, x, p, t, nrow, nrow_dts, cechain, stats) and `pair` (dropped records)."""
+        has_entry, x, p, t, nrow, nrow_dts, cechain, stats) and `pair` (dropped records). positron_rows (opt-in): the
+        electron row of each positron birth, for a positron leg that holds only some events (rpc_pmin); the positron
+        outputs are then per positron birth, and events without one get no positron rows. With no positron birth the
+        electron leg is returned with an empty `positron` and dropped 0."""
         import jax.numpy as jnp
         from trkfastsim.sim import albedo as AL, fieldsteps_jax as FJ
+        if positron_rows is not None:
+            return self._transport_pair_rows(births, positrons, seed, np.asarray(positron_rows))
         re = self.transport(births, seed)
         rp = self.transport(positrons, seed, positron=True)
         n = int(re["has_entry"].shape[0])
@@ -657,12 +663,37 @@ class DeviceChain:
         out["pair"] = dict(dropped=int(dropped))
         return out
 
-    def __call__(self, births, seed, digis=True, event_timing=None, positrons=None):
+    def _transport_pair_rows(self, births, positrons, seed, rows):
+        """transport_pair with positron i belonging to electron row rows[i] (each row at most once)."""
+        import jax.numpy as jnp
+        from trkfastsim.sim import albedo as AL, fieldsteps_jax as FJ
+        re = self.transport(births, seed)
+        n = int(re["has_entry"].shape[0])
+        m = len(positrons[0]) if isinstance(positrons, tuple) else len(positrons)
+        if rows.shape != (m,) or (m and (rows.min() < 0 or rows.max() >= n or np.unique(rows).size != m)):
+            raise ValueError(f"transport_pair: positron_rows must give each of the {m} positron births its own "
+                             f"electron row in [0, {n})")
+        if m == 0:
+            return dict(re, positron={}, pair=dict(dropped=0))
+        rp = self.transport(positrons, seed, positron=True)
+        r = jnp.asarray(rows)
+        steps, dropped = AL.merge_records(re["tracker"].steps, rp["tracker"].steps, r, jnp.ones(m, bool), FJ.R_CAP)
+        out = dict(re, tracker=re["tracker"]._replace(steps=steps))
+        if re.get("nrow_dts") is not None and rp.get("nrow_dts") is not None:
+            out["nrow_dts"] = re["nrow_dts"].at[r].add(rp["nrow_dts"])
+        out["positron"] = {k: v for k, v in rp.items() if k != "tracker"}
+        out["positron"]["final"] = rp["tracker"].final
+        out["positron"]["rows"] = rows
+        out["pair"] = dict(dropped=int(dropped))
+        return out
+
+    def __call__(self, births, seed, digis=True, event_timing=None, positrons=None, positron_rows=None):
         """One batch: transport (or transport_pair with positrons: positron births, one per electron birth, same
         order), digis (optional) and the electron's track observables."""
         if digis and self.cond is not None and self.nrow is not None:
             raise ValueError("nrow_library (sampled rows) has no tracker steps to digitise: call with digis=False")
-        res = self.transport(births, seed) if positrons is None else self.transport_pair(births, positrons, seed)
+        res = (self.transport(births, seed) if positrons is None
+               else self.transport_pair(births, positrons, seed, positron_rows=positron_rows))
         if digis and self.cond is not None:
             res["digis"] = self.digitize(res, seed, event_timing)
         if self.resp is not None:
@@ -678,11 +709,34 @@ DIGI_ELECTRONICS = {"entries_per_straw": 1.25, "saturation_rows": "auto", "satur
                     "saturation_tiles": "bounded"}
 
 
-def run(stops_or_births, seed, *, n=None, digis=True, event_timing=None, positrons=None, **chain_kw):
+def rpc_pmin_select(births, positrons, pmin):
+    """W4 approximation rpc_pmin: the events whose electron birth has |p| >= pmin [MeV/c], and of their positron
+    births those with |p| >= pmin. births, positrons: DataFrames (births_from_starts, positron_births_from_starts;
+    positrons may be None). Returns (kept births, kept positrons or None, generated rows of the kept births, electron
+    row of each kept positron within the kept births or None)."""
+    mom = lambda f: np.linalg.norm(f[["px", "py", "pz"]].to_numpy(float), axis=1)
+    keep = mom(births) >= float(pmin)
+    rows = np.flatnonzero(keep)
+    kept = births.iloc[rows].reset_index(drop=True)
+    if positrons is None:
+        return kept, None, rows, None
+    if len(positrons) != len(births):
+        raise ValueError(f"rpc_pmin: {len(births)} births but {len(positrons)} positron births")
+    pk = keep & (mom(positrons) >= float(pmin))
+    prow = (np.cumsum(keep) - 1)[pk]
+    return kept, positrons.iloc[np.flatnonzero(pk)].reset_index(drop=True), rows, prow
+
+
+def run(stops_or_births, seed, *, n=None, digis=True, event_timing=None, positrons=None, rpc_pmin=None, **chain_kw):
     """One batch through DeviceChain (built once per process and configuration): stops_or_births is a stop table
     (dict/npz with x, y, z, t; then n births are drawn) or births ((x, u, p, t), or a DataFrame with KEY + STATE
     columns such as births_from_starts gives). positrons: positron births in the same form, one per electron birth
-    (pair events, DeviceChain.transport_pair; the W4 default for RPC). Returns DeviceChain's dict."""
+    (pair events, DeviceChain.transport_pair; the W4 default for RPC). Returns DeviceChain's dict.
+    rpc_pmin (opt-in, W4 approximation rpc_pmin, births as DataFrames): only the events whose electron birth has
+    |p| >= rpc_pmin MeV/c run, and of their positrons those at or above it (rpc_pmin_select). The electron's
+    tracker-entry momentum cannot exceed its birth momentum, so no dropped event can pass a tracker-entry cut at or
+    above rpc_pmin. The per-event outputs are then those of the kept events; `rows` gives their rows in the input and
+    `generated` the input's event count (with no kept event, the dict holds only these two)."""
     key = tuple(sorted((k, tuple(v) if isinstance(v, (list, tuple)) else tuple(sorted(v.items())) if isinstance(v, dict)
                         else v) for k, v in chain_kw.items()))
     if key not in _CHAIN:
@@ -695,7 +749,19 @@ def run(stops_or_births, seed, *, n=None, digis=True, event_timing=None, positro
         births = ch.births(stops_or_births, int(n), seed)
     else:
         births = stops_or_births
-    return ch(births, seed, digis=digis, event_timing=event_timing, positrons=positrons)
+    if rpc_pmin is None:
+        return ch(births, seed, digis=digis, event_timing=event_timing, positrons=positrons)
+    if not isinstance(births, pd.DataFrame) or (positrons is not None and not isinstance(positrons, pd.DataFrame)):
+        raise ValueError("run: rpc_pmin needs births (and positrons) as DataFrames, e.g. births_from_starts")
+    generated = len(births)
+    births, positrons, rows, prow = rpc_pmin_select(births, positrons, rpc_pmin)
+    if not len(births):
+        return dict(rows=rows, generated=generated)
+    if event_timing is not None:
+        event_timing = {k: np.asarray(v)[rows] for k, v in event_timing.items()}
+    res = ch(births, seed, digis=digis, event_timing=event_timing, positrons=positrons, positron_rows=prow)
+    res.update(rows=rows, generated=generated)
+    return res
 
 
 def bench_prepare(n, seed=None):
@@ -710,10 +776,10 @@ def bench_prepare(n, seed=None):
     return DeviceChain.births(stops, int(n), int(seed)), int(n), int(seed)
 
 
-def bench_run(prepared, seed=1, digis=True, rpc_legs="pair", **chain_kw):
+def bench_run(prepared, seed=1, digis=True, rpc_legs="pair", rpc_pmin=None, **chain_kw):
     """mu2efastsim.bench entry point: n births drawn from the stops (or the births bench_prepare drew for its seed,
     which then replaces `seed`), then the whole device chain. Returns the device outputs the timer waits on.
-    rpc_legs (W4 approximation) has no effect here: CE births from stops have no positron."""
+    rpc_legs and rpc_pmin (W4 approximations) have no effect here: CE births from stops are not RPC events."""
     if rpc_legs not in RPC_LEGS:
         raise ValueError(f"rpc_legs must be one of {RPC_LEGS}, not {rpc_legs!r}")
     if len(prepared) == 3:
@@ -742,19 +808,21 @@ def bench_prepare_starts(n, seed=None):
     return take(g), take(gp), int(n), None if seed is None else int(seed)
 
 
-def bench_run_starts(prepared, seed=1, digis=True, rpc_legs="pair", **chain_kw):
+def bench_run_starts(prepared, seed=1, digis=True, rpc_legs="pair", rpc_pmin=None, **chain_kw):
     """mu2efastsim.bench entry point for generator-file births (bench_prepare_starts): the whole device chain on the
     prepared births. An RPC file runs pair events (both legs, transport_pair) unless rpc_legs="electron" (W4
-    approximation rpc_legs); a DIO file has no positrons and runs the electrons. Returns the device outputs the timer
-    waits on."""
+    approximation rpc_legs); a DIO file has no positrons and runs the electrons. rpc_pmin (W4 approximation rpc_pmin,
+    opt-in): only the events whose electron birth has |p| >= rpc_pmin run (run(rpc_pmin=)); the timer still counts every
+    prepared birth. Returns the device outputs the timer waits on."""
     if rpc_legs not in RPC_LEGS:
         raise ValueError(f"rpc_legs must be one of {RPC_LEGS}, not {rpc_legs!r}")
     births, positrons, n, s = prepared
     if s is not None:
         seed = s
-    res = run(births, seed, digis=digis, positrons=positrons if rpc_legs == "pair" else None, **chain_kw)
-    return dict(track=res.get("track"), nrow=res["nrow"],
-                steps_len=None if res["tracker"] is None else res["tracker"].steps["len"],
+    pmin = {} if rpc_pmin is None else {"rpc_pmin": float(rpc_pmin)}
+    res = run(births, seed, digis=digis, positrons=positrons if rpc_legs == "pair" else None, **pmin, **chain_kw)
+    return dict(track=res.get("track"), nrow=res.get("nrow"),
+                steps_len=None if res.get("tracker") is None else res["tracker"].steps["len"],
                 digis=None if "digis" not in res else res["digis"]["adc"])
 
 

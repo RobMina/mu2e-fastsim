@@ -84,7 +84,19 @@ _RPC_LEGS = Approximation(
     switch="bench entry cetracker:bench_run_starts(rpc_legs=); run(positrons=) / DeviceChain.transport_pair (the "
            "cetracker CLI writes the electron only)")
 
-W2 = Workflow("W2-W4", "stops or DIO/RPC electrons to tracker steps, digis and observables", _TRACKER + (_RPC_LEGS,),
+_RPC_PMIN = Approximation(
+    "rpc_pmin", "W4 RPC events at the track-observable boundary: every generated capture (default), or only the events "
+    "whose electron birth has |p| >= 60 MeV/c, the W4 fiducial cut, with their positron births at or above it "
+    "(fiducial); the electron's tracker-entry momentum cannot exceed its birth momentum, so the W4 fiducial yield is "
+    "unchanged; the dropped events have no tracker-entry record, steps or digis",
+    levels=("all", "fiducial"), default="all", sets={"fiducial": {"rpc_pmin": 60.0}}, fidelity="all",
+    alternative=NONE,
+    stock="Geant4 transports every capture; all is the stock scope (the dropped events make tracker steps in about "
+          "0.15 % of cases and never a tracker-entry electron above 60 MeV/c)",
+    switch="bench entry cetracker:bench_run_starts(rpc_pmin=); run(rpc_pmin=) (opt-in, by name only)")
+
+W2 = Workflow("W2-W4", "stops or DIO/RPC electrons to tracker steps, digis and observables",
+              _TRACKER + (_RPC_LEGS, _RPC_PMIN),
               fixed={**_TRACKER_FIXED,
                      "rpc_internal_conversion_only": "W4: internal conversion pairs only; no external RPC (stock: "
                                                      "external RPC, the photon transported and converted in "

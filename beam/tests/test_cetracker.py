@@ -253,6 +253,56 @@ def test_run_takes_a_births_frame_as_births_not_as_a_stop_table(monkeypatch):
     assert seen["births"] is g and seen["positrons"] is gp
 
 
+def test_rpc_pmin_select_keeps_events_by_the_electron_and_maps_their_positrons():
+    src = _pair_file(8)
+    g = H.births_from_starts(src)
+    pe = np.linalg.norm(g[["px", "py", "pz"]].to_numpy(), axis=1)
+    cut = float(np.median(pe))
+    src["positron_p"] = np.where(np.arange(8) % 2, 2 * cut, cut / 2)   # every other positron below the cut
+    gp = H.positron_births_from_starts(src)
+    pp = np.linalg.norm(gp[["px", "py", "pz"]].to_numpy(), axis=1)
+    kept, kp, rows, prow = H.rpc_pmin_select(g, gp, cut)
+    assert list(rows) == list(np.flatnonzero(pe >= cut)) and list(kept.event) == list(g.event[rows])
+    both = np.flatnonzero((pe >= cut) & (pp >= cut))
+    assert 0 < len(both) < len(rows) and list(kp.event) == list(gp.event[both])
+    assert list(kept.event[prow]) == list(kp.event)              # each positron points at its own event
+    kept, kp, rows, prow = H.rpc_pmin_select(g, None, cut)
+    assert kp is None and prow is None and len(kept) == len(rows)
+    with pytest.raises(ValueError, match="positron births"):
+        H.rpc_pmin_select(g, gp.iloc[:2], cut)
+
+
+def test_run_with_rpc_pmin_runs_the_kept_events_and_reports_their_rows(monkeypatch):
+    seen = {}
+
+    class Chain:
+        def __init__(self, **kw):
+            pass
+
+        def __call__(self, births, seed, digis=True, event_timing=None, positrons=None, positron_rows=None):
+            seen.update(births=births, positrons=positrons, positron_rows=positron_rows, event_timing=event_timing)
+            return {"nrow": np.zeros(len(births))}
+    monkeypatch.setattr(H, "DeviceChain", Chain)
+    monkeypatch.setattr(H, "_CHAIN", {})
+    src = _pair_file(6)
+    g, gp = H.births_from_starts(src), H.positron_births_from_starts(src)
+    pe = np.linalg.norm(g[["px", "py", "pz"]].to_numpy(), axis=1)
+    cut = float(np.median(pe))
+    timing = {"pbtime": np.arange(6.0)}
+    res = H.run(g, 1, positrons=gp, rpc_pmin=cut, event_timing=timing)
+    rows = np.flatnonzero(pe >= cut)
+    assert list(res["rows"]) == list(rows) and res["generated"] == 6 and len(res["nrow"]) == len(rows)
+    assert list(seen["births"].event) == list(g.event[rows]) and seen["positron_rows"] is not None
+    assert list(seen["event_timing"]["pbtime"]) == list(rows.astype(float))
+    seen.clear()
+    res = H.run(g, 1, rpc_pmin=1e9)                               # nothing kept: no chain call
+    assert seen == {} and res["generated"] == 6 and len(res["rows"]) == 0
+    H.run(g, 1, positrons=gp)                                     # default: every event, 1:1 pairs
+    assert seen["births"] is g and seen["positron_rows"] is None
+    with pytest.raises(ValueError, match="DataFrames"):
+        H.run((np.zeros((1, 3)), np.ones((1, 3)), np.ones(1), np.zeros(1)), 1, rpc_pmin=60.0)
+
+
 def test_bench_run_starts_runs_pairs_unless_rpc_legs_electron(monkeypatch):
     seen = []
 

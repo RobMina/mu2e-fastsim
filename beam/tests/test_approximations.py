@@ -23,14 +23,15 @@ def test_declarations_load_by_workflow_and_alias():
 
 
 def test_w2_levels_are_device_chain_keywords():
-    """Every level's argument is a DeviceChain keyword, except rpc_legs, which the bench entries take themselves."""
+    """Every level's argument is a DeviceChain keyword, except rpc_legs and rpc_pmin, which the bench entries take
+    themselves."""
     import inspect
     params = inspect.signature(H.DeviceChain.__init__).parameters
     entry = set(inspect.signature(H.bench_run_starts).parameters) & set(inspect.signature(H.bench_run).parameters)
     for a in BA.W2.approximations:
         for level in a.levels:
             for key in a.sets.get(level, {}):
-                assert key in params or (key == "rpc_legs" and key in entry), (a.name, key)
+                assert key in params or (key in ("rpc_legs", "rpc_pmin") and key in entry), (a.name, key)
 
 
 def test_rpc_legs_defaults_to_pairs_and_electron_reaches_the_bench_entries():
@@ -40,6 +41,21 @@ def test_rpc_legs_defaults_to_pairs_and_electron_reaches_the_bench_entries():
     for preset in A.PRESETS:
         assert "rpc_legs" not in BA.W2.select(preset).arguments()
     assert BA.W2.select(overrides={"rpc_legs": "electron"}).arguments() == {"rpc_legs": "electron"}
+
+
+def test_rpc_pmin_is_opt_in_by_name_and_reaches_the_bench_entry(monkeypatch):
+    a = BA.W2.get("rpc_pmin")
+    assert a.default == "all" and a.fidelity == "all" and a.fast is None
+    for preset in A.PRESETS:
+        assert "rpc_pmin" not in BA.W2.select(preset).arguments()
+    args = BA.W2.select(overrides={"rpc_pmin": "fiducial"}).arguments()
+    assert args == {"rpc_pmin": H.RPC_PMIN_FIDUCIAL} == {"rpc_pmin": 60.0}
+    seen = []
+    monkeypatch.setattr(H, "run", lambda births, seed, **kw: seen.append(kw) or {"nrow": None})
+    H.bench_run_starts((None, None, 1, None), **args)
+    assert seen[-1]["rpc_pmin"] == 60.0
+    H.bench_run_starts((None, None, 1, None))
+    assert "rpc_pmin" not in seen[-1]                                  # default: run() as before
 
 
 def test_cetracker_cli_records_electron_for_an_rpc_pair_file(monkeypatch, tmp_path):
