@@ -135,10 +135,10 @@ def test_device_build_bookkeeping(monkeypatch, tmp_path):
         def __exit__(self, *a):
             return False
 
-        def generate(self, n, subrun):
+        def generate(self, n, run, subrun):
             self.subrun.append(subrun)
-            g = _gen(n, seed=subrun)
-            g["subrun"] = subrun
+            g = _gen(n, seed=subrun + 7 * run)
+            g["run"], g["subrun"] = run, subrun
             return g, pd.DataFrame({"livetime": [0.5 * n]}), {"generator": "jax-cry-1.7", "device": "cpu"}
 
     import mu2efastsim.cosmic_cry as CC
@@ -154,7 +154,11 @@ def test_device_build_bookkeeping(monkeypatch, tmp_path):
         return real(gen, *a, **kw)
 
     monkeypatch.setattr(S, "crv_entry_states", spy)
-    out = DS.build("run2", "x.gdml", "c.txt", 25000, seed=4, chunk=10000, require_gpu=False, selected_capacity=99)
+    gdml, counters = tmp_path / "x.gdml", tmp_path / "c.txt"
+    gdml.write_text("<gdml/>")
+    counters.write_text("counters")
+    gdml, counters = str(gdml), str(counters)
+    out = DS.build("run2", gdml, counters, 25000, seed=4, chunk=10000, require_gpu=False, selected_capacity=99)
     assert calls == [10000, 10000, 5000]
     assert out["n_generated_events"] == 25000 and out["live_seconds"] == 12500.0
     assert len(out["p"]) == len(out["event_key"]) and set(out["event_key"][:, 1]) <= {1, 2, 3}
@@ -167,6 +171,60 @@ def test_device_build_bookkeeping(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="cannot take"):
         DS.subset(path, 3, small)
     assert any("rate ratio" in s for s in DS.summary_lines(DS.entry_compare([str(path), str(small)])))
+    assert out["provenance"]["run"] == 1400 and set(out["event_key"][:, 0]) == {1400}
+    assert out["provenance"]["world"]["gdml_sha256"] == DS._sha256(gdml) and "cryjax" in out["provenance"]["code"]
+
+    shard2 = tmp_path / "s_r2.npz"
+    out2 = DS.build("run2", gdml, counters, 25000, seed=5, chunk=10000, require_gpu=False, selected_capacity=99,
+                    run=1501)
+    DS.save(shard2, out2, F.PROXY)
+    merged = tmp_path / "m.npz"
+    m = DS.merge([str(path), str(shard2)], merged)
+    z = np.load(merged)
+    assert len(z["p"]) == len(out["p"]) + len(out2["p"]) and int(z["n_generated_events"]) == 50000
+    assert float(z["live_seconds"]) == 25000.0
+    assert int(z["n_preselected"]) == out["n_preselected"] + out2["n_preselected"]
+    assert np.array_equal(z["event_key"], np.concatenate([out["event_key"], out2["event_key"]]))
+    prov = json.loads(str(z["provenance"]))
+    assert [s["run"] for s in prov["merged_from"]] == [1400, 1501] and prov["events"] == 50000
+    assert [s["seed"] for s in prov["merged_from"]] == [4, 5] and len(prov["merged_from"][0]["sha256"]) == 64
+    cmp = DS.entry_compare([str(merged), str(path)])["samples"][1]
+    assert cmp["live_rate_ratio"] == pytest.approx(cmp["rate_ratio"])   # live time 0.5 s per event in both
+    assert m["live_seconds"] == 25000.0
+    with pytest.raises(ValueError, match="repeat a seed"):
+        DS.merge([str(path), str(path)], tmp_path / "bad.npz")
+    same_run = tmp_path / "s_r3.npz"
+    DS.save(same_run, dict(out2, provenance=dict(out2["provenance"], seed=6, run=1400),
+                           event_key=out2["event_key"] * [0, 1, 1] + [1400, 0, 0]), F.PROXY)
+    with pytest.raises(ValueError, match="repeat a run"):
+        DS.merge([str(path), str(same_run)], tmp_path / "bad.npz")
+    other = tmp_path / "s_r4.npz"
+    DS.save(other, dict(out2, provenance=dict(out2["provenance"], seed=7, chunk=5000)), F.PROXY)
+    with pytest.raises(ValueError, match="chunk"):
+        DS.merge([str(path), str(other)], tmp_path / "bad.npz")
+    thick = tmp_path / "thick.gdml"
+    thick.write_text("<gdml>thicker</gdml>")
+    out3 = DS.build("run2", str(thick), counters, 10000, seed=8, chunk=10000, require_gpu=False, selected_capacity=99,
+                    run=1503)
+    DS.save(tmp_path / "s_r5.npz", out3, F.PROXY)
+    with pytest.raises(ValueError, match="world"):               # a different overburden
+        DS.merge([str(path), str(tmp_path / "s_r5.npz")], tmp_path / "bad.npz")
+    two_runs = tmp_path / "s_r6.npz"
+    DS.save(two_runs, dict(out2, provenance=dict(out2["provenance"], seed=9, run=1504),
+                           event_key=out2["event_key"] + (np.arange(len(out2["event_key"])) % 2)[:, None] * [1, 0, 0]),
+            F.PROXY)
+    with pytest.raises(ValueError, match="one run"):
+        DS.merge([str(path), str(two_runs)], tmp_path / "bad.npz")
+    empty = tmp_path / "s_r7.npz"                               # a shard with no muons merges (run from provenance)
+    arrays = ("origin", "direction", "p", "p_generated", "event_key")
+    DS.save(empty, dict(out2, provenance=dict(out2["provenance"], seed=10, run=1505),
+                        **{k: out2[k][:0] for k in arrays}), F.PROXY)
+    m3 = DS.merge([str(path), str(shard2), str(empty)], tmp_path / "m3.npz")
+    assert len(m3["p"]) == len(m["p"]) and m3["n_generated_events"] == 75000
+    with pytest.raises(ValueError, match="already a merged"):
+        DS.merge([str(merged), str(empty)], tmp_path / "bad.npz")
+    with pytest.raises(ValueError, match="merged sample"):
+        DS.subset(merged, 1, tmp_path / "bad.npz")
 
 
 def test_materials_without_constants_follow_the_host_rule():
