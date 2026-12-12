@@ -47,9 +47,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from hepsimkernels.device import stdsort
+
 from .calhelix import _cint, _mask, _merge_event
 from .exact import g as _g, m as _m, strict
-from .mpr import SORT_THRESHOLD, _argmax, _d, _f, poly_atan2
+from .mpr import _argmax, _d, _f, poly_atan2
 
 F32, F64, I32, I64 = jnp.float32, jnp.float64, jnp.int32, jnp.int64
 PI = math.pi
@@ -259,111 +261,10 @@ def _wmedian_i(val, w, mask):
 
 # --- the hit sort: std::sort with the heap-sort fallback --------------------------------------------------------------
 
-def _heap_sort(a, f, l, key, on):
-    """std::__partial_sort(first, last, last) on the slots [f, l) of the arrangement a (operator< on key): __make_heap,
-    then __sort_heap, through __adjust_heap and __push_heap; a no-op where `on` is false."""
-    ln = jnp.where(on, l - f, 0).astype(I32)
-
-    def adjust(a, hole, length, value):
-        top = hole
-
-        def c1(c):
-            return c[2] < (length - 1) // 2
-
-        def b1(c):
-            a, hole, second = c
-            second = 2 * (second + 1)
-            second = jnp.where(key[a[f + second]] < key[a[f + second - 1]], second - 1, second)
-            return a.at[f + hole].set(a[f + second]), second, second
-
-        a, hole, second = jax.lax.while_loop(c1, b1, (a, hole, hole))
-        ev = ((length & 1) == 0) & (second == (length - 2) // 2)
-        s2 = 2 * (second + 1)
-        a = jnp.where(ev, a.at[f + hole].set(a[jnp.maximum(f + s2 - 1, 0)]), a)
-        hole = jnp.where(ev, s2 - 1, hole)
-        par = lambda h: jnp.maximum(h - 1, 0) // 2
-
-        def c2(c):
-            a, hole = c
-            return (hole > top) & (key[a[f + par(hole)]] < key[value])
-
-        def b2(c):
-            a, hole = c
-            return a.at[f + hole].set(a[f + par(hole)]), par(hole)
-
-        a, hole = jax.lax.while_loop(c2, b2, (a, hole))
-        return a.at[f + hole].set(value)
-
-    p0 = (ln - 2) // 2
-    a = jax.lax.fori_loop(0, jnp.where(ln >= 2, p0 + 1, 0),
-                          lambda t, a: adjust(a, p0 - t, ln, a[f + p0 - t]), a)
-
-    def pop(t, a):
-        last = l - 1 - t
-        value = a[last]
-        return adjust(a.at[last].set(a[f]), I32(0), last - f, value)
-
-    return jax.lax.fori_loop(0, jnp.maximum(ln - 1, 0), pop, a)
-
-
-def _psort(key, sel):
-    """libstdc++ std::sort by `key` (operator<) of the selected slots, taken in slot order: introsort, heap sort past
-    the depth limit, final insertion sort. Returns (perm, n, heap): heap is True when a range was heap sorted."""
-    L = sel.shape[0]
-    n = jnp.sum(sel).astype(I32)
-    a = jnp.argsort(~sel, stable=True).astype(I32)
-    S = 2 * max(L, 2).bit_length() + 4
-    depth0 = jnp.where(n > 0, 2 * (31 - jax.lax.clz(jnp.maximum(n, 1))), 0)
-    pos = jnp.arange(L, dtype=I32)
-
-    def lt(i, j, a):
-        return key[a[i]] < key[a[j]]
-
-    def swap(a, i, j):
-        ai, aj = a[i], a[j]
-        return a.at[i].set(aj).at[j].set(ai)
-
-    def partition(a, f, l, go):
-        mid = f + (l - f) // 2
-        x, y, z = f + 1, mid, l - 1
-        sw = jnp.where(lt(x, y, a), jnp.where(lt(y, z, a), y, jnp.where(lt(x, z, a), z, x)),
-                       jnp.where(lt(x, z, a), x, jnp.where(lt(y, z, a), z, y)))
-        a = swap(a, f, sw)
-        pk = key[a[f]]
-
-        def body(st):
-            a, first, last, _ = st
-            ka = key[a]
-            cand = (pos >= first) & ~(ka < pk)
-            first = jnp.where(jnp.any(cand), _argmax(cand), L).astype(I32)
-            last = (L - 1 - _argmax(((pos <= last - 1) & ~(pk < ka))[::-1])).astype(I32)
-            done = ~(first < last)
-            a = jnp.where(done, a, swap(a, first, last))
-            return a, jnp.where(done, first, first + 1), last, done
-
-        a, cut, _, _ = jax.lax.while_loop(lambda st: go & ~st[3], body, (a, f + 1, l, jnp.bool_(False)))
-        return a, cut
-
-    def body(st):
-        a, sf, sl, sd, top, hs = st
-        top = top - 1
-        f, l, d = sf[top], sl[top], sd[top]
-        big = (l - f) > SORT_THRESHOLD
-        heap = big & (d == 0)
-        a = _heap_sort(a, f, l, key, heap)
-        go = big & (d > 0)
-        a2, cut = partition(a, f, l, go)
-        a = jnp.where(go, a2, a)
-        sf = jnp.where(go, sf.at[top].set(cut).at[top + 1].set(f, mode="drop"), sf)
-        sl = jnp.where(go, sl.at[top].set(l).at[top + 1].set(cut, mode="drop"), sl)
-        sd = jnp.where(go, sd.at[top].set(d - 1).at[top + 1].set(d - 1, mode="drop"), sd)
-        return a, sf, sl, sd, jnp.where(go, top + 2, top), hs | heap
-
-    z = jnp.zeros(S, I32)
-    st = (a, z, z.at[0].set(n), z.at[0].set(depth0), I32(1), jnp.bool_(False))
-    a, _, _, _, _, hs = jax.lax.while_loop(lambda st: st[4] > 0, body, st)
-    fin = jnp.argsort(jnp.where(pos < n, key[a], jnp.inf), stable=True)          # the final insertion sort
-    return a[fin].astype(I32), n, hs
+# libstdc++ std::sort by `key` (operator<) of the selected slots, taken in slot order: introsort, heap sort past the
+# depth limit, final insertion sort (hepsimkernels.device.stdsort). Returns (perm, n, heap): heap is True when a range
+# was heap sorted.
+_psort = stdsort.std_sort
 
 
 # --- prefilterHits: boost P^2 median ----------------------------------------------------------------------------------
