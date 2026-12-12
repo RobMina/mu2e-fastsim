@@ -428,14 +428,11 @@ def from_stops(rng, x_stop, t_stop, n, p=P_CE_AL, tau=TAU_MU_AL):
 
 
 def helix_rmax(geom, x, u, p, Bz):
-    """Largest radius about the DS axis of the helix through (x, u) in a uniform axial field Bz [T]."""
-    R = np.hypot(u[:, 0], u[:, 1]) * p / (ehelix.K * np.abs(Bz))
-    # e- (q = -1) in +Bz turns counterclockwise seen from +z: centre to the left of the transverse direction
-    ut = u[:, :2] / np.maximum(np.hypot(u[:, 0], u[:, 1]), 1e-12)[:, None]
-    sgn = np.sign(Bz)
-    c = np.stack([x[:, 0] - geom.beam.axis_x, x[:, 1]], axis=1) + (sgn * R)[:, None] * np.stack([-ut[:, 1], ut[:, 0]],
-                                                                                                 axis=1)
-    return np.hypot(c[:, 0], c[:, 1]) + R, R
+    """Largest radius about the DS axis of the e- helix through (x, u) with |p| [MeV/c] in a uniform axial field Bz [T]
+    (scalar or per row): (rmax, R) from the library's axis circle, computed in float64."""
+    p = np.asarray(p, float)
+    R, rc = ehelix.axis_circle(x, np.asarray(u, float) * p[..., None], (geom.beam.axis_x, 0.0), Bz, -1.0)
+    return rc + R, R
 
 
 def _starts(args, rng):
