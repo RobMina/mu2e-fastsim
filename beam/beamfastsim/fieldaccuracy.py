@@ -13,11 +13,11 @@ material, loss or scattering, so the comparison is deterministic), on the stage'
   code (G4ChordFinder estimates the chord distance from the integrated mid-arc point; here the a-priori curvature
   bound h^2 kappa / 8 at both chord ends is used).
 
-Measured per rule, start state and checkpoint path S: |dx| (mm), the direction error (rad) and p |du| (MeV/c), and
-the signed change of the pitch cosine u . B_hat (a bias here shifts p_T / p). Per first step: the local position and
-direction error, and the chord distance (distance of the reference mid-arc point from the step's chord: Geant4's
-deltaChord quantity). Steps per metre give the cost side. Lanes whose path leaves the field bank are dropped and
-counted.
+Measured per rule, start state and checkpoint path S: |dx| (mm), the direction error (rad) and p |du| (MeV/c), and the
+change of |cos pitch| = |u . B_hat| (positive: toward the field axis, lower p_T / p). Per first step: the local
+position and direction error, and the chord distance (distance of the reference mid-arc point from the step's chord:
+Geant4's deltaChord quantity). Steps per metre give the cost side. Lanes whose path leaves the field bank are dropped
+and counted.
 
 The rules are read from the stage code where it has a constant (stage_rules); the last step before a checkpoint is
 shortened to land on it, so a rule is measured over the same path as the reference. float32 runs keep positions in
@@ -54,12 +54,11 @@ K = HJ.K                        # MeV/c per (T mm)
 
 # Mu2e stock Geant4 field-integration settings (Offline Mu2eG4/fcl/prolog.fcl, physics block, at Offline main
 # 4919e544: epsilonMin/epsilonMax l.107-108, deltaOneStep/deltaIntersection l.109-110, deltaChord l.111, stepMinimum
-# l.112, bfieldMaxStep l.114; applied in Mu2eG4/src/Mu2eWorld.cc, the step limit on the TS/DS/PS vacua, tracker,
-# stopping-target and calorimeter vacuum volumes). No Production stage overrides them.
+# l.112, bfieldMaxStep l.114; applied in Mu2eG4/src/Mu2eWorld.cc, the step limit on the PS/TS/DS vacua, tracker,
+# stopping and production targets, MBS and calorimeter vacuum volumes). Production's FCLs set none of them.
 STOCK_EPS = 1.0e-5
 STOCK_DELTA_CHORD_MM = 0.01
 STOCK_MAX_STEP_MM = 20.0
-STOCK_STEP_MIN_MM = 1.0e-3
 
 REF_EPS = 1.0e-10               # reference tolerance (its convergence is checked at REF_EPS / 10)
 H_MIN = 1.0e-6                  # mm: an adaptive step this short is accepted whatever its error
@@ -80,9 +79,10 @@ _E = tuple(a - b for a, b in zip(_B5, _B4))
 
 
 class Rule(NamedTuple):
-    """One fastsim vacuum step rule: h = min(h_max, turn R, sqrt(8 R sagitta)), R = p / (K |B|) at the step start
-    (or the fallback step where that is not longer). Vacuum only: the stages' material, wall and plane shortenings are
-    not modelled."""
+    """One fastsim vacuum step rule: h = min(h_max, turn R, sqrt(8 R sagitta)), R = p / (K |B|) at the step start,
+    or the fallback step min(fallback, fallback_turn R) where that is not longer. Vacuum and field only: the stages'
+    material, wall, plane and decay shortenings, and stage C's grid-cell reach cap (up to ~16x shorter in dense
+    regions), are not modelled, so a rule's steps are the longest the stage takes in vacuum."""
     name: str
     stage: str
     integrator: str                 # "rk4" (hepsimkernels.ehelix_jax.rk4) or "helix_mid" (helix in the midpoint field)
@@ -90,8 +90,9 @@ class Rule(NamedTuple):
     turn: Optional[float] = None    # cap h <= turn * R; None: no turning cap
     sagitta: Optional[float] = None  # mm: cap h <= sqrt(8 R sagitta); None: no sagitta cap
     relative: bool = False          # float32: add the RK4 increment to the position (tsdevice), else the end point
-    fallback: Optional[float] = None  # mm: a rule step not longer than this takes this step instead (tsdevice takes
-                                      # the long vacuum trial only where it is longer than step_mm)
+    fallback: Optional[float] = None  # mm: a rule step not longer than the fallback step takes the fallback step
+                                      # (tsdevice takes the vacuum trial only where it is longer than its fixed step)
+    fallback_turn: Optional[float] = None  # the fallback step's turning cap (fallback_turn R)
 
 
 class Frame(NamedTuple):
@@ -104,10 +105,13 @@ def stage_rules(stage):
     if stage == "ts":
         from . import tsdevice
         s = tsdevice.Settings()
-        return ([Rule("ts_fixed", stage, "rk4", s.step_mm, relative=True),
-                 Rule("ts_long", stage, "rk4", 20.0, 0.1, s.vacuum_chord_mm, relative=True, fallback=s.step_mm),
-                 Rule("ts_sagitta", stage, "rk4", 20.0, None, s.vacuum_chord_mm, relative=True,
-                      fallback=s.step_mm)], Frame())
+        # tsdevice: the fixed step is min(step_mm, 0.1 R) (make_ts_step); the vacuum trial min(20, 0.1 R,
+        # sqrt(8 R vacuum_chord_mm)) replaces it where longer. ts_sagitta drops the trial's 0.1 R cap (the TS
+        # default proposed in PR #464; on main it is a what-if rule)
+        fix = dict(relative=True, fallback=s.step_mm, fallback_turn=0.1)
+        return ([Rule("ts_fixed", stage, "rk4", s.step_mm, 0.1, relative=True),
+                 Rule("ts_long", stage, "rk4", 20.0, 0.1, s.vacuum_chord_mm, **fix),
+                 Rule("ts_sagitta", stage, "rk4", 20.0, None, s.vacuum_chord_mm, **fix)], Frame())
     if stage == "ds":
         from . import transport
         return [Rule("ds_fixed", stage, "rk4", transport.Params().ds)], Frame()
@@ -158,7 +162,10 @@ def rule_h(rule, b, p):
     if rule.sagitta is not None:
         h = jnp.minimum(h, jnp.sqrt(8 * R * rule.sagitta))
     if rule.fallback is not None:
-        h = jnp.where(h > rule.fallback, h, rule.fallback)
+        hf = jnp.full(p.shape, rule.fallback, b.dtype)
+        if rule.fallback_turn is not None:
+            hf = jnp.minimum(hf, rule.fallback_turn * R)
+        h = jnp.where(h > hf, h, hf)
     return h
 
 
@@ -180,29 +187,35 @@ def rule_step(rule, field, x, u, p, q, h):
     raise ValueError(rule.integrator)
 
 
+S_TOL = 1.0e-6                  # mm: a rule lane this close to its checkpoint path has reached it
+
+
 def run_rule(rule, field, x, u, p, q, s_to, max_steps=10_000_000):
     """Carry every lane with the rule to its path s_to (n,): (x, u, covered, steps). The last step is shortened to land
-    on s_to."""
+    on s_to. The path is accumulated in float64 whatever the stage dtype (the bookkeeping is the harness's, not the
+    stage's), the step itself is taken in the dtype of x."""
     n = x.shape[0]
+    dt = x.dtype
+    s_to = jnp.asarray(s_to, jnp.float64)
 
     def cond(c):
         x_, u_, s, ok, k, it = c
-        return jnp.any(ok & (s < s_to)) & (it < max_steps)
+        return jnp.any(ok & (s < s_to - S_TOL)) & (it < max_steps)
 
     def body(c):
         x_, u_, s, ok, k, it = c
-        live = ok & (s < s_to)
+        live = ok & (s < s_to - S_TOL)
         b, _ = _field(field, x_)
-        h = jnp.minimum(rule_h(rule, b, p), s_to - s)
+        h = jnp.minimum(rule_h(rule, b, p), (s_to - s).astype(dt))
         h = jnp.where(live, h, 0.0)
         xn, un, okn = rule_step(rule, field, x_, u_, p, q, h)
         pick = live[:, None]
-        return (jnp.where(pick, xn, x_), jnp.where(pick, un, u_), jnp.where(live, s + h, s),
+        return (jnp.where(pick, xn, x_), jnp.where(pick, un, u_), jnp.where(live, s + h.astype(jnp.float64), s),
                 ok & (~live | okn), k + live, it + 1)
 
-    z = jnp.zeros(n, x.dtype)
+    z = jnp.zeros(n, jnp.float64)
     x, u, s, ok, k, _ = lax.while_loop(cond, body, (x, u, z, jnp.ones(n, bool), jnp.zeros(n, jnp.int64), 0))
-    return x, u, ok, k
+    return x, u, ok & (s >= s_to - S_TOL), k
 
 
 # ------------------------------------------------------------------------------------- Dormand-Prince 5(4)
@@ -266,11 +279,14 @@ def run_dp45(field, x, u, p, q, s_to, eps, chord=None, phys=None, h0=1.0, max_it
         ratio = jnp.maximum(ex / (eps * jnp.maximum(hh, 1e-300)), eu / eps)
         good = (ratio <= 1.0) | (hh <= H_MIN)
         if chord is not None:
-            k1 = _curvature(field, xn, un, kq)
-            kmax = jnp.maximum(_curvature(field, x_, u_, kq), k1)
+            kmax = jnp.maximum(k0, _curvature(field, xn, un, kq))
             cbad = hh * hh * kmax / 8 > chord * (1 + 1e-9)
             good = good & (~cbad | (hh <= H_MIN))
-        acc = live & good & okn
+        # a trial whose stage points leave the bank is a rejection (a shorter step may stay inside); the lane ends
+        # only when a minimal step still leaves it
+        good = good & okn
+        out = live & ~okn & (hh <= H_MIN)
+        acc = live & good
         s2 = jnp.where(acc, s + hh, s)
         left2 = jnp.where(acc, left - hh, left) if phys is not None else left
         un2 = un
@@ -282,9 +298,10 @@ def run_dp45(field, x, u, p, q, s_to, eps, chord=None, phys=None, h0=1.0, max_it
         h2 = jnp.where(live, hh * fac, h)
         if chord is not None:
             h2 = jnp.where(live & ~good & cbad, jnp.sqrt(8 * chord / jnp.maximum(kmax, 1e-30)) * 0.999, h2)
+        h2 = jnp.where(live & ~okn, 0.5 * hh, h2)
         pick = acc[:, None]
         return (jnp.where(pick, xn, x_), jnp.where(pick, un2, u_), s2, h2,
-                ok & (~live | okn), left2, k + acc, it + 1)
+                ok & ~out, left2, k + acc, it + 1)
 
     z = jnp.zeros(n, dt)
     init = (x, u, z, jnp.full(n, h0, dt), jnp.ones(n, bool),
@@ -294,8 +311,25 @@ def run_dp45(field, x, u, p, q, s_to, eps, chord=None, phys=None, h0=1.0, max_it
 
 
 def stock_equivalent(field, x, u, p, q, s_to):
-    """Mu2e stock's Geant4 tolerances on the Dormand-Prince 5(4) driver (module docstring)."""
-    return run_dp45(field, x, u, p, q, s_to, STOCK_EPS, chord=STOCK_DELTA_CHORD_MM, phys=STOCK_MAX_STEP_MM)
+    """Mu2e stock's Geant4 tolerances on the Dormand-Prince 5(4) driver (module docstring). Each segment starts with
+    a full physical step as its trial, as Geant4 proposes the step limit and lets the chord finder cut it."""
+    return run_dp45(field, x, u, p, q, s_to, STOCK_EPS, chord=STOCK_DELTA_CHORD_MM, phys=STOCK_MAX_STEP_MM,
+                    h0=STOCK_MAX_STEP_MM)
+
+
+def stock_first_chord(field, x, u, p, q):
+    """The stock-equivalent first chord from (x, u): its length min(20 mm, sqrt(8 deltaChord / kappa)), shortened
+    until the Dormand-Prince error test passes, and its single-step end (x, u)."""
+    kq = K * q / p
+    k0 = _curvature(field, x, u, kq)
+    h = jnp.minimum(STOCK_MAX_STEP_MM, jnp.sqrt(8 * STOCK_DELTA_CHORD_MM / jnp.maximum(k0, 1e-30)))
+    for _ in range(60):
+        xn, un, ex, eu, _ = dp45_step(field, x, u, kq, h)
+        bad = jnp.maximum(ex / (STOCK_EPS * h), eu / STOCK_EPS) > 1
+        if not bool(jnp.any(bad)):
+            break
+        h = jnp.where(bad, 0.5 * h, h)
+    return h, xn, un
 
 
 def reference(field, x, u, p, q, s_to, eps=REF_EPS):
@@ -332,7 +366,9 @@ def compare(xr, ur, xs, us, p, bhat):
     da = _angle(us, ur)
     usn = us / np.linalg.norm(us, axis=1, keepdims=True)
     urn = ur / np.linalg.norm(ur, axis=1, keepdims=True)
-    dpitch = np.sum(usn * bhat, axis=1) - np.sum(urn * bhat, axis=1)
+    # change of |cos pitch| = |u . B_hat|: positive is a drift toward the field axis (lower p_T / p), whichever way
+    # along B the lane runs (a signed u . B_hat would cancel over isotropic samples)
+    dpitch = np.abs(np.sum(usn * bhat, axis=1)) - np.abs(np.sum(urn * bhat, axis=1))
     return {"dx_mm": dx, "dang_rad": da, "dp_mev": p * da, "dcos_pitch": dpitch}
 
 
@@ -367,7 +403,7 @@ def measure(stage, bank64, bank32, states, checkpoints, dtypes=("float64", "floa
     # reference: sequential checkpoints (and its convergence check at REF_EPS / 10)
     t0 = time.time()
     refs, xr, ur, okr = [], J(x0), J(u0), jnp.ones(n, bool)
-    refc = []
+    refc, okc = [], jnp.ones(n, bool)
     xc, uc = J(x0), J(u0)
     s_prev = 0.0
     for S in checkpoints:
@@ -375,16 +411,17 @@ def measure(stage, bank64, bank32, states, checkpoints, dtypes=("float64", "floa
         xr, ur, ok, _ = reference(bank64, xr, ur, J(p), J(q), seg)
         okr = okr & ok
         if check_ref:
-            xc, uc, _, _ = reference(bank64, xc, uc, J(p), J(q), seg, eps=REF_EPS / 10)
-            refc.append(compare(_h(xc), _h(uc), _h(xr), _h(ur), p, np.zeros((n, 3))))
+            xc, uc, okn, _ = reference(bank64, xc, uc, J(p), J(q), seg, eps=REF_EPS / 10)
+            okc = okc & okn
+            refc.append((compare(_h(xc), _h(uc), _h(xr), _h(ur), p, np.zeros((n, 3))), _h(okc & okr).astype(bool)))
         b = _h(bank64.evaluate(xr)[0])
         refs.append((_h(xr), _h(ur), _h(okr), b / np.maximum(np.linalg.norm(b, axis=1, keepdims=True), 1e-30)))
         s_prev = S
     out["reference_s"] = time.time() - t0
     if check_ref:
-        out["reference_convergence"] = [{"S_mm": S, "dx_mm": _stats(c["dx_mm"][refs[i][2].astype(bool)]),
-                                         "dang_rad": _stats(c["dang_rad"][refs[i][2].astype(bool)])}
-                                        for i, (S, c) in enumerate(zip(checkpoints, refc))]
+        out["reference_convergence"] = [{"S_mm": S, "n": int(m.sum()), "dx_mm": _stats(c["dx_mm"][m]),
+                                         "dang_rad": _stats(c["dang_rad"][m])}
+                                        for S, (c, m) in zip(checkpoints, refc)]
     log(f"{stage}: reference {out['reference_s']:.1f} s, covered at the last checkpoint "
         f"{int(refs[-1][2].sum())} / {n}")
 
@@ -443,11 +480,9 @@ def measure(stage, bank64, bank32, states, checkpoints, dtypes=("float64", "floa
         steps = steps + _h(k)
         xa.append(_h(xs)), ua.append(_h(us)), oka.append(_h(ok).astype(bool)), sa.append(steps.copy())
         s_prev = S
-    # its first chord: the step the driver takes from the start toward the first checkpoint
-    x1, u1, _, k1 = stock_equivalent(bank64, J(x0), J(u0), J(p), J(q), J(np.full(n, STOCK_MAX_STEP_MM)))
-    h1 = np.full(n, STOCK_MAX_STEP_MM) / np.maximum(_h(k1), 1)
-    xf, uf, _, _ = stock_equivalent(bank64, J(x0), J(u0), J(p), J(q), J(h1))
-    record("stock_equiv", "float64", xa, ua, oka, sa, first_step(h1, _h(xf), _h(uf)))
+    # its first chord from the start: one Dormand-Prince step at the chord / error limit
+    h1, xf, uf = stock_first_chord(bank64, J(x0), J(u0), J(p), J(q))
+    record("stock_equiv", "float64", xa, ua, oka, sa, first_step(_h(h1), _h(xf), _h(uf)))
     out["results"]["stock_equiv:float64"]["seconds"] = time.time() - t0
 
     for dtype in dtypes:
@@ -462,7 +497,7 @@ def measure(stage, bank64, bank32, states, checkpoints, dtypes=("float64", "floa
             xa, ua, oka, sa = [], [], [], []
             s_prev = 0.0
             for S in checkpoints:
-                xs, us, okn, k = run_rule(rule, fld, xs, us, P, Q, jnp.full(n, S - s_prev, dt))
+                xs, us, okn, k = run_rule(rule, fld, xs, us, P, Q, jnp.full(n, S - s_prev, jnp.float64))
                 ok = ok & _h(okn).astype(bool)
                 steps = steps + _h(k)
                 xa.append(_h(xs) + org), ua.append(_h(us)), oka.append(ok.copy()), sa.append(steps.copy())

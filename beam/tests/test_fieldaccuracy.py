@@ -25,15 +25,15 @@ def _exact(x, u, p, q, s):
 
 
 def _bank(dtype=jnp.float64):
-    """A uniform-field G4BL-like bank covering |x|, |y|, |z| <= 4 m."""
+    """A uniform-field bank: lower corner -4 m, spacing 4 m, 3 points per axis, so |x|, |y|, |z| <= 4 m."""
     n = (3, 3, 3)
     grid = np.broadcast_to(B, n + (3,)).copy()
     return FJ.FieldBank([((-4000.0, -4000.0, -4000.0), (4000.0, 4000.0, 4000.0), n, grid, False)], 1.0, dtype)
 
 
 def test_rk4_local_error_matches_series():
-    """One RK4 step turning phi = h / R: position error R phi^5 / 120 (the first term RK4 drops), up to the pitch
-    factor sin^2 of the transverse arc."""
+    """One RK4 step turning phi = h / R: position error R phi^5 / 120 (the first term RK4 drops; times u_T for a
+    general pitch, here u_T = 1)."""
     x, u, p, q = _state(cz=0.0)
     for phi in (0.1, 0.3, 0.6):
         h = phi * R
@@ -47,7 +47,7 @@ def test_rk4_local_error_matches_series():
 
 def test_rk4_renormalisation_drifts_pitch_toward_the_axis():
     """RK4 shrinks the transverse direction by phi^6 / 144 per step; renormalising the direction then raises u_z by
-    that times u_z u_T^2 per step: a pitch bias at large turning per step, none at 0.1 rad."""
+    that times u_z u_T^2 per step: a pitch bias at large turning per step, below 1e-7 at 0.1 rad."""
     cz, phi, nstep = 0.6, 0.5, 20
     x, u, p, q = _state(cz=cz)
     h = phi * R                                   # the transverse direction turns by h / R per step
@@ -81,11 +81,17 @@ def test_rule_lengths():
     assert float(FA.rule_h(FA.Rule("a", "ts", "rk4", 20.0, None, 0.25), b, p)[0]) == pytest.approx(
         min(20.0, np.sqrt(8 * R * 0.25)))
     assert float(FA.rule_h(FA.Rule("a", "ts", "rk4", 2.5), b, p)[0]) == 2.5
-    # the TS vacuum trial is taken only where it is longer than the fixed step (tsdevice: accept needs hv > h)
-    slow = jnp.asarray([0.2998 * 10.0])                          # R = 10 mm: 0.1 R = 1 mm < 2.5 mm
-    assert float(FA.rule_h(FA.Rule("a", "ts", "rk4", 20.0, 0.1, 0.25, fallback=2.5), b, slow)[0]) == 2.5
-    assert float(FA.rule_h(FA.Rule("a", "ts", "rk4", 20.0, None, 0.25, fallback=2.5), b, slow)[0]) == pytest.approx(
-        np.sqrt(8 * 10.0 * 0.25), rel=1e-3)
+    # tsdevice: the fixed step is min(2.5, 0.1 R); the vacuum trial replaces it only where longer (accept needs hv > h)
+    slow = jnp.asarray([FA.K * 10.0])                            # R = 10 mm: 0.1 R = 1 mm < 2.5 mm
+    fix = dict(fallback=2.5, fallback_turn=0.1)
+    assert float(FA.rule_h(FA.Rule("a", "ts", "rk4", 2.5, 0.1), b, slow)[0]) == pytest.approx(1.0)
+    assert float(FA.rule_h(FA.Rule("a", "ts", "rk4", 20.0, 0.1, 0.25, **fix), b, slow)[0]) == pytest.approx(1.0)
+    assert float(FA.rule_h(FA.Rule("a", "ts", "rk4", 20.0, None, 0.25, **fix), b, slow)[0]) == pytest.approx(
+        np.sqrt(8 * 10.0 * 0.25))
+    fast = jnp.asarray([FA.K * 60.0])                            # R = 60 mm: fixed 2.5, long 6, sagitta sqrt(120)
+    assert float(FA.rule_h(FA.Rule("a", "ts", "rk4", 20.0, 0.1, 0.25, **fix), b, fast)[0]) == pytest.approx(6.0)
+    assert float(FA.rule_h(FA.Rule("a", "ts", "rk4", 20.0, None, 0.25, **fix), b, fast)[0]) == pytest.approx(
+        np.sqrt(120.0))
 
 
 def test_run_rule_lands_on_the_path():
@@ -107,6 +113,15 @@ def test_reference_converges_to_the_helix():
     assert float(jnp.max(jnp.linalg.norm(ur - ue, axis=1))) < 1e-8
 
 
+def test_pitch_metric_does_not_cancel_along_and_against_the_field():
+    """A drift toward the field axis counts positive for lanes running along and against B."""
+    bhat = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]])
+    ur = np.array([[0.8, 0.0, 0.6], [0.8, 0.0, -0.6]])
+    us = np.array([[0.79, 0.0, 0.61], [0.79, 0.0, -0.61]])
+    c = FA.compare(np.zeros((2, 3)), ur, np.zeros((2, 3)), us, np.ones(2), bhat)
+    assert np.all(c["dcos_pitch"] > 0) and c["dcos_pitch"][0] == pytest.approx(c["dcos_pitch"][1])
+
+
 def test_stock_equivalent_respects_its_tolerances():
     """deltaChord 0.01 mm sets the chord, the 20 mm physical step is never crossed, and the error stays within the
     per-step epsilon budget eps * path."""
@@ -118,15 +133,22 @@ def test_stock_equivalent_respects_its_tolerances():
     assert np.all(np.asarray(k) >= np.ceil(S / np.sqrt(8 * rho * FA.STOCK_DELTA_CHORD_MM)))
     assert np.all(np.asarray(k) >= S / FA.STOCK_MAX_STEP_MM)
     assert float(jnp.max(jnp.linalg.norm(xs - xe, axis=1))) <= FA.STOCK_EPS * S
+    # the chord binds: the error control alone (no chord, no physical step) takes fewer, longer steps
+    _, _, _, ke = FA.run_dp45(B, x, u, p, q, jnp.full(4, S), FA.STOCK_EPS, h0=FA.STOCK_MAX_STEP_MM)
+    assert np.all(np.asarray(ke) < np.asarray(k))
+    # the first chord is at the deltaChord limit (uniform field: h^2 kappa / 8 = deltaChord exactly)
+    h1, _, _ = FA.stock_first_chord(B, x, u, p, q)
+    assert np.allclose(np.asarray(h1), np.sqrt(8 * rho * FA.STOCK_DELTA_CHORD_MM), rtol=1e-6)
 
 
 def test_stage_rules_follow_the_stage_code():
     rules, frame = FA.stage_rules("ts")
     names = {r.name: r for r in rules}
-    assert names["ts_fixed"].h_max == 2.5 and names["ts_fixed"].turn is None
+    assert names["ts_fixed"].h_max == 2.5 and names["ts_fixed"].turn == 0.1
     assert names["ts_long"].turn == 0.1 and names["ts_long"].sagitta == 0.25
     assert names["ts_sagitta"].turn is None and names["ts_sagitta"].sagitta == 0.25
     assert names["ts_long"].fallback == names["ts_sagitta"].fallback == 2.5
+    assert names["ts_long"].fallback_turn == names["ts_sagitta"].fallback_turn == 0.1
     assert FA.stage_rules("ds")[0][0].h_max == 5.0
     assert FA.stage_rules("ce")[0][0].integrator == "helix_mid"
     assert frame.origin == (0.0, 0.0, 0.0)
@@ -145,3 +167,4 @@ def test_measure_end_to_end_uniform():
     assert out["reference_convergence"][-1]["dx_mm"]["max"] < 1e-7
     first = out["results"]["stock_equiv:float64"]["first_step"]
     assert first["chord_distance_mm"]["max"] <= FA.STOCK_DELTA_CHORD_MM * 1.01
+    assert first["chord_distance_mm"]["median"] >= FA.STOCK_DELTA_CHORD_MM * 0.99     # the chord is at its limit
