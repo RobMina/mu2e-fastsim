@@ -1,19 +1,18 @@
-"""SimpleTimeCluster (CosmicReco) on the device, for the cosmic-seed trigger paths (cst_*).
+"""SimpleTimeCluster (CosmicReco) of Offline v13_52_00 (SimJob MDC2025bj) on the device, for the cosmic-seed trigger
+paths (cst_*).
 
-The stock module sorts the event's ComboHits by time and walks them once. At the settings the trigger uses
-(useTimeStep true, useTimeWindow false, TestFlag false, no non-noise bits, minNPanels <= 1, one panel/plane off) the
-walk reduces to:
+The stock module sorts the event's ComboHits by time and walks them once; since Offline#2211 the walk continues after
+the last hit of each cluster, so clusters share no hit, and a cluster also needs minNGoodStrawHits straw hits whose
+flags have all of HitNonNoiseSelectionBits. At the settings the trigger uses (useTimeStep true, useTimeWindow false,
+TestFlag false, no non-noise bits, minNPanels <= 1, one panel/plane off) the walk reduces to:
 
 - a run is a maximal sequence of time-sorted hits whose consecutive gaps are <= TimeStep;
 - a run is a cluster when its time span is <= TimeWindow and its straw-hit count (the sum of nStrawHits) is
-  >= minNStrawHits;
-- the walk restarts at the last hit of every run of two or more hits, so that hit alone is a second cluster when its
-  nStrawHits is >= minNStrawHits (its span is 0).
+  >= minNStrawHits and >= minNGoodStrawHits (with no non-noise bits every hit counts as non-noise).
 
 Every cluster's nStrawHits is its straw-hit count, which is all a TimeClusterFilter without plane cuts reads. Runs
-need no loop: start flags, a cumulative maximum for the run start, and cumulative sums for the counts. Hits with equal
-times keep their input order here (stock's std::sort may order them either way); only the second cluster's count can
-depend on that order, and only when the last two hits of a run have the same time.
+need no loop: start flags, a cumulative maximum for the run start, and cumulative sums for the counts. The runs and
+their counts do not depend on the order of hits with equal times.
 """
 from __future__ import annotations
 
@@ -38,12 +37,13 @@ def settings(m):
         bad.append("maxNStrawHits")
     if bad:
         raise ValueError("device SimpleTimeCluster does not support " + ", ".join(bad))
-    return {"tstep": float(m["TimeStep"]), "twin": float(m["TimeWindow"]), "minnsh": int(m["minNStrawHits"])}
+    return {"tstep": float(m["TimeStep"]), "twin": float(m["TimeWindow"]), "minnsh": int(m["minNStrawHits"]),
+            "minngood": int(m.get("minNGoodStrawHits", 1))}             # the fhicl default
 
 
 def clusters(ph, s):
-    """Panel ComboHits [E, H] -> time clusters [E, 2H] ({"valid", "nsh"}): the run clusters, then the last-hit
-    clusters, each in the slot of its run's last hit."""
+    """Panel ComboHits [E, H] -> time clusters [E, H] ({"valid", "nsh"}), each in the slot of its run's last hit in
+    time order."""
     v = ph["valid"]
     E, H = v.shape
     order = jnp.argsort(jnp.where(v, ph["time"], jnp.inf), axis=1, stable=True)
@@ -59,6 +59,5 @@ def clusters(ph, s):
     cs = jnp.cumsum(n, axis=1)
     count = cs - jnp.take_along_axis(cs - n, rs, axis=1)
     span = t - jnp.take_along_axis(t, rs, axis=1)
-    run_ok = end & (span <= s["twin"]) & (count >= s["minnsh"])
-    last_ok = end & (jpos > rs) & (n >= s["minnsh"])
-    return {"valid": jnp.concatenate([run_ok, last_ok], axis=1), "nsh": jnp.concatenate([count, n], axis=1)}
+    ok = end & (span <= s["twin"]) & (count >= s["minnsh"]) & (count >= s["minngood"])
+    return {"valid": ok, "nsh": count}

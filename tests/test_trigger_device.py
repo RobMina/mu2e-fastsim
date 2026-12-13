@@ -654,43 +654,43 @@ def test_packed_results_unpack_to_the_same_arrays():
     assert float(jnp.max(paths.draw(ev, 7))) < 1.0
 
 
-def _stc_reference(times, nsh, tstep, twin, minnsh):
-    """The stock SimpleTimeCluster::findClusters walk at the trigger settings (useTimeStep, no time window in the
-    walk, TestFlag false, no non-noise bits), one event: the nStrawHits of every cluster it writes."""
+def _stc_reference(times, nsh, tstep, twin, minnsh, minngood=1, diag=None):
+    """The stock SimpleTimeCluster::findClusters walk of Offline v13_52_00 (SimJob MDC2025bj) at the trigger settings
+    (useTimeStep, no time window in the walk, TestFlag false, no non-noise bits: every hit is non-noise), one event:
+    the nStrawHits of every cluster it writes. diag["v13_41_extra"] counts the clusters v13_41_01's walk added at the
+    last hit of a run (it restarted there, Offline#2211)."""
     order = sorted(range(len(times)), key=lambda i: (times[i], i))
     t = [float(times[i]) for i in order]
     n = [int(nsh[i]) for i in order]
-    out, end = [], 0
-    for start in range(len(t)):
-        count = n[start]
-        if end >= len(t):
-            break
-        if start < end:
-            continue
-        if start > end:
-            end = start
-        st = t[start]
-        while True:
+    out, nxt = [], 0
+    start = 0
+    while start < len(t):
+        start_time = t[start]
+        count = nonnoise = n[start]
+        end = start
+        while end + 1 < len(t):
+            tt = t[end + 1]
+            if tt - t[end] > tstep:
+                break
+            if tt < start_time:
+                break
             end += 1
-            if end >= len(t):
-                break
-            et = t[end]
             count += n[end]
-            if et - t[end - 1] > tstep:
-                break
-        if end < len(t):
-            count -= n[end]
-        end -= 1
-        if t[end] - st > twin:
-            continue
-        if count >= minnsh:
+            nonnoise += n[end]
+        nxt = end + 1
+        if diag is not None and end > start and n[end] >= minnsh:
+            diag["v13_41_extra"] = diag.get("v13_41_extra", 0) + 1
+        if not (t[end] - start_time > twin) and count >= minnsh and nonnoise >= minngood:
             out.append(count)
+        start = nxt
     return sorted(out)
 
 
-def test_simple_time_clusters_match_the_stock_walk():
-    """simpletc.clusters: the same clusters (by straw-hit count) as the stock walk, including the second cluster at
-    the last hit of a run and the runs dropped for their time span."""
+@pytest.mark.parametrize("minngood", [1, 6])
+def test_simple_time_clusters_match_the_stock_walk(minngood):
+    """simpletc.clusters: the same clusters (by straw-hit count) as the v13_52_00 stock walk: no hit shared between
+    clusters (v13_41_01's second cluster at the last hit of a run is gone, Offline#2211), minNGoodStrawHits, and the
+    runs dropped for their time span."""
     pytest.importorskip("jax")
     import jax.numpy as jnp
     from trigger.device import simpletc
@@ -705,16 +705,17 @@ def test_simple_time_clusters_match_the_stock_walk():
     valid = np.take_along_axis(valid, perm, axis=1)
     ncombo = rng.integers(1, 9, (E, H))
     s = simpletc.settings({"TestFlag": False, "useTimeStep": True, "useTimeWindow": False, "TimeStep": 20,
-                           "TimeWindow": 100, "minNStrawHits": 2, "minNPanels": 1})
+                           "TimeWindow": 100, "minNStrawHits": 2, "minNGoodStrawHits": minngood, "minNPanels": 1})
     got = simpletc.clusters({"valid": jnp.asarray(valid), "time": jnp.asarray(t), "ncombo": jnp.asarray(ncombo)}, s)
     gv, gn = np.asarray(got["valid"]), np.asarray(got["nsh"])
-    tested = 0
+    assert gv.shape == (E, H)
+    tested, diag = 0, {}
     for e in range(E):
         m = valid[e]
-        ref = _stc_reference(t[e][m], ncombo[e][m], 20.0, 100.0, 2)
+        ref = _stc_reference(t[e][m], ncombo[e][m], 20.0, 100.0, 2, minngood, diag)
         assert sorted(gn[e][gv[e]].tolist()) == ref, e
         tested += len(ref)
-    assert tested > 100
+    assert tested > 100 and diag.get("v13_41_extra", 0) > 0, (tested, diag)
     with pytest.raises(ValueError):
         simpletc.settings({"TestFlag": True, "useTimeStep": True, "TimeStep": 20, "TimeWindow": 100, "minNStrawHits": 2})
 
