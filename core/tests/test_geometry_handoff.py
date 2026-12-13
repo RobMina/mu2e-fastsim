@@ -175,7 +175,9 @@ def test_requested_conditional_metric_checked_on_results(tmp_path, kit, monkeypa
 
 def test_refused_requested_metric_does_not_resolve_file(tmp_path, kit, monkeypatch):
     ref = file_ref(tmp_path / "a.txt")
-    monkeypatch.setattr(G, "resolve", lambda *a, **k: pytest.fail("must fail before file read"))
+    must_not = lambda *a, **k: pytest.fail("must fail before file read")   # noqa: E731
+    monkeypatch.setattr(G, "resolve", must_not)
+    monkeypatch.setattr(type(G.HANDOFF), "resolve", must_not)             # the kit resolves through HANDOFF
     refused(kit, P, [ref], metrics=["muons_per_s_warm"])
 
 
