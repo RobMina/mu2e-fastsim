@@ -40,9 +40,12 @@ def _world():
     return TR.banded_world(pieces, TR.band_edges(Y_PLANE))
 
 
+_ENTRY_WORLD = S.EntryWorld      # the class itself (tests monkeypatch S.EntryWorld with factories)
+
+
 def _prepared():
     w = _world()
-    ew = S.EntryWorld.__new__(S.EntryWorld)
+    ew = _ENTRY_WORLD.__new__(_ENTRY_WORLD)
     ew.geom, ew.y_plane, ew.world, ew.edges, ew._device = _geom(), Y_PLANE, w, w.edges, None
     return ew
 
