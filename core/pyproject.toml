@@ -16,16 +16,17 @@ requires-python = ">=3.10"
 # crvfastsim.response and .reco; pinned in crv/pyproject.toml and ci/requirements.txt.
 # hep-simlib (import name hepsimlib): the experiment-neutral library core and component banks that
 # mu2efastsim.library and mu2efastsim.component_response re-export with the Mu2e profile, and the censored crossing
-# likelihood of the CRV EX calibration (crvfastsim.objective.ex_response); same pin as ci/requirements.txt.
+# likelihood of the CRV EX calibration (crvfastsim.objective.ex_response), the pool build, pool pick and cell sums of
+# calofastsim.param_response; same pin as ci/requirements.txt.
 # hep-simbench (import name hepsimbench): the experiment-neutral scorer, warm-rate timer, approximation registry and
 # robust statistics behind mu2efastsim.bench, .approximations, .stats and benchmarks/; same pin as ci/requirements.txt.
 # hep-simkernels (import name hepsimkernels): the Geant4-matched physics kernels behind mu2efastsim.eloss, .emsc,
 # .ebrem, .eslab*, .transport, .world, .precision, ... (Mu2e materials and hooks in mu2efastsim); same pin as ci/.
 dependencies = ["numpy", "pandas", "uproot", "matplotlib", "scipy", "hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@caa585711a3610fa8746fc16ab729f74b2f401b6",
                 "cryjax @ git+https://github.com/RobMina/cryjax.git@1db0414fa968ae6f844bd34a570e45cf82b30aed",
-                "hep-simlib @ git+https://github.com/RobMina/hep-simlib.git@8d0dfcf0a2cc0cd411321094052a640ad716d54c",
-                "hep-simbench @ git+https://github.com/RobMina/hep-simbench.git@947bee495131635ce35e6c303e74468904e4c8cc",
-                "hep-simkernels @ git+https://github.com/RobMina/hep-simkernels.git@56aab803678bc150de34882758ef990806b675ef"]
+                "hep-simlib @ git+https://github.com/RobMina/hep-simlib.git@2d0c40acbaf7666821f899ac452b639dfc405993",
+                "hep-simbench @ git+https://github.com/RobMina/hep-simbench.git@d4525b270b3e32b2ed013de9a15ef97445ecd9f0",
+                "hep-simkernels @ git+https://github.com/RobMina/hep-simkernels.git@375b23fe1b1974ccb5d0268e010274b3387853f0"]
 
 [project.optional-dependencies]
 jax = ["jax"]

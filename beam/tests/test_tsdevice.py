@@ -169,7 +169,7 @@ def test_solid_bucket_is_exact(geometry, monkeypatch):
     """Generic-solid interval lengths on a candidate bucket equal the every-lane result to rounding, through the
     bucket and through the every-lane branch."""
     g = dev.DeviceGeometry(geometry)
-    if not g._matter:
+    if not g.solids:
         pytest.skip("fixture has no generic solid")
     rng = np.random.default_rng(4)
     lo = np.array([-500.0, -400.0, geometry.z_start - 100])
@@ -290,7 +290,7 @@ def test_tail_layout_step_equals_the_default_to_rounding(geometry, monkeypatch):
     """One TS step with the drain-tail layout (solids and DS-plane step on every lane) equals the default gathered
     layout to rounding, on lanes spread over the fixture geometry (float64)."""
     g = dev.DeviceGeometry(geometry)
-    if not g._matter:
+    if not g.solids:
         pytest.skip("fixture has no generic solid")
     monkeypatch.setattr(dev, "GATHER_FLOOR", 4)
     rng = np.random.default_rng(6)
