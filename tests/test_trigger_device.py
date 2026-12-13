@@ -568,8 +568,9 @@ def test_pair_paths_match_the_batched_multi_path():
     """chain pairs path (the default): cluster refinement and helix fits on the gathered (producer, event, slot) pairs
     give the same clusters as the batched multi path, bit for bit where a consumer reads them, and the same helices as
     the per-set fit (flags and counts equal, quantities to rounding: the pairs' lambda scan sums fewer slots), at each
-    pair capacity tier and when the pairs do not fit (then the full batched path runs in the same call, bit for bit). The batched helices_multi (pairs off) fuses differently: its helix quantities agree with the per-set
-    fit to rounding (float64: 1 ulp in the momentum)."""
+    pair capacity tier and when the pairs do not fit (then the full batched path runs in the same call, bit for bit).
+    The batched helices_multi (pairs off) fuses differently: its helix quantities agree with the per-set fit to
+    rounding (float64: 1 ulp in the momentum)."""
     pytest.importorskip("jax")
     import jax
     import jax.numpy as jnp
@@ -597,9 +598,9 @@ def test_pair_paths_match_the_batched_multi_path():
         for key in r:
             np.testing.assert_allclose(np.asarray(m[key])[ok], np.asarray(r[key])[ok], rtol=1e-12, atol=0)
     nv = sum(int(np.asarray(r["valid"]).sum()) for r in ref)
-    # helix capacity tiers K x (1, 2, 4): the first, a middle one, a capacity equal to the count, the full branch
+    # helix capacity tiers K x (1, 2, 4): every pair (clipped), 2K, 4K, a capacity equal to the count, the full branch
     seen = set()
-    for K, tK in ((len(ss) * E * C, len(ss) * E * C), (-(-nv // 2), 1), (nv, 1), (1, 1)):
+    for K, tK in ((len(ss) * E * C, len(ss) * E * C), (-(-nv // 2), 1), (-(-nv // 4), 1), (nv, 1), (1, 1)):
         got = jax.jit(lambda p: timecluster.time_clusters_multi_pairs(p, ss, net, tK))(ph)  # pairs; then the full branch
         for r, g in zip(ref, got):
             v = np.asarray(r["valid"])
@@ -609,7 +610,7 @@ def test_pair_paths_match_the_batched_multi_path():
                 np.testing.assert_array_equal(np.asarray(g[key])[v], np.asarray(r[key])[v])
         ks = sorted({min(K * t, len(ss) * E * C) for t in helix.PAIR_TIERS})
         hbranch = sum(k < nv for k in ks)                        # branch len(ks) is the full path
-        seen.add("full" if hbranch == len(ks) else "first" if hbranch == 0 else "middle")
+        seen.add("full" if hbranch == len(ks) else hbranch)
         hgot = jax.jit(lambda p, t: helix.helices_multi_pairs(p, t, hs, fz, K))(ph, got)
         for r, g in zip(href, hgot):
             ok = np.asarray(r["ok"])
@@ -619,10 +620,10 @@ def test_pair_paths_match_the_batched_multi_path():
                 # its sums over fewer slots may round differently (float32: 1e-7 relative); counts and flags are equal
                 a_, b_ = np.asarray(g[key])[ok], np.asarray(r[key])[ok]
                 if np.issubdtype(a_.dtype, np.floating) and hbranch < len(ks):
-                    np.testing.assert_allclose(a_, b_, rtol=1e-6, atol=0)
+                    np.testing.assert_allclose(a_, b_, rtol=1e-6 if a_.dtype == np.float32 else 1e-10, atol=0)
                 else:
                     np.testing.assert_array_equal(a_, b_)
-    assert seen == {"first", "middle", "full"} or (nv <= 4 and seen >= {"first", "middle"})
+    assert seen == {0, 1, 2, "full"} or (nv <= 4 and seen >= {0, 1})
 
 
 def _group_reference(h, s, maxn=8):
