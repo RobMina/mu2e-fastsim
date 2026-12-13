@@ -1,0 +1,131 @@
+"""Coincidence combinations slotted per first-stage cluster (coinc_jax.find_dense cluster_slots, CLUSTER_TIERS): the
+same combinations as the per-(side, layer) slots, so bit-identical kernel outputs, with far fewer slots on busy rows."""
+import dataclasses
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+jax = pytest.importorskip("jax")
+import jax.numpy as jnp                                     # noqa: E402
+from crvfastsim.reco import coinc as C                      # noqa: E402
+from crvfastsim.reco import coinc_jax as CJ                 # noqa: E402
+from crvfastsim.reco import synth                           # noqa: E402
+from crvfastsim.reco.cli import _coinc_geom                 # noqa: E402
+
+COLS = ("ev", "idx", "bar", "sipm", "time", "pe", "seq")
+
+
+def _configs():
+    """Uniform cuts, and per-sector cuts mixing 3- and 4-layer coincidences and a different slope difference (the
+    non-uniform path, combination sizes 3 and 4 in one type)."""
+    cuts = dict(C.EXTRACTED_V04)
+    for m in ("M1", "M3"):
+        cuts[m] = dataclasses.replace(cuts[m], coincidence_layers=3)
+    cuts["M2"] = dataclasses.replace(cuts["M2"], max_slope_diff=1.0)
+    return (C.FinderConfig(), C.FinderConfig(cuts=cuts))
+
+
+def _rows(P, G, status, cfg, H):
+    """Packed [G, H] rows of every sector type (pack(), as the host path feeds find_dense)."""
+    tables, params = CJ.hit_tables(G, status, cfg), CJ.type_params(G, cfg)
+    cols = [P[k] for k in COLS]
+    for tt, TP in sorted(params.items()):
+        arr, _, _ = CJ.pack(*cols, G, tables, tt, H, cfg)
+        if len(arr["valid"]):
+            yield TP, arr
+
+
+def _run(TP, arr, **kw):
+    d = CJ.find_dense(*[jnp.asarray(arr[k]) for k in CJ.DENSE_KEYS], jnp.asarray(TP.tp), jnp.asarray(TP.cu),
+                      ld=TP.ld, ns=TP.ns, uniform=TP.uniform, **kw)
+    return {k: np.asarray(v) for k, v in d.items()}
+
+
+def _assert_rows_equal(a, b, rows, what):
+    for k in a:
+        if k == "overflow":
+            continue
+        np.testing.assert_array_equal(a[k][rows], b[k][rows], err_msg=f"{what}: {k}")
+
+
+@pytest.mark.parametrize("cfg", _configs(), ids=("uniform", "per_sector"))
+def test_cluster_slots_bit_identical_to_side_slots(cfg):
+    """Same K, C = H (never binding): every row the per-(side, layer) slots hold gives bit-identical outputs (labels,
+    roots, PE, times, slopes, positions, side sums, layers), and the cluster slots hold it too."""
+    G = _coinc_geom()
+    status = np.zeros(4 * len(G.sector), np.int64)
+    status[np.random.default_rng(3).choice(len(status), 30, replace=False)] = 1     # PE compensation path
+    P = synth.coinc_events(150, G, seed=21, shower_frac=0.3, shower_mean=25)
+    H, K = 64, 8
+    n_rows = n_kept = 0
+    for TP, arr in _rows(P, G, status, cfg, H):
+        side = _run(TP, arr, K=K)
+        clus = _run(TP, arr, K=K, cluster_slots=H)
+        ok = ~side["overflow"]
+        assert not clus["overflow"][ok].any()
+        _assert_rows_equal(side, clus, ok, "side vs cluster slots")
+        n_rows += int(ok.sum())
+        n_kept += int((side["label"][ok] >= 0).sum())
+    assert n_rows > 100 and n_kept > 500
+
+
+@pytest.mark.parametrize("cfg", _configs(), ids=("uniform", "per_sector"))
+def test_busy_rows_need_few_cluster_slots(cfg):
+    """Showers: rows that need many per-(side, layer) slots fit a small per-cluster K, with the outputs of the large
+    side K (bit-identical); the bound C on multi-layer clusters per row overflows rows with more, and only those
+    (where it holds, the outputs are those of an unbounded C)."""
+    G = _coinc_geom()
+    status = np.zeros(4 * len(G.sector), np.int64)
+    P = synth.coinc_events(120, G, seed=5, shower_frac=0.5, shower_mean=40)
+    H = 64
+    small = big = bound = 0
+    for TP, arr in _rows(P, G, status, cfg, H):
+        wide = _run(TP, arr, K=12)
+        narrow = _run(TP, arr, K=4)
+        clus = _run(TP, arr, K=4, cluster_slots=H)
+        ok = ~wide["overflow"] & ~clus["overflow"]
+        _assert_rows_equal(wide, clus, ok, "side K=12 vs cluster K=4")
+        small += int((narrow["overflow"] & ok).sum())   # rows the side slots need more than 4 for
+        big += int(ok.sum())
+        one, many = _run(TP, arr, K=4, cluster_slots=1), _run(TP, arr, K=4, cluster_slots=8)
+        assert (one["overflow"] >= many["overflow"]).all() and (many["overflow"] >= clus["overflow"]).all()
+        _assert_rows_equal(clus, one, ~one["overflow"], "C=1 where it holds")
+        bound += int((one["overflow"] & ~clus["overflow"]).sum())   # rows with two or more multi-layer clusters
+    assert small > 10 and big > 50 and bound > 10
+
+
+def test_find_with_cluster_tiers_matches_numpy(monkeypatch):
+    """find() with cluster-slotted tiers: the clusters of coinc.py, and fewer (event, type) groups left to it than
+    with per-(side, layer) slots at the same tiers."""
+    G = _coinc_geom()
+    P = synth.coinc_events(300, G, seed=7, shower_frac=0.2, shower_mean=40)
+    status = np.zeros(4 * len(G.sector), np.int64)
+    status[np.random.default_rng(1).choice(len(status), 40, replace=False)] = 1
+    cols = [P[k] for k in COLS]
+    tiers = ((8, 4, 256), (16, 6, 128), (32, 8, 64))
+    monkeypatch.setattr(CJ, "CLUSTER_TIERS", {})
+    side = CJ.find(*cols, G, status, tiers=tiers)
+    monkeypatch.setattr(CJ, "CLUSTER_TIERS", {16: (8, 4), 32: (16, 6)})
+    clus = CJ.find(*cols, G, status, tiers=tiers)
+    ref = set()
+    ev = P["ev"]
+    for e in np.unique(ev):
+        a, b = np.searchsorted(ev, e), np.searchsorted(ev, e, side="right")
+        p = {k: P[k][a:b] for k in COLS[1:]}
+        ref |= {(int(e), r["sectortype"], tuple(sorted(r["pulses"]))) for r in C.find_event(p, G, status)}
+    assert len(ref) > 100
+    assert CJ.cluster_keys(side) == ref
+    assert CJ.cluster_keys(clus) == ref
+    assert len(clus["fallback_pairs"]) < len(side["fallback_pairs"])
+
+
+def test_default_tiers_slot_large_rows_per_cluster():
+    """The production tiers: per-cluster slots from H = 512 on, an H = 2048 tier, and C, K within the 4-layer cap."""
+    assert {H for H, _, _ in CJ.TIERS} >= set(CJ.CLUSTER_TIERS)
+    assert max(H for H, _, _ in CJ.TIERS) == 2048
+    for H, (Cn, K) in CJ.CLUSTER_TIERS.items():
+        assert 0 < Cn <= H and 0 < K <= CJ.K_MAX_4LAYER
+    assert CJ._slots(1024, 96) == dict(K=16, cluster_slots=128) and CJ._slots(64, 12) == dict(K=12)
