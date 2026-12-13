@@ -491,12 +491,9 @@ class Chain:
                        for r in res]
             tcs.update(zip(group, res))
         for lbl, s in self.tz_s.items():             # tz: TZClusterFinder port on the flagged panel hits + calo clusters
-            # carry=False: the block's events need not be consecutive in file order; a calo-recovered chunk that needs
-            # the stale energy selection of an earlier event is flagged (indeterminate) and not made an electron
-            z = tzcluster.clusters({k: v for k, v in ph.items() if k != "df_err"}, cl, s, carry=False)
+            z = tzcluster.clusters({k: v for k, v in ph.items() if k != "df_err"}, cl, s)
             tcs[lbl] = {"valid": z["valid"], "nsh": z["nsh"], "t0": z["t0"], "members": z["members"],
-                        "calo": z["calo"], "order": z["order"], "overflow": (z["overflow"] != 0) | cl["overflow"],
-                        "indeterminate": z["indeterminate"]}
+                        "calo": z["calo"], "order": z["order"], "overflow": (z["overflow"] != 0) | cl["overflow"]}
         for mlbl, (hlbl, s, ms) in sorted(self.ahfs.items()):   # apr: AgnosticHelixFinder + MergeHelices
             tz = tcs[self.mods[hlbl]["tcCollLabel"]]
             seeds, _ = aprhelix.helices({k: v for k, v in ph.items() if k != "df_err"},
@@ -681,7 +678,6 @@ class Chain:
                 aux[name + ":tcoverflow"] = tc["overflow"] != 0    # a TimeClusterFinder capacity (timecluster.py)
             if p["tc"] in self.tz_s:
                 aux[name + ":tzoverflow"] = tc["overflow"]         # a TZ capacity, or calo clusters past CPR_CLUSTERS
-                aux[name + ":tzindet"] = tc["indeterminate"]       # recovered chunks with an unknown stale selection
             if p.get("ahf"):
                 aux[name + ":ahoverflow"] = hx["overflow"] != 0    # an AgnosticHelixFinder capacity (aprhelix.py)
             if p.get("rhf"):

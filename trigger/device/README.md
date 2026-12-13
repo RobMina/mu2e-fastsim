@@ -275,34 +275,36 @@ measured with the compact helices.
 ### Time clusters of the apr paths (TZClusterFinder)
 
 With `Chain(tz=True)` (which needs `deltafinder=True` and the event's CaloDigis in the batch, as for cpr) the apr
-paths take their time clusters from `tzcluster.py`, the port of `TZClusterFinder` (Offline v13_41_01, CalPatRec), the
-menu's `TrigTZClusterFinder`. It reads the TrigFlagPH panel hits (it skips energy-selected hits flagged Noisy, Dead or
+paths take their time clusters from `tzcluster.py`, the port of CalPatRec `TZClusterFinder` at Offline v13_52_00
+(SimJob MDC2025bj), the menu's `TrigTZClusterFinder`. It reads the TrigFlagPH panel hits (it skips energy-selected hits flagged Noisy, Dead or
 Background) and the `CaloClusterFast` clusters of the calo stage. The stages run in the stock order: per-plane hit
 lists in descending time, chunks, combined chunks, recovered hits (LsqSums2 line fits, in float64), combined lines,
 proton counting, then the calo step, which attaches matching calo clusters (a second match copies the chunk) and
 recovers clusters around unmatched ones. The port equals the literal transcription `tests/tz_cluster_reference.py`
-(float32 where stock computes in float, libstdc++ `std::sort` with its ties, no fused multiply-add), which equals the
-stored stock TimeClusters, hit list in order, t0, nsh and calo cluster, in every event checked (1,500 CE and 1,500
-cosmic events, from the stored TrigFlagPH flags). `strawart.decode_time_clusters` reads the stored TimeClusters.
+(float32 where stock computes in float, libstdc++ `std::sort` with its ties, no fused multiply-add). Its v13_41_01
+form equalled the stored v13_41 stock TimeClusters, hit list in order, t0, nsh and calo cluster, in every event
+checked (1,500 CE and 1,500 cosmic events, from the stored TrigFlagPH flags); the check against v13_52_00 stock is
+pending. `strawart.decode_time_clusters` reads the stored TimeClusters.
 
 `TimeClusterFilter` reads `nStrawHits` and, with `requireCaloCluster`, the cluster's calo cluster (`apr_TC_calo`:
 minimum 15 straw hits, with a calo cluster). The other apr paths' time-cluster stage is the same filter without the
 calo requirement, so with `tz=True` it is exact too; their helix and track stages stay the approximation and the
 response layer.
 
-Two things are flagged instead of reproduced (aux arrays `<path>:tzoverflow` and `<path>:tzindet`):
-- fixed capacities: 64 chunks from the chunk step, 16 chunks appended by the calo step, 16 output clusters (the
-  production files reach 29, 3 and 8);
-- stale state: the calo recovery reuses the module's chunk record without resetting its energy selection, so a
-  recovered cluster counts as an electron cluster according to the last chunk stored before it, possibly in an earlier
-  event. `tzcluster.clusters` resolves that within a call whose events are consecutive in file order (`nrg_in`,
-  `nrg_out` carry it across calls). The chain's blocks may be sorted by hit count, so it calls the port with
-  `carry=False`: a recovery that needs an earlier event's value is flagged. On the production files every recovered
-  cluster was decided by its own event.
+Fixed capacities are flagged instead of reproduced (aux array `<path>:tzoverflow`): 64 chunks from the chunk step,
+16 chunks appended by the calo step, 16 output clusters (the production files reach 29, 3 and 8).
 
-Validation on the v13_41 menu replays of [Calorimeter paths](#calorimeter-paths) (CE files 1-5 development, 6-10 held-out;
-cosmic file 1 development, 2-3 held-out), the rule (the apr time-cluster stage equal to stock in every event, no
-discordant `apr_TC_calo` event) declared before the held-out read, both precisions:
+Since Offline#2116 (in v13_52_00) the calo recovery starts from a fully reset chunk record: a recovered cluster is an
+electron cluster (energy selection 1) whenever it has `clusterThresh` straw hits. Before, it kept the energy selection
+of the last chunk stored before it, possibly in an earlier event, which the port carried across events and flagged
+(`tzindet`) where unknown; that state and the flag are gone, and events are independent. Recovered clusters that
+v13_41_01 counted as proton clusters are now electron clusters, so the apr time-cluster stage can differ from the
+v13_41 replays below in events with such a recovery.
+
+Validation of the v13_41_01 port on the v13_41 menu replays of [Calorimeter paths](#calorimeter-paths) (CE files 1-5
+development, 6-10 held-out; cosmic file 1 development, 2-3 held-out), the rule (the apr time-cluster stage equal to
+stock in every event, no discordant `apr_TC_calo` event) declared before the held-out read, both precisions (the
+v13_52_00 port: the comparison with v13_52_00 stock replays is pending):
 
 | | CE development | CE held-out | cosmic development | cosmic held-out |
 |---|---|---|---|---|
@@ -310,7 +312,7 @@ discordant `apr_TC_calo` event) declared before the held-out read, both precisio
 | apr time-cluster stage (14 paths): events that differ from stock | 0 | 0 | 0 | 0 |
 | `apr_TC_calo` passes, stock / device | 7,676 / 7,676 | 7,709 / 7,709 | 3,790 / 3,790 | 7,558 / 7,558 |
 | `apr_TC_calo` discordant events | 0 | 0 | 0 | 0 |
-| flagged events (`tzoverflow`, `tzindet`) | 0 | 0 | 0 | 0 |
+| flagged events (`tzoverflow`, and the v13_41_01 port's `tzindet`) | 0 | 0 | 0 | 0 |
 
 A decide job with `tz=True` (and the cpr calo stage) takes 0.07-0.24 s per CE event and
 0.3-0.9 s per cosmic event on four CPU cores, compiles included; the GPU rate is not measured.

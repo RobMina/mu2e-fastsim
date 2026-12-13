@@ -122,9 +122,10 @@ def _ref_inputs(hs, cs):
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_tz_clusters_match_the_transcription(precision):
-    """24 synthetic events in two calls (the stale energy selection carried across): the device electron clusters,
-    their hits in stock order, t0, nsh, calo index, and the electron / proton counts equal the transcription's; the
-    sample exercises every branch the counters name."""
+    """24 synthetic events in two calls: the device electron clusters, their hits in stock order, t0, nsh, calo index,
+    and the electron / proton counts equal the transcription's; the sample exercises every branch the counters name,
+    including calo-recovered chunks (always electron clusters since the chunkInfo reset, Offline#2116), among them
+    recoveries that v13_41_01 made proton clusters (its stale selection was 0)."""
     jax = pytest.importorskip("jax")
     jax.config.update("jax_enable_x64", precision == "float64")
     import tz_cluster_reference as R
@@ -136,28 +137,23 @@ def test_tz_clusters_match_the_transcription(precision):
     ft = np.float64 if precision == "float64" else np.float32
     ph, cl = _arrays(evs, ft)
     s, rs = tzcluster.settings(TZ), R.settings(TZ)
-    fn = jax.jit(lambda p, c, n: tzcluster.clusters(p, c, s, n, K=8, KC=48, A=8))
+    fn = jax.jit(lambda p, c: tzcluster.clusters(p, c, s, K=8, KC=48, A=8))
     half = E // 2
-    outs, nrg = [], np.int32(0)
-    for lo in (0, half):
-        o = jax.device_get(fn({k: v[lo:lo + half] for k, v in ph.items()}, {k: v[lo:lo + half] for k, v in cl.items()},
-                              nrg))
-        nrg = np.int32(o["nrg_out"])
-        outs.append(o)
-    dev = {k: np.concatenate([o[k] for o in outs]) for k in outs[0] if k != "nrg_out"}
-    st, diag = {"nrg": 0}, {}
+    outs = [jax.device_get(fn({k: v[lo:lo + half] for k, v in ph.items()}, {k: v[lo:lo + half] for k, v in cl.items()}))
+            for lo in (0, half)]
+    dev = {k: np.concatenate([o[k] for o in outs]) for k in outs[0]}
+    diag = {"v13_41_nrg": 0}
     for e, (hs, cs) in enumerate(evs):
-        el, _, ne, npr, st = R.tz_cluster(*_ref_inputs(hs, cs), rs, st, diag)
-        assert dev["overflow"][e] == 0 and dev["indeterminate"][e] == 0
+        el, _, ne, npr = R.tz_cluster(*_ref_inputs(hs, cs), rs, diag)
+        assert dev["overflow"][e] == 0
         assert (int(dev["n_e"][e]), int(dev["n_p"][e]), int(dev["valid"][e].sum())) == (ne, npr, len(el)), e
         for k, a in enumerate(el):
             assert [int(x) for x in dev["order"][e, k] if x >= 0] == a["hits"], (e, k)
             assert np.flatnonzero(dev["members"][e, k]).tolist() == sorted(a["hits"])
             assert (int(dev["nsh"][e, k]), int(dev["calo"][e, k])) == (a["nsh"], a["calo"]), (e, k)
             assert dev["t0"][e, k] == ft(a["t0"]), (e, k)
-    assert int(nrg) == st["nrg"]
-    for key in ("combine", "line", "recover_hit", "dup", "recovered_nrg0", "recovered_nrg1", "recovered_previous",
-                "plane_ties", "chunk_ties"):
+    for key in ("combine", "line", "recover_hit", "dup", "recovered", "recovered_was_proton", "plane_ties",
+                "chunk_ties"):
         assert diag.get(key, 0) > 0, (key, diag)
 
 
