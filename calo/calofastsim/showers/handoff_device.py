@@ -2,8 +2,9 @@
 
 From device electron states (e.g. the tracker transport's exit states) to the first forward crossing of a disk front
 plane inside that disk's annulus, with the same midpoint-field helix steps as the host adapter (vacuum, no
-material, first passage only). All lanes step together in one ``lax.while_loop``; lanes that found a disk, left the
-radial limit, passed the last front or used the path limit stop. Output feeds :func:`calofastsim.device_chain`.
+material, first passage only): hepsimkernels.ehelix_jax.propagate_to_planes with the disk fronts as annular planes.
+All lanes step together in one ``lax.while_loop``; lanes that found a disk, left the radial limit, passed the last
+front or used the path limit stop. Output feeds :func:`calofastsim.device_chain`.
 """
 from __future__ import annotations
 
@@ -40,17 +41,14 @@ def disk_front(maps, geo, x, u, kinetic_energy, time, active, *, step_mm=10.0, p
     arrays: ``found``, ``disk``, ``position``, ``direction``, ``energy`` (total), ``cosine``, ``radius``, ``time``,
     ``path`` (meaningful where ``found``), and the loop's ``iterations``."""
     import jax.numpy as jnp
-    from jax import lax
-    from mu2efastsim import eslab_jax as SJ
+    from hepsimkernels import ehelix_jax as HJ
     dt = x.dtype
     front = jnp.asarray(geo["front"], dt)
     origin = jnp.asarray(geo["origin"], dt)
-    inner, outer = jnp.asarray(geo["inner"], dt), jnp.asarray(geo["outer"], dt)
     disk_ids = jnp.asarray(geo["disk_ids"])
     T = kinetic_energy.astype(dt)
     p = jnp.sqrt(T * (T + 2 * ME))
     speed = C_MM_NS * p / (T + ME)
-    n = x.shape[0]
     steps = int(np.ceil(path_limit_mm / step_mm)) + 1 if max_steps is None else int(max_steps)
 
     if isinstance(maps, (tuple, list)):
@@ -59,55 +57,13 @@ def disk_front(maps, geo, x, u, kinetic_energy, time, active, *, step_mm=10.0, p
         def field(pos):
             return TG.field(maps, None, pos)
     else:
-        const = jnp.asarray(maps, dt)
+        field = jnp.asarray(maps, dt)
 
-        def field(pos):
-            return jnp.broadcast_to(const, pos.shape)
-
-    def cond(s):
-        return jnp.any(s["live"]) & (s["it"] < steps)
-
-    def body(s):
-        x, u, live = s["x"], s["u"], s["live"]
-        h = jnp.minimum(step_mm, path_limit_mm - s["dist"]).astype(dt)
-        b0 = field(x)
-        mid = SJ.helix(x, u, p, -1.0, b0, h / 2)[0]
-        bm = field(mid)
-        xn, un = SJ.helix(x, u, p, -1.0, bm, h)
-        chosen = jnp.full(n, -1, jnp.int32)
-        used, hx, hu = h, xn, un
-        # the plane scan runs until its slowest lane is done: lanes that are not live (results discarded below) get
-        # an empty interval, so a slow electron that stopped elsewhere does not set every step's cost
-        h_live = jnp.where(live, h, 0.0)
-        for d in range(front.shape[0]):
-            z = front[d]
-            crossing = (x[:, 2] <= z) & (xn[:, 2] >= z) & (un[:, 2] > 0)
-            length = SJ.to_plane(x, u, p, -1.0, bm, jnp.full(n, z, dt), h_live)
-            ok = crossing & jnp.isfinite(length)
-            length = jnp.where(ok, length, h)
-            at, di = SJ.helix(x, u, p, -1.0, bm, length)
-            r = jnp.linalg.norm(at[:, :2] - origin[d, :2], axis=1)
-            take = ok & (r >= inner[d]) & (r <= outer[d]) & (length <= used)
-            chosen = jnp.where(take, d, chosen)
-            used = jnp.where(take, length, used)
-            hx = jnp.where(take[:, None], at, hx)
-            hu = jnp.where(take[:, None], di, hu)
-        x = jnp.where(live[:, None], hx, x)
-        u = jnp.where(live[:, None], hu, u)
-        t = jnp.where(live, s["t"] + used / speed, s["t"])
-        dist = jnp.where(live, s["dist"] + used, s["dist"])
-        hit = live & (chosen >= 0)
-        disk = jnp.where(hit, chosen, s["disk"])
-        r0 = jnp.linalg.norm(x[:, :2] - origin[0, :2], axis=1)
-        live = live & ~hit & (dist < path_limit_mm) & (x[:, 2] <= jnp.max(front)) & (r0 <= radius_limit_mm)
-        return dict(x=x, u=u, t=t, dist=dist, disk=disk, live=live, it=s["it"] + 1)
-
-    s = dict(x=x, u=u / jnp.linalg.norm(u, axis=1, keepdims=True), t=time.astype(dt), dist=jnp.zeros(n, dt),
-             disk=jnp.full(n, -1, jnp.int32), live=active, it=jnp.int32(0))
-    s = lax.while_loop(cond, body, s)
-    found = s["disk"] >= 0
-    d = jnp.maximum(s["disk"], 0)
-    return dict(found=found, disk=disk_ids[d], position=s["x"], direction=s["u"], energy=T + ME, path=s["dist"],
-                iterations=s["it"],
-                cosine=jnp.clip(s["u"][:, 2], 0, 1), radius=jnp.linalg.norm(s["x"][:, :2] - origin[d, :2], axis=1),
-                time=s["t"])
+    s = HJ.propagate_to_planes(field, x, u, p, -1.0, front, origin, geo["inner"], geo["outer"], active,
+                               step_mm=step_mm, path_limit_mm=path_limit_mm, radius_limit_mm=radius_limit_mm,
+                               max_steps=steps, speed=speed, t0=time)
+    found = s["found"]
+    d = jnp.maximum(s["plane"], 0)
+    return dict(found=found, disk=disk_ids[d], position=s["position"], direction=s["direction"], energy=T + ME,
+                path=s["path"], iterations=s["iterations"], cosine=jnp.clip(s["direction"][:, 2], 0, 1),
+                radius=jnp.linalg.norm(s["position"][:, :2] - origin[d, :2], axis=1), time=s["time"])

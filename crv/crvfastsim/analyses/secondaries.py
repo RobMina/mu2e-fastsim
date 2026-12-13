@@ -10,7 +10,7 @@ steps, their visible energy and kinetic energy. Event classes: muon crossing yes
     secondaries crvsteps.*.root [--gen gen.*.root] --outdir DIR
 """
 import numpy as np
-import pandas as pd
+from hepsimlib.capture import ancestry
 
 from mu2efastsim import plots
 
@@ -31,16 +31,8 @@ KE_EDGES = np.geomspace(0.1, 1e5, 61)
 def root_child(parts):
     """Per particle row: key of its ancestor whose parent is the primary (itself for a primary's child), -1 for primaries."""
     p = parts[tables.KEY + ["key", "parent"]]
-    lut = pd.Series(np.arange(len(p)), index=pd.MultiIndex.from_frame(p[tables.KEY + ["key"]]))
-    par = lut.reindex(pd.MultiIndex.from_frame(p[tables.KEY + ["parent"]])).to_numpy()
-    par = np.where(np.isnan(par), -1, par).astype(np.int64)
-    cur = np.arange(len(p))
-    for _ in range(1000):
-        pc = par[cur]
-        go = (pc >= 0) & (np.where(pc >= 0, par[np.maximum(pc, 0)], -1) >= 0)
-        if not go.any():
-            break
-        cur = np.where(go, pc, cur)
+    par = ancestry.parent_rows(p, tables.KEY, track="key")
+    cur = ancestry.root_child_rows(par, 1000)
     return np.where(par >= 0, p.key.to_numpy()[cur], -1), cur
 
 
