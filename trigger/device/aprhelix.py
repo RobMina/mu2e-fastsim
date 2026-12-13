@@ -1,4 +1,4 @@
-"""AgnosticHelixFinder (CalPatRec), Offline v13_41_01, on the device: the helix seeds of the apr paths
+"""AgnosticHelixFinder (CalPatRec), Offline v13_52_00 (SimJob MDC2025bj), on the device: the helix seeds of the apr paths
 (TrigAprHelixFinder), and MergeHelices with UseCalo for TrigAprHelixMerger.
 
 A port of the stock module per time cluster, with the stock arithmetic, as the literal transcription
@@ -24,7 +24,16 @@ tests/agnostic_helix_reference.py writes it (no timeout, all three helix directi
 - stock state that crosses triplets and helices is kept: notOnSegment, uselessTripletSeed, used, circleError2,
   averagedOut (setFlags vectorised: the isolation counts and the averaging walk, whose j range skips the hits
   between the isolation decision and i), the helixPhi / helixPhiCorrection writes of recoverPoints, inHelix (also
-  for seeds then dropped by maxEDepAvg).
+  for seeds then dropped by maxEDepAvg);
+- the options of Offline #2038 (v13_42_00), which the Run 1A menu of mu2e-trig-config v8_16_00 sets
+  (maxHelixCandidates 3, acceptHelixStrawHits 20, targetRefitSigma 100): with maxHelixCandidates > 1 a viable helix
+  below acceptHelixStrawHits is copied (`_push`: every per-hit field of _tcHits and both fitters) and the search goes
+  on; saveCandidates (`_finalize`, mode M_FIN, run once per findHelix call outside the triplet loop) takes the best
+  copy (most straw hits, then the lowest float chi2), its targetRefit when targetRefitSigma > 0 (`_target_refit`:
+  the circle refit through the stopping target, then `_scan`, scanDphiDz's dphi/dz scan over 2 (bins + 1) slopes with
+  the phases sorted and the stock two-pointer window count, then recoverPoints and the save checks), rolls the
+  per-hit state back to the copy and saves. resolveGapAlias (`_alias`, minAliasGap > 0) runs after recoverPoints.
+  The defaults (1, 0, 0, 0) trace the v13_41_01 search unchanged.
 
 Time clusters are independent in stock (tcHitsFill rebuilds _tcHits), so the finder runs on the valid clusters of
 all events, B lanes at a time (the while loops of a vmapped call run as long as its slowest lane: on CPU one or two
@@ -48,7 +57,7 @@ from hepsimkernels.device import stdsort
 
 from .calhelix import _cint, _lsq, _merge_event, _or, _seqsum, _terms as _t4, _mask
 from .exact import g as _g, m as _m, strict
-from .mpr import _argmax, _d, _f, _round, poly_atan2
+from .mpr import _argmax, _d, _div, _f, _round, poly_atan2
 from .tzcluster import _chi2dof, _dydx, _terms as _t2raw, _y0
 
 F32, F64, I32, I64 = jnp.float32, jnp.float64, jnp.int32, jnp.int64
@@ -65,7 +74,7 @@ SEEDS_TC = 4                                       # saved seeds per time cluste
 K_SEEDS = 8                                        # seed slots per event (dumps: 6)
 LANES = 2                                          # time clusters per vmapped call
 OVF_HITS, OVF_LINES, OVF_SEEDS_TC, OVF_SLOTS = 1, 2, 4, 8
-M_I, M_J, M_K, M_RUN, M_DONE = 0, 1, 2, 3, 4
+M_I, M_J, M_K, M_RUN, M_DONE, M_FIN = 0, 1, 2, 3, 4, 5      # M_FIN: saveCandidates (maxHelixCandidates > 1)
 DIRECTIONS = {"downstream", "upstream", "unknown"}
 DETECTOR_SYSTEM_Z0 = 10171.0                       # mu2e.detectorSystemZ0 (geom_run1_a.txt), mm
 _INF = np.float32(np.inf)
@@ -89,9 +98,30 @@ def geometry(bz0=BZ0):
             "tracker_center": np.array([-cg["solenoidOffset"], 0.0, DETECTOR_SYSTEM_Z0])}
 
 
+# the AgnosticHelixFinder configuration keys (Offline v13_52_00): the ones the port reads, the ones that cannot change
+# its seeds (labels, diagnostics; minTripletArea is read by no stock code; tzSlopeSigThresh only sets the seed's
+# propagation direction, which decides nothing with all three validHelixDirections), and the ones it refuses unless
+# at the value it implements. Any other key is an error (a menu from a later release may carry a new option).
+KEYS_READ = frozenset((
+    "findMultipleHelices", "useStoppingTarget", "intenseEventThresh", "intenseClusterThresh", "doIsolationFlag",
+    "isoRad", "isoMinHitsNear", "doAverageFlag", "doEDepFlag", "eDepFlagThresh", "minDistCut", "minTripletSeedZ",
+    "minTripletDz", "maxTripletDz", "minTripletDist", "maxSeedCircleResidual", "minSeedCircleHits", "maxDphiDz",
+    "maxSeedLineGap", "maxZWindow", "minLineSegmentHits", "segMultiplier", "maxSegmentChi2", "max2PiAmbigResidual",
+    "maxPhiZResidual", "minFinalSeedHits", "maxNHitsRatio", "maxCircleRecoverSigma", "maxLineRecoverSigma",
+    "caloClusterSigma", "minNHelixStrawHits", "minNHelixComboHits", "maxHelixCandidates", "acceptHelixStrawHits",
+    "minAliasGap", "targetRefitSigma", "targetRefitPhiWindow", "targetRefitDphiDzBins", "minHelixPerpMomentum",
+    "maxHelixPerpMomentum", "minHelixMomentum", "maxHelixMomentum", "chi2LineSaveThresh", "maxEDepAvg"))
+KEYS_INERT = frozenset(("module_type", "diagLevel", "doTiming", "chCollLabel", "tcCollLabel", "ccCollLabel",
+                        "minTripletArea", "tzSlopeSigThresh", "diagPlugin"))
+KEYS_CHECKED = frozenset(("timeoutMs", "validHelixDirections", "maxSeedCircleHits"))
+
+
 def settings(m, geom=None):
     """AgnosticHelixFinder module table (and the geometry, `geometry()` by default) -> kernel constants (numpy
-    scalars, static); raises for settings the port does not cover."""
+    scalars, static); raises for settings the port does not cover and for keys it does not know."""
+    unknown = sorted(set(m) - KEYS_READ - KEYS_INERT - KEYS_CHECKED)
+    if unknown:
+        raise ValueError("device AgnosticHelixFinder: unknown configuration keys " + ", ".join(unknown))
     bad = []
     if float(m.get("timeoutMs", 0) or 0) > 0:
         bad.append("timeoutMs")
@@ -120,13 +150,27 @@ def settings(m, geom=None):
             "minsh": int(m["minNHelixStrawHits"]), "minch": int(m["minNHelixComboHits"]),
             "minpt": f("minHelixPerpMomentum"), "maxpt": f("maxHelixPerpMomentum"), "minp2": sq("minHelixMomentum"),
             "maxp2": sq("maxHelixMomentum"), "chi2line": f("chi2LineSaveThresh"), "maxedep": f("maxEDepAvg"),
+            # Offline #2038 (v13_42_00): best of maxHelixCandidates, early accept, 2 pi alias test, target refit;
+            # the defaults (the CalPatRec prolog's) give the v13_41_01 search
+            "maxcand": max(1, int(m.get("maxHelixCandidates", 1))), "accept": int(m.get("acceptHelixStrawHits", 0)),
+            "aliasgap": np.float32(m.get("minAliasGap", 0.0)), "tgtsig": np.float32(m.get("targetRefitSigma", 0.0)),
+            "tgtwin": np.float32(m.get("targetRefitPhiWindow", 0.5)),
+            "tgtbins": max(1, int(m.get("targetRefitDphiDzBins", 100))),
             "conv": conv, "conv2": np.float32(conv * conv), "zoff": np.float32(geom["caloZOffset"]),
             "disk_origin": np.asarray(geom["disk_origin"], np.float64),
             "tracker_center": np.asarray(geom["tracker_center"], np.float64)}
 
 
+MERGE_KEYS = frozenset(("module_type", "debugLevel", "deltanh", "scaleXY", "scaleZPhi", "SelectBest", "UseCalo",
+                        "MinNHitOverlap", "MinHitOverlapFraction", "BadHitFlags", "HelixFinders"))
+
+
 def merge_settings(merger):
-    """MergeHelices module table -> the constants calhelix._merge_event and the UseCalo comparison read."""
+    """MergeHelices module table -> the constants calhelix._merge_event and the UseCalo comparison read; raises for
+    keys it does not know (Offline v13_52_00 MergeHelices)."""
+    unknown = sorted(set(merger) - MERGE_KEYS)
+    if unknown:
+        raise ValueError("device MergeHelices: unknown configuration keys " + ", ".join(unknown))
     if not merger.get("SelectBest", True):
         raise ValueError("device MergeHelices supports SelectBest true")
     return {"minnover": int(merger["MinNHitOverlap"]), "minfrac": np.float32(merger["MinHitOverlapFraction"]),
@@ -322,7 +366,9 @@ def _search(h, st, S):
         st["nsearch"] = st["nsearch"] + 1
         # M_I -> M_J (a seed i) or M_DONE; M_J -> M_K (a j) or M_I (the j loop ended: uselessTripletSeed);
         # M_K -> M_RUN (a triplet) or M_J
-        new_mode = jnp.where(mode == M_I, jnp.where(fi, M_J, M_DONE),
+        # the search ends: saveCandidates if it kept candidates (maxHelixCandidates > 1)
+        end = jnp.where(st["ncand"] > 0, M_FIN, M_DONE) if "ncand" in st else M_DONE
+        new_mode = jnp.where(mode == M_I, jnp.where(fi, M_J, end),
                              jnp.where(mode == M_J, jnp.where(fj, M_K, M_I), jnp.where(fk, M_RUN, M_J)))
         st["useless"] = jnp.where((mode == M_J) & ~fj, st["useless"].at[ci].set(st["uls"]), st["useless"])
         st["ci"] = jnp.where(mode == M_I, jnp.where(fi, ni, ci), jnp.where((mode == M_J) & ~fj, ci + 1, ci))
@@ -498,25 +544,75 @@ def _pipeline(h, st, S, LC, M):
     s4 = {**s3, "used": jnp.where(m6, bm, s3["used"]), "hcorr": jnp.where(m6 & bm, corr[best], s3["hcorr"]),
           "nrefine": s3["nrefine"] + nrm}
     s4 = _w(ok3, s4, s3)
-    # recoverPoints (only on the lanes that reach it)
+    # recoverPoints (only on the lanes that reach it), then resolveGapAlias (minAliasGap > 0)
     r7 = act & ok1 & ok3 & ok6
     s5, Fc, Fl, nrec = _recover(h, s4, Fc, Fl, S, r7)
+    if S["aliasgap"] > 0:
+        ch, s5a, Fla = _alias(h, s5, Fc, Fl, S)
+        ch = ch & r7
+        s5 = _w(ch, s5a, s5)
+        Fl = jnp.where(ch, Fla, Fl)
+        s5, Fc, Fl, nrec2 = _recover(h, s5, Fc, Fl, S, ch)
+        nrec = nrec + nrec2
+        s5 = {**s5, "nalias": s5["nalias"] + ch.astype(I32)}
     s5 = {**s5, "nrec": s5["nrec"] + nrec}
-    # checkHelixViability
+    # checkHelixViability and the hit minima
+    ok8 = _viable(Fc, Fl, S)
+    _, _, _, _, nsh_h, nch_h = _counts(h, s5)
+    viable = r7 & ok8 & (nsh_h >= S["minsh"]) & (nch_h >= S["minch"])
+    K = S["maxcand"]
+    if K > 1:                                   # a candidate, unless it has acceptHelixStrawHits straw hits
+        keep_c = viable & ~(nsh_h >= S["accept"]) if S["accept"] > 0 else viable
+        direct = viable & ~keep_c
+    else:
+        direct = viable
+    # saveAndContinue
+    s7, nxt = _save(h, s5, Fc, Fl, S, M, direct)
+    mode = jnp.where(direct, jnp.where(nxt, M_I, M_DONE), M_K)
+    if K > 1:
+        s7 = _push(s7, s5, Fc, Fl, nsh_h, keep_c, K)
+        mode = jnp.where(keep_c, jnp.where(s7["ncand"] >= K, M_FIN, M_K), mode)
+        s7 = {**s7, "ncand": jnp.where(direct, 0, s7["ncand"]).astype(I32)}
+    s7 = {**s7, "mode": mode.astype(I32), "ci": jnp.where(nxt, 0, s7["ci"]).astype(I32)}
+    # lanes not in M_RUN keep their state; the state writes of a stage need the stage reached
+    r_cont1 = act & ~ok1                        # initSeedCircle failed: its writes stay
+    s1m = {**s1, "mode": jnp.int32(M_K)}
+    r_cont3 = act & ok1 & ~ok3                  # no line: initHelixPhi and the notOnSegment writes stay
+    s3m = {**s3, "mode": jnp.int32(M_K)}
+    r_cont6 = act & ok1 & ok3 & ~ok6            # initFinalSeed failed
+    s4m = {**s4, "mode": jnp.int32(M_K)}
+    res = _w(r7, s7, st)
+    res = _w(r_cont6, s4m, res)
+    res = _w(r_cont3, s3m, res)
+    res = _w(r_cont1, s1m, res)
+    return res
+
+
+def _viable(Fc, Fl, S):
+    """checkHelixViability"""
     radius = _f(_lsq(Fc)["r"])
     pt = _m(radius, S["conv"])
     mom2 = _mom2(radius, _f(_dydx(Fl)), S)
-    ok8 = ~(_chi2dof(Fl) > float(S["chi2line"])) & ~(pt < S["minpt"]) & ~(pt > S["maxpt"]) & \
+    return ~(_chi2dof(Fl) > float(S["chi2line"])) & ~(pt < S["minpt"]) & ~(pt > S["maxpt"]) & \
         ~(mom2 < S["minp2"]) & ~(mom2 > S["maxp2"])
-    cm = h["valid"] & ~s5["inH"] & ~h["special"]
-    nsh_t = jnp.sum(jnp.where(cm, h["nsh"], 0)).astype(I32)
-    nch_t = jnp.sum(cm).astype(I32)
-    sm = cm & s5["used"]
-    nsh_h = jnp.sum(jnp.where(sm, h["nsh"], 0)).astype(I32)
-    nch_h = jnp.sum(sm).astype(I32)
-    save = r7 & ok8 & (nsh_h >= S["minsh"]) & (nch_h >= S["minch"])
+
+
+def _counts(h, st):
+    """The straw and combo hits of the time cluster not in a helix, and of the candidate (`used`)."""
+    cm = h["valid"] & ~st["inH"] & ~h["special"]
+    sm = cm & st["used"]
+    return (cm, sm, jnp.sum(jnp.where(cm, h["nsh"], 0)).astype(I32), jnp.sum(cm).astype(I32),
+            jnp.sum(jnp.where(sm, h["nsh"], 0)).astype(I32), jnp.sum(sm).astype(I32))
+
+
+def _save(h, st, Fc, Fl, S, M, save):
+    """saveAndContinue on the lanes `save`: saveHelix (the seed, inHelix; a seed above maxEDepAvg is dropped after
+    its hits are marked), resetFlags when another helix is searched (doAverageFlag), and setFlags for the next
+    findHelix call (findMultipleHelices). Returns (state, nxt): nxt, the lanes that search again."""
+    _, sm, nsh_t, nch_t, nsh_h, nch_h = _counts(h, st)
     another = ((nsh_t - nsh_h) >= S["minsh"]) & ((nch_t - nch_h) >= S["minch"])
-    # saveHelix
+    one = np.float32(1)
+    radius = _f(_lsq(Fc)["r"])
     tres = jnp.sqrt(h["tvar"])
     Ft = _seqsum(_t2(h["z"], h["time"], one / _m(tres, tres)), sm, jnp.zeros(7, F64))
     esum = _seqsum(_m(h["edep"], h["nsh"].astype(F32))[:, None], sm, jnp.zeros(1, F32))[0]
@@ -531,33 +627,209 @@ def _pipeline(h, st, S, LC, M):
             "fcent": _f(jnp.where((cx == 0.0) & (cy == 0.0), 0.0, jnp.arctan2(cy, cx))), "radius": radius,
             "lambda": lam, "fz0": fz0, "helicity": jnp.where(lam > 0, 1, -1).astype(I32),
             "chi2xy": _f(q["chi2c"]), "chi2zphi": _f(_chi2dof(Fl)), "edep_avg": edep}
-    hphi_s = _f(_d(s5["hphi"]) + _m(_d(s5["hcorr"]), TWO_PI))
+    hphi_s = _f(_d(st["hphi"]) + _m(_d(st["hcorr"]), TWO_PI))
     keep = save & ~(edep > S["maxedep"])
-    k = jnp.where(keep & (s5["nout"] < M), s5["nout"], M)
-    out = {kk: s5["o_" + kk].at[k].set(v, mode="drop") for kk, v in seed.items()}
-    s6 = {**s5, **{"o_" + kk: v for kk, v in out.items()},
-          "o_mask": s5["o_mask"].at[k].set(sm, mode="drop"), "o_hphi": s5["o_hphi"].at[k].set(hphi_s, mode="drop"),
-          "nout": s5["nout"] + keep.astype(I32), "nsave": s5["nsave"] + save.astype(I32),
-          "ovf": s5["ovf"] | jnp.where(keep & (s5["nout"] >= M), OVF_SEEDS_TC, 0),
-          "inH": s5["inH"] | (save & sm)}
+    k = jnp.where(keep & (st["nout"] < M), st["nout"], M)
+    out = {kk: st["o_" + kk].at[k].set(v, mode="drop") for kk, v in seed.items()}
+    s6 = {**st, **{"o_" + kk: v for kk, v in out.items()},
+          "o_mask": st["o_mask"].at[k].set(sm, mode="drop"), "o_hphi": st["o_hphi"].at[k].set(hphi_s, mode="drop"),
+          "nout": st["nout"] + keep.astype(I32), "nsave": st["nsave"] + save.astype(I32),
+          "ovf": st["ovf"] | jnp.where(keep & (st["nout"] >= M), OVF_SEEDS_TC, 0),
+          "inH": st["inH"] | (save & sm)}
     if S["avg"]:
         s6 = _w(save & another, _reset_flags(h, s6), s6)
     nxt = save & another & jnp.bool_(S["multi"])
-    s7 = _w(nxt, _set_flags(h, s6, S), s6)
-    mode = jnp.where(save, jnp.where(nxt, M_I, M_DONE), M_K).astype(I32)
-    s7 = {**s7, "mode": mode, "ci": jnp.where(nxt, 0, s7["ci"]).astype(I32)}
-    # lanes not in M_RUN keep their state; the state writes of a stage need the stage reached
-    r_cont1 = act & ~ok1                        # initSeedCircle failed: its writes stay
-    s1m = {**s1, "mode": jnp.int32(M_K)}
-    r_cont3 = act & ok1 & ~ok3                  # no line: initHelixPhi and the notOnSegment writes stay
-    s3m = {**s3, "mode": jnp.int32(M_K)}
-    r_cont6 = act & ok1 & ok3 & ~ok6            # initFinalSeed failed
-    s4m = {**s4, "mode": jnp.int32(M_K)}
-    res = _w(r7, s7, st)
-    res = _w(r_cont6, s4m, res)
-    res = _w(r_cont3, s3m, res)
-    res = _w(r_cont1, s1m, res)
-    return res
+    return _w(nxt, _set_flags(h, s6, S), s6), nxt
+
+
+# --- Offline #2038: helix candidates, resolveGapAlias, targetRefit and scanDphiDz -----------------------------------
+
+# the per-hit fields of _tcHits a helixCandidate copies (inHelix does not change within a findHelix call)
+HIT_STATE = ("used", "ce2", "hphi", "hphie2", "hcorr", "iso", "ao", "hie", "useless", "nos")
+
+
+def _push(st, src, Fc, Fl, nsh, on, K):
+    """_candidates.push_back on the lanes `on`: src's per-hit fields, the fitters, the straw hits and the float chi2
+    (chi2DofCircle + chi2Dof), x0, y0, radius."""
+    k = jnp.where(on, st["ncand"], K)
+    q = _lsq(Fc)
+    xc, yc, r = _circ(Fc)
+    vals = {**{kk: src[kk] for kk in HIT_STATE}, "Fc": Fc, "Fl": Fl, "nsh": nsh,
+            "chi2": _f(q["chi2c"] + _chi2dof(Fl)), "xc": xc, "yc": yc, "r": r}
+    out = {**st, **{"c_" + kk: st["c_" + kk].at[k].set(v, mode="drop") for kk, v in vals.items()}}
+    out["ncand"] = st["ncand"] + on.astype(I32)
+    return out
+
+
+def _alias(h, st, Fc, Fl, S):
+    """resolveGapAlias: (changed, state with the new corrections, the new line sums)."""
+    N = h["x"].shape[0]
+    p = jnp.arange(N, dtype=I32)
+    m = h["valid"] & st["used"] & ~st["inH"] & ~h["st"]
+    mh = m & ~h["calo"]
+    mc = m & h["calo"]
+    n = jnp.sum(mh).astype(I32)
+    pos = jnp.nonzero(mh, size=N, fill_value=0)[0]
+    zs = h["z"][pos]
+    dz = zs[:-1] - zs[1:]                                   # consecutive used tracker hits, in tcHits order
+    dz = jnp.where((p[:-1] < n - 1) & (dz == dz), dz, -_INF)
+    big = jnp.max(dz)
+    gap = jnp.where(big > 0, big, np.float32(0))            # `if (dz > gap)` from gap = 0: the first largest
+    igap = jnp.where(big > 0, _argmax(dz == big), 0).astype(I32)
+    ok = (n >= 4) & ~(gap < S["aliasgap"])
+    rank = jnp.cumsum(mh) - 1
+    after = mh & (rank > igap)
+    radius = _f(_lsq(Fc)["r"])
+    one = np.float32(1)
+    W = one / st["hphie2"]
+    cs = jnp.minimum(_first(mc), N - 1)
+    hasc = jnp.any(mc)
+    Tc = _t2(h["z"][cs], _d(st["hphi"][cs]) + _m(TWO_PI, _d(st["hcorr"][cs])), W[cs])
+
+    def line(shift):
+        nn = st["hcorr"] + jnp.where(after, shift, 0)
+        F = _seqsum(_t2(h["z"], _d(st["hphi"]) + _m(TWO_PI, _d(nn)), W), mh, jnp.zeros(7, F64))
+        return jnp.where(hasc, F + Tc, F)
+
+    best = _f(_chi2dof(line(0)))
+    bs, bF = I32(0), Fl
+    for shift in (-1, 1):
+        F = line(shift)
+        mom2 = _mom2(radius, _f(_dydx(F)), S)
+        c2 = _chi2dof(F)
+        t = ~(mom2 < S["minp2"]) & ~(mom2 > S["maxp2"]) & (c2 < _d(best))
+        best = jnp.where(t, _f(c2), best)
+        bs = jnp.where(t, I32(shift), bs)
+        bF = jnp.where(t, F, bF)
+    ch = ok & (bs != 0)
+    return ch, {**st, "hcorr": jnp.where(after, st["hcorr"] + bs, st["hcorr"])}, bF
+
+
+def _scan(h, st, F, S):
+    """scanDphiDz on the circle F: (ok, state, circle sums, line sums)."""
+    N = h["x"].shape[0]
+    p = jnp.arange(N, dtype=I32)
+    one = np.float32(1)
+    xC, yC, rC = _circ(F)
+    mc = h["valid"] & ~st["inH"] & ~h["special"]
+    ce2 = jnp.where(mc, _circle_err2(h, xC, yC, S), st["ce2"])
+    cand = mc & ~(_residual2(h, xC, yC, rC, ce2) > np.float32(S["csig"] * S["csig"]))
+    nc = jnp.sum(cand).astype(I32)
+    hp, he = _helix_phi(h, xC, yC, S)
+    hphi = jnp.where(cand, hp, st["hphi"])
+    hphie2 = jnp.where(cand, he, st["hphie2"])
+    # the slope range from the momentum window
+    lmax = np.float32(S["maxp2"] / S["conv2"]) - _m(rC, rC)
+    lmin = np.float32(S["minp2"] / S["conv2"]) - _m(rC, rC)
+    slo = jnp.where(lmax > 0, one / _g(jnp.sqrt(lmax)), np.float32(0))     # 1/sqrt kept apart (no rsqrt)
+    v = one / _g(jnp.sqrt(lmin))
+    shi = jnp.where(lmin > 0, jnp.where(v < S["mdz"], v, S["mdz"]), S["mdz"])
+    ok = ~(shi <= slo) & (nc >= 3)
+    nb = int(S["tgtbins"])
+    sg = np.repeat(np.array([-1, 1], np.float32), nb + 1)
+    bb = np.tile(np.arange(nb + 1, dtype=np.float32), 2)
+    slope = _m(sg, slo + _g(_div(_m(shi - slo, bb), np.float32(nb))))     # sign * (sLow + (sHigh - sLow) * b / nb)
+    NS = slope.shape[0]
+    # the phases of the candidate hits modulo float(2 pi), sorted; ph2 = ph, ph + 2 pi
+    ph = jnp.fmod(hphi[None, :] - _m(slope[:, None], h["z"][None, :]), np.float32(TWO_PI))
+    ph = jnp.where(ph < 0, _f(_d(ph) + TWO_PI), ph)
+    phs = jnp.sort(jnp.where(cand[None, :], ph, _INF), axis=1)
+    t = jnp.arange(2 * N, dtype=I32)
+    src = jnp.clip(jnp.where(t < nc, t, t - nc), 0, N - 1)
+    g = phs[:, src]
+    ph2 = jnp.where(t < nc, g, jnp.where(t < 2 * nc, _f(_d(g) + TWO_PI), np.float32(np.nan)))
+    win = S["tgtwin"]
+
+    def step(j, k):                                          # the stock two-pointer loop, all slopes at once
+        j = jnp.maximum(j, k)
+        c = (t[None, :] < 2 * nc) & (ph2 - ph2[:, k][:, None] <= win)
+        stop = (t[None, :] > j[:, None]) & ~c
+        jn = jnp.where(jnp.any(stop, axis=1), _argmax(stop, axis=1), 2 * N).astype(I32) - 1
+        vk = k < nc
+        jn = jnp.where(vk, jn, j)
+        cnt = jnp.where(vk, jn - k + 1, 0)
+        p0 = _m(np.float32(0.5), ph2[:, k] + jnp.take_along_axis(ph2, jn[:, None], 1)[:, 0])
+        return jn, (cnt, p0)
+
+    _, (cnt, p0) = jax.lax.scan(step, jnp.zeros(NS, I32), p)               # [N, NS]
+    cf = cnt.T.reshape(-1)                                                  # slopes in stock order, then k
+    bn = jnp.max(cf)
+    ib = _argmax(cf == bn)                                                  # `if (n > bestN)`: the first largest
+    bsl = slope[ib // N]
+    bp0 = p0.T.reshape(-1)[ib]
+    ok = ok & (bn >= 3)
+    # adopt the best line: the candidate hits within the window, then a used calo cluster
+    pred = _m(bsl, h["z"]) + bp0
+    nn = _nint(_div(_d(pred - hphi), TWO_PI))
+    yl = _d(hphi) + _m(TWO_PI, _d(nn))
+    lim = float(np.float32(np.float32(0.5) * win + np.float32(1.e-4)))
+    keep = cand & ~(jnp.abs(yl - _d(pred)) > lim)
+    used = jnp.where(mc, keep, st["used"])
+    hcorr = jnp.where(keep, nn, st["hcorr"])
+    Fl = _seqsum(_t2(h["z"], yl, one / hphie2), keep, jnp.zeros(7, F64))
+    Fc = _seqsum(_t4(h["x"], h["y"], one / ce2), keep, jnp.zeros(16, F64))
+    cal = h["calo"] & used & ~st["inH"]
+    hasc = jnp.any(cal)
+    cs = jnp.minimum(_first(cal), N - 1)
+    ce2 = jnp.where(cal, S["calo2"], ce2)
+    hphi = jnp.where(cal, hp, hphi)
+    hphie2 = jnp.where(cal, he, hphie2)
+    ncal = _nint(_div(_d(pred - hp), TWO_PI))
+    hcorr = jnp.where(cal, ncal, hcorr)
+    Fc = jnp.where(hasc, Fc + _t4(h["x"][cs], h["y"][cs], one / ce2[cs]), Fc)
+    Fl = jnp.where(hasc, Fl + _t2(h["z"][cs], _d(hp[cs]) + _m(TWO_PI, _d(ncal[cs])), one / he[cs]), Fl)
+    return ok, {**st, "used": used, "ce2": ce2, "hphi": hphi, "hphie2": hphie2, "hcorr": hcorr}, Fc, Fl
+
+
+def _target_refit(h, st, b, S, on):
+    """targetRefit of the candidate b (its per-hit fields already in st) on the lanes `on`: (ok, state, circle sums,
+    line sums, straw hits)."""
+    one = np.float32(1)
+    sig = S["tgtsig"]
+    d0 = jnp.sqrt(_m(b["xc"], b["xc"]) + _m(b["yc"], b["yc"])) - b["r"]
+    go = on & ~(jnp.abs(d0) <= sig)
+    wT = np.float32(one / np.float32(sig * sig))
+    m = h["valid"] & st["used"] & ~st["inH"] & ~h["st"]       # a used calo cluster is kept
+    T0 = _t4(np.float32(0), np.float32(0), wT)
+    xC, yC, ce2, F = b["xc"], b["yc"], st["ce2"], None
+    for _ in range(2):                                      # the circle errors updated once
+        ce2 = jnp.where(m, _circle_err2(h, xC, yC, S), ce2)
+        F = _seqsum(_t4(h["x"], h["y"], one / ce2), m, T0)
+        xC, yC, _ = _circ(F)
+    pt = _m(_f(_lsq(F)["r"]), S["conv"])
+    go = go & ~(pt < S["minpt"]) & ~(pt > S["maxpt"])
+    oks, s2, Fc, Fl = _scan(h, {**st, "ce2": ce2}, F, S)
+    go = go & oks
+    s3, Fc, Fl, nrec = _recover(h, s2, Fc, Fl, S, go)
+    _, _, _, _, nsh, nch = _counts(h, s3)
+    go = go & _viable(Fc, Fl, S) & (nsh >= S["minsh"]) & (nch >= S["minch"])
+    return go, {**s3, "nrec": s3["nrec"] + nrec}, Fc, Fl, nsh
+
+
+def _finalize(h, st, S, M):
+    """saveCandidates on the lanes in M_FIN: the best candidate (most straw hits, then the lowest chi2), its target
+    refit (targetRefitSigma > 0) when that has at least as many straw hits, _tcHits rolled back to the copy, then
+    saveAndContinue."""
+    K = S["maxcand"]
+    fin = st["mode"] == M_FIN
+    ib = I32(0)
+    for i in range(1, K):
+        ci, cb = st["c_nsh"][i], st["c_nsh"][ib]
+        better = (ci > cb) | ((ci == cb) & (st["c_chi2"][i] < st["c_chi2"][ib]))
+        ib = jnp.where((i < st["ncand"]) & better, I32(i), ib)
+    b = {kk: st["c_" + kk][ib] for kk in (*HIT_STATE, "Fc", "Fl", "nsh", "chi2", "xc", "yc", "r")}
+    bst = {**st, **{kk: b[kk] for kk in HIT_STATE}}
+    Fc, Fl = b["Fc"], b["Fl"]
+    if S["tgtsig"] > 0:
+        okr, rst, rFc, rFl, rnsh = _target_refit(h, bst, b, S, fin)
+        take = okr & (rnsh >= b["nsh"])
+        bst = {**_w(take, rst, bst), "nrec": rst["nrec"], "nrefit": bst["nrefit"] + (fin & take).astype(I32)}
+        Fc = jnp.where(take, rFc, Fc)
+        Fl = jnp.where(take, rFl, Fl)
+    s7, nxt = _save(h, bst, Fc, Fl, S, M, fin)
+    s7 = {**s7, "mode": jnp.where(nxt, M_I, M_DONE).astype(I32), "ci": jnp.where(nxt, 0, s7["ci"]).astype(I32),
+          "ncand": I32(0), "nfin": s7["nfin"] + 1}
+    return _w(fin, s7, st)
 
 
 def _recover(h, st, Fc, Fl, S, on):
@@ -613,7 +885,7 @@ def _recover(h, st, Fc, Fl, S, on):
 
 # --- one time cluster -------------------------------------------------------------------------------------------------
 
-def _state(h, M):
+def _state(h, M, K=1):
     N = h["x"].shape[0]
     zb = jnp.zeros(N, bool)
     zf = jnp.zeros(N, F32)
@@ -622,7 +894,16 @@ def _state(h, M):
           "ci": I32(0), "cj": I32(0), "ck": I32(0), "uls": jnp.bool_(True),
           "mode": jnp.where(h["go"], M_I, M_DONE).astype(I32),
           "nout": I32(0), "nsave": I32(0), "ovf": I32(0), "npipe": I32(0), "nsearch": I32(0), "nrec": I32(0),
-          "nrefine": I32(0), "maxlines": I32(0)}
+          "nrefine": I32(0), "maxlines": I32(0), "nalias": I32(0), "nfin": I32(0), "nrefit": I32(0)}
+    if K > 1:                                   # the helixCandidate copies of a search
+        st["ncand"] = I32(0)
+        for k, dt in (("used", bool), ("iso", bool), ("ao", bool), ("hie", bool), ("useless", bool), ("nos", bool),
+                      ("ce2", F32), ("hphi", F32), ("hphie2", F32), ("hcorr", I32)):
+            st["c_" + k] = jnp.zeros((K, N), dt)
+        st["c_Fc"], st["c_Fl"] = jnp.zeros((K, 16), F64), jnp.zeros((K, 7), F64)
+        st["c_nsh"] = jnp.zeros(K, I32)
+        for k in ("chi2", "xc", "yc", "r"):
+            st["c_" + k] = jnp.zeros(K, F32)
     for k in ("t0", "t0err"):
         st["o_" + k] = jnp.zeros(M, F64)
     for k in ("rcent", "fcent", "radius", "lambda", "fz0", "chi2xy", "chi2zphi", "edep_avg"):
@@ -634,14 +915,25 @@ def _state(h, M):
 
 
 def _one_tc(h, S, LC, M):
-    st = _state(h, M)
+    K = S["maxcand"]
+    st = _state(h, M, K)
     st = _w(h["go"], _set_flags(h, st, S), st)
 
     def body(st):
         st = _search(h, st, S)
         return _pipeline(h, st, S, LC, M)
 
-    return jax.lax.while_loop(lambda st: st["mode"] != M_DONE, body, st)
+    if K == 1:
+        return jax.lax.while_loop(lambda st: st["mode"] != M_DONE, body, st)
+
+    # maxHelixCandidates > 1: the searches run until a lane reaches saveCandidates (M_FIN) or ends; saveCandidates
+    # (with the target refit) then runs once per findHelix call that kept candidates, not once per triplet
+    def outer(st):
+        st = jax.lax.while_loop(lambda st: st["mode"] < M_DONE, body, st)
+        return _finalize(h, st, S, M)
+
+    st = jax.lax.while_loop(lambda st: st["mode"] != M_DONE, outer, st)
+    return {k: v for k, v in st.items() if not k.startswith("c_")}
 
 
 def _fill(hev, order, calo, clev, S, NH):
@@ -746,7 +1038,8 @@ def _helices(ph, tc, cl, S, K, NH, M, LC, B):
     ovf = ovf | _or(jnp.where(go, r["ovf"], 0), 1) | jnp.where(nseed > K, OVF_SLOTS, 0)
     out["overflow"] = ovf.astype(I32)
     out["nseeds"] = nseed
-    diag = {k: jnp.where(go, r[k], 0) for k in ("npipe", "nsearch", "nrec", "nrefine", "maxlines", "nsave")}
+    diag = {k: jnp.where(go, r[k], 0) for k in ("npipe", "nsearch", "nrec", "nrefine", "maxlines", "nsave",
+                                                   "nalias", "nfin", "nrefit")}
     diag["nhits"] = jnp.where(tc["valid"], nm, 0)
     diag["heapsort"] = (fb & tc["valid"]).astype(I32)
     return out, diag
@@ -763,7 +1056,8 @@ def helices(ph, tc, cl, S, K=K_SEEDS, NH=TC_HITS, M=SEEDS_TC, LC=LINES, B=LANES)
     the layout calhelix._merge_event reads (mask: the seed's hits; ci, nsh, x, y, z, uvar, vvar, udx, udy, flag,
     hphi, xyw, zw), nseeds [E], overflow [E] (bits in the module docstring). diag: per (event, time cluster) work
     counters (pipelines run, search steps, recoveries, refine removals, the most lines of a triplet, saves, hits,
-    z sorts that took the heap-sort fallback)."""
+    z sorts that took the heap-sort fallback, lines changed by resolveGapAlias, saveCandidates calls, target refits
+    taken)."""
     ft = F64 if jax.config.jax_enable_x64 else F32
     with strict(ph["ncombo"]):
         out, diag = _helices(ph, tc, cl, S, K, NH, M, LC, B)

@@ -1,5 +1,5 @@
-"""A literal transcription of the stock AgnosticHelixFinder module (CalPatRec, Mu2e Offline v13_41_01, Apache License
-2.0), time cluster by time cluster, as the reference for the device port (trigger/device/aprhelix.py) and the stock
+"""A literal transcription of the stock AgnosticHelixFinder module (CalPatRec, Mu2e Offline v13_52_00 (SimJob
+MDC2025bj), Apache License 2.0), time cluster by time cluster, as the reference for the device port (trigger/device/aprhelix.py) and the stock
 helix-seed comparison. No timeout (timeoutMs unset), all three helix directions valid (HelixTool's direction of
 propagation then decides nothing and is not transcribed), diagnostics off.
 
@@ -26,6 +26,18 @@ helixPhi / helixPhiCorrection writes of recoverPoints on every candidate, and in
 when the seed is then dropped by maxEDepAvg). Quirks kept: the negative-line slope test divides by the positive
 line's dz, the last-added z of the seed phi lines is never updated, the calorimeter hit takes part in the 2 pi
 resolution, the final circle and the recovery, and maxSeedCircleHits -1 disables its cap.
+
+The options of Offline #2038 (v13_42_00; set by the Run 1A menu of mu2e-trig-config v8_16_00): with
+maxHelixCandidates > 1 a viable helix that passes the hit minima (and has fewer than acceptHelixStrawHits straw hits,
+when that is > 0) is kept as a candidate, a copy of the whole _tcHits state and of both fitters, and the search goes
+on; the best candidate (most straw hits, then the lowest float chi2DofCircle + chi2Dof) is saved when there are
+maxHelixCandidates of them or when the search ends, with _tcHits rolled back to its copy (every per-hit flag,
+uselessTripletSeed and notOnSegment included). With targetRefitSigma > 0 the best candidate with |d0| above it is
+refit through the stopping target (scanDphiDz: a dphi/dz scan over targetRefitDphiDzBins bins per helicity, the
+phases sorted, the circular window counted with the stock two-pointer loop), then recovered and checked; the refit
+replaces the candidate when it has at least as many straw hits. With minAliasGap > 0 resolveGapAlias tries the
++-2 pi alias of the hits below the largest z gap after the recovery. The defaults (1, 0, 0, 0) give the v13_41_01
+search.
 """
 import math
 
@@ -99,6 +111,13 @@ def settings(m, geom=None):
         "intenseEventThresh", "intenseClusterThresh", "isoMinHitsNear", "minSeedCircleHits", "minLineSegmentHits",
         "minFinalSeedHits", "minNHelixStrawHits", "minNHelixComboHits")})
     s["maxSeedCircleHits"] = int(m.get("maxSeedCircleHits", -1))
+    # Offline #2038 (v13_42_00); the defaults are the CalPatRec prolog's (the v13_41_01 behaviour)
+    s["maxHelixCandidates"] = int(m.get("maxHelixCandidates", 1))
+    s["acceptHelixStrawHits"] = int(m.get("acceptHelixStrawHits", 0))
+    s["minAliasGap"] = f(m.get("minAliasGap", 0.0))
+    s["targetRefitSigma"] = f(m.get("targetRefitSigma", 0.0))
+    s["targetRefitPhiWindow"] = f(m.get("targetRefitPhiWindow", 0.5))
+    s["targetRefitDphiDzBins"] = int(m.get("targetRefitDphiDzBins", 100))
     s.update({k: bool(m[k]) for k in ("findMultipleHelices", "useStoppingTarget", "doIsolationFlag", "doAverageFlag",
                                       "doEDepFlag")})
     # the cached squares of the constructor (float)
@@ -224,6 +243,12 @@ class LsqSums4:
     def clear(self):
         for k in self.__slots__:
             setattr(self, k, 0.0)
+
+    def copy(self):
+        c = LsqSums4()
+        for k in self.__slots__:
+            setattr(c, k, getattr(self, k))
+        return c
 
     def addPoint(self, XX, YY, W=1.0):
         X = float(XX) - 0.0
@@ -818,6 +843,218 @@ class _Finder:
             return CONTINUE
         return GOOD
 
+    # --- Offline #2038: resolveGapAlias, scanDphiDz, targetRefit, the candidates ----------------------------------
+    _HIT_STATE = ("hcorr", "inHelix", "used", "isolated", "averagedOut", "highEDep", "notOnLine", "useless",
+                  "notOnSegment")
+
+    def snap(self):
+        """A copy of _tcHits' mutable fields (helixCandidate::tcHits)."""
+        st = {k: list(getattr(self, k)) for k in self._HIT_STATE}
+        st.update(ce2=self.ce2.copy(), hphi=self.hphi.copy(), hphie2=self.hphie2.copy())
+        return st
+
+    def restore(self, st):
+        for k in self._HIT_STATE:
+            setattr(self, k, list(st[k]))
+        self.ce2, self.hphi, self.hphie2 = st["ce2"].copy(), st["hphi"].copy(), st["hphie2"].copy()
+
+    def candidate(self, nsh, nch, nsh_tc, nch_tc):
+        """helixCandidate of the current state (chi2, xc, yc, r: the float members)."""
+        return {"state": self.snap(), "circle": self.circle.copy(), "line": self.line.copy(), "nsh": nsh, "nch": nch,
+                "nsh_tc": nsh_tc, "nch_tc": nch_tc, "chi2": f(self.circle.chi2DofCircle() + self.line.chi2Dof()),
+                "xc": f(self.circle.x0()), "yc": f(self.circle.y0()), "r": f(self.circle.radius())}
+
+    def resolve_gap_alias(self):
+        """resolveGapAlias"""
+        s = self.s
+        idx, calo = [], []
+        for i in range(self.n):
+            if not self.used[i] or self.inHelix[i] or self.idx[i] == ST:
+                continue
+            (calo if self.idx[i] == CALO else idx).append(i)
+        if len(idx) < 4:
+            return False
+        igap, gap = 0, f(0.0)
+        for k in range(len(idx) - 1):
+            dz = self.Z[idx[k]] - self.Z[idx[k + 1]]
+            if dz > gap:
+                gap, igap = dz, k
+        if gap < s["minAliasGap"]:
+            return False
+        self.diag["alias_tested"] = self.diag.get("alias_tested", 0) + 1
+        radius = f(self.circle.radius())
+        best_chi2, best_shift, best_fit = f(0.0), 0, None
+        for shift in (0, -1, 1):
+            fit = LsqSums2()
+            for k, q in enumerate(idx):
+                nn = self.hcorr[q] + (shift if k > igap else 0)
+                fit.addPoint(self.Z[q], float(self.hphi[q]) + TWOPI * nn, f(1) / self.hphie2[q])
+            for q in calo:
+                fit.addPoint(self.Z[q], float(self.hphi[q]) + TWOPI * self.hcorr[q], f(1) / self.hphie2[q])
+            if shift == 0:
+                best_chi2 = f(fit.chi2Dof())
+                continue
+            mom2 = self.momentum2(radius, f(fit.dydx()))
+            if mom2 < s["minHelixMomentumSq"] or mom2 > s["maxHelixMomentumSq"]:
+                continue
+            if fit.chi2Dof() < float(best_chi2):
+                best_chi2, best_shift, best_fit = f(fit.chi2Dof()), shift, fit
+        if best_shift != 0:
+            for k in range(igap + 1, len(idx)):
+                self.hcorr[idx[k]] += best_shift
+            self.line = best_fit
+            self.diag["alias_changed"] = self.diag.get("alias_changed", 0) + 1
+        return best_shift != 0
+
+    def scan_dphidz(self, window):
+        """scanDphiDz"""
+        s = self.s
+        xC, yC, rC = f(self.circle.x0()), f(self.circle.y0()), f(self.circle.radius())
+        max_res2 = s["maxCircleRecoverSigma"] * s["maxCircleRecoverSigma"]
+        cand = []
+        for i in range(self.n):
+            if self.inHelix[i] or self.special[i]:              # STOPPINGTARGET, CALOCLUSTER
+                continue
+            self.circle_error2(i, xC, yC)
+            if self.circle_residual2(i, xC, yC, rC) > max_res2:
+                continue
+            cand.append(i)
+        if len(cand) < 3:
+            return False
+        z, phi = [], []
+        for c in cand:
+            self.helix_phi(c, xC, yC)
+            z.append(self.Z[c])
+            phi.append(self.hphi[c])
+        lam2max = s["maxHelixMomentumSq"] / s["bz0ConvSq"] - rC * rC
+        lam2min = s["minHelixMomentumSq"] / s["bz0ConvSq"] - rC * rC
+        slow = f(1) / np.sqrt(lam2max) if lam2max > f(0) else f(0)
+        shigh = s["maxDphiDz"]
+        if lam2min > f(0):
+            v = f(1) / np.sqrt(lam2min)
+            shigh = v if v < shigh else shigh                   # std::min(shigh, v)
+        if shigh <= slow:
+            return False
+        best_n, best_s, best_phi0 = 0, f(0), f(0)
+        nb = max(1, s["targetRefitDphiDzBins"])
+        twof = f(TWOPI)                                         # float(_twopi)
+        for sign in (-1, 1):
+            for b in range(nb + 1):
+                slope = f(sign) * (slow + (shigh - slow) * f(b) / f(nb))
+                ph = []
+                for k in range(len(cand)):
+                    r = np.fmod(phi[k] - slope * z[k], twof)
+                    if r < f(0):
+                        r = f(float(r) + TWOPI)
+                    ph.append(r)
+                ph.sort()
+                ph2 = ph + [f(float(p) + TWOPI) for p in ph]
+                j = 0
+                for k in range(len(ph)):
+                    if j < k:
+                        j = k
+                    while j + 1 < len(ph2) and ph2[j + 1] - ph2[k] <= window:
+                        j += 1
+                    cnt = j - k + 1
+                    if cnt > best_n:
+                        best_n, best_s, best_phi0 = cnt, slope, f(0.5) * (ph2[k] + ph2[j])
+        if best_n < 3:
+            return False
+        for i in range(self.n):
+            if self.inHelix[i] or self.special[i]:
+                continue
+            self.used[i] = False
+        self.line.clear()
+        self.circle.clear()
+        lim = float(f(0.5) * window + f(1.e-4))
+        for k, c in enumerate(cand):
+            pred = best_s * z[k] + best_phi0
+            nn = c_int(c_round(_div(pred - phi[k], TWOPI)))
+            if abs(float(phi[k]) + TWOPI * nn - float(pred)) > lim:
+                continue
+            self.used[c] = True
+            self.hcorr[c] = nn
+            self.line.addPoint(z[k], float(phi[k]) + TWOPI * nn, f(1) / self.hphie2[c])
+            self.circle.addPoint(self.X[c], self.Y[c], f(1) / self.ce2[c])
+        for i in range(self.n):
+            if self.idx[i] != CALO or not self.used[i] or self.inHelix[i]:
+                continue
+            self.circle_error2(i, xC, yC)
+            self.helix_phi(i, xC, yC)
+            zC = self.Z[i]
+            self.hcorr[i] = c_int(c_round(_div(best_s * zC + best_phi0 - self.hphi[i], TWOPI)))
+            self.circle.addPoint(self.X[i], self.Y[i], f(1) / self.ce2[i])
+            self.line.addPoint(zC, float(self.hphi[i]) + TWOPI * self.hcorr[i], f(1) / self.hphie2[i])
+        return True
+
+    def target_refit(self, best):
+        """targetRefit: the refit candidate, or None."""
+        s = self.s
+        sig = s["targetRefitSigma"]
+        d0 = np.sqrt(best["xc"] * best["xc"] + best["yc"] * best["yc"]) - best["r"]
+        if abs(d0) <= sig:
+            return None
+        self.restore(best["state"])
+        self.diag["target_refits"] = self.diag.get("target_refits", 0) + 1
+        wT = f(1) / (sig * sig)
+        for it in range(2):
+            xC = best["xc"] if it == 0 else f(self.circle.x0())
+            yC = best["yc"] if it == 0 else f(self.circle.y0())
+            self.circle.clear()
+            self.circle.addPoint(f(0), f(0), wT)
+            for i in range(self.n):
+                if not self.used[i] or self.inHelix[i] or self.idx[i] == ST:
+                    continue
+                self.circle_error2(i, xC, yC)
+                self.circle.addPoint(self.X[i], self.Y[i], f(1) / self.ce2[i])
+        pt = self.perp_momentum(f(self.circle.radius()))
+        if pt < s["minHelixPerpMomentum"] or pt > s["maxHelixPerpMomentum"]:
+            return None
+        if not self.scan_dphidz(s["targetRefitPhiWindow"]):
+            return None
+        while self.recover():
+            pass
+        if self.viability() == CONTINUE:
+            return None
+        nsh = nch = 0
+        for q in range(self.n):
+            if not self.used[q] or self.inHelix[q] or self.special[q]:
+                continue
+            nsh += int(self.NSH[q])
+            nch += 1
+        if nsh < s["minNHelixStrawHits"] or nch < s["minNHelixComboHits"]:
+            return None
+        return self.candidate(nsh, nch, best["nsh_tc"], best["nch_tc"])
+
+    def save_candidates(self, itc, tc, out):
+        """saveCandidates"""
+        c = self.cands
+        ib = 0
+        for i in range(1, len(c)):
+            if c[i]["nsh"] > c[ib]["nsh"] or (c[i]["nsh"] == c[ib]["nsh"] and c[i]["chi2"] < c[ib]["chi2"]):
+                ib = i
+        if self.s["targetRefitSigma"] > f(0):
+            with np.errstate(all="ignore"):
+                r = self.target_refit(c[ib])
+            if r is not None and r["nsh"] >= c[ib]["nsh"]:
+                c[ib] = r
+                self.diag["target_refits_taken"] = self.diag.get("target_refits_taken", 0) + 1
+        best = c[ib]
+        self.restore(best["state"])
+        self.circle, self.line = best["circle"].copy(), best["line"].copy()
+        return self.save_and_continue(itc, tc, out, best["nsh"], best["nch"], best["nsh_tc"], best["nch_tc"])
+
+    def save_and_continue(self, itc, tc, out, nsh_h, nch_h, nsh_t, nch_t):
+        """saveAndContinue"""
+        s = self.s
+        self.diag["saved"] = self.diag.get("saved", 0) + 1
+        with np.errstate(all="ignore"):
+            self.save(itc, tc, out)
+        another = (nsh_t - nsh_h) >= s["minNHelixStrawHits"] and (nch_t - nch_h) >= s["minNHelixComboHits"]
+        if another and s["doAverageFlag"]:
+            self.reset_flags()
+        return another
+
     # --- saveHelix ----------------------------------------------------------------------------------------------
     def save(self, itc, tc, out):
         s = self.s
@@ -865,6 +1102,7 @@ class _Finder:
         if s["doIsolationFlag"] or s["doAverageFlag"]:
             self.set_flags()
         n = self.n
+        self.cands = []                                  # helix candidates of this search (maxHelixCandidates > 1)
         for i in range(n - 2):
             useless = True
             c = self.trip_i(i)
@@ -908,6 +1146,9 @@ class _Finder:
                         dg["final_seeds"] = dg.get("final_seeds", 0) + 1
                         while self.recover():
                             pass
+                        if s["minAliasGap"] > f(0) and self.resolve_gap_alias():
+                            while self.recover():
+                                pass
                         if self.viability() == CONTINUE:
                             continue
                     nsh_h = nch_h = nsh_t = nch_t = 0
@@ -920,16 +1161,20 @@ class _Finder:
                             continue
                         nsh_h += int(self.NSH[q])
                         nch_h += 1
-                    if nsh_h >= s["minNHelixStrawHits"] and nch_h >= s["minNHelixComboHits"]:
-                        dg["saved"] = dg.get("saved", 0) + 1
+                    ok = nsh_h >= s["minNHelixStrawHits"] and nch_h >= s["minNHelixComboHits"]
+                    if ok and s["maxHelixCandidates"] > 1 and not (s["acceptHelixStrawHits"] > 0 and
+                                                                   nsh_h >= s["acceptHelixStrawHits"]):
+                        dg["candidates"] = dg.get("candidates", 0) + 1
                         with np.errstate(all="ignore"):
-                            self.save(itc, tc, out)
-                        another = (nsh_t - nsh_h) >= s["minNHelixStrawHits"] and \
-                            (nch_t - nch_h) >= s["minNHelixComboHits"]
-                        if another and s["doAverageFlag"]:
-                            self.reset_flags()
-                        return another
+                            self.cands.append(self.candidate(nsh_h, nch_h, nsh_t, nch_t))
+                        if len(self.cands) < s["maxHelixCandidates"]:
+                            continue
+                        return self.save_candidates(itc, tc, out)
+                    elif ok:
+                        return self.save_and_continue(itc, tc, out, nsh_h, nch_h, nsh_t, nch_t)
             self.useless[i] = useless
+        if self.cands:                                   # the search ended with fewer than maxHelixCandidates
+            return self.save_candidates(itc, tc, out)
         return False
 
 
