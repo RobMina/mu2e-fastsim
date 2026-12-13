@@ -1,5 +1,5 @@
 """Device calo trigger stage on synthetic digis: the geometry as Offline builds it, and the hit, cluster and filter
-ports against the literal stock transcription (`calo_reference`), bit for bit."""
+ports (Offline v13_53_00) against the literal stock transcription (`calo_reference`), bit for bit."""
 from pathlib import Path
 import sys
 
@@ -175,6 +175,60 @@ def test_calo_filters_match_the_stock_transcription(stage, tmp_path):
         assert got["lh"][e] == ref.likelihood_pass(c, h, geo, rtpl, LH), e
     for k in ("counter", "nn", "lh"):
         assert 0 < got[k].sum() < got[k].size, (k, got[k].sum())
+
+
+def _cluster_cases(geo):
+    """Hit lists (crystal, nSiPM, time, eDep) that exercise the v13_53_00 CaloClusterFast scan (Offline#2121), with
+    the clusters stock now makes: (hits, [(size, members)])."""
+    nb = [int(x) for x in geo["neighbors"][100] if x >= 0]
+    c0, c1, c2 = 100, nb[0], nb[1]
+    f = np.float32
+    return [
+        # the first time-sorted hit joins the later seed's cluster (the scan reaches back to hits.begin())
+        ([(c1, 2, f(500.0), f(5.0)), (c0, 2, f(502.0), f(50.0))], [(2, [1, 0])]),
+        # a selected hit whose index equals the number of selected hits is no longer taken as used
+        ([(c0, 1, f(300.0), f(50.0)), (10, 2, f(200.0), f(30.0)), (700, 2, f(600.0), f(30.0)),
+          (c1, 2, f(900.0), f(40.0))], [(1, [1]), (1, [2]), (1, [3])]),
+        # the backward scan stops after an unused hit outside deltaTime (a neighbour, left out of the cluster)
+        ([(c2, 2, f(100.0), f(5.0)), (c1, 2, f(500.0), f(5.0)), (c0, 2, f(502.0), f(50.0))], [(2, [2, 1])]),
+        # used hits are passed over by the backward scan, unused ones within deltaTime are kept
+        ([(1000, 2, f(480.0), f(40.0)), (c1, 2, f(495.0), f(5.0)), (c0, 2, f(502.0), f(50.0)),
+          (c2, 2, f(503.0), f(4.0))], [(1, [0]), (3, [2, 1, 3])]),
+    ]
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_calo_cluster_scan_follows_offline_2121(x64):
+    """CaloClusterFast at v13_53_00 (isUsed flags, backward scan on std::prev): the device clusters equal the
+    transcription and the clusters stock makes on hand-made hits, in both precisions of the chain."""
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+    import calo_reference as ref
+    from trigger.device import calo
+    geo = _geo()
+    s = calo.settings(HITS, CLUSTERS, CALIB, geo)
+    cases = _cluster_cases(geo)
+    H = max(len(h) for h, _ in cases)
+    pad = lambda col, fill, dt: np.asarray([[r[col] for r in h] + [fill] * (H - len(h)) for h, _ in cases], dt)
+    hits = {"crystal": pad(0, -1, np.int32), "nsipm": pad(1, 0, np.int32), "time": pad(2, 0.0, np.float32),
+            "edep": pad(3, 0.0, np.float32), "valid": np.asarray([[i < len(h) for i in range(H)] for h, _ in cases])}
+
+    def run(h):
+        with calo.strict(h["crystal"]):
+            return jax.vmap(lambda x: calo._clusters_event(x, s, H))(h)
+
+    with jax.enable_x64(x64):
+        cl = jax.jit(run)({k: jnp.asarray(v) for k, v in hits.items()})
+    cl = {k: np.asarray(v) for k, v in cl.items()}
+    for e, (h, want) in enumerate(cases):
+        r = ref.make_clusters(h, geo, CLUSTERS)
+        assert [(c["size"], c["members"]) for c in r] == want, e
+        assert int(cl["n"][e]) == len(want) and not cl["tie"][e] and not cl["overflow"][e], e
+        for j, c in enumerate(r):
+            for k in ("disk", "time", "energy", "cog_x", "cog_y", "size"):
+                assert cl[k][e, j] == c[k], (e, j, k)
+            assert cl["members"][e, j, :c["size"]].tolist() == c["members"], (e, j)
 
 
 def _write_templates(tmp_path, rng):

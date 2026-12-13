@@ -1,4 +1,4 @@
-"""A literal transcription of the stock calorimeter trigger modules (Offline v13_41_01), event by event, for the device
+"""A literal transcription of the stock calorimeter trigger modules (Offline v13_53_00), event by event, for the device
 port's tests and the stock comparison: CaloHitMakerFast, CaloClusterFast, CaloClusterCounterFilter, CaloLikelihood,
 CaloNNEval + FilterEcalNNTrigger, CaloCosmicCalib and DigiFilter (calo digi count).
 
@@ -89,27 +89,26 @@ def make_clusters(hits, geo, cfg):
             return cry[a] < cry[b]
         return dt < 0
     std_sort(sel, by_time)
-    # stock marks a used hit by overwriting its index with hits.size() (the number of selected hits); a selected hit
-    # whose calo-hit index equals that number is therefore taken as used from the start (kept, as stock does)
-    used = len(sel)
+    # isUsed: hits already assigned to a cluster (Mu2e/Offline#2121; no index value serves as the flag)
+    used = [False] * len(sel)
     out = []
     s = 0
     while s != len(sel):
-        if sel[s] == used or d(ene[sel[s]]) < emin:
+        if used[s] or d(ene[sel[s]]) < emin:
             s += 1
             continue
         t_start = d(tim[sel[s]])
         stop = s
-        while stop != len(sel) and (sel[stop] == used or d(tim[sel[stop]]) - t_start < dt_max):
+        while stop != len(sel) and (used[stop] or d(tim[sel[stop]]) - t_start < dt_max):
             stop += 1
+        # the backward scan tests the hit before start (std::prev), so the first hit is tested too
         start = s
-        while start != 0 and (sel[start] == used or t_start - d(tim[sel[start]]) < dt_max):
+        while start != 0 and (used[start - 1] or t_start - d(tim[sel[start - 1]]) < dt_max):
             start -= 1
-        start += 1
         members = [sel[s]]
         queue = [cry[sel[s]]]
         visited = np.zeros(1348, bool)
-        sel[s] = used
+        used[s] = True
         while queue:
             vid = queue[0]
             visited[vid] = True
@@ -121,12 +120,12 @@ def make_clusters(hits, geo, cfg):
                     continue
                 visited[nid] = True
                 for it in range(start, stop):
-                    if sel[it] == used or cry[sel[it]] != nid:
+                    if used[it] or cry[sel[it]] != nid:
                         continue
                     if d(ene[sel[it]]) > expand:
                         queue.append(nid)
                     members.append(sel[it])
-                    sel[it] = used
+                    used[it] = True
             queue.pop(0)
         std_sort(members, lambda a, b: ene[a] > ene[b])
         tot, x, y = d(0.0), d(0.0), d(0.0)

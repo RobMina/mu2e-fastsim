@@ -1,4 +1,4 @@
-"""Calorimeter trigger stage on the device: ports of the stock CaloHitMakerFast and CaloClusterFast (Offline v13_41_01)
+"""Calorimeter trigger stage on the device: ports of the stock CaloHitMakerFast and CaloClusterFast (Offline v13_53_00)
 and of the calo trigger filters: CaloClusterCounterFilter, CaloLikelihood, CaloNNEval + FilterEcalNNTrigger,
 CaloCosmicCalib, and DigiFilter on the calo digi count.
 
@@ -8,9 +8,10 @@ stock orders where they decide a result:
 
 - digis in (SiPM id, t0) order; hits in crystal order and, within a crystal, in pulse creation order;
 - the cluster seeds in (time, crystal) order (stock's comparator with its 1 ps tie tolerance), each window found with
-  stock's iterator scan (including its quirks: the window never reaches back to the first hit, and a hit whose index
-  equals the number of selected hits counts as used, stock's sentinel value), the cluster grown breadth first in stock's neighbour order (first ring, then second), so
-  the members come in stock's discovery order, then libstdc++'s std::sort by energy (`mpr._stock_sort`);
+  stock's iterator scan (used hits flagged in a separate `isUsed` vector, the backward scan testing the hit before the
+  window start, so it reaches the first hit: Mu2e/Offline#2121), the cluster grown breadth first in stock's neighbour
+  order (first ring, then second), so the members come in stock's discovery order, then libstdc++'s std::sort by
+  energy (`mpr._stock_sort`);
 - every sum in the stock order.
 
 Where an input would need an order this port does not reproduce, the event is counted: `tie` (two digis with the same
@@ -249,9 +250,10 @@ def _clusters_event(h, s, C):
         stop_cond = used | (_d(t) - t0 < s["dt"])
         after = (pos >= sp) & inn & ~stop_cond
         stop = jnp.where(jnp.any(after), _argmax(after), ns)
-        before = (pos >= 1) & (pos <= sp) & ~(used | (t0 - _d(t) < s["dt"]))
-        start = jnp.where(jnp.any(before), H - 1 - _argmax(before[::-1]), 0) + 1
-        start = jnp.minimum(start, sp + 1)
+        # backward scan on std::prev(iterStart): the window starts after the last hit before the seed that is neither
+        # used nor within deltaTime, or at the first hit
+        before = (pos < sp) & ~(used | (t0 - _d(t) < s["dt"]))
+        start = jnp.where(jnp.any(before), H - 1 - _argmax(before[::-1]) + 1, 0)
         win = (pos >= start) & (pos < stop) & inn
         seedc = cry[sp]
         used2 = used.at[sp].set(used[sp] | go)
@@ -316,9 +318,8 @@ def _clusters_event(h, s, C):
     out0 = {"disk": jnp.zeros(C, jnp.int32), "time": jnp.zeros(C, F32), "energy": jnp.zeros(C, F32),
             "cog_x": jnp.zeros(C, F64), "cog_y": jnp.zeros(C, F64), "size": jnp.zeros(C, jnp.int32),
             "members": jnp.full((C, H), -1, jnp.int32)}
-    # stock marks a used hit by overwriting its index with the number of selected hits: a selected hit whose hit index
-    # equals that number counts as used from the start
-    st = (inn & (o == ns), out0, jnp.int32(0), jnp.bool_(False), jnp.bool_(False))
+    # isUsed: no hit is used at the start
+    st = (jnp.zeros(H, bool), out0, jnp.int32(0), jnp.bool_(False), jnp.bool_(False))
     used, out, nc, fb, ovf = jax.lax.fori_loop(0, H, seed_body, st)
     out["valid"] = jnp.arange(C) < nc
     out.update(n=nc, fallback=fb, overflow=ovf, tie=tie)

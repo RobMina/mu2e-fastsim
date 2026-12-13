@@ -407,21 +407,27 @@ per event for tpr, apr and cpr; compile takes 10-23 minutes per chain.
 
 ### Calorimeter paths
 
-`calo.py` ports `CaloHitMakerFast` and `CaloClusterFast` (Offline v13_41: CaloDigi times in ticks, `CalCalib` from the
-configuration) and the calo filters; `calopaths.py` reads the paths from the menu (`PrescaleEvent`, the calo stage,
+`calo.py` ports `CaloHitMakerFast` and `CaloClusterFast` (Offline v13_53_00: CaloDigi times in ticks, `CalCalib` from
+the configuration) and the calo filters; `calopaths.py` reads the paths from the menu (`PrescaleEvent`, the calo stage,
 the filter); `calorun.py` decides them on stock art files and compares them with the decisions and clusters stored
 there. The geometry is built as Offline builds it (`calogeom.py`, from Offline's crystal file in `data/`). The port keeps
 the stock orders where they decide a result:
 
 - digis in (SiPM id, t0) order, hits per crystal in pulse creation order, float pulse averaging;
 - the cluster seeds sorted with libstdc++'s `std::sort` on stock's comparator itself (times within 1 ps compare by
-  crystal id, so it is not a strict weak order), the seed window found with stock's iterator scan, which never reaches
-  back to the first hit, and stock's used-hit sentinel (a hit whose index equals the number of selected hits counts as
-  used);
+  crystal id, so it is not a strict weak order), the seed window found with stock's iterator scan as
+  [Offline#2121](https://github.com/Mu2e/Offline/pull/2121) left it: used hits flagged in their own vector, and the
+  backward scan testing the hit before the window start, so it reaches the first hit (v13_41 had a used-hit sentinel
+  that also marked the hit whose index equals the number of selected hits, and a scan that never reached the first
+  hit);
 - clusters grown breadth first in stock's neighbour order (first ring, then second), members sorted by energy with
   `std::sort`, every sum in the stock order;
 - `CaloLikelihood`'s template projections and bin lookup as stock computes them, `CaloNNEval`'s MLP with sequential float
   sums, `ClusterUtils`' moments.
+
+The validation below is that of the v13_41_01 port against v13_41 stock. The v13_53_00 scan keeps hits that v13_41
+lost (stock's PR reports more CE events with a fast cluster of at least 80 MeV), so clusters and the calo path
+decisions change; the port is to be validated again against v13_53_00 replays.
 
 On the production CE files (Offline v13_41, OnSpill; development 14,052 events, held-out 13,992), the device clusters
 equal the stored stock clusters in every field and the 11 paths have no discordant event, in both precisions.
