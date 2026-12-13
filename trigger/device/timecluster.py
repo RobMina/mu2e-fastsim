@@ -32,7 +32,8 @@ it so on the device; a float64 jit argument is rounded to float32 when x64 is of
 
 The pair paths (time_clusters_multi_pairs, refine_pairs) run the gathered clusters one after the other on a CPU, so
 each cluster's loops run its own iteration counts, and all at once (vmapped) on a GPU (`LANES`, `_lanes`); refine
-evaluates the MVA on the members gathered to REFINE_CAP rows (more members: on all hits, the same values).
+evaluates the MVA on the members, REFINE_CAP rows at a time; the P^2 median and clusterMean loops take UNROLL
+samples per iteration (`_unroll`: 1 on a CPU, 4 elsewhere). Neither changes a value.
 """
 from __future__ import annotations
 
@@ -55,7 +56,9 @@ NPEAK = 16                    # peak cluster slots per event (dumps: at most 10,
 NTC = NPEAK                   # cluster slots per event without calo clusters
 OVF_CAND, OVF_PEAKS, OVF_SORT = 1, 2, 4
 LANES = None                  # gathered clusters per mapped step: None = by backend (_lanes), an int forces it
-REFINE_CAP = 128              # refine's MVA on the members gathered to this many rows (more members: on all hits)
+REFINE_CAP = 128              # refine's MVA on the members, this many rows at a time (in index order)
+UNROLL = None                 # samples per iteration of the P^2 and mean loops: None = by backend (_unroll)
+PAIR_TIERS = (1, 2, 4)        # pair capacities K x t tried in turn before the full path (time_clusters_multi_pairs)
 ORDER_NONE = np.int32(2 ** 30)       # TimeCluster hit-order key of a non-member
 INVSQRT12 = np.float32(1.0 / math.sqrt(12.0))
 FLT_MAX = np.float32(np.finfo(np.float32).max)
@@ -336,10 +339,16 @@ def _wp2_run(samples, w, mi, n):
     h, ap = jnp.where(full, hs, x5), jnp.where(full, as_, a5)
     st = (jnp.full(L, jnp.minimum(n, 5), I32), jnp.full(L, sw, F32), h, ap, jnp.zeros((L, 5), F32))
 
+    U = _unroll()
+    last = mi.shape[0] - 1
+
     def body(c):
         j, st = c
-        i = mi[j]
-        return j + 1, _wp2_late(st, samples[i], jnp.full(L, w[i], F32))
+        for u in range(U):                           # masked steps past n keep the state: the same sequence
+            i = mi[jnp.minimum(j + u, last)]
+            new = _wp2_late(st, samples[i], jnp.full(L, w[i], F32))
+            st = new if U == 1 else tuple(jnp.where(j + u < n, a, b) for a, b in zip(new, st))
+        return j + U, st
     _, st = jax.lax.while_loop(lambda c: c[0] < n, body, (jnp.int32(5), st))
     return st
 
@@ -474,11 +483,20 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
         # clusterMean: float sums in hit order
         mi, cnt = _members(m)
 
+        U = _unroll()
+
         def acc(a):
             j, sw, ws, wm2, sx = a
-            i = mi[j]
-            w, x, p = wf[i], cht[i], pos[i]
-            return j + 1, sw + w, ws + _m(x, w), wm2 + _m(w, _m(x, x)), sx + _m(p, w)
+            for u in range(U):                       # masked steps past cnt add nothing: the same float sums
+                i = mi[jnp.minimum(j + u, H - 1)]
+                w, x, p = wf[i], cht[i], pos[i]
+                new = (sw + w, ws + _m(x, w), wm2 + _m(w, _m(x, x)), sx + _m(p, w))
+                if U == 1:
+                    sw, ws, wm2, sx = new
+                else:
+                    on = j + u < cnt
+                    sw, ws, wm2, sx = (jnp.where(on, a_, b_) for a_, b_ in zip(new, (sw, ws, wm2, sx)))
+            return j + U, sw, ws, wm2, sx
         z1 = jnp.zeros((), F32)
         _, sw, ws, wm2, sx = jax.lax.while_loop(lambda a: a[0] < cnt, acc,
                                                 (jnp.int32(0), z1, z1, z1, jnp.zeros(3, F32)))
@@ -502,17 +520,30 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
                 mn = jnp.min(v)
                 return mn, _argmax(c[0] & (v == mn))
 
-            def worst_members(c, pphi):              # the members in index order: the first lowest is the same hit
-                mi = jnp.nonzero(c[0], size=cap, fill_value=0)[0].astype(I32)
-                v = jnp.where(jnp.arange(cap) < jnp.sum(c[0]), mva_of(inputs(c[2], pphi, mi)), np.float32(np.inf))
-                mn = jnp.min(v)
-                return mn, mi[_argmax(v == mn)]
+            def worst_chunks(c, pphi):
+                # the members in index order, cap rows at a time (one chunk when there are at most cap); more chunks give
+                # worst_all's value (min, NaN as jnp.min) and hit (the first lowest), without an MVA on every hit
+                # (a vmapped lax.cond runs both branches, so worst_all ran in every lane of every iteration)
+                nm = jnp.sum(c[0]).astype(I32)
+
+                def chunk(st):
+                    start, done, mn, wi = st
+                    mi = jnp.nonzero(c[0] & (idx >= start), size=cap, fill_value=0)[0].astype(I32)
+                    v = jnp.where(jnp.arange(cap) < nm - done, mva_of(inputs(c[2], pphi, mi)), np.float32(np.inf))
+                    cm = jnp.min(v)
+                    ci = mi[_argmax(v == cm)]
+                    first = done == 0
+                    return (mi[cap - 1] + 1, done + cap, jnp.where(first, cm, jnp.minimum(mn, cm)),
+                            jnp.where(first | (cm < mn), ci, wi))
+                _, _, mn, i = jax.lax.while_loop(lambda st: st[1] < nm, chunk,
+                                                 (jnp.int32(0), jnp.int32(0), np.float32(np.inf), jnp.int32(0)))
+                return mn, i
 
             def rf_body(st):
                 c, _ = st
                 pphi = poly_atan2(c[4][1], c[4][0])
                 if cap < H:
-                    mn, i = jax.lax.cond(jnp.sum(c[0]) <= cap, worst_members, worst_all, c, pphi)
+                    mn, i = worst_chunks(c, pphi)
                 else:
                     mn, i = worst_all(c, pphi)
                 bad = (mn < np.float32(100.0)) & (mn < k["minkeep"])
@@ -607,7 +638,8 @@ def time_clusters_multi(ph, ss, net, cl=None, cnet=None):
 
 def time_clusters_multi_pairs(ph, ss, net, K, cl=None, cnet=None):
     """time_clusters_multi with the cluster refinement run only on the (producer, event, slot) pairs that have a
-    candidate, gathered up to K pairs; when a batch has more than K candidates, the batched full path runs instead.
+    candidate, gathered to the smallest capacity K x t (t in PAIR_TIERS) that holds them; when a batch has more
+    candidates than the largest, the batched full path runs instead (every slot of every event).
     Each candidate's cluster is the same computation as in time_clusters; slots without a candidate get valid False,
     nsh 0, t0 0, t0err 0, calo -1 and no members (every consumer reads clusters through `valid`)."""
     _check_multi(ss)
@@ -623,7 +655,7 @@ def time_clusters_multi_pairs(ph, ss, net, K, cl=None, cnet=None):
             out = jax.vmap(lambda e_, s_, o_: _all_slots(e_, s_, o_, s0, net, cnet))(ev, sd, oks)
             return out
 
-        def pairs():
+        def pairs(K):
             flat = jnp.nonzero(oks.reshape(-1), size=K, fill_value=P * E * C)[0]
             use = flat < P * E * C
             f = jnp.minimum(flat, P * E * C - 1)
@@ -638,7 +670,10 @@ def time_clusters_multi_pairs(ph, ss, net, K, cl=None, cnet=None):
                 return out[:P * E * C].reshape((P, E, C) + v.shape[1:])
             return {**_put_all(r, use, put), "overflow": ev["overflow"]}
 
-        out = jax.lax.cond(jnp.sum(oks) <= K, pairs, full)
+        # the smallest pair capacity that holds the batch's candidates, else the full path (one branch runs)
+        ks = sorted({min(K * t, P * E * C) for t in PAIR_TIERS})
+        branch = jnp.sum(jnp.asarray(ks, I32) < jnp.sum(oks).astype(I32)).astype(I32)
+        out = jax.lax.switch(branch, [(lambda k=k: pairs(k)) for k in ks] + [full])
     return [{k: v[i] for k, v in out.items()} for i in range(P)]
 
 
@@ -674,6 +709,15 @@ def _lanes(n):
     if LANES is not None:
         return max(1, int(LANES))
     return 1 if jax.default_backend() == "cpu" else max(1, n)
+
+
+def _unroll():
+    """Samples per iteration of the P^2 median and clusterMean loops: UNROLL when set; else 1 on a CPU backend and 4
+    elsewhere (on a GPU each loop iteration costs a condition check and a few kernels, so fewer, longer iterations;
+    the steps past the count are masked and leave the sums as they are)."""
+    if UNROLL is not None:
+        return max(1, int(UNROLL))
+    return 1 if jax.default_backend() == "cpu" else 4
 
 
 def _map_clusters(fn, evp, sdp, ok):

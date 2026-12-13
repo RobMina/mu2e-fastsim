@@ -18,6 +18,7 @@ import jax.scipy.special  # noqa: F401
 from hepsimlib import response as HR
 
 from trkfastsim.recoresp import table as RT
+from hepsimkernels import ehelix_jax as HJ
 
 jax.config.update("jax_enable_x64", True)
 
@@ -59,13 +60,8 @@ def to_device(tab, dtype=np.float64):
 
 def entry_truth(x, p, axis_xy, bz, q=-1.0):
     """table.entry_truth on device arrays."""
-    pt = jnp.hypot(p[:, 0], p[:, 1])
-    R = pt / (RT.KB * jnp.abs(bz))
-    s = jnp.sign(q * bz)
-    ptn = jnp.maximum(pt, 1e-12)
-    cx = x[:, 0] - axis_xy[0] + s * R * p[:, 1] / ptn
-    cy = x[:, 1] - axis_xy[1] - s * R * p[:, 0] / ptn
-    rc = jnp.hypot(cx, cy)
+    R, rc = HJ.axis_circle(x, p, axis_xy, bz, q)                  # transverse circle about the axis
+    ptn = jnp.maximum(jnp.hypot(p[:, 0], p[:, 1]), 1e-12)
     return jnp.linalg.norm(p, axis=1), p[:, 2] / ptn, jnp.abs(rc - R), rc + R
 
 

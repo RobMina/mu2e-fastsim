@@ -176,6 +176,11 @@ KIT_PARAMS = {
 # core main's reference was rendered: left out of the grid, so an environment with every package (the image) renders
 # the same cases.
 NOT_IN_GRID = {"tracker_point"}
+# Mounted bodies left out of the EAF case: crv_design's EAF body is the crv package's (crvfastsim.design.kit_task
+# renders every design knob into it), so each new knob changed the eaf digest of core's grid and crv branches had to
+# regenerate it (their committed digests did not match CI's). Its rendering is tested in
+# crv/tests/test_design_kit.py; on Slurm it is a delegate (stubbed here), so kit/slurm never carried it.
+EAF_NOT_IN_GRID = {"crv_design"}
 
 
 def kit_cases(cases):
@@ -204,7 +209,7 @@ def kit_cases(cases):
         hub = eaf_tests.FakeHub(run=False)
         ep, clock = eaf_tests.make(c.tmp, hub)
         kit = FastsimKit(endpoint=ep, state_dir=c.tmp / "kit")
-        for name in names:
+        for name in sorted(set(names) - EAF_NOT_IN_GRID):
             p = {"task": name, **KIT_PARAMS.get(name, {})}
             c.data[f"{name}.render"] = attempt(lambda: [kit.render(p)[0], dataclasses.asdict(kit.render(p)[1])])
             c.data[f"{name}.check"] = attempt(lambda: kit.check(f"k_{name}", p, [], []))
