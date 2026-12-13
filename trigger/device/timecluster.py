@@ -30,9 +30,9 @@ per event in `overflow` (never dropped silently): 1 more bins >= Ymin than NCAND
 4 std::sort's heap-sort fallback (not reproduced). The calo cog must reach the port in double (calo.reconstruct makes
 it so on the device; a float64 jit argument is rounded to float32 when x64 is off).
 
-The pair paths (time_clusters_multi_pairs, refine_pairs) run the gathered clusters one after the other (`LANES`), so
-each cluster's loops run its own iteration counts; refine evaluates the MVA on the members gathered to REFINE_CAP rows
-(more members: on all hits, the same values).
+The pair paths (time_clusters_multi_pairs, refine_pairs) run the gathered clusters one after the other on a CPU, so
+each cluster's loops run its own iteration counts, and all at once (vmapped) on a GPU (`LANES`, `_lanes`); refine
+evaluates the MVA on the members gathered to REFINE_CAP rows (more members: on all hits, the same values).
 """
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ NCAND = 64                    # bins >= Ymin per event (dumps: at most 25, cosmi
 NPEAK = 16                    # peak cluster slots per event (dumps: at most 10, cosmics)
 NTC = NPEAK                   # cluster slots per event without calo clusters
 OVF_CAND, OVF_PEAKS, OVF_SORT = 1, 2, 4
-LANES = 1                     # gathered clusters per mapped step (1: each cluster runs its own loop counts; CPU)
+LANES = None                  # gathered clusters per mapped step: None = by backend (_lanes), an int forces it
 REFINE_CAP = 128              # refine's MVA on the members gathered to this many rows (more members: on all hits)
 ORDER_NONE = np.int32(2 ** 30)       # TimeCluster hit-order key of a non-member
 INVSQRT12 = np.float32(1.0 / math.sqrt(12.0))
@@ -664,9 +664,24 @@ def refine_pairs(ev, sd, oks, s, net, K, cnet=None):
         return {**_put_all(r, use, put), "overflow": ev["overflow"]}
 
 
+def _lanes(n):
+    """Gathered clusters per mapped step for n clusters: LANES when set; else 1 on a CPU backend (each cluster runs
+    its own loop counts) and all n on other backends (one vmapped step: its masked loops run as long as the slowest
+    cluster, and a GPU runs the clusters side by side instead of n sequential steps of small kernels). The backend is
+    jax.default_backend() at trace time: a jit placed on another device gets that backend's lane count (same results,
+    other speed). All n lanes means memory in n x hits (a vmapped lax.cond runs both branches); n is the pair capacity
+    K, E x producers per group on the default path, 8 times that with calo-seeded clusters."""
+    if LANES is not None:
+        return max(1, int(LANES))
+    return 1 if jax.default_backend() == "cpu" else max(1, n)
+
+
 def _map_clusters(fn, evp, sdp, ok):
-    """fn over the gathered clusters, LANES at a time (a vmapped while loop runs as long as its slowest lane)."""
-    return jax.lax.map(lambda a: fn(*a), (evp, sdp, ok), batch_size=LANES if LANES > 1 else None)
+    """fn over the gathered clusters, _lanes at a time (the same computation per cluster in every lane count)."""
+    b = _lanes(ok.shape[0])
+    if b >= ok.shape[0]:
+        return jax.vmap(fn)(evp, sdp, ok)
+    return jax.lax.map(lambda a: fn(*a), (evp, sdp, ok), batch_size=b if b > 1 else None)
 
 
 def _put_all(r, use, put):
