@@ -239,7 +239,7 @@ def test_step_rows_do_not_depend_on_the_batch_size(dtype):
     kw = dict(rounds_it=8, min_bucket=4)
     a = FJ.transport(trk, jax.random.PRNGKey(7), o, p, np.zeros(50), **kw)
     assert int(np.asarray(a.steps["valid"]).sum()) > 50 and np.asarray(a.steps["eion"]).any()
-    for batch in (7, 16, 50, 4096):
+    for batch in (1, 7, 16, 50, 4096):            # 1, 7, 16: the batch loop; 50, 4096: one batch
         b = FJ.transport(trk, jax.random.PRNGKey(7), o, p, np.zeros(50), rows_batch=batch, **kw)
         for k, v in a.steps.items():
             assert v.dtype == b.steps[k].dtype and np.array_equal(np.asarray(v), np.asarray(b.steps[k])), (batch, k)
