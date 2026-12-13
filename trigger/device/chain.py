@@ -262,7 +262,10 @@ class Chain:
             if p["ksf"] not in self.kf:
                 if tabs is None:
                     tabs = kinkal.Fitter.tables(self.cfg, maps, geom, cond, calogeom.build(), BZ0)
-                self.kf[p["ksf"]] = kinkal.Fitter(self.cfg, p["ksf"], tabs)
+                # TRIGGER_KF_KINKAL=v3.9.0: the radiative loss of KinKal v3.9.0, for menus of the Offline v13_41_01
+                # replays (kinkal.KINKAL_RELEASES); the default is the reference release's
+                self.kf[p["ksf"]] = kinkal.Fitter(self.cfg, p["ksf"], tabs, kinkal_release=os.environ.get(
+                    "TRIGGER_KF_KINKAL", kinkal.KINKAL_RELEASE))
             self.kf_paths[name] = (p["ksf"], (key if key != "chf" else "cpr", p[key]), fset)
         if self.kf_paths:
             self.sh = {**self.sh, "kalfit": True}
