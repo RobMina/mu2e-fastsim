@@ -225,3 +225,43 @@ def test_spare_record_rows_change_nothing_and_share_the_compiled_loops():
             FJ.transport(trk, jax.random.PRNGKey(n), o, d * 105.0, np.zeros(n), rows=rows, **kw)
         compiled[rows] = FJ._run._cache_size()
     assert compiled[64] <= 5 < compiled[None]         # buckets 64, 32, 16, 8, 4 once, against once per call size
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_step_rows_do_not_depend_on_the_batch_size(dtype):
+    """rows_batch: the step rows are made a batch of tracks at a time (the last batch overlaps the one before); each
+    track's loss draws come from its own key, so every column is the same for any batch size, bit for bit."""
+    B = np.array([0.0, 0.0, 1.0])
+    _, _, trk = _setup(B, dtype=dtype)
+    rng = np.random.default_rng(41)
+    o, d = _lines(50, rng)
+    p = d * rng.uniform(40.0, 105.0, 50)[:, None]
+    kw = dict(rounds_it=8, min_bucket=4)
+    a = FJ.transport(trk, jax.random.PRNGKey(7), o, p, np.zeros(50), **kw)
+    assert int(np.asarray(a.steps["valid"]).sum()) > 100 and np.asarray(a.steps["eion"]).any()
+    for batch in (7, 16, 50, 4096):
+        b = FJ.transport(trk, jax.random.PRNGKey(7), o, p, np.zeros(50), rows_batch=batch, **kw)
+        for k, v in a.steps.items():
+            assert v.dtype == b.steps[k].dtype and np.array_equal(np.asarray(v), np.asarray(b.steps[k])), (batch, k)
+
+
+def test_step_rows_temporary_storage_is_one_batch():
+    """The compiled step rows hold the temporaries of one batch, not of every record slot (the float64 out-of-memory
+    of a 200k-track call): the temporary storage shrinks with the batch."""
+    B = np.array([0.0, 0.0, 1.0])
+    _, _, trk = _setup(B)
+    n = 256
+    rec = FJ._records(n, trk.dt)
+    nrec = FJ.s_nrec_of(rec)
+    cfg = trk.cfg._replace(positron=False)
+
+    def temp(batch):
+        c = FJ._rows.lower(trk.T, trk.gas_mc, rec, nrec, jax.random.PRNGKey(0), cfg, trk.lnt0, trk.dlnt,
+                           trk.tcut_gas, batch=batch).compile()
+        m = c.memory_analysis()
+        if m is None or getattr(m, "temp_size_in_bytes", None) is None:
+            pytest.skip("no memory analysis on this backend")
+        return m.temp_size_in_bytes
+
+    full, small = temp(n), temp(16)
+    assert small < 0.5 * full, (small, full)
