@@ -45,8 +45,8 @@ and are bit-identical per seed on one device. Device precision is float64.
 
 | Endpoint | Submission | Runtime |
 |---|---|---|
-| UVA Rivanna/Afton (Slurm) | ssh + Slurm (`core/endpoints/slurm_ssh.py`, `core/uva/`) | the Apptainer image (`container/`) |
-| Fermilab EAF (A100 MIG slices) | JupyterHub API from a FNAL host (`core/endpoints/eaf.py`, `core/eaf/`) | a Python/JAX venv; Mu2e inputs read in place |
+| UVA Rivanna/Afton (Slurm) | ssh + Slurm (`core/mu2efastsim/endpoints/slurm_ssh.py`, `core/uva/`) | the Apptainer image (`container/`) |
+| Fermilab EAF (A100 MIG slices) | JupyterHub API from a FNAL host (`core/mu2efastsim/endpoints/eaf.py`, command line `python -m mu2efastsim.endpoints.eaf`; live tests in `core/eaf/`) | a Python/JAX venv; Mu2e inputs read in place |
 | ALCF Polaris (A100) | IRI API (`core/iri/`) | a venv on Eagle or the image |
 | ALCF Aurora (Intel PVC) | ssh + PBS (`core/aurora/`) | a venv with `jax[oneapi]` |
 | Mu2e GPVMs | interactive, one job per host | CVMFS `pyenv ana` (no JAX) |
