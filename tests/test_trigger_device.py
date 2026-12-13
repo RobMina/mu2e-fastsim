@@ -1152,3 +1152,109 @@ def test_mpr_divisions_by_a_scalar_are_ieee():
     assert np.array_equal(b, phi / np.float32(0.1))
     x = w.astype(np.float64) / 6.283185
     assert np.array_equal(nl, np.where(np.abs(x - np.trunc(x)) >= 0.5, np.trunc(x) + np.sign(x), np.trunc(x)))
+
+
+def _hel(n=1):
+    import jax.numpy as jnp
+    return {"ok": jnp.ones((1, n), bool), "helicity": jnp.ones((1, n)), "nsh": jnp.full((1, n), 20.0),
+            "pt": jnp.full((1, n), 60.0), "chi2xy": jnp.ones((1, n)), "chi2zphi": jnp.ones((1, n)),
+            "d0": jnp.zeros((1, n)), "lambda": jnp.full((1, n), 200.0), "tandip": jnp.full((1, n), 0.8),
+            "nloops": jnp.full((1, n), 2.0), "p": jnp.full((1, n), 90.0), "hitratio": jnp.ones((1, n))}
+
+
+def test_filter_settings_not_on_the_device_are_errors():
+    """A filter key the device does not know, or a setting it does not reproduce, raises (it is not ignored): the
+    HelixFilter eDepAvg / mass / slope-significance cuts in a configured set, the TimeClusterFilter plane cuts, and
+    a KalSeedFilter fitdirection stock does not know (Offline #2208)."""
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import paths
+    h = _hel()
+    neg = {"configured": False}
+    assert np.asarray(paths.helix_pass(h, {"posHelicitySelection": {"configured": True, "minMomentum": 70},
+                                           "negHelicitySelection": neg})).tolist() == [[True]]
+    # an unconfigured set's cuts are not read by stock: a known unsupported key there is accepted
+    assert np.asarray(paths.helix_pass(h, {"posHelicitySelection": {"configured": True},
+                                           "negHelicitySelection": {"configured": False, "maxEDepAvg": 3.0}})).tolist() == [[True]]
+    for cut in ({"maxEDepAvg": 3.0}, {"minMass": 0.1}, {"slopeSigMin": 2.0}, {"requireCaloCluster": True},
+                {"helixFitFlag": ["HelixOK", "HelixConverged"]}):
+        with pytest.raises(ValueError, match="does not apply"):
+            paths.helix_pass(h, {"posHelicitySelection": {"configured": True, **cut}, "negHelicitySelection": neg})
+    with pytest.raises(ValueError, match="unknown configuration keys minMomentumm"):
+        paths.helix_pass(h, {"posHelicitySelection": {"configured": True, "minMomentumm": 70},
+                             "negHelicitySelection": neg})
+    with pytest.raises(ValueError, match="unknown configuration keys"):
+        paths.check("hs", {"posHelicitySelection": {"configured": False}, "negHelicitySelection": neg, "maxNHelices": 2})
+    paths.check("hs", {"module_type": "HelixFilter", "helixSeedCollection": "H", "posHelicitySelection": neg,
+                       "negHelicitySelection": neg, "useTrackerStatus": True, "minNHelices": 1})
+    tc = {"valid": jnp.ones((1, 2), bool), "nsh": jnp.array([[10, 20]])}
+    assert np.asarray(paths.tc_pass(tc, {"minNStrawHits": 15})).tolist() == [True]
+    for cfg in ({"minNStrawHits": 15, "minNPlanes": 4}, {"minNStrawHits": 15, "minPlaneSpan": 2},
+                {"minNStrawHits": 15, "noFilter": True}, {"minNStrawHits": 15, "minNStrawHit": 3}):
+        with pytest.raises(ValueError):
+            paths.tc_pass(tc, cfg)
+    cut = {"fitparticle": 11, "fitdirection": "downstream", "minMomentum": 70, "maxMomentum": 200, "minTanDip": 0.5,
+           "maxTanDip": 1.5, "minD0": -200, "maxD0": 200, "minNStrawHits": 15}
+    ev = jnp.arange(1, 2)
+    assert np.asarray(paths.kalseed_pass(h, {"KalSeedCuts": [cut]}, 0.0, 1.0, ev, 3)).tolist() == [True]
+    with pytest.raises(ValueError, match="unknown fitdirection"):
+        paths.kalseed_pass(h, {"KalSeedCuts": [{**cut, "fitdirection": "Downstream"}]}, 0.0, 1.0, ev, 3)
+    with pytest.raises(ValueError, match="without fitdirection"):
+        paths.kalseed_pass(h, {"KalSeedCuts": [{k: v for k, v in cut.items() if k != "fitdirection"}]}, 0.0, 1.0, ev, 3)
+    with pytest.raises(ValueError, match="unknown configuration keys"):
+        paths.check("ks", {"KalSeedCuts": [{**cut, "maxMomErrr": 1.0}]})
+
+
+OTHER_MENU = """
+physics: {
+  producers: { TC: { module_type: "TimeClusterFinder" } }
+  filters: {
+    PS: { module_type: "PrescaleEvent" eventModeConfig: [ { eventMode: "OnSpill" prescale: 1 } ] }
+    PS2: { module_type: "PrescaleEvent" eventModeConfig: [ { eventMode: "OnSpill" prescale: 2 } ] }
+    RPS: { module_type: "RandomEventPrescale" }
+    TCF: { module_type: "TimeClusterFilter" timeClusterCollection: "TC" minNStrawHits: 15 }
+  }
+  minBias_U: [ "PS" ]
+  random_R: [ "PS", "RPS" ]
+  tpr_A: [ "PS", "TC", "TCF" ]
+  tpr_B: [ "PS", "TC", "TCF", "RPS" ]
+  tpr_C: [ "PS", "TC", "TCF", "PS2" ]
+  trigger_paths: [ "1:minBias_U", "2:random_R", "3:tpr_A", "4:tpr_B", "5:tpr_C" ]
+}
+"""
+
+
+def test_menu_filters_the_device_does_not_evaluate_are_unsupported():
+    """A prescale-only path is its own family; a filter module the device does not evaluate (Offline #2210
+    RandomEventPrescale) or a second PrescaleEvent makes a path unsupported instead of being dropped."""
+    cfg = menu.parse_fcl(OTHER_MENU)
+    op = menu.other_paths(cfg)
+    assert op["minBias_U"]["family"] == "prescale" and op["random_R"]["family"] is None
+    dp = menu.device_paths(cfg)
+    assert dp["tpr_A"]["unsupported"] == []
+    assert dp["tpr_B"]["unsupported"] == ["RandomEventPrescale"]
+    assert dp["tpr_C"]["unsupported"] == ["PrescaleEvent"]
+
+
+def test_stale_response_rows_are_reported():
+    """The shipped rows measured before mu2e-trig-config v8_15_00 (#198) record the path definition they were
+    measured with; `stale` reports them against the new definition and not against the old one; a re-measured row
+    drops the record."""
+    from trigger.device import response
+    ce = response.load("ce")
+    hs = lambda lbl, pos, neg: [("hs", lbl, {"posHelicitySelection": {"configured": True, "minMomentum": pos},
+                                             "negHelicitySelection": {"configured": True, "minMomentum": neg}})]
+    old = {"apr_Hlx_30": [("tc", "AprHlx50TCFilter", {}), ("hs", "AprHlx50HSFilter", {})],
+           "apr_TrkDe_75_D0200": [("tc", "AprTrkDe75D0200TCFilter", {}), ("hs", "AprTrkDe75HSFilter", {})],
+           "apr_TrkUe_80m70p": hs("AprTrkUe80m70pHSFilter", 80, 70)}
+    new = {"apr_Hlx_30": [("tc", "AprHlx30TCFilter", {}), ("hs", "AprHlx30HSFilter", {})],
+           "apr_TrkDe_75_D0200": [("tc", "AprTrkDe75D0200TCFilter", {}), ("hs", "AprTrkDe75D0200HSFilter", {})],
+           "apr_TrkUe_80m70p": hs("AprTrkUe80m70pHSFilter", 70, 80)}
+    for name in old:
+        assert response.stale(ce[name], old[name]) is None
+        assert "v8_15_00" in response.stale(ce[name], new[name])
+    assert response.stale(ce["apr_TrkDe_80m70p"], new["apr_TrkUe_80m70p"]) is None      # no record: current
+    assert response.stale(None, []) is None
+    acc = {"apr_Hlx_30": {"1d": np.array([[50, 100], [180, 200]], float), "helix": True}}
+    out = response.binned_rows(acc, [0.0, 20.0, 1000.0], [0.0, 1e6], 10, {"apr_Hlx_30": ce["apr_Hlx_30"]})
+    assert "measured_with" not in out["apr_Hlx_30"] and "stale" not in out["apr_Hlx_30"]

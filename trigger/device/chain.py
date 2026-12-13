@@ -14,7 +14,9 @@ import numpy as np
 from hepsimkernels.device.shapes import tier
 
 import os
+import warnings
 
+from . import response as response_mod
 from . import (aprhelix, calhelix, calo, calogeom, cpr as cprmod, deltafinder as dfmod, helix, hits, kinkal, menu, mpr,
                mva, paths, rhelix, tzcluster,
                simpletc, timecluster)
@@ -177,6 +179,15 @@ class Chain:
                                    "filters": [(t_, lbl, cf) for t_, lbl, cf in o["filters"] if t_ != "PrescaleEvent"]}
             else:
                 self.skipped[name] = ["no TimeClusterFilter with a device time-cluster producer"]
+        # response rows measured under another definition of their path (response.stale): recorded, still applied
+        self.response_stale = {}
+        for name, p in sorted(self.plan.items()):
+            why = response_mod.stale(self.response.get(name), p.get("filters", []))
+            if why:
+                self.response_stale[name] = why
+        if self.response_stale:
+            warnings.warn("trigger response rows measured under another path definition (re-measure): "
+                          + ", ".join(sorted(self.response_stale)))
         # cpr paths: the calo stage (calo.reconstruct, from the batch's packed CaloDigis "cd_*") and CalTimePeakFinder
         self.cpr_tp, self.calo_s = {}, None
         cpr_tc = sorted({p["tc"] for p in self.plan.values() if p["family"] == "cpr"})
@@ -355,7 +366,22 @@ class Chain:
         return out, aux, diag
 
     def _plan_tracker(self, name, p, ps):
-        """Plan entry of a path with a TimeClusterFilter (tpr, apr, cst), or the reason it is skipped."""
+        """Plan entry of a path with a TimeClusterFilter (tpr, apr, cst), or the reason it is skipped. A filter setting
+        the device does not reproduce, or a key it does not know (paths.check), skips the path with that reason; a
+        path skipped for another reason keeps its own."""
+        err = None
+        for role, lbl, fc in p["filters"]:
+            try:
+                paths.check(role, fc)
+            except ValueError as e:
+                err = [f"{lbl}: {e}"]
+                break
+        self._plan_tracker_layout(name, p, ps)
+        if err is not None and name in self.plan:
+            del self.plan[name]
+            self.skipped[name] = err
+
+    def _plan_tracker_layout(self, name, p, ps):
         phys = self.cfg["physics"]
         if p["family"] == "cst":
             if p["unsupported"]:                 # cst_CosmicTrackSeed: LineFinder + CosmicSeedFilter, not on the device yet
@@ -397,8 +423,13 @@ class Chain:
         hel = next((lbl for lbl in labels if self.mods.get(lbl, {}).get("module_type") in HELIX_TYPES), None)
         has_hs = any(role == "hs" for role, _, _ in p["filters"])
         if (has_hs and hel is None) or "proton" in name or p["unsupported"] or p["min_helices"] > 1:
-            self.skipped[name] = p["unsupported"] or ["proton, multi-helix finder or minNHelices > 1"]
-            return                               # e.g. MultiHelixFilter (several helices per cluster): not on the device
+            # e.g. MultiHelixFilter (several helices per cluster): not on the device; the proton paths (apr_proton,
+            # since mu2e-trig-config v8_13_00 apr_proton_p150 / p250 / p335): TrigAprProtonHelixFinder on the TZ
+            # proton clusters is not ported
+            self.skipped[name] = p["unsupported"] or (
+                ["proton path: the proton helix finder (TrigAprProtonHelixFinder) is not on the device"]
+                if "proton" in name else ["no helix finder for the HelixFilter, or minNHelices > 1"])
+            return
         chf = None
         if p["family"] == "cpr":                 # CalHelixFinder + MergeHelices (calhelix.py)
             chf = next((lbl for lbl in labels if self.mods.get(lbl, {}).get("module_type") == "MergeHelices"), None)
@@ -664,7 +695,7 @@ class Chain:
         for name, p in sorted(self.plan.items()):
             k = self.draw_index.get(name)              # None for the families without draws
             ok = batch["valid_event"] & paths.prescale_pass(ev, batch["spill"], p["ps"])
-            if p["family"] in ("disabled", "digi", "lumi"):
+            if p["family"] in ("disabled", "digi", "lumi", "prescale"):
                 for role, lbl, fc in p["filters"]:
                     if role == "DigiFilter":
                         ok = ok & paths.digi_pass(nsd, fc)

@@ -101,7 +101,14 @@
     6319.0,
     14018.0
    ]
-  }
+  },
+  "measured_with": {
+   "filters": {
+    "tc": "AprHlx50TCFilter",
+    "hs": "AprHlx50HSFilter"
+   }
+  },
+  "stale": "mu2e-trig-config v8_15_00 (#198, 9837ada): apr_Hlx_30 runs AprHlx30TCFilter and AprHlx30HSFilter (it ran the apr_Hlx_50 filters); re-measure on a v8_15_00+ menu"
  },
  "apr_Hlx_50": {
   "stock": {
@@ -805,7 +812,13 @@
     7185.0,
     15855.0
    ]
-  }
+  },
+  "measured_with": {
+   "filters": {
+    "hs": "AprTrkDe75HSFilter"
+   }
+  },
+  "stale": "mu2e-trig-config v8_15_00 (#198, b751a94): apr_TrkDe_75_D0200 runs AprTrkDe75D0200HSFilter (it ran the apr_TrkDe_75 helix filter); re-measure on a v8_15_00+ menu"
  },
  "apr_TrkDe_75m70p": {
   "stock": {
@@ -1405,7 +1418,19 @@
     7185.0,
     16041.0
    ]
-  }
+  },
+  "measured_with": {
+   "filters": {
+    "hs": "AprTrkUe80m70pHSFilter"
+   },
+   "cuts": {
+    "hs": {
+     "posHelicitySelection.minMomentum": 80,
+     "negHelicitySelection.minMomentum": 70
+    }
+   }
+  },
+  "stale": "mu2e-trig-config v8_15_00 (#198, fc154ed): AprTrkUe80m70pHSFilter cuts positive helicity at 70 and negative at 80 MeV/c (it was 80 / 70); re-measure on a v8_15_00+ menu"
  },
  "apr_TwoTrkDe_50": {
   "stock": {
@@ -1437,7 +1462,8 @@
     0,
     0
    ]
-  }
+  },
+  "stale": "mu2e-trig-config v8_13_00 (#191): renamed apr_proton_p335 and split into apr_proton_p150 / p250 / p335; the proton paths are not on the device (skipped)"
  },
  "mpr_TrkDe_80m70p_D0200": {
   "stock": {
