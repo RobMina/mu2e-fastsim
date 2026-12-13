@@ -498,6 +498,7 @@ def test_jax_bkg_ann_vs_reference(precision):
 def test_radiative_loss_pairs():
     """KinKal #236 and Offline #2168 go together: the v3.10.0 form is the v3.9.0 one divided by 3 (to rounding), and
     a fraction of the other release raises, in the port and in the transcription."""
+    pytest.importorskip("jax")
     from mu2efastsim import fitmaterial as FM
     from trigger.device import kinkal as KJ
     data = str(ROOT / "trigger" / "device" / "data")
@@ -748,6 +749,7 @@ def _cut(**kw):
 def test_kalseedfilter_config_checks():
     """KalSeedFilter after Offline #2208: minNStrawHits is unsigned, an unknown fitdirection is a configuration
     error."""
+    pytest.importorskip("jax")
     from trigger.device import kinkal as KJ
     m = lambda c: {"kalSeedCollections": ["TrigKSFDe:"], "KalSeedCuts": [c]}
     assert KJ.filter_settings(m(_cut()))["cuts"][0]["minnhits"] == 15
