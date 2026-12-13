@@ -9,7 +9,8 @@ sector type (cuts are static per type). Equivalences used to get fixed shapes:
     Large tiers (CLUSTER_TIERS) slot the hits per first-stage cluster instead, as stock checks the combinations inside
     each first-stage cluster (CrvCoincidenceFinder, #1772): the same combinations, so the same clusters
   - only n == coincidenceLayers combinations are checked (cuts are uniform within a sector type: asserted)
-Groups with more than H hits, or a (side, layer) with more than K filtered hits, are flagged and redone by coinc.py.
+Groups with more than H hits, or a slot unit ((side, layer), or (first-stage cluster, layer) in the cluster tiers) with
+more than K filtered hits, are promoted to the next tier and, beyond the last, redone by coinc.py.
 """
 import functools
 from functools import partial
@@ -31,7 +32,9 @@ jax.config.update("jax_enable_x64", True)
 
 H_DEFAULT = 32
 K_DEFAULT = 8
-TIERS = ((16, 6, 16384), (32, 8, 8192), (64, 12, 2048), (128, 16, 256), (256, 24, 32), (512, 48, 4), (1024, 96, 1))
+# (H, K, groups per call); (512, 12), (1024, 16) and (2048, 16) slot per first-stage cluster (CLUSTER_TIERS)
+TIERS = ((16, 6, 16384), (32, 8, 8192), (64, 12, 2048), (128, 16, 256), (256, 24, 32), (512, 12, 4), (512, 48, 4),
+         (1024, 16, 1), (1024, 96, 1), (2048, 16, 1))
 # oneAPI (Intel PVC): the H=32 kernel aborts the SPIR-V compiler (32-component vector needs SPV_EXT_long_vector)
 ONEAPI_SKIP_H = (32,)
 
@@ -58,13 +61,14 @@ def is_oneapi():
 K_TIERS = (4, 8, 16, 32)
 K_MAX_4LAYER = 32   # the 4-layer combination tensor is [2, K, K, K, K]: cap K there (overflow -> next tier/numpy)   # (H, K, groups per call)
 
-# Tiers whose combinations are slotted per first-stage cluster (find_dense cluster_slots): H -> (C, K), at most C
+# Tiers whose combinations are slotted per first-stage cluster (find_dense cluster_slots): (H, K) -> C, at most C
 # first-stage clusters with hits in two or more layers per row, at most K filtered hits per (cluster, layer). The
 # tensors are [G, C, K^n] instead of [G, 2, K^n] with K bounded by the busiest (side, layer) of the whole row, so a
-# busy row (Mix2BB pileup: hundreds of filtered hits per side and layer) stays on the device. Rows beyond either
-# bound are promoted as before. Tiers not listed keep the per-(side, layer) slots.
-CLUSTER_TIERS = {512: (64, 12), 1024: (128, 16), 2048: (256, 16)}
-TIERS = TIERS + ((2048, 16, 1),)
+# busy row (Mix2BB pileup: hundreds of filtered hits per side and layer) stays on the device. Each cluster tier comes
+# before the per-(side, layer) tier of the same H and batch, so a row that overflows it (one first-stage cluster with
+# more than K hits in a layer) runs where it ran before; every row the side tiers hold stays on the device. Tiers not
+# listed keep the per-(side, layer) slots.
+CLUSTER_TIERS = {(512, 12): 64, (1024, 16): 128, (2048, 16): 256}
 
 
 CUT_COLS = ("pe_threshold", "max_dt_adjacent", "max_dt", "min_slope", "max_slope", "max_slope_diff",
@@ -474,10 +478,10 @@ def _kfor(P, K):
 
 
 def _slots(H, K):
-    """find_dense slot settings of a tier of H hits: per first-stage cluster where CLUSTER_TIERS lists H, else K per
+    """find_dense slot settings of tier (H, K): per first-stage cluster where CLUSTER_TIERS lists it, else K per
     (side, layer)."""
-    c = CLUSTER_TIERS.get(H)
-    return dict(K=c[1], cluster_slots=c[0]) if c else dict(K=K)
+    c = CLUSTER_TIERS.get((int(H), int(K)))
+    return dict(K=K, cluster_slots=c) if c else dict(K=K)
 
 
 DEVICE_PACK = True   # kernel inputs built on the device from the hits (_pack_device): the same arrays as pack()
