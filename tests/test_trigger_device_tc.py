@@ -306,12 +306,19 @@ def test_loop_unroll_and_refine_chunks_give_the_same_clusters(precision, tmp_pat
                 x, y = np.asarray(a[k]), np.asarray(b[k])
                 assert x.dtype == y.dtype and x.shape == y.shape and x.tobytes() == y.tobytes(), (key, k)
     assert int(np.asarray(ref[0]["members"]).sum(-1).max()) > 3      # clusters with more members than a chunk
-    # pair capacity tiers: a capacity below the candidate count takes the next tier (or the full path)
+    # pair capacity tiers: the smallest capacity that holds the candidates runs, else the full path; the cases take
+    # a middle tier, a capacity equal to the count, the full path, and a capacity clipped to all pairs
     monkeypatch.setattr(TC, "UNROLL", 1)
     monkeypatch.setattr(TC, "REFINE_CAP", 10 ** 6)
-    for tiers in ((1,), (1, 2, 4), (1, 10 ** 4)):
+    oks = [np.asarray(jax.jit(lambda p, c: TC.candidates(p, s, _cl_unpack(c)))(ph, cl)[2]) for s in ss]
+    nc, pec = sum(int(o.sum()) for o in oks), sum(o.size for o in oks)
+    assert 2 <= nc < pec
+    cases = (((1, 2, 4), -(-nc // 2), 1), ((1,), nc, 0), ((1,), nc - 1, 1), ((1, 10 ** 4), 1, 1))
+    for tiers, K, branch in cases:
+        ks = sorted({min(K * t, pec) for t in tiers})
+        assert sum(k < nc for k in ks) == branch          # branch len(ks) is the full path
         monkeypatch.setattr(TC, "PAIR_TIERS", tiers)
-        got = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi_pairs(p, ss, dnets[0], 2, _cl_unpack(c),
+        got = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi_pairs(p, ss, dnets[0], K, _cl_unpack(c),
                                                                                dnets[1]))(ph, cl))
         for a, b in zip(ref[len(PITCHES):2 * len(PITCHES)], got):    # the clusters (the full path fills the
             assert np.array_equal(a["overflow"], b["overflow"])     # empty slots otherwise)
