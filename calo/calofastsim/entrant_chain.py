@@ -34,6 +34,7 @@ from __future__ import annotations
 import dataclasses
 
 import numpy as np
+from hepsimlib import donors as D
 
 from . import device_chain as dc
 from .showers import entrants as E
@@ -70,11 +71,8 @@ def _cell_tables(library, disk_ids, psi_bins=None):
     labels = np.column_stack((group, library["entry_cell"]))
     if psi_bins is not None:
         labels = np.column_stack((labels, E.psi_cells(library["entry_face"], library["entry_psi"], psi_bins)))
-    occupied, inverse = np.unique(labels, axis=0, return_inverse=True)
-    inverse = inverse.ravel()
-    order = np.argsort(inverse, kind="stable")
-    counts = np.bincount(inverse, minlength=len(occupied))
-    starts = np.r_[0, np.cumsum(counts[:-1])].astype(np.int64)
+    occupied, order, starts, counts = D.occupied_cells(labels)
+    starts = starts.astype(np.int64)
     G = SPECIES_GROUPS * FACE_GROUPS * len(disk_ids)
     table = np.full((G, ne * nc * npos * npsi), -1, np.int64)
     fallback = np.ones((G, ne * nc * npos * npsi), bool)
@@ -87,13 +85,7 @@ def _cell_tables(library, disk_ids, psi_bins=None):
             flat = ((grid[:, 0] * nc + grid[:, 1]) * npos + grid[:, 2]) * npsi + (grid[:, 3] if psi_bins is not None else 0)
             for slot, disk in enumerate(disk_ids):
                 g = (s * FACE_GROUPS + f) * len(disk_ids) + slot
-                pool = np.flatnonzero(np.all(occupied[:, :3] == (s, face, disk), axis=1))
-                if not len(pool):
-                    continue
-                distance = np.sum((grid[:, None, :] - occupied[pool, 3:][None, :, :]) ** 2, axis=2)
-                near = np.argmin(distance, axis=1)
-                table[g, flat] = pool[near]
-                fallback[g, flat] = distance[np.arange(len(grid)), near] != 0
+                table[g, flat], fallback[g, flat] = D.nearest_cell(occupied, (s, face, disk), grid)
     return table, fallback, order, starts, counts, (ne, nc, npos, npsi)
 
 
@@ -218,15 +210,7 @@ def _nearest_tables(library, disk_ids, shape, max_distance):
     group = (g * ne + cell[:, 0]) * nc + cell[:, 1]
     n_groups = SPECIES_GROUPS * FACE_GROUPS * len(disk_ids) * ne * nc
     key = np.asarray(library["entry_key"], np.float64)
-    rows = np.arange(len(key))
-    order = np.lexsort((rows, key, group))
-    count = np.bincount(group, minlength=n_groups).astype(np.int64)
-    start = np.r_[0, np.cumsum(count[:-1])].astype(np.int64)
-    ks = key[order]
-    window = 1
-    for s0, c0 in zip(start[count > 0], count[count > 0]):
-        kg = ks[s0:s0 + c0]
-        window = max(window, int(np.max(np.searchsorted(kg, kg + 2 * max_distance, side="right") - np.arange(c0))))
+    order, start, count, ks, window = D.window_table(group, key, n_groups, max_distance)
     return dict(near_order=order, near_start=start, near_count=count, near_key=ks,
                 near_phi=np.asarray(library["entry_azimuth"], np.float64)[order], near_window=window)
 
@@ -284,23 +268,6 @@ def _features(q):
     return energy, cosine, key, phi, rho, species, psi
 
 
-def _bsearch(values, lo, hi, x, side, iters):
-    """:func:`device_chain._bsearch` (segmented searchsorted, absolute index) as a device loop: the same steps and
-    result. The unrolled version fused with the entry features makes the XLA CPU compile take hours."""
-    import jax
-    import jax.numpy as jnp
-
-    def step(_, carry):
-        lo, hi = carry
-        mid = (lo + hi) // 2
-        v = values[jnp.clip(mid, 0, values.shape[0] - 1)]
-        go = (v < x) if side == "left" else (v <= x)
-        active = lo < hi
-        return jnp.where(active & go, mid + 1, lo), jnp.where(active & ~go, mid, hi)
-    lo, hi = jax.lax.fori_loop(0, iters, step, (lo, jnp.broadcast_to(hi, lo.shape)))
-    return lo
-
-
 def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
     """Donor row per entrant (-1: no donor), fallback (another cell or outside the bins), edge (left to full
     simulation by the edge rule, or far from any donor under the nearest rule with ``far="g4"``), entry-disk slot and
@@ -310,10 +277,7 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
     pdt = a["centers"].dtype
     energy, cosine, key, phi, rho, species, psi = _features(q)
 
-    def locate(edges, v):
-        idx = jnp.clip(jnp.searchsorted(edges, v, side="right") - 1, 0, edges.shape[0] - 2)
-        return idx, (v < edges[0]) | (v > edges[-1])
-
+    locate = D.cell_index_jax          # closed upper edge, as entrants.cells
     inner = q["face"] == E.INNER
     ie, oe = locate(a["edges_energy"], energy)
     ic, oc = locate(a["edges_cosine"], cosine)
@@ -339,30 +303,15 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
         edge = jnp.zeros(q["valid"].shape, bool)
     o = jnp.maximum(occ, 0)
     start, count = a["starts"][o], a["counts"][o]
-    donor = a["order"][start + (uniform * count).astype(jnp.int64)]
+    donor = D.cell_draw_jax(a["order"], start, count, uniform)
     K = lib.radius_neighbors          # key_neighbors (DeviceLibrary's neighbour field)
     if K:
-        # the K nearest in the position key within the cell, as device_chain.sample_donors' radius neighbours
+        # the K nearest in the position key within the cell, as device_chain.sample_donors' radius neighbours; the
+        # bisection runs in a device loop (unrolled and fused with the entry features, the XLA CPU compile takes hours)
         draw = (uniform * K).astype(jnp.int64)
         kk = a["key_sorted"]          # packed on the host: a device gather here makes the CPU compile take hours
         iters = int(max(lib.meta["max_cell"], 1)).bit_length() + 1
-        split = _bsearch(kk, start, start + count, key, "left", iters) - start
-        ar = jnp.arange(K)
-        left = split[:, None] - K + ar
-        right = split[:, None] + ar
-        valid_left = left >= 0
-        valid_right = right < count[:, None]
-        left = jnp.maximum(left, 0)
-        lv = kk[jnp.clip(start[:, None] + left, 0, kk.shape[0] - 1)]
-        first = _bsearch(kk, jnp.broadcast_to(start[:, None], left.shape),
-                            jnp.broadcast_to((start + count)[:, None], left.shape), lv, "left", iters) - start[:, None]
-        left = first + left - jnp.maximum(first, jnp.maximum(split - K, 0)[:, None])
-        pos = jnp.concatenate([left, jnp.minimum(right, count[:, None] - 1)], axis=1)
-        cand = a["key_order"][jnp.clip(start[:, None] + pos, 0, a["key_order"].shape[0] - 1)]
-        dist = jnp.abs(a["entry_key"][cand] - key[:, None])
-        dist = jnp.where(jnp.concatenate([valid_left, valid_right], axis=1), dist, jnp.inf)
-        rank = jnp.lexsort((cand, dist), axis=1)[:, :K]
-        eligible = jnp.sort(jnp.take_along_axis(cand, rank, axis=1), axis=1)
+        eligible = D.key_pool_jax(kk, a["key_order"], a["entry_key"], start, count, key, K, iters)
         pooled = jnp.take_along_axis(eligible, jnp.minimum(draw, K - 1)[:, None], axis=1)[:, 0]
         donor = jnp.where(count <= K, donor, pooled)
     far = jnp.zeros(q["valid"].shape, bool)
@@ -375,35 +324,19 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
         ct5 = jnp.where(known, a["near_count"][g5], 0)
         nk = a["near_key"]
         iters = int(max(lib.meta["max_group"], 1)).bit_length() + 1
-        lo = _bsearch(nk, st5, st5 + ct5, key - dmax, "left", iters)
-        hi = _bsearch(nk, st5, st5 + ct5, key + dmax, "right", iters)
-        idx = lo[:, None] + jnp.arange(W)
-        inwin = idx < hi[:, None]
-        ci = jnp.clip(idx, 0, nk.shape[0] - 1)
-        dphi = phi[:, None] - a["near_phi"][ci]
-        dphi = dphi - jnp.round(dphi / jnp.pi) * jnp.pi
-        dk = nk[ci]
-        kk_, rr = key[:, None], rho[:, None]
-        d2 = jnp.where(inner[:, None], (kk_ - dk) ** 2 + (rr * dphi) ** 2,
-                       kk_ * kk_ + dk * dk - 2.0 * kk_ * dk * jnp.cos(dphi))
-        d2 = jnp.where(inwin, jnp.maximum(d2, 0.0), jnp.inf)
-        rows = a["near_order"][ci]
-        if kq == 1 and lib.meta.get("nearest_argmin", True):
-            # k = 1: the nearest donor, ties to the lowest library row; the same donor as the sort below without
-            # sorting the window (the window can hold thousands of candidates)
-            d2c = jnp.min(d2, axis=1)
-            tie = (d2 == d2c[:, None]) & inwin
-            nearest = jnp.min(jnp.where(tie, rows, jnp.iinfo(rows.dtype).max), axis=1)
-            pick = jnp.zeros_like(ct5)
-        else:
-            rank = jnp.lexsort((rows, d2), axis=1)
-            m = jnp.minimum(kq, ct5)
-            pick = jnp.minimum((uniform * m).astype(jnp.int64), jnp.maximum(m - 1, 0))
-            chosen = jnp.take_along_axis(rank, jnp.minimum(pick, W - 1)[:, None], axis=1)[:, 0]
-            d2c = jnp.take_along_axis(d2, chosen[:, None], axis=1)[:, 0]
-            nearest = jnp.take_along_axis(rows, chosen[:, None], axis=1)[:, 0]
-        nearest = jnp.clip(nearest, 0, a["near_order"].shape[0] - 1)
-        far = (~(d2c <= dmax * dmax) | (pick >= W) | (ct5 == 0)) & q["valid"]
+
+        def entry_d2(ci):
+            # entries.entry_distance2 on the window: the donor's 180-degree image counts (fold_half_turn)
+            dphi = phi[:, None] - a["near_phi"][ci]
+            dphi = dphi - jnp.round(dphi / jnp.pi) * jnp.pi
+            dk = nk[ci]
+            kk_, rr = key[:, None], rho[:, None]
+            return jnp.where(inner[:, None], (kk_ - dk) ** 2 + (rr * dphi) ** 2,
+                             kk_ * kk_ + dk * dk - 2.0 * kk_ * dk * jnp.cos(dphi))
+        # k = 1 (nearest_argmin): the nearest donor, ties to the lowest library row, without sorting the window
+        nearest, far = D.nearest_in_window_jax(nk, a["near_order"], st5, ct5, key, dmax, W, iters, entry_d2, uniform,
+                                               k=kq, argmin=lib.meta.get("nearest_argmin", True))
+        far = far & q["valid"]
         if lib.meta["far"] == "cell":
             donor = jnp.where(far, donor, nearest)
             fallback = jnp.where(far, fallback, oe | oc | op | ~known)
