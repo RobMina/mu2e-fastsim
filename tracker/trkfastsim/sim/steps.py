@@ -27,6 +27,7 @@ import pandas as pd
 
 from mu2efastsim import eloss, materials
 from mu2efastsim import transport as tr
+from hepsimkernels import kinked
 from mu2efastsim.tables import KEY, all_primary_muons, primary_muons
 
 from trkfastsim import crossings, geometry
@@ -145,7 +146,7 @@ class InteriorColumn:
         return {m: tuple(v) for m, v in out.items()} if moments else out
 
 
-class TrackerInterior:
+class TrackerInterior(kinked.KinkedTransport):
     """The tracker's own support structure (rings, ribs, beams, manifolds, electronics) for the fast transport.
 
     Built once from the GDML (tube and polycone solids inside the tracker region, without the straws and the
@@ -159,9 +160,19 @@ class TrackerInterior:
     straws (straw walls, gas, sense wire; optionally a gap medium, none by default), Gaussian core (Highland, log term on the cumulative in-tracker x/X0) plus
     optionally the single-scattering tail; the track kinks after each support segment and every KINK_XX0 of thin
     material, and its straw crossings are recomputed from there. loss_to_straws() is the straight-line (loss only) form.
+    The column, split, kink and exit machinery is hepsimkernels.kinked.KinkedTransport over this interior's column.
     """
 
+    SPLIT_PROBES = 16
+    # KinkedTransport's settings as class defaults too, so interiors built with __new__ (fieldsteps.interior, test
+    # stubs) transport as before
+    material = staticmethod(materials.get)
+    mass = eloss.MMU
+    kink_max = 0.6          # = EXIT_KINK_MAX (checked below its definition)
+    split_probes = SPLIT_PROBES
+
     def __init__(self, gdml_path, geom, nsub=8, pad=300.0, calo=True):
+        super().__init__(material=materials.get, mass=eloss.MMU, kink_max=EXIT_KINK_MAX, split_probes=self.SPLIT_PROBES)
         from mu2efastsim import world as world_mod
         lo, hi = crossings.panel_boxes(geom)
         bbox = (lo.min(0) - pad, hi.max(0) + pad)
@@ -182,120 +193,22 @@ class TrackerInterior:
         if self.unknown:
             raise KeyError(f"tracker interior materials without constants: {self.unknown} (add them to mu2efastsim.materials)")
 
-    def _support(self, o, d, seg, moments):
-        """Support column per material of segments (o, d, seg); with moments also (length, m1, m2) per material."""
-        col = self.shells.column(o, d, seg, nsub=self.nsub, moments=moments)
-        if moments:
-            mom = {m: v for m, v in col.items() if v[0].any()}
-            return {m: v[0] for m, v in mom.items()}, mom
-        return {m: c for m, c in col.items() if c.any()}, {}
+    def _column(self, o, d, seg, moments):
+        return self.shells.column(o, d, seg, nsub=self.nsub, moments=moments)
 
-    SPLIT_PROBES = 16
-
-    def _split_length(self, o, d, seg, target):
-        """Shortest of SPLIT_PROBES equal fractions of each segment holding at least `target` x/X0 of support (so the
-        first kink of a split segment always holds material); the whole segment if no fraction does. Bisection over
-        the fraction index (the support x/X0 grows with the length), log2(SPLIT_PROBES) column calls."""
-        lo = np.zeros(len(seg), np.int64)                       # largest k known to hold < target (0: nothing)
-        hi = np.full(len(seg), self.SPLIT_PROBES, np.int64)     # smallest k known to hold >= target (or the whole)
-        while np.any(hi - lo > 1):
-            act = np.flatnonzero(hi - lo > 1)
-            mid = (lo[act] + hi[act]) // 2
-            L = seg[act] * mid / self.SPLIT_PROBES
-            x = self._support_sums(self._support(o[act], d[act], L, False)[0], {}, len(act))[1]
-            ok = x >= target[act]
-            hi[act[ok]] = mid[ok]
-            lo[act[~ok]] = mid[~ok]
-        return seg * hi / self.SPLIT_PROBES
-
-    @staticmethod
-    def _support_sums(col, mom, nr):
-        """Solid length, support x/X0 and the x/X0-weighted moments int s ds, int s^2 ds per row."""
-        solid, x_sup, sm1, sm2 = np.zeros(nr), np.zeros(nr), np.zeros(nr), np.zeros(nr)
-        for m, c in col.items():
-            solid += c
-            x0m = eloss.radiation_length_mm(materials.get(m))
-            x_sup += c / x0m
-            if m in mom:
-                sm1 += mom[m][1] / x0m
-                sm2 += mom[m][2] / x0m
-        return solid, x_sup, sm1, sm2
+    _support = kinked.KinkedTransport.support          # ({material: path}, {material: (path, m1, m2)} or {})
+    _split_length = kinked.KinkedTransport.split_length
+    _support_sums = kinked.KinkedTransport.sums        # solid length, support x/X0, x/X0-weighted moments per row
 
     def exit_scatter(self, rng, o, d, p, xcum, length=EXIT_SCATTER_MM, tail=True, tail_k=None):
         """Material behind each muon's last straw (support rings, end plates, calorimeter) crossed as kinks of at most
         KINK_SUP_XX0, so the path beyond the tracker (the tracker VD exit crossings) carries its scattering; energy loss
         sampled per kink. Straws are not looked for (the muon has left the straw volume or is done). Returns kink dicts
         as transport's last_kinks (end, pos, dir, path from o, p) and the per-muon number of kinks."""
-        n = len(o)
-        o, d = o.copy(), d.copy()
-        p = p.copy()
-        xc = xcum.copy()
-        trav = np.zeros(n)
-        out = []
         # stop where the straight line leaves the tracker VD envelope (TT_OutSurf r and TT_Front/Back z, detector frame):
         # material beyond the exit crossing does not change it, and scattering there only grows the displacement
-        length = np.minimum(np.full(n, float(length)), _envelope_exit(o, d) + ENVELOPE_PAD_MM)
-        act = np.flatnonzero((p > 1.0) & (length > 1.0))
-        for exit_iteration in range(64):
-            if not len(act):
-                break
-            left = length[act] - trav[act]
-            col, _ = self._support(o[act], d[act], left, False)
-            solid, x_sup, _, _ = self._support_sums(col, {}, len(act))
-            go = x_sup > 1e-6
-            act = act[go]
-            if not len(act):
-                break
-            left, x_sup = left[go], x_sup[go]
-            col = {m: c[go] for m, c in col.items()}
-            target = np.minimum(x_sup, KINK_SUP_XX0)
-            seg = self._split_length(o[act], d[act], left, target)
-            col, mom = self._support(o[act], d[act], seg, True)
-            _, X, m1, m2 = self._support_sums(col, mom, len(act))
-            tk = np.sqrt(p[act] ** 2 + eloss.MMU ** 2) - eloss.MMU
-            lost = np.zeros(len(act))
-            for m, c in col.items():
-                h = np.flatnonzero(c > 0)
-                if len(h):
-                    lost[h] += tr.slab_loss(rng, materials.get(m), np.maximum(p[act][h], 1.0), c[h])
-            alive = tk - lost > 0.5
-            pk = _p_of(np.maximum(tk - lost, 0.0))
-            # Highland at the mean |p| over the kink (entry and exit), not the exit |p|: a muon that ranges out in the
-            # piece would otherwise scatter at |p| -> 0 (radian deflections); stopped muons end at the kink point
-            pm = 0.5 * (p[act] + pk)
-            V = tr.highland_var_increment(np.maximum(pm, 1.0), xc[act], xc[act] + X)
-            # lever arms from the material's own x/X0-weighted moments (h = seg - s to the kink at the piece's end): the
-            # piece often has empty space before its material, where a uniform-material lever arm overstates dy
-            Xs = np.maximum(X, 1e-30)
-            w1 = np.clip(seg - m1 / Xs, 0.0, seg)
-            w2 = np.clip(seg ** 2 - 2 * seg * m1 / Xs + m2 / Xs, w1 ** 2, seg ** 2)
-            dth, dy, a = _kink_core(rng, V, w1, w2)
-            if tail:
-                parts = [(materials.get(m), c) for m, c in col.items()]
-                tt = _group_tail(rng, parts, np.arange(len(act)), np.maximum(pm, 1.0), np.maximum(pm, 1.0), a, tail_k)
-                dth += tt
-                dy += tt * w1[:, None]
-            # the projected-angle sum of Gaussian core and single scatters is a small-angle form: cap the space angle of
-            # one piece at EXIT_KINK_MAX (a muon at < 150 MeV/c could otherwise turn by > 1 rad in 0.25 X0)
-            th = np.hypot(dth[:, 0], dth[:, 1])
-            big = th > EXIT_KINK_MAX
-            if big.any():
-                f = (EXIT_KINK_MAX / th[big])[:, None]
-                dth[big] *= f
-                dy[big] *= f
-            dth[~alive], dy[~alive] = 0.0, 0.0            # a muon that stops in this piece does not leave it
-            end = o[act] + d[act] * seg[:, None]
-            pos, dn = _kink(end, d[act], dth, dy)
-            out.append({"it": act[alive].copy(), "end": end[alive], "pos": pos[alive], "dir": dn[alive],
-                        "path": (trav[act] + seg)[alive], "p": pk[alive]})
-            o[act], d[act], p[act] = pos, dn, pk
-            xc[act] += X
-            trav[act] += seg
-            act = act[alive & (trav[act] < length[act] - 1.0)]
-        if not out:
-            z3 = np.zeros((0, 3))
-            return {"it": np.zeros(0, np.int64), "end": z3, "pos": z3, "dir": z3, "path": np.zeros(0), "p": np.zeros(0)}
-        return {k: np.concatenate([q[k] for q in out]) for k in out[0]}
+        length = np.minimum(np.full(len(o), float(length)), _envelope_exit(o, d) + ENVELOPE_PAD_MM)
+        return super().exit_scatter(rng, o, d, p, xcum, length, KINK_SUP_XX0, tail, tail_k)
 
     def _scatter_in_kink(self, rng, lanes, s0, o, d, tk_start, lost, xcum, travelled, comp, stopped, box, geom, tail,
                          tail_k, st):
@@ -304,43 +217,19 @@ class TrackerInterior:
         go on, their kink dict or None). Lanes without support ahead, or that stop in the piece, end here."""
         start = o[lanes] + d[lanes] * s0[:, None]
         left = _box_exit(start, d[lanes], *box)
-        col, _ = self._support(start, d[lanes], left, False)
-        x_sup = self._support_sums(col, {}, len(lanes))[1]
-        go = (left > 1.0) & (x_sup > 1e-6)
-        lanes, s0, start, left, x_sup = lanes[go], s0[go], start[go], left[go], x_sup[go]
+        go = left > 1.0
+        lanes, s0, start, left = lanes[go], s0[go], start[go], left[go]
         if not len(lanes):
             return lanes, None
-        dl = d[lanes]
-        seg = self._split_length(start, dl, left, np.minimum(x_sup, KINK_SUP_XX0))
-        col, mom = self._support(start, dl, seg, True)
-        solid, X, m1, m2 = self._support_sums(col, mom, len(lanes))
         tk = tk_start[lanes] - lost[lanes]
-        p_in = _p_of(np.maximum(tk, 0.0))
-        ls = np.zeros(len(lanes))
-        for m, c in col.items():
-            h = np.flatnonzero(c > 0)
-            if len(h):
-                ls[h] += tr.slab_loss(rng, materials.get(m), np.maximum(p_in[h], 1.0), c[h])
-        alive = tk - ls > 0.5
-        pk = _p_of(np.maximum(tk - ls, 0.0))
-        pm = np.maximum(0.5 * (p_in + pk), 1.0)          # mean |p| of the kink, as exit_scatter
-        V = tr.highland_var_increment(pm, xcum[lanes], xcum[lanes] + X)
-        Xs = np.maximum(X, 1e-30)
-        w1 = np.clip(seg - m1 / Xs, 0.0, seg)
-        w2 = np.clip(seg ** 2 - 2 * seg * m1 / Xs + m2 / Xs, w1 ** 2, seg ** 2)
-        dth, dy, a = _kink_core(rng, V, w1, w2)
-        if tail:
-            tt = _group_tail(rng, [(materials.get(m), c) for m, c in col.items()], np.arange(len(lanes)), pm, pm, a, tail_k)
-            dth += tt
-            dy += tt * w1[:, None]
-        th = np.hypot(dth[:, 0], dth[:, 1])
-        big = th > EXIT_KINK_MAX
-        if big.any():
-            dth[big] *= (EXIT_KINK_MAX / th[big])[:, None]
-            dy[big] *= (EXIT_KINK_MAX / th[big])[:, None]
-        end = start + dl * seg[:, None]
-        pos, dn = _kink(end, dl, dth, dy)
-        pos = _exit_gas_backwards(pos, dn, geom)
+        kd = self.kink_step(rng, start, d[lanes], left, _p_of(np.maximum(tk, 0.0)), tk, xcum[lanes], KINK_SUP_XX0,
+                            tail, tail_k)                   # lanes without support ahead are dropped
+        lanes, s0 = lanes[kd["rows"]], s0[kd["rows"]]
+        if not len(lanes):
+            return lanes, None
+        seg, solid, X, ls, alive, pk, end = (kd[q] for q in ("seg", "solid", "X", "loss", "alive", "p", "end"))
+        dn = kd["dir"]
+        pos = _exit_gas_backwards(kd["pos"], dn, geom)
         lost[lanes] += ls
         comp["lost_support"][lanes] += ls
         comp["l_support"][lanes] += solid
@@ -647,6 +536,7 @@ class TrackerInterior:
 
 ENVELOPE_PAD_MM = 0.0   # exit_scatter stops this far beyond the tracker VD envelope
 EXIT_KINK_MAX = 0.6     # rad: largest space angle of one exit_scatter kink (G4 exit deflections q99.9 ~ 0.6 rad)
+assert TrackerInterior.kink_max == EXIT_KINK_MAX
 
 
 def _envelope_exit(o, d):
@@ -677,74 +567,10 @@ def _box_exit(o, d, lo, hi):
     return np.where(inside_par & (t_out > np.maximum(t_in, 0.0)), np.maximum(t_out, 0.0), 0.0)
 
 
-def _replace_rows(col, mom, ci, cc, cm, nr):
-    """Support columns with rows ci replaced by the columns cc (moments cm) of their shortened segments."""
-    out, outm = {}, {}
-    # fixed material order (col's, then new ones in cc's order): the loss sampling draws random numbers in this order,
-    # and a set's iteration order changes between processes (string hashing), which broke per-seed reproducibility
-    for m in list(col) + [k for k in cc if k not in col]:
-        v = col[m].copy() if m in col else np.zeros(nr)
-        v[ci] = cc[m] if m in cc else 0.0
-        out[m] = v
-        if mom:
-            w = [np.array(x, float, copy=True) for x in mom[m]] if m in mom else [np.zeros(nr) for _ in range(3)]
-            for k in range(3):
-                w[k][ci] = cm[m][k] if m in cm else 0.0
-            outm[m] = tuple(w)
-    return out, outm
-
-
-def _kink_core(rng, V, w1, w2):
-    """Correlated Gaussian (angle [G,2], displacement [G,2]) of a kink group with variance V and lever-arm moments w1, w2."""
-    a = np.sqrt(V)
-    b = np.sqrt(np.clip(V * w2 - (V * w1) ** 2 / np.maximum(V, 1e-30), 0, None))
-    z_t = rng.standard_normal((len(V), 2))
-    z_y = rng.standard_normal((len(V), 2))
-    dth = z_t * a[:, None]
-    dy = z_t * (V * w1 / np.maximum(a, 1e-30))[:, None] + z_y * b[:, None]
-    return dth, dy, a
-
-
-def _group_tail(rng, parts, gk, pm, p_k, a, tail_k):
-    """Single-scattering tail [G,2] of kink groups: parts = [(material, length per member row)], gk = group of each row,
-    pm = |p| per row, p_k per group, a = core width per group (TrackerInterior.transport)."""
-    ng = len(p_k)
-    chic2, che, nuc = np.zeros(ng), np.zeros(ng), []
-    for mat, ln in parts:
-        x2 = np.bincount(gk, tr.chi_c2(mat, ln, pm, electrons=False), minlength=ng)
-        if x2.any():
-            nuc.append((mat, x2))
-            chic2 += x2
-        che += np.bincount(gk, tr.chi_c2_electron(mat, ln, pm), minlength=ng)
-    th_min = tr.tail_threshold(chic2 + che, a, tail_k)
-    tt = np.zeros((ng, 2))
-    for mat, x2 in nuc:                      # each material with its own form factor
-        tt += tr.single_scatter_tail(rng, x2, th_min, tr.theta_nuclear(mat, p_k))
-    tt += tr.single_scatter_tail(rng, che, th_min, None, tr.ME_OVER_MMU)
-    return tt
-
-
-def slab_group(rng, mat, length_mm, p, tail=True, tail_k=None):
-    """One support segment of `mat` (length_mm, normal incidence, entry |p| p [N]) as TrackerInterior.transport treats it
-    when it lies alone in front of a straw: sampled loss (slab_loss), one kink group at the segment's end with Highland on
-    its x/X0 at the exit |p|, lever arm at the segment midpoint and the tail, as in transport. Returns (alive, p_exit, dth [N,2], dy [N,2]) at the exit face
-    (the kink is applied there, KINK_BACKOFF_MM ignored). This is one unsplit group, not a multi-kink slab traversal."""
-    n = len(p)
-    L = np.full(n, float(length_mm))
-    tk = np.sqrt(p ** 2 + eloss.MMU ** 2) - eloss.MMU
-    lost = tr.slab_loss(rng, mat, np.maximum(p, 1.0), L)
-    alive = tk - lost > 0.5
-    p_k = _p_of(tk - lost)
-    X = L / eloss.radiation_length_mm(mat)
-    p_sc = p_k
-    V = tr.highland_var_increment(p_sc, np.zeros(n), X)
-    w1, w2 = 0.5 * L, 0.25 * L ** 2
-    dth, dy, a = _kink_core(rng, V, w1, w2)
-    if tail:
-        tt = _group_tail(rng, [(mat, L)], np.arange(n), p_sc, p_sc, a, tail_k)
-        dth += tt
-        dy += tt * w1[:, None]
-    return alive, p_k, dth, dy
+_replace_rows = kinked.replace_rows   # column dicts with rows replaced, fixed material order
+_kink_core = kinked.kink_core         # correlated Gaussian (angle, displacement) of a kink group
+_group_tail = kinked.group_tail       # single-scattering tail of kink groups
+slab_group = kinked.slab_group        # one support segment of one material as one kink group (validation)
 
 
 def _back_to_interior_top(o, d, t_off, alive, interior, geom):
@@ -766,10 +592,7 @@ def _back_to_interior_top(o, d, t_off, alive, interior, geom):
     return o, t_off
 
 
-def _p_of(tk):
-    """|p| [MeV/c] of a muon with kinetic energy tk [MeV] (floored at 0.5 MeV)."""
-    tk = np.maximum(tk, 0.5)
-    return np.sqrt((tk + eloss.MMU) ** 2 - eloss.MMU ** 2)
+_p_of = kinked.p_of_t                 # |p| of a muon of kinetic energy tk, tk floored at 0.5 MeV
 
 
 def _exit_gas_backwards(pos, d, geom):
@@ -792,15 +615,7 @@ def _exit_gas_backwards(pos, d, geom):
     return out
 
 
-def _kink(pos, d, dth, dy):
-    """Displace pos by dy and turn d by dth in the two transverse planes of d (as transport._apply_msc, no plane)."""
-    ref = np.where(np.abs(d[:, [0]]) < 0.9, np.array([[1.0, 0, 0]]), np.array([[0, 0, 1.0]]))
-    u = np.cross(d, ref)
-    u /= np.linalg.norm(u, axis=1)[:, None]
-    v = np.cross(d, u)
-    dn = d + u * np.tan(dth[:, [0]]) + v * np.tan(dth[:, [1]])
-    dn /= np.linalg.norm(dn, axis=1)[:, None]
-    return pos + u * dy[:, [0]] + v * dy[:, [1]], dn
+_kink = tr.kick                       # displace by dy, turn by dth in the two transverse planes of d
 
 
 def _muons(gen, all_muons):
