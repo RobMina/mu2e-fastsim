@@ -35,7 +35,7 @@ from scipy.special import pdtr
 
 from mu2efastsim import crossings as XC
 from mu2efastsim import eloss, materials
-from hepsimkernels.convex import box_hits as _box_hits, clip_prisms, framed_box_paths as _paths  # noqa: F401
+from hepsimkernels.convex import box_hits as _box_hits, clip_prisms, framed_box_paths as _paths
 
 
 def sector_crossings(dg, origin, direction, dtype=np.float64, chunk=4096):

@@ -11,7 +11,8 @@ import numpy as np
 from crvfastsim import geometry, runconfig, tables, transport
 from crvfastsim.validation import transport_validation as V
 from mu2efastsim import eloss
-from hepsimkernels.convex import classify_faces, ray_chord  # noqa: F401  (box exit distance, face classes)
+from hepsimkernels import convex as hsk_convex
+from hepsimkernels.convex import classify_faces, ray_chord   # box exit distance, face classes
 
 KEY = tables.KEY + ["genidx", "bar"]
 XYZ0, XYZ1, PXYZ = ["x0", "y0", "z0"], ["x1", "y1", "z1"], ["px0", "py0", "pz0"]
@@ -57,9 +58,9 @@ def path_crossings(path, gen, geom, fast_format=False):
         raise ValueError("bar index outside geometry")
     center, half, axis = geom.center[bars], geom.halflen[bars], geom.local_to_world[bars, 0]
     entry, exit, direction = x[XYZ0].to_numpy(), x[XYZ1].to_numpy(), x[PXYZ].to_numpy()
-    x["ray_chord"] = ray_chord(entry, direction, center, half)
+    x["ray_chord"] = ray_chord(entry, direction, center, half, tolerance=TOL_MM)
     x["endpoint_chord"] = np.linalg.norm(exit - entry, axis=1)
-    x["face_class"] = classify_faces(entry, exit, center, half, axis)
+    x["face_class"] = classify_faces(entry, exit, center, half, axis, tolerance=TOL_MM)
     x["incidence"] = np.divide(np.abs(np.take_along_axis(direction, axis[:, None], 1)[:, 0]),
                                x.p, out=np.full(len(x), np.nan), where=x.p.to_numpy() > 0)
     x["stopped"] = x.p1 <= 1.
@@ -149,7 +150,7 @@ def run(gen_path, reference, candidate, config, expected_events, output, gdml=No
     for typ, name in runconfig.sector_type_names(geom, cfg).items():
         groups["group:" + name] = [i for i, s in enumerate(geom.sector_names) if int(cfg[f"crs.sectorType{s}"]) == typ]
     source_modules = [V, geometry, runconfig, tables, transport, transport.crossings,
-                      eloss, transport.core_tr, transport.world_mod, transport.materials, tables._core]
+                      eloss, transport.core_tr, transport.world_mod, transport.materials, tables._core, hsk_convex]
     source_hashes = {m.__name__: V.fingerprint(m.__file__)["sha256"] for m in source_modules}
     source_hashes["crvfastsim.analyses.transport_paths"] = V.fingerprint(__file__)["sha256"]
     out = {"schema": SCHEMA, "run_config": config, "persisted_generated_events": len(universe),
