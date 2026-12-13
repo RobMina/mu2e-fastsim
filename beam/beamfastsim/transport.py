@@ -22,6 +22,7 @@ from jax import lax
 
 from hepsimkernels import ehelix_jax as HJ, msc_jax as MJ
 from hepsimkernels.device import lanes
+from hepsimkernels.device.shapes import bucket
 from mu2efastsim import eloss, eloss_jax
 
 from . import fieldmap, geometry
@@ -197,11 +198,6 @@ def transport_all(fm, geom, prm, key, st, chunk=200, min_bucket=256):
     return State(**final), lane_steps
 
 
-def _exact_chunk(max_steps, chunk):
-    """The largest chunk of at most `chunk` steps that divides max_steps (the step cap stays exact)."""
-    return max(c for c in range(1, min(chunk, max_steps) + 1) if max_steps % c == 0)
-
-
 def _alive(st):
     return st.fate == 0
 
@@ -210,22 +206,40 @@ def _inert(st, pad):
     return st._replace(fate=jnp.where(pad, 9, st.fate))
 
 
-def transport_resident(fm, geom, prm, key, st, chunk=200, min_bucket=256, warm_ladder=False):
+def transport_resident(fm, geom, prm, key, st, chunk=200, min_bucket=256):
     """transport_all with the lanes resident on the device: hepsimkernels.device.lanes.run_resident runs the same
-    jitted stepper in chunks and compacts the live lanes into power-of-two buckets of at least min_bucket on the
-    device, so only the live count crosses to the host (no state round trip, no host compaction). Per-lane physics
-    and the step cap are those of transport_all (chunk: the largest divisor of max_steps up to `chunk`); the random
-    numbers differ (chunk `it` gets fold_in(key, it)). Runs in the caller's x64 setting: under jax.enable_x64(False)
-    the state, the map and the arithmetic are float32. Returns (final State, lane-steps run)."""
+    jitted stepper in chunks of `chunk` steps and compacts the live lanes into power-of-two buckets of at least
+    min_bucket on the device, so only the live count crosses to the host (no state round trip, no host compaction).
+    Per-lane physics, the exact step cap (a last partial chunk on the lanes still live) and the lane-step count are
+    those of transport_all; the random numbers differ (chunk `it` gets fold_in(key, it)). Runs in the caller's x64
+    setting: under jax.enable_x64(False) the state, the map and the arithmetic are float32. Returns (final State,
+    lane-steps run)."""
     for name, value in (("chunk", chunk), ("max_steps", prm.max_steps), ("min_bucket", min_bucket)):
         if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value <= 0:
             raise ValueError(f"{name} must be a positive integer")
-    c = _exact_chunk(prm.max_steps, chunk)
-    step = make_stepper(fm, geom, prm, chunk=c)
-    out, lane_chunks = lanes.run_resident(lambda k, s: step(k, s)[0], st, _alive, _inert, key,
-                                          max_chunks=prm.max_steps // c, min_bucket=min_bucket, strict=False,
-                                          warm_ladder=warm_ladder)
-    return out._replace(fate=jnp.where(out.fate == 0, 9, out.fate)), lane_chunks * c
+    chunk = min(chunk, prm.max_steps)
+    full, rem = divmod(prm.max_steps, chunk)
+    step = make_stepper(fm, geom, prm, chunk=chunk)
+    runs = []                                   # (steps run, lanes) per chunk, as device scalars until the end
+
+    def run_chunk(k, s):
+        out, n = step(k, s)
+        runs.append((n, s.fate.shape[0]))
+        return out
+
+    out, _ = lanes.run_resident(run_chunk, st, _alive, _inert, key, max_chunks=full, min_bucket=min_bucket,
+                                strict=False)
+    lane_steps = sum(int(n) * m for n, m in runs)
+    live = np.flatnonzero(np.asarray(out.fate) == 0)
+    if rem and len(live):        # the last partial chunk: the lanes still live, in a bucket as the host loop's
+        m = bucket(len(live), min_bucket)
+        idx = np.concatenate([live, np.full(m - len(live), live[0])])
+        sub = State(*(a[idx] for a in out))
+        sub = sub._replace(fate=sub.fate.at[len(live):].set(9))     # padding lanes are inert
+        sub, n = make_stepper(fm, geom, prm, chunk=rem)(jax.random.fold_in(key, full), sub)
+        lane_steps += int(n) * m
+        out = State(*(a.at[live].set(b[:len(live)]) for a, b in zip(out, sub)))
+    return out._replace(fate=jnp.where(out.fate == 0, 9, out.fate)), lane_steps
 
 
 def initial_state(key, x, p3, t, q, prm):

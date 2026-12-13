@@ -113,8 +113,8 @@ pool compacts the live lanes on the device; `--driver host` keeps the host loop 
 stepper, so per-lane physics is the same and only the random numbers differ; `--dtype float32` runs the map, the
 state and the arithmetic in float32 (default float64).
 
-`transport_all` enforces an exact positive-integer step cap, including the final partial chunk, and
-`transport_resident` runs chunks of the largest divisor of the cap up to `--chunk`. Foil crossings own
+`transport_all` and `transport_resident` enforce an exact positive-integer step cap, including the final partial
+chunk, and count the same lane-steps. Foil crossings own
 the arrival endpoint and exclude departure in either direction. `make_stepper` rejects nonfinite/malformed foil
 arrays, invalid radii/thicknesses, overlapping or unordered foils, and centre spacing smaller than `ds`. Treat the
 geometry arrays as immutable after compilation. This is a stepping precondition, not a full geometry contract:
