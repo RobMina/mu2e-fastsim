@@ -68,7 +68,7 @@ UNROLL = True    # unroll the samplers' fixed-trip loops inside the chord loop (
 MERGE_TOL_F32 = 0.02   # [mm] float32: continuation of a gas crossing on the next chord (path rounding ~5e-4 mm at 5 m)
 LIVE, LEFT, STOPPED, CAPPED = -1, 0, 1, 2
 POS_TABLES = ("dedx", "sig_d", "sig_b", "brem_x")   # per-material tables with a positron twin (p_*)
-ROWS_BATCH = 8192   # tracks per batch of the step rows (_rows): bounds their temporary storage; no effect on values
+ROWS_BATCH = 8192   # tracks per batch of the step rows (_rows): bounds their temporary storage
 
 
 class Cfg(NamedTuple):
@@ -767,7 +767,8 @@ def _rows(T, gas_mc, rec, nrec, key, cfg, lnt0, dlnt, tcut, batch=None):
     The tracks are taken `batch` at a time (default ROWS_BATCH) and written into the output columns in place, so the
     temporary storage is that of one batch, not of every record slot at once. The last batch starts at n - batch
     (it overlaps the one before; those tracks are computed again to the same values). Each track's loss draws come
-    from fold_in(key, its row), so the columns do not depend on the batch size."""
+    from fold_in(key, its row), so the draws and the copied and integer columns do not depend on the batch size; the
+    columns computed from floats (width, px, py, pz) may differ in the last bits with it (compiler rounding)."""
     n = rec["len"].shape[0]
     b = min(int(batch or ROWS_BATCH), n)
     rows = jnp.arange(n, dtype=jnp.int32)
@@ -803,8 +804,8 @@ def transport(trk, key, x, p, t, active=None, rounds_it=256, min_bucket=64, shri
     buffer, max(rows, n) (default n). The launch loop compiles per bucket size and buffer rows, so calls whose n
     varies with the data (the albedo returns) share the compiled loops of one buffer size, e.g. the main call's.
     Track i records into row i either way; the spare rows stay empty and are cut before the steps are made, so the
-    result is the same. rows_batch: tracks per batch of the step rows (default ROWS_BATCH; memory only, the steps do
-    not depend on it). Returns Result with device arrays."""
+    result is the same. rows_batch: tracks per batch of the step rows (default ROWS_BATCH; for memory: the draws do
+    not depend on it, the float-derived columns only to the last bits). Returns Result with device arrays."""
     dt = trk.dt
     x = jnp.asarray(x, dt) - jnp.asarray(trk.origin, dt)
     pv = jnp.asarray(p, dt)
