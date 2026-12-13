@@ -35,6 +35,7 @@ from scipy.special import pdtr
 
 from mu2efastsim import crossings as XC
 from mu2efastsim import eloss, materials
+from hepsimkernels.convex import box_hits as _box_hits, clip_prisms, framed_box_paths as _paths  # noqa: F401
 
 
 def sector_crossings(dg, origin, direction, dtype=np.float64, chunk=4096):
@@ -70,47 +71,6 @@ def sector_crossings(dg, origin, direction, dtype=np.float64, chunk=4096):
     if not idx:
         return np.zeros((0, 2), np.int64), np.zeros((0, 6), dtype)
     return np.concatenate(idx), np.concatenate(pos).astype(dtype)
-
-
-def clip_prisms(a, b, half, orient):
-    """Chords a -> b [m, 3] (bar-local, bounding-box centre) clipped to triangular prisms: apex at +n (orient +1) or
-    -n (-1), base 2 half[1] at -n / +n, height 2 half[0]; orient 0 rows (rectangles) are kept as they are.
-    Returns (a', b', keep): inside the prism |v| <= (w / 2) (t / 2 - orient u) / t."""
-    a, b = np.asarray(a), np.asarray(b)
-    t, w = 2 * half[:, 0], 2 * half[:, 1]
-    o = np.asarray(orient).astype(a.dtype)
-    tri = o != 0
-    lo, hi = np.zeros(len(a), a.dtype), np.ones(len(a), a.dtype)
-    for s in (1.0, -1.0):
-        nu, nv, h = o * w / 2, s * t, w * t / 4
-        f0 = nu * a[:, 0] + nv * a[:, 1] - h
-        f1 = nu * b[:, 0] + nv * b[:, 1] - h
-        den = f0 - f1
-        tau = f0 / np.where(den != 0, den, 1)
-        lo = np.where(tri & (f0 > 0), np.where(f1 > 0, 2.0, np.maximum(lo, tau)), lo)
-        hi = np.where(tri & (f0 <= 0) & (f1 > 0), np.minimum(hi, tau), hi)
-    keep = hi > lo
-    ab = b - a
-    return a + lo[:, None] * ab, a + hi[:, None] * ab, keep
-
-
-def _paths(axes, box_sector, center, halflen, origin, direction, chunk=4096):
-    """Rows (track, box, t_in, t_out) of straight lines through boxes given in their sector-local frames."""
-    out = []
-    for s in np.unique(box_sector):
-        boxes = np.flatnonzero(box_sector == s)
-        A = axes[s]
-        o, d = origin @ A.T, direction @ A.T
-        c, h = center[boxes] @ A.T, halflen[boxes]
-        lo, hi = c - h, c + h
-        _, keep = _box_hits(o, d, lo.min(0), hi.max(0))
-        tk = np.flatnonzero(keep)
-        if not len(tk):
-            continue
-        x = XC.crossings(o[tk], d[tk], lo, hi, chunk=chunk)
-        if len(x):
-            out.append(np.stack([tk[x[:, 0].astype(np.int64)], boxes[x[:, 1].astype(np.int64)], x[:, 2], x[:, 3]], 1))
-    return np.concatenate(out) if out else np.zeros((0, 4))
 
 
 def stack_range(dg, origin, direction, p, idx, pos, t_stop=None):
@@ -150,14 +110,6 @@ def stack_range(dg, origin, direction, p, idx, pos, t_stop=None):
     w = t < lim[trk]
     np.add.at(upto, trk[w], loss[w])
     return keep, upto >= ke
-def _box_hits(o, d, lo, hi):
-    inv = 1.0 / np.where(d == 0, 1e-30, d)
-    t1, t2 = (lo - o) * inv, (hi - o) * inv
-    t_in = np.maximum(np.minimum(t1, t2).max(1), 0)
-    t_out = np.maximum(t1, t2).min(1)
-    return t_in, t_out > t_in
-
-
 def required_layers(n_layers, stock_required, k=None, spare=None):
     """k of the k-of-N rule: ``k`` if given (Design.coincidence_layers), else N - ``spare`` (Design.spare_layers),
     else N minus the stock spare layers (stock: 3 of 4 or 4 of 4); at least 1. Raises if k exceeds N."""
