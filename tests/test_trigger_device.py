@@ -232,6 +232,119 @@ def test_nominal_face_z():
         helix.face_z({"straw": {"midz": mid + 10.0}})
 
 
+STATUS_TABLES = """
+# Offline TrackerConditions/data/TrackerStatusTest.txt layout
+TABLE TrkPlaneStatus
+35_0_0, Absent
+TABLE TrkPanelStatus
+10_2_0, Absent
+15_4_0, NoHV
+34_1_0, NoGas:NoHV:NoLV
+7_5_0, LowGasGain
+TABLE TrkStrawStatusLong
+21_4_11, Absent
+19_1_88, NoWire
+TABLE TrkStrawStatusShort
+21_4_1, Noise:Sparking
+3_0_39, Suppress:Pickup
+14_4_66, 0x400
+"""
+
+
+def test_tracker_status_live_table():
+    """TrackerStatus from its DB text tables and from fcl Status rows -> live straws (not noSignal, not suppress):
+    a plane, panels, single straws; Noise / Sparking / Pickup straws stay live; 0x400 (Disabled) is dead;
+    a status a table does not allow, and an unknown name, are refused."""
+    from trigger.device import helix
+    live = helix.tracker_live(helix.read_status_tables(STATUS_TABLES)).reshape(36, 6, 96)
+    dead = {(p, q, s) for p, q, s in zip(*np.nonzero(~live))}
+    want = {(35, q, s) for q in range(6) for s in range(96)} | {(p, q, s) for p, q in ((10, 2), (15, 4), (34, 1),
+                                                                                      (7, 5)) for s in range(96)}
+    want |= {(21, 4, 11), (19, 1, 88), (3, 0, 39), (14, 4, 66)}
+    assert dead == want
+    rows = [("0_0_95", "straw", "Suppress:Noise:Pickup"), ("4_0_0", "station", "Absent"), ("2_3_0", "panel", "NoHV"),
+            ("1_1_1", "uniquestraw", "Noise")]
+    live = helix.tracker_live(rows).reshape(36, 6, 96)
+    assert not live[:, :, 95].any() and not live[4:6].any() and not live[:, 3, :].any() and live[1, 1, 1]
+    assert live.sum() == 36 * 6 * 96 - 36 * 6 - 2 * 6 * 96 - 36 * 96 + (2 * 6 + 36 + 2 * 96 - 2)
+    cfg = {"services": {"ProditionsService": {"trackerStatus": {"Settings": {"useDb": False}, "Status": []}}}}
+    assert helix.live_from_config(cfg) is None
+    cfg["services"]["ProditionsService"]["trackerStatus"]["Settings"]["useDb"] = True
+    with pytest.raises(ValueError):
+        helix.live_from_config(cfg)
+    with pytest.raises(ValueError):
+        helix.read_status_tables("TABLE TrkPlaneStatus\n3_0_0, NoHV\n")
+    with pytest.raises(ValueError):
+        helix.status_mask("Dead")
+
+
+def _status_geometry(rng):
+    """Per-straw geometry on the nominal panels (straw 0 midpoint and direction from tracker_nominal_panels.json),
+    straws stepping outward, as cond["straw"] carries it."""
+    import json
+    pan = np.asarray(json.loads((ROOT / "trigger" / "device" / "data" / "tracker_nominal_panels.json").read_text())
+                     ["panels"], np.float64)
+    m0, d = pan[:, :2], pan[:, 4:6]
+    nrm = m0 - np.sum(m0 * d, axis=1, keepdims=True) * d
+    nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
+    s = np.arange(96)
+    mx = m0[:, :1] + nrm[:, :1] * s * 2.6 + rng.normal(0, 1e-3, (216, 96)) * (s > 0)
+    my = m0[:, 1:] + nrm[:, 1:] * s * 2.6 + rng.normal(0, 1e-3, (216, 96)) * (s > 0)
+    hl = np.broadcast_to(600.0 - 2.4 * s, (216, 96))
+    st = {"midx": mx.ravel(), "midy": my.ravel(), "dirx": np.repeat(d[:, 0], 96), "diry": np.repeat(d[:, 1], 96),
+          "hlen": np.asarray(hl).ravel()}
+    return {"straw": st}, {k: np.asarray(v).reshape(216, 96) for k, v in zip(("midx", "midy", "dirx", "diry", "hlen"),
+                                                                             (mx, my, st["dirx"], st["diry"], hl))}
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_hit_ratio_live_fraction_matches_helix_tool(x64):
+    """helix.hit_ratio with a TrackerStatus live table against the literal HelixTool transcription
+    (tests/helix_tool_reference.py, Offline#2035): per crossing liveFraction (the panel facing the crossing, the
+    nearest straw of each layer around the estimated straw, weight 1 off the straws or past their ends) and the float
+    face count in face order, bit for bit; dead panels, single dead straws and a dead plane; with every straw live the
+    ratio is the nominal one. float32 and float64 chain inputs."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    sys.path.insert(0, str(ROOT / "tests"))
+    import helix_tool_reference as HT
+    from trigger.device import helix
+    rng = np.random.default_rng(71)
+    cond, geo = _status_geometry(rng)
+    live = np.ones((216, 96), bool)
+    live[rng.choice(216, 25, replace=False)] = False                   # dead panels
+    live[rng.integers(0, 216, 300), rng.integers(0, 96, 300)] = False  # dead straws
+    live[12 * 6:13 * 6] = False                                        # a dead plane
+    G = helix.live_geometry(cond, live.ravel())
+    fz = helix.faces(np.linspace(-1500, 1500, 72), G)
+    n = 64
+    r = rng.uniform(300, 850, (n, 72))
+    a = rng.uniform(-np.pi, np.pi, (n, 72))
+    X, Y = (r * np.cos(a)).astype(np.float32), (r * np.sin(a)).astype(np.float32)
+    inside = (r >= 380) & (r <= 800) & (rng.random((n, 72)) < 0.9)
+    nsh = rng.integers(5, 60, n).astype(np.int32)
+    with jax.enable_x64(x64):
+        dt = jnp.float64 if x64 else jnp.float32
+        fn = jax.jit(lambda nn, x, y, i: helix.hit_ratio(nn, x.astype(jnp.float32), y.astype(jnp.float32), i, fz))
+        nom, liv = jax.device_get(fn(jnp.asarray(nsh), jnp.asarray(X, dt), jnp.asarray(Y, dt), jnp.asarray(inside)))
+        nom2, none = jax.device_get(jax.jit(lambda nn, x, y, i: helix.hit_ratio(nn, x, y, i, np.asarray(fz)))(
+            jnp.asarray(nsh), jnp.asarray(X), jnp.asarray(Y), jnp.asarray(inside)))
+    assert none is None and np.array_equal(nom.view(np.uint32), nom2.view(np.uint32))
+    lowered = 0
+    for e in range(n):
+        cr = [(X[e, k], Y[e, k], bool(inside[e, k])) for k in range(72)]
+        want = HT.hit_ratio(nsh[e], cr, geo, live)
+        assert np.float32(liv[e]).view(np.uint32) == want.view(np.uint32), (e, liv[e], want)
+        assert np.float32(nom[e]).view(np.uint32) == HT.hit_ratio(nsh[e], cr).view(np.uint32), e
+        lowered += want > HT.hit_ratio(nsh[e], cr)
+    assert lowered > n // 2
+    with jax.enable_x64(x64):
+        allive = helix.faces(np.linspace(-1500, 1500, 72), helix.live_geometry(cond, np.ones(216 * 96, bool)))
+        _, liv1 = jax.device_get(jax.jit(lambda nn, x, y, i: helix.hit_ratio(nn, x, y, i, allive))(
+            jnp.asarray(nsh), jnp.asarray(X), jnp.asarray(Y), jnp.asarray(inside)))
+    assert np.array_equal(liv1.view(np.uint32), nom.view(np.uint32))
+
+
 def test_helix_pass_rejects_the_unconfigured_helicity():
     """HelixFilter: a helix of a helicity whose selection is not configured fails (it matches no cut set)."""
     pytest.importorskip("jax")
@@ -248,6 +361,25 @@ def test_helix_pass_rejects_the_unconfigured_helicity():
     assert np.asarray(paths.helix_pass(h, both)).tolist() == [[False, True, False]]
     assert np.asarray(paths.helix_pass(h, {"posHelicitySelection": {"configured": False},
                                            "negHelicitySelection": {"configured": False}})).tolist() == [[False] * 3]
+
+
+def test_helix_pass_hit_ratio_with_tracker_status():
+    """HelixFilter (Offline#2035): with useTrackerStatus the cut reads the live-straw hit ratio (`hitratio_live`, which
+    the finders give when the chain has dead straws), without it the nominal one; minHitRatio <= 0 applies no cut."""
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import paths
+    h = {"ok": jnp.array([[True, True]]), "helicity": jnp.array([[1.0, 1.0]]), "nsh": jnp.full((1, 2), 20.0),
+         "pt": jnp.full((1, 2), 60.0), "chi2xy": jnp.ones((1, 2)), "chi2zphi": jnp.ones((1, 2)), "d0": jnp.zeros((1, 2)),
+         "lambda": jnp.full((1, 2), 200.0), "nloops": jnp.full((1, 2), 2.0), "p": jnp.full((1, 2), 90.0),
+         "hitratio": jnp.array([[0.3, 0.5]]), "hitratio_live": jnp.array([[0.45, jnp.nan]])}
+    sel = {"configured": True, "minHitRatio": 0.4}
+    cfg = {"posHelicitySelection": sel, "negHelicitySelection": {"configured": False}}
+    assert np.asarray(paths.helix_pass(h, cfg)).tolist() == [[False, True]]
+    assert np.asarray(paths.helix_pass(h, {**cfg, "useTrackerStatus": True})).tolist() == [[True, False]]
+    nocut = {**cfg, "posHelicitySelection": {**sel, "minHitRatio": 0.0}, "useTrackerStatus": True}
+    assert np.asarray(paths.helix_pass(h, nocut)).tolist() == [[True, True]]          # NaN ratio: no cut applied
+
 
 def test_helix_fit_recovers_parameters():
     pytest.importorskip("jax")
@@ -1126,6 +1258,173 @@ def test_mpr_merge_with_calo_clusters_matches_merge_helices():
         nocalo = ref.merge_helices(nsh, masks, chi, hc, ok, {**ms, "usecalo": False})
         calo_decided += sorted(nocalo) != sorted(ref.merge_helices(nsh, masks, chi, hc, ok, {**ms, "usecalo": True}))
     assert checked == 180 and calo_decided >= 5
+
+
+def _mpr_inputs(h, x64):
+    import jax.numpy as jnp
+    dt = jnp.float64 if x64 else jnp.float32
+    return {k: jnp.asarray(v, dt if np.asarray(v).dtype == np.float32 else jnp.int32) for k, v in h.items()}
+
+
+def _mpr_f32(h):
+    from trigger.device import mpr
+    import jax.numpy as jnp
+    return {k: (v.astype(mpr.F32) if k not in ("nsh", "upanel") else v.astype(jnp.int32)) for k, v in h.items()}
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_mpr_iterations_stop_as_stock_and_gather_bit_equal(x64):
+    """findHelicesInTC's loop stops when fewer than MinStrawHits straw hits are left and, since Offline#2207, when
+    the best helix of an iteration used no hit; the searches after the stop do not run. mpr._iterations (each
+    iteration on the clusters still searching, gathered K at a time, or all in one call) equals mpr._cluster (one
+    cluster, a while loop) field for field, bit for bit, for K below, at and above the live count; the kept helices
+    equal the stock walk's (tests/mpr_reference.py). float32 and float64 chain inputs."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    sys.path.insert(0, str(Path(__file__).parent))
+    import mpr_reference as ref
+    from trigger.device import mpr
+    s = mpr.settings(MPR_CFG)
+    rng = np.random.default_rng(83)
+    L = 48
+    cases = []
+    for c in range(14):
+        hel = 1 if c % 2 else -1
+        hx = [(rng.uniform(-150, 150), rng.uniform(-150, 150), rng.uniform(200, 320), hel * rng.uniform(170, 300),
+               rng.uniform(0, 6))]
+        if c % 3 == 0:                                                  # a second track in the cluster
+            hx.append((rng.uniform(-150, 150), rng.uniform(-150, 150), rng.uniform(200, 320), -hel * 220.0, 1.0))
+        h, m = _mpr_cluster(rng, L, hx)
+        if c % 5 == 4:                  # scattered hits: the best helix uses no hit, the loop stops after one search
+            k = int(m.sum())
+            h["x"][:k] = rng.uniform(-700, 700, k).astype(np.float32)
+            h["y"][:k] = rng.uniform(-700, 700, k).astype(np.float32)
+        if c == 7:                      # fewer straw hits than MinStrawHits: no search at all
+            m = m & (np.cumsum(m) <= 3)
+        cases.append((h, m))
+    N = len(cases)
+    hs = {k: np.stack([c[0][k] for c in cases]) for k in cases[0][0]}
+    ms = np.stack([c[1] for c in cases])
+    with jax.enable_x64(x64):
+        hin = _mpr_inputs(hs, x64)
+
+        def one(h, m):
+            with mpr.strict(h["upanel"]):
+                return mpr._cluster(_mpr_f32(h), m, s)
+
+        def gathered(h, m, K):
+            with mpr.strict(h["upanel"]):
+                cc = jax.tree.map(lambda a: jnp.broadcast_to(jnp.asarray(a), (N,)), mpr.NO_CC)
+                return mpr._iterations(_mpr_f32(h), m, cc, jnp.ones(N, bool), s, K)
+        want = jax.device_get(jax.jit(jax.vmap(one))(hin, jnp.asarray(ms)))
+        for K in (1, 3, N):
+            got = jax.device_get(jax.jit(lambda h, m: gathered(h, m, K))(hin, jnp.asarray(ms)))
+            for k in want:
+                assert np.asarray(got[k]).tobytes() == np.asarray(want[k]).tobytes(), (K, k)
+    kept = stopped = 0
+    for c, (h, m) in enumerate(cases):
+        w = ref.find_helices_in_tc(h, list(np.flatnonzero(m)), s)
+        stopped += len(w) < s["niter"]
+        w += [None] * (s["niter"] - len(w))
+        for it, r in enumerate(w):
+            assert bool(want["ok"][c, it]) == (r is not None), (c, it)
+            if r is not None:
+                kept += 1
+                assert sorted(np.flatnonzero(want["mask"][c, it]).tolist()) == r["hits"], (c, it)
+    assert kept >= 6 and stopped >= 3
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_mpr_compton_flags_wrap_at_pi(x64):
+    """flagCompton (Offline#2207): the azimuth difference to the peak is wrapped at pi, so a Compton blob across
+    phi = 0 is flagged on both sides (before, the hits just below 2 pi were not); the device flags equal the
+    transcription's."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    sys.path.insert(0, str(Path(__file__).parent))
+    import mpr_reference as ref
+    from trigger.device import mpr
+    s = mpr.settings(MPR_CFG)
+    rng = np.random.default_rng(97)
+    L = 64
+    for t in range(6):
+        nb = 24
+        phi = np.concatenate([np.linspace(-0.06, 0.06, nb) + rng.uniform(-0.01, 0.01),
+                              rng.uniform(0.5, 5.8, L - nb - 8)])
+        r = rng.uniform(400, 650, phi.size)
+        h = {"x": np.zeros(L, np.float32), "y": np.zeros(L, np.float32), "nsh": np.zeros(L, np.int32)}
+        h["x"][:phi.size], h["y"][:phi.size] = (r * np.cos(phi)).astype(np.float32), (r * np.sin(phi)).astype(np.float32)
+        h["nsh"][:phi.size] = np.where(np.arange(phi.size) < nb, 2, 1)
+        proc = np.arange(L) < phi.size
+        want = ref.flag_compton(h, list(np.flatnonzero(proc)), s)
+        with jax.enable_x64(x64):
+            hin = _mpr_inputs(h, x64)
+
+            def fn(h, p):
+                with mpr.strict(h["nsh"]):
+                    return mpr._compton({k: (v.astype(mpr.F32) if k != "nsh" else v) for k, v in h.items()}, p, s)
+            got = np.asarray(jax.jit(fn)(hin, jnp.asarray(proc)))
+        assert set(np.flatnonzero(got).tolist()) == want, t
+        blob = np.arange(phi.size) < nb
+        g = got[:phi.size]
+        assert g[blob & (phi < 0)].any() and g[blob & (phi > 0)].any(), t      # both sides of phi = 0
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_mpr_merge_chi2_zphi_from_the_stored_hit_azimuths(x64):
+    """RobustMultiHelixFinder stores each seed hit's azimuth about the helix, on the loop circleAzimuth(z) predicts
+    (Offline#2200); MergeHelices' findchisq then fits (z, helixPhi), so chi2dZPhi is no longer 0. mpr._helix_phi and
+    mpr._merge_chi2 equal the transcriptions (mpr_reference.helix_phi, merge_helices_reference.findchisq) bit for
+    bit."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    sys.path.insert(0, str(Path(__file__).parent))
+    import merge_helices_reference as MR
+    import mpr_reference as ref
+    from trigger.device import mpr
+    ms = mpr.merge_settings({})
+    rng = np.random.default_rng(101)
+    n, L = 12, 40
+    hs = {k: np.zeros((n, L), np.float32) for k in ("x", "y", "z", "uvar", "vvar", "udx", "udy")}
+    valid = np.zeros((n, L), bool)
+    par = {k: np.zeros(n, np.float32) for k in ("cx", "cy", "r", "fa", "fb")}
+    for i in range(n):
+        cx, cy, R = rng.uniform(-150, 150), rng.uniform(-150, 150), rng.uniform(200, 320)
+        lam, fz0 = (1 if i % 2 else -1) * rng.uniform(170, 300), rng.uniform(-3, 3)
+        h, m = _mpr_cluster(rng, L, [(cx, cy, R, lam, fz0)])
+        k = int(m.sum())
+        o = np.argsort(h["z"][:k], kind="stable")
+        for key in hs:
+            hs[key][i, :k] = h[key][:k][o]
+        valid[i, :k] = True
+        par["cx"][i], par["cy"][i], par["r"][i] = cx + rng.normal(0, 2), cy + rng.normal(0, 2), R + rng.normal(0, 2)
+        par["fa"][i] = lam * (1 + rng.normal(0, 0.01))
+        par["fb"][i] = np.float32(-fz0 * par["fa"][i])
+    with jax.enable_x64(x64):
+        dt = jnp.float64 if x64 else jnp.float32
+
+        def fn(hs, valid, par):
+            with mpr.strict(valid.astype(jnp.int32)):
+                hh = {k: v.astype(mpr.F32) for k, v in hs.items()}
+                rh = mpr._robust({k: v.astype(mpr.F32) for k, v in par.items()})
+                cxy, czp = mpr._merge_chi2({**hh, "valid": valid}, rh, ms)
+                return cxy, czp, mpr._helix_phi(hh, rh), rh
+        cxy, czp, hphi, rh = jax.device_get(jax.jit(fn)({k: jnp.asarray(v, dt) for k, v in hs.items()},
+                                                        jnp.asarray(valid), {k: jnp.asarray(v, dt) for k, v in par.items()}))
+    u = lambda v: np.float32(v).view(np.uint32)
+    nonzero = 0
+    for i in range(n):
+        idx = list(np.flatnonzero(valid[i]))
+        hits = [{k: hs[k][i, j] for k in hs} for j in range(L)]
+        hp = ref.helix_phi({k: hs[k][i] for k in hs}, idx, rh["rcent"][i], rh["fcent"][i], rh["lambda"][i],
+                           rh["fz0"][i])
+        assert [u(a) for a in hp] == [u(b) for b in hphi[i, :len(idx)]], i
+        seed = {"rcent": rh["rcent"][i], "fcent": rh["fcent"][i], "radius": rh["R"][i], "hits": idx,
+                "hit_copies": [{"hphi": p, "flag": 0} for p in hp]}
+        wxy, wzp = MR.findchisq(seed, hits, {"scaleXY": 1.1, "scaleZPhi": 0.75}, 0)
+        assert u(cxy[i]) == u(wxy) and u(czp[i]) == u(wzp), (i, cxy[i], wxy, czp[i], wzp)
+        nonzero += czp[i] > 0
+    assert nonzero == n
 
 
 def test_mpr_divisions_by_a_scalar_are_ieee():

@@ -1,5 +1,7 @@
-"""A literal transcription of the stock CalHelixFinder module and CalHelixFinderAlg (Mu2e Offline v13_41_01, Apache
-License 2.0), time cluster by time cluster, as the reference for the device port and the stock helix-seed comparison.
+"""A literal transcription of the stock CalHelixFinder module and CalHelixFinderAlg (Mu2e Offline v13_52_00 (SimJob
+MDC2025bj), Apache License 2.0), time cluster by time cluster, as the reference for the device port and the stock
+helix-seed comparison. Since v13_41_01: the seed t0 with the sine of the dip angle signed by the fit direction
+(Mu2e/Offline#2115) and cleanUpWeightedCircleFit's minimum from FLT_MAX (#2118).
 
 Typing follows the C++: numpy float32 scalars (`f`) for every C++ float, so each operation rounds as float does;
 numpy float64 (`D`) where C++ uses double or promotes (double literals, M_PI, functions returning double, the double
@@ -42,7 +44,7 @@ FTWOPI = f(2) * FPI                                 # static const float twopi(2
 FHALFPI = f(D(FPI) / D(2.0))                        # static const float halfpi(pi/2.0)
 
 # ------------------------------------------------------------------------------------------------- constants
-# RecoDataProducts/inc/StrawHitFlag.hh (StrawHitFlagDetail::bit_type) and src/StrawHitFlag.cc (bitNames), v13_41_01
+# RecoDataProducts/inc/StrawHitFlag.hh (StrawHitFlagDetail::bit_type) and src/StrawHitFlag.cc (bitNames), v13_52_00
 SHF_BITS = {
     "Stereo": 0, "EnergySelection": 1, "RadiusSelection": 2, "TimeSelection": 3, "BackgroundCluster": 5,
     "Background": 6, "Isolated": 7, "Outlier": 8, "OtherBackground": 9, "TimeDivision": 10, "TimeCluster": 11,
@@ -172,7 +174,7 @@ def module_geometry(straw_mid_z, panel_origin):
     """CalHelixFinder::beginRun: (zFace[72], phiPanel[216]) as float32.
 
     straw_mid_z[plane][panel][straw]: z of Straw::getMidPoint() (double) for straws 0 and 1 of each panel;
-    panel_origin[plane][panel] = (x, y): Panel::straw0MidPoint(), which at v13_41_01 is Panel::origin() (the panel
+    panel_origin[plane][panel] = (x, y): Panel::straw0MidPoint(), which at v13_52_00 is Panel::origin() (the panel
     UVW origin, not straw 0's midpoint). Panels loop as stock: each face index is written by its three panels and
     keeps the last write."""
     zface = [F0] * NTOTALFACES
@@ -1298,7 +1300,7 @@ class CalHelixFinderAlg:
         return iw, worst_chi2
 
     def clean_up_circle(self, H, seed):
-        chi2_min = f(-1.)
+        chi2_min = f(np.finfo(np.float32).max)        # std::numeric_limits<float>::max()
         iw = HI()
         for fc, p, idx in _iter_from_seed(H, seed):
             if H.used[idx] != 1:
@@ -1307,7 +1309,7 @@ class CalHelixFinderAlg:
             s = H.sxy.copy()
             s.remove(h["x"], h["y"], h["xyw"])
             c2 = f(s.chi2_circle())
-            if c2 < chi2_min:                         # never true for chi2 >= 0 (stock starts at -1)
+            if c2 < chi2_min:
                 chi2_min = c2
                 iw.set(fc, p, idx)
         return iw
@@ -1579,7 +1581,16 @@ def _input_hit(h, ci):
     }
 
 
-def _init_helix_seed(alg, H, tc, bz0):
+def _fit_dzdt(cfg):
+    """TrkFitDirection(fitdirection).dzdt(): 1 downstream, -1 upstream (case-insensitive); CalHelixFinder throws on
+    any other name."""
+    d = str(cfg.get("fitdirection", "")).lower()
+    if d not in ("downstream", "upstream"):
+        raise ValueError(f"CalHelixFinder: fitdirection must be downstream or upstream, got {cfg.get('fitdirection')!r}")
+    return D(1.0) if d == "downstream" else D(-1.0)
+
+
+def _init_helix_seed(alg, H, tc, bz0, dzdt=D(1.0)):
     pv = H.helix
     om, d0, ph0, td, z0 = pv["omega"], pv["d0"], pv["phi0"], pv["tanDip"], pv["z0"]
     R = D(1.) / abs(om)
@@ -1597,18 +1608,18 @@ def _init_helix_seed(alg, H, tc, bz0):
     mm2mev = (D(3) / D(10.)) * D(bz0)
     mom = R * mm2mev / D(math.cos(math.atan(td)))
     beta = abs(mom) / D(math.sqrt(mom * mom + E_MASS * E_MASS))
-    pitch = PI / D(2.) - D(math.atan(td))
+    sindip = dzdt * D(abs(math.sin(math.atan(td))))
     hh = [H.buf[i] for i in H.goodhits]
     if tc["has_calo"]:
         _, tpos = alg._cluster_tracker_pos(tc)
-        t0 = D(f(tc["time"])) - (tpos[2] - z0) / D(math.sin(pitch)) / (beta * C_LIGHT)
+        t0 = D(f(tc["time"])) - (tpos[2] - z0) / sindip / (beta * C_LIGHT)
     else:
         if len(hh) == 0:
             t0 = D(0.)
         else:
             s = D(0.)
             for h in hh:
-                s += D(h["time"]) - (D(h["z"]) - z0) / D(math.sin(pitch)) / (beta * C_LIGHT)
+                s += D(h["time"]) - (D(h["z"]) - z0) / sindip / (beta * C_LIGHT)
             t0 = s / D(len(hh))
     esum, nsh = F0, 0
     for h in hh:
@@ -1651,6 +1662,7 @@ def cal_helix_finder(hits, tc, cfg, geom):
     hits: the ComboHit collection (list of dicts, collection order); tc: dict(hits, has_calo, disk, time, cog_x,
     cog_y); cfg: the module fhicl table (HelixFinderAlg sub-table for the algorithm); geom: dict(zFace, phiPanel, bz,
     disk_origin, tracker_center, and fCaloOffset or calo_g4info) -- see module_geometry / calo_offset."""
+    dzdt = _fit_dzdt(cfg)
     with np.errstate(all="ignore"):
         alg = CalHelixFinderAlg(cfg["HelixFinderAlg"], geom)
         bz0 = D(geom["bz"])
@@ -1681,7 +1693,7 @@ def cal_helix_finder(hits, tc, cfg, geom):
                 continue
             if H.helix is None:
                 continue
-            s = _init_helix_seed(alg, H, tc, bz0)
+            s = _init_helix_seed(alg, H, tc, bz0, dzdt)
             if s["eDepAvg"] > max_edep:
                 continue
             seeds.append(s)

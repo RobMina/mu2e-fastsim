@@ -47,7 +47,9 @@ def _check_helix(h, cut, helicity):
         (h["d0"] <= g("maxD0", 1e30)) & (h["d0"] >= g("minD0", -1e30)) & \
         (jnp.abs(h["lambda"]) <= g("maxAbsLambda", 1e30)) & (jnp.abs(h["lambda"]) >= g("minAbsLambda", 0)) & \
         (h["nloops"] <= g("maxNLoops", 1e30)) & (h["nloops"] >= g("minNLoops", 0)) & \
-        (h["p"] >= g("minMomentum", 0)) & (h["p"] <= g("maxMomentum", 1e30)) & (h["hitratio"] >= g("minHitRatio", 0))
+        (h["p"] >= g("minMomentum", 0)) & (h["p"] <= g("maxMomentum", 1e30))
+    if g("minHitRatio", 0) > 0:                 # last, and only for a positive cut (Offline v13_52_00, #2035)
+        ok &= h["hitratio"] >= g("minHitRatio", 0)
     return ok
 
 
@@ -57,7 +59,10 @@ def helix_pass(h, cfg):
     HelixFilter::checkHelixFromHelicity sends a helix to the cut set whose helicity it has; a cut set records its
     helicity only when it is configured, so the helices of an unconfigured helicity match neither set and fail
     (they do not reach checkHelix's `configured: false` pass). Example: the De helix paths configure only the
-    positive helicity, and the finder also fits negative-helicity helices (an RPC e+ going downstream)."""
+    positive helicity, and the finder also fits negative-helicity helices (an RPC e+ going downstream). With
+    useTrackerStatus the hit ratio is the live-straw one (`hitratio_live`, present when the chain has dead straws)."""
+    if cfg.get("useTrackerStatus", False) and "hitratio_live" in h:   # HelixTool with the TrackerStatus (#2035)
+        h = {**h, "hitratio": h["hitratio_live"]}
     pc, nc = cfg["posHelicitySelection"], cfg["negHelicitySelection"]
     pos = _check_helix(h, pc, 1.0) & bool(pc.get("configured", False))
     neg = _check_helix(h, nc, -1.0) & bool(nc.get("configured", False))
