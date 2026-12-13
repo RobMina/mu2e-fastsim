@@ -1224,4 +1224,5 @@ def test_batch_to_device_matches_asarray():
             for k, v in b.items():
                 ref = jnp.asarray(v)
                 assert got[k].dtype == ref.dtype and got[k].shape == ref.shape, k
+                assert got[k].sharding == ref.sharding and got[k].committed == ref.committed, k   # same jit cache key
                 np.testing.assert_array_equal(np.asarray(got[k]), np.asarray(ref))
