@@ -108,7 +108,13 @@ cache, and record the effective geometry plus SHA-256/size/path of every file tr
 These are current-reader checks, not historical G4 binary/geometry certification. Empty-muon events and source art
 contents are not certified. Review the saved job outcome separately; particle rows are not event counts.
 
-`transport_all` enforces an exact positive-integer step cap, including the final partial chunk. Foil crossings own
+`run` and `point` transport the DS lanes resident on the device (`transport_resident`: the hepsimkernels lane
+pool compacts the live lanes on the device; `--driver host` keeps the host loop `transport_all`). Both run the same
+stepper, so per-lane physics is the same and only the random numbers differ; `--dtype float32` runs the map, the
+state and the arithmetic in float32 (default float64).
+
+`transport_all` enforces an exact positive-integer step cap, including the final partial chunk, and
+`transport_resident` runs chunks of the largest divisor of the cap up to `--chunk`. Foil crossings own
 the arrival endpoint and exclude departure in either direction. `make_stepper` rejects nonfinite/malformed foil
 arrays, invalid radii/thicknesses, overlapping or unordered foils, and centre spacing smaller than `ds`. Treat the
 geometry arrays as immutable after compilation. This is a stepping precondition, not a full geometry contract:

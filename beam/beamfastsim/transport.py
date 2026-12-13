@@ -21,6 +21,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from hepsimkernels import ehelix_jax as HJ, msc_jax as MJ
+from hepsimkernels.device import lanes
 from mu2efastsim import eloss, eloss_jax
 
 from . import fieldmap, geometry
@@ -72,10 +73,11 @@ def make_stepper(fm, geom, prm, chunk=None):
     """Return a jitted function (key, State) -> (State, steps) that runs at most `chunk` steps (default max_steps).
 
     Lanes that are done keep their state; call repeatedly (with compaction, see transport_all) to finish. The field
-    map is a traced argument (not a compile-time constant) and the jitted core is cached per (geom, prm, chunk).
+    map is a traced argument (not a compile-time constant) and the jitted core is cached per (geom, prm, chunk) and
+    x64 setting.
     """
     geometry.validate_foils(geom, prm.ds)
-    ck = (id(geom), prm, chunk)
+    ck = (id(geom), prm, chunk, bool(jax.config.jax_enable_x64))   # float64 or float32 build (jax.enable_x64)
     if ck not in _CACHE:
         _CACHE[ck] = _build(geom, prm, chunk)
     core = _CACHE[ck]
@@ -195,12 +197,45 @@ def transport_all(fm, geom, prm, key, st, chunk=200, min_bucket=256):
     return State(**final), lane_steps
 
 
+def _exact_chunk(max_steps, chunk):
+    """The largest chunk of at most `chunk` steps that divides max_steps (the step cap stays exact)."""
+    return max(c for c in range(1, min(chunk, max_steps) + 1) if max_steps % c == 0)
+
+
+def _alive(st):
+    return st.fate == 0
+
+
+def _inert(st, pad):
+    return st._replace(fate=jnp.where(pad, 9, st.fate))
+
+
+def transport_resident(fm, geom, prm, key, st, chunk=200, min_bucket=256, warm_ladder=False):
+    """transport_all with the lanes resident on the device: hepsimkernels.device.lanes.run_resident runs the same
+    jitted stepper in chunks and compacts the live lanes into power-of-two buckets of at least min_bucket on the
+    device, so only the live count crosses to the host (no state round trip, no host compaction). Per-lane physics
+    and the step cap are those of transport_all (chunk: the largest divisor of max_steps up to `chunk`); the random
+    numbers differ (chunk `it` gets fold_in(key, it)). Runs in the caller's x64 setting: under jax.enable_x64(False)
+    the state, the map and the arithmetic are float32. Returns (final State, lane-steps run)."""
+    for name, value in (("chunk", chunk), ("max_steps", prm.max_steps), ("min_bucket", min_bucket)):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    c = _exact_chunk(prm.max_steps, chunk)
+    step = make_stepper(fm, geom, prm, chunk=c)
+    out, lane_chunks = lanes.run_resident(lambda k, s: step(k, s)[0], st, _alive, _inert, key,
+                                          max_chunks=prm.max_steps // c, min_bucket=min_bucket, strict=False,
+                                          warm_ladder=warm_ladder)
+    return out._replace(fate=jnp.where(out.fate == 0, 9, out.fate)), lane_chunks * c
+
+
 def initial_state(key, x, p3, t, q, prm):
-    """State from start positions (N,3) mm, momenta (N,3) MeV/c, times (N,) ns and charges (N,)."""
+    """State from start positions (N,3) mm, momenta (N,3) MeV/c, times (N,) ns and charges (N,), in float64, or in
+    float32 under jax.enable_x64(False)."""
+    fdt = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
     x, p3 = np.asarray(x, np.float64), np.asarray(p3, np.float64)
     p = np.linalg.norm(p3, axis=1)
     n = len(p)
-    tau_max = jax.random.exponential(key, (n,), jnp.float64) * TAU_MU if prm.decay else jnp.full(n, jnp.inf)
-    return State(jnp.asarray(x, jnp.float64), jnp.asarray(p3 / p[:, None]), jnp.asarray(p), jnp.asarray(t, jnp.float64),
-                 jnp.zeros(n), tau_max, jnp.asarray(q, jnp.float64), jnp.zeros(n, jnp.int32),
+    tau_max = jax.random.exponential(key, (n,), fdt) * TAU_MU if prm.decay else jnp.full(n, jnp.inf, fdt)
+    return State(jnp.asarray(x, fdt), jnp.asarray(p3 / p[:, None], fdt), jnp.asarray(p, fdt), jnp.asarray(t, fdt),
+                 jnp.zeros(n, fdt), tau_max, jnp.asarray(q, fdt), jnp.zeros(n, jnp.int32),
                  jnp.full(n, -1, jnp.int32), jnp.zeros(n, jnp.int32))

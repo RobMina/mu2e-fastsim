@@ -2,10 +2,16 @@
 
   python3 -m beamfastsim g4table --nts F.root [...] --out g4ref.npz [--start-vd ID --events N]
   python3 -m beamfastsim run --g4 g4ref.npz --out fast.npz [--n N] [--seed S] [--ds MM] [--batch B] [--no-msc]
-  python3 -m beamfastsim point --g4 g4ref.npz --out DIR [--geom F] [--n N] [--repeat R] [--stops-out F]   (fastsimkit beam_point)
+                             [--dtype float64|float32] [--driver resident|host]
+  python3 -m beamfastsim point --g4 g4ref.npz --out DIR [--geom F] [--n N] [--repeat R] [--stops-out F]
+                               [--dtype float64|float32] [--driver resident|host]   (fastsimkit beam_point)
   python3 -m beamfastsim compare --g4 g4ref.npz --fast fast.npz --out DIR
   python3 -m beamfastsim fieldcheck            (field map lookups vs the text map at sampled grid points)
   python3 -m beamfastsim gunfile --g4 g4ref.npz --out particles.txt [--charge keep|plus|minus]
+
+The DS transport runs with its lanes resident on the device (transport.transport_resident, the default) or with the
+host loop of transport.transport_all (--driver host): the same stepper and per-lane physics, different random
+numbers. --dtype float32 runs the map, the state and the arithmetic in float32 (default float64).
 
 Inputs from CVMFS: Offline of the reference release (OFFLINE_ROOT, default MDC2025ac's v10_47_00) and the Mau13 maps.
 """
@@ -65,13 +71,26 @@ def cmd_reference_audit(a):
 
 def cmd_run(a):
     import jax
-    from . import fieldmap, g4ref, transport
+    from . import g4ref, transport
     g = g4ref.load(a.g4)
     n = min(a.n or len(g["evt"]), len(g["evt"]))
     geom = _geom(a.geom, target_contract=True)
     over = {"z_up": a.z_up} if getattr(a, "z_up", None) is not None else {}
     prm = transport.Params(ds=a.ds, msc=not a.no_msc, decay=not a.no_decay, n_slices=a.slices, tcut=a.tcut,
                            max_steps=getattr(a, "max_steps", 3000), **over)
+    dtype, driver = getattr(a, "dtype", "float64"), getattr(a, "driver", "resident")
+    with jax.enable_x64(dtype == "float64"):       # float32: map, state and arithmetic (transport's dtype rule)
+        return _run(a, g, n, geom, prm, dtype, driver)
+
+
+def _run(a, g, n, geom, prm, dtype, driver):
+    import jax
+    from . import fieldmap, transport
+
+    def go(key, st):
+        if driver == "host":
+            return transport.transport_all(fm, geom, prm, key, st, chunk=a.chunk)
+        return transport.transport_resident(fm, geom, prm, key, st, chunk=a.chunk)
     t0 = time.time()
     fm = fieldmap.to_device(fieldmap.load(f"{MAPS}/{MAP}.header"))
     t_load = time.time() - t0
@@ -86,7 +105,8 @@ def cmd_run(a):
         st = transport.initial_state(jax.random.fold_in(kb, 1), x[b0:b1], p3[b0:b1], g["time"][:n][b0:b1],
                                      g["q"][:n][b0:b1], prm)
         t1 = time.time()
-        res, nst = transport.transport_all(fm, geom, prm, jax.random.fold_in(kb, 2), st, chunk=a.chunk)
+        res, nst = go(jax.random.fold_in(kb, 2), st)
+        jax.block_until_ready(res.fate)
         timings.append((b1 - b0, time.time() - t1, int(nst)))
         for k in out:
             out[k].append(np.asarray(getattr(res, k)))
@@ -98,14 +118,16 @@ def cmd_run(a):
             st = transport.initial_state(jax.random.fold_in(kb, 1), x[b0:b1], p3[b0:b1], g["time"][:n][b0:b1],
                                          g["q"][:n][b0:b1], prm)
             t1 = time.time()
-            _, nst = transport.transport_all(fm, geom, prm, jax.random.fold_in(kb, 2), st, chunk=a.chunk)
+            res, nst = go(jax.random.fold_in(kb, 2), st)
+            jax.block_until_ready(res.fate)
             timings.append((b1 - b0, time.time() - t1, int(nst)))
     nb = -(-n // a.batch)
     warm = timings[nb:] if len(timings) > nb else timings
     rate = sum(m for m, _, _ in warm) / sum(s for _, s, _ in warm)
     meta = dict(n=n, device=str(jax.devices()[0]), field_load_s=t_load, first_batch_s=timings[0][1],
                 first_pass_s=sum(s for _, s, _ in timings[:nb]), warm_passes=a.repeat, muons_per_s_warm=rate,
-                geom=a.geom or GEOM_FILE, lane_steps=[s for _, _, s in timings], params=prm._asdict(), map=MAP)
+                geom=a.geom or GEOM_FILE, lane_steps=[s for _, _, s in timings], params=prm._asdict(), map=MAP,
+                dtype=dtype, driver=driver)
     np.savez_compressed(a.out, **o, meta=json.dumps(meta))
     print(json.dumps(meta, indent=1))
 
@@ -177,6 +199,13 @@ def _physics_args(s):
                    help="upstream exit plane [mm] (default 4100); lower it for tables that start upstream, e.g. at VD 8")
 
 
+def _device_args(s):
+    s.add_argument("--dtype", choices=("float64", "float32"), default="float64",
+                   help="precision of the DS transport (map, state, arithmetic)")
+    s.add_argument("--driver", choices=("resident", "host"), default="resident",
+                   help="lanes resident on the device (default) or the host loop with NumPy compaction")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="beamfastsim")
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -196,6 +225,7 @@ def main(argv=None):
     s.add_argument("--repeat", type=int, default=0, help="warm passes for the throughput figure")
     s.add_argument("--geom", default=None, help="geometry file (absolute, or relative to the Offline root)")
     _physics_args(s)
+    _device_args(s)
     s = sp.add_parser("compare")
     s.add_argument("--g4", required=True); s.add_argument("--fast", required=True); s.add_argument("--out", required=True)
     s.add_argument("--geom", default=None)
@@ -206,6 +236,7 @@ def main(argv=None):
     s.add_argument("--repeat", type=int, default=0)
     s.add_argument("--stops-out", dest="stops_out", default=None, help="also write the target stops (npz)")
     _physics_args(s)
+    _device_args(s)
     s = sp.add_parser("reference-audit", help="certify persisted reference coverage and table identity")
     s.add_argument("--nts", nargs="+", required=True); s.add_argument("--g4")
     s.add_argument("--geom", help="opt in to derived-label and current geometry include-closure audit")
