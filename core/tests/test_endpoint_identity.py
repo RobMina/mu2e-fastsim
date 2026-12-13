@@ -25,7 +25,10 @@ def test_endpoint_rendering_matches_core_main():
     fresh = EI.render()
     assert sorted(fresh) == sorted(MAIN["cases"])
     ours = {k: EI.case_digest(EI.masked(v) if k in MAIN["changed"] else v) for k, v in fresh.items()}
-    assert {k for k in ours if ours[k] != MAIN["cases"][k]} == set()
+    changed = {k: ours[k] for k in ours if ours[k] != MAIN["cases"][k]}
+    # a deliberate change updates tests/data/endpoint_identity_main.sha256.json with the digests printed here (CI's
+    # environment is the reference: render with --compare before accepting a digest)
+    assert not changed, f"rendering changed; this environment's digests: {json.dumps(changed)}"
 
 
 @pytest.mark.parametrize("value", ["-963323.1757819653", "-963323.1854550838", "-963323.2757819653", "1793500000.5"])

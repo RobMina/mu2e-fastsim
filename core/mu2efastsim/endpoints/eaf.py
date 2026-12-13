@@ -68,8 +68,10 @@ class EAFEndpoint(_EAFEndpoint):
 
 
 def main(argv=None) -> int:
-    """python -m mu2efastsim.endpoints.eaf {server|jobs|stop-idle} [--state-dir D] [--fnal-data P] (needs
-    EAF_TOKEN_FILE). --fnal-data is the endpoint's fnal_data (the watcher passes it; default from the site)."""
+    """python -m mu2efastsim.endpoints.eaf CMD [ARGS] [--state-dir D] [--fnal-data P] (needs EAF_TOKEN_FILE): the
+    commands of hependpoints.eaf.main (server, jobs, stop-idle, stop, whoami; submit HANDLE SCRIPT, status, wait,
+    fetch, cancel: an ad-hoc bash script as a job, results under $M2FS_OUT). --fnal-data is the endpoint's fnal_data
+    (the watcher passes it; default from the site)."""
     import argparse
     import functools
     pre = argparse.ArgumentParser(add_help=False)

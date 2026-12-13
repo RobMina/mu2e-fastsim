@@ -8,6 +8,7 @@ from beamfastsim import ptgt_bank as PB
 from beamfastsim import ptgt_chain as C
 from beamfastsim import ptgt_device as D
 from mu2efastsim import decays as DK
+from mu2efastsim import ehelix
 from mu2efastsim import library as L
 
 MATS = ("G4_W",)
@@ -88,7 +89,7 @@ def test_rk4_helix_radius_in_uniform_field():
     r = p / (C.K_FIELD * bz)
     x = np.zeros((1, 3)); u = np.array([[1.0, 0.0, 0.0]])
     for _ in range(200):
-        x, u = C._rk4(x, u, np.array([p]), np.array([1.0]), np.array([1.0]), _uniform(bz))
+        x, u = ehelix.rk4(x, u, np.array([p]), np.array([1.0]), _uniform(bz), np.array([1.0]))
     # the circle passes through the origin with its centre on the y axis at distance r
     cy = np.sign(np.mean(x[:, 1])) * r
     assert abs(np.hypot(x[0, 0], x[0, 1] - cy) - r) < 1e-6 * r
