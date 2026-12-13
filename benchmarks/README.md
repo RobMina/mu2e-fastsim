@@ -132,6 +132,10 @@ the bench timer uses the published headline pass sizes. No stock jobs were run.
   - The older arm (CE-only response) scored 1.000 only against the primary-only arm; it is about 1.08 of the full-event
     stock arm, so its "before" entry is not comparable with this row.
 - **W4:** the tracker-entry stage only; there is no stock RPC reconstruction after the response.
+- **W3, W4 births per call:** the rows above timed 50,000 births per bench call. Every DeviceChain stage ends a call
+  with a drain whose cost does not grow with the call, so the next W3/W4 rows time `beamfastsim.cetracker.BIRTHS_PER_CALL`
+  births per call (`--events 500000` in float32, `150000` in float64; the float64 size is set by device memory on an
+  80 GB card). Large-file runs use `cetracker.run_batches`, which cuts the births into calls of that size.
 - **W5, W6, W7:**
   - W6's float32 arm is now pure float32. On main `36362f7b` (#301: the bench defaults to the compact sampling receipt;
     detector outputs unchanged) W6 runs at x198 in both dtypes.
