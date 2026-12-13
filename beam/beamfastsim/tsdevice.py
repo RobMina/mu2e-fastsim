@@ -17,8 +17,9 @@ Highland scattering, pion decay, fates) with these device simplifications, all i
   * random numbers come from jax.random, so a seed is not the NumPy route's seed: compare statistically.
 Opt-in approximation (W1 ts_vacuum_step, Settings.vacuum_step_mm / --vacuum-step, default off): where a long trial
 step's chord crosses no material, stays inside the envelope and does not reach the DS plane, the lane takes it
-instead of the step_mm step (capped at 0.1 rad of turning and a 0.25 mm sagitta), as Geant4 takes long
-field-limited steps in vacuum.
+instead of the step_mm step (capped at 0.1 rad of turning and a 0.25 mm sagitta). Mu2e stock's Geant4 also
+limits vacuum steps to 20 mm (bfieldMaxStep), but integrates each in chords of at most 0.01 mm sagitta (deltaChord)
+at relative error 1e-5, so this rule is looser than stock; the fixed 2.5 mm step is the closer one.
 The DS stage is `transport.make_stepper` unchanged; DS-entrance muons keep their remaining proper lifetime.
 Charged pions reaching the DS plane are counted, not transported (the DS stepper is muon-only).
 
@@ -227,7 +228,8 @@ class Settings(NamedTuple):
     loss_fraction: float = 0.05
     # opt-in approximation (W1 ts_vacuum_step): a step of up to this length (0: off, the default) where its chord
     # crosses no material, stays inside the envelope and does not reach the DS plane, else the step_mm step; the
-    # step is also capped so the arc's sagitta stays below vacuum_chord_mm (Geant4's deltaChord, 0.25 mm)
+    # step is also capped so the arc's sagitta stays below vacuum_chord_mm (0.25 mm; Mu2e stock's Geant4 deltaChord
+    # is 0.01 mm)
     vacuum_step_mm: float = 0.0
     vacuum_chord_mm: float = 0.25
 
