@@ -331,6 +331,56 @@ def test_bench_run_starts_runs_pairs_unless_rpc_legs_electron(monkeypatch):
         H.bench_run_starts((g, gp, 3, None), rpc_legs="positron")
 
 
+def test_run_batches_cuts_births_and_positrons_at_the_same_rows(monkeypatch):
+    seen = []
+
+    def fake_run(births, seed, *, positrons=None, **kw):
+        seen.append((list(births.event), None if positrons is None else list(positrons.event), seed, kw))
+        return {"n": len(births)}
+    monkeypatch.setattr(H, "run", fake_run)
+    src = _pair_file(7)
+    g, gp = H.births_from_starts(src), H.positron_births_from_starts(src)
+    out = list(H.run_batches(g, 5, positrons=gp, batch=3, dtype="float32", offline_root="o"))
+    assert [a for a, _ in out] == [0, 3, 6] and [r["n"] for _, r in out] == [3, 3, 1]
+    assert [e for e, _, _, _ in seen] == [[1, 2, 3], [4, 5, 6], [7]]
+    assert [p for _, p, _, _ in seen] == [e for e, _, _, _ in seen]
+    assert all(kw == {"dtype": "float32", "offline_root": "o"} for *_, kw in seen)
+    seeds = [s for _, _, s, _ in seen]
+    assert len(set(seeds)) == 3                                   # each call its own draws
+    again = []
+    monkeypatch.setattr(H, "run", lambda b, s, **kw: again.append(s) or {})
+    list(H.run_batches(g, 5, batch=3))
+    assert again == seeds                                         # reproducible from the seed
+    list(H.run_batches(g, 6, batch=3))
+    assert again[3:] != seeds
+
+
+def test_run_batches_default_size_follows_the_dtype(monkeypatch):
+    sizes = []
+    monkeypatch.setattr(H, "run", lambda b, s, **kw: sizes.append(len(b)) or {})
+    monkeypatch.setattr(H, "BIRTHS_PER_CALL", {"float32": 4, "float64": 2})
+    g = H.births_from_starts(_gen_file(5, [None]))
+    list(H.run_batches(g, 1, dtype="float32"))
+    assert sizes == [4, 1]
+    sizes.clear()
+    list(H.run_batches(g, 1))                                     # DeviceChain's default dtype: float64
+    assert sizes == [2, 2, 1]
+    sizes.clear()
+    list(H.run_batches(g, 1, dtype=np.float32))
+    assert sizes == [4, 1]
+    assert set(H.BIRTHS_PER_CALL) == {"float32", "float64"}
+
+
+def test_run_batches_rejects_unpaired_positrons_and_empty_calls(monkeypatch):
+    monkeypatch.setattr(H, "run", lambda *a, **k: {})
+    src = _pair_file(4)
+    g, gp = H.births_from_starts(src), H.positron_births_from_starts(src)
+    with pytest.raises(ValueError, match="positron births"):
+        list(H.run_batches(g, 1, positrons=gp.iloc[:3]))
+    with pytest.raises(ValueError, match="positive"):
+        list(H.run_batches(g, 1, batch=0))
+
+
 @pytest.mark.parametrize("args", [["t.root", "--starts", "s.npz"], ["--stops", "x.npz", "--starts", "s.npz"],
                                   [], ["t.root", "--shards", "0", "1"]])
 def test_cli_starts_argument_rules(args, capsys, tmp_path):
