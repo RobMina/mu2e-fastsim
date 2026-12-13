@@ -59,6 +59,7 @@ from mu2efastsim.library import store as LS
 from mu2efastsim.library.domain import DomainCounter
 from mu2efastsim.library.hashing import file_sha256 as _sha256
 from mu2efastsim.library.registry import Registry, RegistryError
+from hepsimkernels import ehelix
 
 KB = 0.299792458
 NROW_EDGES = (0, 10, 14, 16, 18, 20, 22, 24, 26, 28, 30, 35, 40, 45, 50, 60, 80, 120, 1_000_000)
@@ -84,13 +85,8 @@ _node = HR.node
 def entry_truth(x, p, axis_xy, bz, q=-1.0):
     """(|p|, tan(dip), d0, r_max) of the helix through the entry states x [n, 3] (Mu2e frame, mm), p [n, 3] (MeV/c)."""
     x, p = np.asarray(x, float), np.asarray(p, float)
-    pt = np.hypot(p[:, 0], p[:, 1])
-    R = pt / (KB * abs(bz))
-    s = np.sign(q * bz)
-    ptn = np.maximum(pt, 1e-12)
-    cx = x[:, 0] - axis_xy[0] + s * R * p[:, 1] / ptn
-    cy = x[:, 1] - axis_xy[1] - s * R * p[:, 0] / ptn
-    rc = np.hypot(cx, cy)
+    R, rc = ehelix.axis_circle(x, p, axis_xy, bz, q)              # transverse circle about the axis
+    ptn = np.maximum(np.hypot(p[:, 0], p[:, 1]), 1e-12)
     return np.linalg.norm(p, axis=1), p[:, 2] / ptn, np.abs(rc - R), rc + R
 
 
