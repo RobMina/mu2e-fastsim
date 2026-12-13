@@ -649,6 +649,23 @@ branches: setup with a warm compile cache is 58 s, against 32 s before.
 
 The decisions match main bit for bit: 39,000 events x 25 paths in each dtype, on the GPU.
 
+### Helices on the GPU
+
+The batched helix stage (`helices_multi_pairs`) works like the time clusters: the pair capacity has tiers
+(`helix.PAIR_TIERS`, 1, 2 and 4 times the base capacity), and a batch runs at the smallest tier that holds its valid
+clusters. The lambda scan of every capacity runs on the narrowest of `SCAN_WIDTHS` that holds each pair's XY-selected
+hits, as `helices_pairs` already did. Before, any batch with more valid clusters than the base capacity (about 30 % of
+the blocks of 1024 events) took the full path.
+
+One job, NVIDIA A100-SXM4-80GB, 13,000 fresh events per pass, batch 1024, median of 3 runs interleaved:
+
+| helices on the GPU | float32 (events/s) | float64 (events/s) |
+|---|---|---|
+| one pair capacity | 31,503 | 27,376 |
+| capacity tiers and scan widths (default) | 35,543 | 37,098 |
+
+The decisions match main bit for bit: 39,000 events x 25 paths in each dtype, on the GPU.
+
 ## Data provenance (track fit)
 
 `data/ElementsList.data`, `data/IsotopesList.data` and `data/MaterialsList.data` are Mu2e Offline v13_41_01's
