@@ -1,5 +1,5 @@
 """Device calo trigger stage on synthetic digis: the geometry as Offline builds it, and the hit, cluster and filter
-ports (Offline v13_53_00) against the literal stock transcription (`calo_reference`), bit for bit."""
+ports (Offline v13_52_00, SimJob MDC2025bj) against the literal stock transcription (`calo_reference`), bit for bit."""
 from pathlib import Path
 import sys
 
@@ -178,7 +178,7 @@ def test_calo_filters_match_the_stock_transcription(stage, tmp_path):
 
 
 def _cluster_cases(geo):
-    """Hit lists (crystal, nSiPM, time, eDep) that exercise the v13_53_00 CaloClusterFast scan (Offline#2121), with
+    """Hit lists (crystal, nSiPM, time, eDep) that exercise the v13_52_00 CaloClusterFast scan (Offline#2121), with
     the clusters stock now makes: (hits, [(size, members)])."""
     nb = [int(x) for x in geo["neighbors"][100] if x >= 0]
     c0, c1, c2 = 100, nb[0], nb[1]
@@ -199,7 +199,7 @@ def _cluster_cases(geo):
 
 @pytest.mark.parametrize("x64", [False, True])
 def test_calo_cluster_scan_follows_offline_2121(x64):
-    """CaloClusterFast at v13_53_00 (isUsed flags, backward scan on std::prev): the device clusters equal the
+    """CaloClusterFast at v13_52_00 (isUsed flags, backward scan on std::prev): the device clusters equal the
     transcription and the clusters stock makes on hand-made hits, in both precisions of the chain."""
     pytest.importorskip("jax")
     import jax

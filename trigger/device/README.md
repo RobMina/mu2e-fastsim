@@ -407,9 +407,9 @@ per event for tpr, apr and cpr; compile takes 10-23 minutes per chain.
 
 ### Calorimeter paths
 
-`calo.py` ports `CaloHitMakerFast` and `CaloClusterFast` (Offline v13_53_00: CaloDigi times in ticks, `CalCalib` from
-the configuration) and the calo filters; `calopaths.py` reads the paths from the menu (`PrescaleEvent`, the calo stage,
-the filter); `calorun.py` decides them on stock art files and compares them with the decisions and clusters stored
+`calo.py` ports `CaloHitMakerFast` and `CaloClusterFast` (Offline v13_52_00, SimJob MDC2025bj: CaloDigi times in ticks,
+`CalCalib` from the configuration) and the calo filters; `calopaths.py` reads the paths from the menu
+(`PrescaleEvent`, the calo stage, the filter); `calorun.py` decides them on stock art files and compares them with the decisions and clusters stored
 there. The geometry is built as Offline builds it (`calogeom.py`, from Offline's crystal file in `data/`). The port keeps
 the stock orders where they decide a result:
 
@@ -425,9 +425,9 @@ the stock orders where they decide a result:
 - `CaloLikelihood`'s template projections and bin lookup as stock computes them, `CaloNNEval`'s MLP with sequential float
   sums, `ClusterUtils`' moments.
 
-The validation below is that of the v13_41_01 port against v13_41 stock. The v13_53_00 scan keeps hits that v13_41
+The validation below is that of the v13_41_01 port against v13_41 stock. The v13_52_00 scan keeps hits that v13_41
 lost (stock's PR reports more CE events with a fast cluster of at least 80 MeV), so clusters and the calo path
-decisions change; the port is to be validated again against v13_53_00 replays.
+decisions change; the port is to be validated again against v13_52_00 (MDC2025bj) replays.
 
 On the production CE files (Offline v13_41, OnSpill; development 14,052 events, held-out 13,992), the device clusters
 equal the stored stock clusters in every field and the 11 paths have no discordant event, in both precisions.
@@ -443,14 +443,14 @@ v13_41 menu replayed in stock on other digis, with the device deciding the same 
   held-out 6-10: no discordant event; `calo_N0Source` passes 4,693 / 4,670 events, `minBias_CDCount` none (every CE
   event has fewer than its 200 calo digis).
 
-**Inputs from the calorimeter fast simulation.** The stage reads CaloDigis as the v13_41 `CaloDigiMaker` writes them
+**Inputs from the calorimeter fast simulation.** The stage reads CaloDigis as the `CaloDigiMaker` writes them
 (SiPM id, `t0` in 5 ns ticks, waveform, peak position). It does not read the clusters of the calofastsim device chain
 (`calofastsim.device_chain`): those come from the offline reconstruction (template fit, `CaloClusterMaker`), which the
 trigger does not run. To run on simulated events, the stage takes the chain's digis:
 - only the chain's `"waveform"` digi response makes digis; the default `"parametric"` response draws hits and makes
   none;
-- the chain's digis follow the earlier `CaloDigiMaker` (`t0` in ns), and the device chain's digi dictionary has no
-  peak position (the host `digi.extract_digis` has it). The stage needs `t0` in ticks and the peak position.
+- the chain's digis carry `t0` in ticks (as `CaloDigiMaker` at v13_52_00), but the device chain's digi dictionary
+  has no peak position (the host `digi.extract_digis` has it), which the stage needs.
 
 The per-entrant shower library (`calofastsim.showers.entrants`) replaces the chain's shower draw; digitisation and
 everything after it stay the same. When it becomes the device default, the calo stage does not change, but its

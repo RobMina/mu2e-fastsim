@@ -1,6 +1,7 @@
-"""A literal transcription of the stock calorimeter trigger modules (Offline v13_53_00), event by event, for the device
-port's tests and the stock comparison: CaloHitMakerFast, CaloClusterFast, CaloClusterCounterFilter, CaloLikelihood,
-CaloNNEval + FilterEcalNNTrigger, CaloCosmicCalib and DigiFilter (calo digi count).
+"""A literal transcription of the stock calorimeter trigger modules (Offline v13_52_00, SimJob MDC2025bj), event by
+event, for the device port's tests and the stock comparison: CaloHitMakerFast, CaloClusterFast,
+CaloClusterCounterFilter, CaloLikelihood, CaloNNEval + FilterEcalNNTrigger, CaloCosmicCalib and DigiFilter (calo digi
+count).
 
 numpy float32 scalars round every float operation as the stock code does; C++ double steps run in float64 and are
 rounded where stock stores a float. std::sort is libstdc++'s (`mpr_reference.std_sort`), including for the time

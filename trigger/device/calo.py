@@ -1,6 +1,6 @@
-"""Calorimeter trigger stage on the device: ports of the stock CaloHitMakerFast and CaloClusterFast (Offline v13_53_00)
-and of the calo trigger filters: CaloClusterCounterFilter, CaloLikelihood, CaloNNEval + FilterEcalNNTrigger,
-CaloCosmicCalib, and DigiFilter on the calo digi count.
+"""Calorimeter trigger stage on the device: ports of the stock CaloHitMakerFast and CaloClusterFast (Offline
+v13_52_00, SimJob MDC2025bj) and of the calo trigger filters: CaloClusterCounterFilter, CaloLikelihood, CaloNNEval +
+FilterEcalNNTrigger, CaloCosmicCalib, and DigiFilter on the calo digi count.
 
 The port follows the stock arithmetic, as the mpr port does: float32 values with the C++ double steps (traced under
 `exact.strict`, so float64 in both precisions of the chain), products guarded against fused multiply-add, and the

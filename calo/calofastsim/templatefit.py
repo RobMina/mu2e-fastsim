@@ -82,8 +82,10 @@ def make_evaluate_slope(pulse: PulseCache, dtype=None):
 
 
 def fit_digis(t0, samples, length, pulse: PulseCache, cfg: FitConfig = FitConfig()):
-    """Fit padded digis. Returns per-digi, per-slot arrays ``amp, amp_err, time (t0 convention), time_err, valid``
-    plus ``chi2``, ``ndf`` and ``refit_skipped``. ``time`` is ``fromPeakToT0(peak time)``, before the PBT offset."""
+    """Fit padded digis: ``t0`` in digitizer clock ticks, as CaloDigi stores it since v13_41, so the sample times are
+    ``t0 * _digitizationPeriod + (i + 0.5) * _digitizationPeriod`` in double (CaloRecoDigiMaker, Offline v13_52_00).
+    Returns per-digi, per-slot arrays ``amp, amp_err, time (t0 convention), time_err, valid`` plus ``chi2``, ``ndf``
+    and ``refit_skipped``. ``time`` is ``fromPeakToT0(peak time)``, before the PBT offset."""
     jnp = _jnp()
     n_digis = len(t0)
     rows = max(1024, 1 << int(np.ceil(np.log2(max(n_digis, 1)))))   # fixed shape buckets: no recompilation
@@ -93,7 +95,7 @@ def fit_digis(t0, samples, length, pulse: PulseCache, cfg: FitConfig = FitConfig
     pad_l = np.zeros(rows, np.int64)
     pad_l[:n_digis] = length
     pad_t = np.zeros(rows, np.float64)
-    pad_t[:n_digis] = t0
+    pad_t[:n_digis] = np.asarray(t0, np.int64).astype(np.float64) * cfg.digi_sampling
     t0 = jnp.asarray(pad_t)
     y = jnp.asarray(pad_y)
     length = jnp.asarray(pad_l)
