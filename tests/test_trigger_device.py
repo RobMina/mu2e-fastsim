@@ -295,20 +295,21 @@ def test_helix_solve3_matches_a_pivoted_solve_and_keeps_the_fit_free_of_solver_c
     hit = {k: jnp.zeros(8) for k in ("x", "y", "udx", "udy", "uvar", "vvar")}
     hit.update(uface=jnp.arange(8), nsh=jnp.ones(8, int))
     s = {"maxrpull": 5.0, "maxdr": 100.0}
-    prims = set()
+    solver = {"lu", "triangular_solve", "custom_linear_solve", "cholesky", "lu_pivots_to_permutation"}
 
-    def walk(jx):
+    def walk(jx, prims):
         for eq in jx.eqns:
             prims.add(eq.primitive.name)
             for v in eq.params.values():
                 for sub in (v if isinstance(v, (list, tuple)) else [v]):
                     if hasattr(sub, "jaxpr"):
-                        walk(sub.jaxpr if hasattr(sub.jaxpr, "eqns") else sub.jaxpr.jaxpr)
+                        walk(sub.jaxpr if hasattr(sub.jaxpr, "eqns") else sub.jaxpr.jaxpr, prims)
                     elif hasattr(sub, "eqns"):
-                        walk(sub)
-    walk(jax.make_jaxpr(lambda h, m: helix._circle(h, m, s))(hit, jnp.ones(8, bool)).jaxpr)
-    assert "scan" in prims or "while" in prims or "add" in prims
-    assert not prims & {"lu", "triangular_solve", "custom_linear_solve", "cholesky", "lu_pivots_to_permutation"}
+                        walk(sub, prims)
+        return prims
+    # the walk sees a library solve (so a renamed or wrapped solver primitive fails here, not silently below)
+    assert walk(jax.make_jaxpr(jnp.linalg.solve)(jnp.eye(3), jnp.ones(3)).jaxpr, set()) & solver
+    assert not walk(jax.make_jaxpr(lambda h, m: helix._circle(h, m, s))(hit, jnp.ones(8, bool)).jaxpr, set()) & solver
 
 
 F32_SCRIPT = r'''

@@ -668,7 +668,9 @@ One job, NVIDIA A100-SXM4-80GB, 13,000 fresh events per pass, batch 1024, median
 The circle and Gauss-Newton fits solve their 3 x 3 systems with partial-pivot elimination written in plain operations
 (`helix._solve3`), not `jnp.linalg.solve`. A library solve is a cuSolver/cuBLAS call that a CUDA graph cannot hold: it
 split the stage's command buffers and ran the helix branch selection on the host, waiting for the device each block.
-The traced pass drops from 98 to 21 command buffers. The fits agree with a pivoted solve to 1e-9 relative in float64.
+In one traced pass on the GPU the command buffers dropped from 98 to 21. `_solve3` agrees with numpy's pivoted solve
+to 1e-9 relative in float64 (2e-3 in float32 on well-conditioned systems); the float64 rate is within the run-to-run
+spread of the row above (33,900-37,500).
 
 The decisions and every packed output array match main bit for bit: 39,000 events x 25 paths in each dtype, on the
 GPU. A narrower scan sums fewer slots, so a single fit can round differently from the full scan (float32: 1e-7
