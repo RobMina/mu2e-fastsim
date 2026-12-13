@@ -662,7 +662,13 @@ One job, NVIDIA A100-SXM4-80GB, 13,000 fresh events per pass, batch 1024, median
 | helices on the GPU | float32 (events/s) | float64 (events/s) |
 |---|---|---|
 | one pair capacity | 31,503 | 27,376 |
-| capacity tiers and scan widths (default) | 35,543 | 37,098 |
+| capacity tiers and scan widths | 35,543 | 37,098 |
+| plus the fit's 3 x 3 solves in plain operations (default) | 39,065 | 36,585 |
+
+The circle and Gauss-Newton fits solve their 3 x 3 systems with partial-pivot elimination written in plain operations
+(`helix._solve3`), not `jnp.linalg.solve`. A library solve is a cuSolver/cuBLAS call that a CUDA graph cannot hold: it
+split the stage's command buffers and ran the helix branch selection on the host, waiting for the device each block.
+The traced pass drops from 98 to 21 command buffers. The fits agree with a pivoted solve to 1e-9 relative in float64.
 
 The decisions match main bit for bit: 39,000 events x 25 paths in each dtype, on the GPU.
 
