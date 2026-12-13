@@ -306,22 +306,22 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
         live = filt & (cl >= 0)
         overflow = jnp.any(live & ((slot >= K) | (cl >= cluster_slots)), -1)
         put = live & (slot < K) & (cl < cluster_slots)
-        S, unit = cluster_slots, cl
+        U, unit = cluster_slots, cl
     else:
         # slot of each filtered hit within its (side, layer)
         slot = jnp.sum(filt[:, None, :] & same_side & same_layer & before, -1)
         overflow = jnp.any(filt & (slot >= K), -1)
         put = filt & (slot < K)
-        S, unit = 2, side
+        U, unit = 2, side
 
     def widths(Kc):
         """Each filtered hit's widened distance from the coincidence combinations (-inf: in none passing), with the
-        slot table [G, S, 4, Kc] -> hit index (H = empty), S the sides or the first-stage clusters. Any Kc at least the
+        slot table [G, U, 4, Kc] -> hit index (H = empty), U the sides or the first-stage clusters. Any Kc at least the
         largest slot count gives the same widths: the further slots are empty, so their combinations fail and add -inf
         to each max."""
-        flat = jnp.where(put, (unit * C.N_LAYERS + layer) * Kc + slot, S * C.N_LAYERS * Kc)
-        tab = jnp.full((Gn, S * C.N_LAYERS * Kc + 1), H, jnp.int64)
-        tab = tab.at[jnp.arange(Gn)[:, None], flat].set(jnp.arange(H)[None, :])[:, :-1].reshape(Gn, S, C.N_LAYERS, Kc)
+        flat = jnp.where(put, (unit * C.N_LAYERS + layer) * Kc + slot, U * C.N_LAYERS * Kc)
+        tab = jnp.full((Gn, U * C.N_LAYERS * Kc + 1), H, jnp.int64)
+        tab = tab.at[jnp.arange(Gn)[:, None], flat].set(jnp.arange(H)[None, :])[:, :-1].reshape(Gn, U, C.N_LAYERS, Kc)
         pad = lambda a, f: jnp.concatenate([a, jnp.full((Gn, 1), f, a.dtype)], 1)
         gi = jnp.arange(Gn)[:, None, None, None]
         sx, sy, st_ = pad(x, 0.0)[gi, tab], pad(y, 0.0)[gi, tab], pad(t, 0.0)[gi, tab]
@@ -329,12 +329,12 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
         if not uniform:
             sdt, slo, shi, smsd, sncl = (pad(a, 0.0)[gi, tab] for a in (cmax_dt, lo_h, hi_h, msd_h, ncl_h))
             snmin, snmax = pad(nmin, 99.0)[gi, tab], pad(nmax, -1.0)[gi, tab]
-        wid = jnp.full((Gn, S, C.N_LAYERS, Kc), -jnp.inf)
+        wid = jnp.full((Gn, U, C.N_LAYERS, Kc), -jnp.inf)
         for layers in (c for n_ in ns for c in combinations(range(C.N_LAYERS), n_)):
             n = len(layers)
 
-            def at(a, p, l):   # slot attribute of layer l on combo axis p: [G, S, 1.., Kc, ..1]
-                shp = [Gn, S] + [1] * n
+            def at(a, p, l):   # slot attribute of layer l on combo axis p: [G, U, 1.., Kc, ..1]
+                shp = [Gn, U] + [1] * n
                 shp[2 + p] = Kc
                 return a[:, :, l, :].reshape(shp)
             X = [at(sx, p, l) for p, l in enumerate(layers)]
@@ -378,9 +378,9 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
                     w = jnp.maximum(w, jnp.where(rank[q] == rank[p] - 1, X[p] - X[q], 0.0))
                 w = jnp.where(ok, jnp.broadcast_to(w, ok.shape), -jnp.inf)
                 axes = tuple(2 + q for q in range(n) if q != p)
-                red = jnp.max(w, axis=axes).reshape(Gn, S, Kc)
+                red = jnp.max(w, axis=axes).reshape(Gn, U, Kc)
                 wid = wid.at[:, :, l, :].max(red)
-        return jnp.where(put, wid.reshape(Gn, -1)[jnp.arange(Gn)[:, None], jnp.minimum(flat, S * C.N_LAYERS * Kc - 1)],
+        return jnp.where(put, wid.reshape(Gn, -1)[jnp.arange(Gn)[:, None], jnp.minimum(flat, U * C.N_LAYERS * Kc - 1)],
                        -jnp.inf)
 
     if k_tiers:   # the smallest slot count holding every filtered hit of this call (see K_TIERS)
