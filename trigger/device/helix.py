@@ -93,12 +93,30 @@ def face_z(cond, geom=TRACKER_GEOM):
     return nom.astype(np.float64)
 
 
+def _solve3(m, r):
+    """m x = r for one 3 x 3 system: Gaussian elimination with partial pivoting (the first largest pivot, as getrf),
+    then back substitution, in plain elementwise ops. jnp.linalg.solve calls the GPU solver libraries (LU and
+    triangular solves), which a CUDA graph cannot hold: each call split the batch's command buffer, and the helix
+    stage's conditional ran on the host, waiting for the device."""
+    for k in range(2):
+        piv = k + jnp.argmax(jnp.abs(m[k:, k]))
+        perm = jnp.arange(3).at[k].set(piv).at[piv].set(k)
+        m, r = m[perm], r[perm]
+        lk = m[k + 1:, k] / m[k, k]
+        m = m.at[k + 1:].add(-lk[:, None] * m[k][None, :])
+        r = r.at[k + 1:].add(-lk * r[k])
+    x2 = r[2] / m[2, 2]
+    x1 = (r[1] - m[1, 2] * x2) / m[1, 1]
+    x0 = (r[0] - m[0, 1] * x1 - m[0, 2] * x2) / m[0, 0]
+    return jnp.stack([x0, x1, x2])
+
+
 def _circle_lsq(x, y, w):
     """Weighted algebraic circle fit x^2+y^2 = 2a x + 2b y + c."""
     A = jnp.stack([2 * x, 2 * y, jnp.ones_like(x)], -1) * jnp.sqrt(w)[:, None]
     b = (x * x + y * y) * jnp.sqrt(w)
     ata = A.T @ A + 1e-9 * jnp.eye(3)
-    sol = jnp.linalg.solve(ata, A.T @ b)
+    sol = _solve3(ata, A.T @ b)
     a, bb, c = sol
     return a, bb, jnp.sqrt(jnp.maximum(c + a * a + bb * bb, 1.0))
 
@@ -152,7 +170,7 @@ def _circle(hit, m0, s):
         J = jnp.stack([-dx / rr, -dy / rr, -jnp.ones_like(rr)], -1)
         wt = jnp.where(sel, 1.0 / rres ** 2, 0.0)
         JtW = J.T * wt
-        step = jnp.linalg.solve(JtW @ J + 1e-6 * jnp.eye(3), -(JtW @ r))
+        step = _solve3(JtW @ J + 1e-6 * jnp.eye(3), -(JtW @ r))
         good = jnp.sum(sel) >= 3
         new = (cx + step[0], cy + step[1], R + step[2])
         return tuple(jnp.where(good, n, o) for n, o in zip(new, (cx, cy, R))), None

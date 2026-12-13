@@ -270,6 +270,35 @@ def test_helix_fit_recovers_parameters():
     assert float(f["nsh"]) == n and float(f["chi2xy"]) < 1e-6
 
 
+def test_helix_solve3_matches_a_pivoted_solve_and_keeps_the_fit_free_of_solver_calls():
+    """helix._solve3 (the fit's 3 x 3 systems in plain ops) agrees with numpy's pivoted LU solve, also where the
+    first column needs a row swap, and the circle fit traces to no LU or triangular-solve call (library calls a CUDA
+    graph cannot hold)."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import helix
+    rng = np.random.default_rng(5)
+    ms = [rng.normal(0, 1, (3, 3)) + 3 * np.eye(3) for _ in range(20)]
+    ms += [np.array([[1e-6, 2.0, 1.0], [3.0, 1.0, 2.0], [1.0, 4.0, 5.0]]),       # row swaps at both steps
+           np.array([[2.0, 1.0, 0.0], [4.0, 1.0, 1.0], [1.0, 3.0, 1e-3]])]
+    # the fit's normal equations: large and small entries side by side (algebraic circle fit, Gauss-Newton)
+    x, y = rng.uniform(-600, 600, 30), rng.uniform(-600, 600, 30)
+    A = np.stack([2 * x, 2 * y, np.ones_like(x)], -1)
+    ms.append(A.T @ A + 1e-9 * np.eye(3))
+    for x64, rtol in ((True, 1e-9), (False, 2e-3)):
+        with jax.enable_x64(x64):
+            for m in ms:
+                r = rng.normal(0, 1, 3)
+                got = np.asarray(jax.jit(helix._solve3)(jnp.asarray(m), jnp.asarray(r)))
+                ref = np.linalg.solve(m, r)
+                np.testing.assert_allclose(got, ref, rtol=rtol, atol=rtol * 1e-3 * np.abs(ref).max())
+    hit = {k: jnp.zeros(8) for k in ("x", "y", "udx", "udy", "uvar", "vvar")}
+    hit.update(uface=jnp.arange(8), nsh=jnp.ones(8, int))
+    s = {"maxrpull": 5.0, "maxdr": 100.0}
+    txt = str(jax.make_jaxpr(lambda h, m: helix._circle(h, m, s))(hit, jnp.ones(8, bool)))
+    assert " lu" not in txt and "triangular_solve" not in txt and "custom_linear_solve" not in txt
+
+
 F32_SCRIPT = r'''
 import sys, numpy as np
 sys.path.insert(0, sys.argv[1])
