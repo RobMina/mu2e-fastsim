@@ -223,7 +223,7 @@ def test_tsdevice_vacuum_step_level_reaches_the_settings(monkeypatch, tmp_path):
             dev.main(base + extra)
     assert seen == [(20.0, 0.0), (20.0, 0.1), (0.0, 0.0), (20.0, 0.0), (0.0, 0.0)]
     assert BA.W1.select("fast").apply_kwargs({}) == {}
-    assert BA.W1.select("fidelity").apply_kwargs({}) == {"vacuum_step": 0.0}
+    assert BA.W1.select("fidelity").apply_kwargs({}) == {"arm": "stock-ds", "vacuum_step": 0.0}
     assert BA.W1.select("default").apply_kwargs({}) == {}
 
 
