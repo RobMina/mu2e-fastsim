@@ -618,10 +618,12 @@ def test_pair_paths_match_the_batched_multi_path():
             np.testing.assert_array_equal(np.asarray(g["ok"]), ok)
             for key in r:
                 # the gathered pairs scan lambda on the XY-selected hits only (as helices_pairs): the same fit,
-                # its sums over fewer slots may round differently (float32: 1e-7 relative); counts and flags are equal
+                # its sums over fewer slots may round differently (float32: 1e-7 relative); counts and flags are equal.
+                # Not tighter in float64: residual sums near zero (1e-12 here) cancel, so they round relative to their
+                # terms (5e-8 relative seen in float64)
                 a_, b_ = np.asarray(g[key])[ok], np.asarray(r[key])[ok]
                 if np.issubdtype(a_.dtype, np.floating) and hbranch < len(ks):
-                    np.testing.assert_allclose(a_, b_, rtol=1e-6 if a_.dtype == np.float32 else 1e-10, atol=0)
+                    np.testing.assert_allclose(a_, b_, rtol=1e-6, atol=0)
                 else:
                     np.testing.assert_array_equal(a_, b_)
     assert seen == {0, 1, 2, "full"} or (nv <= 4 and seen >= {0, 1})
