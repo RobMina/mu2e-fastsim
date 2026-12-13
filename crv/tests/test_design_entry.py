@@ -13,9 +13,13 @@ from crvfastsim.design import device_sample as DS            # noqa: E402
 from crvfastsim.design import fom as F                       # noqa: E402
 from crvfastsim.design import sample as S                    # noqa: E402
 from mu2efastsim import eloss, materials                     # noqa: E402
+from mu2efastsim import precision as dprec                   # noqa: E402
 from mu2efastsim import transport as core_tr                 # noqa: E402
 
 Y_PLANE = 3252.0
+# the same draws evaluated in another program shape (vmapped batches) agree to rounding: positions to ~1e-15 relative
+# in float64, ~1e-6 in float32 (a float32 ulp is 2.4e-4 mm at the plane)
+ROUND = dict(rtol=2e-5, atol=1e-2) if dprec.SINGLE else dict(rtol=1e-12, atol=1e-8)
 
 
 def _geom():
@@ -66,7 +70,7 @@ def test_device_world_matches_host_reference():
     pm = np.maximum(np.sqrt(p0 * np.maximum(pp, 1.0)), 1.0)
     oh, dh, _ = core_tr.msc_to_plane(rng, o, d, pm, Y_PLANE, eloss.radiation_length_mm(materials.AIR), xx0, bxx0, bh)
     od, dd, pd_, ad = ew.device(batch_size=4096).run(o, d, p0, seed=11)
-    np.testing.assert_allclose(od[:, 1], Y_PLANE, atol=1e-6)
+    np.testing.assert_allclose(od[:, 1], Y_PLANE, atol=0.1 if dprec.SINGLE else 1e-6)   # float32: o + s d from 15 m
     assert abs(ad.mean() - alive.mean()) < 5 * np.sqrt(alive.mean() * (1 - alive.mean()) * 2 / len(alive))
     both = alive & ad
     loss_h, loss_d = (p0 - pp)[both], (p0 - pd_)[both]
@@ -154,7 +158,8 @@ def _mock_build(monkeypatch, tmp_path):
 
 
 def test_run_many_is_run():
-    # several runs' batches through the vmapped program (groups of 3, the last one padded) give run's rows exactly
+    # several runs' batches through the vmapped program (groups of 3, the last one padded) give run's rows: the same
+    # survivors, and the same lines and momenta to rounding (XLA evaluates the batched program in another order)
     from crvfastsim.design.entry_jax import EntryTransport
     ew = _prepared()
     dev = EntryTransport(ew.geom, ew.world, batch_size=64, group=3)
@@ -166,14 +171,16 @@ def test_run_many_is_run():
         jobs.append((g[["x", "y", "z"]].to_numpy(), pv / p[:, None], p, 1000 + 3 * k))
     many = dev.run_many(jobs)
     for job, got in zip(jobs, many):
-        for a, b in zip(dev.run(*job), got):
-            np.testing.assert_array_equal(a, b)
+        ref = dev.run(*job)
+        np.testing.assert_array_equal(ref[3], got[3])
+        for a, b in zip(ref[:3], got[:3]):
+            np.testing.assert_allclose(b, a, **ROUND)
     assert any(r[3].any() for r in many) and not all(r[3].all() for r in many if len(r[3]))
 
 
 def test_build_rows_are_the_per_chunk_entry_states(monkeypatch, tmp_path):
     # build preselects every chunk and transports them together (run_many); the sample is the concatenation of
-    # crv_entry_states per chunk with the chunk's own rng, row for row
+    # crv_entry_states per chunk with the chunk's own rng, row for row (the same muons; values to rounding)
     gdml, counters, ew = _mock_build(monkeypatch, tmp_path)
     made = []
 
@@ -189,8 +196,10 @@ def test_build_rows_are_the_per_chunk_entry_states(monkeypatch, tmp_path):
         g["run"], g["subrun"] = 1400, i + 1
         rng = np.random.default_rng(np.random.SeedSequence([4, i, 0x454E54]))
         ref.append(S.crv_entry_states(g, gdml, counters, rng, F.PROXY, backend="jax", prepared=ew))
-    for k in ("origin", "direction", "p", "p_generated", "event_key"):
+    for k in ("p_generated", "event_key"):
         np.testing.assert_array_equal(out[k], np.concatenate([r[k] for r in ref]))
+    for k in ("origin", "direction", "p"):
+        np.testing.assert_allclose(out[k], np.concatenate([r[k] for r in ref]), **ROUND)
     for k in DS._COUNTS:
         assert out[k] == sum(r[k] for r in ref)
     assert len(out["p"]) > 100 and out["n_ranged_out"] > 0

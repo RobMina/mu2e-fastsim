@@ -3,8 +3,8 @@ the overburden by the device stage-C transport (entry_jax), then the CE-like pro
 
 The CRY source runs in chunks of accepted events; each chunk's selected primaries cross to the host once (the existing
 CRY boundary), the preselected muons of all chunks go back to the device together for the world transport
-(EntryTransport.run_many: each chunk keeps its own seed and batch keys, so the rows are those of one transport per
-chunk), and only the proxy muons are kept. The overburden world and its device kernels are built once per process
+(EntryTransport.run_many: each chunk keeps its own seed and batch keys, so the draws are those of one transport per
+chunk; values to rounding), and only the proxy muons are kept. The overburden world and its device kernels are built once per process
 (per GDML, counters and batch size) and reused by later builds.
 entry_compare compares two such samples (or a device sample with the host one) per generated CRY event and per live
 second; merge joins independent shards (distinct seeds and runs) into one sample.

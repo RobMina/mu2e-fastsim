@@ -6,7 +6,8 @@ closed on them); EntryTransport.substituted lists them. Host code pads the prese
 each batch runs as one jitted program in the device float (mu2efastsim.precision) and returns (origin, direction on the plane, |p| at the plane, survived?). RNG: threefry keys
 folded by batch index, so a sample is reproducible for a fixed seed, batch size and runtime; not the host RNG stream.
 run_many carries the batches of several runs (each with its own seed) through one vmapped program per group of
-batches: the world steps are latency-bound, so the batches of a whole sample share them; each batch keeps run's key.
+batches: the world steps are latency-bound, so the batches of a whole sample share them. Each batch keeps run's key,
+so the draws are run's; the batched program rounds differently (~1e-15 relative in float64, ~1e-6 in float32).
 """
 from __future__ import annotations
 
@@ -94,9 +95,9 @@ class EntryTransport:
         return tuple(out)
 
     def run_many(self, jobs):
-        """[run(o, d, p, seed) for (o, d, p, seed) in jobs], the same rows: every job's batches, keyed as run keys them
+        """[run(o, d, p, seed) for (o, d, p, seed) in jobs] with run's draws: every job's batches, keyed as run keys them
         (seed, batch index), go through one vmapped program per group of `group` batches (a short last group is padded
-        with inactive batches, so one program shape serves every call)."""
+        with inactive batches, so one program shape serves every call). Values agree with run's to rounding."""
         b, g = self.batch_size, self.group
         lines, outs, items = [], [], []      # items: (job, start, m, key data); batches padded one group at a time
         for j, (o, d, p, seed) in enumerate(jobs):
