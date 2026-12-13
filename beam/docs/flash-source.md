@@ -1,9 +1,9 @@
 # Opt-in slab bremsstrahlung source
 
 `beamfastsim.flash_source_jax.slab_source` collects the core
-`lane_step_photons` records into a fixed per-parent buffer on the device. It
-requires a core checkout providing that API. It does not change the CE or beam
-transport defaults.
+`lane_step_photons` records into a fixed per-parent buffer on the device. The code
+is hep-simkernels' `hepsimkernels.photon_source_jax` (re-exported under this name).
+It does not change the CE or beam transport defaults.
 
 ```python
 import jax

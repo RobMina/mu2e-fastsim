@@ -70,7 +70,9 @@ def run(args):
     dev = jt.DeviceTransport(geom, world, ab, batch_size=args.batch_size, range_out=args.range_out)
     edges = {"y": sl.Y_EDGES, "z": sl.Z_EDGES}
     sh._GEOM.update(geom=geom, grp=sl.bar_table(geom).grp.to_numpy())
-    code_paths = [Path(nt.__file__), Path(jt.__file__), Path(jt.__file__).with_name("range_out_jax.py")]
+    from mu2efastsim import transport as core_tr, transport_jax as core_tj   # range-out kernel and tables (hep-simkernels)
+    code_paths = [Path(nt.__file__), Path(jt.__file__), Path(jt.__file__).with_name("range_out_jax.py"),
+                  Path(core_tr.__file__), Path(core_tj.__file__)]
     hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in code_paths}
     result = dict(devices=[str(d) for d in jax.devices()], batch_size=args.batch_size, range_out=args.range_out, hashes=hashes, shards={},
                   timing_note="Synchronized wall times; cold includes compilation; warm reuses prepared geometry.")

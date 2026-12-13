@@ -27,6 +27,8 @@ import sys
 import tempfile
 
 import numpy as np
+from mu2efastsim.paired import clustered_counts
+from mu2efastsim.stats import chi2_errors
 
 CUT_SET = "run1a_v01"
 P_WINDOW = (90.0, 130.0)
@@ -93,36 +95,20 @@ def score(files, analysis_mcp: str, python: str = sys.executable, cut_set: str =
 
 def binned(x, rate_w, group, edges) -> tuple[np.ndarray, np.ndarray]:
     """Weighted rate per bin and its error: the weights of one family group add first (copies of one source event
-    are correlated), as the scorer's own count errors."""
+    are correlated), as the scorer's own count errors (hepsimbench.paired.clustered_counts with weights)."""
     x, w, g = np.asarray(x, float), np.asarray(rate_w, float), np.asarray(group, np.int64)
     b = np.digitize(x, edges) - 1
     ok = (b >= 0) & (b < len(edges) - 1)
-    rate = np.bincount(b[ok], weights=w[ok], minlength=len(edges) - 1)
-    if not ok.any():
-        return rate, np.zeros_like(rate)
-    _, gi = np.unique(np.stack([b[ok], g[ok]], axis=1), axis=0, return_inverse=True)
-    gi = gi.reshape(-1)
-    per = np.bincount(gi, weights=w[ok])
-    gbin = np.zeros(len(per), np.int64)
-    gbin[gi] = b[ok]
-    err = np.sqrt(np.bincount(gbin, weights=per**2, minlength=len(edges) - 1))
-    return rate, err
+    dense = np.unique(g[ok], return_inverse=True)[1].reshape(-1)
+    rate, w2 = clustered_counts(dense, b[ok], len(edges) - 1, weights=w[ok])
+    return rate, np.sqrt(w2)
 
 
 def compare_hist(a, ea, b, eb, shape: bool) -> dict:
     """chi2 of two binned rates (shape: each normalised to 1 first, an approximate error that ignores the
-    normalisation's correlation), over bins where either is non-zero."""
-    a, ea, b, eb = (np.asarray(v, float) for v in (a, ea, b, eb))
-    if shape:
-        sa, sb = a.sum(), b.sum()
-        if sa <= 0 or sb <= 0:
-            return {"chi2": float("nan"), "ndf": 0}
-        a, ea, b, eb = a / sa, ea / sa, b / sb, eb / sb
-    var = ea**2 + eb**2
-    use = var > 0
-    chi2 = float(((a - b)[use] ** 2 / var[use]).sum())
-    ndf = int(use.sum()) - (1 if shape else 0)
-    return {"chi2": chi2, "ndf": max(ndf, 0)}
+    normalisation's correlation), over bins where either is non-zero (hepsimbench.stats.chi2_errors)."""
+    chi2, ndf = chi2_errors(a, ea, b, eb, shape=shape)
+    return {"chi2": chi2, "ndf": ndf}
 
 
 def compare(fast: dict, ref: dict, p_edges=P_EDGES, t_bins: int = T_BINS) -> dict:
