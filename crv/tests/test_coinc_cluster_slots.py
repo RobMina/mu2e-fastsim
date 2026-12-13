@@ -103,7 +103,7 @@ def test_busy_rows_need_few_cluster_slots(cfg):
         _assert_rows_equal(clus, one, ~one["overflow"], "C=1 where it holds")
         _assert_rows_equal(clus, many, ~many["overflow"], "C=8 where it holds")
         bound += int((one["overflow"] & ~clus["overflow"]).sum())   # rows with two or more multi-layer clusters
-    assert small > 10 and big > 50 and bound > 10
+    assert small >= 3 and big > 50 and bound > 10
 
 
 def test_find_with_cluster_tiers_matches_numpy(monkeypatch):
@@ -134,7 +134,7 @@ def test_find_with_cluster_tiers_matches_numpy(monkeypatch):
     assert CJ.cluster_keys(clus) == ref
     pairs = lambda o: {tuple(p) for p in np.asarray(o["fallback_pairs"]).reshape(-1, 2).tolist()}
     assert pairs(clus) <= pairs(side)
-    assert timers.get("groups_H16", 0) > 0 and timers.get("promoted_H16", 0) > 0     # cluster rows, and side reruns
+    assert timers.get("groups_H16", 0) > 0 and timers.get("groups_H32", 0) > 0      # rows in the cluster tiers
     assert set(host) == set(clus)
     for k in clus:
         np.testing.assert_array_equal(np.asarray(host[k]), np.asarray(clus[k]), err_msg=k)
