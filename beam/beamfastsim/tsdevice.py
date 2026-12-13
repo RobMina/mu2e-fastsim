@@ -925,6 +925,10 @@ def main(argv=None):
         ap.error(str(e))
     if a.arm == "stock-ds":
         selection.set_effective("ts_transport", "stock_ds_entrance", "--arm stock-ds")
+    if a.vacuum_step <= a.step:      # the vacuum step only runs when it is longer than the step
+        selection.set_effective("ts_vacuum_step", "fixed", "--vacuum-step <= --step")
+    elif a.vacuum_turn_cap > 0:
+        selection.set_effective("ts_vacuum_step", "long", "--vacuum-turn-cap > 0")
     t0 = time.perf_counter()
     chain = load_chain(a.gdml, a.field_config, a.offline_root, a.maps, a.ds_geom, a.ds_offline_root or a.offline_root,
                        a.ds_map, Settings(step_mm=a.step, vacuum_step_mm=a.vacuum_step,

@@ -151,7 +151,7 @@ def test_vacuum_step_keeps_the_material_steps():
 def test_vacuum_turn_cap_is_the_long_level():
     """In a field the default vacuum step is capped by the 0.25 mm sagitta only (sqrt(8 R 0.25) = 16.3 mm at
     R = 133 mm), level long also at 0.1 rad of turning (13.3 mm): both reach the plane exactly, the default in the
-    fewest steps."""
+    fewest steps. No step is longer than its level's cap."""
     field = Axial(40.0 / (ehelix.K * 133.0))           # R = 133 mm for 40 MeV/c
     runs = {name: _run(Tube(), 13, 40.0, n=20, field=field, settings=dev.Settings(step_mm=7.0, **kw))
             for name, kw in (("sagitta", {}), ("long", dict(vacuum_turn_cap=0.1)), ("fixed", dict(vacuum_step_mm=0.0)))}
@@ -161,6 +161,9 @@ def test_vacuum_turn_cap_is_the_long_level():
         assert ds.sum() >= 19, name                     # a rare decay in flight is allowed
         np.testing.assert_allclose(np.asarray(out.x)[ds], np.tile([-100, 0, 100], (ds.sum(), 1)), atol=1e-9)
         steps[name] = np.asarray(out.steps)[ds]
+        if name != "fixed":
+            cap = np.sqrt(8 * 133.0 * 0.25) if name == "sagitta" else 13.3
+            assert np.all(steps[name] * (cap + 0.01) >= np.asarray(out.path)[ds]), name
     assert np.max(steps["sagitta"]) < np.min(steps["long"])
     assert np.max(steps["long"]) < np.min(steps["fixed"])
 
