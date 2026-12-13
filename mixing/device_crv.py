@@ -527,6 +527,8 @@ class Adapter:
             mask = p["mask"] & (a["stype"][ch] == stype)
             if self.fcfg.ignore_secondary_pulses:
                 mask &= p["seq"] == 0
+            if getattr(self.fcfg, "ignore_reflected_pulses", False):   # CrvCoincidenceFinder ignoreReflectedPulses
+                mask &= ~p["reflected"]
             counts = jnp.zeros(B, jnp.int64).at[p["ev"]].add(mask.astype(jnp.int64))
             start = jnp.cumsum(counts) - counts
             rank = jnp.cumsum(mask) - 1 - start[p["ev"]]
@@ -581,6 +583,8 @@ class Adapter:
             mask = p["mask"] & (a["stype"][ch] == stype)
             if self.fcfg.ignore_secondary_pulses:
                 mask &= p["seq"] == 0
+            if getattr(self.fcfg, "ignore_reflected_pulses", False):   # CrvCoincidenceFinder ignoreReflectedPulses
+                mask &= ~p["reflected"]
             counts = jnp.zeros(B, jnp.int64).at[p["ev"]].add(mask.astype(jnp.int64))
             start = jnp.cumsum(counts) - counts
             rank = jnp.cumsum(mask) - 1 - start[p["ev"]]

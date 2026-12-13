@@ -251,7 +251,7 @@ def test_coincidence_packing_matches_independent_numpy(setup):
                   bar=np.array([0, 1, 2, 3, 0, 1, 2, 3, 0, 0]), sipm=np.array([0] * 8 + [1, 0]),
                   seq=np.zeros(10, int), idx=np.array([0, 1, 2, 3, 0, 1, 2, 3, 4, 0]),
                   time=np.array([300., 302., 304., 306., 700., 702., 704., 706., 701., 0.]),
-                  pe=np.full(10, 12.))
+                  pe=np.full(10, 12.), reflected=np.zeros(10, bool))
     out, errors = run(model.clusters, pulses, timing, model.assets)
     assert not any(errors.values())
     geometry = CO.sector_geom(setup[0], setup[3])
@@ -286,7 +286,38 @@ def _pulses_per_event(events):
             ev.append(e); bar.append(j % 4); sipm.append((j // 4) % 2); idx.append(j); time.append(300. + 400. * e + 2. * j)
     n = len(ev) + 1     # one dead entry
     return dict(mask=np.r_[np.ones(len(ev), bool), False], ev=np.r_[ev, 0], bar=np.r_[bar, 0], sipm=np.r_[sipm, 0],
-                seq=np.zeros(n, int), idx=np.r_[idx, 0], time=np.r_[time, 0.], pe=np.full(n, 12.))
+                seq=np.zeros(n, int), idx=np.r_[idx, 0], time=np.r_[time, 0.], pe=np.full(n, 12.),
+                reflected=np.zeros(n, bool))
+
+
+@pytest.mark.parametrize("tiers", [None, [[2, 6], [2, 8]]])
+def test_coincidence_drops_reflected_pulses(setup, tiers):
+    """ignoreReflectedPulses (Offline v13_52_00, SimJob MDC2025bj): flagged pulses are not hits, in the single hit
+    buffer and in coinc_tiers rows; the clusters are those of coinc.find_event on the same flags."""
+    events = [5, 7, 6]
+    _, timing = inputs(events=len(events))
+    pulses = _pulses_per_event(events)
+    pulses["reflected"][[4, 9, 16]] = True                 # the bar-0 side-1 pulse of each event
+    caps = capacity(**({"coinc_hits": 16} if tiers is None else {"coinc_hits": 4, "coinc_tiers": tiers}))
+    total = {}
+    for ignore in (True, False):
+        cfg = replace(setup[2], finder=replace(setup[2].finder or CO.FinderConfig(), ignore_reflected_pulses=ignore))
+        model = adapter(setup, caps, cfg=cfg)
+        out, errors = run(model.clusters, pulses, timing, model.assets)
+        assert not any(errors.values()), errors
+        geometry = CO.sector_geom(setup[0], setup[3])
+        expected = []
+        for ev in range(len(events)):
+            selected = pulses["mask"] & (pulses["ev"] == ev)
+            p = {k: v[selected] for k, v in pulses.items() if k not in ("mask", "ev")}
+            expected.extend((ev, c) for c in CO.find_event(p, geometry, setup[1].status, model.fcfg))
+        keep = np.flatnonzero(out["mask"])
+        assert len(keep) == len(expected) > 0
+        for row, (ev, c) in zip(keep, expected):
+            assert out["ev"][row] == ev
+            np.testing.assert_allclose(out["pe"][row], c["pe"], rtol=2e-6)
+        total[ignore] = float(np.asarray(out["pe"])[keep].sum())
+    assert total[True] < total[False]
 
 
 def test_coincidence_tiers_equal_one_wide_buffer(setup):
