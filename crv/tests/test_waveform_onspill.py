@@ -9,12 +9,15 @@ jax = pytest.importorskip("jax")
 import jax.numpy as jnp
 from jax import lax
 
+from crvfastsim.reco import waveform as WFM
 from crvfastsim.reco import waveform_jax as J
-from crvfastsim.reco.waveform import WaveformConfig
+from crvfastsim.reco.waveform import WAVEFORM_V13_41
 from mu2efastsim import precision as dprec
 
 PERIOD = J.PERIOD
-CFG = replace(WaveformConfig(), min_voltage=0.5, single_pe_precision=PERIOD)
+# the Offline v13_41_00 front end (start one period before the first charge, no end cap): the stock-scan tests below
+# count samples from that start
+CFG = replace(WAVEFORM_V13_41, min_voltage=0.5, single_pe_precision=PERIOD)
 
 
 def dense_args(values, t_start, *, n=None, keep=None, noise=0.0):
@@ -172,12 +175,11 @@ def test_default_is_bitwise_legacy_with_seeded_noise(noise):
 
 def test_bucketed_synth_forwards_stock_gate(monkeypatch):
     from crvfastsim.reco import cli, waveform
-    monkeypatch.setattr(J, "single_pe_template", lambda *unused: np.ones(7))
+    # pack and cluster_layout read the template through waveform.template: the same test template for both paths
+    monkeypatch.setattr(waveform, "single_pe_template", lambda *unused: np.ones(7))
     cfg = replace(CFG, single_pe_max_time=7 * PERIOD)
     q = {"row": np.array([0]), "time": np.array([187.5]), "charge": np.array([cfg.single_pe_reference_charge])}
     stock = cli._synth_jax_bucketed(J, q, np.array([0.]), cfg, window=(200., 1500.), stock_scan=True)
-    # Supply the same test template to the NumPy reference as to the device path.
-    monkeypatch.setattr(waveform, "single_pe_template", lambda *unused: np.ones(7))
     reference = waveform.synthesize(q["row"], q["time"], q["charge"], np.array([0.]), cfg, window=(200., 1500.))
     for key in ("chan", "starttdc", "adc"):
         np.testing.assert_array_equal(stock[key], reference[key])
@@ -188,7 +190,7 @@ def test_bucketed_synth_forwards_stock_gate(monkeypatch):
 
 @pytest.mark.slow
 def test_synthesize_forwards_window_only_when_opted_in(monkeypatch):
-    monkeypatch.setattr(J, "single_pe_template", lambda *unused: np.ones(7))
+    monkeypatch.setattr(WFM, "single_pe_template", lambda *unused: np.ones(7))
     cfg = replace(CFG, single_pe_max_time=7 * PERIOD)
     args = (np.array([0]), np.array([187.5]), np.array([cfg.single_pe_reference_charge]), np.array([0.0]))
     default = J.synthesize(*args, cfg=cfg, window=(200.0, 1500.0))

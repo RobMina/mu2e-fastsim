@@ -38,7 +38,7 @@ def template():
         try:
             return Path(find_counters(WaveformConfig().single_pe_file))
         except FileNotFoundError:
-            pytest.skip("public singlePEWaveform_v3.txt unavailable; set MU2E_SEARCH_PATH")
+            pytest.skip("public singlePEWaveform_v4.txt (Offline v13_52_00) unavailable; set MU2E_SEARCH_PATH")
 
 
 def test_truth_identity_join_sparse_keys_and_missing():

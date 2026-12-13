@@ -24,10 +24,11 @@ import awkward as ak
 import numpy as np
 import uproot
 
-from crvfastsim import chain, geometry, readout, tables
+from crvfastsim import chain, geometry, readout, runconfig, tables
 from crvfastsim.validation import v2compare as V2
 from crvfastsim.reco import coinc as C
-from crvfastsim.reco import pulsefit
+from crvfastsim.reco import pulsefit, waveform
+from crvfastsim.response import photons as PH
 
 FLAG_BITS = {"failed": 0, "zerondf": 3}        # CrvRecoPulseFlagEnums failedFit, zeroNdf
 
@@ -95,7 +96,7 @@ def fast_reco(D, cond, geom, ccfg, rcfg=None, fcfg=None):
     hi = np.r_[lo[1:], len(pev)]
     for e, a, b in zip(ue, lo, hi):
         p = dict(idx=pidx[a:b], bar=pulses["bar"][a:b], sipm=pulses["sipm"][a:b], time=P["time"][a:b],
-                 pe=P["pe"][a:b], seq=P["seq"][a:b])
+                 pe=P["pe"][a:b], seq=P["seq"][a:b], reflected=P["reflected"][a:b])
         for j, r in enumerate(C.find_event(p, G, status, fcfg)):
             pos = np.asarray(r["pos"], float)
             for k, v in (("ev", e), ("idx", j), ("sectortype", r["sectortype"]), ("start", r["start"]),
@@ -174,8 +175,11 @@ def write(path, run, D, pulses=None, cl=None, events=None):
 
 
 def configure(*, calib=None, deviation=None, counters=None, window="offspill", jax=False, noise=True,
-              no_opposite_side=False):
-    """Return (geometry, counters_cfg, conditions, chain_config) of the extracted chain."""
+              no_opposite_side=False, offline_model=runconfig.OFFLINE_MODELS[0]):
+    """Return (geometry, counters_cfg, conditions, chain_config) of the extracted chain. offline_model: the stock CRV
+    model (runconfig.OFFLINE_MODELS) of the waveform, pulse-reco, finder and NaN-step settings."""
+    if offline_model not in runconfig.OFFLINE_MODELS:
+        raise ValueError(f"offline_model must be one of {runconfig.OFFLINE_MODELS}")
     if window not in ("offspill", "onspill"):
         raise ValueError("window must be offspill or onspill")
     if not calib:
@@ -184,8 +188,12 @@ def configure(*, calib=None, deviation=None, counters=None, window="offspill", j
     geom = geometry.from_offline_config(cpath)
     ccfg = geometry.parse_simpleconfig(open(cpath).read())
     cond = readout.apply(chain.Conditions.from_csv(calib, deviation), geom, ccfg)
-    finder = dataclasses.replace(C.FinderConfig(), add_opposite_side_pulses=not no_opposite_side)
-    cfg = chain.ChainConfig(jax=jax, noise=noise, finder=finder)
+    finder = dataclasses.replace(C.FINDER_MODELS[offline_model], add_opposite_side_pulses=not no_opposite_side)
+    response = dataclasses.replace(chain.ChainConfig().response,
+                                   nan_end_time=PH.NAN_END_TIME_MODELS[offline_model])
+    models = {} if offline_model == runconfig.OFFLINE_MODELS[0] else dict(
+        waveform=waveform.WAVEFORM_MODELS[offline_model], pulse_reco=pulsefit.RECO_MODELS[offline_model])
+    cfg = chain.ChainConfig(jax=jax, noise=noise, finder=finder, response=response, **models)
     if window == "onspill":
         cfg = dataclasses.replace(cfg, window=(200.0, 1500.0))
     return geom, ccfg, cond, cfg
@@ -206,10 +214,14 @@ def main():
     ap.add_argument("--run", type=int, default=1400)
     ap.add_argument("--counters", default=None)
     ap.add_argument("--no-opposite-side", action="store_true", help="finder without addOppositeSidePulses (control)")
+    ap.add_argument("--offline-model", choices=runconfig.OFFLINE_MODELS, default=runconfig.OFFLINE_MODELS[0],
+                    help="stock CRV model of the reference: v13_52_00 = Offline v13_52_00 (SimJob MDC2025bj), "
+                         "v13_41_00 = the earlier model (v3 template, no ringing subtraction or reflected-pulse cut)")
     a = ap.parse_args()
     try:
         geom, ccfg, cond, cfg = configure(calib=a.calib, deviation=a.deviation, counters=a.counters, window=a.window,
-                                          jax=a.jax, noise=not a.no_noise, no_opposite_side=a.no_opposite_side)
+                                          jax=a.jax, noise=not a.no_noise, no_opposite_side=a.no_opposite_side,
+                                          offline_model=a.offline_model)
     except ValueError as e:
         ap.error(str(e))
     fcfg = cfg.finder
@@ -219,7 +231,7 @@ def main():
     if a.stage == "reco":
         D = stock_digis(a.inp)
         run = D.pop("run")
-        pulses, cl = fast_reco(D, cond, geom, ccfg, fcfg=fcfg)
+        pulses, cl = fast_reco(D, cond, geom, ccfg, rcfg=cfg.pulse_reco, fcfg=fcfg)   # None = the default model
         with uproot.open(a.inp) as f:
             e = f["crvdump/events"].arrays(["subrun", "event"], library="np")
         events = (e["subrun"].astype(np.int64) << 20) | e["event"].astype(np.int64)
@@ -241,7 +253,9 @@ def main():
         D = fast_digis(steps, parts, geom, cond, cfg, rng, key, tabs, pmap)
         pulses = cl = None
         if a.stage == "chain":
-            pulses, cl = fast_reco(D, cond, geom, ccfg, fcfg=fcfg)
+            rcfg = pulsefit.check_mc_waveform(cfg.pulse_reco or pulsefit.RecoConfig(),
+                                              (cfg.waveform or waveform.WaveformConfig()).single_pe_file)
+            pulses, cl = fast_reco(D, cond, geom, ccfg, rcfg=rcfg, fcfg=fcfg)
         write(a.out, run, D, pulses, cl, chain.event_key(steps))
     print(f"wrote {a.out}")
 

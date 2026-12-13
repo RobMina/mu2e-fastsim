@@ -56,7 +56,8 @@ class DesignResponse:
     p_ref: float = 1000.0         # MeV/c: momentum of the reference chord (its dE/dx is divided out)
     pe_scale: float = 1.0         # pulse PE scale (calibrated at the nominal design against the full chain)
     zs_pe: float = 5.5            # PE per SiPM pulse below which it is zero-suppressed: minVoltage 27.5 mV / the 1PE
-                                  # template peak 4.99 mV (CRVResponse prolog_v12, singlePEWaveform_v3, stretch 1.047)
+                                  # template peak 4.99 mV (CRVResponse prolog_v12, singlePEWaveform_v3, stretch 1.047);
+                                  # Offline v13_52_00 (SimJob MDC2025bj, v4 template, 31 mV) keeps 5.5 PE by design
     sipms_per_end: int = 2        # the PE of an end is shared binomially by its SiPMs (one per fiber)
     t_offset: float = 0.0         # ns: reconstructed pulse time minus mean photon arrival (calibrated likewise)
     window: tuple = (200.0, 1500.0)   # digitisation window in the bunch, as onspill (stock 200-1500 ns)

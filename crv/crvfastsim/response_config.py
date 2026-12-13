@@ -46,7 +46,12 @@ FIELDS = {
         **fields('ADC', 'conditions', 'pedestal', minimum=0, maximum=4095),
         **fields('ADC', 'asset_dependent_design', 'min_adc max_adc', kind='integer', fixed=True),
         **fields('count', 'asset_dependent_design', 'samples_zs', kind='integer', fixed=True),
-        'single_pe_file': Field('path', 'asset', kind='path')},
+        'single_pe_file': Field('path', 'asset', kind='path'),
+        # Offline v13_52_00 (SimJob MDC2025bj): template height scale, and the algorithm of the release
+        **fields('1', 'calibration', 'single_pe_scale', minimum=0, positive=True),
+        **fields('1', 'stock_compatibility', 'template_about_peak window_prefilter template_lockstep', kind='boolean',
+                 fixed=True),
+        **fields('count', 'stock_compatibility', 'lead_periods end_cap_samples', kind='integer', fixed=True)},
     'pulse_reco': {
         **fields('ADC', 'reconstruction', 'min_adc_difference', minimum=0, positive=True),
         **fields('ADC', 'reconstruction', 'pedestal_undershoot_threshold', minimum=0),
@@ -58,7 +63,11 @@ FIELDS = {
         **fields('1', 'stock_compatibility', 'time_offset_scale', fixed=True),
         **fields('count', 'numerical', 'max_pulses lm_iterations', kind='integer', fixed=True),
         **fields('1', 'numerical', 'limit_tolerance', fixed=True),
-        **fields('ADC', 'numerical', 'knife_edge_adc', fixed=True)},
+        **fields('ADC', 'numerical', 'knife_edge_adc', fixed=True),
+        **fields('1', 'stock_compatibility', 'remove_ringing_artifacts', kind='boolean', fixed=True),
+        **fields('1', 'reconstruction', 'ringing_height_scale ringing_beta_scale reflected_max_height_ratio',
+                 fixed=True),
+        **fields('ns', 'reconstruction', 'ringing_time_shift reflected_min_dt reflected_max_dt', fixed=True)},
     'finder': {
         **fields('mm/ns', 'reconstruction', 'fiber_signal_speed', minimum=0, positive=True),
         **fields('ns', 'reconstruction', 'max_time_interval', minimum=0, positive=True),
@@ -66,6 +75,7 @@ FIELDS = {
         'compensate_status_bits': Field('bit index', 'stock_compatibility', kind='array', fixed=True),
         'ignore_secondary_pulses': Field('1', 'stock_compatibility', kind='boolean', fixed=True),
         'add_opposite_side_pulses': Field('1', 'stock_compatibility', kind='boolean'),
+        'ignore_reflected_pulses': Field('1', 'stock_compatibility', kind='boolean', fixed=True),
         'big_cluster_threshold': Field('count', 'numerical', kind='integer', fixed=True)},
     'timing': {
         'window': Field('ns', 'scenario', kind='array', fixed=True),

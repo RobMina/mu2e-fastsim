@@ -10,6 +10,8 @@ git pull -q --ff-only && git submodule update -q --init --recursive; git log -1 
 D=$E/offline_data/Offline/CRVResponse/data; mkdir -p $D
 [ -s $D/singlePEWaveform_v3.txt ] || curl -s -o $D/singlePEWaveform_v3.txt \
   https://raw.githubusercontent.com/Mu2e/Offline/main/CRVResponse/data/singlePEWaveform_v3.txt
+[ -s $D/singlePEWaveform_v4.txt ] || curl -s -o $D/singlePEWaveform_v4.txt \
+  https://raw.githubusercontent.com/Mu2e/Offline/v13_52_00/CRVResponse/data/singlePEWaveform_v4.txt
 G=$E/offline_data/Offline/Mu2eG4/geom; mkdir -p $G
 [ -s $G/crv_counters_extracted_v04.txt ] || curl -s -o $G/crv_counters_extracted_v04.txt \
   https://raw.githubusercontent.com/Mu2e/Offline/main/Mu2eG4/geom/crv_counters_extracted_v04.txt

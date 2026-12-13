@@ -104,6 +104,10 @@ class RunConfig:
     asset_pins: str = ""              # pinned optical asset set (response.lookup.PIN_SET: lookup tables and photon map by
                                       # content hash, configs/assets_<set>.json); "" = not pinned (loads are recorded
                                       # as unpinned)
+    offline_model: str = "v13_52_00"  # stock CRV model (OFFLINE_MODELS): "v13_52_00" = Offline v13_52_00 (SimJob
+                                      # MDC2025bj: singlePEWaveform_v4, ringing subtraction, reflected-pulse cut,
+                                      # NaN step end time -> start time); "v13_41_00" = the earlier model (v3 template,
+                                      # none of these), the stock reference of the Run 1A and MDC2020 validations
 
     def counters_path(self):
         from . import geometry
@@ -129,10 +133,11 @@ class RunConfig:
 
     def response(self):
         return dataclasses.replace(PH.ResponseConfig(), sectors=dict(self.sectors),
-                                   photon_yield_scale=self.photon_yield_scale)
+                                   photon_yield_scale=self.photon_yield_scale,
+                                   nan_end_time=PH.NAN_END_TIME_MODELS[self.offline_model])
 
     def finder(self):
-        return dataclasses.replace(C.FinderConfig(), cuts=dict(self.cuts),
+        return dataclasses.replace(C.FINDER_MODELS[self.offline_model], cuts=dict(self.cuts),
                                    ignore_secondary_pulses=self.ignore_secondary_pulses,
                                    add_opposite_side_pulses=self.add_opposite_side_pulses)
 
@@ -163,8 +168,14 @@ class RunConfig:
         return dataclasses.replace(SI.SiPMConfig(), pixel_id=self.sipm_pixel_id)
 
     def chain_config(self, **kw):
+        """ChainConfig of this run configuration; the waveform and pulse-reco settings of offline_model (left None,
+        i.e. the defaults, for the default model)."""
         from . import chain
+        from .reco import pulsefit, waveform
         kw.setdefault("feb_phase_key", self.feb_phase_key)
+        if self.offline_model != OFFLINE_MODELS[0]:
+            kw.setdefault("waveform", waveform.WAVEFORM_MODELS[self.offline_model])
+            kw.setdefault("pulse_reco", pulsefit.RECO_MODELS[self.offline_model])
         return chain.ChainConfig(response=self.response(), finder=self.finder(), sipm=self.sipm(), window=self.window,
                                  **kw)
 
@@ -198,7 +209,7 @@ RUN1A_V01 = RunConfig(
     RUN1A_SECTORS, 0.90, RUN1A_CUTS, False, ONSPILL_WINDOW, lib_group={"T1": "EX", "T2": "EX"}, showers=False,
     delta_cut_mev=0.361, below_world=True,
     geom_text="Offline/Mu2eG4/geom/geom_run1_a.txt", conditions="run1a_v01", sipm_pixel_id="truncate",
-    feb_phase_key="feb", asset_pins="crvconditions_v6_0")
+    feb_phase_key="feb", asset_pins="crvconditions_v6_0", offline_model="v13_41_00")
 # the Run 1A stock reference is Offline v13_41_00 (CRV1/W5 V-series): its SiPM pixel ids are truncated (7e72638); with
 # lrint the fast SiPM saturated less, +0.25 % cluster PE on the same Geant4 steps, rising to +1 % above 200 PE per SiPM
 # Run 1B: the CRV and everything above it (building, hatch blocks) are Run 1A's; the relocated tracker and DS2 are inside
@@ -230,9 +241,11 @@ RUN2_V09 = RunConfig(
     "run2_v09", "Offline/Mu2eG4/geom/crv_counters_v09.txt", f"{GEOM_DIR}/mu2e_run2_v10.gdml",
     RUN2_V09_SECTORS, 0.91, RUN2_V09_CUTS, False, ONSPILL_WINDOW, lib_group={n: "EX" for n in RUN2_V09_SECTORS},
     showers=False, delta_cut_mev=0.361, below_world=True, below_margin=20000.0,
-    geom_text="Offline/Mu2eG4/geom/geom_2021_PhaseI_v03.txt", feb_phase_key="feb")   # gdml: no v09 export; the
+    geom_text="Offline/Mu2eG4/geom/geom_2021_PhaseI_v03.txt", feb_phase_key="feb",
+    offline_model="v13_41_00")   # gdml: no v09 export; the
     # deadtime chain starts from recorded steps and never transports
 
+OFFLINE_MODELS = ("v13_52_00", "v13_41_00")
 REGISTRY = {rc.name: rc for rc in (EXTRACTED_V04, RUN1A_V01, RUN1B_V01, RUN2_V10, RUN2_V09)}
 DEFAULT = "extracted_v04"
 

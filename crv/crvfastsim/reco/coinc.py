@@ -1,7 +1,8 @@
-"""CRV coincidence finder: a port of Offline CRVReco CrvCoincidenceFinder (v13_39_00 = main 2026-10-16).
+"""CRV coincidence finder: a port of Offline CRVReco CrvCoincidenceFinder (Offline v13_52_00, SimJob MDC2025bj).
 
 Per event and sector type (EX, T1, T2, taggers):
-  1. hits = reco pulses (secondary pulses dropped if ignoreSecondaryPulses); time += fiber-length correction to the
+  1. hits = reco pulses (secondary pulses dropped if ignoreSecondaryPulses, reflected-pulse candidates if
+     ignoreReflectedPulses: the pulses dict's optional "reflected" flags); time += fiber-length correction to the
      sector type's outermost readout end; PE doubled if the other SiPM on the same counter end has a compensate status
   2. filterHits per readout side: keep a hit if (same counter + one adjacent counter, same layer, |dt| <=
      maxTimeDifferenceAdjacentPulses) sum >= PEthreshold
@@ -15,7 +16,11 @@ Per event and sector type (EX, T1, T2, taggers):
      4-layer only
   5. findClusters on the coincidence hits of both sides (opposite sides get + 2*halfLength/fiberSpeed)
   6. addOppositeSidePulses: attach filtered first pulses on missing opposite counter ends
-  7. clusterProperties: PE sum, PE-weighted position, layers, slope, side PEs/times, hit time and position
+  7. clusterProperties: PE sum, PE-weighted position, layers, slope, side PEs/times, hit time and position, and the
+     side time ranges shifted to the hit time (startTimeAdjusted / endTimeAdjusted, widened by the half length when
+     the hit position is not calculated)
+FINDER_V13_41 is the earlier model (Offline v13_41_00, the reference of the Run 1A W5/W6 and MDC2020 deadtime
+validations): timeOffset 34.5 ns and no reflected-pulse cut (the adjusted times are computed in both).
 This module is the reference implementation in numpy (loops over events and the few hits per sector; the event loop
 is the parallel axis of the JAX twin). Output: one row per cluster with the pulse indices it contains.
 """
@@ -72,12 +77,27 @@ EXTRACTED_V04 = {
 class FinderConfig:
     fiber_signal_speed: float = 140.0
     max_time_interval: float = 20.0
-    time_offset: float = 34.5
+    time_offset: float = 30.8
     compensate_status_bits: tuple = (0, 1, 2)
     ignore_secondary_pulses: bool = True
     big_cluster_threshold: int = 50000
     cuts: dict = field(default_factory=lambda: dict(EXTRACTED_V04))
     add_opposite_side_pulses: bool = True
+    ignore_reflected_pulses: bool = True
+
+
+# Offline v13_41_00: the reference release of the Run 1A W5/W6 and MDC2020 deadtime validations
+FINDER_V13_41 = FinderConfig(time_offset=34.5, ignore_reflected_pulses=False)
+FINDER_MODELS = {"v13_52_00": FinderConfig(), "v13_41_00": FINDER_V13_41}
+
+
+def reflected_dropped(pulses, cfg):
+    """Per pulse: dropped by ignoreReflectedPulses (the pulses dict's optional "reflected" flags)."""
+    r = pulses.get("reflected") if hasattr(pulses, "get") else None
+    n = len(pulses["idx"])
+    if r is None or not getattr(cfg, "ignore_reflected_pulses", False):
+        return np.zeros(n, bool)
+    return np.asarray(r, bool)
 
 
 @dataclass
@@ -460,14 +480,18 @@ def _pe_filter_vec(H, side, chunk=4_000_000):
 
 
 def find_event(pulses, G, status, cfg=FinderConfig(), vectorized=False, types=None):
-    """pulses: dict of arrays for ONE event in collection order (idx, bar, sipm, time, pe, seq). Returns cluster rows.
+    """pulses: dict of arrays for ONE event in collection order (idx, bar, sipm, time, pe, seq; optional reflected).
+    Returns cluster rows.
     vectorized: numpy-broadcast PE filter and combination check (same result; for the large events the JAX twin hands
     back). types: only these sector types (the finder is independent per sector type); None for all."""
     check = _check_coincidence_vec if vectorized else _check_coincidence
     lim = _type_limits(G, cfg)
     hits = {}
+    refl = reflected_dropped(pulses, cfg)
     for i in range(len(pulses["idx"])):
         if cfg.ignore_secondary_pulses and pulses["seq"][i] > 0:
+            continue
+        if refl[i]:
             continue
         bar = int(pulses["bar"][i])
         s = int(G.sector[bar])
@@ -569,6 +593,30 @@ def _properties(t_type, cl, G, L, cfg):
         org = pos[ld]
         avg_t = (st[0] - (org - L["p0"]) / cfg.fiber_signal_speed) if nh[0] else \
             (st[1] - (L["p1"] - org) / cfg.fiber_signal_speed)
+    avg_t = avg_t - cfg.time_offset
+    start_adj, end_adj = _adjusted_times(avg_t, nh, st, tmin, tmax, calc, L["half"], cfg)
     return dict(sectortype=t_type, start=float(t.min()), end=float(t.max()), pe=float(tot), slope=float(slope),
                 layers=sorted({h["layer"] for h in cl}), pulses=[h["idx"] for h in cl], poscalc=calc,
-                avgtime=float(avg_t - cfg.time_offset), pos=pos, sidepe=spe, sidetime=st, sidehits=nh)
+                avgtime=float(avg_t), pos=pos, sidepe=spe, sidetime=st, sidehits=nh, start_adj=float(start_adj),
+                end_adj=float(end_adj))
+
+
+def _adjusted_times(avg_t, nh, st, tmin, tmax, calc, half, cfg):
+    """clusterProperties' startTimeAdjusted / endTimeAdjusted (Offline v13_52_00): each side's pulse time range
+    shifted by (side time - hit time) to the hit time; without a calculated hit position widened by half / speed (one
+    side) or to [min of both sides - 2 half / speed, max of both sides] - timeOffset (both sides). avg_t includes
+    the - timeOffset; half is the sector type's maxHalfLength."""
+    s_adj, e_adj = [avg_t, avg_t], [avg_t, avg_t]
+    for s in (0, 1):
+        if nh[s]:
+            dt = st[s] - avg_t
+            s_adj[s], e_adj[s] = tmin[s] - dt, tmax[s] - dt
+    start, end = min(s_adj), max(e_adj)
+    if not calc:
+        if nh[0] and nh[1]:
+            start = min(tmin[0], tmin[1]) - 2.0 * half / cfg.fiber_signal_speed - cfg.time_offset
+            end = max(tmax[0], tmax[1]) - cfg.time_offset
+        else:
+            start -= half / cfg.fiber_signal_speed
+            end += half / cfg.fiber_signal_speed
+    return start, end

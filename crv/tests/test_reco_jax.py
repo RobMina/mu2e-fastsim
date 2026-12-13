@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 jax = pytest.importorskip("jax")
 from crvfastsim.reco import pulsefit as PF                 # noqa: E402
 from crvfastsim.reco import pulsefit_jax as PJ             # noqa: E402
+from crvfastsim.reco.waveform import WAVEFORM_MODELS as WF_MODELS   # noqa: E402
 
 # Small coincidence tiers for the chain_jax.run tests (the tiers of test_coinc_jax_per_sector_cuts). The default
 # coinc_jax.TIERS pad every chunk to their full row capacity (16384/8192/2048 rows per sector type), which set the time
@@ -41,9 +42,10 @@ def _batch(W=300, L=36, seed=2):
     return adc, n, np.full(W, 100), np.full(W, 2045.0), np.full(W, 400.0), np.full(W, 30.0)
 
 
-def test_jax_matches_numpy():
+@pytest.mark.parametrize("model", sorted(PF.RECO_MODELS))
+def test_jax_matches_numpy(model):
     args = _batch()
-    cfg = PF.RecoConfig()
+    cfg = PF.RECO_MODELS[model]
     ref = PF.reconstruct(*args, cfg)
     d = PJ.reconstruct_dense(*[np.asarray(a) for a in args], cfg=cfg)
     out = PJ.to_flat(d)
@@ -54,12 +56,14 @@ def test_jax_matches_numpy():
     assert np.max(np.abs(out["pe"][good] / ref["pe"][good] - 1)) < 1e-6
     assert np.max(np.abs(out["time"][good] - ref["time"][good])) < 1e-4
     assert np.array_equal(out["wf_near_threshold"], ref["wf_near_threshold"])
+    assert np.array_equal(out["reflected"], ref["reflected"])
 
 
-def test_waveform_jax_matches_numpy():
+@pytest.mark.parametrize("model", sorted(WF_MODELS))
+def test_waveform_jax_matches_numpy(model):
     from crvfastsim.reco import waveform as WF
     from crvfastsim.reco import waveform_jax as WJ
-    cfg = WF.WaveformConfig()
+    cfg = WF.WAVEFORM_MODELS[model]
     rng = np.random.default_rng(4)
     rows = []
     for c in range(60):
@@ -165,7 +169,8 @@ def test_knobs_are_runtime_data_no_recompile():
     n1 = WJ.synth_dense._cache_size()
     nd = []
     for noise, mv in ((0.0, 0.0275), (4e-4, 0.0275), (8e-4, 0.05)):
-        cfg = dataclasses.replace(WF.WaveformConfig(), noise=noise, min_voltage=mv)
+        # the Offline v13_41_00 front end fits L=24 (v13_52_00 waveforms run to the end cap, 16 periods further)
+        cfg = dataclasses.replace(WF.WAVEFORM_V13_41, noise=noise, min_voltage=mv)
         nd.append(len(WJ.synthesize(chan, t, q, np.zeros(20), cfg, rng_key=__import__("jax").random.PRNGKey(0),
                                     Q=16, L=24)["chan"]))
     assert WJ.synth_dense._cache_size() - n1 == 1 and nd[0] > 0

@@ -270,6 +270,11 @@ def digis(Q, cond, cfg, rng, key=None, timers=None, *, stock_scan=False, caps=No
     return D
 
 
+def _waveform_cfg(cfg):
+    from .reco import waveform as WF
+    return cfg.waveform if getattr(cfg, "waveform", None) is not None else WF.WaveformConfig()
+
+
 def reco_waveforms(D, cond):
     """Digis -> reco waveform rows (reco.pulsefit.concat_waveforms grouping) with calibration, sorted by (ev, chan,
     start), the input of reco.chain_jax.run."""
@@ -306,6 +311,7 @@ def clusters(W, cond, geom, counters_cfg, cfg, timers=None, detail=False, rng=No
     G = C.sector_geom(geom, counters_cfg)
     fcfg = cfg.finder if cfg.finder is not None else C.FinderConfig()
     rcfg = cfg.pulse_reco if cfg.pulse_reco is not None else pulsefit.RecoConfig()
+    rcfg = pulsefit.check_mc_waveform(rcfg, _waveform_cfg(cfg).single_pe_file)   # the digis are this chain's MC
     if cfg.jax:
         from .reco import chain_jax
         return chain_jax.run(W, G, cond.status, n_chunks=max(1, min(8, len(np.unique(W["ev"])) // 1000)),
@@ -328,11 +334,12 @@ def clusters(W, cond, geom, counters_cfg, cfg, timers=None, detail=False, rng=No
     ev, wf = ev[o], wf[o]
     idx = np.arange(len(ev)) - np.searchsorted(ev, ev)
     bar, sipm, time, pe, seq = W["bar"][wf], W["sipm"][wf], P["time"][o], P["pe"][o], P["seq"][o]
+    refl = P["reflected"][o]
     smp = background_sampler(cfg, rng if rng is not None else np.random.default_rng())
     if smp is not None:
         from .reco.background import merge_pulses
         B = smp(np.unique(W["ev"]))
-        ev, idx, bar, sipm, time, pe, seq, _ = merge_pulses(ev, idx, bar, sipm, time, pe, seq, B)
+        ev, idx, bar, sipm, time, pe, seq, _, refl = merge_pulses(ev, idx, bar, sipm, time, pe, seq, B, carry=refl)
         timers["background_pulses"] = timers.get("background_pulses", 0) + len(B["ev"])
     t0 = _time.perf_counter()
     cl = {k: [] for k in ("cl_event", "cl_type", "cl_pe", "cl_start", "cl_end", "cl_slope", "cl_avgtime", "cl_poscalc")}
@@ -340,7 +347,8 @@ def clusters(W, cond, geom, counters_cfg, cfg, timers=None, detail=False, rng=No
     ue, lo = np.unique(ev, return_index=True)
     hi = np.r_[lo[1:], len(ev)]
     for e, a, b in zip(ue, lo, hi):
-        p = dict(idx=idx[a:b], bar=bar[a:b], sipm=sipm[a:b], time=time[a:b], pe=pe[a:b], seq=seq[a:b])
+        p = dict(idx=idx[a:b], bar=bar[a:b], sipm=sipm[a:b], time=time[a:b], pe=pe[a:b], seq=seq[a:b],
+                 reflected=refl[a:b])
         for r in C.find_event(p, G, cond.status, fcfg):
             cl["cl_event"].append(e)
             for k, src in (("cl_type", "sectortype"), ("cl_pe", "pe"), ("cl_start", "start"), ("cl_end", "end"),
@@ -358,5 +366,5 @@ def clusters(W, cond, geom, counters_cfg, cfg, timers=None, detail=False, rng=No
     if detail:
         out.update({k: np.asarray(v, np.int64) for k, v in mem.items() if k != "cl_pos"})
         out["cl_pos"] = np.asarray(mem["cl_pos"], float).reshape(-1, 3)
-        out["pulses"] = dict(ev=ev, idx=idx, bar=bar, sipm=sipm, seq=seq, pe=pe, time=time)
+        out["pulses"] = dict(ev=ev, idx=idx, bar=bar, sipm=sipm, seq=seq, pe=pe, time=time, reflected=refl)
     return [out], timers
