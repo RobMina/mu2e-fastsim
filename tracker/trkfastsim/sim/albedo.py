@@ -284,22 +284,9 @@ def build(vdsteps, particles, primary=None):
 
 def back_to_plane(x, u, p, bz, z_plane=VD_Z, q=-1.0):
     """Helix (uniform field bz [T] along z, charge q) from x (Mu2e frame) with direction u and |p| [MeV/c] to the plane
-    z = z_plane: position and direction there. jax arrays."""
-    import jax.numpy as jnp
-    s = (z_plane - x[:, 2]) / jnp.where(jnp.abs(u[:, 2]) > 1e-6, u[:, 2], 1e-6)
-    w = q * KB * bz / p                                         # d(u_t)/ds = w (u_y, -u_x)
-    a = -w * s
-    c, sn = jnp.cos(a), jnp.sin(a)
-    ux = c * u[:, 0] - sn * u[:, 1]
-    uy = sn * u[:, 0] + c * u[:, 1]
-    small = jnp.abs(w) < 1e-12
-    wsafe = jnp.where(small, 1.0, w)
-    # x_t(s) = x_t0 + (1/w) J (R(a) - I) u_t0, J = [[0, -1], [1, 0]]
-    dxr, dyr = ux - u[:, 0], uy - u[:, 1]
-    dx = jnp.where(small, u[:, 0] * s, -dyr / wsafe)
-    dy = jnp.where(small, u[:, 1] * s, dxr / wsafe)
-    xn = jnp.stack([x[:, 0] + dx, x[:, 1] + dy, jnp.zeros_like(x[:, 2]) + z_plane], 1)
-    return xn, jnp.stack([ux, uy, u[:, 2]], 1)
+    z = z_plane: position and direction there (hepsimkernels.ehelix_jax.to_z_uniform_bz). jax arrays."""
+    from hepsimkernels import ehelix_jax
+    return ehelix_jax.to_z_uniform_bz(x, u, p, bz, z_plane, q)
 
 
 class DeviceLibrary:
