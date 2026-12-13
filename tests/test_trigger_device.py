@@ -1206,3 +1206,20 @@ def test_mpr_divisions_by_a_scalar_are_ieee():
     assert np.array_equal(b, phi / np.float32(0.1))
     x = w.astype(np.float64) / 6.283185
     assert np.array_equal(nl, np.where(np.abs(x - np.trunc(x)) >= 0.5, np.trunc(x) + np.sign(x), np.trunc(x)))
+
+
+def test_batch_to_device_matches_asarray():
+    """Chain._to_device (one device_put per batch) gives the arrays, dtypes and values of jnp.asarray per array, in
+    both dtype modes."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import chain
+    b = {"valid": np.array([[True, False]]), "sid": np.array([[5, 9]], np.uint32), "tdc1": np.array([[1, 2]], np.int64),
+         "pmp": np.array([[0.5, 1.25]]), "event": np.array([7], np.int32), "w": np.array([[1.5]], np.float32)}
+    for x64 in (True, False):
+        with jax.enable_x64(x64):
+            got = chain.Chain._to_device(b)
+            for k, v in b.items():
+                ref = jnp.asarray(v)
+                assert got[k].dtype == ref.dtype and got[k].shape == ref.shape, k
+                np.testing.assert_array_equal(np.asarray(got[k]), np.asarray(ref))
