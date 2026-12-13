@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from mu2efastsim.endpoints import chainpoint as CP
+from mu2efastsim.endpoints import kit as K
 from mu2efastsim.endpoints.kit import FastsimKit
 from mu2efastsim.endpoints.slurm_ssh import SlurmSSHEndpoint
 
@@ -218,6 +219,8 @@ def test_body_is_valid_bash_and_keeps_inputs_off_disk(tmp_path):
     code = "\n".join(line.split("#")[0] for line in body.splitlines())
     assert "/path/to/scratch" not in code.replace("/path/to/scratch/code", "") and "--seed 1007" in body
     assert res.gpus == 1 and res.minutes == 45
+    # the code snapshot's pin guard runs in the job container (C) before the library is staged
+    assert body.index("C " + K.PIN_GUARD) < body.index("lib_hold")
 
 
 @pytest.mark.parametrize("tier1b,lib", [(0, "tier1b_strict_v5/library.root")])

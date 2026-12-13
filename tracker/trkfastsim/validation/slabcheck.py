@@ -1,5 +1,8 @@
 """slabcheck -- the stage C world transport on one concrete slab, against Geant4 (art/run_slab.sh, g4study ConstructEnvBox).
 
+The fast arms and observables are hepsimkernels.muslabcompare; this module reads the Mu2e g4study slab dumps and drives
+the comparison.
+
 The fast arm sends mu- at normal incidence through one G4_CONCRETE box (the study geometry has NIST materials only) with the exact stage C functions
 (transport.world_loss for the sliced energy loss and the band inputs, transport.msc_to_plane for the correlated
 scattering with or without the per-band |p|, the single-scattering tail on or off). The slab is split into `--nbands`
@@ -26,48 +29,17 @@ import re
 
 import numpy as np
 
-from mu2efastsim import eloss, materials, stats
-from mu2efastsim import transport as tr
+from hepsimkernels import muslabcompare as msc_slab
+from hepsimkernels.muslabcompare import G4_CONCRETE, VARIANTS, fast  # noqa: F401  (moved there; names kept)
+from mu2efastsim import materials, stats
 from trkfastsim import tables as T
 
-# the G4 study geometry gets NIST materials only, so the slab is G4_CONCRETE (G4NistMaterialBuilder mass fractions)
-G4_CONCRETE = materials.Material("G4_CONCRETE", 2.3, 135.2, {"H": 0.01, "C": 0.001, "O": 0.529107, "Na": 0.016, "Mg": 0.002,
-                                                       "Al": 0.033872, "Si": 0.337021, "K": 0.013, "Ca": 0.044, "Fe": 0.014})
 RHO = G4_CONCRETE.rho
 _TAG = re.compile(r"t(\d+(?:\.\d+)?)_p(\d+)")
-# (name, per-band |p|, single-scattering tail, tail threshold in theta0 (None = where tail and Gaussian cross), core width factor)
-VARIANTS = (("fast", True, True, None, 1.0), ("fast_noslice", False, True, None, 1.0), ("fast_notail", True, False, None, 1.0),
-            ("k2", True, True, 2.0, 1.0), ("k2_c96", True, True, 2.0, 0.96), ("k2_c94", True, True, 2.0, 0.94),
-            ("k1.7_c94", True, True, 1.7, 0.94), ("k1.7_c92", True, True, 1.7, 0.92))
-
-
-def _slab_world(thick_mm, half_xz=2.0e5):
-    """One CONCRETE_MARS box spanning y in [-thick, 0], as world.load pieces (material, planes [nx, ny, nz, d], lo, hi)."""
-    P = np.array([[1, 0, 0, half_xz], [-1, 0, 0, half_xz], [0, 0, 1, half_xz], [0, 0, -1, half_xz],
-                  [0, 1, 0, 0.0], [0, -1, 0, thick_mm]], float)
-    return [("G4_CONCRETE", P, np.array([-half_xz, -thick_mm, -half_xz]), np.array([half_xz, 0.0, half_xz]))]
-
-
-def fast(rng, p_mev, thick_mm, n, nbands=4, sliced=True, tail=True, tail_k=None, core_scale=1.0):
-    """Exit state of n muons: alive, |p|, direction [n,3], position on the exit face y = -thick [n,3]."""
-    materials.BY_NAME.setdefault("G4_CONCRETE", G4_CONCRETE)
-    o = np.tile([0.0, 1e-3, 0.0], (n, 1))
-    d = np.tile([0.0, -1.0, 0.0], (n, 1))
-    p = np.full(n, float(p_mev))
-    edges = np.linspace(0.0, -thick_mm, nbands + 1)
-    edges[0] = 1e-3
-    res = tr.world_loss(rng, o, d, p, _slab_world(thick_mm), edges, return_band_p=True, return_tail=tail)
-    pw, xx0, ok, bxx0, bh, bp = res[:6]
-    chic2, thn = (res[6], res[7]) if tail else (None, None)
-    # as stage C (to_plane): only muons that survive the column are scattered
-    s = np.flatnonzero(ok)
-    p_msc = np.maximum(np.sqrt(p[s] * np.maximum(pw[s], 1.0)), 1.0)
-    on, dn = o.copy(), d.copy()
-    on[s], dn[s], _ = tr.msc_to_plane(rng, o[s], d[s], p_msc, -thick_mm, eloss.radiation_length_mm(materials.AIR), xx0[s],
-                                      bxx0[s], bh[s], band_p=bp[s] if sliced else None,
-                                      band_chic2=chic2[s] if tail else None, band_thn=thn[s] if tail else None,
-                                      tail_k=tail_k, core_scale=core_scale)
-    return ok, pw, dn, on
+_slab_world = msc_slab.slab_world
+_project = msc_slab.project
+_summ = msc_slab.summarise
+_wq = msc_slab.projected_width
 
 
 def g4(path):
@@ -84,25 +56,6 @@ def g4(path):
     return alive, p, rot(pe) / np.maximum(p, 1e-30)[:, None], rot(xe - x0)   # entry face (gun point) at y = 0
 
 
-def _project(pos, d, thick_mm):
-    """Point where each track crosses the exit face y = -thick (G4 end points lie beyond it, in vacuum)."""
-    s = (-thick_mm - pos[:, 1]) / np.where(d[:, 1] == 0, -1e-30, d[:, 1])
-    return pos + s[:, None] * d
-
-
-def _summ(alive, p, d, pos):
-    a = alive & (p > 0)
-    ang = np.arccos(np.clip(-d[a, 1], -1, 1)) * 1000.0                         # mrad from the -y axis
-    lat = np.hypot(pos[a, 0], pos[a, 2])
-    tx = np.arctan2(d[a, 0], -d[a, 1])
-    rho = float(np.corrcoef(pos[a, 0], tx)[0, 1]) if a.sum() > 10 else float("nan")
-    return {"survival": float(a.mean()), "n_alive": int(a.sum()),
-            "p_q10_q50_q90": [float(x) for x in np.quantile(p[a], [0.1, 0.5, 0.9])] if a.any() else [],
-            "angle_mrad_q50_q90_q99": [float(x) for x in np.quantile(ang, [0.5, 0.9, 0.99])] if a.any() else [],
-            "lateral_mm_q50_q90": [float(x) for x in np.quantile(lat, [0.5, 0.9])] if a.any() else [],
-            "rho_x_thetax": rho, "_p": p[a], "_ang": ang, "_lat": lat}
-
-
 def _proj_g4(path):
     """G4 primary end state, projected exit angles [n, 2] (rad) of the muons that left through the exit face, and |p|."""
     pa = T.read(path, "particles")
@@ -111,14 +64,6 @@ def _proj_g4(path):
     ok = pe[:, 2] > 0
     pe = pe[ok]
     return np.c_[np.arctan2(pe[:, 0], pe[:, 2]), np.arctan2(pe[:, 1], pe[:, 2])], np.linalg.norm(pe, axis=1), int(len(m))
-
-
-def _wq(th):
-    """Width (half the 16-84 % range of both projections pooled) and q90, q99 of |projected angle| [mrad]."""
-    a = np.asarray(th, float).ravel() * 1000.0
-    q16, q84 = np.quantile(a, [0.16, 0.84])
-    q90, q99 = np.quantile(np.abs(a), [0.9, 0.99])
-    return [float(0.5 * (q84 - q16)), float(q90), float(q99)]
 
 
 def run_interior(inputs, outdir, nmu=30000, seed=1, material=None, tail_k=None):
@@ -131,28 +76,15 @@ def run_interior(inputs, outdir, nmu=30000, seed=1, material=None, tail_k=None):
         name = material or os.path.basename(os.path.dirname(os.path.abspath(path)))
         mat = materials.BY_NAME[name]
         tg, pm = float(mt.group(1)), int(mt.group(2))
-        L = tg / mat.rho * 10.0
-        from mu2efastsim import eloss
-        xx0 = L / eloss.radiation_length_mm(mat)
         gth, gp, ng = _proj_g4(path)
-        if len(gp) < 1000:                      # muons stop in the slab: no width to compare
+        rng = np.random.default_rng([int(seed), int(round(tg * 1000)), pm])
+        row, why = msc_slab.interior_row(st.slab_group, name, mat, tg, pm, gth, ng, rng, nmu, tail_k=tail_k)
+        if why == "g4_stops":                   # muons stop in the slab: no width to compare
             print(f"# {name} t{tg} p{pm}: {len(gp)} of {ng} G4 muons leave the slab, skipped")
             continue
-        row = {"material": name, "g_cm2": tg, "xx0": float(xx0), "p_MeV": pm, "n_g4": ng, "surv_g4": len(gp) / max(ng, 1)}
-        row["g4"] = _wq(gth)
-        rng = np.random.default_rng([int(seed), int(round(tg * 1000)), pm])
-        ok, pk, dth, _ = st.slab_group(rng, mat, L, np.full(int(nmu), float(pm)), tail=True, tail_k=tail_k)
-        if ok.sum() >= 1000:
-            row["fast"] = _wq(dth[ok])
-            row["fast_surv"] = float(ok.mean())
-            row["p_exit_frac"] = float(np.median(pk[ok]) / pm)
-            row["fast_over_g4"] = [f / g for f, g in zip(row["fast"], row["g4"])]
-        if "fast" not in row:
+        if why == "fast_stops":
             print(f"# {name} t{tg} p{pm}: fast muons stop in the slab, skipped")
             continue
-        row["ratio"] = [g / f for g, f in zip(row["g4"], row["fast"])]
-        # width error: sigma/sqrt(2n) per sample (both projections pooled, n = 2 per muon), both arms
-        row["ratio_err"] = float(row["ratio"][0] * np.sqrt(1.0 / (4 * max(len(gp), 1)) + 1.0 / (4 * int(nmu))) * 1.25)
         rows.append(row)
     rows.sort(key=lambda r: (r["material"], r["xx0"], r["p_MeV"]))
     os.makedirs(outdir, exist_ok=True)
