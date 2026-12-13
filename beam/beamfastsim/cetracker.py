@@ -690,7 +690,8 @@ class DeviceChain:
 
     def __call__(self, births, seed, digis=True, event_timing=None, positrons=None, positron_rows=None):
         """One batch: transport (or transport_pair with positrons: positron births, one per electron birth, same
-        order), digis (optional) and the electron's track observables."""
+        order; positron_rows: the electron row of each positron when they cover only some events), digis (optional)
+        and the electron's track observables."""
         if digis and self.cond is not None and self.nrow is not None:
             raise ValueError("nrow_library (sampled rows) has no tracker steps to digitise: call with digis=False")
         res = (self.transport(births, seed) if positrons is None
@@ -814,15 +815,16 @@ def bench_run_starts(prepared, seed=1, digis=True, rpc_legs="pair", rpc_pmin=Non
     prepared births. An RPC file runs pair events (both legs, transport_pair) unless rpc_legs="electron" (W4
     approximation rpc_legs); a DIO file has no positrons and runs the electrons. With digis=False an RPC file runs the
     electron only whatever rpc_legs says (an exact speed setting): without digis the positron leg changes no track
-    observable or tracker-entry state, only the merged straw steps and the dts-filter row count nrow_dts. rpc_pmin (W4 approximation rpc_pmin,
-    opt-in): only the events whose electron birth has |p| >= rpc_pmin run (run(rpc_pmin=)); the timer still counts every
-    prepared birth. Returns the device outputs the timer waits on."""
+    observable or tracker-entry state, only the merged straw steps and the dts-filter row count nrow_dts. rpc_pmin (W4
+    approximation rpc_pmin, opt-in): for an RPC file only the events whose electron birth has |p| >= rpc_pmin run
+    (run(rpc_pmin=)); the timer still counts every prepared birth. A DIO file (no positrons) ignores it, as it does
+    rpc_legs. Returns the device outputs the timer waits on."""
     if rpc_legs not in RPC_LEGS:
         raise ValueError(f"rpc_legs must be one of {RPC_LEGS}, not {rpc_legs!r}")
     births, positrons, n, s = prepared
     if s is not None:
         seed = s
-    pmin = {} if rpc_pmin is None else {"rpc_pmin": float(rpc_pmin)}
+    pmin = {} if rpc_pmin is None or positrons is None else {"rpc_pmin": float(rpc_pmin)}   # RPC files only
     pair = rpc_legs == "pair" and digis                 # no digis: the positron leg changes no observable (exact)
     res = run(births, seed, digis=digis, positrons=positrons if pair else None, **pmin, **chain_kw)
     return dict(track=res.get("track"), nrow=res.get("nrow"),

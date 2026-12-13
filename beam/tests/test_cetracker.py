@@ -292,7 +292,9 @@ def test_run_with_rpc_pmin_runs_the_kept_events_and_reports_their_rows(monkeypat
     res = H.run(g, 1, positrons=gp, rpc_pmin=cut, event_timing=timing)
     rows = np.flatnonzero(pe >= cut)
     assert list(res["rows"]) == list(rows) and res["generated"] == 6 and len(res["nrow"]) == len(rows)
-    assert list(seen["births"].event) == list(g.event[rows]) and seen["positron_rows"] is not None
+    kept, kp, _, prow = H.rpc_pmin_select(g, gp, cut)
+    assert list(seen["births"].event) == list(g.event[rows])
+    assert list(seen["positrons"].event) == list(kp.event) and list(seen["positron_rows"]) == list(prow)
     assert list(seen["event_timing"]["pbtime"]) == list(rows.astype(float))
     seen.clear()
     res = H.run(g, 1, rpc_pmin=1e9)                               # nothing kept: no chain call
@@ -321,6 +323,10 @@ def test_bench_run_starts_runs_pairs_unless_rpc_legs_electron(monkeypatch):
     assert seen[-1][1] is None and seen[-1][2] == {"digis": False}
     H.bench_run_starts((g, gp, 3, None), digis=False, rpc_pmin=60.0)
     assert seen[-1][1] is None and seen[-1][2] == {"rpc_pmin": 60.0, "digis": False}
+    H.bench_run_starts((g, None, 3, None), rpc_pmin=60.0)       # DIO file: rpc_pmin does not apply
+    assert seen[-1][2] == {}
+    H.bench_run_starts((g, gp, 3, None), rpc_legs="electron", rpc_pmin=60.0)
+    assert seen[-1][1] is None and seen[-1][2] == {"rpc_pmin": 60.0}
     with pytest.raises(ValueError, match="rpc_legs"):
         H.bench_run_starts((g, gp, 3, None), rpc_legs="positron")
 

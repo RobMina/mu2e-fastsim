@@ -195,7 +195,9 @@ behaviour and any stock-art route outside the chain's levels:
   - `rpc_pmin=fiducial` (opt-in, by name only) runs only the RPC events whose electron birth has |p| >= 60 MeV/c (the
     W4 fiducial cut on the tracker-entry momentum), and of their positrons those at or above it; the default `all`
     runs every birth. Energy is only lost on the way to the tracker, so no dropped event can pass the W4 fiducial
-    selection: the W4 fiducial observables are unchanged exactly. What is lost is the tracker-entry records of the
+    selection: the selection is lossless and the W4 fiducial observables are unchanged in distribution (the kept
+    events draw other random numbers than in the full batch, so a paired comparison does not match event by event).
+    The bench entry applies it to RPC files only; DIO and CE births ignore it, as they do `rpc_legs`. What is lost is the tracker-entry records of the
     dropped events (about 59% of the production RPC electron births) and the straw rows and digis of the few of them
     that reach the tracker (about 0.15% leave any rows), plus the positron steps below the cut, so it does not serve
     trigger or digi studies. At equal batch (500,000 births per call) and equal dtype it runs 2.1x the rate of the
