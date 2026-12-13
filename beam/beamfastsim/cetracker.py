@@ -34,7 +34,8 @@ positron=True: positron loss and scattering tables), its own albedo and deltas; 
 event's rows before digitisation. The track observables stay those of the electron (the reco response is the
 electron's). starts(paths, pdg=-11) reads the positron births from the dumper tables, positron_births_from_starts
 from an RPC generator file. For W4 (RPC) pairs are the default: the generator-file bench entry (bench_prepare_starts,
-bench_run_starts) transports both legs of every RPC pair; approximation `rpc_legs=electron` keeps the electron only.
+bench_run_starts) transports both legs of every RPC pair when it makes digis (without digis the electron alone, which
+gives the same observables); approximation `rpc_legs=electron` keeps the electron only.
 The cetracker CLI writes the electron's injector table and records `rpc_legs` as electron for an RPC file.
 """
 import json
@@ -813,7 +814,7 @@ def bench_run_starts(prepared, seed=1, digis=True, rpc_legs="pair", rpc_pmin=Non
     prepared births. An RPC file runs pair events (both legs, transport_pair) unless rpc_legs="electron" (W4
     approximation rpc_legs); a DIO file has no positrons and runs the electrons. With digis=False an RPC file runs the
     electron only whatever rpc_legs says (an exact speed setting): without digis the positron leg changes no track
-    observable or tracker-entry state, only the merged straw steps. rpc_pmin (W4 approximation rpc_pmin,
+    observable or tracker-entry state, only the merged straw steps and the dts-filter row count nrow_dts. rpc_pmin (W4 approximation rpc_pmin,
     opt-in): only the events whose electron birth has |p| >= rpc_pmin run (run(rpc_pmin=)); the timer still counts every
     prepared birth. Returns the device outputs the timer waits on."""
     if rpc_legs not in RPC_LEGS:

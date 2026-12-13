@@ -307,7 +307,7 @@ def test_bench_run_starts_runs_pairs_unless_rpc_legs_electron(monkeypatch):
     seen = []
 
     def fake_run(births, seed, *, digis=True, positrons=None, **kw):
-        seen.append((seed, positrons, kw))
+        seen.append((seed, positrons, dict(kw, digis=digis) if not digis else kw))
         return {"track": None, "nrow": np.zeros(len(births)), "tracker": None}
     monkeypatch.setattr(H, "run", fake_run)
     g, gp = H.births_from_starts(_pair_file(3)), H.positron_births_from_starts(_pair_file(3))
@@ -318,9 +318,9 @@ def test_bench_run_starts_runs_pairs_unless_rpc_legs_electron(monkeypatch):
     H.bench_run_starts((g, None, 3, None))                        # DIO: no positron leg
     assert seen[-1][1] is None
     H.bench_run_starts((g, gp, 3, None), digis=False)             # no digis: the electron only, exact
-    assert seen[-1][1] is None
+    assert seen[-1][1] is None and seen[-1][2] == {"digis": False}
     H.bench_run_starts((g, gp, 3, None), digis=False, rpc_pmin=60.0)
-    assert seen[-1][1] is None and seen[-1][2] == {"rpc_pmin": 60.0}
+    assert seen[-1][1] is None and seen[-1][2] == {"rpc_pmin": 60.0, "digis": False}
     with pytest.raises(ValueError, match="rpc_legs"):
         H.bench_run_starts((g, gp, 3, None), rpc_legs="positron")
 
