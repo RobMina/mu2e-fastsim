@@ -46,6 +46,13 @@ TRACKER_GEOM = {"nstations": 18, "planeSpacing": 174.0, "planeHalfSeparation": 2
                 "manifoldHalfLengthZ": 8.4454, "strawOuterRadius": 2.5235, "strawGap": 1.203, "layerZPattern": 1,
                 "panelZPattern": 1, "spacingPattern": 1}
 ALIGNED_TOLERANCE = 5.0      # mm: largest |nominal - aligned| face z accepted (catches a geometry that is not the dump's)
+# ... and the ones it places them with in x, y (TrackerMaker::makeLayer; rotationPattern 6: the as-built panel
+# rotations of doc 888v13, per (plane % 4, panel), in degrees)
+TRACKER_STRAWS = {"rInnermostWire": 380.0, "manifoldHalfLength0": 3.125, "manifoldsPerEnd": 48, "strawsPerManifold": 1,
+                  "innermostLayer": 0, "innerSupportRadius": 700.0, "strawOuterRadius": 2.5235, "strawGap": 1.203,
+                  "rotationPattern": 6,
+                  "panelBaseRotations": (105., 195., 225., 315., 345., 435., 255., 165., 135., 405., 375., 285.,
+                                         255., 165., 135., 405., 375., 285., 105., 195., 225., 315., 345., 435.)}
 
 
 def expected_faces(nmax):
@@ -81,8 +88,10 @@ def nominal_straw_z(geom, plane, panel, layer):
 #
 # HelixFilter with useTrackerStatus (every HelixFilter of mu2e-trig-config v8_16_00) gives HelixTool a StrawNoSignal
 # (TrackerStatus noSignal || suppress): each face crossing then adds the fraction of live straws at the crossing
-# (liveFraction: 0, 1/2 or 1) instead of 1. The live table is a host input (`tracker_live`, `live_from_config`,
-# `read_status_tables`); with every straw live the weights are all 1 and the ratio is the nominal one.
+# (liveFraction: 0, 1/2 or 1) instead of 1. The live table is a host input: by default the conditions' `dead`
+# flags (StrawHitTableDumper: noSignal || suppress of the job's TrackerStatus), else `tracker_live`,
+# `live_from_config`, `read_status_tables`; with every straw live the weights are all 1 and the ratio is the nominal
+# one. The straw geometry is the nominal tracker's (`nominal_straws`), as HelixTool's GeomHandle<Tracker>.
 
 NPLANES, NPANELS, NSTRAWS = 36, 6, 96
 STRAW_STATUS = {"Absent": 0, "NoWire": 1, "NoHV": 2, "NoLV": 3, "NoGas": 4, "LowGasGain": 5, "NoHVPreamp": 6,
@@ -150,20 +159,22 @@ def tracker_live(rows):
             st[pl] |= s
         elif lvl == "station":
             st[2 * (pl // 2):2 * (pl // 2) + 2] |= s
-        elif lvl == "tracker":
+        elif lvl in ("tracker", "none"):        # StrawIdMask none and tracker: mask 0, every straw matches
             st |= s
         elif lvl == "straw":
             st[:, :, sw] |= s
         elif lvl == "panel":
             st[:, pn, :] |= s
-        # "none": addStatus fills no straw of _fullstatus
     return ((st & (NO_SIGNAL | SUPPRESS)) == 0).reshape(-1)
 
 
 def read_status_tables(text):
-    """The TrackerStatus DB tables in the DbTables text format (`TABLE TrkPlaneStatus`, then `strawid, strawstatus`
-    rows; TrkPanelStatus, TrkStrawStatusLong, TrkStrawStatusShort likewise) -> rows for `tracker_live`. A status a
-    table does not allow raises, as TrkElementStatus::addRow."""
+    """The TrackerStatus DB tables in the DbTables text format (`TABLE TrkPlaneStatus [iovs]`, then `strawid,
+    strawstatus` rows; TrkPanelStatus, TrkStrawStatusLong, TrkStrawStatusShort likewise) -> rows for `tracker_live`.
+    Rows are split by CSV rules (quoted fields), the quotes and blanks around a field are removed, and only the first
+    two columns are read (TrkElementStatus::addRow reads columns[0] and [1]). A status a table does not allow raises,
+    as addRow does."""
+    import csv
     rows, table = [], None
     for line in str(text).splitlines():
         line = line.strip()
@@ -176,7 +187,10 @@ def read_status_tables(text):
             continue
         if table is None:
             raise ValueError("status row before any TABLE line")
-        sid, status = (c.strip() for c in line.split(",", 1))
+        cols = [c.strip().strip('"').strip() for c in next(csv.reader([line], skipinitialspace=True))]
+        if len(cols) < 2:
+            raise ValueError(f"{table}: a row needs strawid and strawstatus: {line!r}")
+        sid, status = cols[0], cols[1]
         level, allowed = STATUS_TABLES[table]
         s = status_mask(status)
         if s & ~status_mask(allowed):
@@ -201,24 +215,64 @@ def live_from_config(cfg, tables=None):
     return None if live.all() else live
 
 
-def live_geometry(cond, live, tol=1e-6):
-    """Host: the inputs of HelixTool::liveFraction per face crossing (plane, face; the face_z order) from the per-straw
-    geometry of the conditions (midx, midy, dirx, diry, hlen; unique straw order) and live [36 * 6 * 96]. HelixTool
-    reads the nominal tracker (GeomHandle<Tracker>): the conditions' straws must be the nominal ones (straw 0 of each
-    panel is checked against data/tracker_nominal_panels.json). Per face the candidate panels face, face + 2, face + 4
-    with their outward direction (float, as stock computes it) and every straw's float strawRho along it."""
+def nominal_straws(geom=TRACKER_STRAWS):
+    """The nominal tracker's straws in x, y as TrackerMaker::makeLayer places them (the GeomHandle<Tracker> that
+    HelixTool reads), unique straw order [216, 96] in double: midpoint = HepRotationZ(phi) * (xstraw, 0, z), i.e.
+    (xstraw * cos(phi), xstraw * sin(phi)) with CLHEP's sin / cos of the unreduced angle; direction =
+    (RZ * (0, +-1, 0)).unit(), +1 for the upstream-facing panels ((panel + plane + plane / 2) odd); half length the
+    float of sqrt(innerSupportRadius^2 - xstraw^2) (Straw::_hlen is a float)."""
+    g = geom
+    if g["rotationPattern"] != 6 or g["strawsPerManifold"] != 1:
+        raise ValueError("nominal straws: rotationPattern 6 and strawsPerManifold 1 only")
+    R, gap = g["strawOuterRadius"], g["strawGap"]
+    lhs = 0.25 * (2 * R + gap)                                          # _layerHalfShift
+    xs = np.zeros(NSTRAWS)
+    for s in range(NSTRAWS):
+        ilay, iman = s % 2, s // 2                                     # listraw = ilay + 2 * (manifold, straw)
+        xA = g["rInnermostWire"] + 2. * g["manifoldHalfLength0"] * iman
+        x = xA + (2 * 0) * R + 0 * gap                                 # istr = 0 (one straw per manifold)
+        xs[s] = x if ilay % 2 == g["innermostLayer"] else x + 2.0 * lhs
+    degree = 3.14159265358979323846 / 180.0                            # CLHEP::degree
+    out = {k: np.zeros((NPLANES * NPANELS, NSTRAWS)) for k in ("midx", "midy", "dirx", "diry", "hlen")}
+    for pl in range(NPLANES):
+        for pn in range(NPANELS):
+            phi = g["panelBaseRotations"][pn + (pl % 4) * NPANELS] * degree      # TrackerMaker::panelRotation
+            c, s = math.cos(phi), math.sin(phi)
+            sign = 1.0 if (pn + pl + pl // 2) % 2 else -1.0
+            ux, uy = 0.0 * c - sign * s, 0.0 * s + sign * c          # HepRotationZ * (0, sign, 0)
+            k = 1.0 / math.sqrt(ux * ux + uy * uy + 0.0 * 0.0)          # Hep3Vector::unit
+            up = pl * NPANELS + pn
+            out["midx"][up] = xs * c - 0.0 * s
+            out["midy"][up] = xs * s + 0.0 * c
+            out["dirx"][up], out["diry"][up] = ux * k, uy * k
+            out["hlen"][up] = np.sqrt(g["innerSupportRadius"] * g["innerSupportRadius"] - xs * xs).astype(np.float32)
+    return out
+
+
+def live_geometry(cond, live, geom=TRACKER_STRAWS, tol=1e-6):
+    """Host: the inputs of HelixTool::liveFraction per face crossing (plane, face; the face_z order) for the straw
+    live table `live` [36 * 6 * 96] (unique straw order). HelixTool reads the nominal tracker (GeomHandle<Tracker>),
+    so the straws are `nominal_straws(geom)` (checked against straw 0 of each panel in
+    data/tracker_nominal_panels.json to `tol`); the conditions `cond` (the aligned straws, optional) only have to be
+    within ALIGNED_TOLERANCE of them, as for face_z. Per face the candidate panels face, face + 2, face + 4 with their
+    outward direction (float, as stock computes it) and every straw's float strawRho along it."""
     import json
     from pathlib import Path
-    st = cond["straw"]
-    g = {k: np.asarray(st[k], np.float64).reshape(NPLANES * NPANELS, NSTRAWS) for k in ("midx", "midy", "dirx", "diry",
-                                                                                          "hlen")}
+    g = nominal_straws(geom)
     pan = np.asarray(json.loads((Path(__file__).parent / "data" / "tracker_nominal_panels.json").read_text())["panels"],
                      np.float64)
     dev = max(np.max(np.abs(g["midx"][:, 0] - pan[:, 0])), np.max(np.abs(g["midy"][:, 0] - pan[:, 1])),
               np.max(np.abs(g["dirx"][:, 0] - pan[:, 4])), np.max(np.abs(g["diry"][:, 0] - pan[:, 5])))
     if dev > tol:
-        raise ValueError(f"the conditions' straws differ from the nominal tracker by {dev:.3g}: HelixTool's live "
-                         "fraction reads the nominal geometry")
+        raise ValueError(f"the nominal straws differ from data/tracker_nominal_panels.json by {dev:.3g}: "
+                         "the geometry parameters are not the stock tracker's")
+    if cond is not None:
+        st = cond["straw"]
+        al = max(np.max(np.abs(np.asarray(st[k], np.float64).reshape(NPLANES * NPANELS, NSTRAWS) - g[k]))
+                 for k in ("midx", "midy"))
+        if al > ALIGNED_TOLERANCE:
+            raise ValueError(f"the conditions' straws differ from the nominal tracker by up to {al:.3f} mm: "
+                             "the tracker geometry is not the dump's")
     f32 = np.float32
     k = np.arange(NPLANES * 2)
     up = (k // 2)[:, None] * NPANELS + (k % 2)[:, None] + 2 * np.arange(3)[None, :]      # [72, 3]
@@ -358,10 +412,6 @@ def _face_best(score, ok, uf):
 
 
 SCAN_WIDTHS = (16, 32, NFACES)   # helices_pairs: lambda-scan slots, the narrowest holding every pair's XY-selected hits
-
-
-def _fit(hit, m0, s, lam_sign, fz):
-    return _phiz(hit, s, lam_sign, fz, _circle(hit, m0, s))
 
 
 def _circle(hit, m0, s):

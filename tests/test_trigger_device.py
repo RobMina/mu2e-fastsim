@@ -277,25 +277,56 @@ def test_tracker_status_live_table():
         helix.read_status_tables("TABLE TrkPlaneStatus\n3_0_0, NoHV\n")
     with pytest.raises(ValueError):
         helix.status_mask("Dead")
+    # StrawIdMask "none" has mask 0, as "tracker": TrackerStatus::addStatus applies the row to every straw
+    for lvl in ("none", "tracker"):
+        assert not helix.tracker_live([("0_0_0", lvl, "NoHV")]).any()
+        assert helix.tracker_live([("0_0_0", lvl, "Noise")]).all()
+    # DB text with quoted fields and extra columns: the first two columns, unquoted
+    quoted = ('TABLE TrkPanelStatus 1000:0-1000:999\n"10_2_0", "Absent", 7\n'
+              'TABLE TrkStrawStatusLong\n"21_4_11","NoWire:NoHV",x,y\n')
+    assert helix.read_status_tables(quoted) == [("10_2_0", "uniquepanel", 1), ("21_4_11", "uniquestraw", 6)]
 
 
-def _status_geometry(rng):
-    """Per-straw geometry on the nominal panels (straw 0 midpoint and direction from tracker_nominal_panels.json),
-    straws stepping outward, as cond["straw"] carries it."""
+def _aligned_conditions(rng, shift):
+    """cond["straw"] as the conditions dump carries it (the aligned tracker): the nominal straws moved by up to
+    `shift` mm."""
+    from trigger.device import helix
+    g = helix.nominal_straws()
+    st = {k: (g[k] + (rng.uniform(-shift, shift, g[k].shape) if k in ("midx", "midy") else 0.0)).ravel()
+          for k in ("midx", "midy", "dirx", "diry", "hlen")}
+    return {"straw": st}
+
+
+def test_nominal_straws_as_tracker_maker():
+    """helix.nominal_straws (TrackerMaker::makeLayer, tracker_v7): straw 0 of every panel on the shipped nominal
+    panels, the in-layer straw spacing 2 * strawOuterRadius + strawGap (TrackerMaker::makePanel's check), the two
+    layers half a spacing apart, unit directions shared by a panel, and the float half lengths to the inner support
+    ring; live_geometry takes these, not the conditions' (aligned) straws, which only have to be near them."""
+    pytest.importorskip("jax")
     import json
+    from trigger.device import helix
+    g = helix.nominal_straws()
     pan = np.asarray(json.loads((ROOT / "trigger" / "device" / "data" / "tracker_nominal_panels.json").read_text())
                      ["panels"], np.float64)
-    m0, d = pan[:, :2], pan[:, 4:6]
-    nrm = m0 - np.sum(m0 * d, axis=1, keepdims=True) * d
-    nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
-    s = np.arange(96)
-    mx = m0[:, :1] + nrm[:, :1] * s * 2.6 + rng.normal(0, 1e-3, (216, 96)) * (s > 0)
-    my = m0[:, 1:] + nrm[:, 1:] * s * 2.6 + rng.normal(0, 1e-3, (216, 96)) * (s > 0)
-    hl = np.broadcast_to(600.0 - 2.4 * s, (216, 96))
-    st = {"midx": mx.ravel(), "midy": my.ravel(), "dirx": np.repeat(d[:, 0], 96), "diry": np.repeat(d[:, 1], 96),
-          "hlen": np.asarray(hl).ravel()}
-    return {"straw": st}, {k: np.asarray(v).reshape(216, 96) for k, v in zip(("midx", "midy", "dirx", "diry", "hlen"),
-                                                                             (mx, my, st["dirx"], st["diry"], hl))}
+    for k, c in (("midx", 0), ("midy", 1), ("dirx", 4), ("diry", 5)):
+        np.testing.assert_allclose(g[k][:, 0], pan[:, c], rtol=0, atol=1e-9)
+    sp = 2 * 2.5235 + 1.203
+    d2 = np.hypot(g["midx"][:, 2:] - g["midx"][:, :-2], g["midy"][:, 2:] - g["midy"][:, :-2])
+    np.testing.assert_allclose(d2, sp, rtol=0, atol=1e-9)
+    d1 = np.hypot(g["midx"][:, 1::2] - g["midx"][:, 0::2], g["midy"][:, 1::2] - g["midy"][:, 0::2])
+    np.testing.assert_allclose(d1, sp / 2, rtol=0, atol=1e-9)
+    assert np.all(g["dirx"] == g["dirx"][:, :1]) and np.all(g["diry"] == g["diry"][:, :1])
+    np.testing.assert_allclose(np.hypot(g["dirx"], g["diry"]), 1.0, rtol=0, atol=1e-15)
+    assert g["hlen"][0, 0] == np.float32(np.sqrt(700.0 ** 2 - 380.0 ** 2))
+    assert np.all(g["hlen"] == g["hlen"].astype(np.float32))
+    rng = np.random.default_rng(5)
+    live = rng.random(216 * 96) < 0.9
+    ref = helix.live_geometry(None, live)
+    got = helix.live_geometry(_aligned_conditions(rng, 1.0), live)
+    for k in ref:
+        assert np.array_equal(np.asarray(got[k]), np.asarray(ref[k])), k
+    with pytest.raises(ValueError):
+        helix.live_geometry(_aligned_conditions(rng, 2 * helix.ALIGNED_TOLERANCE), live)
 
 
 @pytest.mark.parametrize("x64", [False, True])
@@ -311,7 +342,7 @@ def test_hit_ratio_live_fraction_matches_helix_tool(x64):
     import helix_tool_reference as HT
     from trigger.device import helix
     rng = np.random.default_rng(71)
-    cond, geo = _status_geometry(rng)
+    cond, geo = _aligned_conditions(rng, 0.5), helix.nominal_straws()
     live = np.ones((216, 96), bool)
     live[rng.choice(216, 25, replace=False)] = False                   # dead panels
     live[rng.integers(0, 216, 300), rng.integers(0, 96, 300)] = False  # dead straws
@@ -396,7 +427,7 @@ def test_helix_fit_recovers_parameters():
     s = {"maxrpull": 5.0, "maxdr": 100.0, "maxchisq": 25.0, "cradres": 20.0, "cperpres": 12.0, "minnsh": 10,
          "lmin": 30.0, "lmax": 1000.0, "lstep": 10.0, "minR": 100.0, "maxR": 600.0, "minCR": 100.0, "maxCR": 700.0,
          "minabsl": 10.0, "maxabsl": 700.0, "helicities": (-1, 1)}
-    f = helix._fit(hit, jnp.ones(n, bool), s, 1.0, jnp.asarray(z))
+    f = helix._phiz(hit, s, 1.0, jnp.asarray(z), helix._circle(hit, jnp.ones(n, bool), s))
     assert bool(f["ok"]) and float(f["helicity"]) == 1.0
     assert float(f["R"]) == pytest.approx(R, abs=1e-3) and float(f["lambda"]) == pytest.approx(lam, rel=1e-4)
     assert float(f["d0"]) == pytest.approx(np.hypot(cx, cy) - R, abs=1e-3)
@@ -418,7 +449,7 @@ hit = {"x": jnp.asarray(x), "y": jnp.asarray(y), "z": jnp.asarray(z), "udx": jnp
 s = {"maxrpull": 5.0, "maxdr": 100.0, "maxchisq": 25.0, "cradres": 20.0, "cperpres": 12.0, "minnsh": 10,
      "lmin": 30.0, "lmax": 1000.0, "lstep": 10.0, "minR": 100.0, "maxR": 600.0, "minCR": 100.0, "maxCR": 700.0,
      "minabsl": 10.0, "maxabsl": 700.0, "helicities": (-1, 1)}
-f = helix._fit(hit, jnp.ones(n, bool), s, 1.0, jnp.asarray(z))
+f = helix._phiz(hit, s, 1.0, jnp.asarray(z), helix._circle(hit, jnp.ones(n, bool), s))
 assert f["R"].dtype == jnp.float32
 assert bool(f["ok"]) and abs(float(f["R"]) - R) < 0.05 and abs(float(f["lambda"]) / lam - 1) < 1e-3, f
 assert float(f["nsh"]) == n
@@ -819,12 +850,13 @@ def _stc_reference(times, nsh, tstep, twin, minnsh, minngood=1, diag=None):
     return sorted(out)
 
 
+@pytest.mark.parametrize("x64", [False, True])
 @pytest.mark.parametrize("minngood", [1, 6])
-def test_simple_time_clusters_match_the_stock_walk(minngood):
+def test_simple_time_clusters_match_the_stock_walk(minngood, x64):
     """simpletc.clusters: the same clusters (by straw-hit count) as the v13_52_00 stock walk: no hit shared between
     clusters (v13_41_01's second cluster at the last hit of a run is gone, Offline#2211), minNGoodStrawHits, and the
-    runs dropped for their time span."""
-    pytest.importorskip("jax")
+    runs dropped for their time span; float32 and float64 chain inputs."""
+    jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     from trigger.device import simpletc
     rng = np.random.default_rng(11)
@@ -839,8 +871,10 @@ def test_simple_time_clusters_match_the_stock_walk(minngood):
     ncombo = rng.integers(1, 9, (E, H))
     s = simpletc.settings({"TestFlag": False, "useTimeStep": True, "useTimeWindow": False, "TimeStep": 20,
                            "TimeWindow": 100, "minNStrawHits": 2, "minNGoodStrawHits": minngood, "minNPanels": 1})
-    got = simpletc.clusters({"valid": jnp.asarray(valid), "time": jnp.asarray(t), "ncombo": jnp.asarray(ncombo)}, s)
-    gv, gn = np.asarray(got["valid"]), np.asarray(got["nsh"])
+    with jax.enable_x64(x64):
+        got = simpletc.clusters({"valid": jnp.asarray(valid), "time": jnp.asarray(t, jnp.float64 if x64 else jnp.float32),
+                                 "ncombo": jnp.asarray(ncombo)}, s)
+        gv, gn = np.asarray(got["valid"]), np.asarray(got["nsh"])
     assert gv.shape == (E, H)
     tested, diag = 0, {}
     for e in range(E):
@@ -1426,6 +1460,77 @@ def test_mpr_merge_chi2_zphi_from_the_stored_hit_azimuths(x64):
         assert u(cxy[i]) == u(wxy) and u(czp[i]) == u(wzp), (i, cxy[i], wxy, czp[i], wzp)
         nonzero += czp[i] > 0
     assert nonzero == n
+
+
+def _nominal_fz():
+    """HelixTool's face z on the nominal tracker (helix.face_z without the conditions check)."""
+    from trigger.device import helix
+    g = helix.TRACKER_GEOM
+    return np.array([[np.float32((helix.nominal_straw_z(g, p, f, 0) + helix.nominal_straw_z(g, p, f, 1)) / 2.)
+                      for f in (0, 1)] for p in range(36)]).ravel().astype(np.float64)
+
+
+def _live_ratio_flips_the_filter(nom, dead):
+    """Merged seeds without and with dead straws (helix.faces with a live_geometry): the same seeds and nominal
+    `hitratio`, `hitratio_live` only with dead straws and never below the nominal ratio, and a HelixFilter cut between
+    the two that the seed fails on the nominal ratio and passes with useTrackerStatus. Returns (seeds, raised)."""
+    import jax.numpy as jnp
+    from trigger.device import paths
+    assert "hitratio_live" not in nom and "hitratio_live" in dead
+    for k in ("ok", "hitratio", "nsh", "R", "lambda"):
+        assert np.array_equal(np.asarray(nom[k]), np.asarray(dead[k])), k
+    ok = np.asarray(dead["ok"], bool)
+    hr, hl = np.asarray(dead["hitratio"], np.float32), np.asarray(dead["hitratio_live"], np.float32)
+    assert np.all(hl[ok] >= hr[ok])
+    up = np.argwhere(ok & (hl > hr))
+    assert len(up) > 0, (int(ok.sum()), hr[ok], hl[ok])
+    e, j = up[0]
+    sel = {"configured": True, "minHitRatio": float((np.float64(hr[e, j]) + np.float64(hl[e, j])) / 2)}
+    cfg = {"posHelicitySelection": sel, "negHelicitySelection": sel}
+    keys = ("ok", "helicity", "nsh", "pt", "chi2xy", "chi2zphi", "d0", "lambda", "nloops", "p", "hitratio",
+            "hitratio_live")
+    h = {k: jnp.asarray(np.asarray(dead[k])) for k in keys}
+    a = np.asarray(paths.helix_pass(h, cfg))
+    b = np.asarray(paths.helix_pass(h, {**cfg, "useTrackerStatus": True}))
+    assert not a[e, j] and b[e, j]
+    return int(ok.sum()), len(up)
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_mpr_dead_straws_change_the_live_hit_ratio_and_the_filter(x64):
+    """Offline#2035 end to end on the mpr seeds: dead planes (every straw of planes 8-27) through helix.faces /
+    live_geometry give mpr.helices a `hitratio_live` above the nominal ratio where the helix crosses them, with the
+    seeds and the nominal ratio unchanged, and a HelixFilter decision that useTrackerStatus flips; float32 and float64
+    chain inputs."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import helix, mpr
+    s, ms = mpr.settings(MPR_CFG), mpr.merge_settings({})
+    rng = np.random.default_rng(83)
+    E, L = 6, 48
+    rows = []
+    for e in range(E):
+        hel = 1 if e % 2 else -1
+        rows.append(_mpr_cluster(rng, L, [(rng.uniform(-150, 150), rng.uniform(-150, 150), rng.uniform(220, 320),
+                                           hel * rng.uniform(170, 300), rng.uniform(0, 6))]))
+    keys = ("x", "y", "z", "time", "uvar", "vvar", "udx", "udy", "edep")
+    valid = np.stack([m for _, m in rows])
+    up = np.stack([np.where(m, h["upanel"], 0) for h, m in rows]).astype(np.int64)
+    dt = jnp.float64 if x64 else jnp.float32
+    live = np.ones((36, 6, 96), bool)
+    live[8:28] = False
+    fz = _nominal_fz()
+    fzl = helix.faces(fz, helix.live_geometry(None, live.ravel()))
+    with jax.enable_x64(x64):
+        ph = {k: jnp.asarray(np.stack([h[k] for h, _ in rows]), dt) for k in keys}
+        ph.update(sid=jnp.asarray(((up // 6) << 10) | ((up % 6) << 7)), ncombo=jnp.asarray(np.stack(
+            [h["nsh"] for h, _ in rows])), valid=jnp.asarray(valid))
+        tc = {"valid": jnp.ones((E, 1), bool), "members": jnp.asarray(valid[:, None, :]),
+              "order": jnp.asarray(np.broadcast_to(np.arange(L), (E, 1, L)).copy())}
+        nom = jax.device_get(jax.jit(lambda p, t: mpr.helices(p, t, s, ms, fz))(ph, tc))
+        dead = jax.device_get(jax.jit(lambda p, t: mpr.helices(p, t, s, ms, fzl))(ph, tc))
+    seeds, raised = _live_ratio_flips_the_filter(nom, dead)
+    assert seeds >= 3 and raised >= 2, (seeds, raised)
 
 
 def test_mpr_divisions_by_a_scalar_are_ieee():

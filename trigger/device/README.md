@@ -197,14 +197,20 @@ Absent, NoWire, NoHV, NoLV, NoGas, LowGasGain, NoHVPreamp, NoCalPreamp, Disabled
 (`paths._check_helix`) apply the hit-ratio cut last and skip it when `minHitRatio <= 0`.
 
 `helix.hit_ratio` is the port (transcription `tests/helix_tool_reference.py`), used by `helix.py`, `mpr.py` and
-`calhelix.py` (and so the tpr and apr ports, which merge through it). The live table is an input:
-`Chain(tracker_live=...)`, a boolean per straw (20,736). The default is all straws live, where every live fraction
-is 1 and the ratio is the nominal one, bit for bit. `helix.live_from_config` builds the table from the
-`trackerStatus` block of `ProditionsService` (the `Status` rows: StrawId, mask level, status names or bits);
-with `useDb: true` it needs the DB tables as text (`helix.read_status_tables`: TrkPlaneStatus, TrkPanelStatus,
-TrkStrawStatusLong, TrkStrawStatusShort), which the host does not fetch. `helix.live_geometry` takes the straw
-geometry from the conditions and requires it to be the nominal tracker. With a table, the seeds carry
-`hitratio_live`, and the paths read it when the path's settings have `useTrackerStatus`.
+`calhelix.py` (and so the tpr and apr ports, which merge through it). The live table is an input, a boolean per
+straw (20,736, unique straw order). By default `Chain` takes it from the conditions it already loads: the dumper's
+`dead` flag is stock's own predicate (`TrackerStatus::noSignal || suppress` of the job's TrackerStatus), so the
+default follows the replayed job without a DB query. `Chain(tracker_live=...)` overrides it, e.g. with
+`helix.live_from_config` (the `Status` rows of `ProditionsService.trackerStatus`: StrawId, mask level, status names or
+bits; a `none` mask, like `tracker`, applies to every straw) or `helix.read_status_tables` (the DB tables as text:
+TrkPlaneStatus, TrkPanelStatus, TrkStrawStatusLong, TrkStrawStatusShort; quoted fields and extra columns are
+accepted, the first two columns are read). With every straw live every live fraction is 1 and the ratio is the
+nominal one, bit for bit. As `HelixTool` reads the nominal tracker (`GeomHandle<Tracker>`), `helix.live_geometry`
+takes the straws from `helix.nominal_straws` (TrackerMaker's placement with the tracker_v7 parameters, checked against
+the shipped nominal panels); aligned conditions are accepted within the face-z tolerance (5 mm). With a dead straw,
+the seeds carry `hitratio_live`, and the paths read it when the path's settings have `useTrackerStatus` (every
+HelixFilter of v8_16_00).
+
 ### Time clusters of the tpr paths (TimeClusterFinder)
 
 `timecluster.py` ports `TimeClusterFinder` (Offline v13_41_01, TrkPatRec, with TrkReco `TrkTimeCalculator` and

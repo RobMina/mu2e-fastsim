@@ -110,10 +110,14 @@ class Chain:
         self.dpaths = menu.device_paths(cfg, path_names)
         self.cond_dev, self.tot_bins = hits.device_conditions(cond)
         self.fz = helix.face_z(cond)
-        # TrackerStatus (HelixFilter useTrackerStatus): live [36 * 6 * 96] per unique straw, not noSignal / suppress
-        # (helix.live_from_config / read_status_tables); None: every straw live. With dead straws, the helix finders
-        # also give `hitratio_live` (HelixTool's face weights), which the HelixFilters with useTrackerStatus cut on
-        if tracker_live is not None and not np.all(tracker_live):
+        # TrackerStatus (HelixFilter useTrackerStatus): live [36 * 6 * 96] per unique straw, not noSignal / suppress.
+        # Default: the conditions' own TrackerStatus (StrawHitTableDumper's `dead` = noSignal || suppress, unique
+        # straw order); an explicit table (helix.live_from_config / read_status_tables) overrides it. With dead
+        # straws, the helix finders also give `hitratio_live` (HelixTool's face weights on the nominal straws), which
+        # the HelixFilters with useTrackerStatus cut on
+        if tracker_live is None:
+            tracker_live = np.asarray(cond["straw"]["dead"]) == 0
+        if not np.all(tracker_live):
             self.fz = helix.faces(self.fz, helix.live_geometry(cond, tracker_live))
         self.net = mva.load(tc_mva_path)
         # calo-seeded TimeClusterFinder clusters (opt-in): the device calo clusters (calo.reconstruct, from the

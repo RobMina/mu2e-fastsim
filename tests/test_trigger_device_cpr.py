@@ -411,6 +411,27 @@ def test_cal_helix_fit_direction_setting():
             calhelix.settings({**CHF, "fitdirection": bad}, MERGE)
 
 
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_cal_helix_dead_straws_change_the_live_hit_ratio_and_the_filter(precision):
+    """Offline#2035 end to end on the cpr seeds: dead planes (every straw of planes 8-27) through helix.faces /
+    live_geometry give the merged CalHelixFinder seeds a `hitratio_live` above the nominal ratio where the helix
+    crosses them, with the seeds and the nominal ratio unchanged, and a HelixFilter decision that useTrackerStatus
+    flips (tests/test_trigger_device.py::_live_ratio_flips_the_filter)."""
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", precision == "float64")
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_trigger_device import _live_ratio_flips_the_filter
+    from trigger.device import helix
+    G, inv, fz = _chf_geometry()
+    evs = _chf_events(np.random.default_rng(29), G, inv, 15)
+    live = np.ones((36, 6, 96), bool)
+    live[8:28] = False
+    nom = _chf_device(evs, G, fz, precision)
+    dead = _chf_device(evs, G, helix.faces(fz, helix.live_geometry(None, live.ravel())), precision)
+    seeds, raised = _live_ratio_flips_the_filter(nom, dead)
+    assert seeds >= 5 and raised >= 3, (seeds, raised)
+
+
 @pytest.mark.parametrize("fitdirection", ["downstream", "upstream"])
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_cal_helix_finder_matches_the_transcriptions(precision, fitdirection, monkeypatch):
