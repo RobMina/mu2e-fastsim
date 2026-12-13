@@ -161,12 +161,8 @@ def _cross_layer(rng, mat, T, x, u, e1, e2, n, thickness, B=None, z0=None, msc=T
     T, position, direction, stopped flag and path in the layer. backend "jax": eslab_jax on padded power-of-two
     batches with lane compaction (float64 unless MU2EFS_LAYER_FLOAT=float32). positron: eslab positron physics."""
     tcut, kcut = CUTS[mat.name]
-    slab = None
-    if backend == "jax":
-        def slab(rng_, mat_, T_, d, L, tc, kc, Bl, z0_, msc_, pos):
-            return _layer_jax(rng_, mat_, T_, d, L, tc, kc, Bl, z0_, msc_, positron=pos)
     return eslab.slab_local(rng, mat, T, x, u, e1, e2, n, thickness, tcut, kcut, B=B, z0=z0, msc=msc,
-                            positron=positron, slab=slab)
+                            positron=positron, slab=_layer_jax if backend == "jax" else None)
 
 
 def _layer_jax(rng, mat, T, d, L, tcut, kcut, B, z0, msc, min_bucket=256, chunk=64, positron=False):
