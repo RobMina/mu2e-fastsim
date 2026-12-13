@@ -36,6 +36,11 @@ electron's). starts(paths, pdg=-11) reads the positron births from the dumper ta
 from an RPC generator file. For W4 (RPC) pairs are the default: the generator-file bench entry (bench_prepare_starts,
 bench_run_starts) transports both legs of every RPC pair; approximation `rpc_legs=electron` keeps the electron only.
 The cetracker CLI writes the electron's injector table and records `rpc_legs` as electron for an RPC file.
+
+Births per call: every stage of a DeviceChain call ends with a drain whose cost does not grow with the call, so a W3/W4
+generator file runs fastest in large calls. run_batches cuts births (and positrons) into calls of BIRTHS_PER_CALL for
+the dtype (500,000 float32, 150,000 float64: the float64 size is set by device memory on an 80 GB card); the W3/W4
+bench rows are to time one call of that size (`--events`).
 """
 import json
 import time
@@ -763,6 +768,36 @@ def run(stops_or_births, seed, *, n=None, digis=True, event_timing=None, positro
     res = ch(births, seed, digis=digis, event_timing=event_timing, positrons=positrons, positron_rows=prow)
     res.update(rows=rows, generated=generated)
     return res
+
+
+# Births per DeviceChain call for generator-file births (W3 DIO, W4 RPC; run_batches and the W3/W4 bench rows). Every
+# stage ends a call with a drain (its last lanes run with the device mostly idle), whose cost does not grow with the
+# call, so larger calls cost less per birth. The float32 size fits an 80 GB card with room; the float64 size is set by
+# device memory (the tracker records of one call), not by speed. Both sizes were timed on DIO electrons (one leg); RPC
+# pairs carry two legs, and a float64 pair call of this size is checked by the next W4 float64 bench row.
+BIRTHS_PER_CALL = {"float32": 500_000, "float64": 150_000}
+
+
+def run_batches(births, seed, *, positrons=None, batch=None, **chain_kw):
+    """Generator-file births (births_from_starts; W3 DIO, W4 RPC) through run() in calls of `batch` births (default
+    BIRTHS_PER_CALL for chain_kw's dtype, float64 as DeviceChain). positrons (pair events): the positron births of the
+    same rows, cut at the same rows. Each call has its own seed, SeedSequence([seed, call]), so a call does not repeat
+    another's draws. Yields (first row of the call, run()'s dict) per call; the dicts are those of run(). The sizes
+    allow one call's device outputs at a time: copy what you keep to the host and drop each dict before taking the
+    next (a list of the dicts keeps every call's tracker records on the device). The last call, of n % batch births,
+    has a shape of its own and compiles once more."""
+    n = len(births)
+    if positrons is not None and len(positrons) != n:
+        raise ValueError(f"run_batches: {n} births but {len(positrons)} positron births")
+    dt = np.dtype(chain_kw.get("dtype", "float64")).name
+    batch = BIRTHS_PER_CALL[dt] if batch is None else int(batch)
+    if batch <= 0:
+        raise ValueError(f"run_batches: batch must be positive, not {batch}")
+    for k, a in enumerate(range(0, n, batch)):
+        b = min(a + batch, n)
+        cut = lambda f: None if f is None else f.iloc[a:b].reset_index(drop=True)
+        s = int(np.random.SeedSequence([int(seed), k]).generate_state(1, np.uint32)[0])
+        yield a, run(cut(births), s, positrons=cut(positrons), **chain_kw)
 
 
 def bench_prepare(n, seed=None):

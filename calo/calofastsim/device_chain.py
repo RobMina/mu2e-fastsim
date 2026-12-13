@@ -32,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+from hepsimlib import donors as D
 
 from .cluster import ClusterConfig, Geometry
 from .digi import DigiConfig, noise_pedestal
@@ -114,23 +115,12 @@ def _nearest_cell_table(library, disk_ids, binning):
     """(disk slot, flat query cell) -> occupied cell index (or -1) and a fallback flag, as library.sample."""
     edges = binning.arrays()
     shape = tuple(len(e) - 1 for e in edges)
-    labels = np.column_stack((library["entry_disk"], library["entry_cell"]))
-    occupied, inverse = np.unique(labels, axis=0, return_inverse=True)
-    inverse = inverse.reshape(-1)
+    occupied, order, starts, counts = D.occupied_cells(np.column_stack((library["entry_disk"], library["entry_cell"])))
     grid = np.stack(np.meshgrid(*[np.arange(s) for s in shape], indexing="ij"), axis=-1).reshape(-1, 3)
     table = np.full((len(disk_ids), len(grid)), -1, np.int64)
     fallback = np.ones((len(disk_ids), len(grid)), bool)
     for slot, disk in enumerate(disk_ids):
-        pool = np.flatnonzero(occupied[:, 0] == disk)
-        if not len(pool):
-            continue
-        distance = np.sum((grid[:, None, :] - occupied[pool, 1:][None, :, :]) ** 2, axis=2)
-        near = np.argmin(distance, axis=1)
-        table[slot] = pool[near]
-        fallback[slot] = distance[np.arange(len(grid)), near] != 0
-    order = np.argsort(inverse, kind="stable")
-    counts = np.bincount(inverse, minlength=len(occupied))
-    starts = np.r_[0, np.cumsum(counts[:-1])]
+        table[slot], fallback[slot] = D.nearest_cell(occupied, (disk,), grid)    # -1, True without support
     return table, fallback, order, starts, counts, shape
 
 
@@ -334,19 +324,6 @@ def entries_batch(entries, timing, event_row, n_events):
 
 # ----------------------------------------------------------------------------------------------- device stages
 
-def _bsearch(values, lo, hi, x, side, iters):
-    """Vectorised searchsorted of ``x`` in ``values[lo:hi]`` (per-element segments); returns an absolute index."""
-    import jax.numpy as jnp
-    for _ in range(iters):
-        mid = (lo + hi) // 2
-        v = values[jnp.clip(mid, 0, values.shape[0] - 1)]
-        go = (v < x) if side == "left" else (v <= x)
-        active = lo < hi
-        lo = jnp.where(active & go, mid + 1, lo)
-        hi = jnp.where(active & ~go, mid, hi)
-    return lo
-
-
 def sample_donors(lib: DeviceLibrary, q, uniform):
     """Donor library row per query (-1 without disk support), fallback flag; ``uniform`` in [0,1) per query."""
     import jax.numpy as jnp
@@ -355,8 +332,9 @@ def sample_donors(lib: DeviceLibrary, q, uniform):
     edges = (a["edges_energy"], a["edges_cosine"], a["edges_radius"])
     idx, outside = [], jnp.zeros(values.shape[0], bool)
     for k, e in enumerate(edges):
-        idx.append(jnp.clip(jnp.searchsorted(e, values[:, k], side="right") - 1, 0, e.shape[0] - 2))
-        outside = outside | (values[:, k] < e[0]) | (values[:, k] > e[-1])
+        i, o = D.cell_index_jax(e, values[:, k])
+        idx.append(i)
+        outside = outside | o
     ne, nc, nr = lib.shape
     flat = (idx[0] * nc + idx[1]) * nr + idx[2]
     slot = jnp.clip(jnp.searchsorted(a["disk_ids"], q["disk"]), 0, a["disk_ids"].shape[0] - 1)
@@ -368,33 +346,17 @@ def sample_donors(lib: DeviceLibrary, q, uniform):
     start, count = a["starts"][o], a["counts"][o]
     k_neighbors = lib.radius_neighbors
     if not k_neighbors:
-        draw = (uniform * count).astype(jnp.int64)
-        donor = a["order"][start + draw]
+        donor = D.cell_draw_jax(a["order"], start, count, uniform)
     else:
-        size = jnp.minimum(k_neighbors, count)
+        K = k_neighbors
+        size = jnp.minimum(K, count)
         draw = (uniform * size).astype(jnp.int64)
-        plain = a["order"][start + draw]
+        plain = D.cell_draw_jax(a["order"], start, size, uniform)
         rr = a["entry_radius"][a["radius_order"]]
         iters = int(max(lib.meta["max_cell"], 1)).bit_length() + 1
-        qr = q["radius"]
-        split = _bsearch(rr, start, start + count, qr, "left", iters) - start
-        K = k_neighbors
-        ar = jnp.arange(K)
-        left = split[:, None] - K + ar
-        right = split[:, None] + ar
-        valid_left = left >= 0
-        valid_right = right < count[:, None]
-        left = jnp.maximum(left, 0)
-        lv = rr[jnp.clip(start[:, None] + left, 0, rr.shape[0] - 1)]
-        first = _bsearch(rr, jnp.broadcast_to(start[:, None], left.shape), jnp.broadcast_to((start + count)[:, None],
-                         left.shape), lv, "left", iters) - start[:, None]
-        left = first + left - jnp.maximum(first, jnp.maximum(split - K, 0)[:, None])
-        pos = jnp.concatenate([left, jnp.minimum(right, count[:, None] - 1)], axis=1)
-        cand = a["radius_order"][jnp.clip(start[:, None] + pos, 0, a["radius_order"].shape[0] - 1)]
-        dist = jnp.abs(a["entry_radius"][cand] - qr[:, None])
-        dist = jnp.where(jnp.concatenate([valid_left, valid_right], axis=1), dist, jnp.inf)
-        rank = jnp.lexsort((cand, dist), axis=1)[:, :K]
-        eligible = jnp.sort(jnp.take_along_axis(cand, rank, axis=1), axis=1)
+        # the K nearest in radius (unrolled bisection, as this chain has always compiled it)
+        eligible = D.key_pool_jax(rr, a["radius_order"], a["entry_radius"], start, count, q["radius"], K, iters,
+                                  unroll=True)
         pooled = jnp.take_along_axis(eligible, jnp.minimum(draw, K - 1)[:, None], axis=1)[:, 0]
         donor = jnp.where(count <= K, plain, pooled)
     donor = jnp.where(supported & q["valid"], donor, -1)
@@ -405,16 +367,7 @@ def gather_steps(lib: DeviceLibrary, q, donor, slot, n_steps):
     """Sampled CSS (disk orientation) in flat capacity ``n_steps``; returns the step dict and the overflow count."""
     import jax.numpy as jnp
     a = lib.arrays
-    ok = donor >= 0
-    d = jnp.maximum(donor, 0)
-    length = jnp.where(ok, a["offsets"][d + 1] - a["offsets"][d], 0)
-    end = jnp.cumsum(length)
-    total = end[-1]
-    i = jnp.arange(n_steps)
-    row = jnp.clip(jnp.searchsorted(end, i, side="right"), 0, length.shape[0] - 1)
-    valid = i < total
-    src = a["offsets"][d[row]] + i - (end[row] - length[row])
-    src = jnp.where(valid, src, 0)
+    row, src, valid, d, overflow = D.gather_rows_jax(a["offsets"], donor, n_steps)
     rel = a["step_relative_position"][src]
     dframe = a["donor_frame"][d[row]]
     delta = jnp.einsum("nij,nj->ni", dframe, rel, precision=_physics(dframe, rel))
@@ -428,7 +381,7 @@ def gather_steps(lib: DeviceLibrary, q, donor, slot, n_steps):
                  position=q["position"][row] + delta, time=q["time"][row] + a["step_relative_time"][src],
                  energy_g4=a["step_energy_g4"][src], energy_birks=a["step_energy_birks"][src],
                  disk=a["step_disk"][src])
-    return steps, jnp.maximum(total - n_steps, 0)
+    return steps, overflow
 
 
 def _nearest_crystal(lib: DeviceLibrary, dslot, xy_local):
