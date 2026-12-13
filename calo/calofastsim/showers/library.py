@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+from hepsimlib import donors as D
+from hepsimlib.donors import frame
 
 from mu2efastsim.library import axes as LA
 from mu2efastsim.library import store as LS
@@ -38,34 +40,17 @@ class Binning:
         return edges
 
 
-def frame(direction):
-    """Right-handed column frames with z along each incident momentum."""
-    u = np.asarray(direction, dtype=float)
-    if u.ndim != 2 or u.shape[1] != 3 or not np.all(np.isfinite(u)):
-        raise ValueError("direction must have finite shape (N,3)")
-    norm = np.linalg.norm(u, axis=1)
-    if np.any(norm == 0):
-        raise ValueError("direction must be nonzero")
-    z = u / norm[:, None]
-    reference = np.zeros_like(z)
-    reference[:, 2] = 1
-    reference[np.abs(z[:, 2]) > .9] = (1, 0, 0)
-    x = np.cross(reference, z)
-    x /= np.linalg.norm(x, axis=1)[:, None]
-    y = np.cross(z, x)
-    return np.stack((x, y, z), axis=2)
+# frame (right-handed column frames with z along each incident momentum) is hepsimlib.donors.frame, imported above
 
 
 def cells(energy, cosine, radius, binning):
-    """Return clipped bin coordinates and an explicit out-of-range flag."""
+    """Return clipped bin coordinates and an explicit out-of-range flag (closed upper edge: hepsimlib.donors)."""
     values = np.column_stack((energy, cosine, radius))
     if not np.all(np.isfinite(values)):
         raise ValueError("entry features must be finite")
-    edges = binning.arrays()
-    index = np.column_stack([np.clip(np.searchsorted(e, values[:, k], side="right") - 1, 0, len(e) - 2)
-                             for k, e in enumerate(edges)])
-    outside = np.any(np.column_stack([(values[:, k] < e[0]) | (values[:, k] > e[-1])
-                                     for k, e in enumerate(edges)]), axis=1)
+    located = [D.cell_index(e, values[:, k]) for k, e in enumerate(binning.arrays())]
+    index = np.column_stack([i for i, _ in located])
+    outside = np.any(np.column_stack([o for _, o in located]), axis=1)
     return index, outside
 
 
@@ -134,28 +119,8 @@ def build(entries, steps, *, development, binning=Binning()):
     return packed
 
 
-def _radius_pool(rows, radius, query_radius, neighbors):
-    """Nearest rows with bounded query-by-K storage and library-row tie breaks.
-
-    Radius-sorted neighbors on either side bracket the nearest K. Left-hand
-    duplicate radii are canonicalized to the first library rows of each tie,
-    including when the candidate window begins partway through that tie.
-    """
-    sorted_rows = rows[np.argsort(radius[rows], kind="stable")]
-    sorted_radius = radius[sorted_rows]
-    split = np.searchsorted(sorted_radius, query_radius, side="left")
-    left = split[:, None] - neighbors + np.arange(neighbors)
-    right = split[:, None] + np.arange(neighbors)
-    valid_left = left >= 0
-    valid_right = right < len(rows)
-    left = np.maximum(left, 0)
-    first = np.searchsorted(sorted_radius, sorted_radius[left], side="left")
-    left = first + left - np.maximum(first, np.maximum(split - neighbors, 0)[:, None])
-    candidates = sorted_rows[np.column_stack((left, np.minimum(right, len(rows) - 1)))]
-    distance = np.abs(radius[candidates] - query_radius[:, None])
-    distance[~np.column_stack((valid_left, valid_right))] = np.inf
-    nearest = np.lexsort((candidates, distance), axis=1)[:, :neighbors]
-    return np.sort(np.take_along_axis(candidates, nearest, axis=1), axis=1)
+# nearest rows in radius with library-row tie breaks (rows, radius, query_radius, neighbors): hepsimlib.donors.key_pool
+_radius_pool = D.key_pool
 
 
 def sample(library, entries, rng, *, orientation="incident", radius_neighbors=0):
@@ -185,11 +150,7 @@ def sample(library, entries, rng, *, orientation="incident", radius_neighbors=0)
             raise ValueError(f"invalid query {name}")
     if len(rotation) != n:
         raise ValueError("query direction length mismatch")
-    labels = np.column_stack((library["entry_disk"], library["entry_cell"]))
-    occupied, inverse = np.unique(labels, axis=0, return_inverse=True)
-    order = np.argsort(inverse, kind="stable")
-    counts = np.bincount(inverse, minlength=len(occupied))
-    starts = np.r_[0, np.cumsum(counts[:-1])]
+    occupied, order, starts, counts = D.occupied_cells(np.column_stack((library["entry_disk"], library["entry_cell"])))
     donors = np.full(n, -1, dtype=np.int64)
     fallback = outside.copy()
     if radius_neighbors:
@@ -197,16 +158,12 @@ def sample(library, entries, rng, *, orientation="incident", radius_neighbors=0)
         bin_pool_size = np.zeros(n, dtype=np.int64)
     for disk in np.unique(entries["disk"]):
         where = np.flatnonzero(np.asarray(entries["disk"]) == disk)
-        pool = np.flatnonzero(occupied[:, 0] == disk)
-        if not len(pool):
-            fallback[where] = True
+        bins, moved = D.nearest_cell(occupied, (disk,), query[where])
+        fallback[where] |= moved                      # no support in the disk: moved everywhere, no draw
+        if bins[0] < 0:
             continue
-        distance = np.sum((query[where, None, :] - occupied[pool, 1:][None, :, :]) ** 2, axis=2)
-        near = np.argmin(distance, axis=1)
-        bins = pool[near]
-        fallback[where] |= distance[np.arange(len(where)), near] != 0
         if not radius_neighbors:
-            donors[where] = order[starts[bins] + (rng.random(len(where)) * counts[bins]).astype(np.int64)]
+            donors[where] = D.cell_draw(order, starts[bins], counts[bins], rng.random(len(where)))
             continue
         uniform = rng.random(len(where))
         bin_pool_size[where] = counts[bins]
@@ -222,12 +179,7 @@ def sample(library, entries, rng, *, orientation="incident", radius_neighbors=0)
             else:
                 eligible = _radius_pool(rows, library["entry_radius"], np.asarray(entries["radius"])[target], size)
                 donors[target] = eligible[np.arange(len(target)), draw]
-    supported = donors >= 0
-    length = np.zeros(n, dtype=np.int64)
-    length[supported] = np.diff(library["offsets"])[donors[supported]]
-    offsets = np.r_[0, np.cumsum(length)]
-    row = np.repeat(np.arange(n), length)
-    source = library["offsets"][donors[row]] + np.arange(offsets[-1]) - np.repeat(offsets[:-1], length)
+    supported, offsets, row, source = D.gather_rows(library["offsets"], donors)
     result = {k.removeprefix("step_"): v[source] for k, v in library.items() if k.startswith("step_")}
     relative = result.pop("relative_position")
     if orientation == "incident":
