@@ -127,16 +127,25 @@ def tail_layout():
 # rounds). Sized from the measured pending share per level over full passes (with at least 1.3x margin): level 0
 # about 23 % of the lanes; level 1 under 1 % (in float64 since the 1e-3 margin; with 1e-6 it was about 19 %, hence
 # its earlier (0.3, 0.25, 1/256)); the last level under 0.4 %. A pending lane beyond a bucket waits a step.
-# TSDEV_SHRINK_LEVELS overrides both ("" runs every round on every lane).
+# With the vacuum step (ts_vacuum_step sagitta or long) the vacuum steps are fewer and longer, so a larger share of
+# the lanes is in material at each step: level 0 pending about 35 % of the lanes on average with the vacuum step
+# (Run 1A cohorts, both dtypes, a CPU census of the step with its level-0 bucket at 0.3: 30 % mean, 50 % at the 99th
+# percentile with the waiting lanes, 5 % of the lane-steps waiting), levels 1 and 2 at most 1.0 % and 0.3 % as
+# before; level 0 takes half the lanes then (SHRINK_LEVELS_VACUUM).
+# TSDEV_SHRINK_LEVELS overrides all of them ("" runs every round on every lane).
 SHRINK_LEVELS_F32 = SHRINK_LEVELS_F64 = (0.3, 0.015625, 0.00390625)
+SHRINK_LEVELS_VACUUM = (0.5, 0.015625, 0.00390625)
 _SHRINK_ENV = os.environ.get("TSDEV_SHRINK_LEVELS")
 SHRINK_LEVELS = None if _SHRINK_ENV is None else tuple(float(v) for v in _SHRINK_ENV.split(",") if v)
 
 
-def shrink_levels():
-    """The cascade levels in effect: TSDEV_SHRINK_LEVELS (or a value set on SHRINK_LEVELS), else per dtype."""
+def shrink_levels(vacuum_step=False):
+    """The cascade levels in effect: TSDEV_SHRINK_LEVELS (or a value set on SHRINK_LEVELS), else
+    SHRINK_LEVELS_VACUUM when the step takes the vacuum step (vacuum_step), else per dtype."""
     if SHRINK_LEVELS is not None:
         return SHRINK_LEVELS
+    if vacuum_step:
+        return SHRINK_LEVELS_VACUUM
     return SHRINK_LEVELS_F64 if jax.config.jax_enable_x64 else SHRINK_LEVELS_F32
 PLANE_TOL_F32 = 1e-2   # mm; float32 rounding of Mu2e coordinates near z = 4179 mm is ~5e-4 mm
 
@@ -402,7 +411,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
             return tuple(a.at[idx].set(v, mode="drop") for a, v in zip(args, out)), done
 
         state = (h, xn, un, ok, cols)
-        levels = shrink_levels() or (1.0,)
+        levels = shrink_levels(s.vacuum_step_mm > s.step_mm) or (1.0,)
         deferred = jnp.zeros(n_lanes, bool)
         for level, frac in enumerate(levels):
             last = level == len(levels) - 1
