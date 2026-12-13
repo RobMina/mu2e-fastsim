@@ -52,10 +52,13 @@ def test_rpc_pmin_is_opt_in_by_name_and_reaches_the_bench_entry(monkeypatch):
     assert args == {"rpc_pmin": H.RPC_PMIN_FIDUCIAL} == {"rpc_pmin": 60.0}
     seen = []
     monkeypatch.setattr(H, "run", lambda births, seed, **kw: seen.append(kw) or {"nrow": None})
-    H.bench_run_starts((None, None, 1, None), **args)
+    rpc = (None, object(), 1, None)                                    # an RPC file: positron births present
+    H.bench_run_starts(rpc, **args)
     assert seen[-1]["rpc_pmin"] == 60.0
-    H.bench_run_starts((None, None, 1, None))
+    H.bench_run_starts(rpc)
     assert "rpc_pmin" not in seen[-1]                                  # default: run() as before
+    H.bench_run_starts((None, None, 1, None), **args)
+    assert "rpc_pmin" not in seen[-1]                                  # a DIO file ignores it
 
 
 def test_cetracker_cli_records_electron_for_an_rpc_pair_file(monkeypatch, tmp_path):
