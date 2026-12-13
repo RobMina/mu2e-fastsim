@@ -255,6 +255,7 @@ def test_tracker_status_live_table():
     """TrackerStatus from its DB text tables and from fcl Status rows -> live straws (not noSignal, not suppress):
     a plane, panels, single straws; Noise / Sparking / Pickup straws stay live; 0x400 (Disabled) is dead;
     a status a table does not allow, and an unknown name, are refused."""
+    pytest.importorskip("jax")
     from trigger.device import helix
     live = helix.tracker_live(helix.read_status_tables(STATUS_TABLES)).reshape(36, 6, 96)
     dead = {(p, q, s) for p, q, s in zip(*np.nonzero(~live))}

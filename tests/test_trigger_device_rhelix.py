@@ -30,7 +30,7 @@ RHF = {"AveragePitch": 0.6, "CentralPerpResolution": 12, "CentralRadialResolutio
        "targetconsistent": False, "targetconsistent_init": False}
 MERGER = {"MinHitOverlapFraction": 0.5, "MinNHitOverlap": 10, "deltanh": 5, "scaleXY": 1.1, "scaleZPhi": 0.75}
 TDIV, BKG = 1 << 10, 1 << 6
-E, H, KT, C = 9, 128, 3, 4
+E, H, KT, C = 10, 128, 3, 4
 
 
 def _zplane(p):
@@ -93,6 +93,10 @@ def _event(rng, kind):
         tcs.append({"hits": track(edep=2.9e-3) + noise(2)})
     elif kind == "steep":                   # small |lambda|: fitFZ pairs of the same plane fall below fitFZMinLambda
         tcs.append({"hits": track(lam=rng.choice([-1, 1]) * rng.uniform(40, 55)) + noise(2)})
+    elif kind == "interleave":              # one plane with hits in panels 0, 1, 2: sorted by unique panel alone
+        p = int(rng.integers(0, 36))        # (v13_41) the plane's two faces interleave (Offline#2128)
+        extra = [hit(500.0 * math.cos(a), 500.0 * math.sin(a), _zplane(p), p, 1000) for a in (0.5, 1.5, 2.5)]
+        tcs.append({"hits": track() + extra + noise(2)})
     elif kind == "dup":                     # the same hits in two clusters, the second with a calo cluster (as the
         a = track() + noise(3)              # calo-seeded time clusters): MergeHelices (UseCalo) keeps the second
         tcs.append({"hits": list(a)})
@@ -139,13 +143,13 @@ def _arrays(evs, ft, A):
 
 def _events():
     rng = np.random.default_rng(11)
-    kinds = ["two", "bkg", "one", "noise", "edep", "dup", "one", "two", "steep"]
+    kinds = ["two", "bkg", "one", "noise", "edep", "dup", "one", "two", "steep", "interleave"]
     return [_event(rng, k) for k in kinds]
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_tpr_helices_match_the_transcription(precision):
-    """9 synthetic events: the device seeds (count, collection order, every helix field, t0, t0err, the hit lists in
+    """10 synthetic events: the device seeds (count, collection order, every helix field, t0, t0err, the hit lists in
     hhits order with their hphi and flags) equal the transcription's, and MergeHelices (UseCalo) keeps the seeds the
     merger transcription keeps, with its chi2; the sample exercises prefilter removals, face / panel sort ties, hit
     selection, calo clusters in updateT0, a seed dropped by maxEDepAvg, a cluster without a helix, a merge of
