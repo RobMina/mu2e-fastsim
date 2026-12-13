@@ -13,6 +13,7 @@ from jax import lax
 
 from mu2efastsim import eloss, eloss_jax, materials, slab_jax, transport as tr
 from mu2efastsim import muradiative_jax as RJ
+from hepsimkernels import msc_jax as MJ, transport_jax as TJ
 from trkfastsim import devfloat as df
 from trkfastsim.sim import steps as st, steps_jax as sj
 df.register(__name__)   # follows the core device float when TRKFASTSIM_DEVICE_FLOAT=core
@@ -24,11 +25,6 @@ PIECE_TILE = 32
 
 def _fold(keys, value):
     return jax.vmap(lambda k: jax.random.fold_in(k, value))(keys)
-
-
-def _p_after(p, loss):
-    tk = jnp.sqrt(p * p + eloss.MMU ** 2) - eloss.MMU - loss
-    return jnp.sqrt(jnp.maximum((jnp.maximum(tk, 0) + eloss.MMU) ** 2 - eloss.MMU ** 2, 0))
 
 
 @df.jit
@@ -78,7 +74,7 @@ def _material_pairs(col, m, p, lost, keys, C):
     idx = jnp.nonzero(hit, size=C, fill_value=0)[0]
     valid = jnp.arange(C) < hit.sum()
     length = jnp.where(valid, col[idx, m], 0.0)
-    return idx, valid, length, _p_after(p[idx], lost[idx]), _fold(keys[idx], m)
+    return idx, valid, length, TJ.p_after(p[idx], lost[idx]), _fold(keys[idx], m)
 
 
 @df.jit
@@ -95,10 +91,10 @@ def _material_add(lost, idx, valid, dl):
 def _band_finish(MC, coeff, col, seg, p, before, lost):
     air = jnp.maximum(seg - col.sum(1), 0.0)
     ca = eloss_jax.MatConsts(*(f[-1] for f in MC))
-    lost = lost + eloss_jax._dedx(ca, jnp.maximum(_p_after(p, lost), 1.0), 1e9, eloss.MMU) * air
+    lost = lost + eloss_jax._dedx(ca, jnp.maximum(TJ.p_after(p, lost), 1.0), 1e9, eloss.MMU) * air
     columns = jnp.concatenate([col, air[:, None]], 1)
     xx0 = jnp.sum(columns * coeff[0], 1)
-    bp = jnp.where(seg > 0, 0.5 * (_p_after(p, before) + _p_after(p, lost)), 0.0)
+    bp = jnp.where(seg > 0, 0.5 * (TJ.p_after(p, before) + TJ.p_after(p, lost)), 0.0)
     pm = jnp.maximum(bp, 1.0)
     pb2 = (pm * pm / jnp.sqrt(pm * pm + eloss.MMU ** 2)) ** 2
     x2 = columns * coeff[1] / pb2[:, None]
@@ -177,7 +173,7 @@ def _band_moments(coeff, col, seg, p, before, lost):
     air = jnp.maximum(seg - col.sum(1), 0.0)
     columns = jnp.concatenate([col, air[:, None]], 1)
     xx0 = jnp.sum(columns * coeff[0], 1)
-    bp = jnp.where(seg > 0, 0.5 * (_p_after(p, before) + _p_after(p, lost)), 0.0)
+    bp = jnp.where(seg > 0, 0.5 * (TJ.p_after(p, before) + TJ.p_after(p, lost)), 0.0)
     pm = jnp.maximum(bp, 1.0)
     pb2 = (pm * pm / jnp.sqrt(pm * pm + eloss.MMU ** 2)) ** 2
     x2 = columns * coeff[1] / pb2[:, None]
@@ -195,7 +191,7 @@ def _band_loss(MC, coeff, col, seg, p, lost, keys):
 
     def material(m, acc):
         c = eloss_jax.MatConsts(*(f[m] for f in MC))
-        pp = _p_after(p, acc)
+        pp = TJ.p_after(p, acc)
         length = col[:, m]
         tk0 = jnp.sqrt(pp * pp + eloss.MMU ** 2) - eloss.MMU
         mk = _fold(keys, m)
@@ -216,10 +212,10 @@ def _band_loss(MC, coeff, col, seg, p, lost, keys):
         lost = lax.fori_loop(0, nmat, material, lost)
     air = jnp.maximum(seg - col.sum(1), 0.0)
     ca = eloss_jax.MatConsts(*(f[-1] for f in MC))
-    lost = lost + eloss_jax._dedx(ca, jnp.maximum(_p_after(p, lost), 1.0), 1e9, eloss.MMU) * air
+    lost = lost + eloss_jax._dedx(ca, jnp.maximum(TJ.p_after(p, lost), 1.0), 1e9, eloss.MMU) * air
     columns = jnp.concatenate([col, air[:, None]], 1)
     xx0 = jnp.sum(columns * coeff[0], 1)
-    bp = jnp.where(seg > 0, 0.5 * (_p_after(p, before) + _p_after(p, lost)), 0.0)
+    bp = jnp.where(seg > 0, 0.5 * (TJ.p_after(p, before) + TJ.p_after(p, lost)), 0.0)
     pm = jnp.maximum(bp, 1.0)
     pb2 = (pm * pm / jnp.sqrt(pm * pm + eloss.MMU ** 2)) ** 2
     x2 = columns * coeff[1] / pb2[:, None]
@@ -229,28 +225,9 @@ def _band_loss(MC, coeff, col, seg, p, lost, keys):
     return lost, xx0, bp, chi, thn
 
 
-def _tail(keys, chi, thmin, thn):
-    """Uncapped nuclear-tail Poisson process with per-proposal keys and core form-factor thinning."""
-    a = 1 / jnp.maximum(thmin, 1e-12) ** 2
-    b = 1 / tr.THETA_TAIL_MAX ** 2
-    lam = jnp.maximum(chi * (a - b), 0.0)
-    nk = _fold(keys, 0)
-    count = jax.vmap(lambda k, l: jax.random.poisson(k, l))(nk, lam)
-    maxcount = count.max(initial=0)
-
-    def body(i, out):
-        u = jax.vmap(lambda k: jax.random.uniform(jax.random.fold_in(k, i + 1), (3,), df.FLOAT))(keys)
-        th = 1 / jnp.sqrt(a - u[:, 0] * (a - b))
-        keep = (i < count) & (u[:, 1] < (1 + (th / thn) ** 2) ** -4)
-        ph = 2 * np.pi * u[:, 2]
-        return out + jnp.where(keep[:, None], th[:, None] * jnp.stack([jnp.cos(ph), jnp.sin(ph)], 1), 0.0)
-
-    return lax.fori_loop(0, maxcount, body, jnp.zeros((len(chi), 2)))
-
-
 @partial(df.jit, static_argnames=("sliced", "spread", "tail", "tail_k"))
 def _scatter(o, d, p0, lost, xx0, bh, bp, chi, thn, blen, keys, plane, sliced, spread, tail, tail_k):
-    pw = _p_after(p0, lost)
+    pw = TJ.p_after(p0, lost)
     pm = jnp.maximum(jnp.sqrt(p0 * jnp.maximum(pw, 1.0)), 1.0)
     xt = xx0.sum(1)
     beta2 = pm * pm / (pm * pm + eloss.MMU ** 2)
@@ -278,15 +255,15 @@ def _scatter(o, d, p0, lost, xx0, bh, bp, chi, thn, blen, keys, plane, sliced, s
     dth = z[:, :2] * a[:, None]
     dy = z[:, :2] * (syt / jnp.maximum(a, 1e-30))[:, None] + z[:, 2:] * b[:, None]
     if tail:
-        thmin = sj._tail_threshold(chi.sum(1), th0, tail_k)
+        thmin = MJ.tail_threshold(chi.sum(1), th0, tail_k)
 
         def add(k, s):
-            angle = _tail(_fold(keys, k + 1), chi[:, k], thmin, thn[:, k])
+            angle = MJ.nuclear_tail(_fold(keys, k + 1), chi[:, k], thmin, thn[:, k], tr.THETA_TAIL_MAX, df.FLOAT)
             return s[0] + angle, s[1] + angle * bh[:, k, None]
 
         dth, dy = lax.fori_loop(0, chi.shape[1], add, (dth, dy))
     L = (o[:, 1] - plane) / -d[:, 1]
-    end, dn = sj._kink(o + d * L[:, None], d, dth, dy)
+    end, dn = TJ.kick(o + d * L[:, None], d, dth, dy)
     back = (end[:, 1] - plane) / dn[:, 1]
     tk = jnp.sqrt(p0 * p0 + eloss.MMU ** 2) - eloss.MMU - lost
     return end - dn * back[:, None], dn, pw, L - back, tk > 0.5

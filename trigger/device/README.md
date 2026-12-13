@@ -627,6 +627,28 @@ kernels, K the pair capacity: 2 x batch for the two TimeClusterFinder producers)
 The decisions are the same bit for bit as with one cluster at a time (39,000 events x 25 paths in each dtype, on the
 GPU).
 
+Three more changes cut the time-cluster stage further on a GPU, again with the same decisions bit for bit:
+
+- The P^2 median update and the cluster-mean sum run `timecluster.UNROLL` steps per loop iteration (4 on a GPU, 1 on a
+  CPU), steps past the end masked.
+- Refinement looks for the worst member over chunks of `REFINE_CAP` member rows, not over every hit of the event.
+- The pair capacity has tiers (`PAIR_TIERS`, 1, 2 and 4 times the base capacity): a batch runs at the smallest tier
+  that holds its candidates, and only a batch with more candidates than the largest tier takes the full batched path.
+  One branch runs per batch (`lax.switch`).
+
+One job, NVIDIA A100-SXM4-80GB, 13,000 fresh events per pass, batch 1024, median of 3 runs interleaved:
+
+| time-cluster loops on the GPU | float32 (events/s) | float64 (events/s) |
+|---|---|---|
+| one cluster at a time | 559 | 606 |
+| side by side | 22,968 | 20,424 |
+| plus unrolled loops, refinement chunks and capacity tiers (default) | 32,393 | 27,132 |
+
+The time-cluster stage alone goes from 31 to 20.5 microseconds per event in both dtypes. The tiers add compiled
+branches: setup with a warm compile cache is 58 s, against 32 s before.
+
+The decisions match main bit for bit: 39,000 events x 25 paths in each dtype, on the GPU.
+
 ## Data provenance (track fit)
 
 `data/ElementsList.data`, `data/IsotopesList.data` and `data/MaterialsList.data` are Mu2e Offline v13_41_01's
