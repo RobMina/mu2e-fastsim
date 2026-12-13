@@ -1,5 +1,5 @@
-"""CalHelixFinder (CalPatRec, with CalHelixFinderAlg) and MergeHelices (TrkReco), Offline v13_41_01, on the device,
-for the cpr paths.
+"""CalHelixFinder (CalPatRec, with CalHelixFinderAlg) and MergeHelices (TrkReco), Offline v13_52_00 (SimJob
+MDC2025bj) with mu2e-trig-config v8_16_00, on the device, for the cpr paths.
 
 A port of the stock finder per (event, time peak) and helicity, with the stock arithmetic, as the literal
 transcriptions tests/cal_helix_reference.py and tests/merge_helices_reference.py write it:
@@ -18,6 +18,12 @@ transcriptions tests/cal_helix_reference.py and tests/merge_helices_reference.py
 - stock state that crosses calls is kept: the triplet search's shared `_hdfdz` (the use-mpv search starts each track
   from the slope the last findDfDz left), the trial add/remove rounding of rescueHits, the counters rescueHits does
   not take back, and the hit buffer of the Helix copy (see the reference's docstring).
+
+Since v13_41_01: the HelixSeed t0 divides the flight by the sine of the dip angle, signed by the module's
+fitdirection (Mu2e/Offline#2115; trig-config v8_16_00 sets TrigCalHelixFinderUe upstream, mu2e-trig-config#189),
+cleanUpWeightedCircleFit starts its minimum at FLT_MAX, so refineHelixParameters removes the hit whose removal gives
+the smallest circle chi2 (#2118), and the hit ratio weights each face crossing by its live straws when `fz` carries a
+TrackerStatus live table (helix.hit_ratio, #2035).
 
 Per-hit loops are vectorised over the peak's hit slots; the sequential walks (faces, the triplet seeds, refits, the
 cleanup loops, double sums in hit order) are jax.lax while loops, so each piece is traced once.
@@ -51,7 +57,7 @@ NCHOICES = 32                                # phi-z slope choices per station p
 LOOP_CAP = 1000                              # iteration cap of the loops that stock does not bound
 E_MASS = 0.510998910                         # e- mass (ParticleList), MeV
 C_LIGHT = (2.99792458e+8 * 1000.0) / 1.e+9   # CLHEP c_light, mm/ns
-# StrawHitFlag bit positions (RecoDataProducts/inc/StrawHitFlag.hh, v13_41_01)
+# StrawHitFlag bit positions (RecoDataProducts/inc/StrawHitFlag.hh, v13_52_00)
 SHF_BITS = {
     "Stereo": 0, "EnergySelection": 1, "RadiusSelection": 2, "TimeSelection": 3, "BackgroundCluster": 5,
     "Background": 6, "Isolated": 7, "Outlier": 8, "OtherBackground": 9, "TimeDivision": 10, "TimeCluster": 11,
@@ -90,6 +96,10 @@ def settings(finder, merger):
     minx, maxx = np.float32(0.0), np.float32(0.025)
     stepx = np.float32((maxx - minx) / np.float32(nb))
     hel = tuple(int((h > 0) - (h < 0)) for h in finder["Helicities"])
+    fdir = str(finder.get("fitdirection", "")).lower()           # TrkFitDirection::fitDirectionFromName
+    if fdir not in ("downstream", "upstream"):                    # dzdt() == 0: the module throws (CONFIG)
+        raise ValueError(f'CalHelixFinder: fitdirection must be "downstream" or "upstream", got '
+                         f'"{finder.get("fitdirection")}"')
     if not 1 <= len(hel) <= 2:
         raise ValueError("device CalHelixFinder supports one or two helicities")
     s = {"hsel": _mask(a["HelixFitSelectionBits"]), "bkgsel": _mask(a["BackgroundSelectionBits"]),
@@ -106,6 +116,7 @@ def settings(finder, merger):
          "tv2": np.float32(te2 * te2), "minx": minx, "maxx": maxx, "stepx": stepx, "nb": nb,
          "ixmax": int(np.float32(maxx / stepx)), "maxedep": np.float32(finder["maxEDepAvg"]),
          "minnhtc": int(finder["minNHitsTimeCluster"]), "helicities": hel,
+         "dzdt": 1.0 if fdir == "downstream" else -1.0,
          # MergeHelices
          "minnover": int(merger["MinNHitOverlap"]), "minfrac": np.float32(merger["MinHitOverlapFraction"]),
          "deltanh": int(merger["deltanh"]), "scalexy": np.float32(merger["scaleXY"]),
@@ -386,8 +397,9 @@ def _remove_xy(P, T, iw, on):
 
 def _refine(P, S, T, s0, on):
     """refineHelixParameters (its failure branch is unreachable: the residual loop exits with no worst hit), as one
-    loop with one refit: step 0 the weighted fit from the sums' circle; step 1 the entry test and cleanUpCircle
-    (whose minimum starts at -1); then the residual loop, a refit after each removal."""
+    loop with one refit: step 0 the weighted fit from the sums' circle; step 1 the entry test and
+    cleanUpWeightedCircleFit (its minimum starts at FLT_MAX, Mu2e/Offline#2118: the hit whose removal gives the
+    smallest circle chi2 is removed, then a refit); then the residual loop, a refit after each removal."""
     pos = jnp.arange(P["x"].shape[0])
 
     def cond(c):
@@ -399,7 +411,7 @@ def _refine(P, S, T, s0, on):
         dr = _radial(P, hcx, hcy, r)
         iw, wv = _fmax(_m(dr, dr, T["xyw"]), mk, S["hitchi2"])
         rows = T["sxy"][None, :] - _terms(P["x"], P["y"], T["xyw"])
-        ic, _ = _fmin(_f(_lsq(rows)["chi2c"]), mk, np.float32(-1.))
+        ic, _ = _fmin(_f(_lsq(rows)["chi2c"]), mk, np.float32(np.finfo(np.float32).max))
         chi2 = _f(_lsq(T["sxy"])["chi2c"])
         enter = ~((chi2 <= S["chi2xy"]) & (wv <= S["hitchi2"]))
         rmi = jnp.where(ph == 1, ic, jnp.where(ph == 2, iw, -1))
@@ -1030,8 +1042,9 @@ def _helicity(P, A, S, G, R):
     mm2mev = (3.0 / 10.0) * float(G["bz"])                 # CalHelixFinder's double _bz0, not rounded
     mom = _m(Rd, mm2mev) / jnp.cos(jnp.arctan(td))
     beta = jnp.abs(mom) / _g(jnp.sqrt(_m(mom, mom) + E_MASS * E_MASS))     # opaque: XLA makes x / sqrt(y) x * rsqrt(y)
-    pitch = PI / 2.0 - jnp.arctan(td)
-    t0 = _d(P["ct"]) - _g((P["tz"] - z0) / jnp.sin(pitch)) / _m(beta, C_LIGHT)
+    # sinDip = _fdir.dzdt() * |sin(atan(tandip))| (Mu2e/Offline#2115)
+    sindip = _m(S["dzdt"], jnp.abs(jnp.sin(jnp.arctan(td))))
+    t0 = _d(P["ct"]) - _g((P["tz"] - z0) / sindip) / _m(beta, C_LIGHT)
     good = (H["used"] == 1) & P["valid"]
     esum = _seqsum(_m(P["edep"], P["nsh"].astype(F32)), good, np.float32(0))
     nsh = jnp.sum(jnp.where(good, P["nsh"], 0))
@@ -1211,14 +1224,14 @@ def _merge_event(sd, H, S, fz):
     px = ccx[:, None] + _m(R[:, None], jnp.cos(az))
     py = ccy[:, None] + _m(R[:, None], jnp.sin(az))
     rf = jnp.sqrt(_m(px, px) + _m(py, py))
-    from .helix import TRACKER_RIN, TRACKER_ROUT, expected_faces
-    nface = jnp.sum(~(rf < TRACKER_RIN) & ~(rf > TRACKER_ROUT), axis=1)
-    expected = jnp.asarray(expected_faces(len(fz)))[nface]
+    from .helix import TRACKER_RIN, TRACKER_ROUT, hit_ratio
+    hr, hrl = hit_ratio(nsh, px, py, ~(rf < TRACKER_RIN) & ~(rf > TRACKER_ROUT), fz)
     return {"ok": alive, "helicity": sd["helicity"].astype(F32), "R": R, "rcent": sd["rcent"], "fcent": sd["fcent"],
             "lambda": lam, "fz0": sd["fz0"], "t0": sd["t0"], "edep": sd["edep"],
             "p": _m(jnp.sqrt(_m(R, R) + _m(lam, lam)), MM2MEV), "pt": _m(R, MM2MEV), "d0": sd["rcent"] - R,
             "chi2xy": cxy, "chi2zphi": czp, "chi2xy_finder": sd["chi2xy"], "chi2zphi_finder": sd["chi2zphi"],
-            "nsh": nsh.astype(F32), "nloops": nloops, "hitratio": nsh.astype(F32) / expected,
+            "nsh": nsh.astype(F32), "nloops": nloops, "hitratio": hr,
+            **({} if hrl is None else {"hitratio_live": hrl}),
             "tandip": jnp.abs(lam) / R,
             "hits": jnp.where(sd["mask"], sd["ci"], -1), "hphi": sd["hphi"], "flag": sd["flag"],
             "xyw": sd["xyw"], "zw": sd["zw"]}

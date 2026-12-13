@@ -10,7 +10,7 @@ and lumi-stream paths) of the production menu, from StrawDigis to per-path decis
 | background flags | `DeltaFinder` (TrigFlagPH) | port with the stock arithmetic and orders (`deltafinder.py`); opt-in (off: no hit flagged) | bit for bit; see [Background flags](#background-flags-deltafinder) |
 | time clusters | `TimeClusterFinder` | port with the stock arithmetic (`timecluster.py`; transcription `tests/time_cluster_reference.py`), incl. the TMVA hit MLPs and, given the calo clusters and ClusterCaloMVA, the calo seeds | equal to stock in every event; the calo seeds with `Chain(tc_calo=True)` (off: no calo seed); see [tpr time clusters](#time-clusters-of-the-tpr-paths-timeclusterfinder) |
 | time clusters (apr) | `TZClusterFinder` (TrigTZClusterFinder) | port with the stock arithmetic (`tzcluster.py`); opt-in (off: the TimeClusterFinder port with TZ's `clusterThresh`) | on: equal to stock in every event; off: approximation; see [apr time clusters](#time-clusters-of-the-apr-paths-tzclusterfinder) |
-| helices | `RobustHelixFinder` (tpr), `AgnosticHelixFinder` (apr) | compact fit with the stock per-face hit selection and chi2 definitions (`helix.py`); the hit ratio over `HelixTool`'s nominal face z | approximation |
+| helices | `RobustHelixFinder` (tpr), `AgnosticHelixFinder` (apr) | compact fit with the stock per-face hit selection and chi2 definitions (`helix.py`); the hit ratio over `HelixTool`'s nominal face z, with its straw live fraction given a TrackerStatus table (see [Hit ratio](#hit-ratio-and-trackerstatus)) | approximation |
 | helices (tpr) | `RobustHelixFinder` + `MergeHelices` (TrigHelixFinder(Ue), TrigHelixMergerDe / Ue) | port with the stock arithmetic (`rhelix.py`); opt-in (`Chain(tpr_helix=True)`, off: the compact fit) | on: equal to stock given the stock time clusters; see [tpr helices](#helices-of-the-tpr-paths-robusthelixfinder) |
 | helices (apr) | `AgnosticHelixFinder` (TrigAprHelixFinder) + `MergeHelices` | port with the stock arithmetic (`aprhelix.py`); opt-in with `tz=True` (`apr_helix=True`) | equal to stock given its inputs; see [apr helices](#helices-of-the-apr-paths-agnostichelixfinder) |
 | helix cuts | `HelixFilter` | same cuts, incl. the D0-phi prescale counter on the host | exact given the helix |
@@ -80,7 +80,19 @@ are otherwise listed as skipped. With them off, no other path changes.
 
 `mpr.py` ports `RobustMultiHelixFinder` (Compton flagging, triplet circle search with the per-panel stub selection,
 the dz/dphi scan and fits, the z-phi and z-t filters, the chi2 circle refit with hit removal, duplicate removal) and
-`MergeHelices` (overlap, hit-count and chi2 rules; the merged seed's `LsqSums4` circle chi2). The helix cuts read the
+`MergeHelices` (overlap, hit-count and chi2 rules; the merged seed's `LsqSums4` circle and z-phi chi2) of Offline
+v13_52_00 (SimJob MDC2025bj; menu mu2e-trig-config v8_16_00). Since v13_41_01 the finder changed in three places, all
+ported:
+
+- #2129: the fourth circle point is `x3 - x2` (no longer the first panel's point), the stub selection keeps one hit
+  per panel (the closest, in walk order) and the stub chi2 is their sum;
+- #2200: the stored hits carry their helix azimuth (`phi + 2 pi nloop`, the loop count from the helix's `fz0` and
+  `lambda`), so `MergeHelices`' chi2dZPhi is no longer 0 and the `maxChi2PhiZ` cut of `mpr_TrkDe_80m70p_D0200`
+  acts;
+- #2207: the Compton `dphi` wraps at pi, and the search loop of a time cluster stops when the best helix used no
+  hit. The port runs the searches of a batch in a `while_loop` that ends when every cluster has stopped; at each
+  iteration only the clusters still searching are gathered (`K` slots, the full batch when more are live), so the
+  skipped searches do not run and the results equal the vmapped walk bit for bit. The helix cuts read the
 `HelixTool` quantities of the merged seeds. The port follows the stock arithmetic, so that the discrete choices of the
 finder come out as in stock:
 
@@ -116,8 +128,8 @@ Device on stock digis, against the stock replay (development: 19,543 events; hel
 | held-out: time-cluster / helix filter passes | 18,056 / 17,562 | 18,056 / 17,562 | 18,056 / 17,562 |
 | held-out path acceptance, paired difference | 0.8831 | -0.33 +- 0.10 pp | -0.16 +- 0.10 pp |
 
-The panel hits are those of stock (bit for bit) and the hit ratio uses `HelixTool`'s nominal face z, so the finder
-sees stock's inputs. All helix quantities agree with the stock printout in about 98.6 % of the events with a time
+The validation below is on the v13_41 port; the v13_52_00 port is pending its rerun. The panel hits are those of
+stock (bit for bit) and the hit ratio uses `HelixTool`'s nominal face z, so the finder sees stock's inputs. All helix quantities agree with the stock printout in about 98.6 % of the events with a time
 cluster (both precisions give the same helices); the hit ratio differs in 0.7 % of the helices. Clusters with more
 than 64 hits (28 development and 19 held-out events) and 2 development events with the sort fallback account for part
 of the rest. Adding the mpr paths changes no decision of the other paths. The port is not tuned for speed: a decide
@@ -128,7 +140,11 @@ its GPU rate is not measured.
 
 With `Chain(cpr=True)` the cpr paths run the calo stage, `CalTimePeakFinder` (`cpr.py`) and then `calhelix.py`: the
 port of `CalHelixFinder` (with `CalHelixFinderAlg`) per (event, time peak), both helicities, and `MergeHelices` per
-event over the finder's seeds in time-peak order. `HelixFilter` reads the merged seeds through `HelixTool` (non-outlier
+event over the finder's seeds in time-peak order, as in Offline v13_52_00 (SimJob MDC2025bj) with mu2e-trig-config
+v8_16_00. Since v13_41_01: the seed t0 uses the sine of the dip angle times the fit direction's sign (#2115);
+`cleanUpWeightedCircleFit` starts its minimum at `FLT_MAX` (#2118), so the circle cleanup removes hits it used to
+keep; the menu sets `fitdirection: upstream` on `TrigCalHelixFinderUe` (trig-config #189), and `calhelix.settings`
+reads it (`downstream` or `upstream`, anything else raises). `HelixFilter` reads the merged seeds through `HelixTool` (non-outlier
 hits, the nominal face z), with MergeHelices' recomputed chi2dXY / chi2dZPhi. The port equals the literal
 transcriptions `tests/cal_helix_reference.py` and `tests/merge_helices_reference.py` bit for bit, as the mpr port does
 (float32 values, the double steps in float64, no fused multiply-add, chained divisions kept as written, libstdc++
@@ -150,6 +166,9 @@ one digi axis per file, so fewer shapes compile).
 `KalSeedFilter` (CalSeedFit) is the response layer, as for the tpr and mpr paths: its cuts on the merged seeds'
 helix quantities, times a pass factor per path from the development files (both shipped responses, draw keys 600+).
 
+The validation below is on the v13_41 port and the stored v13_41 seeds; the v13_52_00 port is pending its rerun
+(the t0 of every seed and some refined circles change).
+
 Validation on the production CE files (Offline v13_41, OnSpill), with `deltafinder=True`; development files 1-5
 (14,052 events) and held-out files 6-10 (13,992), the split and the rule (time-cluster and helix stages equal to stock,
 every path within 2 % / 2 sigma) declared before the held-out read:
@@ -168,6 +187,24 @@ t0: De 3,312, Ue 2,260 seeds; the float32 port gives stock's t0 rounded to float
 where every time peak has fewer straw hits than the paths' TimeClusterFilter minimum, stock never runs the finder
 (the filter stops the path first), so no seeds are stored; the decisions do not depend on it.
 
+
+### Hit ratio and TrackerStatus
+
+`HelixFilter`'s hit ratio is the helix's straw-hit count over the expected faces. Since Offline #2035 (in v13_52_00,
+SimJob MDC2025bj) `HelixTool` counts each face crossing with its live fraction: the panel the helix crosses, the
+nearest straw of each layer around the crossing, and the share of them with signal in `TrackerStatus` (none of
+Absent, NoWire, NoHV, NoLV, NoGas, LowGasGain, NoHVPreamp, NoCalPreamp, Disabled; not suppressed). The filters
+(`paths._check_helix`) apply the hit-ratio cut last and skip it when `minHitRatio <= 0`.
+
+`helix.hit_ratio` is the port (transcription `tests/helix_tool_reference.py`), used by `helix.py`, `mpr.py` and
+`calhelix.py` (and so the tpr and apr ports, which merge through it). The live table is an input:
+`Chain(tracker_live=...)`, a boolean per straw (20,736). The default is all straws live, where every live fraction
+is 1 and the ratio is the nominal one, bit for bit. `helix.live_from_config` builds the table from the
+`trackerStatus` block of `ProditionsService` (the `Status` rows: StrawId, mask level, status names or bits);
+with `useDb: true` it needs the DB tables as text (`helix.read_status_tables`: TrkPlaneStatus, TrkPanelStatus,
+TrkStrawStatusLong, TrkStrawStatusShort), which the host does not fetch. `helix.live_geometry` takes the straw
+geometry from the conditions and requires it to be the nominal tracker. With a table, the seeds carry
+`hitratio_live`, and the paths read it when the path's settings have `useTrackerStatus`.
 ### Time clusters of the tpr paths (TimeClusterFinder)
 
 `timecluster.py` ports `TimeClusterFinder` (Offline v13_41_01, TrkPatRec, with TrkReco `TrkTimeCalculator` and
