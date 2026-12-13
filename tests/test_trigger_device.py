@@ -295,8 +295,20 @@ def test_helix_solve3_matches_a_pivoted_solve_and_keeps_the_fit_free_of_solver_c
     hit = {k: jnp.zeros(8) for k in ("x", "y", "udx", "udy", "uvar", "vvar")}
     hit.update(uface=jnp.arange(8), nsh=jnp.ones(8, int))
     s = {"maxrpull": 5.0, "maxdr": 100.0}
-    txt = str(jax.make_jaxpr(lambda h, m: helix._circle(h, m, s))(hit, jnp.ones(8, bool)))
-    assert " lu" not in txt and "triangular_solve" not in txt and "custom_linear_solve" not in txt
+    prims = set()
+
+    def walk(jx):
+        for eq in jx.eqns:
+            prims.add(eq.primitive.name)
+            for v in eq.params.values():
+                for sub in (v if isinstance(v, (list, tuple)) else [v]):
+                    if hasattr(sub, "jaxpr"):
+                        walk(sub.jaxpr if hasattr(sub.jaxpr, "eqns") else sub.jaxpr.jaxpr)
+                    elif hasattr(sub, "eqns"):
+                        walk(sub)
+    walk(jax.make_jaxpr(lambda h, m: helix._circle(h, m, s))(hit, jnp.ones(8, bool)).jaxpr)
+    assert "scan" in prims or "while" in prims or "add" in prims
+    assert not prims & {"lu", "triangular_solve", "custom_linear_solve", "cholesky", "lu_pivots_to_permutation"}
 
 
 F32_SCRIPT = r'''
