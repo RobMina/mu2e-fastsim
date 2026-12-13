@@ -2,10 +2,11 @@
 import numpy as np
 import pytest
 
-import jax.numpy as jnp
+jax = pytest.importorskip("jax")
+import jax.numpy as jnp  # noqa: E402
 
-from hepsimkernels import ehelix_jax as HJ, field_jax as FJ
-from beamfastsim import fieldaccuracy as FA
+from hepsimkernels import ehelix_jax as HJ, field_jax as FJ  # noqa: E402
+from beamfastsim import fieldaccuracy as FA  # noqa: E402
 
 B = np.array([0.0, 0.0, 1.0])                 # T
 P = 50.0                                       # MeV/c
