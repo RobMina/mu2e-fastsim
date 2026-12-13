@@ -30,7 +30,7 @@ RHF = {"AveragePitch": 0.6, "CentralPerpResolution": 12, "CentralRadialResolutio
        "targetconsistent": False, "targetconsistent_init": False}
 MERGER = {"MinHitOverlapFraction": 0.5, "MinNHitOverlap": 10, "deltanh": 5, "scaleXY": 1.1, "scaleZPhi": 0.75}
 TDIV, BKG = 1 << 10, 1 << 6
-E, H, KT, C = 8, 128, 3, 4
+E, H, KT, C = 9, 128, 3, 4
 
 
 def _zplane(p):
@@ -91,6 +91,8 @@ def _event(rng, kind):
         tcs.append({"hits": noise(18)})
     elif kind == "edep":                    # a helix dropped by maxEDepAvg
         tcs.append({"hits": track(edep=2.9e-3) + noise(2)})
+    elif kind == "steep":                   # small |lambda|: fitFZ pairs of the same plane fall below fitFZMinLambda
+        tcs.append({"hits": track(lam=rng.choice([-1, 1]) * rng.uniform(40, 55)) + noise(2)})
     elif kind == "dup":                     # the same hits in two clusters, the second with a calo cluster (as the
         a = track() + noise(3)              # calo-seeded time clusters): MergeHelices (UseCalo) keeps the second
         tcs.append({"hits": list(a)})
@@ -137,17 +139,19 @@ def _arrays(evs, ft, A):
 
 def _events():
     rng = np.random.default_rng(11)
-    kinds = ["two", "bkg", "one", "noise", "edep", "dup", "one", "two"]
+    kinds = ["two", "bkg", "one", "noise", "edep", "dup", "one", "two", "steep"]
     return [_event(rng, k) for k in kinds]
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_tpr_helices_match_the_transcription(precision):
-    """8 synthetic events: the device seeds (count, collection order, every helix field, t0, t0err, the hit lists in
+    """9 synthetic events: the device seeds (count, collection order, every helix field, t0, t0err, the hit lists in
     hhits order with their hphi and flags) equal the transcription's, and MergeHelices (UseCalo) keeps the seeds the
-    merger transcription keeps, with its chi2; the sample exercises prefilter removals, unique-panel sort ties, hit
-    selection, calo clusters in updateT0, a seed dropped by maxEDepAvg, a cluster without a helix and a merge of
-    duplicate seeds decided by the calo cluster."""
+    merger transcription keeps, with its chi2; the sample exercises prefilter removals, face / panel sort ties, hit
+    selection, calo clusters in updateT0, a seed dropped by maxEDepAvg, a cluster without a helix, a merge of
+    duplicate seeds decided by the calo cluster, and each v13_52_00 change: faces that the unique-panel sort would
+    interleave (Offline#2128), median-fit pairs on the same station-local face (uniqueFace, Offline#2135) and fitFZ
+    pairs after a skipped low-lambda pair (continue, Offline#2135)."""
     jax = pytest.importorskip("jax")
     import robust_helix_reference as R
     import merge_helices_reference as MR
@@ -200,7 +204,8 @@ def test_tpr_helices_match_the_transcription(precision):
         for k, a in zip(kept, alive):
             assert mg["chi2xy"][e, a] == ft(k["chi2xy"]) and mg["chi2zphi"][e, a] == ft(k["chi2zphi"]), (e, a)
     assert nseeds >= 6 and nmerged > 0 and ncalo >= 2, (nseeds, nmerged, ncalo)
-    for key in ("prefiltered", "sort_ties", "dropped_edep"):
+    for key in ("prefiltered", "sort_ties", "dropped_edep", "face_interleaved", "median_station_face",
+                "fz_fill_after_low"):
         assert diag.get(key, 0) > 0, (key, diag)
 
 

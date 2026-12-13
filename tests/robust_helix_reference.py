@@ -1,10 +1,11 @@
-"""A literal transcription of the stock RobustHelixFinder module (TrkPatRec, Mu2e Offline v13_41_01, Apache License
-2.0) with RobustHelixFit, RobustHelixFinderData / TrkFaceData and MedianCalculator (TrkReco, Mu2eUtilities), time
-cluster by time cluster, as the reference for the device port (trigger/device/rhelix.py) and the stock helix-seed
-comparison. Covered configuration: median circle init and fit, no triple radius, no hit-error weights, the circle
-fit's calo cluster off (UseCaloCluster false), initFZ (not the dz-frequency variant), no hit MVA, no stereo update,
-a single output collection; the module's diagnostics are off and the HelixTool direction of propagation (written to
-the seed, read by nothing downstream of the comparison) is not transcribed.
+"""A literal transcription of the stock RobustHelixFinder module (TrkPatRec, Mu2e Offline v13_52_00, SimJob
+MDC2025bj, Apache License 2.0) with RobustHelixFit, RobustHelixFinderData / TrkFaceData and MedianCalculator
+(TrkReco, Mu2eUtilities), time cluster by time cluster, as the reference for the device port
+(trigger/device/rhelix.py) and the stock helix-seed comparison. Covered configuration: median circle init and fit,
+no triple radius, no hit-error weights, the circle fit's calo cluster off (UseCaloCluster false), initFZ (not the
+dz-frequency variant), no hit MVA, no stereo update, a single output collection; the module's diagnostics are off
+and the HelixTool direction of propagation (written to the seed, read by nothing downstream of the comparison) is
+not transcribed.
 
 Typing follows the C++: numpy float32 scalars (`f`) for every C++ float, so each operation rounds as float does;
 Python floats (IEEE double, no fused multiply-add) where C++ uses double or promotes (double literals, M_PI,
@@ -16,17 +17,17 @@ correctly rounded float sqrt.
 
 Stock details kept:
 - fillFaceOrderedHits: the time cluster's hits with a HitSelectionBits bit and no HitBackgroundBits bit, in stored
-  order, sorted by unique panel with libstdc++'s std::sort (ties: introsort, heap-sort fallback, final insertion
-  sort; `std_sort`, as in the AgnosticHelixFinder transcription). A face's range [idChBegin, idChEnd) runs from
-  its first to its last hit in that order, so it also covers the other face's hits of the same plane (the panels of
-  the two faces interleave): every face walk (filterCircleHits, filterHits) visits them in both faces, in face order.
-- XYWVec's face is the ordered face within the station (0-3), so the triplet loop of fitCircleMedian skips pairs on
-  the same ordered face of different stations; the third hit is only tested against the second.
+  order, sorted by unique face, then unique panel (panelcomp, Offline#2128) with libstdc++'s std::sort (ties:
+  introsort, heap-sort fallback, final insertion sort; `std_sort`, as in the AgnosticHelixFinder transcription). A
+  face's hits are contiguous, so its range [idChBegin, idChEnd) holds only that face's hits.
+- the triplet loop of fitCircleMedian compares StrawId::uniqueFace (Offline#2135); the third hit is only tested
+  against the second.
 - prefilterHits: boost's P^2 median (tag::median(with_p_square_quantile), float) of the x and y of the non-outliers.
 - MedianCalculator: std::sort by value, the float running weight against 0.5 * the float total (in double).
-- initFZ: the TH1F phi histogram with ROOT 6.38's TAxis::FindBin and GetBinCenter; fitFZ's break leaves the inner
-  pair loop; resolvePhi runs on every hit (outliers included); a hit's helixPhi is set by initPhi only for the hits
-  used at initFZ time (the others keep the input value 0) and is only 2 pi shifted afterwards.
+- initFZ: the TH1F phi histogram with ROOT 6.38's TAxis::FindBin and GetBinCenter; fitFZ skips a pair at or below
+  fitFZMinLambda (continue, Offline#2135); resolvePhi runs on every hit (outliers included); a hit's helixPhi is set
+  by initPhi only for the hits used at initFZ time (the others keep the input value 0) and is only 2 pi shifted
+  afterwards.
 - updateT0: boost's weighted mean and lazy weighted variance (float sums of double terms, the samples staying the
   double times the caller passes): the time cluster's calo cluster first (HelixSeed::caloCluster() is the time
   cluster's), at weight 1/CaloTimeErr^2 and time cc.time() - (z + CaloShowermaxZ) / (pitch beta c) +
@@ -427,10 +428,17 @@ class _TC:
         sel = [int(i) for i in tc["hits"] if (int(hits["flag"][i]) & s["hsel"]) and not (int(hits["flag"][i]) &
                                                                                       s["hbkg"])]
         sid = hits["sid"]
-        up = lambda i: ((int(sid[i]) & 0xFC00) >> 10) * 6 + ((int(sid[i]) & 0x380) >> 7)
-        if len(sel) > 16 and len(set(up(i) for i in sel)) < len(sel):
+        uf = lambda i: ((int(sid[i]) & 0xFC00) >> 10) * 2 + ((int(sid[i]) & 0x80) >> 7)       # uniqueFace
+        up = lambda i: ((int(sid[i]) & 0xFC00) >> 10) * 6 + ((int(sid[i]) & 0x380) >> 7)     # uniquePanel
+
+        def panelcomp(a, b):
+            if uf(a) != uf(b):
+                return uf(a) < uf(b)
+            return up(a) < up(b)
+
+        if len(sel) > 16 and len(set((uf(i), up(i)) for i in sel)) < len(sel):
             diag["sort_ties"] = diag.get("sort_ties", 0) + 1
-        std_sort(sel, lambda a, b: up(a) < up(b), diag)
+        std_sort(sel, panelcomp, diag)
         n = self.n = len(sel)
         self.idx = sel
         g = lambda k: [f(hits[k][i]) for i in sel]
@@ -440,7 +448,7 @@ class _TC:
         self.NSH = [int(hits["ncombo"][i]) for i in sel]
         self.flag = [int(hits["flag"][i]) & ~RESOLVEDPHI for i in sel]
         self.hphi = [f(0.0)] * n
-        self.wface, self.uface, self.face = [], [], []
+        self.uface, self.face = [], []
         self.fb, self.fe = [-1] * NFACES_TOTAL, [-1] * NFACES_TOTAL
         for k, i in enumerate(sel):
             v = int(sid[i])
@@ -451,12 +459,16 @@ class _TC:
             else:
                 of = xface if plane == 0 else 3 - xface
             fid = of + station * 4
-            self.wface.append(of)
             self.uface.append(((v & 0xFC00) >> 10) * 2 + ((v & 0x80) >> 7))
             self.face.append(fid)
             if self.fb[fid] < 0:
                 self.fb[fid] = k
             self.fe[fid] = k + 1
+        # diag: the v13_41 sort by unique panel alone would interleave the two faces of a plane in this cluster
+        by_panel = [self.face[k] for k in sorted(range(n), key=lambda k: up(sel[k]))]
+        if any(by_panel.index(fc) + by_panel.count(fc) != len(by_panel) - by_panel[::-1].index(fc)
+               for fc in set(by_panel)):
+            diag["face_interleaved"] = diag.get("face_interleaved", 0) + 1
         self.nsh_tot = sum(self.NSH)
         diag["max_hits"] = max(diag.get("max_hits", 0), n)
         self.hx = Helix()
@@ -515,7 +527,7 @@ class _TC:
         s, H = self.s, self.hx
         mind2, maxd2 = s["mindist"] * s["mindist"], s["maxdist"] * s["maxdist"]
         accx, accy, accr = Median(), Median(), Median()
-        X, Y, W, F = self.X, self.Y, self.NSH, self.wface
+        X, Y, W, F = self.X, self.Y, self.NSH, self.uface
         n, nt = self.n, 0
         d2 = lambda a, b: (X[a] - X[b]) * (X[a] - X[b]) + (Y[a] - Y[b]) * (Y[a] - Y[b])
         done = False
@@ -530,6 +542,8 @@ class _TC:
                     break
                 if not self.use(j) or F[i] == F[j]:
                     continue
+                if self.face[i] % 4 == self.face[j] % 4:     # diag: same XYWVec face (v13_41 skipped the pair)
+                    self.diag["median_station_face"] = self.diag.get("median_station_face", 0) + 1
                 dij = d2(i, j)
                 if dij < mind2 or dij > maxd2:
                     continue
@@ -714,6 +728,7 @@ class _TC:
             for a in range(self.n - 1):
                 if not self.use(a):
                     continue
+                low = False                                # diag: a low-lambda pair skipped before this one
                 for b in range(a + 1, self.n):
                     if not self.use(b) or self.uface[a] == self.uface[b]:
                         continue
@@ -727,9 +742,12 @@ class _TC:
                         if lam * sign >= s["fmaxl"]:
                             continue
                         elif lam * sign <= s["fminl"]:
-                            break
+                            low = True
+                            continue
                         bn = int((lam * sign - s["fminl"]) / s["fstepl"])
                         hist[bn] += 1
+                        if low:                            # v13_41's break would have dropped this pair
+                            self.diag["fz_fill_after_low"] = self.diag.get("fz_fill_after_low", 0) + 1
             swmax, xmp = f(0), f(0)
             st = float(s["fstepl"])
             for ix in range(s["fnbins"] - 10):
@@ -959,7 +977,9 @@ def robust_helices(hits, tcs, cc, s, diag=None):
     edep_avg (float32), hits (ComboHit indices in hhits order), hphi (float32), flags, slots (positions in the
     face-ordered hits)}. `diag` counts the work (time clusters fitted, prefilter removals, the largest hit and
     triplet counts, z-phi iterations, seeds dropped by maxEDepAvg, sorts with ties above the insertion threshold,
-    heap-sorted ranges)."""
+    heap-sorted ranges, and where v13_52_00 differs from v13_41_01: clusters whose unique-panel order would interleave
+    faces, median-fit pairs on the same XYWVec face of different stations, fitFZ pairs after a skipped low-lambda
+    pair)."""
     diag = {} if diag is None else diag
     out = []
     for itc, tc in enumerate(tcs):
