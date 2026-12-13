@@ -287,7 +287,7 @@ def test_helix_solve3_matches_a_pivoted_solve_and_keeps_the_fit_free_of_solver_c
     ms.append(A.T @ A + 1e-9 * np.eye(3))
     for x64, rtol in ((True, 1e-9), (False, 2e-3)):
         with jax.enable_x64(x64):
-            for m in ms:
+            for m in (ms if x64 else ms[:-1]):           # float32: not the ill-conditioned normal equations
                 r = rng.normal(0, 1, 3)
                 got = np.asarray(jax.jit(helix._solve3)(jnp.asarray(m), jnp.asarray(r)))
                 ref = np.linalg.solve(m, r)
