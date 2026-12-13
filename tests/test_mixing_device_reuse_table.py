@@ -87,6 +87,8 @@ def test_load_refuses_another_job(conditions, helpers, tmp_path):
         rt.load(path, rt.table_key(Conditions(s, c.a), REUSE, data, 0, 8), data["starts"], EVENTS, 1700.)
     with pytest.raises(ValueError, match="tracker_float"):
         rt.load(path, {**key, "tracker_float": "other"}, data["starts"], EVENTS, 1700.)
+    with pytest.raises(ValueError, match="version"):     # a table made before the key digests changed
+        rt.load(path, {**key, "version": 1}, data["starts"], EVENTS, 1700.)
     with pytest.raises(ValueError, match="no copy at event shifts"):
         rt.load(path, key, data["starts"], np.r_[EVENTS, -7.], 1700.)
     with pytest.raises(ValueError, match="events up to"):
