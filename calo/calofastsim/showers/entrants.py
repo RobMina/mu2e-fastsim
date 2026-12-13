@@ -28,6 +28,7 @@ from pathlib import Path
 
 import numpy as np
 import uproot
+from hepsimlib import donors as D
 
 from mu2efastsim.library import axes as LA
 from mu2efastsim.library import store as LS
@@ -78,9 +79,7 @@ class Binning:
         return edges
 
 
-def _locate(edges, values):
-    index = np.clip(np.searchsorted(edges, values, side="right") - 1, 0, len(edges) - 2)
-    return index, (values < edges[0]) | (values > edges[-1])
+_locate = D.cell_index        # clipped bin index and out-of-range flag, closed upper edge
 
 
 def cells(face, energy, cosine, position, binning):
@@ -359,35 +358,11 @@ def nearest_entries(face, key, azimuth, rho, rows, donor_key, donor_azimuth, nei
     """One donor per query among the ``neighbors`` donor ``rows`` (ascending library rows) whose entries are nearest
     (:func:`entry_distance2`); the candidates are ordered by distance, ties by library row, and ``uniform`` picks
     ``min(floor(u n), n - 1)`` of the n = min(neighbors, len(rows)). Returns (donor rows, distances [mm])."""
-    n = len(key)
-    rows = np.asarray(rows, np.int64)
-    k = min(int(neighbors), len(rows))
-    donors = np.full(n, -1, np.int64)
-    distance = np.full(n, np.nan)
-    if not n or not k:
-        return donors, distance
-    step = max(1, chunk // len(rows))
-    for lo in range(0, n, step):
-        sl = slice(lo, min(n, lo + step))
-        d2 = entry_distance2(face, np.asarray(key[sl], float)[:, None], np.asarray(azimuth[sl], float)[:, None],
-                             np.asarray(rho[sl], float)[:, None], np.asarray(donor_key, float)[None, :],
-                             np.asarray(donor_azimuth, float)[None, :])
-        if k < len(rows):
-            # the k smallest by (distance, row): all below the k-th distance, then the lowest rows at it
-            kth = np.partition(d2, k - 1, axis=1)[:, k - 1:k]
-            below = d2 < kth
-            at = d2 == kth
-            chosen = below | (at & (np.cumsum(at, axis=1) <= k - below.sum(axis=1, keepdims=True)))
-            near = np.nonzero(chosen)[1].reshape(-1, k)
-        else:
-            near = np.tile(np.arange(len(rows)), (d2.shape[0], 1))
-        nd2 = np.take_along_axis(d2, near, axis=1)
-        order = np.lexsort((rows[near], nd2), axis=1)
-        near, nd2 = np.take_along_axis(near, order, axis=1), np.take_along_axis(nd2, order, axis=1)
-        pick = np.minimum((np.asarray(uniform[sl]) * k).astype(np.int64), k - 1)
-        donors[sl] = rows[near[np.arange(len(pick)), pick]]
-        distance[sl] = np.sqrt(nd2[np.arange(len(pick)), pick])
-    return donors, distance
+    def metric(sl):
+        return entry_distance2(face, np.asarray(key[sl], float)[:, None], np.asarray(azimuth[sl], float)[:, None],
+                               np.asarray(rho[sl], float)[:, None], np.asarray(donor_key, float)[None, :],
+                               np.asarray(donor_azimuth, float)[None, :])
+    return D.nearest_rows(metric, len(key), rows, neighbors, uniform, chunk=chunk)
 
 
 def sample(library, queries, rng, *, dtype=np.float64, key_neighbors=0, psi_bins=None, selection="cell",
@@ -478,11 +453,7 @@ def sample(library, queries, rng, *, dtype=np.float64, key_neighbors=0, psi_bins
         labels = np.column_stack((labels, psi_cells(library["entry_face"], library["entry_psi"], psi_bins)))
         query = np.column_stack((query, psi_cells(face, transverse_angle(queries["local_position"],
                                                                          queries["local_momentum"]), psi_bins)))
-    occupied, inverse = np.unique(labels, axis=0, return_inverse=True)
-    inverse = inverse.ravel()
-    order = np.argsort(inverse, kind="stable")
-    counts = np.bincount(inverse, minlength=len(occupied))
-    starts = np.r_[0, np.cumsum(counts[:-1])]
+    occupied, order, starts, counts = D.occupied_cells(labels)
     donors = np.full(n, -1, dtype=np.int64)
     fallback = outside.copy()
     uniform = rng.random(n)
@@ -508,21 +479,17 @@ def sample(library, queries, rng, *, dtype=np.float64, key_neighbors=0, psi_bins
             donors[too_far] = -1
     for g in (np.unique(qgroup, axis=0) if not entry_neighbors else ()):
         where = np.flatnonzero(np.all(qgroup == g, axis=1))
-        pool = np.flatnonzero(np.all(occupied[:, :3] == g, axis=1))
-        if not len(pool):
+        bins, moved = D.nearest_cell(occupied, g, query[where])
+        if bins[0] < 0:               # no entrants in the group: unsupported
             continue
-        distance = np.sum((query[where, None, :] - occupied[pool, 3:][None, :, :]) ** 2, axis=2)
-        near = np.argmin(distance, axis=1)
-        bins = pool[near]
-        fallback[where] |= distance[np.arange(len(where)), near] != 0
-        donors[where] = order[starts[bins] + (uniform[where] * counts[bins]).astype(np.int64)]
+        fallback[where] |= moved
+        donors[where] = D.cell_draw(order, starts[bins], counts[bins], uniform[where])
         if key_neighbors:
-            from .library import _radius_pool
             for cell in np.unique(bins[counts[bins] > key_neighbors]):
                 local = np.flatnonzero(bins == cell)
                 target = where[local]
                 rows = order[starts[cell]:starts[cell] + counts[cell]]
-                eligible = _radius_pool(rows, np.asarray(library["entry_key"], float), key[target], key_neighbors)
+                eligible = D.key_pool(rows, np.asarray(library["entry_key"], float), key[target], key_neighbors)
                 draw = (uniform[target] * key_neighbors).astype(np.int64)
                 donors[target] = eligible[np.arange(len(target)), draw]
     far_mask = np.zeros(n, bool)
@@ -538,12 +505,7 @@ def sample(library, queries, rng, *, dtype=np.float64, key_neighbors=0, psi_bins
         has[has] = (np.abs(np.asarray(library["entry_energy"], float)[donors[has]] - energy[has])
                     > max_energy_deviation * energy[has])
         donors[has] = -1
-    supported = donors >= 0
-    length = np.zeros(n, dtype=np.int64)
-    length[supported] = np.diff(library["offsets"])[donors[supported]]
-    offsets = np.r_[0, np.cumsum(length)]
-    row = np.repeat(np.arange(n), length)
-    source = library["offsets"][donors[row]] + np.arange(offsets[-1]) - np.repeat(offsets[:-1], length)
+    supported, offsets, row, source = D.gather_rows(library["offsets"], donors)
 
     disk_ids = np.asarray(library["geometry_disk_disk"])
     origin = np.column_stack([library["geometry_disk_origin_" + a] for a in "xyz"]).astype(dtype)
@@ -568,28 +530,16 @@ def sample(library, queries, rng, *, dtype=np.float64, key_neighbors=0, psi_bins
 
 def _nearest_donors(library, species, face, disk, query, key, phi, rho, uniform, k, max_distance):
     """(donor row, far) per query by the nearest rule of :func:`sample` (Mu2eG4 ``selectNearest``)."""
-    n = len(face)
-    donors = np.full(n, -1, np.int64)
-    far = np.ones(n, bool)
     lib_group = np.column_stack((library["entry_species"], library["entry_face"], library["entry_disk"],
                                  np.asarray(library["entry_cell"])[:, :2]))
     q_group = np.column_stack((species, face, disk, query[:, :2]))
     lib_key = np.asarray(library["entry_key"], float)
     lib_phi = np.asarray(library["entry_azimuth"], float)
-    for g in np.unique(q_group, axis=0):
-        where = np.flatnonzero(np.all(q_group == g, axis=1))
-        rows = np.flatnonzero(np.all(lib_group == g, axis=1))
-        if not len(rows):
-            continue
-        d2 = entry_distance2(face[where, None], key[where, None], phi[where, None], rho[where, None],
-                             lib_key[rows][None, :], lib_phi[rows][None, :])
-        m = min(k, len(rows))
-        rank = np.lexsort((np.broadcast_to(rows, d2.shape), d2), axis=1)[:, :m]
-        pick = np.minimum((uniform[where] * m).astype(np.int64), m - 1)
-        chosen = rank[np.arange(len(where)), pick]
-        donors[where] = rows[chosen]
-        far[where] = d2[np.arange(len(where)), chosen] > max_distance * max_distance
-    return donors, far
+
+    def metric(where, rows):
+        return entry_distance2(face[where, None], key[where, None], phi[where, None], rho[where, None],
+                               lib_key[rows][None, :], lib_phi[rows][None, :])
+    return D.nearest_by_group(q_group, lib_group, metric, k, uniform, max_distance)
 
 
 def axes(library):
