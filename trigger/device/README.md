@@ -653,9 +653,9 @@ The decisions match main bit for bit: 39,000 events x 25 paths in each dtype, on
 
 The batched helix stage (`helices_multi_pairs`) works like the time clusters: the pair capacity has tiers
 (`helix.PAIR_TIERS`, 1, 2 and 4 times the base capacity), and a batch runs at the smallest tier that holds its valid
-clusters. The lambda scan of every capacity runs on the narrowest of `SCAN_WIDTHS` that holds each pair's XY-selected
-hits, as `helices_pairs` already did. Before, any batch with more valid clusters than the base capacity (about 30 % of
-the blocks of 1024 events) took the full path.
+clusters. The lambda scan of every capacity runs on the narrowest of `SCAN_WIDTHS` that holds the batch's largest
+count of XY-selected hits per pair, as `helices_pairs` already did. Before, any batch with more valid clusters than the
+base capacity took the full path: about 30 % of the blocks of 1024 events in a profile on the GPU.
 
 One job, NVIDIA A100-SXM4-80GB, 13,000 fresh events per pass, batch 1024, median of 3 runs interleaved:
 
@@ -664,7 +664,10 @@ One job, NVIDIA A100-SXM4-80GB, 13,000 fresh events per pass, batch 1024, median
 | one pair capacity | 31,503 | 27,376 |
 | capacity tiers and scan widths (default) | 35,543 | 37,098 |
 
-The decisions match main bit for bit: 39,000 events x 25 paths in each dtype, on the GPU.
+The decisions and every packed output array match main bit for bit: 39,000 events x 25 paths in each dtype, on the
+GPU. A narrower scan sums fewer slots, so a single fit can round differently from the full scan (float32: 1e-7
+relative, in the unit test). The tiers and widths add compiled branches: setup with a warm compile cache is 70 s,
+against 57 s before.
 
 ## Data provenance (track fit)
 
