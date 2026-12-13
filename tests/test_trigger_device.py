@@ -362,6 +362,25 @@ def test_helix_pass_rejects_the_unconfigured_helicity():
     assert np.asarray(paths.helix_pass(h, {"posHelicitySelection": {"configured": False},
                                            "negHelicitySelection": {"configured": False}})).tolist() == [[False] * 3]
 
+
+def test_helix_pass_hit_ratio_with_tracker_status():
+    """HelixFilter (Offline#2035): with useTrackerStatus the cut reads the live-straw hit ratio (`hitratio_live`, which
+    the finders give when the chain has dead straws), without it the nominal one; minHitRatio <= 0 applies no cut."""
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import paths
+    h = {"ok": jnp.array([[True, True]]), "helicity": jnp.array([[1.0, 1.0]]), "nsh": jnp.full((1, 2), 20.0),
+         "pt": jnp.full((1, 2), 60.0), "chi2xy": jnp.ones((1, 2)), "chi2zphi": jnp.ones((1, 2)), "d0": jnp.zeros((1, 2)),
+         "lambda": jnp.full((1, 2), 200.0), "nloops": jnp.full((1, 2), 2.0), "p": jnp.full((1, 2), 90.0),
+         "hitratio": jnp.array([[0.3, 0.5]]), "hitratio_live": jnp.array([[0.45, jnp.nan]])}
+    sel = {"configured": True, "minHitRatio": 0.4}
+    cfg = {"posHelicitySelection": sel, "negHelicitySelection": {"configured": False}}
+    assert np.asarray(paths.helix_pass(h, cfg)).tolist() == [[False, True]]
+    assert np.asarray(paths.helix_pass(h, {**cfg, "useTrackerStatus": True})).tolist() == [[True, False]]
+    nocut = {**cfg, "posHelicitySelection": {**sel, "minHitRatio": 0.0}, "useTrackerStatus": True}
+    assert np.asarray(paths.helix_pass(h, nocut)).tolist() == [[True, True]]          # NaN ratio: no cut applied
+
+
 def test_helix_fit_recovers_parameters():
     pytest.importorskip("jax")
     import jax.numpy as jnp
