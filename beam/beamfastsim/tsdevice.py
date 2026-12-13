@@ -18,7 +18,7 @@ Highland scattering, pion decay, fates) with these device simplifications, all i
 Approximation W1 ts_vacuum_step (Settings.vacuum_step_mm / --vacuum-step, Settings.vacuum_turn_cap /
 --vacuum-turn-cap): where a long trial step's chord crosses no material, stays inside the envelope and does not reach
 the DS plane, the lane takes it instead of the step_mm step, as Geant4 takes long field-limited steps in vacuum.
-Default level `sagitta`: up to 20 mm, capped only so the arc's sagitta stays below 0.25 mm (Geant4's deltaChord).
+Default level `sagitta`: up to 20 mm, capped only so the arc's sagitta stays below 0.25 mm (stock: deltaChord 0.01 mm).
 Level `long` adds a 0.1 rad turning cap; level `fixed` (vacuum step 0) takes the step_mm step everywhere.
 The DS stage is `transport.make_stepper` unchanged; DS-entrance muons keep their remaining proper lifetime.
 Charged pions reaching the DS plane are counted, not transported (the DS stepper is muon-only).
@@ -237,7 +237,7 @@ class Settings(NamedTuple):
     loss_fraction: float = 0.05
     # approximation W1 ts_vacuum_step: a step of up to this length (0: off, level `fixed`) where its chord crosses
     # no material, stays inside the envelope and does not reach the DS plane, else the step_mm step; the step is
-    # capped so the arc's sagitta stays below vacuum_chord_mm (Geant4's deltaChord, 0.25 mm) and, when
+    # capped so the arc's sagitta stays below vacuum_chord_mm (0.25 mm; stock deltaChord is 0.01 mm) and, when
     # vacuum_turn_cap > 0 (level `long`), at that many radians of turning
     vacuum_step_mm: float = 20.0
     vacuum_chord_mm: float = 0.25
