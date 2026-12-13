@@ -80,7 +80,9 @@ _E = tuple(a - b for a, b in zip(_B5, _B4))
 
 
 class Rule(NamedTuple):
-    """One fastsim vacuum step rule: h = min(h_max, turn R, sqrt(8 R sagitta)), R = p / (K |B|) at the step start."""
+    """One fastsim vacuum step rule: h = min(h_max, turn R, sqrt(8 R sagitta)), R = p / (K |B|) at the step start
+    (or the fallback step where that is not longer). Vacuum only: the stages' material, wall and plane shortenings are
+    not modelled."""
     name: str
     stage: str
     integrator: str                 # "rk4" (hepsimkernels.ehelix_jax.rk4) or "helix_mid" (helix in the midpoint field)
@@ -88,6 +90,8 @@ class Rule(NamedTuple):
     turn: Optional[float] = None    # cap h <= turn * R; None: no turning cap
     sagitta: Optional[float] = None  # mm: cap h <= sqrt(8 R sagitta); None: no sagitta cap
     relative: bool = False          # float32: add the RK4 increment to the position (tsdevice), else the end point
+    fallback: Optional[float] = None  # mm: a rule step not longer than this takes this step instead (tsdevice takes
+                                      # the long vacuum trial only where it is longer than step_mm)
 
 
 class Frame(NamedTuple):
@@ -101,8 +105,9 @@ def stage_rules(stage):
         from . import tsdevice
         s = tsdevice.Settings()
         return ([Rule("ts_fixed", stage, "rk4", s.step_mm, relative=True),
-                 Rule("ts_long", stage, "rk4", 20.0, 0.1, s.vacuum_chord_mm, relative=True),
-                 Rule("ts_sagitta", stage, "rk4", 20.0, None, s.vacuum_chord_mm, relative=True)], Frame())
+                 Rule("ts_long", stage, "rk4", 20.0, 0.1, s.vacuum_chord_mm, relative=True, fallback=s.step_mm),
+                 Rule("ts_sagitta", stage, "rk4", 20.0, None, s.vacuum_chord_mm, relative=True,
+                      fallback=s.step_mm)], Frame())
     if stage == "ds":
         from . import transport
         return [Rule("ds_fixed", stage, "rk4", transport.Params().ds)], Frame()
@@ -152,6 +157,8 @@ def rule_h(rule, b, p):
         h = jnp.minimum(h, rule.turn * R)
     if rule.sagitta is not None:
         h = jnp.minimum(h, jnp.sqrt(8 * R * rule.sagitta))
+    if rule.fallback is not None:
+        h = jnp.where(h > rule.fallback, h, rule.fallback)
     return h
 
 

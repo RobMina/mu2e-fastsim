@@ -80,6 +80,11 @@ def test_rule_lengths():
     assert float(FA.rule_h(FA.Rule("a", "ts", "rk4", 20.0, None, 0.25), b, p)[0]) == pytest.approx(
         min(20.0, np.sqrt(8 * R * 0.25)))
     assert float(FA.rule_h(FA.Rule("a", "ts", "rk4", 2.5), b, p)[0]) == 2.5
+    # the TS vacuum trial is taken only where it is longer than the fixed step (tsdevice: accept needs hv > h)
+    slow = jnp.asarray([0.2998 * 10.0])                          # R = 10 mm: 0.1 R = 1 mm < 2.5 mm
+    assert float(FA.rule_h(FA.Rule("a", "ts", "rk4", 20.0, 0.1, 0.25, fallback=2.5), b, slow)[0]) == 2.5
+    assert float(FA.rule_h(FA.Rule("a", "ts", "rk4", 20.0, None, 0.25, fallback=2.5), b, slow)[0]) == pytest.approx(
+        np.sqrt(8 * 10.0 * 0.25), rel=1e-3)
 
 
 def test_run_rule_lands_on_the_path():
@@ -120,6 +125,7 @@ def test_stage_rules_follow_the_stage_code():
     assert names["ts_fixed"].h_max == 2.5 and names["ts_fixed"].turn is None
     assert names["ts_long"].turn == 0.1 and names["ts_long"].sagitta == 0.25
     assert names["ts_sagitta"].turn is None and names["ts_sagitta"].sagitta == 0.25
+    assert names["ts_long"].fallback == names["ts_sagitta"].fallback == 2.5
     assert FA.stage_rules("ds")[0][0].h_max == 5.0
     assert FA.stage_rules("ce")[0][0].integrator == "helix_mid"
     assert frame.origin == (0.0, 0.0, 0.0)
