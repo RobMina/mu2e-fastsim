@@ -422,12 +422,18 @@ the stock orders where they decide a result:
   hit);
 - clusters grown breadth first in stock's neighbour order (first ring, then second), members sorted by energy with
   `std::sort`, every sum in the stock order;
-- `CaloLikelihood`'s template projections and bin lookup as stock computes them, `CaloNNEval`'s MLP with sequential float
-  sums, `ClusterUtils`' moments.
+- `CaloLikelihood` as [Offline#2123](https://github.com/Mu2e/Offline/pull/2123) left it: template bins from
+  `TAxis::FindFixBin` (1-based, 1e-17 outside bins 1..N, fixed and variable bins), the radial slices projected over
+  x bins `FindFixBin(start)` .. `max(that, FindFixBin(start + step) - 1)` and normalised only when their area is
+  positive, the energy term from the cluster energy in the radial slices, the radial term counted once, and every
+  template checked for presence and class (v13_41 had 0-based bins, an energy term that was always 0 and the radial
+  term twice);
+- `CaloNNEval`'s MLP with sequential float sums, `ClusterUtils`' moments.
 
 The validation below is that of the v13_41_01 port against v13_41 stock. The v13_52_00 scan keeps hits that v13_41
-lost (stock's PR reports more CE events with a fast cluster of at least 80 MeV), so clusters and the calo path
-decisions change; the port is to be validated again against v13_52_00 (MDC2025bj) replays.
+lost (stock's PR reports more CE events with a fast cluster of at least 80 MeV), and the v13_52_00 likelihood
+changes the `calo_photon` decisions, so clusters and the calo path decisions change; the port is to be validated
+again against v13_52_00 (MDC2025bj) replays.
 
 On the production CE files (Offline v13_41, OnSpill; development 14,052 events, held-out 13,992), the device clusters
 equal the stored stock clusters in every field and the 11 paths have no discordant event, in both precisions.

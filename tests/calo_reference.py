@@ -188,50 +188,79 @@ def _second_moment(c, hits, geo):
     return (sx2 - sx * sx / sw + sy2 - sy * sy / sw) / sw
 
 
+def taxis(ax):
+    """(xmin, xmax, nbins, fXbins) of a TAxis read with uproot."""
+    return (float(ax.member("fXmin")), float(ax.member("fXmax")), int(ax.member("fNbins")),
+            [float(v) for v in ax.member("fXbins")])
+
+
+def find_fix_bin(x, axis):
+    """TAxis::FindFixBin, literally."""
+    xmin, xmax, nbins, xbins = axis
+    if x < xmin:                       # underflow
+        return 0
+    if not (x < xmax):                 # overflow (and NaN)
+        return nbins + 1
+    if not xbins:                      # fixed bins
+        return 1 + int(nbins * (x - xmin) / (xmax - xmin))
+    lo, hi = 0, len(xbins) - 1         # TMath::BinarySearch: the last edge <= x
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if x >= xbins[mid]:
+            lo = mid
+        else:
+            hi = mid
+    if x >= xbins[hi]:
+        lo = hi
+    return 1 + lo
+
+
 class Templates:
-    """CaloLikelihood's templates: the 1D TH1F contents and the per-slice TH1D projections of the 2D TH2F."""
+    """CaloLikelihood's templates (v13_52_00): the 1D TH1F contents and the per-slice projections of the 2D TH2F, each
+    with its x axis. Every template stock loads must exist with its class."""
 
     def __init__(self, signal_path, bkg_path, min_rdist, rdist_step, n_cor=10):
         import uproot
         self.h1, self.corr = {}, {}
-        names1 = {3: "rDist"}
+        names1 = {0: "E", 1: "e1eRatio", 2: "nCr", 3: "rDist", 4: "e2eRatio", 5: "e2e1Ratio"}
         names2 = {0: "eRDist", 1: "e1RDist", 2: "e2RDist", 3: "e2e1RDist", 4: "e3RDist", 5: "e4RDist", 6: "nCrRDist"}
         for kind, path, sub, suffix in (("sig", signal_path, "cluster_electron", "2"), ("bkg", bkg_path, "cluster_all", "0")):
             with uproot.open(path) as fh:
                 for disk in (0, 1):
                     for k, nm in names1.items():
                         h = fh[f"ceAna/{sub}/clDisk{disk}_{nm}{suffix}"]
-                        self.h1[kind, disk, k] = (h.values(flow=True).astype(np.float64), h.axis().edges())
+                        if h.classname != "TH1F":
+                            raise ValueError(nm)
+                        self.h1[kind, disk, k] = (h.values(flow=True).astype(np.float64), taxis(h.member("fXaxis")))
                     for k, nm in names2.items():
                         h = fh[f"ceAna/{sub}/clDisk{disk}_{nm}{suffix}"]
+                        if h.classname != "TH2F":
+                            raise ValueError(nm)
                         v = h.values(flow=True).astype(np.float64)
-                        ex, ey = h.axis(0).edges(), h.axis(1).edges()
-                        binsize, binlow = ex[1] - ex[0], ex[0]
-                        nx = len(ex) - 1
+                        xaxis, yaxis = taxis(h.member("fXaxis")), taxis(h.member("fYaxis"))
                         for i in range(n_cor):
                             start = min_rdist + i * rdist_step
-                            b0 = int((start - binlow) / binsize)
-                            b1 = int(b0 + rdist_step / binsize)
-                            b0 = max(b0, 0)
-                            b1 = nx + 1 if (b1 < 0 or b1 > nx + 1) else b1
-                            proj = np.zeros(v.shape[1])
-                            for bx in range(b0, b1 + 1):
-                                proj = proj + v[bx]
+                            binstart = find_fix_bin(start, xaxis)
+                            binend = max(binstart, find_fix_bin(start + rdist_step, xaxis) - 1)
+                            proj = [d(0.0)] * v.shape[1]
+                            for by in range(v.shape[1]):
+                                for bx in range(binstart, binend + 1):
+                                    proj[by] += v[bx, by]
                             area = d(0.0)
-                            for by in range(1, len(ey)):
+                            for by in range(1, yaxis[2] + 1):
                                 area += proj[by]
-                            self.corr[kind, disk, k, i] = (proj * (1 / area), ey)
+                            if area > 0:
+                                c = 1 / area
+                                proj = [c * x for x in proj]
+                            self.corr[kind, disk, k, i] = (np.asarray(proj), yaxis)
 
     @staticmethod
     def prob(var, hist):
-        vals, edges = hist
-        nb = len(edges) - 1
-        size = edges[1] - edges[0]
-        idx = int((var - edges[0]) / size)
-        if idx > nb:
-            p = 1e-17
-        else:
-            p = vals[min(max(idx, 0), nb + 1)]
+        vals, axis = hist
+        b = find_fix_bin(var, axis)
+        p = 1e-17
+        if 1 <= b <= axis[2]:
+            p = vals[b]
         return 1e-17 if p < 1e-10 else p
 
     def prob2(self, kind, disk, k, ref, var, min_x, step, n_cor=10):
@@ -242,7 +271,7 @@ class Templates:
 
 
 def likelihood_pass(clusters, hits, geo, tpl, cfg):
-    min_e, e_step = d(cfg["MinClusterEnergy"]), d(cfg["ClusterEnergyStep"])
+    min_e = d(cfg["MinClusterEnergy"])
     min_r, r_step = d(cfg["MinClusterRadialDist"]), d(cfg["ClusterRadialDistStep"])
     cut = [d(v) for v in cfg["MinLikelihoodCut"]]
     ok = False
@@ -275,10 +304,10 @@ def likelihood_pass(clusters, hits, geo, tpl, cfg):
         sig_r, bkg_r = tpl.prob(r, tpl.h1["sig", disk, 3]), tpl.prob(r, tpl.h1["bkg", disk, 3])
         two = lambda k, var, mn, st: lr(tpl.prob2("sig", disk, k, r, var, mn, st), tpl.prob2("bkg", disk, k, r, var, mn, st))
         l_r = lr(sig_r, bkg_r)
-        l_e = two(0, r, min_e, e_step)
+        l_e = two(0, e, min_r, r_step)
         l_e1, l_e2, l_e21 = two(1, e1, min_r, r_step), two(2, e2, min_r, r_step), two(3, e21, min_r, r_step)
         l_e3, l_e4, l_n = two(4, e3, min_r, r_step), two(5, e4, min_r, r_step), two(6, size, min_r, r_step)
-        lh = l_r + l_e + l_e1 + l_r + l_n
+        lh = l_r + l_e + l_e1 + l_n
         if n >= 2: lh += l_e2 + l_e21
         if n >= 3: lh += l_e3
         if n >= 4: lh += l_e4

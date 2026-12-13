@@ -21,9 +21,9 @@ photoelectrons, and of the `CaloHitMaker` reco-digi grouping:
 - `propagation`: the float32 sequential CDF of `CaloPhotonPropagation` built from the depth/time histogram, and the
   `lower_bound` lookup with caller-supplied uniforms.
 - `hits`: the `CaloHitMaker` crystal/time grouping (at least two reco digis per crystal, split relative to the first
-  member of each time group), vectorised over all events and crystals. The chain leaves out reco digis with a zero or
-  non-finite error, a superset of the v13_52_00 cut on a non-finite `1/timeErr^2`
-  ([Offline#2075](https://github.com/Mu2e/Offline/pull/2075)).
+  member of each time group), vectorised over all events and crystals. The chain leaves out more reco digis than
+  stock's cut on a non-finite `1/timeErr^2` ([Offline#2075](https://github.com/Mu2e/Offline/pull/2075)); see
+  [Known deviations](#known-deviations-from-stock-offline-v13_52_00).
 
 `response_jax` and `propagation_jax` are optional JAX twins; import them explicitly and enable x64 for the double
 arithmetic. Conditions, geometry and tables are always caller-supplied: no calibration constant is embedded.
@@ -146,6 +146,15 @@ of the same events' steps; production library, `radius_neighbors=8`, crystal pla
 
 Events without a disk-front entry (side and photon arrivals, 14 % of stored events) are outside the library's scope;
 the stock arm has a cluster above 10 MeV in 59 % of them.
+
+## Known deviations from stock (Offline v13_52_00)
+
+- **Reco digis left out of the hits.** CaloHitMaker leaves out only the reco digis whose `1/timeErr^2` is not finite
+  ([Offline#2075](https://github.com/Mu2e/Offline/pull/2075)). The chain (`chain.run_chain` and
+  `device_chain.fit_and_hits`) also leaves out reco digis with `timeErr = +inf`, a non-positive or non-finite energy
+  error, a negative time error, or a non-finite energy or time, which stock keeps (its hit then carries NaN or inf
+  values). They are counted in `n_nonfinite_reco`. Not changed: keeping them would need `hits.make_hits` to accept
+  non-finite values; the choice is open.
 
 ## Tests
 
