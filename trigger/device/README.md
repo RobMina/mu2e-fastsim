@@ -221,22 +221,30 @@ the GPU rate is not measured. The KalSeedFilter stage stays the response layer.
 ### Helices of the tpr paths (RobustHelixFinder)
 
 With `Chain(tpr_helix=True)` (which needs `deltafinder=True`; the one-call path only) the tpr paths take their helices
-from `rhelix.py`, the port of `RobustHelixFinder` (Offline v13_41_01, TrkPatRec, with TrkReco `RobustHelixFit`), the
-menu's `TrigHelixFinder` and `TrigHelixFinderUe`, and of `MergeHelices` (`TrigHelixMergerDe` / `Ue`). Per time
-cluster it follows the stock module: the face-ordered hits (libstdc++ `std::sort` by panel), the hit prefilter (boost
-P² medians), the median circle fit over hit triplets (MedianCalculator's weighted medians), the phi-z init and fit,
+from `rhelix.py`, the port of TrkPatRec `RobustHelixFinder` (with TrkReco `RobustHelixFit`) at Offline v13_52_00
+(SimJob MDC2025bj), the menu's `TrigHelixFinder` and `TrigHelixFinderUe`, and of `MergeHelices` (`TrigHelixMergerDe`
+/ `Ue`). Per time cluster it follows the stock module: the face-ordered hits (libstdc++ `std::sort` by unique face,
+then unique panel), the hit prefilter (boost P² medians), the median circle fit over hit triplets (unique faces,
+MedianCalculator's weighted medians), the phi-z init and fit (a low-lambda pair skipped, not ending the scan),
 both helicities, the hit clean-up, `updateT0` (boost's weighted mean and variance, the calo cluster's time first) and
 `pickBestHelix`. Float where stock computes in float, double where it promotes, no fused multiply-add, and the float64
 divisions by a scalar made elementwise (XLA compiles them as reciprocal products, 1 ulp off).
 `tests/robust_helix_reference.py` is the literal transcription; the port equals it in both precisions.
 `MergeHelices` keeps a seed whose time cluster has a calorimeter cluster over an overlapping one without (`UseCalo`).
 
+Since v13_41_01 three RobustHelixFinder / RobustHelixFit rules changed (Offline#2128, #2135; the upstream PR reports
+about a quarter of the TPR helices changing): the hits of a face are contiguous (v13_41_01 sorted by panel alone, so
+a face's index range also covered the other face of its plane), the median fit compares global faces (v13_41_01 the
+face within a station) and fitFZ skips a pair below `fitFZMinLambda` instead of ending the scan over its partners.
+The comparisons below are of the v13_41_01 port against v13_41 stock; the v13_52_00 port against v13_52_00 stock
+replays is pending.
+
 Fixed capacities, flagged in `<path>:rhoverflow` (bits in `rhelix.py`): 96 selected hits per time cluster, 16 seeds
 per event.
 
-Against the stored stock seeds (1,500 CE and 1,500 cosmic events, stock time clusters as input; every field and hit
-list equal): the transcription equals stock on every finder seed (CE De 1,051, Ue 1,282; cosmic De 1,147, Ue
-1,225), the port equals the transcription in both precisions, and the merged seeds equal stock (CE 1,039 / 1,032,
+Against the stored v13_41 stock seeds (1,500 CE and 1,500 cosmic events, stock time clusters as input; every field
+and hit list equal): the v13_41_01 transcription equals stock on every finder seed (CE De 1,051, Ue 1,282; cosmic
+De 1,147, Ue 1,225), the port equals the transcription in both precisions, and the merged seeds equal stock (CE 1,039 / 1,032,
 cosmic 1,083 / 1,106).
 
 With the exact time clusters (`tc_calo=True`) the tpr HelixFilter stage equals stock in every event of the
