@@ -22,19 +22,18 @@ sqrt(2 r ulp(x)): ~0.03 mm at 500 mm from the origin, ~0.1 mm at the tracker's 1
 Units: mm.
 """
 from dataclasses import dataclass
-import re
 import xml.etree.ElementTree as ET
 
 import numpy as np
 
-from hepsimkernels import world as WD
+from hepsimkernels import gdml as GD, world as WD
+from hepsimkernels.cylinders import chord_layers  # noqa: F401  (exact coaxial-layer chords; re-exported)
 
 STRAW_ROOT = "TrackerStrawGas"
-_COPY = re.compile(r"(_[0-9]+)+$")
 
 
 def _leaf(name):
-    return _COPY.sub("", WD._strip(name))
+    return GD.leaf(name, GD.COPY_INDICES)
 
 
 def layers(lv, vols, solids):
@@ -73,37 +72,6 @@ def layers(lv, vols, solids):
             keys.append(k)
             radii.append(b)
     return keys, np.array(radii)
-
-
-def chord_layers(x0, x1, c, a, h, radii, xp=np):
-    """[..., Ly] path length per layer along chords x0 -> x1 [..., 3] through straws of centre c [..., 3], unit axis
-    a [..., 3], half length h [...] and layer radii [Ly + 1] (broadcast)."""
-    d = x1 - x0
-    L = xp.sqrt(xp.sum(d * d, -1))
-    w = x0 - c
-    ad, aw = xp.sum(d * a, -1), xp.sum(w * a, -1)
-    dp, wp = d - ad[..., None] * a, w - aw[..., None] * a
-    A, B, C0 = xp.sum(dp * dp, -1), xp.sum(wp * dp, -1), xp.sum(wp * wp, -1)
-    # along the axis: aw + t ad in [-h, h]
-    par_ax = xp.abs(ad) <= 1e-12 * xp.maximum(L, 1e-30)
-    ads = xp.where(par_ax, 1.0, ad)
-    ta, tb = (-h - aw) / ads, (h - aw) / ads
-    lo = xp.where(par_ax, xp.where(xp.abs(aw) <= h, 0.0, 1.0), xp.maximum(xp.minimum(ta, tb), 0.0))
-    hi = xp.where(par_ax, xp.where(xp.abs(aw) <= h, 1.0, 0.0), xp.minimum(xp.maximum(ta, tb), 1.0))
-    par = A <= 1e-24 * xp.maximum(L * L, 1e-30)                 # chord along the axis: inside one radius or not
-    As = xp.where(par, 1.0, A)
-    tc = -B / As
-    R2 = radii[1:] ** 2
-    D = B[..., None] ** 2 - A[..., None] * (C0[..., None] - R2)
-    hw = xp.sqrt(xp.maximum(D, 0.0)) / As[..., None]
-    s0 = xp.maximum(lo[..., None], tc[..., None] - hw)
-    s1 = xp.minimum(hi[..., None], tc[..., None] + hw)
-    inside = xp.where(par[..., None], C0[..., None] < R2, D > 0)
-    s0 = xp.where(par[..., None], lo[..., None], s0)
-    s1 = xp.where(par[..., None], hi[..., None], s1)
-    cum = xp.where(inside, xp.maximum(s1 - s0, 0.0), 0.0) * L[..., None]          # [..., Ly] within radius j + 1
-    prev = xp.concatenate([xp.zeros_like(cum[..., :1]), cum[..., :-1]], -1)
-    return xp.maximum(cum - prev, 0.0)
 
 
 @dataclass
