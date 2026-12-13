@@ -2,18 +2,20 @@
 secondaries weighted as upstream's cosmic split makes them.
 
 Lanes of muons (the stage-1 StepPointMC rows at the boundary: position, momentum, time, charge, weight) step through
-the DS geometry (cosmicfastsim.dsgeometry.DeviceDSGeometry) in a field bank (beamfastsim.tsdevice.DeviceField, or
-any object with evaluate(x) -> (B [n, 3] in T, covered [n])). Per step and lane:
+the DS geometry (cosmicfastsim.dsgeometry.DeviceDSGeometry) in a field bank (hepsimkernels.field_jax.FieldBank such
+as beamfastsim.tsdevice.DeviceField, or any object with evaluate(x) -> (B [n, 3] in T, covered [n])). Per step and
+lane:
 
-* the chord: one RK4 step (tsdevice._rk4) of length h = min(step_mm, 0.1 of the bending radius, the sagitta cap
-  sqrt(8 R chord_mm), the path to the decay, the path limit, the reach of the grid cell it starts in), shortened (at most SHRINK_ROUNDS rounds) until its
-  material length is at most material_step_mm and its mean continuous loss at most loss_fraction of the kinetic
-  energy (the reference's step_max and frac_max);
+* the chord: one RK4 step (hepsimkernels.ehelix_jax.rk4) of length h = min(step_mm, 0.1 of the bending radius, the
+  sagitta cap sqrt(8 R chord_mm), the path to the decay, the path limit, the reach of the grid cell it starts in),
+  shortened (at most SHRINK_ROUNDS rounds) until its material length is at most material_step_mm and its mean
+  continuous loss at most loss_fraction of the kinetic energy (the reference's step_max and frac_max);
 * the chord's path length per label (DeviceDSGeometry.columns); a label gives a material and a G4Region;
 * continuous loss: weights.continuous_dedx per label (tabulated in ln T), its ionisation part fluctuated (`fluct`:
   Urban, hepsimkernels.eloss_jax) with the constants of the chord's longest material;
-* multiple scattering (`msc`): cumulative Highland on the path's x/X0 (tsdevice._highland_var), one Gaussian
-  deflection of the direction at the end of the chord, no lateral displacement;
+* multiple scattering (`msc`): cumulative Highland on the path's x/X0
+  (hepsimkernels.transport_jax.highland_var_increment), one Gaussian deflection of the direction at the end of the
+  chord, no lateral displacement;
 * discrete interactions counted as Geant4 counts them: per process (muIoni, muBrems, muPairProd, muonNuclear) a
   remaining number of interaction lengths; the chord's Lambda = sum over labels of rate x length is taken off it, and
   when it is used up the process fires once on that chord, in a label drawn with probability rate x length, at a
@@ -47,11 +49,13 @@ import jax.numpy as jnp
 from jax import lax
 
 from hepsimkernels import eloss as EL
+from hepsimkernels import ehelix_jax as HJ
 from hepsimkernels import eloss_jax as EJ
 from hepsimkernels import munuclear as N
 from hepsimkernels import munuclear_jax as NJ
 from hepsimkernels import musecondaries_jax as SJ
 from hepsimkernels import precision as dprec
+from hepsimkernels import transport_jax as TJ
 from hepsimkernels.device.hoist import hoist, register_package
 from hepsimkernels.device.lanes import gather as _gather, rank_fit as _rank_fit
 
@@ -224,38 +228,6 @@ def initial(key, x, p3, t, charge, weight=None, s=Settings(), dtype=None):
                  zi, zi, jnp.ones(n, bool), jnp.arange(n, dtype=jnp.int32))
 
 
-def _rk4(field, x, u, kq, h, b0):
-    """One RK4 step (tsdevice._rk4): (end point, unit direction, field coverage)."""
-    hh = h[:, None]
-
-    def du(xx, uu):
-        b, ok = field.evaluate(xx)
-        return kq[:, None] * jnp.cross(uu, b.astype(x.dtype)), ok
-
-    k1u = kq[:, None] * jnp.cross(u, b0)
-    k2x = u + 0.5 * hh * k1u
-    k2u, ok2 = du(x + 0.5 * hh * u, u + 0.5 * hh * k1u)
-    k3x = u + 0.5 * hh * k2u
-    k3u, ok3 = du(x + 0.5 * hh * k2x, u + 0.5 * hh * k2u)
-    k4x = u + hh * k3u
-    k4u, ok4 = du(x + hh * k3x, u + hh * k3u)
-    xn = x + hh / 6 * (u + 2 * k2x + 2 * k3x + k4x)
-    un = u + hh / 6 * (k1u + 2 * k2u + 2 * k3u + k4u)
-    return xn, un / jnp.linalg.norm(un, axis=1, keepdims=True), ok2 & ok3 & ok4
-
-
-def _highland_var(p, x_prev, x_new, mass):
-    """tsdevice._highland_var: the variance of one projected angle added between cumulative x/X0 x_prev and x_new."""
-    p = jnp.maximum(p, 1e-3)
-    beta2 = p * p / (p * p + mass * mass)
-
-    def g(x):
-        x = jnp.maximum(x, 0.0)
-        return jnp.where(x > 0, x * (1 + 0.038 * jnp.log(jnp.maximum(x, 1e-30) / beta2)) ** 2, 0.0)
-
-    return (13.6 ** 2 / (beta2 * p * p)) * jnp.maximum(g(x_new) - g(x_prev), 0.0)
-
-
 for _package in ("cosmicfastsim", "beamfastsim", "mu2efastsim"):
     register_package(_package)        # hoist walks this project's objects (hepsimkernels and __main__ by default)
 
@@ -322,7 +294,7 @@ class Stepper:
             sc = jnp.minimum(1.0, s.material_step_mm / jnp.maximum(ml, 1e-30))
             return jnp.minimum(sc, s.loss_fraction * Tl / jnp.maximum(mean, 1e-30))
 
-        xn, un, ok = _rk4(field, st.x, st.u, kq, h, b0)
+        xn, un, ok = HJ.rk4(field, st.x, st.u, kq, h, b0)
         cols = geom.columns(st.x, xn)
 
         def cond(c):
@@ -335,7 +307,7 @@ class Stepper:
             ch = live & (sc < 1)
             fac = sc * (1 - 1e-6)
             h_ = jnp.where(ch, h_ * jnp.where(it >= 4, jnp.minimum(0.5, fac), fac), h_)
-            x2, u2, o2 = _rk4(field, st.x, st.u, kq, h_, b0)
+            x2, u2, o2 = HJ.rk4(field, st.x, st.u, kq, h_, b0)
             pk = ch[:, None]
             return (h_, jnp.where(pk, x2, xn_), jnp.where(pk, u2, un_), jnp.where(ch, o2, ok_),
                     jnp.where(pk, geom.columns(st.x, x2), cols_), shr | ch, it + 1)
@@ -387,7 +359,7 @@ class Stepper:
             dE = mean
         dx0 = jnp.sum(cols * inv_x0, axis=1)
         if s.msc == "highland":
-            th = jnp.sqrt(_highland_var(pm, st.xx0, st.xx0 + dx0, MMU))
+            th = jnp.sqrt(TJ.highland_var_increment(pm, st.xx0, st.xx0 + dx0, MMU))
             g2 = jax.random.normal(ks[2], (n, 2), dtype=dt) * th[:, None]
             a = jnp.sqrt(jnp.sum(g2 * g2, -1))
             sa = jnp.where(a > 0, jnp.sin(a) / jnp.where(a > 0, a, 1.0), 1.0)

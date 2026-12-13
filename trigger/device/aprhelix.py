@@ -44,9 +44,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from hepsimkernels.device import stdsort
+
 from .calhelix import _cint, _lsq, _merge_event, _or, _seqsum, _terms as _t4, _mask
 from .exact import g as _g, m as _m, strict
-from .mpr import SORT_THRESHOLD, _argmax, _d, _f, _heap_sort, _round, poly_atan2
+from .mpr import _argmax, _d, _f, _round, poly_atan2
 from .tzcluster import _chi2dof, _dydx, _terms as _t2raw, _y0
 
 F32, F64, I32, I64 = jnp.float32, jnp.float64, jnp.int32, jnp.int64
@@ -214,65 +216,10 @@ def _w(c, a, b):
 
 # --- the z sort: std::sort with the heap-sort fallback ------------------------------------------------------------
 
-def _zsort(key, sel):
-    """mpr._stock_sort (libstdc++ std::sort by `key` with operator<, the selected slots taken in slot order) with the
-    introsort ranges past the depth limit heap sorted, as libstdc++ does. Returns (perm, n, heap): heap is True when
-    a range was heap sorted."""
-    L = sel.shape[0]
-    n = jnp.sum(sel).astype(I32)
-    a = jnp.argsort(~sel, stable=True).astype(I32)
-    S = 2 * max(L, 2).bit_length() + 4
-    depth0 = jnp.where(n > 0, 2 * (31 - jax.lax.clz(jnp.maximum(n, 1))), 0)
-    pos = jnp.arange(L, dtype=I32)
-
-    def lt(i, j, a):
-        return key[a[i]] < key[a[j]]
-
-    def swap(a, i, j):
-        ai, aj = a[i], a[j]
-        return a.at[i].set(aj).at[j].set(ai)
-
-    def partition(a, f, l, go):
-        mid = f + (l - f) // 2
-        x, y, z = f + 1, mid, l - 1
-        sw = jnp.where(lt(x, y, a), jnp.where(lt(y, z, a), y, jnp.where(lt(x, z, a), z, x)),
-                       jnp.where(lt(x, z, a), x, jnp.where(lt(y, z, a), z, y)))
-        a = swap(a, f, sw)
-        pk = key[a[f]]
-
-        def body(st):
-            a, first, last, _ = st
-            ka = key[a]
-            cand = (pos >= first) & ~(ka < pk)
-            first = jnp.where(jnp.any(cand), _argmax(cand), L).astype(I32)
-            last = (L - 1 - _argmax(((pos <= last - 1) & ~(pk < ka))[::-1])).astype(I32)
-            done = ~(first < last)
-            a = jnp.where(done, a, swap(a, first, last))
-            return a, jnp.where(done, first, first + 1), last, done
-
-        a, cut, _, _ = jax.lax.while_loop(lambda st: go & ~st[3], body, (a, f + 1, l, jnp.bool_(False)))
-        return a, cut
-
-    def body(st):
-        a, sf, sl, sd, top, hs = st
-        top = top - 1
-        f, l, d = sf[top], sl[top], sd[top]
-        big = (l - f) > SORT_THRESHOLD
-        heap = big & (d == 0)
-        a = _heap_sort(a, f, l, key, heap)
-        go = big & (d > 0)
-        a2, cut = partition(a, f, l, go)
-        a = jnp.where(go, a2, a)
-        sf = jnp.where(go, sf.at[top].set(cut).at[top + 1].set(f, mode="drop"), sf)
-        sl = jnp.where(go, sl.at[top].set(l).at[top + 1].set(cut, mode="drop"), sl)
-        sd = jnp.where(go, sd.at[top].set(d - 1).at[top + 1].set(d - 1, mode="drop"), sd)
-        return a, sf, sl, sd, jnp.where(go, top + 2, top), hs | heap
-
-    z = jnp.zeros(S, I32)
-    st = (a, z, z.at[0].set(n), z.at[0].set(depth0), I32(1), jnp.bool_(False))
-    a, _, _, _, _, hs = jax.lax.while_loop(lambda st: st[4] > 0, body, st)
-    fin = jnp.argsort(jnp.where(pos < n, key[a], jnp.inf), stable=True)          # the final insertion sort
-    return a[fin].astype(I32), n, hs
+# mpr._stock_sort (libstdc++ std::sort by `key` with operator<, the selected slots taken in slot order) with the
+# introsort ranges past the depth limit heap sorted, as libstdc++ does: hepsimkernels.device.stdsort.std_sort.
+# Returns (perm, n, heap): heap is True when a range was heap sorted.
+_zsort = stdsort.std_sort
 
 
 # --- setFlags / resetFlags --------------------------------------------------------------------------------------------
