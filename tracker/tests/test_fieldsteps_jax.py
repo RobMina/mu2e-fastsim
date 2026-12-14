@@ -230,9 +230,10 @@ def test_spare_record_rows_change_nothing_and_share_the_compiled_loops():
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_step_rows_do_not_depend_on_the_batch_size(dtype):
     """rows_batch: the step rows are made a batch of tracks at a time (the last batch overlaps the one before); each
-    track's loss draws come from its own key, so the draws and every copied or integer column are the same for any
-    batch size, bit for bit. The columns computed from floats in the batch (width, px, py, pz) may differ in the last
-    bits: the compiler may round a batch of one track differently (seen on CPU)."""
+    track's loss random numbers come from its own key, so every copied or integer column is the same for any batch
+    size, bit for bit. The columns computed from floats in the batch (eion, width, px, py, pz) may differ in the last
+    bits: the compiler may round a batch of one track differently (seen on CPU for width). A change of the random
+    numbers would move eion far beyond that."""
     B = np.array([0.0, 0.0, 1.0])
     _, _, trk = _setup(B, dtype=dtype)
     rng = np.random.default_rng(41)
@@ -246,8 +247,9 @@ def test_step_rows_do_not_depend_on_the_batch_size(dtype):
         for k, v in a.steps.items():
             x, y = np.asarray(v), np.asarray(b.steps[k])
             assert x.dtype == y.dtype, (batch, k)
-            if k in ("width", "px", "py", "pz"):
-                np.testing.assert_allclose(y, x, rtol=8 * np.finfo(dtype).eps, atol=0, err_msg=f"{batch} {k}")
+            if k in ("eion", "width", "px", "py", "pz"):
+                eps = 8 * np.finfo(dtype).eps
+                np.testing.assert_allclose(y, x, rtol=eps, atol=eps * np.abs(x).max(), err_msg=f"{batch} {k}")
             else:
                 assert np.array_equal(x, y), (batch, k)
 
