@@ -114,7 +114,8 @@ def _face_best(score, ok, uf):
     return cand & (jnp.arange(H) == first[uf])
 
 
-SCAN_WIDTHS = (16, 32, NFACES)   # helices_pairs: lambda-scan slots, the narrowest holding every pair's XY-selected hits
+SCAN_WIDTHS = (16, 32, NFACES)   # gathered pairs: lambda-scan slots, the narrowest holding every pair's XY-selected hits
+PAIR_TIERS = (1, 2, 4)           # helices_multi_pairs: pair capacities K x t tried in turn before the full path
 
 
 def _fit(hit, m0, s, lam_sign, fz):
@@ -288,31 +289,49 @@ def helices_multi(ph, tcs, s, fz, bkg_mask=0):
 
 
 def helices_multi_pairs(ph, tcs, s, fz, K, bkg_mask=0):
-    """helices_multi on the valid (cluster set, event, slot) clusters only, gathered up to K; when a batch has more
-    than K valid clusters, the batched full path runs instead. The same fit per cluster; clusters that are not valid
-    get ok False and zero quantities (helices gives them ok False too; every consumer reads helices through `ok`)."""
+    """helices_multi on the valid (cluster set, event, slot) clusters only, gathered to the smallest capacity K x t
+    (t in PAIR_TIERS) that holds them; when a batch has more valid clusters than the largest, the batched full path
+    runs instead (one branch runs per batch). The same fit per cluster, with the lambda scan on the XY-selected hits
+    (_scan_widths); clusters that are not valid get ok False and zero quantities (helices gives them ok False too;
+    every consumer reads helices through `ok`)."""
     mem = jnp.stack([tc["members"] for tc in tcs])
     val = jnp.stack([tc["valid"] for tc in tcs])
     P, E, C = val.shape
+    H = ph["x"].shape[1]
     hit, usable = _helix_hits(ph, bkg_mask)
 
     def full():
         return jax.vmap(lambda m, v: helices(ph, {"members": m, "valid": v}, s, fz, bkg_mask))(mem, val)
 
-    def pairs():
-        flat = jnp.nonzero(val.reshape(-1), size=K, fill_value=P * E * C)[0]
+    def pairs(k):
+        flat = jnp.nonzero(val.reshape(-1), size=k, fill_value=P * E * C)[0]
         use = flat < P * E * C
         f = jnp.minimum(flat, P * E * C - 1)
         p, e, c = f // (E * C), (f // C) % E, f % C
-        best = jax.vmap(_per_cluster(s, fz))({k: v[e] for k, v in hit.items()}, usable[e], mem[p, e, c],
-                                            val[p, e, c] & use)
+        h = {q: v[e] for q, v in hit.items()}
+        valid = val[p, e, c] & use
+        circle = jax.vmap(lambda hh, m0: _circle(hh, m0, s))(h, usable[e] & mem[p, e, c] & valid[:, None])
+        best = _scan_widths(h, circle, valid, s, fz, H)
         dst = jnp.where(use, flat, P * E * C)
-        out = {k: jnp.zeros(P * E * C + 1, v.dtype).at[dst].set(v)[:P * E * C].reshape(P, E, C) for k, v in best.items()}
+        out = {q: jnp.zeros(P * E * C + 1, v.dtype).at[dst].set(v)[:P * E * C].reshape(P, E, C) for q, v in best.items()}
         out["ok"] = out["ok"] & val
         return out
 
-    out = jax.lax.cond(jnp.sum(val) <= K, pairs, full)
-    return [{k: v[i] for k, v in out.items()} for i in range(P)]
+    ks = sorted({min(K * t, P * E * C) for t in PAIR_TIERS})
+    branch = jnp.sum(jnp.asarray(ks, jnp.int32) < jnp.sum(val).astype(jnp.int32)).astype(jnp.int32)
+    out = jax.lax.switch(branch, [(lambda k=k: pairs(k)) for k in ks] + [full])
+    return [{q: v[i] for q, v in out.items()} for i in range(P)]
+
+
+def _scan_widths(h, circle, valid, s, fz, H):
+    """_best_helicity on gathered pairs (h, circle, valid: one row per pair), the lambda scan on `width` slots: the
+    narrowest of SCAN_WIDTHS holding every pair's XY-selected hits (at most one per face, so NFACES always holds
+    them), every hit when H is not wider. One width runs per call (lax.switch on the pairs' largest count)."""
+    widths = [w for w in SCAN_WIDTHS if w < H] + [None]   # None: every hit (as helices)
+    branches = [lambda a, w=w: jax.vmap(_best_helicity(s, fz, w))(*a) for w in widths]
+    edges = jnp.array([w for w in widths if w is not None], jnp.int32)
+    branch = jnp.searchsorted(edges, jnp.max(circle[4]).astype(jnp.int32), side="left")
+    return jax.lax.switch(branch, branches, (h, circle, valid))
 
 
 def helices_pairs(ph, tc, s, fz, K, bkg_mask=0):
@@ -327,12 +346,7 @@ def helices_pairs(ph, tc, s, fz, K, bkg_mask=0):
     h = {k: v[e] for k, v in hit.items()}
     valid = tc["valid"][e, c] & use
     circle = jax.vmap(lambda hh, m0: _circle(hh, m0, s))(h, usable[e] & tc["members"][e, c] & valid[:, None])
-    H = hit["x"].shape[1]
-    widths = [w for w in SCAN_WIDTHS if w < H] + [None]   # None: every hit (as helices)
-    branches = [lambda a, w=w: jax.vmap(_best_helicity(s, fz, w))(*a) for w in widths]
-    edges = jnp.array([w for w in widths if w is not None], jnp.int32)
-    branch = jnp.searchsorted(edges, jnp.max(circle[4]).astype(jnp.int32), side="left")
-    best = jax.lax.switch(branch, branches, (h, circle, valid))
+    best = _scan_widths(h, circle, valid, s, fz, hit["x"].shape[1])
     dst = jnp.where(use, flat, E * C)
     out = {k: jnp.zeros(E * C + 1, v.dtype).at[dst].set(v)[:E * C].reshape(E, C) for k, v in best.items()}
     out["ok"] = out["ok"] & tc["valid"]
