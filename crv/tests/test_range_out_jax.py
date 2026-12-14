@@ -151,7 +151,10 @@ class _F32:
 
     @staticmethod
     def minimum(a, b):
-        return np.minimum(a[0], b[0]), np.maximum(a[1], b[1])
+        """min(a, b): the selected operand's bound when the order is resolved (the operands differ by more than their
+        bounds), else the larger bound."""
+        e = np.where(a[0] + a[1] < b[0] - b[1], a[1], np.where(b[0] + b[1] < a[0] - a[1], b[1], np.maximum(a[1], b[1])))
+        return np.minimum(a[0], b[0]), e
 
     @staticmethod
     def where(m, a, b):
