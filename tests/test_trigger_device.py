@@ -883,6 +883,15 @@ def test_simple_time_clusters_match_the_stock_walk(minngood, x64):
         assert sorted(gn[e][gv[e]].tolist()) == ref, e
         tested += len(ref)
     assert tested > 100 and diag.get("v13_41_extra", 0) > 0, (tested, diag)
+    # float32 times near 0: the double gap 20.01f - 0.01f = 20.0000002 > TimeStep ends the run (stock); in float32 it
+    # rounds to 20.0 and would join the runs
+    tz = np.array([[0.01, 0.01, 20.01, 20.01]], np.float32)
+    assert float(tz[0, 2] - tz[0, 0]) == 20.0 and float(tz[0, 2]) - float(tz[0, 0]) > 20.0
+    with jax.enable_x64(x64):
+        got = simpletc.clusters({"valid": jnp.ones((1, 4), bool), "time": jnp.asarray(tz),
+                                 "ncombo": jnp.ones((1, 4), jnp.int32)}, s if minngood == 1 else {**s, "minngood": 1})
+        assert got["nsh"].dtype == jnp.int32
+        assert sorted(np.asarray(got["nsh"])[np.asarray(got["valid"])].tolist()) == [2, 2]
     with pytest.raises(ValueError):
         simpletc.settings({"TestFlag": True, "useTimeStep": True, "TimeStep": 20, "TimeWindow": 100, "minNStrawHits": 2})
 

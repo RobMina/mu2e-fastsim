@@ -19,6 +19,8 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
+from .exact import strict
+
 
 def settings(m):
     """SimpleTimeCluster module settings -> kernel scalars; raises for settings the device does not reduce."""
@@ -43,7 +45,14 @@ def settings(m):
 
 def clusters(ph, s):
     """Panel ComboHits [E, H] -> time clusters [E, H] ({"valid", "nsh"}), each in the slot of its run's last hit in
-    time order."""
+    time order. The gaps and spans are float64 in both chain precisions, as stock's double (exact.strict: x64 is off
+    in the float32 chain)."""
+    with strict(ph["ncombo"]):
+        out = _clusters(ph, s)
+    return {"valid": out["valid"], "nsh": out["nsh"].astype(ph["ncombo"].dtype)}
+
+
+def _clusters(ph, s):
     v = ph["valid"]
     E, H = v.shape
     order = jnp.argsort(jnp.where(v, ph["time"], jnp.inf), axis=1, stable=True)
