@@ -40,8 +40,9 @@ for ver in $V $REF; do
   fi
 done
 grep -h -E "CRV(SiPM|Time|BadChan|Photon)" print_run_*.txt
-# numpy/uproot part in the analysis Python (a separate shell: no mixing with the muse environment)
-bash -c "source /cvmfs/mu2e.opensciencegrid.org/setupmu2e-art.sh >/dev/null 2>&1; pyenv ana >/dev/null 2>&1; set -e
+# numpy/uproot part in the analysis Python: a clean environment, since the muse setup above
+# would otherwise shadow the pyenv ana interpreter and its packages
+env -i HOME="$HOME" USER="$USER" LOGNAME="${LOGNAME:-$USER}" PATH=/usr/bin:/bin bash -c "source /cvmfs/mu2e.opensciencegrid.org/setupmu2e-art.sh >/dev/null 2>&1; pyenv ana >/dev/null 2>&1; set -e
   for ver in $V $REF; do
     [ -s calibdump_\$ver.root ] || continue
     python3 '$TOOLS' from-dump calibdump_\$ver.root crvcalib_sim_best_\${ver}_run$RUN.csv
