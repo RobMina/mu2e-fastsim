@@ -377,6 +377,17 @@ class Chain:
             except ValueError as e:
                 self.skipped[name] = [f"{lbl}: {e}"]
                 return
+        if p["family"] == "apr" and not self.apr_helix and "proton" not in name:
+            # the approximate apr helices do not model the Run 1A finder options (Offline #2038): an error, not an
+            # approximation of them (user decision); the proton paths are skipped anyway
+            for lbl in self.cfg["physics"].get(name, []):
+                m = self.mods.get(lbl, {})
+                opts = aprhelix.run1a_options(m) if m.get("module_type") == "AgnosticHelixFinder" else {}
+                if opts:
+                    raise ValueError(
+                        f"{name}: {lbl} sets the Run 1A AgnosticHelixFinder options of Offline #2038 "
+                        f"({', '.join(f'{k} {v}' for k, v in sorted(opts.items()))}), which the approximate apr helix "
+                        "finder does not model; run the exact finder: Chain(apr_helix=True, tz=True, deltafinder=True)")
         self._plan_tracker_layout(name, p, ps)
         q = self.plan.get(name)
         if q is None or self._kf_path(q):

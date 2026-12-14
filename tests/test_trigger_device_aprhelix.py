@@ -332,6 +332,19 @@ def test_settings_reject_unknown_keys():
         aprhelix.merge_settings({**MERGER, "scaleZphi": 1.0})
 
 
+def test_run1a_options_are_detected():
+    """aprhelix.run1a_options: the Offline #2038 options a finder table sets away from the earlier search (the chain
+    refuses them with the approximate apr helices)."""
+    pytest.importorskip("jax")
+    from trigger.device import aprhelix
+    assert aprhelix.run1a_options(AHF) == {}
+    assert aprhelix.run1a_options({**AHF, "maxHelixCandidates": 1, "acceptHelixStrawHits": 0, "minAliasGap": 0.,
+                                   "targetRefitSigma": 0., "targetRefitPhiWindow": 0.3}) == {}
+    assert aprhelix.run1a_options(AHF_1A) == {"maxHelixCandidates": 3, "acceptHelixStrawHits": 20,
+                                              "targetRefitSigma": 100}
+    assert aprhelix.run1a_options({**AHF, "minAliasGap": 150.}) == {"minAliasGap": 150.}
+
+
 def _antiqsort(n):
     """McIlroy's adversary ("A killer adversary for quicksort") against the reference std::sort: keys that drive
     introsort to its depth limit, so that libstdc++ heap sorts the range."""

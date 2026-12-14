@@ -28,7 +28,9 @@ and lumi-stream paths) of the production menu, from StrawDigis to per-path decis
 Not evaluated on the device: `cst_CosmicTrackSeed` (`LineFinder` + `CosmicSeedFilter`), paths with
 `MultiHelixFilter` or `minNHelices > 1`. `apr_TC_calo` needs the TZClusterFinder port (`Chain(tz=True)`); without it the
 path is always false. The apr helices are exact with `Chain(tz=True, apr_helix=True)`; without it they are the
-compact approximation. The tpr paths are exact up to the HelixFilter with `Chain(tc_calo=True, tpr_helix=True)` (and
+compact approximation, which a menu with the Run 1A finder options refuses (an error; see
+[apr helices](#helices-of-the-apr-paths-agnostichelixfinder)). The tpr paths are exact up to the HelixFilter with
+`Chain(tc_calo=True, tpr_helix=True)` (and
 `deltafinder=True`).
 
 A filter setting the device does not reproduce, or a filter key it does not know (the filter configurations of Offline
@@ -362,11 +364,19 @@ replaces the candidate when it keeps the hit and viability cuts and at least its
 mu2e-trig-config v8_16_00 Run 1A menu (`run1a.fcl`) sets `maxHelixCandidates` 3, `acceptHelixStrawHits` 20 and
 `targetRefitSigma` 100 (with `maxSeedLineGap` 600, `maxNHitsRatio` 3, `minNHelixStrawHits` 8, `minNHelixComboHits`
 6, `minSeedCircleHits` 5, `minFinalSeedHits` 5, `segMultiplier` 2, `maxSegmentChi2` 4, `maxPhiZResidual` 3). A
-finder key the port does not know, or a setting it does not reproduce, is an error. The compact approximation
-(`apr_helix=False`) does not model these options. With K > 1 the finder carries K copies of the per-hit state per
-time cluster; the diagnostics count the helices the alias test changed (`nalias`), the candidate selections
-(`nfin`) and the target refits taken (`nrefit`). The stock comparisons below were made with the default options
-(the v13_41 menus); the Run 1A options are checked against the transcription only.
+finder key the port does not know, or a setting it does not reproduce, is an error. The approximate apr helices
+(`apr_helix=False`) do not model these options, so a menu whose apr helix finder sets them is an error when the chain
+plans its paths: run the exact finder, `Chain(apr_helix=True, tz=True, deltafinder=True)` (`aprhelix.run1a_options`
+names the options found). Response rows for the approximate helices under Run 1A are not provided.
+
+With K > 1 the finder carries K copies of the per-hit state per time cluster; the diagnostics count the helices the
+alias test changed (`nalias`), the candidate selections (`nfin`) and the target refits taken (`nrefit`). The stock
+comparisons below were made with the default options (the v13_41 menus); the Run 1A options are checked against the
+transcription only.
+
+**Scenario.** fastsim's default scenario follows Offline's default, Run 1A (the Run 1A settings of mu2e-trig-config
+v8_16_00, `core/conditions/run1a.fcl`); Run 2 stays selectable through the documented scenario configuration of
+mu2e-trig-config (`core/conditions/run2.fcl`). The device reads whichever menu the replay carries.
 
 Against the stored stock seeds (1,500 CE and 1,500 cosmic events, stock TZ clusters as input; every field and hit
 list equal): the transcription equals stock on 969 / 969 (CE) and 804 / 804 (cosmic) finder seeds, the port equals
@@ -507,8 +517,13 @@ their prescale are not reported. Known changes are noted in the rows (`stale`): 
 time-cluster and helix filters, it ran the apr_Hlx_50 ones), `apr_TrkDe_75_D0200` (its own helix filter) and
 `apr_TrkUe_80m70p` (helicity cuts swapped: 70 MeV/c positive, 80 negative), mu2e-trig-config #198; `apr_proton` (split
 into `apr_proton_p150` / `p250` / `p335`, #191; not on the device). A Run 1A menu (finder options of Offline #2038,
-time-cluster straw-hit minima of 10 instead of 15) is reported for every apr path. Reported rows are to be re-measured
-from stock replays of the menu in use; a row built by `response-binned` drops the record.
+time-cluster straw-hit minima of 10 instead of 15) is reported for every apr path. A row built by `response-binned`
+drops the record.
+
+Re-measurement is pending (phase 2), from stock replays of mu2e-trig-config v8_16_00 at the Run 1A default conditions
+(MDC2025bj, Sim_best v2_0), and Run 2 rows for the Run 2 scenario: `apr_Hlx_30`, `apr_TrkDe_75_D0200`,
+`apr_TrkUe_80m70p`, and every other row `response_stale` reports for the menu in use (under Run 1A, every apr row).
+Until then the shipped rows are applied with the warning.
 
 ```bash
 # development shards: device decisions, then the response layer from the stock replay of the same shards

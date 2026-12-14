@@ -1309,15 +1309,51 @@ def test_replay_menus_keep_their_tracker_paths():
     aprhelix.merge_settings(mods["TrigAprHelixMerger"])
 
 
+def _stub_chain_inputs(monkeypatch, chain):
+    """Chain planning without a conditions dump or MVA file: the loaders the constructor calls return placeholders."""
+    monkeypatch.setattr(chain.hits, "device_conditions", lambda cond: ({}, ()))
+    monkeypatch.setattr(chain.helix, "face_z", lambda cond: np.zeros(72, np.float32))
+    monkeypatch.setattr(chain.mva, "load", lambda path: None)
+
+
+def test_run1a_menu_needs_the_exact_apr_finder(monkeypatch):
+    """A menu whose apr helix finder sets the Run 1A options of Offline #2038 is an error with the approximate apr
+    helices (apr_helix off), raised when the chain plans the paths; it names the exact-finder option. Without the
+    apr paths, or with the v13_41 finder table, the chain plans."""
+    pytest.importorskip("jax")
+    from trigger.device import chain, response
+    _stub_chain_inputs(monkeypatch, chain)
+    rec = response.measured_menu(response.MEASURED_MENU)
+    names = sorted(rec["paths"])
+
+    def run1a(lbl, t):
+        if lbl == "TrigAprHelixFinder":
+            t.update(maxHelixCandidates=3, acceptHelixStrawHits=20, targetRefitSigma=100.)
+    cfg = _replay_menu(rec, names, run1a)
+    with pytest.raises(ValueError, match=r"apr_helix=True.*") as e:
+        chain.Chain(cfg, None, "w.xml")
+    assert "maxHelixCandidates 3" in str(e.value) and "TrigAprHelixFinder" in str(e.value)
+    for one in ({"acceptHelixStrawHits": 20}, {"minAliasGap": 150.}, {"targetRefitSigma": 100.}):
+        with pytest.raises(ValueError, match="approximate apr helix finder"):
+            chain.Chain(_replay_menu(rec, ["apr_TrkDe_80m70p"],
+                                     lambda lbl, t: t.update(one) if lbl == "TrigAprHelixFinder" else None),
+                        None, "w.xml")
+    tpr = [n for n in names if n.startswith("tpr_")]
+    assert set(chain.Chain(_replay_menu(rec, tpr, run1a), None, "w.xml").plan) == set(tpr)
+    defaults = {"maxHelixCandidates": 1, "acceptHelixStrawHits": 0, "minAliasGap": 0., "targetRefitSigma": 0.}
+    ch = chain.Chain(_replay_menu(rec, ["apr_TrkDe_80m70p"],
+                                  lambda lbl, t: t.update(defaults) if lbl == "TrigAprHelixFinder" else None),
+                     None, "w.xml")
+    assert "apr_TrkDe_80m70p" in ch.plan
+
+
 def test_planning_skips_a_path_before_its_stages(monkeypatch):
     """A path whose filter fails a check is skipped before its stages are set up, and a path skipped after its
     layout (a KalSeedFilter the response layer cannot apply) leaves no stage behind: the mpr finder of the only mpr
     path is not run. The other row paths of the replay menu are planned or skipped for their own reasons."""
     pytest.importorskip("jax")
     from trigger.device import chain, response
-    monkeypatch.setattr(chain.hits, "device_conditions", lambda cond: ({}, ()))
-    monkeypatch.setattr(chain.helix, "face_z", lambda cond: np.zeros(72, np.float32))
-    monkeypatch.setattr(chain.mva, "load", lambda path: None)
+    _stub_chain_inputs(monkeypatch, chain)
     rec = response.measured_menu(response.MEASURED_MENU)
     names = sorted(rec["paths"])
     mp = "mpr_TrkDe_80m70p_D0200"
@@ -1397,14 +1433,21 @@ def test_replay_menu_plans_its_tracker_paths_and_decides_with_skipped_paths():
     unknown key, the chain (mpr, tpr_helix, deltafinder) decides a batch without their stages."""
     pytest.importorskip("jax")
     pytest.importorskip("trkfastsim")
-    from trigger.device import chain, run
+    from trigger.device import aprhelix, chain, run
     cfg = menu.parse_fcl(Path(REPLAY_MENU).read_text())
     cond = run.conditions(REPLAY_DUMP, "trigph")
+    ahf = {**cfg["physics"]["producers"], **cfg["physics"]["filters"]}.get("TrigAprHelixFinder", {})
+    if aprhelix.run1a_options(ahf):              # a Run 1A menu: the approximate apr helices are an error
+        with pytest.raises(ValueError, match="apr_helix=True"):
+            chain.Chain(cfg, cond, REPLAY_MVA)
+        names = [e.split(":", 1)[-1] for e in cfg["physics"]["trigger_paths"]]
+        cfg["physics"]["trigger_paths"] = [e for e, n in zip(cfg["physics"]["trigger_paths"], names)
+                                           if not n.startswith("apr_")]
     ch = chain.Chain(cfg, cond, REPLAY_MVA)
     by_check = {n: r for n, r in ch.skipped.items()
                 if any(x.split(": ", 1)[-1].startswith(("device ", "KalSeedFilter: ")) for x in r)}
     assert by_check == {}, by_check
-    present = [n for n in RUN2_TRACKER if n in cfg["physics"]]
+    present = [n for n in RUN2_TRACKER if any(e.split(":", 1)[-1] == n for e in cfg["physics"]["trigger_paths"])]
     assert present and all(n in ch.plan for n in present), {n: ch.skipped.get(n) for n in present}
     filt = cfg["physics"]["filters"]
     skip = {"mpr_TrkDe_80m70p_D0200": "MprTrkDe80m70pD0200HSFilter", "tpr_HlxUe_50m30p": "TprHlxUe50m30pHSFilter"}

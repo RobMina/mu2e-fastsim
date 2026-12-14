@@ -162,6 +162,21 @@ def settings(m, geom=None):
             "tracker_center": np.asarray(geom["tracker_center"], np.float64)}
 
 
+# the Offline #2038 options that change the seeds, at the values that leave the earlier search (v13_41_01)
+RUN1A_DEFAULTS = {"maxHelixCandidates": 1, "acceptHelixStrawHits": 0, "minAliasGap": 0.0, "targetRefitSigma": 0.0}
+
+
+def run1a_options(m):
+    """The Offline #2038 options an AgnosticHelixFinder table sets away from their defaults ({key: value}; empty for
+    the earlier search): maxHelixCandidates > 1, acceptHelixStrawHits, minAliasGap or targetRefitSigma > 0, as the
+    Run 1A menu of mu2e-trig-config v8_16_00 sets them."""
+    out = {}
+    for k, d in RUN1A_DEFAULTS.items():
+        if k in m and (int(m[k]) > 1 if k == "maxHelixCandidates" else float(m[k]) > d):
+            out[k] = m[k]
+    return out
+
+
 MERGE_KEYS = frozenset(("debugLevel", "deltanh", "scaleXY", "scaleZPhi", "SelectBest", "UseCalo",
                         "MinNHitOverlap", "MinHitOverlapFraction", "BadHitFlags", "HelixFinders"))
 
