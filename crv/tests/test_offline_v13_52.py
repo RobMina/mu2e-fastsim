@@ -529,9 +529,11 @@ def test_adjusted_cluster_times():
 
 def test_finder_models():
     new, old = C.FINDER_MODELS["v13_52_00"], C.FINDER_MODELS["v13_41_00"]
-    assert new == C.FinderConfig() and new.time_offset == 30.8 and new.ignore_reflected_pulses
-    assert old.time_offset == 34.5 and not old.ignore_reflected_pulses
-    assert replace(old, time_offset=30.8, ignore_reflected_pulses=True) == new
+    assert new is C.FINDER_V13_52 and new.time_offset == 30.8 and new.ignore_reflected_pulses
+    assert not new.ignore_secondary_pulses                 # CRVReco prolog_v12: ignoreSecondaryPulses false
+    assert old.time_offset == 34.5 and not old.ignore_reflected_pulses and old.ignore_secondary_pulses
+    assert replace(old, time_offset=30.8, ignore_reflected_pulses=True, ignore_secondary_pulses=False) == new
+    assert replace(C.FinderConfig(), ignore_secondary_pulses=False) == new
     assert PF.RECO_MODELS["v13_52_00"].default_beta == 15.0 and PF.RECO_MODELS["v13_41_00"].default_beta == 19.0
     assert replace(PF.RECO_V13_41, default_beta=15.0, remove_ringing_artifacts=True) == PF.RecoConfig()
 
@@ -563,6 +565,7 @@ def test_runconfig_model_pins(name, model):
     f = rc.finder()
     assert (f.time_offset, f.ignore_reflected_pulses) == (C.FINDER_MODELS[model].time_offset,
                                                           C.FINDER_MODELS[model].ignore_reflected_pulses)
+    assert f.ignore_secondary_pulses == rc.ignore_secondary_pulses == (name == "extracted_v04")
     assert rc.pixel_id() == runconfig.PIXEL_ID_MODELS[model] if name != "run2_v09" else rc.pixel_id() == "lrint"
     from crvfastsim import response_config as RC
     assert RC.model_of(RC.parse(rc.response_preset())) == model

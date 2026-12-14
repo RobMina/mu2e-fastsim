@@ -188,7 +188,9 @@ def configure(*, calib=None, deviation=None, counters=None, window="offspill", j
     geom = geometry.from_offline_config(cpath)
     ccfg = geometry.parse_simpleconfig(open(cpath).read())
     cond = readout.apply(chain.Conditions.from_csv(calib, deviation), geom, ccfg)
-    finder = dataclasses.replace(C.FINDER_MODELS[offline_model], add_opposite_side_pulses=not no_opposite_side)
+    # the extracted chain keeps the extracted_v04 secondary-pulse setting whatever the stock model's default
+    finder = dataclasses.replace(C.FINDER_MODELS[offline_model], add_opposite_side_pulses=not no_opposite_side,
+                                 ignore_secondary_pulses=runconfig.EXTRACTED_V04.ignore_secondary_pulses)
     response = dataclasses.replace(chain.ChainConfig().response,
                                    nan_end_time=PH.NAN_END_TIME_MODELS[offline_model])
     models = {} if offline_model == runconfig.OFFLINE_MODELS[0] else dict(
