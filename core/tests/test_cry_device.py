@@ -208,8 +208,22 @@ def test_one_filling_loop_counts_staged_batches(setup):
                 source.generate(bad)
         assert source.batches == 0
         gen, _, _ = source.generate(30)
-        assert source._pending_events == 0 and not source._frames
+        assert source._pending_events == 0 and not source._rows
         assert source._available() == len(source.clocks) and gen.event.nunique() <= 30
+
+
+def test_device_inputs_are_in_the_device_float_once(setup):
+    # precision.jit casts float64 leaves to the device float on every call; the source casts its config and pending
+    # pool once, so a float32 process does no per-batch casting (float64: nothing to cast)
+    config = CosmicConfig((0,20000,0), (-10000,-5000,-10000), (10000,10000,10000),
+                          (-200000,-10000,-200000), (200000,15000,200000), "fixture")
+    with D.DeviceCosmicSource(config, seed=3, raw_batch=5000, selected_capacity=64, table=TABLE,
+                              require_gpu=False) as source:
+        leaves = jax.tree_util.tree_leaves(source.device_config) + [source.pending_device]
+        floats = [x for x in leaves if jnp.issubdtype(getattr(x, "dtype", np.int8), jnp.floating)]
+        assert floats and all(x.dtype == D.dprec.FLOAT for x in floats)
+        source.generate(10)
+        assert source.pending_device.dtype == D.dprec.FLOAT
 
 
 @pytest.mark.pr_params("0")
