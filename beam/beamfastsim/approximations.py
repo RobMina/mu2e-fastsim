@@ -25,8 +25,8 @@ W1 = Workflow(
             "stays inside the envelope and does not reach the DS plane",
             levels=("fixed", "long"), default="fixed", sets={"long": {"vacuum_step": 20.0}}, fast="long",
             fidelity="fixed", alternative=NONE,
-            stock="Geant4 takes field-limited steps in vacuum (deltaChord 0.25 mm); the fixed 2.5 mm step is the "
-                  "closer, slower model",
+            stock="Geant4 steps at most 20 mm in the TS vacua (bfieldMaxStep), each step in chords of at most 0.01 mm "
+                  "sagitta (deltaChord) at relative error 1e-5; the fixed 2.5 mm step is the closer, slower model",
             switch="tsdevice --vacuum-step; bench_chain(vacuum_step=); Settings.vacuum_step_mm"),
     ),
     fixed={

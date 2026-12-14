@@ -37,18 +37,38 @@ class EntryWorld:
         return self._device
 
 
-def crv_entry_states(gen, world_gdml, counters, rng, proxy=F.PROXY, preselect_r=2000.0, backend="numpy", prepared=None):
-    """dict origin [n, 3] (on the MSC plane), direction [n, 3], p [n] (MeV/c at the plane) of the CE-proxy muons of a
-    CRY gen table, plus counts. Muons are preselected on their generated lines with a wider proxy (preselect_r) so
-    scattering cannot move a selected muon in from outside; the proxy itself is applied after transport.
-    prepared: an EntryWorld of the same world_gdml/counters (reused across gen chunks); backend: "numpy" | "jax"."""
+def preselect(gen, proxy=F.PROXY, preselect_r=2000.0):
+    """The generated muons of a CRY gen table that go through the overburden: dict o, d, p (their generated lines and
+    momenta), event_key [m, 3] (run, subrun, event) and the generation counts. Muons are preselected on their generated
+    lines with a wider proxy (preselect_r) so scattering cannot move a selected muon in from outside."""
     mu = TR.all_primary_muons(gen)
     p0 = np.sqrt(mu.px ** 2 + mu.py ** 2 + mu.pz ** 2).to_numpy()
     o = mu[["x", "y", "z"]].to_numpy(np.float64)
     d = mu[["px", "py", "pz"]].to_numpy(np.float64) / np.where(p0 > 0, p0, 1.0)[:, None]
     wide = F.proxy_hits(o, d, dict(proxy, r=preselect_r)) & (p0 > 0) & (d[:, 1] < 0)
+    return dict(o=o[wide], d=d[wide], p=p0[wide], event_key=mu[["run", "subrun", "event"]].to_numpy(np.int64)[wide],
+                n_generated_muons=int(len(mu)), n_generated_events=int(len(gen[["run", "subrun", "event"]].drop_duplicates())),
+                n_preselected=int(wide.sum()), n_selected_generated_lines=int(F.proxy_hits(o, d, proxy)[wide].sum()))
+
+
+def finish(pre, o2, d2, p_plane, alive, y_plane, proxy=F.PROXY, **extra):
+    """crv_entry_states' dict from a preselection (preselect) and its overburden transport (lines on the MSC plane,
+    momentum there, survived?): the CE-like proxy applied to the transported lines."""
+    keep = alive & F.proxy_hits(o2, d2, proxy)
+    return dict(origin=o2[keep], direction=d2[keep], p=p_plane[keep], p_generated=pre["p"][keep],
+                event_key=pre["event_key"][keep], n_generated_muons=pre["n_generated_muons"],
+                n_generated_events=pre["n_generated_events"], n_preselected=pre["n_preselected"],
+                n_ranged_out=int((~alive).sum()), n_selected_generated_lines=pre["n_selected_generated_lines"],
+                y_plane=float(y_plane), **extra)
+
+
+def crv_entry_states(gen, world_gdml, counters, rng, proxy=F.PROXY, preselect_r=2000.0, backend="numpy", prepared=None):
+    """dict origin [n, 3] (on the MSC plane), direction [n, 3], p [n] (MeV/c at the plane) of the CE-proxy muons of a
+    CRY gen table, plus counts (preselect, the overburden, finish).
+    prepared: an EntryWorld of the same world_gdml/counters (reused across gen chunks); backend: "numpy" | "jax"."""
+    pre = preselect(gen, proxy, preselect_r)
     ew = prepared if prepared is not None else EntryWorld(world_gdml, counters)
-    ow, dw, pw = o[wide], d[wide], p0[wide]
+    ow, dw, pw = pre["o"], pre["d"], pre["p"]
     extra = {}
     if backend == "jax":
         o2, d2, p_plane, alive = ew.device().run(ow, dw, pw, int(rng.integers(0, 2 ** 32, dtype=np.uint64)))
@@ -60,10 +80,4 @@ def crv_entry_states(gen, world_gdml, counters, rng, proxy=F.PROXY, preselect_r=
                                          bxx0, bh)
     else:
         raise ValueError(f"unknown entry-state backend: {backend}")
-    keep = alive & F.proxy_hits(o2, d2, proxy)
-    ev = mu[["run", "subrun", "event"]].to_numpy(np.int64)[wide][keep]
-    n_events = int(len(gen[["run", "subrun", "event"]].drop_duplicates()))
-    return dict(origin=o2[keep], direction=d2[keep], p=p_plane[keep], p_generated=pw[keep], event_key=ev,
-                n_generated_muons=int(len(mu)), n_generated_events=n_events,
-                n_preselected=int(wide.sum()), n_ranged_out=int((~alive).sum()),
-                n_selected_generated_lines=int(F.proxy_hits(o, d, proxy)[wide].sum()), y_plane=float(ew.y_plane), **extra)
+    return finish(pre, o2, d2, p_plane, alive, ew.y_plane, proxy, **extra)

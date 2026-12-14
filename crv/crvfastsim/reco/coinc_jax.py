@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 
 from . import coinc as C
+from hepsimkernels.device import graph
 from hepsimkernels.device.shapes import bucket
 from mu2efastsim import precision as dprec
 
@@ -201,18 +202,9 @@ def split_blocks(key, t, x, t_link, x_link, max_iter=16):
     return key
 
 
-def _closure(A):
-    """Reachability of a symmetric boolean adjacency [..., H, H] (diagonal set for valid hits)."""
-    R = A.astype(jnp.float32)
-    n = int(np.ceil(np.log2(max(A.shape[-1], 2))))
-    for _ in range(n):
-        R = (jnp.matmul(R, R, precision=dprec.TF32_EXACT) > 0).astype(jnp.float32)   # 0/1 products: exact
-    return R > 0
-
-
-def _labels(A, valid):
-    R = _closure(A)
-    return jnp.where(valid, jnp.argmax(R, axis=-1), -1)
+# Connected-component label per hit (smallest hit index of its component, -1 where not valid) of a symmetric boolean
+# adjacency [..., H, H] with the valid diagonal set: reachability by boolean matrix squaring.
+_labels = graph.components
 
 
 def _attach_opposite(lab, kept, filt, comp, idx, bar, sipm, first, t, enabled, window):

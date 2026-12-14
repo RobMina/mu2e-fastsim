@@ -8,7 +8,8 @@ version = "0.0.1"
 description = "Geant4-free muon beam transport from the Mu2e DS entrance to the stopping target (prototype)"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
-# hep-simkernels (import name hepsimkernels): tsdevice's resident lane pool; the version is the one mu2efastsim pins
+# hep-simkernels (import name hepsimkernels): tsdevice's lane pool, field bank, RK4 and Highland; the version is the
+# one mu2efastsim pins
 dependencies = ["mu2efastsim", "hep-simkernels", "numpy", "scipy", "uproot", "awkward", "jax"]
 
 [project.optional-dependencies]
@@ -17,6 +18,7 @@ test = ["pytest"]
 tracker = ["trkfastsim", "pandas"]   # cetracker: hand-off to the field-on tracker
 reco = ["pandas", "awkward"]   # dioreco: EventNtuple readers
 edepana = ["calofastsim", "trkfastsim", "pandas"]   # edepana: calorimeter showers and the tracker device chain
+fieldaccuracy = ["trkfastsim", "cosmicfastsim"]   # fieldaccuracy: the tracker and cosmic stage C step rules
 # centuple: the calorimeter and tracker device chains, the umbrella's trigger package, and ROOT (PyROOT with the
 # EventNtuple dictionaries of the stock Mu2e release, for the writer; not installable from PyPI)
 centuple = ["calofastsim", "trkfastsim", "trigger", "ROOT", "pandas"]
