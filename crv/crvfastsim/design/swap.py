@@ -416,29 +416,39 @@ def prism_perimeter(t, w):
     return w + 2.0 * math.hypot(w / 2.0, t)
 
 
-def _tri_scaled_pe(pos_in, pos_out, halflen, p_mu, tab, ref, sc, d_stock, sides, orient, cfg, dtype, times,
-                   n_samples=O.N_SAMPLES):
-    """Expected PE of design prisms read on a reference prism table ref=(t, w): the chord mapped affinely onto the
-    reference prism, the light scaled back to the true path, times (P_ref / P_design)^alpha_g."""
+def _tri_scaled_map(pos_in, pos_out, halflen, ref, cfg, dtype):
+    """Design-prism chords on a reference prism table ref=(t, w): the chord ends mapped affinely onto the reference
+    prism (a, b), its half lengths href, and the per-row factor f (light back to the true path, times
+    (P_ref / P_design)^alpha_g) in dtype."""
     hl = np.asarray(halflen, np.float64)
     sx, sy = ref[0] / (2 * hl[:, 0]), ref[1] / (2 * hl[:, 1])
     k = np.stack([sx, sy, np.ones(len(sx))], 1).astype(dtype)
     a, b = np.asarray(pos_in, dtype) * k, np.asarray(pos_out, dtype) * k
     href = np.stack([np.full(len(hl), ref[0] / 2), np.full(len(hl), ref[1] / 2), hl[:, 2]], 1)
-    o = O.expected_pe_native(a, b, href, p_mu, tab, sc.yield_per_mev, d_stock, sides, orient, cfg, dtype, times=times,
-                             n_samples=n_samples)
-    pe = o if times is None else o[0]
     l_true = np.linalg.norm(np.asarray(pos_out, np.float64) - np.asarray(pos_in, np.float64), axis=1)
     l_ref = np.linalg.norm(np.asarray(b, np.float64) - np.asarray(a, np.float64), axis=1)
     geo = (prism_perimeter(*ref) / prism_perimeter(2 * hl[0, 0], 2 * hl[0, 1])) ** cfg.alpha_g
     f = (np.where(l_ref > 0, l_true / np.where(l_ref > 0, l_ref, 1.0), 0.0) * geo).astype(dtype)
+    return a, b, href, f
+
+
+def _tri_scaled_pe(pos_in, pos_out, halflen, p_mu, tab, ref, sc, d_stock, sides, orient, cfg, dtype, times,
+                   n_samples=O.N_SAMPLES):
+    """Expected PE of design prisms read on a reference prism table ref=(t, w): the chord mapped affinely onto the
+    reference prism, the light scaled back to the true path, times (P_ref / P_design)^alpha_g."""
+    a, b, href, f = _tri_scaled_map(pos_in, pos_out, halflen, ref, cfg, dtype)
+    o = O.expected_pe_native(a, b, href, p_mu, tab, sc.yield_per_mev, d_stock, sides, orient, cfg, dtype, times=times,
+                             n_samples=n_samples)
+    pe = o if times is None else o[0]
     pe = pe * f[:, None]
     return pe if times is None else (pe, o[1], o[2])
 
 
-def sector_pe(sw, ctx, idx, pos, p, cfg, dtype, times=None, ref_prism=None, n_samples=O.N_SAMPLES):
+def sector_pe(sw, ctx, idx, pos, p, cfg, dtype, times=None, ref_prism=None, n_samples=O.N_SAMPLES, backend="numpy"):
     """fom.sector_pe with each sector's own optics (_mode). n_samples: points along each chord (1 for the point
-    deposits of the deadtime design MC)."""
+    deposits of the deadtime design MC). backend: optics.light_backend ("jax": every sector's rows in one device
+    call, equal up to float rounding)."""
+    batch = O.LightBatch() if O.light_backend(backend) == "jax" else None
     dg = sw.dg
     pe = np.zeros((len(idx), 2), dtype)
     tm, tv = np.zeros((len(idx), 2)), np.zeros((len(idx), 2))
@@ -452,6 +462,20 @@ def sector_pe(sw, ctx, idx, pos, p, cfg, dtype, times=None, ref_prism=None, n_sa
         sides = M.readout_sides(sc.reflector)
         hl = dg.halflen[idx[r, 1]]
         orient = dg.orient[idx[r, 1]] if dg.orient is not None else np.zeros(len(r), np.int64)
+        if batch is not None:
+            if mode == "scaled":
+                batch.scaled(r, pos[r, :3], pos[r, 3:], hl, p[idx[r, 0]], ctx.table_for(name), sc.yield_per_mev,
+                             dg.fiber_diameter[s], dg.stock_fiber[s], sides, cfg)
+            elif mode == "native":
+                batch.native(r, pos[r, :3], pos[r, 3:], hl, p[idx[r, 0]], ctx.table_for(name, True), sc.yield_per_mev,
+                             dg.stock_fiber[s], sides, orient, cfg)
+            else:
+                if ref_prism is None:
+                    raise ValueError("scaled prisms need ref_prism (thickness, width) of the native table set")
+                a, b, href, f = _tri_scaled_map(pos[r, :3], pos[r, 3:], hl, ref_prism, cfg, dtype)
+                batch.native(r, a, b, href, p[idx[r, 0]], ctx.table_for(name, True), sc.yield_per_mev,
+                             dg.stock_fiber[s], sides, orient, cfg, post=f)
+            continue
         if mode == "scaled":
             o = O.expected_pe(pos[r, :3], pos[r, 3:], hl, p[idx[r, 0]], ctx.table_for(name), sc.yield_per_mev,
                               dg.fiber_diameter[s], dg.stock_fiber[s], sides, cfg, dtype, times=times,
@@ -469,6 +493,8 @@ def sector_pe(sw, ctx, idx, pos, p, cfg, dtype, times=None, ref_prism=None, n_sa
             pe[r] = o
         else:
             pe[r], tm[r], tv[r] = o
+    if batch is not None:
+        return batch.run(len(idx), dtype, times, n_samples)
     return pe if times is None else (pe, tm, tv)
 
 
@@ -588,9 +614,11 @@ def _score_block(sw, muons, ctx, cfg, dtype, ref_prism, mixed):
     pe_idx = np.stack([np.arange(len(idx_u)), idx_u[:, 1]], 1)    # light per reached row at its own |p|
     tw = cfg.time_window
     if tw is None:
-        pe = sector_pe(sw, ctx, pe_idx, rc.pos, rc.p, o1, dtype, ref_prism=ref_prism)[rc.rows]
+        pe = sector_pe(sw, ctx, pe_idx, rc.pos, rc.p, o1, dtype, ref_prism=ref_prism,
+                       backend=cfg.light_backend)[rc.rows]
     else:
-        pe, tm, tvar = sector_pe(sw, ctx, pe_idx, rc.pos, rc.p, o1, dtype, times=tw.stat, ref_prism=ref_prism)
+        pe, tm, tvar = sector_pe(sw, ctx, pe_idx, rc.pos, rc.p, o1, dtype, times=tw.stat, ref_prism=ref_prism,
+                                 backend=cfg.light_backend)
         pe, tm, tvar = pe[rc.rows], tm[rc.rows], tvar[rc.rows]
     idx, pos = idx_u[rc.rows], rc.pos[rc.rows]
     n, trow, stopped = rc.n_rep, rc.rep, rc.stopped
@@ -673,11 +701,15 @@ def nominal_key(muons, ctx, cfg, dtype):
             h.update(pickle.dumps(ctx.tables[t]))
     here = os.path.dirname(os.path.abspath(__file__))
     h.update(repr(("jax", V.jax_available())).encode())     # what the "auto" backends resolve to
+    h.update(repr(("light", O.light_backend(cfg.light_backend))).encode())
     for m in ("swap.py", "fom.py", "veto.py", "optics.py", "module.py", "layout.py", "below.py", "segments_jax.py",
               "timewindow_jax.py"):
         if os.path.exists(os.path.join(here, m)):
             _file_digest(os.path.join(here, m), h)
     _file_digest(O._O.__file__, h)                          # the optics model itself (scintfibrefastsim)
+    twin = os.path.join(os.path.dirname(O._O.__file__), "optics_jax.py")
+    if os.path.exists(twin):                                # and its device twin (FomConfig.light_backend)
+        _file_digest(twin, h)
     from hepsimkernels import convex, crossings                # veto's prism clipping, box hits and paths
     for m in (convex, crossings):
         _file_digest(m.__file__, h)
