@@ -73,7 +73,7 @@ class StrawHitTableDumper : public art::EDAnalyzer {
 
  private:
   void dumpConditions(art::Event const& e);
-  void dumpResponseTables(StrawResponse const& srep, Tracker const& tt);
+  void dumpResponseTables(StrawResponse const& srep, StrawElectronics const& sele, Tracker const& tt);
   void fillCH(ComboHitCollection const& col, bool panel);
   void fillTracks(art::Event const& e);
   art::InputTag sdTag_, shTag_, phTag_, pbtTag_, ewmTag_, tcTag_, seedTag_, kalTag_;
@@ -133,6 +133,8 @@ class StrawHitTableDumper : public art::EDAnalyzer {
   int srEBins_{0}, srTotTBins_{0}, srTotEBins_{0}, srRmsLong_{0}, srTruncLong_{0};
   double srEBinWidth_{0}, srCentral_{0}, srTotTBinWidth_{0}, srTotEBinWidth_{0}, srWbuf_{0}, srSlfac_{0}, srErrfac_{0};
   std::vector<double> srScale_, srCentres_, srSlope_, srTotDt_, srTotDe_, halfvp_;
+  double srElecDelay_{0};                                          // calibrateTimes' terms (StrawResponseMaker)
+  std::vector<double> toffPanel_, toffStrawHV_, toffStrawCal_;     // per straw: its panel's offset, its own
   std::vector<double> dtgrid_, rdrift_, dvel_, sderr_, uderr_;   // driftInfo(dt, phi=0) on a dt grid (KKLine drift residual)
   std::vector<double> wcalx_, wcaly_, wcalz_, whvx_, whvy_, whvz_;  // wire ends (cal, hv) per straw: KKLine signal lines
   // aligned straw axis per straw (Straw::strawPosition / strawDirection / strawEnd): KinKal material crossings
@@ -235,7 +237,8 @@ void StrawHitTableDumper::beginJob() {
            {"sdirx", &sdirx_}, {"sdiry", &sdiry_}, {"sdirz", &sdirz_}, {"scalx", &scalx_}, {"scaly", &scaly_},
            {"scalz", &scalz_}, {"shvx", &shvx_}, {"shvy", &shvy_}, {"shvz", &shvz_}, {"halfvp", &halfvp_},
            {"sr_halfvpscale", &srScale_}, {"sr_centres", &srCentres_}, {"sr_resslope", &srSlope_},
-           {"sr_totdt", &srTotDt_}, {"sr_totde", &srTotDe_}})
+           {"sr_totdt", &srTotDt_}, {"sr_totde", &srTotDe_}, {"toff_panel", &toffPanel_},
+           {"toff_strawhv", &toffStrawHV_}, {"toff_strawcal", &toffStrawCal_}})
     cond_->Branch(n, v);
   for (auto [n, v] : std::vector<std::pair<const char*, double*>>{
            {"tdcLSB", &tdcLSB_}, {"adcLSB", &adcLSB_}, {"totLSB", &totLSB_}, {"strawGain", &gain_},
@@ -244,7 +247,7 @@ void StrawHitTableDumper::beginJob() {
            {"innerMetal1Thickness", &inmetal1_}, {"innerMetal2Thickness", &inmetal2_}, {"wireRadius", &wirer_},
            {"wirePlateThickness", &wireplate_}, {"sr_ebinwidth", &srEBinWidth_}, {"sr_central", &srCentral_},
            {"sr_tottbinwidth", &srTotTBinWidth_}, {"sr_totebinwidth", &srTotEBinWidth_}, {"sr_wbuf", &srWbuf_},
-           {"sr_slfac", &srSlfac_}, {"sr_errfac", &srErrfac_}})
+           {"sr_slfac", &srSlfac_}, {"sr_errfac", &srErrfac_}, {"sr_elecdelay", &srElecDelay_}})
     cond_->Branch(n, v);
   cond_->Branch("nADCPreSamples", &npre_);
   for (auto [n, v] : std::vector<std::pair<const char*, int*>>{
@@ -313,12 +316,13 @@ void StrawHitTableDumper::dumpConditions(art::Event const& e) {
     dtgrid_.push_back(dt); rdrift_.push_back(di.rDrift_); dvel_.push_back(di.driftVelocity_);
     sderr_.push_back(di.signedDriftError_); uderr_.push_back(di.unsignedDriftError_);
   }
-  dumpResponseTables(srep, tt);
+  dumpResponseTables(srep, sele, tt);
   cond_->Fill();
   condDone_ = true;
 }
 
-void StrawHitTableDumper::dumpResponseTables(StrawResponse const& srep, Tracker const& tt) {
+void StrawHitTableDumper::dumpResponseTables(StrawResponse const& srep, StrawElectronics const& sele,
+                                             Tracker const& tt) {
   // StrawResponse has no accessors for its tables: read them from this job's configuration and check them against
   // the StrawResponse in use (a database or another override would fail the checks)
   auto const& pc = moduleDescription().processConfiguration();
@@ -366,6 +370,37 @@ void StrawHitTableDumper::dumpResponseTables(StrawResponse const& srep, Tracker 
     double const v = vfcl.empty() ? vdef : vfcl[u % vfcl.size()];
     halfvp_.push_back(v);
     mismatch("halfPropV(kedep 0)", srep.halfPropV(straw.id(), 0.0), srScale_[0] * v);
+  }
+  // calibrateTimes' terms, chosen as StrawResponseMaker chooses them (the fcl value or list when set, else
+  // StrawElectronics'), checked against calibrateTimes for every straw at TDC counts across the 24-bit range:
+  // times[end] = float(tdc * tdcLSB - electronicsTimeDelay + panel offset + straw offset), left to right in double
+  srElecDelay_ = sele.electronicsTimeDelay();
+  sr.get_if_present<double>("electronicsTimeDelay", srElecDelay_);
+  auto const opanel = sr.get<std::vector<double>>("timeOffsetPanel");
+  auto const ohv = sr.get<std::vector<double>>("timeOffsetStrawHV");
+  auto const ocal = sr.get<std::vector<double>>("timeOffsetStrawCal");
+  if ((!opanel.empty() && opanel.size() != StrawId::_nupanels) || (!ohv.empty() && ohv.size() != StrawId::_nustraws) ||
+      ocal.size() != ohv.size())
+    throw cet::exception("TRKDIGITABLE") << "strawResponse time offset list lengths";
+  toffPanel_.clear();
+  toffStrawHV_.clear();
+  toffStrawCal_.clear();
+  for (auto const& straw : tt.getStraws()) {
+    StrawId const sid = straw.id();
+    size_t const up = sid.uniquePanel(), us = sid.uniqueStraw();
+    toffPanel_.push_back(opanel.empty() ? sele.getTimeOffsetPanel(up) : opanel[up]);
+    toffStrawHV_.push_back(ohv.empty() ? sele.getTimeOffsetStrawHV(us) : ohv[us]);
+    toffStrawCal_.push_back(ocal.empty() ? sele.getTimeOffsetStrawCal(us) : ocal[us]);
+    for (TrkTypes::TDCValue c : {0u, 1u, 4097u, 1234567u, 16777215u}) {
+      TrkTypes::TDCValues tdc{c, c};
+      TrkTypes::TDCTimes t;
+      srep.calibrateTimes(tdc, t, sid);
+      TrkTypes::TDCTimes const w{
+          static_cast<float>(tdc[StrawEnd::cal] * tdcLSB_ - srElecDelay_ + toffPanel_.back() + toffStrawCal_.back()),
+          static_cast<float>(tdc[StrawEnd::hv] * tdcLSB_ - srElecDelay_ + toffPanel_.back() + toffStrawHV_.back())};
+      mismatch("calibrateTimes (cal)", t[StrawEnd::cal], w[StrawEnd::cal]);
+      mismatch("calibrateTimes (hv)", t[StrawEnd::hv], w[StrawEnd::hv]);
+    }
   }
   // wpRes at kedep 0, where PieceLine returns the first entries exactly: at the edge of the central region and
   // 100 mm beyond it, as the rmsLongErrors branch computes them (the fast reco implements that branch only)
