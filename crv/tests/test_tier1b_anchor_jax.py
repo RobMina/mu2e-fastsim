@@ -12,6 +12,7 @@ from test_tier1b_samebar import _lib3
 from test_tier1b_templates import _gen, _parts, geom  # noqa: F401  (fixture)
 from test_tier1b_topology import _crossings, _ex
 from test_tier1b_anchor import _tiny
+from test_tier1b_jax import KE   # near-miss muons below the 1 GeV class edge, resolved in the device float
 
 OPTS = dict(context=True, contain=True, point=True, topology=True, unvisited=True, nearmiss=True, chord=True, anchor=True)
 
@@ -78,13 +79,13 @@ def test_anchor_rows_match_reference(geom):
 def test_anchored_sample_replays_reference(geom, batch):
     lib = _anchor_lib(geom)
     fx = _events(geom)
-    gen, parts = _gen([1, 2, 3]), _parts([1, 2, 3])
+    gen, parts = _gen([1, 2, 3], ke=KE), _parts([1, 2, 3])
     rr = RecordRandom(11)
     host = T.sample(fx, parts, gen, lib, geom, rr, **OPTS)
     dev = DeviceTier1b(lib, geom, batch_size=batch)
     got = dev.sample(fx, parts, gen, ReplayRandom(rr.draws), **OPTS)
-    compare_frames(host[0], got[0])
-    compare_frames(host[1], got[1])
+    compare_frames(host[0], got[0], fx)
+    compare_frames(host[1], got[1], fx)
     hi, di = host[2], got[2]
     nz = lambda d: {k: v for k, v in d.items() if v}   # the reference leaves out zero counts of placements not reached
     assert nz(hi["other_bar"]) == nz(di["other_bar"]), (hi["other_bar"], di["other_bar"])
@@ -97,11 +98,11 @@ def test_anchored_sample_replays_reference(geom, batch):
 def test_anchored_empty_and_refusals(geom):
     lib = _anchor_lib(geom)
     fx = _events(geom).iloc[:0]
-    gen, parts = _gen([1]), _parts([])
+    gen, parts = _gen([1], ke=KE), _parts([])
     rr = RecordRandom(3)
     host = T.sample(fx, parts, gen, lib, geom, rr, **OPTS)
     got = DeviceTier1b(lib, geom).sample(fx, parts, gen, ReplayRandom(rr.draws), **OPTS)
-    compare_frames(host[0], got[0])
+    compare_frames(host[0], got[0], fx)
     plain, _ = _lib3(geom)
     plain["libxing"] = plain["libxing"].assign(ctx=0)
     with pytest.raises(ValueError, match="attach_anchors"):
