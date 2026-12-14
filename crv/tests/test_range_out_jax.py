@@ -103,7 +103,9 @@ class _F32:
     rounding u |v| to its operands' propagated bounds; Python constants are rounded once (u |c|); the momenta, path
     lengths and crossings of this geometry are integers in mm and MeV/c, exact in float32. dE/dx (eloss_jax._dedx in
     float32) is taken as DEDX_ULPS roundings of its value (kinematics about 8, the log argument and its log about 6,
-    the other Bethe terms, the prefactor and 1/beta^2 about 6) plus its momentum slope times the momentum's bound.
+    the other Bethe terms, the prefactor and 1/beta^2 about 6) plus its momentum slope times the momentum's bound and
+    its cut slope times the cut's own rounding (the device holds the bar cuts in float32; the shadow's values use the
+    float64 cuts of the reference).
     The kernel's scalar division length / SUBSTEP_N is taken as a product with the rounded reciprocal (2u), as XLA
     compiles it. Comparisons use v; the discontinuous one (the substep switch, mean loss > SUBSTEP_FRACTION T) is
     checked to be resolved (|lhs - rhs| above both bounds) on every lane with a path, the others are continuous in their
@@ -165,7 +167,9 @@ class _F32:
         v = E.dedx_restricted(mat, p[0], cut)
         h = 1e-4 * p[0]
         slope = (E.dedx_restricted(mat, p[0] + h, cut) - E.dedx_restricted(mat, p[0] - h, cut)) / (2 * h)
-        return v, np.abs(slope) * p[1] + cls.DEDX_ULPS * cls.U * v
+        hc = 1e-4 * cut
+        cut_slope = (E.dedx_restricted(mat, p[0], cut + hc) - E.dedx_restricted(mat, p[0], cut - hc)) / (2 * hc)
+        return v, np.abs(slope) * p[1] + np.abs(cut_slope) * cls.U * cut + cls.DEDX_ULPS * cls.U * v
 
     @classmethod
     def p_after(cls, p, loss):
@@ -274,7 +278,9 @@ def test_fixed_loss_draws_match_numpy_bar_loop(monkeypatch):
         lo, hi = (np.asarray(a) for a in (dev.lo, dev.hi))
         ti = np.maximum((hi[:, 1] - o[0, 1]) / -1., 0.)
         order = np.argsort(ti, kind="stable")
-        sh = _F32.kernel(p, ti[order], (hi[:, 1] - lo[:, 1])[order], np.asarray(dev.cut, float)[order])
+        cuts = np.array(sorted(M.POLYSTYRENE.cuts_e_MeV.values()), float)   # the float64 cut each float32 one rounds
+        cut = cuts[np.argmin(np.abs(np.asarray(dev.cut, float)[:, None] - cuts), axis=1)]
+        sh = _F32.kernel(p, ti[order], (hi[:, 1] - lo[:, 1])[order], cut[order])
         pick = lambda q, i=1: np.stack([s[q][i] for s in sh], 1)[keep]
         np.testing.assert_array_equal(np.stack([s[4] for s in sh], 1), keep)
         p1 = _F32.p_after(*((pick(q, 0), pick(q)) for q in (0, 2)))
