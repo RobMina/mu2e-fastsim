@@ -35,9 +35,9 @@ ls -la $L | grep -v ready; echo "md5 $(md5sum $L/$NAME | cut -c1-32)"
 IN=$L/$NAME
 sec() { echo; echo "==== $*"; }
 sec "V-R3 coincidences (JAX) on tile 0 | V-R2 pulses (JAX) on tile 1 | CPU controls"
-ZE_AFFINITY_MASK=0 taskset -c 1-12 $V -m crvfastsim reco-vr3 $IN --jax --outdir $O/vr3_xpu > $O/vr3_xpu.txt 2>&1 & a=$!
+ZE_AFFINITY_MASK=0 taskset -c 1-12 $V -m crvfastsim reco-vr3 $IN --jax --ignore-secondary-pulses true --outdir $O/vr3_xpu > $O/vr3_xpu.txt 2>&1 & a=$!
 ZE_AFFINITY_MASK=1 taskset -c 13-24 $V -m crvfastsim reco-vr2jax $IN --length 36 --rounds 3 --outdir $O/vr2_xpu > $O/vr2_xpu.txt 2>&1 & b=$!
-JAX_PLATFORMS=cpu taskset -c 25-51 $V -m crvfastsim reco-vr3 $IN --jax --outdir $O/vr3_cpu > $O/vr3_cpu.txt 2>&1 & c=$!
+JAX_PLATFORMS=cpu taskset -c 25-51 $V -m crvfastsim reco-vr3 $IN --jax --ignore-secondary-pulses true --outdir $O/vr3_cpu > $O/vr3_cpu.txt 2>&1 & c=$!
 JAX_PLATFORMS=cpu taskset -c 53-103 $V -m crvfastsim reco-vr2jax $IN --length 36 --rounds 3 --outdir $O/vr2_cpu > $O/vr2_cpu.txt 2>&1 & d=$!
 wait $a $b $c $d
 for r in vr3_xpu vr3_cpu vr2_xpu vr2_cpu; do

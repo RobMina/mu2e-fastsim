@@ -527,6 +527,23 @@ def test_adjusted_cluster_times():
     assert r["start_adj"] <= r["avgtime"] <= r["end_adj"]
 
 
+@pytest.mark.parametrize("model", ["v13_52_00", "v13_41_00"])
+def test_reco_cli_secondary_pulse_option(model):
+    """reco-vr3 & co.: the finder's secondary-pulse setting is the model's unless --ignore-secondary-pulses names the
+    reference tables' (the CrvFastSim dump fcls: true); nothing else of the finder changes."""
+    import argparse
+    from crvfastsim.reco import cli
+    ap = argparse.ArgumentParser()
+    cli.add_reco_args(ap, "vr3")
+    base = C.FINDER_MODELS[model]
+    for flag, want in ((None, base.ignore_secondary_pulses), ("model", base.ignore_secondary_pulses),
+                       ("true", True), ("false", False)):
+        argv = ["x.root", "--offline-model", model] + ([] if flag is None else ["--ignore-secondary-pulses", flag])
+        f = cli._models(ap.parse_args(argv))[2]
+        assert f == replace(base, ignore_secondary_pulses=want), flag
+    assert cli._models(argparse.Namespace())[2] is C.FINDER_V13_52
+
+
 def test_finder_models():
     new, old = C.FINDER_MODELS["v13_52_00"], C.FINDER_MODELS["v13_41_00"]
     assert new is C.FINDER_V13_52 and new.time_offset == 30.8 and new.ignore_reflected_pulses

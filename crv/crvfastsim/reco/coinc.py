@@ -20,7 +20,8 @@ Per event and sector type (EX, T1, T2, taggers):
      side time ranges shifted to the hit time (startTimeAdjusted / endTimeAdjusted, widened by the half length when
      the hit position is not calculated)
 FINDER_V13_41 is the earlier model (Offline v13_41_00, the reference of the Run 1A W5/W6 and MDC2020 deadtime
-validations): timeOffset 34.5 ns and no reflected-pulse cut (the adjusted times are computed in both).
+validations): timeOffset 34.5 ns and no reflected-pulse cut (the adjusted times are computed in both). FINDER_V13_52
+keeps secondary pulses (stock ignoreSecondaryPulses false); FINDER_V13_41 and the dataclass default drop them.
 This module is the reference implementation in numpy (loops over events and the few hits per sector; the event loop
 is the parallel axis of the JAX twin). Output: one row per cluster with the pulse indices it contains.
 """
@@ -86,7 +87,9 @@ class FinderConfig:
     ignore_reflected_pulses: bool = True
 
 
-# Offline v13_41_00: the reference release of the Run 1A W5/W6 and MDC2020 deadtime validations
+# Offline v13_41_00: the reference release of the Run 1A W5/W6 and MDC2020 deadtime validations. Its
+# ignore_secondary_pulses stays the dataclass default (true) as before; stock v13_41_00 prolog_v12 sets false, and the
+# v13_41_00 run configs (RunConfig.finder) set false.
 FINDER_V13_41 = FinderConfig(time_offset=34.5, ignore_reflected_pulses=False)
 # Offline v13_52_00 (CRVReco prolog_v12): ignoreSecondaryPulses false, so secondary pulses (sequence index > 0) enter
 # the clusters. The dataclass default keeps true: the extracted_v04 chain (a ChainConfig without a finder) and the

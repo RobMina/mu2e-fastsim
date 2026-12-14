@@ -32,10 +32,17 @@ OFFLINE_MODELS = ("v13_52_00", "v13_41_00")
 
 
 def _models(args):
-    """(WaveformConfig, RecoConfig, FinderConfig) of the --offline-model of args (default v13_52_00)."""
+    """(WaveformConfig, RecoConfig, FinderConfig) of the --offline-model of args (default v13_52_00). The finder's
+    secondary-pulse setting is the model's unless --ignore-secondary-pulses names the reference's: the CrvFastSim
+    dump fcls (dump_crvreco_from_dig / _from_dts) set ignoreSecondaryPulses true."""
+    import dataclasses
     from . import coinc as C
     m = getattr(args, "offline_model", None) or OFFLINE_MODELS[0]
-    return waveform.WAVEFORM_MODELS[m], pulsefit.RECO_MODELS[m], C.FINDER_MODELS[m]
+    finder = C.FINDER_MODELS[m]
+    isp = getattr(args, "ignore_secondary_pulses", None) or "model"
+    if isp != "model":
+        finder = dataclasses.replace(finder, ignore_secondary_pulses=isp == "true")
+    return waveform.WAVEFORM_MODELS[m], pulsefit.RECO_MODELS[m], finder
 
 
 def _digis(paths, max_events=None):
@@ -1222,6 +1229,9 @@ def add_reco_args(sp, name):
     sp.add_argument("--offline-model", default=None, choices=OFFLINE_MODELS,
                     help="stock model of the reference tables (default: Offline v13_52_00, SimJob MDC2025bj; r3: the "
                          "response preset of the model, default response_v1, the v13_41_00 model)")
+    sp.add_argument("--ignore-secondary-pulses", default="model", choices=("model", "true", "false"),
+                    help="the coincidence finder's ignoreSecondaryPulses: the stock model's (v13_52_00: false) or the "
+                         "reference tables' (the CrvFastSim dump fcls: true)")
     if name in ("vr2jax", "bench"):
         sp.add_argument("--length", type=int, default=36, help="padded samples per waveform (longer -> numpy)")
         sp.add_argument("--batch", type=int, default=65536, help="waveforms per jitted call")
