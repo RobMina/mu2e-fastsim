@@ -20,14 +20,18 @@ W1 = Workflow(
             stock="stock DS-entrance states of the reference (art ReadVirtualDetector) feed the DS stage",
             switch="tsdevice --arm (CLI only; the bench entry runs the condensed chain)"),
         Approximation(
-            "ts_vacuum_step", "TS stage step length in vacuum: the fixed step everywhere (default), or a long step "
-            "(up to 20 mm, at most 0.1 rad of turning and a 0.25 mm sagitta) where its chord crosses no material, "
-            "stays inside the envelope and does not reach the DS plane",
-            levels=("fixed", "long"), default="fixed", sets={"long": {"vacuum_step": 20.0}}, fast="long",
+            "ts_vacuum_step", "TS stage step length in vacuum: a long step where its chord crosses no material, "
+            "stays inside the envelope and does not reach the DS plane, up to 20 mm, capped at a 0.25 mm sagitta and "
+            "0.1 rad of turning (default, long), the same without the turning cap (sagitta), or the fixed step "
+            "everywhere (fixed)",
+            levels=("long", "sagitta", "fixed"), default="long",
+            sets={"sagitta": {"vacuum_turn_cap": 0.0}, "fixed": {"vacuum_step": 0.0}}, fast="sagitta",
             fidelity="fixed", alternative=NONE,
             stock="Geant4 steps at most 20 mm in the TS vacua (bfieldMaxStep), each step in chords of at most 0.01 mm "
-                  "sagitta (deltaChord) at relative error 1e-5; the fixed 2.5 mm step is the closer, slower model",
-            switch="tsdevice --vacuum-step; bench_chain(vacuum_step=); Settings.vacuum_step_mm"),
+                  "sagitta (deltaChord) at relative error 1e-5; the 0.25 mm sagitta cap of the long and sagitta "
+                  "levels is 25x looser, and the fixed 2.5 mm step is the closer, slower model",
+            switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=); "
+                   "Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
     ),
     fixed={
         "pion_nuclear_interactions": "not modelled: pions reaching the DS are counted, not transported",
@@ -76,7 +80,8 @@ _TRACKER_FIXED = {
 _RPC_LEGS = Approximation(
     "rpc_legs", "W4 RPC internal-conversion events: both leptons of the pair through the chain (default: the "
     "positron leg with charge +1 and positron physics, its straw steps merged into the event before digitisation), "
-    "or the electron only; DIO and CE births have no positron and are not affected",
+    "or the electron only; DIO and CE births have no positron and are not affected. Without digis the positron leg "
+    "changes no track observable or tracker-entry state, and the bench entry runs the electron only (exact)",
     levels=("pair", "electron"), default="pair", sets={"electron": {"rpc_legs": "electron"}}, fidelity="pair",
     alternative=NONE,
     stock="Geant4 transports both leptons of the pair; the pair is the closer model (the electron alone gives about "
