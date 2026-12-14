@@ -40,6 +40,7 @@ class _KitHostOnly(importlib.abc.MetaPathFinder):
 
 
 sys.meta_path.insert(0, _KitHostOnly())
+sys.modules["mu2efastsim.endpoints"] = None       # job-side code never needs the kit host's endpoint adapters
 blocked, other = [], []
 for m in pkgutil.walk_packages(mu2efastsim.__path__, "mu2efastsim."):
     if m.name == "mu2efastsim.endpoints" or m.name.startswith("mu2efastsim.endpoints."):
@@ -47,8 +48,7 @@ for m in pkgutil.walk_packages(mu2efastsim.__path__, "mu2efastsim."):
     try:
         importlib.import_module(m.name)
     except ImportError as exc:
-        (blocked if "hependpoints" in str(exc) else other).append(f"{m.name}: {exc}")
-sys.modules["mu2efastsim.endpoints"] = None       # detector packages: job-side code never needs the endpoints
+        (blocked if "endpoints" in str(exc) else other).append(f"{m.name}: {exc}")
 for pkg in ("crvfastsim", "beamfastsim", "trkfastsim"):
     try:
         mod = importlib.import_module(pkg)
@@ -67,7 +67,7 @@ print("OTHER", other)
 
 
 @pytest.mark.slow
-def test_core_modules_import_without_hependpoints():
+def test_job_side_modules_import_only_job_side_hependpoints():
     r = subprocess.run([sys.executable, "-c", PROBE], capture_output=True, text=True, cwd=CORE,
                        env={"PATH": "/usr/bin:/bin", "PYTHONPATH": os.pathsep.join([str(CORE), os.environ.get("PYTHONPATH", "")]),
                             "JAX_PLATFORMS": "cpu"})
