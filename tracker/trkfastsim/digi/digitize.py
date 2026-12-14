@@ -1,4 +1,6 @@
-"""Fast tracker digitisation: a vectorised numpy port of Offline StrawDigisFromStrawGasSteps (TrackerMC, v13_39_00).
+"""Fast tracker digitisation: a vectorised numpy port of Offline StrawDigisFromStrawGasSteps (TrackerMC, Offline
+v13_52_00 (SimJob MDC2025bj), arithmetically unchanged since v13_39_00; tracker conditions from digicond: Run 1A by
+default, Run 2 by its epilog).
 
 StrawGasSteps -> ionisation clusters -> drift to the wire -> propagation to both ends -> shaped waveform per end ->
 threshold crossings (both ends, combined) -> TDC, TOT, 15-sample ADC waveform, PMP -> StrawDigis, in the layout of

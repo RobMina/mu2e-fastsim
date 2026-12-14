@@ -1,7 +1,8 @@
 # Fast tracker digitisation
 
 `trkfastsim/digi/digitize.py` is a vectorised numpy port of Offline `StrawDigisFromStrawGasSteps` (TrackerMC, Offline
-v13_39_00, the release behind SimJob MDC2025ay) for the extracted (KPP) configuration. It turns StrawGasStep tables
+v13_52_00 (SimJob MDC2025bj); first written against v13_39_00, the release behind SimJob MDC2025ay, and arithmetically
+unchanged since) for the extracted (KPP) configuration. It turns StrawGasStep tables
 into StrawDigi tables in the `StrawHitTableDumper` layout, so the fast hit reco (`trkfastsim.reco.hitreco`, `combo`)
 and the fast line finding and fit run on them unchanged. `trkfastsim/digi/digicond.py` builds its conditions from the
 sources the stock job reads.
@@ -46,6 +47,14 @@ pileup steps before using the extension for physics or quoting GPU throughput.
 | Straws and wires | nominal straws from the GDML export (`trkfastsim.geometry`) plus the `TrkAlignStrawSim` wire-end offsets in the panel UVW frame, as `alignedTrackerSim` with `onlyWireOffsets` |
 | Event window, spill type | `eventTiming`, `EWMProducer.SpillType`, GlobalConstantsService `physicsParams` |
 | makeSD settings | the job's `physics.producers.makeSD` (AllHitsPlanes, AllHitsStraw) and the module defaults |
+
+Tracker conditions scenario: the conditions are the dumped job's. Offline v13_52_00 (SimJob MDC2025bj) runs the Run 1A
+tracker conditions by default (Offline [#2112](https://github.com/Mu2e/Offline/pull/2112): gas gain 5.53e4, threshold
+noise 3.5 mV, and the matching StrawResponse calibration the hit reco reads); the Run 2 (nominal tracker) scenario is
+the job with `TrackerConditions/fcl/run2conditions_epilog.fcl`, which Production's `digitize/OnSpill_run2.fcl`,
+`digitize/run2_epilog.fcl` and `reco/run2_epilog.fcl` include (gas gain 7e4, threshold noise 1.25 mV, the earlier
+calibration: the v13_39_00 defaults). `tests/data/digi_job_excerpt.fcl` (Run 1A) and `digi_job_excerpt_run2.fcl` hold
+both; the digitiser regression goldens recorded before #2112 run on the Run 2 excerpt.
 
 The default `digi-cond` CLI cannot supply the explicit field/timing inputs of the experimental API above.
 Cross talk, noise, DriftSingleElectrons, UseStatus and digi mixing remain unsupported and rejected. The response tables reproduce the stock job's own printout

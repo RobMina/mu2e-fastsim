@@ -1,6 +1,7 @@
 """Conditions of the stock tracker digitiser (Offline StrawDigisFromStrawGasSteps) as arrays, from the stock job's sources.
 
-Sources, the same ones the stock job reads (Offline v13_39_00):
+Sources, the same ones the stock job reads (Offline v13_52_00, SimJob MDC2025bj; the digitiser and the conditions code
+read here are arithmetically unchanged since v13_39_00):
 - ``fhicl-dump`` of the digitisation job: ProditionsService ``strawPhysics``, ``strawDrift``, ``strawElectronics``,
   ``eventTiming``; ``physics.producers.makeSD`` (module defaults where unset); ``EWMProducer.SpillType``;
   ``GeometryService.bFieldFile`` (field-on requires an explicit measured ``field_bz_T``);
@@ -12,6 +13,12 @@ Sources, the same ones the stock job reads (Offline v13_39_00):
 
 Derived tables follow StrawPhysicsMaker, StrawDriftMaker, StrawElectronicsMaker::fromDb, AlignedTrackerMaker and
 StrawElectronics::linearResponse/maxResponseTime/maxLinearResponse. Units: mm, ns, MeV, pC, mV.
+
+Tracker conditions scenario: every value comes from the dumped job, so the scenario is the job's. Offline v13_52_00
+defaults to the Run 1A tracker conditions (Offline #2112: gasGain 5.53e4, thresholdAnalogNoise 3.5 mV); the Run 2
+(nominal tracker) scenario is a job with TrackerConditions/fcl/run2conditions_epilog.fcl (Production
+digitize/OnSpill_run2.fcl or digitize/run2_epilog.fcl: gasGain 7e4, thresholdAnalogNoise 1.25 mV). The test excerpts
+tests/data/digi_job_excerpt.fcl (Run 1A) and digi_job_excerpt_run2.fcl hold both.
 """
 import json
 import math
