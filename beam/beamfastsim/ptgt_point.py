@@ -267,9 +267,12 @@ def main(argv=None):
     m = metrics(ref, out / "tsdevice.npz", cached, chain_s, ts_s,
                 plates=stickman_plates(a) if a.stickman is not None else None)
     (out / "metrics.json").write_text(json.dumps(m, indent=1))
+    import numpy as np
+    with np.load(out / "tsdevice.npz") as o:    # the TS run's approximation levels (e.g. ts_vacuum_step)
+        ts_approx = json.loads(str(o["meta"])).get("approximations") if "meta" in o.files else None
     (out / "point.json").write_text(json.dumps(dict(key=key, **design_record(a), pot=a.pot, seed=a.seed, dtype=a.dtype,
                                                     platform=a.platform, bank=bank_hash, slab_bank=slab_hash,
-                                                    metrics=m), indent=1))
+                                                    ts_approximations=ts_approx, metrics=m), indent=1))
     (out / "tsdevice.npz").unlink()   # per-muon output: the point keeps its numbers only
     print(json.dumps(m))
 
