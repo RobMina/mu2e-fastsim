@@ -102,9 +102,9 @@ class DeviceCosmicSource(CosmicSource):
         self.selected_capacity = selected_capacity
         start = time.perf_counter()
         self.tables, self.sampling = device_tables(table)
-        self.device_config = _config(config)
+        self.device_config = dprec.dev(_config(config))   # in the device float once: precision.jit casts float64 leaves
         self.key = jax.random.fold_in(jax.random.key(seed & 0xffffffff, impl="threefry2x32"), seed >> 32)
-        self.pending_device = jnp.zeros((selected_capacity, 9))
+        self.pending_device = dprec.dev(jnp.zeros((selected_capacity, 9)))   # on every call otherwise (same values)
         self.pending_count = jnp.asarray(0)
         self.before = 0.0     # live time (s) at the end of the last device batch: a float64 host offset
         jax.block_until_ready(self.tables)
@@ -112,7 +112,7 @@ class DeviceCosmicSource(CosmicSource):
         self.raw_offset = self.overenergy_showers = self.accepted_from_overenergy = self.batches = 0
         self.last_time = self.kernel_wall_s = self.copy_wall_s = 0.0
         self.buffer, self.clocks = pd.DataFrame(), np.empty(0)
-        self._frames, self._clock_parts, self._pending_events = [], [], 0   # filled batches not yet in buffer/clocks
+        self._rows, self._slots, self._clock_parts, self._pending_events = [], [], [], 0   # batches not yet in buffer
         self.closed = False
         self.failed = False
         self.device = next(iter(self.pending_device.devices()))
@@ -142,9 +142,8 @@ class DeviceCosmicSource(CosmicSource):
         offset = self.before
         self.before = offset + np.float64(host["before_next"])
         n, events = int(host["row_count"]), int(host["events"])
-        frame = pd.DataFrame(host["rows"][:n], columns=["pdg", "e", "x", "y", "z", "px", "py", "pz", "t"])
-        frame["slot"] = host["slots"][:n]+len(self.clocks)+self._pending_events
-        self._frames.append(frame)        # joined once per generate call (_flush): one concat, not one per batch
+        self._rows.append(host["rows"][:n])    # NumPy per batch; one frame per generate call (_flush)
+        self._slots.append(host["slots"][:n]+len(self.clocks)+self._pending_events)
         self._clock_parts.append(offset + host["clocks"][:events].astype(np.float64))
         self._pending_events += events
         self.raw_offset += self.raw_batch
@@ -157,13 +156,15 @@ class DeviceCosmicSource(CosmicSource):
         return len(self.clocks) + self._pending_events
 
     def _flush(self):
-        """Join the filled batches into buffer/clocks (the same rows, slots and dtypes as joining them one by one)."""
-        if not self._frames:
+        """Join the filled batches into buffer/clocks (the same rows, slots and dtypes as one frame per batch joined
+        one by one): the batches' NumPy rows and slots are concatenated first and become one frame."""
+        if not self._rows:
             return
-        parts = ([self.buffer] if len(self.buffer) else []) + self._frames
-        self.buffer = pd.concat(parts, ignore_index=True) if len(parts) > 1 else parts[0]
+        frame = pd.DataFrame(np.concatenate(self._rows), columns=["pdg", "e", "x", "y", "z", "px", "py", "pz", "t"])
+        frame["slot"] = np.concatenate(self._slots)
+        self.buffer = pd.concat([self.buffer, frame], ignore_index=True) if len(self.buffer) else frame
         self.clocks = np.concatenate([self.clocks] + self._clock_parts)
-        self._frames, self._clock_parts, self._pending_events = [], [], 0
+        self._rows, self._slots, self._clock_parts, self._pending_events = [], [], [], 0
 
     def generate(self, count, **kw):
         if self.closed or self.failed:
