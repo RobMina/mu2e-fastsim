@@ -76,7 +76,8 @@ _TRACKER_FIXED = {
 _RPC_LEGS = Approximation(
     "rpc_legs", "W4 RPC internal-conversion events: both leptons of the pair through the chain (default: the "
     "positron leg with charge +1 and positron physics, its straw steps merged into the event before digitisation), "
-    "or the electron only; DIO and CE births have no positron and are not affected",
+    "or the electron only; DIO and CE births have no positron and are not affected. Without digis the positron leg "
+    "changes no track observable or tracker-entry state, and the bench entry runs the electron only (exact)",
     levels=("pair", "electron"), default="pair", sets={"electron": {"rpc_legs": "electron"}}, fidelity="pair",
     alternative=NONE,
     stock="Geant4 transports both leptons of the pair; the pair is the closer model (the electron alone gives about "
