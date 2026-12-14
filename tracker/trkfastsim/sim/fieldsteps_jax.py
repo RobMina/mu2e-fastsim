@@ -94,7 +94,7 @@ class Cfg(NamedTuple):
     pstraw: float
     complete_wall: bool = False   # opt-in: the complete outer-minus-gas wall of every crossed straw (fieldwall)
     positron: bool = False        # opt-in (transport(positron=True)): charge +1 and the positron loss tables
-    eloss_rounds: int = 32        # Poisson rounds of the Urban loss sampler (eloss_jax K_POISSON); fewer: approximation
+    eloss_rounds: int = eloss_jax.K_POISSON   # Poisson rounds of the Urban loss sampler (eloss_jax K_POISSON); fewer: approximation
                                   # eloss_poisson_rounds (a count is capped at rounds)
 
 
@@ -180,8 +180,8 @@ class Tracker:
 
     def __init__(self, geom, field_grid, interior, envelope, origin, bnom, chord_mm=10.0, sagitta_mm=0.02,
                  max_path_mm=30000.0, wire=True, gas=None, dtype=np.float64, eloss_on=True, msc=True,
-                 complete_outer_wall=False, eloss_rounds=32):
-        if int(eloss_rounds) < 1:
+                 complete_outer_wall=False, eloss_rounds=eloss_jax.K_POISSON):
+        if not isinstance(eloss_rounds, (int, np.integer)) or eloss_rounds < 1:
             raise ValueError(f"eloss_rounds must be a positive integer, not {eloss_rounds!r}")
         dt = np.dtype(dtype)
         self.dt = dt
@@ -469,7 +469,7 @@ def _interp(tab, lnt0, dlnt, T, col):
     return tab[col, i] * (1 - w) + tab[col, i + 1] * w
 
 
-def _electron_loss(key, Tb, mc, lnt0, dlnt, p, ln, col, nd=ND, nb=NB, positron=False, rounds=32):
+def _electron_loss(key, Tb, mc, lnt0, dlnt, p, ln, col, nd=ND, nb=NB, positron=False, rounds=eloss_jax.K_POISSON):
     """fieldsteps.electron_loss for (track, material) pairs: p, ln [m] (ln 0: no loss), col [m] material index.
     Continuous (Urban), deltas and brem photons above E_CUT. Returns the loss [m] and the counts of delta and photon
     caps reached. positron: the p_* tables and Bhabha delta spectrum (annihilation in flight is not sampled).

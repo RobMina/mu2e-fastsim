@@ -95,7 +95,26 @@ def _cetracker_main(monkeypatch, tmp_path, extra):
 
 def test_cetracker_default_passes_todays_arguments(monkeypatch, tmp_path):
     kw = _cetracker_main(monkeypatch, tmp_path, [])
-    assert kw["albedo"] == "default" and kw["complete_outer_wall"] is False
+    assert kw["albedo"] == "default" and kw["complete_outer_wall"] is False and kw["eloss_rounds"] == 32
+
+
+def test_cetracker_eloss_rounds(monkeypatch, tmp_path):
+    """eloss_poisson_rounds: the fast preset, --approx and --eloss-rounds 16 give the device tracker 16 rounds; the
+    flag is refused against the level, outside (16, 32) and with the NumPy tracker, where a preset's level is
+    dropped (the NumPy tracker's counts have no fixed rounds) instead of refused."""
+    assert _cetracker_main(monkeypatch, tmp_path, ["--approx-preset", "fast"])["eloss_rounds"] == 16
+    assert _cetracker_main(monkeypatch, tmp_path, ["--approx", "eloss_poisson_rounds=rounds16"])["eloss_rounds"] == 16
+    assert _cetracker_main(monkeypatch, tmp_path, ["--eloss-rounds", "16"])["eloss_rounds"] == 16
+    for extra in (["--eloss-rounds", "16", "--approx", "eloss_poisson_rounds=rounds32"], ["--eloss-rounds", "24"],
+                  ["--tracker", "numpy", "--eloss-rounds", "16"]):
+        with pytest.raises(SystemExit):
+            _cetracker_main(monkeypatch, tmp_path, extra)
+
+    def numpy_cechain(*args, **kw):
+        raise Reached
+    monkeypatch.setattr(H, "run_cechain", numpy_cechain)
+    with pytest.raises(Reached):
+        _cetracker_main(monkeypatch, tmp_path, ["--tracker", "numpy", "--approx-preset", "fast"])
 
 
 def test_cetracker_fast_preset_turns_the_albedo_off(monkeypatch, tmp_path):
@@ -133,7 +152,7 @@ def test_bench_run_forwards_levels_to_the_device_chain(monkeypatch):
     kw = BA.W2.select("fast").apply_kwargs({"offline_root": "o"})
     with pytest.raises(Reached):
         H.bench_run(({"x": np.zeros(1)}, 1), **kw)
-    assert seen == {"offline_root": "o", "albedo": None}
+    assert seen == {"offline_root": "o", "albedo": None, "eloss_rounds": 16}
     seen.clear()
     monkeypatch.setattr(H, "_CHAIN", {})
     kw = BA.W2.select("fidelity").apply_kwargs({"offline_root": "o", "response": "default"})
@@ -233,7 +252,8 @@ def test_records_are_json_and_list_the_fixed_approximations():
             r = w.select(preset).record()
             json.dumps(r)
             assert r["fixed"] == sorted(w.fixed)
-    assert BA.W2.select("fidelity").record()["no_stock_path"] == ["calo_albedo", "rpc_legs", "straw_wall", "tracker_rows"]
+    assert BA.W2.select("fidelity").record()["no_stock_path"] == ["calo_albedo", "eloss_poisson_rounds", "rpc_legs",
+                                                              "straw_wall", "tracker_rows"]
 
 
 def test_fidelity_preset_without_a_response_sets_only_the_wall():

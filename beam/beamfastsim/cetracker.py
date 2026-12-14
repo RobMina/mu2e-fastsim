@@ -831,7 +831,7 @@ def main(argv=None):
     ap.add_argument("--complete-outer-wall", action="store_true",
                     help="tracker transport: the complete outer-minus-gas straw wall, wall-only chords included "
                          "(opt-in; default the gas-gated wall)")
-    ap.add_argument("--eloss-rounds", type=int, default=32,
+    ap.add_argument("--eloss-rounds", type=int, choices=(16, 32), default=32,
                     help="device tracker: Poisson rounds of the Urban loss sampler (default 32; 16: approximation "
                          "eloss_poisson_rounds)")
     ap.add_argument("--albedo", default="default",
@@ -844,6 +844,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     from mu2efastsim import devloops
     devloops.select("W2", a.device_loops)        # before the device modules create a JAX backend
+    eloss_flag = a.eloss_rounds                  # as given (before the approximations set theirs)
     try:
         selection = approximations.from_args(a, W2)
         selection.apply_namespace(a, ap)
@@ -854,8 +855,15 @@ def main(argv=None):
                                 "the NumPy tracker has no albedo")
     if a.complete_outer_wall:
         selection.set_effective("straw_wall", "complete", "--complete-outer-wall")
-    if a.eloss_rounds != 32 and a.tracker != "device":
-        ap.error("--eloss-rounds is a device tracker option (--tracker device)")
+    if a.tracker != "device":
+        if eloss_flag != 32:
+            ap.error("--eloss-rounds is a device tracker option (--tracker device)")
+        if a.eloss_rounds != 32:                 # set by a preset or --approx: the NumPy tracker has no cap
+            a.eloss_rounds = 32
+            selection.set_effective("eloss_poisson_rounds", "rounds32", "the NumPy tracker's Poisson counts have "
+                                    "no fixed rounds")
+    elif eloss_flag == 16:
+        selection.set_effective("eloss_poisson_rounds", "rounds16", "--eloss-rounds 16")
     if a.starts and (a.tables or a.stops):
         ap.error("--starts replaces the tables and --stops")
     if not a.starts and not a.tables:
