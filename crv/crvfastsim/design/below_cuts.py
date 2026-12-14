@@ -29,6 +29,7 @@ import numpy as np
 
 from mu2efastsim import eloss, materials
 from mu2efastsim import world as world_mod
+from hepsimkernels import convex
 
 from . import below as BL
 
@@ -74,34 +75,7 @@ def cut_pieces(pieces, names, cuts):
     missing = sorted(set(byname) - set(names))
     if missing:
         raise ValueError(f"below cuts: no pieces of {missing} in the world")
-    kept, removed = [], []
-    for i, (q, nm) in enumerate(zip(pieces, names)):
-        if nm not in byname:
-            kept.append((i, q))
-            continue
-        mat, P, lo, hi = q[0], np.asarray(q[1], float), np.array(q[2], float), np.array(q[3], float)
-        alive = True
-        for _, _, axis, sign, face in byname[nm]:
-            e = np.zeros(3)
-            e[axis] = sign
-            # removed part: the piece as it is so far, on the far side of the face
-            rlo, rhi = lo.copy(), hi.copy()
-            if sign > 0:
-                rlo[axis] = max(rlo[axis], face)
-            else:
-                rhi[axis] = min(rhi[axis], -face)
-            if alive and rhi[axis] > rlo[axis] + _EPS:
-                removed.append((i, (mat, np.vstack([P, [*(-e), -face]]), rlo, rhi)))
-            # kept part
-            P = np.vstack([P, [*e, face]])
-            if sign > 0:
-                hi[axis] = min(hi[axis], face)
-            else:
-                lo[axis] = max(lo[axis], -face)
-            alive = alive and hi[axis] > lo[axis] + _EPS
-        if alive:
-            kept.append((i, (mat, P, lo, hi)))
-    return kept, removed
+    return convex.halfspace_cut(pieces, names, byname, _EPS)
 
 
 class CutWorld(BL.BelowWorld):
@@ -150,27 +124,8 @@ class CutWorld(BL.BelowWorld):
         self._range = {}
 
 
-def _grown(ps, pad):
-    """A copy of a world.PieceSet with every piece grown by pad (planes moved out, boxes grown)."""
-    out = world_mod.PieceSet.__new__(world_mod.PieceSet)
-    out.mats, out.mat = ps.mats, ps.mat
-    out.lo, out.hi = ps.lo - pad, ps.hi + pad
-    P = ps.P.copy()
-    real = P[:, :, 3] < 1e29                                   # padding planes stay as they are
-    P[:, :, 3] = np.where(real, P[:, :, 3] + pad, P[:, :, 3])
-    out.P = P
-    return out.build_grid(getattr(ps, "cell", 250.0))
-
-
-def _meets(ps, o, d, t, chunk=100_000):
-    """Lines o + s d, s in [0, t], that cross the pieces of ps."""
-    out = np.zeros(len(o), bool)
-    for a in range(0, len(o), chunk):
-        sl = slice(a, a + chunk)
-        col = ps.column(o[sl], d[sl], np.asarray(t, float)[sl])
-        for v in col.values():
-            out[sl] |= v > 0
-    return out
+_grown = convex.grown          # a world.PieceSet grown by pad (planes moved out, boxes grown)
+_meets = convex.meets          # lines o + s d, s in [0, t], that cross the pieces of ps
 
 
 def touched(world, rep, origin, direction, lo, hi, step):
