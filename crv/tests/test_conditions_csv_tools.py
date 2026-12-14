@@ -84,3 +84,32 @@ def test_diff_matches_channels_in_unsorted_files(tmp_path):
     r = m.diff(str(tmp_path / "a.csv"), str(tmp_path / "b.csv"))
     assert r["only_a"] == r["only_b"] == 0 and r["channels_differing"]["deviation"] == 1
     assert r["max_abs_diff"]["deviation"] == pytest.approx(0.005, abs=1e-9)
+
+
+def test_calib_from_dump_checks_the_run(tmp_path):
+    m = _mod()
+    _dump(tmp_path / "d.root", [0, 1])                           # run 1400
+    m.main(["from-dump", str(tmp_path / "d.root"), str(tmp_path / "c.csv"), "--run", "1400"])
+    with pytest.raises(ValueError, match="run"):
+        m.main(["from-dump", str(tmp_path / "d.root"), str(tmp_path / "c.csv"), "--run", "1401"])
+
+
+def test_diff_counts_channels_in_one_file_only(tmp_path):
+    m = _mod()
+    (tmp_path / "a.csv").write_text("0,0.051\n1,-0.056\n2,0.010\n")
+    (tmp_path / "b.csv").write_text("0,0.051\n2,0.010\n3,0.020\n")
+    r = m.diff(str(tmp_path / "a.csv"), str(tmp_path / "b.csv"))
+    assert (r["only_a"], r["only_b"]) == (1, 1) and r["channels_differing"]["deviation"] == 0
+
+
+def test_diff_refuses_duplicates_and_unknown_layouts(tmp_path):
+    m = _mod()
+    (tmp_path / "a.csv").write_text("0,0.051\n1,-0.056\n")
+    (tmp_path / "dup.csv").write_text("0,0.051\n1,-0.056\n1,0.500\n")
+    (tmp_path / "three.csv").write_text("0,0.051,1\n1,-0.056,2\n")
+    with pytest.raises(ValueError, match="duplicate"):
+        m.diff(str(tmp_path / "a.csv"), str(tmp_path / "dup.csv"))
+    with pytest.raises(ValueError, match="columns"):
+        m.diff(str(tmp_path / "three.csv"), str(tmp_path / "three.csv"))
+    with pytest.raises(ValueError, match="column count"):
+        m.diff(str(tmp_path / "a.csv"), str(tmp_path / "three.csv"))

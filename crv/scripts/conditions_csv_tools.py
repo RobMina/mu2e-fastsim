@@ -21,11 +21,16 @@ CALIB_COLUMNS = ("channel", "pedestal", "pulsearea", "pulseheight", "timeoffset"
 CALIB_FMT = ["%d", "%.4f", "%.4f", "%.4f", "%.4f", "%d", "%d", "%d", "%d"]
 
 
-def calib_rows(path):
-    """[nchannel, 9] rows of the crvdump/calib tree, sorted by channel (one row per channel required)."""
+def calib_rows(path, run=None):
+    """[nchannel, 9] rows of the crvdump/calib tree, sorted by channel (one row per channel required). run: the run the
+    CSV is named for; the dump must come from that run (its conditions are the run's)."""
     import uproot
     with uproot.open(path) as f:
-        t = f["crvdump/calib"].arrays(list(CALIB_COLUMNS), library="np")
+        t = f["crvdump/calib"].arrays(list(CALIB_COLUMNS) + ["run"], library="np")
+    if run is not None:
+        runs = np.unique(np.asarray(t["run"], np.int64))
+        if runs.tolist() != [int(run)]:
+            raise ValueError(f"{path}: crvdump/calib is from run(s) {runs.tolist()}, not {run}")
     rows = np.stack([np.asarray(t[c], float) for c in CALIB_COLUMNS], axis=1)
     rows = rows[np.argsort(rows[:, 0], kind="stable")]
     ch = rows[:, 0].astype(np.int64)
@@ -63,11 +68,18 @@ def write_photon(rows, out):
 
 
 def diff(a, b):
-    """Per-column max |a - b| over the common channels, channels only in one file, and byte identity."""
+    """Per-column max |a - b| over the common channels, channels only in one file, and byte identity. Both files must
+    be calib (9 columns) or photon (2 columns) CSVs with one row per channel."""
     A = np.loadtxt(a, delimiter=",", comments="#", ndmin=2)
     B = np.loadtxt(b, delimiter=",", comments="#", ndmin=2)
     if A.shape[1] != B.shape[1]:
         raise ValueError(f"column count differs: {A.shape[1]} vs {B.shape[1]}")
+    if A.shape[1] not in (len(CALIB_COLUMNS), 2):
+        raise ValueError(f"{A.shape[1]} columns: neither a calib ({len(CALIB_COLUMNS)}) nor a photon (2) CSV")
+    for path, X in ((a, A), (b, B)):
+        ch = X[:, 0].astype(np.int64)
+        if len(np.unique(ch)) != len(ch):
+            raise ValueError(f"{path}: duplicate channels")
     A, B = A[np.argsort(A[:, 0], kind="stable")], B[np.argsort(B[:, 0], kind="stable")]   # searchsorted needs order
     ca, cb = A[:, 0].astype(np.int64), B[:, 0].astype(np.int64)
     common = np.intersect1d(ca, cb)
@@ -88,6 +100,7 @@ def main(argv=None):
     p = sub.add_parser("from-dump")
     p.add_argument("dump")
     p.add_argument("out")
+    p.add_argument("--run", type=int, default=None, help="refuse a dump from any other run")
     p = sub.add_parser("photon-csv")
     p.add_argument("content")
     p.add_argument("out")
@@ -97,7 +110,7 @@ def main(argv=None):
     p.add_argument("--json", default=None)
     a = ap.parse_args(argv)
     if a.cmd == "from-dump":
-        rows = calib_rows(a.dump)
+        rows = calib_rows(a.dump, a.run)
         write_calib(rows, a.out)
         print(f"{a.out}: {len(rows)} channels, {int((rows[:, 5] != 0).sum())} with a status bit")
     elif a.cmd == "photon-csv":

@@ -81,3 +81,13 @@ def test_cluster_time_shift_moves_clusters_only(monkeypatch):
     seen.clear()
     R.accumulate_file("x.root", R.new_state(), window_ns=4e5)
     assert seen[0][0]["crvcoincs.time"].tolist() == [[10.5]]
+
+
+def test_cluster_time_shift_cli_wiring(monkeypatch):
+    """crvfastsim.objective --cluster-time-shift reaches crvresponse.run as cluster_shift_ns (default 0)."""
+    from crvfastsim.objective import __main__ as M
+    seen = []
+    monkeypatch.setattr(M.crvresponse, "run", lambda *a, **kw: seen.append(kw))
+    M.main(["x.root", "--emit", "s.json", "--cluster-time-shift", "2.7"])
+    M.main(["x.root", "--emit", "s.json"])
+    assert seen[0]["cluster_shift_ns"] == 2.7 and seen[1]["cluster_shift_ns"] == 0.0

@@ -235,8 +235,11 @@ def shift_times(c, p, corr):
 def accumulate_file(path, S, window_ns=None, chunk=CL.CHUNK, entry_stop=None, time_corr=None, cluster_shift_ns=0.0):
     """Stock EventNtuple: read COINC_BR and PULSE_BR in chunks and accumulate. window_ns None: the digitisation window
     is the largest pulse time rounded to the nearest 100 us (KPP data 400 us, MC 100 us). cluster_shift_ns is added to
-    every cluster time only (not to pulse times): it emulates a different CrvCoincidenceClusterFinder timeOffset, which
-    the finder subtracts from the cluster times alone (a reco pass with timeOffset T0 + d needs cluster_shift_ns = d)."""
+    every cluster time only (not to pulse times, and cluster membership is unchanged): it emulates a different
+    CrvCoincidenceClusterFinder timeOffset, which the finder subtracts from the cluster times alone. To read a pass made
+    with timeOffset t_pass as if it used t_target, pass t_pass - t_target (33.5 -> 30.8 ns: +2.7). The cluster-minus-cluster
+    observables (dt_cluster, dtp) do not change; only the out-of-time selection of unclustered pulses (|pulse - cluster|
+    > OOT_DT) moves."""
     import uproot
     t = uproot.open(path)[TREE]
     n = t.num_entries if entry_stop is None else min(entry_stop, t.num_entries)
