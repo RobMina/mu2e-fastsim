@@ -233,6 +233,8 @@ def main(argv=None):
     p.add_argument("--propagation", required=True)
     p.add_argument("--seed", type=int, default=11)
     p.add_argument("--arm", default="prd")
+    p.add_argument("--stock-release", default="Offline v13_52_00 (SimJob MDC2025bj)",
+                   help="the Offline release of the stock ntuples, for the report")
     p.add_argument("--digi-report", help="compare_digis.py JSON to fold into the headline numbers")
     p.add_argument("--reco-report", help="compare_reco.py JSON to fold into the headline numbers")
     p.add_argument("--timing", action="append", default=[], metavar="NAME=JSON",
@@ -272,7 +274,7 @@ def main(argv=None):
     hfe, hse, hft, hst = hit_pairs(fast["hits"], s1["hits"], n)
     h2e, h1e, h2t, h1t = hit_pairs(s2["hits"], s1["hits"], n)
     report = {
-        "sample": "2,000 CE (R6 pilot, MDC2025ay transport), CaloShowerStepMaker steps; stock Offline v13_39_00",
+        "sample": "2,000 CE (R6 pilot, MDC2025ay transport), CaloShowerStepMaker steps; stock " + args.stock_release,
         "commit": git_sha(Path(__file__).parent), "seed_fast": args.seed, "arm": args.arm,
         "counts": {k: {"fast": int(fast[k]["event"].size), "stock": int(s1[k]["event"].size),
                        "stock2": int(s2[k]["event"].size)} for k in ("hits", "clusters")},

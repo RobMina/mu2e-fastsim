@@ -56,7 +56,7 @@ def stock_digis(ntuple_path, arm, events):
     wf = c["calodigis.waveform_"]
     length = ak.to_numpy(ak.flatten(ak.num(wf, axis=2)))
     return {"event": np.repeat(pos, n), "sipm": ak.to_numpy(ak.flatten(c["calodigis.SiPMID_"])),
-            "t0": ak.to_numpy(ak.flatten(c["calodigis.t0_"])), "peakpos": ak.to_numpy(ak.flatten(c["calodigis.peakpos_"])),
+            "t0": stockio.digi_t0_ticks(c), "peakpos": ak.to_numpy(ak.flatten(c["calodigis.peakpos_"])),
             "offsets": np.r_[0, np.cumsum(length)], "samples": ak.to_numpy(ak.flatten(wf, axis=None))}
 
 
@@ -159,7 +159,7 @@ def main(argv=None):
         "per_event_diff_mean": float(np.mean(nf - ns)), "per_event_diff_err": float(np.std(nf - ns) / np.sqrt(nf.size)),
         "shapes": [shape_compare(sf["length"], ss["length"], "length", np.arange(16, 120, 2)),
                    shape_compare(sf["peak"], ss["peak"], "peak_adc", np.r_[np.arange(0, 200, 5), np.arange(200, 4200, 100)]),
-                   shape_compare(sf["t0"], ss["t0"], "t0_ns", np.arange(150, 1650, 25)),
+                   shape_compare(sf["t0"], ss["t0"], "t0_ticks", np.arange(30, 330, 5)),
                    shape_compare(sf["sum"], ss["sum"], "sum_adc", np.geomspace(300, 2e5, 50))]}
     if args.baseline_ntuple:
         base = stock_digis(args.baseline_ntuple, "noi", events)
@@ -170,7 +170,7 @@ def main(argv=None):
             "per_event_diff_err": float(np.std(nb - ns) / np.sqrt(nb.size)),
             "shapes": [shape_compare(sb["length"], ss["length"], "length", np.arange(16, 120, 2)),
                        shape_compare(sb["peak"], ss["peak"], "peak_adc", np.r_[np.arange(0, 200, 5), np.arange(200, 4200, 100)]),
-                       shape_compare(sb["t0"], ss["t0"], "t0_ns", np.arange(150, 1650, 25)),
+                       shape_compare(sb["t0"], ss["t0"], "t0_ticks", np.arange(30, 330, 5)),
                        shape_compare(sb["sum"], ss["sum"], "sum_adc", np.geomspace(300, 2e5, 50))]}
         for s_ in report["noise_on_stock_vs_stock"]["shapes"]:
             print("stock-vs-stock", s_)

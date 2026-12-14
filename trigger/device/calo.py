@@ -1,6 +1,6 @@
-"""Calorimeter trigger stage on the device: ports of the stock CaloHitMakerFast and CaloClusterFast (Offline v13_41_01)
-and of the calo trigger filters: CaloClusterCounterFilter, CaloLikelihood, CaloNNEval + FilterEcalNNTrigger,
-CaloCosmicCalib, and DigiFilter on the calo digi count.
+"""Calorimeter trigger stage on the device: ports of the stock CaloHitMakerFast and CaloClusterFast (Offline
+v13_52_00, SimJob MDC2025bj) and of the calo trigger filters: CaloClusterCounterFilter, CaloLikelihood, CaloNNEval +
+FilterEcalNNTrigger, CaloCosmicCalib, and DigiFilter on the calo digi count.
 
 The port follows the stock arithmetic, as the mpr port does: float32 values with the C++ double steps (traced under
 `exact.strict`, so float64 in both precisions of the chain), products guarded against fused multiply-add, and the
@@ -8,9 +8,10 @@ stock orders where they decide a result:
 
 - digis in (SiPM id, t0) order; hits in crystal order and, within a crystal, in pulse creation order;
 - the cluster seeds in (time, crystal) order (stock's comparator with its 1 ps tie tolerance), each window found with
-  stock's iterator scan (including its quirks: the window never reaches back to the first hit, and a hit whose index
-  equals the number of selected hits counts as used, stock's sentinel value), the cluster grown breadth first in stock's neighbour order (first ring, then second), so
-  the members come in stock's discovery order, then libstdc++'s std::sort by energy (`mpr._stock_sort`);
+  stock's iterator scan (used hits flagged in a separate `isUsed` vector, the backward scan testing the hit before the
+  window start, so it reaches the first hit: Mu2e/Offline#2121), the cluster grown breadth first in stock's neighbour
+  order (first ring, then second), so the members come in stock's discovery order, then libstdc++'s std::sort by
+  energy (`mpr._stock_sort`);
 - every sum in the stock order.
 
 Where an input would need an order this port does not reproduce, the event is counted: `tie` (two digis with the same
@@ -26,7 +27,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .exact import m as _m, strict
-from .mpr import _argmax, _d, _f, _stock_sort
+from .mpr import _argmax, _d, _div, _f, _stock_sort
 
 F32, F64 = jnp.float32, jnp.float64
 N_CRYSTALS = 1348
@@ -249,9 +250,10 @@ def _clusters_event(h, s, C):
         stop_cond = used | (_d(t) - t0 < s["dt"])
         after = (pos >= sp) & inn & ~stop_cond
         stop = jnp.where(jnp.any(after), _argmax(after), ns)
-        before = (pos >= 1) & (pos <= sp) & ~(used | (t0 - _d(t) < s["dt"]))
-        start = jnp.where(jnp.any(before), H - 1 - _argmax(before[::-1]), 0) + 1
-        start = jnp.minimum(start, sp + 1)
+        # backward scan on std::prev(iterStart): the window starts after the last hit before the seed that is neither
+        # used nor within deltaTime, or at the first hit
+        before = (pos < sp) & ~(used | (t0 - _d(t) < s["dt"]))
+        start = jnp.where(jnp.any(before), H - 1 - _argmax(before[::-1]) + 1, 0)
         win = (pos >= start) & (pos < stop) & inn
         seedc = cry[sp]
         used2 = used.at[sp].set(used[sp] | go)
@@ -316,9 +318,8 @@ def _clusters_event(h, s, C):
     out0 = {"disk": jnp.zeros(C, jnp.int32), "time": jnp.zeros(C, F32), "energy": jnp.zeros(C, F32),
             "cog_x": jnp.zeros(C, F64), "cog_y": jnp.zeros(C, F64), "size": jnp.zeros(C, jnp.int32),
             "members": jnp.full((C, H), -1, jnp.int32)}
-    # stock marks a used hit by overwriting its index with the number of selected hits: a selected hit whose hit index
-    # equals that number counts as used from the start
-    st = (inn & (o == ns), out0, jnp.int32(0), jnp.bool_(False), jnp.bool_(False))
+    # isUsed: no hit is used at the start
+    st = (jnp.zeros(H, bool), out0, jnp.int32(0), jnp.bool_(False), jnp.bool_(False))
     used, out, nc, fb, ovf = jax.lax.fori_loop(0, H, seed_body, st)
     out["valid"] = jnp.arange(C) < nc
     out.update(n=nc, fallback=fb, overflow=ovf, tie=tie)
@@ -391,73 +392,117 @@ def _ff_sums(cl, hits, s):
     return sums, d0, (cr, en, ok)
 
 
+LH_1D = ("E", "e1eRatio", "nCr", "rDist", "e2eRatio", "e2e1Ratio")
+LH_2D = ("eRDist", "e1RDist", "e2RDist", "e2e1RDist", "e3RDist", "e4RDist", "nCrRDist")
+
+
+def _taxis(ax):
+    """A TAxis as (xmin, xmax, nbins, edges or None): edges only for variable bins (fXbins set)."""
+    xb = np.asarray(ax.member("fXbins"), np.float64)
+    return float(ax.member("fXmin")), float(ax.member("fXmax")), int(ax.member("fNbins")), (xb if xb.size else None)
+
+
+def find_fix_bin(x, axis):
+    """TAxis::FindFixBin: 0 below xmin, nbins + 1 from xmax on (and for NaN), else 1 + int(nbins * (x - xmin) /
+    (xmax - xmin)) for fixed bins, 1 + TMath::BinarySearch(edges, x) for variable ones."""
+    xmin, xmax, n, edges = axis
+    if x < xmin:
+        return 0
+    if not x < xmax:
+        return n + 1
+    if edges is None:
+        return 1 + int(n * (x - xmin) / (xmax - xmin))
+    return int(np.searchsorted(edges, x, side="right"))
+
+
 def load_templates(signal_path, bkg_path, min_rdist, rdist_step, n_cor=10):
-    """CaloLikelihood's templates as arrays: the rDist TH1F (with flow bins) and, for the seven 2D variables, the
-    TH2F's y projections over each radial slice (ProjectionY over the stock's 0-based x-bin range, area over bins
-    1..N, scaled by 1 / area) -> dict of numpy arrays indexed [kind (0 sig, 1 bkg), disk, ...]."""
+    """CaloLikelihood's templates (Offline v13_52_00) as arrays: the rDist TH1F (with flow bins) and, for the seven
+    2D variables, the TH2F's y projections over each radial slice (ProjectionY over x bins FindFixBin(start) ..
+    max(start bin, FindFixBin(start + step) - 1), area over bins 1..N, scaled by 1 / area when the area is positive)
+    -> dict of numpy arrays indexed [kind (0 sig, 1 bkg), disk, ...], with each template's x axis (xmin, xmax,
+    nbins, variable-bin flag and edges). As stock, every template must exist with its class (TH1F / TH2F)."""
     import uproot
-    names2 = ("eRDist", "e1RDist", "e2RDist", "e2e1RDist", "e3RDist", "e4RDist", "nCrRDist")
-    r1, corr, c_low, c_w, c_nb = [], [], [], [], []
+    r1, corr = [], []
     for path, sub, suffix in ((signal_path, "cluster_electron", "2"), (bkg_path, "cluster_all", "0")):
         with uproot.open(path) as fh:
+            def get(name, cls):
+                key = f"ceAna/{sub}/{name}{suffix}"
+                h = fh.get(key)
+                if h is None or h.classname != cls:
+                    raise ValueError(f"template {key} missing, or not a {cls}, in {path}")
+                return h
             rk, ck = [], []
             for disk in (0, 1):
-                h = fh[f"ceAna/{sub}/clDisk{disk}_rDist{suffix}"]
-                e = h.axis().edges()
-                rk.append((h.values(flow=True).astype(np.float64), e[0], e[1] - e[0], len(e) - 1))
+                for nm in LH_1D:
+                    get(f"clDisk{disk}_{nm}", "TH1F")
+                h = get(f"clDisk{disk}_rDist", "TH1F")
+                rk.append((h.values(flow=True).astype(np.float64), _taxis(h.member("fXaxis"))))
                 per = []
-                for nm in names2:
-                    h2 = fh[f"ceAna/{sub}/clDisk{disk}_{nm}{suffix}"]
+                for nm in LH_2D:
+                    h2 = get(f"clDisk{disk}_{nm}", "TH2F")
                     v = h2.values(flow=True).astype(np.float64)
-                    ex, ey = h2.axis(0).edges(), h2.axis(1).edges()
-                    binsize, binlow, nx = ex[1] - ex[0], ex[0], len(ex) - 1
+                    ax, ay = _taxis(h2.member("fXaxis")), _taxis(h2.member("fYaxis"))
                     sl = []
                     for i in range(n_cor):
                         start = min_rdist + i * rdist_step
-                        b0 = int((start - binlow) / binsize)
-                        b1 = int(b0 + rdist_step / binsize)
-                        b0 = max(b0, 0)
-                        b1 = nx + 1 if (b1 < 0 or b1 > nx + 1) else b1
+                        b0 = find_fix_bin(start, ax)
+                        b1 = max(b0, find_fix_bin(start + rdist_step, ax) - 1)
                         proj = np.zeros(v.shape[1])
                         for bx in range(b0, b1 + 1):
                             proj = proj + v[bx]
                         area = 0.0
-                        for by in range(1, len(ey)):
+                        for by in range(1, ay[2] + 1):
                             area += proj[by]
-                        sl.append(proj * (1 / area))
-                    per.append((np.stack(sl), ey[0], ey[1] - ey[0], len(ey) - 1))
+                        sl.append(proj * (1 / area) if area > 0 else proj)
+                    per.append((np.stack(sl), ay))
                 ck.append(per)
             r1.append(rk)
             corr.append(ck)
-    nb1 = max(x[3] for k in r1 for x in k) + 2
-    nb2 = max(x[3] for k in corr for d in k for x in d) + 2
-    out = {"r_vals": np.zeros((2, 2, nb1)), "r_low": np.zeros((2, 2)), "r_w": np.ones((2, 2)),
-           "r_nb": np.zeros((2, 2), np.int32), "c_vals": np.zeros((2, 2, 7, n_cor, nb2)),
-           "c_low": np.zeros((2, 2, 7)), "c_w": np.ones((2, 2, 7)), "c_nb": np.zeros((2, 2, 7), np.int32)}
+    nb1 = max(a[2] for k in r1 for _, a in k) + 2
+    nb2 = max(a[2] for k in corr for d in k for _, a in d) + 2
+
+    def axes(shape, nb):
+        return {"lo": np.zeros(shape), "hi": np.ones(shape), "nb": np.zeros(shape, np.int32),
+                "var": np.zeros(shape, bool), "edges": np.full(shape + (nb - 1,), np.inf)}
+
+    def put(o, at, axis):
+        lo, hi, nb, edges = axis
+        o["lo"][at], o["hi"][at], o["nb"][at], o["var"][at] = lo, hi, nb, edges is not None
+        if edges is not None:
+            o["edges"][at + (slice(0, edges.size),)] = edges
+
+    ra, ca = axes((2, 2), nb1), axes((2, 2, 7), nb2)
+    out = {"r_vals": np.zeros((2, 2, nb1)), "c_vals": np.zeros((2, 2, 7, n_cor, nb2))}
     for kd in range(2):
         for dk in range(2):
-            v, lo, w, nb = r1[kd][dk]
+            v, axis = r1[kd][dk]
             out["r_vals"][kd, dk, :v.size] = v
-            out["r_low"][kd, dk], out["r_w"][kd, dk], out["r_nb"][kd, dk] = lo, w, nb
+            put(ra, (kd, dk), axis)
             for k in range(7):
-                v, lo, w, nb = corr[kd][dk][k]
+                v, axis = corr[kd][dk][k]
                 out["c_vals"][kd, dk, k, :, :v.shape[1]] = v
-                out["c_low"][kd, dk, k], out["c_w"][kd, dk, k], out["c_nb"][kd, dk, k] = lo, w, nb
+                put(ca, (kd, dk, k), axis)
+    out.update({f"r_{k}": v for k, v in ra.items()})
+    out.update({f"c_{k}": v for k, v in ca.items()})
     return out
 
 
-def _prob(var, vals, low, width, nb):
-    """CaloLikelihood::calculateProb: bin int((var - low edge) / width) (0-based, used as ROOT's bin number)."""
-    q = (var - low) / width
-    idx = jnp.clip(q, -2.0e9, 2.0e9).astype(jnp.int32)
-    p = jnp.take_along_axis(vals, jnp.clip(idx, 0, nb + 1)[..., None].astype(jnp.int32), axis=-1)[..., 0]
-    p = jnp.where(idx > nb, 1e-17, p)
+def _prob(var, vals, lo, hi, nb, isvar, edges):
+    """CaloLikelihood::calculateProb (v13_52_00): the template bin TAxis::FindFixBin(var) (`find_fix_bin`), its
+    content for bins 1..N and 1e-17 outside them; a content below 1e-10 counts as 1e-17."""
+    q = jnp.clip(_div(_m(_d(nb), var - lo), _d(hi) - _d(lo)), 0.0, 2.0e9)   # a true quotient (template constants)
+    fixed = 1 + q.astype(jnp.int32)
+    vbin = jnp.sum(edges <= var[..., None], axis=-1).astype(jnp.int32)
+    b = jnp.where(var < lo, 0, jnp.where(~(var < hi), nb + 1, jnp.where(isvar, vbin, fixed)))
+    p = jnp.take_along_axis(vals, jnp.clip(b, 0, nb + 1)[..., None].astype(jnp.int32), axis=-1)[..., 0]
+    p = jnp.where((b >= 1) & (b <= nb), p, 1e-17)
     return jnp.where(p < 1e-10, 1e-17, p)
 
 
 def likelihood_pass(cl, hits, s, tpl, cfg):
-    """CaloLikelihood (TriggerInfo not kept): any cluster with lhValue above the disk's cut."""
-    min_e, e_step = float(cfg["MinClusterEnergy"]), float(cfg["ClusterEnergyStep"])
+    """CaloLikelihood (Offline v13_52_00, TriggerInfo not kept): any cluster with lhValue above the disk's cut. The
+    energy term is the cluster energy in the radial slices, the radial term counts once (Offline#2123)."""
+    min_e = float(cfg["MinClusterEnergy"])
     min_r, r_step = float(cfg["MinClusterRadialDist"]), float(cfg["ClusterRadialDistStep"])
     cuts = jnp.asarray([float(c) for c in cfg["MinLikelihoodCut"]], F64)
     sums, _, (cr, en, ok) = _ff_sums(cl, hits, s)
@@ -487,16 +532,18 @@ def likelihood_pass(cl, hits, s, tpl, cfg):
     t = {k: jnp.asarray(v) for k, v in tpl.items()}
     dk = jnp.maximum(disk, 0)
 
+    def ax(pre, kind, *k):
+        return [t[f"{pre}_{f}"][(kind, slice(None)) + k][dk] for f in ("lo", "hi", "nb", "var", "edges")]
+
     def p1(kind):
-        return _prob(r, t["r_vals"][kind][dk], t["r_low"][kind][dk], t["r_w"][kind][dk], t["r_nb"][kind][dk])
+        return _prob(r, t["r_vals"][kind][dk], *ax("r", kind))
 
     def p2(kind, k, var, mn, st):
         out = jnp.full(r.shape, 1e-17)
         found = jnp.zeros(r.shape, bool)
         for jj in range(t["c_vals"].shape[3]):
             inside = ~found & (r >= mn + float(jj) * st) & (r < mn + float(jj + 1) * st)
-            p = _prob(var, t["c_vals"][kind, :, k, jj][dk], t["c_low"][kind, :, k][dk], t["c_w"][kind, :, k][dk],
-                      t["c_nb"][kind, :, k][dk])
+            p = _prob(var, t["c_vals"][kind, :, k, jj][dk], *ax("c", kind, k))
             out = jnp.where(inside, p, out)
             found = found | inside
         return out
@@ -504,10 +551,10 @@ def likelihood_pass(cl, hits, s, tpl, cfg):
     lr = lambda a, b: jnp.log(a / b)
     l_r = lr(p1(0), p1(1))
     two = lambda k, var, mn, st: lr(p2(0, k, var, mn, st), p2(1, k, var, mn, st))
-    l_e = two(0, r, min_e, e_step)
+    l_e = two(0, E, min_r, r_step)
     l_e1, l_e2, l_e21 = two(1, m1 / E, min_r, r_step), two(2, m2 / E, min_r, r_step), two(3, m2 / m1, min_r, r_step)
     l_e3, l_e4, l_n = two(4, m3 / E, min_r, r_step), two(5, m4 / E, min_r, r_step), two(6, _d(n), min_r, r_step)
-    lh = l_r + l_e + l_e1 + l_r + l_n
+    lh = l_r + l_e + l_e1 + l_n
     lh = jnp.where(n >= 2, lh + (l_e2 + l_e21), lh)
     lh = jnp.where(n >= 3, lh + l_e3, lh)
     lh = jnp.where(n >= 4, lh + l_e4, lh)
