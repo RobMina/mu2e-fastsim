@@ -88,9 +88,10 @@ def _template_side(geom, lib, ncensus=1):
             "meta": {"generated": 4, "census_events": 4}}
 
 
-def _gen(events, x=-7000.0):
-    """One vertical 1 GeV-kinetic muon per event, generated above the CRV at x (beside EX by default)."""
-    e = 1000.0 - 1e-9 + T.MASS[13]
+def _gen(events, x=-7000.0, ke=1000.0 - 1e-9):
+    """One vertical 1 GeV-kinetic muon per event (kinetic energy ke, just below the 1 GeV near-miss class edge),
+    generated above the CRV at x (beside EX by default)."""
+    e = ke + T.MASS[13]
     return pd.DataFrame({"run": 1400, "subrun": 1, "event": events, "idx": 0, "pdg": 13, "genid": 0, "x": x,
                          "y": 6000.0, "z": 23000.0, "px": 0.0, "py": -np.sqrt(e ** 2 - T.MASS[13] ** 2), "pz": 0.0,
                          "e": e, "t": 50.0})
