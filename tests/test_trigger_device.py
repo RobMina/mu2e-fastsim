@@ -441,6 +441,23 @@ def _synthetic_panel_hits(E=6, H=48, seed=5):
                 flag=np.where(valid, 1 << 10, 0).astype(np.uint32))
 
 
+def _assert_helix_close(got, ref, key, hs, rtol):
+    """One helix quantity of the device fit from two batch shapes or fusions of the same fit. XLA does not guarantee
+    the same rounding across them (it fuses and vectorizes reductions per shape and per CPU), so floats agree to rtol,
+    at least 4 ulp of their dtype; counts and flags are equal. A difference of nearly equal terms rounds relative to
+    its terms, not to its value: chi2xy and chi2zphi are means of terms bounded by maxrpull^2 and maxchisq (on the
+    noise-free synthetic hits they cancel to 1e-11 - 1e-7), d0 = rcent - R is bounded by R; their atol is rtol times
+    that bound."""
+    if not np.issubdtype(got.dtype, np.floating):
+        np.testing.assert_array_equal(got, ref, err_msg=key)
+        return
+    rt = max(rtol, 4 * float(np.finfo(got.dtype).eps))
+    scale = {"chi2xy": hs["maxrpull"] ** 2, "chi2zphi": hs["maxchisq"]}.get(key, 0.0)
+    if key == "d0":
+        scale = hs["maxR"]
+    np.testing.assert_allclose(got, ref, rtol=rt, atol=rt * scale, err_msg=key)
+
+
 def test_compact_clusters_and_helices_match_the_one_call_path():
     """chain compact path: time-cluster refinement and helices on the occupied (event, cluster) pairs only give the
     same clusters and helices (bit for bit where a consumer reads them) as the vmapped one-call path."""
@@ -477,11 +494,7 @@ def test_compact_clusters_and_helices_match_the_one_call_path():
     for key in hf:
         # the device helix fit (a compact fit, not a stock port) sums with plain reductions, which another batch shape
         # (here the gathered pairs) may round differently (float32 sums: 1e-7 relative); counts and flags are equal
-        a_, b_ = np.asarray(hc[key])[ok], np.asarray(hf[key])[ok]
-        if np.issubdtype(a_.dtype, np.floating):
-            np.testing.assert_allclose(a_, b_, rtol=1e-6, atol=0)
-        else:
-            np.testing.assert_array_equal(a_, b_)
+        _assert_helix_close(np.asarray(hc[key])[ok], np.asarray(hf[key])[ok], key, hs, 1e-6)
     assert [chain.pair_bucket(n, 64) for n in (0, 16, 17, 32, 33, 64)] == [16, 16, 32, 32, 64, 64]
 
 
@@ -555,7 +568,7 @@ def test_pair_paths_match_the_batched_multi_path():
         ok = np.asarray(r["ok"])
         np.testing.assert_array_equal(np.asarray(m["ok"]), ok)
         for key in r:
-            np.testing.assert_allclose(np.asarray(m[key])[ok], np.asarray(r[key])[ok], rtol=1e-12, atol=0)
+            _assert_helix_close(np.asarray(m[key])[ok], np.asarray(r[key])[ok], key, hs, 1e-12)
     for K in (len(ss) * E * C, 1):               # pairs branch; more candidates than K: the full branch
         got = jax.jit(lambda p: timecluster.time_clusters_multi_pairs(p, ss, net, K))(ph)
         for r, g in zip(ref, got):
