@@ -17,13 +17,17 @@ def main(argv=None):
     p.add_argument("--exclude", nargs="*", default=(), help="terms left out of the total (reported with and without)")
     p.add_argument("--time-corr", default=None, help="timecal correction JSON ({'correction': [16 ns]}) added to pulse and "
                    "cluster times per module before accumulating (class-D module time calibration)")
+    p.add_argument("--cluster-time-shift", type=float, default=0.0, dest="cluster_shift_ns",
+                   help="ns added to every cluster time only (not pulse times): emulates a reco pass whose "
+                   "CrvCoincidenceClusterFinder timeOffset differs, e.g. 2.7 to take a timeOffset 33.5 pass to 30.8")
     a = p.parse_args(argv)
     corr = None
     if a.time_corr:
         import json
         corr = json.load(open(a.time_corr))["correction"]
     return crvresponse.run(a.inputs, a.outdir, emit=a.emit, merge=a.merge, compare=a.compare, entry_stop=a.entry_stop,
-                           window_ns=a.window_ns, n0=a.n0, time_corr=corr, exclude=a.exclude)
+                           window_ns=a.window_ns, n0=a.n0, time_corr=corr, exclude=a.exclude,
+                           cluster_shift_ns=a.cluster_shift_ns)
 
 
 if __name__ == "__main__":

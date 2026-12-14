@@ -52,3 +52,32 @@ def test_channel_table():
     assert t[ch(416, 1)] == 2.5                            # T20 bar 416: layer 2, SiPM 1 (side 1) -> + FEB group 3
     assert t[ch(416, 2)] == 2.0                            # SiPM 2 is side 0
     assert t[ch(0, 0)] == 0.0
+
+
+def test_cluster_time_shift_moves_clusters_only(monkeypatch):
+    """accumulate_file(cluster_shift_ns=d) adds d to cluster times and leaves pulse times alone (a reco pass with a
+    different CrvCoincidenceClusterFinder timeOffset)."""
+    import sys
+    import types
+    p = ak.Array({"crvpulses.barId": [[0, 300]], "crvpulses.time": [[10.0, 20.0]],
+                  "crvpulses.crvHitIndex": [[0, -1]], "crvpulses.PEs": [[30.0, 9.0]]})
+    c = ak.Array({"crvcoincs.time": [[10.5]]})
+
+    class Tree:
+        num_entries = 1
+
+        def arrays(self, branches, entry_start, entry_stop):
+            return c if "crvcoincs.time" in branches else p
+
+    monkeypatch.setitem(sys.modules, "uproot", types.SimpleNamespace(open=lambda path: {R.TREE: Tree()}))
+    seen = []
+    monkeypatch.setattr(R, "accumulate_arrays", lambda c, p, S, w: seen.append((c, p, w)))
+    S = R.new_state()
+    R.accumulate_file("x.root", S, window_ns=4e5, cluster_shift_ns=2.7)
+    (c2, p2, w), = seen
+    assert c2["crvcoincs.time"].tolist() == [[10.5 + 2.7]]
+    assert p2["crvpulses.time"].tolist() == [[10.0, 20.0]]
+    assert w == 4e5 and S["files"] == 1
+    seen.clear()
+    R.accumulate_file("x.root", R.new_state(), window_ns=4e5)
+    assert seen[0][0]["crvcoincs.time"].tolist() == [[10.5]]
