@@ -146,3 +146,102 @@ def light_yield_profile_native(halflen, table, yield_per_mev, d_stock, sides, tr
     two are summed (the finder's same-plus-adjacent sum), then the better end is taken."""
     return _O.light_yield_profile_native(halflen, table, yield_per_mev, d_stock, sides, triangle, cfg, npos, p_mu,
                                          dtype, **_mu2e(d_table=NATIVE_FIBER))
+
+
+# Device light: scintfibrefastsim.response.optics_jax with the Mu2e constants (FomConfig.light_backend).
+LIGHT_BACKENDS = ("numpy", "jax", "auto")
+_DEVICE_TABLES = {}
+
+
+_TWIN = []
+
+
+def twin_available():
+    """JAX and scintfibrefastsim's optics_jax import (the "auto" light backend falls back to numpy otherwise)."""
+    if not _TWIN:
+        try:
+            from scintfibrefastsim.response import optics_jax  # noqa: F401
+            _TWIN.append(True)
+        except Exception:
+            _TWIN.append(False)
+    return _TWIN[0]
+
+
+def light_backend(backend):
+    """The light backend: "numpy" (the reference, one call per sector), "jax" (every sector's rows in one device call,
+    scintfibrefastsim.response.optics_jax; equal to numpy up to float rounding) or "auto" (jax when JAX and the
+    twin are installed, else numpy)."""
+    if backend not in LIGHT_BACKENDS:
+        raise ValueError(f"light backend {backend!r}: expected one of {LIGHT_BACKENDS}")
+    if backend == "auto":
+        return "jax" if twin_available() else "numpy"
+    return backend
+
+
+def device_tables(tables):
+    """optics_jax.DeviceTables holding at least these TableModels. The set grows: a call whose tables are all in the
+    last set reuses it (no new upload, no new compile shape), otherwise the last set's tables plus the new ones are
+    stacked. Tables are copied to the device when stacked: a TableModel changed in place afterwards is not seen
+    (Context.table_for only adds new table objects)."""
+    from scintfibrefastsim.response import optics_jax as OJ
+    tables = tuple(tables)
+    last = _DEVICE_TABLES.get("last")
+    if last is not None:
+        held = {id(t): t for t in last.tables}
+        if all(held.get(id(t)) is t for t in tables):
+            return last
+    have = list(last.tables) if last is not None else []
+    if len(have) > 64:                     # bounded: start again from this call's tables
+        have = []
+    seen = {id(t) for t in have}
+    dt = OJ.DeviceTables(have + [t for t in tables if id(t) not in seen])
+    _DEVICE_TABLES["last"] = dt
+    return dt
+
+
+class LightBatch:
+    """expected_pe / expected_pe_native calls of several sectors (rows r of the caller's arrays), evaluated together
+    in one device call by run(): the same values as the per-sector calls, up to float rounding."""
+
+    def __init__(self):
+        self._calls = []
+
+    def scaled(self, r, local_in, local_out, halflen, p_mu, table, yield_per_mev, d, d_stock, sides, cfg):
+        """expected_pe of rows r (same arguments)."""
+        self._calls.append(("scaled", r, (local_in, local_out, halflen, p_mu, table, yield_per_mev, d, d_stock, sides,
+                                          cfg), None))
+
+    def native(self, r, local_in, local_out, halflen, p_mu, table, yield_per_mev, d_stock, sides, orient, cfg,
+               post=None):
+        """expected_pe_native of rows r (same arguments); post: None, or a per-row factor [len(r)] (in the device
+        float) applied to the PE afterwards."""
+        self._calls.append(("native", r, (local_in, local_out, halflen, p_mu, table, yield_per_mev, d_stock, sides,
+                                          orient, cfg), post))
+
+    def run(self, n, dtype, times=None, n_samples=N_SAMPLES):
+        """PE [n, 2] (dtype) of the collected rows (others 0); with times (pe, t [n, 2], var [n, 2]) as the
+        per-sector callers return them (t and var float64 arrays of device-float values)."""
+        from scintfibrefastsim.response import optics_jax as OJ
+        pe = np.zeros((n, 2), dtype)
+        tm, tv = np.zeros((n, 2)), np.zeros((n, 2))
+        calls = [c for c in self._calls if len(c[1])]
+        if not calls:
+            return pe if times is None else (pe, tm, tv)
+        dt = device_tables({id(c[2][4]): c[2][4] for c in calls}.values())
+        rows = []
+        for kind, _, a, _ in calls:
+            if kind == "scaled":
+                rows.append(OJ.scaled_rows(dt, *a, dtype, **_mu2e(coating=COATING)))
+            else:
+                rows.append(OJ.native_rows(dt, *a, dtype, **_mu2e(d_table=NATIVE_FIBER)))
+        out = OJ.light(dt, OJ.concat_rows(rows), n_samples, times, dtype)
+        o = out if times is None else out[0]
+        s = 0
+        for _, r, _, post in calls:
+            m = len(r)
+            got = o[s:s + m]
+            pe[r] = got if post is None else got * post[:, None]
+            if times is not None:
+                tm[r], tv[r] = out[1][s:s + m], out[2][s:s + m]
+            s += m
+        return pe if times is None else (pe, tm, tv)

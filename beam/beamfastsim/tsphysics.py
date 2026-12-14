@@ -7,9 +7,7 @@ limits. No pion nuclear interactions, capture, radiative losses or spin tracking
 are modelled. Mass-substituted core muon ionisation is only an approximation for
 spin-zero pions (the spin-zero corrections are missing).
 """
-import numpy as np
-
-from mu2efastsim import decays, eloss, materials, transport
+from mu2efastsim import decays, eloss, transport
 
 MPI = 139.57039
 MMU = eloss.MMU
@@ -52,23 +50,6 @@ def sample_proper_lifetime(rng, pdg):
     return decays.sample_proper_lifetime(rng, pdg, _LIFETIMES)
 
 
-def _momenta(pvec):
-    pvec = np.asarray(pvec, dtype=float)
-    if pvec.ndim != 2 or pvec.shape[1] != 3 or not np.all(np.isfinite(pvec)):
-        raise ValueError("pvec must be finite with shape (N, 3)")
-    return pvec
-
-
-def _lanes(value, n, name):
-    try:
-        value = np.broadcast_to(np.asarray(value, dtype=float), (n,))
-    except ValueError as exc:
-        raise ValueError(f"{name} must be scalar or shape (N,)") from exc
-    if not np.all(np.isfinite(value)) or np.any(value < 0):
-        raise ValueError(f"{name} must be finite and nonnegative")
-    return value
-
-
 def decay_pions(rng, pvec):
     """Return (muon_pvec, neutrino_pvec), each (N, 3), from pi+- -> mu+- nu
     (hepsimkernels.decays.two_body_massless with MPI, MMU).
@@ -83,7 +64,8 @@ def decay_pions(rng, pvec):
 
 
 def material_step(rng, mat, pvec, pdg, length_mm, thickness_x0_before=0):
-    """One thin material step -> (pvec_after, fraction_travelled, stopped).
+    """One thin material step -> (pvec_after, fraction_travelled, stopped): hepsimkernels.transport.material_step with
+    this module's masses (mass_mev(pdg)), TK_STOP_MEV and the 1e9 MeV delta cut.
 
     mat is a positive-density core Material; pvec has shape (N, 3). pdg,
     length_mm and accumulated thickness_x0_before are scalar or (N,). Outputs
@@ -107,47 +89,5 @@ def material_step(rng, mat, pvec, pdg, length_mm, thickness_x0_before=0):
     thickness history externally; X0 = eloss.radiation_length_mm(mat). These
     approximations do not describe pion nuclear interactions or capture.
     """
-    pvec = _momenta(pvec)
-    n = len(pvec)
-    mass = np.broadcast_to(mass_mev(pdg), (n,))
-    length = _lanes(length_mm, n, "length_mm")
-    previous = _lanes(thickness_x0_before, n, "thickness_x0_before")
-    if not isinstance(mat, materials.Material) or not np.isfinite(mat.rho) or mat.rho <= 0:
-        raise ValueError("mat must be a positive-density mu2efastsim.materials.Material")
-    p = np.linalg.norm(pvec, axis=1)
-    energy = np.hypot(p, mass)
-    kinetic = p * (p / (energy + mass))
-    stopped = kinetic <= TK_STOP_MEV
-    fraction = np.where(stopped, 0.0, 1.0)
-    after = pvec.copy()
-    after[stopped] = 0.0
-    active = (length > 0) & ~stopped
-    if not np.any(active):
-        return after, fraction, stopped
-
-    pa, ma, tk, step = p[active], mass[active], kinetic[active], length[active]
-    mean = eloss.dedx_restricted(mat, pa, _TCUT_MEV, mass=ma) * step
-    loss = eloss.sample_loss(rng, mat, pa, step, _TCUT_MEV, mass=ma)
-    loss = np.maximum(np.where(loss >= tk, mean, loss), 0.0)
-    remaining = np.maximum(tk - loss, 0.0)
-    stop = remaining <= TK_STOP_MEV
-    frac = np.ones_like(tk)
-    np.divide(tk - TK_STOP_MEV, loss, out=frac, where=stop & (loss > 0))
-    fraction[active] = np.clip(frac, 0.0, 1.0)
-    stopped[active] = stop
-    new_p = np.sqrt(remaining * (remaining + 2 * ma))
-    after[active] = pvec[active] * (new_p / pa)[:, None]
-    after[stopped] = 0.0
-
-    moving = active & ~stopped
-    if np.any(moving):
-        direction = pvec[moving] / p[moving, None]
-        x0 = mat.x0_mm if hasattr(mat, "x0_mm") else eloss.radiation_length_mm(mat)
-        variance = transport.highland_var_increment(
-            p[moving], previous[moving], previous[moving] + length[moving] / x0, mass=mass[moving])
-        kick = rng.standard_normal(direction.shape)
-        kick -= np.sum(kick * direction, axis=1)[:, None] * direction
-        direction = direction + np.sqrt(variance)[:, None] * kick
-        direction /= np.linalg.norm(direction, axis=1)[:, None]
-        after[moving] = direction * np.linalg.norm(after[moving], axis=1)[:, None]
-    return after, fraction, stopped
+    return transport.material_step(rng, mat, pvec, mass_mev(pdg), length_mm, thickness_x0_before,
+                                   tk_stop=TK_STOP_MEV, tcut=_TCUT_MEV)

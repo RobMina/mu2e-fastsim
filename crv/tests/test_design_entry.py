@@ -13,9 +13,13 @@ from crvfastsim.design import device_sample as DS            # noqa: E402
 from crvfastsim.design import fom as F                       # noqa: E402
 from crvfastsim.design import sample as S                    # noqa: E402
 from mu2efastsim import eloss, materials                     # noqa: E402
+from mu2efastsim import precision as dprec                   # noqa: E402
 from mu2efastsim import transport as core_tr                 # noqa: E402
 
 Y_PLANE = 3252.0
+# the same draws evaluated in another program shape (vmapped batches) agree to rounding: positions to ~1e-15 relative
+# in float64, ~1e-6 in float32 (a float32 ulp is 2.4e-4 mm at the plane)
+ROUND = dict(rtol=2e-5, atol=1e-2) if dprec.SINGLE else dict(rtol=1e-12, atol=1e-8)
 
 
 def _geom():
@@ -36,9 +40,12 @@ def _world():
     return TR.banded_world(pieces, TR.band_edges(Y_PLANE))
 
 
+_ENTRY_WORLD = S.EntryWorld      # the class itself (tests monkeypatch S.EntryWorld with factories)
+
+
 def _prepared():
     w = _world()
-    ew = S.EntryWorld.__new__(S.EntryWorld)
+    ew = _ENTRY_WORLD.__new__(_ENTRY_WORLD)
     ew.geom, ew.y_plane, ew.world, ew.edges, ew._device = _geom(), Y_PLANE, w, w.edges, None
     return ew
 
@@ -66,7 +73,7 @@ def test_device_world_matches_host_reference():
     pm = np.maximum(np.sqrt(p0 * np.maximum(pp, 1.0)), 1.0)
     oh, dh, _ = core_tr.msc_to_plane(rng, o, d, pm, Y_PLANE, eloss.radiation_length_mm(materials.AIR), xx0, bxx0, bh)
     od, dd, pd_, ad = ew.device(batch_size=4096).run(o, d, p0, seed=11)
-    np.testing.assert_allclose(od[:, 1], Y_PLANE, atol=1e-6)
+    np.testing.assert_allclose(od[:, 1], Y_PLANE, atol=0.1 if dprec.SINGLE else 1e-6)   # float32: o + s d from 15 m
     assert abs(ad.mean() - alive.mean()) < 5 * np.sqrt(alive.mean() * (1 - alive.mean()) * 2 / len(alive))
     both = alive & ad
     loss_h, loss_d = (p0 - pp)[both], (p0 - pd_)[both]
@@ -121,9 +128,9 @@ def test_entry_compare_identical_and_scaled(tmp_path):
     assert json.loads(str(np.load(a)["provenance"])) == {}
 
 
-def test_device_build_bookkeeping(monkeypatch, tmp_path):
-    calls = []
-
+def _mock_build(monkeypatch, tmp_path):
+    """DS.build on a synthetic CRY source (pandas gen tables, 0.5 s live time per event) and the synthetic world:
+    (gdml, counters, the EntryWorld build uses)."""
     class Source:
         def __init__(self, config, seed, require_gpu, selected_capacity):
             assert config == "cfg" and not require_gpu and selected_capacity == 99
@@ -147,17 +154,78 @@ def test_device_build_bookkeeping(monkeypatch, tmp_path):
     monkeypatch.setattr(CD, "DeviceCosmicSource", Source)
     ew = _prepared()
     monkeypatch.setattr(S, "EntryWorld", lambda gdml, counters: ew)
-    real = S.crv_entry_states
+    gdml, counters = tmp_path / "x.gdml", tmp_path / "c.txt"
+    gdml.write_text("<gdml/>")
+    counters.write_text("counters")
+    return str(gdml), str(counters), ew
+
+
+def test_run_many_is_run():
+    # several runs' batches through the vmapped program (groups of 3, the last one padded) give run's rows: the same
+    # survivors, and the same lines and momenta to rounding (XLA evaluates the batched program in another order)
+    from crvfastsim.design.entry_jax import EntryTransport
+    ew = _prepared()
+    dev = EntryTransport(ew.geom, ew.world, batch_size=64, group=3)
+    jobs = []
+    for k, n in enumerate((150, 0, 64, 200)):          # 3 + 0 + 1 + 4 batches of 64: groups of 3, 3 and 2 (padded)
+        g = _gen(n, seed=20 + k)
+        pv = g[["px", "py", "pz"]].to_numpy()
+        p = np.linalg.norm(pv, axis=1)
+        jobs.append((g[["x", "y", "z"]].to_numpy(), pv / p[:, None], p, 1000 + 3 * k))
+    many = dev.run_many(jobs)
+    for job, got in zip(jobs, many):
+        ref = dev.run(*job)
+        np.testing.assert_array_equal(ref[3], got[3])
+        for a, b in zip(ref[:3], got[:3]):
+            np.testing.assert_allclose(b, a, **ROUND)
+    assert any(r[3].any() for r in many) and not all(r[3].all() for r in many if len(r[3]))
+
+
+def test_build_rows_are_the_per_chunk_entry_states(monkeypatch, tmp_path):
+    # build preselects every chunk and transports them together (run_many); the sample is the concatenation of
+    # crv_entry_states per chunk with the chunk's own rng, row for row (the same muons; values to rounding)
+    gdml, counters, ew = _mock_build(monkeypatch, tmp_path)
+    made = []
+
+    def factory(g, c):                                  # the first world is ew (the reference below uses it)
+        made.append(g)
+        return ew if len(made) == 1 else _prepared()
+
+    monkeypatch.setattr(S, "EntryWorld", factory)
+    out = DS.build("run2", gdml, counters, 25000, seed=4, chunk=10000, require_gpu=False, selected_capacity=99)
+    ref = []
+    for i, n in enumerate((10000, 10000, 5000)):
+        g = _gen(n, seed=i + 1 + 7 * 1400)
+        g["run"], g["subrun"] = 1400, i + 1
+        rng = np.random.default_rng(np.random.SeedSequence([4, i, 0x454E54]))
+        ref.append(S.crv_entry_states(g, gdml, counters, rng, F.PROXY, backend="jax", prepared=ew))
+    for k in ("p_generated", "event_key"):
+        np.testing.assert_array_equal(out[k], np.concatenate([r[k] for r in ref]))
+    for k in ("origin", "direction", "p"):
+        np.testing.assert_allclose(out[k], np.concatenate([r[k] for r in ref]), **ROUND)
+    for k in DS._COUNTS:
+        assert out[k] == sum(r[k] for r in ref)
+    assert len(out["p"]) > 100 and out["n_ranged_out"] > 0
+    again = DS.build("run2", gdml, counters, 25000, seed=4, chunk=10000, require_gpu=False, selected_capacity=99)
+    np.testing.assert_array_equal(again["origin"], out["origin"])
+    assert made == [gdml]                               # one world per process for the same inputs and batch
+    small = DS.build("run2", gdml, counters, 5000, seed=4, chunk=10000, require_gpu=False, selected_capacity=99,
+                     transport_batch=1024)
+    assert made == [gdml, gdml]                         # a new batch size builds its own
+    assert (small["provenance"]["transport_batch"], small["provenance"]["transport_group"]) == (1024, 128)
+    assert (out["provenance"]["transport_batch"], out["provenance"]["transport_group"]) == (4096, 32)
+
+
+def test_device_build_bookkeeping(monkeypatch, tmp_path):
+    calls = []
+    gdml, counters, ew = _mock_build(monkeypatch, tmp_path)
+    real = S.preselect
 
     def spy(gen, *a, **kw):
         calls.append(len(gen))
         return real(gen, *a, **kw)
 
-    monkeypatch.setattr(S, "crv_entry_states", spy)
-    gdml, counters = tmp_path / "x.gdml", tmp_path / "c.txt"
-    gdml.write_text("<gdml/>")
-    counters.write_text("counters")
-    gdml, counters = str(gdml), str(counters)
+    monkeypatch.setattr(S, "preselect", spy)
     out = DS.build("run2", gdml, counters, 25000, seed=4, chunk=10000, require_gpu=False, selected_capacity=99)
     assert calls == [10000, 10000, 5000]
     assert out["n_generated_events"] == 25000 and out["live_seconds"] == 12500.0
