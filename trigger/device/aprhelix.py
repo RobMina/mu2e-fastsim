@@ -57,6 +57,7 @@ from hepsimkernels.device import stdsort
 
 from .calhelix import _cint, _lsq, _merge_event, _or, _seqsum, _terms as _t4, _mask
 from .exact import g as _g, m as _m, strict
+from .menu import unknown_keys
 from .mpr import _argmax, _d, _div, _f, _round, poly_atan2
 from .tzcluster import _chi2dof, _dydx, _terms as _t2raw, _y0
 
@@ -111,7 +112,7 @@ KEYS_READ = frozenset((
     "caloClusterSigma", "minNHelixStrawHits", "minNHelixComboHits", "maxHelixCandidates", "acceptHelixStrawHits",
     "minAliasGap", "targetRefitSigma", "targetRefitPhiWindow", "targetRefitDphiDzBins", "minHelixPerpMomentum",
     "maxHelixPerpMomentum", "minHelixMomentum", "maxHelixMomentum", "chi2LineSaveThresh", "maxEDepAvg"))
-KEYS_INERT = frozenset(("module_type", "diagLevel", "doTiming", "chCollLabel", "tcCollLabel", "ccCollLabel",
+KEYS_INERT = frozenset(("diagLevel", "doTiming", "chCollLabel", "tcCollLabel", "ccCollLabel",
                         "minTripletArea", "tzSlopeSigThresh", "diagPlugin"))
 KEYS_CHECKED = frozenset(("timeoutMs", "validHelixDirections", "maxSeedCircleHits"))
 
@@ -119,7 +120,7 @@ KEYS_CHECKED = frozenset(("timeoutMs", "validHelixDirections", "maxSeedCircleHit
 def settings(m, geom=None):
     """AgnosticHelixFinder module table (and the geometry, `geometry()` by default) -> kernel constants (numpy
     scalars, static); raises for settings the port does not cover and for keys it does not know."""
-    unknown = sorted(set(m) - KEYS_READ - KEYS_INERT - KEYS_CHECKED)
+    unknown = unknown_keys(m, KEYS_READ | KEYS_INERT | KEYS_CHECKED)       # module_type, module_label accepted
     if unknown:
         raise ValueError("device AgnosticHelixFinder: unknown configuration keys " + ", ".join(unknown))
     bad = []
@@ -161,14 +162,14 @@ def settings(m, geom=None):
             "tracker_center": np.asarray(geom["tracker_center"], np.float64)}
 
 
-MERGE_KEYS = frozenset(("module_type", "debugLevel", "deltanh", "scaleXY", "scaleZPhi", "SelectBest", "UseCalo",
+MERGE_KEYS = frozenset(("debugLevel", "deltanh", "scaleXY", "scaleZPhi", "SelectBest", "UseCalo",
                         "MinNHitOverlap", "MinHitOverlapFraction", "BadHitFlags", "HelixFinders"))
 
 
 def merge_settings(merger):
     """MergeHelices module table -> the constants calhelix._merge_event and the UseCalo comparison read; raises for
     keys it does not know (Offline v13_52_00 MergeHelices)."""
-    unknown = sorted(set(merger) - MERGE_KEYS)
+    unknown = unknown_keys(merger, MERGE_KEYS)
     if unknown:
         raise ValueError("device MergeHelices: unknown configuration keys " + ", ".join(unknown))
     if not merger.get("SelectBest", True):

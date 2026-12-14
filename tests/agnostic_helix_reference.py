@@ -882,6 +882,8 @@ class _Finder:
         if gap < s["minAliasGap"]:
             return False
         self.diag["alias_tested"] = self.diag.get("alias_tested", 0) + 1
+        if calo:
+            self.diag["alias_tested_calo"] = self.diag.get("alias_tested_calo", 0) + 1
         radius = f(self.circle.radius())
         best_chi2, best_shift, best_fit = f(0.0), 0, None
         for shift in (0, -1, 1):
@@ -1031,6 +1033,8 @@ class _Finder:
         c = self.cands
         ib = 0
         for i in range(1, len(c)):
+            if c[i]["nsh"] == c[ib]["nsh"]:
+                self.diag["candidate_ties"] = self.diag.get("candidate_ties", 0) + 1
             if c[i]["nsh"] > c[ib]["nsh"] or (c[i]["nsh"] == c[ib]["nsh"] and c[i]["chi2"] < c[ib]["chi2"]):
                 ib = i
         if self.s["targetRefitSigma"] > f(0):
@@ -1169,8 +1173,11 @@ class _Finder:
                             self.cands.append(self.candidate(nsh_h, nch_h, nsh_t, nch_t))
                         if len(self.cands) < s["maxHelixCandidates"]:
                             continue
+                        dg["candidates_full"] = dg.get("candidates_full", 0) + 1
                         return self.save_candidates(itc, tc, out)
                     elif ok:
+                        if self.cands:                   # an early accept after candidates of this search
+                            dg["accept_after_candidates"] = dg.get("accept_after_candidates", 0) + 1
                         return self.save_and_continue(itc, tc, out, nsh_h, nch_h, nsh_t, nch_t)
             self.useless[i] = useless
         if self.cands:                                   # the search ended with fewer than maxHelixCandidates

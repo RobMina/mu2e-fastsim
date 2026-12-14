@@ -13,6 +13,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .menu import unknown_keys
+
 
 def _cuts(c, key, default):
     return float(c.get(key, default))
@@ -21,9 +23,9 @@ def _cuts(c, key, default):
 # --- configuration checks: a key the device does not know, or a setting it does not reproduce, is an error -----------
 # (the filter Config tables of Offline v13_52_00, TrkFilters; a menu from a later release may carry a new key)
 
-TC_KEYS = frozenset(("module_type", "timeClusterCollection", "ComboHitCollection", "requireCaloCluster",
+TC_KEYS = frozenset(("timeClusterCollection", "ComboHitCollection", "requireCaloCluster",
                      "minNStrawHits", "minNPlanes", "minPlaneSpan", "debugLevel", "noFilter"))
-HS_KEYS = frozenset(("module_type", "helixSeedCollection", "posHelicitySelection", "negHelicitySelection",
+HS_KEYS = frozenset(("helixSeedCollection", "posHelicitySelection", "negHelicitySelection",
                      "debugLevel", "noFilter", "minNHelices", "maxDt0", "useTrackerStatus"))
 # HelixCutsConfig: the cuts _check_helix applies, and those it does not (HelixFilter's eDepAvg and mass cuts, Offline
 # #2055 / #2057, and the reco-direction slope significance: the device seeds carry neither the hit energies nor the
@@ -33,7 +35,7 @@ HELIX_CUTS = frozenset(("configured", "doHelicityCheck", "minNStrawHits", "minHi
                         "maxNLoops", "minNLoops", "prescaleUsingD0Phi", "prescalerPar", "requireCaloCluster",
                         "helixFitFlag"))
 HELIX_CUTS_UNSUPPORTED = frozenset(("minEDepAvg", "maxEDepAvg", "minMass", "maxMass", "slopeSigMin", "slopeSigMax"))
-KS_KEYS = frozenset(("module_type", "kalSeedCollections", "KalSeedCuts", "debugLevel", "noFilter", "noInfo",
+KS_KEYS = frozenset(("kalSeedCollections", "KalSeedCuts", "debugLevel", "noFilter", "noInfo",
                      "minNTrks", "momSurface"))
 KS_CUTS = frozenset(("requireCaloCluster", "fitparticle", "fitdirection", "minFitCons", "minNStrawHits",
                      "minMomentum", "maxMomentum", "minTanDip", "maxTanDip", "maxChi2DOF", "maxMomErr", "minD0", "maxD0",
@@ -42,7 +44,7 @@ FIT_DIRECTIONS = ("downstream", "upstream")
 
 
 def _unknown(cfg, known, what):
-    bad = sorted(set(cfg) - known)
+    bad = unknown_keys(cfg, known)                 # module_type, module_label: menu.FRAMEWORK_KEYS
     if bad:
         raise ValueError(f"device {what}: unknown configuration keys {', '.join(bad)}")
 
@@ -81,13 +83,38 @@ def check_hs(cfg):
 
 
 def check_ks(cfg):
-    """KalSeedFilter settings: the keys, and the fit direction names (Offline #2208: an unknown fitdirection is a
-    configuration error in stock). The cuts the response layer cannot apply are checked by `kalseed_pass`."""
+    """KalSeedFilter settings either device KalSeedFilter applies (the response layer, `kalseed_pass`, and the kalfit
+    port, kinkal.filter_settings): the keys, the fit direction names (Offline #2208: an unknown fitdirection is a
+    configuration error in stock), no noFilter / momSurface, no stereo or plane counts, the default seedFitFlag."""
     _unknown(cfg, KS_KEYS, "KalSeedFilter")
+    bad = []
+    if cfg.get("noFilter", False) or "momSurface" in cfg:
+        bad.append("noFilter or momSurface")
     for c in cfg.get("KalSeedCuts", []):
         _unknown(c, KS_CUTS, "KalSeedFilter cut set")
         if "fitdirection" in c and c["fitdirection"] not in FIT_DIRECTIONS:
             raise ValueError(f"KalSeedFilter: unknown fitdirection {c['fitdirection']!r} (Offline #2208)")
+        if int(c.get("minNStereo", 0)) > 0 or int(c.get("minNPlanes", 0)) > 0 \
+                or list(c.get("seedFitFlag", ["SeedOK"])) != ["SeedOK"]:
+            bad.append("minNStereo, minNPlanes or seedFitFlag")
+    if bad:
+        raise ValueError("device KalSeedFilter does not apply " + "; ".join(sorted(set(bad))))
+
+
+def check_ks_response(cfg):
+    """The KalSeedFilter settings the response layer (`kalseed_pass`) cannot apply on helix quantities, on top of
+    check_ks: minNTrks other than 1, a cut set without fitdirection or fitparticle (stock: no direction / particle
+    cut), requireCaloCluster. The kalfit port applies them; the chain checks them on the other paths when it plans."""
+    bad = []
+    if int(cfg.get("minNTrks", 1)) != 1:
+        bad.append("minNTrks != 1")
+    for c in cfg.get("KalSeedCuts", []):
+        if "fitdirection" not in c or "fitparticle" not in c:
+            bad.append("a cut set without fitdirection or fitparticle")
+        if c.get("requireCaloCluster", False):
+            bad.append("requireCaloCluster")
+    if bad:
+        raise ValueError("device KalSeedFilter response layer does not apply " + "; ".join(sorted(set(bad))))
 
 
 CHECKS = {"tc": check_tc, "hs": check_hs, "ks": check_ks}
@@ -205,18 +232,8 @@ PARTICLE = {(1.0, "downstream"): 11, (-1.0, "downstream"): -11, (1.0, "upstream"
 def kalseed_pass(h, cfg, helix_mask_mom, eff, events, salt):
     """Response layer for KalSeedFilter: each cut set (fit particle, direction) on the helix quantities of the
     helices that hypothesis describes, times a per-path pass probability `eff` drawn per event."""
-    check_ks(cfg)
-    bad = []
-    if int(cfg.get("minNTrks", 1)) != 1 or cfg.get("noFilter", False) or "momSurface" in cfg:
-        bad.append("minNTrks != 1, noFilter or momSurface")
-    for c in cfg["KalSeedCuts"]:
-        if "fitdirection" not in c or "fitparticle" not in c:
-            bad.append("a cut set without fitdirection or fitparticle (stock: no direction / particle cut)")
-        if int(c.get("minNStereo", 0)) > 0 or int(c.get("minNPlanes", 0)) > 0 or c.get("requireCaloCluster", False) \
-                or list(c.get("seedFitFlag", ["SeedOK"])) != ["SeedOK"]:
-            bad.append("minNStereo, minNPlanes, requireCaloCluster or seedFitFlag")
-    if bad:
-        raise ValueError("device KalSeedFilter response layer does not apply " + "; ".join(sorted(set(bad))))
+    check_ks(cfg)                                # the chain skips such paths when it plans (paths.check)
+    check_ks_response(cfg)
     out = jnp.zeros(h["ok"].shape, bool)
     for c in cfg["KalSeedCuts"]:
         dirn = c["fitdirection"]

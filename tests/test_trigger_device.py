@@ -1,5 +1,6 @@
 """Device trigger pieces on synthetic inputs: menu parsing, the TMVA MLP, panel combining, the helix fit."""
 from pathlib import Path
+import os
 import sys
 
 import numpy as np
@@ -1154,6 +1155,7 @@ def test_mpr_divisions_by_a_scalar_are_ieee():
     assert np.array_equal(nl, np.where(np.abs(x - np.trunc(x)) >= 0.5, np.trunc(x) + np.sign(x), np.trunc(x)))
 
 
+
 def _hel(n=1):
     import jax.numpy as jnp
     return {"ok": jnp.ones((1, n), bool), "helicity": jnp.ones((1, n)), "nsh": jnp.full((1, n), 20.0),
@@ -1165,7 +1167,8 @@ def _hel(n=1):
 def test_filter_settings_not_on_the_device_are_errors():
     """A filter key the device does not know, or a setting it does not reproduce, raises (it is not ignored): the
     HelixFilter eDepAvg / mass / slope-significance cuts in a configured set, the TimeClusterFilter plane cuts, and
-    a KalSeedFilter fitdirection stock does not know (Offline #2208)."""
+    a KalSeedFilter fitdirection stock does not know (Offline #2208). The framework keys (module_type, module_label)
+    are not filter settings."""
     pytest.importorskip("jax")
     import jax.numpy as jnp
     from trigger.device import paths
@@ -1185,10 +1188,11 @@ def test_filter_settings_not_on_the_device_are_errors():
                              "negHelicitySelection": neg})
     with pytest.raises(ValueError, match="unknown configuration keys"):
         paths.check("hs", {"posHelicitySelection": {"configured": False}, "negHelicitySelection": neg, "maxNHelices": 2})
-    paths.check("hs", {"module_type": "HelixFilter", "helixSeedCollection": "H", "posHelicitySelection": neg,
-                       "negHelicitySelection": neg, "useTrackerStatus": True, "minNHelices": 1})
+    paths.check("hs", {"module_type": "HelixFilter", "module_label": "HSF", "helixSeedCollection": "H",
+                       "posHelicitySelection": neg, "negHelicitySelection": neg, "useTrackerStatus": True,
+                       "minNHelices": 1})
     tc = {"valid": jnp.ones((1, 2), bool), "nsh": jnp.array([[10, 20]])}
-    assert np.asarray(paths.tc_pass(tc, {"minNStrawHits": 15})).tolist() == [True]
+    assert np.asarray(paths.tc_pass(tc, {"minNStrawHits": 15, "module_label": "TCF"})).tolist() == [True]
     for cfg in ({"minNStrawHits": 15, "minNPlanes": 4}, {"minNStrawHits": 15, "minPlaneSpan": 2},
                 {"minNStrawHits": 15, "noFilter": True}, {"minNStrawHits": 15, "minNStrawHit": 3}):
         with pytest.raises(ValueError):
@@ -1196,13 +1200,25 @@ def test_filter_settings_not_on_the_device_are_errors():
     cut = {"fitparticle": 11, "fitdirection": "downstream", "minMomentum": 70, "maxMomentum": 200, "minTanDip": 0.5,
            "maxTanDip": 1.5, "minD0": -200, "maxD0": 200, "minNStrawHits": 15}
     ev = jnp.arange(1, 2)
-    assert np.asarray(paths.kalseed_pass(h, {"KalSeedCuts": [cut]}, 0.0, 1.0, ev, 3)).tolist() == [True]
+    ks = {"module_type": "KalSeedFilter", "module_label": "KSF", "KalSeedCuts": [cut]}
+    assert np.asarray(paths.kalseed_pass(h, ks, 0.0, 1.0, ev, 3)).tolist() == [True]
     with pytest.raises(ValueError, match="unknown fitdirection"):
-        paths.kalseed_pass(h, {"KalSeedCuts": [{**cut, "fitdirection": "Downstream"}]}, 0.0, 1.0, ev, 3)
-    with pytest.raises(ValueError, match="without fitdirection"):
-        paths.kalseed_pass(h, {"KalSeedCuts": [{k: v for k, v in cut.items() if k != "fitdirection"}]}, 0.0, 1.0, ev, 3)
+        paths.check("ks", {"KalSeedCuts": [{**cut, "fitdirection": "Downstream"}]})
     with pytest.raises(ValueError, match="unknown configuration keys"):
         paths.check("ks", {"KalSeedCuts": [{**cut, "maxMomErrr": 1.0}]})
+    # settings neither KalSeedFilter of the device applies: planning errors (paths.check)
+    for bad in ({"momSurface": "TT_Front"}, {"noFilter": True}, {"KalSeedCuts": [{**cut, "minNStereo": 2}]},
+                {"KalSeedCuts": [{**cut, "seedFitFlag": ["SeedOK", "KalmanOK"]}]}):
+        with pytest.raises(ValueError, match="does not apply"):
+            paths.check("ks", {"KalSeedCuts": [cut], **bad})
+    # settings only the response layer cannot apply (the kalfit port does): check_ks_response, at planning too
+    nodir = {k: v for k, v in cut.items() if k != "fitdirection"}
+    for bad in ({"minNTrks": 2}, {"KalSeedCuts": [nodir]}, {"KalSeedCuts": [{**cut, "requireCaloCluster": True}]}):
+        paths.check("ks", {"KalSeedCuts": [cut], **bad})
+        with pytest.raises(ValueError, match="response layer does not apply"):
+            paths.check_ks_response({"KalSeedCuts": [cut], **bad})
+    with pytest.raises(ValueError, match="without fitdirection"):
+        paths.kalseed_pass(h, {"KalSeedCuts": [nodir]}, 0.0, 1.0, ev, 3)
 
 
 OTHER_MENU = """
@@ -1236,25 +1252,169 @@ def test_menu_filters_the_device_does_not_evaluate_are_unsupported():
     assert dp["tpr_C"]["unsupported"] == ["PrescaleEvent"]
 
 
+def _replay_menu(rec, names, edit=None):
+    """A replay-style menu of the menu record's paths, as `config_dumper -P` writes it (module_label and module_type
+    in every module table), with a PrescaleEvent first in every path; edit(label, table) may change a table."""
+    import copy
+    prod, filt = {}, {}
+    for lbl, t in rec["modules"].items():
+        t = {**copy.deepcopy(t), "module_label": lbl}
+        if edit is not None:
+            edit(lbl, t)
+        (filt if t["module_type"].endswith("Filter") else prod)[lbl] = t
+    phys = {"producers": prod, "filters": filt, "trigger_paths": []}
+    for i, name in enumerate(names):
+        ps = name + "PS"
+        filt[ps] = {"module_type": "PrescaleEvent", "module_label": ps,
+                    "eventModeConfig": [{"eventMode": "OnSpill", "prescale": 1},
+                                        {"eventMode": "OffSpill", "prescale": 1}]}
+        phys[name] = [ps, *rec["paths"][name]]
+        phys["trigger_paths"].append(f"{100 + i}:{name}")
+    return {"physics": phys}
+
+
+TPR_ROWS = ["tpr_HlxDe_30p_IPA", "tpr_HlxDe_30p_IPAPhi", "tpr_HlxDe_70m50p", "tpr_HlxUe_50m30p", "tpr_TrkDe_50_D0200",
+            "tpr_TrkDe_80m70p", "tpr_TrkDe_80m70p_D0200"]
+APR_ROWS = ["apr_Hlx_30", "apr_Hlx_50", "apr_TrkDe_50_D0200", "apr_TrkDe_70", "apr_TrkDe_70_D0200", "apr_TrkDe_75",
+            "apr_TrkDe_75_D0200", "apr_TrkDe_75m70p", "apr_TrkDe_75m70p_D0200", "apr_TrkDe_80m70p",
+            "apr_TrkDe_80m70p_D0200", "apr_TrkUe_80m70p"]
+
+
+def test_replay_menus_keep_their_tracker_paths():
+    """config_dumper -P writes module_label in every module table: every device check accepts the framework keys.
+    On the menu the shipped response rows were measured with (data/response_menu_v13_41.json, the trigger menu of
+    the Offline v13_41 production digis) as a replay menu, every filter and apr finder check passes and no path is
+    unsupported; the two-track apr paths (minNHelices 2, minNTrks 2) are the only KalSeedFilters the response layer
+    cannot apply."""
+    pytest.importorskip("jax")
+    from trigger.device import aprhelix, paths, response
+    rec = response.measured_menu(response.MEASURED_MENU)
+    names = sorted(rec["paths"])
+    assert len(names) == 32 and set(TPR_ROWS + APR_ROWS) <= set(names)
+    cfg = _replay_menu(rec, names)
+    mods = {**cfg["physics"]["producers"], **cfg["physics"]["filters"]}
+    dp = menu.device_paths(cfg)
+    assert sorted(dp) == names
+    two = {"apr_TwoTrkDe_50", "apr_TwoTrkDe_80m70p_D0200"}
+    for name in names:
+        assert dp[name]["unsupported"] == [], name
+        assert dp[name]["min_helices"] == (2 if name in two else 1), name
+        for role, lbl, fc in dp[name]["filters"]:
+            assert fc["module_label"] == lbl
+            paths.check(role, fc)
+            if role == "ks" and name not in two:
+                paths.check_ks_response(fc)
+    s = aprhelix.settings(mods["TrigAprHelixFinder"])
+    assert (s["maxcand"], s["accept"], s["tgtsig"]) == (1, 0, 0)          # the v13_41 menu: the #2038 defaults
+    aprhelix.merge_settings(mods["TrigAprHelixMerger"])
+
+
+def test_planning_skips_a_path_before_its_stages(monkeypatch):
+    """A path whose filter fails a check is skipped before its stages are set up, and a path skipped after its
+    layout (a KalSeedFilter the response layer cannot apply) leaves no stage behind: the mpr finder of the only mpr
+    path is not run. The other row paths of the replay menu are planned or skipped for their own reasons."""
+    pytest.importorskip("jax")
+    from trigger.device import chain, response
+    monkeypatch.setattr(chain.hits, "device_conditions", lambda cond: ({}, ()))
+    monkeypatch.setattr(chain.helix, "face_z", lambda cond: np.zeros(72, np.float32))
+    monkeypatch.setattr(chain.mva, "load", lambda path: None)
+    rec = response.measured_menu(response.MEASURED_MENU)
+    names = sorted(rec["paths"])
+    mp = "mpr_TrkDe_80m70p_D0200"
+    ch = chain.Chain(_replay_menu(rec, names), None, "w.xml", mpr=True)
+    assert set(TPR_ROWS + APR_ROWS + [mp]) <= set(ch.plan) and set(ch.mprs) == {"TrigRobustMultiHelixFinder"}
+    assert sorted(n for n in names if n not in ch.plan) == sorted(
+        [n for n in names if n.startswith("cpr_")] + ["apr_TwoTrkDe_50", "apr_TwoTrkDe_80m70p_D0200", "apr_proton"])
+    assert all("opt-in" in ch.skipped[n][0] for n in names if n.startswith("cpr_"))
+    assert "proton" in ch.skipped["apr_proton"][0]
+    assert ch.response_stale == {}
+
+    def unknown(lbl, t):                                   # an unknown key: skipped before the layout
+        if lbl == "MprTrkDe80m70pD0200HSFilter":
+            t["maxNHelicez"] = 1
+    ch = chain.Chain(_replay_menu(rec, names, unknown), None, "w.xml", mpr=True)
+    assert mp not in ch.plan and "maxNHelicez" in ch.skipped[mp][0] and ch.mprs == {}
+
+    def two_tracks(lbl, t):                                # the response layer: skipped after the layout
+        if lbl == "MprTrkDe80m70pD0200KSFilter":
+            t["minNTrks"] = 2
+    ch = chain.Chain(_replay_menu(rec, names, two_tracks), None, "w.xml", mpr=True)
+    assert mp not in ch.plan and "minNTrks" in ch.skipped[mp][0] and ch.mprs == {}
+    assert set(TPR_ROWS + APR_ROWS) <= set(ch.plan)
+
+
 def test_stale_response_rows_are_reported():
-    """The shipped rows measured before mu2e-trig-config v8_15_00 (#198) record the path definition they were
-    measured with; `stale` reports them against the new definition and not against the old one; a re-measured row
-    drops the record."""
+    """The shipped rows name the menu they were measured with; `stale` reports a path whose modules or settings
+    differ from it: the mu2e-trig-config v8_15_00 changes (#198) and Run 1A finder and filter settings, not the
+    measured menu itself. A re-measured row drops the record."""
     from trigger.device import response
-    ce = response.load("ce")
-    hs = lambda lbl, pos, neg: [("hs", lbl, {"posHelicitySelection": {"configured": True, "minMomentum": pos},
-                                             "negHelicitySelection": {"configured": True, "minMomentum": neg}})]
-    old = {"apr_Hlx_30": [("tc", "AprHlx50TCFilter", {}), ("hs", "AprHlx50HSFilter", {})],
-           "apr_TrkDe_75_D0200": [("tc", "AprTrkDe75D0200TCFilter", {}), ("hs", "AprTrkDe75HSFilter", {})],
-           "apr_TrkUe_80m70p": hs("AprTrkUe80m70pHSFilter", 80, 70)}
-    new = {"apr_Hlx_30": [("tc", "AprHlx30TCFilter", {}), ("hs", "AprHlx30HSFilter", {})],
-           "apr_TrkDe_75_D0200": [("tc", "AprTrkDe75D0200TCFilter", {}), ("hs", "AprTrkDe75D0200HSFilter", {})],
-           "apr_TrkUe_80m70p": hs("AprTrkUe80m70pHSFilter", 70, 80)}
-    for name in old:
-        assert response.stale(ce[name], old[name]) is None
-        assert "v8_15_00" in response.stale(ce[name], new[name])
-    assert response.stale(ce["apr_TrkDe_80m70p"], new["apr_TrkUe_80m70p"]) is None      # no record: current
-    assert response.stale(None, []) is None
+    ce, rpc = response.load("ce"), response.load("rpc")
+    rec = response.measured_menu(response.MEASURED_MENU)
+    assert all(r.get("measured_with") == response.MEASURED_MENU for d in (ce, rpc) for r in d.values())
+    mods = dict(rec["modules"])
+    for name in rec["paths"]:
+        assert response.stale(name, ce[name], rec["paths"][name], mods) is None, name
+    # #198: apr_Hlx_30 runs the AprHlx30 filters, apr_TrkUe_80m70p swaps its helicity cuts
+    hlx30 = [{"AprHlx50TCFilter": "AprHlx30TCFilter", "AprHlx50HSFilter": "AprHlx30HSFilter"}.get(l, l)
+             for l in rec["paths"]["apr_Hlx_30"]]
+    m30 = {**mods, "AprHlx30TCFilter": mods["AprHlx50TCFilter"], "AprHlx30HSFilter": mods["AprHlx50HSFilter"]}
+    why = response.stale("apr_Hlx_30", ce["apr_Hlx_30"], hlx30, m30)
+    assert "TimeClusterFilter AprHlx30TCFilter (measured with AprHlx50TCFilter)" in why and "v8_15_00" in why
+    hs = mods["AprTrkUe80m70pHSFilter"]
+    swap = {**hs, "posHelicitySelection": {**hs["posHelicitySelection"], "minMomentum": 70},
+            "negHelicitySelection": {**hs["negHelicitySelection"], "minMomentum": 80}}
+    why = response.stale("apr_TrkUe_80m70p", rpc["apr_TrkUe_80m70p"], rec["paths"]["apr_TrkUe_80m70p"],
+                         {**mods, "AprTrkUe80m70pHSFilter": swap})
+    assert "AprTrkUe80m70pHSFilter.posHelicitySelection.minMomentum 70 (measured with 80)" in why
+    # Run 1A: the finder options of Offline #2038 and the time-cluster straw-hit minimum
+    ahf = {**mods["TrigAprHelixFinder"], "maxHelixCandidates": 3, "acceptHelixStrawHits": 20}
+    tcf = {**mods["AprTrkDe80m70pTCFilter"], "minNStrawHits": 10}
+    why = response.stale("apr_TrkDe_80m70p", ce["apr_TrkDe_80m70p"], rec["paths"]["apr_TrkDe_80m70p"],
+                         {**mods, "TrigAprHelixFinder": ahf, "AprTrkDe80m70pTCFilter": tcf})
+    assert "TrigAprHelixFinder.maxHelixCandidates 3 (measured with not set)" in why
+    assert "AprTrkDe80m70pTCFilter.minNStrawHits 10 (measured with 15)" in why
+    # tags, labels and diagnostics are not settings
+    tagged = {**mods["TrigAprHelixFinder"], "diagLevel": 3, "chCollLabel": "OtherPH", "module_label": "X"}
+    assert response.stale("apr_TrkDe_80m70p", ce["apr_TrkDe_80m70p"], rec["paths"]["apr_TrkDe_80m70p"],
+                          {**mods, "TrigAprHelixFinder": tagged}) is None
+    assert response.stale("apr_X", {"ks": 0.9}, [], {}) is None                    # no record: current
     acc = {"apr_Hlx_30": {"1d": np.array([[50, 100], [180, 200]], float), "helix": True}}
     out = response.binned_rows(acc, [0.0, 20.0, 1000.0], [0.0, 1e6], 10, {"apr_Hlx_30": ce["apr_Hlx_30"]})
     assert "measured_with" not in out["apr_Hlx_30"] and "stale" not in out["apr_Hlx_30"]
+
+
+REPLAY_MENU = os.environ.get("TRIGGER_DEVICE_MENU")          # replay.fcl of trigger/replay.py
+REPLAY_DUMP = os.environ.get("TRIGGER_DEVICE_DUMP")          # its trgdump.root (StrawHitTableDumper, tree trigph)
+REPLAY_MVA = os.environ.get("TRIGGER_TC_MVA")                # TimeCluster.weights.xml
+RUN2_TRACKER = TPR_ROWS + APR_ROWS + ["apr_TC", "apr_TC_calo", "cst_TimeCluster"]
+
+
+@pytest.mark.skipif(not (REPLAY_MENU and REPLAY_DUMP and REPLAY_MVA),
+                    reason="TRIGGER_DEVICE_MENU / TRIGGER_DEVICE_DUMP / TRIGGER_TC_MVA")
+def test_replay_menu_plans_its_tracker_paths_and_decides_with_skipped_paths():
+    """A real replay menu (module_label in every table): no tracker path is skipped by a filter check and the
+    tracker paths are planned; with a path of the only mpr finder and of the only Ue tpr merger skipped by an
+    unknown key, the chain (mpr, tpr_helix, deltafinder) decides a batch without their stages."""
+    pytest.importorskip("jax")
+    pytest.importorskip("trkfastsim")
+    from trigger.device import chain, run
+    cfg = menu.parse_fcl(Path(REPLAY_MENU).read_text())
+    cond = run.conditions(REPLAY_DUMP, "trigph")
+    ch = chain.Chain(cfg, cond, REPLAY_MVA)
+    by_check = {n: r for n, r in ch.skipped.items()
+                if any(x.split(": ", 1)[-1].startswith(("device ", "KalSeedFilter: ")) for x in r)}
+    assert by_check == {}, by_check
+    present = [n for n in RUN2_TRACKER if n in cfg["physics"]]
+    assert present and all(n in ch.plan for n in present), {n: ch.skipped.get(n) for n in present}
+    filt = cfg["physics"]["filters"]
+    skip = {"mpr_TrkDe_80m70p_D0200": "MprTrkDe80m70pD0200HSFilter", "tpr_HlxUe_50m30p": "TprHlxUe50m30pHSFilter"}
+    for lbl in skip.values():
+        filt[lbl]["maxNHelicez"] = 1
+    ch = chain.Chain(cfg, cond, REPLAY_MVA, mpr=True, deltafinder=True, tpr_helix=True)
+    for name in skip:
+        assert name not in ch.plan and "maxNHelicez" in ch.skipped[name][0]
+    assert ch.mprs == {} and all(p.get("rhf") in ch.rhfs for p in ch.plan.values() if p.get("rhf"))
+    keys, ev, _ = run.load_dump(REPLAY_DUMP, "trigph")
+    _, n, b = next(run.batches(keys, ev, 16, 64))
+    out, aux, diag = ch.decide(b)
+    assert set(out) == set(ch.plan) and not set(skip) & set(out)

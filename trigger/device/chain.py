@@ -126,6 +126,7 @@ class Chain:
         # best time cluster of the path's producer, applied to the path's own device decision (then hs/ks are not used)
         self.response = response or {}
         self.salt = salt
+        self.kalfit = bool(kalfit)               # read when the paths are planned (_kf_path)
         # stage settings, shared between paths that use the same producer
         self.sh = hits.sh_settings(self.mods["TrigMakeSH"])
         self.ph = hits.ph_settings(self.mods["TrigMakePH"])
@@ -179,10 +180,14 @@ class Chain:
                                    "filters": [(t_, lbl, cf) for t_, lbl, cf in o["filters"] if t_ != "PrescaleEvent"]}
             else:
                 self.skipped[name] = ["no TimeClusterFilter with a device time-cluster producer"]
-        # response rows measured under another definition of their path (response.stale): recorded, still applied
+        self._prune_stages()
+        # response rows measured under another definition of their path (response.stale): recorded, still applied;
+        # paths disabled by their prescale are not reported
         self.response_stale = {}
         for name, p in sorted(self.plan.items()):
-            why = response_mod.stale(self.response.get(name), p.get("filters", []))
+            if p["family"] == "disabled":
+                continue
+            why = response_mod.stale(name, self.response.get(name), phys.get(name, []), self.mods)
             if why:
                 self.response_stale[name] = why
         if self.response_stale:
@@ -260,16 +265,11 @@ class Chain:
         from .bfield import BZ0
         tabs = None
         for name, p in sorted(self.plan.items()):
-            fam = p.get("family")
-            key = KF_FAMILY_KEY.get(fam)
-            if key is None or not p.get(key) or not p.get("ksf"):
+            if not self._kf_path(p):
                 continue
+            key = KF_FAMILY_KEY[p["family"]]
             ks = [(lbl, fc) for role, lbl, fc in p["filters"] if role == "ks"]
-            if not ks:
-                continue
             fset = kinkal.filter_settings(ks[0][1])
-            if fset["collections"] != [p["ksf"]]:
-                continue
             if p["ksf"] not in self.kf:
                 if tabs is None:
                     tabs = kinkal.Fitter.tables(self.cfg, maps, geom, cond, calogeom.build(), BZ0)
@@ -366,20 +366,54 @@ class Chain:
         return out, aux, diag
 
     def _plan_tracker(self, name, p, ps):
-        """Plan entry of a path with a TimeClusterFilter (tpr, apr, cst), or the reason it is skipped. A filter setting
-        the device does not reproduce, or a key it does not know (paths.check), skips the path with that reason; a
-        path skipped for another reason keeps its own."""
-        err = None
+        """Plan entry of a path with a TimeClusterFilter (tpr, apr, cst), or the reason it is skipped. The filter
+        checks run first: a setting the device does not reproduce, or a key it does not know (paths.check), skips the
+        path before any of its stages is set up. A KalSeedFilter the response layer cannot apply
+        (paths.check_ks_response) skips the path unless the kalfit port fits it; the stages only that path read are
+        dropped (_prune_stages)."""
         for role, lbl, fc in p["filters"]:
             try:
                 paths.check(role, fc)
             except ValueError as e:
-                err = [f"{lbl}: {e}"]
-                break
+                self.skipped[name] = [f"{lbl}: {e}"]
+                return
         self._plan_tracker_layout(name, p, ps)
-        if err is not None and name in self.plan:
-            del self.plan[name]
-            self.skipped[name] = err
+        q = self.plan.get(name)
+        if q is None or self._kf_path(q):
+            return
+        for role, lbl, fc in p["filters"]:
+            if role == "ks":
+                try:
+                    paths.check_ks_response(fc)
+                except ValueError as e:
+                    del self.plan[name]
+                    self.skipped[name] = [f"{lbl}: {e}"]
+                    return
+
+    def _kf_path(self, p):
+        """Whether the kalfit option fits the KalSeeds of the planned path p on the device (its KalSeedFilter is then
+        the port, not the response layer)."""
+        key = KF_FAMILY_KEY.get(p.get("family"))
+        if not self.kalfit or key is None or not p.get(key) or not p.get("ksf"):
+            return False
+        ks = [fc for role, _, fc in p["filters"] if role == "ks"]
+        if not ks:
+            return False
+        try:
+            return kinkal.filter_settings(ks[0])["collections"] == [p["ksf"]]
+        except (KeyError, ValueError):
+            return False
+
+    def _prune_stages(self):
+        """Drop the stage settings that no planned path reads (a path skipped after its layout was set up), so the
+        device stages run only for planned paths."""
+        used = lambda key: {p.get(key) for p in self.plan.values()}
+        self.ahfs = {k: v for k, v in self.ahfs.items() if k in used("ahf")}
+        self.rhfs = {k: v for k, v in self.rhfs.items() if k in used("rhf")}
+        self.chfs = {k: v for k, v in self.chfs.items() if k in used("chf")}
+        self.mprs = {k: v for k, v in self.mprs.items() if k in used("mpr")}
+        cst = {p["tc"] for p in self.plan.values() if p["family"] == "cst"}
+        self.stc = {k: v for k, v in self.stc.items() if k in cst}
 
     def _plan_tracker_layout(self, name, p, ps):
         phys = self.cfg["physics"]

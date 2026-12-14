@@ -1,5 +1,6 @@
 """Device AgnosticHelixFinder and MergeHelices (UseCalo) on synthetic events against the literal transcriptions of
 the stock modules (tests/agnostic_helix_reference.py, tests/merge_helices_reference.py), in both precisions."""
+import functools
 from pathlib import Path
 import math
 import sys
@@ -85,9 +86,18 @@ def _event(rng, kind):
     elif kind == "offset":            # Run 1A: |d0| > targetRefitSigma, short: the target refit of the best candidate
         a, pa = track(planes=range(30, 14, -1), d0=(150, 250), nsh=1)
         tcs.append({"hits": a + noise(3), "calo": calo(pa) if rng.random() < 0.5 else -1})
-    elif kind == "gap":               # a large z gap between the hits of one track (resolveGapAlias)
+    elif kind in ("gap", "gapcalo"):  # a large z gap between the hits of one track (resolveGapAlias)
         a, pa = track(planes=[*range(35, 27, -1), *range(12, 4, -1)], nsh=1)
-        tcs.append({"hits": a + noise(3), "calo": -1})
+        tcs.append({"hits": a + noise(3), "calo": calo(pa) if kind == "gapcalo" else -1})
+    elif kind in ("alias", "aliascalo"):  # a short near segment far from the rest: the phi-z winding across the gap
+        lam = rng.choice([-1, 1]) * rng.uniform(130, 190)
+        a, pa = track(planes=[*range(35, 31, -1), *range(14, 2, -1)], lam=lam, nsh=1)
+        tcs.append({"hits": a + noise(2), "calo": calo(pa) if kind == "aliascalo" else -1})
+    elif kind in ("mixed", "mixed_rev"):  # a short track below acceptHelixStrawHits and a long one above it
+        lo, hi = (range(35, 23, -1), range(20, 2, -1)) if kind == "mixed" else (range(14, 2, -1), range(35, 17, -1))
+        a, pa = track(planes=lo, nsh=1)
+        b, _ = track(planes=hi, nsh=2)
+        tcs.append({"hits": a + b + noise(3), "calo": -1})
     elif kind == "two":               # two helices in one (not intense) time cluster: a second findHelix
         a, pa = track(planes=range(35, 11, -1))
         b, _ = track(planes=range(30, 6, -1))
@@ -162,9 +172,9 @@ def _events():
     return [_event(rng, k) for k in kinds]
 
 
-def _compare(evs, cfg, precision):
-    """The device seeds and merged seeds of the events against the transcriptions with the finder table cfg; returns
-    (transcription diag, seeds, seeds removed by the merge)."""
+def _compare(evs, cfg, precision, diag=None):
+    """The device seeds and merged seeds of the events (at most E) against the transcriptions with the finder table
+    cfg; returns (transcription diag, added to `diag` if given, seeds, seeds removed by the merge)."""
     jax = pytest.importorskip("jax")
     import agnostic_helix_reference as R
     import merge_helices_reference as MR
@@ -179,7 +189,8 @@ def _compare(evs, cfg, precision):
     mg = jax.device_get(jax.jit(lambda x: aprhelix.merge(x, H, ms, fz))(sd))
     sd = jax.device_get(sd)
     assert sd["t0"].dtype == ft and sd["rcent"].dtype == ft
-    diag, nseeds, nmerged = {}, 0, 0
+    diag = {} if diag is None else diag
+    nseeds, nmerged = 0, 0
     mcfg = {**MERGER}
     for e, (hs, tcs, cls) in enumerate(evs):
         rh = _ref_hits(hs)
@@ -228,10 +239,45 @@ def test_apr_helices_match_the_transcription(precision):
     assert "candidates" not in diag and "target_refits" not in diag, diag    # the defaults: the v13_41_01 search
 
 
-def _events_1a():
+# the transcription counters of the Run 1A branches that change seeds: a target refit taken, the K-th candidate
+# triggering saveCandidates, a straw-hit tie between candidates, an early accept after earlier candidates; with the
+# alias test, an alias shift applied and an alias fit with a calo cluster
+NEED_1A = ("target_refits_taken", "candidates_full", "candidate_ties", "accept_after_candidates")
+NEED_ALIAS = ("alias_changed", "alias_tested_calo")
+DRAW_KINDS = ("mixed", "mixed_rev", "offset", "short", "alias", "aliascalo", "gapcalo", "gap")
+MAX_DRAWS = 400
+
+
+@functools.lru_cache(maxsize=None)
+def _events_1a(alias):
+    """A fixed sample, then synthetic events drawn from DRAW_KINDS (fixed seed), each kept when it reaches a counter
+    of NEED_1A (and NEED_ALIAS with the alias test) that is still at zero in the transcription, until all are reached
+    or MAX_DRAWS draws; at most 2 E events. Returns (events, the counters still at zero)."""
+    import agnostic_helix_reference as R
+    rs = R.settings({**AHF_1A, "minAliasGap": alias})
+    need = NEED_1A + (NEED_ALIAS if alias > 0 else ())
     rng = np.random.default_rng(11)
     kinds = ["short", "offset", "two", "short", "offset", "one", "gap", "offset", "short", "edep"]
-    return [_event(rng, k) for k in kinds]
+    evs, diag = [_event(rng, k) for k in kinds], {}
+
+    def run(ev):
+        d = {}
+        R.agnostic_helices(_ref_hits(ev[0]), ev[1], _ref_cc(ev[2]), rs, d)
+        return d
+
+    for ev in evs:
+        for k, v in run(ev).items():
+            diag[k] = diag.get(k, 0) + v
+    for i in range(MAX_DRAWS):
+        if all(diag.get(k, 0) > 0 for k in need) or len(evs) >= 2 * E:
+            break
+        ev = _event(rng, DRAW_KINDS[i % len(DRAW_KINDS)])
+        d = run(ev)
+        if any(diag.get(k, 0) == 0 and d.get(k, 0) > 0 for k in need):
+            evs.append(ev)
+            for k, v in d.items():
+                diag[k] = diag.get(k, 0) + v
+    return evs, tuple(k for k in need if diag.get(k, 0) == 0)
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
@@ -239,14 +285,18 @@ def _events_1a():
 def test_run1a_options_match_the_transcription(precision, alias):
     """Offline #2038 with the Run 1A table (mu2e-trig-config v8_16_00): best of three candidates, the early accept
     at 20 straw hits, the target refit with its dphi/dz scan, and (alias > 0) resolveGapAlias; the device seeds and
-    merged seeds equal the transcription's in both precisions. The sample has candidates saved when the search ends
-    and when three are kept, tracks accepted at once, and target refits of off-target candidates."""
-    diag, nseeds, _ = _compare(_events_1a(), {**AHF_1A, "minAliasGap": alias}, precision)
+    merged seeds equal the transcription's in both precisions, on events that reach every branch that changes a
+    seed (NEED_1A, NEED_ALIAS)."""
+    evs, missing = _events_1a(alias)
+    assert missing == (), missing
+    cfg = {**AHF_1A, "minAliasGap": alias}
+    diag, nseeds = {}, 0
+    for lo in range(0, len(evs), E):
+        _, n, _ = _compare(evs[lo:lo + E], cfg, precision, diag)
+        nseeds += n
     assert nseeds >= 6, (nseeds, diag)
-    for key in ("candidates", "target_refits"):
+    for key in ("candidates", "target_refits") + NEED_1A + (NEED_ALIAS if alias > 0 else ()):
         assert diag.get(key, 0) > 0, (key, diag)
-    if alias > 0:
-        assert diag.get("alias_tested", 0) > 0, diag
 
 
 def test_settings_reject_unsupported():
@@ -266,7 +316,7 @@ def test_settings_reject_unknown_keys():
     v13_52_00 keys are accepted."""
     pytest.importorskip("jax")
     from trigger.device import aprhelix
-    s = aprhelix.settings({**AHF_1A, "diagLevel": 0, "doTiming": 0, "chCollLabel": "TrigFlagPH",
+    s = aprhelix.settings({**AHF_1A, "diagLevel": 0, "doTiming": 0, "chCollLabel": "TrigFlagPH", "module_label": "AHF",
                            "tcCollLabel": "TrigTZClusterFinder", "ccCollLabel": "CaloClusterFast",
                            "diagPlugin": {"tool_type": "AgnosticHelixFinderDiag"}, "module_type": "AgnosticHelixFinder",
                            "maxSeedCircleHits": -1, "timeoutMs": 0})
@@ -275,7 +325,8 @@ def test_settings_reject_unknown_keys():
     assert (d["maxcand"], d["accept"], d["aliasgap"], d["tgtsig"]) == (1, 0, 0, 0)
     with pytest.raises(ValueError, match="unknown configuration keys maxHelixCandidatez"):
         aprhelix.settings({**AHF, "maxHelixCandidatez": 3})
-    aprhelix.merge_settings({**MERGER, "module_type": "MergeHelices", "debugLevel": 0, "UseCalo": True,
+    aprhelix.merge_settings({**MERGER, "module_type": "MergeHelices", "module_label": "M",
+                             "debugLevel": 0, "UseCalo": True,
                              "SelectBest": True, "BadHitFlags": ["Outlier"], "HelixFinders": ["TrigAprHelixFinder"]})
     with pytest.raises(ValueError, match="unknown configuration keys"):
         aprhelix.merge_settings({**MERGER, "scaleZphi": 1.0})

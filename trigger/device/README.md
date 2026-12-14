@@ -32,12 +32,16 @@ compact approximation. The tpr paths are exact up to the HelixFilter with `Chain
 `deltafinder=True`).
 
 A filter setting the device does not reproduce, or a filter key it does not know (the filter configurations of Offline
-v13_52_00, SimJob MDC2025bj), is an error, not a silent pass (`paths.check`): the chain skips the path and records the
-reason in `skipped`. This covers the HelixFilter eDepAvg, mass and slope-significance cuts in a configured cut set
-(Offline #2055 / #2057), `requireCaloCluster` or another `helixFitFlag` there, the TimeClusterFilter plane cuts, and a
-KalSeedFilter `fitdirection` other than `downstream` / `upstream` (Offline #2208). A filter module the device does not
-evaluate in a path (`MultiHelixFilter`, `StrawHitFilter`, `RandomEventPrescale` of Offline #2210), or a second
-`PrescaleEvent`, makes the path unsupported; a path of a `PrescaleEvent` alone (`minBias_unbiased`) is evaluated.
+v13_52_00, SimJob MDC2025bj), is an error, not a silent pass (`paths.check`): the chain skips the path when it plans
+it, before any of its stages is set up, and records the reason in `skipped`. This covers the HelixFilter eDepAvg, mass
+and slope-significance cuts in a configured cut set (Offline #2055 / #2057), `requireCaloCluster` or another
+`helixFitFlag` there, the TimeClusterFilter plane cuts, a KalSeedFilter `fitdirection` other than `downstream` /
+`upstream` (Offline #2208), and the KalSeedFilter settings the response layer cannot apply on the paths it serves
+(`minNTrks` other than 1, a cut set without `fitdirection` or `fitparticle`, `requireCaloCluster`). The framework keys
+(`module_type`, and `module_label`, which `config_dumper -P` writes in every module table of a replay menu) are
+accepted by every check (`menu.FRAMEWORK_KEYS`). A filter module the device does not evaluate in a path
+(`MultiHelixFilter`, `StrawHitFilter`, `RandomEventPrescale` of Offline #2210), or a second `PrescaleEvent`, makes the
+path unsupported; a path of a `PrescaleEvent` alone (`minBias_unbiased`) is evaluated.
 
 ### Background flags (DeltaFinder)
 
@@ -494,14 +498,17 @@ decisions used without the table.
 Development runs (inputs of `response`, `response-binned` and trigcal) use `--response none`; `response` and
 `response-binned` refuse a decide output with a response layer.
 
-**Stale rows.** The shipped factors were measured on stock replays of menus older than mu2e-trig-config v8_15_00. A row
-whose path has changed since records the definition it was measured with (`measured_with`: filter labels and cut
-values) and what changed (`stale`): `apr_Hlx_30` (now its own AprHlx30 time-cluster and helix filters, it ran the
-apr_Hlx_50 ones), `apr_TrkDe_75_D0200` (its own helix filter) and `apr_TrkUe_80m70p` (helicity cuts swapped: 70 MeV/c
-positive, 80 negative), mu2e-trig-config #198; `apr_proton` (split into `apr_proton_p150` / `p250` / `p335`, #191; not
-on the device). The chain compares the record with the menu it runs, still applies the row, warns, and lists the paths
-in `response_stale` (also in the decide output); on an older menu nothing is reported. These rows are to be re-measured
-from stock replays of a v8_15_00 or later menu; a row built by `response-binned` drops the record.
+**Stale rows.** Every shipped row names the menu it was measured with (`measured_with`): `data/response_menu_v13_41.json`
+holds the module tables of the rows' paths in the stock replays of the Offline v13_41 production digis. The chain
+compares that record with the path in the menu it runs (`response.stale`): a module of another label, or any setting
+that differs (filter cuts, finder, hit and fit settings; not collection tags, labels or diagnostics), is reported. It
+still applies the row, warns, and lists the paths in `response_stale` (also in the decide output); paths disabled by
+their prescale are not reported. Known changes are noted in the rows (`stale`): `apr_Hlx_30` (now its own AprHlx30
+time-cluster and helix filters, it ran the apr_Hlx_50 ones), `apr_TrkDe_75_D0200` (its own helix filter) and
+`apr_TrkUe_80m70p` (helicity cuts swapped: 70 MeV/c positive, 80 negative), mu2e-trig-config #198; `apr_proton` (split
+into `apr_proton_p150` / `p250` / `p335`, #191; not on the device). A Run 1A menu (finder options of Offline #2038,
+time-cluster straw-hit minima of 10 instead of 15) is reported for every apr path. Reported rows are to be re-measured
+from stock replays of the menu in use; a row built by `response-binned` drops the record.
 
 ```bash
 # development shards: device decisions, then the response layer from the stock replay of the same shards

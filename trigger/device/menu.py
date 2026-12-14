@@ -93,6 +93,17 @@ def parse_fcl(text):
     return out
 
 
+# keys of a module table that are not module settings: art reads module_type (and, for producers and filters,
+# errorOnFailureToPut), and config_dumper -P adds module_label to every module table (the replay menus). Every device
+# check of a module's keys accepts them (`unknown_keys`).
+FRAMEWORK_KEYS = frozenset(('module_type', 'module_label', 'errorOnFailureToPut'))
+
+
+def unknown_keys(table, known):
+    """The keys of a module (or nested) table outside `known` and the framework keys, sorted."""
+    return sorted(set(table) - set(known) - FRAMEWORK_KEYS)
+
+
 # module types the device evaluates, by role in a path
 ROLES = {'TimeClusterFilter': 'tc', 'HelixFilter': 'hs', 'KalSeedFilter': 'ks', 'DigiFilter': 'sd'}
 PATTERN_RECOGNITION = {'TimeClusterFinder': 'tpr', 'TZClusterFinder': 'apr', 'SimpleTimeCluster': 'cst',
