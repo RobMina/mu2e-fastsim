@@ -119,11 +119,20 @@ F = np.float32
 CAL, HV = 0, 1                                        # StrawEnd::cal, StrawEnd::hv
 
 
-def combo_hit(srep, sid, straw, tdc, tot, energy, pbtOffset, tdcLSB, totLSB):
+def calibrateTimes(tdc, tdcLSB, electronicsTimeDelay, panel, straw):
+    """StrawResponse::calibrateTimes for one end: tdc * tdcLSB - _electronicsTimeDelay + _timeOffsetPanel[uniquePanel]
+    + _timeOffsetStraw{HV,Cal}[uniqueStraw], left to right in double (a uint32 count times the double LSB), stored in
+    the float TDCTimes."""
+    return F(tdc * tdcLSB - electronicsTimeDelay + panel + straw)
+
+
+def combo_hit(srep, sid, straw, tdc, tot, energy, pbtOffset, tdcLSB, totLSB, cuts=None):
     """StrawHitRecoUtils::createComboHit from calibrateTimes on, for one digi, in the stock types. straw: midx/y/z,
-    dirx/y/z, hlen and toff_cal / toff_hv (the float TDCTimes calibrateTimes gives at TDC 0, as the dumper writes them:
-    calibrateTimes is tdc x tdcLSB plus that offset). tdc, tot: (cal, hv) counts; energy: the float ComboHit energy."""
-    times = [F(tdc[CAL] * tdcLSB + straw["toff_cal"]), F(tdc[HV] * tdcLSB + straw["toff_hv"])]
+    dirx/y/z, hlen, delay (electronicsTimeDelay), panel (its panel's time offset), straw_cal / straw_hv (its own time
+    offsets); tdc, tot: (cal, hv) counts; energy: the float ComboHit energy; cuts (optional): minT, maxT, minE, maxE,
+    minR, maxR, which StrawHitRecoUtils holds as float members, for the selection bits."""
+    times = [calibrateTimes(tdc[CAL], tdcLSB, straw["delay"], straw["panel"], straw["straw_cal"]),
+             calibrateTimes(tdc[HV], tdcLSB, straw["delay"], straw["panel"], straw["straw_hv"])]
     for iend in (CAL, HV):
         times[iend] = F(float(times[iend]) - pbtOffset)               # float -= double
     eend = HV if times[HV] < times[CAL] else CAL
@@ -139,6 +148,13 @@ def combo_hit(srep, sid, straw, tdc, tot, energy, pbtOffset, tdcLSB, totLSB):
     dtime = srep.TOTdriftTime(float(selected_tot), float(energy))
     tres = srep.TOTdriftTimeError(float(selected_tot), float(energy))
     time = float(times[eend] - ptime) - dtime                         # (float - float) - double
-    return {"et0": times[CAL], "et1": times[HV], "eend": eend, "tot0": tots[CAL], "tot1": tots[HV], "tdiv": td,
-            "ptime": ptime, "x": pos[0], "y": pos[1], "z": pos[2], "rho": F(rho), "dtime": F(dtime), "time": F(time),
-            "time_d": time, "wdist": F(dw), "uvar": F(dwerr * dwerr), "timevar": F(tres * tres)}
+    out = {"et0": times[CAL], "et1": times[HV], "eend": eend, "tot0": tots[CAL], "tot1": tots[HV], "tdiv": td,
+           "ptime": ptime, "x": pos[0], "y": pos[1], "z": pos[2], "rho": F(rho), "dtime": F(dtime), "time": F(time),
+           "time_d": time, "wdist": F(dw), "uvar": F(dwerr * dwerr), "timevar": F(tres * tres)}
+    if cuts is not None:
+        c = {k: F(v) for k, v in cuts.items()}
+        e = F(energy)
+        out["energysel"] = bool(not (e > c["maxE"] or e < c["minE"]))
+        out["radsel"] = bool(not (out["rho"] < c["minR"] or out["rho"] > c["maxR"]))
+        out["timesel"] = bool(not (time < float(c["minT"]) or time > float(c["maxT"])))   # double time, float cut
+    return out

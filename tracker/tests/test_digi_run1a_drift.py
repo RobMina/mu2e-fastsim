@@ -11,7 +11,7 @@ import math
 import numpy as np
 import pytest
 
-from test_digi import FIX, HL, _step, _steps, cond
+from test_digi import FIX, HL, _step, _steps, cond, cond_run2
 from trkfastsim.digi import digicond as DC
 from trkfastsim.digi import digitize as DG
 
@@ -56,8 +56,7 @@ def drift_tables(cond):
             for bz in (0.0, BZ_T, -BZ_T)}
 
 
-@pytest.fixture(scope="module")
-def field_on(cond, drift_tables):
+def _field_on(cond, drift_tables):
     c = DC.Conditions(cond.s, cond.a)
     table = drift_tables[BZ_T]
     c.a.update({name: table[name] for name in ("drift_dist", "drift_times")})
@@ -66,6 +65,21 @@ def field_on(cond, drift_tables):
     assert not c.onspill and c.eventWindowLength == 100000.0
     assert np.any(c.drift_times[:, -1] > c.drift_times[:, 0])
     return c
+
+
+@pytest.fixture(scope="module")
+def field_on(cond, drift_tables):
+    """Field-on conditions with the Run 1A tracker conditions (the Offline v13_52_00 default)."""
+    return _field_on(cond, drift_tables)
+
+
+@pytest.fixture(scope="module")
+def field_on_run2(cond_run2, drift_tables):
+    """Field-on conditions with the Run 2 tracker conditions (thresholdAnalogNoise 1.25, gasGain 7e4): the off-spill
+    end-ordering contract below separates the ends by 2 x 120 mm / vprop = 0.8 ns. With the Run 1A values (noise 3.5 on
+    a signal 5.53e4 / 7e4 as large) the threshold time walk of one hit is of that size, so one draw does not order the
+    ends; the contract is the propagation, not the noise."""
+    return _field_on(cond_run2, drift_tables)
 
 
 @pytest.fixture(scope="module")
@@ -147,8 +161,8 @@ def test_jax_d2t_same_stock_oracle(field_on, oracle_grid, dtype):
 
 
 @pytest.fixture(scope="module", params=BACKENDS)
-def offspill_digis(field_on, request):
-    c = field_on
+def offspill_digis(field_on_run2, request):
+    c = field_on_run2
     rows = [_step(c, 5 * 96 + 40, zpos=120.0, t=1000.0),
             _step(c, 5 * 96 + 41, zpos=-120.0, t=10000.0)]
     st = _steps(rows, ev=[0, 1])
