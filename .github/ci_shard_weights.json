@@ -1,0 +1,30 @@
+{
+ "_comment": "Per-file pytest seconds (junit, 4 xdist workers on one GitHub runner) used only to balance shards; a file not listed counts as 5 s. Stale weights only unbalance shards: every test file always runs in exactly one shard (.github/ci_shard.py).",
+ "umbrella": {
+  "tests/test_benchmarks_fastsim.py": 142,
+  "tests/test_cetracker_fieldsteps.py": 7,
+  "tests/test_crv_calibration_benchmark.py": 39,
+  "tests/test_import_direction.py": 31,
+  "tests/test_mixing_crv_inputs.py": 22,
+  "tests/test_mixing_device.py": 34,
+  "tests/test_mixing_device_crv.py": 382,
+  "tests/test_mixing_device_physics.py": 388,
+  "tests/test_mixing_device_reuse.py": 402,
+  "tests/test_mixing_device_reuse_table.py": 92,
+  "tests/test_mixing_device_sampling.py": 11,
+  "tests/test_mixing_device_tracker.py": 1304,
+  "tests/test_mixing_direct_frames.py": 39,
+  "tests/test_mixing_frame_cache.py": 16,
+  "tests/test_mixing_stream_source.py": 9,
+  "tests/test_mixing_throughput.py": 11,
+  "tests/test_no_site_paths.py": 7,
+  "tests/test_trigger_device.py": 926,
+  "tests/test_trigger_device_aprhelix.py": 64,
+  "tests/test_trigger_device_calo.py": 28,
+  "tests/test_trigger_device_cpr.py": 142,
+  "tests/test_trigger_device_kinkal.py": 10,
+  "tests/test_trigger_device_rhelix.py": 215,
+  "tests/test_trigger_device_tc.py": 958,
+  "tests/test_trigger_device_tz.py": 38
+ }
+}

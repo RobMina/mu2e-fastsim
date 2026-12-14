@@ -10,6 +10,10 @@ name: tests
 # JAX's persistent compilation cache is kept per suite and tier (pr, slow, weekly): restored from main's last run of
 # the same tier (else of any tier) and saved by runs on main, so the nightly keeps the programs of the slow tests.
 # After a save, older caches of the same suite and tier are deleted (.github/jax_cache_prune.sh) to stay in the budget.
+# pytest runs on the runner's 4 cores with pytest-xdist (-n 4 --dist worksteal: one test at a time per worker, idle
+# workers take queued tests from busy ones). The umbrella suite, the longest, is split by test file into two jobs,
+# "suite (umbrella 1/2)" and "suite (umbrella 2/2)" (.github/ci_shard.py: every test file runs in exactly one shard,
+# balanced by .github/ci_shard_weights.json), each with its own compilation cache.
 on:
   pull_request:
   push:
@@ -36,7 +40,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 jobs:
   suite:
-    name: suite (${{ matrix.suite }})
+    name: suite (${{ matrix.suite }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90    # the cosmic suite takes ~45-50 min on a typical runner and up to 1.75x that on a slow one
     permissions:
@@ -66,6 +70,14 @@ jobs:
             dir: .
             path: beam:core:tracker:crv:cosmic
             deps: '.'
+            shard: 1/2           # test files split by .github/ci_shard.py; container/tests runs in shard 1
+            cache: umbrella-s1
+          - suite: umbrella
+            dir: .
+            path: beam:core:tracker:crv:cosmic
+            deps: '.'
+            shard: 2/2
+            cache: umbrella-s2
           - suite: calo
             dir: calo
             path: calo:beam:core
@@ -81,6 +93,7 @@ jobs:
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"
+      CACHE: ${{ matrix.cache || matrix.suite }}    # JAX compilation cache name: the suite, or the suite's shard
       JAX_COMPILATION_CACHE_DIR: ${{ github.workspace }}/.jax-cache
       JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS: "0"
       JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES: "0"
@@ -108,7 +121,7 @@ jobs:
           cache-dependency-path: core/ci/requirements.txt
       - name: Python packages
         if: steps.tier.outputs.run == 'true'
-        run: python -m pip install -q -r core/ci/requirements.txt
+        run: python -m pip install -q -r core/ci/requirements.txt pytest-xdist==3.9.0
       - name: MCP packages (mcp suite)
         if: matrix.suite == 'mcp' && steps.tier.outputs.run == 'true'
         run: python -m pip install -q -r fastsim-mcp/ci/requirements.txt
@@ -120,10 +133,11 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .jax-cache
-          key: jax-${{ matrix.suite }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-${{ github.sha }}
+          key: jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-${{ github.sha }}
           restore-keys: |
+            jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-
+            jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-
             jax-${{ matrix.suite }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-
-            jax-${{ matrix.suite }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-
       - name: Install beam as a package
         if: matrix.suite == 'beam' && steps.tier.outputs.run == 'true'
         run: |
@@ -138,25 +152,29 @@ jobs:
         if: steps.tier.outputs.run == 'true'
         run: |
           export PYTHONPATH=$(echo "${{ matrix.path }}" | tr ':' '\n' | sed "s#^#$GITHUB_WORKSPACE/#" | paste -sd:)
-          if [ "${{ matrix.suite }}" = umbrella ]; then
-            python -m pytest -q -p no:cacheprovider ${{ steps.tier.outputs.args }} tests
+          cd "${{ matrix.dir }}"
+          tests=tests
+          if [ -n "${{ matrix.shard }}" ]; then
+            python "$GITHUB_WORKSPACE/.github/ci_shard.py" ${{ matrix.suite }} tests --check "${{ matrix.shard }}"
+            tests=$(python "$GITHUB_WORKSPACE/.github/ci_shard.py" ${{ matrix.suite }} tests "${{ matrix.shard }}")
+          fi
+          python -m pytest -q -p no:cacheprovider -n 4 --dist worksteal --durations=15 ${{ steps.tier.outputs.args }} $tests
+          if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/2' }}" = 1/2 ]; then
             python -m pytest -q -p no:cacheprovider container/tests
-          else
-            cd "${{ matrix.dir }}" && python -m pytest -q -p no:cacheprovider --durations=15 ${{ steps.tier.outputs.args }} tests
           fi
       - name: Save the JAX compilation cache (main only)
         if: steps.tier.outputs.run == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/cache/save@v4
         with:
           path: .jax-cache
-          key: jax-${{ matrix.suite }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-${{ github.sha }}
+          key: jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-${{ github.sha }}
       - name: Prune older JAX caches of this suite and tier (main only; elsewhere list them)
         if: steps.tier.outputs.run == 'true'
         continue-on-error: true    # a failed prune never fails the suite
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'delete' || 'list' }}
-        run: bash .github/jax_cache_prune.sh "${{ matrix.suite }}" "${{ steps.tier.outputs.tier }}" "jax-${{ matrix.suite }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-${{ github.sha }}" "$MODE"
+        run: bash .github/jax_cache_prune.sh "${{ env.CACHE }}" "${{ steps.tier.outputs.tier }}" "jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-${{ github.sha }}" "$MODE"
   nojax:
     name: no JAX (${{ matrix.suite }})
     runs-on: ubuntu-24.04
@@ -226,7 +244,7 @@ jobs:
         if: steps.tier.outputs.run == 'true'
         run: |
           grep -v -E '^(jax|jaxlib)==' core/ci/requirements.txt > "$RUNNER_TEMP/requirements-nojax.txt"
-          python -m pip install -q -r "$RUNNER_TEMP/requirements-nojax.txt"
+          python -m pip install -q -r "$RUNNER_TEMP/requirements-nojax.txt" pytest-xdist==3.9.0
           if python -c 'import jax' 2>/dev/null; then echo 'JAX is installed'; exit 1; fi
           if [ "${{ matrix.suite }}" = mcp ]; then python -m pip install -q -r fastsim-mcp/ci/requirements.txt; fi
       - name: Public Offline files
@@ -238,9 +256,5 @@ jobs:
         if: steps.tier.outputs.run == 'true'
         run: |
           export PYTHONPATH=$(echo "${{ matrix.path }}" | tr ':' '\n' | sed "s#^#$GITHUB_WORKSPACE/#" | paste -sd:)
-          if [ "${{ matrix.suite }}" = umbrella ]; then
-            python -m pytest -q -p no:cacheprovider tests
-            python -m pytest -q -p no:cacheprovider container/tests
-          else
-            cd "${{ matrix.dir }}" && python -m pytest -q -p no:cacheprovider --durations=15 tests
-          fi
+          cd "${{ matrix.dir }}" && python -m pytest -q -p no:cacheprovider -n 4 --dist worksteal --durations=15 tests
+          if [ "${{ matrix.suite }}" = umbrella ]; then python -m pytest -q -p no:cacheprovider container/tests; fi
