@@ -106,7 +106,7 @@ behaviour and any stock-art route outside the chain's levels:
 | workflow | approximation | levels (default first) | fast | fidelity | stock alternative | switch |
 |---|---|---|---|---|---|---|
 | W1 | `ts_transport`: TS stage: condensed device transport (RK4 in the field bank, ionisation with Urban fluctuations, cumulative Highland scattering, step caps), or the DS stage started from the reference's stock Geant4 DS-entrance states | condensed, stock_ds_entrance | condensed | stock_ds_entrance | stock art: stock DS-entrance states of the reference (art ReadVirtualDetector) feed the DS stage | tsdevice --arm (CLI only; the bench entry runs the condensed chain) |
-| W1 | `ts_vacuum_step`: TS stage step length in vacuum: the fixed step everywhere (default), or a long step (up to 20 mm, at most 0.1 rad of turning and a 0.25 mm sagitta) where its chord crosses no material, stays inside the envelope and does not reach the DS plane | fixed, long | long | fixed | none: Geant4 takes field-limited steps in vacuum (deltaChord 0.25 mm); the fixed 2.5 mm step is the closer, slower model | tsdevice --vacuum-step; bench_chain(vacuum_step=); Settings.vacuum_step_mm |
+| W1 | `ts_vacuum_step`: TS stage step length in vacuum: a long step where its chord crosses no material, stays inside the envelope and does not reach the DS plane, up to 20 mm, capped at a 0.25 mm sagitta and 0.1 rad of turning (default, long), the same without the turning cap (sagitta), or the fixed step everywhere (fixed) | long, sagitta, fixed | sagitta | fixed | none: Geant4 steps at most 20 mm in the TS vacua (bfieldMaxStep), each step in chords of at most 0.01 mm sagitta (deltaChord) at relative error 1e-5; the 0.25 mm sagitta cap of the long and sagitta levels is 25x looser, and the fixed 2.5 mm step is the closer, slower model | tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=); Settings.vacuum_step_mm, Settings.vacuum_turn_cap |
 | W1 | `pion_nuclear_interactions` (no switch) | always on | - | no level | not modelled: pions reaching the DS are counted, not transported | - |
 | W1 | `highland_gaussian_scattering` (no switch) | always on | - | no level | Gaussian Highland, no single-scattering tails (stock: Geant4 Urban MSC) | - |
 | W1 | `stopped_pion_and_capture_products` (no switch) | always on | - | no level | stopped-pion daughters, muon capture and decay electrons not produced | - |
@@ -125,7 +125,7 @@ behaviour and any stock-art route outside the chain's levels:
 | W2-W4 | `calo_albedo`: tracker returns from the calorimeter (backscatter): sampled from a Geant4-built library, or none; the NumPy tracker has no albedo | library, none | none | library | none: Geant4 transport through the calorimeter; no stock path in the chain (the library is built from it) | cetracker --albedo (device tracker); DeviceChain(albedo=) |
 | W2-W4 | `straw_wall`: straw wall material: counted only on chords that cross the gas (default), or the complete outer-minus-gas wall with wall-only chords | gas_chords, complete | gas_chords | complete | none: Geant4 straw walls; the complete wall is the closer model | cetracker --complete-outer-wall; DeviceChain(complete_outer_wall=) |
 | W2-W4 | `tracker_rows`: the response layer's StrawGasStep rows per track (nrow): from the tracker and albedo transport (default), or drawn from a library of the default chain's rows per (|p|, tan dip, r_max) cell of the entry helix, without the tracker transport (track observables only: no steps, digis or delta rays) | transported, sampled | transported | transported | none: Geant4 tracker steps; the transported rows are the closer model (the library is built from them) | DeviceChain(nrow_library=); bench entry cetracker:bench_run (not the cetracker CLI, which writes steps) |
-| W2-W4 | `rpc_legs`: W4 RPC internal-conversion events: both leptons of the pair through the chain (default: the positron leg with charge +1 and positron physics, its straw steps merged into the event before digitisation), or the electron only; DIO and CE births have no positron and are not affected | pair, electron | pair | pair | none: Geant4 transports both leptons of the pair; the pair is the closer model (the electron alone gives about half the triggered RPC yield) | bench entry cetracker:bench_run_starts(rpc_legs=); run(positrons=) / DeviceChain.transport_pair (the cetracker CLI writes the electron only) |
+| W2-W4 | `rpc_legs`: W4 RPC internal-conversion events: both leptons of the pair through the chain (default: the positron leg with charge +1 and positron physics, its straw steps merged into the event before digitisation), or the electron only; DIO and CE births have no positron and are not affected. Without digis the positron leg changes no track observable or tracker-entry state, and the bench entry runs the electron only (exact) | pair, electron | pair | pair | none: Geant4 transports both leptons of the pair; the pair is the closer model (the electron alone gives about half the triggered RPC yield) | bench entry cetracker:bench_run_starts(rpc_legs=); run(positrons=) / DeviceChain.transport_pair (the cetracker CLI writes the electron only) |
 | W2-W4 | `primary_only_steps` (no switch) | always on | - | no level | no delta rays, conversions or other secondaries in the tracker besides the albedo (DeviceChain(deltas=) takes a Geant4 delta-ray library .npz, opt-in; no level until the library ships); stock StrawGasSteps from the production reco are the stock-art path | - |
 | W2-W4 | `reco_response` (no switch) | always on | - | no level | no track fit: efficiency and residuals drawn from stock LoopHelix tables (default: measured on the full Geant4 events, with the empirical joint draw; CE-only tables by name, DeviceChain(response="ceonly")); stock art: the injector (fasttrk_field.root) through StrawGasStepsFromTable, stock digis and LoopHelix | - |
 | W2-W4 | `target_slab_physics` (no switch) | always on | - | no level | flat slabs, constant field per layer, shell curvature as an axial field, no secondaries (stock: Geant4 in the target geometry) | - |
@@ -161,13 +161,18 @@ behaviour and any stock-art route outside the chain's levels:
 ## Notes per workflow
 
 - **W1.** `ts_transport=stock_ds_entrance` runs the DS stage from the reference's stock DS-entrance states. This is
-  `tsdevice --arm stock-ds`. `ts_vacuum_step=long` (opt-in, the `fast` preset) lets a lane take a step of up to
-  20 mm where the chord crosses no material, stays inside the envelope and does not reach the DS plane, capped at
-  0.1 rad of turning and a 0.25 mm sagitta (Geant4's deltaChord); elsewhere the 2.5 mm step is unchanged. Against
-  the fixed step (12 seeds of each Run 1A cohort, about 25,000 inputs each): stops per input 1.005 +- 0.015 (float64)
-  and 1.002 +- 0.015 (float32), DS-entering muons 0.999 +- 0.009 in both, foil, stop time, stop radius and
-  DS-entrance momentum shapes consistent, with 2.7x fewer steps per lane. The other step sizes and caps are numeric
-  settings (`tsdevice --step`, `Settings`), not approximation levels.
+  `tsdevice --arm stock-ds`. `ts_vacuum_step=long` (the default) lets a lane take a step of up to 20 mm where the
+  chord crosses no material, stays inside the envelope and does not reach the DS plane, capped at 0.1 rad of turning
+  and a 0.25 mm sagitta (25 times Mu2e stock's Geant4 deltaChord, 0.01 mm); elsewhere the 2.5 mm step is unchanged.
+  `sagitta` (the `fast` preset) drops the turning cap, and `fixed` (the earlier default, the `fidelity` preset) takes
+  the 2.5 mm step everywhere. Against the fixed step (20 independent draws of both Run 1A cohorts, about 50,400 inputs
+  each), `long` gives stops 1.006 +- 0.006 (float64) and 0.988 +- 0.006 (float32) with 2.7x fewer TS steps; both
+  dtypes give 0.98-0.99 of stock's re-seeded stop expectation (+- 0.015), as `fixed` does, and pass the W1 stock shape
+  criterion (foil, stop time, stop radius, DS-entrance momentum).
+  In a field-integration comparison against a tight reference, `long` stays within 0.003 mm (90th percentile) over
+  3 m of TS track; `sagitta` takes 15 % fewer steps, but for the slowest muons (R 10-30 mm) its 90th-percentile
+  error over 10 m is 18 mm, against 0.06 mm for `long`.
+  The other step sizes and caps are numeric settings (`tsdevice --step`, `Settings`), not approximation levels.
 - **W2-W4.** One declaration serves the stops (W2), DIO (W3) and RPC (W4) births of `cetracker`.
   - `rpc_legs=pair` (the default) transports both leptons of an RPC internal-conversion pair: the positron leg runs
     with charge +1 and positron physics, and its straw steps join the event before digitisation. `electron` keeps the
@@ -176,6 +181,12 @@ behaviour and any stock-art route outside the chain's levels:
     generated capture (250,000 pairs) the ratio is 0.987 / 0.975 +- 0.023. The generator-file bench entry
     (`cetracker:bench_prepare_starts`, `bench_run_starts`) runs pairs for an RPC file; DIO and CE births have no
     positron. The `cetracker` CLI writes the electron's injector table and records `electron` for an RPC file.
+    Without digis (the track-observable and tracker-entry boundary) the positron leg changes no track observable or
+    tracker-entry state, only the merged straw steps and the dts-filter row count `nrow_dts`, so
+    `bench_run_starts(digis=False)` runs the electron only at either level: an exact speed setting. It is exact by
+    construction: the response reads only the electron's entry state and rows, and the electron leg draws from its own
+    random streams, before and apart from the positron leg. A real-chain run on production RPC births confirmed
+    bit-identical observables and entry states without digis, in both dtypes.
   - The albedo levels act on the device tracker; the NumPy tracker has none.
   - `straw_wall=complete` is the existing opt-in complete outer wall.
   - `tracker_rows=sampled` (opt-in, by name only) draws each track's rows (`nrow`, read by the response layer only

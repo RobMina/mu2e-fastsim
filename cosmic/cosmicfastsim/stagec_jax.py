@@ -85,7 +85,7 @@ MSC = ("highland", "none")
 
 class Settings(NamedTuple):
     step_mm: float = 50.0           # longest chord (vacuum); at most the geometry's reach
-    chord_mm: float = 0.25          # sagitta cap (Geant4 deltaChord)
+    chord_mm: float = 0.25          # sagitta cap (Mu2e stock's Geant4 deltaChord is 0.01 mm)
     material_step_mm: float = 10.0  # weights.run_muon step_max
     loss_fraction: float = 0.02     # weights.run_muon frac_max
     max_path_mm: float = 1.0e5

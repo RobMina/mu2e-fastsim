@@ -754,8 +754,14 @@ class Chain:
             diag["_kf_lanes"] = kfl
         return out, aux, diag
 
+    @staticmethod
+    def _to_device(batch):
+        """The batch's host arrays on the device in one device_put (dtypes as jnp.asarray gives them): jnp.asarray per
+        array ran one small copy program each, about 13 per batch, each dispatched from the host."""
+        return jax.device_put(dict(batch))
+
     def decide(self, batch):
-        b = {k: jnp.asarray(v) for k, v in batch.items()}
+        b = self._to_device(batch)
         if self.kf_paths:
             kt = self.kf_args()
             out, aux, diag = self._fn(b, kt)
@@ -767,13 +773,13 @@ class Chain:
         """decide's decisions and stage arrays (no diagnostics), stacked on the device into one array per dtype and
         shape. Returns (key, arrays); after a device_get, `unpack(key, arrays)` gives decide's (out, aux) on the
         host, the same bits."""
-        b = {k: jnp.asarray(v) for k, v in batch.items()}
         if self.kf_paths:                         # kalfit: the decisions, then packed on the device for the same API
-            out, aux, _ = self.decide(batch)
+            out, aux, _ = self.decide(batch)      # (decide moves the batch to the device)
             layout = pack_layout(out, aux)
-            self._layouts[tuple(b["valid"].shape)] = layout
-            return tuple(b["valid"].shape), pack({k: jnp.asarray(v) for k, v in out.items()},
+            self._layouts[tuple(np.shape(batch["valid"]))] = layout
+            return tuple(np.shape(batch["valid"])), pack({k: jnp.asarray(v) for k, v in out.items()},
                                                  {k: jnp.asarray(v) for k, v in aux.items()}, layout)
+        b = self._to_device(batch)
         arrays = self._decide_compact(b, packed=True) if self.compact else self._fnp(b)
         return tuple(b["valid"].shape), arrays
 
