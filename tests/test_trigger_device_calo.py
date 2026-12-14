@@ -239,6 +239,30 @@ def test_calo_cluster_scan_follows_offline_2121(x64):
             assert cl["members"][e, j, :c["size"]].tolist() == c["members"], (e, j)
 
 
+def _th1f(values, edges):
+    """A TH1F (stock CaloLikelihood reads TH1F): uproot writes a (values, edges) tuple as a TH1D."""
+    from uproot.writing.identify import to_TAxis, to_TH1x
+    v = np.asarray(values, np.float32)
+    data = np.zeros(len(v) + 2, np.float32)
+    data[1:-1] = v
+    ax = to_TAxis("xaxis", "", len(v), float(edges[0]), float(edges[-1]))
+    return to_TH1x("", "", data, float(v.size), float(v.sum()), float((v * v).sum()), 0.0, 0.0,
+                   np.zeros(0, np.float64), ax)
+
+
+def _th2f(values, xedges, yedges):
+    """A TH2F of in-range values [x bin, y bin]; ROOT's global bin is x + (nx + 2) * y."""
+    from uproot.writing.identify import to_TAxis, to_TH2x
+    v = np.asarray(values, np.float32)
+    nx, ny = v.shape
+    full = np.zeros((ny + 2, nx + 2), np.float32)
+    full[1:-1, 1:-1] = v.T
+    xa = to_TAxis("xaxis", "", nx, float(xedges[0]), float(xedges[-1]))
+    ya = to_TAxis("yaxis", "", ny, float(yedges[0]), float(yedges[-1]))
+    return to_TH2x("", "", full.ravel(), float(v.size), float(v.sum()), float((v * v).sum()), 0.0, 0.0, 0.0, 0.0,
+                   0.0, np.zeros(0, np.float64), xa, ya)
+
+
 def _write_templates(tmp_path, rng):
     """Small CaloLikelihood templates in the stock layout (TH1F rDist, TH2F x = radius, y = variable)."""
     uproot = pytest.importorskip("uproot")
@@ -249,12 +273,12 @@ def _write_templates(tmp_path, rng):
         p = tmp_path / f"lh_{kind}.root"
         with uproot.recreate(p) as f:
             for disk in (0, 1):
-                f[f"ceAna/{sub}/clDisk{disk}_rDist{suffix}"] = (rng.random(40).astype(np.float32) + 0.05,
-                                                               np.linspace(0, 800, 41))
+                f[f"ceAna/{sub}/clDisk{disk}_rDist{suffix}"] = _th1f(rng.random(40).astype(np.float32) + 0.05,
+                                                                    np.linspace(0, 800, 41))
                 for nm in ("E", "e1eRatio", "nCr", "e2eRatio", "e2e1Ratio"):   # loaded (and checked) by stock only
-                    f[f"ceAna/{sub}/clDisk{disk}_{nm}{suffix}"] = (np.ones(10, np.float32), np.linspace(0, 1, 11))
+                    f[f"ceAna/{sub}/clDisk{disk}_{nm}{suffix}"] = _th1f(np.ones(10, np.float32), np.linspace(0, 1, 11))
                 for nm, (lo, hi) in names2.items():
-                    f[f"ceAna/{sub}/clDisk{disk}_{nm}{suffix}"] = (
+                    f[f"ceAna/{sub}/clDisk{disk}_{nm}{suffix}"] = _th2f(
                         (rng.random((80, 24)) * (rng.random((80, 24)) > 0.2)).astype(np.float32),
                         np.linspace(0, 800, 81), np.linspace(lo, hi, 25))
         paths.append(str(p))
@@ -408,15 +432,16 @@ def _write_hand_templates(tmp_path):
         with uproot.recreate(p) as f:
             for disk in (0, 1):
                 d = f"ceAna/{sub}/clDisk{disk}_"
-                f[d + "rDist" + suffix] = (r_sig if kind == "sig" else np.full(8, 0.125, f32), np.linspace(0, 800, 9))
+                r = r_sig if kind == "sig" else np.full(8, 0.125, f32)
+                f[d + "rDist" + suffix] = _th1f(r, np.linspace(0, 800, 9))
                 for nm in ("E", "e1eRatio", "nCr", "e2eRatio", "e2e1Ratio"):
-                    f[d + nm + suffix] = (np.ones(4, f32), np.linspace(0, 1, 5))
+                    f[d + nm + suffix] = _th1f(np.ones(4, f32), np.linspace(0, 1, 5))
                 for nm in ("eRDist", "e1RDist", "e2RDist", "e2e1RDist", "e3RDist", "e4RDist", "nCrRDist"):
                     ye, fill = tables.get(nm, (np.linspace(0, 1, 3), {}))
                     v = np.zeros((16, len(ye) - 1), f32)
                     for xb, row in fill.get(kind, {}).items():
                         v[xb - 1] = row                       # ROOT x bin xb is column xb - 1 of the in-range values
-                    f[d + nm + suffix] = (v, np.linspace(0, 800, 17), ye)
+                    f[d + nm + suffix] = _th2f(v, np.linspace(0, 800, 17), ye)
         paths.append(str(p))
     return paths
 
