@@ -8,7 +8,10 @@ name: tests
 # ci/runslow_paths.txt runs that suite with --runslow too. The weekly schedule (and a manual run with weekly) runs only
 # the @pytest.mark.weekly validations of the core suite (--runweekly -m weekly). Tiers: .github/ci_tier.sh.
 # JAX's persistent compilation cache is kept per suite and tier (pr, slow, weekly): restored from main's last run of
-# the same tier (else of any tier) and saved by runs on main, so the nightly keeps the programs of the slow tests.
+# the same tier (else of any tier; else, after a change of core/ci/requirements.txt such as a pin bump, of the same
+# month; else, for a new shard, of its unsharded suite) and saved by runs on main, so the nightly keeps the programs of
+# the slow tests. JAX keys each entry by program, compile options and jax/jaxlib version, so an older cache only
+# supplies the programs that are still valid.
 # After a save, older caches of the same suite and tier are deleted (.github/jax_cache_prune.sh) to stay in the budget.
 # pytest runs on the runner's 4 cores with pytest-xdist (-n 4): --dist worksteal (idle workers take queued tests from
 # busy ones), or loadfile (one file per worker) where a file's module fixtures are costly (crv, calo). The two longest
@@ -149,7 +152,8 @@ jobs:
           restore-keys: |
             jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-
             jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-
-            jax-${{ matrix.suite }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-
+            jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-
+            jax-${{ matrix.suite }}-${{ steps.month.outputs.month }}-
       - name: Install beam as a package
         if: matrix.suite == 'beam' && steps.tier.outputs.run == 'true'
         run: |
