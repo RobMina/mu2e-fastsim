@@ -165,9 +165,10 @@ behaviour and any stock-art route outside the chain's levels:
   chord crosses no material, stays inside the envelope and does not reach the DS plane, capped at 0.1 rad of turning
   and a 0.25 mm sagitta (25 times Mu2e stock's Geant4 deltaChord, 0.01 mm); elsewhere the 2.5 mm step is unchanged.
   `sagitta` (the `fast` preset) drops the turning cap, and `fixed` (the earlier default, the `fidelity` preset) takes
-  the 2.5 mm step everywhere. Against the fixed step (12 seeds of each Run 1A cohort, about 25,000 inputs each), `long`
-  gives stops per input 1.005 +- 0.015 (float64) and 1.002 +- 0.015 (float32), DS-entering muons 0.999 +- 0.009 in
-  both, and consistent foil, stop time, stop radius and DS-entrance momentum shapes, with 2.7x fewer steps per lane.
+  the 2.5 mm step everywhere. Against the fixed step (20 independent draws of both Run 1A cohorts, about 50,400 inputs
+  each), `long` gives stops 1.006 +- 0.006 (float64) and 0.988 +- 0.006 (float32) with 2.7x fewer TS steps; both
+  dtypes give 0.98-0.99 of stock's re-seeded stop expectation (+- 0.015), as `fixed` does, and pass the W1 stock shape
+  criterion (foil, stop time, stop radius, DS-entrance momentum).
   In a field-integration comparison against a tight reference, `long` stays within 0.003 mm (90th percentile) over
   3 m of TS track; `sagitta` takes 15 % fewer steps, but for the slowest muons (R 10-30 mm) its 90th-percentile
   error over 10 m is 18 mm, against 0.06 mm for `long`.
