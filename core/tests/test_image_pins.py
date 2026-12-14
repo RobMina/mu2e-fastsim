@@ -35,8 +35,15 @@ def test_compare_fails_only_a_different_commit(have, problem, note):
     assert bool(problems) is problem and bool(notes) is note
 
 
-def test_compare_skips_kit_host_only_packages():
+def test_compare_checks_hep_endpoints_jobs_import_it():
+    # jobs import hep-endpoints (mu2efastsim.cvmfsget, beamfastsim.ptgt_queue): no package is kit host only
+    assert P.KIT_HOST_ONLY == frozenset()
     problems, notes = P.compare({"hep-endpoints": SHA}, lookup=lambda name: (True, "f" * 40))
+    assert problems == [f"hep-endpoints: runtime has {'f' * 12}, the code pins {SHA[:12]}"] and not notes
+
+
+def test_compare_still_skips_packages_given_in_skip():
+    problems, notes = P.compare({"foo": SHA}, lookup=lambda name: (True, "f" * 40), skip=frozenset({"foo"}))
     assert not problems and not notes
 
 
@@ -72,6 +79,9 @@ def test_main_returns_4_on_a_different_commit(tmp_path, monkeypatch):
     assert P.main([str(req)]) == P.EXIT_STALE
     monkeypatch.setattr(P, "installed_commit", lambda name: (True, SHA))
     assert P.main([str(req)]) == 0
+    # a stale hep-endpoints alone stops the job too
+    monkeypatch.setattr(P, "installed_commit", lambda name: (True, SHA if name == "foo" else "f" * 40))
+    assert P.main([str(req)]) == P.EXIT_STALE
 
 
 def test_guard_line_is_skipped_by_code_that_predates_it(tmp_path):

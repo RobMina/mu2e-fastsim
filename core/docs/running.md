@@ -61,11 +61,14 @@ the pinned commit:
 pip install "hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@<commit in core/pyproject.toml>"
 ```
 
-(`pip install -e core` does this.) Jobs do not: the project image, the EAF venv and GPVM `pyenv ana` run task bodies
-that never import `mu2efastsim.endpoints` or `hependpoints`, and `mu2efastsim.site` is standard library only
-(`tests/test_job_side_imports.py`). They do import the other pinned dependencies (`cryjax`, `hep-simlib`,
-`hep-simbench`, `hep-simkernels`; `mu2efastsim` imports `hepsimkernels` at import time), so a job venv such as the
-EAF venv needs them at the `pyproject.toml` commits next to its JAX (the line below installs all five pins):
+(`pip install -e core` does this.) Jobs need it too: task bodies never import `mu2efastsim.endpoints`, but
+`mu2efastsim.cvmfsget` (the CVMFS tables, `beamfastsim.stage`, `beamfastsim.tsfield`) is `hependpoints.cvmfs` and
+`beamfastsim.ptgt_queue` is `hependpoints.dirqueue`; they import no other module of hep-endpoints
+(`tests/test_job_side_imports.py`), and `mu2efastsim.site` stays standard library only. Jobs also import the other
+pinned dependencies (`cryjax`, `hep-simlib`, `hep-simbench`, `hep-simkernels`; `mu2efastsim` imports `hepsimkernels`
+at import time), so a job runtime (the project image, the EAF venv, a site venv) needs all of them at the
+`pyproject.toml` commits next to its JAX; the image-pin guard of the task bodies stops a job whose runtime has another
+commit. For a venv (the line below installs all five pins):
 
 ```bash
 $FASTSIMKIT_EAF_VENV/bin/python -m pip install --no-deps \

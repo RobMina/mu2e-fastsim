@@ -7,8 +7,10 @@ tsdevice pass over all of their references, and writes each design's numbers fro
 tags each row with its reference's position, `batch`). The numbers are ptgt_point's; only the lanes of the TS + DS
 stage are shared, so a design's stops depend on its batch mates through the random stream, not in distribution.
 
-Layout under the queue directory Q: Q/req/<id>.json (waiting), Q/run/<id>.json (taken by a worker), Q/done/<id>/
-(request.json, metrics.json, point.json; or error.txt), Q/STOP (a worker stops taking requests).
+The queue mechanics are the experiment-neutral hependpoints.dirqueue (layout under the queue directory Q: Q/req/
+waiting, Q/run/ claimed, Q/done/<id>/ with request.json, point.json and metrics.json, the last one written last; or
+error.txt; Q/workers/ one lock per serving worker; Q/STOP); this module adds the Mu2e batch (run_batch), the data pin
+and the worker command line.
 
     # client (what a kit job runs, via ptgt_point --queue)
     python3 -m beamfastsim.ptgt_point --queue Q --rod T RU RM RD --pot N --seed S --dtype float32 --platform gpu --out OUT
@@ -21,7 +23,6 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -29,92 +30,31 @@ import time
 import uuid
 from pathlib import Path
 
-POLL_S = 5.0
+from hependpoints import dirqueue
 
+POLL_S = dirqueue.POLL_S
+OUTPUTS = dirqueue.OUTPUTS       # ("point.json", "metrics.json"): the last one is written last, the client waits for it
+LABEL = "ptgt_queue"
 
-def _write_atomic(path, text):
-    path = Path(path)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
+pending = dirqueue.pending
+take = dirqueue.take
 
 
 def submit_and_wait(queue, request, out, wait_s=None, poll_s=POLL_S):
-    """Queue one design and wait for its result: copies metrics.json and point.json to out, returns the metrics.
+    """Queue one design and wait for its result: copies point.json and metrics.json to out, returns the metrics.
     Raises RuntimeError with the worker's error text, or TimeoutError after wait_s seconds."""
-    q, out = Path(queue), Path(out)
-    for sub in ("req", "run", "done"):
-        (q / sub).mkdir(parents=True, exist_ok=True)
-    out.mkdir(parents=True, exist_ok=True)
-    rid = f"{time.strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:12]}"
-    req = dict(request, id=rid, submitted=time.time(), client=socket.gethostname(),
-               job=os.environ.get("SLURM_JOB_ID", ""))
-    _write_atomic(q / "req" / f"{rid}.json", json.dumps(req, indent=1))
-    (out / "queue_request.json").write_text(json.dumps(req, indent=1))
-    done, t0 = q / "done" / rid, time.time()
-    while True:
-        if (done / "error.txt").exists():
-            raise RuntimeError(f"ptgt_queue worker: {(done / 'error.txt').read_text()[:2000]}")
-        if (done / "metrics.json").exists() and (done / "point.json").exists():
-            for name in ("metrics.json", "point.json"):
-                shutil.copyfile(done / name, out / name)
-            return json.loads((out / "metrics.json").read_text())
-        if wait_s is not None and time.time() - t0 > wait_s:
-            raise TimeoutError(f"ptgt_queue: no result for {rid} after {wait_s:.0f} s")
-        time.sleep(poll_s)
+    return dirqueue.submit_and_wait(queue, request, out, wait_s, poll_s, outputs=OUTPUTS, label=LABEL)
 
 
-def pending(queue):
-    """Waiting requests, oldest first: [(path, request)]."""
-    out = []
-    for p in sorted(Path(queue, "req").glob("*.json")):
-        try:
-            out.append((p, json.loads(p.read_text())))
-        except (OSError, ValueError):
-            continue                      # being written (atomic rename makes this rare) or removed
-    return sorted(out, key=lambda x: x[1].get("submitted", 0.0))
-
-
-def take(queue, batch, gather_s, now=None):
-    """Claim up to `batch` requests (moved req -> run) once the batch is full or the oldest has waited gather_s.
-    Returns the claimed requests (possibly empty)."""
-    now = time.time() if now is None else now
-    p = pending(queue)
-    if not p or (len(p) < batch and now - p[0][1].get("submitted", now) < gather_s):
-        return []
-    claimed = []
-    for path, req in p[:batch]:
-        dst = Path(queue, "run", path.name)
-        try:
-            os.replace(path, dst)         # a second worker loses the race harmlessly
-        except FileNotFoundError:
-            continue
-        claimed.append(req)
-    return claimed
-
-
-def requeue_orphans(queue):
-    """Requests a dead worker had claimed (run/ without done/): back to req/."""
-    n = 0
-    for p in Path(queue, "run").glob("*.json"):
-        if not (Path(queue, "done", p.stem) / "metrics.json").exists():
-            os.replace(p, Path(queue, "req", p.name))
-            n += 1
-    return n
+def requeue_orphans(queue, **kw):
+    """Claims whose worker is gone back to req/ (hependpoints.dirqueue.requeue_orphans); finished ones are released."""
+    return dirqueue.requeue_orphans(queue, OUTPUTS[-1], **kw)
 
 
 def finish(queue, req, metrics=None, point=None, error=None):
-    d = Path(queue, "done", req["id"])
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "request.json").write_text(json.dumps(req, indent=1))
-    if error is not None:
-        _write_atomic(d / "error.txt", error)
-    else:
-        _write_atomic(d / "point.json", json.dumps(point, indent=1))
-        _write_atomic(d / "metrics.json", json.dumps(metrics, indent=1))   # last: the client waits for it
-    run = Path(queue, "run", f"{req['id']}.json")
-    if run.exists():
-        run.unlink()
+    """One design's result: error text, or point.json then metrics.json (the completion marker)."""
+    outputs = None if error is not None else tuple(zip(OUTPUTS, (point, metrics)))
+    dirqueue.finish(queue, req, outputs, error=error)
 
 
 def _sha256(path):
@@ -127,10 +67,7 @@ def _sha256(path):
 
 def check_data(req, data_sha):
     """None, or why the request's pinned data does not match the worker's."""
-    want = req.get("data_sha256") or {}
-    bad = sorted(k for k, v in want.items() if data_sha.get(k) != v)
-    return None if not bad else f"data sha256 differs for {', '.join(bad)} (worker: " + \
-        ", ".join(f"{k}={data_sha.get(k, 'missing')[:12]}" for k in bad) + ")"
+    return dirqueue.check_pinned(req, data_sha)
 
 
 _HASHES = {}
@@ -222,30 +159,14 @@ def run_batch(queue, reqs, base, run_chain, run_ts, data_sha):
 
 
 def worker(queue, base, batch=10, gather_s=90.0, idle_s=900.0, wall_s=None, run_chain=None, run_ts=None,
-           data_sha=None, poll_s=POLL_S, log=print):
-    """Serve the queue until STOP, idle_s without requests, or (with wall_s) no time left for another batch."""
-    q = Path(queue)
-    for sub in ("req", "run", "done", "work"):
-        (q / sub).mkdir(parents=True, exist_ok=True)
-    n = requeue_orphans(q)
-    if n:
-        log(f"requeued {n} orphaned request(s)")
-    t0, last, slowest, served = time.time(), time.time(), 0.0, 0
-    while not (q / "STOP").exists():
-        if wall_s is not None and time.time() - t0 + 1.5 * slowest + 60 > wall_s:
-            log(f"wall guard: {time.time() - t0:.0f} s used, slowest batch {slowest:.0f} s")
-            break
-        reqs = take(q, batch, gather_s)
-        if not reqs:
-            if time.time() - last > idle_s:
-                log(f"idle {idle_s:.0f} s: done")
-                break
-            time.sleep(poll_s)
-            continue
-        dt = run_batch(q, reqs, base, run_chain, run_ts, data_sha or {})
-        slowest, last, served = max(slowest, dt), time.time(), served + len(reqs)
-        log(json.dumps(dict(batch=len(reqs), seconds=round(dt, 1), served=served)))
-    return served
+           data_sha=None, poll_s=POLL_S, log=print, worker_id=None):
+    """Serve the queue (hependpoints.dirqueue.serve) until STOP, idle_s without requests, or (with wall_s) no time
+    left for another batch. The worker holds its lock in Q/workers/ while it serves; a request a batch left
+    unfinished, or every unfinished one when the batch raises, gets an error."""
+    def one_batch(q, reqs):
+        return run_batch(q, reqs, base, run_chain, run_ts, data_sha or {})
+    return dirqueue.serve(queue, one_batch, batch=batch, gather_s=gather_s, idle_s=idle_s, wall_s=wall_s,
+                          poll_s=poll_s, marker=OUTPUTS[-1], log=log, worker_id=worker_id)
 
 
 def _tsdevice_subprocess(argv):

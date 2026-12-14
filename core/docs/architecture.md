@@ -36,7 +36,7 @@ record semantics and the staged path from synthetic tests to geometry-variation 
 | detector-independent geometry kernels | `geometry/` (`annulus_jax`, explicitly imported JAX backend) | finite-material transport callers; detector navigation remains stage-owned |
 | tables and comparisons | `tables`, `match`, `stats`, `plots` | every fast-vs-stock comparison |
 | CRY cosmic generator | `cry_native`, `cry_device`, `cosmic_cry`, `cry_tables`, `cry_validate`, `cry_receipts` | CRV `runchain --gen native|device` (opt-in) |
-| public files over HTTP | `cvmfsget` | geometry and conditions on hosts without a CVMFS mount |
+| public files over HTTP | `cvmfsget` (Mu2e wrapper of `hependpoints.cvmfs`) | geometry and conditions on hosts without a CVMFS mount |
 | endpoints and the kit | `endpoints/` (`slurm_ssh`, `eaf`, `submission`, `artifacts`, `snapshots`, `staging`: Mu2e configuration (`mu2e_config`) of the hep-endpoints adapters; `kit`, `capabilities`, `parameters`, `plugins`, `geometry`: the Mu2e tasks on the hep-endpoints kit base; `chainpoint`) and the job scripts `uva/`, `aurora/`, `iri/`, `eaf/` | Mu2eBO (`fastsimkit`), the throughput campaigns; kit host only (needs hep-endpoints) |
 | site configuration | `site`, `inputs` | every command that needs a path, host or account |
 | tests | `testing`, `testselect`, `ci/` | the test suites and CI of every package |

@@ -8,10 +8,11 @@ from pathlib import Path
 
 import pytest
 
-# hep-endpoints is needed on the kit host only: without it (core on PYTHONPATH, no pip install) the endpoint tests
-# are not collected (module-level imports) or skip (imports inside a test); every other test runs.
+# hep-endpoints is needed on the kit host and, for mu2efastsim.cvmfsget, in jobs: without it (core on PYTHONPATH, no
+# pip install) the tests that import it or the endpoints are not collected (module-level imports) or skip (imports
+# inside a test); every other test runs.
 HAVE_HEPENDPOINTS = importlib.util.find_spec("hependpoints") is not None
-_ENDPOINT_IMPORT = re.compile(r"^(?:from|import) mu2efastsim\.endpoints", re.M)
+_ENDPOINT_IMPORT = re.compile(r"^(?:from|import) (?:mu2efastsim\.endpoints|hependpoints)", re.M)
 collect_ignore = [] if HAVE_HEPENDPOINTS else sorted(
     p.name for p in Path(__file__).parent.glob("test_*.py") if _ENDPOINT_IMPORT.search(p.read_text()))
 
@@ -22,7 +23,7 @@ def pytest_runtest_call(item):
         return (yield)
     except ModuleNotFoundError as exc:
         if not HAVE_HEPENDPOINTS and (exc.name or "").split(".")[0] == "hependpoints":
-            pytest.skip("hep-endpoints is not installed (kit host only)")
+            pytest.skip("hep-endpoints is not installed")
         raise
 
 

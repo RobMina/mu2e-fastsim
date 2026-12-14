@@ -1,5 +1,6 @@
-"""beamfastsim.ptgt_queue: the directory queue (submit, claim, finish, orphans), the data pin, and one batch split
-back into per-design numbers from a shared tsdevice output (fake chain and tsdevice; no JAX run)."""
+"""beamfastsim.ptgt_queue: the Mu2e wrapper over hependpoints.dirqueue (submit, claim, finish, orphans, the worker
+through dirqueue.serve), the data pin, and one batch split back into per-design numbers from a shared tsdevice output
+(fake chain and tsdevice; no JAX run)."""
 import argparse
 import json
 import threading
@@ -7,6 +8,7 @@ import time
 
 import numpy as np
 import pytest
+from hependpoints import dirqueue
 
 from beamfastsim import ptgt_point as PP
 from beamfastsim import ptgt_queue as Q
@@ -39,9 +41,9 @@ def test_submit_waits_for_the_worker_and_copies_its_result(tmp_path):
 def test_worker_error_and_timeout_reach_the_client(tmp_path):
     q = tmp_path / "q"
     threading.Thread(target=lambda: (time.sleep(0.2), [Q.finish(q, r, error="boom") for r in Q.take(q, 1, 0.0)])).start()
-    with pytest.raises(RuntimeError, match="boom"):
+    with pytest.raises(RuntimeError, match="^ptgt_queue worker: boom"):
         Q.submit_and_wait(q, _req(q), tmp_path / "o1", wait_s=10, poll_s=0.05)
-    with pytest.raises(TimeoutError):
+    with pytest.raises(TimeoutError, match="^ptgt_queue: no result for .* after 0 s"):
         Q.submit_and_wait(q, _req(q), tmp_path / "o2", wait_s=0.2, poll_s=0.05)
 
 
@@ -55,8 +57,89 @@ def test_take_waits_for_a_full_batch_or_the_gather_time_and_orphans_requeue(tmp_
     assert Q.take(q, batch=5, gather_s=60, now=now) == []            # not full, oldest waited 10 s < 60 s
     got = Q.take(q, batch=2, gather_s=60, now=now)                     # full batch: the two oldest
     assert [r["id"] for r in got] == ["r0", "r1"] and len(list((q / "run").iterdir())) == 2
-    assert Q.requeue_orphans(q) == 2 and len(list((q / "req").iterdir())) == 3
+    # claims without a worker: left alone for the claim grace (one being recorded right now), then requeued
+    assert Q.requeue_orphans(q) == 0 and len(list((q / "run").iterdir())) == 2
+    assert Q.requeue_orphans(q, now=time.time() + 2 * dirqueue.CLAIM_GRACE_S) == 2
+    assert len(list((q / "req").iterdir())) == 3
     assert [r["id"] for r in Q.take(q, batch=5, gather_s=5, now=now)] == ["r0", "r1", "r2"]
+
+
+def test_orphans_of_a_live_worker_stay_and_finished_claims_are_released(tmp_path):
+    q = tmp_path / "q"
+    for sub in ("req", "run", "done"):
+        (q / sub).mkdir(parents=True)
+    now = time.time()
+    for i in range(3):
+        (q / "req" / f"r{i}.json").write_text(json.dumps(dict(_req(q), id=f"r{i}", submitted=now - 10 + i)))
+    lock = dirqueue.lock_worker(q, "w1")
+    try:
+        got = Q.take(q, batch=3, gather_s=0, now=now, worker="w1")
+        Q.finish(q, got[0], metrics={"stops": 1.0}, point={})
+        (q / "run" / "r0.json").write_text(json.dumps(dict(got[0], worker="w1")))   # a claim its worker kept
+        assert Q.requeue_orphans(q) == 0                                            # w1 holds its lock
+        assert sorted(p.name for p in (q / "run").iterdir()) == ["r1.json", "r2.json"]
+    finally:
+        lock.close()
+    assert Q.requeue_orphans(q) == 2 and sorted(p.name for p in (q / "req").iterdir()) == ["r1.json", "r2.json"]
+
+
+def test_finish_writes_point_then_metrics_the_completion_marker(tmp_path):
+    assert Q.OUTPUTS == ("point.json", "metrics.json")
+    q = tmp_path / "q"
+    Q.finish(q, dict(id="r0"), metrics={"stops": 2.0}, point={"key": "k"})
+    d = q / "done" / "r0"
+    assert json.loads((d / "metrics.json").read_text()) == {"stops": 2.0}
+    assert json.loads((d / "point.json").read_text()) == {"key": "k"}
+    assert (d / "point.json").stat().st_mtime_ns <= (d / "metrics.json").stat().st_mtime_ns
+    Q.finish(q, dict(id="r1"), error="chain: boom")
+    assert (q / "done" / "r1" / "error.txt").read_text() == "chain: boom"
+    assert not (q / "done" / "r1" / "metrics.json").exists()
+
+
+def _worker_queue(tmp_path, n):
+    q = tmp_path / "q"
+    for sub in ("req", "run", "done"):
+        (q / sub).mkdir(parents=True)
+    for i in range(n):
+        (q / "req" / f"r{i}.json").write_text(json.dumps(dict(_req(q), id=f"r{i}", submitted=time.time() - 100 + i)))
+    return q
+
+
+def test_worker_serves_through_dirqueue_with_its_lock_and_the_mu2e_batch(tmp_path, monkeypatch):
+    q = _worker_queue(tmp_path, 3)
+    seen = []
+
+    def fake_run_batch(queue, reqs, base, run_chain, run_ts, data_sha):
+        assert base == "BASE" and run_chain == "CHAIN" and run_ts == "TS" and data_sha == {}
+        locks = list((queue / "workers").glob("*.lock"))
+        assert len(locks) == 1 and dirqueue.worker_alive(queue, locks[0].stem)
+        for r in reqs:
+            seen.append(r["id"])
+            assert json.loads((queue / "run" / f"{r['id']}.json").read_text())["worker"] == locks[0].stem
+            Q.finish(queue, r, metrics={"stops": 1.0}, point={"id": r["id"]})
+        return 0.1
+    monkeypatch.setattr(Q, "run_batch", fake_run_batch)
+    logs = []
+    n = Q.worker(q, "BASE", batch=2, gather_s=0.0, idle_s=0.2, run_chain="CHAIN", run_ts="TS", poll_s=0.02,
+                 log=logs.append)
+    assert n == 3 and seen == ["r0", "r1", "r2"] and any("idle" in s for s in logs)
+    assert all((q / "done" / f"r{i}" / "metrics.json").exists() for i in range(3))
+    assert not list((q / "run").iterdir()) and not list((q / "workers").iterdir())
+
+
+def test_worker_errors_requests_a_batch_left_unfinished_or_raised_on(tmp_path, monkeypatch):
+    q = _worker_queue(tmp_path, 2)
+    monkeypatch.setattr(Q, "run_batch", lambda queue, reqs, *a: 0.1)          # finishes nothing
+    assert Q.worker(q, None, batch=2, gather_s=0.0, idle_s=0.1, poll_s=0.02, log=lambda s: None) == 2
+    assert "did not finish" in (q / "done" / "r0" / "error.txt").read_text()
+    q = _worker_queue(tmp_path / "b", 1)
+
+    def boom(queue, reqs, *a):
+        raise ValueError("bad bank")
+    monkeypatch.setattr(Q, "run_batch", boom)
+    with pytest.raises(ValueError):
+        Q.worker(q, None, batch=1, gather_s=0.0, idle_s=0.1, poll_s=0.02, log=lambda s: None)
+    assert "ValueError: bad bank" in (q / "done" / "r0" / "error.txt").read_text()
 
 
 def test_check_data():

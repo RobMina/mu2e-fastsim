@@ -1,7 +1,9 @@
-"""Job environments (the project image, the EAF venv, GPVM pyenv ana) do not have hep-endpoints: every core module
-outside mu2efastsim.endpoints, in particular mu2efastsim.site, must import without it, and every module of the
-detector packages on PYTHONPATH (crv, the umbrella's beam, tracker) except the kit-host delegates (``kit_uva``
-streaming, ``kit_grid`` FermiGrid submission) must import without mu2efastsim.endpoints."""
+"""Job-side imports. mu2efastsim.site is standard library only (it imports without hep-endpoints). Jobs import
+hep-endpoints only for its job-side modules (JOB_SIDE: hependpoints.cvmfs behind mu2efastsim.cvmfsget,
+hependpoints.dirqueue behind beamfastsim.ptgt_queue): every core module outside mu2efastsim.endpoints must import with
+every other hependpoints module blocked, and every module of the detector packages on PYTHONPATH (crv, the umbrella's
+beam, tracker) except the kit-host delegates (``kit_uva`` streaming, ``kit_grid`` FermiGrid submission) must import
+without mu2efastsim.endpoints."""
 import os
 import subprocess
 import sys
@@ -12,7 +14,7 @@ import pytest
 CORE = Path(__file__).resolve().parent.parent
 
 PROBE = r"""
-import importlib, os, pkgutil, sys
+import importlib, importlib.abc, os, pkgutil, sys
 sys.modules["hependpoints"] = None                 # import hependpoints raises ImportError
 import mu2efastsim
 import mu2efastsim.testing                         # the test hooks must come before mu2efastsim.precision
@@ -26,6 +28,18 @@ except site.SiteConfigError as exc:
 else:
     raise AssertionError("site.output_root() without M2FS_DATA")
 import mu2efastsim.inputs
+del sys.modules["hependpoints"]                    # from here on only the job-side modules of hep-endpoints import
+JOB_SIDE = {"hependpoints", "hependpoints.site", "hependpoints.cvmfs", "hependpoints.dirqueue"}
+
+
+class _KitHostOnly(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name.startswith("hependpoints.") and name not in JOB_SIDE:
+            raise ImportError(f"{name} is not a job-side module of hependpoints")
+        return None
+
+
+sys.meta_path.insert(0, _KitHostOnly())
 blocked, other = [], []
 for m in pkgutil.walk_packages(mu2efastsim.__path__, "mu2efastsim."):
     if m.name == "mu2efastsim.endpoints" or m.name.startswith("mu2efastsim.endpoints."):

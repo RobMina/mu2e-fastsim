@@ -13,7 +13,8 @@ Standard library only, and run by path (not ``-m``), so it works however stale t
 user site, PYTHONPATH). Only ``name @ git+URL@<commit>`` lines are checked, and only a commit that differs from its pin
 fails: a package that is not installed, or installed without git provenance (an editable or local install), is reported
 and passes (a job that imports it fails on the import itself, naming it). The guard catches a runtime built from other
-pins, not a partial or development install. KIT_HOST_ONLY packages are skipped: jobs never import them.
+pins, not a partial or development install. KIT_HOST_ONLY packages (none now: jobs import hep-endpoints too, for
+mu2efastsim.cvmfsget and beamfastsim.ptgt_queue) would be skipped.
 """
 from __future__ import annotations
 
@@ -23,8 +24,9 @@ import sys
 from importlib import metadata
 
 EXIT_STALE = 4
-# pinned in core/ci/requirements.txt for the kit host only (core/pyproject.toml): a job never imports it
-KIT_HOST_ONLY = frozenset({"hep-endpoints"})
+# packages pinned in core/ci/requirements.txt that no job imports (not checked); empty: jobs import hep-endpoints
+# (hependpoints.cvmfs behind mu2efastsim.cvmfsget, hependpoints.dirqueue behind beamfastsim.ptgt_queue)
+KIT_HOST_ONLY = frozenset()
 _PIN = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*@\s*git\+\S+?@([0-9a-fA-F]{7,40})\s*(?:#.*)?$")
 
 

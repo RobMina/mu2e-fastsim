@@ -9,8 +9,9 @@ description = "Geant4-free muon beam transport from the Mu2e DS entrance to the 
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 # hep-simkernels (import name hepsimkernels): tsdevice's lane pool, field bank, RK4 and Highland; the version is the
-# one mu2efastsim pins
-dependencies = ["mu2efastsim", "hep-simkernels", "numpy", "scipy", "uproot", "awkward", "jax"]
+# one mu2efastsim pins. hep-endpoints (import name hependpoints): ptgt_queue's directory queue (hependpoints.dirqueue)
+# and the CVMFS reader behind mu2efastsim.cvmfsget; the version is the one mu2efastsim pins
+dependencies = ["mu2efastsim", "hep-simkernels", "hep-endpoints", "numpy", "scipy", "uproot", "awkward", "jax"]
 
 [project.optional-dependencies]
 plots = ["matplotlib"]

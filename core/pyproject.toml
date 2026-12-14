@@ -8,9 +8,9 @@ version = "0.1.0"
 description = "Detector-independent core of the Mu2e Geant4-free fast simulation (energy loss, materials, world, crossings, tables)"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
-# hep-endpoints (import name hependpoints): the experiment-neutral endpoint adapters, needed on the kit host only
-# (jobs do not import it); pinned to a commit of RobMina/hep-endpoints (not on PyPI), the same pin as
-# ci/requirements.txt. For development install a local checkout with pip install -e first.
+# hep-endpoints (import name hependpoints): the experiment-neutral endpoint adapters of the kit host, and on the job
+# side the CVMFS HTTP reader behind mu2efastsim.cvmfsget and the directory queue behind beamfastsim.ptgt_queue (jobs
+# import it); pinned to a commit of RobMina/hep-endpoints (not on PyPI), the same pin as ci/requirements.txt. For development install a local checkout with pip install -e first.
 # scint-fibre-fastsim (import name scintfibrefastsim): the experiment-neutral lookupgen.core that
 # crvfastsim.lookupgen.core re-exports, and the photon-arrival, SiPM and waveform kernels behind
 # crvfastsim.response and .reco; pinned in crv/pyproject.toml and ci/requirements.txt.
