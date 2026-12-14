@@ -181,6 +181,30 @@ def test_run_many_is_run():
     assert any(r[3].any() for r in many) and not all(r[3].all() for r in many if len(r[3]))
 
 
+def test_run_many_group_default_by_backend(monkeypatch):
+    # one batch per program on a CPU backend (no padded batches, one batch of intermediates); GROUP_ROWS // batch on
+    # other backends; the group changes no draw (keys per (seed, batch)) and the rows agree with run's to rounding
+    from crvfastsim.design import entry_jax as EJ
+    monkeypatch.setattr(EJ.jax, "default_backend", lambda: "gpu")
+    assert EJ.default_group(4096) == EJ.GROUP_ROWS // 4096 and EJ.default_group(1 << 20) == 1
+    monkeypatch.setattr(EJ.jax, "default_backend", lambda: "cpu")
+    assert EJ.default_group(4096) == 1
+    monkeypatch.undo()
+    ew = _prepared()
+    jobs = []
+    for k, n in enumerate((150, 64, 200)):
+        g = _gen(n, seed=40 + k)
+        pv = g[["px", "py", "pz"]].to_numpy()
+        p = np.linalg.norm(pv, axis=1)
+        jobs.append((g[["x", "y", "z"]].to_numpy(), pv / p[:, None], p, 2000 + k))
+    one = EJ.EntryTransport(ew.geom, ew.world, batch_size=64, group=1).run_many(jobs)
+    three = EJ.EntryTransport(ew.geom, ew.world, batch_size=64, group=3).run_many(jobs)
+    for a, b in zip(one, three):
+        np.testing.assert_array_equal(a[3], b[3])
+        for x, y in zip(a[:3], b[:3]):
+            np.testing.assert_allclose(x, y, **ROUND)
+
+
 def test_build_rows_are_the_per_chunk_entry_states(monkeypatch, tmp_path):
     # build preselects every chunk and transports them together (run_many); the sample is the concatenation of
     # crv_entry_states per chunk with the chunk's own rng, row for row (the same muons; values to rounding)

@@ -40,12 +40,19 @@ def host_material_rule(world):
 GROUP_ROWS = 131072   # rows per run_many program (group = GROUP_ROWS // batch_size batches): bounds its device memory
 
 
+def default_group(batch_size):
+    """Batches per run_many program when none is given: GROUP_ROWS // batch_size (at least 1) on a GPU, where one
+    wide vmapped program replaces many small launches; 1 on a CPU backend, where every padded batch of a short last
+    group costs as much as a real one and the group's intermediates (all of its rows at once) set the memory."""
+    return 1 if jax.default_backend() == "cpu" else max(1, GROUP_ROWS // batch_size)
+
+
 class EntryTransport:
     """World constants on the device (one DeviceTransport, stage C); reuse it for every gen chunk of a sample.
-    group: batches per run_many program (default GROUP_ROWS // batch_size, at least 1)."""
+    group: batches per run_many program (default default_group(batch_size))."""
 
     def __init__(self, geom, world, batch_size=4096, group=None):
-        group = max(1, GROUP_ROWS // batch_size) if group is None and batch_size >= 1 else group
+        group = default_group(batch_size) if group is None and batch_size >= 1 else group
         if batch_size < 1 or group < 1:
             raise ValueError("batch_size and group must be positive")
         world, self.substituted = host_material_rule(world)
