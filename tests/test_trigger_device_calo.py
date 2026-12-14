@@ -148,8 +148,16 @@ def test_calo_hits_and_clusters_match_the_stock_transcription(stage):
     assert any(m["size"] >= 4 for _, c in want for m in c)
 
 
-def test_calo_filters_match_the_stock_transcription(stage, tmp_path):
+@pytest.mark.parametrize("x64", [False, True])
+def test_calo_filters_match_the_stock_transcription(stage, tmp_path, x64):
+    """The filters on random templates and many clusters, with the chain's inputs in either precision (x64 off: the
+    float32 chain; the filter arithmetic is strict float64 in both)."""
     import jax
+    with jax.enable_x64(x64):
+        _filters_match_the_stock_transcription(stage, tmp_path)
+
+
+def _filters_match_the_stock_transcription(stage, tmp_path):
     import jax.numpy as jnp
     calo, ref = stage["calo"], stage["ref"]
     s, geo = stage["s"], stage["geo"]
@@ -239,6 +247,8 @@ def test_calo_cluster_scan_follows_offline_2121(x64):
             assert cl["members"][e, j, :c["size"]].tolist() == c["members"], (e, j)
 
 
+# _th1f / _th2f build ROOT histograms with uproot.writing.identify.to_TH1x / to_TH2x, which are not documented API:
+# their positional signatures have changed between uproot releases, so an uproot upgrade must re-check these two.
 def _th1f(values, edges):
     """A TH1F (stock CaloLikelihood reads TH1F): uproot writes a (values, edges) tuple as a TH1D."""
     from uproot.writing.identify import to_TAxis, to_TH1x
