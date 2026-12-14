@@ -83,7 +83,7 @@ class Chain:
     def __init__(self, cfg, cond, tc_mva_path, response=None, path_names=None, salt=20261107, debug=False,
                  precision="float64", compact=False, pairs=True, mpr=False, cpr=False, deltafinder=False, tz=False,
                  apr_helix=False, tpr_helix=False, tc_calo=False, tc_calo_mva_path=None, kalfit=False,
-                 kf_geometry=None, kf_maps=None):
+                 kf_geometry=None, kf_maps=None, tracker_live=None):
         if precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}")
         if tz and not deltafinder:
@@ -110,6 +110,15 @@ class Chain:
         self.dpaths = menu.device_paths(cfg, path_names)
         self.cond_dev, self.tot_bins = hits.device_conditions(cond)
         self.fz = helix.face_z(cond)
+        # TrackerStatus (HelixFilter useTrackerStatus): live [36 * 6 * 96] per unique straw, not noSignal / suppress.
+        # Default: the conditions' own TrackerStatus (StrawHitTableDumper's `dead` = noSignal || suppress, unique
+        # straw order); an explicit table (helix.live_from_config / read_status_tables) overrides it. With dead
+        # straws, the helix finders also give `hitratio_live` (HelixTool's face weights on the nominal straws), which
+        # the HelixFilters with useTrackerStatus cut on
+        if tracker_live is None:
+            tracker_live = np.asarray(cond["straw"]["dead"]) == 0
+        if not np.all(tracker_live):
+            self.fz = helix.faces(self.fz, helix.live_geometry(cond, tracker_live))
         self.net = mva.load(tc_mva_path)
         # calo-seeded TimeClusterFinder clusters (opt-in): the device calo clusters (calo.reconstruct, from the
         # batch's CaloDigis) seed the producers that set UseCaloCluster, with the ClusterCaloMVA net (by default
@@ -491,12 +500,9 @@ class Chain:
                        for r in res]
             tcs.update(zip(group, res))
         for lbl, s in self.tz_s.items():             # tz: TZClusterFinder port on the flagged panel hits + calo clusters
-            # carry=False: the block's events need not be consecutive in file order; a calo-recovered chunk that needs
-            # the stale energy selection of an earlier event is flagged (indeterminate) and not made an electron
-            z = tzcluster.clusters({k: v for k, v in ph.items() if k != "df_err"}, cl, s, carry=False)
+            z = tzcluster.clusters({k: v for k, v in ph.items() if k != "df_err"}, cl, s)
             tcs[lbl] = {"valid": z["valid"], "nsh": z["nsh"], "t0": z["t0"], "members": z["members"],
-                        "calo": z["calo"], "order": z["order"], "overflow": (z["overflow"] != 0) | cl["overflow"],
-                        "indeterminate": z["indeterminate"]}
+                        "calo": z["calo"], "order": z["order"], "overflow": (z["overflow"] != 0) | cl["overflow"]}
         for mlbl, (hlbl, s, ms) in sorted(self.ahfs.items()):   # apr: AgnosticHelixFinder + MergeHelices
             tz = tcs[self.mods[hlbl]["tcCollLabel"]]
             seeds, _ = aprhelix.helices({k: v for k, v in ph.items() if k != "df_err"},
@@ -681,7 +687,6 @@ class Chain:
                 aux[name + ":tcoverflow"] = tc["overflow"] != 0    # a TimeClusterFinder capacity (timecluster.py)
             if p["tc"] in self.tz_s:
                 aux[name + ":tzoverflow"] = tc["overflow"]         # a TZ capacity, or calo clusters past CPR_CLUSTERS
-                aux[name + ":tzindet"] = tc["indeterminate"]       # recovered chunks with an unknown stale selection
             if p.get("ahf"):
                 aux[name + ":ahoverflow"] = hx["overflow"] != 0    # an AgnosticHelixFinder capacity (aprhelix.py)
             if p.get("rhf"):

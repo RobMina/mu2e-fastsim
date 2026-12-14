@@ -1,5 +1,5 @@
-"""Calorimeter-seeded tracker trigger (cpr) on the device: port of the stock CalTimePeakFinder (Offline v13_41_01,
-CalPatRec), with its arithmetic.
+"""Calorimeter-seeded tracker trigger (cpr) on the device: port of the stock CalTimePeakFinder (Offline v13_52_00 (SimJob
+MDC2025bj), unchanged since v13_41_01, CalPatRec), with its arithmetic.
 
 For each calo cluster (collection order) with energy >= MinClusterEnergy and size >= MinClusterSize, the time peak
 takes the panel hits (collection order) that carry a HitSelBits flag and none of BkgSelBits, whose time residual

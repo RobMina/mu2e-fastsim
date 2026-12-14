@@ -175,7 +175,7 @@ def test_path_stage_from_the_status_index():
 
 # --- CalHelixFinder + MergeHelices (trigger/device/calhelix.py) against the literal transcriptions ----------------
 
-CHF = {"Helicities": [-1, 1], "maxEDepAvg": 2.5e-3, "minNHitsTimeCluster": 10,
+CHF = {"Helicities": [-1, 1], "maxEDepAvg": 2.5e-3, "minNHitsTimeCluster": 10, "fitdirection": "downstream",
        "HelixFinderAlg": {"BackgroundSelectionBits": ["Background", "Noisy", "Dead"], "HelixFitSelectionBits": [],
                           "chi2hel3DMax": 9, "chi2xyMax": 5, "chi2zphiMax": 5, "dfdzErr": 1e-1, "distPatRec": 100,
                           "filter": True, "hitChi2Max": 25, "initDfDz": 0, "maxAbsTanDip": 2, "maxDfDz": 2.5e-2,
@@ -291,7 +291,7 @@ def _chf_events(rng, G, inv, n):
     return evs
 
 
-def _chf_reference(evs, G):
+def _chf_reference(evs, G, chf=CHF):
     import cal_helix_reference as CH
     import merge_helices_reference as MH
     geom = {**G, "zFace": list(G["zFace"]), "phiPanel": list(G["phiPanel"])}
@@ -301,7 +301,7 @@ def _chf_reference(evs, G):
         seeds = []
         for mem, c in zip(peaks, cls):
             tc = {"hits": sorted(mem), "has_calo": True, **c}
-            s = CH.cal_helix_finder(hits, tc, CHF, geom)
+            s = CH.cal_helix_finder(hits, tc, chf, geom)
             per_peak.append(len(s))
             seeds += [{**x, "hit_copies": x["hhits"], "has_calo": True} for x in s]
         m = MH.merge_helices(seeds, hits, MERGE, bad)
@@ -310,7 +310,7 @@ def _chf_reference(evs, G):
     return out, per_peak, merged_away
 
 
-def _chf_device(evs, G, fz, precision):
+def _chf_device(evs, G, fz, precision, chf=CHF):
     from trigger.device import calhelix
     import jax
     E, H, C = len(evs), max(len(h) for h, _, _ in evs), max(len(p) for _, p, _ in evs)
@@ -332,7 +332,7 @@ def _chf_device(evs, G, fz, precision):
                 cl[k][e, j] = c[k]
     ft = np.float64 if precision == "float64" else np.float32
     ph = {k: (v.astype(ft) if v.dtype == np.float32 else v) for k, v in ph.items()}
-    S = calhelix.settings(CHF, MERGE)
+    S = calhelix.settings(chf, MERGE)
     fn = jax.jit(lambda ph, tc, cl: calhelix.helices(ph, [tc], cl, S, G, fz, K=8, L=128)[0])
     return jax.device_get(fn(ph, tc, cl))
 
@@ -399,18 +399,65 @@ def test_cal_helix_field_default_and_precisions():
     assert (u32(rmin), u32(rmax)) != tuple(u32(v) for v in calhelix._radius_limits(S, 1.0))
 
 
+def test_cal_helix_fit_direction_setting():
+    """CalHelixFinder reads fitdirection as TrkFitDirection does (case-insensitive; dzdt +1 downstream, -1 upstream)
+    and, as the module, refuses any other name (its HelixSeed t0 needs the sign)."""
+    pytest.importorskip("jax")
+    from trigger.device import calhelix
+    assert calhelix.settings({**CHF, "fitdirection": "Upstream"}, MERGE)["dzdt"] == -1.0
+    assert calhelix.settings(CHF, MERGE)["dzdt"] == 1.0
+    for bad in ("unknown", None):
+        with pytest.raises(ValueError):
+            calhelix.settings({**CHF, "fitdirection": bad}, MERGE)
+
+
 @pytest.mark.parametrize("precision", ["float64", "float32"])
-def test_cal_helix_finder_matches_the_transcriptions(precision):
-    """CalHelixFinder + MergeHelices on synthetic events (no seed, one, two per peak, and duplicate peaks that
-    MergeHelices reduces): the device seeds equal the literal transcriptions' bit for bit."""
+def test_cal_helix_dead_straws_change_the_live_hit_ratio_and_the_filter(precision):
+    """Offline#2035 end to end on the cpr seeds: dead planes (every straw of planes 8-27) through helix.faces /
+    live_geometry give the merged CalHelixFinder seeds a `hitratio_live` above the nominal ratio where the helix
+    crosses them, with the seeds and the nominal ratio unchanged, and a HelixFilter decision that useTrackerStatus
+    flips (tests/test_trigger_device.py::_live_ratio_flips_the_filter)."""
     jax = pytest.importorskip("jax")
     jax.config.update("jax_enable_x64", precision == "float64")
     sys.path.insert(0, str(ROOT / "tests"))
+    from test_trigger_device import _live_ratio_flips_the_filter
+    from trigger.device import helix
+    G, inv, fz = _chf_geometry()
+    evs = _chf_events(np.random.default_rng(29), G, inv, 15)
+    live = np.ones((36, 6, 96), bool)
+    live[8:28] = False
+    nom = _chf_device(evs, G, fz, precision)
+    dead = _chf_device(evs, G, helix.faces(fz, helix.live_geometry(None, live.ravel())), precision)
+    seeds, raised = _live_ratio_flips_the_filter(nom, dead)
+    assert seeds >= 5 and raised >= 3, (seeds, raised)
+
+
+@pytest.mark.parametrize("fitdirection", ["downstream", "upstream"])
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_cal_helix_finder_matches_the_transcriptions(precision, fitdirection, monkeypatch):
+    """CalHelixFinder + MergeHelices on synthetic events (no seed, one, two per peak, and duplicate peaks that
+    MergeHelices reduces): the device seeds equal the literal transcriptions' bit for bit, for both fit directions
+    (the seed t0's sign, Offline#2115; TrigCalHelixFinderUe is upstream in mu2e-trig-config v8_16_00), with
+    cleanUpWeightedCircleFit removing hits (Offline#2118)."""
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", precision == "float64")
+    sys.path.insert(0, str(ROOT / "tests"))
+    import cal_helix_reference as CH
+    chf = {**CHF, "fitdirection": fitdirection}
+    removed = []
+    clean = CH.CalHelixFinderAlg.clean_up_circle
+
+    def counted(self, H, seed):
+        iw = clean(self, H, seed)
+        removed.append(iw.panel >= 0)
+        return iw
+    monkeypatch.setattr(CH.CalHelixFinderAlg, "clean_up_circle", counted)
     G, inv, fz = _chf_geometry()
     evs = _chf_events(np.random.default_rng(11), G, inv, 30)
-    ref, per_peak, merged_away = _chf_reference(evs, G)
+    ref, per_peak, merged_away = _chf_reference(evs, G, chf)
     assert {0, 1, 2} <= set(per_peak) and merged_away > 0, (per_peak, merged_away)
-    dev = _chf_device(evs, G, fz, precision)
+    assert sum(removed) > 0, len(removed)
+    dev = _chf_device(evs, G, fz, precision, chf)
     n, bad = _chf_compare(ref, dev, precision)
     assert n > 10 and not bad, (n, bad[:10])
     assert not np.any(dev["err"]) and not np.any(dev["overflow"])

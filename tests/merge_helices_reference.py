@@ -1,4 +1,4 @@
-"""A literal transcription of MergeHelices::produce (TrkReco, Offline v13_41_01) for the cpr device port's tests:
+"""A literal transcription of MergeHelices::produce (TrkReco, Offline v13_52_00 (SimJob MDC2025bj); unchanged since v13_41_01) for the cpr device port's tests:
 the list-erase loop over the seeds of the HelixFinders in order, compareHelices (UseCalo: a seed with a calo
 cluster beats one without), countHits / countOverlaps over the straw hits of the seeds' panel hits that carry none
 of BadHitFlags, and findchisq, which overwrites chi2dXY / chi2dZPhi of the surviving seeds. numpy float32 scalars
