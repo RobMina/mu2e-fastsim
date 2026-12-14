@@ -153,32 +153,50 @@ LIGHT_BACKENDS = ("numpy", "jax", "auto")
 _DEVICE_TABLES = {}
 
 
+_TWIN = []
+
+
+def twin_available():
+    """JAX and scintfibrefastsim's optics_jax import (the "auto" light backend falls back to numpy otherwise)."""
+    if not _TWIN:
+        try:
+            from scintfibrefastsim.response import optics_jax  # noqa: F401
+            _TWIN.append(True)
+        except Exception:
+            _TWIN.append(False)
+    return _TWIN[0]
+
+
 def light_backend(backend):
     """The light backend: "numpy" (the reference, one call per sector), "jax" (every sector's rows in one device call,
-    scintfibrefastsim.response.optics_jax; equal to numpy up to float rounding) or "auto" (jax when JAX is
-    installed, else numpy)."""
+    scintfibrefastsim.response.optics_jax; equal to numpy up to float rounding) or "auto" (jax when JAX and the
+    twin are installed, else numpy)."""
     if backend not in LIGHT_BACKENDS:
         raise ValueError(f"light backend {backend!r}: expected one of {LIGHT_BACKENDS}")
     if backend == "auto":
-        try:
-            import jax  # noqa: F401
-        except Exception:
-            return "numpy"
-        return "jax"
+        return "jax" if twin_available() else "numpy"
     return backend
 
 
 def device_tables(tables):
-    """optics_jax.DeviceTables of these TableModels, in this order (cached per set of table objects)."""
+    """optics_jax.DeviceTables holding at least these TableModels. The set grows: a call whose tables are all in the
+    last set reuses it (no new upload, no new compile shape), otherwise the last set's tables plus the new ones are
+    stacked. Tables are copied to the device when stacked: a TableModel changed in place afterwards is not seen
+    (Context.table_for only adds new table objects)."""
     from scintfibrefastsim.response import optics_jax as OJ
     tables = tuple(tables)
-    key = tuple(id(t) for t in tables)
-    got = _DEVICE_TABLES.get(key)
-    if got is None or any(a is not b for a, b in zip(got[0], tables)):
-        if len(_DEVICE_TABLES) > 32:
-            _DEVICE_TABLES.clear()
-        got = _DEVICE_TABLES[key] = (tables, OJ.DeviceTables(tables))
-    return got[1]
+    last = _DEVICE_TABLES.get("last")
+    if last is not None:
+        held = {id(t): t for t in last.tables}
+        if all(held.get(id(t)) is t for t in tables):
+            return last
+    have = list(last.tables) if last is not None else []
+    if len(have) > 64:                     # bounded: start again from this call's tables
+        have = []
+    seen = {id(t) for t in have}
+    dt = OJ.DeviceTables(have + [t for t in tables if id(t) not in seen])
+    _DEVICE_TABLES["last"] = dt
+    return dt
 
 
 class LightBatch:

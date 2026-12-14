@@ -76,11 +76,18 @@ def test_sector_pe_scaled(counters, dtype, times):
     mu = _muons(1500)
     dg = M.build(M.Design(), counters, {n: s.yield_per_mev for n, s in ctx.sectors.items()})
     idx, pos = V.sector_crossings(dg, mu["origin"], mu["direction"])
+    perm = np.random.default_rng(5).permutation(len(idx))        # sectors interleaved (crossings come grouped)
+    idx, pos = idx[perm], pos[perm]
     cfg = O.OpticsConfig(aging=0.9)
     a = F.sector_pe(dg, ctx, idx, pos, mu["p"], cfg, dtype, times=times)
     b = F.sector_pe(dg, ctx, idx, pos, mu["p"], cfg, dtype, times=times, backend="jax")
-    assert len(idx) > 1000 and ((a if times is None else a[0]) > 0).any()
+    sec = dg.sector[idx[:, 1]]
+    lit = (a if times is None else a[0]).max(1) > 0
+    assert len(idx) > 1000 and all(lit[sec == s].any() for s in range(len(dg.sector_names)))
     _same(a, b, dtype)
+    only = sec == 1                                                  # the first sector has no rows
+    _same(F.sector_pe(dg, ctx, idx[only], pos[only], mu["p"], cfg, dtype, times=times),
+          F.sector_pe(dg, ctx, idx[only], pos[only], mu["p"], cfg, dtype, times=times, backend="jax"), dtype)
     e = F.sector_pe(dg, ctx, idx[:0], pos[:0], mu["p"], cfg, dtype, times=times, backend="jax")
     assert (e if times is None else e[0]).shape == (0, 2)
 
@@ -114,10 +121,15 @@ def test_swap_sector_pe_every_mode(counters, dtype):
         sw = S.build({("A", 1): rep}, dg0, counters)
         sctx = S.context(ctx, sw)
         idx, pos = V.sector_crossings(sw.dg, mu["origin"], mu["direction"])
+        perm = np.random.default_rng(6).permutation(len(idx))
+        idx, pos = idx[perm], pos[perm]
+        swapped = np.isin(sw.dg.sector[idx[:, 1]], [sw.dg.sector_names.index(n) for n in sw.pseudo])
+        assert swapped.any()
         for times in (None, "q10"):
             a = S.sector_pe(sw, sctx, idx, pos, mu["p"], O.OpticsConfig(), dtype, times=times, ref_prism=ref)
             b = S.sector_pe(sw, sctx, idx, pos, mu["p"], O.OpticsConfig(), dtype, times=times, ref_prism=ref,
                             backend="jax")
+            assert ((a if times is None else a[0])[swapped] > 0).any()       # the swapped module's rows get light
             _same(a, b, dtype)
 
 
@@ -141,8 +153,40 @@ def test_scores_agree(counters, dtype):
     np.testing.assert_allclose(nom_b.scored.pm, nom_a.scored.pm, **_tol(dtype))
 
 
-def test_light_backend_names():
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_swap_scores_through_the_config(counters, dtype):
+    """swap.evaluate of a tri_scaled module with the time window: the device light (FomConfig.light_backend) gives
+    the reference's figures to rounding."""
+    mu = _muons(2000)
+    ctx = _native(counters, t=19.8, w=40.0)
+    rep = S.Replacement(profile="triangle", width=30.0, thickness=15.0, optics="scaled")
+    out = {}
+    for lb in ("numpy", "jax"):
+        cfg = F.FomConfig(light_backend=lb, time_window=TW)
+        nom = S.nominal(mu, ctx, cfg, dtype)
+        out[lb] = S.evaluate({("A", 1): rep}, mu, ctx, cfg, dtype, nom=nom, ref_prism=(19.8, 40.0))
+    for k in ("inefficiency", "delta_inefficiency", "ly_ratio"):
+        assert out["jax"][k] == pytest.approx(out["numpy"][k], rel=1e-4 if dtype == np.float32 else 1e-9,
+                                              abs=1e-12), k
+
+
+def test_light_backend_names(monkeypatch):
     assert O.light_backend("numpy") == "numpy" and O.light_backend("jax") == "jax"
     assert O.light_backend("auto") == "jax"
+    monkeypatch.setattr(O, "_TWIN", [False])                        # no twin (JAX alone, or an older package)
+    assert O.light_backend("auto") == "numpy"
     with pytest.raises(ValueError):
         O.light_backend("cuda")
+
+
+def test_device_tables_grow_and_reuse(counters):
+    ctx = _ctx(counters)
+    t0, t1 = ctx.table_for("A"), ctx.table_for("B")
+    O._DEVICE_TABLES.clear()
+    a = O.device_tables([t0])
+    b = O.device_tables([t1])                                       # grows: the last set plus the new table
+    assert [x is y for x, y in zip(b.tables, (t0, t1))] == [True, True]
+    assert O.device_tables([t1, t0]) is b and O.device_tables([t0]) is b
+    t0b = dataclasses.replace(t0)                                    # a new table object: a new set
+    c = O.device_tables([t0b])
+    assert c is not b and c.tables[-1] is t0b and a is not b

@@ -701,6 +701,7 @@ def nominal_key(muons, ctx, cfg, dtype):
             h.update(pickle.dumps(ctx.tables[t]))
     here = os.path.dirname(os.path.abspath(__file__))
     h.update(repr(("jax", V.jax_available())).encode())     # what the "auto" backends resolve to
+    h.update(repr(("light", O.light_backend(cfg.light_backend))).encode())
     for m in ("swap.py", "fom.py", "veto.py", "optics.py", "module.py", "layout.py", "below.py", "segments_jax.py",
               "timewindow_jax.py"):
         if os.path.exists(os.path.join(here, m)):
