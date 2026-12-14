@@ -236,8 +236,10 @@ def test_build_rows_are_the_per_chunk_entry_states(monkeypatch, tmp_path):
     small = DS.build("run2", gdml, counters, 5000, seed=4, chunk=10000, require_gpu=False, selected_capacity=99,
                      transport_batch=1024)
     assert made == [gdml, gdml]                         # a new batch size builds its own
-    assert (small["provenance"]["transport_batch"], small["provenance"]["transport_group"]) == (1024, 128)
-    assert (out["provenance"]["transport_batch"], out["provenance"]["transport_group"]) == (4096, 32)
+    from crvfastsim.design.entry_jax import default_group   # 1 on a CPU backend, GROUP_ROWS // batch otherwise
+    assert (small["provenance"]["transport_batch"], small["provenance"]["transport_group"]) == (1024, default_group(1024))
+    assert (out["provenance"]["transport_batch"], out["provenance"]["transport_group"]) == (4096, default_group(4096))
+    assert default_group(1024) == (1 if jax.default_backend() == "cpu" else 128)
 
 
 def test_device_build_bookkeeping(monkeypatch, tmp_path):
