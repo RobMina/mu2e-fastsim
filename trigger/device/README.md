@@ -677,6 +677,17 @@ GPU. A narrower scan sums fewer slots, so a single fit can round differently fro
 relative, in the unit test). The tiers and widths add compiled branches: setup with a warm compile cache is 70 s,
 against 57 s before.
 
+`Chain.decide` and `decide_packed` move a batch to the device with one `jax.device_put` of its arrays; `jnp.asarray`
+per array ran a small copy program each (about 13 per block). Same decisions bit for bit. Another job, same settings:
+
+| | float32 (events/s) | float64 (events/s) |
+|---|---|---|
+| main before the helix tiers | 31,627 | 26,534 |
+| helix tiers, plain 3 x 3 solves and one device_put per batch (default) | 44,032 | 40,053 |
+
+At this rate the GPU is busy about a fifth of the wall time: the host's per-block cost (command-buffer update and
+graph launch, about 12 ms per block of 1024 events) is the limit.
+
 ## Data provenance (track fit)
 
 `data/ElementsList.data`, `data/IsotopesList.data` and `data/MaterialsList.data` are Mu2e Offline v13_41_01's
