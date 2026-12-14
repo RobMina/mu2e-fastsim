@@ -38,6 +38,7 @@ added where stock had aluminium or air holds no pool deposits (they were never t
 """
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 
 import numpy as np
@@ -400,10 +401,11 @@ def make_pulses(pieces, pe, delay, timing, rng, cfg=DesignResponse()):
                 seq=np.zeros(len(e), np.int64))
 
 
-def find(P, G, cuts, nbars, fcfg=None, use_jax=True):
+def find(P, G, cuts, nbars, fcfg=None, use_jax=True, finder=None):
     """Clusters of the pulses with the stock finder (JAX tiers + NumPy fallback, or NumPy only): the cluster dict
-    fastmc.coinc_table reads (with cl_pos and the pulse table under "pulses")."""
-    fcfg = fcfg or C.FinderConfig(cuts=dict(cuts))
+    fastmc.coinc_table reads (with cl_pos and the pulse table under "pulses"). fcfg: the full finder configuration;
+    else `finder` (the stock model's FinderConfig, coinc.FINDER_MODELS; None = the default model) with these cuts."""
+    fcfg = fcfg or dataclasses.replace(finder or C.FinderConfig(), cuts=dict(cuts))
     status = np.zeros(nbars * 4, np.int64)
     cols = [P[k] for k in ("idx", "bar", "sipm", "time", "pe", "seq")]
     if use_jax and int(np.max(G.layer)) >= C.N_LAYERS:
@@ -434,11 +436,12 @@ def find(P, G, cuts, nbars, fcfg=None, use_jax=True):
 
 
 def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10, use_jax=True, timers=None,
-            dtype=np.float64, searches=None, pe_fn=None):
+            dtype=np.float64, searches=None, pe_fn=None, finder=None):
     """Mixed pool steps (fastmc.draw) -> coincidence table on the design (fastmc.coinc_table columns) and the
     deposit coverage (kept / total deposit energy). dtype: the deposit PE arithmetic (float32 or float64).
     searches: [Search] whose coincidences are united (default: the stock finder on dg; module swaps:
-    swap_searches); pe_fn: deposit_pe's optics."""
+    swap_searches); pe_fn: deposit_pe's optics; finder: the stock model's FinderConfig (coinc.FINDER_MODELS of the run
+    configuration's offline_model: timeOffset, reflected-pulse cut; None = the default model), cuts from the searches."""
     dtype = np.dtype(dtype).type          # the optics take the scalar type (np.float32), not a dtype instance
     import time as _time
     from . import fastmc as FM
@@ -464,7 +467,7 @@ def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10,
         P = make_pulses(pieces, pe, delay, timing, rng, cfg)
         t3 = _time.perf_counter()
         for i, sr in enumerate(searches):
-            o = find(P, sr.G, sr.cuts, dg.nbars, use_jax=use_jax)
+            o = find(P, sr.G, sr.cuts, dg.nbars, use_jax=use_jax, finder=finder)
             outs[i].append(o if sr.keep is None else _keep_clusters(o, sr.keep))
         t4 = _time.perf_counter()
         for k, v in (("rebin_s", t1 - t0), ("optics_s", t2 - t1), ("pulses_s", t3 - t2), ("finder_s", t4 - t3)):

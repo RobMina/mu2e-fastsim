@@ -60,10 +60,10 @@ def lrint(x):
     return int(np.rint(x))                             # round half to even, as the default rounding mode
 
 
-def stock_digis(chan, time, charge, tdc0, tmpl, undershoot, cfg, window, advance):
+def stock_digis(chan, time, charge, tdc0, tmpl, undershoot, cfg, window):
     """CrvWaveformsGenerator::produce (ZS part, no noise) + MakeCrvWaveforms::MakeWaveform + CrvDigitizer, per SiPM.
-    advance: samples from a digi start to the next possible start (stock 13: the inner loop's twelve ++i and the outer
-    loop's ++i; the NumPy port resumes at 12, waveform_jax's stock_scan at 13)."""
+    After a digi the scan resumes numberSamplesZS samples on: the inner loop's twelve ++i, then the stock --i that
+    cancels the outer loop's ++i. A start outside the digitisation window only takes the outer ++i."""
     zs, prec, qref, end_time = cfg.samples_zs, cfg.single_pe_precision, cfg.single_pe_reference_charge, \
         cfg.single_pe_max_time
     step = lrint(PERIOD / prec)
@@ -127,8 +127,7 @@ def stock_digis(chan, time, charge, tdc0, tmpl, undershoot, cfg, window, advance
                     adc = [int(min(max(v * cfg.adc_conversion + cfg.pedestal + 0.5, cfg.min_adc), cfg.max_adc))
                            for v in volts]
                     digis.append((c, t_digi, lrint((t_digi - T0) / PERIOD), volts, adc))
-                    i += advance - zs
-                    continue
+                    i -= 1                                # stock --i
                 i += 1
     return dict(chan=np.array([d[0] for d in digis], np.int64), start=np.array([d[1] for d in digis]),
                 starttdc=np.array([d[2] for d in digis], np.int64),
@@ -251,7 +250,7 @@ def test_waveforms_are_the_stock_generator(wcfg, window):
     chan, time, charge, tdc0 = charges(wcfg)
     tmpl, undershoot = stock_load(wcfg.single_pe_file, wcfg.single_pe_precision, wcfg.single_pe_stretch,
                                   wcfg.single_pe_scale, wcfg.single_pe_max_time)
-    ref = stock_digis(chan, time, charge, tdc0, tmpl, undershoot, wcfg, window, advance=wcfg.samples_zs)
+    ref = stock_digis(chan, time, charge, tdc0, tmpl, undershoot, wcfg, window)
     got = WF.synthesize(chan, time, charge, tdc0, wcfg, window=window)
     assert_digis(got, ref)
     assert set(ref["chan"].tolist()) >= {0, 3, 4}
@@ -268,11 +267,44 @@ def test_waveform_jax_stock_scan_is_the_stock_generator(wcfg):
     tmpl, undershoot = stock_load(wcfg.single_pe_file, wcfg.single_pe_precision, wcfg.single_pe_stretch,
                                   wcfg.single_pe_scale, wcfg.single_pe_max_time)
     window = (320.0, 1500.0)
-    ref = stock_digis(chan, time, charge, tdc0, tmpl, undershoot, wcfg, window, advance=wcfg.samples_zs + 1)
+    ref = stock_digis(chan, time, charge, tdc0, tmpl, undershoot, wcfg, window)
     got = WJ.synthesize(chan, time, charge, tdc0, wcfg, window=window, stock_scan=True)
     assert_digis(got, ref, exact=False)
     numpy = WF.synthesize(chan, time, charge, tdc0, wcfg)
     assert_digis(WJ.synthesize(chan, time, charge, tdc0, wcfg), numpy, exact=False)
+
+
+def test_adc_clamped_before_the_int16_narrowing(wcfg):
+    """Mu2e/Offline#1956 (stock since v13_40_00): samples with V * adc_conversion + pedestal beyond the int16 range read
+    max_adc (narrowing first would wrap around), in the NumPy port and in the JAX path."""
+    i16 = np.iinfo(np.int16).max
+    qref = wcfg.single_pe_reference_charge
+    peak = float(np.max(WF.template(wcfg)))
+    nq = 30                                                   # passes the count and MaxChargesWithinTimeWindow
+    npe = math.ceil(4 * (i16 - wcfg.pedestal) / (wcfg.adc_conversion * peak) / nq)
+    chan = np.zeros(nq, np.int64)
+    time = 400.0 + np.linspace(0.0, 2.0, nq)
+    charge = np.full(nq, npe * qref)
+    tdc0 = np.zeros(1)
+    window = (0.0, 1e5)
+    tmpl, undershoot = stock_load(wcfg.single_pe_file, wcfg.single_pe_precision, wcfg.single_pe_stretch,
+                                  wcfg.single_pe_scale, wcfg.single_pe_max_time)
+    ref = stock_digis(chan, time, charge, tdc0, tmpl, undershoot, wcfg, window)
+    got = WF.synthesize(chan, time, charge, tdc0, wcfg, window=window)
+    assert_digis(got, ref)
+    assert (got["volt"] * wcfg.adc_conversion + wcfg.pedestal > i16).any()
+    over = got["volt"] * wcfg.adc_conversion + wcfg.pedestal + 0.5 >= wcfg.max_adc
+    assert over.any() and (got["adc"][over] == wcfg.max_adc).all()
+    assert (got["adc"] >= wcfg.min_adc).all() and (got["adc"] <= wcfg.max_adc).all()
+    pytest.importorskip("jax")
+    from crvfastsim.reco import waveform_jax as WJ
+    jgot = WJ.synthesize(chan, time, charge, tdc0, wcfg, window=window)
+    for k in ("chan", "starttdc"):
+        np.testing.assert_array_equal(jgot[k], ref[k], err_msg=k)
+    np.testing.assert_allclose(jgot["volt"], ref["volt"], rtol=1e-5 if dprec.SINGLE else 1e-12,
+                               atol=1e-5 if dprec.SINGLE else 1e-12)
+    np.testing.assert_array_equal(np.asarray(jgot["adc"])[over], wcfg.max_adc)
+    assert np.max(np.abs(np.asarray(jgot["adc"], np.int64) - ref["adc"]), initial=0) <= (1 if dprec.SINGLE else 0)
 
 
 def test_bucketed_and_fixed_synthesis_follow_the_numpy_port(wcfg):
@@ -488,6 +520,9 @@ def test_runconfig_model_pins(name, model):
     f = rc.finder()
     assert (f.time_offset, f.ignore_reflected_pulses) == (C.FINDER_MODELS[model].time_offset,
                                                           C.FINDER_MODELS[model].ignore_reflected_pulses)
+    assert rc.pixel_id() == runconfig.PIXEL_ID_MODELS[model] if name != "run2_v09" else rc.pixel_id() == "lrint"
+    from crvfastsim import response_config as RC
+    assert RC.model_of(RC.parse(rc.response_preset())) == model
     cc = rc.chain_config()
     if model == runconfig.OFFLINE_MODELS[0]:
         assert cc.waveform is None and cc.pulse_reco is None

@@ -142,17 +142,39 @@ def cluster_layout(chan, time, tdc0_of_chan, cfg):
                                gap_periods=N_DIGI_PERIODS_GAP)
 
 
+adc_counts = _lib.adc_counts   # ADC = int16(clamp(V * adc_conversion + pedestal + 0.5)), clamped before the narrowing
+
+
 def _template(cfg):
     return template(cfg)
 
 
+# charge-sample entries per synthesize batch: 2,000,000 charges at the 10-sample reach of the 100 ns v3 template, the
+# batch size of the v13_41_00 model (unchanged there)
+MAX_CHARGE_SAMPLES = 20_000_000
+
+
+def charge_reach(cfg):
+    """The most samples one charge reaches: ceil(singlePEWaveformMaxTime / period) + 2 (10 for the 100 ns v3 template,
+    322 for the 4000 ns v4 template of Offline v13_52_00, SimJob MDC2025bj)."""
+    return int(np.ceil(cfg.single_pe_max_time / PERIOD)) + 2
+
+
 def synthesize(chan, time, charge, tdc0_of_chan, cfg=WaveformConfig(), window=(0.0, 1e5), rng=None,
-               max_charges=2_000_000):
-    """Zero-suppressed digis from SiPM charges, in batches of whole charge clusters (memory ~ 10 x charges per batch).
+               max_charges=None):
+    """Zero-suppressed digis from SiPM charges, in batches of whole charge clusters.
+
+    Memory per batch ~ charges x charge_reach(cfg) scatter entries (each charge adds to every sample its template
+    reaches, up to the end cap) plus clusters x the batch's longest waveform for the dense waveforms. max_charges None
+    (the default): MAX_CHARGE_SAMPLES // charge_reach(cfg) charges per batch, which bounds the first term (2,000,000 for
+    the v3 template, ~62,000 for v4). The second term is not bounded by the batching: with the v4 cluster gap
+    (4050 ns) on-spill clusters need well over a hundred samples and off-spill clusters chain over microseconds
+    (hundreds of samples).
 
     chan [Q] channel id per charge (any int label, charges grouped by chan and time-ordered within it), time [Q] ns,
     charge [Q] C, tdc0_of_chan: callable or array mapping chan -> TDC0 time [ns]. rng None = no noise.
     Returns dict: per-digi 'chan', 'start' (ns), 'starttdc', 'volt' [D,12], 'adc' [D,12]; and per-cluster 'cluster_*'.
     """
     return _lib.synthesize(chan, time, charge, tdc0_of_chan, cfg, _template(cfg), period=PERIOD,
-                           gap_periods=N_DIGI_PERIODS_GAP, window=window, rng=rng, max_charges=max_charges)
+                           gap_periods=N_DIGI_PERIODS_GAP, window=window, rng=rng,
+                           max_charges=max_charges or max(1, MAX_CHARGE_SAMPLES // charge_reach(cfg)))

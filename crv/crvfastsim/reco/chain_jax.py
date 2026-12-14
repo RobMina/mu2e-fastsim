@@ -148,6 +148,10 @@ def run(W, G, status, n_chunks=8, rounds=3, batch=65536, L=12, coinc_cfg=C.Finde
     edges = np.r_[edges, len(W["ev"])]
     chunks = [np.arange(edges[i], edges[i + 1]) for i in range(n_chunks) if edges[i + 1] > edges[i]]
     pul, coin, outs, kept, pulses = {}, {}, [], {}, {}
+    # the reflected-pulse flags are carried only where ignoreReflectedPulses uses them (the v13_41_00 model's pulse
+    # tables keep their columns)
+    want_refl = bool(getattr(coinc_cfg, "ignore_reflected_pulses", False))
+    refl_kw = {"with_reflected": True} if want_refl else {}
     tic = lambda: _time.perf_counter()
     add = lambda k, t0: timers.__setitem__(k, timers.get(k, 0.0) + tic() - t0)
     t_all = tic()
@@ -158,12 +162,14 @@ def run(W, G, status, n_chunks=8, rounds=3, batch=65536, L=12, coinc_cfg=C.Finde
             add("pulse_dispatch_s", t0)
         if 0 <= k - 1 < len(chunks):
             t0 = tic()
-            wrow, seq, pe, tm, rf, nredo = (
-                _pulse_collect(pul.pop(k - 1), W, chunks[k - 1], cfg_np, True, timers, capacities, with_reflected=True)
-                if device_refit else _pulse_collect(pul.pop(k - 1), W, chunks[k - 1], cfg_np, with_reflected=True))
+            got = (_pulse_collect(pul.pop(k - 1), W, chunks[k - 1], cfg_np, True, timers, capacities, **refl_kw)
+                   if device_refit else _pulse_collect(pul.pop(k - 1), W, chunks[k - 1], cfg_np, **refl_kw))
+            wrow, seq, pe, tm = got[:4]
+            rf, nredo = (got[4], got[5]) if want_refl else (None, got[4])
             if cfg_np.ignore_channels:
                 keep = (status[W['bar'][wrow] * 4 + W['sipm'][wrow]] & 0b010) == 0
-                wrow, seq, pe, tm, rf = wrow[keep], seq[keep], pe[keep], tm[keep], rf[keep]
+                wrow, seq, pe, tm = wrow[keep], seq[keep], pe[keep], tm[keep]
+                rf = rf[keep] if rf is not None else None
             if "toff" in W and cfg_np.use_time_offset_db:
                 tm = tm + W["toff"][wrow] * cfg_np.time_offset_scale
             if "event_t0" in W:  # bunch correction is independent of DB calibration enable/scale
@@ -175,7 +181,8 @@ def run(W, G, status, n_chunks=8, rounds=3, batch=65536, L=12, coinc_cfg=C.Finde
             if add_pulses is not None:
                 from .background import merge_pulses
                 B = add_pulses(np.unique(W["ev"][chunks[k - 1]]))
-                ev, idx, bar, sipm, tm, pe, seq, _, rf = merge_pulses(ev, idx, bar, sipm, tm, pe, seq, B, carry=rf)
+                ev, idx, bar, sipm, tm, pe, seq, _, *rf = merge_pulses(ev, idx, bar, sipm, tm, pe, seq, B, carry=rf)
+                rf = rf[0] if rf else None
                 timers["background_pulses"] = timers.get("background_pulses", 0) + len(B["ev"])
             add("pulse_collect_s", t0)
             t0 = tic()
@@ -185,7 +192,8 @@ def run(W, G, status, n_chunks=8, rounds=3, batch=65536, L=12, coinc_cfg=C.Finde
             add("coinc_async_s", t0)
             timers["pulses"] = timers.get("pulses", 0) + len(ev)
             if keep_pulses:
-                kept[k - 1] = dict(ev=ev, idx=idx, bar=bar, sipm=sipm, seq=seq, pe=pe, time=tm, reflected=rf)
+                kept[k - 1] = dict(ev=ev, idx=idx, bar=bar, sipm=sipm, seq=seq, pe=pe, time=tm,
+                                   **({"reflected": rf} if rf is not None else {}))
         if 0 <= k - 2 < len(chunks):
             t0 = tic()
             h = coin.pop(k - 2)

@@ -146,28 +146,22 @@
     ]
   },
   "waveform": {
-    "single_pe_file": "Offline/CRVResponse/data/singlePEWaveform_v4.txt",
+    "single_pe_file": "Offline/CRVResponse/data/singlePEWaveform_v3.txt",
     "single_pe_precision": 0.5,
-    "single_pe_stretch": 0.983,
-    "single_pe_max_time": 4000.0,
+    "single_pe_stretch": 1.047,
+    "single_pe_max_time": 100.0,
     "single_pe_reference_charge": 2.652e-13,
-    "min_voltage": 0.031,
+    "min_voltage": 0.0275,
     "noise": 0.0004,
     "samples_zs": 12,
     "adc_conversion": 2300.0,
     "pedestal": 100,
     "min_adc": 0,
-    "max_adc": 4095,
-    "single_pe_scale": 1.139,
-    "template_about_peak": true,
-    "lead_periods": 3,
-    "window_prefilter": true,
-    "end_cap_samples": 16,
-    "template_lockstep": true
+    "max_adc": 4095
   },
   "pulse_reco": {
     "min_adc_difference": 40.0,
-    "default_beta": 15.0,
+    "default_beta": 19.0,
     "min_beta": 5.0,
     "max_beta": 40.0,
     "max_time_difference": 15.0,
@@ -183,19 +177,12 @@
     "max_pulses": 8,
     "lm_iterations": 40,
     "limit_tolerance": 0.01,
-    "knife_edge_adc": 1.0,
-    "remove_ringing_artifacts": true,
-    "ringing_height_scale": 0.0684,
-    "ringing_time_shift": 51.1,
-    "ringing_beta_scale": 0.75,
-    "reflected_max_height_ratio": 0.3,
-    "reflected_min_dt": 30.0,
-    "reflected_max_dt": 80.0
+    "knife_edge_adc": 1.0
   },
   "finder": {
     "fiber_signal_speed": 140.0,
     "max_time_interval": 20.0,
-    "time_offset": 30.8,
+    "time_offset": 34.5,
     "compensate_status_bits": [
       0,
       1,
@@ -204,7 +191,6 @@
     "ignore_secondary_pulses": true,
     "add_opposite_side_pulses": true,
     "big_cluster_threshold": 50000,
-    "ignore_reflected_pulses": true,
     "cuts": {
       "EX": {
         "pe_threshold": 8,

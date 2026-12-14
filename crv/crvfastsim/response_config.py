@@ -7,6 +7,11 @@ import math
 from pathlib import Path
 
 DEFAULT_PATH = Path(__file__).with_name('configs') / 'response_v1.json'
+# shipped presets per stock CRV model (runconfig.OFFLINE_MODELS). response_v1 is the Offline v13_41_00 model and the
+# default (published endpoints and kits keep it and its identity); response_v2 is Offline v13_52_00 (SimJob
+# MDC2025bj), selected by its top-level "offline_model" (in a configuration or a patch) or parse(..., model=)
+PRESETS = {'v13_41_00': DEFAULT_PATH, 'v13_52_00': DEFAULT_PATH.with_name('response_v2.json')}
+DEFAULT_MODEL = 'v13_41_00'
 
 
 @dataclass(frozen=True)
@@ -46,12 +51,7 @@ FIELDS = {
         **fields('ADC', 'conditions', 'pedestal', minimum=0, maximum=4095),
         **fields('ADC', 'asset_dependent_design', 'min_adc max_adc', kind='integer', fixed=True),
         **fields('count', 'asset_dependent_design', 'samples_zs', kind='integer', fixed=True),
-        'single_pe_file': Field('path', 'asset', kind='path'),
-        # Offline v13_52_00 (SimJob MDC2025bj): template height scale, and the algorithm of the release
-        **fields('1', 'calibration', 'single_pe_scale', minimum=0, positive=True),
-        **fields('1', 'stock_compatibility', 'template_about_peak window_prefilter template_lockstep', kind='boolean',
-                 fixed=True),
-        **fields('count', 'stock_compatibility', 'lead_periods end_cap_samples', kind='integer', fixed=True)},
+        'single_pe_file': Field('path', 'asset', kind='path')},
     'pulse_reco': {
         **fields('ADC', 'reconstruction', 'min_adc_difference', minimum=0, positive=True),
         **fields('ADC', 'reconstruction', 'pedestal_undershoot_threshold', minimum=0),
@@ -63,11 +63,7 @@ FIELDS = {
         **fields('1', 'stock_compatibility', 'time_offset_scale', fixed=True),
         **fields('count', 'numerical', 'max_pulses lm_iterations', kind='integer', fixed=True),
         **fields('1', 'numerical', 'limit_tolerance', fixed=True),
-        **fields('ADC', 'numerical', 'knife_edge_adc', fixed=True),
-        **fields('1', 'stock_compatibility', 'remove_ringing_artifacts', kind='boolean', fixed=True),
-        **fields('1', 'reconstruction', 'ringing_height_scale ringing_beta_scale reflected_max_height_ratio',
-                 fixed=True),
-        **fields('ns', 'reconstruction', 'ringing_time_shift reflected_min_dt reflected_max_dt', fixed=True)},
+        **fields('ADC', 'numerical', 'knife_edge_adc', fixed=True)},
     'finder': {
         **fields('mm/ns', 'reconstruction', 'fiber_signal_speed', minimum=0, positive=True),
         **fields('ns', 'reconstruction', 'max_time_interval', minimum=0, positive=True),
@@ -75,7 +71,6 @@ FIELDS = {
         'compensate_status_bits': Field('bit index', 'stock_compatibility', kind='array', fixed=True),
         'ignore_secondary_pulses': Field('1', 'stock_compatibility', kind='boolean', fixed=True),
         'add_opposite_side_pulses': Field('1', 'stock_compatibility', kind='boolean'),
-        'ignore_reflected_pulses': Field('1', 'stock_compatibility', kind='boolean', fixed=True),
         'big_cluster_threshold': Field('count', 'numerical', kind='integer', fixed=True)},
     'timing': {
         'window': Field('ns', 'scenario', kind='array', fixed=True),
@@ -83,6 +78,36 @@ FIELDS = {
         'phase_scope': Field('1', 'scenario', kind='enum'),
         'timeoffset_mode': Field('1', 'conditions', kind='enum')},
 }
+# the fields only the Offline v13_52_00 (SimJob MDC2025bj) preset has: the template height scale and the waveform
+# algorithm of the release, the ringing subtraction and the reflected-pulse flag and cut
+MODEL_FIELDS = {'v13_41_00': {}, 'v13_52_00': {
+    'waveform': {
+        **fields('1', 'calibration', 'single_pe_scale', minimum=0, positive=True),
+        **fields('1', 'stock_compatibility', 'template_about_peak window_prefilter template_lockstep', kind='boolean',
+                 fixed=True),
+        **fields('count', 'stock_compatibility', 'lead_periods end_cap_samples', kind='integer', fixed=True)},
+    'pulse_reco': {
+        **fields('1', 'stock_compatibility', 'remove_ringing_artifacts', kind='boolean', fixed=True),
+        **fields('1', 'reconstruction', 'ringing_height_scale ringing_beta_scale reflected_max_height_ratio',
+                 fixed=True),
+        **fields('ns', 'reconstruction', 'ringing_time_shift reflected_min_dt reflected_max_dt', fixed=True)},
+    'finder': {'ignore_reflected_pulses': Field('1', 'stock_compatibility', kind='boolean', fixed=True)}}}
+
+
+def model_of(config):
+    """The stock CRV model of a configuration or patch: its "offline_model" (only the v13_52_00 preset has one)."""
+    model = config.get('offline_model', DEFAULT_MODEL) if isinstance(config, dict) else DEFAULT_MODEL
+    if model not in PRESETS:
+        raise ValueError(f'offline_model must be one of {sorted(PRESETS)}')
+    return model
+
+
+def fields_of(model):
+    """FIELDS of a model's preset."""
+    extra = MODEL_FIELDS[model]
+    return {block: {**specs, **extra.get(block, {})} for block, specs in FIELDS.items()}
+
+
 SECTOR_FIELDS = {'table': Field('LUT id', 'asset', kind='string', fixed=True),
                  'reflector': Field('1', 'asset_dependent_design', kind='integer', fixed=True),
                  'yield_per_mev': Field('photons/MeV', 'calibration', minimum=0)}
@@ -113,8 +138,9 @@ def loads(text):
                       parse_constant=lambda x: (_ for _ in ()).throw(ValueError(f'nonfinite JSON value: {x}')))
 
 
-def defaults():
-    return loads(DEFAULT_PATH.read_text())
+def defaults(model=None):
+    """The shipped preset of a stock CRV model (None: the default, response_v1)."""
+    return loads(PRESETS[model or DEFAULT_MODEL].read_text())
 
 
 def _field(name, value, spec, nominal):
@@ -159,14 +185,15 @@ def _block(name, values, specs, nominal):
 
 def validate(config, *, kit=False):
     """Structural/backend support, not a commissioned physics-validity envelope or BO prior."""
-    d = defaults()
+    model = model_of(config)
+    d = defaults(model)
     if not isinstance(config, dict) or set(config) != set(d):
         raise ValueError('configuration has unknown or missing top-level fields')
     if type(config['schema']) is not int or config['schema'] != 1:
         raise ValueError('response configuration requires schema=1')
     if config['scenario'] != 'extracted_v04':
         raise ValueError('response configuration supports only extracted_v04')
-    for block, specs in FIELDS.items():
+    for block, specs in fields_of(model).items():
         nested = {'response': ('sectors', 'speed_ratio', 'atten_ratio'), 'finder': ('cuts',)}.get(block, ())
         v = config[block]
         if not isinstance(v, dict) or set(v) != set(specs) | set(nested):
@@ -232,8 +259,9 @@ def _merge(base, patch, trail=''):
     return base
 
 
-def parse(source=None, *, kit=False):
-    """Load a JSON path/object or inline JSON; omitted fields inherit the shipped schema-v1 preset."""
+def parse(source=None, *, kit=False, model=None):
+    """Load a JSON path/object or inline JSON; omitted fields inherit the shipped schema-v1 preset of the stock CRV
+    model: the patch's "offline_model", else `model`, else the default (response_v1, Offline v13_41_00)."""
     if source is None or source == '':
         patch = {}
     elif isinstance(source, dict):
@@ -245,7 +273,12 @@ def parse(source=None, *, kit=False):
         raise ValueError('response configuration must be a JSON object')
     if patch and (type(patch.get('schema')) is not int or patch.get('schema') != 1):
         raise ValueError('nonempty configuration must declare schema=1')
-    return validate(_merge(defaults(), patch), kit=kit)
+    chosen = model_of(patch) if 'offline_model' in patch else model_of({'offline_model': model or DEFAULT_MODEL})
+    if model is not None and chosen != model:
+        raise ValueError(f'offline_model {chosen} of the configuration differs from the requested {model}')
+    if chosen == DEFAULT_MODEL:
+        patch.pop('offline_model', None)          # response_v1 has no model field (its identity stays as published)
+    return validate(_merge(defaults(chosen), patch), kit=kit)
 
 
 def apply_knobs(config, knobs):
@@ -332,17 +365,27 @@ def build(config, *, jax=False, background=None):
     from .chain import ChainConfig
     from .response.photons import ResponseConfig, SectorConfig
     from .response.sipm import SiPMConfig
-    from .reco.waveform import WaveformConfig
-    from .reco.pulsefit import RecoConfig
-    from .reco.coinc import FinderConfig, SectorCuts
+    from .reco.coinc import SectorCuts
+    from dataclasses import replace
+    from .reco.coinc import FINDER_MODELS
+    from .reco.pulsefit import RECO_MODELS
+    from .reco.waveform import WAVEFORM_MODELS
+    from .response.photons import NAN_END_TIME_MODELS
+    from .runconfig import PIXEL_ID_MODELS
     validate(config)
+    model = model_of(config)
     r, s, f = deepcopy(config['response']), deepcopy(config['sipm']), deepcopy(config['finder'])
     r['sectors'] = {k: SectorConfig(**v) for k, v in r['sectors'].items()}
     s['inactive'] = tuple(tuple(x) for x in s['inactive'])
     f['cuts'] = {k: SectorCuts(**v) for k, v in f['cuts'].items()}
     f['compensate_status_bits'] = tuple(f['compensate_status_bits'])
-    return ChainConfig(response=ResponseConfig(**r), sipm=SiPMConfig(**s), finder=FinderConfig(**f),
-                       waveform=WaveformConfig(**config['waveform']), pulse_reco=RecoConfig(**config['pulse_reco']),
+    # fields a preset does not have take its model's values (response_v1: the v13_41_00 model it was made for, with
+    # the SiPM pixel ids it has always used; response_v2: v13_52_00, whose pixel ids are truncated)
+    sipm = SiPMConfig(**s) if model == DEFAULT_MODEL else SiPMConfig(**s, pixel_id=PIXEL_ID_MODELS[model])
+    return ChainConfig(response=ResponseConfig(**r, nan_end_time=NAN_END_TIME_MODELS[model]), sipm=sipm,
+                       finder=replace(FINDER_MODELS[model], **f),
+                       waveform=replace(WAVEFORM_MODELS[model], **config['waveform']),
+                       pulse_reco=replace(RECO_MODELS[model], **config['pulse_reco']),
                        feb_phase_width=config['timing']['feb_phase_width'], window=tuple(config['timing']['window']),
                        noise=config['noise'], jax=jax, background=background, background_scale=config['background_scale'])
 

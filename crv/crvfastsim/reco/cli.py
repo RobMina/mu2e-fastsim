@@ -166,7 +166,10 @@ def cmd_vr2(args, oracle=False, use_jax=False):
 
 
 def _bench_waveforms(args):
-    """Throughput of the jitted waveform synthesis on synthetic SiPM-charge clusters (compile excluded)."""
+    """Throughput of the jitted waveform synthesis on synthetic SiPM-charge clusters (compile excluded). The clusters
+    go through waveform_jax.pack (cluster_layout), so the model's front-end options apply: lead periods, the
+    MaxChargesWithinTimeWindow prefilter (skipped clusters are not synthesised, as in _synth_clusters), the end cap
+    (maxn, and L = the longest capped waveform) and the lock-step template index. Without an end cap L stays 32."""
     import jax
     from . import waveform_jax as WJ
     cfg = _models(args)[0]
@@ -177,20 +180,28 @@ def _bench_waveforms(args):
     n = np.minimum(rng.poisson(28, C), Q)
     t0 = rng.uniform(100, 90000, C)
     T = t0[:, None] + np.sort(rng.exponential(8.0, (C, Q)), 1)
-    W = np.where(np.arange(Q)[None, :] < n[:, None], rng.uniform(0.8, 1.2, (C, Q)), 0.0)
+    W = rng.uniform(0.8, 1.2, (C, Q))
     tdc0 = rng.random(C) * 12.5
-    t_start = np.ceil((t0 - cfg.lead_periods * 12.5 - tdc0) / 12.5) * 12.5 + tdc0
-    tmpl = WJ.template(cfg)
-    keep = n * tmpl.max() >= cfg.min_voltage
-    L = 32
+    valid = np.arange(Q)[None, :] < n[:, None]
+    chan = np.repeat(np.arange(C), n)              # one channel per cluster: the clusters stay apart at any gap
+    capped = getattr(cfg, "end_cap_samples", None) is not None
+    pk = WJ.pack(chan, T[valid], W[valid] * cfg.single_pe_reference_charge, tdc0, cfg, Q=Q, L=None if capped else 32)
+    opts = WJ.dense_options(pk, cfg)
+    rows = np.flatnonzero(_synth_clusters(pk, cfg))
+    L, Cs = int(pk["L"]), len(rows)
     B = args.batch
-    nb = -(-C // B)
-    pad = lambda a, v: np.concatenate([a, np.full((nb * B - C,) + a.shape[1:], v, a.dtype)])
-    arrs = [jax.device_put(pad(x, v)) for x, v in ((T, 0.0), (W, 0.0), (n, 0), (t_start, 0.0), (keep, False))]
+    nb = -(-Cs // B)
+    pad = lambda a, v: np.concatenate([a[rows], np.full((nb * B - Cs,) + a.shape[1:], v, a.dtype)])
+    names = ("T", "W", "n", "t_start", "keep") + (("maxn",) if "maxn" in opts else ())
+    fill = {"T": 0.0, "W": 0.0, "n": 0, "t_start": 0.0, "keep": False, "maxn": 0}
+    arrs = {k: jax.device_put(pad(np.asarray(pk[k]), fill[k])) for k in names}
     key = jax.random.PRNGKey(args.seed)
-    f = lambda b, k: WJ.synth_dense(*[a[b * B:(b + 1) * B] for a in arrs], tmpl, k, L, cfg.samples_zs,
-                                    cfg.single_pe_precision, cfg.noise, cfg.min_voltage, cfg.adc_conversion,
-                                    cfg.pedestal, cfg.min_adc, cfg.max_adc)
+    sl = lambda k, b: arrs[k][b * B:(b + 1) * B]
+    f = lambda b, k: WJ.synth_dense(*[sl(x, b) for x in ("T", "W", "n", "t_start", "keep")], pk["tmpl"], k, L,
+                                    cfg.samples_zs, cfg.single_pe_precision, cfg.noise, cfg.min_voltage,
+                                    cfg.adc_conversion, cfg.pedestal, cfg.min_adc, cfg.max_adc,
+                                    **({"maxn": sl("maxn", b)} if "maxn" in opts else {}),
+                                    **({"lockstep": True} if opts.get("lockstep") else {}))
     t = time.perf_counter()
     jax.block_until_ready(f(0, key))
     comp = time.perf_counter() - t
@@ -201,8 +212,9 @@ def _bench_waveforms(args):
         times.append(time.perf_counter() - t)
     best = min(times)
     return {"stage": "waveforms", "backend": jax.default_backend(), "device": str(jax.devices()[0]), "events": ne,
-            "clusters": C, "Q": Q, "L": L, "batch": B, "compile_s": comp, "pass_s": times, "events_per_s": ne / best,
-            "us_per_event": 1e6 * best / ne,
+            "clusters": C, "clusters_synthesised": Cs, "Q": Q, "L": L, "batch": B, "compile_s": comp,
+            "pass_s": times, "events_per_s": ne / best, "us_per_event": 1e6 * best / ne,
+            "options": sorted(opts) + (["window_prefilter"] if getattr(cfg, "window_prefilter", False) else []),
             "stock_reference_us_per_event": {"CrvWaveforms_plus_CrvDigi_estimate": "part of the 19.8 ms CRV response"}}
 
 
@@ -509,7 +521,7 @@ def _noise_residual(args, out, Q, mev, mchan, radc, cfg):
     m0, ev0 = m0[keep], ev0[keep]
     ch0 = ak.to_numpy(m0.bar) * NCHAN_PER_BAR + ak.to_numpy(m0.sipm)
     v0 = ak.to_numpy(ak.fill_none(ak.pad_none(m0.volt, cfg.samples_zs, clip=True), 0.0))
-    adc0 = np.clip((v0 * cfg.adc_conversion + cfg.pedestal + 0.5).astype(np.int16), cfg.min_adc, cfg.max_adc)
+    adc0 = waveform.adc_counts(v0, cfg)
     st0 = np.rint((ak.to_numpy(m0.start) - ak.to_numpy(m0.tdc0)) / pulsefit.PERIOD).astype(np.int64)
     k0 = np.stack([ev0, ch0, st0], 1).astype(np.int64)
     m = reftables.read(args.inputs, "digimc", columns=["run", "subrun", "event", "start", "tdc0"])
@@ -578,7 +590,7 @@ def cmd_vr1(args):
     dt = time.perf_counter() - t0
     fkey = np.stack([Q["ev_row"][out["chan"]], Q["chan_row"][out["chan"]], out["starttdc"]], 1).astype(np.int64)
     rv = ak.to_numpy(ak.fill_none(ak.pad_none(m.volt, cfg.samples_zs, clip=True), 0.0))
-    radc = np.clip((rv * cfg.adc_conversion + cfg.pedestal + 0.5).astype(np.int16), cfg.min_adc, cfg.max_adc)
+    radc = waveform.adc_counts(rv, cfg)
     rstart = np.rint((ak.to_numpy(m.start) - ak.to_numpy(m.tdc0)) / pulsefit.PERIOD).astype(np.int64)
     rkey = np.stack([mev, mchan, rstart], 1).astype(np.int64)
     if noise:
@@ -887,7 +899,8 @@ def cmd_r3(args):
                   batch_events=args.batch_events, emit=args.emit, objective=args.objective,
                   noise=False if args.no_noise else None, time_limit=args.time_limit, v05=args.v05,
                   knobs=dict(kv.split("=", 1) for kv in (args.knob or [])), background=args.background,
-                  time_shift=args.time_shift, response_config=args.response_config)
+                  time_shift=args.time_shift, response_config=args.response_config,
+                  offline_model=getattr(args, "offline_model", None))
 
 
 def cmd_background(args):
@@ -1206,8 +1219,9 @@ def add_reco_args(sp, name):
     sp.add_argument("--outdir", default=None)
     sp.add_argument("--max-events", type=int, default=None)
     sp.add_argument("--seed", type=int, default=20261016)
-    sp.add_argument("--offline-model", default=OFFLINE_MODELS[0], choices=OFFLINE_MODELS,
-                    help="stock model of the reference tables (default: Offline v13_52_00, SimJob MDC2025bj)")
+    sp.add_argument("--offline-model", default=None, choices=OFFLINE_MODELS,
+                    help="stock model of the reference tables (default: Offline v13_52_00, SimJob MDC2025bj; r3: the "
+                         "response preset of the model, default response_v1, the v13_41_00 model)")
     if name in ("vr2jax", "bench"):
         sp.add_argument("--length", type=int, default=36, help="padded samples per waveform (longer -> numpy)")
         sp.add_argument("--batch", type=int, default=65536, help="waveforms per jitted call")

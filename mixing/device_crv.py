@@ -82,8 +82,11 @@ def _synth_scatter(time, weight, group, use, t_start, keep, tmpl, key, C, L, zs,
     longer scales with the largest cluster. Sample times, template indices, noise draws and the
     gated scan are computed exactly as in the dense kernel; only the floating-point summation order
     of overlapping charges differs. maxn [C] and lockstep: the end cap and template indexing of Offline v13_52_00
-    (SimJob MDC2025bj), as synth_dense's. The span per charge is the template length in samples, at most L: with the
-    4000 ns v4 template that is L (the v3 template spans 10 samples), so the scatter arrays grow by L / 10.
+    (SimJob MDC2025bj), as synth_dense's. The span per charge is the template length in samples, at most L:
+    min(ceil(S * precision / period) + 2, L), i.e. min(~323, L) for the 4000 ns v4 template against 10 for the 100 ns
+    v3 template, so the scatter arrays (charges x span) grow by up to ~32x. With the v4 cluster gap (4050 ns) the
+    waveforms are also longer (the end cap counts from the last charge): the charge_clusters, charges_per_cluster,
+    waveform_samples and digis capacities of the v3 template do not carry over and are re-measured per configuration.
     """
     period = WJ.PERIOD
     real = jnp.zeros(()).dtype                       # the dense kernel's T/W matrices use the default float
@@ -145,6 +148,13 @@ def _synth_scatter(time, weight, group, use, t_start, keep, tmpl, key, C, L, zs,
     else:
         _, starts = lax.scan(step, jnp.zeros(C, jnp.int64), jnp.arange(L))
     return wave, starts.T, last
+
+
+def _adc_counts(volt, w):
+    """CrvDigitizer (MakeCrvDigis::SetWaveform): ADC = int16(V * ADCconversionFactor + pedestal + 0.5), clamped to
+    [minADC, maxADC] in floating point before the narrowing (scintfibrefastsim waveform.adc_counts; stock since
+    Offline v13_40_00). Clamping after the int16 cast would wrap samples above the int16 range."""
+    return jnp.clip(volt * w.adc_conversion + w.pedestal + .5, w.min_adc, w.max_adc).astype(jnp.int16)
 
 
 def _max_charges_within(time, group, pos, mask, window, C):
@@ -446,7 +456,7 @@ class Adapter:
         est = jnp.floor((span + w.single_pe_max_time) / CH.PERIOD).astype(jnp.int64)
         length = jnp.maximum(est if maxn is None else jnp.minimum(est, maxn), last)
         volt = jnp.where(cols < jnp.minimum(length[r, None], L), wave[r[:, None], jnp.minimum(cols, L - 1)], 0.)
-        adc = jnp.clip((volt * w.adc_conversion + w.pedestal + .5).astype(jnp.int16), w.min_adc, w.max_adc)
+        adc = _adc_counts(volt, w)
         st = start[r] + i * CH.PERIOD
         out = dict(mask=jnp.arange(D) < starts.sum(), ev=chan[r] // CH.CHAN_MULT,
                    bar=chan[r] % CH.CHAN_MULT // 4, sipm=chan[r] % 4,
@@ -492,8 +502,11 @@ class Adapter:
                    bar=jnp.broadcast_to(channels[:, None] // 4, shape).ravel(),
                    sipm=jnp.broadcast_to(channels[:, None] % 4, shape).ravel(),
                    seq=jnp.broadcast_to(jnp.arange(shape[1]), shape).ravel(),
-                   pe=p["pe"].ravel(), time=(p["time"] + correction[:, None]).ravel(),
-                   reflected=p["reflected"].ravel())
+                   pe=p["pe"].ravel(), time=(p["time"] + correction[:, None]).ravel())
+        if getattr(self.fcfg, "ignore_reflected_pulses", False):
+            # only where CrvCoincidenceFinder's ignoreReflectedPulses uses it: without the cut (the v13_41_00 model) the
+            # pulse output keeps its columns
+            out["reflected"] = p["reflected"].ravel()
         order = jnp.lexsort((jnp.arange(valid.size), out["ev"], ~out["mask"]))
         out = {k: v[order] for k, v in out.items()}
         new_event = out["mask"] & jnp.concatenate([jnp.array([True]), out["ev"][1:] != out["ev"][:-1]])

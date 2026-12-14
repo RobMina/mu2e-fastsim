@@ -5,6 +5,16 @@ shipped JSON, not a hand-edited Python source file, is the nominal R3 preset. Ex
 low-level API; a regression test keeps their compatibility defaults equal to the preset. This is the extracted
 CRV response/reconstruction configuration, not a general Run1/Run2/transport/beam configuration migration.
 
+Two presets ship, one per stock CRV model (`response_config.PRESETS`):
+
+- `response_v1.json`: the v13_41_00 model (v3 template, no ringing subtraction or reflected-pulse cut, finder
+  timeOffset 34.5 ns, lrint pixel ids as published). It stays the default of `reco-r3` and of every published endpoint
+  and kit, so their identities do not move.
+- `response_v2.json`: Offline v13_52_00 (SimJob MDC2025bj), marked by a top-level `"offline_model": "v13_52_00"`, with
+  the v13_52_00-only fields below and truncated pixel ids. `reco-r3 --offline-model v13_52_00` (or a configuration
+  that carries the key) starts from it; `RunConfig.response_preset()` names the preset of a run configuration.
+  Whether an endpoint moves to v2 is a separate decision.
+
 ## Use and precedence
 
 ```bash
@@ -52,7 +62,7 @@ version is unchanged.
 | SiPM overvoltage, firing-law p1/p2, capacitance, recovery and cross talk | Configurable in `sipm`, both response backends; reject nonphysical derived firing/CT probabilities and firing below 1e-12 (runtime numerical support). Strongly coupled to yield/gain/calibration; not automatically identifiable or commissioned. |
 | Thermal rate/trap probabilities; trap lifetimes | Probabilities must stay zero. Lifetimes frozen because the process is inactive; no fictitious objective-sensitive tuning control. |
 | Pixel layout/inactive map | Recorded but frozen, including exact integer element types; kernels retain fixed 41-index representation. |
-| Waveform stretch, reference charge, threshold, electronic noise, ADC gain/pedestal | Configurable in `waveform`; template path is an asset, not a numeric knob. Template sampling/support and ADC/ZS structure frozen. The preset is Offline v13_52_00 (SimJob MDC2025bj): `singlePEWaveform_v4.txt`, template scale `single_pe_scale` (configurable) and the release's fixed algorithm fields (`template_about_peak`, `lead_periods`, `window_prefilter`, `end_cap_samples`, `template_lockstep`); pulse reco ringing and reflected-pulse settings and the finder's `ignore_reflected_pulses` are fixed at the stock values. |
+| Waveform stretch, reference charge, threshold, electronic noise, ADC gain/pedestal | Configurable in `waveform`; template path is an asset, not a numeric knob. Template sampling/support and ADC/ZS structure frozen. The v2 preset is Offline v13_52_00 (SimJob MDC2025bj): `singlePEWaveform_v4.txt`, template scale `single_pe_scale` (configurable) and the release's fixed algorithm fields (`template_about_peak`, `lead_periods`, `window_prefilter`, `end_cap_samples`, `template_lockstep`); pulse reco ringing and reflected-pulse settings and the finder's `ignore_reflected_pulses` are fixed at the stock values. |
 | FEB phase | `timing.feb_phase_width` is a uniform width in ns, 0..12.5; scope is per FEB or per event. This is not a new arbitrary jitter distribution. Default preserves RNG draws exactly. |
 | Pulse finder | Thresholds, beta/time/height bounds, fit-window samples and undershoot threshold configurable; passed to NumPy, JAX and full-length retry. |
 | Pulse leading-edge factor | Recorded/frozen: R3 exports peak time, not `letime`; changing it would not change the objective. |

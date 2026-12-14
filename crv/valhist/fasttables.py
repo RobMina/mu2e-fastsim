@@ -217,6 +217,10 @@ def main():
     ap.add_argument("--offline-model", choices=runconfig.OFFLINE_MODELS, default=runconfig.OFFLINE_MODELS[0],
                     help="stock CRV model of the reference: v13_52_00 = Offline v13_52_00 (SimJob MDC2025bj), "
                          "v13_41_00 = the earlier model (v3 template, no ringing subtraction or reflected-pulse cut)")
+    ap.add_argument("--input-template", default=None,
+                    help="reco on MC digis: the singlePEWaveform file the input's CrvWaveformsGenerator used (the dump "
+                         "does not record it; default: the --offline-model template). Ringing subtraction follows its "
+                         "version (CrvRecoPulsesFinder checkMCwaveform); data dumps (no digimc tree) keep it on")
     a = ap.parse_args()
     try:
         geom, ccfg, cond, cfg = configure(calib=a.calib, deviation=a.deviation, counters=a.counters, window=a.window,
@@ -231,9 +235,14 @@ def main():
     if a.stage == "reco":
         D = stock_digis(a.inp)
         run = D.pop("run")
-        pulses, cl = fast_reco(D, cond, geom, ccfg, rcfg=cfg.pulse_reco, fcfg=fcfg)   # None = the default model
         with uproot.open(a.inp) as f:
             e = f["crvdump/events"].arrays(["subrun", "event"], library="np")
+            is_mc = any(k.split(";")[0] == "digimc" for k in f["crvdump"].keys())
+        rcfg = cfg.pulse_reco or pulsefit.RecoConfig()   # None = the default model
+        if is_mc:   # checkMCwaveform: ringing subtraction only for MC made with template v4 or newer
+            rcfg = pulsefit.check_mc_waveform(
+                rcfg, a.input_template or (cfg.waveform or waveform.WaveformConfig()).single_pe_file)
+        pulses, cl = fast_reco(D, cond, geom, ccfg, rcfg=rcfg, fcfg=fcfg)
         events = (e["subrun"].astype(np.int64) << 20) | e["event"].astype(np.int64)
         write(a.out, run, D, pulses, cl, events)
     else:

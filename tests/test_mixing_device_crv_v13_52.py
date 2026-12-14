@@ -49,3 +49,18 @@ def test_max_charges_within_is_the_stock_loop(seed, pad):
     exact = np.ones(len(sizes), bool) if not dprec.SINGLE else np.array(
         [not (np.abs(np.abs(t[:, None] - t[None, :]) - window) < 1e-3).any() or t is times[4] for t in times])
     np.testing.assert_array_equal(np.asarray(got)[exact], ref[exact])
+
+
+@pytest.mark.parametrize("volt", [-100.0, -20.0, -0.01, 0.0, 0.3, 1.7, 14.2, 20.0, 100.0])
+def test_adc_counts_clamp_before_the_int16_narrowing(volt):
+    """Mu2e/Offline#1956: the device ADC (device_crv._adc_counts) clamps in float, then narrows; 20 V and 100 V
+    (V * 2300 + 100 beyond the int16 range) read max_adc, as scintfibrefastsim adc_counts and the stock code."""
+    from crvfastsim.reco import waveform as WF
+    w = WF.WaveformConfig()
+    v = np.array([volt])
+    got = np.asarray(jax.jit(lambda x: D._adc_counts(x, w))(jnp.asarray(v, dprec.FLOAT)))
+    np.testing.assert_array_equal(got, lib.adc_counts(v, w))
+    if volt * w.adc_conversion + w.pedestal > np.iinfo(np.int16).max:
+        assert got[0] == w.max_adc
+    if volt * w.adc_conversion + w.pedestal < 0:
+        assert got[0] == w.min_adc

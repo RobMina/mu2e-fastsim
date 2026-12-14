@@ -62,7 +62,8 @@ def _dense(ch, v, n, dt):
 class ChainConfig:
     response: PH.ResponseConfig = field(default_factory=PH.ResponseConfig)
     finder: object = None               # reco.coinc.FinderConfig of the run configuration (None: extracted v04 cuts)
-    sipm: SI.SiPMConfig = field(default_factory=SI.SiPMConfig)
+    # the default model is Offline v13_52_00 (SimJob MDC2025bj): SiPM pixel ids truncated (runconfig.PIXEL_ID_MODELS)
+    sipm: SI.SiPMConfig = field(default_factory=lambda: SI.SiPMConfig(pixel_id="truncate"))
     window: tuple = (0.0, 1e5)          # offspill extracted event window [ns]
     noise: bool = True                  # electronics noise in the waveforms
     jax: bool = False                   # JAX twins for photons, SiPM charges and waveforms
@@ -334,12 +335,14 @@ def clusters(W, cond, geom, counters_cfg, cfg, timers=None, detail=False, rng=No
     ev, wf = ev[o], wf[o]
     idx = np.arange(len(ev)) - np.searchsorted(ev, ev)
     bar, sipm, time, pe, seq = W["bar"][wf], W["sipm"][wf], P["time"][o], P["pe"][o], P["seq"][o]
-    refl = P["reflected"][o]
+    # reflected-pulse flags only where ignoreReflectedPulses uses them (pulse dicts without them stay valid)
+    refl = P["reflected"][o] if getattr(fcfg, "ignore_reflected_pulses", False) else None
     smp = background_sampler(cfg, rng if rng is not None else np.random.default_rng())
     if smp is not None:
         from .reco.background import merge_pulses
         B = smp(np.unique(W["ev"]))
-        ev, idx, bar, sipm, time, pe, seq, _, refl = merge_pulses(ev, idx, bar, sipm, time, pe, seq, B, carry=refl)
+        ev, idx, bar, sipm, time, pe, seq, _, *refl = merge_pulses(ev, idx, bar, sipm, time, pe, seq, B, carry=refl)
+        refl = refl[0] if refl else None
         timers["background_pulses"] = timers.get("background_pulses", 0) + len(B["ev"])
     t0 = _time.perf_counter()
     cl = {k: [] for k in ("cl_event", "cl_type", "cl_pe", "cl_start", "cl_end", "cl_slope", "cl_avgtime", "cl_poscalc")}
@@ -348,7 +351,7 @@ def clusters(W, cond, geom, counters_cfg, cfg, timers=None, detail=False, rng=No
     hi = np.r_[lo[1:], len(ev)]
     for e, a, b in zip(ue, lo, hi):
         p = dict(idx=idx[a:b], bar=bar[a:b], sipm=sipm[a:b], time=time[a:b], pe=pe[a:b], seq=seq[a:b],
-                 reflected=refl[a:b])
+                 **({"reflected": refl[a:b]} if refl is not None else {}))
         for r in C.find_event(p, G, cond.status, fcfg):
             cl["cl_event"].append(e)
             for k, src in (("cl_type", "sectortype"), ("cl_pe", "pe"), ("cl_start", "start"), ("cl_end", "end"),
@@ -366,5 +369,6 @@ def clusters(W, cond, geom, counters_cfg, cfg, timers=None, detail=False, rng=No
     if detail:
         out.update({k: np.asarray(v, np.int64) for k, v in mem.items() if k != "cl_pos"})
         out["cl_pos"] = np.asarray(mem["cl_pos"], float).reshape(-1, 3)
-        out["pulses"] = dict(ev=ev, idx=idx, bar=bar, sipm=sipm, seq=seq, pe=pe, time=time, reflected=refl)
+        out["pulses"] = dict(ev=ev, idx=idx, bar=bar, sipm=sipm, seq=seq, pe=pe, time=time,
+                             **({"reflected": refl} if refl is not None else {}))
     return [out], timers

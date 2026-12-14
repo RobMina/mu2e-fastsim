@@ -28,6 +28,10 @@ import numpy as np
 from .reco import coinc as C
 from .response import photons as PH
 
+OFFLINE_MODELS = ("v13_52_00", "v13_41_00")   # stock CRV models (RunConfig.offline_model), the default first
+# SiPM photon-map point -> pixel id of each model: static_cast<int> since Offline v13_40_00 (7e72638)
+PIXEL_ID_MODELS = {"v13_52_00": "truncate", "v13_41_00": "truncate"}
+
 GEOM_DIR = "geometry"        # under $CRVFS_DATA: the GDML world exports (geometry/README.md)
 ONSPILL_WINDOW = (200.0, 1500.0)
 OFFSPILL_WINDOW = (0.0, 1e5)
@@ -99,8 +103,9 @@ class RunConfig:
                                       # as the stock CrvWaveformsGenerator does (every release)
     conditions: str = ""              # Offline CRVConditions text set of the stock job ({calib,status,photonyield}_<set>.txt);
                                       # set: runchain refuses --calib nominal (it counts the status-ignored channels as live)
-    sipm_pixel_id: str = "lrint"      # SiPM photon-map point -> pixel id of the stock reference release (sipm.PIXEL_IDS):
-                                      # "truncate" from Offline v13_40_00 (7e72638), "lrint" up to v13_39_00
+    sipm_pixel_id: str | None = None  # SiPM photon-map point -> pixel id of the stock reference release (sipm.PIXEL_IDS):
+                                      # "truncate" from Offline v13_40_00 (7e72638), "lrint" up to v13_39_00; None =
+                                      # the offline_model's (PIXEL_ID_MODELS); a v13_52_00 config cannot set another
     asset_pins: str = ""              # pinned optical asset set (response.lookup.PIN_SET: lookup tables and photon map by
                                       # content hash, configs/assets_<set>.json); "" = not pinned (loads are recorded
                                       # as unpinned)
@@ -108,6 +113,22 @@ class RunConfig:
                                       # MDC2025bj: singlePEWaveform_v4, ringing subtraction, reflected-pulse cut,
                                       # NaN step end time -> start time); "v13_41_00" = the earlier model (v3 template,
                                       # none of these), the stock reference of the Run 1A and MDC2020 validations
+
+    def __post_init__(self):
+        if self.offline_model not in OFFLINE_MODELS:
+            raise ValueError(f"run config {self.name}: offline_model must be one of {OFFLINE_MODELS}")
+        if self.offline_model == "v13_52_00" and self.sipm_pixel_id not in (None, PIXEL_ID_MODELS["v13_52_00"]):
+            raise ValueError(f"run config {self.name}: Offline v13_52_00 truncates SiPM pixel ids")
+
+    def response_preset(self):
+        """The shipped response preset (response_config.PRESETS) of this configuration's stock model: response_v2 for
+        Offline v13_52_00 (SimJob MDC2025bj), response_v1 for v13_41_00. reco-r3 takes it with --offline-model."""
+        from . import response_config as RC
+        return RC.PRESETS[self.offline_model]
+
+    def pixel_id(self):
+        """The SiPM pixel-id rule of this configuration (its own, else its offline_model's)."""
+        return self.sipm_pixel_id or PIXEL_ID_MODELS[self.offline_model]
 
     def counters_path(self):
         from . import geometry
@@ -165,7 +186,7 @@ class RunConfig:
 
     def sipm(self):
         from .response import sipm as SI
-        return dataclasses.replace(SI.SiPMConfig(), pixel_id=self.sipm_pixel_id)
+        return dataclasses.replace(SI.SiPMConfig(), pixel_id=self.pixel_id())
 
     def chain_config(self, **kw):
         """ChainConfig of this run configuration; the waveform and pulse-reco settings of offline_model (left None,
@@ -241,11 +262,10 @@ RUN2_V09 = RunConfig(
     "run2_v09", "Offline/Mu2eG4/geom/crv_counters_v09.txt", f"{GEOM_DIR}/mu2e_run2_v10.gdml",
     RUN2_V09_SECTORS, 0.91, RUN2_V09_CUTS, False, ONSPILL_WINDOW, lib_group={n: "EX" for n in RUN2_V09_SECTORS},
     showers=False, delta_cut_mev=0.361, below_world=True, below_margin=20000.0,
-    geom_text="Offline/Mu2eG4/geom/geom_2021_PhaseI_v03.txt", feb_phase_key="feb",
+    geom_text="Offline/Mu2eG4/geom/geom_2021_PhaseI_v03.txt", feb_phase_key="feb", sipm_pixel_id="lrint",
     offline_model="v13_41_00")   # gdml: no v09 export; the
     # deadtime chain starts from recorded steps and never transports
 
-OFFLINE_MODELS = ("v13_52_00", "v13_41_00")
 REGISTRY = {rc.name: rc for rc in (EXTRACTED_V04, RUN1A_V01, RUN1B_V01, RUN2_V10, RUN2_V09)}
 DEFAULT = "extracted_v04"
 

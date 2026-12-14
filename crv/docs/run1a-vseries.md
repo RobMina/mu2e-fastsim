@@ -44,8 +44,8 @@ The reference release matters too: Offline before v13_40_00 shares one photon ge
 between sectors with the same lookup table (Run 1A T2 then runs at T1's yield; Offline#1956). From v13_40_00 the SiPM
 model also truncates the photon-map point to a pixel id (Offline 7e72638); before, `lrint` rounded it half a pixel off
 the map's bins, spreading the photons over more pixels. `run1a_v01` and `run1b_v01` use the truncation
-(`RunConfig.sipm_pixel_id`, `SiPMConfig.pixel_id`), since their stock reference is v13_41_00; the other
-configurations keep `lrint`. With `lrint`, on the same Geant4 steps, the fast SiPM charge was 0.06 % above stock at
+(`RunConfig.sipm_pixel_id`, `SiPMConfig.pixel_id`), since their stock reference is v13_41_00; so do the
+configurations on the Offline v13_52_00 model (`extracted_v04`, `run2_v10`), and `run2_v09` keeps `lrint`. With `lrint`, on the same Geant4 steps, the fast SiPM charge was 0.06 % above stock at
 20-40 PE per SiPM, 0.3 % at 80-100 PE and about 1 % above 200 PE, and the cluster PE 0.25 % above stock.
 
 Shape statistics merge tail bins until each reference bin holds 25 entries. The pull errors come from n shards, so

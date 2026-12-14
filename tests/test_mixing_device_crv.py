@@ -55,6 +55,10 @@ def tiny_lookup():
 
 
 def capacity(**changes):
+    # waveform_samples=144: with the v4 template (Offline v13_52_00) the end cap counts from the last charge (last
+    # charge + undershoot start + 16 periods, after 3 lead periods), so the clusters of these inputs need about 132
+    # samples; 144 leaves one zero-suppressed digi (12 samples) of margin, and an overflow fails the tests through
+    # crv_waveform_samples rather than truncating a waveform.
     values = dict(substeps=32, photons=128, thermal=64, ct1=64, ct2=32, ct3=16, pixel_short=8,
                   pixel_long_streams=8, pixel_long_hits=32, charge_clusters=32, charges_per_cluster=128,
                   waveform_samples=144, digis=32, reco_waveforms=32, reco_samples=48, pulse_rounds=4,
