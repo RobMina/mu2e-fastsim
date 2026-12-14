@@ -23,7 +23,7 @@ FAKE_SQUEUE = ('squeue() { case " $* " in *" -u "*" -o %A "*) printf "%s\\n" $RU
 def _job(d, jid, extra):
     w = KU.WAIT.replace("@inkey@", "k1").replace("@waits@", "5").replace("/dev/shm", f"{d}/shm")
     head = w[:w.index("INSTATE=")]
-    sh = (FAKE_SQUEUE
+    sh = (FAKE_SQUEUE +
           f'USER=t; SLURM_JOB_ID={jid}; M2FS_OUT={d}/out{jid}; mkdir -p $M2FS_OUT; L={d}/L{jid}; mkdir -p $L\n'
           + head + extra)
     return subprocess.run(["bash", "-c", sh], capture_output=True, text=True, env={**os.environ, "RUNNING": "1 2"})
@@ -42,7 +42,7 @@ def test_node_cache_shared_then_deleted_by_last_holder(tmp_path):
     # job 1 left the queue without releasing (killed): the next job drops its stale holder and, exiting, deletes
     env_running = "3"
     w = KU.WAIT.replace("@inkey@", "k1").replace("@waits@", "5").replace("/dev/shm", f"{tmp_path}/shm")
-    sh = (FAKE_SQUEUE
+    sh = (FAKE_SQUEUE +
           f'USER=t; SLURM_JOB_ID=3; M2FS_OUT={tmp_path}/out3; mkdir -p $M2FS_OUT; L={tmp_path}/L3; mkdir -p $L\n'
           + w[:w.index("INSTATE=")])
     r3 = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, env={**os.environ, "RUNNING": env_running})
