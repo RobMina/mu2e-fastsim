@@ -1,7 +1,10 @@
 """JAX twin of hitreco.straw_hits (StrawHitReco port): same float32/float64 casts, padded shape-stable batches.
 
 The numpy module is the reference. On CPU the outputs are bitwise equal to it (tests/test_reco_jax.py); on GPU
-XLA may contract multiply-adds, so agreement there is checked in float32 ulp (`reco-vr1 --jax`).
+agreement is checked in float32 ulp (`reco-vr1 --jax`). Every product that the stock build rounds before an add
+(tdc x tdcLSB in calibrateTimes, the energy grid, PieceLine's (x - xval) x slope, wpRes' outer term, wireLengthBuffer x
+wpRes, endSign x wdist, dw x direction in the position, x*x and y*y in Rho) goes through `_rounded`, which XLA cannot
+fuse into the add (one fused multiply-add) as its CPU backend otherwise would.
 Settings are runtime data (no recompile per Mu2eBO point); only the padded sizes set the compiled shape.
 The StrawResponse tables (energy grid width, centralWirePos, truncation constants, per-straw velocity) are conditions
 data, as in hitreco (Offline v13_52_00, SimJob MDC2025bj: Run 1A tables by default, Run 2 by its epilog); the table
@@ -80,9 +83,16 @@ def _zero(x):
 
 
 def _rounded(p, z):
-    """The float64 product p rounded on its own: XLA's CPU backend would otherwise fuse it into a following add (one
-    fused multiply-add), which the stock build does not do (as trigger.device.exact.g)."""
+    """The product p (float64 or float32) rounded on its own: XLA's CPU backend would otherwise fuse it into a following
+    add (one fused multiply-add), which the stock build does not do (as trigger.device.exact.g)."""
+    if p.dtype == F32:
+        return jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(p, jnp.int32) | z.astype(jnp.int32), F32)
     return jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(p, jnp.int64) | z, F64)
+
+
+def _egrid(n, c, z):
+    """StrawResponse's energy grid (keV), edep[i] = eBinWidth * i, stored (rounded) before PieceLine subtracts it."""
+    return _rounded(jnp.arange(n) * c["ebin"], z)
 
 
 def _pieceline(xv, yv, x, z):
@@ -96,14 +106,13 @@ def _pieceline(xv, yv, x, z):
 def half_prop_v(c, kedep, us, z=None):
     """StrawResponse::halfPropV (hitreco.half_prop_v) on device conditions."""
     z = _zero(us) if z is None else z
-    egrid = jnp.arange(c["halfvpscale"].shape[0]) * c["ebin"]
-    return _pieceline(egrid, c["halfvpscale"], kedep, z) * c["halfvp"][us]
+    return _pieceline(_egrid(c["halfvpscale"].shape[0], c, z), c["halfvpscale"], kedep, z) * c["halfvp"][us]
 
 
 def wp_res(c, kedep, wlen, z=None):
     """StrawResponse::wpRes with rmsLongErrors (hitreco.wp_res) on device conditions."""
     z = _zero(wlen) if z is None else z
-    egrid = jnp.arange(c["centres"].shape[0]) * c["ebin"]
+    egrid = _egrid(c["centres"].shape[0], c, z)
     wres = _pieceline(egrid, c["centres"], kedep, z)
     return jnp.maximum(30.0, wres + jnp.where(wlen > c["central"],
                                               _rounded((wlen - c["central"]) * _pieceline(egrid, c["resslope"], kedep, z),
@@ -133,34 +142,36 @@ def _straw_hits(p, c, s, npre, tot_bins):
     pmp = peak.astype(F64) - ped.astype(F64)
     charge = pmp * (c["adcLSB"] / c["strawGain"]) * c["pmpScaleAvg"]
     energy = (c["eionPerQ"] * charge).astype(F32)
-    pbt = p["pbt"].astype(F32)
-    t_cal = ((p["tdc0"] * c["tdcLSB"] + c["toff_cal"][us]).astype(F32) - pbt).astype(F32)
-    t_hv = ((p["tdc1"] * c["tdcLSB"] + c["toff_hv"][us]).astype(F32) - pbt).astype(F32)
+    z0 = _zero(us)
+    pbt = p["pbt"].astype(F64)
+    # calibrateTimes into float TDCTimes, then times[iend] -= pbtOffset: float -= double, the double difference rounded
+    t_cal = ((_rounded(p["tdc0"] * c["tdcLSB"], z0) + c["toff_cal"][us]).astype(F32).astype(F64) - pbt).astype(F32)
+    t_hv = ((_rounded(p["tdc1"] * c["tdcLSB"], z0) + c["toff_hv"][us]).astype(F32).astype(F64) - pbt).astype(F32)
     eend = (t_hv < t_cal).astype(jnp.int64)
     tot_cal, tot_hv = (p["tot0"] * c["totLSB"]).astype(F32), (p["tot1"] * c["totLSB"]).astype(F32)
     tot_sel = jnp.where(eend == 1, tot_hv, tot_cal)
-    dt = t_hv.astype(F64) - t_cal.astype(F64)
-    kedep = 1000.0 * energy.astype(F64)
-    z = _zero(us)
-    halfpv = half_prop_v(c, kedep, us, z)
+    dt = (t_hv - t_cal).astype(F64)                             # float - float, then double
+    kedep = 1000.0 * energy.astype(F64)                         # exact (float x 1000): needs no guard
+    halfpv = half_prop_v(c, kedep, us, z0)
     wdist = halfpv * dt
-    wres = wp_res(c, kedep, jnp.abs(wdist), z)
+    wres = wp_res(c, kedep, jnp.abs(wdist), z0)
     hlen = c["hlen"][us]
-    trunc = jnp.abs(wdist) > hlen + _rounded(c["wbuf"] * wres, z)
+    trunc = jnp.abs(wdist) > hlen + _rounded(c["wbuf"] * wres, z0)
     wdist = jnp.where(trunc, jnp.copysign(hlen * c["slfac"], wdist), wdist)
     wres = jnp.where(trunc, wres * c["errfac"], wres)
     esign = 2.0 * (eend - 0.5)
-    propd = (hlen + esign * wdist).astype(F32)
+    propd = (hlen + _rounded(esign * wdist, z0)).astype(F32)
     ptime = (propd / (2 * halfpv)).astype(F32)
-    x = (c["midx"][us] + wdist * c["dirx"][us]).astype(F32)
-    y = (c["midy"][us] + wdist * c["diry"][us]).astype(F32)
-    z = (c["midz"][us] + wdist * c["dirz"][us]).astype(F32)
-    rho = jnp.hypot(x, y)
+    # XYZVectorF(midPoint + dw * direction): the double product, the double sum, then float
+    x = (c["midx"][us] + _rounded(wdist * c["dirx"][us], z0)).astype(F32)
+    y = (c["midy"][us] + _rounded(wdist * c["diry"][us], z0)).astype(F32)
+    z = (c["midz"][us] + _rounded(wdist * c["dirz"][us], z0)).astype(F32)
+    rho = jnp.sqrt(_rounded(x * x, z0) + _rounded(y * y, z0))  # XYZVectorF::Rho in float
     itot = tot_index(tot_bins, tot_sel, energy)
     dtime = c["totdtime"][itot]
     tres = c["totderror"][itot]
-    t_early = jnp.where(eend == 1, t_hv, t_cal).astype(F64)
-    time = (t_early - ptime - dtime).astype(F32)
+    t_early = jnp.where(eend == 1, t_hv, t_cal)
+    time = ((t_early - ptime).astype(F64) - dtime).astype(F32)  # (float - float) - double
     flag = jnp.zeros(us.shape, jnp.uint32)
     for bit, ok in ((FLAG["dead"], c["dead"][us] > 0), (FLAG["noisy"], c["noisy"][us] > 0),
                     (FLAG["energysel"], (energy <= s["maxE"]) & (energy >= s["minE"])),

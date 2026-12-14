@@ -119,8 +119,9 @@ def _piece(xv, yv, x):
 
 
 def _egrid(c):
-    """StrawResponse's energy grid (keV): edep[i] = eBinWidth * i, in double."""
-    return jnp.arange(c["halfvpscale"].shape[0]).astype(F64) * c["ebin"]
+    """StrawResponse's energy grid (keV): edep[i] = eBinWidth * i, in double, stored (rounded) before PieceLine
+    subtracts it."""
+    return _g(jnp.arange(c["halfvpscale"].shape[0]).astype(F64) * c["ebin"])
 
 
 def half_prop_v(c, kedep, us):

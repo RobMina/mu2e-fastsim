@@ -268,13 +268,14 @@ def straw_hits(d, cond, settings="mc"):
     pmp = peak_minus_ped(d["adc"].astype(np.int64), d["nadc"], sc["nADCPreSamples"])
     charge = pmp * (sc["adcLSB"] / sc["strawGain"]) * sc["pmpScaleAvg"]
     energy = F32(sc["eionPerQ"] * charge)
-    pbt = F32(d["pbt"][d["ev"]])
-    t_cal = (F32(d["tdc0"] * sc["tdcLSB"] + st["toff_cal"][us]) - pbt).astype(F32)
-    t_hv = (F32(d["tdc1"] * sc["tdcLSB"] + st["toff_hv"][us]) - pbt).astype(F32)
+    pbt = np.asarray(d["pbt"], np.float64)[d["ev"]]
+    # calibrateTimes into float TDCTimes, then times[iend] -= pbtOffset: float -= double, the double difference rounded
+    t_cal = F32(F32(d["tdc0"] * sc["tdcLSB"] + st["toff_cal"][us]).astype(np.float64) - pbt)
+    t_hv = F32(F32(d["tdc1"] * sc["tdcLSB"] + st["toff_hv"][us]).astype(np.float64) - pbt)
     eend = (t_hv < t_cal).astype(np.int64)                 # 1 = hv, 0 = cal
     tot_cal, tot_hv = F32(d["tot0"] * sc["totLSB"]), F32(d["tot1"] * sc["totLSB"])
     tot_sel = np.where(eend == 1, tot_hv, tot_cal)
-    dt = t_hv.astype(np.float64) - t_cal.astype(np.float64)
+    dt = (t_hv - t_cal).astype(np.float64)                  # float - float, then double
     kedep = 1000.0 * energy.astype(np.float64)
     halfpv = half_prop_v(cond, kedep, us)
     wdist = halfpv * dt
@@ -289,12 +290,12 @@ def straw_hits(d, cond, settings="mc"):
     x = F32(st["midx"][us] + wdist * st["dirx"][us])
     y = F32(st["midy"][us] + wdist * st["diry"][us])
     z = F32(st["midz"][us] + wdist * st["dirz"][us])
-    rho = np.hypot(x, y)
+    rho = np.sqrt(x * x + y * y)                            # XYZVectorF::Rho in float
     itot = tot_index(cond, tot_sel, energy)
     dtime = cond["totdtime"][itot]                                       # TOTdriftTime's value: includes its -0.1 ns
     tres = cond["totderror"][itot]
-    t_early = np.where(eend == 1, t_hv, t_cal).astype(np.float64)
-    time = F32(t_early - ptime - dtime)
+    t_early = np.where(eend == 1, t_hv, t_cal)
+    time = F32((t_early - ptime).astype(np.float64) - dtime)  # (float - float) - double
     flag = np.zeros(len(us), np.uint32)
     for bit, ok in ((FLAG["dead"], st["dead"][us] > 0), (FLAG["noisy"], st["noisy"][us] > 0),
                     (FLAG["energysel"], (energy <= s["maxE"]) & (energy >= s["minE"])),
