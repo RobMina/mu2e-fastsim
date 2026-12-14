@@ -247,6 +247,12 @@ class Chain:
         if self.compact:
             raise ValueError("kalfit runs on the one-call path only (compact=False)")
         from .bfield import BZ0
+        # TRIGGER_KF_KINKAL selects the reference release the device fits and KalSeedFilter reproduce
+        # (kinkal.KINKAL_RELEASES): unset or v3.10.0, Offline v13_52_00 (SimJob MDC2025bj) with KinKal v3.10.0;
+        # v3.9.0, Offline v13_41_01 with KinKal v3.9.0 (radiative loss and ElectronBrehmsFraction, zTime, t0, zref,
+        # createSeed flags, KalSeedFilter configuration), for replays made with that release. An empty or unknown
+        # value raises.
+        release = kinkal.release_from_env()
         tabs = None
         for name, p in sorted(self.plan.items()):
             fam = p.get("family")
@@ -256,16 +262,13 @@ class Chain:
             ks = [(lbl, fc) for role, lbl, fc in p["filters"] if role == "ks"]
             if not ks:
                 continue
-            fset = kinkal.filter_settings(ks[0][1])
+            fset = kinkal.filter_settings(ks[0][1], release)
             if fset["collections"] != [p["ksf"]]:
                 continue
             if p["ksf"] not in self.kf:
                 if tabs is None:
                     tabs = kinkal.Fitter.tables(self.cfg, maps, geom, cond, calogeom.build(), BZ0)
-                # TRIGGER_KF_KINKAL=v3.9.0: the radiative loss of KinKal v3.9.0, for menus of the Offline v13_41_01
-                # replays (kinkal.KINKAL_RELEASES); the default is the reference release's
-                self.kf[p["ksf"]] = kinkal.Fitter(self.cfg, p["ksf"], tabs, kinkal_release=os.environ.get(
-                    "TRIGGER_KF_KINKAL", kinkal.KINKAL_RELEASE))
+                self.kf[p["ksf"]] = kinkal.Fitter(self.cfg, p["ksf"], tabs, kinkal_release=release)
             self.kf_paths[name] = (p["ksf"], (key if key != "chf" else "cpr", p[key]), fset)
         if self.kf_paths:
             self.sh = {**self.sh, "kalfit": True}
