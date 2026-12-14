@@ -387,7 +387,9 @@ class Chain:
                     raise ValueError(
                         f"{name}: {lbl} sets the Run 1A AgnosticHelixFinder options of Offline #2038 "
                         f"({', '.join(f'{k} {v}' for k, v in sorted(opts.items()))}), which the approximate apr helix "
-                        "finder does not model; run the exact finder: Chain(apr_helix=True, tz=True, deltafinder=True)")
+                        "finder does not model; run the exact finder: Chain(apr_helix=True, tz=True, deltafinder=True), "
+                        "i.e. run.py decide --apr-helix --tz --deltafinder, the bench with TRIGGER_DEVICE_APR_HELIX=1 "
+                        "TRIGGER_DEVICE_TZ=1 TRIGGER_DEVICE_DELTAFINDER=1, or centuple trigger --exact-apr")
         self._plan_tracker_layout(name, p, ps)
         q = self.plan.get(name)
         if q is None or self._kf_path(q):

@@ -472,3 +472,69 @@ def test_chain_apr_helix_needs_tz():
     with pytest.raises(ValueError, match="tz=True"):
         chain.Chain({"physics": {"producers": {}, "filters": {}, "trigger_paths": []}}, None, None,
                     deltafinder=True, apr_helix=True)
+
+
+def test_entry_points_can_run_the_exact_apr_finder(tmp_path, monkeypatch):
+    """Menus with the Run 1A AgnosticHelixFinder options need the exact finder: run.py decide (--apr-helix --tz
+    --deltafinder), the bench (TRIGGER_DEVICE_APR_HELIX / _TZ / _DELTAFINDER) and centuple trigger (--exact-apr) build
+    that Chain."""
+    pytest.importorskip("jax")
+    from trigger.device import bench, chain as C, menu as M, response as RS, run as R
+
+    class Stop(Exception):
+        pass
+    seen = {}
+
+    def fake(*a, **k):
+        seen.clear()
+        seen.update(k)
+        raise Stop
+    monkeypatch.setattr(C, "Chain", fake)
+    monkeypatch.setattr(M, "parse_fcl", lambda text: {})
+    monkeypatch.setattr(RS, "load", lambda r: None)
+    monkeypatch.setattr(R, "conditions", lambda *a: None)
+    monkeypatch.setattr(R, "load_response", lambda r: None)
+    exact = lambda: (seen["deltafinder"], seen["tz"], seen["apr_helix"])
+    (tmp_path / "m.fcl").write_text("")
+    with pytest.raises(Stop):
+        R.cmd_decide(_decide_args(R, tmp_path, ["--apr-helix", "--tz", "--deltafinder"]))
+    assert exact() == (True, True, True)
+    with pytest.raises(Stop):
+        R.cmd_decide(_decide_args(R, tmp_path, []))
+    assert exact() == (False, False, False)
+    for flag in ("0", "1"):
+        for k in ("TRIGGER_DEVICE_APR_HELIX", "TRIGGER_DEVICE_TZ", "TRIGGER_DEVICE_DELTAFINDER"):
+            monkeypatch.setenv(k, flag)
+        monkeypatch.setenv("TRIGGER_DEVICE_MENU", str(tmp_path / "m.fcl"))
+        monkeypatch.setenv("TRIGGER_DEVICE_MVA", "mva")
+        bench._CHAINS.clear()
+        with pytest.raises(Stop):
+            bench._chain([str(tmp_path / "d.root")], "tree")
+        assert exact() == ((flag == "1"),) * 3
+    beam = pytest.importorskip("beamfastsim.centuple.trigger")
+    np.savez(tmp_path / "d.npz", run=[1], subrun=[1], event=[1], ev=[0], sid=[0], tdc=[0], tot=[0], pmp=[0])
+    for flag in (False, True):
+        with pytest.raises(Stop):
+            beam.decide(tmp_path / "d.npz", tmp_path / "m.fcl", "c", "mva", exact_apr=flag)
+        assert exact() == (flag,) * 3
+
+
+def _decide_args(R, tmp_path, flags):
+    """run.py decide's parsed arguments (the parser of R.main) for a menu file and one dump."""
+    import argparse
+    captured = {}
+
+    def grab(args):
+        captured["args"] = args
+    orig = R.cmd_decide
+    try:
+        R.cmd_decide = grab
+        try:
+            R.main(["decide", "--menu", str(tmp_path / "m.fcl"), "--tc-mva", "mva", "--dump", str(tmp_path / "d.root")]
+                   + flags)
+        except SystemExit:
+            pass
+    finally:
+        R.cmd_decide = orig
+    assert isinstance(captured.get("args"), argparse.Namespace)
+    return captured["args"]

@@ -1226,23 +1226,28 @@ def test_mpr_divisions_by_a_scalar_are_ieee():
     assert np.array_equal(nl, np.where(np.abs(x - np.trunc(x)) >= 0.5, np.trunc(x) + np.sign(x), np.trunc(x)))
 
 
-def test_helix_divisions_by_a_scalar_are_ieee():
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_helix_divisions_by_a_scalar_are_ieee(precision):
     """helix._div (the device helix fit's divisions by a per-cluster scalar or a constant: the tangent and phi error
     by R, z by the scanned lambdas, the phase by 2 pi, the 3 x 3 elimination by its pivot) equals the IEEE quotient
     under jit and vmap, so the fit rounds the same in every batch layout (XLA may compile the plain division as a
-    reciprocal product, an ulp off whenever the reciprocal is inexact)."""
+    reciprocal product, an ulp off whenever the reciprocal is inexact). float64: the int64 bit-cast branch, x64 on."""
     pytest.importorskip("jax")
     import jax
     from trigger.device import helix
+    ft = np.float32 if precision == "float32" else np.float64
     rng = np.random.default_rng(4)
-    z = rng.uniform(-1600, 1600, (8, 64)).astype(np.float32)
-    R = rng.uniform(150, 350, 8).astype(np.float32)
-    lams = np.arange(30.0, 1000.0, 10.0, dtype=np.float32)
-    by_r, by_lam, by_2pi = jax.device_get(jax.jit(jax.vmap(
-        lambda zz, r: (helix._div(zz, r), helix._div(zz[None, :], lams[:, None]), helix._div(zz, 2 * np.pi))))(z, R))
+    z = rng.uniform(-1600, 1600, (8, 64)).astype(ft)
+    R = rng.uniform(150, 350, 8).astype(ft)
+    lams = np.arange(30.0, 1000.0, 10.0, dtype=ft)
+    with jax.enable_x64(precision == "float64"):
+        by_r, by_lam, by_2pi = jax.device_get(jax.jit(jax.vmap(
+            lambda zz, r: (helix._div(zz, r), helix._div(zz[None, :], lams[:, None]),
+                           helix._div(zz, 2 * np.pi))))(z, R))
+    assert by_r.dtype == ft and by_lam.dtype == ft
     assert np.array_equal(by_r, z / R[:, None])
     assert np.array_equal(by_lam, z[:, None, :] / lams[None, :, None])
-    assert np.array_equal(by_2pi, z / np.float32(2 * np.pi))
+    assert np.array_equal(by_2pi, z / ft(2 * np.pi))
 
 
 

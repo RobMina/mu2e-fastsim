@@ -12,7 +12,7 @@ and lumi-stream paths) of the production menu, from StrawDigis to per-path decis
 | time clusters (apr) | `TZClusterFinder` (TrigTZClusterFinder) | port with the stock arithmetic (`tzcluster.py`); opt-in (off: the TimeClusterFinder port with TZ's `clusterThresh`) | on: equal to stock in every event; off: approximation; see [apr time clusters](#time-clusters-of-the-apr-paths-tzclusterfinder) |
 | helices | `RobustHelixFinder` (tpr), `AgnosticHelixFinder` (apr) | compact fit with the stock per-face hit selection and chi2 definitions (`helix.py`); the hit ratio over `HelixTool`'s nominal face z | approximation |
 | helices (tpr) | `RobustHelixFinder` + `MergeHelices` (TrigHelixFinder(Ue), TrigHelixMergerDe / Ue) | port with the stock arithmetic (`rhelix.py`); opt-in (`Chain(tpr_helix=True)`, off: the compact fit) | on: equal to stock given the stock time clusters; see [tpr helices](#helices-of-the-tpr-paths-robusthelixfinder) |
-| helices (apr) | `AgnosticHelixFinder` (TrigAprHelixFinder) + `MergeHelices` | port with the stock arithmetic (`aprhelix.py`); opt-in with `tz=True` (`apr_helix=True`) | equal to stock given its inputs; see [apr helices](#helices-of-the-apr-paths-agnostichelixfinder) |
+| helices (apr) | `AgnosticHelixFinder` (TrigAprHelixFinder) + `MergeHelices` | port with the stock arithmetic (`aprhelix.py`); opt-in with `tz=True` (`apr_helix=True`) | default options: equal to stock given its inputs; Run 1A options (Offline #2038): equal to the transcription, the stock comparison is pending; see [apr helices](#helices-of-the-apr-paths-agnostichelixfinder) |
 | helix cuts | `HelixFilter` | same cuts, incl. the D0-phi prescale counter on the host; a cut it does not apply is an error | exact given the helix |
 | track fit + cuts | `KalSeedFit` + `KalSeedFilter` | response layer: the filter's cuts on helix quantities and a pass probability per path and process from development shards (shipped, `data/`) | statistical |
 | track fit + cuts (kalfit) | `LoopHelixFit` (TrigKSFDe, TrigAprKSF, TrigAprUeKSF, TrigCalSeedFitDe, TrigMprKSFDe) + `KalSeedFilter` | port with the stock arithmetic (`kinkal.py`; transcription `tests/kinkal_reference.py`); opt-in (`Chain(kalfit=True)`) on the paths whose helices come from an exact port | the KalSeeds equal to stock given their inputs; see [track fits](#track-fits-loophelixfit-and-kalseedfilter) |
@@ -367,7 +367,7 @@ mu2e-trig-config v8_16_00 Run 1A menu (`run1a.fcl`) sets `maxHelixCandidates` 3,
 finder key the port does not know, or a setting it does not reproduce, is an error. The approximate apr helices
 (`apr_helix=False`) do not model these options, so a menu whose apr helix finder sets them is an error when the chain
 plans its paths: run the exact finder, `Chain(apr_helix=True, tz=True, deltafinder=True)` (`aprhelix.run1a_options`
-names the options found). Response rows for the approximate helices under Run 1A are not provided.
+names the options found and the entry-point options that select the exact finder: `run.py decide --apr-helix --tz --deltafinder`, the bench's `TRIGGER_DEVICE_APR_HELIX=1 TRIGGER_DEVICE_TZ=1 TRIGGER_DEVICE_DELTAFINDER=1`, `centuple trigger --exact-apr`). Response rows for the approximate helices under Run 1A are not provided.
 
 With K > 1 the finder carries K copies of the per-hit state per time cluster; the diagnostics count the helices the
 alias test changed (`nalias`), the candidate selections (`nfin`) and the target refits taken (`nrefit`). The stock
