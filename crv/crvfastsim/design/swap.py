@@ -710,6 +710,9 @@ def nominal_key(muons, ctx, cfg, dtype):
     twin = os.path.join(os.path.dirname(O._O.__file__), "optics_jax.py")
     if os.path.exists(twin):                                # and its device twin (FomConfig.light_backend)
         _file_digest(twin, h)
+    from hepsimkernels import convex, crossings                # veto's prism clipping, box hits and paths
+    for m in (convex, crossings):
+        _file_digest(m.__file__, h)
     return h.hexdigest()[:32]
 
 
