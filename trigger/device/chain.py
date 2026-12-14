@@ -251,7 +251,7 @@ class Chain:
         # (kinkal.KINKAL_RELEASES): unset or v3.10.0, Offline v13_52_00 (SimJob MDC2025bj) with KinKal v3.10.0;
         # v3.9.0, Offline v13_41_01 with KinKal v3.9.0 (radiative loss and ElectronBrehmsFraction, zTime, t0, zref,
         # createSeed flags, KalSeedFilter configuration), for replays made with that release. An empty or unknown
-        # value raises.
+        # value raises. Only the fits and KalSeedFilter switch: the other stages keep their own (v13_52_00) settings.
         release = kinkal.release_from_env()
         tabs = None
         for name, p in sorted(self.plan.items()):

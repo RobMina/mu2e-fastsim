@@ -419,7 +419,9 @@ radiative loss with ElectronBrehmsFraction 0.03, Mu2eKinKal::zTime's single step
 fallback, no zref, the seed's ExtrapFailed / RangedOut bits kept, and KalSeedFilter's v13_41_01 configuration handling
 (minNStrawHits a truncated double, an unknown fitdirection cuts nothing). The per-straw `strawHalfPropVelocity` and
 StrawResponseMaker's length checks (drift resolution vectors, eBins and TOT tables) are configuration, the same code
-in both releases: they follow the menu in either mode.
+in both releases: they follow the menu in either mode. The switch covers the fit and KalSeedFilter only: the other
+chain stages (hit reconstruction, time clusters, helix finders, calorimeter) keep their own settings, the v13_52_00
+ports by default, so `TRIGGER_KF_KINKAL=v3.9.0` alone does not make a chain replay a v13_41_01 trigger.
 
 Validation against stock (Offline v13_41_01 replays of the production menu, both precisions, before the move to
 v13_52_00; the comparison with Offline v13_52_00 (SimJob MDC2025bj) replays, with the current default conditions
