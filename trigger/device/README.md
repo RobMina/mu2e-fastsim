@@ -705,6 +705,34 @@ branches: setup with a warm compile cache is 58 s, against 32 s before.
 
 The decisions match main bit for bit: 39,000 events x 25 paths in each dtype, on the GPU.
 
+### Helices on the GPU
+
+The batched helix stage (`helices_multi_pairs`) works like the time clusters: the pair capacity has tiers
+(`helix.PAIR_TIERS`, 1, 2 and 4 times the base capacity), and a batch runs at the smallest tier that holds its valid
+clusters. The lambda scan of every capacity runs on the narrowest of `SCAN_WIDTHS` that holds the batch's largest
+count of XY-selected hits per pair, as `helices_pairs` already did. Before, any batch with more valid clusters than the
+base capacity took the full path: about 30 % of the blocks of 1024 events in a profile on the GPU.
+
+One job, NVIDIA A100-SXM4-80GB, 13,000 fresh events per pass, batch 1024, median of 3 runs interleaved:
+
+| helices on the GPU | float32 (events/s) | float64 (events/s) |
+|---|---|---|
+| one pair capacity | 31,503 | 27,376 |
+| capacity tiers and scan widths | 35,543 | 37,098 |
+| plus the fit's 3 x 3 solves in plain operations (default) | 39,065 | 36,585 |
+
+The circle and Gauss-Newton fits solve their 3 x 3 systems with partial-pivot elimination written in plain operations
+(`helix._solve3`), not `jnp.linalg.solve`. A library solve is a cuSolver/cuBLAS call that a CUDA graph cannot hold: it
+split the stage's command buffers and ran the helix branch selection on the host, waiting for the device each block.
+In one traced pass on the GPU the command buffers dropped from 98 to 21. `_solve3` agrees with numpy's pivoted solve
+to 1e-9 relative in float64 (2e-3 in float32 on well-conditioned systems); the float64 rate is within the run-to-run
+spread of the row above (33,900-37,500).
+
+The decisions and every packed output array match main bit for bit: 39,000 events x 25 paths in each dtype, on the
+GPU. A narrower scan sums fewer slots, so a single fit can round differently from the full scan (float32: 1e-7
+relative, in the unit test). The tiers and widths add compiled branches: setup with a warm compile cache is 70 s,
+against 57 s before.
+
 ## Data provenance (track fit)
 
 `data/ElementsList.data`, `data/IsotopesList.data` and `data/MaterialsList.data` are Mu2e Offline v13_41_01's
