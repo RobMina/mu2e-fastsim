@@ -49,7 +49,7 @@ TEMPLATES = sorted(p for p in (IRI / "jobs").glob("*.json") if "directory" in js
 def test_specs_are_byte_identical_to_the_replaced_tool(tmp_path, monkeypatch, template, args):
     for k, v in ENV.items():
         monkeypatch.setenv(k, v)
-    for script in sorted((IRI / "scripts").glob("*.sh"))[:3] + [IRI / "scripts" / "r3_polaris.sh"]:
+    for script in sorted((IRI / "scripts").glob("*.sh")):
         ours, theirs = tmp_path / "ours.json", tmp_path / "theirs.json"
         assert TOOL.main([str(template), str(script), "--out", str(ours), *(["--args", *args] if args else [])]) == 0
         reference(template, script, theirs, args)
