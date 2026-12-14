@@ -20,6 +20,8 @@ import numpy as np
 import uproot
 
 F32 = np.float32
+INV3 = np.float64(np.float32(1.0 / 3.0))   # stock `static const float inv3 = 1.0/3.0`; vvar = rout * rout * inv3
+
 FLAG = {"energysel": 1, "radsel": 2, "timesel": 3, "tdiv": 10, "panelcombo": 21, "dead": 23, "noisy": 24, "nhitsel": 25}
 NSTRAWS, NPANELS = 96, 6
 NUSTRAWS = 36 * NPANELS * NSTRAWS        # StrawId::_nustraws
@@ -335,5 +337,5 @@ def straw_hits(d, cond, settings="mc"):
     return {"ev": d["ev"], "sid": d["sid"], "upanel": unique_panel(d["sid"].astype(np.int64)), "straw": d["sid"] & 0x7F,
             "time": time, "et0": t_cal, "et1": t_hv, "tot0": tot_cal, "tot1": tot_hv, "edep": energy, "eend": eend,
             "dtime": F32(dtime), "ptime": ptime, "wdist": F32(wdist), "uvar": F32(wres * wres),
-            "vvar": np.full(len(us), F32(rout * rout / 3.0)), "timevar": F32(tres * tres), "x": x, "y": y, "z": z,
+            "vvar": np.full(len(us), F32(rout * rout * INV3)), "timevar": F32(tres * tres), "x": x, "y": y, "z": z,
             "udx": F32(st["dirx"][us]), "udy": F32(st["diry"][us]), "flag": flag, "halfpv": halfpv}

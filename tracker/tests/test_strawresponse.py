@@ -217,3 +217,25 @@ def test_straw_hits_follow_the_stock_float_steps(scenario, port):
                       tolerance=port == "jax" and jax.default_backend() != "cpu")
     assert not want["timesel"][i] and not want["timesel"][j]
     assert want["time"][i] == np.float32(cuts["minT"]) and want["time"][j] == np.float32(cuts["maxT"])
+
+
+@pytest.mark.parametrize("scenario", ["run1a", "run2"])
+def test_straw_hits_with_conditions_as_jit_constants(scenario):
+    """The production device chains jit the straw hits with the conditions and settings closed over (compile-time
+    constants, where XLA would turn a division by a constant into a reciprocal product): the same columns, bit for bit,
+    as the conditions passed as arguments, in the device float of the run (MU2EFS_DEVICE_FLOAT)."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trkfastsim.reco import hitreco_jax as HJ
+    cond, d, _ = hit_case(scenario)
+    dcond = HJ.device_conditions(cond)
+    p = HJ.pack_digis(d, dcond["npre"])
+    arrs = {k: jnp.asarray(v) for k, v in p.items() if k != "n"}
+    tab = {k: v for k, v in dcond.items() if k not in ("tot_bins", "npre")}
+    s = {k: jnp.float64(HJ.SH_SETTINGS["mc"][k]) for k in HJ.SH_KEYS}
+    args = HJ._straw_hits_jit(arrs, tab, s, npre=dcond["npre"], tot_bins=dcond["tot_bins"])
+    const = jax.jit(lambda a: HJ._straw_hits(a, tab, s, dcond["npre"], dcond["tot_bins"]))(arrs)
+    n = p["n"]
+    for k in args:
+        a, b = np.asarray(args[k])[:n], np.asarray(const[k])[:n]
+        assert a.dtype == b.dtype and np.array_equal(a.view(np.uint8), b.view(np.uint8)), k

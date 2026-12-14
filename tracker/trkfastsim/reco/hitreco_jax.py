@@ -18,7 +18,7 @@ import numpy as np
 
 from hepsimkernels.device.shapes import bucket as _bucket
 
-from .hitreco import FLAG, SH_SETTINGS, time_offsets, unique_panel, unique_straw
+from .hitreco import FLAG, INV3, SH_SETTINGS, time_offsets, unique_panel, unique_straw
 
 jax.config.update("jax_enable_x64", True)
 
@@ -211,7 +211,7 @@ def _straw_hits(p, c, s, npre, tot_bins):
     rout = c["strawOuterRadius"]
     return {"time": time, "et0": t_cal, "et1": t_hv, "tot0": tot_cal, "tot1": tot_hv, "edep": energy, "eend": eend,
             "dtime": dtime.astype(F32), "ptime": ptime, "wdist": wdist.astype(F32), "uvar": (wres * wres).astype(F32),
-            "vvar": jnp.full(us.shape, _div(rout * rout, F64(3.0))).astype(F32), "timevar": (tres * tres).astype(F32),
+            "vvar": jnp.full(us.shape, rout * rout * F64(INV3)).astype(F32), "timevar": (tres * tres).astype(F32),
             "x": x, "y": y, "z": z, "udx": c["dirx"][us].astype(F32), "udy": c["diry"][us].astype(F32), "flag": flag,
             "halfpv": halfpv}
 

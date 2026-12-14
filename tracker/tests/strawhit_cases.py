@@ -226,6 +226,11 @@ def check_hits(scenario, cond, d, got, cuts, ports_ptime, tolerance=False):
         assert np.array_equal(bit(b), want[b]), (b, np.flatnonzero(bit(b) != want[b])[:5])
     assert np.array_equal(np.asarray(got["eend"]).astype(np.int64), want["eend"])
     keys = ["et0", "et1", "time", "wdist", "x", "y", "z", "uvar", "timevar", "dtime"] + (["ptime"] if ports_ptime else [])
+    if "vvar" in got:   # stock: vvar = rout * rout * inv3 with `static const float inv3 = 1.0/3.0`, stored as float
+        rout = SH_SCALAR["strawOuterRadius"]
+        vvar = np.float32(rout * rout * np.float64(np.float32(1.0 / 3.0)))
+        assert vvar != np.float32(rout * rout / 3.0)              # the case separates the float inv3 from a double 1/3
+        _bits_equal(got["vvar"], np.full(len(np.asarray(got["vvar"])), vvar, np.float32), "vvar")
     if tolerance:
         for k in ("et0", "et1"):
             _bits_equal(got[k], want[k], k)
