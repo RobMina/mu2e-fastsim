@@ -25,6 +25,12 @@ from hepsimkernels import msc_jax as MJ
 
 dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLOAT
 RAD_FOLD = 0x52414401      # radiative stream of a world slab: fold_in(slab key, RAD_FOLD)
+# float32 device: a step's kinetic energy at exit is the host's float64 sqrt(pin^2 + m^2) - m - loss of the device's
+# float32 pin and loss. When the device ranged the muon out, loss is its own float32 kinetic energy at entry (the
+# legacy kernel: within 3u E of the exact value, E = sqrt(pin^2 + m^2), u = 2**-24) or the range-out kernel's
+# tin share + tin (1 - share), or the substeps' total (a further 4u tin at most), so the host residual is within
+# 7u E of zero instead of exactly zero. Residuals below STOP_ULPS u E are ranged-out muons: p1 = 0 (float64: unchanged).
+STOP_ULPS = 8
 
 jax.config.update("jax_enable_x64", True)
 
@@ -269,7 +275,11 @@ def transport(gen, geom, rng, *, stage="C", world=None, absorbers=None, tagger_b
     pos0, pos1 = o + d * ti[:, None], o + d * to[:, None]
     for j, c in enumerate("xyz"):
         steps[f"{c}0"], steps[f"{c}1"], steps[f"p{c}0"] = pos0[:, j], pos1[:, j], d[:, j] * pin
-    steps["p1"] = ct._p_after(pin, loss)
+    p1 = ct._p_after(pin, loss)
+    if dprec.SINGLE:
+        e = np.sqrt(pin ** 2 + eloss.MMU ** 2)
+        p1 = np.where(e - eloss.MMU - loss <= STOP_ULPS * 2.0 ** -24 * e, 0., p1)
+    steps["p1"] = p1
     steps["len"], steps["edep"] = path, vis
     parts = pd.DataFrame({k: mu[k].to_numpy() for k in tables.KEY})
     parts["key"], parts["parent"], parts["pdg"], parts["isprim"] = mukey, -1, mu.pdg.to_numpy(), 1

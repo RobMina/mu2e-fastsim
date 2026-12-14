@@ -13,11 +13,94 @@ import pandas as pd
 from crvfastsim import geometry, tables, tier1b as T, tier1b_assets
 from crvfastsim.tier1b_jax import DeviceRandom, DeviceTier1b, ReplayRandom
 from hepsimkernels.device.rng import RecordRandom  # noqa: F401  (NumPy stream with recorded draws)
+from mu2efastsim import precision as dprec
 from . import deck_rule as R, descendant_audit as A, descendant_topology as D, device_tier1b_moments as M, placement_closure as P, stephist as H, steplayers as S
 
 
-def compare_frames(a, b):
-    pd.testing.assert_frame_equal(a, b, check_exact=False, rtol=2e-12, atol=2e-9)
+U32 = 2.0 ** -24   # float32 unit roundoff
+# float32 device placement (MU2EFS_DEVICE_FLOAT=float32): rounding bound of each published float column of the
+# device sampler, in units of u. R is the largest position norm of the frame and of the fast crossings. A placed
+# point is a fast crossing's entry (|entry| <= R) plus a library offset v rotated onto it (|v| = |point - entry|,
+# taken as the largest over the event's fast crossings). Positions: the float32 entry and the bar-box clips (u R +
+# 2u R), the offset, the rotation's products and sums (_rotate, 8u |v|), its unit-vector inputs (library u, fast
+# _unit 4u) and the add (u |v| + 8u |v| + 5u |v|): 3u R + 14u |v|. Rows placed along the fast chord (same-bar
+# descendants) also turn with the chord direction exit - entry of the fast crossing, both float32 positions of size
+# R on a chord of length L: 2 sqrt(3) u (2R + L) / L + 3u (difference, norm, division), moving the point by three
+# times that times |v| and the momentum by three times that times |p|. Momenta: 14u |p| plus the chord term. Times:
+# The published frame does not carry the library's same-bar flag: a row in the bar of one of its event's fast
+# crossings takes R (largest entry/exit norm) and L (shortest chord) of those crossings, any other row those of all the
+# event's crossings with the frame's R. t0 = parent t0 + library dt0, two float32 inputs and one add on operands up to twice the frame's largest |time| T:
+# 5u T. p1, len, edep: the library value cast to float32, u of the value.
+F32_ULPS = {"entry": 3, "offset": 14, "mom": 14, "chord": 3, "time": 5, "cast": 1}
+_POS = (("x0", "y0", "z0"), ("x1", "y1", "z1"))
+_MOM = ("px0", "py0", "pz0")
+
+
+def _f32_bound(a, fx):
+    """Per-cell float32 bound [rows] of every float column of a published frame (host reference `a`, the fast
+    crossings `fx` of the replay)."""
+    u, k = U32, F32_ULPS
+    pts = [a[list(g)].to_numpy() for g in _POS if all(c in a for c in g)]
+    ent, ext = fx[["x0", "y0", "z0"]].to_numpy(), fx[["x1", "y1", "z1"]].to_numpy()
+    R = max([float(np.linalg.norm(q, axis=1).max(initial=0)) for q in pts + [ent, ext]])
+    groups = {}                                      # event key -> its fast crossings
+    for i, ev in enumerate(zip(*[fx[c].to_numpy().astype(np.int64) for c in T.KEY])):
+        groups.setdefault(ev, []).append(i)
+    chord = np.linalg.norm(ext - ent, axis=1)
+    reach = np.maximum(np.linalg.norm(ent, axis=1), np.linalg.norm(ext, axis=1))
+    fbar = fx["bar"].to_numpy() if "bar" in fx else None
+    abar = a["bar"].to_numpy() if "bar" in a and fbar is not None else None
+    v = np.zeros(len(a))
+    L = np.full(len(a), np.inf)
+    Rc = np.full(len(a), R)
+    ka = [a[c].to_numpy().astype(np.int64) for c in T.KEY]
+    for idx, row in enumerate(zip(*ka)):
+        ix = groups.get(row, [])
+        if len(ix):
+            e = ent[ix]
+            v[idx] = max((float(np.linalg.norm(q[idx] - e, axis=1).max()) for q in pts), default=0.)
+            own = [i for i in ix if fbar[i] == abar[idx]] if abar is not None else []
+            L[idx] = float(chord[own or ix].min())
+            if own:
+                Rc[idx] = float(reach[own].max())
+    with np.errstate(divide="ignore", invalid="ignore"):
+        turn = np.where(np.isfinite(L) & (L > 0), 2 * np.sqrt(3.) * u * (2 * Rc + L) / L + 3 * u, 0.)
+    out = {}
+    pos = (k["entry"] * u * R + k["offset"] * u * v + k["chord"] * turn * v)
+    out.update({c: pos for g in _POS for c in g if c in a})
+    if all(c in a for c in _MOM):
+        norm = np.linalg.norm(a[list(_MOM)].to_numpy(), axis=1)
+        out.update({c: k["mom"] * u * norm + k["chord"] * turn * norm for c in _MOM})
+    times = [c for c in ("t0", "t1") if c in a]
+    tmax = max((float(np.abs(a[c].to_numpy()).max(initial=0)) for c in times), default=0.)
+    out.update({c: np.full(len(a), k["time"] * u * tmax) for c in times})
+    out.update({c: k["cast"] * u * np.abs(a[c].to_numpy()) for c in ("p1", "len", "edep") if c in a})
+    return out
+
+
+def compare_frames(a, b, fx=None):
+    """Host frame a against device frame b of a fixed-uniform replay. float64 device: rtol 2e-12, atol 2e-9. float32
+    device (fx, the replay's fast crossings, required): the same rows, columns, dtypes and integer values, and every
+    float cell within the rounding bound of its column (F32_ULPS); a float column without a declared bound is held
+    to the float64 tolerance."""
+    if not dprec.SINGLE:
+        pd.testing.assert_frame_equal(a, b, check_exact=False, rtol=2e-12, atol=2e-9)
+    else:
+        if fx is None:
+            raise ValueError("compare_frames in float32 needs the fast crossings (fx) for its rounding bounds")
+        floats = [c for c in a if a[c].dtype.kind == "f"]
+        pd.testing.assert_frame_equal(a.drop(columns=floats), b.drop(columns=[c for c in floats if c in b]))
+        assert list(a) == list(b), (list(a), list(b))
+        bound = _f32_bound(a, fx) if len(a) and floats else {}
+        for c in floats:
+            assert b[c].dtype == a[c].dtype, (c, a[c].dtype, b[c].dtype)
+            x, y = a[c].to_numpy(), b[c].to_numpy()
+            tol = bound.get(c, 2e-9 + 2e-12 * np.abs(x))
+            np.testing.assert_array_equal(np.isfinite(x), np.isfinite(y), err_msg=c)
+            fin = np.isfinite(x)
+            bad = np.flatnonzero(fin & ~(np.abs(x - y) <= tol))
+            assert not len(bad), f"{c}: {len(bad)} cells over the float32 bound, first {bad[:5]}: host {x[bad[:5]]}, " \
+                                 f"device {y[bad[:5]]}, bound {np.broadcast_to(tol, x.shape)[bad[:5]]}"
     integer = [c for c in a if a[c].dtype.kind in "iub"]
     for c in integer:
         np.testing.assert_array_equal(a[c], b[c], err_msg=c)
@@ -95,8 +178,8 @@ def replay(dev, st, pa, gen, opts, seed, check="strict"):
                       "replay_max_abs": {c: float(np.max(np.abs(host[0][c].to_numpy() - device[0][c].to_numpy()), initial=0))
                                          for c in host[0]}}), flush=True)
     try:
-        error = compare_frames(host[0], device[0])
-        compare_frames(host[1], device[1])
+        error = compare_frames(host[0], device[0], st)
+        compare_frames(host[1], device[1], st)
     except AssertionError:
         ht, dt = {}, {}
         hd = T._desc_for_crossings(st, dev.lib, dev.geom, ReplayRandom(rng.draws), context=True, contain=True,
