@@ -16,7 +16,7 @@ import numpy as np
 
 from hepsimkernels.device.shapes import bucket as _bucket
 
-from .hitreco import FLAG, SH_SETTINGS, unique_panel, unique_straw
+from .hitreco import FLAG, SH_SETTINGS, time_offsets, unique_panel, unique_straw
 
 jax.config.update("jax_enable_x64", True)
 
@@ -68,6 +68,9 @@ def device_conditions(cond):
         c[k] = jnp.float64(sc[k])
     for k in ("ebin", "central", "wbuf", "slfac", "errfac"):
         c[k] = jnp.float64(cond[k])
+    delay, panel, hv, cal = time_offsets(cond)
+    c.update(delay=jnp.float64(delay), toff_panel=jnp.asarray(panel), toff_strawhv=jnp.asarray(hv),
+             toff_strawcal=jnp.asarray(cal))
     c["tot_bins"] = tuple(cond["tot_bins"])
     c["npre"] = int(sc["nADCPreSamples"])
     return c
@@ -144,9 +147,13 @@ def _straw_hits(p, c, s, npre, tot_bins):
     energy = (c["eionPerQ"] * charge).astype(F32)
     z0 = _zero(us)
     pbt = p["pbt"].astype(F64)
-    # calibrateTimes into float TDCTimes, then times[iend] -= pbtOffset: float -= double, the double difference rounded
-    t_cal = ((_rounded(p["tdc0"] * c["tdcLSB"], z0) + c["toff_cal"][us]).astype(F32).astype(F64) - pbt).astype(F32)
-    t_hv = ((_rounded(p["tdc1"] * c["tdcLSB"], z0) + c["toff_hv"][us]).astype(F32).astype(F64) - pbt).astype(F32)
+    # calibrateTimes: float(tdc * tdcLSB - electronicsTimeDelay + panel offset + straw offset), left to right in double
+    # (hitreco.time_offsets); then times[iend] -= pbtOffset: float -= double, the double difference rounded
+    panel = c["toff_panel"][us]
+    t_cal = ((((_rounded(p["tdc0"] * c["tdcLSB"], z0) - c["delay"]) + panel) + c["toff_strawcal"][us])
+             .astype(F32).astype(F64) - pbt).astype(F32)
+    t_hv = ((((_rounded(p["tdc1"] * c["tdcLSB"], z0) - c["delay"]) + panel) + c["toff_strawhv"][us])
+            .astype(F32).astype(F64) - pbt).astype(F32)
     eend = (t_hv < t_cal).astype(jnp.int64)
     tot_cal, tot_hv = (p["tot0"] * c["totLSB"]).astype(F32), (p["tot1"] * c["totLSB"]).astype(F32)
     tot_sel = jnp.where(eend == 1, tot_hv, tot_cal)
@@ -171,12 +178,16 @@ def _straw_hits(p, c, s, npre, tot_bins):
     dtime = c["totdtime"][itot]
     tres = c["totderror"][itot]
     t_early = jnp.where(eend == 1, t_hv, t_cal)
-    time = ((t_early - ptime).astype(F64) - dtime).astype(F32)  # (float - float) - double
+    time_d = (t_early - ptime).astype(F64) - dtime             # (float - float) - double
+    time = time_d.astype(F32)
+    cut = lambda k: s[k].astype(F32)                            # StrawHitRecoUtils' cuts are float members
     flag = jnp.zeros(us.shape, jnp.uint32)
     for bit, ok in ((FLAG["dead"], c["dead"][us] > 0), (FLAG["noisy"], c["noisy"][us] > 0),
-                    (FLAG["energysel"], (energy <= s["maxE"]) & (energy >= s["minE"])),
-                    (FLAG["radsel"], (rho >= s["minR"]) & (rho <= s["maxR"])),
-                    (FLAG["timesel"], (time >= s["minT"]) & (time <= s["maxT"])), (FLAG["tdiv"], ~trunc)):
+                    (FLAG["energysel"], (energy <= cut("maxE")) & (energy >= cut("minE"))),
+                    (FLAG["radsel"], (rho >= cut("minR")) & (rho <= cut("maxR"))),
+                    # the double time against the float cut (promoted)
+                    (FLAG["timesel"], (time_d >= cut("minT").astype(F64)) & (time_d <= cut("maxT").astype(F64))),
+                    (FLAG["tdiv"], ~trunc)):
         flag = flag | jnp.where(ok, jnp.uint32(1 << bit), jnp.uint32(0))
     flag = jnp.where(valid, flag, jnp.uint32(0))
     rout = c["strawOuterRadius"]

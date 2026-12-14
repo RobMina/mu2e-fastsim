@@ -172,7 +172,10 @@ def extract_conditions(ref_path, out_txt):
     us = unique_straw(g["sid"].astype(np.int64))
     n = int(us.max()) + 1
     per = {}
-    for name in ("midx", "midy", "midz", "dirx", "diry", "dirz", "hlen", "pmpscale", "toff_hv", "toff_cal", "dead", "noisy"):
+    names = ["midx", "midy", "midz", "dirx", "diry", "dirz", "hlen", "pmpscale", "toff_hv", "toff_cal", "dead", "noisy"]
+    if "sr_elecdelay" in g:                       # calibrateTimes' separate terms (dumper with the sr_elecdelay branch)
+        names += list(TOFF_TERMS)
+    for name in names:
         a = np.zeros(n)
         a[us] = g[name]
         per[name] = a.tolist()
@@ -181,7 +184,8 @@ def extract_conditions(ref_path, out_txt):
     per["halfvp"] = hv.tolist()
     cond = {"source": str(ref_path), "kgrid_check": [float(k[0]), float(k[-1])],
             "scalar": {s: float(g[s]) for s in ("tdcLSB", "adcLSB", "totLSB", "strawGain", "eionPerQ", "pmpScaleAvg",
-                                                 "strawOuterRadius")} | {"nADCPreSamples": int(g["nADCPreSamples"])},
+                                                 "strawOuterRadius")} | {"nADCPreSamples": int(g["nADCPreSamples"])}
+            | ({"electronicsTimeDelay": float(g["sr_elecdelay"])} if "sr_elecdelay" in g else {}),
             **{key: (v.tolist() if isinstance(v, np.ndarray) else v) for key, v in resp.items()}, "straw": per}
     with open(out_txt, "w") as f:
         json.dump(cond, f, indent=1)
@@ -233,6 +237,23 @@ def wp_res(cond, kedep, wlen):
     return np.maximum(30.0, wres + np.where(wlen > central, (wlen - central) * _pieceline(e, cond["resslope"], kedep), 0.0))
 
 
+TOFF_TERMS = ("toff_panel", "toff_strawhv", "toff_strawcal")
+
+
+def time_offsets(cond):
+    """StrawResponse::calibrateTimes' terms (electronicsTimeDelay; per unique straw: its panel's offset and its own hv
+    and cal offsets), as `times = float(tdc * tdcLSB - delay + panel + straw)` adds them. Conditions without them
+    (dumps made before the dumper wrote the separate terms) carry only calibrateTimes at TDC 0 (toff_hv / toff_cal):
+    they are read as delay 0, panel 0 and that value as the straw offset, which is calibrateTimes exactly when the delay
+    and the panel offsets are 0 and the straw offsets are float values (as in the MC conditions)."""
+    sc, st = cond["scalar"], cond["straw"]
+    if all(k in st for k in TOFF_TERMS):
+        return (float(sc.get("electronicsTimeDelay", 0.0)), np.asarray(st["toff_panel"], np.float64),
+                np.asarray(st["toff_strawhv"], np.float64), np.asarray(st["toff_strawcal"], np.float64))
+    hv = np.asarray(st["toff_hv"], np.float64)
+    return 0.0, np.zeros_like(hv), hv, np.asarray(st["toff_cal"], np.float64)
+
+
 def read_digis(paths):
     """Dumper events tree -> flat per-digi numpy arrays (+ event index and per-event pbt/spill)."""
     out = {k: [] for k in ("ev", "sid", "tdc0", "tdc1", "tot0", "tot1", "nadc", "adc", "pbt", "evkey")}
@@ -262,16 +283,20 @@ def peak_minus_ped(adc_flat, nadc, npre):
 
 
 def straw_hits(d, cond, settings="mc"):
-    """All digis -> single-straw ComboHit columns (FilterHits false: one hit per digi, flags carry the cuts)."""
-    s, sc, st = SH_SETTINGS[settings], cond["scalar"], cond["straw"]
+    """All digis -> single-straw ComboHit columns (FilterHits false: one hit per digi, flags carry the cuts). settings:
+    a SH_SETTINGS key or a dict of the same keys."""
+    s = SH_SETTINGS[settings] if isinstance(settings, str) else settings
+    sc, st = cond["scalar"], cond["straw"]
     us = unique_straw(d["sid"].astype(np.int64))
     pmp = peak_minus_ped(d["adc"].astype(np.int64), d["nadc"], sc["nADCPreSamples"])
     charge = pmp * (sc["adcLSB"] / sc["strawGain"]) * sc["pmpScaleAvg"]
     energy = F32(sc["eionPerQ"] * charge)
     pbt = np.asarray(d["pbt"], np.float64)[d["ev"]]
-    # calibrateTimes into float TDCTimes, then times[iend] -= pbtOffset: float -= double, the double difference rounded
-    t_cal = F32(F32(d["tdc0"] * sc["tdcLSB"] + st["toff_cal"][us]).astype(np.float64) - pbt)
-    t_hv = F32(F32(d["tdc1"] * sc["tdcLSB"] + st["toff_hv"][us]).astype(np.float64) - pbt)
+    delay, panel, off_hv, off_cal = time_offsets(cond)
+    # calibrateTimes: float(tdc * tdcLSB - electronicsTimeDelay + panel offset + straw offset), left to right in double;
+    # then times[iend] -= pbtOffset: float -= double, the double difference rounded
+    t_cal = F32(F32(((d["tdc0"] * sc["tdcLSB"] - delay) + panel[us]) + off_cal[us]).astype(np.float64) - pbt)
+    t_hv = F32(F32(((d["tdc1"] * sc["tdcLSB"] - delay) + panel[us]) + off_hv[us]).astype(np.float64) - pbt)
     eend = (t_hv < t_cal).astype(np.int64)                 # 1 = hv, 0 = cal
     tot_cal, tot_hv = F32(d["tot0"] * sc["totLSB"]), F32(d["tot1"] * sc["totLSB"])
     tot_sel = np.where(eend == 1, tot_hv, tot_cal)
@@ -295,12 +320,16 @@ def straw_hits(d, cond, settings="mc"):
     dtime = cond["totdtime"][itot]                                       # TOTdriftTime's value: includes its -0.1 ns
     tres = cond["totderror"][itot]
     t_early = np.where(eend == 1, t_hv, t_cal)
-    time = F32((t_early - ptime).astype(np.float64) - dtime)  # (float - float) - double
+    time_d = (t_early - ptime).astype(np.float64) - dtime     # (float - float) - double
+    time = F32(time_d)
+    cut = lambda k: F32(s[k])                                 # StrawHitRecoUtils' cuts are float members
     flag = np.zeros(len(us), np.uint32)
     for bit, ok in ((FLAG["dead"], st["dead"][us] > 0), (FLAG["noisy"], st["noisy"][us] > 0),
-                    (FLAG["energysel"], (energy <= s["maxE"]) & (energy >= s["minE"])),
-                    (FLAG["radsel"], (rho >= s["minR"]) & (rho <= s["maxR"])),
-                    (FLAG["timesel"], (time >= s["minT"]) & (time <= s["maxT"])), (FLAG["tdiv"], ~trunc)):
+                    (FLAG["energysel"], (energy <= cut("maxE")) & (energy >= cut("minE"))),
+                    (FLAG["radsel"], (rho >= cut("minR")) & (rho <= cut("maxR"))),
+                    # the double time against the float cut (promoted)
+                    (FLAG["timesel"], (time_d >= np.float64(cut("minT"))) & (time_d <= np.float64(cut("maxT")))),
+                    (FLAG["tdiv"], ~trunc)):
         flag |= np.where(ok, np.uint32(1 << bit), np.uint32(0))
     rout = sc["strawOuterRadius"]
     return {"ev": d["ev"], "sid": d["sid"], "upanel": unique_panel(d["sid"].astype(np.int64)), "straw": d["sid"] & 0x7F,

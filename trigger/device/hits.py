@@ -22,7 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from trkfastsim.reco.hitreco import FLAG, unique_straw
+from trkfastsim.reco.hitreco import FLAG, time_offsets, unique_straw
 from hepsimkernels.device.shapes import bucket
 
 from . import exact
@@ -77,6 +77,8 @@ def device_conditions(cond):
         c[k] = np.float64(sc[k])
     for k in ("ebin", "central", "wbuf", "slfac", "errfac"):
         c[k] = np.float64(cond[k])
+    delay, c["toff_panel"], c["toff_strawhv"], c["toff_strawcal"] = time_offsets(cond)
+    c["delay"] = np.float64(delay)
     return c, tuple(cond["tot_bins"])
 
 
@@ -168,9 +170,11 @@ def _straw_hits(p, c, s, tot_bins):
     charge = _m(d(p["pmp"]), c["adcLSB"] / c["strawGain"], c["pmpscale"][us])
     energy = f(c["eionPerQ"] * charge)                               # float energy = ionizationEnergy(charge)
     pbt = d(p["pbt"])[:, None]
-    # calibrateTimes into float TDCTimes, then times[iend] -= pbtOffset (float -= double)
-    t_cal = f(d(f(_m(d(p["tdc0"]), c["tdcLSB"]) + c["toff_cal"][us])) - pbt)
-    t_hv = f(d(f(_m(d(p["tdc1"]), c["tdcLSB"]) + c["toff_hv"][us])) - pbt)
+    # calibrateTimes into float TDCTimes: float(tdc * tdcLSB - electronicsTimeDelay + panel offset + straw offset),
+    # left to right in double (hitreco.time_offsets); then times[iend] -= pbtOffset (float -= double)
+    panel = c["toff_panel"][us]
+    t_cal = f(d(f(((_m(d(p["tdc0"]), c["tdcLSB"]) - c["delay"]) + panel) + c["toff_strawcal"][us])) - pbt)
+    t_hv = f(d(f(((_m(d(p["tdc1"]), c["tdcLSB"]) - c["delay"]) + panel) + c["toff_strawhv"][us])) - pbt)
     eend = (t_hv < t_cal).astype(jnp.int64)
     tot_cal, tot_hv = f(_m(d(p["tot0"]), c["totLSB"])), f(_m(d(p["tot1"]), c["totLSB"]))
     tot_sel = jnp.where(eend == 1, tot_hv, tot_cal)
@@ -228,11 +232,15 @@ def _sh_flag(valid, spill, dead, noisy, energy, rho, time, tdiv, s):
 
 def reflag_straw_hits(h, s):
     """The straw hits of `straw_hits` under other StrawHitReco settings s: the same hits and columns (one hit per digi),
-    new selection flags (dead, noisy and time-division bits carried over)."""
+    new selection flags (dead, noisy and time-division bits carried over). Rho is XYZVectorF::Rho of the float
+    position, in float with the products unfused, as in `straw_hits`. The time cut reads the stored float time: it
+    agrees with the stock double-time cut except for a hit whose float time equals a cut value exactly."""
     bit = lambda b: ((h["flag"] >> FLAG[b]) & 1) == 1
-    rho = jnp.hypot(h["x"], h["y"])
-    return {**h, "flag": _sh_flag(h["valid"], h["spill"], bit("dead"), bit("noisy"), h["edep"], rho, h["time"],
-                                  bit("tdiv"), s)}
+    with exact.strict(h["sid"]):
+        x, y = jnp.asarray(h["x"]).astype(F32), jnp.asarray(h["y"]).astype(F32)
+        rho = jnp.sqrt(_m(x, x) + _m(y, y))                           # XYZVectorF::Rho in float
+        flag = _sh_flag(h["valid"], h["spill"], bit("dead"), bit("noisy"), h["edep"], rho, h["time"], bit("tdiv"), s)
+    return {**h, "flag": flag}
 
 
 def _good(h, s):
