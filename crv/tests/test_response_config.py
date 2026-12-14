@@ -1,6 +1,6 @@
 """Versioned configuration defaults, strict admission, override precedence and runtime wiring."""
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from types import SimpleNamespace
 
@@ -176,12 +176,23 @@ def test_r3_file_values_overrides_and_resolved_record(monkeypatch, tmp_path):
 
 
 def test_r3_nominal_config_preserves_old_configuration(monkeypatch):
+    """reco-r3's nominal configuration is response_v1, the v13_41_00 model, as before (published endpoints keep it);
+    --offline-model v13_52_00 starts from response_v2, the current dataclass defaults."""
+    from crvfastsim.reco import waveform as WF
+    from crvfastsim.response import photons as PH, sipm as SI
     seen = fake_r3(monkeypatch)
     out = r3.run(['input'], 'cal.csv', target=1, objective=True)
-    old = chain.apply_knobs(chain.ChainConfig(), {})
+    old = chain.apply_knobs(chain.ChainConfig(
+        response=replace(PH.ResponseConfig(), nan_end_time=PH.NAN_END_TIME_MODELS['v13_41_00']),
+        sipm=SI.SiPMConfig(), waveform=WF.WAVEFORM_V13_41), {})
     for key in ('response', 'sipm', 'waveform'):
         assert asdict(getattr(seen['cfg'], key)) == asdict(getattr(old, key))
     assert out['noise'] and np.all(seen['cond'].roc == 1)
+    seen = fake_r3(monkeypatch)
+    r3.run(['input'], 'cal.csv', target=1, objective=True, offline_model='v13_52_00')
+    new = chain.apply_knobs(chain.ChainConfig(), {})
+    for key in ('response', 'sipm', 'waveform'):
+        assert asdict(getattr(seen['cfg'], key)) == asdict(getattr(new, key))
 
 
 def test_r3_invalid_config_refused_before_io(monkeypatch):

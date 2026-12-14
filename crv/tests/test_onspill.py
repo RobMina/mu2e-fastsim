@@ -307,13 +307,18 @@ def test_event_window_not_silently_shortened_and_step_validation():
         O.reco_timing(dict(ev=np.array([1])), timing())
 
 
-def test_stock_nan_endpoint_skip_preserves_original_row_ids(monkeypatch):
+@pytest.mark.parametrize('mode,rows', [('skip', [2]), ('start', [1, 2])])
+def test_stock_nan_endpoint_skip_preserves_original_row_ids(monkeypatch, mode, rows):
+    """NaN step times keep the original row ids: "skip" (v13_41_00) drops both NaN steps; "start" (Offline v13_52_00,
+    SimJob MDC2025bj, the default) replaces a NaN end time by the start time and drops only the NaN start time."""
     seen, _, _ = spy(monkeypatch)
     timers = {}
-    Q = response(steps([np.nan, 300., 400.], [300., np.nan, 400.]), timers=timers)
-    np.testing.assert_array_equal(Q['photon'], [2])
-    assert len(seen['steps']) == 1
-    assert timers['nan_time_steps_skipped'] == 2
+    cfg = config()
+    cfg = replace(cfg, response=replace(cfg.response, nan_end_time=mode))
+    Q = response(steps([np.nan, 300., 400.], [300., np.nan, 400.]), cfg=cfg, timers=timers)
+    np.testing.assert_array_equal(Q['photon'], rows)
+    assert len(seen['steps']) == len(rows)
+    assert timers['nan_time_steps_skipped'] == 3 - len(rows)
 
 
 def test_default_contract_stays_offspill():

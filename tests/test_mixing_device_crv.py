@@ -533,8 +533,12 @@ def test_each_waveform_and_reco_capacity_is_fatal(setup):
     model = adapter(setup, capacity(charge_clusters=1, charges_per_cluster=1, waveform_samples=12, digis=1,
                                      reco_waveforms=1, reco_samples=12, pulse_rounds=1), cfg=cfg)
     _, timing = inputs(events=1)
-    q = dict(mask=np.ones(4, bool), chan=np.array([0, 0, 0, 4]), time=np.array([300., 350., 400., 300.]),
-             charge=np.full(4, 100 * model.wcfg.single_pe_reference_charge))
+    # the first cluster must be synthesised: CrvWaveformsGenerator counts charges (count x template maximum and, from
+    # Offline v13_52_00, MaxChargesWithinTimeWindow against minVoltage), so it gets enough charges within a few ns
+    tmax = float(np.max(np.asarray(model.assets["template"])))
+    n0 = int(np.ceil(model.wcfg.min_voltage / tmax)) + 2
+    q = dict(mask=np.ones(n0 + 1, bool), chan=np.r_[np.zeros(n0, int), 4], time=np.r_[300. + .5 * np.arange(n0), 300.],
+             charge=np.full(n0 + 1, 100 * model.wcfg.single_pe_reference_charge))
     _, errors = run(model.digis, q, timing, model.assets, jax.random.key(4))
     assert errors["crv_charge_clusters"]
     assert errors["crv_cluster_charges"]
