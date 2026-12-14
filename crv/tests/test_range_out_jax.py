@@ -106,7 +106,8 @@ class _F32:
     the other Bethe terms, the prefactor and 1/beta^2 about 6) plus its momentum slope times the momentum's bound.
     The kernel's scalar division length / SUBSTEP_N is taken as a product with the rounded reciprocal (2u), as XLA
     compiles it. Comparisons use v; the discontinuous one (the substep switch, mean loss > SUBSTEP_FRACTION T) is
-    checked to be resolved (|lhs - rhs| above both bounds), the others are continuous in their operands."""
+    checked to be resolved (|lhs - rhs| above both bounds) on every lane with a path, the others are continuous in their
+    operands."""
 
     U = 2.0 ** -24
     DEDX_ULPS = 20
@@ -145,7 +146,8 @@ class _F32:
 
     @staticmethod
     def maximum(a, lo):
-        return np.maximum(a[0], lo), a[1]
+        """max(x, lo): exactly lo while x stays below it within its bound, else x's bound."""
+        return np.maximum(a[0], lo), np.where(a[0] + a[1] <= lo, 0., a[1])
 
     @staticmethod
     def minimum(a, b):
@@ -181,7 +183,9 @@ class _F32:
         mean = cls.mul(cls.dedx(M.POLYSTYRENE, p, 1e9), length)
         lim = cls.mul(cls.c(T.SUBSTEP_FRACTION), tin)
         near = mean[0] > lim[0]
-        assert (np.abs(mean[0] - lim[0]) > mean[1] + lim[1]).all(), "substep switch not resolved in float32"
+        ok = (length[0] == 0) | (np.abs(mean[0] - lim[0]) > mean[1] + lim[1])   # no path: mean 0 < lim exactly
+        assert ok.all(), ("substep switch not resolved in float32", p[0][~ok], mean[0][~ok], lim[0][~ok],
+                          mean[1][~ok], lim[1][~ok])
         ds = cls.mul(length, cls.c(1 / T.SUBSTEP_N))
         total, deposited, plen, done = zero, zero, length, np.zeros(p[0].shape, bool)
         for k in range(T.SUBSTEP_N):

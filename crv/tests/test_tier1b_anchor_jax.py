@@ -84,8 +84,8 @@ def test_anchored_sample_replays_reference(geom, batch):
     host = T.sample(fx, parts, gen, lib, geom, rr, **OPTS)
     dev = DeviceTier1b(lib, geom, batch_size=batch)
     got = dev.sample(fx, parts, gen, ReplayRandom(rr.draws), **OPTS)
-    compare_frames(host[0], got[0])
-    compare_frames(host[1], got[1])
+    compare_frames(host[0], got[0], fx)
+    compare_frames(host[1], got[1], fx)
     hi, di = host[2], got[2]
     nz = lambda d: {k: v for k, v in d.items() if v}   # the reference leaves out zero counts of placements not reached
     assert nz(hi["other_bar"]) == nz(di["other_bar"]), (hi["other_bar"], di["other_bar"])
@@ -102,7 +102,7 @@ def test_anchored_empty_and_refusals(geom):
     rr = RecordRandom(3)
     host = T.sample(fx, parts, gen, lib, geom, rr, **OPTS)
     got = DeviceTier1b(lib, geom).sample(fx, parts, gen, ReplayRandom(rr.draws), **OPTS)
-    compare_frames(host[0], got[0])
+    compare_frames(host[0], got[0], fx)
     plain, _ = _lib3(geom)
     plain["libxing"] = plain["libxing"].assign(ctx=0)
     with pytest.raises(ValueError, match="attach_anchors"):

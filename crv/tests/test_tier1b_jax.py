@@ -95,11 +95,11 @@ def test_synthetic_strict_v3_replay_and_padding(geom, empty):
     host = T.sample(fx, parts, gen, lib, geom, rr, **OPTS)
     dev = DeviceTier1b(lib, geom, batch_size=3)
     got = dev.sample(fx, parts, gen, ReplayRandom(rr.draws), **OPTS)
-    compare_frames(host[0], got[0])
-    compare_frames(host[1], got[1])
+    compare_frames(host[0], got[0], fx)
+    compare_frames(host[1], got[1], fx)
     assert host[2]["desc_steps"] == got[2]["desc_steps"]
     other = DeviceTier1b(lib, geom, batch_size=7).sample(fx, parts, gen, ReplayRandom(rr.draws), **OPTS)
-    compare_frames(got[0], other[0])
+    compare_frames(got[0], other[0], fx)
     pd.testing.assert_frame_equal(got[1], other[1])
     from crvfastsim.tier1b_metadata_jax import crossing_arrays
     jax, j = _jax()
