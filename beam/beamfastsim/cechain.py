@@ -106,23 +106,9 @@ class Result(NamedTuple):
 
 
 def field_maps(headers):
-    """Callable B(x) [T] from G4BL maps, the first map whose grid contains the point wins (Offline inner maps)."""
-    maps = []
-    for hdr in headers:
-        lo, d, nn, Bg = ehelix.read_g4bl(hdr)
-        maps.append((lo, lo + d * (nn - 1), ehelix.grid_field(lo, d, nn, Bg)))
-
-    def field(x):
-        x = np.asarray(x, float)
-        out = np.zeros(x.shape)
-        todo = np.ones(x.shape[0], bool)
-        for lo, hi, f in maps:
-            inside = todo & np.all((x >= lo) & (x < hi), axis=1)
-            if inside.any():
-                out[inside] = f(x[inside])
-            todo &= ~inside
-        return out
-    return field
+    """Callable B(x) [T] from G4BL maps, the first map whose grid contains the point wins (Offline inner maps):
+    hepsimkernels.ehelix.field_stack."""
+    return ehelix.field_stack(headers)
 
 
 def radial(geom, x):
@@ -145,21 +131,9 @@ def _momentum(T):
 
 
 def _bisect_radius(geom, x, u, p, B, s_hi, target, n_iter=40, q=-1.0):
-    """Path s in [0, s_hi] where the helix reaches radius target(z) (sign change assumed at the ends)."""
-    lo = np.zeros(x.shape[0])
-    hi = np.array(s_hi, float)
-
-    def f(s):
-        xs = ehelix.helix(x, u, p, q, B, s)[0]
-        return radial(geom, xs) - target(xs[:, 2])
-    flo = f(lo)
-    for _ in range(n_iter):
-        mid = 0.5 * (lo + hi)
-        fm = f(mid)
-        same = np.sign(fm) == np.sign(flo)
-        lo, flo = np.where(same, mid, lo), np.where(same, fm, flo)
-        hi = np.where(same, hi, mid)
-    return hi
+    """Path s in [0, s_hi] where the helix reaches radius target(z) (sign change assumed at the ends):
+    ehelix.bisect_path on radius - target(z)."""
+    return ehelix.bisect_path(x, u, p, q, B, s_hi, lambda xs: radial(geom, xs) - target(xs[:, 2]), n_iter)
 
 
 def _frame_radial(geom, x, outward):
@@ -187,18 +161,8 @@ def _cross_layer(rng, mat, T, x, u, e1, e2, n, thickness, B=None, z0=None, msc=T
     T, position, direction, stopped flag and path in the layer. backend "jax": eslab_jax on padded power-of-two
     batches with lane compaction (float64 unless MU2EFS_LAYER_FLOAT=float32). positron: eslab positron physics."""
     tcut, kcut = CUTS[mat.name]
-
-    def loc(v):
-        return np.stack([(v * e1).sum(1), (v * e2).sum(1), (v * n).sum(1)], axis=1)
-    d, Bl = loc(u), None if B is None else loc(B)
-    if backend == "jax":
-        lT, lp, dn, stop, path = _layer_jax(rng, mat, T, d, thickness, tcut, kcut, Bl, z0, msc, positron=positron)
-    else:
-        r = eslab.electron_slab(rng, mat, T, d, thickness, tcut, kcut, positron=positron, msc=msc, z0=z0, field=Bl)
-        lT, lp, dn, stop, path = r.T, r.position, r.direction, r.stopped, r.path
-    xn = x + lp[:, :1] * e1 + lp[:, 1:2] * e2 + lp[:, 2:3] * n      # slab coordinates: origin on the entry face
-    un = dn[:, :1] * e1 + dn[:, 1:2] * e2 + dn[:, 2:3] * n
-    return lT, xn, un / np.linalg.norm(un, axis=1, keepdims=True), stop | (lT <= 0), path
+    return eslab.slab_local(rng, mat, T, x, u, e1, e2, n, thickness, tcut, kcut, B=B, z0=z0, msc=msc,
+                            positron=positron, slab=_layer_jax if backend == "jax" else None)
 
 
 def _layer_jax(rng, mat, T, d, L, tcut, kcut, B, z0, msc, min_bucket=256, chunk=64, positron=False):
@@ -460,14 +424,11 @@ def from_stops(rng, x_stop, t_stop, n, p=P_CE_AL, tau=TAU_MU_AL):
 
 
 def helix_rmax(geom, x, u, p, Bz):
-    """Largest radius about the DS axis of the helix through (x, u) in a uniform axial field Bz [T]."""
-    R = np.hypot(u[:, 0], u[:, 1]) * p / (ehelix.K * np.abs(Bz))
-    # e- (q = -1) in +Bz turns counterclockwise seen from +z: centre to the left of the transverse direction
-    ut = u[:, :2] / np.maximum(np.hypot(u[:, 0], u[:, 1]), 1e-12)[:, None]
-    sgn = np.sign(Bz)
-    c = np.stack([x[:, 0] - geom.beam.axis_x, x[:, 1]], axis=1) + (sgn * R)[:, None] * np.stack([-ut[:, 1], ut[:, 0]],
-                                                                                                 axis=1)
-    return np.hypot(c[:, 0], c[:, 1]) + R, R
+    """Largest radius about the DS axis of the e- helix through (x, u) with |p| [MeV/c] in a uniform axial field Bz [T]
+    (scalar or per row): (rmax, R) from the library's axis circle, computed in float64."""
+    p = np.asarray(p, float)
+    R, rc = ehelix.axis_circle(x, np.asarray(u, float) * p[..., None], (geom.beam.axis_x, 0.0), Bz, -1.0)
+    return rc + R, R
 
 
 def _starts(args, rng):

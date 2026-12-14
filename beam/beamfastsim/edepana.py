@@ -263,11 +263,14 @@ def _entries(energy, x, u, disk, time_ns, origin):
 def rmax_1t(x, y, px, py, axis_x=-3904.0):
     """Largest radius about the DS axis of the e- helix through (x, y) [mm] with transverse momentum (px, py) [MeV/c]
     in a uniform axial field B_REF: the maximum-radius variable of the inner-edge table and of the RMAX_MIN cut (the
-    same formula is applied to the Geant4 crossings the table was made from)."""
-    pt = np.hypot(px, py)
-    R = pt / (0.299792458 * B_REF)
-    ux, uy = px / np.maximum(pt, 1e-12), py / np.maximum(pt, 1e-12)
-    return np.hypot(x - axis_x - R * uy, y + R * ux) + R
+    same formula is applied to the Geant4 crossings the table was made from). Library axis circle, in float64."""
+    from mu2efastsim import ehelix
+    x, y, px, py = np.broadcast_arrays(*(np.asarray(a, float) for a in (x, y, px, py)))
+    z = np.zeros_like(x)
+    pos = np.stack([x, y, z], axis=-1).reshape(-1, 3)
+    mom = np.stack([px, py, z], axis=-1).reshape(-1, 3)
+    R, rc = ehelix.axis_circle(pos, mom, (axis_x, 0.0), B_REF, -1.0)
+    return (rc + R).reshape(x.shape)
 
 
 class EdgeEnergies:

@@ -32,6 +32,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from hepsimkernels.device import scans, stdsort
+
 from .exact import g as _g, m as _m, strict  # noqa: F401  (strict: the context mpr traces under)
 
 F32 = jnp.float32
@@ -40,7 +42,7 @@ BIG = np.float32(3.0e38)
 CLUSTER_TIERS = (64, 128, 256)      # hit slots per time cluster for the finder: clusters up to the first size run
                                     # batched, larger ones one by one in the smallest size that holds them (more
                                     # than the last: their first hits only, counted in `overflow`)
-SORT_THRESHOLD = 16                  # libstdc++ _S_threshold
+SORT_THRESHOLD = stdsort.SORT_THRESHOLD   # libstdc++ _S_threshold
 _PI_2 = np.float32(math.pi / 2.0)    # polyAtan2's `float PI_2 = M_PI/2.`
 MM2MEV = np.float32(3. / 10.)        # HelixFilter's `float mm2MeV = 3./10.`
 
@@ -76,15 +78,9 @@ def merge_settings(m):
 
 # --- stock arithmetic -----------------------------------------------------------------------------------------------
 
-def _argmax(x, axis=None):
-    """jnp.argmax with int32 indices: under `strict` jnp.argmax asks for int64 ones, and the chain lowers its jit
-    after the x64 context has closed, which lowers the reduction's index type as int32 (a verifier error)."""
-    x = jnp.asarray(x)
-    if axis is None:
-        x, axis = jnp.ravel(x), 0
-    if x.dtype == jnp.bool_:
-        x = x.astype(jnp.int32)
-    return jax.lax.argmax(x, axis % x.ndim, jnp.int32)
+# jnp.argmax with int32 indices: under `strict` jnp.argmax asks for int64 ones, and the chain lowers its jit after the
+# x64 context has closed, which lowers the reduction's index type as int32 (a verifier error).
+_argmax = stdsort.argmax_i32
 
 
 def _d(x):
@@ -176,134 +172,18 @@ def _cummax(x):
     return jax.lax.cummax(x, axis=x.ndim - 1)
 
 
-def _seg_scan(vals, flags, fn, reverse=False):
-    """Segmented inclusive scan along the last axis: `flags` start a new segment (end one, when reverse)."""
-    def comb(a, b):
-        av, af = a
-        bv, bf = b
-        return jax.tree.map(lambda x, y: jnp.where(bf, y, x), fn(av, bv), bv), af | bf
-    out, _ = jax.lax.associative_scan(comb, (vals, flags), axis=flags.ndim - 1, reverse=reverse)
-    return out
+# Segmented inclusive scan along the last axis: `flags` start a new segment (end one, when reverse).
+_seg_scan = scans.segmented
 
 
 # --- std::sort ------------------------------------------------------------------------------------------------------
 
-def _heap_sort(a, f, l, key, on):
-    """std::__partial_sort(first, last, last) on the slots [f, l) of the arrangement a (operator< on key): __make_heap,
-    then __sort_heap, through __adjust_heap and __push_heap; a no-op where `on` is false."""
-    ln = jnp.where(on, l - f, 0).astype(jnp.int32)
-
-    def adjust(a, hole, length, value):
-        top = hole
-
-        def c1(c):
-            return c[2] < (length - 1) // 2
-
-        def b1(c):
-            a, hole, second = c
-            second = 2 * (second + 1)
-            second = jnp.where(key[a[f + second]] < key[a[f + second - 1]], second - 1, second)
-            return a.at[f + hole].set(a[f + second]), second, second
-
-        a, hole, second = jax.lax.while_loop(c1, b1, (a, hole, hole))
-        ev = ((length & 1) == 0) & (second == (length - 2) // 2)
-        s2 = 2 * (second + 1)
-        a = jnp.where(ev, a.at[f + hole].set(a[jnp.maximum(f + s2 - 1, 0)]), a)
-        hole = jnp.where(ev, s2 - 1, hole)
-        par = lambda h: jnp.maximum(h - 1, 0) // 2
-
-        def c2(c):
-            a, hole = c
-            return (hole > top) & (key[a[f + par(hole)]] < key[value])
-
-        def b2(c):
-            a, hole = c
-            return a.at[f + hole].set(a[f + par(hole)]), par(hole)
-
-        a, hole = jax.lax.while_loop(c2, b2, (a, hole))
-        return a.at[f + hole].set(value)
-
-    p0 = (ln - 2) // 2
-    a = jax.lax.fori_loop(0, jnp.where(ln >= 2, p0 + 1, 0),
-                          lambda t, a: adjust(a, p0 - t, ln, a[f + p0 - t]), a)
-
-    def pop(t, a):
-        last = l - 1 - t
-        value = a[last]
-        return adjust(a.at[last].set(a[f]), jnp.int32(0), last - f, value)
-
-    return jax.lax.fori_loop(0, jnp.maximum(ln - 1, 0), pop, a)
-
-
-def _stock_sort(key, sel):
-    """The order libstdc++'s std::sort (GCC 13 / 14) gives the selected slots, taken in slot order, by `key` with
-    operator<: introsort (median of three to the first element, unguarded Hoare partition, recursion above 16
-    elements), then the final insertion sort, which is stable and so equals a stable sort of the arrangement the
-    partitions leave; a range that reaches the depth limit is heap sorted (`_heap_sort`), as libstdc++ does. Returns
-    (perm, n, heap): perm [L] lists the selected slots in that order, then the others; heap is True when a range was
-    heap sorted."""
-    L = sel.shape[0]
-    n = jnp.sum(sel).astype(jnp.int32)
-    a = jnp.argsort(~sel, stable=True).astype(jnp.int32)               # selected slots first, in slot order
-    S = 2 * max(L, 2).bit_length() + 4                                  # stack bound: one pending range per level
-    depth0 = jnp.where(n > 0, 2 * (31 - jax.lax.clz(jnp.maximum(n, 1))), 0)
-    pos = jnp.arange(L, dtype=jnp.int32)
-
-    def lt(i, j, a):
-        return key[a[i]] < key[a[j]]
-
-    def swap(a, i, j):
-        ai, aj = a[i], a[j]
-        return a.at[i].set(aj).at[j].set(ai)
-
-    def partition(a, f, l, go):
-        mid = f + (l - f) // 2
-        x, y, z = f + 1, mid, l - 1
-        sw = jnp.where(lt(x, y, a), jnp.where(lt(y, z, a), y, jnp.where(lt(x, z, a), z, x)),
-                       jnp.where(lt(x, z, a), x, jnp.where(lt(y, z, a), z, y)))
-        a = swap(a, f, sw)
-        pk = key[a[f]]
-
-        def cond(st):
-            return go & ~st[3]
-
-        def body(st):
-            a, first, last, _ = st
-            ka = key[a]
-            cand = (pos >= first) & ~(ka < pk)
-            first = jnp.where(jnp.any(cand), _argmax(cand), L).astype(jnp.int32)
-            last = (L - 1 - _argmax(((pos <= last - 1) & ~(pk < ka))[::-1])).astype(jnp.int32)
-            done = ~(first < last)
-            a = jnp.where(done, a, swap(a, first, last))
-            return a, jnp.where(done, first, first + 1), last, done
-
-        a, cut, _, _ = jax.lax.while_loop(cond, body, (a, f + 1, l, jnp.bool_(False)))
-        return a, cut
-
-    def cond(st):
-        return st[4] > 0
-
-    def body(st):
-        a, sf, sl, sd, top, fb = st
-        top = top - 1
-        f, l, d = sf[top], sl[top], sd[top]
-        big = (l - f) > SORT_THRESHOLD
-        heap = big & (d == 0)
-        a = _heap_sort(a, f, l, key, heap)                             # std::__partial_sort(first, last, last)
-        fb = fb | heap
-        go = big & (d > 0)
-        a2, cut = partition(a, f, l, go)
-        a = jnp.where(go, a2, a)
-        sf = jnp.where(go, sf.at[top].set(cut).at[top + 1].set(f, mode="drop"), sf)
-        sl = jnp.where(go, sl.at[top].set(l).at[top + 1].set(cut, mode="drop"), sl)
-        sd = jnp.where(go, sd.at[top].set(d - 1).at[top + 1].set(d - 1, mode="drop"), sd)
-        return a, sf, sl, sd, jnp.where(go, top + 2, top), fb
-
-    z = jnp.zeros(S, jnp.int32)
-    st = (a, z, z.at[0].set(n), z.at[0].set(depth0), jnp.int32(1), jnp.bool_(False))
-    a, _, _, _, _, fb = jax.lax.while_loop(cond, body, st)
-    fin = jnp.argsort(jnp.where(pos < n, key[a], jnp.iinfo(jnp.int32).max), stable=True)   # final insertion sort
-    return a[fin], n, fb
+# The order libstdc++'s std::sort (GCC 13 / 14) gives the selected slots, taken in slot order, by `key` with operator<
+# (introsort, heap sort past the depth limit, the final insertion sort): hepsimkernels.device.stdsort. Returns
+# (perm, n, heap): perm [L] lists the selected slots in that order, then the others; heap is True when a range was
+# heap sorted.
+_heap_sort = stdsort.heap_sort          # std::__partial_sort(first, last, last)
+_stock_sort = stdsort.std_sort
 
 
 # --- circle candidate -----------------------------------------------------------------------------------------------
