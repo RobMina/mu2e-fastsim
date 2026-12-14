@@ -3,8 +3,10 @@ records, intents, kit task records and refusals over a grid of submissions (ci/e
 in-process and compared per case with the SHA-256 digests of core main's rendering
 (tests/data/endpoint_identity_main.sha256.json); the only allowed differences are the listed KNOWN_TEXT ones and the
 monorepo move's KNOWN_RE ones (snapshots without modules; the digests of the two streamed cases were regenerated from
-the rendering just before that move, which matched the earlier digests). On a mismatch, render both versions with the
-script and diff them with --compare --known."""
+the rendering just before that move, which matched the earlier digests). Declared update: hep-endpoints#11 (staging
+hardening) changed the node-cache hold/release and EXIT-trap shell of the three streamed cases (chain_point,
+crv_response, beam_point); their digests were taken from CI's rendering at that pin. On a mismatch, render both
+versions with the script and diff them with --compare --known."""
 import importlib.util
 import json
 from pathlib import Path
