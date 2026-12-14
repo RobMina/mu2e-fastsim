@@ -13,11 +13,61 @@ import pandas as pd
 from crvfastsim import geometry, tables, tier1b as T, tier1b_assets
 from crvfastsim.tier1b_jax import DeviceRandom, DeviceTier1b, ReplayRandom
 from hepsimkernels.device.rng import RecordRandom  # noqa: F401  (NumPy stream with recorded draws)
+from mu2efastsim import precision as dprec
 from . import deck_rule as R, descendant_audit as A, descendant_topology as D, device_tier1b_moments as M, placement_closure as P, stephist as H, steplayers as S
 
 
+U32 = 2.0 ** -24   # float32 unit roundoff
+# float32 device placement (MU2EFS_DEVICE_FLOAT=float32): rounding bound of each published float column of the
+# device sampler, in units of u times a scale. R is the frame's largest position norm; a placed point is the fast
+# entry (|entry| <= R) plus a rotated library offset v (|v| <= 2R). Positions: the float32 entry and offset (u R +
+# 2u R), the rotation's products and sums (_rotate, 8u |v|) and its unit-vector inputs (library u, fast _unit 4u: 5u
+# |v|), the add to the entry and the bar-box clips (u R + 2u R): 32u R. Momenta: the rotated momentum, u + 8u + 5u =
+# 14u |p| of the row. Times: t0 = parent t0 + library dt0, two float32 inputs and one add on operands up to twice the
+# frame's largest |time| T: 5u T. p1, len, edep: the library value cast to float32, u of the value.
+F32_BOUNDS = {"pos": 32, "mom": 14, "time": 5, "cast": 1}
+_VEC = {"pos": (("x0", "y0", "z0"), ("x1", "y1", "z1")), "mom": (("px0", "py0", "pz0"),)}
+
+
+def _f32_bound(a):
+    """Per-cell float32 bound [rows] of every float column of a published frame (host reference `a`)."""
+    out = {}
+    pos = [c for g in _VEC["pos"] for c in g if c in a]
+    R = max((float(np.linalg.norm(a[list(g)].to_numpy(), axis=1).max(initial=0)) for g in _VEC["pos"]
+             if all(c in a for c in g)), default=0.)
+    for c in pos:
+        out[c] = np.full(len(a), F32_BOUNDS["pos"] * U32 * R)
+    for g in _VEC["mom"]:
+        if all(c in a for c in g):
+            norm = np.linalg.norm(a[list(g)].to_numpy(), axis=1)
+            out.update({c: F32_BOUNDS["mom"] * U32 * norm for c in g})
+    times = [c for c in ("t0", "t1") if c in a]
+    tmax = max((float(np.abs(a[c].to_numpy()).max(initial=0)) for c in times), default=0.)
+    out.update({c: np.full(len(a), F32_BOUNDS["time"] * U32 * tmax) for c in times})
+    out.update({c: F32_BOUNDS["cast"] * U32 * np.abs(a[c].to_numpy()) for c in ("p1", "len", "edep") if c in a})
+    return out
+
+
 def compare_frames(a, b):
-    pd.testing.assert_frame_equal(a, b, check_exact=False, rtol=2e-12, atol=2e-9)
+    """Host frame a against device frame b of a fixed-uniform replay. float64 device: rtol 2e-12, atol 2e-9. float32
+    device: the same rows, columns, dtypes and integer values, and every float cell within the rounding bound of its
+    column (F32_BOUNDS); a float column without a declared bound is held to the float64 tolerance."""
+    if not dprec.SINGLE:
+        pd.testing.assert_frame_equal(a, b, check_exact=False, rtol=2e-12, atol=2e-9)
+    else:
+        floats = [c for c in a if a[c].dtype.kind == "f"]
+        pd.testing.assert_frame_equal(a.drop(columns=floats), b.drop(columns=[c for c in floats if c in b]))
+        assert list(a) == list(b), (list(a), list(b))
+        bound = _f32_bound(a)
+        for c in floats:
+            assert b[c].dtype == a[c].dtype, (c, a[c].dtype, b[c].dtype)
+            x, y = a[c].to_numpy(), b[c].to_numpy()
+            tol = bound.get(c, 2e-9 + 2e-12 * np.abs(x))
+            np.testing.assert_array_equal(np.isfinite(x), np.isfinite(y), err_msg=c)
+            fin = np.isfinite(x)
+            bad = np.flatnonzero(fin & ~(np.abs(x - y) <= tol))
+            assert not len(bad), f"{c}: {len(bad)} cells over the float32 bound, first {bad[:5]}: host {x[bad[:5]]}, " \
+                                 f"device {y[bad[:5]]}, bound {np.broadcast_to(tol, x.shape)[bad[:5]]}"
     integer = [c for c in a if a[c].dtype.kind in "iub"]
     for c in integer:
         np.testing.assert_array_equal(a[c], b[c], err_msg=c)

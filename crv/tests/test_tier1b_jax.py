@@ -7,12 +7,17 @@ pytest.importorskip("jax")
 
 from crvfastsim import tier1b as T
 from crvfastsim.tier1b_jax import DeviceRandom, DeviceTier1b, ReplayRandom, _closest, _jax, _main_select, _uv_select
+from mu2efastsim import precision as dprec
 from valhist.device_tier1b import RecordRandom, compare_frames
 from test_tier1b_samebar import _lib3
 from test_tier1b_templates import _gen, _parts, geom
 from test_tier1b_topology import _crossings, _ex
 
 OPTS = dict(context=True, contain=True, point=True, topology=True, unvisited=True, nearmiss=True, chord=True)
+# Near-miss muons of the device replays: 1 keV below the 1 GeV kinetic-energy class edge, the class of the library's
+# near-miss cell. The device classes the muon in the device float; float32 resolves 6.1e-5 MeV at 1 GeV, so _gen's
+# default 1e-9 MeV below the edge rounds onto it (the next class, no library cell) and the replay draws differently.
+KE = 1000.0 - 1e-3
 
 
 @pytest.mark.slow
@@ -51,7 +56,7 @@ def test_device_random_repeatable_and_uniform():
     a, b = DeviceRandom(4), DeviceRandom(4)
     x, y = np.asarray(a.random(10000)), np.asarray(b.random(10000))
     np.testing.assert_array_equal(x, y)
-    assert x.dtype == np.float64 and ((x >= 0) & (x < 1)).all()
+    assert x.dtype == dprec.FLOAT and ((x >= 0) & (x < 1)).all()
     assert abs(x.mean() - .5) < .02
     assert not np.array_equal(x, a.random(10000))
 
@@ -84,7 +89,7 @@ def test_synthetic_strict_v3_replay_and_padding(geom, empty):
     fx["x1"] += 15.
     if empty:
         fx = fx.iloc[:0]
-    gen = _gen([1, 2, 3])
+    gen = _gen([1, 2, 3], ke=KE)
     parts = _parts([1]) if not empty else _parts([])
     rr = RecordRandom(7)
     host = T.sample(fx, parts, gen, lib, geom, rr, **OPTS)

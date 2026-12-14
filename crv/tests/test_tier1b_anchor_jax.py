@@ -14,6 +14,7 @@ from test_tier1b_topology import _crossings, _ex
 from test_tier1b_anchor import _tiny
 
 OPTS = dict(context=True, contain=True, point=True, topology=True, unvisited=True, nearmiss=True, chord=True, anchor=True)
+KE = 1000.0 - 1e-3   # near-miss muons off the float32-unresolved class edge (test_tier1b_jax.KE)
 
 
 def _anchor_lib(geom):
@@ -78,7 +79,7 @@ def test_anchor_rows_match_reference(geom):
 def test_anchored_sample_replays_reference(geom, batch):
     lib = _anchor_lib(geom)
     fx = _events(geom)
-    gen, parts = _gen([1, 2, 3]), _parts([1, 2, 3])
+    gen, parts = _gen([1, 2, 3], ke=KE), _parts([1, 2, 3])
     rr = RecordRandom(11)
     host = T.sample(fx, parts, gen, lib, geom, rr, **OPTS)
     dev = DeviceTier1b(lib, geom, batch_size=batch)
@@ -97,7 +98,7 @@ def test_anchored_sample_replays_reference(geom, batch):
 def test_anchored_empty_and_refusals(geom):
     lib = _anchor_lib(geom)
     fx = _events(geom).iloc[:0]
-    gen, parts = _gen([1]), _parts([])
+    gen, parts = _gen([1], ke=KE), _parts([])
     rr = RecordRandom(3)
     host = T.sample(fx, parts, gen, lib, geom, rr, **OPTS)
     got = DeviceTier1b(lib, geom).sample(fx, parts, gen, ReplayRandom(rr.draws), **OPTS)
