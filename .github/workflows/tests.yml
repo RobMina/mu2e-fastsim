@@ -10,10 +10,11 @@ name: tests
 # JAX's persistent compilation cache is kept per suite and tier (pr, slow, weekly): restored from main's last run of
 # the same tier (else of any tier) and saved by runs on main, so the nightly keeps the programs of the slow tests.
 # After a save, older caches of the same suite and tier are deleted (.github/jax_cache_prune.sh) to stay in the budget.
-# pytest runs on the runner's 4 cores with pytest-xdist (-n 4 --dist worksteal: one test at a time per worker, idle
-# workers take queued tests from busy ones). The umbrella suite, the longest, is split by test file into two jobs,
-# "suite (umbrella 1/2)" and "suite (umbrella 2/2)" (.github/ci_shard.py: every test file runs in exactly one shard,
-# balanced by .github/ci_shard_weights.json), each with its own compilation cache.
+# pytest runs on the runner's 4 cores with pytest-xdist (-n 4): --dist worksteal (idle workers take queued tests from
+# busy ones), or loadfile (one file per worker) where a file's module fixtures are costly (crv, calo). The two longest
+# suites, umbrella and crv, are split by test file into two jobs each, "suite (<suite> 1/2)" and "suite (<suite> 2/2)"
+# (.github/ci_shard.py: every test file runs in exactly one shard, balanced by .github/ci_shard_weights.json), each
+# shard with its own compilation cache.
 on:
   pull_request:
   push:
@@ -58,6 +59,16 @@ jobs:
             dir: crv
             path: crv:core
             deps: '^(crv|core)(/|$)'
+            shard: 1/2
+            cache: crv-s1
+            dist: loadfile       # module fixtures (one shared reco chain) are built once per file, not per worker
+          - suite: crv
+            dir: crv
+            path: crv:core
+            deps: '^(crv|core)(/|$)'
+            shard: 2/2
+            cache: crv-s2
+            dist: loadfile
           - suite: tracker
             dir: tracker
             path: tracker:core
@@ -82,6 +93,7 @@ jobs:
             dir: calo
             path: calo:beam:core
             deps: '^(calo|core|beam)(/|$)'
+            dist: loadfile
           - suite: cosmic
             dir: cosmic
             path: cosmic:core
@@ -158,10 +170,20 @@ jobs:
             python "$GITHUB_WORKSPACE/.github/ci_shard.py" ${{ matrix.suite }} tests --check "${{ matrix.shard }}"
             tests=$(python "$GITHUB_WORKSPACE/.github/ci_shard.py" ${{ matrix.suite }} tests "${{ matrix.shard }}")
           fi
-          python -m pytest -q -p no:cacheprovider -n 4 --dist worksteal --durations=15 ${{ steps.tier.outputs.args }} $tests
+          python -m pytest -q -p no:cacheprovider -n 4 --dist ${{ matrix.dist || 'worksteal' }} --durations=15 \
+            --junitxml="$RUNNER_TEMP/junit/${{ env.CACHE }}.xml" -o junit_family=xunit1 ${{ steps.tier.outputs.args }} $tests
           if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/2' }}" = 1/2 ]; then
             python -m pytest -q -p no:cacheprovider container/tests
           fi
+      - name: Test IDs and durations (junit XML; .github/ci_shard_weights.json is rebalanced from these)
+        if: always() && steps.tier.outputs.run == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ env.CACHE }}-${{ steps.tier.outputs.tier }}
+          path: ${{ runner.temp }}/junit/
+          retention-days: 14
+          if-no-files-found: ignore
       - name: Save the JAX compilation cache (main only)
         if: steps.tier.outputs.run == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/cache/save@v4
@@ -256,5 +278,5 @@ jobs:
         if: steps.tier.outputs.run == 'true'
         run: |
           export PYTHONPATH=$(echo "${{ matrix.path }}" | tr ':' '\n' | sed "s#^#$GITHUB_WORKSPACE/#" | paste -sd:)
-          cd "${{ matrix.dir }}" && python -m pytest -q -p no:cacheprovider -n 4 --dist worksteal --durations=15 tests
+          cd "${{ matrix.dir }}" && python -m pytest -q -p no:cacheprovider -n 4 --dist loadfile --durations=15 tests
           if [ "${{ matrix.suite }}" = umbrella ]; then python -m pytest -q -p no:cacheprovider container/tests; fi
