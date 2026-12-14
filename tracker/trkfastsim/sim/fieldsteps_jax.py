@@ -94,6 +94,8 @@ class Cfg(NamedTuple):
     pstraw: float
     complete_wall: bool = False   # opt-in: the complete outer-minus-gas wall of every crossed straw (fieldwall)
     positron: bool = False        # opt-in (transport(positron=True)): charge +1 and the positron loss tables
+    eloss_rounds: int = 32        # Poisson rounds of the Urban loss sampler (eloss_jax K_POISSON); fewer: approximation
+                                  # eloss_poisson_rounds (a count is capped at rounds)
 
 
 def _shell_groups(coax, mi, origin, chord_mm):
@@ -178,7 +180,9 @@ class Tracker:
 
     def __init__(self, geom, field_grid, interior, envelope, origin, bnom, chord_mm=10.0, sagitta_mm=0.02,
                  max_path_mm=30000.0, wire=True, gas=None, dtype=np.float64, eloss_on=True, msc=True,
-                 complete_outer_wall=False):
+                 complete_outer_wall=False, eloss_rounds=32):
+        if int(eloss_rounds) < 1:
+            raise ValueError(f"eloss_rounds must be a positive integer, not {eloss_rounds!r}")
         dt = np.dtype(dtype)
         self.dt = dt
         self.origin = np.asarray(origin, float)
@@ -243,7 +247,7 @@ class Tracker:
                        float(rflag), tuple(g["zcap"] for g in groups), tuple(g["smax"] for g in groups),
                        tuple(g["rmin"] for g in groups), tuple(g["rmax"] for g in groups),
                        bool(eloss_on), bool(msc), float(bmag * fs.ehelix.K), float(bmag * fs.ehelix.K * geom.radius),
-                       bool(complete_outer_wall))
+                       bool(complete_outer_wall), eloss_rounds=int(eloss_rounds))
 
     @classmethod
     def from_gdml(cls, gdml, field_header, origin, **kw):
@@ -465,10 +469,11 @@ def _interp(tab, lnt0, dlnt, T, col):
     return tab[col, i] * (1 - w) + tab[col, i + 1] * w
 
 
-def _electron_loss(key, Tb, mc, lnt0, dlnt, p, ln, col, nd=ND, nb=NB, positron=False):
+def _electron_loss(key, Tb, mc, lnt0, dlnt, p, ln, col, nd=ND, nb=NB, positron=False, rounds=32):
     """fieldsteps.electron_loss for (track, material) pairs: p, ln [m] (ln 0: no loss), col [m] material index.
     Continuous (Urban), deltas and brem photons above E_CUT. Returns the loss [m] and the counts of delta and photon
-    caps reached. positron: the p_* tables and Bhabha delta spectrum (annihilation in flight is not sampled)."""
+    caps reached. positron: the p_* tables and Bhabha delta spectrum (annihilation in flight is not sampled).
+    rounds: the Urban sampler's Poisson rounds (Cfg.eloss_rounds)."""
     if positron:
         Tb = dict(Tb, **{k: Tb["p_" + k] for k in POS_TABLES})
     dt = p.dtype
@@ -479,7 +484,7 @@ def _electron_loss(key, Tb, mc, lnt0, dlnt, p, ln, col, nd=ND, nb=NB, positron=F
     k = jax.random.split(key, 6)
     mean = _interp(Tb["dedx"], lnt0, dlnt, T, col) * lnz
     mcp = eloss_jax.MatConsts(*(f[col] for f in mc))
-    lost = eloss_jax.sample_loss_electron(k[0], mcp, T, lnz, cut, mean, unroll=UNROLL)
+    lost = eloss_jax.sample_loss_electron(k[0], mcp, T, lnz, cut, mean, K=rounds, unroll=UNROLL)
     lost = jnp.where(on, lost, 0.0)
     # deltas: Poisson count of transfers above E_CUT at the start energy
     dok = on & (T > 2 * cut)
@@ -621,7 +626,7 @@ def _chord(tk_, s, rec, lane, key, it):
             pl = jnp.concatenate([flat, jnp.zeros(1, dt)])[pidx]
             pp = jnp.maximum(jnp.concatenate([p, p[:1]])[jnp.minimum(plane_, n)], 1.0)
             lp, dc, bc = _electron_loss(jax.random.fold_in(ks[0], kk), T, mc, lnt0, dlnt, pp, pl, pcol, nd, nb,
-                                        cfg.positron)
+                                        cfg.positron, cfg.eloss_rounds)
             # per-lane sum in a fixed order (pidx are distinct; the fill index n * Mp is dropped), not a float
             # scatter-add, whose order on a GPU changes from run to run
             lost = lost + jnp.zeros(n * Mp, dt).at[pidx].set(lp, mode="drop").reshape(n, Mp).sum(1)
@@ -735,7 +740,8 @@ def _rows_batch(T, gas_mc, rec, nrec, rows, key, cfg, lnt0, dlnt, tcut):
     mean = jnp.interp(jnp.log(jnp.maximum(T0, 1e-30)), lnt0 + dlnt * jnp.arange(SJ.NT, dtype=dt), gas_dedx) * ln
     # one key per track (its record row): the draws of a track do not depend on the batch it is sampled in
     keys = jax.vmap(lambda r: jax.random.fold_in(key, r))(rows)
-    eion = jax.vmap(lambda k, t0, l, m: eloss_jax.sample_loss_electron(k, gas_mc, t0, l, tcut, m))(
+    eion = jax.vmap(lambda k, t0, l, m: eloss_jax.sample_loss_electron(k, gas_mc, t0, l, tcut, m,
+                                                                      K=cfg.eloss_rounds))(
         keys, jnp.where(valid, T0, 1.0), jnp.where(valid, ln, 1.0), jnp.where(valid, mean, 0.0))
     eion = jnp.where(valid, eion, 0.0)
     bg = p0 / ME

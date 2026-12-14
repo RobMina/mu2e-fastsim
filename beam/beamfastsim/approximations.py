@@ -64,6 +64,14 @@ _TRACKER = (
         fidelity="transported", alternative=NONE,
         stock="Geant4 tracker steps; the transported rows are the closer model (the library is built from them)",
         switch="DeviceChain(nrow_library=); bench entry cetracker:bench_run (not the cetracker CLI, which writes steps)"),
+    Approximation(
+        "eloss_poisson_rounds", "device tracker: Poisson rounds of the Urban energy-loss sampler: 32 (default; "
+        "truncation below 1e-10 per sample) or 16 (the first 16 rounds draw the same; a count is capped at 16, "
+        "probability below 3.7e-3 per sample, at the largest mean, 8): 3-12 % less W2-W4 time on a CPU core",
+        levels=("rounds32", "rounds16"), default="rounds32", sets={"rounds16": {"eloss_rounds": 16}},
+        fast="rounds16", fidelity="rounds32", alternative=NONE,
+        stock="Geant4 G4UniversalFluctuation's Poisson draws (no fixed cap); 32 rounds is the closer model",
+        switch="cetracker --eloss-rounds (device tracker); DeviceChain(eloss_rounds=)"),
 )
 _TRACKER_FIXED = {
     "primary_only_steps": "no delta rays, conversions or other secondaries in the tracker besides the albedo "

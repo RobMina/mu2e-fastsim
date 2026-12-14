@@ -203,6 +203,40 @@ def test_positron_loss_tables_are_bhabha_and_the_full_transport_runs():
     assert abs(ep.mean() - ee.mean()) < 0.1 * ee.mean()
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_eloss_rounds_reach_both_loss_samplers(dtype, monkeypatch):
+    """Approximation eloss_poisson_rounds: Tracker(eloss_rounds=) sets Cfg.eloss_rounds (default 32, eloss_jax's
+    K_POISSON) and both Urban sampler calls (the chord loss and the gas eIon of the step rows) take it as K; a
+    non-positive value is refused. 16 rounds cap a count at 16 (probability below 4e-3 per sample at the largest
+    mean): the steps keep the default's statistics."""
+    from mu2efastsim import eloss_jax as EJ
+    B = np.array([0.0, 0.0, 1.0])
+    _, _, t32 = _setup(B, dtype=dtype)
+    _, _, t16 = _setup(B, dtype=dtype, eloss_rounds=16)
+    assert t32.cfg.eloss_rounds == EJ.K_POISSON == 32 and t16.cfg.eloss_rounds == 16
+    with pytest.raises(ValueError):
+        _setup(B, dtype=dtype, eloss_rounds=0)
+    orig, seen = FJ.eloss_jax.sample_loss_electron, []
+
+    def rec(*a, K=EJ.K_POISSON, **kw):
+        seen.append(K)
+        return orig(*a, K=K, **kw)
+
+    monkeypatch.setattr(FJ.eloss_jax, "sample_loss_electron", rec)
+    o, d = _lines(300, np.random.default_rng(23))
+    res = {}
+    for k, trk in ((32, t32), (16, t16)):
+        jax.clear_caches()
+        seen.clear()
+        res[k] = FJ.transport(trk, jax.random.PRNGKey(9), o, d * 105.0, np.zeros(len(o)))
+        assert len(seen) >= 2 and set(seen) == {k}, (k, seen)
+    v = {k: np.asarray(r.steps["valid"]) for k, r in res.items()}
+    e = {k: np.asarray(res[k].steps["eion"])[v[k]] for k in res}
+    assert np.asarray(res[16].steps["eion"]).dtype == np.dtype(dtype)
+    assert abs(int(v[16].sum()) - int(v[32].sum())) < 0.05 * v[32].sum()
+    assert abs(e[16].mean() - e[32].mean()) < 0.05 * e[32].mean()
+
+
 def test_spare_record_rows_change_nothing_and_share_the_compiled_loops():
     """rows: a record buffer larger than the call gives the same steps and finals, and calls of several sizes that
     share it compile one launch loop per bucket size instead of one per bucket size and call size."""
