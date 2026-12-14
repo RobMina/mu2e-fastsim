@@ -37,7 +37,7 @@ def host_material_rule(world):
     return (TR.banded_world(sub, world.edges) if banded else sub), unknown
 
 
-GROUP_ROWS = 131072   # rows per run_many program (group = GROUP_ROWS // batch_size batches): bounds its device memory
+GROUP_ROWS = 131072   # rows per run_many program on a GPU (see default_group): bounds its device memory
 
 
 def default_group(batch_size):

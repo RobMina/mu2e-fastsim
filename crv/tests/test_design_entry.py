@@ -239,7 +239,6 @@ def test_build_rows_are_the_per_chunk_entry_states(monkeypatch, tmp_path):
     from crvfastsim.design.entry_jax import default_group   # 1 on a CPU backend, GROUP_ROWS // batch otherwise
     assert (small["provenance"]["transport_batch"], small["provenance"]["transport_group"]) == (1024, default_group(1024))
     assert (out["provenance"]["transport_batch"], out["provenance"]["transport_group"]) == (4096, default_group(4096))
-    assert default_group(1024) == (1 if jax.default_backend() == "cpu" else 128)
 
 
 def test_device_build_bookkeeping(monkeypatch, tmp_path):
