@@ -399,7 +399,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.cmd == "decide":
         try:
-            args.approximations_record = approximations.from_args(args, WORKFLOW).record()
+            selection = approximations.from_args(args, WORKFLOW)
+            args.approximations_record = selection.record()
+            from . import timecluster                      # approximation tc_median: before the chain compiles
+            timecluster.MEDIAN = selection.apply_kwargs({}).get("tc_median", "p2")
         except ValueError as e:
             d.error(str(e))
     {"response": cmd_response, "response-binned": cmd_response_binned, "decide": cmd_decide}[args.cmd](args)

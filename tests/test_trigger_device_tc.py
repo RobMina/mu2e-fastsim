@@ -368,6 +368,83 @@ def test_weighted_p_square_median_matches_the_transcription(precision):
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_exact_weighted_median_is_the_lower_weighted_median(precision):
+    """Approximation tc_median: _wmed gives, per column, the smallest float sample whose cumulative weight reaches
+    half the total, for 1..60 samples with integer weights, with and without an extra sample of weight 10 in some
+    columns (the calo cog)."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import timecluster as TC
+    jax.config.update("jax_enable_x64", precision == "float64")
+    rng = np.random.default_rng(7)
+    v = rng.normal(0, 300, (64, 4))
+    w = rng.integers(1, 4, 64).astype(np.float32)
+    extra = np.array([0.0, -123.456789012345, 77.7, 0.0])
+    fn = jax.jit(lambda v, m, on: TC._wmed(jnp.asarray(v, jnp.float64), w, m, jnp.asarray(extra, jnp.float64),
+                                           np.float32(10), on))
+
+    def ref(x, ww):
+        o = np.argsort(x, kind="stable")
+        cw = np.cumsum(ww[o].astype(np.float64))
+        return x[o][np.searchsorted(cw, 0.5 * cw[-1])]
+
+    for n in (1, 2, 3, 4, 5, 6, 7, 12, 40, 60):
+        m = np.arange(64) < n
+        for on in (np.zeros(4, bool), np.array([False, True, True, False])):
+            got = np.asarray(jax.device_get(fn(v, m, on)))
+            assert got.dtype == np.float32
+            for j in range(4):
+                x = v[:n, j].astype(np.float32)
+                ww = w[:n]
+                if on[j]:
+                    x, ww = np.append(x, np.float32(extra[j])), np.append(ww, np.float32(10))
+                assert got[j] == ref(x, ww), (n, j, on[j])
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_tc_median_exact_level(precision, tmp_path, monkeypatch):
+    """MEDIAN = "exact" (approximation tc_median): the full, pairs and compact paths give the same clusters as each
+    other; they keep most of the default's clusters on the synthetic sample, with t0 within 5 ns of the P^2 level's;
+    the default is p2, and another value is refused."""
+    jax = pytest.importorskip("jax")
+    from trigger.device import timecluster as TC
+    assert TC.MEDIAN == "p2"
+    _, dnets = _nets(tmp_path)
+    m = {**TCF, "MinKeepHitMVA": 0.45, "MinAddHitMVA": 0.55}
+    ft = np.float64 if precision == "float64" else np.float32
+    evs = _events()
+    ph, cl = _arrays(evs, ft)
+    ss = [{**TC.settings(m, pitch=p), "order": True} for p in PITCHES]
+    jax.config.update("jax_enable_x64", precision == "float64")
+    E = len(evs)
+    cl = _cl_pack(cl)
+    res = {}
+    for med in ("p2", "exact"):
+        monkeypatch.setattr(TC, "MEDIAN", med)
+        full = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi(p, ss, dnets[0], _cl_unpack(c),
+                                                                          dnets[1]))(ph, cl))
+        pairs = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi_pairs(p, ss, dnets[0], 2 * E,
+                                                                                 _cl_unpack(c), dnets[1]))(ph, cl))
+        cand = jax.jit(lambda p, c: TC.candidates(p, ss[0], _cl_unpack(c)))(ph, cl)
+        comp = jax.device_get(jax.jit(lambda c_: TC.refine_pairs(*c_, ss[0], dnets[0], E * 4, dnets[1]))(cand))
+        for k in ("valid", "nsh", "t0", "pos", "members"):
+            for j in range(len(ss)):
+                assert np.asarray(full[j][k]).tobytes() == np.asarray(pairs[j][k]).tobytes(), (med, k)
+            assert np.asarray(full[0][k]).tobytes() == np.asarray(comp[k]).tobytes(), (med, k)
+        res[med] = full
+    nboth = nkept = 0
+    for a, b in zip(res["p2"], res["exact"]):
+        va, vb = np.asarray(a["valid"]), np.asarray(b["valid"])
+        both = va & vb
+        nboth, nkept = nboth + int(both.sum()), nkept + int(va.sum())
+        assert np.all(np.abs(np.asarray(a["t0"])[both] - np.asarray(b["t0"])[both]) < 5.0)
+    assert nkept >= 12 and nboth >= 0.75 * nkept, (nboth, nkept)
+    monkeypatch.setattr(TC, "MEDIAN", "mean")
+    with pytest.raises(ValueError):
+        TC._median()
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_expf_and_mva_match_the_transcription(precision, tmp_path):
     """glibc's expf (generic build) and MVATools::evalMVA on the device equal the transcription's, bit for bit."""
     jax = pytest.importorskip("jax")

@@ -13,7 +13,10 @@ otherwise; the variables override them. TRIGGER_DEVICE_PAIRS (default 1) runs cl
 fits of the one-call path on the gathered candidate pairs (0: the full batched path; the same decisions).
 TRIGGER_DEVICE_MPR=1 adds the mpr paths (RobustMultiHelixFinder port; off by default, it is not tuned for speed).
 TRIGGER_DEVICE_KALFIT=1 fits the KalSeeds on the device (LoopHelixFit port, kinkal.py; TRIGGER_KF_GEOM, TRIGGER_KF_MAPS).
-TRIGGER_DEVICE_DELTAFINDER=1 runs the TrigFlagPH DeltaFinder port (off by default). `load(N)` reads the first N events' digis into host memory and packs them into dense event blocks (not timed).
+TRIGGER_DEVICE_DELTAFINDER=1 runs the TrigFlagPH DeltaFinder port (off by default).
+TRIGGER_DEVICE_TC_MEDIAN=exact (or `step(data, tc_median="exact")`, the timer's `--approx tc_median=exact`) selects
+the approximation tc_median (timecluster.MEDIAN; default p2, the stock estimator) before the first compile.
+`load(N)` reads the first N events' digis into host memory and packs them into dense event blocks (not timed).
 `load(N, seed=S)` (the timer's `--fresh-inputs`, called before every pass) takes the disjoint slice of events
 [S x N, (S + 1) x N) of the dumps read in order, so each seed gets its own events; it raises if the dumps hold fewer
 than (S + 1) x N events. The chain and the read dumps are kept for later calls in the process (built once, as in a
@@ -29,7 +32,7 @@ from pathlib import Path
 import jax
 import numpy as np
 
-from . import chain as chainmod, menu, response, run
+from . import chain as chainmod, menu, response, run, timecluster
 
 
 _CHAINS = {}
@@ -119,6 +122,7 @@ def load(n, seed=None):
 
 
 _WARM = set()
+_STEPPED = []          # a step ran: the chain is traced with timecluster.MEDIAN
 
 
 def _warmup(ch, blocks):
@@ -138,8 +142,23 @@ def _warmup(ch, blocks):
         h *= 2
 
 
-def step(data):
+def _set_median(level):
+    """timecluster.MEDIAN before the first compile; a different level after it is refused (the jitted stages keep
+    the median they were traced with)."""
+    if level not in ("p2", "exact"):
+        raise ValueError(f"tc_median must be 'p2' or 'exact', not {level!r}")
+    if level == timecluster.MEDIAN:
+        return
+    if _WARM or _STEPPED:
+        raise ValueError(f"tc_median={level!r} after the chain compiled with {timecluster.MEDIAN!r}: "
+                         "start a new process")
+    timecluster.MEDIAN = level
+
+
+def step(data, tc_median=None):
     ch, blocks = data
+    _set_median(tc_median or os.environ.get("TRIGGER_DEVICE_TC_MEDIAN", timecluster.MEDIAN))
+    _STEPPED.append(1)
     _warmup(ch, blocks)
     out = []
     for file_blocks in blocks:                       # one file = one prescale-counter sequence
