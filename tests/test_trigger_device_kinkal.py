@@ -393,9 +393,8 @@ def test_jax_field_vs_reference(x64):
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_jax_kalseeds_vs_stock(dump, precision):
     """The device fit on the first dump events: every stored field of every stock KalSeed bit for bit, no KalSeed
-    where stock has none, no overflow; float64: Fitter.fit (the host entry); float32: Fitter.traced inside a jit with
-    x64 off, the host lanes' 64-bit fields as bit pairs, as the chain runs it (the strict trace is float64 either
-    way)."""
+    where stock has none, no overflow; float64: Fitter.fit (the host entry); float32: x64 off, Fitter.traced called
+    as the chain calls it (the lanes' 64-bit fields as bit pairs, the fit call under jax.enable_x64(True))."""
     jax = pytest.importorskip("jax")
     from trigger.device import calogeom, kinkal as KJ, menu, run as R
     from trigger.device.bfield import BZ0
@@ -506,8 +505,8 @@ RELEASES = ["v3.10.0", "v3.9.0"]
 
 
 class _precision:
-    """The global precision of the chain for a test: float32 is jax_enable_x64 off (only exact.strict traces run in
-    float64, as in the chain), float64 is on."""
+    """The global precision of the chain for a test: float32 is jax_enable_x64 off (32-bit device arrays; the fit
+    call itself runs under jax.enable_x64(True), as the chain's, see _jit_bits), float64 is on."""
 
     def __init__(self, precision):
         self.on = precision == "float64"
@@ -523,10 +522,11 @@ class _precision:
 
 
 def _jit_bits(fn, release=None):
-    """fn under exact.strict (and the rules of `release`, when given) inside a jit that runs in the global precision
-    of the test: no outer jax.enable_x64, so with x64 off the jit is a float32 one, as the chain's. The 64-bit
-    arguments and results cross the jit boundary as uint32 bit pairs, as the chain passes the fit its float64 tables
-    (Fitter.args: _u32, unpacked in the trace with _f64)."""
+    """fn under exact.strict (and the rules of `release`, when given) inside a jit, called as the chain calls its
+    per-instance fit (chain._kf_finish / _kf_fit): the arrays are made on the host in the global precision of the
+    test (float32: x64 off), only 32-bit arrays cross the jit boundary (the 64-bit arguments and results as uint32
+    bit pairs, chain._to32 / _from32, Fitter.args' _u32 / _f64), and the call itself runs under
+    jax.enable_x64(True), so that the trace is lowered as the chain's is."""
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     from trigger.device import kinkal as KJ
@@ -549,7 +549,9 @@ def _jit_bits(fn, release=None):
         kinds = tuple(x.dtype.name for x in leaves)
         packed = [np.ascontiguousarray(x).view(np.uint32).reshape(x.shape + (2,)) if k in wide else x
                   for x, k in zip(leaves, kinds)]
-        res = jf(kinds, tdef, jnp.zeros(3, jnp.int32), [jnp.asarray(x) for x in packed])
+        z, packed = jnp.zeros(3, jnp.int32), [jnp.asarray(x) for x in packed]      # 32-bit device arrays
+        with jax.enable_x64(True):                                            # as chain._kf_finish
+            res = jf(kinds, tdef, z, packed)
         odef, okinds = outdef[(kinds, tdef)]
         out = [np.ascontiguousarray(np.asarray(r)).view(np.dtype(k))[..., 0] if k in wide else np.asarray(r)
                for r, k in zip(res, okinds)]
