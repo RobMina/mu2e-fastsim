@@ -104,7 +104,21 @@ def test_convex_column_replay_with_many_same_material_pieces():
     first = np.asarray(jt.column(o, d, length, *data, len(names)))
     for _ in range(5):
         np.testing.assert_array_equal(jt.column(o, d, length, *data, len(names)), first)
-    np.testing.assert_allclose(first[:, 0], ref, rtol=2e-14, atol=2e-12)
+    if first.dtype == np.float64:
+        np.testing.assert_allclose(first[:, 0], ref, rtol=2e-14, atol=2e-12)
+    else:
+        # float32 pieces (pack) and lines: each face distance s = (w - o.n) / (d.n), d.n = +-1, carries the rounded
+        # w and o component and the subtraction (2u (w + |o|_inf)), a chord leave - enter two of them and its own
+        # rounding; a line within rounding of a side face (|x| or |z| ~ w) may be counted in or out (the whole chord
+        # 2w); the sum over the N pieces adds N - 1 roundings of the total (any order). u = 2**-24.
+        u = 2.0 ** -24
+        widths = np.array([hi[0] for *_, hi in pieces])
+        side = np.maximum(np.abs(o[:, 0]), np.abs(o[:, 2]))[:, None]
+        inside = side < widths[None]
+        edge = np.abs(side - widths[None]) <= 2 * u * (side + widths[None])
+        chord = np.where(inside | edge, 4 * u * (widths + np.abs(o).max(1)[:, None]) + 2 * u * widths, 0.)
+        bound = (chord + np.where(edge, 2 * widths, 0.)).sum(1) + (len(pieces) - 1) * u * ref
+        assert (np.abs(first[:, 0] - ref) <= bound).all()
 
 
 def test_empty_population_and_unsupported():

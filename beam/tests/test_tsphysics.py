@@ -238,3 +238,88 @@ def test_invalid_lengths_rejected(name, value):
 def test_invalid_material_rejected():
     with pytest.raises(ValueError, match="mat"):
         physics.material_step(_rng(), "G4_Al", np.ones((2, 3)), 211, 1.0)
+
+
+# --- bit identity with the code that moved to hepsimkernels.transport.material_step -------------------------------------
+def _frozen_momenta(pvec):
+    pvec = np.asarray(pvec, dtype=float)
+    if pvec.ndim != 2 or pvec.shape[1] != 3 or not np.all(np.isfinite(pvec)):
+        raise ValueError("pvec must be finite with shape (N, 3)")
+    return pvec
+
+
+def _frozen_lanes(value, n, name):
+    try:
+        value = np.broadcast_to(np.asarray(value, dtype=float), (n,))
+    except ValueError as exc:
+        raise ValueError(f"{name} must be scalar or shape (N,)") from exc
+    if not np.all(np.isfinite(value)) or np.any(value < 0):
+        raise ValueError(f"{name} must be finite and nonnegative")
+    return value
+
+
+def _frozen_material_step(rng, mat, pvec, pdg, length_mm, thickness_x0_before=0):
+    """tsphysics.material_step before it moved to hepsimkernels.transport (frozen for the bit-identity check)."""
+    pvec = _frozen_momenta(pvec)
+    n = len(pvec)
+    mass = np.broadcast_to(physics.mass_mev(pdg), (n,))
+    length = _frozen_lanes(length_mm, n, "length_mm")
+    previous = _frozen_lanes(thickness_x0_before, n, "thickness_x0_before")
+    if not isinstance(mat, materials.Material) or not np.isfinite(mat.rho) or mat.rho <= 0:
+        raise ValueError("mat must be a positive-density mu2efastsim.materials.Material")
+    p = np.linalg.norm(pvec, axis=1)
+    energy = np.hypot(p, mass)
+    kinetic = p * (p / (energy + mass))
+    stopped = kinetic <= physics.TK_STOP_MEV
+    fraction = np.where(stopped, 0.0, 1.0)
+    after = pvec.copy()
+    after[stopped] = 0.0
+    active = (length > 0) & ~stopped
+    if not np.any(active):
+        return after, fraction, stopped
+
+    pa, ma, tk, step = p[active], mass[active], kinetic[active], length[active]
+    mean = eloss.dedx_restricted(mat, pa, 1e9, mass=ma) * step
+    loss = eloss.sample_loss(rng, mat, pa, step, 1e9, mass=ma)
+    loss = np.maximum(np.where(loss >= tk, mean, loss), 0.0)
+    remaining = np.maximum(tk - loss, 0.0)
+    stop = remaining <= physics.TK_STOP_MEV
+    frac = np.ones_like(tk)
+    np.divide(tk - physics.TK_STOP_MEV, loss, out=frac, where=stop & (loss > 0))
+    fraction[active] = np.clip(frac, 0.0, 1.0)
+    stopped[active] = stop
+    new_p = np.sqrt(remaining * (remaining + 2 * ma))
+    after[active] = pvec[active] * (new_p / pa)[:, None]
+    after[stopped] = 0.0
+
+    moving = active & ~stopped
+    if np.any(moving):
+        direction = pvec[moving] / p[moving, None]
+        x0 = mat.x0_mm if hasattr(mat, "x0_mm") else eloss.radiation_length_mm(mat)
+        variance = transport.highland_var_increment(
+            p[moving], previous[moving], previous[moving] + length[moving] / x0, mass=mass[moving])
+        kick = rng.standard_normal(direction.shape)
+        kick -= np.sum(kick * direction, axis=1)[:, None] * direction
+        direction = direction + np.sqrt(variance)[:, None] * kick
+        direction /= np.linalg.norm(direction, axis=1)[:, None]
+        after[moving] = direction * np.linalg.norm(after[moving], axis=1)[:, None]
+    return after, fraction, stopped
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("mat", [materials.ALUMINIUM, materials.POLYSTYRENE])
+def test_material_step_bit_identical_to_the_frozen_copy(dtype, mat):
+    rng = np.random.default_rng(42)
+    n = 4000
+    pdg = rng.choice([211, -211, 13, -13], n)
+    p = np.geomspace(0.5, 3000.0, n)[rng.permutation(n)]                 # cold, stopping and through lanes
+    u = rng.normal(size=(n, 3))
+    pvec = (u / np.linalg.norm(u, axis=1, keepdims=True) * p[:, None]).astype(dtype)
+    length = np.where(rng.random(n) < 0.1, 0.0, rng.uniform(0.0, 50.0, n))
+    history = rng.uniform(0.0, 2.0, n)
+    for args in ((length, history), (2.5, 0.0)):
+        new = physics.material_step(np.random.default_rng(7), mat, pvec, pdg, *args)
+        old = _frozen_material_step(np.random.default_rng(7), mat, pvec, pdg, *args)
+        for a, b in zip(new, old):
+            assert a.dtype == b.dtype
+            np.testing.assert_array_equal(a, b)
