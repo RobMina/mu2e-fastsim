@@ -133,7 +133,7 @@ def test_vacuum_step_is_the_default_and_keeps_the_straight_flight():
         np.testing.assert_allclose(np.asarray(out.x)[ds], np.tile([-100, 0, 100], (ds.sum(), 1)), atol=1e-9)
         np.testing.assert_allclose(np.asarray(out.t)[ds], 100 * np.hypot(1000, phys.MMU) / (1000 * phys.C_MM_NS))
     assert np.max(np.asarray(long.steps)) <= 5 < np.min(np.asarray(fixed.steps))
-    assert (dev.Settings().vacuum_step_mm, dev.Settings().vacuum_turn_cap) == (20.0, 0.0)
+    assert (dev.Settings().vacuum_step_mm, dev.Settings().vacuum_turn_cap) == (20.0, 0.1)
 
 
 def test_vacuum_step_keeps_the_material_steps():
@@ -148,13 +148,13 @@ def test_vacuum_step_keeps_the_material_steps():
     assert np.all(np.asarray(out.path)[rangeout] >= 40)       # every lane reached the slab
 
 
-def test_vacuum_turn_cap_is_the_long_level():
-    """In a field the default vacuum step is capped by the 0.25 mm sagitta only (sqrt(8 R 0.25) = 16.3 mm at
-    R = 133 mm), level long also at 0.1 rad of turning (13.3 mm): both reach the plane exactly, the default in the
-    fewest steps. No step is longer than its level's cap."""
+def test_vacuum_turn_cap_levels():
+    """In a field the default vacuum step (level long) is capped at 0.1 rad of turning (13.3 mm at R = 133 mm) and
+    the 0.25 mm sagitta; level sagitta (turn cap 0) by the sagitta only (sqrt(8 R 0.25) = 16.3 mm): both reach the
+    plane exactly, sagitta in the fewest steps. No step is longer than its level's cap."""
     field = Axial(40.0 / (ehelix.K * 133.0))           # R = 133 mm for 40 MeV/c
     runs = {name: _run(Tube(), 13, 40.0, n=20, field=field, settings=dev.Settings(step_mm=7.0, **kw))
-            for name, kw in (("sagitta", {}), ("long", dict(vacuum_turn_cap=0.1)), ("fixed", dict(vacuum_step_mm=0.0)))}
+            for name, kw in (("sagitta", dict(vacuum_turn_cap=0.0)), ("long", {}), ("fixed", dict(vacuum_step_mm=0.0)))}
     steps = {}
     for name, out in runs.items():
         ds = np.asarray(out.fate) == dev.DS
@@ -369,7 +369,7 @@ def test_float64_shortening_defaults(monkeypatch):
     if "TSDEV_SHRINK_MARGIN_F64" not in os.environ:
         assert dev.SHRINK_MARGIN_F64 == 1e-3
     assert dev.SHRINK_LEVELS_F64 == dev.SHRINK_LEVELS_F32 == (0.3, 0.015625, 0.00390625)
-    assert dev.shrink_levels() == dev.SHRINK_LEVELS_F64 and dev.shrink_levels(True) == (0.5, 0.015625, 0.00390625)
+    assert dev.shrink_levels() == dev.SHRINK_LEVELS_F64
     monkeypatch.setattr(dev, "SHRINK_LEVELS", (0.3, 0.25, 0.00390625))
     assert dev.shrink_levels() == (0.3, 0.25, 0.00390625)
 

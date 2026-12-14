@@ -106,7 +106,7 @@ behaviour and any stock-art route outside the chain's levels:
 | workflow | approximation | levels (default first) | fast | fidelity | stock alternative | switch |
 |---|---|---|---|---|---|---|
 | W1 | `ts_transport`: TS stage: condensed device transport (RK4 in the field bank, ionisation with Urban fluctuations, cumulative Highland scattering, step caps), or the DS stage started from the reference's stock Geant4 DS-entrance states | condensed, stock_ds_entrance | condensed | stock_ds_entrance | stock art: stock DS-entrance states of the reference (art ReadVirtualDetector) feed the DS stage | tsdevice --arm (CLI only; the bench entry runs the condensed chain) |
-| W1 | `ts_vacuum_step`: TS stage step length in vacuum: a long step where its chord crosses no material, stays inside the envelope and does not reach the DS plane, up to 20 mm and capped at a 0.25 mm sagitta (default, sagitta), the same with at most 0.1 rad of turning (long), or the fixed step everywhere (fixed) | sagitta, long, fixed | sagitta | fixed | none: Geant4 steps at most 20 mm in the TS vacua (bfieldMaxStep), each step in chords of at most 0.01 mm sagitta (deltaChord) at relative error 1e-5; the 0.25 mm sagitta cap of the sagitta level is 25x looser, and the fixed 2.5 mm step is the closer, slower model | tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=); Settings.vacuum_step_mm, Settings.vacuum_turn_cap |
+| W1 | `ts_vacuum_step`: TS stage step length in vacuum: a long step where its chord crosses no material, stays inside the envelope and does not reach the DS plane, up to 20 mm, capped at a 0.25 mm sagitta and 0.1 rad of turning (default, long), the same without the turning cap (sagitta), or the fixed step everywhere (fixed) | long, sagitta, fixed | sagitta | fixed | none: Geant4 steps at most 20 mm in the TS vacua (bfieldMaxStep), each step in chords of at most 0.01 mm sagitta (deltaChord) at relative error 1e-5; the 0.25 mm sagitta cap of the long and sagitta levels is 25x looser, and the fixed 2.5 mm step is the closer, slower model | tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=); Settings.vacuum_step_mm, Settings.vacuum_turn_cap |
 | W1 | `pion_nuclear_interactions` (no switch) | always on | - | no level | not modelled: pions reaching the DS are counted, not transported | - |
 | W1 | `highland_gaussian_scattering` (no switch) | always on | - | no level | Gaussian Highland, no single-scattering tails (stock: Geant4 Urban MSC) | - |
 | W1 | `stopped_pion_and_capture_products` (no switch) | always on | - | no level | stopped-pion daughters, muon capture and decay electrons not produced | - |
@@ -161,17 +161,17 @@ behaviour and any stock-art route outside the chain's levels:
 ## Notes per workflow
 
 - **W1.** `ts_transport=stock_ds_entrance` runs the DS stage from the reference's stock DS-entrance states. This is
-  `tsdevice --arm stock-ds`. `ts_vacuum_step=sagitta` (the default) lets a lane take a step of up to 20 mm where
-  the chord crosses no material, stays inside the envelope and does not reach the DS plane, capped so the arc's
-  sagitta stays below 0.25 mm (25 times Mu2e stock's Geant4 deltaChord, 0.01 mm); elsewhere the 2.5 mm step is
-  unchanged. `long` adds a 0.1 rad turning cap, and `fixed` (the earlier default, the `fidelity` preset) takes the
-  2.5 mm step everywhere. Against
-  `fixed` (20 independent draws of both Run 1A cohorts, about 50,400 inputs each): stops 1.007 +- 0.007 (float64)
-  and 0.990 +- 0.006 (float32), DS-entering muons 1.002 +- 0.004 and 0.998 +- 0.004, mean stop time, radius, z, foil
-  and DS-entrance momentum within 1.3 sigma, and foil, stop time, stop radius and DS-entrance momentum shapes
-  consistent (shape p >= 0.017), with 3.7x fewer TS steps per lane; both levels pass the W1 stock shape criterion.
-  The step limit (20,000 steps) ends 0.2-0.4 lanes per 50,400 inputs, against about 9 with `fixed`. The other step
-  sizes and caps are numeric settings (`tsdevice --step`, `Settings`), not approximation levels.
+  `tsdevice --arm stock-ds`. `ts_vacuum_step=long` (the default) lets a lane take a step of up to 20 mm where the
+  chord crosses no material, stays inside the envelope and does not reach the DS plane, capped at 0.1 rad of turning
+  and a 0.25 mm sagitta (25 times Mu2e stock's Geant4 deltaChord, 0.01 mm); elsewhere the 2.5 mm step is unchanged.
+  `sagitta` (the `fast` preset) drops the turning cap, and `fixed` (the earlier default, the `fidelity` preset) takes
+  the 2.5 mm step everywhere. Against the fixed step (12 seeds of each Run 1A cohort, about 25,000 inputs each), `long`
+  gives stops per input 1.005 +- 0.015 (float64) and 1.002 +- 0.015 (float32), DS-entering muons 0.999 +- 0.009 in
+  both, and consistent foil, stop time, stop radius and DS-entrance momentum shapes, with 2.7x fewer steps per lane.
+  In a field-integration comparison against a tight reference, `long` stays within 0.003 mm (90th percentile) over
+  3 m of TS track; `sagitta` takes 15 % fewer steps, but for the slowest muons (R 10-30 mm) its 90th-percentile
+  error over 10 m is 18 mm, against 0.06 mm for `long`.
+  The other step sizes and caps are numeric settings (`tsdevice --step`, `Settings`), not approximation levels.
 - **W2-W4.** One declaration serves the stops (W2), DIO (W3) and RPC (W4) births of `cetracker`.
   - `rpc_legs=pair` (the default) transports both leptons of an RPC internal-conversion pair: the positron leg runs
     with charge +1 and positron physics, and its straw steps join the event before digitisation. `electron` keeps the

@@ -106,8 +106,8 @@ def stage_rules(stage):
         from . import tsdevice
         s = tsdevice.Settings()
         # tsdevice: the fixed step is min(step_mm, 0.1 R) (make_ts_step); the vacuum trial min(20, 0.1 R,
-        # sqrt(8 R vacuum_chord_mm)) replaces it where longer. ts_sagitta drops the trial's 0.1 R cap (the TS
-        # default, ts_vacuum_step=sagitta)
+        # sqrt(8 R vacuum_chord_mm)) replaces it where longer. ts_long is the TS default (ts_vacuum_step=long);
+        # ts_sagitta drops the trial's 0.1 R cap
         fix = dict(relative=True, fallback=s.step_mm, fallback_turn=0.1)
         return ([Rule("ts_fixed", stage, "rk4", s.step_mm, 0.1, relative=True),
                  Rule("ts_long", stage, "rk4", 20.0, 0.1, s.vacuum_chord_mm, **fix),

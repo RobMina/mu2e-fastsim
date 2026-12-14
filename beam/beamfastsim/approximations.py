@@ -21,15 +21,15 @@ W1 = Workflow(
             switch="tsdevice --arm (CLI only; the bench entry runs the condensed chain)"),
         Approximation(
             "ts_vacuum_step", "TS stage step length in vacuum: a long step where its chord crosses no material, "
-            "stays inside the envelope and does not reach the DS plane, up to 20 mm and capped at a 0.25 mm sagitta "
-            "(default, sagitta), the same with at most 0.1 rad of turning (long), or the fixed step everywhere "
-            "(fixed)",
-            levels=("sagitta", "long", "fixed"), default="sagitta",
-            sets={"long": {"vacuum_turn_cap": 0.1}, "fixed": {"vacuum_step": 0.0}}, fast="sagitta",
+            "stays inside the envelope and does not reach the DS plane, up to 20 mm, capped at a 0.25 mm sagitta and "
+            "0.1 rad of turning (default, long), the same without the turning cap (sagitta), or the fixed step "
+            "everywhere (fixed)",
+            levels=("long", "sagitta", "fixed"), default="long",
+            sets={"sagitta": {"vacuum_turn_cap": 0.0}, "fixed": {"vacuum_step": 0.0}}, fast="sagitta",
             fidelity="fixed", alternative=NONE,
             stock="Geant4 steps at most 20 mm in the TS vacua (bfieldMaxStep), each step in chords of at most 0.01 mm "
-                  "sagitta (deltaChord) at relative error 1e-5; the 0.25 mm sagitta cap of the sagitta level is 25x "
-                  "looser, and the fixed 2.5 mm step is the closer, slower model",
+                  "sagitta (deltaChord) at relative error 1e-5; the 0.25 mm sagitta cap of the long and sagitta "
+                  "levels is 25x looser, and the fixed 2.5 mm step is the closer, slower model",
             switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=); "
                    "Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
     ),

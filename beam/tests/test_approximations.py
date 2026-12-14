@@ -217,12 +217,12 @@ def test_tsdevice_vacuum_step_level_reaches_the_settings(monkeypatch, tmp_path):
     monkeypatch.setattr(dev, "load_references", lambda refs, limit: ref)
     base = ["--reference", "r", "--gdml", "g", "--field-config", "f", "--offline-root", "o", "--maps", "m",
             "--ds-geom", "d", "--ds-map", "dm", "--out", str(tmp_path / "o.npz")]
-    for extra in ([], ["--approx", "ts_vacuum_step=long"], ["--approx", "ts_vacuum_step=fixed"],
-                  ["--approx-preset", "fast"], ["--approx-preset", "fidelity"]):
+    for extra in ([], ["--approx", "ts_vacuum_step=long"], ["--approx", "ts_vacuum_step=sagitta"],
+                  ["--approx", "ts_vacuum_step=fixed"], ["--approx-preset", "fast"], ["--approx-preset", "fidelity"]):
         with pytest.raises(Reached):
             dev.main(base + extra)
-    assert seen == [(20.0, 0.0), (20.0, 0.1), (0.0, 0.0), (20.0, 0.0), (0.0, 0.0)]
-    assert BA.W1.select("fast").apply_kwargs({}) == {}
+    assert seen == [(20.0, 0.1), (20.0, 0.1), (20.0, 0.0), (0.0, 0.1), (20.0, 0.0), (0.0, 0.1)]
+    assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0}
     assert BA.W1.select("fidelity").apply_kwargs({}) == {"arm": "stock-ds", "vacuum_step": 0.0}
     assert BA.W1.select("default").apply_kwargs({}) == {}
 
