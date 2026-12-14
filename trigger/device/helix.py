@@ -40,12 +40,19 @@ def settings(m):
             "helicities": tuple(int(h) for h in m["Helicities"])}
 
 
-# Nominal tracker of the stock geometry file (geom_run1_a.txt -> tracker_v7.txt, Offline v13_39): the parameters
-# TrackerMaker places the straws with along z.
+# Nominal tracker of the stock geometry file (geom_run1_a.txt -> tracker_v7.txt, Offline v13_39, unchanged to
+# v13_52_00 (SimJob MDC2025bj)): the parameters TrackerMaker places the straws with along z.
 TRACKER_GEOM = {"nstations": 18, "planeSpacing": 174.0, "planeHalfSeparation": 27.992, "supportHalfThickness": 2.767,
                 "manifoldHalfLengthZ": 8.4454, "strawOuterRadius": 2.5235, "strawGap": 1.203, "layerZPattern": 1,
                 "panelZPattern": 1, "spacingPattern": 1}
 ALIGNED_TOLERANCE = 5.0      # mm: largest |nominal - aligned| face z accepted (catches a geometry that is not the dump's)
+# ... and the ones it places them with in x, y (TrackerMaker::makeLayer; rotationPattern 6: the as-built panel
+# rotations of doc 888v13, per (plane % 4, panel), in degrees)
+TRACKER_STRAWS = {"rInnermostWire": 380.0, "manifoldHalfLength0": 3.125, "manifoldsPerEnd": 48, "strawsPerManifold": 1,
+                  "innermostLayer": 0, "innerSupportRadius": 700.0, "strawOuterRadius": 2.5235, "strawGap": 1.203,
+                  "rotationPattern": 6,
+                  "panelBaseRotations": (105., 195., 225., 315., 345., 435., 255., 165., 135., 405., 375., 285.,
+                                         255., 165., 135., 405., 375., 285., 105., 195., 225., 315., 345., 435.)}
 
 
 def expected_faces(nmax):
@@ -75,6 +82,296 @@ def nominal_straw_z(geom, plane, panel, layer):
     if g["panelZPattern"] == 1:
         side *= -1.0 if plane % 4 in (0, 3) else 1.0
     return zoff * side + (z0 + dz)
+
+
+# --- HelixTool::hitRatio with the TrackerStatus (Offline v13_52_00 (SimJob MDC2025bj), Mu2e/Offline#2035) -------------
+#
+# HelixFilter with useTrackerStatus (every HelixFilter of mu2e-trig-config v8_16_00) gives HelixTool a StrawNoSignal
+# (TrackerStatus noSignal || suppress): each face crossing then adds the fraction of live straws at the crossing
+# (liveFraction: 0, 1/2 or 1) instead of 1. The live table is a host input: by default the conditions' `dead`
+# flags (StrawHitTableDumper: noSignal || suppress of the job's TrackerStatus), else `tracker_live`,
+# `live_from_config`, `read_status_tables`; with every straw live the weights are all 1 and the ratio is the nominal
+# one. The straw geometry is the nominal tracker's (`nominal_straws`), as HelixTool's GeomHandle<Tracker>.
+
+NPLANES, NPANELS, NSTRAWS = 36, 6, 96
+STRAW_STATUS = {"Absent": 0, "NoWire": 1, "NoHV": 2, "NoLV": 3, "NoGas": 4, "LowGasGain": 5, "NoHVPreamp": 6,
+                "NoCalPreamp": 7, "NoADC": 8, "NoTDC": 9, "Disabled": 10, "Sparking": 11, "Noise": 12, "Pickup": 13,
+                "Suppress": 14}                                       # StrawStatusDetail::bitNames
+_LEGAL = sum(1 << b for b in STRAW_STATUS.values())
+NO_SIGNAL = sum(1 << STRAW_STATUS[k] for k in ("Absent", "NoWire", "NoHV", "NoLV", "NoGas", "LowGasGain",
+                                                 "NoHVPreamp", "NoCalPreamp", "Disabled"))    # TrackerStatus::noSignal
+SUPPRESS = 1 << STRAW_STATUS["Suppress"]                              # TrackerStatus::suppress
+# DbTables TrkElementStatus: table -> (StrawIdMask, allowed status)
+STATUS_TABLES = {"TrkPlaneStatus": ("plane", "Absent"),
+                 "TrkPanelStatus": ("uniquepanel", "Absent:NoHV:NoGas:NoLV:LowGasGain"),
+                 "TrkStrawStatusLong": ("uniquestraw", "Absent:NoWire:NoHV:NoHVPreamp:NoCalPreamp:NoADC:NoTDC"),
+                 "TrkStrawStatusShort": ("uniquestraw", "Sparking:Suppress:Noise:Pickup:Disabled")}
+
+
+def status_mask(text):
+    """BitMap<StrawStatusDetail>(name): names split at blanks, commas and colons, else a 0x hex mask."""
+    import re
+    mask = 0
+    for tok in re.findall(r"[^\s,:]+", str(text)):
+        if tok not in STRAW_STATUS:
+            c = "".join(str(text).split())
+            if c[:2] in ("0x", "0X"):
+                v = int(c, 16)
+                if v != 0 and (v & ~_LEGAL) == 0:
+                    return v
+            raise ValueError(f"StrawStatus invalid mask name : {text}")
+        mask |= 1 << STRAW_STATUS[tok]
+    return mask
+
+
+def _straw_id(text):
+    """StrawId(string): plane[_panel[_straw]], non-negative integers."""
+    v = [f.strip() for f in str(text).split("_")]
+    if not 1 <= len(v) <= 3 or any(not f.isdigit() for f in v):
+        raise ValueError(f"strawIdFromString: {text!r}")
+    v = [int(f) for f in v] + [0] * (3 - len(v))
+    if v[0] >= NPLANES or v[1] >= NPANELS or v[2] >= NSTRAWS:
+        raise ValueError(f"invalid StrawId {text!r}")
+    return v
+
+
+def _mask_level(text):
+    """StrawIdMask(string): the prefix comparisons of the stock constructor, in its order."""
+    for lvl in ("none", "tracker", "station", "plane", "panel", "uniquepanel", "straw", "uniquestraw"):
+        if str(text).startswith(lvl):
+            return lvl
+    raise ValueError(f"strawIdMask: unsupported value {text!r}")
+
+
+def tracker_live(rows):
+    """TrackerStatus::addStatus over rows (StrawId string, StrawIdMask level, StrawStatus string or int mask), merged
+    per straw as _fullstatus -> live [36 * 6 * 96] (unique straw order): not (noSignal or suppress)."""
+    st = np.zeros((NPLANES, NPANELS, NSTRAWS), np.uint32)
+    for sid, level, status in rows:
+        pl, pn, sw = _straw_id(sid)
+        s = int(status) if isinstance(status, (int, np.integer)) else status_mask(status)
+        lvl = _mask_level(level)
+        if lvl == "uniquestraw":
+            st[pl, pn, sw] |= s
+        elif lvl == "uniquepanel":
+            st[pl, pn, :] |= s
+        elif lvl == "plane":
+            st[pl] |= s
+        elif lvl == "station":
+            st[2 * (pl // 2):2 * (pl // 2) + 2] |= s
+        elif lvl in ("tracker", "none"):        # StrawIdMask none and tracker: mask 0, every straw matches
+            st |= s
+        elif lvl == "straw":
+            st[:, :, sw] |= s
+        elif lvl == "panel":
+            st[:, pn, :] |= s
+    return ((st & (NO_SIGNAL | SUPPRESS)) == 0).reshape(-1)
+
+
+def read_status_tables(text):
+    """The TrackerStatus DB tables in the DbTables text format (`TABLE TrkPlaneStatus [iovs]`, then `strawid,
+    strawstatus` rows; TrkPanelStatus, TrkStrawStatusLong, TrkStrawStatusShort likewise) -> rows for `tracker_live`.
+    Rows are split by CSV rules (quoted fields), the quotes and blanks around a field are removed, and only the first
+    two columns are read (TrkElementStatus::addRow reads columns[0] and [1]). A status a table does not allow raises,
+    as addRow does."""
+    import csv
+    rows, table = [], None
+    for line in str(text).splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("TABLE"):
+            table = line.split()[1]
+            if table not in STATUS_TABLES:
+                raise ValueError(f"not a tracker status table: {table}")
+            continue
+        if table is None:
+            raise ValueError("status row before any TABLE line")
+        cols = [c.strip().strip('"').strip() for c in next(csv.reader([line], skipinitialspace=True))]
+        if len(cols) < 2:
+            raise ValueError(f"{table}: a row needs strawid and strawstatus: {line!r}")
+        sid, status = cols[0], cols[1]
+        level, allowed = STATUS_TABLES[table]
+        s = status_mask(status)
+        if s & ~status_mask(allowed):
+            raise ValueError(f"{table}: illegal status {status}")
+        rows.append((sid, level, s))
+    return rows
+
+
+def live_from_config(cfg, tables=None):
+    """The live table of a job configuration's ProditionsService.trackerStatus: its fcl Status rows (useDb false),
+    or the run's DB tables `tables` (read_status_tables rows; required with useDb true, which the host cannot query).
+    None when no straw is dead (the nominal hit ratio)."""
+    ts = cfg["services"]["ProditionsService"]["trackerStatus"]
+    if ts.get("Settings", {}).get("useDb", False):
+        if tables is None:
+            raise ValueError("trackerStatus useDb true: give the run's TrkPlaneStatus, TrkPanelStatus, "
+                             "TrkStrawStatusLong and TrkStrawStatusShort tables (read_status_tables)")
+        rows = tables
+    else:
+        rows = [tuple(r) for r in ts.get("Status", [])]
+    live = tracker_live(rows)
+    return None if live.all() else live
+
+
+def nominal_straws(geom=TRACKER_STRAWS):
+    """The nominal tracker's straws in x, y as TrackerMaker::makeLayer places them (the GeomHandle<Tracker> that
+    HelixTool reads), unique straw order [216, 96] in double: midpoint = HepRotationZ(phi) * (xstraw, 0, z), i.e.
+    (xstraw * cos(phi), xstraw * sin(phi)) with CLHEP's sin / cos of the unreduced angle; direction =
+    (RZ * (0, +-1, 0)).unit(), +1 for the upstream-facing panels ((panel + plane + plane / 2) odd); half length the
+    float of sqrt(innerSupportRadius^2 - xstraw^2) (Straw::_hlen is a float)."""
+    g = geom
+    if g["rotationPattern"] != 6 or g["strawsPerManifold"] != 1:
+        raise ValueError("nominal straws: rotationPattern 6 and strawsPerManifold 1 only")
+    R, gap = g["strawOuterRadius"], g["strawGap"]
+    lhs = 0.25 * (2 * R + gap)                                          # _layerHalfShift
+    xs = np.zeros(NSTRAWS)
+    for s in range(NSTRAWS):
+        ilay, iman = s % 2, s // 2                                     # listraw = ilay + 2 * (manifold, straw)
+        xA = g["rInnermostWire"] + 2. * g["manifoldHalfLength0"] * iman
+        x = xA + (2 * 0) * R + 0 * gap                                 # istr = 0 (one straw per manifold)
+        xs[s] = x if ilay % 2 == g["innermostLayer"] else x + 2.0 * lhs
+    degree = 3.14159265358979323846 / 180.0                            # CLHEP::degree
+    out = {k: np.zeros((NPLANES * NPANELS, NSTRAWS)) for k in ("midx", "midy", "dirx", "diry", "hlen")}
+    for pl in range(NPLANES):
+        for pn in range(NPANELS):
+            phi = g["panelBaseRotations"][pn + (pl % 4) * NPANELS] * degree      # TrackerMaker::panelRotation
+            c, s = math.cos(phi), math.sin(phi)
+            sign = 1.0 if (pn + pl + pl // 2) % 2 else -1.0
+            ux, uy = 0.0 * c - sign * s, 0.0 * s + sign * c          # HepRotationZ * (0, sign, 0)
+            k = 1.0 / math.sqrt(ux * ux + uy * uy + 0.0 * 0.0)          # Hep3Vector::unit
+            up = pl * NPANELS + pn
+            out["midx"][up] = xs * c - 0.0 * s
+            out["midy"][up] = xs * s + 0.0 * c
+            out["dirx"][up], out["diry"][up] = ux * k, uy * k
+            out["hlen"][up] = np.sqrt(g["innerSupportRadius"] * g["innerSupportRadius"] - xs * xs).astype(np.float32)
+    return out
+
+
+def live_geometry(cond, live, geom=TRACKER_STRAWS, tol=1e-6):
+    """Host: the inputs of HelixTool::liveFraction per face crossing (plane, face; the face_z order) for the straw
+    live table `live` [36 * 6 * 96] (unique straw order). HelixTool reads the nominal tracker (GeomHandle<Tracker>),
+    so the straws are `nominal_straws(geom)` (checked against straw 0 of each panel in
+    data/tracker_nominal_panels.json to `tol`); the conditions `cond` (the aligned straws, optional) only have to be
+    within ALIGNED_TOLERANCE of them, as for face_z. Per face the candidate panels face, face + 2, face + 4 with their
+    outward direction (float, as stock computes it) and every straw's float strawRho along it."""
+    import json
+    from pathlib import Path
+    g = nominal_straws(geom)
+    pan = np.asarray(json.loads((Path(__file__).parent / "data" / "tracker_nominal_panels.json").read_text())["panels"],
+                     np.float64)
+    dev = max(np.max(np.abs(g["midx"][:, 0] - pan[:, 0])), np.max(np.abs(g["midy"][:, 0] - pan[:, 1])),
+              np.max(np.abs(g["dirx"][:, 0] - pan[:, 4])), np.max(np.abs(g["diry"][:, 0] - pan[:, 5])))
+    if dev > tol:
+        raise ValueError(f"the nominal straws differ from data/tracker_nominal_panels.json by {dev:.3g}: "
+                         "the geometry parameters are not the stock tracker's")
+    if cond is not None:
+        st = cond["straw"]
+        al = max(np.max(np.abs(np.asarray(st[k], np.float64).reshape(NPLANES * NPANELS, NSTRAWS) - g[k]))
+                 for k in ("midx", "midy"))
+        if al > ALIGNED_TOLERANCE:
+            raise ValueError(f"the conditions' straws differ from the nominal tracker by up to {al:.3f} mm: "
+                             "the tracker geometry is not the dump's")
+    f32 = np.float32
+    k = np.arange(NPLANES * 2)
+    up = (k // 2)[:, None] * NPANELS + (k % 2)[:, None] + 2 * np.arange(3)[None, :]      # [72, 3]
+    mx0, my0, dx0, dy0 = (g[n][up, 0] for n in ("midx", "midy", "dirx", "diry"))
+    along = f32(mx0 * dx0 + my0 * dy0)
+    px = f32(mx0 - np.float64(along) * dx0)
+    py = f32(my0 - np.float64(along) * dy0)
+    norm = np.sqrt(f32(px * px) + f32(py * py)).astype(f32)
+    ok = ~(norm <= 0.)
+    nrm = np.where(ok, norm, f32(1))
+    nx, ny = (px / nrm).astype(f32), (py / nrm).astype(f32)
+    rho = f32(g["midx"][up] * np.float64(nx)[..., None] + g["midy"][up] * np.float64(ny)[..., None])   # [72, 3, 96]
+    lv = np.asarray(live, bool).reshape(NPLANES * NPANELS, NSTRAWS)[up]
+    return {"ok": ok, "nx": nx, "ny": ny, "rho": rho, "mx": g["midx"][up], "my": g["midy"][up],
+            "dx": g["dirx"][up], "dy": g["diry"][up], "hl": g["hlen"][up], "live": lv}
+
+
+class Faces(np.ndarray):
+    """The face z of the hit ratio (`face_z`), carrying `live`: the live_geometry of the TrackerStatus (None: every
+    straw live). Every hit-ratio site reads it from the `fz` it is given."""
+    live = None
+
+    def __array_finalize__(self, obj):
+        self.live = getattr(obj, "live", None)
+
+
+def faces(z, live=None):
+    """face_z values with their live geometry (live_geometry), for the hit-ratio sites."""
+    f = np.asarray(z, np.float64).view(Faces)
+    f.live = live
+    return f
+
+
+def _face_weights(X, Y, G):
+    """HelixTool::liveFraction at the crossings X, Y [..., 72] (float32, face order); call it inside exact.strict."""
+    from .exact import m as _m
+    F, NS = NPLANES * 2, NSTRAWS
+    X, Y = jnp.asarray(X, F32), jnp.asarray(Y, F32)
+    ok, nx, ny = jnp.asarray(G["ok"]), jnp.asarray(G["nx"]), jnp.asarray(G["ny"])
+    rc = _m(X[..., None], nx) + _m(Y[..., None], ny)                  # float rho = X*px + Y*py   [..., 72, 3]
+    have = jnp.zeros(X.shape, bool)
+    best = jnp.zeros(X.shape, jnp.int32)
+    brho = jnp.zeros(X.shape, F32)
+    for c in range(3):                                                 # best == nullptr || rho > bestRho
+        take = ok[:, c] & (~have | (rc[..., c] > brho))
+        best = jnp.where(take, jnp.int32(c), best)
+        brho = jnp.where(take, rc[..., c], brho)
+        have = have | ok[:, c]
+    base = (jnp.arange(F, dtype=jnp.int32) * 3 + best) * NS           # [..., 72] row of the chosen panel
+    flat = {k: jnp.asarray(G[k]).reshape(-1) for k in ("rho", "mx", "my", "dx", "dy", "hl", "live")}
+    at = lambda k, s: flat[k][base + s]
+    rho0, rhomax = at("rho", 0), at("rho", NS - 1)
+    outside = (brho < rho0) | (brho > rhomax)
+    v = ((brho - rho0) / (rhomax - rho0)) * np.float32(NS - 1)
+    t = jnp.trunc(v)
+    lr = jnp.where(jnp.abs(v - t) >= 0.5, t + jnp.sign(v), t)          # std::lround (float)
+    lr = jnp.where(jnp.isfinite(lr), lr, 0.0)
+    sest = jnp.where(rhomax > rho0, lr, 0.0).astype(jnp.int32)
+    sest = jnp.clip(sest, 0, NS - 1)
+    ax = _m(_d64(X) - at("mx", sest), at("dx", sest)) + _m(_d64(Y) - at("my", sest), at("dy", sest))
+    beyond = jnp.abs(ax) > at("hl", sest)
+    nlive = jnp.zeros(X.shape, F32)
+    for layer in (0, 1):
+        found = jnp.zeros(X.shape, bool)
+        dmin = jnp.zeros(X.shape, F32)
+        lv = jnp.zeros(X.shape, bool)
+        for j in range(-2, 3):
+            s = sest + j
+            inr = (s >= 0) & (s <= NS - 1) & ((s & 1) == layer)
+            sc = jnp.clip(s, 0, NS - 1)
+            d = jnp.abs(at("rho", sc) - brho)
+            take = inr & (~found | (d < dmin))
+            dmin = jnp.where(take, d, dmin)
+            lv = jnp.where(take, at("live", sc), lv)
+            found = found | inr
+        nlive = nlive + jnp.where(found & lv, np.float32(1), np.float32(0))
+    w = nlive / np.float32(2)
+    return jnp.where(~have | outside | beyond, np.float32(1), w)
+
+
+def _d64(x):
+    return jnp.asarray(x).astype(F64)
+
+
+def hit_ratio(nsh, X, Y, inside, fz):
+    """HelixTool::hitRatio: nsh [...] straw hits over expected_faces, the faces [..., 72] whose crossing X, Y (float32)
+    is inside the tracker envelope; with fz.live (Faces), each weighted by liveFraction and summed in face order in
+    float, as `expected_faces += liveFraction(...)`. Returns (nominal ratio, live ratio or None)."""
+    nom = jnp.asarray(nsh).astype(F32) / jnp.asarray(expected_faces(inside.shape[-1]))[jnp.sum(inside, axis=-1)]
+    G = getattr(fz, "live", None)
+    if G is None:
+        return nom, None
+    from .exact import strict
+    with strict(jnp.asarray(nsh).astype(jnp.int32)):               # the product guard's zero from an input
+        w = jnp.where(inside, _face_weights(X, Y, G), np.float32(0))
+        ws = jnp.moveaxis(w, -1, 0)
+        e, _ = jax.lax.scan(lambda c, a: (c + a, None), jnp.full(ws.shape[1:], np.float32(1e-6), F32), ws)
+        live = jnp.asarray(nsh).astype(F32) / e
+    return nom, live
 
 
 def face_z(cond, geom=TRACKER_GEOM):
@@ -148,10 +445,6 @@ SCAN_WIDTHS = (16, 32, NFACES)   # gathered pairs: lambda-scan slots, the narrow
 PAIR_TIERS = (1, 2, 4)           # helices_multi_pairs: pair capacities K x t tried in turn before the full path
 
 
-def _fit(hit, m0, s, lam_sign, fz):
-    return _phiz(hit, s, lam_sign, fz, _circle(hit, m0, s))
-
-
 def _circle(hit, m0, s):
     """The XY part of the fit: circle and its hit selection. It does not depend on the helicity (one call serves both)."""
     x, y = hit["x"].astype(F64), hit["y"].astype(F64)
@@ -194,10 +487,11 @@ def _circle(hit, m0, s):
     return cx, cy, R, selxy, nxy, chi2xy
 
 
-def _phiz(hit, s, lam_sign, fz, circle, width=None):
+def _phiz(hit, s, lam_sign, fz, circle, width=None, fzf=None):
     """The phi-z part of the fit for one helicity (sign of lambda), from the circle of _circle. With `width`, the lambda
     scan sums over the XY-selected hits only, gathered in collection order into `width` slots (width >= their count:
-    the caller's choice); the other hits carry weight 0, so the sums and the fit are the same."""
+    the caller's choice); the other hits carry weight 0, so the sums and the fit are the same. fzf: the Faces of fz
+    (its live geometry weights the hit ratio, `hit_ratio`)."""
     cx, cy, R, selxy, nxy, chi2xy = circle
     x, y, z = hit["x"].astype(F64), hit["y"].astype(F64), hit["z"].astype(F64)
     ux, uy = hit["udx"].astype(F64), hit["udy"].astype(F64)
@@ -265,15 +559,17 @@ def _phiz(hit, s, lam_sign, fz, circle, width=None):
     rcent = jnp.hypot(cx, cy)
     # expected faces (HelixTool::hitRatio)
     phf = fz0 + fz * invl
-    rf = jnp.hypot(cx + R * jnp.cos(phf), cy + R * jnp.sin(phf))
-    nface = jnp.sum((rf >= TRACKER_RIN) & (rf <= TRACKER_ROUT))
-    hitratio = (nstraw.astype(jnp.float32) / jnp.asarray(expected_faces(fz.shape[-1]))[nface]).astype(nstraw.dtype)
+    fxh, fyh = cx + R * jnp.cos(phf), cy + R * jnp.sin(phf)
+    rf = jnp.hypot(fxh, fyh)
+    inside = (rf >= TRACKER_RIN) & (rf <= TRACKER_ROUT)
+    hr, hrl = hit_ratio(nstraw.astype(jnp.int32), fxh.astype(F32), fyh.astype(F32), inside, fzf)
+    hitratio = hr.astype(nstraw.dtype)
     ok = (nstraw >= s["minnsh"]) & (R >= s["minR"]) & (R <= s["maxR"]) & (rcent >= s["minCR"]) & (rcent <= s["maxCR"]) & \
         (jnp.abs(lam) >= s["minabsl"]) & (jnp.abs(lam) <= s["maxabsl"]) & jnp.isfinite(lam) & jnp.isfinite(R)
     return {"ok": ok, "helicity": jnp.sign(lam), "R": R, "rcent": rcent, "fcent": jnp.arctan2(cy, cx), "lambda": lam,
             "p": MM2MEV * jnp.sqrt(R * R + lam * lam), "pt": MM2MEV * R, "d0": rcent - R, "chi2xy": chi2xy,
             "chi2zphi": chi2zphi, "nsh": nstraw, "nloops": nloops, "hitratio": hitratio,
-            "tandip": _div(jnp.abs(lam), R)}
+            "tandip": _div(jnp.abs(lam), R), **({} if hrl is None else {"hitratio_live": hrl.astype(nstraw.dtype)})}
 
 
 def _helix_hits(ph, bkg_mask):
@@ -289,7 +585,7 @@ def _best_helicity(s, fz, width=None):
     fzj = jnp.asarray(fz)
 
     def best_helicity(h, circle, valid):
-        fits = [_phiz(h, s, float(hel), fzj, circle, width) for hel in s["helicities"]]
+        fits = [_phiz(h, s, float(hel), fzj, circle, width, fz) for hel in s["helicities"]]
         best = fits[0]
         for f in fits[1:]:
             better = f["ok"] & (~best["ok"] | (f["nsh"] > best["nsh"]) |

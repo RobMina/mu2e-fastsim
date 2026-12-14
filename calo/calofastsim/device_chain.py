@@ -512,7 +512,7 @@ def _waveforms(resp: DeviceResponse, row, time32, weight, n_rows, window, outlie
     vec = resp.arrays["pulse_vec"]
     fdt = jnp.dtype(resp.dtype)
     weight = weight.astype(fdt)
-    start = jnp.trunc(time32 / jnp.float32(cfg.digi_sampling)).astype(jnp.int64)
+    start = jnp.trunc(time32.astype(jnp.float64) / float(cfg.digi_sampling)).astype(jnp.int64)
     keep = start >= 0
     q = jnp.trunc(time32.astype(jnp.float64) / pulse.digi_step).astype(jnp.int64)
     first = N_STEPS - jnp.fmod(q, N_STEPS)
@@ -643,8 +643,11 @@ def _extract_digis(resp: DeviceResponse, t, stored, peaks, run_end, row_key, D, 
     d_event = jnp.where(d_ok, u_row // nsipm, 0)
     d_sipm = jnp.where(d_ok, u_row % nsipm, 0)
     marker = t["marker"][d_event].astype(f32)
-    t0 = jnp.trunc(d_start.astype(f32) * f32(cfg.digi_sampling) + f32(cfg.digitization_start) - marker
-                   - cfg.start_time_buffer).astype(jnp.int64)
+    # t0 in digitizer clock ticks (DigiConfig.t0_offset): std::lround of the float offset over the double period
+    off = ((f32(cfg.digitization_start) - marker) - cfg.start_time_buffer).astype(jnp.float64)
+    off = off / float(cfg.digi_sampling)
+    r = jnp.trunc(off)
+    t0 = d_start + (r + jnp.where(jnp.abs(off - r) >= 0.5, jnp.sign(off), 0.0)).astype(jnp.int64)
     kk = jnp.arange(L)
     col = jnp.clip(d_start[:, None] + kk[None, :], 0, size - 1)
     samples = jnp.where(kk[None, :] < length[:, None], stored[d_row[:, None], col], 0)
@@ -687,7 +690,7 @@ def fit_and_hits(resp: DeviceResponse, t, dg, pbt_reco, caps: Caps):
     L = caps.digi_length
     idx = jnp.arange(L)
     fdt = jnp.dtype(resp.dtype)
-    x = dg["t0"].astype(fdt)[:, None] + (idx + 0.5) * cfg.digi_sampling
+    x = (dg["t0"].astype(fdt) * cfg.digi_sampling)[:, None] + (idx + 0.5) * cfg.digi_sampling   # t0 in ticks
     mask = idx[None, :] < dg["length"][:, None]
     fit_dt = None if fdt == jnp.float64 else fdt
     y = dg["samples"].astype(fdt)
@@ -726,6 +729,7 @@ def fit_and_hits(resp: DeviceResponse, t, dg, pbt_reco, caps: Caps):
     e_err = (fit["amp_err"] * scale).astype(f32)
     tr = (ftime - pbt_reco[ev].astype(jnp.float64)).astype(f32)
     t_err = fit["time_err"].astype(f32)
+    # chain.run_chain's rule: a superset of CaloHitMaker's non-finite 1/timeErr^2 cut (Offline#2075)
     finite = jnp.isfinite(e) & jnp.isfinite(e_err) & jnp.isfinite(tr) & jnp.isfinite(t_err) & (e_err > 0) & (t_err > 0)
     n_nonfinite = jnp.sum(sel & ~finite)
     sel = (sel & finite).reshape(-1)

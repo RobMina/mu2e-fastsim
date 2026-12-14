@@ -1,4 +1,5 @@
-"""The vectorised digitizer against a literal sequential transcription of CaloDigiMaker/CaloPulseUtil."""
+"""The vectorised digitizer against a literal sequential transcription of CaloDigiMaker/CaloPulseUtil (Offline
+v13_52_00, SimJob MDC2025bj: double sampling period, digi t0 in digitizer clock ticks)."""
 import math
 
 import numpy as np
@@ -18,15 +19,22 @@ def pulse():
     return PulseCache.from_histogram(_shape(), 0.0, 310.0, 5.0)
 
 
-def _reference_digis(ro_times, scale, pb, pulse, cfg, noise=None):
+def _lround(x):
+    """std::lround: nearest integer, halves away from zero."""
+    r = math.trunc(x)
+    return r + (1 if x - r >= 0.5 else -1 if x - r <= -0.5 else 0)
+
+
+def _reference_digis(ro_times, scale, pb, pulse, cfg, noise=None, marker=None):
     """Literal per-readout transcription of fillROHits, addWFNoise, buildOutputDigi and extract."""
     size = cfg.waveform_size
     wave = [0.0] * size
     f = np.float32
+    period = 5.0                                 # CaloConst::_digitizationPeriod (double)
+    mk = f(cfg.time_from_protons_to_dr_marker if marker is None else marker)
     for t_pe in ro_times:
-        t = f(f(f(f(f(t_pe) + f(pb)) - f(cfg.digitization_start)) + f(cfg.time_from_protons_to_dr_marker))
-              + cfg.start_time_buffer)
-        start = int(t / f(cfg.digi_sampling))   # C++ unsigned(): truncation toward zero
+        t = f(f(f(f(f(t_pe) + f(pb)) - f(cfg.digitization_start)) + mk) + cfg.start_time_buffer)
+        start = int(float(t) / period)           # C++ unsigned() of the double quotient: truncation toward zero
         if start < 0:
             continue
         shift = N_STEPS - int(math.fmod(int(float(t) / pulse.digi_step), N_STEPS))
@@ -75,13 +83,13 @@ def _reference_digis(ro_times, scale, pb, pulse, cfg, noise=None):
         ts = s1 + 1
     digis = []
     for s0, s1 in _merge(starts, stops, size):
-        t0 = int(f(f(f(f(s0) * f(cfg.digi_sampling) + f(cfg.digitization_start))
-                     - f(cfg.time_from_protons_to_dr_marker)) - cfg.start_time_buffer))
+        # t0 in ticks: int(sampleStart) + lround(float(start - marker - buffer) / double period)
+        t0 = s0 + _lround(float(f(f(f(cfg.digitization_start) - mk) - cfg.start_time_buffer)) / period)
         sample = [min(int(wave[i]), mx) for i in range(s0, s1)]
         peak = 0
         for i in range(len(sample)):
-            if (f(t0) + f(i) * f(cfg.digi_sampling) + f(cfg.time_from_protons_to_dr_marker)
-                    >= f(cfg.digitization_start) and sample[i] >= sample[peak]):
+            if ((t0 + i) * period + float(mk) >= float(f(cfg.digitization_start))
+                    and sample[i] >= sample[peak]):
                 peak = i
         digis.append((t0, peak, sample))
     return digis
@@ -136,6 +144,38 @@ def test_noise_off_matches_reference(pulse, backend):
             assert np.array_equal(got["samples"][a:b], sample)
             n_match += 1
     assert n_match > 20
+
+
+@pytest.mark.parametrize("marker", [200.0, 202.5, 197.5, 201.3, 3.0])
+def test_t0_ticks_and_peak_window_follow_the_marker(pulse, marker):
+    """Digi t0 in ticks (std::lround of the float offset over the double period, halves away from zero) and the peak
+    search window in double, for timeFromProtonsToDRMarker values that are not whole ticks (Offline#2022, #2029)."""
+    rng = np.random.default_rng(int(marker * 10))
+    cfg = DigiConfig()
+    ros = _event(rng, 12)
+    # a large pulse peaking near sample 16 (the edge of the peak window, which the marker shifts) and a smaller one
+    # 14 samples later, in one digi: the peak search sees the first pulse's samples
+    ros.append(np.r_[np.full(400, 640.0 - marker), np.full(150, 710.0 - marker)].astype(np.float32))
+    pb, scale = -210.0, float(np.float32(16) / np.float32(30))
+    row = np.concatenate([np.full(r.size, i) for i, r in enumerate(ros)])
+    times = np.concatenate(ros)
+    got = digitize(row, times, pb, np.full(times.size, scale), len(ros), pulse, cfg,
+                   marker=np.full(times.size, marker, np.float32))
+    off = {200.0: 34, 202.5: 34, 197.5: 35, 201.3: 34, 3.0: 73}[marker]   # 167.5 / 5 = 33.5 -> 34, 172.5 / 5 -> 35
+    n = 0
+    for i, r in enumerate(ros):
+        ref = _reference_digis(r, scale, pb, pulse, cfg, marker=marker)
+        sel = np.flatnonzero(got["row"] == i)
+        assert len(sel) == len(ref)
+        for g, (t0, peak, sample) in zip(sel, ref):
+            a, b = got["offsets"][g], got["offsets"][g + 1]
+            assert got["t0"][g] == t0 and got["peakpos"][g] == peak
+            assert np.array_equal(got["samples"][a:b], sample)
+            n += 1
+    assert n > 5
+    f = np.float32
+    assert _lround(float(f(f(f(cfg.digitization_start) - f(marker)) - cfg.start_time_buffer)) / 5.0) == off
+    assert np.all(got["t0"] - off >= 0)
 
 
 def test_noise_on_matches_reference_with_shared_draws(pulse):

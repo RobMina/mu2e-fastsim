@@ -10,7 +10,7 @@ and lumi-stream paths) of the production menu, from StrawDigis to per-path decis
 | background flags | `DeltaFinder` (TrigFlagPH) | port with the stock arithmetic and orders (`deltafinder.py`); opt-in (off: no hit flagged) | bit for bit; see [Background flags](#background-flags-deltafinder) |
 | time clusters | `TimeClusterFinder` | port with the stock arithmetic (`timecluster.py`; transcription `tests/time_cluster_reference.py`), incl. the TMVA hit MLPs and, given the calo clusters and ClusterCaloMVA, the calo seeds | equal to stock in every event; the calo seeds with `Chain(tc_calo=True)` (off: no calo seed); see [tpr time clusters](#time-clusters-of-the-tpr-paths-timeclusterfinder) |
 | time clusters (apr) | `TZClusterFinder` (TrigTZClusterFinder) | port with the stock arithmetic (`tzcluster.py`); opt-in (off: the TimeClusterFinder port with TZ's `clusterThresh`) | on: equal to stock in every event; off: approximation; see [apr time clusters](#time-clusters-of-the-apr-paths-tzclusterfinder) |
-| helices | `RobustHelixFinder` (tpr), `AgnosticHelixFinder` (apr) | compact fit with the stock per-face hit selection and chi2 definitions (`helix.py`); the hit ratio over `HelixTool`'s nominal face z | approximation |
+| helices | `RobustHelixFinder` (tpr), `AgnosticHelixFinder` (apr) | compact fit with the stock per-face hit selection and chi2 definitions (`helix.py`); the hit ratio over `HelixTool`'s nominal face z, with its straw live fraction given a TrackerStatus table (see [Hit ratio](#hit-ratio-and-trackerstatus)) | approximation |
 | helices (tpr) | `RobustHelixFinder` + `MergeHelices` (TrigHelixFinder(Ue), TrigHelixMergerDe / Ue) | port with the stock arithmetic (`rhelix.py`); opt-in (`Chain(tpr_helix=True)`, off: the compact fit) | on: equal to stock given the stock time clusters; see [tpr helices](#helices-of-the-tpr-paths-robusthelixfinder) |
 | helices (apr) | `AgnosticHelixFinder` (TrigAprHelixFinder) + `MergeHelices` | port with the stock arithmetic (`aprhelix.py`); opt-in with `tz=True` (`apr_helix=True`) | default options: equal to stock given its inputs; Run 1A options (Offline #2038): equal to the transcription, the stock comparison is pending; see [apr helices](#helices-of-the-apr-paths-agnostichelixfinder) |
 | helix cuts | `HelixFilter` | same cuts, incl. the D0-phi prescale counter on the host; a cut it does not apply is an error | exact given the helix |
@@ -19,7 +19,7 @@ and lumi-stream paths) of the production menu, from StrawDigis to per-path decis
 | prescale | `PrescaleEvent` | event number modulo the factor; a mode the module does not configure rejects (`apr_proton`) | exact |
 | straw-digi count | `DigiFilter` (`minBias_SDCount`) | straw digis of the event | exact |
 | lumi stream | `LumiStreamFilter` | event counter per subrun on the host, in event order | exact |
-| off-spill hits, time clusters (`cst_TimeCluster`) | off-spill `StrawHitReco` / `CombineStrawHits`, `SimpleTimeCluster` | the hit ports with the off-spill settings, `simpletc.py` | exact on the held-out shards |
+| off-spill hits, time clusters (`cst_TimeCluster`) | off-spill `StrawHitReco` / `CombineStrawHits`, `SimpleTimeCluster` | the hit ports with the off-spill settings, `simpletc.py` (Offline v13_52_00 (SimJob MDC2025bj): clusters share no hit, `minNGoodStrawHits`) | exact on the held-out shards (v13_41 port and replays); the v13_52_00 comparison is pending |
 | multi-helix finder (`mpr_*`) | `RobustMultiHelixFinder` + `MergeHelices` | port with the stock arithmetic (`mpr.py`); opt-in | see [Multi-helix paths](#multi-helix-paths-mpr) |
 | cpr helices | `CalHelixFinder` + `MergeHelices` (on the `CalTimePeakFinder` peaks) | port with the stock arithmetic (`calhelix.py`); with the cpr paths (opt-in) | see [Calorimeter-seeded helices](#calorimeter-seeded-helices-cpr) |
 | calo hits, clusters | `CaloHitMakerFast`, `CaloClusterFast` | port with the stock arithmetic and orders (`calo.py`), from CaloDigis | bit for bit; see [Calorimeter paths](#calorimeter-paths) |
@@ -94,7 +94,19 @@ are otherwise listed as skipped. With them off, no other path changes.
 
 `mpr.py` ports `RobustMultiHelixFinder` (Compton flagging, triplet circle search with the per-panel stub selection,
 the dz/dphi scan and fits, the z-phi and z-t filters, the chi2 circle refit with hit removal, duplicate removal) and
-`MergeHelices` (overlap, hit-count and chi2 rules; the merged seed's `LsqSums4` circle chi2). The helix cuts read the
+`MergeHelices` (overlap, hit-count and chi2 rules; the merged seed's `LsqSums4` circle and z-phi chi2) of Offline
+v13_52_00 (SimJob MDC2025bj; menu mu2e-trig-config v8_16_00). Since v13_41_01 the finder changed in three places, all
+ported:
+
+- #2129: the fourth circle point is `x3 - x2` (no longer the first panel's point), the stub selection keeps one hit
+  per panel (the closest, in walk order) and the stub chi2 is their sum;
+- #2200: the stored hits carry their helix azimuth (`phi + 2 pi nloop`, the loop count from the helix's `fz0` and
+  `lambda`), so `MergeHelices`' chi2dZPhi is no longer 0 and the `maxChi2PhiZ` cut of `mpr_TrkDe_80m70p_D0200`
+  acts;
+- #2207: the Compton `dphi` wraps at pi, and the search loop of a time cluster stops when the best helix used no
+  hit. The port runs the searches of a batch in a `while_loop` that ends when every cluster has stopped; at each
+  iteration only the clusters still searching are gathered (`K` slots, the full batch when more are live), so the
+  skipped searches do not run and the results equal the vmapped walk bit for bit. The helix cuts read the
 `HelixTool` quantities of the merged seeds. The port follows the stock arithmetic, so that the discrete choices of the
 finder come out as in stock:
 
@@ -130,8 +142,8 @@ Device on stock digis, against the stock replay (development: 19,543 events; hel
 | held-out: time-cluster / helix filter passes | 18,056 / 17,562 | 18,056 / 17,562 | 18,056 / 17,562 |
 | held-out path acceptance, paired difference | 0.8831 | -0.33 +- 0.10 pp | -0.16 +- 0.10 pp |
 
-The panel hits are those of stock (bit for bit) and the hit ratio uses `HelixTool`'s nominal face z, so the finder
-sees stock's inputs. All helix quantities agree with the stock printout in about 98.6 % of the events with a time
+The validation below is on the v13_41 port; the v13_52_00 port is pending its rerun. The panel hits are those of
+stock (bit for bit) and the hit ratio uses `HelixTool`'s nominal face z, so the finder sees stock's inputs. All helix quantities agree with the stock printout in about 98.6 % of the events with a time
 cluster (both precisions give the same helices); the hit ratio differs in 0.7 % of the helices. Clusters with more
 than 64 hits (28 development and 19 held-out events) and 2 development events with the sort fallback account for part
 of the rest. Adding the mpr paths changes no decision of the other paths. The port is not tuned for speed: a decide
@@ -142,7 +154,11 @@ its GPU rate is not measured.
 
 With `Chain(cpr=True)` the cpr paths run the calo stage, `CalTimePeakFinder` (`cpr.py`) and then `calhelix.py`: the
 port of `CalHelixFinder` (with `CalHelixFinderAlg`) per (event, time peak), both helicities, and `MergeHelices` per
-event over the finder's seeds in time-peak order. `HelixFilter` reads the merged seeds through `HelixTool` (non-outlier
+event over the finder's seeds in time-peak order, as in Offline v13_52_00 (SimJob MDC2025bj) with mu2e-trig-config
+v8_16_00. Since v13_41_01: the seed t0 uses the sine of the dip angle times the fit direction's sign (#2115);
+`cleanUpWeightedCircleFit` starts its minimum at `FLT_MAX` (#2118), so the circle cleanup removes hits it used to
+keep; the menu sets `fitdirection: upstream` on `TrigCalHelixFinderUe` (trig-config #189), and `calhelix.settings`
+reads it (`downstream` or `upstream`, anything else raises). `HelixFilter` reads the merged seeds through `HelixTool` (non-outlier
 hits, the nominal face z), with MergeHelices' recomputed chi2dXY / chi2dZPhi. The port equals the literal
 transcriptions `tests/cal_helix_reference.py` and `tests/merge_helices_reference.py` bit for bit, as the mpr port does
 (float32 values, the double steps in float64, no fused multiply-add, chained divisions kept as written, libstdc++
@@ -164,6 +180,9 @@ one digi axis per file, so fewer shapes compile).
 `KalSeedFilter` (CalSeedFit) is the response layer, as for the tpr and mpr paths: its cuts on the merged seeds'
 helix quantities, times a pass factor per path from the development files (both shipped responses, draw keys 600+).
 
+The validation below is on the v13_41 port and the stored v13_41 seeds; the v13_52_00 port is pending its rerun
+(the t0 of every seed and some refined circles change).
+
 Validation on the production CE files (Offline v13_41, OnSpill), with `deltafinder=True`; development files 1-5
 (14,052 events) and held-out files 6-10 (13,992), the split and the rule (time-cluster and helix stages equal to stock,
 every path within 2 % / 2 sigma) declared before the held-out read:
@@ -181,6 +200,30 @@ t0: De 3,312, Ue 2,260 seeds; the float32 port gives stock's t0 rounded to float
 (1.0117056584) the double t0 is one bit off in 9 % of the seeds; at 1 T every t0 differs (up to 2e-5 ns). In events
 where every time peak has fewer straw hits than the paths' TimeClusterFilter minimum, stock never runs the finder
 (the filter stops the path first), so no seeds are stored; the decisions do not depend on it.
+
+
+### Hit ratio and TrackerStatus
+
+`HelixFilter`'s hit ratio is the helix's straw-hit count over the expected faces. Since Offline #2035 (in v13_52_00,
+SimJob MDC2025bj) `HelixTool` counts each face crossing with its live fraction: the panel the helix crosses, the
+nearest straw of each layer around the crossing, and the share of them with signal in `TrackerStatus` (none of
+Absent, NoWire, NoHV, NoLV, NoGas, LowGasGain, NoHVPreamp, NoCalPreamp, Disabled; not suppressed). The filters
+(`paths._check_helix`) apply the hit-ratio cut last and skip it when `minHitRatio <= 0`.
+
+`helix.hit_ratio` is the port (transcription `tests/helix_tool_reference.py`), used by `helix.py`, `mpr.py` and
+`calhelix.py` (and so the tpr and apr ports, which merge through it). The live table is an input, a boolean per
+straw (20,736, unique straw order). By default `Chain` takes it from the conditions it already loads: the dumper's
+`dead` flag is stock's own predicate (`TrackerStatus::noSignal || suppress` of the job's TrackerStatus), so the
+default follows the replayed job without a DB query. `Chain(tracker_live=...)` overrides it, e.g. with
+`helix.live_from_config` (the `Status` rows of `ProditionsService.trackerStatus`: StrawId, mask level, status names or
+bits; a `none` mask, like `tracker`, applies to every straw) or `helix.read_status_tables` (the DB tables as text:
+TrkPlaneStatus, TrkPanelStatus, TrkStrawStatusLong, TrkStrawStatusShort; quoted fields and extra columns are
+accepted, the first two columns are read). With every straw live every live fraction is 1 and the ratio is the
+nominal one, bit for bit. As `HelixTool` reads the nominal tracker (`GeomHandle<Tracker>`), `helix.live_geometry`
+takes the straws from `helix.nominal_straws` (TrackerMaker's placement with the tracker_v7 parameters, checked against
+the shipped nominal panels); aligned conditions are accepted within the face-z tolerance (5 mm). With a dead straw,
+the seeds carry `hitratio_live`, and the paths read it when the path's settings have `useTrackerStatus` (every
+HelixFilter of v8_16_00).
 
 ### Time clusters of the tpr paths (TimeClusterFinder)
 
@@ -235,22 +278,30 @@ the GPU rate is not measured. The KalSeedFilter stage stays the response layer.
 ### Helices of the tpr paths (RobustHelixFinder)
 
 With `Chain(tpr_helix=True)` (which needs `deltafinder=True`; the one-call path only) the tpr paths take their helices
-from `rhelix.py`, the port of `RobustHelixFinder` (Offline v13_41_01, TrkPatRec, with TrkReco `RobustHelixFit`), the
-menu's `TrigHelixFinder` and `TrigHelixFinderUe`, and of `MergeHelices` (`TrigHelixMergerDe` / `Ue`). Per time
-cluster it follows the stock module: the face-ordered hits (libstdc++ `std::sort` by panel), the hit prefilter (boost
-P² medians), the median circle fit over hit triplets (MedianCalculator's weighted medians), the phi-z init and fit,
+from `rhelix.py`, the port of TrkPatRec `RobustHelixFinder` (with TrkReco `RobustHelixFit`) at Offline v13_52_00
+(SimJob MDC2025bj), the menu's `TrigHelixFinder` and `TrigHelixFinderUe`, and of `MergeHelices` (`TrigHelixMergerDe`
+/ `Ue`). Per time cluster it follows the stock module: the face-ordered hits (libstdc++ `std::sort` by unique face,
+then unique panel), the hit prefilter (boost P² medians), the median circle fit over hit triplets (unique faces,
+MedianCalculator's weighted medians), the phi-z init and fit (a low-lambda pair skipped, not ending the scan),
 both helicities, the hit clean-up, `updateT0` (boost's weighted mean and variance, the calo cluster's time first) and
 `pickBestHelix`. Float where stock computes in float, double where it promotes, no fused multiply-add, and the float64
 divisions by a scalar made elementwise (XLA compiles them as reciprocal products, 1 ulp off).
 `tests/robust_helix_reference.py` is the literal transcription; the port equals it in both precisions.
 `MergeHelices` keeps a seed whose time cluster has a calorimeter cluster over an overlapping one without (`UseCalo`).
 
+Since v13_41_01 three RobustHelixFinder / RobustHelixFit rules changed (Offline#2128, #2135; the upstream PR reports
+about a quarter of the TPR helices changing): the hits of a face are contiguous (v13_41_01 sorted by panel alone, so
+a face's index range also covered the other face of its plane), the median fit compares global faces (v13_41_01 the
+face within a station) and fitFZ skips a pair below `fitFZMinLambda` instead of ending the scan over its partners.
+The comparisons below are of the v13_41_01 port against v13_41 stock; the v13_52_00 port against v13_52_00 stock
+replays is pending.
+
 Fixed capacities, flagged in `<path>:rhoverflow` (bits in `rhelix.py`): 96 selected hits per time cluster, 16 seeds
 per event.
 
-Against the stored stock seeds (1,500 CE and 1,500 cosmic events, stock time clusters as input; every field and hit
-list equal): the transcription equals stock on every finder seed (CE De 1,051, Ue 1,282; cosmic De 1,147, Ue
-1,225), the port equals the transcription in both precisions, and the merged seeds equal stock (CE 1,039 / 1,032,
+Against the stored v13_41 stock seeds (1,500 CE and 1,500 cosmic events, stock time clusters as input; every field
+and hit list equal): the v13_41_01 transcription equals stock on every finder seed (CE De 1,051, Ue 1,282; cosmic
+De 1,147, Ue 1,225), the port equals the transcription in both precisions, and the merged seeds equal stock (CE 1,039 / 1,032,
 cosmic 1,083 / 1,106).
 
 With the exact time clusters (`tc_calo=True`) the tpr HelixFilter stage equals stock in every event of the
@@ -289,34 +340,36 @@ measured with the compact helices.
 ### Time clusters of the apr paths (TZClusterFinder)
 
 With `Chain(tz=True)` (which needs `deltafinder=True` and the event's CaloDigis in the batch, as for cpr) the apr
-paths take their time clusters from `tzcluster.py`, the port of `TZClusterFinder` (Offline v13_41_01, CalPatRec), the
-menu's `TrigTZClusterFinder`. It reads the TrigFlagPH panel hits (it skips energy-selected hits flagged Noisy, Dead or
+paths take their time clusters from `tzcluster.py`, the port of CalPatRec `TZClusterFinder` at Offline v13_52_00
+(SimJob MDC2025bj), the menu's `TrigTZClusterFinder`. It reads the TrigFlagPH panel hits (it skips energy-selected hits flagged Noisy, Dead or
 Background) and the `CaloClusterFast` clusters of the calo stage. The stages run in the stock order: per-plane hit
 lists in descending time, chunks, combined chunks, recovered hits (LsqSums2 line fits, in float64), combined lines,
 proton counting, then the calo step, which attaches matching calo clusters (a second match copies the chunk) and
 recovers clusters around unmatched ones. The port equals the literal transcription `tests/tz_cluster_reference.py`
-(float32 where stock computes in float, libstdc++ `std::sort` with its ties, no fused multiply-add), which equals the
-stored stock TimeClusters, hit list in order, t0, nsh and calo cluster, in every event checked (1,500 CE and 1,500
-cosmic events, from the stored TrigFlagPH flags). `strawart.decode_time_clusters` reads the stored TimeClusters.
+(float32 where stock computes in float, libstdc++ `std::sort` with its ties, no fused multiply-add). Its v13_41_01
+form equalled the stored v13_41 stock TimeClusters, hit list in order, t0, nsh and calo cluster, in every event
+checked (1,500 CE and 1,500 cosmic events, from the stored TrigFlagPH flags); the check against v13_52_00 stock is
+pending. `strawart.decode_time_clusters` reads the stored TimeClusters.
 
 `TimeClusterFilter` reads `nStrawHits` and, with `requireCaloCluster`, the cluster's calo cluster (`apr_TC_calo`:
 minimum 15 straw hits, with a calo cluster). The other apr paths' time-cluster stage is the same filter without the
 calo requirement, so with `tz=True` it is exact too; their helix and track stages stay the approximation and the
 response layer.
 
-Two things are flagged instead of reproduced (aux arrays `<path>:tzoverflow` and `<path>:tzindet`):
-- fixed capacities: 64 chunks from the chunk step, 16 chunks appended by the calo step, 16 output clusters (the
-  production files reach 29, 3 and 8);
-- stale state: the calo recovery reuses the module's chunk record without resetting its energy selection, so a
-  recovered cluster counts as an electron cluster according to the last chunk stored before it, possibly in an earlier
-  event. `tzcluster.clusters` resolves that within a call whose events are consecutive in file order (`nrg_in`,
-  `nrg_out` carry it across calls). The chain's blocks may be sorted by hit count, so it calls the port with
-  `carry=False`: a recovery that needs an earlier event's value is flagged. On the production files every recovered
-  cluster was decided by its own event.
+Fixed capacities are flagged instead of reproduced (aux array `<path>:tzoverflow`): 64 chunks from the chunk step,
+16 chunks appended by the calo step, 16 output clusters (the production files reach 29, 3 and 8).
 
-Validation on the v13_41 menu replays of [Calorimeter paths](#calorimeter-paths) (CE files 1-5 development, 6-10 held-out;
-cosmic file 1 development, 2-3 held-out), the rule (the apr time-cluster stage equal to stock in every event, no
-discordant `apr_TC_calo` event) declared before the held-out read, both precisions:
+Since Offline#2116 (in v13_52_00) the calo recovery starts from a fully reset chunk record: a recovered cluster is an
+electron cluster (energy selection 1) whenever it has `clusterThresh` straw hits. Before, it kept the energy selection
+of the last chunk stored before it, possibly in an earlier event, which the port carried across events and flagged
+(`tzindet`) where unknown; that state and the flag are gone, and events are independent. Recovered clusters that
+v13_41_01 counted as proton clusters are now electron clusters, so the apr time-cluster stage can differ from the
+v13_41 replays below in events with such a recovery.
+
+Validation of the v13_41_01 port on the v13_41 menu replays of [Calorimeter paths](#calorimeter-paths) (CE files 1-5
+development, 6-10 held-out; cosmic file 1 development, 2-3 held-out), the rule (the apr time-cluster stage equal to
+stock in every event, no discordant `apr_TC_calo` event) declared before the held-out read, both precisions (the
+v13_52_00 port: the comparison with v13_52_00 stock replays is pending):
 
 | | CE development | CE held-out | cosmic development | cosmic held-out |
 |---|---|---|---|---|
@@ -324,7 +377,7 @@ discordant `apr_TC_calo` event) declared before the held-out read, both precisio
 | apr time-cluster stage (14 paths): events that differ from stock | 0 | 0 | 0 | 0 |
 | `apr_TC_calo` passes, stock / device | 7,676 / 7,676 | 7,709 / 7,709 | 3,790 / 3,790 | 7,558 / 7,558 |
 | `apr_TC_calo` discordant events | 0 | 0 | 0 | 0 |
-| flagged events (`tzoverflow`, `tzindet`) | 0 | 0 | 0 | 0 |
+| flagged events (`tzoverflow`, and the v13_41_01 port's `tzindet`) | 0 | 0 | 0 | 0 |
 
 A decide job with `tz=True` (and the cpr calo stage) takes 0.07-0.24 s per CE event and
 0.3-0.9 s per cosmic event on four CPU cores, compiles included; the GPU rate is not measured.
@@ -403,20 +456,21 @@ helices.
 
 ### Track fits (LoopHelixFit) and KalSeedFilter
 
-`kinkal.py` ports Mu2eKinKal's `LoopHelixFit` (Offline v13_41_01, KinKal v03_09_00) as `tests/kinkal_reference.py`
-transcribes it: the seed from the helix (goodHelix, charge, field at the helix centre), straw hits, straw crossings
-and the calo hit, the field domains (BFieldMap::rangeInTolerance with the Mau13 maps), the Kalman passes over the
-effect list (measurements, materials, domain walls) with FitState's lazy parameter / weight conversions, Cholesky
-with the Bunch-Kaufman fallback, CADSHU and BkgANNSHU (the SOFIE net with OpenBLAS's fused multiply-adds; its output
-is kept when subnormal, which XLA's CPU float division would flush to 0), the StrawXingUpdater, MatEnv's energy loss
-and scattering (hep-simkernels `fitmaterial`/`fitmaterial_jax`, run with this module's stock-exact arithmetic through
-their `ops` hook), the meta-iterations and the extension, goodFit, and KKFit::createSeed's KalSeed (every stored
-field). Stock doubles are float64 and stock floats float32 in either
-precision of the chain, the seeds' TrkT0 t0 included (in float32 the helix finders also return it as 32-bit words,
-`t0_bits`, which the fit lanes read); products are rounded on their own and divisions keep their quotients (XLA's fused
-multiply-adds and reciprocal rewrites are blocked, see the module docstring). XLA's CPU double sin, cos, atan2, log,
-pow, fmod and sqrt equal glibc's on the fits' arguments; exp (the fit probability, stored as a float) and acos (the
-straw 'range' path length, which the trigger settings do not reach: `err` bit 2) are XLA's.
+`kinkal.py` ports Mu2eKinKal's `LoopHelixFit` (Offline v13_52_00 (SimJob MDC2025bj), KinKal v3.10.0, the
+mu2e-trig-config v8_16_00 fit tables) as `tests/kinkal_reference.py` transcribes it: the seed from the helix
+(goodHelix, charge, field at the helix centre), straw hits, straw crossings and the calo hit, the field domains
+(BFieldMap::rangeInTolerance with the Mau13 maps), the Kalman passes over the effect list (measurements, materials,
+domain walls) with FitState's lazy parameter / weight conversions, Cholesky with the Bunch-Kaufman fallback, CADSHU
+and BkgANNSHU (the SOFIE net with OpenBLAS's fused multiply-adds; its output is kept when subnormal, which XLA's CPU
+float division would flush to 0), the StrawXingUpdater, MatEnv's energy loss and scattering (hep-simkernels
+`fitmaterial`/`fitmaterial_jax`, run with this module's stock-exact arithmetic through their `ops` hook), the
+meta-iterations and the extension, goodFit, and KKFit::createSeed's KalSeed (every stored field). Stock doubles are
+float64 and stock floats float32 in either precision of the chain, the seeds' TrkT0 t0 included (in float32 the helix
+finders also return it as 32-bit words, `t0_bits`, which the fit lanes read); products are rounded on their own and
+divisions keep their quotients (XLA's fused multiply-adds and reciprocal rewrites are blocked, see the module
+docstring). XLA's CPU double sin, cos, atan2, log, pow, fmod and sqrt equal glibc's on the fits' arguments; exp (the
+fit probability, stored as a float) and acos (the straw 'range' path length, which the trigger settings do not reach:
+`err` bit 2) are XLA's.
 
 `Chain(kalfit=True, kf_geometry=..., kf_maps=...)` (`decide --kalfit --kf-geometry --kf-maps`, or
 `TRIGGER_DEVICE_KALFIT=1` with `TRIGGER_KF_GEOM` / `TRIGGER_KF_MAPS` in the bench) fits the KalSeeds of the paths
@@ -435,32 +489,72 @@ on a map's last grid plane, the 'range' path, a loop past its cap, an untranscri
 word (copied into the KalSeed's) is the finders' constant word of a saved seed, and for RobustHelixFinder that word
 plus the circle / phi-z / helix convergence bits of its fit (`rhelix.py` returns them).
 
-Validation against stock (Offline v13_41_01 replays of the production menu, both precisions): the transcription
-equals the stored stock KalSeeds of all five instances, every field, on 10 CE and 3 cosmic files; the port equals the
-transcription lane by lane. In the chain, tpr, apr and cpr give stock's KalSeeds and decisions on CE files 1-10
-(18,490 TrigKSFDe, 18,167 + 17,658 TrigAprKSF / TrigAprUeKSF, 15,020 TrigCalSeedFitDe KalSeeds, 0 discordant events)
-and on cosmic samples, and the other paths are bit-identical with `kalfit` off. mpr is not yet validated: with the
-calo cluster, 3,712 of 3,758 KalSeeds on CE files 1-2 equal stock, before the `UseCalo` merge fix; the fit itself is
-exact on every mpr seed that equals stock's. Post-compile CPU rate of a chain with `kalfit` (4 cores, CE): 0.11-0.18 s
-per event for tpr, apr and cpr; compile takes 10-23 minutes per chain.
+Changes from the earlier reference (Offline v13_41_01, KinKal v3.9.0) that reach the trigger fit: the electron
+radiative loss of KinKal #236 with the ElectronBrehmsFraction of Offline
+[#2168](https://github.com/Mu2e/Offline/pull/2168) (0.03 -> 0.09277414; a menu with another release's fraction
+raises); `PiecewiseTrajectory::zTime` with `LoopHelix::zTime`'s iteration for the straw-hit and calo hints and goodFit
+(Offline [#2204](https://github.com/Mu2e/Offline/pull/2204)); `PiecewiseTrajectory::t0` with its fallback (KinKal
+#231; the KalSeed t0 segment); the LoopHelix z reference (0 in the fit: only the sign of a zero local z changes);
+KKFit::createSeed clearing ExtrapFailed / RangedOut ([#2084](https://github.com/Mu2e/Offline/pull/2084));
+KalSeedFilter's unsigned minNStrawHits and fitdirection check ([#2208](https://github.com/Mu2e/Offline/pull/2208));
+the per-straw `strawHalfPropVelocity` of Offline [#2112](https://github.com/Mu2e/Offline/pull/2112) (the hit lines'
+propagation speed). The piece search is libstdc++'s `std::lower_bound` bisection (KinKal #227) instead of a scan of
+all 264 slots. Not used by the trigger fit: extrapolation, the gradient covariance transport, calorimeter material
+(`AddCaloMaterial`, `ToCaloMaterial` [#2223](https://github.com/Mu2e/Offline/pull/2223): extrapolation only),
+TrackUpdaters and MaterialScale (default 1).
+
+One switch selects the reference the fit reproduces, with every release-dependent rule together
+(`kinkal.KINKAL_RELEASES`; `Fitter(..., kinkal_release=...)`, `TRIGGER_KF_KINKAL` in the chain, where an empty or
+unknown value raises): `v3.10.0` (the default) is Offline v13_52_00 (SimJob MDC2025bj) with KinKal v3.10.0, all the
+changes above; `v3.9.0` is Offline v13_41_01 with KinKal v3.9.0, for replays made with that release: the earlier
+radiative loss with ElectronBrehmsFraction 0.03, Mu2eKinKal::zTime's single step per piece, the front-piece t0 without
+fallback, no zref, the seed's ExtrapFailed / RangedOut bits kept, and KalSeedFilter's v13_41_01 configuration handling
+(minNStrawHits a truncated double, an unknown fitdirection cuts nothing). The per-straw `strawHalfPropVelocity` and
+StrawResponseMaker's length checks (drift resolution vectors, eBins and TOT tables) are configuration, the same code
+in both releases: they follow the menu in either mode. The switch covers the fit and KalSeedFilter only: the other
+chain stages (hit reconstruction, time clusters, helix finders, calorimeter) keep their own settings, the v13_52_00
+ports by default, so `TRIGGER_KF_KINKAL=v3.9.0` alone does not make a chain replay a v13_41_01 trigger.
+
+Validation against stock (Offline v13_41_01 replays of the production menu, both precisions, before the move to
+v13_52_00; the comparison with Offline v13_52_00 (SimJob MDC2025bj) replays, with the current default conditions
+(Sim_best v2_0, which includes #2112), is pending; the v3.9.0 mode against the v13_41_01 replays is pending too): the
+transcription equals the stored stock KalSeeds of all five instances, every field, on 10 CE and 3 cosmic files; the
+port equals the transcription lane by lane. In the chain, tpr, apr and cpr give stock's KalSeeds and decisions on CE
+files 1-10 (18,490 TrigKSFDe, 18,167 + 17,658 TrigAprKSF / TrigAprUeKSF, 15,020 TrigCalSeedFitDe KalSeeds, 0
+discordant events) and on cosmic samples, and the other paths are bit-identical with `kalfit` off. mpr is not yet
+validated: with the calo cluster, 3,712 of 3,758 KalSeeds on CE files 1-2 equal stock, before the `UseCalo` merge fix;
+the fit itself is exact on every mpr seed that equals stock's. Post-compile CPU rate of a chain with `kalfit` (4
+cores, CE): 0.11-0.18 s per event for tpr, apr and cpr; compile takes 10-23 minutes per chain.
 
 ### Calorimeter paths
 
-`calo.py` ports `CaloHitMakerFast` and `CaloClusterFast` (Offline v13_41: CaloDigi times in ticks, `CalCalib` from the
-configuration) and the calo filters; `calopaths.py` reads the paths from the menu (`PrescaleEvent`, the calo stage,
-the filter); `calorun.py` decides them on stock art files and compares them with the decisions and clusters stored
+`calo.py` ports `CaloHitMakerFast` and `CaloClusterFast` (Offline v13_52_00, SimJob MDC2025bj: CaloDigi times in ticks,
+`CalCalib` from the configuration) and the calo filters; `calopaths.py` reads the paths from the menu
+(`PrescaleEvent`, the calo stage, the filter); `calorun.py` decides them on stock art files and compares them with the decisions and clusters stored
 there. The geometry is built as Offline builds it (`calogeom.py`, from Offline's crystal file in `data/`). The port keeps
 the stock orders where they decide a result:
 
 - digis in (SiPM id, t0) order, hits per crystal in pulse creation order, float pulse averaging;
 - the cluster seeds sorted with libstdc++'s `std::sort` on stock's comparator itself (times within 1 ps compare by
-  crystal id, so it is not a strict weak order), the seed window found with stock's iterator scan, which never reaches
-  back to the first hit, and stock's used-hit sentinel (a hit whose index equals the number of selected hits counts as
-  used);
+  crystal id, so it is not a strict weak order), the seed window found with stock's iterator scan as
+  [Offline#2121](https://github.com/Mu2e/Offline/pull/2121) left it: used hits flagged in their own vector, and the
+  backward scan testing the hit before the window start, so it reaches the first hit (v13_41 had a used-hit sentinel
+  that also marked the hit whose index equals the number of selected hits, and a scan that never reached the first
+  hit);
 - clusters grown breadth first in stock's neighbour order (first ring, then second), members sorted by energy with
   `std::sort`, every sum in the stock order;
-- `CaloLikelihood`'s template projections and bin lookup as stock computes them, `CaloNNEval`'s MLP with sequential float
-  sums, `ClusterUtils`' moments.
+- `CaloLikelihood` as [Offline#2123](https://github.com/Mu2e/Offline/pull/2123) left it: template bins from
+  `TAxis::FindFixBin` (1-based, 1e-17 outside bins 1..N, fixed and variable bins), the radial slices projected over
+  x bins `FindFixBin(start)` .. `max(that, FindFixBin(start + step) - 1)` and normalised only when their area is
+  positive, the energy term from the cluster energy in the radial slices, the radial term counted once, and every
+  template checked for presence and class (v13_41 had 0-based bins, an energy term that was always 0 and the radial
+  term twice);
+- `CaloNNEval`'s MLP with sequential float sums, `ClusterUtils`' moments.
+
+The validation below is that of the v13_41_01 port against v13_41 stock. The v13_52_00 scan keeps hits that v13_41
+lost (stock's PR reports more CE events with a fast cluster of at least 80 MeV), and the v13_52_00 likelihood
+changes the `calo_photon` decisions, so clusters and the calo path decisions change; the port is to be validated
+again against v13_52_00 (MDC2025bj) replays.
 
 On the production CE files (Offline v13_41, OnSpill; development 14,052 events, held-out 13,992), the device clusters
 equal the stored stock clusters in every field and the 11 paths have no discordant event, in both precisions.
@@ -476,14 +570,14 @@ v13_41 menu replayed in stock on other digis, with the device deciding the same 
   held-out 6-10: no discordant event; `calo_N0Source` passes 4,693 / 4,670 events, `minBias_CDCount` none (every CE
   event has fewer than its 200 calo digis).
 
-**Inputs from the calorimeter fast simulation.** The stage reads CaloDigis as the v13_41 `CaloDigiMaker` writes them
+**Inputs from the calorimeter fast simulation.** The stage reads CaloDigis as the `CaloDigiMaker` writes them
 (SiPM id, `t0` in 5 ns ticks, waveform, peak position). It does not read the clusters of the calofastsim device chain
 (`calofastsim.device_chain`): those come from the offline reconstruction (template fit, `CaloClusterMaker`), which the
 trigger does not run. To run on simulated events, the stage takes the chain's digis:
 - only the chain's `"waveform"` digi response makes digis; the default `"parametric"` response draws hits and makes
   none;
-- the chain's digis follow the earlier `CaloDigiMaker` (`t0` in ns), and the device chain's digi dictionary has no
-  peak position (the host `digi.extract_digis` has it). The stage needs `t0` in ticks and the peak position.
+- the chain's digis carry `t0` in ticks (as `CaloDigiMaker` at v13_52_00), but the device chain's digi dictionary
+  has no peak position (the host `digi.extract_digis` has it), which the stage needs.
 
 The per-entrant shower library (`calofastsim.showers.entrants`) replaces the chain's shower draw; digitisation and
 everything after it stay the same. When it becomes the device default, the calo stage does not change, but its

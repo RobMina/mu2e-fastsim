@@ -1,4 +1,5 @@
-"""Stock calorimeter waveform, noise and ADC digitisation (Offline CaloMC/src/CaloDigiMaker_module.cc).
+"""Stock calorimeter waveform, noise and ADC digitisation (Offline v13_52_00, SimJob MDC2025bj:
+CaloMC/src/CaloDigiMaker_module.cc).
 
 Works on the active readouts only: one waveform row per (event, SiPM) that has photoelectrons. The waveform build,
 noise addition, ADC conversion and peak search run in NumPy or JAX (``backend="jax"``; JAX needs x64 enabled for the
@@ -7,9 +8,11 @@ double-precision waveform). Variable-length digi lists are gathered on the host.
 Exactness: with noise off the arithmetic follows the source types (float32 PE-time shift, double waveform, ``int``
 truncation). Summation order of the double waveform may differ from the source at roundoff level, which can flip a
 truncated ADC count when a sample lies within ~1e-12 of an integer. With noise on the source draws CLHEP uniforms;
-here the noise offsets come from the caller's generator, so only distributions can agree. Noise segments come
-from the stored noise histogram (``generate: false``); the generated-noise cache is not implemented. Off spill,
-set ``DigiConfig.event_length`` (the waveform then spans the event length, as in the source).
+here the noise offsets come from the caller's generator, so only distributions can agree. As in v13_52_00, the
+sampling period is ``CaloConst::_digitizationPeriod`` (a double, ``DigiConfig.digi_sampling``), so the start-sample and
+waveform-size divisions are in double, and a digi's ``t0`` is in digitizer clock ticks (Offline#2022, #2029). Noise
+segments come from the stored noise histogram (``generate: false``); the generated-noise cache is not implemented.
+Off spill, set ``DigiConfig.event_length`` (the waveform then spans the event length, as in the source).
 """
 from __future__ import annotations
 
@@ -24,7 +27,7 @@ from .pulse import N_STEPS, PulseCache
 class DigiConfig:
     digitization_start: float = 450.0
     digitization_end: float = 1795.0
-    digi_sampling: float = 5.0
+    digi_sampling: float = 5.0                      # CaloConst::_digitizationPeriod (double), no longer a parameter
     buffer_digi: int = 16
     n_bits: int = 12
     min_peak_adc: int = 16
@@ -35,20 +38,36 @@ class DigiConfig:
 
     @property
     def start_time_buffer(self):
-        return np.float32(self.digi_sampling * self.buffer_digi)
+        """``startTimeBuffer_``: float, from the double period times bufferDigi."""
+        return np.float32(float(self.digi_sampling) * self.buffer_digi)
 
     @property
     def waveform_size(self):
-        """Samples per waveform: float arithmetic on spill, double with the event length off spill."""
+        """Samples per waveform: the float window (on spill) or the double one (off spill, from the event length),
+        divided by the double period."""
         if self.event_length is None:
-            return int(np.float32((np.float32(self.digitization_end) - np.float32(self.digitization_start)
-                                   + self.start_time_buffer)) / np.float32(self.digi_sampling))
+            return int(float(np.float32((np.float32(self.digitization_end) - np.float32(self.digitization_start)
+                                         + self.start_time_buffer))) / float(self.digi_sampling))
         return int((float(self.event_length) - float(np.float32(self.digitization_start))
-                    + float(self.start_time_buffer)) / float(np.float32(self.digi_sampling)))
+                    + float(self.start_time_buffer)) / float(self.digi_sampling))
+
+    def t0_offset(self, marker):
+        """Ticks between a waveform sample and the digi ``t0``: ``std::lround`` of the float
+        ``digitizationStart - timeFromProtonsToDRMarker - startTimeBuffer`` over the double period."""
+        f = np.float32
+        x = (f(f(self.digitization_start) - np.asarray(marker, f)) - self.start_time_buffer).astype(np.float64)
+        return lround(x / float(self.digi_sampling))
 
     @property
     def max_adc(self):
         return (1 << self.n_bits) - 1
+
+
+def lround(x):
+    """C ``std::lround`` of doubles (halves away from zero), exactly: ``x - trunc(x)`` is exact."""
+    x = np.asarray(x, np.float64)
+    r = np.trunc(x)
+    return (r + np.where(np.abs(x - r) >= 0.5, np.sign(x), 0.0)).astype(np.int64)
 
 
 def _xp(backend):
@@ -87,14 +106,15 @@ def build_waveforms(row, time32, scale, n_rows, pulse: PulseCache, cfg: DigiConf
 
     ``row`` maps each PE (or PE group) to its waveform row, ``time32`` comes from :func:`sample_times`, ``scale`` is
     ADCPerMeV/pePerMeV of that row's SiPM (float32 division) and ``weight`` an optional PE multiplicity.
-    The source's ``unsigned(time/digiSampling)`` truncates toward zero, so a PE with ``-digiSampling < t < 0`` still
-    starts at sample 0 (with its fractional phase); PEs at ``t <= -digiSampling`` wrap to a huge start and add nothing.
+    The source's ``unsigned(time/_digitizationPeriod)`` (double division) truncates toward zero, so a PE with
+    ``-digiSampling < t < 0`` still starts at sample 0 (with its fractional phase); PEs at ``t <= -digiSampling`` wrap
+    to a huge start and add nothing.
     PEs sharing row, start sample and fine phase add the same pulse, so they are merged with summed weights first.
     """
     xp = _xp(backend)
     size = cfg.waveform_size
     time32 = np.asarray(time32, dtype=np.float32)
-    start = np.trunc(time32 / np.float32(cfg.digi_sampling)).astype(np.int64)
+    start = np.trunc(time32.astype(np.float64) / float(cfg.digi_sampling)).astype(np.int64)
     keep = start >= 0
     row, time32, start = np.asarray(row)[keep], time32[keep], start[keep]
     w = np.ones(time32.shape) if weight is None else np.asarray(weight, dtype=np.float64)[keep]
@@ -208,9 +228,10 @@ def _cummin_reverse(xp, a):
 def extract_digis(waveform, wf, first, run_end, cfg: DigiConfig, row_marker=None):
     """Gather digis on the host: merge peaks whose buffered start overlaps the previous stop, then cut samples.
 
-    Returns a dict with ``row``, ``t0``, ``peakpos``, ``offsets`` and flat ``samples`` (``int(waveform)`` clipped
-    to the ADC range, without pedestal subtraction, as stored by the source). ``row_marker`` is the per-row
-    timeFromProtonsToDRMarker (default from ``cfg``). No accepted peaks gives empty int64 arrays and offsets [0].
+    Returns a dict with ``row``, ``t0`` (digitizer clock ticks), ``peakpos``, ``offsets`` and flat ``samples``
+    (``int(waveform)`` clipped to the ADC range, without pedestal subtraction, as stored by the source).
+    ``row_marker`` is the per-row timeFromProtonsToDRMarker (default from ``cfg``). No accepted peaks gives empty int64
+    arrays and offsets [0].
     """
     waveform = np.asarray(waveform)
     first = np.asarray(first)
@@ -229,15 +250,14 @@ def extract_digis(waveform, wf, first, run_end, cfg: DigiConfig, row_marker=None
     f = np.float32
     marker = (np.full(waveform.shape[0], cfg.time_from_protons_to_dr_marker, f) if row_marker is None
               else np.asarray(row_marker, f))[row]
-    t0 = np.trunc(g_start.astype(f) * f(cfg.digi_sampling) + f(cfg.digitization_start)
-                  - marker - cfg.start_time_buffer).astype(np.int64)
+    t0 = g_start.astype(np.int64) + cfg.t0_offset(marker)
     length = g_stop - g_start
     offsets = np.r_[0, np.cumsum(length)].astype(np.int64)
     member = np.repeat(np.arange(row.size), length)
     local = np.arange(offsets[-1]) - offsets[:-1][member]
     samples = np.minimum(np.trunc(waveform[row[member], g_start[member] + local]), cfg.max_adc).astype(np.int64)
-    ok = (t0[member].astype(f) + local.astype(f) * f(cfg.digi_sampling) + marker[member]
-          >= f(cfg.digitization_start))
+    ok = ((t0[member] + local).astype(np.float64) * float(cfg.digi_sampling) + marker[member].astype(np.float64)
+          >= float(f(cfg.digitization_start)))
     peakpos = _peak_positions(samples, ok, member, local, offsets, row.size)
     return {"row": row, "t0": t0, "peakpos": peakpos, "offsets": offsets, "samples": samples}
 

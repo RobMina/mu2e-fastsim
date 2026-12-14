@@ -474,6 +474,33 @@ def test_chain_apr_helix_needs_tz():
                     deltafinder=True, apr_helix=True)
 
 
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_apr_dead_straws_change_the_live_hit_ratio_and_the_filter(precision):
+    """Offline#2035 on the exact apr path (Offline v13_52_00 HelixFilter weights the hit ratio by the live straws with
+    useTrackerStatus, which mu2e-trig-config v8_16_00 sets): dead planes (every straw of planes 8-27) through
+    helix.faces / live_geometry give the merged AgnosticHelixFinder seeds a `hitratio_live` above the nominal ratio
+    where the helix crosses them, with the seeds and the nominal ratio unchanged, and a HelixFilter decision that
+    useTrackerStatus flips (tests/test_trigger_device.py::_live_ratio_flips_the_filter)."""
+    jax = pytest.importorskip("jax")
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_trigger_device import _live_ratio_flips_the_filter
+    from trigger.device import aprhelix, helix
+    ft = np.float64 if precision == "float64" else np.float32
+    ph, tc, cl = _arrays(_events(), ft)
+    s, ms = aprhelix.settings(AHF), aprhelix.merge_settings(MERGER)
+    jax.config.update("jax_enable_x64", precision == "float64")     # after the imports: some modules enable x64
+    g = helix.TRACKER_GEOM                               # HelixTool's face z on the nominal tracker (as helix.face_z)
+    fz = np.array([[np.float32((helix.nominal_straw_z(g, p, f, 0) + helix.nominal_straw_z(g, p, f, 1)) / 2.)
+                    for f in (0, 1)] for p in range(36)]).ravel().astype(np.float64)
+    live = np.ones((36, 6, 96), bool)
+    live[8:28] = False
+    sd, _ = jax.jit(lambda p, t, c: aprhelix.helices(p, t, c, s, K=6, NH=96, M=3, LC=12, B=4))(ph, tc, cl)
+    nom = jax.device_get(aprhelix.merge(sd, H, ms, helix.faces(fz)))
+    dead = jax.device_get(aprhelix.merge(sd, H, ms, helix.faces(fz, helix.live_geometry(None, live.ravel()))))
+    seeds, raised = _live_ratio_flips_the_filter(nom, dead)
+    assert seeds >= 5 and raised >= 1, (seeds, raised)
+
+
 def test_entry_points_can_run_the_exact_apr_finder(tmp_path, monkeypatch):
     """Menus with the Run 1A AgnosticHelixFinder options need the exact finder: run.py decide (--apr-helix --tz
     --deltafinder), the bench (TRIGGER_DEVICE_APR_HELIX / _TZ / _DELTAFINDER) and centuple trigger (--exact-apr) build

@@ -82,17 +82,18 @@ def check_hs(cfg):
         check_helix_cuts(cfg.get(side, {}))
 
 
-def check_ks(cfg):
+def check_ks(cfg, unknown_direction=False):
     """KalSeedFilter settings either device KalSeedFilter applies (the response layer, `kalseed_pass`, and the kalfit
     port, kinkal.filter_settings): the keys, the fit direction names (Offline #2208: an unknown fitdirection is a
-    configuration error in stock), no noFilter / momSurface, no stereo or plane counts, the default seedFitFlag."""
+    configuration error in stock; unknown_direction=True accepts it, as the kalfit port's KinKal v3.9.0 / Offline
+    v13_41_01 mode does), no noFilter / momSurface, no stereo or plane counts, the default seedFitFlag."""
     _unknown(cfg, KS_KEYS, "KalSeedFilter")
     bad = []
     if cfg.get("noFilter", False) or "momSurface" in cfg:
         bad.append("noFilter or momSurface")
     for c in cfg.get("KalSeedCuts", []):
         _unknown(c, KS_CUTS, "KalSeedFilter cut set")
-        if "fitdirection" in c and c["fitdirection"] not in FIT_DIRECTIONS:
+        if "fitdirection" in c and c["fitdirection"] not in FIT_DIRECTIONS and not unknown_direction:
             raise ValueError(f"KalSeedFilter: unknown fitdirection {c['fitdirection']!r} (Offline #2208)")
         if int(c.get("minNStereo", 0)) > 0 or int(c.get("minNPlanes", 0)) > 0 \
                 or list(c.get("seedFitFlag", ["SeedOK"])) != ["SeedOK"]:
@@ -154,7 +155,9 @@ def _check_helix(h, cut, helicity):
         (h["d0"] <= g("maxD0", 1e30)) & (h["d0"] >= g("minD0", -1e30)) & \
         (jnp.abs(h["lambda"]) <= g("maxAbsLambda", 1e30)) & (jnp.abs(h["lambda"]) >= g("minAbsLambda", 0)) & \
         (h["nloops"] <= g("maxNLoops", 1e30)) & (h["nloops"] >= g("minNLoops", 0)) & \
-        (h["p"] >= g("minMomentum", 0)) & (h["p"] <= g("maxMomentum", 1e30)) & (h["hitratio"] >= g("minHitRatio", 0))
+        (h["p"] >= g("minMomentum", 0)) & (h["p"] <= g("maxMomentum", 1e30))
+    if g("minHitRatio", 0) > 0:                 # last, and only for a positive cut (Offline v13_52_00, #2035)
+        ok &= h["hitratio"] >= g("minHitRatio", 0)
     return ok
 
 
@@ -164,7 +167,10 @@ def helix_pass(h, cfg):
     HelixFilter::checkHelixFromHelicity sends a helix to the cut set whose helicity it has; a cut set records its
     helicity only when it is configured, so the helices of an unconfigured helicity match neither set and fail
     (they do not reach checkHelix's `configured: false` pass). Example: the De helix paths configure only the
-    positive helicity, and the finder also fits negative-helicity helices (an RPC e+ going downstream)."""
+    positive helicity, and the finder also fits negative-helicity helices (an RPC e+ going downstream). With
+    useTrackerStatus the hit ratio is the live-straw one (`hitratio_live`, present when the chain has dead straws)."""
+    if cfg.get("useTrackerStatus", False) and "hitratio_live" in h:   # HelixTool with the TrackerStatus (#2035)
+        h = {**h, "hitratio": h["hitratio_live"]}
     pc, nc = cfg["posHelicitySelection"], cfg["negHelicitySelection"]
     pos = _check_helix(h, pc, 1.0) & bool(pc.get("configured", False))
     neg = _check_helix(h, nc, -1.0) & bool(nc.get("configured", False))

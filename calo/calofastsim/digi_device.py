@@ -31,10 +31,9 @@ def _kernel(pulse: PulseCache, cfg: DigiConfig, n_pe, n_rows, noise_size):
     size = cfg.waveform_size
     vec = jnp.asarray(pulse.pulse_vec)
     nshape = pulse.n_bin_shape
-    f32 = jnp.float32
 
     def run(row, time32, weight, noise_wf, pedestal, key, add_noise):
-        start = jnp.trunc(time32 / f32(cfg.digi_sampling)).astype(jnp.int64)
+        start = jnp.trunc(time32.astype(jnp.float64) / float(cfg.digi_sampling)).astype(jnp.int64)
         keep = start >= 0
         q = jnp.trunc(time32.astype(jnp.float64) / pulse.digi_step).astype(jnp.int64)
         first = N_STEPS - jnp.fmod(q, N_STEPS)

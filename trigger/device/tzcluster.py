@@ -1,4 +1,5 @@
-"""TZClusterFinder (CalPatRec), Offline v13_41_01, on the device: the time clusters of the apr paths.
+"""TZClusterFinder (CalPatRec), Offline v13_52_00 (SimJob MDC2025bj), on the device: the time clusters of the apr
+paths.
 
 A port of the stock module per event, with the stock arithmetic, as the literal transcription
 tests/tz_cluster_reference.py writes it (radSelect 0, doRefine 0, no timeout):
@@ -16,15 +17,11 @@ tests/tz_cluster_reference.py writes it (radSelect 0, doRefine 0, no timeout):
 - combineChunks, recoverHits (hit by hit: each recovered hit moves a fit) and combineLines are while / fori loops on
   the chunk slots, chunk order kept as a list of slots (erase shifts it);
 - checkCaloClusters walks the calo clusters in order: a second match appends a copy of the chunk (the copies are not
-  revisited, `nchunks` is fixed), an unmatched cluster may append a recovered chunk.
-
-The stale `_chunkInfo` state: the recovery pushes the module's reused `_chunkInfo`, whose `nrgSelection` nobody
-resets. It holds the energy selection of the last chunk saved by chunkHits or copied by a second calo match, in this
-event or an earlier one in file order; a recovered chunk is an electron cluster only if that is 1. Each event's own
-last assignment does not depend on the incoming value, so the port resolves it per batch: the events of a call are
-taken as consecutive in file order, `nrg_in` is the value entering the first one (-1: unknown), the value entering
-each later event is the last assignment before it, and `nrg_out` is the value after the last event (pass it to the
-next call). A recovered chunk that needs an unknown value is flagged in `indeterminate` (and is not an electron).
+  revisited, `nchunks` is fixed), an unmatched cluster may append a recovered chunk. The recovered chunk starts from a
+  fully reset chunkInfo (Offline#2116): its energy selection is 1 (it holds only energy-selected hits), so it is an
+  electron cluster whenever it has clusterThresh straw hits. Its z range and averages (also set since #2116) are read
+  by nothing after the calo step; the output reads its hits, straw-hit count, fit y0 and calo cluster. Events are
+  independent (no state crosses events).
 
 Fixed capacities (all counted in `overflow`, bits: 1 chunk slots, 2 appended-chunk slots, 4 output slots, 8 a sort
 that would fall back to heap sort): K_CHUNKS chunks made by chunkHits, A_APPEND chunks appended by the calo step,
@@ -149,7 +146,7 @@ def _event(h, c, s, K, A):
 
     # chunkHits: the walk (memberships, counts, z range); the sums follow in member order
     def seed(q, st):
-        used, own, rnk, nh, ns, nrg, zmin, zmax, nch, last, nsave = st
+        used, own, rnk, nh, ns, nrg, zmin, zmax, nch, nsave = st
         go = ~used[q]
         end = blk_end[jnp.maximum(wpl[q] - s["sep"], 0)]
         cand = (g > q) & (g < end) & ~used & (we == we[q]) & (jnp.abs(wt - wt[q]) < s["win"])
@@ -168,12 +165,12 @@ def _event(h, c, s, K, A):
         zmin = zmin.at[k].set(jnp.min(jnp.where(mem, wz, _BIG)), mode="drop")
         zmax = zmax.at[k].set(jnp.max(jnp.where(mem, wz, -_BIG)), mode="drop")
         return (used | (mem & save), own, rnk, nh, ns, nrg, zmin, zmax, nch + ok.astype(I32),
-                jnp.where(save, we[q], last), nsave + save.astype(I32))
+                nsave + save.astype(I32))
 
     zK = jnp.zeros(K, I32)
     st = (jnp.zeros(H, bool), jnp.full(H, -1, I32), jnp.zeros(H, I32), zK, zK, zK, jnp.zeros(K, F32),
-          jnp.zeros(K, F32), I32(0), I32(-1), I32(0))
-    used, own, rnk, nh, ns, nrg, zmin, zmax, nch, last, nsave = jax.lax.fori_loop(0, nsel, seed, st)
+          jnp.zeros(K, F32), I32(0), I32(0))
+    used, own, rnk, nh, ns, nrg, zmin, zmax, nch, nsave = jax.lax.fori_loop(0, nsel, seed, st)
     ovf = ovf | _bit(nsave > K, OVF_CHUNKS)
 
     tab = jnp.zeros(K * H + 1, I32).at[jnp.where(own >= 0, own * H + rnk, K * H)].set(g, mode="drop")[:K * H]
@@ -310,11 +307,9 @@ def _event(h, c, s, K, A):
     # checkCaloClusters
     akind, asrc, acalo, anrg, ans = (jnp.zeros(A, I32) for _ in range(5))
     arec = jnp.zeros((A, H), bool)
-    assigned = nsave > 0
-    stale = last
 
     def calo_step(i, st):
-        calo, akind, asrc, acalo, anrg, ans, arec, nA, assigned, stale, ovf = st
+        calo, akind, asrc, acalo, anrg, ans, arec, nA, ovf = st
         okc = c["valid"][i] & ~(c["energy"][i] < s["mine"]) & ~(c["size"][i] < s["minsize"])
         cct = _f(c["time"][i]) + s["toff"]
         y0f = _f(y0[sa])
@@ -328,9 +323,6 @@ def _event(h, c, s, K, A):
         anrg = anrg.at[dd].set(ch["nrg"][sa], mode="drop")
         ans = ans.at[dd].set(ch["ns"][sa], mode="drop")
         nd = jnp.sum(dup).astype(I32)
-        lastd = K - 1 - _argmax(dup[::-1])
-        stale = jnp.where(nd > 0, ch["nrg"][sa[lastd]], stale)
-        assigned = assigned | (nd > 0)
         calo = calo.at[jnp.where(match & (calo[sa] == -1), sa, K)].set(i, mode="drop")
         nA = nA + nd
         rm = hv & ~bkg & (esel == 1) & (jnp.abs(t - cct) < s["dtmax"])
@@ -339,16 +331,16 @@ def _event(h, c, s, K, A):
         k = jnp.where(push & (nA < A), nA, A)
         akind = akind.at[k].set(2, mode="drop")
         acalo = acalo.at[k].set(i, mode="drop")
-        anrg = anrg.at[k].set(jnp.where(assigned, stale, -2), mode="drop")
+        anrg = anrg.at[k].set(1, mode="drop")                 # the reset chunk's nrgSelection (Offline#2116)
         ans = ans.at[k].set(nsr, mode="drop")
         arec = arec.at[k].set(rm, mode="drop")
         nA = nA + push.astype(I32)
-        return calo, akind, asrc, acalo, anrg, ans, arec, nA, assigned, stale, ovf
+        return calo, akind, asrc, acalo, anrg, ans, arec, nA, ovf
 
-    st = (calo, akind, asrc, acalo, anrg, ans, arec, I32(0), assigned, stale, ovf)
+    st = (calo, akind, asrc, acalo, anrg, ans, arec, I32(0), ovf)
     if s["usecc"]:
         st = jax.lax.fori_loop(0, C, calo_step, st)
-    calo, akind, asrc, acalo, anrg, ans, arec, nA, assigned, stale, ovf = st
+    calo, akind, asrc, acalo, anrg, ans, arec, nA, ovf = st
     ovf = ovf | _bit(nA > A, OVF_APPEND)
 
     # the recovered chunks' fits, in collection order
@@ -369,24 +361,15 @@ def _event(h, c, s, K, A):
     hrnk = jnp.zeros(H + 1, I32).at[jnp.where(wv, walk, H)].set(rnk, mode="drop")[:H]
     return {"order": order, "n": n, "nrg": ch["nrg"], "ns": ch["ns"], "y0": y0, "calo": calo, "hown": hown,
             "hrnk": hrnk, "akind": akind, "asrc": asrc, "acalo": acalo, "anrg": anrg, "ans": ans, "arec": arec,
-            "arnk": arnk, "at0": at0, "nA": jnp.minimum(nA, A), "assigned": assigned, "stale": stale, "n_p": n_p,
-            "ovf": ovf}
+            "arnk": arnk, "at0": at0, "nA": jnp.minimum(nA, A), "n_p": n_p, "ovf": ovf}
 
 
-def _outputs(r, nrg_in, s, KO, carry=True):
+def _outputs(r, s, KO):
     E, K = r["order"].shape
     A, H = r["arec"].shape[1:]
-    idx = jnp.arange(E, dtype=I32)
-    li = jax.lax.cummax(jnp.where(r["assigned"], idx, -1), axis=0)
-    prev = jnp.concatenate([jnp.full(1, -1, I32), li[:-1]])
-    if not carry:                    # every event starts from nrg_in (events not consecutive in file order)
-        prev = jnp.full(E, -1, I32)
-    inc = jnp.where(prev >= 0, r["stale"][jnp.maximum(prev, 0)], jnp.asarray(nrg_in, I32))
-    nrg_out = jnp.where(li[-1] >= 0, r["stale"][jnp.maximum(li[-1], 0)], jnp.asarray(nrg_in, I32))
     pa_ = jnp.arange(A, dtype=I32)[None, :]
     live_a = pa_ < r["nA"][:, None]
-    anrg = jnp.where(r["anrg"] == -2, inc[:, None], r["anrg"])
-    indet = jnp.sum(live_a & (r["akind"] == 2) & (anrg == -1) & (r["ans"] >= s["cthr"]), axis=1).astype(I32)
+    anrg = r["anrg"]
 
     # entries: the chunks in order, then the appended ones; electrons are nrg 1 with clusterThresh straw hits
     P = jnp.arange(K, dtype=I32)[None, :]
@@ -425,28 +408,23 @@ def _outputs(r, nrg_in, s, KO, carry=True):
     ovf = r["ovf"] | _bit(nout > KO, OVF_SLOTS)
     return {"valid": valid, "nsh": jnp.where(valid, take(e_ns, ent) & 0xFFFF, 0),
             "t0": jnp.where(valid, take(e_t0, ent), 0.0), "calo": jnp.where(valid, take(e_calo, ent), -1),
-            "members": members, "rank": rank, "order": order, "n_e": n_e, "n_p": r["n_p"], "overflow": ovf,
-            "indeterminate": indet, "nrg_out": nrg_out}
+            "members": members, "rank": rank, "order": order, "n_e": n_e, "n_p": r["n_p"], "overflow": ovf}
 
 
-def clusters(ph, cl, s, nrg_in=-1, K=K_SLOTS, KC=K_CHUNKS, A=A_APPEND, carry=True):
+def clusters(ph, cl, s, K=K_SLOTS, KC=K_CHUNKS, A=A_APPEND):
     """Panel hits ph [E, H] (valid, time, timevar, z, ncombo, plane, flag; stock collection order) and calo clusters
-    cl [E, C] (valid, energy, size, time; stock order) of consecutive events in file order -> the electron time
+    cl [E, C] (valid, energy, size, time; stock order) of events in any order -> the electron time
     clusters in K slots: valid [E, K], nsh, t0 (y0 of the cluster fit), calo (cluster index or -1), members
     [E, K, H], rank [E, K, H] (position of the hit in the cluster's stock hit list, -1 if not a member), order
     [E, K, H] (the member hit indices in stock order, then -1); n_e [E] (IntensityInfoTimeCluster electron, the
-    number of electron clusters), n_p [E] (proton), overflow [E] (bits in the module docstring), indeterminate [E]
-    (recovered chunks whose stale energy selection is unknown) and nrg_out (the stale value after the last event).
-    `nrg_in` is the stale value entering the first event (-1: unknown). With carry=False every event starts from
-    `nrg_in` (for blocks whose events are not consecutive in file order, e.g. hit-sorted): a recovered chunk that
-    would need an earlier event's value is then flagged in `indeterminate` instead."""
+    number of electron clusters), n_p [E] (proton) and overflow [E] (bits in the module docstring)."""
     ft = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
     with strict(ph["plane"]):
         h = {k: ph[k] for k in ("valid", "time", "timevar", "z", "ncombo", "plane", "flag")}
         c = {"valid": cl["valid"], "energy": _f(cl["energy"]), "size": jnp.asarray(cl["size"]).astype(I32),
              "time": _f(cl["time"])}
         r = jax.vmap(lambda hh, cc: _event(hh, cc, s, KC, A))(h, c)
-        out = _outputs(r, nrg_in, s, K, carry)
+        out = _outputs(r, s, K)
     conv = lambda v: v.astype(ft) if jnp.issubdtype(v.dtype, jnp.floating) else \
         (v.astype(I32) if v.dtype == I64 else v)
     return {k: conv(v) for k, v in out.items()}

@@ -85,7 +85,7 @@ class Chain:
     def __init__(self, cfg, cond, tc_mva_path, response=None, path_names=None, salt=20261107, debug=False,
                  precision="float64", compact=False, pairs=True, mpr=False, cpr=False, deltafinder=False, tz=False,
                  apr_helix=False, tpr_helix=False, tc_calo=False, tc_calo_mva_path=None, kalfit=False,
-                 kf_geometry=None, kf_maps=None):
+                 kf_geometry=None, kf_maps=None, tracker_live=None):
         if precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}")
         if tz and not deltafinder:
@@ -112,6 +112,15 @@ class Chain:
         self.dpaths = menu.device_paths(cfg, path_names)
         self.cond_dev, self.tot_bins = hits.device_conditions(cond)
         self.fz = helix.face_z(cond)
+        # TrackerStatus (HelixFilter useTrackerStatus): live [36 * 6 * 96] per unique straw, not noSignal / suppress.
+        # Default: the conditions' own TrackerStatus (StrawHitTableDumper's `dead` = noSignal || suppress, unique
+        # straw order); an explicit table (helix.live_from_config / read_status_tables) overrides it. With dead
+        # straws, the helix finders also give `hitratio_live` (HelixTool's face weights on the nominal straws), which
+        # the HelixFilters with useTrackerStatus cut on
+        if tracker_live is None:
+            tracker_live = np.asarray(cond["straw"]["dead"]) == 0
+        if not np.all(tracker_live):
+            self.fz = helix.faces(self.fz, helix.live_geometry(cond, tracker_live))
         self.net = mva.load(tc_mva_path)
         # calo-seeded TimeClusterFinder clusters (opt-in): the device calo clusters (calo.reconstruct, from the
         # batch's CaloDigis) seed the producers that set UseCaloCluster, with the ClusterCaloMVA net (by default
@@ -263,17 +272,23 @@ class Chain:
         if self.compact:
             raise ValueError("kalfit runs on the one-call path only (compact=False)")
         from .bfield import BZ0
+        # TRIGGER_KF_KINKAL selects the reference release the device fits and KalSeedFilter reproduce
+        # (kinkal.KINKAL_RELEASES): unset or v3.10.0, Offline v13_52_00 (SimJob MDC2025bj) with KinKal v3.10.0;
+        # v3.9.0, Offline v13_41_01 with KinKal v3.9.0 (radiative loss and ElectronBrehmsFraction, zTime, t0, zref,
+        # createSeed flags, KalSeedFilter configuration), for replays made with that release. An empty or unknown
+        # value raises. Only the fits and KalSeedFilter switch: the other stages keep their own (v13_52_00) settings.
+        release = kinkal.release_from_env()
         tabs = None
         for name, p in sorted(self.plan.items()):
             if not self._kf_path(p):
                 continue
             key = KF_FAMILY_KEY[p["family"]]
             ks = [(lbl, fc) for role, lbl, fc in p["filters"] if role == "ks"]
-            fset = kinkal.filter_settings(ks[0][1])
+            fset = kinkal.filter_settings(ks[0][1], release)       # _kf_path: one ks filter, of this collection
             if p["ksf"] not in self.kf:
                 if tabs is None:
                     tabs = kinkal.Fitter.tables(self.cfg, maps, geom, cond, calogeom.build(), BZ0)
-                self.kf[p["ksf"]] = kinkal.Fitter(self.cfg, p["ksf"], tabs)
+                self.kf[p["ksf"]] = kinkal.Fitter(self.cfg, p["ksf"], tabs, kinkal_release=release)
             self.kf_paths[name] = (p["ksf"], (key if key != "chf" else "cpr", p[key]), fset)
         if self.kf_paths:
             self.sh = {**self.sh, "kalfit": True}
@@ -371,9 +386,15 @@ class Chain:
         path before any of its stages is set up. A KalSeedFilter the response layer cannot apply
         (paths.check_ks_response) skips the path unless the kalfit port fits it; the stages only that path read are
         dropped (_prune_stages)."""
+        # the KinKal v3.9.0 release (Offline v13_41_01) gives an unknown fitdirection no direction cut in the kalfit
+        # port's KalSeedFilter; v13_52_00 (Offline #2208) refuses it
+        old_ks = self.kalfit and kinkal.release_table(kinkal.release_from_env())["kalseedfilter"] == "v13_41_01"
         for role, lbl, fc in p["filters"]:
             try:
-                paths.check(role, fc)
+                if role == "ks" and old_ks:
+                    paths.check_ks(fc, unknown_direction=True)
+                else:
+                    paths.check(role, fc)
             except ValueError as e:
                 self.skipped[name] = [f"{lbl}: {e}"]
                 return
@@ -412,10 +433,9 @@ class Chain:
         ks = [fc for role, _, fc in p["filters"] if role == "ks"]
         if not ks:
             return False
-        try:
-            return kinkal.filter_settings(ks[0])["collections"] == [p["ksf"]]
-        except (KeyError, ValueError):
-            return False
+        # with kalfit on, a KalSeedFilter the port cannot read is an error, as in the kalfit setup (not a silent
+        # fallback to the response layer)
+        return kinkal.filter_settings(ks[0], kinkal.release_from_env())["collections"] == [p["ksf"]]
 
     def _prune_stages(self):
         """Drop the stage settings that no planned path reads (a path skipped after its layout was set up), so the
@@ -569,12 +589,9 @@ class Chain:
                        for r in res]
             tcs.update(zip(group, res))
         for lbl, s in self.tz_s.items():             # tz: TZClusterFinder port on the flagged panel hits + calo clusters
-            # carry=False: the block's events need not be consecutive in file order; a calo-recovered chunk that needs
-            # the stale energy selection of an earlier event is flagged (indeterminate) and not made an electron
-            z = tzcluster.clusters({k: v for k, v in ph.items() if k != "df_err"}, cl, s, carry=False)
+            z = tzcluster.clusters({k: v for k, v in ph.items() if k != "df_err"}, cl, s)
             tcs[lbl] = {"valid": z["valid"], "nsh": z["nsh"], "t0": z["t0"], "members": z["members"],
-                        "calo": z["calo"], "order": z["order"], "overflow": (z["overflow"] != 0) | cl["overflow"],
-                        "indeterminate": z["indeterminate"]}
+                        "calo": z["calo"], "order": z["order"], "overflow": (z["overflow"] != 0) | cl["overflow"]}
         for mlbl, (hlbl, s, ms) in sorted(self.ahfs.items()):   # apr: AgnosticHelixFinder + MergeHelices
             tz = tcs[self.mods[hlbl]["tcCollLabel"]]
             seeds, _ = aprhelix.helices({k: v for k, v in ph.items() if k != "df_err"},
@@ -759,7 +776,6 @@ class Chain:
                 aux[name + ":tcoverflow"] = tc["overflow"] != 0    # a TimeClusterFinder capacity (timecluster.py)
             if p["tc"] in self.tz_s:
                 aux[name + ":tzoverflow"] = tc["overflow"]         # a TZ capacity, or calo clusters past CPR_CLUSTERS
-                aux[name + ":tzindet"] = tc["indeterminate"]       # recovered chunks with an unknown stale selection
             if p.get("ahf"):
                 aux[name + ":ahoverflow"] = hx["overflow"] != 0    # an AgnosticHelixFinder capacity (aprhelix.py)
             if p.get("rhf"):

@@ -163,15 +163,17 @@ def _sim(n):
             "adc_per_mev": np.full((n, 2), 16.0, np.float32)}
 
 
-def _timing(n):
+def _timing(n, marker=200.0):
     return {"pbtime": np.full(n, -200.0, np.float32), "mbtime": np.full(n, 1695.0, np.float32),
             "event_length": np.full(n, 1700.0), "onspill": np.ones(n, bool),
-            "marker": np.full(n, 200.0, np.float32), "crystal_length": np.full(n, 200.0, np.float32)}
+            "marker": np.full(n, marker, np.float32), "crystal_length": np.full(n, 200.0, np.float32)}
 
 
-def test_response_to_clusters_matches_host_chain():
+@pytest.mark.parametrize("marker", [200.0, 202.5])
+def test_response_to_clusters_matches_host_chain(marker):
     """Photon statistics, travel time and the bunch-time smear off, constant noise (the stock fit objective divides by
-    the baseline): digis exact, clusters to roundoff."""
+    the baseline): digis exact, clusters to roundoff. A marker of 202.5 ns puts the digi t0 offset on a half tick
+    (std::lround, Offline v13_52_00)."""
     pos, disk = _grid()
     geom = _geom(pos, disk)
     rng = np.random.default_rng(3)
@@ -185,7 +187,7 @@ def test_response_to_clusters_matches_host_chain():
              "time": rng.uniform(600, 1400, n_ev)[ev] + rng.uniform(0, 1.5, ev.size),
              "z_local": rng.uniform(5, 195, ev.size).astype(np.float32),
              "lru": np.zeros(ev.size, np.float32), "yields": np.full((ev.size, 2), 30.0, np.float32)}
-    timing = _timing(n_ev)
+    timing = _timing(n_ev, marker)
     pulse = _pulse()
     ro = ReadoutConfig(pe_stat=False, travel=False)
     noise = np.full(10000, 12.0)

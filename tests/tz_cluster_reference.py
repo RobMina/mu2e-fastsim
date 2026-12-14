@@ -1,15 +1,15 @@
-"""A literal transcription of TZClusterFinder (CalPatRec, Offline v13_41_01), hit by hit, for the device port's tests
-(radSelect 0, doRefine 0, timeouts off). numpy float32 scalars round every float operation as the stock float code
-does (cHit and chunkInfo fields, the chunk averages, the time windows); LsqSums2 accumulates in double (Python
-floats, IEEE double without fused multiply-add) and its results are rounded where stock assigns them to a float. The
-per-plane hit sort and the chunk sorts are libstdc++'s std::sort (`mpr_reference.std_sort`), ties included.
+"""A literal transcription of TZClusterFinder (CalPatRec, Offline v13_52_00, SimJob MDC2025bj), hit by hit, for the
+device port's tests (radSelect 0, doRefine 0, timeouts off). numpy float32 scalars round every float operation as
+the stock float code does (cHit and chunkInfo fields, the chunk averages, the time windows); LsqSums2 accumulates in
+double (Python floats, IEEE double without fused multiply-add) and its results are rounded where stock assigns them
+to a float. The per-plane hit sort and the chunk sorts are libstdc++'s std::sort (`mpr_reference.std_sort`), ties
+included.
 
-Stock state that crosses events is kept: the module member `_f._chunkInfo` is reused by every seed and by the
-calorimeter steps, and `clear_chunkInfo()` clears only its hit list and fitter. The calorimeter recovery pushes a
-copy of it, so a recovered chunk's `nrgSelection` (whether it becomes an electron or a proton cluster) is whatever
-the last assignment left: the last chunk saved by chunkHits, or the last chunk copied by an earlier calorimeter
-cluster's second match, in this event or a previous one. `tz_cluster` takes and returns that value (`state["nrg"]`,
-None before any assignment: stock's value is then indeterminate and the call raises if it is needed).
+The calorimeter recovery starts from a fully reset chunkInfo (Offline#2116): nrgSelection 1, nCombines 0,
+goodCluster true, and the z range and average time and z of its hits. No state crosses events; for the tests only,
+`diag["v13_41_nrg"]` follows the value v13_41_01 left in the reused chunkInfo (the last chunk saved or copied, in this
+or an earlier call with the same diag), and `diag["recovered_was_proton"]` counts the recovered chunks v13_41_01
+would have made proton clusters.
 """
 import math
 
@@ -21,10 +21,6 @@ f = np.float32
 NPLANES = 36
 FLAG_BITS = {"EnergySelection": 1, "RadiusSelection": 2, "Background": 6, "Dead": 23, "Noisy": 24}
 ENERGYSEL = 1 << FLAG_BITS["EnergySelection"]
-
-
-class Indeterminate(RuntimeError):
-    """The recovery read `_chunkInfo.nrgSelection` before anything in the job assigned it."""
 
 
 def settings(m):
@@ -158,16 +154,14 @@ def _fmax(a, b):
     return b if a < b else a
 
 
-def tz_cluster(hits, cc, s, state=None, diag=None):
+def tz_cluster(hits, cc, s, diag=None):
     """One event: hits {time, timevar, z (float32), nsh, plane, flag} in ComboHit collection order, calo clusters cc
-    {energy, size, time} (None: no CaloCluster collection) -> (electron TCs, proton TCs, n_e, n_p, state). A TC is
+    {energy, size, time} (None: no CaloCluster collection) -> (electron TCs, proton TCs, n_e, n_p). A TC is
     {hits (ComboHit indices, stock order), t0 (double), nsh, calo (index or -1)}. `diag` (a dict) counts what
-    happened: merges, recovered hits, calo copies and recoveries (with the source of their stale nrgSelection), sort
-    ties above the insertion-sort threshold, and the largest chunk counts."""
-    state = dict(state or {"nrg": None})
+    happened: merges, recovered hits, calo copies and recoveries, sort ties above the insertion-sort threshold, the
+    largest chunk counts, and the v13_41_01 stale-selection bookkeeping of the module docstring."""
     diag = {} if diag is None else diag
     count = lambda key, k=1: diag.__setitem__(key, diag.get(key, 0) + k)
-    here = False                               # nrgSelection assigned in this event
     time = np.asarray(hits["time"], np.float32)
     tvar = np.asarray(hits["timevar"], np.float32)
     zz = np.asarray(hits["z"], np.float32)
@@ -242,8 +236,7 @@ def tz_cluster(hits, cc, s, state=None, diag=None):
                 c.nHits, c.nStrawHits, c.zMin, c.zMax = nhit, nstraw, zmin, zmax
                 c.nrgSelection, c.nCombines, c.caloIndex, c.goodCluster = seed_nrg, 0, -1, True
                 chunks.append(c)
-                state["nrg"] = seed_nrg
-                here = True
+                diag["v13_41_nrg"] = seed_nrg
                 if seed_nrg == 0:
                     nprot += 1
                 else:
@@ -378,31 +371,38 @@ def tz_cluster(hits, cc, s, state=None, diag=None):
                         d = c.copy()
                         d.caloIndex = i
                         chunks.append(d)
-                        state["nrg"] = c.nrgSelection
-                        here = True
+                        diag["v13_41_nrg"] = c.nrgSelection
                         count("dup")
                     else:
                         c.caloIndex = i
                     added = 1
             if s["recoverCCs"] == 1 and added == 0:
-                r = Chunk()
+                r = Chunk()                            # _f._chunkInfo = chunkInfo{} (Offline#2116)
                 r.nHits, r.nStrawHits, r.caloIndex = 0, 0, i
+                r.nrgSelection, r.nCombines, r.goodCluster = 1, 0, True
+                sum_t, sum_z = f(0), f(0)
                 for k in range(nh):
                     if bkg[k] or not esel[k]:
                         continue
                     if abs(f(time[k] - cct)) < s["caloDtMax"]:
                         r.hIndices.append(k)
                         r.fitter.addPoint(zz[k], time[k], weight[k])
+                        if r.nHits == 0 or zz[k] < r.zMin:
+                            r.zMin = zz[k]
+                        if r.nHits == 0 or zz[k] > r.zMax:
+                            r.zMax = zz[k]
+                        sum_t = f(sum_t + time[k])
+                        sum_z = f(sum_z + zz[k])
                         r.nHits += 1
                         r.nStrawHits += int(nsh[k])
+                if r.nHits > 0:
+                    r.avgTime = f(sum_t / f(r.nHits))
+                    r.avgZpos = f(sum_z / f(r.nHits))
                 if r.nStrawHits >= s["clusterThresh"]:
-                    if state["nrg"] is None:
-                        raise Indeterminate("recovered chunk reads _chunkInfo.nrgSelection before any assignment")
-                    r.nrgSelection = state["nrg"]
                     chunks.append(r)
-                    for key in ("recovered", "recovered_nrg%d" % r.nrgSelection,
-                                "recovered_" + ("here" if here else "previous")):
-                        count(key)
+                    count("recovered")
+                    if diag.get("v13_41_nrg") == 0:
+                        count("recovered_was_proton")
 
     appended = len(chunks) - nchunks if s["useCCs"] == 1 and cc is not None else 0
     diag["max_appended"] = max(diag.get("max_appended", 0), appended)
@@ -417,4 +417,4 @@ def tz_cluster(hits, cc, s, state=None, diag=None):
     n_e = len(electrons)
     if s["requireCCs"]:
         electrons = [t for t in electrons if t["calo"] != -1]
-    return electrons, protons, n_e, n_p, state
+    return electrons, protons, n_e, n_p

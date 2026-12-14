@@ -1,5 +1,5 @@
-"""RobustHelixFinder (TrkPatRec, with TrkReco RobustHelixFit), Offline v13_41_01, on the device: the helix seeds of
-the tpr paths (TrigHelixFinder, TrigHelixFinderUe), and MergeHelices (TrigHelixMergerDe / Ue).
+"""RobustHelixFinder (TrkPatRec, with TrkReco RobustHelixFit), Offline v13_52_00 (SimJob MDC2025bj), on the device:
+the helix seeds of the tpr paths (TrigHelixFinder, TrigHelixFinderUe), and MergeHelices (TrigHelixMergerDe / Ue).
 
 A port of the stock module per time cluster, with the stock arithmetic, as the literal transcription
 tests/robust_helix_reference.py writes it (median circle init and fit, no triple radius, no hit-error weights, the
@@ -14,20 +14,26 @@ circle fit's calo cluster off, initFZ, no hit MVA, no stereo update, one output 
   RobustHelix's cos / sin of a float are float32 jnp.cos / jnp.sin (XLA's CPU float trig equals glibc's); the
   triplet weight cbrtf of a product of straw-hit counts is a table of the host libm's cbrtf;
 - the hits of a time cluster are laid out as fillFaceOrderedHits leaves _chHitsToProcess: the cluster's hits with a
-  HitSelectionBits bit and no HitBackgroundBits bit, in stored order, sorted by unique panel with libstdc++'s
-  std::sort (`_psort`: mpr._stock_sort's introsort with the heap-sort fallback, then the final insertion sort; ties
-  included). A face's range runs from its first to its last hit, so it also covers the other face's hits of the same
-  plane: filterCircleHits and filterHits visit the two faces of a plane one after the other (the even face index
-  first), which the port evaluates in two stages, all planes at once; the per-face chi2 sums run in face order;
+  HitSelectionBits bit and no HitBackgroundBits bit, in stored order, sorted by unique face, then unique panel
+  (panelcomp, Offline#2128) with libstdc++'s std::sort (`_psort`: mpr._stock_sort's introsort with the heap-sort
+  fallback, then the final insertion sort; ties included). A face's hits are contiguous, so its range
+  [idChBegin, idChEnd) holds only its own hits: filterCircleHits and filterHits evaluate every face at once; the
+  per-face chi2 sums run in face order;
 - fitCircleMedian walks the triplets (i, j, k) in stock order, one i per loop step with all (j, k) at once, until
-  ntripleMax + 1 are accepted; its weighted medians sort by value (stable for ties; the straw-hit-count weights of the
-  radius and the z-phi medians are exact integer sums) and accumulate the float weights in that order;
+  ntripleMax + 1 are accepted; its face test compares unique (global) faces (Offline#2135); its weighted medians sort
+  by value (stable for ties; the straw-hit-count weights of the radius and the z-phi medians are exact integer sums)
+  and accumulate the float weights in that order;
 - prefilterHits' boost P^2 medians are a scan over the hits; initFZ, extractFZ0 (the TH1F with ROOT 6.38's bin
-  arithmetic) and fitFZ (its break leaves the inner pair loop) are pair matrices; updateT0 is boost's weighted mean
-  and lazy weighted variance as float sums of double terms (the samples stay double): the calo cluster first
-  (HelixSeed::caloCluster() is the time cluster's), then the hits in order;
+  arithmetic) and fitFZ (a pair below fitFZMinLambda is skipped, Offline#2135) are pair matrices; updateT0 is
+  boost's weighted mean and lazy weighted variance as float sums of double terms (the samples stay double): the
+  calo cluster first (HelixSeed::caloCluster() is the time cluster's), then the hits in order;
 - each time cluster fits both helicities at once (a vmap), then pickBestHelix keeps one: a time cluster gives at
   most one seed.
+
+The other v13_52_00 changes of these modules need nothing here: the hit MVA input slot (Offline#2128) is read only
+with UseHitMVA (not supported); the per-species StrawHitBeta of the muon and pion finders (Offline#2128) is a prolog
+setting that `settings` reads from the module table (the menu's finders keep the default); SelectReflections
+(Offline#2135) is not ported.
 
 Time clusters are independent, so the finder runs on the valid clusters of all events, B lanes at a time. Fixed
 capacities (bits of `overflow`: 1 a time cluster with more selected hits than NH (truncated), 2 more seeds in an
@@ -336,7 +342,7 @@ def _circle_median(h, st, force, go, S):
     N = h["x"].shape[0]
     T = S["ntripmax"] + 1
     use = h["valid"] & ((st["flag"] & S["dontuse"]) == 0)
-    X, Y, F = h["x"], h["y"], h["wface"]
+    X, Y, F = h["x"], h["y"], h["uface"]                 # StrawId::uniqueFace (Offline#2135)
     n = h["n"]
     p = jnp.arange(N, dtype=I32)
     D2, R2 = h["d2"], h["r2"]
@@ -535,10 +541,8 @@ def _fit_fz(h, st, go, S):
         lam = dz / jnp.where(dphi != 0, dphi, np.float32(1))
         good = ok & _good_lambda(lam, hel, S)
         ls = _m(lam, sign)
-        c2 = ls >= S["fmaxl"]
-        brk = good & ~c2 & (ls <= S["fminl"])
-        fb = jnp.where(jnp.any(brk, axis=1), _argmax(brk, axis=1), N)
-        fill = good & ~c2 & ~brk & (p[None, :] < fb[:, None])
+        # ls >= fitFZMaxLambda and ls <= fitFZMinLambda: the pair is skipped (continue, Offline#2135)
+        fill = good & ~(ls >= S["fmaxl"]) & ~(ls <= S["fminl"])
         bn = _cint((ls - S["fminl"]) / S["fstepl"])
         hist = jnp.zeros(nb, I32).at[jnp.where(fill, bn, nb)].add(1, mode="drop")
         cs = jnp.concatenate([jnp.zeros(1, I32), jnp.cumsum(hist)])
@@ -594,23 +598,16 @@ def _filter_circle(h, st, S):
     rres = _g(jnp.sqrt(_f(_d(_m(werr, werr, rw2)) + _m(_d(_m(terr, terr)), 1.0 - _d(rw2)))))
     rpull = _m(jnp.abs(dr / rres), S["rpullscale"])
     cand = ~(rwdot > S["maxrwdot"]) & ~(jnp.abs(dr) > S["maxdr"]) & ~(rpull > S["maxrpull"])
-    sp = _span(h)
+    sp = _span(h)                                       # disjoint face ranges: every face at once
     best, mn = _first_min(rpull[None, :], sp & cand[None, :], S["maxrpull"])            # [72]
     hasb = best >= 0
     bs = jnp.maximum(best, 0)
     out0 = (st["flag"] & OUTLIER) != 0
-    # the last face (in index order) whose range covers a hit decides its flag
-    fidx = jnp.arange(NFACES)
-    lastf = jnp.max(jnp.where(sp, fidx[:, None], -1), axis=0)
-    keep = (lastf >= 0) & (best[jnp.maximum(lastf, 0)] == p)
-    covered = lastf >= 0
+    # a visited hit is an outlier unless it is its face's best; oldout is the incoming flag
+    covered = jnp.any(sp, axis=0)
+    keep = jnp.any(sp & (best[:, None] == p[None, :]), axis=0)
     out1 = jnp.where(covered, ~keep, out0)
-    # oldout of a face's best: after the plane's even face when that covers it, else the incoming flag
-    ev = fidx % 2 == 1
-    part = fidx - 1
-    in_prev = ev & sp[jnp.maximum(part, 0), bs]
-    old = jnp.where(in_prev, best[jnp.maximum(part, 0)] != bs, out0[bs])
-    changed = jnp.sum(hasb & old).astype(I32)
+    changed = jnp.sum(hasb & out0[bs]).astype(I32)
     ngood = jnp.sum(jnp.where(hasb, h["nsh"][bs], 0)).astype(I32)
     chi2 = _fsum(_m(mn, mn)[:, None], hasb)[0]
     cnt = jnp.sum(hasb).astype(I32)
@@ -641,21 +638,14 @@ def _filter_hits(h, st, S):
     wtres2 = _f(sq(jnp.sqrt(h["vvar"])) + sq(_m(S["cradres"], ct)) + sq(_m(S["cperpres"], pt)))
     chisq = _g(_m(dwire, dwire) / wres2) + _g(_m(dtrans, dtrans) / wtres2)
     fail = (dphi > S["maxphisep"]) | (dwire > S["maxdwire"]) | (dtrans > S["maxdtrans"]) | (chisq > S["maxchisq"])
-    sp = _span(h)
+    sp = _span(h)                                       # disjoint face ranges: every face at once
     out = (st["flag"] & OUTLIER) != 0
-    changed = jnp.bool_(False)
-    bests = jnp.full(NFACES, -1, I32)
-    mins = jnp.zeros(NFACES, F32)
-    for par in (0, 1):                                  # the even faces of all planes, then the odd ones
-        fsel = (jnp.arange(NFACES) % 2) == par
-        vis = sp & fsel[:, None] & ~out[None, :]
-        b, mn = _first_min(chisq[None, :], vis, S["maxchisq"], last=True)
-        changed = changed | jnp.any(vis & fail[None, :])
-        bests = jnp.where(fsel, b, bests)
-        mins = jnp.where(fsel, mn, mins)
-        visited = jnp.any(vis, axis=0)
-        isbest = jnp.any(vis & (b[:, None] == p[None, :]), axis=0)
-        out = jnp.where(visited, ~isbest, out)
+    vis = sp & ~out[None, :]                            # the outliers are skipped
+    bests, mins = _first_min(chisq[None, :], vis, S["maxchisq"], last=True)            # [72]
+    changed = jnp.any(vis & fail[None, :])
+    visited = jnp.any(vis, axis=0)
+    isbest = jnp.any(vis & (bests[:, None] == p[None, :]), axis=0)
+    out = jnp.where(visited, ~isbest, out)
     hasb = bests >= 0
     bs = jnp.maximum(bests, 0)
     ngood = jnp.sum(jnp.where(hasb, h["nsh"][bs], 0)).astype(I32)
@@ -790,8 +780,10 @@ def _fill(hev, key, t0, t0err, calo, cev, S, NH):
     fl = jnp.asarray(hev["flag"]).astype(I64)[o0]
     sel = mem & ((fl & S["hsel"]) != 0) & ((fl & S["hbkg"]) == 0)
     sid = jnp.asarray(hev["sid"]).astype(I32)[o0]
-    up = (((sid & 0xFC00) >> 10) * 6 + ((sid & 0x380) >> 7)).astype(F32)
-    perm, nm, heap = _psort(up, sel)
+    # panelcomp: unique face, then unique panel (equal keys are the comparator's ties; exact in float32)
+    uf = ((sid & 0xFC00) >> 10) * 2 + ((sid & 0x80) >> 7)
+    up = ((sid & 0xFC00) >> 10) * 6 + ((sid & 0x380) >> 7)
+    perm, nm, heap = _psort((uf * 256 + up).astype(F32), sel)
     hi = o0[perm]
     if H < NH:                                                           # fewer hit slots than NH: pad (masked below)
         hi = jnp.concatenate([hi, jnp.zeros(NH - H, I32)])
@@ -808,7 +800,6 @@ def _fill(hev, key, t0, t0err, calo, cev, S, NH):
     station, plane, panel = (sd & 0xF800) >> 11, ((sd & 0xFC00) >> 10) % 2, (sd & 0x380) >> 7
     xf = panel % 2
     of = jnp.where(station % 2 == 0, jnp.where(plane == 0, 1 - xf, xf + 2), jnp.where(plane == 0, xf, 3 - xf))
-    h["wface"] = jnp.where(valid, of, -1 - jnp.arange(NH)).astype(I32)
     h["uface"] = jnp.where(valid, ((sd & 0xFC00) >> 10) * 2 + ((sd & 0x80) >> 7), -1 - jnp.arange(NH)).astype(I32)
     face = jnp.where(valid, of + station * 4, NFACES)
     p = jnp.arange(NH, dtype=I32)
