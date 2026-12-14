@@ -8,7 +8,7 @@ import pytest
 from trkfastsim.digi import digitize as DG
 from trkfastsim.digi.digicond import Conditions
 from trkfastsim.digi.timing import ghost_indices, step_times
-from test_digi import cond, _step, _steps
+from test_digi import cond, cond_run2, _step, _steps  # noqa: F401
 
 
 def _onspill(cond):
@@ -92,7 +92,10 @@ def test_empty_event_populations(cond):
         assert d["adc"].shape == (0, c.nADCSamples) and d["tdc"].shape == (0, 2)
 
 
-def test_default_offspill_array_and_rng_regression(cond):
+def test_default_offspill_array_and_rng_regression(cond_run2):
+    # Recorded on the pre-#2112 default conditions, which the Run 2 scenario restores (gasGain 7e4, threshold noise
+    # 1.25 mV); the Run 1A default draws the same random numbers into different digis.
+    cond = cond_run2
     st = _steps([_step(cond, 520), _step(cond, 521, t=1800.), _step(cond, 92, t=100.),
                  _step(cond, 522, t=3000.)], ev=[0, 0, 2, 2])
     rng = np.random.default_rng(23)

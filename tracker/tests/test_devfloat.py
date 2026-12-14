@@ -84,9 +84,9 @@ def test_float32_straw_crossings_centred(tmp_path):
 
 DIGI = """
 import json, sys, numpy as np, jax
-from test_digi import FIX, _geom, _step, _steps
+from test_digi import FIX, FIX_RUN2, _geom, _step, _steps
 from trkfastsim.digi import digicond as DC, digi_jax as DJ
-d = DC.parse_fhicl_dump(FIX.read_text())
+d = DC.parse_fhicl_dump({fix}.read_text())
 pr = np.zeros((DC.NUSTRAWS, 6)); pr[:, 0] = np.arange(DC.NUSTRAWS); pr[:, 3], pr[:, 4], pr[:, 5] = 11.996, 11.632, 1.5e6
 c = DC.assemble(d, pr, _geom())
 rng = np.random.default_rng(4)
@@ -102,10 +102,12 @@ np.savez(sys.argv[1] if len(sys.argv) > 1 else "digi.npz", **a)
 
 
 @pytest.mark.slow   # float32 subprocess digitiser run (40 s); float32 parity per PR: d2t oracle, grouped charge
-def test_float32_digitiser_matches_float64_draws(tmp_path):
+@pytest.mark.parametrize("fix", ["FIX", "FIX_RUN2"])
+def test_float32_digitiser_matches_float64_draws(tmp_path, fix):
     """Same steps and key, float64 draws rounded (TRKFASTSIM_DRAW64=1): float32 electronics give the float64 digis up to
-    rounding near thresholds, also at absolute times of 3e4 and 9e4 ns (TDC LSB 0.0195 ns, float32 ulp there 0.008)."""
-    (tmp_path / "run.py").write_text(DIGI)
+    rounding near thresholds, also at absolute times of 3e4 and 9e4 ns (TDC LSB 0.0195 ns, float32 ulp there 0.008);
+    with the Run 1A tracker conditions (the Offline v13_52_00 default) and the Run 2 ones."""
+    (tmp_path / "run.py").write_text(DIGI.replace("{fix}", fix))
     for name, kw in (("f64", dict(tracker="float64", core="float64")), ("f32", dict(draw64=True))):
         r = _run(f"import runpy, sys; sys.argv = ['run.py', '{name}.npz']; runpy.run_path('run.py')", tmp_path, **kw)
         assert r.returncode == 0, r.stderr[-2000:]
