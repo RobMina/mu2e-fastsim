@@ -93,6 +93,18 @@ def face_z(cond, geom=TRACKER_GEOM):
     return nom.astype(np.float64)
 
 
+def _div(a, b):
+    """a / b, IEEE (as rhelix._div, mpr._div): XLA may compile a division by a broadcast scalar or a constant as a
+    product with the reciprocal, an ulp off whenever the reciprocal is inexact, and whether it does depends on the
+    lowering (batch shape, fusion, CPU), so the same fit could round differently in two batch layouts. The divisor is
+    made per element by ORing its bits with a zero the compiler cannot see through (min(|bits(a) >> 1|, 0))."""
+    dt = jnp.result_type(a, b)                     # as a / b (a Python scalar stays weakly typed)
+    a, b = jnp.broadcast_arrays(jnp.asarray(a, dt), jnp.asarray(b, dt))
+    it = jnp.int64 if dt == jnp.float64 else jnp.int32
+    z = jnp.minimum(jnp.abs(jax.lax.bitcast_convert_type(a, it) >> 1), 0)
+    return a / jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(b, it) | z, dt)
+
+
 def _solve3(m, r):
     """m x = r for one 3 x 3 system: Gaussian elimination with partial pivoting (the first largest pivot, as getrf),
     then back substitution, in plain elementwise ops. jnp.linalg.solve calls the GPU solver libraries (LU and
@@ -102,12 +114,12 @@ def _solve3(m, r):
         piv = k + jnp.argmax(jnp.abs(m[k:, k]))
         perm = jnp.arange(3).at[k].set(piv).at[piv].set(k)
         m, r = m[perm], r[perm]
-        lk = m[k + 1:, k] / m[k, k]
+        lk = _div(m[k + 1:, k], m[k, k])
         m = m.at[k + 1:].add(-lk[:, None] * m[k][None, :])
         r = r.at[k + 1:].add(-lk * r[k])
-    x2 = r[2] / m[2, 2]
-    x1 = (r[1] - m[1, 2] * x2) / m[1, 1]
-    x0 = (r[0] - m[0, 1] * x1 - m[0, 2] * x2) / m[0, 0]
+    x2 = _div(r[2], m[2, 2])
+    x1 = _div(r[1] - m[1, 2] * x2, m[1, 1])
+    x0 = _div(r[0] - m[0, 1] * x1 - m[0, 2] * x2, m[0, 0])
     return jnp.stack([x0, x1, x2])
 
 
@@ -178,7 +190,7 @@ def _circle(hit, m0, s):
     (cx, cy, R), _ = jax.lax.scan(gn, (cx, cy, R), None, length=8, unroll=True)
     selxy, pull, _ = xy_select(cx, cy, R)
     nxy = jnp.sum(selxy)
-    chi2xy = jnp.sum(jnp.where(selxy, pull ** 2, 0.0)) / jnp.maximum(nxy, 1e-10)
+    chi2xy = _div(jnp.sum(jnp.where(selxy, pull ** 2, 0.0)), jnp.maximum(nxy, 1e-10))
     return cx, cy, R, selxy, nxy, chi2xy
 
 
@@ -200,26 +212,26 @@ def _phiz(hit, s, lam_sign, fz, circle, width=None):
     else:
         slot = jnp.nonzero(selxy, size=width, fill_value=0)[0]
         wz, phs, zs = jnp.where(jnp.arange(width) < nxy, nsh[slot], 0.0), phi[slot], z[slot]
-    ph0 = phs[None, :] - zs[None, :] / lams[:, None]
+    ph0 = phs[None, :] - _div(zs[None, :], lams[:, None])
     coh = jnp.abs(jnp.sum(wz[None, :] * jnp.exp(1j * ph0), axis=1))
     k = jnp.argmax(coh)
     lam = lams[k]
     fz0 = jnp.angle(jnp.sum(wz * jnp.exp(1j * ph0[k])))
-    tx, ty = -(y - cy) / jnp.maximum(R, 1.0), (x - cx) / jnp.maximum(R, 1.0)        # tangent (unit)
+    tx, ty = _div(-(y - cy), jnp.maximum(R, 1.0)), _div(x - cx, jnp.maximum(R, 1.0))  # tangent (unit)
     pdot = ux * tx + uy * ty
-    sphi2 = (werr2 * pdot ** 2 + terr2 * (1 - pdot ** 2)) / jnp.maximum(R, 1.0) ** 2
+    sphi2 = _div(werr2 * pdot ** 2 + terr2 * (1 - pdot ** 2), jnp.maximum(R, 1.0) ** 2)
 
     def line(carry, _):
         fz0, invl = carry
-        n = jnp.round((fz0 + z * invl - phi) / (2 * jnp.pi))
+        n = jnp.round(_div(fz0 + z * invl - phi, 2 * jnp.pi))
         pu = phi + 2 * jnp.pi * n
         wt = jnp.where(selxy, 1.0 / sphi2, 0.0)
         S, Sz, Szz = jnp.sum(wt), jnp.sum(wt * z), jnp.sum(wt * z * z)
         Sp, Szp = jnp.sum(wt * pu), jnp.sum(wt * z * pu)
         det = S * Szz - Sz * Sz
         ok = (nxy >= 3) & (det > 0)
-        invl_new = (S * Szp - Sz * Sp) / jnp.where(ok, det, 1.0)
-        fz_new = (Sp - invl_new * Sz) / jnp.where(ok, S, 1.0)
+        invl_new = _div(S * Szp - Sz * Sp, jnp.where(ok, det, 1.0))
+        fz_new = _div(Sp - invl_new * Sz, jnp.where(ok, S, 1.0))
         return (jnp.where(ok, fz_new, fz0), jnp.where(ok, invl_new, invl)), None
 
     (fz0, invl), _ = jax.lax.scan(line, (fz0, 1.0 / lam), None, length=3, unroll=True)
@@ -240,10 +252,10 @@ def _phiz(hit, s, lam_sign, fz, circle, width=None):
     chisq = dwire ** 2 / wres2 + dtrans ** 2 / wtres2
     sel = _face_best(chisq, selxy & (chisq <= s["maxchisq"]), uf)
     nf = jnp.sum(sel)
-    chi2zphi = jnp.sum(jnp.where(sel, chisq, 0.0)) / jnp.maximum(nf, 1e-10)
+    chi2zphi = _div(jnp.sum(jnp.where(sel, chisq, 0.0)), jnp.maximum(nf, 1e-10))
     nstraw = jnp.sum(jnp.where(sel, nsh, 0.0))
     zsel_min, zsel_max = jnp.min(jnp.where(sel, z, BIG)), jnp.max(jnp.where(sel, z, -BIG))
-    nloops = jnp.abs((zsel_max - zsel_min) / (lam * 2 * jnp.pi))
+    nloops = jnp.abs(_div(zsel_max - zsel_min, lam * 2 * jnp.pi))
     rcent = jnp.hypot(cx, cy)
     # expected faces (HelixTool::hitRatio)
     phf = fz0 + fz * invl
@@ -255,7 +267,7 @@ def _phiz(hit, s, lam_sign, fz, circle, width=None):
     return {"ok": ok, "helicity": jnp.sign(lam), "R": R, "rcent": rcent, "fcent": jnp.arctan2(cy, cx), "lambda": lam,
             "p": MM2MEV * jnp.sqrt(R * R + lam * lam), "pt": MM2MEV * R, "d0": rcent - R, "chi2xy": chi2xy,
             "chi2zphi": chi2zphi, "nsh": nstraw, "nloops": nloops, "hitratio": hitratio,
-            "tandip": jnp.abs(lam) / R}
+            "tandip": _div(jnp.abs(lam), R)}
 
 
 def _helix_hits(ph, bkg_mask):

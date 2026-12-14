@@ -484,20 +484,19 @@ def _synthetic_panel_hits(E=6, H=48, seed=5):
 
 
 def _assert_helix_close(got, ref, key, hs, rtol):
-    """One helix quantity of the device fit from two batch shapes or fusions of the same fit. XLA does not guarantee
-    the same rounding across them (it fuses and vectorizes reductions per shape and per CPU), so floats agree to rtol,
-    at least 4 ulp of their dtype; counts and flags are equal. A difference of nearly equal terms rounds relative to
-    its terms, not to its value: chi2xy and chi2zphi are means of terms bounded by maxrpull^2 and maxchisq (on the
+    """One helix quantity of the device fit where the two paths sum over different slot layouts (the gathered pairs),
+    so a reduction may round differently: floats agree to rtol, counts and flags are equal. The divisions are IEEE
+    (helix._div), so only the reduction order differs. A difference of nearly equal terms rounds relative to its
+    terms, not to its value: chi2xy and chi2zphi are means of terms bounded by maxrpull^2 and maxchisq (on the
     noise-free synthetic hits they cancel to 1e-11 - 1e-7), d0 = rcent - R is bounded by R; their atol is rtol times
     that bound."""
     if not np.issubdtype(got.dtype, np.floating):
         np.testing.assert_array_equal(got, ref, err_msg=key)
         return
-    rt = max(rtol, 4 * float(np.finfo(got.dtype).eps))
     scale = {"chi2xy": hs["maxrpull"] ** 2, "chi2zphi": hs["maxchisq"]}.get(key, 0.0)
     if key == "d0":
         scale = hs["maxR"]
-    np.testing.assert_allclose(got, ref, rtol=rt, atol=rt * scale, err_msg=key)
+    np.testing.assert_allclose(got, ref, rtol=rtol, atol=rtol * scale, err_msg=key)
 
 
 def test_compact_clusters_and_helices_match_the_one_call_path():
@@ -611,7 +610,7 @@ def test_pair_paths_match_the_batched_multi_path():
         ok = np.asarray(r["ok"])
         np.testing.assert_array_equal(np.asarray(m["ok"]), ok)
         for key in r:
-            _assert_helix_close(np.asarray(m[key])[ok], np.asarray(r[key])[ok], key, hs, 1e-12)
+            np.testing.assert_allclose(np.asarray(m[key])[ok], np.asarray(r[key])[ok], rtol=1e-12, atol=0)
     nv = sum(int(np.asarray(r["valid"]).sum()) for r in ref)
     # helix capacity tiers K x (1, 2, 4): every pair (clipped), 2K, 4K, a capacity equal to the count, the full branch
     seen = set()
@@ -1224,6 +1223,25 @@ def test_mpr_divisions_by_a_scalar_are_ieee():
     assert np.array_equal(b, phi / np.float32(0.1))
     x = w.astype(np.float64) / 6.283185
     assert np.array_equal(nl, np.where(np.abs(x - np.trunc(x)) >= 0.5, np.trunc(x) + np.sign(x), np.trunc(x)))
+
+
+def test_helix_divisions_by_a_scalar_are_ieee():
+    """helix._div (the device helix fit's divisions by a per-cluster scalar or a constant: the tangent and phi error
+    by R, z by the scanned lambdas, the phase by 2 pi, the 3 x 3 elimination by its pivot) equals the IEEE quotient
+    under jit and vmap, so the fit rounds the same in every batch layout (XLA may compile the plain division as a
+    reciprocal product, an ulp off whenever the reciprocal is inexact)."""
+    pytest.importorskip("jax")
+    import jax
+    from trigger.device import helix
+    rng = np.random.default_rng(4)
+    z = rng.uniform(-1600, 1600, (8, 64)).astype(np.float32)
+    R = rng.uniform(150, 350, 8).astype(np.float32)
+    lams = np.arange(30.0, 1000.0, 10.0, dtype=np.float32)
+    by_r, by_lam, by_2pi = jax.device_get(jax.jit(jax.vmap(
+        lambda zz, r: (helix._div(zz, r), helix._div(zz[None, :], lams[:, None]), helix._div(zz, 2 * np.pi))))(z, R))
+    assert np.array_equal(by_r, z / R[:, None])
+    assert np.array_equal(by_lam, z[:, None, :] / lams[None, :, None])
+    assert np.array_equal(by_2pi, z / np.float32(2 * np.pi))
 
 
 
