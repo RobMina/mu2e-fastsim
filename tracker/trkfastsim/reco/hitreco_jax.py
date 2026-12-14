@@ -4,7 +4,9 @@ The numpy module is the reference. On CPU the outputs are bitwise equal to it (t
 agreement is checked in float32 ulp (`reco-vr1 --jax`). Every product that the stock build rounds before an add
 (tdc x tdcLSB in calibrateTimes, the energy grid, PieceLine's (x - xval) x slope, wpRes' outer term, wireLengthBuffer x
 wpRes, endSign x wdist, dw x direction in the position, x*x and y*y in Rho) goes through `_rounded`, which XLA cannot
-fuse into the add (one fused multiply-add) as its CPU backend otherwise would.
+fuse into the add (one fused multiply-add) as its CPU backend otherwise would. Every division by a scalar (PieceLine's
+bin width, the TOT bin widths, nADCPreSamples) goes through `_div`, so it is the IEEE quotient and not XLA's
+reciprocal product.
 Settings are runtime data (no recompile per Mu2eBO point); only the padded sizes set the compiled shape.
 The StrawResponse tables (energy grid width, centralWirePos, truncation constants, per-straw velocity) are conditions
 data, as in hitreco (Offline v13_52_00, SimJob MDC2025bj: Run 1A tables by default, Run 2 by its epilog); the table
@@ -93,16 +95,32 @@ def _rounded(p, z):
     return jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(p, jnp.int64) | z, F64)
 
 
+def _div(a, b):
+    """a / b with its IEEE quotient. XLA compiles a division by a scalar (broadcast or constant) as a product with the
+    reciprocal, an ulp off wherever the reciprocal is inexact (the Run 2 0.1 keV bins, nADCPreSamples 3), so the divisor
+    is made per element: its bits ORed with an elementwise zero the compiler cannot see through (as
+    trigger.device.exact.div; a trace-wide scalar zero would leave it a broadcast scalar)."""
+    a = jnp.asarray(a)
+    b = jnp.asarray(b)
+    dt = jnp.result_type(a.dtype, b.dtype)
+    shp = jnp.broadcast_shapes(a.shape, b.shape)
+    a, b = jnp.broadcast_to(a.astype(dt), shp), jnp.broadcast_to(b.astype(dt), shp)
+    it = jnp.int64 if dt == F64 else jnp.int32
+    z = jnp.minimum(jnp.abs(jax.lax.bitcast_convert_type(a, it) >> 1), 0)
+    return a / jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(b, it) | z, dt)
+
+
 def _egrid(n, c, z):
     """StrawResponse's energy grid (keV), edep[i] = eBinWidth * i, stored (rounded) before PieceLine subtracts it."""
     return _rounded(jnp.arange(n) * c["ebin"], z)
 
 
 def _pieceline(xv, yv, x, z):
-    """StrawResponse::PieceLine in its operation order: slope = dy / xbin, then yval + (x - xval) * slope."""
-    xbin = (xv[-1] - xv[0]) / (xv.shape[0] - 1)
-    ib = jnp.clip(jnp.floor((x - xv[0]) / xbin).astype(jnp.int64), 0, xv.shape[0] - 2)
-    slope = (yv[ib + 1] - yv[ib]) / xbin
+    """StrawResponse::PieceLine in its operation order: slope = dy / xbin, then yval + (x - xval) * slope; the
+    divisions by the bin width are IEEE quotients (`_div`)."""
+    xbin = _div(xv[-1] - xv[0], F64(xv.shape[0] - 1))
+    ib = jnp.clip(jnp.floor(_div(x - xv[0], xbin)).astype(jnp.int64), 0, xv.shape[0] - 2)
+    slope = _div(yv[ib + 1] - yv[ib], xbin)
     return yv[ib] + _rounded((x - xv[ib]) * slope, z)
 
 
@@ -131,8 +149,8 @@ def _size_t_bin(q, nbins):
 def tot_index(tot_bins, tot, energy):
     """hitreco.tot_index: TOTdriftTime's (TOT, energy) bin, the quotients in double as the C++ call promotes them."""
     ntb, wtb, neb, web = tot_bins
-    return (_size_t_bin(tot.astype(F64) / F64(wtb), ntb) * int(neb)
-            + _size_t_bin(energy.astype(F64) / F64(web), neb))
+    return (_size_t_bin(_div(tot.astype(F64), F64(wtb)), ntb) * int(neb)
+            + _size_t_bin(_div(energy.astype(F64), F64(web)), neb))
 
 
 def _straw_hits(p, c, s, npre, tot_bins):
@@ -140,7 +158,7 @@ def _straw_hits(p, c, s, npre, tot_bins):
     ns = p["adc"].shape[1]
     pos = jnp.arange(ns)[None, :]
     inwf = pos < p["nadc"][:, None]
-    ped = (jnp.sum(jnp.where(pos < npre, p["adc"], 0), axis=1) / F64(npre)).astype(F32)
+    ped = _div(jnp.sum(jnp.where(pos < npre, p["adc"], 0), axis=1).astype(F64), F64(npre)).astype(F32)
     peak = jnp.max(jnp.where((pos >= npre) & inwf, p["adc"], jnp.iinfo(jnp.int32).min), axis=1)
     pmp = peak.astype(F64) - ped.astype(F64)
     charge = pmp * (c["adcLSB"] / c["strawGain"]) * c["pmpScaleAvg"]
@@ -193,7 +211,7 @@ def _straw_hits(p, c, s, npre, tot_bins):
     rout = c["strawOuterRadius"]
     return {"time": time, "et0": t_cal, "et1": t_hv, "tot0": tot_cal, "tot1": tot_hv, "edep": energy, "eend": eend,
             "dtime": dtime.astype(F32), "ptime": ptime, "wdist": wdist.astype(F32), "uvar": (wres * wres).astype(F32),
-            "vvar": jnp.full(us.shape, (rout * rout / 3.0)).astype(F32), "timevar": (tres * tres).astype(F32),
+            "vvar": jnp.full(us.shape, _div(rout * rout, F64(3.0))).astype(F32), "timevar": (tres * tres).astype(F32),
             "x": x, "y": y, "z": z, "udx": c["dirx"][us].astype(F32), "udy": c["diry"][us].astype(F32), "flag": flag,
             "halfpv": halfpv}
 

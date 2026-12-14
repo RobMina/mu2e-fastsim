@@ -9,7 +9,8 @@ no mask bit are combined or written), one greedy pass over the event's hits.
 Both kernels follow the stock arithmetic, so that the hits equal stock's bit for bit (`exact.py`): they trace in
 float64 in either precision of the chain; float where the C++ computes in float (TDCTimes, ComboHit members, the
 XYZVectorF centre sum of a combo, the float cuts), double where it promotes; members are summed in collection order;
-products are not fused into the adds that follow them.
+products are not fused into the adds that follow them; divisions by a scalar are IEEE quotients (`exact.div`), not
+reciprocal products.
 
 The StrawResponse tables (energy grid width, eHalfPVScale, tdCentralRes, tdResSlope, centralWirePos, the TOT tables,
 the per-straw half propagation velocity and the truncation constants) are conditions data (hitreco.load_conditions):
@@ -26,7 +27,7 @@ from trkfastsim.reco.hitreco import FLAG, time_offsets, unique_straw
 from hepsimkernels.device.shapes import bucket
 
 from . import exact
-from .exact import g as _g, m as _m
+from .exact import div as _dv, g as _g, m as _m
 
 F32, F64 = jnp.float32, jnp.float64
 MAXNCOMBO = 8                      # ComboHit::MaxNCombo
@@ -113,10 +114,12 @@ def _leave(out, it):
 
 
 def _piece(xv, yv, x):
-    """StrawResponse::PieceLine, in its operation order: yvals[i] + (x - xvals[i]) * slope."""
-    xbin = (xv[-1] - xv[0]) / (len(xv) - 1)
-    ib = jnp.clip(jnp.floor((x - xv[0]) / xbin).astype(jnp.int64), 0, len(xv) - 2)
-    slope = (yv[ib + 1] - yv[ib]) / xbin
+    """StrawResponse::PieceLine, in its operation order: yvals[i] + (x - xvals[i]) * slope. The three divisions by the
+    bin width are IEEE quotients (`_dv`): XLA's reciprocal product is exact for the Run 1A 0.5 keV bins but not for the
+    Run 2 0.1 keV bins, where it moved wpRes by an ulp at large |wdist| (the slope times wlen - centralWirePos)."""
+    xbin = _dv(xv[-1] - xv[0], float(len(xv) - 1))
+    ib = jnp.clip(jnp.floor(_dv(x - xv[0], xbin)).astype(jnp.int64), 0, len(xv) - 2)
+    slope = _dv(yv[ib + 1] - yv[ib], xbin)
     return yv[ib] + _m(x - xv[ib], slope)
 
 
@@ -142,13 +145,14 @@ def wp_res(c, kedep, awd):
 
 def tot_index(tot_bins, tot, energy):
     """TOTdriftTime's bin totbin * totEBins + ebin: min(n - 1, size_t(x / width)) of the double quotients (a quotient of
-    -1 or below wraps to the last bin, as hitreco.tot_energy_bin)."""
+    -1 or below wraps to the last bin, as hitreco.tot_energy_bin). The quotients are IEEE (`_dv`), not reciprocal
+    products, so a value on a bin edge lands in the stock bin."""
     ntb, wtb, neb, web = tot_bins
 
     def b(q, n):
         q = q.astype(jnp.int64)
         return jnp.where(q < 0, int(n) - 1, jnp.minimum(int(n) - 1, q))
-    return b(tot / wtb, ntb) * int(neb) + b(energy / web, neb)
+    return b(_dv(tot, float(wtb)), ntb) * int(neb) + b(_dv(energy, float(web)), neb)
 
 
 def straw_hits(p, c, s, tot_bins):

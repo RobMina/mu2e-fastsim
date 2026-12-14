@@ -30,7 +30,7 @@ SCENARIOS = ["run1a", "run2"]
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_device_hits_match_reference(scenario, precision):
     """trigger.device.hits' halfPropV, wpRes and TOT binning (stock-exact: float64 steps in either chain precision,
-    products not fused) equal the transcription bit for bit."""
+    products not fused, quotients IEEE) equal the transcription bit for bit."""
     a, want = _cases(scenario)
     t = _tables(scenario)
     c = {k: np.asarray(t[k], np.float64) for k in ("halfvpscale", "centres", "resslope")}
@@ -65,6 +65,37 @@ def test_device_hits_match_reference(scenario, precision):
     _bits_equal(wres, want_w, "wpRes")
     _bits_equal(t["totdtime"][i], want["dtime"], "TOTdriftTime")
     _bits_equal(t["totderror"][i], want["tres"], "TOTdriftTimeError")
+
+
+@pytest.mark.parametrize("precision", PRECISIONS)
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_device_wpres_quotients_are_ieee(scenario, precision):
+    """PieceLine's divisions by the bin width are IEEE quotients, not XLA's reciprocal products (exact for the Run 1A
+    0.5 keV bins, an ulp off for the Run 2 0.1 keV bins in about a third of the cases). Dense kedep over the table
+    and beyond, wlen 1500 mm, where (wlen - centralWirePos) * slope carries a slope ulp into wpRes."""
+    t = _tables(scenario)
+    c = {k: np.asarray(t[k], np.float64) for k in ("halfvpscale", "centres", "resslope")}
+    c.update(ebin=np.float64(t["ebin"]), central=np.float64(t["central"]))
+    ref = REF.StrawResponse(_cfg(scenario))
+    rng = np.random.default_rng(11)
+    top = ref.edep[-1] * 1.2
+    kedep = np.concatenate([1000.0 * np.float32(rng.uniform(0.0, top, 4096) / 1000.0).astype(np.float64),
+                            np.asarray(ref.edep, np.float64)])
+    wl = np.full(kedep.shape, 1500.0)
+    want_s = np.array([ref.PieceLine(ref.edep, ref.resslope, float(k)) for k in kedep])
+    want_w = np.array([ref.wpRes(float(k), 1500.0) for k in kedep])
+
+    def run(k, w, u):
+        with exact.strict(u):
+            cj = {kk: jnp.asarray(v) for kk, v in c.items()}
+            k, w = jnp.asarray(k).astype(jnp.float64), jnp.asarray(w).astype(jnp.float64)
+            return hits._piece(hits._egrid(cj), cj["resslope"], k), hits.wp_res(cj, k, w)
+
+    with jax.enable_x64(precision == "float64"):
+        f = jax.jit(run) if precision == "float64" else run
+        s, w = (np.asarray(v) for v in f(kedep, wl, np.zeros(2, np.int64)))
+    _bits_equal(s, want_s, "PieceLine(resslope)")
+    _bits_equal(w, want_w, "wpRes")
 
 
 def _device_hits(cond, d, pmp, cuts, precision, reflag=None):
