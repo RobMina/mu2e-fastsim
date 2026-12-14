@@ -98,9 +98,10 @@ def test_device_wpres_quotients_are_ieee(scenario, precision):
     _bits_equal(w, want_w, "wpRes")
 
 
-def _device_hits(cond, d, pmp, cuts, precision, reflag=None):
+def _device_hits(cond, d, pmp, cuts, precision, reflag=None, const=False):
     """hits.straw_hits on the digis (one event per pbt, spill on) under cuts; with reflag, the hits are then re-flagged
-    under those cuts (hits.reflag_straw_hits). Rows of the valid hits, in digi order."""
+    under those cuts (hits.reflag_straw_hits). Rows of the valid hits, in digi order. const: jitted in either precision
+    with the conditions closed over (compile-time constants), as the chain jits its decision function."""
     c, tb = hits.device_conditions(cond)
     mod = lambda k: {"MinimumTime": k["minT"], "MaximumTime": k["maxT"], "MinimumEnergy": k["minE"],
                      "MaximumEnergy": k["maxE"], "MinimumRadius": k["minR"], "MaximumRadius": k["maxR"], "FitType": 5}
@@ -118,7 +119,10 @@ def _device_hits(cond, d, pmp, cuts, precision, reflag=None):
         return h if s2 is None else hits.reflag_straw_hits(h, s2)
 
     with jax.enable_x64(precision == "float64"):
-        out = jax.jit(run)(p, c) if precision == "float64" else run(p, c)
+        if const:
+            out = jax.jit(lambda p: run(p, c))(p)
+        else:
+            out = jax.jit(run)(p, c) if precision == "float64" else run(p, c)
         out = {k: np.asarray(v) for k, v in out.items()}
     valid = out["valid"]
     return {k: v[valid] for k, v in out.items() if v.shape == valid.shape}      # event order = digi order
@@ -138,6 +142,24 @@ def test_device_straw_hits_follow_the_stock_float_steps(scenario, precision):
     got = _device_hits(cond, d, pmp, cuts, precision)
     want = check_hits(scenario, cond, d, got, cuts, ports_ptime=False)
     assert not want["timesel"][i] and not want["timesel"][j]
+
+
+@pytest.mark.parametrize("precision", PRECISIONS)
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_device_straw_hits_jitted_with_conditions_as_constants(scenario, precision):
+    """The production path: the straw hits jitted with the conditions closed over (where XLA could turn a division by
+    a constant into a reciprocal product), with x64 off for float32 as in the chain. The same stock float steps as
+    test_device_straw_hits_follow_the_stock_float_steps, and bit for bit the hits of the unjitted path."""
+    cond, d, pmp = hit_case(scenario)
+    first = _device_hits(cond, d, pmp, WIDE, precision, const=True)
+    cuts, i, j = edge_cuts(reference_hits(scenario, cond, d, np.asarray(first["edep"], np.float32)))
+    got = _device_hits(cond, d, pmp, cuts, precision, const=True)
+    want = check_hits(scenario, cond, d, got, cuts, ports_ptime=False)
+    assert not want["timesel"][i] and not want["timesel"][j]
+    plain = _device_hits(cond, d, pmp, cuts, precision)
+    assert set(got) == set(plain)
+    for k in got:
+        assert got[k].dtype == plain[k].dtype and np.array_equal(got[k].view(np.uint8), plain[k].view(np.uint8)), k
 
 
 @pytest.mark.parametrize("precision", PRECISIONS)

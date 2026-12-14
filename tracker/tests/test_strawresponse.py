@@ -223,7 +223,8 @@ def test_straw_hits_follow_the_stock_float_steps(scenario, port):
 def test_straw_hits_with_conditions_as_jit_constants(scenario):
     """The production device chains jit the straw hits with the conditions and settings closed over (compile-time
     constants, where XLA would turn a division by a constant into a reciprocal product): the same columns, bit for bit,
-    as the conditions passed as arguments, in the device float of the run (MU2EFS_DEVICE_FLOAT)."""
+    as the conditions passed as arguments. hitreco_jax runs in float64; the float32 trigger port (trigger/device/hits.py)
+    has its own jitted-constants test (tests/test_trigger_device_strawresponse.py)."""
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     from trkfastsim.reco import hitreco_jax as HJ
