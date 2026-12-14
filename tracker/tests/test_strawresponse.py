@@ -294,3 +294,144 @@ def test_legacy_conditions_only_for_the_earlier_tables(tmp_path, monkeypatch):
     (tmp_path / "bad.json").write_text(json.dumps(old))
     with pytest.raises(ValueError):
         hitreco.load_conditions(tmp_path / "bad.json")
+
+
+SH_SCALAR = {"tdcLSB": 0.0390625, "adcLSB": 0.4883, "totLSB": 4.0, "strawGain": 3000.0, "eionPerQ": 0.0277,
+             "pmpScaleAvg": 1.3, "strawOuterRadius": 2.5, "nADCPreSamples": 3}
+
+
+def _pinned(rng, tc, th):
+    """(tdc0, tdc1, pbt) digis on one straw (calibrated offsets tc, th) whose times pin the float steps: `pbt` ones where
+    float(t) - float(pbt) != float(t - pbt) (TDCTimes -= pbtOffset subtracts the double), `dt` ones where the float
+    difference t_hv - t_cal is not the double one (cal time near 0 after the bunch time)."""
+    lsb = SH_SCALAR["tdcLSB"]
+    pbt, dts = [], []
+    for _ in range(4000):
+        if len(pbt) >= 8 and len(dts) >= 8:
+            break
+        t0 = int(rng.integers(800, 3000))
+        b = float(rng.uniform(0.0, 50.0))
+        t = REF.F(t0 * lsb + tc)
+        if len(pbt) < 8 and REF.F(t - REF.F(b)) != REF.F(float(t) - b):
+            pbt.append((t0, t0 + int(rng.integers(-300, 300)), b))
+        b = float(t) - float(rng.uniform(0.05, 1.0))                  # cal time 0.05 - 1 ns after the bunch time
+        t1 = t0 + int(rng.integers(100, 300))
+        e0, e1 = REF.F(float(t) - b), REF.F(float(REF.F(t1 * lsb + th)) - b)
+        if len(dts) < 8 and float(e1 - e0) != float(e1) - float(e0):
+            dts.append((t0, t1, b))
+    assert len(pbt) == 8 and len(dts) == 8, (len(pbt), len(dts))
+    return pbt + dts
+
+
+def _hit_case(scenario, seed=23):
+    """Conditions and digis for the full straw-hit arithmetic: random straws (3D directions, so every position sum is
+    exercised), float calibrated offsets, per-event bunch times, TDCs over short and long times, plus the pinned digis
+    of `_pinned` (each its own event)."""
+    rng = np.random.default_rng(seed)
+    resp = hitreco.response_tables(_cfg(scenario))
+    n = hitreco.NUSTRAWS
+    u = rng.normal(size=(3, n))
+    u /= np.linalg.norm(u, axis=0)
+    st = {"midx": rng.uniform(-700, 700, n), "midy": rng.uniform(-700, 700, n), "midz": rng.uniform(-1500, 1500, n),
+          "dirx": u[0], "diry": u[1], "dirz": u[2], "hlen": rng.uniform(200, 600, n),
+          "toff_hv": np.float32(rng.normal(0, 1, n)).astype(np.float64),
+          "toff_cal": np.float32(rng.normal(0, 1, n)).astype(np.float64), "dead": np.zeros(n), "noisy": np.zeros(n),
+          "halfvp": resp.pop("halfvp"), "pmpscale": rng.uniform(0.9, 1.1, n)}
+    cond = {"scalar": dict(SH_SCALAR), **resp, "straw": st}
+    nev, per = 200, 10
+    ev = np.repeat(np.arange(nev), per)
+    sid = (rng.integers(0, 36, ev.size) << 10) | (rng.integers(0, 6, ev.size) << 7) | rng.integers(0, 96, ev.size)
+    tdc0 = np.where(rng.uniform(size=ev.size) < 0.7, rng.integers(500, 3000, ev.size),
+                    rng.integers(3000, 2_000_000, ev.size))
+    tdc1 = tdc0 + rng.integers(-300, 300, ev.size)
+    pbt = list(rng.uniform(0.0, 50.0, nev))
+    s0 = (17 << 10) | (3 << 7) | 48
+    u0 = int(hitreco.unique_straw(np.int64(s0)))
+    for t0, t1, b in _pinned(rng, st["toff_cal"][u0], st["toff_hv"][u0]):
+        ev, sid = np.append(ev, len(pbt)), np.append(sid, s0)
+        tdc0, tdc1 = np.append(tdc0, t0), np.append(tdc1, t1)
+        pbt.append(b)
+    m = ev.size
+    nadc = rng.integers(8, 16, m)
+    d = {"ev": ev, "sid": sid.astype(np.uint16), "tdc0": tdc0, "tdc1": tdc1, "tot0": rng.integers(0, 20, m),
+         "tot1": rng.integers(0, 20, m), "nadc": nadc, "adc": rng.integers(0, 1024, nadc.sum()),
+         "pbt": np.asarray(pbt, np.float64), "evkey": np.zeros((len(pbt), 3), int)}
+    return cond, d, rng.uniform(-20.0, 1000.0, m)
+
+
+def _reference_hits(scenario, cond, d, edep):
+    """REF.combo_hit for every digi, with the port's float energy."""
+    srep = REF.StrawResponse(_cfg(scenario))
+    st, sc = cond["straw"], cond["scalar"]
+    rows = []
+    for i in range(len(d["ev"])):
+        u = int(hitreco.unique_straw(np.int64(d["sid"][i])))
+        straw = {k: float(st[k][u]) for k in ("midx", "midy", "midz", "dirx", "diry", "dirz", "hlen", "toff_cal",
+                                               "toff_hv")}
+        rows.append(REF.combo_hit(srep, int(d["sid"][i]), straw, (int(d["tdc0"][i]), int(d["tdc1"][i])),
+                                  (int(d["tot0"][i]), int(d["tot1"][i])), REF.F(edep[i]), float(d["pbt"][d["ev"][i]]),
+                                  sc["tdcLSB"], sc["totLSB"]))
+    return {k: np.array([r[k] for r in rows]) for k in rows[0]}
+
+
+@pytest.mark.parametrize("port", ["numpy", "jax", "device-float32", "device-float64"])
+@pytest.mark.parametrize("scenario", ["run1a", "run2"])
+def test_straw_hits_follow_the_stock_float_steps(scenario, port):
+    """Full straw hits against REF.combo_hit, bit for bit: the bunch time subtracted from the float TDC time in double
+    (float -= double), the float t_hv - t_cal and t_early - ptime, the double position sums rounded to float, Rho in
+    float, and no product fused into the add after it (hitreco_jax: `_rounded`; device: exact.m). The pinned digis
+    are hits where float(t) - float(pbt) differs from float(t - pbt), and where the float t_hv - t_cal differs from the
+    double difference. The device chain runs in float32 (eager, global x64 off) and float64 (jitted)."""
+    cond, d, pmp = _hit_case(scenario)
+    want_keys = ("et0", "et1", "eend", "time", "wdist", "x", "y", "z", "uvar", "timevar", "dtime")
+    if port == "numpy":
+        got = hitreco.straw_hits(d, cond, "mc")
+    elif port == "jax":
+        jax = pytest.importorskip("jax")
+        from trkfastsim.reco import hitreco_jax
+        got = hitreco_jax.straw_hits(d, cond, "mc")
+    else:
+        jax = pytest.importorskip("jax")
+        from trigger.device import hits
+        c, tb = hits.device_conditions(cond)
+        s = hits.sh_settings({"MinimumTime": 0.0, "MaximumTime": 1.0e5, "MinimumEnergy": 0.0, "MaximumEnergy": 1.0,
+                              "MinimumRadius": 300.0, "MaximumRadius": 800.0, "FitType": 5})
+        s["kalfit"] = True
+        nev = len(d["pbt"])
+        sel = [np.flatnonzero(d["ev"] == e) for e in range(nev)]
+        p = hits.pack_events({"sid": [d["sid"][i].astype(np.int64) for i in sel], "tdc0": [d["tdc0"][i] for i in sel],
+                              "tdc1": [d["tdc1"][i] for i in sel], "tot0": [d["tot0"][i] for i in sel],
+                              "tot1": [d["tot1"][i] for i in sel], "pmp": [pmp[i] for i in sel], "pbt": d["pbt"],
+                              "spill": np.ones(nev, np.int64)})
+        with jax.enable_x64(port == "device-float64"):
+            if port == "device-float64":
+                out = jax.jit(lambda p, c: hits.straw_hits(p, c, s, tb))(p, c)
+            else:
+                out = hits.straw_hits(p, c, s, tb)
+            out = {k: np.asarray(v) for k, v in out.items()}
+        valid = out["valid"]
+        got = {k: v[valid] for k, v in out.items() if v.shape == valid.shape}  # rows in event order = digi order
+    want = _reference_hits(scenario, cond, d, np.asarray(got["edep"], np.float32))
+    # the pinned digis: float(t) - float(pbt) is not the stock time; the float t_hv - t_cal is not the double one
+    i = np.arange(len(d["ev"]) - 16, len(d["ev"]))
+    us = hitreco.unique_straw(d["sid"][i].astype(np.int64))
+    t = np.float32(d["tdc0"][i] * SH_SCALAR["tdcLSB"] + cond["straw"]["toff_cal"][us])
+    old = (t - np.float32(d["pbt"][d["ev"][i]])).astype(np.float32)
+    assert np.all(old[:8] != want["et0"][i[:8]]), (old[:8], want["et0"][i[:8]])
+    e0, e1 = want["et0"][i[8:]], want["et1"][i[8:]]
+    assert np.all((e1 - e0).astype(np.float64) != e1.astype(np.float64) - e0.astype(np.float64))
+    flag = np.asarray(got["flag"])
+    bit = lambda b: ((flag >> hitreco.FLAG[b]) & 1) == 1
+    assert np.array_equal(bit("tdiv"), want["tdiv"])
+    assert np.array_equal(bit("radsel"), (want["rho"] >= np.float32(300.0)) & (want["rho"] <= np.float32(800.0)))
+    assert np.array_equal(np.asarray(got["eend"]).astype(np.int64), want["eend"])
+    keys = [k for k in want_keys if k != "eend"] + (["ptime"] if port in ("numpy", "jax") else [])
+    if port == "jax" and jax.default_backend() != "cpu":
+        for k in ("et0", "et1"):
+            _bits_equal(got[k], want[k], k)
+        for k in keys:
+            a = np.asarray(got[k], np.float64)
+            assert np.all(np.abs(a - want[k]) <= 2 * np.spacing(np.abs(want[k]).astype(np.float32))), k
+        return
+    for k in keys:
+        _bits_equal(got[k], want[k], k)
