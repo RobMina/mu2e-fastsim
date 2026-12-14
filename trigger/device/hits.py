@@ -10,6 +10,11 @@ Both kernels follow the stock arithmetic, so that the hits equal stock's bit for
 float64 in either precision of the chain; float where the C++ computes in float (TDCTimes, ComboHit members, the
 XYZVectorF centre sum of a combo, the float cuts), double where it promotes; members are summed in collection order;
 products are not fused into the adds that follow them.
+
+The StrawResponse tables (energy grid width, eHalfPVScale, tdCentralRes, tdResSlope, centralWirePos, the TOT tables,
+the per-straw half propagation velocity and the truncation constants) are conditions data (hitreco.load_conditions):
+Offline v13_52_00 (SimJob MDC2025bj) runs the Run 1A tracker conditions by default and the Run 2 ones with its
+epilog, and either set traces here unchanged.
 """
 from __future__ import annotations
 
@@ -17,7 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from trkfastsim.reco.hitreco import CENTRAL_WIRE_POS, EBIN, ERRFAC, FLAG, SLFAC, WBUF, unique_straw
+from trkfastsim.reco.hitreco import FLAG, unique_straw
 from hepsimkernels.device.shapes import bucket
 
 from . import exact
@@ -70,6 +75,8 @@ def device_conditions(cond):
         c[k] = np.asarray(cond[k], np.float64)
     for k in ("tdcLSB", "adcLSB", "totLSB", "strawGain", "eionPerQ", "pmpScaleAvg", "strawOuterRadius"):
         c[k] = np.float64(sc[k])
+    for k in ("ebin", "central", "wbuf", "slfac", "errfac"):
+        c[k] = np.float64(cond[k])
     return c, tuple(cond["tot_bins"])
 
 
@@ -111,6 +118,36 @@ def _piece(xv, yv, x):
     return yv[ib] + _m(x - xv[ib], slope)
 
 
+def _egrid(c):
+    """StrawResponse's energy grid (keV): edep[i] = eBinWidth * i, in double."""
+    return jnp.arange(c["halfvpscale"].shape[0]).astype(F64) * c["ebin"]
+
+
+def half_prop_v(c, kedep, us):
+    """StrawResponse::halfPropV(strawId, kedep) = PieceLine(edep, eHalfPVScale, kedep) * the straw's mean velocity."""
+    return _m(_piece(_egrid(c), c["halfvpscale"], kedep), c["halfvp"][us])
+
+
+def wp_res(c, kedep, awd):
+    """StrawResponse::wpRes(kedep, |wdist|) with rmsLongErrors: tdres += (wlen - central) * slope outside the central
+    region, then max(30, tdres)."""
+    eg = _egrid(c)
+    wres = _piece(eg, c["centres"], kedep)
+    wres = jnp.where(awd > c["central"], wres + _m(awd - c["central"], _piece(eg, c["resslope"], kedep)), wres)
+    return jnp.maximum(30.0, wres)
+
+
+def tot_index(tot_bins, tot, energy):
+    """TOTdriftTime's bin totbin * totEBins + ebin: min(n - 1, size_t(x / width)) of the double quotients (a quotient of
+    -1 or below wraps to the last bin, as hitreco.tot_energy_bin)."""
+    ntb, wtb, neb, web = tot_bins
+
+    def b(q, n):
+        q = q.astype(jnp.int64)
+        return jnp.where(q < 0, int(n) - 1, jnp.minimum(int(n) - 1, q))
+    return b(tot / wtb, ntb) * int(neb) + b(energy / web, neb)
+
+
 def straw_hits(p, c, s, tot_bins):
     """[E, H] digis -> straw-hit columns, as StrawHitReco (FilterHits false: one hit per digi, flags carry cuts)."""
     it = _ambient_int()
@@ -138,17 +175,14 @@ def _straw_hits(p, c, s, tot_bins):
     tot_sel = jnp.where(eend == 1, tot_hv, tot_cal)
     dt = d(t_hv - t_cal)                                              # float - float, then double
     kedep = 1000.0 * d(energy)
-    egrid = jnp.arange(c["halfvpscale"].shape[0]) * EBIN
-    halfpv = _m(_piece(egrid, c["halfvpscale"], kedep), c["halfvp"][us])
+    halfpv = half_prop_v(c, kedep, us)
     wdist = _m(halfpv, dt)
     awd = jnp.abs(wdist)
-    wres = _piece(egrid, c["centres"], kedep)
-    wres = jnp.where(awd > CENTRAL_WIRE_POS, wres + _m(awd - CENTRAL_WIRE_POS, _piece(egrid, c["resslope"], kedep)), wres)
-    wres = jnp.maximum(30.0, wres)
+    wres = wp_res(c, kedep, awd)
     hlen = c["hlen"][us]
-    trunc = awd > hlen + _m(WBUF, wres)
-    wdist = jnp.where(trunc, jnp.copysign(hlen * SLFAC, wdist), wdist)
-    wres = jnp.where(trunc, wres * ERRFAC, wres)
+    trunc = awd > hlen + _m(c["wbuf"], wres)
+    wdist = jnp.where(trunc, jnp.copysign(_m(hlen, c["slfac"]), wdist), wdist)
+    wres = jnp.where(trunc, _m(wres, c["errfac"]), wres)
     esign = 2.0 * (eend - 0.5)
     propd = f(hlen + _m(esign, wdist))
     ptime = f(d(propd) / (2 * halfpv))
@@ -156,11 +190,9 @@ def _straw_hits(p, c, s, tot_bins):
     y = f(c["midy"][us] + _m(wdist, c["diry"][us]))
     z = f(c["midz"][us] + _m(wdist, c["dirz"][us]))
     rho = jnp.sqrt(_m(x, x) + _m(y, y))                               # XYZVectorF::Rho in float
-    ntb, wtb, neb, web = tot_bins
-    tbin = jnp.minimum(int(ntb) - 1, (d(tot_sel) / wtb).astype(jnp.int64))
-    ebin = jnp.minimum(int(neb) - 1, (d(energy) / web).astype(jnp.int64))
-    dtime = c["totdtime"][tbin * int(neb) + ebin]
-    tres = c["totderror"][tbin * int(neb) + ebin]
+    itot = tot_index(tot_bins, d(tot_sel), d(energy))
+    dtime = c["totdtime"][itot]
+    tres = c["totderror"][itot]
     t_early = jnp.where(eend == 1, t_hv, t_cal)
     time_d = d(t_early - ptime) - dtime                               # (float - float) - double
     flag = _sh_flag(valid, p["spill"], c["dead"][us] > 0, c["noisy"][us] > 0, energy, rho, time_d, ~trunc, s)

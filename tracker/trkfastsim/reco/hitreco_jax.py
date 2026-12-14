@@ -3,6 +3,9 @@
 The numpy module is the reference. On CPU the outputs are bitwise equal to it (tests/test_reco_jax.py); on GPU
 XLA may contract multiply-adds, so agreement there is checked in float32 ulp (`reco-vr1 --jax`).
 Settings are runtime data (no recompile per Mu2eBO point); only the padded sizes set the compiled shape.
+The StrawResponse tables (energy grid width, centralWirePos, truncation constants, per-straw velocity) are conditions
+data, as in hitreco (Offline v13_52_00, SimJob MDC2025bj: Run 1A tables by default, Run 2 by its epilog); the table
+lengths and the TOT grid set the compiled shape.
 """
 import jax
 import jax.numpy as jnp
@@ -10,7 +13,7 @@ import numpy as np
 
 from hepsimkernels.device.shapes import bucket as _bucket
 
-from .hitreco import CENTRAL_WIRE_POS, EBIN, ERRFAC, FLAG, SH_SETTINGS, SLFAC, WBUF, unique_panel, unique_straw
+from .hitreco import FLAG, SH_SETTINGS, unique_panel, unique_straw
 
 jax.config.update("jax_enable_x64", True)
 
@@ -60,15 +63,64 @@ def device_conditions(cond):
         c[k] = jnp.asarray(np.asarray(cond[k], np.float64))
     for k in ("tdcLSB", "adcLSB", "totLSB", "strawGain", "eionPerQ", "pmpScaleAvg", "strawOuterRadius"):
         c[k] = jnp.float64(sc[k])
+    for k in ("ebin", "central", "wbuf", "slfac", "errfac"):
+        c[k] = jnp.float64(cond[k])
     c["tot_bins"] = tuple(cond["tot_bins"])
     c["npre"] = int(sc["nADCPreSamples"])
     return c
 
 
-def _pieceline(xv, yv, x):
+def _zero(x):
+    """An int64 zero the compiler cannot see through (min(|x|, 0) of an input), made once per trace: of int inputs
+    directly, of float inputs from their bits (shifted, so that |.| cannot overflow)."""
+    x = jnp.ravel(jnp.asarray(x))
+    if jnp.issubdtype(x.dtype, jnp.floating):
+        x = jax.lax.bitcast_convert_type(x.astype(F64), jnp.int64) >> 1
+    return jnp.minimum(jnp.min(jnp.abs(x.astype(jnp.int64))), 0)
+
+
+def _rounded(p, z):
+    """The float64 product p rounded on its own: XLA's CPU backend would otherwise fuse it into a following add (one
+    fused multiply-add), which the stock build does not do (as trigger.device.exact.g)."""
+    return jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(p, jnp.int64) | z, F64)
+
+
+def _pieceline(xv, yv, x, z):
+    """StrawResponse::PieceLine in its operation order: slope = dy / xbin, then yval + (x - xval) * slope."""
     xbin = (xv[-1] - xv[0]) / (xv.shape[0] - 1)
     ib = jnp.clip(jnp.floor((x - xv[0]) / xbin).astype(jnp.int64), 0, xv.shape[0] - 2)
-    return yv[ib] + (x - xv[ib]) * (yv[ib + 1] - yv[ib]) / xbin
+    slope = (yv[ib + 1] - yv[ib]) / xbin
+    return yv[ib] + _rounded((x - xv[ib]) * slope, z)
+
+
+def half_prop_v(c, kedep, us, z=None):
+    """StrawResponse::halfPropV (hitreco.half_prop_v) on device conditions."""
+    z = _zero(us) if z is None else z
+    egrid = jnp.arange(c["halfvpscale"].shape[0]) * c["ebin"]
+    return _pieceline(egrid, c["halfvpscale"], kedep, z) * c["halfvp"][us]
+
+
+def wp_res(c, kedep, wlen, z=None):
+    """StrawResponse::wpRes with rmsLongErrors (hitreco.wp_res) on device conditions."""
+    z = _zero(wlen) if z is None else z
+    egrid = jnp.arange(c["centres"].shape[0]) * c["ebin"]
+    wres = _pieceline(egrid, c["centres"], kedep, z)
+    return jnp.maximum(30.0, wres + jnp.where(wlen > c["central"],
+                                              _rounded((wlen - c["central"]) * _pieceline(egrid, c["resslope"], kedep, z),
+                                                       z), 0.0))
+
+
+def _size_t_bin(q, nbins):
+    """min(nbins - 1, size_t(q)) (hitreco._size_t_bin): a quotient of -1 or below wraps to the last bin."""
+    q = q.astype(jnp.int64)
+    return jnp.where(q < 0, int(nbins) - 1, jnp.minimum(int(nbins) - 1, q))
+
+
+def tot_index(tot_bins, tot, energy):
+    """hitreco.tot_index: TOTdriftTime's (TOT, energy) bin, the quotients in double as the C++ call promotes them."""
+    ntb, wtb, neb, web = tot_bins
+    return (_size_t_bin(tot.astype(F64) / F64(wtb), ntb) * int(neb)
+            + _size_t_bin(energy.astype(F64) / F64(web), neb))
 
 
 def _straw_hits(p, c, s, npre, tot_bins):
@@ -89,16 +141,14 @@ def _straw_hits(p, c, s, npre, tot_bins):
     tot_sel = jnp.where(eend == 1, tot_hv, tot_cal)
     dt = t_hv.astype(F64) - t_cal.astype(F64)
     kedep = 1000.0 * energy.astype(F64)
-    egrid = jnp.arange(c["halfvpscale"].shape[0]) * EBIN
-    halfpv = _pieceline(egrid, c["halfvpscale"], kedep) * c["halfvp"][us]
+    z = _zero(us)
+    halfpv = half_prop_v(c, kedep, us, z)
     wdist = halfpv * dt
-    wres = _pieceline(egrid, c["centres"], kedep)
-    wres = jnp.maximum(30.0, wres + jnp.where(jnp.abs(wdist) > CENTRAL_WIRE_POS,
-                                              (jnp.abs(wdist) - CENTRAL_WIRE_POS) * _pieceline(egrid, c["resslope"], kedep), 0.0))
+    wres = wp_res(c, kedep, jnp.abs(wdist), z)
     hlen = c["hlen"][us]
-    trunc = jnp.abs(wdist) > hlen + WBUF * wres
-    wdist = jnp.where(trunc, jnp.copysign(hlen * SLFAC, wdist), wdist)
-    wres = jnp.where(trunc, wres * ERRFAC, wres)
+    trunc = jnp.abs(wdist) > hlen + _rounded(c["wbuf"] * wres, z)
+    wdist = jnp.where(trunc, jnp.copysign(hlen * c["slfac"], wdist), wdist)
+    wres = jnp.where(trunc, wres * c["errfac"], wres)
     esign = 2.0 * (eend - 0.5)
     propd = (hlen + esign * wdist).astype(F32)
     ptime = (propd / (2 * halfpv)).astype(F32)
@@ -106,12 +156,9 @@ def _straw_hits(p, c, s, npre, tot_bins):
     y = (c["midy"][us] + wdist * c["diry"][us]).astype(F32)
     z = (c["midz"][us] + wdist * c["dirz"][us]).astype(F32)
     rho = jnp.hypot(x, y)
-    ntb, wtb, neb, web = tot_bins
-    tbin = jnp.minimum(int(ntb) - 1, (tot_sel / F32(wtb)).astype(jnp.int64))
-    q = (energy / F32(web)).astype(jnp.int64)          # as hitreco: a negative quotient wraps to the last bin
-    ebin = jnp.where(q < 0, int(neb) - 1, jnp.minimum(int(neb) - 1, q))
-    dtime = c["totdtime"][tbin * int(neb) + ebin]
-    tres = c["totderror"][tbin * int(neb) + ebin]
+    itot = tot_index(tot_bins, tot_sel, energy)
+    dtime = c["totdtime"][itot]
+    tres = c["totderror"][itot]
     t_early = jnp.where(eend == 1, t_hv, t_cal).astype(F64)
     time = (t_early - ptime - dtime).astype(F32)
     flag = jnp.zeros(us.shape, jnp.uint32)
