@@ -27,9 +27,9 @@ W1 = Workflow(
             levels=("sagitta", "long", "fixed"), default="sagitta",
             sets={"long": {"vacuum_turn_cap": 0.1}, "fixed": {"vacuum_step": 0.0}}, fast="sagitta",
             fidelity="fixed", alternative=NONE,
-            stock="the stock Mu2e Geant4 configuration takes vacuum steps of up to 20 mm (bfieldMaxStep) held to a "
-                  "0.01 mm deltaChord and 1e-5 relative error; the 0.25 mm sagitta cap of the sagitta level is 25x "
-                  "looser, and the fixed 2.5 mm step integrates the field more finely, at about twice the cost",
+            stock="Geant4 steps at most 20 mm in the TS vacua (bfieldMaxStep), each step in chords of at most 0.01 mm "
+                  "sagitta (deltaChord) at relative error 1e-5; the 0.25 mm sagitta cap of the sagitta level is 25x "
+                  "looser, and the fixed 2.5 mm step is the closer, slower model",
             switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=); "
                    "Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
     ),

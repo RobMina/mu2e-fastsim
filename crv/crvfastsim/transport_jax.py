@@ -21,6 +21,7 @@ from . import transport as nt
 from .crossings_jax import crossings, slab
 from . import eloss_transport_jax as sampling
 from mu2efastsim import precision as dprec
+from hepsimkernels import msc_jax as MJ
 
 dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLOAT
 RAD_FOLD = 0x52414401      # radiative stream of a world slab: fold_in(slab key, RAD_FOLD)
@@ -52,30 +53,12 @@ def pack(pieces):
 
 @dprec.jit
 def scatter(key, o, d, p, y_plane, xx0, bh):
-    """CRV default band-weighted Highland covariance and projection onto the plane."""
-    length = (o[:, 1] - y_plane) / -d[:, 1]
-    total = xx0.sum(1)
-    beta = p / jnp.sqrt(p * p + eloss.MMU ** 2)
-    x = jnp.maximum(total, 1e-12)
-    th = 13.6 / (beta * p) * jnp.sqrt(x) * (1. + .038 * jnp.log(x / beta ** 2))
-    w = xx0 / jnp.maximum(total[:, None], 1e-30)
-    syt = th ** 2 * (w * bh).sum(1)
-    syy = th ** 2 * (w * bh ** 2).sum(1)
+    """CRV default band-weighted Highland covariance and projection onto the plane (hepsimkernels.msc_jax.band_scatter
+    with this module's normals: split(key) into the angle and displacement draws, in the device float)."""
     kt, ky = jax.random.split(key)
     zt = jax.random.normal(kt, (len(o), 2), dprec.FLOAT)
     zy = jax.random.normal(ky, (len(o), 2), dprec.FLOAT)
-    dth = zt * th[:, None]
-    dy = zt * (syt / jnp.maximum(th, 1e-30))[:, None]
-    dy += zy * jnp.sqrt(jnp.maximum(syy - syt ** 2 / jnp.maximum(th ** 2, 1e-30), 0.))[:, None]
-    ref = jnp.where(jnp.abs(d[:, :1]) < .9, jnp.array([1., 0., 0.]), jnp.array([0., 0., 1.]))
-    u = jnp.cross(d, ref)
-    u /= jnp.linalg.norm(u, axis=1)[:, None]
-    v = jnp.cross(d, u)
-    end = o + d * length[:, None] + u * dy[:, :1] + v * dy[:, 1:]
-    dn = d + u * jnp.tan(dth[:, :1]) + v * jnp.tan(dth[:, 1:])
-    dn /= jnp.linalg.norm(dn, axis=1)[:, None]
-    back = (end[:, 1] - y_plane) / dn[:, 1]
-    return end - dn * back[:, None], dn, length - back
+    return MJ.band_scatter(zt, zy, o, d, p, y_plane, xx0, bh)
 
 
 class DeviceTransport:

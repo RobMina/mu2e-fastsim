@@ -17,9 +17,11 @@ Highland scattering, pion decay, fates) with these device simplifications, all i
   * random numbers come from jax.random, so a seed is not the NumPy route's seed: compare statistically.
 Approximation W1 ts_vacuum_step (Settings.vacuum_step_mm / --vacuum-step, Settings.vacuum_turn_cap /
 --vacuum-turn-cap): where a long trial step's chord crosses no material, stays inside the envelope and does not reach
-the DS plane, the lane takes it instead of the step_mm step, as Geant4 takes long field-limited steps in vacuum.
-Default level `sagitta`: up to 20 mm, capped only so the arc's sagitta stays below 0.25 mm (stock: deltaChord 0.01 mm).
-Level `long` adds a 0.1 rad turning cap; level `fixed` (vacuum step 0) takes the step_mm step everywhere.
+the DS plane, the lane takes it instead of the step_mm step. Default level `sagitta`: up to 20 mm, capped only so the
+arc's sagitta stays below 0.25 mm. Level `long` adds a 0.1 rad turning cap; level `fixed` (vacuum step 0) takes the
+step_mm step everywhere. Mu2e stock's Geant4 also limits vacuum steps to 20 mm (bfieldMaxStep), but integrates each
+in chords of at most 0.01 mm sagitta (deltaChord) at relative error 1e-5, so the long steps are looser than stock;
+the fixed 2.5 mm step is the closer one.
 The DS stage is `transport.make_stepper` unchanged; DS-entrance muons keep their remaining proper lifetime.
 Charged pions reaching the DS plane are counted, not transported (the DS stepper is muon-only).
 
@@ -128,10 +130,9 @@ def tail_layout():
 # about 23 % of the lanes; level 1 under 1 % (in float64 since the 1e-3 margin; with 1e-6 it was about 19 %, hence
 # its earlier (0.3, 0.25, 1/256)); the last level under 0.4 %. A pending lane beyond a bucket waits a step.
 # With the vacuum step (ts_vacuum_step sagitta or long) the vacuum steps are fewer and longer, so a larger share of
-# the lanes is in material at each step: level 0 pending about 35 % of the lanes on average with the vacuum step
-# (Run 1A cohorts, both dtypes, a CPU census of the step with its level-0 bucket at 0.3: 30 % mean, 50 % at the 99th
-# percentile with the waiting lanes, 5 % of the lane-steps waiting), levels 1 and 2 at most 1.0 % and 0.3 % as
-# before; level 0 takes half the lanes then (SHRINK_LEVELS_VACUUM).
+# the lanes is in material at each step: a CPU census of the step (Run 1A cohorts, both dtypes, level-0 bucket 0.3)
+# found level 0 pending 30 % of the lanes on average and 50 % at the 99th percentile, with 5 % of the lane-steps
+# waiting; levels 1 and 2 at most 1.0 % and 0.3 % as before. Level 0 takes half the lanes then (SHRINK_LEVELS_VACUUM).
 # TSDEV_SHRINK_LEVELS overrides all of them ("" runs every round on every lane).
 SHRINK_LEVELS_F32 = SHRINK_LEVELS_F64 = (0.3, 0.015625, 0.00390625)
 SHRINK_LEVELS_VACUUM = (0.5, 0.015625, 0.00390625)
