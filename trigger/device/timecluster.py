@@ -35,10 +35,11 @@ each cluster's loops run its own iteration counts, and all at once (vmapped) on 
 evaluates the MVA on the members, REFINE_CAP rows at a time; the P^2 median and clusterMean loops take UNROLL
 samples per iteration (`_unroll`: 1 on a CPU, 4 elsewhere). Neither changes a value.
 
-Approximation tc_median (W8, off by default): `MEDIAN = "exact"` takes each cluster's t0 and position from the lower
-weighted median of the members (a sort, `_wmed`) in place of boost's P^2 estimate; "p2" (the default) is the stock
-estimator. The module reads MEDIAN at trace time: set it before the first trace (trigger.device.bench and
-`run decide --approx tc_median=exact` do).
+Approximation tc_median (W8, off by default): `MEDIAN = "exact"` takes each cluster's starting t0 and position from
+the lower weighted median of the members (a sort, `_wmed`) in place of boost's P^2 estimate; "p2" (the default) is
+the stock estimator. The median seeds the prefilter (its azimuth); clusterMean then sets the cluster's t0 and
+position, so the levels differ only where the prefilter keeps a different set of hits. The module reads MEDIAN at
+trace time: set it before the first trace (trigger.device.bench and `run decide --approx tc_median=exact` do).
 """
 from __future__ import annotations
 
@@ -370,7 +371,7 @@ def _wmed(samples, w, m, extra, extra_w, extra_on):
     """Approximation tc_median: per column of samples [H, L] (stored as float, as boost stores its samples), the
     lower weighted median of the members m [H] with weights w [H] (float) and, where extra_on [L], one more sample
     extra [L] of weight extra_w (the calo cog): the smallest sample whose cumulative weight (in increasing order)
-    reaches half the total weight. Returns [L] float."""
+    reaches half the total weight; 0 where the total weight is 0 (as the P^2 state). Returns [L] float."""
     def col(x, xe, on):
         xa = jnp.concatenate([x, xe[None]])
         wa = jnp.concatenate([jnp.where(m, w, np.float32(0.0)),
@@ -378,7 +379,7 @@ def _wmed(samples, w, m, extra, extra_w, extra_on):
         o = jnp.argsort(jnp.where(wa > 0, xa, np.float32(np.inf)))
         cw = jnp.cumsum(wa[o])
         i = jnp.minimum(jnp.sum(cw < 0.5 * cw[-1]).astype(I32), xa.shape[0] - 1)
-        return xa[o][i]
+        return jnp.where(cw[-1] > 0, xa[o][i], jnp.zeros((), xa.dtype))
     return jax.vmap(col, in_axes=(1, 0, 0))(_f(samples), _f(extra), extra_on)
 
 

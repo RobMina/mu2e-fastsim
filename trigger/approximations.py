@@ -7,7 +7,7 @@ of the device one. Read by
 ``python3 -m mu2efastsim.bench trigger.device.bench:step`` (keyword tc_median); the record goes into the
 decide JSON and the bench report. The device precision (--precision) is not an approximation level here.
 """
-from mu2efastsim.approximations import NONE, Approximation, Workflow
+from mu2efastsim.approximations import PORT, Approximation, Workflow
 
 REPLAY = "stock trigger replay on the same digis (trigger/replay.py --straw-digi-tag, trigger/hybrid pairing)"
 
@@ -15,14 +15,14 @@ WORKFLOW = Workflow(
     "W8", "trigger paths",
     (
         Approximation(
-            "tc_median", "time clusters: t0 and position from boost's weighted P^2 median estimate, as stock (p2), "
-            "or from the exact lower weighted median of the members by a sort (exact): the same decisions on the "
-            "development dumps at about 15 % less W8 time on a CPU core; cluster t0 and position differ from stock's "
-            "at the P^2 estimate's error",
+            "tc_median", "time clusters: the median that seeds the prefilter, boost's weighted P^2 estimate as "
+            "stock (p2) or the exact lower weighted median of the members by a sort (exact); clusterMean then sets "
+            "t0 and position, so clusters differ only where the prefilter keeps other hits: the same decisions on "
+            "the development dumps at about 15 % less W8 time on a CPU core",
             levels=("p2", "exact"), default="p2", sets={"exact": {"tc_median": "exact"}}, fast="exact",
-            fidelity="p2", alternative=NONE,
+            fidelity="p2", alternative=PORT,
             stock="TimeClusterFinder's boost weighted_p_square_quantile (the p2 level is its transcription)",
-            switch="trigger.device.timecluster.MEDIAN; bench step(tc_median=); TRIGGER_DEVICE_TC_MEDIAN; "
+            switch="trigger.device.timecluster.MEDIAN; bench step(tc_median=); "
                    "run decide --approx tc_median=exact"),
     ),
     fixed={
@@ -36,4 +36,5 @@ WORKFLOW = Workflow(
                            "EnergySelection stays as TrigMakePH sets it; decide --deltafinder runs the "
                            "port (flags equal to stock); " + REPLAY,
     },
+    aliases=("trigger",),
 )
