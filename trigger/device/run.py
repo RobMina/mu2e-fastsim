@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import os
 import re
 from pathlib import Path
 import sys
@@ -357,7 +358,8 @@ def main(argv=None):
     rb.add_argument("--output", required=True)
     d = sub.add_parser("decide")
     d.add_argument("--dump", nargs="+", required=True)
-    d.add_argument("--tree", default="trigph")
+    d.add_argument("--tree", default=os.environ.get("TRIGGER_DEVICE_TREE", "trigph"),
+                   help="dump tree (default: TRIGGER_DEVICE_TREE, as the bench, else trigph)")
     d.add_argument("--menu", required=True)
     d.add_argument("--tc-mva", required=True)
     d.add_argument("--response", default=RESPONSE_DEFAULT,

@@ -372,7 +372,7 @@ names the options found). Response rows for the approximate helices under Run 1A
 With K > 1 the finder carries K copies of the per-hit state per time cluster; the diagnostics count the helices the
 alias test changed (`nalias`), the candidate selections (`nfin`) and the target refits taken (`nrefit`). The stock
 comparisons below were made with the default options (the v13_41 menus); the Run 1A options are checked against the
-transcription only.
+transcription only, the alias shift on constructed time clusters whose phi-z windings after a z gap are one turn off.
 
 **Scenario.** fastsim's default scenario follows Offline's default, Run 1A (the Run 1A settings of mu2e-trig-config
 v8_16_00, `core/conditions/run1a.fcl`); Run 2 stays selectable through the documented scenario configuration of
@@ -582,7 +582,7 @@ stock replay in float64 and 0.96–0.99 in float32 (±0.027), against 1.04–1.3
 fit, so they fire on the same events as tpr; in stock they partly fire on others.
 
 Inputs: `trgdump.root` from `StrawHitTableDumper` (tracker package) run in the replay job on the trigger's own
-collections (`StrawHitTag: TrigMakeSH`, `PanelHitTag: TrigMakePH`, tree `trigph` (`--tree` for another name)), which also gives the stock hits for
+collections (`StrawHitTag: TrigMakeSH`, `PanelHitTag: TrigMakePH`, tree `trigph` (`--tree` or `TRIGGER_DEVICE_TREE` for another name)), which also gives the stock hits for
 `--check-hits`; `replay.fcl`, `manifest.json` and `inventory.json` from `trigger/replay.py`; the `TimeCluster.weights.xml`
 MLP from Offline `TrkPatRec/data`. Timing: `trigger/device/bench.py` with `mu2efastsim.bench`.
 

@@ -1420,7 +1420,8 @@ def test_stale_response_rows_are_reported():
 
 
 REPLAY_MENU = os.environ.get("TRIGGER_DEVICE_MENU")          # replay.fcl of trigger/replay.py
-REPLAY_DUMP = os.environ.get("TRIGGER_DEVICE_DUMP")          # its trgdump.root (StrawHitTableDumper, tree trigph)
+REPLAY_DUMP = os.environ.get("TRIGGER_DEVICE_DUMP")          # its trgdump.root (StrawHitTableDumper)
+REPLAY_TREE = os.environ.get("TRIGGER_DEVICE_TREE", "trigph")  # the dump's tree (as bench.py and run decide --tree)
 REPLAY_MVA = os.environ.get("TRIGGER_TC_MVA")                # TimeCluster.weights.xml
 RUN2_TRACKER = TPR_ROWS + APR_ROWS + ["apr_TC", "apr_TC_calo", "cst_TimeCluster"]
 
@@ -1435,7 +1436,7 @@ def test_replay_menu_plans_its_tracker_paths_and_decides_with_skipped_paths():
     pytest.importorskip("trkfastsim")
     from trigger.device import aprhelix, chain, run
     cfg = menu.parse_fcl(Path(REPLAY_MENU).read_text())
-    cond = run.conditions(REPLAY_DUMP, "trigph")
+    cond = run.conditions(REPLAY_DUMP, REPLAY_TREE)
     ahf = {**cfg["physics"]["producers"], **cfg["physics"]["filters"]}.get("TrigAprHelixFinder", {})
     if aprhelix.run1a_options(ahf):              # a Run 1A menu: the approximate apr helices are an error
         with pytest.raises(ValueError, match="apr_helix=True"):
@@ -1457,7 +1458,7 @@ def test_replay_menu_plans_its_tracker_paths_and_decides_with_skipped_paths():
     for name in skip:
         assert name not in ch.plan and "maxNHelicez" in ch.skipped[name][0]
     assert ch.mprs == {} and all(p.get("rhf") in ch.rhfs for p in ch.plan.values() if p.get("rhf"))
-    keys, ev, _ = run.load_dump(REPLAY_DUMP, "trigph")
+    keys, ev, _ = run.load_dump(REPLAY_DUMP, REPLAY_TREE)
     _, n, b = next(run.batches(keys, ev, 16, 64))
     out, aux, diag = ch.decide(b)
     assert set(out) == set(ch.plan) and not set(skip) & set(out)

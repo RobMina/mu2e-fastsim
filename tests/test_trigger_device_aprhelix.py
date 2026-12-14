@@ -172,6 +172,52 @@ def _events():
     return [_event(rng, k) for k in kinds]
 
 
+ALIAS_R, ALIAS_STEP, ALIAS_RES, ALIAS_WA = 270.0, 0.47, 2.2, 4.0
+ALIAS_EVENTS = ((1, 2.0), (-1, 4.0), (1, 4.5), (-1, 1.5))      # (helicity sign, phase of segment A's centroid)
+
+
+def _alias_geometry():
+    """The phi-z design of _alias_event from the plane positions: segment A on planes 35-32, segment B on planes 3
+    and 1; A's slope tw (ALIAS_STEP rad per plane), B's slope tr = tw - dl with dl one turn over the distance of the
+    centroids; the isotropic position errors (mm) sa of A (W_A dl^2 = ALIAS_WA) and sb of B (B's hits ALIAS_RES
+    sigma off A's line extended)."""
+    za = [_zplane(p) for p in (35, 34, 33, 32)]
+    zb = [_zplane(p) for p in (3, 1)]
+    ma, mb = sum(za) / len(za), sum(zb) / len(zb)
+    tw = ALIAS_STEP / 85.7
+    dl = 2 * math.pi / (ma - mb)
+    sxa = sum((z - ma) ** 2 for z in za)
+    return {"za": za, "zb": zb, "ma": ma, "mb": mb, "tw": tw, "dl": dl, "tr": tw - dl,
+            "sa": ALIAS_R * dl * math.sqrt(sxa / ALIAS_WA), "sb": ALIAS_R * dl * (zb[0] - zb[1]) / (2 * ALIAS_RES)}
+
+
+def _alias_event(sign, phi_a):
+    """One time cluster whose phi-z windings after the z gap are one turn off until resolveGapAlias shifts them.
+    Six noise-free hits on a circle of radius ALIAS_R through the target (the stopping-target triplet gives the
+    circle; the target sits in the widest empty arc), isotropic errors. Segment A (four hits) lies on a phi-z line of
+    slope sign*tw; segment B (two hits, 2.5 m below) has its centroid on A's line extended (mod 2 pi) and its own
+    slope sign*tr, one turn less across the gap. A is the only seed segment (B has fewer than minLineSegmentHits and
+    lies beyond maxZWindow), so the 2-pi resolution gives B A's winding, with B's hits ALIAS_RES sigma off the line
+    (inside maxPhiZResidual). B's lever arm outweighs A's (W_B dl^2 = 2 ALIAS_RES^2 against ALIAS_WA), so the fit with
+    B shifted by one turn has the lower chi2, and its slope (sign*tr) is inside the momentum window: resolveGapAlias
+    changes the helix. A's step (ALIAS_STEP) keeps its inner hits within isoRad of two others and its neighbours
+    farther apart in phi than their errors (no opposite-sign segment); 24 straw hits accept the helix at once."""
+    g = _alias_geometry()
+    ph = [phi_a + sign * g["tw"] * (z - g["ma"]) for z in g["za"]]
+    ph += [phi_a + sign * (g["tw"] * (g["mb"] - g["ma"]) + g["tr"] * (z - g["mb"])) for z in g["zb"]]
+    sig = [g["sa"]] * len(g["za"]) + [g["sb"]] * len(g["zb"])
+    zs = g["za"] + g["zb"]
+    srt = sorted(p % (2 * math.pi) for p in ph)
+    arcs = [(srt[(k + 1) % len(srt)] - srt[k]) % (2 * math.pi) for k in range(len(srt))]
+    k = int(np.argmax(arcs))
+    po = srt[k] + arcs[k] / 2                       # the target's phase about the centre
+    cx, cy = -ALIAS_R * math.cos(po), -ALIAS_R * math.sin(po)
+    hits = [{"x": cx + ALIAS_R * math.cos(p), "y": cy + ALIAS_R * math.sin(p), "z": z, "udx": 1.0, "udy": 0.0,
+             "uvar": s * s, "vvar": s * s, "edep": 2.0e-3, "time": 1000 + 0.004 * z, "timevar": 9.0, "ncombo": 4,
+             "flag": 0} for p, z, s in zip(ph, zs, sig)]
+    return hits, [{"hits": [5, 2, 0, 4, 3, 1], "calo": -1}], []
+
+
 def _compare(evs, cfg, precision, diag=None):
     """The device seeds and merged seeds of the events (at most E) against the transcriptions with the finder table
     cfg; returns (transcription diag, added to `diag` if given, seeds, seeds removed by the merge)."""
@@ -250,15 +296,18 @@ MAX_DRAWS = 400
 
 @functools.lru_cache(maxsize=None)
 def _events_1a(alias):
-    """A fixed sample, then synthetic events drawn from DRAW_KINDS (fixed seed), each kept when it reaches a counter
-    of NEED_1A (and NEED_ALIAS with the alias test) that is still at zero in the transcription, until all are reached
-    or MAX_DRAWS draws; at most 2 E events. Returns (events, the counters still at zero)."""
+    """A fixed sample (with the alias test, also the _alias_event clusters, where the alias shift must apply), then
+    synthetic events drawn from DRAW_KINDS (fixed seed), each kept when it reaches a counter of NEED_1A (and
+    NEED_ALIAS with the alias test) that is still at zero in the transcription, until all are reached or MAX_DRAWS
+    draws; at most 3 E events. Returns (events, the counters still at zero)."""
     import agnostic_helix_reference as R
     rs = R.settings({**AHF_1A, "minAliasGap": alias})
     need = NEED_1A + (NEED_ALIAS if alias > 0 else ())
     rng = np.random.default_rng(11)
     kinds = ["short", "offset", "two", "short", "offset", "one", "gap", "offset", "short", "edep"]
     evs, diag = [_event(rng, k) for k in kinds], {}
+    if alias > 0:
+        evs += [_alias_event(sg, ph) for sg, ph in ALIAS_EVENTS]
 
     def run(ev):
         d = {}
@@ -269,7 +318,7 @@ def _events_1a(alias):
         for k, v in run(ev).items():
             diag[k] = diag.get(k, 0) + v
     for i in range(MAX_DRAWS):
-        if all(diag.get(k, 0) > 0 for k in need) or len(evs) >= 2 * E:
+        if all(diag.get(k, 0) > 0 for k in need) or len(evs) >= 3 * E:
             break
         ev = _event(rng, DRAW_KINDS[i % len(DRAW_KINDS)])
         d = run(ev)
@@ -297,6 +346,26 @@ def test_run1a_options_match_the_transcription(precision, alias):
     assert nseeds >= 6, (nseeds, diag)
     for key in ("candidates", "target_refits") + NEED_1A + (NEED_ALIAS if alias > 0 else ()):
         assert diag.get(key, 0) > 0, (key, diag)
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_gap_alias_shift_matches_the_transcription(precision):
+    """resolveGapAlias on the constructed clusters of _alias_event (both helicities): in the transcription the alias
+    test shifts the windings after the gap in every cluster and the saved helix takes the shifted slope (tr, not the
+    seed segment's tw); the device seeds and merged seeds equal the transcription's in both precisions."""
+    import agnostic_helix_reference as R
+    cfg = {**AHF_1A, "minAliasGap": 150.0}
+    rs = R.settings(cfg)
+    g = _alias_geometry()
+    evs = [_alias_event(sg, ph) for sg, ph in ALIAS_EVENTS]
+    for (sg, ph), (hs, tcs, cls) in zip(ALIAS_EVENTS, evs):
+        d = {}
+        ref = R.agnostic_helices(_ref_hits(hs), tcs, _ref_cc(cls), rs, d)
+        assert d.get("alias_tested", 0) == 1 and d.get("alias_changed", 0) == 1 and len(ref) == 1, (sg, ph, d)
+        slope = 1.0 / float(ref[0]["lambda"])
+        assert abs(slope - sg * g["tr"]) < abs(slope - sg * g["tw"]), (sg, ph, slope, g["tr"], g["tw"])
+    diag, nseeds, _ = _compare(evs, cfg, precision)
+    assert nseeds == len(evs) and diag.get("alias_changed", 0) == len(evs), (nseeds, diag)
 
 
 def test_settings_reject_unsupported():
