@@ -14,9 +14,11 @@ pieces, and, when the inputs are set, the pieces against stock:
   first events, every stored field bit for bit.
 
 The reference is Offline v13_52_00 (SimJob MDC2025bj) with KinKal v3.10.0: compare with replays of that release.
-TRIGGER_KF_KINKAL=v3.9.0 selects the earlier KinKal radiative loss for the Offline v13_41_01 replays (their menu
-carries its ElectronBrehmsFraction 0.03); the other changes of the move have no switch."""
+TRIGGER_KF_KINKAL=v3.9.0 makes the stock comparisons reproduce Offline v13_41_01 with KinKal v3.9.0 instead (every
+release-dependent rule together: radiative loss with ElectronBrehmsFraction 0.03, zTime, t0, zref, seed flags), for
+the replays made with that release; an empty or unknown value raises."""
 from pathlib import Path
+import contextlib
 import math
 import os
 import pickle
@@ -332,8 +334,8 @@ def test_jax_materials_vs_reference(x64, release):
     data = str(ROOT / "trigger" / "device" / "data")
     db = K.MaterialDB(data, release=release)
     env = FM.MatEnv.from_dir(data)
-    cfg = dict(elossmode=1, solid=9.99999e-1, gas=9.999999e-1, ebrehms=K.KINKAL_RELEASES[release])
-    assert KJ.KINKAL_RELEASES[release][1] == cfg["ebrehms"]
+    cfg = dict(elossmode=1, solid=9.99999e-1, gas=9.999999e-1, ebrehms=K.KINKAL_RELEASES[release]["ebrehms"])
+    assert KJ.KINKAL_RELEASES[release]["ebrehms"] == cfg["ebrehms"]
     for name in ("straw-gas", "straw-wall", "straw-wire", "Kapton"):
         ref = db.det(name)
         M = KJ.det_material(env.material(name), cfg, release)
@@ -391,7 +393,9 @@ def test_jax_field_vs_reference(x64):
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_jax_kalseeds_vs_stock(dump, precision):
     """The device fit on the first dump events: every stored field of every stock KalSeed bit for bit, no KalSeed
-    where stock has none, no overflow; in either precision of the chain (the port runs in float64 either way)."""
+    where stock has none, no overflow; float64: Fitter.fit (the host entry); float32: Fitter.traced inside a jit with
+    x64 off, the host lanes' 64-bit fields as bit pairs, as the chain runs it (the strict trace is float64 either
+    way)."""
     jax = pytest.importorskip("jax")
     from trigger.device import calogeom, kinkal as KJ, menu, run as R
     from trigger.device.bfield import BZ0
@@ -412,7 +416,10 @@ def test_jax_kalseeds_vs_stock(dump, precision):
             for i, h in enumerate(e["hs"][seedcol]):
                 lanes.append(KJ.host_lane(e, seedcol, h, tabs["straws"], geo))
                 stock.append(st.get(i))
-        out, ok, ovf, err = jax.device_get(F.fit(KJ.stack_lanes(lanes)))
+        if precision == "float64":
+            out, ok, ovf, err = jax.device_get(F.fit(KJ.stack_lanes(lanes)))
+        else:
+            out, ok, ovf, err = _jit_bits(lambda L, a: F.traced(L, a))(KJ.stack_lanes(lanes), F.args())
         assert not np.any(ovf)
         n = 0
         for j, s in enumerate(stock):
@@ -495,6 +502,119 @@ def test_jax_bkg_ann_vs_reference(precision):
 
 
 # ------------------------------------------- the move to Offline v13_52_00 (SimJob MDC2025bj) with KinKal v3.10.0
+RELEASES = ["v3.10.0", "v3.9.0"]
+
+
+class _precision:
+    """The global precision of the chain for a test: float32 is jax_enable_x64 off (only exact.strict traces run in
+    float64, as in the chain), float64 is on."""
+
+    def __init__(self, precision):
+        self.on = precision == "float64"
+
+    def __enter__(self):
+        import jax
+        self.old = jax.config.jax_enable_x64
+        jax.config.update("jax_enable_x64", self.on)
+
+    def __exit__(self, *exc):
+        import jax
+        jax.config.update("jax_enable_x64", self.old)
+
+
+def _jit_bits(fn, release=None):
+    """fn under exact.strict (and the rules of `release`, when given) inside a jit that runs in the global precision
+    of the test: no outer jax.enable_x64, so with x64 off the jit is a float32 one, as the chain's. The 64-bit
+    arguments and results cross the jit boundary as uint32 bit pairs, as the chain passes the fit its float64 tables
+    (Fitter.args: _u32, unpacked in the trace with _f64)."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import kinkal as KJ
+    wide = {"float64": jnp.float64, "int64": jnp.int64}
+    outdef = {}
+
+    def f(kinds, tdef, z, leaves):
+        with KJ.strict(z), (KJ.release_rules(release) if release else contextlib.nullcontext()):
+            a = [jax.lax.bitcast_convert_type(x, wide[k]) if k in wide else x for k, x in zip(kinds, leaves)]
+            out, odef = jax.tree.flatten(fn(*jax.tree.unflatten(tdef, a)))
+            out = [jnp.asarray(r) for r in out]
+            outdef[(kinds, tdef)] = (odef, tuple(r.dtype.name for r in out))
+            return [jax.lax.bitcast_convert_type(r, jnp.uint32) if r.dtype.name in wide else r for r in out]
+
+    jf = jax.jit(f, static_argnums=(0, 1))
+
+    def call(*args):
+        leaves, tdef = jax.tree.flatten(args)
+        leaves = [np.asarray(x) for x in leaves]
+        kinds = tuple(x.dtype.name for x in leaves)
+        packed = [np.ascontiguousarray(x).view(np.uint32).reshape(x.shape + (2,)) if k in wide else x
+                  for x, k in zip(leaves, kinds)]
+        res = jf(kinds, tdef, jnp.zeros(3, jnp.int32), [jnp.asarray(x) for x in packed])
+        odef, okinds = outdef[(kinds, tdef)]
+        out = [np.ascontiguousarray(np.asarray(r)).view(np.dtype(k))[..., 0] if k in wide else np.asarray(r)
+               for r, k in zip(res, okinds)]
+        return jax.tree.unflatten(odef, out)
+    return call
+
+
+def _kc():
+    """The fit particle of the synthetic trajectories (inside the strict trace: float64 constants)."""
+    import jax.numpy as jnp
+    return {"mass": jnp.asarray(K.ELECTRON_MASS, jnp.float64), "charge": jnp.asarray(-1.0, jnp.float64)}
+
+
+def _bits(x):
+    return np.asarray(x, np.float64).view(np.int64)
+
+
+def test_release_tables():
+    """One release switch, the same table in the port and the transcription: each release selects its whole rule set
+    (radiative loss and fraction, zTime, t0, zref, the seed flags, KalSeedFilter's configuration handling); outside a
+    release_rules context the rules are the default release's; an empty or unknown release raises."""
+    pytest.importorskip("jax")
+    from trigger.device import kinkal as KJ
+    assert KJ.KINKAL_RELEASE == K.KINKAL_RELEASE == "v3.10.0"
+    assert KJ.KINKAL_RELEASES == K.KINKAL_RELEASES == {
+        "v3.10.0": {"offline": "v13_52_00", "erad": "kinkal_v3_10", "ebrehms": 0.09277414, "ztime": "iterate",
+                    "t0": "reference_time", "zref": True, "clear_extrap_flags": True, "kalseedfilter": "v13_52_00"},
+        "v3.9.0": {"offline": "v13_41_01", "erad": "legacy", "ebrehms": 0.03, "ztime": "single", "t0": "front",
+                   "zref": False, "clear_extrap_flags": False, "kalseedfilter": "v13_41_01"}}
+    for M in (KJ, K):
+        for rel in RELEASES:
+            with M.release_rules(rel):
+                assert {k: M._rule(k) for k in M.KINKAL_RELEASES[rel]} == M.KINKAL_RELEASES[rel]
+                other = "v3.9.0" if rel == "v3.10.0" else "v3.10.0"
+                with M.release_rules(other):                     # nested: the innermost release
+                    assert M._rule("ztime") == M.KINKAL_RELEASES[other]["ztime"]
+                assert M._rule("ztime") == M.KINKAL_RELEASES[rel]["ztime"]
+        assert {k: M._rule(k) for k in M.KINKAL_RELEASES["v3.10.0"]} == M.KINKAL_RELEASES["v3.10.0"]
+        for bad in ("", "v3.11.0", None, "V3.9.0"):
+            with pytest.raises(ValueError):
+                with M.release_rules(bad):
+                    pass
+    for rel in RELEASES:
+        assert KJ.erad_model(rel, KJ.KINKAL_RELEASES[rel]["ebrehms"]) == KJ.KINKAL_RELEASES[rel]["erad"]
+
+
+def test_release_from_env(monkeypatch):
+    """TRIGGER_KF_KINKAL (the chain's release switch, kinkal.release_from_env): unset is the default release; a
+    release name selects it; an empty or unknown value raises an error that names the releases."""
+    pytest.importorskip("jax")
+    from trigger.device import kinkal as KJ
+    monkeypatch.delenv("TRIGGER_KF_KINKAL", raising=False)
+    assert KJ.release_from_env() == "v3.10.0"
+    for rel in RELEASES:
+        monkeypatch.setenv("TRIGGER_KF_KINKAL", rel)
+        assert KJ.release_from_env() == rel
+    for bad in ("", "v3.11.0", "3.9.0", " v3.9.0"):
+        monkeypatch.setenv("TRIGGER_KF_KINKAL", bad)
+        with pytest.raises(ValueError, match="TRIGGER_KF_KINKAL.*v3.10.0.*v3.9.0"):
+            KJ.release_from_env()
+    assert KJ.release_from_env({}) == "v3.10.0"
+    with pytest.raises(ValueError):
+        KJ.release_from_env({"TRIGGER_KF_KINKAL": ""})
+
+
 def test_radiative_loss_pairs():
     """KinKal #236 and Offline #2168 go together: the v3.10.0 form is the v3.9.0 one divided by 3 (to rounding), and
     a fraction of the other release raises, in the port and in the transcription."""
@@ -502,8 +622,6 @@ def test_radiative_loss_pairs():
     from mu2efastsim import fitmaterial as FM
     from trigger.device import kinkal as KJ
     data = str(ROOT / "trigger" / "device" / "data")
-    assert KJ.KINKAL_RELEASE == K.KINKAL_RELEASE == "v3.10.0"
-    assert KJ.KINKAL_RELEASES == {"v3.10.0": ("kinkal_v3_10", 0.09277414), "v3.9.0": ("legacy", 0.03)}
     for rel, frac in (("v3.10.0", 0.03), ("v3.9.0", 0.09277414)):
         with pytest.raises(ValueError):
             KJ.erad_model(rel, frac)
@@ -515,9 +633,10 @@ def test_radiative_loss_pairs():
     base = dict(elossmode=1, solid=9.99999e-1, gas=9.999999e-1)
     for name in ("straw-gas", "straw-wall"):
         y = 0.05
-        new = KJ.det_material(env.material(name), {**base, "ebrehms": 0.09277414}, "v3.10.0")
-        db = K.MaterialDB(data, release="v3.10.0").det(name)
-        assert new["erad"] == db.erad and new["eradvar"] == db.eradvar
+        for rel in RELEASES:
+            dev = KJ.det_material(env.material(name), {**base, "ebrehms": KJ.KINKAL_RELEASES[rel]["ebrehms"]}, rel)
+            db = K.MaterialDB(data, release=rel).det(name)
+            assert dev["erad"] == db.erad and dev["eradvar"] == db.eradvar
         a = FM.ERAD_MODELS["kinkal_v3_10"](y)
         b = FM.ERAD_MODELS["legacy"](y)
         assert abs(3.0 * a - b) < 1e-15
@@ -552,46 +671,41 @@ def test_pt_nearest_binary_search(precision):
     """pt_nearest (libstdc++ std::lower_bound, KinKal #227) equals the transcription's nearestIndex and the first
     piece ending at or after t (the earlier linear scan) on ordered pieces, with the clamps (at or before the first
     piece: 0, at or after the last: n - 1), exact piece boundaries, zero-length pieces, NaN and infinities, n = 1 and
-    n = NP, and padding slots beyond n ignored; in either precision of the chain."""
-    jax = pytest.importorskip("jax")
-    import jax.numpy as jnp
+    n = NP, and padding slots beyond n ignored; in a float32 chain (x64 off, the float64 inputs as bit pairs) and a
+    float64 one."""
+    pytest.importorskip("jax")
     from trigger.device import kinkal as KJ
-    old = jax.config.jax_enable_x64
-    jax.config.update("jax_enable_x64", precision == "float64")
-    try:
-        with jax.enable_x64(True):
-            f = _jit_strict(lambda tr, n, t: KJ.pt_nearest({"tr": tr, "n": n}, t))
-            for ranges, times in _ends_cases():
-                n = len(ranges)
-                for pad in (0.0, -1e9, np.nan):
-                    tr = np.full((KJ.NP, 2), pad)
-                    tr[:n] = ranges
-                    ptraj = K.PTraj([_Piece(b, e) for b, e in ranges])
-                    for t in times:
-                        got = int(f(jnp.asarray(tr), jnp.asarray(n, jnp.int32), jnp.asarray(t, jnp.float64)))
-                        want = ptraj.nearestIndex(t)
-                        if t <= ranges[0][0]:
-                            lin = 0
-                        elif t >= ranges[-1][1]:
-                            lin = n - 1
-                        else:
-                            lin = next((i for i, (b, e) in enumerate(ranges) if not e < t), 0)
-                        assert got == want == lin, (n, pad, t, got, want, lin)
-            # unordered ends: the port follows libstdc++'s bisection like the transcription
-            rng = np.random.default_rng(7)
-            for _ in range(50):
-                n = int(rng.integers(2, 40))
-                ends = rng.uniform(0.0, 100.0, n)
-                ranges = [(float(min(ends[0], 0.0) - 1.0), float(ends[0]))] + [(0.0, float(e)) for e in ends[1:]]
-                ranges[-1] = (0.0, 200.0)
-                tr = np.zeros((KJ.NP, 2))
+    with _precision(precision):
+        f = _jit_bits(lambda tr, n, t: KJ.pt_nearest({"tr": tr, "n": n}, t))
+        for ranges, times in _ends_cases():
+            n = len(ranges)
+            for pad in (0.0, -1e9, np.nan):
+                tr = np.full((KJ.NP, 2), pad)
                 tr[:n] = ranges
                 ptraj = K.PTraj([_Piece(b, e) for b, e in ranges])
-                for t in rng.uniform(0.0, 120.0, 10):
-                    got = int(f(jnp.asarray(tr), jnp.asarray(n, jnp.int32), jnp.asarray(float(t), jnp.float64)))
-                    assert got == ptraj.nearestIndex(float(t))
-    finally:
-        jax.config.update("jax_enable_x64", old)
+                for t in times:
+                    got = int(f(tr, np.int32(n), np.float64(t)))
+                    want = ptraj.nearestIndex(t)
+                    if t <= ranges[0][0]:
+                        lin = 0
+                    elif t >= ranges[-1][1]:
+                        lin = n - 1
+                    else:
+                        lin = next((i for i, (b, e) in enumerate(ranges) if not e < t), 0)
+                    assert got == want == lin, (n, pad, t, got, want, lin)
+        # unordered ends: the port follows libstdc++'s bisection like the transcription
+        rng = np.random.default_rng(7)
+        for _ in range(50):
+            n = int(rng.integers(2, 40))
+            ends = rng.uniform(0.0, 100.0, n)
+            ranges = [(float(min(ends[0], 0.0) - 1.0), float(ends[0]))] + [(0.0, float(e)) for e in ends[1:]]
+            ranges[-1] = (0.0, 200.0)
+            tr = np.zeros((KJ.NP, 2))
+            tr[:n] = ranges
+            ptraj = K.PTraj([_Piece(b, e) for b, e in ranges])
+            for t in rng.uniform(0.0, 120.0, 10):
+                got = int(f(tr, np.int32(n), np.float64(t)))
+                assert got == ptraj.nearestIndex(float(t))
 
 
 def _ptraj_pieces(bnoms, ranges, t0s=None, lam=210.0):
@@ -618,124 +732,259 @@ def _with_transforms(KJ, T, n):
     return {**T, "g2l": g2l, "l2g": l2g, "n": n}
 
 
+def _single_step_z_time(ptraj, zpos, thint):
+    """Mu2eKinKal::zTime of Offline v13_41_01 written out: per piece, one step thint + (zpos - z(thint)) / vz(thint),
+    until the nearest piece stays the same, 100 tries at most."""
+    t = thint
+    zi = ptraj.nearestIndex(t)
+    for _ in range(100):
+        old = zi
+        p = ptraj.pieces[zi]
+        t = t + (zpos - p.position3(t)[2]) / p.velocity(t)[2]
+        zi = ptraj.nearestIndex(t)
+        if zi == old:
+            break
+    return t
+
+
+@pytest.mark.parametrize("release", RELEASES)
 @pytest.mark.parametrize("precision", ["float32", "float64"])
-def test_z_time_vs_reference(precision):
-    """PiecewiseTrajectory::zTime with LoopHelix::zTime (Offline #2204, KinKal v3.10.0) against the transcription, bit
-    for bit: tilted fields (several LoopHelix steps), hints in every piece and outside the range, z planes across the
-    pieces; LoopHelix::zTime alone too."""
-    jax = pytest.importorskip("jax")
-    import jax.numpy as jnp
+def test_z_time_vs_reference(precision, release):
+    """The fit's zTime against the transcription, bit for bit, in each release mode: v3.10.0, PiecewiseTrajectory::
+    zTime with LoopHelix::zTime (Offline #2204); v3.9.0, Mu2eKinKal::zTime, one step per piece (also against the
+    step written out here). Tilted fields (several LoopHelix steps), hints in every piece and outside the range,
+    z planes across the pieces; the per-piece steps alone too. In a float32 chain and a float64 one."""
+    pytest.importorskip("jax")
     from trigger.device import kinkal as KJ
-    old = jax.config.jax_enable_x64
-    jax.config.update("jax_enable_x64", precision == "float64")
-    try:
-        with jax.enable_x64(True):
-            bnoms = [(0.01, -0.02, 1.0), (0.03, 0.01, 0.98), (-0.02, 0.04, 1.02)]
-            ranges = [(1600.0, 1625.0), (1625.0, 1650.0), (1650.0, 1700.0)]
-            pieces = _ptraj_pieces(bnoms, ranges)
-            ptraj = K.PTraj(pieces)
-            T, n = _device_traj(pieces)
-            Kc = {"mass": jnp.asarray(K.ELECTRON_MASS), "charge": jnp.asarray(-1.0)}
-            fz = _jit_strict(lambda T, z, t: KJ.z_time(_with_transforms(KJ, T, n), Kc, z, t))
-            fp = _jit_strict(lambda T, i, z, t: KJ.lh_z_time(KJ.pt_piece(_with_transforms(KJ, T, n), i), Kc, z, t))
-            Tj = jax.tree.map(jnp.asarray, T)
-            nsteps = 0
+    bnoms = [(0.01, -0.02, 1.0), (0.03, 0.01, 0.98), (-0.02, 0.04, 1.02)]
+    ranges = [(1600.0, 1625.0), (1625.0, 1650.0), (1650.0, 1700.0)]
+    pieces = _ptraj_pieces(bnoms, ranges)
+    ptraj = K.PTraj(pieces)
+    T, n = _device_traj(pieces)
+    step = KJ.lh_z_time if release == "v3.10.0" else KJ.lh_z_time_single
+    with _precision(precision):
+        fz = _jit_bits(lambda T, z, t: KJ.z_time(_with_transforms(KJ, T, n), _kc(), z, t), release)
+        fp = _jit_bits(lambda T, i, z, t: step(KJ.pt_piece(_with_transforms(KJ, T, n), i), _kc(), z, t), release)
+        differ = 0
+        with K.release_rules(release):
             for z in (-1500.0, -600.0, -0.5, 0.0, 250.0, 900.0, 1500.0):
                 for th in (1590.0, 1600.0, 1612.3, 1625.0, 1640.0, 1660.0, 1699.9, 1710.0):
-                    got = float(fz(Tj, jnp.asarray(z), jnp.asarray(th)))
+                    got = fz(T, np.float64(z), np.float64(th))
                     want = K.z_time(ptraj, z, th)
-                    assert np.float64(got).view(np.int64) == np.float64(want).view(np.int64), (z, th, got, want)
+                    assert _bits(got) == _bits(want), (z, th, got, want)
+                    single = _single_step_z_time(ptraj, z, th)
+                    if release == "v3.9.0":
+                        assert _bits(want) == _bits(single), (z, th, want, single)
+                    differ += want != single
                     for i, p in enumerate(pieces):
-                        g = float(fp(Tj, jnp.asarray(i, jnp.int32), jnp.asarray(z), jnp.asarray(th)))
-                        w = p.zTime(z, th)
-                        assert np.float64(g).view(np.int64) == np.float64(w).view(np.int64), (i, z, th, g, w)
-                        nsteps += abs(p.position3(th)[2] - z) >= 1e-6 and abs(p.position3(th + (z - p.position3(
-                            th)[2]) / p.velocity(th)[2])[2] - z) >= 1e-6
-            assert nsteps > 0                     # cases where one step of the old zTime was not enough
-    finally:
-        jax.config.update("jax_enable_x64", old)
+                        g = fp(T, np.int32(i), np.float64(z), np.float64(th))
+                        w = p.zTime(z, th) if release == "v3.10.0" else p.zTimeSingle(z, th)
+                        assert _bits(g) == _bits(w), (i, z, th, g, w)
+    if release == "v3.10.0":
+        assert differ > 0                     # cases where the iteration moves past the old single step
 
 
+T0_CASES = {   # piece t0s -> (KinKal v3.10.0's PiecewiseTrajectory::t0, v3.9.0's), pieces [0, 10) [10, 20) [20, 30]
+    (15.0, 15.0, 15.0): (15.0, 15.0),     # consistent
+    (-5.0, 12.0, 25.0): (25.0, -5.0),     # front t0 before the range: v3.10.0 starts from the back; v3.9.0 keeps it
+    (-5.0, 8.0, 40.0): (8.0, -5.0),       # back after it too: middle -> no consistent piece -> fallback (piece 1)
+    (12.0, 5.0, 25.0): (12.0, 12.0),      # a 2-cycle: 10 moves, ends in range
+    (3.0, 9.0, 27.0): (3.0, 3.0),
+    (10.0, 14.0, 25.0): (10.0, 10.0),     # on a piece end: nearestIndex gives that piece, inRange excludes its end
+    (-5.0, 31.0, 40.0): (-5.0, -5.0),     # v3.10.0: a run off the end -> fallback
+}
+
+
+@pytest.mark.parametrize("release", RELEASES)
 @pytest.mark.parametrize("precision", ["float32", "float64"])
-def test_pt_t0_vs_reference(precision):
-    """PiecewiseTrajectory::t0 (KinKal #231) against the transcription: a self-consistent piece, a front t0 before the
-    range (start from the back), a back t0 after it (start from the middle), a 2-cycle that exhausts the 10 moves and
-    the fallback to the piece whose t0 is closest to its range; the stock value is checked too."""
-    jax = pytest.importorskip("jax")
-    import jax.numpy as jnp
+def test_pt_t0_vs_reference(precision, release):
+    """PiecewiseTrajectory::t0 against the transcription and the stock values, in each release mode: v3.10.0
+    (KinKal #231: start rules, 10 moves, fallback to the piece whose reference time is closest to its range) and
+    v3.9.0 (from the front piece's t0, 10 moves, no fallback). In a float32 chain and a float64 one."""
+    pytest.importorskip("jax")
     from trigger.device import kinkal as KJ
-    old = jax.config.jax_enable_x64
-    jax.config.update("jax_enable_x64", precision == "float64")
-    try:
-        with jax.enable_x64(True):
-            bnoms = [(0.0, 0.0, 1.0)] * 3
-            ranges = [(0.0, 10.0), (10.0, 20.0), (20.0, 30.0)]
-            Kc = {"mass": jnp.asarray(K.ELECTRON_MASS), "charge": jnp.asarray(-1.0)}
-            f = _jit_strict(lambda T: KJ._pt_t0(_with_transforms(KJ, T, 3), Kc))
-            # (piece t0s, KinKal v3.10.0's t0): consistent; front before the range -> back; back after it -> middle ->
-            # no consistent piece -> fallback (piece 1 closest); a 2-cycle (10 moves, ends in range); a t0 on a piece
-            # end (nearestIndex gives that piece, inRange excludes its end) -> fallback; a run off the end -> fallback
-            for t0s, expect in (((15.0, 15.0, 15.0), 15.0), ((-5.0, 12.0, 25.0), 25.0), ((-5.0, 8.0, 40.0), 8.0),
-                                ((12.0, 5.0, 25.0), 12.0), ((3.0, 9.0, 27.0), 3.0), ((10.0, 14.0, 25.0), 10.0),
-                                ((-5.0, 31.0, 40.0), -5.0)):
-                pieces = _ptraj_pieces(bnoms, ranges, t0s)
-                T, _ = _device_traj(pieces)
-                got = float(f(jax.tree.map(jnp.asarray, T)))
+    bnoms = [(0.0, 0.0, 1.0)] * 3
+    ranges = [(0.0, 10.0), (10.0, 20.0), (20.0, 30.0)]
+    col = RELEASES.index(release)
+    with _precision(precision):
+        f = _jit_bits(lambda T: KJ._pt_t0(_with_transforms(KJ, T, 3), _kc()), release)
+        for t0s, expect in T0_CASES.items():
+            pieces = _ptraj_pieces(bnoms, ranges, t0s)
+            T, _ = _device_traj(pieces)
+            got = f(T)
+            with K.release_rules(release):
                 want = K.PTraj(pieces).t0()
-                assert np.float64(got).view(np.int64) == np.float64(want).view(np.int64), (t0s, got, want)
-                assert want == expect, (t0s, want)
-    finally:
-        jax.config.update("jax_enable_x64", old)
+            assert _bits(got) == _bits(want), (t0s, got, want)
+            assert want == expect[col], (t0s, want)
 
 
-def test_local_position_zero_z_sign(x64):
-    """LoopHelix::localPosition adds zref (0) to the local z (KinKal v3.10.0): at t = t0 with lam < 0 the product is
-    -0.0 and stock's position has +0.0; the port's bits equal the transcription's."""
+@pytest.mark.parametrize("release", RELEASES)
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_local_position_zero_z_sign(precision, release):
+    """LoopHelix::localPosition: KinKal v3.10.0 adds zref (0) to the local z, so at t = t0 with lam < 0 the -0.0
+    product becomes +0.0; KinKal v3.9.0 keeps -0.0. The port's bits equal the transcription's in each mode."""
+    pytest.importorskip("jax")
     import jax.numpy as jnp
     from trigger.device import kinkal as KJ
     h = K.LoopHelix([250.0, -210.0, -300.0, -400.0, 0.7, 1635.0], np.diag([25.0, 25.0, 25.0, 25.0, 4e-4, 25.0]),
                     K.ELECTRON_MASS, -1, (0.0, 0.0, 1.0), (1600.0, 1700.0))
-    Kc = {"mass": jnp.asarray(h.mass), "charge": jnp.asarray(float(h.charge))}
-    f = _jit_strict(lambda pars, bnom, t: KJ.lh_position3(KJ.piece(pars, jnp.zeros((6, 6)), bnom,
-                                                                    jnp.asarray(h.trange)), Kc, t))
-    for t in (1635.0, 1650.0):
-        got = np.asarray(f(jnp.asarray(h.pars), jnp.asarray(h.bnom), jnp.asarray(t)), np.float64)
-        want = np.array(h.position3(t), np.float64)
-        assert np.array_equal(got.view(np.int64), want.view(np.int64)), (t, got, want)
-    assert np.signbit(h.localPosition(1635.0)[2]) == False          # noqa: E712
+    with _precision(precision):
+        f = _jit_bits(lambda pars, bnom, tr, t: (
+            KJ.lh_local_position(KJ.piece(pars, jnp.zeros((6, 6), jnp.float64), bnom, tr), _kc(), t),
+            KJ.lh_position3(KJ.piece(pars, jnp.zeros((6, 6), jnp.float64), bnom, tr), _kc(), t)), release)
+        with K.release_rules(release):
+            for t in (1635.0, 1650.0):
+                loc, pos = f(np.asarray(h.pars, np.float64), np.asarray(h.bnom, np.float64),
+                             np.asarray(h.trange, np.float64), np.float64(t))
+                assert np.array_equal(_bits(loc), _bits(h.localPosition(t))), (t, loc)
+                assert np.array_equal(_bits(pos), _bits(h.position3(t))), (t, pos)
+            assert bool(np.signbit(h.localPosition(1635.0)[2])) == (release == "v3.9.0")
 
 
-def _response_cfg(halfvp):
-    return {"useNonLinearDrift": True, "eBins": 12, "eBinWidth": 0.5,
-            "eHalfPVScale": [0.90, 0.87, 0.95, 1.02, 1.09, 1.14, 1.17, 1.21, 1.23, 1.24, 1.23, 1.26],
-            "defaultHalfPropVelocity": 100.0, "strawHalfPropVelocity": halfvp, "driftOffBins": [0.0, 2.5],
-            "driftOffset": [0.0, 0.0], "driftRMSBins": [0.0, 2.5], "signedDriftRMS": [0.1, 0.1],
-            "unsignedDriftRMS": [0.2, 0.2], "dRdTScale": 1.0, "driftIgnorePhi": False}
+def test_release_rules_reach_the_fits(monkeypatch):
+    """The release of a Fitter (settings' "release") is the rule set its trace runs with (Fitter.traced), and the
+    release of a FitContext is the one fit_helix runs with: a v3.9.0 fit cannot pick up a v3.10.0 rule."""
+    jax = pytest.importorskip("jax")
+    from trigger.device import kinkal as KJ
+    for rel in RELEASES:
+        seen = {}
+
+        def stub(X, S, R, D, SM, maps):
+            seen.update({k: KJ._rule(k) for k in KJ.KINKAL_RELEASES[rel]})
+            return X["kedep"]
+
+        monkeypatch.setattr(KJ, "fit_one", stub)
+        F = _stub_fitter(KJ, _response_cfg([]), rel)
+        with _precision("float32"):
+            run = _jit_bits(lambda L, a: F.traced(L, a))
+            run({"H": {"sid": np.zeros((2, 3), np.int64)}, "kedep": np.zeros((2, 3))}, F.args())
+        assert seen == KJ.KINKAL_RELEASES[rel]
+
+        class Ctx:
+            release = rel
+        monkeypatch.setattr(K, "_fit_helix", lambda ctx, ev, seedcol, h, fdir=None: {
+            k: K._rule(k) for k in K.KINKAL_RELEASES[rel]})
+        assert K.fit_helix(Ctx(), None, None, None) == K.KINKAL_RELEASES[rel]
 
 
-def test_half_prop_v_per_straw(x64):
+def _response_cfg(halfvp, **kw):
+    c = {"useNonLinearDrift": True, "eBins": 12, "eBinWidth": 0.5,
+         "eHalfPVScale": [0.90, 0.87, 0.95, 1.02, 1.09, 1.14, 1.17, 1.21, 1.23, 1.24, 1.23, 1.26],
+         "tdCentralRes": [0.6] * 12, "tdResSlope": [0.0] * 12, "totTBins": 3, "totEBins": 2,
+         "totDriftTime": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+         "defaultHalfPropVelocity": 100.0, "strawHalfPropVelocity": halfvp, "driftOffBins": [0.0, 2.5],
+         "driftOffset": [0.0, 0.0], "driftRMSBins": [0.0, 2.5], "signedDriftRMS": [0.1, 0.1],
+         "unsignedDriftRMS": [0.2, 0.2], "llDriftTimeOffBins": [0.0, 2.5], "llDriftTimeOffset": [0.0, 0.0],
+         "llDriftTimeRMSBins": [0.0, 2.5], "llDriftTimeRMS": [2.0, 2.0], "dRdTScale": 1.0, "driftIgnorePhi": False}
+    c.update(kw)
+    return c
+
+
+def test_straw_response_config_checks():
+    """StrawResponseMaker's length checks (Offline v13_52_00, as v13_41_01), in the port and the transcription: the
+    drift resolution vectors, eHalfPVScale / tdCentralRes / tdResSlope with eBins entries, totDriftTime with
+    totTBins x totEBins, strawHalfPropVelocity empty, a multiple of 96 or one per unique straw."""
+    pytest.importorskip("jax")
+    from trigger.device import kinkal as KJ
+    KJ.build_response(_response_cfg([]))
+    K.StrawResponse(_response_cfg([]), None)
+    drift = [dict(unsignedDriftRMS=[0.2]), dict(driftOffBins=[0.0, 1.0, 2.5]), dict(driftRMSBins=[0.0]),
+             dict(llDriftTimeOffBins=[0.0]), dict(llDriftTimeRMSBins=[0.0, 1.0, 2.0]), dict(llDriftTimeOffset=[0.0]),
+             dict(llDriftTimeRMS=[2.0])]
+    calib = [dict(eHalfPVScale=[1.0] * 11), dict(tdCentralRes=[0.6] * 13), dict(tdResSlope=[]),
+             dict(totDriftTime=[1.0] * 5), dict(totEBins=3), dict(eBins=13)]
+    for kw in drift:
+        with pytest.raises(ValueError, match="drift res vector lengths incorrect"):
+            KJ.build_response(_response_cfg([], **kw))
+        with pytest.raises(ValueError, match="drift res vector lengths incorrect"):
+            K.StrawResponse(_response_cfg([], **kw), None)
+    for kw in calib + [dict(strawHalfPropVelocity=[100.0] * 95), dict(strawHalfPropVelocity=[100.0] * 97)]:
+        with pytest.raises(ValueError, match="calibration vector lengths incorrect"):
+            KJ.build_response(_response_cfg(kw.pop("strawHalfPropVelocity", []), **kw))
+    for kw in calib + [dict(strawHalfPropVelocity=[100.0] * 95)]:
+        with pytest.raises(ValueError, match="calibration vector lengths incorrect"):
+            K.StrawResponse(_response_cfg(kw.pop("strawHalfPropVelocity", []), **kw), None)
+    KJ.build_response(_response_cfg([], llDriftTimeOffset=[0.0] * 3, llDriftTimeRMS=[2.0] * 4))   # >= 2 is enough
+
+
+def _sids(rng, n=60):
+    sids = [int(pl << 10) | int(pa << 7) | int(st)
+            for pl, pa, st in zip(rng.integers(0, 36, n), rng.integers(0, 6, n), rng.integers(0, 96, n))]
+    return sids + [0, (35 << 10) | (5 << 7) | 95]
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_half_prop_v_per_straw(precision):
     """StrawResponse::halfPropV with Offline #2112's per-straw strawHalfPropVelocity (96 values, straw u takes
     u % 96; or one per unique straw) and with the empty list (the default): port equals transcription bit for bit,
-    StrawId bits to the unique straw as StrawId::uniqueStraw."""
-    import jax.numpy as jnp
+    StrawId bits to the unique straw as StrawId::uniqueStraw; in a float32 chain and a float64 one (the per-straw
+    table as bit pairs)."""
+    pytest.importorskip("jax")
     from trigger.device import kinkal as KJ
     rng = np.random.default_rng(13)
-    sids = [int(pl << 10) | int(pa << 7) | int(st)
-            for pl, pa, st in zip(rng.integers(0, 36, 60), rng.integers(0, 6, 60), rng.integers(0, 96, 60))]
-    sids += [0, (35 << 10) | (5 << 7) | 95]
-    for halfvp in ([], [float(x) for x in rng.uniform(38.0, 91.0, 96)],
-                   [float(x) for x in rng.uniform(38.0, 91.0, KJ.NUSTRAWS)]):
-        cfg = _response_cfg(halfvp)
-        R = KJ.build_response(cfg)
-        ref = K.StrawResponse(cfg, None)
-        f = _jit_strict(lambda k, s: KJ.half_prop_v(R, k, s))
-        for sid in sids:
-            assert int(KJ.unique_straw(np.int64(sid))) == K.unique_straw(sid)
-            for kedep in (0.0, 0.7, 2.49, 3.3, 5.6, 9.0):
-                got = float(f(jnp.asarray(kedep), jnp.asarray(sid, jnp.int64)))
-                assert got == ref.halfPropV(sid, kedep), (len(halfvp), sid, kedep)
-    with pytest.raises(ValueError):
-        KJ.build_response(_response_cfg([100.0] * 95))
+    sids = _sids(rng)
+    with _precision(precision):
+        for halfvp in ([], [float(x) for x in rng.uniform(38.0, 91.0, 96)],
+                       [float(x) for x in rng.uniform(38.0, 91.0, KJ.NUSTRAWS)]):
+            cfg = _response_cfg(halfvp)
+            R = KJ.build_response(cfg)
+            ref = K.StrawResponse(cfg, None)
+            if R["halfvp_u"] is None:
+                f = _jit_bits(lambda k, s: KJ.half_prop_v(R, k, s))
+                g = lambda k, s: f(k, s)
+            else:
+                f = _jit_bits(lambda u, k, s: KJ.half_prop_v({**R, "halfvp_u": u}, k, s))
+                g = lambda k, s: f(R["halfvp_u"], k, s)
+            for sid in sids:
+                assert int(KJ.unique_straw(np.int64(sid))) == K.unique_straw(sid)
+                for kedep in (0.0, 0.7, 2.49, 3.3, 5.6, 9.0):
+                    got = g(np.float64(kedep), np.int64(sid))
+                    assert _bits(got) == _bits(ref.halfPropV(sid, kedep)), (len(halfvp), sid, kedep)
+
+
+def _stub_fitter(KJ, cfg, release=None):
+    """A Fitter with the straw response of cfg and empty other tables (no field maps, no drift arrays), for the
+    paths that do not need a menu."""
+    F = object.__new__(KJ.Fitter)
+    F.label, F.S = "stub", {"release": release or KJ.KINKAL_RELEASE}
+    F.R, F.D, F.SM, F.boxes, F._args = KJ.build_response(cfg), {}, {}, [], None
+    F.tabs = {"maps": [], "straws": {**{k: np.zeros((2, 3)) for k in ("wmid", "wdir", "smid", "sdir")},
+                                     "hlen": np.zeros(2), "dead": np.zeros(2, bool)},
+              "calo": {"origin": np.zeros((2, 3)), "disp": 0.0}}
+    return F
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_fitter_halfvp_table_bits(precision, monkeypatch):
+    """The per-straw half propagation velocity table through the Fitter: Fitter.args packs it as uint32 bit pairs
+    (absent for the default), and Fitter.traced unpacks it with _f64 into the response the fit reads; in a float32
+    chain the values stay float64 bit for bit (a float32 table would round them)."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import kinkal as KJ
+    rng = np.random.default_rng(17)
+    halfvp = [float(x) for x in rng.uniform(38.0, 91.0, KJ.NUSTRAWS)]
+    seen = {}
+
+    def stub(X, S, R, D, SM, maps):
+        seen["dtype"] = R["halfvp_u"].dtype
+        return jax.vmap(lambda s, k: KJ.half_prop_v(R, k, s))(X["H"]["sid"], X["kedep"])
+
+    monkeypatch.setattr(KJ, "fit_one", stub)
+    with _precision(precision):
+        assert "halfvp_u" not in _stub_fitter(KJ, _response_cfg([])).args()
+        F = _stub_fitter(KJ, _response_cfg(halfvp))
+        a = F.args()
+        assert a["halfvp_u"].dtype == jnp.uint32 and a["halfvp_u"].shape == (KJ.NUSTRAWS, 2)
+        assert np.array_equal(np.asarray(a["halfvp_u"]).view(np.float64)[:, 0], np.array(halfvp))
+        assert np.array_equal(F.R["halfvp_u"], np.array(halfvp))
+        sids = np.array(_sids(rng, 30), np.int64).reshape(4, 8)
+        kedep = rng.uniform(0.0, 6.0, sids.shape)
+        got = _jit_bits(lambda L, args: F.traced(L, args))({"H": {"sid": sids}, "kedep": kedep}, a)
+        assert seen["dtype"] == jnp.float64
+        ref = K.StrawResponse(_response_cfg(halfvp), None)
+        want = np.array([[ref.halfPropV(int(s), float(k)) for s, k in zip(rs, rk)] for rs, rk in zip(sids, kedep)])
+        assert np.array_equal(_bits(got), _bits(want))
 
 
 def _cut(**kw):
@@ -747,14 +996,26 @@ def _cut(**kw):
 
 
 def test_kalseedfilter_config_checks():
-    """KalSeedFilter after Offline #2208: minNStrawHits is unsigned, an unknown fitdirection is a configuration
-    error."""
+    """KalSeedFilter's configuration handling by release: Offline v13_52_00 (#2208) reads minNStrawHits as an
+    unsigned and throws on an unknown fitdirection; Offline v13_41_01 reads it as a double stored into an unsigned
+    (truncated) and gives an unknown fitdirection dzdt 0 (no direction cut). fitDirectionFromName ignores case in
+    both."""
     pytest.importorskip("jax")
     from trigger.device import kinkal as KJ
     m = lambda c: {"kalSeedCollections": ["TrigKSFDe:"], "KalSeedCuts": [c]}
-    assert KJ.filter_settings(m(_cut()))["cuts"][0]["minnhits"] == 15
-    assert KJ.filter_settings(m(_cut(fitdirection="upstream")))["cuts"][0]["dzdt"] == -1.0
-    assert KJ.filter_settings(m(_cut(fitdirection="Downstream")))["cuts"][0]["dzdt"] == 1.0
-    for bad in (_cut(minNStrawHits=14.5), _cut(minNStrawHits=-1), _cut(fitdirection="sideways")):
+    for rel in RELEASES:
+        fs = lambda c: KJ.filter_settings(m(c), rel)
+        assert fs(_cut())["cuts"][0]["minnhits"] == 15
+        assert fs(_cut())["cuts"][0]["dzdt"] is None
+        assert fs(_cut(fitdirection="upstream"))["cuts"][0]["dzdt"] == -1.0
+        assert fs(_cut(fitdirection="Downstream"))["cuts"][0]["dzdt"] == 1.0
         with pytest.raises(ValueError):
-            KJ.filter_settings(m(bad))
+            fs(_cut(minNStrawHits=-1))
+    assert KJ.filter_settings(m(_cut())) == KJ.filter_settings(m(_cut()), "v3.10.0")
+    for bad in (_cut(minNStrawHits=14.5), _cut(fitdirection="sideways")):
+        with pytest.raises(ValueError):
+            KJ.filter_settings(m(bad), "v3.10.0")
+    assert KJ.filter_settings(m(_cut(minNStrawHits=14.5)), "v3.9.0")["cuts"][0]["minnhits"] == 14
+    assert KJ.filter_settings(m(_cut(fitdirection="sideways")), "v3.9.0")["cuts"][0]["dzdt"] == 0.0
+    with pytest.raises(ValueError):
+        KJ.filter_settings(m(_cut()), "")

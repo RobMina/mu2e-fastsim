@@ -399,28 +399,38 @@ plus the circle / phi-z / helix convergence bits of its fit (`rhelix.py` returns
 
 Changes from the earlier reference (Offline v13_41_01, KinKal v3.9.0) that reach the trigger fit: the electron
 radiative loss of KinKal #236 with the ElectronBrehmsFraction of Offline
-[#2168](https://github.com/Mu2e/Offline/pull/2168) (0.03 -> 0.09277414), tied together by `KINKAL_RELEASES`: a
-menu with the other release's fraction raises, and `kinkal_release="v3.9.0"` (`TRIGGER_KF_KINKAL=v3.9.0` in the
-chain) keeps the earlier pair for the v13_41_01 replays; `PiecewiseTrajectory::zTime` with `LoopHelix::zTime`'s
-iteration for the straw-hit and calo hints and goodFit (Offline [#2204](https://github.com/Mu2e/Offline/pull/2204));
-`PiecewiseTrajectory::t0` with its fallback (KinKal #231; the KalSeed t0 segment); the LoopHelix z reference (0 in the
-fit: only the sign of a zero local z changes); the per-straw `strawHalfPropVelocity` of Offline
-[#2112](https://github.com/Mu2e/Offline/pull/2112) (the hit lines' propagation speed); KKFit::createSeed clearing
-ExtrapFailed / RangedOut ([#2084](https://github.com/Mu2e/Offline/pull/2084)); KalSeedFilter's unsigned
-minNStrawHits and fitdirection check ([#2208](https://github.com/Mu2e/Offline/pull/2208)). The piece search is
-libstdc++'s `std::lower_bound` bisection (KinKal #227) instead of a scan of all 264 slots. Not used by the trigger
-fit: extrapolation, the gradient covariance transport, calorimeter material (`AddCaloMaterial`, `ToCaloMaterial`
-[#2223](https://github.com/Mu2e/Offline/pull/2223): extrapolation only), TrackUpdaters and MaterialScale (default 1).
+[#2168](https://github.com/Mu2e/Offline/pull/2168) (0.03 -> 0.09277414; a menu with another release's fraction
+raises); `PiecewiseTrajectory::zTime` with `LoopHelix::zTime`'s iteration for the straw-hit and calo hints and goodFit
+(Offline [#2204](https://github.com/Mu2e/Offline/pull/2204)); `PiecewiseTrajectory::t0` with its fallback (KinKal
+#231; the KalSeed t0 segment); the LoopHelix z reference (0 in the fit: only the sign of a zero local z changes);
+KKFit::createSeed clearing ExtrapFailed / RangedOut ([#2084](https://github.com/Mu2e/Offline/pull/2084));
+KalSeedFilter's unsigned minNStrawHits and fitdirection check ([#2208](https://github.com/Mu2e/Offline/pull/2208));
+the per-straw `strawHalfPropVelocity` of Offline [#2112](https://github.com/Mu2e/Offline/pull/2112) (the hit lines'
+propagation speed). The piece search is libstdc++'s `std::lower_bound` bisection (KinKal #227) instead of a scan of
+all 264 slots. Not used by the trigger fit: extrapolation, the gradient covariance transport, calorimeter material
+(`AddCaloMaterial`, `ToCaloMaterial` [#2223](https://github.com/Mu2e/Offline/pull/2223): extrapolation only),
+TrackUpdaters and MaterialScale (default 1).
+
+One switch selects the reference the fit reproduces, with every release-dependent rule together
+(`kinkal.KINKAL_RELEASES`; `Fitter(..., kinkal_release=...)`, `TRIGGER_KF_KINKAL` in the chain, where an empty or
+unknown value raises): `v3.10.0` (the default) is Offline v13_52_00 (SimJob MDC2025bj) with KinKal v3.10.0, all the
+changes above; `v3.9.0` is Offline v13_41_01 with KinKal v3.9.0, for replays made with that release: the earlier
+radiative loss with ElectronBrehmsFraction 0.03, Mu2eKinKal::zTime's single step per piece, the front-piece t0 without
+fallback, no zref, the seed's ExtrapFailed / RangedOut bits kept, and KalSeedFilter's v13_41_01 configuration handling
+(minNStrawHits a truncated double, an unknown fitdirection cuts nothing). The per-straw `strawHalfPropVelocity` and
+StrawResponseMaker's length checks (drift resolution vectors, eBins and TOT tables) are configuration, the same code
+in both releases: they follow the menu in either mode.
 
 Validation against stock (Offline v13_41_01 replays of the production menu, both precisions, before the move to
-v13_52_00; the comparison with Offline v13_52_00 (SimJob MDC2025bj) replays is pending): the transcription equals the
-stored stock KalSeeds of all five instances, every field, on 10 CE and 3 cosmic files; the port equals the
-transcription lane by lane. In the chain, tpr, apr and cpr give stock's KalSeeds and decisions on CE files 1-10
-(18,490 TrigKSFDe, 18,167 + 17,658 TrigAprKSF / TrigAprUeKSF, 15,020 TrigCalSeedFitDe KalSeeds, 0 discordant events)
-and on cosmic samples, and the other paths are bit-identical with `kalfit` off. mpr is not yet validated: with the
-calo cluster, 3,712 of 3,758 KalSeeds on CE files 1-2 equal stock, before the `UseCalo` merge fix; the fit itself is
-exact on every mpr seed that equals stock's. Post-compile CPU rate of a chain with `kalfit` (4 cores, CE): 0.11-0.18 s
-per event for tpr, apr and cpr; compile takes 10-23 minutes per chain.
+v13_52_00; the comparison with Offline v13_52_00 (SimJob MDC2025bj) replays, with the current default conditions
+(Sim_best v2_0, which includes #2112), is pending; the v3.9.0 mode against the v13_41_01 replays is pending too): the
+transcription equals the stored stock KalSeeds of all five instances, every field, on 10 CE and 3 cosmic files; the
+port equals the transcription lane by lane. In the chain, tpr, apr and cpr give stock's KalSeeds and decisions on CE
+files 1-10 (18,490 TrigKSFDe, 18,167 + 17,658 TrigAprKSF / TrigAprUeKSF, 15,020 TrigCalSeedFitDe KalSeeds, 0
+discordant events) and on cosmic samples, and the other paths are bit-identical with `kalfit` off. mpr is not yet
+validated: with the calo cluster, 3,712 of 3,758 KalSeeds on CE files 1-2 equal stock, before the `UseCalo` merge fix;
+the fit itself is exact on every mpr seed that equals stock's. Post-compile CPU rate of a chain with `kalfit` (4
+cores, CE): 0.11-0.18 s per event for tpr, apr and cpr; compile takes 10-23 minutes per chain.
 
 ### Calorimeter paths
 

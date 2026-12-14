@@ -3,12 +3,19 @@
 TrigAprUeKSF, TrigCalSeedFitDe and TrigMprKSFDe from their helix seeds, and KalSeedFilter on them.
 
 Changes from the earlier reference (Offline v13_41_01, KinKal v3.9.0) that reach the trigger fit: the electron
-radiative loss of KinKal #236 together with Offline #2168's ElectronBrehmsFraction (KINKAL_RELEASES: the pair is
-tied to the release, and a menu with the other release's fraction raises; the v3.9.0 pair stays an explicit option
-for the v13_41_01 replays), PiecewiseTrajectory::zTime with LoopHelix::zTime's iteration (Offline #2204, KinKal
-v3.10.0), PiecewiseTrajectory::t0 with its fallback (KinKal #231), LoopHelix's z reference (zref 0 for every piece
-of the fit: only the signed zero of the local z changes), the per-straw strawHalfPropVelocity of Offline #2112, and
-KKFit::createSeed clearing the ExtrapFailed / RangedOut flags.
+radiative loss of KinKal #236 together with Offline #2168's ElectronBrehmsFraction, PiecewiseTrajectory::zTime with
+LoopHelix::zTime's iteration (Offline #2204, KinKal v3.10.0), PiecewiseTrajectory::t0 with its fallback (KinKal
+#231), LoopHelix's z reference (zref 0 for every piece of the fit: only the signed zero of the local z changes),
+KKFit::createSeed clearing the ExtrapFailed / RangedOut flags, KalSeedFilter's configuration checks (Offline #2208),
+and the per-straw strawHalfPropVelocity of Offline #2112.
+
+One switch, the release (KINKAL_RELEASES; Fitter / settings kinkal_release, TRIGGER_KF_KINKAL in the chain), selects
+every release-dependent rule together, so the modes cannot mix: "v3.10.0" (default) reproduces Offline v13_52_00
+(SimJob MDC2025bj) with KinKal v3.10.0; "v3.9.0" reproduces Offline v13_41_01 with KinKal v3.9.0 (radiative loss and
+its fraction 0.03, Mu2eKinKal::zTime's single step per piece, the front-piece t0 without fallback, no zref, the seed
+flags kept, KalSeedFilter's v13_41_01 configuration handling), for replays made with that release. A menu whose
+ElectronBrehmsFraction is not the release's raises. The per-straw strawHalfPropVelocity and StrawResponseMaker's
+length checks are configuration (the same code in both releases) and follow the menu in either mode.
 
 A port of the literal transcription tests/kinkal_reference.py (section numbers below are its sections), with the
 stock arithmetic:
@@ -46,6 +53,7 @@ throw from the module).
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 
@@ -83,6 +91,67 @@ NP = NH + ND + 8             # fit-trajectory pieces (more: overflow bit 2)
 NIT = 4                      # per-fit loop cap multiplier for the unbounded stock loops (err bit 4)
 OVF_HITS, OVF_PIECES, OVF_DOMAINS = 1, 2, 4
 ERR_LASTPLANE, ERR_RANGEPATH, ERR_LOOP, ERR_STATE, ERR_THROW = 1, 2, 4, 8, 16
+
+
+# ------------------------------------------------------------------------------------------- reference releases
+# The one release switch: every rule of the fit that differs between the two references is tied to a row, so no
+# mode can mix them. "v3.10.0" (default): Offline v13_52_00 (SimJob MDC2025bj) with KinKal v3.10.0. "v3.9.0": Offline
+# v13_41_01 with KinKal v3.9.0, for the replays made with that release.
+#   erad, ebrehms     DetMaterial's electron radiative loss (hepsimkernels ERAD_MODELS) and the KinKalMaterial
+#                     ElectronBrehmsFraction it is paired with (KinKal #236 + Offline #2168; the menu must hold it)
+#   ztime             "iterate": PiecewiseTrajectory::zTime with LoopHelix::zTime's iteration (Offline #2204);
+#                     "single": Mu2eKinKal::zTime, one step thint + (z - z(thint)) / vz per piece
+#   t0                "reference_time": PiecewiseTrajectory::t0 of KinKal #231 (start rules, fallback);
+#                     "front": KinKal v3.9.0's, from the front piece's t0, piece moves on t0(), no fallback
+#   zref              LoopHelix's local z adds zref (0 in the fit: only the sign of a zero z changes)
+#   clear_extrap_flags  KKFit::createSeed clears ExtrapFailed / RangedOut
+#   kalseedfilter     "v13_52_00": minNStrawHits an unsigned, an unknown fitdirection throws (Offline #2208);
+#                     "v13_41_01": minNStrawHits a double truncated into an unsigned, an unknown fitdirection cuts
+#                     nothing (dzdt 0)
+# The configuration-driven parts (strawHalfPropVelocity per straw, StrawResponseMaker's length checks) are the same
+# in both releases' Offline and follow the menu.
+KINKAL_RELEASES = {
+    "v3.10.0": {"offline": "v13_52_00", "erad": "kinkal_v3_10", "ebrehms": 0.09277414, "ztime": "iterate",
+                "t0": "reference_time", "zref": True, "clear_extrap_flags": True, "kalseedfilter": "v13_52_00"},
+    "v3.9.0": {"offline": "v13_41_01", "erad": "legacy", "ebrehms": 0.03, "ztime": "single", "t0": "front",
+               "zref": False, "clear_extrap_flags": False, "kalseedfilter": "v13_41_01"},
+}
+KINKAL_RELEASE = "v3.10.0"
+RELEASE_ENV = "TRIGGER_KF_KINKAL"
+_RULES = []                  # release rows of the traces in progress (release_rules)
+
+
+def release_table(release):
+    """The rule row of a KinKal release; ValueError naming the releases for an empty or unknown one."""
+    if release not in KINKAL_RELEASES:
+        raise ValueError(f"KinKal release must be one of {sorted(KINKAL_RELEASES)}, not {release!r}")
+    return KINKAL_RELEASES[release]
+
+
+def release_from_env(environ=None):
+    """The release TRIGGER_KF_KINKAL selects (unset: KINKAL_RELEASE); ValueError for an empty or unknown value."""
+    env = os.environ if environ is None else environ
+    if RELEASE_ENV not in env:
+        return KINKAL_RELEASE
+    v = env[RELEASE_ENV]
+    if v not in KINKAL_RELEASES:
+        raise ValueError(f"{RELEASE_ENV}={v!r}: set it to one of {sorted(KINKAL_RELEASES)} or leave it unset "
+                         f"(default {KINKAL_RELEASE})")
+    return v
+
+
+@contextlib.contextmanager
+def release_rules(release):
+    """Trace the fit with the rules of `release` (Fitter.traced does); outside, the rules are KINKAL_RELEASE's."""
+    _RULES.append(release_table(release))
+    try:
+        yield
+    finally:
+        _RULES.pop()
+
+
+def _rule(key):
+    return (_RULES[-1] if _RULES else KINKAL_RELEASES[KINKAL_RELEASE])[key]
 
 
 # ------------------------------------------------------------------------------------------------ arithmetic
@@ -448,13 +517,16 @@ def lh_dphi(P, K, t):
 
 
 def lh_local_position(P, K, t):
-    """LoopHelix::localPosition; the local z is df * lam + zref (KinKal v3.10.0), zref 0 for every piece of the fit:
-    an opaque zero, so that a -0.0 product becomes +0.0 as in stock (XLA folds x + 0.0 to x)."""
+    """LoopHelix::localPosition; the local z is df * lam, plus zref under the release rule "zref" (KinKal v3.10.0),
+    zref 0 for every piece of the fit: an opaque zero, so that a -0.0 product becomes +0.0 as in stock (XLA folds
+    x + 0.0 to x). KinKal v3.9.0 has no zref: the product as it is."""
     df = lh_dphi(P, K, t)
     pv = df + P["pars"][PHI0]
     r = P["pars"][RAD]
     z = _g(df * P["pars"][LAM])
-    return jnp.stack([P["pars"][CX] + _g(r * jnp.sin(pv)), P["pars"][CY] - _g(r * jnp.cos(pv)), z + _opaque(0.0, z)])
+    if _rule("zref"):
+        z = z + _opaque(0.0, z)
+    return jnp.stack([P["pars"][CX] + _g(r * jnp.sin(pv)), P["pars"][CY] - _g(r * jnp.cos(pv)), z])
 
 
 def lh_reference_time(P, K):
@@ -864,11 +936,27 @@ def unique_straw(sid):
     return ((sid >> 10) * 6 + ((sid >> 7) & 7)) * NSTRAWS + (sid & 0x7F)
 
 
+def check_response_config(cfg):
+    """StrawResponseMaker's configuration checks (Offline v13_52_00, as v13_41_01): the drift resolution vectors, then
+    the per-energy-bin and TOT calibration vectors (eBins entries; totTBins x totEBins), raising as it throws."""
+    n = {k: len(cfg[k]) for k in ("unsignedDriftRMS", "signedDriftRMS", "driftOffBins", "driftRMSBins",
+                                  "llDriftTimeOffBins", "llDriftTimeRMSBins", "llDriftTimeOffset", "llDriftTimeRMS")}
+    if (n["unsignedDriftRMS"] != n["signedDriftRMS"] or n["driftOffBins"] != 2 or n["driftRMSBins"] != 2
+            or n["llDriftTimeOffBins"] != 2 or n["llDriftTimeRMSBins"] != 2 or n["llDriftTimeOffset"] < 2
+            or n["llDriftTimeRMS"] < 2):
+        raise ValueError("StrawResponse drift res vector lengths incorrect")
+    ebins = float(cfg["eBins"])                         # fhicl::Atom<double>, compared with (int) size()
+    bad = [k for k in ("eHalfPVScale", "tdCentralRes", "tdResSlope") if len(cfg[k]) != ebins]
+    if len(cfg["totDriftTime"]) != int(cfg["totTBins"]) * int(cfg["totEBins"]):
+        bad.append("totDriftTime")
+    if bad:
+        raise ValueError(f"StrawResponse calibration vector lengths incorrect ({', '.join(bad)})")
+
+
 def build_response(cfg):
     if not cfg["useNonLinearDrift"]:
         raise ValueError("strawResponse outside the transcribed configuration")
-    if int(cfg["eBins"]) != len(cfg["eHalfPVScale"]):
-        raise ValueError("StrawResponse calibration vector lengths incorrect (eHalfPVScale)")
+    check_response_config(cfg)
     return {"edep": [float(cfg["eBinWidth"]) * i for i in range(int(cfg["eBins"]))],
             "halfvpscale": [float(x) for x in cfg["eHalfPVScale"]], "halfvp": float(cfg["defaultHalfPropVelocity"]),
             "halfvp_u": straw_halfvp(cfg),
@@ -1027,16 +1115,13 @@ _FM_OPS = _fmj.Ops(g=_g, m=_m, dv=_dv, pow=_pow, sqrt=_sqrt, log=jnp.log)
 # bremsstrahlung fraction cut Offline configures for it (KinKalGeom prolog, KinKalMaterial.ElectronBrehmsFraction).
 # KinKal v3.10.0 (#236) divides the mean loss by 3 and Offline v13_52_00 (#2168) raises the cut from 0.03 to
 # 0.09277414 with it: Offline v13_52_00 runs (v3.10.0, 0.09277414), the v13_41_01 replays ran (v3.9.0, 0.03).
-# settings() takes the release and raises on a menu with another fraction.
-KINKAL_RELEASES = {"v3.10.0": ("kinkal_v3_10", 0.09277414), "v3.9.0": ("legacy", 0.03)}
-KINKAL_RELEASE = "v3.10.0"
+# settings() takes the release (KINKAL_RELEASES: erad, ebrehms) and raises on a menu with another fraction.
 
 
 def erad_model(release, ebrehms):
     """The DetMaterial radiative-loss form of a KinKal release, after checking the configured fraction is its pair."""
-    if release not in KINKAL_RELEASES:
-        raise ValueError(f"kinkal_release must be one of {sorted(KINKAL_RELEASES)}, not {release!r}")
-    model, frac = KINKAL_RELEASES[release]
+    row = release_table(release)
+    model, frac = row["erad"], row["ebrehms"]
     if ebrehms != frac:
         raise ValueError(f"KinKalMaterial.ElectronBrehmsFraction {ebrehms!r} with the radiative loss of KinKal "
                          f"{release} (which the reference runs with {frac!r}): not a reference pair")
@@ -1733,8 +1818,10 @@ def _fit_config(t):
 
 def settings(menu_cfg, fit_label, data_dir, bkg_path=None, kinkal_release=KINKAL_RELEASE):
     """Static settings of one LoopHelixFit instance (menu table `fit_label`); data_dir holds the MatEnv lists and
-    TrainBkgTrigger.dat (trigger/device/data); kinkal_release: the KinKal whose radiative loss the fit uses
-    (KINKAL_RELEASES; the menu's ElectronBrehmsFraction must be that release's)."""
+    TrainBkgTrigger.dat (trigger/device/data); kinkal_release: the reference release whose rules the fit uses
+    (KINKAL_RELEASES: radiative loss, zTime, t0, zref, createSeed flags; the menu's ElectronBrehmsFraction must be
+    that release's)."""
+    release_table(kinkal_release)
     m = menu_cfg["physics"]["producers"][fit_label]
     if m.get("ExtrapolationSettings") is not None or m.get("STTransitSettings") is not None:
         raise ValueError("LoopHelixFit with ExtrapolationSettings / STTransitSettings is not transcribed")
@@ -1780,7 +1867,8 @@ def settings(menu_cfg, fit_label, data_dir, bkg_path=None, kinkal_release=KINKAL
     mats = {k: det_material(db.material(km[n]), cfgm, kinkal_release) for k, n in (("wall", "strawWallMaterialName"),
                                                                 ("gas", "strawGasMaterialName"),
                                                                 ("wire", "strawWireMaterialName"))}
-    return {"label": fit_label, "fdir": m["FitDirection"], "minp": float(np.float32(float(m["HelixMask"]["MinHelixMom"]))),
+    return {"label": fit_label, "release": kinkal_release, "fdir": m["FitDirection"],
+            "minp": float(np.float32(float(m["HelixMask"]["MinHelixMom"]))),
             "seed_err2": [float(np.float32(x) * np.float32(x)) for x in m["ModuleSettings"]["SeedErrors"]],
             "nfit": len(fm), "nmeta": len(rows), "meta": dt, "mats": mats,
             "bkg": load_bkg_ann(bkg_path or os.path.join(data_dir, "TrainBkgTrigger.dat")),
@@ -1857,6 +1945,11 @@ def unbiased_params(cak, wvec, wmat, active):
     return jnp.where(a, v2, cak["pars"]), jnp.where(a[..., None], m2, cak["cov"]), ok1 & ok2
 
 
+def lh_z_time_single(P, K, zpos, thint):
+    """Mu2eKinKal::zTime on one piece (Offline v13_41_01): thint + (zpos - z(thint)) / vz(thint), one step."""
+    return thint + _dv(zpos - lh_position3(P, K, thint)[2], lh_velocity(P, K, thint)[2])
+
+
 def lh_z_time(P, K, zpos, thint):
     """LoopHelix::zTime (KinKal v3.10.0): from the hint, t += dz / vz while |dz| >= 1e-6 mm and vz != 0, 10 steps at
     most."""
@@ -1877,10 +1970,14 @@ def lh_z_time(P, K, zpos, thint):
 
 
 def z_time(T, K, zpos, thint):
-    """PiecewiseTrajectory::zTime (KinKal v3.10.0, which Offline #2204 calls in place of Mu2eKinKal::zTime): the piece
-    nearest the time steps it (LoopHelix::zTime) until the nearest piece stays the same, 100 tries at most."""
+    """The time the fit trajectory crosses zpos: the piece nearest the time steps it until the nearest piece stays the
+    same, 100 tries at most. Release rule "ztime": "iterate", PiecewiseTrajectory::zTime (KinKal v3.10.0, which
+    Offline #2204 calls in place of Mu2eKinKal::zTime) with LoopHelix::zTime's iteration; "single", Mu2eKinKal::zTime
+    of Offline v13_41_01, one step per piece (lh_z_time_single)."""
+    step = lh_z_time if _rule("ztime") == "iterate" else lh_z_time_single
+
     def zt(i, t):
-        return lh_z_time(pt_piece(T, i), K, zpos, t)
+        return step(pt_piece(T, i), K, zpos, t)
 
     def cond(c):
         return c[3]
@@ -2692,16 +2789,22 @@ def iterate(Z, X, K, c, it, prev, S, R, D, SM, maps):
 
 
 def _pt_t0(T, K):
-    """PiecewiseTrajectory::t0 (KinKal v3.10.0, #231): the self-consistent reference time, starting from the front
-    piece (the back piece if the front one's precedes its range, the range middle if that one's follows the
-    trajectory), 10 piece moves at most; if the final piece does not hold its reference time, the reference time of
-    the first piece whose own is closest to its range."""
+    """PiecewiseTrajectory::t0, by the release rule "t0". "reference_time" (KinKal v3.10.0, #231): the
+    self-consistent reference time, starting from the front piece (the back piece if the front one's precedes its
+    range, the range middle if that one's follows the trajectory), 10 piece moves at most; if the final piece does not
+    hold its reference time, the reference time of the first piece whose own is closest to its range. "front" (KinKal
+    v3.9.0): from the front piece's t0, 10 moves at most on the pieces' t0, no fallback."""
     n, tr = T["n"], T["tr"]
     idx = jnp.arange(tr.shape[0])
-    rt = jax.vmap(lambda i: lh_reference_time(pt_piece(T, i), K))(idx)
-    t0 = rt[0]
-    t0 = jnp.where(t0 < tr[0, 0], rt[n - 1], t0)
-    t0 = jnp.where(t0 > tr[n - 1, 1], _g(0.5 * (tr[0, 0] + tr[n - 1, 1])), t0)
+    front = _rule("t0") == "front"
+    if front:
+        rt = T["pars"][:, T0]
+        t0 = rt[0]
+    else:
+        rt = jax.vmap(lambda i: lh_reference_time(pt_piece(T, i), K))(idx)
+        t0 = rt[0]
+        t0 = jnp.where(t0 < tr[0, 0], rt[n - 1], t0)
+        t0 = jnp.where(t0 > tr[n - 1, 1], _g(0.5 * (tr[0, 0] + tr[n - 1, 1])), t0)
 
     def cond(c):
         t, idx, old, k = c
@@ -2713,6 +2816,8 @@ def _pt_t0(T, K):
         return t, pt_nearest(T, t), idx, k + 1
 
     t0, ix, _, _ = jax.lax.while_loop(cond, body, (t0, pt_nearest(T, t0), jnp.asarray(-1, I32), jnp.asarray(0, I32)))
+    if front:
+        return t0
     inr = (t0 >= tr[ix, 0]) & (t0 < tr[ix, 1])
     d0, d1 = jnp.abs(rt - tr[:, 0]), jnp.abs(rt - tr[:, 1])
     dt = jnp.where((rt >= tr[:, 0]) & (rt < tr[:, 1]), 0.0, jnp.where(d1 < d0, d1, d0))     # TimeRange::minTimeTo
@@ -2992,7 +3097,8 @@ def create_seed(Z, X, K, S, R, D, SM, st, chi, ndof, fitpart):
     fl = jnp.where(usable, fl | ok3, fl & ~ok3)
     fl = jnp.where(st == CONVERGED, fl | SEED_BITS["kalmanConverged"], fl)
     fl = fl | SEED_BITS["MatCorr"] | SEED_BITS["BFCorr"]
-    fl = fl & ~(SEED_BITS["ExtrapFailed"] | SEED_BITS["RangedOut"])   # the fit's own flags (no extrapolation here)
+    if _rule("clear_extrap_flags"):        # Offline v13_52_00: the fit's own flags (no extrapolation here)
+        fl = fl & ~(SEED_BITS["ExtrapFailed"] | SEED_BITS["RangedOut"])
     t0v = _pt_t0(T, K)
     t0p = pt_piece(T, pt_nearest(T, t0v))
     maxgap, avggap = _gaps(T, K)
@@ -3192,7 +3298,10 @@ def _f64(u):
 
 class Fitter:
     """The device LoopHelixFit of one instance. Fitter(menu_cfg, label, tabs) with tabs = Fitter.tables(...) (shared
-    by the instances; kinkal_release="v3.9.0" for menus of the Offline v13_41_01 replays); fit(lanes) on host lanes,
+    by the instances). kinkal_release selects the reference the fit reproduces (KINKAL_RELEASES, all its rules
+    together): "v3.10.0" (default), Offline v13_52_00 (SimJob MDC2025bj) with KinKal v3.10.0; "v3.9.0", Offline
+    v13_41_01 with KinKal v3.9.0 (its radiative loss, zTime, t0, zref and seed flags), for menus of the replays made
+    with that release. fit(lanes) on host lanes,
     or traced(lanes, args) inside a jitted caller (args = self.args(), device arrays to pass as jit arguments) ->
     (KalSeed arrays, ok, overflow, err) per lane. The float64 tables travel as uint32 bit pairs, so the fit is the
     same in either precision of the chain."""
@@ -3238,7 +3347,7 @@ class Fitter:
     def traced(self, lanes, args, n=None):
         """The fits of lanes [N] (the first n when given, else all) inside a caller's trace."""
         N = jax.tree.leaves(lanes)[0].shape[0]
-        with strict(lanes["H"]["sid"]):
+        with strict(lanes["H"]["sid"]), release_rules(self.S["release"]):
             maps, D = self._tables(args)
             R = self.R if self.R["halfvp_u"] is None else {**self.R, "halfvp_u": _f64(args["halfvp_u"])}
             one = lambda X: fit_one(X, self.S, R, D, self.SM, maps)
@@ -3328,27 +3437,37 @@ SHF_ACTIVE = 1 << 16                                  # StrawHitFlag::active
 TFF_SEEDOK = SEED_BITS["seedOK"]                      # TrkFitFlag::seedOK (KalSeedFilter's default seedFitFlag)
 
 
-def filter_settings(m):
-    """KalSeedFilter settings (trigger menus: no momSurface, no stereo / plane counts, the default seedFitFlag)."""
+def filter_settings(m, kinkal_release=KINKAL_RELEASE):
+    """KalSeedFilter settings (trigger menus: no momSurface, no stereo / plane counts, the default seedFitFlag), with
+    the configuration handling of the release's Offline (KINKAL_RELEASES "kalseedfilter"): v13_52_00 (Offline #2208)
+    reads minNStrawHits as an unsigned and throws on an unknown fitdirection; v13_41_01 reads minNStrawHits as a
+    double stored into an unsigned (truncated) and gives an unknown fitdirection dzdt 0 (no direction cut)."""
+    old = release_table(kinkal_release)["kalseedfilter"] == "v13_41_01"
     if m.get("momSurface") or m.get("noFilter") or [f for f in m.get("seedFitFlag", ["SeedOK"]) if f != "SeedOK"]:
         raise ValueError("KalSeedFilter outside the transcribed trigger configuration")
     cuts = []
 
-    def unsigned(x):                    # fhicl::Atom<unsigned> minNStrawHits (Offline #2208; a double before)
+    def unsigned(x):
         v = float(x)
-        if not (v >= 0 and v == int(v)):
+        if old:                         # fhicl::Atom<double> into unsigned _minnhits (negative: undefined, refused)
+            if not (v >= 0 and v < 2.0 ** 32):
+                raise ValueError(f"KalSeedFilter minNStrawHits {x!r} does not convert to an unsigned")
+            return int(v)
+        if not (v >= 0 and v == int(v)):  # fhicl::Atom<unsigned> minNStrawHits (Offline #2208)
             raise ValueError(f"KalSeedFilter minNStrawHits {x!r} is not an unsigned integer")
         return int(v)
 
     for c in m["KalSeedCuts"]:
         fdir = str(c["fitdirection"]).lower() if "fitdirection" in c else None   # fitDirectionFromName: any case
         if fdir is not None and fdir not in ("downstream", "upstream"):
-            raise ValueError(f"KalSeedFilter: unknown fitdirection {c['fitdirection']!r}")     # Offline #2208
+            if not old:
+                raise ValueError(f"KalSeedFilter: unknown fitdirection {c['fitdirection']!r}")     # Offline #2208
+            fdir = "unknown"
         if int(c.get("minNStereo", 0)) or int(c.get("minNPlanes", 0)) or [f for f in c.get("seedFitFlag", ["SeedOK"])
                                                                           if f != "SeedOK"]:
             raise ValueError("KalSeedCuts outside the transcribed trigger configuration")
         cuts.append({"cc": bool(c["requireCaloCluster"]), "part": c.get("fitparticle"),
-                     "dzdt": {"downstream": 1.0, "upstream": -1.0}[fdir] if fdir is not None else None,
+                     "dzdt": {"downstream": 1.0, "upstream": -1.0, "unknown": 0.0}[fdir] if fdir is not None else None,
                      "minfitcons": float(c["minFitCons"]), "minnhits": unsigned(c["minNStrawHits"]),
                      "minmom": float(c["minMomentum"]), "maxmom": float(c["maxMomentum"]),
                      "mintdip": float(c["minTanDip"]), "maxtdip": float(c["maxTanDip"]),
