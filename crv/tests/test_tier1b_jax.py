@@ -14,10 +14,10 @@ from test_tier1b_templates import _gen, _parts, geom
 from test_tier1b_topology import _crossings, _ex
 
 OPTS = dict(context=True, contain=True, point=True, topology=True, unvisited=True, nearmiss=True, chord=True)
-# Near-miss muons of the device replays: 1 keV below the 1 GeV kinetic-energy class edge, the class of the library's
-# near-miss cell. The device classes the muon in the device float; float32 resolves 6.1e-5 MeV at 1 GeV, so _gen's
-# default 1e-9 MeV below the edge rounds onto it (the next class, no library cell) and the replay draws differently.
-KE = 1000.0 - 1e-3
+# Near-miss muons of the device replays, just below the 1 GeV kinetic-energy class edge (the class of the library's
+# near-miss cell): _gen's 1e-9 MeV in float64; 1 keV in float32, which resolves 6.1e-5 MeV at 1 GeV, so 1e-9 MeV
+# below the edge rounds onto it (the next class, no library cell) and the replay draws differently.
+KE = 1000.0 - (1e-3 if dprec.SINGLE else 1e-9)
 
 
 @pytest.mark.slow

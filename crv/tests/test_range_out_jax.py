@@ -18,7 +18,7 @@ def _float32_range_loss_bound(mat, p, length, g=None, u=U32):
     rounding of size u: tin from the float32 p (p^2, + m^2, sqrt, - m, and the rounded p and m): 5u E, E the total
     energy. Each interpolation y(x) on float32 knots: the rounded knot values (u |y|), the rounded knot abscissae (u
     |x| times the local slope), the fraction, product and sum (3u |y|; the knot differences are exact), plus the
-    input error times the slope. f: c and g rounded (2u |c g| R(tin)) and two roundings (1 + c g, the product). The
+    input error times the slope. f: c, g and their product rounded (3u |c g| R(tin)) and two roundings (1 + c g, the product). The
     subtraction of L (rounded) and the final tin - T. Slopes are the float64 table's dT/dR, the largest of the
     interval and its two neighbours."""
     tg, rg = (np.asarray(a, np.float64) for a in R.core_tr.range_table(mat))
@@ -35,7 +35,7 @@ def _float32_range_loss_bound(mat, p, length, g=None, u=U32):
     dr = (dtin + u * tin) / local(tg, tin) + 4 * u * r0
     if g is not None:
         f = np.maximum(1 + T.RANGE_STRAGGLE * g, 0.)
-        dr = f * dr + 2 * u * abs(T.RANGE_STRAGGLE * g) * r0 + 2 * u * r0 * f
+        dr = f * dr + 3 * u * abs(T.RANGE_STRAGGLE * g) * r0 + 2 * u * r0 * f
         r0 = r0 * f
     rout = r0 - length
     dr = dr + u * length + u * np.abs(rout)

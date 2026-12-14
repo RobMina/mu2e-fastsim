@@ -12,9 +12,9 @@ from test_tier1b_samebar import _lib3
 from test_tier1b_templates import _gen, _parts, geom  # noqa: F401  (fixture)
 from test_tier1b_topology import _crossings, _ex
 from test_tier1b_anchor import _tiny
+from test_tier1b_jax import KE   # near-miss muons below the 1 GeV class edge, resolved in the device float
 
 OPTS = dict(context=True, contain=True, point=True, topology=True, unvisited=True, nearmiss=True, chord=True, anchor=True)
-KE = 1000.0 - 1e-3   # near-miss muons off the float32-unresolved class edge (test_tier1b_jax.KE)
 
 
 def _anchor_lib(geom):

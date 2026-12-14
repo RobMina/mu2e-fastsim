@@ -27,7 +27,9 @@ U32 = 2.0 ** -24   # float32 unit roundoff
 # descendants) also turn with the chord direction exit - entry of the fast crossing, both float32 positions of size
 # R on a chord of length L: 2 sqrt(3) u (2R + L) / L + 3u (difference, norm, division), moving the point by three
 # times that times |v| and the momentum by three times that times |p|. Momenta: 14u |p| plus the chord term. Times:
-# t0 = parent t0 + library dt0, two float32 inputs and one add on operands up to twice the frame's largest |time| T:
+# The published frame does not carry the library's same-bar flag: a row in the bar of one of its event's fast
+# crossings takes R (largest entry/exit norm) and L (shortest chord) of those crossings, any other row those of all the
+# event's crossings with the frame's R. t0 = parent t0 + library dt0, two float32 inputs and one add on operands up to twice the frame's largest |time| T:
 # 5u T. p1, len, edep: the library value cast to float32, u of the value.
 F32_ULPS = {"entry": 3, "offset": 14, "mom": 14, "chord": 3, "time": 5, "cast": 1}
 _POS = (("x0", "y0", "z0"), ("x1", "y1", "z1"))
@@ -44,17 +46,25 @@ def _f32_bound(a, fx):
     groups = {}                                      # event key -> its fast crossings
     for i, ev in enumerate(zip(*[fx[c].to_numpy().astype(np.int64) for c in T.KEY])):
         groups.setdefault(ev, []).append(i)
+    chord = np.linalg.norm(ext - ent, axis=1)
+    reach = np.maximum(np.linalg.norm(ent, axis=1), np.linalg.norm(ext, axis=1))
+    fbar = fx["bar"].to_numpy() if "bar" in fx else None
+    abar = a["bar"].to_numpy() if "bar" in a and fbar is not None else None
     v = np.zeros(len(a))
     L = np.full(len(a), np.inf)
+    Rc = np.full(len(a), R)
     ka = [a[c].to_numpy().astype(np.int64) for c in T.KEY]
     for idx, row in enumerate(zip(*ka)):
         ix = groups.get(row, [])
         if len(ix):
             e = ent[ix]
             v[idx] = max((float(np.linalg.norm(q[idx] - e, axis=1).max()) for q in pts), default=0.)
-            L[idx] = float(np.linalg.norm(ext[ix] - e, axis=1).min())
+            own = [i for i in ix if fbar[i] == abar[idx]] if abar is not None else []
+            L[idx] = float(chord[own or ix].min())
+            if own:
+                Rc[idx] = float(reach[own].max())
     with np.errstate(divide="ignore", invalid="ignore"):
-        turn = np.where(np.isfinite(L) & (L > 0), 2 * np.sqrt(3.) * u * (2 * R + L) / L + 3 * u, 0.)
+        turn = np.where(np.isfinite(L) & (L > 0), 2 * np.sqrt(3.) * u * (2 * Rc + L) / L + 3 * u, 0.)
     out = {}
     pos = (k["entry"] * u * R + k["offset"] * u * v + k["chord"] * turn * v)
     out.update({c: pos for g in _POS for c in g if c in a})
