@@ -5,9 +5,12 @@ sector type (cuts are static per type). Equivalences used to get fixed shapes:
   - stock findClusters joins until no hit is added and its link test is symmetric, so a cluster is the connected
     component of its seed; components come from the boolean transitive closure (log2 H squarings)
   - checkCoincidence combinations are a dense tensor over K filtered hits per (side, layer) slot; the maxDistance
-    widening is a max over passing combinations (order-independent); the stable x-sort is reproduced with ranks
+    widening is a max over passing combinations (order-independent); the stable x-sort is reproduced with ranks.
+    Large tiers (CLUSTER_TIERS) slot the hits per first-stage cluster instead, as stock checks the combinations inside
+    each first-stage cluster (CrvCoincidenceFinder, #1772): the same combinations, so the same clusters
   - only n == coincidenceLayers combinations are checked (cuts are uniform within a sector type: asserted)
-Groups with more than H hits, or a (side, layer) with more than K filtered hits, are flagged and redone by coinc.py.
+Groups with more than H hits, or a slot unit ((side, layer), or (first-stage cluster, layer) in the cluster tiers) with
+more than K filtered hits, are promoted to the next tier and, beyond the last, redone by coinc.py.
 """
 import functools
 from functools import partial
@@ -29,7 +32,9 @@ jax.config.update("jax_enable_x64", True)
 
 H_DEFAULT = 32
 K_DEFAULT = 8
-TIERS = ((16, 6, 16384), (32, 8, 8192), (64, 12, 2048), (128, 16, 256), (256, 24, 32), (512, 48, 4), (1024, 96, 1))
+# (H, K, groups per call); (512, 12), (1024, 16) and (2048, 16) slot per first-stage cluster (CLUSTER_TIERS)
+TIERS = ((16, 6, 16384), (32, 8, 8192), (64, 12, 2048), (128, 16, 256), (256, 24, 32), (512, 12, 4), (512, 48, 4),
+         (1024, 16, 1), (1024, 96, 1), (2048, 16, 1))
 # oneAPI (Intel PVC): the H=32 kernel aborts the SPIR-V compiler (32-component vector needs SPV_EXT_long_vector)
 ONEAPI_SKIP_H = (32,)
 
@@ -55,6 +60,15 @@ def is_oneapi():
 # after another (CPU) by the device mixing backend; a GPU keeps the single K.
 K_TIERS = (4, 8, 16, 32)
 K_MAX_4LAYER = 32   # the 4-layer combination tensor is [2, K, K, K, K]: cap K there (overflow -> next tier/numpy)   # (H, K, groups per call)
+
+# Tiers whose combinations are slotted per first-stage cluster (find_dense cluster_slots): (H, K) -> C, at most C
+# first-stage clusters with hits in two or more layers per row, at most K filtered hits per (cluster, layer). The
+# tensors are [G, C, K^n] instead of [G, 2, K^n] with K bounded by the busiest (side, layer) of the whole row, so a
+# busy row (Mix2BB pileup: hundreds of filtered hits per side and layer) stays on the device. Each cluster tier comes
+# before the per-(side, layer) tier of the same H and batch, so a row that overflows it (one first-stage cluster with
+# more than K hits in a layer) runs where it ran before; every row the side tiers hold stays on the device. Tiers not
+# listed keep the per-(side, layer) slots.
+CLUSTER_TIERS = {(512, 12): 64, (1024, 16): 128, (2048, 16): 256}
 
 
 CUT_COLS = ("pe_threshold", "max_dt_adjacent", "max_dt", "min_slope", "max_slope", "max_slope_diff",
@@ -241,15 +255,18 @@ def _attach_opposite(lab, kept, filt, comp, idx, bar, sipm, first, t, enabled, w
     return jnp.where(selected, chosen_lab, lab), kept | selected
 
 
-@partial(dprec.jit, static_argnames=("ld", "ns", "uniform", "K", "k_tiers"))
+@partial(dprec.jit, static_argnames=("ld", "ns", "uniform", "K", "k_tiers", "cluster_slots"))
 def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, pos, cut, tp, cu, ld, ns, uniform, K=K_DEFAULT,
-               k_tiers=None):
+               k_tiers=None, cluster_slots=0):
     """One sector type, [G, H] hits -> per-hit cluster label (root hit, -1 = no cluster) and per-root properties.
     cut [G, H, len(CUT_COLS)]: each hit's sector cuts; cu [len(CUT_COLS)]: the shared cuts when `uniform`;
     tp [len(TP_COLS)]: type-level settings. Static: ld (length axis), ns (combination sizes that can be needed),
     uniform (one set of cuts for the whole type: scalar path, same result), K (slots per side and layer), k_tiers
     (smaller slot counts, ascending: the combinations run at the smallest that holds this call's busiest (side, layer),
-    with the same results; None: always K)."""
+    with the same results; None: always K). cluster_slots C > 0: the slots are per first-stage cluster instead (K
+    filtered hits per (cluster, layer), at most C clusters with hits in two or more layers per row; clusters in one
+    layer pass no combination): the same combinations as the per-(side, layer) slots, so the same outputs; a row beyond
+    either bound sets overflow."""
     max_dt, p0, p1, both, v, mti, toff, attach = (tp[i] for i in range(len(TP_COLS)))
     both = both > 0.5
     src = cu if uniform else cut
@@ -278,21 +295,37 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
         same_c = filt[:, :, None] & filt[:, None, :] & (comp[:, :, None] == comp[:, None, :])
         nmin = jnp.min(jnp.where(same_c, ncl_h[:, None, :], 99.0), -1)
         nmax = jnp.max(jnp.where(same_c, ncl_h[:, None, :], -1.0), -1)
-    # slot of each filtered hit within its (side, layer)
-    sl = filt[:, None, :] & same_side & (layer[:, :, None] == layer[:, None, :]) & \
-        (jnp.arange(H)[None, None, :] < jnp.arange(H)[None, :, None])
-    slot = jnp.sum(sl, -1)
-    overflow = jnp.any(filt & (slot >= K), -1)
-    # slot table [G, 2, 4, K] -> hit index (H = empty), built in widths
-    put = filt & (slot < K)
+    before = jnp.arange(H)[None, None, :] < jnp.arange(H)[None, :, None]
+    same_layer = layer[:, :, None] == layer[:, None, :]
+    if cluster_slots:
+        # slot of each filtered hit within its (first-stage cluster, layer); the clusters with hits in two or more
+        # layers are numbered by root hit (comp is the smallest member index, so each cluster has one root)
+        assert min(ns) >= 2
+        same_c = filt[:, :, None] & filt[:, None, :] & (comp[:, :, None] == comp[:, None, :])
+        slot = jnp.sum(same_c & same_layer & before, -1)
+        nlay = sum(jnp.any(same_c & (layer == l)[:, None, :], -1).astype(jnp.int64) for l in range(C.N_LAYERS))
+        root = filt & (comp == jnp.arange(H)[None, :]) & (nlay >= 2)
+        number = jnp.cumsum(root, -1) - 1
+        cl = jnp.take_along_axis(jnp.where(root, number, -1), jnp.maximum(comp, 0), axis=1)
+        live = filt & (cl >= 0)
+        overflow = jnp.any(live & ((slot >= K) | (cl >= cluster_slots)), -1)
+        put = live & (slot < K) & (cl < cluster_slots)
+        U, unit = cluster_slots, cl
+    else:
+        # slot of each filtered hit within its (side, layer)
+        slot = jnp.sum(filt[:, None, :] & same_side & same_layer & before, -1)
+        overflow = jnp.any(filt & (slot >= K), -1)
+        put = filt & (slot < K)
+        U, unit = 2, side
 
     def widths(Kc):
         """Each filtered hit's widened distance from the coincidence combinations (-inf: in none passing), with the
-        slot table [G, 2, 4, Kc] -> hit index (H = empty). Any Kc at least the largest slot count gives the same
-        widths: the further slots are empty, so their combinations fail and add -inf to each max."""
-        flat = jnp.where(put, (side * C.N_LAYERS + layer) * Kc + slot, 2 * C.N_LAYERS * Kc)
-        tab = jnp.full((Gn, 2 * C.N_LAYERS * Kc + 1), H, jnp.int64)
-        tab = tab.at[jnp.arange(Gn)[:, None], flat].set(jnp.arange(H)[None, :])[:, :-1].reshape(Gn, 2, C.N_LAYERS, Kc)
+        slot table [G, U, 4, Kc] -> hit index (H = empty), U the sides or the first-stage clusters. Any Kc at least the
+        largest slot count gives the same widths: the further slots are empty, so their combinations fail and add -inf
+        to each max."""
+        flat = jnp.where(put, (unit * C.N_LAYERS + layer) * Kc + slot, U * C.N_LAYERS * Kc)
+        tab = jnp.full((Gn, U * C.N_LAYERS * Kc + 1), H, jnp.int64)
+        tab = tab.at[jnp.arange(Gn)[:, None], flat].set(jnp.arange(H)[None, :])[:, :-1].reshape(Gn, U, C.N_LAYERS, Kc)
         pad = lambda a, f: jnp.concatenate([a, jnp.full((Gn, 1), f, a.dtype)], 1)
         gi = jnp.arange(Gn)[:, None, None, None]
         sx, sy, st_ = pad(x, 0.0)[gi, tab], pad(y, 0.0)[gi, tab], pad(t, 0.0)[gi, tab]
@@ -300,12 +333,12 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
         if not uniform:
             sdt, slo, shi, smsd, sncl = (pad(a, 0.0)[gi, tab] for a in (cmax_dt, lo_h, hi_h, msd_h, ncl_h))
             snmin, snmax = pad(nmin, 99.0)[gi, tab], pad(nmax, -1.0)[gi, tab]
-        wid = jnp.full((Gn, 2, C.N_LAYERS, Kc), -jnp.inf)
+        wid = jnp.full((Gn, U, C.N_LAYERS, Kc), -jnp.inf)
         for layers in (c for n_ in ns for c in combinations(range(C.N_LAYERS), n_)):
             n = len(layers)
 
-            def at(a, p, l):   # slot attribute of layer l on combo axis p: [G, 2, 1.., Kc, ..1]
-                shp = [Gn, 2] + [1] * n
+            def at(a, p, l):   # slot attribute of layer l on combo axis p: [G, U, 1.., Kc, ..1]
+                shp = [Gn, U] + [1] * n
                 shp[2 + p] = Kc
                 return a[:, :, l, :].reshape(shp)
             X = [at(sx, p, l) for p, l in enumerate(layers)]
@@ -349,9 +382,9 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
                     w = jnp.maximum(w, jnp.where(rank[q] == rank[p] - 1, X[p] - X[q], 0.0))
                 w = jnp.where(ok, jnp.broadcast_to(w, ok.shape), -jnp.inf)
                 axes = tuple(2 + q for q in range(n) if q != p)
-                red = jnp.max(w, axis=axes).reshape(Gn, 2, Kc)
+                red = jnp.max(w, axis=axes).reshape(Gn, U, Kc)
                 wid = wid.at[:, :, l, :].max(red)
-        return jnp.where(put, wid.reshape(Gn, -1)[jnp.arange(Gn)[:, None], jnp.minimum(flat, 2 * C.N_LAYERS * Kc - 1)],
+        return jnp.where(put, wid.reshape(Gn, -1)[jnp.arange(Gn)[:, None], jnp.minimum(flat, U * C.N_LAYERS * Kc - 1)],
                        -jnp.inf)
 
     if k_tiers:   # the smallest slot count holding every filtered hit of this call (see K_TIERS)
@@ -426,7 +459,7 @@ def _dispatch_tier(arr, P, K, batch):
             sl = {k: np.concatenate([v, np.zeros((batch - n,) + v.shape[1:], v.dtype)]) for k, v in sl.items()}
         d = find_dense(*[jnp.asarray(sl[k]) for k in ("valid", "idx", "side", "bar", "sipm", "first", "layer", "counter", "x", "y", "t",
                                                       "pe", "pos", "cut")], jnp.asarray(P.tp), jnp.asarray(P.cu), ld=P.ld, ns=P.ns,
-                       uniform=P.uniform, K=K)
+                       uniform=P.uniform, **_slots(sl["valid"].shape[1], K))
         outs.append(({k: d[k] for k in POS_KEYS}, n))
     return outs
 
@@ -442,6 +475,13 @@ def _run_tier(arr, P, K, batch, keys=OUT_KEYS):
 
 def _kfor(P, K):
     return min(K, K_MAX_4LAYER) if P.max_layers == 4 else K
+
+
+def _slots(H, K):
+    """find_dense slot settings of tier (H, K): per first-stage cluster where CLUSTER_TIERS lists it, else K per
+    (side, layer)."""
+    c = CLUSTER_TIERS.get((int(H), int(K)))
+    return dict(K=K, cluster_slots=c) if c else dict(K=K)
 
 
 DEVICE_PACK = True   # kernel inputs built on the device from the hits (_pack_device): the same arrays as pack()
@@ -507,7 +547,7 @@ def _launch(hit, rows, col, n, H, K, batch, P, D, tables, caps=None):
         arr = _pack_device(slot, *(pad(hit[k]) for k in ("idx", "bar", "sipm", "first", "time", "pe")),
                            np.int64(min(batch, n - a)), D, B=batch, H=H, single=bool(dprec.SINGLE))
         d = find_dense(*[arr[k] for k in DENSE_KEYS], jnp.asarray(P.tp), jnp.asarray(P.cu), ld=P.ld, ns=P.ns,
-                       uniform=P.uniform, K=K)
+                       uniform=P.uniform, **_slots(H, K))
         outs.append(({k: d[k] for k in POS_KEYS}, int(min(batch, n - a))))
     host = dict(idx=np.full((n, H), -1, np.int64))
     host["idx"][rows, col] = hit["idx"]
