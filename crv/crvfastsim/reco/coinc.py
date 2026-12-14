@@ -88,7 +88,11 @@ class FinderConfig:
 
 # Offline v13_41_00: the reference release of the Run 1A W5/W6 and MDC2020 deadtime validations
 FINDER_V13_41 = FinderConfig(time_offset=34.5, ignore_reflected_pulses=False)
-FINDER_MODELS = {"v13_52_00": FinderConfig(), "v13_41_00": FINDER_V13_41}
+# Offline v13_52_00 (CRVReco prolog_v12): ignoreSecondaryPulses false, so secondary pulses (sequence index > 0) enter
+# the clusters. The dataclass default keeps true: the extracted_v04 chain (a ChainConfig without a finder) and the
+# response_v1 preset are unchanged (decision of 2026-12-14).
+FINDER_V13_52 = FinderConfig(ignore_secondary_pulses=False)
+FINDER_MODELS = {"v13_52_00": FINDER_V13_52, "v13_41_00": FINDER_V13_41}
 
 
 def reflected_dropped(pulses, cfg):

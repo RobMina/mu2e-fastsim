@@ -14,13 +14,15 @@ from crvfastsim.reco import r3, pulsefit, coinc, waveform
 
 
 def test_nominal_preset_equals_existing_dataclass_defaults():
-    """response_v2 is the default model (Offline v13_52_00, SimJob MDC2025bj) of the dataclasses."""
+    """response_v2 is the default model (Offline v13_52_00, SimJob MDC2025bj) of the dataclasses, except the finder's
+    ignore_secondary_pulses: false in v13_52_00 (coinc.FINDER_V13_52), true in the dataclass (extracted_v04)."""
     config = RC.parse(model='v13_52_00')
     assert config['offline_model'] == 'v13_52_00' and RC.parse({'schema': 1, 'offline_model': 'v13_52_00'}) == config
     out = RC.build(config)
     for key, cls in [('response', ResponseConfig), ('waveform', waveform.WaveformConfig),
-                     ('pulse_reco', pulsefit.RecoConfig), ('finder', coinc.FinderConfig)]:
+                     ('pulse_reco', pulsefit.RecoConfig)]:
         assert asdict(getattr(out, key)) == asdict(cls())
+    assert out.finder == coinc.FINDER_MODELS['v13_52_00'] == replace(coinc.FinderConfig(), ignore_secondary_pulses=False)
     assert asdict(out.sipm) == asdict(chain.ChainConfig().sipm) == asdict(SiPMConfig(pixel_id='truncate'))
     assert out.window == (0.0, 1e5) and out.feb_phase_width == 12.5 and out.noise
     assert set(config['finder']['cuts']) == {'EX', 'T1', 'T2', *[f'M{i}' for i in range(1, 9)]}
