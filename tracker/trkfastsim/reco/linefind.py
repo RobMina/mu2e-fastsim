@@ -1,13 +1,16 @@
 """Vectorised numpy ports of Offline SimpleTimeCluster and LineFinder (CosmicReco) on single-straw hits.
 
-Reference: CosmicReco/src/{SimpleTimeCluster,LineFinder}_module.cc, CosmicReco/fcl/prolog.fcl settings, TwoLinePCA.
+Reference: CosmicReco/src/{SimpleTimeCluster,LineFinder}_module.cc, CosmicReco/fcl/prolog.fcl settings, TwoLinePCA, at
+Offline v13_52_00 (SimJob MDC2025bj). LineFinder's v13_52_00 options (MaxLines, MaxWireDistPull, SkipFlatLines) are
+off in the prolog, which is the single-line search ported here.
 Inputs are hitreco.straw_hits columns (makeSH) and the hit-reco conditions (straw midpoints, directions, half lengths).
 """
 import numpy as np
 
 from .hitreco import FLAG, unique_straw
 
-STC_SETTINGS = dict(minnsh=2, minnpanels=1, timewindow=100.0, usetimewindow=False, timestep=20.0, usetimestep=True)
+STC_SETTINGS = dict(minnsh=2, minngood=1, minnpanels=1, timewindow=100.0, usetimewindow=False, timestep=20.0,
+                    usetimestep=True)
 LF_SETTINGS = dict(maxdoca=10.0, minpeak=10, maxpairs=500, t0offset=0.0)
 _BKG = (1 << 6) | (1 << FLAG["noisy"]) | (1 << FLAG["dead"])   # HitBackgroundBits: Background, Noisy, Dead
 C_LIGHT = 299.9                                                 # mm/ns, as LineFinder
@@ -15,8 +18,10 @@ C_LIGHT = 299.9                                                 # mm/ns, as Line
 
 def time_clusters(sh, s=STC_SETTINGS):
     """SimpleTimeCluster with useTimeWindow false: per event, good hits sorted by time split at gaps > TimeStep;
-    a run of >= minNStrawHits hits spanning <= TimeWindow is a cluster. Returns cluster arrays and flat members
-    (makeSH collection order inside each cluster, as the stock loop over the collection)."""
+    a run of >= minNStrawHits and >= minNGoodStrawHits hits (no HitNonNoiseSelectionBits: every hit is non-noise)
+    spanning <= TimeWindow is a cluster; clusters share no hit (Offline#2211; v13_41_01's extra cluster at the last
+    hit of a run had one straw hit, below minNStrawHits, on these single-straw hits). Returns cluster arrays and flat
+    members (makeSH collection order inside each cluster, as the stock loop over the collection)."""
     good = (sh["flag"] & _BKG) == 0
     gi = np.flatnonzero(good)
     if len(gi) == 0:
@@ -32,7 +37,7 @@ def time_clusters(sh, s=STC_SETTINGS):
     end = np.append(start[1:], len(gi)) - 1
     n = end - start + 1
     span = tt[end] - tt[start]
-    keep = (n >= s["minnsh"]) & ~((not s["usetimewindow"]) & (span > s["timewindow"]))
+    keep = (n >= s["minnsh"]) & (n >= s.get("minngood", 1)) & ~((not s["usetimewindow"]) & (span > s["timewindow"]))
     kseg = np.flatnonzero(keep)
     member = keep[seg]
     mi, ms = gi[member], seg[member]

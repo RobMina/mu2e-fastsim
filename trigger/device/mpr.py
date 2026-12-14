@@ -1,13 +1,14 @@
-"""RobustMultiHelixFinder and MergeHelices (TrkPatRec / TrkReco, Offline v13_39) on the device, for the mpr paths.
+"""RobustMultiHelixFinder and MergeHelices (TrkPatRec / TrkReco, Offline v13_52_00 (SimJob MDC2025bj)) on the device,
+for the mpr paths.
 
 A port of the stock finder per time cluster, at the trigger's settings: no calorimeter cluster on the time cluster
 (our inputs have none; a cluster with one would need the calo terms), TargetCon false, FitCircleStrategy ChiSquared.
 Each stock expression is evaluated in its own precision and operation order, in both precisions of the chain:
 
 - float where the stock code computes in float, double where a C++ double literal or a double function promotes it
-  (`1.0 - x`, `1.0 / res2`, `/ 6.283185`, `n * 6.283185`, `+ M_PI`, `lambda * 2. * M_PI`, circleAzimuth, LsqSums4):
-  the module traces under `jax.enable_x64`, so float64 is there in both precisions; RobustHelix's cos and sin of a
-  float are the float overloads (the correctly rounded value);
+  (`1.0 - x`, `1.0 / res2`, `/ 6.283185`, `n * 6.283185`, `+ M_PI`, `lambda * 2. * M_PI`, CLHEP::pi / twopi,
+  circleAzimuth, LsqSums4): the module traces under `jax.enable_x64`, so float64 is there in both precisions;
+  RobustHelix's cos and sin of a float are the float overloads (the correctly rounded value);
 - every product is rounded on its own before it is added (`_m`): XLA contracts a * b + c into one fused multiply-add,
   which the stock build does not;
 - the hits of a time cluster are in the stock TimeCluster order (index order, recovered hits appended in the order
@@ -15,14 +16,19 @@ Each stock expression is evaluated in its own precision and operation order, in 
   more than 16 hits (`_stock_sort`); float sums run in that order, and MergeHelices and HelixTool read each seed's hits
   in it.
 
-The quirks of the stock code are kept:
+The stock rules since v13_41_01 (Mu2e/Offline#2129, #2200, #2207): the triplet search's hit2-hit3 distance is
+x3 - x2; the circle scan keeps one hit per panel (the first closest) and sums each panel's smallest dR^2 (`_stubs`);
+the Compton azimuth difference is wrapped at pi; the track loop stops when the best helix of an iteration used no
+hit (and, as before, when fewer than MinStrawHits straw hits are left): the iterations after the stop do not run
+(`_cluster`, `_iterations`); each seed hit carries its azimuth about the helix (`_helix_phi`), so MergeHelices'
+chi2dZPhi is the (z, phi) line fit's. Other stock choices kept:
 
-- the triplet distance cut on (x3 - x2, y3 - y2), x2 and y2 being already relative to the first hit;
-- the per-panel stub choice of the circle scan and its chi2 sum (see `_stubs`);
 - the circle kept is the last triplet with the most straw hits and the smallest chi2 sum;
 - init_dzdp keeps, among the slopes with the most hits, the LAST one with the LARGEST sum of residuals;
 - MergeHelices recomputes chi2dXY / chi2dZPhi (LsqSums4) with the RobustHelix centre rebuilt from rcent and the
-  polyAtan2 azimuth; the helix azimuth of the hits is the ComboHit default 0, so chi2dZPhi is 0.
+  polyAtan2 azimuth;
+- HelixTool's hit ratio (helix.hit_ratio): the faces the helix crosses inside the tracker, each weighted by its live
+  straw fraction when the face z `fz` carries a TrackerStatus live table (helix.Faces; Mu2e/Offline#2035).
 """
 from __future__ import annotations
 
@@ -73,7 +79,7 @@ def merge_settings(m):
         raise ValueError("device MergeHelices supports SelectBest true")
     return {"minnover": int(m.get("MinNHitOverlap", 10)), "minfrac": np.float32(m.get("MinHitOverlapFraction", 0.5)),
             "deltanh": int(m.get("deltanh", 5)), "scalexy": np.float32(m.get("scaleXY", 1.1)),
-            "usecalo": bool(m.get("UseCalo", True))}
+            "scalezphi": np.float32(m.get("scaleZPhi", 0.75)), "usecalo": bool(m.get("UseCalo", True))}
 
 
 # --- stock arithmetic -----------------------------------------------------------------------------------------------
@@ -200,20 +206,20 @@ def _compton(h, proc, s):
     smax = jnp.where(imax >= 0, tri[jnp.maximum(imax, 0)], 0)
     phimax = _f((_d(jnp.maximum(imax, 0)) + 0.5) * _d(s["phibin"]))
     dphi = phi - phimax
-    dphi = jnp.where(_d(dphi) > 6.2831, _f(_d(dphi) - 6.2831), dphi)
-    dphi = jnp.where(_d(dphi) < -6.2831, _f(_d(dphi) + 6.2831), dphi)
+    # wrapped at CLHEP::pi (double), Mu2e/Offline#2207
+    dphi = jnp.where(_d(dphi) > math.pi, _f(_d(dphi) - 2.0 * math.pi), dphi)
+    dphi = jnp.where(_d(dphi) < -math.pi, _f(_d(dphi) + 2.0 * math.pi), dphi)
     return proc & (smax >= s["minbin"]) & (_d(jnp.abs(dphi)) < 1.5 * _d(s["phibin"]))
 
 
-def _stubs(h, proc, first_panel, cx, cy, r, s):
+def _stubs(h, proc, cx, cy, r, s):
     """The circle's stub hits, their straw hits and the chi2 sum per straw hit (circles broadcast over leading axes).
 
-    Stock walks the processed hits in order with state (panel id_prev, best hit ilast, val_prev): a passing hit
-    (dR^2 <= MinDRCircle^2) of another panel than id_prev pushes ilast when ilast is set, and starts a new group;
-    otherwise it replaces ilast when strictly closer. id_prev starts as the first processed hit's panel and changes
-    only at a push. So the groups are runs of passing hits split where the panel changes (the second passing hit
-    compares with the first processed hit's panel); each group contributes its first closest hit; the chi2 sum is the
-    first hit's dR^2 of every group after the first, plus the closest dR^2 of the last group."""
+    Stock walks the processed hits (sorted by panel) with state (group panel id_prev, best hit ilast, val_prev): a
+    passing hit (dR^2 <= MinDRCircle^2) of another panel than the current group's pushes the group's best hit and
+    starts a new group; within a group a hit replaces the best when strictly closer. So the groups are the passing
+    hits of each panel, each contributes its first closest hit, and the chi2 sum is the sum of the groups' smallest
+    dR^2 in group order (Mu2e/Offline#2129: one hit per panel and its chi2)."""
     dx, dy = h["x"] - cx[..., None], h["y"] - cy[..., None]
     dr = jnp.sqrt(_m(dx, dx) + _m(dy, dy)) - r[..., None]
     chisq = _m(dr, dr)
@@ -224,9 +230,8 @@ def _stubs(h, proc, first_panel, cx, cy, r, s):
     nth = jnp.cumsum(ok, axis=-1)
     prev = jnp.concatenate([jnp.full(ok.shape[:-1] + (1,), -1), _cummax(jnp.where(ok, pos, -1))[..., :-1]],
                            axis=-1)
-    prev_pan = jnp.where(nth == 2, first_panel, jnp.take_along_axis(pan, jnp.maximum(prev, 0), axis=-1))
+    prev_pan = jnp.take_along_axis(pan, jnp.maximum(prev, 0), axis=-1)
     start = ok & ((nth == 1) | (pan != prev_pan))
-    gid = jnp.cumsum(start, axis=-1)
     val = jnp.where(ok, chisq, BIG)
     # running (closest dR^2, its first position) within each group, strict improvement
     run = _seg_scan((val, jnp.where(ok, pos, H)), start,
@@ -236,11 +241,7 @@ def _stubs(h, proc, first_panel, cx, cy, r, s):
     fin = _seg_scan(run, nxt_start, lambda a, b: a, reverse=True)
     stub = ok & (fin[1] == pos)
     nsh = jnp.sum(jnp.where(stub, h["nsh"], 0), axis=-1).astype(jnp.int32)
-    later_first = start & (gid >= 2)
-    s1 = _seq_sum(chisq, later_first)
-    ng = gid[..., -1]
-    last_min = jnp.min(jnp.where(ok & (gid == ng[..., None]), chisq, BIG), axis=-1)
-    tot = jnp.where(ng > 0, s1 + last_min, np.float32(0.0))
+    tot = _seq_sum(chisq, stub)                                       # each group's val_prev, in group order
     return stub, nsh, jnp.where(nsh > 0, tot / jnp.maximum(nsh, 1).astype(F32), tot)
 
 
@@ -248,7 +249,6 @@ def _circle(h, proc, s, cc=NO_CC):
     """findCircleCandidate: (cx, cy, r, stub mask) of the best circle through processed, non-Compton hit triplets."""
     H = proc.shape[0]
     seed = proc & ~_compton(h, proc, s)
-    first_panel = h["upanel"][_argmax(proc)]
     x, y = h["x"], h["y"]
     r2 = _m(x, x) + _m(y, y)
     jj, kk = jnp.meshgrid(jnp.arange(H), jnp.arange(H), indexing="ij")
@@ -260,7 +260,7 @@ def _circle(h, proc, s, cc=NO_CC):
         x2, y2 = (x - x1)[:, None], (y - y1)[:, None]                  # second hit j
         x3, y3 = (x - x1)[None, :], (y - y1)[None, :]                  # third hit k
         d12, d13 = _m(x2, x2) + _m(y2, y2), _m(x3, x3) + _m(y3, y3)
-        x4, y4 = x[None, :] - x2, y[None, :] - y2
+        x4, y4 = x3 - x2, y3 - y2                                      # hit3 - hit2 (Mu2e/Offline#2129)
         d4 = _m(x4, x4) + _m(y4, y4)
         den = np.float32(2) * (_m(x2, y3) - _m(x3, y2))
         bad = _d(jnp.abs(den)) < 1e-9
@@ -273,7 +273,7 @@ def _circle(h, proc, s, cc=NO_CC):
         okt &= ~(d12 < s["mindxy2"]) & ~(d13 < s["mindxy2"]) & ~(d4 < s["mindxy2"]) & ~bad
         okt &= ~((r < s["minrad"]) | (r > s["maxrad"]))
         okt &= ~((rc2 > r2[i]) | (rc2 > r2[:, None]) | (rc2 > r2[None, :]))
-        stub, nsh, tot = _stubs(h, proc, first_panel, cx, cy, r, s)
+        stub, nsh, tot = _stubs(h, proc, cx, cy, r, s)
         # the calo cluster (energyDep > CaloClusterMinE): float dx = cog3Vector().x() - centerX, its dR^2 < MinDR^2
         dxc, dyc = _f(_d(cc["cogx"]) - _d(cx)), _f(_d(cc["cogy"]) - _d(cy))
         drc = jnp.sqrt(_m(dxc, dxc) + _m(dyc, dyc)) - r
@@ -438,49 +438,80 @@ def _helix(h, cx, cy, r, chits, hel, s, cc=NO_CC):
 
 # --- one time cluster -------------------------------------------------------------------------------------------------
 
+OUT_DT = {"ok": jnp.bool_, "hel": jnp.int32, "nsh": jnp.int32, "mask": jnp.bool_, "rank": jnp.int32, "cx": F32,
+          "cy": F32, "r": F32, "fa": F32, "fb": F32, "fbt": F32}
+
+
+def _idle(H, lead=()):
+    """The result of a track iteration that does not search (stock has left the loop): no helix."""
+    z = lambda k, shp=(): jnp.zeros(lead + shp, OUT_DT[k])
+    return {"ok": z("ok"), "hel": jnp.ones(lead, jnp.int32), "nsh": z("nsh"), "mask": z("mask", (H,)),
+            "rank": jnp.broadcast_to(jnp.arange(H, dtype=jnp.int32), lead + (H,)),
+            **{k: z(k) for k in ("cx", "cy", "r", "fa", "fb", "fbt")}}
+
+
+def _togo(h, members, used, s):
+    """`if (strawHitsToGo < minStrawHits_) break;` not taken: the iteration searches."""
+    return ~(jnp.sum(jnp.where(members & ~used, h["nsh"], 0)) < s["minnsh"])
+
+
+def _search(h, proc, s, cc=NO_CC):
+    """One track iteration of findHelicesInTC on the hits still to process, proc (TimeCluster order): findHelicesInHits
+    and the cuts of the kept helix -> (result [OUT_DT], the hits the best helix used [H, slot order], `empty` (it used
+    none: stock breaks, Mu2e/Offline#2207), the panel sort's heap-sort flag)."""
+    H = proc.shape[0]
+    perm, n, fb = _stock_sort(h["upanel"], proc)                       # hitsToProcess, sorted by panel
+    hp = {k: v[perm] for k, v in h.items()}
+    pp = jnp.arange(H) < n
+    rank = jnp.zeros(H, jnp.int32).at[perm].set(jnp.arange(H, dtype=jnp.int32))
+    cx, cy, r, stub = _circle(hp, pp, s, cc)
+    ncirc = jnp.sum(jnp.where(stub, hp["nsh"], 0)) + jnp.where(cc["on"], s.get("ccw", 0), 0)
+    has = ncirc >= s["minnsh"]
+    hx = {hel: _helix(hp, cx, cy, r, stub, hel, s, cc) for hel in s["helicities"]}
+    pos, neg = hx[1], hx[-1]
+    pos_n = jnp.where(has, pos["nsh"], 0)
+    neg_n = jnp.where(has, neg["nsh"], 0)
+    use_pos = pos_n >= neg_n
+    best = jax.tree.map(lambda a, b: jnp.where(use_pos, a, b), pos, neg)
+    bm = best["mask"] & has                                            # in the iteration's hit order
+    bn = jnp.where(use_pos, pos_n, neg_n)
+    empty = ~jnp.any(bm)
+    z = hp["z"]
+    zfirst = z[_argmax(bm)]
+    zlast = z[H - 1 - _argmax(bm[::-1])]
+    nshf = hp["nsh"].astype(F32)
+    es = _seq_sum(_m(hp["edep"], nshf), bm)
+    edep = _f(_d(es) / (_d(jnp.sum(jnp.where(bm, hp["nsh"], 0))) + 1e-10))
+    ok = ~empty & (bn >= s["minnsh"]) & ~((zlast - zfirst) < s["mindz"]) & ~(edep > s["maxedep"])
+    out = {"ok": ok, "hel": jnp.where(use_pos, 1, -1), "nsh": bn, "mask": (bm & ok)[rank], "rank": rank,
+           "cx": best["cx"], "cy": best["cy"], "r": best["r"], "fa": best["fa"], "fb": best["fb"], "fbt": best["fbt"]}
+    return {k: v.astype(OUT_DT[k]) for k, v in out.items()}, bm[rank], empty, fb
+
+
 def _cluster(h, members, s, cc=NO_CC):
     """findHelicesInTC on one time cluster, its hits in the stock TimeCluster order: per track iteration, the kept
-    helix (or none), as arrays [niter] (ok, helicity, nsh, cx, cy, r, fa, fb), hit masks [niter, H] and each hit's
-    position in that iteration's hit order (rank [niter, H]), plus `fallback` (a panel sort heap sorted a range).
-    Call it inside `strict`."""
+    helix (or none), as arrays [niter] (ok, helicity, nsh, cx, cy, r, fa, fb, fbt), hit masks [niter, H] and each
+    hit's position in that iteration's hit order (rank [niter, H]), plus `fallback` (a panel sort heap sorted a range).
+    The iterations run while stock's loop does: it breaks when fewer than MinStrawHits straw hits are left and, since
+    Mu2e/Offline#2207, when the best helix of an iteration used no hit; the iterations after the break do not search
+    (their results are `_idle`). Call it inside `strict`."""
     H = members.shape[0]
-    outs = []
-    used = jnp.zeros(H, bool)
-    stopped = jnp.bool_(False)
-    fallback = jnp.bool_(False)
-    for _ in range(s["niter"]):
-        proc = members & ~used
-        togo = jnp.sum(jnp.where(proc, h["nsh"], 0))
-        stopped = stopped | (togo < s["minnsh"])
-        perm, n, fb = _stock_sort(h["upanel"], proc)                   # hitsToProcess, sorted by panel
-        fallback = fallback | (fb & ~stopped)
-        hp = {k: v[perm] for k, v in h.items()}
-        pp = jnp.arange(H) < n
-        rank = jnp.zeros(H, jnp.int32).at[perm].set(jnp.arange(H, dtype=jnp.int32))
-        cx, cy, r, stub = _circle(hp, pp, s, cc)
-        ncirc = jnp.sum(jnp.where(stub, hp["nsh"], 0)) + jnp.where(cc["on"], s.get("ccw", 0), 0)
-        has = ~stopped & (ncirc >= s["minnsh"])
-        hx = {hel: _helix(hp, cx, cy, r, stub, hel, s, cc) for hel in s["helicities"]}
-        pos, neg = hx[1], hx[-1]
-        pos_n = jnp.where(has, pos["nsh"], 0)
-        neg_n = jnp.where(has, neg["nsh"], 0)
-        use_pos = pos_n >= neg_n
-        best = jax.tree.map(lambda a, b: jnp.where(use_pos, a, b), pos, neg)
-        bm = best["mask"] & has                                        # in the iteration's hit order
-        used = used | bm[rank]
-        bn = jnp.where(use_pos, pos_n, neg_n)
-        z = hp["z"]
-        zfirst = z[_argmax(bm)]
-        zlast = z[H - 1 - _argmax(bm[::-1])]
-        nshf = hp["nsh"].astype(F32)
-        es = _seq_sum(_m(hp["edep"], nshf), bm)
-        edep = _f(_d(es) / (_d(jnp.sum(jnp.where(bm, hp["nsh"], 0))) + 1e-10))
-        ok = ~stopped & (bn >= s["minnsh"]) & ~((zlast - zfirst) < s["mindz"]) & ~(edep > s["maxedep"])
-        outs.append({"ok": ok, "hel": jnp.where(use_pos, 1, -1), "nsh": bn, "mask": (bm & ok)[rank], "rank": rank,
-                     "cx": best["cx"], "cy": best["cy"], "r": best["r"], "fa": best["fa"], "fb": best["fb"],
-                     "fbt": best["fbt"]})
-    out = jax.tree.map(lambda *a: jnp.stack(a), *outs)
-    return {**out, "fallback": fallback}
+    N = s["niter"]
+    used0 = jnp.zeros(H, bool)
+
+    def cond(st):
+        return (st[0] < N) & st[2]
+
+    def body(st):
+        it, used, live, fb, outs = st
+        out, u, empty, f = _search(h, members & ~used, s, cc)
+        used = used | u
+        outs = {k: outs[k].at[it].set(out[k]) for k in outs}
+        return it + 1, used, ~empty & _togo(h, members, used, s), fb | f, outs
+
+    st = (jnp.int32(0), used0, _togo(h, members, used0, s), jnp.bool_(False), _idle(H, (N,)))
+    _, _, _, fallback, outs = jax.lax.while_loop(cond, body, st)
+    return {**outs, "fallback": fallback}
 
 
 def _dedupe(ok, hel, mask, which):
@@ -545,10 +576,34 @@ def _robust(hx):
             "ccx": _m(rcent, _f(jnp.cos(_d(fcent)))), "ccy": _m(rcent, _f(jnp.sin(_d(fcent))))}
 
 
+def _lsq_chi2_line(x, y, w, used):
+    """LsqSums4::chi2DofLine of the points [n, L] in seed hit order (fX0 = fY0 = 0), double sums in that order."""
+    X, Y, W = _d(x), _d(y), _d(w)
+    S = lambda v: _seq_sum(v, used)
+    qn = jnp.sum(used, axis=-1).astype(F64)
+    sw, sx, sy = S(W), S(_m(W, X)), S(_m(W, Y))
+    sx2, sxy, sy2 = S(_m(W, _m(X, X))), S(_m(W, _m(X, Y))), S(_m(W, _m(Y, Y)))
+    xm, ym, x2m, xym, y2m = sx / sw, sy / sw, sx2 / sw, sxy / sw, sy2 / sw
+    sxx, sxy_, syy = x2m - _m(xm, xm), xym - _m(xm, ym), y2m - _m(ym, ym)
+    chi2 = (_m(syy, sxx) - _m(sxy_, sxy_)) / sxx
+    return _f(_m(chi2, sw / qn))
+
+
+def _helix_phi(hs, rh):
+    """The azimuth RobustMultiHelixFinder stores in each seed hit (Mu2e/Offline#2200): float polyAtan2 about the
+    helix centre, put on the loop circleAzimuth(z) predicts: nloop = (int)rint((phiex - phi) / twopi), hphi = phi +
+    nloop * twopi (double, stored as float)."""
+    phi = poly_atan2(hs["y"] - rh["ccy"][:, None], hs["x"] - rh["ccx"][:, None])
+    lam = rh["lambda"][:, None]
+    lam_d = jnp.where(lam != 0, _d(lam), 1.0)
+    phiex = jnp.where(lam != 0, _f(_d(rh["fz0"])[:, None] + _div(_d(hs["z"]), lam_d)), np.float32(0))
+    nloop = jnp.round(_div(_d(phiex - phi), 2.0 * math.pi))          # rint: halves to even
+    return _f(_d(phi) + _m(nloop, 2.0 * math.pi))
+
+
 def _merge_chi2(hs, rh, ms):
-    """MergeHelices::findchisq chi2dXY of each helix [n] over its hits hs [n, L] (seed hit order, w = 0 past the
-    end); chi2dZPhi of the (z, helixPhi = 0) line is 0 (sigXX > 0: MinDZTrk keeps every helix's hits that far apart
-    in z)."""
+    """MergeHelices::findchisq of each helix [n] over its hits hs [n, L] (seed hit order, w = 0 past the end):
+    chi2dXY of the circle and chi2dZPhi of the (z, helixPhi) line, with the hit azimuths the finder stores."""
     dx = hs["x"] - rh["ccx"][:, None]
     dy = hs["y"] - rh["ccy"][:, None]
     vx, vy = -hs["udy"], hs["udx"]
@@ -558,7 +613,11 @@ def _merge_chi2(hs, rh, ms):
     e2xy = _m(hs["uvar"], sinth2) + _m(hs["vvar"], costh2)
     wxy = _m(_f(1. / _d(e2xy)), ms["scalexy"])
     chixy = _lsq_chi2_circle(hs["x"], hs["y"], jnp.where(hs["valid"], wxy, np.float32(0)))
-    return chixy, jnp.zeros_like(chixy)
+    e2zphi = _m(hs["uvar"], costh2) + _m(hs["vvar"], sinth2)
+    R = rh["R"][:, None]
+    wzp = _m(_m(R, R) / e2zphi, ms["scalezphi"])
+    chizphi = _lsq_chi2_line(hs["z"], _helix_phi(hs, rh), jnp.where(hs["valid"], wzp, np.float32(0)), hs["valid"])
+    return chixy, chizphi
 
 
 def _merge(h, ok, mask, chi, ms, hc=None):
@@ -646,15 +705,14 @@ def _event(h, per, idx, s, ms, fz, tcc=None):
     px = rh["ccx"][:, None] + _m(R[:, None], _f(jnp.cos(_d(az))))
     py = rh["ccy"][:, None] + _m(R[:, None], _f(jnp.sin(_d(az))))
     rf = jnp.sqrt(_m(px, px) + _m(py, py))
-    from .helix import TRACKER_RIN, TRACKER_ROUT, expected_faces
-    nface = jnp.sum(~(rf < TRACKER_RIN) & ~(rf > TRACKER_ROUT), axis=1)
-    expected = jnp.asarray(expected_faces(len(fz)))[nface]
+    from .helix import TRACKER_RIN, TRACKER_ROUT, hit_ratio
+    hr, hrl = hit_ratio(nsh, px, py, ~(rf < TRACKER_RIN) & ~(rf > TRACKER_ROUT), fz)
     n = seeds["ok"].shape[0]
     return {"ok": alive, "helicity": jnp.concatenate([jnp.ones(n, F32), -jnp.ones(n, F32)]),
             "R": R, "rcent": rh["rcent"], "fcent": rh["fcent"], "lambda": lam,
             "p": _m(jnp.sqrt(_m(R, R) + _m(lam, lam)), MM2MEV), "pt": _m(R, MM2MEV), "d0": rh["rcent"] - R,
             "chi2xy": chixy, "chi2zphi": chizphi, "nsh": nsh.astype(F32), "nloops": nloops,
-            "hitratio": nsh.astype(F32) / expected, "tandip": jnp.abs(lam) / R,
+            "hitratio": hr, **({} if hrl is None else {"hitratio_live": hrl}), "tandip": jnp.abs(lam) / R,
             # for the KalSeed fit (kinkal.device_lanes): fz0, the seed's hits in HelixSeed::hits() order, its cluster
             "fz0": rh["fz0"], "hits": jnp.where(valid, hit, -1).astype(jnp.int32),
             "t0": cat["fbt"],                                   # HelixSeed::_t0: the z-t fit intercept (fitb_zt_)
@@ -728,6 +786,47 @@ def _tier(per, h, mem, idx, cc, sel, Lt, s):
     return jax.lax.while_loop(lambda st: st[0] < nb, body, (jnp.int32(0), per))[1]
 
 
+def _iterations(h, mem, cc, small, s, K):
+    """findHelicesInTC on the time clusters [N] (hits h, members mem [N, L], calo inputs cc), iteration by iteration:
+    each track iteration searches only the clusters whose stock loop is still running (`_cluster`'s rule), gathered
+    up to K at a time, all N in one batched call when more are live, none when no cluster is. The result per cluster
+    is _cluster's, bit for bit (the same `_search` on the same inputs); clusters not `small` (more hits than L: the
+    tiers redo them) do not search here."""
+    N, L = mem.shape
+    NI = s["niter"]
+    step = jax.vmap(lambda hh, mm, uu, c: _search(hh, mm & ~uu, s, c))
+    togo = jax.vmap(lambda hh, mm, uu: _togo(hh, mm, uu, s))
+    used = jnp.zeros((N, L), bool)
+    live = small & jnp.any(mem, axis=1) & togo(h, mem, used)
+    outs = _idle(L, (N, NI))
+    fb = jnp.zeros(N, bool)
+
+    def run(idx, valid, it, st):
+        used, live, fb, outs = st
+        g = lambda a: a[idx]
+        out, u, empty, f = step(jax.tree.map(g, h), mem[idx], used[idx], jax.tree.map(g, cc))
+        dst = jnp.where(valid, idx, N)
+        put = lambda a, b: a.at[dst].set(b.astype(a.dtype), mode="drop")
+        used = put(used, used[idx] | u)
+        outs = {k: v.at[dst, it].set(out[k].astype(v.dtype), mode="drop") for k, v in outs.items()}
+        fb = put(fb, fb[idx] | f)
+        stop = jnp.zeros(N, bool).at[dst].set(empty, mode="drop")
+        return used, live & ~stop & togo(h, mem, used), fb, outs
+
+    for it in range(NI):
+        def gathered(st, it=it):
+            sel = jnp.nonzero(st[1], size=K, fill_value=N)[0]
+            return run(jnp.minimum(sel, N - 1), sel < N, it, st)
+
+        def full(st, it=it):
+            return run(jnp.arange(N), st[1], it, st)
+
+        nl = jnp.sum(live)
+        branch = jnp.where(nl == 0, 0, jnp.where(nl <= K, 1, 2))
+        used, live, fb, outs = jax.lax.switch(branch, [lambda st: st, gathered, full], (used, live, fb, outs))
+    return {**outs, "fallback": fb}
+
+
 def _clusters(h, mem, order, cc, s):
     """findHelicesInTC on every time cluster: hits h [E, H], cluster members mem [E, C, H] and their TimeCluster order,
     calo inputs cc [E, C] -> (per [E, C, niter, ...] with LX slots, the slots' hits idx [E, C, LX], overflow [E],
@@ -742,26 +841,12 @@ def _clusters(h, mem, order, cc, s):
     vc = jnp.take_along_axis(mem, idx[:, :, :L], axis=2)
     cnt = jnp.sum(mem, axis=2)
     overflow = jnp.sum(cnt > LX, axis=1)
-    run = jax.vmap(lambda hh, vv, cc: _cluster(hh, vv, s, cc))
     flat_h = jax.tree.map(lambda a: a.reshape((E * C, L)), hc)
     flat_v = vc.reshape(E * C, L)
     flat_c = jax.tree.map(lambda a: a.reshape(E * C), cc)
-    use = jnp.any(flat_v, axis=1)
-    K = E
-
-    def gathered():
-        sel = jnp.nonzero(use, size=K, fill_value=E * C)[0]
-        ok = sel < E * C
-        si = jnp.minimum(sel, E * C - 1)
-        r = run(jax.tree.map(lambda a: a[si], flat_h), flat_v[si] & ok[:, None], jax.tree.map(lambda a: a[si], flat_c))
-        empty = jax.tree.map(lambda a: jnp.zeros((E * C,) + a.shape[1:], a.dtype), r)
-        return jax.tree.map(lambda e, a: e.at[jnp.where(ok, si, E * C)].set(a, mode="drop"), empty, r)
-
-    def full():
-        return run(flat_h, flat_v, flat_c)
-
-    per = _pad_slots(jax.lax.cond(jnp.sum(use) <= K, gathered, full), LX)
     n = cnt.reshape(E * C)
+    # the clusters past L hits are redone by the tiers (when there is a larger one): they do not search here
+    per = _pad_slots(_iterations(flat_h, flat_v, flat_c, (n <= L) | (L == LX), s, K=E), LX)
     for lo, t in zip(tiers[:-1], tiers[1:]):
         per = _tier(per, h, mem, idx, flat_c, (n > lo) & ((n <= t) | (t == LX)), t, s)
     fallback = jnp.any(per.pop("fallback").reshape(E, C), axis=1)

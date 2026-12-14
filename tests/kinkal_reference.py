@@ -1,7 +1,14 @@
-"""A literal transcription of the stock trigger track fit, Mu2eKinKal `LoopHelixFit` (Mu2e Offline v13_41_01, Apache
-License 2.0) with KinKal v03_09_00 (GitHub tag v3.9.0, Apache License 2.0), as the reference for a device port and
-for the comparison with the stored stock KalSeeds. Work in progress: the pieces are transcribed in the order the fit
-uses them, and each is validated before the next (see the per-section notes).
+"""A literal transcription of the stock trigger track fit, Mu2eKinKal `LoopHelixFit` (Mu2e Offline v13_52_00, SimJob
+MDC2025bj, Apache License 2.0) with KinKal v3.10.0 (v03_10_00, Apache License 2.0) and the mu2e-trig-config v8_16_00
+fit tables, as the reference for a device port and for the comparison with the stored stock KalSeeds. Moved from
+Offline v13_41_01 / KinKal v3.9.0: DetMaterial's radiative loss with its ElectronBrehmsFraction (KinKal #236 +
+Offline #2168), PiecewiseTrajectory::zTime and LoopHelix::zTime (Offline #2204), PiecewiseTrajectory::t0 (KinKal
+#231), LoopHelix's zref (0 in the fit), the per-straw strawHalfPropVelocity (Offline #2112) and createSeed's
+ExtrapFailed / RangedOut clears (Offline #2084). FitContext(..., kinkal_release="v3.9.0") reproduces Offline v13_41_01
+with KinKal v3.9.0 instead: every release-dependent rule (KINKAL_RELEASES: radiative loss, zTime, t0, zref, seed
+flags) switches together, for the replays made with that release.
+Work in progress: the pieces are transcribed in the order the fit uses them, and each is validated before the next
+(see the per-section notes).
 
 Typing follows the C++: Python floats (IEEE double, no fused multiply-add: the stock build does not contract) for
 every C++ double, numpy float32 scalars (`f`) for every C++ float, rounded exactly where stock stores a float; float
@@ -25,6 +32,7 @@ conditions dump that writes them (load_straw_geometry).
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import re
@@ -46,6 +54,43 @@ DETECTOR_ORIGIN = (-3904.0, 0.0, 10171.0)               # DetectorSystem: (-mu2e
 INNER_MAPS = ("DSMap", "TSdMap", "DSExtension")         # bfgeom_no_tsu_ps_v01.txt bfield.innerMaps (Mau13), in order
 OUTER_MAPS = ("WorldMap",)                              # bfield.outerMaps
 FIT_FLAG = {"HelixOK": 1 << 3, "KKLoopHelix": 1 << 21, "AmbFitDir": 1 << 26}   # TrkFitFlag bit_type
+DBL_MAX = float(np.finfo(np.float64).max)
+# The reference releases: every rule that differs between them is a column of one row, so no fit can mix them.
+# "v3.10.0": Offline v13_52_00 (SimJob MDC2025bj) with KinKal v3.10.0; "v3.9.0": Offline v13_41_01 with KinKal
+# v3.9.0. erad / ebrehms: DetMaterial's radiative loss (KinKal #236) and the ElectronBrehmsFraction it runs with
+# (Offline #2168); ztime: "iterate" (PiecewiseTrajectory::zTime + LoopHelix::zTime, Offline #2204) or "single"
+# (Mu2eKinKal::zTime); t0: "reference_time" (KinKal #231) or "front" (v3.9.0); zref: LoopHelix's local z adds zref;
+# clear_extrap_flags: createSeed clears ExtrapFailed / RangedOut; kalseedfilter: the KalSeedFilter config handling.
+# The device port (trigger/device/kinkal.py) holds the same table.
+KINKAL_RELEASES = {
+    "v3.10.0": {"offline": "v13_52_00", "erad": "kinkal_v3_10", "ebrehms": 0.09277414, "ztime": "iterate",
+                "t0": "reference_time", "zref": True, "clear_extrap_flags": True, "kalseedfilter": "v13_52_00"},
+    "v3.9.0": {"offline": "v13_41_01", "erad": "legacy", "ebrehms": 0.03, "ztime": "single", "t0": "front",
+               "zref": False, "clear_extrap_flags": False, "kalseedfilter": "v13_41_01"},
+}
+KINKAL_RELEASE = "v3.10.0"
+_RULES = []                  # release rows of the fits in progress (release_rules)
+
+
+def release_table(release):
+    if release not in KINKAL_RELEASES:
+        raise ValueError(f"KinKal release must be one of {sorted(KINKAL_RELEASES)}, not {release!r}")
+    return KINKAL_RELEASES[release]
+
+
+@contextlib.contextmanager
+def release_rules(release):
+    """Run with the rules of `release` (fit_helix does, with its FitContext's); outside, KINKAL_RELEASE's."""
+    _RULES.append(release_table(release))
+    try:
+        yield
+    finally:
+        _RULES.pop()
+
+
+def _rule(key):
+    return (_RULES[-1] if _RULES else KINKAL_RELEASES[KINKAL_RELEASE])[key]
+NSTRAWS, NUSTRAWS = 96, 36 * 6 * 96                     # StrawId::_nstraws, _nustraws
 
 
 # ---------------------------------------------------------------------------------------------- 1. GenVector
@@ -372,10 +417,42 @@ class LoopHelix:
     def dphi(self, t): return self.omega() * (t - self.t0())
     def phi(self, t): return self.dphi(t) + self.phi0()
 
+    zref = 0.0      # KinKal v3.10.0 zref_: the local z of t0 / phi0, 0 for every piece of the fit (LocalReference is
+                    # extrapolation-only)
+
     def localPosition(self, t):
+        """LoopHelix::localPosition: the local z is df * lam, + zref under the release rule "zref" (v3.10.0)."""
         df = self.dphi(t)
         phival = df + self.phi0()
-        return (self.cx() + self.rad() * math.sin(phival), self.cy() - self.rad() * math.cos(phival), df * self.lam())
+        z = df * self.lam()
+        if _rule("zref"):
+            z = z + self.zref
+        return (self.cx() + self.rad() * math.sin(phival), self.cy() - self.rad() * math.cos(phival), z)
+
+    def referenceTime(self):
+        """LoopHelix::referenceTime: t0 - zref / (lam * omega) (IEEE division: 0 / 0 is NaN as in C++)."""
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return self.t0() - float(np.float64(self.zref) / np.float64(self.lam() * self.omega()))
+
+    def zTime(self, zpos, thint):
+        """LoopHelix::zTime (KinKal v3.10.0): t += dz / vz from the hint while |dz| >= 1e-6 mm and vz != 0, 10 steps
+        at most."""
+        ztime = thint
+        for _ in range(10):
+            dz = zpos - self.position3(ztime)[2]
+            if abs(dz) < 1e-6:
+                break
+            vz = self.velocity(ztime)[2]
+            if vz == 0.0:
+                break
+            ztime += dz / vz
+        return ztime
+
+    def zTimeSingle(self, zpos, thint):
+        """Mu2eKinKal::zTime on one trajectory (Offline v13_41_01): one step from the hint."""
+        zhint = self.position3(thint)[2]
+        vz = self.velocity(thint)[2]
+        return thint + (zpos - zhint) / vz
 
     def localDirection(self, t, mdir="mom"):
         phival = self.phi(t)
@@ -790,10 +867,10 @@ class PTraj:
             return 0
         if t >= r[1]:
             return len(self.pieces) - 1
-        for i, p in enumerate(self.pieces):          # std::lower_bound on piece end < t
-            if not p.trange[1] < t:
-                return i
-        raise ValueError("Failed PTraj range search")
+        i = lower_bound([p.trange[1] for p in self.pieces], t)       # first piece with !(end < t)
+        if i == len(self.pieces):
+            raise ValueError("Failed PTraj range search")
+        return i
 
     def nearestPiece(self, t):
         return self.pieces[self.nearestIndex(t)]
@@ -804,6 +881,38 @@ class PTraj:
     def direction(self, t): return self.nearestPiece(t).direction(t)
 
     def t0(self):
+        """PiecewiseTrajectory::t0 by the release rule "t0": KinKal v3.10.0's (#231) or v3.9.0's (t0_v3_9)."""
+        if not self.pieces:
+            raise ValueError("Empty PiecewiseTrajectory!")
+        if _rule("t0") == "front":
+            return self.t0_v3_9()
+        t0 = self.pieces[0].referenceTime()
+        if t0 < self.pieces[0].trange[0]:
+            t0 = self.pieces[-1].referenceTime()
+        if t0 > self.pieces[-1].trange[1]:
+            r = self.range()
+            t0 = 0.5 * (r[0] + r[1])                                 # TimeRange::mid
+        index = self.nearestIndex(t0)
+        oldindex, niter = -1, 0
+        while index != oldindex and niter < 10:
+            niter += 1
+            t0 = self.pieces[index].referenceTime()
+            oldindex = index
+            index = self.nearestIndex(t0)
+        p = self.pieces[index]
+        if not (t0 >= p.trange[0] and t0 < p.trange[1]):              # TimeRange::inRange
+            mindt = DBL_MAX
+            for piece in self.pieces:
+                rt = piece.referenceTime()
+                b, e = piece.trange
+                dt = 0.0 if (rt >= b and rt < e) else min(abs(rt - b), abs(rt - e))   # TimeRange::minTimeTo
+                if dt < mindt:
+                    mindt = dt
+                    t0 = rt
+        return t0
+
+    def t0_v3_9(self):
+        """PiecewiseTrajectory::t0 (KinKal v3.9.0): from the front piece's t0, 10 moves at most, no fallback."""
         t0 = self.pieces[0].t0()
         index = self.nearestIndex(t0)
         oldindex, niter = -1, 0
@@ -813,6 +922,20 @@ class PTraj:
             oldindex = index
             index = self.nearestIndex(t0)
         return t0
+
+
+def lower_bound(ends, t):
+    """std::lower_bound(ends, t) with the comparison end < t, as libstdc++ performs it (__lower_bound)."""
+    first, ln = 0, len(ends)
+    while ln > 0:
+        half = ln >> 1
+        mid = first + half
+        if ends[mid] < t:
+            first = mid + 1
+            ln = ln - half - 1
+        else:
+            ln = half
+    return first
 
 
 def piecewise_ca(ptraj, straj, hint, precision, maxiter=10):
@@ -856,6 +979,11 @@ class Straw:
 
     def strawEnd(self, end):
         return add(self.smid, scale(self.sdir, self.hlen)) if end == 0 else sub(self.smid, scale(self.sdir, self.hlen))
+
+
+def unique_straw(sid):
+    """StrawId::uniqueStraw: uniquePanel() * 96 + straw(), uniquePanel = plane * 6 + panel."""
+    return (((sid & 0xFC00) >> 10) * 6 + ((sid & 0x380) >> 7)) * NSTRAWS + (sid & 0x7F)
 
 
 def piece_line(xvals, yvals, xval):
@@ -1032,14 +1160,32 @@ class DriftInfo:
 
 class StrawResponse:
     """The parts of TrackerConditions StrawResponse the fit uses, from the strawResponse FHiCL (useDb false):
-    halfPropV (eHalfPVScale x the per-straw default half propagation velocity), driftInfo."""
+    halfPropV (eHalfPVScale x the straw's mean half propagation velocity, strawHalfPropVelocity or the default),
+    driftInfo."""
 
     def __init__(self, cfg, drift):
+        # StrawResponseMaker's checks (Offline v13_52_00, as v13_41_01)
+        if (len(cfg["unsignedDriftRMS"]) != len(cfg["signedDriftRMS"]) or len(cfg["driftOffBins"]) != 2
+                or len(cfg["driftRMSBins"]) != 2 or len(cfg["llDriftTimeOffBins"]) != 2
+                or len(cfg["llDriftTimeRMSBins"]) != 2 or len(cfg["llDriftTimeOffset"]) < 2
+                or len(cfg["llDriftTimeRMS"]) < 2):
+            raise ValueError("StrawResponse drift res vector lengths incorrect")
+        if (len(cfg["eHalfPVScale"]) != float(cfg["eBins"]) or len(cfg["tdCentralRes"]) != float(cfg["eBins"])
+                or len(cfg["tdResSlope"]) != float(cfg["eBins"])
+                or len(cfg["totDriftTime"]) != int(cfg["totTBins"]) * int(cfg["totEBins"])):
+            raise ValueError("StrawResponse calibration vector lengths incorrect")
         self.edep = [float(cfg["eBinWidth"]) * i for i in range(int(cfg["eBins"]))]
         self.halfvpscale = [float(x) for x in cfg["eHalfPVScale"]]
-        if cfg.get("strawHalfPropVelocity"):
-            raise NotImplementedError("per-straw strawHalfPropVelocity")
-        self.halfvp = float(cfg["defaultHalfPropVelocity"])
+        # StrawResponseMaker: the mean half propagation velocity per unique straw
+        v = [float(x) for x in (cfg.get("strawHalfPropVelocity") or [])]
+        if not v:
+            self.strawHalfvp = [float(cfg["defaultHalfPropVelocity"])] * NUSTRAWS
+        elif len(v) % NSTRAWS == 0:
+            self.strawHalfvp = [v[i % len(v)] for i in range(NUSTRAWS)]
+        elif len(v) == NUSTRAWS:
+            self.strawHalfvp = list(v)
+        else:
+            raise ValueError("StrawResponse calibration vector lengths incorrect")
         self.driftOffBins = [float(x) for x in cfg["driftOffBins"]]
         self.driftOffset = [float(x) for x in cfg["driftOffset"]]
         self.driftRMSBins = [float(x) for x in cfg["driftRMSBins"]]
@@ -1052,7 +1198,8 @@ class StrawResponse:
         self.drift = drift
 
     def halfPropV(self, sid, kedep):
-        return piece_line(self.edep, self.halfvpscale, kedep) * self.halfvp
+        mean_prop_v = self.strawHalfvp[unique_straw(sid)]
+        return piece_line(self.edep, self.halfvpscale, kedep) * mean_prop_v
 
     def driftInfo(self, sid, dtime, phi):
         if self.ignorePhi:
@@ -1721,8 +1868,17 @@ class MaterialDB:
     MatElementList / MatMaterialList, comment lines skipped as they skip them)."""
 
     def __init__(self, data_dir, elossmode=1, scatterfrac_solid=9.99999e-1, scatterfrac_gas=9.999999e-1,
-                 ebrehmsfrac=3e-2):
-        self.cfg = dict(elossmode=elossmode, solid=scatterfrac_solid, gas=scatterfrac_gas, ebrehms=ebrehmsfrac)
+                 ebrehmsfrac=None, release=KINKAL_RELEASE):
+        """release: the KinKal whose DetMaterial radiative loss is used; ebrehmsfrac (default: that release's
+        ElectronBrehmsFraction) must be its pair (KINKAL_RELEASES)."""
+        row = release_table(release)
+        if ebrehmsfrac is None:
+            ebrehmsfrac = row["ebrehms"]
+        if ebrehmsfrac != row["ebrehms"]:
+            raise ValueError(f"ElectronBrehmsFraction {ebrehmsfrac!r} with the radiative loss of KinKal {release}: not "
+                             f"a reference pair")
+        self.cfg = dict(elossmode=elossmode, solid=scatterfrac_solid, gas=scatterfrac_gas, ebrehms=ebrehmsfrac,
+                        release=release)
         self.elements = {}
         toks = " ".join(_read_tagged(os.path.join(data_dir, "ElementsList.data"), "Elements_list")).split()
         i = 0
@@ -1954,7 +2110,11 @@ class DetMaterial:
         self.chia2_2 = 3.34 * _sq(self.zeff * self._alpha)
         self.scatterfrac = cfg["gas"] if (mp.state == "gas" and mp.density < 0.01) else cfg["solid"]
         ymax = cfg["ebrehms"]
-        self.erad = (self.density / self.radthick) * (4.0 * ymax - 2.0 * _sq(ymax) + math.pow(ymax, 3))
+        if KINKAL_RELEASES[cfg["release"]]["erad"] == "kinkal_v3_10":         # KinKal #236
+            self.erad = (self.density / self.radthick) * (4.0 * ymax / 3.0 - 2.0 * _sq(ymax) / 3.0 +
+                                                          math.pow(ymax, 3) / 3.0)
+        else:
+            self.erad = (self.density / self.radthick) * (4.0 * ymax - 2.0 * _sq(ymax) + math.pow(ymax, 3))
         self.eradvar = _sq(self.density / self.radthick) * (
             2.0 * _sq(ymax) / 3.0 - 4.0 * math.pow(ymax, 3) / 9.0 + math.pow(ymax, 4) / 4.0)
 
@@ -2260,20 +2420,18 @@ PTraj.gaps = _pt_gaps
 PTraj.stateEstimate = lambda self, t: self.nearestPiece(t).stateEstimate(t)
 
 
-def z_time_piece(k, zpos, thint):
-    zhint = k.position3(thint)[2]
-    vz = k.velocity(thint)[2]
-    return thint + (zpos - zhint) / vz
-
-
 def z_time(ptraj, zpos, thint):
-    """Mu2eKinKal::zTime on a ParticleTrajectory (at most 100 piece moves)."""
+    """The time the trajectory crosses zpos, at most 100 piece moves, by the release rule "ztime": "iterate",
+    PiecewiseTrajectory::zTime (KinKal v3.10.0; Offline #2204 calls it in place of Mu2eKinKal::zTime), each piece's
+    LoopHelix::zTime; "single", Mu2eKinKal::zTime of Offline v13_41_01, one step per piece."""
+    single = _rule("ztime") == "single"
     ztime = thint
     zi = ptraj.nearestIndex(ztime)
     ntries = 0
     while True:
         old = zi
-        ztime = z_time_piece(ptraj.pieces[zi], zpos, ztime)
+        k = ptraj.pieces[zi]
+        ztime = k.zTimeSingle(zpos, ztime) if single else k.zTime(zpos, ztime)
         zi = ptraj.nearestIndex(ztime)
         ntries += 1
         if not (ntries < 100 and zi != old):
@@ -3188,13 +3346,18 @@ class FitContext:
     from `straw_geom` = load_straw_geometry(...)), the straw materials, the BkgANN weights and the calorimeter
     geometry (trigger/device/calogeom.build())."""
 
-    def __init__(self, menu_cfg, fit_label, kkbf, cond, straw_geom, data_dir, bkg_path, calo_geo, fma=True):
+    def __init__(self, menu_cfg, fit_label, kkbf, cond, straw_geom, data_dir, bkg_path, calo_geo, fma=True,
+                 kinkal_release=KINKAL_RELEASE):
+        self.release = kinkal_release
+        release_table(kinkal_release)
         pro = menu_cfg["services"]["ProditionsService"]
         from trigger.device.bfield import BZ0
         g = straw_geom["props"]
         self.sresp = StrawResponse(pro["strawResponse"], StrawDrift(pro["strawDrift"], g["wireRadius"],
                                                                      g["strawOuterRadius"], BZ0))
         m = menu_cfg["physics"]["producers"][fit_label]
+        if m.get("ExtrapolationSettings") is not None or m.get("STTransitSettings") is not None:
+            raise NotImplementedError("LoopHelixFit with ExtrapolationSettings / STTransitSettings")
         self.mod = m
         self.fitcfg = FitConfig(m["FitSettings"], bkg_path, fma)
         self.extcfg = FitConfig(m["ExtensionSettings"], bkg_path, fma)
@@ -3209,13 +3372,14 @@ class FitContext:
             if _fl(kf[name]) != KKFIT[key]:
                 raise NotImplementedError(f"KKFitSettings.{name} differs from the trigger value")
         if int(kf["MinNStrawHits"]) != KKFIT["min_nsh"] or kf["StrawHitClusterLevel"] != "none" or kf["AddHits"] \
-                or kf["AddMaterial"] or not kf["MaterialCorrection"] or not kf["UseCaloCluster"]:
+                or kf["AddMaterial"] or not kf["MaterialCorrection"] or not kf["UseCaloCluster"] \
+                or kf.get("AddCaloMaterial", False) or kf.get("SampleSurfaces"):
             raise NotImplementedError("KKFitSettings outside the transcribed trigger configuration")
         self.kkbf = kkbf
         self.cond = cond
         km = menu_cfg["services"]["GeometryService"]["KinKalMaterial"]
         db = MaterialDB(data_dir, int(km["IonizationEnergyLossMode"]), float(km["SolidScatteringFraction"]),
-                        float(km["GasScatteringFraction"]), float(km["ElectronBrehmsFraction"]))
+                        float(km["GasScatteringFraction"]), float(km["ElectronBrehmsFraction"]), kinkal_release)
         self.mats = {"wall": db.det(km["strawWallMaterialName"]), "gas": db.det(km["strawGasMaterialName"]),
                      "wire": db.det(km["strawWireMaterialName"])}
         pr = straw_geom["props"]
@@ -3328,8 +3492,14 @@ def good_fit(trk, strawhits, seed, kkbf):
 
 
 def fit_helix(ctx, ev, seedcol, h, fdir=None):
-    """LoopHelixFit::fitTrack + createSeed for one helix seed: the KalSeed (kalart.decode_kalseeds layout, plus
-    'track') or None when stock writes none. Raises NotImplementedError for paths not transcribed."""
+    """LoopHelixFit::fitTrack + createSeed for one helix seed, with the rules of ctx.release: the KalSeed
+    (kalart.decode_kalseeds layout, plus 'track') or None when stock writes none. Raises NotImplementedError for paths
+    not transcribed."""
+    with release_rules(ctx.release):
+        return _fit_helix(ctx, ev, seedcol, h, fdir)
+
+
+def _fit_helix(ctx, ev, seedcol, h, fdir=None):
     fdir = fdir or ctx.fdir
     sd = seed_for_fit(h, ctx.kkbf, fdir, 11, ctx.seed_errors)
     seed = sd["traj"]
@@ -3406,6 +3576,8 @@ def create_seed(ctx, ev, trk, seedflag, fitpart):
     if st.status == CONVERGED:
         fl |= bits["kalmanConverged"]
     fl |= bits["MatCorr"] | bits["BFCorr"]
+    if _rule("clear_extrap_flags"):         # Offline v13_52_00: clear ExtrapFailed, RangedOut (no extrapolation here)
+        fl &= ~((1 << 28) | (1 << 29))
     ft = trk.fittraj
     t0val = ft.t0()
     t0piece = ft.nearestPiece(t0val)

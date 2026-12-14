@@ -1,12 +1,13 @@
-"""A literal transcription of RobustMultiHelixFinder::findHelicesInTC (Offline v13_39), hit by hit, for the device
-port's tests (TargetCon false, ChiSquared circle fit), with the time cluster's calorimeter cluster `cc` (on: a
-cluster with energyDep > CaloClusterMinE; cogx, cogy: its cog3Vector; tx, ty, tz: its tracker position, double;
-time) where stock uses it: the circle's straw-hit count, init_dzdp's hit count, the z-phi and z-t fits and the helix
-straw-hit count, each with CaloClusterWeight. numpy float32 scalars round every
-operation, as the stock float code does; the steps a C++ double literal promotes run in numpy float64 and are
-rounded where stock stores them in a float. The time cluster's hits come in the stock TimeCluster order and each
-track iteration sorts them with libstdc++'s std::sort (`std_sort`). On the stock replay's ComboHits this reproduces
-the stock HelixFilter's helix parameters bit for bit."""
+"""A literal transcription of RobustMultiHelixFinder::findHelicesInTC (Offline v13_52_00 (SimJob MDC2025bj)), hit by
+hit, for the device port's tests (TargetCon false, ChiSquared circle fit), with the time cluster's calorimeter cluster
+`cc` (on: a cluster with energyDep > CaloClusterMinE; cogx, cogy: its cog3Vector; tx, ty, tz: its tracker position,
+double; time) where stock uses it: the circle's straw-hit count, init_dzdp's hit count, the z-phi and z-t fits and the
+helix straw-hit count, each with CaloClusterWeight. numpy float32 scalars round every operation, as the stock float
+code does; the steps a C++ double literal promotes run in numpy float64 and are rounded where stock stores them in a
+float. The time cluster's hits come in the stock TimeCluster order and each track iteration sorts them with
+libstdc++'s std::sort (`std_sort`). Since v13_41_01: the hit2-hit3 separation x3 - x2 and one hit per panel in the
+circle scan (Mu2e/Offline#2129), the stored helix azimuth of the seed hits (`helix_phi`, #2200), the Compton azimuth
+difference wrapped at pi and the loop's stop when the best helix used no hit (#2207)."""
 import math
 
 import numpy as np
@@ -183,10 +184,10 @@ def flag_compton(h, hits, s):
     pm = f((imax + 0.5) * np.float64(s["phibin"]))
     for i in hits:
         d = phi[i] - pm
-        if np.float64(d) > 6.2831:
-            d = f(np.float64(d) - 6.2831)
-        if np.float64(d) < -6.2831:
-            d = f(np.float64(d) + 6.2831)
+        if np.float64(d) > math.pi:                           # CLHEP::pi, CLHEP::twopi
+            d = f(np.float64(d) - 2.0 * math.pi)
+        if np.float64(d) < -math.pi:
+            d = f(np.float64(d) + 2.0 * math.pi)
         if np.float64(abs(d)) < 1.5 * np.float64(s["phibin"]):
             flags.add(i)
     return flags
@@ -221,7 +222,7 @@ def find_circle(h, hits, s, cc=NO_CC):
                 d13 = x3 * x3 + y3 * y3
                 if d13 < s["mindxy2"]:
                     continue
-                x4, y4 = X[hits[c]] - x2, Y[hits[c]] - y2
+                x4, y4 = x3 - x2, y3 - y2                     # hit3 - hit2
                 if x4 * x4 + y4 * y4 < s["mindxy2"]:
                     continue
                 r3 = X[hits[c]] * X[hits[c]] + Y[hits[c]] * Y[hits[c]]
@@ -236,7 +237,7 @@ def find_circle(h, hits, s, cc=NO_CC):
                     continue
                 if rc2 > r1 or rc2 > r2 or rc2 > r3:
                     continue
-                stubby, idp, ilast, nsh, val, sc = [], int(h["upanel"][hits[0]]), None, 0, f(1e6), f(0)
+                stubby, idp, ilast, nsh, val, sc = [], 0, None, 0, f(1e6), f(0)
                 for k in range(n):
                     i = hits[k]
                     dx, dy = X[i] - cx, Y[i] - cy
@@ -244,11 +245,13 @@ def find_circle(h, hits, s, cc=NO_CC):
                     chi = dr * dr
                     if chi > s["mindr2"]:
                         continue
-                    if int(h["upanel"][i]) != idp and ilast is not None:
+                    pid = int(h["upanel"][i])
+                    if ilast is not None and pid != idp:      # new panel: keep the best hit of the finished group
                         stubby.append(hits[ilast]); nsh += int(h["nsh"][hits[ilast]])
-                        val = chi; sc += val; idp = int(h["upanel"][i]); ilast = k
-                    elif chi < val:
-                        val, ilast = chi, k
+                        sc += val
+                        ilast = None
+                    if ilast is None or chi < val:
+                        val, ilast, idp = chi, k, pid
                 if ilast is not None:
                     stubby.append(hits[ilast]); nsh += int(h["nsh"][hits[ilast]]); sc += val
                 if nsh > 0:
@@ -448,6 +451,8 @@ def find_helices_in_tc(h, members, s, cc=NO_CC):
         hel = 1 if cand[1]["nsh"] >= cand[-1]["nsh"] else -1
         b = cand[hel]
         used |= set(b["hits"])
+        if not b["hits"]:                                      # no hit used: stock stops searching
+            break
         if b["nsh"] < s["minnsh"]:
             out.append(None)
             continue
@@ -506,3 +511,19 @@ def merge_helices(nsh, masks, chi, hc, ok, ms):
         if not restart:
             i += 1
     return seeds
+
+
+def helix_phi(h, hits, rcent, fcent, lam, fz0):
+    """The azimuth RobustMultiHelixFinder stores in each seed hit: polyAtan2 about RobustHelix::center() (float
+    _rcent * cos(float _fcent), the float cos / sin), put on the loop of circleAzimuth(z) (double, stored as float):
+    nloop = (int)rint((phiex - phi) / twopi), hphi = phi + nloop * twopi."""
+    from cal_helix_reference import cosf, sinf
+    rc, fc, lam, fz0 = f(rcent), f(fcent), f(lam), f(fz0)
+    cx, cy = rc * f(cosf(fc)), rc * f(sinf(fc))
+    out = []
+    for i in hits:
+        phi = poly_atan2(f(h["y"][i]) - cy, f(h["x"][i]) - cx)
+        phiex = f(np.float64(fz0) + np.float64(f(h["z"][i])) / np.float64(lam)) if lam != 0 else f(0)
+        nloop = int(np.rint(np.float64(f(phiex - phi)) / (2.0 * math.pi)))
+        out.append(f(np.float64(phi) + nloop * (2.0 * math.pi)))
+    return out
