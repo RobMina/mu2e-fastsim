@@ -110,8 +110,8 @@ def stage_rules(stage):
         # ts_sagitta drops the trial's 0.1 R cap
         fix = dict(relative=True, fallback=s.step_mm, fallback_turn=0.1)
         return ([Rule("ts_fixed", stage, "rk4", s.step_mm, 0.1, relative=True),
-                 Rule("ts_long", stage, "rk4", 20.0, 0.1, s.vacuum_chord_mm, **fix),
-                 Rule("ts_sagitta", stage, "rk4", 20.0, None, s.vacuum_chord_mm, **fix)], Frame())
+                 Rule("ts_long", stage, "rk4", s.vacuum_step_mm, s.vacuum_turn_cap, s.vacuum_chord_mm, **fix),
+                 Rule("ts_sagitta", stage, "rk4", s.vacuum_step_mm, None, s.vacuum_chord_mm, **fix)], Frame())
     if stage == "ds":
         from . import transport
         return [Rule("ds_fixed", stage, "rk4", transport.Params().ds)], Frame()

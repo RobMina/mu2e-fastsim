@@ -369,6 +369,7 @@ def test_float64_shortening_defaults(monkeypatch):
     if "TSDEV_SHRINK_MARGIN_F64" not in os.environ:
         assert dev.SHRINK_MARGIN_F64 == 1e-3
     assert dev.SHRINK_LEVELS_F64 == dev.SHRINK_LEVELS_F32 == (0.3, 0.015625, 0.00390625)
+    monkeypatch.setattr(dev, "SHRINK_LEVELS", None)
     assert dev.shrink_levels() == dev.SHRINK_LEVELS_F64
     monkeypatch.setattr(dev, "SHRINK_LEVELS", (0.3, 0.25, 0.00390625))
     assert dev.shrink_levels() == (0.3, 0.25, 0.00390625)
