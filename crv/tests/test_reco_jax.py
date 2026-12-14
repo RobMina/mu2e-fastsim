@@ -11,6 +11,22 @@ jax = pytest.importorskip("jax")
 from crvfastsim.reco import pulsefit as PF                 # noqa: E402
 from crvfastsim.reco import pulsefit_jax as PJ             # noqa: E402
 from crvfastsim.reco.waveform import WAVEFORM_MODELS as WF_MODELS   # noqa: E402
+from mu2efastsim import precision as dprec                 # noqa: E402
+
+# JAX vs NumPy bounds per device float (MU2EFS_DEVICE_FLOAT). float64: the two fits and sums agree to rounding.
+# float32: the Levenberg-Marquardt fit runs in float32 (eps 1.2e-7) over ~10 iterations, so PE (an area of the fitted
+# Gumbel) agrees to ~1e-4 relative (measured: up to 7e-5) and the time to ~1e-3 ns (float32 spacing at 1e3 ns is 6e-5
+# ns, times the fit's conditioning); the waveform volts are float32 sums of O(10) charges of O(0.1) V (1e-6 V), so an
+# ADC count can differ by one where V * 2300 + pedestal lies within 2e-3 of a rounding edge.
+PE_RTOL = 5e-4 if dprec.SINGLE else 1e-6
+TIME_ATOL = 1e-2 if dprec.SINGLE else 1e-4
+VOLT_ATOL = 1e-6 if dprec.SINGLE else 1e-12
+ADC_DIFF = 1 if dprec.SINGLE else 0
+
+
+def _compiles(f):
+    """Compiled-variant count of a jitted kernel; dprec.jit's float32 wrapper keeps its jax.jit under .jitted."""
+    return getattr(f, "jitted", f)._cache_size()
 
 # Small coincidence tiers for the chain_jax.run tests (the tiers of test_coinc_jax_per_sector_cuts). The default
 # coinc_jax.TIERS pad every chunk to their full row capacity (16384/8192/2048 rows per sector type), which set the time
@@ -53,8 +69,8 @@ def test_jax_matches_numpy(model):
     assert np.array_equal(out["wf"], ref["wf"]) and np.array_equal(out["seq"], ref["seq"])
     assert np.array_equal(out["failed"], ref["failed"])
     good = ~ref["failed"]
-    assert np.max(np.abs(out["pe"][good] / ref["pe"][good] - 1)) < 1e-6
-    assert np.max(np.abs(out["time"][good] - ref["time"][good])) < 1e-4
+    assert np.max(np.abs(out["pe"][good] / ref["pe"][good] - 1)) < PE_RTOL
+    assert np.max(np.abs(out["time"][good] - ref["time"][good])) < TIME_ATOL
     assert np.array_equal(out["wf_near_threshold"], ref["wf_near_threshold"])
     assert np.array_equal(out["reflected"], ref["reflected"])
 
@@ -76,8 +92,8 @@ def test_waveform_jax_matches_numpy(model):
     b = WJ.synthesize(chan, t, q, tdc0, cfg)
     assert len(a["chan"]) == len(b["chan"]) > 0
     assert np.array_equal(a["chan"], b["chan"]) and np.array_equal(a["starttdc"], b["starttdc"])
-    assert np.array_equal(a["adc"], b["adc"])
-    assert np.max(np.abs(a["volt"] - b["volt"])) < 1e-12
+    assert np.max(np.abs(np.asarray(a["adc"], np.int64) - np.asarray(b["adc"], np.int64))) <= ADC_DIFF
+    assert np.max(np.abs(a["volt"] - b["volt"])) < VOLT_ATOL
 
 
 def test_coinc_jax_matches_numpy():
@@ -153,27 +169,27 @@ def test_knobs_are_runtime_data_no_recompile():
     from crvfastsim.reco.cli import _coinc_geom
     args = [np.asarray(a) for a in _batch(W=64)]
     base = PF.RecoConfig()
-    n0 = PJ._reconstruct_dense._cache_size()
+    n0 = _compiles(PJ._reconstruct_dense)
     npul = []
     for thr in (30.0, 40.0, 80.0, 160.0):
         for b in (17.0, 19.0):
             cfg = dataclasses.replace(base, min_adc_difference=thr, default_beta=b, max_beta=45.0)
             npul.append(int(PJ.reconstruct_dense(*args, cfg=cfg)["npulse"].sum()))
-    assert PJ._reconstruct_dense._cache_size() - n0 == 1
+    assert _compiles(PJ._reconstruct_dense) - n0 == 1
     assert npul[0] >= npul[2] >= npul[4] >= npul[6] and npul[0] > npul[6]
     # waveform: noise and threshold
     rng = np.random.default_rng(1)
     chan = np.repeat(np.arange(20), 15)
     t = 300.0 + np.sort(rng.exponential(8.0, (20, 15)), 1).ravel()
     q = np.full(len(t), WF.WaveformConfig().single_pe_reference_charge)
-    n1 = WJ.synth_dense._cache_size()
+    n1 = _compiles(WJ.synth_dense)
     nd = []
     for noise, mv in ((0.0, 0.0275), (4e-4, 0.0275), (8e-4, 0.05)):
         # the Offline v13_41_00 front end fits L=24 (v13_52_00 waveforms run to the end cap, 16 periods further)
         cfg = dataclasses.replace(WF.WAVEFORM_V13_41, noise=noise, min_voltage=mv)
         nd.append(len(WJ.synthesize(chan, t, q, np.zeros(20), cfg, rng_key=__import__("jax").random.PRNGKey(0),
                                     Q=16, L=24)["chan"]))
-    assert WJ.synth_dense._cache_size() - n1 == 1 and nd[0] > 0
+    assert _compiles(WJ.synth_dense) - n1 == 1 and nd[0] > 0
     # coincidence finder: PE threshold and time window of every sector
     G = _coinc_geom()
     P = synth.coinc_events(200, G, seed=3)
@@ -181,13 +197,13 @@ def test_knobs_are_runtime_data_no_recompile():
     cols = [P[k] for k in ("ev", "idx", "bar", "sipm", "time", "pe", "seq")]
     tiers = ((32, 8, 256), (64, 12, 64))
     CJ.find(*cols, G, status, tiers=tiers)
-    n2 = CJ.find_dense._cache_size()
+    n2 = _compiles(CJ.find_dense)
     ncl = []
     for thr, dt in ((4.0, 20.0), (8.0, 10.0), (30.0, 10.0)):
         cuts = {k: dataclasses.replace(c, pe_threshold=thr, max_dt=dt if k != "EX" else 2 * dt)
                 for k, c in C.EXTRACTED_V04.items()}
         ncl.append(len(CJ.find(*cols, G, status, cfg=C.FinderConfig(cuts=cuts), tiers=tiers)["cl_event"]))
-    assert CJ.find_dense._cache_size() == n2
+    assert _compiles(CJ.find_dense) == n2
     assert ncl[0] >= ncl[1] >= ncl[2] and ncl[0] > ncl[2]
 
 

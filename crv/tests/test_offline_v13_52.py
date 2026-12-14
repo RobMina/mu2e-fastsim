@@ -245,6 +245,49 @@ def test_default_model_is_v13_52_00():
     assert set(WF.WAVEFORM_MODELS) == set(runconfig.OFFLINE_MODELS)
 
 
+def test_default_search_finds_every_model_template(monkeypatch, tmp_path):
+    """Without MU2E_SEARCH_PATH the templates of both models resolve: the CVMFS roots include the release that first
+    carries singlePEWaveform_v4 (v13_52_00) after the geometry release (v13_39_00, which has v3 only), and sites
+    without CVMFS fetch a template at that release."""
+    from crvfastsim import geometry as GE
+    assert GE.OFFLINE_ROOTS[-2:] == (f"{GE.CVMFS_OFFLINE}/{GE.OFFLINE_TAG}", f"{GE.CVMFS_OFFLINE}/{GE.TEMPLATE_TAG}")
+    old_root, new_root = tmp_path / GE.OFFLINE_TAG, tmp_path / GE.TEMPLATE_TAG
+    files = {m: c.single_pe_file for m, c in WF.WAVEFORM_MODELS.items()}
+    for root, models in ((old_root, ["v13_41_00"]), (new_root, list(files))):
+        for m in models:
+            f = root / files[m]
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("0 0\n")
+    monkeypatch.delenv("MU2E_SEARCH_PATH", raising=False)
+    monkeypatch.setenv("CRVFS_NO_FETCH", "1")
+    monkeypatch.setattr(GE, "OFFLINE_ROOTS", (str(old_root), str(new_root)))
+    assert GE.find_counters(files["v13_41_00"]) == str(old_root / files["v13_41_00"])
+    assert GE.find_counters(files["v13_52_00"]) == str(new_root / files["v13_52_00"])
+    # no CVMFS mount: fetched over HTTP at the release that carries the file
+    monkeypatch.setattr(GE, "OFFLINE_ROOTS", ())
+    monkeypatch.delenv("CRVFS_NO_FETCH")
+    monkeypatch.setenv("CRVFS_OFFLINE_CACHE", str(tmp_path / "cache"))
+    fetched = []
+
+    class Repo:
+        def __init__(self, *a):
+            pass
+
+        def fetch(self, src, dest):
+            fetched.append(src)
+            with open(dest, "w") as f:
+                f.write("0 0\n")
+
+    from mu2efastsim import cvmfsget
+    monkeypatch.setattr(cvmfsget, "Repo", Repo)
+    rel = files["v13_52_00"][len("Offline/"):]
+    got = GE.find_counters(files["v13_52_00"])
+    assert fetched == [f"/Musings/Offline/{GE.TEMPLATE_TAG}/Offline/{rel}"]
+    assert got == str(tmp_path / "cache" / GE.TEMPLATE_TAG / "Offline" / rel)
+    assert GE._public_tag("Mu2eG4/geom/crv_counters_extracted_v04.txt") == GE.OFFLINE_TAG
+    assert GE._public_tag("CRVConditions/data/calib.txt") is None
+
+
 @pytest.mark.parametrize("window", [(0.0, 1e5), (320.0, 1500.0)])
 def test_waveforms_are_the_stock_generator(wcfg, window):
     chan, time, charge, tdc0 = charges(wcfg)

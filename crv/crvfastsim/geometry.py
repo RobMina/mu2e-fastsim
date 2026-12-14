@@ -17,15 +17,21 @@ import numpy as np
 
 from mu2efastsim.world import _strip as _strip_ptr   # GDML name without its 0x pointer suffix
 
-OFFLINE_ROOTS = tuple(r for r in (os.environ.get("CRVFS_OFFLINE_ROOT"),
-                                   "/cvmfs/mu2e.opensciencegrid.org/Musings/Offline/v13_39_00") if r)
+CVMFS_OFFLINE = "/cvmfs/mu2e.opensciencegrid.org/Musings/Offline"
+OFFLINE_TAG = "v13_39_00"     # the geometry text files
+# the CRVResponse single-PE templates: singlePEWaveform_v4 (the default, Offline v13_52_00, SimJob MDC2025bj) first
+# appears in v13_52_00; v3 (the v13_41_00 model) is the same file in both releases
+TEMPLATE_TAG = "v13_52_00"
+OFFLINE_ROOTS = tuple(r for r in (os.environ.get("CRVFS_OFFLINE_ROOT"), f"{CVMFS_OFFLINE}/{OFFLINE_TAG}",
+                                   f"{CVMFS_OFFLINE}/{TEMPLATE_TAG}") if r)
 
 
 def find_counters(path):
     """Resolve an Offline-relative counters file (e.g. 'Offline/Mu2eG4/geom/crv_counters_extracted_v04.txt').
 
     Absolute or existing paths are returned as is; otherwise MU2E_SEARCH_PATH, then an optional local Offline tree
-    ($CRVFS_OFFLINE_ROOT) and the pinned CVMFS Offline release are searched.
+    ($CRVFS_OFFLINE_ROOT) and the pinned CVMFS Offline releases (OFFLINE_TAG, then TEMPLATE_TAG for the templates
+    first released there) are searched.
     """
     if os.path.exists(path):
         return path
@@ -41,29 +47,37 @@ def find_counters(path):
     raise FileNotFoundError(f"counters file {path} not found under MU2E_SEARCH_PATH or {OFFLINE_ROOTS}")
 
 
-OFFLINE_TAG = "v13_39_00"
+def _public_tag(rel):
+    """The Offline release a public text file is fetched at: TEMPLATE_TAG for the CRVResponse single-PE templates,
+    OFFLINE_TAG for the Mu2eG4/geom text files; None for anything else."""
+    if rel.startswith("Mu2eG4/geom/") and rel.endswith(".txt"):
+        return OFFLINE_TAG
+    if rel.startswith("CRVResponse/data/singlePEWaveform_") and rel.endswith(".txt"):
+        return TEMPLATE_TAG
+    return None
 
 
 def _fetch_public(rel):
     """Sites without a CVMFS mount (UVA, Polaris jobs: the image holds only the extracted counters file): fetch a public
-    Offline geometry text file at OFFLINE_TAG into $CRVFS_OFFLINE_CACHE (default ~/.cache/crvfastsim/offline), from
-    the CVMFS Stratum-1 over HTTP (mu2efastsim.cvmfsget, the route the jobs already use for the tables), else from
-    GitHub; None if it is not a Mu2eG4/geom text file or both fetches fail."""
-    if not (rel.startswith("Mu2eG4/geom/") and rel.endswith(".txt")) or os.environ.get("CRVFS_NO_FETCH"):
+    Offline geometry text file (at OFFLINE_TAG) or single-PE template (at TEMPLATE_TAG) into $CRVFS_OFFLINE_CACHE
+    (default ~/.cache/crvfastsim/offline), from the CVMFS Stratum-1 over HTTP (mu2efastsim.cvmfsget, the route the jobs
+    already use for the tables), else from GitHub; None for other files or if both fetches fail."""
+    tag = _public_tag(rel)
+    if tag is None or os.environ.get("CRVFS_NO_FETCH"):
         return None
     root = os.environ.get("CRVFS_OFFLINE_CACHE", os.path.expanduser("~/.cache/crvfastsim/offline"))
-    dest = os.path.join(root, OFFLINE_TAG, "Offline", rel)
+    dest = os.path.join(root, tag, "Offline", rel)
     if os.path.exists(dest):
         return dest
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     try:
         from mu2efastsim import cvmfsget
-        cvmfsget.Repo("mu2e.opensciencegrid.org").fetch(f"/Musings/Offline/{OFFLINE_TAG}/Offline/{rel}", dest)
+        cvmfsget.Repo("mu2e.opensciencegrid.org").fetch(f"/Musings/Offline/{tag}/Offline/{rel}", dest)
         return dest
     except Exception:   # noqa: BLE001  (any failure: try GitHub)
         pass
     import urllib.request
-    url = f"https://raw.githubusercontent.com/Mu2e/Offline/{OFFLINE_TAG}/{rel}"
+    url = f"https://raw.githubusercontent.com/Mu2e/Offline/{tag}/{rel}"
     try:
         with urllib.request.urlopen(url, timeout=60) as r:
             data = r.read()
