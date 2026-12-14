@@ -44,7 +44,8 @@ TEMPLATES = sorted(p for p in (IRI / "jobs").glob("*.json") if "directory" in js
 
 
 @pytest.mark.parametrize("template", TEMPLATES, ids=[p.stem for p in TEMPLATES])
-@pytest.mark.parametrize("args", [[], ["fresh"], ["--v05", "--knob", "cross_talk=0.06", "a b"]], ids=["0", "1", "4"])
+# script arguments starting with "-" cannot follow --args (argparse reads them as options), in the old tool as in this one
+@pytest.mark.parametrize("args", [[], ["fresh"], ["target", "cross_talk=0.06", "a b", "it's"]], ids=["0", "1", "4"])
 def test_specs_are_byte_identical_to_the_replaced_tool(tmp_path, monkeypatch, template, args):
     for k, v in ENV.items():
         monkeypatch.setenv(k, v)
