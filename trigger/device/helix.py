@@ -226,12 +226,18 @@ def _phiz(hit, s, lam_sign, fz, circle, width=None):
         n = jnp.round(_div(fz0 + z * invl - phi, 2 * jnp.pi))
         pu = phi + 2 * jnp.pi * n
         wt = jnp.where(selxy, 1.0 / sphi2, 0.0)
-        S, Sz, Szz = jnp.sum(wt), jnp.sum(wt * z), jnp.sum(wt * z * z)
-        Sp, Szp = jnp.sum(wt * pu), jnp.sum(wt * z * pu)
+        S = jnp.sum(wt)
+        # the line about the weighted mean z: with z uncentred the normal equations lose a factor 1 + mean^2 / var
+        # (a cluster far from z = 0: up to 1e-5 relative in a float32 lambda, and a few ulp of sum rounding, as two
+        # batch shapes may give, grow by that factor); centred, lambda rounds relative to its value
+        zc = _div(jnp.sum(wt * z), jnp.where(S > 0, S, 1.0))
+        dz = z - zc
+        Sz, Szz = jnp.sum(wt * dz), jnp.sum(wt * dz * dz)
+        Sp, Szp = jnp.sum(wt * pu), jnp.sum(wt * dz * pu)
         det = S * Szz - Sz * Sz
         ok = (nxy >= 3) & (det > 0)
         invl_new = _div(S * Szp - Sz * Sp, jnp.where(ok, det, 1.0))
-        fz_new = _div(Sp - invl_new * Sz, jnp.where(ok, S, 1.0))
+        fz_new = _div(Sp - invl_new * Sz, jnp.where(ok, S, 1.0)) - invl_new * zc      # the phase at z = 0
         return (jnp.where(ok, fz_new, fz0), jnp.where(ok, invl_new, invl)), None
 
     (fz0, invl), _ = jax.lax.scan(line, (fz0, 1.0 / lam), None, length=3, unroll=True)

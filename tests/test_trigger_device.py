@@ -486,8 +486,9 @@ def _synthetic_panel_hits(E=6, H=48, seed=5):
 def _assert_helix_close(got, ref, key, hs, rtol):
     """One helix quantity of the device fit where the two paths sum over different slot layouts (the gathered pairs),
     so a reduction may round differently: floats agree to rtol, counts and flags are equal. The divisions are IEEE
-    (helix._div), so only the reduction order differs. A difference of nearly equal terms rounds relative to its
-    terms, not to its value: chi2xy and chi2zphi are means of terms bounded by maxrpull^2 and maxchisq (on the
+    (helix._div), so only the reduction order differs, and the phi-z line is fitted about its weighted mean z, so
+    lambda (and p, nloops, tandip) round relative to their values. A difference of nearly equal terms rounds relative
+    to its terms, not to its value: chi2xy and chi2zphi are means of terms bounded by maxrpull^2 and maxchisq (on the
     noise-free synthetic hits they cancel to 1e-11 - 1e-7), d0 = rcent - R is bounded by R; their atol is rtol times
     that bound."""
     if not np.issubdtype(got.dtype, np.floating):
