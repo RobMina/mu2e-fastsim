@@ -75,3 +75,12 @@ def test_diff_reports_identity_and_column_changes(tmp_path):
     assert not r["bytes_identical"] and r["channels_differing"]["timeoffset"] == 1
     assert r["max_abs_diff"]["timeoffset"] == pytest.approx(0.5, abs=1e-4)
     assert r["only_a"] == r["only_b"] == 0
+
+
+def test_diff_matches_channels_in_unsorted_files(tmp_path):
+    m = _mod()
+    (tmp_path / "a.csv").write_text("0,0.051\n1,0.020\n2,-0.010\n")
+    (tmp_path / "b.csv").write_text("2,-0.010\n0,0.051\n1,0.025\n")           # same channels, another order
+    r = m.diff(str(tmp_path / "a.csv"), str(tmp_path / "b.csv"))
+    assert r["only_a"] == r["only_b"] == 0 and r["channels_differing"]["deviation"] == 1
+    assert r["max_abs_diff"]["deviation"] == pytest.approx(0.005, abs=1e-9)

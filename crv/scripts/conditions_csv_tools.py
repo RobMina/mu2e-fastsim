@@ -68,6 +68,7 @@ def diff(a, b):
     B = np.loadtxt(b, delimiter=",", comments="#", ndmin=2)
     if A.shape[1] != B.shape[1]:
         raise ValueError(f"column count differs: {A.shape[1]} vs {B.shape[1]}")
+    A, B = A[np.argsort(A[:, 0], kind="stable")], B[np.argsort(B[:, 0], kind="stable")]   # searchsorted needs order
     ca, cb = A[:, 0].astype(np.int64), B[:, 0].astype(np.int64)
     common = np.intersect1d(ca, cb)
     ia, ib = np.searchsorted(ca, common), np.searchsorted(cb, common)
