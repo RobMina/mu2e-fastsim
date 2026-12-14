@@ -1551,3 +1551,21 @@ def test_replay_menu_plans_its_tracker_paths_and_decides_with_skipped_paths():
     _, n, b = next(run.batches(keys, ev, 16, 64))
     out, aux, diag = ch.decide(b)
     assert set(out) == set(ch.plan) and not set(skip) & set(out)
+
+
+def test_batch_to_device_matches_asarray():
+    """Chain._to_device (one device_put per batch) gives the arrays, dtypes and values of jnp.asarray per array, in
+    both dtype modes."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import chain
+    b = {"valid": np.array([[True, False]]), "sid": np.array([[5, 9]], np.uint32), "tdc1": np.array([[1, 2]], np.int64),
+         "pmp": np.array([[0.5, 1.25]]), "event": np.array([7], np.int32), "w": np.array([[1.5]], np.float32)}
+    for x64 in (True, False):
+        with jax.enable_x64(x64):
+            got = chain.Chain._to_device(b)
+            for k, v in b.items():
+                ref = jnp.asarray(v)
+                assert got[k].dtype == ref.dtype and got[k].shape == ref.shape, k
+                assert got[k].sharding == ref.sharding and got[k].committed == ref.committed, k   # same jit cache key
+                np.testing.assert_array_equal(np.asarray(got[k]), np.asarray(ref))
