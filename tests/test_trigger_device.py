@@ -270,6 +270,48 @@ def test_helix_fit_recovers_parameters():
     assert float(f["nsh"]) == n and float(f["chi2xy"]) < 1e-6
 
 
+def test_helix_solve3_matches_a_pivoted_solve_and_keeps_the_fit_free_of_solver_calls():
+    """helix._solve3 (the fit's 3 x 3 systems in plain ops) agrees with numpy's pivoted LU solve, also where the
+    first column needs a row swap, and the circle fit traces to no LU or triangular-solve call (library calls a CUDA
+    graph cannot hold)."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import helix
+    rng = np.random.default_rng(5)
+    ms = [rng.normal(0, 1, (3, 3)) + 3 * np.eye(3) for _ in range(20)]
+    ms += [np.array([[1e-6, 2.0, 1.0], [3.0, 1.0, 2.0], [1.0, 4.0, 5.0]]),       # row swaps at both steps
+           np.array([[2.0, 1.0, 0.0], [4.0, 1.0, 1.0], [1.0, 3.0, 1e-3]])]
+    # the fit's normal equations: large and small entries side by side (algebraic circle fit, Gauss-Newton)
+    x, y = rng.uniform(-600, 600, 30), rng.uniform(-600, 600, 30)
+    A = np.stack([2 * x, 2 * y, np.ones_like(x)], -1)
+    ms.append(A.T @ A + 1e-9 * np.eye(3))
+    for x64, rtol in ((True, 1e-9), (False, 2e-3)):
+        with jax.enable_x64(x64):
+            for m in (ms if x64 else ms[:-1]):           # float32: not the ill-conditioned normal equations
+                r = rng.normal(0, 1, 3)
+                got = np.asarray(jax.jit(helix._solve3)(jnp.asarray(m), jnp.asarray(r)))
+                ref = np.linalg.solve(m, r)
+                np.testing.assert_allclose(got, ref, rtol=rtol, atol=rtol * 1e-3 * np.abs(ref).max())
+    hit = {k: jnp.zeros(8) for k in ("x", "y", "udx", "udy", "uvar", "vvar")}
+    hit.update(uface=jnp.arange(8), nsh=jnp.ones(8, int))
+    s = {"maxrpull": 5.0, "maxdr": 100.0}
+    solver = {"lu", "triangular_solve", "custom_linear_solve", "cholesky", "lu_pivots_to_permutation"}
+
+    def walk(jx, prims):
+        for eq in jx.eqns:
+            prims.add(eq.primitive.name)
+            for v in eq.params.values():
+                for sub in (v if isinstance(v, (list, tuple)) else [v]):
+                    if hasattr(sub, "jaxpr"):
+                        walk(sub.jaxpr if hasattr(sub.jaxpr, "eqns") else sub.jaxpr.jaxpr, prims)
+                    elif hasattr(sub, "eqns"):
+                        walk(sub, prims)
+        return prims
+    # the walk sees a library solve (so a renamed or wrapped solver primitive fails here, not silently below)
+    assert walk(jax.make_jaxpr(jnp.linalg.solve)(jnp.eye(3), jnp.ones(3)).jaxpr, set()) & solver
+    assert not walk(jax.make_jaxpr(lambda h, m: helix._circle(h, m, s))(hit, jnp.ones(8, bool)).jaxpr, set()) & solver
+
+
 F32_SCRIPT = r'''
 import sys, numpy as np
 sys.path.insert(0, sys.argv[1])
@@ -525,10 +567,11 @@ def test_time_cluster_order_key_leaves_the_clusters_unchanged():
 
 def test_pair_paths_match_the_batched_multi_path():
     """chain pairs path (the default): cluster refinement and helix fits on the gathered (producer, event, slot) pairs
-    give the same clusters as the batched multi path and the same helices as the per-set fit, bit for bit where a
-    consumer reads them, both when the pairs fit in K and when they do not (then the full batched path runs in the
-    same call). The batched helices_multi (pairs off) fuses differently: its helix quantities agree with the per-set
-    fit to rounding (float64: 1 ulp in the momentum)."""
+    give the same clusters as the batched multi path, bit for bit where a consumer reads them, and the same helices as
+    the per-set fit (flags and counts equal, quantities to rounding: the pairs' lambda scan sums fewer slots), at each
+    pair capacity tier and when the pairs do not fit (then the full batched path runs in the same call, bit for bit).
+    The batched helices_multi (pairs off) fuses differently: its helix quantities agree with the per-set fit to
+    rounding (float64: 1 ulp in the momentum)."""
     pytest.importorskip("jax")
     import jax
     import jax.numpy as jnp
@@ -555,20 +598,35 @@ def test_pair_paths_match_the_batched_multi_path():
         np.testing.assert_array_equal(np.asarray(m["ok"]), ok)
         for key in r:
             np.testing.assert_allclose(np.asarray(m[key])[ok], np.asarray(r[key])[ok], rtol=1e-12, atol=0)
-    for K in (len(ss) * E * C, 1):               # pairs branch; more candidates than K: the full branch
-        got = jax.jit(lambda p: timecluster.time_clusters_multi_pairs(p, ss, net, K))(ph)
+    nv = sum(int(np.asarray(r["valid"]).sum()) for r in ref)
+    # helix capacity tiers K x (1, 2, 4): every pair (clipped), 2K, 4K, a capacity equal to the count, the full branch
+    seen = set()
+    for K, tK in ((len(ss) * E * C, len(ss) * E * C), (-(-nv // 2), 1), (-(-nv // 4), 1), (nv, 1), (1, 1)):
+        got = jax.jit(lambda p: timecluster.time_clusters_multi_pairs(p, ss, net, tK))(ph)  # pairs; then the full branch
         for r, g in zip(ref, got):
             v = np.asarray(r["valid"])
             assert v.any()
             np.testing.assert_array_equal(np.asarray(g["valid"]), v)
             for key in ("nsh", "t0", "t0err", "members"):
                 np.testing.assert_array_equal(np.asarray(g[key])[v], np.asarray(r[key])[v])
+        ks = sorted({min(K * t, len(ss) * E * C) for t in helix.PAIR_TIERS})
+        hbranch = sum(k < nv for k in ks)                        # branch len(ks) is the full path
+        seen.add("full" if hbranch == len(ks) else hbranch)
         hgot = jax.jit(lambda p, t: helix.helices_multi_pairs(p, t, hs, fz, K))(ph, got)
         for r, g in zip(href, hgot):
             ok = np.asarray(r["ok"])
             np.testing.assert_array_equal(np.asarray(g["ok"]), ok)
             for key in r:
-                np.testing.assert_array_equal(np.asarray(g[key])[ok], np.asarray(r[key])[ok])
+                # the gathered pairs scan lambda on the XY-selected hits only (as helices_pairs): the same fit,
+                # its sums over fewer slots may round differently (float32: 1e-7 relative); counts and flags are equal.
+                # Not tighter in float64: residual sums near zero (1e-12 here) cancel, so they round relative to their
+                # terms (5e-8 relative seen in float64)
+                a_, b_ = np.asarray(g[key])[ok], np.asarray(r[key])[ok]
+                if np.issubdtype(a_.dtype, np.floating) and hbranch < len(ks):
+                    np.testing.assert_allclose(a_, b_, rtol=1e-6, atol=0)
+                else:
+                    np.testing.assert_array_equal(a_, b_)
+    assert seen == {0, 1, 2, "full"} or (nv <= 4 and seen >= {0, 1})
 
 
 def _group_reference(h, s, maxn=8):

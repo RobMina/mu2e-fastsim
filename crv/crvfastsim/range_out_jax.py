@@ -26,32 +26,14 @@ def range_loss(p, length, knots, normal=None):
 
 
 def delta_rate(p, cut):
-    _, beta2, _, _, tmax = ej.kinematics(p, E.MMU)
-    tot = j.sqrt(p * p + E.MMU ** 2)
-    t2 = j.where(tmax > cut, tmax, 2 * cut)
-    integral = (1 / cut - 1 / t2) - beta2 / tmax * j.log(t2 / cut) + (t2 - cut) / (2 * tot * tot)
-    return j.where(tmax > cut, E.TWOPI_MC2_RCL2 * M.POLYSTYRENE.electron_density_per_mm3 / beta2 * integral, 0.)
+    """Mean delta electrons above cut per mm in polystyrene: hep-simkernels eloss_jax.delta_rate (muon mass)."""
+    return ej.delta_rate(M.POLYSTYRENE, p, cut)
 
 
 def delta_sum(key, p, length, cut):
-    """Poisson count plus unbounded spin-weight rejection, with no tail/count cap."""
-    _, beta2, _, _, tmax = ej.kinematics(p, E.MMU)
-    tot = j.sqrt(p * p + E.MMU ** 2)
-    kn, ke = jax.random.split(key)
-    count = jax.random.poisson(kn, j.maximum(delta_rate(p, cut) * length, 0.), dtype=j.int64)
-    def cond(state):
-        return j.any(state[0] < count)
-    def body(state):
-        done, energy, stream = state
-        stream, kr, ka = jax.random.split(stream, 3)
-        shape = (32,) + p.shape
-        r = jax.random.uniform(kr, shape, dprec.FLOAT)
-        value = cut * tmax / (tmax * (1 - r) + cut * r)
-        weight = 1 - beta2 * value / tmax + value * value / (2 * tot * tot)
-        accept = jax.random.uniform(ka, shape, dprec.FLOAT) * (1 + tmax * tmax / (2 * tot * tot)) <= weight
-        take = accept & (j.cumsum(accept, axis=0) <= (count - done)[None])
-        return done + j.sum(take, axis=0), energy + j.sum(j.where(take, value, 0.), axis=0), stream
-    return lax.while_loop(cond, body, (j.zeros_like(count), j.zeros_like(p), ke))[1]
+    """Summed delta-electron energy above cut along length in polystyrene: hep-simkernels eloss_jax.delta_sum (Poisson
+    count, then batched spin-1/2 rejection; no tail or count cap)."""
+    return ej.delta_sum(key, M.POLYSTYRENE, p, length, cut)
 
 
 def absorber_loss(key, mat, p, length, knots, straggling=True):
