@@ -125,7 +125,8 @@ def stage():
         h, _ = ref.make_hits([r[0] for r in ev], [r[1] for r in ev], [r[2] for r in ev], [r[3] for r in ev],
                              pbt[e], HITS, adc)
         want.append((h, ref.make_clusters(h, geo, CLUSTERS)))
-    return {"s": s, "geo": geo, "hits": hits, "cl": cl, "want": want, "dg": dg, "calo": calo, "ref": ref}
+    return {"s": s, "geo": geo, "hits": hits, "cl": cl, "want": want, "dg": dg, "calo": calo, "ref": ref,
+            "pbt": pbt, "keys": keys}
 
 
 def test_calo_hits_and_clusters_match_the_stock_transcription(stage):
@@ -150,19 +151,19 @@ def test_calo_hits_and_clusters_match_the_stock_transcription(stage):
 
 @pytest.mark.parametrize("x64", [False, True])
 def test_calo_filters_match_the_stock_transcription(stage, tmp_path, x64):
-    """The filters on random templates and many clusters, with the chain's inputs in either precision (x64 off: the
-    float32 chain; the filter arithmetic is strict float64 in both)."""
+    """The filters on random templates and many clusters, in either chain precision (x64 off: the float32 chain). As in
+    CaloPaths._decide, reconstruct and the filters run in one jit, so the clusters' double cog never crosses a jit
+    boundary; the filter arithmetic is strict float64 in both precisions."""
     import jax
     with jax.enable_x64(x64):
         _filters_match_the_stock_transcription(stage, tmp_path)
 
 
 def _filters_match_the_stock_transcription(stage, tmp_path):
+    import jax
     import jax.numpy as jnp
     calo, ref = stage["calo"], stage["ref"]
     s, geo = stage["s"], stage["geo"]
-    hits = {k: jnp.asarray(v) for k, v in stage["hits"].items()}
-    cl = {k: jnp.asarray(v) for k, v in stage["cl"].items()}
     rng = np.random.default_rng(3)
     net = {"act": "relu", "norm": True,
            "offset": np.array([0, 1, 0, 0, 0, 0, 0], np.float32), "scale": np.full(7, 0.25, np.float32),
@@ -170,11 +171,16 @@ def _filters_match_the_stock_transcription(stage, tmp_path):
     tpl_paths = _write_templates(tmp_path, rng)
     tpl = calo.load_templates(*tpl_paths, LH["MinClusterRadialDist"], LH["ClusterRadialDistStep"])
     rtpl = ref.Templates(*tpl_paths, LH["MinClusterRadialDist"], LH["ClusterRadialDistStep"])
-    with calo.strict(jnp.asarray(stage["dg"]["sipm"])):
-        got = {"counter": calo.counter_pass(cl, COUNTER), "rmc": calo.counter_pass(cl, RMC),
-               "cosmic": calo.cosmic_pass(cl, hits, s, COSMIC),
-               "nn": calo.nn_pass(cl, hits, s, net, NN_EVAL, NN_FILTER),
-               "lh": calo.likelihood_pass(cl, hits, s, tpl, LH)}
+    def decide(dg, pbt):                                 # CaloPaths._decide: reconstruct and filters in one jit
+        hits, cl = calo.reconstruct(dg, pbt, s)
+        with calo.strict(dg["sipm"]):
+            return cl, {"counter": calo.counter_pass(cl, COUNTER), "rmc": calo.counter_pass(cl, RMC),
+                        "cosmic": calo.cosmic_pass(cl, hits, s, COSMIC),
+                        "nn": calo.nn_pass(cl, hits, s, net, NN_EVAL, NN_FILTER),
+                        "lh": calo.likelihood_pass(cl, hits, s, tpl, LH)}
+    cl, got = jax.jit(decide)({k: stage["dg"][k] for k in stage["keys"]}, stage["pbt"])
+    for k in ("n", "members"):                           # the same clusters as the transcription in this precision
+        assert np.array_equal(np.asarray(cl[k]), stage["cl"][k]), k
     got = {k: np.asarray(v) for k, v in got.items()}
     for e, (h, c) in enumerate(stage["want"]):
         assert got["counter"][e] == ref.counter_pass(c, COUNTER), e
