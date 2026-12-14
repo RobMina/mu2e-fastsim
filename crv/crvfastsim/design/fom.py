@@ -135,6 +135,9 @@ class FomConfig:
     time_window_backend: str = "auto"  # the time window's samples and window search (veto.time_window_factor):
                                        # "jax" (timewindow_jax: equal to "numpy" up to float rounding, about 2x
                                        # (lines) to 4x (replicas) faster), "numpy", or "auto" (jax when installed)
+    light_backend: str = "auto"        # expected PE and arrival times of the reached rows (optics.expected_pe(_native)):
+                                       # "jax" (every sector in one device call, scintfibrefastsim optics_jax: equal
+                                       # to "numpy" up to float rounding), "numpy", or "auto" (jax when installed)
     block_muons: int = BLOCK_MUONS     # muons scored together (crossings, stack, light, P_miss), so memory does not
                                        # grow with the sample; per-muon results do not depend on it. 0 = all at once
 
@@ -353,10 +356,12 @@ def finder_x_correction(dg, counters, parent=None):
     return corr
 
 
-def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None, n_samples=O.N_SAMPLES):
+def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None, n_samples=O.N_SAMPLES, backend="numpy"):
     """Expected PE [m, 2] for the crossing rows (idx [m, 2] track, bar; pos [m, 6] local in/out). times: None, or an
     optics.DELAY_STATS key: (pe, t [m, 2], var [m, 2]) with the photon arrival time per end from the muon's entry
-    into the counter (optics.arrival_moments). n_samples: points per chord (optics.expected_pe)."""
+    into the counter (optics.arrival_moments). n_samples: points per chord (optics.expected_pe). backend:
+    optics.light_backend ("jax": every sector's rows in one device call, equal up to float rounding)."""
+    batch = O.LightBatch() if O.light_backend(backend) == "jax" else None
     pe = np.zeros((len(idx), 2), dtype)
     tm, tv = np.zeros((len(idx), 2)), np.zeros((len(idx), 2))
     sec = dg.sector[idx[:, 1]]
@@ -369,9 +374,17 @@ def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None, n_samples=O.N_SAMPLE
         tab = ctx.table_for(name, native)
         if native:
             orient = dg.orient[idx[r, 1]] if dg.orient is not None else np.zeros(len(r), np.int64)
+            if batch is not None:
+                batch.native(r, pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab, sc.yield_per_mev,
+                             dg.stock_fiber[s], M.readout_sides(sc.reflector), orient, cfg)
+                continue
             o = O.expected_pe_native(pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab,
                                      sc.yield_per_mev, dg.stock_fiber[s], M.readout_sides(sc.reflector), orient,
                                      cfg, dtype, times=times, n_samples=n_samples)
+        elif batch is not None:
+            batch.scaled(r, pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab, sc.yield_per_mev,
+                         dg.fiber_diameter[s], dg.stock_fiber[s], M.readout_sides(sc.reflector), cfg)
+            continue
         else:
             o = O.expected_pe(pos[r, :3], pos[r, 3:], dg.halflen[idx[r, 1]], p[idx[r, 0]], tab, sc.yield_per_mev,
                               dg.fiber_diameter[s], dg.stock_fiber[s], M.readout_sides(sc.reflector), cfg, dtype,
@@ -380,6 +393,8 @@ def sector_pe(dg, ctx, idx, pos, p, cfg, dtype, times=None, n_samples=O.N_SAMPLE
             pe[r] = o
         else:
             pe[r], tm[r], tv[r] = o
+    if batch is not None:
+        return batch.run(len(idx), dtype, times, n_samples)
     return pe if times is None else (pe, tm, tv)
 
 
@@ -612,9 +627,9 @@ def _block_scores(dg, muons, ctx, cfg, dtype, groups, thr, k, parent=None):
     pe_idx = np.stack([np.arange(len(idx_u)), idx_u[:, 1]], 1)    # light per reached row at its own |p|
     tw = cfg.time_window
     if tw is None:
-        pe = sector_pe(dg, ctx, pe_idx, rc.pos, rc.p, o1, dtype)[rc.rows]
+        pe = sector_pe(dg, ctx, pe_idx, rc.pos, rc.p, o1, dtype, backend=cfg.light_backend)[rc.rows]
     else:
-        pe, tm, tvar = sector_pe(dg, ctx, pe_idx, rc.pos, rc.p, o1, dtype, times=tw.stat)
+        pe, tm, tvar = sector_pe(dg, ctx, pe_idx, rc.pos, rc.p, o1, dtype, times=tw.stat, backend=cfg.light_backend)
         pe, tm, tvar = pe[rc.rows], tm[rc.rows], tvar[rc.rows]
     idx, pos = idx_u[rc.rows], rc.pos[rc.rows]
     n, trow, stopped = rc.n_rep, rc.rep, rc.stopped

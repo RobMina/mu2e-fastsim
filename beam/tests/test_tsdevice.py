@@ -86,8 +86,18 @@ class Zero:
         return jnp.zeros_like(x), jnp.ones(x.shape[0], bool)
 
 
-def _run(geom, pdg, p, n=200, settings=dev.Settings(step_mm=7.0)):
-    chunk = dev.make_ts_chunk(Zero(), geom, settings, chunk=64)
+class Axial:
+    """Uniform axial field (along the tube): no bending of a track along z, but the step caps see |B|."""
+    def __init__(self, bz):
+        self.bz = bz
+        self.max_field_t = abs(bz)
+
+    def evaluate(self, x):
+        return jnp.zeros_like(x).at[:, 2].set(self.bz), jnp.ones(x.shape[0], bool)
+
+
+def _run(geom, pdg, p, n=200, settings=dev.Settings(step_mm=7.0), field=None):
+    chunk = dev.make_ts_chunk(Zero() if field is None else field, geom, settings, chunk=64)
     x = np.tile([-100.0, 0, 0], (n, 1))
     return dev.transport_ts(chunk, geom, x, np.tile([0, 0, float(p)], (n, 1)), np.zeros(n), np.full(n, pdg),
                             jax.random.PRNGKey(0), min_bucket=64)
@@ -112,9 +122,10 @@ def test_rangeout_in_slab_and_material_cap():
     np.testing.assert_array_equal(np.asarray(out.p)[rangeout], 0)
 
 
-def test_vacuum_step_is_opt_in_and_keeps_the_straight_flight():
-    """ts_vacuum_step: long steps through the field-free vacuum reach the plane exactly, in fewer steps."""
-    fixed = _run(Tube(), 13, 1000.0, n=50)
+def test_vacuum_step_is_the_default_and_keeps_the_straight_flight():
+    """ts_vacuum_step: long steps through the field-free vacuum (the default) reach the plane exactly, in fewer
+    steps than the fixed step (vacuum_step_mm 0)."""
+    fixed = _run(Tube(), 13, 1000.0, n=50, settings=dev.Settings(step_mm=7.0, vacuum_step_mm=0.0))
     long = _run(Tube(), 13, 1000.0, n=50, settings=dev.Settings(step_mm=7.0, vacuum_step_mm=30.0))
     for out in (fixed, long):
         ds = np.asarray(out.fate) == dev.DS
@@ -122,7 +133,7 @@ def test_vacuum_step_is_opt_in_and_keeps_the_straight_flight():
         np.testing.assert_allclose(np.asarray(out.x)[ds], np.tile([-100, 0, 100], (ds.sum(), 1)), atol=1e-9)
         np.testing.assert_allclose(np.asarray(out.t)[ds], 100 * np.hypot(1000, phys.MMU) / (1000 * phys.C_MM_NS))
     assert np.max(np.asarray(long.steps)) <= 5 < np.min(np.asarray(fixed.steps))
-    assert dev.Settings().vacuum_step_mm == 0
+    assert (dev.Settings().vacuum_step_mm, dev.Settings().vacuum_turn_cap) == (20.0, 0.1)
 
 
 def test_vacuum_step_keeps_the_material_steps():
@@ -135,6 +146,26 @@ def test_vacuum_step_keeps_the_material_steps():
     assert np.all(np.asarray(out.mpath) < 3)
     assert np.all(np.asarray(out.steps)[rangeout] > 10)
     assert np.all(np.asarray(out.path)[rangeout] >= 40)       # every lane reached the slab
+
+
+def test_vacuum_turn_cap_levels():
+    """In a field the default vacuum step (level long) is capped at 0.1 rad of turning (13.3 mm at R = 133 mm) and
+    the 0.25 mm sagitta; level sagitta (turn cap 0) by the sagitta only (sqrt(8 R 0.25) = 16.3 mm): both reach the
+    plane exactly, sagitta in the fewest steps. No step is longer than its level's cap."""
+    field = Axial(40.0 / (ehelix.K * 133.0))           # R = 133 mm for 40 MeV/c
+    runs = {name: _run(Tube(), 13, 40.0, n=20, field=field, settings=dev.Settings(step_mm=7.0, **kw))
+            for name, kw in (("sagitta", dict(vacuum_turn_cap=0.0)), ("long", {}), ("fixed", dict(vacuum_step_mm=0.0)))}
+    steps = {}
+    for name, out in runs.items():
+        ds = np.asarray(out.fate) == dev.DS
+        assert ds.sum() >= 19, name                     # a rare decay in flight is allowed
+        np.testing.assert_allclose(np.asarray(out.x)[ds], np.tile([-100, 0, 100], (ds.sum(), 1)), atol=1e-9)
+        steps[name] = np.asarray(out.steps)[ds]
+        if name != "fixed":
+            cap = np.sqrt(8 * 133.0 * 0.25) if name == "sagitta" else 13.3
+            assert np.all(steps[name] * (cap + 0.01) >= np.asarray(out.path)[ds]), name
+    assert np.max(steps["sagitta"]) < np.min(steps["long"])
+    assert np.max(steps["long"]) < np.min(steps["fixed"])
 
 
 def test_full_gather_bucket_defers_lanes(monkeypatch):
@@ -338,6 +369,8 @@ def test_float64_shortening_defaults(monkeypatch):
     if "TSDEV_SHRINK_MARGIN_F64" not in os.environ:
         assert dev.SHRINK_MARGIN_F64 == 1e-3
     assert dev.SHRINK_LEVELS_F64 == dev.SHRINK_LEVELS_F32 == (0.3, 0.015625, 0.00390625)
+    monkeypatch.setattr(dev, "SHRINK_LEVELS", None)
+    assert dev.shrink_levels() == dev.SHRINK_LEVELS_F64
     monkeypatch.setattr(dev, "SHRINK_LEVELS", (0.3, 0.25, 0.00390625))
     assert dev.shrink_levels() == (0.3, 0.25, 0.00390625)
 

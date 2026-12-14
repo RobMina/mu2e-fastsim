@@ -34,7 +34,8 @@ positron=True: positron loss and scattering tables), its own albedo and deltas; 
 event's rows before digitisation. The track observables stay those of the electron (the reco response is the
 electron's). starts(paths, pdg=-11) reads the positron births from the dumper tables, positron_births_from_starts
 from an RPC generator file. For W4 (RPC) pairs are the default: the generator-file bench entry (bench_prepare_starts,
-bench_run_starts) transports both legs of every RPC pair; approximation `rpc_legs=electron` keeps the electron only.
+bench_run_starts) transports both legs of every RPC pair when it makes digis (without digis the electron alone, which
+gives the same observables); approximation `rpc_legs=electron` keeps the electron only.
 The cetracker CLI writes the electron's injector table and records `rpc_legs` as electron for an RPC file.
 
 Births per call: every stage of a DeviceChain call ends with a drain whose cost does not grow with the call, so a W3/W4
@@ -780,14 +781,17 @@ def bench_prepare_starts(n, seed=None):
 def bench_run_starts(prepared, seed=1, digis=True, rpc_legs="pair", **chain_kw):
     """mu2efastsim.bench entry point for generator-file births (bench_prepare_starts): the whole device chain on the
     prepared births. An RPC file runs pair events (both legs, transport_pair) unless rpc_legs="electron" (W4
-    approximation rpc_legs); a DIO file has no positrons and runs the electrons. Returns the device outputs the timer
-    waits on."""
+    approximation rpc_legs); a DIO file has no positrons and runs the electrons. With digis=False an RPC file runs the
+    electron only whatever rpc_legs says (an exact speed setting): without digis the positron leg changes no track
+    observable or tracker-entry state, only the merged straw steps and the dts-filter row count nrow_dts. Returns the
+    device outputs the timer waits on."""
     if rpc_legs not in RPC_LEGS:
         raise ValueError(f"rpc_legs must be one of {RPC_LEGS}, not {rpc_legs!r}")
     births, positrons, n, s = prepared
     if s is not None:
         seed = s
-    res = run(births, seed, digis=digis, positrons=positrons if rpc_legs == "pair" else None, **chain_kw)
+    pair = rpc_legs == "pair" and digis                 # no digis: the positron leg changes no observable (exact)
+    res = run(births, seed, digis=digis, positrons=positrons if pair else None, **chain_kw)
     return dict(track=res.get("track"), nrow=res["nrow"],
                 steps_len=None if res["tracker"] is None else res["tracker"].steps["len"],
                 digis=None if "digis" not in res else res["digis"]["adc"])
