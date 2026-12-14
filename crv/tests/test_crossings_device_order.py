@@ -1,4 +1,5 @@
-"""Ordered device crossing selection against stable full-sort reference."""
+"""Ordered device crossing selection against stable full-sort reference, exact in either device float: the reference
+slab test runs on the inputs in the device float (crossings casts them there), so both sides do the same arithmetic."""
 import numpy as np
 import pytest
 
@@ -6,6 +7,7 @@ jax = pytest.importorskip("jax")
 import jax.numpy as jnp
 
 from crvfastsim import crossings_jax as jc
+from mu2efastsim import precision as dprec
 
 
 @pytest.mark.pr_params("1")
@@ -24,7 +26,8 @@ def test_bounded_selection_keeps_stable_rank_and_overflow(capacity):
              [1., 0., 0.], [0., 1., 0.], [0., -1., 0.]]
     active = np.ones(len(o), bool)
     active[6::4] = False
-    ti, to = jc.slab(jnp.asarray(o), jnp.asarray(d), jnp.asarray(lo), jnp.asarray(hi))
+    f = dprec.FLOAT
+    ti, to = jc.slab(jnp.asarray(o, f), jnp.asarray(d, f), jnp.asarray(lo, f), jnp.asarray(hi, f))
     ti = jnp.maximum(ti, 0.)
     hit = (to > ti) & jnp.asarray(active)[:, None]
     order = jnp.argsort(jnp.where(hit, ti, jnp.inf), axis=1, stable=True)[:, :min(capacity, len(lo))]

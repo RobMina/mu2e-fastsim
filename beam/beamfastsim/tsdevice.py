@@ -15,10 +15,13 @@ Highland scattering, pion decay, fates) with these device simplifications, all i
     directions, not extra RK4 probes; a lane that leaves the envelopes ends as `wall`, or `upstream` when the
     first outside point is upstream of the TS1 entrance plane on the production-solenoid side;
   * random numbers come from jax.random, so a seed is not the NumPy route's seed: compare statistically.
-Opt-in approximation (W1 ts_vacuum_step, Settings.vacuum_step_mm / --vacuum-step, default off): where a long trial
-step's chord crosses no material, stays inside the envelope and does not reach the DS plane, the lane takes it
-instead of the step_mm step (capped at 0.1 rad of turning and a 0.25 mm sagitta), as Geant4 takes long
-field-limited steps in vacuum.
+Approximation W1 ts_vacuum_step (Settings.vacuum_step_mm / --vacuum-step, Settings.vacuum_turn_cap /
+--vacuum-turn-cap): where a long trial step's chord crosses no material, stays inside the envelope and does not reach
+the DS plane, the lane takes it instead of the step_mm step. Default level `long`: up to 20 mm, capped so the arc's
+sagitta stays below 0.25 mm and it turns at most 0.1 rad. Level `sagitta` drops the turning cap; level `fixed` (vacuum
+step 0) takes the step_mm step everywhere. Mu2e stock's Geant4 also limits vacuum steps to 20 mm (bfieldMaxStep), but integrates each
+in chords of at most 0.01 mm sagitta (deltaChord) at relative error 1e-5, so the long steps are looser than stock;
+the fixed 2.5 mm step is the closer one.
 The DS stage is `transport.make_stepper` unchanged; DS-entrance muons keep their remaining proper lifetime.
 Charged pions reaching the DS plane are counted, not transported (the DS stepper is muon-only).
 
@@ -126,6 +129,9 @@ def tail_layout():
 # rounds). Sized from the measured pending share per level over full passes (with at least 1.3x margin): level 0
 # about 23 % of the lanes; level 1 under 1 % (in float64 since the 1e-3 margin; with 1e-6 it was about 19 %, hence
 # its earlier (0.3, 0.25, 1/256)); the last level under 0.4 %. A pending lane beyond a bucket waits a step.
+# With the vacuum step (ts_vacuum_step long or sagitta) level 0 pends more lanes (a CPU census: 30 % on average,
+# 50 % at the 99th percentile, 5 % of the lane-steps waiting), but on the GPU the 0.3 bucket stayed 4 % faster than a
+# 0.5 bucket that removes the waits, so the levels are the same.
 # TSDEV_SHRINK_LEVELS overrides both ("" runs every round on every lane).
 SHRINK_LEVELS_F32 = SHRINK_LEVELS_F64 = (0.3, 0.015625, 0.00390625)
 _SHRINK_ENV = os.environ.get("TSDEV_SHRINK_LEVELS")
@@ -225,11 +231,13 @@ class Settings(NamedTuple):
                                # held-out cohort DS-reaching lanes need at most 13,480 steps
     material_step_mm: float = 0.25
     loss_fraction: float = 0.05
-    # opt-in approximation (W1 ts_vacuum_step): a step of up to this length (0: off, the default) where its chord
-    # crosses no material, stays inside the envelope and does not reach the DS plane, else the step_mm step; the
-    # step is also capped so the arc's sagitta stays below vacuum_chord_mm (Geant4's deltaChord, 0.25 mm)
-    vacuum_step_mm: float = 0.0
+    # approximation W1 ts_vacuum_step: a step of up to this length (0: off, level `fixed`) where its chord crosses
+    # no material, stays inside the envelope and does not reach the DS plane, else the step_mm step; the step is
+    # capped so the arc's sagitta stays below vacuum_chord_mm (0.25 mm; stock deltaChord is 0.01 mm) and, when
+    # vacuum_turn_cap > 0 (level `long`, the default), at that many radians of turning (0: level `sagitta`)
+    vacuum_step_mm: float = 20.0
     vacuum_chord_mm: float = 0.25
+    vacuum_turn_cap: float = 0.1
 
 
 def _fdt():
@@ -328,12 +336,14 @@ def make_ts_step(field, geom, s, layout=Layout()):
         xn, un, ok = HJ.rk4(field, st.x, u, kq, h, b0, rel)        # increment when rel (float32)
         cols = cols_of(st.x, xn)
         if s.vacuum_step_mm > s.step_mm:
-            # opt-in vacuum step: the long trial replaces the step_mm step only when its chord crosses no material,
+            # vacuum step: the long trial replaces the step_mm step only when its chord crosses no material,
             # every quarter point of its Hermite arc and its end are inside the envelope, its field is covered, and
             # it does not reach the DS plane (crossings, material and walls keep the step_mm stepping)
             radius = pm / jnp.maximum(ehelix.K * jnp.linalg.norm(b0, axis=1), 1e-30)
             hv = jnp.minimum(jnp.minimum(s.vacuum_step_mm, s.max_path_mm - st.path), decay_path)
-            hv = jnp.minimum(jnp.minimum(hv, 0.1 * radius), jnp.sqrt(8 * radius * s.vacuum_chord_mm))
+            if s.vacuum_turn_cap > 0:
+                hv = jnp.minimum(hv, s.vacuum_turn_cap * radius)
+            hv = jnp.minimum(hv, jnp.sqrt(8 * radius * s.vacuum_chord_mm))
             hv = jnp.where(live, hv, 0.0)
             xv, uv, okv = HJ.rk4(field, st.x, u, kq, hv, b0, rel)
             colsv = cols_of(st.x, xv)
@@ -806,20 +816,23 @@ def _env(name):
 _BENCH_RESIDENT = {}
 
 
-def _bench_resident(vacuum_step=0.0):
-    """References and chain for the bench hooks, loaded once per process and configuration (vacuum_step: the
-    opt-in vacuum step length, 0 for the default stepping)."""
+_VS, _VT = Settings._field_defaults["vacuum_step_mm"], Settings._field_defaults["vacuum_turn_cap"]
+
+
+def _bench_resident(vacuum_step=_VS, vacuum_turn_cap=_VT):
+    """References and chain for the bench hooks, loaded once per process and configuration (vacuum_step,
+    vacuum_turn_cap: approximation ts_vacuum_step, as Settings.vacuum_step_mm and Settings.vacuum_turn_cap)."""
     names = ("TSDEV_REFERENCE", "TSDEV_GDML", "TSDEV_FIELD_CONFIG", "TSDEV_OFFLINE_ROOT", "TSDEV_MAPS", "TSDEV_DS_GEOM",
              "TSDEV_DS_OFFLINE_ROOT", "TSDEV_DS_MAP", "TSDEV_POOL", "TSDEV_DTYPE")
-    key = tuple(os.environ.get(name) for name in names) + (float(vacuum_step),)
+    key = tuple(os.environ.get(name) for name in names) + (float(vacuum_step), float(vacuum_turn_cap))
     if key not in _BENCH_RESIDENT:
         ref = load_references(_env("TSDEV_REFERENCE").split(":"))
-        kw = dict(settings=Settings(vacuum_step_mm=float(vacuum_step))) if vacuum_step else {}
+        settings = Settings(vacuum_step_mm=float(vacuum_step), vacuum_turn_cap=float(vacuum_turn_cap))
         chain = load_chain(_env("TSDEV_GDML"), _env("TSDEV_FIELD_CONFIG"), _env("TSDEV_OFFLINE_ROOT"),
                            _env("TSDEV_MAPS"), _env("TSDEV_DS_GEOM"), _env("TSDEV_DS_OFFLINE_ROOT"),
                            _env("TSDEV_DS_MAP"),
                            pool=int(os.environ["TSDEV_POOL"]) if os.environ.get("TSDEV_POOL") else None,
-                           dtype=os.environ.get("TSDEV_DTYPE", "float64"), **kw)
+                           settings=settings, dtype=os.environ.get("TSDEV_DTYPE", "float64"))
         _BENCH_RESIDENT[key] = ref, chain
     return _BENCH_RESIDENT[key]
 
@@ -846,13 +859,13 @@ def bench_prepare(n, seed=None):
     return (chain, data) if seed is None else (chain, data, int(seed))
 
 
-def bench_chain(prepared, seed=20261107, vacuum_step=0.0):
+def bench_chain(prepared, seed=20261107, vacuum_step=_VS, vacuum_turn_cap=_VT):
     """Shared-timer entry point: one full pass TS entrance -> stops; returns the device stop arrays. A seeded
-    prepare (fresh inputs) carries the transport seed of its pass, which then replaces ``seed``. vacuum_step > 0
-    runs the opt-in vacuum step (approximation ts_vacuum_step) on a chain built once for it."""
+    prepare (fresh inputs) carries the transport seed of its pass, which then replaces ``seed``. vacuum_step and
+    vacuum_turn_cap other than the defaults (approximation ts_vacuum_step) run on a chain built once for them."""
     chain, (x, p, t, pdg) = prepared[:2]
-    if vacuum_step:
-        chain = _bench_resident(vacuum_step)[1]
+    if (vacuum_step, vacuum_turn_cap) != (_VS, _VT):
+        chain = _bench_resident(vacuum_step, vacuum_turn_cap)[1]
     if len(prepared) == 3:
         seed = prepared[2]
     ts, ds = run_chain(chain, x, p, t, pdg, seed)
@@ -887,9 +900,12 @@ def main(argv=None):
     ap.add_argument("--saved")
     ap.add_argument("--seed", type=int, default=20261107)
     ap.add_argument("--step", type=float, default=2.5)
-    ap.add_argument("--vacuum-step", type=float, default=0.0,
-                    help="opt-in approximation (ts_vacuum_step): steps of up to this length [mm] where the chord "
-                         "crosses no material (default 0: off)")
+    ap.add_argument("--vacuum-step", type=float, default=_VS,
+                    help="approximation ts_vacuum_step: steps of up to this length [mm] where the chord crosses no "
+                         "material (default %(default)s; 0: the --step step everywhere, level fixed)")
+    ap.add_argument("--vacuum-turn-cap", type=float, default=_VT,
+                    help="approximation ts_vacuum_step: also cap those steps at this turning angle [rad] "
+                         "(default %(default)s, level long; 0: the sagitta cap only, level sagitta)")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--pool", type=int, help="TS lanes in flight (default: all inputs)")
     ap.add_argument("--dtype", choices=("float64", "float32"), default="float64")
@@ -905,9 +921,14 @@ def main(argv=None):
         ap.error(str(e))
     if a.arm == "stock-ds":
         selection.set_effective("ts_transport", "stock_ds_entrance", "--arm stock-ds")
+    if a.vacuum_step <= a.step:      # the vacuum step only runs when it is longer than the step
+        selection.set_effective("ts_vacuum_step", "fixed", "--vacuum-step <= --step")
+    elif a.vacuum_turn_cap <= 0:
+        selection.set_effective("ts_vacuum_step", "sagitta", "--vacuum-turn-cap 0")
     t0 = time.perf_counter()
     chain = load_chain(a.gdml, a.field_config, a.offline_root, a.maps, a.ds_geom, a.ds_offline_root or a.offline_root,
-                       a.ds_map, Settings(step_mm=a.step, vacuum_step_mm=a.vacuum_step), pool=a.pool,
+                       a.ds_map, Settings(step_mm=a.step, vacuum_step_mm=a.vacuum_step,
+                                vacuum_turn_cap=a.vacuum_turn_cap), pool=a.pool,
                        dtype=a.dtype)
     ref = load_references(a.reference, a.limit)
     load_s = time.perf_counter() - t0
@@ -939,7 +960,8 @@ def main(argv=None):
     out.update({f"ds_{k}": np.asarray(v) for k, v in ds._asdict().items()})
     out["pdg_ds"] = np.asarray(pdg_ds)
     jax.block_until_ready(ds.fate)
-    meta.update(arm=a.arm, seed=a.seed, step_mm=a.step, vacuum_step_mm=a.vacuum_step, dtype=a.dtype, load_s=load_s,
+    meta.update(arm=a.arm, seed=a.seed, step_mm=a.step, vacuum_step_mm=a.vacuum_step,
+                vacuum_turn_cap=a.vacuum_turn_cap, dtype=a.dtype, load_s=load_s,
                 run_s=time.perf_counter() - t0,
                 device=str(jax.devices()[0]), ds_geom=a.ds_geom, approximations=selection.record())
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)

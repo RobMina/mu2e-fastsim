@@ -166,6 +166,11 @@ draws as the host) for its own candidate slots, the window search and the hit-pa
 candidate count. It equals "numpy" up to float rounding (in practice the same P_miss) and does not depend on the
 batch; about 2x faster on straight lines and 4x on replicas (one CPU core). Replica scoring is then shared between
 the crossings, the stack, the light and the time window.
+`FomConfig.light_backend` "jax" (the default "auto" when JAX is installed; numpy without it) computes the expected PE
+and the arrival-time moments of every reached row (`sector_pe`, also `swap.sector_pe` with its per-sector optics) in
+one device call over all sectors' tables (`scintfibrefastsim.response.optics_jax`, with the Mu2e constants bound in
+`optics.LightBatch`). It equals "numpy" up to float rounding (the same points, tables and sums in NumPy's order; the
+device may fuse a multiply and an add).
 `rank` keeps the boolean live flag (live weight >= 0.5).
 Kit param `below` (UVA route): empty = no material; `run2_v10` = the stock Run 2 GDML at
 `<crv_design data>/geometry/mu2e_run2_v10.gdml` (the kit's `BELOW_GDML`), sha256-pinned at submit like the sample;

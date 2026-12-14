@@ -11,45 +11,14 @@ import numpy as np
 from crvfastsim import geometry, runconfig, tables, transport
 from crvfastsim.validation import transport_validation as V
 from mu2efastsim import eloss
+from hepsimkernels import convex as hsk_convex
+from hepsimkernels.convex import classify_faces, ray_chord   # box exit distance, face classes
 
 KEY = tables.KEY + ["genidx", "bar"]
 XYZ0, XYZ1, PXYZ = ["x0", "y0", "z0"], ["x1", "y1", "z1"], ["px0", "py0", "pz0"]
 TOL_MM = .01
 INCIDENCE = [0., .2, .5, .8, 1.]
 SCHEMA = "crv-transport-paths-v1"
-
-
-def ray_chord(entry, direction, center, half, tolerance=TOL_MM):
-    """Remaining entry-ray distance to box exit; NaN for invalid/outside/zero rays.
-
-    Only coordinates outside by <= tolerance are snapped to the boundary. Parallel
-    axes impose no exit distance. Directions need not be normalized.
-    """
-    q, d = np.asarray(entry, float) - center, np.asarray(direction, float)
-    norm = np.linalg.norm(d, axis=1)
-    u = np.divide(d, norm[:, None], out=np.zeros_like(d), where=norm[:, None] > 0)
-    valid = np.isfinite(q).all(1) & np.isfinite(d).all(1) & (norm > 0)
-    valid &= (np.abs(q) <= half + tolerance).all(1)
-    q = np.clip(q, -half, half)
-    distance = np.divide(np.where(u >= 0, half, -half) - q, u,
-                         out=np.full_like(q, np.inf), where=np.abs(u) > 1e-14).min(1)
-    return np.where(valid & (distance > tolerance), distance, np.nan)
-
-
-def classify_faces(entry, exit, center, half, thickness_axis, tolerance=TOL_MM):
-    """Unique opposite thickness faces -> through; other unique faces -> edge/clipped.
-
-    Interior, outside and corner/edge-tied endpoints are ambiguous, including stops
-    ending inside. Stop flags remain independent: fast stopped endpoints can be through.
-    """
-    q0, q1 = np.asarray(entry) - center, np.asarray(exit) - center
-    f0, f1 = np.abs(np.abs(q0) - half) <= tolerance, np.abs(np.abs(q1) - half) <= tolerance
-    unique = (f0.sum(1) == 1) & (f1.sum(1) == 1)
-    unique &= (np.abs(q0) <= half + tolerance).all(1) & (np.abs(q1) <= half + tolerance).all(1)
-    axis = np.asarray(thickness_axis, int)[:, None]
-    through = unique & (f0.argmax(1) == axis[:, 0]) & (f1.argmax(1) == axis[:, 0])
-    through &= (np.take_along_axis(q0, axis, 1) * np.take_along_axis(q1, axis, 1))[:, 0] < 0
-    return np.where(through, "thickness_through", np.where(unique, "edge_clipped", "ambiguous"))
 
 
 def path_crossings(path, gen, geom, fast_format=False):
@@ -89,9 +58,9 @@ def path_crossings(path, gen, geom, fast_format=False):
         raise ValueError("bar index outside geometry")
     center, half, axis = geom.center[bars], geom.halflen[bars], geom.local_to_world[bars, 0]
     entry, exit, direction = x[XYZ0].to_numpy(), x[XYZ1].to_numpy(), x[PXYZ].to_numpy()
-    x["ray_chord"] = ray_chord(entry, direction, center, half)
+    x["ray_chord"] = ray_chord(entry, direction, center, half, tolerance=TOL_MM)
     x["endpoint_chord"] = np.linalg.norm(exit - entry, axis=1)
-    x["face_class"] = classify_faces(entry, exit, center, half, axis)
+    x["face_class"] = classify_faces(entry, exit, center, half, axis, tolerance=TOL_MM)
     x["incidence"] = np.divide(np.abs(np.take_along_axis(direction, axis[:, None], 1)[:, 0]),
                                x.p, out=np.full(len(x), np.nan), where=x.p.to_numpy() > 0)
     x["stopped"] = x.p1 <= 1.
@@ -181,7 +150,7 @@ def run(gen_path, reference, candidate, config, expected_events, output, gdml=No
     for typ, name in runconfig.sector_type_names(geom, cfg).items():
         groups["group:" + name] = [i for i, s in enumerate(geom.sector_names) if int(cfg[f"crs.sectorType{s}"]) == typ]
     source_modules = [V, geometry, runconfig, tables, transport, transport.crossings,
-                      eloss, transport.core_tr, transport.world_mod, transport.materials, tables._core]
+                      eloss, transport.core_tr, transport.world_mod, transport.materials, tables._core, hsk_convex]
     source_hashes = {m.__name__: V.fingerprint(m.__file__)["sha256"] for m in source_modules}
     source_hashes["crvfastsim.analyses.transport_paths"] = V.fingerprint(__file__)["sha256"]
     out = {"schema": SCHEMA, "run_config": config, "persisted_generated_events": len(universe),

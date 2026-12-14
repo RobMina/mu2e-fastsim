@@ -68,6 +68,7 @@ UNROLL = True    # unroll the samplers' fixed-trip loops inside the chord loop (
 MERGE_TOL_F32 = 0.02   # [mm] float32: continuation of a gas crossing on the next chord (path rounding ~5e-4 mm at 5 m)
 LIVE, LEFT, STOPPED, CAPPED = -1, 0, 1, 2
 POS_TABLES = ("dedx", "sig_d", "sig_b", "brem_x")   # per-material tables with a positron twin (p_*)
+ROWS_BATCH = 8192   # tracks per batch of the step rows (_rows): bounds their temporary storage
 
 
 class Cfg(NamedTuple):
@@ -719,9 +720,8 @@ def _run(T, groups, mc, s, rec, lane, key, it0, cfg, fn, env, pwidth, lnt0, dlnt
     return i, s, rec, stats
 
 
-@partial(jax.jit, static_argnames=("cfg", "lnt0", "dlnt"))
-def _rows(T, gas_mc, rec, nrec, key, cfg, lnt0, dlnt, tcut):
-    """Per record: the fieldsteps._merge_rows columns (device). Invalid slots have len 0 and valid False."""
+def _rows_batch(T, gas_mc, rec, nrec, rows, key, cfg, lnt0, dlnt, tcut):
+    """_rows for a batch of tracks (rec columns [b, R], nrec [b], their record rows `rows` [b])."""
     n, R = rec["len"].shape
     dt = rec["len"].dtype
     valid = (jnp.arange(R)[None] < nrec[:, None]) & (rec["len"] > 0)
@@ -733,8 +733,10 @@ def _rows(T, gas_mc, rec, nrec, key, cfg, lnt0, dlnt, tcut):
     T0 = jnp.sqrt(p0 * p0 + ME * ME) - ME
     gas_dedx = T["p_gas_dedx"] if cfg.positron else T["gas_dedx"]
     mean = jnp.interp(jnp.log(jnp.maximum(T0, 1e-30)), lnt0 + dlnt * jnp.arange(SJ.NT, dtype=dt), gas_dedx) * ln
-    eion = eloss_jax.sample_loss_electron(key, gas_mc, jnp.where(valid, T0, 1.0), jnp.where(valid, ln, 1.0), tcut,
-                                          jnp.where(valid, mean, 0.0))
+    # one key per track (its record row): the draws of a track do not depend on the batch it is sampled in
+    keys = jax.vmap(lambda r: jax.random.fold_in(key, r))(rows)
+    eion = jax.vmap(lambda k, t0, l, m: eloss_jax.sample_loss_electron(k, gas_mc, t0, l, tcut, m))(
+        keys, jnp.where(valid, T0, 1.0), jnp.where(valid, ln, 1.0), jnp.where(valid, mean, 0.0))
     eion = jnp.where(valid, eion, 0.0)
     bg = p0 / ME
     ke = T0
@@ -758,6 +760,34 @@ def _rows(T, gas_mc, rec, nrec, key, cfg, lnt0, dlnt, tcut):
                 px=pvec[..., 0], py=pvec[..., 1], pz=pvec[..., 2])
 
 
+@partial(jax.jit, static_argnames=("cfg", "lnt0", "dlnt", "batch"))
+def _rows(T, gas_mc, rec, nrec, key, cfg, lnt0, dlnt, tcut, batch=None):
+    """Per record: the fieldsteps._merge_rows columns (device). Invalid slots have len 0 and valid False.
+
+    The tracks are taken `batch` at a time (default ROWS_BATCH) and written into the output columns in place, so the
+    temporary storage is that of one batch, not of every record slot at once. The last batch starts at n - batch
+    (it overlaps the one before; those tracks are computed again to the same values). Each track's loss draws come
+    from fold_in(key, its row), so the random numbers and the copied and integer columns do not depend on the batch
+    size; the columns computed from floats (eion, width, px, py, pz) may differ in the last bits with it (compiler
+    rounding)."""
+    n = rec["len"].shape[0]
+    b = min(int(batch or ROWS_BATCH), n)
+    rows = jnp.arange(n, dtype=jnp.int32)
+    part = lambda a, i: lax.dynamic_slice_in_dim(a, i, b, axis=0)
+    one = lambda i: _rows_batch(T, gas_mc, {k: part(v, i) for k, v in rec.items()}, part(nrec, i), part(rows, i),
+                                key, cfg, lnt0, dlnt, tcut)
+    if b == n:
+        return one(jnp.int32(0))
+    shapes = jax.eval_shape(one, jnp.int32(0))
+    out0 = {k: jnp.zeros((n,) + v.shape[1:], v.dtype) for k, v in shapes.items()}
+
+    def body(j, out):
+        i = jnp.minimum(j * b, n - b).astype(jnp.int32)
+        return {k: lax.dynamic_update_slice_in_dim(out[k], v, i, axis=0) for k, v in one(i).items()}
+
+    return lax.fori_loop(0, -(-n // b), body, out0)
+
+
 class Result(NamedTuple):
     steps: dict      # per track and record slot [n, R_CAP] device arrays (fieldsteps sgsteps columns, `valid`)
     final: dict      # per track: x, y, z (Mu2e frame), px, py, pz, t, path, chords, status (0 left, 1 stopped, 2 cap)
@@ -765,7 +795,7 @@ class Result(NamedTuple):
 
 
 def transport(trk, key, x, p, t, active=None, rounds_it=256, min_bucket=64, shrink=2, stats=None, max_chords=None,
-              positron=False, rows=None):
+              positron=False, rows=None, rows_batch=None):
     """Field-on StrawGasSteps of electrons on the device. x [n, 3] (Mu2e frame), p [n, 3] momentum [MeV/c], t [n] [ns]:
     device or host arrays; active [n] bool (default all): tracks to transport (the others get no steps, status 0).
     Between launches of `rounds_it` chords the live lanes are compacted into power-of-two buckets (host reads one
@@ -775,7 +805,8 @@ def transport(trk, key, x, p, t, active=None, rounds_it=256, min_bucket=64, shri
     buffer, max(rows, n) (default n). The launch loop compiles per bucket size and buffer rows, so calls whose n
     varies with the data (the albedo returns) share the compiled loops of one buffer size, e.g. the main call's.
     Track i records into row i either way; the spare rows stay empty and are cut before the steps are made, so the
-    result is the same. Returns Result with device arrays."""
+    result is the same. rows_batch: tracks per batch of the step rows (default ROWS_BATCH; for memory: the random
+    numbers do not depend on it, the float-derived columns only to the last bits). Returns Result with device arrays."""
     dt = trk.dt
     x = jnp.asarray(x, dt) - jnp.asarray(trk.origin, dt)
     pv = jnp.asarray(p, dt)
@@ -829,7 +860,7 @@ def transport(trk, key, x, p, t, active=None, rounds_it=256, min_bucket=64, shri
     if nbuf > n:                                                       # the spare rows hold no records
         rec = {k: v[:n] for k, v in rec.items()}
     steps = _rows(trk.T, trk.gas_mc, rec, s_nrec_of(rec), jax.random.fold_in(key, 1 << 30), cfg, trk.lnt0, trk.dlnt,
-                  trk.tcut_gas)
+                  trk.tcut_gas, batch=int(rows_batch or ROWS_BATCH))
     org = jnp.asarray(trk.origin, dt)
     fin = dict(x=final["x"][:, 0] + org[0], y=final["x"][:, 1] + org[1], z=final["x"][:, 2] + org[2],
                px=final["u"][:, 0] * final["p"], py=final["u"][:, 1] * final["p"], pz=final["u"][:, 2] * final["p"],
