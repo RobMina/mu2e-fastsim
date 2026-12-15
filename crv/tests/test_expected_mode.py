@@ -260,3 +260,60 @@ def test_ex_expected_forward_jacobian(setup):
     # yield moves log PE by ~1 (saturation below), attenuation and speed move it with distance
     assert np.all(J[:, 0, 0] > 0.5) and np.all(J[:, 0, 0] <= 1.0 + 1e-9)
     assert np.corrcoef(J[:, 1, 2], obs["distance_mm"])[0, 1] < -0.9
+
+
+def _linear_design(jensen, seed=11, n=400, nchan=6):
+    """A linearized EX design (ex_response._design's fields plus the per-row coefficients) with some pulses seen."""
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, nchan, n)
+    q0 = rng.uniform(1.5, 4.0, n)
+    t0 = rng.uniform(90, 110, n)
+    J = np.zeros((n, 2, XE.NP))
+    J[:, 0, 0] = -rng.uniform(0.1, 1.0, n)
+    J[:, 1, 1] = rng.uniform(1.0, 5.0, n)
+    lq = q0 + 0.4 * rng.standard_normal(n)
+    tm = t0 + 1.5 * rng.standard_normal(n)
+    seen = (lq > np.log(8.0)) & (np.abs(tm - t0) < 4.0)
+    d = dict(index=idx, x=rng.uniform(0, 2, n), q0=q0, t0=t0, lthr=np.full(n, np.log(8.0)), lo=t0 - 4.0,
+             hi=t0 + 4.0, seen=seen, lpe=np.where(seen, lq, 0.0), tm=np.where(seen, tm, t0), C=XE._coef(J),
+             jensen=jensen)
+    theta = np.r_[0.02, -0.03, np.log(0.4), np.log(1.5), 0.1, 0.6, rng.normal(0, 0.05, nchan),
+                  rng.normal(0, 0.3, nchan)]
+    return d, theta, nchan, float(np.median(lq[seen]))
+
+
+@pytest.mark.parametrize("jensen", [True, False])
+def test_ex_expected_likelihood_derivatives(jensen):
+    """The linearized NLL's analytic gradient and its assembled Hessian (the Fisher information) against finite
+    differences in every parameter: with the log-normal mean match in the row model, sigma_0, the excess noise and
+    the gains enter mu_q through sigma_q^2 / 2, and the gradient and Hessian carry that dependence."""
+    d, theta, nchan, ref = _linear_design(jensen)
+    assert 0.2 < d["seen"].mean() < 0.9
+    value = lambda t: XE._nll(t, d, nchan, ref)[0].sum()  # noqa: E731
+    grad = lambda t: XE._nll(t, d, nchan, ref)[1]  # noqa: E731
+    g = grad(theta)
+    H = XE._hessian(theta, d, nchan, ref, np.ones(XE.NG, bool))
+    h = 1e-6
+    fd_g, fd_H = np.zeros_like(g), np.zeros_like(H)
+    for k in range(len(theta)):
+        e = np.zeros(len(theta))
+        e[k] = h
+        fd_g[k] = (value(theta + e) - value(theta - e)) / (2 * h)
+        fd_H[:, k] = (grad(theta + e) - grad(theta - e)) / (2 * h)
+    np.testing.assert_allclose(g, fd_g, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(H, fd_H, rtol=1e-4, atol=1e-5 * np.abs(H).max())
+    if jensen:   # the coupling of sigma_0 to the gains: zero without the mean match, present with it
+        d0 = dict(d, jensen=False)
+        H0 = XE._hessian(theta, d0, nchan, ref, np.ones(XE.NG, bool))
+        assert not np.allclose(H[XE.NP, XE.NG:XE.NG + nchan], H0[XE.NP, XE.NG:XE.NG + nchan], rtol=1e-3)
+
+
+def test_expected_response_reports_clamped(setup):
+    """ExpectedResponse returns the count of substeps whose arrival probability exceeds one, where the sampled chain
+    clamps it (none at the nominal synthetic response, some when the yield is scaled far up)."""
+    s = setup
+    resp = EXP.ExpectedResponse(s["rows"], s["tables"], s["pmap"], s["scfg"])
+    out = resp(_params(s))
+    assert np.asarray(out["clamped"]).shape == () and int(out["clamped"]) == 0
+    p = _params(s)
+    assert int(resp(p._replace(photon_yield_scale=p.photon_yield_scale * 1e3))["clamped"]) > 0

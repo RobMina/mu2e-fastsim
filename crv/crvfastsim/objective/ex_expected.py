@@ -9,8 +9,9 @@ saturation and cross-talk) evaluated on the crossing's chord through the bar, as
 parameters ``phi = (log photon-yield scale, log attenuation ratio, log speed ratio)`` (relative to the configuration;
 the ratios as ``ResponseConfig.atten_ratio`` / ``speed_ratio``, one value for the fitted bars)::
 
-    mu_q = log E[PE](phi) [- sigma_q^2 / 2 with jensen]  + g[c]
-    mu_t = E[arrival time](phi)                           + o[c]
+    m    = log E[PE](phi) + g[c]
+    mu_q = m [- sigma_q^2(m) / 2 with jensen],   sigma_q^2(m) = sigma_0^2 + excess / exp(m)
+    mu_t = E[arrival time](phi) + o[c]
 
 Gauss-Newton: per outer iteration the forward and its Jacobian in phi (``jax.jacfwd``, float64, matmul precision
 highest) linearize the predictors, the censored likelihood is maximised in the linearized parameters (attenuation and
@@ -18,10 +19,20 @@ speed steps, widths, walk, excess noise, g, o: the ``ex_response`` optimizer and
 per-row coefficients), and phi takes the step. The photon-yield scale is degenerate with the mean log gain: it is
 solved by a fixed point that moves the mean of g into the yield (gauge: mean g = 0), so the reported light yield
 carries the mean-gain error. At convergence (steps below ``tol`` standard errors) the covariance is the inverse of the
-observed information of the linearized problem (Gauss-Newton Fisher errors).
+observed information of the linearized problem (Gauss-Newton Fisher errors). A fit that does not converge in
+``max_outer`` iterations, or whose inner fit stops above ``ex_response.MAX_SCALED_GRADIENT``, raises.
 
-``jensen=True`` (default) matches the log-normal mean: the data's log PE scatters about ``log E[PE] - sigma_q^2 / 2``
-when E[PE] is the mean of the PE (the expected chain's output); ``jensen=False`` puts mu_q at ``log E[PE]``.
+``jensen=True`` (default) matches the log-normal mean: the data's log PE scatters about ``m - sigma_q^2 / 2`` when
+E[PE] is the mean of the PE (the expected chain's output). The correction is part of the row model (its width
+parameters and m enter through it), so the likelihood, its gradient and the Fisher errors carry its dependence on
+sigma_0, the excess noise and the light model; ``jensen=False`` puts mu_q at m.
+
+The light yield's error is the mean-gain error over the mean of d log E[PE] / d log yield (``J_yield``): exact when
+the SiPMs do not saturate (J_yield = 1), approximate under uneven saturation, where the yield is not exactly
+degenerate with the mean gain. The reported attenuation and speed are those of the first fitted bar's base ratio and
+propagation table (the fitted bars share one step in phi); ``model_inv_attenuation_per_mm`` is a pooled, unweighted
+slope of log E[PE] on distance (no per-channel intercepts, chord lengths not divided out): a diagnostic, not the
+surrogate's profiled slope.
 
 Inputs: an ``ex_observations`` NPZ (with the chord columns), the geometry, the response and SiPM configurations, the
 lookup tables and the photon map. Each crossing's chord becomes one muon step (momentum ``p_mu``, mean dE/dx in
@@ -179,15 +190,47 @@ def _eta(theta, d, nchan):
                             *(np.full(n, v) for v in theta[NP:NG])])
 
 
+def _rows(eta, d, ref):
+    """Per-crossing NLL terms and their gradient in the row predictors (m, mu_t, log sigma_0, log sigma_t, walk,
+    excess): ``ex_response._rows`` with the log-normal mean match mu_q = m - sigma_q^2(m) / 2 when ``d["jensen"]``."""
+    if not d["jensen"]:
+        return XR._rows(eta, d, ref)
+    m, mu_t, ls0, lst, walk, excess = eta.T
+    lsq, v = XR._charge_width(m, ls0, excess)
+    terms, g = XR._core(m - 0.5 * v, mu_t, lsq, lst, walk, d, ref)
+    em = np.exp(-m)
+    e0 = np.exp(2 * ls0)
+    # dv/dm = -excess e^-m, dv/dls0 = 2 e0, dv/dexcess = e^-m; d mu_q = -dv / 2, d lsq = dv / (2 v)
+    grad = np.column_stack([g[:, 0] * (1 + 0.5 * excess * em) - g[:, 2] * excess * em / (2 * v), g[:, 1],
+                            -g[:, 0] * e0 + g[:, 2] * e0 / v, g[:, 3], g[:, 4],
+                            -0.5 * g[:, 0] * em + g[:, 2] * em / (2 * v)])
+    return terms, grad
+
+
+def _row_hessian(eta, d, ref, free_eta):
+    """Per-crossing Hessian in the row predictors: central differences of :func:`_rows`' analytic gradient (the
+    steps of ``ex_response._row_hessian``)."""
+    n = len(eta)
+    st = np.exp(eta[0, 3])
+    h = 1e-5 * np.array([1., st, 1., 1., st, 1.])
+    hess = np.zeros((n, XR.NG, XR.NG))
+    for k in np.flatnonzero(free_eta):
+        step = np.zeros(XR.NG)
+        step[k] = h[k]
+        hess[:, :, k] = (_rows(eta + step, d, ref)[1] - _rows(eta - step, d, ref)[1]) / (2 * h[k])
+    hess = 0.5 * (hess + hess.transpose(0, 2, 1))
+    return hess * np.outer(free_eta, free_eta)
+
+
 def _nll(theta, d, nchan, ref):
-    terms, geta = XR._rows(_eta(theta, d, nchan), d, ref)
+    terms, geta = _rows(_eta(theta, d, nchan), d, ref)
     return terms, np.r_[np.einsum("npk,np->k", d["C"], geta), np.bincount(d["index"], geta[:, 0], minlength=nchan),
                         np.bincount(d["index"], geta[:, 1], minlength=nchan)]
 
 
 def _hessian(theta, d, nchan, ref, free_global):
     free_eta = np.r_[True, True, np.asarray(free_global[NP:], bool)]
-    hr = XR._row_hessian(_eta(theta, d, nchan), d, ref, free_eta)
+    hr = _row_hessian(_eta(theta, d, nchan), d, ref, free_eta)
     C, idx = d["C"], d["index"]
     P = NG + 2 * nchan
     H = np.zeros((P, P))
@@ -243,13 +286,6 @@ def _inner(theta, free, d, nchan, ref):
 # ---------------------------------------------------------------------------------------------------------------
 # Fit
 
-def _jensen(q, theta, nchan, d):
-    """log E[PE] -> the log-normal median: q - sigma_q^2 / 2 with the current widths (mu_q of the current gains)."""
-    mu_q = q + theta[NG:NG + nchan][d["index"]]
-    _, v = XR._charge_width(mu_q, theta[NP], theta[NP + 3])
-    return q - 0.5 * v
-
-
 def fit(obs, forward, *, jensen=True, walk=True, excess_noise="fit", max_outer=15, tol=1e-3):
     """Fit the expected-mode EX response to the eligible observation rows of ``forward`` (``ExpectedForward`` built on
     them). Returns a candidate report (dict): ``phi`` and the physical photon-yield scale, attenuation and speed ratios
@@ -265,22 +301,21 @@ def fit(obs, forward, *, jensen=True, walk=True, excess_noise="fit", max_outer=1
     obs_rows["eligible"] = usable
     obs_rows["seen"] = obs_rows["seen"] & usable
     channels, d = XR._design(obs_rows, None)
+    d["jensen"] = bool(jensen)
     nchan = len(channels)
     keep = np.flatnonzero(usable)
     ref = float(np.median(d["lpe"][d["seen"]]))
 
-    def linearize(phi, theta):
+    def linearize(phi):
         f, pe = forward.value(phi)
         J = forward.jacobian(phi)
-        q = f[keep, 0]
-        d["q_raw"] = q
-        d["q0"] = _jensen(q, theta, nchan, d) if (jensen and theta is not None) else q
+        d["q0"] = f[keep, 0]
         d["t0"] = f[keep, 1]
         d["C"] = _coef(J[keep][:, :, 1:])
         d["J_yield"] = J[keep][:, 0, 0]
         return pe[keep]
 
-    linearize(phi, None)
+    linearize(phi)
     # start: ex_response's positive-only solution on the expected columns (its linear slopes dropped)
     t0_, _ = XR._positive_only_theta(d, nchan)
     theta = np.r_[0., 0., t0_[2:4], 0., 0., t0_[XR.NG:]]
@@ -295,14 +330,15 @@ def fit(obs, forward, *, jensen=True, walk=True, excess_noise="fit", max_outer=1
     free = np.ones(len(theta), bool)
     free[NP + 3] = fit_excess
     free[NP + 2] = False
-    if jensen:
-        linearize(phi, theta)
     history = []
     theta, _, _, _ = _inner(theta, free, d, nchan, ref)          # no walk first (as ex_response)
     free[NP + 2] = walk
     converged = False
     for it in range(max_outer):
         theta, free_now, at_bound, info = _inner(theta, free, d, nchan, ref)
+        if info["max_scaled_gradient"] > XR.MAX_SCALED_GRADIENT:
+            raise RuntimeError(f"expected-mode EX fit: the inner fit stopped at a scaled gradient of "
+                               f"{info['max_scaled_gradient']:.3g} (> {XR.MAX_SCALED_GRADIENT}) in outer iteration {it}")
         H = _hessian(theta, d, nchan, ref, free_now[:NG])
         cov = XR._covariance(H, free_now)
         step = theta[:NP].copy()
@@ -325,9 +361,13 @@ def fit(obs, forward, *, jensen=True, walk=True, excess_noise="fit", max_outer=1
         phi = phi + np.r_[dy, step]
         theta[:NP] = 0.
         theta[NG:NG + nchan] -= gm
-        linearize(phi, theta)
+        linearize(phi)
     if cov is None:
         raise RuntimeError("expected-mode EX fit: the Hessian is not positive definite")
+    if not converged:
+        last = history[-1]["max_step_over_error"]
+        raise RuntimeError(f"expected-mode EX fit: not converged in {max_outer} outer iterations (last step "
+                           f"{last:.3g} standard errors, tol {tol})")
     return _report(phi, theta, cov, free_now, at_bound, channels, ref, d, forward, history, converged, jensen,
                    n_eligible=len(keep), n_seen=int(d["seen"].sum()), n_dropped=int((~usable).sum()))
 
@@ -347,10 +387,11 @@ def _report(phi, theta, cov, free, at_bound, channels, ref, d, forward, history,
     ra, rv = p.atten_ratio[bars], p.speed_ratio[bars]
     props = {k: v for k, v in forward.propagation.items()}
     _, inv_v, att = next(iter(props.values()))
-    # expected-model attenuation slope at the fit: weighted least squares of log E[PE] (no Jensen) on distance
+    # expected-model attenuation slope at the fit: pooled, unweighted least squares of log E[PE] (no Jensen, no
+    # per-channel intercepts, chord length not divided out) on distance: a diagnostic
     x = d["x"] * 1000
     A = np.c_[np.ones_like(x), x]
-    slope = float(np.linalg.lstsq(A, d["q_raw"], rcond=None)[0][1])
+    slope = float(np.linalg.lstsq(A, d["q0"], rcond=None)[0][1])
     ls0, lst, walk, excess = theta[NP:NG]
     g, o = theta[NG:NG + nchan], theta[NG + nchan:]
     return dict(

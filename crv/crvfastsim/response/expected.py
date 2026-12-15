@@ -196,6 +196,7 @@ class ExpectedResponse:
         tsum = jnp.zeros(S, dt)
         hist = jnp.zeros((S, len(self.edges) - 1), dt)
         scint = jnp.zeros(S, dt)
+        clamped = jnp.zeros((), jnp.int32)
         t_ref = jnp.asarray(t_ref)          # float64: the kernels take times relative to it before the dtype cast
         for key, r in fixed.items():
             _, inv_v, att = self.rows.propagation[key]
@@ -210,6 +211,7 @@ class ExpectedResponse:
                                      hist_sources=("scint",))
             counts, tsum, hist = counts + o["counts"], tsum + o["tsum"], hist + o["hist"]
             scint = scint + o["source_counts"][0]
+            clamped = clamped + o["clamped"].astype(jnp.int32)
         # time shape of the scintillation light, scaled to all light; the rest of it falls outside the grid
         h = hist * jnp.where(scint > 0, counts / jnp.where(scint > 0, scint, 1.0), 0.0)[:, None]
         outside = jnp.maximum(counts - h.sum(1), 0.0)
@@ -219,7 +221,7 @@ class ExpectedResponse:
         ch = jnp.asarray(self.slot_chan)
         pe = sipm["charge"] * p.gain[ch]
         mean_time = t_ref + jnp.where(counts > 0, tsum / jnp.where(counts > 0, counts, 1.0), 0.0).astype(t_ref.dtype)
-        out = dict(arrivals=counts, charge=sipm["charge"], pe=pe, time=mean_time + p.t0[ch],
+        out = dict(arrivals=counts, charge=sipm["charge"], pe=pe, time=mean_time + p.t0[ch], clamped=clamped,
                    saturation=jnp.where(sipm["linear"] > 0, sipm["charge"] / jnp.where(sipm["linear"] > 0,
                                                                                     sipm["linear"], 1.0), 1.0))
         if self.thresholds is not None:
@@ -229,5 +231,7 @@ class ExpectedResponse:
     def __call__(self, params):
         """Expected response per slot (dict of device arrays): ``arrivals`` expected photons at the SiPM, ``charge``
         expected SiPM charge [PE], ``pe`` = charge x gain, ``time`` mean arrival time + t0 [ns], ``saturation``
-        charge / linear response, and ``p_detect`` with thresholds."""
+        charge / linear response, ``clamped`` the number of substeps whose arrival probability exceeds one (the sampled
+        chain clamps it at one, the expectation does not: nonzero means the two differ there), and ``p_detect`` with
+        thresholds."""
         return self._fn(tuple(params), self._fixed, self.rows.t_ref)
