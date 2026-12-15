@@ -722,8 +722,8 @@ def run_batches(births, seed, *, positrons=None, batch=None, **chain_kw):
     events): the positron births of the same rows, cut at the same rows. Each call has its own seed,
     SeedSequence([seed, call]), so a call does not repeat another's draws. Yields (first row of the call, run()'s
     dict) per call; the dicts are those of run(). The sizes allow one call's device outputs at a time: copy what you
-    keep to the host and drop each dict before taking the next (a list of the dicts keeps every call's tracker records on the device). The last call, of n % batch births,
-    has a shape of its own and compiles once more."""
+    keep to the host and drop each dict before taking the next (a list of the dicts keeps every call's tracker
+    records on the device). The last call, of n % batch births, has a shape of its own and compiles once more."""
     n = len(births)
     if positrons is not None and len(positrons) != n:
         raise ValueError(f"run_batches: {n} births but {len(positrons)} positron births")
