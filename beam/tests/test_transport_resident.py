@@ -71,6 +71,23 @@ def test_resident_matches_host_loop(monkeypatch):
     assert lane_steps == host_steps
 
 
+def test_resident_matches_host_loop_with_scattering():
+    """With the real layer (losses and scattering; decay off) both drivers give every particle the same fate, foil,
+    step count, end point, momentum and time: the draws follow each particle's key and step count, not the chunking
+    or the compaction."""
+    prm = PRM._replace(msc=True)
+    fm, g = _uniform_map(1.0), _exits_geom()
+    st = transport.initial_state(jax.random.PRNGKey(0), *_lanes(), prm)
+    host, host_steps = transport.transport_all(fm, g, prm, jax.random.PRNGKey(1), st, chunk=50, min_bucket=8)
+    res, lane_steps = transport.transport_resident(fm, g, prm, jax.random.PRNGKey(7), st, chunk=64, min_bucket=8)
+    assert np.mean(np.asarray(host.nfoil) > 0) > 0.1
+    for f in ("fate", "foil", "nstep"):
+        np.testing.assert_array_equal(np.asarray(getattr(res, f)), np.asarray(getattr(host, f)), err_msg=f)
+    for f in ("x", "p", "t"):
+        np.testing.assert_allclose(np.asarray(getattr(res, f)), np.asarray(getattr(host, f)), rtol=0, atol=1e-9,
+                                   err_msg=f)
+
+
 def test_resident_float32(monkeypatch):
     """Under jax.enable_x64(False) the state, the map and the arithmetic are float32; the deterministic fates and
     foils agree with float64 on nearly every lane; the process flag is back on afterwards."""
@@ -107,9 +124,9 @@ def test_layer_bucket_size():
 
 @pytest.mark.parametrize("x64", [True, False])
 def test_layer_bucket_waits_keep_per_lane_results(monkeypatch, x64):
-    """With deterministic physics, a 4-lane layer bucket (crossing lanes beyond it wait and repeat their step) gives
-    every finished lane the same fate, foil, end point and time as the layer on every lane, in both dtypes; it can
-    only take more iterations."""
+    """With deterministic physics, a 1-lane layer bucket (crossing lanes beyond it wait and repeat their step) gives
+    every finished lane the same fate, foil, end point and time as the layer on every lane, in both dtypes; the waits
+    happen (more iterations)."""
     monkeypatch.setattr(transport, "_layer", _stop_at_layer)
     g = _exits_geom()
     prm = PRM._replace(max_steps=20000)
@@ -118,9 +135,9 @@ def test_layer_bucket_waits_keep_per_lane_results(monkeypatch, x64):
         fm = _uniform_map(1.0)
         st = transport.initial_state(jax.random.PRNGKey(0), *lanes_in, prm)
         ref, n_ref = transport.make_stepper(fm, g, prm._replace(layer_fraction=0.0))(jax.random.PRNGKey(1), st)
-        res, n_b = transport.make_stepper(fm, g, prm._replace(layer_fraction=1 / 64, layer_floor=1))(
+        res, n_b = transport.make_stepper(fm, g, prm._replace(layer_fraction=1 / 1024, layer_floor=1))(
             jax.random.PRNGKey(1), st)
-        assert transport.layer_bucket(len(lanes_in[0]), prm._replace(layer_fraction=1 / 64, layer_floor=1)) == 4
+        assert transport.layer_bucket(len(lanes_in[0]), prm._replace(layer_fraction=1 / 1024, layer_floor=1)) == 1
     fate, rfate = np.asarray(res.fate), np.asarray(ref.fate)
     done = np.isin(rfate, (1, 6, 7, 8))
     assert done.mean() >= 0.9 and np.sum(rfate == 1) >= 8
@@ -128,7 +145,7 @@ def test_layer_bucket_waits_keep_per_lane_results(monkeypatch, x64):
     np.testing.assert_array_equal(np.asarray(res.foil)[done], np.asarray(ref.foil)[done])
     np.testing.assert_array_equal(np.asarray(res.x)[done], np.asarray(ref.x)[done])
     np.testing.assert_array_equal(np.asarray(res.t)[done], np.asarray(ref.t)[done])
-    assert int(n_b) >= int(n_ref)
+    assert int(n_b) > int(n_ref)
 
 
 def test_lane_keys_follow_the_particle():
@@ -200,5 +217,6 @@ def test_point_copies_tiles_the_table(tmp_path, monkeypatch):
     assert meta["copies"] == 3
     stops = np.load(tmp_path / "stops.npz")
     assert int(stops["muons"]) == 24 and len(stops["q"]) == m["stops"]
+    assert m["stop_frac_mu_minus"] == pytest.approx(np.sum(stops["q"] < 0) / 12)
     with pytest.raises(SystemExit):
         cli.main(["point", "--g4", "t.npz", "--out", str(out), "--copies", "0"])

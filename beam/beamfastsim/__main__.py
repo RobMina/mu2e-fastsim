@@ -163,7 +163,8 @@ def cmd_point(a):
     nf = len(geom.foil_z)
     neg = q < 0
     r = np.hypot(f["x"][stop, 0] - geom.axis_x, f["x"][stop, 1])
-    m = dict(stop_frac=stop.mean(), stop_frac_err=np.sqrt(stop.mean() * (1 - stop.mean()) / n),
+    # the error of the table sample (copies share their starting kinematics): binomial over the table's muons
+    m = dict(stop_frac=stop.mean(), stop_frac_err=np.sqrt(stop.mean() * (1 - stop.mean()) / (n // _copies(a))),
              stop_frac_mu_minus=stop[neg].mean(), stops=stop.sum(), muons=n, foils=nf,
              stops_foil_mean=f["foil"][stop].mean() if stop.any() else -1.0,
              stop_r_mean=r.mean() if stop.any() else -1.0,

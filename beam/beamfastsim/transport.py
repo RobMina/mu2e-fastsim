@@ -101,6 +101,15 @@ def _layer(key, mat_c, x0_mm, p, u, length, active, prm):
 _CACHE = {}
 
 
+ITERATION_FACTOR = 2   # stepper iterations allowed per max_steps: room for the waits of a full layer bucket
+
+
+def iteration_budget(prm):
+    """Stepper iterations a run may take: the step cap is per particle (State.nstep), so a lane that waited still
+    gets its max_steps steps."""
+    return ITERATION_FACTOR * prm.max_steps
+
+
 def layer_bucket(n, prm):
     """Lanes of the gathered layer bucket for a step over n lanes (n when the layer runs on every lane)."""
     if prm.layer_fraction <= 0:
@@ -131,7 +140,7 @@ def _build(geom, prm, chunk):
     fz = jnp.asarray(geom.foil_z)
     frin, frout, fht = jnp.asarray(geom.foil_rin), jnp.asarray(geom.foil_rout), jnp.asarray(geom.foil_ht)
     h = prm.ds
-    nmax = chunk or prm.max_steps
+    nmax = chunk or iteration_budget(prm)
 
     def step(carry):
         fm, key, st, i = carry
@@ -164,18 +173,22 @@ def _build(geom, prm, chunk):
         act = hit | ipa
         n = act.shape[0]
         kb = layer_bucket(n, prm)
-        lk = jax.vmap(jax.random.fold_in)(st.key, st.nstep)     # each particle's key for this step of its own
         if kb >= n:
+            lk = jax.vmap(jax.random.fold_in)(st.key, st.nstep)     # each particle's key for this step of its own
             p2, u2, stop_l = lax.cond(jnp.any(act),
                                       lambda: _layer_keyed(lk, mc, x0, st.p, un, length, act, prm),
                                       lambda: (st.p, un, jnp.zeros_like(act)))
             wait = jnp.zeros_like(act)
         else:
-            idx = jnp.nonzero(act, size=kb, fill_value=n)[0]
+            # the bucket serves the crossing lanes from a rotating start, so no lane waits behind the same others
+            sh = (i * 40503) % n
+            i0 = jnp.nonzero(jnp.roll(act, -sh), size=kb, fill_value=n)[0]
+            idx = jnp.where(i0 < n, (i0 + sh) % n, n)
             j = jnp.minimum(idx, n - 1)
             aj = act[j] & (idx < n)
+            lk = jax.vmap(jax.random.fold_in)(st.key[j], st.nstep[j])
             pj, uj, sj = lax.cond(jnp.any(aj),
-                                  lambda: _layer_keyed(lk[j], eloss_jax.MatConsts(*(a[j] for a in mc)), x0[j],
+                                  lambda: _layer_keyed(lk, eloss_jax.MatConsts(*(a[j] for a in mc)), x0[j],
                                                        st.p[j], un[j], length[j], aj, prm),
                                   lambda: (st.p[j], un[j], jnp.zeros_like(aj)))
             p2 = st.p.at[idx].set(pj, mode="drop")
@@ -209,8 +222,10 @@ def _build(geom, prm, chunk):
         fate = jnp.where((fate == 0) & alive & (r1 > prm.r_wall), 8, fate)
         xn = jnp.where((alive & (fate == 1))[:, None], xc, xn)
         foil = jnp.where(alive & (fate == 1), k, st.foil)
+        nstep = st.nstep + alive.astype(jnp.int32)
+        fate = jnp.where((fate == 0) & alive & (nstep >= prm.max_steps), 9, fate)   # the per-particle step cap
         st = State(xn, u2, p2, st.t + dt, tau, st.tau_max, st.q, fate, foil, st.nfoil + hit.astype(jnp.int32), st.key,
-                   st.nstep + alive.astype(jnp.int32))
+                   nstep)
         return fm, key, st, i + 1
 
     def cond(carry):
@@ -235,8 +250,9 @@ def transport_all(fm, geom, prm, key, st, chunk=200, min_bucket=256):
     idx = np.arange(len(final["p"]))
     cur = st
     done_steps, lane_steps, it = 0, 0, 0
-    while len(idx) and done_steps < prm.max_steps:
-        run = make_stepper(fm, geom, prm, chunk=min(chunk, prm.max_steps - done_steps))
+    budget = iteration_budget(prm)
+    while len(idx) and done_steps < budget:
+        run = make_stepper(fm, geom, prm, chunk=min(chunk, budget - done_steps))
         cur, n = run(jax.random.fold_in(key, it), cur)
         n = int(n)
         lane_steps += n * len(idx)
@@ -272,15 +288,16 @@ def transport_resident(fm, geom, prm, key, st, chunk=200, min_bucket=256):
     """transport_all with the lanes resident on the device: hepsimkernels.device.lanes.run_resident runs the same
     jitted stepper in chunks of `chunk` steps and compacts the live lanes into power-of-two buckets of at least
     min_bucket on the device, so only the live count crosses to the host (no state round trip, no host compaction).
-    Per-lane physics, the exact step cap (a last partial chunk on the lanes still live) and the lane-step count are
-    those of transport_all; the random numbers differ (chunk `it` gets fold_in(key, it)). Runs in the caller's x64
+    Per-lane physics, the random numbers (each particle's own key and step count), the per-particle step cap and the
+    lane-step count are those of transport_all. Runs in the caller's x64
     setting: under jax.enable_x64(False) the state, the map and the arithmetic are float32. Returns (final State,
     lane-steps run)."""
     for name, value in (("chunk", chunk), ("max_steps", prm.max_steps), ("min_bucket", min_bucket)):
         if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value <= 0:
             raise ValueError(f"{name} must be a positive integer")
-    chunk = min(chunk, prm.max_steps)
-    full, rem = divmod(prm.max_steps, chunk)
+    budget = iteration_budget(prm)
+    chunk = min(chunk, budget)
+    full, rem = divmod(budget, chunk)
     step = make_stepper(fm, geom, prm, chunk=chunk)
     runs = []                                   # (steps run, lanes) per chunk, as device scalars until the end
 

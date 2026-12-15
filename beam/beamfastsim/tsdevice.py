@@ -684,7 +684,7 @@ def transport_ds(ds_chunk, prm, x, p3, t, q, tau_max, enter, key, min_bucket=256
     k_lane, key = jax.random.split(key)
     st = ds_initial(x, p3, t, q, tau_max, k_lane)
     st = st._replace(fate=jnp.where(enter, 0, 9).astype(jnp.int32))
-    out, _ = run_resident(ds_chunk, st, _ds_live, _ds_kill, key, max_chunks=int(np.ceil(prm.max_steps / DS_CHUNK)),
+    out, _ = run_resident(ds_chunk, st, _ds_live, _ds_kill, key, max_chunks=int(np.ceil(dst.iteration_budget(prm) / DS_CHUNK)),
                           min_bucket=min_bucket, strict=False, warm_ladder=WARM_LADDER)
     return out._replace(fate=jnp.where(out.fate == 0, 9, out.fate))
 
