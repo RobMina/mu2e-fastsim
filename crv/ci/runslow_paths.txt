@@ -12,6 +12,10 @@
 # EX response calibration: width-sensitivity and model-mismatch closures
 ^crvfastsim/objective/ex_(response|synthetic|observations)\.py$
 ^tests/test_ex_calibration\.py$
+# expected mode: closure against the sampled chain and the expected-mode EX fit closure
+^crvfastsim/response/expected\.py$
+^crvfastsim/objective/ex_expected\.py$
+^tests/test_expected_mode\.py$
 # campaign and validation tooling
 ^crvfastsim/(validation|analyses)/
 ^ci/runslow
