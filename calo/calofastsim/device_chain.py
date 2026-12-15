@@ -26,9 +26,16 @@ host rules; differences, by design:
 
 The jitted chains compile without XLA command buffers (:data:`COMPILER_OPTIONS`), whatever the process's
 device-loop setting (``mu2efastsim.devloops``). JAX x64 must be enabled by the caller.
+
+The floating-point response arrays (:data:`TRACED_RESPONSE`: light yields, LRU slopes, ADC scales, noise, pulse,
+propagation table, crystal positions) are arguments of the jitted chains, not compile-time constants: a chain built
+once takes other values of them (``arrays=``, :func:`response_arrays`) without recompiling, and the hit energies
+are differentiable with respect to ``adc2mev``. The rest of :class:`DeviceResponse` (configurations, the pulse
+template of the fit, integer and boolean tables, sizes) stays static.
 """
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -42,7 +49,7 @@ from .showers.library import Binning, cells, frame
 from .templatefit import FitConfig
 
 __all__ = ["Caps", "COMPILER_OPTIONS", "pack_library", "pack_response", "make_chain", "make_steps_chain", "run",
-           "entries_batch", "steps_batch", "flat_clusters", "OVERFLOW_NAMES"]
+           "entries_batch", "steps_batch", "flat_clusters", "OVERFLOW_NAMES", "TRACED_RESPONSE", "response_arrays"]
 
 OVERFLOW_NAMES = ("steps", "photoelectrons", "rows", "outliers", "digis", "digi_length", "hits", "event_hits",
                   "main_rounds", "split_rounds", "refits", "fit_buckets")
@@ -286,6 +293,49 @@ def pack_response(sim, pulse: PulseCache, noise_wf, table: PropagationTable, geo
     return DeviceResponse(out, pulse, ro_cfg, digi_cfg, fit_cfg, cluster_cfg, float(max_chi2), float(time4merge),
                           float(pbt_reco_sigma), bool(add_noise), int(noise.size), int(n), np.dtype(dtype).name,
                           fit_hessian)
+
+
+# The floating-point DeviceResponse arrays the jitted chains take as arguments (traced), in pack_response's layout:
+#   lru [n] float32 LRU slope per crystal, yields [n, 2] float32 photoelectrons per MeV per SiPM, adc_per_pe [2n]
+#   ADC counts per photoelectron per SiPM, adc2mev [2n] reco MeV per ADC count per SiPM, noise [noise_size] noise
+#   waveform, pulse_vec (PulseCache.pulse_vec) pulse table of the waveform builder, pedestal [] noise pedestal,
+#   cdf [rows, bins] / times [bins] float32 photoelectron travel-time table, position [n, 3] crystal centres,
+#   front_face [disks, 3] disk front faces (cluster z origin).
+# Static (compile-time) by design: ``dz`` (a Python float, the travel table's depth step), ``disk`` (int crystal disk)
+# and ``neighbors`` (bool adjacency), which index and mask but carry no tunable value, and every non-array field
+# (configurations, the PulseCache template of the fit, noise_size and n_crystals, which set shapes).
+TRACED_RESPONSE = ("lru", "yields", "adc_per_pe", "adc2mev", "noise", "pulse_vec", "pedestal", "cdf", "times",
+                   "position", "front_face")
+
+
+def response_arrays(resp: DeviceResponse, arrays=None):
+    """The traced response arrays a chain is called with: ``resp.arrays``' :data:`TRACED_RESPONSE` entries, each
+    replaced by ``arrays[key]`` where given.
+
+    A replacement is cast to the packed array's dtype and must have its shape (the compiled program is keyed on both,
+    so the same chain runs it without recompiling); it may be a JAX tracer (``jax.grad``, ``jax.jvp``, ``jax.vmap``
+    of a wrapper). Keys outside :data:`TRACED_RESPONSE` (the static ``dz``, ``disk``, ``neighbors``, or a misspelt
+    name) are refused with ValueError: change those with a new :func:`pack_response` and a new chain."""
+    import jax.numpy as jnp
+    out = {k: resp.arrays[k] for k in TRACED_RESPONSE}
+    if not arrays:
+        return out
+    bad = sorted(set(arrays) - set(TRACED_RESPONSE))
+    if bad:
+        raise ValueError(f"arrays: {bad} are not traced response arrays (accepted: {', '.join(TRACED_RESPONSE)}); "
+                         "static entries need a new pack_response and chain")
+    for k, v in arrays.items():
+        ref = out[k]
+        v = jnp.asarray(v, ref.dtype)
+        if v.shape != ref.shape:
+            raise ValueError(f"arrays[{k!r}]: shape {v.shape} differs from the packed {ref.shape}")
+        out[k] = v
+    return out
+
+
+def _with_arrays(resp: DeviceResponse, arrays):
+    """``resp`` with its traced arrays replaced (inside a trace: the jitted chain's arguments)."""
+    return dataclasses.replace(resp, arrays=dict(resp.arrays, **arrays))
 
 
 def entries_batch(entries, timing, event_row, n_events):
@@ -728,7 +778,13 @@ def fit_and_hits(resp: DeviceResponse, t, dg, pbt_reco, caps: Caps):
     t_err = fit["time_err"].astype(f32)
     finite = jnp.isfinite(e) & jnp.isfinite(e_err) & jnp.isfinite(tr) & jnp.isfinite(t_err) & (e_err > 0) & (t_err > 0)
     n_nonfinite = jnp.sum(sel & ~finite)
-    sel = (sel & finite).reshape(-1)
+    sel = sel & finite
+    # the energies again with the dropped fits' amplitudes replaced before the scale: the same products where
+    # selected (only those reach the hits), and a gradient with respect to adc2mev that a dropped, possibly non-finite
+    # amplitude cannot turn into NaN (0 x NaN in the product's derivative)
+    e = (jnp.where(sel, fit["amp"], 0.0) * scale).astype(f32)
+    e_err = (jnp.where(sel, fit["amp_err"], 1.0) * scale).astype(f32)
+    sel = sel.reshape(-1)
     ev, e, e_err, tr, t_err = (v.reshape(-1) for v in (ev, e, e_err, tr, t_err))
     crystal = jnp.broadcast_to((dg["sipm"] // 2)[:, None], (D, K)).reshape(-1)
     # hits: sort by (event, crystal, float32 time); drop cells with < 2 reco digis; group rounds per cell
@@ -1080,22 +1136,29 @@ def _with_hits(res, hits, shape):
 
 def make_chain(lib: DeviceLibrary, resp: DeviceResponse, caps: Caps = Caps(), digi_response="parametric",
                truth=False, shape=False):
-    """Return ``chain(q, timing, key, uniform=None)``: one jitted call from entrance states to clusters.
+    """Return ``chain(q, timing, key, uniform=None, *, arrays=None)``: one jitted call from entrance states to clusters.
 
     ``q``/``timing`` come from :func:`entries_batch` (``caps.events`` rows). The result stays on the device:
     ``clusters`` (per event, sorted by energy, ``caps.rounds`` slots with ``valid``), ``overflow`` (int64 per
     :data:`OVERFLOW_NAMES`) and ``stats`` (counts of draws, mapped steps, photoelectrons, digis, hits, and the
     events clustered again, ``recluster`` / ``cluster_slots``: :func:`clusters`).
     ``uniform`` (per query, in [0,1)) replaces the library draw's random numbers, for tests.
+    ``arrays`` (keyword, optional): values for some of the traced response arrays (:data:`TRACED_RESPONSE`, e.g.
+    ``{"yields": ..., "adc2mev": ...}``), each with the packed array's shape (cast to its dtype); the others keep
+    ``resp``'s. The response arrays are arguments of the compiled program, so other values (a scan, a fit, a
+    gradient with respect to them) reuse it without recompiling; omitted, the call is the default one (the same
+    results as passing ``resp.arrays``). Any other key raises ValueError (:func:`response_arrays`).
     ``digi_response``: "parametric" (default, an approximation: hits drawn per crystal from the shipped table of
     :mod:`calofastsim.param_response`, :func:`param_hits`; no digis), a table name ("v1", "v2") or path, or
     "waveform" (photoelectrons, waveforms, digis and the template fit: the closer model of stock, the approximation's
-    fidelity level).
+    fidelity level). The parametric table is a compile-time constant of the chain.
     ``truth`` (opt-in) adds per cluster ``etrue``, the sampled steps' visible (Birks) energy in the cluster's hit
     crystals, and ``ttrue``, the earliest of those steps' times (the stock CaloClusterMC etot / earliest deposit);
     the other outputs are unchanged.
     ``shape`` (opt-in) adds per cluster ``seed_energy``, ``mxx``, ``myy``, ``mxy`` (:func:`clusters`) and the
     result key ``hits`` (flat ``e``, ``event``, ``ok`` of the reconstructed hits); the other outputs are unchanged.
+    The returned function's ``jitted`` attribute is the jitted program, called as ``jitted(arrays, q, timing, key,
+    uniform)`` with the full :func:`response_arrays` dict (for compile-cache checks).
     """
     import jax
     import jax.numpy as jnp
@@ -1116,7 +1179,8 @@ def make_chain(lib: DeviceLibrary, resp: DeviceResponse, caps: Caps = Caps(), di
         return dict(hits, etrue=e[hc], ttrue=tm[hc])
     table = _digi_table(digi_response)
 
-    def chain(q, t, key, uniform=None):
+    def chain(arrays, q, t, key, uniform):
+        rs = _with_arrays(resp, arrays)     # the response with its traced arrays (the call's arguments)
         q = dict(q, position=q["position"].astype(pdt), direction=q["direction"].astype(pdt))
         k_draw, k_pe, k_digi, k_pbt = jax.random.split(key, 4)
         if uniform is None:
@@ -1125,9 +1189,9 @@ def make_chain(lib: DeviceLibrary, resp: DeviceResponse, caps: Caps = Caps(), di
         st, over_steps = gather_steps(lib, q, donor, slot, caps.steps)
         crystal, depth, mapped = place_steps(lib, q, st)
         if table is not None:
-            hits, over_resp, stats = param_hits(resp, table, q["event"][st["row"]], t, st, crystal, depth, mapped,
-                                                k_pe, _smeared_pbt(resp, t, k_pbt), caps)
-            cl, over_cl = clusters(resp, with_truth(hits, q, st, crystal, mapped), caps.events, caps, shape)
+            hits, over_resp, stats = param_hits(rs, table, q["event"][st["row"]], t, st, crystal, depth, mapped,
+                                                k_pe, _smeared_pbt(rs, t, k_pbt), caps)
+            cl, over_cl = clusters(rs, with_truth(hits, q, st, crystal, mapped), caps.events, caps, shape)
             over = dict(steps=over_steps, **over_resp, **over_cl)
             stats.update(draws=jnp.sum(donor >= 0), fallback=jnp.sum(fallback & q["valid"]),
                          steps=jnp.sum(st["valid"]), mapped=jnp.sum(mapped), photoelectrons=jnp.float64(0),
@@ -1135,15 +1199,15 @@ def make_chain(lib: DeviceLibrary, resp: DeviceResponse, caps: Caps = Caps(), di
             return _with_hits(dict(clusters=cl, overflow=jnp.stack([jnp.asarray(over[k], jnp.int64)
                                                                     for k in OVERFLOW_NAMES]),
                                    stats=_with_cluster_stats(stats, over_cl), donor=donor), hits, shape)
-        ev, sipm, pe_t, weight, pe_ok, over_pe = photoelectrons(resp, q, t, st, crystal, depth, mapped, k_pe,
+        ev, sipm, pe_t, weight, pe_ok, over_pe = photoelectrons(rs, q, t, st, crystal, depth, mapped, k_pe,
                                                                 caps.photoelectrons)
-        dg, over_dg = digitise(resp, t, ev, sipm, pe_t, weight, pe_ok, k_digi, caps)
+        dg, over_dg = digitise(rs, t, ev, sipm, pe_t, weight, pe_ok, k_digi, caps)
         pbt = t["pbtime"].astype(jnp.float32)
-        if resp.pbt_reco_sigma > 0:
-            pbt = (pbt.astype(jnp.float64) + resp.pbt_reco_sigma *
+        if rs.pbt_reco_sigma > 0:
+            pbt = (pbt.astype(jnp.float64) + rs.pbt_reco_sigma *
                    jax.random.normal(k_pbt, pbt.shape, dtype=jnp.float64)).astype(jnp.float32)
-        hits, over_hits, stats = fit_and_hits(resp, t, dg, pbt, caps)
-        cl, over_cl = clusters(resp, with_truth(hits, q, st, crystal, mapped), caps.events, caps, shape)
+        hits, over_hits, stats = fit_and_hits(rs, t, dg, pbt, caps)
+        cl, over_cl = clusters(rs, with_truth(hits, q, st, crystal, mapped), caps.events, caps, shape)
         over = dict(steps=over_steps, photoelectrons=over_pe, hits=over_hits, refits=stats.pop("refits"),
                     fit_buckets=stats.pop("fit_buckets"), **over_dg, **over_cl)
         stats.update(draws=jnp.sum(donor >= 0), fallback=jnp.sum(fallback & q["valid"]), steps=jnp.sum(st["valid"]),
@@ -1153,16 +1217,25 @@ def make_chain(lib: DeviceLibrary, resp: DeviceResponse, caps: Caps = Caps(), di
                                                                 for k in OVERFLOW_NAMES]),
                                stats=_with_cluster_stats(stats, over_cl), donor=donor), hits, shape)
 
-    return jax.jit(chain, compiler_options=COMPILER_OPTIONS)
+    jitted = jax.jit(chain, compiler_options=COMPILER_OPTIONS)
+    default = response_arrays(resp)
+
+    def call(q, t, key, uniform=None, *, arrays=None):
+        return jitted(response_arrays(resp, arrays) if arrays else default, q, t, key, uniform)
+
+    call.jitted = jitted
+    return call
 
 
 def make_steps_chain(resp: DeviceResponse, caps: Caps = Caps(), digi_response="parametric", shape=False):
-    """Return ``chain(steps, timing, key)``: saved CaloShowerSteps -> clusters (the stock calo digi + reco stage).
+    """Return ``chain(steps, timing, key, uniform=None, *, arrays=None)``: saved CaloShowerSteps -> clusters (the
+    stock calo digi + reco stage).
 
     ``steps`` from :func:`steps_batch`: batch-local ``event``, ``crystal`` (-1 = padding), ``energy_g4``,
     ``energy_birks``, ``time``, ``z_local``; same result layout as :func:`make_chain`. ``digi_response`` as
     :func:`make_chain` (the default "parametric" draws hits per crystal: steps -> hits + clusters, no digis;
-    "waveform" makes digis). ``shape`` as :func:`make_chain`.
+    "waveform" makes digis). ``shape``, ``arrays`` (the traced response arrays, :data:`TRACED_RESPONSE`) and the
+    ``jitted`` attribute as :func:`make_chain`; ``uniform`` is unused (the signature of :func:`make_chain`).
     """
     import jax
     import jax.numpy as jnp
@@ -1170,7 +1243,8 @@ def make_steps_chain(resp: DeviceResponse, caps: Caps = Caps(), digi_response="p
         raise ValueError("the device chain requires caller-enabled JAX x64")
     table = _digi_table(digi_response)
 
-    def chain(steps, t, key, uniform=None):
+    def chain(arrays, steps, t, key, uniform):
+        rs = _with_arrays(resp, arrays)     # the response with its traced arrays (the call's arguments)
         k_pe, k_digi, k_pbt = jax.random.split(key, 3)
         # steps_batch ships the indices narrow (int32 / int16): widened here, the values are the same
         steps = dict(steps, event=steps["event"].astype(jnp.int64), crystal=steps["crystal"].astype(jnp.int64))
@@ -1179,25 +1253,25 @@ def make_steps_chain(resp: DeviceResponse, caps: Caps = Caps(), digi_response="p
         st = dict(row=jnp.arange(n), time=steps["time"], energy_g4=steps["energy_g4"],
                   energy_birks=steps["energy_birks"], valid=ok)
         if table is not None:
-            hits, over_resp, stats = param_hits(resp, table, steps["event"], t, st, steps["crystal"],
-                                                steps["z_local"], ok, k_pe, _smeared_pbt(resp, t, k_pbt), caps)
-            cl, over_cl = clusters(resp, hits, caps.events, caps, shape)
+            hits, over_resp, stats = param_hits(rs, table, steps["event"], t, st, steps["crystal"],
+                                                steps["z_local"], ok, k_pe, _smeared_pbt(rs, t, k_pbt), caps)
+            cl, over_cl = clusters(rs, hits, caps.events, caps, shape)
             over = dict(steps=jnp.int64(0), **over_resp, **over_cl)
             stats.update(steps=jnp.sum(ok), photoelectrons=jnp.float64(0), digis=jnp.int64(0),
                          hits=jnp.sum(hits["ok"]))
             return _with_hits(dict(clusters=cl, overflow=jnp.stack([jnp.asarray(over[k], jnp.int64)
                                                                     for k in OVERFLOW_NAMES]),
                                    stats=_with_cluster_stats(stats, over_cl)), hits, shape)
-        ev, sipm, pe_t, weight, pe_ok, over_pe = photoelectrons(resp, {"event": steps["event"]}, t, st,
+        ev, sipm, pe_t, weight, pe_ok, over_pe = photoelectrons(rs, {"event": steps["event"]}, t, st,
                                                                 steps["crystal"], steps["z_local"], ok, k_pe,
                                                                 caps.photoelectrons)
-        dg, over_dg = digitise(resp, t, ev, sipm, pe_t, weight, pe_ok, k_digi, caps)
+        dg, over_dg = digitise(rs, t, ev, sipm, pe_t, weight, pe_ok, k_digi, caps)
         pbt = t["pbtime"].astype(jnp.float32)
-        if resp.pbt_reco_sigma > 0:
-            pbt = (pbt.astype(jnp.float64) + resp.pbt_reco_sigma *
+        if rs.pbt_reco_sigma > 0:
+            pbt = (pbt.astype(jnp.float64) + rs.pbt_reco_sigma *
                    jax.random.normal(k_pbt, pbt.shape, dtype=jnp.float64)).astype(jnp.float32)
-        hits, over_hits, stats = fit_and_hits(resp, t, dg, pbt, caps)
-        cl, over_cl = clusters(resp, hits, caps.events, caps, shape)
+        hits, over_hits, stats = fit_and_hits(rs, t, dg, pbt, caps)
+        cl, over_cl = clusters(rs, hits, caps.events, caps, shape)
         over = dict(steps=jnp.int64(0), photoelectrons=over_pe, hits=over_hits, refits=stats.pop("refits"),
                     fit_buckets=stats.pop("fit_buckets"), **over_dg, **over_cl)
         stats.update(steps=jnp.sum(ok), photoelectrons=jnp.sum(jnp.where(pe_ok, weight, 0.0)),
@@ -1206,7 +1280,14 @@ def make_steps_chain(resp: DeviceResponse, caps: Caps = Caps(), digi_response="p
                                                                 for k in OVERFLOW_NAMES]),
                                stats=_with_cluster_stats(stats, over_cl)), hits, shape)
 
-    return jax.jit(chain, compiler_options=COMPILER_OPTIONS)
+    jitted = jax.jit(chain, compiler_options=COMPILER_OPTIONS)
+    default = response_arrays(resp)
+
+    def call(steps, t, key, uniform=None, *, arrays=None):
+        return jitted(response_arrays(resp, arrays) if arrays else default, steps, t, key, uniform)
+
+    call.jitted = jitted
+    return call
 
 
 def steps_batch(steps, n_steps):

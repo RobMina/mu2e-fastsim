@@ -353,15 +353,19 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
 
 def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.Caps = dc.Caps(),
                        digi_response="parametric", truth=False):
-    """Return ``chain(q, t, key, uniform=None, g4=None)``: entrants -> clusters, one jitted call per batch.
+    """Return ``chain(q, t, key, uniform=None, g4=None, *, arrays=None)``: entrants -> clusters, one jitted call per
+    batch.
 
     ``q``/``t`` from :func:`entrants_batch` (``t`` has ``caps.events`` rows; ``q`` any number of entrant rows);
     ``uniform`` (per entrant, in [0,1)) replaces the draw's random numbers, for tests; ``g4`` (optional) Geant4
     CaloShowerSteps in the :func:`device_chain.steps_batch` layout that join the drawn steps (the edge entrants'
     full simulation). ``caps.steps`` bounds the drawn steps. The result has the layout of
     :func:`device_chain.make_chain` plus ``edge`` (per entrant) and the stats :data:`STAT_NAMES`.
-    ``digi_response`` and ``truth`` as :func:`device_chain.make_chain`. The library arrays are an argument of the
-    jitted call, not constants, so a full-size library (about a million steps) compiles quickly."""
+    ``digi_response``, ``truth`` and ``arrays`` (values of the traced response arrays,
+    :data:`device_chain.TRACED_RESPONSE`) as :func:`device_chain.make_chain`. The library arrays and the traced
+    response arrays are arguments of the jitted call, not constants, so a full-size library (about a million steps)
+    compiles quickly and other response values reuse the compiled program. The returned function's ``jitted``
+    attribute is that program, called as ``jitted(library arrays, response arrays, q, t, key, uniform, g4)``."""
     import jax
     import jax.numpy as jnp
     if not jax.config.x64_enabled:
@@ -371,8 +375,9 @@ def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.
     table = dc._digi_table(digi_response)
     B, nc = caps.events, resp.n_crystals
 
-    def chain(arrays, q, t, key, uniform, g4):
+    def chain(arrays, rarrays, q, t, key, uniform, g4):
         lb = dataclasses.replace(lib, arrays=arrays)
+        rs = dc._with_arrays(resp, rarrays)     # the response with its traced arrays (the call's arguments)
         k_draw, k_pe, k_digi, k_pbt = jax.random.split(key, 4)
         if uniform is None:
             uniform = jax.random.uniform(k_draw, q["valid"].shape, dtype=jnp.float64)
@@ -415,17 +420,17 @@ def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.
                       unsupported=jnp.sum(q["valid"] & ~edge & (donor < 0)), steps=jnp.sum(st["valid"]),
                       mapped=jnp.sum(mapped), g4_steps=n_g4)
         if table is not None:
-            hits, over_resp, stats = dc.param_hits(resp, table, ev, t, sc, crystal, depth, mapped, k_pe,
-                                                   dc._smeared_pbt(resp, t, k_pbt), caps)
-            cl, over_cl = dc.clusters(resp, with_truth(hits), B, caps)
+            hits, over_resp, stats = dc.param_hits(rs, table, ev, t, sc, crystal, depth, mapped, k_pe,
+                                                   dc._smeared_pbt(rs, t, k_pbt), caps)
+            cl, over_cl = dc.clusters(rs, with_truth(hits), B, caps)
             over = dict(steps=over_steps, **over_resp, **over_cl)
             stats.update(common, photoelectrons=jnp.float64(0), digis=jnp.int64(0), hits=jnp.sum(hits["ok"]))
         else:
-            pe_ev, sipm, pe_t, weight, pe_ok, over_pe = dc.photoelectrons(resp, {"event": ev}, t, sc, crystal, depth,
+            pe_ev, sipm, pe_t, weight, pe_ok, over_pe = dc.photoelectrons(rs, {"event": ev}, t, sc, crystal, depth,
                                                                           mapped, k_pe, caps.photoelectrons)
-            dg, over_dg = dc.digitise(resp, t, pe_ev, sipm, pe_t, weight, pe_ok, k_digi, caps)
-            hits, over_hits, stats = dc.fit_and_hits(resp, t, dg, dc._smeared_pbt(resp, t, k_pbt), caps)
-            cl, over_cl = dc.clusters(resp, with_truth(hits), B, caps)
+            dg, over_dg = dc.digitise(rs, t, pe_ev, sipm, pe_t, weight, pe_ok, k_digi, caps)
+            hits, over_hits, stats = dc.fit_and_hits(rs, t, dg, dc._smeared_pbt(rs, t, k_pbt), caps)
+            cl, over_cl = dc.clusters(rs, with_truth(hits), B, caps)
             over = dict(steps=over_steps, photoelectrons=over_pe, hits=over_hits, refits=stats.pop("refits"),
                         fit_buckets=stats.pop("fit_buckets"), **over_dg, **over_cl)
             stats.update(common, photoelectrons=jnp.sum(jnp.where(pe_ok, weight, 0.0)), digis=jnp.sum(dg["ok"]),
@@ -434,11 +439,13 @@ def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.
                     stats=dc._with_cluster_stats(stats, over_cl), donor=donor, edge=edge)
 
     jitted = jax.jit(chain, compiler_options=dc.COMPILER_OPTIONS)
-    arrays = lib.arrays
+    lib_arrays = lib.arrays
+    default = dc.response_arrays(resp)
 
-    def call(q, t, key, uniform=None, g4=None):
-        return jitted(arrays, q, t, key, uniform, g4)
+    def call(q, t, key, uniform=None, g4=None, *, arrays=None):
+        return jitted(lib_arrays, dc.response_arrays(resp, arrays) if arrays else default, q, t, key, uniform, g4)
 
+    call.jitted = jitted
     return call
 
 
