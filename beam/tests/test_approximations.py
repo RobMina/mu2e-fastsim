@@ -96,6 +96,7 @@ def _cetracker_main(monkeypatch, tmp_path, extra):
 def test_cetracker_default_passes_todays_arguments(monkeypatch, tmp_path):
     kw = _cetracker_main(monkeypatch, tmp_path, [])
     assert kw["albedo"] == "default" and kw["complete_outer_wall"] is False and kw["eloss_rounds"] == 32
+    assert kw["lane_floor"] is None
 
 
 def test_cetracker_eloss_rounds(monkeypatch, tmp_path):
@@ -118,6 +119,65 @@ def test_cetracker_eloss_rounds(monkeypatch, tmp_path):
     monkeypatch.setattr(H, "run_cechain", numpy_cechain)
     assert _cetracker_main(monkeypatch, tmp_path, ["--tracker", "numpy", "--approx-preset", "fast"]) == {}
     assert reached
+
+
+def test_cetracker_lane_floor(monkeypatch, tmp_path):
+    """lane_floor: the fast preset, --approx and --lane-floor 8 give the device chain lane_floor 8 (64, the default,
+    passes None: each transport keeps its own floor); the flag is refused outside (8, 64) and with the NumPy tracker,
+    where a preset's level is dropped instead of refused."""
+    assert _cetracker_main(monkeypatch, tmp_path, ["--approx-preset", "fast"])["lane_floor"] == 8
+    assert _cetracker_main(monkeypatch, tmp_path, ["--approx", "lane_floor=floor8"])["lane_floor"] == 8
+    assert _cetracker_main(monkeypatch, tmp_path, ["--lane-floor", "8"])["lane_floor"] == 8
+    assert _cetracker_main(monkeypatch, tmp_path, ["--lane-floor", "64"])["lane_floor"] is None
+    for extra in (["--lane-floor", "16"], ["--tracker", "numpy", "--lane-floor", "8"]):
+        with pytest.raises(SystemExit):
+            _cetracker_main(monkeypatch, tmp_path, extra)
+    reached = []
+
+    def numpy_cechain(*args, **kw):
+        reached.append(True)
+        raise Reached
+    monkeypatch.setattr(H, "run_cechain", numpy_cechain)
+    assert _cetracker_main(monkeypatch, tmp_path, ["--tracker", "numpy", "--approx", "lane_floor=floor8"]) == {}
+    assert reached
+
+
+def test_device_chain_refuses_a_lane_floor_that_is_not_a_power_of_two():
+    pytest.importorskip("jax")
+    for bad in (0, 3, 12, 8.0, True, "8"):
+        with pytest.raises(ValueError, match="lane_floor"):
+            H.DeviceChain("o", ["m"], "g", lane_floor=bad)
+
+
+def test_device_chain_lane_floor_reaches_the_ce_and_tracker_transports(monkeypatch):
+    """The default passes no min_bucket (each transport's own floor: bit-identical to the chain without the option);
+    lane_floor=8 passes min_bucket=8 to the CE-chain and tracker transports (the albedo calls take the same dict)."""
+    jnp = pytest.importorskip("jax.numpy")
+    from types import SimpleNamespace
+    from beamfastsim import cechain_jax
+    from trkfastsim.sim import fieldsteps_jax as FJ
+    calls = []
+
+    def ce(*args, **kw):
+        calls.append(("ce", kw.get("min_bucket", "default")))
+        n = len(args[4])
+        return SimpleNamespace(fate=jnp.full(n, H.cechain.PLANE), T=jnp.full(n, 100.0), u=jnp.ones((n, 3)),
+                               x=jnp.zeros((n, 3)), t=jnp.zeros(n))
+
+    def trk(*args, **kw):
+        calls.append(("trk", kw.get("min_bucket", "default")))
+        return SimpleNamespace(steps={"valid": jnp.ones((len(args[2]), 2), bool)})
+    monkeypatch.setattr(cechain_jax, "transport", ce)
+    monkeypatch.setattr(FJ, "transport", trk)
+    monkeypatch.setattr(H, "dts_rows", lambda steps: None)
+    births = tuple(np.ones((3, 3)) if i < 2 else np.ones(3) for i in range(4))
+    for floor, want in ((None, "default"), (8, 8)):
+        ch = object.__new__(H.DeviceChain)
+        ch.__dict__.update(cg=None, maps=None, dt=np.dtype("float64"), lanes=None, ce_unroll=True, ce_shrink=2,
+                           nrow=None, trk=None, alb=None, dl=None, _mb={} if floor is None else {"min_bucket": floor})
+        calls.clear()
+        ch.transport(births, 1)
+        assert calls == [("ce", want), ("trk", want)]
 
 
 def test_cetracker_fast_preset_turns_the_albedo_off(monkeypatch, tmp_path):
@@ -155,7 +215,7 @@ def test_bench_run_forwards_levels_to_the_device_chain(monkeypatch):
     kw = BA.W2.select("fast").apply_kwargs({"offline_root": "o"})
     with pytest.raises(Reached):
         H.bench_run(({"x": np.zeros(1)}, 1), **kw)
-    assert seen == {"offline_root": "o", "albedo": None, "eloss_rounds": 16}
+    assert seen == {"offline_root": "o", "albedo": None, "eloss_rounds": 16, "lane_floor": 8}
     seen.clear()
     monkeypatch.setattr(H, "_CHAIN", {})
     kw = BA.W2.select("fidelity").apply_kwargs({"offline_root": "o", "response": "default"})
@@ -255,7 +315,8 @@ def test_records_are_json_and_list_the_fixed_approximations():
             r = w.select(preset).record()
             json.dumps(r)
             assert r["fixed"] == sorted(w.fixed)
-    assert BA.W2.select("fidelity").record()["no_stock_path"] == ["calo_albedo", "eloss_poisson_rounds", "rpc_legs",
+    assert BA.W2.select("fidelity").record()["no_stock_path"] == ["calo_albedo", "eloss_poisson_rounds", "lane_floor",
+                                                              "rpc_legs",
                                                               "straw_wall", "tracker_rows"]
 
 
