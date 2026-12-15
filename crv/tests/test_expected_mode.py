@@ -31,9 +31,9 @@ def _table(seed=0):
     zc = 0.5 * (edges["z"][1:] + edges["z"][:-1])
     D, E = 40, 3
 
-    def tab(shape, p0):
+    def tab(shape, p0, zax):
         n = int(np.prod(shape))
-        z = np.broadcast_to(zc, shape).ravel()                   # z is the fastest axis of every table
+        z = np.broadcast_to(zc.reshape([-1 if i == zax else 1 for i in range(len(shape))]), shape).ravel()
         d = z + HALF_LENGTH
         prob = p0 * np.exp(-d / ATT_MM) * rng.uniform(0.8, 1.2, n)
         j = np.arange(D)
@@ -44,8 +44,10 @@ def _table(seed=0):
         return lookup.Table(prob.astype(np.float32), w, w.sum(1, dtype=np.int32), e, e.sum(1, dtype=np.int32))
 
     nx, ny, nz = 4, 8, 20
-    T = {"scint": tab((nx, ny, nz), 0.004), "ckscint": tab((nx, ny, nz, 3), 0.004),
-         "ckfiber": tab((3, 4, 3, 3, nz), 0.02)}
+    # bin order as arrivals.ORDER (slowest first): scint (x, y, z), ckscint (x, y, z, beta), ckfiber (beta, theta, phi,
+    # r, z)
+    T = {"scint": tab((nx, ny, nz), 0.004, 2), "ckscint": tab((nx, ny, nz, 3), 0.004, 2),
+         "ckfiber": tab((3, 4, 3, 3, nz), 0.02, 4)}
     return lookup.LookupTable("LookupTable_synth", (6, 0), 0, 9.64, 25.42, HALF_LENGTH, 26.0, 2.0, 1.0, 0.7, 1.75,
                               0.126, 0.0, np.array([[0.5, 0], [1, 20.0]]), np.array([[0.5, 0], [1, 20.0]]), edges, T)
 
