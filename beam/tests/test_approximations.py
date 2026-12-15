@@ -153,8 +153,8 @@ def test_device_chain_lane_floor_reaches_the_ce_and_tracker_transports(monkeypat
     lane_floor=8 passes min_bucket=8 to the CE-chain and tracker transports."""
     jnp = pytest.importorskip("jax.numpy")
     from types import SimpleNamespace
+    FJ = pytest.importorskip("trkfastsim.sim.fieldsteps_jax")  # the beam-only suite has no tracker package
     from beamfastsim import cechain_jax
-    from trkfastsim.sim import fieldsteps_jax as FJ
     calls = []
 
     def ce(*args, **kw):
@@ -187,7 +187,8 @@ def test_device_chain_lane_floor_reaches_the_albedo_transports(monkeypatch, posi
     from collections import namedtuple
     from types import SimpleNamespace
     import jax
-    from trkfastsim.sim import albedo as AL, fieldsteps_jax as FJ
+    FJ = pytest.importorskip("trkfastsim.sim.fieldsteps_jax")  # the beam-only suite has no tracker package
+    AL = pytest.importorskip("trkfastsim.sim.albedo")
     n = 4
     Res = namedtuple("Res", "steps final")
     calls = []
