@@ -362,7 +362,8 @@ def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.
     full simulation). ``caps.steps`` bounds the drawn steps. The result has the layout of
     :func:`device_chain.make_chain` plus ``edge`` (per entrant) and the stats :data:`STAT_NAMES`.
     ``digi_response``, ``truth`` and ``arrays`` (values of the traced response arrays,
-    :data:`device_chain.TRACED_RESPONSE`) as :func:`device_chain.make_chain`. The library arrays and the traced
+    :data:`device_chain.TRACED_RESPONSE`; with the parametric hit response only
+    :data:`device_chain.PARAMETRIC_RESPONSE`) as :func:`device_chain.make_chain`. The library arrays and the traced
     response arrays are arguments of the jitted call, not constants, so a full-size library (about a million steps)
     compiles quickly and other response values reuse the compiled program. The returned function's ``jitted``
     attribute is that program, called as ``jitted(library arrays, response arrays, q, t, key, uniform, g4)``, and
@@ -374,6 +375,7 @@ def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.
     if lib.meta.get("library") != "entrants":
         raise ValueError("make_entrant_chain needs a library packed by pack_entrants")
     table = dc._digi_table(digi_response)
+    accepted = dc.PARAMETRIC_RESPONSE if table is not None else dc.TRACED_RESPONSE
     B, nc = caps.events, resp.n_crystals
 
     def chain(arrays, rarrays, q, t, key, uniform, g4):
@@ -444,7 +446,8 @@ def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.
     default = dc.response_arrays(resp)
 
     def call(q, t, key, uniform=None, g4=None, *, arrays=None):
-        return jitted(lib_arrays, dc.response_arrays(resp, arrays) if arrays else default, q, t, key, uniform, g4)
+        rarrays = dc.response_arrays(resp, arrays, accepted) if arrays else default
+        return jitted(lib_arrays, rarrays, q, t, key, uniform, g4)
 
     call.jitted, call.fun = jitted, chain
     return call

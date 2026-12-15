@@ -30,7 +30,8 @@ device-loop setting (``mu2efastsim.devloops``). JAX x64 must be enabled by the c
 The floating-point response arrays (:data:`TRACED_RESPONSE`: light yields, LRU slopes, ADC scales, noise, pulse,
 propagation table, crystal positions) are arguments of the jitted chains, not compile-time constants: a chain built
 once takes other values of them (``arrays=``, :func:`response_arrays`) without recompiling, and the hit energies
-are differentiable with respect to ``adc2mev``. The rest of :class:`DeviceResponse` (configurations, the pulse
+are differentiable with respect to ``adc2mev`` (waveform response; the parametric hit response reads and accepts
+only :data:`PARAMETRIC_RESPONSE`). The rest of :class:`DeviceResponse` (configurations, the pulse
 template of the fit, integer and boolean tables, sizes) stays static.
 """
 from __future__ import annotations
@@ -49,7 +50,8 @@ from .showers.library import Binning, cells, frame
 from .templatefit import FitConfig
 
 __all__ = ["Caps", "COMPILER_OPTIONS", "pack_library", "pack_response", "make_chain", "make_steps_chain", "run",
-           "entries_batch", "steps_batch", "flat_clusters", "OVERFLOW_NAMES", "TRACED_RESPONSE", "response_arrays"]
+           "entries_batch", "steps_batch", "flat_clusters", "OVERFLOW_NAMES", "TRACED_RESPONSE", "PARAMETRIC_RESPONSE",
+           "response_arrays"]
 
 OVERFLOW_NAMES = ("steps", "photoelectrons", "rows", "outliers", "digis", "digi_length", "hits", "event_hits",
                   "main_rounds", "split_rounds", "refits", "fit_buckets")
@@ -304,18 +306,28 @@ def pack_response(sim, pulse: PulseCache, noise_wf, table: PropagationTable, geo
 # Static (compile-time) by design: ``dz`` (a Python float, the travel table's depth step), ``disk`` (int crystal disk)
 # and ``neighbors`` (bool adjacency), which index and mask but carry no tunable value, and every non-array field
 # (configurations, the PulseCache template of the fit, noise_size and n_crystals, which set shapes).
+# Coupled values: a replacement changes only its own entry, so keep these consistent when replacing one of them:
+#   pulse_vec (the waveform builder's pulse) and the static fit template ``resp.pulse``: a new pulse shape needs a new
+#   pack_response; ``pedestal`` is derived from ``noise`` by pack_response (digi.noise_pedestal); ``position`` places
+#   hits for clustering only, while make_chain places library steps by the library's own crystal centres.
 TRACED_RESPONSE = ("lru", "yields", "adc_per_pe", "adc2mev", "noise", "pulse_vec", "pedestal", "cdf", "times",
                    "position", "front_face")
+# The traced arrays the parametric hit response (digi_response "parametric" or a table: param_hits + clusters) reads;
+# the others (yields, ADC scales, noise, pulse, travel table) belong to the waveform response, so a chain built with
+# a parametric table refuses them in ``arrays=`` instead of ignoring them.
+PARAMETRIC_RESPONSE = ("lru", "position", "front_face")
 
 
-def response_arrays(resp: DeviceResponse, arrays=None):
+def response_arrays(resp: DeviceResponse, arrays=None, accepted=TRACED_RESPONSE):
     """The traced response arrays a chain is called with: ``resp.arrays``' :data:`TRACED_RESPONSE` entries, each
     replaced by ``arrays[key]`` where given.
 
     A replacement is cast to the packed array's dtype and must have its shape (the compiled program is keyed on both,
     so the same chain runs it without recompiling). Keys outside :data:`TRACED_RESPONSE` (the static ``dz``, ``disk``,
     ``neighbors``, or a misspelt name) are refused with ValueError: change those with a new :func:`pack_response` and
-    a new chain. For ``jax.grad`` and the other transformations call the chain's ``fun`` (:func:`make_chain`) with
+    a new chain. ``accepted`` narrows the keys a chain takes to those it reads (:data:`PARAMETRIC_RESPONSE` for the
+    parametric hit response); other traced keys are refused with ValueError rather than silently ignored. For
+    ``jax.grad`` and the other transformations call the chain's ``fun`` (:func:`make_chain`) with
     this dict, with traced entries, under a top-level jit."""
     import jax.numpy as jnp
     out = {k: resp.arrays[k] for k in TRACED_RESPONSE}
@@ -325,6 +337,11 @@ def response_arrays(resp: DeviceResponse, arrays=None):
     if bad:
         raise ValueError(f"arrays: {bad} are not traced response arrays (accepted: {', '.join(TRACED_RESPONSE)}); "
                          "static entries need a new pack_response and chain")
+    unread = sorted(set(arrays) - set(accepted))
+    if unread:
+        raise ValueError(f"arrays: {unread} are not read by this chain's response (it reads {', '.join(accepted)}); "
+                         "the parametric hit response has no photoelectron, ADC, noise, pulse or travel-time stage: "
+                         "build the chain with digi_response='waveform' to vary them")
     for k, v in arrays.items():
         ref = out[k]
         v = jnp.asarray(v, ref.dtype)
@@ -1152,7 +1169,9 @@ def make_chain(lib: DeviceLibrary, resp: DeviceResponse, caps: Caps = Caps(), di
     ``{"yields": ..., "adc2mev": ...}``), each with the packed array's shape (cast to its dtype); the others keep
     ``resp``'s. The response arrays are arguments of the compiled program, so other values (a scan, a fit, a
     gradient with respect to them) reuse it without recompiling; omitted, the call is the default one (the same
-    results as passing ``resp.arrays``). Any other key raises ValueError (:func:`response_arrays`).
+    results as passing ``resp.arrays``). Any other key raises ValueError (:func:`response_arrays`). With the
+    parametric hit response (the default) only :data:`PARAMETRIC_RESPONSE` (lru, position, front_face) is read and
+    accepted; the other traced keys raise ValueError, and the adc2mev gradient needs ``digi_response="waveform"``.
     ``digi_response``: "parametric" (default, an approximation: hits drawn per crystal from the shipped table of
     :mod:`calofastsim.param_response`, :func:`param_hits`; no digis), a table name ("v1", "v2") or path, or
     "waveform" (photoelectrons, waveforms, digis and the template fit: the closer model of stock, the approximation's
@@ -1186,6 +1205,7 @@ def make_chain(lib: DeviceLibrary, resp: DeviceResponse, caps: Caps = Caps(), di
         hc = jnp.where(hits["ok"], hits["event"] * nc + hits["crystal"], B * nc)
         return dict(hits, etrue=e[hc], ttrue=tm[hc])
     table = _digi_table(digi_response)
+    accepted = PARAMETRIC_RESPONSE if table is not None else TRACED_RESPONSE
 
     def chain(arrays, q, t, key, uniform):
         rs = _with_arrays(resp, arrays)     # the response with its traced arrays (the call's arguments)
@@ -1229,7 +1249,7 @@ def make_chain(lib: DeviceLibrary, resp: DeviceResponse, caps: Caps = Caps(), di
     default = response_arrays(resp)
 
     def call(q, t, key, uniform=None, *, arrays=None):
-        return jitted(response_arrays(resp, arrays) if arrays else default, q, t, key, uniform)
+        return jitted(response_arrays(resp, arrays, accepted) if arrays else default, q, t, key, uniform)
 
     call.jitted, call.fun = jitted, chain
     return call
@@ -1251,6 +1271,7 @@ def make_steps_chain(resp: DeviceResponse, caps: Caps = Caps(), digi_response="p
     if not jax.config.x64_enabled:
         raise ValueError("the device chain requires caller-enabled JAX x64")
     table = _digi_table(digi_response)
+    accepted = PARAMETRIC_RESPONSE if table is not None else TRACED_RESPONSE
 
     def chain(arrays, steps, t, key, uniform):
         rs = _with_arrays(resp, arrays)     # the response with its traced arrays (the call's arguments)
@@ -1293,7 +1314,7 @@ def make_steps_chain(resp: DeviceResponse, caps: Caps = Caps(), digi_response="p
     default = response_arrays(resp)
 
     def call(steps, t, key, uniform=None, *, arrays=None):
-        return jitted(response_arrays(resp, arrays) if arrays else default, steps, t, key, uniform)
+        return jitted(response_arrays(resp, arrays, accepted) if arrays else default, steps, t, key, uniform)
 
     call.jitted, call.fun = jitted, chain
     return call

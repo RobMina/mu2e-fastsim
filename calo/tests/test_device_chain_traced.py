@@ -147,3 +147,25 @@ def test_cluster_energy_gradient_with_respect_to_adc2mev():
     np.testing.assert_allclose(float(np.dot(np.asarray(a0), g)), value, rtol=1e-5)
     digi_sipms = np.unique(np.asarray(steps["crystal"])[np.asarray(steps["crystal"]) >= 0])
     assert set(np.flatnonzero(g) // 2) <= set(digi_sipms.tolist())
+
+
+def test_parametric_chain_takes_only_the_arrays_it_reads():
+    """The parametric hit response (the default) reads lru, position and front_face only: the waveform-response keys
+    (yields, ADC scales, noise, pulse, travel table) are refused instead of ignored, before anything compiles, and an
+    LRU replacement runs on the one compiled program and changes the hit energies."""
+    resp, steps, t = _setup()
+    chain = dc.make_steps_chain(resp, CAPS, shape=True)
+    for bad in ({"adc2mev": resp.arrays["adc2mev"]}, {"yields": resp.arrays["yields"]},
+                {"lru": resp.arrays["lru"], "noise": resp.arrays["noise"]}):
+        with pytest.raises(ValueError, match="not read by this chain"):
+            chain(steps, t, KEY, arrays=bad)
+    assert chain.jitted._cache_size() == 0
+    assert set(dc.PARAMETRIC_RESPONSE) < set(dc.TRACED_RESPONSE)
+    base = _host(chain(steps, t, KEY))
+    same = _host(chain(steps, t, KEY, arrays={"lru": resp.arrays["lru"]}))
+    flat = _host(chain(steps, t, KEY, arrays={"lru": np.zeros_like(resp.arrays["lru"])}))
+    assert chain.jitted._cache_size() == 1
+    ok = base["hits"]["ok"]
+    assert ok.sum() > 0
+    np.testing.assert_array_equal(same["hits"]["e"], base["hits"]["e"])
+    assert not np.allclose(flat["hits"]["e"][ok], base["hits"]["e"][ok])

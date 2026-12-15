@@ -571,3 +571,40 @@ def test_w7_arm_writes_the_scoring_clusters(tmp_path, monkeypatch):
     # the cell rule on request
     s = w7_arm.main([str(tmp_path / "cell")] + args + ["--any-library", "--selection", "cell"])
     assert s["stats"]["draws"] == 6 and s["stats"]["far"] == 0 and s["settings"]["selection"] == "cell"
+
+
+def test_entrant_chain_traced_response(library):
+    """The entrant chain takes the traced response arrays: the parametric chain refuses the waveform-response keys,
+    and on the waveform chain the summed cluster energy is differentiable with respect to adc2mev (homogeneous of
+    degree one in it: the gradient contracted with adc2mev equals the energy), the forward pass equal to the plain
+    call."""
+    pos, disk = _grid()
+    resp = dc.pack_response(_sim(len(disk)), _pulse(), np.random.default_rng(2).normal(12.0, 1.0, 20000),
+                            PropagationTable(np.array([[0.5, 1.0]], np.float32), np.array([0.5, 1.5], np.float32),
+                                             np.float32(400.0)), _geom(pos, disk))
+    lib = ec.pack_entrants(library)
+    query = _queries(40, seed=9)
+    query["pdg"][:] = 11
+    caps = dc.Caps(events=32, steps=2048, photoelectrons=1 << 19, rows=1024, digis=1024, digi_length=96,
+                   hits=1024, event_hits=48, rounds=6)
+    q, t = ec.entrants_batch(dict(query, event=np.arange(40) // 2), _timing(20), 64, caps.events)
+    key = jax.random.PRNGKey(7)
+    param = ec.make_entrant_chain(lib, resp, caps)
+    with pytest.raises(ValueError, match="not read by this chain"):
+        param(q, t, key, arrays={"adc2mev": resp.arrays["adc2mev"]})
+    chain = ec.make_entrant_chain(lib, resp, caps, digi_response="waveform")
+    qd, td = jax.tree_util.tree_map(jnp.asarray, (q, t))
+    full = dc.response_arrays(resp)
+    a0 = full["adc2mev"]
+
+    def energy(cl):
+        return jnp.sum(jnp.where(cl["valid"], cl["energy"], 0.0))
+
+    def total(a):
+        return energy(chain.fun(lib.arrays, dict(full, adc2mev=a), qd, td, key, None, None)["clusters"])
+
+    value, g = jax.jit(jax.value_and_grad(total), compiler_options=dc.COMPILER_OPTIONS)(a0)
+    value, g = float(value), np.asarray(g)
+    assert value > 0 and np.all(np.isfinite(g)) and np.any(g > 0)
+    np.testing.assert_allclose(value, float(energy(chain(qd, td, key)["clusters"])), rtol=1e-12)
+    np.testing.assert_allclose(float(np.dot(np.asarray(a0), g)), value, rtol=1e-5)
