@@ -182,7 +182,8 @@ def test_full_gather_bucket_defers_lanes(monkeypatch):
 def test_lane_layout_changes_no_particle(monkeypatch, dtype):
     """Every particle draws from its own key and step count: the pool size, the compaction floor, a gathered material
     bucket and a small shortening bucket (both with waits) leave each particle's fate, steps, path, end point and
-    momentum as with every lane in one pool. Muons and pions (decays in flight) through an aluminium slab."""
+    momentum as with every lane in one pool (float64 exactly; float32 on at least 98% of lanes, as its roundoff can
+    move a step boundary). Muons and pions (decays in flight) through an aluminium slab."""
     monkeypatch.setattr(dev, "GATHER_FLOOR", 8)
     settings = dev.Settings(step_mm=7.0, material_step_mm=0.5)
     n = 600                                         # ~420 pions: about 15 decay in flight in either dtype
@@ -207,14 +208,20 @@ def test_lane_layout_changes_no_particle(monkeypatch, dtype):
     fate = np.asarray(ref.fate)
     assert np.any(fate == dev.RANGEOUT) and np.any(fate == dev.DS) and np.any(np.asarray(ref.decayed))
     assert np.sum(np.asarray(out["buckets"].waits)) > 0
-    tol = 1e-9 if dtype == "float64" else 1e-3
     for name, o in out.items():
-        np.testing.assert_array_equal(np.asarray(o.fate), fate, err_msg=name)
-        np.testing.assert_array_equal(np.asarray(o.steps), np.asarray(ref.steps), err_msg=name)
-        np.testing.assert_array_equal(np.asarray(o.pdg), np.asarray(ref.pdg), err_msg=name)
+        same = np.ones(n, bool)
+        if dtype == "float32":
+            # float32 roundoff differs between the differently shaped programs and can move a step boundary by one
+            # step on a rare lane (its later draws then differ); float64 is exact
+            same = (np.asarray(o.fate) == fate) & (np.asarray(o.steps) == np.asarray(ref.steps))
+            assert same.mean() >= 0.98, (name, same.mean())
+        np.testing.assert_array_equal(np.asarray(o.fate)[same], fate[same], err_msg=name)
+        np.testing.assert_array_equal(np.asarray(o.steps)[same], np.asarray(ref.steps)[same], err_msg=name)
+        np.testing.assert_array_equal(np.asarray(o.pdg)[same], np.asarray(ref.pdg)[same], err_msg=name)
+        tol = 1e-9 if dtype == "float64" else 1e-3
         for f in ("path", "x", "p", "t"):
-            np.testing.assert_allclose(np.asarray(getattr(o, f)), np.asarray(getattr(ref, f)), rtol=0, atol=tol,
-                                       err_msg=f"{name} {f}")
+            np.testing.assert_allclose(np.asarray(getattr(o, f))[same], np.asarray(getattr(ref, f))[same], rtol=0,
+                                       atol=tol, err_msg=f"{name} {f}")
 
 
 def test_particle_keys_follow_the_index():
