@@ -344,6 +344,46 @@ def test_tail_layout_step_equals_the_default_to_rounding(geometry, monkeypatch):
     assert dev.tail_layout() == dev.Layout(0.0, None)
 
 
+def test_layout_shrink_levels_and_material_fraction_match_the_module_settings(geometry, monkeypatch):
+    """Layout.shrink_levels and Layout.material_fraction (the tail chunk's TSDEV_TAIL_SHRINK_LEVELS and
+    TSDEV_TAIL_MATERIAL_FRACTION) give the same step, bit for bit, as the module-wide settings they override."""
+    g = dev.DeviceGeometry(geometry)
+    monkeypatch.setattr(dev, "GATHER_FLOOR", 4)
+    rng = np.random.default_rng(7)
+    n = 1024
+    lo = np.array([-500.0, -400.0, geometry.z_start])
+    hi = np.array([4500.0, 400.0, geometry.z_end])
+    st = dev.ts_initial(rng.uniform(lo, hi, (n, 3)), rng.normal(0, 20, (n, 3)) + np.array([0, 0, 60.0]), np.zeros(n),
+                        np.where(rng.random(n) < 0.5, 13, -211), len(g.names), jax.random.PRNGKey(3))
+    s = dev.Settings(step_mm=40.0)
+
+    def step(lay):
+        return jax.jit(dev.make_ts_step(Zero(), g, s, lay))(jax.random.PRNGKey(4), st)
+
+    by_layout = step(dev.Layout(shrink_levels=(), material_fraction=0.0))
+    monkeypatch.setattr(dev, "SHRINK_LEVELS", ())
+    monkeypatch.setattr(dev, "MATERIAL_FRACTION", 0.0)
+    by_module = step(dev.Layout())
+    for f in by_module._fields:
+        np.testing.assert_array_equal(np.asarray(getattr(by_layout, f)), np.asarray(getattr(by_module, f)), err_msg=f)
+    assert np.asarray(by_module.mpath).any()
+
+
+def test_tail_layout_env(monkeypatch):
+    """TSDEV_TAIL_SHRINK_LEVELS ("" for every lane) and TSDEV_TAIL_MATERIAL_FRACTION parse into the tail layout."""
+    monkeypatch.setenv("TSDEV_TAIL_SHRINK_LEVELS", "")
+    monkeypatch.setenv("TSDEV_TAIL_MATERIAL_FRACTION", "0")
+    assert dev._levels_env("TSDEV_TAIL_SHRINK_LEVELS") == ()
+    assert dev._float_env("TSDEV_TAIL_MATERIAL_FRACTION") == 0.0
+    monkeypatch.setenv("TSDEV_TAIL_SHRINK_LEVELS", "0.5,0.25")
+    assert dev._levels_env("TSDEV_TAIL_SHRINK_LEVELS") == (0.5, 0.25)
+    monkeypatch.delenv("TSDEV_TAIL_SHRINK_LEVELS")
+    assert dev._levels_env("TSDEV_TAIL_SHRINK_LEVELS") is None
+    monkeypatch.setattr(dev, "TAIL_SHRINK_LEVELS", ())
+    monkeypatch.setattr(dev, "TAIL_MATERIAL_FRACTION", 0.0)
+    assert dev.tail_layout() == dev.Layout(0.0, None, (), 0.0)
+
+
 def test_cache_every_compile_only_with_a_cache_dir(monkeypatch, tmp_path):
     keep = (jax.config.jax_compilation_cache_dir, jax.config.jax_persistent_cache_min_compile_time_secs,
             jax.config.jax_persistent_cache_min_entry_size_bytes)

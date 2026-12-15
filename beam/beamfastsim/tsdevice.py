@@ -113,18 +113,38 @@ SOLID_FRACTION = float(os.environ.get("TSDEV_SOLID_FRACTION", 0.25))
 TAIL_LANES = int(os.environ.get("TSDEV_TAIL_LANES", 8192))
 
 
+def _levels_env(name):
+    v = os.environ.get(name)
+    return None if v is None else tuple(float(x) for x in v.split(",") if x)
+
+
+def _float_env(name):
+    v = os.environ.get(name)
+    return None if v is None else float(v)
+
+
+# the tail chunk's shrink-cascade levels and material bucket (TSDEV_TAIL_SHRINK_LEVELS: "" runs every round on every
+# lane; TSDEV_TAIL_MATERIAL_FRACTION: 0 runs the material slots on every lane); unset keeps the full-pool values
+TAIL_SHRINK_LEVELS = _levels_env("TSDEV_TAIL_SHRINK_LEVELS")
+TAIL_MATERIAL_FRACTION = _float_env("TSDEV_TAIL_MATERIAL_FRACTION")
+
+
 class Layout(NamedTuple):
-    """Gathered-bucket fractions of a step; None keeps the module default (SOLID_FRACTION, CROSS_FRACTION)."""
+    """Gathered-bucket settings of a step; None keeps the module default (SOLID_FRACTION, CROSS_FRACTION,
+    shrink_levels(), MATERIAL_FRACTION). shrink_levels () runs every shortening round on every lane."""
     solid_fraction: object = None
     cross_fraction: object = None
+    shrink_levels: object = None
+    material_fraction: object = None
 
 
 def tail_layout():
     """The drain-tail layout: generic-solid lengths on every lane, both dtypes (per step at 2,048 / 8,192 live lanes on
     an A100-80: float32 -12 % / -9 %, float64 -8 % / -4 %). The DS-plane step on every lane as well would save another
     5 % per float32 tail step but changes float32 results beyond rounding (the every-lane plane step rounds
-    differently), so it stays gathered."""
-    return Layout(0.0, None)
+    differently), so it stays gathered. TSDEV_TAIL_SHRINK_LEVELS and TSDEV_TAIL_MATERIAL_FRACTION set the tail's
+    shortening cascade and material bucket (unset: as at full pool)."""
+    return Layout(0.0, None, TAIL_SHRINK_LEVELS, TAIL_MATERIAL_FRACTION)
 # material-cap shortening cascade: bucket fraction per level (one round each, the last level runs the remaining
 # rounds). Sized from the measured pending share per level over full passes (with at least 1.3x margin): level 0
 # about 23 % of the lanes; level 1 under 1 % (in float64 since the 1e-3 margin; with 1e-6 it was about 19 %, hence
@@ -407,7 +427,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
             return tuple(a.at[idx].set(v, mode="drop") for a, v in zip(args, out)), done
 
         state = (h, xn, un, ok, cols)
-        levels = shrink_levels() or (1.0,)
+        levels = (shrink_levels() if layout.shrink_levels is None else tuple(layout.shrink_levels)) or (1.0,)
         deferred = jnp.zeros(n_lanes, bool)
         for level, frac in enumerate(levels):
             last = level == len(levels) - 1
@@ -523,8 +543,8 @@ def make_ts_step(field, geom, s, layout=Layout()):
             return newp, travelled, stopped, hist, mpath
 
         newp = un * pm[:, None]
-        km = n_lanes if MATERIAL_FRACTION <= 0 or not M else \
-            min(n_lanes, max(gather_floor(), int(np.ceil(n_lanes * MATERIAL_FRACTION))))
+        mfrac = MATERIAL_FRACTION if layout.material_fraction is None else layout.material_fraction
+        km = n_lanes if mfrac <= 0 or not M else min(n_lanes, max(gather_floor(), int(np.ceil(n_lanes * mfrac))))
         if km >= n_lanes:
             newp, travelled, stopped, hist, mpath = material(newp, cols, moving, mass, st.hist, st.mpath)
         else:
