@@ -30,7 +30,7 @@ def test_single_and_double_pulses(pulse):
     length = np.array([c[1] for c in cases])
     for i, (t, n, peaks) in enumerate(cases):
         samples[i, :n] = _digi(pulse, t, n, peaks, 12.0, rng)
-    fit = fit_digis(t0, samples, length, pulse, FitConfig())
+    fit = fit_digis(t0 // 5, samples, length, pulse, FitConfig())      # CaloDigi t0 in 5 ns ticks
     for i, (_, _, peaks) in enumerate(cases):
         amp = fit["amp"][i][fit["valid"][i]]
         tim = fit["peak_time"][i][fit["valid"][i]]
@@ -47,7 +47,7 @@ def test_single_and_double_pulses(pulse):
 @pytest.mark.slow
 def test_flat_digi_has_no_peak(pulse):
     samples = np.full((1, 30), 12, np.int64)
-    fit = fit_digis(np.array([500]), samples, np.array([30]), pulse)
+    fit = fit_digis(np.array([100]), samples, np.array([30]), pulse)
     assert not fit["valid"].any()
 
 
@@ -59,7 +59,7 @@ def test_truncated_digi_keeps_its_pulse(pulse, amp):
     peak = t0 + 5.0 * n - 4.0
     samples = np.zeros((1, 32), np.int64)
     samples[0, :n] = _digi(pulse, t0, n, [(amp, peak)], 11.0, rng, sigma=0.7)
-    fit = fit_digis(np.array([t0]), samples, np.array([n]), pulse, FitConfig())
+    fit = fit_digis(np.array([t0 // 5]), samples, np.array([n]), pulse, FitConfig())
     assert fit["valid"][0].sum() == 1
     a = fit["amp"][0][fit["valid"][0]][0]
     assert abs(a - amp) < 0.1 * amp
