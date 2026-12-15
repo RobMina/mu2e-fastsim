@@ -244,13 +244,51 @@ def test_lane_layout_changes_no_particle(monkeypatch, dtype):
             assert same.all(), name
         else:
             assert np.all(np.abs(o_steps - steps) <= 1) and (~same).mean() <= 0.01, (name, np.flatnonzero(~same))
-        # float32: a 1-ulp difference early in the slab grows toward the end of the range; measured worst cases over
-        # the 598 same-step particles: path 1.1e-3 mm, x 1.2e-2 mm, p 1.3e-3 MeV/c, t 1.9e-4 ns (bounds about 4x)
+        # float32: path within 64 ulps of the box diagonal (1418 mm; measured worst 8.6 ulps). x, p and t grow from
+        # a 1-ulp seed through the end of the range (measured worst 101 ulps of the diagonal, >= 176 ulps of the
+        # initial |p|, ~1e3 ulps of 1 ns): bounded at about 4x the measured 1.2e-2 mm, 1.3e-3 MeV/c and 1.9e-4 ns
         tol = dict.fromkeys(("path", "x", "p", "t"), 1e-9) if dtype == "float64" else \
-            dict(path=5e-3, x=5e-2, p=5e-3, t=1e-3)
+            dict(path=64 * float(np.spacing(np.float32(np.sqrt(2 * 1000.0 ** 2 + 100.0 ** 2)))), x=5e-2, p=5e-3,
+                 t=1e-3)
         for f in ("path", "x", "p", "t"):
             np.testing.assert_allclose(np.asarray(getattr(o, f))[same], np.asarray(getattr(ref, f))[same], rtol=0,
                                        atol=tol[f], err_msg=f"{name} {f}")
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_pion_decay_fires_on_the_step_its_decay_length_limits(monkeypatch, dtype):
+    """Pions in a field-free vacuum tube decay on the step that reaches their decay length (path = L, from the
+    initial proper lifetime), never one short step later: no executed step before the decay step had reached L."""
+    n = 1500                                        # decay lengths ~560-840 mm x lifetime: ~13% decay in 100 mm
+    rng = np.random.default_rng(5)
+    pz = rng.uniform(10.0, 15.0, n)
+    pdg = np.full(n, -211)
+    key = jax.random.PRNGKey(8)
+    log = {}
+
+    def record(lk, go, st):
+        go, pk, steps, path, dec = (np.asarray(a) for a in (go, st.key, st.steps, st.path, st.decayed))
+        for i in np.flatnonzero(go):
+            log.setdefault(tuple(pk[i]), {})[int(steps[i]) - 1] = (float(path[i]), bool(dec[i]))
+
+    monkeypatch.setattr(dev, "DRAW_TRACE", record)
+    with dev.precision_scope(dtype):
+        geom = Tube()
+        x = np.tile([-100.0, 0, 0], (n, 1))
+        p = np.stack([np.zeros(n), np.zeros(n), pz], 1)
+        st0 = dev.ts_initial(x, p, np.zeros(n), pdg, 0, jax.random.split(key)[0])
+        chunk = dev.make_ts_chunk(Zero(), geom, dev.Settings(step_mm=7.0), chunk=16)
+        out = dev.transport_ts(chunk, geom, x, p, np.zeros(n), pdg, key, min_bucket=64)
+        jax.effects_barrier()
+    decay_len = np.asarray(st0.remaining, np.float64) * pz * phys.C_MM_NS / phys.MPI
+    rel = 1e-9 if dtype == "float64" else 1e-4
+    decayed = np.flatnonzero(np.asarray(out.decayed).astype(bool))
+    assert len(decayed) >= 100
+    for i, k in ((i, tuple(np.asarray(out.key)[i])) for i in decayed):
+        tr = log[k]
+        c = min(c for c, (_, d) in tr.items() if d)
+        assert tr[c][0] == pytest.approx(decay_len[i], rel=rel), i
+        assert c == 0 or tr[c - 1][0] < decay_len[i] * (1 - rel), (i, tr[c - 1][0], decay_len[i])
 
 
 def test_particle_keys_follow_the_index():

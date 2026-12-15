@@ -582,7 +582,10 @@ def make_ts_step(field, geom, s, layout=Layout()):
         _, end_ok = field.evaluate(x)
         fate = jnp.where(go & moving & ~stopped & ~end_ok, FIELD_MISSING, fate)
         running = go & (fate == LIVE)
-        at_decay = running & (remaining <= 1e-9)
+        # a step its decay length limited ends at the decay. The remaining proper time after it is a difference of
+        # two numbers whose float32 roundoff is far above the 1e-9 ns threshold, so the threshold alone could add a
+        # spurious short step (whose draws the decay would then read); in float64 the threshold already fires there
+        at_decay = running & ((remaining <= 1e-9) | (actual >= decay_path))
         mu = at_decay & (jnp.abs(st.pdg) == 13)
         fate = jnp.where(mu, MU_DECAY, fate)
         pion = at_decay & ~mu
