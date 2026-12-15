@@ -365,7 +365,8 @@ def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.
     :data:`device_chain.TRACED_RESPONSE`) as :func:`device_chain.make_chain`. The library arrays and the traced
     response arrays are arguments of the jitted call, not constants, so a full-size library (about a million steps)
     compiles quickly and other response values reuse the compiled program. The returned function's ``jitted``
-    attribute is that program, called as ``jitted(library arrays, response arrays, q, t, key, uniform, g4)``."""
+    attribute is that program, called as ``jitted(library arrays, response arrays, q, t, key, uniform, g4)``, and
+    ``fun`` the function before the jit (for transformations, as :func:`device_chain.make_chain`)."""
     import jax
     import jax.numpy as jnp
     if not jax.config.x64_enabled:
@@ -445,7 +446,7 @@ def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.
     def call(q, t, key, uniform=None, g4=None, *, arrays=None):
         return jitted(lib_arrays, dc.response_arrays(resp, arrays) if arrays else default, q, t, key, uniform, g4)
 
-    call.jitted = jitted
+    call.jitted, call.fun = jitted, chain
     return call
 
 

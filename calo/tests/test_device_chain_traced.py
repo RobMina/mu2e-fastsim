@@ -131,15 +131,19 @@ def test_cluster_energy_gradient_with_respect_to_adc2mev():
     resp, steps, t = _setup(ReadoutConfig(pe_stat=False, travel=False), pbt_reco_sigma=0.0)
     chain = dc.make_steps_chain(resp, CAPS, digi_response="waveform")
     a0 = resp.arrays["adc2mev"]
+    full = dc.response_arrays(resp)
 
-    def total(a):
-        cl = chain(steps, t, KEY, arrays={"adc2mev": a})["clusters"]
+    def energy(cl):
         return jnp.sum(jnp.where(cl["valid"], cl["energy"], 0.0))
 
-    value, g = jax.value_and_grad(total)(a0)
+    def total(a):            # the chain's function before its jit, differentiated under one top-level jit
+        return energy(chain.fun(dict(full, adc2mev=a), steps, t, KEY, None)["clusters"])
+
+    value, g = jax.jit(jax.value_and_grad(total), compiler_options=dc.COMPILER_OPTIONS)(a0)
     value, g = float(value), np.asarray(g)
     assert value > 0 and np.all(np.isfinite(g)) and np.any(g > 0)
-    np.testing.assert_allclose(value, float(total(a0)), rtol=1e-12)   # the gradient's forward pass: the plain call
+    plain = float(energy(chain(steps, t, KEY)["clusters"]))
+    np.testing.assert_allclose(value, plain, rtol=1e-12)   # the gradient's forward pass: the plain call
     np.testing.assert_allclose(float(np.dot(np.asarray(a0), g)), value, rtol=1e-5)
     digi_sipms = np.unique(np.asarray(steps["crystal"])[np.asarray(steps["crystal"]) >= 0])
     assert set(np.flatnonzero(g) // 2) <= set(digi_sipms.tolist())

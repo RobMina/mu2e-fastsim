@@ -129,7 +129,8 @@ The floating-point response arrays (`dc.TRACED_RESPONSE`: `lru`, `yields`, `adc_
 `pulse_vec`, `pedestal`, `cdf`, `times`, `position`, `front_face`) are arguments of the compiled chain, not
 constants: `chain(q, t, key, arrays={"yields": y, "adc2mev": a})` runs other values (same shapes, cast to the packed
 dtypes) on the same compiled program, and the default call equals passing `resp.arrays`. The summed cluster energy
-has a gradient with respect to `adc2mev` (`jax.grad` through the waveform chain); photoelectron counts, ADC samples
+has a gradient with respect to `adc2mev` (`jax.grad` of the chain's `fun`, the function before the jit, under a
+top-level `jax.jit(..., compiler_options=dc.COMPILER_OPTIONS)`); photoelectron counts, ADC samples
 and digis are integers, so no gradient reaches the yields. The travel table's `dz`, the integer `disk` and boolean
 `neighbors` tables, the configurations and the template fit's pulse stay static; other keys are refused. The
 chain's `jitted` attribute is the compiled program (`jitted._cache_size()` for compile checks).

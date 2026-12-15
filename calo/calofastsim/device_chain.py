@@ -313,9 +313,10 @@ def response_arrays(resp: DeviceResponse, arrays=None):
     replaced by ``arrays[key]`` where given.
 
     A replacement is cast to the packed array's dtype and must have its shape (the compiled program is keyed on both,
-    so the same chain runs it without recompiling); it may be a JAX tracer (``jax.grad``, ``jax.jvp``, ``jax.vmap``
-    of a wrapper). Keys outside :data:`TRACED_RESPONSE` (the static ``dz``, ``disk``, ``neighbors``, or a misspelt
-    name) are refused with ValueError: change those with a new :func:`pack_response` and a new chain."""
+    so the same chain runs it without recompiling). Keys outside :data:`TRACED_RESPONSE` (the static ``dz``, ``disk``,
+    ``neighbors``, or a misspelt name) are refused with ValueError: change those with a new :func:`pack_response` and
+    a new chain. For ``jax.grad`` and the other transformations call the chain's ``fun`` (:func:`make_chain`) with
+    this dict, with traced entries, under a top-level jit."""
     import jax.numpy as jnp
     out = {k: resp.arrays[k] for k in TRACED_RESPONSE}
     if not arrays:
@@ -1162,7 +1163,10 @@ def make_chain(lib: DeviceLibrary, resp: DeviceResponse, caps: Caps = Caps(), di
     ``shape`` (opt-in) adds per cluster ``seed_energy``, ``mxx``, ``myy``, ``mxy`` (:func:`clusters`) and the
     result key ``hits`` (flat ``e``, ``event``, ``ok`` of the reconstructed hits); the other outputs are unchanged.
     The returned function's ``jitted`` attribute is the jitted program, called as ``jitted(arrays, q, timing, key,
-    uniform)`` with the full :func:`response_arrays` dict (for compile-cache checks).
+    uniform)`` with the full :func:`response_arrays` dict (for compile-cache checks), and ``fun`` the same function
+    before the jit: compose it with ``jax.grad`` / ``jax.jvp`` / ``jax.vmap`` under a top-level
+    ``jax.jit(..., compiler_options=COMPILER_OPTIONS)`` of one's own (a jit with compiler options, as ``jitted``, cannot
+    be nested inside another transformation's trace).
     """
     import jax
     import jax.numpy as jnp
@@ -1227,7 +1231,7 @@ def make_chain(lib: DeviceLibrary, resp: DeviceResponse, caps: Caps = Caps(), di
     def call(q, t, key, uniform=None, *, arrays=None):
         return jitted(response_arrays(resp, arrays) if arrays else default, q, t, key, uniform)
 
-    call.jitted = jitted
+    call.jitted, call.fun = jitted, chain
     return call
 
 
@@ -1239,7 +1243,8 @@ def make_steps_chain(resp: DeviceResponse, caps: Caps = Caps(), digi_response="p
     ``energy_birks``, ``time``, ``z_local``; same result layout as :func:`make_chain`. ``digi_response`` as
     :func:`make_chain` (the default "parametric" draws hits per crystal: steps -> hits + clusters, no digis;
     "waveform" makes digis). ``shape``, ``arrays`` (the traced response arrays, :data:`TRACED_RESPONSE`) and the
-    ``jitted`` attribute as :func:`make_chain`; ``uniform`` is unused (the signature of :func:`make_chain`).
+    ``jitted`` and ``fun`` attributes as :func:`make_chain`; ``uniform`` is unused (the signature of
+    :func:`make_chain`).
     """
     import jax
     import jax.numpy as jnp
@@ -1290,7 +1295,7 @@ def make_steps_chain(resp: DeviceResponse, caps: Caps = Caps(), digi_response="p
     def call(steps, t, key, uniform=None, *, arrays=None):
         return jitted(response_arrays(resp, arrays) if arrays else default, steps, t, key, uniform)
 
-    call.jitted = jitted
+    call.jitted, call.fun = jitted, chain
     return call
 
 
