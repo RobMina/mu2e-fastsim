@@ -44,7 +44,8 @@ def cmd_record(a):
 def cmd_trigger(a):
     from . import trigger
     path, meta = trigger.run(a.digis, a.out, menu=a.menu, conditions=a.conditions, tc_mva=a.tc_mva,
-                             response=a.response, precision=a.precision, block=a.block, spill=a.spill, pbt=a.pbt)
+                             response=a.response, precision=a.precision, block=a.block, spill=a.spill, pbt=a.pbt,
+                             exact_apr=a.exact_apr)
     print(json.dumps(dict(path=str(path), **{k: meta[k] for k in ("events", "wall_s", "precision")},
                           paths=len(meta["paths"]))))
 
@@ -241,6 +242,9 @@ def main(argv=None):
                         "which replaces the response layer; ce (the binned CE/DIO response) for decisions used "
                         "without the table (assemble --trigger-cal none)")
     t.add_argument("--precision", default="float64", choices=("float32", "float64"))
+    t.add_argument("--exact-apr", action="store_true",
+                   help="the exact apr helix finder with TZClusterFinder and DeltaFinder (needed for menus that set the "
+                        "Run 1A AgnosticHelixFinder options)")
     t.add_argument("--block", type=int, default=1024)
     t.add_argument("--spill", type=int, default=1, help="EventWindowMarker spill type (1 on-spill)")
     t.add_argument("--pbt", type=float, default=None,

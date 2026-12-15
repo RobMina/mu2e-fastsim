@@ -27,8 +27,10 @@ TRIGGER = "centuple_trigger.npz"
 
 
 def decide(digis_path, menu, conditions, tc_mva, response="none", precision="float64", block=1024, spill=1,
-           conditions_tree="w8ph", pbt=None):
-    """Decisions {path: bool[n]} for every event of a record's digis file, and the meta record."""
+           conditions_tree="w8ph", pbt=None, exact_apr=False):
+    """Decisions {path: bool[n]} for every event of a record's digis file, and the meta record. exact_apr: the exact
+    apr helix finder with its TZClusterFinder and DeltaFinder inputs (needed for menus that set the Run 1A finder
+    options)."""
     from trigger.device import chain as C, digis as D, menu as M, response as RS, run as R
     f = np.load(digis_path)
     run, sub, evn = (np.asarray(f[k], np.int64) for k in ("run", "subrun", "event"))
@@ -36,7 +38,8 @@ def decide(digis_path, menu, conditions, tc_mva, response="none", precision="flo
     dg = {k: f[k] for k in ("ev", "sid", "tdc", "tot", "pmp")}
     cfg = M.parse_fcl(Path(menu).read_text())
     resp = RS.load(response)
-    tc = C.Chain(cfg, R.conditions(conditions, conditions_tree), tc_mva, response=resp, precision=precision)
+    tc = C.Chain(cfg, R.conditions(conditions, conditions_tree), tc_mva, response=resp, precision=precision,
+                 deltafinder=exact_apr, tz=exact_apr, apr_helix=exact_apr)
     tic = time.perf_counter()
     decs, auxs = [], []
     if pbt is not None:

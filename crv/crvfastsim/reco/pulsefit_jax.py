@@ -9,12 +9,13 @@ Every step mirrors pulsefit.py (which mirrors Offline MakeCrvRecoPulses), in the
   fit window: masked gathers instead of the stepwise monotonic walk
   (both, with the near-threshold test, Gumbel shape and std::round, from scintfibrefastsim.backends.pulses_jax)
   fit: fixed-iteration Levenberg-Marquardt in Minuit's sine-mapped coordinates, then Gauss-Newton polish steps
-  failed-fit rule, fallback values, rounded subtraction, failure propagation
+  failed-fit rule, fallback values, rounded subtraction (with the ringing artifact of Offline v13_52_00, SimJob
+  MDC2025bj, while no fit failed and remove_ringing_artifacts is set), failure propagation, the reflected-pulse flag
 Outputs are dense [W, P] arrays plus a count per waveform; `to_flat` turns them into pulsefit's flat dict on the host.
 
 Only shape-setting settings are compile-time (STATIC_FIELDS: pulse rounds, fit-window sizes, LM iterations); every
-physics setting (thresholds, beta and time limits, height ratios, failed-fit tolerance) is passed as data, so a new
-value of a tuning knob reuses the compiled kernel.
+physics setting (thresholds, beta and time limits, height ratios, failed-fit tolerance, ringing and reflected-pulse
+parameters, the ringing switch) is passed as data, so a new value of a tuning knob reuses the compiled kernel.
 """
 from functools import partial
 
@@ -28,7 +29,7 @@ from scintfibrefastsim.backends.pulses_jax import find_peak as _peak, fit_window
 from scintfibrefastsim.backends.pulses_jax import near_peak as _near_peak, round_half_away as jnp_round_half_away
 from hepsimlib.fit.batched import bounded_lm_jax
 
-from .pulsefit import E, PERIOD, RecoConfig
+from .pulsefit import E, PERIOD, RecoConfig, f32
 from mu2efastsim import precision as dprec
 
 dprec.register(__name__)   # JAX creators/samplers here follow MU2EFS_DEVICE_FLOAT
@@ -38,12 +39,18 @@ jax.config.update("jax_enable_x64", True)
 PLATEAU_SLOTS = 6   # extra fit-window slots for flat-topped (saturated) peaks
 STATIC_FIELDS = ("max_pulses", "samples_before", "samples_after", "lm_iterations")
 KNOBS = ("min_adc_difference", "default_beta", "min_beta", "max_beta", "max_time_difference", "min_pulse_height_ratio",
-         "max_pulse_height_ratio", "le_time_factor", "pedestal_undershoot_threshold", "limit_tolerance", "knife_edge_adc")
+         "max_pulse_height_ratio", "le_time_factor", "pedestal_undershoot_threshold", "limit_tolerance", "knife_edge_adc",
+         "remove_ringing_artifacts", "ringing_height_scale", "ringing_time_shift", "ringing_beta_scale",
+         "reflected_max_height_ratio", "reflected_min_dt", "reflected_max_dt")
+F32_KNOBS = ("ringing_height_scale", "ringing_time_shift", "ringing_beta_scale", "reflected_max_height_ratio",
+             "reflected_min_dt", "reflected_max_dt")   # float fcl parameters: their float32 values, as stock
 
 
 def knobs_of(cfg):
-    """The traced physics settings of a RecoConfig as float64 device scalars."""
-    return {k: jnp.asarray(float(getattr(cfg, k)), dprec.FLOAT) for k in KNOBS}
+    """The traced physics settings of a RecoConfig as device scalars (device float; remove_ringing_artifacts as
+    1.0 / 0.0; the float fcl parameters of F32_KNOBS at their float32 values)."""
+    return {k: jnp.asarray(f32(getattr(cfg, k)) if k in F32_KNOBS else float(getattr(cfg, k)), dprec.FLOAT)
+            for k in KNOBS}
 
 
 def _fit(t, y, w, p0, lo, hi, lm_iter, gn_iter):
@@ -122,14 +129,19 @@ def _reconstruct_dense(adc, n, start_tdc, pedestal_db, calib_area, calib_height,
         beta = jnp.where(failed, cfg.default_beta, b)
         c2 = jnp.where(failed | (ndf <= 0), -1.0, chi2 / jnp.maximum(ndf, 1))
         failed_seq = failed | failed_before
-        sub = jnp.where(valid & found[:, None],
-                        jnp_round_half_away(_gumbel(tgrid, A[:, None], mu[:, None], b[:, None])), 0.0)
+        ring = (cfg.remove_ringing_artifacts > 0.5) & ~failed_seq      # MakeCrvRecoPulses: only while no fit failed
+        rA, rmu, rb = A * cfg.ringing_height_scale, mu + cfg.ringing_time_shift, b * cfg.ringing_beta_scale
+        g = _gumbel(tgrid, A[:, None], mu[:, None], b[:, None])
+        g = jnp.where(ring[:, None], g + _gumbel(tgrid, rA[:, None], rmu[:, None], rb[:, None]), g)
+        sub = jnp.where(valid & found[:, None], jnp_round_half_away(g), 0.0)
         y = y - sub
         near = near | (found & _near_peak(y, valid, cfg.min_adc_difference, cfg.knife_edge_adc))
         start = jnp.where(found, fe, start)
         rec = dict(found=found, pe=pe_, peph=height / calib_height, time=tpulse, height=height, beta=beta, chi2=c2,
                    letime=tpulse - cfg.le_time_factor * beta, failed=failed_seq, zerondf=ndf <= 0,
-                   fit_A=A, fit_mu=mu, fit_b=b)
+                   fit_A=A, fit_mu=mu, fit_b=b, ring_time=jnp.where(ring, rmu, 0.0),
+                   ring_height=jnp.where(ring, (rA / E).astype(jnp.float32).astype(dprec.FLOAT), 0.0),
+                   ring_beta=jnp.where(ring, rb.astype(jnp.float32).astype(dprec.FLOAT), 0.0))
         return (y, start, found, jnp.where(found, failed_seq, failed_before), near, overflow), rec
 
     init = (y0, jnp.zeros(W, jnp.int64), jnp.ones(W, bool), jnp.zeros(W, bool), near0, jnp.zeros(W, bool))
@@ -149,6 +161,7 @@ def _reconstruct_dense(adc, n, start_tdc, pedestal_db, calib_area, calib_height,
     else:
         (y, _, _, _, near, overflow), recs = lax.scan(round_, init, None, length=P)
     out = {k: v.T for k, v in recs.items()}                  # [W, P]
+    out["reflected"] = _reflected(out, cfg)
     out["npulse"] = out["found"].sum(1)
     out["ped"] = ped
     out["pedfromdb"] = ~under
@@ -156,6 +169,20 @@ def _reconstruct_dense(adc, n, start_tdc, pedestal_db, calib_area, calib_height,
     out["window_overflow"] = overflow
     out["rounds_exhausted"] = out["found"][:, -1]   # a pulse in the last round: more may follow -> numpy path
     return out
+
+
+def _reflected(out, cfg):
+    """CrvRecoPulsesFinder's reflectedPulse flag [W, P] (pulsefit.reflected_flags): round 1 only; heights compared in
+    float32 as stock, times in the device float."""
+    W, P = out["found"].shape
+    if P < 2:
+        return jnp.zeros((W, P), bool)
+    h = out["height"].astype(jnp.float32)
+    dt = out["time"][:, 1] - out["time"][:, 0]
+    r1 = (out["found"][:, 1] & ~out["failed"][:, 1] & ~out["failed"][:, 0] &
+          (h[:, 1] < cfg.reflected_max_height_ratio.astype(jnp.float32) * h[:, 0]) &
+          (dt > cfg.reflected_min_dt) & (dt < cfg.reflected_max_dt))
+    return jnp.zeros((W, P), bool).at[:, 1].set(r1)
 
 
 class _Knobs:
@@ -170,7 +197,8 @@ def to_flat(dense):
     W, P = d["found"].shape
     wf, seq = np.nonzero(d["found"])
     out = {k: d[k][wf, seq] for k in ("pe", "peph", "time", "height", "beta", "chi2", "letime", "failed", "zerondf",
-                                      "fit_A", "fit_mu", "fit_b")}
+                                      "fit_A", "fit_mu", "fit_b", "ring_time", "ring_height", "ring_beta",
+                                      "reflected") if k in d}
     out.update(wf=wf, seq=seq, ped=d["ped"][wf], pedfromdb=d["pedfromdb"][wf],
                wf_near_threshold=d["wf_near_threshold"], window_overflow=d["window_overflow"],
                rounds_exhausted=d["rounds_exhausted"])

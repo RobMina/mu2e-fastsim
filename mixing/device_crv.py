@@ -74,30 +74,58 @@ def _groups(new, mask):
 
 
 def _synth_scatter(time, weight, group, use, t_start, keep, tmpl, key, C, L, zs, precision, noise, min_voltage,
-                   window_start, window_end, bounded=False):
+                   window_start, window_end, bounded=False, maxn=None, lockstep=False):
     """Same waveforms and digi starts as `waveform_jax.synth_dense(stock_scan=True)`, built per charge.
 
     Each charge adds weight * template(t_sample - t_charge) to the few samples its template spans
     (a flat scatter-add of charges x span) instead of a dense [C, Q, L] gather, so the cost no
     longer scales with the largest cluster. Sample times, template indices, noise draws and the
     gated scan are computed exactly as in the dense kernel; only the floating-point summation order
-    of overlapping charges differs.
+    of overlapping charges differs. maxn [C] and lockstep: the end cap and template indexing of Offline v13_52_00
+    (SimJob MDC2025bj), as synth_dense's. The span per charge is the template length in samples, at most L:
+    min(ceil(S * precision / period) + 2, L), i.e. min(~323, L) for the 4000 ns v4 template against 10 for the 100 ns
+    v3 template, so the scatter arrays (charges x span) grow by up to ~32x. With the v4 cluster gap (4050 ns) the
+    waveforms are also longer (the end cap counts from the last charge): the charge_clusters, charges_per_cluster,
+    waveform_samples and digis capacities of the v3 template do not carry over and are re-measured per configuration.
     """
     period = WJ.PERIOD
     real = jnp.zeros(()).dtype                       # the dense kernel's T/W matrices use the default float
     time, weight = time.astype(real), weight.astype(real)
-    span = int(np.ceil(tmpl.shape[0] * precision / period)) + 2
+    S = tmpl.shape[0]
+    span = min(int(np.ceil(S * precision / period)) + 2, L) if (maxn is not None or lockstep) else \
+        int(np.ceil(S * precision / period)) + 2
     g = jnp.clip(group, 0, C - 1)
-    first = jnp.floor((time - t_start[g]) / period).astype(jnp.int64)
-    j = jnp.maximum(first, 0)[:, None] + jnp.arange(span)[None, :]
-    dt = (t_start[g][:, None] + j.astype(dprec.FLOAT) * period) - time[:, None]
-    ti = jnp.rint(dt / precision).astype(jnp.int64)
-    ok = use[:, None] & (dt >= 0) & (ti < tmpl.shape[0]) & (j < L)
+    if lockstep:   # synth_dense(lockstep=True): index rounded at the first sample, advanced by period / precision
+        tstep = int(np.rint(period / precision))
+        ts0 = t_start[g].astype(dprec.FLOAT)
+        tq = time.astype(dprec.FLOAT)
+        wi = jnp.maximum(jnp.ceil((tq - ts0) / period), 0.0).astype(jnp.int64)
+        si = jnp.rint((wi.astype(dprec.FLOAT) * period + ts0 - tq) / precision).astype(jnp.int64)
+        kk = jnp.where(si < 0, (-si + tstep - 1) // tstep, 0)
+        wi, si = wi + kk, si + kk * tstep
+        j = wi[:, None] + jnp.arange(span)[None, :]
+        ti = si[:, None] + tstep * jnp.arange(span)[None, :]
+        ok = use[:, None] & (ti < S) & (j < L)
+    else:
+        first = jnp.floor((time - t_start[g]) / period).astype(jnp.int64)
+        j = jnp.maximum(first, 0)[:, None] + jnp.arange(span)[None, :]
+        dt = (t_start[g][:, None] + j.astype(dprec.FLOAT) * period) - time[:, None]
+        ti = jnp.rint(dt / precision).astype(jnp.int64)
+        ok = use[:, None] & (dt >= 0) & (ti < S) & (j < L)
+    if maxn is not None:
+        ok = ok & (j < maxn[g][:, None])
     row = jnp.where(ok, g[:, None], C)
     col = jnp.clip(j, 0, L - 1)
-    contrib = jnp.where(ok, tmpl[jnp.clip(ti, 0, tmpl.shape[0] - 1)] * weight[:, None], 0.0)
+    contrib = jnp.where(ok, tmpl[jnp.clip(ti, 0, S - 1)] * weight[:, None], 0.0)
     wave = jnp.zeros((C, L), contrib.dtype).at[row, col].add(contrib, mode="drop")
-    last = jnp.zeros(C, jnp.int64).at[row].max(jnp.where(ok, j + 1, 0), mode="drop")
+    if lockstep:   # as synth_dense: a charge's last sample (template end or cap), even where the template is zero
+        last_q = wi + (S - 1 - jnp.minimum(si, S - 1)) // tstep
+        if maxn is not None:
+            last_q = jnp.minimum(last_q, maxn[g] - 1)
+        last = jnp.zeros(C, jnp.int64).at[jnp.where(use, g, C)].max(jnp.where(si < S, last_q + 1, 0), mode="drop")
+        last = jnp.minimum(last, L)
+    else:
+        last = jnp.zeros(C, jnp.int64).at[row].max(jnp.where(ok, j + 1, 0), mode="drop")
     wave = wave + noise * jax.random.normal(key, wave.shape, dtype=dprec.FLOAT) * (jnp.arange(L)[None, :] < last[:, None])
     valid = jnp.arange(L)[None, :] < last[:, None]
     above = (wave > min_voltage) & valid
@@ -120,6 +148,34 @@ def _synth_scatter(time, weight, group, use, t_start, keep, tmpl, key, C, L, zs,
     else:
         _, starts = lax.scan(step, jnp.zeros(C, jnp.int64), jnp.arange(L))
     return wave, starts.T, last
+
+
+def _adc_counts(volt, w):
+    """CrvDigitizer (MakeCrvDigis::SetWaveform): ADC = int16(V * ADCconversionFactor + pedestal + 0.5), clamped to
+    [minADC, maxADC] in floating point before the narrowing (scintfibrefastsim waveform.adc_counts; stock since
+    Offline v13_40_00). Clamping after the int16 cast would wrap samples above the int16 range."""
+    return jnp.clip(volt * w.adc_conversion + w.pedestal + .5, w.min_adc, w.max_adc).astype(jnp.int16)
+
+
+def _max_charges_within(time, group, pos, mask, window, C):
+    """Per cluster [C]: the largest number of its charges within any interval of length `window` (MakeCrvWaveforms
+    MaxChargesWithinTimeWindow; scintfibrefastsim waveform.max_charges_within): for every charge the first charge of
+    its interval by a binary search on the same comparison. Charges sorted by (channel, time), masked ones last; pos
+    is the rank in the cluster (_groups)."""
+    n = time.shape[0]
+    i = jnp.arange(n)
+    lo, hi = i - pos, i
+
+    def body(_, state):
+        lo, hi = state
+        act = lo < hi
+        mid = (lo + hi) // 2
+        inside = (time - time[mid]) <= window
+        return jnp.where(act & ~inside, mid + 1, lo), jnp.where(act & inside, mid, hi)
+
+    lo, hi = lax.fori_loop(0, int(np.ceil(np.log2(max(n, 1) + 1))) + 1, body, (lo, hi))
+    count = jnp.where(mask, i - lo + 1, 0)
+    return jnp.zeros(C, jnp.int64).at[jnp.where(mask, group, C)].max(count, mode="drop")
 
 
 def _counts_draw(avg, nsub, key):
@@ -238,6 +294,10 @@ class Adapter:
                 raise ValueError(f"CRV timing {name} must align with event_mask")
         if timing["event_mask"].dtype.kind != "b":
             raise TypeError("CRV event_mask must be boolean")
+        if getattr(self.cfg.response, "nan_end_time", "skip") == "start":
+            # CrvPhotonGenerator (Offline v13_52_00, SimJob MDC2025bj; Mu2e/Offline#2073, #2186): a NaN end time is the
+            # start time; a NaN start time still drops the step (_step_gate)
+            c = {**c, "t1": jnp.where(jnp.isnan(c["t1"]), c["t0"], c["t1"])}
         ev = jnp.clip(collection["event"], 0, b - 1)
         bar = jnp.clip(c["bar"], 0, self.nbars - 1).astype(jnp.int64)
         live = collection["mask"] & timing["event_mask"][ev]
@@ -339,8 +399,14 @@ class Adapter:
         order = jnp.lexsort((q["time"], q["chan"], ~q["mask"]))
         q = {k: v[order] for k, v in q.items()}
         mask = q["mask"]
+        # the release's front end (reco.waveform: Offline v13_52_00, SimJob MDC2025bj, or the earlier v13_41_00)
+        lead = getattr(w, "lead_periods", 1)
+        prefilter = getattr(w, "window_prefilter", False)
+        capped = getattr(w, "end_cap_samples", None) is not None
+        lockstep = bool(getattr(w, "template_lockstep", False))
+        lobe = WF.undershoot_start(w) if (prefilter or capped) else None
         new = mask & jnp.concatenate([jnp.array([True]), (q["chan"][1:] != q["chan"][:-1]) |
-                    (q["time"][1:] - q["time"][:-1] > w.single_pe_max_time + 4 * CH.PERIOD)])
+                    (q["time"][1:] - q["time"][:-1] > WF.cluster_gap(w))])
         group, pos = _groups(new, mask)
         where = jnp.where(mask & (group < C) & (pos < Q), group, C)
         T = jnp.zeros((C, Q)).at[where, jnp.minimum(pos, Q - 1)].set(q["time"], mode="drop")
@@ -351,20 +417,30 @@ class Adapter:
         kp, kn = jax.random.split(key)
         phases = jax.random.uniform(kp, (timing["event_mask"].size, self.nfeb)) * self.cfg.feb_phase_width
         tdc0 = phases[chan // CH.CHAN_MULT, assets["feb_index"][chan % CH.CHAN_MULT]]
-        start = jnp.ceil((q["time"][first] - CH.PERIOD - tdc0) / CH.PERIOD) * CH.PERIOD + tdc0
+        start = jnp.ceil((q["time"][first] - lead * CH.PERIOD - tdc0) / CH.PERIOD) * CH.PERIOD + tdc0
         span = jnp.zeros(C).at[jnp.where(mask, group, C)].max(q["time"] - q["time"][first[jnp.clip(group, 0, C - 1)]], mode="drop")
         keep = (counts > 0) & (counts * assets["template"].max() >= w.min_voltage)
+        if prefilter:   # MaxChargesWithinTimeWindow over the undershoot start
+            within = _max_charges_within(q["time"], group, pos, mask, lobe, C)
+            keep &= within * assets["template"].max() >= w.min_voltage
         need = jnp.ceil((span + w.single_pe_max_time) / CH.PERIOD).astype(jnp.int64) + 2 + w.samples_zs
+        maxn = None
+        if capped:      # endTime = last charge + undershoot start + end_cap_samples periods
+            t_last = q["time"][jnp.clip(first + jnp.maximum(counts, 1) - 1, 0, mask.size - 1)]
+            end = t_last + lobe + w.end_cap_samples * CH.PERIOD
+            maxn = jnp.floor((end - start) / CH.PERIOD).astype(jnp.int64) + 1
+            need = jnp.minimum(need, maxn)
         if self.waveform == "scatter":
             wave, starts, last = _synth_scatter(q["time"], q["charge"] / w.single_pe_reference_charge, group,
                     mask & (group < C), start, keep, assets["template"], kn, C, L, w.samples_zs, w.single_pe_precision,
                     w.noise if self.cfg.noise else 0., w.min_voltage, self.cfg.window[0], self.cfg.window[1],
-                    bounded=self.digi_mode == "rows")
+                    bounded=self.digi_mode == "rows", maxn=maxn, lockstep=lockstep)
         else:
             wave, _, starts, last = WJ.synth_dense(T, W, jnp.minimum(counts, Q), start, keep, assets["template"], kn,
                     L, w.samples_zs, w.single_pe_precision, w.noise if self.cfg.noise else 0., w.min_voltage,
                     w.adc_conversion, w.pedestal, w.min_adc, w.max_adc,
-                    window_start=self.cfg.window[0], window_end=self.cfg.window[1], stock_scan=True)
+                    window_start=self.cfg.window[0], window_end=self.cfg.window[1], stock_scan=True,
+                    maxn=maxn, lockstep=lockstep)
         if self.digi_mode == "rows":
             # The same (row, sample) list as nonzero over [C, L], from the rows that hold a start (at most D of them
             # can contribute to the first D entries); padding entries get nonzero's fill value 0.
@@ -377,21 +453,26 @@ class Adapter:
         else:
             r, i = jnp.nonzero(starts, size=D, fill_value=0)
         cols = i[:, None] + jnp.arange(w.samples_zs)[None, :]
-        length = jnp.maximum(jnp.floor((span + w.single_pe_max_time) / CH.PERIOD).astype(jnp.int64), last)
+        est = jnp.floor((span + w.single_pe_max_time) / CH.PERIOD).astype(jnp.int64)
+        length = jnp.maximum(est if maxn is None else jnp.minimum(est, maxn), last)
         volt = jnp.where(cols < jnp.minimum(length[r, None], L), wave[r[:, None], jnp.minimum(cols, L - 1)], 0.)
-        adc = jnp.clip((volt * w.adc_conversion + w.pedestal + .5).astype(jnp.int16), w.min_adc, w.max_adc)
+        adc = _adc_counts(volt, w)
         st = start[r] + i * CH.PERIOD
         out = dict(mask=jnp.arange(D) < starts.sum(), ev=chan[r] // CH.CHAN_MULT,
                    bar=chan[r] % CH.CHAN_MULT // 4, sipm=chan[r] % 4,
                    starttdc=jnp.rint((st - tdc0[r]) / CH.PERIOD).astype(jnp.int64), adc=adc)
         order = jnp.lexsort((out["starttdc"], out["sipm"], out["bar"], out["ev"], ~out["mask"]))
         out = {k: v[order] for k, v in out.items()}
+        # with the prefilter a skipped cluster makes no digi: only the kept ones need buffer room (v13_52_00: one cluster
+        # per SiPM and event, most of them thermal noise only); before it every cluster, as before
+        used = keep if prefilter else (counts > 0)
+        used_q = mask & (used[jnp.clip(group, 0, C - 1)] | (group >= C)) if prefilter else mask
         if report:
-            out["usage"] = {"charge_clusters": new.sum(), "charges_per_cluster": jnp.max(jnp.where(mask, pos + 1, 0)),
-                            "waveform_samples": jnp.max(jnp.where(counts > 0, need, 0)), "digis": starts.sum()}
+            out["usage"] = {"charge_clusters": new.sum(), "charges_per_cluster": jnp.max(jnp.where(used_q, pos + 1, 0)),
+                            "waveform_samples": jnp.max(jnp.where(used, need, 0)), "digis": starts.sum()}
         return out, dict(crv_charge_clusters=new.sum() > C,
-                    crv_cluster_charges=(jnp.array(False) if self.waveform == "scatter" else jnp.any(mask & (pos >= Q))),
-                    crv_waveform_samples=jnp.any((counts > 0) & (need > L)), crv_digis=starts.sum() > D)
+                    crv_cluster_charges=(jnp.array(False) if self.waveform == "scatter" else jnp.any(used_q & (pos >= Q))),
+                    crv_waveform_samples=jnp.any(used & (need > L)), crv_digis=starts.sum() > D)
 
     def pulses(self, d, timing, assets, report=False):
         """Concatenate contiguous digis before fitting; never fit each digi independently."""
@@ -422,6 +503,10 @@ class Adapter:
                    sipm=jnp.broadcast_to(channels[:, None] % 4, shape).ravel(),
                    seq=jnp.broadcast_to(jnp.arange(shape[1]), shape).ravel(),
                    pe=p["pe"].ravel(), time=(p["time"] + correction[:, None]).ravel())
+        if getattr(self.fcfg, "ignore_reflected_pulses", False):
+            # only where CrvCoincidenceFinder's ignoreReflectedPulses uses it: without the cut (the v13_41_00 model) the
+            # pulse output keeps its columns
+            out["reflected"] = p["reflected"].ravel()
         order = jnp.lexsort((jnp.arange(valid.size), out["ev"], ~out["mask"]))
         out = {k: v[order] for k, v in out.items()}
         new_event = out["mask"] & jnp.concatenate([jnp.array([True]), out["ev"][1:] != out["ev"][:-1]])
@@ -455,6 +540,8 @@ class Adapter:
             mask = p["mask"] & (a["stype"][ch] == stype)
             if self.fcfg.ignore_secondary_pulses:
                 mask &= p["seq"] == 0
+            if getattr(self.fcfg, "ignore_reflected_pulses", False):   # CrvCoincidenceFinder ignoreReflectedPulses
+                mask &= ~p["reflected"]
             counts = jnp.zeros(B, jnp.int64).at[p["ev"]].add(mask.astype(jnp.int64))
             start = jnp.cumsum(counts) - counts
             rank = jnp.cumsum(mask) - 1 - start[p["ev"]]
@@ -509,6 +596,8 @@ class Adapter:
             mask = p["mask"] & (a["stype"][ch] == stype)
             if self.fcfg.ignore_secondary_pulses:
                 mask &= p["seq"] == 0
+            if getattr(self.fcfg, "ignore_reflected_pulses", False):   # CrvCoincidenceFinder ignoreReflectedPulses
+                mask &= ~p["reflected"]
             counts = jnp.zeros(B, jnp.int64).at[p["ev"]].add(mask.astype(jnp.int64))
             start = jnp.cumsum(counts) - counts
             rank = jnp.cumsum(mask) - 1 - start[p["ev"]]
@@ -684,13 +773,18 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     w = cfg.waveform if cfg.waveform is not None else WF.WaveformConfig()
     if w.samples_zs != 12:
         raise NotImplementedError("stock 12-sample ZS is required; NZS is not supported")
-    for name in ("single_pe_precision", "single_pe_stretch", "single_pe_max_time", "single_pe_reference_charge", "adc_conversion"):
-        if not np.isfinite(getattr(w, name)) or getattr(w, name) <= 0:
+    for name in ("single_pe_precision", "single_pe_stretch", "single_pe_max_time", "single_pe_reference_charge", "adc_conversion",
+                 "single_pe_scale"):
+        if not np.isfinite(getattr(w, name, 1.0)) or getattr(w, name, 1.0) <= 0:
             raise ValueError(f"invalid waveform setting {name}")
     for name in ("noise", "min_voltage"):
         if not np.isfinite(getattr(w, name)) or getattr(w, name) < 0:
             raise ValueError(f"invalid waveform setting {name}")
+    if getattr(w, "template_lockstep", False) and abs(round(CH.PERIOD / w.single_pe_precision) * w.single_pe_precision
+                                                       - CH.PERIOD) > 1e-6:
+        raise ValueError("template_lockstep needs a FEB period that is a multiple of single_pe_precision")
     pcfg = replace(cfg.pulse_reco if cfg.pulse_reco is not None else PF.RecoConfig(), max_pulses=cap["pulse_rounds"])
+    pcfg = PF.check_mc_waveform(pcfg, w.single_pe_file)   # the digis are this adapter's MC
     fcfg = cfg.finder if cfg.finder is not None else CO.FinderConfig()
     names = list(geom.sector_names)
     tnames = sorted({cfg.response.sectors[n].table for n in names})
@@ -741,7 +835,7 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
                   deviation=np.asarray(cond.deviation[:nchan]), feb_index=feb_index,
                   pixel_cum=np.cumsum(pmap.ravel()) / pmap.sum(), dead=dead,
                   q_ct=np.array((1 - (1 - s.cross_talk) ** .25) / s.p_fire(s.overvoltage)),
-                  template=WF.single_pe_template(w.single_pe_file, w.single_pe_precision, w.single_pe_stretch, w.single_pe_max_time),
+                  template=WF.template(w),
                   coincidence=coincidence,
                   **{name: np.asarray(getattr(cond, name)[:nchan]) for name in ("pedestal", "pulsearea", "pulseheight", "timeoffset")})
     assets = jax.tree_util.tree_map(lambda x: np.array(x, copy=True), assets)

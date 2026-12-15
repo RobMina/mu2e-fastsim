@@ -13,7 +13,9 @@ otherwise; the variables override them. TRIGGER_DEVICE_PAIRS (default 1) runs cl
 fits of the one-call path on the gathered candidate pairs (0: the full batched path; the same decisions).
 TRIGGER_DEVICE_MPR=1 adds the mpr paths (RobustMultiHelixFinder port; off by default, it is not tuned for speed).
 TRIGGER_DEVICE_KALFIT=1 fits the KalSeeds on the device (LoopHelixFit port, kinkal.py; TRIGGER_KF_GEOM, TRIGGER_KF_MAPS).
-TRIGGER_DEVICE_DELTAFINDER=1 runs the TrigFlagPH DeltaFinder port (off by default).
+TRIGGER_DEVICE_DELTAFINDER=1 runs the TrigFlagPH DeltaFinder port (off by default); TRIGGER_DEVICE_TZ=1 the
+TZClusterFinder port and TRIGGER_DEVICE_APR_HELIX=1 the exact AgnosticHelixFinder port (with TZ and DeltaFinder; needed
+for menus that set the Run 1A finder options).
 `step(data, tc_median="exact")` (the timer's `--approx tc_median=exact`) selects the approximation tc_median
 (timecluster.MEDIAN; default p2, the stock estimator) before the first compile.
 `load(N)` reads the first N events' digis into host memory and packs them into dense event blocks (not timed).
@@ -45,16 +47,20 @@ def _chain(dumps, tree):
     use_mpr = os.environ.get("TRIGGER_DEVICE_MPR", "0") == "1"
     use_df = os.environ.get("TRIGGER_DEVICE_DELTAFINDER", "0") == "1"
     use_kf = os.environ.get("TRIGGER_DEVICE_KALFIT", "0") == "1"
+    use_tz = os.environ.get("TRIGGER_DEVICE_TZ", "0") == "1"
+    use_apr = os.environ.get("TRIGGER_DEVICE_APR_HELIX", "0") == "1"
     compact = compact and not use_kf
     key = (dumps[0], tree, os.environ["TRIGGER_DEVICE_MENU"], os.environ["TRIGGER_DEVICE_MVA"],
-           _response(), os.environ.get("TRIGGER_DEVICE_PRECISION", "float64"), compact, pairs, use_mpr, use_df, use_kf)
+           _response(), os.environ.get("TRIGGER_DEVICE_PRECISION", "float64"), compact, pairs, use_mpr, use_df, use_kf,
+           use_tz, use_apr)
     if key not in _CHAINS:
         cfg = menu.parse_fcl(Path(os.environ["TRIGGER_DEVICE_MENU"]).read_text())
         cond = run.conditions(dumps[0], tree)
         resp = response.load(_response())
         _CHAINS[key] = chainmod.Chain(cfg, cond, os.environ["TRIGGER_DEVICE_MVA"], response=resp,
                                       precision=os.environ.get("TRIGGER_DEVICE_PRECISION", "float64"), compact=compact,
-                                      pairs=pairs, mpr=use_mpr, deltafinder=use_df, kalfit=use_kf)
+                                      pairs=pairs, mpr=use_mpr, deltafinder=use_df, tz=use_tz, apr_helix=use_apr,
+                                      kalfit=use_kf)
     return _CHAINS[key]
 
 

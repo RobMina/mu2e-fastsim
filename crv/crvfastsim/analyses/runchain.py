@@ -154,7 +154,7 @@ def prepare(library=None, calib=None, deviation=None, gdml=None, jax=False, coun
         PH.table_propagation(table.L if jax else table)
     propagation = copy.deepcopy(PH._TABLE_PROP)
     wcfg = cfg.waveform or WF.WaveformConfig()
-    template_args = (wcfg.single_pe_file, wcfg.single_pe_precision, wcfg.single_pe_stretch, wcfg.single_pe_max_time)
+    template_args = WF.template_args(wcfg)
     WF.single_pe_template.cache_clear()
     template = WF.single_pe_template(*template_args)
     device = None

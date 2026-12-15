@@ -9,3 +9,8 @@ for f in CRVResponse/data/singlePEWaveform_v3.txt Mu2eG4/geom/crv_counters_extra
   mkdir -p "$D/Offline/$(dirname "$f")"
   [ -s "$D/Offline/$f" ] || curl -fsSL --retry 3 -o "$D/Offline/$f" "$U/$f"
 done
+# the default 1PE template (Offline v13_52_00, SimJob MDC2025bj) first appears in v13_52_00: fetched from there
+# (TEMPLATE_REF) whatever offline_ref the geometry files come from; v3 above is the same file in both tags
+f=CRVResponse/data/singlePEWaveform_v4.txt
+[ -s "$D/Offline/$f" ] || curl -fsSL --retry 3 -o "$D/Offline/$f" \
+  "https://raw.githubusercontent.com/Mu2e/Offline/${TEMPLATE_REF:-v13_52_00}/$f"

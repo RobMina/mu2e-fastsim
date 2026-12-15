@@ -101,3 +101,15 @@ def load_ntuple(path, arm, events):
     if np.any(pos >= len(events)) or not np.array_equal(events[np.minimum(pos, len(events) - 1)], num):
         raise ValueError("ntuple events missing from the step table")
     return pos, a
+
+
+def digi_t0_ticks(calodigis):
+    """CaloDigi ``t0`` of an EventNtuple ``calodigis`` record, flat, in digitizer clock ticks: ``t0tick_`` (Offline
+    v13_41 and later), or the earlier ``t0_`` in ns, which at the default conditions (digitizationStart,
+    timeFromProtonsToDRMarker and the start buffer whole multiples of 5 ns) is a whole number of 5 ns ticks."""
+    if "calodigis.t0tick_" in calodigis.fields:
+        return ak.to_numpy(ak.flatten(calodigis["calodigis.t0tick_"])).astype(np.int64)
+    t0 = ak.to_numpy(ak.flatten(calodigis["calodigis.t0_"])).astype(np.int64)
+    if np.any(t0 % 5):
+        raise ValueError("CaloDigi t0 in ns is not a whole number of ticks: non-default digitisation conditions")
+    return t0 // 5

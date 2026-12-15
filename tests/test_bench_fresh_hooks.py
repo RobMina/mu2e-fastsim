@@ -277,7 +277,7 @@ def _decide_main(monkeypatch, tmp_path, extra, cpu):
     seen = {}
 
     class Fake:
-        plan, skipped, precision = {}, {}, "float64"
+        plan, skipped, response_stale, precision = {}, {}, {}, "float64"
 
         def __init__(self, *a, compact=False, debug=False, **k):
             seen.update(compact=compact, debug=debug)

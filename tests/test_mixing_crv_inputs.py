@@ -1,5 +1,6 @@
 """Synthetic-only CRV adapter contracts; no geometry downloads or real events."""
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -244,6 +245,51 @@ def test_stock_config_from_expanded(expanded):
     assert cfg.waveform.noise == 4e-4 and cfg.pulse_reco.use_time_offset_db
     assert cfg.finder.cuts["T1"].coincidence_layers == 3
     assert expanded == before
+
+
+def v13_52(expanded):
+    """The expanded fcl of an Offline v13_52_00 (SimJob MDC2025bj) job: the CRVResponse and CRVReco prolog_v12 values
+    that changed (template v4 scaled about its peak, singlePEWaveformEndTime, defaultBeta, ringing removal,
+    reflected-pulse flag and cut, finder timeOffset)."""
+    producers = expanded["physics"]["producers"]
+    w = producers["CrvWaveforms"]
+    del w["singlePEWaveformMaxTime"]
+    w.update(singlePEWaveformFileName="Offline/CRVResponse/data/singlePEWaveform_v4.txt",
+             singlePEWaveformStretchFactor=0.983, singlePEWaveformScaleFactor=1.139, singlePEWaveformEndTime=4000,
+             minVoltage=0.031)
+    producers["CrvRecoPulses"].update(
+        defaultBeta=15, removeRingingArtifacts=True, ringingArtifactParam0=0.0684, ringingArtifactParam1=51.1,
+        ringingArtifactParam2=0.75, reflectedPulseMaxPulseHeightRatio=0.3, reflectedPulseMinTimeDifference=30,
+        reflectedPulseMaxTimeDifference=80)
+    producers["CrvCoincidenceClusterFinder"].update(timeOffset=30.8, ignoreReflectedPulses=True)
+    return expanded
+
+
+def test_stock_config_model_follows_the_expanded_release(expanded):
+    from crvfastsim.reco import coinc, pulsefit, waveform
+    old = build_config(deepcopy(expanded))
+    assert old.waveform == waveform.WAVEFORM_V13_41
+    assert old.pulse_reco.default_beta == 19 and not old.pulse_reco.remove_ringing_artifacts
+    assert old.finder.time_offset == 34.5 and not old.finder.ignore_reflected_pulses
+    assert old.response.nan_end_time == "skip"
+    new = build_config(v13_52(deepcopy(expanded)))
+    assert new.waveform == waveform.WaveformConfig()
+    assert new.pulse_reco == pulsefit.RecoConfig() and new.pulse_reco.remove_ringing_artifacts
+    assert new.finder.time_offset == 30.8 and new.finder.ignore_reflected_pulses
+    assert new.finder == replace(coinc.FINDER_MODELS["v13_52_00"], cuts=new.finder.cuts,
+                                 ignore_secondary_pulses=False, add_opposite_side_pulses=True)
+    assert new.finder.cuts == old.finder.cuts and new.response.nan_end_time == "start"
+    assert new.window == old.window == (200., 1500.)
+
+
+@pytest.mark.parametrize("module,key,value", [
+    ("CrvRecoPulses", "ringingArtifactParam1", 50.0), ("CrvRecoPulses", "reflectedPulseMaxTimeDifference", 70),
+    ("CrvCoincidenceClusterFinder", "ignoreReflectedPulses", False), ("CrvWaveforms", "singlePEWaveformScaleFactor", 1)])
+def test_unsupported_v13_52_settings(expanded, module, key, value):
+    expanded = v13_52(expanded)
+    expanded["physics"]["producers"][module][key] = value
+    with pytest.raises(ValueError, match="unsupported"):
+        build_config(expanded)
 
 
 @pytest.mark.parametrize("module,key,value", [
