@@ -100,13 +100,13 @@ def test_cetracker_default_passes_todays_arguments(monkeypatch, tmp_path):
 
 def test_cetracker_eloss_rounds(monkeypatch, tmp_path):
     """eloss_poisson_rounds: the fast preset, --approx and --eloss-rounds 16 give the device tracker 16 rounds; the
-    flag is refused against the level, outside (16, 32) and with the NumPy tracker, where a preset's level is
-    dropped (the NumPy tracker's counts have no fixed rounds) instead of refused."""
+    flag (recorded as the effective level, like --complete-outer-wall) is refused outside (16, 32) and with the NumPy
+    tracker, where a preset's level is dropped (the NumPy tracker's counts have no fixed rounds) instead of
+    refused."""
     assert _cetracker_main(monkeypatch, tmp_path, ["--approx-preset", "fast"])["eloss_rounds"] == 16
     assert _cetracker_main(monkeypatch, tmp_path, ["--approx", "eloss_poisson_rounds=rounds16"])["eloss_rounds"] == 16
     assert _cetracker_main(monkeypatch, tmp_path, ["--eloss-rounds", "16"])["eloss_rounds"] == 16
-    for extra in (["--eloss-rounds", "16", "--approx", "eloss_poisson_rounds=rounds32"], ["--eloss-rounds", "24"],
-                  ["--tracker", "numpy", "--eloss-rounds", "16"]):
+    for extra in (["--eloss-rounds", "24"], ["--tracker", "numpy", "--eloss-rounds", "16"]):
         with pytest.raises(SystemExit):
             _cetracker_main(monkeypatch, tmp_path, extra)
 
