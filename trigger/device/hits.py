@@ -27,6 +27,7 @@ from trkfastsim.reco.hitreco import FLAG, time_offsets, unique_straw
 from hepsimkernels.device.shapes import bucket
 
 from . import exact
+from .digis import pmp_column
 from .exact import div as _dv, g as _g, m as _m
 
 F32, F64 = jnp.float32, jnp.float64
@@ -111,10 +112,10 @@ def pack_events(ev, nh=None, hmin=64):
     H = nh or bucket(int(n.max()) if E else 1, hmin)
     out = {"valid": np.zeros((E, H), bool)}
     for k, dt in (("sid", np.int64), ("tdc0", np.int64), ("tdc1", np.int64), ("tot0", np.int64), ("tot1", np.int64),
-                  ("pmp", np.float64)):
+                  ("pmp", np.int64)):
         a = np.zeros((E, H), dt)
         for i, v in enumerate(ev[k]):
-            a[i, :len(v)] = v
+            a[i, :len(v)] = pmp_column(v) if k == "pmp" else v
         out[k] = a
     for i in range(E):
         out["valid"][i, :n[i]] = True

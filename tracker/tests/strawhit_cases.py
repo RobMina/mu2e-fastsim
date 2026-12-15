@@ -172,7 +172,7 @@ def hit_case(scenario, seed=23):
     d = {"ev": ev, "sid": sid.astype(np.uint16), "tdc0": tdc0, "tdc1": tdc1, "tot0": rng.integers(0, 20, m),
          "tot1": rng.integers(0, 20, m), "nadc": nadc, "adc": rng.integers(0, 1024, nadc.sum()),
          "pbt": np.asarray(pbt, np.float64), "evkey": np.zeros((len(pbt), 3), int)}
-    return cond, d, rng.uniform(-20.0, 1000.0, m)
+    return cond, d, rng.integers(0, 1024, m)                   # StrawDigi PMP: a uint16 ADC count
 
 
 def reference_hits(scenario, cond, d, edep, cuts=None):

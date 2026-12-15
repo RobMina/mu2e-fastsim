@@ -13,6 +13,16 @@ import numpy as np
 from hepsimkernels.device.shapes import bucket
 
 
+def pmp_column(v):
+    """Host: the digis' PMP as int64. Stock's StrawDigi PMP is a uint16 ADC count, exact in either chain; a float64
+    column would reach the float32 chain's jit rounded to float32 (as the double pbt, see hits.pbt_words)."""
+    a = np.asarray(v)
+    if a.dtype.kind == "f":
+        if not np.array_equal(a, np.trunc(a)):
+            raise ValueError("pmp: the device straw hits take StrawDigi's integer PMP (a uint16 ADC count)")
+    return a.astype(np.int64)
+
+
 def check_sorted(ev, sid):
     """Events contiguous and ascending, StrawIds non-decreasing within each event."""
     ev, sid = np.asarray(ev), np.asarray(sid)
@@ -31,7 +41,7 @@ def blocks(dg, nev, size, events=None, pbt=None, spill=0, nh=None, run=None, sub
     sid = np.asarray(dg["sid"], np.int64)
     check_sorted(ev, sid)
     tdc, tot = np.asarray(dg["tdc"], np.int64), np.asarray(dg["tot"], np.int64)
-    pmp = np.asarray(dg["pmp"], np.float64)
+    pmp = pmp_column(dg["pmp"])
     count = np.bincount(ev, minlength=nev) if len(ev) else np.zeros(nev, np.int64)
     start = np.concatenate([[0], np.cumsum(count)[:-1]])
     pos = np.arange(len(ev)) - start[ev]
@@ -47,7 +57,7 @@ def blocks(dg, nev, size, events=None, pbt=None, spill=0, nh=None, run=None, sub
         b = {"valid": np.zeros((size, H), bool)}
         b["valid"][r, c] = True
         for k, v, dt in (("sid", sid, np.int64), ("tdc0", tdc[:, 0], np.int64), ("tdc1", tdc[:, 1], np.int64),
-                         ("tot0", tot[:, 0], np.int64), ("tot1", tot[:, 1], np.int64), ("pmp", pmp, np.float64)):
+                         ("tot0", tot[:, 0], np.int64), ("tot1", tot[:, 1], np.int64), ("pmp", pmp, np.int64)):
             a = np.zeros((size, H), dt)
             a[r, c] = v[m]
             b[k] = a
