@@ -53,12 +53,19 @@ the ladder from pool CRV steps instead of a stock ntuple:
 3. `event_timing`: the event-window bunch times of `EventWindowMarkerProducer` (MC: -200 ns plus a clock phase that
    steps by -5 ns per bunch; reconstructed: MC + N(0, 0.5 ns); 68 or 67 ticks).
 4. `respond`: `onspill.run` (photons, SiPM, waveforms, digis, pulses, coincidence finder) with run configuration
-   `run2_v09`, then a cluster table with the EventNtuple quantities the ladder uses (time, start, end, PE, hits,
+   `run2_v09_mdc2025bj` (default; `--rc run2_v09` gives the MDC2020 reference below), then a cluster table with the EventNtuple quantities the ladder uses (time, start, end, PE, hits,
    PE per layer and per layer and side).
 5. `deadtime_ladder`: each microbunch is paired with `tracks_per_bunch` track times drawn from the stock selected
    tracks (`TTRK.npz`, from the stock skims); `err_bunch` is the error with the bunch as the independent unit.
 
-Stock configuration reproduced (the reference sample's lineage):
+Stock configuration reproduced by the default, `run2_v09_mdc2025bj`: crv_counters_v09 as SimJob MDC2025bj digitises
+it (Offline v13_52_00, Production `JobConfig/common/MDC2020.fcl` with CRVResponse and CRVReco `epilog_MDC2020_v01`).
+Tables and reflectors as `run2_v09`; yields 28610 / 30482 / 39794 / 23841 (C1, C2 zero) x 0.84; the sector cuts below;
+every other CRV setting at the v13_52_00 defaults (singlePEWaveform_v4, ringing subtraction, reflected-pulse cut, NaN
+step end time taken as the start time, truncated SiPM pixel ids). Intensity, donor rates, donor order and conditions as
+in the table.
+
+The MDC2020 reference sample's lineage, reproduced by `run2_v09`:
 
 | Piece | Stock | Fast |
 |---|---|---|

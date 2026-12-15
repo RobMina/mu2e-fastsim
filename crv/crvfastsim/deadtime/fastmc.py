@@ -228,7 +228,7 @@ def event_timing(n, rng, law=StockLaw(), phase0=None):
 
 
 # ------------------------------------------------------------------------------------------------------------ response
-def setup(rc_name="run2_v09", approx=Approximations()):
+def setup(rc_name="run2_v09_mdc2025bj", approx=Approximations()):
     """(rc, geom, counters_cfg, cond, cfg, tabs, pmap) for the onspill chain."""
     from crvfastsim import runconfig
     from crvfastsim.response import lookup, photons_jax, sipm
@@ -489,7 +489,7 @@ def main(argv=None):
     ap.add_argument("--batch", type=int, default=1000, help="microbunches mixed and responded per batch")
     ap.add_argument("--chunk", type=int, default=64)
     ap.add_argument("--seed", type=int, default=20261206)
-    ap.add_argument("--rc", default="run2_v09")
+    ap.add_argument("--rc", default="run2_v09_mdc2025bj")
     ap.add_argument("--pool-mode", default="randomReplace")
     ap.add_argument("--no-thermal", action="store_true")
     ap.add_argument("--tracks-per-bunch", type=int, default=8)

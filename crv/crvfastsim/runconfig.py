@@ -12,7 +12,10 @@ Sources (Offline v13_39_00):
                  tracker, field off).
   run2_v10       crv_counters_v10 (23 sectors), CRVResponse/CRVReco prolog_v12 (per-sector tables, yields, cuts).
   run2_v09       the MDC2020 stock digitisation: crv_counters_v09 (25 sectors), CRVResponse prolog_v11 (v10_41_00),
-                 the run2_v10 cuts (CRVReco prolog_v12 of v13_00_04); used by the deadtime chain on recorded steps.
+                 the run2_v10 cuts (CRVReco prolog_v12 of v13_00_04).
+  run2_v09_mdc2025bj
+                 crv_counters_v09 under the Offline v13_52_00 model (SimJob MDC2025bj, Production JobConfig/common/
+                 MDC2020.fcl): CRVResponse / CRVReco epilog_MDC2020_v01; the deadtime chain's default on recorded steps.
 Tier 1b: the library was built on extracted v04 G4 (EX/T1/T2/taggers). Other configurations map every sector to the
 library group of the same counter kind (lib_group); the non-muon showers keep absolute extracted bar positions, so they
 are off outside extracted_v04 (showers=False; ~15 % of the CRV visible energy, mostly events of their own).
@@ -266,7 +269,19 @@ RUN2_V09 = RunConfig(
     offline_model="v13_41_00")   # gdml: no v09 export; the
     # deadtime chain starts from recorded steps and never transports
 
-REGISTRY = {rc.name: rc for rc in (EXTRACTED_V04, RUN1A_V01, RUN1B_V01, RUN2_V10, RUN2_V09)}
+# crv_counters_v09 as SimJob MDC2025bj digitises it (Offline v13_52_00, Production JobConfig/common/MDC2020.fcl, which
+# includes CRVResponse and CRVReco epilog_MDC2020_v01 after the job's prologs): run2_v09's tables and reflectors, the
+# yields of CRVResponse prolog_v12 (28610 / 30482 / 39794 / 23841; C1, C2 stay at 0) with photonYieldScaleFactor 0.84,
+# the sectorConfig of CRVReco prolog_v11 (run2_v09's cuts: C1-C4 all take C1's), and every other CRV setting at the
+# v13_52_00 defaults (singlePEWaveform_v4, ringing subtraction, reflected-pulse cut, truncated SiPM pixel ids)
+_R2V09_BJ_YIELDS = {**{n: 28610 for n in _R2V09}, "R3": 30482, "T1": 30482, "T2": 30482, "T3": 39794, "T4": 39794,
+                    "T5": 30482, "E1": 23841, "E2": 23841, "U": 23841, "C1": 0, "C2": 0}
+RUN2_V09_MDC2025BJ = dataclasses.replace(
+    RUN2_V09, name="run2_v09_mdc2025bj",
+    sectors={n: PH.SectorConfig(t, r, float(_R2V09_BJ_YIELDS[n])) for n, (t, r, _) in _R2V09.items()},
+    photon_yield_scale=0.84, sipm_pixel_id=None, offline_model="v13_52_00")
+
+REGISTRY = {rc.name: rc for rc in (EXTRACTED_V04, RUN1A_V01, RUN1B_V01, RUN2_V10, RUN2_V09, RUN2_V09_MDC2025BJ)}
 DEFAULT = "extracted_v04"
 
 
