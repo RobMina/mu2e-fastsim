@@ -1,4 +1,6 @@
 """sim.fieldsteps_jax: the device twin of the field-on electron transport (synthetic geometry, no data files)."""
+import sys
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -201,6 +203,44 @@ def test_positron_loss_tables_are_bhabha_and_the_full_transport_runs():
     ee = np.asarray(e.steps["eion"])[np.asarray(e.steps["valid"])]
     ep = np.asarray(p.steps["eion"])[np.asarray(p.steps["valid"])]
     assert abs(ep.mean() - ee.mean()) < 0.1 * ee.mean()
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_eloss_rounds_reach_both_loss_samplers(dtype, monkeypatch):
+    """Approximation eloss_poisson_rounds: Tracker(eloss_rounds=) sets Cfg.eloss_rounds (default 32, eloss_jax's
+    K_POISSON) and both Urban sampler calls (the chord loss in _electron_loss and the gas eIon of the step rows in
+    _rows_batch) take it as K; a non-positive or non-integer value is refused. 16 rounds draw the first 16 rounds'
+    numbers and cap a count at 16 (about 3.7e-3 per count at the largest mean, 8): with the same key nearly every
+    step row is the default's (to rounding)."""
+    from mu2efastsim import eloss_jax as EJ
+    B = np.array([0.0, 0.0, 1.0])
+    _, _, t32 = _setup(B, dtype=dtype)
+    _, _, t16 = _setup(B, dtype=dtype, eloss_rounds=16)
+    assert t32.cfg.eloss_rounds == EJ.K_POISSON == 32 and t16.cfg.eloss_rounds == 16
+    for bad in (0, 16.5):
+        with pytest.raises(ValueError):
+            _setup(B, dtype=dtype, eloss_rounds=bad)
+    orig, seen = FJ.eloss_jax.sample_loss_electron, []
+
+    def rec(*a, K=EJ.K_POISSON, **kw):
+        seen.append((sys._getframe(1).f_code.co_name, K))
+        return orig(*a, K=K, **kw)
+
+    monkeypatch.setattr(FJ.eloss_jax, "sample_loss_electron", rec)
+    o, d = _lines(300, np.random.default_rng(23))
+    res = {}
+    for k, trk in ((32, t32), (16, t16)):
+        jax.clear_caches()
+        seen.clear()
+        res[k] = FJ.transport(trk, jax.random.PRNGKey(9), o, d * 105.0, np.zeros(len(o)))
+        assert {c for c, _ in seen} == {"_electron_loss", "<lambda>"} and {K for _, K in seen} == {k}, (k, seen)
+    v = {k: np.asarray(r.steps["valid"]) for k, r in res.items()}
+    e = {k: np.asarray(r.steps["eion"]) for k, r in res.items()}
+    assert e[16].dtype == np.dtype(dtype) and int(v[32].sum()) > 300
+    assert abs(int(v[16].sum()) - int(v[32].sum())) < 0.02 * v[32].sum()
+    both = v[16] & v[32]
+    eps = 64 * np.finfo(dtype).eps                # the sums over 16 or 32 rounds may round differently
+    assert np.mean(np.isclose(e[16][both], e[32][both], rtol=eps, atol=0)) > 0.9
 
 
 def test_spare_record_rows_change_nothing_and_share_the_compiled_loops():

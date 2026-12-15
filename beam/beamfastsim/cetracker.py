@@ -351,7 +351,8 @@ class DeviceChain:
                  response=None, digi_cond=None, dtype="float64", origin=ORIGIN, chord_mm=10.0, lanes=None,
                  ce_unroll=True, ce_shrink=2, digi_chunk=8000, resident_digis=True, complete_outer_wall=False,
                  albedo="default", albedo_species="all", albedo_max_chords=8192, deltas=None, response_config=None,
-                 response_cuts=None, nrow_library=None, track_observables="quality", digi_electronics="default"):
+                 response_cuts=None, nrow_library=None, track_observables="quality", digi_electronics="default",
+                 eloss_rounds=32):
         if track_observables not in ("quality", "fit"):
             raise ValueError("track_observables: 'quality' or 'fit'")
         self.track_observables = track_observables
@@ -386,7 +387,7 @@ class DeviceChain:
         if np.linalg.norm(ehelix.field_at(field, org[None])[0]) < B_DS_MIN:
             raise ValueError(f"first map {maps[0]}: the DS map must come first")
         self.trk = FJ.Tracker.from_gdml(gdml, maps[0], org, chord_mm=chord_mm, dtype=self.dt,
-                                        complete_outer_wall=complete_outer_wall)
+                                        complete_outer_wall=complete_outer_wall, eloss_rounds=eloss_rounds)
         self.resp = None
         if response is not None:
             from trkfastsim.recoresp import device as RD, table as RT
@@ -830,6 +831,9 @@ def main(argv=None):
     ap.add_argument("--complete-outer-wall", action="store_true",
                     help="tracker transport: the complete outer-minus-gas straw wall, wall-only chords included "
                          "(opt-in; default the gas-gated wall)")
+    ap.add_argument("--eloss-rounds", type=int, choices=(16, 32), default=32,
+                    help="device tracker: Poisson rounds of the Urban loss sampler (default 32; 16: approximation "
+                         "eloss_poisson_rounds)")
     ap.add_argument("--albedo", default="default",
                     help="device tracker: downstream albedo library ('default': the shipped one; 'none': off)")
     ap.add_argument("--tracker", choices=("numpy", "device"), default="numpy",
@@ -840,6 +844,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     from mu2efastsim import devloops
     devloops.select("W2", a.device_loops)        # before the device modules create a JAX backend
+    eloss_flag = a.eloss_rounds                  # as given (before the approximations set theirs)
     try:
         selection = approximations.from_args(a, W2)
         selection.apply_namespace(a, ap)
@@ -850,6 +855,15 @@ def main(argv=None):
                                 "the NumPy tracker has no albedo")
     if a.complete_outer_wall:
         selection.set_effective("straw_wall", "complete", "--complete-outer-wall")
+    if a.tracker != "device":
+        if eloss_flag != 32:
+            ap.error("--eloss-rounds is a device tracker option (--tracker device)")
+        if a.eloss_rounds != 32:                 # set by a preset or --approx: the NumPy tracker has no cap
+            a.eloss_rounds = 32
+            selection.set_effective("eloss_poisson_rounds", "rounds32", "the NumPy tracker's Poisson counts have "
+                                    "no fixed rounds")
+    elif eloss_flag == 16:
+        selection.set_effective("eloss_poisson_rounds", "rounds16", "--eloss-rounds 16")
     if a.starts and (a.tables or a.stops):
         ap.error("--starts replaces the tables and --stops")
     if not a.starts and not a.tables:
@@ -878,7 +892,7 @@ def main(argv=None):
             raise SystemExit("--tracker device needs --backend device")
         ch = DeviceChain(a.offline_root, a.maps, a.gdml, geom=a.geom, dtype=a.device_float, origin=a.origin,
                          chord_mm=a.chord_mm, lanes=a.lanes, complete_outer_wall=a.complete_outer_wall,
-                         albedo=None if a.albedo == "none" else a.albedo)
+                         eloss_rounds=a.eloss_rounds, albedo=None if a.albedo == "none" else a.albedo)
         tic = time.perf_counter()
         res = ch.transport(g, a.seed)
         t_ce, t_trk = res["timing"]["cechain_s"], res["timing"]["tracker_s"]
