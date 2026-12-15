@@ -163,6 +163,33 @@ def test_device_straw_hits_jitted_with_conditions_as_constants(scenario, precisi
 
 
 @pytest.mark.parametrize("precision", PRECISIONS)
+def test_pbt_reaches_the_jit_as_its_double(precision):
+    """The double pbt crosses the jit boundary as its two uint32 words (hits.pbt_words): with x64 off a float64
+    argument is rounded to float32, which moved float(t - pbtOffset) by an ulp; the words rebuild the double, so
+    float(float t - double pbt) is stock's in both chain precisions."""
+    rng = np.random.default_rng(3)
+    pbt = np.concatenate([rng.uniform(-50.0, 50.0, 256), [0.0, -0.0, 1.0 / 3.0]])
+    t = rng.uniform(-100.0, 1700.0, pbt.size).astype(np.float32)
+    want = (t.astype(np.float64) - pbt).astype(np.float32)
+    hi, lo = hits.pbt_words(pbt)
+    assert hi.dtype == lo.dtype == np.uint32
+
+    def run(p, tt):
+        with exact.strict(p["pbt_hi"].astype(jnp.int32)):
+            v = hits._pbt(p)
+            u = jax.lax.bitcast_convert_type(v, jnp.uint64)
+            return ((jnp.asarray(tt).astype(jnp.float64) - v).astype(jnp.float32),
+                    (u >> 32).astype(jnp.uint32), (u & 0xFFFFFFFF).astype(jnp.uint32))
+    with jax.enable_x64(precision == "float64"):
+        diff, h2, l2 = (np.asarray(x) for x in jax.jit(run)({"pbt_hi": hi, "pbt_lo": lo}, t))
+        plain = np.asarray(jax.jit(lambda b, tt: tt - b)(pbt, t))       # the column as a jit argument
+    assert np.array_equal(h2, hi) and np.array_equal(l2, lo)
+    _bits_equal(diff, want, "float(t - pbt)")
+    if precision == "float32":                         # the rounding the words avoid
+        assert np.any(plain.astype(np.float32) != want)
+
+
+@pytest.mark.parametrize("precision", PRECISIONS)
 def test_device_reflag_rho_is_float(precision):
     """hits.reflag_straw_hits computes Rho as XYZVectorF::Rho (float, products unfused), so its radius bit equals the
     one straw_hits sets under the same cuts; the radius cuts sit on hits whose float Rho is the cut while

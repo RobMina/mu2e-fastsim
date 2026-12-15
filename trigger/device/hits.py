@@ -83,6 +83,23 @@ def device_conditions(cond):
     return c, tuple(cond["tot_bins"])
 
 
+def pbt_words(pbt):
+    """Host: the double proton-bunch times as two uint32 words (high, low) of their IEEE bits. A float64 jit argument
+    is rounded to float32 when x64 is off (the float32 chain); the words pass unchanged, and `_pbt` rebuilds the double
+    on the device, which StrawHitReco subtracts (TDCTimes -= pbtOffset)."""
+    u = np.ascontiguousarray(np.asarray(pbt, np.float64)).view(np.uint64)
+    return (u >> np.uint64(32)).astype(np.uint32), (u & np.uint64(0xFFFFFFFF)).astype(np.uint32)
+
+
+def _pbt(p):
+    """The batch's double pbt: from its words (pbt_words) when present, else the pbt column (exact only when it was
+    not rounded at a jit boundary). Inside exact.strict (x64 on)."""
+    if "pbt_hi" in p:
+        u = (jnp.asarray(p["pbt_hi"]).astype(jnp.uint64) << 32) | jnp.asarray(p["pbt_lo"]).astype(jnp.uint64)
+        return jax.lax.bitcast_convert_type(u, F64)
+    return jnp.asarray(p["pbt"]).astype(F64)
+
+
 def pack_events(ev, nh=None, hmin=64):
     """Per-event digi lists (dict of awkward-like lists of numpy arrays) -> dense [E, H] numpy block (H: nh, else the
     next power of two >= the largest event and >= hmin)."""
@@ -99,6 +116,7 @@ def pack_events(ev, nh=None, hmin=64):
     for i in range(E):
         out["valid"][i, :n[i]] = True
     out["pbt"] = np.asarray(ev["pbt"], np.float64)
+    out["pbt_hi"], out["pbt_lo"] = pbt_words(out["pbt"])
     out["spill"] = np.asarray(ev["spill"], np.int64)
     return out
 
@@ -173,7 +191,7 @@ def _straw_hits(p, c, s, tot_bins):
     f = lambda x: jnp.asarray(x).astype(F32)
     charge = _m(d(p["pmp"]), c["adcLSB"] / c["strawGain"], c["pmpscale"][us])
     energy = f(c["eionPerQ"] * charge)                               # float energy = ionizationEnergy(charge)
-    pbt = d(p["pbt"])[:, None]
+    pbt = _pbt(p)[:, None]
     # calibrateTimes into float TDCTimes: float(tdc * tdcLSB - electronicsTimeDelay + panel offset + straw offset),
     # left to right in double (hitreco.time_offsets); then times[iend] -= pbtOffset (float -= double)
     panel = c["toff_panel"][us]

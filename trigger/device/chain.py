@@ -752,8 +752,13 @@ class Chain:
     @staticmethod
     def _to_device(batch):
         """The batch's host arrays on the device in one device_put (dtypes as jnp.asarray gives them): jnp.asarray per
-        array ran one small copy program each, about 13 per batch, each dispatched from the host."""
-        return jax.device_put(dict(batch))
+        array ran one small copy program each, about 13 per batch, each dispatched from the host. The double pbt also
+        goes as its two uint32 words (hits.pbt_words): with x64 off a float64 argument is rounded to float32, and the
+        straw hits subtract the double, as StrawHitReco."""
+        b = dict(batch)
+        if "pbt" in b and "pbt_hi" not in b:
+            b["pbt_hi"], b["pbt_lo"] = hits.pbt_words(b["pbt"])
+        return jax.device_put(b)
 
     def decide(self, batch):
         b = self._to_device(batch)
