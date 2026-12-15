@@ -10,7 +10,8 @@ Materials are thin layers crossed between two steps:
   * TSdA and the outer proton absorber are perfect absorbers (5 cm and 2 cm of polyethylene);
   * decay in flight: proper lifetime sampled at the start (memoryless), proper time accumulated per step.
 The layer runs on the crossing lanes only, gathered into a bucket (Params.layer_fraction); a crossing lane beyond it
-waits a step.
+waits a step. Every particle draws its layer random numbers from its own key and step count (State.key, nstep), so the
+lane layout (buckets, compaction, waits) does not change them.
 Fate codes: see FATES.
 """
 from functools import partial
@@ -50,9 +51,9 @@ class Params(NamedTuple):
     decay: bool = True
     # The foil / IPA layer (energy-loss slices, scattering) runs only on the lanes crossing one in this step, gathered
     # into a bucket of layer_fraction of the lanes (at least layer_floor). A crossing lane beyond the bucket waits:
-    # it repeats the same step next iteration, so per-lane physics is unchanged; the layer's random numbers are drawn
-    # per bucket slot, from the same distributions. layer_fraction 0 (or a bucket that would hold every lane) runs the
-    # layer on every lane whenever any lane crosses, as before.
+    # it repeats the same step next iteration. Each particle draws from its own key (State.key, State.nstep), so the
+    # bucket and the waits change no particle's random numbers or results. layer_fraction 0 (or a bucket that would
+    # hold every lane) runs the layer on every lane whenever any lane crosses.
     layer_fraction: float = 0.125
     layer_floor: int = 256
 
@@ -68,6 +69,27 @@ class State(NamedTuple):
     fate: object    # (N,) int
     foil: object    # (N,) int: foil of the stop, -1 otherwise
     nfoil: object   # (N,) int: foil crossings
+    key: object     # (N, 2) uint32: the particle's own random key (lane_keys)
+    nstep: object   # (N,) int: steps taken; the layer's random numbers come from fold_in(key, nstep)
+
+
+LANE_KEY_TAG = 0x1A7E
+
+
+def lane_keys(key, pid):
+    """Per-particle random keys: fold_in(fold_in(key, LANE_KEY_TAG), particle id). A particle's draws then depend on
+    its id and its step count only, not on its lane, its bucket or the steps it waited."""
+    root = jax.random.fold_in(key, LANE_KEY_TAG)
+    return jax.vmap(lambda i: jax.random.fold_in(root, i))(jnp.asarray(pid, jnp.uint32))
+
+
+def _layer_keyed(keys, mat_c, x0_mm, p, u, length, active, prm):
+    """_layer with one key per lane (vmapped over lanes): each lane's losses and kick come from its own key."""
+    def one(k, c, x0, p1, u1, l1, a1):
+        pn, un, s = _layer(k, eloss_jax.MatConsts(*(f[None] for f in c)), x0[None], p1[None], u1[None], l1[None],
+                           a1[None], prm)
+        return pn[0], un[0], s[0]
+    return jax.vmap(one)(keys, mat_c, x0_mm, p, u, length, active)
 
 
 def _layer(key, mat_c, x0_mm, p, u, length, active, prm):
@@ -113,7 +135,6 @@ def _build(geom, prm, chunk):
 
     def step(carry):
         fm, key, st, i = carry
-        key, kl = jax.random.split(key)
         alive = st.fate == 0
         kq = K_LORENTZ * st.q / jnp.maximum(st.p, 1e-3)
         xn, un, _ = HJ.rk4(partial(fieldmap.field, fm), st.x, st.u, kq, jnp.full(st.p.shape, h, st.x.dtype))
@@ -143,9 +164,10 @@ def _build(geom, prm, chunk):
         act = hit | ipa
         n = act.shape[0]
         kb = layer_bucket(n, prm)
+        lk = jax.vmap(jax.random.fold_in)(st.key, st.nstep)     # each particle's key for this step of its own
         if kb >= n:
             p2, u2, stop_l = lax.cond(jnp.any(act),
-                                      lambda: _layer(kl, mc, x0, st.p, un, length, act, prm),
+                                      lambda: _layer_keyed(lk, mc, x0, st.p, un, length, act, prm),
                                       lambda: (st.p, un, jnp.zeros_like(act)))
             wait = jnp.zeros_like(act)
         else:
@@ -153,8 +175,8 @@ def _build(geom, prm, chunk):
             j = jnp.minimum(idx, n - 1)
             aj = act[j] & (idx < n)
             pj, uj, sj = lax.cond(jnp.any(aj),
-                                  lambda: _layer(kl, eloss_jax.MatConsts(*(a[j] for a in mc)), x0[j], st.p[j],
-                                                 un[j], length[j], aj, prm),
+                                  lambda: _layer_keyed(lk[j], eloss_jax.MatConsts(*(a[j] for a in mc)), x0[j],
+                                                       st.p[j], un[j], length[j], aj, prm),
                                   lambda: (st.p[j], un[j], jnp.zeros_like(aj)))
             p2 = st.p.at[idx].set(pj, mode="drop")
             u2 = un.at[idx].set(uj, mode="drop")
@@ -187,7 +209,8 @@ def _build(geom, prm, chunk):
         fate = jnp.where((fate == 0) & alive & (r1 > prm.r_wall), 8, fate)
         xn = jnp.where((alive & (fate == 1))[:, None], xc, xn)
         foil = jnp.where(alive & (fate == 1), k, st.foil)
-        st = State(xn, u2, p2, st.t + dt, tau, st.tau_max, st.q, fate, foil, st.nfoil + hit.astype(jnp.int32))
+        st = State(xn, u2, p2, st.t + dt, tau, st.tau_max, st.q, fate, foil, st.nfoil + hit.astype(jnp.int32), st.key,
+                   st.nstep + alive.astype(jnp.int32))
         return fm, key, st, i + 1
 
     def cond(carry):
@@ -281,9 +304,9 @@ def transport_resident(fm, geom, prm, key, st, chunk=200, min_bucket=256):
     return out._replace(fate=jnp.where(out.fate == 0, 9, out.fate)), lane_steps
 
 
-def initial_state(key, x, p3, t, q, prm):
+def initial_state(key, x, p3, t, q, prm, pid=None):
     """State from start positions (N,3) mm, momenta (N,3) MeV/c, times (N,) ns and charges (N,), in float64, or in
-    float32 under jax.enable_x64(False)."""
+    float32 under jax.enable_x64(False). pid: particle ids for the per-particle keys (default 0..N-1)."""
     fdt = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
     x, p3 = np.asarray(x, np.float64), np.asarray(p3, np.float64)
     p = np.linalg.norm(p3, axis=1)
@@ -291,4 +314,5 @@ def initial_state(key, x, p3, t, q, prm):
     tau_max = jax.random.exponential(key, (n,), fdt) * TAU_MU if prm.decay else jnp.full(n, jnp.inf, fdt)
     return State(jnp.asarray(x, fdt), jnp.asarray(p3 / p[:, None], fdt), jnp.asarray(p, fdt), jnp.asarray(t, fdt),
                  jnp.zeros(n, fdt), tau_max, jnp.asarray(q, fdt), jnp.zeros(n, jnp.int32),
-                 jnp.full(n, -1, jnp.int32), jnp.zeros(n, jnp.int32))
+                 jnp.full(n, -1, jnp.int32), jnp.zeros(n, jnp.int32),
+                 lane_keys(key, np.arange(n) if pid is None else pid), jnp.zeros(n, jnp.int32))

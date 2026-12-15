@@ -131,6 +131,40 @@ def test_layer_bucket_waits_keep_per_lane_results(monkeypatch, x64):
     assert int(n_b) >= int(n_ref)
 
 
+def test_lane_keys_follow_the_particle():
+    """A particle's key depends on its id, not on its position among the lanes."""
+    k = jax.random.PRNGKey(5)
+    a = np.asarray(transport.lane_keys(k, np.array([3, 1, 7])))
+    b = np.asarray(transport.lane_keys(k, np.array([7, 3, 1])))
+    np.testing.assert_array_equal(a, b[[1, 2, 0]])
+    assert len({tuple(r) for r in a}) == 3
+
+
+@pytest.mark.parametrize("x64", [True, False])
+def test_layer_bucket_leaves_every_particle_unchanged(x64):
+    """With the real layer (losses and scattering; decay off), a 4-lane bucket gives every particle the same fate,
+    foil, end point, momentum and time as the layer on every lane: each particle draws from its own key and step
+    count, so neither the bucket nor the waits change its random numbers."""
+    g = _exits_geom()
+    prm = transport.Params(ds=2.0, max_steps=20000, msc=True, decay=False, z_up=3990.0, r_wall=150.0)
+    lanes_in = _lanes()
+    with jax.enable_x64(x64):
+        fm = _uniform_map(1.0)
+        st = transport.initial_state(jax.random.PRNGKey(0), *lanes_in, prm)
+        ref, _ = transport.make_stepper(fm, g, prm._replace(layer_fraction=0.0))(jax.random.PRNGKey(1), st)
+        res, _ = transport.make_stepper(fm, g, prm._replace(layer_fraction=1 / 64, layer_floor=1))(
+            jax.random.PRNGKey(9), st)
+    rfate = np.asarray(ref.fate)
+    assert np.sum(rfate == 1) >= 4 and np.mean(np.asarray(ref.nfoil) > 0) > 0.1
+    np.testing.assert_array_equal(np.asarray(res.fate), rfate)
+    np.testing.assert_array_equal(np.asarray(res.foil), np.asarray(ref.foil))
+    np.testing.assert_array_equal(np.asarray(res.nstep), np.asarray(ref.nstep))
+    tol = 1e-9 if x64 else 1e-3
+    for f in ("x", "p", "t"):
+        np.testing.assert_allclose(np.asarray(getattr(res, f)), np.asarray(getattr(ref, f)), rtol=0, atol=tol,
+                                   err_msg=f)
+
+
 def test_layer_bucket_range_out():
     """The real layer through a one-lane bucket: every muon still ranges out in the thick foil."""
     from test_transport import _geom as geom_
