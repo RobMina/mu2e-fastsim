@@ -110,11 +110,14 @@ def test_cetracker_eloss_rounds(monkeypatch, tmp_path):
         with pytest.raises(SystemExit):
             _cetracker_main(monkeypatch, tmp_path, extra)
 
+    reached = []
+
     def numpy_cechain(*args, **kw):
+        reached.append(True)
         raise Reached
     monkeypatch.setattr(H, "run_cechain", numpy_cechain)
-    with pytest.raises(Reached):
-        _cetracker_main(monkeypatch, tmp_path, ["--tracker", "numpy", "--approx-preset", "fast"])
+    assert _cetracker_main(monkeypatch, tmp_path, ["--tracker", "numpy", "--approx-preset", "fast"]) == {}
+    assert reached
 
 
 def test_cetracker_fast_preset_turns_the_albedo_off(monkeypatch, tmp_path):
