@@ -3,6 +3,13 @@
 Detector-specific calorimeter code for the fast simulation. Nothing here changes a chain default or the `cesob`
 calorimeter-acceptance proxy.
 
+Reference release: Offline v13_52_00 (SimJob MDC2025bj). The changes to the calorimeter code since v13_39_00 that
+alter what this package reproduces are ported: the digitiser's sampling period is the double
+`CaloConst::_digitizationPeriod` and a CaloDigi's `t0` is in 5 ns digitizer ticks
+([Offline#2022](https://github.com/Mu2e/Offline/pull/2022), [#2029](https://github.com/Mu2e/Offline/pull/2029)), and
+the template fit reads `t0` in ticks. The status figures below were measured against v13_39_00 and are to be measured
+again against v13_52_00.
+
 ## Response (`calofastsim.response`, `calofastsim.propagation`, `calofastsim.hits`)
 
 NumPy transcriptions of the stock Offline calorimeter response, from compressed `CaloShowerStep`s to readout
@@ -14,7 +21,9 @@ photoelectrons, and of the `CaloHitMaker` reco-digi grouping:
 - `propagation`: the float32 sequential CDF of `CaloPhotonPropagation` built from the depth/time histogram, and the
   `lower_bound` lookup with caller-supplied uniforms.
 - `hits`: the `CaloHitMaker` crystal/time grouping (at least two reco digis per crystal, split relative to the first
-  member of each time group), vectorised over all events and crystals.
+  member of each time group), vectorised over all events and crystals. The chain leaves out more reco digis than
+  stock's cut on a non-finite `1/timeErr^2` ([Offline#2075](https://github.com/Mu2e/Offline/pull/2075)); see
+  [Known deviations](#known-deviations-from-stock-offline-v13_52_00).
 
 `response_jax` and `propagation_jax` are optional JAX twins; import them explicitly and enable x64 for the double
 arithmetic. Conditions, geometry and tables are always caller-supplied: no calibration constant is embedded.
@@ -36,7 +45,8 @@ prescribed draws.
   with photon statistics and travel time on or off.
 - `pulse.PulseCache`: the `CaloPulseUtil` cache (TH1 interpolation to digiSampling/100, float32, unit maximum).
 - `digi.digitize`: the `CaloDigiMaker` waveform, noise segments, pedestal, 12-bit ADC and peak/digi extraction,
-  on the active readouts only, in NumPy or JAX (`backend="jax"`, x64 required), with the per-event DR-marker offset.
+  on the active readouts only, in NumPy or JAX (`backend="jax"`, x64 required), with the per-event DR-marker offset;
+  digi `t0` in digitizer ticks (`std::lround` of the marker offset over the period).
   Off spill, set `DigiConfig.event_length`. Noise comes from the stored noise histogram (`generate: false`, the
   production setting); the generated-noise cache is not implemented.
 - `digi_device.digitize_device`: the same digitisation with the waveform build, noise, ADC and peak search in one
@@ -48,7 +58,8 @@ prescribed draws.
 production digitisation and reco configuration). Calo conditions and event timing are the Offline prolog defaults,
 which production uses; the event-window marker is the production table with its per-job random phase fixed to one
 draw. `scripts/stock_chain.sbatch` runs it with `container/offline/offline_uva.sh` and an existing runtime.
-`scripts/compare_digis.py` compares fast and stock digis, reading the steps from the same art file.
+`scripts/compare_digis.py` compares fast and stock digis, reading the steps from the same art file; it reads the
+stock `t0` in ticks (`t0tick_`), or converts the earlier `t0_` in ns at the default conditions.
 
 Status (2,000 CE, stock Offline v13_39_00): with photon statistics, travel time and noise off, all 11,204 stock
 digis are reproduced exactly (every ADC sample, t0 and peak position) by both backends. With noise on, the digi
@@ -135,6 +146,15 @@ of the same events' steps; production library, `radius_neighbors=8`, crystal pla
 
 Events without a disk-front entry (side and photon arrivals, 14 % of stored events) are outside the library's scope;
 the stock arm has a cluster above 10 MeV in 59 % of them.
+
+## Known deviations from stock (Offline v13_52_00)
+
+- **Reco digis left out of the hits.** CaloHitMaker leaves out only the reco digis whose `1/timeErr^2` is not finite
+  ([Offline#2075](https://github.com/Mu2e/Offline/pull/2075)). The chain (`chain.run_chain` and
+  `device_chain.fit_and_hits`) also leaves out reco digis with `timeErr = +inf`, a non-positive or non-finite energy
+  error, a negative time error, or a non-finite energy or time, which stock keeps (its hit then carries NaN or inf
+  values). They are counted in `n_nonfinite_reco`. Not changed: keeping them would need `hits.make_hits` to accept
+  non-finite values; the choice is open.
 
 ## Tests
 

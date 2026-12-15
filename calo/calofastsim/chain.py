@@ -75,6 +75,8 @@ def run_chain(steps, timing, adc_per_pe, pulse, noise_wf, geom: Geometry, rng, *
             "e": (fit["amp"][di, slot] * scale).astype(f32), "e_err": (fit["amp_err"][di, slot] * scale).astype(f32),
             "t": (fit["time"][di, slot] - pbt).astype(f32), "t_err": fit["time_err"][di, slot].astype(f32)}
 
+    # CaloHitMaker (Offline v13_52_00, Offline#2075) leaves out the reco digis whose 1/timeErr^2 is not finite; this
+    # chain also leaves out those with another non-finite value or a non-positive error (stock keeps them)
     finite = np.isfinite(reco["e"]) & np.isfinite(reco["e_err"]) & np.isfinite(reco["t"]) & np.isfinite(reco["t_err"])
     finite &= (reco["e_err"] > 0) & (reco["t_err"] > 0)
     n_nonfinite = int((~finite).sum())
