@@ -93,6 +93,17 @@ def parse_fcl(text):
     return out
 
 
+# keys of a module table that are not module settings: art reads module_type (and, for producers and filters,
+# errorOnFailureToPut), and config_dumper -P adds module_label to every module table (the replay menus). Every device
+# check of a module's keys accepts them (`unknown_keys`).
+FRAMEWORK_KEYS = frozenset(('module_type', 'module_label', 'errorOnFailureToPut'))
+
+
+def unknown_keys(table, known):
+    """The keys of a module (or nested) table outside `known` and the framework keys, sorted."""
+    return sorted(set(table) - set(known) - FRAMEWORK_KEYS)
+
+
 # module types the device evaluates, by role in a path
 ROLES = {'TimeClusterFilter': 'tc', 'HelixFilter': 'hs', 'KalSeedFilter': 'ks', 'DigiFilter': 'sd'}
 PATTERN_RECOGNITION = {'TimeClusterFinder': 'tpr', 'TZClusterFinder': 'apr', 'SimpleTimeCluster': 'cst',
@@ -122,8 +133,15 @@ def device_paths(cfg, names=None):
         family = PATTERN_RECOGNITION.get(modules[producer]['module_type'])
         if family is None:
             continue
-        unsupported = [t for t in types if t and t.endswith('Filter') and t not in ROLES
-                       and t not in ('PrescaleEvent', 'TriggerInfoMerger')]
+        # every filter module of the path must be one the device evaluates: a filter type it does not know (e.g.
+        # MultiHelixFilter, StrawHitFilter, Offline #2210 RandomEventPrescale) is not dropped silently, nor is a
+        # PrescaleEvent after the first filter (the device applies the first filter's prescale only)
+        flt = phys.get('filters', {})
+        fpos = [i for i, lbl in enumerate(labels) if lbl in flt]
+        unsupported = [t for i, (lbl, t) in enumerate(zip(labels, types))
+                       if (lbl in flt and t not in ROLES and t != 'PrescaleEvent')
+                       or (t and t.endswith('Filter') and t not in ROLES)
+                       or (t == 'PrescaleEvent' and i != fpos[0])]
         out[path] = {'family': family, 'tc_producer': producer, 'filters': filters,
                      'pitch': float(modules[producer].get('AveragePitch', 0.6)), 'unsupported': unsupported,
                      'min_helices': min([int(c.get('minNHelices', 1)) for r, _, c in filters if r == 'hs'] or [1])}
@@ -143,8 +161,9 @@ def prescale_factors(cfg, path):
 def other_paths(cfg, names=None):
     """Trigger paths without a TimeClusterFilter: {path: {'family': digi|lumi|None, 'filters': [(type, label, cfg)]}}.
 
-    digi: PrescaleEvent and DigiFilter on straw digis only; lumi: PrescaleEvent and LumiStreamFilter; None: anything
-    else (calorimeter filters, DigiFilter on calo digis), with the reason in 'unsupported'."""
+    digi: PrescaleEvent and DigiFilter on straw digis only; lumi: PrescaleEvent and LumiStreamFilter; prescale: a
+    PrescaleEvent only (e.g. minBias_unbiased, mu2e-trig-config v8_16_00); None: anything else (calorimeter filters,
+    DigiFilter on calo digis, RandomEventPrescale), with the reason in 'unsupported'."""
     phys = cfg['physics']
     filt = phys.get('filters', {})
     out = {}
@@ -159,7 +178,9 @@ def other_paths(cfg, names=None):
             continue
         rest = types - {'PrescaleEvent', 'MergeTriggerInfo'}
         family, why = None, sorted(rest)
-        if rest == {'DigiFilter'}:
+        if not rest:
+            family, why = ('prescale', []) if 'PrescaleEvent' in types else (None, ['no filter module'])
+        elif rest == {'DigiFilter'}:
             if all(c.get('useStrawDigi', False) and not c.get('useCaloDigi', False) for t, _, c in fl if t == 'DigiFilter'):
                 family, why = 'digi', []
             else:

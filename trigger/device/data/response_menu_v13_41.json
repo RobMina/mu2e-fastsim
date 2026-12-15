@@ -1,0 +1,4633 @@
+{
+ "about": "The trigger menu the shipped response rows were measured with: the module tables (module_label removed) of their paths in the stock replays of the Offline v13_41 production digis (the menu the digitization ran). Read by response.stale.",
+ "paths": {
+  "apr_Hlx_30": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprHlx50TCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprHlx50HSFilter"
+  ],
+  "apr_Hlx_50": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprHlx50TCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprHlx50HSFilter"
+  ],
+  "apr_TrkDe_50_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprTrkDe50D0200TCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprTrkDe50D0200HSFilter",
+   "TrigAprKSF",
+   "AprTrkDe50D0200KSFilter"
+  ],
+  "apr_TrkDe_70": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprTrkDe70TCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprTrkDe70HSFilter",
+   "TrigAprKSF",
+   "AprTrkDe70KSFilter"
+  ],
+  "apr_TrkDe_70_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprTrkDe70D0200TCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprTrkDe70D0200HSFilter",
+   "TrigAprKSF",
+   "AprTrkDe70D0200KSFilter"
+  ],
+  "apr_TrkDe_75": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprTrkDe75TCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprTrkDe75HSFilter",
+   "TrigAprKSF",
+   "AprTrkDe75KSFilter"
+  ],
+  "apr_TrkDe_75_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprTrkDe75D0200TCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprTrkDe75HSFilter",
+   "TrigAprKSF",
+   "AprTrkDe75D0200KSFilter"
+  ],
+  "apr_TrkDe_75m70p": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprTrkDe75m70pTCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprTrkDe75m70pHSFilter",
+   "TrigAprKSF",
+   "AprTrkDe75m70pKSFilter"
+  ],
+  "apr_TrkDe_75m70p_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprTrkDe75m70pD0200TCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprTrkDe75m70pD0200HSFilter",
+   "TrigAprKSF",
+   "AprTrkDe75m70pD0200KSFilter"
+  ],
+  "apr_TrkDe_80m70p": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprTrkDe80m70pTCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprTrkDe80m70pHSFilter",
+   "TrigAprKSF",
+   "AprTrkDe80m70pKSFilter"
+  ],
+  "apr_TrkDe_80m70p_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprTrkDe80m70pD0200TCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprTrkDe80m70pD0200HSFilter",
+   "TrigAprKSF",
+   "AprTrkDe80m70pD0200KSFilter"
+  ],
+  "apr_TrkUe_80m70p": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprTrkUe80m70pTCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprTrkUe80m70pHSFilter",
+   "TrigAprUeKSF",
+   "AprTrkUe80m70pKSFilter"
+  ],
+  "apr_TwoTrkDe_50": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprTrkDe50MultiHelixTCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprTrkDe50MultiHelixHSFilter",
+   "TrigAprKSF",
+   "AprTrkDe50MultiHelixKSFilter"
+  ],
+  "apr_TwoTrkDe_80m70p_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprTrkDe80m70pD0200MultiTrkTCFilter",
+   "TrigAprHelixFinder",
+   "TrigAprHelixMerger",
+   "AprTrkDe80m70pD0200MultiTrkHSFilter",
+   "TrigAprKSF",
+   "AprTrkDe80m70pD0200MultiTrkKSFilter"
+  ],
+  "apr_proton": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTZClusterFinder",
+   "AprProtonTCFilter",
+   "TrigAprProtonHelixFinder",
+   "TrigAprProtonHelixMerger",
+   "AprProtonHSFilter"
+  ],
+  "cpr_TrkDe_50_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigCalTimePeakFinder",
+   "CprTrkDe50D0200TCFilter",
+   "TrigCalHelixFinderDe",
+   "TrigCalHelixMergerDe",
+   "CprTrkDe50D0200HSFilter",
+   "TrigCalSeedFitDe",
+   "CprTrkDe50D0200KSFilter"
+  ],
+  "cpr_TrkDe_70": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigCalTimePeakFinder",
+   "CprTrkDe70TCFilter",
+   "TrigCalHelixFinderDe",
+   "TrigCalHelixMergerDe",
+   "CprTrkDe70HSFilter",
+   "TrigCalSeedFitDe",
+   "CprTrkDe70KSFilter"
+  ],
+  "cpr_TrkDe_70_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigCalTimePeakFinder",
+   "CprTrkDe70D0200TCFilter",
+   "TrigCalHelixFinderDe",
+   "TrigCalHelixMergerDe",
+   "CprTrkDe70D0200HSFilter",
+   "TrigCalSeedFitDe",
+   "CprTrkDe70D0200KSFilter"
+  ],
+  "cpr_TrkDe_75": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigCalTimePeakFinder",
+   "CprTrkDe75TCFilter",
+   "TrigCalHelixFinderDe",
+   "TrigCalHelixMergerDe",
+   "CprTrkDe75HSFilter",
+   "TrigCalSeedFitDe",
+   "CprTrkDe75KSFilter"
+  ],
+  "cpr_TrkDe_75_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigCalTimePeakFinder",
+   "CprTrkDe75D0200TCFilter",
+   "TrigCalHelixFinderDe",
+   "TrigCalHelixMergerDe",
+   "CprTrkDe75D0200HSFilter",
+   "TrigCalSeedFitDe",
+   "CprTrkDe75D0200KSFilter"
+  ],
+  "cpr_TrkDe_75m70p": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigCalTimePeakFinder",
+   "CprTrkDe75m70pTCFilter",
+   "TrigCalHelixFinderDe",
+   "TrigCalHelixMergerDe",
+   "CprTrkDe75m70pHSFilter",
+   "TrigCalSeedFitDe",
+   "CprTrkDe75m70pKSFilter"
+  ],
+  "cpr_TrkDe_75m70p_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigCalTimePeakFinder",
+   "CprTrkDe75m70pD0200TCFilter",
+   "TrigCalHelixFinderDe",
+   "TrigCalHelixMergerDe",
+   "CprTrkDe75m70pD0200HSFilter",
+   "TrigCalSeedFitDe",
+   "CprTrkDe75m70pD0200KSFilter"
+  ],
+  "cpr_TrkDe_80m70p": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigCalTimePeakFinder",
+   "CprTrkDe80m70pTCFilter",
+   "TrigCalHelixFinderDe",
+   "TrigCalHelixMergerDe",
+   "CprTrkDe80m70pHSFilter",
+   "TrigCalSeedFitDe",
+   "CprTrkDe80m70pKSFilter"
+  ],
+  "cpr_TrkDe_80m70p_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigCalTimePeakFinder",
+   "CprTrkDe80m70pD0200TCFilter",
+   "TrigCalHelixFinderDe",
+   "TrigCalHelixMergerDe",
+   "CprTrkDe80m70pD0200HSFilter",
+   "TrigCalSeedFitDe",
+   "CprTrkDe80m70pD0200KSFilter"
+  ],
+  "mpr_TrkDe_80m70p_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTimeClusterFinder",
+   "MprTrkDe80m70pD0200TCFilter",
+   "TrigRobustMultiHelixFinder",
+   "TrigMprHelixMergerDe",
+   "MprTrkDe80m70pD0200HSFilter",
+   "TrigMprKSFDe",
+   "MprTrkDe80m70pD0200KSFilter"
+  ],
+  "tpr_HlxDe_30p_IPA": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTimeClusterFinder",
+   "TprHlxDe30pIPATCFilter",
+   "TrigHelixFinder",
+   "TrigHelixMergerDe",
+   "TprHlxDe30pIPAHSFilter"
+  ],
+  "tpr_HlxDe_30p_IPAPhi": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTimeClusterFinder",
+   "TprHlxDe30pIPAPhiTCFilter",
+   "TrigHelixFinder",
+   "TrigHelixMergerDe",
+   "TprHlxDe30pIPAPhiHSFilter"
+  ],
+  "tpr_HlxDe_70m50p": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTimeClusterFinder",
+   "TprHlxDe70m50pTCFilter",
+   "TrigHelixFinder",
+   "TrigHelixMergerDe",
+   "TprHlxDe70m50pHSFilter"
+  ],
+  "tpr_HlxUe_50m30p": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTimeClusterFinderUe",
+   "TprHlxUe50m30pTCFilter",
+   "TrigHelixFinderUe",
+   "TrigHelixMergerUe",
+   "TprHlxUe50m30pHSFilter"
+  ],
+  "tpr_TrkDe_50_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTimeClusterFinder",
+   "TprTrkDe50D0200TCFilter",
+   "TrigHelixFinder",
+   "TrigHelixMergerDe",
+   "TprTrkDe50D0200HSFilter",
+   "TrigKSFDe",
+   "TprTrkDe50D0200KSFilter"
+  ],
+  "tpr_TrkDe_80m70p": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTimeClusterFinder",
+   "TprTrkDe80m70pTCFilter",
+   "TrigHelixFinder",
+   "TrigHelixMergerDe",
+   "TprTrkDe80m70pHSFilter",
+   "TrigKSFDe",
+   "TprTrkDe80m70pKSFilter"
+  ],
+  "tpr_TrkDe_80m70p_D0200": [
+   "CaloHitMakerFast",
+   "CaloClusterFast",
+   "TrigMakeSH",
+   "TrigMakePH",
+   "TrigFlagPH",
+   "TrigTimeClusterFinder",
+   "TprTrkDe80m70pD0200TCFilter",
+   "TrigHelixFinder",
+   "TrigHelixMergerDe",
+   "TprTrkDe80m70pD0200HSFilter",
+   "TrigKSFDe",
+   "TprTrkDe80m70pD0200KSFilter"
+  ]
+ },
+ "modules": {
+  "AprHlx50HSFilter": {
+   "helixSeedCollection": "TrigAprHelixMerger",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 40,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 30,
+    "minNLoops": 0,
+    "minNStrawHits": 20,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 40,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 50,
+    "minNLoops": 0,
+    "minNStrawHits": 20,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "AprHlx50TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 10,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder"
+  },
+  "AprProtonHSFilter": {
+   "helixSeedCollection": "TrigAprProtonHelixMerger",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 40,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 80,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 40,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 80,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "AprProtonTCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 10,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder:proton"
+  },
+  "AprTrkDe50D0200HSFilter": {
+   "helixSeedCollection": "TrigAprHelixMerger",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 500,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 50,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 500,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 50,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "AprTrkDe50D0200KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 50,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 50,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigAprKSF"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "AprTrkDe50D0200TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder"
+  },
+  "AprTrkDe50MultiHelixHSFilter": {
+   "helixSeedCollection": "TrigAprHelixMerger",
+   "minNHelices": 2,
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 500,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 50,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 500,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 50,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "AprTrkDe50MultiHelixKSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 50,
+     "minNStrawHits": 12,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 50,
+     "minNStrawHits": 12,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigAprKSF"
+   ],
+   "minNTrks": 2,
+   "module_type": "KalSeedFilter"
+  },
+  "AprTrkDe50MultiHelixTCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 10,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder"
+  },
+  "AprTrkDe70D0200HSFilter": {
+   "helixSeedCollection": "TrigAprHelixMerger",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 300,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 140,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 65,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 300,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 140,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 65,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "AprTrkDe70D0200KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigAprKSF"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "AprTrkDe70D0200TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder"
+  },
+  "AprTrkDe70HSFilter": {
+   "helixSeedCollection": "TrigAprHelixMerger",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 65,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 65,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "AprTrkDe70KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigAprKSF"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "AprTrkDe70TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder"
+  },
+  "AprTrkDe75D0200KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 75,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 75,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigAprKSF"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "AprTrkDe75D0200TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder"
+  },
+  "AprTrkDe75HSFilter": {
+   "helixSeedCollection": "TrigAprHelixMerger",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "AprTrkDe75KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 75,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 75,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigAprKSF"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "AprTrkDe75TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder"
+  },
+  "AprTrkDe75m70pD0200HSFilter": {
+   "helixSeedCollection": "TrigAprHelixMerger",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 300,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 140,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 65,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 300,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 140,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "AprTrkDe75m70pD0200KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 75,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigAprKSF"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "AprTrkDe75m70pD0200TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder"
+  },
+  "AprTrkDe75m70pHSFilter": {
+   "helixSeedCollection": "TrigAprHelixMerger",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 65,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "AprTrkDe75m70pKSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 75,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigAprKSF"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "AprTrkDe75m70pTCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder"
+  },
+  "AprTrkDe80m70pD0200HSFilter": {
+   "helixSeedCollection": "TrigAprHelixMerger",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 300,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 140,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 300,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 140,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 80,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "AprTrkDe80m70pD0200KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 80,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigAprKSF"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "AprTrkDe80m70pD0200MultiTrkHSFilter": {
+   "helixSeedCollection": "TrigAprHelixMerger",
+   "minNHelices": 2,
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 500,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 150,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 500,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 80,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "AprTrkDe80m70pD0200MultiTrkKSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 80,
+     "minNStrawHits": 12,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 80,
+     "minNStrawHits": 12,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigAprKSF"
+   ],
+   "minNTrks": 2,
+   "module_type": "KalSeedFilter"
+  },
+  "AprTrkDe80m70pD0200MultiTrkTCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 10,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder"
+  },
+  "AprTrkDe80m70pD0200TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder"
+  },
+  "AprTrkDe80m70pHSFilter": {
+   "helixSeedCollection": "TrigAprHelixMerger",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 80,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "AprTrkDe80m70pKSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 80,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigAprKSF"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "AprTrkDe80m70pTCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder"
+  },
+  "AprTrkUe80m70pHSFilter": {
+   "helixSeedCollection": "TrigAprHelixMerger",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 2000,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 80,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "AprTrkUe80m70pKSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "upstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 0,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 80,
+     "minNStrawHits": 15,
+     "minTanDip": -100,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "upstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 2000,
+     "maxTanDip": 0,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": -100,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigAprUeKSF"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "AprTrkUe80m70pTCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTZClusterFinder"
+  },
+  "CaloClusterFast": {
+   "EminSeed": 10,
+   "EnoiseCut": 1,
+   "ExpandCut": 1,
+   "caloHitCollection": "CaloHitMakerFast:calo",
+   "deltaTime": 10,
+   "diagLevel": 0,
+   "extendSearch": true,
+   "minSiPMPerHit": 2,
+   "module_type": "CaloClusterFast",
+   "timeOffset": -61
+  },
+  "CaloHitMakerFast": {
+   "ProtonBunchTimeTag": "EWMProducer",
+   "caloDigiCollection": "CaloDigiMaker",
+   "caphriEDepMax": 5,
+   "caphriEDepMin": 1,
+   "deltaTPulses": 11,
+   "diagLevel": 0,
+   "module_type": "CaloHitMakerFast",
+   "nPEperMeV": 30,
+   "nSigmaNoise": 4,
+   "noiseLevelMeV": 0.55
+  },
+  "CprTrkDe50D0200HSFilter": {
+   "helixSeedCollection": "TrigCalHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 500,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 300,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 40,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 500,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 350,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -350,
+    "minHitRatio": 0.4,
+    "minMomentum": 50,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "CprTrkDe50D0200KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 50,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 50,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigCalSeedFitDe"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "CprTrkDe50D0200TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigCalTimePeakFinder"
+  },
+  "CprTrkDe70D0200HSFilter": {
+   "helixSeedCollection": "TrigCalHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 330,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 300,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 100,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 65,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 330,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 350,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 140,
+    "minD0": -350,
+    "minHitRatio": 0.4,
+    "minMomentum": 65,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "CprTrkDe70D0200KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigCalSeedFitDe"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "CprTrkDe70D0200TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": true,
+   "timeClusterCollection": "TrigCalTimePeakFinder"
+  },
+  "CprTrkDe70HSFilter": {
+   "helixSeedCollection": "TrigCalHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 600,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 65,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 600,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 65,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "CprTrkDe70KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigCalSeedFitDe"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "CprTrkDe70TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": true,
+   "timeClusterCollection": "TrigCalTimePeakFinder"
+  },
+  "CprTrkDe75D0200HSFilter": {
+   "helixSeedCollection": "TrigCalHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 330,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 300,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 100,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 330,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 350,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 140,
+    "minD0": -350,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "CprTrkDe75D0200KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 75,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 75,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigCalSeedFitDe"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "CprTrkDe75D0200TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": true,
+   "timeClusterCollection": "TrigCalTimePeakFinder"
+  },
+  "CprTrkDe75HSFilter": {
+   "helixSeedCollection": "TrigCalHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 600,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 600,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "CprTrkDe75KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 75,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 75,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigCalSeedFitDe"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "CprTrkDe75TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": true,
+   "timeClusterCollection": "TrigCalTimePeakFinder"
+  },
+  "CprTrkDe75m70pD0200HSFilter": {
+   "helixSeedCollection": "TrigCalHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 330,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 300,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 100,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 60,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 330,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 350,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 140,
+    "minD0": -350,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "CprTrkDe75m70pD0200KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 75,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigCalSeedFitDe"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "CprTrkDe75m70pD0200TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": true,
+   "timeClusterCollection": "TrigCalTimePeakFinder"
+  },
+  "CprTrkDe75m70pHSFilter": {
+   "helixSeedCollection": "TrigCalHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 600,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 65,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 600,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "CprTrkDe75m70pKSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 75,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigCalSeedFitDe"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "CprTrkDe75m70pTCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": true,
+   "timeClusterCollection": "TrigCalTimePeakFinder"
+  },
+  "CprTrkDe80m70pD0200HSFilter": {
+   "helixSeedCollection": "TrigCalHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 330,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 300,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 100,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 60,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 330,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 350,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 140,
+    "minD0": -350,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "CprTrkDe80m70pD0200KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 80,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigCalSeedFitDe"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "CprTrkDe80m70pD0200TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": true,
+   "timeClusterCollection": "TrigCalTimePeakFinder"
+  },
+  "CprTrkDe80m70pHSFilter": {
+   "helixSeedCollection": "TrigCalHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 600,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 60,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 5,
+    "maxChi2XY": 5,
+    "maxD0": 600,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "CprTrkDe80m70pKSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 80,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigCalSeedFitDe"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "CprTrkDe80m70pTCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": true,
+   "timeClusterCollection": "TrigCalTimePeakFinder"
+  },
+  "MprTrkDe80m70pD0200HSFilter": {
+   "helixSeedCollection": "TrigMprHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 330,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 100,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 60,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 300,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 140,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "MprTrkDe80m70pD0200KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 80,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigMprKSFDe"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "MprTrkDe80m70pD0200TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTimeClusterFinder"
+  },
+  "TprHlxDe30pIPAHSFilter": {
+   "helixSeedCollection": "TrigHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 500,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 500,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 40,
+    "minD0": 200,
+    "minHitRatio": 0.5,
+    "minMomentum": 30,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "TprHlxDe30pIPAPhiHSFilter": {
+   "helixSeedCollection": "TrigHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 500,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 500,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 40,
+    "minD0": 200,
+    "minHitRatio": 0.5,
+    "minMomentum": 30,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": true,
+    "prescalerPar": {
+     "amplitude": 6.2,
+     "frequency": 0.9675,
+     "phase": 0.1396
+    },
+    "requireCaloCluster": false
+   }
+  },
+  "TprHlxDe30pIPAPhiTCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTimeClusterFinder"
+  },
+  "TprHlxDe30pIPATCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTimeClusterFinder"
+  },
+  "TprHlxDe70m50pHSFilter": {
+   "helixSeedCollection": "TrigHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 800,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -800,
+    "minHitRatio": 0.5,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 50,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "TprHlxDe70m50pTCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTimeClusterFinder"
+  },
+  "TprHlxUe50m30pHSFilter": {
+   "helixSeedCollection": "TrigHelixMergerUe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 800,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -800,
+    "minHitRatio": 0.4,
+    "minMomentum": 50,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 800,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -800,
+    "minHitRatio": 0.4,
+    "minMomentum": 30,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "TprHlxUe50m30pTCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTimeClusterFinderUe"
+  },
+  "TprTrkDe50D0200HSFilter": {
+   "helixSeedCollection": "TrigHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 500,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 50,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": true,
+    "maxAbsLambda": 500,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 50,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "TprTrkDe50D0200KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 50,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 50,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigKSFDe"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "TprTrkDe50D0200TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 10,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTimeClusterFinder"
+  },
+  "TprTrkDe80m70pD0200HSFilter": {
+   "helixSeedCollection": "TrigHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": false,
+    "maxAbsLambda": 330,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 100,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 60,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": false,
+    "maxAbsLambda": 300,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 300,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 140,
+    "minD0": -150,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "TprTrkDe80m70pD0200KSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 80,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 200,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 100,
+     "minD0": -200,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigKSFDe"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "TprTrkDe80m70pD0200TCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTimeClusterFinder"
+  },
+  "TprTrkDe80m70pHSFilter": {
+   "helixSeedCollection": "TrigHelixMergerDe",
+   "module_type": "HelixFilter",
+   "negHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": false,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 60,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   },
+   "posHelicitySelection": {
+    "configured": true,
+    "doHelicityCheck": false,
+    "maxAbsLambda": 1000,
+    "maxChi2PhiZ": 8,
+    "maxChi2XY": 8,
+    "maxD0": 600,
+    "maxMomentum": 500,
+    "maxNLoops": 30,
+    "minAbsLambda": 50,
+    "minD0": -600,
+    "minHitRatio": 0.4,
+    "minMomentum": 70,
+    "minNLoops": 0,
+    "minNStrawHits": 15,
+    "minPt": 0,
+    "prescaleUsingD0Phi": false,
+    "requireCaloCluster": false
+   }
+  },
+  "TprTrkDe80m70pKSFilter": {
+   "KalSeedCuts": [
+    {
+     "fitdirection": "downstream",
+     "fitparticle": 11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 1000,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 80,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    },
+    {
+     "fitdirection": "downstream",
+     "fitparticle": -11,
+     "maxChi2DOF": 20,
+     "maxD0": 600,
+     "maxMomErr": 10,
+     "maxMomentum": 500,
+     "maxTanDip": 1000,
+     "minD0": -600,
+     "minFitCons": -1,
+     "minMomentum": 70,
+     "minNStrawHits": 15,
+     "minTanDip": 0,
+     "requireCaloCluster": false
+    }
+   ],
+   "kalSeedCollections": [
+    "TrigKSFDe"
+   ],
+   "module_type": "KalSeedFilter"
+  },
+  "TprTrkDe80m70pTCFilter": {
+   "ComboHitCollection": "TrigMakePH",
+   "minNStrawHits": 15,
+   "module_type": "TimeClusterFilter",
+   "requireCaloCluster": false,
+   "timeClusterCollection": "TrigTimeClusterFinder"
+  },
+  "TrigAprHelixFinder": {
+   "caloClusterSigma": 30,
+   "ccCollLabel": "CaloClusterFast",
+   "chCollLabel": "TrigFlagPH",
+   "chi2LineSaveThresh": 5,
+   "diagLevel": 0,
+   "diagPlugin": {
+    "debug": 0,
+    "display": true,
+    "showProtons": false,
+    "simTag": "",
+    "strawDigiMCTag": "",
+    "tool_type": "AgnosticHelixFinderDiag"
+   },
+   "doAverageFlag": true,
+   "doEDepFlag": true,
+   "doIsolationFlag": true,
+   "eDepFlagThresh": 0.003,
+   "findMultipleHelices": true,
+   "intenseClusterThresh": 60,
+   "intenseEventThresh": 30,
+   "isoMinHitsNear": 2,
+   "isoRad": 150,
+   "max2PiAmbigResidual": 2,
+   "maxCircleRecoverSigma": 3,
+   "maxDphiDz": 0.025,
+   "maxEDepAvg": 0.0025,
+   "maxHelixMomentum": 400,
+   "maxHelixPerpMomentum": 140,
+   "maxLineRecoverSigma": 3,
+   "maxNHitsRatio": 1.5,
+   "maxPhiZResidual": 2,
+   "maxSeedCircleResidual": 2,
+   "maxSeedLineGap": 250,
+   "maxSegmentChi2": 2,
+   "maxTripletDz": 500,
+   "maxZWindow": 700,
+   "minDistCut": 20,
+   "minFinalSeedHits": 7,
+   "minHelixMomentum": 30,
+   "minHelixPerpMomentum": 20,
+   "minLineSegmentHits": 3,
+   "minNHelixComboHits": 10,
+   "minNHelixStrawHits": 12,
+   "minSeedCircleHits": 7,
+   "minTripletArea": 10000,
+   "minTripletDist": 50,
+   "minTripletDz": 50,
+   "minTripletSeedZ": 0,
+   "module_type": "AgnosticHelixFinder",
+   "segMultiplier": 3,
+   "tcCollLabel": "TrigTZClusterFinder",
+   "tzSlopeSigThresh": 5,
+   "useStoppingTarget": true,
+   "validHelixDirections": [
+    "downstream",
+    "upstream",
+    "unknown"
+   ]
+  },
+  "TrigAprHelixMerger": {
+   "HelixFinders": [
+    "TrigAprHelixFinder"
+   ],
+   "MinHitOverlapFraction": 0.5,
+   "MinNHitOverlap": 10,
+   "debugLevel": 0,
+   "deltanh": 5,
+   "module_type": "MergeHelices",
+   "scaleXY": 1.1,
+   "scaleZPhi": 0.75
+  },
+  "TrigAprKSF": {
+   "ExtensionSettings": {
+    "BCorrTolerance": 0.01,
+    "BFieldCorrection": true,
+    "BkgANNSHUSettings": [
+     [
+      "Offline/Mu2eKinKal/data/TrainBkgTrigger.dat",
+      0.2,
+      "Inactive",
+      0
+     ]
+    ],
+    "CADSHUSettings": [
+     [
+      30,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ],
+     [
+      20,
+      20,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ]
+    ],
+    "ConvergenceDeltaChisq": 0.1,
+    "Deweight": 1000000.0,
+    "DivergenceDeltaChisq": 10,
+    "DivergenceDeltaParams": 1000000.0,
+    "DivergenceGap": 10,
+    "MaxNIter": 2,
+    "MetaIterationSettings": [
+     [
+      2,
+      "CADSHU"
+     ],
+     [
+      0,
+      "CADSHU:BkgANNSHU"
+     ]
+    ],
+    "MinDomainTimeStep": 0,
+    "MinNDOF": 1,
+    "PrintLevel": 0,
+    "ProcessEnds": false,
+    "StrawXingUpdaterSettings": [
+     [
+      2.5,
+      5,
+      true,
+      0
+     ]
+    ]
+   },
+   "FitDirection": "downstream",
+   "FitSettings": {
+    "BCorrTolerance": 0.01,
+    "BFieldCorrection": true,
+    "BkgANNSHUSettings": [],
+    "CADSHUSettings": [
+     [
+      60,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ],
+     [
+      40,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ]
+    ],
+    "ConvergenceDeltaChisq": 0.1,
+    "Deweight": 1000000.0,
+    "DivergenceDeltaChisq": 10,
+    "DivergenceDeltaParams": 1000000.0,
+    "DivergenceGap": 10,
+    "MaxNIter": 2,
+    "MetaIterationSettings": [
+     [
+      4,
+      "CADSHU"
+     ],
+     [
+      3,
+      "CADSHU"
+     ]
+    ],
+    "MinDomainTimeStep": 0,
+    "MinNDOF": 1,
+    "PrintLevel": 0,
+    "ProcessEnds": false,
+    "StrawXingUpdaterSettings": [
+     [
+      2.5,
+      10,
+      true,
+      0
+     ]
+    ]
+   },
+   "HelixMask": {
+    "MinHelixMom": 50
+   },
+   "KKFitSettings": {
+    "AddHitReject": [
+     "Dead"
+    ],
+    "AddHitSelect": [],
+    "AddHits": false,
+    "AddMaterial": false,
+    "AddStrawMinDz": 0,
+    "CaloPositionResolution": 9,
+    "CaloPropagationSpeed": 200,
+    "CaloTimeResolution": 0.5,
+    "CaloTrackerTimeOffset": -0.41,
+    "IntersectionTolerance": 0.1,
+    "MaterialCorrection": true,
+    "MaxCaloClusterDOCA": 150,
+    "MaxCaloClusterDt": 25,
+    "MaxDStraw": 2,
+    "MaxStrawDOCA": 5,
+    "MaxStrawDOCAConsistency": 1,
+    "MaxStrawHitDOCA": 10,
+    "MaxStrawHitDt": 50,
+    "MaxStrawUposBuffer": 0,
+    "MinCaloClusterEnergy": 10,
+    "MinNStrawHits": 5,
+    "PrintLevel": 0,
+    "SampleInBounds": true,
+    "SampleInRange": true,
+    "SampleSurfaces": [],
+    "SaveDomains": false,
+    "SaveHitCalibInfo": false,
+    "SaveMaterialXings": false,
+    "SaveTrajectory": "T0",
+    "SkipStrawCheck": false,
+    "StrawHitClusterDeltaStraw": 3,
+    "StrawHitClusterDeltaT": 1,
+    "StrawHitClusterLevel": "none",
+    "StrawNBuffer": 0,
+    "TPOCAPrecision": 0.0001,
+    "UseCaloCluster": true
+   },
+   "ModuleSettings": {
+    "CaloClusterCollection": "CaloClusterFast",
+    "ComboHitCollection": "TrigMakeSH",
+    "FitParticle": 11,
+    "HelixSeedCollections": [
+     "TrigAprHelixMerger"
+    ],
+    "SeedErrors": [
+     5,
+     5,
+     5,
+     5,
+     0.02,
+     5
+    ],
+    "SeedFlags": [
+     "HelixOK"
+    ]
+   },
+   "UsePDGCharge": false,
+   "module_type": "LoopHelixFit"
+  },
+  "TrigAprProtonHelixFinder": {
+   "caloClusterSigma": 30,
+   "ccCollLabel": "CaloClusterFast",
+   "chCollLabel": "TrigFlagPH",
+   "chi2LineSaveThresh": 5,
+   "diagLevel": 0,
+   "diagPlugin": {
+    "debug": 0,
+    "display": true,
+    "showProtons": false,
+    "simTag": "",
+    "strawDigiMCTag": "",
+    "tool_type": "AgnosticHelixFinderDiag"
+   },
+   "doAverageFlag": true,
+   "doEDepFlag": false,
+   "doIsolationFlag": true,
+   "eDepFlagThresh": 0.003,
+   "findMultipleHelices": true,
+   "intenseClusterThresh": 60,
+   "intenseEventThresh": 30,
+   "isoMinHitsNear": 2,
+   "isoRad": 150,
+   "max2PiAmbigResidual": 2,
+   "maxCircleRecoverSigma": 3,
+   "maxDphiDz": 0.025,
+   "maxEDepAvg": 100,
+   "maxHelixMomentum": 400,
+   "maxHelixPerpMomentum": 140,
+   "maxLineRecoverSigma": 3,
+   "maxNHitsRatio": 1.5,
+   "maxPhiZResidual": 2,
+   "maxSeedCircleResidual": 2,
+   "maxSeedLineGap": 250,
+   "maxSegmentChi2": 2,
+   "maxTripletDz": 500,
+   "maxZWindow": 700,
+   "minDistCut": 20,
+   "minFinalSeedHits": 7,
+   "minHelixMomentum": 30,
+   "minHelixPerpMomentum": 20,
+   "minLineSegmentHits": 3,
+   "minNHelixComboHits": 10,
+   "minNHelixStrawHits": 12,
+   "minSeedCircleHits": 7,
+   "minTripletArea": 10000,
+   "minTripletDist": 50,
+   "minTripletDz": 50,
+   "minTripletSeedZ": 0,
+   "module_type": "AgnosticHelixFinder",
+   "segMultiplier": 3,
+   "tcCollLabel": "TrigTZClusterFinder:proton",
+   "tzSlopeSigThresh": 5,
+   "useStoppingTarget": true,
+   "validHelixDirections": [
+    "downstream",
+    "upstream",
+    "unknown"
+   ]
+  },
+  "TrigAprProtonHelixMerger": {
+   "HelixFinders": [
+    "TrigAprProtonHelixFinder"
+   ],
+   "MinHitOverlapFraction": 0.5,
+   "MinNHitOverlap": 10,
+   "debugLevel": 0,
+   "deltanh": 5,
+   "module_type": "MergeHelices",
+   "scaleXY": 1.1,
+   "scaleZPhi": 0.75
+  },
+  "TrigAprUeKSF": {
+   "ExtensionSettings": {
+    "BCorrTolerance": 0.01,
+    "BFieldCorrection": true,
+    "BkgANNSHUSettings": [
+     [
+      "Offline/Mu2eKinKal/data/TrainBkgTrigger.dat",
+      0.2,
+      "Inactive",
+      0
+     ]
+    ],
+    "CADSHUSettings": [
+     [
+      30,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ],
+     [
+      20,
+      20,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ]
+    ],
+    "ConvergenceDeltaChisq": 0.1,
+    "Deweight": 1000000.0,
+    "DivergenceDeltaChisq": 10,
+    "DivergenceDeltaParams": 1000000.0,
+    "DivergenceGap": 10,
+    "MaxNIter": 2,
+    "MetaIterationSettings": [
+     [
+      2,
+      "CADSHU"
+     ],
+     [
+      0,
+      "CADSHU:BkgANNSHU"
+     ]
+    ],
+    "MinDomainTimeStep": 0,
+    "MinNDOF": 1,
+    "PrintLevel": 0,
+    "ProcessEnds": false,
+    "StrawXingUpdaterSettings": [
+     [
+      2.5,
+      5,
+      true,
+      0
+     ]
+    ]
+   },
+   "FitDirection": "upstream",
+   "FitSettings": {
+    "BCorrTolerance": 0.01,
+    "BFieldCorrection": true,
+    "BkgANNSHUSettings": [],
+    "CADSHUSettings": [
+     [
+      60,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ],
+     [
+      40,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ]
+    ],
+    "ConvergenceDeltaChisq": 0.1,
+    "Deweight": 1000000.0,
+    "DivergenceDeltaChisq": 10,
+    "DivergenceDeltaParams": 1000000.0,
+    "DivergenceGap": 10,
+    "MaxNIter": 2,
+    "MetaIterationSettings": [
+     [
+      4,
+      "CADSHU"
+     ],
+     [
+      3,
+      "CADSHU"
+     ]
+    ],
+    "MinDomainTimeStep": 0,
+    "MinNDOF": 1,
+    "PrintLevel": 0,
+    "ProcessEnds": false,
+    "StrawXingUpdaterSettings": [
+     [
+      2.5,
+      10,
+      true,
+      0
+     ]
+    ]
+   },
+   "HelixMask": {
+    "MinHelixMom": 50
+   },
+   "KKFitSettings": {
+    "AddHitReject": [
+     "Dead"
+    ],
+    "AddHitSelect": [],
+    "AddHits": false,
+    "AddMaterial": false,
+    "AddStrawMinDz": 0,
+    "CaloPositionResolution": 9,
+    "CaloPropagationSpeed": 200,
+    "CaloTimeResolution": 0.5,
+    "CaloTrackerTimeOffset": -0.41,
+    "IntersectionTolerance": 0.1,
+    "MaterialCorrection": true,
+    "MaxCaloClusterDOCA": 150,
+    "MaxCaloClusterDt": 25,
+    "MaxDStraw": 2,
+    "MaxStrawDOCA": 5,
+    "MaxStrawDOCAConsistency": 1,
+    "MaxStrawHitDOCA": 10,
+    "MaxStrawHitDt": 50,
+    "MaxStrawUposBuffer": 0,
+    "MinCaloClusterEnergy": 10,
+    "MinNStrawHits": 5,
+    "PrintLevel": 0,
+    "SampleInBounds": true,
+    "SampleInRange": true,
+    "SampleSurfaces": [],
+    "SaveDomains": false,
+    "SaveHitCalibInfo": false,
+    "SaveMaterialXings": false,
+    "SaveTrajectory": "T0",
+    "SkipStrawCheck": false,
+    "StrawHitClusterDeltaStraw": 3,
+    "StrawHitClusterDeltaT": 1,
+    "StrawHitClusterLevel": "none",
+    "StrawNBuffer": 0,
+    "TPOCAPrecision": 0.0001,
+    "UseCaloCluster": true
+   },
+   "ModuleSettings": {
+    "CaloClusterCollection": "CaloClusterFast",
+    "ComboHitCollection": "TrigMakeSH",
+    "FitParticle": 11,
+    "HelixSeedCollections": [
+     "TrigAprHelixMerger"
+    ],
+    "SeedErrors": [
+     5,
+     5,
+     5,
+     5,
+     0.02,
+     5
+    ],
+    "SeedFlags": [
+     "HelixOK"
+    ]
+   },
+   "UsePDGCharge": false,
+   "module_type": "LoopHelixFit"
+  },
+  "TrigCalHelixFinderDe": {
+   "Helicities": [
+    -1,
+    1
+   ],
+   "HelixFinderAlg": {
+    "BackgroundSelectionBits": [
+     "Background",
+     "Noisy",
+     "Dead"
+    ],
+    "HelixFitSelectionBits": [],
+    "chi2hel3DMax": 9,
+    "chi2xyMax": 5,
+    "chi2zphiMax": 5,
+    "debugLevel": 0,
+    "debugLevel2": 0,
+    "dfdzErr": 0.1,
+    "diagLevel": 0,
+    "distPatRec": 100,
+    "dzOverHelPitchCut": 0.7,
+    "filter": true,
+    "hitChi2Max": 25,
+    "initDfDz": 0,
+    "maxAbsTanDip": 2,
+    "maxDfDz": 0.025,
+    "maxElectronHitEnergy": 0.005,
+    "maxNHitsRatio": 1.5,
+    "maxP": 150,
+    "maxPanelToHelixDPhi": 1.309,
+    "maxXDPhi": 5,
+    "maxZTripletSearch": 0,
+    "minAbsTanDip": 0.3,
+    "minArea": 5000,
+    "minDeltaNShPatRec": 2,
+    "minDfDz": 0.002,
+    "minNHit": 10,
+    "minP": 50,
+    "mindist": 500,
+    "mostProbableDfDz": 0.00475,
+    "nHitsMaxPerPanel": 1,
+    "plotall": false,
+    "procAllTCs": false,
+    "sigmaPhi": 0.1636,
+    "slopeRatioLimit": 0.8,
+    "targetconsistent": 0,
+    "usetarget": true,
+    "weight3D": 0.12,
+    "weightXY": 1.11,
+    "weightZPhi": 0.75,
+    "xyWeights": false,
+    "zWeights": false
+   },
+   "StrawHitCollectionLabel": "TrigFlagPH",
+   "TimeClusterCollectionLabel": "TrigCalTimePeakFinder",
+   "debugLevel": 0,
+   "diagLevel": 0,
+   "diagPlugin": {
+    "mcTruth": 0,
+    "mcUtils": {
+     "comboHitCollTag": "TrigMakeSH",
+     "strawDigiMCCollTag": "compressDigiMCs",
+     "tool_type": "TrkPatRecMcUtils"
+    },
+    "tool_type": "CalHelixFinderDiag"
+   },
+   "doSingleOutput": true,
+   "fitdirection": "downstream",
+   "fitparticle": 11,
+   "maxEDepAvg": 0.0025,
+   "minNHitsTimeCluster": 10,
+   "module_type": "CalHelixFinder",
+   "printFrequency": 100
+  },
+  "TrigCalHelixMergerDe": {
+   "HelixFinders": [
+    "TrigCalHelixFinderDe"
+   ],
+   "MinHitOverlapFraction": 0.5,
+   "MinNHitOverlap": 10,
+   "debugLevel": 0,
+   "deltanh": 5,
+   "module_type": "MergeHelices",
+   "scaleXY": 1.1,
+   "scaleZPhi": 0.75
+  },
+  "TrigCalSeedFitDe": {
+   "ExtensionSettings": {
+    "BCorrTolerance": 0.01,
+    "BFieldCorrection": true,
+    "BkgANNSHUSettings": [
+     [
+      "Offline/Mu2eKinKal/data/TrainBkgTrigger.dat",
+      0.2,
+      "Inactive",
+      0
+     ]
+    ],
+    "CADSHUSettings": [
+     [
+      30,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ],
+     [
+      20,
+      20,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ]
+    ],
+    "ConvergenceDeltaChisq": 0.1,
+    "Deweight": 1000000.0,
+    "DivergenceDeltaChisq": 10,
+    "DivergenceDeltaParams": 1000000.0,
+    "DivergenceGap": 10,
+    "MaxNIter": 2,
+    "MetaIterationSettings": [
+     [
+      2,
+      "CADSHU"
+     ],
+     [
+      0,
+      "CADSHU:BkgANNSHU"
+     ]
+    ],
+    "MinDomainTimeStep": 0,
+    "MinNDOF": 1,
+    "PrintLevel": 0,
+    "ProcessEnds": false,
+    "StrawXingUpdaterSettings": [
+     [
+      2.5,
+      5,
+      true,
+      0
+     ]
+    ]
+   },
+   "FitDirection": "downstream",
+   "FitSettings": {
+    "BCorrTolerance": 0.01,
+    "BFieldCorrection": true,
+    "BkgANNSHUSettings": [],
+    "CADSHUSettings": [
+     [
+      60,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ],
+     [
+      40,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ]
+    ],
+    "ConvergenceDeltaChisq": 0.1,
+    "Deweight": 1000000.0,
+    "DivergenceDeltaChisq": 10,
+    "DivergenceDeltaParams": 1000000.0,
+    "DivergenceGap": 10,
+    "MaxNIter": 2,
+    "MetaIterationSettings": [
+     [
+      4,
+      "CADSHU"
+     ],
+     [
+      3,
+      "CADSHU"
+     ]
+    ],
+    "MinDomainTimeStep": 0,
+    "MinNDOF": 1,
+    "PrintLevel": 0,
+    "ProcessEnds": false,
+    "StrawXingUpdaterSettings": [
+     [
+      2.5,
+      10,
+      true,
+      0
+     ]
+    ]
+   },
+   "HelixMask": {
+    "MinHelixMom": 40
+   },
+   "KKFitSettings": {
+    "AddHitReject": [
+     "Dead"
+    ],
+    "AddHitSelect": [],
+    "AddHits": false,
+    "AddMaterial": false,
+    "AddStrawMinDz": 0,
+    "CaloPositionResolution": 9,
+    "CaloPropagationSpeed": 200,
+    "CaloTimeResolution": 0.5,
+    "CaloTrackerTimeOffset": -0.41,
+    "IntersectionTolerance": 0.1,
+    "MaterialCorrection": true,
+    "MaxCaloClusterDOCA": 150,
+    "MaxCaloClusterDt": 25,
+    "MaxDStraw": 2,
+    "MaxStrawDOCA": 5,
+    "MaxStrawDOCAConsistency": 1,
+    "MaxStrawHitDOCA": 10,
+    "MaxStrawHitDt": 50,
+    "MaxStrawUposBuffer": 0,
+    "MinCaloClusterEnergy": 10,
+    "MinNStrawHits": 5,
+    "PrintLevel": 0,
+    "SampleInBounds": true,
+    "SampleInRange": true,
+    "SampleSurfaces": [],
+    "SaveDomains": false,
+    "SaveHitCalibInfo": false,
+    "SaveMaterialXings": false,
+    "SaveTrajectory": "T0",
+    "SkipStrawCheck": false,
+    "StrawHitClusterDeltaStraw": 3,
+    "StrawHitClusterDeltaT": 1,
+    "StrawHitClusterLevel": "none",
+    "StrawNBuffer": 0,
+    "TPOCAPrecision": 0.0001,
+    "UseCaloCluster": true
+   },
+   "ModuleSettings": {
+    "CaloClusterCollection": "CaloClusterFast",
+    "ComboHitCollection": "TrigMakeSH",
+    "FitParticle": 11,
+    "HelixSeedCollections": [
+     "TrigCalHelixMergerDe"
+    ],
+    "SeedErrors": [
+     5,
+     5,
+     5,
+     5,
+     0.02,
+     5
+    ],
+    "SeedFlags": [
+     "HelixOK"
+    ]
+   },
+   "UsePDGCharge": false,
+   "module_type": "LoopHelixFit"
+  },
+  "TrigCalTimePeakFinder": {
+   "Beta": 1,
+   "BkgSelBits": [
+    "Background",
+    "Noisy",
+    "Dead"
+   ],
+   "CaloClusterModuleLabel": "CaloClusterFast",
+   "DebugLevel": 0,
+   "DiagLevel": 0,
+   "DiagPlugin": {
+    "diagLevel": 0,
+    "mcTruth": 0,
+    "tool_type": "CalTimePeakFinderDiag"
+   },
+   "DtMax": 20,
+   "DtMin": -20,
+   "DtOffset": 0,
+   "HitSelBits": [
+    "TimeSelection",
+    "EnergySelection"
+   ],
+   "MinClusterEnergy": 50,
+   "MinClusterSize": 2,
+   "MinNHits": 10,
+   "PitchAngle": 0.67,
+   "PrintFrequency": 100,
+   "StrawHitCollectionLabel": "TrigFlagPH",
+   "module_type": "CalTimePeakFinder"
+  },
+  "TrigFlagPH": {
+   "bkgHitMask": [],
+   "chCollTag": "TrigMakePH",
+   "debugLevel": 0,
+   "diagLevel": 0,
+   "diagPlugin": {
+    "diagLevel": 0,
+    "mcDiag": false,
+    "mcTruth": 0,
+    "mcUtils": {
+     "comboHitCollTag": "makePH",
+     "strawDigiMCCollTag": "compressDigiMCs",
+     "tool_type": "TrkRecoMcUtils"
+    },
+    "printComboHits": 0,
+    "printDeltaCandidates": 0,
+    "printDeltaSeeds": 0,
+    "printElectrons": 0,
+    "printElectronsHits": 0,
+    "printElectronsMaxFReco": 1.1,
+    "printElectronsMaxMom": 500,
+    "printElectronsMinMom": 0,
+    "printElectronsMinNHits": 0,
+    "printGoodComboHits": 0,
+    "printMcProtons": 0,
+    "printOTracker": 0,
+    "printProtonCandidates": 0,
+    "printProtonHits": 0,
+    "printProtonSeeds": 0,
+    "printSeedNParents": -1,
+    "printShcol": 0,
+    "tool_type": "DeltaFinderDiag"
+   },
+   "ewmTag": "EWMProducer",
+   "finderParameters": {
+    "bkgHitMask": [],
+    "debugLevel": 0,
+    "diagLevel": 0,
+    "flagProtonHits": 1,
+    "goodHitMask": [
+     "TimeDivision"
+    ],
+    "maxChi2Par": 12,
+    "maxChi2Perp": 12,
+    "maxChi2Seed": 12,
+    "maxChi2SeedDelta": 20,
+    "maxDeltaEDep": 0.004,
+    "maxDriftTime": 40,
+    "maxDtDc": 10,
+    "maxDtDs": 10,
+    "maxEleHitEnergy": 0.02,
+    "maxGap": 3,
+    "maxHitDt": 30,
+    "maxHitSeedDt": 10,
+    "maxSeedDt": 30,
+    "maxSeedEDep": 0.005,
+    "maximumTime": 1750,
+    "mergePC": 0,
+    "minDeltaNHits": 5,
+    "minNSeeds": 2,
+    "minProtonHitEDep": 0.003,
+    "minProtonSeedEDep": 0.003,
+    "pickupProtonHits": 1,
+    "printErrors": 0,
+    "rCore": 2,
+    "sigmaR": 1.5,
+    "testHitMask": false,
+    "testOrder": 0,
+    "timeBin": 40
+   },
+   "goodHitMask": [
+    "TimeDivision"
+   ],
+   "module_type": "DeltaFinder",
+   "printErrors": 0,
+   "sdmcCollTag": "compressDigiMCs",
+   "sschCollTag": "TrigMakeSH",
+   "testHitMask": false,
+   "testOrder": 0,
+   "writeFilteredComboHits": 0,
+   "writeStrawHits": 0
+  },
+  "TrigHelixFinder": {
+   "AveragePitch": 0.6,
+   "CentralPerpResolution": 12,
+   "CentralRadialResolution": 20,
+   "ComboHitCollection": "TrigFlagPH",
+   "DebugLevel": 0,
+   "DiagLevel": 0,
+   "DiagPlugin": {
+    "diagLevel": 0,
+    "mcTruth": 0,
+    "tool_type": "RobustHelixFinderDiag"
+   },
+   "Helicities": [
+    -1,
+    1
+   ],
+   "HelixFitter": {
+    "CaloClusterWeight": 10,
+    "CircleFitType": 0,
+    "CircleInitType": 0,
+    "DontUseFlag": [
+     "Outlier"
+    ],
+    "HitErrorWeight": false,
+    "MinNPhi": 2,
+    "NPhiHistBins": 25,
+    "PhiHistRangeFactor": 1.2,
+    "RadiusWindow": 10,
+    "TripleRadius": false,
+    "UseCaloCluster": false,
+    "debugLevel": 0,
+    "diagLevel": 0,
+    "fitFZMaxLambda": 1000,
+    "fitFZMinLambda": 30,
+    "fitFZStepLambda": 10,
+    "initFZFrequencyArraySize": 200,
+    "initFZFrequencyBinsToIntegrate": 10,
+    "initFZFrequencyNMaxPeaks": 10,
+    "initFZFrequencyNSigma": 3,
+    "initFZFrequencyTolerance": 2,
+    "initFZMaxLambda": 1000,
+    "initFZMinLambda": 30,
+    "initFZStepLambda": 20,
+    "lambda0": 0.1,
+    "lstep": 0.01,
+    "maxAbsLambda": 700,
+    "maxCenterR": 700,
+    "maxDfDz": 0.01,
+    "maxR": 600,
+    "maxXDPhi": 5,
+    "maxdist": 2000,
+    "maxdxy": 100,
+    "maxniter": 100,
+    "maxzsep": 1000,
+    "minAbsLambda": 10,
+    "minArea": 500,
+    "minCenterR": 100,
+    "minDfDz": 0.002,
+    "minNHit": 5,
+    "minNStrawHits": 10,
+    "minR": 100,
+    "minXYResid": 5,
+    "mindist": 50,
+    "mindphi": 0.5,
+    "minlambda": 0.001,
+    "minzsep": 100,
+    "nLoopsdfdz": 2,
+    "ntripleMax": 500,
+    "ntripleMin": 5,
+    "sigmaPhi": 0.49,
+    "targetintersect": false,
+    "targetradius": 600,
+    "trackerradius": 700,
+    "use_initFZ_from_dzFrequency": false
+   },
+   "HelixNonStereoHitMVA": {
+    "MVAWeights": "Offline/TrkPatRec/data/HelixNonStereoHitMVA.weights.xml"
+   },
+   "HelixStereoHitMVA": {
+    "MVAWeights": "Offline/TrkPatRec/data/HelixStereoHitMVA.weights.xml"
+   },
+   "HitBackgroundBits": [
+    "Background",
+    "Noisy",
+    "Dead"
+   ],
+   "HitSelectionBits": [
+    "TimeDivision"
+   ],
+   "MaxChi2dXY": 5,
+   "MaxChi2dZPhi": 5,
+   "MaxChisquared": 25,
+   "MaxHitPhiChi2": 25,
+   "MaxIterations": 10,
+   "MaxPhiHitSeparation": 1,
+   "MaxRPull": 5,
+   "MaxRWDot": 1,
+   "MaxRadiusDiff": 100,
+   "MaxTransDistance": 80,
+   "MaxWireDistance": 200,
+   "MinMVA": 0.1,
+   "MinNStrawHits": 10,
+   "MinRadiusErr": 20,
+   "PrefilterHits": true,
+   "PrintFrequency": 101,
+   "RPullScaleF": 1,
+   "SaveHelixFlag": [
+    "HelixOK"
+   ],
+   "T0Calculator": {
+    "CaloTimeErr": 0.5,
+    "TrkToCaloTimeOffset": -3.1
+   },
+   "TimeClusterCollection": "TrigTimeClusterFinder",
+   "UpdateStereo": false,
+   "UpdateStereoHits": false,
+   "UseHitMVA": false,
+   "UseTripletArea": false,
+   "doSingleOutput": true,
+   "maxEDepAvg": 0.0025,
+   "module_type": "RobustHelixFinder",
+   "targetconsistent": false,
+   "targetconsistent_init": false
+  },
+  "TrigHelixFinderUe": {
+   "AveragePitch": 0.6,
+   "CentralPerpResolution": 12,
+   "CentralRadialResolution": 20,
+   "ComboHitCollection": "TrigFlagPH",
+   "DebugLevel": 0,
+   "DiagLevel": 0,
+   "DiagPlugin": {
+    "diagLevel": 0,
+    "mcTruth": 0,
+    "tool_type": "RobustHelixFinderDiag"
+   },
+   "Helicities": [
+    -1,
+    1
+   ],
+   "HelixFitter": {
+    "CaloClusterWeight": 10,
+    "CircleFitType": 0,
+    "CircleInitType": 0,
+    "DontUseFlag": [
+     "Outlier"
+    ],
+    "HitErrorWeight": false,
+    "MinNPhi": 2,
+    "NPhiHistBins": 25,
+    "PhiHistRangeFactor": 1.2,
+    "RadiusWindow": 10,
+    "TripleRadius": false,
+    "UseCaloCluster": false,
+    "debugLevel": 0,
+    "diagLevel": 0,
+    "fitFZMaxLambda": 1000,
+    "fitFZMinLambda": 30,
+    "fitFZStepLambda": 10,
+    "initFZFrequencyArraySize": 200,
+    "initFZFrequencyBinsToIntegrate": 10,
+    "initFZFrequencyNMaxPeaks": 10,
+    "initFZFrequencyNSigma": 3,
+    "initFZFrequencyTolerance": 2,
+    "initFZMaxLambda": 1000,
+    "initFZMinLambda": 30,
+    "initFZStepLambda": 20,
+    "lambda0": 0.1,
+    "lstep": 0.01,
+    "maxAbsLambda": 700,
+    "maxCenterR": 700,
+    "maxDfDz": 0.01,
+    "maxR": 600,
+    "maxXDPhi": 5,
+    "maxdist": 2000,
+    "maxdxy": 100,
+    "maxniter": 100,
+    "maxzsep": 1000,
+    "minAbsLambda": 10,
+    "minArea": 500,
+    "minCenterR": 100,
+    "minDfDz": 0.002,
+    "minNHit": 5,
+    "minNStrawHits": 10,
+    "minR": 100,
+    "minXYResid": 5,
+    "mindist": 50,
+    "mindphi": 0.5,
+    "minlambda": 0.001,
+    "minzsep": 100,
+    "nLoopsdfdz": 2,
+    "ntripleMax": 500,
+    "ntripleMin": 5,
+    "sigmaPhi": 0.49,
+    "targetintersect": false,
+    "targetradius": 600,
+    "trackerradius": 700,
+    "use_initFZ_from_dzFrequency": false
+   },
+   "HelixNonStereoHitMVA": {
+    "MVAWeights": "Offline/TrkPatRec/data/HelixNonStereoHitMVA.weights.xml"
+   },
+   "HelixStereoHitMVA": {
+    "MVAWeights": "Offline/TrkPatRec/data/HelixStereoHitMVA.weights.xml"
+   },
+   "HitBackgroundBits": [
+    "Background",
+    "Noisy",
+    "Dead"
+   ],
+   "HitSelectionBits": [
+    "TimeDivision"
+   ],
+   "MaxChi2dXY": 5,
+   "MaxChi2dZPhi": 5,
+   "MaxChisquared": 25,
+   "MaxHitPhiChi2": 25,
+   "MaxIterations": 10,
+   "MaxPhiHitSeparation": 1,
+   "MaxRPull": 5,
+   "MaxRWDot": 1,
+   "MaxRadiusDiff": 100,
+   "MaxTransDistance": 80,
+   "MaxWireDistance": 200,
+   "MinMVA": 0.1,
+   "MinNStrawHits": 10,
+   "MinRadiusErr": 20,
+   "PrefilterHits": true,
+   "PrintFrequency": 101,
+   "RPullScaleF": 1,
+   "SaveHelixFlag": [
+    "HelixOK"
+   ],
+   "T0Calculator": {
+    "CaloTimeErr": 0.5,
+    "TrkToCaloTimeOffset": -3.1
+   },
+   "TimeClusterCollection": "TrigTimeClusterFinderUe",
+   "UpdateStereo": false,
+   "UpdateStereoHits": false,
+   "UseHitMVA": false,
+   "UseTripletArea": false,
+   "doSingleOutput": true,
+   "maxEDepAvg": 0.0025,
+   "module_type": "RobustHelixFinder",
+   "targetconsistent": false,
+   "targetconsistent_init": false
+  },
+  "TrigHelixMergerDe": {
+   "HelixFinders": [
+    "TrigHelixFinder"
+   ],
+   "MinHitOverlapFraction": 0.5,
+   "MinNHitOverlap": 10,
+   "debugLevel": 0,
+   "deltanh": 5,
+   "module_type": "MergeHelices",
+   "scaleXY": 1.1,
+   "scaleZPhi": 0.75
+  },
+  "TrigHelixMergerUe": {
+   "HelixFinders": [
+    "TrigHelixFinderUe"
+   ],
+   "MinHitOverlapFraction": 0.5,
+   "MinNHitOverlap": 10,
+   "debugLevel": 0,
+   "deltanh": 5,
+   "module_type": "MergeHelices",
+   "scaleXY": 1.1,
+   "scaleZPhi": 0.75
+  },
+  "TrigKSFDe": {
+   "ExtensionSettings": {
+    "BCorrTolerance": 0.01,
+    "BFieldCorrection": true,
+    "BkgANNSHUSettings": [
+     [
+      "Offline/Mu2eKinKal/data/TrainBkgTrigger.dat",
+      0.2,
+      "Inactive",
+      0
+     ]
+    ],
+    "CADSHUSettings": [
+     [
+      30,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ],
+     [
+      20,
+      20,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ]
+    ],
+    "ConvergenceDeltaChisq": 0.1,
+    "Deweight": 1000000.0,
+    "DivergenceDeltaChisq": 10,
+    "DivergenceDeltaParams": 1000000.0,
+    "DivergenceGap": 10,
+    "MaxNIter": 2,
+    "MetaIterationSettings": [
+     [
+      2,
+      "CADSHU"
+     ],
+     [
+      0,
+      "CADSHU:BkgANNSHU"
+     ]
+    ],
+    "MinDomainTimeStep": 0,
+    "MinNDOF": 1,
+    "PrintLevel": 0,
+    "ProcessEnds": false,
+    "StrawXingUpdaterSettings": [
+     [
+      2.5,
+      5,
+      true,
+      0
+     ]
+    ]
+   },
+   "FitDirection": "downstream",
+   "FitSettings": {
+    "BCorrTolerance": 0.01,
+    "BFieldCorrection": true,
+    "BkgANNSHUSettings": [],
+    "CADSHUSettings": [
+     [
+      60,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ],
+     [
+      40,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ]
+    ],
+    "ConvergenceDeltaChisq": 0.1,
+    "Deweight": 1000000.0,
+    "DivergenceDeltaChisq": 10,
+    "DivergenceDeltaParams": 1000000.0,
+    "DivergenceGap": 10,
+    "MaxNIter": 2,
+    "MetaIterationSettings": [
+     [
+      4,
+      "CADSHU"
+     ],
+     [
+      3,
+      "CADSHU"
+     ]
+    ],
+    "MinDomainTimeStep": 0,
+    "MinNDOF": 1,
+    "PrintLevel": 0,
+    "ProcessEnds": false,
+    "StrawXingUpdaterSettings": [
+     [
+      2.5,
+      10,
+      true,
+      0
+     ]
+    ]
+   },
+   "HelixMask": {
+    "MinHelixMom": 50
+   },
+   "KKFitSettings": {
+    "AddHitReject": [
+     "Dead"
+    ],
+    "AddHitSelect": [],
+    "AddHits": false,
+    "AddMaterial": false,
+    "AddStrawMinDz": 0,
+    "CaloPositionResolution": 9,
+    "CaloPropagationSpeed": 200,
+    "CaloTimeResolution": 0.5,
+    "CaloTrackerTimeOffset": -0.41,
+    "IntersectionTolerance": 0.1,
+    "MaterialCorrection": true,
+    "MaxCaloClusterDOCA": 150,
+    "MaxCaloClusterDt": 25,
+    "MaxDStraw": 2,
+    "MaxStrawDOCA": 5,
+    "MaxStrawDOCAConsistency": 1,
+    "MaxStrawHitDOCA": 10,
+    "MaxStrawHitDt": 50,
+    "MaxStrawUposBuffer": 0,
+    "MinCaloClusterEnergy": 10,
+    "MinNStrawHits": 5,
+    "PrintLevel": 0,
+    "SampleInBounds": true,
+    "SampleInRange": true,
+    "SampleSurfaces": [],
+    "SaveDomains": false,
+    "SaveHitCalibInfo": false,
+    "SaveMaterialXings": false,
+    "SaveTrajectory": "T0",
+    "SkipStrawCheck": false,
+    "StrawHitClusterDeltaStraw": 3,
+    "StrawHitClusterDeltaT": 1,
+    "StrawHitClusterLevel": "none",
+    "StrawNBuffer": 0,
+    "TPOCAPrecision": 0.0001,
+    "UseCaloCluster": true
+   },
+   "ModuleSettings": {
+    "CaloClusterCollection": "CaloClusterFast",
+    "ComboHitCollection": "TrigMakeSH",
+    "FitParticle": 11,
+    "HelixSeedCollections": [
+     "TrigHelixMergerDe"
+    ],
+    "SeedErrors": [
+     5,
+     5,
+     5,
+     5,
+     0.02,
+     5
+    ],
+    "SeedFlags": [
+     "HelixOK"
+    ]
+   },
+   "UsePDGCharge": false,
+   "module_type": "LoopHelixFit"
+  },
+  "TrigMakePH": {
+   "CheckWres": true,
+   "ComboHitCollection": "TrigMakeSH",
+   "EventWindowMarker": "EWMProducer",
+   "FilterHits": false,
+   "MaxDS": 3,
+   "MaxDt": 45,
+   "MaxWireDistDiffPull": 5,
+   "MaximumEnergy": 0.005,
+   "MaximumNHits": 8,
+   "MaximumRadius": 700,
+   "MaximumTime": 1700,
+   "MaximumTimeOffSpill": 100000,
+   "MinimumEnergy": 0.0001,
+   "MinimumNHits": 1,
+   "MinimumRadius": 380,
+   "MinimumTime": 410,
+   "MinimumTimeOffSpill": 0,
+   "StrawHitMask": [
+    "Dead"
+   ],
+   "StrawHitSelectionBits": [
+    "TimeSelection"
+   ],
+   "TestFlag": true,
+   "UError": 10,
+   "Unsorted": false,
+   "UseTOT": true,
+   "module_type": "CombineStrawHits"
+  },
+  "TrigMakeSH": {
+   "CaloClusterCollectionTag": "notUsed",
+   "EventWindowMarker": "EWMProducer",
+   "FilterHits": false,
+   "FitType": 5,
+   "FlagCrossTalk": false,
+   "MaximumEnergy": 0.005,
+   "MaximumRadius": 750,
+   "MaximumTime": 1710,
+   "MaximumTimeOffSpill": 100000,
+   "MinimumEnergy": 0.0001,
+   "MinimumRadius": 350,
+   "MinimumTime": 400,
+   "MinimumTimeOffSpill": 0,
+   "ProtonBunchTimeTag": "EWMProducer",
+   "StrawDigiADCWaveformCollectionTag": "notUsed",
+   "StrawDigiCollectionTag": "makeSD",
+   "UseCalorimeter": false,
+   "WriteStrawHitCollection": false,
+   "clusterDt": 100,
+   "crossTalkEnergy": 0.007,
+   "crossTalkMaximumTime": 100,
+   "crossTalkMinimumTime": -1,
+   "module_type": "StrawHitReco"
+  },
+  "TrigMprHelixMergerDe": {
+   "HelixFinders": [
+    "TrigRobustMultiHelixFinder:Positive",
+    "TrigRobustMultiHelixFinder:Negative"
+   ],
+   "MinHitOverlapFraction": 0.5,
+   "MinNHitOverlap": 10,
+   "debugLevel": 0,
+   "deltanh": 5,
+   "module_type": "MergeHelices",
+   "scaleXY": 1.1,
+   "scaleZPhi": 0.75
+  },
+  "TrigMprKSFDe": {
+   "ExtensionSettings": {
+    "BCorrTolerance": 0.01,
+    "BFieldCorrection": true,
+    "BkgANNSHUSettings": [
+     [
+      "Offline/Mu2eKinKal/data/TrainBkgTrigger.dat",
+      0.2,
+      "Inactive",
+      0
+     ]
+    ],
+    "CADSHUSettings": [
+     [
+      30,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ],
+     [
+      20,
+      20,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ]
+    ],
+    "ConvergenceDeltaChisq": 0.1,
+    "Deweight": 1000000.0,
+    "DivergenceDeltaChisq": 10,
+    "DivergenceDeltaParams": 1000000.0,
+    "DivergenceGap": 10,
+    "MaxNIter": 2,
+    "MetaIterationSettings": [
+     [
+      2,
+      "CADSHU"
+     ],
+     [
+      0,
+      "CADSHU:BkgANNSHU"
+     ]
+    ],
+    "MinDomainTimeStep": 0,
+    "MinNDOF": 1,
+    "PrintLevel": 0,
+    "ProcessEnds": false,
+    "StrawXingUpdaterSettings": [
+     [
+      2.5,
+      5,
+      true,
+      0
+     ]
+    ]
+   },
+   "FitDirection": "downstream",
+   "FitSettings": {
+    "BCorrTolerance": 0.01,
+    "BFieldCorrection": true,
+    "BkgANNSHUSettings": [],
+    "CADSHUSettings": [
+     [
+      60,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ],
+     [
+      40,
+      1000000.0,
+      5,
+      5,
+      "TOT",
+      "Null:Inactive",
+      "",
+      0
+     ]
+    ],
+    "ConvergenceDeltaChisq": 0.1,
+    "Deweight": 1000000.0,
+    "DivergenceDeltaChisq": 10,
+    "DivergenceDeltaParams": 1000000.0,
+    "DivergenceGap": 10,
+    "MaxNIter": 2,
+    "MetaIterationSettings": [
+     [
+      4,
+      "CADSHU"
+     ],
+     [
+      3,
+      "CADSHU"
+     ]
+    ],
+    "MinDomainTimeStep": 0,
+    "MinNDOF": 1,
+    "PrintLevel": 0,
+    "ProcessEnds": false,
+    "StrawXingUpdaterSettings": [
+     [
+      2.5,
+      10,
+      true,
+      0
+     ]
+    ]
+   },
+   "HelixMask": {
+    "MinHelixMom": 50
+   },
+   "KKFitSettings": {
+    "AddHitReject": [
+     "Dead"
+    ],
+    "AddHitSelect": [],
+    "AddHits": false,
+    "AddMaterial": false,
+    "AddStrawMinDz": 0,
+    "CaloPositionResolution": 9,
+    "CaloPropagationSpeed": 200,
+    "CaloTimeResolution": 0.5,
+    "CaloTrackerTimeOffset": -0.41,
+    "IntersectionTolerance": 0.1,
+    "MaterialCorrection": true,
+    "MaxCaloClusterDOCA": 150,
+    "MaxCaloClusterDt": 25,
+    "MaxDStraw": 2,
+    "MaxStrawDOCA": 5,
+    "MaxStrawDOCAConsistency": 1,
+    "MaxStrawHitDOCA": 10,
+    "MaxStrawHitDt": 50,
+    "MaxStrawUposBuffer": 0,
+    "MinCaloClusterEnergy": 10,
+    "MinNStrawHits": 5,
+    "PrintLevel": 0,
+    "SampleInBounds": true,
+    "SampleInRange": true,
+    "SampleSurfaces": [],
+    "SaveDomains": false,
+    "SaveHitCalibInfo": false,
+    "SaveMaterialXings": false,
+    "SaveTrajectory": "T0",
+    "SkipStrawCheck": false,
+    "StrawHitClusterDeltaStraw": 3,
+    "StrawHitClusterDeltaT": 1,
+    "StrawHitClusterLevel": "none",
+    "StrawNBuffer": 0,
+    "TPOCAPrecision": 0.0001,
+    "UseCaloCluster": true
+   },
+   "ModuleSettings": {
+    "CaloClusterCollection": "CaloClusterFast",
+    "ComboHitCollection": "TrigMakeSH",
+    "FitParticle": 11,
+    "HelixSeedCollections": [
+     "TrigMprHelixMergerDe"
+    ],
+    "SeedErrors": [
+     5,
+     5,
+     5,
+     5,
+     0.02,
+     5
+    ],
+    "SeedFlags": [
+     "HelixOK"
+    ]
+   },
+   "UsePDGCharge": false,
+   "module_type": "LoopHelixFit"
+  },
+  "TrigRobustMultiHelixFinder": {
+   "CaloClusterMinE": 30,
+   "CaloClusterWeight": 5,
+   "ClusteringMinBin": 30,
+   "ClusteringPhiBin": 0.1,
+   "ComboHitCollection": "TrigFlagPH",
+   "DPDZStep": 25,
+   "DiagLevel": 0,
+   "FitCircleStrategy": "ChiSquared",
+   "Helicities": [
+    -1,
+    1
+   ],
+   "MaxChi2Hit": 50,
+   "MaxDPDZSlope": 350,
+   "MaxDPhiHelFit": 0.7,
+   "MaxDPhiHelInit": 1,
+   "MaxDTHelFit": 25,
+   "MaxRadCircle": 350,
+   "MinDPDZSlope": 150,
+   "MinDRCircle": 40,
+   "MinDXY2Circle": 1600,
+   "MinDZTrk": 1500,
+   "MinRadCircle": 150,
+   "MinStrawHits": 10,
+   "NMaxTrkIter": 3,
+   "TargetCon": false,
+   "TargetRadius": 150,
+   "TimeClusterCollection": "TrigTimeClusterFinder",
+   "maxEDepAvg": 0.0025,
+   "module_type": "RobustMultiHelixFinder"
+  },
+  "TrigTZClusterFinder": {
+   "caloDtMax": 30,
+   "caloTimeOffset": -3.1,
+   "ccCollLabel": "CaloClusterFast",
+   "chCollLabel": "TrigFlagPH",
+   "chunkFitThresh": 8,
+   "chunkSep": 5,
+   "chunkThresh": 3,
+   "chunkWindow": 20,
+   "clusterThresh": 15,
+   "combineWindow": 30,
+   "debugLevel": 0,
+   "diagLevel": 0,
+   "diagPlugin": {
+    "mcTruth": 1,
+    "mcUtils": {
+     "comboHitCollTag": "makeSH",
+     "strawDigiMCCollTag": "compressDigiMCs",
+     "tool_type": "TrkRecoMcUtils"
+    },
+    "simIDThresh": 15,
+    "tool_type": "TZClusterFinderDiag"
+   },
+   "doRefine": 0,
+   "hitBkgBits": [
+    "Noisy",
+    "Dead",
+    "Background"
+   ],
+   "maxCombineSep": 2500,
+   "minCaloEnergy": 50,
+   "minCaloSize": 2,
+   "module_type": "TZClusterFinder",
+   "printFrequency": 1000,
+   "protonTCs": true,
+   "radSelect": 0,
+   "recoverCCs": 1,
+   "recoverWindow": 30,
+   "runDisplay": 0,
+   "tcCollLabel": "TimeClusterFinderDe",
+   "useCCs": 1
+  },
+  "TrigTimeClusterFinder": {
+   "AveragePitch": 0.6,
+   "CaloClusterCollection": "CaloClusterFast",
+   "CaloClusterMinE": 50,
+   "CaloClusterWeight": 10,
+   "ClusterCaloMVA": {
+    "MVAWeights": "Offline/TrkPatRec/data/TimeClusterCalo.weights.xml"
+   },
+   "ClusterMVA": {
+    "MVAWeights": "Offline/TrkPatRec/data/TimeCluster.weights.xml"
+   },
+   "ComboHitCollection": "TrigFlagPH",
+   "DtMax": 25,
+   "HitBackgroundBits": [
+    "Background",
+    "Noisy",
+    "Dead"
+   ],
+   "HitSelectionBits": [
+    "EnergySelection",
+    "TimeSelection",
+    "RadiusSelection"
+   ],
+   "MaxdPhi": 1.5,
+   "MinAddHitMVA": 0.2,
+   "MinKeepHitMVA": 0.2,
+   "MinNHits": 10,
+   "PeakWidth": 1,
+   "PrefilterCluster": true,
+   "RecoverHits": true,
+   "RefineClusters": true,
+   "T0Calculator": {
+    "CaloTimeErr": 0.5,
+    "TrkToCaloTimeOffset": 0
+   },
+   "Tbin": 15,
+   "TestFlag": false,
+   "Tmax": 100000,
+   "Tmin": 0,
+   "UseCaloCluster": true,
+   "UseCaloClusterPosition": true,
+   "Ymin": 5,
+   "module_type": "TimeClusterFinder"
+  },
+  "TrigTimeClusterFinderUe": {
+   "AveragePitch": -0.63,
+   "CaloClusterCollection": "CaloClusterFast",
+   "CaloClusterMinE": 50,
+   "CaloClusterWeight": 10,
+   "ClusterCaloMVA": {
+    "MVAWeights": "Offline/TrkPatRec/data/TimeClusterCalo.weights.xml"
+   },
+   "ClusterMVA": {
+    "MVAWeights": "Offline/TrkPatRec/data/TimeCluster.weights.xml"
+   },
+   "ComboHitCollection": "TrigFlagPH",
+   "DtMax": 25,
+   "HitBackgroundBits": [
+    "Background",
+    "Noisy",
+    "Dead"
+   ],
+   "HitSelectionBits": [
+    "EnergySelection",
+    "TimeSelection",
+    "RadiusSelection"
+   ],
+   "MaxdPhi": 1.5,
+   "MinAddHitMVA": 0.2,
+   "MinKeepHitMVA": 0.2,
+   "MinNHits": 10,
+   "PeakWidth": 1,
+   "PrefilterCluster": true,
+   "RecoverHits": true,
+   "RefineClusters": true,
+   "T0Calculator": {
+    "CaloTimeErr": 0.5,
+    "TrkToCaloTimeOffset": 0
+   },
+   "Tbin": 15,
+   "TestFlag": false,
+   "Tmax": 100000,
+   "Tmin": 0,
+   "UseCaloCluster": true,
+   "UseCaloClusterPosition": true,
+   "Ymin": 5,
+   "module_type": "TimeClusterFinder"
+  }
+ }
+}
