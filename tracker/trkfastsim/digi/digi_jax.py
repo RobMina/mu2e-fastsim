@@ -274,15 +274,20 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
         return jnp.sum(L["valid"] & cmp, axis=1).astype(jnp.int32)
 
     pulse_impl = pulses.default_impl()   # MU2EFS_PULSE_KERNEL: xla (default) or pallas (the Triton kernel)
+    if len({v.shape[0] for v in tables.values()}) != 1:
+        raise ValueError("the response tables must have the same rows (one kernel layout serves all three)")
 
-    def volt_lanes(L, tq, path="thresh", cmin=None, lattice=None, lattice_origin=None, lattice_offset=0):
+    def volt_lanes(L, tq, path="thresh", cmin=None, lattice=None, lattice_origin=None, lattice_offset=0, laid=None):
         """Voltage of each lane's clusters (and their reflections) at the query times tq: the response-table sum of
-        hepsimkernels.device.pulses.pulse_sum (the XLA form is this function's former body, op for op)."""
+        hepsimkernels.device.pulses.pulse_sum (the XLA form is this function's former body, op for op). The kernel
+        runs only on lanes laid out once per launch (laid: the run's own lanes) and not for saturation tiles; every
+        other call is the XLA form."""
         t = L["t"]
+        impl = pulse_impl if laid is not None and path != "sat" else "xla"
         return pulses.pulse_sum(t, L["tr"], L["dk"], L["aa"], L["bb"], L["sc"], L["valid"], tq.reshape(t.shape[0], -1),
                                 L["dv_a"] if path == "adc" else L["dv_t"], tables[path], rate=sr, bins=rb, lookback=LB,
                                 first=cmin, lattice=lattice, origin=lattice_origin, offset=lattice_offset,
-                                dtype=df.FLOAT, impl=pulse_impl)
+                                dtype=df.FLOAT, impl=impl, laid=laid if impl != "xla" else None)
 
     ntiles = padded_steps // _c("SATURATION_TILE")
 
@@ -431,6 +436,7 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
         keys = jax.vmap(lambda x: random.fold_in(random.fold_in(key, (x >> 32).astype(jnp.uint32)), x.astype(jnp.uint32)))(straw_key)
         base = {"t": t, "tr": tr, "dk": dk, "aa": aa, "bb": bb, "sc": sc, "valid": valid, "dv_a": dv_a, "dv_t": dv_t,
                 "n": n}
+        base_laid = None if pulse_impl == "xla" else pulses.layout(t, tr, dk, aa, bb, sc, valid, tables["thresh"])
 
         def normal(stage, iteration, shape):
             kk = jax.vmap(lambda k: random.fold_in(random.fold_in(k, stage), iteration))(keys)
@@ -443,7 +449,8 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
             return count_lanes(lanes or base, tlim, inclusive)
 
         def volt(tq, path="thresh", cmin=None, lattice=None, lattice_origin=None, lattice_offset=0, lanes=None):
-            return volt_lanes(lanes or base, tq, path, cmin, lattice, lattice_origin, lattice_offset)
+            return volt_lanes(lanes or base, tq, path, cmin, lattice, lattice_origin, lattice_offset,
+                              laid=base_laid if lanes is None else None)
 
         def crosses(ic, time, thr, vcross, active):
             ic = jnp.where(active, jnp.maximum(ic, count(time + LB)), ic)
