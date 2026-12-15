@@ -80,6 +80,9 @@ def device_conditions(cond):
         c[k] = np.float64(cond[k])
     delay, c["toff_panel"], c["toff_strawhv"], c["toff_strawcal"] = time_offsets(cond)
     c["delay"] = np.float64(delay)
+    # StrawResponse's double _adcLSB / _strawGain, divided here: with the conditions closed over (the chain's jit), XLA
+    # folds a division by a constant as a product with its reciprocal, an ulp off
+    c["qscale"] = np.float64(sc["adcLSB"]) / np.float64(sc["strawGain"])
     return c, tuple(cond["tot_bins"])
 
 
@@ -189,7 +192,7 @@ def _straw_hits(p, c, s, tot_bins):
     us = unique_straw(sid)
     d = lambda x: jnp.asarray(x).astype(F64)
     f = lambda x: jnp.asarray(x).astype(F32)
-    charge = _m(d(p["pmp"]), c["adcLSB"] / c["strawGain"], c["pmpscale"][us])
+    charge = _m(d(p["pmp"]), c["qscale"], c["pmpscale"][us])
     energy = f(c["eionPerQ"] * charge)                               # float energy = ionizationEnergy(charge)
     pbt = _pbt(p)[:, None]
     # calibrateTimes into float TDCTimes: float(tdc * tdcLSB - electronicsTimeDelay + panel offset + straw offset),
