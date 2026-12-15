@@ -722,9 +722,36 @@ def test_replica_backend_choice_and_cache_key(counters, tmp_path, monkeypatch):
     assert BL.replicas_key(mu, j, dg) != kj
 
 
+def test_device_replicas_order_is_undone(counters):
+    """device_replicas runs the replicas in predicted-step order and hands them back in replica order: the segments
+    of a run in replica order with the same track ids (muon index x R + replica)."""
+    pytest.importorskip("jax")
+    from mu2efastsim import precision as dprec
+    bw = BoxWorld((materials.CONCRETE_MARS, 4000.0, 5000.0), (materials.BY_NAME["MildSteel"], 3000.0, 3200.0))
+    mu = _muons(90, seed=5)
+    dg = M.build(M.Design(), counters)
+    lo, hi = BL.bars_box(dg, 1000.0)
+    st = BL.device_transport(bw, lo, hi, 500.0, batch_size=64)
+    o, d, p = (np.asarray(mu[k], np.float64) for k in ("origin", "direction", "p"))
+    idx, R = np.arange(5, 90, 2), 3
+    got = BL.device_replicas(st, o, d, p, idx, R, 11, lo, hi)
+    ro, rd, rp = np.repeat(o[idx], R, 0), np.repeat(d[idx], R, 0), np.repeat(p[idx], R)
+    steps = np.ceil(BL.exit_t(ro, rd, lo, hi) / 500.0)
+    assert len(np.unique(steps)) > 1                       # the order really changes
+    ref = st.run(ro, rd, rp, 11, ids=(idx[:, None] * R + np.arange(R)).ravel())[0]
+    np.testing.assert_array_equal(got[0], ref[0])
+    tol = 1e-4 if dprec.SINGLE else 1e-9
+    for x, y in zip(got[1:], ref[1:]):
+        np.testing.assert_allclose(x, y, rtol=tol, atol=tol)
+    with pytest.raises(ValueError, match="32-bit"):
+        BL.device_replicas(st, o, d, p, np.array([2 ** 31]), 3, 11, lo, hi)
+
+
 def test_device_build_replicas_in_blocks(counters, tmp_path, monkeypatch):
-    """build_replicas on the device backend: blocks continue the device batches (first_batch), the replica index offset
-    of each block is applied to the device output, segments stay in replica order, and a rebuild is identical."""
+    """build_replicas on the device backend: each replica draws from its own stream (device_replicas), so blocks and
+    device batch sizes give the same replicas; the replica index offset of each block is applied to the device output,
+    segments stay in replica order (and along each path, after the run in predicted-step order), and a rebuild is
+    identical."""
     pytest.importorskip("jax")
     g = tmp_path / "w.gdml"
     g.write_text("<gdml/>")
@@ -744,4 +771,14 @@ def test_device_build_replicas_in_blocks(counters, tmp_path, monkeypatch):
     for k in (0, 149, 150, 299, 300, 359):
         s = np.flatnonzero(blk.seg_rep == k)
         np.testing.assert_allclose(blk.offset[s][1:], (blk.offset + blk.length)[s][:-1], rtol=1e-5, atol=1e-3)
+    # blocks and other device batch sizes: the same replicas (own streams), to rounding
+    from mu2efastsim import precision as dprec
+    tol = 1e-4 if dprec.SINGLE else 1e-9
+    real = BL.device_transport
+    monkeypatch.setattr(BL, "device_transport", lambda *a, **k: real(*a, **dict(k, batch_size=37)))
+    small = BL.build_replicas(mu, cfg, dg)
+    for other in (blk, small):
+        np.testing.assert_array_equal(other.seg_rep, one.seg_rep)
+        for f in ("start", "direction", "length", "p", "offset"):
+            np.testing.assert_allclose(getattr(other, f), getattr(one, f), rtol=tol, atol=tol, err_msg=f)
 
