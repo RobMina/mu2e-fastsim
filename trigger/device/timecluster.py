@@ -34,6 +34,12 @@ The pair paths (time_clusters_multi_pairs, refine_pairs) run the gathered cluste
 each cluster's loops run its own iteration counts, and all at once (vmapped) on a GPU (`LANES`, `_lanes`); refine
 evaluates the MVA on the members, REFINE_CAP rows at a time; the P^2 median and clusterMean loops take UNROLL
 samples per iteration (`_unroll`: 1 on a CPU, 4 elsewhere). Neither changes a value.
+
+Approximation tc_median (W8, off by default): `MEDIAN = "exact"` takes each cluster's starting t0 and position from
+the lower weighted median of the members (a sort, `_wmed`) in place of boost's P^2 estimate; "p2" (the default) is
+the stock estimator. The median seeds the prefilter (its azimuth); clusterMean then sets the cluster's t0 and
+position, so the levels differ only where the prefilter keeps a different set of hits. The module reads MEDIAN at
+trace time: set it before the first trace (trigger.device.bench and `run decide --approx tc_median=exact` do).
 """
 from __future__ import annotations
 
@@ -58,6 +64,7 @@ OVF_CAND, OVF_PEAKS, OVF_SORT = 1, 2, 4
 LANES = None                  # gathered clusters per mapped step: None = by backend (_lanes), an int forces it
 REFINE_CAP = 128              # refine's MVA on the members, this many rows at a time (in index order)
 UNROLL = None                 # samples per iteration of the P^2 and mean loops: None = by backend (_unroll)
+MEDIAN = "p2"                 # per-cluster t0 / position median: "p2" (boost's weighted P^2, stock) or "exact"
 PAIR_TIERS = (1, 2, 4)        # pair capacities K x t tried in turn before the full path (time_clusters_multi_pairs)
 ORDER_NONE = np.int32(2 ** 30)       # TimeCluster hit-order key of a non-member
 INVSQRT12 = np.float32(1.0 / math.sqrt(12.0))
@@ -353,6 +360,29 @@ def _wp2_run(samples, w, mi, n):
     return st
 
 
+def _median():
+    """MEDIAN, checked: "p2" (stock) or "exact" (approximation tc_median)."""
+    if MEDIAN not in ("p2", "exact"):
+        raise ValueError(f"timecluster.MEDIAN must be 'p2' or 'exact', not {MEDIAN!r}")
+    return MEDIAN
+
+
+def _wmed(samples, w, m, extra, extra_w, extra_on):
+    """Approximation tc_median: per column of samples [H, L] (stored as float, as boost stores its samples), the
+    lower weighted median of the members m [H] with weights w [H] (float) and, where extra_on [L], one more sample
+    extra [L] of weight extra_w (the calo cog): the smallest sample whose cumulative weight (in increasing order)
+    reaches half the total weight; 0 where the total weight is 0 (as the P^2 state). Returns [L] float."""
+    def col(x, xe, on):
+        xa = jnp.concatenate([x, xe[None]])
+        wa = jnp.concatenate([jnp.where(m, w, np.float32(0.0)),
+                              jnp.where(on, extra_w, np.float32(0.0))[None]]).astype(F64)
+        o = jnp.argsort(jnp.where(wa > 0, xa, np.float32(np.inf)))
+        cw = jnp.cumsum(wa[o])
+        i = jnp.minimum(jnp.sum(cw < 0.5 * cw[-1]).astype(I32), xa.shape[0] - 1)
+        return jnp.where(cw[-1] > 0, xa[o][i], jnp.zeros((), xa.dtype))
+    return jax.vmap(col, in_axes=(1, 0, 0))(_f(samples), _f(extra), extra_on)
+
+
 def _wp2_init(L):
     z = jnp.zeros((L, 5), F32)
     return jnp.zeros(L, I32), jnp.zeros(L, F32), z, z, z
@@ -450,13 +480,17 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
     nsh0 = jnp.sum(jnp.where(m0, nsh_i, 0)) & 0xFFFF
     samples = jnp.stack([_d(cht), _d(pos[:, 0]), _d(pos[:, 1]), _d(pos[:, 2])], -1)          # [H, 4]
     mi0, n0 = _members(m0)
-    st = _wp2_run(samples, wf, mi0, n0)
-    if useccpos:
-        z0 = jnp.zeros((), F64)
-        cx = jnp.stack([z0, _d(cog[0]), _d(cog[1]), z0])
-        con = is_calo & (jnp.arange(4) >= 1) & (jnp.arange(4) <= 2)
-        st = _wp2_step(st, cx, jnp.full(4, np.float32(k["ccwt"]), F32), con)
-    med = st[2][:, 2]
+    z0 = jnp.zeros((), F64)
+    cx = jnp.stack([z0, _d(cog[0]), _d(cog[1]), z0])
+    con = is_calo & (jnp.arange(4) >= 1) & (jnp.arange(4) <= 2)
+    if _median() == "exact":                      # approximation tc_median
+        med = _wmed(samples, wf, m0, cx, np.float32(k["ccwt"]) if useccpos else np.float32(0.0),
+                    con if useccpos else jnp.zeros(4, bool))
+    else:
+        st = _wp2_run(samples, wf, mi0, n0)
+        if useccpos:
+            st = _wp2_step(st, cx, jnp.full(4, np.float32(k["ccwt"]), F32), con)
+        med = st[2][:, 2]
     tmn = jnp.min(jnp.where(m0, cht, FLT_MAX))
     tmx = jnp.max(jnp.where(m0, cht, -FLT_MAX))
     nstrs = jnp.sum(m0).astype(F64)

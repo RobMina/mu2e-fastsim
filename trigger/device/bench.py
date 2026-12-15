@@ -4,7 +4,7 @@
     [TRIGGER_DEVICE_RESPONSE=ce|dio|rpc|none|response.json] [TRIGGER_DEVICE_BATCH=1024] [TRIGGER_DEVICE_PRECISION=float32] \
     [TRIGGER_DEVICE_ORDER=hits|input] [TRIGGER_DEVICE_HMIN=64] [TRIGGER_DEVICE_COMPACT=0|1] [TRIGGER_DEVICE_PAIRS=0|1] [TRIGGER_DEVICE_MPR=0|1] \
     python3 -m mu2efastsim.bench trigger.device.bench:step --prepare trigger.device.bench:load --events N \
-        --dtype float64 (or float32, matching TRIGGER_DEVICE_PRECISION) --workflow trigger --boundary "StrawDigis -> tracker trigger path decisions" --out bench.json
+        --dtype float64 (or float32, matching TRIGGER_DEVICE_PRECISION) --workflow W8 --boundary "StrawDigis -> tracker trigger path decisions" --out bench.json
 
 TRIGGER_DEVICE_RESPONSE is a named response of trigger/device/response.py (default ce, the binned CE/DIO response;
 rpc for RPC events; none for no response layer) or a response JSON file.
@@ -15,7 +15,10 @@ TRIGGER_DEVICE_MPR=1 adds the mpr paths (RobustMultiHelixFinder port; off by def
 TRIGGER_DEVICE_KALFIT=1 fits the KalSeeds on the device (LoopHelixFit port, kinkal.py; TRIGGER_KF_GEOM, TRIGGER_KF_MAPS).
 TRIGGER_DEVICE_DELTAFINDER=1 runs the TrigFlagPH DeltaFinder port (off by default); TRIGGER_DEVICE_TZ=1 the
 TZClusterFinder port and TRIGGER_DEVICE_APR_HELIX=1 the exact AgnosticHelixFinder port (with TZ and DeltaFinder; needed
-for menus that set the Run 1A finder options). `load(N)` reads the first N events' digis into host memory and packs them into dense event blocks (not timed).
+for menus that set the Run 1A finder options).
+`step(data, tc_median="exact")` (the timer's `--approx tc_median=exact`) selects the approximation tc_median
+(timecluster.MEDIAN; default p2, the stock estimator) before the first compile.
+`load(N)` reads the first N events' digis into host memory and packs them into dense event blocks (not timed).
 `load(N, seed=S)` (the timer's `--fresh-inputs`, called before every pass) takes the disjoint slice of events
 [S x N, (S + 1) x N) of the dumps read in order, so each seed gets its own events; it raises if the dumps hold fewer
 than (S + 1) x N events. The chain and the read dumps are kept for later calls in the process (built once, as in a
@@ -31,7 +34,7 @@ from pathlib import Path
 import jax
 import numpy as np
 
-from . import chain as chainmod, menu, response, run
+from . import chain as chainmod, menu, response, run, timecluster
 
 
 _CHAINS = {}
@@ -125,6 +128,7 @@ def load(n, seed=None):
 
 
 _WARM = set()
+_STEPPED = [False]     # a step ran: the chain is traced with timecluster.MEDIAN
 
 
 def _warmup(ch, blocks):
@@ -144,8 +148,23 @@ def _warmup(ch, blocks):
         h *= 2
 
 
-def step(data):
+def _set_median(level):
+    """timecluster.MEDIAN before the first compile; a different level after it is refused (the jitted stages keep
+    the median they were traced with)."""
+    if level not in ("p2", "exact"):
+        raise ValueError(f"tc_median must be 'p2' or 'exact', not {level!r}")
+    if level == timecluster.MEDIAN:
+        return
+    if _WARM or _STEPPED[0]:
+        raise ValueError(f"tc_median={level!r} after the chain compiled with {timecluster.MEDIAN!r}: "
+                         "start a new process")
+    timecluster.MEDIAN = level
+
+
+def step(data, tc_median=None):
     ch, blocks = data
+    _set_median(tc_median or "p2")               # the timer passes tc_median only for a level other than the default
+    _STEPPED[0] = True
     _warmup(ch, blocks)
     out = []
     for file_blocks in blocks:                       # one file = one prescale-counter sequence
