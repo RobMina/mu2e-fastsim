@@ -1,7 +1,8 @@
 #!/bin/bash
 # CI tier of one suite of the tests workflow. Writes run=true|false, args, float=float64|float32 (MU2EFS_DEVICE_FLOAT)
-# and tier=pr|slow|weekly, with a -f32 suffix in float32 (the JAX compilation cache key and the shard weights of
-# .github/ci_shard.py), to $GITHUB_OUTPUT.
+# and tier=pr|slow|weekly, with an f32- prefix in float32 (the JAX compilation cache key and the shard weights of
+# .github/ci_shard.py; a prefix, so no float64 tier name is a prefix of a float32 one and the cache restore keys of the
+# float64 tiers never match a float32 cache), to $GITHUB_OUTPUT.
 #   weekly schedule (WEEKLY_CRON) or a manual run with weekly: the core suite runs only the @pytest.mark.weekly
 #     validations (--runweekly -m weekly); every other job skips (no other suite has weekly tests, and pytest would
 #     exit 5 with none selected);
@@ -14,14 +15,18 @@
 #     <DIR>/ci/runslow_paths.txt (extended regular expressions starting with ^, relative to the suite directory).
 # NOJAX=true marks the no-JAX twins, which never run the weekly tier or the float32 lane (no device code runs there).
 set -eo pipefail
+NIGHTLY_CRON="41 5 * * *"
 WEEKLY_CRON="11 3 * * 0"
 F32_CRON="41 7 * * *"
 run=true; args=""; weekly=false; float=float64
 case "${EVENT:-}" in
   schedule)
-    if [ "${SCHEDULE:-}" = "$WEEKLY_CRON" ]; then weekly=true
-    elif [ "${SCHEDULE:-}" = "$F32_CRON" ]; then float=float32
-    else args=--runslow; fi ;;
+    case "${SCHEDULE:-}" in
+      "$NIGHTLY_CRON") args=--runslow ;;
+      "$WEEKLY_CRON") weekly=true ;;
+      "$F32_CRON") float=float32 ;;
+      *) echo "schedule '${SCHEDULE:-}' is not one of the crons of ci_tier.sh: update both" >&2; exit 1 ;;
+    esac ;;
   workflow_dispatch)
     [ "${DISPATCH_FLOAT:-float64}" = float32 ] && float=float32
     if [ "${DISPATCH_WEEKLY:-false}" = true ]; then weekly=true
@@ -57,6 +62,6 @@ if [ "$float" = float32 ] && [ "${NOJAX:-false}" = true ]; then
 fi
 tier=pr
 case "$args" in *--runweekly*) tier=weekly ;; *--runslow*) tier=slow ;; esac
-[ "$float" = float32 ] && tier="$tier-f32"
+[ "$float" = float32 ] && tier="f32-$tier"
 echo "run=$run args=${args:-per-PR} float=$float tier=$tier"
 { echo "run=$run"; echo "args=$args"; echo "float=$float"; echo "tier=$tier"; } >> "${GITHUB_OUTPUT:-/dev/null}"

@@ -7,8 +7,8 @@ usage: ci_shard.py SUITE TESTDIR [--tier TIER] K/N           prints the test fil
 
 Every file matching pytest's default pattern (test_*.py, *_test.py, any depth under TESTDIR) goes to exactly one shard
 (greedy longest-processing-time on .github/ci_shard_weights.json; a file without a weight counts as DEFAULT seconds), so
-a new or renamed test file always runs. TIER is the CI tier of .github/ci_tier.sh (pr, slow, weekly, with a -f32 suffix
-in the float32 lane). The weights are those of "SUITE@TIER", without the suffix, where the weights file has them (the
+a new or renamed test file always runs. TIER is the CI tier of .github/ci_tier.sh (pr, slow, weekly, with an f32- prefix
+in the float32 lane). The weights are those of "SUITE@TIER", without the prefix, where the weights file has them (the
 --runslow tier runs more tests than the per-PR tier, so its files take other times), else those of "SUITE" (per PR).
 The partition depends only on the file list, the weights and TIER, so every shard job of a run computes the same one.
 Paths are printed relative to the suite directory (the pytest working directory).
@@ -28,7 +28,7 @@ def files(testdir):
 
 def weights(suite, tier="pr"):
     table = json.loads((Path(__file__).parent / "ci_shard_weights.json").read_text())
-    tier = tier.removesuffix("-f32")
+    tier = tier.removeprefix("f32-")
     return table.get(f"{suite}@{tier}", table.get(suite, {}))
 
 

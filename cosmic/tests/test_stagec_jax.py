@@ -31,7 +31,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SINGLE = dprec.SINGLE
 PATH_RTOL = 1e-5 if SINGLE else 1e-9          # one muon's path against its analytic value
 ENERGY_RTOL = 1e-6 if SINGLE else 1e-12       # kinetic energy carried unchanged through vacuum
-LANES_RTOL, LANES_ATOL = (2e-6, 1e-3) if SINGLE else (1e-12, 1e-9)   # same muons, different lane counts
+LANES_RTOL = 2e-6 if SINGLE else 1e-12        # same muons, different lane counts: x, t, path, tkin of O(1e3), and u
+LANES_ATOL = {k: (1e-6 if k == "u" else 1e-3) if SINGLE else 1e-9 for k in ("x", "u", "t", "path", "tkin")}
 SLAB = 200.0                     # mm of copper, z in [0, SLAB]
 BOX = ((-1000.0, -1000.0, -20.0), (1000.0, 1000.0, SLAB + 10.0))
 
@@ -172,7 +173,7 @@ def test_stream_refills_straight_lines_in_vacuum():
     np.testing.assert_array_equal(fb["mu"], np.arange(n))
     np.testing.assert_array_equal(fb["steps"], fa["steps"])
     for k in ("x", "u", "t", "path", "tkin"):
-        np.testing.assert_allclose(fb[k], fa[k], rtol=LANES_RTOL, atol=LANES_ATOL, err_msg=k)
+        np.testing.assert_allclose(fb[k], fa[k], rtol=LANES_RTOL, atol=LANES_ATOL[k], err_msg=k)
     occ_all = fa["steps"].sum() / (ia["chunks"] * 8 * n)
     assert ib["occupancy"] > occ_all
     fc, ec, ic = run_device(None, s, np.zeros((n, 3)), p3, q, chunk=8, lanes=8, st=st, shrink=2)
@@ -181,7 +182,7 @@ def test_stream_refills_straight_lines_in_vacuum():
     np.testing.assert_array_equal(fc["mu"], np.arange(n))
     np.testing.assert_array_equal(fc["steps"], fa["steps"])
     for k in ("x", "u", "t", "path", "tkin"):
-        np.testing.assert_allclose(fc[k], fa[k], rtol=LANES_RTOL, atol=LANES_ATOL, err_msg=k)
+        np.testing.assert_allclose(fc[k], fa[k], rtol=LANES_RTOL, atol=LANES_ATOL[k], err_msg=k)
 
 
 @pytest.mark.slow

@@ -26,7 +26,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "41 5 * * *"    # nightly: --runslow
+    - cron: "41 5 * * *"    # nightly: --runslow (NIGHTLY_CRON in ci_tier.sh)
     - cron: "11 3 * * 0"    # weekly (Sunday): core suite, --runweekly -m weekly (WEEKLY_CRON in ci_tier.sh)
     - cron: "41 7 * * *"    # nightly float32: per-PR tier with MU2EFS_DEVICE_FLOAT=float32 (F32_CRON in ci_tier.sh)
   workflow_dispatch:
@@ -47,9 +47,12 @@ on:
 permissions:
   contents: read
 # A pull request or a push to main cancels the older run of its own group. Scheduled and manual runs have their own
-# group and are never cancelled, so a push to main does not cancel the nightly or weekly tier (a new one waits).
+# group per schedule (and per device float for manual runs) and are never cancelled, so a push to main does not cancel
+# the nightly, weekly or float32 tier, and one schedule never waits behind or drops another (a new one waits).
 concurrency:
-  group: tests-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.event_name) }}
+  group: >-
+    tests-${{ github.event.pull_request.number || format('{0}-{1}-{2}', github.ref, github.event_name,
+    github.event.schedule || inputs.device_float) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 jobs:
   suite:
@@ -191,7 +194,7 @@ jobs:
           fi
           dist=${{ matrix.dist || 'worksteal' }}
           case "${{ steps.tier.outputs.tier }}" in
-            slow*) dist=${{ matrix.dist_slow || matrix.dist || 'worksteal' }} ;;
+            slow|f32-slow) dist=${{ matrix.dist_slow || matrix.dist || 'worksteal' }} ;;
           esac
           python -m pytest -q -p no:cacheprovider -n 4 --dist $dist --durations=15 \
             --junitxml="$RUNNER_TEMP/junit/${{ env.CACHE }}.xml" -o junit_family=xunit1 ${{ steps.tier.outputs.args }} $tests
