@@ -571,13 +571,16 @@ def _tier_hits(gcols, inv, pick):
     return hit, rows, hidx
 
 
-def _groups(tt, P, ev, idx, bar, sipm, time, pe, seq, G, tables, cfg, split, split_min, timers):
-    """Hits of one sector type as kernel groups: (event) or, for groups above split_min hits, exact blocks."""
+def _groups(tt, P, ev, idx, bar, sipm, time, pe, seq, G, tables, cfg, split, split_min, timers, reflected=None):
+    """Hits of one sector type as kernel groups: (event) or, for groups above split_min hits, exact blocks.
+    reflected: per-pulse reflected-pulse flags, dropped with ignore_reflected_pulses (coinc.py's rule)."""
     import time as _time
     ch = bar * 4 + sipm
     m = tables["stype"][ch] == tt
     if cfg.ignore_secondary_pulses:
         m &= seq == 0
+    if reflected is not None and getattr(cfg, "ignore_reflected_pulses", False):
+        m &= ~np.asarray(reflected, bool)
     sel = np.flatnonzero(m)
     e = ev[sel]
     if not split or not len(sel):
@@ -605,8 +608,11 @@ def _groups(tt, P, ev, idx, bar, sipm, time, pe, seq, G, tables, cfg, split, spl
 
 
 def find_async(ev, idx, bar, sipm, time, pe, seq, G, status, cfg=C.FinderConfig(), tiers=TIERS, split=True,
-               split_min=SPLIT_MIN, timers=None, params=None, tables=None, with_pos=False, device_pack=None, caps=None):
+               split_min=SPLIT_MIN, timers=None, params=None, tables=None, with_pos=False, device_pack=None, caps=None,
+               reflected=None):
     """Host preparation and kernel launch for all sector types and first-choice tiers; returns a handle for finish().
+    reflected (optional, per pulse): CrvRecoPulse reflected-pulse flags; with cfg.ignore_reflected_pulses those pulses
+    are not hits (as stock CrvCoincidenceFinder; None = no pulse flagged).
     The GPU starts on the first type while the host prepares the next. with_pos: finish() also returns cl_pos [n, 3]
     (Mu2e frame, length axis from the timing when cl_poscalc). device_pack (default DEVICE_PACK): the kernel inputs are
     built on the device from the hits (_pack_device) instead of packed and padded on the host (pack); the kernels get
@@ -620,7 +626,7 @@ def find_async(ev, idx, bar, sipm, time, pe, seq, G, status, cfg=C.FinderConfig(
     D = _device_tables(G, tables) if device_pack else None
     jobs = []
     for tt, P in sorted(params.items()):
-        gr = _groups(tt, P, ev, idx, bar, sipm, time, pe, seq, G, tables, cfg, split, split_min, timers)
+        gr = _groups(tt, P, ev, idx, bar, sipm, time, pe, seq, G, tables, cfg, split, split_min, timers, reflected)
         sel = gr["sel"]
         gcols = (gr["g"], idx[sel], bar[sel], sipm[sel], time[sel], pe[sel], seq[sel])
         gev, first, cnt = np.unique(gr["g"], return_index=True, return_counts=True)   # g is sorted (contiguous groups)
@@ -649,7 +655,7 @@ def find_async(ev, idx, bar, sipm, time, pe, seq, G, status, cfg=C.FinderConfig(
             timers[f"groups_H{H}"] = timers.get(f"groups_H{H}", 0) + len(tg)
         jobs.append(dict(tt=tt, meta=True, gcols=gcols, gev_of=gr["gev_of"], gev=gev, tier=tier, inv=inv, col=col))
     return dict(jobs=jobs, cols=(ev, idx, bar, sipm, time, pe, seq), G=G, status=status, cfg=cfg, tiers=tiers,
-                tables=tables, timers=timers, with_pos=with_pos, device=D, caps=caps)
+                tables=tables, timers=timers, with_pos=with_pos, device=D, caps=caps, reflected=reflected)
 
 
 def _to_ev(meta):
@@ -747,7 +753,7 @@ class _Finish:
         out["fallback_pairs"] = pairs
         if fallback and len(pairs):
             t0 = _time.perf_counter()
-            _replace_with_numpy(out, pairs, *h["cols"], h["G"], h["status"], h["cfg"])
+            _replace_with_numpy(out, pairs, *h["cols"], h["G"], h["status"], h["cfg"], reflected=h.get("reflected"))
             timers = h["timers"]
             timers["fallback_s"] = timers.get("fallback_s", 0.0) + _time.perf_counter() - t0
         return out
@@ -827,18 +833,19 @@ def finish(h, fallback=True):
 
 
 def find(ev, idx, bar, sipm, time, pe, seq, G, status, cfg=C.FinderConfig(), tiers=TIERS, fallback=True,
-         timers=None, split=True, split_min=SPLIT_MIN, device_pack=None):
+         timers=None, split=True, split_min=SPLIT_MIN, device_pack=None, reflected=None):
     """Flat pulses of many events (sorted by event, collection order within) -> clusters (find_async + finish).
     split: (event, sector type) groups above split_min hits are cut into independent blocks at time and x gaps larger
     than any link (split_blocks, exact); each kernel row runs in the smallest (H, K) tier it fits, promoted on
-    overflow; rows beyond the last tier send their event to coinc.py ('fallback_events')."""
+    overflow; rows beyond the last tier send their event to coinc.py ('fallback_events'). reflected: as find_async."""
     return finish(find_async(ev, idx, bar, sipm, time, pe, seq, G, status, cfg, tiers, split, split_min, timers,
-                             device_pack=device_pack), fallback)
+                             device_pack=device_pack, reflected=reflected), fallback)
 
 
-def _replace_with_numpy(out, pairs, ev, idx, bar, sipm, time, pe, seq, G, status, cfg):
+def _replace_with_numpy(out, pairs, ev, idx, bar, sipm, time, pe, seq, G, status, cfg, reflected=None):
     """Drop the JAX clusters of the redo (event, sector type) pairs and append coinc.find_event results for them (the
-    finder is independent per sector type, so the other types of the event keep their JAX clusters)."""
+    finder is independent per sector type, so the other types of the event keep their JAX clusters). reflected: the
+    find_async flags, passed on to coinc.find_event."""
     pairs = np.asarray(pairs, np.int64).reshape(-1, 2)
     pairs = pairs[np.lexsort((pairs[:, 1], pairs[:, 0]))]
     if len(out["cl_event"]):
@@ -862,6 +869,8 @@ def _replace_with_numpy(out, pairs, ev, idx, bar, sipm, time, pe, seq, G, status
     nxt = len(out["cl_event"])
     for e, tts, a, b in zip(redo, types, lo, hi):
         p = dict(idx=idx[a:b], bar=bar[a:b], sipm=sipm[a:b], time=time[a:b], pe=pe[a:b], seq=seq[a:b])
+        if reflected is not None:
+            p["reflected"] = np.asarray(reflected, bool)[a:b]
         for r in C.find_event(p, G, status, cfg, vectorized=True, types=set(tts.tolist())):
             for k, src in (("cl_type", "sectortype"), ("cl_pe", "pe"), ("cl_start", "start"), ("cl_end", "end"),
                            ("cl_slope", "slope"), ("cl_avgtime", "avgtime"), ("cl_poscalc", "poscalc")):

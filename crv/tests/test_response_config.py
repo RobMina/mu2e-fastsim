@@ -1,6 +1,6 @@
 """Versioned configuration defaults, strict admission, override precedence and runtime wiring."""
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from types import SimpleNamespace
 
@@ -14,13 +14,36 @@ from crvfastsim.reco import r3, pulsefit, coinc, waveform
 
 
 def test_nominal_preset_equals_existing_dataclass_defaults():
-    config = RC.parse()
+    """response_v2 is the default model (Offline v13_52_00, SimJob MDC2025bj) of the dataclasses, except the finder's
+    ignore_secondary_pulses: false in v13_52_00 (coinc.FINDER_V13_52), true in the dataclass (extracted_v04)."""
+    config = RC.parse(model='v13_52_00')
+    assert config['offline_model'] == 'v13_52_00' and RC.parse({'schema': 1, 'offline_model': 'v13_52_00'}) == config
     out = RC.build(config)
-    for key, cls in [('response', ResponseConfig), ('sipm', SiPMConfig), ('waveform', waveform.WaveformConfig),
-                     ('pulse_reco', pulsefit.RecoConfig), ('finder', coinc.FinderConfig)]:
+    for key, cls in [('response', ResponseConfig), ('waveform', waveform.WaveformConfig),
+                     ('pulse_reco', pulsefit.RecoConfig)]:
         assert asdict(getattr(out, key)) == asdict(cls())
+    assert out.finder == coinc.FINDER_MODELS['v13_52_00'] == replace(coinc.FinderConfig(), ignore_secondary_pulses=False)
+    assert asdict(out.sipm) == asdict(chain.ChainConfig().sipm) == asdict(SiPMConfig(pixel_id='truncate'))
     assert out.window == (0.0, 1e5) and out.feb_phase_width == 12.5 and out.noise
-    assert set(RC.parse()['finder']['cuts']) == {'EX', 'T1', 'T2', *[f'M{i}' for i in range(1, 9)]}
+    assert set(config['finder']['cuts']) == {'EX', 'T1', 'T2', *[f'M{i}' for i in range(1, 9)]}
+
+
+def test_v1_preset_is_the_v13_41_00_model():
+    """response_v1 (the default preset: published endpoints and kits) keeps its content and builds the Offline
+    v13_41_00 model it was made for, with its SiPM pixel ids."""
+    config = RC.parse()
+    assert 'offline_model' not in config and config == RC.defaults()
+    assert RC.parse({'schema': 1, 'offline_model': 'v13_41_00'}) == config == RC.parse(model='v13_41_00')
+    out = RC.build(config)
+    assert out.waveform == waveform.WAVEFORM_V13_41 and out.pulse_reco == pulsefit.RECO_V13_41
+    assert out.finder == coinc.FINDER_V13_41 and out.response.nan_end_time == 'skip'
+    assert out.sipm == SiPMConfig()
+    for patch in ({'schema': 1, 'pulse_reco': {'remove_ringing_artifacts': True}},
+                  {'schema': 1, 'offline_model': 'v13_99_00'}):
+        with pytest.raises(ValueError):
+            RC.parse(patch)
+    with pytest.raises(ValueError):
+        RC.parse({'schema': 1, 'offline_model': 'v13_52_00'}, model='v13_41_00')
 
 
 def test_configuration_roundtrip_file_and_inline(tmp_path):
@@ -41,7 +64,7 @@ def test_knob_overrides_match_existing_chain():
     knobs = dict(photon_yield_scale=1.1, time_constant=14, cross_talk=0.03, min_voltage=0.02,
                  wf_noise=0.0005, pe_stretch=1.05, background_scale=0.8, yield_TAG=30000,
                  speed_EX=1.03, atten_T1=0.6)
-    cfg = RC.apply_knobs(RC.parse({'schema': 1, 'sipm': {'time_constant': 20}}), knobs)
+    cfg = RC.apply_knobs(RC.parse({'schema': 1, 'sipm': {'time_constant': 20}}, model='v13_52_00'), knobs)
     old, new = chain.apply_knobs(chain.ChainConfig(), knobs), RC.build(cfg)
     for key in ('response', 'sipm', 'waveform'):
         assert asdict(getattr(old, key)) == asdict(getattr(new, key))
@@ -155,12 +178,23 @@ def test_r3_file_values_overrides_and_resolved_record(monkeypatch, tmp_path):
 
 
 def test_r3_nominal_config_preserves_old_configuration(monkeypatch):
+    """reco-r3's nominal configuration is response_v1, the v13_41_00 model, as before (published endpoints keep it);
+    --offline-model v13_52_00 starts from response_v2, the current dataclass defaults."""
+    from crvfastsim.reco import waveform as WF
+    from crvfastsim.response import photons as PH, sipm as SI
     seen = fake_r3(monkeypatch)
     out = r3.run(['input'], 'cal.csv', target=1, objective=True)
-    old = chain.apply_knobs(chain.ChainConfig(), {})
+    old = chain.apply_knobs(chain.ChainConfig(
+        response=replace(PH.ResponseConfig(), nan_end_time=PH.NAN_END_TIME_MODELS['v13_41_00']),
+        sipm=SI.SiPMConfig(), waveform=WF.WAVEFORM_V13_41), {})
     for key in ('response', 'sipm', 'waveform'):
         assert asdict(getattr(seen['cfg'], key)) == asdict(getattr(old, key))
     assert out['noise'] and np.all(seen['cond'].roc == 1)
+    seen = fake_r3(monkeypatch)
+    r3.run(['input'], 'cal.csv', target=1, objective=True, offline_model='v13_52_00')
+    new = chain.apply_knobs(chain.ChainConfig(), {})
+    for key in ('response', 'sipm', 'waveform'):
+        assert asdict(getattr(seen['cfg'], key)) == asdict(getattr(new, key))
 
 
 def test_r3_invalid_config_refused_before_io(monkeypatch):

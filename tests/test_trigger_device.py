@@ -1,5 +1,6 @@
 """Device trigger pieces on synthetic inputs: menu parsing, the TMVA MLP, panel combining, the helix fit."""
 from pathlib import Path
+import os
 import sys
 
 import numpy as np
@@ -646,6 +647,23 @@ def _synthetic_panel_hits(E=6, H=48, seed=5):
                 flag=np.where(valid, 1 << 10, 0).astype(np.uint32))
 
 
+def _assert_helix_close(got, ref, key, hs, rtol):
+    """One helix quantity of the device fit where the two paths sum over different slot layouts (the gathered pairs),
+    so a reduction may round differently: floats agree to rtol, counts and flags are equal. The divisions are IEEE
+    (helix._div), so only the reduction order differs, and the phi-z line is fitted about its weighted mean z, so
+    lambda (and p, nloops, tandip) round relative to their values. A difference of nearly equal terms rounds relative
+    to its terms, not to its value: chi2xy and chi2zphi are means of terms bounded by maxrpull^2 and maxchisq (on the
+    noise-free synthetic hits they cancel to 1e-11 - 1e-7), d0 = rcent - R is bounded by R; their atol is rtol times
+    that bound."""
+    if not np.issubdtype(got.dtype, np.floating):
+        np.testing.assert_array_equal(got, ref, err_msg=key)
+        return
+    scale = {"chi2xy": hs["maxrpull"] ** 2, "chi2zphi": hs["maxchisq"]}.get(key, 0.0)
+    if key == "d0":
+        scale = hs["maxR"]
+    np.testing.assert_allclose(got, ref, rtol=rtol, atol=rtol * scale, err_msg=key)
+
+
 def test_compact_clusters_and_helices_match_the_one_call_path():
     """chain compact path: time-cluster refinement and helices on the occupied (event, cluster) pairs only give the
     same clusters and helices (bit for bit where a consumer reads them) as the vmapped one-call path."""
@@ -682,11 +700,7 @@ def test_compact_clusters_and_helices_match_the_one_call_path():
     for key in hf:
         # the device helix fit (a compact fit, not a stock port) sums with plain reductions, which another batch shape
         # (here the gathered pairs) may round differently (float32 sums: 1e-7 relative); counts and flags are equal
-        a_, b_ = np.asarray(hc[key])[ok], np.asarray(hf[key])[ok]
-        if np.issubdtype(a_.dtype, np.floating):
-            np.testing.assert_allclose(a_, b_, rtol=1e-6, atol=0)
-        else:
-            np.testing.assert_array_equal(a_, b_)
+        _assert_helix_close(np.asarray(hc[key])[ok], np.asarray(hf[key])[ok], key, hs, 1e-6)
     assert [chain.pair_bucket(n, 64) for n in (0, 16, 17, 32, 33, 64)] == [16, 16, 32, 32, 64, 64]
 
 
@@ -786,8 +800,8 @@ def test_pair_paths_match_the_batched_multi_path():
                 # Not tighter in float64: residual sums near zero (1e-12 here) cancel, so they round relative to their
                 # terms (5e-8 relative seen in float64)
                 a_, b_ = np.asarray(g[key])[ok], np.asarray(r[key])[ok]
-                if np.issubdtype(a_.dtype, np.floating) and hbranch < len(ks):
-                    np.testing.assert_allclose(a_, b_, rtol=1e-6, atol=0)
+                if hbranch < len(ks):
+                    _assert_helix_close(a_, b_, key, hs, 1e-6)
                 else:
                     np.testing.assert_array_equal(a_, b_)
     assert seen == {0, 1, 2, "full"} or (nv <= 4 and seen >= {0, 1})
@@ -1625,6 +1639,344 @@ def test_mpr_divisions_by_a_scalar_are_ieee():
     assert np.array_equal(b, phi / np.float32(0.1))
     x = w.astype(np.float64) / 6.283185
     assert np.array_equal(nl, np.where(np.abs(x - np.trunc(x)) >= 0.5, np.trunc(x) + np.sign(x), np.trunc(x)))
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_helix_divisions_by_a_scalar_are_ieee(precision):
+    """helix._div (the device helix fit's divisions by a per-cluster scalar or a constant: the tangent and phi error
+    by R, z by the scanned lambdas, the phase by 2 pi, the 3 x 3 elimination by its pivot) equals the IEEE quotient
+    under jit and vmap, so the fit rounds the same in every batch layout (XLA may compile the plain division as a
+    reciprocal product, an ulp off whenever the reciprocal is inexact). float64: the int64 bit-cast branch, x64 on."""
+    pytest.importorskip("jax")
+    import jax
+    from trigger.device import helix
+    ft = np.float32 if precision == "float32" else np.float64
+    rng = np.random.default_rng(4)
+    z = rng.uniform(-1600, 1600, (8, 64)).astype(ft)
+    R = rng.uniform(150, 350, 8).astype(ft)
+    lams = np.arange(30.0, 1000.0, 10.0, dtype=ft)
+    with jax.enable_x64(precision == "float64"):
+        by_r, by_lam, by_2pi = jax.device_get(jax.jit(jax.vmap(
+            lambda zz, r: (helix._div(zz, r), helix._div(zz[None, :], lams[:, None]),
+                           helix._div(zz, 2 * np.pi))))(z, R))
+    assert by_r.dtype == ft and by_lam.dtype == ft
+    assert np.array_equal(by_r, z / R[:, None])
+    assert np.array_equal(by_lam, z[:, None, :] / lams[None, :, None])
+    assert np.array_equal(by_2pi, z / ft(2 * np.pi))
+
+
+
+def _hel(n=1):
+    import jax.numpy as jnp
+    return {"ok": jnp.ones((1, n), bool), "helicity": jnp.ones((1, n)), "nsh": jnp.full((1, n), 20.0),
+            "pt": jnp.full((1, n), 60.0), "chi2xy": jnp.ones((1, n)), "chi2zphi": jnp.ones((1, n)),
+            "d0": jnp.zeros((1, n)), "lambda": jnp.full((1, n), 200.0), "tandip": jnp.full((1, n), 0.8),
+            "nloops": jnp.full((1, n), 2.0), "p": jnp.full((1, n), 90.0), "hitratio": jnp.ones((1, n))}
+
+
+def test_filter_settings_not_on_the_device_are_errors():
+    """A filter key the device does not know, or a setting it does not reproduce, raises (it is not ignored): the
+    HelixFilter eDepAvg / mass / slope-significance cuts in a configured set, the TimeClusterFilter plane cuts, and
+    a KalSeedFilter fitdirection stock does not know (Offline #2208). The framework keys (module_type, module_label)
+    are not filter settings."""
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import paths
+    h = _hel()
+    neg = {"configured": False}
+    assert np.asarray(paths.helix_pass(h, {"posHelicitySelection": {"configured": True, "minMomentum": 70},
+                                           "negHelicitySelection": neg})).tolist() == [[True]]
+    # an unconfigured set's cuts are not read by stock: a known unsupported key there is accepted
+    assert np.asarray(paths.helix_pass(h, {"posHelicitySelection": {"configured": True},
+                                           "negHelicitySelection": {"configured": False, "maxEDepAvg": 3.0}})).tolist() == [[True]]
+    for cut in ({"maxEDepAvg": 3.0}, {"minMass": 0.1}, {"slopeSigMin": 2.0}, {"requireCaloCluster": True},
+                {"helixFitFlag": ["HelixOK", "HelixConverged"]}):
+        with pytest.raises(ValueError, match="does not apply"):
+            paths.helix_pass(h, {"posHelicitySelection": {"configured": True, **cut}, "negHelicitySelection": neg})
+    with pytest.raises(ValueError, match="unknown configuration keys minMomentumm"):
+        paths.helix_pass(h, {"posHelicitySelection": {"configured": True, "minMomentumm": 70},
+                             "negHelicitySelection": neg})
+    with pytest.raises(ValueError, match="unknown configuration keys"):
+        paths.check("hs", {"posHelicitySelection": {"configured": False}, "negHelicitySelection": neg, "maxNHelices": 2})
+    paths.check("hs", {"module_type": "HelixFilter", "module_label": "HSF", "helixSeedCollection": "H",
+                       "posHelicitySelection": neg, "negHelicitySelection": neg, "useTrackerStatus": True,
+                       "minNHelices": 1})
+    tc = {"valid": jnp.ones((1, 2), bool), "nsh": jnp.array([[10, 20]])}
+    assert np.asarray(paths.tc_pass(tc, {"minNStrawHits": 15, "module_label": "TCF"})).tolist() == [True]
+    for cfg in ({"minNStrawHits": 15, "minNPlanes": 4}, {"minNStrawHits": 15, "minPlaneSpan": 2},
+                {"minNStrawHits": 15, "noFilter": True}, {"minNStrawHits": 15, "minNStrawHit": 3}):
+        with pytest.raises(ValueError):
+            paths.tc_pass(tc, cfg)
+    cut = {"fitparticle": 11, "fitdirection": "downstream", "minMomentum": 70, "maxMomentum": 200, "minTanDip": 0.5,
+           "maxTanDip": 1.5, "minD0": -200, "maxD0": 200, "minNStrawHits": 15}
+    ev = jnp.arange(1, 2)
+    ks = {"module_type": "KalSeedFilter", "module_label": "KSF", "KalSeedCuts": [cut]}
+    assert np.asarray(paths.kalseed_pass(h, ks, 0.0, 1.0, ev, 3)).tolist() == [True]
+    with pytest.raises(ValueError, match="unknown fitdirection"):
+        paths.check("ks", {"KalSeedCuts": [{**cut, "fitdirection": "Downstream"}]})
+    with pytest.raises(ValueError, match="unknown configuration keys"):
+        paths.check("ks", {"KalSeedCuts": [{**cut, "maxMomErrr": 1.0}]})
+    # settings neither KalSeedFilter of the device applies: planning errors (paths.check)
+    for bad in ({"momSurface": "TT_Front"}, {"noFilter": True}, {"KalSeedCuts": [{**cut, "minNStereo": 2}]},
+                {"KalSeedCuts": [{**cut, "seedFitFlag": ["SeedOK", "KalmanOK"]}]}):
+        with pytest.raises(ValueError, match="does not apply"):
+            paths.check("ks", {"KalSeedCuts": [cut], **bad})
+    # settings only the response layer cannot apply (the kalfit port does): check_ks_response, at planning too
+    nodir = {k: v for k, v in cut.items() if k != "fitdirection"}
+    for bad in ({"minNTrks": 2}, {"KalSeedCuts": [nodir]}, {"KalSeedCuts": [{**cut, "requireCaloCluster": True}]}):
+        paths.check("ks", {"KalSeedCuts": [cut], **bad})
+        with pytest.raises(ValueError, match="response layer does not apply"):
+            paths.check_ks_response({"KalSeedCuts": [cut], **bad})
+    with pytest.raises(ValueError, match="without fitdirection"):
+        paths.kalseed_pass(h, {"KalSeedCuts": [nodir]}, 0.0, 1.0, ev, 3)
+
+
+OTHER_MENU = """
+physics: {
+  producers: { TC: { module_type: "TimeClusterFinder" } }
+  filters: {
+    PS: { module_type: "PrescaleEvent" eventModeConfig: [ { eventMode: "OnSpill" prescale: 1 } ] }
+    PS2: { module_type: "PrescaleEvent" eventModeConfig: [ { eventMode: "OnSpill" prescale: 2 } ] }
+    RPS: { module_type: "RandomEventPrescale" }
+    TCF: { module_type: "TimeClusterFilter" timeClusterCollection: "TC" minNStrawHits: 15 }
+  }
+  minBias_U: [ "PS" ]
+  random_R: [ "PS", "RPS" ]
+  tpr_A: [ "PS", "TC", "TCF" ]
+  tpr_B: [ "PS", "TC", "TCF", "RPS" ]
+  tpr_C: [ "PS", "TC", "TCF", "PS2" ]
+  trigger_paths: [ "1:minBias_U", "2:random_R", "3:tpr_A", "4:tpr_B", "5:tpr_C" ]
+}
+"""
+
+
+def test_menu_filters_the_device_does_not_evaluate_are_unsupported():
+    """A prescale-only path is its own family; a filter module the device does not evaluate (Offline #2210
+    RandomEventPrescale) or a second PrescaleEvent makes a path unsupported instead of being dropped."""
+    cfg = menu.parse_fcl(OTHER_MENU)
+    op = menu.other_paths(cfg)
+    assert op["minBias_U"]["family"] == "prescale" and op["random_R"]["family"] is None
+    dp = menu.device_paths(cfg)
+    assert dp["tpr_A"]["unsupported"] == []
+    assert dp["tpr_B"]["unsupported"] == ["RandomEventPrescale"]
+    assert dp["tpr_C"]["unsupported"] == ["PrescaleEvent"]
+
+
+def _replay_menu(rec, names, edit=None):
+    """A replay-style menu of the menu record's paths, as `config_dumper -P` writes it (module_label and module_type
+    in every module table), with a PrescaleEvent first in every path; edit(label, table) may change a table."""
+    import copy
+    prod, filt = {}, {}
+    for lbl, t in rec["modules"].items():
+        t = {**copy.deepcopy(t), "module_label": lbl}
+        if edit is not None:
+            edit(lbl, t)
+        (filt if t["module_type"].endswith("Filter") else prod)[lbl] = t
+    phys = {"producers": prod, "filters": filt, "trigger_paths": []}
+    for i, name in enumerate(names):
+        ps = name + "PS"
+        filt[ps] = {"module_type": "PrescaleEvent", "module_label": ps,
+                    "eventModeConfig": [{"eventMode": "OnSpill", "prescale": 1},
+                                        {"eventMode": "OffSpill", "prescale": 1}]}
+        phys[name] = [ps, *rec["paths"][name]]
+        phys["trigger_paths"].append(f"{100 + i}:{name}")
+    return {"physics": phys}
+
+
+TPR_ROWS = ["tpr_HlxDe_30p_IPA", "tpr_HlxDe_30p_IPAPhi", "tpr_HlxDe_70m50p", "tpr_HlxUe_50m30p", "tpr_TrkDe_50_D0200",
+            "tpr_TrkDe_80m70p", "tpr_TrkDe_80m70p_D0200"]
+APR_ROWS = ["apr_Hlx_30", "apr_Hlx_50", "apr_TrkDe_50_D0200", "apr_TrkDe_70", "apr_TrkDe_70_D0200", "apr_TrkDe_75",
+            "apr_TrkDe_75_D0200", "apr_TrkDe_75m70p", "apr_TrkDe_75m70p_D0200", "apr_TrkDe_80m70p",
+            "apr_TrkDe_80m70p_D0200", "apr_TrkUe_80m70p"]
+
+
+def test_replay_menus_keep_their_tracker_paths():
+    """config_dumper -P writes module_label in every module table: every device check accepts the framework keys.
+    On the menu the shipped response rows were measured with (data/response_menu_v13_41.json, the trigger menu of
+    the Offline v13_41 production digis) as a replay menu, every filter and apr finder check passes and no path is
+    unsupported; the two-track apr paths (minNHelices 2, minNTrks 2) are the only KalSeedFilters the response layer
+    cannot apply."""
+    pytest.importorskip("jax")
+    from trigger.device import aprhelix, paths, response
+    rec = response.measured_menu(response.MEASURED_MENU)
+    names = sorted(rec["paths"])
+    assert len(names) == 32 and set(TPR_ROWS + APR_ROWS) <= set(names)
+    cfg = _replay_menu(rec, names)
+    mods = {**cfg["physics"]["producers"], **cfg["physics"]["filters"]}
+    dp = menu.device_paths(cfg)
+    assert sorted(dp) == names
+    two = {"apr_TwoTrkDe_50", "apr_TwoTrkDe_80m70p_D0200"}
+    for name in names:
+        assert dp[name]["unsupported"] == [], name
+        assert dp[name]["min_helices"] == (2 if name in two else 1), name
+        for role, lbl, fc in dp[name]["filters"]:
+            assert fc["module_label"] == lbl
+            paths.check(role, fc)
+            if role == "ks" and name not in two:
+                paths.check_ks_response(fc)
+    s = aprhelix.settings(mods["TrigAprHelixFinder"])
+    assert (s["maxcand"], s["accept"], s["tgtsig"]) == (1, 0, 0)          # the v13_41 menu: the #2038 defaults
+    aprhelix.merge_settings(mods["TrigAprHelixMerger"])
+
+
+# conditions placeholder for chain planning: no dead straws (the constructor reads only the TrackerStatus `dead` column
+# itself; the loaders are stubbed by _stub_chain_inputs)
+_NO_DEAD = {"straw": {"dead": np.zeros(36 * 6 * 96, np.int8)}}
+
+
+def _stub_chain_inputs(monkeypatch, chain):
+    """Chain planning without a conditions dump or MVA file: the loaders the constructor calls return placeholders."""
+    monkeypatch.setattr(chain.hits, "device_conditions", lambda cond: ({}, ()))
+    monkeypatch.setattr(chain.helix, "face_z", lambda cond: np.zeros(72, np.float32))
+    monkeypatch.setattr(chain.mva, "load", lambda path: None)
+
+
+def test_run1a_menu_needs_the_exact_apr_finder(monkeypatch):
+    """A menu whose apr helix finder sets the Run 1A options of Offline #2038 is an error with the approximate apr
+    helices (apr_helix off), raised when the chain plans the paths; it names the exact-finder option. Without the
+    apr paths, or with the v13_41 finder table, the chain plans."""
+    pytest.importorskip("jax")
+    from trigger.device import chain, response
+    _stub_chain_inputs(monkeypatch, chain)
+    rec = response.measured_menu(response.MEASURED_MENU)
+    names = sorted(rec["paths"])
+
+    def run1a(lbl, t):
+        if lbl == "TrigAprHelixFinder":
+            t.update(maxHelixCandidates=3, acceptHelixStrawHits=20, targetRefitSigma=100.)
+    cfg = _replay_menu(rec, names, run1a)
+    with pytest.raises(ValueError, match=r"apr_helix=True.*") as e:
+        chain.Chain(cfg, _NO_DEAD, "w.xml")
+    assert "maxHelixCandidates 3" in str(e.value) and "TrigAprHelixFinder" in str(e.value)
+    for one in ({"acceptHelixStrawHits": 20}, {"minAliasGap": 150.}, {"targetRefitSigma": 100.}):
+        with pytest.raises(ValueError, match="approximate apr helix finder"):
+            chain.Chain(_replay_menu(rec, ["apr_TrkDe_80m70p"],
+                                     lambda lbl, t: t.update(one) if lbl == "TrigAprHelixFinder" else None),
+                        _NO_DEAD, "w.xml")
+    tpr = [n for n in names if n.startswith("tpr_")]
+    assert set(chain.Chain(_replay_menu(rec, tpr, run1a), _NO_DEAD, "w.xml").plan) == set(tpr)
+    defaults = {"maxHelixCandidates": 1, "acceptHelixStrawHits": 0, "minAliasGap": 0., "targetRefitSigma": 0.}
+    ch = chain.Chain(_replay_menu(rec, ["apr_TrkDe_80m70p"],
+                                  lambda lbl, t: t.update(defaults) if lbl == "TrigAprHelixFinder" else None),
+                     _NO_DEAD, "w.xml")
+    assert "apr_TrkDe_80m70p" in ch.plan
+
+
+def test_planning_skips_a_path_before_its_stages(monkeypatch):
+    """A path whose filter fails a check is skipped before its stages are set up, and a path skipped after its
+    layout (a KalSeedFilter the response layer cannot apply) leaves no stage behind: the mpr finder of the only mpr
+    path is not run. The other row paths of the replay menu are planned or skipped for their own reasons."""
+    pytest.importorskip("jax")
+    from trigger.device import chain, response
+    _stub_chain_inputs(monkeypatch, chain)
+    rec = response.measured_menu(response.MEASURED_MENU)
+    names = sorted(rec["paths"])
+    mp = "mpr_TrkDe_80m70p_D0200"
+    ch = chain.Chain(_replay_menu(rec, names), _NO_DEAD, "w.xml", mpr=True)
+    assert set(TPR_ROWS + APR_ROWS + [mp]) <= set(ch.plan) and set(ch.mprs) == {"TrigRobustMultiHelixFinder"}
+    assert sorted(n for n in names if n not in ch.plan) == sorted(
+        [n for n in names if n.startswith("cpr_")] + ["apr_TwoTrkDe_50", "apr_TwoTrkDe_80m70p_D0200", "apr_proton"])
+    assert all("opt-in" in ch.skipped[n][0] for n in names if n.startswith("cpr_"))
+    assert "proton" in ch.skipped["apr_proton"][0]
+    assert ch.response_stale == {}
+
+    def unknown(lbl, t):                                   # an unknown key: skipped before the layout
+        if lbl == "MprTrkDe80m70pD0200HSFilter":
+            t["maxNHelicez"] = 1
+    ch = chain.Chain(_replay_menu(rec, names, unknown), _NO_DEAD, "w.xml", mpr=True)
+    assert mp not in ch.plan and "maxNHelicez" in ch.skipped[mp][0] and ch.mprs == {}
+
+    def two_tracks(lbl, t):                                # the response layer: skipped after the layout
+        if lbl == "MprTrkDe80m70pD0200KSFilter":
+            t["minNTrks"] = 2
+    ch = chain.Chain(_replay_menu(rec, names, two_tracks), _NO_DEAD, "w.xml", mpr=True)
+    assert mp not in ch.plan and "minNTrks" in ch.skipped[mp][0] and ch.mprs == {}
+    assert set(TPR_ROWS + APR_ROWS) <= set(ch.plan)
+
+
+def test_stale_response_rows_are_reported():
+    """The shipped rows name the menu they were measured with; `stale` reports a path whose modules or settings
+    differ from it: the mu2e-trig-config v8_15_00 changes (#198) and Run 1A finder and filter settings, not the
+    measured menu itself. A re-measured row drops the record."""
+    from trigger.device import response
+    ce, rpc = response.load("ce"), response.load("rpc")
+    rec = response.measured_menu(response.MEASURED_MENU)
+    assert all(r.get("measured_with") == response.MEASURED_MENU for d in (ce, rpc) for r in d.values())
+    mods = dict(rec["modules"])
+    for name in rec["paths"]:
+        assert response.stale(name, ce[name], rec["paths"][name], mods) is None, name
+    # #198: apr_Hlx_30 runs the AprHlx30 filters, apr_TrkUe_80m70p swaps its helicity cuts
+    hlx30 = [{"AprHlx50TCFilter": "AprHlx30TCFilter", "AprHlx50HSFilter": "AprHlx30HSFilter"}.get(l, l)
+             for l in rec["paths"]["apr_Hlx_30"]]
+    m30 = {**mods, "AprHlx30TCFilter": mods["AprHlx50TCFilter"], "AprHlx30HSFilter": mods["AprHlx50HSFilter"]}
+    why = response.stale("apr_Hlx_30", ce["apr_Hlx_30"], hlx30, m30)
+    assert "TimeClusterFilter AprHlx30TCFilter (measured with AprHlx50TCFilter)" in why and "v8_15_00" in why
+    hs = mods["AprTrkUe80m70pHSFilter"]
+    swap = {**hs, "posHelicitySelection": {**hs["posHelicitySelection"], "minMomentum": 70},
+            "negHelicitySelection": {**hs["negHelicitySelection"], "minMomentum": 80}}
+    why = response.stale("apr_TrkUe_80m70p", rpc["apr_TrkUe_80m70p"], rec["paths"]["apr_TrkUe_80m70p"],
+                         {**mods, "AprTrkUe80m70pHSFilter": swap})
+    assert "AprTrkUe80m70pHSFilter.posHelicitySelection.minMomentum 70 (measured with 80)" in why
+    # Run 1A: the finder options of Offline #2038 and the time-cluster straw-hit minimum
+    ahf = {**mods["TrigAprHelixFinder"], "maxHelixCandidates": 3, "acceptHelixStrawHits": 20}
+    tcf = {**mods["AprTrkDe80m70pTCFilter"], "minNStrawHits": 10}
+    why = response.stale("apr_TrkDe_80m70p", ce["apr_TrkDe_80m70p"], rec["paths"]["apr_TrkDe_80m70p"],
+                         {**mods, "TrigAprHelixFinder": ahf, "AprTrkDe80m70pTCFilter": tcf})
+    assert "TrigAprHelixFinder.maxHelixCandidates 3 (measured with not set)" in why
+    assert "AprTrkDe80m70pTCFilter.minNStrawHits 10 (measured with 15)" in why
+    # tags, labels and diagnostics are not settings
+    tagged = {**mods["TrigAprHelixFinder"], "diagLevel": 3, "chCollLabel": "OtherPH", "module_label": "X"}
+    assert response.stale("apr_TrkDe_80m70p", ce["apr_TrkDe_80m70p"], rec["paths"]["apr_TrkDe_80m70p"],
+                          {**mods, "TrigAprHelixFinder": tagged}) is None
+    assert response.stale("apr_X", {"ks": 0.9}, [], {}) is None                    # no record: current
+    acc = {"apr_Hlx_30": {"1d": np.array([[50, 100], [180, 200]], float), "helix": True}}
+    out = response.binned_rows(acc, [0.0, 20.0, 1000.0], [0.0, 1e6], 10, {"apr_Hlx_30": ce["apr_Hlx_30"]})
+    assert "measured_with" not in out["apr_Hlx_30"] and "stale" not in out["apr_Hlx_30"]
+
+
+REPLAY_MENU = os.environ.get("TRIGGER_DEVICE_MENU")          # replay.fcl of trigger/replay.py
+REPLAY_DUMP = os.environ.get("TRIGGER_DEVICE_DUMP")          # its trgdump.root (StrawHitTableDumper)
+REPLAY_TREE = os.environ.get("TRIGGER_DEVICE_TREE", "trigph")  # the dump's tree (as bench.py and run decide --tree)
+REPLAY_MVA = os.environ.get("TRIGGER_TC_MVA")                # TimeCluster.weights.xml
+RUN2_TRACKER = TPR_ROWS + APR_ROWS + ["apr_TC", "apr_TC_calo", "cst_TimeCluster"]
+
+
+@pytest.mark.skipif(not (REPLAY_MENU and REPLAY_DUMP and REPLAY_MVA),
+                    reason="TRIGGER_DEVICE_MENU / TRIGGER_DEVICE_DUMP / TRIGGER_TC_MVA")
+def test_replay_menu_plans_its_tracker_paths_and_decides_with_skipped_paths():
+    """A real replay menu (module_label in every table): no tracker path is skipped by a filter check and the
+    tracker paths are planned; with a path of the only mpr finder and of the only Ue tpr merger skipped by an
+    unknown key, the chain (mpr, tpr_helix, deltafinder) decides a batch without their stages."""
+    pytest.importorskip("jax")
+    pytest.importorskip("trkfastsim")
+    from trigger.device import aprhelix, chain, run
+    cfg = menu.parse_fcl(Path(REPLAY_MENU).read_text())
+    cond = run.conditions(REPLAY_DUMP, REPLAY_TREE)
+    ahf = {**cfg["physics"]["producers"], **cfg["physics"]["filters"]}.get("TrigAprHelixFinder", {})
+    if aprhelix.run1a_options(ahf):              # a Run 1A menu: the approximate apr helices are an error
+        with pytest.raises(ValueError, match="apr_helix=True"):
+            chain.Chain(cfg, cond, REPLAY_MVA)
+        names = [e.split(":", 1)[-1] for e in cfg["physics"]["trigger_paths"]]
+        cfg["physics"]["trigger_paths"] = [e for e, n in zip(cfg["physics"]["trigger_paths"], names)
+                                           if not n.startswith("apr_")]
+    ch = chain.Chain(cfg, cond, REPLAY_MVA)
+    by_check = {n: r for n, r in ch.skipped.items()
+                if any(x.split(": ", 1)[-1].startswith(("device ", "KalSeedFilter: ")) for x in r)}
+    assert by_check == {}, by_check
+    present = [n for n in RUN2_TRACKER if any(e.split(":", 1)[-1] == n for e in cfg["physics"]["trigger_paths"])]
+    assert present and all(n in ch.plan for n in present), {n: ch.skipped.get(n) for n in present}
+    filt = cfg["physics"]["filters"]
+    skip = {"mpr_TrkDe_80m70p_D0200": "MprTrkDe80m70pD0200HSFilter", "tpr_HlxUe_50m30p": "TprHlxUe50m30pHSFilter"}
+    for lbl in skip.values():
+        filt[lbl]["maxNHelicez"] = 1
+    ch = chain.Chain(cfg, cond, REPLAY_MVA, mpr=True, deltafinder=True, tpr_helix=True)
+    for name in skip:
+        assert name not in ch.plan and "maxNHelicez" in ch.skipped[name][0]
+    assert ch.mprs == {} and all(p.get("rhf") in ch.rhfs for p in ch.plan.values() if p.get("rhf"))
+    keys, ev, _ = run.load_dump(REPLAY_DUMP, REPLAY_TREE)
+    _, n, b = next(run.batches(keys, ev, 16, 64))
+    out, aux, diag = ch.decide(b)
+    assert set(out) == set(ch.plan) and not set(skip) & set(out)
 
 
 def test_batch_to_device_matches_asarray():

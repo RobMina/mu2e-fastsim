@@ -232,9 +232,14 @@ def shift_times(c, p, corr):
     return c, p
 
 
-def accumulate_file(path, S, window_ns=None, chunk=CL.CHUNK, entry_stop=None, time_corr=None):
+def accumulate_file(path, S, window_ns=None, chunk=CL.CHUNK, entry_stop=None, time_corr=None, cluster_shift_ns=0.0):
     """Stock EventNtuple: read COINC_BR and PULSE_BR in chunks and accumulate. window_ns None: the digitisation window
-    is the largest pulse time rounded to the nearest 100 us (KPP data 400 us, MC 100 us)."""
+    is the largest pulse time rounded to the nearest 100 us (KPP data 400 us, MC 100 us). cluster_shift_ns is added to
+    every cluster time only (not to pulse times, and cluster membership is unchanged): it emulates a different
+    CrvCoincidenceClusterFinder timeOffset, which the finder subtracts from the cluster times alone. To read a pass made
+    with timeOffset t_pass as if it used t_target, pass t_pass - t_target (33.5 -> 30.8 ns: +2.7). The cluster-minus-cluster
+    observables (dt_cluster, dtp) do not change; only the out-of-time selection of unclustered pulses (|pulse - cluster|
+    > OOT_DT) moves."""
     import uproot
     t = uproot.open(path)[TREE]
     n = t.num_entries if entry_stop is None else min(entry_stop, t.num_entries)
@@ -247,6 +252,8 @@ def accumulate_file(path, S, window_ns=None, chunk=CL.CHUNK, entry_stop=None, ti
             tmax = float(ak.max(p["crvpulses.time"], axis=None) or 0.0)
             w = max(1e5, np.round(tmax / 1e5) * 1e5)
         S.setdefault("window_ns", []).append(float(w))
+        if cluster_shift_ns:
+            c = ak.with_field(c, c["crvcoincs.time"] + float(cluster_shift_ns), "crvcoincs.time")
         if time_corr is not None:
             c, p = shift_times(c, p, time_corr)
         accumulate_arrays(c, p, S, w)
@@ -431,14 +438,15 @@ def report(S, outdir, R=None, n0=N0, exclude=()):
 
 
 def run(inputs, outdir, config=None, emit=None, merge=False, compare=None, entry_stop=None, window_ns=None, n0=N0,
-        time_corr=None, exclude=(), **kw):
+        time_corr=None, exclude=(), cluster_shift_ns=0.0, **kw):
     if merge:
         S = merge_states([json.load(open(f)) for f in _expand(inputs)])
         R = merge_states([json.load(open(f)) for f in _expand(compare)]) if compare else None
         return report(S, outdir, R, n0, exclude)
     S = new_state()
     for f in _expand(inputs):
-        accumulate_file(f, S, window_ns=window_ns, entry_stop=entry_stop, time_corr=time_corr)
+        accumulate_file(f, S, window_ns=window_ns, entry_stop=entry_stop, time_corr=time_corr,
+                        cluster_shift_ns=cluster_shift_ns)
         print(f"# {f}: cumulative {S['events']:,} events", flush=True)
     if emit:
         os.makedirs(os.path.dirname(emit) or ".", exist_ok=True)

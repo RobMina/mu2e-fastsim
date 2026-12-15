@@ -10,11 +10,21 @@ from CE and DIO development shards (binned rows for the apr helix paths); "rpc" 
 (binned rows for every tpr/apr track and helix path). Every other path keeps the scalar factors from CE shards. "none"
 is no response layer (probability 1: the development runs of `response`, `response-binned` and trigcal). Any other
 value is read as a path to a response JSON file.
+
+Stale rows: every shipped row names the trigger menu it was measured with ("measured_with": a menu record in `data/`,
+`MEASURED_MENU`: the module tables of the row's path, as the stock replays ran them). `stale` compares that record
+with the path in the menu being run: a module of another label, or any setting that differs (cuts, finder and hit
+settings; not collection tags, labels or diagnostics), is reported. `chain.Chain` records such paths
+(`response_stale`, except paths its prescale disables) and still applies the row: its factors are not re-derived
+here, they are re-measured from stock replays of the new menu. A row may also carry a note, "stale", on what is
+known to have changed: apr_Hlx_30, apr_TrkDe_75_D0200 and apr_TrkUe_80m70p (mu2e-trig-config v8_15_00, #198), and
+apr_proton (renamed and split in v8_13_00, #191; not on the device). A row built again by `binned_rows` drops both.
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 
 import numpy as np
 
@@ -71,6 +81,90 @@ def validate(resp):
     return resp
 
 
+# the trigger menu the shipped rows were measured with: the stock replays of the Offline v13_41 production digis
+MEASURED_MENU = "response_menu_v13_41"
+# module types that do not change a path's response (prescale, trigger-info bookkeeping, placeholders)
+STALE_SKIP_TYPES = frozenset(("PrescaleEvent", "MergeTriggerInfo", "NullProducer", "EventHeaderFromCFOFragment"))
+# settings that are not compared: the framework keys, collection tags and labels, diagnostics
+_NOT_COMPARED = re.compile(r"^(module_type|module_label|errorOnFailureToPut|diagLevel|debugLevel|doTiming|diagPlugin|"
+                           r"fillHistograms|debugMode|debugBits|printFrequency)$|"
+                           r"(Tag|Tags|Label|Labels|Collection|Collections|CollLabel|HelixFinders)$")
+_MENUS = {}
+
+
+def measured_menu(name):
+    """A menu record of `data/` ({"paths": {path: [labels]}, "modules": {label: table}}), or None if there is none."""
+    if not isinstance(name, str) or not re.fullmatch(r"[\w.-]+", name):
+        return None
+    if name not in _MENUS:
+        f = DATA / f"{name}.json"
+        _MENUS[name] = json.loads(f.read_text()) if f.is_file() else None
+    return _MENUS[name]
+
+
+def _flat(v, pre=""):
+    if isinstance(v, dict):
+        out = {}
+        for k, x in v.items():
+            if not _NOT_COMPARED.search(k):
+                out.update(_flat(x, f"{pre}{k}."))
+        return out
+    if isinstance(v, list) and any(isinstance(x, (dict, list)) for x in v):
+        out = {}
+        for i, x in enumerate(v):
+            out.update(_flat(x, f"{pre}{i}."))
+        return out
+    return {pre[:-1]: v}
+
+
+def _same(a, b):
+    if isinstance(a, list) or isinstance(b, list):
+        return isinstance(a, list) and isinstance(b, list) and len(a) == len(b) and all(map(_same, a, b))
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return float(a) == float(b)
+    return a == b
+
+
+def stale(name, row, labels, mods, limit=12):
+    """Why the response row of path `name` no longer describes the path, or None. labels: the path's module labels
+    in the menu being run, mods: {label: module table}. The row's "measured_with" names a menu record (`measured_menu`);
+    a row without one, or a path the record does not have, is taken as current. The path's modules (without
+    STALE_SKIP_TYPES) are paired with the record's by module type in path order; a module of another label, a module
+    one side does not have, and every setting that differs are reported (the first `limit`, then their count), with
+    the row's own note ("stale") after them."""
+    rec = measured_menu((row or {}).get("measured_with"))
+    if rec is None or name not in rec["paths"]:
+        return None
+    def by_type(lbls, tables):
+        out = {}
+        for lbl in lbls:
+            t = tables.get(lbl, {}).get("module_type")
+            if t is not None and t not in STALE_SKIP_TYPES:
+                out.setdefault(t, []).append(lbl)
+        return out
+    now, was = by_type(labels, mods), by_type(rec["paths"][name], rec["modules"])
+    diff = []
+    for t in sorted(set(now) | set(was)):
+        a, b = now.get(t, []), was.get(t, [])
+        for i in range(max(len(a), len(b))):
+            la, lb = (a[i] if i < len(a) else None), (b[i] if i < len(b) else None)
+            if la is None or lb is None:
+                diff.append(f"{t} {la or '-'} (measured with {lb or '-'})")
+                continue
+            if la != lb:
+                diff.append(f"{t} {la} (measured with {lb})")
+            fa, fb = _flat(mods[la]), _flat(rec["modules"][lb])
+            for k in sorted(set(fa) | set(fb)):
+                if k not in fa or k not in fb or not _same(fa[k], fb[k]):
+                    diff.append(f"{la}.{k} {fa.get(k, 'not set')} (measured with {fb.get(k, 'not set')})")
+    if not diff:
+        return None
+    more = f" and {len(diff) - limit} more" if len(diff) > limit else ""
+    return "; ".join(diff[:limit]) + more + (f" -- {row['stale']}" if row.get("stale") else "")
+
+
 def _merge(cnt, edges, min_count):
     """Merge bins with fewer than min_count device passes into their lower neighbour (the first into the next)."""
     e, c = list(edges), np.array(cnt, float)
@@ -110,5 +204,6 @@ def binned_rows(acc, edges, edges_p, min_count, base=None):
                 f2.append([fr[min(max(int(np.searchsorted(er, lo, side="right")) - 1, 0), len(fr) - 1)] for lo in e1[:-1]])
             row["final"] = {"var": "tc_nsh x helix_p", "edges": e1, "edges_p": edges_p, "f": f2}
             row["basis"]["rows_device_passes"] = a["2d"][:, :, 1].sum(1).tolist()
-        out[name] = {**out.get(name, {}), **row}
+        prev = {k: v for k, v in out.get(name, {}).items() if k not in ("measured_with", "stale")}   # re-measured
+        out[name] = {**prev, **row}
     return out

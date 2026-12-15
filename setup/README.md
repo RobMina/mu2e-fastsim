@@ -48,7 +48,7 @@ Paths are relative to `$M2FS_INPUTS`. `site.env.example` derives `CRVFS_DATA`, `
 | `beam_fastsim/g4ref_run1baa/g4ref_run1baa_vd8.npz` | kits `beam_sob`, `beam_edep` | Coll5_Out-plane beam sample from MuBeamCat Run1Baa |
 | `beam_fastsim/edepana/shower_library_cal2.npz`, `beam_fastsim/edepana/edge_library_mdc2025ac.npz`, `beam_fastsim/edepana/mu2e_run1a_v01.gdml` | kit `beam_edep` | calorimeter whole-event shower library (Geant4 CeEndpoint disk-front entries, `calofastsim.showers`); Geant4 inner-edge calorimeter energies (MDC2025ac CeEndpoint, first VD crossing on the r = 335 mm edge cylinder, with the EdepAna event energies); the Run 1A GDML for the tracker transport |
 | `beam_fastsim/centuple/` (`shower_library.npz`, `edge_library.npz`, `tracker.gdml`, `calo_response/`, `digicond_onspill.npz`, `trigger/{replay.fcl,trgdump.root,TimeCluster.weights.xml}`, `donor/{donor.npz,nts.*.root}`) | kit `beam_centuple` | the edepana calorimeter inputs, the calorimeter response inputs, on-spill tracker digitiser conditions, the prepared trigger menu with its hit conditions, and time-cluster MLP (the response layer ships in `trigger/device/data/`), and the donor library with its stock development EventNtuple files |
-| `offline/Offline/Mu2eG4/geom/crv_counters_{extracted_v04,run1a_v01,v10}.txt`, `offline/Offline/CRVResponse/data/singlePEWaveform_v3.txt` | CRV geometry and waveform (`MU2E_SEARCH_PATH`) | public Mu2e/Offline v13_39_00 |
+| `offline/Offline/Mu2eG4/geom/crv_counters_{extracted_v04,run1a_v01,v10}.txt`, `offline/Offline/CRVResponse/data/singlePEWaveform_v3.txt`, `offline/Offline/CRVResponse/data/singlePEWaveform_v4.txt` | CRV geometry and waveform (`MU2E_SEARCH_PATH`; v4 is the default template, v3 the one of the Run 1A and MDC2020 references) | public Mu2e/Offline v13_39_00; v4 from Offline v13_52_00 (SimJob MDC2025bj) |
 
 **Not in v1.2:**
 - There is no tier-1b library for `run1b_v01` or `run2_v10`; those configurations run only with `--library`.
@@ -86,7 +86,7 @@ kind, then verifies everything; expect `mu2e-fastsim-inputs-v1.2 78 files`, seve
 
 ```bash
 python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["release"], len(m["files"]), "files")' "$MANIFEST"
-for f in crv_fastsim/tier1b_strict_v5/library.root crv_fastsim/geometry/mu2e_extracted_v04.gdml crv_fastsim/lookup_v6_0/photonMap.root crv_fastsim/g4ref_v1_tables/gen.001400_00000011.root trk_fastreco/cond_mc_au.json beam_fastsim/g4ref_full/g4ref.npz offline/Offline/CRVResponse/data/singlePEWaveform_v3.txt; do head -c 1 "$M2FS_INPUTS/$f" > /dev/null && echo "ok $f" || echo "DENIED $f"; done
+for f in crv_fastsim/tier1b_strict_v5/library.root crv_fastsim/geometry/mu2e_extracted_v04.gdml crv_fastsim/lookup_v6_0/photonMap.root crv_fastsim/g4ref_v1_tables/gen.001400_00000011.root trk_fastreco/cond_mc_au.json beam_fastsim/g4ref_full/g4ref.npz offline/Offline/CRVResponse/data/singlePEWaveform_v3.txt offline/Offline/CRVResponse/data/singlePEWaveform_v4.txt; do head -c 1 "$M2FS_INPUTS/$f" > /dev/null && echo "ok $f" || echo "DENIED $f"; done
 python3 -m mu2efastsim.inputs check-inputs --manifest "$MANIFEST" --root "$M2FS_INPUTS" | grep -c '"status": "ok"'
 ```
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import os
 import re
 from pathlib import Path
 import sys
@@ -254,7 +255,8 @@ def cmd_decide(args):
         compact = False
     ch = chainmod.Chain(cfg, cond, args.tc_mva, response=resp, debug=args.check_hits, precision=args.precision,
                         compact=compact, pairs=args.pairs, mpr=args.mpr,
-                        deltafinder=args.deltafinder, kalfit=args.kalfit, kf_geometry=args.kf_geometry,
+                        deltafinder=args.deltafinder, tz=args.tz, apr_helix=args.apr_helix, kalfit=args.kalfit,
+                        kf_geometry=args.kf_geometry,
                         kf_maps=args.kf_maps)
     report, device, stages, stage_flags, path_vars = {}, {}, {}, {}, {}
     t_dev = 0.0
@@ -306,7 +308,7 @@ def cmd_decide(args):
             device[key] = {p: bool(v[i]) for p, v in dec.items()}
     result = {"dumps": [str(d) for d in args.dump], "events": len(device), "paths": sorted(ch.plan),
               "precision": ch.precision, "batching": {"order": args.order, "batch": batch, "hmin": hmin,
-                                                      "compact": compact, "pairs": args.pairs}, "skipped": ch.skipped, "response_spec": args.response, "response": resp, "stages": stages, "hits": report,
+                                                      "compact": compact, "pairs": args.pairs}, "skipped": ch.skipped, "response_stale": ch.response_stale, "response_spec": args.response, "response": resp, "stages": stages, "hits": report,
               "wall_s_including_compile": t_dev}
     if args.logs:
         manifest = json.loads((Path(args.prepared) / "manifest.json").read_text())
@@ -357,7 +359,8 @@ def main(argv=None):
     rb.add_argument("--output", required=True)
     d = sub.add_parser("decide")
     d.add_argument("--dump", nargs="+", required=True)
-    d.add_argument("--tree", default="trigph")
+    d.add_argument("--tree", default=os.environ.get("TRIGGER_DEVICE_TREE", "trigph"),
+                   help="dump tree (default: TRIGGER_DEVICE_TREE, as the bench, else trigph)")
     d.add_argument("--menu", required=True)
     d.add_argument("--tc-mva", required=True)
     d.add_argument("--response", default=RESPONSE_DEFAULT,
@@ -381,6 +384,11 @@ def main(argv=None):
                         "--no-pairs: the full batched path; the same decisions)")
     d.add_argument("--deltafinder", action="store_true",
                    help="run the TrigFlagPH DeltaFinder port: its Background / EnergySelection flags reach the stages that read them")
+    d.add_argument("--tz", action="store_true",
+                   help="run the TZClusterFinder port (needs --deltafinder)")
+    d.add_argument("--apr-helix", action="store_true",
+                   help="run the exact AgnosticHelixFinder port for the apr paths (needs --tz --deltafinder); "
+                        "required for menus that set the Run 1A finder options (Offline #2038)")
     d.add_argument("--mpr", action="store_true",
                    help="also evaluate the mpr paths (RobustMultiHelixFinder port; slow: ~0.5 s per event on a CPU)")
     d.add_argument("--kalfit", action="store_true",
