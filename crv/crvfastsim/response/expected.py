@@ -196,7 +196,7 @@ class ExpectedResponse:
         tsum = jnp.zeros(S, dt)
         hist = jnp.zeros((S, len(self.edges) - 1), dt)
         scint = jnp.zeros(S, dt)
-        t_ref = jnp.asarray(t_ref, dt)
+        t_ref = jnp.asarray(t_ref)          # float64: the kernels take times relative to it before the dtype cast
         for key, r in fixed.items():
             _, inv_v, att = self.rows.propagation[key]
             rows = dict(s=r["s"], d=r["d"], t0=r["t0"], t1=r["t1"], beta=r["beta"], theta=r["theta"],
@@ -218,7 +218,7 @@ class ExpectedResponse:
                                   outside=outside, dtype=dt)
         ch = jnp.asarray(self.slot_chan)
         pe = sipm["charge"] * p.gain[ch]
-        mean_time = t_ref + jnp.where(counts > 0, tsum / jnp.where(counts > 0, counts, 1.0), 0.0)
+        mean_time = t_ref + jnp.where(counts > 0, tsum / jnp.where(counts > 0, counts, 1.0), 0.0).astype(t_ref.dtype)
         out = dict(arrivals=counts, charge=sipm["charge"], pe=pe, time=mean_time + p.t0[ch],
                    saturation=jnp.where(sipm["linear"] > 0, sipm["charge"] / jnp.where(sipm["linear"] > 0,
                                                                                     sipm["linear"], 1.0), 1.0))
