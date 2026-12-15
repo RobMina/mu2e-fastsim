@@ -1819,6 +1819,11 @@ def test_replay_menus_keep_their_tracker_paths():
     aprhelix.merge_settings(mods["TrigAprHelixMerger"])
 
 
+# conditions placeholder for chain planning: no dead straws (the constructor reads only the TrackerStatus `dead` column
+# itself; the loaders are stubbed by _stub_chain_inputs)
+_NO_DEAD = {"straw": {"dead": np.zeros(36 * 6 * 96, np.int8)}}
+
+
 def _stub_chain_inputs(monkeypatch, chain):
     """Chain planning without a conditions dump or MVA file: the loaders the constructor calls return placeholders."""
     monkeypatch.setattr(chain.hits, "device_conditions", lambda cond: ({}, ()))
@@ -1841,19 +1846,19 @@ def test_run1a_menu_needs_the_exact_apr_finder(monkeypatch):
             t.update(maxHelixCandidates=3, acceptHelixStrawHits=20, targetRefitSigma=100.)
     cfg = _replay_menu(rec, names, run1a)
     with pytest.raises(ValueError, match=r"apr_helix=True.*") as e:
-        chain.Chain(cfg, None, "w.xml")
+        chain.Chain(cfg, _NO_DEAD, "w.xml")
     assert "maxHelixCandidates 3" in str(e.value) and "TrigAprHelixFinder" in str(e.value)
     for one in ({"acceptHelixStrawHits": 20}, {"minAliasGap": 150.}, {"targetRefitSigma": 100.}):
         with pytest.raises(ValueError, match="approximate apr helix finder"):
             chain.Chain(_replay_menu(rec, ["apr_TrkDe_80m70p"],
                                      lambda lbl, t: t.update(one) if lbl == "TrigAprHelixFinder" else None),
-                        None, "w.xml")
+                        _NO_DEAD, "w.xml")
     tpr = [n for n in names if n.startswith("tpr_")]
-    assert set(chain.Chain(_replay_menu(rec, tpr, run1a), None, "w.xml").plan) == set(tpr)
+    assert set(chain.Chain(_replay_menu(rec, tpr, run1a), _NO_DEAD, "w.xml").plan) == set(tpr)
     defaults = {"maxHelixCandidates": 1, "acceptHelixStrawHits": 0, "minAliasGap": 0., "targetRefitSigma": 0.}
     ch = chain.Chain(_replay_menu(rec, ["apr_TrkDe_80m70p"],
                                   lambda lbl, t: t.update(defaults) if lbl == "TrigAprHelixFinder" else None),
-                     None, "w.xml")
+                     _NO_DEAD, "w.xml")
     assert "apr_TrkDe_80m70p" in ch.plan
 
 
@@ -1867,7 +1872,7 @@ def test_planning_skips_a_path_before_its_stages(monkeypatch):
     rec = response.measured_menu(response.MEASURED_MENU)
     names = sorted(rec["paths"])
     mp = "mpr_TrkDe_80m70p_D0200"
-    ch = chain.Chain(_replay_menu(rec, names), None, "w.xml", mpr=True)
+    ch = chain.Chain(_replay_menu(rec, names), _NO_DEAD, "w.xml", mpr=True)
     assert set(TPR_ROWS + APR_ROWS + [mp]) <= set(ch.plan) and set(ch.mprs) == {"TrigRobustMultiHelixFinder"}
     assert sorted(n for n in names if n not in ch.plan) == sorted(
         [n for n in names if n.startswith("cpr_")] + ["apr_TwoTrkDe_50", "apr_TwoTrkDe_80m70p_D0200", "apr_proton"])
@@ -1878,13 +1883,13 @@ def test_planning_skips_a_path_before_its_stages(monkeypatch):
     def unknown(lbl, t):                                   # an unknown key: skipped before the layout
         if lbl == "MprTrkDe80m70pD0200HSFilter":
             t["maxNHelicez"] = 1
-    ch = chain.Chain(_replay_menu(rec, names, unknown), None, "w.xml", mpr=True)
+    ch = chain.Chain(_replay_menu(rec, names, unknown), _NO_DEAD, "w.xml", mpr=True)
     assert mp not in ch.plan and "maxNHelicez" in ch.skipped[mp][0] and ch.mprs == {}
 
     def two_tracks(lbl, t):                                # the response layer: skipped after the layout
         if lbl == "MprTrkDe80m70pD0200KSFilter":
             t["minNTrks"] = 2
-    ch = chain.Chain(_replay_menu(rec, names, two_tracks), None, "w.xml", mpr=True)
+    ch = chain.Chain(_replay_menu(rec, names, two_tracks), _NO_DEAD, "w.xml", mpr=True)
     assert mp not in ch.plan and "minNTrks" in ch.skipped[mp][0] and ch.mprs == {}
     assert set(TPR_ROWS + APR_ROWS) <= set(ch.plan)
 

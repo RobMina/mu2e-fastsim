@@ -557,7 +557,8 @@ def _decide_args(R, tmp_path, flags):
     try:
         R.cmd_decide = grab
         try:
-            R.main(["decide", "--menu", str(tmp_path / "m.fcl"), "--tc-mva", "mva", "--dump", str(tmp_path / "d.root")]
+            R.main(["decide", "--menu", str(tmp_path / "m.fcl"), "--tc-mva", "mva", "--dump", str(tmp_path / "d.root"),
+                    "--output", str(tmp_path / "o.npz")]
                    + flags)
         except SystemExit:
             pass
