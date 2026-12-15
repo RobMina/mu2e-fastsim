@@ -232,6 +232,12 @@ TS_KEY_TAG = 0x75D5
 _DRAW_LOSS, _DRAW_KICK, _DRAW_DECAY, _DRAW_LIFE = 0, 1, 64, 65
 
 
+# Draw trace, for tests and diagnostics: when set (before the step is traced) to f(draw_keys, stepped, state), every
+# step calls it with each lane's draw key for that step (fold_in(particle key, steps)), whether the lane executed the
+# step (and so consumed draws from that key) and the state after the step. None in production: nothing is traced.
+DRAW_TRACE = None
+
+
 def particle_keys(key, n):
     """Keys of particles 0..n-1 (the input index): fold_in(fold_in(key, TS_KEY_TAG), index)."""
     root = jax.random.fold_in(key, TS_KEY_TAG)
@@ -601,8 +607,10 @@ def make_ts_step(field, geom, s, layout=Layout()):
         fate = jnp.where((fate == LIVE) & go & ((path >= s.max_path_mm - 1e-8) | (steps >= step_cap)), PATH_LIMIT,
                          fate)
         waits = st.waits + (deferred & (st.fate == LIVE)).astype(jnp.int32)
-        return TSState(x, p, t, pdg, fate.astype(jnp.int8), path, remaining, decayed, steps, hist, mpath, waits,
-                       st.key)
+        out = TSState(x, p, t, pdg, fate.astype(jnp.int8), path, remaining, decayed, steps, hist, mpath, waits, st.key)
+        if DRAW_TRACE is not None:
+            jax.debug.callback(DRAW_TRACE, lk, go, out)
+        return out
 
     return step
 

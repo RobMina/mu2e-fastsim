@@ -178,12 +178,27 @@ def test_full_gather_bucket_defers_lanes(monkeypatch):
     assert not np.any(fate == dev.UNCONVERGED)
 
 
+def _draw_log():
+    """A DRAW_TRACE recorder: per particle (its key), the draw keys it consumed, in step order."""
+    log = {}
+
+    def record(lk, go, st):
+        lk, go, pk, steps = (np.asarray(a) for a in (lk, go, st.key, st.steps))
+        for i in np.flatnonzero(go):
+            log.setdefault(tuple(pk[i]), {})[int(steps[i]) - 1] = tuple(lk[i])
+    return log, record
+
+
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_lane_layout_changes_no_particle(monkeypatch, dtype):
-    """Every particle draws from its own key and step count: the pool size, the compaction floor, a gathered material
-    bucket and a small shortening bucket (both with waits) leave each particle's fate, steps, path, end point and
-    momentum as with every lane in one pool (float64 exactly; float32 on at least 98% of lanes, as its roundoff can
-    move a step boundary). Muons and pions (decays in flight) through an aluminium slab."""
+    """Every particle draws from its own key and step count. Against every lane in one pool, the pool size, the
+    compaction floor, a gathered material bucket and a small shortening bucket (both with waits) give:
+    1. each particle the same draws at each of its steps (the consumed draw keys, compared directly), one per step;
+    2. each particle the same fate;
+    3. the same step count, path, end point and momentum: exactly in float64; in float32 a step count may differ by
+       one step on at most 1% of the particles (roundoff in the differently shaped programs moves a step boundary),
+       and the others agree within float32 precision.
+    Muons and pions (decays in flight) through an aluminium slab."""
     monkeypatch.setattr(dev, "GATHER_FLOOR", 8)
     settings = dev.Settings(step_mm=7.0, material_step_mm=0.5)
     n = 600                                         # ~420 pions: about 15 decay in flight in either dtype
@@ -193,7 +208,7 @@ def test_lane_layout_changes_no_particle(monkeypatch, dtype):
     layouts = {"every lane": dict(material=0.0, shrink=(), pool=None, min_bucket=512),
                "buckets": dict(material=0.05, shrink=(0.05,), pool=None, min_bucket=16),
                "small pool": dict(material=0.05, shrink=(0.3, 0.015625), pool=64, min_bucket=8)}
-    out = {}
+    out, draws = {}, {}
     with dev.precision_scope(dtype):
         geom = Tube(slab=6.0)
         x = np.tile([-100.0, 0, 0], (n, 1))
@@ -201,23 +216,34 @@ def test_lane_layout_changes_no_particle(monkeypatch, dtype):
         for name, lay in layouts.items():
             monkeypatch.setattr(dev, "MATERIAL_FRACTION", lay["material"])
             monkeypatch.setattr(dev, "SHRINK_LEVELS", lay["shrink"])
+            draws[name], record = _draw_log()
+            monkeypatch.setattr(dev, "DRAW_TRACE", record)
             chunk = dev.make_ts_chunk(Zero(), geom, settings, chunk=16)
             out[name] = dev.transport_ts(chunk, geom, x, p, np.zeros(n), pdg, jax.random.PRNGKey(4),
                                          min_bucket=lay["min_bucket"], pool=lay["pool"])
+            jax.effects_barrier()
     ref = out["every lane"]
-    fate = np.asarray(ref.fate)
+    fate, steps = np.asarray(ref.fate), np.asarray(ref.steps)
+    keys = [tuple(k) for k in np.asarray(ref.key)]
     assert np.any(fate == dev.RANGEOUT) and np.any(fate == dev.DS) and np.any(np.asarray(ref.decayed))
     assert np.sum(np.asarray(out["buckets"].waits)) > 0
     for name, o in out.items():
-        same = np.ones(n, bool)
-        if dtype == "float32":
-            # float32 roundoff differs between the differently shaped programs and can move a step boundary by one
-            # step on a rare lane (its later draws then differ); float64 is exact
-            same = (np.asarray(o.fate) == fate) & (np.asarray(o.steps) == np.asarray(ref.steps))
-            assert same.mean() >= 0.98, (name, same.mean())
-        np.testing.assert_array_equal(np.asarray(o.fate)[same], fate[same], err_msg=name)
-        np.testing.assert_array_equal(np.asarray(o.steps)[same], np.asarray(ref.steps)[same], err_msg=name)
-        np.testing.assert_array_equal(np.asarray(o.pdg)[same], np.asarray(ref.pdg)[same], err_msg=name)
+        # 1. the draws: one draw key per executed step, the same key at the same step of the same particle
+        np.testing.assert_array_equal(np.asarray(o.key), np.asarray(ref.key), err_msg=name)
+        o_steps = np.asarray(o.steps)
+        for i, k in enumerate(keys):
+            mine, theirs = draws[name].get(k, {}), draws["every lane"].get(k, {})
+            assert sorted(mine) == list(range(o_steps[i])), (name, i)
+            assert all(mine[c] == theirs[c] for c in range(min(o_steps[i], steps[i]))), (name, i)
+        # 2. the fates
+        np.testing.assert_array_equal(np.asarray(o.fate), fate, err_msg=name)
+        np.testing.assert_array_equal(np.asarray(o.pdg), np.asarray(ref.pdg), err_msg=name)
+        # 3. the steps and the kinematics
+        same = o_steps == steps
+        if dtype == "float64":
+            assert same.all(), name
+        else:
+            assert np.all(np.abs(o_steps - steps) <= 1) and (~same).mean() <= 0.01, (name, np.flatnonzero(~same))
         tol = 1e-9 if dtype == "float64" else 1e-3
         for f in ("path", "x", "p", "t"):
             np.testing.assert_allclose(np.asarray(getattr(o, f))[same], np.asarray(getattr(ref, f))[same], rtol=0,
