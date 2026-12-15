@@ -349,13 +349,22 @@ def test_ex_expected_reml_removes_the_incidental_width_bias():
     out = {}
     for reml in (False, True):
         dd = dict(d, reml_w=XE._reml_weights(d, nchan) if reml else None)
-        t, _, _, info = XE._inner(theta.copy(), free, dd, nchan, ref)
-        assert info["max_scaled_gradient"] < 1e-2
+        t, free_t, held, info = XE._inner(theta.copy(), free, dd, nchan, ref)
+        if not info["max_scaled_gradient"] < 1e-2:
+            H0 = XE._hessian(theta, dd, nchan, ref, free[:XE.NG])
+            g = XE._nll(t, dd, nchan, ref)[1]
+            bad = [(int(k), float(H0[k, k]), float(g[k])) for k in np.flatnonzero(free_t) if not H0[k, k] > 0]
+            raise AssertionError(dict(reml=reml, info=info, held=held, nonpositive_curvature=bad[:10], n_bad=len(bad),
+                                      widths=np.exp(t[XE.NP:XE.NP + 2]).tolist()))
         out[reml] = (np.exp(t[XE.NP]) / sigma0, float(t[XE.NG:XE.NG + nchan].mean()))
     (s_raw, g_raw), (s_adj, g_adj) = out[False], out[True]
-    # mean log gain: statistical error ~ sigma_0 / sqrt(seen rows) ~ 0.017
-    assert s_raw < 0.95 and g_raw < -0.025, out
-    assert abs(s_adj - 1) < 0.05 and abs(g_adj) < 0.04, out
+    # sigma_0: statistical error ~ 1/sqrt(2 x seen rows) ~ 0.017 relative; the raw fit is low by ~12%
+    assert s_raw < 0.95 and abs(s_adj - 1) < 0.05, out
+    # the mean log gain moves by half the recovered variance (paired: the same toys, nearly noise-free) ...
+    shift = 0.5 * sigma0 ** 2 * (s_adj ** 2 - s_raw ** 2)
+    assert shift > 0.025 and abs((g_adj - g_raw) - shift) < 0.25 * shift, (out, shift)
+    # ... and the adjusted one is unbiased within ~3 x its statistical error (~0.017)
+    assert abs(g_adj) < 0.05, out
 
 
 def test_expected_response_reports_clamped(setup):

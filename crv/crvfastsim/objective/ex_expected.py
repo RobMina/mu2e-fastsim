@@ -29,9 +29,11 @@ sigma_0, the excess noise and the light model; ``jensen=False`` puts mu_q at m.
 
 ``reml=True`` (default) adds the Cox-Reid adjustment for the per-channel gains and offsets, 1/2 log det of their
 information (approximated per channel by its seen rows), to the NLL. They are incidental parameters with a handful of
-crossings each, so the unadjusted widths come out low by about (channels / seen rows) in variance; with the mean match
-that bias moves the mean log gain and so the light yield (closure toys on a KPP run: the yield pulled -2 sigma). The
-adjusted likelihood is also the one the Fisher errors come from.
+crossings each, so the unadjusted widths come out low by about (channels / seen rows) in relative variance; with the
+mean match that bias moves the mean log gain and so the light yield (in closure toys drawn from a fit to one KPP run
+the unadjusted yield pulled about -2 sigma). The adjusted likelihood is also the one the Fisher errors come from.
+``ex_response`` (the analytic surrogate) is not adjusted: its widths stay low by the same relative amount, without
+an effect on its light yield (no mean match there).
 
 The light yield's error is the mean-gain error over the mean of d log E[PE] / d log yield (``J_yield``): exact when
 the SiPMs do not saturate (J_yield = 1), approximate under uneven saturation, where the yield is not exactly
@@ -222,9 +224,9 @@ def _reml_weights(d, nchan):
     """Per-row weights of the Cox-Reid adjustment: 1 / (seen rows of the channel) on seen rows, 0 elsewhere, so each
     channel with a seen pulse contributes one -(log sigma_q + log sigma_t). The per-channel gain and offset are
     incidental parameters (a handful of crossings each); without the adjustment the widths come out low by about
-    (channels / seen rows) in variance (Neyman-Scott), and with the log-normal mean match that bias moves the mean
-    log gain, hence the light yield. For uncensored Gaussian rows it is REML; for censored rows the information on
-    the gain is approximated by the seen rows' (its width dependence is the same to leading order)."""
+    (channels / seen rows) in relative variance (Neyman-Scott), and with the log-normal mean match that bias moves
+    the mean log gain, hence the light yield. For uncensored Gaussian rows it is REML; for censored rows the
+    information on the gain is approximated by the seen rows' (its width dependence is the same to leading order)."""
     seen = np.asarray(d["seen"], bool)
     n = np.bincount(d["index"][seen], minlength=nchan)
     return np.where(seen, 1.0 / np.maximum(n[d["index"]], 1), 0.0)
@@ -330,6 +332,9 @@ def fit(obs, forward, *, jensen=True, reml=True, walk=True, excess_noise="fit", 
     of the fitted bars with Fisher errors and their covariance, the nuisance parameters in ``ex_response``'s gauge,
     the convergence record, and the expected-model attenuation slope at the fit (``model_inv_attenuation_per_mm``,
     comparable with the surrogate's ``1 / attenuation + delta_attenuation``).
+
+    ``jensen``: log-normal mean match in the row model; ``reml``: Cox-Reid adjustment for the per-channel gains and
+    offsets (see the module docstring); ``walk``: fit the time walk; ``excess_noise``: "fit" or a fixed value.
     """
     rows = forward.rows
     obs_rows = {k: np.asarray(v)[rows] for k, v in obs.items() if np.ndim(v) and len(v) == len(obs["channel"])}
