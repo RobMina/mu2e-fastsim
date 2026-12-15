@@ -178,6 +178,51 @@ def test_full_gather_bucket_defers_lanes(monkeypatch):
     assert not np.any(fate == dev.UNCONVERGED)
 
 
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_lane_layout_changes_no_particle(monkeypatch, dtype):
+    """Every particle draws from its own key and step count: the pool size, the compaction floor, a gathered material
+    bucket and a small shortening bucket (both with waits) leave each particle's fate, steps, path, end point and
+    momentum as with every lane in one pool. Muons and pions (decays in flight) through an aluminium slab."""
+    monkeypatch.setattr(dev, "GATHER_FLOOR", 8)
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.5)
+    n = 300
+    rng = np.random.default_rng(11)
+    pdg = np.where(rng.random(n) < 0.4, -211, 13)
+    pz = rng.uniform(20.0, 90.0, n)
+    layouts = {"every lane": dict(material=0.0, shrink=(), pool=None, min_bucket=512),
+               "buckets": dict(material=0.05, shrink=(0.05,), pool=None, min_bucket=16),
+               "small pool": dict(material=0.05, shrink=(0.3, 0.015625), pool=64, min_bucket=8)}
+    out = {}
+    with dev.precision_scope(dtype):
+        geom = Tube(slab=6.0)
+        x = np.tile([-100.0, 0, 0], (n, 1))
+        p = np.stack([np.zeros(n), np.zeros(n), pz], 1)
+        for name, lay in layouts.items():
+            monkeypatch.setattr(dev, "MATERIAL_FRACTION", lay["material"])
+            monkeypatch.setattr(dev, "SHRINK_LEVELS", lay["shrink"])
+            chunk = dev.make_ts_chunk(Zero(), geom, settings, chunk=16)
+            out[name] = dev.transport_ts(chunk, geom, x, p, np.zeros(n), pdg, jax.random.PRNGKey(4),
+                                         min_bucket=lay["min_bucket"], pool=lay["pool"])
+    ref = out["every lane"]
+    fate = np.asarray(ref.fate)
+    assert np.any(fate == dev.RANGEOUT) and np.any(fate == dev.DS) and np.any(np.asarray(ref.decayed))
+    assert np.sum(np.asarray(out["buckets"].waits)) > 0
+    tol = 1e-9 if dtype == "float64" else 1e-3
+    for name, o in out.items():
+        np.testing.assert_array_equal(np.asarray(o.fate), fate, err_msg=name)
+        np.testing.assert_array_equal(np.asarray(o.steps), np.asarray(ref.steps), err_msg=name)
+        np.testing.assert_array_equal(np.asarray(o.pdg), np.asarray(ref.pdg), err_msg=name)
+        for f in ("path", "x", "p", "t"):
+            np.testing.assert_allclose(np.asarray(getattr(o, f)), np.asarray(getattr(ref, f)), rtol=0, atol=tol,
+                                       err_msg=f"{name} {f}")
+
+
+def test_particle_keys_follow_the_index():
+    a = np.asarray(dev.particle_keys(jax.random.PRNGKey(3), 5))
+    assert len({tuple(r) for r in a}) == 5
+    np.testing.assert_array_equal(a[:3], np.asarray(dev.particle_keys(jax.random.PRNGKey(3), 3)))
+
+
 def test_material_bucket_runs_only_in_material_lanes(monkeypatch):
     """Material slots on a gathered bucket, with the every-lane branch when more lanes are in material: the slab
     ranges out as with every lane (fraction 0.9: the bucket once a tenth has stopped; 0.02: mostly every lane)."""
@@ -438,7 +483,7 @@ def test_chain_entry_points_run_in_the_chain_scope(monkeypatch, dtype, fdt, idt)
         vec, sca, idx = jnp.zeros((n, 3), f), jnp.zeros(n, f), jnp.zeros(n, jnp.int32)
         return dev.TSState(x=vec, p=vec, t=sca, pdg=jnp.asarray(pdg), fate=jnp.full(n, dev.DS), path=sca,
                            remaining=sca, decayed=idx, steps=idx, hist=jnp.zeros((n, 0), f), mpath=jnp.zeros((n, 0), f),
-                           waits=idx)
+                           waits=idx, key=jnp.zeros((n, 2), jnp.uint32))
 
     def fake_ds(chunk, prm, x, p3, t, q, tau_max, enter, key, min_bucket=256):
         seen.append(("ds", jax.config.jax_enable_x64, dev._fdt(), jnp.asarray(tau_max).dtype))
