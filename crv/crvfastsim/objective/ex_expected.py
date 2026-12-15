@@ -318,7 +318,11 @@ def _inner(theta, free, d, nchan, ref):
     for k in pinned:
         free[k] = False
     terms, grad = _nll(theta, d, nchan, ref)
-    gnorm = float(np.max(np.abs(grad[free] / np.sqrt(np.maximum(np.diag(H0)[free], 1e-300))))) if free.any() else 0.
+    # gradient in units of one sigma, from the curvature at the returned point: the start's can be non-positive (a
+    # two-sided time window makes a censored channel's offset non-convex away from the optimum)
+    h1 = np.diag(_hessian(theta, d, nchan, ref, free[:NG]))
+    s1 = 1 / np.sqrt(np.where(np.isfinite(h1) & (h1 > 0), h1, 1.))
+    gnorm = float(np.max(np.abs(grad[free] * s1[free]))) if free.any() else 0.
     return theta, free, sorted(set(at_bound) | set(pinned)), dict(message=str(result.message), nit=int(result.nit),
                                                                   max_scaled_gradient=gnorm)
 

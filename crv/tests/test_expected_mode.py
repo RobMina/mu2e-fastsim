@@ -349,13 +349,11 @@ def test_ex_expected_reml_removes_the_incidental_width_bias():
     out = {}
     for reml in (False, True):
         dd = dict(d, reml_w=XE._reml_weights(d, nchan) if reml else None)
-        t, free_t, held, info = XE._inner(theta.copy(), free, dd, nchan, ref)
-        if not info["max_scaled_gradient"] < 1e-2:
-            H0 = XE._hessian(theta, dd, nchan, ref, free[:XE.NG])
-            g = XE._nll(t, dd, nchan, ref)[1]
-            bad = [(int(k), float(H0[k, k]), float(g[k])) for k in np.flatnonzero(free_t) if not H0[k, k] > 0]
-            raise AssertionError(dict(reml=reml, info=info, held=held, nonpositive_curvature=bad[:10], n_bad=len(bad),
-                                      widths=np.exp(t[XE.NP:XE.NP + 2]).tolist()))
+        # the start has a channel offset with negative curvature (two-sided time window): the convergence measure
+        # must use the curvature at the returned point
+        assert not np.all(np.diag(XE._hessian(theta, dd, nchan, ref, free[:XE.NG]))[free] > 0)
+        t, _, _, info = XE._inner(theta.copy(), free, dd, nchan, ref)
+        assert info["max_scaled_gradient"] < 1e-2, (reml, info)
         out[reml] = (np.exp(t[XE.NP]) / sigma0, float(t[XE.NG:XE.NG + nchan].mean()))
     (s_raw, g_raw), (s_adj, g_adj) = out[False], out[True]
     # sigma_0: statistical error ~ 1/sqrt(2 x seen rows) ~ 0.017 relative; the raw fit is low by ~12%
