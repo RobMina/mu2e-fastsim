@@ -125,6 +125,21 @@ tensor cores (XLA's default on Ampere and later); the 0/1 cluster-growth product
 (e.g. the tracker transport's exit states) to the first forward disk-front crossing inside the annulus, the device
 twin of `showers.handoff.disk_front` (midpoint-field helix steps, vacuum); its output feeds `make_chain`.
 
+The floating-point response arrays (`dc.TRACED_RESPONSE`: `lru`, `yields`, `adc_per_pe`, `adc2mev`, `noise`,
+`pulse_vec`, `pedestal`, `cdf`, `times`, `position`, `front_face`) are arguments of the compiled chain, not
+constants: `chain(q, t, key, arrays={"yields": y, "adc2mev": a})` runs other values (same shapes, cast to the packed
+dtypes) on the same compiled program, and the default call equals passing `resp.arrays`. The summed cluster energy
+has a gradient with respect to `adc2mev` (`jax.grad` of the chain's `fun`, the function before the jit, under a
+top-level `jax.jit(..., compiler_options=dc.COMPILER_OPTIONS)`); photoelectron counts, ADC samples
+and digis are integers, so no gradient reaches the yields. The travel table's `dz`, the integer `disk` and boolean
+`neighbors` tables, the configurations and the template fit's pulse stay static; other keys are refused. All of
+this holds for `digi_response="waveform"`: the default parametric hit response reads only `dc.PARAMETRIC_RESPONSE`
+(`lru`, `position`, `front_face`) and refuses the other keys, so the `adc2mev` gradient needs the waveform chain.
+A replacement changes only its own entry: `pulse_vec` and the fit template, `noise` and the `pedestal` that
+`pack_response` derives from it, and `position` and the library's crystal centres (used to place library steps)
+are not updated together. The chain's `jitted` attribute is the compiled program (`jitted._cache_size()` for
+compile checks).
+
 Every collection has a static capacity (`Caps`); anything beyond it is counted in `overflow` and `run` raises.
 Pick capacities from a first batch. The waveform histograms each SiPM's photoelectrons over a short window in
 (sample, fine phase) and multiplies by the pulse table; only the summation order differs from the per-photoelectron
