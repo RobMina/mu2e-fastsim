@@ -2,13 +2,13 @@
 
 Histograms come from the stock Offline
 `Validation` module (CRV classes), the CRVDQM `DqmCrvDigi`/`DqmCrvReco` clients (configuration `extracted`, binning v3)
-and the legacy `DqmCrv`, run unchanged in the `crvval` muse area.
+and the legacy `DqmCrv`, run unchanged in the `crvval` muse area (binning: see below).
 
 | file | role |
 |---|---|
 | `setup_crvval_area.sh` | make the area: Offline main CI backing build + Mu2e/DQM (PR #48 branch) + a copy of `art/CrvFastSim`; no muse command (the user builds) |
-| `run_stock_g4ref.sh` | arms A0 / A0' (floor, other digitisation seed) on `g4ref_v1` shards, one GPVM, serially |
-| `run_faststeps_g4ref.sh` | arm A1 (fast step tables via `CrvStepsFromTable`, gen stream) or A0g (G4 steps injected the same way: `TABLEDIR valhist/g4ref_v1/g4all_tables`, prefix `g4all`) |
+| `run_stock_g4ref.sh` | arms A0 / A0' (floor, other digitisation seed) on `g4ref_v1` shards, one GPVM, serially; env `G4REF`, `G4REF_DS`, `VALTAG`, `STEP` select another reference set and output tag, `DB_VERSION` the Sim_best version, `WALL_BUDGET` stops before a shard that would start late (rerun to resume) |
+| `run_faststeps_g4ref.sh` | arm A1 (fast step tables via `CrvStepsFromTable`, gen stream) or A0g (G4 steps injected the same way: `TABLEDIR valhist/g4ref_v1/g4all_tables`, prefix `g4all`); the same env as `run_stock_g4ref.sh` |
 | `g4table.py` | G4 CrvStep tables retyped to the fast-table column types (all steps kept) for A0g |
 | `crvfastsim/validation/compare.py` (alias `valhist.compare`) | `merge` shard files (flow kept; `--alias` to line up product directories) and `compare` two arms: chi2/ndf, KS, totals, mean shift, pulls, under/overflow fractions; floor-calibrated flags; `report.tsv`, `summary.json`, overlay PDF |
 | `../art/CrvFastSim/fcl/valhist_stock.fcl` | stock CRV digitisation + reco + the three histogram sets on a G4 dts file |
@@ -30,6 +30,15 @@ digis + fast reco on G4 steps, `e2e_<tables>` fast steps + fast digis + fast rec
 Run from the umbrella with `PYTHONPATH=crv:core`: `python3 -m crvfastsim.validation.compare ...`, `python3 -m valhist.g4table ...`.
 
 Outputs: `$CRVFS_DATA/valhist/<input>/<arm>/valhist.<subrun>.root` (Mu2e-internal: never committed).
+
+Binning: the CRVDQM clients book what the area's Offline books. Offline v13_52_00 (SimJob MDC2025bj) books
+`CRVRecoDQM` binning v4 (v3 plus the 55 `crvCoincidenceDt_extracted_<A>_<B>` sector-pair histograms) and `CRVDigiDQM`
+v3. Arms made in one area book the same set; between a v3-area arm and a v4-area arm `compare` uses the common
+histograms only, so the coincidence-dt pairs enter a comparison only when both arms come from a v4 area.
+
+Conditions: `../scripts/extract_sim_best_conditions.sh` makes the `--calib` / `--deviation` CSVs of a Sim_best version
+(CRVPhoton from dbTool, the calib CSV from the `crvdump/calib` tree of a one-event stock job) and diffs them against
+another version (`../scripts/conditions_csv_tools.py`).
 
 ## Thread B coverage and fresh pilots
 

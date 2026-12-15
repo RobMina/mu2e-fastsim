@@ -307,13 +307,18 @@ def test_event_window_not_silently_shortened_and_step_validation():
         O.reco_timing(dict(ev=np.array([1])), timing())
 
 
-def test_stock_nan_endpoint_skip_preserves_original_row_ids(monkeypatch):
+@pytest.mark.parametrize('mode,rows', [('skip', [2]), ('start', [1, 2])])
+def test_stock_nan_endpoint_skip_preserves_original_row_ids(monkeypatch, mode, rows):
+    """NaN step times keep the original row ids: "skip" (v13_41_00) drops both NaN steps; "start" (Offline v13_52_00,
+    SimJob MDC2025bj, the default) replaces a NaN end time by the start time and drops only the NaN start time."""
     seen, _, _ = spy(monkeypatch)
     timers = {}
-    Q = response(steps([np.nan, 300., 400.], [300., np.nan, 400.]), timers=timers)
-    np.testing.assert_array_equal(Q['photon'], [2])
-    assert len(seen['steps']) == 1
-    assert timers['nan_time_steps_skipped'] == 2
+    cfg = config()
+    cfg = replace(cfg, response=replace(cfg.response, nan_end_time=mode))
+    Q = response(steps([np.nan, 300., 400.], [300., np.nan, 400.]), cfg=cfg, timers=timers)
+    np.testing.assert_array_equal(Q['photon'], rows)
+    assert len(seen['steps']) == len(rows)
+    assert timers['nan_time_steps_skipped'] == 3 - len(rows)
 
 
 def test_default_contract_stays_offspill():
@@ -336,8 +341,9 @@ def fake_chain_jax(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, '_pulse_dispatch', lambda *a: None)
-    monkeypatch.setattr(module, '_pulse_collect', lambda outs, W, rows, cfg:
-                        (rows, np.zeros(len(rows), int), np.ones(len(rows)), np.full(len(rows), 300.), 0))
+    monkeypatch.setattr(module, '_pulse_collect', lambda outs, W, rows, cfg, with_reflected=False:
+                        (rows, np.zeros(len(rows), int), np.ones(len(rows)), np.full(len(rows), 300.),
+                         *([np.zeros(len(rows), bool)] if with_reflected else []), 0))
     monkeypatch.setattr(reco, 'chain_jax', module, raising=False)
     return module
 
@@ -352,7 +358,8 @@ def test_bunch_correction_independent_of_db(monkeypatch, jax, enabled, scale, co
         fake_chain_jax(monkeypatch)
     else:
         monkeypatch.setattr(PF, 'reconstruct_full', lambda *a:
-                            dict(wf=np.arange(2), seq=np.zeros(2, int), pe=np.ones(2), time=np.full(2, 300.)))
+                            dict(wf=np.arange(2), seq=np.zeros(2, int), pe=np.ones(2), time=np.full(2, 300.),
+                                 reflected=np.zeros(2, bool)))
     W = dict(ev=np.arange(2), bar=np.zeros(2, int), sipm=np.zeros(2, int),
              adc=np.zeros((2, 12)), n=np.full(2, 12), start=np.zeros(2), ped=np.zeros(2),
              area=np.ones(2), height=np.ones(2), toff=np.array([7., -3.]))
@@ -363,6 +370,26 @@ def test_bunch_correction_independent_of_db(monkeypatch, jax, enabled, scale, co
     outs, _ = CH.clusters(W, conditions(), None, None, config(jax=jax, pulse_reco=rcfg), detail=True)
     expected = np.full(2, 300.) + (W['toff'] * scale if enabled else 0) - (tm.reco_pbtime if correction else 0)
     np.testing.assert_array_equal(outs[0]['pulses']['time'], expected)
+
+
+@pytest.mark.parametrize('jax', [False, True])
+def test_pulses_without_reflected_flags_when_cut_off(monkeypatch, jax):
+    """The v13_41_00 finder (no reflected-pulse cut) takes pulse dicts without "reflected" and keeps it out of the
+    returned pulses; with the cut on (the default finder) the flags are carried."""
+    monkeypatch.setattr(coinc, 'sector_geom', lambda *a: None)
+    seen = []
+    monkeypatch.setattr(coinc, 'find_event', lambda p, *a: seen.append(sorted(p)) or [])
+    if jax:
+        fake_chain_jax(monkeypatch)
+    else:
+        monkeypatch.setattr(PF, 'reconstruct_full', lambda *a:
+                            dict(wf=np.arange(2), seq=np.zeros(2, int), pe=np.ones(2), time=np.full(2, 300.)))
+    W = dict(ev=np.arange(2), bar=np.zeros(2, int), sipm=np.zeros(2, int),
+             adc=np.zeros((2, 12)), n=np.full(2, 12), start=np.zeros(2), ped=np.zeros(2),
+             area=np.ones(2), height=np.ones(2), toff=np.zeros(2))
+    outs, _ = CH.clusters(W, conditions(), None, None, config(jax=jax, finder=coinc.FINDER_V13_41), detail=True)
+    assert 'reflected' not in outs[0]['pulses']
+    assert all('reflected' not in k for k in seen)
 
 
 def test_run_local_digis_external_mapping(monkeypatch):

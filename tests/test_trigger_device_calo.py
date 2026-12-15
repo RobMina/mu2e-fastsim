@@ -1,5 +1,6 @@
 """Device calo trigger stage on synthetic digis: the geometry as Offline builds it, and the hit, cluster and filter
-ports against the literal stock transcription (`calo_reference`), bit for bit."""
+ports (Offline v13_52_00, SimJob MDC2025bj) against the literal stock transcription (`calo_reference`), bit for bit."""
+import math
 from pathlib import Path
 import sys
 
@@ -124,7 +125,8 @@ def stage():
         h, _ = ref.make_hits([r[0] for r in ev], [r[1] for r in ev], [r[2] for r in ev], [r[3] for r in ev],
                              pbt[e], HITS, adc)
         want.append((h, ref.make_clusters(h, geo, CLUSTERS)))
-    return {"s": s, "geo": geo, "hits": hits, "cl": cl, "want": want, "dg": dg, "calo": calo, "ref": ref}
+    return {"s": s, "geo": geo, "hits": hits, "cl": cl, "want": want, "dg": dg, "calo": calo, "ref": ref,
+            "pbt": pbt, "keys": keys}
 
 
 def test_calo_hits_and_clusters_match_the_stock_transcription(stage):
@@ -147,13 +149,21 @@ def test_calo_hits_and_clusters_match_the_stock_transcription(stage):
     assert any(m["size"] >= 4 for _, c in want for m in c)
 
 
-def test_calo_filters_match_the_stock_transcription(stage, tmp_path):
+@pytest.mark.parametrize("x64", [False, True])
+def test_calo_filters_match_the_stock_transcription(stage, tmp_path, x64):
+    """The filters on random templates and many clusters, in either chain precision (x64 off: the float32 chain). As in
+    CaloPaths._decide, reconstruct and the filters run in one jit, so the clusters' double cog never crosses a jit
+    boundary; the filter arithmetic is strict float64 in both precisions."""
+    import jax
+    with jax.enable_x64(x64):
+        _filters_match_the_stock_transcription(stage, tmp_path)
+
+
+def _filters_match_the_stock_transcription(stage, tmp_path):
     import jax
     import jax.numpy as jnp
     calo, ref = stage["calo"], stage["ref"]
     s, geo = stage["s"], stage["geo"]
-    hits = {k: jnp.asarray(v) for k, v in stage["hits"].items()}
-    cl = {k: jnp.asarray(v) for k, v in stage["cl"].items()}
     rng = np.random.default_rng(3)
     net = {"act": "relu", "norm": True,
            "offset": np.array([0, 1, 0, 0, 0, 0, 0], np.float32), "scale": np.full(7, 0.25, np.float32),
@@ -161,11 +171,16 @@ def test_calo_filters_match_the_stock_transcription(stage, tmp_path):
     tpl_paths = _write_templates(tmp_path, rng)
     tpl = calo.load_templates(*tpl_paths, LH["MinClusterRadialDist"], LH["ClusterRadialDistStep"])
     rtpl = ref.Templates(*tpl_paths, LH["MinClusterRadialDist"], LH["ClusterRadialDistStep"])
-    with calo.strict(jnp.asarray(stage["dg"]["sipm"])):
-        got = {"counter": calo.counter_pass(cl, COUNTER), "rmc": calo.counter_pass(cl, RMC),
-               "cosmic": calo.cosmic_pass(cl, hits, s, COSMIC),
-               "nn": calo.nn_pass(cl, hits, s, net, NN_EVAL, NN_FILTER),
-               "lh": calo.likelihood_pass(cl, hits, s, tpl, LH)}
+    def decide(dg, pbt):                                 # CaloPaths._decide: reconstruct and filters in one jit
+        hits, cl = calo.reconstruct(dg, pbt, s)
+        with calo.strict(dg["sipm"]):
+            return cl, {"counter": calo.counter_pass(cl, COUNTER), "rmc": calo.counter_pass(cl, RMC),
+                        "cosmic": calo.cosmic_pass(cl, hits, s, COSMIC),
+                        "nn": calo.nn_pass(cl, hits, s, net, NN_EVAL, NN_FILTER),
+                        "lh": calo.likelihood_pass(cl, hits, s, tpl, LH)}
+    cl, got = jax.jit(decide)({k: stage["dg"][k] for k in stage["keys"]}, stage["pbt"])
+    for k in ("n", "members"):                           # the same clusters as the transcription in this precision
+        assert np.array_equal(np.asarray(cl[k]), stage["cl"][k]), k
     got = {k: np.asarray(v) for k, v in got.items()}
     for e, (h, c) in enumerate(stage["want"]):
         assert got["counter"][e] == ref.counter_pass(c, COUNTER), e
@@ -175,6 +190,93 @@ def test_calo_filters_match_the_stock_transcription(stage, tmp_path):
         assert got["lh"][e] == ref.likelihood_pass(c, h, geo, rtpl, LH), e
     for k in ("counter", "nn", "lh"):
         assert 0 < got[k].sum() < got[k].size, (k, got[k].sum())
+
+
+def _cluster_cases(geo):
+    """Hit lists (crystal, nSiPM, time, eDep) that exercise the v13_52_00 CaloClusterFast scan (Offline#2121), with
+    the clusters stock now makes: (hits, [(size, members)]). The first four give other clusters under v13_41; the
+    last two are regression checks."""
+    nb = [int(x) for x in geo["neighbors"][100] if x >= 0]
+    c0, c1, c2 = 100, nb[0], nb[1]
+    f = np.float32
+    return [
+        # the first time-sorted hit joins the later seed's cluster (the scan reaches back to hits.begin())
+        ([(c1, 2, f(500.0), f(5.0)), (c0, 2, f(502.0), f(50.0))], [(2, [1, 0])]),
+        # a selected hit whose index equals the number of selected hits is no longer taken as used
+        ([(c0, 1, f(300.0), f(50.0)), (10, 2, f(200.0), f(30.0)), (700, 2, f(600.0), f(30.0)),
+          (c1, 2, f(900.0), f(40.0))], [(1, [1]), (1, [2]), (1, [3])]),
+        # the sentinel also dropped a non-seed member: hit 2 (index = 2 selected hits) now joins the seed's cluster
+        ([(c2, 1, f(100.0), f(50.0)), (c0, 2, f(500.0), f(50.0)), (c1, 2, f(502.0), f(5.0))], [(2, [1, 2])]),
+        # the backward scan passes over a used hit and reaches the first hit, which joins (v13_41: [(1, [1]), (1, [2])])
+        ([(c1, 2, f(495.0), f(5.0)), (1000, 2, f(498.0), f(40.0)), (c0, 2, f(502.0), f(50.0))],
+         [(1, [1]), (2, [2, 0])]),
+        # regression checks, the same clusters under v13_41 and v13_52_00:
+        # the backward scan stops after an unused hit outside deltaTime (a neighbour, left out of the cluster)
+        ([(c2, 2, f(100.0), f(5.0)), (c1, 2, f(500.0), f(5.0)), (c0, 2, f(502.0), f(50.0))], [(2, [2, 1])]),
+        # used hits are passed over by the backward scan, unused ones within deltaTime are kept
+        ([(1000, 2, f(480.0), f(40.0)), (c1, 2, f(495.0), f(5.0)), (c0, 2, f(502.0), f(50.0)),
+          (c2, 2, f(503.0), f(4.0))], [(1, [0]), (3, [2, 1, 3])]),
+    ]
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_calo_cluster_scan_follows_offline_2121(x64):
+    """CaloClusterFast at v13_52_00 (isUsed flags, backward scan on std::prev): the device clusters equal the
+    transcription and the clusters stock makes on hand-made hits, in both precisions of the chain."""
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+    import calo_reference as ref
+    from trigger.device import calo
+    geo = _geo()
+    s = calo.settings(HITS, CLUSTERS, CALIB, geo)
+    cases = _cluster_cases(geo)
+    H = max(len(h) for h, _ in cases)
+    pad = lambda col, fill, dt: np.asarray([[r[col] for r in h] + [fill] * (H - len(h)) for h, _ in cases], dt)
+    hits = {"crystal": pad(0, -1, np.int32), "nsipm": pad(1, 0, np.int32), "time": pad(2, 0.0, np.float32),
+            "edep": pad(3, 0.0, np.float32), "valid": np.asarray([[i < len(h) for i in range(H)] for h, _ in cases])}
+
+    def run(h):
+        with calo.strict(h["crystal"]):
+            return jax.vmap(lambda x: calo._clusters_event(x, s, H))(h)
+
+    with jax.enable_x64(x64):
+        cl = jax.jit(run)({k: jnp.asarray(v) for k, v in hits.items()})
+    cl = {k: np.asarray(v) for k, v in cl.items()}
+    for e, (h, want) in enumerate(cases):
+        r = ref.make_clusters(h, geo, CLUSTERS)
+        assert [(c["size"], c["members"]) for c in r] == want, e
+        assert int(cl["n"][e]) == len(want) and not cl["tie"][e] and not cl["overflow"][e], e
+        for j, c in enumerate(r):
+            for k in ("disk", "time", "energy", "cog_x", "cog_y", "size"):
+                assert cl[k][e, j] == c[k], (e, j, k)
+            assert cl["members"][e, j, :c["size"]].tolist() == c["members"], (e, j)
+
+
+# _th1f / _th2f build ROOT histograms with uproot.writing.identify.to_TH1x / to_TH2x, which are not documented API:
+# their positional signatures have changed between uproot releases, so an uproot upgrade must re-check these two.
+def _th1f(values, edges):
+    """A TH1F (stock CaloLikelihood reads TH1F): uproot writes a (values, edges) tuple as a TH1D."""
+    from uproot.writing.identify import to_TAxis, to_TH1x
+    v = np.asarray(values, np.float32)
+    data = np.zeros(len(v) + 2, np.float32)
+    data[1:-1] = v
+    ax = to_TAxis("xaxis", "", len(v), float(edges[0]), float(edges[-1]))
+    return to_TH1x("", "", data, float(v.size), float(v.sum()), float((v * v).sum()), 0.0, 0.0,
+                   np.zeros(0, np.float64), ax)
+
+
+def _th2f(values, xedges, yedges):
+    """A TH2F of in-range values [x bin, y bin]; ROOT's global bin is x + (nx + 2) * y."""
+    from uproot.writing.identify import to_TAxis, to_TH2x
+    v = np.asarray(values, np.float32)
+    nx, ny = v.shape
+    full = np.zeros((ny + 2, nx + 2), np.float32)
+    full[1:-1, 1:-1] = v.T
+    xa = to_TAxis("xaxis", "", nx, float(xedges[0]), float(xedges[-1]))
+    ya = to_TAxis("yaxis", "", ny, float(yedges[0]), float(yedges[-1]))
+    return to_TH2x("", "", full.ravel(), float(v.size), float(v.sum()), float((v * v).sum()), 0.0, 0.0, 0.0, 0.0,
+                   0.0, np.zeros(0, np.float64), xa, ya)
 
 
 def _write_templates(tmp_path, rng):
@@ -187,10 +289,12 @@ def _write_templates(tmp_path, rng):
         p = tmp_path / f"lh_{kind}.root"
         with uproot.recreate(p) as f:
             for disk in (0, 1):
-                f[f"ceAna/{sub}/clDisk{disk}_rDist{suffix}"] = (rng.random(40).astype(np.float32) + 0.05,
-                                                               np.linspace(0, 800, 41))
+                f[f"ceAna/{sub}/clDisk{disk}_rDist{suffix}"] = _th1f(rng.random(40).astype(np.float32) + 0.05,
+                                                                    np.linspace(0, 800, 41))
+                for nm in ("E", "e1eRatio", "nCr", "e2eRatio", "e2e1Ratio"):   # loaded (and checked) by stock only
+                    f[f"ceAna/{sub}/clDisk{disk}_{nm}{suffix}"] = _th1f(np.ones(10, np.float32), np.linspace(0, 1, 11))
                 for nm, (lo, hi) in names2.items():
-                    f[f"ceAna/{sub}/clDisk{disk}_{nm}{suffix}"] = (
+                    f[f"ceAna/{sub}/clDisk{disk}_{nm}{suffix}"] = _th2f(
                         (rng.random((80, 24)) * (rng.random((80, 24)) > 0.2)).astype(np.float32),
                         np.linspace(0, 800, 81), np.linspace(lo, hi, 25))
         paths.append(str(p))
@@ -324,3 +428,114 @@ def test_calo_art_decoders_on_memberwise_blobs():
     tr = _bc(struct.pack(">H", 12) + _bc(struct.pack(">H", 10) + vec) + b"\x00" * 24)
     got = caloart.decode_trigger(np.frombuffer(tr, np.uint8), np.array([0, len(tr)]))
     assert got.tolist() == [words] and caloart.accepted(got).tolist() == [[True, True, False]]
+
+
+def _write_hand_templates(tmp_path):
+    """Templates with exact (dyadic) contents for the hand-computed CaloLikelihood test. rDist: 8 bins over [0, 800);
+    the TH2F: x (radius) 16 bins over [0, 800), filled in x bins 8 ([350, 400)) and 9 ([400, 450)) only."""
+    uproot = pytest.importorskip("uproot")
+    f32 = np.float32
+    r_sig = np.full(8, 0.125, f32)
+    r_sig[3], r_sig[4] = 0.25, 0.625                  # bins 4 ([300, 400)) and 5 ([400, 500))
+    tables = {  # name: (y edges, {kind: {x bin: y contents}})
+        "eRDist": (np.linspace(0, 200, 5), {"sig": {9: [1, 1, 2, 0], 8: [5, 0, 0, 1]}, "bkg": {9: [1, 1, 1, 1]}}),
+        "e1RDist": (np.linspace(0, 1.5, 4), {"sig": {9: [0, 1, 3], 8: [0, 3, 0]}, "bkg": {9: [1, 1, 2]}}),
+        "nCrRDist": (np.linspace(0, 20, 21), {"sig": {9: [1, 3] + [0] * 18}, "bkg": {9: [2, 2] + [0] * 18}}),
+    }
+    paths = []
+    for kind, sub, suffix in (("sig", "cluster_electron", "2"), ("bkg", "cluster_all", "0")):
+        p = tmp_path / f"hand_{kind}.root"
+        with uproot.recreate(p) as f:
+            for disk in (0, 1):
+                d = f"ceAna/{sub}/clDisk{disk}_"
+                r = r_sig if kind == "sig" else np.full(8, 0.125, f32)
+                f[d + "rDist" + suffix] = _th1f(r, np.linspace(0, 800, 9))
+                for nm in ("E", "e1eRatio", "nCr", "e2eRatio", "e2e1Ratio"):
+                    f[d + nm + suffix] = _th1f(np.ones(4, f32), np.linspace(0, 1, 5))
+                for nm in ("eRDist", "e1RDist", "e2RDist", "e2e1RDist", "e3RDist", "e4RDist", "nCrRDist"):
+                    ye, fill = tables.get(nm, (np.linspace(0, 1, 3), {}))
+                    v = np.zeros((16, len(ye) - 1), f32)
+                    for xb, row in fill.get(kind, {}).items():
+                        v[xb - 1] = row                       # ROOT x bin xb is column xb - 1 of the in-range values
+                    f[d + nm + suffix] = _th2f(v, np.linspace(0, 800, 17), ye)
+        paths.append(str(p))
+    return paths
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_calo_likelihood_hand_computed_offline_2123(tmp_path, x64):
+    """CaloLikelihood at v13_52_00 (Offline#2123) on one single-crystal cluster (energy 100 MeV, radius in (410, 440)
+    mm, disk 0), with templates of exact contents. By hand, with TAxis::FindFixBin bins (1-based) and the radial
+    slice 1, [400, 450), projected from x bin 9 only (FindFixBin(400) = 9, FindFixBin(450) - 1 = 9):
+      rDist   bin 1 + int(8 r / 800) = 5:              0.625 / 0.125           -> log 5
+      energy  slice 1, bin 1 + int(4 * 100 / 200) = 3: (2/4) / (1/4)           -> log 2
+      e1 = 1  slice 1, bin 1 + int(3 * 1 / 1.5) = 3:   (3/4) / (2/4)           -> log 1.5
+      nCr = 1 slice 1, bin 1 + int(20 * 1 / 20) = 2:   (3/4) / (2/4)           -> log 1.5
+    lhValue = log 22.5 (radial term once). Stock v13_41 gave log(32 / 7) = 1.52 on the same templates (0-based bins:
+    rDist 0.25 / 0.125 twice, e1 (4/7) / (1/4) over x bins 8-9, nCr (1/4) / (2/4), an energy term of 0), below the
+    first two cuts."""
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+    from trigger.device import calo
+    geo = _geo()
+    s = calo.settings(HITS, CLUSTERS, CALIB, geo)
+    lh = math.log(22.5)
+    paths = _write_hand_templates(tmp_path)
+    cfg = dict(LH, MinClusterEnergy=50.0)
+    tpl = calo.load_templates(*paths, cfg["MinClusterRadialDist"], cfg["ClusterRadialDistStep"])
+    xy = np.asarray(s["pos"])[:674, :2] - np.asarray(s["origin"])[0, :2]
+    near = np.flatnonzero((np.hypot(xy[:, 0], xy[:, 1]) > 410) & (np.hypot(xy[:, 0], xy[:, 1]) < 440))
+    assert near.size, "no disk-0 crystal 410-440 mm from the axis"
+    c = int(near[0])
+    hits = {"crystal": jnp.asarray([[c]], jnp.int32), "edep": jnp.asarray([[100.0]], jnp.float32)}
+    cl = {"members": jnp.asarray([[[0]]], jnp.int32), "valid": jnp.asarray([[True]]), "disk": jnp.asarray([[0]]),
+          "energy": jnp.asarray([[100.0]], jnp.float32), "size": jnp.asarray([[1]], jnp.int32)}
+    got = []
+    with jax.enable_x64(x64):
+        for cut in (lh - 1e-9, lh + 1e-9, 1.0):
+            with calo.strict(hits["crystal"]):
+                got.append(bool(np.asarray(calo.likelihood_pass(cl, hits, s, tpl,
+                                                                dict(cfg, MinLikelihoodCut=[cut, cut])))[0]))
+    assert got == [True, False, True]
+    import calo_reference as ref
+    rtpl = ref.Templates(*paths, cfg["MinClusterRadialDist"], cfg["ClusterRadialDistStep"])
+    h = [(c, 2, np.float32(100.0), np.float32(100.0))]
+    clr = [dict(disk=0, time=np.float32(0), energy=np.float32(100.0), cog_x=0.0, cog_y=0.0, size=1, members=[0])]
+    assert [ref.likelihood_pass(clr, h, geo, rtpl, dict(cfg, MinLikelihoodCut=[k, k])) for k in
+            (lh - 1e-9, lh + 1e-9)] == [True, False]
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_find_fix_bin_is_taxis_find_fix_bin(x64):
+    """TAxis::FindFixBin on hand-picked points of a fixed axis [0, 800) with 16 bins and of a variable one: the host
+    helper, the transcription, and the device lookup (`_prob`, content = bin number, 1e-17 outside bins 1..N)."""
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+    import calo_reference as ref
+    from trigger.device import calo
+    fixed = (0.0, 800.0, 16, None)
+    pts = [-1e-9, 0.0, 49.999, 50.0, 350.0, 399.999, 400.0, 799.999, 800.0, float("nan"), float("inf"), float("-inf")]
+    want = [0, 1, 1, 2, 8, 8, 9, 16, 17, 17, 17, 0]
+    assert [calo.find_fix_bin(x, fixed) for x in pts] == want
+    assert [ref.find_fix_bin(x, (0.0, 800.0, 16, [])) for x in pts] == want
+    edges = [0.0, 1.0, 5.0, 10.0]
+    vpts = [-0.5, 0.0, 0.99, 1.0, 4.99, 5.0, 9.99, 10.0]
+    vwant = [0, 1, 1, 2, 2, 3, 3, 4]
+    assert [calo.find_fix_bin(x, (0.0, 10.0, 3, np.asarray(edges))) for x in vpts] == vwant
+    assert [ref.find_fix_bin(x, (0.0, 10.0, 3, edges)) for x in vpts] == vwant
+    with jax.enable_x64(x64):
+        with calo.strict(jnp.zeros(1, jnp.int32)):
+            x = jnp.asarray(pts, jnp.float64)
+            n = len(pts)
+            got = calo._prob(x, jnp.broadcast_to(jnp.arange(18, dtype=jnp.float64), (n, 18)), jnp.zeros(n),
+                             jnp.full(n, 800.0), jnp.full(n, 16), jnp.zeros(n, bool), jnp.full((n, 17), jnp.inf))
+            xv = jnp.asarray(vpts, jnp.float64)
+            m = len(vpts)
+            gotv = calo._prob(xv, jnp.broadcast_to(jnp.arange(18, dtype=jnp.float64), (m, 18)), jnp.zeros(m),
+                              jnp.full(m, 10.0), jnp.full(m, 3), jnp.ones(m, bool),
+                              jnp.broadcast_to(jnp.asarray(edges + [jnp.inf] * 14), (m, 18)))
+            got, gotv = np.asarray(got), np.asarray(gotv)
+    assert got.tolist() == [b if 1 <= b <= 16 else 1e-17 for b in want]
+    assert gotv.tolist() == [b if 1 <= b <= 3 else 1e-17 for b in vwant]

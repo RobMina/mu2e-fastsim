@@ -38,7 +38,8 @@ built-in ALCF OpenAPI URL is still the old one. Site settings (`IRI`, `IRI_PY`, 
 | `getJob` | gives state and exit code only, no stdout path | read the files you named |
 
 Literal paths only in the submitted JSON (the API does not expand `$HOME`/`$USER`): `tools/make_inline_job.py` expands
-`${M2FS_EAGLE}` and `${ALCF_PROJECT}` in the templates before submission.
+`${M2FS_EAGLE}` and `${ALCF_PROJECT}` in the templates before submission (it is `python -m hependpoints.iri inline
+--export M2FS_EAGLE`, so it needs hep-endpoints, installed with `core`; an unset or empty variable is refused).
 
 ## When the API answers 403 or 401
 

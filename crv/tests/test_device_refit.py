@@ -47,7 +47,7 @@ def test_collect_routes_flagged_rows(monkeypatch):
     cfg = PF.RecoConfig()
     W2 = len(rows)
     short = dict(found=np.zeros((W2, 3), bool), pe=np.zeros((W2, 3)), time=np.zeros((W2, 3)),
-                 rounds_exhausted=np.zeros(W2, bool), window_overflow=np.zeros(W2, bool),
+                 reflected=np.zeros((W2, 3), bool), rounds_exhausted=np.zeros(W2, bool), window_overflow=np.zeros(W2, bool),
                  input_truncated=np.ones(W2, bool))
     numpy_calls = []
     real = PF.reconstruct_full

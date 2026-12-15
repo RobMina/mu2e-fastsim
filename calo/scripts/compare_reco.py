@@ -32,7 +32,7 @@ def stock_tables(ntuple, arm, events):
     nh = ak.to_numpy(ak.num(h["calohits.eDep_"]))
     wf = d["calodigis.waveform_"]
     digis = {"event": np.repeat(pos, nd), "first": np.repeat(np.cumsum(nd) - nd, nd),
-             "sipm": flat(d, "calodigis.SiPMID_"), "t0": flat(d, "calodigis.t0_"),
+             "sipm": flat(d, "calodigis.SiPMID_"), "t0": stockio.digi_t0_ticks(d),
              "length": ak.to_numpy(ak.flatten(ak.num(wf, axis=2))),
              "samples": ak.to_numpy(ak.fill_none(ak.pad_none(ak.flatten(wf, axis=1), 128, clip=True), 0))}
     reco = {"event": np.repeat(pos, nr), "digi": flat(r, "calorecodigis.caloDigiIdx_") + np.repeat(np.cumsum(nd) - nd, nr),

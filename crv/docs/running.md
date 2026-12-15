@@ -13,7 +13,7 @@ export M2FS_DATA=/path/to/writable/outputs
 export PYTHONPATH="$M2FS_CODE/core:$M2FS_CODE/crv"
 export CRVFS_DATA="$M2FS_INPUTS/crv_fastsim"
 export CRVFS_LOOKUP_DIR="$CRVFS_DATA/lookup_v6_0"       # photon lookup tables and photonMap.root
-export MU2E_SEARCH_PATH="$M2FS_INPUTS/offline"         # Offline/Mu2eG4/geom/crv_counters_extracted_v04.txt, singlePEWaveform_v3.txt
+export MU2E_SEARCH_PATH="$M2FS_INPUTS/offline"         # Offline/Mu2eG4/geom/crv_counters_extracted_v04.txt, singlePEWaveform_v{3,4}.txt
 ```
 
 Python 3.10+ with numpy, pandas, uproot, awkward, scipy, matplotlib, pyarrow and PyYAML (`pip install -e core -e crv`

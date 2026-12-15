@@ -28,12 +28,13 @@ def _pes(rng, n_rows):
     return np.array(rows), np.array(times, np.float32), np.array(weights)
 
 
-def test_noise_off_matches_host(pulse):
+@pytest.mark.parametrize("marker", [200.0, 202.5])
+def test_noise_off_matches_host(pulse, marker):
     rng = np.random.default_rng(4)
     row, t, w = _pes(rng, 60)
     scale = np.full(t.size, float(np.float32(16) / np.float32(30)))
-    host = digitize(row, t, -210.0, scale, 60, pulse, DigiConfig(), weight=w, marker=200.0)
-    dev = digitize_device(row, t, -210.0, scale, 60, pulse, DigiConfig(), weight=w, marker=200.0)
+    host = digitize(row, t, -210.0, scale, 60, pulse, DigiConfig(), weight=w, marker=marker)
+    dev = digitize_device(row, t, -210.0, scale, 60, pulse, DigiConfig(), weight=w, marker=marker)
     for k in ("row", "t0", "peakpos", "offsets", "samples"):
         np.testing.assert_array_equal(dev[k], host[k])
 

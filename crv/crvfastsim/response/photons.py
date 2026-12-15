@@ -61,6 +61,24 @@ class ResponseConfig:
     # module (sector name + module index for sectors with several modules: EX0..EX3, T10, T11, T20, T21); module wins
     speed_ratio: dict = field(default_factory=dict)
     atten_ratio: dict = field(default_factory=dict)
+    # a CrvStep with a NaN end time (made before Mu2e/Offline#2072 when the particle stopped in the bar): "start" uses
+    # its start time (Offline v13_52_00, SimJob MDC2025bj; Mu2e/Offline#2073, #2186), "skip" drops it (earlier releases)
+    nan_end_time: str = "start"
+
+
+NAN_END_TIME_MODELS = {"v13_52_00": "start", "v13_41_00": "skip"}
+
+
+def step_end_times(t0, t1, cfg):
+    """(t0, t1, usable) of CrvSteps as CrvPhotonGenerator reads them: with nan_end_time "start" a NaN end time becomes
+    the start time; a step with a NaN (or, here, infinite) time left is not used."""
+    t0, t1 = np.asarray(t0, float), np.asarray(t1, float)
+    mode = getattr(cfg, "nan_end_time", "skip")
+    if mode not in ("start", "skip"):
+        raise ValueError("nan_end_time must be 'start' or 'skip'")
+    if mode == "start":
+        t1 = np.where(np.isnan(t1), t0, t1)
+    return t0, t1, np.isfinite(t0) & np.isfinite(t1)
 
 
 # pdg -> (mass MeV, charge e); ions 100ZZZAAAI handled in particle_props
@@ -192,10 +210,9 @@ def iter_rows(steps, pdg, geom, cfg, tables, deviation, rng):
     bar = steps.bar.to_numpy().astype(np.int64)
     s_loc, e_loc, beta, charge, _ = step_inputs(steps, pdg, geom)
     edep, length = steps.edep.to_numpy(), steps.len.to_numpy()
-    t0, t1 = steps.t0.to_numpy(), steps.t1.to_numpy()
+    t0, t1, good = step_end_times(steps.t0.to_numpy(), steps.t1.to_numpy(), cfg)
     names = list(geom.sector_names)
     sec = geom.sector[bar]
-    good = np.isfinite(t0) & np.isfinite(t1)
     r_speed, r_atten = bar_ratios(cfg.speed_ratio, geom)[bar], bar_ratios(cfg.atten_ratio, geom)[bar]
     for tname in sorted({cfg.sectors[n].table for n in names}):
         L = tables[tname]
@@ -246,8 +263,8 @@ def make_photons(steps, pdg, geom, cfg, tables, deviation, rng):
     steps: DataFrame with bar, edep, t0, t1, x0..z1, px0, py0, pz0, p1, len (Mu2e frame, mm, ns, MeV);
     pdg: [nsteps] particle code of each step; geom: crvfastsim CRVGeometry; cfg: ResponseConfig;
     tables: {table name: lookup.LookupTable}; deviation: [nbars * 4] photon-yield deviation (CRVPhoton table).
-    Returns (step index, channel = bar*4 + SiPM, arrival time ns) arrays. Steps with a NaN start or end time are
-    skipped, as CrvPhotonGenerator does (G4 tables contain a few).
+    Returns (step index, channel = bar*4 + SiPM, arrival time ns) arrays. NaN step times as CrvPhotonGenerator
+    (step_end_times: a NaN end time is the start time with cfg.nan_end_time "start", else the step is skipped).
     """
     outs = [_substep_photons(L, rows, rng) for L, rows in iter_rows(steps, pdg, geom, cfg, tables, deviation, rng)]
     if not outs:

@@ -7,6 +7,12 @@
             voltages too)
   cost      wall time per event of the waveform path (synthesis + pulse reco; CPU, this host)
 
+--offline-model selects the stock model the commands port: v13_52_00 (Offline v13_52_00, SimJob MDC2025bj; default)
+or v13_41_00 (singlePEWaveform_v3, no ringing subtraction, timeOffset 34.5 ns, no reflected-pulse cut), to compare
+with reference tables made by that release. For MC made with a template older than singlePEWaveform_v4 the v13_52_00
+reco turns the ringing subtraction off as stock does (pulsefit.check_mc_waveform); the commands here assume data or
+MC of the selected model.
+
 """
 import argparse
 import json
@@ -22,6 +28,21 @@ from mu2efastsim import match, plots, stats
 from . import compare, pulsefit, reftables, waveform
 
 NCHAN_PER_BAR = 4
+OFFLINE_MODELS = ("v13_52_00", "v13_41_00")
+
+
+def _models(args):
+    """(WaveformConfig, RecoConfig, FinderConfig) of the --offline-model of args (default v13_52_00). The finder's
+    secondary-pulse setting is the model's unless --ignore-secondary-pulses names the reference's: the CrvFastSim
+    dump fcls (dump_crvreco_from_dig / _from_dts) set ignoreSecondaryPulses true."""
+    import dataclasses
+    from . import coinc as C
+    m = getattr(args, "offline_model", None) or OFFLINE_MODELS[0]
+    finder = C.FINDER_MODELS[m]
+    isp = getattr(args, "ignore_secondary_pulses", None) or "model"
+    if isp != "model":
+        finder = dataclasses.replace(finder, ignore_secondary_pulses=isp == "true")
+    return waveform.WAVEFORM_MODELS[m], pulsefit.RECO_MODELS[m], finder
 
 
 def _digis(paths, max_events=None):
@@ -125,7 +146,7 @@ def _run_jax(W, cfg, L=36, batch=65536, rounds=None):
 
 
 def cmd_vr2(args, oracle=False, use_jax=False):
-    cfg = pulsefit.RecoConfig()
+    cfg = _models(args)[1]
     W = _prepare(args.inputs, args.max_events, cfg)
     t0 = time.perf_counter()
     extra = {}
@@ -152,10 +173,13 @@ def cmd_vr2(args, oracle=False, use_jax=False):
 
 
 def _bench_waveforms(args):
-    """Throughput of the jitted waveform synthesis on synthetic SiPM-charge clusters (compile excluded)."""
+    """Throughput of the jitted waveform synthesis on synthetic SiPM-charge clusters (compile excluded). The clusters
+    go through waveform_jax.pack (cluster_layout), so the model's front-end options apply: lead periods, the
+    MaxChargesWithinTimeWindow prefilter (skipped clusters are not synthesised, as in _synth_clusters), the end cap
+    (maxn, and L = the longest capped waveform) and the lock-step template index. Without an end cap L stays 32."""
     import jax
     from . import waveform_jax as WJ
-    cfg = waveform.WaveformConfig()
+    cfg = _models(args)[0]
     rng = np.random.default_rng(args.seed)
     ne = args.max_events or 50000
     C = ne * 20                                    # KPP-like: ~20 digitised SiPM clusters per event
@@ -163,21 +187,28 @@ def _bench_waveforms(args):
     n = np.minimum(rng.poisson(28, C), Q)
     t0 = rng.uniform(100, 90000, C)
     T = t0[:, None] + np.sort(rng.exponential(8.0, (C, Q)), 1)
-    W = np.where(np.arange(Q)[None, :] < n[:, None], rng.uniform(0.8, 1.2, (C, Q)), 0.0)
+    W = rng.uniform(0.8, 1.2, (C, Q))
     tdc0 = rng.random(C) * 12.5
-    t_start = np.ceil((t0 - 12.5 - tdc0) / 12.5) * 12.5 + tdc0
-    tmpl = WJ.single_pe_template(cfg.single_pe_file, cfg.single_pe_precision, cfg.single_pe_stretch,
-                                 cfg.single_pe_max_time)
-    keep = n * tmpl.max() >= cfg.min_voltage
-    L = 32
+    valid = np.arange(Q)[None, :] < n[:, None]
+    chan = np.repeat(np.arange(C), n)              # one channel per cluster: the clusters stay apart at any gap
+    capped = getattr(cfg, "end_cap_samples", None) is not None
+    pk = WJ.pack(chan, T[valid], W[valid] * cfg.single_pe_reference_charge, tdc0, cfg, Q=Q, L=None if capped else 32)
+    opts = WJ.dense_options(pk, cfg)
+    rows = np.flatnonzero(_synth_clusters(pk, cfg))
+    L, Cs = int(pk["L"]), len(rows)
     B = args.batch
-    nb = -(-C // B)
-    pad = lambda a, v: np.concatenate([a, np.full((nb * B - C,) + a.shape[1:], v, a.dtype)])
-    arrs = [jax.device_put(pad(x, v)) for x, v in ((T, 0.0), (W, 0.0), (n, 0), (t_start, 0.0), (keep, False))]
+    nb = -(-Cs // B)
+    pad = lambda a, v: np.concatenate([a[rows], np.full((nb * B - Cs,) + a.shape[1:], v, a.dtype)])
+    names = ("T", "W", "n", "t_start", "keep") + (("maxn",) if "maxn" in opts else ())
+    fill = {"T": 0.0, "W": 0.0, "n": 0, "t_start": 0.0, "keep": False, "maxn": 0}
+    arrs = {k: jax.device_put(pad(np.asarray(pk[k]), fill[k])) for k in names}
     key = jax.random.PRNGKey(args.seed)
-    f = lambda b, k: WJ.synth_dense(*[a[b * B:(b + 1) * B] for a in arrs], tmpl, k, L, cfg.samples_zs,
-                                    cfg.single_pe_precision, cfg.noise, cfg.min_voltage, cfg.adc_conversion,
-                                    cfg.pedestal, cfg.min_adc, cfg.max_adc)
+    sl = lambda k, b: arrs[k][b * B:(b + 1) * B]
+    f = lambda b, k: WJ.synth_dense(*[sl(x, b) for x in ("T", "W", "n", "t_start", "keep")], pk["tmpl"], k, L,
+                                    cfg.samples_zs, cfg.single_pe_precision, cfg.noise, cfg.min_voltage,
+                                    cfg.adc_conversion, cfg.pedestal, cfg.min_adc, cfg.max_adc,
+                                    **({"maxn": sl("maxn", b)} if "maxn" in opts else {}),
+                                    **({"lockstep": True} if opts.get("lockstep") else {}))
     t = time.perf_counter()
     jax.block_until_ready(f(0, key))
     comp = time.perf_counter() - t
@@ -188,8 +219,9 @@ def _bench_waveforms(args):
         times.append(time.perf_counter() - t)
     best = min(times)
     return {"stage": "waveforms", "backend": jax.default_backend(), "device": str(jax.devices()[0]), "events": ne,
-            "clusters": C, "Q": Q, "L": L, "batch": B, "compile_s": comp, "pass_s": times, "events_per_s": ne / best,
-            "us_per_event": 1e6 * best / ne,
+            "clusters": C, "clusters_synthesised": Cs, "Q": Q, "L": L, "batch": B, "compile_s": comp,
+            "pass_s": times, "events_per_s": ne / best, "us_per_event": 1e6 * best / ne,
+            "options": sorted(opts) + (["window_prefilter"] if getattr(cfg, "window_prefilter", False) else []),
             "stock_reference_us_per_event": {"CrvWaveforms_plus_CrvDigi_estimate": "part of the 19.8 ms CRV response"}}
 
 
@@ -200,11 +232,12 @@ def _coinc_geom():
     return C.sector_geom(from_offline_config(cf), parse_simpleconfig(open(cf).read()))
 
 
-def _ref_pulses_sorted(paths):
+def _ref_pulses_sorted(paths, rcfg=None):
     p = reftables.read(paths, "pulses")
     ev = reftables.event_key(p)
     o = np.argsort(ev, kind="stable")
     out = {k: ak.to_numpy(p[k])[o] for k in ("idx", "bar", "sipm", "time", "pe", "seq")}
+    out["reflected"] = reftables.pulse_reflected(p, rcfg)[o]
     out["ev"] = ev[o]
     return out
 
@@ -219,18 +252,20 @@ def _bench_coinc(args):
         P = synth.coinc_events(args.max_events or 50000, G, seed=args.seed)
         status = np.zeros(4 * len(G.sector), np.int64)
     else:
-        P = _ref_pulses_sorted(args.inputs)
+        P = _ref_pulses_sorted(args.inputs, _models(args)[1])
         status = reftables.calib(args.inputs)["status"]
     cols = [P[k] for k in ("ev", "idx", "bar", "sipm", "time", "pe", "seq")]
+    fcfg = _models(args)[2]
+    refl = {"reflected": P["reflected"]} if "reflected" in P else {}
     ne = len(np.unique(P["ev"]))
     t0 = time.perf_counter()
-    CJ.find(*cols, G, status)
+    CJ.find(*cols, G, status, fcfg, **refl)
     compile_s = time.perf_counter() - t0
     times, tms = [], []
     for _ in range(args.repeat):
         tm = {}
         t0 = time.perf_counter()
-        out = CJ.find(*cols, G, status, timers=tm)
+        out = CJ.find(*cols, G, status, fcfg, timers=tm, **refl)
         times.append(time.perf_counter() - t0)
         tms.append(tm)
     best = int(np.argmin(times))
@@ -248,12 +283,12 @@ def _bench_reco(args):
     import dataclasses
     import jax
     from . import chain_jax, coinc as C, coinc_jax as CJ
-    cfg = pulsefit.RecoConfig()
+    cfg, fcfg = _models(args)[1:]
     W = _prepare(args.inputs, args.max_events, cfg)
     n_art = len(reftables.read(args.inputs, "events", ["event"]))
     status = reftables.calib(args.inputs)["status"]
     G = _coinc_geom()
-    P = _ref_pulses_sorted(args.inputs)
+    P = _ref_pulses_sorted(args.inputs, cfg)
     pcols = [P[k] for k in ("ev", "idx", "bar", "sipm", "time", "pe", "seq")]
     ue, lo = np.unique(P["ev"], return_index=True)
     hi = np.r_[lo[1:], len(P["ev"])]
@@ -272,19 +307,21 @@ def _bench_reco(args):
     def np_coinc():
         n = 0
         for a, b in zip(lo, hi):
-            n += len(C.find_event({k: P[k][a:b] for k in ("idx", "bar", "sipm", "time", "pe", "seq")}, G, status))
+            n += len(C.find_event({k: P[k][a:b] for k in ("idx", "bar", "sipm", "time", "pe", "seq", "reflected")}, G,
+                                  status, fcfg))
         return n
 
     def jax_coinc():
-        return CJ.find(*pcols, G, status)
+        return CJ.find(*pcols, G, status, fcfg, reflected=P["reflected"])
 
     def jax_chain():
-        return chain_jax.run(W2, G, status, n_chunks=args.chunks, rounds=rounds, batch=args.batch, L=L)
+        return chain_jax.run(W2, G, status, n_chunks=args.chunks, rounds=rounds, batch=args.batch, L=L,
+                             coinc_cfg=fcfg, pulse_cfg=cfg)
 
     out = {"backend": jax.default_backend(), "device": str(jax.devices()[0]), "art_events": int(n_art),
            "events_with_waveforms": int(len(np.unique(W["ev"]))), "waveforms": int(len(W["ev"])),
            "stock_pulses": int(len(P["ev"])), "rounds": rounds, "length": L, "batch": args.batch, "chunks": args.chunks,
-           "add_opposite_side_pulses": C.FinderConfig().add_opposite_side_pulses, "stages": {}}
+           "add_opposite_side_pulses": fcfg.add_opposite_side_pulses, "stages": {}}
     stages = {"pulses_numpy": np_pulses, "pulses_jax": jax_pulses, "coinc_numpy": np_coinc, "coinc_jax": jax_coinc,
               "chain_jax": jax_chain}
     for name in (args.bench_stages.split(",") if args.bench_stages else stages):
@@ -356,7 +393,7 @@ def cmd_bench(args):
     if getattr(args, "stage", "pulses") == "reco":
         return _report(args, "bench_reco", _bench_reco(args))
     from . import pulsefit_jax as PJ
-    cfg = pulsefit.RecoConfig()
+    cfg = _models(args)[1]
     if args.inputs == ["synthetic"]:
         from . import synth
         ne = args.max_events or 200000
@@ -397,7 +434,7 @@ def cmd_inspect(args):
     """Waveforms whose pulses differ: ADCs, pedestal, fast pulses and reference pulses, for --keys from a vr2 JSON."""
     keys = json.load(open(args.keys))
     want = np.array(keys.get("unmatched_fast_keys", []) + keys.get("unmatched_ref_keys", []), np.int64).reshape(-1, 3)
-    cfg = pulsefit.RecoConfig()
+    cfg = _models(args)[1]
     W = _prepare(args.inputs, None, cfg)
     wkey = np.stack([W["ev"], W["digi0"]], 1)
     ia, _ = compare._join(wkey, np.unique(want[:, :2], axis=0))
@@ -491,7 +528,7 @@ def _noise_residual(args, out, Q, mev, mchan, radc, cfg):
     m0, ev0 = m0[keep], ev0[keep]
     ch0 = ak.to_numpy(m0.bar) * NCHAN_PER_BAR + ak.to_numpy(m0.sipm)
     v0 = ak.to_numpy(ak.fill_none(ak.pad_none(m0.volt, cfg.samples_zs, clip=True), 0.0))
-    adc0 = np.clip((v0 * cfg.adc_conversion + cfg.pedestal + 0.5).astype(np.int16), cfg.min_adc, cfg.max_adc)
+    adc0 = waveform.adc_counts(v0, cfg)
     st0 = np.rint((ak.to_numpy(m0.start) - ak.to_numpy(m0.tdc0)) / pulsefit.PERIOD).astype(np.int64)
     k0 = np.stack([ev0, ch0, st0], 1).astype(np.int64)
     m = reftables.read(args.inputs, "digimc", columns=["run", "subrun", "event", "start", "tdc0"])
@@ -524,7 +561,7 @@ def _noise_residual(args, out, Q, mev, mchan, radc, cfg):
 def cmd_vr1(args):
     """Noise-free V-R1 against the dumped digi MC voltages (rng None), with TDC0 taken from the reference digi MC.
     --noise: the fast arm adds noise (JAX key or numpy rng); compare with a noise-on reference statistically."""
-    cfg = waveform.WaveformConfig()
+    cfg = _models(args)[0]
     Q = _charges(args.inputs)
     events = np.unique(Q["ev_row"])
     if args.max_events:
@@ -560,7 +597,7 @@ def cmd_vr1(args):
     dt = time.perf_counter() - t0
     fkey = np.stack([Q["ev_row"][out["chan"]], Q["chan_row"][out["chan"]], out["starttdc"]], 1).astype(np.int64)
     rv = ak.to_numpy(ak.fill_none(ak.pad_none(m.volt, cfg.samples_zs, clip=True), 0.0))
-    radc = np.clip((rv * cfg.adc_conversion + cfg.pedestal + 0.5).astype(np.int16), cfg.min_adc, cfg.max_adc)
+    radc = waveform.adc_counts(rv, cfg)
     rstart = np.rint((ak.to_numpy(m.start) - ak.to_numpy(m.tdc0)) / pulsefit.PERIOD).astype(np.int64)
     rkey = np.stack([mev, mchan, rstart], 1).astype(np.int64)
     if noise:
@@ -603,13 +640,29 @@ def _synth_jax_batched(WJ, Q, tdc0_row, cfg, batch, noise=0.0, seed=0):
                                              __import__("jax").random.fold_in(__import__("jax").random.PRNGKey(seed),
                                                                               a), pk["L"], cfg.samples_zs,
                                              cfg.single_pe_precision, noise, cfg.min_voltage, cfg.adc_conversion,
-                                             cfg.pedestal, cfg.min_adc, cfg.max_adc)
+                                             cfg.pedestal, cfg.min_adc, cfg.max_adc, **WJ.dense_options(pk, cfg))
         parts.append(WJ.to_digis(pk, np.asarray(wave), np.asarray(adc), np.asarray(st), np.asarray(last), cfg,
                                  (0.0, 1e5)))
     return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
 
 
 SYNTH_BUCKET_GIB = 2.0   # [C, Q, L] float64 per call in _synth_jax_bucketed
+
+
+def _synth_clusters(lay, cfg):
+    """Clusters the bucketed / fixed syntheses run. With the v13_52_00 MaxChargesWithinTimeWindow prefilter only the
+    kept ones (a skipped cluster makes no digi; with the 4000 ns template every SiPM's charges of an event are one
+    cluster, and most are thermal-noise clusters the prefilter skips); before it every cluster, as before (the same
+    calls, so the same noise draws)."""
+    if getattr(cfg, "window_prefilter", False):
+        return lay["keep"].copy()
+    return np.ones(len(lay["keep"]), bool)
+
+
+def _no_digis(cfg):
+    return {"chan": np.empty(0, np.int64), "start": np.empty(0), "tdc0": np.empty(0),
+            "starttdc": np.empty(0, np.int64), "volt": np.empty((0, cfg.samples_zs)),
+            "adc": np.empty((0, cfg.samples_zs), np.int16)}
 
 
 def _synth_jax_bucketed(WJ, Q, tdc0_row, cfg, noise=0.0, seed=0, budget_gib=SYNTH_BUCKET_GIB, window=(0.0, 1e5),
@@ -628,19 +681,16 @@ def _synth_jax_bucketed(WJ, Q, tdc0_row, cfg, noise=0.0, seed=0, budget_gib=SYNT
                     "starttdc": np.empty(0, np.int64), "volt": np.empty((0, cfg.samples_zs)),
                     "adc": np.empty((0, cfg.samples_zs), np.int16)}
         return _synth_jax_batched(WJ, Q, tdc0_row, cfg, 1, noise, seed)
-    C = int(cid[-1]) + 1
-    first = np.flatnonzero(np.r_[True, cid[1:] != cid[:-1]])
-    nq = np.bincount(cid, minlength=C)
-    span = np.zeros(C)
-    np.maximum.at(span, cid, t - t[first][cid])
-    need = (np.ceil(span + cfg.single_pe_max_time) / pulsefit.PERIOD).astype(np.int64) + 2 + cfg.samples_zs  # as WJ.pack
+    lay = waveform.cluster_layout(rows, t, tdc0_row, cfg)          # as WJ.pack
+    first, nq, need = lay["first"], lay["n"], lay["need"]
+    todo = _synth_clusters(lay, cfg)
     qb, lb = _p2(nq), _p2(need)
     shape = qb * (1 << 20) + lb
     root = jax.random.PRNGKey(seed)
     parts, call = [], 0
-    for k in np.unique(shape):
+    for k in np.unique(shape[todo]):
         Qb, Lb = int(k >> 20), int(k & ((1 << 20) - 1))
-        cl = np.flatnonzero(shape == k)                                 # clusters in their original order
+        cl = np.flatnonzero((shape == k) & todo)                        # clusters in their original order
         cap = int(2 ** np.floor(np.log2(max(1, budget_gib * 2 ** 30 / (Qb * Lb * 8)))))
         for a in range(0, len(cl), cap):
             c = cl[a:a + cap]
@@ -655,10 +705,14 @@ def _synth_jax_bucketed(WJ, Q, tdc0_row, cfg, noise=0.0, seed=0, budget_gib=SYNT
                                                  pad(pk["t_start"], 0.0), pad(pk["keep"], False), pk["tmpl"],
                                                  jax.random.fold_in(root, call), Lb, cfg.samples_zs,
                                                  cfg.single_pe_precision, noise, cfg.min_voltage, cfg.adc_conversion,
-                                                 cfg.pedestal, cfg.min_adc, cfg.max_adc, **options)
+                                                 cfg.pedestal, cfg.min_adc, cfg.max_adc, **options,
+                                                 **{k: pad(v, 0) if k == "maxn" else v
+                                                    for k, v in WJ.dense_options(pk, cfg).items()})
             parts.append(WJ.to_digis(pk, np.asarray(wave)[:n], np.asarray(adc)[:n], np.asarray(st)[:n],
                                      np.asarray(last)[:n], cfg, window))
             call += 1
+    if not parts:
+        return _no_digis(cfg)
     out = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
     o = np.lexsort((out["start"], out["chan"]))                         # the row order of _synth_jax_batched
     return {k: v[o] for k, v in out.items()}
@@ -693,33 +747,27 @@ def _synth_jax_fixed(WJ, Q, tdc0_row, cfg, caps, noise=0.0, seed=0, budget_gib=S
     cid = waveform.charge_clusters(rows, t, cfg)
     if not len(cid):
         return _synth_jax_bucketed(WJ, Q, tdc0_row, cfg, noise, seed, budget_gib, window, stock_scan=stock_scan)
-    C = int(cid[-1]) + 1
-    first = np.flatnonzero(np.r_[True, cid[1:] != cid[:-1]])
-    nq = np.bincount(cid, minlength=C)
-    span = np.zeros(C)
-    np.maximum.at(span, cid, t - t[first][cid])
-    need = (np.ceil(span + cfg.single_pe_max_time) / pulsefit.PERIOD).astype(np.int64) + 2 + cfg.samples_zs  # as WJ.pack
+    # pack()'s per-cluster quantities, once for all clusters (pack computes them per call from the same charges)
+    lay = waveform.cluster_layout(rows, t, tdc0_row, cfg)
+    first, nq, need = lay["first"], lay["n"], lay["need"]
+    cchan, tdc0, t_start, keep, est, maxn = (lay[k] for k in ("chan", "tdc0", "t_start", "keep", "est", "maxn"))
+    todo = _synth_clusters(lay, cfg)
     qb = _p2(nq)
     root = jax.random.PRNGKey(seed)
     keys_of = _cluster_keys()
     parts = []
-    # pack()'s per-cluster quantities, once for all clusters (pack computes them per call from the same charges)
-    tmpl = waveform.single_pe_template(cfg.single_pe_file, cfg.single_pe_precision, cfg.single_pe_stretch,
-                                       cfg.single_pe_max_time)
-    cchan = rows[first]
-    tdc0 = tdc0_row(cchan) if callable(tdc0_row) else np.asarray(tdc0_row)[cchan]
-    t_start = np.ceil((t[first] - pulsefit.PERIOD - tdc0) / pulsefit.PERIOD) * pulsefit.PERIOD + tdc0
-    keep = nq * tmpl.max() >= cfg.min_voltage
-    est = np.floor((span + cfg.single_pe_max_time) / pulsefit.PERIOD).astype(np.int64)
+    tmpl = waveform.template(cfg)
+    options = {"lockstep": True} if getattr(cfg, "template_lockstep", False) else {}
+    capped = getattr(cfg, "end_cap_samples", None) is not None
     from ..response import resident
     dev = resident.device_charges(t)
     size = dev[0].shape[0] if dev is not None else caps.size("charges", len(t), int(_p2(len(t))))
     up = lambda x: jnp.asarray(np.pad(np.asarray(x, np.float64), (0, size - len(x))), dtype=jnp.float64)
     w = up(q / cfg.single_pe_reference_charge)     # pack()'s division, on the host; uploaded once per file
     dev_t = dev[0] if dev is not None else up(t)  # the resident buffer's times, or one upload
-    for Qb in np.unique(qb):
+    for Qb in np.unique(qb[todo]):
         Qb = int(Qb)
-        in_q = np.flatnonzero(qb == Qb)
+        in_q = np.flatnonzero((qb == Qb) & todo)
         caps.note(f"synth_samples/{Qb}", int(need[in_q].max()))
         caps.note(f"synth_rows/{Qb}", len(in_q))
         Lcap = caps.cap("synth_samples", Qb)
@@ -742,14 +790,17 @@ def _synth_jax_fixed(WJ, Q, tdc0_row, cfg, caps, noise=0.0, seed=0, budget_gib=S
                 pk = dict(n=nq[c], t_start=t_start[c], keep=keep[c], tdc0=tdc0[c], chan=cchan[c], est=est[c])
                 T, W = WJ.gather_tw(dev_t, w, pad(first[c], 0), pad(pk["n"], 0), Q=Qb)
                 keys = keys_of(root, jnp.asarray(pad(c.astype(np.uint32), 0)))
-                options = dict(stock_scan=True, window_start=window[0], window_end=window[1]) if stock_scan else {}
+                scan = dict(stock_scan=True, window_start=window[0], window_end=window[1]) if stock_scan else {}
                 wave, adc, st, last = WJ.synth_dense(T, W, pad(pk["n"], 0), pad(pk["t_start"], 0.0),
                                                      pad(pk["keep"], False), tmpl, keys, Lb, cfg.samples_zs,
                                                      cfg.single_pe_precision, noise, cfg.min_voltage,
                                                      cfg.adc_conversion, cfg.pedestal, cfg.min_adc, cfg.max_adc,
-                                                     **options)
+                                                     **scan, **options,
+                                                     **({"maxn": pad(maxn[c], 0)} if capped else {}))
                 parts.append(WJ.to_digis(pk, np.asarray(wave)[:n], np.asarray(adc)[:n], np.asarray(st)[:n],
                                          np.asarray(last)[:n], cfg, window))
+    if not parts:
+        return _no_digis(cfg)
     out = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
     o = np.lexsort((out["start"], out["chan"]))
     return {k: v[o] for k, v in out.items()}
@@ -855,7 +906,8 @@ def cmd_r3(args):
                   batch_events=args.batch_events, emit=args.emit, objective=args.objective,
                   noise=False if args.no_noise else None, time_limit=args.time_limit, v05=args.v05,
                   knobs=dict(kv.split("=", 1) for kv in (args.knob or [])), background=args.background,
-                  time_shift=args.time_shift, response_config=args.response_config)
+                  time_shift=args.time_shift, response_config=args.response_config,
+                  offline_model=getattr(args, "offline_model", None))
 
 
 def cmd_background(args):
@@ -958,7 +1010,8 @@ def cmd_repro(args):
 
 def cmd_cost(args):
     """The waveform path on the reference events, CPU wall per event (synthesis + pulse reco)."""
-    cfg_w, cfg_r = waveform.WaveformConfig(), pulsefit.RecoConfig()
+    cfg_w, cfg_r = _models(args)[:2]
+    cfg_r = pulsefit.check_mc_waveform(cfg_r, cfg_w.single_pe_file)
     Q = _charges(args.inputs)
     events = np.unique(Q["ev_row"])[:args.max_events] if args.max_events else np.unique(Q["ev_row"])
     keep = np.isin(Q["ev_row"][Q["row"]], events)
@@ -1008,6 +1061,8 @@ def cmd_vr3(args):
     cev = reftables.event_key(c)
     evs = np.unique(pev)[:args.max_events] if args.max_events else np.unique(pev)
     cols = {k: ak.to_numpy(p[k]) for k in ("idx", "bar", "sipm", "time", "pe", "seq")}
+    cols["reflected"] = reftables.pulse_reflected(p, _models(args)[1])
+    fcfg = _models(args)[2]
     order = np.argsort(pev, kind="stable")
     lo, hi = np.searchsorted(pev[order], evs), np.searchsorted(pev[order], evs, side="right")
     corder = np.argsort(cev, kind="stable")
@@ -1024,7 +1079,7 @@ def cmd_vr3(args):
     t0 = time.perf_counter()
     for k, e in enumerate(evs):
         sel = order[lo[k]:hi[k]]
-        fast = C.find_event({kk: v[sel] for kk, v in cols.items()}, G, status)
+        fast = C.find_event({kk: v[sel] for kk, v in cols.items()}, G, status, fcfg)
         rows = corder[clo[k]:chi[k]]
         ref = {(int(cst[i]), tuple(sorted(ak.to_list(cpul[i])))): i for i in rows}
         fs = {(r["sectortype"], tuple(sorted(r["pulses"]))): r for r in fast}
@@ -1087,7 +1142,7 @@ def _vr3_both(args, G, status, c, cev, evs, cols, order, lo, hi):
     """V-R3 for both finders on the same stock pulses: numpy and JAX each vs stock, and JAX vs numpy (properties too)."""
     import dataclasses
     from . import coinc as C, coinc_jax as CJ
-    cfg = dataclasses.replace(C.FinderConfig(), add_opposite_side_pulses=not args.no_opposite_side)
+    cfg = dataclasses.replace(_models(args)[2], add_opposite_side_pulses=not args.no_opposite_side)
     cm = np.isin(cev, evs)
     stock, dup_s = _vr3_table(cev[cm], ak.to_numpy(c.sectortype)[cm], ak.to_list(c.pulses[cm]),
                               np.stack([ak.to_numpy(c[q][cm]).astype(float) for q in VR3_PROPS], 1))
@@ -1102,13 +1157,14 @@ def _vr3_both(args, G, status, c, cev, evs, cols, order, lo, hi):
             npr.append([r["pe"], r["start"], r["end"], r["slope"], r["avgtime"], float(r["poscalc"]), *np.asarray(r["pos"], float)])
     t_np = time.perf_counter() - t0
     fast_np, dup_n = _vr3_table(ne, nt, nm, npr)
-    P = _ref_pulses_sorted(args.inputs)
+    P = _ref_pulses_sorted(args.inputs, _models(args)[1])
     m = np.isin(P["ev"], evs)
     pcols = [P[k][m] for k in ("ev", "idx", "bar", "sipm", "time", "pe", "seq")]
-    CJ.finish(CJ.find_async(*pcols, G, status, cfg, with_pos=True))   # compile
+    refl = P["reflected"][m]
+    CJ.finish(CJ.find_async(*pcols, G, status, cfg, with_pos=True, reflected=refl))   # compile
     tm = {}
     t0 = time.perf_counter()
-    out = CJ.finish(CJ.find_async(*pcols, G, status, cfg, with_pos=True, timers=tm))
+    out = CJ.finish(CJ.find_async(*pcols, G, status, cfg, with_pos=True, timers=tm, reflected=refl))
     t_jax = time.perf_counter() - t0
     o = np.lexsort((out["mem_idx"], out["mem_cl"]))
     cl, mi = out["mem_cl"][o].astype(np.int64), out["mem_idx"][o].astype(np.int64)
@@ -1129,13 +1185,14 @@ def _vr3_both(args, G, status, c, cev, evs, cols, order, lo, hi):
 
 def _vr3_jax(args, G, status, c, cev, evs):
     from . import coinc_jax as CJ
-    P = _ref_pulses_sorted(args.inputs)
+    P = _ref_pulses_sorted(args.inputs, _models(args)[1])
     m = np.isin(P["ev"], evs)
     cols = [P[k][m] for k in ("ev", "idx", "bar", "sipm", "time", "pe", "seq")]
-    CJ.find(*cols, G, status)   # compile
+    fcfg, refl = _models(args)[2], P["reflected"][m]
+    CJ.find(*cols, G, status, fcfg, reflected=refl)   # compile
     tm = {}
     t0 = time.perf_counter()
-    out = CJ.find(*cols, G, status, timers=tm)
+    out = CJ.find(*cols, G, status, fcfg, timers=tm, reflected=refl)
     dt = time.perf_counter() - t0
     cm = np.isin(cev, evs)
     keys = [(int(e), int(t), tuple(sorted(ak.to_list(x)))) for e, t, x in
@@ -1169,6 +1226,12 @@ def add_reco_args(sp, name):
     sp.add_argument("--outdir", default=None)
     sp.add_argument("--max-events", type=int, default=None)
     sp.add_argument("--seed", type=int, default=20261016)
+    sp.add_argument("--offline-model", default=None, choices=OFFLINE_MODELS,
+                    help="stock model of the reference tables (default: Offline v13_52_00, SimJob MDC2025bj; r3: the "
+                         "response preset of the model, default response_v1, the v13_41_00 model)")
+    sp.add_argument("--ignore-secondary-pulses", default="model", choices=("model", "true", "false"),
+                    help="the coincidence finder's ignoreSecondaryPulses: the stock model's (v13_52_00: false) or the "
+                         "reference tables' (the CrvFastSim dump fcls: true)")
     if name in ("vr2jax", "bench"):
         sp.add_argument("--length", type=int, default=36, help="padded samples per waveform (longer -> numpy)")
         sp.add_argument("--batch", type=int, default=65536, help="waveforms per jitted call")

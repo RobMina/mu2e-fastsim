@@ -1,13 +1,22 @@
 """Batched CRV pulse reconstruction: a vectorised port of Offline CRVReco MakeCrvRecoPulses + CrvRecoPulsesFinder.
 
-Stock algorithm (Offline v13_39_00, identical on main 2026-10-16), per SiPM waveform:
+Stock algorithm (Offline v13_52_00, SimJob MDC2025bj), per SiPM waveform:
   1. y = ADC - pedestal (DB pedestal, or the first sample if it undershoots the DB value by > pedestalUndershootThreshold)
   2. FindNextPeak from `start`: rising edge, optional plateau, falling edge with y[peakEnd] > minADCdifference
   3. fit window: up to samplesBefore / samplesAfter monotonic samples around the peak, then one dropped on each side
      when more than one was added
   4. Gumbel fit A*exp(-(t-mu)/b - exp(-(t-mu)/b)) by Minuit2 (TGraph::Fit "NQSR", unit errors) with parameter limits
   5. failed fit (status != 0, invalid, or any parameter within 1 % of a limit) -> peak-sample fallback values
-  6. subtract round(fit) from every sample, start = fitEnd, repeat; a failure flags every later pulse of the waveform
+  6. subtract round(fit) from every sample, start = fitEnd, repeat; a failure flags every later pulse of the waveform.
+     With removeRingingArtifacts (default; off for MC made with a template older than singlePEWaveform_v4, see
+     check_mc_waveform) and no failure so far, round(fit + ringing artifact) is subtracted instead: the AFE low-pass
+     filter's ringing, a Gumbel of height 0.0684 A, peak mu + 51.1 ns and width 0.75 beta (ring_* outputs)
+  7. CrvRecoPulsesFinder: the second pulse of a waveform (sequence 1) is flagged reflected when neither fit failed,
+     its height is below 0.3 x the first one's and it follows it by 30-80 ns
+
+RECO_V13_41 is the earlier model (Offline v13_41_00, the reference of the Run 1A W5/W6 and MDC2020 deadtime
+validations): defaultBeta 19 ns, no ringing subtraction (reflected flags are computed in both, used by the finder
+only when it ignores them).
 
 Here every step runs over all waveforms at once (arrays [W, L]); loops run over the short sample axis or over pulse
 rounds, never over waveforms. The fit is a fixed-iteration Levenberg-Marquardt in Minuit's internal (sine-mapped)
@@ -27,9 +36,10 @@ E = np.e
 
 @dataclass(frozen=True)
 class RecoConfig:
-    """CrvRecoPulses settings of Offline CRVReco/fcl/prolog_v12.fcl."""
+    """CrvRecoPulses settings of Offline CRVReco/fcl/prolog_v12.fcl (Offline v13_52_00, SimJob MDC2025bj). The ringing
+    and reflected-pulse settings are the module's float defaults (applied as float32 values, as stock)."""
     min_adc_difference: float = 40.0
-    default_beta: float = 19.0
+    default_beta: float = 15.0
     min_beta: float = 5.0
     max_beta: float = 40.0
     max_time_difference: float = 15.0
@@ -46,6 +56,65 @@ class RecoConfig:
     lm_iterations: int = 40
     limit_tolerance: float = 0.01  # FailedFit's proximity to a limit, as a fraction of the limit range
     knife_edge_adc: float = 1.0    # V-R2 bookkeeping: a residual this close to minADCdifference marks the waveform
+    remove_ringing_artifacts: bool = True
+    ringing_height_scale: float = 0.0684     # ringingArtifactParam0
+    ringing_time_shift: float = 51.1         # ringingArtifactParam1 [ns]
+    ringing_beta_scale: float = 0.75         # ringingArtifactParam2
+    reflected_max_height_ratio: float = 0.3  # reflectedPulseMaxPulseHeightRatio
+    reflected_min_dt: float = 30.0           # reflectedPulseMinTimeDifference [ns]
+    reflected_max_dt: float = 80.0           # reflectedPulseMaxTimeDifference [ns]
+
+
+# Offline v13_41_00: the reference release of the Run 1A W5/W6 and MDC2020 deadtime validations
+RECO_V13_41 = RecoConfig(default_beta=19.0, remove_ringing_artifacts=False)
+RECO_MODELS = {"v13_52_00": RecoConfig(), "v13_41_00": RECO_V13_41}
+
+PULSE_KEYS_F = ('pe', 'peph', 'time', 'height', 'beta', 'chi2', 'letime', 'ped', 'fit_A', 'fit_mu', 'fit_b',
+                'ring_time', 'ring_height', 'ring_beta')
+PULSE_KEYS_B = ('failed', 'zerondf', 'pedfromdb', 'reflected')
+
+
+def f32(x):
+    """A float fcl parameter as the stock code holds it (float32), promoted back to a Python float."""
+    return float(np.float32(x))
+
+
+def ringing_params(cfg):
+    """(height scale, time shift, beta scale) as the double arithmetic of MakeCrvRecoPulses sees the float params."""
+    return f32(cfg.ringing_height_scale), f32(cfg.ringing_time_shift), f32(cfg.ringing_beta_scale)
+
+
+def check_mc_waveform(cfg, single_pe_file):
+    """CrvRecoPulsesFinder::checkMCwaveform for MC whose CrvWaveformsGenerator used `single_pe_file` (None = no
+    generator found): ringing subtraction stays on only for singlePEWaveform_v4 and newer (the template includes the
+    AFE ringing); older, unknown or missing -> off. Real data: use cfg unchanged."""
+    if not cfg.remove_ringing_artifacts:
+        return cfg
+    from .waveform import template_version
+    if single_pe_file is None or template_version(single_pe_file) < 4:
+        return replace(cfg, remove_ringing_artifacts=False)
+    return cfg
+
+
+def reflected_flags(wf, seq, time, height, failed, cfg=RecoConfig()):
+    """CrvRecoPulsesFinder's reflectedPulse flag for pulses in stock order (by waveform, then sequence): the pulse of
+    sequence 1 whose fit and the first pulse's fit did not fail (failed is cumulative), with height1 < ratio * height0
+    in float32 (the stored heights and the float parameter) and reflected_min_dt < time1 - time0 < reflected_max_dt
+    (double times, float parameters)."""
+    wf, seq = np.asarray(wf), np.asarray(seq)
+    out = np.zeros(len(seq), bool)
+    i = np.flatnonzero(seq == 1)
+    i = i[(i > 0)]
+    i = i[wf[i - 1] == wf[i]]
+    if not len(i):
+        return out
+    h = np.asarray(height).astype(np.float32)
+    t = np.asarray(time, np.float64)
+    failed = np.asarray(failed, bool)
+    dt = t[i] - t[i - 1]
+    out[i] = (~failed[i] & ~failed[i - 1] & (h[i] < np.float32(cfg.reflected_max_height_ratio) * h[i - 1]) &
+              (dt > f32(cfg.reflected_min_dt)) & (dt < f32(cfg.reflected_max_dt)))
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -184,10 +253,9 @@ def reconstruct(adc, n, start_tdc, pedestal_db, calib_area, calib_height, cfg=Re
     """
     W, L = adc.shape
     if W == 0:
-        out = {k: np.zeros(0) for k in ('pe', 'peph', 'time', 'height', 'beta', 'chi2', 'letime', 'ped',
-                                       'fit_A', 'fit_mu', 'fit_b')}
+        out = {k: np.zeros(0) for k in PULSE_KEYS_F}
         out.update({k: np.zeros(0, np.int64) for k in ('wf', 'seq')})
-        out.update({k: np.zeros(0, bool) for k in ('failed', 'zerondf', 'pedfromdb', 'wf_near_threshold')})
+        out.update({k: np.zeros(0, bool) for k in PULSE_KEYS_B + ('wf_near_threshold',)})
         return out
     rows = np.arange(W)
     adc = adc.astype(float)
@@ -202,7 +270,8 @@ def reconstruct(adc, n, start_tdc, pedestal_db, calib_area, calib_height, cfg=Re
     valid = np.arange(L)[None, :] < n[:, None]
     near_thr = near_threshold_peak(y, valid, cfg.min_adc_difference, cfg.knife_edge_adc)
     out = {k: [] for k in ("wf", "seq", "pe", "peph", "time", "height", "beta", "chi2", "letime", "failed", "zerondf",
-                           "ped", "pedfromdb", "fit_A", "fit_mu", "fit_b")}
+                           "ped", "pedfromdb", "fit_A", "fit_mu", "fit_b", "ring_time", "ring_height", "ring_beta")}
+    rh, rt, rb = ringing_params(cfg)
     for seq in range(cfg.max_pulses):
         found, ps, pe, fs, fe = find_next_peak(y, n, start, active, cfg)
         if not found.any():
@@ -242,7 +311,15 @@ def reconstruct(adc, n, start_tdc, pedestal_db, calib_area, calib_height, cfg=Re
                        ("ped", ped[k]), ("pedfromdb", ped_from_db[k]), ("fit_A", A), ("fit_mu", mu), ("fit_b", b)):
             out[key].append(v)
         failed_before[k] = failed_seq
-        sub = round_half_away(gumbel(tgrid[k], A[:, None], mu[:, None], b[:, None]))
+        ring = cfg.remove_ringing_artifacts & ~failed_seq           # MakeCrvRecoPulses: only while no fit failed
+        rA, rmu, rb_ = A * rh, mu + rt, b * rb
+        out["ring_time"].append(np.where(ring, rmu, 0.0))
+        out["ring_height"].append(np.where(ring, (rA / E).astype(np.float32), 0.0))
+        out["ring_beta"].append(np.where(ring, rb_.astype(np.float32), 0.0))
+        g = gumbel(tgrid[k], A[:, None], mu[:, None], b[:, None])
+        if ring.any():
+            g = np.where(ring[:, None], g + gumbel(tgrid[k], rA[:, None], rmu[:, None], rb_[:, None]), g)
+        sub = round_half_away(g)
         sub[np.arange(L)[None, :] >= n[k, None]] = 0.0
         y[k] -= sub
         near_thr[k] |= near_threshold_peak(y[k], valid[k], cfg.min_adc_difference, cfg.knife_edge_adc)
@@ -254,6 +331,7 @@ def reconstruct(adc, n, start_tdc, pedestal_db, calib_area, calib_height, cfg=Re
            for key, v in out.items()}
     order = np.lexsort((res["seq"], res["wf"])) if len(res["wf"]) else np.zeros(0, np.int64)
     res = {key: v[order] for key, v in res.items()}
+    res["reflected"] = reflected_flags(res["wf"], res["seq"], res["time"], res["height"], res["failed"], cfg)
     res["wf_near_threshold"] = near_thr          # per waveform, not per pulse
     return res
 

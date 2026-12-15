@@ -182,15 +182,20 @@ def build_config(expanded, *, jax=False, period=MICROBUNCH_PERIOD):
     Caller uses digicond.parse_fhicl_dump. The microbunch period is an explicit
     kernel contract (not CRVDigitizationPeriod=12.5); margin is 100 ns. Missing
     physics settings fail, except documented C++ InputTag/local-table defaults.
+    The CRV model follows the release of the expanded fcl: a CrvWaveformsGenerator with singlePEWaveformEndTime is
+    Offline v13_52_00 (SimJob MDC2025bj; template scale, ringing removal, reflected-pulse cut), one with
+    singlePEWaveformMaxTime the earlier v13_41_00 model (runconfig run1a_v01's offline_model).
     """
     from crvfastsim import runconfig
     from crvfastsim.response.sipm import SiPMConfig
-    from crvfastsim.reco.waveform import WaveformConfig
-    from crvfastsim.reco.pulsefit import RecoConfig
+    from crvfastsim.reco import pulsefit, waveform
     if period != MICROBUNCH_PERIOD:
         raise ValueError("unsupported microbunch period")
-    cfg = runconfig.get("run1a_v01").chain_config(jax=jax)
     producers = expanded["physics"]["producers"]
+    new = "singlePEWaveformEndTime" in producers.get("CrvWaveforms", {})
+    model = "v13_52_00" if new else "v13_41_00"
+    rc = replace(runconfig.get("run1a_v01"), offline_model=model)
+    cfg = rc.chain_config(jax=jax)
     labels = "CrvPhotons CrvSiPMCharges CrvWaveforms CrvDigi CrvRecoPulses CrvCoincidenceClusterFinder".split()
     modules = [producers[k] for k in labels]
     types = "CrvPhotonGenerator CrvSiPMChargeGenerator CrvWaveformsGenerator CrvDigitizer CrvRecoPulsesFinder CrvCoincidenceFinder".split()
@@ -215,18 +220,31 @@ def build_config(expanded, *, jax=False, period=MICROBUNCH_PERIOD):
         "nPixelsX nPixelsY overvoltage timeConstant capacitance AvalancheProbParam1 AvalancheProbParam2 CrossTalkProb ThermalRate TrapType0Prob TrapType1Prob TrapType0Lifetime TrapType1Lifetime",
         "n_pixels_x n_pixels_y overvoltage time_constant capacitance p1 p2 cross_talk thermal_rate trap0_prob trap1_prob trap0_lifetime trap1_lifetime")
     _require(w, {"useTimeOffsetDB": False, "timeOffsetScale": 1.0})
-    wave = _matched(w, WaveformConfig(),
-        "singlePEWaveformFileName singlePEWaveformPrecision singlePEWaveformStretchFactor singlePEWaveformMaxTime singlePEReferenceCharge minVoltage noise numberSamplesZS",
-        "single_pe_file single_pe_precision single_pe_stretch single_pe_max_time single_pe_reference_charge min_voltage noise samples_zs")
+    if new:
+        wave = _matched(w, waveform.WAVEFORM_MODELS[model],
+            "singlePEWaveformFileName singlePEWaveformPrecision singlePEWaveformStretchFactor singlePEWaveformScaleFactor singlePEWaveformEndTime singlePEReferenceCharge minVoltage noise numberSamplesZS",
+            "single_pe_file single_pe_precision single_pe_stretch single_pe_scale single_pe_max_time single_pe_reference_charge min_voltage noise samples_zs")
+    else:
+        wave = _matched(w, waveform.WAVEFORM_MODELS[model],
+            "singlePEWaveformFileName singlePEWaveformPrecision singlePEWaveformStretchFactor singlePEWaveformMaxTime singlePEReferenceCharge minVoltage noise numberSamplesZS",
+            "single_pe_file single_pe_precision single_pe_stretch single_pe_max_time single_pe_reference_charge min_voltage noise samples_zs")
     wave = _matched(d, wave, "ADCconversionFactor pedestal", "adc_conversion pedestal")
     _require(r, {"NZSdata": False})
     for tag in ("eventWindowMarkerTag", "protonBunchTimeTag"):
         _require({tag: r.get(tag, "EWMProducer")}, {tag: "EWMProducer"})
-    reco = _matched(r, RecoConfig(),
+    reco = _matched(r, pulsefit.RECO_MODELS[model],
         "minADCdifference defaultBeta minBeta maxBeta maxTimeDifference minPulseHeightRatio maxPulseHeightRatio LEtimeFactor samplesBefore samplesAfter pedestalUndershootThreshold useTimeOffsetDB timeOffsetScale ignoreChannels",
         "min_adc_difference default_beta min_beta max_beta max_time_difference min_pulse_height_ratio max_pulse_height_ratio le_time_factor samples_before samples_after pedestal_undershoot_threshold use_time_offset_db time_offset_scale ignore_channels")
+    if new:
+        reco = _matched(r, reco,
+            "removeRingingArtifacts ringingArtifactParam0 ringingArtifactParam1 ringingArtifactParam2 reflectedPulseMaxPulseHeightRatio reflectedPulseMinTimeDifference reflectedPulseMaxTimeDifference",
+            "remove_ringing_artifacts ringing_height_scale ringing_time_shift ringing_beta_scale reflected_max_height_ratio reflected_min_dt reflected_max_dt")
+        # CrvRecoPulsesFinder::checkMCwaveform: the MC of this job is made with the CrvWaveforms template above
+        reco = pulsefit.check_mc_waveform(reco, wave.single_pe_file)
     _matched(f, cfg.finder, "fiberSignalSpeed maxTimeInterval timeOffset ignoreSecondaryPulses bigClusterThreshold",
              "fiber_signal_speed max_time_interval time_offset ignore_secondary_pulses big_cluster_threshold")
+    if new:
+        _require(f, {"ignoreReflectedPulses": cfg.finder.ignore_reflected_pulses})
     _require(f, {"compensateChannelStatus": list(cfg.finder.compensate_status_bits)})
     _require({"addOppositeSidePulses": f.get("addOppositeSidePulses", True)}, {"addOppositeSidePulses": True})
     cuts = f.get("sectorConfig", [])
