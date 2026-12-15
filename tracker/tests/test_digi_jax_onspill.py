@@ -7,7 +7,7 @@ import jax.numpy as jnp
 from trkfastsim import devfloat as df
 from trkfastsim.digi import digi_jax as DJ, digi_clusters_jax as CJ
 from trkfastsim.digi import digitize as DG, digicond as DC
-from test_digi import cond, _step, _steps
+from test_digi import cond, cond_run2, _step, _steps  # noqa: F401
 
 
 @pytest.fixture(scope="module")
@@ -76,9 +76,11 @@ def test_onspill_timing_validation_even_when_empty(onspill, timing):
 
 
 @pytest.mark.skipif(jax.default_backend() != "cpu" or df.DRAW64, reason="CPU golden with native-precision draws")
-def test_offspill_matches_main_golden(cond):
+def test_offspill_matches_main_golden(cond_run2):
     # Main d7dbe3021cffc2172e23e141272f117c6b84bb4f; JAX/jaxlib 0.11.2, NumPy 2.4.6, arm64 CPU.
-    # Unmodified test_digi fixture; float64 default or core float32, DRAW64=0, threefry2x32 seed 23.
+    # The test_digi fixture of that commit (pre-#2112 defaults), which the Run 2 scenario reproduces (cond_run2);
+    # float64 default or core float32, DRAW64=0, threefry2x32 seed 23.
+    cond = cond_run2
     st = _steps([_step(cond, 520), _step(cond, 521, t=1800.), _step(cond, 92, t=100.),
                  _step(cond, 522, t=3000.)], ev=[0, 0, 2, 2])
     key = jax.random.key(23, impl="threefry2x32")

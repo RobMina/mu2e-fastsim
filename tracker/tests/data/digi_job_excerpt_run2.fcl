@@ -1,0 +1,645 @@
+# Tables of the stock digitisation and hit-reco jobs that trkfastsim reads (fhicl-dump layout), in the Offline
+# v13_52_00 (SimJob MDC2025bj) Run 2 (nominal tracker) scenario: digi_job_excerpt.fcl (the Run 1A default) with
+# TrackerConditions/fcl/run2conditions_epilog.fcl applied, as Production's digitize/OnSpill_run2.fcl,
+# digitize/run2_epilog.fcl and reco/run2_epilog.fcl include it (gasGain 7e4, thresholdAnalogNoise 1.25,
+# wireVoltage 1400, the earlier strawResponse calibration). These are the v13_39_00 default values.
+physics: {
+   producers: {
+      EWMProducer: {
+         RecoFromMCTruth: true
+         RecoFromMCTruthErr: 5e-1
+         SpillType: 0
+         module_type: "EventWindowMarkerProducer"
+      }
+      makeSD: {
+         AllHitsPlanes: [
+            0,
+            1
+         ]
+         AllHitsStraw: 91
+         StrawGasStepModules: [
+            "compressDetStepMCs"
+         ]
+         module_type: "StrawDigisFromStrawGasSteps"
+      }
+   }
+}
+services: {
+   GeometryService: {
+      bFieldFile: "Offline/Mu2eG4/geom/bfgeom_no_field.txt"
+      inputFile: "Offline/Mu2eG4/geom/geom_common_extracted_v04.txt"
+   }
+   ProditionsService: {
+      eventTiming: {
+         OffSpillEventLength: 4000
+         TimeFromProtonsToDRMarker: 200
+         useDb: false
+         verbose: 0
+      }
+      strawDrift: {
+         cmus: [
+            1.57,
+            1.9,
+            2.26,
+            2.65,
+            3.05,
+            3.47,
+            3.84,
+            4.25,
+            4.58,
+            4.91,
+            5.15,
+            5.36,
+            5.56,
+            5.68,
+            5.77,
+            5.92,
+            5.98,
+            6.02,
+            6.02,
+            6.09,
+            6.19,
+            6.35,
+            6.48,
+            6.64,
+            6.72,
+            6.83,
+            6.87,
+            6.89,
+            6.85,
+            6.85
+         ]
+         deltaDistance: 1e-3
+         deltaTime: 5e-2
+         driftIntegrationBins: 50
+         kVcm: [
+            4.2e-1,
+            4.9e-1,
+            5.59e-1,
+            6.29e-1,
+            6.99e-1,
+            7.69e-1,
+            8.39e-1,
+            9.09e-1,
+            9.79e-1,
+            1.049,
+            1.119,
+            1.189,
+            1.259,
+            1.329,
+            1.399,
+            1.573,
+            1.748,
+            1.923,
+            2.098,
+            2.448,
+            2.797,
+            3.147,
+            3.497,
+            3.846,
+            4.196,
+            4.545,
+            4.895,
+            5.245,
+            5.735,
+            500
+         ]
+         phiBins: 20
+         useDb: false
+         verbose: 0
+         wireVoltage: 1400
+      }
+      strawElectronics: {
+         ADCLSB: 1.953125
+         ADCOffset: 2
+         ADCPeriod: 20
+         ADCPoles: [
+            160,
+            6,
+            1.45
+         ]
+         ADCZeros: [
+            2e-1
+         ]
+         TDCLSB: 1.953125e-2
+         TDCResolution: 1e-1
+         TOTLSB: 5
+         adcAnalogNoise: 9e-1
+         adcdVdI: []
+         clusterLookbackTime: 5
+         currentMeans: [
+            0,
+            -1.806e-1,
+            -3.613e-1,
+            -5.419e-1,
+            -7.226e-1
+         ]
+         currentNormalizations: [
+            1,
+            9.7931167e-1,
+            9.1455972e-1,
+            8.3082332e-1,
+            7.414788e-1
+         ]
+         currentSigmas: [
+            2.24,
+            2.24,
+            2.24,
+            2.24,
+            2.24
+         ]
+         currentT0s: [
+            8e-1,
+            1.26,
+            1.72,
+            2.17,
+            2.63
+         ]
+         deadTimeAnalog: 100
+         deadTimeDigital: 400
+         defaultAdcdVdI: 1.528e6
+         defaultDiscriminatorThreshold: 12
+         defaultThresholddVdI: 8.43e6
+         digitizationEnd: 1705
+         digitizationStart: 450
+         discriminatorThreshold: []
+         electronicsTimeDelay: 0
+         eventWindowMarkerROCJitter: 5e-1
+         maxADC: 1024
+         maxTOT: 15
+         maxThreshTimeSeparation: 2
+         nADCPackets: 1
+         nADCPresamples: 5
+         numTDCbits: 24
+         overrideDbTimeOffsets: true
+         preampPoles: [
+            160,
+            6
+         ]
+         preampToAdc1Poles: [
+            160,
+            6
+         ]
+         preampToAdc1Zeros: [
+            2e-1
+         ]
+         preampToAdc2Poles: [
+            1.45
+         ]
+         preampToAdc2Zeros: []
+         preampZeros: [
+            2e-1
+         ]
+         reflectionALength: 2568
+         reflectionFrac: 5.8e-1
+         reflectionTimeShift: 5.08
+         reflectionVelocity: 5.138e2
+         responseBins: 10000
+         sampleRate: 10
+         saturationSampleFactor: 25
+         saturationVoltage: 140
+         strawNoise: 1.25
+         thresholdAnalogNoise: 1.25
+         thresholddVdI: []
+         timeOffsetPanel: []
+         timeOffsetStrawCal: []
+         timeOffsetStrawHV: []
+         triggerHysteresis: 2
+         useDb: true
+         verbose: 0
+         wireDistances: [
+            0,
+            300,
+            600,
+            900,
+            1200
+         ]
+      }
+      strawResponse: {
+         centralWirePos: 65.0
+         defaultHalfPropVelocity: 100.0
+         eBinWidth: 0.1
+         eBins: 59
+         eHalfPVScale: [
+            0.691,
+            0.691,
+            0.691,
+            0.731,
+            0.803,
+            0.840,
+            0.867,
+            0.887,
+            0.904,
+            0.918,
+            0.930,
+            0.943,
+            0.954,
+            0.965,
+            0.974,
+            0.986,
+            0.993,
+            1.000,
+            1.009,
+            1.014,
+            1.020,
+            1.029,
+            1.034,
+            1.038,
+            1.044,
+            1.049,
+            1.058,
+            1.058,
+            1.065,
+            1.068,
+            1.069,
+            1.078,
+            1.076,
+            1.088,
+            1.090,
+            1.087,
+            1.090,
+            1.094,
+            1.097,
+            1.097,
+            1.089,
+            1.094,
+            1.097,
+            1.095,
+            1.092,
+            1.092,
+            1.098,
+            1.095,
+            1.103,
+            1.101,
+            1.106,
+            1.115,
+            1.114,
+            1.099,
+            1.117,
+            1.124,
+            1.130,
+            1.125,
+            1.160
+         ]
+         errorFactor: 1.0
+         rmsLongErrors: true
+         strawHalfPropVelocity: []
+         strawLengthFactor: 0.9
+         tdCentralRes: [
+            74.2564,
+            74.2564,
+            74.2564,
+            61.7574,
+            55.602,
+            52.7235,
+            50.1056,
+            48.6748,
+            46.8374,
+            45.6831,
+            44.7303,
+            43.5795,
+            42.9621,
+            41.8427,
+            41.2092,
+            40.5468,
+            39.9888,
+            39.3458,
+            38.9888,
+            38.5862,
+            38.0267,
+            37.8514,
+            37.3503,
+            37.5752,
+            37.0629,
+            36.7771,
+            36.3548,
+            36.5917,
+            36.1298,
+            35.8741,
+            35.9195,
+            35.0278,
+            34.4885,
+            35.2898,
+            34.8833,
+            34.0712,
+            34.2877,
+            34.3935,
+            34.4055,
+            35.0469,
+            33.6655,
+            32.8297,
+            34.3856,
+            36.121,
+            33.2945,
+            33.9505,
+            33.9454,
+            33.0114,
+            34.0775,
+            33.4312,
+            31.4984,
+            31.7544,
+            34.172,
+            33.4761,
+            33.3159,
+            33.3004,
+            33.4495,
+            31.506,
+            32.1603
+         ]
+         tdResSlope: [
+            0.00571992,
+            0.00571992,
+            0.00571992,
+            0.0739071,
+            0.0685885,
+            0.0647137,
+            0.0669334,
+            0.0614503,
+            0.0625388,
+            0.0593293,
+            0.0567595,
+            0.0559269,
+            0.0509541,
+            0.0514417,
+            0.0490053,
+            0.044666,
+            0.0452655,
+            0.0457525,
+            0.0415223,
+            0.0425142,
+            0.040691,
+            0.0391693,
+            0.0416697,
+            0.0373214,
+            0.0394176,
+            0.03889,
+            0.0404102,
+            0.0397879,
+            0.0423069,
+            0.0461902,
+            0.0448854,
+            0.0514913,
+            0.0594551,
+            0.0550648,
+            0.056485,
+            0.0710772,
+            0.0670975,
+            0.0598919,
+            0.0645311,
+            0.0593204,
+            0.0723293,
+            0.0705138,
+            0.0657311,
+            0.0559622,
+            0.0685536,
+            0.0604229,
+            0.0574693,
+            0.063125,
+            0.0623292,
+            0.0508882,
+            0.0601387,
+            0.0662105,
+            0.0501727,
+            0.0581113,
+            0.0628786,
+            0.0615793,
+            0.0704129,
+            0.0817835,
+            0.0399332
+         ]
+         totDriftError: [
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            11.23,
+            6.40,
+            5.13,
+            11.10,
+            11.10,
+            8.64,
+            8.54,
+            4.54,
+            5.34,
+            11.10,
+            7.59,
+            13.29,
+            3.66,
+            3.85,
+            6.74,
+            8.02,
+            9.29,
+            11.38,
+            15.85,
+            12.20,
+            7.28,
+            8.52,
+            8.17,
+            7.40,
+            8.19,
+            6.01,
+            6.38,
+            6.77,
+            6.74,
+            7.26,
+            11.10,
+            4.87,
+            5.09,
+            5.33,
+            6.09,
+            11.10,
+            3.74,
+            3.89,
+            3.99,
+            4.94,
+            11.10,
+            3.16,
+            3.00,
+            3.09,
+            4.05,
+            11.10,
+            2.10,
+            2.34,
+            2.52,
+            3.66,
+            11.10,
+            11.10,
+            2.04,
+            2.44,
+            3.81,
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            2.29,
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            11.10,
+            11.10
+         ]
+         totDriftTime: [
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            32.98,
+            15.47,
+            10.60,
+            19.18,
+            19.18,
+            36.02,
+            14.26,
+            9.44,
+            8.62,
+            19.18,
+            35.02,
+            24.00,
+            6.38,
+            6.99,
+            9.34,
+            31.43,
+            29.80,
+            28.94,
+            22.82,
+            12.23,
+            22.04,
+            23.04,
+            25.94,
+            27.57,
+            27.37,
+            17.33,
+            16.00,
+            17.33,
+            19.23,
+            20.45,
+            19.18,
+            11.62,
+            11.88,
+            12.70,
+            14.06,
+            19.18,
+            8.22,
+            8.01,
+            8.06,
+            9.20,
+            19.18,
+            5.45,
+            5.13,
+            4.83,
+            5.48,
+            19.18,
+            2.72,
+            2.92,
+            2.41,
+            3.58,
+            19.18,
+            19.18,
+            0.97,
+            0.88,
+            2.97,
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            2.07,
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            19.18,
+            19.18
+         ]
+         totEBinWidth: 0.000500
+         totEBins: 5
+         totTBinWidth: 5.000000
+         totTBins: 16
+         truncateLongitudinal: true
+         useDb: false
+         wireLengthBuffer: 2.0
+      }
+      strawPhysics: {
+         bFieldOverride: -1
+         clusterDriftPolynomial: [
+            0,
+            16
+         ]
+         driftTimeVariance: [
+            1.3,
+            5e-1
+         ]
+         electronCharge: 1.6e-7
+         gainRMSSlope: 8.09e-1
+         gasGain: 7.0e4
+         ionizationEnergyTable: [
+            1.575962e1,
+            2.762967e1,
+            4.074e1,
+            5.981e1,
+            7.502e1,
+            9.1009e1,
+            1.24323e2,
+            1.4346e2,
+            4.2245e2,
+            4.7869e2,
+            5.3896e2,
+            6.1826e2,
+            6.861e2,
+            7.5574e2,
+            8.5477e2,
+            9.1803e2,
+            4.1208857e3,
+            4.4262296e3
+         ]
+         ionizedElectronKE: 0
+         meanFreePath: 3.57e-1
+         nGainGauss: 30
+         polyaA: 1.25
+         probPerCharge: [
+            6.56e-1,
+            1.5e-1,
+            6.4e-2,
+            3.5e-2,
+            2.25e-2,
+            1.55e-2,
+            1.05e-2,
+            8.1e-3,
+            6.1e-3,
+            4.9e-3,
+            3.9e-3,
+            3e-3,
+            2.5e-3,
+            2e-3,
+            1.6e-3,
+            1.2e-3,
+            9.5e-4,
+            7.5e-4
+         ]
+         propagationVelocity: 299
+         useDb: false
+         useNonLinearDrift: true
+         verbose: 0
+      }
+   }
+}

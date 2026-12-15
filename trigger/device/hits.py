@@ -9,7 +9,13 @@ no mask bit are combined or written), one greedy pass over the event's hits.
 Both kernels follow the stock arithmetic, so that the hits equal stock's bit for bit (`exact.py`): they trace in
 float64 in either precision of the chain; float where the C++ computes in float (TDCTimes, ComboHit members, the
 XYZVectorF centre sum of a combo, the float cuts), double where it promotes; members are summed in collection order;
-products are not fused into the adds that follow them.
+products are not fused into the adds that follow them; divisions by a scalar are IEEE quotients (`exact.div`), not
+reciprocal products.
+
+The StrawResponse tables (energy grid width, eHalfPVScale, tdCentralRes, tdResSlope, centralWirePos, the TOT tables,
+the per-straw half propagation velocity and the truncation constants) are conditions data (hitreco.load_conditions):
+Offline v13_52_00 (SimJob MDC2025bj) runs the Run 1A tracker conditions by default and the Run 2 ones with its
+epilog, and either set traces here unchanged.
 """
 from __future__ import annotations
 
@@ -17,11 +23,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from trkfastsim.reco.hitreco import CENTRAL_WIRE_POS, EBIN, ERRFAC, FLAG, SLFAC, WBUF, unique_straw
+from trkfastsim.reco.hitreco import FLAG, time_offsets, unique_straw
 from hepsimkernels.device.shapes import bucket
 
 from . import exact
-from .exact import g as _g, m as _m
+from .digis import pmp_column
+from .exact import div as _dv, g as _g, m as _m
 
 F32, F64 = jnp.float32, jnp.float64
 MAXNCOMBO = 8                      # ComboHit::MaxNCombo
@@ -70,7 +77,31 @@ def device_conditions(cond):
         c[k] = np.asarray(cond[k], np.float64)
     for k in ("tdcLSB", "adcLSB", "totLSB", "strawGain", "eionPerQ", "pmpScaleAvg", "strawOuterRadius"):
         c[k] = np.float64(sc[k])
+    for k in ("ebin", "central", "wbuf", "slfac", "errfac"):
+        c[k] = np.float64(cond[k])
+    delay, c["toff_panel"], c["toff_strawhv"], c["toff_strawcal"] = time_offsets(cond)
+    c["delay"] = np.float64(delay)
+    # StrawResponse's double _adcLSB / _strawGain, divided here: with the conditions closed over (the chain's jit), XLA
+    # folds a division by a constant as a product with its reciprocal, an ulp off
+    c["qscale"] = np.float64(sc["adcLSB"]) / np.float64(sc["strawGain"])
     return c, tuple(cond["tot_bins"])
+
+
+def pbt_words(pbt):
+    """Host: the double proton-bunch times as two uint32 words (high, low) of their IEEE bits. A float64 jit argument
+    is rounded to float32 when x64 is off (the float32 chain); the words pass unchanged, and `_pbt` rebuilds the double
+    on the device, which StrawHitReco subtracts (TDCTimes -= pbtOffset)."""
+    u = np.ascontiguousarray(np.asarray(pbt, np.float64)).view(np.uint64)
+    return (u >> np.uint64(32)).astype(np.uint32), (u & np.uint64(0xFFFFFFFF)).astype(np.uint32)
+
+
+def _pbt(p):
+    """The batch's double pbt: from its words (pbt_words) when present, else the pbt column (exact only when it was
+    not rounded at a jit boundary). Inside exact.strict (x64 on)."""
+    if "pbt_hi" in p:
+        u = (jnp.asarray(p["pbt_hi"]).astype(jnp.uint64) << 32) | jnp.asarray(p["pbt_lo"]).astype(jnp.uint64)
+        return jax.lax.bitcast_convert_type(u, F64)
+    return jnp.asarray(p["pbt"]).astype(F64)
 
 
 def pack_events(ev, nh=None, hmin=64):
@@ -81,14 +112,15 @@ def pack_events(ev, nh=None, hmin=64):
     H = nh or bucket(int(n.max()) if E else 1, hmin)
     out = {"valid": np.zeros((E, H), bool)}
     for k, dt in (("sid", np.int64), ("tdc0", np.int64), ("tdc1", np.int64), ("tot0", np.int64), ("tot1", np.int64),
-                  ("pmp", np.float64)):
+                  ("pmp", np.int64)):
         a = np.zeros((E, H), dt)
         for i, v in enumerate(ev[k]):
-            a[i, :len(v)] = v
+            a[i, :len(v)] = pmp_column(v) if k == "pmp" else v
         out[k] = a
     for i in range(E):
         out["valid"][i, :n[i]] = True
     out["pbt"] = np.asarray(ev["pbt"], np.float64)
+    out["pbt_hi"], out["pbt_lo"] = pbt_words(out["pbt"])
     out["spill"] = np.asarray(ev["spill"], np.int64)
     return out
 
@@ -104,11 +136,45 @@ def _leave(out, it):
 
 
 def _piece(xv, yv, x):
-    """StrawResponse::PieceLine, in its operation order: yvals[i] + (x - xvals[i]) * slope."""
-    xbin = (xv[-1] - xv[0]) / (len(xv) - 1)
-    ib = jnp.clip(jnp.floor((x - xv[0]) / xbin).astype(jnp.int64), 0, len(xv) - 2)
-    slope = (yv[ib + 1] - yv[ib]) / xbin
+    """StrawResponse::PieceLine, in its operation order: yvals[i] + (x - xvals[i]) * slope. The three divisions by the
+    bin width are IEEE quotients (`_dv`): XLA's reciprocal product is exact for the Run 1A 0.5 keV bins but not for the
+    Run 2 0.1 keV bins, where it moved wpRes by an ulp at large |wdist| (the slope times wlen - centralWirePos)."""
+    xbin = _dv(xv[-1] - xv[0], float(len(xv) - 1))
+    ib = jnp.clip(jnp.floor(_dv(x - xv[0], xbin)).astype(jnp.int64), 0, len(xv) - 2)
+    slope = _dv(yv[ib + 1] - yv[ib], xbin)
     return yv[ib] + _m(x - xv[ib], slope)
+
+
+def _egrid(c):
+    """StrawResponse's energy grid (keV): edep[i] = eBinWidth * i, in double, stored (rounded) before PieceLine
+    subtracts it."""
+    return _g(jnp.arange(c["halfvpscale"].shape[0]).astype(F64) * c["ebin"])
+
+
+def half_prop_v(c, kedep, us):
+    """StrawResponse::halfPropV(strawId, kedep) = PieceLine(edep, eHalfPVScale, kedep) * the straw's mean velocity."""
+    return _m(_piece(_egrid(c), c["halfvpscale"], kedep), c["halfvp"][us])
+
+
+def wp_res(c, kedep, awd):
+    """StrawResponse::wpRes(kedep, |wdist|) with rmsLongErrors: tdres += (wlen - central) * slope outside the central
+    region, then max(30, tdres)."""
+    eg = _egrid(c)
+    wres = _piece(eg, c["centres"], kedep)
+    wres = jnp.where(awd > c["central"], wres + _m(awd - c["central"], _piece(eg, c["resslope"], kedep)), wres)
+    return jnp.maximum(30.0, wres)
+
+
+def tot_index(tot_bins, tot, energy):
+    """TOTdriftTime's bin totbin * totEBins + ebin: min(n - 1, size_t(x / width)) of the double quotients (a quotient of
+    -1 or below wraps to the last bin, as hitreco.tot_energy_bin). The quotients are IEEE (`_dv`), not reciprocal
+    products, so a value on a bin edge lands in the stock bin."""
+    ntb, wtb, neb, web = tot_bins
+
+    def b(q, n):
+        q = q.astype(jnp.int64)
+        return jnp.where(q < 0, int(n) - 1, jnp.minimum(int(n) - 1, q))
+    return b(_dv(tot, float(wtb)), ntb) * int(neb) + b(_dv(energy, float(web)), neb)
 
 
 def straw_hits(p, c, s, tot_bins):
@@ -127,28 +193,27 @@ def _straw_hits(p, c, s, tot_bins):
     us = unique_straw(sid)
     d = lambda x: jnp.asarray(x).astype(F64)
     f = lambda x: jnp.asarray(x).astype(F32)
-    charge = _m(d(p["pmp"]), c["adcLSB"] / c["strawGain"], c["pmpscale"][us])
+    charge = _m(d(p["pmp"]), c["qscale"], c["pmpscale"][us])
     energy = f(c["eionPerQ"] * charge)                               # float energy = ionizationEnergy(charge)
-    pbt = d(p["pbt"])[:, None]
-    # calibrateTimes into float TDCTimes, then times[iend] -= pbtOffset (float -= double)
-    t_cal = f(d(f(_m(d(p["tdc0"]), c["tdcLSB"]) + c["toff_cal"][us])) - pbt)
-    t_hv = f(d(f(_m(d(p["tdc1"]), c["tdcLSB"]) + c["toff_hv"][us])) - pbt)
+    pbt = _pbt(p)[:, None]
+    # calibrateTimes into float TDCTimes: float(tdc * tdcLSB - electronicsTimeDelay + panel offset + straw offset),
+    # left to right in double (hitreco.time_offsets); then times[iend] -= pbtOffset (float -= double)
+    panel = c["toff_panel"][us]
+    t_cal = f(d(f(((_m(d(p["tdc0"]), c["tdcLSB"]) - c["delay"]) + panel) + c["toff_strawcal"][us])) - pbt)
+    t_hv = f(d(f(((_m(d(p["tdc1"]), c["tdcLSB"]) - c["delay"]) + panel) + c["toff_strawhv"][us])) - pbt)
     eend = (t_hv < t_cal).astype(jnp.int64)
     tot_cal, tot_hv = f(_m(d(p["tot0"]), c["totLSB"])), f(_m(d(p["tot1"]), c["totLSB"]))
     tot_sel = jnp.where(eend == 1, tot_hv, tot_cal)
     dt = d(t_hv - t_cal)                                              # float - float, then double
     kedep = 1000.0 * d(energy)
-    egrid = jnp.arange(c["halfvpscale"].shape[0]) * EBIN
-    halfpv = _m(_piece(egrid, c["halfvpscale"], kedep), c["halfvp"][us])
+    halfpv = half_prop_v(c, kedep, us)
     wdist = _m(halfpv, dt)
     awd = jnp.abs(wdist)
-    wres = _piece(egrid, c["centres"], kedep)
-    wres = jnp.where(awd > CENTRAL_WIRE_POS, wres + _m(awd - CENTRAL_WIRE_POS, _piece(egrid, c["resslope"], kedep)), wres)
-    wres = jnp.maximum(30.0, wres)
+    wres = wp_res(c, kedep, awd)
     hlen = c["hlen"][us]
-    trunc = awd > hlen + _m(WBUF, wres)
-    wdist = jnp.where(trunc, jnp.copysign(hlen * SLFAC, wdist), wdist)
-    wres = jnp.where(trunc, wres * ERRFAC, wres)
+    trunc = awd > hlen + _m(c["wbuf"], wres)
+    wdist = jnp.where(trunc, jnp.copysign(_m(hlen, c["slfac"]), wdist), wdist)
+    wres = jnp.where(trunc, _m(wres, c["errfac"]), wres)
     esign = 2.0 * (eend - 0.5)
     propd = f(hlen + _m(esign, wdist))
     ptime = f(d(propd) / (2 * halfpv))
@@ -156,11 +221,9 @@ def _straw_hits(p, c, s, tot_bins):
     y = f(c["midy"][us] + _m(wdist, c["diry"][us]))
     z = f(c["midz"][us] + _m(wdist, c["dirz"][us]))
     rho = jnp.sqrt(_m(x, x) + _m(y, y))                               # XYZVectorF::Rho in float
-    ntb, wtb, neb, web = tot_bins
-    tbin = jnp.minimum(int(ntb) - 1, (d(tot_sel) / wtb).astype(jnp.int64))
-    ebin = jnp.minimum(int(neb) - 1, (d(energy) / web).astype(jnp.int64))
-    dtime = c["totdtime"][tbin * int(neb) + ebin]
-    tres = c["totderror"][tbin * int(neb) + ebin]
+    itot = tot_index(tot_bins, d(tot_sel), d(energy))
+    dtime = c["totdtime"][itot]
+    tres = c["totderror"][itot]
     t_early = jnp.where(eend == 1, t_hv, t_cal)
     time_d = d(t_early - ptime) - dtime                               # (float - float) - double
     flag = _sh_flag(valid, p["spill"], c["dead"][us] > 0, c["noisy"][us] > 0, energy, rho, time_d, ~trunc, s)
@@ -195,11 +258,15 @@ def _sh_flag(valid, spill, dead, noisy, energy, rho, time, tdiv, s):
 
 def reflag_straw_hits(h, s):
     """The straw hits of `straw_hits` under other StrawHitReco settings s: the same hits and columns (one hit per digi),
-    new selection flags (dead, noisy and time-division bits carried over)."""
+    new selection flags (dead, noisy and time-division bits carried over). Rho is XYZVectorF::Rho of the float
+    position, in float with the products unfused, as in `straw_hits`. The time cut reads the stored float time: it
+    agrees with the stock double-time cut except for a hit whose float time equals a cut value exactly."""
     bit = lambda b: ((h["flag"] >> FLAG[b]) & 1) == 1
-    rho = jnp.hypot(h["x"], h["y"])
-    return {**h, "flag": _sh_flag(h["valid"], h["spill"], bit("dead"), bit("noisy"), h["edep"], rho, h["time"],
-                                  bit("tdiv"), s)}
+    with exact.strict(h["sid"]):
+        x, y = jnp.asarray(h["x"]).astype(F32), jnp.asarray(h["y"]).astype(F32)
+        rho = jnp.sqrt(_m(x, x) + _m(y, y))                           # XYZVectorF::Rho in float
+        flag = _sh_flag(h["valid"], h["spill"], bit("dead"), bit("noisy"), h["edep"], rho, h["time"], bit("tdiv"), s)
+    return {**h, "flag": flag}
 
 
 def _good(h, s):

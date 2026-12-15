@@ -6,18 +6,26 @@ jax = pytest.importorskip("jax")
 from trkfastsim.reco import hitreco, hitreco_jax  # noqa: E402
 
 
-def _cond(nstraw, rng):
+def _response(scenario):
+    """StrawResponse tables (hitreco.response_tables) of the stock job's strawResponse: "run1a" the Offline v13_52_00
+    default (Offline #2112), "run2" its run2conditions_epilog scenario."""
+    from trkfastsim.digi import digicond as DC
+    from test_digi import FIX, FIX_RUN2
+    d = DC.parse_fhicl_dump((FIX if scenario == "run1a" else FIX_RUN2).read_text())
+    return hitreco.response_tables(d["services"]["ProditionsService"]["strawResponse"])
+
+
+def _cond(nstraw, rng, scenario="run1a"):
+    resp = _response(scenario)
     st = {"midx": rng.uniform(-700, 700, nstraw), "midy": rng.uniform(-700, 700, nstraw), "midz": rng.uniform(-1500, 1500, nstraw),
           "hlen": rng.uniform(200, 600, nstraw), "toff_hv": rng.normal(0, 1, nstraw), "toff_cal": rng.normal(0, 1, nstraw),
           "dead": (rng.uniform(size=nstraw) < 0.02).astype(float), "noisy": (rng.uniform(size=nstraw) < 0.02).astype(float),
-          "halfvp": rng.uniform(80, 120, nstraw), "pmpscale": np.ones(nstraw)}
+          "halfvp": resp.pop("halfvp")[:nstraw], "pmpscale": np.ones(nstraw)}
     phi = rng.uniform(0, 2 * np.pi, nstraw)
     st.update(dirx=np.cos(phi), diry=np.sin(phi), dirz=np.zeros(nstraw))
     return {"scalar": {"tdcLSB": 0.0390625, "adcLSB": 0.4883, "totLSB": 4.0, "strawGain": 7000.0, "eionPerQ": 0.0277,
                        "pmpScaleAvg": 1.3, "strawOuterRadius": 2.5, "nADCPreSamples": 3},
-            "halfvpscale": 1.0 + 0.002 * np.arange(59), "centres": 40.0 + 0.5 * np.arange(59), "resslope": np.full(59, 0.1),
-            "totdtime": rng.uniform(0, 20, 80), "totderror": rng.uniform(1, 5, 80), "tot_bins": [16, 5.0, 5, 0.0005],
-            "straw": st}
+            **resp, "straw": st}
 
 
 def _digis(n, nstraw, rng):
@@ -34,12 +42,14 @@ def _digis(n, nstraw, rng):
             "evkey": np.zeros((ev.max() + 1, 3), int)}
 
 
-@pytest.mark.pr_params("mc")
+@pytest.mark.pr_params("mc-run1a", "mc-run2")
+@pytest.mark.parametrize("scenario", ["run1a", "run2"])
 @pytest.mark.parametrize("settings", ["mc", "data"])
-def test_straw_hits_jax_matches_numpy_on_cpu(settings):
+def test_straw_hits_jax_matches_numpy_on_cpu(settings, scenario):
+    """The JAX twin against the numpy port, with the Run 1A (Offline v13_52_00 default) and Run 2 response tables."""
     rng = np.random.default_rng(7)
     nstraw = 36 * 6 * 96
-    cond = _cond(nstraw, rng)
+    cond = _cond(nstraw, rng, scenario)
     d = _digis(5000, nstraw, rng)
     ref = hitreco.straw_hits(d, cond, settings)
     out = hitreco_jax.straw_hits(d, cond, settings)

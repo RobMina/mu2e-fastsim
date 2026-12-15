@@ -11,7 +11,10 @@ from trkfastsim.digi import digitize as DG                                      
 from trkfastsim.digi import digicond as DC                                   # noqa: E402
 from trkfastsim import geometry as G                                    # noqa: E402
 
+# The stock job's tables at the Offline v13_52_00 (SimJob MDC2025bj) default, the Run 1A tracker conditions, and in
+# the Run 2 scenario (TrackerConditions/fcl/run2conditions_epilog.fcl: the v13_39_00 default values)
 FIX = Path(__file__).resolve().parent / "data" / "digi_job_excerpt.fcl"
+FIX_RUN2 = Path(__file__).resolve().parent / "data" / "digi_job_excerpt_run2.fcl"
 HL = 500.0
 
 
@@ -27,13 +30,44 @@ def _geom():
                            plane_R=np.zeros((36, 3, 3)), plane_t=np.zeros((36, 3)), wall_rmax=2.5235, wire_r=0.0125)
 
 
-@pytest.fixture(scope="module")
-def cond():
-    d = DC.parse_fhicl_dump(FIX.read_text())
+def _assemble(path):
+    d = DC.parse_fhicl_dump(path.read_text())
     pr = np.zeros((DC.NUSTRAWS, 6))
     pr[:, 0] = np.arange(DC.NUSTRAWS)
     pr[:, 3], pr[:, 4], pr[:, 5] = 11.996, 11.632, 1.5e6
     return DC.assemble(d, pr, _geom())
+
+
+@pytest.fixture(scope="module")
+def cond():
+    """Run 1A tracker conditions (the Offline v13_52_00 default)."""
+    return _assemble(FIX)
+
+
+@pytest.fixture(scope="module")
+def cond_run2():
+    """Run 2 tracker conditions (run2conditions_epilog.fcl); the regression goldens recorded before Offline #2112 are
+    on these values."""
+    return _assemble(FIX_RUN2)
+
+
+def test_scenarios_differ_only_in_the_2112_values(cond, cond_run2):
+    """The two excerpts give the same digitiser conditions except strawPhysics.gasGain (Run 1A 5.53e4, Run 2 7e4) and
+    strawElectronics.thresholdAnalogNoise (3.5, 1.25); wireVoltage is 1400 V in both."""
+    assert (cond.gasGain, cond.thresholdAnalogNoise) == (5.53e4, 3.5)
+    assert (cond_run2.gasGain, cond_run2.thresholdAnalogNoise) == (7.0e4, 1.25)
+    a = DC.parse_fhicl_dump(FIX.read_text())["services"]["ProditionsService"]
+    b = DC.parse_fhicl_dump(FIX_RUN2.read_text())["services"]["ProditionsService"]
+    assert a["strawDrift"] == b["strawDrift"] and a["strawDrift"]["wireVoltage"] == 1400
+    assert {k: v for k, v in a["strawPhysics"].items() if k != "gasGain"} == \
+        {k: v for k, v in b["strawPhysics"].items() if k != "gasGain"}
+    assert {k: v for k, v in a["strawElectronics"].items() if k != "thresholdAnalogNoise"} == \
+        {k: v for k, v in b["strawElectronics"].items() if k != "thresholdAnalogNoise"}
+    for name in set(cond.s) - {"gasGain", "thresholdAnalogNoise"}:
+        x, y = cond.s[name], cond_run2.s[name]
+        assert np.array_equal(x, y) if isinstance(x, np.ndarray) else x == y, name
+    for name in cond.a:
+        assert np.array_equal(cond.a[name], cond_run2.a[name]), name
 
 
 def _step(c, us, b=1.0, zpos=100.0, t=1000.0, eion=2.0e-3, ion=0):

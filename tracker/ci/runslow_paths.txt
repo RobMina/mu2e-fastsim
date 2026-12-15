@@ -5,4 +5,6 @@
 # device digitiser: deadtime and pair capacity, distributions, float32 paths
 ^trkfastsim/digi/(digi_jax|digi_clusters_jax)\.py$
 ^trkfastsim/devfloat\.py$
+# hit reconstruction: the data-settings reco parity and the float32 digitiser parity at the default conditions
+^trkfastsim/reco/(hitreco|hitreco_jax)\.py$
 ^ci/runslow
