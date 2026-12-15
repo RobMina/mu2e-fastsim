@@ -79,7 +79,7 @@ _TRACKER = (
         "CPU core for W2-W4",
         levels=("floor64", "floor8"), default="floor64", sets={"floor8": {"lane_floor": 8}},
         fast="floor8", fidelity="floor64", alternative=NONE,
-        stock="none: Geant4 transports each track alone (no lanes); both floors are the same model",
+        stock="Geant4 transports each track alone (no lanes); both floors are the same model",
         switch="cetracker --lane-floor (device tracker); DeviceChain(lane_floor=)"),
 )
 _TRACKER_FIXED = {

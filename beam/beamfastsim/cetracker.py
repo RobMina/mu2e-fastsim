@@ -345,7 +345,8 @@ class DeviceChain:
     lane_floor): None (default: each transport's own floor, 64 lanes) or a power of two: the CE-chain, tracker and
     albedo transports compact their live lanes into buckets of at least this many lanes. Their draws are positional
     in the bucket, so another floor is a new random stream of the same model (other events, the same
-    distributions), cheaper on a CPU core where padded lanes cost full price.
+    distributions), cheaper on a CPU core where padded lanes cost full price. The albedo's return buffer keeps its
+    64-row minimum (its first launch); the floor applies to the return transport's compaction.
 
     Births taken from a primary dts (e.g. CeEndpoint) are conditioned on Geant4's own transport of them passing the
     dts PrimaryFilter; this chain transports them afresh, so some of them fail it here (an entry with few or no step
@@ -361,6 +362,10 @@ class DeviceChain:
         if track_observables not in ("quality", "fit"):
             raise ValueError("track_observables: 'quality' or 'fit'")
         self.track_observables = track_observables
+        if lane_floor is not None and (isinstance(lane_floor, (bool, np.bool_))
+                                       or not isinstance(lane_floor, (int, np.integer))
+                                       or lane_floor < 1 or lane_floor & (lane_floor - 1)):
+            raise ValueError(f"lane_floor must be None or a power of two, not {lane_floor!r}")
         if nrow_library is not None and (deltas is not None or response is None):
             raise ValueError("nrow_library (sampled rows) has no tracker steps and feeds only the response: it takes "
                              "no deltas, and needs a response")
@@ -372,9 +377,6 @@ class DeviceChain:
         from . import cechain_jax
         self.dt = np.dtype(dtype)
         self.lanes = lanes
-        if lane_floor is not None and (isinstance(lane_floor, bool) or not isinstance(lane_floor, (int, np.integer))
-                                       or lane_floor < 1 or lane_floor & (lane_floor - 1)):
-            raise ValueError(f"lane_floor must be None or a power of two, not {lane_floor!r}")
         # approximation lane_floor: nothing passed at the default, so each transport keeps its own floor
         self._mb = {} if lane_floor is None else {"min_bucket": int(lane_floor)}
         self.ce_unroll = ce_unroll
@@ -884,7 +886,7 @@ def main(argv=None):
             ap.error("--lane-floor is a device tracker option (--tracker device)")
         if a.lane_floor != 64:                   # set by a preset or --approx: the NumPy tracker has no lanes
             a.lane_floor = 64
-            selection.set_effective("lane_floor", "floor64", "the NumPy tracker has no lane buckets")
+            selection.set_effective("lane_floor", "floor64", "lane_floor is wired for the device tracker only")
     elif floor_flag == 8:
         selection.set_effective("lane_floor", "floor8", "--lane-floor 8")
     if a.starts and (a.tables or a.stops):

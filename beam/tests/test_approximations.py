@@ -143,15 +143,14 @@ def test_cetracker_lane_floor(monkeypatch, tmp_path):
 
 
 def test_device_chain_refuses_a_lane_floor_that_is_not_a_power_of_two():
-    pytest.importorskip("jax")
-    for bad in (0, 3, 12, 8.0, True, "8"):
+    for bad in (0, 3, 12, 8.0, True, np.bool_(True), "8"):
         with pytest.raises(ValueError, match="lane_floor"):
             H.DeviceChain("o", ["m"], "g", lane_floor=bad)
 
 
 def test_device_chain_lane_floor_reaches_the_ce_and_tracker_transports(monkeypatch):
     """The default passes no min_bucket (each transport's own floor: bit-identical to the chain without the option);
-    lane_floor=8 passes min_bucket=8 to the CE-chain and tracker transports (the albedo calls take the same dict)."""
+    lane_floor=8 passes min_bucket=8 to the CE-chain and tracker transports."""
     jnp = pytest.importorskip("jax.numpy")
     from types import SimpleNamespace
     from beamfastsim import cechain_jax
@@ -178,6 +177,43 @@ def test_device_chain_lane_floor_reaches_the_ce_and_tracker_transports(monkeypat
         calls.clear()
         ch.transport(births, 1)
         assert calls == [("ce", want), ("trk", want)]
+
+
+@pytest.mark.parametrize("positron", [False, True])
+def test_device_chain_lane_floor_reaches_the_albedo_transports(monkeypatch, positron):
+    """Both albedo return transports (the electron's, and the positron's own returns) get min_bucket with
+    lane_floor=8 and none by default."""
+    jnp = pytest.importorskip("jax.numpy")
+    from collections import namedtuple
+    from types import SimpleNamespace
+    import jax
+    from trkfastsim.sim import albedo as AL, fieldsteps_jax as FJ
+    n = 4
+    Res = namedtuple("Res", "steps final")
+    calls = []
+
+    def trk_transport(*args, **kw):
+        calls.append(kw.get("min_bucket", "default"))
+        m = len(args[2])
+        return Res(steps={"valid": jnp.ones((m, 2), bool)}, final={"status": jnp.zeros(m, jnp.int32)})
+    monkeypatch.setattr(FJ, "transport", trk_transport)
+    monkeypatch.setattr(AL, "merge_records", lambda steps, *a: (steps, 0))
+    alb = SimpleNamespace(
+        g_count=jnp.ones(1, jnp.int32),
+        pick=lambda key, x, u, p, t, ex, bz: (jnp.zeros(n, jnp.int32), jnp.zeros(n), jnp.zeros(n)),
+        returns=lambda g, phi, te, idx, sz: dict(x=jnp.zeros((sz, 3)), p=jnp.ones((sz, 3)), t=jnp.zeros(sz),
+                                                 valid=jnp.arange(sz) < n, isce=jnp.arange(sz) % 2 == 0,
+                                                 track=jnp.arange(sz) % n))
+    final = {k: jnp.ones(n) for k in ("x", "y", "px", "py", "pz", "t")}
+    final.update(z=jnp.full(n, AL.VD_Z), status=jnp.full(n, FJ.LEFT))
+    trk = Res(steps={"valid": jnp.ones((n, 2), bool)}, final=final)
+    for floor, want in ((None, "default"), (8, 8)):
+        ch = object.__new__(H.DeviceChain)
+        ch.__dict__.update(alb=alb, alb_bz=1.0, alb_max_chords=None, trk=None,
+                           _mb={} if floor is None else {"min_bucket": floor})
+        calls.clear()
+        ch._albedo(trk, jax.random.PRNGKey(0), positron=positron)
+        assert calls == [want] * (2 if positron else 1)
 
 
 def test_cetracker_fast_preset_turns_the_albedo_off(monkeypatch, tmp_path):
