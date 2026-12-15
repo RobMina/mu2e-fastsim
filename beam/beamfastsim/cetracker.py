@@ -41,8 +41,8 @@ The cetracker CLI writes the electron's injector table and records `rpc_legs` as
 Births per call: every stage of a DeviceChain call ends with a drain whose cost does not grow with the call, so a W3/W4
 generator file runs fastest in large calls. run_batches cuts births into calls of BIRTHS_PER_CALL for the dtype
 (500,000 in both dtypes) and pair events into calls of PAIRS_PER_CALL (500,000 float32, 150,000 float64: two legs per
-event, so the float64 size is set by device memory on an 80 GB card); the W3/W4 bench rows are to time one call of
-that size (`--events`).
+event, so the float64 size is set by device memory on an 80 GB card). The W3 and W4 bench rows without digis (one leg)
+are to time one call of BIRTHS_PER_CALL (`--events`); W4 rows with digis run pairs, PAIRS_PER_CALL.
 """
 import json
 import time
@@ -710,7 +710,8 @@ def run(stops_or_births, seed, *, n=None, digis=True, event_timing=None, positro
 # stage ends a call with a drain (its last lanes run with the device mostly idle), whose cost does not grow with the
 # call, so larger calls cost less per birth. One leg per birth (DIO electrons, RPC electrons without the positron):
 # 500,000 births fit an 80 GB card in both dtypes (float64 device peak about 51 GB, float32 about 33 GB, on DIO and RPC
-# electrons). Pair events carry two legs per call: PAIRS_PER_CALL, whose float64 size is set by device memory.
+# electrons, with the previous call's outputs still held). Pair events (run_batches with positrons runs both legs,
+# with or without digis) carry two legs per call: PAIRS_PER_CALL, whose float64 size is set by device memory.
 BIRTHS_PER_CALL = {"float32": 500_000, "float64": 500_000}
 PAIRS_PER_CALL = {"float32": 500_000, "float64": 150_000}
 
@@ -718,8 +719,8 @@ PAIRS_PER_CALL = {"float32": 500_000, "float64": 150_000}
 def run_batches(births, seed, *, positrons=None, batch=None, **chain_kw):
     """Generator-file births (births_from_starts; W3 DIO, W4 RPC) through run() in calls of `batch` births (default
     BIRTHS_PER_CALL for chain_kw's dtype, float64 as DeviceChain; PAIRS_PER_CALL with positrons). positrons (pair
-    events): the positron births of the same rows, cut at the same rows. Each call has its own seed, SeedSequence([seed, call]), so a call does not repeat
-    another's draws. Yields (first row of the call, run()'s dict) per call; the dicts are those of run(). The sizes
+    events): the positron births of the same rows, cut at the same rows. Each call has its own seed,
+    SeedSequence([seed, call]), so a call does not repeat another's draws. Yields (first row of the call, run()'s dict) per call; the dicts are those of run(). The sizes
     allow one call's device outputs at a time: copy what you keep to the host and drop each dict before taking the
     next (a list of the dicts keeps every call's tracker records on the device). The last call, of n % batch births,
     has a shape of its own and compiles once more."""
