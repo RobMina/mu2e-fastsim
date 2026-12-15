@@ -57,9 +57,11 @@ class StockPhotons:
         """Per step: MakePhotons on the local start/end. Returns (step index, channel, time) of every photon."""
         V = self.R.CLHEP.Hep3Vector
         out_s, out_c, out_t = [], [], []
+        from .photons import step_end_times
+        t0, t1, good = step_end_times(t0, t1, self.cfg)   # NaN end time -> start time (v13_52_00), else skipped
         for i in range(len(bar)):
-            if not (np.isfinite(t0[i]) and np.isfinite(t1[i])):
-                continue  # CrvPhotonGenerator skips steps with a NaN time
+            if not good[i]:
+                continue  # CrvPhotonGenerator skips steps with a NaN time left
             name = sector_names[i]
             sc = self.cfg.sectors[name]
             mk = self.makers[name]

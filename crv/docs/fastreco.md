@@ -7,6 +7,22 @@ JAX, CPU and GPU) and the downstream DQM (the low-PE excess is gone). Against po
 slower on one CPU core and 1.3x (pipelined chain) on one A100 on a 5 k-event sample. Numerical X/time properties remain
 open; see the candidate port and validation ledger (branch `park/tier1b-library`).
 
+**Stock model Offline v13_52_00 (SimJob MDC2025bj), 2026-12:** the waveform, pulse and coincidence ports follow
+Offline v13_52_00 by default ([#2228](https://github.com/Mu2e/Offline/pull/2228),
+[#2163](https://github.com/Mu2e/Offline/pull/2163), [#2073](https://github.com/Mu2e/Offline/pull/2073) /
+[#2186](https://github.com/Mu2e/Offline/pull/2186)):
+`singlePEWaveform_v4.txt` stretched by 0.983 about its peak and scaled by 1.139, 4000 ns long, minVoltage 31 mV, the
+waveform started 3 periods before the first charge and ended 16 periods after the undershoot start of the last charge,
+the MaxChargesWithinTimeWindow cluster prefilter, the template index advanced in lock step; pulse fits with defaultBeta 15 ns and the AFE ringing artifact subtracted with each pulse (off for MC
+made with a template older than v4, as `checkMCwaveform`); the reflected-pulse flag and its finder cut; finder
+timeOffset 30.8 ns and the adjusted start/end times; a NaN CrvStep end time replaced by the start time; SiPM pixel ids
+truncated (already so since v13_40_00). The ADC is clamped before the int16 conversion in every path, as stock since
+[#1956](https://github.com/Mu2e/Offline/pull/1956) (already in v13_41_00; the device path narrowed first). The earlier
+model stays selectable (`waveform.WAVEFORM_V13_41`, `pulsefit.RECO_V13_41`, `coinc.FINDER_V13_41`,
+`RunConfig.offline_model = "v13_41_00"`, reco commands `--offline-model v13_41_00`): the Run 1A (W5/W6) and MDC2020
+deadtime run configurations keep it, because their stock references were made with it. The results below were all
+taken with the earlier model; they are to be redone against v13_52_00 stock tables.
+
 Status: **goals and thresholds agreed 2026-10-16.** First comparisons on existing digis done 2026-10-16 (Results).
 As of 2026-10-22: V-R1 to V-R5 pass, and R1, R2, R3, R4 and R5 are met (R3 and V-R5 at the end of Results); R6 is not
 formally assessed. Newest: the out-of-time background model (last section).

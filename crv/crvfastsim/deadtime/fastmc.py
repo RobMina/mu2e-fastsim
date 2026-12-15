@@ -520,6 +520,10 @@ def main(argv=None):
     env = None if a.design_only else setup(a.rc, approx)
     t_setup = time.perf_counter() - t0
     dsns = _design_setups(a)
+    # the design arm's finder follows the stock model of the run configuration, as the stock arm (setup: rc.finder())
+    from crvfastsim import runconfig
+    from crvfastsim.reco import coinc as C
+    design_finder = C.FINDER_MODELS[runconfig.REGISTRY[a.rc].offline_model]
     dparts = {nm: [] for nm, _ in dsns}
     dtimers = {nm: {} for nm, _ in dsns}
     kept = {nm: 0.0 for nm, _ in dsns}
@@ -559,7 +563,7 @@ def main(argv=None):
             drng = np.random.default_rng(np.random.SeedSequence([a.seed, b0, 1]))   # common draws for every design
             cd, cov = DM.respond(steps, tm, dg, ctx, optics, drng, dcfg, a.chunk,
                                  use_jax=a.design_finder == "jax", timers=dtimers[nm], dtype=fdt,
-                                 searches=ex.get("searches"), pe_fn=ex.get("pe_fn"))
+                                 searches=ex.get("searches"), pe_fn=ex.get("pe_fn"), finder=design_finder)
             if "sw" in ex:
                 DM.swap_step_coverage(steps, ex["sw"], ex["dg0"], ex["step_cov"])
             kept[nm] += cov * float(np.sum(steps["edep"])) if np.isfinite(cov) else 0.0

@@ -199,9 +199,10 @@ class BackgroundModel:
                    bar=z["bar"], sipm=z["sipm"], pe=z["pe"], dt=z["dt"], seq=z["seq"], info=json.loads(str(z["info"])))
 
 
-def merge_pulses(ev, idx, bar, sipm, tm, pe, seq, B):
+def merge_pulses(ev, idx, bar, sipm, tm, pe, seq, B, carry=None):
     """Signal pulses (sorted by event) plus background pulses B -> one table sorted by (event, bar, sipm, time) with
-    idx recomputed per event. Returns the merged arrays and a flag per pulse (True = background)."""
+    idx recomputed per event. Returns the merged arrays and a flag per pulse (True = background). carry: a boolean
+    per signal pulse (the reflected-pulse flag) merged along (B's "reflected", else False) and returned last."""
     ev2 = np.r_[ev, B["ev"]]
     bar2, sipm2 = np.r_[bar, B["bar"]], np.r_[sipm, B["sipm"]]
     tm2, pe2, seq2 = np.r_[tm, B["time"]], np.r_[pe, B["pe"]], np.r_[seq, B["seq"]]
@@ -209,4 +210,7 @@ def merge_pulses(ev, idx, bar, sipm, tm, pe, seq, B):
     o = np.lexsort((tm2, sipm2, bar2, ev2))
     ev2, bar2, sipm2, tm2, pe2, seq2, isbg = ev2[o], bar2[o], sipm2[o], tm2[o], pe2[o], seq2[o], isbg[o]
     idx2 = np.arange(len(ev2)) - np.searchsorted(ev2, ev2)
+    if carry is not None:
+        c2 = np.r_[np.asarray(carry, bool), np.asarray(B.get("reflected", np.zeros(len(B["ev"]), bool)), bool)][o]
+        return ev2, idx2, bar2, sipm2, tm2, pe2, seq2, isbg, c2
     return ev2, idx2, bar2, sipm2, tm2, pe2, seq2, isbg

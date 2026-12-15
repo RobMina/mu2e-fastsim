@@ -133,7 +133,8 @@ def charges(steps, pdg, geom, cond, cfg, rng, *, timing, key=None, tabs=None, pm
     ends = steps[["t0", "t1"]].to_numpy(dtype=float)
     if np.isinf(ends).any():
         raise ValueError("step endpoints must not be infinite")
-    finite = np.isfinite(ends).all(axis=1)
+    t0, t1, finite = PH.step_end_times(ends[:, 0], ends[:, 1], cfg.response)   # NaN end time: CrvPhotonGenerator's rule
+    ends = np.column_stack([t0, t1])
     lo, hi = cfg.window
     folded = _fold(ends + timing.mc_pbtime[ev, None], timing.period)
     a, b = folded.T

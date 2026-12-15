@@ -155,13 +155,15 @@ def run_batch(c, a, b, cond, cfg, geom, ccfg, tabs, pmap, rng, key, T, objective
 
 def run(steps, calib=None, deviation=None, target=1_000_000, jax=False, seed=1, batch_events=2000, counters=None,
         emit=None, objective=False, noise=None, max_passes=1000, time_limit=None, v05=False, knobs=None, background=None,
-        time_shift=None, response_config=None, joint_capture=None):
+        time_shift=None, response_config=None, joint_capture=None, offline_model=None):
     """v05: the crvonly_v05 digitisation settings (one FEB clock phase per event, CRVTime net zero), as reco-vr4eff,
-    for comparisons with the v05 EventNtuples."""
+    for comparisons with the v05 EventNtuples. offline_model: the stock CRV model whose response preset the
+    configuration starts from (response_config.PRESETS; None: the configuration's own "offline_model", else
+    response_v1, the preset of the published endpoints and kits)."""
     from .. import response_config as RC
     if joint_capture is not None and (not objective or max_passes != 1):
         raise ValueError('joint capture requires objective=True and exactly one pass')
-    effective = RC.apply_knobs(RC.parse(response_config), knobs)
+    effective = RC.apply_knobs(RC.parse(response_config, model=offline_model), knobs)
     if v05:
         effective['timing'].update(phase_scope='per_event', timeoffset_mode='zero')
     if noise is not None:
