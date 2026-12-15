@@ -98,7 +98,9 @@
     343.0,
     218.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41",
+  "stale": "mu2e-trig-config v8_15_00 (#198, 9837ada): apr_Hlx_30 runs AprHlx30TCFilter and AprHlx30HSFilter (it ran the apr_Hlx_50 filters); re-measure on a v8_15_00+ menu"
  },
  "apr_Hlx_50": {
   "stock": {
@@ -199,7 +201,8 @@
     343.0,
     218.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "apr_TrkDe_50_D0200": {
   "stock": {
@@ -318,7 +321,8 @@
     453.0,
     264.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "apr_TrkDe_70": {
   "stock": {
@@ -437,7 +441,8 @@
     461.0,
     273.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "apr_TrkDe_70_D0200": {
   "stock": {
@@ -556,7 +561,8 @@
     452.0,
     257.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "apr_TrkDe_75": {
   "stock": {
@@ -675,7 +681,8 @@
     461.0,
     273.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "apr_TrkDe_75_D0200": {
   "stock": {
@@ -794,7 +801,9 @@
     461.0,
     272.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41",
+  "stale": "mu2e-trig-config v8_15_00 (#198, b751a94): apr_TrkDe_75_D0200 runs AprTrkDe75D0200HSFilter (it ran the apr_TrkDe_75 helix filter); re-measure on a v8_15_00+ menu"
  },
  "apr_TrkDe_75m70p": {
   "stock": {
@@ -913,7 +922,8 @@
     461.0,
     273.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "apr_TrkDe_75m70p_D0200": {
   "stock": {
@@ -1032,7 +1042,8 @@
     452.0,
     257.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "apr_TrkDe_80m70p": {
   "stock": {
@@ -1151,7 +1162,8 @@
     461.0,
     273.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "apr_TrkDe_80m70p_D0200": {
   "stock": {
@@ -1270,7 +1282,8 @@
     452.0,
     257.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "apr_TrkUe_80m70p": {
   "stock": {
@@ -1389,7 +1402,9 @@
     461.0,
     273.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41",
+  "stale": "mu2e-trig-config v8_15_00 (#198, fc154ed): AprTrkUe80m70pHSFilter cuts positive helicity at 70 and negative at 80 MeV/c (it was 80 / 70); re-measure on a v8_15_00+ menu"
  },
  "apr_TwoTrkDe_50": {
   "stock": {
@@ -1401,7 +1416,8 @@
     211,
     254
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "apr_TwoTrkDe_80m70p_D0200": {
   "stock": {
@@ -1413,7 +1429,8 @@
     96,
     102
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "apr_proton": {
   "stock": {
@@ -1421,7 +1438,9 @@
     0,
     0
    ]
-  }
+  },
+  "stale": "mu2e-trig-config v8_13_00 (#191): renamed apr_proton_p335 and split into apr_proton_p150 / p250 / p335; the proton paths are not on the device (skipped)",
+  "measured_with": "response_menu_v13_41"
  },
  "mpr_TrkDe_80m70p_D0200": {
   "stock": {
@@ -1438,7 +1457,8 @@
   "ks_basis": {
    "stock": 0.9855030942012377,
    "device_cuts": 0.994556809717527
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "tpr_HlxDe_30p_IPA": {
   "stock": {
@@ -1498,7 +1518,8 @@
     0.0,
     0.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "tpr_HlxDe_30p_IPAPhi": {
   "stock": {
@@ -1558,7 +1579,8 @@
     0.0,
     0.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "tpr_HlxDe_70m50p": {
   "stock": {
@@ -1663,7 +1685,8 @@
     431.0,
     254.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "tpr_HlxUe_50m30p": {
   "stock": {
@@ -1768,7 +1791,8 @@
     456.0,
     268.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "tpr_TrkDe_50_D0200": {
   "stock": {
@@ -1882,7 +1906,8 @@
     453.0,
     264.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "tpr_TrkDe_80m70p": {
   "stock": {
@@ -1996,7 +2021,8 @@
     461.0,
     273.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "tpr_TrkDe_80m70p_D0200": {
   "stock": {
@@ -2110,7 +2136,8 @@
     453.0,
     262.0
    ]
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "cpr_TrkDe_50_D0200": {
   "stock": {
@@ -2127,7 +2154,8 @@
   "ks_basis": {
    "stock": 0.9907741676694746,
    "device_cuts": 0.9978606765610376
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "cpr_TrkDe_70": {
   "stock": {
@@ -2144,7 +2172,8 @@
   "ks_basis": {
    "stock": 0.9910331905781584,
    "device_cuts": 0.9990631691648822
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "cpr_TrkDe_70_D0200": {
   "stock": {
@@ -2161,7 +2190,8 @@
   "ks_basis": {
    "stock": 0.9914255091103966,
    "device_cuts": 0.997588424437299
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "cpr_TrkDe_75": {
   "stock": {
@@ -2178,7 +2208,8 @@
   "ks_basis": {
    "stock": 0.9910247823174816,
    "device_cuts": 0.9983924983255191
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "cpr_TrkDe_75_D0200": {
   "stock": {
@@ -2195,7 +2226,8 @@
   "ks_basis": {
    "stock": 0.9915526950925181,
    "device_cuts": 0.997586484312148
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "cpr_TrkDe_75m70p": {
   "stock": {
@@ -2212,7 +2244,8 @@
   "ks_basis": {
    "stock": 0.9910247823174816,
    "device_cuts": 0.9985264567983925
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "cpr_TrkDe_75m70p_D0200": {
   "stock": {
@@ -2229,7 +2262,8 @@
   "ks_basis": {
    "stock": 0.9915526950925181,
    "device_cuts": 0.997586484312148
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "cpr_TrkDe_80m70p": {
   "stock": {
@@ -2246,7 +2280,8 @@
   "ks_basis": {
    "stock": 0.9891493636972538,
    "device_cuts": 0.9933020763563295
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  },
  "cpr_TrkDe_80m70p_D0200": {
   "stock": {
@@ -2263,6 +2298,7 @@
   "ks_basis": {
    "stock": 0.9899436846339501,
    "device_cuts": 0.9928935371413248
-  }
+  },
+  "measured_with": "response_menu_v13_41"
  }
 }

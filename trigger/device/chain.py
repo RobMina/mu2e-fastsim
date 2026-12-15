@@ -14,7 +14,9 @@ import numpy as np
 from hepsimkernels.device.shapes import tier
 
 import os
+import warnings
 
+from . import response as response_mod
 from . import (aprhelix, calhelix, calo, calogeom, cpr as cprmod, deltafinder as dfmod, helix, hits, kinkal, menu, mpr,
                mva, paths, rhelix, tzcluster,
                simpletc, timecluster)
@@ -133,6 +135,7 @@ class Chain:
         # best time cluster of the path's producer, applied to the path's own device decision (then hs/ks are not used)
         self.response = response or {}
         self.salt = salt
+        self.kalfit = bool(kalfit)               # read when the paths are planned (_kf_path)
         # stage settings, shared between paths that use the same producer
         self.sh = hits.sh_settings(self.mods["TrigMakeSH"])
         self.ph = hits.ph_settings(self.mods["TrigMakePH"])
@@ -186,6 +189,19 @@ class Chain:
                                    "filters": [(t_, lbl, cf) for t_, lbl, cf in o["filters"] if t_ != "PrescaleEvent"]}
             else:
                 self.skipped[name] = ["no TimeClusterFilter with a device time-cluster producer"]
+        self._prune_stages()
+        # response rows measured under another definition of their path (response.stale): recorded, still applied;
+        # paths disabled by their prescale are not reported
+        self.response_stale = {}
+        for name, p in sorted(self.plan.items()):
+            if p["family"] == "disabled":
+                continue
+            why = response_mod.stale(name, self.response.get(name), phys.get(name, []), self.mods)
+            if why:
+                self.response_stale[name] = why
+        if self.response_stale:
+            warnings.warn("trigger response rows measured under another path definition (re-measure): "
+                          + ", ".join(sorted(self.response_stale)))
         # cpr paths: the calo stage (calo.reconstruct, from the batch's packed CaloDigis "cd_*") and CalTimePeakFinder
         self.cpr_tp, self.calo_s = {}, None
         cpr_tc = sorted({p["tc"] for p in self.plan.values() if p["family"] == "cpr"})
@@ -264,16 +280,11 @@ class Chain:
         release = kinkal.release_from_env()
         tabs = None
         for name, p in sorted(self.plan.items()):
-            fam = p.get("family")
-            key = KF_FAMILY_KEY.get(fam)
-            if key is None or not p.get(key) or not p.get("ksf"):
+            if not self._kf_path(p):
                 continue
+            key = KF_FAMILY_KEY[p["family"]]
             ks = [(lbl, fc) for role, lbl, fc in p["filters"] if role == "ks"]
-            if not ks:
-                continue
-            fset = kinkal.filter_settings(ks[0][1], release)
-            if fset["collections"] != [p["ksf"]]:
-                continue
+            fset = kinkal.filter_settings(ks[0][1], release)       # _kf_path: one ks filter, of this collection
             if p["ksf"] not in self.kf:
                 if tabs is None:
                     tabs = kinkal.Fitter.tables(self.cfg, maps, geom, cond, calogeom.build(), BZ0)
@@ -370,7 +381,74 @@ class Chain:
         return out, aux, diag
 
     def _plan_tracker(self, name, p, ps):
-        """Plan entry of a path with a TimeClusterFilter (tpr, apr, cst), or the reason it is skipped."""
+        """Plan entry of a path with a TimeClusterFilter (tpr, apr, cst), or the reason it is skipped. The filter
+        checks run first: a setting the device does not reproduce, or a key it does not know (paths.check), skips the
+        path before any of its stages is set up. A KalSeedFilter the response layer cannot apply
+        (paths.check_ks_response) skips the path unless the kalfit port fits it; the stages only that path read are
+        dropped (_prune_stages)."""
+        # the KinKal v3.9.0 release (Offline v13_41_01) gives an unknown fitdirection no direction cut in the kalfit
+        # port's KalSeedFilter; v13_52_00 (Offline #2208) refuses it
+        old_ks = self.kalfit and kinkal.release_table(kinkal.release_from_env())["kalseedfilter"] == "v13_41_01"
+        for role, lbl, fc in p["filters"]:
+            try:
+                if role == "ks" and old_ks:
+                    paths.check_ks(fc, unknown_direction=True)
+                else:
+                    paths.check(role, fc)
+            except ValueError as e:
+                self.skipped[name] = [f"{lbl}: {e}"]
+                return
+        if p["family"] == "apr" and not self.apr_helix and "proton" not in name:
+            # the approximate apr helices do not model the Run 1A finder options (Offline #2038): an error, not an
+            # approximation of them (user decision); the proton paths are skipped anyway
+            for lbl in self.cfg["physics"].get(name, []):
+                m = self.mods.get(lbl, {})
+                opts = aprhelix.run1a_options(m) if m.get("module_type") == "AgnosticHelixFinder" else {}
+                if opts:
+                    raise ValueError(
+                        f"{name}: {lbl} sets the Run 1A AgnosticHelixFinder options of Offline #2038 "
+                        f"({', '.join(f'{k} {v}' for k, v in sorted(opts.items()))}), which the approximate apr helix "
+                        "finder does not model; run the exact finder: Chain(apr_helix=True, tz=True, deltafinder=True), "
+                        "i.e. run.py decide --apr-helix --tz --deltafinder, the bench with TRIGGER_DEVICE_APR_HELIX=1 "
+                        "TRIGGER_DEVICE_TZ=1 TRIGGER_DEVICE_DELTAFINDER=1, or centuple trigger --exact-apr")
+        self._plan_tracker_layout(name, p, ps)
+        q = self.plan.get(name)
+        if q is None or self._kf_path(q):
+            return
+        for role, lbl, fc in p["filters"]:
+            if role == "ks":
+                try:
+                    paths.check_ks_response(fc)
+                except ValueError as e:
+                    del self.plan[name]
+                    self.skipped[name] = [f"{lbl}: {e}"]
+                    return
+
+    def _kf_path(self, p):
+        """Whether the kalfit option fits the KalSeeds of the planned path p on the device (its KalSeedFilter is then
+        the port, not the response layer)."""
+        key = KF_FAMILY_KEY.get(p.get("family"))
+        if not self.kalfit or key is None or not p.get(key) or not p.get("ksf"):
+            return False
+        ks = [fc for role, _, fc in p["filters"] if role == "ks"]
+        if not ks:
+            return False
+        # with kalfit on, a KalSeedFilter the port cannot read is an error, as in the kalfit setup (not a silent
+        # fallback to the response layer)
+        return kinkal.filter_settings(ks[0], kinkal.release_from_env())["collections"] == [p["ksf"]]
+
+    def _prune_stages(self):
+        """Drop the stage settings that no planned path reads (a path skipped after its layout was set up), so the
+        device stages run only for planned paths."""
+        used = lambda key: {p.get(key) for p in self.plan.values()}
+        self.ahfs = {k: v for k, v in self.ahfs.items() if k in used("ahf")}
+        self.rhfs = {k: v for k, v in self.rhfs.items() if k in used("rhf")}
+        self.chfs = {k: v for k, v in self.chfs.items() if k in used("chf")}
+        self.mprs = {k: v for k, v in self.mprs.items() if k in used("mpr")}
+        cst = {p["tc"] for p in self.plan.values() if p["family"] == "cst"}
+        self.stc = {k: v for k, v in self.stc.items() if k in cst}
+
+    def _plan_tracker_layout(self, name, p, ps):
         phys = self.cfg["physics"]
         if p["family"] == "cst":
             if p["unsupported"]:                 # cst_CosmicTrackSeed: LineFinder + CosmicSeedFilter, not on the device yet
@@ -412,8 +490,13 @@ class Chain:
         hel = next((lbl for lbl in labels if self.mods.get(lbl, {}).get("module_type") in HELIX_TYPES), None)
         has_hs = any(role == "hs" for role, _, _ in p["filters"])
         if (has_hs and hel is None) or "proton" in name or p["unsupported"] or p["min_helices"] > 1:
-            self.skipped[name] = p["unsupported"] or ["proton, multi-helix finder or minNHelices > 1"]
-            return                               # e.g. MultiHelixFilter (several helices per cluster): not on the device
+            # e.g. MultiHelixFilter (several helices per cluster): not on the device; the proton paths (apr_proton,
+            # since mu2e-trig-config v8_13_00 apr_proton_p150 / p250 / p335): TrigAprProtonHelixFinder on the TZ
+            # proton clusters is not ported
+            self.skipped[name] = p["unsupported"] or (
+                ["proton path: the proton helix finder (TrigAprProtonHelixFinder) is not on the device"]
+                if "proton" in name else ["no helix finder for the HelixFilter, or minNHelices > 1"])
+            return
         chf = None
         if p["family"] == "cpr":                 # CalHelixFinder + MergeHelices (calhelix.py)
             chf = next((lbl for lbl in labels if self.mods.get(lbl, {}).get("module_type") == "MergeHelices"), None)
@@ -676,7 +759,7 @@ class Chain:
         for name, p in sorted(self.plan.items()):
             k = self.draw_index.get(name)              # None for the families without draws
             ok = batch["valid_event"] & paths.prescale_pass(ev, batch["spill"], p["ps"])
-            if p["family"] in ("disabled", "digi", "lumi"):
+            if p["family"] in ("disabled", "digi", "lumi", "prescale"):
                 for role, lbl, fc in p["filters"]:
                     if role == "DigiFilter":
                         ok = ok & paths.digi_pass(nsd, fc)

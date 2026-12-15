@@ -20,6 +20,11 @@ wave="$R/offline_cache/v13_39_00/Offline/CRVResponse/data/singlePEWaveform_v3.tx
 if test ! -s "$wave"; then
  F mu2e.opensciencegrid.org /Musings/Offline/v13_39_00/Offline/CRVResponse/data/singlePEWaveform_v3.txt "$wave"
 fi
+# the Offline v13_52_00 (SimJob MDC2025bj) template, the default; first released in v13_52_00, next to v3 in the same tree
+wave4="$R/offline_cache/v13_39_00/Offline/CRVResponse/data/singlePEWaveform_v4.txt"
+if test ! -s "$wave4"; then
+ F mu2e.opensciencegrid.org /Musings/Offline/v13_52_00/Offline/CRVResponse/data/singlePEWaveform_v4.txt "$wave4"
+fi
 sha256sum "$L"/* > "$R/${CRV_TIER1B_LABEL}_optics.sha256"
 inputs=()
 for shard in ${CRV_TIER1B_CHAIN_SHARDS:-22}; do

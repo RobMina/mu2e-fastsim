@@ -37,8 +37,8 @@ ls -la $L | grep -v ready; echo "md5 $(md5sum $L/$NAME | cut -c1-32)"
 IN=$L/$NAME
 sec() { echo; echo "==== $*"; }
 sec "V-R3 coincidences: JAX on the A100 | JAX CPU control in parallel"
-A python -m crvfastsim reco-vr3 $IN --jax --outdir $OR/vr3_gpu > $O/vr3_gpu.txt 2>&1 & a=$!
-A env JAX_PLATFORMS=cpu python -m crvfastsim reco-vr3 $IN --jax --outdir $OR/vr3_cpu > $O/vr3_cpu.txt 2>&1 & c=$!
+A python -m crvfastsim reco-vr3 $IN --jax --ignore-secondary-pulses true --outdir $OR/vr3_gpu > $O/vr3_gpu.txt 2>&1 & a=$!
+A env JAX_PLATFORMS=cpu python -m crvfastsim reco-vr3 $IN --jax --ignore-secondary-pulses true --outdir $OR/vr3_cpu > $O/vr3_cpu.txt 2>&1 & c=$!
 wait $a
 sec "V-R2 pulses: JAX on the A100"
 A python -m crvfastsim reco-vr2jax $IN --length 36 --rounds 3 --outdir $OR/vr2_gpu > $O/vr2_gpu.txt 2>&1

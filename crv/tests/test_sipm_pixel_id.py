@@ -62,8 +62,13 @@ def test_run_configurations_follow_their_stock_release():
     assert runconfig.get("run1a_v01").chain_config().sipm.pixel_id == "truncate"   # stock reference v13_41_00
     assert runconfig.get("run1b_v01").chain_config().sipm.pixel_id == "truncate"
     assert runconfig.get("run1a_v01", window="offspill").chain_config().sipm.pixel_id == "truncate"
-    assert runconfig.get("extracted_v04").chain_config().sipm.pixel_id == "lrint"
-    assert runconfig.get("run2_v10").chain_config().sipm.pixel_id == "lrint"
+    # the Offline v13_52_00 (SimJob MDC2025bj) model truncates; run2_v09 keeps its MDC2020 reference's rounding
+    assert runconfig.get("extracted_v04").chain_config().sipm.pixel_id == "truncate"
+    assert runconfig.get("run2_v10").chain_config().sipm.pixel_id == "truncate"
+    assert runconfig.get("run2_v09").chain_config().sipm.pixel_id == "lrint"
+    with pytest.raises(ValueError, match="truncates"):
+        dataclasses.replace(runconfig.get("extracted_v04"), sipm_pixel_id="lrint")
+    assert dataclasses.replace(runconfig.get("run2_v09"), offline_model="v13_41_00").pixel_id() == "lrint"
     assert sipm.SiPMConfig().pixel_id == "lrint"
     # everything else in the SiPM configuration is the default one
     a = dataclasses.replace(runconfig.get("run1a_v01").chain_config().sipm, pixel_id="lrint")

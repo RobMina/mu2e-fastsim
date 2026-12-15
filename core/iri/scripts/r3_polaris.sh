@@ -1,7 +1,8 @@
 #!/bin/bash
 # R3 on one Polaris node: cached MDC2025as CrvSteps (Eagle r3_inputs, staged by stage_r3_eagle.sh) replayed through the
 # fused device response, waveforms, reco and the crvresponse objective, one reco-r3 process per A100, then the node merge.
-# usage (make_inline_job.py --args): r3_polaris.sh [TARGET] [extra reco-r3 args ...]   (e.g. --v05 --knob cross_talk=0.06)
+# usage (make_inline_job.py --args): r3_polaris.sh [TARGET] [extra reco-r3 args ...]   (--args cannot pass values that
+# start with "-", such as --v05: put those in the script or the template)
 #   TARGET: events with CRV steps for the node (default 1000000, split over the 4 GPUs); extras default "--v05".
 # Lookup tables come from CVMFS into /local/scratch and are deleted on exit. Outputs: $M2FS_EAGLE/r3/<time>_<jobid>/.
 # R3_KNOBFILE (env, a file on Eagle): one line per GPU of reco-r3 --knob values (empty line = nominal); each GPU then

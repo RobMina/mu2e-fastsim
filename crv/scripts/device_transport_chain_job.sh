@@ -16,5 +16,8 @@ done
 mkdir -p "$CRV_DEVICE_ROOT/offline_cache/v13_39_00/Offline/CRVResponse/data"
 F mu2e.opensciencegrid.org /Musings/Offline/v13_39_00/Offline/CRVResponse/data/singlePEWaveform_v3.txt \
   "$CRV_DEVICE_ROOT/offline_cache/v13_39_00/Offline/CRVResponse/data/singlePEWaveform_v3.txt"
+# the Offline v13_52_00 (SimJob MDC2025bj) template, the default; first released in v13_52_00, next to v3 in the same tree
+F mu2e.opensciencegrid.org /Musings/Offline/v13_52_00/Offline/CRVResponse/data/singlePEWaveform_v4.txt \
+  "$CRV_DEVICE_ROOT/offline_cache/v13_39_00/Offline/CRVResponse/data/singlePEWaveform_v4.txt"
 sha256sum "$L"/* > "$CRV_DEVICE_ROOT/${CRV_DEVICE_LABEL:?}_optics.sha256"
 bash "$CODE/crv/scripts/device_transport_uva.sh" chain

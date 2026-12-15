@@ -12,8 +12,8 @@ and lumi-stream paths) of the production menu, from StrawDigis to per-path decis
 | time clusters (apr) | `TZClusterFinder` (TrigTZClusterFinder) | port with the stock arithmetic (`tzcluster.py`); opt-in (off: the TimeClusterFinder port with TZ's `clusterThresh`) | on: equal to stock in every event; off: approximation; see [apr time clusters](#time-clusters-of-the-apr-paths-tzclusterfinder) |
 | helices | `RobustHelixFinder` (tpr), `AgnosticHelixFinder` (apr) | compact fit with the stock per-face hit selection and chi2 definitions (`helix.py`); the hit ratio over `HelixTool`'s nominal face z, with its straw live fraction given a TrackerStatus table (see [Hit ratio](#hit-ratio-and-trackerstatus)) | approximation |
 | helices (tpr) | `RobustHelixFinder` + `MergeHelices` (TrigHelixFinder(Ue), TrigHelixMergerDe / Ue) | port with the stock arithmetic (`rhelix.py`); opt-in (`Chain(tpr_helix=True)`, off: the compact fit) | on: equal to stock given the stock time clusters; see [tpr helices](#helices-of-the-tpr-paths-robusthelixfinder) |
-| helices (apr) | `AgnosticHelixFinder` (TrigAprHelixFinder) + `MergeHelices` | port with the stock arithmetic (`aprhelix.py`); opt-in with `tz=True` (`apr_helix=True`) | equal to stock given its inputs; see [apr helices](#helices-of-the-apr-paths-agnostichelixfinder) |
-| helix cuts | `HelixFilter` | same cuts, incl. the D0-phi prescale counter on the host | exact given the helix |
+| helices (apr) | `AgnosticHelixFinder` (TrigAprHelixFinder) + `MergeHelices` | port with the stock arithmetic (`aprhelix.py`); opt-in with `tz=True` (`apr_helix=True`) | default options: equal to stock given its inputs; Run 1A options (Offline #2038): equal to the transcription, the stock comparison is pending; see [apr helices](#helices-of-the-apr-paths-agnostichelixfinder) |
+| helix cuts | `HelixFilter` | same cuts, incl. the D0-phi prescale counter on the host; a cut it does not apply is an error | exact given the helix |
 | track fit + cuts | `KalSeedFit` + `KalSeedFilter` | response layer: the filter's cuts on helix quantities and a pass probability per path and process from development shards (shipped, `data/`) | statistical |
 | track fit + cuts (kalfit) | `LoopHelixFit` (TrigKSFDe, TrigAprKSF, TrigAprUeKSF, TrigCalSeedFitDe, TrigMprKSFDe) + `KalSeedFilter` | port with the stock arithmetic (`kinkal.py`; transcription `tests/kinkal_reference.py`); opt-in (`Chain(kalfit=True)`) on the paths whose helices come from an exact port | the KalSeeds equal to stock given their inputs; see [track fits](#track-fits-loophelixfit-and-kalseedfilter) |
 | prescale | `PrescaleEvent` | event number modulo the factor; a mode the module does not configure rejects (`apr_proton`) | exact |
@@ -28,8 +28,22 @@ and lumi-stream paths) of the production menu, from StrawDigis to per-path decis
 Not evaluated on the device: `cst_CosmicTrackSeed` (`LineFinder` + `CosmicSeedFilter`), paths with
 `MultiHelixFilter` or `minNHelices > 1`. `apr_TC_calo` needs the TZClusterFinder port (`Chain(tz=True)`); without it the
 path is always false. The apr helices are exact with `Chain(tz=True, apr_helix=True)`; without it they are the
-compact approximation. The tpr paths are exact up to the HelixFilter with `Chain(tc_calo=True, tpr_helix=True)` (and
+compact approximation, which a menu with the Run 1A finder options refuses (an error; see
+[apr helices](#helices-of-the-apr-paths-agnostichelixfinder)). The tpr paths are exact up to the HelixFilter with
+`Chain(tc_calo=True, tpr_helix=True)` (and
 `deltafinder=True`).
+
+A filter setting the device does not reproduce, or a filter key it does not know (the filter configurations of Offline
+v13_52_00, SimJob MDC2025bj), is an error, not a silent pass (`paths.check`): the chain skips the path when it plans
+it, before any of its stages is set up, and records the reason in `skipped`. This covers the HelixFilter eDepAvg, mass
+and slope-significance cuts in a configured cut set (Offline #2055 / #2057), `requireCaloCluster` or another
+`helixFitFlag` there, the TimeClusterFilter plane cuts, a KalSeedFilter `fitdirection` other than `downstream` /
+`upstream` (Offline #2208), and the KalSeedFilter settings the response layer cannot apply on the paths it serves
+(`minNTrks` other than 1, a cut set without `fitdirection` or `fitparticle`, `requireCaloCluster`). The framework keys
+(`module_type`, and `module_label`, which `config_dumper -P` writes in every module table of a replay menu) are
+accepted by every check (`menu.FRAMEWORK_KEYS`). A filter module the device does not evaluate in a path
+(`MultiHelixFilter`, `StrawHitFilter`, `RandomEventPrescale` of Offline #2210), or a second `PrescaleEvent`, makes the
+path unsupported; a path of a `PrescaleEvent` alone (`minBias_unbiased`) is evaluated.
 
 ### Background flags (DeltaFinder)
 
@@ -374,8 +388,8 @@ time clusters (`tz=False`); with `tz=True` they have not been measured again.
 ### Helices of the apr paths (AgnosticHelixFinder)
 
 With `Chain(tz=True, apr_helix=True)` (`apr_helix` needs `tz`) the apr paths take their helices from `aprhelix.py`,
-the port of `AgnosticHelixFinder` (Offline v13_41_01, CalPatRec; the menu's `TrigAprHelixFinder`, on the TZ electron
-clusters), followed by `MergeHelices` (`TrigAprHelixMerger`); `HelixFilter` reads the merged seeds through `HelixTool`
+the port of `AgnosticHelixFinder` (Offline v13_52_00, SimJob MDC2025bj, CalPatRec; the menu's `TrigAprHelixFinder`,
+on the TZ electron clusters), followed by `MergeHelices` (`TrigAprHelixMerger`); `HelixFilter` reads the merged seeds through `HelixTool`
 as for the cpr paths. Per time cluster the port runs the stock search: the hits laid out as `tcHitsFill` leaves them
 (the stopping target at z = FLT_MAX, the calorimeter cluster, then the cluster's hits sorted by z with libstdc++'s
 `std::sort`, its heap-sort fallback included), the triplet loops with their break / continue rules, the seed circle
@@ -390,7 +404,32 @@ time cluster has a calorimeter cluster over an overlapping one without (`UseCalo
 
 Fixed capacities, flagged in `<path>:ahoverflow` (bits in `aprhelix.py`): 192 hits per time cluster, 16 accepted
 phi-z lines per triplet, 4 saved seeds per time cluster, 8 seeds per event. The proton finder
-(`TrigAprProtonHelixFinder`) is not ported; the proton paths are skipped.
+(`TrigAprProtonHelixFinder`) is not ported; the proton paths (`apr_proton`, since mu2e-trig-config v8_13_00
+`apr_proton_p150` / `p250` / `p335`) are skipped.
+
+**Run 1A options (Offline #2038).** The finder's options of Offline v13_42_00 are ported in both the transcription and
+the port, both precisions: `maxHelixCandidates` (keep up to K candidate helices of a search, the hit state of each,
+and save the one with the most straw hits, then the lowest circle + phi-z chi2/dof), `acceptHelixStrawHits` (save a
+candidate with that many straw hits at once), `targetRefitSigma` (refit a candidate whose |d0| exceeds it with the
+stopping-target constraint, `targetRefitPhiWindow`, and the phi-z scan over `targetRefitDphiDzBins` slopes; the refit
+replaces the candidate when it keeps the hit and viability cuts and at least its straw hits) and `minAliasGap` (the
+2-pi alias test after the hit recovery). Their defaults (1, 0, 0, 0.5, 100, 0) reproduce the earlier finder; the
+mu2e-trig-config v8_16_00 Run 1A menu (`run1a.fcl`) sets `maxHelixCandidates` 3, `acceptHelixStrawHits` 20 and
+`targetRefitSigma` 100 (with `maxSeedLineGap` 600, `maxNHitsRatio` 3, `minNHelixStrawHits` 8, `minNHelixComboHits`
+6, `minSeedCircleHits` 5, `minFinalSeedHits` 5, `segMultiplier` 2, `maxSegmentChi2` 4, `maxPhiZResidual` 3). A
+finder key the port does not know, or a setting it does not reproduce, is an error. The approximate apr helices
+(`apr_helix=False`) do not model these options, so a menu whose apr helix finder sets them is an error when the chain
+plans its paths: run the exact finder, `Chain(apr_helix=True, tz=True, deltafinder=True)` (`aprhelix.run1a_options`
+names the options found and the entry-point options that select the exact finder: `run.py decide --apr-helix --tz --deltafinder`, the bench's `TRIGGER_DEVICE_APR_HELIX=1 TRIGGER_DEVICE_TZ=1 TRIGGER_DEVICE_DELTAFINDER=1`, `centuple trigger --exact-apr`). Response rows for the approximate helices under Run 1A are not provided.
+
+With K > 1 the finder carries K copies of the per-hit state per time cluster; the diagnostics count the helices the
+alias test changed (`nalias`), the candidate selections (`nfin`) and the target refits taken (`nrefit`). The stock
+comparisons below were made with the default options (the v13_41 menus); the Run 1A options are checked against the
+transcription only, the alias shift on constructed time clusters whose phi-z windings after a z gap are one turn off.
+
+**Scenario.** fastsim's default scenario follows Offline's default, Run 1A (the Run 1A settings of mu2e-trig-config
+v8_16_00, `core/conditions/run1a.fcl`); Run 2 stays selectable through the documented scenario configuration of
+mu2e-trig-config (`core/conditions/run2.fcl`). The device reads whichever menu the replay carries.
 
 Against the stored stock seeds (1,500 CE and 1,500 cosmic events, stock TZ clusters as input; every field and hit
 list equal): the transcription equals stock on 969 / 969 (CE) and 804 / 804 (cosmic) finder seeds, the port equals
@@ -563,6 +602,23 @@ decisions used without the table.
 Development runs (inputs of `response`, `response-binned` and trigcal) use `--response none`; `response` and
 `response-binned` refuse a decide output with a response layer.
 
+**Stale rows.** Every shipped row names the menu it was measured with (`measured_with`): `data/response_menu_v13_41.json`
+holds the module tables of the rows' paths in the stock replays of the Offline v13_41 production digis. The chain
+compares that record with the path in the menu it runs (`response.stale`): a module of another label, or any setting
+that differs (filter cuts, finder, hit and fit settings; not collection tags, labels or diagnostics), is reported. It
+still applies the row, warns, and lists the paths in `response_stale` (also in the decide output); paths disabled by
+their prescale are not reported. Known changes are noted in the rows (`stale`): `apr_Hlx_30` (now its own AprHlx30
+time-cluster and helix filters, it ran the apr_Hlx_50 ones), `apr_TrkDe_75_D0200` (its own helix filter) and
+`apr_TrkUe_80m70p` (helicity cuts swapped: 70 MeV/c positive, 80 negative), mu2e-trig-config #198; `apr_proton` (split
+into `apr_proton_p150` / `p250` / `p335`, #191; not on the device). A Run 1A menu (finder options of Offline #2038,
+time-cluster straw-hit minima of 10 instead of 15) is reported for every apr path. A row built by `response-binned`
+drops the record.
+
+Re-measurement is pending (phase 2), from stock replays of mu2e-trig-config v8_16_00 at the Run 1A default conditions
+(MDC2025bj, Sim_best v2_0), and Run 2 rows for the Run 2 scenario: `apr_Hlx_30`, `apr_TrkDe_75_D0200`,
+`apr_TrkUe_80m70p`, and every other row `response_stale` reports for the menu in use (under Run 1A, every apr row).
+Until then the shipped rows are applied with the warning.
+
 ```bash
 # development shards: device decisions, then the response layer from the stock replay of the same shards
 python3 -m trigger.device.run decide --dump dev/*/trgdump.root --menu replay.fcl --tc-mva TimeCluster.weights.xml \
@@ -620,7 +676,7 @@ stock replay in float64 and 0.96–0.99 in float32 (±0.027), against 1.04–1.3
 fit, so they fire on the same events as tpr; in stock they partly fire on others.
 
 Inputs: `trgdump.root` from `StrawHitTableDumper` (tracker package) run in the replay job on the trigger's own
-collections (`StrawHitTag: TrigMakeSH`, `PanelHitTag: TrigMakePH`, tree `trigph` (`--tree` for another name)), which also gives the stock hits for
+collections (`StrawHitTag: TrigMakeSH`, `PanelHitTag: TrigMakePH`, tree `trigph` (`--tree` or `TRIGGER_DEVICE_TREE` for another name)), which also gives the stock hits for
 `--check-hits`; `replay.fcl`, `manifest.json` and `inventory.json` from `trigger/replay.py`; the `TimeCluster.weights.xml`
 MLP from Offline `TrkPatRec/data`. Timing: `trigger/device/bench.py` with `mu2efastsim.bench`.
 

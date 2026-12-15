@@ -14,6 +14,7 @@ Each repository's ``tests/conftest.py`` imports these hooks, so one test process
   weekly scheduled CI run passes ``--runweekly -m weekly``.
 
 Tiers: per PR (no option), nightly (``--runslow``: per-PR + slow), weekly (``--runweekly -m weekly``).
+- ``jax_enable_x64`` is set back after every test (``_JaxX64Guard``), so no test depends on the order the tests run in.
 - ``XLA_PYTHON_CLIENT_PREALLOCATE`` defaults to false, so a test run on a GPU host does not reserve most of the card.
 - ``MU2EFS_DEVICE_FLOAT`` defaults to float64: the suites check exact device-versus-NumPy parity, which holds in float64
   only. The float32 production default has its own tests (float32 subprocesses); ``MU2EFS_DEVICE_FLOAT=float32`` runs a
@@ -37,9 +38,39 @@ if "mu2efastsim.precision" in sys.modules and sys.modules["mu2efastsim.precision
     raise RuntimeError("mu2efastsim.precision was imported before the test hooks; import mu2efastsim.testing first")
 
 
+import pytest  # noqa: E402
 from hepsimlib.testing import sitepaths as _sp  # noqa: E402  (after the environment defaults above)
 from hepsimlib.testing.pytest_plugin import (pytest_addoption, pytest_collection_modifyitems,  # noqa: E402,F401
-                                             pytest_configure, release_jax_caches as _release_jax_caches)
+                                             release_jax_caches as _release_jax_caches)
+from hepsimlib.testing.pytest_plugin import pytest_configure as _hepsimlib_configure  # noqa: E402
+
+_X64_GUARD = "mu2efastsim-jax-x64-guard"
+
+
+class _JaxX64Guard:
+    """Plugin with one autouse fixture: after every test, ``jax_enable_x64`` is set back to its value before the test.
+
+    Many tests switch x64 for their precision parameter (``jax.config.update("jax_enable_x64", ...)``) without
+    switching it back, so a later test in the same process would run with that setting: the result then depended on
+    which tests ran before it in the process (the file order, the shard, the pytest-xdist worker). With the guard every
+    test starts from the setting the higher-scoped fixtures and module imports left. Nothing is done when JAX was not
+    imported before the test, so the no-JAX jobs are unaffected.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _restore_jax_x64(self):
+        jax = sys.modules.get("jax")
+        before = bool(jax.config.jax_enable_x64) if jax is not None else None
+        yield
+        if before is not None and bool(jax.config.jax_enable_x64) != before:
+            jax.config.update("jax_enable_x64", before)
+
+
+def pytest_configure(config):
+    """hep-simlib's hook (markers) and the x64 guard above (registered once per session)."""
+    _hepsimlib_configure(config)
+    if not config.pluginmanager.has_plugin(_X64_GUARD):
+        config.pluginmanager.register(_JaxX64Guard(), _X64_GUARD)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
