@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax, random
 
+from hepsimkernels.device import pulses
 from hepsimkernels.device.rng import gamma_kept, gamma_one as _gamma_one
 from trkfastsim import devfloat as df
 from trkfastsim.digi import digitize as reference
@@ -272,28 +273,16 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
         cmp = L["t"] <= tlim[:, None] if inclusive else L["t"] < tlim[:, None]
         return jnp.sum(L["valid"] & cmp, axis=1).astype(jnp.int32)
 
+    pulse_impl = pulses.default_impl()   # MU2EFS_PULSE_KERNEL: xla (default) or pallas (the Triton kernel)
+
     def volt_lanes(L, tq, path="thresh", cmin=None, lattice=None, lattice_origin=None, lattice_offset=0):
-        t, tr, dk, aa, bb, sc, valid = (L[k] for k in ("t", "tr", "dk", "aa", "bb", "sc", "valid"))
-        tq = tq.reshape(t.shape[0], -1)
-        T = tables[path]
-        if lattice is None:
-            u = ((tq[:, None, :] - t[:, :, None]) * sr + rb / 2.).astype(jnp.float32)
-            ix = jnp.clip(u, 0, rb - 1).astype(jnp.int32)
-            ir = jnp.clip(u - (tr * sr).astype(jnp.float32)[:, :, None], 0, rb - 1).astype(jnp.int32)
-        else:
-            origin = tq[:, 0] if lattice_origin is None else lattice_origin
-            u = (origin[:, None] - t) * sr + rb / 2.
-            stride = (jnp.arange(tq.shape[1]) + lattice_offset) * lattice
-            ix = jnp.clip(jnp.floor(u)[:, :, None] + stride, 0, rb - 1).astype(jnp.int32)
-            ir = jnp.clip(jnp.floor(u - tr * sr)[:, :, None] + stride, 0, rb - 1).astype(jnp.int32)
-        k = dk[:, :, None]
-        v = aa[:, :, None] * (T[k, ix] + sc[:, :, None] * T[k, ir]) + bb[:, :, None] * (T[k + 1, ix] + sc[:, :, None] * T[k + 1, ir])
-        ok = valid[:, :, None] & (t[:, :, None] - LB < tq[:, None, :])
-        if cmin is not None:
-            ok &= (ci >= cmin[:, None])[:, :, None]
-        v = jnp.sum(jnp.where(ok, v, 0).astype(df.FLOAT), axis=1)
-        v *= (L["dv_a"] if path == "adc" else L["dv_t"])[:, None]
-        return v
+        """Voltage of each lane's clusters (and their reflections) at the query times tq: the response-table sum of
+        hepsimkernels.device.pulses.pulse_sum (the XLA form is this function's former body, op for op)."""
+        t = L["t"]
+        return pulses.pulse_sum(t, L["tr"], L["dk"], L["aa"], L["bb"], L["sc"], L["valid"], tq.reshape(t.shape[0], -1),
+                                L["dv_a"] if path == "adc" else L["dv_t"], tables[path], rate=sr, bins=rb, lookback=LB,
+                                first=cmin, lattice=lattice, origin=lattice_origin, offset=lattice_offset,
+                                dtype=df.FLOAT, impl=pulse_impl)
 
     ntiles = padded_steps // _c("SATURATION_TILE")
 
