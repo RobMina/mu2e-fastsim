@@ -27,6 +27,12 @@ E[PE] is the mean of the PE (the expected chain's output). The correction is par
 parameters and m enter through it), so the likelihood, its gradient and the Fisher errors carry its dependence on
 sigma_0, the excess noise and the light model; ``jensen=False`` puts mu_q at m.
 
+``reml=True`` (default) adds the Cox-Reid adjustment for the per-channel gains and offsets, 1/2 log det of their
+information (approximated per channel by its seen rows), to the NLL. They are incidental parameters with a handful of
+crossings each, so the unadjusted widths come out low by about (channels / seen rows) in variance; with the mean match
+that bias moves the mean log gain and so the light yield (closure toys on a KPP run: the yield pulled -2 sigma). The
+adjusted likelihood is also the one the Fisher errors come from.
+
 The light yield's error is the mean-gain error over the mean of d log E[PE] / d log yield (``J_yield``): exact when
 the SiPMs do not saturate (J_yield = 1), approximate under uneven saturation, where the yield is not exactly
 degenerate with the mean gain. The reported attenuation and speed are those of the first fitted bar's base ratio and
@@ -192,7 +198,39 @@ def _eta(theta, d, nchan):
 
 def _rows(eta, d, ref):
     """Per-crossing NLL terms and their gradient in the row predictors (m, mu_t, log sigma_0, log sigma_t, walk,
-    excess): ``ex_response._rows`` with the log-normal mean match mu_q = m - sigma_q^2(m) / 2 when ``d["jensen"]``."""
+    excess): ``ex_response._rows`` with the log-normal mean match mu_q = m - sigma_q^2(m) / 2 when ``d["jensen"]``,
+    plus the Cox-Reid adjustment for the per-channel gains and offsets when ``d["reml_w"]`` is set
+    (:func:`_reml_weights`)."""
+    terms, grad = _rows_unadjusted(eta, d, ref)
+    w = d.get("reml_w")
+    if w is None:
+        return terms, grad
+    # + 1/2 log det j_c per channel, j_c ~ (seen rows) x Sigma^-1 with det Sigma = sigma_q^2 sigma_t^2 (the walk
+    # shears time on log PE and leaves the determinant): -w (log sigma_q + log sigma_t) per seen row
+    m, _, ls0, lst, _, excess = eta.T
+    lsq, v = XR._charge_width(m, ls0, excess)
+    em = np.exp(-m)
+    grad = grad.copy()
+    grad[:, 0] += w * excess * em / (2 * v)
+    grad[:, 2] -= w * np.exp(2 * ls0) / v
+    grad[:, 3] -= w
+    grad[:, 5] -= w * em / (2 * v)
+    return terms - w * (lsq + lst), grad
+
+
+def _reml_weights(d, nchan):
+    """Per-row weights of the Cox-Reid adjustment: 1 / (seen rows of the channel) on seen rows, 0 elsewhere, so each
+    channel with a seen pulse contributes one -(log sigma_q + log sigma_t). The per-channel gain and offset are
+    incidental parameters (a handful of crossings each); without the adjustment the widths come out low by about
+    (channels / seen rows) in variance (Neyman-Scott), and with the log-normal mean match that bias moves the mean
+    log gain, hence the light yield. For uncensored Gaussian rows it is REML; for censored rows the information on
+    the gain is approximated by the seen rows' (its width dependence is the same to leading order)."""
+    seen = np.asarray(d["seen"], bool)
+    n = np.bincount(d["index"][seen], minlength=nchan)
+    return np.where(seen, 1.0 / np.maximum(n[d["index"]], 1), 0.0)
+
+
+def _rows_unadjusted(eta, d, ref):
     if not d["jensen"]:
         return XR._rows(eta, d, ref)
     m, mu_t, ls0, lst, walk, excess = eta.T
@@ -286,7 +324,7 @@ def _inner(theta, free, d, nchan, ref):
 # ---------------------------------------------------------------------------------------------------------------
 # Fit
 
-def fit(obs, forward, *, jensen=True, walk=True, excess_noise="fit", max_outer=15, tol=1e-3):
+def fit(obs, forward, *, jensen=True, reml=True, walk=True, excess_noise="fit", max_outer=15, tol=1e-3):
     """Fit the expected-mode EX response to the eligible observation rows of ``forward`` (``ExpectedForward`` built on
     them). Returns a candidate report (dict): ``phi`` and the physical photon-yield scale, attenuation and speed ratios
     of the fitted bars with Fisher errors and their covariance, the nuisance parameters in ``ex_response``'s gauge,
@@ -303,6 +341,8 @@ def fit(obs, forward, *, jensen=True, walk=True, excess_noise="fit", max_outer=1
     channels, d = XR._design(obs_rows, None)
     d["jensen"] = bool(jensen)
     nchan = len(channels)
+    if reml:
+        d["reml_w"] = _reml_weights(d, nchan)
     keep = np.flatnonzero(usable)
     ref = float(np.median(d["lpe"][d["seen"]]))
 
@@ -368,11 +408,11 @@ def fit(obs, forward, *, jensen=True, walk=True, excess_noise="fit", max_outer=1
         last = history[-1]["max_step_over_error"]
         raise RuntimeError(f"expected-mode EX fit: not converged in {max_outer} outer iterations (last step "
                            f"{last:.3g} standard errors, tol {tol})")
-    return _report(phi, theta, cov, free_now, at_bound, channels, ref, d, forward, history, converged, jensen,
+    return _report(phi, theta, cov, free_now, at_bound, channels, ref, d, forward, history, converged, jensen, reml,
                    n_eligible=len(keep), n_seen=int(d["seen"].sum()), n_dropped=int((~usable).sum()))
 
 
-def _report(phi, theta, cov, free, at_bound, channels, ref, d, forward, history, converged, jensen, **counts):
+def _report(phi, theta, cov, free, at_bound, channels, ref, d, forward, history, converged, jensen, reml, **counts):
     nchan = len(channels)
     T = mean_gauge_matrix(NG, nchan, 2)
     c = T @ cov @ T.T
@@ -396,7 +436,7 @@ def _report(phi, theta, cov, free, at_bound, channels, ref, d, forward, history,
     g, o = theta[NG:NG + nchan], theta[NG + nchan:]
     return dict(
         schema=SCHEMA, candidate_only=True, converged=bool(converged), outer_iterations=len(history),
-        jensen=bool(jensen), interpolation=forward.response.interpolation, dtype=str(forward.dtype),
+        jensen=bool(jensen), reml=bool(reml), interpolation=forward.response.interpolation, dtype=str(forward.dtype),
         phi=dict(zip(PHI, map(float, phi))), phi_errors=dict(zip(PHI, map(float, se_phi))),
         phi_covariance=cphi.tolist(),
         photon_yield_scale=float(p.photon_yield_scale), photon_yield_scale_error=float(p.photon_yield_scale * se_phi[0]),
@@ -427,6 +467,8 @@ def main(argv=None):
     parser.add_argument("--p-mu", type=float, default=NOMINAL_P_MU, help="muon momentum for dE/dx and beta [MeV/c]")
     parser.add_argument("--interpolation", default="linear", choices=("linear", "nearest"))
     parser.add_argument("--no-jensen", action="store_true", help="mu_q at log E[PE] (no log-normal mean match)")
+    parser.add_argument("--no-reml", action="store_true",
+                        help="no Cox-Reid adjustment for the per-channel gains and offsets (widths biased low)")
     parser.add_argument("--no-walk", action="store_true")
     parser.add_argument("--excess-noise", default="fit")
     args = parser.parse_args(argv)
@@ -444,7 +486,7 @@ def main(argv=None):
     fwd = ExpectedForward(obs, rows, geom, chain.response, chain.sipm, tables, sipm.photon_map(), p_mu=args.p_mu,
                           interpolation=args.interpolation)
     excess = args.excess_noise if args.excess_noise == "fit" else float(args.excess_noise)
-    out = fit(obs, fwd, jensen=not args.no_jensen, walk=not args.no_walk, excess_noise=excess)
+    out = fit(obs, fwd, jensen=not args.no_jensen, reml=not args.no_reml, walk=not args.no_walk, excess_noise=excess)
     with open(args.out, "w") as stream:
         json.dump(out, stream, indent=2, allow_nan=False)
         stream.write("\n")
