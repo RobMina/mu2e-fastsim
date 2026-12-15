@@ -185,9 +185,9 @@ def test_lane_layout_changes_no_particle(monkeypatch, dtype):
     momentum as with every lane in one pool. Muons and pions (decays in flight) through an aluminium slab."""
     monkeypatch.setattr(dev, "GATHER_FLOOR", 8)
     settings = dev.Settings(step_mm=7.0, material_step_mm=0.5)
-    n = 300
+    n = 600                                         # ~420 pions: about 15 decay in flight in either dtype
     rng = np.random.default_rng(11)
-    pdg = np.where(rng.random(n) < 0.4, -211, 13)
+    pdg = np.where(rng.random(n) < 0.7, -211, 13)
     pz = rng.uniform(20.0, 90.0, n)
     layouts = {"every lane": dict(material=0.0, shrink=(), pool=None, min_bucket=512),
                "buckets": dict(material=0.05, shrink=(0.05,), pool=None, min_bucket=16),
