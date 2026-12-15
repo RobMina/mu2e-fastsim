@@ -15,6 +15,7 @@ from scipy import stats                                                    # noq
 
 from hepsimkernels import materials as M                                   # noqa: E402
 from hepsimkernels import munuclear as N                                   # noqa: E402
+from hepsimkernels import precision as dprec                               # noqa: E402
 
 from cosmicfastsim import dsgeometry as DG                                 # noqa: E402
 from cosmicfastsim import split as SP                                      # noqa: E402
@@ -22,6 +23,15 @@ from cosmicfastsim import stagec_jax as SC                                 # noq
 from cosmicfastsim import weights as W                                     # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
+
+# Device-versus-NumPy and lane-versus-lane bounds per device float (MU2EFS_DEVICE_FLOAT). float64: rounding. float32
+# (eps 1.2e-7): positions, times and paths of O(1e3-1e4) mm / ns are sums over tens of steps, so they agree to a few
+# ulp (measured: 1e-7 relative between lane counts, 2e-6 for the decay path from tau_d * gamma * beta * c); the
+# kinetic energy and the helix radius are float32 values of float64 inputs.
+SINGLE = dprec.SINGLE
+PATH_RTOL = 1e-5 if SINGLE else 1e-9          # one muon's path against its analytic value
+ENERGY_RTOL = 1e-6 if SINGLE else 1e-12       # kinetic energy carried unchanged through vacuum
+LANES_RTOL, LANES_ATOL = (2e-6, 1e-3) if SINGLE else (1e-12, 1e-9)   # same muons, different lane counts
 SLAB = 200.0                     # mm of copper, z in [0, SLAB]
 BOX = ((-1000.0, -1000.0, -20.0), (1000.0, 1000.0, SLAB + 10.0))
 
@@ -162,7 +172,7 @@ def test_stream_refills_straight_lines_in_vacuum():
     np.testing.assert_array_equal(fb["mu"], np.arange(n))
     np.testing.assert_array_equal(fb["steps"], fa["steps"])
     for k in ("x", "u", "t", "path", "tkin"):
-        np.testing.assert_allclose(fb[k], fa[k], rtol=1e-12, atol=1e-9, err_msg=k)
+        np.testing.assert_allclose(fb[k], fa[k], rtol=LANES_RTOL, atol=LANES_ATOL, err_msg=k)
     occ_all = fa["steps"].sum() / (ia["chunks"] * 8 * n)
     assert ib["occupancy"] > occ_all
     fc, ec, ic = run_device(None, s, np.zeros((n, 3)), p3, q, chunk=8, lanes=8, st=st, shrink=2)
@@ -171,7 +181,7 @@ def test_stream_refills_straight_lines_in_vacuum():
     np.testing.assert_array_equal(fc["mu"], np.arange(n))
     np.testing.assert_array_equal(fc["steps"], fa["steps"])
     for k in ("x", "u", "t", "path", "tkin"):
-        np.testing.assert_allclose(fc[k], fa[k], rtol=1e-12, atol=1e-9, err_msg=k)
+        np.testing.assert_allclose(fc[k], fa[k], rtol=LANES_RTOL, atol=LANES_ATOL, err_msg=k)
 
 
 @pytest.mark.slow
@@ -251,11 +261,11 @@ def test_helix_uniform_field():
     towards = np.sign(q * SC.K_HELIX)[:, None] * np.cross(u0, [0.0, 0.0, 1.0])
     centre = R * towards / np.linalg.norm(towards, axis=1)[:, None]
     r = np.linalg.norm(fin["x"][:, :2] - centre[:, :2], axis=1)
-    np.testing.assert_allclose(r, R, rtol=1e-6)
-    np.testing.assert_allclose(fin["x"][:, 2], fin["path"] * pz / np.hypot(pt, pz), rtol=1e-9)
+    np.testing.assert_allclose(r, R, rtol=PATH_RTOL if SINGLE else 1e-6)
+    np.testing.assert_allclose(fin["x"][:, 2], fin["path"] * pz / np.hypot(pt, pz), rtol=PATH_RTOL)
     beta = np.hypot(pt, pz) / np.sqrt(pt * pt + pz * pz + W.MMU ** 2)
-    np.testing.assert_allclose(fin["t"], fin["path"] / (beta * SC.C_MM_NS), rtol=1e-9)
-    np.testing.assert_allclose(fin["tkin"], np.sqrt(pt * pt + pz * pz + W.MMU ** 2) - W.MMU, rtol=1e-12)
+    np.testing.assert_allclose(fin["t"], fin["path"] / (beta * SC.C_MM_NS), rtol=PATH_RTOL)
+    np.testing.assert_allclose(fin["tkin"], np.sqrt(pt * pt + pz * pz + W.MMU ** 2) - W.MMU, rtol=ENERGY_RTOL)
 
 
 def test_mudif_stream():
@@ -275,7 +285,7 @@ def test_mudif_stream():
     assert np.all(em["tau"] < SP.DECAY_WINDOW_NS) and np.all(fin["keep"])
     # the decay point is the muon's end, at the path its proper time gives
     gb = p / W.MMU
-    np.testing.assert_allclose(fin["path"], fin["tau_d"] * gb * SC.C_MM_NS, rtol=1e-9)
+    np.testing.assert_allclose(fin["path"], fin["tau_d"] * gb * SC.C_MM_NS, rtol=PATH_RTOL)
     assert np.all(np.isfinite(em["ke"])) and np.all(em["ke"] > 0)
 
 
