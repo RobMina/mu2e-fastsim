@@ -152,6 +152,10 @@ def observations(geom, present, status, rows, *, run, margin_mm, threshold_pe, t
                  allow_clustered_only=False):
     """One row per (association EX crossing, layer probe bar, SiPM). Side 0 is the low length-axis end.
 
+    Besides the labels and the nominal response: ``chord_in_mm`` / ``chord_out_mm`` [n, 3] the straight chord through
+    the predicted bar in the Mu2e frame (broad face to broad face, centred on the association's along-bar position) and
+    ``crossing`` the association crossing index, the inputs of an expected-mode forward (``ex_expected``).
+
     ``detector_z0_mm`` is the reco geometry's ``mu2e.detectorSystemZ0`` (the association's detector frame origin).
     """
     positive = (threshold_pe, time_window_ns, pe_per_mm, attenuation_mm, speed_mm_ns)
@@ -215,8 +219,13 @@ def observations(geom, present, status, rows, *, run, margin_mm, threshold_pe, t
         raise ValueError(f"only {inside.mean():.0%} of the association's crossings lie inside their predicted bar: "
                          "the detector frame origin (detector_z0_mm) does not match the reco geometry")
     half_along = half[k, along]
-    ix, il, bar, upred, tpred, dbar, dh, du_line, half_along = (
-        v[keep] for v in (ix, il, bar, upred, tpred, dbar, dh, du_line, half_along))
+    # The chord through the bar (Mu2e frame), centred on the association's along-bar prediction (as the distance is)
+    centre = a.copy()
+    centre[k, along] = upred
+    c_world = geom.center[bar] + centre
+    chord_in, chord_out = c_world - dh[:, None] * d, c_world + dh[:, None] * d
+    ix, il, bar, upred, tpred, dbar, dh, du_line, half_along, chord_in, chord_out = (
+        v[keep] for v in (ix, il, bar, upred, tpred, dbar, dh, du_line, half_along, chord_in, chord_out))
     if not len(bar):
         raise ValueError("no central EX crossings")
     ie = np.asarray(rows["x_ev"]).astype(np.int64)[ix]
@@ -256,6 +265,8 @@ def observations(geom, present, status, rows, *, run, margin_mm, threshold_pe, t
                 nominal_log_pe=np.log(pe_per_mm * length) - distance / attenuation_mm, nominal_time_ns=nominal_time,
                 time_half_width_ns=np.full(len(chan), time_window_ns), pe=pe, time_ns=tm,
                 probe_dbar=dbar4, sigv_mm=sigv, du_line_mm=rep(du_line),
+                chord_in_mm=np.repeat(chord_in, 4, axis=0), chord_out_mm=np.repeat(chord_out, 4, axis=0),
+                crossing=rep(ix),
                 pulse_match=np.array(PULSE_MATCH))
 
 
