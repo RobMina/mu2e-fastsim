@@ -6,7 +6,9 @@ name: tests
 # did not change only reports success. The nightly schedule (and a manual run with runslow) runs every suite with
 # --runslow (the @pytest.mark.slow tests); a pull request that changes a path listed in the suite's
 # ci/runslow_paths.txt runs that suite with --runslow too. The weekly schedule (and a manual run with weekly) runs only
-# the @pytest.mark.weekly validations of the core suite (--runweekly -m weekly). Tiers: .github/ci_tier.sh.
+# the @pytest.mark.weekly validations of the core suite (--runweekly -m weekly). The nightly float32 schedule (and a
+# manual run with device_float float32) runs the suites with MU2EFS_DEVICE_FLOAT=float32, the production precision of
+# the device code; every other run is float64. Tiers: .github/ci_tier.sh.
 # JAX's persistent compilation cache is kept per suite and tier (pr, slow, weekly): restored from main's last run of
 # the same tier (else of any tier; else, after a change of core/ci/requirements.txt such as a pin bump, of the same
 # month; else, for a new shard, of its unsharded suite) and saved by runs on main, so the nightly keeps the programs of
@@ -14,17 +16,19 @@ name: tests
 # supplies the programs that are still valid.
 # After a save, older caches of the same suite and tier are deleted (.github/jax_cache_prune.sh) to stay in the budget.
 # pytest runs on the runner's 4 cores with pytest-xdist (-n 4): --dist worksteal (idle workers take queued tests from
-# busy ones), or loadfile (one file per worker) where a file's module fixtures are costly (crv, calo). The two longest
+# busy ones), or loadfile (one file per worker) where a file's module fixtures are costly (crv, calo; crv's --runslow
+# tier uses worksteal, since there one file, test_lookupgen.py, would hold one worker for ~30 min). The two longest
 # suites, umbrella and crv, are split by test file into two jobs each, "suite (<suite> 1/2)" and "suite (<suite> 2/2)"
 # (.github/ci_shard.py: every test file runs in exactly one shard, balanced by .github/ci_shard_weights.json), each
-# shard with its own compilation cache.
+# shard with its own compilation cache; the --runslow tier has its own weights.
 on:
   pull_request:
   push:
     branches: [main]
   schedule:
-    - cron: "41 5 * * *"    # nightly: --runslow
+    - cron: "41 5 * * *"    # nightly: --runslow (NIGHTLY_CRON in ci_tier.sh)
     - cron: "11 3 * * 0"    # weekly (Sunday): core suite, --runweekly -m weekly (WEEKLY_CRON in ci_tier.sh)
+    - cron: "41 7 * * *"    # nightly float32: per-PR tier with MU2EFS_DEVICE_FLOAT=float32 (F32_CRON in ci_tier.sh)
   workflow_dispatch:
     inputs:
       runslow:
@@ -35,12 +39,20 @@ on:
         description: "run only the @pytest.mark.weekly validations of the core suite (--runweekly -m weekly); overrides runslow"
         type: boolean
         default: false
+      device_float:
+        description: "device float of the suites (MU2EFS_DEVICE_FLOAT); float32 skips the no-JAX jobs"
+        type: choice
+        options: [float64, float32]
+        default: float64
 permissions:
   contents: read
 # A pull request or a push to main cancels the older run of its own group. Scheduled and manual runs have their own
-# group and are never cancelled, so a push to main does not cancel the nightly or weekly tier (a new one waits).
+# group per schedule (and per device float for manual runs) and are never cancelled, so a push to main does not cancel
+# the nightly, weekly or float32 tier, and one schedule never waits behind or drops another (a new one waits).
 concurrency:
-  group: tests-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.event_name) }}
+  group: >-
+    tests-${{ github.event.pull_request.number || format('{0}-{1}-{2}', github.ref, github.event_name,
+    github.event.schedule || inputs.device_float) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 jobs:
   suite:
@@ -65,6 +77,7 @@ jobs:
             shard: 1/2
             cache: crv-s1
             dist: loadfile       # module fixtures (one shared reco chain) are built once per file, not per worker
+            dist_slow: worksteal # --runslow: test_lookupgen.py (~33 min in one worker) spreads over the four
           - suite: crv
             dir: crv
             path: crv:core
@@ -72,6 +85,7 @@ jobs:
             shard: 2/2
             cache: crv-s2
             dist: loadfile
+            dist_slow: worksteal
           - suite: tracker
             dir: tracker
             path: tracker:core
@@ -123,6 +137,7 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
           DISPATCH_RUNSLOW: ${{ inputs.runslow }}
           DISPATCH_WEEKLY: ${{ inputs.weekly }}
+          DISPATCH_FLOAT: ${{ inputs.device_float }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           DEPS: ${{ matrix.deps }}
           SUITE: ${{ matrix.suite }}
@@ -168,13 +183,20 @@ jobs:
         if: steps.tier.outputs.run == 'true'
         run: |
           export PYTHONPATH=$(echo "${{ matrix.path }}" | tr ':' '\n' | sed "s#^#$GITHUB_WORKSPACE/#" | paste -sd:)
+          export MU2EFS_DEVICE_FLOAT=${{ steps.tier.outputs.float }}
           cd "${{ matrix.dir }}"
           tests=tests
           if [ -n "${{ matrix.shard }}" ]; then
-            python "$GITHUB_WORKSPACE/.github/ci_shard.py" ${{ matrix.suite }} tests --check "${{ matrix.shard }}"
-            tests=$(python "$GITHUB_WORKSPACE/.github/ci_shard.py" ${{ matrix.suite }} tests "${{ matrix.shard }}")
+            shard="$GITHUB_WORKSPACE/.github/ci_shard.py ${{ matrix.suite }} tests"
+            shard="$shard --tier ${{ steps.tier.outputs.tier }}"
+            python $shard --check "${{ matrix.shard }}"
+            tests=$(python $shard "${{ matrix.shard }}")
           fi
-          python -m pytest -q -p no:cacheprovider -n 4 --dist ${{ matrix.dist || 'worksteal' }} --durations=15 \
+          dist=${{ matrix.dist || 'worksteal' }}
+          case "${{ steps.tier.outputs.tier }}" in
+            slow|f32-slow) dist=${{ matrix.dist_slow || matrix.dist || 'worksteal' }} ;;
+          esac
+          python -m pytest -q -p no:cacheprovider -n 4 --dist $dist --durations=15 \
             --junitxml="$RUNNER_TEMP/junit/${{ env.CACHE }}.xml" -o junit_family=xunit1 ${{ steps.tier.outputs.args }} $tests
           if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/2' }}" = 1/2 ]; then
             python -m pytest -q -p no:cacheprovider container/tests
@@ -254,6 +276,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           SCHEDULE: ${{ github.event.schedule }}
           DISPATCH_WEEKLY: ${{ inputs.weekly }}
+          DISPATCH_FLOAT: ${{ inputs.device_float }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           DEPS: ${{ matrix.deps }}
           SUITE: ${{ matrix.suite }}
