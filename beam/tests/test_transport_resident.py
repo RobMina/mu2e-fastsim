@@ -92,3 +92,79 @@ def test_resident_float32(monkeypatch):
     assert same.mean() >= 0.97
     stop = same & (np.asarray(ref.fate) == 1)
     np.testing.assert_array_equal(np.asarray(res.foil)[stop], np.asarray(ref.foil)[stop])
+
+
+def test_layer_bucket_size():
+    """The gathered layer bucket: layer_fraction of the lanes, at least layer_floor, every lane when that is all of
+    them or layer_fraction is 0."""
+    prm = transport.Params()
+    assert transport.layer_bucket(1 << 20, prm) == 1 << 17
+    assert transport.layer_bucket(1024, prm) == 256
+    assert transport.layer_bucket(200, prm) == 200
+    assert transport.layer_bucket(1 << 20, prm._replace(layer_fraction=0.0)) == 1 << 20
+    assert transport.layer_bucket(256, prm._replace(layer_fraction=1 / 64, layer_floor=1)) == 4
+
+
+@pytest.mark.parametrize("x64", [True, False])
+def test_layer_bucket_waits_keep_per_lane_results(monkeypatch, x64):
+    """With deterministic physics, a 4-lane layer bucket (crossing lanes beyond it wait and repeat their step) gives
+    every finished lane the same fate, foil, end point and time as the layer on every lane, in both dtypes; it can
+    only take more iterations."""
+    monkeypatch.setattr(transport, "_layer", _stop_at_layer)
+    g = _exits_geom()
+    prm = PRM._replace(max_steps=20000)
+    lanes_in = _lanes()
+    with jax.enable_x64(x64):
+        fm = _uniform_map(1.0)
+        st = transport.initial_state(jax.random.PRNGKey(0), *lanes_in, prm)
+        ref, n_ref = transport.make_stepper(fm, g, prm._replace(layer_fraction=0.0))(jax.random.PRNGKey(1), st)
+        res, n_b = transport.make_stepper(fm, g, prm._replace(layer_fraction=1 / 64, layer_floor=1))(
+            jax.random.PRNGKey(1), st)
+        assert transport.layer_bucket(len(lanes_in[0]), prm._replace(layer_fraction=1 / 64, layer_floor=1)) == 4
+    fate, rfate = np.asarray(res.fate), np.asarray(ref.fate)
+    done = np.isin(rfate, (1, 6, 7, 8))
+    assert done.mean() >= 0.9 and np.sum(rfate == 1) >= 8
+    np.testing.assert_array_equal(fate[done], rfate[done])
+    np.testing.assert_array_equal(np.asarray(res.foil)[done], np.asarray(ref.foil)[done])
+    np.testing.assert_array_equal(np.asarray(res.x)[done], np.asarray(ref.x)[done])
+    np.testing.assert_array_equal(np.asarray(res.t)[done], np.asarray(ref.t)[done])
+    assert int(n_b) >= int(n_ref)
+
+
+def test_layer_bucket_range_out():
+    """The real layer through a one-lane bucket: every muon still ranges out in the thick foil."""
+    from test_transport import _geom as geom_
+    prm = transport.Params(ds=1.0, max_steps=5000, msc=False, decay=False, z_up=-1e9, r_wall=1e9, n_slices=8,
+                           layer_fraction=1 / 64, layer_floor=1)
+    x = np.array([[-3904.0, 0.0, 5900.0]] * 64)
+    p3 = np.array([[0.0, 0.0, 40.0]] * 64)
+    st = transport.initial_state(jax.random.PRNGKey(0), x, p3, np.zeros(64), -np.ones(64), prm)
+    res, _ = transport.make_stepper(_uniform_map(0.0), geom_(nfoil=1, ht=50.0), prm)(jax.random.PRNGKey(2), st)
+    assert np.all(np.asarray(res.fate) == 1)
+    assert np.all(np.asarray(res.foil) == 0)
+
+
+def test_point_copies_tiles_the_table(tmp_path, monkeypatch):
+    """beamfastsim point --copies K runs K independent draws of every table muon: K x the muons, the charges tiled
+    for the mu- stop fraction and the stops file."""
+    from beamfastsim import __main__ as cli, fieldmap, g4ref
+    monkeypatch.setattr(transport, "_layer", _stop_at_layer)
+    x, p3, t, q = _lanes(n=8)
+    q = np.array([-1.0, 1.0] * 4)
+    table = dict(evt=np.arange(8), x=x[:, 0], y=x[:, 1], z=x[:, 2], px=p3[:, 0], py=p3[:, 1], pz=p3[:, 2], time=t, q=q)
+    monkeypatch.setattr(g4ref, "load", lambda path: table)
+    monkeypatch.setattr(fieldmap, "load", lambda path: _uniform_map(1.0))
+    monkeypatch.setattr(fieldmap, "to_device", lambda fm: fm)
+    monkeypatch.setattr(cli, "_geom", lambda *args, **kw: _exits_geom())
+    out = tmp_path / "pt"
+    cli.main(["point", "--g4", "t.npz", "--out", str(out), "--copies", "3", "--z-up", "3990",
+              "--stops-out", str(tmp_path / "stops.npz")])
+    import json
+    m = json.loads((out / "metrics.json").read_text())
+    assert m["muons"] == 24.0
+    meta = json.loads((out / "point_meta.json").read_text())
+    assert meta["copies"] == 3
+    stops = np.load(tmp_path / "stops.npz")
+    assert int(stops["muons"]) == 24 and len(stops["q"]) == m["stops"]
+    with pytest.raises(SystemExit):
+        cli.main(["point", "--g4", "t.npz", "--out", str(out), "--copies", "0"])

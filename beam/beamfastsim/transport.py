@@ -9,6 +9,8 @@ Materials are thin layers crossed between two steps:
   * IPA: cylinder r = ipa_r for z in [ipa_z0, ipa_z1], same treatment with its wall thickness;
   * TSdA and the outer proton absorber are perfect absorbers (5 cm and 2 cm of polyethylene);
   * decay in flight: proper lifetime sampled at the start (memoryless), proper time accumulated per step.
+The layer runs on the crossing lanes only, gathered into a bucket (Params.layer_fraction); a crossing lane beyond it
+waits a step.
 Fate codes: see FATES.
 """
 from functools import partial
@@ -46,6 +48,13 @@ class Params(NamedTuple):
     r_wall: float = 950.0       # DS inner cryostat radius [mm]
     msc: bool = True
     decay: bool = True
+    # The foil / IPA layer (energy-loss slices, scattering) runs only on the lanes crossing one in this step, gathered
+    # into a bucket of layer_fraction of the lanes (at least layer_floor). A crossing lane beyond the bucket waits:
+    # it repeats the same step next iteration, so per-lane physics is unchanged; the layer's random numbers are drawn
+    # per bucket slot, from the same distributions. layer_fraction 0 (or a bucket that would hold every lane) runs the
+    # layer on every lane whenever any lane crosses, as before.
+    layer_fraction: float = 0.125
+    layer_floor: int = 256
 
 
 class State(NamedTuple):
@@ -68,6 +77,13 @@ def _layer(key, mat_c, x0_mm, p, u, length, active, prm):
 
 
 _CACHE = {}
+
+
+def layer_bucket(n, prm):
+    """Lanes of the gathered layer bucket for a step over n lanes (n when the layer runs on every lane)."""
+    if prm.layer_fraction <= 0:
+        return n
+    return min(n, max(int(prm.layer_floor), int(np.ceil(n * prm.layer_fraction))))
 
 
 def make_stepper(fm, geom, prm, chunk=None):
@@ -125,9 +141,32 @@ def _build(geom, prm, chunk):
         x0 = jnp.where(ipa, x0_pe, x0_al)
         length = jnp.where(ipa, geom.ipa_t / jnp.maximum(ur, 0.02), 2 * fht[k] / uz)
         act = hit | ipa
-        p2, u2, stop_l = lax.cond(jnp.any(act),
-                                  lambda: _layer(kl, mc, x0, st.p, un, length, act, prm),
-                                  lambda: (st.p, un, jnp.zeros_like(act)))
+        n = act.shape[0]
+        kb = layer_bucket(n, prm)
+        if kb >= n:
+            p2, u2, stop_l = lax.cond(jnp.any(act),
+                                      lambda: _layer(kl, mc, x0, st.p, un, length, act, prm),
+                                      lambda: (st.p, un, jnp.zeros_like(act)))
+            wait = jnp.zeros_like(act)
+        else:
+            idx = jnp.nonzero(act, size=kb, fill_value=n)[0]
+            j = jnp.minimum(idx, n - 1)
+            aj = act[j] & (idx < n)
+            pj, uj, sj = lax.cond(jnp.any(aj),
+                                  lambda: _layer(kl, eloss_jax.MatConsts(*(a[j] for a in mc)), x0[j], st.p[j],
+                                                 un[j], length[j], aj, prm),
+                                  lambda: (st.p[j], un[j], jnp.zeros_like(aj)))
+            p2 = st.p.at[idx].set(pj, mode="drop")
+            u2 = un.at[idx].set(uj, mode="drop")
+            stop_l = jnp.zeros_like(act).at[idx].set(sj, mode="drop")
+            wait = act & ~jnp.zeros_like(act).at[idx].set(True, mode="drop")
+            # a waiting lane keeps its state and repeats this step (the same RK4 chord and crossing) next iteration
+            alive = alive & ~wait
+            hit, ipa = hit & ~wait, ipa & ~wait
+            xn = jnp.where(wait[:, None], st.x, xn)
+            u2 = jnp.where(wait[:, None], st.u, u2)
+            z1 = jnp.where(wait, z0, z1)
+            r1 = jnp.where(wait, r0, r1)
         # Thin-plane foil stops use the crossing fraction for both position and pre-step flight time.
         e = jnp.sqrt(st.p ** 2 + eloss.MMU ** 2)
         flight = h * jnp.where(stop_l & hit, frac, 1.0)
