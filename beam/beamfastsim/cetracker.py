@@ -41,8 +41,11 @@ The cetracker CLI writes the electron's injector table and records `rpc_legs` as
 Births per call: every stage of a DeviceChain call ends with a drain whose cost does not grow with the call, so a W3/W4
 generator file runs fastest in large calls. run_batches cuts births into calls of BIRTHS_PER_CALL for the dtype
 (500,000 in both dtypes) and pair events into calls of PAIRS_PER_CALL (500,000 float32, 150,000 float64: two legs per
-event, so the float64 size is set by device memory on an 80 GB card). The W3 and W4 bench rows without digis (one leg)
-are to time one call of BIRTHS_PER_CALL (`--events`); W4 rows with digis run pairs, PAIRS_PER_CALL.
+event, so the float64 size is set by device memory on an 80 GB card). With sampled rows (nrow_library, approximation
+tracker_rows=sampled: no tracker transport, about 2-4 GB at 2,000,000 births) calls of SAMPLED_BIRTHS_PER_CALL
+(2,000,000) pay the slowest lanes' drain once per more births. The W3 and W4 bench rows without digis (one leg) are to
+time one call of BIRTHS_PER_CALL, or SAMPLED_BIRTHS_PER_CALL with sampled rows (`--events`); W4 rows with digis run
+pairs, PAIRS_PER_CALL.
 """
 import json
 import time
@@ -727,21 +730,30 @@ def run(stops_or_births, seed, *, n=None, digis=True, event_timing=None, positro
 # with or without digis) carry two legs per call: PAIRS_PER_CALL, whose float64 size is set by device memory.
 BIRTHS_PER_CALL = {"float32": 500_000, "float64": 500_000}
 PAIRS_PER_CALL = {"float32": 500_000, "float64": 150_000}
+# With sampled rows (nrow_library) a call holds no tracker records: device peak about 2.2 GB float32 and 3.7 GB float64
+# at 2,000,000 births, and the slowest lanes' drain (most of a 500,000-birth call's cechain time) is paid once per call.
+SAMPLED_BIRTHS_PER_CALL = {"float32": 2_000_000, "float64": 2_000_000}
 
 
 def run_batches(births, seed, *, positrons=None, batch=None, **chain_kw):
     """Generator-file births (births_from_starts; W3 DIO, W4 RPC) through run() in calls of `batch` births (default
-    BIRTHS_PER_CALL for chain_kw's dtype, float64 as DeviceChain; PAIRS_PER_CALL with positrons). positrons (pair
-    events): the positron births of the same rows, cut at the same rows. Each call has its own seed,
-    SeedSequence([seed, call]), so a call does not repeat another's draws. Yields (first row of the call, run()'s
-    dict) per call; the dicts are those of run(). The sizes allow one call's device outputs at a time: copy what you
-    keep to the host and drop each dict before taking the next (a list of the dicts keeps every call's tracker
-    records on the device). The last call, of n % batch births, has a shape of its own and compiles once more."""
+    BIRTHS_PER_CALL for chain_kw's dtype, float64 as DeviceChain; PAIRS_PER_CALL with positrons;
+    SAMPLED_BIRTHS_PER_CALL with nrow_library, sampled rows). positrons (pair events): the positron births of the
+    same rows, cut at the same rows. Each call has its own seed, SeedSequence([seed, call]), so a call does not
+    repeat another's draws. Yields (first row of the call, run()'s dict) per call; the dicts are those of run(). The
+    sizes allow one call's device outputs at a time: copy what you keep to the host and drop each dict before taking
+    the next (a list of the dicts keeps every call's device outputs, its tracker records or its 2,000,000-lane
+    cechain result, on the device). The last call, of n % batch births, has a shape of its own and compiles once
+    more."""
     n = len(births)
     if positrons is not None and len(positrons) != n:
         raise ValueError(f"run_batches: {n} births but {len(positrons)} positron births")
     dt = np.dtype(chain_kw.get("dtype", "float64")).name
-    batch = (BIRTHS_PER_CALL if positrons is None else PAIRS_PER_CALL)[dt] if batch is None else int(batch)
+    if batch is None:
+        sizes = PAIRS_PER_CALL if positrons is not None else \
+            SAMPLED_BIRTHS_PER_CALL if chain_kw.get("nrow_library") is not None else BIRTHS_PER_CALL
+        batch = sizes[dt]
+    batch = int(batch)
     if batch <= 0:
         raise ValueError(f"run_batches: batch must be positive, not {batch}")
     for k, a in enumerate(range(0, n, batch)):

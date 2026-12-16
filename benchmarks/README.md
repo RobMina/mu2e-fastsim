@@ -137,7 +137,9 @@ the bench timer uses the published headline pass sizes. No stock jobs were run.
   births per call (`--events 500000` in both dtypes, one leg per birth). Pair events (W4 rows with digis, which run
   both legs) take `cetracker.PAIRS_PER_CALL` (150,000 in float64, set by device memory on an 80 GB card). Large-file
   runs use `cetracker.run_batches`, which cuts births into calls of `BIRTHS_PER_CALL` and pair events (with
-  positrons) into calls of `PAIRS_PER_CALL`.
+  positrons) into calls of `PAIRS_PER_CALL`. With sampled rows (`tracker_rows=sampled`, no tracker transport) the
+  rows time `cetracker.SAMPLED_BIRTHS_PER_CALL` births per call (`--events 2000000`, both dtypes): a call holds no
+  tracker records, and the slowest lanes' drain is paid once per 2,000,000 births (measured on one A100-80: 1.8-2.5x the rate of 500,000-birth calls on W3 and W4, both dtypes).
 - **W5, W6, W7:**
   - W6's float32 arm is now pure float32. On main `36362f7b` (#301: the bench defaults to the compact sampling receipt;
     detector outputs unchanged) W6 runs at x198 in both dtypes.
