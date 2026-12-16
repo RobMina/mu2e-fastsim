@@ -7,24 +7,28 @@ a CPU core. These libraries replace it by two donor draws (hep-simlib transfer l
 - **Stage 1, target** (``beam.entrylib-target.<tag>``): the start state in the stopping target's own frame -> the
   first exit from the target envelope (a cylinder about the DS axis around the foils, cechain_jax ``envelope``), or
   no exit (stopped in a foil). Keys: species and foil (groups), depth in the foil, radius, cos(theta) about the axis,
-  psi (azimuth of the transverse direction against the radial one) and the kinetic energy. It depends only on the
-  target (foils relative to the target centre), so it serves any placement of the same target.
+  psi (azimuth of the transverse direction against the radial one) and the kinetic energy. It depends on the target
+  (foils relative to the target centre) and on the field it sits in (flights between foils inside the envelope): its
+  identity pins the foils, the field maps and the target placement, so :func:`load` refuses a moved target too.
 - **Stage 2, downstream** (``beam.entrylib-ds.<tag>``): the envelope exit state -> the tracker entry plane (reached,
   or lost: absorbed, out through a wall, upstream), with everything after the first exit, loopers that come back
   through the target included. Keys: species and exit surface (groups), the surface coordinate (z on the side, r on
   the end faces), cos(theta), psi and the kinetic energy. It depends on the field maps, the absorbers and the plane:
-  their identity is pinned in its manifest and :func:`load` refuses another layout.
+  their identity (and the CE-chain settings of the training transport) is pinned in its manifest and :func:`load`
+  refuses another layout; stage 2 is paired with the stage 1 it was built with.
 
-The stop azimuth about the axis is not a key: every donor outcome is stored in the frame of its own entrance azimuth
-and turned to the query's (hepsimlib.donors.symmetric_transfer). This assumes the target, absorbers and DS field are
-symmetric about the axis; the validation tests it in azimuth sectors. Energy and time are carried as differences
+The stop azimuth about the axis is not a key: every donor outcome is stored in the frame of its own entrance azimuth and
+turned to the query's (the turn of hepsimlib.donors.symmetric_transfer). This assumes the target, absorbers and DS field
+are symmetric about the axis; the validation tests it in azimuth sectors. Energy and time are carried as differences
 (the query's energy plus the donor's change), so a donor at a nearby energy serves a continuous spectrum.
 
 A draw: within the query's cell (group x energy bin, x surface-coordinate bin in stage 2), the K nearest donors in the
 scaled keys among those within ``max_distance`` in cos(theta) (hepsimlib.donors.nearest_in_window_jax), one picked
 by a uniform. A query with no donor within ``max_distance`` takes a uniform donor of its cell (level 1), of its
 coarse group when the cell is empty (level 2); level 3 (no donor at all) has no exit. :func:`domain_counts` counts
-the levels. A start outside the target envelope is refused before any draw.
+the levels. A start outside the target envelope is refused before any draw (OutOfDomain); a library for another
+target, layout, field or chain is refused at load (:class:`LibraryMismatch`). Device draws run in chunks of
+:data:`CHUNK` queries, so their memory does not grow with the call size.
 
     rec = record(geom, maps, x, u, p, t, positron=False, seed=..)  # host: training transport with the envelope record
     t1, t2 = build([rec, ...], geom, maps_identity)                  # host: both stages from the same records
@@ -44,6 +48,11 @@ from mu2efastsim.library import hashing as LH
 from mu2efastsim.library import store as LS
 from mu2efastsim.library.domain import DomainCounter, OutOfDomain
 
+
+class LibraryMismatch(ValueError):
+    """An entry library built for another target, layout, field or chain than the run's (refused at load)."""
+
+
 SCHEMA = 1
 TARGET = "beam.entrylib-target"
 DS = "beam.entrylib-ds"
@@ -62,6 +71,9 @@ W1, W2 = KEYS1.index("cos"), KEYS2.index("cos")
 PSI1, PSI2 = KEYS1.index("psi"), KEYS2.index("psi")
 SIDES = 4                       # exit surface: 0 upstream face, 1 downstream face, 2 radius, 3 late (cechain_jax)
 ME = 0.51099895
+CHAIN = dict(h=10.0, s_max=30000.0, msc=True, layer_field=True, shell_curvature=True)  # DeviceChain's CE chain
+PERFORMANCE_KW = ("lanes", "unroll", "shrink", "chunk", "min_bucket", "cand_frac", "slab_frac")  # same physics
+CHUNK = 16384                   # queries per device draw step (memory ~ CHUNK x window x keys)
 
 
 NAMED = {}                      # shipped (target, downstream) pairs by name: none yet (registered once validated)
@@ -79,8 +91,13 @@ def resolve(spec):
 
 
 def maps_identity(maps):
-    """Identity of the field maps a downstream library was built with: the sha256 of each map header, in order."""
-    return LH.digest([LH.file_sha256(Path(m)) for m in maps])
+    """Identity of the field maps a library was built with: the sha256 of each map header and of its grid (the
+    sibling .bin, when present), in order."""
+    out = []
+    for m in map(Path, maps):
+        b = m.with_suffix(".bin")
+        out.append([LH.file_sha256(m), LH.file_sha256(b) if m.suffix == ".header" and b.exists() else None])
+    return LH.digest(out)
 
 
 # ---- frames and keys (NumPy or jax.numpy through xp) -------------------------------------------------------------
@@ -101,26 +118,29 @@ def envelope(frame):
     return frame["r_env"], frame["z_lo"], frame["z_hi"]
 
 
-def target_identity(frame):
-    """Hash of the target as stage 1 sees it: foils relative to the target centre and the envelope margin."""
-    return LH.digest(dict(foil_z=np.round(frame["foil_z"], 6).tolist(), foil_ht=np.round(frame["foil_ht"], 6).tolist(),
+def target_identity(frame, maps_identity):
+    """Hash of what stage 1 depends on: the foils relative to the target centre, the envelope margin, and the field
+    around the target (the field maps and the target placement in them)."""
+    return LH.digest(dict(field=str(maps_identity), ax=round(frame["ax"], 6), zc=round(frame["zc"], 6),
+                          foil_z=np.round(frame["foil_z"], 6).tolist(), foil_ht=np.round(frame["foil_ht"], 6).tolist(),
                           foil_rin=np.round(frame["foil_rin"], 6).tolist(),
                           foil_rout=np.round(frame["foil_rout"], 6).tolist(),
-                          r_env=round(frame["r_env"], 6), half_length=round(frame["z_hi"] - frame["zc"], 6)))
+                          r_env=round(frame["r_env"], 6), half_length=round(frame["z_hi"] - frame["zc"], 6),
+                          chain=CHAIN))
 
 
 def layout_identity(geom, maps_identity):
     """Hash of what stage 2 depends on: the target placement and envelope, the absorbers, TSdA, walls and the
-    tracker plane of the CE-chain geometry, and the field maps (maps_identity: e.g. the sha256 of the map headers
-    and grids, or their tag)."""
+    tracker plane of the CE-chain geometry, the field maps (maps_identity: e.g. :func:`maps_identity`, or a tag) and
+    the CE-chain settings of the training transport (:data:`CHAIN`)."""
     b, fr = geom.beam, target_frame(geom)
     nums = dict(ax=b.axis_x, zc=fr["zc"], r_env=fr["r_env"], z_lo=fr["z_lo"], z_hi=fr["z_hi"],
                 tsda=(b.tsda_z, b.tsda_hl, b.tsda_rin, b.tsda_rout), ipa=(b.ipa_r, b.ipa_t, b.ipa_z0, b.ipa_z1),
-                opa=(b.opa_rin, b.opa_z0, b.opa_z1, geom.opa_t), ring=(geom.ring_t, geom.ring_hl),
+                opa=(geom.opa_rin0, geom.opa_rin1, b.opa_z0, b.opa_z1, geom.opa_t), ring=(geom.ring_t, geom.ring_hl),
                 plane=geom.z_plane, z_up=geom.z_up, r_wall=geom.r_wall, z_ds=geom.z_ds, r_ts=geom.r_ts,
                 coll5=(geom.coll5_z0, geom.coll5_z1, geom.coll5_rin))
     nums = {k: np.round(np.asarray(v, float), 6).tolist() for k, v in nums.items()}
-    return LH.digest(dict(geometry=nums, maps=str(maps_identity)))
+    return LH.digest(dict(geometry=nums, maps=str(maps_identity), chain=CHAIN))
 
 
 def _polar(xp, frame, x, u):
@@ -150,6 +170,16 @@ def keys2(xp, frame, x, u, T, side):
     return phi, xp.stack([s, u[:, 2], psi, T], axis=1)
 
 
+def _refuse_outside(frame, x):
+    bad = np.flatnonzero(~inside(frame, np.asarray(x)))
+    if bad.size:
+        raise OutOfDomain(TARGET, "start position (target envelope)", bad)
+
+
+def _unit(xp, u):
+    return u / xp.linalg.norm(u, axis=1)[:, None]
+
+
 def inside(frame, x):
     """Start states inside the target envelope (host)."""
     x = np.asarray(x, float)
@@ -169,15 +199,19 @@ def _kinetic(p):
 # ---- training records (host) ---------------------------------------------------------------------------------------
 
 def record(geom, maps, x, u, p, t, *, positron=False, seed=0, dtype=np.float64, **transport_kw):
-    """One training transport of the default CE chain with the envelope record (cechain_jax.transport, h = 10 mm as
-    DeviceChain), host arrays. Returns a dict of the start, envelope and plane states per birth (NumPy)."""
+    """One training transport of the default CE chain with the envelope record (cechain_jax.transport with
+    :data:`CHAIN`, as DeviceChain), host arrays. transport_kw: performance settings only (:data:`PERFORMANCE_KW`);
+    the physics settings are pinned in the libraries' identities. Returns a dict of the start, envelope and plane
+    states per birth (NumPy)."""
     import jax
     from . import cechain as C, cechain_jax as CJ
     fr = target_frame(geom)
     x, u, p, t = (np.asarray(v, float) for v in (x, u, p, t))
-    if not inside(fr, x).all():
-        raise OutOfDomain(f"{TARGET}: {int((~inside(fr, x)).sum())} training starts outside the target envelope")
-    kw = dict(h=10.0, unroll=True, shrink=2)
+    _refuse_outside(fr, x)
+    other = sorted(set(transport_kw) - set(PERFORMANCE_KW))
+    if other:
+        raise ValueError(f"entrylib.record: {other} would change the CE-chain physics (pinned: {CHAIN})")
+    kw = dict(CHAIN, unroll=True, shrink=2)
     kw.update(transport_kw)
     r = CJ.transport(jax.random.PRNGKey(seed), geom, maps, x, u, p, t, dtype=dtype, positron=bool(positron),
                      envelope=envelope(fr), **kw)
@@ -211,6 +245,15 @@ def _edges(v, nb):
     q = np.unique(np.quantile(v, np.linspace(0.0, 1.0, nb + 1)))
     if q.size < 2:
         q = np.array([q[0] - 1.0, q[0] + 1.0])
+    q[0], q[-1] = -1e30, 1e30
+    return q
+
+
+def _edges_n(v, nb):
+    """Exactly nb quantile bins of v (repeated inner edges leave empty bins), for edges stacked in one array."""
+    if len(v) == 0:
+        return np.r_[-1e30, np.linspace(0.0, 1.0, nb - 1), 1e30] if nb > 1 else np.array([-1e30, 1e30])
+    q = np.quantile(v, np.linspace(0.0, 1.0, nb + 1))
     q[0], q[-1] = -1e30, 1e30
     return q
 
@@ -263,7 +306,7 @@ def build(records, geom, maps_identity, storage=np.float32):
     t1.update(schema=np.int64(SCHEMA), t_edges=e1, foil_z=fr["foil_z"], foil_ht=fr["foil_ht"],
               foil_rin=fr["foil_rin"], foil_rout=fr["foil_rout"], r_env=np.float64(fr["r_env"]),
               half_length=np.float64(fr["z_hi"] - fr["zc"]), scales=np.asarray(SCALES1, float),
-              identity=np.array(target_identity(fr)))
+              identity=np.array(target_identity(fr, maps_identity)))
     # stage 2: every exit
     j = np.flatnonzero(ok)
     side = rec["env_side"][j].astype(np.int64)
@@ -271,12 +314,8 @@ def build(records, geom, maps_identity, storage=np.float32):
     e2 = _edges(rec["env_T"][j], NT2)
     nt2 = len(e2) - 1
     face = side < 2
-    s_edges = np.stack([_edges(k2[face, 0], NS2), _edges(k2[~face, 0], NS2)]) if face.any() and (~face).any() else \
-        np.stack([_edges(k2[:, 0], NS2)] * 2)
-    ns2 = s_edges.shape[1] - 1
-    if s_edges[0].size != s_edges[1].size:              # equal bin counts for one array (unique quantiles may differ)
-        ns2 = min(s_edges[0].size, s_edges[1].size) - 1
-        s_edges = np.stack([_edges(k2[face, 0], ns2), _edges(k2[~face, 0], ns2)])
+    s_edges = np.stack([_edges_n(k2[face, 0], NS2), _edges_n(k2[~face, 0], NS2)])
+    ns2 = NS2
     sbin = np.where(face, _bins(s_edges[0], k2[:, 0]), _bins(s_edges[1], k2[:, 0]))
     coarse2 = sp[j] * SIDES + side
     group2 = (coarse2 * nt2 + _bins(e2, rec["env_T"][j])) * ns2 + sbin
@@ -290,7 +329,7 @@ def build(records, geom, maps_identity, storage=np.float32):
     t2.update(schema=np.int64(SCHEMA), t_edges=e2, s_edges=s_edges, ax=np.float64(fr["ax"]), zc=np.float64(fr["zc"]),
               r_env=np.float64(fr["r_env"]), z_lo=np.float64(fr["z_lo"]), z_hi=np.float64(fr["z_hi"]),
               scales=np.asarray(SCALES2, float), identity=np.array(layout_identity(geom, maps_identity)),
-              target_identity=np.array(target_identity(fr)))
+              target_identity=np.array(target_identity(fr, maps_identity)))
     return t1, t2
 
 
@@ -374,12 +413,14 @@ def load(target_path, ds_path, geom, maps_identity):
         if int(t["schema"]) != SCHEMA:
             raise ValueError(f"{name}: schema {int(t['schema'])}, expected {SCHEMA}")
     fr = target_frame(geom)
-    if str(t1["identity"]) != target_identity(fr):
-        raise OutOfDomain(f"{TARGET}: built for another target ({t1['identity']} != {target_identity(fr)})")
+    want = target_identity(fr, maps_identity)
+    if str(t1["identity"]) != want:
+        raise LibraryMismatch(f"{TARGET}: built for another target, placement, field or chain "
+                              f"({t1['identity']} != {want})")
     if str(t2["target_identity"]) != str(t1["identity"]):
-        raise OutOfDomain(f"{DS}: built with another target library than {TARGET}")
+        raise LibraryMismatch(f"{DS}: built with another target library than this {TARGET}")
     if str(t2["identity"]) != layout_identity(geom, maps_identity):
-        raise OutOfDomain(f"{DS}: built for another layout or field ({t2['identity']})")
+        raise LibraryMismatch(f"{DS}: built for another layout, field or chain ({t2['identity']})")
     return dict(target=t1, ds=t2, frame=fr)
 
 
@@ -457,9 +498,9 @@ def sample_numpy_uniforms(lib, us, x, u, T, t, positron=False):
     donors (:func:`sample_uniforms`)."""
     t1, t2, fr = lib["target"], lib["ds"], lib["frame"]
     x, u, T, t = (np.asarray(v, float) for v in (x, u, T, t))
+    u = _unit(np, u)
     us = np.asarray(us, float)
-    if not inside(fr, x).all():
-        raise OutOfDomain(f"{TARGET}: {int((~inside(fr, x)).sum())} starts outside the target envelope")
+    _refuse_outside(fr, x)
     n = len(x)
     sp = np.full(n, int(bool(positron)))
     org = np.array([fr["ax"], 0.0, fr["zc"]])
@@ -534,30 +575,51 @@ def _draw_jax(t, window, iters, period, group, coarse, kq, u, wk, psi):
     return row, level
 
 
-def sample(dl, key, x, u, T, t, positron=False):
+def sample(dl, key, x, u, T, t, positron=False, chunk=None):
     """Device draw of the tracker-entry state of each start (x, u [n, 3], T kinetic energy, t; device or host
     arrays, computed in the library's device dtype). Returns dict has_entry, x, u, T, t (the plane state; not
     meaningful where has_entry is False), exited (left the target), level1, level2 (donor levels; level2 -1 without
-    an exit). Starts outside the target envelope are refused before any draw (one host read)."""
+    an exit). Starts outside the target envelope are refused before any draw (one host read). Directions need not be
+    unit vectors. chunk: queries per draw step (default :data:`CHUNK`)."""
     import jax
     dt = dl.target["keys"].dtype
-    return sample_uniforms(dl, jax.random.uniform(key, (len(x), 4), dt), x, u, T, t, positron)
+    return sample_uniforms(dl, jax.random.uniform(key, (len(x), 4), dt), x, u, T, t, positron, chunk)
 
 
-def sample_uniforms(dl, us, x, u, T, t, positron=False):
+def sample_uniforms(dl, us, x, u, T, t, positron=False, chunk=None):
     """:func:`sample` with the uniforms given (n, 4): stage 1 takes columns 0-1, stage 2 columns 2-3."""
     import jax.numpy as jnp
     fr = dl.frame
     dt = dl.target["keys"].dtype
     x, u, T, t, us = (jnp.asarray(v, dt) for v in (x, u, T, t, us))
+    u = _unit(jnp, u)
     out = (jnp.hypot(x[:, 0] - fr["ax"], x[:, 1]) > fr["r_env"]) | (x[:, 2] < fr["z_lo"]) | (x[:, 2] > fr["z_hi"])
-    nout = int(jnp.sum(out))
-    if nout:
-        raise OutOfDomain(f"{TARGET}: {nout} starts outside the target envelope")
-    return _sample_jit()(dl.target, dl.ds, dl.frame, us, x, u, T, t, static=dl.static, positron=bool(positron))
+    bad = np.flatnonzero(np.asarray(out))
+    if bad.size:
+        raise OutOfDomain(TARGET, "start position (target envelope)", bad)
+    return _sample_jit()(dl.target, dl.ds, dl.frame, us, x, u, T, t, static=dl.static, positron=bool(positron),
+                         chunk=int(chunk or CHUNK))
 
 
-def _sample_impl(t1, t2, fr, us, x, u, T, t, static, positron):
+def _sample_impl(t1, t2, fr, us, x, u, T, t, static, positron, chunk):
+    """The draw of every query, in steps of ``chunk`` queries (lax.map; the last step padded with copies of the
+    first query, which is inside the envelope), so the (queries x window x keys) gathers stay bounded."""
+    import jax
+    import jax.numpy as jnp
+    n = x.shape[0]
+    if n <= chunk:
+        return _sample_rows(t1, t2, fr, us, x, u, T, t, static, positron)
+    m = -(-n // chunk)
+    pad = m * chunk - n
+
+    def steps(a):
+        a = jnp.concatenate([a, jnp.broadcast_to(a[:1], (pad,) + a.shape[1:])]) if pad else a
+        return a.reshape((m, chunk) + a.shape[1:])
+    out = jax.lax.map(lambda a: _sample_rows(t1, t2, fr, *a, static, positron), tuple(map(steps, (us, x, u, T, t))))
+    return {k: v.reshape((m * chunk,) + v.shape[2:])[:n] for k, v in out.items()}
+
+
+def _sample_rows(t1, t2, fr, us, x, u, T, t, static, positron):
     import jax.numpy as jnp
     w1, w2, it1, it2, per1, per2 = static
     n = x.shape[0]
@@ -587,7 +649,7 @@ def _sample_jit():
     """The jitted draw (tables are arguments, not constants; compiled per shape, dtype and static constants)."""
     if not _JIT:
         import jax
-        _JIT.append(jax.jit(_sample_impl, static_argnames=("static", "positron")))
+        _JIT.append(jax.jit(_sample_impl, static_argnames=("static", "positron", "chunk")))
     return _JIT[0]
 
 

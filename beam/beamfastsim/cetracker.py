@@ -363,6 +363,8 @@ class DeviceChain:
     rows, often after a large energy loss upstream). Compare per generated electron, or apply the emulated filter to
     both arms: `nrow_dts` with `dts_keep` (with the calorimeter's visible energy where there is one)."""
 
+    entry = None                                   # entrylib draw tables (set by __init__ with entry_library)
+
     def __init__(self, offline_root, maps, gdml, geom="Offline/Mu2eG4/geom/geom_2021_PhaseI_v03.txt",
                  response=None, digi_cond=None, dtype="float64", origin=ORIGIN, chord_mm=10.0, lanes=None,
                  ce_unroll=True, ce_shrink=2, digi_chunk=8000, resident_digis=True, complete_outer_wall=False,

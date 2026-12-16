@@ -159,16 +159,28 @@ def test_refusals(lib, tmp_path):
     L = _loaded(tmp_path, g, t1, t2)
     x, u, T, t = _starts(np.random.default_rng(6), 10, g)
     x[3, 2] += 500.0                                       # outside the target envelope
-    with pytest.raises(OutOfDomain):
+    with pytest.raises(OutOfDomain) as e:
         EL.sample_numpy(L, np.random.default_rng(0), x, u, T, t)
-    with pytest.raises(OutOfDomain):
+    assert e.value.rows.tolist() == [3] and e.value.library == EL.TARGET
+    with pytest.raises(OutOfDomain) as e:
         EL.sample(EL.to_device(L), jax.random.PRNGKey(0), x, u, T, t)
-    with pytest.raises(OutOfDomain, match="layout or field"):
+    assert e.value.rows.tolist() == [3]
+    with pytest.raises(OutOfDomain):
+        EL.record(g, (0.0, 0.0, 1.0), x, u, np.full(10, 100.0), t)
+    with pytest.raises(ValueError, match="physics"):
+        EL.record(g, (0.0, 0.0, 1.0), x[:3], u[:3], np.full(3, 100.0), t[:3], msc=False)
+    with pytest.raises(EL.LibraryMismatch, match="another target"):          # stage 1 pins the field too
         EL.load(tmp_path / "t.npz", tmp_path / "d.npz", g, "other-maps")
-    with pytest.raises(OutOfDomain, match="layout or field"):
+    with pytest.raises(EL.LibraryMismatch, match="another layout"):
         EL.load(tmp_path / "t.npz", tmp_path / "d.npz", _geom(plane=8600.0), "toy-maps")
-    with pytest.raises(OutOfDomain, match="another target"):
+    with pytest.raises(EL.LibraryMismatch, match="another target"):
         EL.load(tmp_path / "t.npz", tmp_path / "d.npz", _thin(), "toy-maps")
+    t1b, t2b = EL.build([_toy_record(*_starts(np.random.default_rng(8), 2000, g))], g, "toy-maps")
+    EL.save_target(tmp_path / "t_other.npz", t1b)
+    t2c = dict(t2b, target_identity=np.array("another stage 1"))
+    EL.save_ds(tmp_path / "d_other.npz", t2c)
+    with pytest.raises(EL.LibraryMismatch, match="another target library"):
+        EL.load(tmp_path / "t_other.npz", tmp_path / "d_other.npz", g, "toy-maps")
     with pytest.raises(ValueError, match="no shipped"):
         EL.resolve("default")
 
@@ -181,10 +193,51 @@ def _thin():
     return C.CEGeometry(beam, 454.0, 728.4, 20.0, z_plane=8539.9)
 
 
-def test_a_moved_target_keeps_the_target_stage():
+def test_identities_pin_placement_field_and_outer_absorber():
     g, h = _geom(), _geom(foil_z0=5900.0)
-    assert EL.target_identity(EL.target_frame(g)) == EL.target_identity(EL.target_frame(h))
+    assert EL.target_identity(EL.target_frame(g), "m") != EL.target_identity(EL.target_frame(h), "m")  # moved
+    assert EL.target_identity(EL.target_frame(g), "m") != EL.target_identity(EL.target_frame(g), "n")  # field
     assert EL.layout_identity(g, "m") != EL.layout_identity(h, "m")
+    import dataclasses
+    tapered = dataclasses.replace(g, opa_rin1=g.opa_rin1 + 10.0)
+    assert EL.layout_identity(g, "m") != EL.layout_identity(tapered, "m")
+
+
+def test_maps_identity_covers_the_grids(tmp_path):
+    (tmp_path / "A.header").write_text("h")
+    (tmp_path / "A.bin").write_bytes(b"1")
+    one = EL.maps_identity([tmp_path / "A.header"])
+    (tmp_path / "A.bin").write_bytes(b"2")
+    assert EL.maps_identity([tmp_path / "A.header"]) != one
+
+
+def test_surface_bins_survive_tied_coordinates(lib):
+    g = lib[0]
+    rec = _toy_record(*_starts(np.random.default_rng(9), 4000, g))
+    face = np.arange(4000) % 2 == 0
+    rec["env_side"] = np.where(face, 1, 2).astype(np.int8)
+    rec["env_x"][face] = [AXIS + 30.0, 0.0, 5900.0]            # every end-face exit at one radius
+    t1, t2 = EL.build([rec], g, "toy-maps")
+    assert t2["s_edges"].shape == (2, EL.NS2 + 1)
+
+
+@pytest.mark.parametrize("dtype", (np.float32, np.float64))
+def test_chunked_draws_equal_one_step_and_directions_need_not_be_unit(lib, tmp_path, dtype):
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    g, t1, t2 = lib
+    dl = EL.to_device(_loaded(tmp_path, g, t1, t2), dtype)
+    rng = np.random.default_rng(10)
+    x, u, T, t = _starts(rng, 1000, g)
+    us = rng.uniform(size=(1000, 4))
+    one = EL.sample_uniforms(dl, us, x, u, T, t)
+    for got in (EL.sample_uniforms(dl, us, x, u, T, t, chunk=96), EL.sample_uniforms(dl, us, x, 3.0 * u, T, t)):
+        for k in ("has_entry", "exited", "level1", "level2"):
+            np.testing.assert_array_equal(np.asarray(got[k]), np.asarray(one[k]), err_msg=k)
+        m = np.asarray(one["has_entry"])
+        for k in ("x", "u", "T", "t"):
+            np.testing.assert_allclose(np.asarray(got[k])[m], np.asarray(one[k])[m],
+                                       rtol=1e-5 if dtype == np.float32 else 1e-12, atol=1e-3, err_msg=k)
 
 
 def test_domain_counts_count_the_levels():

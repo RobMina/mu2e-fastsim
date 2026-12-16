@@ -124,7 +124,7 @@ def test_library_transport_takes_the_draw(dtype, tmp_path):
                                                                                         keepdims=True) * pm[:, None]),
                                rtol=1e-6 if dtype == np.float32 else 1e-12)
     has = np.asarray(res["has_entry"])
-    assert 0.3 < has.mean() < 0.8
+    assert 0.25 < has.mean() < 0.5                          # isotropic with cos(theta) > 0.3: about 0.35
     np.testing.assert_allclose(np.asarray(res["x"])[has, 2], 8539.9, atol=1e-2)
     assert (np.asarray(res["nrow"])[~has] == 0).all() and (np.asarray(res["nrow"])[has] > 0).all()
 
