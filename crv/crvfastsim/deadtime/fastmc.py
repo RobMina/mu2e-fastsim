@@ -1,6 +1,10 @@
 """Fast MC CRV deadtime: pool CRV steps mixed with the stock law, the fast CRV response and finder, then the stock
 deadtime ladder against the conversion-electron track-time distribution.
 
+The default run configuration is ``run2_v09_mdc2025bj``: the CRV response and reconstruction of SimJob MDC2025bj
+(Offline v13_52_00, CRVResponse/CRVReco epilog_MDC2020_v01) on the mixing law below. ``--rc run2_v09`` reproduces
+the reference sample's own CRV response and reconstruction.
+
 Stock reference (the DocDB 58017 sample, nts.mu2e.CeEndpointMix2BBTriggered.MDC2020-001):
   digitisation  MDC2020aw (Offline v10_41_00): CRVResponse prolog_v11 on crv_counters_v09, Mix.fcl + TwoBB.fcl
                 (PBISim lognormal: extendedMean 3.93e7, SDF 0.6, cutMax 2.36e8, beam primary), SimEfficiencies2 of
@@ -480,7 +484,7 @@ def _precision():
     return precision
 
 
-def main(argv=None):
+def _parser():
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--pools", type=Path, required=True, help="manifest JSON of dumped pool files")
@@ -508,7 +512,11 @@ def main(argv=None):
     ap.add_argument("--native-lookup-dir", default=None)
     ap.add_argument("--intensity-from", type=Path, default=None,
                     help="npz with 'nprotons': resample these intensities (the reference sample's) instead of the law")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None):
+    a = _parser().parse_args(argv)
     precision = _precision()
     fdt = np.dtype(precision.NAME).type   # host arithmetic of the design MC and the ladder follows the device precision
     approx = Approximations(pool_mode=a.pool_mode, thermal_noise=not a.no_thermal,

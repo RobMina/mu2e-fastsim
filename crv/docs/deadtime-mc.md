@@ -53,14 +53,15 @@ the ladder from pool CRV steps instead of a stock ntuple:
 3. `event_timing`: the event-window bunch times of `EventWindowMarkerProducer` (MC: -200 ns plus a clock phase that
    steps by -5 ns per bunch; reconstructed: MC + N(0, 0.5 ns); 68 or 67 ticks).
 4. `respond`: `onspill.run` (photons, SiPM, waveforms, digis, pulses, coincidence finder) with run configuration
-   `run2_v09_mdc2025bj` (default; `--rc run2_v09` gives the MDC2020 reference below), then a cluster table with the EventNtuple quantities the ladder uses (time, start, end, PE, hits,
-   PE per layer and per layer and side).
+   `run2_v09_mdc2025bj` (default; `--rc run2_v09` gives the MDC2020 reference below), then a cluster table with
+   the EventNtuple quantities the ladder uses (time, start, end, PE, hits, PE per layer and per layer and side).
 5. `deadtime_ladder`: each microbunch is paired with `tracks_per_bunch` track times drawn from the stock selected
    tracks (`TTRK.npz`, from the stock skims); `err_bunch` is the error with the bunch as the independent unit.
 
 Stock configuration reproduced by the default, `run2_v09_mdc2025bj`: crv_counters_v09 as SimJob MDC2025bj digitises
 it (Offline v13_52_00, Production `JobConfig/common/MDC2020.fcl` with CRVResponse and CRVReco `epilog_MDC2020_v01`).
-Tables and reflectors as `run2_v09`; yields 28610 / 30482 / 39794 / 23841 (C1, C2 zero) x 0.84; the sector cuts below;
+Tables and reflectors as `run2_v09`; yields 28610 / 30482 / 39794 / 23841 (C1, C2 zero) x 0.84; the epilog's
+sectorConfig (the values of `RUN2_CUTS` below);
 every other CRV setting at the v13_52_00 defaults (singlePEWaveform_v4, ringing subtraction, reflected-pulse cut, NaN
 step end time taken as the start time, truncated SiPM pixel ids). Intensity, donor rates, donor order and conditions as
 in the table.
@@ -75,7 +76,7 @@ The MDC2020 reference sample's lineage, reproduced by `run2_v09`:
 |---|---|---|
 | Geometry of the steps and the response | crv_counters_v09 (Offline v10_41_00) | `run2_v09` |
 | Photon yields, scale | CRVResponse prolog_v11: 28573 / 30442 / 39794 / 23811, x 0.91 | same |
-| SiPM, waveform, digitiser, pulse reco | prolog_v11 / CRVReco prolog_v12 (v13_00_04) | same values (fastsim defaults) |
+| SiPM, waveform, digitiser, pulse reco | prolog_v11 / CRVReco prolog_v12 (v13_00_04) | same values (the v13_41_00 model, `offline_model`) |
 | Coincidence cuts | CRVReco prolog_v12 sectorConfig, usePulseOverlaps false | `RUN2_CUTS` (identical) |
 | Thermal noise | 0.1 MHz per SiPM | same (`--no-thermal` turns it off) |
 | Intensity | ProtonBunchIntensityLogNormal: mean 3.93e7, SDF 0.6, cut 2.36e8 | same |
@@ -170,6 +171,7 @@ per-design MC. Each model is calibrated per sector on the nominal design's MC (s
 by the model, never read from a measurement): method F with `f_acc = 0.5`, pure k-of-N accidentals (`f_acc = 1`),
 penetrating showers only (`f_acc = 0`), rate scaling by scintillator volume, and method F with `f_acc` fitted to the
 other designs (leave-one-out). Scores on ratios to nominal: bias, spread, Spearman rank correlation and mean pull.
+The models use the run configuration the reports record (they must all agree; `--rc`, if given, must match).
 
 ## Status
 

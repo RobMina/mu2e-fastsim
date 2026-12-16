@@ -2,9 +2,12 @@
 JobConfig/common/MDC2020.fcl with CRVResponse / CRVReco epilog_MDC2020_v01), and the deadtime chain's default."""
 import dataclasses
 import inspect
+import json
+
+import pytest
 
 from crvfastsim import runconfig
-from crvfastsim.deadtime import fastmc
+from crvfastsim.deadtime import fastmc, models
 
 SECTORS = ["R1", "R2", "R3", "R4", "R5", "R6", "L1", "L2", "L3", "T1", "T2", "T3", "T4", "T5", "E1", "E2", "U",
            "D1", "D2", "D3", "D4", "C1", "C2", "C3", "C4"]
@@ -38,7 +41,7 @@ def test_sectors_yields_and_scale_are_the_epilog():
 
 def test_cuts_are_the_epilog():
     rc = runconfig.get("run2_v09_mdc2025bj")
-    assert list(rc.cuts) == SECTORS
+    assert list(rc.cuts) == SECTORS and len(CUTS) == len(SECTORS)
     for n, want in zip(SECTORS, CUTS):
         assert tuple(float(x) for x in dataclasses.astuple(rc.cuts[n])) == tuple(float(x) for x in want), n
 
@@ -49,3 +52,19 @@ def test_offline_model_and_deadtime_default():
     assert rc.window == runconfig.get("run2_v09").window
     assert runconfig.get("run2_v09").offline_model == "v13_41_00"          # the MDC2020 reference stays as it was
     assert inspect.signature(fastmc.setup).parameters["rc_name"].default == "run2_v09_mdc2025bj"
+    assert fastmc._parser().get_default("rc") == "run2_v09_mdc2025bj"
+
+
+def test_models_take_the_reports_run_configuration(tmp_path):
+    """models.py scores against the configuration the fastmc reports were made with and refuses a mismatch."""
+    rep = tmp_path / "nominal.json"
+    rep.write_text(json.dumps({"rc": "run2_v09_mdc2025bj"}))
+    runs = tmp_path / "runs.json"
+    runs.write_text(json.dumps({"nominal": {"report": str(rep)}}))
+    with pytest.raises(SystemExit, match="differ"):
+        models.main(["--runs", str(runs), "--out", str(tmp_path / "out.json"), "--rc", "run2_v09"])
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps({}))                                     # a report from before the field: run2_v09
+    runs.write_text(json.dumps({"nominal": {"report": str(rep)}, "d1": {"report": str(old)}}))
+    with pytest.raises(SystemExit, match="differ"):
+        models.main(["--runs", str(runs), "--out", str(tmp_path / "out.json")])
