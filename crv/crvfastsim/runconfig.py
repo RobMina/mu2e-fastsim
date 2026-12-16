@@ -186,7 +186,7 @@ class RunConfig:
 
     def sipm(self):
         from .response import sipm as SI
-        return dataclasses.replace(SI.SiPMConfig(), pixel_id=self.pixel_id())
+        return dataclasses.replace(SI.MU2E_CRV_SIPM, pixel_id=self.pixel_id())
 
     def chain_config(self, **kw):
         """ChainConfig of this run configuration; the waveform and pulse-reco settings of offline_model (left None,
