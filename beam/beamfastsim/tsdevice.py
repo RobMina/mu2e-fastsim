@@ -66,6 +66,10 @@ MATERIAL_SLOTS = int(os.environ.get("TSDEV_MATERIAL_SLOTS", 2))  # materials sam
 # sampling loops, smallest lane bucket after the inputs are exhausted (= pool: one compiled shape).
 STEPS_PER_ITERATION = int(os.environ.get("TSDEV_STEPS_PER_ITERATION", 1))
 UNROLL_LOSS = os.environ.get("TSDEV_UNROLL_LOSS", "1") == "1"
+# Approximation, off by default: TSDEV_ELOSS_DTYPE=float32 samples the TS energy-loss fluctuations (the Urban sampler's
+# draws and per-sample arithmetic) in float32 inside a float64 chain; the sampler's ionisation sum, the mean loss, the
+# kicks, the decays, the DS stage and the transport stay float64. "default" samples in the chain's dtype.
+ELOSS_DTYPE = os.environ.get("TSDEV_ELOSS_DTYPE", "default")
 MIN_BUCKET = int(os.environ["TSDEV_MIN_BUCKET"]) if os.environ.get("TSDEV_MIN_BUCKET") else None
 # smallest gathered sub-batch of the step's shortening cascade and DS-plane re-measure (below it every lane runs the
 # round); "" picks it per backend, as the bucket floor
@@ -314,6 +318,9 @@ def make_ts_step(field, geom, s, layout=Layout()):
     # float32 (x64 off): DS-plane endpoints are tested this far upstream of the closed envelope face; 0 in float64
     plane_tol = 0.0 if jax.config.jax_enable_x64 else PLANE_TOL_F32
     step_cap = s.max_steps
+    if ELOSS_DTYPE not in ("default", "float32"):
+        raise ValueError(f"TSDEV_ELOSS_DTYPE must be default or float32, not {ELOSS_DTYPE!r}")
+    loss_dt = jnp.float32 if ELOSS_DTYPE == "float32" else None
     if step_cap >= _DRAW_LIFE or 2 * MATERIAL_SLOTS > _DRAW_DECAY:
         raise ValueError("max_steps and MATERIAL_SLOTS must keep step and draw tags apart")
     # step shortening margin below a cap: 1e-6 in float64 (tstransport); float32 chords near |x| ~ 4 m carry ~5e-4 mm
@@ -526,9 +533,11 @@ def make_ts_step(field, geom, s, layout=Layout()):
                 cold = tk <= phys.TK_STOP_MEV
                 length = jnp.where(active, mm, 1.0)
                 mean = eloss_jax._dedx(c, pas, 1e9, mass) * length
+                sd = loss_dt or pas.dtype                  # the sampler computes in the dtype of p (float32 opt-in)
                 loss = jax.vmap(lambda k, c1, p1, l1, m1: eloss_jax._sample(
                     k, c1, p1[None], l1[None], 1e9, m1, unroll=UNROLL_LOSS)[0])(
-                    _sub(keys, _DRAW_LOSS + 2 * slot), c, pas, length, mass)
+                    _sub(keys, _DRAW_LOSS + 2 * slot), c, pas.astype(sd), length.astype(sd),
+                    mass.astype(sd)).astype(pas.dtype)
                 loss = jnp.maximum(jnp.where(loss >= tk, mean, loss), 0.0)
                 rem = jnp.maximum(tk - loss, 0.0)
                 stop = cold | (rem <= phys.TK_STOP_MEV)

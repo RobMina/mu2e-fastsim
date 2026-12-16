@@ -309,6 +309,37 @@ def test_lifetime_key_is_no_step_key():
     assert dev.Settings().max_steps < dev._DRAW_LIFE
 
 
+def test_float32_eloss_option(monkeypatch):
+    """TSDEV_ELOSS_DTYPE=float32 (an approximation, off by default) samples the TS energy loss in float32 inside a
+    float64 chain: the losses change at float32 precision, so the range-out fraction and the mean stopping depth of
+    muons in a thick slab agree with the default within statistics, while the result is not the default's bit for
+    bit; any other value is refused."""
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.5)
+    n = 2000
+    pz = np.random.default_rng(2).uniform(80.0, 120.0, n)     # ranges about the 40 mm slab
+    out = {}
+    with dev.precision_scope("float64"):
+        geom = Tube(slab=40.0)
+        x = np.tile([-100.0, 0, 0], (n, 1))
+        p = np.stack([np.zeros(n), np.zeros(n), pz], 1)
+        for mode in ("default", "float32"):
+            monkeypatch.setattr(dev, "ELOSS_DTYPE", mode)
+            chunk = dev.make_ts_chunk(Zero(), geom, settings, chunk=16)
+            out[mode] = dev.transport_ts(chunk, geom, x, p, np.zeros(n), np.full(n, 13), jax.random.PRNGKey(6),
+                                         min_bucket=64)
+        assert out["float32"].p.dtype == np.float64
+        monkeypatch.setattr(dev, "ELOSS_DTYPE", "float16")
+        with pytest.raises(ValueError, match="TSDEV_ELOSS_DTYPE"):
+            dev.make_ts_chunk(Zero(), geom, settings, chunk=16)
+    d, f = out["default"], out["float32"]
+    stop_d, stop_f = np.asarray(d.fate) == dev.RANGEOUT, np.asarray(f.fate) == dev.RANGEOUT
+    assert 0.2 < stop_d.mean() < 0.95
+    assert abs(stop_f.mean() - stop_d.mean()) < 4 * np.sqrt(stop_d.mean() * (1 - stop_d.mean()) / n)
+    zd, zf = np.asarray(d.x)[stop_d, 2], np.asarray(f.x)[stop_f, 2]
+    assert abs(zf.mean() - zd.mean()) < 4 * np.hypot(zd.std() / np.sqrt(len(zd)), zf.std() / np.sqrt(len(zf)))
+    assert not np.array_equal(np.asarray(f.p), np.asarray(d.p))
+
+
 def test_particle_keys_follow_the_index():
     a = np.asarray(dev.particle_keys(jax.random.PRNGKey(3), 5))
     assert len({tuple(r) for r in a}) == 5
