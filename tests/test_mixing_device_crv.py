@@ -696,13 +696,12 @@ def _charges_report(model):
     return charges
 
 
-def test_charge_blocks_match_shared_buffers(setup):
-    """charge_blocks: per-block substep and arrival buffers sized to the demand give the same charges (every fired
-    charge, in order) and the same digis, pulses and clusters as the shared buffers; the shared buffers stay the
-    default."""
+def test_photon_blocks_match_shared_buffers(setup):
+    """photon_blocks: per-block arrival buffers sized to the demand give the same charges (every fired charge, in
+    order) and the same digis, pulses and clusters as the shared buffer; the shared buffer stays the default."""
     cap = capacity()
     dense = adapter(setup, cap)
-    assert dense.charge_blocks == () and "charge_blocks" not in dense.metadata
+    assert dense.photon_blocks == () and "photon_blocks" not in dense.metadata
     collection, timing = inputs()   # the default rows fit the default buffers (more rows overflow the crosstalk ones)
     key = jax.random.key(23)
     args = collection, timing, dense.assets, key
@@ -711,10 +710,10 @@ def test_charge_blocks_match_shared_buffers(setup):
     sub, arr = np.asarray(q0["usage"]["substeps_blocks"]), np.asarray(q0["usage"]["photons_blocks"])
     assert sub.shape == arr.shape == (len(dense.blocks),) and arr.sum() > 0
     assert sub.max() == q0["usage"]["substeps"] and arr.max() == q0["usage"]["photons"]
-    blocks = [[max(int(s), 1), max(int(a), 1)] for s, a in zip(sub, arr)]        # exactly the demand: the tightest fit
-    assert any(b[0] < cap["substeps"] or b[1] < cap["photons"] for b in blocks)
-    tight = adapter(setup, {**cap, "charge_blocks": blocks})
-    assert tight.metadata["charge_blocks"] == blocks
+    blocks = [max(int(a), 1) for a in arr]        # exactly the demand: the tightest fit
+    assert any(b < cap["photons"] for b in blocks)
+    tight = adapter(setup, {**cap, "photon_blocks": blocks})
+    assert tight.metadata["photon_blocks"] == blocks
     q1, e1 = run(_charges_report(tight), *(collection, timing, tight.assets, key))
     assert not any(e1.values()), e1
     n = int(q0["mask"].sum())
@@ -728,14 +727,14 @@ def test_charge_blocks_match_shared_buffers(setup):
         np.testing.assert_array_equal(a, b)
 
 
-def test_charge_blocks_flag_overflow_and_validate(setup):
-    collection, timing = inputs(rows=8)
+def test_photon_blocks_flag_overflow_and_validate(setup):
+    collection, timing = inputs()
     cap = capacity()
     nblocks = len(adapter(setup).blocks)
-    small = adapter(setup, {**cap, "charge_blocks": [[1, 1]] * nblocks})
+    small = adapter(setup, {**cap, "photon_blocks": [1] * nblocks})
     _, errors = run(small.charges, collection, timing, small.assets, jax.random.key(23))
-    assert errors["crv_substeps"] or errors["crv_photons"]
-    for bad in ([[1, 1]] * (nblocks + 1), [[cap["substeps"] + 1, 1]] * nblocks, [[1, cap["photons"] + 1]] * nblocks,
-                [[0, 1]] * nblocks, [[1.0, 1]] * nblocks, []):
-        with pytest.raises(ValueError, match="charge_blocks"):
-            adapter(setup, {**cap, "charge_blocks": bad})
+    assert errors["crv_photons"] and not errors["crv_substeps"]
+    for bad in ([1] * (nblocks + 1), [cap["photons"] + 1] * nblocks, [0] * nblocks, [1.0] * nblocks, [[1, 1]] * nblocks,
+                []):
+        with pytest.raises(ValueError, match="photon_blocks"):
+            adapter(setup, {**cap, "photon_blocks": bad})
