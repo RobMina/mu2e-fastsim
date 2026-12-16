@@ -340,7 +340,13 @@ class DeviceChain:
     nrow is drawn from the library given the entry helix and the tracker is not transported (no steps, no digis,
     no deltas; a call with digis and digi_cond is refused; the albedo option has no effect on nrow, the library
     holds the default chain's rows). track_observables: "quality" (default: the track observables are NaN unless the
-    fit passes the quality) or, opt-in, "fit" (kept for every fitted track; same draws)).
+    fit passes the quality) or, opt-in, "fit" (kept for every fitted track; same draws)). eloss_rounds: Poisson rounds
+    of the tracker's Urban loss sampler (opt-in approximation eloss_poisson_rounds). lane_floor (opt-in approximation
+    lane_floor): None (default: each transport's own floor, 64 lanes) or a power of two: the CE-chain, tracker and
+    albedo transports compact their live lanes into buckets of at least this many lanes. Their draws are positional
+    in the bucket, so another floor is a new random stream of the same model (other events, the same
+    distributions), cheaper on a CPU core where padded lanes cost full price. The albedo's return buffer keeps its
+    64-row minimum (its first launch); the floor applies to the return transport's compaction.
 
     Births taken from a primary dts (e.g. CeEndpoint) are conditioned on Geant4's own transport of them passing the
     dts PrimaryFilter; this chain transports them afresh, so some of them fail it here (an entry with few or no step
@@ -352,10 +358,14 @@ class DeviceChain:
                  ce_unroll=True, ce_shrink=2, digi_chunk=8000, resident_digis=True, complete_outer_wall=False,
                  albedo="default", albedo_species="all", albedo_max_chords=8192, deltas=None, response_config=None,
                  response_cuts=None, nrow_library=None, track_observables="quality", digi_electronics="default",
-                 eloss_rounds=32):
+                 eloss_rounds=32, lane_floor=None):
         if track_observables not in ("quality", "fit"):
             raise ValueError("track_observables: 'quality' or 'fit'")
         self.track_observables = track_observables
+        if lane_floor is not None and (isinstance(lane_floor, (bool, np.bool_))
+                                       or not isinstance(lane_floor, (int, np.integer))
+                                       or lane_floor < 1 or lane_floor & (lane_floor - 1)):
+            raise ValueError(f"lane_floor must be None or a power of two, not {lane_floor!r}")
         if nrow_library is not None and (deltas is not None or response is None):
             raise ValueError("nrow_library (sampled rows) has no tracker steps and feeds only the response: it takes "
                              "no deltas, and needs a response")
@@ -367,6 +377,8 @@ class DeviceChain:
         from . import cechain_jax
         self.dt = np.dtype(dtype)
         self.lanes = lanes
+        # approximation lane_floor: nothing passed at the default, so each transport keeps its own floor
+        self._mb = {} if lane_floor is None else {"min_bucket": int(lane_floor)}
         self.ce_unroll = ce_unroll
         self.ce_shrink = ce_shrink                 # cechain_jax compaction: bucket shrink factor (2 = its default)
         self.digi_chunk = digi_chunk
@@ -456,7 +468,7 @@ class DeviceChain:
         tic = time.perf_counter()
         r = cechain_jax.transport(jax.random.fold_in(key, 0), self.cg, self.maps, x, u, p, t0, h=10.0,
                                   dtype=self.dt, lanes=self.lanes, unroll=self.ce_unroll, shrink=self.ce_shrink,
-                                  device_out=True, positron=bool(positron))
+                                  device_out=True, positron=bool(positron), **self._mb)
         t_ce = time.perf_counter() - tic
         has = r.fate == cechain.PLANE
         T = r.T
@@ -468,7 +480,8 @@ class DeviceChain:
             nrow = self._nrow_sample(self.nrow, jax.random.fold_in(key, 6), has, r.x, pe)
             return dict(cechain=r, has_entry=has, x=r.x, p=pe, t=r.t, tracker=None, nrow=nrow, nrow_dts=None,
                         timing=dict(cechain_s=round(t_ce, 3), tracker_s=round(time.perf_counter() - tic, 3)))
-        trk = FJ.transport(self.trk, jax.random.fold_in(key, 1), r.x, pe, r.t, active=has, positron=bool(positron))
+        trk = FJ.transport(self.trk, jax.random.fold_in(key, 1), r.x, pe, r.t, active=has, positron=bool(positron),
+                           **self._mb)
         nrow = trk.steps["valid"].sum(axis=1)       # the conversion electron's rows (the response layer's input)
         nrow_dts = dts_rows(trk.steps)               # its rows the dts PrimaryFilter counts (first passage)
         out = {}
@@ -532,11 +545,11 @@ class DeviceChain:
         # then runs the compiled loops of the batch's own tracker call instead of compiling a ladder per count
         rows = g.shape[0]
         ret = FJ.transport(self.trk, jax.random.fold_in(key, 1), rr["x"], rr["p"], rr["t"], active=act,
-                           max_chords=self.alb_max_chords, rows=rows)
+                           max_chords=self.alb_max_chords, rows=rows, **self._mb)
         if positron:                               # the positron's own returns: charge +1, merged lane by lane
             own = rr["valid"] & rr["isce"]
             rp = FJ.transport(self.trk, jax.random.fold_in(key, 2), rr["x"], rr["p"], rr["t"], active=own,
-                              max_chords=self.alb_max_chords, positron=True, rows=rows)
+                              max_chords=self.alb_max_chords, positron=True, rows=rows, **self._mb)
             pick = lambda a, b: jnp.where(own.reshape((-1,) + (1,) * (a.ndim - 1)), a, b)
             ret = ret._replace(steps={k: pick(rp.steps[k], v) for k, v in ret.steps.items()},
                                final={k: pick(rp.final[k], v) for k, v in ret.final.items()})
@@ -834,6 +847,9 @@ def main(argv=None):
     ap.add_argument("--eloss-rounds", type=int, choices=(16, 32), default=32,
                     help="device tracker: Poisson rounds of the Urban loss sampler (default 32; 16: approximation "
                          "eloss_poisson_rounds)")
+    ap.add_argument("--lane-floor", type=int, choices=(8, 64), default=64,
+                    help="device tracker: lane floor of the CE-chain, tracker and albedo transports (default 64; 8: "
+                         "approximation lane_floor, a new random stream of the same model)")
     ap.add_argument("--albedo", default="default",
                     help="device tracker: downstream albedo library ('default': the shipped one; 'none': off)")
     ap.add_argument("--tracker", choices=("numpy", "device"), default="numpy",
@@ -845,6 +861,7 @@ def main(argv=None):
     from mu2efastsim import devloops
     devloops.select("W2", a.device_loops)        # before the device modules create a JAX backend
     eloss_flag = a.eloss_rounds                  # as given (before the approximations set theirs)
+    floor_flag = a.lane_floor
     try:
         selection = approximations.from_args(a, W2)
         selection.apply_namespace(a, ap)
@@ -864,6 +881,14 @@ def main(argv=None):
                                     "no fixed rounds")
     elif eloss_flag == 16:
         selection.set_effective("eloss_poisson_rounds", "rounds16", "--eloss-rounds 16")
+    if a.tracker != "device":
+        if floor_flag != 64:
+            ap.error("--lane-floor is a device tracker option (--tracker device)")
+        if a.lane_floor != 64:                   # set by a preset or --approx: the NumPy tracker has no lanes
+            a.lane_floor = 64
+            selection.set_effective("lane_floor", "floor64", "lane_floor is wired for the device tracker only")
+    elif floor_flag == 8:
+        selection.set_effective("lane_floor", "floor8", "--lane-floor 8")
     if a.starts and (a.tables or a.stops):
         ap.error("--starts replaces the tables and --stops")
     if not a.starts and not a.tables:
@@ -892,7 +917,8 @@ def main(argv=None):
             raise SystemExit("--tracker device needs --backend device")
         ch = DeviceChain(a.offline_root, a.maps, a.gdml, geom=a.geom, dtype=a.device_float, origin=a.origin,
                          chord_mm=a.chord_mm, lanes=a.lanes, complete_outer_wall=a.complete_outer_wall,
-                         eloss_rounds=a.eloss_rounds, albedo=None if a.albedo == "none" else a.albedo)
+                         eloss_rounds=a.eloss_rounds, lane_floor=None if a.lane_floor == 64 else a.lane_floor,
+                         albedo=None if a.albedo == "none" else a.albedo)
         tic = time.perf_counter()
         res = ch.transport(g, a.seed)
         t_ce, t_trk = res["timing"]["cechain_s"], res["timing"]["tracker_s"]
