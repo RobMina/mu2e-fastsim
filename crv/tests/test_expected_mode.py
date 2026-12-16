@@ -282,12 +282,17 @@ def _linear_design(jensen, seed=11, n=400, nchan=6):
     return d, theta, nchan, float(np.median(lq[seen]))
 
 
+@pytest.mark.parametrize("reml", [False, True])
 @pytest.mark.parametrize("jensen", [True, False])
-def test_ex_expected_likelihood_derivatives(jensen):
+def test_ex_expected_likelihood_derivatives(jensen, reml):
     """The linearized NLL's analytic gradient and its assembled Hessian (the Fisher information) against finite
     differences in every parameter: with the log-normal mean match in the row model, sigma_0, the excess noise and
-    the gains enter mu_q through sigma_q^2 / 2, and the gradient and Hessian carry that dependence."""
+    the gains enter mu_q through sigma_q^2 / 2, and the gradient and Hessian carry that dependence; so does the
+    Cox-Reid adjustment's -(log sigma_q + log sigma_t) per channel."""
     d, theta, nchan, ref = _linear_design(jensen)
+    if reml:
+        d["reml_w"] = XE._reml_weights(d, nchan)
+        assert np.isclose(d["reml_w"].sum(), len(np.unique(d["index"][d["seen"]])))
     assert 0.2 < d["seen"].mean() < 0.9
     value = lambda t: XE._nll(t, d, nchan, ref)[0].sum()  # noqa: E731
     grad = lambda t: XE._nll(t, d, nchan, ref)[1]  # noqa: E731
@@ -306,6 +311,58 @@ def test_ex_expected_likelihood_derivatives(jensen):
         d0 = dict(d, jensen=False)
         H0 = XE._hessian(theta, d0, nchan, ref, np.ones(XE.NG, bool))
         assert not np.allclose(H[XE.NP, XE.NG:XE.NG + nchan], H0[XE.NP, XE.NG:XE.NG + nchan], rtol=1e-3)
+
+
+def _incidental_design(seed=5, nchan=400, per=5, sigma0=0.7, sigma_t=1.5):
+    """Many channels with a few crossings each, drawn from the linearized row model with the log-normal mean match
+    (no walk, no excess noise, J_yield = 1): the gains are incidental parameters."""
+    rng = np.random.default_rng(seed)
+    n = nchan * per
+    idx = np.repeat(np.arange(nchan), per)
+    g = rng.normal(0, 0.1, nchan)
+    g -= g.mean()
+    o = rng.normal(0, 0.3, nchan)
+    q0 = rng.uniform(2.5, 4.0, n)
+    t0 = rng.uniform(90, 110, n)
+    lq = q0 + g[idx] - 0.5 * sigma0 ** 2 + sigma0 * rng.standard_normal(n)
+    tm = t0 + o[idx] + sigma_t * rng.standard_normal(n)
+    lthr = np.full(n, np.log(8.0))
+    seen = (lq >= lthr) & (np.abs(tm - t0) <= 4.0)
+    J = np.zeros((n, 2, XE.NP))
+    J[:, 1, 1] = 1.0
+    d = dict(index=idx, x=np.zeros(n), q0=q0, t0=t0, lthr=lthr, lo=t0 - 4.0, hi=t0 + 4.0, seen=seen,
+             lpe=np.where(seen, lq, 0.0), tm=np.where(seen, tm, t0), C=XE._coef(J), jensen=True)
+    theta = np.r_[0., 0., np.log(sigma0), np.log(sigma_t), 0., 0., np.zeros(nchan), o]
+    free = np.ones(len(theta), bool)
+    free[:XE.NP] = False
+    free[XE.NP + 2:XE.NG] = False                 # walk and excess noise held at their (zero) truth
+    return d, theta, free, nchan, float(np.median(lq[seen]))
+
+
+def test_ex_expected_reml_removes_the_incidental_width_bias():
+    """Neyman-Scott: with ~5 crossings per channel the unadjusted fit's sigma_0 is low by ~(channels / seen rows)
+    in variance, and through the log-normal mean match the mean log gain (the light yield's gauge) is pulled low by
+    half that variance; the Cox-Reid adjustment recovers both."""
+    sigma0 = 0.7
+    d, theta, free, nchan, ref = _incidental_design(sigma0=sigma0)
+    assert 0.8 < d["seen"].mean() < 0.95
+    out = {}
+    for reml in (False, True):
+        dd = dict(d, reml_w=XE._reml_weights(d, nchan) if reml else None)
+        # the start has a channel offset with negative curvature (two-sided time window): the convergence measure
+        # must use the curvature at the returned point
+        assert not np.all(np.diag(XE._hessian(theta, dd, nchan, ref, free[:XE.NG]))[free] > 0)
+        t, _, _, info = XE._inner(theta.copy(), free, dd, nchan, ref)
+        assert info["max_scaled_gradient"] < 1e-2, (reml, info)
+        out[reml] = (np.exp(t[XE.NP]) / sigma0, float(t[XE.NG:XE.NG + nchan].mean()))
+    (s_raw, g_raw), (s_adj, g_adj) = out[False], out[True]
+    # sigma_0: statistical error ~ 1/sqrt(2 x seen rows) ~ 0.017 relative; the raw fit is low by ~12%
+    assert s_raw < 0.95 and abs(s_adj - 1) < 0.05, out
+    # the mean log gain moves by half the recovered variance (paired: the same toys, nearly noise-free) ...
+    shift = 0.5 * sigma0 ** 2 * (s_adj ** 2 - s_raw ** 2)
+    assert shift > 0.025 and abs((g_adj - g_raw) - shift) < 0.25 * shift, (out, shift)
+    # ... and the adjusted one is unbiased within ~3 x its statistical error (~0.017)
+    assert abs(g_adj) < 0.05, out
 
 
 def test_expected_response_reports_clamped(setup):
