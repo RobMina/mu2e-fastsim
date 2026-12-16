@@ -6,6 +6,7 @@ thickness at random width and length, photons per step = yield x edep (public Of
 and so the cost, scale with prob x yield x edep. Results per (step, simulated SiPM) row; a muon crossing in a
 double-ended bar is 4 rows.
 """
+import dataclasses
 import json
 import os
 import time
@@ -54,7 +55,7 @@ def run_sipm(n_sipms=200_000, mean_pe=130.0, repeat=3, seed=1, jax=True, numpy_s
     a synthetic photon map (random, peaked). ~130 photons per (step, SiPM) row as in the photon bench."""
     from . import sipm
     rng = np.random.default_rng(seed)
-    cfg = sipm.SiPMConfig()
+    cfg = dataclasses.replace(sipm.MU2E_CRV_SIPM)
     pmap = sipm.photon_map(photon_map_path) if photon_map_path else rng.random((40, 40)) ** 4
     n = rng.poisson(mean_pe, n_sipms)
     chan = np.repeat(np.arange(n_sipms), n)

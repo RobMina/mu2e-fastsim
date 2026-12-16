@@ -15,14 +15,24 @@ Stock model, per SiPM (an event queue in time order):
     (1 - (1 - P_ct)^(1/4)) / P_fire(Vov); trap afterpulses (probabilities 0 here) and thermal noise
     (ThermalRate, 0 in the production extracted digitisation: digitize/NoField.fcl) are also ported.
 The run configurations set SiPMConfig.pixel_id to the release of their stock reference (runconfig).
+
+The stock values are scint-fibre-fastsim's named preset presets.MU2E_CRV_SIPM (MU2E_CRV_SIPM here); configurations
+start from it with dataclasses.replace. The crvfastsim binders of scintfibrefastsim's Mu2eSiPMBackend
+(bind_crvfastsim_sipm, bind_crvfastsim_sipm_synthetic) live here.
 """
+import dataclasses
+
 import numpy as np
 
+from scintfibrefastsim import presets
 from scintfibrefastsim.backends import sipm_pixel as _lib
+from scintfibrefastsim.backends.mu2e_sipm import Mu2eSiPMBackend, uniform_photon_map
 from scintfibrefastsim.backends.sipm_pixel import PIXEL_IDS, SiPMConfig, draw_pixels  # noqa: F401  (re-exported)
 
+MU2E_CRV_SIPM = presets.MU2E_CRV_SIPM   # the stock Offline values (a shared preset: copy with dataclasses.replace)
+
 NPIX = 41  # pixel ids 0..40 (lrint of a coordinate in [0, 40] can give 40; truncation gives 0..39)
-assert _lib.npix_of(SiPMConfig()) == NPIX
+assert _lib.npix_of(MU2E_CRV_SIPM) == NPIX
 
 
 def check_grid(cfg, who="sipm"):
@@ -82,3 +92,29 @@ def simulate(chan, time, photon, pmap, cfg, rng, t_end=1e5, t_start=0.0, thermal
     check_grid(cfg)
     return _lib.simulate(chan, time, photon, pmap, cfg, rng, t_end=t_end, t_start=t_start,
                          thermal_chans=thermal_chans, chunk=chunk)
+
+
+def bind_crvfastsim_sipm(*, sipm_module=None, photon_map=None, config=None, **kwargs):
+    """A scintfibrefastsim Mu2eSiPMBackend over this module's simulate (moved here from
+    scintfibrefastsim.backends.mu2e_sipm). sipm_module: another module with simulate and photon_map (default this one);
+    photon_map defaults to its photon_map() (needs $CRVFS_LOOKUP_DIR / Mu2e inputs; uniform_photon_map() for a public
+    synthetic one); config defaults to a copy of the module's MU2E_CRV_SIPM, else its SiPMConfig()."""
+    if sipm_module is None:
+        sim, pmap_of, preset = simulate, globals()["photon_map"], MU2E_CRV_SIPM
+    else:
+        sim, pmap_of = sipm_module.simulate, sipm_module.photon_map
+        preset = getattr(sipm_module, "MU2E_CRV_SIPM", None)
+    if config is None:
+        config = dataclasses.replace(preset) if preset is not None else sipm_module.SiPMConfig()
+    if photon_map is None:
+        photon_map = pmap_of()
+    return Mu2eSiPMBackend(simulate=sim, photon_map=photon_map, config=config, **kwargs)
+
+
+def bind_crvfastsim_sipm_synthetic(*, sipm_module=None, n=40, **kwargs):
+    """bind_crvfastsim_sipm with a uniform public photon map (no CRVFS_LOOKUP_DIR); config defaults to MU2E_CRV_SIPM
+    with truncated pixel ids and no thermal noise or traps."""
+    cfg = kwargs.pop("config", None)
+    if cfg is None:
+        cfg = dataclasses.replace(MU2E_CRV_SIPM, pixel_id="truncate", thermal_rate=0.0, trap0_prob=0.0, trap1_prob=0.0)
+    return bind_crvfastsim_sipm(sipm_module=sipm_module, photon_map=uniform_photon_map(n), config=cfg, **kwargs)

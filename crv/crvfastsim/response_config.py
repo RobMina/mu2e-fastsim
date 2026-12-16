@@ -364,7 +364,7 @@ def build(config, *, jax=False, background=None):
     """Construct the existing dataclasses; no second physics implementation."""
     from .chain import ChainConfig
     from .response.photons import ResponseConfig, SectorConfig
-    from .response.sipm import SiPMConfig
+    from .response.sipm import MU2E_CRV_SIPM
     from .reco.coinc import SectorCuts
     from dataclasses import replace
     from .reco.coinc import FINDER_MODELS
@@ -381,7 +381,8 @@ def build(config, *, jax=False, background=None):
     f['compensate_status_bits'] = tuple(f['compensate_status_bits'])
     # fields a preset does not have take its model's values (response_v1: the v13_41_00 model it was made for, with
     # the SiPM pixel ids it has always used; response_v2: v13_52_00, whose pixel ids are truncated)
-    sipm = SiPMConfig(**s) if model == DEFAULT_MODEL else SiPMConfig(**s, pixel_id=PIXEL_ID_MODELS[model])
+    sipm = replace(MU2E_CRV_SIPM, **s) if model == DEFAULT_MODEL else \
+        replace(MU2E_CRV_SIPM, **s, pixel_id=PIXEL_ID_MODELS[model])
     return ChainConfig(response=ResponseConfig(**r, nan_end_time=NAN_END_TIME_MODELS[model]), sipm=sipm,
                        finder=replace(FINDER_MODELS[model], **f),
                        waveform=replace(WAVEFORM_MODELS[model], **config['waveform']),

@@ -10,6 +10,7 @@ Needs a muse/Offline setup for the stock arm, as v4photons. --jax: the fast arm 
 
     v4sipm crvsteps.root [...] [--deviation crvphoton.csv] [--max-steps N] --outdir DIR
 """
+import dataclasses
 import time
 
 import numpy as np
@@ -37,7 +38,7 @@ def run(inputs, outdir, deviation=None, max_steps=None, seed=1, counters=None, j
     # one simulated SiPM per (event, channel): the event goes into the channel key
     key = ev * chain.CHAN_MULT + c
     t_rel = t - steps.t0.to_numpy()[s]
-    scfg = sipm.SiPMConfig()
+    scfg = dataclasses.replace(sipm.MU2E_CRV_SIPM)
     pmap = sipm.photon_map()
     if device:  # the fused photons -> SiPM path (response/device.py) on the same steps, against numpy photons + SiPM
         import jax as _jax

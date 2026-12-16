@@ -21,4 +21,4 @@ hep-simbench @ git+https://github.com/RobMina/hep-simbench.git@d4525b270b3e32b2e
 # hep-simkernels: the physics kernels (mu2efastsim.eloss, .materials, .precision, ...); same pin as pyproject.toml
 hep-simkernels @ git+https://github.com/RobMina/hep-simkernels.git@79539647f89e9f1098982fcf891cb9f4edba99f4
 # scint-fibre-fastsim: experiment-neutral lookupgen.core and the CRV photon-arrival, SiPM and waveform kernels
-scint-fibre-fastsim @ git+https://github.com/RobMina/scint-fibre-fastsim.git@ce0429d0d6900512fcccf3fd55742a402eb32506
+scint-fibre-fastsim @ git+https://github.com/RobMina/scint-fibre-fastsim.git@e9217d38b10ff3d93d67786d3295febbe85b4d69

@@ -64,7 +64,8 @@ def test_shimmed_generate_dtype_parity_smoke(dtype):
 
 
 def test_sipm_bind_helper_importable():
-    from scintfibrefastsim.backends import Mu2eSiPMBackend, bind_crvfastsim_sipm
+    from scintfibrefastsim.backends import Mu2eSiPMBackend
+    from crvfastsim.response.sipm import bind_crvfastsim_sipm, bind_crvfastsim_sipm_synthetic
 
     assert Mu2eSiPMBackend().sensor_kind == "sipm"
-    assert callable(bind_crvfastsim_sipm)
+    assert callable(bind_crvfastsim_sipm) and callable(bind_crvfastsim_sipm_synthetic)

@@ -60,7 +60,7 @@ class OpticsConfig(_O.OpticsConfig):
     native_model_scale: float = V6_OVER_CURRENT   # native tables: generated optical model -> released-table scale
 
 
-def pe_per_arrival(s=SI.SiPMConfig()):
+def pe_per_arrival(s=SI.MU2E_CRV_SIPM):
     """Mean PE per photon reaching a SiPM: fire probability at Vov, active pixel fraction, mean cross-talk."""
     fire = s.p1 * (1.0 - math.exp(-s.overvoltage / s.p2))
     active = 1.0 - 16.0 / (s.n_pixels_x * s.n_pixels_y)

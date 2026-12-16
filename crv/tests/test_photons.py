@@ -1,4 +1,5 @@
 """Unit tests for response/photons.py helpers; the lookup-table tests run only where the (Mu2e-internal) tables are."""
+from dataclasses import replace
 import os
 import sys
 from pathlib import Path
@@ -82,7 +83,7 @@ def test_jax_substeps_match_numpy_statistically():
 def test_sipm_single_photons_full_pe_and_crosstalk_rate():
     from crvfastsim.response import sipm
     rng = np.random.default_rng(3)
-    cfg = sipm.SiPMConfig()
+    cfg = replace(sipm.MU2E_CRV_SIPM)
     n = 200_000                                    # one photon per SiPM: every firing has v = Vov -> 1 PE
     out = sipm.simulate(np.arange(n), np.zeros(n), np.arange(n), np.ones((40, 40)), cfg, rng)
     assert np.allclose(out["pe"], 1.0)
@@ -94,7 +95,7 @@ def test_sipm_single_photons_full_pe_and_crosstalk_rate():
 
 def test_sipm_recovery_reduces_second_firing():
     from crvfastsim.response import sipm
-    cfg = sipm.SiPMConfig(cross_talk=0.0)
+    cfg = replace(sipm.MU2E_CRV_SIPM, cross_talk=0.0)
     pmap = np.zeros((40, 40)); pmap[5, 5] = 1.0    # lands on pixels 5-6 x 5-6
     n = 50_000
     out = sipm.simulate(np.repeat(np.arange(n), 2), np.tile([0.0, 1.0], n), np.arange(2 * n), pmap, cfg,
@@ -109,7 +110,7 @@ def test_sipm_jax_matches_numpy_statistically():
     jax = pytest.importorskip("jax")
     from crvfastsim.response import sipm, sipm_jax
     rng = np.random.default_rng(5)
-    cfg, pmap = sipm.SiPMConfig(), rng.random((40, 40)) ** 4
+    cfg, pmap = replace(sipm.MU2E_CRV_SIPM), rng.random((40, 40)) ** 4
     n = rng.poisson(60, 3000)
     chan = np.repeat(np.arange(3000), n)
     t = np.repeat(rng.uniform(0, 1e4, 3000), n) + rng.normal(0, 3, len(chan))

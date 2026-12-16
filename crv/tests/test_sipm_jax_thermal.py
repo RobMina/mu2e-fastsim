@@ -17,7 +17,7 @@ def _map():
 
 
 def _simulate(cfg=None, **kwargs):
-    return sj.simulate([], [], [], _map(), cfg or sipm.SiPMConfig(thermal_rate=0.01),
+    return sj.simulate([], [], [], _map(), cfg or replace(sipm.MU2E_CRV_SIPM, thermal_rate=0.01),
                        np.random.default_rng(81), jax.random.PRNGKey(7), **kwargs)
 
 
@@ -37,7 +37,7 @@ def test_attempt_moments_uniform_pixels_and_empty_labels(monkeypatch):
         return _echo(args, cfg, pixel_override=pixel_override)
 
     monkeypatch.setattr(sj, "run_device_sipm", record)
-    cfg = sipm.SiPMConfig(thermal_rate=0.08)
+    cfg = replace(sipm.MU2E_CRV_SIPM, thermal_rate=0.08)
     labels = np.arange(12000) * 200 + 17
     out = _simulate(cfg, t_start=10, t_end=20, thermal_chans=labels)
     counts = np.bincount(np.searchsorted(labels, out["chan"]), minlength=len(labels))
@@ -73,7 +73,7 @@ def test_optical_sentinel_and_dark_ancestry(monkeypatch):
 
     monkeypatch.setattr(sj, "run_device_sipm", echo_descendant)
     out = sj.simulate([17, 17], [1, 2], np.array([101, 102], dtype=np.uint64), _map(),
-                      sipm.SiPMConfig(thermal_rate=0.1), np.random.default_rng(81), jax.random.PRNGKey(7),
+                      replace(sipm.MU2E_CRV_SIPM, thermal_rate=0.1), np.random.default_rng(81), jax.random.PRNGKey(7),
                       t_end=100, thermal_chans=[17, 23])
     assert sum(sentinel_counts) == 2
     assert set(out["photon"]) == {-1, 101, 102}
@@ -94,7 +94,7 @@ def test_optical_and_dark_share_device_recovery():
 
     pmap = np.zeros((40, 40))
     pmap[0, 0] = 1
-    cfg = sipm.SiPMConfig(thermal_rate=0.1, p1=1, p2=0.001, cross_talk=0, inactive=())
+    cfg = replace(sipm.MU2E_CRV_SIPM, thermal_rate=0.1, p1=1, p2=0.001, cross_talk=0, inactive=())
     out = sj.simulate(np.zeros(64, np.int64), np.zeros(64), np.arange(64), pmap, cfg,
                       FixedDark(), jax.random.PRNGKey(7), t_end=2, thermal_chans=[0])
     dark = out["photon"] == -1
@@ -105,7 +105,7 @@ def test_optical_and_dark_share_device_recovery():
 
 @pytest.mark.slow   # statistical moments
 def test_empty_input_device_moments():
-    cfg = sipm.SiPMConfig(thermal_rate=0.01, cross_talk=0, inactive=())
+    cfg = replace(sipm.MU2E_CRV_SIPM, thermal_rate=0.01, cross_talk=0, inactive=())
     out = _simulate(cfg, t_end=100, thermal_chans=np.arange(256))
     counts = np.bincount(out["chan"], minlength=256)
     assert abs(counts.mean() - 1) < 5 / np.sqrt(256)
@@ -131,7 +131,7 @@ def _device_args(cfg, times, slots=None, q_ct=0):
 
 @pytest.mark.slow
 def test_preexisting_device_calls_and_shared_recovery():
-    cfg = sipm.SiPMConfig(p1=1, p2=0.001, inactive=())
+    cfg = replace(sipm.MU2E_CRV_SIPM, p1=1, p2=0.001, inactive=())
     args = _device_args(cfg, [0, 0, 20])
     old = sj.device_sipm(*args, 8, 1, 1, 40, 40)
     sentinel = sj.device_sipm(*args, 8, 1, 1, 40, 40, pixel_override=jnp.full(3, -1))
@@ -149,7 +149,7 @@ def test_preexisting_device_calls_and_shared_recovery():
 
 @pytest.mark.slow
 def test_device_dark_crosstalk_descendants():
-    cfg = sipm.SiPMConfig(p1=1, p2=0.001, inactive=())
+    cfg = replace(sipm.MU2E_CRV_SIPM, p1=1, p2=0.001, inactive=())
     args = _device_args(cfg, [4], q_ct=1)
     args = (*args[:-2], 64, 97)
     result = sj.device_sipm(*args, 8, 1, 8, 40, 40, pixel_override=jnp.array([0]))
@@ -168,7 +168,7 @@ def test_retry_preserves_pixels(monkeypatch):
         return {"stream_overflow": len(seen) == 1, "n_long_streams": 2, "max_long_stream": 65}
 
     monkeypatch.setattr(sj, "device_sipm", device)
-    sj.run_device_sipm((), sipm.SiPMConfig(), pixel_override=override)
+    sj.run_device_sipm((), replace(sipm.MU2E_CRV_SIPM), pixel_override=override)
     assert len(seen) == 2 and all(item is override for item in seen)
 
 
@@ -181,7 +181,7 @@ def test_zero_thermal_unchanged_path_and_rng(monkeypatch):
         return run(*args, **kwargs)
 
     monkeypatch.setattr(sj, "run_device_sipm", record)
-    cfg = sipm.SiPMConfig()
+    cfg = replace(sipm.MU2E_CRV_SIPM)
     rng1, rng2 = np.random.default_rng(29), np.random.default_rng(29)
     chan, times, photons = np.repeat(np.arange(4), 8), np.tile(np.arange(8.), 4), np.arange(32)
     pmap = np.zeros((40, 40))
@@ -213,14 +213,14 @@ def test_overflow_fails_closed_only_for_thermal(monkeypatch):
         return {k: np.array([1]) for k in ("chan", "time", "charge", "pe", "photon")}
 
     monkeypatch.setattr(sipm, "simulate", fallback)
-    sj.simulate([1], [1], [1], _map(), sipm.SiPMConfig(), np.random.default_rng(1), jax.random.PRNGKey(1))
+    sj.simulate([1], [1], [1], _map(), replace(sipm.MU2E_CRV_SIPM), np.random.default_rng(1), jax.random.PRNGKey(1))
     assert len(calls) == 1 and calls[0][1] == {"t_end": 1e5}
 
 
 @pytest.mark.parametrize("rate", [-1, np.nan, np.inf])
 def test_invalid_rates(rate):
     with pytest.raises(ValueError, match="thermal_rate"):
-        _simulate(sipm.SiPMConfig(thermal_rate=rate), thermal_chans=[0])
+        _simulate(replace(sipm.MU2E_CRV_SIPM, thermal_rate=rate), thermal_chans=[0])
 
 
 @pytest.mark.parametrize("kwargs", [dict(t_start=-1), dict(t_end=-1), dict(t_start=2, t_end=1),
@@ -242,20 +242,20 @@ def test_invalid_thermal_labels(labels):
                                      dict(inactive=((-1, 0),)), dict(inactive=((1.5, 0),))])
 def test_invalid_pixels(changes):
     with pytest.raises(ValueError, match="pixel"):
-        _simulate(replace(sipm.SiPMConfig(thermal_rate=0.1), **changes), thermal_chans=[0])
+        _simulate(replace(replace(sipm.MU2E_CRV_SIPM, thermal_rate=0.1), **changes), thermal_chans=[0])
 
 
 @pytest.mark.parametrize("changes", [dict(trap0_prob=0.1), dict(trap1_prob=0.1), dict(trap0_prob=-1),
                                      dict(trap1_prob=np.nan)])
 def test_traps_still_rejected(changes):
     with pytest.raises(NotImplementedError, match="trap afterpulses"):
-        _simulate(replace(sipm.SiPMConfig(), **changes))
+        _simulate(replace(sipm.MU2E_CRV_SIPM, **changes))
 
 
 @pytest.mark.parametrize("p1", [0, -1, np.nan, np.inf, 10])
 def test_invalid_thermal_firing_probability(p1):
     with pytest.raises(ValueError, match="firing probability"):
-        _simulate(sipm.SiPMConfig(thermal_rate=0.1, p1=p1), thermal_chans=[0])
+        _simulate(replace(sipm.MU2E_CRV_SIPM, thermal_rate=0.1, p1=p1), thermal_chans=[0])
 
 
 def test_zero_window_and_unknown_keyword():
@@ -270,5 +270,5 @@ def test_zero_window_and_unknown_keyword():
                                              ([[0]], [0], [0])])
 def test_invalid_optical_inputs(chan, time, photon):
     with pytest.raises(ValueError):
-        sj.simulate(chan, time, photon, _map(), sipm.SiPMConfig(), np.random.default_rng(1),
+        sj.simulate(chan, time, photon, _map(), replace(sipm.MU2E_CRV_SIPM), np.random.default_rng(1),
                     jax.random.PRNGKey(1))
