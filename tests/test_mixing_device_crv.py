@@ -700,7 +700,8 @@ def test_charge_blocks_match_shared_buffers(setup):
     """charge_blocks: per-block substep and arrival buffers sized to the demand give the same charges (every fired
     charge, in order) and the same digis, pulses and clusters as the shared buffers; the shared buffers stay the
     default."""
-    dense = adapter(setup)
+    cap = capacity(photons=1024)      # 8 rows: room for every block's arrivals in the shared buffer
+    dense = adapter(setup, cap)
     assert dense.charge_blocks == () and "charge_blocks" not in dense.metadata
     collection, timing = inputs(rows=8)
     key = jax.random.key(23)
@@ -710,7 +711,6 @@ def test_charge_blocks_match_shared_buffers(setup):
     sub, arr = np.asarray(q0["usage"]["substeps_blocks"]), np.asarray(q0["usage"]["photons_blocks"])
     assert sub.shape == arr.shape == (len(dense.blocks),) and arr.sum() > 0
     assert sub.max() == q0["usage"]["substeps"] and arr.max() == q0["usage"]["photons"]
-    cap = capacity()
     blocks = [[max(int(s), 1), max(int(a), 1)] for s, a in zip(sub, arr)]        # exactly the demand: the tightest fit
     assert any(b[0] < cap["substeps"] or b[1] < cap["photons"] for b in blocks)
     tight = adapter(setup, {**cap, "charge_blocks": blocks})
