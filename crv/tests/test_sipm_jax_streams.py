@@ -1,4 +1,5 @@
 """device_sipm: the short/long stream split gives the same charges as one table; a long-table overflow is retried."""
+from dataclasses import replace
 import sys
 from pathlib import Path
 
@@ -12,7 +13,7 @@ def _inputs():
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     from crvfastsim.response import sipm, sipm_jax
-    cfg = sipm.SiPMConfig()
+    cfg = replace(sipm.MU2E_CRV_SIPM)
     rng = np.random.default_rng(3)
     pmap = np.zeros((40, 40))
     pmap[18:22, 18:22] = 1.0                       # a narrow map piles photons onto few pixels: long streams

@@ -1,5 +1,6 @@
 """Fixed device shapes (crvfastsim.capacity): the capacity-mode draws do not depend on the buffer sizes, the fixed
 waveform synthesis gives the same digis for any capacity file, and the capacity file is derived and enforced."""
+from dataclasses import replace
 import json
 
 import numpy as np
@@ -11,7 +12,7 @@ import jax.numpy as jnp  # noqa: E402
 
 def _sipm_args(n_photons, NB=None, seed=3):
     from crvfastsim.response import sipm, sipm_jax
-    cfg = sipm.SiPMConfig()
+    cfg = replace(sipm.MU2E_CRV_SIPM)
     rng = np.random.default_rng(seed)
     pmap = np.zeros((40, 40))
     pmap[10:30, 10:30] = 1.0
@@ -62,7 +63,7 @@ def test_offset_draws_are_the_default_and_differ_from_section():
 
 def test_device_buckets_fixed_photons():
     from crvfastsim.response import sipm, sipm_jax
-    cfg = sipm.SiPMConfig()
+    cfg = replace(sipm.MU2E_CRV_SIPM)
     NB, Ms, Ntot, _ = sipm_jax.device_buckets(1000, cfg, NB=5000)
     assert NB == 5000 and Ntot >= NB + sum(Ms)
     assert sipm_jax.device_buckets(1000, cfg)[0] == 4096

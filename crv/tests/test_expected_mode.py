@@ -5,6 +5,7 @@ synthetic EX layer; no Mu2e assets. Closure against the sampled chain (photons.m
 float32 against float64, finite-difference gradient checks (hepsimlib.testing.gradcheck), no recompile when the
 parameters change, and a fit closure on crossings drawn from the expected model.
 """
+from dataclasses import replace
 import numpy as np
 import pandas as pd
 import pytest
@@ -92,7 +93,7 @@ def setup():
     rows = EXP.build_rows(steps, pdg, geom, cfg, tables, event=event)
     pmap = np.random.default_rng(2).random((40, 40)) ** 4
     return dict(geom=geom, cfg=cfg, tables=tables, steps=steps, pdg=pdg, event=event, rows=rows, pmap=pmap,
-                scfg=sipm.SiPMConfig())
+                scfg=replace(sipm.MU2E_CRV_SIPM))
 
 
 def _params(s, **kw):
@@ -217,7 +218,7 @@ def test_ex_expected_fit_closure():
     pmap = np.random.default_rng(2).random((40, 40)) ** 4
     obs = _observations(geom, 600)
     rows = np.arange(len(obs["channel"]))
-    fwd = XE.ExpectedForward(obs, rows, geom, cfg, sipm.SiPMConfig(), tables, pmap)
+    fwd = XE.ExpectedForward(obs, rows, geom, cfg, replace(sipm.MU2E_CRV_SIPM), tables, pmap)
     truth = np.array([0.08, -0.12, 0.06])
     f, _ = fwd.value(truth)
     rng = np.random.default_rng(4)
@@ -248,7 +249,7 @@ def test_ex_expected_fit_closure():
 def test_ex_expected_forward_jacobian(setup):
     geom, cfg, L = _geometry(), _config(), _table()
     obs = _observations(geom, 20)
-    fwd = XE.ExpectedForward(obs, np.arange(len(obs["channel"])), geom, cfg, sipm.SiPMConfig(), {"synth": L},
+    fwd = XE.ExpectedForward(obs, np.arange(len(obs["channel"])), geom, cfg, replace(sipm.MU2E_CRV_SIPM), {"synth": L},
                              setup["pmap"])
     J = fwd.jacobian(np.zeros(3))
     h = 1e-5

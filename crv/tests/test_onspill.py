@@ -26,7 +26,7 @@ def conditions():
 
 
 def config(**kw):
-    return CH.ChainConfig(window=(200, 1500), sipm=replace(CH.SI.SiPMConfig(), thermal_rate=1e-4), **kw)
+    return CH.ChainConfig(window=(200, 1500), sipm=replace(CH.SI.MU2E_CRV_SIPM, thermal_rate=1e-4), **kw)
 
 
 def steps(t0=(300.,), t1=None, keys=None):
