@@ -1,0 +1,198 @@
+"""Unit tests: the two-stage stop -> tracker-entry transfer libraries (beamfastsim.entrylib), on synthetic records of
+an axially symmetric toy transfer (no transport): build, save/load checks, host vs device draws, the azimuth fold,
+the energy and time shifts, refusals."""
+import numpy as np
+import pytest
+
+from beamfastsim import cechain as C
+from beamfastsim import entrylib as EL
+from beamfastsim import geometry as G
+from mu2efastsim.library.domain import OutOfDomain
+
+AXIS = -3904.0
+NF = 5
+
+
+def _geom(foil_z0=5800.0, plane=8539.9):
+    fz = foil_z0 + 22.0 * np.arange(NF)
+    beam = G.BeamGeometry(AXIS, fz, np.full(NF, 21.5), np.full(NF, 75.0), np.full(NF, 0.0528), 4204.6, 25.4, 235.0,
+                          525.0, 300.0, 0.5, 6000.0, 7000.0, 454.0, 4280.0, 8530.0)
+    return C.CEGeometry(beam, 454.0, 728.4, 20.0, z_plane=plane)
+
+
+def _starts(rng, n, geom):
+    b = geom.beam
+    k = rng.integers(0, NF, n)
+    r = np.sqrt(rng.uniform(21.5 ** 2, 75.0 ** 2, n))
+    ph = rng.uniform(-np.pi, np.pi, n)
+    x = np.stack([AXIS + r * np.cos(ph), r * np.sin(ph), b.foil_z[k] + rng.uniform(-0.05, 0.05, n)], axis=1)
+    u = C.isotropic(rng, n)
+    T = np.where(rng.uniform(size=n) < 0.5, 104.5, rng.uniform(60.0, 105.0, n))
+    return x, u, T, rng.uniform(0.0, 1000.0, n)
+
+
+def _toy_record(x, u, T, t, positron=False):
+    """An axially symmetric toy transfer: exit 10 mm along the direction (side 2), lost when going far upstream;
+    entry 100 mm further along it and 2700 mm downstream, reached when cos(theta) > 0.3; fixed energy and time
+    changes."""
+    n = len(x)
+    ok = u[:, 2] > -0.9
+    ex = x + 10.0 * u
+    has = ok & (u[:, 2] > 0.3)
+    return dict(species=np.full(n, int(positron), np.int8), x0=x, u0=u, T0=T, t0=t, env_ok=ok,
+                env_late=np.zeros(n, bool), env_side=np.full(n, 2, np.int8), env_x=ex, env_u=u, env_T=T - 0.2,
+                env_t=t + 1.0, has_entry=has, x1=ex + 100.0 * u + np.array([0.0, 0.0, 2700.0]), u1=u, T1=T - 0.3,
+                t1=t + 11.0)
+
+
+@pytest.fixture(scope="module")
+def lib():
+    rng = np.random.default_rng(1)
+    g = _geom()
+    rec = _toy_record(*_starts(rng, 60000, g))
+    t1, t2 = EL.build([rec], g, "toy-maps", storage=np.float64)
+    return g, t1, t2
+
+
+def _loaded(tmp_path, g, t1, t2):
+    EL.save_target(tmp_path / "t.npz", t1)
+    EL.save_ds(tmp_path / "d.npz", t2)
+    return EL.load(tmp_path / "t.npz", tmp_path / "d.npz", g, "toy-maps")
+
+
+def test_keys_numpy_and_jax_agree(lib):
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+    g = lib[0]
+    fr = EL.target_frame(g)
+    x, u, T, _ = _starts(np.random.default_rng(2), 500, g)
+    k, phi, kk = EL.keys1(np, fr, x, u, T)
+    kj, phij, kkj = EL.keys1(jnp, {**fr, "foil_z": jnp.asarray(fr["foil_z"]), "foil_ht": jnp.asarray(fr["foil_ht"])},
+                             jnp.asarray(x), jnp.asarray(u), jnp.asarray(T))
+    np.testing.assert_array_equal(np.asarray(kj), k)
+    np.testing.assert_allclose(np.asarray(kkj), kk, rtol=1e-12, atol=1e-9)
+    np.testing.assert_allclose(np.asarray(phij), phi, atol=1e-12)
+    assert set(np.unique(k)) == set(range(NF)) and (kk[:, 0] >= 0).all() and (kk[:, 0] <= 1).all()
+
+
+def test_build_layout_and_manifest(lib, tmp_path):
+    g, t1, t2 = lib
+    assert t1["order"].size == 60000 and t2["order"].size == int(t2["count"].sum())
+    assert (np.diff(t1["skey"][t1["start"][0]:t1["start"][0] + t1["count"][0]]) >= 0).all()   # sorted in cos
+    m1 = EL.save_target(tmp_path / "t.npz", t1)
+    m2 = EL.save_ds(tmp_path / "d.npz", t2)
+    assert m1["kind"] == "transfer" and m2["kind"] == "transfer" and m1["subsystem"] == "beam"
+    assert m1["name"] == EL.TARGET and m2["name"] == EL.DS
+    assert any(a["name"] == "axial symmetry" for a in m1["assumptions"])
+
+
+def test_host_and_device_draw_the_same_donors_with_the_same_uniforms(lib, tmp_path):
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    g, t1, t2 = lib
+    L = _loaded(tmp_path, g, t1, t2)
+    rng = np.random.default_rng(3)
+    x, u, T, t = _starts(rng, 3000, g)
+    us = rng.uniform(size=(3000, 4))
+    h = EL.sample_numpy_uniforms(L, us, x, u, T, t)
+    d = {k: np.asarray(v) for k, v in EL.sample_uniforms(EL.to_device(L, np.float64), us, x, u, T, t).items()}
+    for k in ("has_entry", "exited", "level1", "level2"):
+        np.testing.assert_array_equal(d[k], h[k], err_msg=k)
+    m = h["has_entry"]
+    for k in ("x", "u", "T", "t"):
+        np.testing.assert_allclose(d[k][m], h[k][m], rtol=1e-10, atol=1e-8, err_msg=k)
+    assert (h["level1"] == 0).mean() > 0.5                 # most queries find near donors in this toy
+
+
+@pytest.mark.parametrize("dtype", (np.float32, np.float64))
+def test_draws_reproduce_the_toy_transfer(lib, tmp_path, dtype):
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    g, t1, t2 = lib
+    L = _loaded(tmp_path, g, t1, t2)
+    x, u, T, t = _starts(np.random.default_rng(4), 20000, g)
+    d = {k: np.asarray(v) for k, v in EL.sample(EL.to_device(L, dtype), jax.random.PRNGKey(0), x, u, T, t).items()}
+    truth = (u[:, 2] > 0.3)
+    assert abs(d["has_entry"].mean() - truth.mean()) < 0.02
+    m = d["has_entry"]
+    tol = 1e-3 if dtype == np.float32 else 1e-9
+    np.testing.assert_allclose(d["T"][m], T[m] - 0.3, atol=10 * tol + 1e-4)      # energy change carried as a shift
+    np.testing.assert_allclose(d["t"][m], t[m] + 11.0, rtol=1e-6 if dtype == np.float32 else 1e-12)
+    assert np.median(np.abs(d["x"][m, 2] - (x[m, 2] + 2700.0 + 110.0 * u[m, 2]))) < 3.0    # donors near in cos
+    # the entry radius follows the query's start radius (nearest donors in r, the azimuth turned back)
+    r0 = np.hypot(x[m, 0] - AXIS, x[m, 1])
+    r1 = np.hypot(x[m, 0] + 110.0 * u[m, 0] - AXIS, x[m, 1] + 110.0 * u[m, 1])
+    rd = np.hypot(d["x"][m, 0] - AXIS, d["x"][m, 1])
+    assert np.median(np.abs(rd - r1)) < 25.0 and np.median(np.abs(rd - r0)) > np.median(np.abs(rd - r1))
+
+
+def test_the_draw_turns_with_the_query_azimuth(lib, tmp_path):
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    g, t1, t2 = lib
+    L = _loaded(tmp_path, g, t1, t2)
+    dl = EL.to_device(L, np.float64)
+    rng = np.random.default_rng(5)
+    x, u, T, t = _starts(rng, 2000, g)
+    us = rng.uniform(size=(2000, 4))
+    a = 1.234
+
+    def turn(v, centre):
+        w = v - centre
+        c, s = np.cos(a), np.sin(a)
+        return np.stack([c * w[:, 0] - s * w[:, 1], s * w[:, 0] + c * w[:, 1], w[:, 2]], axis=1) + centre
+    axis = np.array([AXIS, 0.0, 0.0])
+    d0 = {k: np.asarray(v) for k, v in EL.sample_uniforms(dl, us, x, u, T, t).items()}
+    d1 = {k: np.asarray(v) for k, v in EL.sample_uniforms(dl, us, turn(x, axis), turn(u, 0.0), T, t).items()}
+    same = (d0["level1"] == d1["level1"]) & (d0["level2"] == d1["level2"])
+    assert same.mean() > 0.99                              # the keys do not see the azimuth (rounding aside)
+    m = same & d0["has_entry"] & d1["has_entry"]
+    np.testing.assert_allclose(d1["x"][m], turn(d0["x"][m], axis), atol=1e-6)
+    np.testing.assert_allclose(d1["u"][m], turn(d0["u"][m], 0.0), atol=1e-9)
+
+
+def test_refusals(lib, tmp_path):
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    g, t1, t2 = lib
+    L = _loaded(tmp_path, g, t1, t2)
+    x, u, T, t = _starts(np.random.default_rng(6), 10, g)
+    x[3, 2] += 500.0                                       # outside the target envelope
+    with pytest.raises(OutOfDomain):
+        EL.sample_numpy(L, np.random.default_rng(0), x, u, T, t)
+    with pytest.raises(OutOfDomain):
+        EL.sample(EL.to_device(L), jax.random.PRNGKey(0), x, u, T, t)
+    with pytest.raises(OutOfDomain, match="layout or field"):
+        EL.load(tmp_path / "t.npz", tmp_path / "d.npz", g, "other-maps")
+    with pytest.raises(OutOfDomain, match="layout or field"):
+        EL.load(tmp_path / "t.npz", tmp_path / "d.npz", _geom(plane=8600.0), "toy-maps")
+    with pytest.raises(OutOfDomain, match="another target"):
+        EL.load(tmp_path / "t.npz", tmp_path / "d.npz", _thin(), "toy-maps")
+    with pytest.raises(ValueError, match="no shipped"):
+        EL.resolve("default")
+
+
+def _thin():
+    g = _geom()
+    b = g.beam
+    beam = G.BeamGeometry(b.axis_x, b.foil_z, b.foil_rin, b.foil_rout, b.foil_ht * 2, b.tsda_z, b.tsda_hl, b.tsda_rin,
+                          b.tsda_rout, b.ipa_r, b.ipa_t, b.ipa_z0, b.ipa_z1, b.opa_rin, b.opa_z0, b.opa_z1)
+    return C.CEGeometry(beam, 454.0, 728.4, 20.0, z_plane=8539.9)
+
+
+def test_a_moved_target_keeps_the_target_stage():
+    g, h = _geom(), _geom(foil_z0=5900.0)
+    assert EL.target_identity(EL.target_frame(g)) == EL.target_identity(EL.target_frame(h))
+    assert EL.layout_identity(g, "m") != EL.layout_identity(h, "m")
+
+
+def test_domain_counts_count_the_levels():
+    c = EL.domain_counts(np.array([0, 0, 1, 3]), np.array([0, 2, -1, -1]))
+    assert c.lookups == 4
+
+
+def test_ce_transport_level_sets_the_entry_library():
+    from beamfastsim import approximations as BA
+    a = [x for x in BA.W2.approximations if x.name == "ce_transport"][0]
+    assert a.default == "transported" and a.sets == {"library": {"entry_library": "default"}}
