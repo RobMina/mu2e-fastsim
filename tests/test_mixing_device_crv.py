@@ -699,7 +699,7 @@ def _charges_report(model):
 def test_photon_blocks_match_shared_buffers(setup):
     """photon_blocks: per-block arrival buffers sized to the demand give the same charges (every fired charge, in
     order) and the same digis, pulses and clusters as the shared buffer; the shared buffer stays the default."""
-    cap = capacity()
+    cap = capacity(photons=256)   # float32 draws of these inputs need more than 128 arrival slots
     dense = adapter(setup, cap)
     assert dense.photon_blocks == () and "photon_blocks" not in dense.metadata
     collection, timing = inputs()   # the default rows fit the default buffers (more rows overflow the crosstalk ones)
@@ -743,7 +743,7 @@ def test_photon_blocks_flag_overflow_and_validate(setup):
 def test_binomial_option_default_and_validation(setup):
     """binomial "jax" is the default and changes nothing (no metadata entry, the same outputs); substep_blocks needs
     binomial "stable"."""
-    cap = capacity()
+    cap = capacity(photons=256)
     dense, explicit = adapter(setup, cap), adapter(setup, {**cap, "binomial": "jax"})
     assert dense.binomial == explicit.binomial == "jax" and "binomial" not in dense.metadata
     collection, timing = inputs()
