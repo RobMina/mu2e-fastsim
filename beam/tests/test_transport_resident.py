@@ -71,6 +71,23 @@ def test_resident_matches_host_loop(monkeypatch):
     assert lane_steps == host_steps
 
 
+def test_resident_matches_host_loop_with_scattering():
+    """With the real layer (losses and scattering; decay off) both drivers give every particle the same fate, foil,
+    step count, end point, momentum and time: the draws follow each particle's key and step count, not the chunking
+    or the compaction."""
+    prm = PRM._replace(msc=True)
+    fm, g = _uniform_map(1.0), _exits_geom()
+    st = transport.initial_state(jax.random.PRNGKey(0), *_lanes(), prm)
+    host, host_steps = transport.transport_all(fm, g, prm, jax.random.PRNGKey(1), st, chunk=50, min_bucket=8)
+    res, lane_steps = transport.transport_resident(fm, g, prm, jax.random.PRNGKey(7), st, chunk=64, min_bucket=8)
+    assert np.mean(np.asarray(host.nfoil) > 0) > 0.1
+    for f in ("fate", "foil", "nstep"):
+        np.testing.assert_array_equal(np.asarray(getattr(res, f)), np.asarray(getattr(host, f)), err_msg=f)
+    for f in ("x", "p", "t"):
+        np.testing.assert_allclose(np.asarray(getattr(res, f)), np.asarray(getattr(host, f)), rtol=0, atol=1e-9,
+                                   err_msg=f)
+
+
 def test_resident_float32(monkeypatch):
     """Under jax.enable_x64(False) the state, the map and the arithmetic are float32; the deterministic fates and
     foils agree with float64 on nearly every lane; the process flag is back on afterwards."""
@@ -92,3 +109,121 @@ def test_resident_float32(monkeypatch):
     assert same.mean() >= 0.97
     stop = same & (np.asarray(ref.fate) == 1)
     np.testing.assert_array_equal(np.asarray(res.foil)[stop], np.asarray(ref.foil)[stop])
+
+
+def test_layer_bucket_size():
+    """The gathered layer bucket: layer_fraction of the lanes, at least layer_floor, every lane when that is all of
+    them or layer_fraction is 0."""
+    prm = transport.Params()
+    assert transport.layer_bucket(1 << 20, prm) == 1 << 17
+    assert transport.layer_bucket(1024, prm) == 256
+    assert transport.layer_bucket(200, prm) == 200
+    assert transport.layer_bucket(1 << 20, prm._replace(layer_fraction=0.0)) == 1 << 20
+    assert transport.layer_bucket(256, prm._replace(layer_fraction=1 / 64, layer_floor=1)) == 4
+
+
+@pytest.mark.parametrize("x64", [True, False])
+def test_layer_bucket_waits_keep_per_lane_results(monkeypatch, x64):
+    """With deterministic physics, a 1-lane layer bucket (crossing lanes beyond it wait and repeat their step) gives
+    every finished lane the same fate, foil, end point and time as the layer on every lane, in both dtypes. The waits
+    happen: lanes start just before the foils, and after a few iterations some lane is behind in its own step count."""
+    monkeypatch.setattr(transport, "_layer", _stop_at_layer)
+    g = _exits_geom()
+    prm = PRM._replace(max_steps=20000)
+    p_ref, p_b = prm._replace(layer_fraction=0.0), prm._replace(layer_fraction=1 / 1024, layer_floor=1)
+    lanes_in = _lanes()
+    lanes_in[0][:, 2] = 4195.0                      # 5 mm before the first foil: many lanes cross in the same step
+    with jax.enable_x64(x64):
+        fm = _uniform_map(1.0)
+        st = transport.initial_state(jax.random.PRNGKey(0), *lanes_in, prm)
+        ref, n_ref = transport.make_stepper(fm, g, p_ref)(jax.random.PRNGKey(1), st)
+        res, n_b = transport.make_stepper(fm, g, p_b)(jax.random.PRNGKey(1), st)
+        assert transport.layer_bucket(len(lanes_in[0]), p_b) == 1
+        behind = 0
+        for k in (2, 4, 8):
+            r_k, _ = transport.make_stepper(fm, g, p_ref, chunk=k)(jax.random.PRNGKey(1), st)
+            b_k, _ = transport.make_stepper(fm, g, p_b, chunk=k)(jax.random.PRNGKey(1), st)
+            behind = max(behind, int(np.sum(np.asarray(b_k.nstep) < np.asarray(r_k.nstep))))
+    assert behind > 0
+    fate, rfate = np.asarray(res.fate), np.asarray(ref.fate)
+    done = np.isin(rfate, (1, 6, 7, 8))
+    assert done.mean() >= 0.9 and np.sum(rfate == 1) >= 8
+    np.testing.assert_array_equal(fate[done], rfate[done])
+    np.testing.assert_array_equal(np.asarray(res.foil)[done], np.asarray(ref.foil)[done])
+    np.testing.assert_array_equal(np.asarray(res.x)[done], np.asarray(ref.x)[done])
+    np.testing.assert_array_equal(np.asarray(res.t)[done], np.asarray(ref.t)[done])
+    assert int(n_b) >= int(n_ref)
+
+
+def test_lane_keys_follow_the_particle():
+    """A particle's key depends on its id, not on its position among the lanes."""
+    k = jax.random.PRNGKey(5)
+    a = np.asarray(transport.lane_keys(k, np.array([3, 1, 7])))
+    b = np.asarray(transport.lane_keys(k, np.array([7, 3, 1])))
+    np.testing.assert_array_equal(a, b[[1, 2, 0]])
+    assert len({tuple(r) for r in a}) == 3
+
+
+@pytest.mark.parametrize("x64", [True, False])
+def test_layer_bucket_leaves_every_particle_unchanged(x64):
+    """With the real layer (losses and scattering; decay off), a 4-lane bucket gives every particle the same fate,
+    foil, end point, momentum and time as the layer on every lane: each particle draws from its own key and step
+    count, so neither the bucket nor the waits change its random numbers."""
+    g = _exits_geom()
+    prm = transport.Params(ds=2.0, max_steps=20000, msc=True, decay=False, z_up=3990.0, r_wall=150.0)
+    lanes_in = _lanes()
+    with jax.enable_x64(x64):
+        fm = _uniform_map(1.0)
+        st = transport.initial_state(jax.random.PRNGKey(0), *lanes_in, prm)
+        ref, _ = transport.make_stepper(fm, g, prm._replace(layer_fraction=0.0))(jax.random.PRNGKey(1), st)
+        res, _ = transport.make_stepper(fm, g, prm._replace(layer_fraction=1 / 64, layer_floor=1))(
+            jax.random.PRNGKey(9), st)
+    rfate = np.asarray(ref.fate)
+    assert np.sum(rfate == 1) >= 4 and np.mean(np.asarray(ref.nfoil) > 0) > 0.1
+    np.testing.assert_array_equal(np.asarray(res.fate), rfate)
+    np.testing.assert_array_equal(np.asarray(res.foil), np.asarray(ref.foil))
+    np.testing.assert_array_equal(np.asarray(res.nstep), np.asarray(ref.nstep))
+    tol = 1e-9 if x64 else 1e-3
+    for f in ("x", "p", "t"):
+        np.testing.assert_allclose(np.asarray(getattr(res, f)), np.asarray(getattr(ref, f)), rtol=0, atol=tol,
+                                   err_msg=f)
+
+
+def test_layer_bucket_range_out():
+    """The real layer through a one-lane bucket: every muon still ranges out in the thick foil."""
+    from test_transport import _geom as geom_
+    prm = transport.Params(ds=1.0, max_steps=5000, msc=False, decay=False, z_up=-1e9, r_wall=1e9, n_slices=8,
+                           layer_fraction=1 / 64, layer_floor=1)
+    x = np.array([[-3904.0, 0.0, 5900.0]] * 64)
+    p3 = np.array([[0.0, 0.0, 40.0]] * 64)
+    st = transport.initial_state(jax.random.PRNGKey(0), x, p3, np.zeros(64), -np.ones(64), prm)
+    res, _ = transport.make_stepper(_uniform_map(0.0), geom_(nfoil=1, ht=50.0), prm)(jax.random.PRNGKey(2), st)
+    assert np.all(np.asarray(res.fate) == 1)
+    assert np.all(np.asarray(res.foil) == 0)
+
+
+def test_point_copies_tiles_the_table(tmp_path, monkeypatch):
+    """beamfastsim point --copies K runs K independent draws of every table muon: K x the muons, the charges tiled
+    for the mu- stop fraction and the stops file."""
+    from beamfastsim import __main__ as cli, fieldmap, g4ref
+    monkeypatch.setattr(transport, "_layer", _stop_at_layer)
+    x, p3, t, q = _lanes(n=8)
+    q = np.array([-1.0, 1.0] * 4)
+    table = dict(evt=np.arange(8), x=x[:, 0], y=x[:, 1], z=x[:, 2], px=p3[:, 0], py=p3[:, 1], pz=p3[:, 2], time=t, q=q)
+    monkeypatch.setattr(g4ref, "load", lambda path: table)
+    monkeypatch.setattr(fieldmap, "load", lambda path: _uniform_map(1.0))
+    monkeypatch.setattr(fieldmap, "to_device", lambda fm: fm)
+    monkeypatch.setattr(cli, "_geom", lambda *args, **kw: _exits_geom())
+    out = tmp_path / "pt"
+    cli.main(["point", "--g4", "t.npz", "--out", str(out), "--copies", "3", "--z-up", "3990",
+              "--stops-out", str(tmp_path / "stops.npz")])
+    import json
+    m = json.loads((out / "metrics.json").read_text())
+    assert m["muons"] == 24.0
+    meta = json.loads((out / "point_meta.json").read_text())
+    assert meta["copies"] == 3
+    stops = np.load(tmp_path / "stops.npz")
+    assert int(stops["muons"]) == 24 and len(stops["q"]) == m["stops"]
+    assert m["stop_frac_mu_minus"] == pytest.approx(np.sum(stops["q"] < 0) / 12)
+    with pytest.raises(SystemExit):
+        cli.main(["point", "--g4", "t.npz", "--out", str(out), "--copies", "0"])

@@ -9,7 +9,7 @@ import pytest
 
 from crvfastsim import chain, response_config as RC
 from crvfastsim.response.photons import ResponseConfig
-from crvfastsim.response.sipm import SiPMConfig
+from crvfastsim.response.sipm import MU2E_CRV_SIPM
 from crvfastsim.reco import r3, pulsefit, coinc, waveform
 
 
@@ -23,7 +23,7 @@ def test_nominal_preset_equals_existing_dataclass_defaults():
                      ('pulse_reco', pulsefit.RecoConfig)]:
         assert asdict(getattr(out, key)) == asdict(cls())
     assert out.finder == coinc.FINDER_MODELS['v13_52_00'] == replace(coinc.FinderConfig(), ignore_secondary_pulses=False)
-    assert asdict(out.sipm) == asdict(chain.ChainConfig().sipm) == asdict(SiPMConfig(pixel_id='truncate'))
+    assert asdict(out.sipm) == asdict(chain.ChainConfig().sipm) == asdict(replace(MU2E_CRV_SIPM, pixel_id='truncate'))
     assert out.window == (0.0, 1e5) and out.feb_phase_width == 12.5 and out.noise
     assert set(config['finder']['cuts']) == {'EX', 'T1', 'T2', *[f'M{i}' for i in range(1, 9)]}
 
@@ -37,7 +37,7 @@ def test_v1_preset_is_the_v13_41_00_model():
     out = RC.build(config)
     assert out.waveform == waveform.WAVEFORM_V13_41 and out.pulse_reco == pulsefit.RECO_V13_41
     assert out.finder == coinc.FINDER_V13_41 and out.response.nan_end_time == 'skip'
-    assert out.sipm == SiPMConfig()
+    assert out.sipm == MU2E_CRV_SIPM
     for patch in ({'schema': 1, 'pulse_reco': {'remove_ringing_artifacts': True}},
                   {'schema': 1, 'offline_model': 'v13_99_00'}):
         with pytest.raises(ValueError):
@@ -186,7 +186,7 @@ def test_r3_nominal_config_preserves_old_configuration(monkeypatch):
     out = r3.run(['input'], 'cal.csv', target=1, objective=True)
     old = chain.apply_knobs(chain.ChainConfig(
         response=replace(PH.ResponseConfig(), nan_end_time=PH.NAN_END_TIME_MODELS['v13_41_00']),
-        sipm=SI.SiPMConfig(), waveform=WF.WAVEFORM_V13_41), {})
+        sipm=replace(SI.MU2E_CRV_SIPM), waveform=WF.WAVEFORM_V13_41), {})
     for key in ('response', 'sipm', 'waveform'):
         assert asdict(getattr(seen['cfg'], key)) == asdict(getattr(old, key))
     assert out['noise'] and np.all(seen['cond'].roc == 1)

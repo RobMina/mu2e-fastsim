@@ -157,6 +157,15 @@ def test_sample_along_thin_slab_counts_and_energy():
     assert abs(loss.mean() - expect) < 4 * loss.std() / np.sqrt(loss.size)    # hard photons dominate the mean
 
 
-def test_above_one_gev_is_refused():
-    with pytest.raises(ValueError, match="1 GeV"):
-        B.dedx_restricted(M.BY_NAME["G4_Al"], 2000.0, 1e9)
+def test_above_one_gev_goes_to_the_relativistic_model():
+    # hep-simkernels #38: tracks above T_MAX (1 GeV) go to G4eBremsstrahlungRelModel (hepsimkernels.ebrem_rel, LPM on,
+    # with the process tables' continuity factor at 1 GeV), as the Geant4 eBrem process does; tracks at or below it
+    # keep the Seltzer-Berger result
+    from hepsimkernels import ebrem_rel as R
+    al = M.BY_NAME["G4_Al"]
+    assert B.T_MAX == 1e3
+    for f in ("dedx_restricted", "xsec_per_mm"):
+        got = getattr(B, f)(al, np.array([500.0, 2000.0]), KCUT)
+        assert got[0] == getattr(B, f)(al, 500.0, KCUT)[0]
+        assert got[1] == getattr(R, f)(al, np.array([2000.0]), KCUT, lpm=True, smooth=True)[0]
+        assert got[1] > 0
