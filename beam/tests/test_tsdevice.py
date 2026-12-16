@@ -333,18 +333,11 @@ def test_float32_eloss_option(monkeypatch):
         for mode in ("default", "float32"):
             monkeypatch.setattr(dev, "ELOSS_DTYPE", mode)
             chunk = dev.make_ts_chunk(Zero(), geom, settings, chunk=16)
+            monkeypatch.setattr(dev, "ELOSS_DTYPE", "default")     # a change after the build does not reach it
             out[mode] = dev.transport_ts(chunk, geom, x, p, np.zeros(n), np.full(n, 13), jax.random.PRNGKey(6),
                                          min_bucket=64)
         assert out["float32"].p.dtype == np.float64
         assert seen == {"default": {jnp.dtype("float64")}, "float32": {jnp.dtype("float32")}}
-        monkeypatch.setattr(dev, "ELOSS_DTYPE", "float32")
-        built = dev.make_ts_chunk(Zero(), geom, settings, chunk=16)
-        monkeypatch.setattr(dev, "ELOSS_DTYPE", "default")     # a later change does not reach a built chunk
-        seen.clear()
-        mode = "after"
-        dev.transport_ts(built, geom, x[:64], p[:64], np.zeros(64), np.full(64, 13), jax.random.PRNGKey(7),
-                         min_bucket=64)
-        assert seen == {"after": {jnp.dtype("float32")}}
         monkeypatch.setattr(dev, "ELOSS_DTYPE", "float16")
         with pytest.raises(ValueError, match="TSDEV_ELOSS_DTYPE"):
             dev.make_ts_chunk(Zero(), geom, settings, chunk=16)
