@@ -670,18 +670,21 @@ def make_ds_chunk(fm, ds_geom, prm, chunk=DS_CHUNK):
     return lambda key, st: core(fm, key, st)[0]
 
 
-def ds_initial(x, p3, t, q, tau_max):
+def ds_initial(x, p3, t, q, tau_max, key):
+    """DS State per input lane; the particle ids of the per-particle keys are the input lane indices."""
     pm = jnp.linalg.norm(p3, axis=1)
     n = x.shape[0]
     return dst.State(x, p3 / jnp.maximum(pm, 1e-12)[:, None], pm, t, jnp.zeros(n), tau_max, q,
-                     jnp.zeros(n, jnp.int32), jnp.full(n, -1, jnp.int32), jnp.zeros(n, jnp.int32))
+                     jnp.zeros(n, jnp.int32), jnp.full(n, -1, jnp.int32), jnp.zeros(n, jnp.int32),
+                     dst.lane_keys(key, jnp.arange(n)), jnp.zeros(n, jnp.int32))
 
 
 def transport_ds(ds_chunk, prm, x, p3, t, q, tau_max, enter, key, min_bucket=256):
     """DS stage on the lanes with `enter`; other lanes are inert (fate 9) and keep foil -1."""
-    st = ds_initial(x, p3, t, q, tau_max)
+    k_lane, key = jax.random.split(key)
+    st = ds_initial(x, p3, t, q, tau_max, k_lane)
     st = st._replace(fate=jnp.where(enter, 0, 9).astype(jnp.int32))
-    out, _ = run_resident(ds_chunk, st, _ds_live, _ds_kill, key, max_chunks=int(np.ceil(prm.max_steps / DS_CHUNK)),
+    out, _ = run_resident(ds_chunk, st, _ds_live, _ds_kill, key, max_chunks=int(np.ceil(dst.iteration_budget(prm) / DS_CHUNK)),
                           min_bucket=min_bucket, strict=False, warm_ladder=WARM_LADDER)
     return out._replace(fate=jnp.where(out.fate == 0, 9, out.fate))
 
