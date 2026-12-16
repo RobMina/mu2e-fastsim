@@ -193,7 +193,9 @@ def _draw_log():
 def test_lane_layout_changes_no_particle(monkeypatch, dtype):
     """Every particle draws from its own key and step count. Against every lane in one pool, the pool size, the
     compaction floor, a gathered material bucket and a small shortening bucket (both with waits) give:
-    1. each particle the same draws at each of its steps (the consumed draw keys, compared directly), one per step;
+    1. each particle the same step keys: exactly one per executed step (no counter advance on a wait, none skipped
+       or repeated), each fold_in(its own key, step), recorded through DRAW_TRACE (that each draw of a step uses
+       its particle's step key is shown by the exact float64 fates and kinematics of 2. and 3.);
     2. each particle the same fate;
     3. the same step count, path, end point, momentum and time: exactly in float64; in float32 a step count may
        differ by one step on at most 1% of the particles (roundoff in the differently shaped programs moves a step
@@ -296,6 +298,15 @@ def test_pion_decay_fires_on_the_step_its_decay_length_limits(monkeypatch, dtype
         c = min(c for c, (_, d) in tr.items() if d)
         assert tr[c][0] == pytest.approx(decay_len[i], rel=rel), i
         assert c == 0 or tr[c - 1][0] < decay_len[i] * (1 - rel), (i, tr[c - 1][0], decay_len[i])
+
+
+def test_lifetime_key_is_no_step_key():
+    """A particle's lifetime key is not the key of any of its steps (the lifetime tag is above every step count)."""
+    pk = dev.particle_keys(jax.random.PRNGKey(3), 4)
+    life = np.asarray(dev._sub(pk, dev._DRAW_LIFE))
+    steps = {tuple(r) for s in range(0, 300) for r in np.asarray(jax.vmap(jax.random.fold_in)(pk, jnp.full(4, s)))}
+    assert not steps & {tuple(r) for r in life}
+    assert dev.Settings().max_steps < dev._DRAW_LIFE
 
 
 def test_particle_keys_follow_the_index():

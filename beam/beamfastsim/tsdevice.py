@@ -229,7 +229,10 @@ class TSState(NamedTuple):
 # fold_in(the particle's key, its step count), and its lifetime from its key, so the lane layout (pool size, refill
 # order, compaction buckets, gathered material/shortening buckets and the waits they cause) changes no particle's draws.
 TS_KEY_TAG = 0x75D5
-_DRAW_LOSS, _DRAW_KICK, _DRAW_DECAY, _DRAW_LIFE = 0, 1, 64, 65
+# tags folded into a step's key (loss 2*slot, kick 2*slot + 1, decay 64); the lifetime is folded into the particle's
+# key with a tag no step count reaches, so it never shares a key with a step's draws
+_DRAW_LOSS, _DRAW_KICK, _DRAW_DECAY = 0, 1, 64
+_DRAW_LIFE = 0x7FFFFFF0
 
 
 # Draw trace, for tests and diagnostics: when set (before the step is traced) to f(draw_keys, stepped, state), every
@@ -311,6 +314,8 @@ def make_ts_step(field, geom, s, layout=Layout()):
     # float32 (x64 off): DS-plane endpoints are tested this far upstream of the closed envelope face; 0 in float64
     plane_tol = 0.0 if jax.config.jax_enable_x64 else PLANE_TOL_F32
     step_cap = s.max_steps
+    if step_cap >= _DRAW_LIFE or 2 * MATERIAL_SLOTS > _DRAW_DECAY:
+        raise ValueError("max_steps and MATERIAL_SLOTS must keep step and draw tags apart")
     # step shortening margin below a cap: 1e-6 in float64 (tstransport); float32 chords near |x| ~ 4 m carry ~5e-4 mm
     # of rounding, so a 1e-6 margin would leave lanes just over the cap round after round
     margin = SHRINK_MARGIN_F64 if jax.config.jax_enable_x64 else SHRINK_MARGIN_F32
