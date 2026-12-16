@@ -65,6 +65,10 @@ every other CRV setting at the v13_52_00 defaults (singlePEWaveform_v4, ringing 
 step end time taken as the start time, truncated SiPM pixel ids). Intensity, donor rates, donor order and conditions as
 in the table.
 
+Only the CRV response and reconstruction follow MDC2025bj. The mixing law stays the MDC2020 one of the table:
+SimEfficiencies2 of MDC2020_best v1_3 on the MDC2020p pools and PBISim SDF 0.6. It does not use the MDC2025 Run 1A
+pool efficiencies or the later SDF 0.8.
+
 The MDC2020 reference sample's lineage, reproduced by `run2_v09`:
 
 | Piece | Stock | Fast |
