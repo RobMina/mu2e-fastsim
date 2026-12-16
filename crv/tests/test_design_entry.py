@@ -62,6 +62,19 @@ def _gen(n, seed=3, p=(300.0, 20000.0)):
                              x=o[:, 0], y=o[:, 1], z=o[:, 2], px=pv[:, 0], py=pv[:, 1], pz=pv[:, 2], t=0.0))
 
 
+def _tails(oh, od, line, p0, ph, pd_, both, k):
+    """Failure message: the largest |displacement| of each side with its momenta, and the spreads without them."""
+    out = []
+    for tag, o2, p2 in (("host", oh, ph), ("device", od, pd_)):
+        x = (o2 - line)[both, k]
+        top = np.argsort(-np.abs(x))[:5]
+        rest = np.delete(x, top)
+        mad = 1.4826 * np.median(np.abs(x - np.median(x)))
+        out.append(f"{tag}: n {len(x)} std {x.std():.1f} std-without-top5 {rest.std():.1f} 1.4826*MAD {mad:.1f}; top5 "
+                   + ", ".join(f"{x[i]:.0f} mm (p0 {p0[both][i]:.0f}, p {p2[both][i]:.1f})" for i in top))
+    return " | ".join(out)
+
+
 def test_device_world_matches_host_reference():
     ew = _prepared()
     g = _gen(20000)
@@ -82,7 +95,7 @@ def test_device_world_matches_host_reference():
     line = o + d * ((o[:, 1] - Y_PLANE) / -d[:, 1])[:, None]
     for k in (0, 2):
         sh, sd = np.std((oh - line)[both, k]), np.std((od - line)[both, k])
-        assert abs(sd / sh - 1) < 0.05
+        assert abs(sd / sh - 1) < 0.05, _tails(oh, od, line, p0, pp, pd_, both, k)
         assert abs(np.std((dh - d)[both, k]) / np.std((dd - d)[both, k]) - 1) < 0.05
     again = ew.device().run(o, d, p0, seed=11)
     for a, b in zip(again, (od, dd, pd_, ad)):

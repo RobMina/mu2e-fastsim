@@ -178,7 +178,12 @@ def test_straw_gas_uses_geant4_gas_branch():
     from trkfastsim.sim import steps as st
     assert st.STRAW_GAS.state == "gas"
     C, x0, x1, a, m, d0 = st.STRAW_GAS.density_params()
-    assert (x0, x1, m, d0) == (2.0, 4.0, 3.0, 0.0) and 11.5 < C <= 12.25     # G4IonisParamMat gas branch, STP
+    # G4IonisParamMat gas branch at STP, built at the elements' I0 and shifted to the GDML I by SetMeanExcitationEnergy
+    # (hep-simkernels #53): X0 and X1 move by log10(I / I0), 5e-7 for StrawGas
+    from hepsimkernels import g4ionis
+    s = np.log10(st.STRAW_GAS.I_eV / g4ionis.mean_excitation_eV(st.STRAW_GAS.fractions, name=st.STRAW_GAS.name))
+    assert (m, d0) == (3.0, 0.0) and 11.5 < C - 2 * np.log(10) * s <= 12.25 and abs(s) < 1e-5
+    assert abs(x0 - (2.0 + s)) < 1e-12 and abs(x1 - (4.0 + s)) < 1e-12
     solid = __import__("dataclasses").replace(st.STRAW_GAS, state="solid")
     p = np.array([1000.0, 5000.0, 20000.0, 50000.0])
     r = eloss.dedx_restricted(st.STRAW_GAS, p, st.delta_cut_mev()) / eloss.dedx_restricted(solid, p, st.delta_cut_mev())
