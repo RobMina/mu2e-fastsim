@@ -125,19 +125,26 @@ def test_layer_bucket_size():
 @pytest.mark.parametrize("x64", [True, False])
 def test_layer_bucket_waits_keep_per_lane_results(monkeypatch, x64):
     """With deterministic physics, a 1-lane layer bucket (crossing lanes beyond it wait and repeat their step) gives
-    every finished lane the same fate, foil, end point and time as the layer on every lane, in both dtypes; the waits
-    happen (more iterations)."""
+    every finished lane the same fate, foil, end point and time as the layer on every lane, in both dtypes. The waits
+    happen: lanes start just before the foils, and after a few iterations some lane is behind in its own step count."""
     monkeypatch.setattr(transport, "_layer", _stop_at_layer)
     g = _exits_geom()
     prm = PRM._replace(max_steps=20000)
+    p_ref, p_b = prm._replace(layer_fraction=0.0), prm._replace(layer_fraction=1 / 1024, layer_floor=1)
     lanes_in = _lanes()
+    lanes_in[0][:, 2] = 4195.0                      # 5 mm before the first foil: many lanes cross in the same step
     with jax.enable_x64(x64):
         fm = _uniform_map(1.0)
         st = transport.initial_state(jax.random.PRNGKey(0), *lanes_in, prm)
-        ref, n_ref = transport.make_stepper(fm, g, prm._replace(layer_fraction=0.0))(jax.random.PRNGKey(1), st)
-        res, n_b = transport.make_stepper(fm, g, prm._replace(layer_fraction=1 / 1024, layer_floor=1))(
-            jax.random.PRNGKey(1), st)
-        assert transport.layer_bucket(len(lanes_in[0]), prm._replace(layer_fraction=1 / 1024, layer_floor=1)) == 1
+        ref, n_ref = transport.make_stepper(fm, g, p_ref)(jax.random.PRNGKey(1), st)
+        res, n_b = transport.make_stepper(fm, g, p_b)(jax.random.PRNGKey(1), st)
+        assert transport.layer_bucket(len(lanes_in[0]), p_b) == 1
+        behind = 0
+        for k in (2, 4, 8):
+            r_k, _ = transport.make_stepper(fm, g, p_ref, chunk=k)(jax.random.PRNGKey(1), st)
+            b_k, _ = transport.make_stepper(fm, g, p_b, chunk=k)(jax.random.PRNGKey(1), st)
+            behind = max(behind, int(np.sum(np.asarray(b_k.nstep) < np.asarray(r_k.nstep))))
+    assert behind > 0
     fate, rfate = np.asarray(res.fate), np.asarray(ref.fate)
     done = np.isin(rfate, (1, 6, 7, 8))
     assert done.mean() >= 0.9 and np.sum(rfate == 1) >= 8
@@ -145,7 +152,7 @@ def test_layer_bucket_waits_keep_per_lane_results(monkeypatch, x64):
     np.testing.assert_array_equal(np.asarray(res.foil)[done], np.asarray(ref.foil)[done])
     np.testing.assert_array_equal(np.asarray(res.x)[done], np.asarray(ref.x)[done])
     np.testing.assert_array_equal(np.asarray(res.t)[done], np.asarray(ref.t)[done])
-    assert int(n_b) > int(n_ref)
+    assert int(n_b) >= int(n_ref)
 
 
 def test_lane_keys_follow_the_particle():
