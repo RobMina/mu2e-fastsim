@@ -94,22 +94,21 @@ def simulate(chan, time, photon, pmap, cfg, rng, t_end=1e5, t_start=0.0, thermal
                          thermal_chans=thermal_chans, chunk=chunk)
 
 
-def _this_module():
-    import sys
-    return sys.modules[__name__]
-
-
 def bind_crvfastsim_sipm(*, sipm_module=None, photon_map=None, config=None, **kwargs):
     """A scintfibrefastsim Mu2eSiPMBackend over this module's simulate (moved here from
-    scintfibrefastsim.backends.mu2e_sipm). sipm_module: another module with simulate, photon_map and SiPMConfig (default
-    this one); photon_map defaults to its photon_map() (needs $CRVFS_LOOKUP_DIR / Mu2e inputs; uniform_photon_map() for
-    a public synthetic one); config defaults to MU2E_CRV_SIPM (a copy)."""
-    mod = _this_module() if sipm_module is None else sipm_module
+    scintfibrefastsim.backends.mu2e_sipm). sipm_module: another module with simulate and photon_map (default this one);
+    photon_map defaults to its photon_map() (needs $CRVFS_LOOKUP_DIR / Mu2e inputs; uniform_photon_map() for a public
+    synthetic one); config defaults to a copy of the module's MU2E_CRV_SIPM, else its SiPMConfig()."""
+    if sipm_module is None:
+        sim, pmap_of, preset = simulate, globals()["photon_map"], MU2E_CRV_SIPM
+    else:
+        sim, pmap_of = sipm_module.simulate, sipm_module.photon_map
+        preset = getattr(sipm_module, "MU2E_CRV_SIPM", None)
     if config is None:
-        config = dataclasses.replace(MU2E_CRV_SIPM)
+        config = dataclasses.replace(preset) if preset is not None else sipm_module.SiPMConfig()
     if photon_map is None:
-        photon_map = mod.photon_map()
-    return Mu2eSiPMBackend(simulate=mod.simulate, photon_map=photon_map, config=config, **kwargs)
+        photon_map = pmap_of()
+    return Mu2eSiPMBackend(simulate=sim, photon_map=photon_map, config=config, **kwargs)
 
 
 def bind_crvfastsim_sipm_synthetic(*, sipm_module=None, n=40, **kwargs):
