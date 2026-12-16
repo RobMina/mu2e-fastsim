@@ -242,9 +242,11 @@ _DRAW_LOSS, _DRAW_KICK, _DRAW_DECAY = 0, 1, 64
 _DRAW_LIFE = 0x7FFFFFF0
 
 
-# Draw trace, for tests and diagnostics: when set (before the step is traced) to f(draw_keys, stepped, state), every
-# step calls it with each lane's draw key for that step (fold_in(particle key, steps)), whether the lane executed the
-# step (and so consumed draws from that key) and the state after the step. None in production: nothing is traced.
+# Draw trace, for tests and diagnostics: when set (before the step is traced) to
+# f(draw_keys, stepped, particle_keys, steps, path, decayed), every step calls it with each lane's draw key for that
+# step (fold_in(particle key, steps)), whether the lane executed the step (and so consumed draws from that key), and
+# the lane's particle key, step count, path and decayed flag after the step (only these, so the host copy per step
+# stays small). None in production: nothing is traced.
 DRAW_TRACE = None
 
 
@@ -637,7 +639,7 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
         waits = st.waits + (deferred & (st.fate == LIVE)).astype(jnp.int32)
         out = TSState(x, p, t, pdg, fate.astype(jnp.int8), path, remaining, decayed, steps, hist, mpath, waits, st.key)
         if DRAW_TRACE is not None:
-            jax.debug.callback(DRAW_TRACE, lk, go, out)
+            jax.debug.callback(DRAW_TRACE, lk, go, out.key, out.steps, out.path, out.decayed)
         return out
 
     return step
