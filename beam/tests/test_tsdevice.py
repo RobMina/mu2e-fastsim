@@ -182,8 +182,8 @@ def _draw_log():
     """A DRAW_TRACE recorder: per particle (its key), the draw keys it consumed, in step order."""
     log = {}
 
-    def record(lk, go, st):
-        lk, go, pk, steps = (np.asarray(a) for a in (lk, go, st.key, st.steps))
+    def record(lk, go, pk, steps, path, decayed):
+        lk, go, pk, steps = (np.asarray(a) for a in (lk, go, pk, steps))
         for i in np.flatnonzero(go):
             log.setdefault(tuple(pk[i]), {})[int(steps[i]) - 1] = tuple(lk[i])
     return log, record
@@ -275,8 +275,8 @@ def test_pion_decay_fires_on_the_step_its_decay_length_limits(monkeypatch, dtype
     key = jax.random.PRNGKey(8)
     log = {}
 
-    def record(lk, go, st):
-        go, pk, steps, path, dec = (np.asarray(a) for a in (go, st.key, st.steps, st.path, st.decayed))
+    def record(lk, go, pk, steps, path, decayed):
+        go, pk, steps, path, dec = (np.asarray(a) for a in (go, pk, steps, path, decayed))
         for i in np.flatnonzero(go):
             log.setdefault(tuple(pk[i]), {})[int(steps[i]) - 1] = (float(path[i]), bool(dec[i]))
 
