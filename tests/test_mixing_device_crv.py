@@ -688,3 +688,54 @@ def test_coincidence_slot_tiers_default(monkeypatch):
     monkeypatch.setattr(D, "COINC_K_TIERS", (8, 16))
     assert D._coinc_k_tiers() == (8, 16)
     assert dprec is D.dprec
+
+
+def _charges_report(model):
+    def charges(collection, timing, assets, key):
+        return model.charges(collection, timing, assets, key, report=True, block_usage=True)
+    return charges
+
+
+def test_charge_blocks_match_shared_buffers(setup):
+    """charge_blocks: per-block substep and arrival buffers sized to the demand give the same charges (every fired
+    charge, in order) and the same digis, pulses and clusters as the shared buffers; the shared buffers stay the
+    default."""
+    dense = adapter(setup)
+    assert dense.charge_blocks == () and "charge_blocks" not in dense.metadata
+    collection, timing = inputs(rows=8)
+    key = jax.random.key(23)
+    args = collection, timing, dense.assets, key
+    q0, e0 = run(_charges_report(dense), *args)
+    assert not any(e0.values()), e0
+    sub, arr = np.asarray(q0["usage"]["substeps_blocks"]), np.asarray(q0["usage"]["photons_blocks"])
+    assert sub.shape == arr.shape == (len(dense.blocks),) and arr.sum() > 0
+    assert sub.max() == q0["usage"]["substeps"] and arr.max() == q0["usage"]["photons"]
+    cap = capacity()
+    blocks = [[max(int(s), 1), max(int(a), 1)] for s, a in zip(sub, arr)]        # exactly the demand: the tightest fit
+    assert any(b[0] < cap["substeps"] or b[1] < cap["photons"] for b in blocks)
+    tight = adapter(setup, {**cap, "charge_blocks": blocks})
+    assert tight.metadata["charge_blocks"] == blocks
+    q1, e1 = run(_charges_report(tight), *(collection, timing, tight.assets, key))
+    assert not any(e1.values()), e1
+    n = int(q0["mask"].sum())
+    assert n > 0 and int(q1["mask"].sum()) == n
+    for name in ("chan", "time", "charge", "pe", "photon"):
+        np.testing.assert_array_equal(q1[name][:n], q0[name][:n], err_msg=name)
+    out0, err0 = run(dense.apply, *args)
+    out1, err1 = run(tight.apply, *(collection, timing, tight.assets, key))
+    assert {k: bool(v) for k, v in err0.items()} == {k: bool(v) for k, v in err1.items()}
+    for a, b in zip(jax.tree_util.tree_leaves(out0), jax.tree_util.tree_leaves(out1)):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_charge_blocks_flag_overflow_and_validate(setup):
+    collection, timing = inputs(rows=8)
+    cap = capacity()
+    nblocks = len(adapter(setup).blocks)
+    small = adapter(setup, {**cap, "charge_blocks": [[1, 1]] * nblocks})
+    _, errors = run(small.charges, collection, timing, small.assets, jax.random.key(23))
+    assert errors["crv_substeps"] or errors["crv_photons"]
+    for bad in ([[1, 1]] * (nblocks + 1), [[cap["substeps"] + 1, 1]] * nblocks, [[1, cap["photons"] + 1]] * nblocks,
+                [[0, 1]] * nblocks, [[1.0, 1]] * nblocks, []):
+        with pytest.raises(ValueError, match="charge_blocks"):
+            adapter(setup, {**cap, "charge_blocks": bad})
