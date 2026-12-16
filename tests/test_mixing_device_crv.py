@@ -704,8 +704,9 @@ def test_photon_blocks_match_shared_buffers(setup):
     assert dense.photon_blocks == () and "photon_blocks" not in dense.metadata
     collection, timing = inputs()   # the default rows fit the default buffers (more rows overflow the crosstalk ones)
     key = jax.random.key(23)
+    kq = jax.random.split(key)[0]   # the key apply() gives the charges stage: the demand below is apply()'s too
     args = collection, timing, dense.assets, key
-    q0, e0 = run(_charges_report(dense), *args)
+    q0, e0 = run(_charges_report(dense), collection, timing, dense.assets, kq)
     assert not any(e0.values()), e0
     sub, arr = np.asarray(q0["usage"]["substeps_blocks"]), np.asarray(q0["usage"]["photons_blocks"])
     assert sub.shape == arr.shape == (len(dense.blocks),) and arr.sum() > 0
@@ -714,7 +715,7 @@ def test_photon_blocks_match_shared_buffers(setup):
     assert any(b < cap["photons"] for b in blocks)
     tight = adapter(setup, {**cap, "photon_blocks": blocks})
     assert tight.metadata["photon_blocks"] == blocks
-    q1, e1 = run(_charges_report(tight), *(collection, timing, tight.assets, key))
+    q1, e1 = run(_charges_report(tight), collection, timing, tight.assets, kq)
     assert not any(e1.values()), e1
     n = int(q0["mask"].sum())
     assert n > 0 and int(q1["mask"].sum()) == n
@@ -722,7 +723,7 @@ def test_photon_blocks_match_shared_buffers(setup):
         np.testing.assert_array_equal(q1[name][:n], q0[name][:n], err_msg=name)
     out0, err0 = run(dense.apply, *args)
     out1, err1 = run(tight.apply, *(collection, timing, tight.assets, key))
-    assert {k: bool(v) for k, v in err0.items()} == {k: bool(v) for k, v in err1.items()}
+    assert not any(bool(v) for v in err0.values()) and not any(bool(v) for v in err1.values()), (err0, err1)
     for a, b in zip(jax.tree_util.tree_leaves(out0), jax.tree_util.tree_leaves(out1)):
         np.testing.assert_array_equal(a, b)
 
