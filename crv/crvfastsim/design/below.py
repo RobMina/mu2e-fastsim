@@ -549,13 +549,13 @@ def affected(bw, origin, direction, p, lo, hi, f_min, sy_min, chunk=100_000):
 
 def replicas_key(muons, cfg, dg):
     h = hashlib.sha256(b"below-replicas-v1")
-    if len(muons["p"]) > BUILD_BLOCK:         # blocks after the first draw from their own streams
-        h.update(f"build-block{BUILD_BLOCK}".encode())
+    backend = replica_backend(cfg.backend, cfg.tubes)
+    if backend != "jax" and len(muons["p"]) > BUILD_BLOCK:   # numpy: blocks after the first draw from their own
+        h.update(f"build-block{BUILD_BLOCK}".encode())        # streams (device replicas do not depend on blocks)
     for k in ("origin", "direction", "p"):
         a = np.ascontiguousarray(np.asarray(muons[k], np.float64))
         h.update(f"{k}{a.shape}".encode())
         h.update(a.tobytes())
-    backend = replica_backend(cfg.backend, cfg.tubes)
     h.update(repr(replace(cfg, gdml="", backend=backend)).encode())   # the GDML by its content, below
     with open(cfg.gdml, "rb") as f:
         for c in iter(lambda: f.read(1 << 22), b""):

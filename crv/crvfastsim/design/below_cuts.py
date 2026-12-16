@@ -35,7 +35,8 @@ from . import below as BL
 
 LINE_PAD_MM = 500.0          # muons carried again: straight line within this of the removed material (deterministic)
 TOUCH_PAD_MM = 1.0           # the removed region grown by this in the check of the kept replicas (rounding at faces)
-NOTCH_STREAM = 0x4E4F5443    # random stream of the replicas carried again ("NOTC"), with the seed and the block
+NOTCH_STREAM = 0x4E4F5443    # random stream of the replicas carried again ("NOTC"), with the seed (numpy: and the
+                             # block; device: each replica's own track id)
 _EPS = 1e-9
 
 

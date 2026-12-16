@@ -733,11 +733,11 @@ def test_device_replicas_order_is_undone(counters):
     lo, hi = BL.bars_box(dg, 1000.0)
     st = BL.device_transport(bw, lo, hi, 500.0, batch_size=64)
     o, d, p = (np.asarray(mu[k], np.float64) for k in ("origin", "direction", "p"))
-    idx, R = np.arange(5, 90, 2), 3
+    idx, R = np.random.default_rng(2).permutation(np.arange(5, 90, 2)), 3   # any order: index = position in idx
     got = BL.device_replicas(st, o, d, p, idx, R, 11, lo, hi)
     ro, rd, rp = np.repeat(o[idx], R, 0), np.repeat(d[idx], R, 0), np.repeat(p[idx], R)
     steps = np.ceil(BL.exit_t(ro, rd, lo, hi) / 500.0)
-    assert len(np.unique(steps)) > 1                       # the order really changes
+    assert not (np.diff(steps) >= 0).all()                 # the run order really differs from the replica order
     ref = st.run(ro, rd, rp, 11, ids=(idx[:, None] * R + np.arange(R)).ravel())[0]
     np.testing.assert_array_equal(got[0], ref[0])
     tol = 1e-4 if dprec.SINGLE else 1e-9
@@ -749,7 +749,7 @@ def test_device_replicas_order_is_undone(counters):
 
 def test_device_build_replicas_in_blocks(counters, tmp_path, monkeypatch):
     """build_replicas on the device backend: each replica draws from its own stream (device_replicas), so blocks and
-    device batch sizes give the same replicas; the replica index offset of each block is applied to the device output,
+    device batch sizes give the same replicas (to rounding; the same segments here); the replica index offset of each block is applied to the device output,
     segments stay in replica order (and along each path, after the run in predicted-step order), and a rebuild is
     identical."""
     pytest.importorskip("jax")
