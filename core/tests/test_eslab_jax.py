@@ -31,8 +31,7 @@ CUTS = {"G4_Al": (0.03411, 0.00099), "G4_W": (0.0814923, 0.00770222)}
 # float32: the sampler now returns the input dtype. The earlier pinned value (e41dc54f...) hashed the float64 arrays
 # that float32 inputs used to return; the values are unchanged up to that final rounding (the new float32 outputs
 # equal the old float64 outputs rounded to float32 over this whole grid), so the hash below is of the same samples.
-MUON_SHA256 = {"float64": {"5a43f3ec712cf4a397270126c9aad3c900e60b16de04546cdcf2d898d9ab6ff2",    # arm64
-                           "31ac62093ec331e1c5058b8b1612b4812ea02ec683dca0654f0d11d0842c6e99"},   # x86-64
+MUON_SHA256 = {"float64": {"81b8aa5545fcb9882cd576d86721795d603a6bcb5c0c7682e84a296f53af3e7f"},   # x86-64
                "float32": {"0d2b12da04262c7255ee86b21a854ea78da2554d55a241802053fa0c855ff5be"}}
 # float32 (2026-12, hep-simkernels #36): eloss_jax now computes float32 inputs in float32 throughout (material constants
 # included), so the float32 samples moved by rounding; hep-simkernels' test_eloss_jax_float32 checks them against
@@ -40,8 +39,8 @@ MUON_SHA256 = {"float64": {"5a43f3ec712cf4a397270126c9aad3c900e60b16de04546cdcf2
 # recorded on x86-64 (float32 math kernels may differ by CPU).
 # 2026-12, hep-simkernels #53: CONCRETE_MARS (no density-effect table) now gets Geant4's computed density-effect
 # parameters instead of Sternheimer 1971 at its I, so its samples moved; the G4_ materials keep their tables. Earlier
-# values: float32 713ef57d..., float64 31ac6209... (x86-64), 5a43f3ec... (arm64). On x86-64 (the CI runners) both
-# dtypes are checked; elsewhere an unknown hash skips.
+# values: float32 713ef57d..., float64 31ac6209... (x86-64), 5a43f3ec... (arm64; no new arm64 value recorded yet, so
+# arm64 skips). On x86-64 (the CI runners) both dtypes are checked; elsewhere an unknown hash skips.
 
 
 def _muon_hashes():

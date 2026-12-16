@@ -62,6 +62,14 @@ def _gen(n, seed=3, p=(300.0, 20000.0)):
                              x=o[:, 0], y=o[:, 1], z=o[:, 2], px=pv[:, 0], py=pv[:, 1], pz=pv[:, 2], t=0.0))
 
 
+def _spreads(x):
+    """(1.4826 MAD, std of the values inside the 99.9 % |x| quantile): the scattering width without the far tail. The
+    plain std is not used: one muon that barely survives (a few MeV/c at the plane, Highland angle of tens of rad)
+    lands ~100 m away and sets it alone, and which muons barely survive differs between the host and device streams."""
+    mad = 1.4826 * np.median(np.abs(x - np.median(x)))
+    return mad, x[np.abs(x) <= np.quantile(np.abs(x), 0.999)].std()
+
+
 def _tails(oh, od, line, p0, ph, pd_, both, k):
     """Failure message: the largest |displacement| of each side with its momenta, and the spreads without them."""
     out = []
@@ -94,9 +102,10 @@ def test_device_world_matches_host_reference():
     assert abs(loss_h.mean() - loss_d.mean()) < 5 * se
     line = o + d * ((o[:, 1] - Y_PLANE) / -d[:, 1])[:, None]
     for k in (0, 2):
-        sh, sd = np.std((oh - line)[both, k]), np.std((od - line)[both, k])
-        assert abs(sd / sh - 1) < 0.05, _tails(oh, od, line, p0, pp, pd_, both, k)
-        assert abs(np.std((dh - d)[both, k]) / np.std((dd - d)[both, k]) - 1) < 0.05
+        for sh, sd in zip(_spreads((oh - line)[both, k]), _spreads((od - line)[both, k])):
+            assert abs(sd / sh - 1) < 0.05, _tails(oh, od, line, p0, pp, pd_, both, k)
+        for th, td in zip(_spreads((dh - d)[both, k]), _spreads((dd - d)[both, k])):
+            assert abs(th / td - 1) < 0.05
     again = ew.device().run(o, d, p0, seed=11)
     for a, b in zip(again, (od, dd, pd_, ad)):
         np.testing.assert_array_equal(a, b)
