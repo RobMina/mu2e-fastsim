@@ -739,3 +739,59 @@ def test_photon_blocks_flag_overflow_and_validate(setup):
                 []):
         with pytest.raises(ValueError, match="photon_blocks"):
             adapter(setup, {**cap, "photon_blocks": bad})
+
+def test_binomial_option_default_and_validation(setup):
+    """binomial "jax" is the default and changes nothing (no metadata entry, the same outputs); substep_blocks needs
+    binomial "stable"."""
+    cap = capacity()
+    dense, explicit = adapter(setup, cap), adapter(setup, {**cap, "binomial": "jax"})
+    assert dense.binomial == explicit.binomial == "jax" and "binomial" not in dense.metadata
+    collection, timing = inputs()
+    key = jax.random.key(23)
+    out0, err0 = run(dense.apply, collection, timing, dense.assets, key)
+    out1, err1 = run(explicit.apply, collection, timing, explicit.assets, key)
+    assert not any(bool(v) for v in err0.values())
+    for a, b in zip(jax.tree_util.tree_leaves(out0), jax.tree_util.tree_leaves(out1)):
+        np.testing.assert_array_equal(a, b)
+    nblocks = len(dense.blocks)
+    with pytest.raises(ValueError, match="binomial"):
+        adapter(setup, {**cap, "binomial": "numpy"})
+    with pytest.raises(ValueError, match="substep_blocks needs binomial 'stable'"):
+        adapter(setup, {**cap, "substep_blocks": [1] * nblocks})
+    for bad in ([1] * (nblocks + 1), [cap["substeps"] + 1] * nblocks, [0] * nblocks, [1.0] * nblocks, []):
+        with pytest.raises(ValueError, match="substep_blocks"):
+            adapter(setup, {**cap, "binomial": "stable", "substep_blocks": bad})
+
+
+def test_stable_binomial_substep_blocks_match_shared_buffers(setup):
+    """binomial "stable": per-block substep and arrival buffers sized to the demand give the same charges, digis,
+    pulses and clusters as the shared buffers (the stable draws do not depend on the buffer size); the stable stream
+    differs from the default one."""
+    cap = {**capacity(), "binomial": "stable"}
+    dense = adapter(setup, cap)
+    assert dense.metadata["binomial"] == "stable"
+    collection, timing = inputs()
+    key = jax.random.key(23)
+    kq = jax.random.split(key)[0]   # the key apply() gives the charges stage
+    q0, e0 = run(_charges_report(dense), collection, timing, dense.assets, kq)
+    assert not any(e0.values()), e0
+    sub, arr = np.asarray(q0["usage"]["substeps_blocks"]), np.asarray(q0["usage"]["photons_blocks"])
+    sblocks, pblocks = [max(int(s), 1) for s in sub], [max(int(a), 1) for a in arr]
+    assert any(b < cap["substeps"] for b in sblocks) and any(b < cap["photons"] for b in pblocks)
+    tight = adapter(setup, {**cap, "substep_blocks": sblocks, "photon_blocks": pblocks})
+    assert tight.metadata["substep_blocks"] == sblocks
+    q1, e1 = run(_charges_report(tight), collection, timing, tight.assets, kq)
+    assert not any(e1.values()), e1
+    n = int(q0["mask"].sum())
+    assert n > 0 and int(q1["mask"].sum()) == n
+    for name in ("chan", "time", "charge", "pe", "photon"):
+        np.testing.assert_array_equal(q1[name][:n], q0[name][:n], err_msg=name)
+    out0, err0 = run(dense.apply, collection, timing, dense.assets, key)
+    out1, err1 = run(tight.apply, collection, timing, tight.assets, key)
+    assert not any(bool(v) for v in err0.values()) and not any(bool(v) for v in err1.values()), (err0, err1)
+    for a, b in zip(jax.tree_util.tree_leaves(out0), jax.tree_util.tree_leaves(out1)):
+        np.testing.assert_array_equal(a, b)
+    default = adapter(setup, capacity())
+    qd, _ = run(_charges_report(default), collection, timing, default.assets, kq)
+    nd = int(qd["mask"].sum())
+    assert nd != n or not np.array_equal(np.asarray(qd["charge"][:n]), np.asarray(q0["charge"][:n]))

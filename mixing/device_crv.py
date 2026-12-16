@@ -19,13 +19,13 @@ CAPACITIES = ("substeps", "photons", "thermal", "ct1", "ct2", "ct3", "pixel_shor
               "waveform_samples", "digis", "reco_waveforms", "reco_samples", "pulse_rounds",
               "coinc_hits", "coinc_combinations")
 OPTIONS = {"waveform": ("dense", "scatter"), "digi_starts": ("dense", "rows"), "pulse_scan": ("dense", "bounded"),
-           "thermal_counters": ("all", "hit"), "cluster_fields": ("off", "on")}
+           "thermal_counters": ("all", "hit"), "cluster_fields": ("off", "on"), "binomial": ("jax", "stable")}
 # the default of each option: the exact restructures (digi_starts "rows", pulse_scan "bounded") are on, "dense" stays
 # selectable as their equality reference; waveform "dense" and thermal_counters "all" (no approximation) as before
 # cluster_fields "on" adds the member-derived columns a deadtime ladder reads (tstart, tend, nhits, pe_layer, pe_side);
 # "off" (default) leaves the program and its outputs as they were
 DEFAULTS = {"waveform": "dense", "digi_starts": "rows", "pulse_scan": "bounded", "thermal_counters": "all",
-            "cluster_fields": "off"}
+            "cluster_fields": "off", "binomial": "jax"}
 STEP_FLOATS = ("edep", "x0", "y0", "z0", "x1", "y1", "z1", "px0", "py0", "pz0", "p1", "len")
 PERIOD = 1695.0
 
@@ -217,6 +217,8 @@ class Adapter:
     coinc_tiers: tuple = ()
     cluster_fields: str = "off"
     photon_blocks: tuple = ()
+    binomial: str = "jax"
+    substep_blocks: tuple = ()
     kind: str = "physics"
     support: tuple = ("crv_digis", "crv_reco")
 
@@ -233,6 +235,8 @@ class Adapter:
                     **({"coinc_tiers": [list(t) for t in self.coinc_tiers]} if self.coinc_tiers else {}),
                     **({"cluster_fields": self.cluster_fields} if self.cluster_fields != "off" else {}),
                     **({"photon_blocks": list(self.photon_blocks)} if self.photon_blocks else {}),
+                    **({"binomial": self.binomial} if self.binomial != "jax" else {}),
+                    **({"substep_blocks": list(self.substep_blocks)} if self.substep_blocks else {}),
                     unsupported=["traps", "NZS", "background", "fused response"],
                     validation="local kernel/packing tests; no production closure or memory qualification")
 
@@ -325,9 +329,11 @@ class Adapter:
         sub_blocks, arrival_blocks = [], []
         for j, (block, blockkey) in enumerate(zip(self.blocks, keys)):
             # photon_blocks: this block's arrival buffer (default: the shared capacity). Its photons are padded back to
-            # the shared width below, so the SiPM stage sees every photon at the same position. The substep buffer
-            # stays shared: jax.random.binomial (kernel_a) is not prefix-stable, its rejection loop runs until every
-            # element of the array is accepted and keeps the last acceptance, so a smaller buffer changes the draws
+            # the shared width below, so the SiPM stage sees every photon at the same position. substep_blocks: this
+            # block's substep buffer, only with binomial "stable": jax.random.binomial (kernel_a's default) is not
+            # prefix-stable, its rejection loop runs until every element of the array is accepted and keeps the last
+            # acceptance, so a smaller buffer changes its draws; the stable sampler's draws do not depend on it
+            sb = self.substep_blocks[j] if self.substep_blocks else cap["substeps"]
             ab = self.photon_blocks[j] if self.photon_blocks else cap["photons"]
             kr, ka, kb = jax.random.split(blockkey, 3)
             rows, channel = self._rows(clean, bar, active, assets, block, kr)
@@ -338,10 +344,11 @@ class Adapter:
             ti = block[0]
             tab = assets["tables"][ti]
             nb, const, offsets = self.table_static[ti]
-            sub_over |= rows["nsub"].sum() > cap["substeps"]
+            sub_over |= rows["nsub"].sum() > sb
             sub_used = jnp.maximum(sub_used, rows["nsub"].sum())
             sub_blocks.append(rows["nsub"].sum())
-            narr, bins, times, ri = PJ._kernel_a(rows, ka, tab["edges"], tab["prob"], cap["substeps"], nb, const, offsets)
+            narr, bins, times, ri = PJ._kernel_a(rows, ka, tab["edges"], tab["prob"], sb, nb, const, offsets,
+                                                 binomial=self.binomial)
             numeric_error |= jnp.any(narr < 0)
             narr = jnp.maximum(narr, 0)
             arrival_over |= narr.sum() > ab
@@ -706,13 +713,12 @@ class Adapter:
         return tables, errors, usage
 
 
-def _photon_blocks(photon_blocks, blocks):
-    if photon_blocks is None:
+def _per_block(name, values, blocks):
+    if values is None:
         return ()
-    if len(photon_blocks) != len(blocks):
-        raise ValueError(f"CRV photon_blocks needs one arrival buffer per charge block ({len(blocks)}), "
-                         f"got {len(photon_blocks)}")
-    return photon_blocks
+    if len(values) != len(blocks):
+        raise ValueError(f"CRV {name} needs one buffer per charge block ({len(blocks)}), got {len(values)}")
+    return values
 
 
 def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
@@ -731,8 +737,14 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     at most the shared photons: the block's arrival buffer, sized to its own demand (charges(..., report=True,
     block_usage=True) reports it). Its photons are padded back to the shared width, so the SiPM stage and everything
     after see the same photons at the same positions: same charges, digis, pulses and clusters (the arrival draws are
-    uniforms, prefix-stable under partitionable threefry, the JAX default). The substep buffer stays shared: the
-    substep draws (jax.random.binomial) depend on the buffer size.
+    uniforms, prefix-stable under partitionable threefry, the JAX default).
+    `binomial` "jax" (default) or "stable" (a different random stream, same law: an approximation option): kernel A's
+    Binomial(n, p) substep arrivals by jax.random.binomial, whose draws depend on the substep buffer's size (its BTRS
+    loop keeps each element's last acceptance and runs until all are accepted), or by scintfibrefastsim's
+    stable_binomial (each element from its own key under vmap; its draws do not depend on the buffer size).
+    `substep_blocks` (absent by default; needs binomial "stable"): [substeps, ...], one per charge block, each at most
+    the shared substeps: the block's substep buffer sized to its own demand. With the stable sampler the charges,
+    digis, pulses and clusters equal those of the shared substep buffer.
     Approximation (on in the W6 default capacity file; the code default stays "all"): `thermal_counters` "hit" draws SiPM thermal noise (dark counts) only on the four SiPMs of
     the counters that have an in-window step in the event, instead of on every SiPM ("all", default). A counter with
     no step then has no thermal hits; with the Run 1A conditions such counters carried no digi in real mixed batches.
@@ -744,6 +756,7 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     options = {name: capacities.pop(name, DEFAULTS[name]) for name in OPTIONS}
     tiers = capacities.pop("coinc_tiers", None)
     photon_blocks = capacities.pop("photon_blocks", None)
+    substep_blocks = capacities.pop("substep_blocks", None)
     for name, value in options.items():
         if value not in OPTIONS[name]:
             raise ValueError(f"CRV option {name} must be one of {OPTIONS[name]}")
@@ -768,6 +781,15 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
             raise ValueError("CRV photon_blocks must be positive integers per charge block, each at most the shared "
                              "photons")
         photon_blocks = tuple(photon_blocks)
+    if substep_blocks is not None:  # [substeps, ...] per charge block, at most the shared substeps; stable draws only
+        if options["binomial"] != "stable":
+            raise ValueError("CRV substep_blocks needs binomial 'stable' (jax.random.binomial's draws depend on the "
+                             "substep buffer size)")
+        if (not isinstance(substep_blocks, (list, tuple)) or not substep_blocks
+                or any(type(v) is not int or not 1 <= v <= cap["substeps"] for v in substep_blocks)):
+            raise ValueError("CRV substep_blocks must be positive integers per charge block, each at most the shared "
+                             "substeps")
+        substep_blocks = tuple(substep_blocks)
     if cap["reco_samples"] < 3 or cap["waveform_samples"] < 3:
         raise ValueError("waveform buffers need at least three samples")
     cond = readout.apply(cond, geom, counters)
@@ -884,4 +906,5 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
                    tuple((int(t), p.ld, p.ns, p.uniform) for t, p in params.items()),
                    cfg, w, pcfg, fcfg, geom.nbars, len(ufeb), pmap.shape[1], options["waveform"],
                    options["digi_starts"], options["pulse_scan"], options["thermal_counters"], tiers or (),
-                   options["cluster_fields"], _photon_blocks(photon_blocks, blocks))
+                   options["cluster_fields"], _per_block("photon_blocks", photon_blocks, blocks), options["binomial"],
+                   _per_block("substep_blocks", substep_blocks, blocks))
