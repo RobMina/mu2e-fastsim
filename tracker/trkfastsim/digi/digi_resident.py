@@ -23,6 +23,7 @@ import jax
 import jax.numpy as jnp
 from jax import random
 
+from hepsimkernels.device.keysort import stable_order
 from hepsimkernels.device.shapes import bucket
 from trkfastsim import devfloat as df
 from trkfastsim.digi import digi_clusters_jax as DC
@@ -200,7 +201,8 @@ def _class_slots(key, mm, nmm, idx, eion, nc, minion, p0, p1, sdir, width, eaver
 def _expand(skey, pos, ne, minion, idx, s_rows, n_single, n_multi_slots, total_b):
     """Cluster arrays in digi_clusters_jax.make_clusters order: single steps (in idx order), then the multi-step slots
     in (step, slot) order with each minion slot repeated ne times (ne -> 1), padded to total_b."""
-    order = jnp.argsort(skey, stable=True)
+    bound = idx.shape[0] * 8192                  # slot keys local * 8192 + slot, local < idx.shape[0]; BIG last
+    order = stable_order(jnp.where(skey < BIG, skey, bound), bound)
     skey, pos, ne = skey[order], pos[order], ne[order]
     local = skey // 8192
     valid = jnp.arange(skey.shape[0]) < n_multi_slots
@@ -296,12 +298,15 @@ def _absolute_times(cref, gt):
 
 # --------------------------------------------------------------------------- stage D: straw instances and ghosts
 
-@partial(jax.jit, static_argnames=("ns_b",))
-def _instances(ev, sid, cs, ncl, ns_b):
+@partial(jax.jit, static_argnames=("ns_b", "ev_b"))
+def _instances(ev, sid, cs, ncl, ns_b, ev_b):
+    """Straw instances (event, straw) of the clusters in key order. ev_b: a static bound on the event index (ev <
+    ev_b), so the stable sort runs on bounded keys."""
     n = cs.shape[0]
     valid = jnp.arange(n) < ncl
     skey = jnp.where(valid, ev[cs] * 65536 + sid[cs], BIG)
-    order = jnp.argsort(skey, stable=True)
+    bound = int(ev_b) * 65536
+    order = stable_order(jnp.where(valid, skey, bound), bound)
     ss = skey[order]
     first = jnp.concatenate([jnp.ones(1, bool), ss[1:] != ss[:-1]]) & (ss < BIG)
     inst = jnp.zeros(n, jnp.int64).at[order].set(jnp.cumsum(first) - 1)
@@ -331,7 +336,7 @@ def _ghost_tables(gt, ncl, inst, mbtime, buffer, g_b, ns_b):
     gvalid = j < n0 + ne_ + nl_
     row = jnp.where(gvalid, 2 * inst[src // 2] + src % 2, 2 * ns_b)
     end_counts = jnp.bincount(row, length=2 * ns_b + 1)[:2 * ns_b].reshape(ns_b, 2)
-    order = jnp.argsort(row, stable=True)
+    order = stable_order(row, 2 * ns_b)              # row <= 2 ns_b
     starts = (jnp.cumsum(end_counts.ravel()) - end_counts.ravel()).reshape(ns_b, 2)
     return src, gtime, end_counts, order, starts, n0 + ne_ + nl_
 
@@ -339,7 +344,7 @@ def _ghost_tables(gt, ncl, inst, mbtime, buffer, g_b, ns_b):
 @partial(jax.jit, static_argnames=("ns_b",))
 def _offspill_tables(inst, ncl, ns_b):
     counts = jnp.bincount(inst, length=ns_b + 1)[:ns_b]
-    order = jnp.argsort(inst, stable=True)
+    order = stable_order(inst, ns_b)                 # inst <= ns_b
     return counts, order, jnp.cumsum(counts) - counts, ncl
 
 
@@ -723,7 +728,7 @@ def digitize(st, nev, c, key, stats=None, *, event_timing=None, nstep=None, padd
                       jnp.concatenate(x)[:tb] for x in (gt_l, ch_l, wd_l))
     if df.SINGLE:
         gt = _absolute_times(cref, gt)
-    inst, ukey, ns = _instances(s["ev"], s["sid"], cs, ncl, _b(ncl))      # ns <= ncl
+    inst, ukey, ns = _instances(s["ev"], s["sid"], cs, ncl, _b(ncl), eb)      # ns <= ncl
     ns = int(ns)
     ns_b = _b(ns)
     ukey = ukey[:ns_b] if ukey.shape[0] >= ns_b else _padto(ukey, ns_b)

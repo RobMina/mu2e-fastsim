@@ -196,6 +196,26 @@ def test_onspill_digis_with_ghosts_equal_digi_jax(cond):
     _same(a, b)
 
 
+def test_bounded_key_sorts_give_the_stable_argsort_digis(cond, monkeypatch):
+    """The cluster, straw-instance and ghost-table orders come from hepsimkernels.device.keysort.stable_order (bounded
+    integer keys): on spill, with ghosts at both ends, the digis equal those of jnp.argsort(stable=True) bit for bit."""
+    c = DC.Conditions(cond.s, cond.a)
+    c.s.update(onspill=True, eventWindowLength=1695.)
+    rng = np.random.default_rng(3)
+    st = _random_steps(c, rng)
+    st["t"] = st["t"] + rng.choice([0.0, 1695.0, -10.0, 1690.0], size=len(st["t"]))
+    st = {k: jax.numpy.asarray(v) for k, v in st.items()}
+    timing = {"pbtime": rng.uniform(0, 20, 6), "event_length": np.full(6, 1695.)}
+    key = jax.random.key(7)
+    jax.clear_caches()
+    a = DR.digitize(st, 6, c, key, event_timing=timing)
+    assert len(a["ev"]) > 20
+    monkeypatch.setattr(DR, "stable_order", lambda k, bound: jax.numpy.argsort(k, stable=True))
+    jax.clear_caches()                  # the jitted steps read stable_order when traced
+    b = DR.digitize(st, 6, c, key, event_timing=timing)
+    _same(a, b)
+
+
 def test_no_steps_in_the_window_gives_the_empty_layout(cond):
     c = cond
     st = _steps([_step(c, 520, eion=0.0)])
