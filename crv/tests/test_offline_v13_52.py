@@ -574,7 +574,7 @@ def test_nan_step_end_time():
 
 @pytest.mark.parametrize("name,model", [("extracted_v04", "v13_52_00"), ("run2_v10", "v13_52_00"),
                                         ("run1a_v01", "v13_41_00"), ("run1b_v01", "v13_41_00"),
-                                        ("run2_v09", "v13_41_00")])
+                                        ("run2_v09", "v13_41_00"), ("run2_v09_mdc2025bj", "v13_52_00")])
 def test_runconfig_model_pins(name, model):
     rc = runconfig.get(name)
     assert rc.offline_model == model

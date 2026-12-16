@@ -53,7 +53,7 @@ def crv_fixture(template):
     z = np.zeros(16)
     cond = ch.Conditions(z + 100, z + 400, z + 11, z + 7, z.astype(int), z.astype(int), z.astype(int), z)
     cfg = ch.ChainConfig(response=photons.ResponseConfig(sectors={"EX": photons.SectorConfig("tiny", 0, 100.)}),
-                        sipm=replace(sipm.SiPMConfig(), thermal_rate=1e-4), window=(200., 1500.), noise=False,
+                        sipm=replace(sipm.MU2E_CRV_SIPM, thermal_rate=1e-4), window=(200., 1500.), noise=False,
                         waveform=replace(waveform.WaveformConfig(), single_pe_file=str(template)))
     return geom, cond, cfg, counters, tables, np.ones((40, 40))
 

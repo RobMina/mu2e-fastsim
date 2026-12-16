@@ -78,7 +78,7 @@ def setup(template):
     z = np.zeros(16)
     cond = CH.Conditions(z + 100, z + 400, z + 11, z + 7, z.astype(int), z.astype(int), z.astype(int), z)
     cfg = CH.ChainConfig(response=PH.ResponseConfig(sectors={"EX": PH.SectorConfig("tiny", 0, 100.)}),
-                         sipm=replace(SI.SiPMConfig(), thermal_rate=1e-4), window=(200., 1500.), noise=False,
+                         sipm=replace(SI.MU2E_CRV_SIPM, thermal_rate=1e-4), window=(200., 1500.), noise=False,
                          waveform=replace(WF.WaveformConfig(), single_pe_file=str(template)))
     return geom, cond, cfg, counters, {"tiny": tiny_lookup()}, np.ones((40, 40))
 

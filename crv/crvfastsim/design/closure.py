@@ -85,7 +85,7 @@ def run(design, muons, ctx, cfg=F.FomConfig(), photon_map=None, mode="mean", see
     rcfg = dataclasses.replace(PH.ResponseConfig(), sectors=sectors, photon_yield_scale=cfg.optics.photon_yield_scale)
     step_i, chan, t = PH.make_photons(steps, np.full(len(steps), 13), geo, rcfg, tables, np.zeros(4 * geo.nbars), rng)
     t_end = float(steps.t0.max()) + MUON_SPACING_NS if len(steps) else 1e5
-    ch = SI.simulate(chan, t, step_i, SI.photon_map(photon_map), SI.SiPMConfig(), rng, t_end=t_end)
+    ch = SI.simulate(chan, t, step_i, SI.photon_map(photon_map), SI.MU2E_CRV_SIPM, rng, t_end=t_end)
     full = np.zeros((len(steps), 2))
     good = ch["photon"] >= 0
     side = np.where(np.isin(ch["chan"][good] % 4, (0, 2)), 0, 1)

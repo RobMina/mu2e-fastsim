@@ -216,7 +216,7 @@ def transport_replicas(rng, bw, o, d, p, lo, hi, step=500.0, max_iter=400):
 # device backend: hep-simkernels transport_jax.StepTransport on the BelowWorld's pieces
 
 BACKENDS = ("auto", "numpy", "jax")
-DEVICE_BATCH = 8192   # replicas per device batch (the device RNG streams depend on it: part of the cache key)
+DEVICE_BATCH = 8192   # replicas per device batch (memory and speed only: each replica draws from its own stream)
 
 
 def replica_backend(backend, tubes=False):
@@ -245,6 +245,24 @@ def device_transport(bw, lo, hi, step=500.0, batch_size=DEVICE_BATCH):
     from .. import eloss_transport_jax as sampling
     return HT.StepTransport(bw.pieces, bw.material, lo, hi, step=step, batch_size=batch_size,
                             sampler=sampling.sample_loss)
+
+
+def device_replicas(st, o, d, p, idx, R, seed, lo, hi):
+    """R replicas of each muon idx (indices into o, d, p) through a device StepTransport st. Replica r of muon m draws
+    from its own stream (track id m R + r), so neither blocks, device batches nor the order change a replica; the
+    replicas run in order of their predicted step count (the straight line to the box exit), so the lanes of a batch
+    finish together instead of waiting for its slowest. Returns StepTransport.run's segments with the replica index
+    (position in idx) R + r, in replica order and, per replica, along its path."""
+    idx = np.asarray(idx, np.int64)
+    if len(idx) and (int(idx.max()) + 1) * R > 2 ** 32:
+        raise ValueError("device replicas: muon index x replicas exceeds the 32-bit track ids")
+    ro, rd, rp = np.repeat(o[idx], R, 0), np.repeat(d[idx], R, 0), np.repeat(p[idx], R)
+    ids = (idx[:, None] * R + np.arange(R)).ravel()
+    order = np.lexsort((ids, np.ceil(exit_t(ro, rd, lo, hi) / st.step)))
+    seg, _, _, _ = st.run(ro[order], rd[order], rp[order], seed, ids=ids[order])
+    rep_ = order[seg[0]]
+    s = np.argsort(rep_, kind="stable")             # each replica's segments stay in path order
+    return (rep_[s],) + tuple(x[s] for x in seg[1:])
 
 
 def device_affected(st, origin, direction, p, lo, hi, f_min, sy_min):
@@ -531,13 +549,13 @@ def affected(bw, origin, direction, p, lo, hi, f_min, sy_min, chunk=100_000):
 
 def replicas_key(muons, cfg, dg):
     h = hashlib.sha256(b"below-replicas-v1")
-    if len(muons["p"]) > BUILD_BLOCK:         # blocks after the first draw from their own streams
-        h.update(f"build-block{BUILD_BLOCK}".encode())
+    backend = replica_backend(cfg.backend, cfg.tubes)
+    if backend != "jax" and len(muons["p"]) > BUILD_BLOCK:   # numpy: blocks after the first draw from their own
+        h.update(f"build-block{BUILD_BLOCK}".encode())        # streams (device replicas do not depend on blocks)
     for k in ("origin", "direction", "p"):
         a = np.ascontiguousarray(np.asarray(muons[k], np.float64))
         h.update(f"{k}{a.shape}".encode())
         h.update(a.tobytes())
-    backend = replica_backend(cfg.backend, cfg.tubes)
     h.update(repr(replace(cfg, gdml="", backend=backend)).encode())   # the GDML by its content, below
     with open(cfg.gdml, "rb") as f:
         for c in iter(lambda: f.read(1 << 22), b""):
@@ -555,15 +573,15 @@ def replicas_key(muons, cfg, dg):
         from mu2efastsim import precision as dprec
         from .. import eloss_transport_jax as sampling
         srcs.append(sampling.__file__)
-        h.update(f"jax {jax.__version__} {dprec.NAME} matmul {dprec.MATMUL} batch{DEVICE_BATCH}".encode())
+        h.update(f"jax {jax.__version__} {dprec.NAME} matmul {dprec.MATMUL} track-keys-v1".encode())
     for src in srcs:
         with open(src, "rb") as f:
             h.update(f.read())
     return h.hexdigest()[:32]
 
 
-BUILD_BLOCK = 50_000   # affected muons transported together (block i > 0: rng seeded (seed, i)); a sample with
-                       # fewer gets the replicas of one call
+BUILD_BLOCK = 50_000   # affected muons transported together (numpy backend: block i > 0 rng seeded (seed, i); the
+                       # device backend's replicas do not depend on blocks); a sample with fewer gets one call
 
 
 def build_replicas(muons, cfg, dg, cache_dir=None, log=None):
@@ -594,14 +612,12 @@ def build_replicas(muons, cfg, dg, cache_dir=None, log=None):
             f"backend {backend})")
     R = int(cfg.replicas)
     parts = []
-    used = 0                                                  # device batches drawn so far (their RNG streams)
     for i, a in enumerate(range(0, len(aff), BUILD_BLOCK)):   # blocks bound the transport's memory
         ka = aff[a:a + BUILD_BLOCK]
-        ro, rd, rp = np.repeat(o[ka], R, 0), np.repeat(d[ka], R, 0), np.repeat(p[ka], R)
         if st is not None:
-            seg, _, _, _ = st.run(ro, rd, rp, cfg.seed, first_batch=used)
-            used += st.n_batches(len(rp))
+            seg = device_replicas(st, o, d, p, ka, R, cfg.seed, lo, hi)
         else:
+            ro, rd, rp = np.repeat(o[ka], R, 0), np.repeat(d[ka], R, 0), np.repeat(p[ka], R)
             rng = np.random.default_rng(cfg.seed if i == 0 else [cfg.seed, i])
             seg, _, _, _ = transport_replicas(rng, bw, ro, rd, rp, lo, hi, step=cfg.step_mm)
         parts.append((seg[0] + a * R,) + tuple(seg[1:]))

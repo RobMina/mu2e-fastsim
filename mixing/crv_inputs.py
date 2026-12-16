@@ -187,7 +187,7 @@ def build_config(expanded, *, jax=False, period=MICROBUNCH_PERIOD):
     singlePEWaveformMaxTime the earlier v13_41_00 model (runconfig run1a_v01's offline_model).
     """
     from crvfastsim import runconfig
-    from crvfastsim.response.sipm import SiPMConfig
+    from crvfastsim.response.sipm import MU2E_CRV_SIPM
     from crvfastsim.reco import pulsefit, waveform
     if period != MICROBUNCH_PERIOD:
         raise ValueError("unsupported microbunch period")
@@ -215,8 +215,8 @@ def build_config(expanded, *, jax=False, period=MICROBUNCH_PERIOD):
                      photonYieldScaleFactor=0.9, photonYieldVariationScale=1.0))
     _require({"localLookupTables": p.get("localLookupTables", False)}, {"localLookupTables": False})
     _require(s, dict(useSipmStatusDB=True, photonMapFileName="CRVConditions/v6_0/photonMap.root",
-                     inactivePixels=[list(x) for x in SiPMConfig().inactive]))
-    sipm = _matched(s, replace(SiPMConfig(), thermal_rate=1e-4),
+                     inactivePixels=[list(x) for x in MU2E_CRV_SIPM.inactive]))
+    sipm = _matched(s, replace(MU2E_CRV_SIPM, thermal_rate=1e-4),
         "nPixelsX nPixelsY overvoltage timeConstant capacitance AvalancheProbParam1 AvalancheProbParam2 CrossTalkProb ThermalRate TrapType0Prob TrapType1Prob TrapType0Lifetime TrapType1Lifetime",
         "n_pixels_x n_pixels_y overvoltage time_constant capacitance p1 p2 cross_talk thermal_rate trap0_prob trap1_prob trap0_lifetime trap1_lifetime")
     _require(w, {"useTimeOffsetDB": False, "timeOffsetScale": 1.0})

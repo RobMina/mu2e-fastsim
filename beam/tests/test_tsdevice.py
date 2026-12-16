@@ -178,6 +178,144 @@ def test_full_gather_bucket_defers_lanes(monkeypatch):
     assert not np.any(fate == dev.UNCONVERGED)
 
 
+def _draw_log():
+    """A DRAW_TRACE recorder: per particle (its key), the draw keys it consumed, in step order."""
+    log = {}
+
+    def record(lk, go, pk, steps, path, decayed):
+        lk, go, pk, steps = (np.asarray(a) for a in (lk, go, pk, steps))
+        for i in np.flatnonzero(go):
+            log.setdefault(tuple(pk[i]), {})[int(steps[i]) - 1] = tuple(lk[i])
+    return log, record
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_lane_layout_changes_no_particle(monkeypatch, dtype):
+    """Every particle draws from its own key and step count. Against every lane in one pool, the pool size, the
+    compaction floor, a gathered material bucket and a small shortening bucket (both with waits) give:
+    1. each particle the same step keys: exactly one per executed step (no counter advance on a wait, none skipped
+       or repeated), each fold_in(its own key, step), recorded through DRAW_TRACE (that each draw of a step uses
+       its particle's step key is shown by the exact float64 fates and kinematics of 2. and 3.);
+    2. each particle the same fate;
+    3. the same step count, path, end point, momentum and time: exactly in float64; in float32 a step count may
+       differ by one step on at most 1% of the particles (roundoff in the differently shaped programs moves a step
+       boundary), and on the others path, x, p and t agree within physics-negligible bounds.
+    Muons and pions (decays in flight) through an aluminium slab."""
+    monkeypatch.setattr(dev, "GATHER_FLOOR", 8)
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.5)
+    n = 600                                         # ~420 pions: about 15 decay in flight in either dtype
+    rng = np.random.default_rng(11)
+    pdg = np.where(rng.random(n) < 0.7, -211, 13)
+    pz = rng.uniform(20.0, 90.0, n)
+    layouts = {"every lane": dict(material=0.0, shrink=(), pool=None, min_bucket=512),
+               "buckets": dict(material=0.05, shrink=(0.05,), pool=None, min_bucket=16),
+               "small pool": dict(material=0.05, shrink=(0.3, 0.015625), pool=64, min_bucket=8)}
+    out, draws = {}, {}
+    with dev.precision_scope(dtype):
+        geom = Tube(slab=6.0)
+        x = np.tile([-100.0, 0, 0], (n, 1))
+        p = np.stack([np.zeros(n), np.zeros(n), pz], 1)
+        for name, lay in layouts.items():
+            monkeypatch.setattr(dev, "MATERIAL_FRACTION", lay["material"])
+            monkeypatch.setattr(dev, "SHRINK_LEVELS", lay["shrink"])
+            draws[name], record = _draw_log()
+            monkeypatch.setattr(dev, "DRAW_TRACE", record)
+            chunk = dev.make_ts_chunk(Zero(), geom, settings, chunk=16)
+            out[name] = dev.transport_ts(chunk, geom, x, p, np.zeros(n), pdg, jax.random.PRNGKey(4),
+                                         min_bucket=lay["min_bucket"], pool=lay["pool"])
+            jax.effects_barrier()
+    ref = out["every lane"]
+    fate, steps = np.asarray(ref.fate), np.asarray(ref.steps)
+    keys = [tuple(k) for k in np.asarray(ref.key)]
+    assert np.any(fate == dev.RANGEOUT) and np.any(fate == dev.DS) and np.any(np.asarray(ref.decayed))
+    assert np.sum(np.asarray(out["buckets"].waits)) > 0
+    for name, o in out.items():
+        # 1. the draws: one draw key per executed step, the same key at the same step of the same particle
+        np.testing.assert_array_equal(np.asarray(o.key), np.asarray(ref.key), err_msg=name)
+        o_steps = np.asarray(o.steps)
+        for i, k in enumerate(keys):
+            mine, theirs = draws[name].get(k, {}), draws["every lane"].get(k, {})
+            assert sorted(mine) == list(range(o_steps[i])), (name, i)
+            assert all(mine[c] == theirs[c] for c in range(min(o_steps[i], steps[i]))), (name, i)
+        # 2. the fates
+        np.testing.assert_array_equal(np.asarray(o.fate), fate, err_msg=name)
+        np.testing.assert_array_equal(np.asarray(o.pdg), np.asarray(ref.pdg), err_msg=name)
+        # 3. the steps and the kinematics
+        same = o_steps == steps
+        if dtype == "float64":
+            assert same.all(), name
+        else:
+            assert np.all(np.abs(o_steps - steps) <= 1) and (~same).mean() <= 0.01, (name, np.flatnonzero(~same))
+        if dtype == "float64":
+            for f in ("path", "x", "p", "t"):
+                np.testing.assert_allclose(np.asarray(getattr(o, f))[same], np.asarray(getattr(ref, f))[same],
+                                           rtol=0, atol=1e-9, err_msg=f"{name} {f}")
+            continue
+        # float32: path, x, p and t start from a 1-ulp difference that energy loss amplifies toward range-out (a
+        # slower particle loses more; the kick scales as 1/(p beta); time as 1/beta), so they are bounded at
+        # physics-negligible scales chosen up front, far below detector resolution: |dp| <= 1e-3 of the initial |p|,
+        # |dx| <= 0.1 mm, |dt| <= 0.01 ns. Path is a sum of step lengths and grows near range-out just as x does, so
+        # it has x's scale, |dpath| <= 0.1 mm. (An earlier bound of 64 float32 ulps of the box diagonal, 0.0078 mm,
+        # failed on one runner: 1 of 599 particles at 0.0112 mm, near range-out, with the same step count.)
+        np.testing.assert_allclose(np.asarray(o.path)[same], np.asarray(ref.path)[same], rtol=0, atol=0.1,
+                                   err_msg=f"{name} path")
+        dp = np.linalg.norm(np.asarray(o.p, np.float64) - np.asarray(ref.p, np.float64), axis=1)[same]
+        assert np.all(dp <= 1e-3 * pz[same]), (name, np.max(dp / pz[same]))
+        np.testing.assert_allclose(np.asarray(o.x)[same], np.asarray(ref.x)[same], rtol=0, atol=0.1, err_msg=name)
+        np.testing.assert_allclose(np.asarray(o.t)[same], np.asarray(ref.t)[same], rtol=0, atol=0.01, err_msg=name)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_pion_decay_fires_on_the_step_its_decay_length_limits(monkeypatch, dtype):
+    """Pions in a field-free vacuum tube decay on the step that reaches their decay length (path = L, from the
+    initial proper lifetime), never one short step later: no executed step before the decay step had reached L."""
+    n = 1500                                        # decay lengths ~560-840 mm x lifetime: ~13% decay in 100 mm
+    rng = np.random.default_rng(5)
+    pz = rng.uniform(10.0, 15.0, n)
+    pdg = np.full(n, -211)
+    key = jax.random.PRNGKey(8)
+    log = {}
+
+    def record(lk, go, pk, steps, path, decayed):
+        go, pk, steps, path, dec = (np.asarray(a) for a in (go, pk, steps, path, decayed))
+        for i in np.flatnonzero(go):
+            log.setdefault(tuple(pk[i]), {})[int(steps[i]) - 1] = (float(path[i]), bool(dec[i]))
+
+    monkeypatch.setattr(dev, "DRAW_TRACE", record)
+    with dev.precision_scope(dtype):
+        geom = Tube()
+        x = np.tile([-100.0, 0, 0], (n, 1))
+        p = np.stack([np.zeros(n), np.zeros(n), pz], 1)
+        st0 = dev.ts_initial(x, p, np.zeros(n), pdg, 0, jax.random.split(key)[0])
+        chunk = dev.make_ts_chunk(Zero(), geom, dev.Settings(step_mm=7.0), chunk=16)
+        out = dev.transport_ts(chunk, geom, x, p, np.zeros(n), pdg, key, min_bucket=64)
+        jax.effects_barrier()
+    decay_len = np.asarray(st0.remaining, np.float64) * pz * phys.C_MM_NS / phys.MPI
+    rel = 1e-9 if dtype == "float64" else 1e-4
+    decayed = np.flatnonzero(np.asarray(out.decayed).astype(bool))
+    assert len(decayed) >= 100
+    for i, k in ((i, tuple(np.asarray(out.key)[i])) for i in decayed):
+        tr = log[k]
+        c = min(c for c, (_, d) in tr.items() if d)
+        assert tr[c][0] == pytest.approx(decay_len[i], rel=rel), i
+        assert c == 0 or tr[c - 1][0] < decay_len[i] * (1 - rel), (i, tr[c - 1][0], decay_len[i])
+
+
+def test_lifetime_key_is_no_step_key():
+    """A particle's lifetime key is not the key of any of its steps (the lifetime tag is above every step count)."""
+    pk = dev.particle_keys(jax.random.PRNGKey(3), 4)
+    life = np.asarray(dev._sub(pk, dev._DRAW_LIFE))
+    steps = {tuple(r) for s in range(0, 300) for r in np.asarray(jax.vmap(jax.random.fold_in)(pk, jnp.full(4, s)))}
+    assert not steps & {tuple(r) for r in life}
+    assert dev.Settings().max_steps < dev._DRAW_LIFE
+
+
+def test_particle_keys_follow_the_index():
+    a = np.asarray(dev.particle_keys(jax.random.PRNGKey(3), 5))
+    assert len({tuple(r) for r in a}) == 5
+    np.testing.assert_array_equal(a[:3], np.asarray(dev.particle_keys(jax.random.PRNGKey(3), 3)))
+
+
 def test_material_bucket_runs_only_in_material_lanes(monkeypatch):
     """Material slots on a gathered bucket, with the every-lane branch when more lanes are in material: the slab
     ranges out as with every lane (fraction 0.9: the bucket once a tenth has stopped; 0.02: mostly every lane)."""
@@ -438,7 +576,7 @@ def test_chain_entry_points_run_in_the_chain_scope(monkeypatch, dtype, fdt, idt)
         vec, sca, idx = jnp.zeros((n, 3), f), jnp.zeros(n, f), jnp.zeros(n, jnp.int32)
         return dev.TSState(x=vec, p=vec, t=sca, pdg=jnp.asarray(pdg), fate=jnp.full(n, dev.DS), path=sca,
                            remaining=sca, decayed=idx, steps=idx, hist=jnp.zeros((n, 0), f), mpath=jnp.zeros((n, 0), f),
-                           waits=idx)
+                           waits=idx, key=jnp.zeros((n, 2), jnp.uint32))
 
     def fake_ds(chunk, prm, x, p3, t, q, tau_max, enter, key, min_bucket=256):
         seen.append(("ds", jax.config.jax_enable_x64, dev._fdt(), jnp.asarray(tau_max).dtype))

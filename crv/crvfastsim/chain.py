@@ -14,7 +14,7 @@ Event key: (subrun << 20) | event (fits the reco's int64 event keys); a SiPM lab
 (CHAN_MULT 32768: the Run 2 CRV has 21,376 channels; any power of two above the channel count keeps the label order).
 """
 import time as _time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -63,7 +63,7 @@ class ChainConfig:
     response: PH.ResponseConfig = field(default_factory=PH.ResponseConfig)
     finder: object = None               # reco.coinc.FinderConfig of the run configuration (None: extracted v04 cuts)
     # the default model is Offline v13_52_00 (SimJob MDC2025bj): SiPM pixel ids truncated (runconfig.PIXEL_ID_MODELS)
-    sipm: SI.SiPMConfig = field(default_factory=lambda: SI.SiPMConfig(pixel_id="truncate"))
+    sipm: SI.SiPMConfig = field(default_factory=lambda: replace(SI.MU2E_CRV_SIPM, pixel_id="truncate"))
     window: tuple = (0.0, 1e5)          # offspill extracted event window [ns]
     noise: bool = True                  # electronics noise in the waveforms
     jax: bool = False                   # JAX twins for photons, SiPM charges and waveforms

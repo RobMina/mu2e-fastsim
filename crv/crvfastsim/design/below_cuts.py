@@ -35,7 +35,8 @@ from . import below as BL
 
 LINE_PAD_MM = 500.0          # muons carried again: straight line within this of the removed material (deterministic)
 TOUCH_PAD_MM = 1.0           # the removed region grown by this in the check of the kept replicas (rounding at faces)
-NOTCH_STREAM = 0x4E4F5443    # random stream of the replicas carried again ("NOTC"), with the seed and the block
+NOTCH_STREAM = 0x4E4F5443    # random stream of the replicas carried again ("NOTC"), with the seed (numpy: and the
+                             # block; device: each replica's own track id)
 _EPS = 1e-9
 
 
@@ -234,14 +235,13 @@ def build_cut_replicas(muons, cfg, dg, cuts, cache_dir=None, log=None, base=None
     else:
         aff = tm[BL.affected(bw, o[tm], d[tm], p[tm], lo, hi, cfg.f_min, cfg.sy_min_mm)]
     R = int(base.R)
-    parts, used = [], 0
+    parts = []
     for i, a in enumerate(range(0, len(aff), BL.BUILD_BLOCK)):
         ka = aff[a:a + BL.BUILD_BLOCK]
-        ro, rd, rp = np.repeat(o[ka], R, 0), np.repeat(d[ka], R, 0), np.repeat(p[ka], R)
         if st is not None:
-            seg, _, _, _ = st.run(ro, rd, rp, cfg.seed ^ NOTCH_STREAM, first_batch=used)
-            used += st.n_batches(len(rp))
+            seg = BL.device_replicas(st, o, d, p, ka, R, cfg.seed ^ NOTCH_STREAM, lo, hi)
         else:
+            ro, rd, rp = np.repeat(o[ka], R, 0), np.repeat(d[ka], R, 0), np.repeat(p[ka], R)
             rng = np.random.default_rng([cfg.seed, NOTCH_STREAM, i])
             seg, _, _, _ = BL.transport_replicas(rng, bw, ro, rd, rp, lo, hi, step=cfg.step_mm)
         parts.append((seg[0] + a * R,) + tuple(seg[1:]))
