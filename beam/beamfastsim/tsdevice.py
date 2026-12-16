@@ -309,6 +309,14 @@ def _first_round(field, geom, x0, u, kq, b0, live, h, xn, un, ok, cols, sc, it=0
             jnp.where(pick, c2, cols), None)
 
 
+def _loss_dtype():
+    """The TS energy-loss sampling dtype of ELOSS_DTYPE: float32, or None for the chain's dtype; any other value is
+    refused."""
+    if ELOSS_DTYPE not in ("default", "float32"):
+        raise ValueError(f"TSDEV_ELOSS_DTYPE must be default or float32, not {ELOSS_DTYPE!r}")
+    return jnp.float32 if ELOSS_DTYPE == "float32" else None
+
+
 def make_ts_step(field, geom, s, layout=Layout()):
     """One TS step for every lane (finished lanes are inert): (key, TSState) -> TSState. layout: the gathered-bucket
     fractions (Layout; the module defaults when its fields are None)."""
@@ -318,9 +326,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
     # float32 (x64 off): DS-plane endpoints are tested this far upstream of the closed envelope face; 0 in float64
     plane_tol = 0.0 if jax.config.jax_enable_x64 else PLANE_TOL_F32
     step_cap = s.max_steps
-    if ELOSS_DTYPE not in ("default", "float32"):
-        raise ValueError(f"TSDEV_ELOSS_DTYPE must be default or float32, not {ELOSS_DTYPE!r}")
-    loss_dt = jnp.float32 if ELOSS_DTYPE == "float32" else None
+    loss_dt = _loss_dtype()
     if step_cap >= _DRAW_LIFE or 2 * MATERIAL_SLOTS > _DRAW_DECAY:
         raise ValueError("max_steps and MATERIAL_SLOTS must keep step and draw tags apart")
     # step shortening margin below a cap: 1e-6 in float64 (tstransport); float32 chords near |x| ~ 4 m carry ~5e-4 mm
@@ -654,6 +660,7 @@ def make_ts_chunk(field, geom, s, chunk=256, layout=Layout()):
     grid is an argument of the jitted function, not a closed-over constant: the executables stay small, compile
     faster and load quickly from the persistent compilation cache. layout: as make_ts_step."""
     iterations = max(1, chunk // STEPS_PER_ITERATION)
+    _loss_dtype()                                # refuse a bad TSDEV_ELOSS_DTYPE here, not at the first trace
 
     @jax.jit
     def run_grid(key, st, grid):
