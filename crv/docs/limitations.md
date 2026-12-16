@@ -42,7 +42,7 @@ PE tail above 2000 PE (0.923 +- 0.014 -> 0.991 +- 0.014), and the adjacent-layer
   `--calib nominal` counts the 45 channels that the Run 1A status table marks "ignore in reconstruction" as live, which
   gives about 1 % more pulses than stock; `runchain` refuses it for `run1a_v01` and `run1b_v01`.
 - **SiPM pixel ids follow the stock release** (`RunConfig.sipm_pixel_id`): `run1a_v01` and `run1b_v01` truncate the
-  photon-map point, as Offline v13_40_00 and later; so do `extracted_v04` and `run2_v10`, whose model is Offline
+  photon-map point, as Offline v13_40_00 and later; so do `extracted_v04`, `run2_v10` and `run2_v09_mdc2025bj`, whose model is Offline
   v13_52_00 (SimJob MDC2025bj; the pixel id follows `RunConfig.offline_model`); `run2_v09` keeps the `lrint` of its
   MDC2020 reference. Truncation crowds the photons onto fewer pixels: about 1 % less
   charge above 200 PE per SiPM, 0.25 % less cluster PE on Run 1A cosmics ([`run1a-vseries.md`](run1a-vseries.md)).

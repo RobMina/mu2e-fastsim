@@ -78,6 +78,8 @@ def cmd_run(a):
     over = {"z_up": a.z_up} if getattr(a, "z_up", None) is not None else {}
     prm = transport.Params(ds=a.ds, msc=not a.no_msc, decay=not a.no_decay, n_slices=a.slices, tcut=a.tcut,
                            max_steps=getattr(a, "max_steps", 3000), **over)
+    if getattr(a, "layer_fraction", None) is not None:
+        prm = prm._replace(layer_fraction=a.layer_fraction)
     dtype, driver = getattr(a, "dtype", "float64"), getattr(a, "driver", "resident")
     with jax.enable_x64(dtype == "float64"):       # float32: map, state and arithmetic (transport's dtype rule)
         return _run(a, g, n, geom, prm, dtype, driver)
@@ -94,16 +96,18 @@ def _run(a, g, n, geom, prm, dtype, driver):
     t0 = time.time()
     fm = fieldmap.to_device(fieldmap.load(f"{MAPS}/{MAP}.header"))
     t_load = time.time() - t0
-    x = np.stack([g["x"], g["y"], g["z"]], 1)[:n]
-    p3 = np.stack([g["px"], g["py"], g["pz"]], 1)[:n]
+    copies = _copies(a)
+    x = np.tile(np.stack([g["x"], g["y"], g["z"]], 1)[:n], (copies, 1))
+    p3 = np.tile(np.stack([g["px"], g["py"], g["pz"]], 1)[:n], (copies, 1))
+    t0s, qs = np.tile(g["time"][:n], copies), np.tile(g["q"][:n], copies)
+    n *= copies                  # every copy of a muon draws its own lifetime, losses and scattering
     key = jax.random.PRNGKey(a.seed)
     out = {k: [] for k in ("x", "p", "t", "fate", "foil", "nfoil")}
     timings = []
     for b0 in range(0, n, a.batch):
         b1 = min(n, b0 + a.batch)
         kb = jax.random.fold_in(key, b0)
-        st = transport.initial_state(jax.random.fold_in(kb, 1), x[b0:b1], p3[b0:b1], g["time"][:n][b0:b1],
-                                     g["q"][:n][b0:b1], prm)
+        st = transport.initial_state(jax.random.fold_in(kb, 1), x[b0:b1], p3[b0:b1], t0s[b0:b1], qs[b0:b1], prm)
         t1 = time.time()
         res, nst = go(jax.random.fold_in(kb, 2), st)
         jax.block_until_ready(res.fate)
@@ -115,8 +119,8 @@ def _run(a, g, n, geom, prm, dtype, driver):
         for b0 in range(0, n, a.batch):
             b1 = min(n, b0 + a.batch)
             kb = jax.random.fold_in(jax.random.fold_in(key, 1000 + r), b0)
-            st = transport.initial_state(jax.random.fold_in(kb, 1), x[b0:b1], p3[b0:b1], g["time"][:n][b0:b1],
-                                         g["q"][:n][b0:b1], prm)
+            st = transport.initial_state(jax.random.fold_in(kb, 1), x[b0:b1], p3[b0:b1], t0s[b0:b1], qs[b0:b1],
+                                         prm)
             t1 = time.time()
             res, nst = go(jax.random.fold_in(kb, 2), st)
             jax.block_until_ready(res.fate)
@@ -127,9 +131,16 @@ def _run(a, g, n, geom, prm, dtype, driver):
     meta = dict(n=n, device=str(jax.devices()[0]), field_load_s=t_load, first_batch_s=timings[0][1],
                 first_pass_s=sum(s for _, s, _ in timings[:nb]), warm_passes=a.repeat, muons_per_s_warm=rate,
                 geom=a.geom or GEOM_FILE, lane_steps=[s for _, _, s in timings], params=prm._asdict(), map=MAP,
-                dtype=dtype, driver=driver, chunk=a.chunk)
+                dtype=dtype, driver=driver, chunk=a.chunk, copies=copies)
     np.savez_compressed(a.out, **o, meta=json.dumps(meta))
     print(json.dumps(meta, indent=1))
+
+
+def _copies(a):
+    copies = getattr(a, "copies", 1)
+    if isinstance(copies, bool) or not isinstance(copies, int) or copies < 1:
+        raise SystemExit("--copies must be a positive integer")
+    return copies
 
 
 def cmd_point(a):
@@ -146,12 +157,14 @@ def cmd_point(a):
     meta = json.loads(str(f["meta"]))
     g = g4ref.load(a.g4)
     n = len(f["fate"])
+    q = np.tile(g["q"][:n // _copies(a)], _copies(a))
     geom = _geom(a.geom)
     stop = f["fate"] == 1
     nf = len(geom.foil_z)
-    neg = g["q"][:n] < 0
+    neg = q < 0
     r = np.hypot(f["x"][stop, 0] - geom.axis_x, f["x"][stop, 1])
-    m = dict(stop_frac=stop.mean(), stop_frac_err=np.sqrt(stop.mean() * (1 - stop.mean()) / n),
+    # the error of the table sample (copies share their starting kinematics): binomial over the table's muons
+    m = dict(stop_frac=stop.mean(), stop_frac_err=np.sqrt(stop.mean() * (1 - stop.mean()) / (n // _copies(a))),
              stop_frac_mu_minus=stop[neg].mean(), stops=stop.sum(), muons=n, foils=nf,
              stops_foil_mean=f["foil"][stop].mean() if stop.any() else -1.0,
              stop_r_mean=r.mean() if stop.any() else -1.0,
@@ -162,7 +175,7 @@ def cmd_point(a):
     json.dump(dict(meta, foil_profile=np.bincount(f["foil"][stop], minlength=nf).tolist()),
               open(os.path.join(out_dir, "point_meta.json"), "w"), indent=1)
     if getattr(a, "stops_out", None):   # target stops for the CE chain (beamfastsim.cesob)
-        np.savez_compressed(a.stops_out, x=f["x"][stop], t=f["t"][stop], foil=f["foil"][stop], q=g["q"][:n][stop],
+        np.savez_compressed(a.stops_out, x=f["x"][stop], t=f["t"][stop], foil=f["foil"][stop], q=q[stop],
                             muons=n)
     os.remove(fast)
     print(json.dumps(m))
@@ -199,11 +212,20 @@ def _physics_args(s):
                    help="upstream exit plane [mm] (default 4100); lower it for tables that start upstream, e.g. at VD 8")
 
 
+def _copies_arg(s):
+    s.add_argument("--copies", type=int, default=1,
+                   help="independent draws of every table muon (the table tiled; size --batch to hold them for one "
+                        "resident pass per batch)")
+
+
 def _device_args(s):
     s.add_argument("--dtype", choices=("float64", "float32"), default="float64",
                    help="precision of the DS transport (map, state, arithmetic)")
     s.add_argument("--driver", choices=("resident", "host"), default="resident",
                    help="lanes resident on the device (default) or the host loop with NumPy compaction")
+    s.add_argument("--layer-fraction", dest="layer_fraction", type=float, default=None,
+                   help="gathered foil/IPA layer bucket as a fraction of the lanes (default transport.Params; 0: the "
+                        "layer on every lane); a speed setting, the per-lane physics is the same")
 
 
 def main(argv=None):
@@ -223,6 +245,7 @@ def main(argv=None):
     s.add_argument("--no-msc", action="store_true"); s.add_argument("--no-decay", action="store_true")
     s.add_argument("--chunk", type=int, default=200)
     s.add_argument("--repeat", type=int, default=0, help="warm passes for the throughput figure")
+    _copies_arg(s)
     s.add_argument("--geom", default=None, help="geometry file (absolute, or relative to the Offline root)")
     _physics_args(s)
     _device_args(s)
@@ -234,6 +257,7 @@ def main(argv=None):
     s.add_argument("--n", type=int, default=0); s.add_argument("--seed", type=int, default=1)
     s.add_argument("--batch", type=int, default=131072); s.add_argument("--chunk", type=int, default=400)
     s.add_argument("--repeat", type=int, default=0)
+    _copies_arg(s)
     s.add_argument("--stops-out", dest="stops_out", default=None, help="also write the target stops (npz)")
     _physics_args(s)
     _device_args(s)

@@ -14,6 +14,7 @@ spread = std of the same, Spearman rank correlation of model and MC deadtime (no
 
 ``python -m crvfastsim.deadtime.models --runs RUNS.json --out SCORES.json`` where RUNS.json maps a design name to
 {"design": <Design fields or "nominal">, "report": <fastmc report JSON of a --design run>}; one entry is "nominal".
+The run configuration is the one the reports record (all must agree); ``--rc``, if given, must match it.
 """
 from __future__ import annotations
 
@@ -127,14 +128,19 @@ def main(argv=None):
     ap.add_argument("--runs", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--rung", default=api.RUNG_DEFAULT)
-    ap.add_argument("--rc", default="run2_v09")
+    ap.add_argument("--rc", default=None, help="run configuration; default: the one recorded in the reports "
+                                             "(run2_v09 for reports that predate the field)")
     ap.add_argument("--table-mode", default="scaled")
     ap.add_argument("--native-lookup-dir", default=None)
     a = ap.parse_args(argv)
     runs = json.loads(a.runs.read_text())
     if "nominal" not in runs:
         raise SystemExit("--runs needs a 'nominal' entry")
-    rc = runconfig.REGISTRY[a.rc]
+    reports = {n: json.loads(Path(r["report"]).read_text()) for n, r in runs.items()}
+    recorded = {rep.get("rc", "run2_v09") for rep in reports.values()}
+    if len(recorded) != 1 or (a.rc is not None and recorded != {a.rc}):
+        raise SystemExit(f"run configurations differ: reports {sorted(recorded)}, --rc {a.rc}")
+    rc = runconfig.REGISTRY[recorded.pop()]
     ctx = F.Context(counters=rc.counters, sectors=dict(rc.sectors), cuts=dict(rc.cuts),
                     native_lookup_dir=a.native_lookup_dir)
     optics = O.OpticsConfig(photon_yield_scale=rc.photon_yield_scale, table_mode=a.table_mode)
@@ -143,13 +149,13 @@ def main(argv=None):
     for n, r in runs.items():
         d = r.get("design", "nominal")
         designs[n] = M.Design() if d == "nominal" else M.Design(**d)
-        rep = json.loads(Path(r["report"]).read_text())
-        mc[n], err[n], sec = mc_deadtime(rep, a.rung)
+        mc[n], err[n], sec = mc_deadtime(reports[n], a.rung)
         if n == "nominal":
             sec0 = sec
     res = evaluate_set(designs, mc, err, sec0, ctx, optics)
     res["mc"] = {n: dict(deadtime=mc[n], err=err[n]) for n in mc}
     res["rung"] = a.rung
+    res["rc"] = rc.name
     req = F._stock_required(ctx.cuts)
     res["k"] = {}
     for n, d in designs.items():

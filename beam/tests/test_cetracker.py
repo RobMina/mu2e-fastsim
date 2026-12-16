@@ -313,6 +313,44 @@ def test_run_batches_default_size_follows_the_dtype(monkeypatch):
     assert set(H.BIRTHS_PER_CALL) == {"float32", "float64"}
 
 
+def test_run_batches_pair_events_take_the_pair_size(monkeypatch):
+    sizes = []
+    monkeypatch.setattr(H, "run", lambda b, s, **kw: sizes.append(len(b)) or {})
+    monkeypatch.setattr(H, "BIRTHS_PER_CALL", {"float32": 4, "float64": 4})
+    monkeypatch.setattr(H, "PAIRS_PER_CALL", {"float32": 3, "float64": 2})
+    src = _pair_file(5)
+    g, gp = H.births_from_starts(src), H.positron_births_from_starts(src)
+    list(H.run_batches(g, 1, positrons=gp))                       # two legs per event: PAIRS_PER_CALL
+    assert sizes == [2, 2, 1]
+    sizes.clear()
+    list(H.run_batches(g, 1, positrons=gp, dtype="float32"))
+    assert sizes == [3, 2]
+    sizes.clear()
+    list(H.run_batches(g, 1))                                     # one leg: BIRTHS_PER_CALL
+    assert sizes == [4, 1]
+    assert set(H.PAIRS_PER_CALL) == set(H.BIRTHS_PER_CALL)
+
+
+def test_run_batches_sampled_rows_take_the_sampled_size(monkeypatch):
+    sizes = []
+    monkeypatch.setattr(H, "run", lambda b, s, **kw: sizes.append(len(b)) or {})
+    monkeypatch.setattr(H, "BIRTHS_PER_CALL", {"float32": 2, "float64": 2})
+    monkeypatch.setattr(H, "SAMPLED_BIRTHS_PER_CALL", {"float32": 4, "float64": 3})
+    g = H.births_from_starts(_gen_file(5, [None]))
+    list(H.run_batches(g, 1, nrow_library="default"))             # sampled rows: SAMPLED_BIRTHS_PER_CALL
+    assert sizes == [3, 2]
+    sizes.clear()
+    list(H.run_batches(g, 1, nrow_library="default", dtype="float32"))
+    assert sizes == [4, 1]
+    sizes.clear()
+    list(H.run_batches(g, 1, nrow_library=None))                  # transported rows: BIRTHS_PER_CALL
+    assert sizes == [2, 2, 1]
+    sizes.clear()
+    list(H.run_batches(g, 1, nrow_library="default", batch=5))    # an explicit batch wins
+    assert sizes == [5]
+    assert set(H.SAMPLED_BIRTHS_PER_CALL) == set(H.BIRTHS_PER_CALL)
+
+
 def test_run_batches_rejects_unpaired_positrons_and_empty_calls(monkeypatch):
     monkeypatch.setattr(H, "run", lambda *a, **k: {})
     src = _pair_file(4)

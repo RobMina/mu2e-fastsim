@@ -72,6 +72,15 @@ _TRACKER = (
         fast="rounds16", fidelity="rounds32", alternative=NONE,
         stock="Geant4 G4UniversalFluctuation's Poisson draws (no fixed cap); 32 rounds is the closer model",
         switch="cetracker --eloss-rounds (device tracker); DeviceChain(eloss_rounds=)"),
+    Approximation(
+        "lane_floor", "device CE-chain, tracker and albedo transports: the floor of the lane buckets their live lanes "
+        "are compacted into, 64 (default) or 8; the draws are positional in the bucket, so 8 is a new random stream "
+        "of the same model (the same distributions, other events), with fewer padded lanes: about 1.1-1.8x on a "
+        "CPU core for W2-W4",
+        levels=("floor64", "floor8"), default="floor64", sets={"floor8": {"lane_floor": 8}},
+        fast="floor8", fidelity="floor64", alternative=NONE,
+        stock="Geant4 transports each track alone (no lanes); both floors are the same model",
+        switch="cetracker --lane-floor (device tracker); DeviceChain(lane_floor=)"),
 )
 _TRACKER_FIXED = {
     "primary_only_steps": "no delta rays, conversions or other secondaries in the tracker besides the albedo "
