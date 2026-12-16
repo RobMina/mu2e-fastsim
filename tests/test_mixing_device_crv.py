@@ -700,10 +700,10 @@ def test_charge_blocks_match_shared_buffers(setup):
     """charge_blocks: per-block substep and arrival buffers sized to the demand give the same charges (every fired
     charge, in order) and the same digis, pulses and clusters as the shared buffers; the shared buffers stay the
     default."""
-    cap = capacity(photons=1024)      # 8 rows: room for every block's arrivals in the shared buffer
+    cap = capacity()
     dense = adapter(setup, cap)
     assert dense.charge_blocks == () and "charge_blocks" not in dense.metadata
-    collection, timing = inputs(rows=8)
+    collection, timing = inputs()   # the default rows fit the default buffers (more rows overflow the crosstalk ones)
     key = jax.random.key(23)
     args = collection, timing, dense.assets, key
     q0, e0 = run(_charges_report(dense), *args)
