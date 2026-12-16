@@ -310,14 +310,22 @@ def test_lifetime_key_is_no_step_key():
 
 
 def test_float32_eloss_option(monkeypatch):
-    """TSDEV_ELOSS_DTYPE=float32 (an approximation, off by default) samples the TS energy loss in float32 inside a
-    float64 chain: the losses change at float32 precision, so the range-out fraction and the mean stopping depth of
-    muons in a thick slab agree with the default within statistics, while the result is not the default's bit for
-    bit; any other value is refused."""
+    """TSDEV_ELOSS_DTYPE=float32 (an approximation, off by default) runs the TS energy-loss sampler in float32 inside
+    a float64 chain: the sampler sees float32 inputs, and the float32 draws are other samples of the same
+    distributions (float32 uniforms use the random bits differently), so the range-out fraction and the mean stopping
+    depth of muons in a thick slab agree with the default within statistics while the result is not the default's;
+    the mode is fixed when the chunk is built, and any other value is refused there."""
     settings = dev.Settings(step_mm=7.0, material_step_mm=0.5)
     n = 2000
     pz = np.random.default_rng(2).uniform(80.0, 120.0, n)     # ranges about the 40 mm slab
-    out = {}
+    out, seen = {}, {}
+    sample = dev.eloss_jax._sample
+
+    def recording(key, c, p, *a, **k):          # the dtype the sampler is traced with, per mode
+        seen.setdefault(mode, set()).add(jnp.result_type(p))
+        return sample(key, c, p, *a, **k)
+
+    monkeypatch.setattr(dev.eloss_jax, "_sample", recording)
     with dev.precision_scope("float64"):
         geom = Tube(slab=40.0)
         x = np.tile([-100.0, 0, 0], (n, 1))
@@ -328,10 +336,20 @@ def test_float32_eloss_option(monkeypatch):
             out[mode] = dev.transport_ts(chunk, geom, x, p, np.zeros(n), np.full(n, 13), jax.random.PRNGKey(6),
                                          min_bucket=64)
         assert out["float32"].p.dtype == np.float64
+        assert seen == {"default": {jnp.dtype("float64")}, "float32": {jnp.dtype("float32")}}
+        monkeypatch.setattr(dev, "ELOSS_DTYPE", "float32")
+        built = dev.make_ts_chunk(Zero(), geom, settings, chunk=16)
+        monkeypatch.setattr(dev, "ELOSS_DTYPE", "default")     # a later change does not reach a built chunk
+        seen.clear()
+        mode = "after"
+        dev.transport_ts(built, geom, x[:64], p[:64], np.zeros(64), np.full(64, 13), jax.random.PRNGKey(7),
+                         min_bucket=64)
+        assert seen == {"after": {jnp.dtype("float32")}}
         monkeypatch.setattr(dev, "ELOSS_DTYPE", "float16")
         with pytest.raises(ValueError, match="TSDEV_ELOSS_DTYPE"):
             dev.make_ts_chunk(Zero(), geom, settings, chunk=16)
     d, f = out["default"], out["float32"]
+    assert np.isfinite(np.asarray(d.p)).all() and np.isfinite(np.asarray(f.p)).all()
     stop_d, stop_f = np.asarray(d.fate) == dev.RANGEOUT, np.asarray(f.fate) == dev.RANGEOUT
     assert 0.2 < stop_d.mean() < 0.95
     assert abs(stop_f.mean() - stop_d.mean()) < 4 * np.sqrt(stop_d.mean() * (1 - stop_d.mean()) / n)

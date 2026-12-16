@@ -66,9 +66,12 @@ MATERIAL_SLOTS = int(os.environ.get("TSDEV_MATERIAL_SLOTS", 2))  # materials sam
 # sampling loops, smallest lane bucket after the inputs are exhausted (= pool: one compiled shape).
 STEPS_PER_ITERATION = int(os.environ.get("TSDEV_STEPS_PER_ITERATION", 1))
 UNROLL_LOSS = os.environ.get("TSDEV_UNROLL_LOSS", "1") == "1"
-# Approximation, off by default: TSDEV_ELOSS_DTYPE=float32 samples the TS energy-loss fluctuations (the Urban sampler's
-# draws and per-sample arithmetic) in float32 inside a float64 chain; the sampler's ionisation sum, the mean loss, the
-# kicks, the decays, the DS stage and the transport stay float64. "default" samples in the chain's dtype.
+# Approximation, off by default: TSDEV_ELOSS_DTYPE=float32 runs the TS energy-loss sampler in float32 inside a float64
+# chain: its draws, its own mean loss (the centre of the fluctuations) and the Gauss/Gamma/Urban branches. The
+# sampler's ionisation accumulator and final combination stay float64 (its zero start is the chain's dtype), and so do
+# the tsdevice mean loss (used only as the fallback for a sample above the kinetic energy), the kicks, the decays, the
+# DS stage and the transport; the loss is cast back to float64. "default" samples in the chain's dtype; in a float32
+# chain (x64 off) float32 changes nothing.
 ELOSS_DTYPE = os.environ.get("TSDEV_ELOSS_DTYPE", "default")
 MIN_BUCKET = int(os.environ["TSDEV_MIN_BUCKET"]) if os.environ.get("TSDEV_MIN_BUCKET") else None
 # smallest gathered sub-batch of the step's shortening cascade and DS-plane re-measure (below it every lane runs the
@@ -309,24 +312,26 @@ def _first_round(field, geom, x0, u, kq, b0, live, h, xn, un, ok, cols, sc, it=0
             jnp.where(pick, c2, cols), None)
 
 
-def _loss_dtype():
-    """The TS energy-loss sampling dtype of ELOSS_DTYPE: float32, or None for the chain's dtype; any other value is
-    refused."""
-    if ELOSS_DTYPE not in ("default", "float32"):
-        raise ValueError(f"TSDEV_ELOSS_DTYPE must be default or float32, not {ELOSS_DTYPE!r}")
-    return jnp.float32 if ELOSS_DTYPE == "float32" else None
+def _loss_dtype(mode=None):
+    """The TS energy-loss sampling dtype of `mode` (ELOSS_DTYPE when None): float32, or None for the chain's dtype;
+    any other value is refused."""
+    mode = ELOSS_DTYPE if mode is None else mode
+    if mode not in ("default", "float32"):
+        raise ValueError(f"TSDEV_ELOSS_DTYPE must be default or float32, not {mode!r}")
+    return jnp.float32 if mode == "float32" else None
 
 
-def make_ts_step(field, geom, s, layout=Layout()):
+def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
     """One TS step for every lane (finished lanes are inert): (key, TSState) -> TSState. layout: the gathered-bucket
-    fractions (Layout; the module defaults when its fields are None)."""
+    fractions (Layout; the module defaults when its fields are None). eloss_dtype: "default" or "float32" (see
+    ELOSS_DTYPE, read when None)."""
     sf = layout.solid_fraction
     cross_fraction = CROSS_FRACTION if layout.cross_fraction is None else layout.cross_fraction
     ckw = {} if sf is None else {"solid_fraction": sf}
     # float32 (x64 off): DS-plane endpoints are tested this far upstream of the closed envelope face; 0 in float64
     plane_tol = 0.0 if jax.config.jax_enable_x64 else PLANE_TOL_F32
     step_cap = s.max_steps
-    loss_dt = _loss_dtype()
+    loss_dt = _loss_dtype(eloss_dtype)
     if step_cap >= _DRAW_LIFE or 2 * MATERIAL_SLOTS > _DRAW_DECAY:
         raise ValueError("max_steps and MATERIAL_SLOTS must keep step and draw tags apart")
     # step shortening margin below a cap: 1e-6 in float64 (tstransport); float32 chords near |x| ~ 4 m carry ~5e-4 mm
@@ -660,11 +665,12 @@ def make_ts_chunk(field, geom, s, chunk=256, layout=Layout()):
     grid is an argument of the jitted function, not a closed-over constant: the executables stay small, compile
     faster and load quickly from the persistent compilation cache. layout: as make_ts_step."""
     iterations = max(1, chunk // STEPS_PER_ITERATION)
-    _loss_dtype()                                # refuse a bad TSDEV_ELOSS_DTYPE here, not at the first trace
+    eloss_dtype = ELOSS_DTYPE                    # fixed at build: every bucket shape's trace samples alike
+    _loss_dtype(eloss_dtype)                     # refuse a bad TSDEV_ELOSS_DTYPE here, not at the first trace
 
     @jax.jit
     def run_grid(key, st, grid):
-        step = make_ts_step(field.with_grid(grid) if grid is not None else field, geom, s, layout)
+        step = make_ts_step(field.with_grid(grid) if grid is not None else field, geom, s, layout, eloss_dtype)
 
         def cond(c):
             i, st = c
