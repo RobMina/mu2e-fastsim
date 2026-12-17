@@ -15,12 +15,15 @@ over-energy carry); t is the CosmicTimeOffset alone (one uniform per event in th
 shower delay); genid 5 (Mu2e GenId "cosmic"); no counterpart of CRY's 300 m sub-box, so near-horizontal muons are
 generated wherever the dome sees them. A target box may reach below the world floor (extracted: target floor
 -5000 mm, world floor -3530 mm); a near-horizontal line can then cross the target only below the floor and meet no
-world face. Such a muon would come through the ground; CRY never makes one (its lines start on a plane above the world),
-so it is dropped like a target miss and counted in the receipt (outside_world_dropped, over the generated batches).
-Like device CRY it requires the GPU backend by default (require_gpu=False for tests and CPU runs). Live time: muons cross the dome at the generator's absolute rate R (Hz,
-from eq. 2), so the clock of the muon with global generated index g is (g + 1) / R, a float64 on the host (the
-expected arrival time; no Poisson spread). horizontal_rate rescales the flux to a measured rate (Hz through a
-horizontal 1 m^2 plane over 0-90 degrees and 0.01-1000 GeV/c; cosmicmu.reference_rate() is eq. 2's own).
+world face (the five faces, no floor, are the only way in). Such a line never enters the world and reaches no
+simulated material, so dropping it is exact: it is dropped like a target miss and counted in the receipt
+(outside_world_dropped, over the generated batches of device_generated_muons muons); the live clock still counts every
+generated index. A line that enters through a side face and crosses the target below the floor is kept. Like device
+CRY it requires the GPU backend by default (require_gpu=False for tests and CPU runs). Live time: muons cross the dome
+at the generator's absolute rate R (Hz, from eq. 2), so the clock of the muon with global generated index g is
+(g + 1) / R, a float64 on the host (the expected arrival time; no Poisson spread). horizontal_rate rescales the flux to
+a measured rate (Hz through a horizontal 1 m^2 plane over 0-90 degrees and 0.01-1000 GeV/c; cosmicmu.reference_rate() is
+eq. 2's own).
 
 A muon's draws depend only on (seed, global index) (cosmicmu.particle_keys), so the same seed gives the same muons in
 any batch size.
@@ -174,7 +177,7 @@ class CosmicMuSource:
         subruns = pd.DataFrame({"run": [run], "subrun": [subrun], "livetime": [live], "primaries": [1]})
         receipt = {"generator": GENERATOR, "seed": self.seed, "batch": self.batch, "accepted_events": count,
                    "live_seconds": float(live), "generated_muons": int(self.last_index + 1),
-                   "outside_world_dropped": self.outside_world,
+                   "device_generated_muons": int(self.generated), "outside_world_dropped": int(self.outside_world),
                    "event_range": {"run": run, "subrun": subrun, "first_event": first_event,
                                    "last_event": first_event + count - 1},
                    "cosmic_config": asdict(self.config),

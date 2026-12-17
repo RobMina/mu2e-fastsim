@@ -95,7 +95,8 @@ def test_target_below_world_floor_drops_lines_outside_the_world():
                           world_max_mm=CONFIG.world_max_mm, geometry_sha256="fixture")
     src = CMU.CosmicMuSource(config, seed=5, batch=1 << 16, require_gpu=False)
     gen, _, receipt = src.generate(20000)
-    assert receipt["outside_world_dropped"] > 0
+    assert 0 < receipt["outside_world_dropped"] < receipt["device_generated_muons"]
+    assert receipt["device_generated_muons"] >= receipt["generated_muons"]
     pos = gen[["x", "y", "z"]].to_numpy()
     lo, hi = np.asarray(config.world_min_mm), np.asarray(config.world_max_mm)
     tol = 2.0 if F32 else 1e-6
