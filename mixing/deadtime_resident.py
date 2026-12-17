@@ -16,6 +16,11 @@ Capacities: ``deadtime_capacities/<run configuration>.json`` gives the row tiers
 flagged buffers grow (a per-block charge buffer falls back to the shared one first) and the tier recompiles. A group
 larger than the top tier gets a new tier scaled from the top one. Outputs never carry an overflowed buffer.
 
+Compile cache: ``--compile-cache DIR`` turns on JAX's persistent compilation cache (``crvfastsim.compile_cache``):
+a later run with the same tiers, capacities, device and JAX reads the executables instead of compiling them. Outputs
+are unchanged. ``route_stats.compile_log`` gives each program's preparation and compile times and whether the
+executable came from the cache.
+
 Random streams: the response draws come from JAX keys (``fold_in(key(seed), first microbunch of the group)``), not
 the NumPy generator of ``onspill.run``: same model, another stream. The capacity files select kernel A's
 ``binomial="stable"`` sampler with per-block substep and arrival buffers: the draws do not depend on the buffer
@@ -52,6 +57,21 @@ NEW_TIER_MARGIN = 1.25        # rows of a new tier above the top one: the group'
 # buffers that scale with the padded step rows of a tier (a new tier above the top one scales them)
 SCALE_ROWS = ("substeps", "photons", "ct1", "ct2", "ct3", "charge_clusters", "digis", "reco_waveforms")
 PULSE_FIELDS = ("ev", "idx", "bar", "sipm", "time", "pe", "seq")
+CACHE_HIT_EVENT = "/jax/compilation_cache/cache_hits"
+_cache_hits = [0]             # persistent-cache hits in this process (one listener, registered on first compile)
+_listening = [False]
+
+
+def _on_event(event, *args, **kwargs):
+    if event == CACHE_HIT_EVENT:
+        _cache_hits[0] += 1
+
+
+def _listen_for_cache_hits():
+    if not _listening[0]:
+        import jax
+        jax.monitoring.register_event_listener(_on_event)
+        _listening[0] = True
 
 
 class _Timing:
@@ -94,7 +114,7 @@ class Route:
         self._programs, self._assets = {}, None
         # promoted_by / regrown_by: per overflow flag, the groups it moved to the next tier and the top-tier regrowths
         self.stats = dict(groups=0, promoted=0, regrown=0, new_tiers=0, compiles=0, compile_s=0.0, device_s=0.0,
-                          finder_s=0.0, promoted_by={}, regrown_by={})
+                          finder_s=0.0, promoted_by={}, regrown_by={}, cache_hits=0, compile_log=[])
 
     @classmethod
     def from_file(cls, env, path=None, binomial=None):
@@ -116,6 +136,7 @@ class Route:
             import jax.numpy as jnp
             from mixing import device_crv as DC
             _, geom, counters, cond, cfg, tabs, pmap = self.env
+            _listen_for_cache_hits()
             t0 = time.perf_counter()
             m = DC.prepare(geom, cond, cfg, counters, json.loads(json.dumps(self.tiers[rows])), tabs, pmap)
             if self._assets is None:
@@ -134,10 +155,14 @@ class Route:
                 return p, {**eq, **ed, **ep, "crv_nonfinite": bad}
             col, tm = self.group({c: np.zeros(0) for c in (*DC.STEP_FLOATS, "t0", "t1", "bar", "pdg", "event")},
                                  _Timing(np.zeros(self.u), np.zeros(self.u), np.ones(self.u)), 0, 0, 0, rows)
+            t1, hits = time.perf_counter(), _cache_hits[0]
             compiled = jax.jit(run).lower(col, tm, assets, jax.random.key(0)).compile()
+            t2, hit = time.perf_counter(), _cache_hits[0] > hits
             self._programs[rows] = (m, assets, compiled)
             self.stats["compiles"] += 1
-            self.stats["compile_s"] += time.perf_counter() - t0
+            self.stats["compile_s"] += t2 - t0
+            self.stats["cache_hits"] += int(hit)
+            self.stats["compile_log"].append(dict(rows=rows, prepare_s=t1 - t0, compile_s=t2 - t1, cache_hit=hit))
         return self._programs[rows]
 
     def tier_for(self, n):
@@ -294,6 +319,8 @@ def _parser():
     ap.add_argument("--tracks-per-bunch", type=int, default=8)
     ap.add_argument("--intensity-from", type=Path, default=None,
                     help="npz with 'nprotons': resample these intensities (the reference sample's) instead of the law")
+    ap.add_argument("--compile-cache", metavar="DIR",
+                    help="JAX persistent compilation cache directory (crvfastsim.compile_cache); default off")
     ap.add_argument("--save-coinc", type=Path)
     ap.add_argument("--out", type=Path, required=True)
     return ap
@@ -307,6 +334,10 @@ def main(argv=None):
     from crvfastsim import onspill, runconfig
     from crvfastsim.deadtime import fastmc as FM
     a = _parser().parse_args(argv)
+    cache_dir = None
+    if a.compile_cache:
+        from crvfastsim import compile_cache
+        cache_dir = compile_cache.enable(a.compile_cache)    # before the first kernel compiles
     precision = FM._precision()
     fdt = np.dtype(precision.NAME).type
     approx = FM.Approximations(pool_mode=a.pool_mode, thermal_noise=not a.no_thermal,
@@ -342,7 +373,8 @@ def main(argv=None):
         c["ev"] = c["ev"] + b0
         parts.append(c)
         print(json.dumps({"bunches_done": b1, "coinc": int(len(c["ev"])), "response_s": round(t_resp, 1),
-                          "route": {k: (round(v, 1) if isinstance(v, float) else v) for k, v in route.stats.items()}}),
+                          "route": {k: (round(v, 1) if isinstance(v, float) else v) for k, v in route.stats.items()
+                                    if k != "compile_log"}}),
               flush=True)
     counters = runconfig.REGISTRY[a.rc].counters
     coinc = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
@@ -350,7 +382,8 @@ def main(argv=None):
                                            np.random.default_rng([a.seed, 2]), counters, approx, fdt)
     inten, mult = np.concatenate(inten_all), np.concatenate(mult_all)
     rep = dict(route="resident", bunches=a.bunches, batch=a.batch, rc=a.rc, precision=precision.NAME,
-               approximations=dataclasses.asdict(approx), seed=a.seed, capacities=str(path), u=u,
+               approximations=dataclasses.asdict(approx), seed=a.seed, compile_cache=cache_dir,
+               capacities=str(path), u=u,
                binomial=sorted({c.get("binomial", "jax") for c in route.tiers.values()}),
                steps=n_steps, steps_per_bunch=n_steps / a.bunches,
                intensity_law="empirical" if law.empirical is not None else "lognormal",

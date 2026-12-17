@@ -87,6 +87,10 @@ def test_route_pulses_equal_adapter_apply(setup):
     steps, timing = mixed()
     P = route.pulses(steps, timing, seed=7)
     assert route.stats["groups"] == 2 and route.stats["promoted"] == route.stats["regrown"] == 0
+    log = route.stats["compile_log"]
+    assert [e["rows"] for e in log] == [16] and route.stats["compiles"] == 1
+    assert route.stats["cache_hits"] == sum(e["cache_hit"] for e in log)
+    assert all(e["prepare_s"] >= 0 and e["compile_s"] > 0 for e in log)
     assert len(P["ev"]) > 0 and set(np.unique(P["ev"])) <= set(range(6))
     assert_same(P, apply_pulses(route, steps, timing, 7, 16, caps))
 
@@ -189,3 +193,30 @@ def test_clusters_match_the_numpy_finder(setup):
         assert table["nlayers"][row] == 4 and table["nhits"][row] >= 4
     none = route.clusters({c: v[:0] for c, v in P.items()})
     assert none.keys() == empty.keys() and len(none["ev"]) == 0
+
+
+def test_cache_hit_events_are_counted():
+    before = R._cache_hits[0]
+    R._on_event("/jax/some_other_event")
+    R._on_event(R.CACHE_HIT_EVENT, some_tag=1)
+    assert R._cache_hits[0] == before + 1
+
+
+def test_compile_cache_flag_turns_the_cache_on_before_anything_runs(monkeypatch, tmp_path):
+    from crvfastsim import compile_cache
+    from crvfastsim.deadtime import fastmc as FM
+    calls = []
+    monkeypatch.setattr(compile_cache, "enable", lambda d: calls.append(("enable", d)) or str(d))
+
+    def stop(path):
+        calls.append(("pools", path))
+        raise RuntimeError("stop here")
+    monkeypatch.setattr(FM, "_pools_from_manifest", stop)
+    args = ["--pools", str(tmp_path / "p.json"), "--tracks", str(tmp_path / "t.npz"), "--out", str(tmp_path / "o")]
+    with pytest.raises(RuntimeError, match="stop here"):
+        R.main(args + ["--compile-cache", str(tmp_path / "cache")])
+    assert calls == [("enable", str(tmp_path / "cache")), ("pools", tmp_path / "p.json")]
+    calls.clear()
+    with pytest.raises(RuntimeError, match="stop here"):
+        R.main(args)
+    assert calls == [("pools", tmp_path / "p.json")]
