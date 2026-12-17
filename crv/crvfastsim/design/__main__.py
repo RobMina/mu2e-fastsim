@@ -15,19 +15,22 @@ DTYPES = {"float32": np.float32, "float64": np.float64}
 
 
 _COMPILE = {}          # compile-cache provenance of this run: settings at the start (cold or warm), totals at the end
+COMPILING = ("muons", "evaluate", "closure", "stockcmp")      # the subcommands that compile device kernels
 
 
 def _compile_cache_start(a):
     """--compile-cache DIR: JAX's persistent compilation cache (crvfastsim.compile_cache), turned on before the first
     compile; with --compile-cache-by-device in one subdirectory per device model and JAX version. Records where a cache
-    came from (also JAX_COMPILATION_CACHE_DIR from the job environment) and whether it started cold or warm."""
+    came from (also JAX_COMPILATION_CACHE_DIR from the job environment) and whether it started cold or warm: in the
+    output with --compile-cache, on stderr only for a cache from the environment (outputs are then unchanged)."""
     import os
     if not a.compile_cache and not os.environ.get("JAX_COMPILATION_CACHE_DIR"):
         return
     from .. import compile_cache
     if a.compile_cache:
         compile_cache.enable(a.compile_cache, by_device=a.compile_cache_by_device)
-    _COMPILE["start"] = compile_cache.describe()
+    _COMPILE["start"] = compile_cache.snapshot()
+    _COMPILE["in_output"] = bool(a.compile_cache)
     compile_cache.totals()                       # listen from here on
     print(f"# compile cache: {json.dumps(_COMPILE['start'], default=str)}", file=sys.stderr, flush=True)
 
@@ -38,6 +41,13 @@ def _compile_record():
         return None
     from .. import compile_cache
     return dict(start=_COMPILE["start"], totals=compile_cache.totals())
+
+
+def _add_compile_record(out):
+    """Add the compile-cache record to an output (a dict) when --compile-cache was given."""
+    if _COMPILE.get("in_output"):
+        out["compile_cache"] = _compile_record()
+    return out
 
 
 def _design(text):
@@ -89,8 +99,7 @@ def cmd_muons(a):
         extra = {}
         np.savez(a.out, origin=m["origin"], direction=m["direction"], p=m["p"],
                  n_generated_muons=m["n_generated_muons"], proxy=json.dumps(proxy), states="generated")
-    if _compile_record() is not None:
-        extra["compile_cache"] = _compile_record()
+    _add_compile_record(extra)
     print(json.dumps(dict(selected=len(m["p"]), generated_muons=m["n_generated_muons"], out=a.out, **extra),
                      default=str))
 
@@ -142,9 +151,7 @@ def cmd_evaluate(a):
     out = fom.evaluate(_design(a.design), muons, ctx, cfg, cal, DTYPES[a.dtype])
     out["config"] = dict(fom=dataclasses.asdict(cfg), muons=a.muons, counters=a.counters)
     out["approximations"] = WORKFLOW.select("default").record()
-    if _compile_record() is not None:
-        out["compile_cache"] = _compile_record()
-    _write(a.out, out)
+    _write(a.out, _add_compile_record(out))
 
 
 def cmd_closure(a):
@@ -157,7 +164,7 @@ def cmd_closure(a):
     cfg = fom.FomConfig(optics=O.OpticsConfig(pe_scale=a.pe_scale))
     ctx = fom.Context(counters=a.counters, lookup_dir=a.lookup_dir)
     out = closure.run(_design(a.design), muons, ctx, cfg, a.photon_map, a.mode, a.seed, DTYPES[a.dtype])
-    _write(a.out, out)
+    _write(a.out, _add_compile_record(out))
 
 
 def cmd_stockcmp(a):
@@ -175,7 +182,7 @@ def cmd_stockcmp(a):
         out["inefficiency"] = stockcmp.inefficiency(stock, a.gen, design, ctx, cfg, DTYPES[a.dtype])
     out["config"] = dict(stock=a.stock, counters=a.counters)
     out["approximations"] = WORKFLOW.select("default").record()
-    _write(a.out, out)
+    _write(a.out, _add_compile_record(out))
 
 
 COMPARE_KEYS = ("inefficiency", "inefficiency_err", "deadtime_rate_ratio", "ly_margin", "cost", "n_bars",
@@ -369,10 +376,15 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.compile_cache_by_device and not a.compile_cache:
         p.error("--compile-cache-by-device needs --compile-cache DIR")
+    if a.compile_cache and a.cmd not in COMPILING:
+        p.error(f"--compile-cache applies to {', '.join(COMPILING)}; {a.cmd} compiles no device kernels")
     _COMPILE.clear()
-    if a.cmd in ("muons", "evaluate", "closure"):        # the commands that compile device kernels
+    if a.cmd in COMPILING:
         _compile_cache_start(a)
     a.func(a)
+    if "start" in _COMPILE:
+        print(f"# compile cache totals: {json.dumps(_compile_record()['totals'], default=str)}", file=sys.stderr,
+              flush=True)
     return 0
 
 
