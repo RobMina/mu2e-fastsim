@@ -743,6 +743,7 @@ def test_time_cluster_order_key_leaves_the_clusters_unchanged():
     assert len(np.unique(rec)) == len(rec)                       # recovered hits: distinct keys in add order
 
 
+@pytest.mark.slow
 def test_pair_paths_match_the_batched_multi_path():
     """chain pairs path (the default): cluster refinement and helix fits on the gathered (producer, event, slot) pairs
     give the same clusters as the batched multi path, bit for bit where a consumer reads them, and the same helices as
@@ -1219,6 +1220,7 @@ def test_mpr_cluster_matches_the_stock_walk():
 
 
 @pytest.mark.parametrize("x64", [False, True])
+@pytest.mark.pr_params("True")
 def test_mpr_large_clusters_see_all_their_hits(monkeypatch, x64):
     """mpr._clusters routes each time cluster by its hit count: up to the first of CLUSTER_TIERS batched, larger ones
     one at a time in the smallest tier that holds them, so a cluster larger than the batched slots still matches the
@@ -1389,6 +1391,7 @@ def _mpr_f32(h):
 
 
 @pytest.mark.parametrize("x64", [False, True])
+@pytest.mark.pr_params("True")
 def test_mpr_iterations_stop_as_stock_and_gather_bit_equal(x64):
     """findHelicesInTC's loop stops when fewer than MinStrawHits straw hits are left and, since Offline#2207, when
     the best helix of an iteration used no hit; the searches after the stop do not run. mpr._iterations (each
@@ -1578,6 +1581,7 @@ def _live_ratio_flips_the_filter(nom, dead):
 
 
 @pytest.mark.parametrize("x64", [False, True])
+@pytest.mark.pr_params("True")
 def test_mpr_dead_straws_change_the_live_hit_ratio_and_the_filter(x64):
     """Offline#2035 end to end on the mpr seeds: dead planes (every straw of planes 8-27) through helix.faces /
     live_geometry give mpr.helices a `hitratio_live` above the nominal ratio where the helix crosses them, with the

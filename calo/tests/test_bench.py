@@ -77,6 +77,7 @@ def test_entry_point_runs(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.pr_params("float64")
 def test_fit_modes_keep_clusters(tmp_path, monkeypatch, dtype):
     """The default fit plan (two-pass refit, length buckets): the same clusters as one pass on all columns."""
     jax = pytest.importorskip("jax")
