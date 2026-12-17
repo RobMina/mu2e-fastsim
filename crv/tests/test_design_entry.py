@@ -70,6 +70,15 @@ def _spreads(x):
     return mad, x[np.abs(x) <= np.quantile(np.abs(x), 0.999)].std()
 
 
+def _far_fractions(xh, xd, k=5.0):
+    """Fractions of host and device values beyond k times their mean 1.4826 MAD, and the 5-sigma binomial limit on their
+    difference: the far tail, which _spreads leaves out, compared as a rate."""
+    t = k * 0.5 * (_spreads(xh)[0] + _spreads(xd)[0])
+    fh, fd = np.mean(np.abs(xh) > t), np.mean(np.abs(xd) > t)
+    f = 0.5 * (fh + fd)
+    return fh, fd, 5 * np.sqrt(max(f * (1 - f), 1.0 / len(xh)) * 2 / len(xh))
+
+
 def _tails(oh, od, line, p0, ph, pd_, both, k):
     """Failure message: the largest |displacement| of each side with its momenta, and the spreads without them."""
     out = []
@@ -105,7 +114,11 @@ def test_device_world_matches_host_reference():
         for sh, sd in zip(_spreads((oh - line)[both, k]), _spreads((od - line)[both, k])):
             assert abs(sd / sh - 1) < 0.05, _tails(oh, od, line, p0, pp, pd_, both, k)
         for th, td in zip(_spreads((dh - d)[both, k]), _spreads((dd - d)[both, k])):
-            assert abs(th / td - 1) < 0.05
+            assert abs(th / td - 1) < 0.05, f"direction spreads host {th:.4g} device {td:.4g} (axis {k})"
+        for xh, xd, what in (((oh - line)[both, k], (od - line)[both, k], "position"),
+                             ((dh - d)[both, k], (dd - d)[both, k], "direction")):
+            fh, fd, lim = _far_fractions(xh, xd)
+            assert abs(fh - fd) < lim, f"{what} far-tail fractions host {fh:.4f} device {fd:.4f} > {lim:.4f} (axis {k})"
     again = ew.device().run(o, d, p0, seed=11)
     for a, b in zip(again, (od, dd, pd_, ad)):
         np.testing.assert_array_equal(a, b)

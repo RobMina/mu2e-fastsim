@@ -22,7 +22,8 @@ float, integer, dtype, column, index and RNG drift.
 ## Regenerated at hep-simkernels cad94c0 (2026-12)
 
 Same frozen source (tracker main **9e81577** fieldsteps.py, loaded independently), same six cases and seeds, run at
-the hep-simkernels pin of that change (cad94c0; NumPy **2.5.4**, pandas **3.0.6**). The default route still equals the
+the hep-simkernels pin of that change (cad94c0), with core as on mu2e-fastsim main 8b54539a (the d041bb3 above is the
+original generation's core), NumPy **2.5.4**, pandas **3.0.6**. The default route still equals the
 frozen source byte for byte, and the schema, every integer column and the final RNG state are unchanged in all six
 cases; only float values moved. Reason: hep-simkernels #53 gives materials their Geant4 density-effect parameters.
 G4_MYLAR (the straw wall) now takes its G4DensityEffectData entry instead of Sternheimer 1971 at its I, and Al6061

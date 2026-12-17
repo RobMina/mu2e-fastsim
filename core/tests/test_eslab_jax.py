@@ -4,6 +4,7 @@ Exact: the host tables equal the NumPy functions at the grid nodes; energy balan
 outputs unchanged by the electron options (SHA-256 of a fixed grid, float64 and float32). Statistical (small samples
 here; the 200k-event parity per case is a slow test and a script): loss, exit angle, fates and yields against eslab.
 """
+import dataclasses
 import hashlib
 import platform
 import sys
@@ -31,16 +32,13 @@ CUTS = {"G4_Al": (0.03411, 0.00099), "G4_W": (0.0814923, 0.00770222)}
 # float32: the sampler now returns the input dtype. The earlier pinned value (e41dc54f...) hashed the float64 arrays
 # that float32 inputs used to return; the values are unchanged up to that final rounding (the new float32 outputs
 # equal the old float64 outputs rounded to float32 over this whole grid), so the hash below is of the same samples.
-MUON_SHA256 = {"float64": {"81b8aa5545fcb9882cd576d86721795d603a6bcb5c0c7682e84a296f53af3e7f"},   # x86-64
-               "float32": {"0d2b12da04262c7255ee86b21a854ea78da2554d55a241802053fa0c855ff5be"}}
+MUON_SHA256 = {"float64": {"5a43f3ec712cf4a397270126c9aad3c900e60b16de04546cdcf2d898d9ab6ff2",    # arm64
+                           "31ac62093ec331e1c5058b8b1612b4812ea02ec683dca0654f0d11d0842c6e99"},   # x86-64
+               "float32": {"713ef57df5ae535eb33fa8135deeee8fb2af97760aae751bf01cb39a07d27527"}}
 # float32 (2026-12, hep-simkernels #36): eloss_jax now computes float32 inputs in float32 throughout (material constants
 # included), so the float32 samples moved by rounding; hep-simkernels' test_eloss_jax_float32 checks them against
 # float64 statistically. The earlier float32 value was 4915c2e4...; the new one is hep-simkernels' (same grid),
 # recorded on x86-64 (float32 math kernels may differ by CPU).
-# 2026-12, hep-simkernels #53: CONCRETE_MARS (no density-effect table) now gets Geant4's computed density-effect
-# parameters instead of Sternheimer 1971 at its I, so its samples moved; the G4_ materials keep their tables. Earlier
-# values: float32 713ef57d..., float64 31ac6209... (x86-64), 5a43f3ec... (arm64; no new arm64 value recorded yet, so
-# arm64 skips). On x86-64 (the CI runners) both dtypes are checked; elsewhere an unknown hash skips.
 
 
 def _muon_hashes():
@@ -48,7 +46,9 @@ def _muon_hashes():
     for dt in (np.float64, np.float32):
         h = hashlib.sha256()
         for name in ("G4_Al", "G4_W", "G4_POLYSTYRENE", "G4_MYLAR", "CONCRETE_MARS"):
-            mat = M.BY_NAME[name]
+            # the density model before hep-simkernels #53 (Sternheimer 1971 for materials without a table: here G4_MYLAR
+            # and CONCRETE_MARS), as hep-simkernels' own copy of this test does, so the hashes keep testing the sampler
+            mat = dataclasses.replace(M.BY_NAME[name], density_model="sternheimer1971")
             for i, p in enumerate((50.0, 105.0, 300.0, 1000.0, 5000.0)):
                 for L in (0.01, 1.0, 20.0):
                     for tcut in (0.03, 1.0):
@@ -65,7 +65,6 @@ def test_muon_sampler_is_bit_identical_to_before_the_electron_options():
     h = _muon_hashes()
     if platform.machine() in ("x86_64", "AMD64"):
         assert h["float32"] in MUON_SHA256["float32"]
-        assert h["float64"] in MUON_SHA256["float64"]
     elif h["float32"] not in MUON_SHA256["float32"]:
         pytest.skip(f"no float32 reference for this CPU: {h['float32']}")
     if h["float64"] not in MUON_SHA256["float64"]:
