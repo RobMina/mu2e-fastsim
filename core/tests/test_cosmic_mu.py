@@ -87,6 +87,23 @@ def test_batch_independent():
         assert np.mean([tuple(r) in sa for r in np.round(b[:, 4:], 0)]) > 0.99
 
 
+def test_target_below_world_floor_drops_lines_outside_the_world():
+    """A target reaching below the world floor (as the extracted preset's): lines that cross it only below the floor
+    meet no world face; they are dropped and counted, every kept row starts on a world face (was a RuntimeError)."""
+    config = CosmicConfig(reference_mm=(0.0, 20000.0, 0.0), target_min_mm=(-500.0, -1500.0, -1000.0),
+                          target_max_mm=TARGET[1], world_min_mm=(-4000.0, -100.0, -5000.0),
+                          world_max_mm=CONFIG.world_max_mm, geometry_sha256="fixture")
+    src = CMU.CosmicMuSource(config, seed=5, batch=1 << 16, require_gpu=False)
+    gen, _, receipt = src.generate(20000)
+    assert receipt["outside_world_dropped"] > 0
+    pos = gen[["x", "y", "z"]].to_numpy()
+    lo, hi = np.asarray(config.world_min_mm), np.asarray(config.world_max_mm)
+    tol = 2.0 if F32 else 1e-6
+    on_face = (np.abs(pos[:, 1] - hi[1]) < tol) | np.any((np.abs(pos[:, [0, 2]] - lo[[0, 2]]) < tol)
+                                                          | (np.abs(pos[:, [0, 2]] - hi[[0, 2]]) < tol), axis=1)
+    assert np.all(on_face) and np.all(pos[:, 1] >= lo[1] - tol)
+
+
 def test_dome_encloses_target():
     hs = CMU.dome(CONFIG)
     lo, hi = np.asarray(TARGET[0]), np.asarray(TARGET[1])
