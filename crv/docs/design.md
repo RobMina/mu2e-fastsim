@@ -16,6 +16,14 @@ python -m crvfastsim.design stockcmp STOCK.root ... --dtype float64 [--design D]
     [--geometry-check] --out stockcmp.json                                    # paired comparison with stock
 ```
 
+`--compile-cache DIR` (before the subcommand; `muons`, `evaluate`, `closure`) turns on JAX's persistent compilation
+cache (`crvfastsim.compile_cache`, from `hepsimkernels.device.compile_cache`): a later run on the same device model and
+JAX/jaxlib version reads the compiled kernels instead of compiling them, with the same outputs.
+`--compile-cache-by-device` keeps one subdirectory per device model and version, so a cache shipped with a job holds
+one card type's executables (another model reads nothing from it). The output's `compile_cache` record gives where
+the cache came from (the option, or `JAX_COMPILATION_CACHE_DIR` from the job environment), whether the run started cold
+(an empty directory) or warm, and the run's cache hits, misses and compile seconds.
+
 The optimiser's kit task `crv_design` (one design point per job), the paired scan driver and the tiling figure live in
 [mu2e-crv-design](https://github.com/RobMina/mu2e-crv-design) (`crvdesign.kit.task`, `crvdesign.scan`, `crvdesign.plotting.tiling`), which registers the
 task with fastsimkit through the `mu2efastsim.kit_tasks` entry point. "Kit" below means that task.

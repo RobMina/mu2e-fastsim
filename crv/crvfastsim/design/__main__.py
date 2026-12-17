@@ -14,6 +14,32 @@ from .approximations import WORKFLOW
 DTYPES = {"float32": np.float32, "float64": np.float64}
 
 
+_COMPILE = {}          # compile-cache provenance of this run: settings at the start (cold or warm), totals at the end
+
+
+def _compile_cache_start(a):
+    """--compile-cache DIR: JAX's persistent compilation cache (crvfastsim.compile_cache), turned on before the first
+    compile; with --compile-cache-by-device in one subdirectory per device model and JAX version. Records where a cache
+    came from (also JAX_COMPILATION_CACHE_DIR from the job environment) and whether it started cold or warm."""
+    import os
+    if not a.compile_cache and not os.environ.get("JAX_COMPILATION_CACHE_DIR"):
+        return
+    from .. import compile_cache
+    if a.compile_cache:
+        compile_cache.enable(a.compile_cache, by_device=a.compile_cache_by_device)
+    _COMPILE["start"] = compile_cache.describe()
+    compile_cache.totals()                       # listen from here on
+    print(f"# compile cache: {json.dumps(_COMPILE['start'], default=str)}", file=sys.stderr, flush=True)
+
+
+def _compile_record():
+    """The run's compile-cache record for its output, or None without a cache."""
+    if "start" not in _COMPILE:
+        return None
+    from .. import compile_cache
+    return dict(start=_COMPILE["start"], totals=compile_cache.totals())
+
+
 def _design(text):
     from .module import Design
     if text is None:
@@ -63,6 +89,8 @@ def cmd_muons(a):
         extra = {}
         np.savez(a.out, origin=m["origin"], direction=m["direction"], p=m["p"],
                  n_generated_muons=m["n_generated_muons"], proxy=json.dumps(proxy), states="generated")
+    if _compile_record() is not None:
+        extra["compile_cache"] = _compile_record()
     print(json.dumps(dict(selected=len(m["p"]), generated_muons=m["n_generated_muons"], out=a.out, **extra),
                      default=str))
 
@@ -114,6 +142,8 @@ def cmd_evaluate(a):
     out = fom.evaluate(_design(a.design), muons, ctx, cfg, cal, DTYPES[a.dtype])
     out["config"] = dict(fom=dataclasses.asdict(cfg), muons=a.muons, counters=a.counters)
     out["approximations"] = WORKFLOW.select("default").record()
+    if _compile_record() is not None:
+        out["compile_cache"] = _compile_record()
     _write(a.out, out)
 
 
@@ -229,6 +259,11 @@ def cmd_gaps(a):
 def main(argv=None):
     from .module import RUN2_COUNTERS
     p = argparse.ArgumentParser(prog="python -m crvfastsim.design", description=__doc__)
+    p.add_argument("--compile-cache", metavar="DIR", default=None,
+                   help="JAX persistent compilation cache directory (crvfastsim.compile_cache): a later run on the "
+                        "same device model and JAX version reads the compiled kernels; same outputs; default off")
+    p.add_argument("--compile-cache-by-device", action="store_true",
+                   help="with --compile-cache: one subdirectory per device model and JAX/jaxlib version")
     sub = p.add_subparsers(dest="cmd", required=True)
     m = sub.add_parser("muons", help="CE-like proxy muons from CRY gen tables")
     m.add_argument("gen", nargs="*")
@@ -332,6 +367,11 @@ def main(argv=None):
     q.add_argument("--out")
     q.set_defaults(func=cmd_compare)
     a = p.parse_args(argv)
+    if a.compile_cache_by_device and not a.compile_cache:
+        p.error("--compile-cache-by-device needs --compile-cache DIR")
+    _COMPILE.clear()
+    if a.cmd in ("muons", "evaluate", "closure"):        # the commands that compile device kernels
+        _compile_cache_start(a)
     a.func(a)
     return 0
 
