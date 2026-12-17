@@ -80,8 +80,11 @@ def _code():
 
 
 def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY, require_gpu=True,
-          selected_capacity=8192, transport_batch=4096, backend="jax", run=1400):
+          selected_capacity=8192, transport_batch=4096, backend="jax", run=1400, source="cry"):
     """dict of the sample arrays (as sample.crv_entry_states, concatenated over chunks) plus generation provenance.
+
+    source: "cry" (CRY showers, mu2efastsim.cry_device) or "cosmicmu" (single muons, mu2efastsim.cosmic_mu, the
+    preset's target box and cuts).
 
     run: the run number of every event (event_key column 0); shards meant to be merged take distinct runs."""
     from mu2efastsim.cosmic_cry import PRESETS
@@ -91,13 +94,20 @@ def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY,
         raise ValueError("events and chunk must be positive")
     if backend not in ("jax", "numpy"):
         raise ValueError(f"unknown entry-state backend: {backend}")
+    if source not in ("cry", "cosmicmu"):
+        raise ValueError(f"unknown muon source: {source}")
     config = PRESETS[preset](gdml)
     world = _world(gdml, counters)
     t0 = time.perf_counter()
     ew = _entry_world(gdml, counters, world, backend, transport_batch)
     setup_s = time.perf_counter() - t0
     parts, pending, live, gen_s, tr_s, receipt = [], [], 0.0, 0.0, 0.0, {}
-    with DeviceCosmicSource(config, seed=seed, require_gpu=require_gpu, selected_capacity=selected_capacity) as src:
+    if source == "cosmicmu":
+        from mu2efastsim.cosmic_mu import CosmicMuSource
+        opened = CosmicMuSource(config, seed=seed, require_gpu=require_gpu)
+    else:
+        opened = DeviceCosmicSource(config, seed=seed, require_gpu=require_gpu, selected_capacity=selected_capacity)
+    with opened as src:
         for i, start in enumerate(range(0, events, chunk)):
             n = min(chunk, events - start)
             a = time.perf_counter()
@@ -125,8 +135,10 @@ def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY,
     out["y_plane"] = parts[0]["y_plane"]
     out["live_seconds"] = live
     keep = ("generator", "sampling", "device", "particle_capacity", "selected_capacity", "device_batches",
-            "device_setup_s", "device_kernel_wall_s", "device_copy_wall_s", "rng", "cosmic_config")
-    out["provenance"] = dict(preset=preset, seed=seed, run=run, events=events, chunk=chunk, transport=backend,
+            "device_setup_s", "device_kernel_wall_s", "device_copy_wall_s", "rng", "cosmic_config", "flux",
+            "generation_surface", "generated_muons")
+    out["provenance"] = dict(preset=preset, source=source, seed=seed, run=run, events=events, chunk=chunk,
+                             transport=backend,
                              transport_batch=transport_batch,
                              transport_group=ew.device().group if backend == "jax" else None, world=world, code=_code(),
                              concrete_substituted=ew.device().substituted if backend == "jax" else None, precision=dprec.provenance(),
