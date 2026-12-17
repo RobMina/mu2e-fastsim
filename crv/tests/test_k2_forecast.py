@@ -232,6 +232,15 @@ def test_combine_and_report(partials):
     assert rep2["crb_globals"]["EX.ay"] <= 0.1 * 1.001          # Sherman-Morrison: sigma^2 <= 1 / c
 
 
+def test_scale_partials(partials):
+    nom, out = partials
+    pt = out["float64"]
+    sc = K.scale_partials([pt], 3 * pt["n_lines"])[0]
+    np.testing.assert_allclose(sc["H_gg"], 3 * pt["H_gg"])
+    np.testing.assert_allclose(sc["H_bb"], 3 * pt["H_bb"])
+    assert sc["n_lines"] == 3 * pt["n_lines"] and sc["crossings_per_sector"]["EX"] == 3 * pt["crossings_per_sector"]["EX"]
+
+
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_scan_information(dtype):
     nom = K.Nominal()

@@ -925,6 +925,22 @@ def report(comb, partials, nom, *, n_weak=12):
     return out
 
 
+def scale_partials(parts, n_lines):
+    """Cosmic information of a random subset of lines scaled to ``n_lines`` lines (counts scaled alike)."""
+    f = float(n_lines) / sum(p_["n_lines"] for p_ in parts)
+    out = []
+    for p_ in parts:
+        q = dict(p_)
+        for k in ("H_gg", "H_gb", "H_bb"):
+            q[k] = np.asarray(p_[k]) * f
+        for k in ("n_rows", "n_crossings", "n_lines"):
+            q[k] = int(round(p_[k] * f))
+        q["crossings_per_sector"] = {s: int(round(v * f)) for s, v in p_["crossings_per_sector"].items()}
+        q["scale"] = f
+        out.append(q)
+    return out
+
+
 def comb_cov_full(comb, cov_free, iF):
     """The dense covariance on every reported parameter (zero for fixed ones)."""
     n = comb["S"].shape[0]
@@ -994,6 +1010,9 @@ def main(argv=None):
     c.add_argument("partials", nargs="+")
     c.add_argument("--nominal")
     c.add_argument("--alignment", help="JSON with a tmplfit-joint covariance ('cov') or a list of them ('covs')")
+    c.add_argument("--scale-to-lines", type=float, default=0.0,
+                   help="scale the cosmic information of the shards to this many lines (the shards are a random "
+                        "subset of a shuffled sample; the information is additive over lines)")
     args = ap.parse_args(argv)
     if args.cmd == "partial":
         geom, chain, tables, pmap = _setup(args)
@@ -1024,6 +1043,8 @@ def main(argv=None):
                               n_crossings=int(z["n_crossings"]), n_lines=int(z["n_lines"]),
                               crossings_per_sector=json.loads(str(z["crossings_per_sector"])),
                               feb_of_channel=z["feb_of_channel"], sector_of_channel=z["sector_of_channel"]))
+    if args.scale_to_lines:
+        parts = scale_partials(parts, args.scale_to_lines)
     align = None
     if args.alignment:
         A = json.load(open(args.alignment))
