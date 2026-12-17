@@ -123,6 +123,7 @@ def test_block_buffer_overflow_falls_back_to_the_shared_buffer(setup):
     assert route.stats["regrown"] == 1 and "photon_blocks" not in route.tiers[16]
     assert route.stats["regrown_by"]["crv_photons"] == 1 and route.stats["promoted_by"] == {}
     assert [e["rows"] for e in route.stats["compile_log"]] == [16, 16] and route.stats["compiles"] == 2
+    assert route.stats["profile"]["runs"] == 3 and route.stats["groups_by_tier"] == {16: 2}   # one rerun
     assert_same(P, R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7))
 
 

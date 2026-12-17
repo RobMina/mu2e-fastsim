@@ -119,7 +119,7 @@ device precision, device, JAX/jaxlib version and XLA flags reads them instead of
 as the run that wrote them. The report gives the cache settings (`compile_cache`), and `route_stats.compile_log`
 gives each program's preparation and compile times and whether the executable came from the cache.
 
-`route_stats.profile` splits the warm response time per group into its stages:
+`route_stats.profile` splits the device-side time of the groups into its stages:
 - `pack_s`: padding the group's steps on the host;
 - `put_s`: the copy to the device;
 - `run_s`: the compiled program;
@@ -128,7 +128,8 @@ gives each program's preparation and compile times and whether the executable ca
 
 It also counts the bytes each way (`put_bytes`, `get_bytes`) and the device runs, promotions and regrowths included.
 `groups_by_tier` counts the groups that finished on each tier. `device_s` is `put_s + run_s + get_s`; the host
-finder's time is `finder_s`.
+finder's time is `finder_s`. The rest of the warm response time (keys, tier choice, the coincidence table) is outside
+these counters.
 
 ## Per-design MC (`designmc`, `fastmc --designs`)
 

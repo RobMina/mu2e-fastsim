@@ -350,6 +350,13 @@ def _parser():
     return ap
 
 
+def _rounded(v):
+    """A progress-line value: floats to 0.1, nested dicts too."""
+    if isinstance(v, dict):
+        return {k: _rounded(x) for k, x in v.items()}
+    return round(v, 1) if isinstance(v, float) else v
+
+
 def _json(x):
     return x.item() if isinstance(x, np.generic) else float(x)
 
@@ -396,8 +403,7 @@ def main(argv=None):
         c["ev"] = c["ev"] + b0
         parts.append(c)
         print(json.dumps({"bunches_done": b1, "coinc": int(len(c["ev"])), "response_s": round(t_resp, 1),
-                          "route": {k: (round(v, 1) if isinstance(v, float) else v) for k, v in route.stats.items()
-                                    if k != "compile_log"}}),
+                          "route": {k: _rounded(v) for k, v in route.stats.items() if k != "compile_log"}}),
               flush=True)
     counters = runconfig.REGISTRY[a.rc].counters
     coinc = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
