@@ -129,18 +129,19 @@ def _run_options():
     return {"xla_gpu_enable_command_buffer": ""}
 
 
-def _build(layout, dt, h, s_max, msc, layer_field, shell_curvature, z_record, unroll, const_field, positron=False):
+def _build(layout, dt, h, s_max, msc, layer_field, shell_curvature, z_record, unroll, const_field, positron=False,
+           envelope=None):
     """init and run of the chain for one layout (geometry_inputs) and policy; the geometry is an argument, so every
     geometry of the same layout shares the compiled functions. Both take env = (field maps, geometry arrays)."""
     key = (layout, np.dtype(dt).name, h, s_max, msc, layer_field, shell_curvature, z_record, unroll,
-           None if const_field is None else tuple(np.asarray(const_field, float)), bool(positron))
+           None if const_field is None else tuple(np.asarray(const_field, float)), bool(positron), envelope)
     if key in _BUILT:
         return _BUILT[key]
     n_types, t_ipa, t_opa, t_ring = layout[:4]
 
     def make(g):
         return _kernels(g, _lane_tables(layout, g), n_types, t_ipa, t_opa, t_ring, dt, h, s_max, msc, layer_field,
-                        shell_curvature, z_record, unroll, const_field, bool(positron))
+                        shell_curvature, z_record, unroll, const_field, bool(positron), envelope)
 
     def init(env, x, u, T, t, k0, zl):
         maps, g = env
@@ -166,8 +167,9 @@ def _build(layout, dt, h, s_max, msc, layer_field, shell_curvature, z_record, un
 
 
 def _kernels(gp, lt, n_types, t_ipa, t_opa, t_ring, dt, h, s_max, msc, layer_field, shell_curvature, z_record,
-             unroll, const_field, positron=False):
-    """(init, step) over the geometry numbers gp (traced) and layer tables lt."""
+             unroll, const_field, positron=False, envelope=None):
+    """(init, step) over the geometry numbers gp (traced) and layer tables lt. envelope: None or (radius, z low,
+    z high) of a cylinder about the DS axis whose first exit is recorded (transport(envelope=))."""
     Ltype = jnp.asarray(lt.length, dt)
     counter_d = gp["counter"]
     q = 1.0 if positron else -1.0
@@ -184,6 +186,52 @@ def _kernels(gp, lt, n_types, t_ipa, t_opa, t_ring, dt, h, s_max, msc, layer_fie
         return jnp.where(c, a, b_).astype(dt)
 
     radial, opa_rin, bisect, frames = geometry.radial, geometry.opa_rin, geometry.bisect, geometry.frames
+
+    def inside_env(y):
+        r_env, z_lo, z_hi = envelope
+        return (radial(y) <= r_env) & (y[:, 2] >= z_lo) & (y[:, 2] <= z_hi)
+
+    def record_envelope(st, new, x, u, p, Bm, T, s_ev, xn, vac, moved, m_cand):
+        """First exit from the envelope: lanes that started inside and whose step ends outside get the state on the
+        envelope surface (the nearer of the end-face plane and the radius, solved on the step's helix; side 0 the
+        upstream face, 1 the downstream face, 2 the radius), at most m_cand of them per iteration (gathered). A
+        lane found outside at the start of a vacuum step without a record (it left through a slab, or was not
+        among the gathered ones) is recorded there, flagged late (side 3)."""
+        r_env, z_lo, z_hi = envelope
+        n = x.shape[0]
+        pend = st["env_in"] & ~st["env_ok"]
+        in0 = inside_env(x)
+        late = pend & vac & ~in0
+        cross = pend & moved & in0 & ~inside_env(xn)
+        idx, ic, ok, _ = gather(cross, m_cand)
+        g = lambda a: a[ic]
+        xc, uc, pc, Bc = g(x), g(u), g(p), g(Bm)
+        s_hi = jnp.where(ok, g(s_ev), 0.0)
+        ze, re = g(xn)[:, 2], radial(g(xn))
+        up = ze > z_hi
+        selz = ok & (up | (ze < z_lo))
+        zp = jnp.where(up, z_hi, z_lo).astype(dt)
+        sz = SJ.to_plane(xc, uc, pc, q, Bc, zp, jnp.where(selz, s_hi, 0.0), unroll)
+        sz = jnp.where(selz & jnp.isfinite(sz), sz, jnp.inf)
+        selr = ok & (re > r_env)
+        sr = bisect(xc, uc, pc, Bc, jnp.where(selr, s_hi, 0.0), lambda z: jnp.full_like(z, r_env))
+        sr = jnp.where(selr, sr, jnp.inf)
+        sx = jnp.minimum(sz, sr)
+        found = jnp.isfinite(sx)
+        sx = jnp.where(found, sx, s_hi)                     # no solution (rounding): the step end, flagged late
+        side = jnp.where(~found, 3, jnp.where(sr < sz, 2, jnp.where(up, 1, 0))).astype(jnp.int32)
+        xr, ur = SJ.helix(xc, uc, pc, q, Bc, sx)
+        tr = g(st["t"]) + sx / (cms * jnp.maximum(_beta(g(T)), 1e-6))
+        put = lambda old, v: old.at[jnp.where(ok, idx, n)].set(v, mode="drop")
+        lk = late[:, None]
+        new["env_x"] = put(jnp.where(lk, x, st["env_x"]), xr)
+        new["env_u"] = put(jnp.where(lk, u, st["env_u"]), ur)
+        new["env_T"] = put(jnp.where(late, T, st["env_T"]), g(T))
+        new["env_t"] = put(jnp.where(late, st["t"], st["env_t"]), tr)
+        new["env_side"] = put(jnp.where(late, 3, st["env_side"]), side)
+        new["env_late"] = put(st["env_late"] | late, ~found)
+        new["env_ok"] = put(st["env_ok"] | late, ok)
+        return new
 
     def reset_slab(sl, enter, keep, T, d, ty):
         """Slab state: a fresh one (depth 0) for entering lanes, unchanged for lanes still inside, exited otherwise."""
@@ -206,6 +254,10 @@ def _kernels(gp, lt, n_types, t_ipa, t_opa, t_ring, dt, h, s_max, msc, layer_fie
         if z_record is not None:
             st.update(rec_ok=jnp.zeros(n, bool), rec_x=jnp.zeros((n, 3), dt), rec_u=jnp.zeros((n, 3), dt),
                       rec_T=jnp.zeros(n, dt), rec_t=jnp.zeros(n, dt))
+        if envelope is not None:
+            st.update(env_in=inside_env(x), env_ok=jnp.zeros(n, bool), env_late=jnp.zeros(n, bool),
+                      env_side=jnp.full(n, -1, jnp.int32), env_x=jnp.zeros((n, 3), dt), env_u=jnp.zeros((n, 3), dt),
+                      env_T=jnp.zeros(n, dt), env_t=jnp.zeros(n, dt))
         return st
 
     def crossings(x, u, p, Bm, h_, z0, z1, r0, r1, sel_p, sel_f, sel_t, face, kc, sel_i, sel_o, out_i, out_o,
@@ -313,6 +365,8 @@ def _kernels(gp, lt, n_types, t_ipa, t_opa, t_ring, dt, h, s_max, msc, layer_fie
             new["rec_u"] = jnp.where(fin[:, None], ur, st["rec_u"])
             new["rec_T"] = jnp.where(fin, T, st["rec_T"])
             new["rec_t"] = jnp.where(fin, st["t"] + srec / (cms * jnp.maximum(_beta(T), 1e-6)), st["rec_t"])
+        if envelope is not None:
+            new = record_envelope(st, new, x, u, p, Bm, T, s_ev, xn, vac, moved, m_cand)
         new["x"], new["u"] = xn, un
         new["s"] = st["s"] + s_ev
         new["t"] = st["t"] + s_ev / (cms * jnp.maximum(_beta(T), 1e-6))
@@ -374,6 +428,7 @@ def _kernels(gp, lt, n_types, t_ipa, t_opa, t_ring, dt, h, s_max, msc, layer_fie
 
 OUT_FIELDS = ("fate", "x", "u", "T", "t", "s", "cnt", "nvac", "nslab", "nstall")
 REC_FIELDS = ("rec_ok", "rec_x", "rec_u", "rec_T", "rec_t")
+ENV_FIELDS = ("env_ok", "env_late", "env_side", "env_x", "env_u", "env_T", "env_t")
 
 
 @jax.jit
@@ -393,7 +448,7 @@ def _copy_out(final, st, src, dst):
 
 def transport(key, geom, field, x0, u0, p0, t0, h=10.0, s_max=30000.0, msc=True, layer_field=True, z_record=None,
               shell_curvature=True, dtype=np.float64, chunk=256, min_bucket=64, cand_frac=0.125, slab_frac=0.5,
-              unroll=False, lanes=None, shrink=2, stats=None, device_out=False, positron=False):
+              unroll=False, lanes=None, shrink=2, stats=None, device_out=False, positron=False, envelope=None):
     """cechain.transport on the device. key: jax.random key; field: a constant 3-vector [T] or a tuple of device
     FieldMaps (device_maps). chunk: iterations per launch; between launches finished lanes are copied out and, while
     starts remain, refilled with new starts (lanes: lane count, a power of two, default all starts at once); then
@@ -405,13 +460,22 @@ def transport(key, geom, field, x0, u0, p0, t0, h=10.0, s_max=30000.0, msc=True,
     vacuum steps, slab steps and waits (nvac, nslab, nstall). stats (dict): filled with iterations, rounds and
     lane-iterations. device_out (opt-in): the per-lane outputs are gathered on the device and returned as device
     arrays (same values; the host reads only the lane fates between launches). positron (opt-in): carry positrons
-    (charge +1, positron layer tables), as cechain.transport(positron=True)."""
+    (charge +1, positron layer tables), as cechain.transport(positron=True). envelope (opt-in): (radius, z low,
+    z high) [mm] of a cylinder about the DS axis, e.g. around the stopping target; each lane that starts inside it
+    gets the state of its first exit (Result env_ok, env_x, env_u, env_T, env_t, env_side: 0 upstream face, 1
+    downstream face, 2 radius, 3 late: found outside at a vacuum step's start, e.g. after leaving through a slab,
+    with that state; env_late). Lanes that end inside (stopped) have env_ok False. Off by default: nothing else
+    changes, with or without it (the record reads the step, it does not alter it)."""
     dt = np.dtype(dtype)
+    if envelope is not None:
+        envelope = tuple(float(v) for v in envelope)
+        if len(envelope) != 3 or not envelope[0] > 0 or not envelope[1] < envelope[2]:
+            raise ValueError(f"envelope must be (radius > 0, z low, z high > z low), not {envelope}")
     maps, const = (tuple(field), None) if isinstance(field, (tuple, list)) and field and \
         isinstance(field[0], FM.FieldMap) else ((), np.asarray(field, float))
     layout, garr = geometry_inputs(geom, dt, bool(msc), bool(positron))
     init, run = _build(layout, dt, float(h), float(s_max), bool(msc), bool(layer_field), bool(shell_curvature),
-                       None if z_record is None else float(z_record), unroll, const, bool(positron))
+                       None if z_record is None else float(z_record), unroll, const, bool(positron), envelope)
     env = (maps, garr)
     b = geom.beam
     x = np.array(x0, float)
@@ -439,8 +503,8 @@ def transport(key, geom, field, x0, u0, p0, t0, h=10.0, s_max=30000.0, msc=True,
     st["fate"] = jnp.where(jnp.arange(m) >= first.size, C.LOOPER, st["fate"])   # padding lanes are inert
     idx = np.concatenate([first, np.full(m - first.size, -1)])
     nxt = first.size
-    fields = OUT_FIELDS + (REC_FIELDS if z_record is not None else ())
-    ints = ("fate", "cnt", "rec_ok", "nvac", "nslab", "nstall")
+    fields = OUT_FIELDS + (REC_FIELDS if z_record is not None else ()) + (ENV_FIELDS if envelope is not None else ())
+    ints = ("fate", "cnt", "rec_ok", "nvac", "nslab", "nstall", "env_ok", "env_late", "env_side")
     if device_out:
         final = {f: jnp.zeros((n,) + tuple(st[f].shape[1:]), st[f].dtype) for f in fields}
     else:
@@ -511,4 +575,8 @@ def transport(key, geom, field, x0, u0, p0, t0, h=10.0, s_max=30000.0, msc=True,
     if z_record is not None:
         res.update(rec_ok=final["rec_ok"], rec_x=final["rec_x"], rec_u=final["rec_u"], rec_T=final["rec_T"],
                    rec_t=(jnp if device_out else np).where(final["rec_ok"], t + final["rec_t"], 0.0))
+    if envelope is not None:
+        res.update(env_ok=final["env_ok"], env_late=final["env_late"], env_side=final["env_side"],
+                   env_x=final["env_x"], env_u=final["env_u"], env_T=final["env_T"],
+                   env_t=(jnp if device_out else np).where(final["env_ok"], t + final["env_t"], 0.0))
     return C.Result(**res)
