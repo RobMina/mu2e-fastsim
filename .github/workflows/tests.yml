@@ -2,13 +2,16 @@
 # The "suite (...)" jobs are the status checks of the main branch; the "no JAX (...)" jobs run the same suites without
 # JAX installed, where the JAX tests must skip cleanly.
 name: tests
-# Pull requests and pushes run the per-PR tier; on a pull request a suite whose own directory and dependencies (deps)
-# did not change only reports success. The nightly schedule (and a manual run with runslow) runs every suite with
-# --runslow (the @pytest.mark.slow tests); a pull request that changes a path listed in the suite's
-# ci/runslow_paths.txt runs that suite with --runslow too. The weekly schedule (and a manual run with weekly) runs only
-# the @pytest.mark.weekly validations of the core suite (--runweekly -m weekly). The nightly float32 schedule (and a
-# manual run with device_float float32) runs the suites with MU2EFS_DEVICE_FLOAT=float32, the production precision of
-# the device code; every other run is float64. Tiers: .github/ci_tier.sh.
+# Pull requests and pushes run the per-PR tier, every job within 15 minutes (timeout-minutes) with a cold compilation
+# cache too; on a pull request a suite whose own directory and dependencies (deps) did not change only reports success.
+# The nightly schedule (and a manual run with runslow) runs every suite with --runslow (the @pytest.mark.slow tests);
+# a pull request runs them only when it carries the "runslow" label (adding the label starts the run; jobs of a
+# labelled pull request may take 50 minutes, 45 in pytest). A pull request that changes a path listed in a suite's
+# ci/runslow_paths.txt gets a notice suggesting the label, and never runs the slow tier by itself. The weekly
+# schedule (and a manual run with weekly) runs only the @pytest.mark.weekly validations of the core suite
+# (--runweekly -m weekly). The nightly float32 schedule (and a manual run with device_float float32) runs the suites
+# with MU2EFS_DEVICE_FLOAT=float32, the production precision of the device code; every other run is float64.
+# Tiers: .github/ci_tier.sh.
 # JAX's persistent compilation cache is kept per suite (or shard) and tier (pr, slow, weekly, f32-*), keyed
 # jax2-<cache>-<tier>-<requirements hash>-<sha>: restored from main's last run of the same tier and requirements (else
 # of the same tier after a pin bump; else of the companion tier of the same float, pr <-> slow, the --runslow cache
@@ -34,6 +37,7 @@ name: tests
 # is lost mid-run ("lost communication with the server") leaves its last memory reading in the log.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
   schedule:
@@ -61,19 +65,27 @@ on:
         default: true
 permissions:
   contents: read
-# A pull request or a push to main cancels the older run of its own group. Scheduled and manual runs have their own
+# A pull request or a push to main cancels the older run of its own group (adding a label other than runslow starts a
+# run of its own group whose jobs all skip, so it cancels nothing). Scheduled and manual runs have their own
 # group per schedule (and per device float for manual runs) and are never cancelled, so a push to main does not cancel
 # the nightly, weekly or float32 tier, and one schedule never waits behind or drops another (a new one waits).
 concurrency:
   group: >-
-    tests-${{ github.event.pull_request.number || format('{0}-{1}-{2}', github.ref, github.event_name,
+    tests-${{ github.event.action == 'labeled' && github.event.label.name != 'runslow' && github.run_id
+    || github.event.pull_request.number || format('{0}-{1}-{2}', github.ref, github.event_name,
     github.event.schedule || inputs.device_float) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 jobs:
   suite:
     name: suite (${{ matrix.suite }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
+    if: github.event.action != 'labeled' || github.event.label.name == 'runslow'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90    # the cosmic suite takes ~45-50 min on a typical runner and up to 1.75x that on a slow one
+    # 15 minutes for the per-PR tier (pushes, pull requests); 50 for a pull request with the runslow label; 90 for the
+    # nightly, weekly and manual runs
+    timeout-minutes: >-
+      ${{ (github.event_name == 'push' || github.event_name == 'pull_request'
+      && !contains(github.event.pull_request.labels.*.name, 'runslow')) && 15
+      || github.event_name == 'pull_request' && 50 || 90 }}
     permissions:
       contents: read
       actions: write    # .github/jax_cache_prune.sh deletes this suite's older caches after a save on main
@@ -162,6 +174,7 @@ jobs:
           DISPATCH_RUNSLOW: ${{ inputs.runslow }}
           DISPATCH_WEEKLY: ${{ inputs.weekly }}
           DISPATCH_FLOAT: ${{ inputs.device_float }}
+          RUNSLOW_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'runslow') }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           DEPS: ${{ matrix.deps }}
           SUITE: ${{ matrix.suite }}
@@ -185,7 +198,9 @@ jobs:
         env:
           TIER: ${{ steps.tier.outputs.tier }}
         run: |
-          case "$TIER" in pr) alt=slow ;; slow) alt=pr ;; f32-pr) alt=f32-slow ;; f32-slow) alt=f32-pr ;; *) alt=pr ;; esac
+          case "$TIER" in
+            pr) alt=slow ;; slow) alt=pr ;; f32-pr) alt=f32-slow ;; f32-slow) alt=f32-pr ;; *) alt=pr ;;
+          esac
           echo "prefix=jax2-$CACHE-$TIER-${{ hashFiles('core/ci/requirements.txt') }}-" >> "$GITHUB_OUTPUT"
           echo "alt=$alt" >> "$GITHUB_OUTPUT"
       - name: Restore the JAX compilation cache
@@ -217,6 +232,7 @@ jobs:
           echo "MU2E_SEARCH_PATH=$RUNNER_TEMP/offline_data" >> "$GITHUB_ENV"
       - name: pytest
         if: steps.tier.outputs.run == 'true'
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 45 || 85 }}
         run: |
           export PYTHONPATH=$(echo "${{ matrix.path }}" | tr ':' '\n' | sed "s#^#$GITHUB_WORKSPACE/#" | paste -sd:)
           export MU2EFS_DEVICE_FLOAT=${{ steps.tier.outputs.float }}
@@ -265,7 +281,8 @@ jobs:
           echo "[jax-cache] files $total, size $(du -sm .jax-cache | cut -f1) MB; new $new; restored and read" \
                "$((total - new - unused)); restored and unused $unused ($(find .jax-cache -type f ! -anewer \
                "$RUNNER_TEMP/jax-cache-start" -printf '%s\n' | awk '{s += $1} END {printf "%d", s / 1048576}') MB)"
-          find .jax-cache -type f -printf '%s %f\n' | sort -rn | head -5 | awk '{printf "[jax-cache] %6.1f MB %s\n", $1 / 1048576, $2}'
+          find .jax-cache -type f -printf '%s %f\n' | sort -rn | head -5 \
+            | awk '{printf "[jax-cache] %6.1f MB %s\n", $1 / 1048576, $2}'
           find .jax-cache -type f ! -anewer "$RUNNER_TEMP/jax-cache-start" -delete
           echo "[jax-cache] kept $(find .jax-cache -type f | wc -l) files, $(du -sm .jax-cache | cut -f1) MB"
       - name: Save the JAX compilation cache (main; and manual runs, in their branch's cache scope)
@@ -282,11 +299,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'delete' || 'list' }}
-        run: bash .github/jax_cache_prune.sh "$CACHE" "${{ steps.tier.outputs.tier }}" "${{ steps.key.outputs.prefix }}${{ github.sha }}" "$MODE"
+        run: >-
+          bash .github/jax_cache_prune.sh "$CACHE" "${{ steps.tier.outputs.tier }}"
+          "${{ steps.key.outputs.prefix }}${{ github.sha }}" "$MODE"
   nojax:
     name: no JAX (${{ matrix.suite }})
+    if: github.event.action != 'labeled' || github.event.label.name == 'runslow'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
