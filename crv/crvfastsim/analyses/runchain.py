@@ -9,6 +9,9 @@ files of the stock chain on the same shards) it reports clusters per generated e
                                                        and pulses of one input file out, for validation). With
                                                        --steps-input generated_events counts the events with steps
                                                        (events_basis in the stats and --emit)
+    runchain native --gen device|cosmicmu --gen-events N [--save-reco reco.npz] [--save-gen gen.npz]
+                                                      (a native source: its reco of all chunks, and its generated rows
+                                                       with the source receipt; analyses.sourcecompare reads both)
     runchain-merge shard*.json --outdir DIR      (node totals: events, clusters per sector type, rates)
 
 Tier 1b (crvfastsim.tier1b_assets): default asset set strict_v5 for extracted_v04 (strict library with step-tree roots,
@@ -226,10 +229,11 @@ def approximations_record(selection, jax):
     return selection.record()
 
 
-def _save_reco(path, outs, n_events, run_config, approximations=None):
+def _save_reco(path, outs, n_events, run_config, approximations=None, extra=None):
     """Clusters (cl_*), their member pulses (mem_cl, mem_idx: pulse index in its event) and the pulses (p_ev, p_idx,
     p_bar, p_sipm, p_pe, p_time) of one runchain input, as an .npz (the validation input of the reco comparison), with
-    the run's approximations record (JSON) when given."""
+    the run's approximations record (JSON) when given. extra: further arrays to store (a native source's bar -> sector
+    maps and live time)."""
     cl = {k: [] for k in ("cl_event", "cl_type", "cl_pe", "cl_start", "cl_end", "cl_avgtime")}
     mem = {k: [] for k in ("mem_cl", "mem_idx")}
     pul = {k: [] for k in ("ev", "idx", "bar", "sipm", "pe", "time")}
@@ -255,7 +259,38 @@ def _save_reco(path, outs, n_events, run_config, approximations=None):
                         **{f"p_{k}": cat(v) for k, v in pul.items()},
                         n_events=np.int64(n_events), run_config=np.str_(run_config),
                         **({} if approximations is None else
-                           {"approximations": np.str_(json.dumps(approximations, sort_keys=True))}))
+                           {"approximations": np.str_(json.dumps(approximations, sort_keys=True))}),
+                        **(extra or {}))
+
+
+GEN_FLOATS = ("x", "y", "z", "px", "py", "pz", "e", "t")
+
+
+def _save_gen(path, parts, receipt):
+    """The rows a native source generated (all chunks, in order) as an .npz: ev = (subrun << 20) | event (the chain's
+    event key, as cl_event and p_ev of --save-reco), run, idx, pdg, genid and the float columns in float64 (mm, MeV/c,
+    MeV, ns), with the summed source receipt (JSON) and its live seconds."""
+    import pandas as pd
+    gen = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=tables.KEY + ["idx", "pdg", "genid",
+                                                                                                *GEN_FLOATS])
+    ev = (gen.subrun.to_numpy(np.int64) << 20) | gen.event.to_numpy(np.int64)
+    np.savez_compressed(path, ev=ev, run=gen.run.to_numpy(np.int64), idx=gen.idx.to_numpy(np.int64),
+                        pdg=gen.pdg.to_numpy(np.int64), genid=gen.genid.to_numpy(np.int64),
+                        **{k: gen[k].to_numpy(np.float64) for k in GEN_FLOATS},
+                        receipt=np.str_(json.dumps(receipt, sort_keys=True, default=str)),
+                        live_seconds=np.float64(receipt["live_seconds"]),
+                        accepted_events=np.int64(receipt["accepted_events"]))
+
+
+def _sector_maps(geom, ccfg, stype_name):
+    """Arrays for a native run's --save-reco: per bar its sector and sector type, the sector names and the sector type
+    names (JSON), so a reader maps pulses to sectors without the geometry."""
+    from ..reco import coinc
+    G = coinc.sector_geom(geom, ccfg)
+    st = np.asarray(G.sector_type, np.int64)
+    return {"bar_sector": np.asarray(geom.sector, np.int64), "bar_sectortype": st[np.asarray(geom.sector)],
+            "sector_names": np.asarray([str(n) for n in G.sector_names]), "sector_type": st,
+            "type_names": np.str_(json.dumps({str(k): v for k, v in stype_name.items()}))}
 
 
 def resolve_generator(gen, inputs, jax):
@@ -311,7 +346,7 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
         tier1b_set=None, tier1b_dir=None, steps_input=False, save_reco=None,
         transport_context=None, tier1b_context=None, tier1b_backend="numpy",
         gen="table", gen_events=None, gen_seed=None, gen_subrun=1, gen_chunk=50000, gen_tables=None,
-        approximations=None, **kw):
+        approximations=None, save_gen=None, **kw):
     removed = sorted(set(kw) & {"msc_tail", "tail_k", "sliced_msc", "first_muon_only", "no_absorbers",
                                 "unbanded_world", "no_below_world"})
     if removed:
@@ -342,10 +377,14 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
             raise ValueError("native CRY is currently configured only for extracted_v04")
     elif gen_events is not None or gen_seed is not None:
         raise ValueError("gen-events/gen-seed require --gen native")
-    if (steps_input or save_reco) and (native or benchmark is not None or prepared is not None or kw.get("prefetch")):
-        raise ValueError("--steps-input / --save-reco run on table inputs without benchmark, prepared context or prefetch")
-    if save_reco and len(list(tables.expand(inputs))) != 1:
-        raise ValueError("--save-reco takes one input file")
+    if save_gen and not native:
+        raise ValueError("--save-gen saves the rows of a native generator (--gen native, device or cosmicmu)")
+    if steps_input and (native or benchmark is not None or prepared is not None or kw.get("prefetch")):
+        raise ValueError("--steps-input runs on table inputs without benchmark, prepared context or prefetch")
+    if save_reco and (benchmark is not None or prepared is not None or kw.get("prefetch")):
+        raise ValueError("--save-reco runs without benchmark, prepared context or prefetch")
+    if save_reco and not native and len(list(tables.expand(inputs))) != 1:
+        raise ValueError("--save-reco takes one input file (or a native generator)")
     native_receipt = None
     bench_start = time.perf_counter() if benchmark is not None else None
     rc, cfg, gdml_path, time_window, spec = _resolve(library, calib, deviation, gdml, jax, counters, run_config, window,
@@ -374,7 +413,7 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
     lib, tabs, pmap, stype_name = (payload[k] for k in ("lib", "tabs", "pmap", "stype_name"))
     conditions_metadata = payload.get("conditions_metadata",
                                       {"status": "unverified_legacy", "calib": calib, "deviation": deviation})
-    out_cl, n_gen = [], 0
+    out_cl, n_gen, gen_parts = [], 0, []
     kw["transport_backend"], tier1b_backend = resolve_backends(jax, kw.get("transport_backend", "numpy"), tier1b_backend,
                                                                rc, spec, below, kw)
     device_transport = None
@@ -447,6 +486,8 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
                                source.generate(n, subrun=gen_subrun, first_event=1 + i * gen_chunk))
             native_receipt = _add_receipt(native_receipt, receipt)
             t["generation_s"] = time.perf_counter() - started
+            if save_gen:
+                gen_parts.append(gen)
         elif gen_tables is not None and f in gen_tables:   # read into memory by the caller (analyses.runchain_bench)
             gen = gen_tables[f].copy()
         else:
@@ -552,7 +593,13 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
         prepared.audit()
         T["context_audit_s"] += time.perf_counter() - a
     if save_reco:
-        _save_reco(save_reco, out_cl, n_gen, rc.name, approx)
+        extra = None
+        if native:
+            extra = dict(_sector_maps(geom, ccfg, stype_name), live_seconds=np.float64(native_receipt["live_seconds"]),
+                         native_generator=np.str_(json.dumps(native_receipt, sort_keys=True, default=str)))
+        _save_reco(save_reco, out_cl, n_gen, rc.name, approx, extra)
+    if save_gen:
+        _save_gen(save_gen, gen_parts, native_receipt)
     cl_type = np.concatenate([o["cl_type"] for o in out_cl]) if out_cl else np.zeros(0, int)
     res = {"generated_events": n_gen, "timers": T, "conditions": conditions_metadata,
            "tier1b": spec.describe(),
