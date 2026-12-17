@@ -31,7 +31,7 @@ def _compile_cache_start(a):
         compile_cache.enable(a.compile_cache, by_device=a.compile_cache_by_device)
     _COMPILE["start"] = compile_cache.snapshot()
     _COMPILE["in_output"] = bool(a.compile_cache)
-    compile_cache.totals()                       # listen from here on
+    _COMPILE["base"] = compile_cache.totals()   # listen from here on; the record gives this run's counts
     print(f"# compile cache: {json.dumps(_COMPILE['start'], default=str)}", file=sys.stderr, flush=True)
 
 
@@ -40,7 +40,8 @@ def _compile_record():
     if "start" not in _COMPILE:
         return None
     from .. import compile_cache
-    return dict(start=_COMPILE["start"], totals=compile_cache.totals())
+    now = compile_cache.totals()
+    return dict(start=_COMPILE["start"], totals={k: v - _COMPILE["base"][k] for k, v in now.items()})
 
 
 def _add_compile_record(out):
