@@ -46,9 +46,12 @@ class DeviceTable(_lib.DeviceTable):
         super().__init__(L, dprec.FLOAT)
 
 
-def _kernel_a(rows, key, edges, prob, SB, nb, const, offsets):
-    """Rows (padded) -> per substep: arrivals per type [SB, 3], their table bins [SB, 3], times [SB], row ids [SB]."""
-    return _lib.kernel_a(rows, key, edges, prob, SB, nb, const, offsets, dtype=dprec.FLOAT)
+def _kernel_a(rows, key, edges, prob, SB, nb, const, offsets, binomial="jax"):
+    """Rows (padded) -> per substep: arrivals per type [SB, 3], their table bins [SB, 3], times [SB], row ids [SB].
+    binomial: "jax" (default) or "stable" (scintfibrefastsim arrivals_jax.kernel_a)."""
+    if binomial == "jax":        # the call as before the option (same compiled program)
+        return _lib.kernel_a(rows, key, edges, prob, SB, nb, const, offsets, dtype=dprec.FLOAT)
+    return _lib.kernel_a(rows, key, edges, prob, SB, nb, const, offsets, dtype=dprec.FLOAT, binomial=binomial)
 
 
 def _kernel_b(narr, gbin, t, ri, key, cum, dsum, AB):
