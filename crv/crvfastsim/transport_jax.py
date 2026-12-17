@@ -13,7 +13,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from mu2efastsim import eloss, eloss_jax as ej, materials, transport as ct, world as wm
+from mu2efastsim import eloss, eloss_jax as ej, materials, muon_corrections as MUC, transport as ct, world as wm
 from mu2efastsim import muradiative_jax as RJ
 from mu2efastsim import transport_jax as HT, world_jax as WJ
 from . import tables
@@ -40,10 +40,13 @@ jax.config.update("jax_enable_x64", True)
 p_after = HT.p_after
 
 
-def slab_loss(key, c, p, length):
+def slab_loss(key, c, p, length, corr=None):
     """hep-simkernels transport_jax.slab_loss (core slab_loss slicing, stopping and mean-tail rules with fixed-shape
-    lanes) drawing each slice with eloss_transport_jax.sample_loss."""
-    return HT.slab_loss(key, c, p, length, sampling.sample_loss)
+    lanes) drawing each slice with eloss_transport_jax.sample_loss. corr: the material's mucorr_jax plan (muon dE/dx
+    corrections, charge-blind) or None."""
+    if corr is None:
+        return HT.slab_loss(key, c, p, length, sampling.sample_loss)
+    return HT.slab_loss(key, c, p, length, sampling.sample_loss, corr=corr)
 
 
 column = WJ.column   # (o, d, length, planes, mat, lo, hi, nmats): path length per material
@@ -101,6 +104,7 @@ class DeviceTransport:
             alo, ahi, mat = absorbers
             mat = materials.BY_NAME[mat] if isinstance(mat, str) else mat
             self.absorbers = (jnp.asarray(alo), jnp.asarray(ahi), ej.consts(mat))
+            self.absorber_plan = MUC.plan(mat)   # muon dE/dx corrections of the absorber (None: off)
         self.range_knots = None
         if self.range_out:
             from . import range_out_jax as ro
@@ -127,13 +131,14 @@ class DeviceTransport:
                 c = col[:, names.index(name)]
                 kj = jax.random.fold_in(key, k * 100 + j)
                 pin = p_after(p, loss)
-                dl = slab_loss(kj, ej.consts(mat), pin, c)
+                dl = slab_loss(kj, ej.consts(mat), pin, c, MUC.plan(mat))
                 dl = RJ.after_ionisation(jax.random.fold_in(kj, RAD_FOLD), RJ.table(mat), pin, c, dl)  # core default
                 loss += jnp.where(c > 0., dl, 0.)
                 solid += c
                 xx += c / float(eloss.radiation_length_mm(mat))
             air = jnp.maximum(seg - solid, 0.)
-            loss += ej.dedx_restricted(materials.AIR, jnp.maximum(p_after(p, loss), 1.), 1e9) * air
+            loss += ej.dedx_restricted(materials.AIR, jnp.maximum(p_after(p, loss), 1.), 1e9,
+                                       corrections=MUC.flag()) * air
             bxx.append(xx + air / float(eloss.radiation_length_mm(materials.AIR)))
             bh.append(length - .5 * (st + sb))
         alive = jnp.sqrt(p*p + eloss.MMU**2) - eloss.MMU - loss > .5
@@ -141,13 +146,15 @@ class DeviceTransport:
 
     def _make_bar_kernel(self, air_loss, absorber_straggling):
         lo, hi, cut, capacity, ab, stage = self.lo, self.hi, self.cut, self.capacity, self.absorbers, self.stage
+        on, ab_corr = MUC.flag(), getattr(self, "absorber_plan", None)   # muon dE/dx corrections (charge-blind)
         @dprec.jit
         def kernel(key, o, d, p, offset, active):
             xs = crossings(o, d, lo, hi, capacity, active)
             bar, ti, to, valid, overflow = xs
             valid &= active[:, None]
             path = to - ti
-            air = ej.dedx_restricted(materials.AIR, p, 1e9)[:, None] * (ti + (0. if stage == "C" else offset[:, None]))
+            air = ej.dedx_restricted(materials.AIR, p, 1e9, corrections=on)[:, None] * (
+                ti + (0. if stage == "C" else offset[:, None]))
             if stage != "C" and not air_loss:
                 air = jnp.zeros_like(ti)
             gap = jnp.zeros_like(ti)
@@ -164,18 +171,20 @@ class DeviceTransport:
                 if ab is not None:
                     hit = live & ok & (pa > 1.) & (gl > 0.)
                     dl = (lax.cond(jnp.any(hit),
-                                   lambda: sampling.sample_loss(jax.random.fold_in(key, 2*k), ab[2], pa, gl, 1e9),
+                                   lambda: sampling.sample_loss(jax.random.fold_in(key, 2*k), ab[2], pa, gl, 1e9,
+                                                                corrections=ab_corr),
                                    lambda: jnp.zeros_like(pa))
-                          if absorber_straggling else ej.dedx_restricted(ab[2], pa, 1e9) * gl)
+                          if absorber_straggling else ej.dedx_restricted(ab[2], pa, 1e9, corrections=ab_corr) * gl)
                     carried += jnp.where(hit, dl, 0.)
                 ph = p_after(p, a + carried)
                 go = live & ok & (ph > 1.)
                 loss = lax.cond(jnp.any(go),
                                 lambda: sampling.sample_loss(jax.random.fold_in(key, 2*k+1), materials.POLYSTYRENE,
-                                                       ph, ln, cut[b]), lambda: jnp.zeros_like(ph))
+                                                       ph, ln, cut[b], corrections=on), lambda: jnp.zeros_like(ph))
                 tk = jnp.sqrt(ph*ph + eloss.MMU**2) - eloss.MMU
                 stops = loss >= tk
-                ln = jnp.where(stops, jnp.minimum(ln, tk / ej.dedx_restricted(materials.POLYSTYRENE, ph, 1e9)), ln)
+                ln = jnp.where(stops, jnp.minimum(ln, tk / ej.dedx_restricted(materials.POLYSTYRENE, ph, 1e9,
+                                                                              corrections=on)), ln)
                 loss = jnp.where(go, jnp.minimum(loss, tk), 0.)
                 return (carried + loss, live & (~ok | ((ph > 1.) & ~stops))), (ph, ln, loss, go & (loss > 0))
             inputs = (jnp.arange(bar.shape[1]), bar.T, air.T, path.T, gap.T, valid.T)

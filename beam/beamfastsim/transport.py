@@ -23,10 +23,10 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from hepsimkernels import ehelix_jax as HJ, msc_jax as MJ
+from hepsimkernels import ehelix_jax as HJ, msc_jax as MJ, mucorr_jax as MCJ
 from hepsimkernels.device import lanes
 from hepsimkernels.device.shapes import bucket
-from mu2efastsim import eloss, eloss_jax
+from mu2efastsim import eloss, eloss_jax, muon_corrections as MUC
 
 from . import fieldmap, geometry
 
@@ -83,19 +83,32 @@ def lane_keys(key, pid):
     return jax.vmap(lambda i: jax.random.fold_in(root, i))(jnp.asarray(pid, jnp.uint32))
 
 
-def _layer_keyed(keys, mat_c, x0_mm, p, u, length, active, prm):
-    """_layer with one key per lane (vmapped over lanes): each lane's losses and kick come from its own key."""
-    def one(k, c, x0, p1, u1, l1, a1):
+def _layer_keyed(keys, mat_c, x0_mm, p, u, length, active, prm, corr=None, mat_i=None, q=None):
+    """_layer with one key per lane (vmapped over lanes): each lane's losses and kick come from its own key. corr: the
+    stacked plans of the layer materials (muon_corrections.stacked) with each lane's material index mat_i and charge q,
+    or None (no corrections)."""
+    if corr is None:
+        def one(k, c, x0, p1, u1, l1, a1):
+            pn, un, s = _layer(k, eloss_jax.MatConsts(*(f[None] for f in c)), x0[None], p1[None], u1[None], l1[None],
+                               a1[None], prm)
+            return pn[0], un[0], s[0]
+        return jax.vmap(one)(keys, mat_c, x0_mm, p, u, length, active)
+
+    def one_corr(k, c, x0, p1, u1, l1, a1, i1, q1):
         pn, un, s = _layer(k, eloss_jax.MatConsts(*(f[None] for f in c)), x0[None], p1[None], u1[None], l1[None],
-                           a1[None], prm)
+                           a1[None], prm, MCJ.Lanes(corr, i1[None]), q1[None])
         return pn[0], un[0], s[0]
-    return jax.vmap(one)(keys, mat_c, x0_mm, p, u, length, active)
+    return jax.vmap(one_corr)(keys, mat_c, x0_mm, p, u, length, active, mat_i, q)
 
 
-def _layer(key, mat_c, x0_mm, p, u, length, active, prm):
+def _layer(key, mat_c, x0_mm, p, u, length, active, prm, corrections=None, charge=None):
     """Energy loss in slices and one Highland kick for lanes crossing a layer of `length` mm (hepsimkernels
-    msc_jax.thin_layer); returns (p, u, stopped)."""
-    return MJ.thin_layer(key, mat_c, x0_mm, p, u, length, active, prm.n_slices, prm.tcut, prm.msc, eloss.MMU, T_STOP)
+    msc_jax.thin_layer); returns (p, u, stopped). corrections, charge: the muon dE/dx corrections (thin_layer)."""
+    if corrections is None:
+        return MJ.thin_layer(key, mat_c, x0_mm, p, u, length, active, prm.n_slices, prm.tcut, prm.msc, eloss.MMU,
+                             T_STOP)
+    return MJ.thin_layer(key, mat_c, x0_mm, p, u, length, active, prm.n_slices, prm.tcut, prm.msc, eloss.MMU, T_STOP,
+                         corrections=corrections, charge=charge)
 
 
 _CACHE = {}
@@ -125,7 +138,7 @@ def make_stepper(fm, geom, prm, chunk=None):
     x64 setting.
     """
     geometry.validate_foils(geom, prm.ds)
-    ck = (id(geom), prm, chunk, bool(jax.config.jax_enable_x64))   # float64 or float32 build (jax.enable_x64)
+    ck = (id(geom), prm, chunk, bool(jax.config.jax_enable_x64), MUC.flag())   # dtype (jax.enable_x64), corrections
     if ck not in _CACHE:
         _CACHE[ck] = _build(geom, prm, chunk)
     core = _CACHE[ck]
@@ -137,6 +150,7 @@ def _build(geom, prm, chunk):
     pe = eloss_jax.consts(geometry.IPA_PE)
     x0_al = eloss.radiation_length_mm(geometry.STOPPING_TARGET_AL)
     x0_pe = eloss.radiation_length_mm(geometry.IPA_PE)
+    corr = MUC.stacked([geometry.STOPPING_TARGET_AL, geometry.IPA_PE])   # muon dE/dx corrections: index 0 Al, 1 PE
     fz = jnp.asarray(geom.foil_z)
     frin, frout, fht = jnp.asarray(geom.foil_rin), jnp.asarray(geom.foil_rout), jnp.asarray(geom.foil_ht)
     h = prm.ds
@@ -176,7 +190,8 @@ def _build(geom, prm, chunk):
         if kb >= n:
             lk = jax.vmap(jax.random.fold_in)(st.key, st.nstep)     # each particle's key for this step of its own
             p2, u2, stop_l = lax.cond(jnp.any(act),
-                                      lambda: _layer_keyed(lk, mc, x0, st.p, un, length, act, prm),
+                                      lambda: _layer_keyed(lk, mc, x0, st.p, un, length, act, prm, corr,
+                                                           ipa.astype(jnp.int32), st.q),
                                       lambda: (st.p, un, jnp.zeros_like(act)))
             wait = jnp.zeros_like(act)
         else:
@@ -189,7 +204,8 @@ def _build(geom, prm, chunk):
             lk = jax.vmap(jax.random.fold_in)(st.key[j], st.nstep[j])
             pj, uj, sj = lax.cond(jnp.any(aj),
                                   lambda: _layer_keyed(lk, eloss_jax.MatConsts(*(a[j] for a in mc)), x0[j],
-                                                       st.p[j], un[j], length[j], aj, prm),
+                                                       st.p[j], un[j], length[j], aj, prm, corr,
+                                                       ipa[j].astype(jnp.int32), st.q[j]),
                                   lambda: (st.p[j], un[j], jnp.zeros_like(aj)))
             p2 = st.p.at[idx].set(pj, mode="drop")
             u2 = un.at[idx].set(uj, mode="drop")
