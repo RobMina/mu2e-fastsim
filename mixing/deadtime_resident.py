@@ -114,7 +114,9 @@ class Route:
         self._programs, self._assets = {}, None
         # promoted_by / regrown_by: per overflow flag, the groups it moved to the next tier and the top-tier regrowths
         self.stats = dict(groups=0, promoted=0, regrown=0, new_tiers=0, compiles=0, compile_s=0.0, device_s=0.0,
-                          finder_s=0.0, promoted_by={}, regrown_by={}, cache_hits=0, compile_log=[])
+                          finder_s=0.0, promoted_by={}, regrown_by={}, cache_hits=0, compile_log=[],
+                          profile=dict(pack_s=0.0, put_s=0.0, run_s=0.0, get_s=0.0, gather_s=0.0, put_bytes=0,
+                                       get_bytes=0, runs=0), groups_by_tier={})
 
     @classmethod
     def from_file(cls, env, path=None, binomial=None):
@@ -235,26 +237,42 @@ class Route:
         if len(ev) and np.any(np.diff(ev) < 0):
             raise ValueError("steps must be sorted by event (fastmc.draw order)")
         n, u = len(timing.mc_pbtime), self.u
+        prof = self.stats["profile"]
         edges = np.searchsorted(ev, np.arange(0, n + u, u))
         parts = []
         for g, b0 in enumerate(range(0, n, u)):
             a, b = int(edges[g]), int(edges[g + 1])
             rows = self.tier_for(b - a)
+            t0 = time.perf_counter()
             col, tm = self.group(steps, timing, a, b, b0, rows)
+            prof["pack_s"] += time.perf_counter() - t0
             key = jax.random.fold_in(jax.random.key(seed), b0)
             regrows = 0
             while True:
                 _, assets, fn = self.program(rows)
                 t0 = time.perf_counter()
-                p, err = jax.device_get(fn(*jax.device_put((col, tm)), assets, key))
-                self.stats["device_s"] += time.perf_counter() - t0
+                args = jax.block_until_ready(jax.device_put((col, tm)))
+                t1 = time.perf_counter()
+                out = jax.block_until_ready(fn(*args, assets, key))
+                t2 = time.perf_counter()
+                p, err = jax.device_get(out)
+                t3 = time.perf_counter()
+                self.stats["device_s"] += t3 - t0
+                prof["put_s"] += t1 - t0
+                prof["run_s"] += t2 - t1
+                prof["get_s"] += t3 - t2
+                prof["runs"] += 1
+                prof["put_bytes"] += sum(int(np.asarray(v).nbytes) for v in jax.tree_util.tree_leaves((col, tm)))
+                prof["get_bytes"] += sum(int(np.asarray(v).nbytes) for v in jax.tree_util.tree_leaves((p, err)))
                 bad = [k for k, v in err.items() if bool(v)]
                 if not bad:
                     break
                 higher = [r for r in self.tiers if r > rows]
                 if higher and not any(f in FATAL for f in bad):
                     rows = higher[0]
+                    t0 = time.perf_counter()
                     col, tm = self.group(steps, timing, a, b, b0, rows)
+                    prof["pack_s"] += time.perf_counter() - t0
                     self.stats["promoted"] += 1
                     for f in bad:
                         self.stats["promoted_by"][f] = self.stats["promoted_by"].get(f, 0) + 1
@@ -265,9 +283,12 @@ class Route:
                                            f"{MAX_REGROWS} regrowths")
                     self.grow(rows, bad)
             self.stats["groups"] += 1
+            self.stats["groups_by_tier"][rows] = self.stats["groups_by_tier"].get(rows, 0) + 1
+            t0 = time.perf_counter()
             keep = np.asarray(p["mask"])
             parts.append({c: (np.asarray(v)[keep] + b0 if c == "ev" else np.asarray(v)[keep])
                           for c, v in p.items() if c != "mask"})
+            prof["gather_s"] += time.perf_counter() - t0
         if not parts:
             return {c: np.zeros(0, np.int64 if c in ("ev", "idx", "bar", "sipm", "seq") else float)
                     for c in PULSE_FIELDS}

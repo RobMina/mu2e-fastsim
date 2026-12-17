@@ -91,6 +91,11 @@ def test_route_pulses_equal_adapter_apply(setup):
     assert [e["rows"] for e in log] == [16] and route.stats["compiles"] == 1
     assert route.stats["cache_hits"] == sum(e["cache_hit"] for e in log)
     assert all(e["prepare_s"] >= 0 and e["compile_s"] > 0 for e in log)
+    prof = route.stats["profile"]
+    assert prof["runs"] == 2 and route.stats["groups_by_tier"] == {16: 2}
+    assert prof["put_bytes"] > 0 and prof["get_bytes"] > 0
+    assert min(prof[k] for k in ("pack_s", "put_s", "run_s", "get_s", "gather_s")) >= 0
+    assert route.stats["device_s"] == pytest.approx(prof["put_s"] + prof["run_s"] + prof["get_s"], rel=1e-9)
     assert len(P["ev"]) > 0 and set(np.unique(P["ev"])) <= set(range(6))
     assert_same(P, apply_pulses(route, steps, timing, 7, 16, caps))
 
@@ -103,6 +108,7 @@ def test_overflow_promotes_to_the_next_tier(setup):
     P = route.pulses(steps, timing, seed=7)
     assert route.stats["promoted"] == 2 and route.stats["regrown"] == 0
     assert route.stats["promoted_by"]["crv_substeps"] == 2 and route.stats["regrown_by"] == {}
+    assert route.stats["profile"]["runs"] == 4 and route.stats["groups_by_tier"] == {16: 2}
     assert_same(P, R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7))
 
 

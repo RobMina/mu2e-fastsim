@@ -118,6 +118,17 @@ in JAX's persistent compilation cache (`crvfastsim.compile_cache`), so a later r
 device and JAX version reads them instead of compiling. Outputs are unchanged. The report's `route_stats.compile_log`
 gives each program's preparation and compile times and whether the executable came from the cache.
 
+`route_stats.profile` splits the warm response time per group into its stages:
+- `pack_s`: padding the group's steps on the host;
+- `put_s`: the copy to the device;
+- `run_s`: the compiled program;
+- `get_s`: the copy of the pulse buffers and flags back;
+- `gather_s`: keeping the live pulses.
+
+It also counts the bytes each way (`put_bytes`, `get_bytes`) and the device runs, promotions and regrowths included.
+`groups_by_tier` counts the groups that finished on each tier. `device_s` is `put_s + run_s + get_s`; the host
+finder's time is `finder_s`.
+
 ## Per-design MC (`designmc`, `fastmc --designs`)
 
 A design that keeps the stock envelope (the steps were simulated in the stock counters) gets its deadtime from the
