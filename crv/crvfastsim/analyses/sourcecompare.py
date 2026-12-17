@@ -24,10 +24,14 @@ Quantities (counts and spectra, compared per live second):
   momentum;
 - track-like: muons whose straight line meets TrackerMother (cosmic_prefilter.required_margin <= --trk-margin), all
   and in events with a coincidence cluster (CRV-tagged).
-Comparisons (--pair A B: A against the reference B): rate ratios with Poisson errors on both arms; spectra per live
-second with a Pearson chi2 over the bins with >= 10 entries in both, and the same for the shapes alone (each spectrum
-normalised to its own total). The non-muon CRY species make CRV hits only through the tier-1b library showers when the
-asset set turns them on; the transport carries the muons.
+Comparisons (--pair A B: A against the reference B): rate ratios and spectra per live second with a Pearson chi2 over
+the bins with >= 10 entries in both, and the same for the shapes alone (each spectrum normalised to its own total; one
+degree of freedom fewer). Events are the independent Poisson draws: the variance of a count, and of a spectrum bin, is
+the sum over events of the square of the event's entries (a CRY shower adds several muons, clusters or pulses at once),
+so the errors hold for multi-entry events. The arms of a run must share the world: equal cosmic configuration (target
+box, kinetic-energy cut, world), run configuration, approximations, tier-1b asset set and sector maps, refused
+otherwise; the shards of an arm must also share the generator and the device float. The non-muon CRY species make CRV
+hits only through the tier-1b library showers when the asset set turns them on; the transport carries the muons.
 """
 import glob
 import json
@@ -73,10 +77,15 @@ def load_arm(path):
     """Concatenated rows, clusters and pulses of an arm's shards with global event keys, plus its live time."""
     gen = {k: [] for k in ("ev", "pdg", "x", "y", "z", "px", "py", "pz")}
     cl_ev, cl_type, p_ev, p_type = [], [], [], []
-    live, accepted, receipts, type_names = 0.0, 0, [], {}
+    live, accepted, receipts, world = 0.0, 0, [], None
     for i, (g, r) in enumerate(shards(path)):
         G, R = np.load(g, allow_pickle=False), np.load(r, allow_pickle=False)
         receipt = json.loads(str(G["receipt"]))
+        w = shard_world(receipt, R)
+        if world is None:
+            world = w
+        elif w != world:
+            raise ValueError(f"{g}: {_differ(w, world)} differ from the arm's first shard")
         if not math.isclose(float(G["live_seconds"]), float(R["live_seconds"]), rel_tol=1e-12):
             raise ValueError(f"{g}: live time differs from its reco file")
         if int(R["n_events"]) != int(G["accepted_events"]):
@@ -88,23 +97,38 @@ def load_arm(path):
         cl_type.append(R["cl_type"].astype(np.int64))
         p_ev.append(R["p_ev"].astype(np.int64) + shift)
         p_type.append(R["bar_sectortype"][R["p_bar"].astype(np.int64)])
-        type_names.update({int(k): v for k, v in json.loads(str(R["type_names"])).items()})
         live += float(G["live_seconds"])
         accepted += int(G["accepted_events"])
         receipts.append({"shard": os.path.basename(g), "generator": receipt.get("generator"),
                          "seed": receipt.get("seed"), "live_seconds": float(G["live_seconds"]),
-                         "accepted_events": int(G["accepted_events"]), "dtype": receipt.get("dtype"),
-                         "device": receipt.get("device")})
+                         "accepted_events": int(G["accepted_events"]), "device": receipt.get("device")})
     seeds = [x["seed"] for x in receipts]
     if len(set(map(str, seeds))) != len(seeds):
         raise ValueError(f"{path}: shards repeat a seed {seeds}")
-    generators = sorted({str(x["generator"]) for x in receipts})
-    if len(generators) != 1:
-        raise ValueError(f"{path}: shards of different generators {generators}")
     gen = {k: _cat(v, np.int64 if k in ("ev", "pdg") else np.float64) for k, v in gen.items()}
-    return dict(path=path, live=live, accepted=accepted, generator=generators[0], shards=receipts,
-                type_names=type_names, gen=gen, cl_ev=_cat(cl_ev, np.int64), cl_type=_cat(cl_type, np.int64),
+    type_names = {int(k): v for k, v in json.loads(world["type_names"]).items()}
+    return dict(path=path, live=live, accepted=accepted, generator=world["generator"], shards=receipts,
+                device_float=world["device_float"], world=world, type_names=type_names, gen=gen,
+                cl_ev=_cat(cl_ev, np.int64), cl_type=_cat(cl_type, np.int64),
                 p_ev=_cat(p_ev, np.int64), p_type=_cat(p_type, np.int64))
+
+
+SHARED = ("cosmic_config", "run_config", "approximations", "tier1b", "type_names", "bar_sectortype")   # across arms
+
+
+def shard_world(receipt, R):
+    """What the shards of an arm must share: the SHARED fields (equal across arms too), the generator and the device
+    float (when the reco file records it)."""
+    def text(k):
+        return str(R[k]) if k in R.files else None
+    return {"cosmic_config": json.dumps(receipt.get("cosmic_config"), sort_keys=True),
+            "run_config": text("run_config"), "approximations": text("approximations"), "tier1b": text("tier1b"),
+            "type_names": text("type_names"), "bar_sectortype": R["bar_sectortype"].astype(np.int64).tobytes(),
+            "generator": str(receipt.get("generator")), "device_float": text("device_float")}
+
+
+def _differ(a, b, keys=None):
+    return ", ".join(k for k in (keys or a) if a[k] != b[k])
 
 
 # ----------------------------------------------------------------------------------------------- per event / muon
@@ -160,14 +184,24 @@ def build(arm, crv_env, trk_env, trk_margin=0.0):
 
 
 # ----------------------------------------------------------------------------------------------- summaries
-def _hist(values, edges):
+def _hist(values, edges, event):
+    """Entries per bin (under- and overflow at the ends) and their variance: the sum over events of the square of the
+    event's entries in the bin."""
     e = np.r_[-np.inf, edges, np.inf]
-    return np.histogram(values, e)[0]
+    nb = len(e) - 1
+    b = np.clip(np.searchsorted(e, values, side="right") - 1, 0, nb - 1)
+    keys, n = np.unique(np.asarray(event, np.int64) * nb + b, return_counts=True)
+    return np.bincount(b, minlength=nb), np.bincount(keys % nb, weights=n.astype(float) ** 2, minlength=nb)
 
 
-def _kin(prefix, muons, m, out):
+def _kin(prefix, muons, m, out, var):
     for k, edges in BINS.items():
-        out[f"{prefix}_{k}"] = _hist(muons[k][m], edges)
+        out[f"{prefix}_{k}"], var[f"{prefix}_{k}"] = _hist(muons[k][m], edges, muons["event"][m])
+
+
+def _sq(event):
+    """Variance of a muon count: the sum over events of the square of the event's muons."""
+    return float(np.sum(np.bincount(event).astype(float) ** 2)) if len(event) else 0.0
 
 
 def summarize(events, muons, live, cls=None, names=None):
@@ -178,55 +212,64 @@ def summarize(events, muons, live, cls=None, names=None):
     types = events["types"]
     C, P = events["clusters"], events["pulses"]
     any_cl = (C.sum(1) > 0)
+    ev = muons["event"]
     counts, spectra = {"events": int(ev_sel.sum()), "muons": int(mu_sel.sum())}, {}
-    _kin("muon", muons, mu_sel, spectra)
+    var = {"events": float(ev_sel.sum()), "muons": _sq(ev[mu_sel])}
+    svar = {}
+    _kin("muon", muons, mu_sel, spectra, svar)
     for s, crossing in muons["sector"].items():
         m = mu_sel & crossing
-        counts[f"muons_crossing_{s}"] = int(m.sum())
-        _kin(f"crossing_{s}", muons, m, spectra)
+        counts[f"muons_crossing_{s}"], var[f"muons_crossing_{s}"] = int(m.sum()), _sq(ev[m])
+        _kin(f"crossing_{s}", muons, m, spectra, svar)
     one_mu = (events["n_mu"] == 1)[muons["event"]]
     for j, t in enumerate(types):
         name = names.get(t, str(t))
         cj, pj = C[ev_sel, j], P[ev_sel, j]
-        counts[f"events_with_clusters_{name}"] = int((cj > 0).sum())
-        counts[f"clusters_{name}"] = int(cj.sum())
-        counts[f"events_with_pulses_{name}"] = int((pj > 0).sum())
-        counts[f"pulses_{name}"] = int(pj.sum())
-        spectra[f"mult_clusters_{name}"] = np.histogram(cj[cj > 0], CLUSTER_EDGES)[0]
-        spectra[f"mult_pulses_{name}"] = np.histogram(pj[pj > 0], PULSE_EDGES)[0]
-        m = mu_sel & one_mu & (C[muons["event"], j] > 0)
-        counts[f"one_muon_events_tagged_{name}"] = int(m.sum())
-        _kin(f"tagged_{name}", muons, m, spectra)
-    counts["events_with_any_cluster"] = int((ev_sel & any_cl).sum())
+        counts[f"events_with_clusters_{name}"] = var[f"events_with_clusters_{name}"] = int((cj > 0).sum())
+        counts[f"clusters_{name}"], var[f"clusters_{name}"] = int(cj.sum()), float(np.sum(cj.astype(float) ** 2))
+        counts[f"events_with_pulses_{name}"] = var[f"events_with_pulses_{name}"] = int((pj > 0).sum())
+        counts[f"pulses_{name}"], var[f"pulses_{name}"] = int(pj.sum()), float(np.sum(pj.astype(float) ** 2))
+        for q, x, edges in (("clusters", cj, CLUSTER_EDGES), ("pulses", pj, PULSE_EDGES)):
+            h = np.histogram(x[x > 0], edges)[0]                     # one entry per event
+            spectra[f"mult_{q}_{name}"], svar[f"mult_{q}_{name}"] = h, h.astype(float)
+        m = mu_sel & one_mu & (C[ev, j] > 0)
+        counts[f"one_muon_events_tagged_{name}"] = var[f"one_muon_events_tagged_{name}"] = int(m.sum())
+        _kin(f"tagged_{name}", muons, m, spectra, svar)
+    counts["events_with_any_cluster"] = var["events_with_any_cluster"] = int((ev_sel & any_cl).sum())
     trk = mu_sel & muons["trk"]
-    trk_tag = trk & any_cl[muons["event"]]
+    trk_tag = trk & any_cl[ev]
     counts["tracklike_muons"], counts["tracklike_tagged_muons"] = int(trk.sum()), int(trk_tag.sum())
-    _kin("tracklike", muons, trk, spectra)
-    _kin("tracklike_tagged", muons, trk_tag, spectra)
-    return {"live_seconds": live, "counts": counts, "spectra": spectra,
-            "rates_hz": {k: v / live for k, v in counts.items()}}
+    var["tracklike_muons"], var["tracklike_tagged_muons"] = _sq(ev[trk]), _sq(ev[trk_tag])
+    _kin("tracklike", muons, trk, spectra, svar)
+    _kin("tracklike_tagged", muons, trk_tag, spectra, svar)
+    return {"live_seconds": live, "counts": counts, "variances": {k: float(v) for k, v in var.items()},
+            "spectra": spectra, "spectra_variances": svar, "rates_hz": {k: v / live for k, v in counts.items()}}
 
 
-def _ratio(a, live_a, b, live_b):
+def _ratio(a, va, live_a, b, vb, live_b):
+    """Rate ratio (a / live_a) / (b / live_b) and its error from the count variances va, vb (a and b for single-entry
+    events)."""
     if a == 0 or b == 0:
         return None, None
     r = (a / live_a) / (b / live_b)
-    return r, r * math.sqrt(1 / a + 1 / b)
+    return r, r * math.sqrt(va / a ** 2 + vb / b ** 2)
 
 
-def _chi2(h, live, hr, live_r, shape=False):
+def _chi2(h, v, live, hr, vr, live_r, shape=False):
+    """Pearson chi2 of spectrum h (variances v, live time live) against hr over the bins with >= 10 entries in both:
+    per live second, or (shape) each normalised to its own total with one degree of freedom fewer."""
     from scipy.stats import chi2 as chi2_dist
-    h, hr = np.asarray(h, float), np.asarray(hr, float)
+    h, hr, v, vr = (np.asarray(x, float) for x in (h, hr, v, vr))
     if shape:
         n, nr = h.sum(), hr.sum()
         if n == 0 or nr == 0:
             return None
-        a, b, var = h / n, hr / nr, h / n ** 2 + hr / nr ** 2
+        a, b, var = h / n, hr / nr, v / n ** 2 + vr / nr ** 2
     else:
-        a, b, var = h / live, hr / live_r, h / live ** 2 + hr / live_r ** 2
+        a, b, var = h / live, hr / live_r, v / live ** 2 + vr / live_r ** 2
     use = (h >= 10) & (hr >= 10)
-    ndf = int(use.sum())
-    if not ndf:
+    ndf = int(use.sum()) - int(shape)
+    if ndf < 1:
         return None
     chi2 = float(np.sum((a - b)[use] ** 2 / var[use]))
     return {"chi2": chi2, "ndf": ndf, "p": float(chi2_dist.sf(chi2, ndf))}
@@ -235,13 +278,13 @@ def _chi2(h, live, hr, live_r, shape=False):
 def compare(a, b):
     """A (summary) against the reference B: rate ratios and spectrum chi2 (per live second and shape only)."""
     out = {"rates": {}, "spectra": {}}
+    la, lb = a["live_seconds"], b["live_seconds"]
     for k in sorted(set(a["counts"]) & set(b["counts"])):
-        r, e = _ratio(a["counts"][k], a["live_seconds"], b["counts"][k], b["live_seconds"])
+        r, e = _ratio(a["counts"][k], a["variances"][k], la, b["counts"][k], b["variances"][k], lb)
         out["rates"][k] = {"ratio": r, "err": e, "a": a["counts"][k], "b": b["counts"][k]}
     for k in sorted(set(a["spectra"]) & set(b["spectra"])):
-        out["spectra"][k] = {"rate": _chi2(a["spectra"][k], a["live_seconds"], b["spectra"][k], b["live_seconds"]),
-                             "shape": _chi2(a["spectra"][k], a["live_seconds"], b["spectra"][k], b["live_seconds"],
-                                            shape=True)}
+        args = (a["spectra"][k], a["spectra_variances"][k], la, b["spectra"][k], b["spectra_variances"][k], lb)
+        out["spectra"][k] = {"rate": _chi2(*args), "shape": _chi2(*args, shape=True)}
     return out
 
 
@@ -274,20 +317,20 @@ def _draw(ax, ax_r, key, sums, labels):
     edges, xlabel, flows = _edges(key)
     ref = None
     for i, (s, lab) in enumerate(zip(sums, labels)):
-        h = np.asarray(s["spectra"][key], float)
-        h = h[1:-1] if flows else h                                  # drop under/overflow in the drawing
+        h, v = np.asarray(s["spectra"][key], float), np.asarray(s["spectra_variances"][key], float)
+        h, v = (h[1:-1], v[1:-1]) if flows else (h, v)              # drop under/overflow in the drawing
         e = np.array(edges, float)
         x = np.arange(len(h) + 1) if not flows else e
         y = h / s["live_seconds"]
         ax.stairs(y, x, color=COLORS[i % len(COLORS)], label=lab)
         if ref is None:
-            ref = h, s["live_seconds"]
+            ref = h, v, s["live_seconds"]
             continue
-        hr, lr = ref
+        hr, vr, lr = ref
         ok = (hr > 0) & (h > 0)
         c = 0.5 * (x[:-1] + x[1:])
         r = np.where(ok, (h / s["live_seconds"]) / np.where(ok, hr / lr, 1), np.nan)
-        err = r * np.sqrt(1 / np.maximum(h, 1) + 1 / np.maximum(hr, 1))
+        err = r * np.sqrt(v / np.maximum(h, 1) ** 2 + vr / np.maximum(hr, 1) ** 2)
         ax_r.errorbar(c, r, yerr=err, fmt=".", color=COLORS[i % len(COLORS)], ms=3)
     if any(np.asarray(x["spectra"][key]).sum() > 0 for x in sums):
         ax.set_yscale("log")
@@ -385,9 +428,15 @@ def run(inputs, outdir, gdml=None, pair=None, plot=None, trk_margin=0.0, **kw):
     built = {}
     for name, path in arms.items():
         arm = load_arm(path)
+        if built:
+            first_name, (first, _, _) = next(iter(built.items()))
+            if any(arm["world"][k] != first["world"][k] for k in SHARED):
+                raise ValueError(f"arm {name}: {_differ(arm['world'], first['world'], SHARED)} differ from arm "
+                                 f"{first_name}: the arms must share the world")
         events, muons = build(arm, crv_env, trk_env, trk_margin)
         built[name] = (arm, events, muons)
-        res["arms"][name] = {"generator": arm["generator"], "accepted": arm["accepted"],
+        res["arms"][name] = {"generator": arm["generator"], "device_float": arm["device_float"],
+                             "accepted": arm["accepted"],
                              "live_seconds": arm["live"], "shards": arm["shards"],
                              "type_names": arm["type_names"], "classes": class_fractions(events, muons, arm["live"])}
 

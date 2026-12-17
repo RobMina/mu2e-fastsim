@@ -70,9 +70,12 @@ def test_native_save_gen_and_reco(pipeline, monkeypatch, tmp_path):  # noqa: F81
     assert json.loads(str(G["receipt"]))["seed"] == 7
     assert R["bar_sectortype"].tolist() == [99, 99] and json.loads(str(R["type_names"])) == {"99": "EX"}
     assert len(R["cl_event"]) == 2 and len(R["p_ev"]) == 2      # one cluster and one pulse per chunk (fixture)
+    assert set(R["cl_event"].tolist()) <= set(G["ev"].tolist()) and set(R["p_ev"].tolist()) <= set(G["ev"].tolist())
+    assert str(R["device_float"]) in ("float32", "float64") and set(json.loads(str(R["tier1b"]))) == {
+        "set", "options", "library_sha256"}
 
 
-def write_arm(d, seed, rows, clusters, pulses, live, subrun=1):
+def write_arm(d, seed, rows, clusters, pulses, live, subrun=1, run_config="extracted_v04", device_float="float64"):
     """One shard: rows (event, pdg, px, py, pz); clusters [(event, type)]; pulses [(event, bar)]."""
     d.mkdir(parents=True, exist_ok=True)
     gen = frame(rows, subrun)
@@ -84,10 +87,10 @@ def write_arm(d, seed, rows, clusters, pulses, live, subrun=1):
             "cl_type": np.array([t for _, t in clusters], np.int64),
             "pulses": {"ev": np.array([key(e) for e, _ in pulses], np.int64),
                        "bar": np.array([b for _, b in pulses], np.int64)}}]
-    runchain._save_reco(d / f"s{seed}.reco.npz", out, n, "extracted_v04", extra={
+    runchain._save_reco(d / f"s{seed}.reco.npz", out, n, run_config, extra={
         "bar_sector": np.array([0, 1]), "bar_sectortype": np.array([2, 3]), "sector_names": np.asarray(["T1", "T2"]),
         "sector_type": np.array([2, 3]), "type_names": np.str_('{"2": "T1", "3": "T2"}'),
-        "live_seconds": np.float64(live)})
+        "live_seconds": np.float64(live), "device_float": np.str_(device_float)})
 
 
 def test_source_compare_synthetic(monkeypatch, tmp_path):
@@ -116,7 +119,11 @@ def test_source_compare_synthetic(monkeypatch, tmp_path):
     assert s["cry"]["spectra"]["mult_clusters_T1"].tolist() == [0, 1, 0, 0, 0]
     assert s["cry"]["spectra"]["mult_pulses_T1"].tolist()[:2] == [0, 1]
     r = res["pairs"][0]["result"]["rates"]["muons"]
-    assert r["ratio"] == pytest.approx((5 / 2.0) / (4 / 2.0)) and r["err"] == pytest.approx(r["ratio"] * np.sqrt(1 / 5 + 1 / 4))
+    # cry muons per event 1, 1, 2: variance 1 + 1 + 4 (the two-muon event counts once, squared); mu: 5 single muons
+    assert s["cry"]["variances"]["muons"] == 6 and s["mu"]["variances"]["muons"] == 5
+    assert r["ratio"] == pytest.approx((5 / 2.0) / (4 / 2.0)) and r["err"] == pytest.approx(
+        r["ratio"] * np.sqrt(5 / 5 ** 2 + 6 / 4 ** 2))
+    assert s["cry"]["variances"]["clusters_T1"] == 4 and s["cry"]["variances"]["pulses_T1"] == 4   # event 1: 2 each
     assert res["pairs"][1]["result"]["rates"]["muons"]["ratio"] == pytest.approx(2.5 / 0.5)
     out = tmp_path / "out"
     assert (out / "summary.md").exists() and json.loads((out / "source_compare.json").read_text())["pairs"]
@@ -136,9 +143,32 @@ def test_source_compare_refuses_inconsistent_shards(monkeypatch, tmp_path):
     env = (Envelope.box("CRSmother_CRV_T1", "crv", (-1, 0, -1), (1, 1, 1)),
            Envelope.box("TrackerMother", "trk", (5, 5, 5), (6, 6, 6)))
     monkeypatch.setattr(SC, "envelopes", lambda gdml: ([env[0]], env[1]))
-    SC.run([f"a={tmp_path / 'a'}"], str(tmp_path / "o"), gdml="g")
+    assert SC.run([f"a={tmp_path / 'a'}"], str(tmp_path / "o"), gdml="g")["arms"]["a"]["accepted"] == 1
     with pytest.raises(ValueError, match="repeat a seed"):
         SC.run([f"b={tmp_path / 'b'}"], str(tmp_path / "o"), gdml="g")
     write_arm(tmp_path / "c", 1, [(1, 13, *down)], [(9, 2)], [], 1.0)             # a cluster in an event with no rows
     with pytest.raises(ValueError, match="without generated rows"):
         SC.run([f"c={tmp_path / 'c'}"], str(tmp_path / "o"), gdml="g")
+    write_arm(tmp_path / "d", 1, [(1, 13, *down)], [], [], 1.0)
+    write_arm(tmp_path / "d", 2, [(1, 13, *down)], [], [], 1.0, device_float="float32")    # one arm, two floats
+    with pytest.raises(ValueError, match="device_float differ from the arm's first shard"):
+        SC.run([f"d={tmp_path / 'd'}"], str(tmp_path / "o"), gdml="g")
+    write_arm(tmp_path / "e", 1, [(1, 13, *down)], [], [], 1.0, run_config="other")
+    with pytest.raises(ValueError, match="run_config differ from arm a: the arms must share the world"):
+        SC.run([f"a={tmp_path / 'a'}", f"e={tmp_path / 'e'}"], str(tmp_path / "o"), gdml="g")
+
+
+def test_variances_and_chi2():
+    h, w2 = SC._hist(np.array([0.5, 0.5, 0.5, 0.5, 2.5]), np.array([0.0, 1.0, 2.0]), np.array([0, 0, 0, 1, 2]))
+    assert h.tolist() == [0, 4, 0, 1] and w2.tolist() == [0, 9 + 1, 0, 1]     # event 0: three entries in one bin
+    assert SC._ratio(4, 10, 1.0, 4, 4, 1.0) == (1.0, pytest.approx(np.sqrt(10 / 16 + 4 / 16)))
+    h, hr = np.array([100.0, 50.0, 5.0]), np.array([80.0, 50.0, 40.0])
+    rate = SC._chi2(h, h, 1.0, hr, hr, 2.0)                          # bin 3 has < 10 entries in h: left out
+    assert rate["ndf"] == 2 and rate["chi2"] == pytest.approx((100 - 40) ** 2 / 120 + (50 - 25) ** 2 / 62.5)
+    shape = SC._chi2(h, h, 1.0, hr, hr, 2.0, shape=True)
+    a, b = h[:2] / 155, hr[:2] / 170
+    var = h[:2] / 155 ** 2 + hr[:2] / 170 ** 2
+    assert shape["ndf"] == 1 and shape["chi2"] == pytest.approx(np.sum((a - b) ** 2 / var))
+    assert SC._chi2(h, 4 * h, 1.0, hr, hr, 2.0)["chi2"] < rate["chi2"]   # multi-entry events widen the errors
+    assert SC._chi2(np.array([20.0, 1.0]), np.array([20.0, 1.0]), 1.0, np.array([20.0, 1.0]),
+                    np.array([20.0, 1.0]), 1.0, shape=True) is None   # one usable bin: no shape degree of freedom

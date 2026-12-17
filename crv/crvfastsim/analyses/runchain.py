@@ -233,7 +233,7 @@ def _save_reco(path, outs, n_events, run_config, approximations=None, extra=None
     """Clusters (cl_*), their member pulses (mem_cl, mem_idx: pulse index in its event) and the pulses (p_ev, p_idx,
     p_bar, p_sipm, p_pe, p_time) of one runchain input, as an .npz (the validation input of the reco comparison), with
     the run's approximations record (JSON) when given. extra: further arrays to store (a native source's bar -> sector
-    maps and live time)."""
+    maps, live time, device float and tier-1b asset set)."""
     cl = {k: [] for k in ("cl_event", "cl_type", "cl_pe", "cl_start", "cl_end", "cl_avgtime")}
     mem = {k: [] for k in ("mem_cl", "mem_idx")}
     pul = {k: [] for k in ("ev", "idx", "bar", "sipm", "pe", "time")}
@@ -595,8 +595,12 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
     if save_reco:
         extra = None
         if native:
+            from mu2efastsim import precision as _dprec
+            t1b = {k: (spec.describe() or {}).get(k) for k in ("set", "options", "library_sha256")}
             extra = dict(_sector_maps(geom, ccfg, stype_name), live_seconds=np.float64(native_receipt["live_seconds"]),
-                         native_generator=np.str_(json.dumps(native_receipt, sort_keys=True, default=str)))
+                         native_generator=np.str_(json.dumps(native_receipt, sort_keys=True, default=str)),
+                         device_float=np.str_(_dprec.NAME),
+                         tier1b=np.str_(json.dumps(t1b, sort_keys=True, default=str)))
         _save_reco(save_reco, out_cl, n_gen, rc.name, approx, extra)
     if save_gen:
         _save_gen(save_gen, gen_parts, native_receipt)
