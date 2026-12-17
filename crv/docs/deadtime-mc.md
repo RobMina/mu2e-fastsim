@@ -94,6 +94,25 @@ records it. Coincidence finder: groups that overflow the largest JAX tier are re
 microbunch and sector type only (`fallback_pairs`; the finder is independent per sector type), with the vectorised
 PE filter and combination check (same result as the loop reference).
 
+## Resident route (`mixing.deadtime_resident`)
+
+`python -m mixing.deadtime_resident --pools MANIFEST.json --tracks TTRK.npz --bunches N --out OUT.json` runs the fast
+chain with the response on the device. It lives in `mixing` because it uses `mixing.device_crv`, and `crvfastsim`
+does not import `mixing`.
+
+It keeps fastmc's host steps unchanged: pools, intensity and donor draws, event timing (same random draws for the
+same seed and batch), the coincidence table, the track pairing and the ladder. Steps 4 and 5 change:
+
+- **Response.** Groups of 4 microbunches go through `device_crv`'s charges, digis and pulses. Each group is padded
+  to a row tier with explicit capacities (`mixing/deadtime_capacities/<rc>.json`). An overflow sends the group to
+  the next tier, or grows the top tier's buffers; it never reaches the outputs.
+- **Finder.** The host coincidence finder (`coinc_jax`, with the reflected-pulse flags where the finder model
+  ignores reflected pulses) builds fastmc's coincidence table from the pulses.
+
+The response draws come from JAX keys, not `onspill.run`'s NumPy generator: the same model on another random stream.
+Kernel A uses the size-stable binomial (`binomial="stable"`) with per-block charge buffers. Those buffers give the
+same pulses as the shared ones and are faster; `--binomial jax` selects the other stream of the same law.
+
 ## Per-design MC (`designmc`, `fastmc --designs`)
 
 A design that keeps the stock envelope (the steps were simulated in the stock counters) gets its deadtime from the

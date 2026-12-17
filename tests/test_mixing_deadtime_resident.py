@@ -1,0 +1,159 @@
+"""mixing.deadtime_resident on the tiny CRV setup of test_mixing_device_crv, in the device float of
+MU2EFS_DEVICE_FLOAT: the route's pulses against Adapter.apply with the same keys, tier promotion, the per-block
+buffer fallback, tier scaling, the shipped capacity file and the coincidence table."""
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+pytest.importorskip("mu2efastsim.testing")
+pytest.importorskip("crvfastsim")
+
+from mixing import deadtime_resident as R  # noqa: E402
+from mixing import device_crv as D  # noqa: E402
+from test_mixing_device_crv import capacity, setup, template, x64  # noqa: E402,F401
+
+# room for 4 microbunches of 2 steps each (the device tests' capacity() holds 2 events of 4 rows at most)
+ROOMY = dict(substeps=128, photons=1024, thermal=128, ct1=256, ct2=128, ct3=64, pixel_short=16, pixel_long_streams=16,
+             pixel_long_hits=64, charge_clusters=64, digis=64, reco_waveforms=64, coinc_hits=32, coinc_combinations=8)
+
+
+def env_of(setup):
+    geom, cond, cfg, counters, tabs, pmap = setup
+    return None, geom, counters, cond, cfg, tabs, pmap
+
+
+def mixed(n=6, per=2, seed=0):
+    """Steps of n microbunches, per steps each, sorted by event as fastmc.draw gives them, and their timing."""
+    rng = np.random.default_rng(seed)
+    ev = np.repeat(np.arange(n), per)
+    k = len(ev)
+    bar = rng.integers(0, 4, k)
+    steps = {name: np.zeros(k) for name in D.STEP_FLOATS}
+    t0 = 300. + rng.uniform(0., 400., k)
+    steps.update(event=ev, bar=bar, pdg=np.full(k, 13, np.int64), t0=t0, t1=t0 + 1., x0=bar * 30.,
+                 x1=bar * 30. + .1, pz0=np.full(k, 1000.), p1=np.full(k, 1000.), len=np.full(k, .1),
+                 edep=np.full(k, .5))
+    timing = SimpleNamespace(mc_pbtime=np.zeros(n), reco_pbtime=np.full(n, 10.), event_length=np.full(n, 1675.))
+    return steps, timing
+
+
+def apply_pulses(route, steps, timing, seed, rows, caps):
+    """The pulses of every group from Adapter.apply (its own key split and stage order) at the given capacities."""
+    _, geom, counters, cond, cfg, tabs, pmap = route.env
+    m = D.prepare(geom, cond, cfg, counters, dict(caps), tabs, pmap)
+    fn = jax.jit(m.apply)
+    ev = np.asarray(steps["event"])
+    n, u = len(timing.mc_pbtime), route.u
+    edges = np.searchsorted(ev, np.arange(0, n + u, u))
+    parts = []
+    for g, b0 in enumerate(range(0, n, u)):
+        col, tm = route.group(steps, timing, int(edges[g]), int(edges[g + 1]), b0, rows)
+        tables, err = jax.device_get(fn(col, tm, m.assets, jax.random.fold_in(jax.random.key(seed), b0)))
+        assert not any(bool(v) for v in err.values()), {k: bool(v) for k, v in err.items() if bool(v)}
+        p = tables["pulses"]
+        keep = np.asarray(p["mask"])
+        parts.append({c: (np.asarray(v)[keep] + b0 if c == "ev" else np.asarray(v)[keep])
+                      for c, v in p.items() if c != "mask"})
+    return {c: np.concatenate([q[c] for q in parts]) for c in parts[0]}
+
+
+def assert_same(got, ref):
+    assert got.keys() == ref.keys()
+    for c in ref:
+        np.testing.assert_array_equal(got[c], ref[c], err_msg=c)
+
+
+def test_route_pulses_equal_adapter_apply(setup):
+    """Every group's pulses equal Adapter.apply's with fold_in(key(seed), first microbunch); the last group is
+    padded to u microbunches."""
+    caps = capacity(**ROOMY)
+    route = R.Route(env_of(setup), {16: caps}, u=4)
+    steps, timing = mixed()
+    P = route.pulses(steps, timing, seed=7)
+    assert route.stats["groups"] == 2 and route.stats["promoted"] == route.stats["regrown"] == 0
+    assert len(P["ev"]) > 0 and set(np.unique(P["ev"])) <= set(range(6))
+    assert_same(P, apply_pulses(route, steps, timing, 7, 16, caps))
+
+
+def test_overflow_promotes_to_the_next_tier(setup):
+    """A group that overflows its tier runs again on the next one, with that tier's pulses."""
+    caps = capacity(**ROOMY)
+    steps, timing = mixed()
+    route = R.Route(env_of(setup), {8: {**caps, "substeps": 1}, 16: caps}, u=4)   # every group overflows
+    P = route.pulses(steps, timing, seed=7)
+    assert route.stats["promoted"] == 2 and route.stats["regrown"] == 0
+    assert_same(P, R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7))
+
+
+def test_block_buffer_overflow_falls_back_to_the_shared_buffer(setup):
+    """On the top tier a per-block arrival buffer that overflows falls back to the shared buffer (same pulses as
+    the shared buffer, the per-block arrival buffers being exact)."""
+    caps = capacity(**ROOMY)
+    nblocks = len(D.prepare(*[setup[i] for i in (0, 1, 2, 3)], dict(caps), setup[4], setup[5]).blocks)
+    steps, timing = mixed()
+    route = R.Route(env_of(setup), {16: {**caps, "photon_blocks": [1] * nblocks}}, u=4)
+    P = route.pulses(steps, timing, seed=7)
+    assert route.stats["regrown"] == 1 and "photon_blocks" not in route.tiers[16]
+    assert_same(P, R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7))
+
+
+def test_grow_and_new_tiers_without_compiling(setup):
+    caps = capacity(**ROOMY, binomial="stable")
+    route = R.Route(env_of(setup), {16: {**caps, "photon_blocks": [3, 4], "substep_blocks": [5, 6]}}, u=4)
+    assert route.tier_for(9) == 16 and route.stats["new_tiers"] == 0
+    rows = route.tier_for(17)
+    assert rows == R.ROWS_QUANTUM and list(route.tiers) == [16, rows] and route.stats["new_tiers"] == 1
+    new = route.tiers[rows]
+    assert "photon_blocks" not in new and "substep_blocks" not in new
+    for name in R.SCALE_ROWS:
+        assert new[name] == -(-caps[name] * rows // 16)
+    assert new["thermal"] == caps["thermal"] and new["binomial"] == "stable"
+    route.grow(16, ["crv_substeps", "crv_digis"])
+    assert "substep_blocks" not in route.tiers[16] and route.tiers[16]["photon_blocks"] == [3, 4]
+    assert route.tiers[16]["digis"] == 2 * caps["digis"] and route.tiers[16]["substeps"] == caps["substeps"]
+    route.grow(16, ["crv_substeps"])
+    assert route.tiers[16]["substeps"] == 2 * caps["substeps"]
+    with pytest.raises(RuntimeError, match="fatal"):
+        route.grow(16, ["crv_nonfinite"])
+    with pytest.raises(RuntimeError, match="no capacity"):
+        route.grow(16, ["crv_coinc_hits"])
+    with pytest.raises(ValueError, match="sorted by event"):
+        steps, timing = mixed()
+        route.pulses({k: v[::-1] for k, v in steps.items()}, timing, seed=1)
+
+
+def test_shipped_capacity_file():
+    path = R.capacity_file()
+    rc, u, tiers = R.load_capacities(path)
+    assert rc == R.DEFAULT_RC and u == 4 and list(tiers) == sorted(tiers) and len(tiers) >= 2
+    nblocks = {len(c["photon_blocks"]) for c in tiers.values()} | {len(c["substep_blocks"]) for c in tiers.values()}
+    assert len(nblocks) == 1
+    for rows, c in tiers.items():
+        assert rows % R.ROWS_QUANTUM == 0 and c["binomial"] == "stable"
+        assert all(1 <= b <= c["photons"] for b in c["photon_blocks"])
+        assert all(1 <= b <= c["substeps"] for b in c["substep_blocks"])
+        assert all(isinstance(b, int) for b in (*c["photon_blocks"], *c["substep_blocks"]))
+    _, _, jaxs = R.load_capacities(path, binomial="jax")
+    assert all(c["binomial"] == "jax" and "substep_blocks" not in c and "photon_blocks" in c for c in jaxs.values())
+    a = R._parser().parse_args(["--pools", "p.json", "--tracks", "t.npz", "--out", "o.json"])
+    assert a.rc == R.DEFAULT_RC and a.binomial is None and a.capacities is None
+    with pytest.raises(ValueError, match="is for run configuration"):
+        R.Route.from_file((SimpleNamespace(name="run2_v09"),) + (None,) * 6, path)
+
+
+def test_clusters_are_the_fastmc_table(setup):
+    """The host finder's clusters come back as fastmc's coincidence table (same columns as an empty one)."""
+    from crvfastsim.deadtime import fastmc as FM
+    route = R.Route(env_of(setup), {16: capacity(**ROOMY)}, u=4)
+    steps, timing = mixed()
+    P = route.pulses(steps, timing, seed=7)
+    table = route.clusters(P)
+    empty = FM.coinc_table([], setup[0])
+    assert table.keys() == empty.keys()
+    n = len(table["ev"])
+    assert all(len(v) == n for v in table.values())
+    assert set(np.unique(table["ev"])) <= set(np.unique(P["ev"]))
+    none = route.clusters({c: v[:0] for c, v in P.items()})
+    assert none.keys() == empty.keys() and len(none["ev"]) == 0
