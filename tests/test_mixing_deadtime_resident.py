@@ -122,6 +122,7 @@ def test_block_buffer_overflow_falls_back_to_the_shared_buffer(setup):
     P = route.pulses(steps, timing, seed=7)
     assert route.stats["regrown"] == 1 and "photon_blocks" not in route.tiers[16]
     assert route.stats["regrown_by"]["crv_photons"] == 1 and route.stats["promoted_by"] == {}
+    assert [e["rows"] for e in route.stats["compile_log"]] == [16, 16] and route.stats["compiles"] == 2
     assert_same(P, R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7))
 
 
@@ -220,9 +221,44 @@ def test_compile_cache_flag_turns_the_cache_on_before_anything_runs(monkeypatch,
     monkeypatch.setattr(FM, "_pools_from_manifest", stop)
     args = ["--pools", str(tmp_path / "p.json"), "--tracks", str(tmp_path / "t.npz"), "--out", str(tmp_path / "o")]
     with pytest.raises(RuntimeError, match="stop here"):
-        R.main(args + ["--compile-cache", str(tmp_path / "cache")])
+        R.main([*args, "--compile-cache", str(tmp_path / "cache")])
     assert calls == [("enable", str(tmp_path / "cache")), ("pools", tmp_path / "p.json")]
     calls.clear()
     with pytest.raises(RuntimeError, match="stop here"):
         R.main(args)
     assert calls == [("pools", tmp_path / "p.json")]
+
+
+AOT_PROBE = """
+import json, sys
+import jax, jax.numpy as jnp
+from crvfastsim import compile_cache
+from mixing import deadtime_resident as R
+compile_cache.enable(sys.argv[1])
+jax.monitoring.register_event_listener(R._on_event)
+f = lambda x: jnp.cos(x) * 2.0 + x.sum()
+x = jnp.arange(19.0)
+seen = []
+for _ in range(2):
+    before = R._cache_hits[0]
+    jax.jit(f).lower(x).compile()          # a fresh lowering each time: the second one reads the disk cache
+    seen.append(R._cache_hits[0] - before)
+print(json.dumps(seen))
+"""
+
+
+def test_an_ahead_of_time_compile_reads_the_persistent_cache(tmp_path):
+    """The route's AOT compile (lower().compile()) goes through the persistent cache and JAX still reports a hit
+    with the event the route counts (a guard against a renamed event in a later JAX)."""
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(R.__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")])}
+    env.pop("JAX_COMPILATION_CACHE_DIR", None)
+    out = subprocess.run([sys.executable, "-c", AOT_PROBE, str(tmp_path / "cache")], check=True, capture_output=True,
+                         text=True, env=env, cwd=root).stdout.strip().splitlines()[-1]
+    first, second = json.loads(out)
+    assert first == 0 and second >= 1 and any((tmp_path / "cache").iterdir())

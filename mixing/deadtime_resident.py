@@ -16,10 +16,12 @@ Capacities: ``deadtime_capacities/<run configuration>.json`` gives the row tiers
 flagged buffers grow (a per-block charge buffer falls back to the shared one first) and the tier recompiles. A group
 larger than the top tier gets a new tier scaled from the top one. Outputs never carry an overflowed buffer.
 
-Compile cache: ``--compile-cache DIR`` turns on JAX's persistent compilation cache (``crvfastsim.compile_cache``):
-a later run with the same tiers, capacities, device and JAX reads the executables instead of compiling them. Outputs
-are unchanged. ``route_stats.compile_log`` gives each program's preparation and compile times and whether the
-executable came from the cache.
+Compile cache: ``--compile-cache DIR`` turns on JAX's persistent compilation cache (``crvfastsim.compile_cache``;
+``JAX_COMPILATION_CACHE_DIR`` does too, for compiles over JAX's one-second threshold). A later run with the same
+tiers, capacities, device precision, device, JAX/jaxlib and XLA flags reads the executables instead of compiling
+them: the same executables, so the same outputs as the run that wrote them. The report records the cache settings
+(``compile_cache``); ``route_stats.compile_log`` gives each program's preparation (``DC.prepare``, the dummy group,
+the first copy of the assets) and compile times and whether the executable came from the cache.
 
 Random streams: the response draws come from JAX keys (``fold_in(key(seed), first microbunch of the group)``), not
 the NumPy generator of ``onspill.run``: same model, another stream. The capacity files select kernel A's
@@ -157,8 +159,9 @@ class Route:
                 return p, {**eq, **ed, **ep, "crv_nonfinite": bad}
             col, tm = self.group({c: np.zeros(0) for c in (*DC.STEP_FLOATS, "t0", "t1", "bar", "pdg", "event")},
                                  _Timing(np.zeros(self.u), np.zeros(self.u), np.ones(self.u)), 0, 0, 0, rows)
+            key = jax.random.key(0)                   # before the hit count: its own small compile is not the tier's
             t1, hits = time.perf_counter(), _cache_hits[0]
-            compiled = jax.jit(run).lower(col, tm, assets, jax.random.key(0)).compile()
+            compiled = jax.jit(run).lower(col, tm, assets, key).compile()
             t2, hit = time.perf_counter(), _cache_hits[0] > hits
             self._programs[rows] = (m, assets, compiled)
             self.stats["compiles"] += 1
@@ -355,10 +358,9 @@ def main(argv=None):
     from crvfastsim import onspill, runconfig
     from crvfastsim.deadtime import fastmc as FM
     a = _parser().parse_args(argv)
-    cache_dir = None
+    from crvfastsim import compile_cache
     if a.compile_cache:
-        from crvfastsim import compile_cache
-        cache_dir = compile_cache.enable(a.compile_cache)    # before the first kernel compiles
+        compile_cache.enable(a.compile_cache)    # before the first JAX compile
     precision = FM._precision()
     fdt = np.dtype(precision.NAME).type
     approx = FM.Approximations(pool_mode=a.pool_mode, thermal_noise=not a.no_thermal,
@@ -403,7 +405,8 @@ def main(argv=None):
                                            np.random.default_rng([a.seed, 2]), counters, approx, fdt)
     inten, mult = np.concatenate(inten_all), np.concatenate(mult_all)
     rep = dict(route="resident", bunches=a.bunches, batch=a.batch, rc=a.rc, precision=precision.NAME,
-               approximations=dataclasses.asdict(approx), seed=a.seed, compile_cache=cache_dir,
+               approximations=dataclasses.asdict(approx), seed=a.seed,
+               compile_cache=compile_cache.describe(),   # also a cache set by JAX_COMPILATION_CACHE_DIR
                capacities=str(path), u=u,
                binomial=sorted({c.get("binomial", "jax") for c in route.tiers.values()}),
                steps=n_steps, steps_per_bunch=n_steps / a.bunches,
