@@ -812,7 +812,10 @@ def test_stable_binomial_substep_blocks_match_shared_buffers(setup):
     assert not any(bool(v) for v in err0.values()) and not any(bool(v) for v in err1.values()), (err0, err1)
     for a, b in zip(jax.tree_util.tree_leaves(out0), jax.tree_util.tree_leaves(out1)):
         np.testing.assert_array_equal(a, b)
-    default = adapter(setup, capacity())
-    qd, _ = run(_charges_report(default), collection, timing, default.assets, kq)
+    default = adapter(setup, capacity(photons=256))
+    qd, ed = run(_charges_report(default), collection, timing, default.assets, kq)
+    assert not any(ed.values()), ed
     nd = int(qd["mask"].sum())
-    assert nd != n or not np.array_equal(np.asarray(qd["charge"][:n]), np.asarray(q0["charge"][:n]))
+    # every fired charge carries the same per-PE value: the streams differ in what was drawn (times, photons)
+    assert nd != n or not all(np.array_equal(np.asarray(qd[name][:n]), np.asarray(q0[name][:n]))
+                              for name in ("time", "photon"))
