@@ -9,23 +9,29 @@ name: tests
 # the @pytest.mark.weekly validations of the core suite (--runweekly -m weekly). The nightly float32 schedule (and a
 # manual run with device_float float32) runs the suites with MU2EFS_DEVICE_FLOAT=float32, the production precision of
 # the device code; every other run is float64. Tiers: .github/ci_tier.sh.
-# JAX's persistent compilation cache is kept per suite and tier (pr, slow, weekly): restored from main's last run of
-# the same tier (else of any tier; else, after a change of core/ci/requirements.txt such as a pin bump, of the same
-# month; else, for a new shard, of its unsharded suite) and saved by runs on main, so the nightly keeps the programs of
-# the slow tests. JAX keys each entry by program, compile options and jax/jaxlib version, so an older cache only
-# supplies the programs that are still valid.
-# After a save, older caches of the same suite and tier are deleted (.github/jax_cache_prune.sh) to stay in the budget.
-# pytest runs on the runner's 4 cores with pytest-xdist (-n 4; beam: 2): --dist worksteal (idle workers take queued tests from
-# busy ones), or loadfile (one file per worker) where a file's module fixtures are costly (crv, calo; crv's --runslow
-# tier uses worksteal, since there one file, test_lookupgen.py, would hold one worker for ~30 min). The longest
+# JAX's persistent compilation cache is kept per suite (or shard) and tier (pr, slow, weekly, f32-*), keyed
+# jax2-<cache>-<tier>-<requirements hash>-<sha>: restored from main's last run of the same tier and requirements (else
+# of the same tier after a pin bump; else of the companion tier of the same float, pr <-> slow, the --runslow cache
+# holding every per-PR program; else, for a new shard, of its unsharded suite) and saved by runs on main. JAX keys each
+# entry by program, compile options and jax/jaxlib version, so an older cache only supplies the programs still valid.
+# Before a save, the entries this run neither read nor wrote are deleted (the restored files are dated 1970, so the
+# first read of each updates its access time), so a saved cache holds exactly its suite's programs and does not grow
+# with every pin bump; after a save, older caches of the same suite and tier are deleted (.github/jax_cache_prune.sh)
+# to stay in the repository's 10 GB budget. A manual run with jax_cache false starts cold and saves nothing (the
+# cold-cache time of each job); a manual run with jax_cache true on a branch saves into that branch's cache scope, so
+# the next manual run there measures the warm time (main never restores a branch's caches).
+# pytest runs on the runner's 4 cores with pytest-xdist (-n 4; beam --runslow: 2): --dist worksteal (idle workers take
+# queued tests from busy ones), or loadfile (one file per worker) where a file's module fixtures are costly (crv; its
+# --runslow tier uses worksteal, since there one file, test_lookupgen.py, would hold one worker for ~30 min; calo moved
+# to worksteal when test_device_chain.py alone held one worker for 16 min with a cold cache). The longest
 # suites, umbrella, crv and beam, are split by test file into two jobs each, "suite (<suite> 1/2)" and
 # "suite (<suite> 2/2)" (.github/ci_shard.py: every test file runs in exactly one shard, balanced by
 # .github/ci_shard_weights.json), each shard with its own compilation cache; the --runslow tier has its own weights.
 # beam is split so that its two heaviest device test files (test_tsdevice.py, test_ptgt_chain_jax.py) do not share one
-# runner, and its shards run two pytest workers (matrix "workers"; four elsewhere): with four, one beam shard of the
-# --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped, workers at 6.6/4.6/2.1/2.0 GB) and the runner
-# was shut down. The pytest step logs the runner's memory once a minute ("[mem]" lines), so a runner that is lost
-# mid-run ("lost communication with the server") leaves its last memory reading in the log.
+# runner, and its --runslow shards run two pytest workers (matrix "workers_slow"; four elsewhere): with four, one beam
+# shard of the --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped, workers at 6.6/4.6/2.1/2.0 GB)
+# and the runner was shut down. The pytest step logs the runner's memory once a minute ("[mem]" lines), so a runner that
+# is lost mid-run ("lost communication with the server") leaves its last memory reading in the log.
 on:
   pull_request:
   push:
@@ -49,6 +55,10 @@ on:
         type: choice
         options: [float64, float32]
         default: float64
+      jax_cache:
+        description: "restore the JAX compilation cache (false: every job compiles cold, nothing is saved)"
+        type: boolean
+        default: true
 permissions:
   contents: read
 # A pull request or a push to main cancels the older run of its own group. Scheduled and manual runs have their own
@@ -101,14 +111,14 @@ jobs:
             deps: '^(beam|core|calo)(/|$)'
             shard: 1/2
             cache: beam-s1
-            workers: 2           # four workers filled the runner's 16 GB (see the header)
+            workers_slow: 2      # --runslow: four workers filled the runner's 16 GB (see the header)
           - suite: beam
             dir: beam
             path: beam:core:calo
             deps: '^(beam|core|calo)(/|$)'
             shard: 2/2
             cache: beam-s2
-            workers: 2
+            workers_slow: 2
           - suite: umbrella
             dir: .
             path: beam:core:tracker:crv:cosmic
@@ -125,7 +135,6 @@ jobs:
             dir: calo
             path: calo:beam:core
             deps: '^(calo|core|beam)(/|$)'
-            dist: loadfile
           - suite: cosmic
             dir: cosmic
             path: cosmic:core
@@ -170,20 +179,32 @@ jobs:
       - name: MCP packages (mcp suite)
         if: matrix.suite == 'mcp' && steps.tier.outputs.run == 'true'
         run: python -m pip install -q -r fastsim-mcp/ci/requirements.txt
-      - name: Cache key month
-        id: month
-        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
-      - name: Restore the JAX compilation cache
+      - name: Cache key
+        id: key
         if: steps.tier.outputs.run == 'true'
+        env:
+          TIER: ${{ steps.tier.outputs.tier }}
+        run: |
+          case "$TIER" in pr) alt=slow ;; slow) alt=pr ;; f32-pr) alt=f32-slow ;; f32-slow) alt=f32-pr ;; *) alt=pr ;; esac
+          echo "prefix=jax2-$CACHE-$TIER-${{ hashFiles('core/ci/requirements.txt') }}-" >> "$GITHUB_OUTPUT"
+          echo "alt=$alt" >> "$GITHUB_OUTPUT"
+      - name: Restore the JAX compilation cache
+        if: steps.tier.outputs.run == 'true' && (github.event_name != 'workflow_dispatch' || inputs.jax_cache)
         uses: actions/cache/restore@v4
         with:
           path: .jax-cache
-          key: jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-${{ github.sha }}
+          key: ${{ steps.key.outputs.prefix }}${{ github.sha }}
           restore-keys: |
-            jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-
-            jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-
-            jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-
-            jax-${{ matrix.suite }}-${{ steps.month.outputs.month }}-
+            ${{ steps.key.outputs.prefix }}
+            jax2-${{ env.CACHE }}-${{ steps.tier.outputs.tier }}-
+            jax2-${{ env.CACHE }}-${{ steps.key.outputs.alt }}-
+            jax2-${{ matrix.suite }}-${{ steps.tier.outputs.tier }}-
+      - name: Date the restored cache entries 1970 (a read this run then updates their access time)
+        if: steps.tier.outputs.run == 'true'
+        run: |
+          mkdir -p .jax-cache
+          find .jax-cache -type f -exec touch -d @0 {} +
+          touch "$RUNNER_TEMP/jax-cache-start"
       - name: Install beam as a package
         if: matrix.suite == 'beam' && steps.tier.outputs.run == 'true'
         run: |
@@ -214,11 +235,13 @@ jobs:
             python $shard --check "${{ matrix.shard }}"
             tests=$(python $shard "${{ matrix.shard }}")
           fi
-          dist=${{ matrix.dist || 'worksteal' }}
+          dist=${{ matrix.dist || 'worksteal' }}; workers=${{ matrix.workers || 4 }}
           case "${{ steps.tier.outputs.tier }}" in
-            slow|f32-slow) dist=${{ matrix.dist_slow || matrix.dist || 'worksteal' }} ;;
+            slow|f32-slow)
+              dist=${{ matrix.dist_slow || matrix.dist || 'worksteal' }}
+              workers=${{ matrix.workers_slow || matrix.workers || 4 }} ;;
           esac
-          python -m pytest -q -p no:cacheprovider -n ${{ matrix.workers || 4 }} --dist $dist --durations=15 \
+          python -m pytest -q -p no:cacheprovider -n $workers --dist $dist --durations=15 \
             --junitxml="$RUNNER_TEMP/junit/${{ env.CACHE }}.xml" -o junit_family=xunit1 ${{ steps.tier.outputs.args }} $tests
           if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/2' }}" = 1/2 ]; then
             python -m pytest -q -p no:cacheprovider container/tests
@@ -232,19 +255,34 @@ jobs:
           path: ${{ runner.temp }}/junit/
           retention-days: 14
           if-no-files-found: ignore
-      - name: Save the JAX compilation cache (main only)
-        if: steps.tier.outputs.run == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      - name: JAX cache entries used, unused, new and largest; unused ones dropped before a save
+        if: always() && steps.tier.outputs.run == 'true'
+        continue-on-error: true
+        run: |
+          total=$(find .jax-cache -type f | wc -l)
+          new=$(find .jax-cache -type f -newer "$RUNNER_TEMP/jax-cache-start" | wc -l)
+          unused=$(find .jax-cache -type f ! -anewer "$RUNNER_TEMP/jax-cache-start" | wc -l)
+          echo "[jax-cache] files $total, size $(du -sm .jax-cache | cut -f1) MB; new $new; restored and read" \
+               "$((total - new - unused)); restored and unused $unused ($(find .jax-cache -type f ! -anewer \
+               "$RUNNER_TEMP/jax-cache-start" -printf '%s\n' | awk '{s += $1} END {printf "%d", s / 1048576}') MB)"
+          find .jax-cache -type f -printf '%s %f\n' | sort -rn | head -5 | awk '{printf "[jax-cache] %6.1f MB %s\n", $1 / 1048576, $2}'
+          find .jax-cache -type f ! -anewer "$RUNNER_TEMP/jax-cache-start" -delete
+          echo "[jax-cache] kept $(find .jax-cache -type f | wc -l) files, $(du -sm .jax-cache | cut -f1) MB"
+      - name: Save the JAX compilation cache (main; and manual runs, in their branch's cache scope)
+        if: >-
+          steps.tier.outputs.run == 'true' && (github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+          || github.event_name == 'workflow_dispatch') && (github.event_name != 'workflow_dispatch' || inputs.jax_cache)
         uses: actions/cache/save@v4
         with:
           path: .jax-cache
-          key: jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-${{ github.sha }}
+          key: ${{ steps.key.outputs.prefix }}${{ github.sha }}
       - name: Prune older JAX caches of this suite and tier (main only; elsewhere list them)
         if: steps.tier.outputs.run == 'true'
         continue-on-error: true    # a failed prune never fails the suite
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'delete' || 'list' }}
-        run: bash .github/jax_cache_prune.sh "${{ env.CACHE }}" "${{ steps.tier.outputs.tier }}" "jax-${{ env.CACHE }}-${{ steps.month.outputs.month }}-${{ hashFiles('core/ci/requirements.txt') }}-${{ steps.tier.outputs.tier }}-${{ github.sha }}" "$MODE"
+        run: bash .github/jax_cache_prune.sh "$CACHE" "${{ steps.tier.outputs.tier }}" "${{ steps.key.outputs.prefix }}${{ github.sha }}" "$MODE"
   nojax:
     name: no JAX (${{ matrix.suite }})
     runs-on: ubuntu-24.04
