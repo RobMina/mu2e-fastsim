@@ -118,3 +118,10 @@ resolution/streaming, not detector input bindings or tmpfs cleanup. Its native
 receipts and exposure rates are result metadata; existing metric meanings and
 board measurement identity are unchanged. Capability descriptors advertise
 implementation support, not physics certification or a live rollout.
+
+`gen_set=6` selects single cosmic muons generated on the GPU (`runchain --gen cosmicmu`,
+`mu2efastsim.cosmic_mu`, the EcoMug sea-level flux) with the same admission, seeds, subruns,
+geometry pin and cleanup as set 5. One muon per event: no CRY showers, so its rates are not
+CRY rates. Its receipts name generator `jax-cosmicmu-ecomug` and merge only with receipts of
+the same generator configuration (the batch size is not part of it); `results` refuses a
+shard whose receipt names another generator.
