@@ -3,4 +3,6 @@
 # (.github/ci_tier.sh).
 # CE chain, flash navigator and TS device transport
 ^beamfastsim/(cechain|cechain_jax|flash_navigator_jax|tsdevice)\.py$
+# the TS device test file holds @pytest.mark.slow tests (lane layout, float32 energy-loss option): an edit to it runs them
+^tests/test_tsdevice\.py$
 ^ci/runslow
