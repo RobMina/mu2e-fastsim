@@ -401,7 +401,7 @@ class ChordForward:
         fixed = {k: {c: jnp.asarray(v) for c, v in ca["fixed"][k].items()} for k in keys}
         val, jac = fn(jnp.asarray(local, self.dtype), fixed, jnp.asarray(ca["t_ref"], self.dtype),
                       jnp.asarray(ca["slots"][:, 1]))
-        val = np.asarray(val, np.float64)
+        val = np.array(val, np.float64)            # a writable copy (np.asarray of a device array is read-only)
         val[:, 1] += ca["t_ref"]
         return val, np.asarray(jac, np.float64)
 
