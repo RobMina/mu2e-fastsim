@@ -23,7 +23,7 @@ CONFIG = CosmicConfig(reference_mm=(0.0, 20000.0, 0.0), target_min_mm=TARGET[0],
 
 @pytest.fixture(scope="module")
 def sample():
-    src = CMU.CosmicMuSource(CONFIG, seed=7, batch=1 << 16)
+    src = CMU.CosmicMuSource(CONFIG, seed=7, batch=1 << 16, require_gpu=False)
     first = src.generate(20000, subrun=3)
     second = src.generate(30000, subrun=3, first_event=20001)
     return src, first, second
@@ -38,7 +38,7 @@ def test_rows_follow_the_stock_contract(sample):
         assert gen[c].dtype == np.int32
     p = np.sqrt(gen.px ** 2 + gen.py ** 2 + gen.pz ** 2)
     rtol = 1e-5 if F32 else 1e-12
-    assert np.allclose(gen.e ** 2 - p ** 2, MASS[13] ** 2, rtol=rtol * 1e3, atol=rtol * gen.e.max() ** 2)
+    assert np.all(np.abs(gen.e - np.sqrt(p ** 2 + MASS[13] ** 2)) <= rtol * gen.e)
     assert np.all(gen.e - MASS[13] >= CONFIG.min_ke_mev * (1 - rtol)) and np.all(gen.py <= 0)
     assert np.all((gen.t >= CONFIG.offset_ns[0]) & (gen.t <= CONFIG.offset_ns[1]))
     frac = np.mean(gen.pdg == -13)
@@ -78,8 +78,8 @@ def test_live_time_matches_the_target_crossing_rate(sample):
 
 
 def test_batch_independent():
-    a = CMU.CosmicMuSource(CONFIG, seed=11, batch=4096).generate(3000)[0].to_numpy()
-    b = CMU.CosmicMuSource(CONFIG, seed=11, batch=1000).generate(3000)[0].to_numpy()
+    a = CMU.CosmicMuSource(CONFIG, seed=11, batch=4096, require_gpu=False).generate(3000)[0].to_numpy()
+    b = CMU.CosmicMuSource(CONFIG, seed=11, batch=1000, require_gpu=False).generate(3000)[0].to_numpy()
     if not F32:     # the same muons; XLA may round the last bit differently for another batch shape
         assert np.array_equal(a[:, :6], b[:, :6]) and np.allclose(a[:, 6:], b[:, 6:], rtol=1e-12, atol=1e-9)
     else:      # float32: a shape-dependent rounding may flip an acceptance at the edge and shift later rows
@@ -115,10 +115,18 @@ def test_receipts_merge_and_refuse_mixing(sample):
     with pytest.raises(ValueError, match="incompatible"):
         merge_receipts([_record(1, 1, receipt), {"generated_events": cry["accepted_events"],
                                                  "live_seconds": cry["live_seconds"], "native_generator": cry}])
+    other_batch = _record(2, 2, dict(receipt, batch=4096))         # batch is provenance, not part of the signature
+    assert merge_receipts([_record(1, 1, receipt), other_batch])["generator"] == COSMICMU_GENERATOR
     bad = _record(1, 1, receipt)
     del bad["native_generator"]["flux"]
     with pytest.raises(ValueError, match="incomplete"):
         merge_receipts([bad])
+
+
+def test_bad_cut_refused():
+    import dataclasses
+    with pytest.raises(ValueError, match="kinetic-energy cut"):
+        CMU.generator(dataclasses.replace(CONFIG, min_ke_mev=0.0))
 
 
 def test_runchain_admits_cosmicmu():

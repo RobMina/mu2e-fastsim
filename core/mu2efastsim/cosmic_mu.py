@@ -12,7 +12,9 @@ cry_device.DeviceCosmicSource).
 What differs from CRY: one muon per event (no shower partners, no other species); the sea-level flux of the paper's
 eq. 2 (no latitude, altitude or date); momenta from the kinetic-energy cut up to 1000 GeV/c, every muon kept (no
 over-energy carry); t is the CosmicTimeOffset alone (one uniform per event in the device float; a single muon has no
-shower delay); genid 5 (Mu2e GenId "cosmic"). Live time: muons cross the dome at the generator's absolute rate R (Hz,
+shower delay); genid 5 (Mu2e GenId "cosmic"); no counterpart of CRY's 300 m sub-box, so near-horizontal muons are
+generated wherever the dome sees them. Like device CRY it requires the GPU backend by default (require_gpu=False for
+tests and CPU runs). Live time: muons cross the dome at the generator's absolute rate R (Hz,
 from eq. 2), so the clock of the muon with global generated index g is (g + 1) / R, a float64 on the host (the
 expected arrival time; no Poisson spread). horizontal_rate rescales the flux to a measured rate (Hz through a
 horizontal 1 m^2 plane over 0-90 degrees and 0.01-1000 GeV/c; cosmicmu.reference_rate() is eq. 2's own).
@@ -58,7 +60,11 @@ def dome(config):
 
 
 def p_min(config):
-    """GeV/c at the CosmicConfig kinetic-energy cut."""
+    """GeV/c at the CosmicConfig kinetic-energy cut (positive; eq. 2 holds above 0.040 GeV/c, about 7.3 MeV, and is an
+    extrapolation below)."""
+    if not config.min_ke_mev > 0:
+        raise ValueError("cosmicmu needs a positive kinetic-energy cut (CosmicConfig.min_ke_mev): the flux of eq. 2 "
+                         "diverges in ln p towards p = 0")
     m = MASS[13]
     return math.sqrt((config.min_ke_mev + m) ** 2 - m * m) / 1000.0
 
@@ -101,7 +107,7 @@ def batch_rows(gen, cfg, seed, first, n, dt):
 class CosmicMuSource:
     """Device-generated single muons with the CosmicSource generate() contract (gen rows, subruns, receipt)."""
 
-    def __init__(self, config, seed=1, *, batch=1 << 20, horizontal_rate=None, require_gpu=False):
+    def __init__(self, config, seed=1, *, batch=1 << 20, horizontal_rate=None, require_gpu=True):
         if type(seed) is not int or not 0 <= seed < 2**64:
             raise ValueError("seed must be uint64")
         if type(batch) is not int or not 1 <= batch <= 1 << 26:

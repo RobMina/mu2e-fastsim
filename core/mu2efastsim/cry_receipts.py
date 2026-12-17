@@ -46,9 +46,9 @@ def merge_receipts(records):
             raise ValueError("native generator merge: invalid count, seed or live exposure")
         if receipt["generator"] == COSMICMU_GENERATOR:
             current = {k: receipt.get(k) for k in ("generator", "cosmic_config", "cosmic_time_offset", "flux",
-                                                  "generation_surface", "batch", "rng", "dtype")}
+                                                  "generation_surface", "rng", "dtype")}   # batch: muons do not depend on it
             complete = (isinstance(current["flux"], str) and isinstance(current["generation_surface"], dict)
-                        and _integer(current["batch"], 1, 2**26))
+                        and _integer(receipt.get("batch"), 1, 2**26))
         else:
             current = {k: receipt.get(k) for k in ("generator", "cosmic_config", "cosmic_time_offset",
                                                   "stock_overenergy_accumulation", "raw_batch_size", "sampling", "rng",

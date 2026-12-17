@@ -31,6 +31,8 @@ def cmd_muons(a):
     cols = ["pdg", "x", "y", "z", "px", "py", "pz"]
     if a.run is not None and not a.device_cry:
         raise SystemExit("--run sets the run of a --device-cry sample")
+    if a.source != "cry" and not a.device_cry:
+        raise SystemExit("--source cosmicmu generates on the device: give --device-cry <preset> (its target box and cuts)")
     if a.device_cry:                                 # CRY and the overburden on the device, no gen tables
         from . import device_sample
         if a.gen or not a.world or not a.events:

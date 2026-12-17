@@ -140,7 +140,7 @@ def build_parser():
                             help="generator backend. auto (default): the gen tables given as inputs; without inputs (or the "
                                  "placeholder 'native') device CRY with --jax. native = CPU CRY, device = JAX CRY, "
                                  "cosmicmu = single muons (EcoMug method, hepsimkernels.cosmicmu) on the device")
-            sp.add_argument("--gen-events", type=int, default=None, help="accepted native CRY events (required with --gen native)")
+            sp.add_argument("--gen-events", type=int, default=None, help="accepted generated events (required with --gen native, device or cosmicmu)")
             sp.add_argument("--gen-seed", type=int, default=None, help="native CRY seed (default --seed; independent chain RNG)")
             sp.add_argument("--gen-subrun", type=int, default=1, help="native event subrun (default 1)")
             sp.add_argument("--gen-chunk", type=int, default=50000,

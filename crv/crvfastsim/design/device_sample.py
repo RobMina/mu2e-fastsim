@@ -143,7 +143,7 @@ def build(preset, gdml, counters, events, seed, *, chunk=200_000, proxy=F.PROXY,
                              transport_group=ew.device().group if backend == "jax" else None, world=world, code=_code(),
                              concrete_substituted=ew.device().substituted if backend == "jax" else None, precision=dprec.provenance(),
                              setup_s=setup_s, generation_s=gen_s, transport_s=tr_s,
-                             cry={k: receipt[k] for k in keep if k in receipt})
+                             cry={k: receipt[k] for k in keep if k in receipt})   # the source's receipt (CRY or cosmicmu)
     return out
 
 
@@ -233,14 +233,15 @@ def subset(path, chunks, out):
     return m
 
 
-_SAME = ("preset", "chunk", "transport", "transport_batch", "concrete_substituted", "world", "code")
-_SAME_CRY = ("cosmic_config", "sampling")
+_SAME = ("preset", "source", "chunk", "transport", "transport_batch", "concrete_substituted", "world", "code")
+_SAME_CRY = ("generator", "cosmic_config", "sampling", "flux", "generation_surface")
+_DEFAULTS = {"source": "cry"}           # shards built before the source was recorded are CRY
 
 
 def _signature(z, prov):
     """What shards of one sample must share. Keys a shard's provenance lacks (world, code: shards built before they
     were recorded) compare as None, so they match only shards that lack them too."""
-    return dict({k: prov.get(k) for k in _SAME}, **{k: prov.get("cry", {}).get(k) for k in _SAME_CRY},
+    return dict({k: prov.get(k, _DEFAULTS.get(k)) for k in _SAME}, **{k: prov.get("cry", {}).get(k) for k in _SAME_CRY},
                 proxy=str(z["proxy"]), states=str(z["states"]), y_plane=float(z["y_plane"]),
                 device_float=prov.get("precision", {}).get("device_float"),
                 counts=sorted(k for k in z if k.startswith("n_")))
