@@ -17,10 +17,13 @@ name: tests
 # After a save, older caches of the same suite and tier are deleted (.github/jax_cache_prune.sh) to stay in the budget.
 # pytest runs on the runner's 4 cores with pytest-xdist (-n 4): --dist worksteal (idle workers take queued tests from
 # busy ones), or loadfile (one file per worker) where a file's module fixtures are costly (crv, calo; crv's --runslow
-# tier uses worksteal, since there one file, test_lookupgen.py, would hold one worker for ~30 min). The two longest
-# suites, umbrella and crv, are split by test file into two jobs each, "suite (<suite> 1/2)" and "suite (<suite> 2/2)"
-# (.github/ci_shard.py: every test file runs in exactly one shard, balanced by .github/ci_shard_weights.json), each
-# shard with its own compilation cache; the --runslow tier has its own weights.
+# tier uses worksteal, since there one file, test_lookupgen.py, would hold one worker for ~30 min). The longest
+# suites, umbrella, crv and beam, are split by test file into two jobs each, "suite (<suite> 1/2)" and
+# "suite (<suite> 2/2)" (.github/ci_shard.py: every test file runs in exactly one shard, balanced by
+# .github/ci_shard_weights.json), each shard with its own compilation cache; the --runslow tier has its own weights.
+# beam is split so that its two heaviest device test files (test_tsdevice.py, test_ptgt_chain_jax.py) do not share one
+# runner's 16 GB. The pytest step logs the runner's memory once a minute ("[mem]" lines), so a runner that is lost
+# mid-run ("lost communication with the server") leaves its last memory reading in the log.
 on:
   pull_request:
   push:
@@ -94,6 +97,14 @@ jobs:
             dir: beam
             path: beam:core:calo           # beamfastsim.edepana draws calorimeter showers (calofastsim)
             deps: '^(beam|core|calo)(/|$)'
+            shard: 1/2
+            cache: beam-s1
+          - suite: beam
+            dir: beam
+            path: beam:core:calo
+            deps: '^(beam|core|calo)(/|$)'
+            shard: 2/2
+            cache: beam-s2
           - suite: umbrella
             dir: .
             path: beam:core:tracker:crv:cosmic
@@ -184,6 +195,13 @@ jobs:
         run: |
           export PYTHONPATH=$(echo "${{ matrix.path }}" | tr ':' '\n' | sed "s#^#$GITHUB_WORKSPACE/#" | paste -sd:)
           export MU2EFS_DEVICE_FLOAT=${{ steps.tier.outputs.float }}
+          # memory once a minute: used/total, swap, and the four largest python processes (the pytest workers)
+          ( while sleep 60; do
+              echo "[mem] $(date -u +%H:%M:%S) $(free -m | awk '/^Mem:/{printf "%d/%d MB used", $3, $2} /^Swap:/{printf ", swap %d MB", $3}');" \
+                "python RSS MB: $(ps -eo rss=,comm= --sort=-rss | awk '$2 ~ /^python/ {printf "%d ", $1 / 1024; if (++n == 4) exit}')"
+            done ) &
+          memlog=$!
+          trap 'kill $memlog 2>/dev/null' EXIT
           cd "${{ matrix.dir }}"
           tests=tests
           if [ -n "${{ matrix.shard }}" ]; then

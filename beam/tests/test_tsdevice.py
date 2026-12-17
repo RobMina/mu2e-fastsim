@@ -189,6 +189,7 @@ def _draw_log():
     return log, record
 
 
+@pytest.mark.slow   # three layouts x two dtypes with the draw trace: ~500 s each dtype on a CI runner
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_lane_layout_changes_no_particle(monkeypatch, dtype):
     """Every particle draws from its own key and step count. Against every lane in one pool, the pool size, the
@@ -310,6 +311,7 @@ def test_lifetime_key_is_no_step_key():
     assert dev.Settings().max_steps < dev._DRAW_LIFE
 
 
+@pytest.mark.slow   # two 2000-muon chains: ~400 s on a CI runner
 def test_float32_eloss_option(monkeypatch):
     """TSDEV_ELOSS_DTYPE=float32 (an approximation, off by default) runs the TS energy-loss sampler in float32 inside
     a float64 chain: the sampler sees float32 inputs, and the float32 draws are other samples of the same
