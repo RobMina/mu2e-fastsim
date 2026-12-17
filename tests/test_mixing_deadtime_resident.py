@@ -230,20 +230,17 @@ from crvfastsim import compile_cache
 from mixing import deadtime_resident as R
 compile_cache.enable(sys.argv[1])
 jax.monitoring.register_event_listener(R._on_event)
-f = lambda x: jnp.cos(x) * 2.0 + x.sum()
 x = jnp.arange(19.0)
-seen = []
-for _ in range(2):
-    before = R._cache_hits[0]
-    jax.jit(f).lower(x).compile()          # a fresh lowering each time: the second one reads the disk cache
-    seen.append(R._cache_hits[0] - before)
-print(json.dumps(seen))
+before = R._cache_hits[0]
+jax.jit(lambda v: jnp.cos(v) * 2.0 + v.sum()).lower(x).compile()
+print(json.dumps(R._cache_hits[0] - before))
 """
 
 
 def test_an_ahead_of_time_compile_reads_the_persistent_cache(tmp_path):
-    """The route's AOT compile (lower().compile()) goes through the persistent cache and JAX still reports a hit
-    with the event the route counts (a guard against a renamed event in a later JAX)."""
+    """The route's AOT compile (lower().compile()) goes through the persistent cache: a second process reads the
+    first one's executable, and JAX reports the hit with the event the route counts (a guard against a renamed event
+    in a later JAX)."""
     import json
     import os
     import subprocess
@@ -252,7 +249,8 @@ def test_an_ahead_of_time_compile_reads_the_persistent_cache(tmp_path):
     root = Path(R.__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")])}
     env.pop("JAX_COMPILATION_CACHE_DIR", None)
-    out = subprocess.run([sys.executable, "-c", AOT_PROBE, str(tmp_path / "cache")], check=True, capture_output=True,
-                         text=True, env=env, cwd=root).stdout.strip().splitlines()[-1]
-    first, second = json.loads(out)
+    run = lambda: json.loads(subprocess.run(  # noqa: E731
+        [sys.executable, "-c", AOT_PROBE, str(tmp_path / "cache")], check=True, capture_output=True, text=True,
+        env=env, cwd=root).stdout.strip().splitlines()[-1])
+    first, second = run(), run()
     assert first == 0 and second >= 1 and any((tmp_path / "cache").iterdir())
