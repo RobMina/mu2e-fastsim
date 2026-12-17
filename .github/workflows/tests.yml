@@ -15,14 +15,16 @@ name: tests
 # the slow tests. JAX keys each entry by program, compile options and jax/jaxlib version, so an older cache only
 # supplies the programs that are still valid.
 # After a save, older caches of the same suite and tier are deleted (.github/jax_cache_prune.sh) to stay in the budget.
-# pytest runs on the runner's 4 cores with pytest-xdist (-n 4): --dist worksteal (idle workers take queued tests from
+# pytest runs on the runner's 4 cores with pytest-xdist (-n 4; beam: 2): --dist worksteal (idle workers take queued tests from
 # busy ones), or loadfile (one file per worker) where a file's module fixtures are costly (crv, calo; crv's --runslow
 # tier uses worksteal, since there one file, test_lookupgen.py, would hold one worker for ~30 min). The longest
 # suites, umbrella, crv and beam, are split by test file into two jobs each, "suite (<suite> 1/2)" and
 # "suite (<suite> 2/2)" (.github/ci_shard.py: every test file runs in exactly one shard, balanced by
 # .github/ci_shard_weights.json), each shard with its own compilation cache; the --runslow tier has its own weights.
 # beam is split so that its two heaviest device test files (test_tsdevice.py, test_ptgt_chain_jax.py) do not share one
-# runner's 16 GB. The pytest step logs the runner's memory once a minute ("[mem]" lines), so a runner that is lost
+# runner, and its shards run two pytest workers (matrix "workers"; four elsewhere): with four, one beam shard of the
+# --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped, workers at 6.6/4.6/2.1/2.0 GB) and the runner
+# was shut down. The pytest step logs the runner's memory once a minute ("[mem]" lines), so a runner that is lost
 # mid-run ("lost communication with the server") leaves its last memory reading in the log.
 on:
   pull_request:
@@ -99,12 +101,14 @@ jobs:
             deps: '^(beam|core|calo)(/|$)'
             shard: 1/2
             cache: beam-s1
+            workers: 2           # four workers filled the runner's 16 GB (see the header)
           - suite: beam
             dir: beam
             path: beam:core:calo
             deps: '^(beam|core|calo)(/|$)'
             shard: 2/2
             cache: beam-s2
+            workers: 2
           - suite: umbrella
             dir: .
             path: beam:core:tracker:crv:cosmic
@@ -214,7 +218,7 @@ jobs:
           case "${{ steps.tier.outputs.tier }}" in
             slow|f32-slow) dist=${{ matrix.dist_slow || matrix.dist || 'worksteal' }} ;;
           esac
-          python -m pytest -q -p no:cacheprovider -n 4 --dist $dist --durations=15 \
+          python -m pytest -q -p no:cacheprovider -n ${{ matrix.workers || 4 }} --dist $dist --durations=15 \
             --junitxml="$RUNNER_TEMP/junit/${{ env.CACHE }}.xml" -o junit_family=xunit1 ${{ steps.tier.outputs.args }} $tests
           if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/2' }}" = 1/2 ]; then
             python -m pytest -q -p no:cacheprovider container/tests
