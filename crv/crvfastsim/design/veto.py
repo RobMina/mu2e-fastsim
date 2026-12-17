@@ -917,6 +917,9 @@ def p_miss_backend(backend, finder=None, timing=None):
     pmiss_jax supports the finder and timing options, else numpy."""
     if backend not in P_MISS_BACKENDS:
         raise ValueError(f"p_miss backend {backend!r}: expected one of {P_MISS_BACKENDS}")
+    tb = None if timing is None else timing.get("backend", "numpy")
+    if tb is not None and tb not in TIME_WINDOW_BACKENDS:     # checked here too: the device path never calls it
+        raise ValueError(f"time window backend {tb!r}: expected one of {TIME_WINDOW_BACKENDS}")
     if backend != "auto":
         return backend
     if not jax_available():

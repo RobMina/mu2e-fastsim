@@ -15,6 +15,7 @@ from crvfastsim.design import module as M                                # noqa:
 from crvfastsim.design import pmiss_jax as PJ                            # noqa: E402
 from crvfastsim.design import veto as V                                  # noqa: E402
 from test_design import COUNTERS, _ctx, _muons                           # noqa: E402
+from test_design_triangle import NATIVE, TRI, _native_ctx                # noqa: E402
 
 BOUND = 1e-12
 
@@ -91,11 +92,10 @@ def test_device_p_miss_matches_host(monkeypatch, counters, arm, dtype):
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize("arm", ["finder", "window", "most_lit_prisms"])
 def test_device_p_miss_matches_host_on_prisms(monkeypatch, counters, arm, dtype):
-    ctx, mu = _ctx(counters), _muons(3000)
-    des = M.Design(n_layers=4, thickness=30.0, width=42.38, profile="triangle")
-    cfg = {"finder": F.FomConfig(), "window": F.FomConfig(time_window=TW),
-           "most_lit_prisms": F.FomConfig(prism_finder_positions="most_lit")}[arm]
-    calls, _ = _record(monkeypatch, des, mu, ctx, cfg, dtype)
+    ctx, mu = _native_ctx(counters), _muons(3000)          # prisms: native optics on synthetic prism tables
+    cfg = {"finder": NATIVE, "window": F.dataclasses.replace(NATIVE, time_window=TW),
+           "most_lit_prisms": F.dataclasses.replace(NATIVE, prism_finder_positions="most_lit")}[arm]
+    calls, _ = _record(monkeypatch, TRI, mu, ctx, cfg, dtype)
     _compare(calls)
 
 
