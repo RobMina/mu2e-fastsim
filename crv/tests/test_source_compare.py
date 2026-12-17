@@ -99,7 +99,7 @@ def test_source_compare_synthetic(monkeypatch, tmp_path):
     write_arm(tmp_path / "mu", 1, mu, clusters=[(1, 2), (3, 2)], pulses=[(1, 0), (3, 0)], live=1.0)
     write_arm(tmp_path / "mu", 2, [(1, 13, *down)], clusters=[], pulses=[], live=1.0, subrun=1)   # same subrun, 2nd shard
     crv = Envelope.box("CRSmother_CRV_T1", "crv", (-100, 0, -100), (100, 100, 100))    # straight down only
-    trk = Envelope.box("TrackerMother", "trk", (2000, -2000, -500), (4000, -1000, 500))    # the slanted line only
+    trk = Envelope.box("TrackerMother", "trk", (2000, 0, -500), (4000, 2000, 500))       # the slanted line only
     monkeypatch.setattr(SC, "envelopes", lambda gdml: ([crv], trk))
     res = SC.run([f"cry={tmp_path / 'cry'}", f"mu={tmp_path / 'mu'}"], str(tmp_path / "out"), gdml="fake.gdml",
                  pair=[["mu", "cry"], ["mu", "cry:mu1"]], plot=["g=cry,cry:mu1,mu"])

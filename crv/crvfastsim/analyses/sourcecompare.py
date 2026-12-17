@@ -289,7 +289,8 @@ def _draw(ax, ax_r, key, sums, labels):
         r = np.where(ok, (h / s["live_seconds"]) / np.where(ok, hr / lr, 1), np.nan)
         err = r * np.sqrt(1 / np.maximum(h, 1) + 1 / np.maximum(hr, 1))
         ax_r.errorbar(c, r, yerr=err, fmt=".", color=COLORS[i % len(COLORS)], ms=3)
-    ax.set_yscale("log")
+    if any(np.asarray(x["spectra"][key]).sum() > 0 for x in sums):
+        ax.set_yscale("log")
     ax.set_ylabel("per live second per bin")
     ax.set_title(key, fontsize=8)
     ax_r.axhline(1, color="k", lw=0.8)
