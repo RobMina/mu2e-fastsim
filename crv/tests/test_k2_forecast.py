@@ -1,0 +1,255 @@
+"""K2 Asimov Fisher forecast (objective.k2_forecast) on the synthetic EX layer and lookup table of
+test_expected_mode: the traced chord (exact geometry at nominal, Jacobian = finite differences in float64 and float32),
+the traced expected forward (equal to response.expected.ExpectedResponse on build_rows of the same steps; its local and
+broadcast-tangent derivatives = finite differences), and the shard -> combine -> report path (symmetric, positive
+semi-definite information, float32 close to float64, a JSON-ready report with the K6 assessment)."""
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+jax = pytest.importorskip("jax")
+pytest.importorskip("hepsimlib.expected")
+pytest.importorskip("hepsimlib.likelihood.spectra")
+jax.config.update("jax_enable_x64", True)
+
+import jax.numpy as jnp  # noqa: E402
+from hepsimlib.testing.gradcheck import check_jacobian  # noqa: E402
+
+from crvfastsim.objective import k2_forecast as K  # noqa: E402
+from crvfastsim.response import expected as EXP  # noqa: E402
+from crvfastsim.response import sipm  # noqa: E402
+from test_expected_mode import HALF_LENGTH, _config, _geometry, _table  # noqa: E402
+
+NBARS = 8
+HALF_T = 9.64
+BETA = 1000.0 / np.hypot(1000.0, 105.658)
+
+
+@pytest.fixture(scope="module")
+def setup():
+    geom, cfg, L = _geometry(NBARS), _config(), _table()
+    pmap = np.random.default_rng(2).random((40, 40)) ** 4
+    return dict(geom=geom, cfg=cfg, tables={"synth": L}, pmap=pmap, scfg=sipm.MU2E_CRV_SIPM)
+
+
+def _lines(geom, n, seed=4, slope=0.15):
+    """Straight lines through the synthetic layer, detector frame at y = 0 (detector z0 = 0)."""
+    rng = np.random.default_rng(seed)
+    bar = rng.integers(0, geom.nbars, n)
+    c = geom.center[bar]
+    x = rng.uniform(-0.8, 0.8, n) * HALF_LENGTH
+    z = c[:, 2] + rng.uniform(-14, 14, n)
+    sx, sz = rng.normal(0, slope, n), rng.normal(0, 0.3 * slope, n)
+    y = c[:, 1]
+    return dict(x0=x - sx * y - K.DET_X_OFFSET, z0=z - sz * y, t0=rng.uniform(50, 150, n), sx=sx, sz=sz)
+
+
+def _chord_args(s, lines, dtype="float64"):
+    geom = s["geom"]
+    p, d, t0 = K.lines_to_mu2e(lines, 0.0)
+    il, bar = K.crossings(p, d, geom, 5.0)
+    l2w = geom.local_to_world[bar]
+    cs = K.sector_centres(geom)
+    centre_s = np.stack([cs.get(n, np.zeros(3)) for n in K.TOP_SECTORS])
+    sec = np.array([K.TOP_SECTORS.index(geom.sector_names[i]) for i in geom.sector[bar]])
+    dt = jnp.dtype(dtype)
+    args = (jnp.asarray(p[il], dt), jnp.asarray(d[il], dt), jnp.asarray(t0[il], dt), jnp.asarray(sec),
+            jnp.asarray(K.body_of_bar(geom)[bar]), jnp.asarray(geom.center[bar], dt), jnp.asarray(l2w),
+            jnp.asarray(geom.halflen[bar, l2w[:, 0]], dt), jnp.asarray(centre_s, dt), BETA)
+    return args, il, bar
+
+
+def test_crossings_and_nominal_chord(setup):
+    s = setup
+    geom = s["geom"]
+    lines = _lines(geom, 200, slope=0.0)            # vertical lines
+    args, il, bar = _chord_args(s, lines)
+    assert len(il) > 150                            # most pass the margins; each line crosses one bar of the layer
+    loc = np.asarray(K.chord_inputs(jnp.zeros(K.N_GEO), *args))
+    c = geom.center[bar]
+    x = lines["x0"][il] + K.DET_X_OFFSET
+    np.testing.assert_allclose(loc[:, 0], HALF_T, atol=1e-9)              # enters through the upper face
+    np.testing.assert_allclose(loc[:, 3], -HALF_T, atol=1e-9)
+    np.testing.assert_allclose(loc[:, 1], lines["z0"][il] - c[:, 2], atol=1e-9)
+    np.testing.assert_allclose(loc[:, 2], x - c[:, 0], atol=1e-9)
+    np.testing.assert_allclose(loc[:, 8], 2 * HALF_T, atol=1e-9)
+    v = BETA * K.C_MM_NS
+    np.testing.assert_allclose(loc[:, 6], lines["t0"][il] - (c[:, 1] + HALF_T) / v, atol=1e-9)
+    np.testing.assert_allclose(loc[:, 7], lines["t0"][il] - (c[:, 1] - HALF_T) / v, atol=1e-9)
+    # a line that leaves the bar through a narrow face is rejected by the width margin
+    edge = dict(x0=np.array([-K.DET_X_OFFSET]), z0=np.array([c[0, 2] + 25.0]), t0=np.array([0.0]),
+                sx=np.array([0.0]), sz=np.array([0.0]))
+    assert len(K.crossings(*K.lines_to_mu2e(edge, 0.0)[:2], geom, 5.0)[0]) == 0
+    # module translation along the width moves the chord by minus it in the bar frame
+    th = np.zeros(K.N_GEO)
+    th[K.geometry_names().index("EX0.dwidth")] = 2.0
+    loc2 = np.asarray(K.chord_inputs(jnp.asarray(th), *args))
+    np.testing.assert_allclose(loc2[:, 1] - loc[:, 1], -2.0, atol=1e-9)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_chord_jacobian_matches_finite_differences(setup, dtype):
+    s = setup
+    args, _, _ = _chord_args(s, _lines(s["geom"], 12, seed=9), dtype)
+    th0 = np.zeros(K.N_GEO)
+    th0[K.geometry_names().index("EX.wx")] = 0.4             # off zero so the rotation terms are not all degenerate
+    th0[K.geometry_names().index("e_z")] = 0.002
+
+    def F(th):
+        return K.chord_inputs(th, *args).ravel()
+
+    check_jacobian(F, th0, dtype=dtype).assert_ok()
+
+
+def _steps_from_chord(geom, bar, loc, p_mu=1000.0):
+    from crvfastsim.design.optics import dedx_polystyrene
+    l2w = geom.local_to_world[bar]
+    r = np.arange(len(bar))
+    Pin, Pout = geom.center[bar].copy(), geom.center[bar].copy()
+    for j in range(3):
+        Pin[r, l2w[:, j]] += loc[:, j]
+        Pout[r, l2w[:, j]] += loc[:, 3 + j]
+    u = (Pout - Pin) / loc[:, 8:9]
+    dedx = float(dedx_polystyrene(p_mu))
+    return pd.DataFrame(dict(bar=bar, x0=Pin[:, 0], y0=Pin[:, 1], z0=Pin[:, 2], x1=Pout[:, 0], y1=Pout[:, 1],
+                             z1=Pout[:, 2], px0=p_mu * u[:, 0], py0=p_mu * u[:, 1], pz0=p_mu * u[:, 2],
+                             p1=np.full(len(bar), p_mu), t0=loc[:, 6], t1=loc[:, 7], edep=dedx * loc[:, 8],
+                             len=loc[:, 8]))
+
+
+@pytest.fixture(scope="module")
+def chunk(setup):
+    s = setup
+    args, _, bar = _chord_args(s, _lines(s["geom"], 10, seed=11))
+    loc = np.asarray(K.chord_inputs(jnp.zeros(K.N_GEO), *args), np.float64)
+    steps = _steps_from_chord(s["geom"], bar, loc)
+    return dict(loc=loc, bar=bar, steps=steps, pdg=np.full(len(bar), 13), event=np.arange(len(bar)))
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_traced_forward_equals_expected_response(setup, chunk, dtype):
+    s, c = setup, chunk
+    fwd = K.ChordForward(s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], dtype=dtype)
+    ca = fwd.chunk_arrays(c["steps"], c["pdg"], c["event"])
+    val, jac = fwd.evaluate(ca, c["loc"])
+    rows = EXP.build_rows(c["steps"], c["pdg"], s["geom"], s["cfg"], s["tables"], event=c["event"])
+    np.testing.assert_array_equal(rows.slots, ca["slots"])
+    resp = EXP.ExpectedResponse(rows, s["tables"], s["pmap"], s["scfg"], dtype=dtype)
+    base = EXP.params_from_config(s["cfg"], s["scfg"], s["geom"], np.zeros(4 * s["geom"].nbars))
+    out = resp(base)
+    tol = 1e-9 if dtype == "float64" else 3e-4
+    np.testing.assert_allclose(val[:, 0], np.log(np.asarray(out["pe"], np.float64)), atol=tol)
+    np.testing.assert_allclose(val[:, 1], np.asarray(out["time"], np.float64), atol=200 * tol)
+    assert jac.shape == (len(ca["slots"]), 2, K.N_LOCAL + 2) and np.all(np.isfinite(jac))
+
+    # broadcast tangents: d/d log(attenuation ratio) and d/d log(speed ratio) of every bar = finite differences
+    if dtype == "float64":
+        nb = s["geom"].nbars
+        h = 1e-5
+        for j, field in ((K.N_LOCAL, "atten_ratio"), (K.N_LOCAL + 1, "speed_ratio")):
+            up = resp(base._replace(**{field: getattr(base, field) * np.exp(h)}))
+            dn = resp(base._replace(**{field: getattr(base, field) * np.exp(-h)}))
+            fd_q = (np.log(np.asarray(up["pe"])) - np.log(np.asarray(dn["pe"]))) / (2 * h)
+            fd_t = (np.asarray(up["time"]) - np.asarray(dn["time"])) / (2 * h)
+            np.testing.assert_allclose(jac[:, 0, j], fd_q, rtol=1e-5, atol=1e-7)
+            np.testing.assert_allclose(jac[:, 1, j], fd_t, rtol=1e-5, atol=1e-6)
+            assert np.all(np.isfinite(fd_q)) and nb > 0
+
+
+def test_traced_forward_local_derivatives(setup, chunk):
+    """d (log PE, time) / d chord inputs: forward-mode tangents = central differences of the traced value."""
+    s, c = setup, chunk
+    fwd = K.ChordForward(s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], dtype="float64")
+    ca = fwd.chunk_arrays(c["steps"], c["pdg"], c["event"])
+    _, jac = fwd.evaluate(ca, c["loc"])
+    slot_step = np.empty(len(ca["slots"]), np.int64)
+    for k in ca["keys"]:
+        slot_step[ca["fixed"][k]["slot"]] = ca["fixed"][k]["step"]
+    for j, h in ((1, 1e-3), (2, 1e-2), (6, 1e-4), (7, 1e-4), (8, 1e-4)):
+        lu, ld = c["loc"].copy(), c["loc"].copy()
+        lu[:, j] += h
+        ld[:, j] -= h
+        vu, _ = fwd.evaluate(ca, lu)
+        vd, _ = fwd.evaluate(ca, ld)
+        fd = (vu - vd) / (2 * h)
+        np.testing.assert_allclose(jac[:, :, j], fd, rtol=2e-4, atol=2e-6, err_msg=f"chord input {j}")
+
+
+@pytest.fixture(scope="module")
+def partials(setup):
+    s = setup
+    nom = K.Nominal()
+    lines = _lines(s["geom"], 60, seed=21)
+    out = {}
+    for dt in ("float64", "float32"):
+        out[dt] = K.cosmic_partial(lines, s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], nom,
+                                   detector_z0_mm=0.0, dtype=dt, chunk_steps=32, log=lambda *_: None)
+    return nom, out
+
+
+def test_cosmic_partial_information(partials):
+    nom, out = partials
+    pt = out["float64"]
+    H = pt["H_gg"]
+    assert pt["n_crossings"] > 40 and pt["crossings_per_sector"]["EX"] == pt["n_crossings"]
+    np.testing.assert_allclose(H, H.T, rtol=1e-10, atol=1e-10 * np.abs(H).max())
+    ev = np.linalg.eigvalsh(H)
+    assert ev.min() > -1e-8 * ev.max()
+    for B in pt["H_bb"]:
+        assert np.all(np.linalg.eigvalsh(B[:2, :2]) > 0)       # e, o of every crossed channel are constrained
+    gi = {n: i for i, n in enumerate(pt["names"])}
+    for name in ("EX0.log_atten", "EX0.log_speed", "walk", "log_sigma_time", "EX.log_threshold"):
+        assert H[gi[name], gi[name]] > 0, name
+    for name in ("T1.ax", "T10.log_reflector", "p2_dac"):                  # no T1 crossings, no bias offsets
+        assert H[gi[name], gi[name]] == 0, name
+    # float32 forward: the information agrees on the well-measured diagonal
+    d64, d32 = np.diag(H), np.diag(out["float32"]["H_gg"])
+    ok = d64 > 1e-6 * d64.max()
+    np.testing.assert_allclose(d32[ok], d64[ok], rtol=2e-2)
+
+
+def test_combine_and_report(partials):
+    nom, out = partials
+    pt = out["float64"]
+    comb = K.combine([pt], nom)
+    S = comb["S"]
+    np.testing.assert_allclose(S, S.T, atol=1e-9 * np.abs(S).max())
+    rep = K.report(comb, [pt], nom, n_weak=4)
+    json.dumps(rep, default=float)
+    assert rep["crb_globals"]["EX0.log_atten"] > 0 and np.isfinite(rep["crb_globals"]["EX0.log_atten"])
+    assert rep["crb_channel_e"]["n"] == len(comb["channels"])
+    assert "EX" in rep["crb_sector_log_yield_gauge"]
+    assert "k6" in rep and isinstance(rep["k6"].get("sequential", False), bool)
+    assert len(rep["weak_directions"]) == 4
+    # an alignment block enters the geometry rows: a tight external constraint caps that parameter's error
+    al = dict(names=["EX.ay"], info=[[1.0 / 0.1 ** 2]])
+    comb2 = K.combine([pt], nom, alignment=al)
+    i = comb2["names"].index("EX.ay")
+    assert comb2["S"][i, i] >= 1.0 / 0.1 ** 2
+    rep2 = K.report(comb2, [pt], nom, n_weak=2)
+    assert rep2["crb_globals"]["EX.ay"] <= 0.1 * 1.001          # Sherman-Morrison: sigma^2 <= 1 / c
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_scan_information(dtype):
+    nom = K.Nominal()
+    I, th0 = K.scan_channel_information(nom, dtype=dtype)
+    assert I.shape == (10, 10)
+    np.testing.assert_allclose(I, I.T, rtol=1e-10, atol=1e-12 * np.abs(I).max())
+    # the per-channel block (B_bd, gain slope, pedestal, widths) is constrained by the scan alone
+    assert np.all(np.linalg.eigvalsh(I[:5, :5]) > 0)
+    if dtype == "float32":
+        I64, _ = K.scan_channel_information(nom, dtype="float64")
+        np.testing.assert_allclose(np.diag(I)[:5], np.diag(I64)[:5], rtol=2e-2)
+
+
+def test_alignment_block_drops_tau():
+    rng = np.random.default_rng(0)
+    A = rng.normal(size=(30, 23))
+    C = np.linalg.inv(A.T @ A)
+    out = K.alignment_block(C)
+    assert len(out["names"]) == 20 and not any(n.endswith(".tau") for n in out["names"])
+    keep = [i for i in range(23) if i % 7 != 6 or i >= 21]
+    np.testing.assert_allclose(np.linalg.inv(out["info"]), C[np.ix_(keep, keep)], rtol=1e-8)
