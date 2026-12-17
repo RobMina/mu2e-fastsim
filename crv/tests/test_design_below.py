@@ -512,8 +512,9 @@ def test_jax_time_window_on_replicas(counters, dtype):
     _, mb, _ = _scattered(counters, n=400)
     ctx = _ctx(counters)
     tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 2.0), ("B", 2.0)))
-    a = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw, time_window_backend="numpy"), dtype=dtype)
-    b = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw), dtype=dtype)
+    a = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw, time_window_backend="numpy", p_miss_backend="numpy"),
+                   dtype=dtype)
+    b = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw, p_miss_backend="numpy"), dtype=dtype)
     assert b["inefficiency"] == pytest.approx(a["inefficiency"], rel=1e-12)
     assert b["n_crossings"] == a["n_crossings"]
 
