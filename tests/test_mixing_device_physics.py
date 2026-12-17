@@ -230,6 +230,7 @@ def test_capacity_usage_matches_tables_and_overflow_names_demand(template, cond,
 
 
 @pytest.mark.parametrize("mode,writers", [("root", 1), ("occupancy", 1), ("root", 3)])
+@pytest.mark.pr_params("root-1", "root-3")
 def test_pipelined_output_equals_serial(template, cond, tmp_path, mode, writers):
     """--device-pipeline dispatches batch k + 1 before writing batch k (with W writers, up to W batches are written
     at once): the same files, byte for byte per array, and the ledger in dispatch order."""
@@ -314,6 +315,7 @@ def test_output_compression_same_arrays(template, cond, tmp_path, compression):
             lambda manifest, **kwargs: source(c, **kwargs), Backend)
 
 
+@pytest.mark.slow
 def test_compact_sampling_receipt_same_outputs(template, cond, tmp_path):
     """sampling_receipt compact (ROOT output): the same fast.root trees and receipt arrays, without the per-donor ones."""
     from types import SimpleNamespace
