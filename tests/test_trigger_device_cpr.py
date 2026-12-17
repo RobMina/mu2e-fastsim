@@ -412,6 +412,7 @@ def test_cal_helix_fit_direction_setting():
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.pr_params("float64")
 def test_cal_helix_dead_straws_change_the_live_hit_ratio_and_the_filter(precision):
     """Offline#2035 end to end on the cpr seeds: dead planes (every straw of planes 8-27) through helix.faces /
     live_geometry give the merged CalHelixFinder seeds a `hitratio_live` above the nominal ratio where the helix

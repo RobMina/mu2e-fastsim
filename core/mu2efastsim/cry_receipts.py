@@ -10,6 +10,7 @@ from cryjax.receipts import valid_sampling
 
 GENERATOR = "native-cry-1.7"
 DEVICE_GENERATOR = "jax-cry-1.7"
+COSMICMU_GENERATOR = "jax-cosmicmu-ecomug"      # single muons, mu2efastsim.cosmic_mu (no CRY shower fields)
 EXTRACTED_V04_GDML_SHA256 = "5b357107ac740de5df770066b6428c1a58ec61e0349380219ab08dd9d1ace3d9"
 RUN2_V10_GDML_SHA256 = "0b2e2d21428e1adaf5d0053285678b16098982ddd55aae5029a19798e9b335eb"   # mu2e_run2_v10.gdml
 
@@ -30,7 +31,8 @@ def merge_receipts(records):
     receipts, exposure, ranges, signature = [], Exposure(), {}, None
     for record in records:
         receipt = record["native_generator"]
-        if not isinstance(receipt, dict) or receipt.get("generator") not in (GENERATOR, DEVICE_GENERATOR):
+        if not isinstance(receipt, dict) or receipt.get("generator") not in (GENERATOR, DEVICE_GENERATOR,
+                                                                              COSMICMU_GENERATOR):
             raise ValueError("native generator merge: invalid generator receipt")
         if receipt["generator"] == DEVICE_GENERATOR and not (
                 valid_sampling(receipt.get("sampling"), sea_level)
@@ -42,13 +44,19 @@ def merge_receipts(records):
                 or not _positive_finite(live)
                 or not _integer(record.get("generated_events"), count, count) or record.get("live_seconds") != live):
             raise ValueError("native generator merge: invalid count, seed or live exposure")
-        current = {k: receipt.get(k) for k in ("generator", "cosmic_config", "cosmic_time_offset",
-                                              "stock_overenergy_accumulation", "raw_batch_size", "sampling", "rng",
-                                              "particle_capacity", "selected_capacity")}
+        if receipt["generator"] == COSMICMU_GENERATOR:
+            current = {k: receipt.get(k) for k in ("generator", "cosmic_config", "cosmic_time_offset", "flux",
+                                                  "generation_surface", "rng", "dtype")}   # batch: muons do not depend on it
+            complete = (isinstance(current["flux"], str) and isinstance(current["generation_surface"], dict)
+                        and _integer(receipt.get("batch"), 1, 2**26))
+        else:
+            current = {k: receipt.get(k) for k in ("generator", "cosmic_config", "cosmic_time_offset",
+                                                  "stock_overenergy_accumulation", "raw_batch_size", "sampling", "rng",
+                                                  "particle_capacity", "selected_capacity")}
+            complete = (current["stock_overenergy_accumulation"] is True
+                        and _integer(current["raw_batch_size"], 1, 100000))
         if (not isinstance(current["cosmic_config"], dict) or not current["cosmic_config"]
-                or not isinstance(current["cosmic_time_offset"], str)
-                or current["stock_overenergy_accumulation"] is not True
-                or not _integer(current["raw_batch_size"], 1, 100000)):
+                or not isinstance(current["cosmic_time_offset"], str) or not complete):
             raise ValueError("native generator merge: incomplete configuration provenance")
         if signature is not None and current != signature:
             raise ValueError("native generator merge: incompatible generator configurations")

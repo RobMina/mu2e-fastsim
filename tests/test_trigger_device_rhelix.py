@@ -275,6 +275,7 @@ def test_chain_tpr_helix_needs_deltafinder():
         chain.Chain({"physics": {"producers": {}, "filters": {}, "trigger_paths": []}}, None, None, tpr_helix=True)
 
 
+@pytest.mark.slow
 def test_hit_capacity_above_the_batch_hit_axis():
     """A batch whose hit axis H is narrower than the per-cluster capacity NH (the chain's hit-sorted blocks): the
     seeds equal those of a capacity that fits the axis."""

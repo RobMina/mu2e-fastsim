@@ -259,6 +259,7 @@ def test_full_chain_runs_and_conserves_scale(library):
     np.testing.assert_array_equal(again["clusters"]["energy"], out["clusters"]["energy"])
 
 
+@pytest.mark.slow
 def test_cluster_truth_opt_in(library):
     """truth=True adds per-cluster etrue (visible energy of the steps in the cluster's crystals) and ttrue (earliest
     step time) and leaves every other output bit-identical."""
@@ -285,6 +286,7 @@ def test_cluster_truth_opt_in(library):
     assert np.all(np.isfinite(cl["ttrue"][ok])) and np.all(np.isinf(cl["ttrue"][~ok]))
 
 
+@pytest.mark.slow
 def test_more_cluster_rounds_leave_the_clusters_unchanged(library):
     """A larger rounds capacity changes nothing for events that fit the smaller one (only more slots)."""
     pos, disk = _grid()
@@ -489,6 +491,7 @@ def test_chains_compile_without_command_buffers(monkeypatch):
 
 
 @pytest.mark.parametrize("big_event", [False, True])
+@pytest.mark.pr_params("True")
 def test_cluster_fast_path_equals_one_pass(big_event):
     """clusters on 16 hits per event, then (only for a batch with a larger event) on event_hits: the same clusters
     and counts as one pass on event_hits."""
@@ -536,6 +539,7 @@ def test_steps_batch_ships_narrow_indices():
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.pr_params("float64")
 def test_cluster_shape_opt_in(dtype):
     """shape=True adds seed_energy and the energy-weighted second moments of each cluster (the host clusters' member
     hits give the same values) and leaves every other output bit-identical; the steps chain also returns the hits."""

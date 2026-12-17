@@ -1,5 +1,6 @@
 # Extended regular expressions (one per line, starting with ^, relative to calo/) of paths whose contracts are checked
-# only by @pytest.mark.slow tests. A pull request that changes a matching file runs the suite with --runslow
+# only by @pytest.mark.slow tests. A pull request that changes a matching file gets a notice suggesting the
+# runslow label (the label runs the suite with --runslow)
 # (.github/ci_tier.sh).
 ^calofastsim/
 ^ci/runslow

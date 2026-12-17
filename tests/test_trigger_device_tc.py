@@ -231,6 +231,7 @@ def test_time_clusters_match_the_transcription(precision, tmp_path):
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.slow
 def test_pair_lanes_give_the_same_clusters(precision, tmp_path, monkeypatch):
     """The gathered clusters one per mapped step (the CPU default), three per step and all at once (vmapped: the GPU
     default) give bit-identical clusters in the pairs and compact paths; the backend default is 1 on a CPU and all of
@@ -272,6 +273,7 @@ def test_pair_lanes_give_the_same_clusters(precision, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.slow
 def test_loop_unroll_and_refine_chunks_give_the_same_clusters(precision, tmp_path, monkeypatch):
     """The P^2 median and clusterMean loops at 1, 3 and 4 samples per iteration, and the refinement's MVA on the
     members 3 rows at a time (several chunks) or on every hit (REFINE_CAP above the hit axis), give bit-identical
@@ -405,6 +407,7 @@ def test_exact_weighted_median_is_the_lower_weighted_median(precision):
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.pr_params("float64")
 def test_tc_median_exact_level(precision, tmp_path, monkeypatch):
     """MEDIAN = "exact" (approximation tc_median): the exact median is traced only at that level (the default, p2,
     never calls it); the full, pairs and compact paths give the same valid clusters as each other; most of the

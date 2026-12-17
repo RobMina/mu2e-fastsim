@@ -260,11 +260,12 @@ def _save_reco(path, outs, n_events, run_config, approximations=None):
 
 def resolve_generator(gen, inputs, jax):
     """Generator backend and inputs. "auto" (the runchain CLI default): the gen tables given as inputs (the CPU path and
-    the reference); with no inputs, or the placeholder 'native', device CRY when the chain runs on JAX (--jax)."""
+    the reference); with no inputs, or the placeholder 'native', device CRY when the chain runs on JAX (--jax).
+    "cosmicmu": single muons from hepsimkernels.cosmicmu on the device (mu2efastsim.cosmic_mu)."""
     inputs = list(inputs)
-    if gen not in ("auto", "table", "native", "device"):
-        raise ValueError("gen must be auto, table, native or device")
-    if gen in ("native", "device") and not inputs:
+    if gen not in ("auto", "table", "native", "device", "cosmicmu"):
+        raise ValueError("gen must be auto, table, native, device or cosmicmu")
+    if gen in ("native", "device", "cosmicmu") and not inputs:
         inputs = ["native"]
     if gen == "auto":
         if inputs and inputs != ["native"]:
@@ -321,7 +322,7 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
         raise ValueError("capacities need the JAX path")
     caps_kw = {} if caps is None else {"caps": caps}
     gen, inputs = resolve_generator(gen, inputs, jax)
-    native = gen in ("native", "device")
+    native = gen in ("native", "device", "cosmicmu")
     generator_backend = gen
     if native:
         if list(inputs) != ["native"]:
@@ -436,6 +437,8 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
             if source is None:
                 if generator_backend == "device":
                     from mu2efastsim.cry_device import DeviceCosmicSource as Source
+                elif generator_backend == "cosmicmu":
+                    from mu2efastsim.cosmic_mu import CosmicMuSource as Source
                 else:
                     Source = CosmicSource
                 source = Source(CosmicConfig.extracted(gdml_path), seed=seed if gen_seed is None else gen_seed).__enter__()
