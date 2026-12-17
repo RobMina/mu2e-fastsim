@@ -20,14 +20,15 @@ def _geom(foil_z0=5800.0, plane=8539.9):
     return C.CEGeometry(beam, 454.0, 728.4, 20.0, z_plane=plane)
 
 
-def _starts(rng, n, geom):
+def _starts(rng, n, geom, mono=None):
+    """Start states in the foils: isotropic; T half at 104.5 MeV and half U(60, 105), or all at ``mono``."""
     b = geom.beam
     k = rng.integers(0, NF, n)
     r = np.sqrt(rng.uniform(21.5 ** 2, 75.0 ** 2, n))
     ph = rng.uniform(-np.pi, np.pi, n)
     x = np.stack([AXIS + r * np.cos(ph), r * np.sin(ph), b.foil_z[k] + rng.uniform(-0.05, 0.05, n)], axis=1)
     u = C.isotropic(rng, n)
-    T = np.where(rng.uniform(size=n) < 0.5, 104.5, rng.uniform(60.0, 105.0, n))
+    T = np.where(rng.uniform(size=n) < 0.5, 104.5, rng.uniform(60.0, 105.0, n)) if mono is None else np.full(n, mono)
     return x, u, T, rng.uniform(0.0, 1000.0, n)
 
 
@@ -45,11 +46,43 @@ def _toy_record(x, u, T, t, positron=False):
                 t1=t + 11.0)
 
 
+def _surface_toy_record(geom, x, u, T, t):
+    """The toy transfer with each exit on the target envelope (radius or end face, labelled with its side), so that
+    the stage-2 keys locate the exit as they do for chain exits; same losses, entry offsets and shifts."""
+    fr = EL.target_frame(geom)
+    rel = x[:, :2] - np.array([fr["ax"], 0.0])
+    a = u[:, 0] ** 2 + u[:, 1] ** 2
+    b = 2.0 * np.sum(rel * u[:, :2], axis=1)
+    c = np.sum(rel * rel, axis=1) - fr["r_env"] ** 2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        lr = np.where(a > 1e-12, (-b + np.sqrt(b * b - 4.0 * a * c)) / (2.0 * a), np.inf)
+        lz = np.where(u[:, 2] > 0, (fr["z_hi"] - x[:, 2]) / u[:, 2],
+                      np.where(u[:, 2] < 0, (fr["z_lo"] - x[:, 2]) / u[:, 2], np.inf))
+    side = np.where(lr < lz, 2, np.where(u[:, 2] > 0, 1, 0)).astype(np.int8)
+    rec = _toy_record(x, u, T, t)
+    rec["env_x"] = x + np.minimum(lr, lz)[:, None] * u
+    rec["env_side"] = side
+    rec["x1"] = rec["env_x"] + 100.0 * u + np.array([0.0, 0.0, 2700.0])
+    return rec
+
+
 @pytest.fixture(scope="module")
 def lib():
     rng = np.random.default_rng(1)
     g = _geom()
     rec = _toy_record(*_starts(rng, 60000, g))
+    t1, t2 = EL.build([rec], g, "toy-maps", storage=np.float64)
+    return g, t1, t2
+
+
+@pytest.fixture(scope="module")
+def ce_lib():
+    """A CE-like toy library (one energy, exits on the envelope): dense enough that most queries find their nearest
+    donors within MAX_DISTANCE (about 18 stage-1 donors inside it per query, against about 0.5 in the mixed-energy
+    toy, where most queries take the in-cell fallback by design)."""
+    rng = np.random.default_rng(5)
+    g = _geom()
+    rec = _surface_toy_record(g, *_starts(rng, 60000, g, mono=104.5))
     t1, t2 = EL.build([rec], g, "toy-maps", storage=np.float64)
     return g, t1, t2
 
@@ -87,13 +120,14 @@ def test_build_layout_and_manifest(lib, tmp_path):
     assert any(a["name"] == "axial symmetry" for a in m1["assumptions"])
 
 
-def test_host_and_device_draw_the_same_donors_with_the_same_uniforms(lib, tmp_path):
+@pytest.mark.parametrize("which", ("lib", "ce_lib"))
+def test_host_and_device_draw_the_same_donors_with_the_same_uniforms(which, request, tmp_path):
     jax = pytest.importorskip("jax")
     jax.config.update("jax_enable_x64", True)
-    g, t1, t2 = lib
+    g, t1, t2 = request.getfixturevalue(which)
     L = _loaded(tmp_path, g, t1, t2)
     rng = np.random.default_rng(3)
-    x, u, T, t = _starts(rng, 3000, g)
+    x, u, T, t = _starts(rng, 3000, g, mono=104.5 if which == "ce_lib" else None)
     us = rng.uniform(size=(3000, 4))
     h = EL.sample_numpy_uniforms(L, us, x, u, T, t)
     d = {k: np.asarray(v) for k, v in EL.sample_uniforms(EL.to_device(L, np.float64), us, x, u, T, t).items()}
@@ -102,16 +136,18 @@ def test_host_and_device_draw_the_same_donors_with_the_same_uniforms(lib, tmp_pa
     m = h["has_entry"]
     for k in ("x", "u", "T", "t"):
         np.testing.assert_allclose(d[k][m], h[k][m], rtol=1e-10, atol=1e-8, err_msg=k)
-    assert (h["level1"] == 0).mean() > 0.5                 # most queries find near donors in this toy
+    if which == "ce_lib":
+        assert (h["level1"] == 0).mean() > 0.5             # most queries find near donors in the dense toy
+    assert set(np.unique(h["level1"])) <= {0, 1, 2}
 
 
 @pytest.mark.parametrize("dtype", (np.float32, np.float64))
-def test_draws_reproduce_the_toy_transfer(lib, tmp_path, dtype):
+def test_draws_reproduce_the_toy_transfer(ce_lib, tmp_path, dtype):
     jax = pytest.importorskip("jax")
     jax.config.update("jax_enable_x64", True)
-    g, t1, t2 = lib
+    g, t1, t2 = ce_lib
     L = _loaded(tmp_path, g, t1, t2)
-    x, u, T, t = _starts(np.random.default_rng(4), 20000, g)
+    x, u, T, t = _starts(np.random.default_rng(4), 20000, g, mono=104.5)
     d = {k: np.asarray(v) for k, v in EL.sample(EL.to_device(L, dtype), jax.random.PRNGKey(0), x, u, T, t).items()}
     truth = (u[:, 2] > 0.3)
     assert abs(d["has_entry"].mean() - truth.mean()) < 0.02
@@ -119,12 +155,16 @@ def test_draws_reproduce_the_toy_transfer(lib, tmp_path, dtype):
     tol = 1e-3 if dtype == np.float32 else 1e-9
     np.testing.assert_allclose(d["T"][m], T[m] - 0.3, atol=10 * tol + 1e-4)      # energy change carried as a shift
     np.testing.assert_allclose(d["t"][m], t[m] + 11.0, rtol=1e-6 if dtype == np.float32 else 1e-12)
-    assert np.median(np.abs(d["x"][m, 2] - (x[m, 2] + 2700.0 + 110.0 * u[m, 2]))) < 3.0    # donors near in cos
-    # the entry radius follows the query's start radius (nearest donors in r, the azimuth turned back)
-    r0 = np.hypot(x[m, 0] - AXIS, x[m, 1])
-    r1 = np.hypot(x[m, 0] + 110.0 * u[m, 0] - AXIS, x[m, 1] + 110.0 * u[m, 1])
-    rd = np.hypot(d["x"][m, 0] - AXIS, d["x"][m, 1])
-    assert np.median(np.abs(rd - r1)) < 25.0 and np.median(np.abs(rd - r0)) > np.median(np.abs(rd - r1))
+    assert ((d["level1"][m] == 0) & (d["level2"][m] == 0)).mean() > 0.5
+    # the drawn entry follows the query's own entry (nearest donors, the azimuth turned back): its error is well
+    # below the spread between different queries' entries, which an in-cell draw would reproduce
+    x1 = _surface_toy_record(g, x, u, T, t)["x1"][m]
+    other = x1[np.random.default_rng(7).permutation(len(x1))]
+
+    def r(v):
+        return np.hypot(v[:, 0] - AXIS, v[:, 1])
+    assert np.median(np.abs(d["x"][m, 2] - x1[:, 2])) < 0.5 * np.median(np.abs(other[:, 2] - x1[:, 2]))
+    assert np.median(np.abs(r(d["x"][m]) - r(x1))) < 0.5 * np.median(np.abs(r(other) - r(x1)))
 
 
 def test_the_draw_turns_with_the_query_azimuth(lib, tmp_path):
