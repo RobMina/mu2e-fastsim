@@ -66,6 +66,13 @@ MATERIAL_SLOTS = int(os.environ.get("TSDEV_MATERIAL_SLOTS", 2))  # materials sam
 # sampling loops, smallest lane bucket after the inputs are exhausted (= pool: one compiled shape).
 STEPS_PER_ITERATION = int(os.environ.get("TSDEV_STEPS_PER_ITERATION", 1))
 UNROLL_LOSS = os.environ.get("TSDEV_UNROLL_LOSS", "1") == "1"
+# Approximation, off by default: TSDEV_ELOSS_DTYPE=float32 runs the TS energy-loss sampler in float32 inside a float64
+# chain: its draws, its own mean loss (the centre of the fluctuations) and the Gauss/Gamma/Urban branches. The
+# sampler's ionisation accumulator and final combination stay float64 (its zero start is the chain's dtype), and so do
+# the tsdevice mean loss (used only as the fallback for a sample above the kinetic energy), the kicks, the decays, the
+# DS stage and the transport; the loss is cast back to float64. "default" samples in the chain's dtype; in a float32
+# chain (x64 off) float32 changes nothing.
+ELOSS_DTYPE = os.environ.get("TSDEV_ELOSS_DTYPE", "default")
 MIN_BUCKET = int(os.environ["TSDEV_MIN_BUCKET"]) if os.environ.get("TSDEV_MIN_BUCKET") else None
 # smallest gathered sub-batch of the step's shortening cascade and DS-plane re-measure (below it every lane runs the
 # round); "" picks it per backend, as the bucket floor
@@ -98,8 +105,8 @@ SHRINK_MARGIN_F32 = 1e-2
 SHRINK_MARGIN_F64 = float(os.environ.get("TSDEV_SHRINK_MARGIN_F64", 1e-3))
 CROSS_FRACTION = float(os.environ.get("TSDEV_CROSS_FRACTION", 1 / 64))   # DS-plane lanes re-measured per step
 # lanes whose step chord has material run the material slots (energy loss, scattering) in a gathered bucket of this
-# fraction of the lanes (in-material lanes beyond it wait a step); 0 runs them on every lane, drawing the random numbers
-# of earlier versions. With the bucket the in-material lanes draw their own numbers, from the same distributions.
+# fraction of the lanes (in-material lanes beyond it wait a step); 0 runs them on every lane. Every particle draws from
+# its own key and step count (particle_keys), so the bucket and its waits change no particle's random numbers.
 MATERIAL_FRACTION = float(os.environ.get("TSDEV_MATERIAL_FRACTION", 0.5))
 TS_CHUNK = int(os.environ.get("TSDEV_TS_CHUNK", 256))     # TS steps per resident chunk (refill and compaction between)
 # generic (non-tube) solids: the lanes whose chord box meets the box of any of them compute their interval lengths
@@ -222,6 +229,35 @@ class TSState(NamedTuple):
     hist: object        # (N, M) cumulative x/X0 per material
     mpath: object
     waits: object       # steps the lane was deferred (a gather bucket was full); its physics is unchanged
+    key: object         # (N, 2) uint32: the particle's own random key; step k draws from fold_in(key, steps = k)
+
+
+# Per-particle random keys: every random number of a TS step (material losses and kicks, pion decay) comes from
+# fold_in(the particle's key, its step count), and its lifetime from its key, so the lane layout (pool size, refill
+# order, compaction buckets, gathered material/shortening buckets and the waits they cause) changes no particle's draws.
+TS_KEY_TAG = 0x75D5
+# tags folded into a step's key (loss 2*slot, kick 2*slot + 1, decay 64); the lifetime is folded into the particle's
+# key with a tag no step count reaches, so it never shares a key with a step's draws
+_DRAW_LOSS, _DRAW_KICK, _DRAW_DECAY = 0, 1, 64
+_DRAW_LIFE = 0x7FFFFFF0
+
+
+# Draw trace, for tests and diagnostics: when set (before the step is traced) to
+# f(draw_keys, stepped, particle_keys, steps, path, decayed), every step calls it with each lane's draw key for that
+# step (fold_in(particle key, steps)), whether the lane executed the step (and so consumed draws from that key), and
+# the lane's particle key, step count, path and decayed flag after the step (only these, so the host copy per step
+# stays small). None in production: nothing is traced.
+DRAW_TRACE = None
+
+
+def particle_keys(key, n):
+    """Keys of particles 0..n-1 (the input index): fold_in(fold_in(key, TS_KEY_TAG), index)."""
+    root = jax.random.fold_in(key, TS_KEY_TAG)
+    return jax.vmap(lambda i: jax.random.fold_in(root, i))(jnp.arange(n, dtype=jnp.uint32))
+
+
+def _sub(keys, tag):
+    return jax.vmap(lambda k: jax.random.fold_in(k, tag))(keys)
 
 
 class Settings(NamedTuple):
@@ -278,15 +314,28 @@ def _first_round(field, geom, x0, u, kq, b0, live, h, xn, un, ok, cols, sc, it=0
             jnp.where(pick, c2, cols), None)
 
 
-def make_ts_step(field, geom, s, layout=Layout()):
+def _loss_dtype(mode=None):
+    """The TS energy-loss sampling dtype of `mode` (ELOSS_DTYPE when None): float32, or None for the chain's dtype;
+    any other value is refused."""
+    mode = ELOSS_DTYPE if mode is None else mode
+    if mode not in ("default", "float32"):
+        raise ValueError(f"TSDEV_ELOSS_DTYPE must be default or float32, not {mode!r}")
+    return jnp.float32 if mode == "float32" else None
+
+
+def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
     """One TS step for every lane (finished lanes are inert): (key, TSState) -> TSState. layout: the gathered-bucket
-    fractions (Layout; the module defaults when its fields are None)."""
+    fractions (Layout; the module defaults when its fields are None). eloss_dtype: "default" or "float32" (see
+    ELOSS_DTYPE, read when None)."""
     sf = layout.solid_fraction
     cross_fraction = CROSS_FRACTION if layout.cross_fraction is None else layout.cross_fraction
     ckw = {} if sf is None else {"solid_fraction": sf}
     # float32 (x64 off): DS-plane endpoints are tested this far upstream of the closed envelope face; 0 in float64
     plane_tol = 0.0 if jax.config.jax_enable_x64 else PLANE_TOL_F32
     step_cap = s.max_steps
+    loss_dt = _loss_dtype(eloss_dtype)
+    if step_cap >= _DRAW_LIFE or 2 * MATERIAL_SLOTS > _DRAW_DECAY:
+        raise ValueError("max_steps and MATERIAL_SLOTS must keep step and draw tags apart")
     # step shortening margin below a cap: 1e-6 in float64 (tstransport); float32 chords near |x| ~ 4 m carry ~5e-4 mm
     # of rounding, so a 1e-6 margin would leave lanes just over the cap round after round
     margin = SHRINK_MARGIN_F64 if jax.config.jax_enable_x64 else SHRINK_MARGIN_F32
@@ -306,7 +355,8 @@ def make_ts_step(field, geom, s, layout=Layout()):
             jnp.zeros((pm.shape[0], 0))
 
     def step(key, st):
-        k_mat, k_dec = jax.random.split(key)
+        del key                                    # draws are per particle (st.key, st.steps), not per step
+        lk = jax.vmap(jax.random.fold_in)(st.key, st.steps)
         live = st.fate == LIVE
         mass = _mass(st.pdg)
         pm = jnp.linalg.norm(st.p, axis=1)
@@ -478,14 +528,13 @@ def make_ts_step(field, geom, s, layout=Layout()):
 
         # material: the two largest columns of the step, largest first (a capped chord rarely spans more), each a
         # frozen-rate Urban loss and a cumulative Highland kick with per-lane material constants
-        def material(newp, cols, moving, mass, hist, mpath):
+        def material(newp, cols, moving, mass, hist, mpath, keys):
             """The material slots of the step on these lanes: (momentum, travelled fraction, stopped, x/X0
-            history, material path)."""
+            history, material path). keys: each lane's key for this step."""
             travelled = jnp.ones(newp.shape[0], newp.dtype)
             stopped = jnp.zeros(newp.shape[0], bool)
             lanes = jnp.arange(newp.shape[0])
             order = jnp.argsort(-cols, axis=1) if M else None
-            mkeys = jax.random.split(k_mat, 2 * MATERIAL_SLOTS)
             for slot in range(min(M, MATERIAL_SLOTS)):
                 m = order[:, slot]
                 mm = cols[lanes, m]
@@ -497,7 +546,11 @@ def make_ts_step(field, geom, s, layout=Layout()):
                 cold = tk <= phys.TK_STOP_MEV
                 length = jnp.where(active, mm, 1.0)
                 mean = eloss_jax._dedx(c, pas, 1e9, mass) * length
-                loss = eloss_jax._sample(mkeys[2 * slot], c, pas, length, 1e9, mass, unroll=UNROLL_LOSS)
+                sd = loss_dt or pas.dtype                  # the sampler computes in the dtype of p (float32 opt-in)
+                loss = jax.vmap(lambda k, c1, p1, l1, m1: eloss_jax._sample(
+                    k, c1, p1[None], l1[None], 1e9, m1, unroll=UNROLL_LOSS)[0])(
+                    _sub(keys, _DRAW_LOSS + 2 * slot), c, pas.astype(sd), length.astype(sd),
+                    mass.astype(sd)).astype(pas.dtype)
                 loss = jnp.maximum(jnp.where(loss >= tk, mean, loss), 0.0)
                 rem = jnp.maximum(tk - loss, 0.0)
                 stop = cold | (rem <= phys.TK_STOP_MEV)
@@ -509,7 +562,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
                 x0m = x0_mm[m]
                 prev = hist[lanes, m]
                 var = TJ.highland_var_increment(pas, prev, prev + length / x0m, mass)
-                kick = jax.random.normal(mkeys[2 * slot + 1], d.shape, _fdt())
+                kick = jax.vmap(lambda k: jax.random.normal(k, (3,), _fdt()))(_sub(keys, _DRAW_KICK + 2 * slot))
                 kick = kick - jnp.sum(kick * d, axis=1)[:, None] * d
                 d = d + jnp.sqrt(var)[:, None] * kick
                 d = d / jnp.linalg.norm(d, axis=1)[:, None]
@@ -526,7 +579,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
         km = n_lanes if MATERIAL_FRACTION <= 0 or not M else \
             min(n_lanes, max(gather_floor(), int(np.ceil(n_lanes * MATERIAL_FRACTION))))
         if km >= n_lanes:
-            newp, travelled, stopped, hist, mpath = material(newp, cols, moving, mass, st.hist, st.mpath)
+            newp, travelled, stopped, hist, mpath = material(newp, cols, moving, mass, st.hist, st.mpath, lk)
         else:
             # only the lanes with material on the chord run the slots, gathered into a bucket of MATERIAL_FRACTION
             # of the lanes (sized from the measured demand); in-material lanes beyond it wait a step (deferred)
@@ -534,7 +587,7 @@ def make_ts_step(field, geom, s, layout=Layout()):
             idx = jnp.nonzero(inmat, size=km, fill_value=n_lanes)[0]
             j = jnp.minimum(idx, n_lanes - 1)
             nj, tj, sj, hj, mj = material(newp[j], cols[j], inmat[j] & (idx < n_lanes), mass[j], st.hist[j],
-                                          st.mpath[j])
+                                          st.mpath[j], lk[j])
             over = inmat & ~jnp.zeros(n_lanes, bool).at[idx].set(True, mode="drop")
             newp = newp.at[idx].set(nj, mode="drop")
             travelled = jnp.ones_like(h).at[idx].set(tj, mode="drop")
@@ -556,16 +609,22 @@ def make_ts_step(field, geom, s, layout=Layout()):
         _, end_ok = field.evaluate(x)
         fate = jnp.where(go & moving & ~stopped & ~end_ok, FIELD_MISSING, fate)
         running = go & (fate == LIVE)
-        at_decay = running & (remaining <= 1e-9)
+        # a step its decay length limited ends at the decay. The remaining proper time after it is a difference of
+        # two numbers whose float32 roundoff is far above the 1e-9 ns threshold, so the threshold alone could add a
+        # spurious short step (whose draws the decay would then read); in float64 the threshold already fires there
+        at_decay = running & ((remaining <= 1e-9) | (actual >= decay_path))
         mu = at_decay & (jnp.abs(st.pdg) == 13)
         fate = jnp.where(mu, MU_DECAY, fate)
         pion = at_decay & ~mu
         # pi -> mu nu, isotropic in the pion rest frame (tsphysics.decay_pions)
-        kc, kp, kl = jax.random.split(k_dec, 3)
-        pmu = decays_jax.two_body_massless(kc, kp, p, phys.MPI, phys.MMU, _fdt())
+        kd = _sub(lk, _DRAW_DECAY)
+        kc, kp, kl = (_sub(kd, i) for i in range(3))
+        pmu = jax.vmap(lambda a, b, p1: decays_jax.two_body_massless(a, b, p1[None], phys.MPI, phys.MMU,
+                                                                      _fdt())[0])(kc, kp, p)
         p = jnp.where(pion[:, None], pmu, p)
         pdg = jnp.where(pion, -13 * jnp.sign(st.pdg), st.pdg)
-        remaining = jnp.where(pion, jax.random.exponential(kl, pm.shape, _fdt()) * phys.TAU_MU_NS, remaining)
+        life = jax.vmap(lambda k: jax.random.exponential(k, (), _fdt()))(kl)
+        remaining = jnp.where(pion, life * phys.TAU_MU_NS, remaining)
         decayed = st.decayed | pion
         running = go & (fate == LIVE)
         downstream = (running & cross & ~crossed_wall & (jnp.abs(x[:, 2] - geom.z_end) < max(1e-7, plane_tol))
@@ -574,10 +633,14 @@ def make_ts_step(field, geom, s, layout=Layout()):
         fate = jnp.where(running & upstream, UPSTREAM, fate)
         outside = running & (crossed_wall | ~geom.inside(x)) & ~upstream & ~downstream
         fate = jnp.where(outside, WALL, fate)
-        fate = jnp.where((fate == LIVE) & go & ((path >= s.max_path_mm - 1e-8) | (steps + st.waits >= step_cap)), PATH_LIMIT,
+        # the step cap counts the particle's own steps (not its waits), so the lane layout cannot change a fate
+        fate = jnp.where((fate == LIVE) & go & ((path >= s.max_path_mm - 1e-8) | (steps >= step_cap)), PATH_LIMIT,
                          fate)
         waits = st.waits + (deferred & (st.fate == LIVE)).astype(jnp.int32)
-        return TSState(x, p, t, pdg, fate.astype(jnp.int8), path, remaining, decayed, steps, hist, mpath, waits)
+        out = TSState(x, p, t, pdg, fate.astype(jnp.int8), path, remaining, decayed, steps, hist, mpath, waits, st.key)
+        if DRAW_TRACE is not None:
+            jax.debug.callback(DRAW_TRACE, lk, go, out.key, out.steps, out.path, out.decayed)
+        return out
 
     return step
 
@@ -604,10 +667,12 @@ def make_ts_chunk(field, geom, s, chunk=256, layout=Layout()):
     grid is an argument of the jitted function, not a closed-over constant: the executables stay small, compile
     faster and load quickly from the persistent compilation cache. layout: as make_ts_step."""
     iterations = max(1, chunk // STEPS_PER_ITERATION)
+    eloss_dtype = ELOSS_DTYPE                    # fixed at build: every bucket shape's trace samples alike
+    _loss_dtype(eloss_dtype)                     # refuse a bad TSDEV_ELOSS_DTYPE here, not at the first trace
 
     @jax.jit
     def run_grid(key, st, grid):
-        step = make_ts_step(field.with_grid(grid) if grid is not None else field, geom, s, layout)
+        step = make_ts_step(field.with_grid(grid) if grid is not None else field, geom, s, layout, eloss_dtype)
 
         def cond(c):
             i, st = c
@@ -626,13 +691,16 @@ def make_ts_chunk(field, geom, s, chunk=256, layout=Layout()):
 
 
 def ts_initial(x, p, t, pdg, n_materials, key):
+    """Initial TS state; particle i (the input index) gets key particle_keys(key, n)[i] and its proper lifetime
+    from that key."""
     x, p, t, pdg = (jnp.asarray(a) for a in (x, p, t, pdg))
     n = x.shape[0]
     fd = _fdt()
+    keys = particle_keys(key, n)
+    life = jax.vmap(lambda k: jax.random.exponential(k, (), fd))(_sub(keys, _DRAW_LIFE))
     return TSState(x.astype(fd), p.astype(fd), t.astype(fd), pdg.astype(jnp.int64 if fd == jnp.float64 else jnp.int32),
-                   jnp.zeros(n, jnp.int8), jnp.zeros(n), jax.random.exponential(key, (n,), fd)
-                   * _lifetime(pdg), jnp.zeros(n, bool), jnp.zeros(n, jnp.int32), jnp.zeros((n, n_materials)),
-                   jnp.zeros(n), jnp.zeros(n, jnp.int32))
+                   jnp.zeros(n, jnp.int8), jnp.zeros(n), life * _lifetime(pdg), jnp.zeros(n, bool),
+                   jnp.zeros(n, jnp.int32), jnp.zeros((n, n_materials)), jnp.zeros(n), jnp.zeros(n, jnp.int32), keys)
 
 
 def transport_ts(ts_chunk, geom, x, p, t, pdg, key, min_bucket=None, pool=None, tail=None):
@@ -731,9 +799,9 @@ def run_chain(chain, x, p, t, pdg, seed=20261107):
 def stream_chain(chain, batches, seed=20261107):
     """Many input batches (e.g. one per input file) through one resident pass, in order. The TS lane pool
     (chain.pool) refills from the next batch as lanes finish, so compilation and the slow-lane tail are paid once
-    per job, not once per batch; the DS stage then runs once over every DS-entering muon. A lane's random numbers
-    depend on its slot in the pool, so a batch streamed with others is a statistically equivalent, not identical,
-    sample to the same batch run alone. Returns one (TSState, DS State) pair per batch."""
+    per job, not once per batch; the DS stage then runs once over every DS-entering muon. A particle's random numbers
+    depend on its index in the joined inputs (particle_keys), so a batch streamed after others is a statistically
+    equivalent, not identical, sample to the same batch run alone; the pool size and layout do not change them. Returns one (TSState, DS State) pair per batch."""
     sizes = [len(b["pdg"]) for b in batches]
     if not sizes or min(sizes) == 0:
         raise ValueError("stream_chain needs non-empty batches")
