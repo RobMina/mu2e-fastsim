@@ -730,15 +730,20 @@ def test_photon_blocks_match_shared_buffers(setup):
 
 def test_photon_blocks_flag_overflow_and_validate(setup):
     collection, timing = inputs()
-    cap = capacity()
-    nblocks = len(adapter(setup).blocks)
+    cap = capacity(photons=256)
+    dense = adapter(setup, cap)
+    nblocks = len(dense.blocks)
+    kq = jax.random.split(jax.random.key(23))[0]
+    _, errors = run(dense.charges, collection, timing, dense.assets, kq)
+    assert not errors["crv_photons"]                # the shared buffer fits: the flag below comes from photon_blocks
     small = adapter(setup, {**cap, "photon_blocks": [1] * nblocks})
-    _, errors = run(small.charges, collection, timing, small.assets, jax.random.key(23))
+    _, errors = run(small.charges, collection, timing, small.assets, kq)
     assert errors["crv_photons"] and not errors["crv_substeps"]
     for bad in ([1] * (nblocks + 1), [cap["photons"] + 1] * nblocks, [0] * nblocks, [1.0] * nblocks, [[1, 1]] * nblocks,
                 []):
         with pytest.raises(ValueError, match="photon_blocks"):
             adapter(setup, {**cap, "photon_blocks": bad})
+
 
 def test_binomial_option_default_and_validation(setup):
     """binomial "jax" is the default and changes nothing (no metadata entry, the same outputs); substep_blocks needs
@@ -750,7 +755,8 @@ def test_binomial_option_default_and_validation(setup):
     key = jax.random.key(23)
     out0, err0 = run(dense.apply, collection, timing, dense.assets, key)
     out1, err1 = run(explicit.apply, collection, timing, explicit.assets, key)
-    assert not any(bool(v) for v in err0.values())
+    assert "binomial" not in explicit.metadata and explicit.metadata == dense.metadata
+    assert not any(bool(v) for v in err0.values()) and not any(bool(v) for v in err1.values()), (err0, err1)
     for a, b in zip(jax.tree_util.tree_leaves(out0), jax.tree_util.tree_leaves(out1)):
         np.testing.assert_array_equal(a, b)
     nblocks = len(dense.blocks)
@@ -763,11 +769,26 @@ def test_binomial_option_default_and_validation(setup):
             adapter(setup, {**cap, "binomial": "stable", "substep_blocks": bad})
 
 
+def test_substep_blocks_flag_overflow(setup):
+    """substep_blocks one below a block's demand flags crv_substeps (the shared buffer does not)."""
+    cap = capacity(photons=256, binomial="stable")
+    dense = adapter(setup, cap)
+    collection, timing = inputs()
+    kq = jax.random.split(jax.random.key(23))[0]
+    q0, e0 = run(_charges_report(dense), collection, timing, dense.assets, kq)
+    assert not any(e0.values()), e0
+    demand = [int(s) for s in np.asarray(q0["usage"]["substeps_blocks"])]
+    assert max(demand) >= 2
+    short = adapter(setup, {**cap, "substep_blocks": [max(d - 1, 1) for d in demand]})
+    _, errors = run(short.charges, collection, timing, short.assets, kq)
+    assert errors["crv_substeps"]
+
+
 def test_stable_binomial_substep_blocks_match_shared_buffers(setup):
     """binomial "stable": per-block substep and arrival buffers sized to the demand give the same charges, digis,
     pulses and clusters as the shared buffers (the stable draws do not depend on the buffer size); the stable stream
     differs from the default one."""
-    cap = {**capacity(), "binomial": "stable"}
+    cap = {**capacity(photons=256), "binomial": "stable"}
     dense = adapter(setup, cap)
     assert dense.metadata["binomial"] == "stable"
     collection, timing = inputs()

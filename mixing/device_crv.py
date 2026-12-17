@@ -279,9 +279,10 @@ class Adapter:
         return values, bar * 4 + (sensor + 1 if reflector < 0 else sensor)
 
     def charges(self, collection, timing, assets, key, report=False, block_usage=False):
-        """Resident physical photons and thermal attempts through shared pixel histories. block_usage (with report):
-        also the substep and arrival demand of each charge block [len(blocks)]; the arrivals are the input of
-        photon_blocks."""
+        """Resident physical photons and thermal attempts through shared pixel histories. block_usage (with report;
+        ignored without it): also the substep and arrival demand of each charge block [len(blocks)], the inputs of
+        substep_blocks and photon_blocks. apply() gives this stage jax.random.split(key)[0]: call charges with that
+        key to size the blocks for apply()."""
         c, cap = collection["columns"], self.capacities
         n = collection["mask"].shape[0]
         b = timing["event_mask"].shape[0]
@@ -346,14 +347,16 @@ class Adapter:
             nb, const, offsets = self.table_static[ti]
             sub_over |= rows["nsub"].sum() > sb
             sub_used = jnp.maximum(sub_used, rows["nsub"].sum())
-            sub_blocks.append(rows["nsub"].sum())
+            if block_usage:
+                sub_blocks.append(rows["nsub"].sum())
             narr, bins, times, ri = PJ._kernel_a(rows, ka, tab["edges"], tab["prob"], sb, nb, const, offsets,
                                                  binomial=self.binomial)
             numeric_error |= jnp.any(narr < 0)
             narr = jnp.maximum(narr, 0)
             arrival_over |= narr.sum() > ab
             arrival_used = jnp.maximum(arrival_used, narr.sum())
-            arrival_blocks.append(narr.sum())
+            if block_usage:
+                arrival_blocks.append(narr.sum())
             times, rr, valid = PJ._kernel_b(narr, bins, times, ri, kb, tab["cum"], tab["dsum"], ab)
             channel = channel[rr]
             times = _fold(times + timing["mc_pbtime"][ev[rr]])
@@ -738,10 +741,11 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     block_usage=True) reports it). Its photons are padded back to the shared width, so the SiPM stage and everything
     after see the same photons at the same positions: same charges, digis, pulses and clusters (the arrival draws are
     uniforms, prefix-stable under partitionable threefry, the JAX default).
-    `binomial` "jax" (default) or "stable" (a different random stream, same law: an approximation option): kernel A's
-    Binomial(n, p) substep arrivals by jax.random.binomial, whose draws depend on the substep buffer's size (its BTRS
-    loop keeps each element's last acceptance and runs until all are accepted), or by scintfibrefastsim's
-    stable_binomial (each element from its own key under vmap; its draws do not depend on the buffer size).
+    `binomial` "jax" (default) or "stable" (same law, a different random stream: outputs change, distributions do
+    not; a new stream counts as an approximation option): kernel A's Binomial(n, p) substep arrivals by
+    jax.random.binomial, whose draws depend on the substep buffer's size (its BTRS loop keeps each element's last
+    acceptance and runs until all are accepted), or by scintfibrefastsim's stable_binomial (each element from its own
+    key under vmap; its draws do not depend on the buffer size).
     `substep_blocks` (absent by default; needs binomial "stable"): [substeps, ...], one per charge block, each at most
     the shared substeps: the block's substep buffer sized to its own demand. With the stable sampler the charges,
     digis, pulses and clusters equal those of the shared substep buffer.
