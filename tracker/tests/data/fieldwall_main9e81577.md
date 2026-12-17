@@ -19,6 +19,19 @@ Omitted versus explicit False remains byte-exact; the optional in-process main c
 Negative controls perturb both routes identically: same-route parity passes, but the frozen fixture rejects
 float, integer, dtype, column, index and RNG drift.
 
+## Regenerated at hep-simkernels cad94c0 (2026-12)
+
+Same frozen source (tracker main **9e81577** fieldsteps.py, loaded independently), same six cases and seeds, run at
+the hep-simkernels pin of that change (cad94c0), with core as on mu2e-fastsim main 8b54539a (the d041bb3 above is the
+original generation's core), NumPy **2.5.4**, pandas **3.0.6**. The default route still equals the
+frozen source byte for byte, and the schema, every integer column and the final RNG state are unchanged in all six
+cases; only float values moved. Reason: hep-simkernels #53 gives materials their Geant4 density-effect parameters.
+G4_MYLAR (the straw wall) now takes its G4DensityEffectData entry instead of Sternheimer 1971 at its I, and Al6061
+takes the aluminium entry, so the mean loss in the wall changes at the 1e-3 level. In the muon case (single-scattering
+tail on) that changes how many random numbers the loss-fluctuation sampler draws for one lane, so the later draws of
+that step land on other lanes: 12 of 16 tracks get different kink angles from the same distribution (a few mrad,
+final positions within 0.05 mm, eion within 1e-4). The other five cases move by 2e-7 relative or less.
+
 ## One-time generation
 
 From a tracker checkout, in the analysis venv with core pinned to d041bb3, extract the independent source:

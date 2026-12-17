@@ -71,10 +71,17 @@ def test_tracker_materials_match_the_gdml_export():
 
 
 def test_gas_state_density_branch():
+    # Geant4 builds the gas branch at the elements' I (I0), then SetMeanExcitationEnergy(I) shifts C, X0 and X1 by
+    # d = 2 ln(I / I0) (X0 and X1 by d / (2 ln 10)) and keeps a; hep-simkernels #53 (g4ionis.parameters) does the same,
+    # so X0 and X1 sit log10(I / I0) (2e-5 for this I) above the table's 2 and 4
     import dataclasses
+    from hepsimkernels import g4ionis
     from mu2efastsim import materials as Mt
     gas = Mt.Material("ArCO2", 0.001696, 158.62, {"Ar": 0.784, "O": 0.157, "C": 0.059})
     C, x0, x1, a, m, d0 = dataclasses.replace(gas, state="gas").density_params()
     assert gas.density_params()[1:3] != (2.0, 4.0)                 # default: the solid branch, unchanged
-    assert 11.5 < C <= 12.25 and (x0, x1, m, d0) == (2.0, 4.0, 3.0, 0.0)
-    assert abs(a - 2 * np.log(10) * (C / (2 * np.log(10)) - 2.0) / 8.0) < 1e-12
+    d = 2 * np.log(gas.I_eV / g4ionis.mean_excitation_eV(gas.fractions, name=gas.name))
+    s = d / (2 * np.log(10))
+    assert 11.5 < C - d <= 12.25 and (m, d0) == (3.0, 0.0) and 0 < abs(s) < 1e-4
+    assert abs(x0 - (2.0 + s)) < 1e-12 and abs(x1 - (4.0 + s)) < 1e-12
+    assert abs(a - 2 * np.log(10) * ((C - d) / (2 * np.log(10)) - 2.0) / 8.0) < 1e-12
