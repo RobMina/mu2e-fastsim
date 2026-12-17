@@ -100,6 +100,8 @@ def test_generator_auto_resolution():
     assert resolve_generator("auto", ["native"], True) == ("device", ["native"])
     assert resolve_generator("device", [], True) == ("device", ["native"])
     assert resolve_generator("native", ["native"], False) == ("native", ["native"])
+    assert resolve_generator("cosmicmu", [], True) == ("cosmicmu", ["native"])        # single muons, mu2efastsim.cosmic_mu
+    assert build_parser().parse_args(["runchain", "native", "--gen", "cosmicmu", "--gen-events", "10"]).gen == "cosmicmu"
     with pytest.raises(SystemExit, match="gen tables"):
         resolve_generator("auto", [], False)
     with pytest.raises(SystemExit, match="gen tables"):

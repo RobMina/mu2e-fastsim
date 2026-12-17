@@ -128,10 +128,3 @@ def test_bad_cut_refused():
     with pytest.raises(ValueError, match="kinetic-energy cut"):
         CMU.generator(dataclasses.replace(CONFIG, min_ke_mev=0.0))
 
-
-def test_runchain_admits_cosmicmu():
-    crv = pytest.importorskip("crvfastsim.analyses.runchain")
-    from crvfastsim.cli import build_parser
-    assert crv.resolve_generator("cosmicmu", [], True) == ("cosmicmu", ["native"])
-    a = build_parser().parse_args(["runchain", "native", "--gen", "cosmicmu", "--gen-events", "10"])
-    assert a.gen == "cosmicmu"
