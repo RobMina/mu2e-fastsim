@@ -39,17 +39,31 @@ def mixed(n=6, per=2, seed=0):
     return steps, timing
 
 
+def group_inputs(steps, timing, b0, u, rows):
+    """Device inputs of microbunches [b0, b0 + u), built here independently of the route: the steps of those
+    microbunches padded to rows (events relative to b0), the timing padded to u (padded microbunches masked)."""
+    sel = (steps["event"] >= b0) & (steps["event"] < b0 + u)
+    k = int(sel.sum())
+    pad = lambda v, dtype: np.concatenate([np.asarray(v[sel], dtype), np.zeros(rows - k, dtype)])  # noqa: E731
+    cols = {c: pad(steps[c], float) for c in (*D.STEP_FLOATS, "t0", "t1")}
+    cols.update(bar=pad(steps["bar"], np.int64), pdg=pad(steps["pdg"], np.int64))
+    live = np.arange(b0, b0 + u) < len(timing.mc_pbtime)
+    take = lambda v, fill: np.where(live, np.asarray(v, float)[np.minimum(np.arange(b0, b0 + u),  # noqa: E731
+                                                                          len(v) - 1)], fill)
+    tm = dict(mc_pbtime=take(timing.mc_pbtime, 0.), reco_pbtime=take(timing.reco_pbtime, 0.),
+              event_length=take(timing.event_length, float(np.max(timing.event_length))), event_mask=live)
+    return dict(columns=cols, mask=np.arange(rows) < k, event=pad(steps["event"] - b0, np.int64)), tm
+
+
 def apply_pulses(route, steps, timing, seed, rows, caps):
     """The pulses of every group from Adapter.apply (its own key split and stage order) at the given capacities."""
     _, geom, counters, cond, cfg, tabs, pmap = route.env
     m = D.prepare(geom, cond, cfg, counters, dict(caps), tabs, pmap)
     fn = jax.jit(m.apply)
-    ev = np.asarray(steps["event"])
     n, u = len(timing.mc_pbtime), route.u
-    edges = np.searchsorted(ev, np.arange(0, n + u, u))
     parts = []
-    for g, b0 in enumerate(range(0, n, u)):
-        col, tm = route.group(steps, timing, int(edges[g]), int(edges[g + 1]), b0, rows)
+    for b0 in range(0, n, u):
+        col, tm = group_inputs(steps, timing, b0, u, rows)
         tables, err = jax.device_get(fn(col, tm, m.assets, jax.random.fold_in(jax.random.key(seed), b0)))
         assert not any(bool(v) for v in err.values()), {k: bool(v) for k, v in err.items() if bool(v)}
         p = tables["pulses"]
@@ -143,17 +157,32 @@ def test_shipped_capacity_file():
         R.Route.from_file((SimpleNamespace(name="run2_v09"),) + (None,) * 6, path)
 
 
-def test_clusters_are_the_fastmc_table(setup):
-    """The host finder's clusters come back as fastmc's coincidence table (same columns as an empty one)."""
+def test_clusters_match_the_numpy_finder(setup):
+    """The host finder's clusters, as fastmc's coincidence table, against coinc.find_event per event: two events
+    with a four-layer coincidence each (the pulses of test_mixing_device_crv's packing test), a stray pulse, and an
+    empty input."""
     from crvfastsim.deadtime import fastmc as FM
+    from crvfastsim.reco import coinc as CO
     route = R.Route(env_of(setup), {16: capacity(**ROOMY)}, u=4)
-    steps, timing = mixed()
-    P = route.pulses(steps, timing, seed=7)
+    P = dict(ev=np.array([0] * 4 + [1] * 5), bar=np.array([0, 1, 2, 3, 0, 1, 2, 3, 0]), sipm=np.array([0] * 8 + [1]),
+             seq=np.zeros(9, np.int64), idx=np.array([0, 1, 2, 3, 0, 1, 2, 3, 4]),
+             time=np.array([300., 302., 304., 306., 700., 702., 704., 706., 701.]), pe=np.full(9, 12.),
+             reflected=np.zeros(9, bool))
     table = route.clusters(P)
     empty = FM.coinc_table([], setup[0])
-    assert table.keys() == empty.keys()
-    n = len(table["ev"])
-    assert all(len(v) == n for v in table.values())
-    assert set(np.unique(table["ev"])) <= set(np.unique(P["ev"]))
+    assert table.keys() == empty.keys() and all(len(v) == len(table["ev"]) for v in table.values())
+    geometry = CO.sector_geom(setup[0], setup[3])
+    fcfg = setup[2].finder if setup[2].finder is not None else CO.FinderConfig()
+    expected = []
+    for ev in (0, 1):
+        sel = P["ev"] == ev
+        expected.extend((ev, c) for c in CO.find_event({k: v[sel] for k, v in P.items() if k != "ev"}, geometry,
+                                                       setup[1].status, fcfg))
+    assert len(table["ev"]) == len(expected) == 2
+    for row, (ev, cluster) in enumerate(expected):
+        assert table["ev"][row] == ev
+        np.testing.assert_allclose(table["pe"][row], cluster["pe"], rtol=2e-6)
+        np.testing.assert_allclose(table["time"][row], cluster["avgtime"], rtol=2e-6)
+        assert table["nlayers"][row] == 4 and table["nhits"][row] >= 4
     none = route.clusters({c: v[:0] for c, v in P.items()})
     assert none.keys() == empty.keys() and len(none["ev"]) == 0

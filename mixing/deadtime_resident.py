@@ -43,11 +43,22 @@ GROW = {"crv_substeps": ("substeps",), "crv_photons": ("photons",), "crv_thermal
         "crv_charge_clusters": ("charge_clusters",), "crv_cluster_charges": ("charges_per_cluster",),
         "crv_waveform_samples": ("waveform_samples",), "crv_digis": ("digis",),
         "crv_reco_waveforms": ("reco_waveforms",), "crv_reco_samples": ("reco_samples",),
-        "crv_pulse_window": ("reco_samples",), "crv_pulse_rounds": ("pulse_rounds",)}
-FATAL = ("crv_input", "crv_timing", "crv_optics_numeric", "crv_nonfinite")
+        "crv_pulse_rounds": ("pulse_rounds",)}
+# crv_pulse_window: a saturated plateau longer than the fit window's fixed slots (pulsefit_jax.PLATEAU_SLOTS); the
+# full chain refits those waveforms on the host, which this route does not do, so it stops instead of growing
+FATAL = ("crv_input", "crv_timing", "crv_optics_numeric", "crv_nonfinite", "crv_pulse_window")
+MAX_REGROWS = 8               # regrowths of one group before the route gives up
+NEW_TIER_MARGIN = 1.25        # rows of a new tier above the top one: the group's rows times this, rounded up
 # buffers that scale with the padded step rows of a tier (a new tier above the top one scales them)
-SCALE_ROWS = ("substeps", "photons", "charge_clusters", "digis", "reco_waveforms")
+SCALE_ROWS = ("substeps", "photons", "ct1", "ct2", "ct3", "charge_clusters", "digis", "reco_waveforms")
 PULSE_FIELDS = ("ev", "idx", "bar", "sipm", "time", "pe", "seq")
+
+
+class _Timing:
+    """The timing fields a group reads (onspill.EventTiming has them too)."""
+
+    def __init__(self, mc_pbtime, reco_pbtime, event_length):
+        self.mc_pbtime, self.reco_pbtime, self.event_length = mc_pbtime, reco_pbtime, event_length
 
 
 def round_rows(n, quantum=ROWS_QUANTUM):
@@ -80,7 +91,7 @@ class Route:
             raise ValueError("a resident route needs at least one row tier")
         self.env, self.u = env, int(u)
         self.tiers = {int(r): json.loads(json.dumps(c)) for r, c in sorted(tiers.items())}
-        self._programs = {}
+        self._programs, self._assets = {}, None
         self.stats = dict(groups=0, promoted=0, regrown=0, new_tiers=0, compiles=0, compile_s=0.0, device_s=0.0,
                           finder_s=0.0)
 
@@ -96,7 +107,9 @@ class Route:
 
     # ---------------------------------------------------------------------------------------------------- programs
     def program(self, rows):
-        """(Adapter, device assets, jitted charges -> digis -> pulses) of a tier, compiled on first use."""
+        """(Adapter, device assets, compiled charges -> digis -> pulses) of a tier, compiled ahead of its first
+        group (compile_s; device_s is then the warm device time). The assets do not depend on the capacities: one
+        device copy serves every tier."""
         if rows not in self._programs:
             import jax
             import jax.numpy as jnp
@@ -104,7 +117,9 @@ class Route:
             _, geom, counters, cond, cfg, tabs, pmap = self.env
             t0 = time.perf_counter()
             m = DC.prepare(geom, cond, cfg, counters, json.loads(json.dumps(self.tiers[rows])), tabs, pmap)
-            assets = jax.device_put(m.assets)
+            if self._assets is None:
+                self._assets = jax.device_put(m.assets)
+            assets = self._assets
 
             def run(collection, timing, assets, key):
                 kq, kd = jax.random.split(key)          # the charge and digi keys of Adapter.apply
@@ -116,18 +131,21 @@ class Route:
                     if value.dtype.kind == "f":
                         bad |= jnp.any(p["mask"] & ~jnp.isfinite(value))
                 return p, {**eq, **ed, **ep, "crv_nonfinite": bad}
-            self._programs[rows] = (m, assets, jax.jit(run))
+            col, tm = self.group({c: np.zeros(0) for c in (*DC.STEP_FLOATS, "t0", "t1", "bar", "pdg", "event")},
+                                 _Timing(np.zeros(self.u), np.zeros(self.u), np.ones(self.u)), 0, 0, 0, rows)
+            compiled = jax.jit(run).lower(col, tm, assets, jax.random.key(0)).compile()
+            self._programs[rows] = (m, assets, compiled)
             self.stats["compiles"] += 1
             self.stats["compile_s"] += time.perf_counter() - t0
         return self._programs[rows]
 
     def tier_for(self, n):
-        """The smallest tier holding n step rows; above the top tier, a new tier with the step-driven buffers scaled
-        from the top one (shared charge buffers)."""
+        """The smallest tier holding n step rows; above the top tier, a new tier of NEW_TIER_MARGIN x n rows with
+        the step-driven buffers scaled from the top one (shared charge buffers)."""
         for rows in self.tiers:
             if rows >= n:
                 return rows
-        top, rows = max(self.tiers), round_rows(n)
+        top, rows = max(self.tiers), round_rows(n * NEW_TIER_MARGIN)
         caps = {k: v for k, v in self.tiers[top].items() if k not in BLOCKS}
         for name in SCALE_ROWS:
             caps[name] = int(math.ceil(caps[name] * rows / top))
@@ -139,7 +157,8 @@ class Route:
         """Grow a tier's flagged buffers (a per-block charge buffer falls back to the shared one first)."""
         fatal = [f for f in flags if f in FATAL]
         if fatal:
-            raise RuntimeError(f"fatal CRV flags {fatal}")
+            raise RuntimeError(f"fatal CRV flags {fatal}" + (" (a saturated plateau beyond the fit window: the host "
+                               "refit of the full chain is not on this route)" if "crv_pulse_window" in fatal else ""))
         caps = json.loads(json.dumps(self.tiers[rows]))
         for flag in flags:
             if flag == "crv_photons" and "photon_blocks" in caps:
@@ -161,8 +180,8 @@ class Route:
         from mixing import device_crv as DC
         k, u = b - a, self.u
         cols = {}
-        for c in (*DC.STEP_FLOATS, "t0", "t1"):
-            v = np.zeros(rows, np.asarray(steps[c]).dtype)
+        for c in (*DC.STEP_FLOATS, "t0", "t1"):          # float64 (exact for float32 pool columns): one program
+            v = np.zeros(rows, np.float64)
             v[:k] = steps[c][a:b]
             cols[c] = v
         for c in ("bar", "pdg"):
@@ -195,10 +214,12 @@ class Route:
             rows = self.tier_for(b - a)
             col, tm = self.group(steps, timing, a, b, b0, rows)
             key = jax.random.fold_in(jax.random.key(seed), b0)
-            t0 = time.perf_counter()
+            regrows = 0
             while True:
                 _, assets, fn = self.program(rows)
+                t0 = time.perf_counter()
                 p, err = jax.device_get(fn(*jax.device_put((col, tm)), assets, key))
+                self.stats["device_s"] += time.perf_counter() - t0
                 bad = [k for k, v in err.items() if bool(v)]
                 if not bad:
                     break
@@ -208,8 +229,11 @@ class Route:
                     col, tm = self.group(steps, timing, a, b, b0, rows)
                     self.stats["promoted"] += 1
                 else:
+                    regrows += 1
+                    if regrows > MAX_REGROWS:
+                        raise RuntimeError(f"group of microbunches {b0}-{b0 + u - 1} still overflows {bad} after "
+                                           f"{MAX_REGROWS} regrowths")
                     self.grow(rows, bad)
-            self.stats["device_s"] += time.perf_counter() - t0
             self.stats["groups"] += 1
             keep = np.asarray(p["mask"])
             parts.append({c: (np.asarray(v)[keep] + b0 if c == "ev" else np.asarray(v)[keep])
@@ -224,10 +248,10 @@ class Route:
         finder model ignores reflected pulses, as the full chain)."""
         from crvfastsim.deadtime import fastmc as FM
         from crvfastsim.reco import coinc as CO, coinc_jax as CJ
-        _, geom, counters, cond, _, _, _ = self.env
+        _, geom, counters, cond, cfg, _, _ = self.env
         if not len(P["ev"]):
             return FM.coinc_table([], geom)
-        fcfg = self.program(next(iter(self.tiers)))[0].fcfg
+        fcfg = cfg.finder if cfg.finder is not None else CO.FinderConfig()      # device_crv.prepare's finder
         o = np.lexsort((P["idx"], P["ev"]))
         P = {k: np.asarray(v)[o] for k, v in P.items()}
         refl = P["reflected"] if getattr(fcfg, "ignore_reflected_pulses", False) and "reflected" in P else None
@@ -252,7 +276,8 @@ def _parser():
     ap.add_argument("--pools", type=Path, required=True, help="manifest JSON of dumped pool files")
     ap.add_argument("--tracks", type=Path, required=True, help="npz with t_trk: stock selected track times")
     ap.add_argument("--bunches", type=int, default=2000)
-    ap.add_argument("--batch", type=int, default=100, help="microbunches mixed and responded per batch")
+    ap.add_argument("--batch", type=int, default=1000,
+                    help="microbunches mixed and responded per batch (fastmc's draws need fastmc's --batch)")
     ap.add_argument("--seed", type=int, default=20261206)
     ap.add_argument("--rc", default=DEFAULT_RC)
     ap.add_argument("--capacities", type=Path, default=None,
@@ -267,6 +292,10 @@ def _parser():
     ap.add_argument("--save-coinc", type=Path)
     ap.add_argument("--out", type=Path, required=True)
     return ap
+
+
+def _json(x):
+    return x.item() if isinstance(x, np.generic) else float(x)
 
 
 def main(argv=None):
@@ -315,22 +344,27 @@ def main(argv=None):
     lad, names, coinc = FM.deadtime_ladder(coinc, a.bunches, np.load(a.tracks)["t_trk"],
                                            np.random.default_rng([a.seed, 2]), counters, approx, fdt)
     inten, mult = np.concatenate(inten_all), np.concatenate(mult_all)
-    rep = dict(route="resident", bunches=a.bunches, rc=a.rc, precision=precision.NAME,
+    rep = dict(route="resident", bunches=a.bunches, batch=a.batch, rc=a.rc, precision=precision.NAME,
                approximations=dataclasses.asdict(approx), seed=a.seed, capacities=str(path), u=u,
                binomial=sorted({c.get("binomial", "jax") for c in route.tiers.values()}),
                steps=n_steps, steps_per_bunch=n_steps / a.bunches,
                intensity_law="empirical" if law.empirical is not None else "lognormal",
                intensity_mean=float(inten.mean()), donors_per_bunch=dict(zip(FM.STREAMS, mult.mean(0).tolist())),
                pool_events={s: int(sum(p.nevents for p in v)) for s, v in pools.items()},
-               timing_s=dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp), route_stats=route.stats,
+               timing_s=dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp,
+                             response_warm=t_resp - route.stats["compile_s"]), route_stats=route.stats,
                tiers=sorted(route.tiers), coinc=int(len(coinc["ev"])),
                bunches_per_s_response=a.bunches / t_resp if t_resp else None,
+               bunches_per_s_response_warm=(a.bunches / (t_resp - route.stats["compile_s"])
+                                            if t_resp > route.stats["compile_s"] else None),
                coinc_per_bunch=FM.per_bunch_rates(coinc, a.bunches, names),
                unassigned=float(np.mean(coinc["sector"] < 0)) if len(coinc["sector"]) else 0.0,
                ladder=FM._ladder_rep(lad))
     if a.save_coinc:
+        a.save_coinc.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(a.save_coinc, n=a.bunches, **coinc)          # fastmc --save-coinc's layout
-    a.out.write_text(json.dumps(rep, indent=1, default=float))
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(rep, indent=1, default=_json))
     print(json.dumps({k: v for k, v in rep.items() if k in ("coinc", "bunches_per_s_response", "tiers")}))
 
 

@@ -21,7 +21,8 @@ configuration, gives:
   - Buffers with a demand counter then took 1.15 times the largest demand per group; the others stayed as grown.
   - Each tier scales the step-driven buffers to its rows, with a further 1.25 on the lower tier.
 - **Per-block charge buffers** (`photon_blocks`, `substep_blocks`, one entry per charge block). 1.15 times each
-  block's demand over the 300 microbunches, capped at the shared buffer.
+  block's demand over the 300 microbunches, capped at the shared buffer. The top tier takes, block by block, at least
+  the lower tier's width, so a group promoted for a per-block overflow fits there.
 - **Both dtypes.** The file holds, key by key, the larger of the float64 and float32 sizes. With these sizes the
   300 microbunches ran without a promotion or a regrowth in both dtypes.
 - **`binomial`** is `"stable"`. Kernel A's draws do not depend on the buffer sizes, so the per-block buffers give
@@ -30,8 +31,11 @@ configuration, gives:
 ## Overflows
 
 - Every buffer has an overflow flag, and an overflow never reaches the outputs.
+- A saturated pulse plateau longer than the fit window stops the run: the full chain refits those waveforms on the
+  host, which this route does not do.
 - A group that overflows runs again on the next tier.
-- On the top tier, the flagged buffers grow and the tier recompiles. A per-block charge buffer falls back to the
-  shared one first; with the stable sampler that gives the same pulses.
-- A group with more steps than the top tier gets a new tier, with its step-driven buffers scaled from the top one.
+- On the top tier, the flagged buffers grow (up to 8 times per group) and the tier recompiles. A per-block charge
+  buffer falls back to the shared one first; with the stable sampler that gives the same pulses.
+- A group with more steps than the top tier gets a new tier of 1.25 times its rows, with its step-driven buffers
+  (including the SiPM cross-talk candidates) scaled from the top one.
 - The run report counts the promotions, regrowths and new tiers (`route_stats`).

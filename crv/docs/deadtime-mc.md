@@ -101,7 +101,7 @@ chain with the response on the device. It lives in `mixing` because it uses `mix
 does not import `mixing`.
 
 It keeps fastmc's host steps unchanged: pools, intensity and donor draws, event timing (same random draws for the
-same seed and batch), the coincidence table, the track pairing and the ladder. Steps 4 and 5 change:
+same seed and `--batch`), the coincidence table, the track pairing and the ladder. Step 4 (`respond`) changes:
 
 - **Response.** Groups of 4 microbunches go through `device_crv`'s charges, digis and pulses. Each group is padded
   to a row tier with explicit capacities (`mixing/deadtime_capacities/<rc>.json`). An overflow sends the group to
