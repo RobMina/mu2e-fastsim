@@ -1,6 +1,8 @@
 """crvfastsim.design.pmiss_jax: veto.p_miss on the device (p_miss backend "jax") against its host twin (backend
 "numpy"). The inputs are the ones fom.evaluate passes to p_miss (recorded with a spy), so groups, finder cuts and the
-time window see real crossings. Bound (pmiss_jax docstring): |P_miss - host| <= 1e-12 per track, the same rows."""
+time window see real crossings. Bound (pmiss_jax docstring): |P_miss - host| <= 1e-12 per track, the same rows.
+The float32/float64 parameters are the chain dtype; the device precision mode (MU2EFS_DEVICE_FLOAT) is the CI lane's
+(float64 per PR, float32 in the nightly lane); P_miss is float64 in both."""
 import sys
 from pathlib import Path
 
@@ -162,3 +164,19 @@ def test_ordered_sums_are_numpys():
     np.multiply.at(ref, idx, w)
     got = np.asarray(sums.multiply_at_ordered(jnp.ones(50), jnp.asarray(idx), jnp.asarray(w)))
     np.testing.assert_array_equal(got, ref)
+
+
+def test_window_capacity_retry_and_host_fallback(monkeypatch, counters):
+    """Tiny window tiers and FEB slots: the overflow retry gives the same P_miss; beyond MAX_TIERS, "jax" raises and
+    "auto" runs the block on the host."""
+    ctx, mu = _ctx(counters), _muons(1500)
+    calls, _ = _record(monkeypatch, M.Design(), mu, ctx, F.FomConfig(time_window=TW_PHASE), np.float64)
+    monkeypatch.setattr(PJ, "_CAPS", {"KF": 1, "BMAX": 2})
+    _compare(calls, need_lt1=1)
+    assert PJ._CAPS["BMAX"] > 2 and PJ._CAPS["KF"] > 1                   # the retry ran
+    monkeypatch.setattr(PJ, "_CAPS", {"KF": 1, "BMAX": 2})
+    monkeypatch.setattr(PJ, "MAX_TIERS", 2)
+    d = _args(*calls[0])
+    with pytest.raises(PJ.CapacityError):
+        V.p_miss(**d, backend="jax")
+    np.testing.assert_array_equal(V.p_miss(**d, backend="auto")[0], V.p_miss(**d, backend="numpy")[0])

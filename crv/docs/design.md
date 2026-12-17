@@ -173,7 +173,9 @@ cut, and the time window (candidates, slots, FEB slots, screening, the keyed sam
 `hepsimkernels.coincidence_jax`). Per-cell sums and the per-track product follow NumPy's order
 (`hepsimkernels.device.sums.add_at_ordered`). P_miss stays float64 in both chain dtypes and is within 1e-12 of
 "numpy" per track: the Poisson tails, the Poisson-binomial recurrence and the device draws differ by float rounding
-only. The diagnostic finder options `finder_slope_test` "line" and `rect_finder` "most_lit" stay on the host.
+only. The diagnostic finder options `finder_slope_test` "line" and `rect_finder` "most_lit", and a time window
+without track keys, stay on the host; so does a block with more than 1024 window candidates of one group on one
+side ("auto"). With the device p_miss, `time_window_backend` has no effect (it selects the host p_miss's window).
 `FomConfig.light_backend` "jax" (the default "auto" when JAX is installed; numpy without it) computes the expected PE
 and the arrival-time moments of every reached row (`sector_pe`, also `swap.sector_pe` with its per-sector optics) in
 one device call over all sectors' tables (`scintfibrefastsim.response.optics_jax`, with the Mu2e constants bound in

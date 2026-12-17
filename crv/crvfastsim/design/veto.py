@@ -952,8 +952,12 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
     this code), "auto" (p_miss_backend)."""
     if p_miss_backend(backend, finder, timing) == "jax":
         from . import pmiss_jax
-        return pmiss_jax.p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_sec, finder,
-                                group, timing, tw_cache)
+        try:
+            return pmiss_jax.p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_sec, finder,
+                                    group, timing, tw_cache)
+        except pmiss_jax.CapacityError:
+            if backend != "auto":
+                raise                         # "auto": a block beyond the device's window tiers runs here instead
     nsec = len(n_layers_sec)
     nmax = int(np.max(n_layers_sec)) if nsec else 1
     out = np.ones(n_tracks)

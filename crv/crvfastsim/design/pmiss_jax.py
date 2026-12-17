@@ -65,22 +65,16 @@ def _pdtr(kk, mu):
     return jnp.where(kk < 0, _PDTR_NEG, jax.scipy.special.gammaincc(jnp.maximum(kk, 0.0) + 1.0, mu))
 
 
-_FINDER_TABLES = {}
-
-
-def finder_tables(dg):
-    """Per-bar finder constants of a design (cached per DesignGeometry): x, y (veto.finder_positions), triangle."""
+def finder_inputs(dg, bar, x_corr=None):
+    """Per-crossing finder constants (no per-design cache, no per-bar shapes in the jitted call): x, y
+    (veto.finder_positions of the crossed bars), triangle, x correction; and whether the design has prisms."""
     from . import veto as V
-    key = id(dg)
-    hit = _FINDER_TABLES.get(key)
-    if hit is not None and hit[0] is dg:
-        return hit[1]
-    bars = np.arange(len(dg.sector))
-    fx, fy = V.finder_positions(dg, bars)
-    tri = np.zeros(len(bars), bool) if dg.orient is None else np.asarray(dg.triangle, bool)
-    t = dict(fx=np.asarray(fx, np.float64), fy=np.asarray(fy, np.float64), tri=tri)
-    _FINDER_TABLES[key] = (dg, t)
-    return t
+    bar = np.asarray(bar, np.int64)
+    fx, fy = V.finder_positions(dg, bar)
+    tri = np.zeros(len(bar), bool) if dg.orient is None else np.asarray(dg.triangle, bool)[bar]
+    xc = None if x_corr is None else np.asarray(x_corr, np.float64)[bar]
+    prisms = dg.orient is not None and bool(np.any(dg.triangle))
+    return np.asarray(fx, np.float64), np.asarray(fy, np.float64), tri, xc, prisms
 
 
 def _mix(x):
@@ -147,7 +141,6 @@ def _finder(a, gi, cell, gvalid, thr_g, k_g, gs, sector, M, nmax, grouped, fmode
     """veto.finder_factor (slope_test stock, rect_finder any) per group [M]."""
     prisms, weighted, rect, xcorr = fmode
     valid = a["valid"]
-    bar = a["bar"]
     pes = a["pe"]
     pet = pes[:, 0] + pes[:, 1]
     lo = _group_cut(a, "min_slope", gi, valid, sector, gs, M, grouped, "min")
@@ -155,8 +148,8 @@ def _finder(a, gi, cell, gvalid, thr_g, k_g, gs, sector, M, nmax, grouped, fmode
     msd = _group_cut(a, "max_slope_diff", gi, valid, sector, gs, M, grouped, "max")
     min_pe = _group_cut(a, "min_pe", gi, valid, sector, gs, M, grouped, "min")
     NC = M * nmax
-    fx, fy, tri = a["fx"][bar], a["fy"][bar], a["tri"][bar]
-    xc = a["xcorr"][bar] if xcorr else None
+    fx, fy, tri = a["fx"], a["fy"], a["tri"]                                   # per crossing [M]
+    xc = a["xcorr"] if xcorr else None
     lit_l = jnp.zeros(NC, bool).at[jnp.where(valid, cell, NC)].max(pet > 0, mode="drop")
     m_g = jnp.minimum(k_g, lit_l.reshape(M, nmax).sum(1))
     ok = jnp.zeros(M, bool)
@@ -312,9 +305,11 @@ def _time_window(a, gi, cell, gvalid, mu, thr_g, k_g, gs, sector, M, nmax, group
         over_b = over_b | jnp.any(need & (K > BMAX))
         qs = jnp.zeros((M, S))
         b = 2
-        tb = jnp.where(K <= 2, 2, 1 << jnp.ceil(jnp.log2(jnp.maximum(K, 2).astype(jnp.float64))).astype(jnp.int64))
+        km1 = jnp.maximum(K, 2).astype(jnp.int64) - 1                 # tier: the smallest power of two >= K (integer)
+        tb = jnp.left_shift(jnp.int64(1), 64 - jax.lax.clz(km1))
+        over_b = over_b | jnp.any(need & (tb > BMAX))
         while b <= BMAX:
-            ch_ = CJ.window_chunk(S, P, b)
+            ch_ = min(CJ.window_chunk(S, P, b), M)                # never more slots per chunk than groups
 
             def body(acc, idx, live, b=b, sd=sd, cT=cT, cS=cS, cL=cL, K=K, cstart=cstart, Af=Af):
                 j = jnp.arange(b)
@@ -345,7 +340,11 @@ def _time_window(a, gi, cell, gvalid, mu, thr_g, k_g, gs, sector, M, nmax, group
     return f, jnp.stack([over_b, over_kf])
 
 
-_CAPS = {"KF": 8, "BMAX": 64}
+_CAPS = {"KF": 8, "BMAX": 64}     # grown process-wide on overflow (a later block starts at the larger shapes)
+
+
+class CapacityError(ValueError):
+    """A group has more time-window candidates on one side than MAX_TIERS (veto.p_miss "auto" runs it on the host)."""
 
 
 def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_sec, finder=None, group=None,
@@ -382,18 +381,15 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
              thr_sec=jnp.asarray(np.asarray(thr_sec, np.float64)), k_sec=jnp.asarray(np.asarray(k_sec, np.int64)))
     fmode = None
     if finder is not None:
-        ft = finder_tables(finder["dg"])
-        prisms = bool(ft["tri"].any())
+        bar = np.asarray(finder["bar"], np.int64)
+        fx, fy, tri, xc, prisms = finder_inputs(finder["dg"], bar, finder.get("x_corr"))
         weighted = finder.get("prism_positions", "weighted") == "weighted"
         xcorr = finder.get("x_corr") is not None
         frac = finder.get("candidate_min_frac", None if timing is None else timing["cfg"].candidate_min_frac)
         if frac is None:
             frac = V.TimeWindowConfig.candidate_min_frac
-        bar = np.asarray(finder["bar"], np.int64)
-        rect = bool(not prisms or not ft["tri"][bar].all())
-        a.update(bar=pad(bar, 0, np.int64), fx=jnp.asarray(ft["fx"]), fy=jnp.asarray(ft["fy"]),
-                 tri=jnp.asarray(ft["tri"]),
-                 xcorr=jnp.asarray(np.asarray(finder["x_corr"], np.float64)) if xcorr else jnp.zeros(1),
+        rect = bool(not prisms or not tri.all())
+        a.update(fx=pad(fx, 0.0), fy=pad(fy, 0.0), tri=pad(tri, False), xcorr=pad(xc, 0.0) if xcorr else jnp.zeros(1),
                  finder_frac=jnp.float64(frac))
         for kk_ in ("min_slope", "max_slope", "max_slope_diff", "min_pe"):
             a[kk_] = jnp.asarray(np.asarray(finder[kk_], np.float64))
@@ -424,7 +420,7 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
             break
         if flags[0]:
             if tmode[4] >= MAX_TIERS:
-                raise ValueError(f"time window: a group has more than {MAX_TIERS} candidates on one side")
+                raise CapacityError(f"time window: a group has more than {MAX_TIERS} candidates on one side")
             _CAPS["BMAX"] = tmode[4] = tmode[4] * 2
         if flags[1]:
             _CAPS["KF"] = tmode[3] = tmode[3] * 2

@@ -134,7 +134,8 @@ class FomConfig:
                                        # installed, numpy for lines)
     time_window_backend: str = "auto"  # the time window's samples and window search (veto.time_window_factor):
                                        # "jax" (timewindow_jax: equal to "numpy" up to float rounding, about 2x
-                                       # (lines) to 4x (replicas) faster), "numpy", or "auto" (jax when installed)
+                                       # (lines) to 4x (replicas) faster), "numpy", or "auto" (jax when installed);
+                                       # used by the host p_miss only (the device p_miss has its own window)
     light_backend: str = "auto"        # expected PE and arrival times of the reached rows (optics.expected_pe(_native)):
                                        # "jax" (every sector in one device call, scintfibrefastsim optics_jax: equal
                                        # to "numpy" up to float rounding), "numpy", or "auto" (jax when installed)

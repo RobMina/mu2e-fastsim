@@ -714,9 +714,16 @@ def nominal_key(muons, ctx, cfg, dtype):
         _file_digest(twin, h)
     from hepsimkernels import convex, crossings                # veto's prism clipping, box hits and paths
     mods = [convex, crossings]
-    if V.p_miss_backend(cfg.p_miss_backend) == "jax":          # the device p_miss's finder search and window kernel
-        from hepsimkernels import coincidence_jax, combos, combos_jax
-        mods += [combos, combos_jax, coincidence_jax]
+    dev_pm = V.p_miss_backend(cfg.p_miss_backend) == "jax"
+    dev_tw = cfg.time_window_backend == "jax" or (cfg.time_window_backend == "auto" and V.jax_available())
+    if dev_pm or dev_tw:                                       # the device window kernel (pmiss_jax, timewindow_jax)
+        from hepsimkernels import coincidence_jax
+        from hepsimkernels.device import rng
+        mods += [coincidence_jax, rng]
+    if dev_pm:                                                 # and the device p_miss's finder search and bookkeeping
+        from hepsimkernels import combos, combos_jax
+        from hepsimkernels.device import compact, keysort, sums
+        mods += [combos, combos_jax, compact, keysort, sums]
     for m in mods:
         _file_digest(m.__file__, h)
     return h.hexdigest()[:32]
