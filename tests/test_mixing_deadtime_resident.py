@@ -98,6 +98,7 @@ def test_overflow_promotes_to_the_next_tier(setup):
     route = R.Route(env_of(setup), {8: {**caps, "substeps": 1}, 16: caps}, u=4)   # every group overflows
     P = route.pulses(steps, timing, seed=7)
     assert route.stats["promoted"] == 2 and route.stats["regrown"] == 0
+    assert route.stats["promoted_by"]["crv_substeps"] == 2 and route.stats["regrown_by"] == {}
     assert_same(P, R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7))
 
 
@@ -110,6 +111,7 @@ def test_block_buffer_overflow_falls_back_to_the_shared_buffer(setup):
     route = R.Route(env_of(setup), {16: {**caps, "photon_blocks": [1] * nblocks}}, u=4)
     P = route.pulses(steps, timing, seed=7)
     assert route.stats["regrown"] == 1 and "photon_blocks" not in route.tiers[16]
+    assert route.stats["regrown_by"]["crv_photons"] == 1 and route.stats["promoted_by"] == {}
     assert_same(P, R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7))
 
 
@@ -129,6 +131,7 @@ def test_grow_and_new_tiers_without_compiling(setup):
     assert route.tiers[16]["digis"] == 2 * caps["digis"] and route.tiers[16]["substeps"] == caps["substeps"]
     route.grow(16, ["crv_substeps"])
     assert route.tiers[16]["substeps"] == 2 * caps["substeps"]
+    assert route.stats["regrown_by"] == {"crv_substeps": 2, "crv_digis": 1} and route.stats["regrown"] == 2
     with pytest.raises(RuntimeError, match="fatal"):
         route.grow(16, ["crv_nonfinite"])
     with pytest.raises(RuntimeError, match="no capacity"):

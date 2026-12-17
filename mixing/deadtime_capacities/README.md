@@ -38,4 +38,4 @@ configuration, gives:
   buffer falls back to the shared one first; with the stable sampler that gives the same pulses.
 - A group with more steps than the top tier gets a new tier of 1.25 times its rows, with its step-driven buffers
   (including the SiPM cross-talk candidates) scaled from the top one.
-- The run report counts the promotions, regrowths and new tiers (`route_stats`).
+- The run report counts the promotions, regrowths and new tiers (`route_stats`), the promotions and regrowths per overflow flag (`promoted_by`, `regrown_by`), and gives each tier's capacities at the end of the run (`tier_capacities`): a run that regrew a buffer shows the size to put in this file.

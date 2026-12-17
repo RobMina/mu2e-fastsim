@@ -92,8 +92,9 @@ class Route:
         self.env, self.u = env, int(u)
         self.tiers = {int(r): json.loads(json.dumps(c)) for r, c in sorted(tiers.items())}
         self._programs, self._assets = {}, None
+        # promoted_by / regrown_by: per overflow flag, the groups it moved to the next tier and the top-tier regrowths
         self.stats = dict(groups=0, promoted=0, regrown=0, new_tiers=0, compiles=0, compile_s=0.0, device_s=0.0,
-                          finder_s=0.0)
+                          finder_s=0.0, promoted_by={}, regrown_by={})
 
     @classmethod
     def from_file(cls, env, path=None, binomial=None):
@@ -170,6 +171,8 @@ class Route:
                     caps[name] *= 2
             else:
                 raise RuntimeError(f"CRV flag {flag} has no capacity to grow")
+        for flag in flags:
+            self.stats["regrown_by"][flag] = self.stats["regrown_by"].get(flag, 0) + 1
         self.tiers[rows] = caps
         self._programs.pop(rows, None)
         self.stats["regrown"] += 1
@@ -228,6 +231,8 @@ class Route:
                     rows = higher[0]
                     col, tm = self.group(steps, timing, a, b, b0, rows)
                     self.stats["promoted"] += 1
+                    for f in bad:
+                        self.stats["promoted_by"][f] = self.stats["promoted_by"].get(f, 0) + 1
                 else:
                     regrows += 1
                     if regrows > MAX_REGROWS:
@@ -353,7 +358,7 @@ def main(argv=None):
                pool_events={s: int(sum(p.nevents for p in v)) for s, v in pools.items()},
                timing_s=dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp,
                              response_warm=t_resp - route.stats["compile_s"]), route_stats=route.stats,
-               tiers=sorted(route.tiers), coinc=int(len(coinc["ev"])),
+               tiers=sorted(route.tiers), tier_capacities=route.tiers, coinc=int(len(coinc["ev"])),
                bunches_per_s_response=a.bunches / t_resp if t_resp else None,
                bunches_per_s_response_warm=(a.bunches / (t_resp - route.stats["compile_s"])
                                             if t_resp > route.stats["compile_s"] else None),
