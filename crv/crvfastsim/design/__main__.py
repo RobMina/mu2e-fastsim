@@ -31,6 +31,8 @@ def cmd_muons(a):
     cols = ["pdg", "x", "y", "z", "px", "py", "pz"]
     if a.run is not None and not a.device_cry:
         raise SystemExit("--run sets the run of a --device-cry sample")
+    if a.source != "cry" and not a.device_cry:
+        raise SystemExit("--source cosmicmu generates on the device: give --device-cry <preset> (its target box and cuts)")
     if a.device_cry:                                 # CRY and the overburden on the device, no gen tables
         from . import device_sample
         if a.gen or not a.world or not a.events:
@@ -38,7 +40,7 @@ def cmd_muons(a):
         m = device_sample.build(a.device_cry, a.world, a.counters, a.events, a.seed, chunk=a.chunk, proxy=proxy,
                                 require_gpu=not a.allow_cpu, selected_capacity=a.selected_capacity,
                                 transport_batch=a.transport_batch, backend=a.transport,
-                                run=1400 if a.run is None else a.run)
+                                run=1400 if a.run is None else a.run, source=a.source)
         device_sample.save(a.out, m, proxy)
         extra = {k: v for k, v in m.items() if k.startswith("n_") or k in ("y_plane", "live_seconds", "provenance")}
     elif a.world:                                    # CRV-entry states: world material + scattering to the MSC plane
@@ -241,6 +243,9 @@ def main(argv=None):
                    help="overburden transport: host reference or the device stage-C kernels (design.entry_jax)")
     m.add_argument("--device-cry", choices=("extracted", "run2"),
                    help="generate CRY on the device with this CosmicCRY preset instead of reading gen tables")
+    m.add_argument("--source", choices=("cry", "cosmicmu"), default="cry",
+                   help="--device-cry: CRY showers (default) or single muons from hepsimkernels.cosmicmu (EcoMug method) "
+                        "in the preset's target box")
     m.add_argument("--events", type=int, help="--device-cry: accepted CRY events to generate")
     m.add_argument("--chunk", type=int, default=200000, help="--device-cry: accepted events per CRY chunk")
     m.add_argument("--selected-capacity", type=int, default=8192, help="--device-cry: selected rows per raw batch")
