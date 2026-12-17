@@ -909,8 +909,24 @@ def group_index(names, groups=None):
     return np.array([first[label[n]] for n in names], np.int64)
 
 
+P_MISS_BACKENDS = ("numpy", "jax", "auto")
+
+
+def p_miss_backend(backend, finder=None, timing=None):
+    """The p_miss backend a call runs on: "numpy", or "jax" (pmiss_jax); "auto" is jax when JAX imports and
+    pmiss_jax supports the finder and timing options, else numpy."""
+    if backend not in P_MISS_BACKENDS:
+        raise ValueError(f"p_miss backend {backend!r}: expected one of {P_MISS_BACKENDS}")
+    if backend != "auto":
+        return backend
+    if not jax_available():
+        return "numpy"
+    from . import pmiss_jax
+    return "jax" if pmiss_jax.supported(finder, timing) is None else "numpy"
+
+
 def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_sec, finder=None, group=None,
-           timing=None, tw_cache=None):
+           timing=None, tw_cache=None, backend="numpy"):
     """Per track P(no sector coincidence) [n_tracks] and per (track, sector) P_coinc rows (track, sector, p).
     track, sector, layer [m] per crossing; pe_sides [m, 2]. finder: None (k-of-N and threshold only) or dict(dg,
     bar [m], min_slope, max_slope, max_slope_diff, min_pe [nsec]; optional prism_positions, x_corr, slope_test,
@@ -928,7 +944,13 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
     its crossed members' (checkCombination takes the largest maxTimeDifference of the combination's hits).
     tw_cache: None, or a dict shared by calls on the same crossings, timing and group that differ only in thresholds
     or finder cuts: the time-window factor (which does not depend on the finder cuts) is computed once per
-    (thresholds, k) and reused (the same numbers: its time samples use common random numbers)."""
+    (thresholds, k) and reused (the same numbers: its time samples use common random numbers).
+    backend: "numpy" (this code), "jax" (pmiss_jax: every step in one device call per block, P_miss within 1e-12 of
+    this code), "auto" (p_miss_backend)."""
+    if p_miss_backend(backend, finder, timing) == "jax":
+        from . import pmiss_jax
+        return pmiss_jax.p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_sec, finder,
+                                group, timing, tw_cache)
     nsec = len(n_layers_sec)
     nmax = int(np.max(n_layers_sec)) if nsec else 1
     out = np.ones(n_tracks)

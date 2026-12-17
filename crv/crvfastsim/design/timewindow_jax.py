@@ -21,6 +21,7 @@ import numpy as np
 
 import jax
 import jax.numpy as jnp
+from hepsimkernels import coincidence_jax as CJ
 
 jax.config.update("jax_enable_x64", True)
 
@@ -85,21 +86,7 @@ def _window_q(ts, lay, valid, W, k, pb, nmax):
 
 
 def _q(ts, lay, valid, W, k, pb, nmax):
-    P = 1 << nmax
-    B = jnp.arange(P, dtype=jnp.int32)
-    lbit = jnp.left_shift(jnp.int32(1), lay)                                         # [G, K]
-    a = ts[:, :, :, None]                                                            # anchor
-    j = ts[:, :, None, :]
-    inw = (j >= a) & (j <= a + W[:, None, None, None])                               # [G, S, K, K]
-    mem = jnp.where(inw, lbit[:, None, None, :], 0)
-    mem = jax.lax.reduce(mem, jnp.int32(0), jax.lax.bitwise_or, (3,))               # [G, S, K] layers in window
-    cnt = jax.lax.population_count(B[None, None, None, :] & mem[..., None])          # [G, S, K, P]
-    holds = ((B[None, None, :] >> lay[:, :, None]) & 1).astype(bool)                 # [G, K, P] pattern has anchor
-    ok = (valid[:, None, :, None] & holds[:, None] & (cnt >= k[:, None, None, None])).any(2)   # [G, S, P]
-
-    def add(p, acc):
-        return acc + pb[:, p, None] * ok[:, :, p]
-    return jax.lax.fori_loop(0, P, add, jnp.zeros(ok.shape[:2], jnp.float64))
+    return CJ.window_q(ts, lay, valid, W, k, pb, nmax)        # the window search (hepsimkernels.coincidence_jax)
 
 
 def window_q(ts, lay, valid, W, k, pb, nmax):
