@@ -19,7 +19,7 @@
   "tests/test_mixing_stream_source.py": 16,
   "tests/test_mixing_throughput.py": 20,
   "tests/test_no_site_paths.py": 12,
-  "tests/test_trigger_device.py": 933,
+  "tests/test_trigger_device.py": 1257,
   "tests/test_trigger_device_aprhelix.py": 311,
   "tests/test_trigger_device_calo.py": 91,
   "tests/test_trigger_device_cpr.py": 506,

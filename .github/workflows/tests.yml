@@ -201,7 +201,8 @@ jobs:
           TIER: ${{ steps.tier.outputs.tier }}
         run: |
           case "$TIER" in
-            pr) alt=slow ;; slow) alt=pr ;; f32-pr) alt=f32-slow ;; f32-slow) alt=f32-pr ;; *) alt=pr ;;
+            pr) alt=slow ;; slow) alt=pr ;; f32-pr) alt=f32-slow ;; f32-slow) alt=f32-pr ;;
+            f32-*) alt=f32-pr ;; *) alt=pr ;;
           esac
           # XLA's CPU programs are compiled for the runner's processor, and the compilation cache key holds it: a
           # cache saved on another processor model is never read, so each model has its own cache

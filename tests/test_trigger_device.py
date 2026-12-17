@@ -743,7 +743,6 @@ def test_time_cluster_order_key_leaves_the_clusters_unchanged():
     assert len(np.unique(rec)) == len(rec)                       # recovered hits: distinct keys in add order
 
 
-@pytest.mark.slow
 def test_pair_paths_match_the_batched_multi_path():
     """chain pairs path (the default): cluster refinement and helix fits on the gathered (producer, event, slot) pairs
     give the same clusters as the batched multi path, bit for bit where a consumer reads them, and the same helices as

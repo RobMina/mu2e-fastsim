@@ -12,7 +12,9 @@ cpu=$(printf '%s' "$keep" | sed -E -n "s/^jax2-${suite}-${tier}-([0-9a-f]{8})-[0
 if [ -z "$cpu" ]; then echo "cache key $keep: no processor field, nothing pruned"; exit 0; fi
 re="^jax2-${suite}-${tier}-${cpu}-[0-9a-f]{64}-[0-9a-f]{40}\$"
 # only caches created before KEEP_KEY, so a run never deletes the cache of a newer commit saved meanwhile
-all=$(gh cache list -R "$GITHUB_REPOSITORY" --key "jax2-${suite}-${tier}-${cpu}-" --limit 200 --json key,createdAt \
+# main's caches only: a manual run's cache in a branch's scope stays for the next manual run there
+all=$(gh cache list -R "$GITHUB_REPOSITORY" --ref refs/heads/main --key "jax2-${suite}-${tier}-${cpu}-" --limit 200 \
+      --json key,createdAt \
       --jq '.[]|"\(.createdAt) \(.key)"')
 since=$(printf '%s\n' "$all" | awk -v k="$keep" '$2 == k {print $1}')
 if [ -z "$since" ]; then echo "cache $keep not found: nothing pruned"; exit 0; fi
