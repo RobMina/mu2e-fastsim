@@ -44,6 +44,18 @@ W1 = Workflow(
 
 _TRACKER = (
     Approximation(
+        "ce_transport", "CE chain, start state to the tracker entry plane: transported (default: cechain_jax, eslab "
+        "foils, absorbers and field maps), or drawn from two transfer libraries of the default chain's training "
+        "transports (beamfastsim.entrylib: start -> target-envelope exit -> tracker plane, nearest donors in "
+        "target-local keys, entrance azimuth folded by the axial symmetry); everything after the plane unchanged. "
+        "No library is shipped yet: the level takes DeviceChain(entry_library=(target.npz, downstream.npz))",
+        levels=("transported", "library"), default="transported", sets={"library": {"entry_library": "default"}},
+        fidelity="transported", alternative=NONE,
+        stock="Geant4 transport through the target, absorbers and DS; the transported chain is the closer model (the "
+              "libraries are built from it)",
+        switch="DeviceChain(entry_library=); bench entry cetracker:bench_run with chain kwargs (not the cetracker "
+               "CLI)"),
+    Approximation(
         "calo_albedo", "tracker returns from the calorimeter (backscatter): sampled from a Geant4-built library, or "
         "none; the NumPy tracker has no albedo",
         levels=("library", "none"), default="library", sets={"none": {"albedo": None}}, cli={"none": {"albedo": "none"}},

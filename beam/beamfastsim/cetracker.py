@@ -351,18 +351,26 @@ class DeviceChain:
     in the bucket, so another floor is a new random stream of the same model (other events, the same
     distributions), cheaper on a CPU core where padded lanes cost full price. The albedo's return buffer keeps its
     64-row minimum (its first launch); the floor applies to the return transport's compaction.
+    entry_library (opt-in approximation ce_transport=library): None (default: the CE chain, cechain_jax, transports
+    each birth to the tracker entry plane), or a pair (target library, downstream library) of beamfastsim.entrylib
+    files: the entry state is drawn in two donor stages instead (start -> target-envelope exit -> tracker plane),
+    checked against this geometry and field maps (refused otherwise); births outside the target envelope are
+    refused. Everything downstream of the plane is unchanged; the transport result's "cechain" is None and "entry"
+    holds the draw (exit flags and donor levels).
 
     Births taken from a primary dts (e.g. CeEndpoint) are conditioned on Geant4's own transport of them passing the
     dts PrimaryFilter; this chain transports them afresh, so some of them fail it here (an entry with few or no step
     rows, often after a large energy loss upstream). Compare per generated electron, or apply the emulated filter to
     both arms: `nrow_dts` with `dts_keep` (with the calorimeter's visible energy where there is one)."""
 
+    entry = None                                   # entrylib draw tables (set by __init__ with entry_library)
+
     def __init__(self, offline_root, maps, gdml, geom="Offline/Mu2eG4/geom/geom_2021_PhaseI_v03.txt",
                  response=None, digi_cond=None, dtype="float64", origin=ORIGIN, chord_mm=10.0, lanes=None,
                  ce_unroll=True, ce_shrink=2, digi_chunk=8000, resident_digis=True, complete_outer_wall=False,
                  albedo="default", albedo_species="all", albedo_max_chords=8192, deltas=None, response_config=None,
                  response_cuts=None, nrow_library=None, track_observables="quality", digi_electronics="default",
-                 eloss_rounds=32, lane_floor=None):
+                 eloss_rounds=32, lane_floor=None, entry_library=None):
         if track_observables not in ("quality", "fit"):
             raise ValueError("track_observables: 'quality' or 'fit'")
         self.track_observables = track_observables
@@ -430,6 +438,10 @@ class DeviceChain:
             from trkfastsim.recoresp import nrow as NR
             self.nrow = NR.to_device(NR.load(nrow_library), self.dt)
             self._nrow_sample = jax.jit(NR.sample)
+        self.entry = None                          # beamfastsim.entrylib: drawn CE-chain transport (None: transported)
+        if entry_library is not None:
+            from . import entrylib as EL
+            self.entry = EL.to_device(EL.load(*EL.resolve(entry_library), self.cg, EL.maps_identity(maps)), self.dt)
         self.dl = None                             # trkfastsim.sim.deltas: delta-ray straw steps (None: off)
         if deltas is not None:
             from trkfastsim.sim import deltas as DL
@@ -470,21 +482,28 @@ class DeviceChain:
                 raise ValueError("positron leg: nrow_library (sampled rows) has no tracker steps")
             key = jax.random.fold_in(key, POSITRON_STREAM)
         tic = time.perf_counter()
-        r = cechain_jax.transport(jax.random.fold_in(key, 0), self.cg, self.maps, x, u, p, t0, h=10.0,
-                                  dtype=self.dt, lanes=self.lanes, unroll=self.ce_unroll, shrink=self.ce_shrink,
-                                  device_out=True, positron=bool(positron), **self._mb)
+        entry = None
+        if self.entry is not None:                 # drawn transport (ce_transport=library): two donor stages
+            from . import entrylib as EL
+            entry = EL.sample(self.entry, jax.random.fold_in(key, 7), x, u, np.sqrt(p * p + eioni.ME ** 2) - eioni.ME,
+                              t0, positron=bool(positron))
+            r, has, xe, ue, T, te = None, entry["has_entry"], entry["x"], entry["u"], entry["T"], entry["t"]
+        else:
+            r = cechain_jax.transport(jax.random.fold_in(key, 0), self.cg, self.maps, x, u, p, t0, h=10.0,
+                                      dtype=self.dt, lanes=self.lanes, unroll=self.ce_unroll, shrink=self.ce_shrink,
+                                      device_out=True, positron=bool(positron), **self._mb)
+            has, xe, ue, T, te = r.fate == cechain.PLANE, r.x, r.u, r.T, r.t
         t_ce = time.perf_counter() - tic
-        has = r.fate == cechain.PLANE
-        T = r.T
         pm = jnp.sqrt(T * (T + 2.0 * eioni.ME))
-        un = r.u / jnp.linalg.norm(r.u, axis=1, keepdims=True)
+        un = ue / jnp.linalg.norm(ue, axis=1, keepdims=True)
         pe = un * pm[:, None]
         tic = time.perf_counter()
         if self.nrow is not None:                  # sampled rows: no tracker transport (tracker_rows=sampled)
-            nrow = self._nrow_sample(self.nrow, jax.random.fold_in(key, 6), has, r.x, pe)
-            return dict(cechain=r, has_entry=has, x=r.x, p=pe, t=r.t, tracker=None, nrow=nrow, nrow_dts=None,
+            nrow = self._nrow_sample(self.nrow, jax.random.fold_in(key, 6), has, xe, pe)
+            return dict(cechain=r, entry=entry, has_entry=has, x=xe, p=pe, t=te, tracker=None, nrow=nrow,
+                        nrow_dts=None,
                         timing=dict(cechain_s=round(t_ce, 3), tracker_s=round(time.perf_counter() - tic, 3)))
-        trk = FJ.transport(self.trk, jax.random.fold_in(key, 1), r.x, pe, r.t, active=has, positron=bool(positron),
+        trk = FJ.transport(self.trk, jax.random.fold_in(key, 1), xe, pe, te, active=has, positron=bool(positron),
                            **self._mb)
         nrow = trk.steps["valid"].sum(axis=1)       # the conversion electron's rows (the response layer's input)
         nrow_dts = dts_rows(trk.steps)               # its rows the dts PrimaryFilter counts (first passage)
@@ -496,7 +515,7 @@ class DeviceChain:
         if self.dl is not None:                    # after the albedo: the returns' crossings get deltas too
             trk, out["deltas"] = self._deltas(trk, jax.random.fold_in(key, 5))
         t_trk = time.perf_counter() - tic
-        return dict(cechain=r, has_entry=has, x=r.x, p=pe, t=r.t, tracker=trk, nrow=nrow, nrow_dts=nrow_dts,
+        return dict(cechain=r, entry=entry, has_entry=has, x=xe, p=pe, t=te, tracker=trk, nrow=nrow, nrow_dts=nrow_dts,
                     timing=dict(cechain_s=round(t_ce, 3), tracker_s=round(t_trk, 3)), **out)
 
     def _deltas(self, trk, key):
