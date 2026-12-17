@@ -16,8 +16,8 @@ name: tests
 # model, keyed jax2-<cache>-<tier>-<cpu>-<requirements hash>-<sha> (<cpu>: 8 hex digits of the /proc/cpuinfo model
 # name; XLA compiles for the host processor, so an entry saved on another model is never read): restored from main's
 # last run of the same tier, processor and requirements (else of the same tier and processor after a pin bump; else of
-# the companion tier of the same float, pr <-> slow, the --runslow cache holding every per-PR program; else of another
-# processor) and saved by runs on main. JAX keys each entry by program, compile options, target and jax/jaxlib
+# the companion tier of the same float, pr <-> slow, the --runslow cache holding every per-PR program) and saved by
+# runs on main. JAX keys each entry by program, compile options, target and jax/jaxlib
 # version, so an older cache only supplies the programs still valid.
 # Before a save, the entries this run neither read nor wrote are deleted (the restored files are dated 1970, so the
 # first read of each updates its access time), so a saved cache holds exactly its suite's programs and does not grow
@@ -223,7 +223,6 @@ jobs:
             ${{ steps.key.outputs.prefix }}
             jax2-${{ env.CACHE }}-${{ steps.tier.outputs.tier }}-${{ steps.key.outputs.cpu }}-
             jax2-${{ env.CACHE }}-${{ steps.key.outputs.alt }}-${{ steps.key.outputs.cpu }}-
-            jax2-${{ env.CACHE }}-${{ steps.tier.outputs.tier }}-
       - name: Date the restored cache entries 1970 (a read this run then updates their access time)
         if: steps.tier.outputs.run == 'true'
         run: |
