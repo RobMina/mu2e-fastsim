@@ -80,8 +80,8 @@ def test_live_time_matches_the_target_crossing_rate(sample):
 def test_batch_independent():
     a = CMU.CosmicMuSource(CONFIG, seed=11, batch=4096).generate(3000)[0].to_numpy()
     b = CMU.CosmicMuSource(CONFIG, seed=11, batch=1000).generate(3000)[0].to_numpy()
-    if not F32:
-        assert np.array_equal(a, b)
+    if not F32:     # the same muons; XLA may round the last bit differently for another batch shape
+        assert np.array_equal(a[:, :6], b[:, :6]) and np.allclose(a[:, 6:], b[:, 6:], rtol=1e-12, atol=1e-9)
     else:      # float32: a shape-dependent rounding may flip an acceptance at the edge and shift later rows
         sa = {tuple(r) for r in np.round(a[:, 4:], 0)}
         assert np.mean([tuple(r) in sa for r in np.round(b[:, 4:], 0)]) > 0.99
