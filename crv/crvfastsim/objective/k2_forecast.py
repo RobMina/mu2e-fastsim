@@ -466,8 +466,8 @@ def _pdf_terms(V, nom, law):
 def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, dtype="float64",
                    chunk_steps=1024, alignment_theta=None, sector_filter=TOP_SECTORS, log=print):
     """Cosmic information of a set of lines: dict with the dense global block ``H_gg``, the channel-block couplings
-    ``H_gb`` [n_ch, P, 2] and ``H_bb`` [n_ch, 2, 2] for (e, o) (plus, with cosmic bias offsets, the coupling of the
-    channel's B_bd and of the globals through the overvoltage terms in ``H_gb_v`` / ``H_bv``), the channel list, the
+    ``H_gb`` [n_ch, P, 3] and ``H_bb`` [n_ch, 3, 3] for the channel's (e, o, B_bd) (B_bd couples only with cosmic bias
+    offsets, through the overvoltage terms), the channel list, the
     number of rows and crossings."""
     import jax
     import jax.numpy as jnp
@@ -612,7 +612,6 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
                 selc = Selection(np.full(len(m), thr), tn - nom.window_ns, tn + nom.window_ns)
                 Irow = censored_information(pred, selc)
                 # predictors' Jacobian: columns
-                cols = [gi[n] for n in geometry_names()]
                 Jg = np.zeros((len(m), ROW_PREDICTORS, P))
                 Jg[:, 0, :N_GEO] = d_m[0][:, None] * dq_geo
                 Jg[:, 2, :N_GEO] = d_m[1][:, None] * dq_geo
@@ -682,6 +681,8 @@ def scan_channel_information(nom, dtype="float64"):
     import jax.numpy as jnp
     from hepsimlib.fit.fisher import poisson_information
     from hepsimlib.likelihood.spectra import delay_spectrum, spe_spectrum
+    if dtype == "float64" and not jax.config.read("jax_enable_x64"):
+        raise ValueError("scan_channel_information in float64 needs jax_enable_x64")
     dt = jnp.float64 if dtype == "float64" else jnp.float32
     b_bd = nom.b_op_dac - nom.v_op
     theta0 = np.array([b_bd, 1.0 / nom.v_op, 0.0, nom.spe_sigma0, nom.spe_sigma1,
@@ -702,7 +703,9 @@ def scan_channel_information(nom, dtype="float64"):
         n = rate * t_live
         lam = a * V + b2 * V * V
         spe = spe_spectrum(qe, n, s * V, ped, s0, s1, lam)
-        n_obs = jnp.sum(spe)
+        # the delays start from the pulses already counted in the charge spectrum: their number is data here, not a
+        # second measurement of the rate (no gradient through it)
+        n_obs = jax.lax.stop_gradient(jnp.sum(spe))
         dly = delay_spectrum(te, n_obs, rate, ap * V, taus, wts)
         return jnp.concatenate([spe, dly])
 
@@ -720,7 +723,8 @@ def scan_channel_information(nom, dtype="float64"):
 
 def _stable_cov(H):
     """Covariance of a dense information by a diagonally scaled eigen-decomposition; directions with scaled
-    eigenvalue below 1e-12 of the largest are reported null (their variance infinite) and excluded."""
+    eigenvalue below 1e-12 of the largest are null and left out of the pseudo-inverse (``report`` gives every
+    parameter that loads on one an infinite error)."""
     d = np.sqrt(np.clip(np.diag(H), 1e-300, None))
     Hs = H / np.outer(d, d)
     ev, V = np.linalg.eigh(0.5 * (Hs + Hs.T))
@@ -781,6 +785,18 @@ def combine(partials, nom, *, alignment=None, log=print):
         Hb_gb[ci, :P, 0] += Hgb[ci, :, 2]
         Hb_gb[ci, ie[ci], 0] += Hbb[ci, 0, 2]
         Hb_gb[ci, io[ci], 0] += Hbb[ci, 1, 2]
+    # gauge: a common translation of all modules of a sector is the sector translation (exactly degenerate); module
+    # translations are reported relative to their sector (their sum per sector and axis pinned to zero)
+    gauge = []
+    for sec in TOP_SECTORS:
+        mods = [m for m in TOP_MODULES if m.startswith(sec)]
+        for dof in MODULE_DOF:
+            u = np.zeros(D)
+            u[[gi[f"{m}.{dof}"] for m in mods]] = 1.0
+            gauge.append(u)
+    gscale = 1e3 * max(float(np.max(np.diag(H)[:N_GEO])), 1.0)
+    for u in gauge:
+        H += gscale * np.outer(u, u)
     if alignment is not None:
         for i, ni in enumerate(alignment["names"]):
             for j, nj in enumerate(alignment["names"]):
@@ -824,7 +840,10 @@ def report(comb, partials, nom, *, n_weak=12):
     nf = [names[i] for i in iF]
     cov, ev, V, keep = _stable_cov(Sf)
     err = np.sqrt(np.clip(np.diag(cov), 0, None))
-    nG = comb["n_global"]
+    # a parameter on an exactly degenerate (null) direction is not measured: infinite error, not the pseudo-inverse's
+    null_load = (V[:, ~keep] ** 2).sum(1) if (~keep).any() else np.zeros(len(nf))
+    on_null = null_load > 1e-6
+    err = np.where(on_null, np.inf, err)
     gl = [i for i, n in enumerate(nf) if not n.startswith(("e[", "o["))]
     crb = {nf[i]: float(err[i]) for i in gl}
     # per-channel distributions
@@ -837,6 +856,8 @@ def report(comb, partials, nom, *, n_weak=12):
                crossings_per_sector={s: int(sum(p_["crossings_per_sector"][s] for p_ in partials))
                                      for s in TOP_SECTORS},
                n_channels=int(len(comb["channels"])), fixed_no_information=[names[i] for i in np.flatnonzero(~free)],
+               null_parameters=[nf[i] for i in np.flatnonzero(on_null) if not nf[i].startswith(("e[", "o["))],
+               n_null_channel_terms=int(sum(on_null[i] for i, n in enumerate(nf) if n.startswith(("e[", "o[")))),
                crb_globals=crb, crb_channel_e=dist("e["), crb_channel_o=dist("o["))
     # derived: sector yields = mean e over the sector's channels (gauge mean log gain = 0)
     chans = comb["channels"]
@@ -865,7 +886,7 @@ def report(comb, partials, nom, *, n_weak=12):
         out["crb_channel_scan"] = {nm: dict(median=float(np.median(np.sqrt(cb[:, i, i]))))
                                    for i, nm in enumerate(("B_bd_dac", "gain_slope", "pedestal", "sigma0", "sigma1"))}
         out["crb_channel_scan"]["gain_slope_relative"] = dict(median=float(np.median(np.sqrt(cb[:, 1, 1]) / s0[1])))
-    # weak directions (correlation-scaled), loadings of channel terms summarised
+    # weak directions (information scaled to a unit diagonal), loadings of channel terms summarised
     order = np.argsort(ev)
     weak = []
     for j in order[:n_weak]:
@@ -897,13 +918,17 @@ def report(comb, partials, nom, *, n_weak=12):
                 bc[f"{a_} | {b_}"] = dict(max_abs=float(np.nanmax(np.abs(r))), rms=float(np.sqrt(np.nanmean(r ** 2))))
     out["block_correlations"] = bc
     # K6: geometry (a) vs everything else (b)
-    ga = [i for i, n in enumerate(nf) if n in set(geometry_names())]
-    gb = [i for i in range(len(nf)) if i not in set(ga)]
+    # on the measured parameters only (those on exactly degenerate directions are listed in null_parameters)
+    ga = [i for i, n in enumerate(nf) if n in set(geometry_names()) and not on_null[i]]
+    gb = [i for i in range(len(nf)) if i not in set(ga) and not on_null[i]]
     if ga and gb:
         try:
-            # exactly degenerate directions get a negligible ridge (1e-9 of each diagonal) so that the blocks invert;
-            # a parameter on such a direction then shows |rho| ~ 1 with its partner
-            k6 = sequential_assessment(Sf + np.diag(np.diag(Sf)) * 1e-9, ga, gb, names=nf)
+            sel = np.array(ga + gb)
+            Sm = Sf[np.ix_(sel, sel)]
+            # near-degenerate (not null) directions: a negligible ridge (1e-9 of each diagonal) keeps the blocks
+            # invertible
+            k6 = sequential_assessment(Sm + np.diag(np.diag(Sm)) * 1e-9, np.arange(len(ga)),
+                                       len(ga) + np.arange(len(gb)), names=[nf[i] for i in sel])
             per = k6["bias_per_parameter"]
             top = []
             for ai in range(per.shape[0]):

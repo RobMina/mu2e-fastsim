@@ -225,6 +225,9 @@ def test_combine_and_report(partials):
     assert rep["crb_channel_e"]["n"] == len(comb["channels"])
     assert "EX" in rep["crb_sector_log_yield_gauge"]
     assert "k6" in rep and isinstance(rep["k6"].get("sequential", False), bool)
+    # the module translations are gauged relative to their sector: the EX sector translation is not a null direction
+    assert "EX.ay" not in rep["null_parameters"]
+    assert all(np.isinf(rep["crb_globals"][n]) for n in rep["null_parameters"] if n in rep["crb_globals"])
     assert len(rep["weak_directions"]) == 4
     # an alignment block enters the geometry rows: a tight external constraint caps that parameter's error
     al = dict(names=["EX.ay"], info=[[1.0 / 0.1 ** 2]])
