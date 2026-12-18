@@ -435,10 +435,14 @@ def test_jax_backend_scores_the_same(counters, dtype):
     ctx = _ctx(counters)
     for m in (mu, mb):                                          # straight lines, then the scattered replicas
         a = F.evaluate(M.Design(), m, ctx, F.FomConfig(crossings_backend="numpy"), dtype=dtype)
-        for be in ("jax", "auto"):
+        for be in ("jax", "auto", "device"):
             b = F.evaluate(M.Design(), m, ctx, F.FomConfig(crossings_backend=be), dtype=dtype)
+            exact = be == "jax" or m is mu                      # device (auto on replicas): values to rounding
             for k in ("inefficiency", "inefficiency_covered", "uncovered_fraction", "stopped_fraction", "n_crossings"):
-                assert b[k] == a[k], (be, k)
+                if exact or k == "n_crossings":
+                    assert b[k] == a[k], (be, k)
+                else:
+                    assert b[k] == pytest.approx(a[k], rel=1e-9, abs=1e-12), (be, k)
 
 
 def _window_rows(ab, tv):
@@ -493,6 +497,49 @@ def test_jax_stack_reach_is_the_numpy_reach(counters, dtype):
                     assert va == vb, (be, f.name)
     with pytest.raises(ValueError):
         BL.stack_reach(dg, tv, idx, pos, stack=False, backend="cuda")
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("design", ["rect", "tri"])
+def test_device_crossings_reach_is_the_jax_reach(counters, dtype, design, monkeypatch):
+    """crossings_reach "device" (stack_jax: crossings, absorbers, sheets and the range-out in one device call): the
+    bar rows and every Reach field of the "jax" path (crossings, then stack_reach), integers equal, values to
+    rounding; also after capacity overflows (the call repeated with larger capacities)."""
+    pytest.importorskip("jax")
+    from crvfastsim.design import stack_jax as SX
+    des = M.Design(absorber=20.0) if design == "rect" else \
+        M.Design(n_layers=4, thickness=30.0, width=42.38, profile="triangle", absorber=20.0)
+    _, mb, tv = _scattered(counters)
+    dg = M.build(des, counters)
+    a_idx, a_pos, a = BL.crossings_reach(dg, tv, dtype, backend="jax")
+    assert len(a_idx) > 500 and not a.identity and a.stopped.any()
+    tol = dict(rtol=1e-10, atol=1e-9) if dtype == np.float64 else dict(rtol=1e-5, atol=2e-3)
+    for small in (False, True):
+        if small:                                       # every capacity overflows at first
+            monkeypatch.setattr(SX, "CAPACITY", 1)
+            monkeypatch.setattr(SX, "_CAPS", {"bars": (1, 4096, 64), "boxes": (1, 4096, 64)})
+        b_idx, b_pos, b = BL.crossings_reach(dg, tv, dtype, backend="device")
+        np.testing.assert_array_equal(a_idx, b_idx)
+        assert b_pos.dtype == np.dtype(dtype)
+        np.testing.assert_allclose(a_pos, b_pos, **tol)
+        for f in dataclasses.fields(BL.Reach):
+            va, vb = getattr(a, f.name), getattr(b, f.name)
+            if isinstance(va, np.ndarray) and va.dtype.kind == "f":
+                np.testing.assert_allclose(va, vb, rtol=1e-9, atol=1e-9 if dtype == np.float64 else 2e-3,
+                                           err_msg=f.name)
+            elif isinstance(va, np.ndarray):
+                np.testing.assert_array_equal(va, vb, err_msg=f.name)
+            else:
+                assert va == vb, f.name
+    # straight lines and stack off: the two calls
+    st = BL.track_view({k: mb[k] for k in ("origin", "direction", "p")})
+    for kw, view in ((dict(), st), (dict(stack=False), tv)):
+        c = BL.crossings_reach(dg, view, dtype, backend="device", **kw)
+        d = BL.crossings_reach(dg, view, dtype, backend="jax", **kw)
+        np.testing.assert_array_equal(c[0], d[0])
+        np.testing.assert_array_equal(c[2].uniq, d[2].uniq)
+    with pytest.raises(ValueError):
+        BL.crossings_reach(dg, tv, dtype, backend="cuda")
 
 
 def test_replicas_are_the_default_below_model(tmp_path):

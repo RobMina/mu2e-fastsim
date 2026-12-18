@@ -685,18 +685,35 @@ def track_view(muons):
                      F.proxy_hits(o, d)[rep_muon])
 
 
-CROSSINGS_BACKENDS = ("auto", "numpy", "jax")
+CROSSINGS_BACKENDS = ("auto", "numpy", "jax", "device")
 
 
 def resolve_backend(backend, straight):
-    """The crossings backend: "auto" is "jax" on a view with replica segments (several times faster there) when JAX
-    is installed, else "numpy" (straight lines: no gain); "numpy" and "jax" as given."""
+    """The backend of crossings and stack_reach called one at a time: "auto" is "jax" on a view with replica segments
+    (several times faster there) when JAX is installed, else "numpy" (straight lines: no gain); "device" (the
+    crossings and the stack in one device call, crossings_reach) is "jax" here; "numpy" and "jax" as given."""
     if backend not in CROSSINGS_BACKENDS:
         raise ValueError(f"backend {backend!r}: expected one of {CROSSINGS_BACKENDS}")
     if backend == "auto":
         from . import veto as V
         return "jax" if not straight and V.jax_available() else "numpy"
-    return backend
+    return "jax" if backend == "device" else backend
+
+
+def crossings_reach(dg, tv, dtype, model="range_out", stack=True, backend="auto"):
+    """(idx, pos, Reach): crossings, then stack_reach on them. backend "device", and "auto" where it applies (a view
+    with replica segments, model range_out with the stack, JAX installed): both in one device call per block
+    (stack_jax.crossings_reach: the same rows and values to rounding, no host loop over sectors or path ranks);
+    otherwise the two calls with resolve_backend's choice."""
+    from . import veto as V
+    if backend not in CROSSINGS_BACKENDS:
+        raise ValueError(f"backend {backend!r}: expected one of {CROSSINGS_BACKENDS}")
+    if backend in ("auto", "device") and not tv.straight and tv.world is None and model == "range_out" and stack \
+            and V.jax_available():
+        from . import stack_jax as SX
+        return SX.crossings_reach(dg, tv, dtype)
+    idx, pos = crossings(dg, tv, dtype, backend)
+    return idx, pos, stack_reach(dg, tv, idx, pos, model, stack, backend, dtype)
 
 
 def crossings(dg, tv, dtype, backend="auto"):
@@ -985,11 +1002,19 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True, backend="numpy"
     allr = np.arange(n_rep)
     P_g = np.where(rep_proxy, np.where(np.isfinite(t_px), p_reach(allr, m_gate), 0.0),   # not on any segment: stopped
                    np.where(mcum > 0, p_reach(allr, m_gate), 1.0))
-    # sub-tracks: uncertain events (bars, gate) grouped by material coordinate, in order, per sub-track
+    return _sub_tracks(tv, rb, m_in[bi], P_b, brow[bi], frac, p_mid, P_g, m_gate, pos)
+
+
+def _sub_tracks(tv, rb, m_in_b, P_b, brow_b, frac, p_mid, P_g, m_gate, pos):
+    """stack_reach's sub-tracks from the reach of its bars (per bar element in path order: replica rb, material path
+    m_in_b, reach probability P_b, crossing row brow_b, kept fraction frac, |p| p_mid) and of its gate (per replica:
+    P_g at material path m_gate): the Reach."""
+    n_rep = tv.n_rep
+    # uncertain events (bars, gate) grouped by material coordinate, in order, per sub-track
     unc_b = (P_b > REACH_EPS) & (P_b < 1 - REACH_EPS)
     unc_g = (P_g > REACH_EPS) & (P_g < 1 - REACH_EPS)
     ev_r = np.r_[rb[unc_b], np.flatnonzero(unc_g)]
-    ev_m = np.r_[m_in[bi][unc_b], m_gate[unc_g]]
+    ev_m = np.r_[m_in_b[unc_b], m_gate[unc_g]]
     ev_P = np.r_[P_b[unc_b], P_g[unc_g]]
     oe = np.lexsort((ev_m, ev_r))
     ev_r, ev_m, ev_P = ev_r[oe], ev_m[oe], ev_P[oe]
@@ -1038,8 +1063,7 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True, backend="numpy"
     k_e = np.repeat(start[kb], cnt) + _within(cnt)
     rep_e = base[rb[rows_b]] + k_e
     # unique reached rows, in crossing-table order
-    u_el = bi[kb]                                       # sorted-element positions of the kept bars
-    uniq = brow[u_el]
+    uniq = brow_b[kb]                                   # crossing rows of the kept bars
     pos_u = np.array(pos[uniq], np.float64)
     fr = frac[kb]
     pos_u[:, 3:] = pos_u[:, :3] + (pos_u[:, 3:] - pos_u[:, :3]) * fr[:, None]
