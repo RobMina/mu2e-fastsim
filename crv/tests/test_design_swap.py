@@ -133,6 +133,7 @@ def test_layers_keep_the_stock_footprints(counters, rep):
         assert hi[r, 1].max() == pytest.approx(want[1], abs=1e-6)
 
 
+@pytest.mark.pr_params("float32")   # the float64 search (~140 s cold) runs with --runslow
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_mixed_layer_counts_search(counters, dtype):
     """Modules of another layer count: 'either' is the per-muon minimum of 'alone' and 'slots'; a module with the
@@ -165,6 +166,7 @@ def test_any_combination_search():
     assert V._any_combination([[0.0], [100.0], [20.0]], [[0.0], [10.0], [20.0]], 3, -6, 3, 3) is False
 
 
+@pytest.mark.pr_params("float32")   # the float64 searches (~110 s cold) run with --runslow
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_rect_finder_any_only_recovers(counters, dtype):
     """Offline's combination search passes every track the most-lit rule passes; the identity swap stays exact."""
@@ -269,6 +271,9 @@ def test_identity_swap_grouped_is_exact(counters, dtype):
     assert r["ly_margin"] == pytest.approx(F.FomConfig().aging_c1 / F.FomConfig().aging_ref, rel=1e-9)
 
 
+# split8 in float64 (~250 s cold) runs with --runslow; per PR the other two replacements in float64 and all three in
+# float32
+@pytest.mark.pr_params("rect32-float64", "tri-float64", "split8-float32", "rect32-float32", "tri-float32")
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("rep", [S.Replacement(n_layers=8, stack="split", coincidence_layers=6),
                                  S.Replacement(counters=32),

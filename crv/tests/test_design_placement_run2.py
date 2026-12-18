@@ -230,6 +230,7 @@ def test_placed_run2_design_scores_in_both_dtypes(env, dtype):
     assert abs(r["inefficiency"] - r64) <= 1e-4 + 1e-3 * r64 + 1.0 / r["n_muons"]
 
 
+@pytest.mark.pr_params("float64")   # the float32 agreement (~100 s cold) runs with --runslow
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_placed_run2_design_with_sector_type_groups(env, dtype):
     """coinc_groups=sector_type (design.knobs) on a placed Run 2 design: fillers join their parent's sector-type group,

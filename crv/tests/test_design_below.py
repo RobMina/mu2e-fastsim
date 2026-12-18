@@ -551,6 +551,9 @@ FOM_KEYS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncover
             "n_muons", "n_crossings", "stopped_fraction")
 
 
+# per PR: the auto time-window backend in both dtypes and no time window in float32; the other cases (~330 s cold)
+# run with --runslow
+@pytest.mark.pr_params("auto-float64", "auto-float32", "False-float32")
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("timing", [False, True, "auto"])
 def test_blocks_do_not_change_the_score(counters, dtype, timing):
