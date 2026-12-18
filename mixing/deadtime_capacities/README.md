@@ -35,7 +35,9 @@ configuration, gives:
   host, which this route does not do.
 - A group that overflows runs again on the next tier.
 - On the top tier, the flagged buffers grow (up to 8 times per group) and the tier recompiles. A per-block charge
-  buffer falls back to the shared one first; with the stable sampler that gives the same pulses.
+  buffer that overflows grows to 1.15 times the failed run's demand for that block, at most the shared buffer (which
+  doubles when a block needs more), so the tier keeps the faster per-block path; with the stable sampler the pulses
+  do not depend on the buffer sizes.
 - A group with more steps than the top tier gets a new tier of 1.25 times its rows, with its step-driven buffers
   (including the SiPM cross-talk candidates) scaled from the top one.
-- The run report counts the promotions, regrowths and new tiers (`route_stats`), the promotions and regrowths per overflow flag (`promoted_by`, `regrown_by`), and gives each tier's capacities at the end of the run (`tier_capacities`): a run that regrew a buffer shows the size to put in this file.
+- The run report counts the promotions, regrowths and new tiers (`route_stats`), the promotions and regrowths per overflow flag (`promoted_by`, `regrown_by`), gives each tier's capacities at the end of the run (`tier_capacities`): a run that regrew a buffer shows the size to put in this file. `route_stats.demand` gives, per tier, the largest demand of each charge buffer and of each block over the groups that fit: the input of a refit.

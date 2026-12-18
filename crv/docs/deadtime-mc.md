@@ -105,7 +105,9 @@ same seed and `--batch`), the coincidence table, the track pairing and the ladde
 
 - **Response.** Groups of 4 microbunches go through `device_crv`'s charges, digis and pulses. Each group is padded
   to a row tier with explicit capacities (`mixing/deadtime_capacities/<rc>.json`). An overflow sends the group to
-  the next tier, or grows the top tier's buffers; it never reaches the outputs.
+  the next tier, or grows the top tier's buffers (a per-block charge buffer to 1.15 times its demand, keeping the
+  per-block path); it never reaches the outputs. `route_stats.demand` records each tier's largest charge-buffer
+  demand, per block too.
 - **Finder.** The host coincidence finder (`coinc_jax`, with the reflected-pulse flags where the finder model
   ignores reflected pulses) builds fastmc's coincidence table from the pulses.
 

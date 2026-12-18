@@ -13,7 +13,8 @@ draws for the same seed and batch):
 
 Capacities: ``deadtime_capacities/<run configuration>.json`` gives the row tiers of a group and each tier's
 ``device_crv`` capacities. A group that raises an overflow flag runs again on the next tier; on the top tier the
-flagged buffers grow (a per-block charge buffer falls back to the shared one first) and the tier recompiles. A group
+flagged buffers grow (a per-block charge buffer to 1.15 x its demand, so the faster per-block path stays) and the
+tier recompiles. A group
 larger than the top tier gets a new tier scaled from the top one. Outputs never carry an overflowed buffer.
 
 Compile cache: ``--compile-cache DIR`` turns on JAX's persistent compilation cache (``crvfastsim.compile_cache``;
@@ -43,7 +44,7 @@ CAPACITY_DIR = Path(__file__).resolve().parent / "deadtime_capacities"
 DEFAULT_RC = "run2_v09_mdc2025bj"
 ROWS_QUANTUM = 65536
 BLOCKS = ("photon_blocks", "substep_blocks")
-# capacities a flag grows (x2), after a per-block buffer has fallen back to the shared one
+# capacities a flag grows (x2); a per-block charge buffer grows by its demand instead (BLOCK_FLAGS)
 GROW = {"crv_substeps": ("substeps",), "crv_photons": ("photons",), "crv_thermal": ("thermal",),
         "crv_sipm_candidates": ("ct1", "ct2", "ct3"),
         "crv_pixel_streams": ("pixel_short", "pixel_long_streams", "pixel_long_hits"),
@@ -55,6 +56,10 @@ GROW = {"crv_substeps": ("substeps",), "crv_photons": ("photons",), "crv_thermal
 # full chain refits those waveforms on the host, which this route does not do, so it stops instead of growing
 FATAL = ("crv_input", "crv_timing", "crv_optics_numeric", "crv_nonfinite", "crv_pulse_window")
 MAX_REGROWS = 8               # regrowths of one group before the route gives up
+# per-block charge buffers: overflow flag -> (per-block capacity, shared capacity, per-block demand in the usage)
+BLOCK_FLAGS = {"crv_substeps": ("substep_blocks", "substeps", "substeps_blocks"),
+               "crv_photons": ("photon_blocks", "photons", "photons_blocks")}
+BLOCK_MARGIN = 1.15           # a per-block buffer that overflows grows to its demand times this (capped at the shared)
 NEW_TIER_MARGIN = 1.25        # rows of a new tier above the top one: the group's rows times this, rounded up
 # buffers that scale with the padded step rows of a tier (a new tier above the top one scales them)
 SCALE_ROWS = ("substeps", "photons", "ct1", "ct2", "ct3", "charge_clusters", "digis", "reco_waveforms")
@@ -117,6 +122,7 @@ class Route:
         # promoted_by / regrown_by: per overflow flag, the groups it moved to the next tier and the top-tier regrowths
         self.stats = dict(groups=0, promoted=0, regrown=0, new_tiers=0, compiles=0, compile_s=0.0, device_s=0.0,
                           finder_s=0.0, promoted_by={}, regrown_by={}, cache_hits=0, compile_log=[],
+                          demand={},
                           profile=dict(pack_s=0.0, put_s=0.0, run_s=0.0, get_s=0.0, gather_s=0.0, put_bytes=0,
                                        get_bytes=0, runs=0), groups_by_tier={})
 
@@ -146,17 +152,20 @@ class Route:
             if self._assets is None:
                 self._assets = jax.device_put(m.assets)
             assets = self._assets
+            blocks = any(name in self.tiers[rows] for name in BLOCKS)
 
             def run(collection, timing, assets, key):
                 kq, kd = jax.random.split(key)          # the charge and digi keys of Adapter.apply
-                q, eq = m.charges(collection, timing, assets, kq)
+                # report: the charge buffers' demand (Adapter.apply reports it too), per block with the blocks
+                q, eq = m.charges(collection, timing, assets, kq, report=True, block_usage=blocks)
+                usage = q.pop("usage")
                 d, ed = m.digis(q, timing, assets, kd)
                 p, ep = m.pulses(d, timing, assets)
                 bad = jnp.array(False)
                 for value in p.values():
                     if value.dtype.kind == "f":
                         bad |= jnp.any(p["mask"] & ~jnp.isfinite(value))
-                return p, {**eq, **ed, **ep, "crv_nonfinite": bad}
+                return p, {**eq, **ed, **ep, "crv_nonfinite": bad}, usage
             col, tm = self.group({c: np.zeros(0) for c in (*DC.STEP_FLOATS, "t0", "t1", "bar", "pdg", "event")},
                                  _Timing(np.zeros(self.u), np.zeros(self.u), np.ones(self.u)), 0, 0, 0, rows)
             key = jax.random.key(0)                   # before the hit count: its own small compile is not the tier's
@@ -184,18 +193,20 @@ class Route:
         self.stats["new_tiers"] += 1
         return rows
 
-    def grow(self, rows, flags):
-        """Grow a tier's flagged buffers (a per-block charge buffer falls back to the shared one first)."""
+    def grow(self, rows, flags, usage=None):
+        """Grow a tier's flagged buffers. A per-block charge buffer that overflows grows to BLOCK_MARGIN x its
+        demand (usage, the failed run's per-block demand; without it every block doubles), at most the shared
+        capacity, which doubles when a block needs more; the blocks stay, so the route keeps the faster per-block
+        path. The substep demand is exact; the arrival demand is a lower bound when substeps overflowed too (it
+        grows again on the next run if needed)."""
         fatal = [f for f in flags if f in FATAL]
         if fatal:
             raise RuntimeError(f"fatal CRV flags {fatal}" + (" (a saturated plateau beyond the fit window: the host "
                                "refit of the full chain is not on this route)" if "crv_pulse_window" in fatal else ""))
         caps = json.loads(json.dumps(self.tiers[rows]))
-        for flag in flags:
-            if flag == "crv_photons" and "photon_blocks" in caps:
-                caps.pop("photon_blocks")
-            elif flag == "crv_substeps" and "substep_blocks" in caps:
-                caps.pop("substep_blocks")
+        for flag in sorted(flags, key=lambda f: f != "crv_substeps"):   # substeps first: their demand is exact
+            if flag in BLOCK_FLAGS and BLOCK_FLAGS[flag][0] in caps:
+                _grow_blocks(caps, *BLOCK_FLAGS[flag], usage)
             elif flag in GROW:
                 for name in GROW[flag]:
                     caps[name] *= 2
@@ -206,6 +217,13 @@ class Route:
         self.tiers[rows] = caps
         self._programs.pop(rows, None)
         self.stats["regrown"] += 1
+
+    def _record_demand(self, rows, usage):
+        """Per tier, the largest demand of each charge buffer (and per block) over the groups that fit."""
+        seen = self.stats["demand"].setdefault(rows, {})
+        for name, value in usage.items():
+            v = np.asarray(value).astype(np.int64)
+            seen[name] = (np.maximum(np.asarray(seen[name], np.int64), v) if name in seen else v).tolist()
 
     # ---------------------------------------------------------------------------------------------------- response
     def group(self, steps, timing, a, b, b0, rows):
@@ -258,7 +276,7 @@ class Route:
                 t1 = time.perf_counter()
                 out = jax.block_until_ready(fn(*args, assets, key))
                 t2 = time.perf_counter()
-                p, err = jax.device_get(out)
+                p, err, use = jax.device_get(out)
                 t3 = time.perf_counter()
                 self.stats["device_s"] += t3 - t0
                 prof["put_s"] += t1 - t0
@@ -266,9 +284,10 @@ class Route:
                 prof["get_s"] += t3 - t2
                 prof["runs"] += 1
                 prof["put_bytes"] += sum(int(np.asarray(v).nbytes) for v in jax.tree_util.tree_leaves((col, tm)))
-                prof["get_bytes"] += sum(int(np.asarray(v).nbytes) for v in jax.tree_util.tree_leaves((p, err)))
+                prof["get_bytes"] += sum(int(np.asarray(v).nbytes) for v in jax.tree_util.tree_leaves((p, err, use)))
                 bad = [k for k, v in err.items() if bool(v)]
                 if not bad:
+                    self._record_demand(rows, use)
                     break
                 higher = [r for r in self.tiers if r > rows]
                 if higher and not any(f in FATAL for f in bad):
@@ -284,7 +303,7 @@ class Route:
                     if regrows > MAX_REGROWS:
                         raise RuntimeError(f"group of microbunches {b0}-{b0 + u - 1} still overflows {bad} after "
                                            f"{MAX_REGROWS} regrowths")
-                    self.grow(rows, bad)
+                    self.grow(rows, bad, use)
             self.stats["groups"] += 1
             self.stats["groups_by_tier"][rows] = self.stats["groups_by_tier"].get(rows, 0) + 1
             t0 = time.perf_counter()
@@ -316,6 +335,21 @@ class Route:
         self.stats["finder_s"] += time.perf_counter() - t0
         out["pulses"] = {k: P[k] for k in ("ev", "idx", "bar", "sipm", "pe")}
         return FM.coinc_table([out], geom)
+
+
+def _grow_blocks(caps, blocks, shared, use, usage):
+    """caps[blocks] (one buffer per charge block) after an overflow: each block whose demand exceeds its buffer grows
+    to BLOCK_MARGIN x the demand; without a demand (or one that explains no overflow) every block doubles. The shared
+    capacity doubles until it holds the largest block."""
+    widths = [int(w) for w in caps[blocks]]
+    demand = None if usage is None or use not in usage else [int(d) for d in np.asarray(usage[use])]
+    target = (widths if demand is None else
+              [w if d <= w else int(math.ceil(BLOCK_MARGIN * d)) for w, d in zip(widths, demand)])
+    if target == widths:
+        target = [2 * w for w in widths]
+    while caps[shared] < max(target):
+        caps[shared] *= 2
+    caps[blocks] = [min(t, caps[shared]) for t in target]
 
 
 def respond(steps, timing, route, seed):
