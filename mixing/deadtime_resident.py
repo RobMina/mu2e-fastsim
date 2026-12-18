@@ -14,8 +14,8 @@ draws for the same seed and batch):
 Capacities: ``deadtime_capacities/<run configuration>.json`` gives the row tiers of a group and each tier's
 ``device_crv`` capacities. A group that raises an overflow flag runs again on the next tier; on the top tier the
 flagged buffers grow (a per-block charge buffer to 1.15 x its demand, so the faster per-block path stays) and the
-tier recompiles. A group
-larger than the top tier gets a new tier scaled from the top one. Outputs never carry an overflowed buffer.
+tier recompiles. A group larger than the top tier gets a new tier scaled from the top one. Outputs never carry an
+overflowed buffer.
 
 Compile cache: ``--compile-cache DIR`` turns on JAX's persistent compilation cache (``crvfastsim.compile_cache``;
 ``JAX_COMPILATION_CACHE_DIR`` does too, for compiles over JAX's one-second threshold). A later run with the same
@@ -204,7 +204,7 @@ class Route:
             raise RuntimeError(f"fatal CRV flags {fatal}" + (" (a saturated plateau beyond the fit window: the host "
                                "refit of the full chain is not on this route)" if "crv_pulse_window" in fatal else ""))
         caps = json.loads(json.dumps(self.tiers[rows]))
-        for flag in sorted(flags, key=lambda f: f != "crv_substeps"):   # substeps first: their demand is exact
+        for flag in flags:    # an arrival demand that is only a lower bound grows again on the next run
             if flag in BLOCK_FLAGS and BLOCK_FLAGS[flag][0] in caps:
                 _grow_blocks(caps, *BLOCK_FLAGS[flag], usage)
             elif flag in GROW:
@@ -218,10 +218,14 @@ class Route:
         self._programs.pop(rows, None)
         self.stats["regrown"] += 1
 
-    def _record_demand(self, rows, usage):
-        """Per tier, the largest demand of each charge buffer (and per block) over the groups that fit."""
+    def _record_demand(self, rows, usage, flags=()):
+        """Per tier, the largest demand of each charge buffer (and per block) over its groups, those that overflowed
+        it included (their demand is what a refit needs). With crv_substeps flagged the arrival demand is only a
+        lower bound and is left out."""
         seen = self.stats["demand"].setdefault(rows, {})
         for name, value in usage.items():
+            if "crv_substeps" in flags and name.startswith("photons"):
+                continue
             v = np.asarray(value).astype(np.int64)
             seen[name] = (np.maximum(np.asarray(seen[name], np.int64), v) if name in seen else v).tolist()
 
@@ -286,8 +290,8 @@ class Route:
                 prof["put_bytes"] += sum(int(np.asarray(v).nbytes) for v in jax.tree_util.tree_leaves((col, tm)))
                 prof["get_bytes"] += sum(int(np.asarray(v).nbytes) for v in jax.tree_util.tree_leaves((p, err, use)))
                 bad = [k for k, v in err.items() if bool(v)]
+                self._record_demand(rows, use, bad)
                 if not bad:
-                    self._record_demand(rows, use)
                     break
                 higher = [r for r in self.tiers if r > rows]
                 if higher and not any(f in FATAL for f in bad):
@@ -339,15 +343,20 @@ class Route:
 
 def _grow_blocks(caps, blocks, shared, use, usage):
     """caps[blocks] (one buffer per charge block) after an overflow: each block whose demand exceeds its buffer grows
-    to BLOCK_MARGIN x the demand; without a demand (or one that explains no overflow) every block doubles. The shared
-    capacity doubles until it holds the largest block."""
+    to BLOCK_MARGIN x the demand, at most the shared capacity. The shared capacity doubles only until it holds the
+    largest such demand: every block is padded back to the shared width, so a larger shared buffer costs the SiPM
+    stage. Without a demand that explains the overflow, every block doubles (and the shared capacity with a full
+    block)."""
     widths = [int(w) for w in caps[blocks]]
     demand = None if usage is None or use not in usage else [int(d) for d in np.asarray(usage[use])]
-    target = (widths if demand is None else
-              [w if d <= w else int(math.ceil(BLOCK_MARGIN * d)) for w, d in zip(widths, demand)])
-    if target == widths:
+    over = [] if demand is None else [d for d, w in zip(demand, widths) if d > w]
+    if over:
+        target = [w if d <= w else int(math.ceil(BLOCK_MARGIN * d)) for w, d in zip(widths, demand)]
+        need = max(over)
+    else:
         target = [2 * w for w in widths]
-    while caps[shared] < max(target):
+        need = max(widths) + 1 if max(widths) >= caps[shared] else 0
+    while caps[shared] < need:
         caps[shared] *= 2
     caps[blocks] = [min(t, caps[shared]) for t in target]
 

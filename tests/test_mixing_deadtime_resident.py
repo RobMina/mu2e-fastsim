@@ -1,6 +1,6 @@
 """mixing.deadtime_resident on the tiny CRV setup of test_mixing_device_crv, in the device float of
-MU2EFS_DEVICE_FLOAT: the route's pulses against Adapter.apply with the same keys, tier promotion, the per-block
-buffer fallback, tier scaling, the shipped capacity file and the coincidence table."""
+MU2EFS_DEVICE_FLOAT: the route's pulses against Adapter.apply with the same keys, tier promotion, per-block
+buffer growth, tier scaling, the shipped capacity file and the coincidence table."""
 from types import SimpleNamespace
 
 import numpy as np
@@ -155,8 +155,12 @@ def test_grow_and_new_tiers_without_compiling(setup):
     route.grow(16, ["crv_substeps"], {"substeps_blocks": np.array([1, big])})
     assert route.tiers[16]["substeps"] == 2 * caps["substeps"]
     assert route.tiers[16]["substep_blocks"] == [10, min(int(np.ceil(R.BLOCK_MARGIN * big)), 2 * caps["substeps"])]
-    assert route.stats["regrown_by"] == {"crv_substeps": 2, "crv_digis": 1, "crv_photons": 1}
-    assert route.stats["regrown"] == 3
+    near = 2 * caps["substeps"] - 6         # within the shared buffer, 1.15 x over it: capped, the shared stays
+    route.grow(16, ["crv_substeps"], {"substeps_blocks": np.array([1, near])})
+    assert route.tiers[16]["substeps"] == 2 * caps["substeps"]
+    assert route.tiers[16]["substep_blocks"] == [10, 2 * caps["substeps"]]
+    assert route.stats["regrown_by"] == {"crv_substeps": 3, "crv_digis": 1, "crv_photons": 1}
+    assert route.stats["regrown"] == 4
     route.grow(16, ["crv_photons"], {"photons_blocks": np.array([1, 1])})    # demand explains nothing: doubles
     assert route.tiers[16]["photon_blocks"] == [6, 2 * int(np.ceil(R.BLOCK_MARGIN * 9))]
     with pytest.raises(RuntimeError, match="fatal"):
