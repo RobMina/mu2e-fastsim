@@ -84,7 +84,13 @@ def test_capacity_file_contract(path):
     assert tracker.end_tiers and tracker.charge_blocks_per_launch
     assert tracker == Capacities(**_without_layout_defaults(caps["response"]["tracker"]))
     assert tracker.straws % tracker.electronics_batch == 0
-    assert set(caps["response"]) - {"tracker_reuse", "output"} == {"tracker", "crv"}
+    assert set(caps["response"]) - {"tracker_reuse", "output", "premix"} == {"tracker", "crv"}
+    if "premix" in caps["response"]:             # premixed background pool: its compute tracker validates
+        from mixing.device_premix import check_response
+        premix = check_response(caps["response"], 256)
+        sized = Capacities(**premix.compute)
+        assert sized.straws % sized.electronics_batch == 0 and sized.straws <= premix.touched_straws
+        assert sized == Capacities(**_without_layout_defaults(premix.compute))
     if "output" in caps["response"]:             # terminal output sizes (device_physics.output_capacities)
         from mixing.device_physics import output_capacities
         output = output_capacities(caps["response"]["output"])
@@ -109,7 +115,8 @@ def test_capacity_file_contract(path):
     assert all(type(v) is int and v > 0 for v in crv.values())
     expected = {"waveform": "scatter", "digi_starts": "rows", "pulse_scan": "bounded"}
     if path.name in ("run1a_mix1bb_batch256.json", "run1a_mix1bb_batch256_cpu.json",   # W6 defaults: thermal on hit
-                     "run1a_mix1bb_batch256_neutrals.json"):                            # counters (and the opt-in file)
+                     "run1a_mix1bb_batch256_neutrals.json",                             # counters (and the opt-in
+                     "run1a_mix1bb_batch256_premix.json"):                              # files)
         expected["thermal_counters"] = "hit"
     assert options == expected
 
@@ -128,3 +135,16 @@ def test_batch256_neutrals_changes_only_the_reuse_sizes_and_streams():
     assert {k for k in a["compute"] if a["compute"][k] != b["compute"][k]} <= sized
     assert [w for _, w in b["compute"]["end_tiers"]] == [w for _, w in a["compute"]["end_tiers"]]
     assert {k for k in a if k not in ("compute", "straws", "streams") and a[k] != b[k]} == set()
+
+
+def test_batch256_premix_is_the_default_without_reuse_plus_premix():
+    """The opt-in premix file is the default file with tracker_reuse replaced by a premix block (P 10,000 per shift);
+    every other buffer is the default's."""
+    folder = FILES[0].parent
+    default = json.loads((folder / "run1a_mix1bb_batch256.json").read_text())
+    premix = json.loads((folder / "run1a_mix1bb_batch256_premix.json").read_text())
+    block = premix["response"].pop("premix")
+    default["response"].pop("tracker_reuse")
+    assert premix == default
+    assert block["events_per_shift"] == 10000 and "first estimates" in block["sizing"]
+    assert block["coincidences"] == "recompute" and block["readall"] == "compute"
