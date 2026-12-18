@@ -35,7 +35,9 @@ def test_prepare_seals_device_tables_in_both_floats(pipeline, monkeypatch, name)
         return R.PH._TABLE_PROP[(table.name, table.half_length)]
 
     monkeypatch.setattr(R.PH, "table_propagation", propagation)
-    monkeypatch.setattr(dprec, "FLOAT", np.dtype(name))   # DeviceTable reads the device float when it is built
+    # DeviceTable reads dprec.FLOAT when it is built; the import-time flags (SINGLE, NAME, ...) keep the session's
+    # values, which this test does not use.
+    monkeypatch.setattr(dprec, "FLOAT", np.dtype(name))
 
     ctx = R.prepare(library=pipeline["library"], calib="nominal", gdml=pipeline["gdml"], jax=True)
 
@@ -43,5 +45,8 @@ def test_prepare_seals_device_tables_in_both_floats(pipeline, monkeypatch, name)
     assert isinstance(table, photons_jax.DeviceTable)
     assert table.dtype == np.dtype(name)
     assert isinstance(ctx.fingerprint, str) and len(ctx.fingerprint) == 64
+    ctx.audit()   # re-fingerprints the payload, device tables included
+    # a second context: same configuration (JAX arrays are fingerprinted by identity, so its digest differs)
     again = R.prepare(library=pipeline["library"], calib="nominal", gdml=pipeline["gdml"], jax=True)
     assert again.signature == ctx.signature
+    again.audit()
