@@ -90,10 +90,11 @@ def test_straight_replicas_reproduce_the_straight_score(counters, dtype):
     a = F.evaluate(M.Design(), mu, ctx, F.FomConfig(), dtype=dtype)
     b = F.evaluate(M.Design(), _with(mu, _straight(mu, np.arange(0, 3000, 3))), ctx, F.FomConfig(), dtype=dtype)
     assert a["inefficiency"] > 0
+    rel = 1e-9 if dtype == np.float64 else 1e-6     # replicas score on the device backend: float32 to rounding
     for k in ("inefficiency", "inefficiency_covered", "uncovered_fraction", "stopped_fraction"):
-        assert b[k] == pytest.approx(a[k], rel=1e-9, abs=1e-12), k
+        assert b[k] == pytest.approx(a[k], rel=rel, abs=1e-12), k
     for nm in a["inefficiency_sector"]:
-        assert b["inefficiency_sector"][nm] == pytest.approx(a["inefficiency_sector"][nm], rel=1e-9, abs=1e-12)
+        assert b["inefficiency_sector"][nm] == pytest.approx(a["inefficiency_sector"][nm], rel=rel, abs=1e-12)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -520,7 +521,8 @@ def test_device_crossings_reach_is_the_jax_reach(counters, dtype, design, monkey
     dg = M.build(des, counters)
     a_idx, a_pos, a = BL.crossings_reach(dg, tv, dtype, backend="jax")
     assert len(a_idx) > 500 and not a.identity and a.stopped.any()
-    tol = dict(rtol=1e-10, atol=1e-9) if dtype == np.float64 else dict(rtol=1e-5, atol=2e-3)
+    # float32: local coordinates to ~1e-2 mm (the prism clip of a grazing row amplifies an ulp of its inputs)
+    tol = dict(rtol=1e-10, atol=1e-9) if dtype == np.float64 else dict(rtol=1e-5, atol=1e-2)
     for small in (False, True):
         if small:                                       # every capacity overflows at first: per pair, pairs, rows
             monkeypatch.setattr(SX, "CHUNK", 16)
@@ -536,7 +538,7 @@ def test_device_crossings_reach_is_the_jax_reach(counters, dtype, design, monkey
         for f in dataclasses.fields(BL.Reach):
             va, vb = getattr(a, f.name), getattr(b, f.name)
             if isinstance(va, np.ndarray) and va.dtype.kind == "f":
-                np.testing.assert_allclose(va, vb, rtol=1e-9, atol=1e-9 if dtype == np.float64 else 2e-3,
+                np.testing.assert_allclose(va, vb, rtol=1e-9, atol=1e-9 if dtype == np.float64 else 1e-2,
                                            err_msg=f.name)
             elif isinstance(va, np.ndarray):
                 np.testing.assert_array_equal(va, vb, err_msg=f.name)
