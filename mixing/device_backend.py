@@ -84,6 +84,11 @@ class Backend:
         self.pools = jax.device_put(packed, self.device)
         self.state = jax.device_put({"first": np.array(True), "cursors": np.zeros(4, np.int64)}, self.device)
         model = factory(spec)(args, source, self.layout)
+        # premixed background pool (mixing.device_premix): absent unless the capacity file has a premix block
+        premix = self._premix = getattr(model, "premix", None)
+        if premix is not None:
+            self.state = jax.device_put({"first": np.array(True), "cursors": np.zeros(4, np.int64),
+                                         "premix": np.zeros(premix.shifts, np.int64)}, self.device)
         if model.kind not in ("synthetic", "physics"):
             raise ValueError("kernel kind must be synthetic or physics")
         if model.kind == "synthetic" and not getattr(args, "synthetic", False):
@@ -117,8 +122,19 @@ class Backend:
             return jax.random.fold_in(key, jnp.uint32(batch_index >> jnp.uint64(32)))
 
         def execute(pools, state, assets, seeds, ordinal, batch_index, size):
-            mixed, receipt, next_state, errors = sample_overlay(pools, state, domain(seeds[0], batch_index),
-                                                               ordinal, size, layout=self.layout, law=law)
+            if premix is None:
+                mixed, receipt, next_state, errors = sample_overlay(pools, state, domain(seeds[0], batch_index),
+                                                                   ordinal, size, layout=self.layout, law=law)
+            else:   # each event's pool event, then the overlay replayed from its donor descriptor
+                given, pool_cursors, pool_receipt = premix.select(assets["premix"], state["premix"], pools,
+                                                                  ordinal, size)
+                mixed, receipt, next_state, errors = sample_overlay(
+                    pools, {"first": state["first"], "cursors": state["cursors"]}, domain(seeds[0], batch_index),
+                    ordinal, size, layout=self.layout, law=law, given=given)
+                next_state = {**next_state, "premix": pool_cursors}
+                receipt = {**receipt, **pool_receipt}
+                for name in ("tracker", "crv"):
+                    mixed["collections"][name]["premix"] = given["pool"]
             output, response_errors = model.apply(mixed, assets, domain(seeds[1], batch_index), domain(seeds[2], batch_index))
             errors = {**errors, **{"response/" + name: value for name, value in response_errors.items()}}
             usage = output.pop("usage", {}) if isinstance(output, dict) else {}
@@ -164,6 +180,8 @@ class Backend:
             "output_event_tables": [], "reconstruction": "not implemented",
             "sampling_receipt": "compact" if self.output_mode == "occupancy" else self.sampling_receipt,
         }
+        if premix is not None:
+            self.metadata["premix"] = premix.metadata
         if self.output_mode == "occupancy":
             self.metadata.update(
                 output_format="occupancy",
@@ -246,16 +264,21 @@ class Backend:
         if not np.array_equal(host["event_mask"], np.arange(self.layout.batch_events) < request.count):
             raise ValueError("device event mask differs from requested census")
         receipt = host["receipt"]
-        for field in ("signal_indices", "signal_event_ids", "intensity", "multiplicities"):
+        premix = getattr(self, "_premix", None)
+        premix_fields = ("pool_shift", "pool_index", "donor_start") if premix is not None else ()
+        for field in ("signal_indices", "signal_event_ids", "intensity", "multiplicities") + premix_fields:
             receipt[field] = receipt[field][:request.count]
         for selection in receipt["selections"].values():
             for field in ("counts", "donors", "mask", "source_event_ids"):
                 if field in selection:
                     selection[field] = selection[field][:request.count]
         receipt.update(batch_index=request.batch_index, ordinal_start=request.ordinal_start,
-                       version=2, rng=self.metadata["rng"], model_kind=self.metadata["model_kind"])
+                       version=2 if premix is None else 3, rng=self.metadata["rng"],
+                       model_kind=self.metadata["model_kind"])
         if self.metadata["sampling_receipt"] == "compact":
-            receipt["donors"] = "omitted: sequential donors follow from counts and initial_cursor"
+            receipt["donors"] = ("omitted: sequential donors follow from counts and initial_cursor"
+                                 if premix is None else
+                                 "omitted: each event's donors follow from donor_start and counts (premixed pool)")
         if self.output_mode == "occupancy":
             save_sampling(path.parent, receipt)
             device_occupancy.write(path.parent / "occupancy.npz", keys, request.ordinal_start,
@@ -317,6 +340,21 @@ def _overflow_detail(flag, usage, capacities):
         return f"{flag} ({', '.join(parts) or 'see rows'})"
     if flag == "donor_capacity":
         return f"{flag} (demand {usage.get('max_donors')}, capacity {capacities['max_donors']})"
+    if "/premix/" in flag:      # premixed pool (mixing.device_premix): response/<detector>/premix/<path to a size>
+        head, rest = flag.split("/premix/", 1)
+        parts = rest.split("/")
+        if parts[0] == "crv_compute" and parts[-1].startswith("crv_"):
+            parts[-1] = parts[-1][4:]
+        demand = usage.get(head + "/premix/" + "/".join(parts))
+        limit = capacities.get("response", {}).get("premix", {})
+        for part in parts:
+            limit = limit.get(part) if isinstance(limit, dict) else None
+        if limit is None and parts[0] == "crv_compute":
+            limit = capacities.get("response", {}).get("crv", {}).get(parts[-1])
+        if demand is not None and isinstance(limit, int):
+            relation = ">=" if demand >= limit else "="
+            return f"{flag} (demand {relation} {demand}, capacity {limit})"
+        return flag
     detector = flag.split("/")[1] if flag.startswith("response/") and flag.count("/") >= 2 else None
     if detector:
         key = name[4:] if detector == "crv" and name.startswith("crv_") else name
