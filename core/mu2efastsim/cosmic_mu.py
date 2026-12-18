@@ -2,8 +2,8 @@
 Instrum. Methods A 1014 (2021) 165732), as an alternative to CRY showers behind the CosmicSource interface.
 
 The muons are generated on a half-sphere that encloses the CosmicConfig target box (its base on the box's floor plane,
-so every downward line through the box crosses the dome), kept when their line crosses the target box and moved to the
-highest crossing of the world box: the stock CosmicCRY target test and world projection
+so every downward line through the box crosses the dome), kept when their line crosses the target box and the world box
+and moved to the highest crossing of the world box: the stock CosmicCRY target test and world projection
 (cryjax.projection_device.intersection, five faces, no floor), in the Mu2e frame (y up; cosmic_cry.AXES maps the
 generator's z-up frame as it maps CRY's). Generation, selection, projection and the compaction of the accepted muons
 run in one device program per batch; the host keeps the accepted rows and their clocks (the NumPy-chain boundary, as
@@ -13,11 +13,17 @@ What differs from CRY: one muon per event (no shower partners, no other species)
 eq. 2 (no latitude, altitude or date); momenta from the kinetic-energy cut up to 1000 GeV/c, every muon kept (no
 over-energy carry); t is the CosmicTimeOffset alone (one uniform per event in the device float; a single muon has no
 shower delay); genid 5 (Mu2e GenId "cosmic"); no counterpart of CRY's 300 m sub-box, so near-horizontal muons are
-generated wherever the dome sees them. Like device CRY it requires the GPU backend by default (require_gpu=False for
-tests and CPU runs). Live time: muons cross the dome at the generator's absolute rate R (Hz,
-from eq. 2), so the clock of the muon with global generated index g is (g + 1) / R, a float64 on the host (the
-expected arrival time; no Poisson spread). horizontal_rate rescales the flux to a measured rate (Hz through a
-horizontal 1 m^2 plane over 0-90 degrees and 0.01-1000 GeV/c; cosmicmu.reference_rate() is eq. 2's own).
+generated wherever the dome sees them. A target box may reach below the world floor (extracted: target floor
+-5000 mm, world floor -3530 mm); a near-horizontal line can then cross the target only below the floor and meet no
+world face (the five faces, no floor, are the only way in). Such a line never enters the world and reaches no
+simulated material, so dropping it is exact: it is dropped like a target miss and counted in the receipt
+(outside_world_dropped, over the generated batches of device_generated_muons muons); the live clock still counts every
+generated index. A line that enters through a side face and crosses the target below the floor is kept. Like device
+CRY it requires the GPU backend by default (require_gpu=False for tests and CPU runs). Live time: muons cross the dome
+at the generator's absolute rate R (Hz, from eq. 2), so the clock of the muon with global generated index g is
+(g + 1) / R, a float64 on the host (the expected arrival time; no Poisson spread). horizontal_rate rescales the flux to
+a measured rate (Hz through a horizontal 1 m^2 plane over 0-90 degrees and 0.01-1000 GeV/c; cosmicmu.reference_rate() is
+eq. 2's own).
 
 A muon's draws depend only on (seed, global index) (cosmicmu.particle_keys), so the same seed gives the same muons in
 any batch size.
@@ -82,7 +88,8 @@ def _device_config(config, dt):
 
 def batch_rows(gen, cfg, seed, first, n, dt):
     """Muons first .. first + n - 1 of a seed: (rows [n, 9] = pdg, e, x, y, z, px, py, pz, t in the Mu2e frame, mm,
-    MeV, ns; global generated index [n]; count), the accepted muons first in index order. Traceable (n static)."""
+    MeV, ns; global generated index [n]; count; target crossings that meet no world face), the accepted muons first in
+    index order. Traceable (n static)."""
     index = first + jnp.arange(n, dtype=jnp.int64)
     keys = CM.particle_keys(seed, index, jnp)
     m = gen.sample(keys, dtype=dt, xp=jnp)
@@ -92,7 +99,7 @@ def batch_rows(gen, cfg, seed, first, n, dt):
     d = mom / jnp.linalg.norm(mom, axis=1, keepdims=True)
     _, hit = intersection(pos, d, cfg["target_lo"], cfg["target_hi"], UP)
     start, world = intersection(pos, d, cfg["world_lo"], cfg["world_hi"], UP)
-    keep = hit & m.ok
+    keep = hit & world & m.ok
     p = m.p * 1000.0
     e = jnp.sqrt(p * p + MASS[13] ** 2)
     u = _rng.keyed_uniform(keys, _T_STREAM, jnp.zeros(1, jnp.uint64), dt, jnp)[:, 0]
@@ -101,7 +108,7 @@ def batch_rows(gen, cfg, seed, first, n, dt):
     rows = jnp.concatenate([pdg[:, None], e[:, None], start, mom, t[:, None]], axis=1)
     order = jnp.nonzero(keep, size=n, fill_value=n)[0]
     take = jnp.minimum(order, n - 1)
-    return rows[take], index[take], jnp.sum(keep), jnp.any(keep & ~world)
+    return rows[take], index[take], jnp.sum(keep), jnp.sum(hit & m.ok & ~world)
 
 
 class CosmicMuSource:
@@ -126,19 +133,19 @@ class CosmicMuSource:
         self.last_index = -1               # global index of the last muon handed out
         self.buffer, self.index = np.empty((0, 9)), np.empty(0, np.int64)
         self.batches = 0
+        self.outside_world = 0             # target crossings dropped because their line meets no world face
         self.kernel_wall_s = self.copy_wall_s = 0.0
         self.setup_s = time.perf_counter() - started
         self.device = str(jax.devices()[0])
 
     def _fill(self):
         started = time.perf_counter()
-        rows, index, count, miss = self._run(self.generated)
+        rows, index, count, outside = self._run(self.generated)
         jax.block_until_ready(rows)
         self.kernel_wall_s += time.perf_counter() - started
         started = time.perf_counter()
-        count, miss = int(count), bool(miss)
-        if miss:
-            raise RuntimeError("cosmicmu: a target-crossing muon misses the world projection")
+        count = int(count)
+        self.outside_world += int(outside)
         rows, index = np.asarray(rows)[:count], np.asarray(index)[:count]     # whole arrays: no per-count slice
         self.copy_wall_s += time.perf_counter() - started
         self.buffer = np.concatenate([self.buffer, rows.astype(np.float64)])
@@ -170,6 +177,7 @@ class CosmicMuSource:
         subruns = pd.DataFrame({"run": [run], "subrun": [subrun], "livetime": [live], "primaries": [1]})
         receipt = {"generator": GENERATOR, "seed": self.seed, "batch": self.batch, "accepted_events": count,
                    "live_seconds": float(live), "generated_muons": int(self.last_index + 1),
+                   "device_generated_muons": int(self.generated), "outside_world_dropped": int(self.outside_world),
                    "event_range": {"run": run, "subrun": subrun, "first_event": first_event,
                                    "last_event": first_event + count - 1},
                    "cosmic_config": asdict(self.config),
