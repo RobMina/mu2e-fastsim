@@ -12,6 +12,12 @@ cryjax.device.DeviceSource, so a float32 device float never accumulates live tim
 column (CosmicTimeOffset in ns plus the shower delay in s, as CosmicCRY forms it) keeps its arithmetic: the delay is
 the shower's absolute time minus its clock, with the clock started at the offset in the device float. In float64
 this is main's arithmetic exactly, so float64 outputs are bit-identical to the device-scalar clock it replaces.
+A target crossing whose line meets none of the world's five faces is dropped and counted (cryjax.projection_device
+select, outside_world; receipt outside_world_dropped, over every raw shower drawn), where stock CosmicCRY aborts. The
+extracted target floor (-5000 mm) lies below the world floor (-3530 mm), so a shallow line can cross the target only
+below the floor and never enter the world: dropping it is exact. The rest of its shower is kept unchanged; a shower
+left with no selected particle makes no event, like a target miss. The host CosmicSource does the same.
+
 Model reference: LLNL UCRL-CODE-227323; notices in docs/third-party/cry.txt.
 """
 from functools import partial
@@ -110,6 +116,7 @@ class DeviceCosmicSource(CosmicSource):
         jax.block_until_ready(self.tables)
         self.setup_s = time.perf_counter()-start
         self.raw_offset = self.overenergy_showers = self.accepted_from_overenergy = self.batches = 0
+        self.outside_world = 0          # target crossings dropped because their line meets no world face
         self.last_time = self.kernel_wall_s = self.copy_wall_s = 0.0
         self.buffer, self.clocks = pd.DataFrame(), np.empty(0)
         self._rows, self._slots, self._clock_parts, self._pending_events = [], [], [], 0   # batches not yet in buffer
@@ -135,9 +142,9 @@ class DeviceCosmicSource(CosmicSource):
         if host["overflow"]:
             self.failed = True
             raise RuntimeError("device CRY pool overflow; entire batch refused, enlarge capacity without resampling")
-        if host["invalid_pdf"] or host["world_miss"]:
+        if host["invalid_pdf"]:
             self.failed = True
-            raise RuntimeError("device CRY reached undefined PDF or target particle missed world")
+            raise RuntimeError("device CRY reached undefined PDF")
         self.pending_device, self.pending_count = out["pending"], out["pending_count"]
         offset = self.before
         self.before = offset + np.float64(host["before_next"])
@@ -149,6 +156,7 @@ class DeviceCosmicSource(CosmicSource):
         self.raw_offset += self.raw_batch
         self.overenergy_showers += int(host["overenergy"])
         self.accepted_from_overenergy += int(host["carried"])
+        self.outside_world += int(host["outside_world"])
         self.batches += 1
 
     def _available(self):
