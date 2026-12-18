@@ -14,6 +14,7 @@ NeutralsFlash pools at the stock intensity law.
 | `run1a_mix1bb_batch256_cpu.json` | 256 events | **the W6 default on CPU**: `run1a_mix1bb_batch256.json` with finer tracker end tiers (below) |
 | `run1a_mix1bb_batch256_exact_cpu.json` | 256 events | the exact reference on CPU: `run1a_mix1bb_batch256_exact.json` with the same finer end tiers |
 | `run1a_mix1bb_batch256_neutrals.json` | 256 events | opt-in, a further approximation: the default with NeutralsFlash donor frames reused as well (below) |
+| `run1a_mix1bb_batch256_premix.json` | 256 events | opt-in, not validated: the default with `tracker_reuse` replaced by the premixed background pool (`premix`: 10,000 background events per time shift, [../DEVICE_BACKEND.md](../DEVICE_BACKEND.md)); its `premix` sizes (`copy_rows`, `touched_straws`, `crv_copy`, `compute`, `crv_compute`) are first estimates, to be sized from the premix census and usage counters |
 
 ## How they were made
 

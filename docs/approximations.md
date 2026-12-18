@@ -138,6 +138,7 @@ behaviour and any stock-art route outside the chain's levels:
 | W5 | `pulse_fit`: with --jax: 12-sample, 3-round device pulse fit, flagged waveforms refit at full length; full_length runs the NumPy response, which fits every waveform at full length | short_window, full_length | short_window | full_length | exact port: full-length pulse fit port (reco.pulsefit.reconstruct_full; stock Minuit oracle reco.stockfit) | runchain --jax (absent: NumPy response, full-length fit) |
 | W5 | `straight_line_transport` (no switch) | always on | - | no level | Geant4 transport; the stock-equivalent input is Geant4 CrvSteps from art through runchain --steps-input (response and reco only) | - |
 | W5 | `secondaries_library` (no switch) | always on | - | no level | Geant4 secondaries; the stock-equivalent input is Geant4 CrvSteps from art through runchain --steps-input (response and reco only) | - |
+| W6 | `premix_pool`: background per signal event: drawn and digitised with the event (off), or one of P background events per time shift drawn and digitised once at setup, with only the straws and CRV FEBs the primary touches digitised per batch (premix); record-only, the capacity file applies it | off, premix | off | off | none: a fresh background per event (level off); stock: native art mixing (fcl/four_stream_response.fcl) | capacity file response.premix block (mixing.device_premix); not applied by the W6 commands |
 | W6 | `finite_donor_pools` (no switch) | always on | - | no level | donor frames read in order and reused when the pool wraps; native art mixing (fcl/four_stream_response.fcl) | - |
 | W6 | `independent_sampler_draws` (no switch) | always on | - | no level | one shared intensity and four conditional Poissons from the JAX RNG, no event replay; stock seeded replay: fcl/four_stream_fast_inputs.fcl | - |
 | W6 | `tracker_crv_only` (no switch) | always on | - | no level | calorimeter and trigger not mixed; native art mixing (fcl/four_stream_response.fcl) | - |
@@ -211,7 +212,8 @@ behaviour and any stock-art route outside the chain's levels:
     with `--jax`, and the runchain timer, which always runs on JAX, refuses it.
   - `below_msc` matters only for run configurations with a below-plane world.
   - The stock-art input for the transport and the secondaries is Geant4 CrvSteps through `--steps-input`.
-- **W6, W8.** These have no switchable approximation yet. The stock alternatives are the native art mixers (W6) and
+- **W6, W8.** These have no switchable approximation yet (the W6 `premix_pool` level is record-only: the capacity
+  file applies it, below). The stock alternatives are the native art mixers (W6) and
   the stock trigger replay on the same digis (W8).
 - **W6 device approximations set by the capacity file.** The default Run 1A file
   (`mixing/capacities/run1a_mix1bb_batch256.json`) has two: donor-frame digi reuse for the tracker (`tracker_reuse`,
@@ -232,6 +234,14 @@ behaviour and any stock-art route outside the chain's levels:
   most x1.029; occupancy unchanged at 10^5 events (per-plane chi2/36 0.01-0.02 against the no-reuse file, seed floor
   0.5-0.7). Setup on one CPU core: 24,405 s computed, 189 s loaded. Without `reuse_table` each job computes its own
   table, as before.
+- **W6 premixed background pool (opt-in file, not validated).** `run1a_mix1bb_batch256_premix.json` is the default
+  file with `tracker_reuse` replaced by a `premix` block (`mixing.device_premix`, saved pool `premix_table`,
+  `mixing.device_premix_table`): P background events per time shift are drawn and digitised once at setup, and each
+  signal event takes one of them; only the straws and CRV FEBs the primary touches are digitised per batch. Fidelity
+  cost: each background repeats N / (shifts x P) times over N events (x20 at 10^6 events with P = 10,000 and five
+  shifts, x4 with P = 50,000), which inflates the background-driven variance of sums by about that factor. Its sizes
+  are first estimates; it has no measured gain or fidelity yet. See
+  [mixing/DEVICE_BACKEND.md](../mixing/DEVICE_BACKEND.md).
 - **W7.** `digi_response` defaults to `parametric`, an approximation: each (event, crystal) hit is drawn from a
   table of the full chain's outcome per bin of visible energy (`calofastsim.param_response`, shipped table v2)
   instead of photoelectrons, waveforms, digis and the template fit: steps -> hits + clusters, no digis.
