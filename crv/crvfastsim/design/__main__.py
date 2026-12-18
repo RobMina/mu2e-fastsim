@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import importlib.util
 import json
+import os
 import sys
 
 import numpy as np
@@ -12,6 +14,45 @@ import numpy as np
 from .approximations import WORKFLOW
 
 DTYPES = {"float32": np.float32, "float64": np.float64}
+
+
+_COMPILE = {}          # compile-cache provenance of this run: settings at the start (cold or warm), totals at the end
+COMPILING = ("muons", "evaluate")   # the subcommands that compile device kernels (muons only in its device modes)
+
+
+def _compile_cache_start(a):
+    """--compile-cache DIR: JAX's persistent compilation cache (crvfastsim.compile_cache), turned on before the first
+    compile; with --compile-cache-by-device in one subdirectory per device model and JAX version. Records where a cache
+    came from (also JAX_COMPILATION_CACHE_DIR from the job environment) and whether it started cold or warm: in the
+    output with --compile-cache, on stderr only for a cache from the environment (outputs are then unchanged).
+    Without JAX installed a cache from the environment is ignored (main() rejects --compile-cache)."""
+    if not a.compile_cache and not os.environ.get("JAX_COMPILATION_CACHE_DIR"):
+        return
+    if importlib.util.find_spec("jax") is None:
+        return
+    from .. import compile_cache
+    if a.compile_cache:
+        compile_cache.enable(a.compile_cache, by_device=a.compile_cache_by_device)
+    _COMPILE["start"] = compile_cache.snapshot()
+    _COMPILE["in_output"] = bool(a.compile_cache)
+    _COMPILE["base"] = compile_cache.totals()   # listen from here on; the record gives this run's counts
+    print(f"# compile cache: {json.dumps(_COMPILE['start'], default=str)}", file=sys.stderr, flush=True)
+
+
+def _compile_record():
+    """The run's compile-cache record for its output, or None without a cache."""
+    if "start" not in _COMPILE:
+        return None
+    from .. import compile_cache
+    now = compile_cache.totals()
+    return dict(start=_COMPILE["start"], totals={k: v - _COMPILE["base"][k] for k, v in now.items()})
+
+
+def _add_compile_record(out):
+    """Add the compile-cache record to an output (a dict) when --compile-cache was given."""
+    if _COMPILE.get("in_output"):
+        out["compile_cache"] = _compile_record()
+    return out
 
 
 def _design(text):
@@ -63,6 +104,7 @@ def cmd_muons(a):
         extra = {}
         np.savez(a.out, origin=m["origin"], direction=m["direction"], p=m["p"],
                  n_generated_muons=m["n_generated_muons"], proxy=json.dumps(proxy), states="generated")
+    _add_compile_record(extra)
     print(json.dumps(dict(selected=len(m["p"]), generated_muons=m["n_generated_muons"], out=a.out, **extra),
                      default=str))
 
@@ -114,7 +156,7 @@ def cmd_evaluate(a):
     out = fom.evaluate(_design(a.design), muons, ctx, cfg, cal, DTYPES[a.dtype])
     out["config"] = dict(fom=dataclasses.asdict(cfg), muons=a.muons, counters=a.counters)
     out["approximations"] = WORKFLOW.select("default").record()
-    _write(a.out, out)
+    _write(a.out, _add_compile_record(out))
 
 
 def cmd_closure(a):
@@ -229,6 +271,11 @@ def cmd_gaps(a):
 def main(argv=None):
     from .module import RUN2_COUNTERS
     p = argparse.ArgumentParser(prog="python -m crvfastsim.design", description=__doc__)
+    p.add_argument("--compile-cache", metavar="DIR", default=None,
+                   help="JAX persistent compilation cache directory (crvfastsim.compile_cache): a later run on the "
+                        "same device model and JAX version reads the compiled kernels; same outputs; default off")
+    p.add_argument("--compile-cache-by-device", action="store_true",
+                   help="with --compile-cache: one subdirectory per device model and JAX/jaxlib version")
     sub = p.add_subparsers(dest="cmd", required=True)
     m = sub.add_parser("muons", help="CE-like proxy muons from CRY gen tables")
     m.add_argument("gen", nargs="*")
@@ -332,7 +379,19 @@ def main(argv=None):
     q.add_argument("--out")
     q.set_defaults(func=cmd_compare)
     a = p.parse_args(argv)
+    if a.compile_cache_by_device and not a.compile_cache:
+        p.error("--compile-cache-by-device needs --compile-cache DIR")
+    if a.compile_cache and a.cmd not in COMPILING:
+        p.error(f"--compile-cache applies to {', '.join(COMPILING)}; {a.cmd} compiles no device kernels")
+    if a.compile_cache and importlib.util.find_spec("jax") is None:
+        p.error("--compile-cache needs JAX")
+    _COMPILE.clear()
+    if a.cmd in COMPILING:
+        _compile_cache_start(a)
     a.func(a)
+    if "start" in _COMPILE:
+        print(f"# compile cache totals: {json.dumps(_compile_record()['totals'], default=str)}", file=sys.stderr,
+              flush=True)
     return 0
 
 
