@@ -185,7 +185,7 @@ def _gen(simtype, bins, nphot, dtype="float64", helix=True, length=1045, reflect
                     chunk_iters=400, helix=helix, model=model)
 
 
-@pytest.mark.pr_params("float64-v6", "float32-current")   # float32 v6 (~100 s cold) runs with --runslow
+@pytest.mark.pr_params("float32-current")   # v6 (~330 s cold) runs with --runslow; the other generate tests use v6
 @pytest.mark.parametrize("dtype,model", [("float64", "v6"), ("float32", "v6"), ("float32", "current")])
 def test_transport_runs_and_conserves(dtype, model):
     r = _gen(0, [100, 2000], 600, dtype, model=model)

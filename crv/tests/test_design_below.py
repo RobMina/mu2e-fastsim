@@ -551,9 +551,9 @@ FOM_KEYS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncover
             "n_muons", "n_crossings", "stopped_fraction")
 
 
-# per PR: every timing case in float32 and the auto time-window backend in float64; False and True in float64
-# (~290 s cold) run with --runslow
-@pytest.mark.pr_params("auto-float64", "False-float32", "True-float32", "auto-float32")
+# per PR the auto time-window backend in float64 (FomConfig.block_muons is 5000, so the per-PR samples score in one
+# block); the other cases (~500 s cold, the numpy time window and no window) run with --runslow
+@pytest.mark.pr_params("auto-float64")
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("timing", [False, True, "auto"])
 def test_blocks_do_not_change_the_score(counters, dtype, timing):
