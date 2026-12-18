@@ -840,23 +840,30 @@ def test_sipm_input_compact_validation_and_default(setup):
 
 
 def test_sipm_input_compact_does_not_depend_on_capacities(setup):
-    """sipm_input "compact": the charges, digis, pulses and clusters do not depend on the shared photons, thermal and
-    cross-talk capacities, on photon_blocks or on sipm_inputs (any sizes that hold the call)."""
-    base = {**capacity(photons=256), "binomial": "stable", "sipm_input": "compact", "sipm_inputs": 512}
-    small = adapter(setup, base)
+    """sipm_input "compact": the charges, digis, pulses and clusters do not depend on the shared photons, thermal,
+    cross-talk and pixel-table capacities, on photon_blocks or on sipm_inputs (any sizes that hold the call). A higher
+    thermal rate and cross-talk probability make sure thermal and cross-talk hits are there to be moved."""
+    geom, cond, cfg, counters, tables, pmap = setup
+    cfg = replace(cfg, sipm=replace(cfg.sipm, thermal_rate=1e-3, cross_talk=0.2))
+    base = {**capacity(photons=256, thermal=256, ct1=128, ct2=64, ct3=32), "binomial": "stable",
+            "sipm_input": "compact", "sipm_inputs": 1024}
+    small = adapter(setup, base, cfg=cfg)
     collection, timing = inputs()
     key = jax.random.key(23)
     kq = jax.random.split(key)[0]
     q0, e0 = run(_charges_report(small), collection, timing, small.assets, kq)
     assert not any(e0.values()), e0
     used = int(q0["usage"]["sipm_inputs"])
-    assert 0 < used <= 512
-    blocks = [max(int(a), 1) for a in np.asarray(q0["usage"]["photons_blocks"])]
-    big = adapter(setup, {**base, "photons": 512, "thermal": 128, "ct1": 128, "ct2": 64, "ct3": 32,
-                          "sipm_inputs": 1024})
-    tight = adapter(setup, {**base, "photon_blocks": blocks, "sipm_inputs": used})
+    assert 0 < used <= 1024
     n = int(q0["mask"].sum())
-    assert n > 0
+    assert n > 0 and np.any(np.asarray(q0["photon"])[:n] == -1)        # fired thermal hits
+    _, ect = run(adapter(setup, {**base, "ct1": 1}, cfg=cfg).charges, collection, timing, small.assets, kq)
+    assert ect["crv_sipm_candidates"]                                   # cross-talk candidates are there
+    blocks = [max(int(a), 1) for a in np.asarray(q0["usage"]["photons_blocks"])]
+    big = adapter(setup, {**base, "photons": 512, "thermal": 512, "ct1": 256, "ct2": 128, "ct3": 64,
+                          "pixel_short": 16, "pixel_long_streams": 16, "pixel_long_hits": 64, "sipm_inputs": 2048},
+                  cfg=cfg)
+    tight = adapter(setup, {**base, "photon_blocks": blocks, "sipm_inputs": used}, cfg=cfg)
     for other in (big, tight):
         q1, e1 = run(_charges_report(other), collection, timing, other.assets, kq)
         assert not any(e1.values()), e1
