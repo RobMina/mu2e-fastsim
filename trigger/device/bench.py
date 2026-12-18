@@ -23,6 +23,10 @@ for menus that set the Run 1A finder options).
 [S x N, (S + 1) x N) of the dumps read in order, so each seed gets its own events; it raises if the dumps hold fewer
 than (S + 1) x N events. The chain and the read dumps are kept for later calls in the process (built once, as in a
 production job);
+TRIGGER_DEVICE_BLOCKS=tiered (with the hit order): the pass's events of all files sorted by digi count and blocked by
+their hit axis (run.tiered_batches: E x H <= TRIGGER_DEVICE_HITBUDGET, default 2^19 padded hit slots, E from 128 to
+TRIGGER_DEVICE_EMAX = 8192), so most events share a few wide blocks; every file still gets its own prescale counters;
+the same decisions bit for bit (default fixed: TRIGGER_DEVICE_BATCH events per block, per file).
 `step(data)` runs a whole pass: host -> device transfer, hit reconstruction, time clusters, helices, every evaluated
 path's decision on the device, and the host-side D0-phi prescale counter; it returns the decisions.
 """
@@ -102,7 +106,8 @@ def load(n, seed=None):
     size = int(os.environ.get("TRIGGER_DEVICE_BATCH", _cpu().get("batch", 1024)))
     hmin = int(os.environ.get("TRIGGER_DEVICE_HMIN", _cpu().get("hmin", 64)))
     skip = 0 if seed is None else seed * n           # events of the dumps (in order) before this slice
-    blocks, left = [], n
+    tiered = _blocks() == "tiered"
+    blocks, left, pool = [], n, []
     for d in dumps:
         if left <= 0:
             break
@@ -114,10 +119,14 @@ def load(n, seed=None):
             continue
         ev = {k: v[lo:lo + len(keys)] for k, v in ev.items()}
         left -= len(keys)
-        if _order() == "hits":
+        if tiered:                                   # gathered over the files, blocked after the loop
+            pool.append((keys, ev))
+        elif _order() == "hits":
             blocks.append([(nb, b, rows) for rows, nb, b in run.sorted_batches(keys, ev, size, hmin=hmin)])
         else:
             blocks.append([(nb, b, None) for _, nb, b in run.batches(keys, ev, size, hmin)])
+    if pool:
+        blocks.append(_tiered(pool, hmin))
     if left > 0:
         if seed is None:
             raise ValueError(f"only {n - left} events in the dumps")
@@ -125,6 +134,37 @@ def load(n, seed=None):
                          f"{(seed + 1) * n}) and only {n - left} of its {n} events exist (fresh inputs never reuse "
                          f"events; add dumps or lower --seed or --events)")
     return ch, blocks
+
+
+class Pass(list):
+    """TRIGGER_DEVICE_BLOCKS=tiered: one pass's blocks [(n, block, rows)] over all its files (rows index the files'
+    events in file order, concatenated); `files` = the event count of each file, in order."""
+    files = ()
+
+
+def _blocks():
+    """TRIGGER_DEVICE_BLOCKS: "fixed" (default: TRIGGER_DEVICE_BATCH events per block, each file on its own) or
+    "tiered" (the pass's events of all files in digi-count order, blocks sized by their hit axis: run.tiered_batches;
+    the same decisions bit for bit, fewer blocks per pass)."""
+    mode = os.environ.get("TRIGGER_DEVICE_BLOCKS", "fixed")
+    if mode not in ("fixed", "tiered"):
+        raise ValueError(f"TRIGGER_DEVICE_BLOCKS must be fixed or tiered, not {mode!r}")
+    return mode
+
+
+def _tiered(pool, hmin):
+    """The files' events (in file order, concatenated) blocked by run.tiered_batches (TRIGGER_DEVICE_HITBUDGET padded
+    hit slots per block, default 2^19; blocks of 128 to TRIGGER_DEVICE_EMAX events, default 8192)."""
+    keys = [k for ks, _ in pool for k in ks]
+    ev = {}
+    for k in pool[0][1]:
+        vs = [e[k] for _, e in pool]
+        ev[k] = [x for v in vs for x in v] if isinstance(vs[0], list) else np.concatenate([np.asarray(v) for v in vs])
+    out = Pass((nb, b, rows) for rows, nb, b in run.tiered_batches(
+        keys, ev, budget=int(os.environ.get("TRIGGER_DEVICE_HITBUDGET", 1 << 19)), hmin=hmin,
+        emax=int(os.environ.get("TRIGGER_DEVICE_EMAX", 8192))))
+    out.files = tuple(len(ks) for ks, _ in pool)
+    return out
 
 
 _WARM = set()
@@ -186,5 +226,13 @@ def step(data, tc_median=None):
         else:
             dec = {k: np.concatenate([d[k] for d in dec]) for k in dec[0]}
             aux = {k: np.concatenate([a[k] for a in aux]) for k in aux[0]}
-        out.append(ch.finish(dec, aux, ns))
+        files = getattr(file_blocks, "files", ())
+        if not files:
+            out.append(ch.finish(dec, aux, ns))
+            continue
+        lo = 0                                       # a tiered pass: each file's events, its own counter sequence
+        for nf in files:
+            out.append(ch.finish({k: v[lo:lo + nf] for k, v in dec.items()}, {k: v[lo:lo + nf] for k, v in aux.items()},
+                                 nf))
+            lo += nf
     return out

@@ -186,6 +186,71 @@ def test_trigger_hit_order_gives_the_input_order_results(monkeypatch):
         np.testing.assert_array_equal(out["hits"][k], out["input"][k])
 
 
+def test_trigger_tiered_batches_cover_every_event_within_the_budget():
+    """run.tiered_batches: every event once, in digi-count order; each block a power of two of events (emin to emax)
+    with E x H within the hit budget unless it is already emin; each event's hits packed as in its own block."""
+    from trigger.device import run
+    rng = np.random.default_rng(11)
+    sizes = np.concatenate([rng.integers(0, 60, 900), rng.integers(60, 700, 40)])
+    rng.shuffle(sizes)
+    ev = {k: [rng.integers(1, 50, m) for m in sizes] for k in run.DIG}
+    ev["pbt"], ev["spill"] = np.zeros(len(sizes)), np.zeros(len(sizes), np.int64)
+    keys = [(1, 0, i) for i in range(len(sizes))]
+    got = list(run.tiered_batches(keys, ev, budget=1 << 14, hmin=16, emin=8, emax=512))
+    rows = np.concatenate([r for r, _, _ in got])
+    assert sorted(rows.tolist()) == list(range(len(sizes))) and [sizes[i] for i in rows] == sorted(sizes)
+    assert len(got) < len(sizes) / 64                              # a few wide blocks
+    for r, nb, b in got:
+        E, H = b["valid"].shape
+        assert nb == len(r) <= E and E & (E - 1) == 0 and 8 <= E <= 512 and H & (H - 1) == 0 and H >= 16
+        assert E * H <= 1 << 14 or E == 8
+        assert b["event"][:nb].tolist() == r.tolist() and not b["valid_event"][nb:].any()
+        assert b["valid"].sum(axis=1)[:nb].tolist() == [sizes[i] for i in r]
+        for j, i in enumerate(r[:5]):
+            np.testing.assert_array_equal(b["sid"][j, :sizes[i]], ev["sid"][i])
+
+
+def test_trigger_tiered_pass_gives_the_per_file_results(monkeypatch):
+    """TRIGGER_DEVICE_BLOCKS=tiered: one pass's events of all files in tiered blocks; every file's results (per-event
+    values and its own prescale-counter sequence) equal the per-file fixed blocks'."""
+    from trigger.device import bench, run
+    rng = np.random.default_rng(5)
+    files = []
+    for f, n in enumerate((37, 5, 61)):
+        sizes = np.concatenate([rng.integers(1, 40, n - 3), rng.integers(100, 400, 3)])
+        keys = [(1, f, 1000 * f + i) for i in range(n)]
+        ev = {k: [rng.integers(0, 50, m) for m in sizes] for k in run.DIG}
+        ev["pbt"], ev["spill"] = np.zeros(n), np.zeros(n, np.int64)
+        files.append((keys, ev, sizes))
+
+    class Fake:
+        def decide_packed(self, b):
+            nh = b["valid"].sum(axis=1)
+            return b["valid"].shape, [np.where(b["valid_event"], nh * 100000 + b["event"], -1), b["event"] % 3 == 0]
+
+        def unpack(self, key, arrays):
+            return {"p": arrays[0]}, {"a:tc": arrays[1]}
+
+        def finish(self, dec, aux, n_events):
+            return {"p": dec["p"][:n_events], "count": np.cumsum(aux["a:tc"][:n_events])}
+
+    fixed = [[(nb, b, rows) for rows, nb, b in run.sorted_batches(k, e, 8, hmin=16)] for k, e, _ in files]
+    ref = bench.step((Fake(), fixed))
+    monkeypatch.setenv("TRIGGER_DEVICE_HITBUDGET", str(1 << 10))
+    monkeypatch.setenv("TRIGGER_DEVICE_EMAX", "64")
+    tiered = bench._tiered([(k, e) for k, e, _ in files], 16)
+    assert tiered.files == (37, 5, 61) and len(tiered) < sum(len(f) for f in fixed)
+    got = bench.step((Fake(), [tiered]))
+    assert len(got) == 3
+    for (keys, _, sizes), r, g in zip(files, ref, got):
+        np.testing.assert_array_equal(r["p"], sizes * 100000 + np.array([k[2] for k in keys]))
+        for k in r:
+            np.testing.assert_array_equal(g[k], r[k])
+    monkeypatch.setenv("TRIGGER_DEVICE_BLOCKS", "bogus")
+    with pytest.raises(ValueError):
+        bench._blocks()
+
+
 def test_trigger_sorted_batches_cover_every_event_once(monkeypatch):
     from trigger.device import run
     sizes = [5, 0, 70, 3, 3, 129, 1]

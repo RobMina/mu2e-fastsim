@@ -36,6 +36,7 @@ from hybrid import pair as pairmod  # noqa: E402
 
 from trkfastsim.reco import hitreco  # noqa: E402
 
+from hepsimkernels.device.shapes import bucket  # noqa: E402
 from . import chain as chainmod, hits, menu  # noqa: E402
 from .response import APR_HELIX_PATHS, DEFAULT as RESPONSE_DEFAULT, NAMES as RESPONSE_NAMES, binned_rows  # noqa: E402
 from .response import load as load_response  # noqa: E402
@@ -76,24 +77,56 @@ def load_dump(path, tree="trigph"):
     return keys, ev, stock
 
 
+def _pack_block(keys, sub, E, hmin, nh=None):
+    """One block: the events of `sub` (keys: theirs) packed (hits.pack_events) and padded to E events."""
+    n = len(sub["sid"])
+    b = hits.pack_events(sub, nh=nh, hmin=hmin)
+    if n < E:                                       # pad events to the block's batch size (one compiled shape)
+        for k, v in b.items():
+            pad = np.zeros((E - n,) + v.shape[1:], v.dtype)
+            b[k] = np.concatenate([v, pad])
+    b["valid_event"] = np.arange(E) < n
+    b["event"] = np.array([k[2] for k in keys] + [0] * (E - n), np.int64)
+    b["run"] = np.array([k[0] for k in keys] + [0] * (E - n), np.int64)
+    b["subrun"] = np.array([k[1] for k in keys] + [0] * (E - n), np.int64)
+    return b
+
+
 def batches(keys, ev, size, hmin=64):
     """Blocks of `size` events in input order: yields (first event, n, block); the hit axis is padded to a power of
     two >= hmin (hits.pack_events)."""
     for lo in range(0, len(keys), size):
         sl = slice(lo, lo + size)
         sub = {k: (v[sl] if isinstance(v, list) else v[sl]) for k, v in ev.items()}
-        n = len(sub["sid"])
-        b = hits.pack_events(sub, hmin=hmin)
-        E = size
-        if n < E:                                   # pad events to the fixed batch size (one compiled shape)
-            for k, v in b.items():
-                pad = np.zeros((E - n,) + v.shape[1:], v.dtype)
-                b[k] = np.concatenate([v, pad])
-        b["valid_event"] = np.arange(E) < n
-        b["event"] = np.array([k[2] for k in keys[sl]] + [0] * (E - n), np.int64)
-        b["run"] = np.array([k[0] for k in keys[sl]] + [0] * (E - n), np.int64)
-        b["subrun"] = np.array([k[1] for k in keys[sl]] + [0] * (E - n), np.int64)
-        yield lo, n, b
+        yield lo, len(sub["sid"]), _pack_block(keys[sl], sub, size, hmin)
+
+
+def _pow2(n):
+    return 1 << max(int(n) - 1, 0).bit_length()
+
+
+def tiered_batches(keys, ev, budget=1 << 19, hmin=64, emin=128, emax=8192):
+    """Blocks sized by their hit axis, over the events in digi-count order (hit_order): each block holds as many of the
+    next events as fit E x H <= `budget` padded hit slots (E a power of two in [emin, emax], H the power-of-two hit axis
+    of its largest event), so the many small events go in a few wide blocks and the few large ones in narrow blocks.
+    Yields (rows, n, block) as `sorted_batches`: every event's result is the same (each event is computed on its own
+    hits; only the padding differs); put results back with `unsort`."""
+    order = hit_order(ev)
+    cnt = np.array([len(s) for s in ev["sid"]], np.int64)[order]
+    N, i = len(order), 0
+    while i < N:
+        E = min(emax, max(emin, _pow2(N - i)))
+        while True:
+            H = bucket(max(int(cnt[min(i + E, N) - 1]), 1), hmin)
+            if E * H <= budget or E <= emin:
+                break
+            E //= 2
+        take = min(E, N - i)
+        E = max(emin, _pow2(take)) if take < E else E
+        rows = order[i:i + take]
+        sub = {k: ([v[j] for j in rows] if isinstance(v, list) else np.asarray(v)[rows]) for k, v in ev.items()}
+        yield rows, take, _pack_block([keys[j] for j in rows], sub, E, hmin, nh=H)
+        i += take
 
 
 def hit_order(ev):
