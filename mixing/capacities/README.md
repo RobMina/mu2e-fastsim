@@ -14,6 +14,8 @@ NeutralsFlash pools at the stock intensity law.
 | `run1a_mix1bb_batch256_cpu.json` | 256 events | **the W6 default on CPU**: `run1a_mix1bb_batch256.json` with finer tracker end tiers (below) |
 | `run1a_mix1bb_batch256_exact_cpu.json` | 256 events | the exact reference on CPU: `run1a_mix1bb_batch256_exact.json` with the same finer end tiers |
 | `run1a_mix1bb_batch256_neutrals.json` | 256 events | opt-in, a further approximation: the default with NeutralsFlash donor frames reused as well (below) |
+| `run1a_mix1bb_batch256_allreuse.json` | 256 events | opt-in, under test: the NeutralsFlash file with EleBeamFlash donor frames reused as well (all four streams; below) |
+| `run1a_mix1bb_batch512.json`, `run1a_mix1bb_batch1024.json` | 512, 1,024 events | opt-in, under test: the W6 default with every per-batch buffer scaled by 2 and 4 (below) |
 
 ## How they were made
 
@@ -96,6 +98,17 @@ NeutralsFlash pools at the stock intensity law.
   further from stock than the default and the exact runs in all three realizations (TOT1 chi2/ndf 1.5-2.2 against
   1.1-1.8 for the default and at most 1.35 for the exact runs), and one realization outside the exact runs' range on the
   ADC peak index per TDC phase (float32) and on TDC1-TDC0 (float64). The default is unchanged.
+
+- **`run1a_mix1bb_batch256_allreuse.json`** (opt-in, under test): the NeutralsFlash file with `EleBeamFlash` added to
+  the reused streams, so only the primary's straws and straws with two or more sources are digitised per batch. The
+  EleBeamFlash pool is small (about 1,200 frames, drawn about 60 times per pass), so its frames' digis repeat with
+  their setup draws: the fidelity cost to measure. Reused `straws` is the NeutralsFlash value times 1.5, not yet from
+  a census; the other sizes are the NeutralsFlash file's (smaller demands fit).
+- **`run1a_mix1bb_batch512.json`, `run1a_mix1bb_batch1024.json`** (opt-in, under test): the batch-256 default with the
+  per-batch buffers (rows; tracker and reuse `compute` steps, clusters, straws and end-tier counts; reused `straws`;
+  CRV substeps, photons, thermal, cross-talk, charge clusters, digis and waveforms) times 2 and 4, not from a census.
+  Per-event, per-launch and per-setup-batch sizes (`max_donors`, cluster widths, `electronics_batch`, the reuse
+  `precompute`, the CRV coincidence tiers) are unchanged.
 
 - **CPU end tiers** (`*_cpu.json`): on a GPU a launch costs little more for padded straws; on one CPU core every
   padded straw costs its full width. The CPU files keep each file's sizes and options and change only the tracker
