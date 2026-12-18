@@ -27,8 +27,10 @@ the first copy of the assets) and compile times and whether the executable came 
 Random streams: the response draws come from JAX keys (``fold_in(key(seed), first microbunch of the group)``), not
 the NumPy generator of ``onspill.run``: same model, another stream. The capacity files select kernel A's
 ``binomial="stable"`` sampler with per-block substep and arrival buffers: the draws do not depend on the buffer
-sizes, so the per-block buffers give the same pulses as the shared ones and are faster; ``binomial="jax"`` (the
-``device_crv`` default) is the other stream of the same law.
+sizes, so the per-block buffers give the same pulses as the shared ones of the same tier and are faster. The tier's
+shared ``photons`` and ``thermal`` widths set where each photon enters the SiPM stage, whose draws depend on it: a
+group that runs on another tier, or after one of those buffers grew, gets another stream of the same law.
+``binomial="jax"`` (the ``device_crv`` default) is the other stream of the same law.
 """
 from __future__ import annotations
 

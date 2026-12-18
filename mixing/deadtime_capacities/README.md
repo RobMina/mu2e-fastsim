@@ -20,13 +20,25 @@ configuration, gives:
   - A discovery pass grew every flagged buffer from per-microbunch starting sizes.
   - Buffers with a demand counter then took 1.15 times the largest demand per group; the others stayed as grown.
   - Each tier scales the step-driven buffers to its rows, with a further 1.25 on the lower tier.
-- **Per-block charge buffers** (`photon_blocks`, `substep_blocks`, one entry per charge block). 1.15 times each
-  block's demand over the 300 microbunches, capped at the shared buffer. The top tier takes, block by block, at least
-  the lower tier's width, so a group promoted for a per-block overflow fits there.
-- **Both dtypes.** The file holds, key by key, the larger of the float64 and float32 sizes. With these sizes the
-  300 microbunches ran without a promotion or a regrowth in both dtypes.
+- **Per-block charge buffers** (`photon_blocks`, `substep_blocks`, one entry per charge block).
+  - First fit: 1.15 times each block's demand over the 300 microbunches, capped at the shared buffer. The top tier
+    takes, block by block, at least the lower tier's width, so a group promoted for a per-block overflow fits there.
+  - Refit from a run of the route with the first fit: each block takes the larger of its width and 1.15 times the
+    largest demand recorded on its tier (`route_stats.demand`, groups that overflowed included), with the same cap
+    and the same top-tier rule. The refit raised 12 to 16 of the 40 blocks on the lower tier and 4 to 8 on the top
+    tier, adding under 0.5 % to the summed block widths. The shared buffers did not change.
+- **Both dtypes.** The file holds, key by key, the larger of the float64 and float32 sizes. With the refit sizes the
+  300 microbunches ran with one promotion (crv_photons) and no regrowth in each dtype; the first fit had 3 or 4
+  promotions and 2 or 3 regrowths.
 - **`binomial`** is `"stable"`. Kernel A's draws do not depend on the buffer sizes, so the per-block buffers give
-  the same pulses as the shared buffers: 0 differing pulses over the 300 microbunches in both dtypes.
+  the same pulses as the shared buffers of the same tier: 0 differing pulses over the 300 microbunches in both
+  dtypes.
+- **Tiers and random streams.** Each block's photons are padded back to the tier's shared `photons` width, and the
+  thermal photons follow them, before the SiPM stage, whose draws depend on where a photon sits. A group that runs
+  on another tier, or after its tier's shared `photons` or `thermal` buffer grew, therefore gets another random
+  stream of the same law. A change of this file that moves a group between tiers changes that group's outputs: the
+  refit moved 1 or 2 of the 75 groups (382 against 377 coincidences over the 300 microbunches in float64, 376
+  against 372 in float32). A run with the same file, seed and inputs gives the same outputs.
 
 ## Overflows
 
@@ -36,8 +48,8 @@ configuration, gives:
 - A group that overflows runs again on the next tier.
 - On the top tier, the flagged buffers grow (up to 8 times per group) and the tier recompiles. A per-block charge
   buffer that overflows grows to 1.15 times the failed run's demand for that block, at most the shared buffer (which
-  doubles when a block needs more), so the tier keeps the faster per-block path; with the stable sampler the pulses
-  do not depend on the buffer sizes.
+  doubles when a block needs more), so the tier keeps the faster per-block path. A grown per-block width does not
+  change the pulses; a grown shared `photons` or `thermal` buffer does (another stream of the same law, see above).
 - A group with more steps than the top tier gets a new tier of 1.25 times its rows, with its step-driven buffers
   (including the SiPM cross-talk candidates) scaled from the top one.
 - The run report counts the promotions, regrowths and new tiers (`route_stats`), the promotions and regrowths per overflow flag (`promoted_by`, `regrown_by`), gives each tier's capacities at the end of the run (`tier_capacities`): a run that regrew a buffer shows the size to put in this file. `route_stats.demand` gives, per tier, the largest demand of each charge buffer and of each block over the groups that ran on it, those that overflowed it included (the arrival demand only where the substeps fit): the input of a refit.

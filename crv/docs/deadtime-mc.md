@@ -113,7 +113,10 @@ same seed and `--batch`), the coincidence table, the track pairing and the ladde
 
 The response draws come from JAX keys, not `onspill.run`'s NumPy generator: the same model on another random stream.
 Kernel A uses the size-stable binomial (`binomial="stable"`) with per-block charge buffers. Those buffers give the
-same pulses as the shared ones and are faster; `--binomial jax` selects the other stream of the same law.
+same pulses as the shared ones of the same tier and are faster; `--binomial jax` selects the other stream of the same
+law. The tier's shared `photons` and `thermal` widths set where each photon enters the SiPM stage, whose draws depend
+on it, so a group that runs on another tier (for example after a change of the capacity file) gets another stream of
+the same law.
 
 Each row tier is one compiled program, compiled before its first group. `--compile-cache DIR` keeps the executables
 in JAX's persistent compilation cache (`crvfastsim.compile_cache`). A later run with the same tiers, capacities,
