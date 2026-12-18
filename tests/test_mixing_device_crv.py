@@ -915,3 +915,14 @@ def test_sipm_input_compact_same_law_as_padded(setup):
         a, b = stats["padded"][i], stats["compact"][i]
         err = np.sqrt(a.var(ddof=1) / len(a) + b.var(ddof=1) / len(b))
         assert abs(a.mean() - b.mean()) < 4 * err + 1e-9, (i, a.mean(), b.mean(), err)
+
+
+def test_sipm_input_compact_empty_batch(setup):
+    """An all-empty batch under the compact input: no flag, and only thermal hits (photon -1) can fire."""
+    model = adapter(setup, {**capacity(photons=256), "sipm_input": "compact", "sipm_inputs": 512})
+    collection, timing = inputs(active=False)
+    q, errors = run(_charges_report(model), collection, timing, model.assets, jax.random.key(5))
+    assert not any(errors.values()), errors
+    m = np.asarray(q["mask"])
+    assert np.all(np.asarray(q["photon"])[m] == -1)
+    assert int(q["usage"]["sipm_inputs"]) <= model.capacities["thermal"]
