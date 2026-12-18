@@ -152,7 +152,7 @@ def test_device_overenergy_carry_across_empty_terminal_and_batches():
 
 def test_device_target_below_world_floor_drops_lines_outside_the_world():
     """The device select drops and counts the lines that meet no world face (test_cosmic_cry.BELOW_LINES; stock
-    CosmicCRY aborts, the select raised through world_miss); the rest of the shower is kept, shower 1 makes no event."""
+    CosmicCRY aborts there); the rest of the shower is kept, shower 1 makes no event."""
     n = len(BELOW_LINES)
     position = np.zeros((n, 3))
     position[:, 1] = [x / 1000 for _, (x, _) in BELOW_LINES]                   # CRY y = detector x (m)
