@@ -37,9 +37,10 @@ def test_approx_key(monkeypatch):
             DJ.approx_key(bad)
 
 
-def _dense(c, n=40, us=1000, spacing=6.0):
-    """One straw with n chords spaced in time (a pile of clusters on one end) plus a quiet straw."""
-    rows = [_step(c, us, b=0.5 + 0.02 * i, t=900.0 + spacing * i, eion=4e-3) for i in range(n)]
+def _dense(c, n=10, us=1000, spacing=8.0):
+    """One straw with n chords spaced in time (a pile of a few hundred clusters, below MAX_ROW_CLUSTERS, on one end)
+    plus a quiet straw."""
+    rows = [_step(c, us, b=0.5 + 0.05 * i, t=900.0 + spacing * i) for i in range(n)]
     rows.append(_step(c, us + 7, t=1100.0))
     return _steps(rows)
 
