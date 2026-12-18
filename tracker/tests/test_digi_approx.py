@@ -1,5 +1,6 @@
 """Opt-in electronics approximations of digi_jax (TRKFASTSIM_APPROX): parsing and refusals, the exact default, an
-approximation that cannot apply leaving the digis bit for bit, and the approximations running on dense straws with
+approximation that cannot apply leaving the digis bit for bit (a window covering the pile: integer columns bit
+for bit, float columns to rounding), and the approximations running on dense straws with
 digis close to the exact ones. Both device floats are covered through the module's own float (df.FLOAT)."""
 import numpy as np
 import pytest
@@ -60,7 +61,11 @@ def test_default_and_inapplicable_levels_are_exact(cond, approx):
     for level in ("volt_window=4096", "volt_window=64", "sat_rebin=1"):
         approx(level)
         out = _digis(cond)
-        assert all(np.array_equal(exact[k], out[k]) for k in exact), level
+        for k in exact:
+            if level == "volt_window=64" and exact[k].dtype.kind == "f":   # same clusters, another reduction order
+                np.testing.assert_allclose(out[k], exact[k], rtol=1e-6, atol=1e-6, err_msg=f"{level} {k}")
+            else:
+                assert np.array_equal(exact[k], out[k]), (level, k)
 
 
 @pytest.mark.slow
