@@ -93,6 +93,54 @@ _TRACKER = (
         fast="floor8", fidelity="floor64", alternative=NONE,
         stock="Geant4 transports each track alone (no lanes); both floors are the same model",
         switch="cetracker --lane-floor (device tracker); DeviceChain(lane_floor=)"),
+    Approximation(
+        "tracker_chord", "device tracker chord length: min(chord cap, sqrt(8 rho sagitta)): 10 mm and 0.02 mm "
+        "(default), or the 20 mm cap of stock's field steps with a 0.05 or 0.1 mm sagitta (fewer, longer chords)",
+        levels=("s002_c10", "s005_c20", "s01_c20"), default="s002_c10",
+        sets={"s005_c20": {"tracker_sagitta_mm": 0.05, "chord_mm": 20.0},
+              "s01_c20": {"tracker_sagitta_mm": 0.1, "chord_mm": 20.0}},
+        fast="s01_c20", fidelity="s002_c10", alternative=NONE,
+        stock="Geant4 steps of at most 20 mm in the tracker field (bfieldMaxStep), in chords of at most 0.01 mm "
+              "sagitta (deltaChord); the 0.02 mm default is the closer model",
+        switch="DeviceChain(chord_mm=, tracker_sagitta_mm=)"),
+    Approximation(
+        "tracker_material_steps", "device tracker: energy loss and Highland scattering sampled on every chord "
+        "(default), or once per 2 or 4 chords on the material lengths summed over them, at the momentum of the last "
+        "chord's start (the loss of a track that leaves in between is applied, its scattering dropped)",
+        levels=("every1", "every2", "every4"), default="every1",
+        sets={"every2": {"tracker_material_every": 2}, "every4": {"tracker_material_every": 4}},
+        fast="every4", fidelity="every1", alternative=NONE,
+        stock="Geant4 samples the loss and scattering on every step, limited by the straw boundaries; every chord is "
+              "the closer model",
+        switch="DeviceChain(tracker_material_every=)"),
+    Approximation(
+        "tracker_msc", "device tracker multiple scattering: a Highland core kink at each chord end (default) or none",
+        levels=("highland", "none"), default="highland", sets={"none": {"tracker_msc": False}},
+        fast="none", fidelity="highland", alternative=NONE,
+        stock="Geant4 Urban multiple scattering in the straws and support; Highland is the closer model",
+        switch="DeviceChain(tracker_msc=)"),
+    Approximation(
+        "tracker_field", "device tracker field: the DS field map, trilinear at each chord start and midpoint "
+        "(default), or the nominal field vector at the tracker origin everywhere",
+        levels=("map", "uniform"), default="map", sets={"uniform": {"tracker_field": "uniform"}},
+        fast="uniform", fidelity="map", alternative=NONE,
+        stock="Geant4 in the DS field map; the map is the closer model",
+        switch="DeviceChain(tracker_field=)"),
+    Approximation(
+        "tracker_loss_dtype", "device tracker in float64: the energy-loss samplers (Urban, deltas, brem) in the "
+        "transport's float (default) or in float32 with float32 tables (no effect on a float32 transport)",
+        levels=("transport", "float32"), default="transport", sets={"float32": {"tracker_loss_f32": True}},
+        fast="float32", fidelity="transport", alternative=NONE,
+        stock="Geant4 samples in double precision; the transport float is the closer model",
+        switch="DeviceChain(tracker_loss_f32=)"),
+    Approximation(
+        "tracker_reach", "device tracker: every track that enters is transported (default), or tracks whose entry "
+        "helix in the nominal field stays more than 5 mm inside the innermost straw are not transported (no straw "
+        "steps; such a track makes no hits and passes no track cut)",
+        levels=("all", "reach"), default="all", sets={"reach": {"tracker_reach_margin_mm": 5.0}},
+        fast="reach", fidelity="all", alternative=NONE,
+        stock="Geant4 transports every track through the tracker; all is the closer model",
+        switch="DeviceChain(tracker_reach_margin_mm=)"),
 )
 _TRACKER_FIXED = {
     "primary_only_steps": "no delta rays, conversions or other secondaries in the tracker besides the albedo "

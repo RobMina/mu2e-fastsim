@@ -96,6 +96,14 @@ class Cfg(NamedTuple):
     positron: bool = False        # opt-in (transport(positron=True)): charge +1 and the positron loss tables
     eloss_rounds: int = eloss_jax.K_POISSON   # Poisson rounds of the Urban loss sampler (eloss_jax K_POISSON); fewer: approximation
                                   # eloss_poisson_rounds (a count is capped at rounds)
+    p_cap: int = P_CAP            # candidate panels per chord (more for chords longer than 10 mm)
+    k_chord: int = K_CHORD        # gas crossings kept per chord (more for chords longer than 10 mm)
+    material_every: int = 1       # opt-in (approximation tracker_material_steps): energy loss and scattering applied
+                                  # once per this many chords, on the material lengths summed over them
+    field_mode: str = "map"       # opt-in "uniform" (approximation tracker_field): the nominal field everywhere
+    loss_f32: bool = False        # opt-in (approximation tracker_loss_dtype): float32 loss sampling in float64
+    reach_r: float = 0.0          # opt-in (approximation tracker_reach): tracks whose entry helix stays inside this
+                                  # radius [mm] (no straw within reach) are not transported
 
 
 def _shell_groups(coax, mi, origin, chord_mm):
@@ -180,9 +188,19 @@ class Tracker:
 
     def __init__(self, geom, field_grid, interior, envelope, origin, bnom, chord_mm=10.0, sagitta_mm=0.02,
                  max_path_mm=30000.0, wire=True, gas=None, dtype=np.float64, eloss_on=True, msc=True,
-                 complete_outer_wall=False, eloss_rounds=eloss_jax.K_POISSON):
+                 complete_outer_wall=False, eloss_rounds=eloss_jax.K_POISSON, material_every=1, field_mode="map",
+                 loss_f32=False, reach_margin_mm=None):
         if not isinstance(eloss_rounds, (int, np.integer)) or eloss_rounds < 1:
             raise ValueError(f"eloss_rounds must be a positive integer, not {eloss_rounds!r}")
+        if (isinstance(material_every, (bool, np.bool_)) or not isinstance(material_every, (int, np.integer))
+                or material_every < 1 or 256 % int(material_every)):
+            raise ValueError(f"material_every must be a positive divisor of 256, not {material_every!r}")
+        if field_mode not in ("map", "uniform"):
+            raise ValueError(f"field_mode must be 'map' or 'uniform', not {field_mode!r}")
+        if loss_f32 and np.dtype(dtype) != np.float64:
+            raise ValueError("loss_f32 applies to float64 transport only")
+        if reach_margin_mm is not None and not reach_margin_mm >= 0:
+            raise ValueError(f"reach_margin_mm must be None or >= 0, not {reach_margin_mm!r}")
         dt = np.dtype(dtype)
         self.dt = dt
         self.origin = np.asarray(origin, float)
@@ -238,7 +256,25 @@ class Tracker:
         bnom = np.asarray(bnom, float)
         bmag = float(np.linalg.norm(bnom))
         T.update(bdir=bnom / bmag if bmag > 0 else np.array([0.0, 0.0, 1.0]))
+        if field_mode == "uniform":                  # approximation tracker_field: the nominal field vector
+            T.update(bnom=bnom)
         self.T = {k: (jnp.asarray(v, dt) if np.asarray(v).dtype.kind == "f" else jnp.asarray(v)) for k, v in T.items()}
+        if loss_f32:                                 # approximation tracker_loss_dtype: float32 copies of the loss tables
+            l32 = {k: jnp.asarray(tabs[k], np.float32) for k in POS_TABLES}
+            l32.update({"p_" + k: jnp.asarray(ptabs[k], np.float32) for k in POS_TABLES})
+            l32["mc"] = eloss_jax.MatConsts(*(jnp.asarray(f, np.float32) for f in self.mc))
+            self.T["l32"] = l32
+        reach_r = 0.0
+        if reach_margin_mm is not None:              # approximation tracker_reach: innermost straw surface radius
+            mxy, dxy = np.asarray(geom.mid, float)[:, :2] - org[:2], np.asarray(geom.dir, float)[:, :2]
+            dn = np.maximum(np.linalg.norm(dxy, axis=1), 1e-12)
+            along = np.clip(-(mxy * dxy).sum(1) / dn ** 2, -np.asarray(geom.halflen, float) / dn,
+                            np.asarray(geom.halflen, float) / dn)
+            near = mxy + dxy * along[:, None]
+            reach_r = max(float(np.hypot(near[:, 0], near[:, 1]).min()) - r_out - float(reach_margin_mm), 0.0)
+        self.reach_r = reach_r
+        p_cap = P_CAP if chord_mm <= 10.0 else int(np.ceil(P_CAP * chord_mm / 10.0))
+        k_chord = K_CHORD if chord_mm <= 10.0 else int(np.ceil(K_CHORD * chord_mm / 10.0))
         self.groups = [{k: (jnp.asarray(v, dt) if v.dtype.kind == "f" else jnp.asarray(v))
                         for k, v in g.items() if isinstance(v, np.ndarray)} for g in groups]
         rflag = min([g["rmin"] for g in groups] + [1e9]) - 1e-3
@@ -247,7 +283,9 @@ class Tracker:
                        float(rflag), tuple(g["zcap"] for g in groups), tuple(g["smax"] for g in groups),
                        tuple(g["rmin"] for g in groups), tuple(g["rmax"] for g in groups),
                        bool(eloss_on), bool(msc), float(bmag * fs.ehelix.K), float(bmag * fs.ehelix.K * geom.radius),
-                       bool(complete_outer_wall), eloss_rounds=int(eloss_rounds))
+                       bool(complete_outer_wall), eloss_rounds=int(eloss_rounds), p_cap=p_cap, k_chord=k_chord,
+                       material_every=int(material_every), field_mode=str(field_mode), loss_f32=bool(loss_f32),
+                       reach_r=float(reach_r))
 
     @classmethod
     def from_gdml(cls, gdml, field_header, origin, **kw):
@@ -289,9 +327,9 @@ def _straws(T, cfg, pwidth, x, c, L):
     a = jnp.searchsorted(T["plo_z"], z0 - pwidth, side="left", method="compare_all")
     b = jnp.searchsorted(T["plo_z"], z1, side="right", method="compare_all")
     npan = T["plo_z"].shape[0]
-    pi = a[:, None] + jnp.arange(P_CAP)[None]
+    pi = a[:, None] + jnp.arange(cfg.p_cap)[None]
     pv = pi < b[:, None]
-    pover = jnp.sum(b - a > P_CAP)
+    pover = jnp.sum(b - a > cfg.p_cap)
     pi = jnp.minimum(pi, npan - 1)
     lo, hi = T["plo"][pi], T["phi"][pi]                              # [n, P, 3]
     inv = 1.0 / jnp.where(c == 0, jnp.finfo(c.dtype).tiny, c)
@@ -360,9 +398,9 @@ def _straws(T, cfg, pwidth, x, c, L):
         gas_c = jnp.where(sv & good & inside_len, jnp.clip(jnp.minimum(s_out, L[:, None]) - s_in, 0.0, None), 0.0)
         wall_all = jnp.sum(jnp.clip(outer - gas_c, 0.0, None), 1)
     nk = keep.sum(1)
-    kover = jnp.sum(nk > K_CHORD)
+    kover = jnp.sum(nk > cfg.k_chord)
     key = jnp.where(keep, s_in, jnp.inf)
-    neg, top = lax.top_k(-key, K_CHORD)                              # the K_CHORD smallest s_in, sorted
+    neg, top = lax.top_k(-key, cfg.k_chord)                              # the K_CHORD smallest s_in, sorted
     kv = jnp.isfinite(neg)
     g = lambda arr: jnp.take_along_axis(arr, top, axis=1)
     js, s_in, s_out = g(js), g(s_in), jnp.minimum(g(s_out), L[:, None])
@@ -554,8 +592,13 @@ def _records(n, dt):
                 len=z(), t=z())
 
 
-def _chord(tk_, s, rec, lane, key, it):
-    """One chord for every live lane of the state s (lanes `lane` index the record buffers rec)."""
+def _chord(tk_, s, rec, lane, key, it, apply=True):
+    """One chord for every live lane of the state s (lanes `lane` index the record buffers rec).
+
+    With cfg.material_every k > 1 (approximation tracker_material_steps) the chord's material lengths are summed into
+    s["acc"]; only the chord with `apply` (the last of every k) samples the energy loss and the scattering, on the
+    summed lengths at its start momentum. Lanes that ended earlier in the k chords get their pending loss then too
+    (their scattering is dropped)."""
     tr_, cfg = tk_
     T, groups, env, fn, pwidth, lnt0, dlnt, mc = tr_
     n = s["x"].shape[0]
@@ -565,13 +608,14 @@ def _chord(tk_, s, rec, lane, key, it):
     x, u, p = s["x"], s["u"], s["p"]
     key = jax.random.fold_in(key, it)
     ks = jax.random.split(key, 4)
-    B0 = _field(T, fn, x)
+    uniform = cfg.field_mode == "uniform"
+    B0 = jnp.broadcast_to(T["bnom"], x.shape) if uniform else _field(T, fn, x)
     bm0 = jnp.linalg.norm(B0, axis=1)
     rho = jnp.where(bm0 > 0, p / jnp.maximum(KB * bm0, 1e-30), jnp.inf)
     h = jnp.minimum(jnp.minimum(cfg.chord_mm, jnp.sqrt(8.0 * rho * cfg.sagitta_mm)), cfg.max_path_mm - s["path"])
     h = jnp.maximum(h, 1e-3)
     xm, _ = HJ.helix(x, u, p, q, B0, 0.5 * h)
-    B = _field(T, fn, xm)
+    B = B0 if uniform else _field(T, fn, xm)
     xn, un = HJ.helix(x, u, p, q, B, h)
     cv = xn - x
     L = jnp.maximum(jnp.linalg.norm(cv, axis=1), 1e-12)
@@ -607,14 +651,23 @@ def _chord(tk_, s, rec, lane, key, it):
                       jnp.sum(jnp.where(v, sp["wire"], 0.0), 1), jnp.sum(jnp.where(v, sp["plate"], 0.0), 1)], 1)
     ln_all = jnp.concatenate([sup, thin], 1) * go[:, None]                 # [n, M]: support, then the thin parts
     M = ln_all.shape[1]
-    if cfg.eloss:
+    kev = cfg.material_every
+    if kev > 1:                       # approximation tracker_material_steps: material summed over kev chords
+        acc_new = s["acc"] + ln_all
+        if apply:
+            ln_all = acc_new
+            pend = jnp.sum(acc_new, 1) > 0                                   # lanes with material to apply
+            acc_new = jnp.zeros_like(acc_new)
+    if cfg.eloss and apply:
         # (track, material) pairs with material, compacted: thin straw materials, then the support (larger caps)
         lost = jnp.zeros(n, dt)
         dcap = bcap = jnp.int64(0)
         ms = cfg.m_sup
+        sup_cap = SUP_PAIRS * max(1, int(np.ceil(SUP_FRAC * n)))
+        if kev > 1:                   # the support met in any of the kev chords
+            sup_cap = min(sup_cap * kev, max(ms, 1) * n)
         for part, cap, off, nd, nb, kk in ((ln_all[:, ms:], PAIRS * n, ms, ND, NB, 0),
-                                            (ln_all[:, :ms], SUP_PAIRS * max(1, int(np.ceil(SUP_FRAC * n))), 0,
-                                             ND_SUP, NB_SUP, 1)):
+                                            (ln_all[:, :ms], sup_cap, 0, ND_SUP, NB_SUP, 1)):
             Mp = part.shape[1]
             if Mp == 0:
                 continue
@@ -625,8 +678,15 @@ def _chord(tk_, s, rec, lane, key, it):
             pcol = jnp.where(pidx < n * Mp, pidx % Mp, 0) + off
             pl = jnp.concatenate([flat, jnp.zeros(1, dt)])[pidx]
             pp = jnp.maximum(jnp.concatenate([p, p[:1]])[jnp.minimum(plane_, n)], 1.0)
-            lp, dc, bc = _electron_loss(jax.random.fold_in(ks[0], kk), T, mc, lnt0, dlnt, pp, pl, pcol, nd, nb,
-                                        cfg.positron, cfg.eloss_rounds)
+            if cfg.loss_f32:          # approximation tracker_loss_dtype: the samplers in float32
+                l32 = T["l32"]
+                lp, dc, bc = _electron_loss(jax.random.fold_in(ks[0], kk), l32, l32["mc"], lnt0, dlnt,
+                                            pp.astype(jnp.float32), pl.astype(jnp.float32), pcol, nd, nb,
+                                            cfg.positron, cfg.eloss_rounds)
+                lp = lp.astype(dt)
+            else:
+                lp, dc, bc = _electron_loss(jax.random.fold_in(ks[0], kk), T, mc, lnt0, dlnt, pp, pl, pcol, nd, nb,
+                                            cfg.positron, cfg.eloss_rounds)
             # per-lane sum in a fixed order (pidx are distinct; the fill index n * Mp is dropped), not a float
             # scatter-add, whose order on a GPU changes from run to run
             lost = lost + jnp.zeros(n * Mp, dt).at[pidx].set(lp, mode="drop").reshape(n, Mp).sum(1)
@@ -637,7 +697,9 @@ def _chord(tk_, s, rec, lane, key, it):
     tk_new = s["tk"] - lost
     dead = tk_new <= 0.5
     pn = jnp.sqrt(jnp.clip((jnp.maximum(tk_new, 0.0) + ME) ** 2 - ME * ME, 1e-6, None))
-    if cfg.msc:
+    if kev > 1 and not apply:
+        pn = p
+    if cfg.msc and apply:
         # Highland core kink at the chord end (the displacement is dropped, as fieldsteps: only the angle is needed)
         X = (ln_all * T["invx0"][None, :M]).sum(1)
         kk = (X > 0) & ~dead & go
@@ -660,7 +722,7 @@ def _chord(tk_, s, rec, lane, key, it):
     js = sp["js"]
     tol = fs.MERGE_TOL_MM if dt == jnp.float64 else MERGE_TOL_F32
     cont = v[:, 0] & (js[:, 0] == s["last_js"]) & (jnp.abs(g_in[:, 0] - s["last_g"]) < tol) & (s["nrec"] > 0)
-    new = v & (~cont[:, None] | (jnp.arange(K_CHORD)[None] > 0))
+    new = v & (~cont[:, None] | (jnp.arange(cfg.k_chord)[None] > 0))
     slot = s["nrec"][:, None] + jnp.cumsum(new, 1) - 1
     rover = jnp.sum(new & (slot >= R_CAP))
     slot = slot.astype(jnp.int32)
@@ -699,6 +761,13 @@ def _chord(tk_, s, rec, lane, key, it):
               path=sel(path, s["path"]), xcum=sel(xcum, s["xcum"]), chords=(s["chords"] + go).astype(jnp.int32),
               status=sel(status, s["status"]), nrec=sel(nrec, s["nrec"]), last_js=sel(last_js, s["last_js"]),
               last_g=sel(last_g, s["last_g"]))
+    if kev > 1:
+        ns["acc"] = acc_new
+        if apply:                     # lanes that ended earlier in the kev chords: their pending loss
+            off = pend & ~go
+            ns["tk"] = jnp.where(off, tk_new, ns["tk"])
+            ns["p"] = jnp.where(off, pn, ns["p"])
+            ns["status"] = jnp.where(off & dead & (s["status"] == LIVE), STOPPED, ns["status"])
     stats = jnp.stack([pover, kover, rover, zover, dcap, bcap, stall]).astype(jnp.int64)
     return ns, rec, stats
 
@@ -712,14 +781,27 @@ NSTAT = ("panel_overflow", "chord_overflow", "record_overflow", "shell_overflow"
 def _run(T, groups, mc, s, rec, lane, key, it0, cfg, fn, env, pwidth, lnt0, dlnt, n_it):
     tk_ = ((T, groups, env, fn, pwidth, lnt0, dlnt, mc), cfg)
 
-    def cond(c):
-        i, s_, _, _ = c
-        return (i < n_it) & jnp.any(s_["status"] == LIVE)
+    kev = cfg.material_every
+    if kev == 1:
+        def cond(c):
+            i, s_, _, _ = c
+            return (i < n_it) & jnp.any(s_["status"] == LIVE)
 
-    def body(c):
-        i, s_, rec_, stt = c
-        s2, rec2, st2 = _chord(tk_, s_, rec_, lane, key, it0 + i)
-        return i + 1, s2, rec2, stt + st2
+        def body(c):
+            i, s_, rec_, stt = c
+            s2, rec2, st2 = _chord(tk_, s_, rec_, lane, key, it0 + i)
+            return i + 1, s2, rec2, stt + st2
+    else:                             # approximation tracker_material_steps: kev chords per trip, material on the last
+        def cond(c):
+            i, s_, _, _ = c
+            return (i < n_it // kev) & jnp.any(s_["status"] == LIVE)
+
+        def body(c):
+            i, s_, rec_, stt = c
+            for j in range(kev):
+                s_, rec_, st2 = _chord(tk_, s_, rec_, lane, key, it0 + i * kev + j, apply=j == kev - 1)
+                stt = stt + st2
+            return i + 1, s_, rec_, stt
 
     i, s, rec, stats = lax.while_loop(cond, body, (jnp.int32(0), s, rec, jnp.zeros(len(NSTAT), jnp.int64)))
     return i, s, rec, stats
@@ -800,6 +882,21 @@ class Result(NamedTuple):
     stats: dict      # cap counters (must be 0 except waits) and loop counts
 
 
+def _reach(trk, x, u, pm, positron=False):
+    """Largest radius from the envelope axis of the helix through x (detector frame) with direction u and momentum pm
+    in the nominal field (approximation tracker_reach)."""
+    b = trk.T["bdir"]
+    bmag = trk.cfg.bnomc / fs.ehelix.K
+    upar = (u * b).sum(1)
+    uperp = u - upar[:, None] * b
+    sperp = jnp.maximum(jnp.linalg.norm(uperp, axis=1), 1e-12)
+    rho = pm * sperp / (KB * max(bmag, 1e-30))
+    q = 1.0 if positron else -1.0
+    cdir = q * jnp.cross(uperp, jnp.broadcast_to(b, uperp.shape)) / sperp[:, None]
+    cxy = x[:, :2] + rho[:, None] * cdir[:, :2] - trk.T["env_axis"]
+    return jnp.hypot(cxy[:, 0], cxy[:, 1]) + rho
+
+
 def transport(trk, key, x, p, t, active=None, rounds_it=256, min_bucket=64, shrink=2, stats=None, max_chords=None,
               positron=False, rows=None, rows_batch=None):
     """Field-on StrawGasSteps of electrons on the device. x [n, 3] (Mu2e frame), p [n, 3] momentum [MeV/c], t [n] [ns]:
@@ -821,9 +918,15 @@ def transport(trk, key, x, p, t, active=None, rounds_it=256, min_bucket=64, shri
     t = jnp.array(t, dt, copy=True)          # the loop state is donated: never alias the caller's arrays
     n = x.shape[0]
     active = jnp.ones(n, bool) if active is None else jnp.array(active, bool, copy=True)
+    if int(rounds_it) % trk.cfg.material_every:
+        raise ValueError(f"rounds_it {rounds_it} is not a multiple of material_every {trk.cfg.material_every}")
     s = _state(x, u, pm, t, active)
     # the envelope test at the start (tracks already leaving get no chord)
     s["status"] = jnp.where(active & _leaving(trk.T, trk.env, x, u), LEFT, s["status"])
+    if trk.cfg.reach_r > 0:           # approximation tracker_reach: no straw within the entry helix's reach
+        s["status"] = jnp.where(active & (_reach(trk, x, u, pm, positron) < trk.cfg.reach_r), LEFT, s["status"])
+    if trk.cfg.material_every > 1:
+        s["acc"] = jnp.zeros((n, len(trk.mats)), dt)
     nbuf = n if rows is None else max(int(rows), n)
     rec = _records(nbuf, dt)
     cfg = trk.cfg._replace(positron=bool(positron))
@@ -860,6 +963,8 @@ def transport(trk, key, x, p, t, active=None, rounds_it=256, min_bucket=64, shri
             pad = jnp.arange(mb) >= nlive
             s = {k: v[idx] for k, v in s.items()}
             s["status"] = jnp.where(pad, LEFT, s["status"])           # padding lanes: copies, inert
+            if "acc" in s:                                            # (no pending material either)
+                s["acc"] = jnp.where(pad[:, None], 0.0, s["acc"])
             lane = jnp.where(pad, nbuf, lane[idx])                    # nbuf: their record writes are dropped
             bucket = mb
     # padding lanes write records to row nbuf (out of range: dropped by mode="drop"); finals were written for real lanes

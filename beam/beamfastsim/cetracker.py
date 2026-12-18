@@ -357,6 +357,13 @@ class DeviceChain:
     checked against this geometry and field maps (refused otherwise); births outside the target envelope are
     refused. Everything downstream of the plane is unchanged; the transport result's "cechain" is None and "entry"
     holds the draw (exit flags and donor levels).
+    Tracker approximations (opt-in, beamfastsim.approximations; the defaults are the exact transport):
+    tracker_sagitta_mm with chord_mm (tracker_chord: chord length min(chord_mm, sqrt(8 rho sagitta))),
+    tracker_material_every (tracker_material_steps: loss and scattering once per that many chords, on the summed
+    material), tracker_msc (tracker_msc: False drops the Highland kinks), tracker_field (tracker_field: "uniform", the
+    nominal field everywhere in the tracker), tracker_loss_f32 (tracker_loss_dtype: float32 loss sampling inside a
+    float64 transport; no effect in float32) and tracker_reach_margin_mm (tracker_reach: tracks whose entry helix in the
+    nominal field stays more than this inside the innermost straw are not transported).
 
     Births taken from a primary dts (e.g. CeEndpoint) are conditioned on Geant4's own transport of them passing the
     dts PrimaryFilter; this chain transports them afresh, so some of them fail it here (an entry with few or no step
@@ -370,7 +377,9 @@ class DeviceChain:
                  ce_unroll=True, ce_shrink=2, digi_chunk=8000, resident_digis=True, complete_outer_wall=False,
                  albedo="default", albedo_species="all", albedo_max_chords=8192, deltas=None, response_config=None,
                  response_cuts=None, nrow_library=None, track_observables="quality", digi_electronics="default",
-                 eloss_rounds=32, lane_floor=None, entry_library=None):
+                 eloss_rounds=32, lane_floor=None, entry_library=None, tracker_sagitta_mm=0.02,
+                 tracker_material_every=1, tracker_msc=True, tracker_field="map", tracker_loss_f32=False,
+                 tracker_reach_margin_mm=None):
         if track_observables not in ("quality", "fit"):
             raise ValueError("track_observables: 'quality' or 'fit'")
         self.track_observables = track_observables
@@ -410,8 +419,14 @@ class DeviceChain:
         field = ehelix.grid_field(*ehelix.read_g4bl(maps[0]))
         if np.linalg.norm(ehelix.field_at(field, org[None])[0]) < B_DS_MIN:
             raise ValueError(f"first map {maps[0]}: the DS map must come first")
+        # tracker approximations (opt-in): tracker_chord, tracker_material_steps, tracker_msc, tracker_field,
+        # tracker_loss_dtype (float64 only; float32 already samples in float32), tracker_reach
         self.trk = FJ.Tracker.from_gdml(gdml, maps[0], org, chord_mm=chord_mm, dtype=self.dt,
-                                        complete_outer_wall=complete_outer_wall, eloss_rounds=eloss_rounds)
+                                        complete_outer_wall=complete_outer_wall, eloss_rounds=eloss_rounds,
+                                        sagitta_mm=tracker_sagitta_mm, material_every=tracker_material_every,
+                                        msc=tracker_msc, field_mode=tracker_field,
+                                        loss_f32=bool(tracker_loss_f32) and self.dt == np.float64,
+                                        reach_margin_mm=tracker_reach_margin_mm)
         self.resp = None
         if response is not None:
             from trkfastsim.recoresp import device as RD, table as RT
