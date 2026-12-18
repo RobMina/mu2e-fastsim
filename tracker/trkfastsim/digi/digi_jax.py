@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax, random
 
+from hepsimkernels.device import pulses
 from hepsimkernels.device.rng import gamma_kept, gamma_one as _gamma_one
 from trkfastsim import devfloat as df
 from trkfastsim.digi import digitize as reference
@@ -315,10 +316,21 @@ def _electronics_parts_cached(c, cap, pair_cap, batch, entries=None, saturation_
         cmp = L["t"] <= tlim[:, None] if inclusive else L["t"] < tlim[:, None]
         return jnp.sum(L["valid"] & cmp, axis=1).astype(jnp.int32)
 
-    def volt_lanes(L, tq, path="thresh", cmin=None, lattice=None, lattice_origin=None, lattice_offset=0):
+    # MU2EFS_PULSE_KERNEL=pallas (default xla): the run's own lanes, laid out once per launch, sum through the
+    # hepsimkernels.device.pulses Triton kernel (not saturation tiles, gathered lanes or volt_window calls)
+    pulse_impl = pulses.default_impl() if "table_float" not in opts else "xla"
+    if pulse_impl != "xla" and len({v.shape[0] for v in tables.values()}) != 1:
+        raise ValueError("the pulse kernel needs response tables with the same rows (one layout serves all three)")
+
+    def volt_lanes(L, tq, path="thresh", cmin=None, lattice=None, lattice_origin=None, lattice_offset=0, laid=None):
         tq = tq.reshape(L["t"].shape[0], -1)
         width = None if window is None or lattice is not None or tq.shape[1] > 8 else window + (tq.shape[1] > 1) * 8
         if width is None or width >= cap:
+            if laid is not None and path != "sat":
+                return pulses.pulse_sum(L["t"], L["tr"], L["dk"], L["aa"], L["bb"], L["sc"], L["valid"], tq,
+                                        L["dv_a"] if path == "adc" else L["dv_t"], tables[path], rate=sr, bins=rb,
+                                        lookback=LB, first=cmin, lattice=lattice, origin=lattice_origin,
+                                        offset=lattice_offset, dtype=df.FLOAT, impl=pulse_impl, laid=laid)
             return volt_sum(L, tq, path, cmin, lattice, lattice_origin, lattice_offset, ci)
         # volt_window: the `width` clusters from the window-th latest before the earliest query; exact when they
         # do not cover every included cluster of a lane (lax.cond over the call)
@@ -502,6 +514,7 @@ def _electronics_parts_cached(c, cap, pair_cap, batch, entries=None, saturation_
         keys = jax.vmap(lambda x: random.fold_in(random.fold_in(key, (x >> 32).astype(jnp.uint32)), x.astype(jnp.uint32)))(straw_key)
         base = {"t": t, "tr": tr, "dk": dk, "aa": aa, "bb": bb, "sc": sc, "valid": valid, "dv_a": dv_a, "dv_t": dv_t,
                 "n": n}
+        base_laid = None if pulse_impl == "xla" else pulses.layout(t, tr, dk, aa, bb, sc, valid, tables["thresh"])
 
         def normal(stage, iteration, shape):
             kk = jax.vmap(lambda k: random.fold_in(random.fold_in(k, stage), iteration))(keys)
@@ -514,7 +527,8 @@ def _electronics_parts_cached(c, cap, pair_cap, batch, entries=None, saturation_
             return count_lanes(lanes or base, tlim, inclusive)
 
         def volt(tq, path="thresh", cmin=None, lattice=None, lattice_origin=None, lattice_offset=0, lanes=None):
-            return volt_lanes(lanes or base, tq, path, cmin, lattice, lattice_origin, lattice_offset)
+            return volt_lanes(lanes or base, tq, path, cmin, lattice, lattice_origin, lattice_offset,
+                              laid=base_laid if lanes is None else None)
 
         def crosses(ic, time, thr, vcross, active):
             ic = jnp.where(active, jnp.maximum(ic, count(time + LB)), ic)
