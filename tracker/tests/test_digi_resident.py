@@ -238,7 +238,7 @@ def test_float32_digis_equal_digi_jax(tmp_path):
                PYTHONPATH=os.pathsep.join([str(tests), str(tests.parent), os.environ.get("PYTHONPATH", "")]))
     env.pop("TRKFASTSIM_DRAW64", None)
     r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(Path(__file__).resolve()),
-                        "-k", "offspill or padded or without_host_reads or levers", "-m", "not slow"],
+                        "-k", "offspill or padded or without_host_reads or levers", "--runslow"],   # two are slow
                        cwd=tmp_path, env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-2000:]
     assert "5 passed" in r.stdout, r.stdout[-2000:]   # with the short-last-batch / padded-rows test

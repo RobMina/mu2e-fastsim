@@ -17,6 +17,11 @@
 ^crvfastsim/response/expected\.py$
 ^crvfastsim/objective/ex_expected\.py$
 ^tests/test_expected_mode\.py$
+# design study: block scoring, the split replacement, the alone and slots modes, the most_lit finder, sector-type
+# groups on placed designs
+^crvfastsim/design/(fom|swap|below|veto|knobs)\.py$
+# lookup-table generation: the v6 transport
+^crvfastsim/lookupgen/
 # campaign and validation tooling
 ^crvfastsim/(validation|analyses)/
 ^ci/runslow

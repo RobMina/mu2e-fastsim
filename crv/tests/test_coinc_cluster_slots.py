@@ -55,6 +55,7 @@ def _assert_rows_equal(a, b, rows, what):
         np.testing.assert_array_equal(a[k][rows], b[k][rows], err_msg=f"{what}: {k}")
 
 
+@pytest.mark.pr_params("uniform")   # the per-sector and two-layer cuts (~120 s cold) run with --runslow
 @pytest.mark.parametrize("cfg", _configs(), ids=IDS)
 def test_cluster_slots_bit_identical_to_side_slots(cfg):
     """Same K, C = H (never binding): every row the per-(side, layer) slots hold gives bit-identical outputs (labels,
@@ -80,6 +81,7 @@ def test_cluster_slots_bit_identical_to_side_slots(cfg):
     assert n_rows > 100 and n_kept > 500
 
 
+@pytest.mark.pr_params("uniform")   # the per-sector and two-layer cuts (~120 s cold) run with --runslow
 @pytest.mark.parametrize("cfg", _configs(), ids=IDS)
 def test_busy_rows_need_few_cluster_slots(cfg):
     """Showers: rows that need many per-(side, layer) slots fit a small per-cluster K, with the outputs of the large
