@@ -23,7 +23,8 @@ are symmetric about the axis; the validation tests it in azimuth sectors. Energy
 query's energy plus the donor's change), so a donor at a nearby energy serves a continuous spectrum; a query whose
 energy would end at or below zero has stopped (no exit, no entry), as in the chain. Time is the donor's change
 corrected for the query's start (:func:`_transit`): scaled by the speed ratio (donor's start over query's), plus the
-axial offset of the two starts over the query's axial speed when both go downstream (u_z above :data:`UZ_MIN`).
+axial offset of the two starts over the query's axial velocity when both go the same way along the axis (|u_z| above
+:data:`UZ_MIN`).
 
 A draw: within the query's cell (group x energy bin, x surface-coordinate bin in stage 2), the K nearest donors in the
 scaled keys among a window of the cell's donors around the query in cos(theta) (hepsimlib.donors.nearest_centered_jax),
@@ -76,7 +77,7 @@ PSI1, PSI2 = KEYS1.index("psi"), KEYS2.index("psi")
 SIDES = 4                       # exit surface: 0 upstream face, 1 downstream face, 2 radius, 3 late (cechain_jax)
 ME = 0.51099895
 C_MM_NS = 299.792458
-UZ_MIN = 0.2                    # axial time shift only when both starts go downstream faster than this
+UZ_MIN = 0.2                    # axial time shift only when both starts go the same way with |u_z| above this
 CHAIN = dict(h=10.0, s_max=30000.0, msc=True, layer_field=True, shell_curvature=True)  # DeviceChain's CE chain
 PERFORMANCE_KW = ("lanes", "unroll", "shrink", "chunk", "min_bucket", "cand_frac", "slab_frac")  # same physics
 CHUNK = 16384                   # queries per device draw step (memory ~ CHUNK x window x keys)
@@ -209,10 +210,11 @@ def _beta(xp, T):
 
 def _transit(xp, dt_donor, T_donor, z_donor, uz_donor, T, z, uz):
     """The donor's time change placed at the query's start: path length kept, so scaled by beta(donor start) /
-    beta(query start), plus the axial offset of the starts (donor z minus query z) over the query's axial speed when
-    both go downstream (u_z > :data:`UZ_MIN`; a query upstream of its donor takes longer)."""
+    beta(query start), plus the axial offset of the starts (donor z minus query z) over the query's axial velocity
+    when both go the same way along the axis with |u_z| > :data:`UZ_MIN` (going downstream, a query upstream of its
+    donor takes longer; going upstream, to an upstream face or a magnetic mirror, it arrives earlier)."""
     bq = _beta(xp, T)
-    fwd = (uz > UZ_MIN) & (uz_donor > UZ_MIN)
+    fwd = (xp.abs(uz) > UZ_MIN) & (xp.abs(uz_donor) > UZ_MIN) & (uz * uz_donor > 0)
     shift = xp.where(fwd, (z_donor - z) / (C_MM_NS * bq * xp.where(fwd, uz, 1.0)), 0.0)
     return dt_donor * (_beta(xp, T_donor) / bq) + shift
 
@@ -381,8 +383,8 @@ def _fields(name, kind_text, axes_text, outputs, tab, **provenance):
                           "within the energy bin and the key scales; an energy at or below zero has stopped",
                           tested=False),
                      dict(name="time transfer", description="the donor's time change scaled by the speed ratio of the "
-                          "starts, plus the axial offset of the starts over the query's axial speed when both go "
-                          f"downstream (u_z > {UZ_MIN})", tested=False)],
+                          "starts, plus the axial offset of the starts over the query's axial velocity when both go "
+                          f"the same way along the axis (|u_z| > {UZ_MIN})", tested=False)],
         config_hash=LH.digest(dict(K=K, max_distance=MAX_DISTANCE, cos_scale=COS_SCALE, keys1=KEYS1, scales1=SCALES1,
                                    keys2=KEYS2, scales2=SCALES2, nt1=NT1, nt2=NT2, ns2=NS2, margin=MARGIN,
                                    draw="nearest_centered", uz_min=UZ_MIN, schema=SCHEMA)))

@@ -179,14 +179,18 @@ def test_draws_reproduce_the_toy_transfer(ce_lib, tmp_path, dtype):
     def r(v):
         return np.hypot(v[:, 0] - AXIS, v[:, 1])
     assert np.median(np.abs(r(d["x"][m]) - r(x1))) < 0.5 * np.median(np.abs(r(other) - r(x1)))
-    # times: the donors' transit placed at the query's start is unbiased, within the donors' spread in cos(theta)
-    dt_err = d["t"][m] - true["t1"][m]
+    # times: the donors' transit placed at the query's start is unbiased, within the donors' spread in cos(theta);
+    # compared where the query itself reaches the plane too (near cos(theta) = 0.3 a donor can differ)
+    assert (m & ~true["has_entry"]).mean() < 0.03
+    mt = m & true["has_entry"]
+    dt_err = d["t"][mt] - true["t1"][mt]
     assert abs(np.mean(dt_err)) < 0.1 and np.median(np.abs(dt_err)) < 1.0
 
 
 def test_transit_places_the_donor_time_at_the_query_start():
     """Straight flight to a plane at constant speed: the donor's time change at another start z (same direction)
-    and another energy (same path) is the query's exactly; upstream-going starts take no axial shift."""
+    and another energy (same path) is the query's exactly, downstream or upstream; opposite directions or a slow
+    axial speed take no axial shift."""
     uz = np.array([0.5, 0.8, 0.95])
     zd, zq = np.array([10.0, -40.0, 3.0]), np.array([-25.0, 12.0, 3.0])
     Td, Tq = np.array([104.5, 2.0, 0.8]), np.array([104.5, 2.0, 0.8])
@@ -197,8 +201,14 @@ def test_transit_places_the_donor_time_at_the_query_start():
     Tq2 = np.array([50.0, 0.5, 3.0])                       # another energy, the same start: the speed ratio
     np.testing.assert_allclose(EL._transit(np, dt_d, Td, zd, uz, Tq2, zd, uz), path(zd) / (EL.C_MM_NS * _beta(Tq2)),
                                rtol=1e-12)
-    back = EL._transit(np, dt_d, Td, zd, -uz, Td, zq, -uz)  # going upstream: no axial shift
-    np.testing.assert_allclose(back, dt_d, rtol=1e-12)
+    zu = -500.0                                            # an upstream plane, reached going upstream
+    up = lambda z: (z - zu) / uz
+    dt_u = up(zd) / (EL.C_MM_NS * _beta(Td))
+    np.testing.assert_allclose(EL._transit(np, dt_u, Td, zd, -uz, Td, zq, -uz), up(zq) / (EL.C_MM_NS * _beta(Td)),
+                               rtol=1e-12)
+    np.testing.assert_allclose(EL._transit(np, dt_d, Td, zd, uz, Td, zq, -uz), dt_d, rtol=1e-12)   # opposite
+    slow = np.full(3, 0.5 * EL.UZ_MIN)
+    np.testing.assert_allclose(EL._transit(np, dt_d, Td, zd, slow, Td, zq, slow), dt_d, rtol=1e-12)
 
 
 def test_sparse_cells_take_the_nearest_donor_not_a_uniform_one(lib, tmp_path):
