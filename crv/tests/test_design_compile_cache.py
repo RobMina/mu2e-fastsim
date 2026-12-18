@@ -30,7 +30,7 @@ with open(sys.argv[2], "w") as f:
 d = sys.argv[1] or None
 CLI._compile_cache_start(argparse.Namespace(compile_cache=d, compile_cache_by_device=bool(d)))
 r = F.evaluate(M.Design(), _muons(1500), _ctx(sys.argv[2]), F.FomConfig(), dtype=np.float64)
-print(json.dumps(dict(record=CLI._compile_record(), out=CLI._add_compile_record({}), inefficiency=r["inefficiency"]),
+print(json.dumps(dict(record=CLI._compile_record(), out=CLI._add_compile_record(dict()), inefficiency=r["inefficiency"]),
                  default=str))
 """
 
