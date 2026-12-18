@@ -38,7 +38,7 @@
   "tests/test_coinc_fallback_types.py": 5,
   "tests/test_coinc_promote_batch.py": 8,
   "tests/test_design.py": 131,
-  "tests/test_design_below.py": 298,
+  "tests/test_design_below.py": 339,
   "tests/test_design_below_cuts.py": 84,
   "tests/test_design_entry.py": 183,
   "tests/test_design_finder_combinations.py": 44,
