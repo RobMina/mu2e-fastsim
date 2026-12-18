@@ -125,12 +125,13 @@ def _recent(cache, key, make):
 
 
 def below_world(gdml_path, lo, hi, y_plane, tubes=False, cell=250.0, tube_skip=()):
-    """BelowWorld(...), the same object again for the same arguments and an unchanged GDML file (path, size,
-    modification time): a BelowWorld is read-only once built, so a caller building replicas or a world path more than
-    once in a process walks the GDML once."""
+    """BelowWorld(...), the same object again for the same arguments and an unchanged GDML file (path, inode, size,
+    modification and status-change times): a BelowWorld is read-only once built, so a caller building replicas or a
+    world path more than once in a process walks the GDML once."""
     st = os.stat(gdml_path)
-    key = (os.path.abspath(gdml_path), st.st_size, st.st_mtime_ns, tuple(np.asarray(lo, float).tolist()),
-           tuple(np.asarray(hi, float).tolist()), float(y_plane), bool(tubes), float(cell), tuple(tube_skip))
+    key = (os.path.abspath(gdml_path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+           tuple(np.asarray(lo, float).tolist()), tuple(np.asarray(hi, float).tolist()), float(y_plane), bool(tubes),
+           float(cell), tuple(tube_skip))
     return _recent(_WORLDS, key, lambda: BelowWorld(gdml_path, lo, hi, y_plane, tubes=tubes, cell=cell,
                                                     tube_skip=tube_skip))
 
@@ -264,22 +265,26 @@ def replica_backend(backend, tubes=False):
     return backend
 
 
-def device_transport(bw, lo, hi, step=500.0, batch_size=DEVICE_BATCH):
+def device_transport(bw, lo, hi, step=500.0, batch_size=DEVICE_BATCH, reuse=True):
     """hep-simkernels StepTransport of a BelowWorld's pieces to the box [lo, hi], drawing slab slices with this
     package's fast Urban sampler (eloss_transport_jax). The tube / polycone shells have no device column: fails closed.
     The same instance again for the same world object and arguments: its compiled programs are then reused, where a
-    fresh instance compiles them again or reads them back from the persistent compile cache (seconds each)."""
+    fresh instance compiles them again or reads them back from the persistent compile cache (seconds each). reuse
+    False: a fresh instance, not kept (a world built for one call, such as a CutWorld)."""
     if bw.tubes:
         raise NotImplementedError("below backend jax: the tube / polycone shells (BelowConfig.tubes) have no device "
                                   "column yet; use backend numpy")
     from mu2efastsim import transport_jax as HT
     from .. import eloss_transport_jax as sampling
+    def make():
+        return HT.StepTransport(bw.pieces, bw.material, lo, hi, step=step, batch_size=batch_size,
+                                sampler=sampling.sample_loss)
+    if not reuse:
+        return make()
     key = (id(bw), tuple(np.asarray(lo, float).tolist()), tuple(np.asarray(hi, float).tolist()), float(step),
            int(batch_size))
     # the entry holds the world, so its id is not reused while the entry lives
-    return _recent(_TRANSPORTS, key, lambda: (bw, HT.StepTransport(bw.pieces, bw.material, lo, hi, step=step,
-                                                                   batch_size=batch_size,
-                                                                   sampler=sampling.sample_loss)))[1]
+    return _recent(_TRANSPORTS, key, lambda: (bw, make()))[1]
 
 
 def device_replicas(st, o, d, p, idx, R, seed, lo, hi):

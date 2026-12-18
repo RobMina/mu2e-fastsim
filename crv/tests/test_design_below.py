@@ -21,6 +21,14 @@ from test_design import COUNTERS, _ctx, _muons                           # noqa:
 DTYPES = [np.float64, np.float32]
 
 
+@pytest.fixture(autouse=True)
+def _fresh_below_caches():
+    """No BelowWorld or StepTransport kept by one test reaches another (below_world / device_transport reuse)."""
+    BL._WORLDS.clear(), BL._TRANSPORTS.clear()
+    yield
+    BL._WORLDS.clear(), BL._TRANSPORTS.clear()
+
+
 @pytest.fixture
 def counters(tmp_path):
     p = tmp_path / "crv_counters_test.txt"
@@ -767,7 +775,9 @@ def test_device_build_replicas_in_blocks(counters, tmp_path, monkeypatch):
     one = BL.build_replicas(mu, cfg, dg)
     assert (np.diff(one.seg_rep) >= 0).all() and set(one.seg_rep.tolist()) == set(range(120 * 3))
     monkeypatch.setattr(BL, "BUILD_BLOCK", 50)
-    blk, again = BL.build_replicas(mu, cfg, dg), BL.build_replicas(mu, cfg, dg)
+    blk = BL.build_replicas(mu, cfg, dg)
+    BL._WORLDS.clear(), BL._TRANSPORTS.clear()                  # the rebuild: a fresh world and transport
+    again = BL.build_replicas(mu, cfg, dg)
     assert (np.diff(blk.seg_rep) >= 0).all() and set(blk.seg_rep.tolist()) == set(range(120 * 3))
     for f in ("seg_rep", "start", "direction", "length", "p", "offset"):
         np.testing.assert_array_equal(getattr(blk, f), getattr(again, f), err_msg=f)
@@ -818,5 +828,10 @@ def test_world_and_transport_are_reused(counters, tmp_path, monkeypatch):
     one = BL.build_replicas(mu, cfg, dg)
     two = BL.build_replicas(mu, cfg, dg)
     assert len(built) == n0 + 1
+    BL._WORLDS.clear(), BL._TRANSPORTS.clear()
+    fresh = BL.build_replicas(mu, cfg, dg)                      # a fresh world and transport: the same replicas
+    assert len(built) == n0 + 2
     for f in ("seg_rep", "start", "direction", "length", "p", "offset"):
         np.testing.assert_array_equal(getattr(one, f), getattr(two, f), err_msg=f)
+        np.testing.assert_array_equal(getattr(one, f), getattr(fresh, f), err_msg=f)
+    assert BL.device_transport(a, lo, hi, 500.0, reuse=False) is not BL.device_transport(a, lo, hi, 500.0)
