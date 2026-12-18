@@ -39,8 +39,12 @@ _BACKEND_SIZES = {"BATCH": (2048, 32), "WAVEFORM_CLUSTER_LANES": (262144, 2048),
 #                   every contributing cluster of the test piles (bit-identical digis).
 #   sat_rebin=F     the saturation response is sampled F times more coarsely (F x fewer response steps).
 #   table_float=float16|bfloat16   response tables stored at that precision (products and sums unchanged).
+#   fine_tol=NS     the threshold crossing's regula falsi stops at NS ns instead of 0.020 (fewer refinement passes;
+#                   crossings move by up to about NS).
+#   fine_iters=N    at most N regula falsi passes instead of 10.
 APPROX_ENV = "TRKFASTSIM_APPROX"
-APPROX_LEVELS = {"volt_window": int, "sat_rebin": int, "table_float": str}
+APPROX_LEVELS = {"volt_window": int, "sat_rebin": int, "table_float": str, "fine_tol": float, "fine_iters": int}
+_EXACT_LEVELS = (("sat_rebin", 1), ("fine_tol", 0.020), ("fine_iters", 10))
 TABLE_FLOATS = ("float16", "bfloat16")
 
 
@@ -57,11 +61,11 @@ def approx_key(approx=None):
         if name not in APPROX_LEVELS:
             raise ValueError(f"unknown tracker electronics approximation {name!r} (known: {sorted(APPROX_LEVELS)})")
         value = APPROX_LEVELS[name](value)
-        if name in ("volt_window", "sat_rebin") and value < 1:
-            raise ValueError(f"tracker approximation {name} must be >= 1, not {value}")
+        if name in ("volt_window", "sat_rebin", "fine_iters") and value < 1 or name == "fine_tol" and not value > 0:
+            raise ValueError(f"tracker approximation {name} must be {'> 0' if name == 'fine_tol' else '>= 1'}, not {value}")
         if name == "table_float" and value not in TABLE_FLOATS:
             raise ValueError(f"tracker approximation table_float must be one of {TABLE_FLOATS}, not {value!r}")
-        if (name, value) not in (("sat_rebin", 1),):
+        if (name, value) not in _EXACT_LEVELS:
             out[name] = value
     return tuple(sorted(out.items()))
 
@@ -297,6 +301,7 @@ def _electronics_parts_cached(c, cap, pair_cap, batch, entries=None, saturation_
     srows = _saturation_rows(batch, saturation_rows)
     opts = dict(approx)
     window = opts.get("volt_window")
+    fine_tol, fine_iters = opts.get("fine_tol", .020), opts.get("fine_iters", 10)
     sfac = c.saturationSampleFactor * opts.get("sat_rebin", 1)   # response bins per saturation step
     rb, sr, LB = c.responseBins, c.sampleRate, c.clusterLookbackTime
     R = batch * 2
@@ -582,7 +587,7 @@ def _electronics_parts_cached(c, cap, pair_cap, batch, entries=None, saturation_
 
             def finebody(_, state):
                 pre, post, pres, posts, tt, dt = state
-                act = found & (jnp.abs(dt) > .020)
+                act = found & (jnp.abs(dt) > fine_tol)
                 smp = volt(tt)[:, 0]
                 up = smp > thr
                 post = jnp.where(act & up, tt, post)
@@ -593,10 +598,10 @@ def _electronics_parts_cached(c, cap, pair_cap, batch, entries=None, saturation_
                 return pre, post, pres, posts, jnp.where(act, newt, tt), jnp.where(act, newt - tt, dt)
             if bounded_loops:   # stop once no lane is refining: later passes leave every lane unchanged
                 _, (_, _, _, _, tt, _) = lax.while_loop(
-                    lambda x: (x[0] < 10) & jnp.any(found & (jnp.abs(x[1][5]) > .020)),
+                    lambda x: (x[0] < fine_iters) & jnp.any(found & (jnp.abs(x[1][5]) > fine_tol)),
                     lambda x: (x[0] + 1, finebody(x[0], x[1])), (jnp.int32(0), (pre, post, pres, posts, tt, dt)))
             else:
-                _, _, _, _, tt, _ = lax.fori_loop(0, 10, finebody, (pre, post, pres, posts, tt, dt))
+                _, _, _, _, tt, _ = lax.fori_loop(0, fine_iters, finebody, (pre, post, pres, posts, tt, dt))
             time = jnp.where(found, tt, time)
             vcross = jnp.where(found, thr, vcross)
             advance = jnp.maximum(star, count(tt + LB))

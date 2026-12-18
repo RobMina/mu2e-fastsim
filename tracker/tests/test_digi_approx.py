@@ -30,9 +30,12 @@ def test_approx_key(monkeypatch):
     assert DJ.approx_key("sat_rebin=1") == ()                       # the exact level
     assert DJ.approx_key("volt_window=8, table_float=float16") == (("table_float", "float16"), ("volt_window", 8))
     assert DJ.approx_key({"sat_rebin": "2"}) == (("sat_rebin", 2),)
+    assert DJ.approx_key("fine_tol=0.020,fine_iters=10") == ()        # the exact levels
+    assert DJ.approx_key("fine_tol=0.1,fine_iters=3") == (("fine_iters", 3), ("fine_tol", 0.1))
     monkeypatch.setenv(DJ.APPROX_ENV, "volt_window=4")
     assert DJ.approx_key() == (("volt_window", 4),)
-    for bad in ("nope=1", "volt_window=0", "sat_rebin=-1", "table_float=float64", "volt_window=x"):
+    for bad in ("nope=1", "volt_window=0", "sat_rebin=-1", "table_float=float64", "volt_window=x", "fine_tol=0",
+                "fine_iters=0"):
         with pytest.raises(ValueError):
             DJ.approx_key(bad)
 
@@ -61,8 +64,8 @@ def test_default_and_inapplicable_levels_are_exact(cond, approx):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("level", ["sat_rebin=2", "table_float=float16", "table_float=bfloat16",
-                                   "sat_rebin=2,table_float=float16"])
+@pytest.mark.parametrize("level", ["sat_rebin=2", "table_float=float16", "table_float=bfloat16", "fine_tol=0.1",
+                                   "fine_iters=3", "sat_rebin=2,table_float=float16,fine_tol=0.1"])
 def test_levels_run_and_stay_close(cond, approx, level):
     approx("")
     exact = _digis(cond)
