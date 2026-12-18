@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import importlib.util
 import json
+import os
 import sys
 
 import numpy as np
@@ -15,16 +17,18 @@ DTYPES = {"float32": np.float32, "float64": np.float64}
 
 
 _COMPILE = {}          # compile-cache provenance of this run: settings at the start (cold or warm), totals at the end
-COMPILING = ("muons", "evaluate", "closure", "stockcmp")      # the subcommands that compile device kernels
+COMPILING = ("muons", "evaluate")   # the subcommands that compile device kernels (muons only in its device modes)
 
 
 def _compile_cache_start(a):
     """--compile-cache DIR: JAX's persistent compilation cache (crvfastsim.compile_cache), turned on before the first
     compile; with --compile-cache-by-device in one subdirectory per device model and JAX version. Records where a cache
     came from (also JAX_COMPILATION_CACHE_DIR from the job environment) and whether it started cold or warm: in the
-    output with --compile-cache, on stderr only for a cache from the environment (outputs are then unchanged)."""
-    import os
+    output with --compile-cache, on stderr only for a cache from the environment (outputs are then unchanged).
+    Without JAX installed a cache from the environment is ignored (main() rejects --compile-cache)."""
     if not a.compile_cache and not os.environ.get("JAX_COMPILATION_CACHE_DIR"):
+        return
+    if importlib.util.find_spec("jax") is None:
         return
     from .. import compile_cache
     if a.compile_cache:
@@ -165,7 +169,7 @@ def cmd_closure(a):
     cfg = fom.FomConfig(optics=O.OpticsConfig(pe_scale=a.pe_scale))
     ctx = fom.Context(counters=a.counters, lookup_dir=a.lookup_dir)
     out = closure.run(_design(a.design), muons, ctx, cfg, a.photon_map, a.mode, a.seed, DTYPES[a.dtype])
-    _write(a.out, _add_compile_record(out))
+    _write(a.out, out)
 
 
 def cmd_stockcmp(a):
@@ -183,7 +187,7 @@ def cmd_stockcmp(a):
         out["inefficiency"] = stockcmp.inefficiency(stock, a.gen, design, ctx, cfg, DTYPES[a.dtype])
     out["config"] = dict(stock=a.stock, counters=a.counters)
     out["approximations"] = WORKFLOW.select("default").record()
-    _write(a.out, _add_compile_record(out))
+    _write(a.out, out)
 
 
 COMPARE_KEYS = ("inefficiency", "inefficiency_err", "deadtime_rate_ratio", "ly_margin", "cost", "n_bars",
@@ -379,6 +383,8 @@ def main(argv=None):
         p.error("--compile-cache-by-device needs --compile-cache DIR")
     if a.compile_cache and a.cmd not in COMPILING:
         p.error(f"--compile-cache applies to {', '.join(COMPILING)}; {a.cmd} compiles no device kernels")
+    if a.compile_cache and importlib.util.find_spec("jax") is None:
+        p.error("--compile-cache needs JAX")
     _COMPILE.clear()
     if a.cmd in COMPILING:
         _compile_cache_start(a)
