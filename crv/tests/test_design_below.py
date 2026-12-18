@@ -512,8 +512,9 @@ def test_jax_time_window_on_replicas(counters, dtype):
     _, mb, _ = _scattered(counters, n=400)
     ctx = _ctx(counters)
     tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 2.0), ("B", 2.0)))
-    a = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw, time_window_backend="numpy"), dtype=dtype)
-    b = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw), dtype=dtype)
+    a = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw, time_window_backend="numpy", p_miss_backend="numpy"),
+                   dtype=dtype)
+    b = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw, p_miss_backend="numpy"), dtype=dtype)
     assert b["inefficiency"] == pytest.approx(a["inefficiency"], rel=1e-12)
     assert b["n_crossings"] == a["n_crossings"]
 
@@ -550,6 +551,9 @@ FOM_KEYS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncover
             "n_muons", "n_crossings", "stopped_fraction")
 
 
+# per PR the auto time-window backend in float64 (FomConfig.block_muons is 5000, so the per-PR samples score in one
+# block); the other cases (~500 s cold, the numpy time window and no window) run with --runslow
+@pytest.mark.pr_params("auto-float64")
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("timing", [False, True, "auto"])
 def test_blocks_do_not_change_the_score(counters, dtype, timing):

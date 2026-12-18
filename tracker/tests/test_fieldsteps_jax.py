@@ -243,6 +243,7 @@ def test_eloss_rounds_reach_both_loss_samplers(dtype, monkeypatch):
     assert np.mean(np.isclose(e[16][both], e[32][both], rtol=eps, atol=0)) > 0.9
 
 
+@pytest.mark.slow
 def test_spare_record_rows_change_nothing_and_share_the_compiled_loops():
     """rows: a record buffer larger than the call gives the same steps and finals, and calls of several sizes that
     share it compile one launch loop per bucket size instead of one per bucket size and call size."""

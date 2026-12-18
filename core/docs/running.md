@@ -23,8 +23,8 @@ Test tiers (hooks in `mu2efastsim.testing`, shared by every fastsim suite):
 
 | Tier | Selection | Runs |
 |---|---|---|
-| per PR | default | every pull request and push |
-| nightly | `--runslow`: adds `@pytest.mark.slow` (large samples, duplicated parameter sets via `@pytest.mark.pr_params`) | scheduled nightly; manual dispatch; PRs that change a path in `ci/runslow_paths.txt` |
+| per PR | default | every pull request and push; every job within 15 minutes, cold compilation cache included |
+| nightly | `--runslow`: adds `@pytest.mark.slow` (large samples, duplicated parameter sets via `@pytest.mark.pr_params`) | scheduled nightly; manual dispatch; pull requests with the `runslow` label (a PR that changes a path in `ci/runslow_paths.txt` gets a notice suggesting the label) |
 | weekly | `--runweekly -m weekly`: only `@pytest.mark.weekly` (validations of tens of minutes; `--runslow` does not select them) | scheduled weekly; manual dispatch with `weekly` |
 
 ## Library use

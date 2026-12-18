@@ -523,9 +523,10 @@ def test_native_admission_bytes_budget_and_descriptor(tmp_path):
     ({"run_config": 3}, "run_config"), ({"chain_flags": 1}, "prefetch"),
     ({"chain_flags": 3}, "prefetch"), ({"gen_set": 0}, "gen_events"),
     ({"gen_events": 1000000, "wall_minutes": 45}, "wall_minutes")])
-def test_native_check_submit_refuse_before_resolution(tmp_path, changes, message):
+@pytest.mark.parametrize("gen_set", CP.GENERATED_SETS)
+def test_native_check_submit_refuse_before_resolution(tmp_path, changes, message, gen_set):
     site, _, kit, streamed = make(tmp_path)
-    params = {**NATIVE, **changes}
+    params = {**NATIVE, "gen_set": gen_set, **changes}
     result = kit.check("badnative", params, [], [])
     assert not result["ok"] and message in result["message"]
     with pytest.raises(ValueError, match=message):
@@ -570,13 +571,18 @@ def test_native_rejects_unknown_geometry_before_code_and_dispatch(tmp_path, monk
     assert not site.state
 
 
-@pytest.mark.parametrize("corrupt", [False, True, "missing"])
-@pytest.mark.parametrize("backend", ["native", "device"])
+BACKEND_SETS = {"native": CP.NATIVE_GEN_SET, "device": CP.DEVICE_GEN_SET, "cosmicmu": CP.COSMICMU_GEN_SET}
+
+
+@pytest.mark.parametrize("corrupt", [False, True, "missing", "generator"])
+@pytest.mark.parametrize("backend", ["native", "device", "cosmicmu"])
 def test_native_results_check_bound_receipts(tmp_path, corrupt, backend):
     from mu2efastsim.cry_receipts import EXTRACTED_V04_GDML_SHA256, GENERATOR
     site, ep, kit, _ = make(tmp_path)
     native_source(kit)
-    kit.submit("native", {**NATIVE, "gen_set": CP.DEVICE_GEN_SET if backend == "device" else CP.NATIVE_GEN_SET}, [], [])
+    kit.submit("native", {**NATIVE, "gen_set": BACKEND_SETS[backend]}, [], [])
+    # corrupt="generator": a valid receipt of another generator (device CRY for cosmicmu, cosmicmu for the CRY sets)
+    receipt_backend = ({"cosmicmu": "device"}.get(backend, "cosmicmu") if corrupt == "generator" else backend)
     original = site.out_files
 
     def output(directory):
@@ -589,7 +595,14 @@ def test_native_results_check_bound_receipts(tmp_path, corrupt, backend):
             "cosmic_config": {"geometry_sha256": EXTRACTED_V04_GDML_SHA256},
             "cosmic_time_offset": "fixture", "stock_overenergy_accumulation": True,
             "event_range": {"run": 1400, "subrun": k+1, "first_event": 1, "last_event": 50000}}
-        if backend == "device":
+        if receipt_backend == "cosmicmu":
+            shard["native_generator"] = {"generator": "jax-cosmicmu-ecomug", "seed": 7 + 1000*k + int(corrupt is True),
+                "batch": 1 << 20, "accepted_events": 50000, "live_seconds": 0.8,
+                "cosmic_config": {"geometry_sha256": EXTRACTED_V04_GDML_SHA256}, "cosmic_time_offset": "fixture",
+                "flux": "EcoMug paper eq. 2", "generation_surface": {"half_sphere_radius_mm": 1.0e4},
+                "rng": "fixture", "dtype": "float32",
+                "event_range": {"run": 1400, "subrun": k+1, "first_event": 1, "last_event": 50000}}
+        if receipt_backend == "device":
             from mu2efastsim.cry_constants import SEA_LEVEL_SHA256
             shard["native_generator"].update(generator="jax-cry-1.7", sampling={
                 "table_sha256": SEA_LEVEL_SHA256, "subbox_m": 300., "date": "2021-06-21",
@@ -670,3 +683,54 @@ def test_device_gen_set_admission_and_render(tmp_path):
     kit.submit("device", params, [], [])
     assert len(site.state) == 3
     assert kit.chain_point.record("device")["manifest"]["resolved_params"]["gen_set"] == CP.DEVICE_GEN_SET
+
+
+def test_cosmicmu_gen_set_admission_and_render(tmp_path):
+    site, ep, kit, _ = make(tmp_path)
+    params = {**NATIVE, "gen_set": CP.COSMICMU_GEN_SET}
+    p = CP.validate(params)
+    assert CP.gen_files(p, 0) == [] and CP.point_bytes(p) == CP.point_bytes(CP.validate(NATIVE))
+    assert CP.chain_estimate_s(p) == CP.chain_estimate_s(CP.validate(NATIVE))
+    assert kit.check("cosmicmu", params, [], [])["ok"]
+    body, _ = kit.chain_point.render(p, 1)
+    assert "--gen cosmicmu --gen-events 50000 --gen-seed 1007 --gen-subrun 2" in body
+    assert "from mu2efastsim.cosmic_mu import CosmicMuSource" in body
+    assert "device_tables" not in body and "CrySource" not in body
+    assert subprocess.run(["bash", "-n"], input=body.encode(), capture_output=True).returncode == 0
+    desc = kit.describe()["tasks"]["chain_point"]
+    assert desc["params"]["gen_set"]["maximum"] == CP.COSMICMU_GEN_SET
+    cm = desc["configurations"]["gen_set"][str(CP.COSMICMU_GEN_SET)]
+    assert cm["generator"] == "jax-cosmicmu-ecomug" and cm["files"] == 0 and cm["events_parameter"] == "gen_events"
+    with pytest.raises(ValueError, match="verified extracted-v04 GDML"):
+        kit.submit("cosmicmu_geom", params, [], [])             # the generated-set geometry pin applies
+    assert not site.state
+    native_source(kit)
+    kit.submit("cosmicmu", params, [], [])
+    assert len(site.state) == 3
+    assert kit.chain_point.record("cosmicmu")["manifest"]["resolved_params"]["gen_set"] == CP.COSMICMU_GEN_SET
+
+
+def test_generated_sets_name_the_receipt_generators():
+    from mu2efastsim import cry_receipts as R
+    assert {s: g for s, (_, g) in CP.GEN_BACKENDS.items()} == {
+        CP.NATIVE_GEN_SET: R.GENERATOR, CP.DEVICE_GEN_SET: R.DEVICE_GENERATOR, CP.COSMICMU_GEN_SET: R.COSMICMU_GENERATOR}
+    assert set(CP.GEN_BACKENDS) == set(CP.GENERATED_SETS) and set(CP.GEN_PROBES) == {b for b, _ in CP.GEN_BACKENDS.values()}
+    assert CP.LIMITS["gen_set"][1] == max(CP.GENERATED_SETS)
+    with pytest.raises(ValueError, match="gen_set"):
+        CP.validate({**NATIVE, "gen_set": max(CP.GENERATED_SETS) + 1})
+
+
+def test_cosmicmu_and_cry_receipts_never_merge():
+    from mu2efastsim.cry_receipts import EXTRACTED_V04_GDML_SHA256, GENERATOR, merge_receipts
+    common = {"accepted_events": 10, "live_seconds": 0.5, "cosmic_config": {"geometry_sha256": EXTRACTED_V04_GDML_SHA256},
+              "cosmic_time_offset": "fixture"}
+    cry = {**common, "generator": GENERATOR, "seed": 1, "raw_batch_size": 100000, "stock_overenergy_accumulation": True,
+           "event_range": {"run": 1400, "subrun": 1, "first_event": 1, "last_event": 10}}
+    mu = {**common, "generator": "jax-cosmicmu-ecomug", "seed": 2, "batch": 1024, "flux": "EcoMug paper eq. 2",
+          "generation_surface": {"half_sphere_radius_mm": 1.0e4}, "rng": "fixture", "dtype": "float32",
+          "event_range": {"run": 1400, "subrun": 2, "first_event": 1, "last_event": 10}}
+    shard = lambda r: {"native_generator": r, "generated_events": 10, "live_seconds": 0.5}   # noqa: E731
+    assert merge_receipts([shard(mu), shard(dict(mu, seed=3, batch=4096, event_range=dict(mu["event_range"], subrun=3)))])[
+        "live_seconds"] == 1.0                                  # the batch size is not part of the signature
+    with pytest.raises(ValueError, match="incompatible generator configurations"):
+        merge_receipts([shard(cry), shard(mu)])

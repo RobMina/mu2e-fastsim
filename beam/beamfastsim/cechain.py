@@ -103,6 +103,13 @@ class Result(NamedTuple):
     nvac: np.ndarray = None    # device chain: vacuum steps, slab steps and waits per lane (loop diagnostics)
     nslab: np.ndarray = None
     nstall: np.ndarray = None
+    env_ok: np.ndarray = None  # device chain with envelope: first exit from that cylinder, and the state there
+    env_late: np.ndarray = None
+    env_side: np.ndarray = None
+    env_x: np.ndarray = None
+    env_u: np.ndarray = None
+    env_T: np.ndarray = None
+    env_t: np.ndarray = None
 
 
 def field_maps(headers):

@@ -202,8 +202,9 @@ def test_finder_arm_combinations(counters, dtype):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_arms_reuse_the_time_window_factor_unchanged(counters, dtype):
-    """With a time window the arms share one time-window factor per threshold set (veto.p_miss tw_cache): each arm's
-    P_miss equals a job scored with that finder alone, at every threshold."""
+    """With a time window the arms share one time-window factor per threshold set (host veto.p_miss tw_cache; the
+    device p_miss recomputes it with the same keyed samples): each arm's P_miss equals a job scored with that finder
+    alone, at every threshold."""
     import dataclasses
     mu, ctx = _muons(3000, seed=29), _ctx(counters)
     tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 0.5), ("B", 0.5)))

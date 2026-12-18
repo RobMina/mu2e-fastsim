@@ -166,6 +166,16 @@ draws as the host) for its own candidate slots, the window search and the hit-pa
 candidate count. It equals "numpy" up to float rounding (in practice the same P_miss) and does not depend on the
 batch; about 2x faster on straight lines and 4x on replicas (one CPU core). Replica scoring is then shared between
 the crossings, the stack, the light and the time window.
+`FomConfig.p_miss_backend` "jax" (the default "auto" when JAX is installed and the finder options allow it) runs all of
+`veto.p_miss` on the device in one call per block (`pmiss_jax`): the (track, sector or group) groups, the k-of-N
+Poisson rule, the finder's slope search (`hepsimkernels.combos_jax`, the same decisions as the host) and cluster-PE
+cut, and the time window (candidates, slots, FEB slots, screening, the keyed samples and the window search,
+`hepsimkernels.coincidence_jax`). Per-cell sums and the per-track product follow NumPy's order
+(`hepsimkernels.device.sums.add_at_ordered`). P_miss stays float64 in both chain dtypes and is within 1e-12 of
+"numpy" per track: the Poisson tails, the Poisson-binomial recurrence and the device draws differ by float rounding
+only. The diagnostic finder options `finder_slope_test` "line" and `rect_finder` "most_lit", and a time window
+without track keys, stay on the host; so does a block with more than 1024 window candidates of one group on one
+side ("auto"). With the device p_miss, `time_window_backend` has no effect (it selects the host p_miss's window).
 `FomConfig.light_backend` "jax" (the default "auto" when JAX is installed; numpy without it) computes the expected PE
 and the arrival-time moments of every reached row (`sector_pe`, also `swap.sector_pe` with its per-sector optics) in
 one device call over all sectors' tables (`scintfibrefastsim.response.optics_jax`, with the Mu2e constants bound in

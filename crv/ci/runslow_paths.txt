@@ -1,5 +1,6 @@
 # Extended regular expressions (one per line) of paths whose contracts are checked only by @pytest.mark.slow tests.
-# A pull request that changes a matching file runs the suite with --runslow (.github/ci_tier.sh).
+# A pull request that changes a matching file gets a notice suggesting the
+# runslow label (the label runs the suite with --runslow) (.github/ci_tier.sh).
 # transport, eloss and range-out kernels: statistical and stage-C checks
 ^crvfastsim/(transport|transport_jax|eloss_transport_jax|range_out_jax)\.py$
 # photon and SiPM device response: statistical checks, overflow retry, dark crosstalk
@@ -16,6 +17,11 @@
 ^crvfastsim/response/expected\.py$
 ^crvfastsim/objective/ex_expected\.py$
 ^tests/test_expected_mode\.py$
+# design study: block scoring, the split replacement, the alone and slots modes, the most_lit finder, sector-type
+# groups on placed designs
+^crvfastsim/design/(fom|swap|below|veto|knobs)\.py$
+# lookup-table generation: the v6 transport
+^crvfastsim/lookupgen/
 # campaign and validation tooling
 ^crvfastsim/(validation|analyses)/
 ^ci/runslow

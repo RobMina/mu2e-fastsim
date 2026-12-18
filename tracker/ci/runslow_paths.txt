@@ -1,9 +1,12 @@
 # Extended regular expressions (one per line) of paths whose contracts are checked only by @pytest.mark.slow tests.
-# A pull request that changes a matching file runs the suite with --runslow (.github/ci_tier.sh).
+# A pull request that changes a matching file gets a notice suggesting the runslow label (the label runs the suite
+# with --runslow; .github/ci_tier.sh).
 # device steps and world transport: statistical NumPy agreement, radiative losses, chunking, panel cuts
 ^trkfastsim/sim/(steps_jax|world_jax|fieldsteps_jax)\.py$
 # device digitiser: deadtime and pair capacity, distributions, float32 paths
 ^trkfastsim/digi/(digi_jax|digi_clusters_jax)\.py$
+# resident digitiser: the electronics levers, key sorts, batch grouping and float32 bit-equality to digi_jax
+^trkfastsim/digi/digi_resident\.py$
 ^trkfastsim/devfloat\.py$
 # hit reconstruction: the data-settings reco parity and the float32 digitiser parity at the default conditions
 ^trkfastsim/reco/(hitreco|hitreco_jax)\.py$
