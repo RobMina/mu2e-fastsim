@@ -49,6 +49,7 @@ ROWS_QUANTUM = 65536
 BLOCKS = ("photon_blocks", "substep_blocks")
 # capacities a flag grows (x2); a per-block charge buffer grows by its demand instead (BLOCK_FLAGS)
 GROW = {"crv_substeps": ("substeps",), "crv_photons": ("photons",), "crv_thermal": ("thermal",),
+        "crv_sipm_inputs": ("sipm_inputs",),
         "crv_sipm_candidates": ("ct1", "ct2", "ct3"),
         "crv_pixel_streams": ("pixel_short", "pixel_long_streams", "pixel_long_hits"),
         "crv_charge_clusters": ("charge_clusters",), "crv_cluster_charges": ("charges_per_cluster",),
@@ -65,7 +66,8 @@ BLOCK_FLAGS = {"crv_substeps": ("substep_blocks", "substeps", "substeps_blocks")
 BLOCK_MARGIN = 1.15           # a per-block buffer that overflows grows to its demand times this (capped at the shared)
 NEW_TIER_MARGIN = 1.25        # rows of a new tier above the top one: the group's rows times this, rounded up
 # buffers that scale with the padded step rows of a tier (a new tier above the top one scales them)
-SCALE_ROWS = ("substeps", "photons", "ct1", "ct2", "ct3", "charge_clusters", "digis", "reco_waveforms")
+SCALE_ROWS = ("substeps", "photons", "ct1", "ct2", "ct3", "charge_clusters", "digis", "reco_waveforms", "sipm_inputs")
+STEP_GATES = ("device", "host")
 PULSE_FIELDS = ("ev", "idx", "bar", "sipm", "time", "pe", "seq")
 CACHE_HIT_EVENT = "/jax/compilation_cache/cache_hits"
 _cache_hits = [0]             # persistent-cache hits in this process (one listener, registered on first compile)
@@ -116,18 +118,45 @@ def load_capacities(path, binomial=None):
 class Route:
     """Row tiers and their compiled device programs for one run configuration (env: fastmc.setup)."""
 
-    def __init__(self, env, tiers, u=4):
+    def __init__(self, env, tiers, u=4, step_gate="device"):
         if not tiers:
             raise ValueError("a resident route needs at least one row tier")
-        self.env, self.u = env, int(u)
+        if step_gate not in STEP_GATES:
+            raise ValueError(f"step_gate must be one of {STEP_GATES}, got {step_gate!r}")
+        self.env, self.u, self.step_gate = env, int(u), step_gate
         self.tiers = {int(r): json.loads(json.dumps(c)) for r, c in sorted(tiers.items())}
         self._programs, self._assets = {}, None
         # promoted_by / regrown_by: per overflow flag, the groups it moved to the next tier and the top-tier regrowths
         self.stats = dict(groups=0, promoted=0, regrown=0, new_tiers=0, compiles=0, compile_s=0.0, device_s=0.0,
                           finder_s=0.0, promoted_by={}, regrown_by={}, cache_hits=0, compile_log=[],
-                          demand={},
+                          demand={}, steps_dropped=0,
                           profile=dict(pack_s=0.0, put_s=0.0, run_s=0.0, get_s=0.0, gather_s=0.0, put_bytes=0,
                                        get_bytes=0, runs=0), groups_by_tier={})
+
+    def gate(self, steps, timing):
+        """step_gate "host": the steps device_crv's step gate keeps, plus any with a malformed payload (the device
+        flags those; dropping them here would hide them). The dropped steps raise no photon on the device either:
+        same model; the remaining steps take other rows, so another random stream of the same law."""
+        from mixing import device_crv as DC
+        cfg = self.env[4]
+        ev = np.asarray(steps["event"], np.int64)
+        t0, t1 = np.asarray(steps["t0"], float), np.asarray(steps["t1"], float)
+        if getattr(cfg.response, "nan_end_time", "skip") == "start":
+            t1 = np.where(np.isnan(t1), t0, t1)
+        mc = np.asarray(timing.mc_pbtime, float)[np.clip(ev, 0, len(timing.mc_pbtime) - 1)]
+        def fold(t):                                                                # device_crv._fold
+            r = np.fmod(t, DC.PERIOD)
+            return np.where(r < 0, r + DC.PERIOD, r)
+        lo, hi = cfg.window
+        a, b = fold(t0 + mc), fold(t1 + mc)
+        inside = (np.isfinite(t0) & np.isfinite(t1) &
+                  ~(((a < lo - 100) & (b < lo - 100)) | ((a > hi) & (b > hi)) | ((a > hi) & (b < lo - 100))))
+        bad = np.isinf(t0) | np.isinf(t1)
+        for name in DC.STEP_FLOATS:
+            bad |= ~np.isfinite(np.asarray(steps[name], float))
+        for name in ("edep", "p1", "len"):
+            bad |= np.asarray(steps[name], float) < 0
+        return inside | bad
 
     @classmethod
     def from_file(cls, env, path=None, binomial=None):
@@ -191,7 +220,8 @@ class Route:
         top, rows = max(self.tiers), round_rows(n * NEW_TIER_MARGIN)
         caps = {k: v for k, v in self.tiers[top].items() if k not in BLOCKS}
         for name in SCALE_ROWS:
-            caps[name] = int(math.ceil(caps[name] * rows / top))
+            if name in caps:          # sipm_inputs: only with sipm_input "compact"
+                caps[name] = int(math.ceil(caps[name] * rows / top))
         self.tiers = dict(sorted({**self.tiers, rows: caps}.items()))
         self.stats["new_tiers"] += 1
         return rows
@@ -264,6 +294,11 @@ class Route:
         ev = np.asarray(steps["event"], np.int64)
         if len(ev) and np.any(np.diff(ev) < 0):
             raise ValueError("steps must be sorted by event (fastmc.draw order)")
+        if self.step_gate == "host" and len(ev):
+            keep = self.gate(steps, timing)
+            self.stats["steps_dropped"] += int((~keep).sum())
+            steps = {c: np.asarray(v)[keep] for c, v in steps.items()}
+            ev = ev[keep]
         n, u = len(timing.mc_pbtime), self.u
         prof = self.stats["profile"]
         edges = np.searchsorted(ev, np.arange(0, n + u, u))
@@ -384,6 +419,9 @@ def _parser():
                     help="capacity file (default deadtime_capacities/<rc>.json)")
     ap.add_argument("--binomial", choices=("stable", "jax"), default=None,
                     help="kernel A's sampler (default: the capacity file's, stable)")
+    ap.add_argument("--step-gate", choices=STEP_GATES, default="device",
+                    help="where out-of-window steps are dropped: on the device (default) or on the host before the "
+                         "rows are packed (fewer rows; another random stream of the same law)")
     ap.add_argument("--pool-mode", default="randomReplace")
     ap.add_argument("--no-thermal", action="store_true")
     ap.add_argument("--tracks-per-bunch", type=int, default=8)
@@ -427,7 +465,7 @@ def main(argv=None):
     file_rc, u, tiers = load_capacities(path, a.binomial)
     if file_rc != a.rc:
         raise SystemExit(f"capacity file {path} is for run configuration {file_rc!r}, not {a.rc!r}")
-    route = Route(env, tiers, u)
+    route = Route(env, tiers, u, step_gate=a.step_gate)
     t_setup = time.perf_counter() - t0
     rng = np.random.default_rng(a.seed)                 # fastmc.main's draws, in the same order
     law = FM.StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
@@ -459,7 +497,7 @@ def main(argv=None):
     rep = dict(route="resident", bunches=a.bunches, batch=a.batch, rc=a.rc, precision=precision.NAME,
                approximations=dataclasses.asdict(approx), seed=a.seed,
                compile_cache=compile_cache.describe(),   # also a cache set by JAX_COMPILATION_CACHE_DIR
-               capacities=str(path), u=u,
+               capacities=str(path), u=u, step_gate=a.step_gate,
                binomial=sorted({c.get("binomial", "jax") for c in route.tiers.values()}),
                steps=n_steps, steps_per_bunch=n_steps / a.bunches,
                intensity_law="empirical" if law.empirical is not None else "lognormal",

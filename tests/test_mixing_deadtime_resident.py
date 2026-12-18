@@ -280,3 +280,57 @@ def test_an_ahead_of_time_compile_reads_the_persistent_cache(tmp_path):
         env=env, cwd=root).stdout.strip().splitlines()[-1])
     first, second = run(), run()
     assert first == 0 and second >= 1 and any((tmp_path / "cache").iterdir())
+
+
+def test_host_step_gate_drops_out_of_window_steps(setup):
+    """step_gate "host" drops the steps device_crv's step gate rejects before packing: the same pulses as the device
+    gate on the steps without them (those take the same rows), the dropped ones counted; steps that are all inside
+    the window give the device gate's pulses unchanged."""
+    caps = capacity(**ROOMY)
+    steps, timing = mixed()
+    k = len(steps["event"])
+    P0 = R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7)
+    host = R.Route(env_of(setup), {16: caps}, u=4, step_gate="host")
+    assert_same(host.pulses(steps, timing, seed=7), P0)
+    assert host.stats["steps_dropped"] == 0
+    # out-of-window copies (before 100 ns and after 1500 ns), interleaved per event
+    late = {c: np.asarray(v).copy() for c, v in steps.items()}
+    late["t0"] = np.full(k, 1550.)
+    late["t1"] = np.full(k, 1551.)
+    early = {c: np.asarray(v).copy() for c, v in steps.items()}
+    early["t0"] = np.full(k, 20.)
+    early["t1"] = np.full(k, 21.)
+    order = np.argsort(np.concatenate([steps["event"]] * 3), kind="stable")
+    mixed3 = {c: np.concatenate([np.asarray(early[c]), np.asarray(steps[c]), np.asarray(late[c])])[order]
+              for c in steps}
+    assert not R.Route(env_of(setup), {16: caps}, u=4, step_gate="host").gate(early, timing).any()
+    assert not R.Route(env_of(setup), {16: caps}, u=4, step_gate="host").gate(late, timing).any()
+    route = R.Route(env_of(setup), {16: caps}, u=4, step_gate="host")
+    assert_same(route.pulses(mixed3, timing, seed=7), P0)
+    assert route.stats["steps_dropped"] == 2 * k
+
+
+def test_host_step_gate_keeps_malformed_steps_for_the_device(setup):
+    """A malformed step outside the window is not dropped: the device flags it (crv_input is fatal)."""
+    caps = capacity(**ROOMY)
+    steps, timing = mixed()
+    bad = {c: np.asarray(v).copy() for c, v in steps.items()}
+    bad["t0"][0], bad["t1"][0], bad["edep"][0] = 20., 21., -1.
+    route = R.Route(env_of(setup), {16: caps}, u=4, step_gate="host")
+    assert route.gate(bad, timing)[0]
+    with pytest.raises(RuntimeError, match="crv_input"):
+        route.pulses(bad, timing, seed=7)
+    with pytest.raises(ValueError, match="step_gate"):
+        R.Route(env_of(setup), {16: caps}, u=4, step_gate="both")
+
+
+def test_compact_sipm_input_grows_and_scales(setup):
+    """sipm_inputs grows on crv_sipm_inputs and scales with a new tier's rows; tiers without it are unchanged."""
+    caps = {**capacity(**ROOMY), "sipm_input": "compact", "sipm_inputs": 64}
+    route = R.Route(env_of(setup), {16: caps}, u=4)
+    route.grow(16, ["crv_sipm_inputs"])
+    assert route.tiers[16]["sipm_inputs"] == 128 and route.stats["regrown_by"] == {"crv_sipm_inputs": 1}
+    rows = route.tier_for(40)
+    assert route.tiers[rows]["sipm_inputs"] == int(np.ceil(128 * rows / 16))
+    plain = R.Route(env_of(setup), {16: capacity(**ROOMY)}, u=4)
+    assert "sipm_inputs" not in plain.tiers[plain.tier_for(40)]
