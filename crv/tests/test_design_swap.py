@@ -133,7 +133,7 @@ def test_layers_keep_the_stock_footprints(counters, rep):
         assert hi[r, 1].max() == pytest.approx(want[1], abs=1e-6)
 
 
-@pytest.mark.slow   # optional mixed layer-count modes, ~150 s cold: runs with --runslow
+@pytest.mark.slow   # the alone and slots modes (either, the default, runs per PR elsewhere), ~150 s cold: --runslow
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_mixed_layer_counts_search(counters, dtype):
     """Modules of another layer count: 'either' is the per-muon minimum of 'alone' and 'slots'; a module with the
@@ -166,7 +166,7 @@ def test_any_combination_search():
     assert V._any_combination([[0.0], [100.0], [20.0]], [[0.0], [10.0], [20.0]], 3, -6, 3, 3) is False
 
 
-@pytest.mark.slow   # the optional "any" combination finder, ~110 s cold: runs with --runslow
+@pytest.mark.slow   # the earlier most_lit finder against the default "any", ~110 s cold: runs with --runslow
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_rect_finder_any_only_recovers(counters, dtype):
     """Offline's combination search passes every track the most-lit rule passes; the identity swap stays exact."""

@@ -26,9 +26,10 @@ name: tests
 # and saves nothing (the cold-cache time of each job); a manual run with jax_cache true on a branch saves into that
 # branch's cache scope, so the next manual run there measures the warm time (main never restores a branch's caches).
 # pytest runs on the runner's 4 cores with pytest-xdist (-n 4; beam --runslow: 2) with --dist worksteal (idle workers
-# take queued tests from busy ones). Under loadfile (one file per worker) a file's cold compiles all fall on one worker:
-# calo moved off it when test_device_chain.py alone held one worker for 16 min, crv when test_design_swap.py and
-# test_design_below.py each held one for 11-13 min (a few module fixtures are then built once per worker). The longest
+# take queued tests from busy ones; the no-JAX jobs use loadfile). Under loadfile (one file per worker) a file's cold
+# compiles all fall on one worker: calo moved off it when test_device_chain.py alone held one worker for 16 min, crv
+# when test_design_swap.py and test_design_below.py each held one for 10-13 min (a few module fixtures are then built
+# once per worker). The longest
 # suites, umbrella, crv and beam, are split by test file into two jobs each, "suite (<suite> 1/2)" and
 # "suite (<suite> 2/2)" (.github/ci_shard.py: every test file runs in exactly one shard, balanced by
 # .github/ci_shard_weights.json), each shard with its own compilation cache; the --runslow tier has its own weights.
