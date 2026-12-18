@@ -32,7 +32,7 @@ CHUNK = 4096           # (frame, line) pairs per candidate step
 CAPACITY = 16          # first per-pair candidate capacity (segments_jax.CAPACITY)
 GROW_MM = 0.05         # segments_jax.GROW_MM
 WINDOW_PAD_MM = 1.0    # segments_jax.WINDOW_PAD_MM
-_CAPS = {}             # kind -> (capacity, pair_cap, row_cap) high-water marks of this process
+_CAPS = {}             # kind -> (capacity, pair_cap, row_cap) high-water marks of this process (_learn)
 _GEOMETRY = []         # recent (dg, dtype, Geometry)
 
 
@@ -252,9 +252,20 @@ def _block(g, o, d, t0, t1, valid, p, rep, rep_proxy, dtype, bcaps, xcaps, n_rep
 
 
 def _caps(kind, n):
+    """Capacities for a block of n (padded) lines: the high-water marks of the blocks so far, else a first guess that
+    holds most blocks (an overflow reruns the block with larger ones)."""
     c = _CAPS.get(kind)
-    first = (CAPACITY, max(-(-bucket(n) // CHUNK) * CHUNK, CHUNK), bucket(2 * n))
-    return first if c is None else tuple(max(a, b) for a, b in zip(c, first))
+    return c if c is not None else (CAPACITY, max(-(-bucket(n) // CHUNK) * CHUNK, CHUNK), bucket(2 * n))
+
+
+def _learn(kind, counts):
+    """Raise kind's high-water capacities to what a block counted (count, n_pairs, most), with 25% headroom: the
+    next blocks compact and sort that many slots, not the first guess's."""
+    count, pairs, most = (int(x) for x in counts)
+    pair_cap = max(-(-bucket(int(1.25 * pairs) + 1) // CHUNK) * CHUNK, CHUNK)
+    tight = (bucket(max(int(1.25 * most) + 1, CAPACITY)), pair_cap, bucket(int(1.25 * count) + 1, lo=64))
+    c = _CAPS.get(kind)
+    _CAPS[kind] = tight if c is None else tuple(max(a, b) for a, b in zip(c, tight))
 
 
 def crossings_reach(dg, tv, dtype):
@@ -283,21 +294,27 @@ def crossings_reach(dg, tv, dtype):
     args = tuple(jnp.asarray(x) for x in (o, d, t0, t1, valid, p, rep, proxy))
     bcaps, xcaps = _caps("bars", npad), _caps("boxes", npad)
     for _ in range(4):
-        out = jax.device_get(_block(g, *args, bcaps=bcaps, xcaps=xcaps, **static))
-        ob, ox = (bool(x) for x in out.overflow)
+        dev = _block(g, *args, bcaps=bcaps, xcaps=xcaps, **static)
+        ovf, b_cnt, x_cnt, n_rows = jax.device_get((dev.overflow, dev.bar_rows, dev.box_rows, dev.n_rows))
+        ob, ox = (bool(x) for x in ovf)
         if not (ob or ox):
             break
         if ob:
-            bcaps = FJ.next_caps(FJ.Rows(*([None] * 8), *out.bar_rows, True), *bcaps, CHUNK)
+            bcaps = FJ.next_caps(FJ.Rows(*([None] * 8), *b_cnt, True), *bcaps, CHUNK)
         if ox:
-            xcaps = FJ.next_caps(FJ.Rows(*([None] * 8), *out.box_rows, True), *xcaps, CHUNK)
+            xcaps = FJ.next_caps(FJ.Rows(*([None] * 8), *x_cnt, True), *xcaps, CHUNK)
     else:
         raise RuntimeError("stack_jax: capacities still overflow after 4 rounds")
-    _CAPS["bars"], _CAPS["boxes"] = bcaps, xcaps
-    m = int(out.n_rows)
-    idx = np.stack([np.asarray(out.line[:m], np.int64), np.asarray(out.bar[:m], np.int64)], 1)
-    pos = np.asarray(out.pos[:m]).astype(dtype)
-    rc = BL._sub_tracks(tv, np.asarray(out.rep[:m], np.int64), np.asarray(out.m_in[:m]), np.asarray(out.P[:m]),
-                        np.asarray(out.brow[:m], np.int64), np.asarray(out.frac[:m]), np.asarray(out.p_mid[:m]),
-                        np.asarray(out.P_g[:n_rep]), np.asarray(out.m_gate[:n_rep]), pos)
+    _learn("bars", b_cnt)
+    _learn("boxes", x_cnt)
+    m = int(n_rows)
+    k = min(bucket(max(m, 1), lo=64), dev.line.shape[0])   # fetch the used rows only (power-of-two prefix)
+    out = jax.device_get(tuple(x[:k] for x in (dev.line, dev.bar, dev.pos, dev.rep, dev.m_in, dev.P, dev.brow,
+                                                dev.frac, dev.p_mid)) + (dev.P_g, dev.m_gate))
+    line, bar, bpos, rep_, m_in, P, brow, frac, p_mid, P_g, m_gate = out
+    idx = np.stack([np.asarray(line[:m], np.int64), np.asarray(bar[:m], np.int64)], 1)
+    pos = np.asarray(bpos[:m]).astype(dtype)
+    rc = BL._sub_tracks(tv, np.asarray(rep_[:m], np.int64), np.asarray(m_in[:m]), np.asarray(P[:m]),
+                        np.asarray(brow[:m], np.int64), np.asarray(frac[:m]), np.asarray(p_mid[:m]),
+                        np.asarray(P_g[:n_rep]), np.asarray(m_gate[:n_rep]), pos)
     return idx, pos, rc
