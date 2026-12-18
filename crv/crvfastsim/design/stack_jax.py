@@ -84,7 +84,9 @@ def geometry(dg, dtype):
             lo_[boxes], hi_[boxes] = c - h, c + h
         secs.append(bs), blo.append(lo_), bhi.append(hi_), code.append(np.full(len(bs), c_))
     xf, _, xid = FJ.frames(dg.axes, np.concatenate(secs), np.concatenate(blo), np.concatenate(bhi))
-    xcode = np.concatenate(code)[np.maximum(xid, 0)]
+    codes = np.concatenate(code).astype(np.int64)
+    # no absorbers (absorber 0, one layer, counters only): no boxes either, and the padding frame's slots get code 0
+    xcode = codes[np.maximum(xid, 0)] if len(codes) else np.zeros(np.shape(xid), np.int64)
     mlist = [materials.POLYSTYRENE, materials.get(dg.absorber_material), materials.get("G4_Al")]
     tabs = BL._tables(mlist)
     g = Geometry(bf, bid, cl[pad], hl[pad], np.where(bid >= 0, orient[pad], 0), np.asarray(dg.center, np.float64)[pad],

@@ -438,11 +438,18 @@ def test_jax_backend_scores_the_same(counters, dtype):
         for be in ("jax", "auto", "device"):
             b = F.evaluate(M.Design(), m, ctx, F.FomConfig(crossings_backend=be), dtype=dtype)
             exact = be == "jax" or m is mu                      # device (auto on replicas): values to rounding
+            rel = 1e-9 if dtype == np.float64 else 1e-6
             for k in ("inefficiency", "inefficiency_covered", "uncovered_fraction", "stopped_fraction", "n_crossings"):
                 if exact or k == "n_crossings":
                     assert b[k] == a[k], (be, k)
                 else:
-                    assert b[k] == pytest.approx(a[k], rel=1e-9, abs=1e-12), (be, k)
+                    assert b[k] == pytest.approx(a[k], rel=rel, abs=1e-12), (be, k)
+        if m is mb:                                             # a design with no absorbers (and so no sheets)
+            bare = M.Design(absorber=0.0)
+            a = F.evaluate(bare, m, ctx, F.FomConfig(crossings_backend="jax"), dtype=dtype)
+            b = F.evaluate(bare, m, ctx, F.FomConfig(crossings_backend="device"), dtype=dtype)
+            assert b["n_crossings"] == a["n_crossings"]
+            assert b["inefficiency"] == pytest.approx(a["inefficiency"], rel=rel, abs=1e-12)
 
 
 def _window_rows(ab, tv):
@@ -515,10 +522,14 @@ def test_device_crossings_reach_is_the_jax_reach(counters, dtype, design, monkey
     assert len(a_idx) > 500 and not a.identity and a.stopped.any()
     tol = dict(rtol=1e-10, atol=1e-9) if dtype == np.float64 else dict(rtol=1e-5, atol=2e-3)
     for small in (False, True):
-        if small:                                       # every capacity overflows at first
-            monkeypatch.setattr(SX, "CAPACITY", 1)
-            monkeypatch.setattr(SX, "_CAPS", {"bars": (1, 4096, 64), "boxes": (1, 4096, 64)})
+        if small:                                       # every capacity overflows at first: per pair, pairs, rows
+            monkeypatch.setattr(SX, "CHUNK", 16)
+            monkeypatch.setattr(SX, "_CAPS", {})
+            monkeypatch.setattr(SX, "_caps", lambda kind, n: (1, 16, 16))
         b_idx, b_pos, b = BL.crossings_reach(dg, tv, dtype, backend="device")
+        if small:                                       # the reruns grew every bar capacity, and the boxes'
+            assert all(c > f for c, f in zip(SX._CAPS["bars"], (1, 16, 16)))
+            assert any(c > f for c, f in zip(SX._CAPS["boxes"], (1, 16, 16)))
         np.testing.assert_array_equal(a_idx, b_idx)
         assert b_pos.dtype == np.dtype(dtype)
         np.testing.assert_allclose(a_pos, b_pos, **tol)
