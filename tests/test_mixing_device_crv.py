@@ -819,3 +819,92 @@ def test_stable_binomial_substep_blocks_match_shared_buffers(setup):
     # every fired charge carries the same per-PE value: the streams differ in what was drawn (times, photons)
     assert nd != n or not all(np.array_equal(np.asarray(qd[name][:n]), np.asarray(q0[name][:n]))
                               for name in ("time", "photon"))
+
+
+def test_sipm_input_compact_validation_and_default(setup):
+    """sipm_input "padded" is the default (no metadata entry); "compact" needs the capacity sipm_inputs, which the
+    padded input refuses."""
+    cap = capacity(photons=256)
+    dense = adapter(setup, cap)
+    assert dense.sipm_input == "padded" and "sipm_input" not in dense.metadata and "sipm_inputs" not in dense.metadata
+    compact = adapter(setup, {**cap, "sipm_input": "compact", "sipm_inputs": 512})
+    assert compact.metadata["sipm_input"] == "compact" and compact.metadata["sipm_inputs"] == 512
+    with pytest.raises(ValueError, match="sipm_input"):
+        adapter(setup, {**cap, "sipm_input": "dense"})
+    for bad in (None, 0, -1, 1.0, "512"):
+        extra = {} if bad is None else {"sipm_inputs": bad}
+        with pytest.raises(ValueError, match="sipm_inputs"):
+            adapter(setup, {**cap, "sipm_input": "compact", **extra})
+    with pytest.raises(ValueError, match="sipm_inputs is only used"):
+        adapter(setup, {**cap, "sipm_inputs": 512})
+
+
+def test_sipm_input_compact_does_not_depend_on_capacities(setup):
+    """sipm_input "compact": the charges, digis, pulses and clusters do not depend on the shared photons, thermal and
+    cross-talk capacities, on photon_blocks or on sipm_inputs (any sizes that hold the call)."""
+    base = {**capacity(photons=256), "binomial": "stable", "sipm_input": "compact", "sipm_inputs": 512}
+    small = adapter(setup, base)
+    collection, timing = inputs()
+    key = jax.random.key(23)
+    kq = jax.random.split(key)[0]
+    q0, e0 = run(_charges_report(small), collection, timing, small.assets, kq)
+    assert not any(e0.values()), e0
+    used = int(q0["usage"]["sipm_inputs"])
+    assert 0 < used <= 512
+    blocks = [max(int(a), 1) for a in np.asarray(q0["usage"]["photons_blocks"])]
+    big = adapter(setup, {**base, "photons": 512, "thermal": 128, "ct1": 128, "ct2": 64, "ct3": 32,
+                          "sipm_inputs": 1024})
+    tight = adapter(setup, {**base, "photon_blocks": blocks, "sipm_inputs": used})
+    n = int(q0["mask"].sum())
+    assert n > 0
+    for other in (big, tight):
+        q1, e1 = run(_charges_report(other), collection, timing, other.assets, kq)
+        assert not any(e1.values()), e1
+        assert int(q1["mask"].sum()) == n and int(q1["usage"]["sipm_inputs"]) == used
+        for name in ("chan", "time", "charge", "pe", "photon"):
+            np.testing.assert_array_equal(q1[name][:n], q0[name][:n], err_msg=name)
+    out0, err0 = run(small.apply, collection, timing, small.assets, key)
+    assert not any(bool(v) for v in err0.values()), err0
+    for other in (big, tight):
+        out1, err1 = run(other.apply, collection, timing, other.assets, key)
+        assert not any(bool(v) for v in err1.values()), err1
+        for a, b in zip(jax.tree_util.tree_leaves(out0), jax.tree_util.tree_leaves(out1)):
+            np.testing.assert_array_equal(a, b)
+
+
+def test_sipm_input_compact_flags_overflow(setup):
+    """One slot fewer than the live hits flags crv_sipm_inputs; the padded input has no such flag."""
+    cap = {**capacity(photons=256), "sipm_input": "compact", "sipm_inputs": 512}
+    model = adapter(setup, cap)
+    collection, timing = inputs()
+    kq = jax.random.split(jax.random.key(23))[0]
+    q, errors = run(_charges_report(model), collection, timing, model.assets, kq)
+    assert not errors["crv_sipm_inputs"]
+    used = int(q["usage"]["sipm_inputs"])
+    short = adapter(setup, {**cap, "sipm_inputs": used - 1})
+    _, errors = run(short.charges, collection, timing, short.assets, kq)
+    assert errors["crv_sipm_inputs"]
+    padded = adapter(setup, capacity(photons=256))
+    _, errors = run(padded.charges, collection, timing, padded.assets, kq)
+    assert "crv_sipm_inputs" not in errors
+
+
+def test_sipm_input_compact_same_law_as_padded(setup):
+    """The compact input is another stream of the same law: over many keys the fired charges and their summed PE
+    agree with the padded input's within statistics."""
+    cap = capacity(photons=256)
+    padded, compact = adapter(setup, cap), adapter(setup, {**cap, "sipm_input": "compact", "sipm_inputs": 512})
+    collection, timing = inputs()
+    stats = {}
+    for name, model in (("padded", padded), ("compact", compact)):
+        fired, pe = [], []
+        for seed in range(24):
+            q, e = run(model.charges, collection, timing, model.assets, jax.random.key(1000 + seed))
+            assert not any(e.values()), e
+            m = np.asarray(q["mask"])
+            fired.append(m.sum()), pe.append(np.asarray(q["pe"])[m].sum())
+        stats[name] = np.array(fired, float), np.array(pe, float)
+    for i in (0, 1):
+        a, b = stats["padded"][i], stats["compact"][i]
+        err = np.sqrt(a.var(ddof=1) / len(a) + b.var(ddof=1) / len(b))
+        assert abs(a.mean() - b.mean()) < 4 * err + 1e-9, (i, a.mean(), b.mean(), err)
