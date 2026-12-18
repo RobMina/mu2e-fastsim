@@ -87,6 +87,15 @@ def test_route_pulses_equal_adapter_apply(setup):
     steps, timing = mixed()
     P = route.pulses(steps, timing, seed=7)
     assert route.stats["groups"] == 2 and route.stats["promoted"] == route.stats["regrown"] == 0
+    log = route.stats["compile_log"]
+    assert [e["rows"] for e in log] == [16] and route.stats["compiles"] == 1
+    assert route.stats["cache_hits"] == sum(e["cache_hit"] for e in log)
+    assert all(e["prepare_s"] >= 0 and e["compile_s"] > 0 for e in log)
+    prof = route.stats["profile"]
+    assert prof["runs"] == 2 and route.stats["groups_by_tier"] == {16: 2}
+    assert prof["put_bytes"] > 0 and prof["get_bytes"] > 0
+    assert min(prof[k] for k in ("pack_s", "put_s", "run_s", "get_s", "gather_s")) >= 0
+    assert route.stats["device_s"] == pytest.approx(prof["put_s"] + prof["run_s"] + prof["get_s"], rel=1e-9)
     assert len(P["ev"]) > 0 and set(np.unique(P["ev"])) <= set(range(6))
     assert_same(P, apply_pulses(route, steps, timing, 7, 16, caps))
 
@@ -99,6 +108,7 @@ def test_overflow_promotes_to_the_next_tier(setup):
     P = route.pulses(steps, timing, seed=7)
     assert route.stats["promoted"] == 2 and route.stats["regrown"] == 0
     assert route.stats["promoted_by"]["crv_substeps"] == 2 and route.stats["regrown_by"] == {}
+    assert route.stats["profile"]["runs"] == 4 and route.stats["groups_by_tier"] == {16: 2}
     assert_same(P, R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7))
 
 
@@ -112,6 +122,8 @@ def test_block_buffer_overflow_falls_back_to_the_shared_buffer(setup):
     P = route.pulses(steps, timing, seed=7)
     assert route.stats["regrown"] == 1 and "photon_blocks" not in route.tiers[16]
     assert route.stats["regrown_by"]["crv_photons"] == 1 and route.stats["promoted_by"] == {}
+    assert [e["rows"] for e in route.stats["compile_log"]] == [16, 16] and route.stats["compiles"] == 2
+    assert route.stats["profile"]["runs"] == 3 and route.stats["groups_by_tier"] == {16: 2}   # one rerun
     assert_same(P, R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7))
 
 
@@ -189,3 +201,63 @@ def test_clusters_match_the_numpy_finder(setup):
         assert table["nlayers"][row] == 4 and table["nhits"][row] >= 4
     none = route.clusters({c: v[:0] for c, v in P.items()})
     assert none.keys() == empty.keys() and len(none["ev"]) == 0
+
+
+def test_cache_hit_events_are_counted():
+    before = R._cache_hits[0]
+    R._on_event("/jax/some_other_event")
+    R._on_event(R.CACHE_HIT_EVENT, some_tag=1)
+    assert R._cache_hits[0] == before + 1
+
+
+def test_compile_cache_flag_turns_the_cache_on_before_anything_runs(monkeypatch, tmp_path):
+    from crvfastsim import compile_cache
+    from crvfastsim.deadtime import fastmc as FM
+    calls = []
+    monkeypatch.setattr(compile_cache, "enable", lambda d: calls.append(("enable", d)) or str(d))
+
+    def stop(path):
+        calls.append(("pools", path))
+        raise RuntimeError("stop here")
+    monkeypatch.setattr(FM, "_pools_from_manifest", stop)
+    args = ["--pools", str(tmp_path / "p.json"), "--tracks", str(tmp_path / "t.npz"), "--out", str(tmp_path / "o")]
+    with pytest.raises(RuntimeError, match="stop here"):
+        R.main([*args, "--compile-cache", str(tmp_path / "cache")])
+    assert calls == [("enable", str(tmp_path / "cache")), ("pools", tmp_path / "p.json")]
+    calls.clear()
+    with pytest.raises(RuntimeError, match="stop here"):
+        R.main(args)
+    assert calls == [("pools", tmp_path / "p.json")]
+
+
+AOT_PROBE = """
+import json, sys
+import jax, jax.numpy as jnp
+from crvfastsim import compile_cache
+from mixing import deadtime_resident as R
+compile_cache.enable(sys.argv[1])
+jax.monitoring.register_event_listener(R._on_event)
+x = jnp.arange(19.0)
+before = R._cache_hits[0]
+jax.jit(lambda v: jnp.cos(v) * 2.0 + v.sum()).lower(x).compile()
+print(json.dumps(R._cache_hits[0] - before))
+"""
+
+
+def test_an_ahead_of_time_compile_reads_the_persistent_cache(tmp_path):
+    """The route's AOT compile (lower().compile()) goes through the persistent cache: a second process reads the
+    first one's executable, and JAX reports the hit with the event the route counts (a guard against a renamed event
+    in a later JAX)."""
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(R.__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")])}
+    env.pop("JAX_COMPILATION_CACHE_DIR", None)
+    run = lambda: json.loads(subprocess.run(  # noqa: E731
+        [sys.executable, "-c", AOT_PROBE, str(tmp_path / "cache")], check=True, capture_output=True, text=True,
+        env=env, cwd=root).stdout.strip().splitlines()[-1])
+    first, second = run(), run()
+    assert first == 0 and second >= 1 and any((tmp_path / "cache").iterdir())

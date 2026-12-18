@@ -1,4 +1,10 @@
-"""Stock-style extracted CosmicCRY selection/projection and CosmicTimeOffset, opt-in on the host."""
+"""Stock-style extracted CosmicCRY selection/projection and CosmicTimeOffset, opt-in on the host.
+
+One deliberate difference from stock: a target crossing whose line meets no world face is dropped and counted
+(receipt outside_world_dropped, over every raw shower drawn), where CosmicCRY aborts the job. The extracted target box
+reaches below the world floor (target floor -5000 mm, world floor -3530 mm), so a shallow line can cross the target
+only below the floor; it never enters the world, so dropping it is exact. The rest of its shower is kept unchanged
+(cryjax.projection.project; device CRY does the same)."""
 from dataclasses import asdict, dataclass
 import hashlib
 from pathlib import Path
@@ -93,11 +99,12 @@ def _world_box(gdml, sha256, label):
     return digest, lower, upper
 
 
-def project(batch, config):
+def project(batch, config, *, outside=False):
     """Vectorised stock per-particle cut/map and per-raw-shower energy, before shower acceptance
-    (cryjax.projection.project in the Mu2e frame, as a DataFrame)."""
-    rows, sums = _projection.project(batch, config, AXES)
-    return pd.DataFrame(rows), sums
+    (cryjax.projection.project in the Mu2e frame, as a DataFrame); with outside=True, also the count of target
+    crossings dropped because their line meets no world face."""
+    rows, sums, n = _projection.project(batch, config, AXES, outside=True)
+    return (pd.DataFrame(rows), sums, n) if outside else (pd.DataFrame(rows), sums)
 
 
 class CosmicSource:
@@ -118,10 +125,12 @@ class CosmicSource:
         self.clocks = np.empty(0)
         self.overenergy_showers = 0
         self.accepted_from_overenergy = 0
+        self.outside_world = 0          # target crossings dropped because their line meets no world face
 
     def _fill(self):
         batch = self.source.next_showers(self.raw_batch)
-        selected, sums = project(batch, self.config)
+        selected, sums, outside = project(batch, self.config, outside=True)
+        self.outside_world += outside
         low = np.flatnonzero(sums < self.config.max_shower_mev)
         self.overenergy_showers += int(np.sum(sums >= self.config.max_shower_mev))
         if len(selected):
@@ -193,6 +202,7 @@ class CosmicSource:
                    "raw_showers_drawn": self.raw_offset, "buffered_accepted_events": len(self.clocks),
                    "overenergy_raw_showers_drawn": self.overenergy_showers,
                    "accumulated_particle_rows": self.accepted_from_overenergy,
+                   "outside_world_dropped": self.outside_world,
                    "stock_overenergy_accumulation": True, "cosmic_config": asdict(self.config),
                    "cosmic_time_offset": "one uniform float32 per accepted event; raw seconds retained numerically"}
         return result, subruns, receipt
