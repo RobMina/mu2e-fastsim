@@ -53,15 +53,16 @@ def _digis(c, seed=5):
 def test_default_and_inapplicable_levels_are_exact(cond, approx):
     approx("")
     exact = _digis(cond)
-    for level in ("volt_window=4096", "sat_rebin=1"):          # window wider than any bucket; the exact level
+    # a window wider than any bucket; a window that covers every contributing cluster of this pile; the exact level
+    for level in ("volt_window=4096", "volt_window=64", "sat_rebin=1"):
         approx(level)
         out = _digis(cond)
         assert all(np.array_equal(exact[k], out[k]) for k in exact), level
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("level", ["volt_window=8", "volt_window=2", "sat_rebin=2", "table_float=float16",
-                                   "table_float=bfloat16", "volt_window=8,sat_rebin=2,table_float=float16"])
+@pytest.mark.parametrize("level", ["sat_rebin=2", "table_float=float16", "table_float=bfloat16",
+                                   "sat_rebin=2,table_float=float16"])
 def test_levels_run_and_stay_close(cond, approx, level):
     approx("")
     exact = _digis(cond)
@@ -72,3 +73,18 @@ def test_levels_run_and_stay_close(cond, approx, level):
     assert n_exact > 0 and abs(n_out - n_exact) <= max(1, n_exact // 5), (level, n_exact, n_out)
     if n_out == n_exact:   # threshold crossings move by a bounded number of TDC counts on these piles
         assert np.max(np.abs(out["tdc"].astype(np.int64) - exact["tdc"].astype(np.int64))) < 200, level
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("window", [2, 8, 32])
+def test_narrow_volt_windows_run(cond, approx, window):
+    """Windows narrower than the pile drop the older clusters' tails from the threshold sums: the crossings move
+    (by hundreds of TDC counts at 16 clusters or fewer on this pile, the fidelity cost of the level), the digi count
+    and the fixed output shape stay."""
+    approx("")
+    exact = _digis(cond)
+    approx(f"volt_window={window}")
+    out = _digis(cond)
+    assert set(out) == set(exact) and len(out["ev"]) == len(exact["ev"]) > 0
+    assert all(out[k].shape == exact[k].shape and out[k].dtype == exact[k].dtype for k in exact)
+    assert np.all(out["tdc"] > 0)

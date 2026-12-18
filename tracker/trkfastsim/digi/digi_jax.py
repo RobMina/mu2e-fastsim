@@ -34,7 +34,9 @@ _BACKEND_SIZES = {"BATCH": (2048, 32), "WAVEFORM_CLUSTER_LANES": (262144, 2048),
 # "volt_window=8,sat_rebin=2,table_float=float16", or the `approx` argument of _electronics_parts:
 #   volt_window=K   single-time voltage sums (the threshold searches) and the 8-time peak search keep only the K latest
 #                   clusters before the earliest query (older pulses' tails are dropped); lattice sums (TOT, ADC,
-#                   saturation) stay exact; a call whose clusters do not fit the window runs exactly.
+#                   saturation) stay exact; a call whose clusters do not fit the window runs exactly. On chords of a
+#                   few tens of clusters K <= 16 moves the threshold crossings by hundreds of TDC counts; 64 covered
+#                   every contributing cluster of the test piles (bit-identical digis).
 #   sat_rebin=F     the saturation response is sampled F times more coarsely (F x fewer response steps).
 #   table_float=float16|bfloat16   response tables stored at that precision (products and sums unchanged).
 APPROX_ENV = "TRKFASTSIM_APPROX"
