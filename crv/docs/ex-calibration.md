@@ -211,3 +211,24 @@ with independent calibrations, and quantify residuals versus distance, layer and
 FEB/event-correlated noise or pulse contamination; estimate coverage with run/event blocks before expanding beyond EX,
 and propagate correlated calibration variations through sampled pulses and coincidence finding to event-level veto
 inefficiency. W5 remains a downstream forward regression, not a calibration-recovery gate.
+
+## Asimov forecast of the response calibration (K2)
+
+`crvfastsim.objective.k2_forecast` answers, before any fit, which response and calibration constants a cosmic track
+sample constrains and how strongly they couple to the alignment geometry. It reads only straight tracker lines
+(`x0, z0, t0, sx, sz` at y = 0) and a bias-scan layout, and builds the expected information at nominal values:
+
+- cosmic rows: every top-sector crossing through both broad faces gives one censored row per SiPM
+  (`hepsimlib.likelihood.censored_information`), evaluated with the expected-mode response on chords that are exact JAX
+  functions of the geometry (per-sector tracker pose and slope scales as in tmplfit, plus per-module translations);
+- parameters: per-module log attenuation and speed, a T1 far-end reflector term, widths and walk, per-sector threshold,
+  per-channel log efficiency and time offset, and the SiPM overvoltage law (per-channel breakdown and gain slope,
+  per-FEB cross-talk, dark-rate and afterpulse coefficients, global PDE p2);
+- scan rows: per channel and bias step, the dark-pulse charge and delay spectra (`hepsimlib.likelihood.spectra`),
+  binned Poisson information; per-channel nuisances are profiled by Schur complement (`hepsimlib.fit.fisher`).
+
+`python -m crvfastsim.objective.k2_forecast partial LINES.npz COUNTERS OUT.npz --detector-z0-mm Z0 --shard i --nshards n`
+computes one shard of the cosmic information; `combine REPORT.json OUT_*.npz [--alignment COV.json]` adds the shards,
+the scan block and an alignment covariance (tmplfit-joint layout, tau marginalised) and writes the Cramér-Rao errors,
+the weakest eigen-directions, block correlations and the joint-versus-sequential assessment of geometry and response
+(every |rho| < 0.3 and induced bias < 0.3 sigma for a sequential fit). Results on detector data are not kept here.
