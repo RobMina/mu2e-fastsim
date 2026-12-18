@@ -88,7 +88,7 @@ def geometry(dg, dtype):
     mlist = [materials.POLYSTYRENE, materials.get(dg.absorber_material), materials.get("G4_Al")]
     tabs = BL._tables(mlist)
     g = Geometry(bf, bid, cl[pad], hl[pad], np.where(bid >= 0, orient[pad], 0), np.asarray(dg.center, np.float64)[pad],
-                 np.asarray(dg.axes, np.float64)[fid], xf, xcode, RJ.tables(tabs),
+                 np.asarray(dg.axes, np.float64)[fid], xf, xcode, RJ.tables(tabs, BL._RANGE_CODE_OFFSET),
                  np.array([m.rho for m in mlist], np.float64), np.asarray(tabs[0][0]), np.asarray(tabs[0][1]))
     g = jax.tree_util.tree_map(jnp.asarray, g)
     _GEOMETRY.append((dg, np.dtype(dtype), g))

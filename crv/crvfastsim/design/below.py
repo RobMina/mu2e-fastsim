@@ -818,6 +818,9 @@ def _tables(mats):
     return [_range_table(m) for m in mats]
 
 
+_RANGE_CODE_OFFSET = 1e15   # per-material offset of _RangeTables' inverse search (stack_jax reproduces it)
+
+
 class _RangeTables:
     """CSDA range R(T) and its inverse for several materials at once (code per value); the stock tables share their
     T grid (transport._range_loss)."""
@@ -830,7 +833,7 @@ class _RangeTables:
         # monotone (Bethe below ~1 MeV is not: the lowest bins of a table may not rise), so R and T(R) invert
         self.rg = np.maximum.accumulate(np.stack([rg for _, rg in tabs]), axis=1)
         self.G = len(self.tg)
-        self.off = 1e15 * np.arange(len(tabs))
+        self.off = _RANGE_CODE_OFFSET * np.arange(len(tabs))
         self.flat = (self.rg + self.off[:, None]).ravel()
 
     def range(self, T, c):
@@ -1050,10 +1053,10 @@ def _sub_tracks(tv, rb, m_in_b, P_b, brow_b, frac, p_mid, P_g, m_gate, pos):
     stopped = ~reach_g
     # rows: certain bars in every sub-track of theirs, uncertain bars of group j in sub-tracks k >= j
     keep_b = P_b > REACH_EPS
-    start = np.zeros(len(bi), np.int64)
+    start = np.zeros(len(rb), np.int64)
     if unc_b.any():
         is_bar_ev = np.r_[np.ones(int(unc_b.sum()), bool), np.zeros(int(unc_g.sum()), bool)][oe]
-        jb = np.zeros(len(bi), np.int64)
+        jb = np.zeros(len(rb), np.int64)
         src = np.r_[np.flatnonzero(unc_b), np.full(int(unc_g.sum()), -1)][oe]
         jb[src[is_bar_ev]] = g_j[gid][is_bar_ev]
         start = np.where(unc_b, jb, 0)
