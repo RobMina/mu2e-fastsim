@@ -2,7 +2,8 @@
 test_expected_mode: the traced chord (exact geometry at nominal, Jacobian = finite differences in float64 and float32),
 the traced expected forward (equal to response.expected.ExpectedResponse on build_rows of the same steps; its local and
 broadcast-tangent derivatives = finite differences), and the shard -> combine -> report path (symmetric, positive
-semi-definite information, float32 close to float64, a JSON-ready report with the K6 assessment)."""
+semi-definite information, float32 close to float64, a JSON-ready report with the K6 assessment). The traced-forward
+and shard/report tests are @pytest.mark.slow (minutes of compilation on one core)."""
 import json
 
 import numpy as np
@@ -128,6 +129,7 @@ def chunk(setup):
     return dict(loc=loc, bar=bar, steps=steps, pdg=np.full(len(bar), 13), event=np.arange(len(bar)))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_traced_forward_equals_expected_response(setup, chunk, dtype):
     s, c = setup, chunk
@@ -161,6 +163,7 @@ def test_traced_forward_equals_expected_response(setup, chunk, dtype):
             assert np.all(np.isfinite(fd_q)) and nb > 0
 
 
+@pytest.mark.slow
 def test_traced_forward_local_derivatives(setup, chunk):
     """d (log PE, time) / d chord inputs: forward-mode tangents = central differences of the traced value."""
     s, c = setup, chunk
@@ -192,6 +195,7 @@ def partials(setup):
     return nom, out
 
 
+@pytest.mark.slow
 def test_cosmic_partial_information(partials):
     nom, out = partials
     pt = out["float64"]
@@ -213,6 +217,7 @@ def test_cosmic_partial_information(partials):
     np.testing.assert_allclose(d32[ok], d64[ok], rtol=2e-2)
 
 
+@pytest.mark.slow
 def test_combine_and_report(partials):
     nom, out = partials
     pt = out["float64"]
@@ -238,13 +243,14 @@ def test_combine_and_report(partials):
     assert rep2["crb_globals"]["EX.ay"] <= 0.1 * 1.001          # Sherman-Morrison: sigma^2 <= 1 / c
 
 
-def test_scale_partials(partials):
-    nom, out = partials
-    pt = out["float64"]
-    sc = K.scale_partials([pt], 3 * pt["n_lines"])[0]
+def test_scale_partials():
+    rng = np.random.default_rng(3)
+    pt = dict(H_gg=rng.normal(size=(4, 4)), H_gb=rng.normal(size=(2, 4, 3)), H_bb=rng.normal(size=(2, 3, 3)),
+              n_rows=40, n_crossings=10, n_lines=25, crossings_per_sector=dict(EX=6, T1=4, T2=0))
+    sc = K.scale_partials([pt], 75)[0]
     np.testing.assert_allclose(sc["H_gg"], 3 * pt["H_gg"])
     np.testing.assert_allclose(sc["H_bb"], 3 * pt["H_bb"])
-    assert sc["n_lines"] == 3 * pt["n_lines"] and sc["crossings_per_sector"]["EX"] == 3 * pt["crossings_per_sector"]["EX"]
+    assert sc["n_lines"] == 75 and sc["crossings_per_sector"] == dict(EX=18, T1=12, T2=0) and sc["scale"] == 3.0
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])

@@ -80,7 +80,8 @@
   "tests/test_transport_jax.py": 45,
   "tests/test_transport_msc_tail.py": 8,
   "tests/test_v1validity.py": 8,
-  "tests/test_world_loss_draw_order.py": 36
+  "tests/test_world_loss_draw_order.py": 36,
+  "tests/test_k2_forecast.py": 40
  },
  "umbrella@slow": {
   "tests/test_benchmarks_fastsim.py": 83,
@@ -168,7 +169,8 @@
   "tests/test_valhist_paired_shapes.py": 5,
   "tests/test_valhist_reco_detail.py": 14,
   "tests/test_waveform_onspill.py": 6,
-  "tests/test_world_loss_draw_order.py": 6
+  "tests/test_world_loss_draw_order.py": 6,
+  "tests/test_k2_forecast.py": 360
  },
  "beam": {
   "tests/test_boundaries.py": 17,
