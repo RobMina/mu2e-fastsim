@@ -1,5 +1,6 @@
 """DeviceChain wiring of the opt-in approximation tracker_hits=library (trkfastsim.digi.hitlib): the refused
 combinations and the registry level reaching the chain."""
+import numpy as np
 import pytest
 
 
