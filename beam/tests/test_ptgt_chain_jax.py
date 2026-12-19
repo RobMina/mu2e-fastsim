@@ -82,6 +82,7 @@ def test_refill_moves_emissions_into_dead_lanes():
     assert np.all(np.isfinite(np.asarray(L2.tau)[1::2]))                   # pions get a lifetime
 
 
+@pytest.mark.slow   # 5 min cold; float32 at the origin per PR: test_device_matches_host_on_synthetic_cascade
 def test_float32_target_far_from_origin_finishes(tmp_path):
     """Boundary steps keep moving in float32 when the target sits at Mu2e coordinates (the frame is shifted)."""
     bank = _bank(tmp_path, n_pim=2)
@@ -142,6 +143,7 @@ def test_deferral_keeps_the_sampled_outcome(tmp_path, pool, emit_cap):
     assert abs(mult - 5.0) < 4 * 4.0 / np.sqrt(cnt["inelastic"]), cnt
 
 
+@pytest.mark.pr_params("float64")   # the float32 case: slow
 @pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
 def test_device_matches_host_with_slab(tmp_path, dtype):
     """Synthetic cascade with a full-disk slab before the plane (absorption 1 - exp(-0.4) at normal incidence, loss
@@ -177,6 +179,7 @@ def test_device_matches_host_with_slab(tmp_path, dtype):
     assert np.allclose(rec["x"][:, 2], 800.0, atol=1e-2)
 
 
+@pytest.mark.pr_params("float64")   # the float32 case: slow
 @pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
 def test_device_locate_and_cascade_on_a_clad_rod(tmp_path, dtype):
     bank = _bank(tmp_path, n_pim=3)
@@ -200,6 +203,7 @@ def test_device_locate_and_cascade_on_a_clad_rod(tmp_path, dtype):
     assert nh > 1500 and abs(nd - nh) < 4 * np.sqrt(nh), (nh, nd)
 
 
+@pytest.mark.pr_params("float64")   # the float32 case: slow
 @pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
 def test_device_spheres_cylinders_match_host(tmp_path, dtype):
     """The RAL target (rod, hubs, hub balls, spokes): device locate / distances against the host."""
@@ -253,6 +257,7 @@ def test_device_cascade_on_the_ral_target(tmp_path, dtype):
     assert cnt["inelastic"] > 150
 
 
+@pytest.mark.pr_params("float64")   # the float32 case: slow
 @pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
 def test_device_many_segments_match_host(tmp_path, dtype):
     """A Hayman-like body: disjoint discs, a frustum, a hollow end ring and fins (segment axis vectorized)."""
@@ -286,6 +291,7 @@ def test_device_many_segments_match_host(tmp_path, dtype):
     assert np.mean(np.isclose(di[both], dh[both], rtol=1e-4, atol=1e-3)) > 0.999
 
 
+@pytest.mark.pr_params("float64")   # the float32 case: slow
 @pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
 def test_device_boxes_match_host(tmp_path, dtype):
     bank = _bank(tmp_path, n_pim=3)
@@ -322,6 +328,7 @@ def test_device_boxes_match_host(tmp_path, dtype):
     assert nh > 1500 and abs(nd - nh) < 4 * np.sqrt(nh), (nh, nd)
 
 
+@pytest.mark.pr_params("float64")   # the float32 case: slow
 @pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
 def test_tally_planes_record_without_changing_transport(tmp_path, dtype):
     """Recording-only planes: the record plane and counters are unchanged (no random numbers drawn), crossings in
@@ -368,6 +375,7 @@ def test_tally_planes_must_be_a_vacuum_step_apart():
         C.check_tally(env, C.Stepping().h_vac)
 
 
+@pytest.mark.pr_params("float64")   # the float32 case: slow
 @pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
 def test_target_heat_slices_device_matches_host(tmp_path, dtype):
     """Slice deposits (ionisation at step midpoints, stopped lanes, local deposit per interaction): the host's slice
@@ -412,6 +420,7 @@ def test_slice_masses_and_peak_heat():
         D.material_densities(["unobtainium"])
 
 
+@pytest.mark.pr_params("float64")   # the float32 case: slow
 @pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
 def test_device_rotated_boxes_match_host(tmp_path, dtype):
     """Stickman-like fins at 285, 165 and 45 degrees around a core: device and host locate, distances and the
