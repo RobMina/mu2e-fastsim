@@ -1,10 +1,10 @@
 """W8 (device digis -> trigger decisions): the approximations of the device trigger.
 
-tc_median, mva, strict_float and tc_slots have switches (trigger/device/approx.py); the others are listed with their stock alternative, the
+tc_median, mva, strict_float, tc_slots and tc_loops have switches (trigger/device/approx.py); the others are listed with their stock alternative, the
 stock replay (trigger/replay.py with the fast digis, paired by trigger/hybrid), which runs the stock trigger instead
 of the device one. Read by
 ``python3 -m trigger.device.run decide`` (--approx-preset, --approx, --approximations) and by
-``python3 -m mu2efastsim.bench trigger.device.bench:step`` (keywords tc_median, mva, strict_float, tc_slots;
+``python3 -m mu2efastsim.bench trigger.device.bench:step`` (keywords tc_median, mva, strict_float, tc_slots, tc_loops;
 trigger/device/approx.py sets them before the chain compiles); the record goes into the
 decide JSON and the bench report. The device precision (--precision) is not an approximation level here.
 """
@@ -50,6 +50,14 @@ WORKFLOW = Workflow(
             alternative=PORT, stock="TimeClusterFinder (no fixed capacity; 64x16 holds every event seen)",
             switch="trigger.device.timecluster.NCAND / NPEAK; bench step(tc_slots=); "
                    "run decide --approx tc_slots=32x12"),
+        Approximation(
+            "tc_loops", "time clusters: the prefilter, refinement and recovery loops, one hit removed or added per "
+            "iteration with the cluster updated in between (stock), every offending hit at once per iteration until "
+            "none is left (bulk), or one bulk iteration each (once)",
+            levels=("stock", "bulk", "once"), default="stock",
+            sets={"bulk": {"tc_loops": "bulk"}, "once": {"tc_loops": "once"}}, fast="once", fidelity="stock",
+            alternative=PORT, stock="TimeClusterFinder::refineCluster / recoverHits (the stock level)",
+            switch="trigger.device.timecluster.LOOPS; bench step(tc_loops=); run decide --approx tc_loops=bulk"),
     ),
     fixed={
         "compact_helix_fit": "compact device helix fit in place of RobustHelixFinder/AgnosticHelixFinder; " + REPLAY,

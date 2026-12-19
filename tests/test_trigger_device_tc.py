@@ -408,6 +408,57 @@ def test_exact_weighted_median_is_the_lower_weighted_median(precision):
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 @pytest.mark.pr_params("float64")
+def test_tc_loops_levels(precision, tmp_path, monkeypatch):
+    """LOOPS = "bulk" / "once" (approximation tc_loops): the full, pairs and compact paths give the same valid clusters
+    as each other at each level; most stock clusters stay valid and keep t0 within 5 ns and their member count within
+    two hits on the synthetic sample; every member of a valid cluster is a valid hit; another value is refused."""
+    jax = pytest.importorskip("jax")
+    from trigger.device import timecluster as TC
+    assert TC.LOOPS == "stock"
+    _, dnets = _nets(tmp_path)
+    m = {**TCF, "MinKeepHitMVA": 0.45, "MinAddHitMVA": 0.55}
+    ft = np.float64 if precision == "float64" else np.float32
+    evs = _events()
+    ph, cl = _arrays(evs, ft)
+    ss = [{**TC.settings(m, pitch=p), "order": True} for p in PITCHES]
+    jax.config.update("jax_enable_x64", precision == "float64")
+    E = len(evs)
+    cl = _cl_pack(cl)
+    res = {}
+    for lv in ("stock", "bulk", "once"):
+        monkeypatch.setattr(TC, "LOOPS", lv)
+        full = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi(p, ss, dnets[0], _cl_unpack(c),
+                                                                          dnets[1]))(ph, cl))
+        pairs = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi_pairs(p, ss, dnets[0], 2 * E,
+                                                                                 _cl_unpack(c), dnets[1]))(ph, cl))
+        cand = jax.jit(lambda p, c: TC.candidates(p, ss[0], _cl_unpack(c)))(ph, cl)
+        comp = jax.device_get(jax.jit(lambda c_: TC.refine_pairs(*c_, ss[0], dnets[0], E * 4, dnets[1]))(cand))
+        for e in range(E):
+            for j in range(len(ss)):
+                _same(_unpack(pairs[j], e, TC.ORDER_NONE), _unpack(full[j], e, TC.ORDER_NONE))
+            _same(_unpack(comp, e, TC.ORDER_NONE), _unpack(full[0], e, TC.ORDER_NONE))
+        res[lv] = full
+    for lv in ("bulk", "once"):
+        nboth = nkept = 0
+        dt0, dn = [], []
+        for a, b in zip(res["stock"], res[lv]):
+            va, vb = np.asarray(a["valid"]), np.asarray(b["valid"])
+            both = va & vb
+            nboth, nkept = nboth + int(both.sum()), nkept + int(va.sum())
+            dt0.append(np.abs(np.asarray(a["t0"])[both] - np.asarray(b["t0"])[both]))
+            ma, mb = np.asarray(a["order"]) < TC.ORDER_NONE, np.asarray(b["order"]) < TC.ORDER_NONE
+            dn.append(np.abs(ma.sum(-1) - mb.sum(-1))[both])
+            assert not np.any(mb & ~vb[..., None]), lv
+        dt0, dn = np.concatenate(dt0), np.concatenate(dn)
+        assert nkept >= 12 and nboth >= 0.5 * nkept, (lv, nboth, nkept)
+        assert np.mean(dt0 < 5.0) >= 0.5 and np.mean(dn <= 2) >= 0.5, (lv, np.sort(dt0), np.sort(dn))
+    monkeypatch.setattr(TC, "LOOPS", "twice")
+    with pytest.raises(ValueError):
+        TC._loops()
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.pr_params("float64")
 def test_tc_median_exact_level(precision, tmp_path, monkeypatch):
     """MEDIAN = "exact" (approximation tc_median): the exact median is traced only at that level (the default, p2,
     never calls it); the full, pairs and compact paths give the same valid clusters as each other; most of the
@@ -583,15 +634,17 @@ def test_approx_levels_set_and_refused_after_the_first_step(monkeypatch):
     import jax.numpy as jnp
     from trigger.device import approx, bench, helix, mva, timecluster as TC
     for mod, attr in ((TC, "MEDIAN"), (mva, "LEVEL"), (TC, "F64"), (helix, "F64"), (TC, "NCAND"), (TC, "NPEAK"),
-                      (TC, "NTC")):
+                      (TC, "NTC"), (TC, "LOOPS")):
         monkeypatch.setattr(mod, attr, getattr(mod, attr))
     monkeypatch.setattr(bench, "_STEPPED", [False])
     monkeypatch.setattr(bench, "_WARM", set())
     assert approx.current() == approx.DEFAULTS
-    approx.apply(mva="fast", strict_float="f32", tc_slots="32x12")
-    assert (mva.LEVEL, TC.F64, helix.F64, TC.NCAND, TC.NPEAK, TC.NTC) == ("fast", jnp.float32, jnp.float32, 32, 12, 12)
-    assert approx.current() == {**approx.DEFAULTS, "mva": "fast", "strict_float": "f32", "tc_slots": "32x12"}
-    for bad in ({"mva": "int8"}, {"tc_slots": "8x4"}, {"bogus": "x"}):
+    approx.apply(mva="fast", strict_float="f32", tc_slots="32x12", tc_loops="bulk")
+    assert (mva.LEVEL, TC.F64, helix.F64, TC.NCAND, TC.NPEAK, TC.NTC, TC.LOOPS) == (
+        "fast", jnp.float32, jnp.float32, 32, 12, 12, "bulk")
+    assert approx.current() == {**approx.DEFAULTS, "mva": "fast", "strict_float": "f32", "tc_slots": "32x12",
+                                "tc_loops": "bulk"}
+    for bad in ({"mva": "int8"}, {"tc_slots": "8x4"}, {"tc_loops": "twice"}, {"bogus": "x"}):
         with pytest.raises(ValueError):
             approx.apply(**bad)
     bench._set_approx({"mva": "tf32"})                  # before a step: the others go back to their defaults

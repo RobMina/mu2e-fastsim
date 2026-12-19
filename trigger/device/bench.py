@@ -16,7 +16,7 @@ TRIGGER_DEVICE_KALFIT=1 fits the KalSeeds on the device (LoopHelixFit port, kink
 TRIGGER_DEVICE_DELTAFINDER=1 runs the TrigFlagPH DeltaFinder port (off by default); TRIGGER_DEVICE_TZ=1 the
 TZClusterFinder port and TRIGGER_DEVICE_APR_HELIX=1 the exact AgnosticHelixFinder port (with TZ and DeltaFinder; needed
 for menus that set the Run 1A finder options).
-`step(data, tc_median="exact", mva="fast", strict_float="f32", tc_slots="32x12")` (the timer's `--approx NAME=LEVEL`)
+`step(data, tc_median="exact", mva="fast", strict_float="f32", tc_slots="32x12", tc_loops="bulk")` (the timer's `--approx NAME=LEVEL`)
 selects approximation levels (trigger/device/approx.py; defaults: the stock behaviour) before the first compile.
 `load(N)` reads the first N events' digis into host memory and packs them into dense event blocks (not timed).
 `load(N, seed=S)` (the timer's `--fresh-inputs`, called before every pass) takes the disjoint slice of events
@@ -210,10 +210,11 @@ def _set_median(level):
     _set_approx({"tc_median": level})
 
 
-def step(data, tc_median=None, mva=None, strict_float=None, tc_slots=None):
+def step(data, tc_median=None, mva=None, strict_float=None, tc_slots=None, tc_loops=None):
     ch, blocks = data
     # the timer passes an approximation's keyword only for a level other than its default (trigger/approximations.py)
-    _set_approx({"tc_median": tc_median, "mva": mva, "strict_float": strict_float, "tc_slots": tc_slots})
+    _set_approx({"tc_median": tc_median, "mva": mva, "strict_float": strict_float, "tc_slots": tc_slots,
+                 "tc_loops": tc_loops})
     _STEPPED[0] = True
     _warmup(ch, blocks)
     out = []
