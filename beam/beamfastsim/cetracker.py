@@ -357,6 +357,10 @@ class DeviceChain:
     checked against this geometry and field maps (refused otherwise); births outside the target envelope are
     refused. Everything downstream of the plane is unchanged; the transport result's "cechain" is None and "entry"
     holds the draw (exit flags and donor levels).
+    hit_library (opt-in approximation tracker_hits=library): None (default: tracker transport, albedo and the
+        digitiser), or a trkfastsim.digi.hitlib library file: each event's digis and nrow drawn whole from the
+        nearest default-chain training track and moved by the tracker's rotational symmetry and the entry-time
+        difference (no tracker steps; no event_timing).
 
     Births taken from a primary dts (e.g. CeEndpoint) are conditioned on Geant4's own transport of them passing the
     dts PrimaryFilter; this chain transports them afresh, so some of them fail it here (an entry with few or no step
@@ -364,13 +368,14 @@ class DeviceChain:
     both arms: `nrow_dts` with `dts_keep` (with the calorimeter's visible energy where there is one)."""
 
     entry = None                                   # entrylib draw tables (set by __init__ with entry_library)
+    hits = None                                    # hitlib draw tables (set by __init__ with hit_library)
 
     def __init__(self, offline_root, maps, gdml, geom="Offline/Mu2eG4/geom/geom_2021_PhaseI_v03.txt",
                  response=None, digi_cond=None, dtype="float64", origin=ORIGIN, chord_mm=10.0, lanes=None,
                  ce_unroll=True, ce_shrink=2, digi_chunk=8000, resident_digis=True, complete_outer_wall=False,
                  albedo="default", albedo_species="all", albedo_max_chords=8192, deltas=None, response_config=None,
                  response_cuts=None, nrow_library=None, track_observables="quality", digi_electronics="default",
-                 eloss_rounds=32, lane_floor=None, entry_library=None):
+                 eloss_rounds=32, lane_floor=None, entry_library=None, hit_library=None):
         if track_observables not in ("quality", "fit"):
             raise ValueError("track_observables: 'quality' or 'fit'")
         self.track_observables = track_observables
@@ -378,6 +383,9 @@ class DeviceChain:
                                        or not isinstance(lane_floor, (int, np.integer))
                                        or lane_floor < 1 or lane_floor & (lane_floor - 1)):
             raise ValueError(f"lane_floor must be None or a power of two, not {lane_floor!r}")
+        if hit_library is not None and (nrow_library is not None or deltas is not None or response is None):
+            raise ValueError("hit_library (drawn digis and rows) replaces the tracker transport and nrow_library: it "
+                             "takes no nrow_library or deltas, and needs a response")
         if nrow_library is not None and (deltas is not None or response is None):
             raise ValueError("nrow_library (sampled rows) has no tracker steps and feeds only the response: it takes "
                              "no deltas, and needs a response")
@@ -438,6 +446,11 @@ class DeviceChain:
             from trkfastsim.recoresp import nrow as NR
             self.nrow = NR.to_device(NR.load(nrow_library), self.dt)
             self._nrow_sample = jax.jit(NR.sample)
+        self.hits = None                           # trkfastsim.digi.hitlib: drawn digis and rows (None: transported)
+        if hit_library is not None:
+            from trkfastsim.digi import hitlib as HL
+            self.hits = HL.to_device(HL.load(hit_library), self.dt)
+            self._hit_sample = jax.jit(HL.sample)
         self.entry = None                          # beamfastsim.entrylib: drawn CE-chain transport (None: transported)
         if entry_library is not None:
             from . import entrylib as EL
@@ -478,8 +491,8 @@ class DeviceChain:
             x, u, p, t0 = (np.asarray(v, float) for v in births)
         key = jax.random.PRNGKey(seed)
         if positron:
-            if self.nrow is not None:
-                raise ValueError("positron leg: nrow_library (sampled rows) has no tracker steps")
+            if self.nrow is not None or self.hits is not None:
+                raise ValueError("positron leg: nrow_library / hit_library have no tracker steps")
             key = jax.random.fold_in(key, POSITRON_STREAM)
         tic = time.perf_counter()
         entry = None
@@ -498,6 +511,11 @@ class DeviceChain:
         un = ue / jnp.linalg.norm(ue, axis=1, keepdims=True)
         pe = un * pm[:, None]
         tic = time.perf_counter()
+        if self.hits is not None:                  # drawn digis and rows: no tracker transport (tracker_hits=library)
+            draw = self._hit_sample(self.hits, jax.random.fold_in(key, 8), has, xe, pe, te)
+            return dict(cechain=r, entry=entry, has_entry=has, x=xe, p=pe, t=te, tracker=None, nrow=draw["nrow"],
+                        nrow_dts=None, hits=draw,
+                        timing=dict(cechain_s=round(t_ce, 3), tracker_s=round(time.perf_counter() - tic, 3)))
         if self.nrow is not None:                  # sampled rows: no tracker transport (tracker_rows=sampled)
             nrow = self._nrow_sample(self.nrow, jax.random.fold_in(key, 6), has, xe, pe)
             return dict(cechain=r, entry=entry, has_entry=has, x=xe, p=pe, t=te, tracker=None, nrow=nrow,
@@ -706,7 +724,12 @@ class DeviceChain:
         if digis and self.cond is not None and self.nrow is not None:
             raise ValueError("nrow_library (sampled rows) has no tracker steps to digitise: call with digis=False")
         res = self.transport(births, seed) if positrons is None else self.transport_pair(births, positrons, seed)
-        if digis and self.cond is not None:
+        if digis and self.cond is not None and self.hits is not None:
+            if event_timing is not None:
+                raise ValueError("hit_library digis: event_timing is not supported (entry-time transfer only)")
+            from trkfastsim.digi import hitlib as HL
+            res["digis"] = HL.transfer(self.hits, res["hits"], HL.cond_scalars(self.cond))
+        elif digis and self.cond is not None:
             res["digis"] = self.digitize(res, seed, event_timing)
         if self.resp is not None:
             res["track"] = self.observables(res, seed)
@@ -770,7 +793,8 @@ def run_batches(births, seed, *, positrons=None, batch=None, **chain_kw):
     dt = np.dtype(chain_kw.get("dtype", "float64")).name
     if batch is None:
         sizes = PAIRS_PER_CALL if positrons is not None else \
-            SAMPLED_BIRTHS_PER_CALL if chain_kw.get("nrow_library") is not None else BIRTHS_PER_CALL
+            SAMPLED_BIRTHS_PER_CALL if (chain_kw.get("nrow_library") is not None
+                                        or chain_kw.get("hit_library") is not None) else BIRTHS_PER_CALL
         batch = sizes[dt]
     batch = int(batch)
     if batch <= 0:
