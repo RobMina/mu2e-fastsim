@@ -17,8 +17,6 @@ default), every chain makes the same calls as before this module existed.
 import inspect
 import os
 
-from hepsimkernels import mucorr_jax as _MJ
-
 ON = os.environ.get("MU2EFS_MUON_CORRECTIONS", "0") == "1"
 
 
@@ -29,12 +27,18 @@ def flag():
 
 def plan(mat):
     """corrections= for calls on one material's MatConsts: its plan when ON, else None (off)."""
-    return _MJ.plan(mat) if ON else None
+    if not ON:
+        return None
+    from hepsimkernels import mucorr_jax   # JAX only when on (host-only installs import this module too)
+    return mucorr_jax.plan(mat)
 
 
 def stacked(mats):
     """The plans of mats on a material axis (mucorr_jax.stack) for per-lane materials when ON, else None (off)."""
-    return _MJ.stack([_MJ.plan(m) for m in mats]) if ON else None
+    if not ON:
+        return None
+    from hepsimkernels import mucorr_jax
+    return mucorr_jax.stack([mucorr_jax.plan(m) for m in mats])
 
 
 def supports(fn, name="corrections"):
