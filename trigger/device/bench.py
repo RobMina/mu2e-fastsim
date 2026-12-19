@@ -108,6 +108,8 @@ def load(n, seed=None):
     hmin = int(os.environ.get("TRIGGER_DEVICE_HMIN", _cpu().get("hmin", 64)))
     skip = 0 if seed is None else seed * n           # events of the dumps (in order) before this slice
     tiered = _blocks() == "tiered" and _order() == "hits"
+    if not tiered and os.environ.get("TRIGGER_DEVICE_BLOCKS") == "tiered":
+        raise ValueError("TRIGGER_DEVICE_BLOCKS=tiered needs TRIGGER_DEVICE_ORDER=hits")
     blocks, left, pool = [], n, []
     for d in dumps:
         if left <= 0:
@@ -155,15 +157,17 @@ def _blocks():
 
 def _tiered(pool, hmin):
     """The files' events (in file order, concatenated) blocked by run.tiered_batches (TRIGGER_DEVICE_HITBUDGET padded
-    hit slots per block, default 2^18; blocks of 128 to TRIGGER_DEVICE_EMAX events, default 8192)."""
+    hit slots per block, default 2^18; blocks of min(128, EMAX) to TRIGGER_DEVICE_EMAX events, a power of two, default
+    8192)."""
     keys = [k for ks, _ in pool for k in ks]
     ev = {}
     for k in pool[0][1]:
         vs = [e[k] for _, e in pool]
         ev[k] = [x for v in vs for x in v] if isinstance(vs[0], list) else np.concatenate([np.asarray(v) for v in vs])
+    emax = int(os.environ.get("TRIGGER_DEVICE_EMAX", 8192))
     out = Pass((nb, b, rows) for rows, nb, b in run.tiered_batches(
-        keys, ev, budget=int(os.environ.get("TRIGGER_DEVICE_HITBUDGET", 1 << 18)), hmin=hmin,
-        emax=int(os.environ.get("TRIGGER_DEVICE_EMAX", 8192))))
+        keys, ev, budget=int(os.environ.get("TRIGGER_DEVICE_HITBUDGET", 1 << 18)), hmin=hmin, emin=min(128, emax),
+        emax=emax))
     out.files = tuple(len(ks) for ks, _ in pool)
     return out
 
