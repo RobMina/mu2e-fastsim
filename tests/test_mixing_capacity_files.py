@@ -115,8 +115,9 @@ def test_capacity_file_contract(path):
     assert all(type(v) is int and v > 0 for v in crv.values())
     expected = {"waveform": "scatter", "digi_starts": "rows", "pulse_scan": "bounded"}
     if path.name in ("run1a_mix1bb_batch256.json", "run1a_mix1bb_batch256_cpu.json",   # W6 defaults: thermal on hit
-                     "run1a_mix1bb_batch256_neutrals.json",                             # counters (and the opt-in
-                     "run1a_mix1bb_batch256_premix.json"):                              # files)
+                     "run1a_mix1bb_batch256_neutrals.json", "run1a_mix1bb_batch256_allreuse.json",  # counters (and
+                     "run1a_mix1bb_batch512.json", "run1a_mix1bb_batch1024.json",       # the opt-in files)
+                     "run1a_mix1bb_batch256_premix.json", "run1a_mix1bb_batch512_premix.json"):
         expected["thermal_counters"] = "hit"
     assert options == expected
 
@@ -146,5 +147,5 @@ def test_batch256_premix_is_the_default_without_reuse_plus_premix():
     block = premix["response"].pop("premix")
     default["response"].pop("tracker_reuse")
     assert premix == default
-    assert block["events_per_shift"] == 10000 and "first estimates" in block["sizing"]
+    assert block["events_per_shift"] == 10000 and "measured" in block["sizing"]
     assert block["coincidences"] == "recompute" and block["readall"] == "compute"

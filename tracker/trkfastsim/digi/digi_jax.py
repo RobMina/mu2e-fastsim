@@ -261,14 +261,23 @@ def _saturation_rows(batch, saturation_rows=None):
     return batch if saturation_rows == "auto" and not df.SINGLE else 2 * batch
 
 
+def _electronics_kernel(c, cap, pair_cap, batch, entries=None, saturation_rows=None, approx=None):
+    """_electronics_kernel_cached at the approximation levels of approx (None: TRKFASTSIM_APPROX, read at each call),
+    which are part of the cache key."""
+    return _electronics_kernel_cached(c, cap, pair_cap, batch, entries, saturation_rows, approx_key(approx))
+
+
 @lru_cache(maxsize=32)
-def _electronics_kernel(c, cap, pair_cap, batch, entries=None, saturation_rows=None):
+def _electronics_kernel_cached(c, cap, pair_cap, batch, entries=None, saturation_rows=None, approx=()):
     """entries: None digitises pair by pair over every lane (default); an int digitises the flat list of present
     (straw, pair) entries, at most `entries` per call, with the same keys and arithmetic. Saturated ends are
     compacted into chunks of 2 * batch rows, the loop's lane count; saturation_rows="auto" uses batch rows in float64,
     where they were measured bit-identical over full passes (in float32 they drift by roundoff, so 2 * batch stays).
     An entry overflow is flagged in entry_overflow, never truncated."""
-    return _electronics_parts(c, cap, pair_cap, batch, entries, saturation_rows).run
+    return _electronics_parts(c, cap, pair_cap, batch, entries, saturation_rows, approx=approx).run
+
+
+_electronics_kernel.cache_clear = _electronics_kernel_cached.cache_clear
 
 
 def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=None, saturation_pool=False,
