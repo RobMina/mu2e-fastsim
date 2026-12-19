@@ -333,6 +333,39 @@ def test_module_gauge_transform():
             T[gi[d], list(np.flatnonzero(keep)).index(gi[o])] = -1.0
     np.testing.assert_allclose(Hr, T.T @ H @ T, rtol=1e-12, atol=1e-10)
     np.testing.assert_allclose(Hbr, np.einsum("dr,bdk->brk", T, Hb), rtol=1e-12, atol=1e-10)
+    # roundoff-level information (diagonal 1e-16 of the others') is treated as none: out of the gauge
+    A2 = A.copy()
+    A2[:, gi["EX2.dlength"]] *= 1e-8
+    _, _, keep2, dep2 = K.module_gauge(A2.T @ A2, Hb, names)
+    assert keep2[gi["EX2.dlength"]] and "EX2.dlength" not in dep2
+    assert dep2["EX3.dlength"] == ["EX0.dlength", "EX1.dlength"]
+
+
+def test_module_gauge_report_edge_cases():
+    """A sector-axis with one crossed module: that module is fixed by the gauge (NaN error, listed in gauge_fixed, not
+    null) and the uncrossed one is fixed for lack of information. K6 tests the gauge-eliminated modules too, with
+    the error of minus the sum of the others."""
+    nom = K.Nominal()
+    pt, J = _gauge_partial(big=3.0)
+    gi = {n: i for i, n in enumerate(pt["names"])}
+    J[:, gi["T21.dwidth"]] = 0.0
+    pt["H_gg"] = J.T @ J
+    rep = K.report(K.combine([pt], nom), [pt], nom, n_weak=2)
+    json.dumps(rep, default=float)
+    assert rep["gauge_fixed"] == ["T20.dwidth"] and rep["module_gauge"]["T20.dwidth"] == "0"
+    assert np.isnan(rep["crb_globals"]["T20.dwidth"])
+    assert "T20.dwidth" not in rep["null_parameters"] and "T21.dwidth" in rep["fixed_no_information"]
+    k6 = rep["k6"]
+    per = {r["geometry"]: r for r in k6["per_geometry"]}
+    rho = {r["geometry"]: r for r in k6["rho_per_geometry"]}
+    deps = [d for d, o in rep["module_gauge"].items() if o != "0"]
+    assert len(deps) == 8 and all(d in per and d in rho for d in deps)
+    assert "T20.dwidth" not in per
+    for d in deps:
+        np.testing.assert_allclose(per[d]["sigma_joint"], rep["crb_globals"][d], rtol=1e-4, err_msg=d)
+        assert per[d]["sigma_sequential"] <= per[d]["sigma_joint"] * (1 + 1e-9)
+        assert per[d]["max_bias_sigma"] <= k6["max_bias_sigma"] and rho[d]["max_abs_rho"] <= k6["max_abs_rho"]
+    assert k6["sequential"] == (k6["max_abs_rho"] < 0.3 and k6["max_bias_sigma"] < 0.3)
 
 
 def test_scale_partials():
