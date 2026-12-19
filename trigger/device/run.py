@@ -101,33 +101,42 @@ def batches(keys, ev, size, hmin=64):
         yield lo, len(sub["sid"]), _pack_block(keys[sl], sub, size, hmin)
 
 
-def _pow2(n):
-    return 1 << max(int(n) - 1, 0).bit_length()
+def tier_events(H, budget=1 << 18, emin=128, emax=8192):
+    """Events per block of hit axis H in tiered blocks: the largest power of two with E x H <= budget, within [emin,
+    emax]."""
+    room = int(budget) // int(H)
+    return min(emax, max(emin, 1 << (room.bit_length() - 1) if room >= 1 else emin))
+
+
+def tiered_shapes(hmax, budget=1 << 18, hmin=64, emin=128, emax=8192):
+    """Every block shape (E, H) tiered_batches gives for events of at most hmax digis: one per hit tier."""
+    out, H = [], bucket(1, hmin)
+    while H <= bucket(max(int(hmax), 1), hmin):
+        out.append((tier_events(H, budget, emin, emax), H))
+        H *= 2
+    return out
 
 
 def tiered_batches(keys, ev, budget=1 << 18, hmin=64, emin=128, emax=8192):
-    """Blocks sized by their hit axis, over the events in digi-count order (hit_order): each block holds as many of the
-    next events as fit E x H <= `budget` padded hit slots (E a power of two in [emin, emax], H the power-of-two hit axis
-    of its largest event), so the many small events go in a few wide blocks and the few large ones in narrow blocks.
-    Yields (rows, n, block) as `sorted_batches`: every event's result is the same (each event is computed on its own
-    hits; only the padding differs); put results back with `unsort`. emin and emax are powers of two, 1 <= emin <= emax
-    (so E stays a power of two in [emin, emax] whatever the halving and the last block's padding)."""
+    """Blocks by hit tier, over the events in digi-count order (hit_order): the events whose own hit axis is H (the
+    power-of-two bucket of their digi count, at least hmin) go in blocks of tier_events(H) events (the largest power
+    of two with E x H <= `budget`, within [emin, emax]); a tier's last block is padded to the same E. So the many small
+    events go in a few wide blocks, the few large ones in narrow blocks, and every pass has the same shapes, one per
+    tier (tiered_shapes), whatever its events. Yields (rows, n, block) as `sorted_batches`: every event's result is the
+    same (each event is computed on its own hits; only the padding differs); put results back with `unsort`. emin and
+    emax are powers of two, 1 <= emin <= emax."""
     pow2 = lambda x: int(x) >= 1 and int(x) & (int(x) - 1) == 0
     if not (pow2(emin) and pow2(emax) and emin <= emax and budget >= 1):
         raise ValueError(f"tiered_batches: emin and emax must be powers of two with 1 <= emin <= emax and budget >= 1, "
                          f"not emin={emin}, emax={emax}, budget={budget}")
     order = hit_order(ev)
     cnt = np.array([len(s) for s in ev["sid"]], np.int64)[order]
+    tier = np.array([bucket(max(int(c), 1), hmin) for c in cnt], np.int64)
     N, i = len(order), 0
     while i < N:
-        E = min(emax, max(emin, _pow2(N - i)))
-        while True:
-            H = bucket(max(int(cnt[min(i + E, N) - 1]), 1), hmin)
-            if E * H <= budget or E <= emin:
-                break
-            E //= 2
-        take = min(E, N - i)
-        E = max(emin, _pow2(take)) if take < E else E
+        H = int(tier[i])
+        E = tier_events(H, budget, emin, emax)
+        take = int(min(E, np.searchsorted(tier, H, side="right") - i))
         rows = order[i:i + take]
         sub = {k: ([v[j] for j in rows] if isinstance(v, list) else np.asarray(v)[rows]) for k, v in ev.items()}
         yield rows, take, _pack_block([keys[j] for j in rows], sub, E, hmin, nh=H)

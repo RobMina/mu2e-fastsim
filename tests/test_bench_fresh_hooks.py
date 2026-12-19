@@ -208,8 +208,9 @@ def test_trigger_hit_order_gives_the_input_order_results(monkeypatch):
 
 
 def test_trigger_tiered_batches_cover_every_event_within_the_budget():
-    """run.tiered_batches: every event once, in digi-count order; each block a power of two of events (emin to emax)
-    with E x H within the hit budget unless it is already emin; each event's hits packed as in its own block."""
+    """run.tiered_batches: every event once, in digi-count order; each block holds the events of one hit tier H (their
+    own power-of-two hit axis) in tier_events(H) events (a power of two, emin to emax, E x H within the hit budget
+    unless it is already emin), so its shapes are tiered_shapes'; each event's hits packed as in its own block."""
     from trigger.device import run
     rng = np.random.default_rng(11)
     sizes = np.concatenate([rng.integers(0, 60, 900), rng.integers(60, 700, 40)])
@@ -225,10 +226,16 @@ def test_trigger_tiered_batches_cover_every_event_within_the_budget():
         E, H = b["valid"].shape
         assert nb == len(r) <= E and E & (E - 1) == 0 and 8 <= E <= 512 and H & (H - 1) == 0 and H >= 16
         assert E * H <= 1 << 14 or E == 8
+        assert E == run.tier_events(H, 1 << 14, 8, 512) and all(max(16, 1 << (max(sizes[i], 1) - 1).bit_length()) == H
+                                                                 for i in r)
         assert b["event"][:nb].tolist() == r.tolist() and not b["valid_event"][nb:].any()
         assert b["valid"].sum(axis=1)[:nb].tolist() == [sizes[i] for i in r]
         for j, i in enumerate(r[:5]):
             np.testing.assert_array_equal(b["sid"][j, :sizes[i]], ev["sid"][i])
+    shapes = {b["valid"].shape for _, _, b in got}
+    assert shapes <= set(run.tiered_shapes(max(sizes), budget=1 << 14, hmin=16, emin=8, emax=512))
+    assert run.tiered_shapes(700, budget=1 << 14, hmin=16, emin=8, emax=512) == [
+        (512, 16), (512, 32), (256, 64), (128, 128), (64, 256), (32, 512), (16, 1024)]
     for bad in ({"emin": 0}, {"emin": 6}, {"emax": 6000}, {"emin": 64, "emax": 32}, {"budget": 0}):
         with pytest.raises(ValueError):
             next(run.tiered_batches(keys, ev, **{"budget": 1 << 14, "hmin": 16, "emin": 8, "emax": 512, **bad}))
@@ -273,6 +280,22 @@ def test_trigger_tiered_pass_gives_the_per_file_results(monkeypatch):
         np.testing.assert_array_equal(r["p"], sizes * 100000 + np.array([k[2] for k in keys]))
         for k in r:
             np.testing.assert_array_equal(g[k], r[k])
+    assert set(shapes) <= set(tiered.shapes) and len(tiered.shapes) == 7     # hit tiers 16 .. 1024
+
+    class Warm(Fake):                                              # the first pass compiles the tiers it lacks
+        compact = False
+        seen = []
+
+        def decide_packed(self, b):
+            assert not b["valid_event"].any() and all(v.shape[0] == b["valid"].shape[0] for v in b.values())
+            self.seen.append(b["valid"].shape)
+            return Fake.decide_packed(self, b)
+    monkeypatch.setattr(bench, "_WARM", set())
+    w = Warm()
+    bench._warmup(w, [tiered])
+    assert sorted(w.seen) == sorted(set(tiered.shapes) - set(shapes))
+    bench._warmup(w, [tiered])
+    assert len(w.seen) == len(set(tiered.shapes) - set(shapes))   # once per chain and shape
     monkeypatch.delenv("TRIGGER_DEVICE_BLOCKS", raising=False)
     for cpu, mode in ((True, "fixed"), (False, "tiered")):       # default: tiered on a GPU, fixed on a CPU
         monkeypatch.setattr(run, "on_cpu", lambda cpu=cpu: cpu)
