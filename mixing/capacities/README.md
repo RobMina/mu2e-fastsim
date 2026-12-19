@@ -106,7 +106,8 @@ NeutralsFlash pools at the stock intensity law.
   a census; the other sizes are the NeutralsFlash file's (smaller demands fit).
 - **`run1a_mix1bb_batch512.json`, `run1a_mix1bb_batch1024.json`** (opt-in, under test): the batch-256 default with the
   per-batch buffers (rows; tracker and reuse `compute` steps, clusters, straws and end-tier counts; reused `straws`;
-  CRV substeps, photons, thermal, cross-talk, charge clusters, digis and waveforms) times 2 and 4, not from a census.
+  CRV substeps, photons, thermal, cross-talk, charge clusters, digis and waveforms; output `tracker_rows`) times 2 and
+  4, not from a census.
   Per-event, per-launch and per-setup-batch sizes (`max_donors`, cluster widths, `electronics_batch`, the reuse
   `precompute`, the CRV coincidence tiers) are unchanged.
 
