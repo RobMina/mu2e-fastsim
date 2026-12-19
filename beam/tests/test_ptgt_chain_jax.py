@@ -82,7 +82,7 @@ def test_refill_moves_emissions_into_dead_lanes():
     assert np.all(np.isfinite(np.asarray(L2.tau)[1::2]))                   # pions get a lifetime
 
 
-@pytest.mark.slow   # 5 min cold; float32 per PR: test_device_matches_host_on_synthetic_cascade
+@pytest.mark.slow   # 5 min cold; float32 at the origin per PR: test_device_matches_host_on_synthetic_cascade
 def test_float32_target_far_from_origin_finishes(tmp_path):
     """Boundary steps keep moving in float32 when the target sits at Mu2e coordinates (the frame is shifted)."""
     bank = _bank(tmp_path, n_pim=2)

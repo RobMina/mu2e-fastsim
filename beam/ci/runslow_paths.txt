@@ -6,4 +6,6 @@
 ^beamfastsim/(cechain|cechain_jax|flash_navigator_jax|tsdevice|ptgt_chain_jax|ptgt_device)\.py$
 # the TS device test file holds @pytest.mark.slow tests (lane layout, float32 energy-loss option)
 ^tests/test_tsdevice\.py$
+# the production-target and CE device test files hold slow float32 cases (the float64 cases run per PR)
+^tests/test_(ptgt_chain|cechain)_jax\.py$
 ^ci/runslow
