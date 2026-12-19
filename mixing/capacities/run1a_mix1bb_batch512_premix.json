@@ -103,7 +103,7 @@
     "long_steps": 128,
     "clusters_per_long_step": 1124,
     "drift_clusters": 1310720,
-    "straws": 28672,
+    "straws": 32768,
     "clusters_per_end": 24,
     "end_tiers": [
      [
@@ -154,7 +154,7 @@
     "digis": 1024,
     "reco_waveforms": 1024
    },
-   "sizing": "the batch-256 premix sizes doubled (measured: the maxima of 30 batches of 256 (three seeds, warm passes) times about 1.3-1.6: copy_rows 162,980, touched_straws 12,174, crv_copy 7,590 digis and 7,912 pulses, compute straws 10,712, end tiers 5,551 / 2,459 / 82 / 1 / 0 straws, flat_clusters 170,334, drift_clusters 469,803, minion_steps 9,368, long_steps 9, digit entries 0.665 per straw; no touched FEB, so crv_compute stays a first estimate for a few touched FEBs per batch)"
+   "sizing": "the batch-256 premix sizes doubled (measured: the maxima of 30 batches of 256 (three seeds, warm passes) times about 1.3-1.6 (compute straws rounded up to a multiple of electronics_batch): copy_rows 162,980, touched_straws 12,174, crv_copy 7,590 digis and 7,912 pulses, compute straws 10,712, end tiers 5,551 / 2,459 / 82 / 1 / 0 straws, flat_clusters 170,334, drift_clusters 469,803, minion_steps 9,368, long_steps 9, digit entries 0.665 per straw; no touched FEB, so crv_compute stays a first estimate for a few touched FEBs per batch)"
   },
   "output": {
    "tracker_rows": 458752
