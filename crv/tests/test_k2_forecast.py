@@ -243,6 +243,98 @@ def test_combine_and_report(partials):
     assert rep2["crb_globals"]["EX.ay"] <= 0.1 * 1.001          # Sherman-Morrison: sigma^2 <= 1 / c
 
 
+def _gauge_partial(big, seed=5, n_rows=900):
+    """A synthetic cosmic partial: each row sees one module translation together with its sector translation (the
+    exact gauge degeneracy), the rotations and response terms at random, and e_x with a lever arm ``big`` (the slope
+    scales are dimensionless, so their information is many orders above that of a translation in mm)."""
+    rng = np.random.default_rng(seed)
+    febs = np.array([0])
+    names = K.global_names(febs)
+    gi = {n: i for i, n in enumerate(names)}
+    P = len(names)
+    axis = dict(dthick="ay", dwidth="az", dlength="ax")
+    J = np.zeros((n_rows, P))
+    resp = [i for i, n in enumerate(names) if n.endswith(("log_atten", "log_speed", "log_reflector", "threshold"))
+            or n in ("log_sigma_log_pe", "excess_noise", "log_sigma_time", "walk")]
+    for r in range(n_rows):
+        mod = K.TOP_MODULES[rng.integers(len(K.TOP_MODULES))]
+        dof = K.MODULE_DOF[rng.integers(3)]
+        c = rng.normal(1.0, 0.3)
+        J[r, gi[f"{mod}.{dof}"]] = c
+        J[r, gi[f"{mod[:2]}.{axis[dof]}"]] = c
+        for p_ in ("wx", "wy", "wz"):
+            J[r, gi[f"{mod[:2]}.{p_}"]] = rng.normal()
+        J[r, gi["e_x"]] = big * rng.normal()
+        J[r, gi["e_z"]] = rng.normal()
+        J[r, resp] = rng.normal(size=len(resp))
+    pt = dict(names=names, febs=febs.tolist(), H_gg=J.T @ J, channels=np.array([0, 1]),
+              H_gb=np.zeros((2, P, 3)), H_bb=np.tile(np.diag([1.0, 1.0, 0.0]), (2, 1, 1)), n_rows=n_rows,
+              n_crossings=n_rows, n_lines=n_rows, crossings_per_sector=dict(EX=n_rows, T1=0, T2=0),
+              feb_of_channel=np.zeros(8, int), sector_of_channel=np.array(["EX"] * 8))
+    return pt, J
+
+
+def test_module_gauge_keeps_relative_translations():
+    """The module gauge is exact: relative module translations keep their information next to a slope scale whose
+    information is ~1e10 times larger (with the former penalty gauge they fell on the numerical null space), and the
+    errors equal the constrained inverse Z (Z^T H Z)^-1 Z^T on the sum-zero subspace (computed independently)."""
+    nom = K.Nominal()
+    pt, J = _gauge_partial(big=1e5)
+    comb = K.combine([pt], nom)
+    rep = K.report(comb, [pt], nom, n_weak=4)
+    json.dumps(rep, default=float)
+    mods = [n for n in K.geometry_names() if n.split(".")[-1] in K.MODULE_DOF]
+    assert not [n for n in rep["null_parameters"] if n in mods]
+    assert len(rep["module_gauge"]) == 9
+    assert rep["module_gauge"]["EX3.dthick"] == "-(EX0.dthick + EX1.dthick + EX2.dthick)"
+    # reference: geometry + response columns (the FEB laws and p2 do not couple to them here)
+    names = pt["names"]
+    cols = np.flatnonzero(np.abs(J).sum(0) > 0)
+    G = (J.T @ J)[np.ix_(cols, cols)]
+    sub = [names[i] for i in cols]
+    A = []
+    for sec in K.TOP_SECTORS:
+        for dof in K.MODULE_DOF:
+            a = np.zeros(len(cols))
+            a[[sub.index(f"{m}.{dof}") for m in K.TOP_MODULES if m.startswith(sec)]] = 1.0
+            A.append(a)
+    _, _, Vt = np.linalg.svd(np.array(A))
+    Z = Vt[len(A):].T                                          # orthonormal basis of the sum-zero subspace
+    C = Z @ np.linalg.inv(Z.T @ G @ Z) @ Z.T
+    for n in mods + ["EX.ay", "T1.ay", "T2.az", "e_x", "T1.wx"]:
+        np.testing.assert_allclose(rep["crb_globals"][n], np.sqrt(C[sub.index(n), sub.index(n)]), rtol=1e-6,
+                                   err_msg=n)
+    # same answer for a modest lever arm: the elimination does not depend on the scale of the other parameters
+    pt2, J2 = _gauge_partial(big=3.0)
+    rep2 = K.report(K.combine([pt2], nom), [pt2], nom, n_weak=2)
+    G2 = (J2.T @ J2)[np.ix_(cols, cols)]
+    C2 = Z @ np.linalg.inv(Z.T @ G2 @ Z) @ Z.T
+    for n in mods:
+        np.testing.assert_allclose(rep2["crb_globals"][n], np.sqrt(C2[sub.index(n), sub.index(n)]), rtol=1e-6)
+
+
+def test_module_gauge_transform():
+    """module_gauge = T^T H T (and T^T on the channel couplings) with T's kept-module column e_i - e_last; a module
+    without information stays out of the gauge."""
+    rng = np.random.default_rng(1)
+    names = K.geometry_names()
+    P = len(names)
+    A = rng.normal(size=(3 * P, P))
+    gi = {n: i for i, n in enumerate(names)}
+    A[:, gi["T21.dwidth"]] = 0.0                               # uncrossed: not in the T2 width gauge
+    H = A.T @ A
+    Hb = rng.normal(size=(4, P, 2))
+    Hr, Hbr, keep, dep = K.module_gauge(H, Hb, names)
+    assert dep["T20.dwidth"] == [] and dep["EX3.dthick"] == ["EX0.dthick", "EX1.dthick", "EX2.dthick"]
+    assert "T21.dwidth" not in dep and keep[gi["T21.dwidth"]]
+    T = np.eye(P)[:, keep]
+    for d, others in dep.items():
+        for o in others:
+            T[gi[d], list(np.flatnonzero(keep)).index(gi[o])] = -1.0
+    np.testing.assert_allclose(Hr, T.T @ H @ T, rtol=1e-12, atol=1e-10)
+    np.testing.assert_allclose(Hbr, np.einsum("dr,bdk->brk", T, Hb), rtol=1e-12, atol=1e-10)
+
+
 def test_scale_partials():
     rng = np.random.default_rng(3)
     pt = dict(H_gg=rng.normal(size=(4, 4)), H_gb=rng.normal(size=(2, 4, 3)), H_bb=rng.normal(size=(2, 3, 3)),
