@@ -102,6 +102,11 @@ class Backend:
         if self.output_compression not in (None, *COMPRESSIONS):
             raise ValueError(f"output compression must be one of {sorted(COMPRESSIONS)}")
         self.sampling_receipt = getattr(args, "sampling_receipt", None) or "full"
+        processes = getattr(args, "device_pipeline_processes", None) or 0
+        if type(processes) is not int or processes < 0:
+            raise ValueError("device pipeline processes must be a non-negative integer")
+        import threading
+        self._writer_processes, self._writers, self._writers_lock = processes, None, threading.Lock()
         if self.sampling_receipt not in ("full", "compact"):
             raise ValueError("sampling receipt must be full or compact")
         if self.output_mode not in ("root", "occupancy"):
@@ -254,7 +259,18 @@ class Backend:
     def collect(self, pending, outdir):
         path = self._path(outdir)
         started = time.perf_counter()
-        usage = self._finish(pending.request, self.jax.device_get(pending.result), path)
+        host = self.jax.device_get(pending.result)
+        if self._writer_processes:      # checks and files in a writer process (mixing.device_writer)
+            from . import device_writer
+            if self._writers is None:
+                with self._writers_lock:
+                    if self._writers is None:
+                        self._writers = device_writer.pool(self, self._writer_processes)
+            if self.output_mode == "root":
+                host = device_writer.compact(host)
+            usage = self._writers.submit(device_writer.finish, pending.request, host, path).result()
+        else:
+            usage = self._finish(pending.request, host, path)
         return {"events": pending.request.count, "capacity_usage": usage, "pipelined": True,
                 "wait_transfer_and_write_s": time.perf_counter() - started, "terminal_device_get_calls": 1,
                 "model_kind": self.metadata["model_kind"]}

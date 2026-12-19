@@ -16,7 +16,9 @@ backend is made: `mixing.device_premix.census`).
 Output is pipelined by default (`device_pipeline`, as `stream_benchmark --device-pipeline`): batch k is downloaded and
 written on one worker thread while batch k + 1 runs on the device. The outputs are those of the serial loop;
 `"device_pipeline": false` measures the serial loop. `"device_pipeline_writers": W` (default 3 here, 1 in
-`stream_benchmark`) collects up to W batches at once, each on its own thread: the same files. ROOT output is
+`stream_benchmark`) collects up to W batches at once, each on its own thread: the same files.
+`"device_pipeline_processes": P` (default 0: in the collecting thread) writes each batch's files in one of P spawned
+writer processes (`mixing.device_writer`), off the interpreter lock of the dispatching thread: the same files. ROOT output is
 compressed with ZSTD level 1 by default here (`"output_compression"`; `null` keeps uproot's ZLIB 1, as
 `stream_benchmark` does by default): the same decoded trees, different file bytes. The sampling receipt is compact by
 default here (`"sampling_receipt"`, as occupancy output: no per-donor arrays, which follow from counts and cursors;
