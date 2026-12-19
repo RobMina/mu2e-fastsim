@@ -141,8 +141,10 @@ def load(n, seed=None):
 
 class Pass(list):
     """TRIGGER_DEVICE_BLOCKS=tiered: one pass's blocks [(n, block, rows)] over all its files (rows index the files'
-    events in file order, concatenated); `files` = the event count of each file, in order."""
+    events in file order, concatenated); `files` = the event count of each file, in order; `shapes` = every block
+    shape of its tiers (compiled by _warmup in the first pass)."""
     files = ()
+    shapes = ()
 
 
 def _blocks():
@@ -158,17 +160,18 @@ def _blocks():
 def _tiered(pool, hmin):
     """The files' events (in file order, concatenated) blocked by run.tiered_batches (TRIGGER_DEVICE_HITBUDGET padded
     hit slots per block, default 2^18; blocks of min(128, EMAX) to TRIGGER_DEVICE_EMAX events, a power of two, default
-    8192)."""
+    8192). `shapes`: every tier's block shape up to TRIGGER_DEVICE_WARM_HMAX digis (default 1024), which _warmup
+    compiles in the first pass."""
     keys = [k for ks, _ in pool for k in ks]
     ev = {}
     for k in pool[0][1]:
         vs = [e[k] for _, e in pool]
         ev[k] = [x for v in vs for x in v] if isinstance(vs[0], list) else np.concatenate([np.asarray(v) for v in vs])
     emax = int(os.environ.get("TRIGGER_DEVICE_EMAX", 8192))
-    out = Pass((nb, b, rows) for rows, nb, b in run.tiered_batches(
-        keys, ev, budget=int(os.environ.get("TRIGGER_DEVICE_HITBUDGET", 1 << 18)), hmin=hmin, emin=min(128, emax),
-        emax=emax))
+    kw = dict(budget=int(os.environ.get("TRIGGER_DEVICE_HITBUDGET", 1 << 18)), hmin=hmin, emin=min(128, emax), emax=emax)
+    out = Pass((nb, b, rows) for rows, nb, b in run.tiered_batches(keys, ev, **kw))
     out.files = tuple(len(ks) for ks, _ in pool)
+    out.shapes = tuple(run.tiered_shapes(int(os.environ.get("TRIGGER_DEVICE_WARM_HMAX", 1024)), **kw))
     return out
 
 
@@ -177,9 +180,27 @@ _STEPPED = [False]     # a step ran: the chain is traced with timecluster.MEDIAN
 
 
 def _warmup(ch, blocks):
-    """TRIGGER_DEVICE_COMPACT: in the first pass (inside the timer: setup), compile the compact path's capacities for
-    every hit-axis size from the smallest block's up to 512 hits (larger blocks compile when they come)."""
-    if not getattr(ch, "compact", False) or not blocks or not blocks[0]:
+    """In the first pass (inside the timer: setup). Tiered blocks: compile every tier's block shape (Pass.shapes), so
+    a later pass meets no new shape (a pass holds only the tiers its events reach). TRIGGER_DEVICE_COMPACT: compile the
+    compact path's capacities for every hit-axis size from the smallest block's up to 512 hits (larger blocks compile
+    when they come)."""
+    if not blocks or not blocks[0]:
+        return
+    if not getattr(ch, "compact", False):
+        for fb in blocks:
+            if not getattr(fb, "shapes", ()):
+                continue
+            _, b, _ = fb[0]
+            E0, h0 = b["valid"].shape
+            for E, H in fb.shapes:
+                if (id(ch), E, H) in _WARM:
+                    continue
+                if (E, H) not in {bb["valid"].shape for _, bb, _ in fb}:   # the pass's own shapes compile in it
+                    dummy = {k: np.zeros((E, H) + v.shape[2:] if v.ndim >= 2 and v.shape[1] == h0 else
+                                         (E,) + v.shape[1:], v.dtype) if v.ndim >= 1 and v.shape[0] == E0 else v
+                             for k, v in b.items()}
+                    jax.block_until_ready(ch.decide_packed(dummy)[1])
+                _WARM.add((id(ch), E, H))
         return
     _, b, _ = blocks[0][0]
     E, h0 = b["valid"].shape
