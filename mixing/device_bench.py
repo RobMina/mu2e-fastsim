@@ -96,7 +96,9 @@ def _premix_census(args, source, backend):
     """The premix census (mixing.device_premix.census) of the backend's pools, written to `out`."""
     from .device_premix import run_census
     assets = backend.assets.get("model", backend.assets)
-    feb_index = backend.jax.device_get(assets["crv"]["feb_index"])
+    crv = assets["crv"]
+    crv = crv.get("crv", crv)        # premix: the CRV adapter's assets beside its pool
+    feb_index = backend.jax.device_get(crv["feb_index"])
     run_census(args, source, backend.layout, feb_index, args.out / "premix_census.npz")
 
 

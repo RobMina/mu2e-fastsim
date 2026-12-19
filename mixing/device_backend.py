@@ -126,12 +126,16 @@ class Backend:
                 mixed, receipt, next_state, errors = sample_overlay(pools, state, domain(seeds[0], batch_index),
                                                                    ordinal, size, layout=self.layout, law=law)
             else:   # each event's pool event, then the overlay replayed from its donor descriptor
-                given, pool_cursors, pool_receipt = premix.select(assets["premix"], state["premix"], pools,
-                                                                  ordinal, size)
+                # the job's first batch starts each shift's cursor at a pool event drawn from the sampling key (as
+                # the donor streams' initial skip), so seeds and ordinal shards do not replay the same pool order
+                start = jax.random.randint(jax.random.fold_in(domain(seeds[0], batch_index), 0x9E37), (premix.shifts,),
+                                           0, premix.metadata["events_per_shift"], dtype=jnp.int64)
+                cursors = jnp.where(state["first"], start, state["premix"])
+                given, pool_cursors, pool_receipt = premix.select(assets["premix"], cursors, pools, ordinal, size)
                 mixed, receipt, next_state, errors = sample_overlay(
                     pools, {"first": state["first"], "cursors": state["cursors"]}, domain(seeds[0], batch_index),
                     ordinal, size, layout=self.layout, law=law, given=given)
-                next_state = {**next_state, "premix": pool_cursors}
+                next_state = {**next_state, "first": jnp.array(False), "premix": pool_cursors}
                 receipt = {**receipt, **pool_receipt}
                 for name in ("tracker", "crv"):
                     mixed["collections"][name]["premix"] = given["pool"]

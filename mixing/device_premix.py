@@ -671,7 +671,7 @@ def run_census(args, source, layout, feb_index, out, log=print):
     data, _ = pack_source(source, layout)
     result = census(data, feb_index, digicond.Conditions.load(args.tracker_conditions))
     out = Path(out)
-    with out.open("xb") as stream:
+    with out.open("wb") as stream:
         np.savez(stream, **result)
     summary = summarize(result)
     out.with_suffix(".json").write_text(json.dumps(summary, indent=1) + "\n")

@@ -70,7 +70,16 @@
    "reco_samples": 192,
    "pulse_rounds": 8,
    "coinc_hits": 96,
-   "coinc_tiers": [[16, 192], [4, 384]],
+   "coinc_tiers": [
+    [
+     16,
+     192
+    ],
+    [
+     4,
+     384
+    ]
+   ],
    "coinc_combinations": 64,
    "waveform": "scatter",
    "digi_starts": "rows",
@@ -83,11 +92,11 @@
    "event_jitter": true,
    "readall": "compute",
    "coincidences": "recompute",
-   "copy_rows": 229376,
+   "copy_rows": 458752,
    "touched_straws": 24576,
    "crv_copy": {
-    "digis": 9170,
-    "pulses": 9119
+    "digis": 18340,
+    "pulses": 27357
    },
    "compute": {
     "clusters_per_step": 64,
@@ -145,7 +154,7 @@
     "digis": 1024,
     "reco_waveforms": 1024
    },
-   "sizing": "first estimates, not measured: copy_rows and crv_copy from the default file's tracker_rows and CRV digis/reco_waveforms, touched_straws and compute from about 30-80 primary straws per event, crv_compute for a few touched FEBs per batch; size them from the premix census and the premix usage counters"
+   "sizing": "first estimates, not measured: copy_rows twice the default file's tracker_rows (pool digis before the event's window and dead time), crv_copy digis twice and pulses three times the default digis/reco_waveforms (pulses count rounds), touched_straws and compute from about 30-80 primary straws per event, crv_compute for a few touched FEBs per batch; size them from the premix census and the premix usage counters"
   },
   "output": {
    "tracker_rows": 229376

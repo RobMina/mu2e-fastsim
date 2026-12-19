@@ -236,7 +236,8 @@ def synthetic_premix_model(args, source, layout):
         "start": (rng.integers(0, 1000, (n, 4)) % sizes).astype(np.int64)}}
     model.premix = SimpleNamespace(select=partial(PM.select, batch_events=layout.batch_events,
                                                   events_per_shift=P_SYNTH, shifts=2),
-                                   shifts=2, metadata={"approximation": "premixed background pool (test)"})
+                                   shifts=2, metadata={"approximation": "premixed background pool (test)",
+                                                       "events_per_shift": P_SYNTH})
     return model
 
 
@@ -271,7 +272,8 @@ def test_backend_without_premix_keeps_receipt_version_2(tmp_path):
 
 def test_backend_with_premix_replays_the_pool_events(tmp_path):
     """Receipt version 3: each event's pool shift and index follow the per-shift cursors over every batch (warmup
-    included), its intensity, multiplicities and donors are the pool event's descriptor."""
+    included) from a start drawn from the sampling key on the first batch; its intensity, multiplicities and donors
+    are the pool event's descriptor."""
     from mixing import device_backend as device, device_synthetic as fake
     from mixing.sampling import STREAMS
     from mixing.stream_benchmark import run
@@ -280,13 +282,16 @@ def test_backend_with_premix_replays_the_pool_events(tmp_path):
     model = synthetic_premix_model(args, fake.source(max_selected_rows=4096), SimpleNamespace(batch_events=4))
     table = model.assets["premix"]
     sizes = np.array([7, 3, 6, 4])
+    base = {}
     for row, receipt, arrays in _receipts(args.out):
         assert receipt["version"] == 3
         get = lambda field: arrays[receipt[field]["npz_key"]]      # noqa: E731
         for i in range(row["events"]):
             o = row["ordinal_start"] + i
             s = SHIFTS_SYNTH[o % 5]
-            local = sum(SHIFTS_SYNTH[k % 5] == s for k in range(o)) % P_SYNTH
+            before = sum(SHIFTS_SYNTH[k % 5] == s for k in range(o))
+            base.setdefault(s, (int(get("pool_index")[i]) - before) % P_SYNTH)
+            local = (base[s] + before) % P_SYNTH
             g = s * P_SYNTH + local
             assert (get("pool_shift")[i], get("pool_index")[i]) == (s, local)
             assert get("intensity")[i] == table["intensity"][g]
@@ -296,6 +301,12 @@ def test_backend_with_premix_replays_the_pool_events(tmp_path):
                 donors = arrays[receipt["selections"][name]["donors"]["npz_key"]][i]
                 expected = (table["start"][g, k] + np.arange(table["counts"][g, k])) % sizes[k]
                 np.testing.assert_array_equal(donors[:table["counts"][g, k]], expected)
+    # another sampling seed starts the shifts' cursors elsewhere (P_SYNTH starts per shift: a repeat of both is rare)
+    other = SimpleNamespace(**{**vars(args), "out": tmp_path / "out2", "sampling_seed": 29})
+    run(other, fake.source, device.Backend)
+    first = lambda out: next(_receipts(out))                            # noqa: E731
+    (_, r1, a1), (_, r2, a2) = first(args.out), first(other.out)
+    assert not np.array_equal(a1[r1["pool_index"]["npz_key"]], a2[r2["pool_index"]["npz_key"]])
 
 
 def test_overflow_detail_maps_premix_flags():
