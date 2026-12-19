@@ -77,7 +77,7 @@ the pulse-time histogram (window edges). Data features found on the lowth runs (
 
 - ZS digis of 12 samples (150 ns), one per pulse; a second pulse in the same digi is seen 19-80 ns after the first, the
   next digi from ~112 ns on, so the delay spectrum below ~112 ns carries the readout acceptance;
-- readout window ~120-3090 ns; ~0.3 dark pulses per channel per event at FEB threshold 0x5;
+- readout window ~120-3090 ns (check `time_feb` per run before choosing `tstart_max` and `dmax`);
 - run 124291: the remapped ROC 4 fragment fails to decode in every even event ("ROC Event Tag" mismatch); the reducer
   counts a ROC's events only when its multiplicity reaches 25 % of its median, and drops its pulses elsewhere;
 - the unpacker prints a raw-buffer hex dump per corrupt event on stdout (the worker cuts log lines to 300 characters);
