@@ -100,9 +100,9 @@
    },
    "compute": {
     "clusters_per_step": 64,
-    "long_steps": 256,
+    "long_steps": 512,
     "clusters_per_long_step": 1124,
-    "drift_clusters": 600000,
+    "drift_clusters": 1200000,
     "straws": 24576,
     "clusters_per_end": 24,
     "end_tiers": [
@@ -130,8 +130,8 @@
     "pairs_per_straw": 8,
     "electronics_batch": 8192,
     "charge_blocks_per_launch": 128,
-    "flat_clusters": 450000,
-    "minion_steps": 8192,
+    "flat_clusters": 900000,
+    "minion_steps": 16384,
     "minion_search": "compare_all",
     "minion_unroll": 4,
     "digit_entries_per_straw": 1.4,
@@ -154,7 +154,7 @@
     "digis": 1024,
     "reco_waveforms": 1024
    },
-   "sizing": "first estimates, not measured: copy_rows twice the default file's tracker_rows (pool digis before the event's window and dead time), crv_copy digis twice and pulses three times the default digis/reco_waveforms (pulses count rounds), touched_straws and compute from about 30-80 primary straws per event, crv_compute for a few touched FEBs per batch; size them from the premix census and the premix usage counters"
+   "sizing": "first estimates, not measured (compute minion_steps, flat_clusters, drift_clusters and long_steps doubled after a first run overflowed minion_steps at 9,368; census: 44 primary straws per event, 99th percentile 146, no touched FEBs): copy_rows twice the default file's tracker_rows (pool digis before the event's window and dead time), crv_copy digis twice and pulses three times the default digis/reco_waveforms (pulses count rounds), touched_straws and compute from about 30-80 primary straws per event, crv_compute for a few touched FEBs per batch; size them from the premix census and the premix usage counters"
   },
   "output": {
    "tracker_rows": 229376
