@@ -92,49 +92,49 @@
    "event_jitter": true,
    "readall": "compute",
    "coincidences": "recompute",
-   "copy_rows": 458752,
-   "touched_straws": 24576,
+   "copy_rows": 229376,
+   "touched_straws": 16384,
    "crv_copy": {
-    "digis": 18340,
-    "pulses": 27357
+    "digis": 12288,
+    "pulses": 12288
    },
    "compute": {
     "clusters_per_step": 64,
-    "long_steps": 512,
+    "long_steps": 64,
     "clusters_per_long_step": 1124,
-    "drift_clusters": 1200000,
-    "straws": 24576,
+    "drift_clusters": 655360,
+    "straws": 14336,
     "clusters_per_end": 24,
     "end_tiers": [
      [
-      8192,
+      7168,
       64
      ],
      [
-      4096,
+      3328,
       192
      ],
      [
-      576,
+      192,
       768
      ],
      [
-      32,
+      16,
       1536
      ],
      [
-      32,
+      8,
       6144
      ]
     ],
     "pairs_per_straw": 8,
     "electronics_batch": 8192,
     "charge_blocks_per_launch": 128,
-    "flat_clusters": 900000,
-    "minion_steps": 16384,
+    "flat_clusters": 262144,
+    "minion_steps": 12288,
     "minion_search": "compare_all",
     "minion_unroll": 4,
-    "digit_entries_per_straw": 1.4,
+    "digit_entries_per_straw": 1.0,
     "pack_sort": "packed",
     "flat_saturation_rows": "auto",
     "flat_saturation_pool": "tier",
@@ -154,7 +154,7 @@
     "digis": 1024,
     "reco_waveforms": 1024
    },
-   "sizing": "first estimates, not measured (compute minion_steps, flat_clusters, drift_clusters and long_steps doubled after a first run overflowed minion_steps at 9,368; census: 44 primary straws per event, 99th percentile 146, no touched FEBs): copy_rows twice the default file's tracker_rows (pool digis before the event's window and dead time), crv_copy digis twice and pulses three times the default digis/reco_waveforms (pulses count rounds), touched_straws and compute from about 30-80 primary straws per event, crv_compute for a few touched FEBs per batch; size them from the premix census and the premix usage counters"
+   "sizing": "measured: the maxima of 30 batches of 256 (three seeds, warm passes) times about 1.3-1.6: copy_rows 162,980, touched_straws 12,174, crv_copy 7,590 digis and 7,912 pulses, compute straws 10,712, end tiers 5,551 / 2,459 / 82 / 1 / 0 straws, flat_clusters 170,334, drift_clusters 469,803, minion_steps 9,368, long_steps 9, digit entries 0.665 per straw; no touched FEB, so crv_compute stays a first estimate for a few touched FEBs per batch"
   },
   "output": {
    "tracker_rows": 229376

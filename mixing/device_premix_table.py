@@ -32,7 +32,7 @@ from hepsimlib.library.hashing import content_hash, digest
 
 from .device_reuse_table import SHIFT_TOLERANCE, conditions_digest
 
-VERSION = 1                     # bump when the pool's content, layout or key changes
+VERSION = 2                     # bump when the pool's content, layout or key changes
 SCALARS = ("shifts", "events_per_shift", "length", "margin", "pairs", "reco_pbtime")
 
 

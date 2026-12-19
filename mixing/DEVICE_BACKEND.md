@@ -204,7 +204,7 @@ version 2. Not validated against stock yet; its sizes are first estimates.
   tracker with the digital dead time off and the TDC window widened by ten ROC-jitter sigmas, and the CRV adapter
   with `reco_pbtime` 0. Per pool event the pool keeps a 72-byte donor descriptor (intensity, four counts, the first
   donor of each stream), the per-panel unit ROC jitter, the tracker digis (CSR by pool event, in output order, with
-  analog times and the dead-time clock) and the CRV digis and pulses. `premix_table` saves it
+  analog times and the dead-time clock) and the CRV digis, pulses and coincidence clusters. `premix_table` saves it
   (`mixing.device_premix_table`, keyed like the reuse table plus the CRV adapter, all four donor pools and the
   sampling law); `python3 -m mixing.device_premix_table build CONFIG OUT --shifts ...` makes it once.
 - **Per batch:** `select` gives each signal event the next pool event of its shift (per-shift cursors in the backend
@@ -217,13 +217,18 @@ version 2. Not validated against stock yet; its sizes are first estimates.
   - CRV: every FEB with a channel on a counter that has a primary step is recomputed whole, over all steps on its
     counters, by the CRV adapter with the `crv_compute` capacities, so each FEB keeps one phase. Every other channel
     takes the pool event's digis and pulses (pulse times plus the pool's `reco_pbtime` less the event's). The pulses
-    are re-sorted, `idx` rebuilt and the coincidences recomputed with the full adapter (`coincidences: "recompute"`,
-    the only v1 level).
+    are re-sorted and `idx` rebuilt. The recompute is skipped on the device when no FEB of the batch is touched.
+    Coincidences: `"recompute"` (default) runs the full adapter's finder over the merged pulses.
+    `"copy_if_untouched"` copies, in a batch with no touched FEB, each event's pool coincidences (absolute times plus
+    the pool's `reco_pbtime` less the event's, rows in the finder's order) and runs the finder otherwise. The finder
+    uses time differences only, so the copy equals the recompute to rounding. It needs a pool saved with its
+    coincidences (table version 2).
 - **Receipt** version 3 adds `pool_shift`, `pool_index` and `donor_start` per event; intensity and multiplicities
   are the pool event's. The compact receipt keeps them (the donors follow from `donor_start` and the counts).
 - **Overflow flags** (each rejects the batch): `response/tracker/premix/{touched_straws,copy_rows}`,
   `response/tracker/premix/compute/<flag>`, `response/crv/premix/crv_copy/{digis,pulses}`,
-  `response/crv/premix/crv_compute/<flag>`, and the usual coincidence flags.
+  `response/crv/premix/crv_compute/<flag>`, the usual coincidence flags and, with `"copy_if_untouched"`,
+  `response/crv/premix/crv_copy/clusters`.
 - **Fidelity cost.** Each background is used N / (shifts x P) times over N events: x20 at 10^6 events with
   P = 10,000 and five shifts, x4 with P = 50,000. The background-driven variance of sums grows by about that factor,
   and the high-intensity tail is sampled only P times per shift. Touched straws and FEBs take fresh draws, so one

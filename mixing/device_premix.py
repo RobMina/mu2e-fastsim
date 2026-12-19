@@ -19,8 +19,12 @@ frames, all digitised with the event. With the premixed pool
     and digital dead time, then merged into the tracker's output order;
   - CRV: every FEB with a channel on a counter that has a primary step is recomputed whole (all steps on its counters,
     small capacities `crv_compute`), so each FEB keeps one FEB phase; every other channel takes the pool event's digis
-    and pulses (pulse times moved by the pool's reco_pbtime less the event's). Pulses are re-sorted, `idx` rebuilt and
-    the coincidences always recomputed (`coincidences: "recompute"`, the only v1 level).
+    and pulses (pulse times moved by the pool's reco_pbtime less the event's). Pulses are re-sorted and `idx` rebuilt.
+    The recompute is skipped on the device when no FEB of the batch is touched (its rows would all be masked).
+    Coincidences: `"recompute"` (default) runs the finder over the merged pulses; `"copy_if_untouched"` copies, when
+    no FEB of the batch is touched, each event's pool coincidences (stored at build, absolute times moved by the
+    pool's reco_pbtime less the event's) and recomputes otherwise. The finder uses time differences only, so the copy
+    equals the recompute to rounding; it needs a pool built with its coincidences (table version 2).
 
 Fidelity cost: a background is reused about N / (shifts * P) times over N events, which inflates the
 background-driven variance of sums by about that factor; touched straws and FEBs take fresh draws, so the same pool
@@ -34,7 +38,8 @@ so no (signal, pool) pair repeats before P signal passes.
 
 Overflow flags (each rejects the batch): `response/tracker/premix/{copy_rows,touched_straws}`,
 `response/tracker/premix/compute/<flag>`, `response/crv/premix/crv_copy/{digis,pulses}` and
-`response/crv/premix/crv_compute/<flag>` (the full CRV coincidence flags as before).
+`response/crv/premix/crv_compute/<flag>` (the full CRV coincidence flags as before) and, with "copy_if_untouched",
+`response/crv/premix/crv_copy/clusters` (the finder's own row count).
 
 Census (`census`, `python3 -m mixing.device_premix census CONFIG.json OUT.npz` or bench config `premix_census`): per
 signal frame the primary straws, read-all straws and touched FEBs, the demand behind `touched_straws` and
@@ -48,7 +53,8 @@ import numpy as np
 from .device_reuse import _panel, _sid, dead_time_clock, jitter_table, widened, without_digital_dead_time
 
 PREMIX_DOMAIN = 0x70726D78     # fold_in constant of the pool build's RNG domain
-LEVELS = {"build_tracker": ("exact",), "readall": ("compute",), "coincidences": ("recompute",)}
+LEVELS = {"build_tracker": ("exact",), "readall": ("compute",), "coincidences": ("recompute", "copy_if_untouched")}
+CLUSTER_TIMES = ("time", "tstart", "tend")   # cluster columns in absolute time (moved with reco_pbtime)
 # CRV capacities the touched-FEB recompute may shrink (the others set static configuration: pulse_rounds, coinc_*)
 CRV_COMPUTE_KEYS = ("substeps", "photons", "thermal", "ct1", "ct2", "ct3", "pixel_short", "pixel_long_streams",
                     "pixel_long_hits", "charge_clusters", "charges_per_cluster", "waveform_samples", "digis",
@@ -89,7 +95,7 @@ class PremixCapacities(SimpleNamespace):
             _positive(f"crv_compute {name}", value)
         for name, value in (("build_tracker", build_tracker), ("readall", readall), ("coincidences", coincidences)):
             if value not in LEVELS[name]:
-                raise ValueError(f"premix {name} must be one of {list(LEVELS[name])} (v1)")
+                raise ValueError(f"premix {name} must be one of {list(LEVELS[name])}")
         if type(event_jitter) is not bool:
             raise ValueError("premix event_jitter must be true or false")
         if streams is not None and list(streams) != list(STREAMS):
@@ -175,14 +181,21 @@ PULSE_FIELDS = ("bar", "sipm", "seq", "pe", "time")
 
 
 def crv_part(tables, n):
-    """Host CRV digis and pulses of events ev < n of a pool-build CRV output (reco_pbtime 0), in output order."""
+    """Host CRV digis and pulses of events ev < n of a pool-build CRV output (reco_pbtime 0), in output order, and its
+    coincidence clusters (every column; by event, each event's clusters in output order) when the output has them."""
     d, p = tables["digis"], tables["pulses"]
     dm = np.asarray(d["mask"]) & (np.asarray(d["ev"]) < n)
     pm = np.asarray(p["mask"]) & (np.asarray(p["ev"]) < n)
     digis = {name: np.asarray(d[name])[dm] for name in ("ev",) + DIGI_FIELDS}
     names = PULSE_FIELDS + (("reflected",) if "reflected" in p else ())
     pulses = {name: np.asarray(p[name])[pm] for name in ("ev",) + names}
-    return {"digis": digis, "pulses": pulses}
+    part = {"digis": digis, "pulses": pulses}
+    if "clusters" in tables:
+        c = tables["clusters"]
+        cm = np.asarray(c["mask"]) & (np.asarray(c["ev"]) < n)
+        order = np.argsort(np.asarray(c["ev"])[cm], kind="stable")
+        part["clusters"] = {name: np.asarray(value)[cm][order] for name, value in c.items() if name != "mask"}
+    return part
 
 
 def _csr(ev, n):
@@ -220,6 +233,12 @@ def assemble(parts, *, shifts, events_per_shift, length, margin, pairs, reco_pbt
             names = fields + (("reflected",) if table == "pulse" and "reflected" in parts[0]["crv"][section] else ())
             for name in names:
                 pool[f"crv_{table}_{name}"] = np.concatenate([p["crv"][section][name] for p in parts])
+    if all("clusters" in p.get("crv", {}) for p in parts):
+        g = np.concatenate([p["crv"]["clusters"]["ev"] + p["g0"] for p in parts])
+        pool["crv_cluster_offsets"] = _csr(g, total)
+        for name in parts[0]["crv"]["clusters"]:
+            if name != "ev":
+                pool["crv_cluster_" + name] = np.concatenate([p["crv"]["clusters"][name] for p in parts])
     return pool
 
 
@@ -260,7 +279,8 @@ def build(c, crv, capacity, data, law, layout, seed, *, shifts, counts, length, 
                   "primary_rows": jnp.any(trk["mask"] & (trk["occurrence"] < 0)),
                   **{"tracker/" + k: v for k, v in te.items()}, **{"crv/" + k: v for k, v in ce.items()}}
         out = {"tracker": {name: td[name] for name in names},
-               "crv": {"digis": cd["digis"], "pulses": cd["pulses"]}, "jitter": jitter_table(kt, B),
+               "crv": {"digis": cd["digis"], "pulses": cd["pulses"], "clusters": cd["clusters"]},
+               "jitter": jitter_table(kt, B),
                "intensity": receipt["intensity"], "counts": counts, "start": start, "errors": errors}
         return out, next_state
 
@@ -327,6 +347,15 @@ def _runs(new):
 
 def _prefixed(prefix, values):
     return {prefix + name: value for name, value in values.items()}
+
+
+def _when(pred, fn):
+    """fn(None) when pred, else zeros of its output's shapes and dtypes (masks False, flags False, usage 0), without
+    running it (a device conditional)."""
+    import jax
+    import jax.numpy as jnp
+    shape = jax.eval_shape(fn, None)
+    return jax.lax.cond(pred, fn, lambda _: jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype), shape), None)
 
 
 def prepare_tracker(c, caps, batch_events, pool):
@@ -454,6 +483,16 @@ def prepare_crv(crv, caps, batch_events, pool):
                                           "digi_offsets": np.asarray(pool["crv_digi_offsets"], np.int64),
                                           "pulse_offsets": np.asarray(pool["crv_pulse_offsets"], np.int64),
                                           "reco_pbtime": np.float64(pool["reco_pbtime"])}}
+    copy_clusters = caps.coincidences == "copy_if_untouched"
+    if copy_clusters:
+        if "crv_cluster_offsets" not in pool:
+            raise ValueError("premix coincidences \"copy_if_untouched\" needs a pool with its coincidences "
+                             "(rebuild the pool)")
+        stored = [name[len("crv_cluster_"):] for name in pool
+                  if name.startswith("crv_cluster_") and name != "crv_cluster_offsets"]
+        assets["pool"]["clusters"] = _padded({name: pool["crv_cluster_" + name] for name in stored})
+        assets["pool"]["cluster_offsets"] = np.asarray(pool["crv_cluster_offsets"], np.int64)
+        nclusters = int(pool["crv_cluster_offsets"][-1])
 
     def apply(collection, timing, assets, key):
         A, S = assets["crv"], assets["pool"]
@@ -468,13 +507,18 @@ def prepare_crv(crv, caps, batch_events, pool):
         primary = mask & (occ < 0)
         touched = jnp.zeros((b, nfeb), bool).at[jnp.where(primary, ev, b)[:, None], bar_feb].set(True, mode="drop")
         on_touched = touched[ev[:, None], bar_feb].any(1)
+        any_touched = jnp.any(touched)
         kq, kd = jax.random.split(key)
-        q, eq = small.charges({**collection, "mask": mask & on_touched}, timing, A, kq, report=True)
-        uq = q.pop("usage")
-        d, ed = small.digis(q, timing, A, kd, report=True)
-        ud = d.pop("usage")
-        p, ep = small.pulses(d, timing, A, report=True)
-        up = p.pop("usage")
+
+        def recompute(_):   # the touched FEBs' digis and pulses (no row when no FEB is touched: skipped then)
+            q, eq = small.charges({**collection, "mask": mask & on_touched}, timing, A, kq, report=True)
+            uq = q.pop("usage")
+            d, ed = small.digis(q, timing, A, kd, report=True)
+            ud = d.pop("usage")
+            p, ep = small.pulses(d, timing, A, report=True)
+            up = p.pop("usage")
+            return d, p, {**eq, **ed, **ep}, {**uq, **ud, **up}
+        d, p, e_small, u_small = _when(any_touched, recompute)
 
         def touched_channel(event, bars, sipm):
             channel = jnp.clip(bars.astype(jnp.int64) * 4 + sipm.astype(jnp.int64), 0, feb.shape[0] - 1)
@@ -504,11 +548,45 @@ def prepare_crv(crv, caps, batch_events, pool):
         mp = {name: value[order] for name, value in mp.items()}
         new_event = mp["mask"] & jnp.concatenate([jnp.array([True]), mp["ev"][1:] != mp["ev"][:-1]])
         _, mp["idx"] = _runs(new_event)
-        clusters, ec = crv.clusters(mp, timing, A, report=True)
-        uc = clusters.pop("usage")
-        errors = {**_prefixed("premix/crv_compute/", {**eq, **ed, **ep}), **ec,
+
+        def find(_):
+            clusters, ec = crv.clusters(mp, timing, A, report=True)
+            uc = clusters.pop("usage")
+            if copy_clusters:
+                ec = {**ec, "premix/crv_copy/clusters": jnp.array(False)}
+                uc = {**uc, "premix/crv_copy/clusters": jnp.int64(0)}
+            return clusters, ec, uc
+
+        def copy(_):
+            """No touched FEB in the batch: every event's coincidences are its pool event's (the finder only uses
+            time differences), with the absolute times moved by the pool's reco_pbtime less the event's, in the
+            finder's row order (sector type, event, rank)."""
+            shape = jax.eval_shape(find, None)
+            N = shape[0]["mask"].shape[0]
+            owner, src, valid, total = _range_gather(S["cluster_offsets"], g, emask, N, nclusters)
+            out = {"mask": valid, "ev": owner.astype(shape[0]["ev"].dtype)}
+            for name, spec in shape[0].items():
+                if name in out:
+                    continue
+                if name not in S["clusters"]:
+                    raise ValueError(f"premix pool coincidences lack the column {name} (rebuild the pool)")
+                value = S["clusters"][name][src]
+                if name in CLUSTER_TIMES:
+                    value = value + (S["reco_pbtime"] - timing["reco_pbtime"][owner])
+                out[name] = value.astype(spec.dtype).reshape(spec.shape)
+            order = jnp.lexsort((jnp.arange(N), out["ev"], out["sectortype"], ~out["mask"]))
+            out = {name: value[order] for name, value in out.items()}
+            ec = {name: jnp.zeros(spec.shape, spec.dtype) for name, spec in shape[1].items()}
+            uc = {name: jnp.zeros(spec.shape, spec.dtype) for name, spec in shape[2].items()}
+            ec["premix/crv_copy/clusters"], uc["premix/crv_copy/clusters"] = total > N, total
+            return out, ec, uc
+        if copy_clusters:
+            clusters, ec, uc = jax.lax.cond(any_touched, find, copy, None)
+        else:
+            clusters, ec, uc = find(None)
+        errors = {**_prefixed("premix/crv_compute/", e_small), **ec,
                   "premix/crv_copy/digis": dtotal > CD, "premix/crv_copy/pulses": ptotal > CP}
-        usage = {**_prefixed("premix/crv_compute/", {**uq, **ud, **up}), **uc,
+        usage = {**_prefixed("premix/crv_compute/", u_small), **uc,
                  "premix/crv_copy/digis": dtotal, "premix/crv_copy/pulses": ptotal}
         tables = {"digis": md, "pulses": mp, "clusters": clusters}
         nonfinite = jnp.array(False)

@@ -76,7 +76,7 @@ def test_capacities_validated():
         PM.PremixCapacities(**PREMIX, crv_compute={"pulse_rounds": 2})
     with pytest.raises(ValueError, match="crv_compute"):
         PM.PremixCapacities(**PREMIX, crv_compute={"photons": 0})
-    for name, bad in (("build_tracker", "reuse"), ("readall", "copy"), ("coincidences", "copy_if_untouched")):
+    for name, bad in (("build_tracker", "reuse"), ("readall", "copy"), ("coincidences", "copy")):
         with pytest.raises(ValueError, match=name):
             PM.PremixCapacities(**PREMIX, **{name: bad})
     with pytest.raises(ValueError, match="event_jitter"):
@@ -632,6 +632,61 @@ def test_crv_pool_reflected_column_must_match(setup):
     if not getattr(full.fcfg, "ignore_reflected_pulses", False):
         with pytest.raises(ValueError, match="reflected"):
             PM.prepare_crv(full, PREMIX, 2, pool)
+
+
+def _assert_tables_close(a, b, names=("digis", "pulses", "clusters")):
+    tol = dict(atol=1e-3, rtol=1e-6) if FLOAT32 else dict(atol=1e-9, rtol=1e-12)
+    for name in names:
+        x, y = _valid(a[name]), _valid(b[name])
+        assert set(x) == set(y) and len(x["ev"]) == len(y["ev"]), name
+        for field in x:
+            if np.asarray(x[field]).dtype.kind == "f":
+                np.testing.assert_allclose(x[field], y[field], err_msg=f"{name}.{field}", **tol)
+            else:
+                np.testing.assert_array_equal(x[field], y[field], err_msg=f"{name}.{field}")
+
+
+def test_crv_copied_coincidences_equal_the_recomputed(setup):
+    """coincidences "copy_if_untouched", no primary step: each event's clusters are its pool event's, with the event's
+    reco_pbtime, equal to the finder over the merged pulses to rounding, in the same row order."""
+    full = crv_adapter(setup, capacities=_hit())
+    collection, timing = crv_inputs()
+    pool = _crv_pool(full, collection, timing, jax.random.key(7))
+    assert pool["crv_cluster_offsets"][-1] > 0
+    tagged = {**collection, "occurrence": np.array([0, 1, 2, 3]), "premix": np.array([0, 1])}
+    recomputed, _ = _crv_run(PM.prepare_crv(full, PREMIX, 2, pool), tagged, timing, jax.random.key(23))
+    model = PM.prepare_crv(full, {**PREMIX, "coincidences": "copy_if_untouched"}, 2, pool)
+    copied, usage = _crv_run(model, tagged, timing, jax.random.key(23))
+    assert usage["premix/crv_copy/clusters"] == pool["crv_cluster_offsets"][-1]
+    assert np.asarray(copied["clusters"]["mask"]).sum() > 0
+    _assert_tables_close(recomputed, copied)
+
+
+def test_crv_copied_coincidences_recomputed_when_a_feb_is_touched(setup):
+    """A primary step: the batch takes the finder, as "recompute" does (the same outputs, bit for bit)."""
+    full = crv_adapter(setup, capacities=_hit())
+    collection, timing = crv_inputs()
+    donors = {**collection, "mask": collection["mask"] & (np.arange(4) > 0)}
+    pool = _crv_pool(full, donors, timing, jax.random.key(7))
+    tagged = {**collection, "occurrence": np.array([-1, 1, 2, 3]), "premix": np.array([0, 1])}
+    a, _ = _crv_run(PM.prepare_crv(full, PREMIX, 2, pool), tagged, timing, jax.random.key(19))
+    model = PM.prepare_crv(full, {**PREMIX, "coincidences": "copy_if_untouched"}, 2, pool)
+    b, usage = _crv_run(model, tagged, timing, jax.random.key(19))
+    assert usage["premix/crv_copy/clusters"] == 0 and np.asarray(a["clusters"]["mask"]).sum() > 0
+    for name in ("digis", "pulses", "clusters"):
+        x, y = _valid(a[name]), _valid(b[name])
+        for field in x:
+            np.testing.assert_array_equal(x[field], y[field], err_msg=f"{name}.{field}")
+
+
+def test_crv_copied_coincidences_need_a_pool_with_them(setup):
+    full = crv_adapter(setup, capacities=_hit())
+    collection, timing = crv_inputs()
+    pool = _crv_pool(full, collection, timing, jax.random.key(7))
+    old = {name: value for name, value in pool.items() if not name.startswith("crv_cluster_")}
+    PM.prepare_crv(full, PREMIX, 2, old)
+    with pytest.raises(ValueError, match="rebuild"):
+        PM.prepare_crv(full, {**PREMIX, "coincidences": "copy_if_untouched"}, 2, old)
 
 
 # ---------------------------------------------------------------------------------------------------------------
