@@ -137,3 +137,45 @@ def test_ds_layer_lanes_match_each_material(on, dtype):
                 np.testing.assert_allclose(np.asarray(a)[k], np.asarray(b)[0], rtol=tol, atol=tol)
         off = dst._layer_keyed(keys, mc, x0, p, u, length, act, prm)
         assert not np.array_equal(np.asarray(off[0]), np.asarray(got[0]))
+
+
+TABLE_MATS = [materials.ALUMINIUM, materials.POLYETHYLENE, materials.STAINLESS_STEEL, materials.BRONZE_C938,
+              materials.TUNGSTEN, materials.AIR]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_ts_table_matches_the_analytic_corrections(on, dtype):
+    """The TS step's tabulated corrections (muon_corrections.table, corrected_dedx) give the corrected dE/dx of
+    hep-simkernels' analytic per-lane form (eloss_jax._dedx with mucorr_jax.Lanes, float64) within 2e-5 relative, for
+    both charges from 6.5 MeV/c (the muon stop) to 5 GeV/c, in either dtype."""
+    rng = np.random.default_rng(11)
+    n = 6000
+    idx = rng.integers(0, len(TABLE_MATS), n)
+    p = np.exp(rng.uniform(np.log(6.5), np.log(5000.0), n))
+    q = rng.choice([-1.0, 1.0], n)
+    tabc = [np.array([getattr(eloss_jax.consts(m), f) for m in TABLE_MATS]) for f in eloss_jax.MatConsts._fields]
+
+    def consts(dt):
+        return eloss_jax.MatConsts(*(jnp.asarray(a[idx], dt) for a in tabc))
+    with dev.precision_scope("float64"):
+        lanes = MCJ.Lanes(MCJ.stack([MCJ.plan(m) for m in TABLE_MATS]), jnp.asarray(idx))
+        ref = np.asarray(eloss_jax._dedx(consts(jnp.float64), jnp.asarray(p), 1e9, eloss.MMU, lanes, jnp.asarray(q)))
+    tab = MUC.table(TABLE_MATS, eloss.MMU)
+    with dev.precision_scope(dtype):
+        dt = dev._fdt()
+        c, pd, md = consts(dt), jnp.asarray(p, dt), jnp.asarray(eloss.MMU, dt)
+        plain = eloss_jax._dedx(c, pd, 1e9, md)
+        got = np.asarray(MUC.corrected_dedx(plain, c, pd, md, tab, jnp.asarray(idx, jnp.int32), jnp.asarray(q, dt)),
+                         float)
+    assert np.all(ref > 0)
+    np.testing.assert_allclose(got, ref, rtol=2e-5)
+
+
+def test_table_off_and_shape(monkeypatch):
+    """table is None off; on, one row per material on the grid, both parts finite."""
+    assert MUC.table(TABLE_MATS, eloss.MMU) is None
+    monkeypatch.setattr(MUC, "ON", True)
+    tab = MUC.table(TABLE_MATS[:2], eloss.MMU, nodes=64)
+    assert tab.even.shape == tab.odd.shape == (2, 64)
+    assert np.all(np.isfinite(tab.even)) and np.all(np.isfinite(tab.odd))
+    assert np.isclose(tab.lnp0 + 63 * tab.dlnp, np.log(MUC.TABLE_P_MAX))

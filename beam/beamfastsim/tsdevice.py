@@ -50,7 +50,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from mu2efastsim import decays_jax, ehelix, eloss, eloss_jax, muon_corrections as MUC
-from hepsimkernels import ehelix_jax as HJ, field_jax as FJ, mucorr_jax as MCJ, transport_jax as TJ
+from hepsimkernels import ehelix_jax as HJ, field_jax as FJ, transport_jax as TJ
 from hepsimkernels.device import lanes
 
 from . import geometry as dsgeometry, simpleconfig, transport as dst, tsphysics as phys
@@ -349,9 +349,11 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
     x0_mm = jnp.asarray(geom.x0)
     const_tab = [jnp.asarray(np.array([getattr(c, f) for c in geom.consts], float))
                  for f in eloss_jax.MatConsts._fields]
-    # muon dE/dx corrections (muon_corrections.ON): every material's plan, picked per lane by its material index; the
-    # dE/dx of the step-size cap (dedx_all) stays plain
-    corr_plans = MUC.stacked(geom.materials) if M and MUC.flag() else None
+    # muon dE/dx corrections (muon_corrections.ON): every material's correction table (muon mass, no delta cut),
+    # picked per lane by its material index; the dE/dx of the step-size cap (dedx_all) stays plain
+    corr_tab = MUC.table(geom.materials, eloss.MMU) if M and MUC.flag() else None
+    corr_dev = None if corr_tab is None else {dt: (jnp.asarray(corr_tab.even, dt), jnp.asarray(corr_tab.odd, dt))
+                                              for dt in {_fdt(), jnp.dtype(loss_dt or _fdt())}}
 
     def dedx_all(pm, mass):
         return jnp.stack([eloss_jax._dedx(c, pm, 1e9, mass) for c in geom.consts], axis=1) if M else \
@@ -550,7 +552,7 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
                 length = jnp.where(active, mm, 1.0)
                 mean = eloss_jax._dedx(c, pas, 1e9, mass) * length
                 sd = loss_dt or pas.dtype                  # the sampler computes in the dtype of p (float32 opt-in)
-                if corr_plans is None:
+                if corr_tab is None:
                     loss = jax.vmap(lambda k, c1, p1, l1, m1: eloss_jax._sample(
                         k, c1, p1[None], l1[None], 1e9, m1, unroll=UNROLL_LOSS)[0])(
                         _sub(keys, _DRAW_LOSS + 2 * slot), c, pas.astype(sd), length.astype(sd),
@@ -562,8 +564,9 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
 
                     def dedx_mu(dt):
                         cd, pd, md = eloss_jax._consts_as(c, dt), pas.astype(dt), mass.astype(dt)
-                        return jnp.where(mu, eloss_jax._dedx(cd, pd, 1e9, md, MCJ.Lanes(corr_plans, m),
-                                                             q.astype(dt)), eloss_jax._dedx(cd, pd, 1e9, md))
+                        plain = eloss_jax._dedx(cd, pd, 1e9, md)
+                        return jnp.where(mu, MUC.corrected_dedx(plain, cd, pd, md, corr_tab, m, q.astype(dt),
+                                                                *corr_dev[jnp.dtype(dt)]), plain)
                     mean = dedx_mu(pas.dtype) * length
                     ms = mean if jnp.dtype(sd) == pas.dtype else dedx_mu(sd) * length.astype(sd)
                     loss = jax.vmap(lambda k, c1, p1, l1, m1, s1: eloss_jax._sample(
