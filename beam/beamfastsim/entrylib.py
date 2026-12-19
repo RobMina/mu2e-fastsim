@@ -83,7 +83,7 @@ SIDES = 4                       # exit surface: 0 upstream face, 1 downstream fa
 ME = 0.51099895
 C_MM_NS = 299.792458
 UZ_MIN = 0.2                    # axial time shift only when both starts go the same way with |u_z| above this
-PERP_MIN = 0.05                 # stage-2 pitch transfer only when both exit directions have sin(theta) above this
+PERP_MIN = 0.05                 # pitch transfer only when both stage-start directions have sin(theta) above this
 S_CAP = 0.999                   # cap of the transferred sin(theta) (never below the donor's own)
 BACK_W = 10.0                   # stage-2 cos(theta) key weight below zero (the upstream magnetic mirror's edge)
 CHAIN = dict(h=10.0, s_max=30000.0, msc=True, layer_field=True, shell_curvature=True)  # DeviceChain's CE chain
@@ -247,7 +247,7 @@ def _pitch(xp, u1, T1, T1_donor, uz, T, uz_donor, T_donor):
     s1 = xp.hypot(u1[:, 0], u1[:, 1])
     ok = (sq > PERP_MIN) & (sd > PERP_MIN) & (s1 > 1e-6)
     s1d = xp.where(ok, s1, 1.0)
-    ratio = (_momentum(xp, T) * sq) / (_momentum(xp, T_donor) * xp.where(ok, sd, 1.0))
+    ratio = (_momentum(xp, T) * sq) / (xp.maximum(_momentum(xp, T_donor), 1e-9) * xp.where(ok, sd, 1.0))
     s1q = xp.minimum(s1d * _momentum(xp, T1_donor) * ratio / xp.maximum(_momentum(xp, T1), 1e-9),
                      xp.maximum(S_CAP, s1d))
     f = s1q / s1d

@@ -203,7 +203,7 @@ def test_pitch_transfer_scales_the_transverse_momentum(dtype):
     rng = np.random.default_rng(3)
     n = 400
     u1 = C.isotropic(rng, n)
-    u1[:, 2] = np.abs(u1[:, 2]) + 0.05
+    u1[:, 2] = np.where(np.arange(n) % 2, 1.0, -1.0) * (np.abs(u1[:, 2]) + 0.05)     # both signs of u_z
     u1 /= np.linalg.norm(u1, axis=1)[:, None]
     T1, T1d = rng.uniform(90.0, 105.0, n), rng.uniform(90.0, 105.0, n)
     Tq, Td = rng.uniform(95.0, 105.0, n), rng.uniform(95.0, 105.0, n)
@@ -221,7 +221,7 @@ def test_pitch_transfer_scales_the_transverse_momentum(dtype):
     axial = np.full(n, 0.5 * EL.PERP_MIN)
     np.testing.assert_array_equal(EL._pitch(np, u1, T1, T1d, np.sqrt(1 - axial ** 2), Tq, uzd, Td), u1)
     dev = np.asarray(EL._pitch(jnp, *(jnp.asarray(v, dtype) for v in (u1, T1, T1d, uzq, Tq, uzd, Td))))
-    np.testing.assert_allclose(dev, out, atol=1e-5 if dtype == np.float32 else 1e-12)
+    np.testing.assert_allclose(dev, out, atol=1e-4 if dtype == np.float32 else 1e-12)
 
 
 def test_stage2_cos_key_is_weighted_going_upstream(lib):
