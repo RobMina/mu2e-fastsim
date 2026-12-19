@@ -16,6 +16,7 @@ NeutralsFlash pools at the stock intensity law.
 | `run1a_mix1bb_batch256_neutrals.json` | 256 events | opt-in, a further approximation: the default with NeutralsFlash donor frames reused as well (below) |
 | `run1a_mix1bb_batch256_premix.json` | 256 events | opt-in, not validated: the default with `tracker_reuse` replaced by the premixed background pool (`premix`: 10,000 background events per time shift, [../DEVICE_BACKEND.md](../DEVICE_BACKEND.md)); its `premix` sizes (`copy_rows`, `touched_straws`, `crv_copy`, `compute`) are the usage maxima of 30 batches times 1.3-1.6; `crv_compute` is a first estimate (no touched FEB seen) |
 | `run1a_mix1bb_batch512_premix.json` | 512 events | opt-in, not validated: `run1a_mix1bb_batch512.json` with the premixed pool, its `premix` sizes the batch-256 ones doubled |
+| `run1a_mix1bb_batch1024_premix.json` | 1024 events | opt-in, not validated: `run1a_mix1bb_batch1024.json` with the premixed pool, its `premix` sizes the batch-256 ones times four |
 | `run1a_mix1bb_batch256_allreuse.json` | 256 events | opt-in, under test: the NeutralsFlash file with EleBeamFlash donor frames reused as well (all four streams; below) |
 | `run1a_mix1bb_batch512.json`, `run1a_mix1bb_batch1024.json` | 512, 1,024 events | opt-in, under test: the W6 default with every per-batch buffer scaled by 2 and 4 (below) |
 

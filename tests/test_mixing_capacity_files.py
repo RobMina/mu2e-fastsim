@@ -117,7 +117,8 @@ def test_capacity_file_contract(path):
     if path.name in ("run1a_mix1bb_batch256.json", "run1a_mix1bb_batch256_cpu.json",   # W6 defaults: thermal on hit
                      "run1a_mix1bb_batch256_neutrals.json", "run1a_mix1bb_batch256_allreuse.json",  # counters (and
                      "run1a_mix1bb_batch512.json", "run1a_mix1bb_batch1024.json",       # the opt-in files)
-                     "run1a_mix1bb_batch256_premix.json", "run1a_mix1bb_batch512_premix.json"):
+                     "run1a_mix1bb_batch256_premix.json", "run1a_mix1bb_batch512_premix.json",
+                     "run1a_mix1bb_batch1024_premix.json"):
         expected["thermal_counters"] = "hit"
     assert options == expected
 
