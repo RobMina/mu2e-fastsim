@@ -575,3 +575,60 @@ def test_bench_sets_the_median_only_before_the_first_step(monkeypatch):
     with pytest.raises(ValueError):
         bench._set_median("p2")
     assert TC.MEDIAN == "exact"
+
+
+def test_approx_levels_set_and_refused_after_the_first_step(monkeypatch):
+    """trigger.device.approx: each level sets its module settings; bench refuses another level once a step ran."""
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import approx, bench, helix, mva, timecluster as TC
+    for mod, attr in ((TC, "MEDIAN"), (mva, "LEVEL"), (TC, "F64"), (helix, "F64"), (TC, "NCAND"), (TC, "NPEAK"),
+                      (TC, "NTC")):
+        monkeypatch.setattr(mod, attr, getattr(mod, attr))
+    monkeypatch.setattr(bench, "_STEPPED", [False])
+    monkeypatch.setattr(bench, "_WARM", set())
+    assert approx.current() == approx.DEFAULTS
+    approx.apply(mva="fast", strict_float="f32", tc_slots="32x12")
+    assert (mva.LEVEL, TC.F64, helix.F64, TC.NCAND, TC.NPEAK, TC.NTC) == ("fast", jnp.float32, jnp.float32, 32, 12, 12)
+    assert approx.current() == {**approx.DEFAULTS, "mva": "fast", "strict_float": "f32", "tc_slots": "32x12"}
+    for bad in ({"mva": "int8"}, {"tc_slots": "8x4"}, {"bogus": "x"}):
+        with pytest.raises(ValueError):
+            approx.apply(**bad)
+    bench._set_approx({"mva": "tf32"})                  # before a step: the others go back to their defaults
+    assert approx.current() == {**approx.DEFAULTS, "mva": "tf32"}
+    bench._STEPPED[0] = True
+    bench._set_approx({"mva": "tf32"})                  # the same levels: nothing to do
+    with pytest.raises(ValueError):
+        bench._set_approx({"mva": "stock"})
+    with pytest.raises(ValueError):
+        bench._set_approx({"mva": "tf32", "tc_slots": "16x8"})
+
+
+def test_mva_levels_agree_with_the_stock_evaluation(monkeypatch):
+    """mva.evaluate_level: stock is evaluate_stock; fast agrees with it to float32 rounding, tf32 and bf16 to their
+    input precision, with per-row layers too."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import exact, mva
+    rng = np.random.default_rng(3)
+    net = {"act": "sigmoid", "norm": True, "offset": rng.normal(size=4).astype(np.float32),
+           "scale": rng.uniform(0.5, 2, 4).astype(np.float32),
+           "layers": [rng.normal(size=(5, 6)).astype(np.float32), rng.normal(size=(7, 1)).astype(np.float32)]}
+    x = rng.normal(size=(50, 4)).astype(np.float32)
+    rows = [np.broadcast_to(w, (50,) + w.shape) * rng.uniform(0.9, 1.1, (50, 1, 1)).astype(np.float32)
+            for w in net["layers"]]
+    out = {}
+    for layers in (None, rows):
+        for lvl in ("stock", "fast", "tf32", "bf16"):
+            monkeypatch.setattr(mva, "LEVEL", lvl)
+            with exact.strict(jnp.zeros(1, jnp.int32)):
+                out[lvl] = np.asarray(jax.jit(lambda a, l=layers: mva.evaluate_level(net, a, l))(x))
+        with exact.strict(jnp.zeros(1, jnp.int32)):
+            ref = np.asarray(jax.jit(lambda a, l=layers: mva.evaluate_stock(net, a, l))(x))
+        np.testing.assert_array_equal(out["stock"], ref)
+        np.testing.assert_allclose(out["fast"], ref, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(out["tf32"], ref, atol=1e-2)
+        np.testing.assert_allclose(out["bf16"], ref, atol=5e-2)
+    monkeypatch.setattr(mva, "LEVEL", "int8")
+    with pytest.raises(ValueError):
+        mva.evaluate_level(net, x)

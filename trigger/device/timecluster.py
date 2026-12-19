@@ -432,7 +432,7 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
     idx = jnp.arange(H, dtype=I32)
 
     def mva_of(x):
-        return mva.evaluate_stock(net_c, x, layers)
+        return mva.evaluate_level(net_c, x, layers)   # mva.LEVEL: stock unless approximation mva
 
     def inputs(t0, pphi, rows=None):
         c_, p_, f_ = (cht, phi_h, feats) if rows is None else (cht[rows], phi_h[rows], feats[rows])

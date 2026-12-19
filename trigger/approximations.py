@@ -1,10 +1,11 @@
 """W8 (device digis -> trigger decisions): the approximations of the device trigger.
 
-tc_median has a switch (trigger.device.timecluster.MEDIAN); the others are listed with their stock alternative, the
+tc_median, mva, strict_float and tc_slots have switches (trigger/device/approx.py); the others are listed with their stock alternative, the
 stock replay (trigger/replay.py with the fast digis, paired by trigger/hybrid), which runs the stock trigger instead
 of the device one. Read by
 ``python3 -m trigger.device.run decide`` (--approx-preset, --approx, --approximations) and by
-``python3 -m mu2efastsim.bench trigger.device.bench:step`` (keyword tc_median); the record goes into the
+``python3 -m mu2efastsim.bench trigger.device.bench:step`` (keywords tc_median, mva, strict_float, tc_slots;
+trigger/device/approx.py sets them before the chain compiles); the record goes into the
 decide JSON and the bench report. The device precision (--precision) is not an approximation level here.
 """
 from mu2efastsim.approximations import PORT, Approximation, Workflow
@@ -24,6 +25,31 @@ WORKFLOW = Workflow(
             stock="TimeClusterFinder's boost weighted_p_square_quantile (the p2 level is its transcription)",
             switch="trigger.device.timecluster.MEDIAN; bench step(tc_median=); "
                    "run decide --approx tc_median=exact"),
+        Approximation(
+            "mva", "time clusters: the MVA of TimeClusterFinder's refinement and recovery as stock (MVATools::evalMVA's "
+            "sequential float sums, glibc's expf) or as matmuls with float32 sums and jnp.exp: fast (float32 inputs), "
+            "tf32 (TF32 inputs where the GPU has them), bf16 (bfloat16 inputs); on the development dumps fast and tf32 "
+            "change no decision and bf16 about 110 of 975,000",
+            levels=("stock", "fast", "tf32", "bf16"), default="stock",
+            sets={"fast": {"mva": "fast"}, "tf32": {"mva": "tf32"}, "bf16": {"mva": "bf16"}}, fast="fast",
+            fidelity="stock", alternative=PORT, stock="MVATools::evalMVA (the stock level is its transcription)",
+            switch="trigger.device.mva.LEVEL; bench step(mva=); run decide --approx mva=fast"),
+        Approximation(
+            "strict_float", "time clusters and helices: the stock double steps in float64 in either precision of the "
+            "chain (f64) or in float32 (f32); on the development dumps no decision changes in the float32 chain and "
+            "about 400 of 975,000 in the float64 chain",
+            levels=("f64", "f32"), default="f64", sets={"f32": {"strict_float": "f32"}}, fast="f32", fidelity="f64",
+            alternative=PORT, stock="TimeClusterFinder / RobustHelixFinder double arithmetic (the f64 level)",
+            switch="trigger.device.timecluster.F64 and helix.F64; bench step(strict_float=); "
+                   "run decide --approx strict_float=f32"),
+        Approximation(
+            "tc_slots", "time clusters: candidate bins x peak slots per event, 64x16 (stock capacity), 32x12 (above the "
+            "development dumps' largest event, 25 candidates and 10 peaks) or 16x8 (below it; overflow flagged)",
+            levels=("64x16", "32x12", "16x8"), default="64x16",
+            sets={"32x12": {"tc_slots": "32x12"}, "16x8": {"tc_slots": "16x8"}}, fast="16x8", fidelity="64x16",
+            alternative=PORT, stock="TimeClusterFinder (no fixed capacity; 64x16 holds every event seen)",
+            switch="trigger.device.timecluster.NCAND / NPEAK; bench step(tc_slots=); "
+                   "run decide --approx tc_slots=32x12"),
     ),
     fixed={
         "compact_helix_fit": "compact device helix fit in place of RobustHelixFinder/AgnosticHelixFinder; " + REPLAY,

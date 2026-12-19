@@ -442,8 +442,9 @@ def main(argv=None):
         try:
             selection = approximations.from_args(args, WORKFLOW)
             args.approximations_record = selection.record()
-            from . import timecluster                      # approximation tc_median: before the chain compiles
-            timecluster.MEDIAN = selection.apply_kwargs({}).get("tc_median", "p2")
+            from . import approx                           # approximation levels: before the chain compiles
+            kw = selection.apply_kwargs({})
+            approx.apply(**{**approx.DEFAULTS, **{k: v for k, v in kw.items() if k in approx.LEVELS}})
         except ValueError as e:
             d.error(str(e))
     {"response": cmd_response, "response-binned": cmd_response_binned, "decide": cmd_decide}[args.cmd](args)
