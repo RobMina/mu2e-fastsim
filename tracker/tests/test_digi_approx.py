@@ -96,3 +96,17 @@ def test_narrow_volt_windows_run(cond, approx, window):
     assert set(out) == set(exact) and len(out["ev"]) == len(exact["ev"]) > 0
     assert all(out[k].shape == exact[k].shape and out[k].dtype == exact[k].dtype for k in exact)
     assert np.all(out["tdc"] > 0)
+
+
+def test_kernel_cache_follows_the_level(cond, monkeypatch):
+    """The electronics kernel cache keys on the approximation level: a level set in TRKFASTSIM_APPROX after a kernel
+    was built gives another kernel (no cache_clear needed), and the explicit approx= and the environment agree."""
+    _clear()
+    monkeypatch.setenv(DJ.APPROX_ENV, "table_float=float16")
+    approx = DJ._electronics_kernel(cond, 4, 4, 1)
+    monkeypatch.delenv(DJ.APPROX_ENV)
+    exact = DJ._electronics_kernel(cond, 4, 4, 1)
+    assert approx is not exact
+    assert DJ._electronics_kernel(cond, 4, 4, 1, approx="table_float=float16") is approx
+    assert DJ._electronics_kernel(cond, 4, 4, 1, approx="") is exact
+    _clear()
