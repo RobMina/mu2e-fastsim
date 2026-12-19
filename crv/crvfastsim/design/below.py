@@ -106,6 +106,36 @@ def _range_table(mat):
     return TR._RANGE_TABLES[getattr(mat, "name", id(mat))]
 
 
+_WORLDS = []          # recent BelowWorlds by below_world's key: the GDML walk takes seconds (most recent last)
+_TRANSPORTS = []      # recent device StepTransports by (world, box, step, batch): see device_transport
+_REUSE_KEEP = 4       # entries kept in each
+
+
+def _recent(cache, key, make):
+    """The cached value of key (moved to the end), or make() stored under it (the oldest entry dropped past
+    _REUSE_KEEP)."""
+    for i, (k, v) in enumerate(cache):
+        if k == key:
+            cache.append(cache.pop(i))
+            return v
+    v = make()
+    cache.append((key, v))
+    del cache[:-_REUSE_KEEP]
+    return v
+
+
+def below_world(gdml_path, lo, hi, y_plane, tubes=False, cell=250.0, tube_skip=()):
+    """BelowWorld(...), the same object again for the same arguments and an unchanged GDML file (path, inode, size,
+    modification and status-change times): a BelowWorld is read-only once built, so a caller building replicas or a
+    world path more than once in a process walks the GDML once."""
+    st = os.stat(gdml_path)
+    key = (os.path.abspath(gdml_path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+           tuple(np.asarray(lo, float).tolist()), tuple(np.asarray(hi, float).tolist()), float(y_plane), bool(tubes),
+           float(cell), tuple(tube_skip))
+    return _recent(_WORLDS, key, lambda: BelowWorld(gdml_path, lo, hi, y_plane, tubes=tubes, cell=cell,
+                                                    tube_skip=tube_skip))
+
+
 class BelowWorld:
     """Non-CRV material below y_plane inside [lo, hi] (global mm) of one GDML world."""
 
@@ -235,16 +265,26 @@ def replica_backend(backend, tubes=False):
     return backend
 
 
-def device_transport(bw, lo, hi, step=500.0, batch_size=DEVICE_BATCH):
+def device_transport(bw, lo, hi, step=500.0, batch_size=DEVICE_BATCH, reuse=True):
     """hep-simkernels StepTransport of a BelowWorld's pieces to the box [lo, hi], drawing slab slices with this
-    package's fast Urban sampler (eloss_transport_jax). The tube / polycone shells have no device column: fails closed."""
+    package's fast Urban sampler (eloss_transport_jax). The tube / polycone shells have no device column: fails closed.
+    The same instance again for the same world object and arguments: its compiled programs are then reused, where a
+    fresh instance compiles them again or reads them back from the persistent compile cache (seconds each). reuse
+    False: a fresh instance, not kept (a world built for one call, such as a CutWorld)."""
     if bw.tubes:
         raise NotImplementedError("below backend jax: the tube / polycone shells (BelowConfig.tubes) have no device "
                                   "column yet; use backend numpy")
     from mu2efastsim import transport_jax as HT
     from .. import eloss_transport_jax as sampling
-    return HT.StepTransport(bw.pieces, bw.material, lo, hi, step=step, batch_size=batch_size,
-                            sampler=sampling.sample_loss)
+    def make():
+        return HT.StepTransport(bw.pieces, bw.material, lo, hi, step=step, batch_size=batch_size,
+                                sampler=sampling.sample_loss)
+    if not reuse:
+        return make()
+    key = (id(bw), tuple(np.asarray(lo, float).tolist()), tuple(np.asarray(hi, float).tolist()), float(step),
+           int(batch_size))
+    # the entry holds the world, so its id is not reused while the entry lives
+    return _recent(_TRANSPORTS, key, lambda: (bw, make()))[1]
 
 
 def device_replicas(st, o, d, p, idx, R, seed, lo, hi):
@@ -491,7 +531,7 @@ def build_world(muons, cfg, dg, cache_dir=None, log=None, chunk=50_000):
     n = len(o)
     blo, bhi = bars_box(dg, cfg.margin_mm)
     y_plane = float(o[:, 1].max()) + 1.0 if n else 0.0
-    bw = BelowWorld(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
+    bw = below_world(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
     mats = tuple(bw.mats)
     mid = {m: i for i, m in enumerate(mats)}
     t_end = np.minimum(_t_end(dg, o, d, cfg.crv_pad_mm), exit_t(o, d, blo, bhi))
@@ -595,7 +635,7 @@ def build_replicas(muons, cfg, dg, cache_dir=None, log=None):
     p = np.asarray(muons["p"], np.float64)
     blo, bhi = bars_box(dg, cfg.margin_mm)
     y_plane = float(o[:, 1].max()) + 1.0 if len(o) else 0.0
-    bw = BelowWorld(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
+    bw = below_world(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
     lo, hi = bars_box(dg, cfg.crv_pad_mm)
     if cfg.affect not in AFFECT:
         raise ValueError(f"below affect {cfg.affect!r}: expected one of {AFFECT}")

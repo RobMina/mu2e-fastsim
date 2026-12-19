@@ -21,6 +21,14 @@ from test_design import COUNTERS, _ctx, _muons                           # noqa:
 DTYPES = [np.float64, np.float32]
 
 
+@pytest.fixture(autouse=True)
+def _fresh_below_caches():
+    """No BelowWorld or StepTransport kept by one test reaches another (below_world / device_transport reuse)."""
+    BL._WORLDS.clear(), BL._TRANSPORTS.clear()
+    yield
+    BL._WORLDS.clear(), BL._TRANSPORTS.clear()
+
+
 @pytest.fixture
 def counters(tmp_path):
     p = tmp_path / "crv_counters_test.txt"
@@ -827,7 +835,9 @@ def test_device_build_replicas_in_blocks(counters, tmp_path, monkeypatch):
     one = BL.build_replicas(mu, cfg, dg)
     assert (np.diff(one.seg_rep) >= 0).all() and set(one.seg_rep.tolist()) == set(range(120 * 3))
     monkeypatch.setattr(BL, "BUILD_BLOCK", 50)
-    blk, again = BL.build_replicas(mu, cfg, dg), BL.build_replicas(mu, cfg, dg)
+    blk = BL.build_replicas(mu, cfg, dg)
+    BL._WORLDS.clear(), BL._TRANSPORTS.clear()                  # the rebuild: a fresh world and transport
+    again = BL.build_replicas(mu, cfg, dg)
     assert (np.diff(blk.seg_rep) >= 0).all() and set(blk.seg_rep.tolist()) == set(range(120 * 3))
     for f in ("seg_rep", "start", "direction", "length", "p", "offset"):
         np.testing.assert_array_equal(getattr(blk, f), getattr(again, f), err_msg=f)
@@ -846,3 +856,42 @@ def test_device_build_replicas_in_blocks(counters, tmp_path, monkeypatch):
         for f in ("start", "direction", "length", "p", "offset"):
             np.testing.assert_allclose(getattr(other, f), getattr(one, f), rtol=tol, atol=tol, err_msg=f)
 
+
+
+def test_world_and_transport_are_reused(counters, tmp_path, monkeypatch):
+    """below_world hands back the same BelowWorld for the same arguments and an unchanged GDML file (a changed file or
+    other arguments build a new one); device_transport the same StepTransport for the same world and arguments, so
+    its compiled programs are reused; a second build_replicas builds neither again and gives the same replicas."""
+    g = tmp_path / "w.gdml"
+    g.write_text("<gdml/>")
+    built = []
+
+    def make(*a, **k):
+        built.append(a)
+        return BoxWorld((materials.CONCRETE_MARS, 4000.0, 5000.0), (materials.BY_NAME["MildSteel"], 3000.0, 3200.0))
+    monkeypatch.setattr(BL, "BelowWorld", make)
+    dg = M.build(M.Design(), counters)
+    lo, hi = BL.bars_box(dg, 1000.0)
+    a = BL.below_world(str(g), lo, hi, 6001.0)
+    assert BL.below_world(str(g), lo.copy(), hi.copy(), 6001.0) is a and len(built) == 1
+    assert BL.below_world(str(g), lo, hi, 6002.0) is not a
+    g.write_text("<gdml></gdml>")                 # the file changed: built again
+    assert BL.below_world(str(g), lo, hi, 6001.0) is not a and len(built) == 3
+    pytest.importorskip("jax")
+    st = BL.device_transport(a, lo, hi, 500.0)
+    assert BL.device_transport(a, lo.copy(), hi.copy(), 500.0) is st
+    assert BL.device_transport(a, lo, hi, 250.0) is not st
+    assert BL.device_transport(BL.below_world(str(g), lo, hi, 6001.0), lo, hi, 500.0) is not st
+    mu = _muons(60, seed=8)
+    cfg = BL.BelowConfig(gdml=str(g), mode="replicas", replicas=2, affect="all", backend="jax")
+    n0 = len(built)
+    one = BL.build_replicas(mu, cfg, dg)
+    two = BL.build_replicas(mu, cfg, dg)
+    assert len(built) == n0 + 1
+    BL._WORLDS.clear(), BL._TRANSPORTS.clear()
+    fresh = BL.build_replicas(mu, cfg, dg)                      # a fresh world and transport: the same replicas
+    assert len(built) == n0 + 2
+    for f in ("seg_rep", "start", "direction", "length", "p", "offset"):
+        np.testing.assert_array_equal(getattr(one, f), getattr(two, f), err_msg=f)
+        np.testing.assert_array_equal(getattr(one, f), getattr(fresh, f), err_msg=f)
+    assert BL.device_transport(a, lo, hi, 500.0, reuse=False) is not BL.device_transport(a, lo, hi, 500.0)
