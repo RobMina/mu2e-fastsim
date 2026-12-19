@@ -209,7 +209,7 @@ def test_trigger_hit_order_gives_the_input_order_results(monkeypatch):
 
 def test_trigger_tiered_batches_cover_every_event_within_the_budget():
     """run.tiered_batches: every event once, in digi-count order; each block of hit axis H (the largest tier of its
-    events) holds tier_events(H) events (a power of two, emin to emax, E x H within the hit budget unless it is already
+    events, or of the events that shrank it at a tier boundary) holds tier_events(H) events (a power of two, emin to emax, E x H within the hit budget unless it is already
     emin), full but the last, so its shapes are tiered_shapes'; each event's hits packed as in its own block."""
     from trigger.device import run
     rng = np.random.default_rng(11)
@@ -228,7 +228,7 @@ def test_trigger_tiered_batches_cover_every_event_within_the_budget():
         assert nb == len(r) <= E and E & (E - 1) == 0 and 8 <= E <= 512 and H & (H - 1) == 0 and H >= 16
         assert E * H <= 1 << 14 or E == 8
         assert E == run.tier_events(H, 1 << 14, 8, 512) and max(max(16, 1 << (max(int(sizes[i]), 1) - 1).bit_length())
-                                                                for i in r) == H
+                                                                for i in r) <= H      # a boundary block: a larger tier's
         assert b["event"][:nb].tolist() == r.tolist() and not b["valid_event"][nb:].any()
         assert b["valid"].sum(axis=1)[:nb].tolist() == [sizes[i] for i in r]
         for j, i in enumerate(r[:5]):
