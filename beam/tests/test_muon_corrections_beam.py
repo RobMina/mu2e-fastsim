@@ -56,18 +56,19 @@ def _close(a, b, dtype, msg):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_ts_device_slots_correct_muons_only(monkeypatch, dtype):
-    """Same keys per particle index: pions agree with the corrections on and off; mu- and mu+ in the same slots differ
-    on (Barkas, Mott); each charge's mean loss in the slab moves as its own corrected dE/dx."""
+    """Same keys per particle index: pions (still pions at the end) agree with the corrections on and off; mu- and
+    mu+ in the same slots differ on (Barkas, Mott); each charge's mean loss in the slab moves as its own corrected
+    dE/dx."""
     half = np.arange(64) < 32
     runs = [np.where(half, 13, 211), np.where(half, -13, 211)]
     off_m, off_p = _ts(runs, dtype)
     monkeypatch.setattr(MUC, "ON", True)
     on_m, on_p = _ts(runs, dtype)
-    for name in dev.TSState._fields:
-        if name == "pdg":
-            continue
-        for on, off in ((on_m, off_m), (on_p, off_p)):
-            _close(getattr(on, name)[~half], getattr(off, name)[~half], dtype, name)
+    for on, off in ((on_m, off_m), (on_p, off_p)):
+        pions = ~half & (off.pdg == 211) & (on.pdg == 211)   # a pion that decayed is a muon, and takes the corrections
+        assert pions.sum() >= 24
+        for name in dev.TSState._fields:
+            _close(getattr(on, name)[pions], getattr(off, name)[pions], dtype, name)
     assert not np.array_equal(on_m.p[half], on_p.p[half])
     assert np.isfinite(on_m.p).all() and np.isfinite(on_p.p).all()
     t0 = np.hypot(P0, eloss.MMU) - eloss.MMU
