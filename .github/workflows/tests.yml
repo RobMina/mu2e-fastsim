@@ -263,7 +263,7 @@ jobs:
               dist=${{ matrix.dist_slow || matrix.dist || 'worksteal' }}
               workers=${{ matrix.workers_slow || matrix.workers || 4 }} ;;
           esac
-          python -m pytest -q -p no:cacheprovider -n $workers --dist $dist --durations=15 \
+          python -m pytest -q -p no:cacheprovider -n $workers --dist $dist --durations=0 --durations-min=0.5 \
             --junitxml="$RUNNER_TEMP/junit/${{ env.CACHE }}.xml" -o junit_family=xunit1 ${{ steps.tier.outputs.args }} $tests
           if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/2' }}" = 1/2 ]; then
             python -m pytest -q -p no:cacheprovider container/tests
