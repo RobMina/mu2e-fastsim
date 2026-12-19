@@ -1,0 +1,43 @@
+# CRV SiPM bias-scan runs (raw.mu2e.lowth_crv.kpp_crv.art) used for the per-channel spectra.
+# run    scan     note
+# ECL 5456, FEB threshold 0x5 (dark pulses recorded: ~0.3 pulses per channel per 2.9 us window)
+124285   ecl5456
+124286   ecl5456
+124287   ecl5456
+124288   ecl5456
+124289   ecl5456
+124290   ecl5456
+124291   ecl5456  # the remapped ROC 4 fragment fails to decode in every even event (reducer: live-ROC selection)
+124293   ecl5456
+124294   ecl5456
+124295   ecl5456
+124296   ecl5456
+124297   ecl5456
+124298   ecl5456
+124299   ecl5456
+124300   ecl5456
+124302   ecl5456
+# ECL 5566 bias scan (dark pulses recorded at every step)
+124675   ecl5566
+124676   ecl5566
+124677   ecl5566
+124678   ecl5566
+124679   ecl5566
+124680   ecl5566
+124681   ecl5566
+124682   ecl5566
+124683   ecl5566
+124684   ecl5566
+124685   ecl5566
+124686   ecl5566
+124687   ecl5566
+124688   ecl5566
+124689   ecl5566
+124690   ecl5566
+124691   ecl5566
+124692   ecl5566
+124693   ecl5566
+124694   ecl5566
+124695   ecl5566
+# Not used: ECL 5456 runs at FEB threshold 0x50 (124270-124284): 0.2 pulses per event with a median height of
+# ~160 ADC (one PE is ~20 ADC), so no dark-pulse spectrum.
