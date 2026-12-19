@@ -25,7 +25,10 @@ energy would end at or below zero has stopped (no exit, no entry), as in the cha
 corrected for the query's start (:func:`_transit`): scaled by the speed ratio (donor's start over query's), plus the
 axial offset of the two starts over the query's axial velocity when both go the same way along the axis (|u_z| above
 :data:`UZ_MIN`). The stage-2 plane direction is the donor's with its transverse momentum scaled by the query's over the
-donor's at the envelope exit (:func:`_pitch`, the adiabatic invariant), so a donor at another pitch serves the query's.
+donor's at the envelope exit (:func:`_pitch`, the adiabatic invariant), so a donor at another pitch serves the query's;
+stage 1 does the same for the exit direction from the start's pitch. The stage-2 cos(theta) key is weighted
+:data:`BACK_W` below zero: going upstream, whether the field gradient sends the track back to the plane is a sharp edge
+in pitch, and the weight keeps upstream-going donors within it.
 
 A draw: within the query's cell (group x energy bin, x surface-coordinate bin in stage 2), the K nearest donors in the
 scaled keys among a window of the cell's donors around the query in cos(theta) (hepsimlib.donors.nearest_centered_jax),
@@ -59,7 +62,8 @@ class LibraryMismatch(ValueError):
     """An entry library built for another target, layout, field or chain than the run's (refused at load)."""
 
 
-SCHEMA = 2                      # 2: nearest donors beyond max_distance (level 1), start states for the time
+SCHEMA = 3                      # 2: nearest donors beyond max_distance (level 1), start states for the time;
+#                                 3: stage-2 cos(theta) key weighted BACK_W below zero
 TARGET = "beam.entrylib-target"
 DS = "beam.entrylib-ds"
 FALLBACK = "donor_level"        # 0 nearest within max_distance, 1 nearest beyond, 2 uniform in the coarse group, 3 none
@@ -80,7 +84,8 @@ ME = 0.51099895
 C_MM_NS = 299.792458
 UZ_MIN = 0.2                    # axial time shift only when both starts go the same way with |u_z| above this
 PERP_MIN = 0.05                 # stage-2 pitch transfer only when both exit directions have sin(theta) above this
-S_CAP = 0.999                   # cap of the transferred sin(theta) at the plane (keeps every draw's outcome)
+S_CAP = 0.999                   # cap of the transferred sin(theta) (never below the donor's own)
+BACK_W = 10.0                   # stage-2 cos(theta) key weight below zero (the upstream magnetic mirror's edge)
 CHAIN = dict(h=10.0, s_max=30000.0, msc=True, layer_field=True, shell_curvature=True)  # DeviceChain's CE chain
 PERFORMANCE_KW = ("lanes", "unroll", "shrink", "chunk", "min_bucket", "cand_frac", "slab_frac")  # same physics
 CHUNK = 16384                   # queries per device draw step (memory ~ CHUNK x window x keys)
@@ -174,10 +179,13 @@ def keys1(xp, frame, x, u, T):
 
 def keys2(xp, frame, x, u, T, side):
     """Stage-2 keys of envelope exit states: (azimuth phi, keys [n, 4] in KEYS2 order); the surface coordinate is
-    z - zc on the radius (sides 2, 3) and r on the end faces."""
+    z - zc on the radius (sides 2, 3) and r on the end faces; cos(theta) is weighted :data:`BACK_W` below zero
+    (going upstream, whether the gradient field reflects the track to the plane is a sharp edge in pitch, about
+    0.02 wide in cos(theta), narrower than the unweighted donor window)."""
     r, phi, psi = _polar(xp, frame, x, u)
     s = xp.where(side >= 2, x[:, 2] - frame["zc"], r)
-    return phi, xp.stack([s, u[:, 2], psi, T], axis=1)
+    c = u[:, 2]
+    return phi, xp.stack([s, xp.where(c < 0, BACK_W * c, c), psi, T], axis=1)
 
 
 def _refuse_outside(frame, x):
@@ -228,18 +236,20 @@ def _momentum(xp, T):
 
 
 def _pitch(xp, u1, T1, T1_donor, uz, T, uz_donor, T_donor):
-    """Stage-2 plane direction of the query from its donor's (adiabatic invariant p_perp^2 / B, nearby exit points
-    in the same field): the donor's transverse momentum at the plane times the ratio of the query's to the donor's
-    transverse momentum at the envelope exit; the transverse azimuth and the sign of u_z stay the donor's. Applied
-    when both exit directions have sin(theta) > :data:`PERP_MIN`; the sine at the plane is capped at :data:`S_CAP`,
-    so no draw changes its outcome."""
+    """The query's direction at the end of a stage from its donor's (adiabatic invariant p_perp^2 / B, nearby starts
+    in the same field): the donor's transverse momentum at the end times the ratio of the query's to the donor's
+    transverse momentum at the stage's start (stage 1: the start in the target; stage 2: the envelope exit); the
+    transverse azimuth and the sign of u_z stay the donor's. Applied when both start directions have sin(theta) >
+    :data:`PERP_MIN`; the transferred sine is capped at :data:`S_CAP` (or the donor's own, if larger), so no draw
+    changes its outcome and an identical start changes nothing."""
     sq = xp.sqrt(xp.maximum(1.0 - uz * uz, 0.0))
     sd = xp.sqrt(xp.maximum(1.0 - uz_donor * uz_donor, 0.0))
     s1 = xp.hypot(u1[:, 0], u1[:, 1])
     ok = (sq > PERP_MIN) & (sd > PERP_MIN) & (s1 > 1e-6)
     s1d = xp.where(ok, s1, 1.0)
     ratio = (_momentum(xp, T) * sq) / (_momentum(xp, T_donor) * xp.where(ok, sd, 1.0))
-    s1q = xp.minimum(s1d * _momentum(xp, T1_donor) * ratio / xp.maximum(_momentum(xp, T1), 1e-9), S_CAP)
+    s1q = xp.minimum(s1d * _momentum(xp, T1_donor) * ratio / xp.maximum(_momentum(xp, T1), 1e-9),
+                     xp.maximum(S_CAP, s1d))
     f = s1q / s1d
     c1 = xp.where(u1[:, 2] < 0, -1.0, 1.0) * xp.sqrt(xp.maximum(1.0 - s1q * s1q, 0.0))
     new = xp.stack([u1[:, 0] * f, u1[:, 1] * f, c1], axis=1)
@@ -412,13 +422,16 @@ def _fields(name, kind_text, axes_text, outputs, tab, **provenance):
                      dict(name="time transfer", description="the donor's time change scaled by the speed ratio of the "
                           "starts, plus the axial offset of the starts over the query's axial velocity when both go "
                           f"the same way along the axis (|u_z| > {UZ_MIN})", tested=False),
-                     dict(name="pitch transfer", description="stage 2: the donor's transverse momentum at the plane "
-                          "scaled by the query's over the donor's at the envelope exit (adiabatic invariant, same "
-                          f"field; both exit sines above {PERP_MIN}, plane sine capped at {S_CAP})", tested=False)],
+                     dict(name="pitch transfer", description="both stages: the donor's transverse momentum at the "
+                          "stage's end scaled by the query's over the donor's at its start (adiabatic invariant, same "
+                          f"field; both start sines above {PERP_MIN}, sine capped at {S_CAP})", tested=False),
+                     dict(name="mirror edge in pitch", description="stage 2: cos(theta) weighted "
+                          f"{BACK_W} below zero, so upstream-going queries take donors at their own pitch; whether "
+                          "the track comes back to the plane is a sharp edge in it", tested=False)],
         config_hash=LH.digest(dict(K=K, max_distance=MAX_DISTANCE, cos_scale=COS_SCALE, keys1=KEYS1, scales1=SCALES1,
                                    keys2=KEYS2, scales2=SCALES2, nt1=NT1, nt2=NT2, ns2=NS2, margin=MARGIN,
                                    draw="nearest_centered", uz_min=UZ_MIN, perp_min=PERP_MIN, s_cap=S_CAP,
-                                   schema=SCHEMA)))
+                                   back_w=BACK_W, schema=SCHEMA)))
     reasons = dict(source="not given to save()", generator="not given to save()", release="not given to save()",
                    seeds="not given to save()", geometry="not given to save()", split="not given to save()")
     fields.update(provenance)
@@ -565,8 +578,10 @@ def sample_numpy_uniforms(lib, us, x, u, T, t, positron=False):
     r1, l1 = _draw_numpy(t1, g, c, kq, us[:, :2], PSI1)
     rr = np.maximum(r1, 0)
     xe = _rotz(np, t1["x"][rr].astype(float), phi) + org
-    ue = _rotz(np, t1["u"][rr].astype(float), phi)
     Te = T + t1["dT"][rr]
+    T01 = t1["T0"][rr].astype(float)
+    ue = _pitch(np, _rotz(np, t1["u"][rr].astype(float), phi), Te, T01 + t1["dT"][rr], u[:, 2], T,
+                t1["uz0"][rr].astype(float), T01)
     zq = x[:, 2] - fr["zc"]
     te = t + _transit(np, t1["dt"][rr].astype(float), t1["T0"][rr].astype(float), t1["z0"][rr].astype(float),
                       t1["uz0"][rr].astype(float), T, zq, u[:, 2])
@@ -693,8 +708,9 @@ def _sample_rows(t1, t2, fr, us, x, u, T, t, static, positron):
     g, c, phi, kq = _stage1_cells(jnp, t1, fr, x, u, T, sp, fr["foil_z"].shape[0])
     r1, l1 = _draw_jax(t1, w1, it1, per1, g, c, kq, us[:, :2], W1, PSI1)
     xe = _rotz(jnp, t1["x"][r1], phi) + org
-    ue = _rotz(jnp, t1["u"][r1], phi)
     Te = T + t1["dT"][r1]
+    ue = _pitch(jnp, _rotz(jnp, t1["u"][r1], phi), Te, t1["T0"][r1] + t1["dT"][r1], u[:, 2], T, t1["uz0"][r1],
+                t1["T0"][r1])
     te = t + _transit(jnp, t1["dt"][r1], t1["T0"][r1], t1["z0"][r1], t1["uz0"][r1], T, x[:, 2] - fr["zc"], u[:, 2])
     ex = (l1 < 3) & t1["exited"][r1] & (Te > 0)
     side = t1["side"][r1].astype(jnp.int64)
