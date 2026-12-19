@@ -591,7 +591,7 @@ def _library_tracker(c, caps, batch_events, pool, library):
             k_i = (rank == i) & inwin & (clock >= ready[first])
             ready = ready.at[jnp.where(k_i, first, N)].set(clock + c.deadTimeDigital, mode="drop")
             keep = keep | k_i
-        spec = jax.eval_shape(lambda: compute.apply_with_usage(collection, timing, assets_compute, key)[0])
+        spec = jax.eval_shape(lambda a: compute.apply_with_usage(collection, timing, a, key)[0], assets_compute)
         merged = {"adc": u["adc"], "tdc": tdc, "tot": u["tot"], "pmp": u["pmp"], "t_analog": u["t_analog"],
                   "mask": keep, "ev": owner, "sid": sid}
         merged = {name: value.astype(spec[name].dtype) for name, value in merged.items() if name in spec}
