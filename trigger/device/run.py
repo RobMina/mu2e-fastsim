@@ -110,7 +110,12 @@ def tiered_batches(keys, ev, budget=1 << 18, hmin=64, emin=128, emax=8192):
     next events as fit E x H <= `budget` padded hit slots (E a power of two in [emin, emax], H the power-of-two hit axis
     of its largest event), so the many small events go in a few wide blocks and the few large ones in narrow blocks.
     Yields (rows, n, block) as `sorted_batches`: every event's result is the same (each event is computed on its own
-    hits; only the padding differs); put results back with `unsort`."""
+    hits; only the padding differs); put results back with `unsort`. emin and emax are powers of two, 1 <= emin <= emax
+    (so E stays a power of two in [emin, emax] whatever the halving and the last block's padding)."""
+    pow2 = lambda x: int(x) >= 1 and int(x) & (int(x) - 1) == 0
+    if not (pow2(emin) and pow2(emax) and emin <= emax and budget >= 1):
+        raise ValueError(f"tiered_batches: emin and emax must be powers of two with 1 <= emin <= emax and budget >= 1, "
+                         f"not emin={emin}, emax={emax}, budget={budget}")
     order = hit_order(ev)
     cnt = np.array([len(s) for s in ev["sid"]], np.int64)[order]
     N, i = len(order), 0
