@@ -20,6 +20,7 @@ channels and runs, V_ov = V - V_bd of each channel.
 
     python -m crvfastsim.objective.biasscan_fit stage1 OUT.npz red_*.npz [--dtype float32|float64]
     python -m crvfastsim.objective.biasscan_fit stage2 OUT.json stage1_*.npz --bias bias.csv
+    python -m crvfastsim.objective.biasscan_fit stage2free OUT.json stage1_*.npz --nominal steps.csv
     python -m crvfastsim.objective.biasscan_fit compare A.npz B.npz          (float32 vs float64 agreement)
 
 ``bias.csv``: ``run,roc,feb,bias_dac`` rows (one per run and FEB; a row with feb = 0 applies to every FEB of the ROC).
@@ -278,6 +279,69 @@ def stage2(t, bias, min_runs=3, chi2_max=5.0):
     return {"channels": chans, "febs": list(febs.values()), "units": "bias DAC (DAC-to-volt conversion not used)"}
 
 
+def stage2_free_bias(t, nominal, iterations=50, chi2_max=5.0, min_runs=3):
+    """Stage 2 with the bias of every run a fitted nuisance (the run configuration may not record the scan step).
+
+    ``g_rc = s_c (V_r - V_bd,c)`` is fitted by alternating weighted least squares over channels (s_c, V_bd,c given V)
+    and runs (V_r given every channel's line). V is defined up to an affine map, so after each pass it is mapped onto
+    ``nominal`` ({run: bias_dac}, e.g. an ECL or DocDB step list) by the least-squares affine fit over the runs that
+    have a nominal value. Returns the per-run fitted bias, the nominal one and the residual, the gauge map, and the
+    per-channel lines in that scale (bias DAC)."""
+    ok = (t["fitted"] & t["converged"] & np.isfinite(t["gain_err"]) & (t["gain_err"] > 0)
+          & (t["chi2"] / np.maximum(t["ndf"], 1) < chi2_max))
+    runs = np.unique(t["run"][ok])
+    chans = np.unique(t["channel"][ok])
+    ri = {r: i for i, r in enumerate(runs)}
+    ci = {c: i for i, c in enumerate(chans)}
+    R = np.array([ri[r] for r in t["run"][ok]])
+    C = np.array([ci[c] for c in t["channel"][ok]])
+    g, w = t["gain"][ok], 1.0 / t["gain_err"][ok] ** 2
+    nom = np.array([nominal.get(int(r), np.nan) for r in runs])
+    hasn = np.isfinite(nom)
+    if hasn.sum() < 2:
+        raise ValueError("need a nominal bias for at least two runs")
+    V = np.where(hasn, nom, np.nanmean(nom))
+    sl = np.ones(len(chans))
+    c0 = np.zeros(len(chans))
+    for _ in range(iterations):
+        # channels: g = sl V + c0
+        Sw = np.bincount(C, w, len(chans)); Sx = np.bincount(C, w * V[R], len(chans))
+        Sy = np.bincount(C, w * g, len(chans)); Sxx = np.bincount(C, w * V[R] ** 2, len(chans))
+        Sxy = np.bincount(C, w * V[R] * g, len(chans))
+        det = Sw * Sxx - Sx ** 2
+        good = det > 1e-12 * np.maximum(Sw * Sxx, 1e-300)
+        sl = np.where(good, (Sw * Sxy - Sx * Sy) / np.where(good, det, 1), sl)
+        c0 = np.where(good, (Sy - sl * Sx) / np.maximum(Sw, 1e-300), c0)
+        # runs: V = (g - c0) / sl, weight w sl^2
+        wr = w * sl[C] ** 2
+        Vn = np.bincount(R, wr * (g - c0[C]) / sl[C], len(runs)) / np.maximum(np.bincount(R, wr, len(runs)), 1e-300)
+        # gauge: affine map of Vn onto the nominal steps
+        a, b = np.polyfit(Vn[hasn], nom[hasn], 1)
+        V = a * Vn + b
+    # final lines and errors in the gauge
+    out_ch = []
+    for c in chans:
+        s = C == ci[c]
+        if len(np.unique(R[s])) < min_runs:
+            continue
+        X = np.stack([V[R[s]], np.ones(s.sum())], -1)
+        (s_, k_), cov = wls(X, g[s], w[s])
+        jac = np.array([k_ / s_ ** 2, -1.0 / s_])
+        i0 = np.flatnonzero(ok)[np.flatnonzero(s)[0]]
+        out_ch.append({"channel": int(c), "roc": int(t["roc"][i0]), "feb": int(t["feb"][i0]),
+                       "febch": int(t["febch"][i0]), "slope": float(s_), "slope_err": float(np.sqrt(cov[0, 0])),
+                       "v_bd_dac": float(-k_ / s_), "v_bd_dac_err": float(np.sqrt(jac @ cov @ jac))})
+    resid = V - nom
+    # run-bias errors from the per-run information sum (lines held fixed)
+    Ir = np.bincount(R, w * sl[C] ** 2, len(runs)) / a ** 2
+    return {"runs": [{"run": int(r), "bias_fit_dac": float(V[i]), "bias_fit_err": float(1 / np.sqrt(Ir[i])),
+                      "bias_nominal_dac": None if not hasn[i] else float(nom[i]),
+                      "residual_dac": None if not hasn[i] else float(resid[i])} for i, r in enumerate(runs)],
+            "gauge": {"note": "affine map of the fitted run biases onto the nominal list (least squares)",
+                      "rms_residual_dac": float(np.sqrt(np.mean(resid[hasn] ** 2)))},
+            "channels": out_ch, "units": "bias DAC (scale and offset fixed by the nominal list)"}
+
+
 def compare(a, b, keys=("gain", "lam", "q0", "s0", "s1")):
     """float32 vs float64 agreement of two stage-1 tables on the same rows: max |a - b| / err per parameter."""
     s = a["fitted"] & b["fitted"] & a["converged"] & b["converged"]
@@ -308,6 +372,10 @@ def main(argv=None):
     s2.add_argument("out")
     s2.add_argument("inputs", nargs="+")
     s2.add_argument("--bias", required=True)
+    s3 = sub.add_parser("stage2free", help="stage 2 with every run's bias fitted, gauge = a nominal step list")
+    s3.add_argument("out")
+    s3.add_argument("inputs", nargs="+")
+    s3.add_argument("--nominal", required=True, help="CSV run,bias_dac (an ECL or DocDB step list)")
     c = sub.add_parser("compare")
     c.add_argument("a")
     c.add_argument("b")
@@ -325,6 +393,15 @@ def main(argv=None):
         with open(a.out, "w") as f:
             json.dump(res, f, indent=1)
         print(f"{len(res['channels'])} channels, {len(res['febs'])} FEBs")
+    elif a.cmd == "stage2free":
+        ts = [B.load(p) for p in a.inputs]
+        t = {k: np.concatenate([x[k] for x in ts]) for k in ts[0] if k != "meta"}
+        with open(a.nominal) as f:
+            nominal = {int(r["run"]): float(r["bias_dac"]) for r in csv.DictReader(x for x in f if not x.startswith("#"))}
+        res = stage2_free_bias(t, nominal)
+        with open(a.out, "w") as f:
+            json.dump(res, f, indent=1)
+        print(f"{len(res['runs'])} runs, {len(res['channels'])} channels, gauge rms {res['gauge']['rms_residual_dac']:.2f} DAC")
     else:
         print(json.dumps(compare(B.load(a.a), B.load(a.b)), indent=1))
     return 0

@@ -115,3 +115,23 @@ def test_stage2_recovers_lines_and_laws():
     feb = res["febs"][0]
     assert abs(feb["lam"]["coef"][0] - 0.001) < 5 * feb["lam"]["err"][0]
     assert abs(feb["p_delayed"]["coef"][0] - 5e-5) < 5 * feb["p_delayed"]["err"][0]
+
+
+def test_stage2_free_bias_finds_repeated_step():
+    rng = np.random.default_rng(9)
+    true_v = {r: 2600.0 + 25.0 * r for r in range(8)}
+    true_v[8] = true_v[3]                                   # a repeated step the nominal list does not know
+    nominal = {r: 2600.0 + 25.0 * r for r in range(9)}       # nominal says run 8 is a new step (2800)
+    rows = {k: [] for k in ("run", "channel", "roc", "feb", "febch", "gain", "gain_err", "chi2", "ndf")}
+    for ch in range(40):
+        vbd, sl = 2450.0 + rng.normal(0, 5), 3.5 + rng.normal(0, 0.2)
+        for r, V in true_v.items():
+            for k, v in dict(run=r, channel=ch, roc=1, feb=1 + ch // 64, febch=ch % 64,
+                             gain=sl * (V - vbd) + rng.normal(0, 0.5), gain_err=0.5, chi2=50.0, ndf=50).items():
+                rows[k].append(v)
+    t = {k: np.asarray(v) for k, v in rows.items()}
+    t["fitted"] = t["converged"] = np.ones(len(t["run"]), bool)
+    res = F.stage2_free_bias(t, nominal)
+    fit = {x["run"]: x["bias_fit_dac"] for x in res["runs"]}
+    assert abs(fit[8] - fit[3]) < 2.0                       # the data say run 8 repeats run 3
+    assert max(abs(x["residual_dac"]) for x in res["runs"]) > 50
