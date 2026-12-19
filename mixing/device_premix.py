@@ -495,11 +495,6 @@ def prepare_crv(crv, caps, batch_events, pool):
         nclusters = int(pool["crv_cluster_offsets"][-1])
 
     def apply(collection, timing, assets, key):
-        # the batch collections (from device_physics.combine, joins_truth): the CRV steps' PDG join runs only in the
-        # touched-FEB recompute; a CRV collection with its pdg column (tests, callers without the join) also works
-        collections = collection if "particles" in collection else None
-        if collections is not None:
-            collection = collections["crv"]
         A, S = assets["crv"], assets["pool"]
         b = timing["event_mask"].shape[0]
         emask = timing["event_mask"]
@@ -516,18 +511,14 @@ def prepare_crv(crv, caps, batch_events, pool):
         kq, kd = jax.random.split(key)
 
         def recompute(_):   # the touched FEBs' digis and pulses (no row when no FEB is touched: skipped then)
-            detector, joined = collection, jnp.array(False)
-            if collections is not None:   # without a touched FEB no CRV step is used (the pool's donors were
-                from .device_physics import _crv_pdg   # joined at the build, a primary step touches its FEB)
-                detector, joined = _crv_pdg(collections)
-            q, eq = small.charges({**detector, "mask": mask & on_touched}, timing, A, kq, report=True)
+            q, eq = small.charges({**collection, "mask": mask & on_touched}, timing, A, kq, report=True)
             uq = q.pop("usage")
             d, ed = small.digis(q, timing, A, kd, report=True)
             ud = d.pop("usage")
             p, ep = small.pulses(d, timing, A, report=True)
             up = p.pop("usage")
-            return d, p, {**eq, **ed, **ep}, {**uq, **ud, **up}, joined
-        d, p, e_small, u_small, truth_error = _when(any_touched, recompute)
+            return d, p, {**eq, **ed, **ep}, {**uq, **ud, **up}
+        d, p, e_small, u_small = _when(any_touched, recompute)
 
         def touched_channel(event, bars, sipm):
             channel = jnp.clip(bars.astype(jnp.int64) * 4 + sipm.astype(jnp.int64), 0, feb.shape[0] - 1)
@@ -605,8 +596,6 @@ def prepare_crv(crv, caps, batch_events, pool):
                     finite = jnp.isfinite(value).reshape(value.shape[0], -1).all(axis=1)
                     nonfinite |= jnp.any(table["mask"] & ~finite)
         errors["crv_nonfinite"] = nonfinite
-        if collections is not None:
-            errors["truth_pdg"] = truth_error
         rejected = jnp.any(jnp.stack(list(errors.values())))
         tables = {name: {**table, "mask": table["mask"] & ~rejected} for name, table in tables.items()}
         return tables, errors, usage
@@ -616,7 +605,6 @@ def prepare_crv(crv, caps, batch_events, pool):
         return tables, errors
 
     return SimpleNamespace(assets=assets, apply=apply_plain, apply_with_usage=apply, capacities=caps, small=small,
-                           joins_truth=True,
                            metadata={**crv.metadata, "approximation": "premixed background pool"})
 
 
