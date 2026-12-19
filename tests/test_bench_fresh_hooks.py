@@ -208,9 +208,9 @@ def test_trigger_hit_order_gives_the_input_order_results(monkeypatch):
 
 
 def test_trigger_tiered_batches_cover_every_event_within_the_budget():
-    """run.tiered_batches: every event once, in digi-count order; each block holds the events of one hit tier H (their
-    own power-of-two hit axis) in tier_events(H) events (a power of two, emin to emax, E x H within the hit budget
-    unless it is already emin), so its shapes are tiered_shapes'; each event's hits packed as in its own block."""
+    """run.tiered_batches: every event once, in digi-count order; each block of hit axis H (the largest tier of its
+    events) holds tier_events(H) events (a power of two, emin to emax, E x H within the hit budget unless it is already
+    emin), full but the last, so its shapes are tiered_shapes'; each event's hits packed as in its own block."""
     from trigger.device import run
     rng = np.random.default_rng(11)
     sizes = np.concatenate([rng.integers(0, 60, 900), rng.integers(60, 700, 40)])
@@ -220,14 +220,15 @@ def test_trigger_tiered_batches_cover_every_event_within_the_budget():
     keys = [(1, 0, i) for i in range(len(sizes))]
     got = list(run.tiered_batches(keys, ev, budget=1 << 14, hmin=16, emin=8, emax=512))
     rows = np.concatenate([r for r, _, _ in got])
+    assert all(nb == b["valid"].shape[0] for _, nb, b in got[:-1])  # every block full but the last
     assert sorted(rows.tolist()) == list(range(len(sizes))) and [sizes[i] for i in rows] == sorted(sizes)
     assert len(got) < len(sizes) / 64                              # a few wide blocks
     for r, nb, b in got:
         E, H = b["valid"].shape
         assert nb == len(r) <= E and E & (E - 1) == 0 and 8 <= E <= 512 and H & (H - 1) == 0 and H >= 16
         assert E * H <= 1 << 14 or E == 8
-        assert E == run.tier_events(H, 1 << 14, 8, 512) and all(max(16, 1 << (max(sizes[i], 1) - 1).bit_length()) == H
-                                                                 for i in r)
+        assert E == run.tier_events(H, 1 << 14, 8, 512) and max(max(16, 1 << (max(int(sizes[i]), 1) - 1).bit_length())
+                                                                for i in r) == H
         assert b["event"][:nb].tolist() == r.tolist() and not b["valid_event"][nb:].any()
         assert b["valid"].sum(axis=1)[:nb].tolist() == [sizes[i] for i in r]
         for j, i in enumerate(r[:5]):
@@ -313,6 +314,7 @@ def test_trigger_sorted_batches_cover_every_event_once(monkeypatch):
     keys = [(1, 0, i) for i in range(len(sizes))]
     got = list(run.sorted_batches(keys, ev, 3, hmin=4))
     rows = np.concatenate([r for r, _, _ in got])
+    assert all(nb == b["valid"].shape[0] for _, nb, b in got[:-1])  # every block full but the last
     assert sorted(rows.tolist()) == list(range(len(sizes))) and [sizes[i] for i in rows] == sorted(sizes)
     for r, nb, b in got:
         assert nb == len(r) and b["event"][:nb].tolist() == r.tolist()
