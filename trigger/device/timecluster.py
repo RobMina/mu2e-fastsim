@@ -486,7 +486,8 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
 
     def bulk(c, sel, sign):
         # approximation tc_loops: remove (sign -1) or add (sign +1) every hit in sel at once; the count, t0 (weighted
-        # mean), t0err (the parallel-variance form of remove/add's running spread) and position combined in one step
+        # mean), t0err (the parallel-variance form of remove/add's running spread) and position combined in one step.
+        # Products rounded as written (exact.m) and IEEE quotients (_div), as remove/add: the same bits in every path.
         m, nsh, t0, t0err, p = c[:5]
         nb_i = jnp.sum(jnp.where(sel, nsh_i, 0)).astype(I32)
         wb = jnp.where(sel, _d(nsh_i), 0.0)
@@ -495,21 +496,22 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
         ok = Nn > 0
         any_ = nb_i > 0
         dd = jnp.where(ok, Nn, 1.0)
-        sc = jnp.sum(wb * _d(cht))
-        cb = sc / jnp.maximum(nb, 1.0)
-        sb = jnp.sum(wb * (_d(cht) - cb) ** 2)
-        S = t0err * t0err * N
-        if sign > 0:
-            t0n = (N * t0 + sc) / dd
-            Sn = S + sb + (cb - t0) ** 2 * N * nb / dd
+        sc = jnp.sum(_m(wb, _d(cht)))                 # exact: integer weights x float times
+        cb = _div(sc, jnp.maximum(nb, 1.0))
+        dc = _d(cht) - cb
+        sb = jnp.sum(_m(wb, dc, dc))
+        S = _m(t0err, t0err, N)
+        if sign > 0:                                  # t0 kept as a float, as remove/add keep it
+            t0n = _d(_f(_div(_m(N, t0) + sc, dd)))
+            Sn = S + sb + _div(_m(cb - t0, cb - t0, N, nb), dd)
         else:
-            t0n = (N * t0 - sc) / dd
-            Sn = S - sb - (cb - t0n) ** 2 * Nn * nb / jnp.where(N > 0, N, 1.0)
-        t0e = jnp.where(Sn > 0.0, jnp.sqrt(jnp.where(Sn > 0.0, Sn, 1.0) / dd), t0err)
+            t0n = _d(_f(_div(_m(N, t0) - sc, dd)))
+            Sn = S - sb - _div(_m(cb - t0n, cb - t0n, Nn, nb), jnp.where(N > 0, N, 1.0))
+        t0e = jnp.where(Sn > 0.0, jnp.sqrt(_div(jnp.where(Sn > 0.0, Sn, 1.0), dd)), t0err)
         upd = ok & any_ & ~is_calo
         t0 = jnp.where(upd, t0n, t0)
         t0err = jnp.where(upd, t0e, t0err)
-        pn = _f((_d(p) * N + sign * jnp.sum(wb[:, None] * _d(pos), 0)) / dd)
+        pn = _f(_div(_m(_d(p), N) + sign * jnp.sum(_m(wb[:, None], _d(pos)), 0), dd))
         p = jnp.where(ok & any_, pn, p)
         nsh = jnp.where(ok, (nsh + sign * nb_i) & 0xFFFF, nsh)
         o = tuple(c[5:])

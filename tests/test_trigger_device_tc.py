@@ -188,6 +188,17 @@ def _same(a, b):
         assert np.asarray(x["pos"], np.float32).tobytes() == np.asarray(y["pos"], np.float32).tobytes()
 
 
+def _close(a, b):
+    """_same for an approximation level: the same clusters and hits, t0 / t0err / position to float rounding."""
+    assert len(a) == len(b)
+    for x, y in zip(a, b):
+        assert list(x["hits"]) == [int(i) for i in y["hits"]]
+        assert x["nsh"] == y["nsh"] and x["calo"] == y["calo"]
+        np.testing.assert_allclose(x["t0"], y["t0"], rtol=2e-7)
+        np.testing.assert_allclose(x["t0err"], y["t0err"], rtol=1e-5)
+        np.testing.assert_allclose(x["pos"], y["pos"], rtol=1e-5, atol=1e-3)
+
+
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_time_clusters_match_the_transcription(precision, tmp_path):
     """8 synthetic events, both pitches: the device clusters (collection order, hits in _strawHitIdxs order, t0 and
@@ -410,8 +421,10 @@ def test_exact_weighted_median_is_the_lower_weighted_median(precision):
 @pytest.mark.pr_params("float64")
 def test_tc_loops_levels(precision, tmp_path, monkeypatch):
     """LOOPS = "bulk" / "once" (approximation tc_loops): the full, pairs and compact paths give the same valid clusters
-    as each other at each level; most stock clusters stay valid and keep t0 within 5 ns and their member count within
-    two hits on the synthetic sample; every member of a valid cluster is a valid hit; another value is refused."""
+    as each other at each level (the same hits in the same order, nsh and calo; t0, t0err and position to float
+    rounding: the bulk sums are not the stock operation order, so the compiled fusion of a path may move their last
+    bits); most stock clusters stay valid and keep t0 within 5 ns and their member count within two hits on the
+    synthetic sample; every member of a valid cluster is a valid hit; another value is refused."""
     jax = pytest.importorskip("jax")
     from trigger.device import timecluster as TC
     assert TC.LOOPS == "stock"
@@ -433,10 +446,11 @@ def test_tc_loops_levels(precision, tmp_path, monkeypatch):
                                                                                  _cl_unpack(c), dnets[1]))(ph, cl))
         cand = jax.jit(lambda p, c: TC.candidates(p, ss[0], _cl_unpack(c)))(ph, cl)
         comp = jax.device_get(jax.jit(lambda c_: TC.refine_pairs(*c_, ss[0], dnets[0], E * 4, dnets[1]))(cand))
+        same = _same if lv == "stock" else _close
         for e in range(E):
             for j in range(len(ss)):
-                _same(_unpack(pairs[j], e, TC.ORDER_NONE), _unpack(full[j], e, TC.ORDER_NONE))
-            _same(_unpack(comp, e, TC.ORDER_NONE), _unpack(full[0], e, TC.ORDER_NONE))
+                same(_unpack(pairs[j], e, TC.ORDER_NONE), _unpack(full[j], e, TC.ORDER_NONE))
+            same(_unpack(comp, e, TC.ORDER_NONE), _unpack(full[0], e, TC.ORDER_NONE))
         res[lv] = full
     for lv in ("bulk", "once"):
         nboth = nkept = 0
@@ -658,8 +672,9 @@ def test_approx_levels_set_and_refused_after_the_first_step(monkeypatch):
 
 
 def test_mva_levels_agree_with_the_stock_evaluation(monkeypatch):
-    """mva.evaluate_level: stock is evaluate_stock; fast agrees with it to float32 rounding, tf32 and bf16 to their
-    input precision, with per-row layers too."""
+    """mva.evaluate_level: stock is evaluate_stock; fast agrees with the network evaluated in float64 (NumPy) to float32
+    rounding, tf32 and bf16 to their input precision, with per-row layers too. (On the shipped ClusterMVA weights the
+    levels are scored against stock in the chain: decision flips per level.)"""
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     from trigger.device import exact, mva
@@ -679,9 +694,14 @@ def test_mva_levels_agree_with_the_stock_evaluation(monkeypatch):
         with exact.strict(jnp.zeros(1, jnp.int32)):
             ref = np.asarray(jax.jit(lambda a, l=layers: mva.evaluate_stock(net, a, l))(x))
         np.testing.assert_array_equal(out["stock"], ref)
-        np.testing.assert_allclose(out["fast"], ref, rtol=1e-5, atol=1e-6)
-        np.testing.assert_allclose(out["tf32"], ref, atol=1e-2)
-        np.testing.assert_allclose(out["bf16"], ref, atol=5e-2)
+        h = (x.astype(np.float64) - net["offset"]) * net["scale"] - 1.0
+        for w in (net["layers"] if layers is None else layers):
+            hb = np.concatenate([h, np.ones(h.shape[:-1] + (1,))], -1)
+            h = 1.0 / (1.0 + np.exp(-np.einsum("...i,...ij->...j", hb, np.asarray(w, np.float64))))
+        f64 = h[..., 0]
+        np.testing.assert_allclose(out["fast"], f64, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(out["tf32"], f64, atol=1e-2)
+        np.testing.assert_allclose(out["bf16"], f64, atol=5e-2)
     monkeypatch.setattr(mva, "LEVEL", "int8")
     with pytest.raises(ValueError):
         mva.evaluate_level(net, x)
