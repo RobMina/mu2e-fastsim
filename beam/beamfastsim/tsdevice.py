@@ -352,7 +352,7 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
     # muon dE/dx corrections (muon_corrections.ON): every material's correction table (muon mass, no delta cut),
     # picked per lane by its material index; the dE/dx of the step-size cap (dedx_all) stays plain
     corr_tab = MUC.table(geom.materials, eloss.MMU) if M and MUC.flag() else None
-    corr_dev = None if corr_tab is None else {dt: (jnp.asarray(corr_tab.even, dt), jnp.asarray(corr_tab.odd, dt))
+    corr_dev = None if corr_tab is None else {dt: MUC.table_device(corr_tab, dt)
                                               for dt in {_fdt(), jnp.dtype(loss_dt or _fdt())}}
 
     def dedx_all(pm, mass):
@@ -566,7 +566,7 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
                         cd, pd, md = eloss_jax._consts_as(c, dt), pas.astype(dt), mass.astype(dt)
                         plain = eloss_jax._dedx(cd, pd, 1e9, md)
                         return jnp.where(mu, MUC.corrected_dedx(plain, cd, pd, md, corr_tab, m, q.astype(dt),
-                                                                *corr_dev[jnp.dtype(dt)]), plain)
+                                                                corr_dev[jnp.dtype(dt)]), plain)
                     mean = dedx_mu(pas.dtype) * length
                     ms = mean if jnp.dtype(sd) == pas.dtype else dedx_mu(sd) * length.astype(sd)
                     loss = jax.vmap(lambda k, c1, p1, l1, m1, s1: eloss_jax._sample(

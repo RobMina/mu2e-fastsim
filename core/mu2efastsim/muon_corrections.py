@@ -69,23 +69,27 @@ def kw(value=True):
 
 
 # Tabulated corrections for per-lane materials in a stepping loop (the TS device step). The bracket (corrections in
-# units of the Bethe bracket, hep-simkernels mucorr.bracket) at a fixed delta cut is a smooth function of ln p for a
-# given material and mass, so a uniform ln p grid with linear interpolation reproduces it closely at the cost of one
-# gather per lane, where the analytic form unrolls every shell and Barkas term of the largest material.
+# units of the Bethe bracket, hep-simkernels mucorr.bracket) at a fixed delta cut is a function of ln p for a given
+# material and mass, continuous except where Kokoulin's radiative term switches on (kinetic energy RAD_LIMIT_T, as
+# Geant4), so a uniform ln p grid with that threshold on a node and linear interpolation reproduces it closely at the
+# cost of a few gathers per lane, where the analytic form unrolls every shell and Barkas term of the largest material.
 # The grid is fine enough that the kinks of the bracket (the eta nodes of each shell term's interpolation table, the
 # Barkas table) cost at most ~1e-5 of the dE/dx: a slope change of the bracket in ln p across one grid step (3e-4)
 # moves the interpolated value by at most a quarter of step x change.
 TABLE_P_MIN = 5.0       # MeV/c; below, the first node (muons stop at T = 0.2 MeV, p = 6.5 MeV/c)
-TABLE_P_MAX = 1.0e5     # MeV/c; above, the last node
+TABLE_P_MAX = 1.0e5     # MeV/c; about the last node (the grid stretches to put the threshold on a node)
 TABLE_NODES = 32768
 
 
 class Table(NamedTuple):
-    """Corrections of several materials on a uniform ln p grid: even[m, i] the charge-even part (shell, Bloch,
-    Kokoulin), odd[m, i] the part per unit charge (Barkas, Mott), at p_i = exp(lnp0 + i * dlnp). NumPy float64."""
+    """Corrections of several materials on a uniform ln p grid p_i = exp(lnp0 + i * dlnp). Cell i (p_i to p_i+1) of
+    material m interpolates the charge-even part (shell, Bloch, Kokoulin) from even_lo[m, i] to even_hi[m, i], its
+    limits at the cell's two ends (they differ from the neighbouring cells' only at the Kokoulin threshold node), and
+    the part per unit charge (Barkas, Mott; continuous) from odd[m, i] to odd[m, i + 1]. NumPy float64."""
     lnp0: float
     dlnp: float
-    even: np.ndarray
+    even_lo: np.ndarray
+    even_hi: np.ndarray
     odd: np.ndarray
 
 
@@ -95,39 +99,55 @@ def table(mats, mass, cut=1e9, p_min=TABLE_P_MIN, p_max=TABLE_P_MAX, nodes=TABLE
     if not ON:
         return None
     from hepsimkernels import mucorr
-    lnp = np.linspace(np.log(p_min), np.log(p_max), nodes)
-    p = np.exp(lnp)
-    even, odd = [], []
+    lnp0 = float(np.log(p_min))
+    dlnp = (np.log(p_max) - lnp0) / (nodes - 1)
+    p_th = float(np.sqrt(mucorr.RAD_LIMIT_T * (mucorr.RAD_LIMIT_T + 2 * mass)))   # Kokoulin's switch-on
+    k = int(round((np.log(p_th) - lnp0) / dlnp))
+    step = cut > mucorr.RAD_LIMIT_CUT and 0 < k < nodes - 1
+    if step:
+        dlnp = (np.log(p_th) - lnp0) / k
+    p = np.exp(lnp0 + dlnp * np.arange(nodes))
+    lo, hi, odd = [], [], []
     for m in mats:
         pl = mucorr.plan(m)
         e = mucorr.bracket(pl, p, cut, None, mass)
-        even.append(e)
         odd.append(mucorr.bracket(pl, p, cut, 1.0, mass) - e)
-    return Table(float(lnp[0]), float(lnp[1] - lnp[0]), np.array(even), np.array(odd))
+        l, h = e[:-1].copy(), e[1:].copy()
+        if step:   # node k is the threshold: the cell above starts from the limit from above, the cell below ends at it
+            l[k] = mucorr.bracket(pl, np.array([p_th * (1 + 1e-9)]), cut, None, mass)[0]
+            h[k - 1] = mucorr.bracket(pl, np.array([p_th * (1 - 1e-9)]), cut, None, mass)[0]
+        lo.append(l)
+        hi.append(h)
+    return Table(lnp0, float(dlnp), np.array(lo), np.array(hi), np.array(odd))
 
 
-def table_bracket(tab, idx, p, charge, even=None, odd=None):
+def table_device(tab, dt):
+    """(even_lo, even_hi, odd) of tab as device arrays of dtype dt."""
+    import jax.numpy as jnp
+    return tuple(jnp.asarray(a, dt) for a in (tab.even_lo, tab.even_hi, tab.odd))
+
+
+def table_bracket(tab, idx, p, charge, dev=None):
     """The bracket of each lane (material index idx, |p| [MeV/c], charge in units of e) by linear interpolation in
-    ln p, in the dtype of p. even, odd: tab.even and tab.odd already on the device in that dtype (else made here)."""
+    ln p, in the dtype of p. dev: table_device(tab, p.dtype), when already made."""
     import jax.numpy as jnp
     dt = p.dtype
-    even = jnp.asarray(tab.even, dt) if even is None else even
-    odd = jnp.asarray(tab.odd, dt) if odd is None else odd
-    n = tab.even.shape[1]
+    lo, hi, odd = table_device(tab, dt) if dev is None else dev
+    n = tab.odd.shape[1]
     u = jnp.clip((jnp.log(jnp.maximum(p, TABLE_P_MIN)) - tab.lnp0) / tab.dlnp, 0.0, n - 1.0)
     j = jnp.minimum(jnp.floor(u).astype(jnp.int32), n - 2)
     f = u - j.astype(dt)
-    e0, o0 = even[idx, j], odd[idx, j]
-    return e0 + f * (even[idx, j + 1] - e0) + jnp.asarray(charge, dt) * (o0 + f * (odd[idx, j + 1] - o0))
+    e0, o0 = lo[idx, j], odd[idx, j]
+    return e0 + f * (hi[idx, j] - e0) + jnp.asarray(charge, dt) * (o0 + f * (odd[idx, j + 1] - o0))
 
 
-def corrected_dedx(plain, c, p, mass, tab, idx, charge, even=None, odd=None):
+def corrected_dedx(plain, c, p, mass, tab, idx, charge, dev=None):
     """The corrected restricted dE/dx from the plain one of the same lanes (eloss_jax._dedx(c, p, tcut, mass) at the
     cut tab was made for): plain + 2 pi mc^2 r_e^2 n_e / beta^2 x bracket, clipped at zero, as eloss_jax._dedx with
     corrections adds the bracket inside its clip. Lanes whose plain Bethe bracket is not positive (plain = 0, below the
-    Bethe model's range) stay at zero."""
+    Bethe model's range) stay at zero. dev: table_device(tab, p.dtype), when already made."""
     import jax.numpy as jnp
     from hepsimkernels import eloss_jax as EJ
     _, beta2, _, _, _ = EJ.kinematics(p, mass)
-    add = EJ.TWOPI_MC2_RCL2 * c.ne / beta2 * table_bracket(tab, idx, p, charge, even, odd)
+    add = EJ.TWOPI_MC2_RCL2 * c.ne / beta2 * table_bracket(tab, idx, p, charge, dev)
     return jnp.where(plain > 0, jnp.maximum(plain + add, 0.0), 0.0)

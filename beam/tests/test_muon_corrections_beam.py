@@ -147,12 +147,18 @@ TABLE_MATS = [materials.ALUMINIUM, materials.POLYETHYLENE, materials.STAINLESS_S
 def test_ts_table_matches_the_analytic_corrections(on, dtype):
     """The TS step's tabulated corrections (muon_corrections.table, corrected_dedx) give the corrected dE/dx of
     hep-simkernels' analytic per-lane form (eloss_jax._dedx with mucorr_jax.Lanes, float64) within 2e-5 relative, for
-    both charges from 6.5 MeV/c (the muon stop) to 5 GeV/c, in either dtype."""
+    both charges from 6.5 MeV/c (the muon stop) to 5 GeV/c and next to Kokoulin's switch-on, in either dtype."""
     rng = np.random.default_rng(11)
     n = 6000
     idx = rng.integers(0, len(TABLE_MATS), n)
     p = np.exp(rng.uniform(np.log(6.5), np.log(5000.0), n))
     q = rng.choice([-1.0, 1.0], n)
+    # and every material on both sides of Kokoulin's switch-on (a step of the bracket), both charges
+    from hepsimkernels import mucorr
+    p_th = np.sqrt(mucorr.RAD_LIMIT_T * (mucorr.RAD_LIMIT_T + 2 * eloss.MMU))
+    near = p_th * np.array([1 - 1e-5, 1 - 1e-6, 1 + 1e-6, 1 + 1e-5])
+    mi, pi, qi = np.meshgrid(np.arange(len(TABLE_MATS)), near, [-1.0, 1.0], indexing="ij")
+    idx, p, q = np.concatenate([idx, mi.ravel()]), np.concatenate([p, pi.ravel()]), np.concatenate([q, qi.ravel()])
     tabc = [np.array([getattr(eloss_jax.consts(m), f) for m in TABLE_MATS]) for f in eloss_jax.MatConsts._fields]
 
     def consts(dt):
@@ -176,6 +182,12 @@ def test_table_off_and_shape(monkeypatch):
     assert MUC.table(TABLE_MATS, eloss.MMU) is None
     monkeypatch.setattr(MUC, "ON", True)
     tab = MUC.table(TABLE_MATS[:2], eloss.MMU, nodes=64)
-    assert tab.even.shape == tab.odd.shape == (2, 64)
-    assert np.all(np.isfinite(tab.even)) and np.all(np.isfinite(tab.odd))
-    assert np.isclose(tab.lnp0 + 63 * tab.dlnp, np.log(MUC.TABLE_P_MAX))
+    assert tab.even_lo.shape == tab.even_hi.shape == (2, 63) and tab.odd.shape == (2, 64)
+    assert all(np.all(np.isfinite(a)) for a in (tab.even_lo, tab.even_hi, tab.odd))
+    from hepsimkernels import mucorr
+    k = (np.log(np.sqrt(mucorr.RAD_LIMIT_T * (mucorr.RAD_LIMIT_T + 2 * eloss.MMU))) - tab.lnp0) / tab.dlnp
+    assert abs(k - round(k)) < 1e-9                     # the Kokoulin threshold is a node
+    k = int(round(k))
+    assert tab.even_lo[0, k] != tab.even_hi[0, k - 1]   # and the bracket steps there
+    np.testing.assert_array_equal(np.delete(tab.even_lo[:, 1:], k - 1, axis=1), np.delete(tab.even_hi[:, :-1], k - 1,
+                                                                                            axis=1))
