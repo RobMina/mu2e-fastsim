@@ -110,6 +110,11 @@ same seed and `--batch`), the coincidence table, the track pairing and the ladde
   demand, per block too.
 - **Finder.** The host coincidence finder (`coinc_jax`, with the reflected-pulse flags where the finder model
   ignores reflected pulses) builds fastmc's coincidence table from the pulses.
+- **Device finder (opt-in, exact).** `--finder device` runs `device_crv`'s coincidence finder (`find_dense`, the
+  same finder model, with `cluster_fields` "on" for the ladder's member columns) inside each tier's program; only
+  the clusters come back. Its hit buffer is in `coinc_tiers` rows (`DEVICE_COINC_TIERS` unless the capacity file
+  gives them), and its overflow flags grow those buffers in place. Same pulses, same coincidence table to rounding,
+  except `bar` (the first member's bar, which the ladder does not read), which is -1. `finder_s` is then 0.
 
 The response draws come from JAX keys, not `onspill.run`'s NumPy generator: the same model on another random stream.
 Kernel A uses the size-stable binomial (`binomial="stable"`) with per-block charge buffers. Those buffers give the

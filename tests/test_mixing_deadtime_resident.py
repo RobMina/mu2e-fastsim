@@ -280,3 +280,85 @@ def test_an_ahead_of_time_compile_reads_the_persistent_cache(tmp_path):
         env=env, cwd=root).stdout.strip().splitlines()[-1])
     first, second = run(), run()
     assert first == 0 and second >= 1 and any((tmp_path / "cache").iterdir())
+
+
+# ------------------------------------------------------------------------------------------------ device finder
+def coincident(n=6, seed=1):
+    """Steps of n microbunches that each cross the four bars within a few ns (a four-layer coincidence each in the
+    tiny setup), sorted by event, and their timing."""
+    rng = np.random.default_rng(seed)
+    ev = np.repeat(np.arange(n), 4)
+    k = len(ev)
+    bar = np.tile(np.arange(4), n)
+    steps = {name: np.zeros(k) for name in D.STEP_FLOATS}
+    t0 = 400. + 150. * ev + rng.uniform(0., 2., k)
+    steps.update(event=ev, bar=bar, pdg=np.full(k, 13, np.int64), t0=t0, t1=t0 + .1, x0=bar * 30.,
+                 x1=bar * 30. + .1, pz0=np.full(k, 1000.), p1=np.full(k, 1000.), len=np.full(k, 2.),
+                 edep=np.full(k, 3.))
+    timing = SimpleNamespace(mc_pbtime=np.zeros(n), reco_pbtime=np.full(n, 10.), event_length=np.full(n, 1675.))
+    return steps, timing
+
+
+def sorted_table(t):
+    o = np.lexsort((np.asarray(t["time"]), np.asarray(t["stype"]), np.asarray(t["ev"])))
+    return {k: np.asarray(v)[o] for k, v in t.items()}
+
+
+def test_device_finder_options_without_compiling(setup):
+    caps = capacity(**ROOMY)
+    host = R.Route(env_of(setup), {16: caps}, u=4)
+    dev = R.Route(env_of(setup), {16: caps}, u=4, finder="device")
+    assert host.finder == "host" and "cluster_fields" not in host._caps(16) and "coinc_tiers" not in host._caps(16)
+    assert dev._caps(16)["cluster_fields"] == "on" and dev._caps(16)["coinc_tiers"] == R.DEVICE_COINC_TIERS
+    assert "coinc_tiers" not in dev.tiers[16]                       # the tier keeps the file's capacities
+    own = R.Route(env_of(setup), {16: {**caps, "coinc_tiers": [[2, 64]]}}, u=4, finder="device")
+    assert own._caps(16)["coinc_tiers"] == [[2, 64]]
+    with pytest.raises(ValueError, match="finder"):
+        R.Route(env_of(setup), {16: caps}, u=4, finder="gpu")
+    with pytest.raises(RuntimeError, match="finder"):
+        dev.pulses(*mixed(), seed=7)
+    with pytest.raises(RuntimeError, match="finder"):
+        host.device_coinc(*mixed(), seed=7)
+    # the finder's flags grow its buffers: the widest hit row, every tier's events (at most u), the combinations
+    dev.grow(16, ["crv_coinc_hits"])
+    assert dev.tiers[16]["coinc_tiers"][-1] == [1, 8192] and dev.tiers[16]["coinc_tiers"][0] == [4, 512]
+    dev.grow(16, ["crv_coinc_tier_events", "crv_coinc_combinations"])
+    assert [t[0] for t in dev.tiers[16]["coinc_tiers"]] == [4, 4, 2]
+    assert dev.tiers[16]["coinc_combinations"] == 2 * caps["coinc_combinations"]
+    assert dev.stats["regrown_by"] == {"crv_coinc_hits": 1, "crv_coinc_tier_events": 1, "crv_coinc_combinations": 1}
+    empty = R.coinc_from_device(None, setup[0])
+    assert set(empty) == {"ev", "stype", "time", "tstart", "tend", "pe", "nhits", "nlayers", "pe_layer", "pe_side",
+                          "pos", "bar"} and len(empty["ev"]) == 0
+
+
+def test_device_finder_equals_the_host_finder(setup):
+    """finder "device": the same pulses through the device finder give the host finder's coincidence table (to
+    rounding; bar is not carried), and the response has no host finder time."""
+    caps = {**capacity(**ROOMY), "coinc_tiers": [[2, 64]]}
+    steps, timing = coincident()
+    host = R.Route(env_of(setup), {16: caps}, u=4)
+    dev = R.Route(env_of(setup), {16: caps}, u=4, finder="device")
+    a, b = sorted_table(R.respond(steps, timing, host, 7)), sorted_table(R.respond(steps, timing, dev, 7))
+    assert len(a["ev"]) > 0 and a.keys() == b.keys() and dev.stats["finder_s"] == 0.0
+    assert (b["bar"] == -1).all()
+    for name in ("ev", "stype", "nhits", "nlayers"):
+        np.testing.assert_array_equal(b[name], a[name], err_msg=name)
+    for name in ("time", "tstart", "tend", "pe", "pe_layer", "pe_side", "pos"):
+        np.testing.assert_allclose(b[name], a[name], rtol=1e-5, atol=1e-3, err_msg=name)
+
+
+@pytest.mark.slow   # a compile per regrowth
+def test_device_finder_flags_grow_in_place(setup):
+    """A device finder overflow grows the tier's finder buffers where it is (no promotion: more rows would not help)
+    and gives the roomy tier's table."""
+    roomy = {**capacity(**ROOMY), "coinc_tiers": [[2, 64]]}
+    tight = {**capacity(**ROOMY), "coinc_hits": 1, "coinc_tiers": [[1, 2]]}
+    steps, timing = coincident()
+    ref = R.respond(steps, timing, R.Route(env_of(setup), {16: roomy}, u=4, finder="device"), 7)
+    route = R.Route(env_of(setup), {16: tight, 32: tight}, u=4, finder="device")
+    got = R.respond(steps, timing, route, 7)
+    assert route.stats["promoted"] == 0 and route.stats["regrown"] >= 1
+    assert set(route.stats["regrown_by"]) <= set(R.COINC_FLAGS) and set(route.stats["groups_by_tier"]) == {16}
+    a, b = sorted_table(ref), sorted_table(got)
+    for name in a:
+        np.testing.assert_allclose(b[name], a[name], rtol=1e-5, atol=1e-3, err_msg=name)
