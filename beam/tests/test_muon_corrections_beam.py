@@ -75,8 +75,9 @@ def test_ts_device_slots_correct_muons_only(monkeypatch, dtype):
     for on, off, q in ((on_m, off_m, -1.0), (on_p, off_p, 1.0)):
         ok = half & (off.fate == dev.DS) & (on.fate == dev.DS)
         assert ok.sum() >= 28
-        loss_off = t0 - (np.hypot(off.p[ok], eloss.MMU) - eloss.MMU)
-        loss_on = t0 - (np.hypot(on.p[ok], eloss.MMU) - eloss.MMU)
+        p_off, p_on = np.linalg.norm(off.p[ok], axis=1), np.linalg.norm(on.p[ok], axis=1)   # TSState.p: vectors
+        loss_off = t0 - (np.hypot(p_off, eloss.MMU) - eloss.MMU)
+        loss_on = t0 - (np.hypot(p_on, eloss.MMU) - eloss.MMU)
         pm = np.array([P0 - 0.5 * P0 * loss_off.mean() / t0])
         r = (eloss.dedx_restricted(materials.ALUMINIUM, pm, 1e9, corrections=True, charge=q)
              / eloss.dedx_restricted(materials.ALUMINIUM, pm, 1e9))[0] - 1
