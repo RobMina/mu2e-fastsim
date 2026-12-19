@@ -118,13 +118,14 @@ def tiered_shapes(hmax, budget=1 << 18, hmin=64, emin=128, emax=8192):
 
 
 def tiered_batches(keys, ev, budget=1 << 18, hmin=64, emin=128, emax=8192):
-    """Blocks by hit tier, over the events in digi-count order (hit_order): the events whose own hit axis is H (the
-    power-of-two bucket of their digi count, at least hmin) go in blocks of tier_events(H) events (the largest power
-    of two with E x H <= `budget`, within [emin, emax]); a tier's last block is padded to the same E. So the many small
-    events go in a few wide blocks, the few large ones in narrow blocks, and every pass has the same shapes, one per
-    tier (tiered_shapes), whatever its events. Yields (rows, n, block) as `sorted_batches`: every event's result is the
-    same (each event is computed on its own hits; only the padding differs); put results back with `unsort`. emin and
-    emax are powers of two, 1 <= emin <= emax."""
+    """Blocks sized by their hit axis, over the events in digi-count order (hit_order): a block starting at event i
+    takes the next tier_events(H) events, H the largest hit tier among them (an event's tier: the power-of-two bucket of
+    its digi count, at least hmin; tier_events(H): the largest power of two with E x H <= `budget`, within [emin,
+    emax]), so the many small events go in a few wide blocks and the few large ones in narrow blocks. Every block is
+    full but the pass's last (padded to its E), and every block shape is one of tiered_shapes (one per tier), whatever
+    the pass's events. Yields (rows, n, block) as `sorted_batches`: every event's result is the same (each event is
+    computed on its own hits; only the padding differs); put results back with `unsort`. emin and emax are powers of
+    two, 1 <= emin <= emax."""
     pow2 = lambda x: int(x) >= 1 and int(x) & (int(x) - 1) == 0
     if not (pow2(emin) and pow2(emax) and emin <= emax and budget >= 1):
         raise ValueError(f"tiered_batches: emin and emax must be powers of two with 1 <= emin <= emax and budget >= 1, "
@@ -136,7 +137,10 @@ def tiered_batches(keys, ev, budget=1 << 18, hmin=64, emin=128, emax=8192):
     while i < N:
         H = int(tier[i])
         E = tier_events(H, budget, emin, emax)
-        take = int(min(E, np.searchsorted(tier, H, side="right") - i))
+        while int(tier[min(i + E, N) - 1]) > H:       # a larger tier inside: its (smaller) block size, and its H
+            H = int(tier[min(i + E, N) - 1])
+            E = tier_events(H, budget, emin, emax)
+        take = min(E, N - i)
         rows = order[i:i + take]
         sub = {k: ([v[j] for j in rows] if isinstance(v, list) else np.asarray(v)[rows]) for k, v in ev.items()}
         yield rows, take, _pack_block([keys[j] for j in rows], sub, E, hmin, nh=H)
