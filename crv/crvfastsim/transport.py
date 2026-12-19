@@ -76,7 +76,31 @@ def world_loss(rng, o, d, p, world, edges=None):
     """Material between o and the MSC plane (mu2efastsim.transport.world_loss with the CRV bands BAND_EDGES_Y by default):
     (|p| at the plane, total x/X0, survived?, x/X0 per height band, path distance from each band's centre to the plane).
     A banded_world draws its materials in the piece list's order (mat_order), so both give the same steps for a seed."""
-    return core_tr.world_loss(rng, o, d, p, world, BAND_EDGES_Y if edges is None else edges, corrections=MUC.flag())
+    return core_tr.world_loss(rng, o, d, p, world, BAND_EDGES_Y if edges is None else edges, **_world_kw())
+
+
+def _world_kw():
+    """world_loss keywords: none with the muon dE/dx corrections off (the call as before), else corrections=True."""
+    if not MUC.flag():
+        return {}
+    MUC.require(core_tr.world_loss, "the CRV world above the MSC plane")
+    return {"corrections": True}
+
+
+def _slab(rng, mat, p, length, on):
+    """slab_loss with the muon dE/dx corrections (charge-blind) when on; off, the call as before."""
+    if not on:
+        return slab_loss(rng, mat, p, length)
+    MUC.require(core_tr.slab_loss, "the CRV world slabs")
+    return slab_loss(rng, mat, p, length, corrections=True)
+
+
+def _range(mat, p, length, g, on):
+    """The absorber range-table loss (transport.range_loss) with the corrected range table when on."""
+    if not on:
+        return _range_loss(mat, p, length) if g is None else _range_loss(mat, p, length, g)
+    MUC.require(core_tr.range_loss, "the CRV absorber range-out")
+    return _range_loss(mat, p, length, g, corrections=True)
 
 
 def all_primary_muons(gen):
@@ -211,7 +235,7 @@ def scattered_crossings(rng, o, d, p_base, x_above, geom, below, cut, max_iter=1
             ok = pa > 1.0
             live[hit[~ok]] = False
             hit, pa = hit[ok], pa[ok]
-            carried[a[hit]] += slab_loss(rng, mats[m], pa, ln[hit], corrections=on)
+            carried[a[hit]] += _slab(rng, mats[m], pa, ln[hit], on)
             xg += ln / x0[m]
             s1 += m1 / x0[m]
             s2 += m2 / x0[m]
@@ -357,7 +381,7 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
         tail = None
         if stage == "C" and (msc_tail or sliced_msc):
             res = core_tr.world_loss(rng, o[down], d[down], p0[down], world, edges, return_band_p=True,
-                                     return_tail=msc_tail, corrections=MUC.flag())
+                                     return_tail=msc_tail, **_world_kw())
             p_plane, xx0, alive_w, bxx0, bh, bp = res[:6]
             tail = dict(band_p=bp if sliced_msc else None, band_chic2=res[6] if msc_tail else None,
                         band_thn=res[7] if msc_tail else None, tail_k=tail_k)
@@ -473,8 +497,7 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
                     pa = core_tr._p_after(p_base[q], air_energy[q] + carried[it[q]])
                     live = pa > 1.0
                     q, pa = q[live], pa[live]
-                    dE = slab_loss(rng, materials.BY_NAME.get(m, materials.CONCRETE_MARS), pa, c[hit][live],
-                                   corrections=on)
+                    dE = _slab(rng, materials.BY_NAME.get(m, materials.CONCRETE_MARS), pa, c[hit][live], on)
                     carried[it[q]] += dE
             if ab_len is not None:   # loss in the absorber sheets before this bar (mean dE/dx at the current |p|)
                 pa = core_tr._p_after(p_base[s], air_energy[s] + carried[it[s]])
@@ -487,7 +510,7 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
                         dl[hit] = eloss.dedx_restricted(amat, pa[hit], 1e9, corrections=on) * ab_len[s][hit]
                     if range_out:   # mean loss from the range table (dE/dx rises along the sheet), same fluctuation
                         naive = eloss.dedx_restricted(amat, pa[hit], 1e9, corrections=on) * ab_len[s][hit]
-                        rl = _range_loss(amat, pa[hit], ab_len[s][hit], corrections=on)
+                        rl = _range(amat, pa[hit], ab_len[s][hit], None, on)
                         tin = np.sqrt(pa[hit] ** 2 + eloss.MMU ** 2) - eloss.MMU
                         dl[hit] *= rl / np.maximum(naive, 1e-300)
                         # near the end of the range: straggle the range, so few muons leave with a few MeV
@@ -495,7 +518,7 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
                         if len(near):
                             g = range_rng.standard_normal(len(near))
                             h = np.flatnonzero(hit)[near]
-                            dl[h] = _range_loss(amat, pa[h], ab_len[s][h], g, corrections=on)
+                            dl[h] = _range(amat, pa[h], ab_len[s][h], g, on)
                 carried[it[s]] += dl
             p_here = core_tr._p_after(p_base[s], air_energy[s] + carried[it[s]])
             dead = p_here <= 1.0

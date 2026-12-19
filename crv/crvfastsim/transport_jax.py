@@ -46,6 +46,7 @@ def slab_loss(key, c, p, length, corr=None):
     corrections, charge-blind) or None."""
     if corr is None:
         return HT.slab_loss(key, c, p, length, sampling.sample_loss)
+    MUC.require(HT.slab_loss, "the CRV world slabs", name="corr")
     return HT.slab_loss(key, c, p, length, sampling.sample_loss, corr=corr)
 
 

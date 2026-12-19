@@ -19,7 +19,8 @@ def table(mat):
     dE/dx when muon_corrections.ON."""
     if not MUC.flag():
         return tuple(j.asarray(a) for a in core_tr.range_table(mat))
-    return tuple(j.asarray(a) for a in core_tr.range_table(mat, True))
+    MUC.require(core_tr.range_table, "the CRV range-out tables")
+    return tuple(j.asarray(a) for a in core_tr.range_table(mat, corrections=True))
 
 
 def range_loss(p, length, knots, normal=None):
