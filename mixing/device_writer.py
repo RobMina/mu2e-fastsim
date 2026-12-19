@@ -3,8 +3,8 @@
 The host checks and file writes of a batch (Backend._finish: the ROOT or occupancy files and the sampling receipt)
 run in one of P spawned processes instead of the collecting thread, so they do not share the interpreter lock with
 the dispatching thread and with each other. The collecting thread downloads the batch, drops the padded rows of
-every masked output table (`compact`: the same rows, in the same order, under an all-true mask), and waits for its
-process. The files are those of the in-thread writer.
+every masked output table (`compact`: the same rows, in the same order, under an all-true mask; a slice when the
+valid rows come first), and waits for its process. The files are those of the in-thread writer.
 
 This module imports no JAX at load: a writer process sets JAX_PLATFORMS=cpu before it imports the backend module,
 so it never opens the device.
@@ -52,8 +52,12 @@ def compact(host):
         if isinstance(table, dict) and "mask" in table:
             mask = np.asarray(table["mask"])
             if mask.ndim == 1 and mask.dtype.kind == "b":
-                table = {key: (np.asarray(value)[mask] if key != "mask" else np.ones(int(mask.sum()), bool))
-                         for key, value in table.items()}
+                n = int(np.count_nonzero(mask))
+                if mask[:n].all():      # valid rows first (the usual output order): a slice, no copy
+                    table = {key: np.asarray(value)[:n] for key, value in table.items() if key != "mask"}
+                else:
+                    table = {key: np.asarray(value)[mask] for key, value in table.items() if key != "mask"}
+                table["mask"] = np.ones(n, bool)
         output[name] = table
     return {**host, "output": output}
 
