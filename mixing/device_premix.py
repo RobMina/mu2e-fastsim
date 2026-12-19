@@ -330,7 +330,7 @@ def _range_gather(offsets, g, event_mask, capacity, dummy):
     ends = jnp.cumsum(lengths)
     total = ends[-1]
     row = jnp.arange(capacity, dtype=jnp.int64)
-    owner = jnp.minimum(jnp.searchsorted(ends, row, side="right"), b - 1)
+    owner = jnp.minimum(jnp.searchsorted(ends, row, side="right", method="scan_unrolled"), b - 1)
     valid = row < total
     src = jnp.where(valid, offsets[g[owner]] + row - (ends[owner] - lengths[owner]), dummy)
     return owner, src, valid, total
@@ -393,7 +393,7 @@ def prepare_tracker(c, caps, batch_events, pool):
         ks = k[order]
         live = ks != sentinel
         straw_s, code_s = ks >> 1, ks & 1
-        lo = jnp.searchsorted(straw_s, straw_s, side="left")
+        lo, _ = _runs(jnp.concatenate([jnp.array([True]), straw_s[1:] != straw_s[:-1]]))   # first row of the straw
         touched_s = live & (code_s[lo] == 0)
         touched_step = jnp.zeros_like(mask).at[order].set(touched_s)
         out, errors, usage = compute.apply_with_usage({**collection, "mask": mask & touched_step}, timing,
@@ -407,7 +407,7 @@ def prepare_tracker(c, caps, batch_events, pool):
         owner, src, valid, total = _range_gather(S["offsets"], g, emask, C, rows)
         csid = S["sid"][src].astype(jnp.int64)
         cstraw = owner * 65536 + csid
-        at = jnp.clip(jnp.searchsorted(tkeys, cstraw), 0, T - 1)
+        at = jnp.clip(jnp.searchsorted(tkeys, cstraw, method="scan_unrolled"), 0, T - 1)
         valid = valid & (tkeys[at] != cstraw)
         moved = jnp.zeros(C, jnp.float64)
         if caps.event_jitter:   # the event's ROC jitter of the panel in place of the pool event's
