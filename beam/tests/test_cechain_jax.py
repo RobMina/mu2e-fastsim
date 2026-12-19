@@ -133,6 +133,7 @@ def test_device_out_returns_the_same_result_as_device_arrays():
         assert np.array_equal(np.asarray(vb), va), f
 
 
+@pytest.mark.pr_params("float64")   # the float32 case: slow
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_geometries_share_one_compile_and_padding_changes_nothing(dtype, monkeypatch):
     # two target designs (foil count, thicknesses, IPA position) run through one compiled chain; each result is
@@ -165,6 +166,7 @@ def test_geometries_share_one_compile_and_padding_changes_nothing(dtype, monkeyp
 
 
 
+@pytest.mark.pr_params("float64-1e-09")   # the float32 case: slow
 @pytest.mark.parametrize("dtype,tol", [(np.float64, 1e-9), (np.float32, 1e-4)])
 def test_a_positron_in_B_follows_the_electron_path_in_minus_B(dtype, tol):
     # no material on the way: charge +1 in B is charge -1 in -B, step for step (device and NumPy chains)
@@ -208,3 +210,56 @@ def test_positron_foil_births_agree_with_the_numpy_chain():
     pa, pb = a.fate == C.PLANE, b.fate == C.PLANE
     T0 = np.hypot(C.P_CE_AL, 0.511) - 0.511
     assert np.median(T0 - b.T[pb]) == pytest.approx(np.median(T0 - a.T[pa]), rel=0.15)
+
+
+@pytest.mark.pr_params("float64-1e-09")   # the float32 case: slow
+@pytest.mark.parametrize("dtype,tol", [(np.float64, 1e-9), (np.float32, 1e-4)])
+def test_envelope_exit_through_the_end_face_is_the_recording_plane_crossing(dtype, tol):
+    # vacuum, forward tracks near the axis: the first exit of a long, wide envelope is its downstream face, the same
+    # crossing as a recording plane there; the transport itself is unchanged by the record
+    rng = np.random.default_rng(21)
+    g = _geom(**VACUUM)
+    x, u = _starts(200, rng, r=10.0, cos=(0.6, 0.8))
+    B = [0.05, 0.0, 1.0]
+    kw = dict(dtype=dtype, min_bucket=64)
+    a = CJ.transport(jax.random.PRNGKey(0), g, B, x, u, C.P_CE_AL, 3.0, z_record=6500.0, **kw)
+    b = CJ.transport(jax.random.PRNGKey(0), g, B, x, u, C.P_CE_AL, 3.0, z_record=6500.0,
+                     envelope=(850.0, 5600.0, 6500.0), **kw)
+    for f in ("fate", "x", "u", "T", "t", "path", "rec_x", "rec_t"):
+        np.testing.assert_array_equal(getattr(b, f), getattr(a, f), err_msg=f)
+    assert b.env_ok.all() and not b.env_late.any() and (b.env_side == 1).all()
+    for e, r in (("env_x", "rec_x"), ("env_u", "rec_u"), ("env_T", "rec_T"), ("env_t", "rec_t")):
+        assert np.allclose(getattr(b, e), getattr(a, r), rtol=tol, atol=tol if dtype == np.float64 else 0.2), e
+    assert a.env_ok is None
+
+
+@pytest.mark.pr_params("float64")   # the float32 case: slow
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_envelope_record_of_foil_births_leaves_the_transport_unchanged(dtype):
+    # electrons born in the foils, isotropic, 1 T: identical transport with and without the record; exits on the
+    # envelope surface (radius or end faces), before the plane in time and energy; stopped electrons have none
+    rng = np.random.default_rng(22)
+    g = _geom(foil_z=tuple(5800.0 + 22.0 * np.arange(5)), ipa=(300.0, 0.5, 6000.0, 7000.0), ring=9.525)
+    n = 600
+    k = rng.integers(0, 5, n)
+    r = np.sqrt(rng.uniform(21.5 ** 2, 75.0 ** 2, n))
+    ph = rng.uniform(0, 2 * np.pi, n)
+    x = np.stack([AXIS + r * np.cos(ph), r * np.sin(ph), g.beam.foil_z[k] + rng.uniform(-0.05, 0.05, n)], axis=1)
+    u = C.isotropic(rng, n)
+    env = (76.0, 5800.0 - 1.0, 5800.0 + 88.0 + 1.0)
+    kw = dict(dtype=dtype, min_bucket=64)
+    a = CJ.transport(jax.random.PRNGKey(4), g, [0.0, 0.0, 1.0], x, u, C.P_CE_AL, 0.0, **kw)
+    b = CJ.transport(jax.random.PRNGKey(4), g, [0.0, 0.0, 1.0], x, u, C.P_CE_AL, 0.0, envelope=env, **kw)
+    for f in ("fate", "x", "u", "T", "t", "path", "nfoil", "nipa", "nvac", "nslab", "nstall"):
+        np.testing.assert_array_equal(getattr(b, f), getattr(a, f), err_msg=f)
+    assert not ((b.fate == C.PLANE) & ~b.env_ok).any()       # nothing reaches the plane without leaving the target
+    ok = b.env_ok & ~b.env_late
+    assert ok.mean() > 0.9 and b.env_late.mean() < 0.05
+    rr = np.hypot(b.env_x[:, 0] - AXIS, b.env_x[:, 1])
+    on = np.where(b.env_side == 2, np.abs(rr - env[0]),
+                  np.where(b.env_side == 1, np.abs(b.env_x[:, 2] - env[2]), np.abs(b.env_x[:, 2] - env[1])))
+    assert np.all(on[ok] < (1e-3 if dtype == np.float64 else 0.05))
+    pl = (b.fate == C.PLANE) & b.env_ok
+    assert np.all(b.env_t[pl] <= b.t[pl] + 1e-3) and np.all(b.env_T[pl] >= b.T[pl] - 1e-3)
+    with pytest.raises(ValueError, match="envelope"):
+        CJ.transport(jax.random.PRNGKey(4), g, [0.0, 0.0, 1.0], x[:2], u[:2], C.P_CE_AL, 0.0, envelope=(1.0, 2.0, 1.0))

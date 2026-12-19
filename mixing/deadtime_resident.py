@@ -1,0 +1,486 @@
+"""The resident CRV deadtime route: the mixed microbunches of ``crvfastsim.deadtime.fastmc`` through the resident
+device CRV response (``mixing.device_crv``), then the host coincidence finder and the same deadtime ladder.
+
+Per batch of microbunches (the mixing, event timing, track pairing and ladder are fastmc's, with the same random
+draws for the same seed and batch):
+
+  host    fastmc.draw / fastmc.event_timing: intensity, donors per stream, the donors' CRV steps, bunch times
+  device  groups of ``u`` microbunches: steps -> photons -> SiPM charges -> digis -> reconstructed pulses
+          (``Adapter.charges``, ``digis``, ``pulses`` with the keys of ``Adapter.apply``), each group padded to the
+          smallest row tier that holds it
+  host    coinc_jax.find_async / finish on the pulses (JAX tiers, NumPy fallback for overflowing groups; the full
+          chain's finder), fastmc.coinc_table, fastmc.deadtime_ladder
+
+Capacities: ``deadtime_capacities/<run configuration>.json`` gives the row tiers of a group and each tier's
+``device_crv`` capacities. A group that raises an overflow flag runs again on the next tier; on the top tier the
+flagged buffers grow (a per-block charge buffer to 1.15 x its demand, so the faster per-block path stays) and the
+tier recompiles. A group larger than the top tier gets a new tier scaled from the top one. Outputs never carry an
+overflowed buffer.
+
+Compile cache: ``--compile-cache DIR`` turns on JAX's persistent compilation cache (``crvfastsim.compile_cache``;
+``JAX_COMPILATION_CACHE_DIR`` does too, for compiles over JAX's one-second threshold). A later run with the same
+tiers, capacities, device precision, device, JAX/jaxlib and XLA flags reads the executables instead of compiling
+them: the same executables, so the same outputs as the run that wrote them. The report records the cache settings
+(``compile_cache``); ``route_stats.compile_log`` gives each program's preparation (``DC.prepare``, the dummy group,
+the first copy of the assets) and compile times and whether the executable came from the cache.
+
+Random streams: the response draws come from JAX keys (``fold_in(key(seed), first microbunch of the group)``), not
+the NumPy generator of ``onspill.run``: same model, another stream. The capacity files select kernel A's
+``binomial="stable"`` sampler with per-block substep and arrival buffers: the draws do not depend on the buffer
+sizes, so the per-block buffers give the same pulses as the shared ones of the same tier and are faster. The tier's
+shared ``photons``, ``thermal`` and cross-talk candidate (``ct1``-``ct3``) widths set each hit's position in the SiPM
+stage's input and its length, on which its draws depend: a group that runs on another tier, or after one of those
+buffers grew, gets another stream of the same law.
+``binomial="jax"`` (the ``device_crv`` default) is the other stream of the same law.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+
+CAPACITY_DIR = Path(__file__).resolve().parent / "deadtime_capacities"
+DEFAULT_RC = "run2_v09_mdc2025bj"
+ROWS_QUANTUM = 65536
+BLOCKS = ("photon_blocks", "substep_blocks")
+# capacities a flag grows (x2); a per-block charge buffer grows by its demand instead (BLOCK_FLAGS)
+GROW = {"crv_substeps": ("substeps",), "crv_photons": ("photons",), "crv_thermal": ("thermal",),
+        "crv_sipm_candidates": ("ct1", "ct2", "ct3"),
+        "crv_pixel_streams": ("pixel_short", "pixel_long_streams", "pixel_long_hits"),
+        "crv_charge_clusters": ("charge_clusters",), "crv_cluster_charges": ("charges_per_cluster",),
+        "crv_waveform_samples": ("waveform_samples",), "crv_digis": ("digis",),
+        "crv_reco_waveforms": ("reco_waveforms",), "crv_reco_samples": ("reco_samples",),
+        "crv_pulse_rounds": ("pulse_rounds",)}
+# crv_pulse_window: a saturated plateau longer than the fit window's fixed slots (pulsefit_jax.PLATEAU_SLOTS); the
+# full chain refits those waveforms on the host, which this route does not do, so it stops instead of growing
+FATAL = ("crv_input", "crv_timing", "crv_optics_numeric", "crv_nonfinite", "crv_pulse_window")
+MAX_REGROWS = 8               # regrowths of one group before the route gives up
+# per-block charge buffers: overflow flag -> (per-block capacity, shared capacity, per-block demand in the usage)
+BLOCK_FLAGS = {"crv_substeps": ("substep_blocks", "substeps", "substeps_blocks"),
+               "crv_photons": ("photon_blocks", "photons", "photons_blocks")}
+BLOCK_MARGIN = 1.15           # a per-block buffer that overflows grows to its demand times this (capped at the shared)
+NEW_TIER_MARGIN = 1.25        # rows of a new tier above the top one: the group's rows times this, rounded up
+# buffers that scale with the padded step rows of a tier (a new tier above the top one scales them)
+SCALE_ROWS = ("substeps", "photons", "ct1", "ct2", "ct3", "charge_clusters", "digis", "reco_waveforms")
+PULSE_FIELDS = ("ev", "idx", "bar", "sipm", "time", "pe", "seq")
+CACHE_HIT_EVENT = "/jax/compilation_cache/cache_hits"
+_cache_hits = [0]             # persistent-cache hits in this process (one listener, registered on first compile)
+_listening = [False]
+
+
+def _on_event(event, *args, **kwargs):
+    if event == CACHE_HIT_EVENT:
+        _cache_hits[0] += 1
+
+
+def _listen_for_cache_hits():
+    if not _listening[0]:
+        import jax
+        jax.monitoring.register_event_listener(_on_event)
+        _listening[0] = True
+
+
+class _Timing:
+    """The timing fields a group reads (onspill.EventTiming has them too)."""
+
+    def __init__(self, mc_pbtime, reco_pbtime, event_length):
+        self.mc_pbtime, self.reco_pbtime, self.event_length = mc_pbtime, reco_pbtime, event_length
+
+
+def round_rows(n, quantum=ROWS_QUANTUM):
+    return int(math.ceil(max(int(n), 1) / quantum) * quantum)
+
+
+def capacity_file(rc=DEFAULT_RC):
+    return CAPACITY_DIR / f"{rc}.json"
+
+
+def load_capacities(path, binomial=None):
+    """(rc, u, {rows: capacities}) of a capacity file, tiers ascending. binomial overrides every tier's sampler;
+    "jax" drops the per-block substep buffers (they need the stable sampler) and keeps the per-block arrival ones
+    (exact with either sampler)."""
+    spec = json.loads(Path(path).read_text())
+    tiers = {int(r): dict(c) for r, c in spec["tiers"].items()}
+    if binomial is not None:
+        for c in tiers.values():
+            c["binomial"] = binomial
+            if binomial != "stable":
+                c.pop("substep_blocks", None)
+    return spec["rc"], int(spec["u"]), dict(sorted(tiers.items()))
+
+
+class Route:
+    """Row tiers and their compiled device programs for one run configuration (env: fastmc.setup)."""
+
+    def __init__(self, env, tiers, u=4):
+        if not tiers:
+            raise ValueError("a resident route needs at least one row tier")
+        self.env, self.u = env, int(u)
+        self.tiers = {int(r): json.loads(json.dumps(c)) for r, c in sorted(tiers.items())}
+        self._programs, self._assets = {}, None
+        # promoted_by / regrown_by: per overflow flag, the groups it moved to the next tier and the top-tier regrowths
+        self.stats = dict(groups=0, promoted=0, regrown=0, new_tiers=0, compiles=0, compile_s=0.0, device_s=0.0,
+                          finder_s=0.0, promoted_by={}, regrown_by={}, cache_hits=0, compile_log=[],
+                          demand={},
+                          profile=dict(pack_s=0.0, put_s=0.0, run_s=0.0, get_s=0.0, gather_s=0.0, put_bytes=0,
+                                       get_bytes=0, runs=0), groups_by_tier={})
+
+    @classmethod
+    def from_file(cls, env, path=None, binomial=None):
+        rc = env[0]
+        path = capacity_file(getattr(rc, "name", DEFAULT_RC)) if path is None else Path(path)
+        file_rc, u, tiers = load_capacities(path, binomial)
+        name = getattr(rc, "name", None)
+        if name is not None and name != file_rc:
+            raise ValueError(f"capacity file {path} is for run configuration {file_rc!r}, not {name!r}")
+        return cls(env, tiers, u)
+
+    # ---------------------------------------------------------------------------------------------------- programs
+    def program(self, rows):
+        """(Adapter, device assets, compiled charges -> digis -> pulses) of a tier, compiled ahead of its first
+        group (compile_s; device_s is then the warm device time). The assets do not depend on the capacities: one
+        device copy serves every tier."""
+        if rows not in self._programs:
+            import jax
+            import jax.numpy as jnp
+            from mixing import device_crv as DC
+            _, geom, counters, cond, cfg, tabs, pmap = self.env
+            _listen_for_cache_hits()
+            t0 = time.perf_counter()
+            m = DC.prepare(geom, cond, cfg, counters, json.loads(json.dumps(self.tiers[rows])), tabs, pmap)
+            if self._assets is None:
+                self._assets = jax.device_put(m.assets)
+            assets = self._assets
+            blocks = any(name in self.tiers[rows] for name in BLOCKS)
+
+            def run(collection, timing, assets, key):
+                kq, kd = jax.random.split(key)          # the charge and digi keys of Adapter.apply
+                # report: the charge buffers' demand (Adapter.apply reports it too), per block with the blocks
+                q, eq = m.charges(collection, timing, assets, kq, report=True, block_usage=blocks)
+                usage = q.pop("usage")
+                d, ed = m.digis(q, timing, assets, kd)
+                p, ep = m.pulses(d, timing, assets)
+                bad = jnp.array(False)
+                for value in p.values():
+                    if value.dtype.kind == "f":
+                        bad |= jnp.any(p["mask"] & ~jnp.isfinite(value))
+                return p, {**eq, **ed, **ep, "crv_nonfinite": bad}, usage
+            col, tm = self.group({c: np.zeros(0) for c in (*DC.STEP_FLOATS, "t0", "t1", "bar", "pdg", "event")},
+                                 _Timing(np.zeros(self.u), np.zeros(self.u), np.ones(self.u)), 0, 0, 0, rows)
+            key = jax.random.key(0)                   # before the hit count: its own small compile is not the tier's
+            t1, hits = time.perf_counter(), _cache_hits[0]
+            compiled = jax.jit(run).lower(col, tm, assets, key).compile()
+            t2, hit = time.perf_counter(), _cache_hits[0] > hits
+            self._programs[rows] = (m, assets, compiled)
+            self.stats["compiles"] += 1
+            self.stats["compile_s"] += t2 - t0
+            self.stats["cache_hits"] += int(hit)
+            self.stats["compile_log"].append(dict(rows=rows, prepare_s=t1 - t0, compile_s=t2 - t1, cache_hit=hit))
+        return self._programs[rows]
+
+    def tier_for(self, n):
+        """The smallest tier holding n step rows; above the top tier, a new tier of NEW_TIER_MARGIN x n rows with
+        the step-driven buffers scaled from the top one (shared charge buffers)."""
+        for rows in self.tiers:
+            if rows >= n:
+                return rows
+        top, rows = max(self.tiers), round_rows(n * NEW_TIER_MARGIN)
+        caps = {k: v for k, v in self.tiers[top].items() if k not in BLOCKS}
+        for name in SCALE_ROWS:
+            caps[name] = int(math.ceil(caps[name] * rows / top))
+        self.tiers = dict(sorted({**self.tiers, rows: caps}.items()))
+        self.stats["new_tiers"] += 1
+        return rows
+
+    def grow(self, rows, flags, usage=None):
+        """Grow a tier's flagged buffers. A per-block charge buffer that overflows grows to BLOCK_MARGIN x its
+        demand (usage, the failed run's per-block demand; without it every block doubles), at most the shared
+        capacity, which doubles when a block needs more; the blocks stay, so the route keeps the faster per-block
+        path. The substep demand is exact; the arrival demand is a lower bound when substeps overflowed too (it
+        grows again on the next run if needed)."""
+        fatal = [f for f in flags if f in FATAL]
+        if fatal:
+            raise RuntimeError(f"fatal CRV flags {fatal}" + (" (a saturated plateau beyond the fit window: the host "
+                               "refit of the full chain is not on this route)" if "crv_pulse_window" in fatal else ""))
+        caps = json.loads(json.dumps(self.tiers[rows]))
+        for flag in flags:    # an arrival demand that is only a lower bound grows again on the next run
+            if flag in BLOCK_FLAGS and BLOCK_FLAGS[flag][0] in caps:
+                _grow_blocks(caps, *BLOCK_FLAGS[flag], usage)
+            elif flag in GROW:
+                for name in GROW[flag]:
+                    caps[name] *= 2
+            else:
+                raise RuntimeError(f"CRV flag {flag} has no capacity to grow")
+        for flag in flags:
+            self.stats["regrown_by"][flag] = self.stats["regrown_by"].get(flag, 0) + 1
+        self.tiers[rows] = caps
+        self._programs.pop(rows, None)
+        self.stats["regrown"] += 1
+
+    def _record_demand(self, rows, usage, flags=()):
+        """Per tier, the largest demand of each charge buffer (and per block) over its groups, those that overflowed
+        it included (their demand is what a refit needs). With crv_substeps flagged the arrival demand is only a
+        lower bound and is left out."""
+        seen = self.stats["demand"].setdefault(rows, {})
+        for name, value in usage.items():
+            if "crv_substeps" in flags and name.startswith("photons"):
+                continue
+            v = np.asarray(value).astype(np.int64)
+            seen[name] = (np.maximum(np.asarray(seen[name], np.int64), v) if name in seen else v).tolist()
+
+    # ---------------------------------------------------------------------------------------------------- response
+    def group(self, steps, timing, a, b, b0, rows):
+        """Device inputs of the steps [a, b) of microbunches [b0, b0 + u), padded to rows and u."""
+        from mixing import device_crv as DC
+        k, u = b - a, self.u
+        cols = {}
+        for c in (*DC.STEP_FLOATS, "t0", "t1"):          # float64 (exact for float32 pool columns): one program
+            v = np.zeros(rows, np.float64)
+            v[:k] = steps[c][a:b]
+            cols[c] = v
+        for c in ("bar", "pdg"):
+            v = np.zeros(rows, np.int64)
+            v[:k] = steps[c][a:b]
+            cols[c] = v
+        ev = np.zeros(rows, np.int64)
+        ev[:k] = np.asarray(steps["event"][a:b], np.int64) - b0
+        mask = np.zeros(rows, bool)
+        mask[:k] = True
+        nb = min(u, len(timing.mc_pbtime) - b0)
+        tm = dict(mc_pbtime=np.zeros(u), reco_pbtime=np.zeros(u),
+                  event_length=np.full(u, float(np.max(timing.event_length))), event_mask=np.zeros(u, bool))
+        for name in ("mc_pbtime", "reco_pbtime", "event_length"):
+            tm[name][:nb] = np.asarray(getattr(timing, name)[b0:b0 + nb], float)
+        tm["event_mask"][:nb] = True
+        return dict(columns=cols, mask=mask, event=ev), tm
+
+    def pulses(self, steps, timing, seed):
+        """Reconstructed pulses of the microbunches of timing (steps["event"]: the timing row, ascending)."""
+        import jax
+        ev = np.asarray(steps["event"], np.int64)
+        if len(ev) and np.any(np.diff(ev) < 0):
+            raise ValueError("steps must be sorted by event (fastmc.draw order)")
+        n, u = len(timing.mc_pbtime), self.u
+        prof = self.stats["profile"]
+        edges = np.searchsorted(ev, np.arange(0, n + u, u))
+        parts = []
+        for g, b0 in enumerate(range(0, n, u)):
+            a, b = int(edges[g]), int(edges[g + 1])
+            rows = self.tier_for(b - a)
+            t0 = time.perf_counter()
+            col, tm = self.group(steps, timing, a, b, b0, rows)
+            prof["pack_s"] += time.perf_counter() - t0
+            key = jax.random.fold_in(jax.random.key(seed), b0)
+            regrows = 0
+            while True:
+                _, assets, fn = self.program(rows)
+                t0 = time.perf_counter()
+                args = jax.block_until_ready(jax.device_put((col, tm)))
+                t1 = time.perf_counter()
+                out = jax.block_until_ready(fn(*args, assets, key))
+                t2 = time.perf_counter()
+                p, err, use = jax.device_get(out)
+                t3 = time.perf_counter()
+                self.stats["device_s"] += t3 - t0
+                prof["put_s"] += t1 - t0
+                prof["run_s"] += t2 - t1
+                prof["get_s"] += t3 - t2
+                prof["runs"] += 1
+                prof["put_bytes"] += sum(int(np.asarray(v).nbytes) for v in jax.tree_util.tree_leaves((col, tm)))
+                prof["get_bytes"] += sum(int(np.asarray(v).nbytes) for v in jax.tree_util.tree_leaves((p, err, use)))
+                bad = [k for k, v in err.items() if bool(v)]
+                self._record_demand(rows, use, bad)
+                if not bad:
+                    break
+                higher = [r for r in self.tiers if r > rows]
+                if higher and not any(f in FATAL for f in bad):
+                    rows = higher[0]
+                    t0 = time.perf_counter()
+                    col, tm = self.group(steps, timing, a, b, b0, rows)
+                    prof["pack_s"] += time.perf_counter() - t0
+                    self.stats["promoted"] += 1
+                    for f in bad:
+                        self.stats["promoted_by"][f] = self.stats["promoted_by"].get(f, 0) + 1
+                else:
+                    regrows += 1
+                    if regrows > MAX_REGROWS:
+                        raise RuntimeError(f"group of microbunches {b0}-{b0 + u - 1} still overflows {bad} after "
+                                           f"{MAX_REGROWS} regrowths")
+                    self.grow(rows, bad, use)
+            self.stats["groups"] += 1
+            self.stats["groups_by_tier"][rows] = self.stats["groups_by_tier"].get(rows, 0) + 1
+            t0 = time.perf_counter()
+            keep = np.asarray(p["mask"])
+            parts.append({c: (np.asarray(v)[keep] + b0 if c == "ev" else np.asarray(v)[keep])
+                          for c, v in p.items() if c != "mask"})
+            prof["gather_s"] += time.perf_counter() - t0
+        if not parts:
+            return {c: np.zeros(0, np.int64 if c in ("ev", "idx", "bar", "sipm", "seq") else float)
+                    for c in PULSE_FIELDS}
+        return {c: np.concatenate([q[c] for q in parts]) for c in parts[0]}
+
+    def clusters(self, P):
+        """fastmc's coincidence table of a pulse table, from the host finder (reflected-pulse flags passed where the
+        finder model ignores reflected pulses, as the full chain)."""
+        from crvfastsim.deadtime import fastmc as FM
+        from crvfastsim.reco import coinc as CO, coinc_jax as CJ
+        _, geom, counters, cond, cfg, _, _ = self.env
+        if not len(P["ev"]):
+            return FM.coinc_table([], geom)
+        fcfg = cfg.finder if cfg.finder is not None else CO.FinderConfig()      # device_crv.prepare's finder
+        o = np.lexsort((P["idx"], P["ev"]))
+        P = {k: np.asarray(v)[o] for k, v in P.items()}
+        refl = P["reflected"] if getattr(fcfg, "ignore_reflected_pulses", False) and "reflected" in P else None
+        t0 = time.perf_counter()
+        out = CJ.finish(CJ.find_async(P["ev"], P["idx"], P["bar"], P["sipm"], P["time"], P["pe"], P["seq"],
+                                      CO.sector_geom(geom, counters), cond.status, fcfg, with_pos=True,
+                                      reflected=refl))
+        self.stats["finder_s"] += time.perf_counter() - t0
+        out["pulses"] = {k: P[k] for k in ("ev", "idx", "bar", "sipm", "pe")}
+        return FM.coinc_table([out], geom)
+
+
+def _grow_blocks(caps, blocks, shared, use, usage):
+    """caps[blocks] (one buffer per charge block) after an overflow: each block whose demand exceeds its buffer grows
+    to BLOCK_MARGIN x the demand, at most the shared capacity. The shared capacity doubles only until it holds the
+    largest such demand: every block is padded back to the shared width, so a larger shared buffer costs the SiPM
+    stage. Without a demand that explains the overflow, every block doubles (and the shared capacity with a full
+    block)."""
+    widths = [int(w) for w in caps[blocks]]
+    demand = None if usage is None or use not in usage else [int(d) for d in np.asarray(usage[use])]
+    over = [] if demand is None else [d for d, w in zip(demand, widths) if d > w]
+    if over:
+        target = [w if d <= w else int(math.ceil(BLOCK_MARGIN * d)) for w, d in zip(widths, demand)]
+        need = max(over)
+    else:
+        target = [2 * w for w in widths]
+        need = max(widths) + 1 if max(widths) >= caps[shared] else 0
+    while caps[shared] < need:
+        caps[shared] *= 2
+    caps[blocks] = [min(t, caps[shared]) for t in target]
+
+
+def respond(steps, timing, route, seed):
+    """Mixed steps of a batch -> fastmc's coincidence table (events are timing rows), on the resident route."""
+    return route.clusters(route.pulses(steps, timing, seed))
+
+
+# ------------------------------------------------------------------------------------------------------------ CLI
+def _parser():
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--pools", type=Path, required=True, help="manifest JSON of dumped pool files")
+    ap.add_argument("--tracks", type=Path, required=True, help="npz with t_trk: stock selected track times")
+    ap.add_argument("--bunches", type=int, default=2000)
+    ap.add_argument("--batch", type=int, default=1000,
+                    help="microbunches mixed and responded per batch (fastmc's draws need fastmc's --batch)")
+    ap.add_argument("--seed", type=int, default=20261206)
+    ap.add_argument("--rc", default=DEFAULT_RC)
+    ap.add_argument("--capacities", type=Path, default=None,
+                    help="capacity file (default deadtime_capacities/<rc>.json)")
+    ap.add_argument("--binomial", choices=("stable", "jax"), default=None,
+                    help="kernel A's sampler (default: the capacity file's, stable)")
+    ap.add_argument("--pool-mode", default="randomReplace")
+    ap.add_argument("--no-thermal", action="store_true")
+    ap.add_argument("--tracks-per-bunch", type=int, default=8)
+    ap.add_argument("--intensity-from", type=Path, default=None,
+                    help="npz with 'nprotons': resample these intensities (the reference sample's) instead of the law")
+    ap.add_argument("--compile-cache", metavar="DIR",
+                    help="JAX persistent compilation cache directory (crvfastsim.compile_cache); default off")
+    ap.add_argument("--save-coinc", type=Path)
+    ap.add_argument("--out", type=Path, required=True)
+    return ap
+
+
+def _rounded(v):
+    """A progress-line value: floats to 0.1, nested dicts too."""
+    if isinstance(v, dict):
+        return {k: _rounded(x) for k, x in v.items()}
+    return round(v, 1) if isinstance(v, float) else v
+
+
+def _json(x):
+    return x.item() if isinstance(x, np.generic) else float(x)
+
+
+def main(argv=None):
+    from crvfastsim import onspill, runconfig
+    from crvfastsim.deadtime import fastmc as FM
+    a = _parser().parse_args(argv)
+    from crvfastsim import compile_cache
+    if a.compile_cache:
+        compile_cache.enable(a.compile_cache)    # before the first JAX compile
+    precision = FM._precision()
+    fdt = np.dtype(precision.NAME).type
+    approx = FM.Approximations(pool_mode=a.pool_mode, thermal_noise=not a.no_thermal,
+                               tracks_per_bunch=a.tracks_per_bunch)
+    t0 = time.perf_counter()
+    pools = FM._pools_from_manifest(a.pools)
+    t_load = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    env = FM.setup(a.rc, approx)
+    path = a.capacities or capacity_file(a.rc)
+    file_rc, u, tiers = load_capacities(path, a.binomial)
+    if file_rc != a.rc:
+        raise SystemExit(f"capacity file {path} is for run configuration {file_rc!r}, not {a.rc!r}")
+    route = Route(env, tiers, u)
+    t_setup = time.perf_counter() - t0
+    rng = np.random.default_rng(a.seed)                 # fastmc.main's draws, in the same order
+    law = FM.StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
+                      if a.intensity_from else None)
+    timing_all = FM.event_timing(a.bunches, rng, law)
+    parts, n_steps, t_mix, t_resp, cursor, inten_all, mult_all = [], 0, 0.0, 0.0, None, [], []
+    for b0 in range(0, a.bunches, a.batch):
+        b1 = min(b0 + a.batch, a.bunches)
+        t0 = time.perf_counter()
+        steps, inten, mult, cursor = FM.draw(pools, b1 - b0, rng, law, approx, cursor)
+        t_mix += time.perf_counter() - t0
+        n_steps += len(steps["event"])
+        inten_all.append(inten), mult_all.append(mult)
+        tm = onspill.EventTiming(timing_all.keys[:b1 - b0], timing_all.mc_pbtime[b0:b1],
+                                 timing_all.reco_pbtime[b0:b1], timing_all.event_length[b0:b1], law.period)
+        t0 = time.perf_counter()
+        c = respond(steps, tm, route, a.seed + b0)
+        t_resp += time.perf_counter() - t0
+        c["ev"] = c["ev"] + b0
+        parts.append(c)
+        print(json.dumps({"bunches_done": b1, "coinc": int(len(c["ev"])), "response_s": round(t_resp, 1),
+                          "route": {k: _rounded(v) for k, v in route.stats.items() if k != "compile_log"}}),
+              flush=True)
+    counters = runconfig.REGISTRY[a.rc].counters
+    coinc = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+    lad, names, coinc = FM.deadtime_ladder(coinc, a.bunches, np.load(a.tracks)["t_trk"],
+                                           np.random.default_rng([a.seed, 2]), counters, approx, fdt)
+    inten, mult = np.concatenate(inten_all), np.concatenate(mult_all)
+    rep = dict(route="resident", bunches=a.bunches, batch=a.batch, rc=a.rc, precision=precision.NAME,
+               approximations=dataclasses.asdict(approx), seed=a.seed,
+               compile_cache=compile_cache.describe(),   # also a cache set by JAX_COMPILATION_CACHE_DIR
+               capacities=str(path), u=u,
+               binomial=sorted({c.get("binomial", "jax") for c in route.tiers.values()}),
+               steps=n_steps, steps_per_bunch=n_steps / a.bunches,
+               intensity_law="empirical" if law.empirical is not None else "lognormal",
+               intensity_mean=float(inten.mean()), donors_per_bunch=dict(zip(FM.STREAMS, mult.mean(0).tolist())),
+               pool_events={s: int(sum(p.nevents for p in v)) for s, v in pools.items()},
+               timing_s=dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp,
+                             response_warm=t_resp - route.stats["compile_s"]), route_stats=route.stats,
+               tiers=sorted(route.tiers), tier_capacities=route.tiers, coinc=int(len(coinc["ev"])),
+               bunches_per_s_response=a.bunches / t_resp if t_resp else None,
+               bunches_per_s_response_warm=(a.bunches / (t_resp - route.stats["compile_s"])
+                                            if t_resp > route.stats["compile_s"] else None),
+               coinc_per_bunch=FM.per_bunch_rates(coinc, a.bunches, names),
+               unassigned=float(np.mean(coinc["sector"] < 0)) if len(coinc["sector"]) else 0.0,
+               ladder=FM._ladder_rep(lad))
+    if a.save_coinc:
+        a.save_coinc.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(a.save_coinc, n=a.bunches, **coinc)          # fastmc --save-coinc's layout
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(rep, indent=1, default=_json))
+    print(json.dumps({k: v for k, v in rep.items() if k in ("coinc", "bunches_per_s_response", "tiers")}))
+
+
+if __name__ == "__main__":
+    main()

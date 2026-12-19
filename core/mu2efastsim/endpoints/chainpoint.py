@@ -11,8 +11,9 @@ so the kit host must stay up and on the endpoint's network for the point's lifet
 
 Params: shards (sub-jobs, 1..32), files_per_job (gen files each, 1..25), shard_offset (first gen file in the set),
 max_events (per file, 0 = all), seed, wall_minutes (per sub-job), chain_flags (optional bitmask: 1 --prefetch, 2
---fused-response), gen_set (0 g4ref_v1, 1 crygen_v1, 2 crygen_run1a_v1,
-3 crygen_run2_v1, 4 native CPU CRY, 5 device JAX CRY), gen_events (native accepted events per sub-job, 1..2**20-1), run_config (optional, 0 extracted_v04 = default, 1 run1a_v01, 2 run1b_v01, 3 run2_v10: crvfastsim
+--fused-response), gen_set (0 g4ref_v1, 1 crygen_v1, 2 crygen_run1a_v1, 3 crygen_run2_v1, 4 native CPU CRY, 5 device
+JAX CRY, 6 device single muons from hepsimkernels.cosmicmu), gen_events (native accepted events per sub-job,
+1..2**20-1), run_config (optional, 0 extracted_v04 = default, 1 run1a_v01, 2 run1b_v01, 3 run2_v10: crvfastsim
 runconfig; it picks the GDML world, the lookup tables and the response/cuts; other configurations than extracted run
 with nominal CRVCalib constants, no CSVs streamed). A gen set belongs to one CRY configuration: extracted gen sets
 (0, 1) only with run_config 0, the default-CRY sets (2, 3) only with the others. tier1b (optional; crvfastsim
@@ -21,7 +22,9 @@ sidecars, placement options, chord placement and root-coherent draws), the only 
 parameter 1, is on crv branch park/tier1b-strict-v4). The named configurations have no tier-1b library, so
 ``check`` and ``submit`` refuse run_config 1-3 until one exists. The set's files are streamed once per node into the shared library dir.
 
-Generated gen_sets 4/5 require run_config=0, files_per_job=1, shard_offset=max_events=0 and no prefetch flag.
+Generated gen_sets 4/5/6 require run_config=0, files_per_job=1, shard_offset=max_events=0 and no prefetch flag.
+Set 6 (runchain --gen cosmicmu, mu2efastsim.cosmic_mu) is one muon per event from the EcoMug sea-level flux, not CRY
+showers; its receipts (generator jax-cosmicmu-ecomug) never merge with CRY ones.
 It removes gen-table streaming only; geometry, conditions, tier-1b and optics are still needed. Fresh sources use
 seed+1000*k and subrun k+1 within each point; seeds across separate points are the caller's responsibility.
 
@@ -97,12 +100,23 @@ RUN_CONFIGS = {0: ("extracted_v04", GDML, ("6000_0", "2370_1", "3200_0"), (CALIB
                     "2100_1", "1550_1"), None)}
 NATIVE_GEN_SET = 4
 DEVICE_GEN_SET = 5
-GENERATED_SETS = (NATIVE_GEN_SET, DEVICE_GEN_SET)
+COSMICMU_GEN_SET = 6
+GENERATED_SETS = (NATIVE_GEN_SET, DEVICE_GEN_SET, COSMICMU_GEN_SET)
+# generated set -> runchain --gen backend and the generator its receipts name (mu2efastsim.cry_receipts)
+GEN_BACKENDS = {NATIVE_GEN_SET: ("native", "native-cry-1.7"), DEVICE_GEN_SET: ("device", "jax-cry-1.7"),
+                COSMICMU_GEN_SET: ("cosmicmu", "jax-cosmicmu-ecomug")}
+# runtime probe of a generated set's backend, run before the job asks for streamed inputs
+GEN_PROBES = {
+    "native": 'C python -c "from mu2efastsim.cry_native import CrySource; s=CrySource(seed=0); s.close()" || exit 5\n',
+    "device": ('C python -c "import jax; from mu2efastsim.cry_device import device_tables; '
+               'assert jax.default_backend() == \'gpu\'; device_tables()" || exit 5\n'),
+    "cosmicmu": ('C python -c "import jax; from mu2efastsim.cosmic_mu import CosmicMuSource; '
+                 'assert jax.default_backend() == \'gpu\'" || exit 5\n')}
 EXTRACTED_GEN_SETS = (0, 1)
 # Conservative admission heuristic includes CPU generation; not a runtime prediction or throughput claim.
 NATIVE_GENERATION_S_PER_MEVENT = 900.0
 LIMITS = {"shards": (1, 32), "files_per_job": (1, 25), "shard_offset": (0, 99), "max_events": (0, 10 ** 7),
-          "seed": (0, 2 ** 31 - 1), "wall_minutes": (10, 180), "gen_set": (0, DEVICE_GEN_SET),
+          "seed": (0, 2 ** 31 - 1), "wall_minutes": (10, 180), "gen_set": (0, max(GENERATED_SETS)),
           "run_config": (0, max(RUN_CONFIGS)), "chain_flags": (0, sum(CHAIN_FLAGS)), "tier1b": (0, len(TIER1B_PARAM) - 1),
           "gen_events": (0, 2**20 - 1)}
 
@@ -154,7 +168,7 @@ def validate(params: Dict[str, Any]) -> Dict[str, int]:
             raise ValueError("fastsimkit: native CRY does not support chain_flags prefetch")
         return out
     if out["gen_events"]:
-        raise ValueError("fastsimkit: gen_events requires generated gen_set=4 or 5")
+        raise ValueError("fastsimkit: gen_events requires generated gen_set=4, 5 or 6")
     del out["gen_events"]
     if (out["gen_set"] in EXTRACTED_GEN_SETS) != (RUN_CONFIGS[out["run_config"]][0] == "extracted_v04"):
         raise ValueError(f"fastsimkit: chain_point gen_set {out['gen_set']} is not a CRY sample of run_config "
@@ -278,7 +292,7 @@ class ChainPoint(staging.StreamedTask):
         else:
             libkey = "preview"
         native = p.get("gen_set", 0) in GENERATED_SETS
-        backend = "device" if p.get("gen_set") == DEVICE_GEN_SET else "native"
+        backend = GEN_BACKENDS[p["gen_set"]][0] if native else None
         native_seed, native_subrun = p["seed"] + 1000 * k, k + 1
         subs = {"gen_setup": 'GEN=(native)' if native else 'GEN=($(ls "$L"/gen.*.root))',
                 "genopts": (f'--gen {backend} --gen-events {p["gen_events"]} --gen-seed {native_seed} '
@@ -286,12 +300,7 @@ class ChainPoint(staging.StreamedTask):
                 "sif": sif, "code": shlex.quote(manifest["code"]["path"] if manifest else self.code),
                 "tier1b": t1b, "conds": conds,
                 "gdml": Path(rc[1]).name, "seed": str(p["seed"] + 1000 * k),
-                "native_probe": ((
-                    'C python -c "import jax; from mu2efastsim.cry_device import device_tables; '
-                    'assert jax.default_backend() == \'gpu\'; device_tables()" || exit 5\n'
-                    if backend == "device" else
-                    'C python -c "from mu2efastsim.cry_native import CrySource; s=CrySource(seed=0); s.close()" || exit 5\n')
-                    if native else ""),
+                "native_probe": GEN_PROBES[backend] if native else "",
                 "runcfg": " ".join(([] if p.get("run_config", 0) == 0 else [f"--run-config {rc[0]}"])
                                    + [o for b, o in CHAIN_FLAGS.items() if p.get("chain_flags", 0) & b]),
                 "maxev": f"--max-events {p['max_events']}" if p["max_events"] else "",
@@ -477,7 +486,7 @@ class ChainPoint(staging.StreamedTask):
                 receipt = s["native_generator"]
                 expected_range = {"run": 1400, "subrun": index + 1, "first_event": 1,
                                   "last_event": rec["params"]["gen_events"]}
-                expected_generator = "jax-cry-1.7" if rec["params"]["gen_set"] == DEVICE_GEN_SET else "native-cry-1.7"
+                expected_generator = GEN_BACKENDS[rec["params"]["gen_set"]][1]
                 if (receipt.get("generator") != expected_generator or receipt.get("seed") != rec["params"]["seed"] + 1000 * index
                         or receipt.get("event_range") != expected_range
                         or receipt.get("cosmic_config", {}).get("geometry_sha256") != EXTRACTED_V04_GDML_SHA256):

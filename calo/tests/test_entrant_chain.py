@@ -386,6 +386,7 @@ def _timing(n):
 
 
 @pytest.mark.parametrize("digi_response", ["parametric", "waveform"])
+@pytest.mark.pr_params("parametric")
 def test_chain_several_entrants_per_event(library, digi_response):
     """Two entrants per event; clusters carry the drawn visible energy; same key, same clusters."""
     pos, disk = _grid()
@@ -450,6 +451,7 @@ def test_g4_steps_join_the_drawn_steps(library):
     assert out_d["stats"]["g4_steps"] == 0 and out_d["stats"]["edge"] == 0
 
 
+@pytest.mark.slow
 def test_bench_entry_point_runs(tmp_path, monkeypatch):
     """calofastsim.bench entrant entry points: entrants of export tables -> clusters through the shared-timer path."""
     from calofastsim import bench
@@ -573,6 +575,7 @@ def test_w7_arm_writes_the_scoring_clusters(tmp_path, monkeypatch):
     assert s["stats"]["draws"] == 6 and s["stats"]["far"] == 0 and s["settings"]["selection"] == "cell"
 
 
+@pytest.mark.slow
 def test_entrant_chain_traced_response(library):
     """The entrant chain takes the traced response arrays: the parametric chain refuses the waveform-response keys,
     and on the waveform chain the summed cluster energy is differentiable with respect to adc2mev (homogeneous of

@@ -21,6 +21,14 @@ from test_design import COUNTERS, _ctx, _muons                           # noqa:
 DTYPES = [np.float64, np.float32]
 
 
+@pytest.fixture(autouse=True)
+def _fresh_below_caches():
+    """No BelowWorld or StepTransport kept by one test reaches another (below_world / device_transport reuse)."""
+    BL._WORLDS.clear(), BL._TRANSPORTS.clear()
+    yield
+    BL._WORLDS.clear(), BL._TRANSPORTS.clear()
+
+
 @pytest.fixture
 def counters(tmp_path):
     p = tmp_path / "crv_counters_test.txt"
@@ -90,10 +98,11 @@ def test_straight_replicas_reproduce_the_straight_score(counters, dtype):
     a = F.evaluate(M.Design(), mu, ctx, F.FomConfig(), dtype=dtype)
     b = F.evaluate(M.Design(), _with(mu, _straight(mu, np.arange(0, 3000, 3))), ctx, F.FomConfig(), dtype=dtype)
     assert a["inefficiency"] > 0
+    rel = 1e-9 if dtype == np.float64 else 1e-6     # replicas score on the device backend: float32 to rounding
     for k in ("inefficiency", "inefficiency_covered", "uncovered_fraction", "stopped_fraction"):
-        assert b[k] == pytest.approx(a[k], rel=1e-9, abs=1e-12), k
+        assert b[k] == pytest.approx(a[k], rel=rel, abs=1e-12), k
     for nm in a["inefficiency_sector"]:
-        assert b["inefficiency_sector"][nm] == pytest.approx(a["inefficiency_sector"][nm], rel=1e-9, abs=1e-12)
+        assert b["inefficiency_sector"][nm] == pytest.approx(a["inefficiency_sector"][nm], rel=rel, abs=1e-12)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -435,10 +444,21 @@ def test_jax_backend_scores_the_same(counters, dtype):
     ctx = _ctx(counters)
     for m in (mu, mb):                                          # straight lines, then the scattered replicas
         a = F.evaluate(M.Design(), m, ctx, F.FomConfig(crossings_backend="numpy"), dtype=dtype)
-        for be in ("jax", "auto"):
+        for be in ("jax", "auto", "device"):
             b = F.evaluate(M.Design(), m, ctx, F.FomConfig(crossings_backend=be), dtype=dtype)
+            exact = be == "jax" or m is mu                      # device (auto on replicas): values to rounding
+            rel = 1e-9 if dtype == np.float64 else 1e-6
             for k in ("inefficiency", "inefficiency_covered", "uncovered_fraction", "stopped_fraction", "n_crossings"):
-                assert b[k] == a[k], (be, k)
+                if exact or k == "n_crossings":
+                    assert b[k] == a[k], (be, k)
+                else:
+                    assert b[k] == pytest.approx(a[k], rel=rel, abs=1e-12), (be, k)
+        if m is mb:                                             # a design with no absorbers (and so no sheets)
+            bare = M.Design(absorber=0.0)
+            a = F.evaluate(bare, m, ctx, F.FomConfig(crossings_backend="jax"), dtype=dtype)
+            b = F.evaluate(bare, m, ctx, F.FomConfig(crossings_backend="device"), dtype=dtype)
+            assert b["n_crossings"] == a["n_crossings"]
+            assert b["inefficiency"] == pytest.approx(a["inefficiency"], rel=rel, abs=1e-12)
 
 
 def _window_rows(ab, tv):
@@ -495,6 +515,54 @@ def test_jax_stack_reach_is_the_numpy_reach(counters, dtype):
         BL.stack_reach(dg, tv, idx, pos, stack=False, backend="cuda")
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("design", ["rect", "tri"])
+def test_device_crossings_reach_is_the_jax_reach(counters, dtype, design, monkeypatch):
+    """crossings_reach "device" (stack_jax: crossings, absorbers, sheets and the range-out in one device call): the
+    bar rows and every Reach field of the "jax" path (crossings, then stack_reach), integers equal, values to
+    rounding; also after capacity overflows (the call repeated with larger capacities)."""
+    pytest.importorskip("jax")
+    from crvfastsim.design import stack_jax as SX
+    des = M.Design(absorber=20.0) if design == "rect" else \
+        M.Design(n_layers=4, thickness=30.0, width=42.38, profile="triangle", absorber=20.0)
+    _, mb, tv = _scattered(counters)
+    dg = M.build(des, counters)
+    a_idx, a_pos, a = BL.crossings_reach(dg, tv, dtype, backend="jax")
+    assert len(a_idx) > 500 and not a.identity and a.stopped.any()
+    # float32: local coordinates to ~1e-2 mm (the prism clip of a grazing row amplifies an ulp of its inputs)
+    tol = dict(rtol=1e-10, atol=1e-9) if dtype == np.float64 else dict(rtol=1e-5, atol=1e-2)
+    for small in (False, True):
+        if small:                                       # every capacity overflows at first: per pair, pairs, rows
+            monkeypatch.setattr(SX, "CHUNK", 16)
+            monkeypatch.setattr(SX, "_CAPS", {})
+            monkeypatch.setattr(SX, "_caps", lambda kind, n: (1, 16, 16))
+        b_idx, b_pos, b = BL.crossings_reach(dg, tv, dtype, backend="device")
+        if small:                                       # the reruns grew every bar capacity, and the boxes'
+            assert all(c > f for c, f in zip(SX._CAPS["bars"], (1, 16, 16)))
+            assert any(c > f for c, f in zip(SX._CAPS["boxes"], (1, 16, 16)))
+        np.testing.assert_array_equal(a_idx, b_idx)
+        assert b_pos.dtype == np.dtype(dtype)
+        np.testing.assert_allclose(a_pos, b_pos, **tol)
+        for f in dataclasses.fields(BL.Reach):
+            va, vb = getattr(a, f.name), getattr(b, f.name)
+            if isinstance(va, np.ndarray) and va.dtype.kind == "f":
+                np.testing.assert_allclose(va, vb, rtol=1e-9, atol=1e-9 if dtype == np.float64 else 1e-2,
+                                           err_msg=f.name)
+            elif isinstance(va, np.ndarray):
+                np.testing.assert_array_equal(va, vb, err_msg=f.name)
+            else:
+                assert va == vb, f.name
+    # straight lines and stack off: the two calls
+    st = BL.track_view({k: mb[k] for k in ("origin", "direction", "p")})
+    for kw, view in ((dict(), st), (dict(stack=False), tv)):
+        c = BL.crossings_reach(dg, view, dtype, backend="device", **kw)
+        d = BL.crossings_reach(dg, view, dtype, backend="jax", **kw)
+        np.testing.assert_array_equal(c[0], d[0])
+        np.testing.assert_array_equal(c[2].uniq, d[2].uniq)
+    with pytest.raises(ValueError):
+        BL.crossings_reach(dg, tv, dtype, backend="cuda")
+
+
 def test_replicas_are_the_default_below_model(tmp_path):
     g = tmp_path / "w.gdml"
     g.write_text("<gdml/>")
@@ -512,8 +580,9 @@ def test_jax_time_window_on_replicas(counters, dtype):
     _, mb, _ = _scattered(counters, n=400)
     ctx = _ctx(counters)
     tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 2.0), ("B", 2.0)))
-    a = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw, time_window_backend="numpy"), dtype=dtype)
-    b = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw), dtype=dtype)
+    a = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw, time_window_backend="numpy", p_miss_backend="numpy"),
+                   dtype=dtype)
+    b = F.evaluate(M.Design(), mb, ctx, F.FomConfig(time_window=tw, p_miss_backend="numpy"), dtype=dtype)
     assert b["inefficiency"] == pytest.approx(a["inefficiency"], rel=1e-12)
     assert b["n_crossings"] == a["n_crossings"]
 
@@ -550,6 +619,9 @@ FOM_KEYS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncover
             "n_muons", "n_crossings", "stopped_fraction")
 
 
+# per PR the auto time-window backend in float64 (FomConfig.block_muons is 5000, so the per-PR samples score in one
+# block); the other cases (~500 s cold, the numpy time window and no window) run with --runslow
+@pytest.mark.pr_params("auto-float64")
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("timing", [False, True, "auto"])
 def test_blocks_do_not_change_the_score(counters, dtype, timing):
@@ -763,7 +835,9 @@ def test_device_build_replicas_in_blocks(counters, tmp_path, monkeypatch):
     one = BL.build_replicas(mu, cfg, dg)
     assert (np.diff(one.seg_rep) >= 0).all() and set(one.seg_rep.tolist()) == set(range(120 * 3))
     monkeypatch.setattr(BL, "BUILD_BLOCK", 50)
-    blk, again = BL.build_replicas(mu, cfg, dg), BL.build_replicas(mu, cfg, dg)
+    blk = BL.build_replicas(mu, cfg, dg)
+    BL._WORLDS.clear(), BL._TRANSPORTS.clear()                  # the rebuild: a fresh world and transport
+    again = BL.build_replicas(mu, cfg, dg)
     assert (np.diff(blk.seg_rep) >= 0).all() and set(blk.seg_rep.tolist()) == set(range(120 * 3))
     for f in ("seg_rep", "start", "direction", "length", "p", "offset"):
         np.testing.assert_array_equal(getattr(blk, f), getattr(again, f), err_msg=f)
@@ -782,3 +856,42 @@ def test_device_build_replicas_in_blocks(counters, tmp_path, monkeypatch):
         for f in ("start", "direction", "length", "p", "offset"):
             np.testing.assert_allclose(getattr(other, f), getattr(one, f), rtol=tol, atol=tol, err_msg=f)
 
+
+
+def test_world_and_transport_are_reused(counters, tmp_path, monkeypatch):
+    """below_world hands back the same BelowWorld for the same arguments and an unchanged GDML file (a changed file or
+    other arguments build a new one); device_transport the same StepTransport for the same world and arguments, so
+    its compiled programs are reused; a second build_replicas builds neither again and gives the same replicas."""
+    g = tmp_path / "w.gdml"
+    g.write_text("<gdml/>")
+    built = []
+
+    def make(*a, **k):
+        built.append(a)
+        return BoxWorld((materials.CONCRETE_MARS, 4000.0, 5000.0), (materials.BY_NAME["MildSteel"], 3000.0, 3200.0))
+    monkeypatch.setattr(BL, "BelowWorld", make)
+    dg = M.build(M.Design(), counters)
+    lo, hi = BL.bars_box(dg, 1000.0)
+    a = BL.below_world(str(g), lo, hi, 6001.0)
+    assert BL.below_world(str(g), lo.copy(), hi.copy(), 6001.0) is a and len(built) == 1
+    assert BL.below_world(str(g), lo, hi, 6002.0) is not a
+    g.write_text("<gdml></gdml>")                 # the file changed: built again
+    assert BL.below_world(str(g), lo, hi, 6001.0) is not a and len(built) == 3
+    pytest.importorskip("jax")
+    st = BL.device_transport(a, lo, hi, 500.0)
+    assert BL.device_transport(a, lo.copy(), hi.copy(), 500.0) is st
+    assert BL.device_transport(a, lo, hi, 250.0) is not st
+    assert BL.device_transport(BL.below_world(str(g), lo, hi, 6001.0), lo, hi, 500.0) is not st
+    mu = _muons(60, seed=8)
+    cfg = BL.BelowConfig(gdml=str(g), mode="replicas", replicas=2, affect="all", backend="jax")
+    n0 = len(built)
+    one = BL.build_replicas(mu, cfg, dg)
+    two = BL.build_replicas(mu, cfg, dg)
+    assert len(built) == n0 + 1
+    BL._WORLDS.clear(), BL._TRANSPORTS.clear()
+    fresh = BL.build_replicas(mu, cfg, dg)                      # a fresh world and transport: the same replicas
+    assert len(built) == n0 + 2
+    for f in ("seg_rep", "start", "direction", "length", "p", "offset"):
+        np.testing.assert_array_equal(getattr(one, f), getattr(two, f), err_msg=f)
+        np.testing.assert_array_equal(getattr(one, f), getattr(fresh, f), err_msg=f)
+    assert BL.device_transport(a, lo, hi, 500.0, reuse=False) is not BL.device_transport(a, lo, hi, 500.0)

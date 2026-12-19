@@ -16,6 +16,18 @@ python -m crvfastsim.design stockcmp STOCK.root ... --dtype float64 [--design D]
     [--geometry-check] --out stockcmp.json                                    # paired comparison with stock
 ```
 
+`--compile-cache DIR` (before the subcommand; `evaluate`, and `muons` in its device modes, `--device-cry` or `--world
+--transport jax`: the subcommands that compile device kernels; any other is an error) turns on JAX's persistent
+compilation cache (`crvfastsim.compile_cache`, from `hepsimkernels.device.compile_cache`): a later run on the same
+device model and JAX/jaxlib version reads the compiled kernels instead of compiling them, with the same outputs.
+`--compile-cache-by-device` keeps one subdirectory per device model and version, so a cache shipped with a job holds one
+card type's executables (another model reads nothing from it). With the option the output JSON (for `muons`, its stdout
+summary) gets a `compile_cache` record: the cache settings (the cache directory's absolute path among them), whether the
+run started cold (an empty directory) or warm, and the run's cache lookups, hits, misses, writes and compile seconds (a
+cache read included). A cache from the job environment (`JAX_COMPILATION_CACHE_DIR`) is used too, with JAX's own
+thresholds (kernels that compile in under a second are not cached unless `JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS` is
+set), but its record goes to stderr only, so outputs are unchanged.
+
 The optimiser's kit task `crv_design` (one design point per job), the paired scan driver and the tiling figure live in
 [mu2e-crv-design](https://github.com/RobMina/mu2e-crv-design) (`crvdesign.kit.task`, `crvdesign.scan`, `crvdesign.plotting.tiling`), which registers the
 task with fastsimkit through the `mu2efastsim.kit_tasks` entry point. "Kit" below means that task.
@@ -158,14 +170,26 @@ the design, so it is built once per sample and cached (`$CRVFS_BELOW_CACHE` or t
   No scattering.
 `FomConfig.crossings_backend` "jax" finds the bar crossings of the lines and replica segments on the JAX device
 (`segments_jax`: slab and time window per sector on the device, exact rows rebuilt on the host); it gives the same
-rows as "numpy" (`veto.sector_crossings`) in float32 and float64. The default "auto" uses jax for replicas when JAX is installed (crossings
-about 8x (float64) to 16x (float32) faster on one CPU core, the whole replica scoring about 1.7x) and numpy for
-straight lines (no gain). `FomConfig.time_window_backend` "jax" (the default "auto" when JAX is installed; numpy without it) runs the finder's time window
+rows as "numpy" (`veto.sector_crossings`) in float32 and float64. "device" (`stack_jax`) runs those crossings, the
+absorber and module-sheet crossings, the stack's range-out chain and each bar's reach probability in one device call
+per block (`below.crossings_reach`; hep-simkernels `framed_jax`, `rangeout_jax`): the same rows, values to rounding,
+no host loop over sectors or path ranks. The default "auto" uses device for replicas (range_out with the stack) when
+JAX is installed, jax for replica crossings otherwise, and numpy for straight lines (no gain). `FomConfig.time_window_backend` "jax" (the default "auto" when JAX is installed; numpy without it) runs the finder's time window
 (`veto.time_window_factor`) on the device (`timewindow_jax`): each group's keyed time samples (the same splitmix64
 draws as the host) for its own candidate slots, the window search and the hit-pattern sum, groups bucketed by their
 candidate count. It equals "numpy" up to float rounding (in practice the same P_miss) and does not depend on the
 batch; about 2x faster on straight lines and 4x on replicas (one CPU core). Replica scoring is then shared between
 the crossings, the stack, the light and the time window.
+`FomConfig.p_miss_backend` "jax" (the default "auto" when JAX is installed and the finder options allow it) runs all of
+`veto.p_miss` on the device in one call per block (`pmiss_jax`): the (track, sector or group) groups, the k-of-N
+Poisson rule, the finder's slope search (`hepsimkernels.combos_jax`, the same decisions as the host) and cluster-PE
+cut, and the time window (candidates, slots, FEB slots, screening, the keyed samples and the window search,
+`hepsimkernels.coincidence_jax`). Per-cell sums and the per-track product follow NumPy's order
+(`hepsimkernels.device.sums.add_at_ordered`). P_miss stays float64 in both chain dtypes and is within 1e-12 of
+"numpy" per track: the Poisson tails, the Poisson-binomial recurrence and the device draws differ by float rounding
+only. The diagnostic finder options `finder_slope_test` "line" and `rect_finder` "most_lit", and a time window
+without track keys, stay on the host; so does a block with more than 1024 window candidates of one group on one
+side ("auto"). With the device p_miss, `time_window_backend` has no effect (it selects the host p_miss's window).
 `FomConfig.light_backend` "jax" (the default "auto" when JAX is installed; numpy without it) computes the expected PE
 and the arrival-time moments of every reached row (`sector_pe`, also `swap.sector_pe` with its per-sector optics) in
 one device call over all sectors' tables (`scintfibrefastsim.response.optics_jax`, with the Mu2e constants bound in

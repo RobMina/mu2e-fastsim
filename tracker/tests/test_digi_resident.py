@@ -68,6 +68,7 @@ def test_padded_steps_and_padded_output_give_the_same_digis(cond):
         DR.digitize(st, 6, c, key, nstep=n)          # not padded
 
 
+@pytest.mark.slow
 def test_batches_without_host_reads_equal_the_per_batch_loop(cond, monkeypatch):
     """ASYNC_BATCHES (offset and flags on the device, one host read) gives the per-batch loop's digis and stats."""
     c = cond
@@ -141,6 +142,7 @@ LEVERS = {"flat": {"entries_per_straw": 4},
                          "saturation_tiles": "bounded"}}
 
 
+@pytest.mark.slow
 def test_electronics_levers_give_the_same_digis(cond):
     """The flat digitisation, saturation rows, the bucket saturation pool and bounded tiles: digi_jax's digis bit for
     bit, with saturated ends present; the demand counter is the largest pairs per straw slot of a launch."""
@@ -196,6 +198,7 @@ def test_onspill_digis_with_ghosts_equal_digi_jax(cond):
     _same(a, b)
 
 
+@pytest.mark.slow
 def test_bounded_key_sorts_give_the_stable_argsort_digis(cond, monkeypatch):
     """The cluster, straw-instance and ghost-table orders come from hepsimkernels.device.keysort.stable_order (bounded
     integer keys): on spill, with ghosts at both ends, the digis equal those of jnp.argsort(stable=True) bit for bit."""
@@ -226,6 +229,7 @@ def test_no_steps_in_the_window_gives_the_empty_layout(cond):
 
 
 @pytest.mark.skipif(df.SINGLE, reason="runs this module in a float32 subprocess")
+@pytest.mark.slow
 def test_float32_digis_equal_digi_jax(tmp_path):
     """Following the core float32 (TRKFASTSIM_DEVICE_FLOAT=core): the device-made relative positions and times give
     digi_jax's float32 digis bit for bit, off spill, padded, with the per-batch loop and with the electronics levers."""
@@ -234,12 +238,13 @@ def test_float32_digis_equal_digi_jax(tmp_path):
                PYTHONPATH=os.pathsep.join([str(tests), str(tests.parent), os.environ.get("PYTHONPATH", "")]))
     env.pop("TRKFASTSIM_DRAW64", None)
     r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(Path(__file__).resolve()),
-                        "-k", "offspill or padded or without_host_reads or levers", "-m", "not slow"],
+                        "-k", "offspill or padded or without_host_reads or levers", "--runslow"],   # two are slow
                        cwd=tmp_path, env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-2000:]
     assert "5 passed" in r.stdout, r.stdout[-2000:]   # with the short-last-batch / padded-rows test
 
 
+@pytest.mark.slow
 def test_fewer_device_calls_give_the_same_digis(cond, monkeypatch):
     """Charge blocks per call, sampling lanes per class call, vectorised jitter and fused electronics launches group
     the same draws into fewer device calls: every grouping gives the one-call-per-block digis bit for bit."""

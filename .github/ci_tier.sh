@@ -11,8 +11,10 @@
 #     precision; the other tiers run float64, where device-versus-NumPy parity is exact); a manual run with
 #     device_float=float32 runs its tier in float32;
 #   push: run the per-PR tier;
-#   pull_request: run only if a changed path matches DEPS (or .github/), with --runslow if one matches a line of
-#     <DIR>/ci/runslow_paths.txt (extended regular expressions starting with ^, relative to the suite directory).
+#   pull_request: run only if a changed path matches DEPS (or .github/); the per-PR tier, or --runslow when the pull
+#     request carries the "runslow" label (RUNSLOW_LABEL=true). A changed path matching a line of
+#     <DIR>/ci/runslow_paths.txt (extended regular expressions starting with ^, relative to the suite directory) only
+#     posts a notice suggesting the label: it never starts the slow tier by itself.
 # NOJAX=true marks the no-JAX twins, which never run the weekly tier or the float32 lane (no device code runs there).
 set -eo pipefail
 NIGHTLY_CRON="41 5 * * *"
@@ -38,12 +40,15 @@ case "${EVENT:-}" in
       if ! printf '%s\n' "$changed" | grep -E -q "${DEPS:-.}|^\.github/"; then
         run=false
         echo "no change under this suite or its dependencies (${DEPS}): skipping"
-      elif [ -f "$list" ]; then
+      elif [ "${RUNSLOW_LABEL:-false}" = true ]; then
+        args=--runslow
+        echo "the pull request has the runslow label: running the slow tier too"
+      elif [ -f "$list" ] && [ "${NOJAX:-false}" != true ]; then
         prefix=""; [ "${DIR:-.}" = . ] || prefix="${DIR}/"
         slow=$(grep -v -E '^\s*(#|$)' "$list" | sed "s#^\^#^${prefix}#" | paste -sd'|' -)
         if [ -n "$slow" ] && printf '%s\n' "$changed" | grep -E -q "$slow"; then
-          args=--runslow
-          echo "changed files match $list: running the slow tier too"
+          echo "::notice title=runslow suggested (${SUITE:-$DIR})::changed files match $list; add the runslow label" \
+               "to run this suite's slow tests on the pull request (they run nightly in any case)"
         fi
       fi
     fi ;;

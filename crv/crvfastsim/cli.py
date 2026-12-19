@@ -8,7 +8,7 @@ Fast CRV reco: reco-vr2, reco-vr2stock, reco-vr2jax, reco-bench, reco-vr1, reco-
 import argparse
 import sys
 
-from .analyses import census, crossingpos, runchain, g4cost, g4muon, pulsematch, secondaries, tier1b, transport, v2origin
+from .analyses import census, crossingpos, runchain, g4cost, g4muon, pulsematch, secondaries, sourcecompare, tier1b, transport, v2origin
 from .validation import v0check, v1compare, v2compare, v4photons, v4sipm
 from . import tier1b_assets as T1B
 from .reco import cli as reco_cli
@@ -34,6 +34,8 @@ ANALYSES = {
     "runchain":  (runchain.run,  "the whole fast chain on CRY gen tables (no art): steps, charges, digis, pulses, clusters; stage costs"),
     "runchain-merge": (runchain.merge, "combine runchain --emit files of a node job: totals and accepted events per node-hour"),
     "g4muon":    (g4muon.run,    "G4 reference CrvStep tables cut to the primary muon's own steps (tier-1a-like V2 arm)"),
+    "source-compare": (sourcecompare.run, "CRV response to two cosmic sources (device CRY, cosmicmu) per live second, "
+                                          "from runchain --save-gen/--save-reco shards (arms NAME=DIR)"),
 }
 
 # Subcommands that scale via the --emit (worker) / --merge (combiner) batch JSON pattern.
@@ -136,10 +138,11 @@ def build_parser():
             sp.add_argument("--tier1b-dir", default=None, metavar="DIR",
                             help="directory with the set's files (default $CRVFS_DATA/<set directory>)")
         if name == "runchain":
-            sp.add_argument("--gen", choices=("auto", "table", "native", "device"), default="auto",
+            sp.add_argument("--gen", choices=("auto", "table", "native", "device", "cosmicmu"), default="auto",
                             help="generator backend. auto (default): the gen tables given as inputs; without inputs (or the "
-                                 "placeholder 'native') device CRY with --jax. native = CPU CRY, device = JAX CRY")
-            sp.add_argument("--gen-events", type=int, default=None, help="accepted native CRY events (required with --gen native)")
+                                 "placeholder 'native') device CRY with --jax. native = CPU CRY, device = JAX CRY, "
+                                 "cosmicmu = single muons (EcoMug method, hepsimkernels.cosmicmu) on the device")
+            sp.add_argument("--gen-events", type=int, default=None, help="accepted generated events (required with --gen native, device or cosmicmu)")
             sp.add_argument("--gen-seed", type=int, default=None, help="native CRY seed (default --seed; independent chain RNG)")
             sp.add_argument("--gen-subrun", type=int, default=1, help="native event subrun (default 1)")
             sp.add_argument("--gen-chunk", type=int, default=50000,
@@ -181,7 +184,11 @@ def build_parser():
             sp.add_argument("--steps-input", action="store_true",
                             help="inputs are CrvStep tables (Geant4 or tier1b-apply): response and reco only")
             sp.add_argument("--save-reco", default=None, metavar="NPZ",
-                            help="one input: write its clusters, cluster members and pulses (validation input)")
+                            help="one input (or a native generator): write its clusters, cluster members and pulses "
+                                 "(validation input; a native run adds the bar -> sector maps and its live time)")
+            sp.add_argument("--save-gen", default=None, metavar="NPZ",
+                            help="native generator: write the generated rows of all chunks and the source receipt "
+                                 "(analyses.sourcecompare input)")
             sp.add_argument("--compile-cache", default=None, metavar="DIR",
                             help="JAX persistent compilation cache directory (crvfastsim.compile_cache): later "
                                  "processes reuse the compiled kernels; default off")
@@ -203,6 +210,14 @@ def build_parser():
             sp.add_argument("--calib", default=None, metavar="CSV", help="CRVCalib CSV (status mask) for --device")
             sp.add_argument("--repeat", type=int, default=0, help="--device: N warm timed passes after the first (P2)")
             sp.add_argument("--seed", type=int, default=1)
+        if name == "source-compare":
+            sp.add_argument("--gdml", required=True, help="GDML world of the runs (CRV sector and tracker volumes)")
+            sp.add_argument("--pair", nargs=2, action="append", metavar=("A", "B"),
+                            help="compare A against the reference B (NAME or NAME:CLASS, class mu1, mu1x, muN, mu0)")
+            sp.add_argument("--plot", action="append", metavar="GROUP=A,B,...",
+                            help="figures GROUP_*.png overlaying these (sub-)arms, ratios to the first")
+            sp.add_argument("--trk-margin", type=float, default=0.0, metavar="MM",
+                            help="track-like: the straight line meets TrackerMother grown by this margin (default 0)")
         if name == "pulsematch":
             for a in ("--fast", "--fast-mu", "--ref", "--ref-mu"):
                 sp.add_argument(a, nargs="+", default=None, metavar="ROOT", help="CrvRecoTableDumper files of that arm")

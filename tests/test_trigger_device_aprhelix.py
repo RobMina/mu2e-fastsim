@@ -331,6 +331,7 @@ def _events_1a(alias):
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 @pytest.mark.parametrize("alias", [0.0, 150.0])
+@pytest.mark.pr_params("0.0-float64", "150.0-float64")
 def test_run1a_options_match_the_transcription(precision, alias):
     """Offline #2038 with the Run 1A table (mu2e-trig-config v8_16_00): best of three candidates, the early accept
     at 20 straw hits, the target refit with its dphi/dz scan, and (alias > 0) resolveGapAlias; the device seeds and

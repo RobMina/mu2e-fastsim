@@ -130,14 +130,20 @@ class FomConfig:
                            # affected muons; None = straight lines from the MSC plane (no material below it)
     crossings_backend: str = "auto"    # bar, absorber and sheet crossings of the lines and replica segments:
                                        # "numpy" (veto.sector_crossings, veto._paths), "jax" (segments_jax: slab
-                                       # and window on the device; the same rows) or "auto" (jax for replicas when
+                                       # and window on the device; the same rows), "device" (stack_jax: those
+                                       # crossings and the stack's range-out in one device call per block; the
+                                       # same rows, values to rounding) or "auto" (device for replicas when
                                        # installed, numpy for lines)
     time_window_backend: str = "auto"  # the time window's samples and window search (veto.time_window_factor):
                                        # "jax" (timewindow_jax: equal to "numpy" up to float rounding, about 2x
-                                       # (lines) to 4x (replicas) faster), "numpy", or "auto" (jax when installed)
+                                       # (lines) to 4x (replicas) faster), "numpy", or "auto" (jax when installed);
+                                       # used by the host p_miss only (the device p_miss has its own window)
     light_backend: str = "auto"        # expected PE and arrival times of the reached rows (optics.expected_pe(_native)):
                                        # "jax" (every sector in one device call, scintfibrefastsim optics_jax: equal
                                        # to "numpy" up to float rounding), "numpy", or "auto" (jax when installed)
+    p_miss_backend: str = "auto"       # P_miss per block (veto.p_miss: groups, k-of-N, finder cuts, time window):
+                                       # "jax" (pmiss_jax: one device call per block, within 1e-12 of "numpy"),
+                                       # "numpy", or "auto" (jax when installed and the finder options allow it)
     block_muons: int = BLOCK_MUONS     # muons scored together (crossings, stack, light, P_miss), so memory does not
                                        # grow with the sample; per-muon results do not depend on it. 0 = all at once
 
@@ -619,9 +625,8 @@ def _block_scores(dg, muons, ctx, cfg, dtype, groups, thr, k, parent=None):
     o1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_o1)
     from . import below as BL
     tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
-    idx, pos = BL.crossings(dg, tv, dtype, cfg.crossings_backend)
-    rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range,
-                         cfg.crossings_backend, dtype)   # the stack: rows reached, sub-tracks
+    idx, pos, rc = BL.crossings_reach(dg, tv, dtype, cfg.stack_model, cfg.stack_range,
+                                      cfg.crossings_backend)   # the bar rows; the stack: rows reached, sub-tracks
     idx_u = idx[rc.uniq]
     lines = muons if tv.straight else dict(origin=tv.origin, direction=tv.direction)
     pe_idx = np.stack([np.arange(len(idx_u)), idx_u[:, 1]], 1)    # light per reached row at its own |p|
@@ -644,7 +649,7 @@ def _block_scores(dg, muons, ctx, cfg, dtype, groups, thr, k, parent=None):
     def p_miss_at(th, finder, label):
         t0_ = time.perf_counter()
         q = V.p_miss(n, trow, dg.sector[idx[:, 1]], dg.layer[idx[:, 1]], pe, dg.n_layers, th, k, finder, gidx, tcfg,
-                     tw_cache)[0]
+                     tw_cache, cfg.p_miss_backend)[0]
         timing_s[label] = time.perf_counter() - t0_
         return q
 

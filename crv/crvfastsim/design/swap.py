@@ -606,9 +606,8 @@ def _score_block(sw, muons, ctx, cfg, dtype, ref_prism, mixed):
     parent = {n_: p["parent"] for n_, p in sw.pseudo.items()}   # slope windows: a pseudo-sector takes its parent's
     o1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_o1)
     tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
-    idx, pos = BL.crossings(dg, tv, dtype, cfg.crossings_backend)
-    rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range,
-                         cfg.crossings_backend, dtype)   # the stack: rows reached, sub-tracks
+    idx, pos, rc = BL.crossings_reach(dg, tv, dtype, cfg.stack_model, cfg.stack_range,
+                                      cfg.crossings_backend)   # the bar rows; the stack: rows reached, sub-tracks
     idx_u = idx[rc.uniq]
     lines = muons if tv.straight else dict(origin=tv.origin, direction=tv.direction)
     pe_idx = np.stack([np.arange(len(idx_u)), idx_u[:, 1]], 1)    # light per reached row at its own |p|
@@ -629,7 +628,8 @@ def _score_block(sw, muons, ctx, cfg, dtype, ref_prism, mixed):
                      F._finder_cfg(dg, ctx, idx[:, 1], cfg, parent) if cfg.finder_cuts else None,
                      V.group_index(names, grp),
                      None if tw is None else F.timing_config(dg, ctx.cuts, idx, pos, lines, tm, tvar, grp, tw,
-                                                             cfg.prism_finder_positions, tkey, cfg.time_window_backend))
+                                                             cfg.prism_finder_positions, tkey, cfg.time_window_backend),
+                     backend=cfg.p_miss_backend)
     sv = slot_view(sw, cfg.coincidence_groups) if mixed != "alone" else None
     if sv is not None:
         dg2, grp2, todo = sv
@@ -640,7 +640,8 @@ def _score_block(sw, muons, ctx, cfg, dtype, ref_prism, mixed):
                           F._finder_cfg(dg2, ctx, idx[:, 1], cfg, parent) if cfg.finder_cuts else None,
                           V.group_index(names, grp2),
                           None if tw is None else F.timing_config(dg2, ctx.cuts, idx, pos, lines, tm, tvar, grp2, tw,
-                                                                  cfg.prism_finder_positions, tkey, cfg.time_window_backend))
+                                                                  cfg.prism_finder_positions, tkey, cfg.time_window_backend),
+                          backend=cfg.p_miss_backend)
         pm = pm2 if mixed == "slots" else np.minimum(pm, pm2)
     lw = None
     if not rc.identity:                       # sub-tracks -> muons: P_miss over the live ones, live weight
@@ -703,7 +704,7 @@ def nominal_key(muons, ctx, cfg, dtype):
     h.update(repr(("jax", V.jax_available())).encode())     # what the "auto" backends resolve to
     h.update(repr(("light", O.light_backend(cfg.light_backend))).encode())
     for m in ("swap.py", "fom.py", "veto.py", "optics.py", "module.py", "layout.py", "below.py", "segments_jax.py",
-              "timewindow_jax.py"):
+              "timewindow_jax.py", "pmiss_jax.py"):
         if os.path.exists(os.path.join(here, m)):
             _file_digest(os.path.join(here, m), h)
     _file_digest(O._O.__file__, h)                          # the optics model itself (scintfibrefastsim)
@@ -711,7 +712,18 @@ def nominal_key(muons, ctx, cfg, dtype):
     if os.path.exists(twin):                                # and its device twin (FomConfig.light_backend)
         _file_digest(twin, h)
     from hepsimkernels import convex, crossings                # veto's prism clipping, box hits and paths
-    for m in (convex, crossings):
+    mods = [convex, crossings]
+    dev_pm = V.p_miss_backend(cfg.p_miss_backend) == "jax"
+    dev_tw = cfg.time_window_backend == "jax" or (cfg.time_window_backend == "auto" and V.jax_available())
+    if dev_pm or dev_tw:                                       # the device window kernel (pmiss_jax, timewindow_jax)
+        from hepsimkernels import coincidence_jax
+        from hepsimkernels.device import rng
+        mods += [coincidence_jax, rng]
+    if dev_pm:                                                 # and the device p_miss's finder search and bookkeeping
+        from hepsimkernels import combos, combos_jax
+        from hepsimkernels.device import compact, keysort, sums
+        mods += [combos, combos_jax, compact, keysort, sums]
+    for m in mods:
         _file_digest(m.__file__, h)
     return h.hexdigest()[:32]
 

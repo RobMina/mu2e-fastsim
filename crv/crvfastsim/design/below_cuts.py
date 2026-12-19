@@ -226,8 +226,8 @@ def build_cut_replicas(muons, cfg, dg, cuts, cache_dir=None, log=None, base=None
     near, scat = touched(bw, base, o, d, lo, hi, cfg.step_mm)
     tm = np.union1d(near, scat).astype(np.int64)
     backend = BL.replica_backend(cfg.backend, cfg.tubes)
-    st = BL.device_transport(bw, lo, hi, cfg.step_mm) if backend == "jax" and bw.pieces is not None and len(tm) \
-        else None
+    st = BL.device_transport(bw, lo, hi, cfg.step_mm, reuse=False) \
+        if backend == "jax" and bw.pieces is not None and len(tm) else None      # a CutWorld serves this call only
     if not len(tm) or cfg.affect == "all":
         aff = tm
     elif st is not None:

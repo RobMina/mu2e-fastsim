@@ -94,6 +94,48 @@ records it. Coincidence finder: groups that overflow the largest JAX tier are re
 microbunch and sector type only (`fallback_pairs`; the finder is independent per sector type), with the vectorised
 PE filter and combination check (same result as the loop reference).
 
+## Resident route (`mixing.deadtime_resident`)
+
+`python -m mixing.deadtime_resident --pools MANIFEST.json --tracks TTRK.npz --bunches N --out OUT.json` runs the fast
+chain with the response on the device. It lives in `mixing` because it uses `mixing.device_crv`, and `crvfastsim`
+does not import `mixing`.
+
+It keeps fastmc's host steps unchanged: pools, intensity and donor draws, event timing (same random draws for the
+same seed and `--batch`), the coincidence table, the track pairing and the ladder. Step 4 (`respond`) changes:
+
+- **Response.** Groups of 4 microbunches go through `device_crv`'s charges, digis and pulses. Each group is padded
+  to a row tier with explicit capacities (`mixing/deadtime_capacities/<rc>.json`). An overflow sends the group to
+  the next tier, or grows the top tier's buffers (a per-block charge buffer to 1.15 times its demand, keeping the
+  per-block path); it never reaches the outputs. `route_stats.demand` records each tier's largest charge-buffer
+  demand, per block too.
+- **Finder.** The host coincidence finder (`coinc_jax`, with the reflected-pulse flags where the finder model
+  ignores reflected pulses) builds fastmc's coincidence table from the pulses.
+
+The response draws come from JAX keys, not `onspill.run`'s NumPy generator: the same model on another random stream.
+Kernel A uses the size-stable binomial (`binomial="stable"`) with per-block charge buffers. Those buffers give the
+same pulses as the shared ones of the same tier and are faster; `--binomial jax` selects the other stream of the same
+law. The tier's shared `photons`, `thermal` and cross-talk candidate (`ct1`-`ct3`) widths set each hit's position in
+the SiPM stage's input and its length, on which its draws depend, so a group that runs on another tier (for example
+after a change of the capacity file) gets another stream of the same law.
+
+Each row tier is one compiled program, compiled before its first group. `--compile-cache DIR` keeps the executables
+in JAX's persistent compilation cache (`crvfastsim.compile_cache`). A later run with the same tiers, capacities,
+device precision, device, JAX/jaxlib version and XLA flags reads them instead of compiling, and gets the same outputs
+as the run that wrote them. The report gives the cache settings (`compile_cache`), and `route_stats.compile_log`
+gives each program's preparation and compile times and whether the executable came from the cache.
+
+`route_stats.profile` splits the device-side time of the groups into its stages:
+- `pack_s`: padding the group's steps on the host;
+- `put_s`: the copy to the device;
+- `run_s`: the compiled program;
+- `get_s`: the copy of the pulse buffers and flags back;
+- `gather_s`: keeping the live pulses.
+
+It also counts the bytes each way (`put_bytes`, `get_bytes`) and the device runs, promotions and regrowths included.
+`groups_by_tier` counts the groups that finished on each tier. `device_s` is `put_s + run_s + get_s`; the host
+finder's time is `finder_s`. The rest of the warm response time (keys, tier choice, the coincidence table) is outside
+these counters.
+
 ## Per-design MC (`designmc`, `fastmc --designs`)
 
 A design that keeps the stock envelope (the steps were simulated in the stock counters) gets its deadtime from the

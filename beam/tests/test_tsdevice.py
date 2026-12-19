@@ -168,6 +168,7 @@ def test_vacuum_turn_cap_levels():
     assert np.max(steps["long"]) < np.min(steps["fixed"])
 
 
+@pytest.mark.slow
 def test_full_gather_bucket_defers_lanes(monkeypatch):
     """With a small shrink bucket, over-cap lanes beyond it wait a step; every lane still ranges out."""
     monkeypatch.setattr(dev, "SHRINK_LEVELS", (0.05,))
@@ -360,6 +361,7 @@ def test_particle_keys_follow_the_index():
     np.testing.assert_array_equal(a[:3], np.asarray(dev.particle_keys(jax.random.PRNGKey(3), 3)))
 
 
+@pytest.mark.slow
 def test_material_bucket_runs_only_in_material_lanes(monkeypatch):
     """Material slots on a gathered bucket, with the every-lane branch when more lanes are in material: the slab
     ranges out as with every lane (fraction 0.9: the bucket once a tenth has stopped; 0.02: mostly every lane)."""
@@ -499,6 +501,7 @@ def test_tail_chunk_runs_only_on_small_buckets():
         assert {tag for tag, _ in calls} == {"main", "tail"}
 
 
+@pytest.mark.slow
 def test_tail_layout_step_equals_the_default_to_rounding(geometry, monkeypatch):
     """One TS step with the drain-tail layout (solids and DS-plane step on every lane) equals the default gathered
     layout to rounding, on lanes spread over the fixture geometry (float64)."""

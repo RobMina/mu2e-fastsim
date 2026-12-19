@@ -399,7 +399,7 @@ def _flat_cluster_steps(c, helpers):
 FLAT = {"flat_clusters": 256, "minion_steps": 8, "minion_search": "compare_all", "minion_unroll": 3}
 
 
-@pytest.mark.pr_params("True")   # onspill is the mixing mode
+@pytest.mark.slow
 @pytest.mark.parametrize("onspill", [False, True])
 def test_flat_clusters_equal_dense(wide, helpers, onspill):
     """flat_clusters/minion_steps and the minimum-ionising loop knobs give the wide model's digis exactly."""
@@ -460,7 +460,7 @@ def _pool_caps(kw):
     return Capacities(64, 1024, 8, 8 if "end_tiers" in kw else 512, 8, 2, **kw)
 
 
-@pytest.mark.pr_params("True")   # onspill is the mixing mode
+@pytest.mark.slow
 @pytest.mark.parametrize("onspill", [False, True])
 def test_flat_digit_entries_equal_pair_loop(wide, helpers, onspill):
     """digit_entries_per_straw digitises the flat (straw, pair) entry list, also in the end tiers: the same digis."""
@@ -487,7 +487,7 @@ def test_flat_digit_entries_equal_pair_loop(wide, helpers, onspill):
             Capacities(64, 1024, 8, 512, 8, 2, digit_entries_per_straw=2, flat_saturation_rows=bad)
 
 
-@pytest.mark.pr_params("True")   # onspill is the mixing mode
+@pytest.mark.slow
 @pytest.mark.parametrize("onspill", [False, True])
 def test_flat_saturation_pool_equals_pair_loop(wide, helpers, onspill):
     """The tier saturation pool (the default; the ends of all launches of a kernel shape saturated together, bounded
@@ -538,7 +538,7 @@ def test_layout_defaults():
     assert (reference.electronics_launches, reference.narrow_tier) == ("all", "positions")
 
 
-@pytest.mark.pr_params("True")   # onspill is the mixing mode
+@pytest.mark.slow
 @pytest.mark.parametrize("onspill", [False, True])
 def test_packed_sort_equals_lexsort(wide, helpers, onspill):
     """pack_sort 'packed' (single-key sorts) gives the lexsort path's digis, narrow and with end tiers."""
@@ -557,7 +557,7 @@ def test_packed_sort_equals_lexsort(wide, helpers, onspill):
         Capacities(64, 1024, 8, 512, 8, 2, pack_sort="radix")
 
 
-@pytest.mark.pr_params("True")   # onspill is the mixing mode
+@pytest.mark.slow
 @pytest.mark.parametrize("onspill", [False, True])
 def test_live_launches_equal_all_launches(wide, helpers, onspill):
     """electronics_launches 'live' (empty launches skipped) and narrow_tier 'compact' (both the defaults) give the
@@ -587,7 +587,7 @@ def test_live_launches_equal_all_launches(wide, helpers, onspill):
         Capacities(64, 1024, 8, 512, 8, 2, narrow_tier="compact")
 
 
-@pytest.mark.pr_params("True")   # onspill is the mixing mode
+@pytest.mark.slow
 @pytest.mark.parametrize("onspill", [False, True])
 def test_bounded_electronics_loops(wide, helpers, onspill):
     """electronics_loops 'bounded' (fine crossing search stopped once converged, saturated ADC samples summed over the
@@ -637,6 +637,7 @@ def test_auto_saturation_rows_float64_only():
         dj._saturation_rows(8192, "half")
 
 
+@pytest.mark.slow
 def test_float32_tracker_mode_in_subprocess(request):
     """Run the float32 device-versus-staged tests in a process whose tracker device float is float32."""
     import os

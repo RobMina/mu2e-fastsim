@@ -10,6 +10,7 @@ import jax.numpy as jnp
 
 from mu2efastsim import cry_device as D, cry_tables as T
 from mu2efastsim.cosmic_cry import CosmicConfig, highest_intersection
+from test_cosmic_cry import BELOW, BELOW_LINES     # a target below the world floor (shared lines)
 
 
 TABLE = Path(os.environ.get("CRYDATAPATH", "/opt/cry/data")) / "cosmics_0.data"
@@ -118,6 +119,7 @@ def test_accepted_pool_overflow_and_host_boundary(setup):
     assert receipt["device_kernel_wall_s"] > 0
     assert receipt["sampling"]["table_sha256"] == T.SEA_LEVEL_SHA256
     assert subruns.livetime.iloc[0] == receipt["live_seconds"] > 0
+    assert receipt["outside_world_dropped"] == 0                    # the world box encloses the target
     with D.DeviceCosmicSource(config, seed=18, raw_batch=1000, particle_capacity=1,
                               table=TABLE, require_gpu=False) as source:
         with pytest.raises(RuntimeError, match="overflow"):
@@ -146,6 +148,27 @@ def test_device_overenergy_carry_across_empty_terminal_and_batches():
     np.testing.assert_allclose(np.asarray(second["rows"])[:2,1], [1305.658367, 205.658367])
     np.testing.assert_array_equal(np.asarray(second["slots"])[:2], [0,1])
     np.testing.assert_array_equal(np.asarray(second["clocks"])[:2], [2.,3.])
+
+
+def test_device_target_below_world_floor_drops_lines_outside_the_world():
+    """The device select drops and counts the lines that meet no world face (test_cosmic_cry.BELOW_LINES; stock
+    CosmicCRY aborts there); the rest of the shower is kept, shower 1 makes no event."""
+    n = len(BELOW_LINES)
+    position = np.zeros((n, 3))
+    position[:, 1] = [x / 1000 for _, (x, _) in BELOW_LINES]                   # CRY y = detector x (m)
+    direction = np.zeros((n, 3))
+    direction[:, 1:] = [d for _, (_, d) in BELOW_LINES]                         # CRY (v, w) = detector (x, y)
+    r = {"pdg": jnp.full(n, 13), "ke": jnp.full(n, 100.0), "shower": jnp.array([s for s, _ in BELOW_LINES]),
+         "mask": jnp.ones(n, bool), "position": jnp.asarray(position), "direction": jnp.asarray(direction),
+         "delay": jnp.zeros(n), "clocks": jnp.array([1.0, 2.0, 3.0]), "overflow": jnp.array(False),
+         "invalid_pdf": jnp.array(False), "particles": jnp.array(n)}
+    out = D.select(r, D._config(BELOW), jax.random.key(1), jnp.zeros((8, 9)), jnp.array(0), showers=3,
+                   selected_capacity=8)
+    assert int(out["outside_world"]) == 2 and not out["overflow"] and int(out["pending_count"]) == 0
+    assert int(out["row_count"]) == 3 and int(out["events"]) == 2
+    np.testing.assert_array_equal(np.asarray(out["slots"])[:3], [0, 0, 1])
+    np.testing.assert_array_equal(np.asarray(out["clocks"])[:2], [1.0, 3.0])
+    np.testing.assert_allclose(np.asarray(out["rows"], float)[:3, 2:4], [[0, 15], [-100, 0], [0, 15]], atol=1e-3)
 
 
 def test_live_time_does_not_depend_on_the_clock_start(setup):
