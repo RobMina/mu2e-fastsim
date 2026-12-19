@@ -252,6 +252,9 @@ class Backend:
         the host work overlaps the device. The outputs are those of run(); a rejected batch raises in collect()."""
         self._check(request)
         result, state = self._dispatch(request)
+        if self._writer_processes:      # start the download now; collect() then only converts
+            for leaf in self.jax.tree_util.tree_leaves(result):
+                leaf.copy_to_host_async()
         self.source.commit(request)
         self.state = state
         return SimpleNamespace(request=request, result=result)
