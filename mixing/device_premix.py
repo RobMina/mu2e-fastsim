@@ -53,7 +53,9 @@ import numpy as np
 from .device_reuse import _panel, _sid, dead_time_clock, jitter_table, widened, without_digital_dead_time
 
 PREMIX_DOMAIN = 0x70726D78     # fold_in constant of the pool build's RNG domain
-LEVELS = {"build_tracker": ("exact",), "readall": ("compute",), "coincidences": ("recompute", "copy_if_untouched")}
+LEVELS = {"build_tracker": ("exact",), "readall": ("compute",), "coincidences": ("recompute", "copy_if_untouched"),
+          "signal": ("compute", "library")}
+LIBRARY_DOMAIN = 0x7369676C   # fold_in constant of the signal library build's RNG domain
 CLUSTER_TIMES = ("time", "tstart", "tend")   # cluster columns in absolute time (moved with reco_pbtime)
 # CRV capacities the touched-FEB recompute may shrink (the others set static configuration: pulse_rounds, coinc_*)
 CRV_COMPUTE_KEYS = ("substeps", "photons", "thermal", "ct1", "ct2", "ct3", "pixel_short", "pixel_long_streams",
@@ -73,10 +75,13 @@ class PremixCapacities(SimpleNamespace):
     counts); copy_rows: pool tracker digis copied per batch; touched_straws: touched straws per batch; crv_copy:
     {"digis", "pulses"} pool CRV rows copied per batch; compute: tracker capacities for the touched straws;
     crv_compute: CRV capacities of the touched-FEB recompute (over the full `crv` ones; only CRV_COMPUTE_KEYS);
-    event_jitter: copied TDCs take the event's ROC jitter; sizing: free text (how the sizes were made)."""
+    event_jitter: copied TDCs take the event's ROC jitter; sizing: free text (how the sizes were made);
+    signal: "compute" (default: the touched straws digitised per batch) or "library" (an approximation: each signal
+    frame's primary digitised alone once at setup, its digis merged with the pool event's at the digi level, no
+    per-batch tracker digitisation; library_rows: library digis copied per batch)."""
     def __init__(self, events_per_shift, copy_rows, touched_straws, crv_copy, compute, crv_compute=None,
                  build_tracker="exact", event_jitter=True, readall="compute", coincidences="recompute", streams=None,
-                 sizing=None):
+                 sizing=None, signal="compute", library_rows=None):
         from .sampling import STREAMS
         for name, value in (("events_per_shift", events_per_shift), ("copy_rows", copy_rows),
                             ("touched_straws", touched_straws)):
@@ -93,7 +98,8 @@ class PremixCapacities(SimpleNamespace):
             raise ValueError(f"premix crv_compute may only set {list(CRV_COMPUTE_KEYS)}; got {sorted(extra)}")
         for name, value in crv_compute.items():
             _positive(f"crv_compute {name}", value)
-        for name, value in (("build_tracker", build_tracker), ("readall", readall), ("coincidences", coincidences)):
+        for name, value in (("build_tracker", build_tracker), ("readall", readall), ("coincidences", coincidences),
+                            ("signal", signal)):
             if value not in LEVELS[name]:
                 raise ValueError(f"premix {name} must be one of {list(LEVELS[name])}")
         if type(event_jitter) is not bool:
@@ -102,10 +108,14 @@ class PremixCapacities(SimpleNamespace):
             raise ValueError(f"premix pools every stream: streams must be absent or {list(STREAMS)}")
         if sizing is not None and not isinstance(sizing, str):
             raise ValueError("premix sizing must be text")
+        if signal == "library":
+            _positive("library_rows", library_rows)
+        elif library_rows is not None:
+            raise ValueError("premix library_rows is the signal library's row capacity (signal \"library\")")
         super().__init__(events_per_shift=events_per_shift, copy_rows=copy_rows, touched_straws=touched_straws,
                          crv_copy=dict(crv_copy), compute=compute, crv_compute=crv_compute,
                          build_tracker=build_tracker, event_jitter=event_jitter, readall=readall,
-                         coincidences=coincidences, sizing=sizing)
+                         coincidences=coincidences, sizing=sizing, signal=signal, library_rows=library_rows)
 
 
 def check_response(response, batch_events=None):
@@ -308,6 +318,60 @@ def build(c, crv, capacity, data, law, layout, seed, *, shifts, counts, length, 
     return pool
 
 
+def build_library(c, capacity, data, law, layout, timing, seed, *, log=None):
+    """Signal library (signal "library"): every signal frame's primary alone, digitised once with the exact resident
+    tracker as the pool is (digital dead time off, window widened by the ROC-jitter margin), at the frame's own
+    mc_pbtime and event length, with its unit ROC jitter draws. Returns pool-shaped tracker arrays keyed by signal
+    frame: trk_offsets [frames + 1], trk_<field> rows, jitter [frames, 216]."""
+    import time
+    import jax
+    import jax.numpy as jnp
+    from . import device_tracker
+    from .device_source import sample_overlay
+    B = layout.batch_events
+    margin = jitter_margin(c)
+    tracker = device_tracker.prepare(without_digital_dead_time(widened(c, margin)), capacity["tracker"], B)
+    pools = jax.device_put(data)
+    tassets = jax.device_put(tracker.assets)
+    frames = int(np.asarray(data["sizes"])[0])
+    times = {name: jnp.asarray(np.asarray(timing[name], np.float64)) for name in ("mc_pbtime", "event_length")}
+    none = {"intensity": jnp.zeros(B, jnp.int64), "counts": jnp.zeros((B, 4), jnp.int64),
+            "start": jnp.zeros((B, 4), jnp.int64)}
+    names = ("mask", "ev", "sid", "tdc", "tot", "adc", "pmp", "t_analog")
+
+    def step(pools, tassets, key, ordinal):
+        ks, kt = jax.random.split(key)
+        state = {"first": jnp.array(True), "cursors": jnp.zeros(4, jnp.int64)}
+        mixed, _, _, errors = sample_overlay(pools, state, ks, ordinal, jnp.int64(B), layout=layout, law=law,
+                                             given=none)
+        idx = mixed["signal_indices"]
+        t = {"mc_pbtime": times["mc_pbtime"][idx], "event_length": times["event_length"][idx] + margin,
+             "reco_pbtime": jnp.zeros(B, jnp.float64), "event_mask": jnp.ones(B, bool)}
+        td, te, _ = tracker.apply_with_usage(mixed["collections"]["tracker"], t, tassets, kt)
+        errors = {**errors, **{"tracker/" + k: v for k, v in te.items()}}
+        return {"tracker": {name: td[name] for name in names}, "jitter": jitter_table(kt, B), "errors": errors}
+
+    fn = jax.jit(step)
+    base = jax.random.fold_in(jax.random.PRNGKey(int(seed)), LIBRARY_DOMAIN)
+    parts, t0 = [], time.perf_counter()
+    for k, f0 in enumerate(range(0, frames, B)):
+        out = jax.device_get(fn(pools, tassets, jax.random.fold_in(base, k), jnp.uint64(f0)))
+        bad = [name for name, flag in out["errors"].items() if np.any(flag)]
+        if bad:
+            raise RuntimeError(f"signal library batch {k}: capacity or input errors {bad}")
+        n = min(B, frames - f0)
+        parts.append({"g0": f0, "n": n, "jitter": np.asarray(out["jitter"])[:n],
+                      "tracker": tracker_part(c, out["tracker"], n)})
+    g = np.concatenate([p["tracker"]["ev"] + p["g0"] for p in parts])
+    library = {"trk_offsets": _csr(g, frames), "jitter": np.concatenate([p["jitter"] for p in parts])}
+    for name in ("sid", "tdc", "tot", "adc", "pmp", "t_analog", "dtime"):
+        library["trk_" + name] = np.concatenate([p["tracker"][name] for p in parts])
+    if log is not None:
+        log(f"signal library: {frames} frames, {len(library['trk_sid'])} tracker digis, "
+            f"{time.perf_counter() - t0:.1f} s")
+    return library
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # per batch
 
@@ -358,13 +422,18 @@ def _when(pred, fn):
     return jax.lax.cond(pred, fn, lambda _: jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype), shape), None)
 
 
-def prepare_tracker(c, caps, batch_events, pool):
+def prepare_tracker(c, caps, batch_events, pool, library=None):
     """Per-batch tracker adapter (apply_with_usage signature) around a resident tracker for the touched straws
     (capacities `compute`) and the pool's tracker digis. The collection carries `occurrence` (-1: primary) and
-    `premix` (the batch events' global pool events)."""
+    `premix` (the batch events' global pool events); with signal "library", `signal` (the signal frames) and the
+    library (build_library) in place of the per-batch digitisation (_library_tracker)."""
     import jax.numpy as jnp
     from . import device_tracker
     caps = caps if isinstance(caps, PremixCapacities) else PremixCapacities(**caps)
+    if caps.signal == "library":
+        if library is None:
+            raise ValueError("premix signal \"library\" needs the signal library (build_library)")
+        return _library_tracker(c, caps, batch_events, pool, library)
     compute = device_tracker.prepare(c, caps.compute, batch_events)
     T, C = caps.touched_straws, caps.copy_rows
     pairs = int(pool["pairs"])
@@ -454,6 +523,94 @@ def prepare_tracker(c, caps, batch_events, pool):
 
     return SimpleNamespace(assets=assets, apply=apply_plain, apply_with_usage=apply, capacities=caps,
                            compute=compute, metadata={**compute.metadata, "approximation": "premixed background pool"})
+
+
+def _library_tracker(c, caps, batch_events, pool, library):
+    """signal "library": no per-batch digitisation. Each event takes its pool event's digis and its signal frame's
+    library digis (both with the event's ROC jitter in place of their own, `event_jitter`), then the event's window
+    and the digital dead time straw by straw in time order over the union, merged into the tracker's output order.
+    A straw with both primary and background digis gets the earlier digi's dead time, not their summed waveforms."""
+    import jax
+    import jax.numpy as jnp
+    from . import device_tracker
+    compute = device_tracker.prepare(c, caps.compute, batch_events)    # output order and dtypes only
+    C, CL = caps.copy_rows, caps.library_rows
+    pairs = int(pool["pairs"])
+    sentinel = np.iinfo(np.int64).max
+    fields = ("sid", "tdc", "tot", "adc", "pmp", "t_analog", "dtime")
+
+    def stored(source):
+        out = _padded({name: source["trk_" + name] for name in fields})
+        out["adc"] = out["adc"].astype(np.int16)
+        out["offsets"] = np.asarray(source["trk_offsets"], np.int64)
+        out["jitter"] = np.asarray(source["jitter"])
+        return out
+    npool, nframes = len(pool["intensity"]), len(library["trk_offsets"]) - 1
+    rows = (len(pool["trk_sid"]), len(library["trk_sid"]))
+    assets = {"pool": stored(pool), "library": stored(library), "all_planes": np.asarray(c.allPlanes, np.int64)}
+    start_tdc, end_tdc = int(c.digitizationStartTDC), int(c.digitizationEndTDC)
+
+    def apply(collection, timing, assets, key):
+        emask = timing["event_mask"]
+        g = jnp.clip(collection["premix"].astype(jnp.int64), 0, npool - 1)
+        sg = jnp.clip(collection["signal"].astype(jnp.int64), 0, nframes - 1)
+        jt = jitter_table(key, batch_events) if caps.event_jitter else None
+
+        def gather(S, index, capacity, nrows):
+            owner, src, valid, total = _range_gather(S["offsets"], index, emask, capacity, nrows)
+            sid = S["sid"][src].astype(jnp.int64)
+            moved = jnp.zeros(capacity, jnp.float64)
+            if caps.event_jitter:
+                panel = _panel(sid)
+                moved = (jt[owner, panel].astype(jnp.float64)
+                         - S["jitter"][index[owner], panel].astype(jnp.float64)) * c.eventWindowMarkerROCJitter
+            tdc = jnp.clip(S["tdc"][src].astype(jnp.int64) + jnp.round(moved / c.TDCLSB).astype(jnp.int64)[:, None],
+                           0, c.maxTDC)
+            return {"owner": owner, "sid": sid, "tdc": tdc, "tot": S["tot"][src], "adc": S["adc"][src],
+                    "pmp": S["pmp"][src], "t_analog": S["t_analog"][src].astype(jnp.float64),
+                    "clock": S["dtime"][src].astype(jnp.float64) + moved, "valid": valid}, total
+        a, total = gather(assets["pool"], g, C, rows[0])
+        b, ltotal = gather(assets["library"], sg, CL, rows[1])
+        u = {name: jnp.concatenate([a[name], b[name].astype(a[name].dtype)]) for name in a}
+        N = C + CL
+        order = jnp.lexsort((u["clock"], u["sid"], u["owner"], ~u["valid"]))
+        u = {name: value[order] for name, value in u.items()}
+        owner, sid, tdc, valid, clock = u["owner"], u["sid"], u["tdc"], u["valid"], u["clock"]
+        readall = ((sid & 127) >= c.allStraw) & jnp.isin(sid >> 10, assets["all_planes"])
+        ewend = jnp.clip(jnp.floor(timing["event_length"][owner] / c.TDCLSB), 0, c.maxTDC).astype(jnp.int64)
+        upper = end_tdc if c.onspill else ewend[:, None]
+        ok_norm = jnp.all((tdc > start_tdc) & (tdc < upper), 1)
+        ok_all = jnp.all((tdc > 0) & (tdc < ewend[:, None]), 1)
+        inwin = valid & jnp.where(readall, ok_all, ok_norm) & emask[owner]
+        row = jnp.arange(N)
+        new = valid & ((row == 0) | (owner != jnp.roll(owner, 1)) | (sid != jnp.roll(sid, 1)) | ~jnp.roll(valid, 1))
+        first, rank = _runs(new)
+        ready = jnp.full(N, -9e9)
+        keep = jnp.zeros(N, bool)
+        for i in range(2 * pairs):     # a straw holds up to `pairs` digis from each source
+            k_i = (rank == i) & inwin & (clock >= ready[first])
+            ready = ready.at[jnp.where(k_i, first, N)].set(clock + c.deadTimeDigital, mode="drop")
+            keep = keep | k_i
+        spec = jax.eval_shape(lambda: compute.apply_with_usage(collection, timing, assets_compute, key)[0])
+        merged = {"adc": u["adc"], "tdc": tdc, "tot": u["tot"], "pmp": u["pmp"], "t_analog": u["t_analog"],
+                  "mask": keep, "ev": owner, "sid": sid}
+        merged = {name: value.astype(spec[name].dtype) for name, value in merged.items() if name in spec}
+        o = compute.output_order(merged["t_analog"][:, 0], merged["sid"],
+                                 jnp.where(merged["mask"], merged["ev"], sentinel))
+        merged = {name: value[o] for name, value in merged.items()}
+        errors = {"premix/copy_rows": total > C, "premix/library_rows": ltotal > CL}
+        usage = {"premix/copy_rows": total, "premix/library_rows": ltotal}
+        return merged, errors, usage
+
+    assets_compute = compute.assets
+
+    def apply_plain(collection, timing, assets, key):
+        output, errors, _ = apply(collection, timing, assets, key)
+        return output, errors
+
+    return SimpleNamespace(assets=assets, apply=apply_plain, apply_with_usage=apply, capacities=caps,
+                           compute=compute, metadata={**compute.metadata,
+                                                      "approximation": "premixed background pool, signal library"})
 
 
 def _small_adapter(crv, caps):
@@ -626,14 +783,14 @@ def select(assets, cursors, pools, ordinal, size, *, batch_events, events_per_sh
     return given, (cursors + onehot.sum(axis=0)) % P, receipt
 
 
-def prepare(c, caps, batch_events, pool, crv, signal_shift_index):
+def prepare(c, caps, batch_events, pool, crv, signal_shift_index, library=None):
     """The tracker and CRV adapters, the select assets (descriptors and each signal event's shift) and the backend
     hook (select, shifts, metadata)."""
     caps = caps if isinstance(caps, PremixCapacities) else PremixCapacities(**caps)
     P, shifts = int(pool["events_per_shift"]), len(pool["shifts"])
     if P < batch_events:
         raise ValueError(f"premix pool has {P} events per shift, below the batch size {batch_events}")
-    tracker = prepare_tracker(c, caps, batch_events, pool)
+    tracker = prepare_tracker(c, caps, batch_events, pool, library)
     crv_adapter = prepare_crv(crv, caps, batch_events, pool)
     select_assets = {"shift_index": np.asarray(signal_shift_index, np.int64),
                      "intensity": np.asarray(pool["intensity"], np.int64),
@@ -641,6 +798,7 @@ def prepare(c, caps, batch_events, pool, crv, signal_shift_index):
     metadata = {"approximation": "premixed background pool", "events_per_shift": P,
                 "shifts": np.asarray(pool["shifts"]).tolist(), "length": float(pool["length"]),
                 "event_jitter": caps.event_jitter, "readall": caps.readall, "coincidences": caps.coincidences,
+                "signal": caps.signal,
                 "receipt_version": RECEIPT_VERSION}
 
     def select_fn(assets, cursors, pools, ordinal, size):
@@ -668,7 +826,10 @@ def model(args, source, layout, conditions, crv, capacity, timing, output=None):
     pool = device_premix_table.obtain(None if path is None else Path(path), conditions, crv, capacity, data, law,
                                       layout, seed, shifts=shifts, counts=counts,
                                       length=float(np.max(timing["event_length"])), log=print)
-    adapters = prepare(conditions, caps, layout.batch_events, pool, crv, shift_index(mc, pool["shifts"]))
+    library = None
+    if caps.signal == "library":
+        library = build_library(conditions, capacity, data, law, layout, timing, seed, log=print)
+    adapters = prepare(conditions, caps, layout.batch_events, pool, crv, shift_index(mc, pool["shifts"]), library)
     combined = combine(adapters.tracker, adapters.crv, timing, output=output)
     combined.assets["premix"] = adapters.select_assets
     combined.premix = adapters.backend

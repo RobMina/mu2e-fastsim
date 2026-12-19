@@ -139,6 +139,7 @@ class Backend:
                 receipt = {**receipt, **pool_receipt}
                 for name in ("tracker", "crv"):
                     mixed["collections"][name]["premix"] = given["pool"]
+                mixed["collections"]["tracker"]["signal"] = mixed["signal_indices"]   # signal "library"
             output, response_errors = model.apply(mixed, assets, domain(seeds[1], batch_index), domain(seeds[2], batch_index))
             errors = {**errors, **{"response/" + name: value for name, value in response_errors.items()}}
             usage = output.pop("usage", {}) if isinstance(output, dict) else {}

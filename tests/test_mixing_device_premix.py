@@ -495,6 +495,79 @@ def test_event_jitter_swap(conditions, helpers):
     np.testing.assert_array_equal(out["adc"], expected["adc"])
 
 
+def test_signal_library_capacities():
+    caps = PM.PremixCapacities(**PREMIX, signal="library", library_rows=4)
+    assert caps.signal == "library" and caps.library_rows == 4
+    assert PM.PremixCapacities(**PREMIX).signal == "compute"
+    with pytest.raises(ValueError, match="library_rows"):
+        PM.PremixCapacities(**PREMIX, signal="library")
+    with pytest.raises(ValueError, match="library_rows"):
+        PM.PremixCapacities(**PREMIX, library_rows=4)
+    with pytest.raises(ValueError, match="signal"):
+        PM.PremixCapacities(**PREMIX, signal="lookup", library_rows=4)
+
+
+LIBRARY = {**PREMIX, "signal": "library", "library_rows": 16}
+
+
+def _sorted_rows(rows):
+    order = np.lexsort((rows["t_analog"][:, 0], rows["sid"], rows["ev"]))
+    return {name: np.asarray(value)[order] for name, value in rows.items()}
+
+
+def test_signal_library_takes_pool_and_library_digis(conditions, helpers):
+    """signal "library", no shared straw: each event's digis are its pool event's and its signal frame's library
+    digis (jitter swap off), in the tracker's output order; nothing is digitised per batch."""
+    c = conditions
+    f = _frames(c, helpers)
+    pool = _tracker_pool(c, [[f["A"]], [f["C"], f["D"]]])
+    library = _tracker_pool(c, [[f["P"]], [f["B"]]], seed=29)
+    with pytest.raises(ValueError, match="library"):
+        PM.prepare_tracker(c, LIBRARY, 2, pool)
+    model = PM.prepare_tracker(c, LIBRARY, 2, pool, library)
+    collection = {**_collection([f["P"], f["A"], f["C"], f["D"]], [0, 0, 1, 1], [-1, 1, 3, 4]),
+                  "premix": np.array([0, 1]), "signal": np.array([0, 1])}
+    out, errors, usage = _run_tracker(model, collection, TIMES)
+    assert not any(np.any(v) for v in errors.values()), errors
+    p, q = _pool_rows(pool), _pool_rows(library)
+    assert usage["premix/copy_rows"] == len(p["sid"]) and usage["premix/library_rows"] == len(q["sid"]) > 0
+    p["t_analog"], q["t_analog"] = pool["trk_t_analog"], library["trk_t_analog"]
+    expected = _sorted_rows({name: np.concatenate([p[name], q[name]]) for name in p})
+    for name in ("ev", "sid", "tdc", "tot", "adc", "pmp"):
+        np.testing.assert_array_equal(out[name], expected[name], err_msg=name)
+    order = np.lexsort((out["t_analog"][:, 0], out["sid"], out["ev"]))
+    np.testing.assert_array_equal(order, np.arange(len(order)))
+    # another signal frame: event 0 takes frame 1's library digis
+    other, _, _ = _run_tracker(model, {**collection, "signal": np.array([1, 1])}, TIMES)
+    ev0 = other["sid"][other["ev"] == 0]
+    assert set(ev0) == set(p["sid"][p["ev"] == 0]) | set(q["sid"][q["ev"] == 1])
+
+
+def test_signal_library_dead_time_over_the_union(conditions, helpers):
+    """A straw with a library digi and a pool digi: the digital dead time runs over both in time order (the earlier
+    digi blocks a later one inside the dead time), as for two digis of one source."""
+    c = conditions
+    f = _frames(c, helpers)
+    pool = _tracker_pool(c, [[f["B"]], [f["C"]]])
+    library = _tracker_pool(c, [[f["P"]], [f["A"]]], seed=29)
+    model = PM.prepare_tracker(c, LIBRARY, 2, pool, library)
+    collection = {**_collection([f["P"], f["B"], f["A"], f["C"]], [0, 0, 1, 1], [-1, 1, -1, 3]),
+                  "premix": np.array([0, 1]), "signal": np.array([0, 1])}
+    out, errors, _ = _run_tracker(model, collection, TIMES)
+    assert not any(np.any(v) for v in errors.values()), errors
+    sid = helpers.DG.unique_straw_to_sid(520)
+    clocks = sorted([(float(t), "pool") for t, s, e in zip(pool["trk_dtime"], pool["trk_sid"], _pool_rows(pool)["ev"])
+                     if s == sid and e == 0] +
+                    [(float(t), "library") for t, s, e in zip(library["trk_dtime"], library["trk_sid"],
+                                                              _pool_rows(library)["ev"]) if s == sid and e == 0])
+    assert {source for _, source in clocks} == {"pool", "library"}
+    kept, ready = 0, -9e9
+    for t, _ in clocks:
+        if t >= ready:
+            kept, ready = kept + 1, t + c.deadTimeDigital
+    assert ((out["ev"] == 0) & (out["sid"] == sid)).sum() == kept
+
+
 def test_copy_capacity_overflow_is_flagged(conditions, helpers):
     c = conditions
     f = _frames(c, helpers)
