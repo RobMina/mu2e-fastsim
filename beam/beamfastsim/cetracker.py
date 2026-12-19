@@ -775,6 +775,9 @@ PAIRS_PER_CALL = {"float32": 500_000, "float64": 150_000}
 # With sampled rows (nrow_library) a call holds no tracker records: device peak about 2.2 GB float32 and 3.7 GB float64
 # at 2,000,000 births, and the slowest lanes' drain (most of a 500,000-birth call's cechain time) is paid once per call.
 SAMPLED_BIRTHS_PER_CALL = {"float32": 2_000_000, "float64": 2_000_000}
+# With drawn digis (hit_library) the transfer buffer grows with the digis (~30 per tracker entry): 1,000,000 births per
+# call, measured to fit one A100-80 in both dtypes.
+HIT_BIRTHS_PER_CALL = {"float32": 1_000_000, "float64": 1_000_000}
 
 
 def run_batches(births, seed, *, positrons=None, batch=None, **chain_kw):
@@ -793,8 +796,8 @@ def run_batches(births, seed, *, positrons=None, batch=None, **chain_kw):
     dt = np.dtype(chain_kw.get("dtype", "float64")).name
     if batch is None:
         sizes = PAIRS_PER_CALL if positrons is not None else \
-            SAMPLED_BIRTHS_PER_CALL if (chain_kw.get("nrow_library") is not None
-                                        or chain_kw.get("hit_library") is not None) else BIRTHS_PER_CALL
+            HIT_BIRTHS_PER_CALL if chain_kw.get("hit_library") is not None else \
+            SAMPLED_BIRTHS_PER_CALL if chain_kw.get("nrow_library") is not None else BIRTHS_PER_CALL
         batch = sizes[dt]
     batch = int(batch)
     if batch <= 0:

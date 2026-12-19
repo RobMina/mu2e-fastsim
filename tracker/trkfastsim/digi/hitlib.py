@@ -50,8 +50,12 @@ DIGI_FIELDS = ("sid", "tdc", "tdc_frac", "tot", "pmp", "adc", "t_rel")
 
 
 def resolve(library):
+    """Path of DeviceChain(hit_library=): a library file or a shipped name."""
     if isinstance(library, str) and library in NAMED:
         return NAMED[library]
+    if isinstance(library, str) and not Path(library).suffix and "/" not in library:
+        raise ValueError(f"hit_library {library!r}: no shipped hit library of that name (shipped: "
+                         f"{sorted(NAMED) or 'none yet'}); pass a library file")
     return Path(library)
 
 
@@ -80,7 +84,7 @@ def symmetry(straw_mid, straw_dir, axis_xy=None, valid=None, candidates=(6, 3, 2
             d, j = tree.query(q)
             dr = sdir[ok].copy()
             dr[:, :2] = dr[:, :2] @ R.T
-            if d.max() > tol_mm or np.abs((dr * sdir[ok][j]).sum(1)).min() < 0.9999:
+            if d.max() > tol_mm or (dr * sdir[ok][j]).sum(1).min() < 0.9999:
                 good = False
                 break
             perm[k, idx] = idx[j]
@@ -309,7 +313,11 @@ def _register():
 
 
 def to_device(tab, dtype=np.float64):
+    """Device copy (DeviceHits): float keys in dtype, indices int64 (needs jax_enable_x64, as the chain)."""
+    import jax
     import jax.numpy as jnp
+    if not jax.config.read("jax_enable_x64"):
+        raise RuntimeError("hitlib.to_device: needs jax_enable_x64 (int64 digi indices and TDC counts)")
     dt = np.dtype(dtype)
     f = lambda k: jnp.asarray(tab[k], dt)
     cnt = np.asarray(tab["cell_count"])
@@ -405,17 +413,18 @@ def cond_scalars(c):
     plane = us // D.NSTRAWS // D.NPANELS
     ra = ((us % D.NSTRAWS) >= int(c.allStraw)) & np.isin(plane, np.asarray(c.allPlanes, np.int64))
     off = np.zeros((D.NUSTRAWS, 2)) if c.overrideDbTimeOffsets else np.asarray(c.a["time_offsets"], float)
-    return dict(lsb=float(c.TDCLSB), start=int(c.digitizationStartTDC), upper=upper, ewend=ewend,
+    t_search = float(c.digitizationStart - c.timeFromProtonsToDRMarker - c.flashBuffer)
+    return dict(lsb=float(c.TDCLSB), start=int(c.digitizationStartTDC), upper=upper, ewend=ewend, t_search=t_search,
                 max_tdc=int(c.maxTDC), max_adc=int(c.maxADC), etd=float(c.electronicsTimeDelay),
                 mb=float(c.mbtime) if c.onspill else 0.0,
                 off=off, ped=np.asarray(c.a["adc_ped"], np.int64), ra=ra.astype(bool))
 
 
-_SCALARS = ("lsb", "start", "upper", "ewend", "max_tdc", "max_adc", "etd", "mb")
+_SCALARS = ("lsb", "start", "upper", "ewend", "t_search", "max_tdc", "max_adc", "etd", "mb")
 
 
-def _transfer_kernel(dl, donor, rot, shift, off, ped, ra, capacity, lsb, start, upper, ewend, max_tdc, max_adc,
-                     etd, mb):
+def _transfer_kernel(dl, donor, rot, shift, off, ped, ra, capacity, lsb, start, upper, ewend, t_search, max_tdc,
+                     max_adc, etd, mb):
     import jax.numpy as jnp
     from hepsimlib import donors as HD
     from trkfastsim.digi import digitize as D
@@ -446,7 +455,9 @@ def _transfer_kernel(dl, donor, rot, shift, off, ped, ra, capacity, lsb, start, 
     raw = g["tdc"][src].astype(jnp.int64) + jnp.floor(phase + (dt + off_d - off_r) / lsb).astype(jnp.int64)
     tdc = jnp.clip(raw, 0, max_tdc)
     ok_all = jnp.all((raw >= 0) & (tdc < ewend), axis=1)
-    ok_norm = jnp.all((tdc > start) & (tdc < upper), axis=1)
+    # normal straws: the TDC window, and the threshold search starts at t_search (digitizationStart less the proton
+    # marker time and the flash buffer), so no crossing before it is found
+    ok_norm = jnp.all((tdc > start) & (tdc < upper) & (t_analog >= t_search), axis=1)
     keep = valid & jnp.where(ra[us], ok_all, ok_norm)
     adc = jnp.clip(g["adc"][src].astype(jnp.int64) + (ped[us] - ped[us_d])[:, None], 0, max_adc)
     n = jnp.sum(keep)
@@ -477,4 +488,7 @@ def transfer(dl, draw, cs):
     n = int(n)
     if int(overflow):
         raise OverflowError("hit library transfer: capacity exceeded")
-    return {k: np.asarray(v)[:n] for k, v in jax.device_get(out).items()}     # cut on the host: no per-n compile
+    out = {k: np.asarray(v)[:n] for k, v in jax.device_get(out).items()}     # cut on the host: no per-n compile
+    # the rotation permutes straw ids: back to the digitiser's order (event, StrawId, time), as consumers expect
+    order = np.lexsort((out["t_analog"][:, 0], out["sid"], out["ev"]))
+    return {k: v[order] for k, v in out.items()}

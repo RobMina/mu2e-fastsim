@@ -96,8 +96,11 @@ def _library(rng, n=400, mb=0.0, off=None, delay=None):
         t_an = np.mod(s_unf, mb) + (rng.uniform(5.0, 40.0, (m, 2)) if delay is None else delay)
     tdc = np.floor((t_an - off[us] + ETD) / LSB).astype(np.int64)
     digis = dict(ev=ev, sid=D.unique_straw_to_sid(us), tdc=tdc, tot=rng.integers(0, 60, (m, 2)),
-                 pmp=rng.integers(0, 900, m), adc=rng.integers(100, 800, (m, 15)), t_analog=t_an,
-                 _tdc_lsb=LSB, _etd=ETD)
+                 pmp=rng.integers(0, 900, m), adc=rng.integers(100, 800, (m, 15)), t_analog=t_an)
+    o = np.lexsort((t_an[:, 0], digis["sid"], ev))      # the digitiser's order: event, StrawId, time
+    digis = {k: v[o] for k, v in digis.items()}
+    s_unf = None if s_unf is None else s_unf[o]
+    digis.update(_tdc_lsb=LSB, _etd=ETD)
     nrow = rng.integers(20, 80, n)
     tab = HL.build(has, x, p, t, nrow, digis, mid, sdir, AXIS, BZ, us_of_sid=D.unique_straw, min_count=4)
     return tab, dict(has=has, x=x, p=p, t=t, nrow=nrow, digis=digis, s_unf=s_unf, off=off)
@@ -109,7 +112,8 @@ MB = 1695.0
 
 def _cs(**kw):
     """cond_scalars stand-in: no window cut, off-spill, zero offsets and pedestals, no all-hits straws."""
-    cs = dict(lsb=LSB, start=0, upper=2 ** 31 - 2, ewend=2 ** 31 - 2, max_tdc=2 ** 31 - 1, max_adc=4095, etd=ETD,
+    cs = dict(lsb=LSB, start=0, upper=2 ** 31 - 2, ewend=2 ** 31 - 2, t_search=-1e9, max_tdc=2 ** 31 - 1, max_adc=4095,
+              etd=ETD,
               mb=0.0, off=np.zeros((NUS, 2)), ped=np.zeros(NUS, np.int64), ra=np.zeros(NUS, bool))
     cs.update(kw)
     return cs
@@ -168,6 +172,9 @@ def test_a_rotated_and_delayed_query_moves_the_donor_digis(dtype):
     out = HL.transfer(dl, draw, CS)
     ref = np.concatenate([np.flatnonzero(tr["digis"]["ev"] == e) for e in q])
     perm = tab["perm"][1]
+    sid_r = D.unique_straw_to_sid(perm[D.unique_straw(tr["digis"]["sid"][ref])])
+    ref = ref[np.lexsort((tr["digis"]["t_analog"][ref, 0], sid_r, tr["digis"]["ev"][ref]))]   # output order
+    assert np.all(np.diff(out["ev"]) >= 0)
     assert np.array_equal(D.unique_straw(out["sid"]), perm[D.unique_straw(tr["digis"]["sid"][ref])])
     tol = 2e-2 if dtype == np.float32 else 1e-6
     np.testing.assert_allclose(out["t_analog"], tr["digis"]["t_analog"][ref] + dt_shift, atol=tol)
@@ -237,6 +244,9 @@ def test_on_spill_rotated_query_folds_time_and_moves_offsets_and_pedestals(dtype
     out = HL.transfer(dl, draw, _cs(mb=MB, off=off, ped=ped))
     ref = np.concatenate([np.flatnonzero(tr["digis"]["ev"] == e) for e in q])
     assert len(out["ev"]) == len(ref)
+    ta0 = np.mod(tr["s_unf"][ref] + shift, MB)
+    sid_r = D.unique_straw_to_sid(tab["perm"][1][D.unique_straw(tr["digis"]["sid"][ref])])
+    ref = ref[np.lexsort((ta0[:, 0], sid_r, tr["digis"]["ev"][ref]))]                       # output order
     us_d = D.unique_straw(tr["digis"]["sid"][ref])
     us_r = tab["perm"][1][us_d]
     assert np.array_equal(D.unique_straw(out["sid"]), us_r)
@@ -305,3 +315,25 @@ def test_the_draw_does_not_depend_on_the_block_size():
     b = HL.sample(*args, block=100000)
     for f in ("donor", "rot", "shift", "nrow"):
         assert np.array_equal(np.asarray(a[f]), np.asarray(b[f])), f
+
+
+def test_rotated_digis_come_back_in_the_digitisers_order_and_the_search_start_cuts():
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    rng = np.random.default_rng(19)
+    tab, tr = _library(rng)
+    dl = HL.to_device(tab, np.float64)
+    q = np.flatnonzero(tr["has"])[:60]
+    draw = _draw(dl, _rotated_query(tr, q, int(tab["nsym"]), 0.0, np.float64))
+    out = HL.transfer(dl, draw, CS)
+    key = np.lexsort((out["t_analog"][:, 0], out["sid"], out["ev"]))
+    assert np.array_equal(key, np.arange(len(key)))          # event, StrawId, time (trigger blocks need it)
+    ts = float(np.median(out["t_analog"]))
+    out2 = HL.transfer(dl, draw, _cs(t_search=ts))           # no crossing before the threshold search starts
+    assert 0 < len(out2["ev"]) < len(out["ev"])
+    assert np.all(out2["t_analog"] >= ts)
+
+
+def test_a_library_name_that_is_not_shipped_is_refused():
+    with pytest.raises(ValueError, match="no shipped hit library"):
+        HL.resolve("default")
