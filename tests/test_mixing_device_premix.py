@@ -440,7 +440,7 @@ def test_touched_straws_equal_the_exact_tracker(conditions, helpers):
 
 def test_readall_straws_are_computed(conditions, helpers):
     """A pool-donor step on a read-all straw (readall "compute"): the straw is digitised per batch, as the exact
-    tracker does with the same key; the event's other straws are copied."""
+    tracker does with the same key on that step; the event's other straws are copied."""
     from mixing.device_tracker import prepare
     c = conditions
     assert _readall(c, 92, helpers) and not _readall(c, 523, helpers)
@@ -451,7 +451,10 @@ def test_readall_straws_are_computed(conditions, helpers):
     out, errors, usage = _run_tracker(model, collection, TIMES)
     assert not any(np.any(v) for v in errors.values()), errors
     assert usage["premix/touched_straws"] == 1
-    exact, _, _ = _run_tracker(prepare(c, CAPS, 2), collection, TIMES)
+    # the exact tracker on the step premix digitises (the others masked, as premix's compute call): the charge draws
+    # follow the flat cluster blocks, so donor A of event 0 ahead of R would give R other (equally distributed) draws
+    only_r = {**collection, "mask": collection["mask"] & (np.arange(collection["mask"].size) == 1)}
+    exact, _, _ = _run_tracker(prepare(c, CAPS, 2), only_r, TIMES)
     expected = _pool_rows(pool)
     for us, reference in ((92, exact), (523, expected), (1000, expected)):
         sid = helpers.DG.unique_straw_to_sid(us)
