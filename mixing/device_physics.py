@@ -83,9 +83,14 @@ def combine(tracker, crv, timing, *, synthetic_inputs=False, output=None):
         import jax.numpy as jnp
         times = {name: value[batch["signal_indices"]] for name, value in assets["timing"].items()}
         times["event_mask"] = batch["event_mask"]
-        detector, reference_error = _crv_pdg(batch["collections"])
         td, te, tu = tracker.apply_with_usage(batch["collections"]["tracker"], times, assets["tracker"], tracker_key)
-        cd, ce, cu = crv.apply_with_usage(detector, times, assets["crv"], crv_key)
+        if getattr(crv, "joins_truth", False):   # the adapter joins the CRV steps' PDG where it needs them
+            cd, ce, cu = crv.apply_with_usage(batch["collections"], times, assets["crv"], crv_key)
+            ce = dict(ce)
+            reference_error = ce.pop("truth_pdg")
+        else:
+            detector, reference_error = _crv_pdg(batch["collections"])
+            cd, ce, cu = crv.apply_with_usage(detector, times, assets["crv"], crv_key)
         output_errors, output_usage = {}, {}
         if output.get("tracker_rows") is not None:
             names = ("ev", "mask", "sid", "pmp", "adc", "tdc", "tot")
