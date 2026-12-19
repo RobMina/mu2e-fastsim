@@ -685,18 +685,35 @@ def track_view(muons):
                      F.proxy_hits(o, d)[rep_muon])
 
 
-CROSSINGS_BACKENDS = ("auto", "numpy", "jax")
+CROSSINGS_BACKENDS = ("auto", "numpy", "jax", "device")
 
 
 def resolve_backend(backend, straight):
-    """The crossings backend: "auto" is "jax" on a view with replica segments (several times faster there) when JAX
-    is installed, else "numpy" (straight lines: no gain); "numpy" and "jax" as given."""
+    """The backend of crossings and stack_reach called one at a time: "auto" is "jax" on a view with replica segments
+    (several times faster there) when JAX is installed, else "numpy" (straight lines: no gain); "device" (the
+    crossings and the stack in one device call, crossings_reach) is "jax" here; "numpy" and "jax" as given."""
     if backend not in CROSSINGS_BACKENDS:
         raise ValueError(f"backend {backend!r}: expected one of {CROSSINGS_BACKENDS}")
     if backend == "auto":
         from . import veto as V
         return "jax" if not straight and V.jax_available() else "numpy"
-    return backend
+    return "jax" if backend == "device" else backend
+
+
+def crossings_reach(dg, tv, dtype, model="range_out", stack=True, backend="auto"):
+    """(idx, pos, Reach): crossings, then stack_reach on them. backend "device", and "auto" where it applies (a view
+    with replica segments, model range_out with the stack, JAX installed): both in one device call per block
+    (stack_jax.crossings_reach: the same rows and values to rounding, no host loop over sectors or path ranks);
+    otherwise the two calls with resolve_backend's choice."""
+    from . import veto as V
+    if backend not in CROSSINGS_BACKENDS:
+        raise ValueError(f"backend {backend!r}: expected one of {CROSSINGS_BACKENDS}")
+    if backend in ("auto", "device") and not tv.straight and tv.world is None and model == "range_out" and stack \
+            and V.jax_available():
+        from . import stack_jax as SX
+        return SX.crossings_reach(dg, tv, dtype)
+    idx, pos = crossings(dg, tv, dtype, backend)
+    return idx, pos, stack_reach(dg, tv, idx, pos, model, stack, backend, dtype)
 
 
 def crossings(dg, tv, dtype, backend="auto"):
@@ -801,6 +818,9 @@ def _tables(mats):
     return [_range_table(m) for m in mats]
 
 
+_RANGE_CODE_OFFSET = 1e15   # per-material offset of _RangeTables' inverse search (stack_jax reproduces it)
+
+
 class _RangeTables:
     """CSDA range R(T) and its inverse for several materials at once (code per value); the stock tables share their
     T grid (transport._range_loss)."""
@@ -813,7 +833,7 @@ class _RangeTables:
         # monotone (Bethe below ~1 MeV is not: the lowest bins of a table may not rise), so R and T(R) invert
         self.rg = np.maximum.accumulate(np.stack([rg for _, rg in tabs]), axis=1)
         self.G = len(self.tg)
-        self.off = 1e15 * np.arange(len(tabs))
+        self.off = _RANGE_CODE_OFFSET * np.arange(len(tabs))
         self.flat = (self.rg + self.off[:, None]).ravel()
 
     def range(self, T, c):
@@ -985,11 +1005,19 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True, backend="numpy"
     allr = np.arange(n_rep)
     P_g = np.where(rep_proxy, np.where(np.isfinite(t_px), p_reach(allr, m_gate), 0.0),   # not on any segment: stopped
                    np.where(mcum > 0, p_reach(allr, m_gate), 1.0))
-    # sub-tracks: uncertain events (bars, gate) grouped by material coordinate, in order, per sub-track
+    return _sub_tracks(tv, rb, m_in[bi], P_b, brow[bi], frac, p_mid, P_g, m_gate, pos)
+
+
+def _sub_tracks(tv, rb, m_in_b, P_b, brow_b, frac, p_mid, P_g, m_gate, pos):
+    """stack_reach's sub-tracks from the reach of its bars (per bar element in path order: replica rb, material path
+    m_in_b, reach probability P_b, crossing row brow_b, kept fraction frac, |p| p_mid) and of its gate (per replica:
+    P_g at material path m_gate): the Reach."""
+    n_rep = tv.n_rep
+    # uncertain events (bars, gate) grouped by material coordinate, in order, per sub-track
     unc_b = (P_b > REACH_EPS) & (P_b < 1 - REACH_EPS)
     unc_g = (P_g > REACH_EPS) & (P_g < 1 - REACH_EPS)
     ev_r = np.r_[rb[unc_b], np.flatnonzero(unc_g)]
-    ev_m = np.r_[m_in[bi][unc_b], m_gate[unc_g]]
+    ev_m = np.r_[m_in_b[unc_b], m_gate[unc_g]]
     ev_P = np.r_[P_b[unc_b], P_g[unc_g]]
     oe = np.lexsort((ev_m, ev_r))
     ev_r, ev_m, ev_P = ev_r[oe], ev_m[oe], ev_P[oe]
@@ -1025,10 +1053,10 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True, backend="numpy"
     stopped = ~reach_g
     # rows: certain bars in every sub-track of theirs, uncertain bars of group j in sub-tracks k >= j
     keep_b = P_b > REACH_EPS
-    start = np.zeros(len(bi), np.int64)
+    start = np.zeros(len(rb), np.int64)
     if unc_b.any():
         is_bar_ev = np.r_[np.ones(int(unc_b.sum()), bool), np.zeros(int(unc_g.sum()), bool)][oe]
-        jb = np.zeros(len(bi), np.int64)
+        jb = np.zeros(len(rb), np.int64)
         src = np.r_[np.flatnonzero(unc_b), np.full(int(unc_g.sum()), -1)][oe]
         jb[src[is_bar_ev]] = g_j[gid][is_bar_ev]
         start = np.where(unc_b, jb, 0)
@@ -1038,8 +1066,7 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True, backend="numpy"
     k_e = np.repeat(start[kb], cnt) + _within(cnt)
     rep_e = base[rb[rows_b]] + k_e
     # unique reached rows, in crossing-table order
-    u_el = bi[kb]                                       # sorted-element positions of the kept bars
-    uniq = brow[u_el]
+    uniq = brow_b[kb]                                   # crossing rows of the kept bars
     pos_u = np.array(pos[uniq], np.float64)
     fr = frac[kb]
     pos_u[:, 3:] = pos_u[:, :3] + (pos_u[:, 3:] - pos_u[:, :3]) * fr[:, None]
