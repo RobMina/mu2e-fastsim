@@ -107,7 +107,7 @@
     "clusters_per_end": 24,
     "end_tiers": [
      [
-      14336,
+      16384,
       64
      ],
      [
