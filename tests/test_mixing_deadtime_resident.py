@@ -144,8 +144,9 @@ def test_grow_and_new_tiers_without_compiling(setup):
     new = route.tiers[rows]
     assert "photon_blocks" not in new and "substep_blocks" not in new
     for name in R.SCALE_ROWS:
-        assert new[name] == -(-caps[name] * rows // 16)
-    assert new["thermal"] == caps["thermal"] and new["binomial"] == "stable"
+        if name in caps:                                           # sipm_inputs: only with sipm_input "compact"
+            assert new[name] == -(-caps[name] * rows // 16)
+    assert "sipm_inputs" not in new and new["thermal"] == caps["thermal"] and new["binomial"] == "stable"
     route.grow(16, ["crv_substeps", "crv_digis"])                  # no demand: every substep block doubles
     assert route.tiers[16]["substep_blocks"] == [10, 12] and route.tiers[16]["photon_blocks"] == [3, 4]
     assert route.tiers[16]["digis"] == 2 * caps["digis"] and route.tiers[16]["substeps"] == caps["substeps"]
@@ -333,4 +334,5 @@ def test_compact_sipm_input_grows_and_scales(setup):
     rows = route.tier_for(40)
     assert route.tiers[rows]["sipm_inputs"] == int(np.ceil(128 * rows / 16))
     plain = R.Route(env_of(setup), {16: capacity(**ROOMY)}, u=4)
-    assert "sipm_inputs" not in plain.tiers[plain.tier_for(40)]
+    rows = plain.tier_for(40)                                      # tier_for replaces the tiers dict
+    assert "sipm_inputs" not in plain.tiers[rows]
