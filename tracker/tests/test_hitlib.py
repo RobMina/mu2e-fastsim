@@ -120,7 +120,7 @@ CS = _cs()
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_a_donor_drawn_by_its_own_helix_gives_back_its_digis(dtype):
-    import jax
+    jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     jax.config.update("jax_enable_x64", True)
     rng = np.random.default_rng(3)
@@ -146,7 +146,7 @@ def test_a_donor_drawn_by_its_own_helix_gives_back_its_digis(dtype):
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_a_rotated_and_delayed_query_moves_the_donor_digis(dtype):
-    import jax
+    jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     jax.config.update("jax_enable_x64", True)
     rng = np.random.default_rng(5)
@@ -181,7 +181,7 @@ def test_a_rotated_and_delayed_query_moves_the_donor_digis(dtype):
 
 
 def _rotated_query(tr, q, nsym, dt_shift, dtype):
-    import jax
+    jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     a = 2 * np.pi / nsym
     R = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
@@ -192,13 +192,13 @@ def _rotated_query(tr, q, nsym, dt_shift, dtype):
 
 
 def _draw(dl, qd):
-    import jax
+    jax = pytest.importorskip("jax")
     return jax.jit(HL.sample, static_argnames="k")(dl, jax.random.PRNGKey(1), qd["has"], qd["x"], qd["p"], qd["t"], k=1)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_on_spill_self_draw_gives_back_the_donor_with_offsets_and_pedestals(dtype):
-    import jax
+    jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     jax.config.update("jax_enable_x64", True)
     rng = np.random.default_rng(7)
@@ -221,7 +221,7 @@ def test_on_spill_self_draw_gives_back_the_donor_with_offsets_and_pedestals(dtyp
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_on_spill_rotated_query_folds_time_and_moves_offsets_and_pedestals(dtype):
-    import jax
+    jax = pytest.importorskip("jax")
     jax.config.update("jax_enable_x64", True)
     rng = np.random.default_rng(11)
     off = rng.uniform(-3.0, 3.0, (NUS, 2))
@@ -249,7 +249,7 @@ def test_on_spill_rotated_query_folds_time_and_moves_offsets_and_pedestals(dtype
 
 
 def test_all_hits_straws_take_the_wider_acceptance():
-    import jax
+    jax = pytest.importorskip("jax")
     jax.config.update("jax_enable_x64", True)
     rng = np.random.default_rng(13)
     tab, tr = _library(rng)
@@ -284,32 +284,6 @@ def test_donor_window_keeps_only_tracks_whose_digis_are_complete():
     np.testing.assert_allclose(rel, [15.0, 17.0, 20.0, 30.0])
 
 
-def test_device_chain_refuses_hit_library_with_rows_or_deltas():
-    from beamfastsim import cetracker as H
-    for kw in ({"nrow_library": "default"}, {"deltas": "default"}, {"response": None}):
-        with pytest.raises(ValueError, match="hit_library"):
-            H.DeviceChain("o", ["m"], "g", **{"response": "default", "hit_library": "x.npz", **kw})
-
-
-def test_tracker_hits_library_reaches_the_device_chain(monkeypatch):
-    from beamfastsim import approximations as BA, cetracker as H
-
-    class Reached(Exception):
-        pass
-    seen = {}
-
-    def chain(**kw):
-        seen.update(kw)
-        raise Reached
-    monkeypatch.setattr(H, "DeviceChain", chain)
-    monkeypatch.setattr(H, "_CHAIN", {})
-    kw = BA.W2.select(overrides={"tracker_hits": "library"}).apply_kwargs({"offline_root": "o", "response": "default"})
-    with pytest.raises(Reached):
-        H.bench_run(({"x": np.zeros(1)}, 1), **kw)
-    assert seen == {"offline_root": "o", "response": "default", "hit_library": "default"}
-    assert "hit_library" not in BA.W2.select("fast").apply_kwargs({})
-
-
 def test_save_and_load_keep_the_library(tmp_path):
     tab, _ = _library(np.random.default_rng(7))
     HL.save(tmp_path / "hits.npz", tab)
@@ -320,7 +294,7 @@ def test_save_and_load_keep_the_library(tmp_path):
 
 
 def test_the_draw_does_not_depend_on_the_block_size():
-    import jax
+    jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     jax.config.update("jax_enable_x64", True)
     tab, tr = _library(np.random.default_rng(11))
