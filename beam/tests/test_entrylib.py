@@ -132,6 +132,8 @@ def test_build_layout_and_manifest(lib, tmp_path):
     assert m1["name"] == EL.TARGET and m2["name"] == EL.DS
     assert any(a["name"] == "axial symmetry" for a in m1["assumptions"])
     assert any(a["name"] == "time transfer" for a in m2["assumptions"])
+    assert any(a["name"] == "pitch transfer" for a in m2["assumptions"])
+    assert any(a["name"] == "mirror edge in pitch" for a in m2["assumptions"])
     assert {"z0", "uz0", "T0"} <= {o["name"] for o in m1["outputs"]} and {"z0", "uz0", "T0"} <= set(t2)
 
 
@@ -185,6 +187,54 @@ def test_draws_reproduce_the_toy_transfer(ce_lib, tmp_path, dtype):
     mt = m & true["has_entry"]
     dt_err = d["t"][mt] - true["t1"][mt]
     assert abs(np.mean(dt_err)) < 0.1 and np.median(np.abs(dt_err)) < 1.0
+    # directions: the toy keeps the start direction to the plane, so the pitch transfers give the query's own cos(theta)
+    cerr = d["u"][mt, 2] - u[mt, 2]
+    assert np.median(np.abs(cerr)) < 1e-4 and np.mean(np.abs(cerr)) < 2e-3
+
+
+@pytest.mark.parametrize("dtype", (np.float32, np.float64))
+def test_pitch_transfer_scales_the_transverse_momentum(dtype):
+    """The plane direction keeps the donor's transverse azimuth and u_z sign; its transverse momentum is the donor's
+    times the query's over the donor's at the exit. Equal exits change nothing; near-axial exits keep the donor's
+    direction; the plane sine is capped. Host and device agree."""
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+    rng = np.random.default_rng(3)
+    n = 400
+    u1 = C.isotropic(rng, n)
+    u1[:, 2] = np.where(np.arange(n) % 2, 1.0, -1.0) * (np.abs(u1[:, 2]) + 0.05)     # both signs of u_z
+    u1 /= np.linalg.norm(u1, axis=1)[:, None]
+    T1, T1d = rng.uniform(90.0, 105.0, n), rng.uniform(90.0, 105.0, n)
+    Tq, Td = rng.uniform(95.0, 105.0, n), rng.uniform(95.0, 105.0, n)
+    uzq, uzd = rng.uniform(-0.9, 0.9, n), rng.uniform(-0.9, 0.9, n)
+    out = EL._pitch(np, u1, T1, T1d, uzq, Tq, uzd, Td)
+    p = lambda T: np.sqrt(T * (T + 2 * EL.ME))                # noqa: E731
+    s1 = np.hypot(u1[:, 0], u1[:, 1])
+    raw = s1 * p(T1d) / p(T1) * p(Tq) * np.sqrt(1 - uzq ** 2) / (p(Td) * np.sqrt(1 - uzd ** 2))
+    want = np.minimum(raw, np.maximum(EL.S_CAP, s1))
+    np.testing.assert_allclose(np.hypot(out[:, 0], out[:, 1]), want, rtol=1e-12)
+    np.testing.assert_allclose(np.linalg.norm(out, axis=1), 1.0, rtol=1e-12)
+    np.testing.assert_allclose(np.arctan2(out[:, 1], out[:, 0]), np.arctan2(u1[:, 1], u1[:, 0]), atol=1e-12)
+    assert (np.sign(out[:, 2]) == np.sign(u1[:, 2])).all()
+    np.testing.assert_allclose(EL._pitch(np, u1, T1, T1, uzq, Tq, uzq, Tq), u1, atol=1e-12)
+    axial = np.full(n, 0.5 * EL.PERP_MIN)
+    np.testing.assert_array_equal(EL._pitch(np, u1, T1, T1d, np.sqrt(1 - axial ** 2), Tq, uzd, Td), u1)
+    dev = np.asarray(EL._pitch(jnp, *(jnp.asarray(v, dtype) for v in (u1, T1, T1d, uzq, Tq, uzd, Td))))
+    np.testing.assert_allclose(dev, out, atol=1e-4 if dtype == np.float32 else 1e-12)
+
+
+def test_stage2_cos_key_is_weighted_going_upstream(lib):
+    """The stage-2 cos(theta) key is cos(theta) at and above zero and BACK_W times it below (monotonic, so the window
+    order is kept); stage 1 is unweighted."""
+    g = lib[0]
+    fr = EL.target_frame(g)
+    x, u, T, _ = _starts(np.random.default_rng(8), 500, g)
+    _, kk = EL.keys2(np, fr, x, u, T, np.full(len(x), 2))
+    c = u[:, 2] / np.linalg.norm(u, axis=1)
+    np.testing.assert_allclose(kk[:, EL.W2], np.where(c < 0, EL.BACK_W * c, c), rtol=1e-12)
+    assert (np.diff(kk[np.argsort(c), EL.W2]) >= 0).all()
+    np.testing.assert_allclose(EL.keys1(np, fr, x, u, T)[2][:, EL.W1], c, rtol=1e-12)
 
 
 def test_transit_places_the_donor_time_at_the_query_start():
