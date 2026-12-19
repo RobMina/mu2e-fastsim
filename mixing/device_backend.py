@@ -268,7 +268,14 @@ class Backend:
                         self._writers = device_writer.pool(self, self._writer_processes)
             if self.output_mode == "root":
                 host = device_writer.compact(host)
-            usage = self._writers.submit(device_writer.finish, pending.request, host, path).result()
+            block, shared = device_writer.share(host)
+            del host
+            try:
+                usage = self._writers.submit(device_writer.finish_shared, pending.request, block.name, shared,
+                                             path).result()
+            finally:
+                block.close()
+                block.unlink()
         else:
             usage = self._finish(pending.request, host, path)
         return {"events": pending.request.count, "capacity_usage": usage, "pipelined": True,

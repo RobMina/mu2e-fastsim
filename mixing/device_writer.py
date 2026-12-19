@@ -4,7 +4,9 @@ The host checks and file writes of a batch (Backend._finish: the ROOT or occupan
 run in one of P spawned processes instead of the collecting thread, so they do not share the interpreter lock with
 the dispatching thread and with each other. The collecting thread downloads the batch, drops the padded rows of
 every masked output table (`compact`: the same rows, in the same order, under an all-true mask; a slice when the
-valid rows come first), and waits for its process. The files are those of the in-thread writer.
+valid rows come first), copies the large arrays into one shared-memory block (`share`: only a descriptor crosses the
+process queue), and waits for its process; the block is unlinked when the process is done. The files are those of
+the in-thread writer.
 
 This module imports no JAX at load: a writer process sets JAX_PLATFORMS=cpu before it imports the backend module,
 so it never opens the device.
@@ -42,6 +44,68 @@ def init(values):
 
 def finish(request, host, path):
     return _finisher.finish(request, host, path)
+
+
+SHARED_MIN_BYTES = 1 << 16     # arrays at least this large cross in shared memory, the rest in the task message
+_ALIGN = 64
+
+
+def share(host):
+    """Parent side: the batch with its large arrays copied into one new shared-memory block, replaced by
+    (offset, shape, dtype) descriptors. Returns the block (the caller unlinks it once the writer is done) and the
+    skeleton to send."""
+    from multiprocessing import shared_memory
+    leaves = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            return {key: walk(item) for key, item in value.items()}
+        if isinstance(value, np.ndarray) and value.dtype.kind in "biufc" and value.nbytes >= SHARED_MIN_BYTES:
+            leaves.append(value)
+            return _Shared(len(leaves) - 1, value.shape, value.dtype.str)
+        return value
+    skeleton = walk(host)
+    offsets, total = [], 0
+    for value in leaves:
+        offsets.append(total)
+        total += -(-value.nbytes // _ALIGN) * _ALIGN
+    block = shared_memory.SharedMemory(create=True, size=max(total, 1))
+    for value, offset in zip(leaves, offsets):
+        np.ndarray(value.shape, value.dtype, buffer=block.buf, offset=offset)[...] = value
+    return block, {"offsets": offsets, "skeleton": skeleton}
+
+
+class _Shared:
+    """Descriptor of one array in the shared block: leaf index, shape, dtype string."""
+    __slots__ = ("index", "shape", "dtype")
+
+    def __init__(self, index, shape, dtype):
+        self.index, self.shape, self.dtype = index, tuple(shape), dtype
+
+
+def finish_shared(request, name, shared, path):
+    """Writer side of `share`: map the block, rebuild the batch as views into it, finish, release the views."""
+    from multiprocessing import shared_memory
+    block = shared_memory.SharedMemory(name=name, track=False)
+    offsets = shared["offsets"]
+
+    def walk(value):
+        if isinstance(value, dict):
+            return {key: walk(item) for key, item in value.items()}
+        if isinstance(value, _Shared):
+            return np.ndarray(value.shape, np.dtype(value.dtype), buffer=block.buf, offset=offsets[value.index])
+        return value
+    host = walk(shared["skeleton"])
+    try:
+        return _finisher.finish(request, host, path)
+    finally:
+        del host
+        import gc
+        gc.collect()
+        try:
+            block.close()
+        except BufferError:     # a view still referenced: released with the process
+            pass
 
 
 def compact(host):
