@@ -23,10 +23,11 @@ for menus that set the Run 1A finder options).
 [S x N, (S + 1) x N) of the dumps read in order, so each seed gets its own events; it raises if the dumps hold fewer
 than (S + 1) x N events. The chain and the read dumps are kept for later calls in the process (built once, as in a
 production job);
-TRIGGER_DEVICE_BLOCKS=tiered (with the hit order): the pass's events of all files sorted by digi count and blocked by
-their hit axis (run.tiered_batches: E x H <= TRIGGER_DEVICE_HITBUDGET, default 2^19 padded hit slots, E from 128 to
-TRIGGER_DEVICE_EMAX = 8192), so most events share a few wide blocks; every file still gets its own prescale counters;
-the same decisions bit for bit (default fixed: TRIGGER_DEVICE_BATCH events per block, per file).
+TRIGGER_DEVICE_BLOCKS=tiered (default on a GPU, with the hit order): the pass's events of all files sorted by digi
+count and blocked by their hit axis (run.tiered_batches: E x H <= TRIGGER_DEVICE_HITBUDGET, default 2^18 padded hit
+slots, E from 128 to TRIGGER_DEVICE_EMAX = 8192), so most events share a few wide blocks and the host pays the
+per-call cost of a few calls per pass; every file still gets its own prescale counters; the same decisions bit for bit.
+fixed (default on a CPU): TRIGGER_DEVICE_BATCH events per block, per file.
 `step(data)` runs a whole pass: host -> device transfer, hit reconstruction, time clusters, helices, every evaluated
 path's decision on the device, and the host-side D0-phi prescale counter; it returns the decisions.
 """
@@ -106,7 +107,7 @@ def load(n, seed=None):
     size = int(os.environ.get("TRIGGER_DEVICE_BATCH", _cpu().get("batch", 1024)))
     hmin = int(os.environ.get("TRIGGER_DEVICE_HMIN", _cpu().get("hmin", 64)))
     skip = 0 if seed is None else seed * n           # events of the dumps (in order) before this slice
-    tiered = _blocks() == "tiered"
+    tiered = _blocks() == "tiered" and _order() == "hits"
     blocks, left, pool = [], n, []
     for d in dumps:
         if left <= 0:
@@ -143,10 +144,10 @@ class Pass(list):
 
 
 def _blocks():
-    """TRIGGER_DEVICE_BLOCKS: "fixed" (default: TRIGGER_DEVICE_BATCH events per block, each file on its own) or
-    "tiered" (the pass's events of all files in digi-count order, blocks sized by their hit axis: run.tiered_batches;
-    the same decisions bit for bit, fewer blocks per pass)."""
-    mode = os.environ.get("TRIGGER_DEVICE_BLOCKS", "fixed")
+    """TRIGGER_DEVICE_BLOCKS: "tiered" (default on a GPU: the pass's events of all files in digi-count order, blocks
+    sized by their hit axis, run.tiered_batches; the same decisions bit for bit, fewer blocks per pass) or "fixed"
+    (default on a CPU: TRIGGER_DEVICE_BATCH events per block, each file on its own). Tiered needs the hit order."""
+    mode = os.environ.get("TRIGGER_DEVICE_BLOCKS", "fixed" if run.on_cpu() else "tiered")
     if mode not in ("fixed", "tiered"):
         raise ValueError(f"TRIGGER_DEVICE_BLOCKS must be fixed or tiered, not {mode!r}")
     return mode
@@ -154,14 +155,14 @@ def _blocks():
 
 def _tiered(pool, hmin):
     """The files' events (in file order, concatenated) blocked by run.tiered_batches (TRIGGER_DEVICE_HITBUDGET padded
-    hit slots per block, default 2^19; blocks of 128 to TRIGGER_DEVICE_EMAX events, default 8192)."""
+    hit slots per block, default 2^18; blocks of 128 to TRIGGER_DEVICE_EMAX events, default 8192)."""
     keys = [k for ks, _ in pool for k in ks]
     ev = {}
     for k in pool[0][1]:
         vs = [e[k] for _, e in pool]
         ev[k] = [x for v in vs for x in v] if isinstance(vs[0], list) else np.concatenate([np.asarray(v) for v in vs])
     out = Pass((nb, b, rows) for rows, nb, b in run.tiered_batches(
-        keys, ev, budget=int(os.environ.get("TRIGGER_DEVICE_HITBUDGET", 1 << 19)), hmin=hmin,
+        keys, ev, budget=int(os.environ.get("TRIGGER_DEVICE_HITBUDGET", 1 << 18)), hmin=hmin,
         emax=int(os.environ.get("TRIGGER_DEVICE_EMAX", 8192))))
     out.files = tuple(len(ks) for ks, _ in pool)
     return out

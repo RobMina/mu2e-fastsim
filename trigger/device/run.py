@@ -105,7 +105,7 @@ def _pow2(n):
     return 1 << max(int(n) - 1, 0).bit_length()
 
 
-def tiered_batches(keys, ev, budget=1 << 19, hmin=64, emin=128, emax=8192):
+def tiered_batches(keys, ev, budget=1 << 18, hmin=64, emin=128, emax=8192):
     """Blocks sized by their hit axis, over the events in digi-count order (hit_order): each block holds as many of the
     next events as fit E x H <= `budget` padded hit slots (E a power of two in [emin, emax], H the power-of-two hit axis
     of its largest event), so the many small events go in a few wide blocks and the few large ones in narrow blocks.

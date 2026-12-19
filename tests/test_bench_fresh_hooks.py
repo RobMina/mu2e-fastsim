@@ -246,6 +246,10 @@ def test_trigger_tiered_pass_gives_the_per_file_results(monkeypatch):
         np.testing.assert_array_equal(r["p"], sizes * 100000 + np.array([k[2] for k in keys]))
         for k in r:
             np.testing.assert_array_equal(g[k], r[k])
+    monkeypatch.delenv("TRIGGER_DEVICE_BLOCKS", raising=False)
+    for cpu, mode in ((True, "fixed"), (False, "tiered")):       # default: tiered on a GPU, fixed on a CPU
+        monkeypatch.setattr(run, "on_cpu", lambda cpu=cpu: cpu)
+        assert bench._blocks() == mode
     monkeypatch.setenv("TRIGGER_DEVICE_BLOCKS", "bogus")
     with pytest.raises(ValueError):
         bench._blocks()
