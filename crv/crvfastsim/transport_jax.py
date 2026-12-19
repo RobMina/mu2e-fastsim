@@ -139,7 +139,7 @@ class DeviceTransport:
                 xx += c / float(eloss.radiation_length_mm(mat))
             air = jnp.maximum(seg - solid, 0.)
             loss += ej.dedx_restricted(materials.AIR, jnp.maximum(p_after(p, loss), 1.), 1e9,
-                                       corrections=MUC.flag()) * air
+                                       **MUC.kw()) * air
             bxx.append(xx + air / float(eloss.radiation_length_mm(materials.AIR)))
             bh.append(length - .5 * (st + sb))
         alive = jnp.sqrt(p*p + eloss.MMU**2) - eloss.MMU - loss > .5
@@ -154,7 +154,7 @@ class DeviceTransport:
             bar, ti, to, valid, overflow = xs
             valid &= active[:, None]
             path = to - ti
-            air = ej.dedx_restricted(materials.AIR, p, 1e9, corrections=on)[:, None] * (
+            air = ej.dedx_restricted(materials.AIR, p, 1e9, **MUC.kw(on))[:, None] * (
                 ti + (0. if stage == "C" else offset[:, None]))
             if stage != "C" and not air_loss:
                 air = jnp.zeros_like(ti)
@@ -173,19 +173,19 @@ class DeviceTransport:
                     hit = live & ok & (pa > 1.) & (gl > 0.)
                     dl = (lax.cond(jnp.any(hit),
                                    lambda: sampling.sample_loss(jax.random.fold_in(key, 2*k), ab[2], pa, gl, 1e9,
-                                                                corrections=ab_corr),
+                                                                **MUC.kw(ab_corr)),
                                    lambda: jnp.zeros_like(pa))
-                          if absorber_straggling else ej.dedx_restricted(ab[2], pa, 1e9, corrections=ab_corr) * gl)
+                          if absorber_straggling else ej.dedx_restricted(ab[2], pa, 1e9, **MUC.kw(ab_corr)) * gl)
                     carried += jnp.where(hit, dl, 0.)
                 ph = p_after(p, a + carried)
                 go = live & ok & (ph > 1.)
                 loss = lax.cond(jnp.any(go),
                                 lambda: sampling.sample_loss(jax.random.fold_in(key, 2*k+1), materials.POLYSTYRENE,
-                                                       ph, ln, cut[b], corrections=on), lambda: jnp.zeros_like(ph))
+                                                       ph, ln, cut[b], **MUC.kw(on)), lambda: jnp.zeros_like(ph))
                 tk = jnp.sqrt(ph*ph + eloss.MMU**2) - eloss.MMU
                 stops = loss >= tk
                 ln = jnp.where(stops, jnp.minimum(ln, tk / ej.dedx_restricted(materials.POLYSTYRENE, ph, 1e9,
-                                                                              corrections=on)), ln)
+                                                                              **MUC.kw(on))), ln)
                 loss = jnp.where(go, jnp.minimum(loss, tk), 0.)
                 return (carried + loss, live & (~ok | ((ph > 1.) & ~stops))), (ph, ln, loss, go & (loss > 0))
             inputs = (jnp.arange(bar.shape[1]), bar.T, air.T, path.T, gap.T, valid.T)

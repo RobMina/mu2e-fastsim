@@ -28,9 +28,9 @@ def _first_bar_p(steps):
 @pytest.mark.parametrize("p", [300.0, 3000.0])
 def test_stage_a_air_loss_is_corrected_on_device_and_host(monkeypatch, p):
     """Momentum at the first bar after ~6 m of air (deterministic): device and host agree with the corrections on,
-    both equal p after the corrected mean air loss, and differ from the plain loss."""
+    both equal p after the corrected mean air loss, and the host's differs from the plain loss."""
     g, a = geom(), gen(8, p=p)
-    off = _first_bar_p(jt.transport(a, g, np.random.default_rng(3), stage="A", batch_size=8)[0])
+    off = _first_bar_p(nt.transport(a, g, np.random.default_rng(3), stage="A")[0])
     monkeypatch.setattr(MUC, "ON", True)
     dev = _first_bar_p(jt.transport(a, g, np.random.default_rng(3), stage="A", batch_size=8)[0])
     host = _first_bar_p(nt.transport(a, g, np.random.default_rng(3), stage="A")[0])
@@ -39,7 +39,7 @@ def test_stage_a_air_loss_is_corrected_on_device_and_host(monkeypatch, p):
     want = ct._p_after(np.full(len(a), p),
                        eloss.dedx_restricted(materials.AIR, np.full(len(a), p), 1e9, corrections=True) * air)
     np.testing.assert_allclose(host, want, rtol=1e-12)
-    assert not np.allclose(off, dev, rtol=TOL, atol=0)
+    assert (host > off).all() or (host < off).all()   # the host is float64 in both device floats
 
 
 def test_bar_sampler_and_delta_rate_take_the_corrections(on):

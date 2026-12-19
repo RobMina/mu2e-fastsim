@@ -52,3 +52,11 @@ def require(fn, what, name="corrections"):
     if ON and not supports(fn, name):
         raise NotImplementedError(f"muon dE/dx corrections in {what} need a hep-simkernels whose "
                                   f"{fn.__module__}.{fn.__name__} takes {name}=; run with the corrections off")
+
+
+def kw(value=True):
+    """Keywords for a hep-simkernels call: {} when off or value is None / False (the call as before), else
+    {"corrections": value} (True for a Material, a mucorr_jax plan for MatConsts)."""
+    if not ON or value is None or value is False:
+        return {}
+    return {"corrections": value}

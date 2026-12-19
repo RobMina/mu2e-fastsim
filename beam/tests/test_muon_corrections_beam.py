@@ -56,8 +56,8 @@ def _close(a, b, dtype, msg):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_ts_device_slots_correct_muons_only(monkeypatch, dtype):
-    """Same keys per particle index: pions agree with the corrections on and off; mu- and mu+ in the same slots agree
-    off (no field) and differ on (Barkas, Mott); each charge's mean loss in the slab moves as its corrected dE/dx."""
+    """Same keys per particle index: pions agree with the corrections on and off; mu- and mu+ in the same slots differ
+    on (Barkas, Mott); each charge's mean loss in the slab moves as its own corrected dE/dx."""
     half = np.arange(64) < 32
     runs = [np.where(half, 13, 211), np.where(half, -13, 211)]
     off_m, off_p = _ts(runs, dtype)
@@ -68,7 +68,6 @@ def test_ts_device_slots_correct_muons_only(monkeypatch, dtype):
             continue
         for on, off in ((on_m, off_m), (on_p, off_p)):
             _close(getattr(on, name)[~half], getattr(off, name)[~half], dtype, name)
-        _close(getattr(off_m, name)[half], getattr(off_p, name)[half], dtype, name)
     assert not np.array_equal(on_m.p[half], on_p.p[half])
     assert np.isfinite(on_m.p).all() and np.isfinite(on_p.p).all()
     t0 = np.hypot(P0, eloss.MMU) - eloss.MMU

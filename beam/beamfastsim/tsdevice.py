@@ -351,7 +351,7 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
                  for f in eloss_jax.MatConsts._fields]
     # muon dE/dx corrections (muon_corrections.ON): every material's plan, picked per lane by its material index; the
     # dE/dx of the step-size cap (dedx_all) stays plain
-    corr_plans = MUC.stacked(geom.materials) if M else None
+    corr_plans = MUC.stacked(geom.materials) if M and MUC.flag() else None
 
     def dedx_all(pm, mass):
         return jnp.stack([eloss_jax._dedx(c, pm, 1e9, mass) for c in geom.consts], axis=1) if M else \

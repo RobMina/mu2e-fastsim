@@ -32,20 +32,20 @@ def range_loss(p, length, knots, normal=None):
 def delta_rate(p, cut):
     """Mean delta electrons above cut per mm in polystyrene: hep-simkernels eloss_jax.delta_rate (muon mass; the
     radiative correction with muon_corrections.ON)."""
-    return ej.delta_rate(M.POLYSTYRENE, p, cut, corrections=MUC.flag())
+    return ej.delta_rate(M.POLYSTYRENE, p, cut, **MUC.kw())
 
 
 def delta_sum(key, p, length, cut):
     """Summed delta-electron energy above cut along length in polystyrene: hep-simkernels eloss_jax.delta_sum (Poisson
     count, then batched spin-1/2 rejection; no tail or count cap; the radiative factor with muon_corrections.ON)."""
-    return ej.delta_sum(key, M.POLYSTYRENE, p, length, cut, corrections=MUC.flag())
+    return ej.delta_sum(key, M.POLYSTYRENE, p, length, cut, **MUC.kw())
 
 
 def absorber_loss(key, mat, p, length, knots, straggling=True, corr=None):
     """corr: the absorber's mucorr_jax plan (muon dE/dx corrections, charge-blind) or None."""
     ka, kr = jax.random.split(key)
-    naive = ej.dedx_restricted(mat, p, 1e9, corrections=corr) * length
-    dl = sampling.sample_loss(ka, mat, p, length, 1e9, corrections=corr) if straggling else naive
+    naive = ej.dedx_restricted(mat, p, 1e9, **MUC.kw(corr)) * length
+    dl = sampling.sample_loss(ka, mat, p, length, 1e9, **MUC.kw(corr)) if straggling else naive
     rl = range_loss(p, length, knots)
     tin = j.sqrt(p * p + E.MMU ** 2) - E.MMU
     dl *= rl / j.maximum(naive, dprec.TINY)
@@ -59,10 +59,10 @@ def bar_loss(keys, p, length, cut):
     main, sub, delta = keys
     tin = j.sqrt(p * p + E.MMU ** 2) - E.MMU
     on = MUC.flag()   # muon dE/dx corrections (charge-blind)
-    dep = sampling.sample_loss(main, M.POLYSTYRENE, p, length, cut, corrections=on)
+    dep = sampling.sample_loss(main, M.POLYSTYRENE, p, length, cut, **MUC.kw(on))
     dk = delta_sum(jax.random.fold_in(delta, 0), p, length, cut)
     stops = dep + dk >= tin
-    near = ej.dedx_restricted(M.POLYSTYRENE, p, 1e9, corrections=on) * length > T.SUBSTEP_FRACTION * tin
+    near = ej.dedx_restricted(M.POLYSTYRENE, p, 1e9, **MUC.kw(on)) * length > T.SUBSTEP_FRACTION * tin
     ds = length / T.SUBSTEP_N
     def substeps():
         def body(k, state):
@@ -70,7 +70,7 @@ def bar_loss(keys, p, length, cut):
             go = near & ~done
             pc = j.maximum(p_after(p, total), 1.)
             step = j.where(go, ds, 0.)
-            dl = sampling.sample_loss(jax.random.fold_in(sub, k), M.POLYSTYRENE, pc, step, cut, corrections=on)
+            dl = sampling.sample_loss(jax.random.fold_in(sub, k), M.POLYSTYRENE, pc, step, cut, **MUC.kw(on))
             kd = dl + delta_sum(jax.random.fold_in(delta, k + 1), pc, step, cut)
             rest = tin - total
             out = go & (kd >= rest)
@@ -87,7 +87,7 @@ def bar_loss(keys, p, length, cut):
     share = dep / j.maximum(dep + dk, dprec.TINY)
     dep = j.where(ordinary_stop, tin * share, dep)
     dk = j.where(ordinary_stop, tin * (1 - share), dk)
-    stop_path = tin / ej.dedx_restricted(M.POLYSTYRENE, p, 1e9, corrections=on)
+    stop_path = tin / ej.dedx_restricted(M.POLYSTYRENE, p, 1e9, **MUC.kw(on))
     length = j.where(ordinary_stop, j.minimum(length, stop_path), length)
     return dep, dk, length, stops
 
@@ -101,7 +101,7 @@ def make_kernel(dev, air_loss, absorber_straggling):
         bar, ti, to, valid, overflow = crossings(o, d, dev.lo, dev.hi, dev.capacity, active)
         valid &= active[:, None]
         path = to - ti
-        air = ej.dedx_restricted(M.AIR, p, 1e9, corrections=MUC.flag())[:, None] * (
+        air = ej.dedx_restricted(M.AIR, p, 1e9, **MUC.kw())[:, None] * (
             ti + (0. if dev.stage == "C" else offset[:, None]))
         if dev.stage != "C" and not air_loss:
             air = j.zeros_like(ti)
