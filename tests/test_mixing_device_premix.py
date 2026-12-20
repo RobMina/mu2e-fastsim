@@ -228,7 +228,8 @@ def overlay_digest(pools, layout, law):
 
 # overlay_digest of the synthetic pools with the sample_overlay of main before the premix hooks (given, primary),
 # per JAX version and device float (MU2EFS_DEVICE_FLOAT)
-DEFAULT_OVERLAY_DIGESTS = {}
+DEFAULT_OVERLAY_DIGESTS = {("0.11.2", "float64"): "1ebfdf6a5fb13b5daefe99a5f2be87757558116d3eb9b0ed2b7731746d9496ef",
+                           ("0.11.2", "float32"): "1ebfdf6a5fb13b5daefe99a5f2be87757558116d3eb9b0ed2b7731746d9496ef"}
 
 
 def test_default_overlay_matches_main():
