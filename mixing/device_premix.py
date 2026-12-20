@@ -180,10 +180,22 @@ def tracker_part(c, out, n):
     m = np.asarray(out["mask"]) & (np.asarray(out["ev"]) < n)
     sid = np.asarray(out["sid"])[m].astype(np.int64)
     tdc = np.asarray(out["tdc"])[m]
-    return {"ev": np.asarray(out["ev"])[m].astype(np.int64), "sid": sid, "tdc": tdc,
-            "tot": np.asarray(out["tot"])[m], "adc": np.asarray(out["adc"])[m].astype(np.int16),
-            "pmp": np.asarray(out["pmp"])[m], "t_analog": np.asarray(out["t_analog"])[m],
-            "dtime": dead_time_clock(c, sid, tdc)}
+    return {"ev": _narrow("ev", np.asarray(out["ev"])[m], np.int32), "sid": _narrow("sid", sid, np.int32),
+            "tdc": _narrow("tdc", tdc, np.int32), "tot": _narrow("tot", np.asarray(out["tot"])[m], np.int16),
+            "adc": np.asarray(out["adc"])[m].astype(np.int16), "pmp": np.asarray(out["pmp"])[m],
+            "t_analog": np.asarray(out["t_analog"])[m], "dtime": dead_time_clock(c, sid, tdc)}
+
+
+def _narrow(name, values, dtype):
+    """Integer pool columns stored at the narrowest dtype that holds them (exact: every read casts them back to the
+    output dtype); a value outside the dtype is refused rather than wrapped."""
+    values = np.asarray(values)
+    if not np.issubdtype(values.dtype, np.integer):
+        raise TypeError(f"premix pool column {name} is {values.dtype}, not an integer")
+    info = np.iinfo(dtype)
+    if values.size and (values.min() < info.min or values.max() > info.max):
+        raise ValueError(f"premix pool column {name} spans [{values.min()}, {values.max()}], outside {info.dtype}")
+    return values.astype(dtype)
 
 
 DIGI_FIELDS = ("bar", "sipm", "starttdc", "adc")

@@ -172,9 +172,10 @@ def sample_overlay(pools, state, key, ordinal, size, *, layout, law, given=None,
         receipt["selections"][stream] = {
             "counts": counts[:, column], "donors": jnp.where(mask, donors[:, column], -1),
             "mask": mask, "source_event_ids": jnp.where(mask[:, :, None], pools["ids"][frames[:, column]], 0),
-            "initial_cursor": cursors[column],
-            "next_cursor": ((cursors[column] + bounded[:, column].sum()) % pools["sizes"][column + 1]
-                            if given is None else cursors[column])}
+            # the stream cursors only on the drawn path: a replay (premixed pool) does not read or move them
+            **({"initial_cursor": cursors[column],
+                "next_cursor": (cursors[column] + bounded[:, column].sum()) % pools["sizes"][column + 1]}
+               if given is None else {})}
     if given is None:
         next_state = {"first": jnp.array(False),
                       "cursors": (cursors + bounded.sum(axis=0)) % pools["sizes"][1:]}

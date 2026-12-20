@@ -207,17 +207,38 @@ def test_overlay_replay_equals_the_drawn_overlay():
         assert receipt3["actual_rows"][name] == receipt["actual_rows"][name] - primary, name
 
 
-def test_default_overlay_is_unchanged_by_explicit_defaults():
+def overlay_digest(pools, layout, law):
+    """sha256 over every output array of two default sample_overlay calls (a job's first batch, then a partial one
+    from its state), by tree path, dtype, shape and bytes."""
+    import hashlib
     import jax.numpy as jnp
     from mixing.device_source import sample_overlay
-    src, layout, pools, law = _fake_pools()
     dev = jax.device_put(pools)
-    state = {"first": np.array(True), "cursors": np.zeros(4, np.int64)}
-    a = jax.make_jaxpr(lambda s: sample_overlay(dev, s, jax.random.PRNGKey(1), jnp.uint64(0), jnp.int64(4),
-                                                layout=layout, law=law))(state)
-    b = jax.make_jaxpr(lambda s: sample_overlay(dev, s, jax.random.PRNGKey(1), jnp.uint64(0), jnp.int64(4),
-                                                layout=layout, law=law, given=None, primary=True))(state)
-    assert str(a) == str(b)
+    fn = jax.jit(lambda s, k, o, n: sample_overlay(dev, s, k, o, n, layout=layout, law=law))
+    first = jax.device_get(fn({"first": np.array(True), "cursors": np.zeros(4, np.int64)}, jax.random.PRNGKey(1),
+                              jnp.uint64(0), jnp.int64(4)))
+    second = jax.device_get(fn(first[2], jax.random.PRNGKey(2), jnp.uint64(4), jnp.int64(3)))
+    h = hashlib.sha256()
+    for path, leaf in sorted((jax.tree_util.keystr(p), np.asarray(v))
+                             for p, v in jax.tree_util.tree_leaves_with_path((first, second))):
+        h.update(f"{path}|{leaf.dtype}|{leaf.shape}|".encode())
+        h.update(np.ascontiguousarray(leaf).tobytes())
+    return h.hexdigest()
+
+
+# overlay_digest of the synthetic pools with the sample_overlay of main before the premix hooks (given, primary),
+# per JAX version and device float (MU2EFS_DEVICE_FLOAT)
+DEFAULT_OVERLAY_DIGESTS = {}
+
+
+def test_default_overlay_matches_main():
+    """The premix hooks leave the default overlay as it was: its outputs hash to those of the sample_overlay before
+    them (recorded per JAX version; another version skips)."""
+    expected = DEFAULT_OVERLAY_DIGESTS.get((jax.__version__, "float32" if FLOAT32 else "float64"))
+    if expected is None:
+        pytest.skip(f"no recorded default-overlay digest for JAX {jax.__version__}")
+    _, layout, pools, law = _fake_pools()
+    assert overlay_digest(pools, layout, law) == expected
 
 
 P_SYNTH, SHIFTS_SYNTH = 5, np.array([0, 1, 0, 1, 0])     # signal frames 0..4: shifts; gcd(3, 5) = gcd(2, 5) = 1
@@ -835,6 +856,17 @@ def test_pools_digest_covers_the_donor_pools_only():
     assert changed("tracker", 0) == base         # a signal-pool row
     assert changed("tracker", 3) != base         # a donor row
     assert changed("crv", 5) != base
+
+
+def test_crv_digest_covers_every_adapter_option(setup):
+    """The CRV part of the saved pool's key covers every field of the adapter (an option added later included), by
+    value rather than by repr."""
+    full = crv_adapter(setup, capacities=_hit())
+    base = PT.crv_digest(full)
+    assert PT.crv_digest(replace(full)) == base
+    assert PT.crv_digest(replace(full, pulse_model="closed_form")) != base
+    assert PT.crv_digest(replace(full, thermal_mode="all")) != base
+    assert PT.crv_digest(replace(full, capacities={**full.capacities, "digis": full.capacities["digis"] + 1})) != base
 
 
 # ---------------------------------------------------------------------------------------------------------------

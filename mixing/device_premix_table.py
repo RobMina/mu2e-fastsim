@@ -22,8 +22,10 @@ the same pool. A shared pool repeats each background event over the whole produc
 CONFIG.json is a `mixing.device_bench` configuration whose capacity file has a premix block (its `out` is not used).
 """
 import argparse
+import dataclasses
 import json
 import os
+from collections.abc import Mapping
 from math import gcd
 from pathlib import Path
 
@@ -32,7 +34,7 @@ from hepsimlib.library.hashing import content_hash, digest
 
 from .device_reuse_table import SHIFT_TOLERANCE, conditions_digest
 
-VERSION = 2                     # bump when the pool's content, layout or key changes
+VERSION = 3                     # bump when the pool's content, layout or key changes
 SCALARS = ("shifts", "events_per_shift", "length", "margin", "pairs", "reco_pbtime")
 
 
@@ -65,14 +67,30 @@ def _flatten(obj, prefix, out):
     return out
 
 
+def _canonical(value):
+    """A JSON form of a configuration value that does not depend on repr formatting: dataclasses and named tuples by
+    field, mappings by sorted key, sequences and arrays as lists, numpy scalars as Python ones."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _canonical(getattr(value, f.name)) for f in dataclasses.fields(value)}
+    if isinstance(value, tuple) and hasattr(value, "_asdict"):
+        return {k: _canonical(v) for k, v in value._asdict().items()}
+    if isinstance(value, Mapping):
+        return {str(k): _canonical(value[k]) for k in sorted(value, key=str)}
+    if isinstance(value, (list, tuple)):
+        return [_canonical(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return {"dtype": str(value.dtype), "values": value.tolist()}
+    if isinstance(value, np.generic):
+        return value.item()
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    raise TypeError(f"no canonical form for a {type(value).__name__} in the CRV adapter's configuration")
+
+
 def crv_digest(crv):
-    """sha256 of the CRV adapter: its assets by content, its configuration and capacities as text."""
-    config = {name: repr(getattr(crv, name)) for name in ("cfg", "wcfg", "pcfg", "fcfg", "blocks", "table_static",
-                                                          "coincidence_static", "waveform", "digi_mode", "pulse_mode",
-                                                          "thermal_mode", "coinc_tiers", "cluster_fields",
-                                                          "photon_blocks", "binomial", "substep_blocks")}
-    config["capacities"] = {k: (list(v) if isinstance(v, tuple) else v) for k, v in dict(crv.capacities).items()}
-    config.update(nbars=int(crv.nbars), nfeb=int(crv.nfeb), pmap_ncol=int(crv.pmap_ncol))
+    """sha256 of the CRV adapter: its assets by content and every other field of the adapter (configuration, options,
+    capacities, sizes) in a canonical form, so an option added to the adapter is in the key without a change here."""
+    config = {f.name: _canonical(getattr(crv, f.name)) for f in dataclasses.fields(crv) if f.name != "assets"}
     return digest({"config": config, "assets": content_hash(_flatten(crv.assets, "crv", {}))}, length=None)
 
 
