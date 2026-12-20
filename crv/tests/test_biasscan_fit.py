@@ -26,7 +26,40 @@ def fits():
     pytest.importorskip("hepsimlib.fit.batched")
     pytest.importorskip("hepsimlib.likelihood.spectra")
     h = _spectra(np.random.default_rng(11), TRUTH)
-    return h, {dt: F.fit_area_spectra(h, B.AREA_EDGES, dt) for dt in ("float64", "float32")}
+    return h, {dt: F.fit_area_spectra(h, B.AREA_EDGES, dt, tail=False) for dt in ("float64", "float32")}
+
+
+def _has_tail():
+    import inspect
+    from hepsimlib.likelihood.spectra import spe_spectrum
+    return "p_delayed" in inspect.signature(spe_spectrum).parameters
+
+
+TAIL_TRUTH = np.array([[60000, 560.0, 5.0, 45.0, 25.0, 0.10, 0.20, 0.30],
+                       [80000, 480.0, -8.0, 40.0, 20.0, 0.20, 0.30, 0.25],
+                       [70000, 620.0, 0.0, 50.0, 30.0, 0.15, 0.10, 0.50]])
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_tail_fit_recovers_lam_and_tail_free_fit_is_biased(dtype):
+    pytest.importorskip("jax")
+    pytest.importorskip("hepsimlib.fit.batched")
+    pytest.importorskip("hepsimlib.likelihood.spectra")
+    if not _has_tail():
+        pytest.skip("pinned hep-simlib has no delayed-charge tail in spe_spectrum")
+    from hepsimlib.likelihood.spectra import spe_spectrum
+    mu = np.stack([spe_spectrum(B.AREA_EDGES, *t[:6], p_delayed=t[6], tail_scale=t[7]) for t in TAIL_TRUTH])
+    h = np.random.default_rng(21).poisson(mu).astype(np.int64)
+    r = F.fit_area_spectra(h, B.AREA_EDGES, dtype, tail=True)
+    assert r["fitted"].all() and r["hess_ok"].all()
+    for i in (1, 5, 6):                                   # gain, cross-talk, tail fraction
+        pull = (r["params"][:, i] - TAIL_TRUTH[:, i]) / r["errors"][:, i]
+        assert np.all(np.abs(pull) < 5), (F.PNAMES[i], pull)
+    assert np.all(r["chi2"] / r["ndf"] < 2.0)
+    r0 = F.fit_area_spectra(h, B.AREA_EDGES, dtype, tail=False)
+    bias = (r0["params"][:, 5] - TAIL_TRUTH[:, 5]) / r["errors"][:, 5]
+    assert np.all(bias > 0) and np.median(bias) > 5, bias                         # lam absorbs the continuum
+    assert np.median(r0["chi2"] / r0["ndf"]) > 2.0
 
 
 def test_spectrum_fit_recovers_truth(fits):

@@ -35,7 +35,8 @@ import numpy as np
 
 from crvfastsim.objective import biasscan as B
 
-PNAMES = ("n", "gain", "q0", "s0", "s1", "lam")
+PNAMES = ("n", "gain", "q0", "s0", "s1", "lam", "p_tail", "tail_scale")
+PNAMES_NOTAIL = PNAMES[:6]
 SAMPLE_NS = 12.5
 
 
@@ -124,11 +125,14 @@ def delay_slope_rate(d, delay_lo=125.0):
 
 # ---------------------------------------------------------------- stage 1: batched spectrum fit (JAX)
 def fit_area_spectra(hist, edges, dtype="float64", lo_frac=0.6, n_pe_hi=4.5, lm_iterations=80, gn_iterations=8,
-                     min_entries=2000, n_max=12):
+                     min_entries=2000, n_max=12, tail=True):
     """Fit every row of ``hist`` [K, n_bins] (area histograms, shared ``edges``) with the Borel spectrum.
 
-    Returns a dict: ``params`` [K, 6] (:data:`PNAMES`), ``errors`` [K, 6], ``chi2``, ``ndf``, ``converged``,
-    ``hess_ok``, ``fitted`` (enough entries in the window) and ``window`` [K, 2]."""
+    ``tail`` adds the delayed-charge tail of ``spe_spectrum`` (``p_tail``: fraction of pulses with a delayed
+    avalanche partly inside the integration; ``tail_scale``: mean charge fraction it adds, in cells, before the
+    truncation at one cell). Returns a dict: ``params`` [K, P] (:data:`PNAMES`, or :data:`PNAMES_NOTAIL` without the
+    tail), ``errors`` [K, P], ``chi2``, ``ndf``, ``converged``, ``hess_ok``, ``fitted`` (enough entries in the
+    window) and ``window`` [K, 2]."""
     import jax
     import jax.numpy as jnp
     from hepsimlib.fit.batched import bounded_lm_jax
@@ -149,10 +153,18 @@ def fit_area_spectra(hist, edges, dtype="float64", lo_frac=0.6, n_pe_hi=4.5, lm_
     lo = np.stack([0.3 * tot, 0.5 * g0, -0.4 * g0, 0.005 * g0, 0.0 * g0, np.zeros(K)], -1)
     hi = np.stack([3.0 * tot + 10, 1.6 * g0, 0.4 * g0, 0.5 * g0, 0.5 * g0, np.full(K, 0.6)], -1)
     lo[:, 4] = 1e-4 * g0                                              # s1 > 0 (sine map needs hi > lo)
+    if tail:
+        p0 = np.concatenate([p0, np.tile([0.05, 0.3], (K, 1))], -1)
+        lo = np.concatenate([lo, np.tile([0.0, 0.02], (K, 1))], -1)
+        hi = np.concatenate([hi, np.tile([0.6, 3.0], (K, 1))], -1)
+    npar = p0.shape[1]
     e_j = jnp.asarray(edges, dt)
     data = jnp.asarray(h, dt)
 
     def mu_row(p):
+        if tail:
+            return spe_spectrum(e_j, p[0], p[1], p[2], p[3], p[4], p[5], n_max=n_max, p_delayed=p[6],
+                                tail_scale=p[7])
         return spe_spectrum(e_j, p[0], p[1], p[2], p[3], p[4], p[5], n_max=n_max)
 
     jac_row = jax.jacfwd(mu_row)
@@ -173,13 +185,13 @@ def fit_area_spectra(hist, edges, dtype="float64", lo_frac=0.6, n_pe_hi=4.5, lm_
     res = run(res.params, w2)
     J = jax.vmap(jac_row)(res.params) * w2[..., None]
     JTJ = np.asarray(jnp.einsum("kni,knj->kij", J, J), np.float64)
-    err = np.full((K, 6), np.nan)
+    err = np.full((K, npar), np.nan)
     for k in range(K):
         try:
             err[k] = np.sqrt(np.clip(np.diag(np.linalg.inv(JTJ[k])), 0, None))
         except np.linalg.LinAlgError:
             pass
-    ndf = mask.sum(-1) - 6
+    ndf = mask.sum(-1) - npar
     return {"params": np.asarray(res.params, np.float64), "errors": err, "chi2": np.asarray(res.chi2, np.float64),
             "ndf": ndf, "converged": np.asarray(res.converged), "hess_ok": np.asarray(res.hess_ok),
             "fitted": fitted, "window": np.stack([lo_frac * g0, n_pe_hi * g0], -1)}
@@ -190,6 +202,7 @@ def stage1(reduced, dtype="float64", **kw):
     rows = defaultdict(list)
     for run, d in merge_by_run(reduced).items():
         f = fit_area_spectra(d["area0"], d["area_edges"], dtype, **kw)
+        names = PNAMES if f["params"].shape[1] == len(PNAMES) else PNAMES_NOTAIL
         rate, rate_err, L = dark_rate(d)
         draw, dcorr, derr = delayed_fraction(d, rate)
         srate, srate_err = delay_slope_rate(d)
@@ -201,7 +214,7 @@ def stage1(reduced, dtype="float64", **kw):
                 "p_delayed_raw": draw, "p_delayed": dcorr, "p_delayed_err": derr,
                 "chi2": f["chi2"], "ndf": f["ndf"], "converged": f["converged"], "hess_ok": f["hess_ok"],
                 "fitted": f["fitted"], "win_lo": f["window"][:, 0], "win_hi": f["window"][:, 1]}
-        for i, p in enumerate(PNAMES):
+        for i, p in enumerate(names):
             cols[p] = f["params"][:, i]
             cols[p + "_err"] = f["errors"][:, i]
         for k, v in cols.items():
@@ -367,11 +380,11 @@ def stage2_free_bias(t, nominal, chi2_max=5.0, min_runs=3, require_converged=Tru
             "channels": out_ch, "units": "bias DAC (scale and offset fixed by the nominal list)"}
 
 
-def compare(a, b, keys=("gain", "lam", "q0", "s0", "s1")):
+def compare(a, b, keys=("gain", "lam", "q0", "s0", "s1", "p_tail", "tail_scale")):
     """float32 vs float64 agreement of two stage-1 tables on the same rows: max |a - b| / err per parameter."""
     s = a["fitted"] & b["fitted"] & a["converged"] & b["converged"]
     out = {}
-    for k in keys:
+    for k in (k for k in keys if k in a and k in b):
         e = np.maximum(a[k + "_err"][s], 1e-30)
         z = np.abs(a[k][s] - b[k][s]) / e
         out[k] = {"max_pull": float(np.nanmax(z)) if z.size else None,
@@ -393,6 +406,7 @@ def main(argv=None):
     s1.add_argument("--dtype", default="float64", choices=("float32", "float64"))
     s1.add_argument("--lo-frac", type=float, default=0.6)
     s1.add_argument("--n-pe-hi", type=float, default=4.5)
+    s1.add_argument("--no-tail", action="store_true", help="Borel + Gaussian only (no delayed-charge tail)")
     s2 = sub.add_parser("stage2")
     s2.add_argument("out")
     s2.add_argument("inputs", nargs="+")
@@ -409,7 +423,8 @@ def main(argv=None):
     c.add_argument("b")
     a = ap.parse_args(argv)
     if a.cmd == "stage1":
-        t = stage1([B.load(p) for p in a.inputs], a.dtype, lo_frac=a.lo_frac, n_pe_hi=a.n_pe_hi)
+        t = stage1([B.load(p) for p in a.inputs], a.dtype, lo_frac=a.lo_frac, n_pe_hi=a.n_pe_hi,
+                   tail=not a.no_tail)
         _save(a.out, t)
         ok = t["fitted"] & t["converged"]
         print(f"{len(t['run'])} rows, {int(t['fitted'].sum())} fitted, {int(ok.sum())} converged, "

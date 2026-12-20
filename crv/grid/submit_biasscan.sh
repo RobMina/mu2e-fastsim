@@ -8,6 +8,8 @@
 #       FASTSIM_CPU_SIF (image), FIT_CODE (tgz of mu2e-fastsim core+crv, hep-simlib and the fastsim deps, as the
 #       FermiGrid route ships them) and NOMINAL (CSV run,bias_dac: the step list that fixes the bias gauge)
 #       FIT_LIFE (default 2h) is a hard lifetime per fit job: no auto-release, so the job count x FIT_LIFE bounds the cost
+#       FIT_NGROUPS (default 1) splits stage 1 by run into that many jobs per dtype; FIT_TEST_RUNS="r1 r2" submits one
+#       group of those runs; FIT_DTYPES (default "float64 float32"); FIT_ARGS extra stage-1 options (e.g. --no-tail)
 # test = the first TEST_EVENTS events of each TEST_RUNS file (ntuples kept); campaign = every file of the manifest in
 # shards of SHARD_EVENTS events (one job per shard). Outputs in $CRVFS_PNFS/biasscan_<TAG>/: red_*.npz, calib_*.txt,
 # logs/; merge with `python biasscan.py merge`.
@@ -70,9 +72,23 @@ if [ "$STEP" = fit ]; then
        --need-storage-modify="$TOKEN_DIR" -e OUTDIR="$OUTDIR" -e INDIR="$OUTDIR"
        -e IMAGE_PNFS="${PN[image]}" -e IMAGE_SHA="${SHA[image]}" -e CODE_PNFS="${PN[fitcode]}" -e CODE_SHA="${SHA[fitcode]}"
        -e NOMINAL_PNFS="${PN[nominal]}" -e NOMINAL_SHA="${SHA[nominal]}")
-  for dt in float64 float32; do
-    printf '%q ' "${CMD[@]}" -e DTYPE=$dt "file://$HERE/grid_biasscan_fit.sh"; echo
-    [ "$GO" = --submit ] && "${CMD[@]}" -e DTYPE=$dt "file://$HERE/grid_biasscan_fit.sh" 2>&1 | tee -a "$PWD/submit_biasscan_${TAG}_fit.log"
+  # FIT_NGROUPS > 1 splits stage 1 by run (round-robin over the run list, so every group spans the scan) into one
+  # job per group and dtype; FIT_TEST_RUNS (space-separated) instead submits one group of just those runs.
+  NG=${FIT_NGROUPS:-1}; GROUPS_SPEC=""
+  if [ -n "${FIT_TEST_RUNS:-}" ]; then
+    NG=1; GROUPS_SPEC=$(echo "$FIT_TEST_RUNS" | tr ' ' ',')
+  elif [ "$NG" -gt 1 ]; then
+    GROUPS_SPEC=$(grep -E '^[0-9]' "$RUNS" | awk -v n="$NG" '{g[(NR-1)%n]=g[(NR-1)%n] (g[(NR-1)%n]==""?"":",") $1}
+      END{for(i=0;i<n;i++) printf "%s%s", (i?":":""), g[i]}')
+  fi
+  GENV=(); [ -n "$GROUPS_SPEC" ] && GENV=(-e FIT_GROUPS="$GROUPS_SPEC")
+  [ -n "${FIT_ARGS:-}" ] && GENV+=(-e FIT_ARGS="$FIT_ARGS")
+  echo "fit: $NG group(s) x dtypes ${FIT_DTYPES:-float64 float32}, lifetime ${FIT_LIFE:-2h} each${GROUPS_SPEC:+, groups $GROUPS_SPEC}"
+  for dt in ${FIT_DTYPES:-float64 float32}; do
+    J=("${CMD[@]}"); J[2]=$NG                                   # -N <groups>
+    printf '%q ' "${J[@]}" "${GENV[@]}" -e DTYPE=$dt "file://$HERE/grid_biasscan_fit.sh"; echo
+    [ "$GO" = --submit ] && "${J[@]}" "${GENV[@]}" -e DTYPE=$dt "file://$HERE/grid_biasscan_fit.sh" 2>&1 \
+      | tee -a "$PWD/submit_biasscan_${TAG}_fit.log"
   done
   [ "$GO" = --submit ] || echo "(dry run: nothing staged or submitted)"
   exit 0
