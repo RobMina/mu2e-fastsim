@@ -135,3 +135,25 @@ def test_stage2_free_bias_finds_repeated_step():
     fit = {x["run"]: x["bias_fit_dac"] for x in res["runs"]}
     assert abs(fit[8] - fit[3]) < 2.0                       # the data say run 8 repeats run 3
     assert max(abs(x["residual_dac"]) for x in res["runs"]) > 50
+
+
+def test_stage2_free_bias_survives_missing_high_bias_rows():
+    """Rows missing at high bias for most channels (as when spectrum fits fail there) must not collapse the run scale."""
+    rng = np.random.default_rng(11)
+    true_v = {r: 2666.0 + 8.0 * r for r in range(21)}
+    rows = {k: [] for k in ("run", "channel", "roc", "feb", "febch", "gain", "gain_err", "chi2", "ndf")}
+    for ch in range(64):
+        vbd, sl = 2580.0 + rng.normal(0, 8), 2.0 + rng.normal(0, 0.1)
+        for r, V in true_v.items():
+            if r > 10 and ch >= 8:                           # only 8 channels keep their high-bias rows
+                continue
+            for k, v in dict(run=r, channel=ch, roc=1, feb=1, febch=ch, gain=sl * (V - vbd) + rng.normal(0, 0.3),
+                             gain_err=0.3 * (1 + rng.random()), chi2=50.0, ndf=50).items():
+                rows[k].append(v)
+    t = {k: np.asarray(v) for k, v in rows.items()}
+    t["fitted"] = t["converged"] = np.ones(len(t["run"]), bool)
+    res = F.stage2_free_bias(t, true_v)
+    assert res["gauge"]["rms_residual_dac"] < 1.0
+    assert len(res["channels"]) == 64
+    vbd_fit = np.array([c["v_bd_dac"] for c in res["channels"]])
+    assert np.all(np.abs(vbd_fit - 2580.0) < 40)

@@ -52,7 +52,7 @@ TV=(); [ -x /usr/bin/time ] && TV=(/usr/bin/time -v -o "out/time_stage1.txt")
 M=crvfastsim.objective.biasscan_fit
 "${TV[@]}" "${B[@]}" python3 -m $M stage1 "out/stage1_$DTYPE.npz" in/red_*.npz --dtype "$DTYPE" 2>&1 | tee out/stage1.log
 [ "${PIPESTATUS[0]}" -eq 0 ] && [ -s "out/stage1_$DTYPE.npz" ] || exit 7
-"${B[@]}" python3 -m $M stage2free "out/stage2free_$DTYPE.json" "out/stage1_$DTYPE.npz" --nominal in/nominal.csv \
+"${B[@]}" python3 -m $M stage2free "out/stage2free_$DTYPE.json" "out/stage1_$DTYPE.npz" --nominal in/nominal.csv --all-fitted --chi2-max 1e9 \
   2>&1 | tee out/stage2.log
 ifdh cp "out/stage1_$DTYPE.npz" "$OUTDIR/stage1_$DTYPE.npz" || { echo "copy-out failed"; exit 8; }
 [ -s "out/stage2free_$DTYPE.json" ] && ifdh cp "out/stage2free_$DTYPE.json" "$OUTDIR/stage2free_$DTYPE.json"
