@@ -133,6 +133,14 @@ the device step once that is under about 0.35 s per batch of 256. W + 1 batches'
 
 Per-batch metrics then report `wait_transfer_and_write_s` instead of separate device and transfer times.
 
+`"device_pipeline_processes": P` (bench configuration; default 0) writes each collected batch in one of P spawned
+writer processes (`mixing.device_writer`) instead of the collecting thread, so the host share (compaction, receipt,
+ROOT serialization) leaves the dispatching interpreter. The batch's host arrays go to the writer in one shared-memory
+block, each batch's device-to-host copy starts at dispatch, the valid rows are taken by slicing when they come first,
+and a batch with every row valid is not copied again. The files are those of the serial loop. With the device step
+under about 30 ms per batch (the premixed pool with the signal library at batch 1,024), full-digi ROOT output needs
+P = 6-7 and 8 host cores to keep up; with fewer the run is host-bound.
+
 ## Device-side loops (core `MU2EFS_DEVICE_LOOPS`, on for this workflow)
 
 The batch step runs many short device loops (tracker electronics crossings and saturation, CRV SiPM and pulse
@@ -224,7 +232,8 @@ version 2. Not validated against stock yet; its sizes are first estimates.
     uses time differences only, so the copy equals the recompute to rounding. It needs a pool saved with its
     coincidences (table version 2).
 - **Receipt** version 3 adds `pool_shift`, `pool_index` and `donor_start` per event; intensity and multiplicities
-  are the pool event's. The compact receipt keeps them (the donors follow from `donor_start` and the counts).
+  are the pool event's, and the stream selections carry no `initial_cursor` / `next_cursor` (the replay neither reads
+  nor moves the donor cursors). The compact receipt keeps them (the donors follow from `donor_start` and the counts).
 - **Overflow flags** (each rejects the batch): `response/tracker/premix/{touched_straws,copy_rows}`,
   `response/tracker/premix/compute/<flag>`, `response/crv/premix/crv_copy/{digis,pulses}`,
   `response/crv/premix/crv_compute/<flag>`, the usual coincidence flags and, with `"copy_if_untouched"`,
@@ -237,7 +246,26 @@ version 2. Not validated against stock yet; its sizes are first estimates.
 - **Before sizing**, measure the touched demand on the default path: `premix_census: true` in a bench configuration
   (or `python3 -m mixing.device_premix census CONFIG OUT.npz`) writes per signal frame the primary straws, primary
   read-all straws and touched FEBs, and per donor frame the read-all straws.
-- **Device memory**: about 34 KB per pool event (tracker digis about 30 KB), 1.7 GB for 5 x 10,000 events.
+- **Device memory**: about 34 KB per pool event (tracker digis about 30 KB), 1.7 GB for 5 x 10,000 events. The
+  pool's integer tracker columns are stored narrow (event and straw ids and TDCs as int32, TOT as int16, ADC samples
+  as int16; range-checked, cast back on every read, so exact); the analog times and dead-time clocks keep their
+  floats, so the copied digis' window and dead time are exact. The build itself peaks far higher: a batch-2,048 build
+  did not fit in 80 GB.
+- **Signal library** (`"signal": "library"`, opt-in, an approximation; default `"compute"`). At setup each signal
+  frame's primary is digitised alone, once, with the exact tracker as the pool is (digital dead time off, window
+  widened by the ROC-jitter margin, at the frame's own `mc_pbtime` and length; RNG domain of its own). Per batch the
+  event's library digis and its pool event's digis are merged: each takes the event's ROC jitter in place of its
+  own, then the event's window and the digital dead time run over the union of both sources on each straw. No
+  tracker digitisation is left per batch. Cost: a straw hit by both the primary and the background keeps the earlier
+  of the two digis (dead time) instead of the digi of the summed waveform. `library_rows` is the library digis
+  copied per batch (overflow flag `response/tracker/premix/library_rows`); the library holds about 31 digis per
+  signal frame. Measured on one 80 GB A100 (same job; three warm passes, median), at batch 512 +8 % events/s in
+  float32 and +10 % in float64 over the premixed pool alone, and at batch 1,024 with 6-7 writer processes and 8
+  cores 10,100-11,800 events/s with full-digi ROOT output (lz4) in both dtypes, about 1,000-1,160 times one stock
+  core (98.2 ms per event). Fidelity on the held-out subrun (2,720 events, three pileup realizations, chi2/ndf
+  against stock; floor = stock reseeded): digi totals within the floor (ratio 0.986-1.005); ADC peak index 19-44
+  (floor 7-11), ADC sample shape 144-242 (floor 128-151), TDC1-TDC0 76-156 (floor 75-89) in one or more
+  realizations.
 
 ## Reproducible synthetic integration
 

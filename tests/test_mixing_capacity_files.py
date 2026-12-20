@@ -118,7 +118,8 @@ def test_capacity_file_contract(path):
                      "run1a_mix1bb_batch256_neutrals.json", "run1a_mix1bb_batch256_allreuse.json",  # counters (and
                      "run1a_mix1bb_batch512.json", "run1a_mix1bb_batch1024.json",       # the opt-in files)
                      "run1a_mix1bb_batch256_premix.json", "run1a_mix1bb_batch512_premix.json",
-                     "run1a_mix1bb_batch1024_premix.json"):
+                     "run1a_mix1bb_batch1024_premix.json", "run1a_mix1bb_batch512_premix_library.json",
+                     "run1a_mix1bb_batch1024_premix_library.json"):
         expected["thermal_counters"] = "hit"
     assert options == expected
 
@@ -150,3 +151,18 @@ def test_batch256_premix_is_the_default_without_reuse_plus_premix():
     assert premix == default
     assert block["events_per_shift"] == 10000 and "measured" in block["sizing"]
     assert block["coincidences"] == "recompute" and block["readall"] == "compute"
+
+
+@pytest.mark.parametrize("batch", [512, 1024])
+def test_premix_library_files_are_the_premix_files_with_the_signal_library(batch):
+    """The opt-in signal-library files are the premix files with copied coincidences, the signal library and its row
+    capacity (about 1.5 times the batch's measured library digis, 32 per event); every other buffer is unchanged."""
+    folder = FILES[0].parent
+    premix = json.loads((folder / f"run1a_mix1bb_batch{batch}_premix.json").read_text())
+    library = json.loads((folder / f"run1a_mix1bb_batch{batch}_premix_library.json").read_text())
+    a, b = premix["response"].pop("premix"), library["response"].pop("premix")
+    assert library == premix
+    assert b.pop("signal") == "library" and b.pop("coincidences") == "copy_if_untouched"
+    assert 1.4 * 32 * batch <= b.pop("library_rows") <= 1.6 * 32 * batch
+    assert b.pop("sizing").startswith(a.pop("sizing")) and a.pop("coincidences") == "recompute"
+    assert a == b
