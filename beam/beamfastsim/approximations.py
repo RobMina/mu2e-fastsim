@@ -77,6 +77,17 @@ _TRACKER = (
         stock="Geant4 tracker steps; the transported rows are the closer model (the library is built from them)",
         switch="DeviceChain(nrow_library=); bench entry cetracker:bench_run (not the cetracker CLI, which writes steps)"),
     Approximation(
+        "tracker_hits", "tracker digis and the response layer's rows per track: from the tracker transport, albedo "
+        "and digitiser (default), or drawn whole from the nearest training track of the default chain "
+        "(trkfastsim.digi.hitlib: (|p|, tan dip) cell, helix metric, the tracker's rotational symmetry and the "
+        "entry-time difference move the donor's digis; no tracker steps). No library is shipped yet: the level "
+        "takes DeviceChain(hit_library=path)",
+        levels=("transported", "library"), default="transported", sets={"library": {"hit_library": "default"}},
+        fidelity="transported", alternative=NONE,
+        stock="Geant4 tracker steps and the stock digitiser; the transported digis are the closer model (the library "
+              "is built from them)",
+        switch="DeviceChain(hit_library=); bench entry cetracker:bench_run with chain kwargs (not the cetracker CLI)"),
+    Approximation(
         "eloss_poisson_rounds", "device tracker: Poisson rounds of the Urban energy-loss sampler: 32 (default; "
         "about 1e-10 per sample) or 16 (the first 16 rounds draw the same; a count is capped at 16, about 3.7e-3 "
         "per Poisson count, three per sample, at the largest mean, 8): 3-12 % less W2-W4 time on a CPU core",
