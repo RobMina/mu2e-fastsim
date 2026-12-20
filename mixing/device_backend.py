@@ -324,7 +324,9 @@ def _rows(table, events):
     mask = np.asarray(table["mask"])
     if mask.ndim != 1 or mask.dtype.kind != "b":
         raise ValueError("output mask must be a boolean vector")
-    rows = {name: np.asarray(values)[mask] for name, values in table.items() if name != "mask"}
+    full = bool(mask.all())     # e.g. compacted by mixing.device_writer: the rows as they are, no copy
+    rows = {name: (np.asarray(values) if full else np.asarray(values)[mask]) for name, values in table.items()
+            if name != "mask"}
     ev = rows["ev"]
     if ev.dtype.kind not in "iu" or np.any(ev < 0) or np.any(ev >= events):
         raise ValueError("output event index outside requested census")
