@@ -7,6 +7,7 @@
 #   submit_biasscan.sh fit [--submit]               two fit jobs (float64, float32) over the campaign outputs; needs
 #       FASTSIM_CPU_SIF (image), FIT_CODE (tgz of mu2e-fastsim core+crv, hep-simlib and the fastsim deps, as the
 #       FermiGrid route ships them) and NOMINAL (CSV run,bias_dac: the step list that fixes the bias gauge)
+#       FIT_LIFE (default 2h) is a hard lifetime per fit job: no auto-release, so the job count x FIT_LIFE bounds the cost
 # test = the first TEST_EVENTS events of each TEST_RUNS file (ntuples kept); campaign = every file of the manifest in
 # shards of SHARD_EVENTS events (one job per shard). Outputs in $CRVFS_PNFS/biasscan_<TAG>/: red_*.npz, calib_*.txt,
 # logs/; merge with `python biasscan.py merge`.
@@ -65,7 +66,7 @@ if [ "$STEP" = fit ]; then
   stage image "${FASTSIM_CPU_SIF:?set FASTSIM_CPU_SIF}"; stage fitcode "${FIT_CODE:?set FIT_CODE}"
   stage nominal "${NOMINAL:?set NOMINAL}"
   CMD=(jobsub_submit -N 1 -G mu2e --role=Analysis --resource-provides=usage_model=DEDICATED,OPPORTUNISTIC
-       --lines='+FERMIHTC_AutoRelease=True' --cpu=1 --memory="${FIT_MEM:-8000MB}" --disk=8GB --expected-lifetime=4h
+       --cpu=1 --memory="${FIT_MEM:-8000MB}" --disk=8GB --expected-lifetime="${FIT_LIFE:-2h}"
        --need-storage-modify="$TOKEN_DIR" -e OUTDIR="$OUTDIR" -e INDIR="$OUTDIR"
        -e IMAGE_PNFS="${PN[image]}" -e IMAGE_SHA="${SHA[image]}" -e CODE_PNFS="${PN[fitcode]}" -e CODE_SHA="${SHA[fitcode]}"
        -e NOMINAL_PNFS="${PN[nominal]}" -e NOMINAL_SHA="${SHA[nominal]}")
