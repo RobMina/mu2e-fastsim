@@ -67,7 +67,8 @@ def test_mixing_stream_benchmark_records_the_approximations(monkeypatch, tmp_pat
     argv += ["--events", "1", "--batch-events", "1", "--max-selected-rows", "1", "--approx-preset", "fidelity"]
     S.main(argv)
     rec = seen["args"].approximations
-    assert rec["workflow"] == "W6" and rec["preset"] == "fidelity" and rec["levels"] == {}
+    assert rec["workflow"] == "W6" and rec["preset"] == "fidelity"
+    assert rec["levels"] == {a.name: a.level_for("fidelity") for a in A.load("mixing").approximations}
     assert rec["fixed"] == sorted(A.load("mixing").fixed)
     with pytest.raises(SystemExit):
         S.main(argv + ["--approx", "finite_donor_pools=off"])
