@@ -135,6 +135,13 @@ def test_build_layout_and_manifest(lib, tmp_path):
     assert any(a["name"] == "pitch transfer" for a in m2["assumptions"])
     assert any(a["name"] == "mirror edge in pitch" for a in m2["assumptions"])
     assert {"z0", "uz0", "T0"} <= {o["name"] for o in m1["outputs"]} and {"z0", "uz0", "T0"} <= set(t2)
+    assert "ds_row" in {o["name"] for o in m1["outputs"]}
+    assert any(a["name"] == "far stage-2 continuation" for a in m2["assumptions"])
+    # each record's own stage-2 row: the exits in record order
+    ex = t1["exited"]
+    assert (t1["ds_row"][~ex] == -1).all()
+    np.testing.assert_array_equal(t1["ds_row"][ex], np.arange(ex.sum()))
+    np.testing.assert_allclose(t2["T0"][t1["ds_row"][ex]], t1["T0"][ex] + t1["dT"][ex], rtol=1e-12)
 
 
 @pytest.mark.parametrize("which", ("lib", "ce_lib"))
@@ -259,6 +266,60 @@ def test_transit_places_the_donor_time_at_the_query_start():
     np.testing.assert_allclose(EL._transit(np, dt_d, Td, zd, uz, Td, zq, -uz), dt_d, rtol=1e-12)   # opposite
     slow = np.full(3, 0.5 * EL.UZ_MIN)
     np.testing.assert_allclose(EL._transit(np, dt_d, Td, zd, slow, Td, zq, slow), dt_d, rtol=1e-12)
+
+
+@pytest.mark.parametrize("backend", ("numpy", "jax"))
+def test_entry_row_continues_the_stage1_donor_only_when_far_and_entering(backend):
+    """The entry state's row: the drawn one at levels other than 1; at level 1 the stage-1 donor's own stage-2 row
+    where that path exists, reaches the plane and leaves the query energy above zero."""
+    if backend == "jax":
+        jax = pytest.importorskip("jax")
+        jax.config.update("jax_enable_x64", True)
+        import jax.numpy as xp
+    else:
+        xp = np
+    t1 = dict(ds_row=xp.asarray([0, -1, 1, 2]))
+    t2 = dict(has_entry=xp.asarray([True, False, True]), dT=xp.asarray([-1.0, -1.0, -5.0]))
+    r1 = xp.asarray([0, 0, 1, 2, 3, 3])
+    l2 = xp.asarray([0, 1, 1, 1, 1, 1])
+    Te = xp.asarray([10.0, 10.0, 10.0, 10.0, 3.0, 10.0])
+    got = EL._entry_row(xp, t1, t2, r1, xp.full(6, 1), l2, Te)
+    # level 0 | own path | stage-1 donor did not exit | own path does not enter | energy runs out | own path
+    np.testing.assert_array_equal(np.asarray(got), [1, 0, 1, 1, 1, 2])
+
+
+@pytest.fixture(scope="module")
+def corr_lib():
+    """The mixed-energy toy with a per-record loss w ~ U(0, 1) MeV in both stages (stage 1 loses 0.2 + w, stage 2
+    0.1 + w): along one training path the two stages' losses are equal, so the total loss is 0.3 + 2w (variance 1/3);
+    two independent donors would give variance 1/6."""
+    rng = np.random.default_rng(21)
+    g = _geom()
+    x, u, T, t = _starts(rng, 60000, g)
+    rec = _toy_record(x, u, T, t)
+    w = rng.uniform(size=len(T))
+    rec["env_T"] = T - 0.2 - w
+    rec["T1"] = rec["env_T"] - 0.1 - w
+    t1, t2 = EL.build([rec], g, "toy-maps", storage=np.float64)
+    return g, t1, t2
+
+
+@pytest.mark.parametrize("dtype", (np.float32, np.float64))
+def test_far_stage2_draws_keep_the_correlation_of_the_two_stages_losses(corr_lib, tmp_path, dtype):
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    g, t1, t2 = corr_lib
+    L = _loaded(tmp_path, g, t1, t2)
+    x, u, T, t = _starts(np.random.default_rng(22), 6000, g)
+    h = EL.sample_numpy(L, np.random.default_rng(23), x, u, T, t)
+    d = {k: np.asarray(v) for k, v in EL.sample(EL.to_device(L, dtype), jax.random.PRNGKey(2), x, u, T, t).items()}
+    tol = 2e-3 if dtype == np.float32 else 1e-9
+    for out in (h, d):
+        far = (out["level2"] == 1) & out["has_entry"]
+        assert far.sum() > 300
+        loss = T[far] - out["T"][far]
+        assert loss.min() > 0.3 - tol and loss.max() < 2.3 + tol
+        assert np.var(loss) > 0.27                          # 1/3 along own paths; 1/6 from independent donors
 
 
 def test_sparse_cells_take_the_nearest_donor_not_a_uniform_one(lib, tmp_path):
