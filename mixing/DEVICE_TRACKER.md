@@ -254,6 +254,18 @@ About 92 % of the hit straws of a mixed event see steps of one donor frame only.
   float, and refuses a job with another key, a shift it has no copy for, or longer events. A shared table repeats
   each donor frame's setup draws over the whole production, as one job of that size does.
 
+## Electronics approximations (opt-in, record-only levels)
+
+`TRKFASTSIM_APPROX` (read by `trkfastsim.digi.digi_jax` at each electronics kernel call; unset: the exact digitiser)
+takes comma-separated `name=value` items: `volt_window=K` (threshold and peak searches sum only the K latest clusters
+before the earliest query), `sat_rebin=F` (saturation response F times coarser), `table_float=float16|bfloat16`
+(response tables at half precision), `fine_tol=NS` (regula falsi tolerance, exact 0.020 ns) and `fine_iters=N` (at
+most N passes, exact 10). Unknown names and bad values are refused; the exact values (`sat_rebin=1`, `fine_tol=0.020`,
+`fine_iters=10`) are the exact kernel. The kernel cache keys on the levels. `MU2EFS_PULSE_KERNEL=pallas` sums the
+voltages with the `hepsimkernels.device.pulses` Triton kernel (GPU; default `xla`). The W6 approximation record lists
+them as `trk_*` and `pulse_kernel` (`mixing/approximations.py`); measured gains and costs are in
+[../docs/approximations.md](../docs/approximations.md).
+
 ## float32
 
 With `TRKFASTSIM_DEVICE_FLOAT=core` and `MU2EFS_DEVICE_FLOAT=float32` the adapter follows the

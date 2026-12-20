@@ -212,9 +212,30 @@ behaviour and any stock-art route outside the chain's levels:
     with `--jax`, and the runchain timer, which always runs on JAX, refuses it.
   - `below_msc` matters only for run configurations with a below-plane world.
   - The stock-art input for the transport and the secondaries is Geant4 CrvSteps through `--steps-input`.
-- **W6, W8.** These have no switchable approximation yet (the W6 `premix_pool` level is record-only: the capacity
-  file applies it, below). The stock alternatives are the native art mixers (W6) and
-  the stock trigger replay on the same digis (W8).
+- **W6, W8.** W8 has no switchable approximation yet. The W6 levels are record-only: the W6 commands record the
+  selected level, and the switch itself is set where it lives (the `TRKFASTSIM_APPROX` and `MU2EFS_PULSE_KERNEL`
+  environment variables, or the capacity file). The stock alternatives are the native art mixers (W6) and the stock
+  trigger replay on the same digis (W8).
+- **W6 opt-in electronics and CRV pulse levels** (all off by default). Measured on one 80 GB A100 against the W6
+  default (three warm passes of 12,800 events, median; two default runs bracket each wave and differ by up to 11 %
+  in float32, so a gain below that is not resolved):
+  - `trk_table_float` float16 or bfloat16: +16 % events/s in float32, none in float64. Held-out fidelity (subrun
+    1194, float32, against stock): every distribution within the stock reseeding floor.
+  - `trk_volt_window`, `trk_sat_rebin`, `trk_fine_tol`, `trk_fine_iters`: no gain resolved in either dtype (the
+    electronics are not the W6 bottleneck). Their fidelity was measured on the unit test piles only: `volt_window`
+    64 gives identical digis there, 32 moves one crossing by 212 TDC counts, and 16 or less moves crossings by
+    200-650 counts.
+  - `pulse_kernel` pallas: 15 % slower in float32 and 18 % in float64; not a W6 route.
+  - `crv_pulse_model` closed_form: +12 % events/s in float32 and +17 % in float64. The tracker output is identical.
+    CRV cost, paired on the same digis over the held-out subrun (2,720 events): pulses +2.0 % (+28 % in the 2-5 PE
+    bin), PE ratio median 0.992 (68 % in [0.93, 1.04]), pulse time difference 68 % in [-1.0, +0.5] ns, and 2
+    (float32) and 1 (float64) events of 2,720 that lose a coincidence.
+  - On the premixed-pool route none of these adds a resolved gain.
+- **W6 reuse of every donor stream (opt-in file, `reuse_streams` all).** `run1a_mix1bb_batch256_allreuse.json` adds
+  EleBeamFlash to the Neutrals file's reused streams. Gain against the default: +20 % events/s in float32 and +11 %
+  in float64. Fidelity cost (held-out subrun 1194): the EleBeamFlash pool is small, so its frames repeat their setup
+  draws; TOT0/TOT1 chi2/ndf against stock 18.6/16.7 (float32) and 27.6/28.1 (float64), ADC sample shape 217/230,
+  against the stock reseeding floor of 9-21 (TOT) and 128-151 (ADC sample).
 - **W6 device approximations set by the capacity file.** The default Run 1A file
   (`mixing/capacities/run1a_mix1bb_batch256.json`) has two: donor-frame digi reuse for the tracker (`tracker_reuse`,
   [mixing/DEVICE_TRACKER.md](../mixing/DEVICE_TRACKER.md)) and CRV thermal noise only on counters with steps
@@ -234,13 +255,20 @@ behaviour and any stock-art route outside the chain's levels:
   most x1.029; occupancy unchanged at 10^5 events (per-plane chi2/36 0.01-0.02 against the no-reuse file, seed floor
   0.5-0.7). Setup on one CPU core: 24,405 s computed, 189 s loaded. Without `reuse_table` each job computes its own
   table, as before.
-- **W6 premixed background pool (opt-in file, not validated).** `run1a_mix1bb_batch256_premix.json` is the default
+- **W6 premixed background pool (opt-in file).** `run1a_mix1bb_batch256_premix.json` is the default
   file with `tracker_reuse` replaced by a `premix` block (`mixing.device_premix`, saved pool `premix_table`,
   `mixing.device_premix_table`): P background events per time shift are drawn and digitised once at setup, and each
   signal event takes one of them; only the straws and CRV FEBs the primary touches are digitised per batch. Fidelity
   cost: each background repeats N / (shifts x P) times over N events (x20 at 10^6 events with P = 10,000 and five
   shifts, x4 with P = 50,000), which inflates the background-driven variance of sums by about that factor. Its sizes
-  are first estimates; it has no measured gain or fidelity yet. See
+  are measured maxima times 1.3-1.6. Gain on one 80 GB A100 against the default: about x1.85 events/s in float32 and
+  x2.0 in float64 at batch 256. Fidelity cost (held-out subrun 1194, three pileup realizations, both dtypes): digi
+  ratio, planes, TDC and TOT within the stock reseeding floor; TDC1-TDC0 and ADC peak above it in one realization
+  and ADC sample shape in another. `premix_coincidences` copy_if_untouched copies the pool's coincidences when no FEB is touched (equal to
+  rounding). `premix_signal` library (`run1a_mix1bb_batch512_premix_library.json`,
+  `run1a_mix1bb_batch1024_premix_library.json`) also takes the primary's digis from a setup library; with writer
+  processes (`device_pipeline_processes`) it is the fastest W6 configuration, at about 1,000-1,160 times one stock
+  core in both dtypes, at an ADC-shape cost (ADC peak index chi2/ndf 19-44 against a floor of 7-11). See
   [mixing/DEVICE_BACKEND.md](../mixing/DEVICE_BACKEND.md).
 - **W7.** `digi_response` defaults to `parametric`, an approximation: each (event, crystal) hit is drawn from a
   table of the full chain's outcome per bin of visible energy (`calofastsim.param_response`, shipped table v2)
