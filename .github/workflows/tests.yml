@@ -30,14 +30,16 @@ name: tests
 # compiles all fall on one worker: calo moved off it when test_device_chain.py alone held one worker for 16 min, crv
 # when test_design_swap.py and test_design_below.py each held one for 10-13 min (a few module fixtures are then built
 # once per worker). The longest
-# suites, umbrella, crv and beam, are split by test file into two jobs each, "suite (<suite> 1/2)" and
-# "suite (<suite> 2/2)" (.github/ci_shard.py: every test file runs in exactly one shard, balanced by
+# suites, umbrella, crv and beam, are split by test file into jobs "suite (<suite> K/N)", two for umbrella and crv
+# and three for beam (.github/ci_shard.py: every test file runs in exactly one shard, balanced by
 # .github/ci_shard_weights.json), each shard with its own compilation cache; the --runslow tier has its own weights.
-# In the --runslow tier beam is split so that its two heaviest device test files (test_tsdevice.py,
-# test_ptgt_chain_jax.py) do not share one runner (per PR they may: with both in one shard, a cold run peaked at 6.4 and
-# 6.6 GB of the 16 in the two shards), and its --runslow shards run two pytest workers (matrix "workers_slow"; four
-# elsewhere): with four, one beam shard of the --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped,
-# workers at 6.6/4.6/2.1/2.0 GB) and the runner was shut down. The pytest step logs the runner's memory once a minute
+# In the --runslow tier beam's three heaviest device test files (test_ptgt_chain_jax.py, test_tsdevice.py,
+# test_cechain_jax.py) each get a runner of their own (per PR two of them may share one: with test_tsdevice.py and
+# test_ptgt_chain_jax.py in one shard, a cold run peaked at 6.4 and 6.6 GB of the 16 in the two shards), and its
+# --runslow shards run two pytest workers (matrix "workers_slow"; four elsewhere): with four, one beam shard of the
+# --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped, workers at 6.6/4.6/2.1/2.0 GB) and the runner
+# was shut down. With two shards and two workers, the shard holding test_tsdevice.py and test_cechain_jax.py peaked
+# at 13-14 GB, and in the float32 tier it filled the runner (15.7 GB used, 2.7 GB swapped, one worker at 11.8 GB). The pytest step logs the runner's memory once a minute
 # ("[mem]" lines), so a runner that is lost mid-run ("lost communication with the server") leaves its last memory
 # reading in the log.
 on:
@@ -122,15 +124,22 @@ jobs:
             dir: beam
             path: beam:core:calo           # beamfastsim.edepana draws calorimeter showers (calofastsim)
             deps: '^(beam|core|calo)(/|$)'
-            shard: 1/2
+            shard: 1/3           # three shards: one heavy device file per runner (see the header)
             cache: beam-s1
             workers_slow: 2      # --runslow: four workers filled the runner's 16 GB (see the header)
           - suite: beam
             dir: beam
             path: beam:core:calo
             deps: '^(beam|core|calo)(/|$)'
-            shard: 2/2
+            shard: 2/3
             cache: beam-s2
+            workers_slow: 2
+          - suite: beam
+            dir: beam
+            path: beam:core:calo
+            deps: '^(beam|core|calo)(/|$)'
+            shard: 3/3
+            cache: beam-s3
             workers_slow: 2
           - suite: umbrella
             dir: .
