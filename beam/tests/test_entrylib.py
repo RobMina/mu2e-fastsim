@@ -46,9 +46,18 @@ def _toy_record(x, u, T, t, positron=False):
                 t1=t + 11.0)
 
 
+ZP = 8539.9                                                # toy tracker plane
+
+
+def _beta(T):
+    return np.sqrt(T * (T + 2 * EL.ME)) / (T + EL.ME)
+
+
 def _surface_toy_record(geom, x, u, T, t):
     """The toy transfer with each exit on the target envelope (radius or end face, labelled with its side), so that
-    the stage-2 keys locate the exit as they do for chain exits; same losses, entry offsets and shifts."""
+    the stage-2 keys locate the exit as they do for chain exits; same losses and energy shifts. Straight flights at
+    constant speed: to the envelope, then (cos(theta) > 0.3) on to the plane z = ZP, times from the path lengths, so
+    that a donor's time change depends on where it starts."""
     fr = EL.target_frame(geom)
     rel = x[:, :2] - np.array([fr["ax"], 0.0])
     a = u[:, 0] ** 2 + u[:, 1] ** 2
@@ -60,9 +69,13 @@ def _surface_toy_record(geom, x, u, T, t):
                       np.where(u[:, 2] < 0, (fr["z_lo"] - x[:, 2]) / u[:, 2], np.inf))
     side = np.where(lr < lz, 2, np.where(u[:, 2] > 0, 1, 0)).astype(np.int8)
     rec = _toy_record(x, u, T, t)
-    rec["env_x"] = x + np.minimum(lr, lz)[:, None] * u
+    l1 = np.minimum(lr, lz)
+    rec["env_x"] = x + l1[:, None] * u
     rec["env_side"] = side
-    rec["x1"] = rec["env_x"] + 100.0 * u + np.array([0.0, 0.0, 2700.0])
+    rec["env_t"] = t + l1 / (EL.C_MM_NS * _beta(T))
+    l2 = np.where(rec["has_entry"], (ZP - rec["env_x"][:, 2]) / np.where(rec["has_entry"], u[:, 2], 1.0), 0.0)
+    rec["x1"] = rec["env_x"] + l2[:, None] * u
+    rec["t1"] = rec["env_t"] + l2 / (EL.C_MM_NS * _beta(rec["env_T"]))
     return rec
 
 
@@ -79,7 +92,7 @@ def lib():
 def ce_lib():
     """A CE-like toy library (one energy, exits on the envelope): dense enough that most queries find their nearest
     donors within MAX_DISTANCE (about 18 stage-1 donors inside it per query, against about 0.5 in the mixed-energy
-    toy, where most queries take the in-cell fallback by design)."""
+    toy, where most queries are level 1 by design: the cell's nearest donors, beyond MAX_DISTANCE)."""
     rng = np.random.default_rng(5)
     g = _geom()
     rec = _surface_toy_record(g, *_starts(rng, 60000, g, mono=104.5))
@@ -118,6 +131,10 @@ def test_build_layout_and_manifest(lib, tmp_path):
     assert m1["kind"] == "transfer" and m2["kind"] == "transfer" and m1["subsystem"] == "beam"
     assert m1["name"] == EL.TARGET and m2["name"] == EL.DS
     assert any(a["name"] == "axial symmetry" for a in m1["assumptions"])
+    assert any(a["name"] == "time transfer" for a in m2["assumptions"])
+    assert any(a["name"] == "pitch transfer" for a in m2["assumptions"])
+    assert any(a["name"] == "mirror edge in pitch" for a in m2["assumptions"])
+    assert {"z0", "uz0", "T0"} <= {o["name"] for o in m1["outputs"]} and {"z0", "uz0", "T0"} <= set(t2)
 
 
 @pytest.mark.parametrize("which", ("lib", "ce_lib"))
@@ -154,17 +171,127 @@ def test_draws_reproduce_the_toy_transfer(ce_lib, tmp_path, dtype):
     m = d["has_entry"]
     tol = 1e-3 if dtype == np.float32 else 1e-9
     np.testing.assert_allclose(d["T"][m], T[m] - 0.3, atol=10 * tol + 1e-4)      # energy change carried as a shift
-    np.testing.assert_allclose(d["t"][m], t[m] + 11.0, rtol=1e-6 if dtype == np.float32 else 1e-12)
     assert ((d["level1"][m] == 0) & (d["level2"][m] == 0)).mean() > 0.5
     # the drawn entry follows the query's own entry (nearest donors, the azimuth turned back): its error is well
     # below the spread between different queries' entries, which an in-cell draw would reproduce
-    x1 = _surface_toy_record(g, x, u, T, t)["x1"][m]
+    true = _surface_toy_record(g, x, u, T, t)
+    x1 = true["x1"][m]
     other = x1[np.random.default_rng(7).permutation(len(x1))]
 
     def r(v):
         return np.hypot(v[:, 0] - AXIS, v[:, 1])
-    assert np.median(np.abs(d["x"][m, 2] - x1[:, 2])) < 0.5 * np.median(np.abs(other[:, 2] - x1[:, 2]))
     assert np.median(np.abs(r(d["x"][m]) - r(x1))) < 0.5 * np.median(np.abs(r(other) - r(x1)))
+    # times: the donors' transit placed at the query's start is unbiased, within the donors' spread in cos(theta);
+    # compared where the query itself reaches the plane too (near cos(theta) = 0.3 a donor can differ)
+    assert (m & ~true["has_entry"]).mean() < 0.03
+    mt = m & true["has_entry"]
+    dt_err = d["t"][mt] - true["t1"][mt]
+    assert abs(np.mean(dt_err)) < 0.1 and np.median(np.abs(dt_err)) < 1.0
+    # directions: the toy keeps the start direction to the plane, so the pitch transfers give the query's own cos(theta)
+    cerr = d["u"][mt, 2] - u[mt, 2]
+    assert np.median(np.abs(cerr)) < 1e-4 and np.mean(np.abs(cerr)) < 2e-3
+
+
+@pytest.mark.parametrize("dtype", (np.float32, np.float64))
+def test_pitch_transfer_scales_the_transverse_momentum(dtype):
+    """The plane direction keeps the donor's transverse azimuth and u_z sign; its transverse momentum is the donor's
+    times the query's over the donor's at the exit. Equal exits change nothing; near-axial exits keep the donor's
+    direction; the plane sine is capped. Host and device agree."""
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+    rng = np.random.default_rng(3)
+    n = 400
+    u1 = C.isotropic(rng, n)
+    u1[:, 2] = np.where(np.arange(n) % 2, 1.0, -1.0) * (np.abs(u1[:, 2]) + 0.05)     # both signs of u_z
+    u1 /= np.linalg.norm(u1, axis=1)[:, None]
+    T1, T1d = rng.uniform(90.0, 105.0, n), rng.uniform(90.0, 105.0, n)
+    Tq, Td = rng.uniform(95.0, 105.0, n), rng.uniform(95.0, 105.0, n)
+    uzq, uzd = rng.uniform(-0.9, 0.9, n), rng.uniform(-0.9, 0.9, n)
+    out = EL._pitch(np, u1, T1, T1d, uzq, Tq, uzd, Td)
+    p = lambda T: np.sqrt(T * (T + 2 * EL.ME))                # noqa: E731
+    s1 = np.hypot(u1[:, 0], u1[:, 1])
+    raw = s1 * p(T1d) / p(T1) * p(Tq) * np.sqrt(1 - uzq ** 2) / (p(Td) * np.sqrt(1 - uzd ** 2))
+    want = np.minimum(raw, np.maximum(EL.S_CAP, s1))
+    np.testing.assert_allclose(np.hypot(out[:, 0], out[:, 1]), want, rtol=1e-12)
+    np.testing.assert_allclose(np.linalg.norm(out, axis=1), 1.0, rtol=1e-12)
+    np.testing.assert_allclose(np.arctan2(out[:, 1], out[:, 0]), np.arctan2(u1[:, 1], u1[:, 0]), atol=1e-12)
+    assert (np.sign(out[:, 2]) == np.sign(u1[:, 2])).all()
+    np.testing.assert_allclose(EL._pitch(np, u1, T1, T1, uzq, Tq, uzq, Tq), u1, atol=1e-12)
+    axial = np.full(n, 0.5 * EL.PERP_MIN)
+    np.testing.assert_array_equal(EL._pitch(np, u1, T1, T1d, np.sqrt(1 - axial ** 2), Tq, uzd, Td), u1)
+    dev = np.asarray(EL._pitch(jnp, *(jnp.asarray(v, dtype) for v in (u1, T1, T1d, uzq, Tq, uzd, Td))))
+    np.testing.assert_allclose(dev, out, atol=1e-4 if dtype == np.float32 else 1e-12)
+
+
+def test_stage2_cos_key_is_weighted_going_upstream(lib):
+    """The stage-2 cos(theta) key is cos(theta) at and above zero and BACK_W times it below (monotonic, so the window
+    order is kept); stage 1 is unweighted."""
+    g = lib[0]
+    fr = EL.target_frame(g)
+    x, u, T, _ = _starts(np.random.default_rng(8), 500, g)
+    _, kk = EL.keys2(np, fr, x, u, T, np.full(len(x), 2))
+    c = u[:, 2] / np.linalg.norm(u, axis=1)
+    np.testing.assert_allclose(kk[:, EL.W2], np.where(c < 0, EL.BACK_W * c, c), rtol=1e-12)
+    assert (np.diff(kk[np.argsort(c), EL.W2]) >= 0).all()
+    np.testing.assert_allclose(EL.keys1(np, fr, x, u, T)[2][:, EL.W1], c, rtol=1e-12)
+
+
+def test_transit_places_the_donor_time_at_the_query_start():
+    """Straight flight to a plane at constant speed: the donor's time change at another start z (same direction)
+    and another energy (same path) is the query's exactly, downstream or upstream; opposite directions or a slow
+    axial speed take no axial shift."""
+    uz = np.array([0.5, 0.8, 0.95])
+    zd, zq = np.array([10.0, -40.0, 3.0]), np.array([-25.0, 12.0, 3.0])
+    Td, Tq = np.array([104.5, 2.0, 0.8]), np.array([104.5, 2.0, 0.8])
+    path = lambda z: (ZP - z) / uz
+    dt_d = path(zd) / (EL.C_MM_NS * _beta(Td))
+    np.testing.assert_allclose(EL._transit(np, dt_d, Td, zd, uz, Tq, zq, uz), path(zq) / (EL.C_MM_NS * _beta(Tq)),
+                               rtol=1e-12)
+    Tq2 = np.array([50.0, 0.5, 3.0])                       # another energy, the same start: the speed ratio
+    np.testing.assert_allclose(EL._transit(np, dt_d, Td, zd, uz, Tq2, zd, uz), path(zd) / (EL.C_MM_NS * _beta(Tq2)),
+                               rtol=1e-12)
+    zu = -500.0                                            # an upstream plane, reached going upstream
+    up = lambda z: (z - zu) / uz
+    dt_u = up(zd) / (EL.C_MM_NS * _beta(Td))
+    np.testing.assert_allclose(EL._transit(np, dt_u, Td, zd, -uz, Td, zq, -uz), up(zq) / (EL.C_MM_NS * _beta(Td)),
+                               rtol=1e-12)
+    np.testing.assert_allclose(EL._transit(np, dt_d, Td, zd, uz, Td, zq, -uz), dt_d, rtol=1e-12)   # opposite
+    slow = np.full(3, 0.5 * EL.UZ_MIN)
+    np.testing.assert_allclose(EL._transit(np, dt_d, Td, zd, slow, Td, zq, slow), dt_d, rtol=1e-12)
+
+
+def test_sparse_cells_take_the_nearest_donor_not_a_uniform_one(lib, tmp_path):
+    """In the mixed-energy toy most queries have no donor within MAX_DISTANCE (level 1). Their donor is still the
+    cell's nearest, so whether they reach the plane (cos(theta) > 0.3 in the toy) follows the query; a uniform
+    donor of the cell would agree only about half the time."""
+    g, t1, t2 = lib
+    L = _loaded(tmp_path, g, t1, t2)
+    x, u, T, t = _starts(np.random.default_rng(12), 4000, g)
+    h = EL.sample_numpy(L, np.random.default_rng(13), x, u, T, t)
+    far = h["level1"] == 1
+    assert far.mean() > 0.2
+    truth = u[:, 2] > 0.3
+    assert (h["has_entry"][far] == truth[far]).mean() > 0.85
+
+
+@pytest.mark.parametrize("dtype", (np.float32, np.float64))
+def test_a_query_whose_energy_runs_out_has_no_entry(lib, tmp_path, dtype):
+    """The toy loses 0.2 MeV to the envelope and 0.1 MeV more to the plane: a start at 0.25 MeV exits and stops
+    before the plane (no entry, as the chain stops a lane at T <= 0); one at 0.15 MeV does not exit."""
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    g, t1, t2 = lib
+    L = _loaded(tmp_path, g, t1, t2)
+    x, u, _, t = _starts(np.random.default_rng(14), 400, g)
+    u = np.tile([0.0, 0.0, 1.0], (400, 1)) + 0.05 * np.random.default_rng(15).normal(size=(400, 3))
+    for T0, exits in ((0.25, True), (0.15, False)):
+        T = np.full(400, T0)
+        h = EL.sample_numpy(L, np.random.default_rng(16), x, u, T, t)
+        d = {k: np.asarray(v) for k, v in EL.sample(EL.to_device(L, dtype), jax.random.PRNGKey(1), x, u, T, t).items()}
+        for out in (h, d):
+            assert not out["has_entry"].any()
+            assert out["exited"].all() == exits and out["exited"].any() == exits
 
 
 def test_the_draw_turns_with_the_query_azimuth(lib, tmp_path):

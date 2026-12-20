@@ -133,6 +133,7 @@ def test_device_out_returns_the_same_result_as_device_arrays():
         assert np.array_equal(np.asarray(vb), va), f
 
 
+@pytest.mark.pr_params("float64")   # the float32 case: slow
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_geometries_share_one_compile_and_padding_changes_nothing(dtype, monkeypatch):
     # two target designs (foil count, thicknesses, IPA position) run through one compiled chain; each result is
@@ -165,6 +166,7 @@ def test_geometries_share_one_compile_and_padding_changes_nothing(dtype, monkeyp
 
 
 
+@pytest.mark.pr_params("float64-1e-09")   # the float32 case: slow
 @pytest.mark.parametrize("dtype,tol", [(np.float64, 1e-9), (np.float32, 1e-4)])
 def test_a_positron_in_B_follows_the_electron_path_in_minus_B(dtype, tol):
     # no material on the way: charge +1 in B is charge -1 in -B, step for step (device and NumPy chains)
@@ -210,6 +212,7 @@ def test_positron_foil_births_agree_with_the_numpy_chain():
     assert np.median(T0 - b.T[pb]) == pytest.approx(np.median(T0 - a.T[pa]), rel=0.15)
 
 
+@pytest.mark.pr_params("float64-1e-09")   # the float32 case: slow
 @pytest.mark.parametrize("dtype,tol", [(np.float64, 1e-9), (np.float32, 1e-4)])
 def test_envelope_exit_through_the_end_face_is_the_recording_plane_crossing(dtype, tol):
     # vacuum, forward tracks near the axis: the first exit of a long, wide envelope is its downstream face, the same
@@ -230,6 +233,7 @@ def test_envelope_exit_through_the_end_face_is_the_recording_plane_crossing(dtyp
     assert a.env_ok is None
 
 
+@pytest.mark.pr_params("float64")   # the float32 case: slow
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_envelope_record_of_foil_births_leaves_the_transport_unchanged(dtype):
     # electrons born in the foils, isotropic, 1 T: identical transport with and without the record; exits on the
