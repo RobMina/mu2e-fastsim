@@ -11,9 +11,10 @@ hep-simkernels validation/g4mudedx). With ON (or MU2EFS_MUON_CORRECTIONS=1 in th
   charge. That leaves out the charge-odd Barkas and Mott terms, at most 0.12 % of the dE/dx in polystyrene and air
   above 10 MeV.
 
-The TS device step takes the corrections from a per-material table on a log-momentum grid (table, corrected_dedx),
-made once when the chain builds from the host float64 bracket: one gather and a linear interpolation per lane instead
-of the full shell/Barkas/Bloch/Kokoulin evaluation in every step. The dE/dx that only sets step and slice sizes stays
+The TS device step and the DS foil/IPA layers take the corrections from a per-material table on a log-momentum grid
+(table, corrected_dedx; the DS one at its delta cut), made once when the chain builds from the host float64 bracket:
+one gather and a linear interpolation per lane instead of the full shell/Barkas/Bloch/Kokoulin evaluation in every
+step. The dE/dx that only sets step and slice sizes stays
 plain. ON is read when a chain builds its kernels. Off (the
 default), every chain makes the same calls as before this module existed.
 """

@@ -110,8 +110,9 @@ def test_host_material_step_off_is_the_plain_call():
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_ds_layer_lanes_match_each_material(on, dtype):
-    """DS stopping-target / IPA layer: _layer_keyed with the stacked Al/PE plans gives each lane what thin_layer with
-    its own material's plan gives (same key per lane)."""
+    """DS stopping-target / IPA layer: _layer_keyed with the Al/PE correction table gives each lane what thin_layer
+    with its own material's analytic plan gives (same key per lane), within the table's accuracy (2e-5 relative on
+    the corrected dE/dx, test_table_matches_the_analytic_corrections) carried to the momentum and the kick."""
     mats = [G.STOPPING_TARGET_AL, G.IPA_PE]
     n = 8
     ipa = np.arange(n) % 2
@@ -127,14 +128,15 @@ def test_ds_layer_lanes_match_each_material(on, dtype):
         u = jnp.tile(jnp.asarray([0.0, 0.0, 1.0]), (n, 1))
         length = jnp.full(n, 0.4)
         act = jnp.ones(n, bool)
-        got = dst._layer_keyed(keys, mc, x0, p, u, length, act, prm, MUC.stacked(mats), jnp.asarray(ipa, jnp.int32),
-                               jnp.asarray(q))
+        tab = MUC.table(mats, eloss.MMU, cut=prm.tcut)
+        got = dst._layer_keyed(keys, mc, x0, p, u, length, act, prm, (tab, MUC.table_device(tab, dev._fdt())),
+                               jnp.asarray(ipa, jnp.int32), jnp.asarray(q))
         for k in range(n):
             ref = dst._layer(keys[k], eloss_jax.consts(mats[ipa[k]]), x0[k:k + 1], p[k:k + 1], u[k:k + 1],
                              length[k:k + 1], act[k:k + 1], prm, MCJ.plan(mats[ipa[k]]), jnp.asarray(q[k:k + 1]))
-            tol = 1e-12 if dtype == "float64" else 2e-5
+            rtol, atol = (1e-5, 1e-6) if dtype == "float64" else (5e-5, 5e-5)
             for a, b in zip(got, ref):
-                np.testing.assert_allclose(np.asarray(a)[k], np.asarray(b)[0], rtol=tol, atol=tol)
+                np.testing.assert_allclose(np.asarray(a)[k], np.asarray(b)[0], rtol=rtol, atol=atol)
         off = dst._layer_keyed(keys, mc, x0, p, u, length, act, prm)
         assert not np.array_equal(np.asarray(off[0]), np.asarray(got[0]))
 
@@ -144,10 +146,12 @@ TABLE_MATS = [materials.ALUMINIUM, materials.POLYETHYLENE, materials.STAINLESS_S
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_ts_table_matches_the_analytic_corrections(on, dtype):
-    """The TS step's tabulated corrections (muon_corrections.table, corrected_dedx) give the corrected dE/dx of
-    hep-simkernels' analytic per-lane form (eloss_jax._dedx with mucorr_jax.Lanes, float64) within 2e-5 relative, for
-    both charges from 6.5 MeV/c (the muon stop) to 5 GeV/c and next to Kokoulin's switch-on, in either dtype."""
+@pytest.mark.parametrize("cut", [1e9, dst.Params().tcut], ids=["ts", "ds"])
+def test_table_matches_the_analytic_corrections(on, cut, dtype):
+    """The tabulated corrections (muon_corrections.table, corrected_dedx) of the TS step (unrestricted) and of the DS
+    layers (restricted at the DS delta cut) give the corrected dE/dx of hep-simkernels' analytic per-lane form
+    (eloss_jax._dedx with mucorr_jax.Lanes, float64) within 2e-5 relative, for both charges from 6.5 MeV/c (the muon
+    stop) to 5 GeV/c and next to Kokoulin's switch-on, in either dtype."""
     rng = np.random.default_rng(11)
     n = 6000
     idx = rng.integers(0, len(TABLE_MATS), n)
@@ -165,12 +169,12 @@ def test_ts_table_matches_the_analytic_corrections(on, dtype):
         return eloss_jax.MatConsts(*(jnp.asarray(a[idx], dt) for a in tabc))
     with dev.precision_scope("float64"):
         lanes = MCJ.Lanes(MCJ.stack([MCJ.plan(m) for m in TABLE_MATS]), jnp.asarray(idx))
-        ref = np.asarray(eloss_jax._dedx(consts(jnp.float64), jnp.asarray(p), 1e9, eloss.MMU, lanes, jnp.asarray(q)))
-    tab = MUC.table(TABLE_MATS, eloss.MMU)
+        ref = np.asarray(eloss_jax._dedx(consts(jnp.float64), jnp.asarray(p), cut, eloss.MMU, lanes, jnp.asarray(q)))
+    tab = MUC.table(TABLE_MATS, eloss.MMU, cut=cut)
     with dev.precision_scope(dtype):
         dt = dev._fdt()
         c, pd, md = consts(dt), jnp.asarray(p, dt), jnp.asarray(eloss.MMU, dt)
-        plain = eloss_jax._dedx(c, pd, 1e9, md)
+        plain = eloss_jax._dedx(c, pd, cut, md)
         got = np.asarray(MUC.corrected_dedx(plain, c, pd, md, tab, jnp.asarray(idx, jnp.int32), jnp.asarray(q, dt)),
                          float)
     assert np.all(ref > 0)
