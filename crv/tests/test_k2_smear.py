@@ -1,0 +1,317 @@
+"""Track-position smearing of the K2 cosmic rows (objective.k2_smear) on the synthetic EX layer of test_expected_mode.
+
+Fast tests drive ``k2_smear.evaluate`` with the exact chord inputs of ``k2_forecast.chord_inputs`` and a synthetic,
+separable response (the chord's inside fraction across and along the bar times an attenuation): the smeared values
+equal the Gaussian convolution computed on a fine grid, the geometry Jacobian equals central differences of the
+smeared rows, and the transverse derivative equals the analytic one of a box (erf edges). The slow tests use the
+traced expected forward (``ChordForward``) in float64 and float32: Jacobian = central differences of the smeared rows,
+and a smeared ``cosmic_partial`` (symmetric, positive semi-definite, float32 close to float64, less transverse
+information at a coarser resolution)."""
+import numpy as np
+import pytest
+from scipy.stats import norm
+
+jax = pytest.importorskip("jax")
+jax.config.update("jax_enable_x64", True)
+
+import jax.numpy as jnp  # noqa: E402
+
+from crvfastsim.objective import k2_forecast as K  # noqa: E402
+from crvfastsim.objective import k2_smear as SM  # noqa: E402
+from test_expected_mode import HALF_LENGTH, _geometry  # noqa: E402
+
+NBARS = 8
+HALF_T, HALF_W = 9.64, 25.42
+BETA = 1000.0 / np.hypot(1000.0, 105.658)
+LAMBDA, SPEED, R0 = 3000.0, 160.0, 40.0
+COLS = ("EX.ax", "EX.ay", "EX.az", "EX.wx", "EX.wy", "EX.wz", "e_x", "e_z", "EX0.dthick", "EX0.dwidth", "EX0.dlength",
+        "EX1.dwidth")
+
+
+def _lines(geom, n, seed=3, slope=0.2, end_frac=0.3):
+    """Lines through the layer (detector frame at y = 0, detector z0 = 0); a fraction near the bar ends."""
+    rng = np.random.default_rng(seed)
+    bar = rng.integers(0, geom.nbars, n)
+    c = geom.center[bar]
+    x = rng.uniform(-0.8, 0.8, n) * HALF_LENGTH
+    m = rng.random(n) < end_frac
+    x[m] = np.sign(rng.normal(size=m.sum())) * HALF_LENGTH * rng.uniform(0.93, 1.04, m.sum())
+    z = c[:, 2] + rng.uniform(-30, 30, n)
+    sx, sz = rng.normal(0, slope, n), rng.normal(0, slope, n)
+    y = c[:, 1]
+    return dict(x0=x - sx * y - K.DET_X_OFFSET, z0=z - sz * y, t0=rng.uniform(50, 150, n), sx=sx, sz=sz)
+
+
+def _overlap(a, b, H):
+    """Fraction of the segment [a, b] inside [-H, H] (an indicator for a point)."""
+    lo, hi = jnp.minimum(a, b), jnp.maximum(a, b)
+    L = hi - lo
+    inside = jnp.clip(jnp.minimum(hi, H) - jnp.maximum(lo, H * -1.0), 0.0, None)
+    pt = jnp.where(jnp.abs(0.5 * (a + b)) < H, 1.0, 0.0)
+    return jnp.where(L > 1e-9, inside / jnp.where(L > 1e-9, L, 1.0), pt)
+
+
+def _synthetic_response(loc, HL):
+    """(log PE, mean time) [4] per SiPM of a chord (synthetic, separable): R0 x inside fraction across x inside
+    fraction along x exp(-distance to the SiPM end / LAMBDA); time = mean chord time + distance / SPEED. SiPMs 0, 1
+    read the -HL end, 2, 3 the +HL end."""
+    fw = _overlap(loc[1], loc[4], HALF_W)
+    fl = _overlap(loc[2], loc[5], HL)
+    lm = 0.5 * (loc[2] + loc[5])
+    dist = jnp.array([HL + lm, HL + lm, HL - lm, HL - lm])
+    pe = R0 * fw * fl * jnp.exp(-dist / LAMBDA) * jnp.array([1.0, 0.9, 1.1, 1.0])
+    q = jnp.log(jnp.maximum(pe, 1e-300))
+    t = 0.5 * (loc[6] + loc[7]) + dist / SPEED
+    return jnp.stack([q, t], 1)                                            # [4, 2]
+
+
+def _synthetic_forward(geom):
+    f = jax.jit(jax.vmap(lambda l_: _synthetic_response(l_, HALF_LENGTH)))
+    jf = jax.jit(jax.vmap(jax.jacfwd(lambda l_: _synthetic_response(l_, HALF_LENGTH))))
+
+    def forward(bars, loc):
+        v = np.asarray(f(jnp.asarray(loc)))
+        J = np.asarray(jf(jnp.asarray(loc)))                               # [n, 4, 2, 9]
+        J = np.concatenate([J, np.zeros(J.shape[:3] + (2,))], -1)
+        have = np.isfinite(v[..., 0]) & (v[..., 0] > np.log(1e-300) + 1)
+        return v[..., 0], v[..., 1], J, have
+    return forward
+
+
+def _context(geom, lines, dtype="float64"):
+    p, d, t0 = K.lines_to_mu2e(lines, 0.0)
+    cs = K.sector_centres(geom)
+    centre_s = np.stack([cs.get(n, np.zeros(3)) for n in K.TOP_SECTORS])
+    l2w = geom.local_to_world
+    body = K.body_of_bar(geom)
+    chord = jax.jit(lambda th, *a: K.chord_inputs(th, *a))
+    chord_jac = jax.jit(jax.jacfwd(lambda th, *a: K.chord_inputs(th, *a)))
+    dt = jnp.dtype(dtype)
+
+    def chord_fn(th, line, bars):
+        args = (jnp.asarray(p[line], dt), jnp.asarray(d[line], dt), jnp.asarray(t0[line], dt),
+                jnp.zeros(len(line), np.int64), jnp.asarray(body[bars]), jnp.asarray(geom.center[bars], dt),
+                jnp.asarray(l2w[bars]), jnp.asarray(geom.halflen[bars, l2w[bars, 0]], dt), jnp.asarray(centre_s, dt),
+                BETA)
+        thj = jnp.asarray(th, dt)
+        return np.asarray(chord(thj, *args), np.float64), np.asarray(chord_jac(thj, *args), np.float64)
+    return p, d, chord_fn
+
+
+def _align(a, b):
+    """Indices of the rows (line, bar, SiPM) common to two row sets (a row can cross the coverage cut in a step)."""
+    ka = (a["line"] * 10 ** 6 + a["bar"]) * 4 + a["sipm"]
+    kb = (b["line"] * 10 ** 6 + b["bar"]) * 4 + b["sipm"]
+    _, ia, ib = np.intersect1d(ka, kb, return_indices=True)
+    return ia, ib
+
+
+def _fd_rows(r, ru, rd, key, h):
+    """Central difference of ``key`` on the rows common to r, ru, rd; returns (indices into r, fd)."""
+    i0, iu = _align(r, ru)
+    j0, jd = _align({k: r[k][i0] for k in ("line", "bar", "sipm")}, rd)
+    return i0[j0], (ru[key][iu[j0]] - rd[key][jd]) / (2 * h)
+
+
+def _rows(pl, th, chord_fn, forward, sm):
+    out = [SM.evaluate(pl, g0, g1, th, chord_fn, forward, sm) for g0, g1 in SM.chunks(pl, 4096)]
+    keys = ("line", "bar", "sipm", "q", "t", "v", "vt", "Dq", "Dt", "Dv", "Dvt", "coverage")
+    return {k: np.concatenate([o[k] for o in out]) for k in keys}
+
+
+@pytest.fixture(scope="module")
+def synth():
+    geom = _geometry(NBARS)
+    return geom, _synthetic_forward(geom)
+
+
+@pytest.mark.parametrize("sigma", [24.0, 76.0])
+def test_smeared_values_equal_the_gaussian_convolution(synth, sigma):
+    geom, fwd = synth
+    lines = _lines(geom, 40)
+    p, d, chord_fn = _context(geom, lines)
+    sm = SM.Smear(sigma)
+    pl = SM.plan(p, d, geom, sm, ["EX"])["EX"]
+    r = _rows(pl, np.zeros(K.N_GEO), chord_fn, fwd, sm)
+    assert len(r["q"]) > 200 and np.all(np.isfinite(r["Dq"]))
+    # reference: the separable response convolved with the Gaussian on a fine grid (0.05 sigma, +-6 sigma)
+    g = np.linspace(-6, 6, 241) * sigma
+    wg = norm.pdf(g, scale=sigma) * (g[1] - g[0])
+    # the synthetic response is separable, R = F(w) G(l): E[R] = E_w[F] E_l[G], T = E_l[G t] / E_l[G]
+    loc, _ = chord_fn(np.zeros(K.N_GEO), r["line"], r["bar"])
+
+    def frac(a, b, H):
+        lo, hi = np.minimum(a, b), np.maximum(a, b)
+        L = hi - lo
+        ins = np.clip(np.minimum(hi, H) - np.maximum(lo, -H), 0, None)
+        return np.where(L > 1e-9, ins / np.where(L > 1e-9, L, 1.0), (np.abs(0.5 * (a + b)) < H).astype(float))
+
+    F = frac(loc[:, None, 1] + g, loc[:, None, 4] + g, HALF_W)                      # [rows, grid]
+    lm = 0.5 * (loc[:, None, 2] + loc[:, None, 5]) + g
+    j = r["sipm"][:, None]
+    dist = np.where(j < 2, HALF_LENGTH + lm, HALF_LENGTH - lm)
+    c = np.array([1.0, 0.9, 1.1, 1.0])[r["sipm"]][:, None]
+    G = R0 * c * frac(loc[:, None, 2] + g, loc[:, None, 5] + g, HALF_LENGTH) * np.exp(-dist / LAMBDA)
+    EG = G @ wg
+    ref_q = np.log(np.maximum((F @ wg) * EG, 1e-300))
+    ref_t = 0.5 * (loc[:, 6] + loc[:, 7]) + (G * dist / SPEED) @ wg / np.maximum(EG, 1e-300)
+    big = r["coverage"] > 1e-2
+    assert big.sum() > 100
+    # quadrature error: midpoint cells of 2 HW / 8 on Gaussian weights, (h / sigma)^2 (x - X)^2 / (24 sigma^2) in
+    # log PE (3 % at 3 sigma for sigma = 24 mm); along the bar away from the ends the line's own position is kept
+    # (exp(sigma^2 / 2 lambda^2) - 1 < 1e-3)
+    dq = np.abs(r["q"] - ref_q)[big]
+    assert dq.max() < 3e-2 and np.median(dq) < 3e-3, (dq.max(), np.median(dq))
+    np.testing.assert_allclose(r["t"][big], ref_t[big], atol=2e-2)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("sigma", [24.0, 76.0])
+def test_smeared_jacobian_matches_finite_differences(synth, dtype, sigma):
+    geom, fwd = synth
+    lines = _lines(geom, 16, seed=5)
+    p, d, chord_fn = _context(geom, lines, dtype)
+    sm = SM.Smear(sigma)
+    pl = SM.plan(p, d, geom, sm, ["EX"])["EX"]
+    th0 = np.zeros(K.N_GEO)
+    th0[K.geometry_names().index("EX.wx")] = 0.3
+    r = _rows(pl, th0, chord_fn, fwd, sm)
+    h = 1e-3 if dtype == "float64" else 0.05
+    names = K.geometry_names()
+    for c in COLS:
+        j = names.index(c)
+        tu, td = th0.copy(), th0.copy()
+        tu[j] += h
+        td[j] -= h
+        ru, rd = _rows(pl, tu, chord_fn, fwd, sm), _rows(pl, td, chord_fn, fwd, sm)
+        for k, dk in (("q", "Dq"), ("t", "Dt"), ("v", "Dv"), ("vt", "Dvt")):
+            i, fd = _fd_rows(r, ru, rd, k, h)
+            assert len(i) > 0.98 * len(r["q"])
+            jac = r[dk][i, j]
+            scale = max(np.abs(fd).max(), np.abs(jac).max(), 1e-12)
+            # float32 chord inputs (positions ~1e3 mm) resolve ~1e-4 mm: the step and tolerance follow
+            tol = 1e-4 if dtype == "float64" else 3e-2
+            ok = np.abs(jac - fd) <= tol * scale + (1e-6 if dtype == "float64" else 1e-3) * np.abs(fd)
+            # the synthetic overlap has kinks where a cell edge crosses a face: allow a few rows there
+            assert ok.mean() > 0.98, (c, k, np.abs(jac - fd).max(), scale)
+
+
+def test_transverse_derivative_is_the_gaussian_edge(synth):
+    """Vertical lines, attenuation aside: the smeared response is R0 (Phi((HW - X) / s) - Phi((-HW - X) / s)) per bar,
+    and moving the bar by dwidth moves X by minus it."""
+    geom, fwd = synth
+    s = 30.0
+    lines = _lines(geom, 24, seed=7, slope=0.0, end_frac=0.0)
+    p, d, chord_fn = _context(geom, lines)
+    sm = SM.Smear(s, across_cells=32)
+    pl = SM.plan(p, d, geom, sm, ["EX"])["EX"]
+    r = _rows(pl, np.zeros(K.N_GEO), chord_fn, fwd, sm)
+    loc, _ = chord_fn(np.zeros(K.N_GEO), r["line"], r["bar"])
+    X = loc[:, 1]
+    S = norm.cdf((HALF_W - X) / s) - norm.cdf((-HALF_W - X) / s)
+    dS_dX = (-norm.pdf((HALF_W - X) / s) + norm.pdf((-HALF_W - X) / s)) / s
+    big = S > 1e-2
+    body = K.body_of_bar(geom)[r["bar"]]
+    for mi in np.unique(body[big]):
+        j = K.geometry_names().index(f"{K.TOP_MODULES[mi]}.dwidth")
+        m = big & (body == mi)
+        np.testing.assert_allclose(r["Dq"][m, j], -dS_dX[m] / S[m], rtol=2e-3, atol=1e-5)
+    # v_pos = (1 - P) / P for a step response
+    np.testing.assert_allclose(r["v"][big], (1 - S[big]) / S[big], rtol=2e-3, atol=1e-4)
+
+
+def test_plan_reaches_neighbouring_bars(synth):
+    geom, _ = synth
+    lines = _lines(geom, 30, seed=2)
+    p, d, _ = _context(geom, lines)
+    for s, lo in ((24.0, 3), (76.0, 6)):
+        pl = SM.plan(p, d, geom, SM.Smear(s), ["EX"])["EX"]
+        per_group = np.bincount(pl["pair_grp"])
+        assert np.median(per_group) >= lo
+        # one group per (line, layer class): the synthetic layer has one class
+        assert len(pl["line"]) == len(np.unique(pl["line"]))
+        assert np.all(np.bincount(pl["node_grp"]) >= SM.Smear(s).across_cells)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The traced expected forward
+
+@pytest.fixture(scope="module")
+def setup():
+    from crvfastsim.response import sipm
+    from test_expected_mode import _config, _table
+    geom, cfg, L = _geometry(NBARS), _config(), _table()
+    pmap = np.random.default_rng(2).random((40, 40)) ** 4
+    return dict(geom=geom, cfg=cfg, tables={"synth": L}, pmap=pmap, scfg=sipm.MU2E_CRV_SIPM)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_traced_smeared_jacobian_matches_finite_differences(setup, dtype):
+    from crvfastsim.design.optics import dedx_polystyrene
+    s = setup
+    geom = s["geom"]
+    jax.config.update("jax_enable_x64", True)
+    lines = _lines(geom, 2, seed=13, end_frac=0.0)
+    p, d, t0 = K.lines_to_mu2e(lines, 0.0)
+    cs = K.sector_centres(geom)
+    centre_s = np.stack([cs.get(n, np.zeros(3)) for n in K.TOP_SECTORS])
+    fwd = K.ChordForward(geom, s["cfg"], s["scfg"], s["tables"], s["pmap"], dtype=dtype)
+    chord_fn, forward_fn = K.smear_functions(p, d, t0, geom, centre_s, BETA, fwd, 1000.0,
+                                             float(dedx_polystyrene(1000.0)), 64)
+    sm = SM.Smear(24.0)
+    pl = SM.plan(p, d, geom, sm, ["EX"])["EX"]
+    th0 = np.zeros(K.N_GEO)
+    rows = lambda th: _rows(pl, th, chord_fn, forward_fn, sm)  # noqa: E731
+    r = rows(th0)
+    assert len(r["q"]) > 10 and np.all(np.isfinite(r["Dq"]))
+    names = K.geometry_names()
+    h = 1e-3 if dtype == "float64" else 0.05
+    cols = ["EX.az", "EX.ax", "EX.ay", "EX0.dwidth", "EX0.dthick"]
+    # rotations and slope scales turn the chord: their pointwise derivative needs the boundary term of the substep
+    # mask (scint-fibre-fastsim#32); translations move only the Gaussian weights and the times
+    from scintfibrefastsim.response import expected_jax as EJ
+    if hasattr(EJ, "_boundaries"):
+        cols += ["EX.wx", "e_z"]
+    for c in cols:
+        j = names.index(c)
+        tu, td = th0.copy(), th0.copy()
+        tu[j] += h
+        td[j] -= h
+        ru, rd = rows(tu), rows(td)
+        for k, dk in (("q", "Dq"), ("t", "Dt"), ("v", "Dv")):
+            i, fd = _fd_rows(r, ru, rd, k, h)
+            jac = r[dk][i, j]
+            scale = max(np.abs(fd).max(), np.abs(jac).max(), 1e-12)
+            tol = 2e-3 if dtype == "float64" else 5e-2
+            ok = np.abs(jac - fd) <= tol * scale
+            assert ok.mean() > 0.97, (c, k, np.abs(jac - fd).max(), scale)
+
+
+@pytest.mark.slow
+def test_smeared_cosmic_partial(setup):
+    s = setup
+    nom = K.Nominal()
+    lines = _lines(s["geom"], 12, seed=21, end_frac=0.0)
+    out = {}
+    for dt in ("float64", "float32"):
+        for sig in (24.0, 76.0):
+            if dt == "float32" and sig == 76.0:
+                continue
+            out[dt, sig] = K.cosmic_partial(lines, s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], nom,
+                                            detector_z0_mm=0.0, dtype=dt, chunk_steps=128, smear=SM.Smear(sig),
+                                            log=lambda *_: None)
+    pt = out["float64", 24.0]
+    H = pt["H_gg"]
+    np.testing.assert_allclose(H, H.T, rtol=1e-10, atol=1e-10 * np.abs(H).max())
+    ev = np.linalg.eigvalsh(H)
+    assert ev.min() > -1e-8 * ev.max()
+    assert pt["smear"]["sigma_mm"] == 24.0 and pt["n_chords"] > 0
+    gi = {n: i for i, n in enumerate(pt["names"])}
+    for name in ("EX.az", "EX0.dwidth", "EX0.log_atten", "walk"):
+        assert H[gi[name], gi[name]] > 0, name
+    # a coarser resolution carries less transverse information on the sector
+    assert out["float64", 76.0]["H_gg"][gi["EX.az"], gi["EX.az"]] < H[gi["EX.az"], gi["EX.az"]]
+    d64, d32 = np.diag(H), np.diag(out["float32", 24.0]["H_gg"])
+    ok = d64 > 1e-6 * d64.max()
+    np.testing.assert_allclose(d32[ok], d64[ok], rtol=3e-2)
