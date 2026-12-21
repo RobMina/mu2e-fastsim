@@ -232,3 +232,35 @@ computes one shard of the cosmic information; `combine REPORT.json OUT_*.npz [--
 the scan block and an alignment covariance (tmplfit-joint layout, tau marginalised) and writes the Cramér-Rao errors,
 the weakest eigen-directions, block correlations and the joint-versus-sequential assessment of geometry and response
 (every |rho| < 0.3 and induced bias < 0.3 sigma for a sequential fit). Results on detector data are not kept here.
+
+## Data inputs of the K2 forward (K1)
+
+`crvfastsim.objective.crv_observations` turns data ntuples into the per-SiPM rows the K2 forward consumes: the lines
+in the y = 0 form of `k2_forecast` and, for every bar a line crosses through both broad faces inside the margin
+(`k2_forecast.crossings`), one row per SiPM with the single first pulse (`sequenceIndex == 0`) on that exact channel
+within the time window, or a miss. Misses need every pulse in the ntuple (`crv.keepUnclusteredPulses: true`, with
+`coincidencesTag: CrvCoincidenceClusterFinder` and `recoPulsesTag: CrvRecoPulses` from the same producer); the export
+refuses clustered-only input. Two samples:
+
+- **CRV-only lines** (`kpp_crv` runs): `dump NTUPLE OUT.npz` keeps per event the `crvline` seed (z from EX/T2, x from
+  T1/taggers; `--allow-2d` keeps z-only lines), its time from the PE-weighted mean time of the chosen EX cluster's
+  first pulses (the `crvcoincs` time sits about 40 ns earlier), and every pulse within `--window-ns` of it.
+  The existing `crvlines --emit npz` dumps hold PE-weighted layer points only, not per-SiPM pulses.
+- **Tracker lines** (CRT runs, TrkCrvMatch): `trkdump NTUPLE COUNTERS OUT.npz` rebuilds the selected quality track's
+  line from its association crossing states (`ex_observations.association_rows(..., require_match=False)`, so the
+  lines carry no CRV requirement) and keeps its event's pulses.
+
+`rows LINES.npz COUNTERS CONDITIONS.csv OUT.npz` makes the rows. Options: `--detector-z0-mm` (the reco geometry's
+`mu2e.detectorSystemZ0`: 24171 for extracted v04, 22935 for v05/v06); `--t0-from-pulses` (CRV-only: shifts each line's
+time by the median residual of its crossed rows, since the seed time carries the mean light-propagation delay);
+`--channel-delays` (a first pass with `--t0-window-ns` as the window gives per-channel median residuals, with a
+per-sector fallback, then the final pass uses them); `--neighbours n` (tracker lines: rows for n bars on each side of
+the crossed bar, labelled `dbar`, because the tracker's pointing at the CRV is about one bar wide and the forward
+marginalises the line displacement). The forward fits its own per-channel time offsets; the delays here only centre
+the window.
+
+`crvfastsim.objective.crv_conditions TABLES... --nchan N --out OUT.csv` turns `dbTool print-content` output of the
+CRVSiPM / CRVTime / CRVBadChan tables (or text payloads in the same format) into the fast chain's conditions CSV. The
+tables' channel id is Offline's `4 x CRSScintillatorBarIndex + SiPM`, the same as the forward's, so the mapping is the
+identity. `roc`, `feb`, `febch` come from a `--template` CSV, because the online channel map is not in these tables.
+Outputs of both modules hold detector data and CRV-group constants: they are not kept here.
