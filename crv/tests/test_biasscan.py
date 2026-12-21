@@ -63,11 +63,30 @@ def test_live_roc_selection_drops_failed_fragments():
     counts, p = _pulses(rows)
     mult = B.Accumulator.roc_multiplicity(counts, p["ROC"])
     thr = B.Accumulator.live_thresholds(mult, 0.25)
-    assert thr[0] == pytest.approx(12.5) and thr[1] == pytest.approx(max(1.0, 0.25 * np.median(mult[:, 1][mult[:, 1] > 0])))
+    assert thr[0] == pytest.approx(12.5) and thr[1] == pytest.approx(10.0)          # 0.25 x the 90th percentile (40)
     acc = B.Accumulator()
     acc.add(counts, p, thr)
     assert acc.n_live[0] == 20 and acc.n_live[1] == 10
     assert acc.n_dropped == 10                                          # the single ROC 2 pulse of each even event
+
+
+def test_live_roc_threshold_holds_when_most_events_fail():
+    """ROC 2 fails in 70% of the events and keeps 2 pulses there: a median threshold would fall to 1 and count every
+    failed event as live; the 90th-percentile threshold stays at the live level."""
+    rows = []
+    for e in range(20):
+        nroc2 = 2 if e % 10 < 7 else 40
+        rows += [(e, 1, 1 + k % 24, k % 64, 200.0 + k, 20, 10, 0) for k in range(50)]
+        rows += [(e, 2, 1 + k % 6, k % 64, 300.0 + k, 20, 10, 0) for k in range(nroc2)]
+    counts, p = _pulses(rows)
+    mult = B.Accumulator.roc_multiplicity(counts, p["ROC"])
+    assert max(1.0, 0.25 * np.median(mult[:, 1])) == 1.0                # what the median rule would give
+    thr = B.Accumulator.live_thresholds(mult, 0.25)
+    assert thr[1] == pytest.approx(10.0)
+    acc = B.Accumulator()
+    acc.add(counts, p, thr)
+    assert acc.n_live[0] == 20 and acc.n_live[1] == 6
+    assert acc.n_dropped == 14 * 2
     sel = B.channel_key(np.arange(B.NCH))[0] == 2
     assert acc.n_pulses[sel].sum() == 400
     assert acc.mult_roc[1, 40] == 10 and acc.mult_roc[1, 1] == 10
@@ -102,6 +121,8 @@ def _random_rows(rng, nev, roc_fail_even=False):
 
 
 def test_merge_equals_single_pass(tmp_path):
+    """Merge arithmetic with one set of live thresholds for both halves (reduce_file takes them per shard, so there a
+    merge equals one pass only when the shards' thresholds agree; test_reduce_file covers the per-shard path)."""
     rng = np.random.default_rng(3)
     rows = _random_rows(rng, 30, roc_fail_even=True)
     counts, p = _pulses(rows)
@@ -126,6 +147,19 @@ def test_merge_equals_single_pass(tmp_path):
     assert [s["shard"] for s in json.loads(str(m["meta"]))["shards"]] == [1, 2]
 
 
+def test_merge_refuses_duplicate_shards():
+    rng = np.random.default_rng(6)
+    counts, p = _pulses(_random_rows(rng, 3))
+    a = B.Accumulator()
+    a.add(counts, p, np.ones(B.NROC))
+    d1, d2 = a.to_dict({"url": "f1", "skip": 0}), a.to_dict({"url": "f1", "skip": 100})
+    m = B.merge([d1, d2])                                                # different shards of one file: fine
+    with pytest.raises(ValueError, match="twice"):
+        B.merge([d1, d1])
+    with pytest.raises(ValueError, match="twice"):
+        B.merge([m, d2])                                                 # a shard already inside a merge
+
+
 def test_merge_refuses_different_settings(tmp_path):
     rng = np.random.default_rng(4)
     counts, p = _pulses(_random_rows(rng, 3))
@@ -148,3 +182,52 @@ def test_save_load_roundtrip(tmp_path):
         assert np.array_equal(np.asarray(r[k], np.int64), d[k])
     assert r["area0"].dtype == np.uint32
     assert "ROC 1:" in B.summary(r) and json.loads(str(r["meta"]))["file"] == "x"
+
+
+class _FakeTree:
+    """The slice of an uproot TTree that reduce_file uses: iterate over crvpulses branches, evtinfo leaves."""
+
+    def __init__(self, counts, p, run=124291, subrun=3, ev0=1000):
+        import awkward as ak
+        self.n = len(counts)
+        self.jag = {f"crvpulses.{b}": ak.unflatten(np.asarray(p[b]), counts) for b in B.BRANCHES}
+        self.ev = {"evtinfo/event": np.arange(ev0, ev0 + self.n), "evtinfo/run": np.full(self.n, run),
+                   "evtinfo/subrun": np.full(self.n, subrun)}
+
+    def iterate(self, names, step_size, library):
+        import awkward as ak
+        for i0 in range(0, self.n, step_size):
+            yield ak.Array({k: self.jag[k][i0:i0 + step_size] for k in names})
+
+    def __getitem__(self, name):
+        arr = self.ev[name]
+        return type("Leaf", (), {"array": lambda self_, library: arr})()
+
+
+def test_reduce_file_thresholds_per_file_and_chunking(monkeypatch):
+    """reduce_file over a fake ntuple read in chunks of 7 events: live thresholds from the whole file's multiplicity,
+    histograms equal to one Accumulator pass with those thresholds, the shard metadata filled."""
+    pytest.importorskip("awkward")
+    import sys
+    rng = np.random.default_rng(8)
+    rows = _random_rows(rng, 30, roc_fail_even=True)
+    rows += [(e, 2, 1, 0, 500.0, 20.0, 10.0, 0) for e in range(0, 30, 2)]        # failed events keep one pulse
+    counts, p = _pulses(rows)
+    p = {k: p[k] for k in B.BRANCHES}
+    tree = _FakeTree(counts, p)
+    root = {"EventNtuple/ntuple": tree}
+    fake = type(sys)("uproot")
+    fake.open = lambda path: type("F", (), {"__enter__": lambda s: root, "__exit__": lambda s, *a: False})()
+    monkeypatch.setitem(sys.modules, "uproot", fake)
+    d = B.reduce_file("fake.root", step=7, meta={"url": "fake"})
+    thr = B.Accumulator.live_thresholds(B.Accumulator.roc_multiplicity(counts, p["ROC"]))
+    ref = B.Accumulator()
+    ref.add(counts, p, thr)
+    r = ref.to_dict()
+    m = json.loads(str(d["meta"]))
+    assert m["thresholds"] == thr.tolist() and m["run"] == 124291 and m["subrun"] == 3
+    assert (m["event_first"], m["event_last"], m["url"]) == (1000, 1029, "fake")
+    assert int(d["n_live"][1]) == 15 and int(d["n_dropped"]) == 15
+    assert np.array_equal(d["channel"], r["channel"])
+    for k in B.ROW_KEYS + ("time_feb", "mult_roc", "n_live", "n_events", "n_dropped"):
+        assert np.array_equal(np.asarray(d[k], np.int64), np.asarray(r[k], np.int64)), k

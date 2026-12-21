@@ -53,11 +53,15 @@ t1=$SECONDS
   "${TVR[@]}" python3 code/biasscan.py reduce nts.biasscan.root "out/red_$ID.npz" --meta "$META"
 ) 2>&1 | tee out/reduce.log; rc=${PIPESTATUS[0]}
 t_red=$((SECONDS - t1)); echo "reduce rc $rc seconds $t_red"
-[ "$rc" -eq 0 ] && [ -s "out/red_$ID.npz" ] || exit 7
+[ "$rc" -eq 0 ] && [ -s "out/red_$ID.npz" ] || exit 7       # includes the reducer's exit 3 on out-of-range channels
 echo "{\"dump_s\": $t_dump, \"reduce_s\": $t_red, \"events\": $NEV}" | tee out/grid.json
 
 cp calibration.txt "out/calib_$ID.txt" 2>/dev/null || echo "no calibration table"
-ifdh cp "out/red_$ID.npz" "$OUTDIR/red_$ID.npz" || { echo "copy-out failed"; exit 8; }
+# copy under a temporary name and rename, so an interrupted copy never leaves a truncated red_<id>.npz that the
+# skip-if-exists check would then keep
+ifdh rm "$OUTDIR/tmp_red_$ID.npz" >/dev/null 2>&1
+ifdh cp "out/red_$ID.npz" "$OUTDIR/tmp_red_$ID.npz" || { echo "copy-out failed"; exit 8; }
+ifdh mv "$OUTDIR/tmp_red_$ID.npz" "$OUTDIR/red_$ID.npz" || { echo "rename after copy-out failed"; exit 8; }
 [ -s "out/calib_$ID.txt" ] && { ifdh cp "out/calib_$ID.txt" "$OUTDIR/calib_$ID.txt" || echo "calib copy-out failed"; }
 if [ "${KEEP_NTUPLE:-0}" = 1 ]; then ifdh cp nts.biasscan.root "$OUTDIR/nts_$ID.root" || echo "ntuple copy-out failed"; fi
 rm -f "out/red_$ID.npz"

@@ -20,10 +20,12 @@ Only NumPy, plus uproot and awkward to read the ntuple; no package imports, so a
 - ``n_pulses0``/``n_pulses``: first pulses and all pulses; ``time_feb``: pulse times per FEB (the window edges).
 
 A ROC whose fragment fails to decode in an event loses its pulses there (run 124291: the remapped ROC 4 in every even
-event). An event counts for a ROC only when the ROC has at least ``live_frac`` times its median multiplicity (median
-over the events where it has any pulse); pulses of a ROC outside its live events are dropped everywhere, and
+event). An event counts for a ROC only when the ROC has at least ``live_frac`` times the 90th percentile of its
+multiplicity (over the events where it has any pulse; version 1 used the median, which drops to the failed level when
+the ROC fails in more than half of the events); pulses of a ROC outside its live events are dropped everywhere, and
 ``n_live`` counts the live events per ROC (the denominator of the dark rate). ``mult_roc`` keeps the multiplicity
-histogram per ROC.
+histogram per ROC, so the live count of a version-1 shard can be redone with another threshold. Liveness is per ROC:
+a FEB lost inside a live ROC is not caught here (its ``time_feb`` row is empty or low).
 """
 import argparse
 import json
@@ -31,7 +33,7 @@ import sys
 
 import numpy as np
 
-VERSION = 1
+VERSION = 2                                      # 2: live threshold from the 90th percentile
 NROC, NFEB, NCHF = 4, 24, 64                     # ROC 1..4, FEB 1..24, FEB channel 0..63
 NCH = NROC * NFEB * NCHF
 AREA_EDGES = np.arange(0.0, 3000.0 + 1e-9, 5.0)  # ADC ns (stock CrvCalibration range, 2x finer)
@@ -104,13 +106,16 @@ class Accumulator:
         return np.bincount(ev[ok] * NROC + r[ok], minlength=len(counts) * NROC).reshape(len(counts), NROC)
 
     @staticmethod
-    def live_thresholds(mult, live_frac=0.25):
-        """Per-ROC live threshold: live_frac x the median multiplicity over events with any pulse (at least 1)."""
+    def live_thresholds(mult, live_frac=0.25, quantile=0.9):
+        """Per-ROC live threshold: ``live_frac`` x the ``quantile`` of the multiplicity over events with any pulse
+        (at least 1). A high quantile, not the median, so the threshold stays at the live level when the ROC's
+        fragment fails in most events (failed events may keep a few pulses); it fails only if fewer than
+        1 - ``quantile`` of the events are live."""
         thr = np.ones(NROC)
         for r in range(NROC):
             m = mult[:, r][mult[:, r] > 0]
             if len(m):
-                thr[r] = max(1.0, live_frac * float(np.median(m)))
+                thr[r] = max(1.0, live_frac * float(np.quantile(m, quantile)))
         return thr
 
     def add(self, counts, p, thresholds):
@@ -195,8 +200,18 @@ def load(path):
         return {k: f[k] for k in f.files}
 
 
+_SETTINGS = ("version", "tstart_max", "dmax", "dbin")
+
+
+def _shards(d):
+    """The shard metadata a reduced dict covers (one entry, or the list a merge recorded)."""
+    m = json.loads(str(d["meta"]))
+    return m.get("shards", [m])
+
+
 def merge(ds):
-    """Sum reduced dicts channel by channel (union of channels); edges and settings must agree."""
+    """Sum reduced dicts channel by channel (union of channels); edges and settings must agree, and no shard may
+    appear twice (a shard is identified by its metadata, e.g. url and skip; shards without metadata are not checked)."""
     m0 = json.loads(str(ds[0]["meta"]))
     for d in ds[1:]:
         m = json.loads(str(d["meta"]))
@@ -206,6 +221,13 @@ def merge(ds):
         for k in ("area_edges", "height_edges", "delay_edges", "time_edges"):
             if not np.array_equal(d[k], ds[0][k]):
                 raise ValueError(f"cannot merge: {k} differ")
+    shards = [sh for d in ds for sh in _shards(d)]
+    seen = set()
+    for sh in shards:
+        key = json.dumps({k: v for k, v in sh.items() if k not in _SETTINGS}, sort_keys=True)
+        if key != "{}" and key in seen:
+            raise ValueError(f"cannot merge: shard {key} appears twice")
+        seen.add(key)
     chans = np.unique(np.concatenate([d["channel"] for d in ds]))
     out = {"channel": chans}
     out["roc"], out["feb"], out["febch"] = channel_key(chans)
@@ -225,7 +247,6 @@ def merge(ds):
         out[k] = sum(np.asarray(d[k], np.int64) for d in ds)
     for k in ("area_edges", "height_edges", "delay_edges", "time_edges"):
         out[k] = ds[0][k]
-    shards = [json.loads(str(d["meta"])) for d in ds]
     out["meta"] = json.dumps({k: m0[k] for k in ("version", "tstart_max", "dmax", "dbin")} | {"shards": shards})
     return out
 
@@ -292,6 +313,8 @@ def main(argv=None):
     r.add_argument("--dbin", type=float, default=2.5)
     r.add_argument("--live-frac", type=float, default=0.25)
     r.add_argument("--meta", default="{}", help="JSON object stored with the shard (file, skip, ...)")
+    r.add_argument("--allow-bad-channels", action="store_true",
+                   help="exit 0 even when pulses had an out-of-range (ROC, FEB, channel); default: exit 3")
     mg = sub.add_parser("merge")
     mg.add_argument("out")
     mg.add_argument("inputs", nargs="+")
@@ -301,6 +324,11 @@ def main(argv=None):
     if a.cmd == "reduce":
         d = reduce_file(a.ntuple, a.tstart_max, a.dmax, a.dbin, a.live_frac, meta=json.loads(a.meta))
         save(a.out, d)
+        if int(d["n_bad_channel"]) and not a.allow_bad_channels:
+            print(summary(d))
+            print(f"ERROR: {int(d['n_bad_channel'])} pulses with an out-of-range (ROC, FEB, channel): the channel "
+                  "map (1-based FEB, ROC 1-4) does not match the data")
+            return 3
     elif a.cmd == "merge":
         d = merge([load(p) for p in a.inputs])
         save(a.out, d)

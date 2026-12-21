@@ -3,7 +3,8 @@
 # job, DTYPE float32|float64), then stage 2 with the run biases fitted, gauged on NOMINAL (CSV run,bias_dac).
 # FIT_GROUPS ("run,run,...:run,...", one group per process) splits stage 1 by run: process PROCESS fits only its
 # group's shards and writes stage1_<DTYPE>_g<PROCESS>.npz (stage 2 then runs on the merged groups, not here).
-# FIT_ARGS adds stage-1 options (e.g. --no-tail).
+# FIT_ARGS adds stage-1 options (e.g. --no-tail); FIT_CHI2_MAX (default 5) is the stage-2 row cut on chi2/ndf.
+# Exit codes: 7 stage 1 failed, 8 its copy-out failed, 9 stage 2 failed, 10 its copy-out failed.
 # Image and code from dCache (sha256-checked), run with the cvmfs apptainer nested in the jobsub container (sandbox
 # fallback where the worker has no /dev/fuse), as the fastsim FermiGrid route. Outputs to OUTDIR:
 #   stage1_<DTYPE>.npz, stage2free_<DTYPE>.json, logs/fit_<DTYPE>_<job>.tgz.
@@ -68,8 +69,9 @@ S1="stage1_$DTYPE$TAGG.npz"
 [ "${PIPESTATUS[0]}" -eq 0 ] && [ -s "out/$S1" ] || exit 7
 ifdh cp "out/$S1" "$OUTDIR/$S1" || { echo "copy-out failed"; exit 8; }
 if [ -n "$TAGG" ]; then grep -hE "Maximum resident|Elapsed \(wall" out/time_*.txt 2>/dev/null; echo "done $(date -u +%FT%TZ)"; exit 0; fi
-"${B[@]}" python3 -m $M stage2free "out/stage2free_$DTYPE.json" "out/stage1_$DTYPE.npz" --nominal in/nominal.csv --all-fitted --chi2-max 1e9 \
-  2>&1 | tee out/stage2.log
-[ -s "out/stage2free_$DTYPE.json" ] && ifdh cp "out/stage2free_$DTYPE.json" "$OUTDIR/stage2free_$DTYPE.json"
+"${B[@]}" python3 -m $M stage2free "out/stage2free_$DTYPE.json" "out/stage1_$DTYPE.npz" --nominal in/nominal.csv \
+  --chi2-max "${FIT_CHI2_MAX:-5}" 2>&1 | tee out/stage2.log
+[ "${PIPESTATUS[0]}" -eq 0 ] && [ -s "out/stage2free_$DTYPE.json" ] || { echo "stage2free failed"; exit 9; }
+ifdh cp "out/stage2free_$DTYPE.json" "$OUTDIR/stage2free_$DTYPE.json" || { echo "stage-2 copy-out failed"; exit 10; }
 grep -hE "Maximum resident|Elapsed \(wall" out/time_*.txt 2>/dev/null
 echo "done $(date -u +%FT%TZ)"

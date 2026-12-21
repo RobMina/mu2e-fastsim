@@ -1,7 +1,8 @@
 #!/bin/bash
 # CRV SiPM bias scan on FermiGrid (worker grid_biasscan.sh). Run from a data-area directory on the submit host with
 # site.env sourced (CRVFS_PNFS, CRVFS_DCACHE) and a valid grid token.
-#   submit_biasscan.sh manifest                    metacat: did, run, events of every file of biasscan_runs.txt
+#   submit_biasscan.sh manifest                    metacat: did, run, events of every file of biasscan_runs.txt; stops
+#                                                  when a file is only on tape (prestage first, or ALLOW_NEARLINE=1)
 #   submit_biasscan.sh test|campaign               dry run: shard list, staged paths, the exact jobsub_submit command
 #   submit_biasscan.sh test|campaign --submit      stage what is missing (ifdh cp, read back), then submit
 #   submit_biasscan.sh fit [--submit]               two fit jobs (float64, float32) over the campaign outputs; needs
@@ -46,7 +47,22 @@ for run, did, nev in sorted(rows):
 EOF
   awk '{print $1}' "$MANIFEST.tmp" | mdh print-url -s root -l tape - > urls.tmp || { echo "mdh print-url failed"; exit 1; }
   paste -d' ' "$MANIFEST.tmp" urls.tmp > "$MANIFEST" && rm -f "$MANIFEST.tmp" urls.tmp manifest.json
-  awk '{n++; e+=$3} END {print n " files, " e " events"}' "$MANIFEST"; echo "manifest: $MANIFEST"
+  awk '{n++; e+=$3} END {print n " files, " e " events"}' "$MANIFEST"
+  # the workers stream the tape-backed files with xrootd: a file that is only on tape (NEARLINE) blocks every shard
+  # on a recall and overruns the lifetime, so refuse such a manifest unless ALLOW_NEARLINE=1 (prestage first:
+  # mdh prestage-files -v $DATASET, or per file)
+  mdh query-dcache -o -v "$DATASET" > dcache.tmp || { echo "mdh query-dcache failed"; exit 1; }
+  awk 'NR == FNR {d = $1; sub(/^[^:]*:/, "", d); want[d] = 1; next}
+       /NEARLINE/ && !/ONLINE/ {for (i = 1; i <= NF; i++) {f = $i; sub(/^[^:]*:/, "", f); if (f in want) print f}}' \
+      "$MANIFEST" dcache.tmp | sort -u > nearline.txt
+  rm -f dcache.tmp
+  if [ -s nearline.txt ]; then
+    echo "$(wc -l < nearline.txt) manifest files are only on tape (list: $PWD/nearline.txt)"
+    if [ "${ALLOW_NEARLINE:-0}" != 1 ]; then rm -f "$MANIFEST"; echo "STOP: prestage them (or ALLOW_NEARLINE=1)"; exit 1; fi
+  else
+    echo "every manifest file is online"; rm -f nearline.txt
+  fi
+  echo "manifest: $MANIFEST"
   exit 0
 fi
 

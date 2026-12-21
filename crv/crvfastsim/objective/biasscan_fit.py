@@ -16,7 +16,10 @@ Stage 1, per run and channel (all channels of a run in one batched device fit, f
 Stage 2 (needs the bias of every run and FEB, in bias-DAC units): per channel the weighted line
 ``g = s (V - V_bd)`` over runs (V_bd and s with their covariance, in DAC: the DAC-to-volt conversion is not used); per
 FEB the laws ``lam = a V_ov + b V_ov^2``, ``rate = r1 V_ov + r2 V_ov^2`` and ``p_delayed = ap V_ov`` over its
-channels and runs, V_ov = V - V_bd of each channel.
+channels and runs, V_ov = V - V_bd of each channel. Rows enter only when the fit converged with a positive-definite
+Hessian, chi2/ndf is below a cut and n, gain and q0 are off their bounds (stage 1 records a per-parameter bound mask).
+``stage2free`` fits the run biases too (a robust weighted rank-2 fit gauged on a nominal step list; the gauge
+covariance is part of every absolute error, and runs without a nominal value are flagged as inferred).
 
     python -m crvfastsim.objective.biasscan_fit stage1 OUT.npz red_*.npz [--dtype float32|float64]
     python -m crvfastsim.objective.biasscan_fit stage2 OUT.json stage1_*.npz --bias bias.csv
@@ -100,7 +103,7 @@ def delayed_fraction(d, rate, delayed_window=55.0):
     """Later pulses in the same digi per first pulse, and the same minus the dark-rate expectation
     ``rate x delayed_window`` (the in-digi acceptance width, ns); binomial-like error from the counts."""
     n0 = np.asarray(d["n_pulses0"], np.float64)
-    n1 = np.asarray(d["area1"], np.float64).sum(-1)
+    n1 = np.asarray(d["n_pulses"], np.float64) - n0                   # every later pulse, not only those in the area range
     with np.errstate(divide="ignore", invalid="ignore"):
         raw = np.where(n0 > 0, n1 / n0, np.nan)
         err = np.where(n0 > 0, np.sqrt(np.maximum(n1, 1.0)) / n0, np.nan)
@@ -186,7 +189,7 @@ def _fit_area_block(hist, edges, dtype="float64", lo_frac=0.6, n_pe_hi=4.5, lm_i
     avalanche partly inside the integration; ``tail_scale``: mean charge fraction it adds, in cells, before the
     truncation at one cell). Returns a dict: ``params`` [K, P] (:data:`PNAMES`, or :data:`PNAMES_NOTAIL` without the
     tail), ``errors`` [K, P], ``chi2``, ``ndf``, ``converged``, ``hess_ok``, ``fitted`` (enough entries in the
-    window) and ``window`` [K, 2]."""
+    window), ``window`` [K, 2], ``bound`` (:func:`bound_mask`) and ``fit_bytes`` (4 or 8: the dtype the fit ran in)."""
     import jax
     import jax.numpy as jnp
 
@@ -221,36 +224,77 @@ def _fit_area_block(hist, edges, dtype="float64", lo_frac=0.6, n_pe_hi=4.5, lm_i
         except np.linalg.LinAlgError:
             pass
     ndf = mask.sum(-1) - npar
-    return {"params": np.asarray(res.params, np.float64), "errors": err, "chi2": np.asarray(res.chi2, np.float64),
+    par = np.asarray(res.params, np.float64)
+    return {"params": par, "errors": err, "chi2": np.asarray(res.chi2, np.float64),
             "ndf": ndf, "converged": np.asarray(res.converged), "hess_ok": np.asarray(res.hess_ok),
-            "fitted": fitted, "window": np.stack([lo_frac * g0, n_pe_hi * g0], -1)}
+            "fitted": fitted, "window": np.stack([lo_frac * g0, n_pe_hi * g0], -1),
+            "bound": bound_mask(par, lo, hi), "fit_bytes": np.full(K, np.dtype(res.params.dtype).itemsize, np.int8)}
+
+
+def bound_mask(params, lo, hi, eps=1e-3):
+    """Bit i set where parameter i sits within ``eps`` x (hi - lo) of a bound. The sine map of ``bounded_lm_jax`` has
+    zero slope at a bound, so a pinned parameter still reports ``converged`` and a finite error: the mask is the only
+    record of it."""
+    span = np.asarray(hi, np.float64) - np.asarray(lo, np.float64)
+    near = (params - lo < eps * span) | (hi - params < eps * span)
+    return (near.astype(np.int64) << np.arange(params.shape[1])).sum(-1)
+
+
+def _stage1_run(run, d, dtype, **kw):
+    """Stage-1 columns of one run (a merged reduced dict)."""
+    f = fit_area_spectra(d["area0"], d["area_edges"], dtype, **kw)
+    names = PNAMES if f["params"].shape[1] == len(PNAMES) else PNAMES_NOTAIL
+    rate, rate_err, L = dark_rate(d)
+    draw, dcorr, derr = delayed_fraction(d, rate)
+    srate, srate_err = delay_slope_rate(d)
+    K = len(d["channel"])
+    cols = {"run": np.full(K, run), "channel": d["channel"], "roc": d["roc"], "feb": d["feb"],
+            "febch": d["febch"], "bar": d["bar"], "sipm": d["sipm"], "n_pulses": d["n_pulses"],
+            "n_live": np.asarray(d["n_live"])[d["roc"] - 1], "window_ns": L,
+            "rate": rate, "rate_err": rate_err, "rate_delay": srate, "rate_delay_err": srate_err,
+            "p_delayed_raw": draw, "p_delayed": dcorr, "p_delayed_err": derr,
+            "chi2": f["chi2"], "ndf": f["ndf"], "converged": f["converged"], "hess_ok": f["hess_ok"],
+            "fitted": f["fitted"], "bound": f["bound"], "fit_bytes": f["fit_bytes"],
+            "win_lo": f["window"][:, 0], "win_hi": f["window"][:, 1]}
+    for i, p in enumerate(names):
+        cols[p] = f["params"][:, i]
+        cols[p + "_err"] = f["errors"][:, i]
+    return {k: np.asarray(v) for k, v in cols.items()}
+
+
+def _table(parts, dtype, kw, names):
+    out = {k: np.concatenate([p_[k] for p_ in parts]) for k in parts[0]}
+    out["meta"] = json.dumps({"dtype": dtype, "params": list(names), **kw})
+    return out
 
 
 def stage1(reduced, dtype="float64", **kw):
     """Stage-1 table (flat arrays over every (run, channel)) from a list of reduced shard dicts."""
-    rows = defaultdict(list)
-    for run, d in merge_by_run(reduced).items():
-        f = fit_area_spectra(d["area0"], d["area_edges"], dtype, **kw)
-        names = PNAMES if f["params"].shape[1] == len(PNAMES) else PNAMES_NOTAIL
-        rate, rate_err, L = dark_rate(d)
-        draw, dcorr, derr = delayed_fraction(d, rate)
-        srate, srate_err = delay_slope_rate(d)
-        K = len(d["channel"])
-        cols = {"run": np.full(K, run), "channel": d["channel"], "roc": d["roc"], "feb": d["feb"],
-                "febch": d["febch"], "bar": d["bar"], "sipm": d["sipm"], "n_pulses": d["n_pulses"],
-                "n_live": np.asarray(d["n_live"])[d["roc"] - 1], "window_ns": L,
-                "rate": rate, "rate_err": rate_err, "rate_delay": srate, "rate_delay_err": srate_err,
-                "p_delayed_raw": draw, "p_delayed": dcorr, "p_delayed_err": derr,
-                "chi2": f["chi2"], "ndf": f["ndf"], "converged": f["converged"], "hess_ok": f["hess_ok"],
-                "fitted": f["fitted"], "win_lo": f["window"][:, 0], "win_hi": f["window"][:, 1]}
-        for i, p in enumerate(names):
-            cols[p] = f["params"][:, i]
-            cols[p + "_err"] = f["errors"][:, i]
-        for k, v in cols.items():
-            rows[k].append(np.asarray(v))
-    out = {k: np.concatenate(v) for k, v in rows.items()}
-    out["meta"] = json.dumps({"dtype": dtype, **{k: v for k, v in kw.items()}})
-    return out
+    parts = [_stage1_run(run, d, dtype, **kw) for run, d in merge_by_run(reduced).items()]
+    return _table(parts, dtype, kw, PNAMES if kw.get("tail", True) else PNAMES_NOTAIL)
+
+
+def shard_run(path):
+    """Run of a reduced shard file, read from its metadata only (np.load reads members lazily)."""
+    with np.load(path, allow_pickle=False) as f:
+        m = json.loads(str(f["meta"]))
+    return int(m.get("shards", [m])[0].get("run", -1))
+
+
+def stage1_files(paths, dtype="float64", **kw):
+    """:func:`stage1` from shard files, loading and merging one run at a time (memory set by the largest run, not by
+    the number of shards)."""
+    groups = defaultdict(list)
+    for p_ in paths:
+        groups[shard_run(p_)].append(p_)
+    parts = []
+    for run in sorted(groups):
+        ds = [B.load(p_) for p_ in groups[run]]
+        d = B.merge(ds) if len(ds) > 1 else ds[0]
+        del ds
+        parts.append(_stage1_run(run, d, dtype, **kw))
+        print(f"run {run}: {len(groups[run])} shards, {len(d['channel'])} channels", flush=True)
+    return _table(parts, dtype, kw, PNAMES if kw.get("tail", True) else PNAMES_NOTAIL)
 
 
 # ---------------------------------------------------------------- stage 2 (NumPy)
@@ -274,12 +318,26 @@ def wls(X, y, w):
     return beta, np.linalg.inv(A)
 
 
+BOUND_PARAMS = ("n", "gain", "q0")
+
+
+def select_rows(t, chi2_max=5.0, bound_params=BOUND_PARAMS):
+    """Rows usable for the gain law: fitted, converged *and* with a positive-definite Hessian, a finite positive gain
+    error, chi2/ndf below ``chi2_max``, and none of ``bound_params`` at a fit bound (``bound`` bit mask of stage 1;
+    a gain pinned at 0.5 or 1.6 x the peak guess is a failed fit that still reports converged)."""
+    ok = (np.asarray(t["fitted"], bool) & np.asarray(t["converged"], bool) & np.asarray(t["hess_ok"], bool)
+          & np.isfinite(t["gain_err"]) & (t["gain_err"] > 0) & (t["chi2"] / np.maximum(t["ndf"], 1) < chi2_max))
+    if "bound" in t:
+        bits = sum(1 << PNAMES.index(p) for p in bound_params)
+        ok &= (np.asarray(t["bound"], np.int64) & bits) == 0
+    return ok
+
+
 def stage2(t, bias, min_runs=3, chi2_max=5.0):
-    """SiPM law from a stage-1 table ``t`` and a bias table (see :func:`read_bias`). Uses fitted, converged rows with
-    chi2/ndf below ``chi2_max``. Returns {"channels": [...], "febs": [...]}."""
+    """SiPM law from a stage-1 table ``t`` and a bias table (see :func:`read_bias`). Uses the rows of
+    :func:`select_rows`. Returns {"channels": [...], "febs": [...]}."""
     V = np.array([bias_of(bias, int(r), int(c), int(f)) for r, c, f in zip(t["run"], t["roc"], t["feb"])])
-    ok = (t["fitted"] & t["converged"] & np.isfinite(V) & np.isfinite(t["gain_err"]) & (t["gain_err"] > 0)
-          & (t["chi2"] / np.maximum(t["ndf"], 1) < chi2_max))
+    ok = select_rows(t, chi2_max) & np.isfinite(V)
     chans, febs = [], defaultdict(list)
     vbd = {}
     for ch in np.unique(t["channel"][ok]):
@@ -329,19 +387,75 @@ def stage2(t, bias, min_runs=3, chi2_max=5.0):
     return {"channels": chans, "febs": list(febs.values()), "units": "bias DAC (DAC-to-volt conversion not used)"}
 
 
-def stage2_free_bias(t, nominal, chi2_max=5.0, min_runs=3, require_converged=True, impute_iterations=200):
+def rank2_robust(G, W, u0, min_runs=3, n_clip=5.0, clip_rounds=5, n_iter=200, tol=1e-10):
+    """Weighted, outlier-robust rank-2 fit ``G[c, r] ~ a_c u_r + b_c`` over the entries with ``W > 0`` (weights
+    1 / sigma^2), by alternating weighted least squares from ``u0``: channel lines for fixed u, then u for fixed lines,
+    u normalised to mean 0 and rms 1 after each step (the gauge, so u cannot shrink onto flat lines). After each fit,
+    entries whose pull exceeds ``n_clip`` robust sigmas (1.4826 x MAD of the inlier pulls) are dropped and the fit is
+    redone; channels left with fewer than ``min_runs`` inliers drop out. Returns a dict: u, a, b, inlier mask, the
+    robust pull scale, var_u (the run-coordinate variance, scale^2 / sum_c w a_c^2) and the channel mask."""
+    obs = W > 0
+    inl = obs.copy()
+    u = (u0 - u0.mean()) / u0.std()
+    scale = 1.0
+
+    def lines(Wi, Gz, u):
+        S0, S1, S2 = Wi.sum(1), Wi @ u, Wi @ (u * u)
+        T0, T1 = (Wi * Gz).sum(1), (Wi * Gz) @ u
+        det = S0 * S2 - S1 * S1
+        ok = det > 1e-12 * np.maximum(S0 * S2, 1e-300)
+        dd = np.where(ok, det, 1.0)
+        return np.where(ok, (S0 * T1 - S1 * T0) / dd, 0.0), np.where(ok, (S2 * T0 - S1 * T1) / dd, 0.0), ok
+
+    for _ in range(clip_rounds + 1):
+        ch = inl.sum(1) >= min_runs
+        Wi = np.where(inl & ch[:, None], W, 0.0)
+        Gz = np.where(inl, G, 0.0)
+        for _ in range(n_iter):
+            a, b, okc = lines(Wi, Gz, u)
+            Wa = Wi * okc[:, None]
+            den = (Wa * a[:, None] ** 2).sum(0)
+            if np.any(den <= 0):
+                raise ValueError("a run has no channel line left in the rank-2 fit")
+            un = (Wa * (Gz - b[:, None]) * a[:, None]).sum(0) / den
+            un = (un - un.mean()) / un.std()
+            if un @ u < 0:
+                un = -un
+            step = np.max(np.abs(un - u))
+            u = un
+            if step < tol:
+                break
+        a, b, okc = lines(Wi, Gz, u)
+        ch &= okc
+        pull = np.where(obs, (G - (a[:, None] * u[None, :] + b[:, None])) * np.sqrt(W), np.nan)
+        pin = pull[inl & ch[:, None]]
+        scale = float(1.4826 * np.median(np.abs(pin - np.median(pin))))
+        if not scale > 0:
+            scale = 1.0
+            break
+        new = obs & ch[:, None] & (np.abs(np.nan_to_num(pull, nan=np.inf)) <= n_clip * scale)
+        if np.array_equal(new, inl):
+            break
+        inl = new
+    Wa = np.where(inl & ch[:, None], W, 0.0)
+    var_u = scale ** 2 / (Wa * a[:, None] ** 2).sum(0)
+    return {"u": u, "a": a, "b": b, "inlier": inl & ch[:, None], "scale": scale, "var_u": var_u, "channels": ch}
+
+
+def stage2_free_bias(t, nominal, chi2_max=5.0, min_runs=3, impute_iterations=200, n_clip=5.0):
     """Stage 2 with the bias of every run a fitted nuisance (the run configuration may not record the scan step).
 
-    ``g_rc = s_c (V_r - V_bd,c)`` makes the channels x runs gain matrix rank 2 (span of V and 1), so after centring
-    each channel over the runs, the leading right singular vector is V up to an affine map. That map is fixed by
-    ``nominal`` ({run: bias_dac}, e.g. an ECL or DocDB step list) with a least-squares fit over the runs that have a
-    nominal value. Channels with at least ``min_runs`` selected runs enter; their missing runs are filled by rank-2
-    imputation (refit the singular vector and each channel's line, refill, repeat). Each channel's line is then a
-    weighted fit in that scale. The estimate is direct (no iteration), so it cannot collapse onto flat lines the way
-    an alternating fit with a refitted gauge does. Returns the per-run fitted bias, the nominal one and the residual,
-    the gauge map, the rank-2 residual per run and the per-channel lines (bias DAC)."""
-    ok = (t["fitted"] & (t["converged"] if require_converged else t["hess_ok"]) & np.isfinite(t["gain_err"])
-          & (t["gain_err"] > 0) & (t["chi2"] / np.maximum(t["ndf"], 1) < chi2_max))
+    ``g_rc = s_c (V_r - V_bd,c)`` makes the channels x runs gain matrix rank 2 (span of V and 1). Rows come from
+    :func:`select_rows`. A start for the run coordinate u is the leading right singular vector of the
+    channel-centred matrix, with missing entries filled by rank-2 imputation; :func:`rank2_robust` then refits it
+    with the fit weights, normalised u and 5-sigma outlier rejection. ``nominal`` ({run: bias_dac}, e.g. an ECL or
+    DocDB step list) fixes the affine gauge V = A u + C by least squares over the runs it lists; the gauge covariance
+    (scaled by the residual variance) goes into every absolute error, and runs without a nominal value (e.g. the ECL
+    5456 scan) are flagged ``bias_inferred``: their bias comes only from the channel lines shared with the gauged
+    runs. Channel lines are weighted fits in V over the inlier rows. ``v_bd_dac_err_stat`` is the channel's own error
+    (V fixed, scaled by the robust pull scale when above 1), ``v_bd_dac_err_gauge`` the gauge part (common to all
+    channels: fully correlated), ``v_bd_dac_err`` both in quadrature. Units: bias DAC."""
+    ok = select_rows(t, chi2_max)
     runs = np.unique(t["run"][ok])
     chans = np.unique(t["channel"][ok])
     ri = {r: i for i, r in enumerate(runs)}
@@ -355,12 +469,14 @@ def stage2_free_bias(t, nominal, chi2_max=5.0, min_runs=3, require_converged=Tru
         raise ValueError("need a nominal bias for at least two runs")
     G = np.full((len(chans), len(runs)), np.nan)
     G[C, R] = g
+    Wm = np.zeros_like(G)
+    Wm[C, R] = w
     have = np.isfinite(G)
     use = have.sum(axis=1) >= min_runs
     if use.sum() < 2:
         raise ValueError(f"need at least two channels with {min_runs} or more selected runs")
     Gu, Hu = G[use], have[use]
-    # missing entries: rank-2 imputation (fill, take the leading singular vector, refit every channel's line, refill)
+    # start: rank-2 imputation (fill, take the leading singular vector, refit every channel's line, refill)
     col = np.array([np.nanmedian(Gu[:, i] - np.nanmean(Gu, axis=1)) for i in range(len(runs))])
     M = np.where(Hu, Gu, np.nanmean(Gu, axis=1, keepdims=True) + col[None, :])
     for _ in range(impute_iterations):
@@ -375,43 +491,70 @@ def stage2_free_bias(t, nominal, chi2_max=5.0, min_runs=3, require_converged=Tru
         M = M_new
         if done:
             break
-    v = vt[0]
-    a, b = np.polyfit(v[hasn], nom[hasn], 1)
-    V = a * v + b
+    rr = rank2_robust(np.where(Hu, Gu, 0.0), np.where(Hu, Wm[use], 0.0), vt[0], min_runs=min_runs, n_clip=n_clip)
+    u, inl = rr["u"], rr["inlier"]
+    # gauge V = A u + C over the runs with a nominal value, with its covariance
+    Xg = np.stack([u[hasn], np.ones(hasn.sum())], -1)
+    (A, Cg), *_ = np.linalg.lstsq(Xg, nom[hasn], rcond=None)
+    resid_n = nom[hasn] - Xg @ np.array([A, Cg])
+    dof = int(hasn.sum()) - 2
+    s2 = float(resid_n @ resid_n / dof) if dof > 0 else np.nan
+    cov_g = s2 * np.linalg.inv(Xg.T @ Xg)
+    V = A * u + Cg
     resid = V - nom
-    X = np.stack([V, np.ones_like(V)], -1)
-    rank2 = np.where(Hu, Gu - (X @ np.linalg.lstsq(X, M.T, rcond=None)[0]).T, np.nan)
+    Xr = np.stack([u, np.ones_like(u)], -1)
+    V_err_gauge = np.sqrt(np.einsum("ri,ij,rj->r", Xr, cov_g, Xr))
+    V_err_rel = np.abs(A) * np.sqrt(rr["var_u"])
+    pred = rr["a"][:, None] * u[None, :] + rr["b"][:, None]
+    res2 = np.where(inl, Gu - pred, np.nan)
+    infl = max(1.0, rr["scale"])
     out_ch = []
-    for c in chans:
-        s = C == ci[c]
-        if len(np.unique(R[s])) < min_runs:
+    for k, c in enumerate(chans[use]):
+        h = inl[k]
+        if h.sum() < min_runs:
             continue
-        Xc = np.stack([V[R[s]], np.ones(s.sum())], -1)
+        Xc = np.stack([V[h], np.ones(h.sum())], -1)
         try:
-            (s_, k_), cov = wls(Xc, g[s], w[s])
+            (s_, k_), cov = wls(Xc, Gu[k, h], Wm[use][k, h])
         except np.linalg.LinAlgError:
             continue
         if not (np.isfinite(s_) and s_ != 0 and np.all(np.diag(cov) > 0)):
             continue
+        vb = -k_ / s_
         jac = np.array([k_ / s_ ** 2, -1.0 / s_])
-        i0 = np.flatnonzero(ok)[np.flatnonzero(s)[0]]
+        e_stat = infl * float(np.sqrt(jac @ cov @ jac))
+        xb = np.array([(vb - Cg) / A, 1.0])
+        e_g = float(np.sqrt(xb @ cov_g @ xb))
+        i0 = np.flatnonzero(ok)[np.flatnonzero(C == ci[c])[0]]
         out_ch.append({"channel": int(c), "roc": int(t["roc"][i0]), "feb": int(t["feb"][i0]),
-                       "febch": int(t["febch"][i0]), "n_runs": int(s.sum()), "slope": float(s_),
-                       "slope_err": float(np.sqrt(cov[0, 0])), "v_bd_dac": float(-k_ / s_),
-                       "v_bd_dac_err": float(np.sqrt(jac @ cov @ jac))})
+                       "febch": int(t["febch"][i0]), "n_runs": int(h.sum()), "n_outliers": int((Hu[k] & ~h).sum()),
+                       "slope": float(s_), "slope_err": infl * float(np.sqrt(cov[0, 0])), "v_bd_dac": float(vb),
+                       "v_bd_dac_err_stat": e_stat, "v_bd_dac_err_gauge": e_g,
+                       "v_bd_dac_err": float(np.hypot(e_stat, e_g))})
     return {"runs": [{"run": int(r), "bias_fit_dac": float(V[i]),
+                      "bias_fit_err_dac": float(np.hypot(V_err_gauge[i], V_err_rel[i])),
+                      "bias_fit_err_rel_dac": float(V_err_rel[i]),
+                      "bias_inferred": not bool(hasn[i]),
                       "bias_nominal_dac": None if not hasn[i] else float(nom[i]),
                       "residual_dac": None if not hasn[i] else float(resid[i]),
-                      "rank2_rms_gain": float(np.sqrt(np.nanmean(rank2[:, i] ** 2))), "n_channels": int(Hu[:, i].sum())} for i, r in enumerate(runs)],
-            "gauge": {"note": "least-squares affine map of the leading singular vector onto the nominal list",
-                      "scale": float(a), "offset": float(b), "rms_residual_dac": float(np.sqrt(np.mean(resid[hasn] ** 2))),
-                      "singular_value_ratios": (sv[:4] / sv[0]).tolist(), "n_channels_svd": int(use.sum())},
-            "channels": out_ch, "units": "bias DAC (scale and offset fixed by the nominal list)"}
+                      "rank2_rms_gain": float(np.sqrt(np.nanmean(res2[:, i] ** 2))),
+                      "n_channels": int(inl[:, i].sum()), "n_outliers": int((Hu[:, i] & ~inl[:, i]).sum())}
+                     for i, r in enumerate(runs)],
+            "gauge": {"note": "least-squares affine map V = scale u + offset of the robust rank-2 run coordinate onto "
+                              "the nominal list; its covariance (residual variance x (X^T X)^-1) is in every absolute "
+                              "error and is common to all channels",
+                      "scale": float(A), "offset": float(Cg), "cov": cov_g.tolist(),
+                      "rms_residual_dac": float(np.sqrt(np.mean(resid[hasn] ** 2))), "n_nominal_runs": int(hasn.sum()),
+                      "singular_value_ratios": (sv[:4] / sv[0]).tolist(), "n_channels_svd": int(rr["channels"].sum()),
+                      "pull_scale": rr["scale"], "n_clip": n_clip,
+                      "n_outliers": int((Hu & ~inl).sum()), "n_entries": int(Hu.sum())},
+            "channels": out_ch,
+            "units": "bias DAC (DAC-to-volt conversion unknown; scale and offset fixed by the nominal list)"}
 
 
 def compare(a, b, keys=("gain", "lam", "q0", "s0", "s1", "p_tail", "tail_scale")):
     """float32 vs float64 agreement of two stage-1 tables on the same rows: max |a - b| / err per parameter."""
-    s = a["fitted"] & b["fitted"] & a["converged"] & b["converged"]
+    s = a["fitted"] & b["fitted"] & a["converged"] & b["converged"] & a["hess_ok"] & b["hess_ok"]
     out = {}
     for k in (k for k in keys if k in a and k in b):
         e = np.maximum(a[k + "_err"][s], 1e-30)
@@ -445,19 +588,16 @@ def main(argv=None):
     s3.add_argument("inputs", nargs="+")
     s3.add_argument("--nominal", required=True, help="CSV run,bias_dac (an ECL or DocDB step list)")
     s3.add_argument("--chi2-max", type=float, default=5.0, help="row cut on chi2/ndf of the spectrum fit")
-    s3.add_argument("--all-fitted", action="store_true",
-                    help="use every fitted row with a positive-definite Hessian, not only converged ones")
     c = sub.add_parser("compare")
     c.add_argument("a")
     c.add_argument("b")
     a = ap.parse_args(argv)
     if a.cmd == "stage1":
-        t = stage1([B.load(p) for p in a.inputs], a.dtype, lo_frac=a.lo_frac, n_pe_hi=a.n_pe_hi,
-                   tail=not a.no_tail)
+        t = stage1_files(a.inputs, a.dtype, lo_frac=a.lo_frac, n_pe_hi=a.n_pe_hi, tail=not a.no_tail)
         _save(a.out, t)
-        ok = t["fitted"] & t["converged"]
-        print(f"{len(t['run'])} rows, {int(t['fitted'].sum())} fitted, {int(ok.sum())} converged, "
-              f"median chi2/ndf {np.nanmedian(t['chi2'][ok] / np.maximum(t['ndf'][ok], 1)):.2f}")
+        ok = select_rows(t, np.inf)
+        print(f"{len(t['run'])} rows, {int(t['fitted'].sum())} fitted, {int(ok.sum())} converged with a positive "
+              f"Hessian and n, gain, q0 off their bounds, median chi2/ndf {np.nanmedian(t['chi2'][ok] / np.maximum(t['ndf'][ok], 1)):.2f}")
     elif a.cmd == "stage2":
         ts = [B.load(p) for p in a.inputs]
         t = {k: np.concatenate([x[k] for x in ts]) for k in ts[0] if k != "meta"}
@@ -470,7 +610,7 @@ def main(argv=None):
         t = {k: np.concatenate([x[k] for x in ts]) for k in ts[0] if k != "meta"}
         with open(a.nominal) as f:
             nominal = {int(r["run"]): float(r["bias_dac"]) for r in csv.DictReader(x for x in f if not x.startswith("#"))}
-        res = stage2_free_bias(t, nominal, chi2_max=a.chi2_max, require_converged=not a.all_fitted)
+        res = stage2_free_bias(t, nominal, chi2_max=a.chi2_max)
         with open(a.out, "w") as f:
             json.dump(res, f, indent=1)
         print(f"{len(res['runs'])} runs, {len(res['channels'])} channels, gauge rms {res['gauge']['rms_residual_dac']:.2f} DAC")
