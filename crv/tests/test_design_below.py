@@ -600,6 +600,26 @@ def _half_scattered(counters, n=300, seed=5):
     return mu, _with(mu, BL.Replicas(n, R, aff, *seg))
 
 
+def test_blocks_of_a_replica_sample_keep_the_replica_view(counters):
+    """fom.sub_muons marks the blocks of a sample with replicas, so a block with no affected muons is still the replica
+    view (its lines unbounded segments, as in the whole sample's view) and crossings_reach takes the same path for its
+    muons in any block; a sample without replicas stays straight lines."""
+    mu, mb = _half_scattered(counters)
+    whole = BL.track_view(mb)
+    blk = F.sub_muons(mb, slice(200, 237))
+    assert not len(blk["below"].aff)
+    tv = BL.track_view(blk)
+    assert not tv.straight and tv.n == 37 and tv.n_rep == 37
+    rows = np.flatnonzero(np.isin(whole.rep, np.arange(200, 237)))     # the muons' own lines in the whole view
+    for f in ("origin", "direction", "p", "t0", "t1"):
+        np.testing.assert_array_equal(getattr(tv, f), getattr(whole, f)[rows], err_msg=f)
+    np.testing.assert_array_equal(tv.rep_proxy, whole.rep_proxy[200:237])
+    np.testing.assert_array_equal(tv.rep_w, 1.0)
+    assert F.sub_muons(F.sub_muons(mb, slice(150, 300)), slice(0, 10)).get("replica_view")
+    assert BL.track_view(F.sub_muons(mu, slice(0, 37))).straight
+    assert "replica_view" not in F.sub_muons(mu, slice(0, 37))
+
+
 def test_block_is_the_subset(counters):
     _, mb = _half_scattered(counters)
     rp = mb["below"]
