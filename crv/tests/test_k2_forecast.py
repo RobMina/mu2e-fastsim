@@ -19,6 +19,7 @@ import jax.numpy as jnp  # noqa: E402
 from hepsimlib.testing.gradcheck import check_jacobian  # noqa: E402
 
 from crvfastsim.objective import k2_forecast as K  # noqa: E402
+from scintfibrefastsim.response import expected_jax as EJ  # noqa: E402
 from crvfastsim.response import expected as EXP  # noqa: E402
 from crvfastsim.response import sipm  # noqa: E402
 from test_expected_mode import HALF_LENGTH, _config, _geometry, _table  # noqa: E402
@@ -183,6 +184,76 @@ def test_traced_forward_local_derivatives(setup, chunk):
         np.testing.assert_allclose(jac[:, :, j], fd, rtol=2e-4, atol=2e-6, err_msg=f"chord input {j}")
 
 
+def _chunks(s, seeds=(31, 32, 33), n=(14, 9, 20)):
+    """Host chunks of different sizes (rows per table key, slots, substep capacity differ)."""
+    out = []
+    for seed, k in zip(seeds, n):
+        args, _, bar = _chord_args(s, _lines(s["geom"], k, seed=seed))
+        loc = np.asarray(K.chord_inputs(jnp.zeros(K.N_GEO), *args), np.float64)
+        out.append((_steps_from_chord(s["geom"], bar, loc), bar, loc))
+    return out
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_padded_chunk_shapes(setup, dtype):
+    # host side only (no compile): every chunk of a group pads to one shape once the high-water marks are set;
+    # the real rows and slots come first and are unchanged, padded rows have no substeps and write past them
+    s = setup
+    fwd = K.ChordForward(s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], dtype=dtype)
+    cas = [fwd.chunk_arrays(st, np.full(len(b), 13), np.arange(len(b))) for st, b, _ in _chunks(s)]
+    assert len({(tuple(len(ca["fixed"][k]["nsub"]) for k in ca["keys"]), len(ca["slots"])) for ca in cas}) > 1
+    for ca in cas:
+        fwd.padded(ca, "g")
+
+    def shape(p):
+        return p["keys"], len(p["slots"]), p["sbs"], tuple((k, c, v.shape, v.dtype.str) for k in p["keys"]
+                                                           for c, v in p["fixed"][k].items())
+
+    shapes = set()
+    for ca in cas:
+        p = fwd.padded(ca, "g")
+        shapes.add(shape(p))
+        S = len(ca["slots"])
+        assert p["n_real"] == S and len(p["slots"]) > S
+        np.testing.assert_array_equal(p["slots"][:S], ca["slots"])
+        np.testing.assert_array_equal(p["t_ref"][:S], ca["t_ref"])
+        for k in p["keys"]:
+            f, q = ca["fixed"].get(k), p["fixed"][k]
+            R = 0 if f is None else len(f["nsub"])
+            for c in q:
+                if f is not None:
+                    np.testing.assert_array_equal(q[c][:R], f[c])
+            assert np.all(q["nsub"][R:] == 0) and np.all(q["slot"][R:] == S)
+            if f is not None:
+                assert p["sbs"][p["keys"].index(k)] >= EJ.capacity(f["nsub"], fwd.chunk)
+    assert len(shapes) == 1
+    # another group keeps its own shapes
+    p2 = fwd.padded(cas[1], "h")
+    assert p2["keys"] == cas[1]["keys"]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_padded_forward_matches_unpadded(setup, dtype):
+    # padded rows contribute exactly zero: values and Jacobians of the real slots agree with the unpadded forward to
+    # rounding, and once the group's shape is set no chunk compiles again
+    s = setup
+    chunks = _chunks(s)
+    raw = K.ChordForward(s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], dtype=dtype, pad=False)
+    pad = K.ChordForward(s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], dtype=dtype)
+    cas = [pad.chunk_arrays(st, np.full(len(b), 13), np.arange(len(b))) for st, b, _ in chunks]
+    for ca in cas:
+        pad.padded(ca, "g")                                        # set the high-water shape
+    tol = dict(rtol=1e-12, atol=1e-12) if dtype == "float64" else dict(rtol=1e-5, atol=1e-5)
+    for ca, (st, b, loc) in zip(cas, chunks):
+        v0, j0 = raw.evaluate(raw.chunk_arrays(st, np.full(len(b), 13), np.arange(len(b))), loc)
+        v1, j1 = pad.evaluate(ca, loc, group="g")
+        assert v1.shape == v0.shape and j1.shape == j0.shape
+        np.testing.assert_allclose(v1, v0, **tol)
+        np.testing.assert_allclose(j1, j0, rtol=tol["rtol"], atol=tol["atol"] * max(1.0, np.abs(j0).max()))
+    assert pad.n_compiles == 1 and raw.n_compiles == len(chunks)
+
+
 @pytest.fixture(scope="module")
 def partials(setup):
     s = setup
@@ -190,9 +261,23 @@ def partials(setup):
     lines = _lines(s["geom"], 60, seed=21)
     out = {}
     for dt in ("float64", "float32"):
-        out[dt] = K.cosmic_partial(lines, s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], nom,
-                                   detector_z0_mm=0.0, dtype=dt, chunk_steps=32, log=lambda *_: None)
+        for pad in (True, False):
+            out[dt if pad else dt + "-nopad"] = K.cosmic_partial(
+                lines, s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], nom, detector_z0_mm=0.0, dtype=dt,
+                chunk_steps=32, pad=pad, log=lambda *_: None)
     return nom, out
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_cosmic_partial_padding_changes_nothing(partials, dtype):
+    _, out = partials
+    a, b = out[dtype], out[dtype + "-nopad"]
+    rtol = 1e-10 if dtype == "float64" else 1e-4
+    np.testing.assert_array_equal(a["channels"], b["channels"])
+    assert a["n_rows"] == b["n_rows"] and a["n_crossings"] == b["n_crossings"]
+    for k in ("H_gg", "H_gb", "H_bb"):
+        np.testing.assert_allclose(a[k], b[k], rtol=rtol, atol=rtol * np.abs(b[k]).max(), err_msg=k)
 
 
 @pytest.mark.slow

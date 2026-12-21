@@ -274,10 +274,15 @@ class ChordForward:
 
     Built from a host chunk (``steps`` in the fastsim step layout at the nominal chord); later chunks of the same sector
     and size reuse the compiled function through :meth:`chunk_arrays`. Rows are those of ``response.expected.build_rows``;
-    each slot depends on exactly one crossing (checked), which makes per-slot derivatives in broadcast tangents exact."""
+    each slot depends on exactly one crossing (checked), which makes per-slot derivatives in broadcast tangents exact.
+
+    ``pad`` (default True): :meth:`evaluate` with a ``group`` (e.g. the sector) pads every chunk of the group to one
+    shape, so one compile serves them all: the union of the group's table keys, rows per key and slots to powers of
+    two, substep capacities per key, each a high-water mark over the group's chunks. Padded rows have no substeps
+    (``nsub`` 0) and write to a slot past the real ones, so they contribute exactly zero."""
 
     def __init__(self, geom, cfg, scfg, tables, pmap, dtype="float64", grid_ns=128, n_classes=32, chunk=1 << 12,
-                 sb=None):
+                 sb=None, pad=True):
         from scintfibrefastsim.backends import sipm_expected_jax as SE
         from ..response import expected as EXP
         self.geom, self.cfg, self.scfg, self.tables = geom, cfg, scfg, tables
@@ -289,6 +294,10 @@ class ChordForward:
         self.base = EXP.params_from_config(cfg, scfg, geom, np.zeros(4 * geom.nbars))
         self._ets = {}
         self._fns = {}          # compiled forwards by chunk signature, most recent last (at most MAX_FNS kept)
+        self.pad = pad
+        self._hw = {}           # per group: high-water shapes (rows and capacity per key, slots) and row templates
+        self._prop = {}         # table key -> propagation (for keys a padded chunk carries without rows)
+        self.n_compiles = 0
 
     def chunk_arrays(self, steps, pdg, crossing):
         """Host structure of a chunk: rows per table key (static index arrays and flips), slots, t_ref."""
@@ -314,6 +323,7 @@ class ChordForward:
             if k not in self._ets:
                 tname = er.propagation[k][0]
                 self._ets[k] = EJ.ExpectedTable(self.tables[tname], self.dtype)
+            self._prop[k] = er.propagation[k]
         counts = np.zeros(len(er.slots), np.int64)
         for k in keys:
             np.add.at(counts, fixed[k]["slot"], 1)
@@ -324,9 +334,9 @@ class ChordForward:
 
     MAX_FNS = 2                 # each compiled forward holds GBs; the chunk signature changes from chunk to chunk
 
-    def _fn(self, keys, propagation, n_slots, sbs):
+    def _fn(self, keys, propagation, n_slots, sbs, rows=None):
         import jax
-        sig = (keys, n_slots, sbs)
+        sig = (keys, n_slots, sbs, rows)
         if sig in self._fns:
             self._fns[sig] = self._fns.pop(sig)
             return self._fns[sig]
@@ -395,24 +405,68 @@ class ChordForward:
 
         fn = jax.jit(value_and_jac)
         self._fns[sig] = fn
+        self.n_compiles += 1
         return fn
+
+    def padded(self, ca, group):
+        """``ca`` padded to the group's high-water shape (class docstring): keys, fixed, slots, t_ref, propagation,
+        ``sbs`` and ``n_real`` (the real slots, which come first)."""
+        from scintfibrefastsim.response import expected_jax as EJ
+
+        def pow2(n, lo=64):
+            return max(lo, 1 << int(np.ceil(np.log2(max(n, 1)))))
+
+        hw = self._hw.setdefault(group, dict(R={}, SB={}, S=0, tmpl={}))
+        for k in ca["keys"]:
+            hw["tmpl"].setdefault(k, {c: (v.dtype, v.shape[1:]) for c, v in ca["fixed"][k].items()})
+        keys = tuple(sorted(set(hw["R"]) | set(ca["keys"])))
+        S = len(ca["slots"])
+        S_pad = max(hw["S"], pow2(S + 1))                  # one slot past the real ones takes the padded rows
+        hw["S"] = S_pad
+        fixed, sbs = {}, []
+        for k in keys:
+            f = ca["fixed"].get(k)
+            R = 0 if f is None else len(f["nsub"])
+            Rp = max(hw["R"].get(k, 0), pow2(R))
+            sb = int(self.sb) if self.sb else EJ.capacity(f["nsub"] if f is not None else [0], self.chunk)
+            hw["R"][k], hw["SB"][k] = Rp, max(hw["SB"].get(k, 0), sb)
+            sbs.append(hw["SB"][k])
+            out = {}
+            for c, (dt, tail) in hw["tmpl"][k].items():
+                fill = {"slot": S, "beta": 0.99, "sign": 1.0}.get(c, 0)
+                a = np.full((Rp,) + tail, fill, dt)
+                if f is not None:
+                    a[:R] = f[c]
+                out[c] = a
+            fixed[k] = out
+        slots = np.zeros((S_pad,) + ca["slots"].shape[1:], ca["slots"].dtype)
+        slots[:S] = ca["slots"]
+        t_ref = np.zeros(S_pad, np.asarray(ca["t_ref"]).dtype)
+        t_ref[:S] = ca["t_ref"]
+        return dict(keys=keys, fixed=fixed, slots=slots, t_ref=t_ref, propagation={k: self._prop[k] for k in keys},
+                    sbs=tuple(sbs), n_real=S)
 
     cfg_p_mu = 1000.0
 
-    def evaluate(self, ca, local):
+    def evaluate(self, ca, local, group=None):
         """(values [S, 2]: log E[PE], mean time relative to t_ref; jac [S, 2, N_LOCAL + 2]) for chunk structure ``ca``
-        and chord inputs ``local`` [n_crossing_steps, N_LOCAL] (NumPy float64)."""
+        and chord inputs ``local`` [n_crossing_steps, N_LOCAL] (NumPy float64). ``group`` (with ``pad``): pad the chunk
+        to the group's shape (class docstring); the results are those of the real slots either way."""
         import jax.numpy as jnp
         from scintfibrefastsim.response import expected_jax as EJ
+        n_real = len(ca["slots"])
+        if self.pad and group is not None:
+            ca = self.padded(ca, group)
         keys = ca["keys"]
-        sbs = tuple(int(self.sb) if self.sb else EJ.capacity(ca["fixed"][k]["nsub"], self.chunk) for k in keys)
-        fn = self._fn(keys, ca["propagation"], len(ca["slots"]), sbs)
+        sbs = ca.get("sbs") or tuple(int(self.sb) if self.sb else EJ.capacity(ca["fixed"][k]["nsub"], self.chunk)
+                                     for k in keys)
+        fn = self._fn(keys, ca["propagation"], len(ca["slots"]), sbs, tuple(len(ca["fixed"][k]["nsub"]) for k in keys))
         fixed = {k: {c: jnp.asarray(v) for c, v in ca["fixed"][k].items()} for k in keys}
         val, jac = fn(jnp.asarray(local, self.dtype), fixed, jnp.asarray(ca["t_ref"], self.dtype),
                       jnp.asarray(ca["slots"][:, 1]))
-        val = np.array(val, np.float64)            # a writable copy (np.asarray of a device array is read-only)
-        val[:, 1] += ca["t_ref"]
-        return val, np.asarray(jac, np.float64)
+        val = np.array(val, np.float64)[:n_real]   # a writable copy (np.asarray of a device array is read-only)
+        val[:, 1] += ca["t_ref"][:n_real]
+        return val, np.asarray(jac, np.float64)[:n_real]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -538,7 +592,7 @@ def smear_functions(p, d, t0, geom, centre_s, beta, fwd, p_mu, dedx, chunk_steps
             if len(cache) >= 4:
                 cache.pop(next(iter(cache)))
             cache[key] = ca
-        val, jac = fwd.evaluate(ca, lc)
+        val, jac = fwd.evaluate(ca, lc, group=("smear", int(sec_of_bar[b[0]])))
         slot_step = np.empty(len(ca["slots"]), np.int64)
         for k in ca["keys"]:
             slot_step[ca["fixed"][k]["slot"]] = ca["fixed"][k]["step"]
@@ -554,7 +608,8 @@ def smear_functions(p, d, t0, geom, centre_s, beta, fwd, p_mu, dedx, chunk_steps
 
 
 def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, dtype="float64",
-                   chunk_steps=1024, alignment_theta=None, sector_filter=TOP_SECTORS, smear=None, log=print):
+                   chunk_steps=1024, alignment_theta=None, sector_filter=TOP_SECTORS, smear=None, pad=True,
+                   log=print):
     """Cosmic information of a set of lines: dict with the dense global block ``H_gg``, the channel-block couplings
     ``H_gb`` [n_ch, P, 3] and ``H_bb`` [n_ch, 3, 3] for the channel's (e, o, B_bd) (B_bd couples only with cosmic bias
     offsets, through the overvoltage terms), the channel list, the
@@ -562,7 +617,8 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
 
     ``smear`` (``k2_smear.Smear``): average each row's expected response over the tracker line's position resolution
     at the CRV, moving the whole line and re-intersecting it with the bars in reach (module ``k2_smear``); the rows are
-    then (line, bar, SiPM) for every bar in reach and ``n_crossings`` counts (line, bar) pairs."""
+    then (line, bar, SiPM) for every bar in reach and ``n_crossings`` counts (line, bar) pairs. ``pad``: pad every
+    chunk of a sector to one shape (``ChordForward``), one compile per sector; off, each new chunk shape compiles."""
     import jax
     import jax.numpy as jnp
     from hepsimlib.likelihood.censored import CrossingPrediction, Selection, censored_information
@@ -586,7 +642,7 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
     beta = nom.p_mu / np.hypot(nom.p_mu, mass)
     from ..design.optics import dedx_polystyrene
     dedx = float(dedx_polystyrene(nom.p_mu))
-    fwd = ChordForward(geom, cfg, scfg, tables, pmap, dtype=dtype)
+    fwd = ChordForward(geom, cfg, scfg, tables, pmap, dtype=dtype, pad=pad)
     fwd.cfg_p_mu = nom.p_mu
     l2w_all = geom.local_to_world
 
@@ -760,7 +816,7 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
             Pin = steps[["x0", "y0", "z0"]].to_numpy()
             Pout = steps[["x1", "y1", "z1"]].to_numpy()
             ca = fwd.chunk_arrays(steps, np.full(len(b), MUON_PDG), np.arange(len(b)))
-            val, jac = fwd.evaluate(ca, loc)
+            val, jac = fwd.evaluate(ca, loc, group=s)
             slot_step = np.empty(len(ca["slots"]), np.int64)
             for k in ca["keys"]:
                 slot_step[ca["fixed"][k]["slot"]] = ca["fixed"][k]["step"]
@@ -1252,6 +1308,7 @@ def main(argv=None):
     a.add_argument("--smear-n-sigma", type=float, default=4.0)
     a.add_argument("--smear-across-cells", type=int, default=8)
     a.add_argument("--smear-along-step", type=float, default=0.5, help="along-bar cell width near an end [sigma]")
+    a.add_argument("--no-pad", action="store_true", help="compile each chunk shape (default: one shape per sector)")
     c = sub.add_parser("combine", help="add shards, the scan and the alignment block; write the report (JSON)")
     c.add_argument("out")
     c.add_argument("partials", nargs="+")
@@ -1278,7 +1335,7 @@ def main(argv=None):
                           along_step=args.smear_along_step)
         pt = cosmic_partial(lines, geom, chain.response, chain.sipm, tables, pmap, nom,
                             detector_z0_mm=args.detector_z0_mm, dtype=args.dtype, chunk_steps=args.chunk_steps,
-                            smear=smear)
+                            smear=smear, pad=not args.no_pad)
         np.savez(args.out, names=np.array(pt["names"]), febs=np.array(pt["febs"]), H_gg=pt["H_gg"],
                  channels=pt["channels"], H_gb=pt["H_gb"], H_bb=pt["H_bb"], n_rows=pt["n_rows"],
                  n_crossings=pt["n_crossings"], n_lines=pt["n_lines"],
