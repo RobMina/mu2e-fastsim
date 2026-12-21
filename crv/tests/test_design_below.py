@@ -867,7 +867,7 @@ def test_device_build_replicas_in_blocks(counters, tmp_path, monkeypatch):
         np.testing.assert_allclose(blk.offset[s][1:], (blk.offset + blk.length)[s][:-1], rtol=1e-5, atol=1e-3)
     # blocks and other device batch sizes: the same replicas (own streams), to rounding
     from mu2efastsim import precision as dprec
-    tol = 1e-4 if dprec.SINGLE else 1e-9
+    tol = 1e-3 if dprec.SINGLE else 1e-9   # float32: transport rounding depends on the batch shape (a slow end segment)
     real = BL.device_transport
     monkeypatch.setattr(BL, "device_transport", lambda *a, **k: real(*a, **dict(k, batch_size=37)))
     small = BL.build_replicas(mu, cfg, dg)
