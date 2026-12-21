@@ -134,13 +134,13 @@ jobs:
             workers_slow: 2
           - suite: umbrella
             dir: .
-            path: beam:core:tracker:crv:cosmic
+            path: beam:core:tracker:crv:cosmic:stopper
             deps: '.'
             shard: 1/2           # test files split by .github/ci_shard.py; container/tests runs in shard 1
             cache: umbrella-s1
           - suite: umbrella
             dir: .
-            path: beam:core:tracker:crv:cosmic
+            path: beam:core:tracker:crv:cosmic:stopper
             deps: '.'
             shard: 2/2
             cache: umbrella-s2
@@ -152,10 +152,14 @@ jobs:
             dir: cosmic
             path: cosmic:core
             deps: '^(cosmic|core)(/|$)'
+          - suite: stopper
+            dir: stopper
+            path: stopper:tracker:core
+            deps: '^(stopper|tracker|core)(/|$)'
           - suite: mcp
             dir: fastsim-mcp
-            path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:.   # the approximation declarations of every package
-            deps: '^(fastsim-mcp|core|beam|calo|crv|cosmic|mixing|trigger)(/|$)|^docs/approximations\.md$'
+            path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:stopper:.   # the approximation declarations of every package
+            deps: '^(fastsim-mcp|core|beam|calo|crv|cosmic|stopper|mixing|trigger)(/|$)|^docs/approximations\.md$'
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"
@@ -341,7 +345,7 @@ jobs:
             deps: '^(beam|core|calo)(/|$)'
           - suite: umbrella
             dir: .
-            path: beam:core:tracker:crv:cosmic
+            path: beam:core:tracker:crv:cosmic:stopper
             deps: '.'
           - suite: calo
             dir: calo
@@ -351,10 +355,14 @@ jobs:
             dir: cosmic
             path: cosmic:core
             deps: '^(cosmic|core)(/|$)'
+          - suite: stopper
+            dir: stopper
+            path: stopper:tracker:core
+            deps: '^(stopper|tracker|core)(/|$)'
           - suite: mcp
             dir: fastsim-mcp
-            path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:.   # the approximation declarations of every package
-            deps: '^(fastsim-mcp|core|beam|calo|crv|cosmic|mixing|trigger)(/|$)|^docs/approximations\.md$'
+            path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:stopper:.   # the approximation declarations of every package
+            deps: '^(fastsim-mcp|core|beam|calo|crv|cosmic|stopper|mixing|trigger)(/|$)|^docs/approximations\.md$'
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"

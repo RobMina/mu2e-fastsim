@@ -76,6 +76,7 @@ Where each workflow writes it:
 | W8 | `trigger.device.run decide`: the decide JSON |
 | W9 | `crvfastsim.design evaluate`: the metrics JSON (`approximations`) |
 | W10 | not yet: the chain has no command; `cosmicfastsim.weights.run_muon(scheme=)` takes the level |
+| W11 | not yet: no switchable approximation (stages S0-S2 have fixed ones only) |
 
 Every workflow also writes the entry to the timer report.
 
@@ -90,7 +91,7 @@ python3 -m mu2efastsim.approximations crvfastsim --record W5 --approx-preset fid
 The table is generated from the declarations; a test keeps it in sync. To regenerate it:
 
 ```bash
-python3 -m mu2efastsim.approximations beamfastsim crvfastsim crvfastsim.design calofastsim mixing trigger cosmicfastsim
+python3 -m mu2efastsim.approximations beamfastsim crvfastsim crvfastsim.design calofastsim mixing trigger cosmicfastsim stopperfastsim
 ```
 
 The alternative column says what gives the stock result. For an approximation with no switch, it gives the stock
@@ -123,6 +124,11 @@ behaviour and any stock-art route outside the chain's levels:
 | W10 | `stagec_forced_on_host` (no switch) | always on | - | no level | the forced scheme (W2) runs in weights.run_muon only; the device has split and analog | - |
 | W10 | `stagec_round_solids` (no switch) | always on | - | no level | stage-C geometry: round solids as equal-area n-gons (dsgeometry chord_tol or ngon), cone, polyhedra, torus and sphere solids not yet built (listed by the dsgeometry summary) | - |
 | W2-W4 | `ce_transport`: CE chain, start state to the tracker entry plane: transported (default: cechain_jax, eslab foils, absorbers and field maps), or drawn from two transfer libraries of the default chain's training transports (beamfastsim.entrylib: start -> target-envelope exit -> tracker plane, nearest donors in target-local keys, entrance azimuth folded by the axial symmetry); everything after the plane unchanged. No library is shipped yet: the level takes DeviceChain(entry_library=(target.npz, downstream.npz)) | transported, library | transported | transported | none: Geant4 transport through the target, absorbers and DS; the transported chain is the closer model (the libraries are built from it) | DeviceChain(entry_library=); bench entry cetracker:bench_run with chain kwargs (not the cetracker CLI) |
+| W11 | `stopper_air_above` (no switch) | always on | - | no level | between the stage-C plane above the straws and the stopper the muon crosses air only (mean loss): tracker or support material a shallow muon meets before the stopper is not counted, and a stopper reaching above that plane is refused | - |
+| W11 | `stopper_layers` (no switch) | always on | - | no level | the stopper is the boxes of its spec, one uniform material per layer: wraps, fasteners, spacers and supports not listed in the spec are air | - |
+| W11 | `stopper_range_out` (no switch) | always on | - | no level | muon range-out in the stopper: hepsimkernels.transport.step_transport (straggled slab loss, CSDA range with range straggling near the end, Highland kinks per step); the stop point is placed at the straggled range past the material's mean entry in the step, and one that falls in an air gap moves back along the track to the box it left (at most 5 mm; the rest are counted as stopped_air and dropped) | - |
+| W11 | `muon_at_rest` (no switch) | always on | - | no level | hepsimkernels.mustop as Geant4 11.3.2 (G4MuonDecayChannel; G4MuonMinusCapture with G4MuonMinusBoundDecay, G4EmCaptureCascade's K level and G4ElementSelector): no cascade X-rays or Auger electrons, no neutrinos, no nuclear-capture products; nuclear mass A u in the bound-decay rate | - |
+| W11 | `stop_time` (no switch) | always on | - | no level | the stop time is the generated time plus the path to the stop at the speed of the muon at the stage-C plane (the slow last centimetres, under a nanosecond, are not resolved) | - |
 | W2-W4 | `calo_albedo`: tracker returns from the calorimeter (backscatter): sampled from a Geant4-built library, or none; the NumPy tracker has no albedo | library, none | none | library | none: Geant4 transport through the calorimeter; no stock path in the chain (the library is built from it) | cetracker --albedo (device tracker); DeviceChain(albedo=) |
 | W2-W4 | `straw_wall`: straw wall material: counted only on chords that cross the gas (default), or the complete outer-minus-gas wall with wall-only chords | gas_chords, complete | gas_chords | complete | none: Geant4 straw walls; the complete wall is the closer model | cetracker --complete-outer-wall; DeviceChain(complete_outer_wall=) |
 | W2-W4 | `tracker_rows`: the response layer's StrawGasStep rows per track (nrow): from the tracker and albedo transport (default), or drawn from a library of the default chain's rows per (|p|, tan dip, r_max) cell of the entry helix, without the tracker transport (track observables only: no steps, digis or delta rays) | transported, sampled | transported | transported | none: Geant4 tracker steps; the transported rows are the closer model (the library is built from them) | DeviceChain(nrow_library=); bench entry cetracker:bench_run (not the cetracker CLI, which writes steps) |
