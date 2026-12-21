@@ -68,6 +68,9 @@ def test_live_roc_selection_drops_failed_fragments():
     acc.add(counts, p, thr)
     assert acc.n_live[0] == 20 and acc.n_live[1] == 10
     assert acc.n_dropped == 10                                          # the single ROC 2 pulse of each even event
+    sel = B.channel_key(np.arange(B.NCH))[0] == 2
+    assert acc.n_pulses[sel].sum() == 400
+    assert acc.mult_roc[1, 40] == 10 and acc.mult_roc[1, 1] == 10
 
 
 def test_live_roc_threshold_holds_when_most_events_fail():
@@ -87,9 +90,6 @@ def test_live_roc_threshold_holds_when_most_events_fail():
     acc.add(counts, p, thr)
     assert acc.n_live[0] == 20 and acc.n_live[1] == 6
     assert acc.n_dropped == 14 * 2
-    sel = B.channel_key(np.arange(B.NCH))[0] == 2
-    assert acc.n_pulses[sel].sum() == 400
-    assert acc.mult_roc[1, 40] == 10 and acc.mult_roc[1, 1] == 10
 
 
 def test_area_is_stock_definition():
