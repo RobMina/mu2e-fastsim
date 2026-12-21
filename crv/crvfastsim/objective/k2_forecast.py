@@ -484,11 +484,13 @@ def _steps_of_chords(geom, b, loc, p_mu, dedx):
                              len=loc[:, 8]))
 
 
-def smear_functions(p, d, t0, geom, centre_s, beta, fwd, p_mu, dedx, chunk_steps):
+def smear_functions(p, d, t0, geom, centre_s, beta, fwd, p_mu, dedx, chunk_steps, keep_structure=False):
     """The ``chord(theta, line, bar)`` and ``forward(bar, loc)`` callables of ``k2_smear.evaluate`` for lines ``p``,
     ``d``, ``t0`` (Mu2e frame) and a ``ChordForward``: chord inputs and their geometry Jacobian (padded to powers of
     two of at least 1024 pairs), and the expected log PE and mean time per SiPM with their chord-input derivatives
-    (padded to ``chunk_steps`` chords so the compiled forward is reused)."""
+    (padded to ``chunk_steps`` chords so the compiled forward is reused). ``keep_structure``: later calls on the same
+    bars reuse the row structure (substep counts, table keys) of the first, as finite differences need (a moved
+    chord keeps its substep count); only for repeated evaluations of one plan."""
     import jax
     import jax.numpy as jnp
     names = list(geom.sector_names)
@@ -514,12 +516,23 @@ def smear_functions(p, d, t0, geom, centre_s, beta, fwd, p_mu, dedx, chunk_steps
         thj = jnp.asarray(th, dt)
         return (np.asarray(chord(thj, *args), np.float64)[:n], np.asarray(chord_jac(thj, *args), np.float64)[:n])
 
+    cache = {}
+
     def forward_fn(bars, loc):
         n = len(bars)
         m = max(chunk_steps, n)
         sel = np.r_[np.arange(n), np.resize(np.arange(n), m - n)]
         b, lc = bars[sel], loc[sel]
-        ca = fwd.chunk_arrays(_steps_of_chords(geom, b, lc, p_mu, dedx), np.full(len(b), MUON_PDG), np.arange(len(b)))
+        # the row structure (substep counts, table keys) of the first call on these bars is kept for later calls on
+        # the same bars, as for finite differences in the exact path: a moved chord keeps its substep count
+        key = b.tobytes()
+        ca = cache.get(key) if keep_structure else None
+        if ca is None:
+            ca = fwd.chunk_arrays(_steps_of_chords(geom, b, lc, p_mu, dedx), np.full(len(b), MUON_PDG),
+                                  np.arange(len(b)))
+            if len(cache) >= 4:
+                cache.pop(next(iter(cache)))
+            cache[key] = ca
         val, jac = fwd.evaluate(ca, lc)
         slot_step = np.empty(len(ca["slots"]), np.int64)
         for k in ca["keys"]:
