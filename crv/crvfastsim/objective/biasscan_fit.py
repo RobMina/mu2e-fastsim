@@ -27,6 +27,7 @@ channels and runs, V_ov = V - V_bd of each channel.
 """
 import argparse
 import csv
+import functools
 import json
 import sys
 from collections import defaultdict
@@ -124,8 +125,61 @@ def delay_slope_rate(d, delay_lo=125.0):
 
 
 # ---------------------------------------------------------------- stage 1: batched spectrum fit (JAX)
-def fit_area_spectra(hist, edges, dtype="float64", lo_frac=0.6, n_pe_hi=4.5, lm_iterations=80, gn_iterations=8,
-                     min_entries=2000, n_max=12, tail=True):
+@functools.lru_cache(maxsize=None)
+def _compiled_fit(dtype, tail, n_max, lm_iterations, gn_iterations):
+    """The jitted two-pass fit (Neyman weights, then Pearson weights from the first pass's model) with the data as
+    arguments, so every block of one shape reuses one compilation. Returns (BatchedFit, weighted Jacobian)."""
+    import jax
+    import jax.numpy as jnp
+    from hepsimlib.fit.batched import bounded_lm_jax
+    from hepsimlib.likelihood.spectra import spe_spectrum
+
+    def go(data, e_j, m, p0, lo, hi):
+        def mu_row(p):
+            if tail:
+                return spe_spectrum(e_j, p[0], p[1], p[2], p[3], p[4], p[5], n_max=n_max, p_delayed=p[6],
+                                    tail_scale=p[7])
+            return spe_spectrum(e_j, p[0], p[1], p[2], p[3], p[4], p[5], n_max=n_max)
+
+        jac_row = jax.jacfwd(mu_row)
+
+        def model(p):
+            return data - jax.vmap(mu_row)(p), jax.vmap(jac_row)(p)
+
+        def run(p_start, w):
+            return bounded_lm_jax(model, p_start, lo, hi, weights=w, lm_iterations=lm_iterations,
+                                  gn_iterations=gn_iterations)
+
+        res = run(p0, m / jnp.sqrt(jnp.maximum(data, 1.0)))
+        w2 = m / jnp.sqrt(jnp.maximum(jax.vmap(mu_row)(res.params), 1.0))
+        res = run(res.params, w2)
+        return res, jax.vmap(jac_row)(res.params) * w2[..., None]
+
+    return jax.jit(go)
+
+
+def fit_area_spectra(hist, edges, dtype="float64", block=256, **kw):
+    """:func:`_fit_area_block` over blocks of ``block`` rows (the last one padded with copies of its first row, so
+    every block has one shape and compiles once). The batched model and its forward Jacobian scale with the rows fitted
+    together; blocks bound the memory (a run of ~1900 channels at once needs several GB) and leave each row's fit
+    unchanged. Same returns as :func:`_fit_area_block`."""
+    h = np.asarray(hist)
+    K = h.shape[0]
+    if K <= block:
+        return _fit_area_block(h, edges, dtype, **kw)
+    parts = []
+    for i0 in range(0, K, block):
+        hb = h[i0:i0 + block]
+        nb = hb.shape[0]
+        if nb < block:
+            hb = np.concatenate([hb, np.repeat(hb[:1], block - nb, axis=0)])
+        r = _fit_area_block(hb, edges, dtype, **kw)
+        parts.append({k: v[:nb] for k, v in r.items()})
+    return {k: np.concatenate([p_[k] for p_ in parts]) for k in parts[0]}
+
+
+def _fit_area_block(hist, edges, dtype="float64", lo_frac=0.6, n_pe_hi=4.5, lm_iterations=80, gn_iterations=8,
+                    min_entries=2000, n_max=12, tail=True):
     """Fit every row of ``hist`` [K, n_bins] (area histograms, shared ``edges``) with the Borel spectrum.
 
     ``tail`` adds the delayed-charge tail of ``spe_spectrum`` (``p_tail``: fraction of pulses with a delayed
@@ -135,8 +189,6 @@ def fit_area_spectra(hist, edges, dtype="float64", lo_frac=0.6, n_pe_hi=4.5, lm_
     window) and ``window`` [K, 2]."""
     import jax
     import jax.numpy as jnp
-    from hepsimlib.fit.batched import bounded_lm_jax
-    from hepsimlib.likelihood.spectra import spe_spectrum
 
     if dtype == "float64":
         jax.config.update("jax_enable_x64", True)
@@ -158,32 +210,9 @@ def fit_area_spectra(hist, edges, dtype="float64", lo_frac=0.6, n_pe_hi=4.5, lm_
         lo = np.concatenate([lo, np.tile([0.0, 0.02], (K, 1))], -1)
         hi = np.concatenate([hi, np.tile([0.6, 3.0], (K, 1))], -1)
     npar = p0.shape[1]
-    e_j = jnp.asarray(edges, dt)
-    data = jnp.asarray(h, dt)
-
-    def mu_row(p):
-        if tail:
-            return spe_spectrum(e_j, p[0], p[1], p[2], p[3], p[4], p[5], n_max=n_max, p_delayed=p[6],
-                                tail_scale=p[7])
-        return spe_spectrum(e_j, p[0], p[1], p[2], p[3], p[4], p[5], n_max=n_max)
-
-    jac_row = jax.jacfwd(mu_row)
-
-    def model(p):
-        mu = jax.vmap(mu_row)(p)
-        return data - mu, jax.vmap(jac_row)(p)
-
-    def run(p_start, w):
-        return bounded_lm_jax(model, p_start, jnp.asarray(lo, dt), jnp.asarray(hi, dt), weights=w,
-                              lm_iterations=lm_iterations, gn_iterations=gn_iterations)
-
-    m = jnp.asarray(mask, dt)
-    w1 = m / jnp.sqrt(jnp.maximum(data, 1.0))
-    res = run(jnp.asarray(p0, dt), w1)
-    mu = jax.vmap(mu_row)(res.params)
-    w2 = m / jnp.sqrt(jnp.maximum(mu, 1.0))                          # Pearson weights from the model
-    res = run(res.params, w2)
-    J = jax.vmap(jac_row)(res.params) * w2[..., None]
+    fit = _compiled_fit(dtype, bool(tail), int(n_max), int(lm_iterations), int(gn_iterations))
+    res, J = fit(jnp.asarray(h, dt), jnp.asarray(edges, dt), jnp.asarray(mask, dt), jnp.asarray(p0, dt),
+                 jnp.asarray(lo, dt), jnp.asarray(hi, dt))
     JTJ = np.asarray(jnp.einsum("kni,knj->kij", J, J), np.float64)
     err = np.full((K, npar), np.nan)
     for k in range(K):
