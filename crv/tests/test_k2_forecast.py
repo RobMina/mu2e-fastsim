@@ -251,7 +251,15 @@ def test_padded_forward_matches_unpadded(setup, dtype):
         assert v1.shape == v0.shape and j1.shape == j0.shape
         np.testing.assert_allclose(v1, v0, **tol)
         np.testing.assert_allclose(j1, j0, rtol=tol["rtol"], atol=tol["atol"] * max(1.0, np.abs(j0).max()))
-    assert pad.n_compiles == 1 and raw.n_compiles >= 2          # three chunk shapes, at least two distinct
+    # three chunk shapes, at least two distinct; padded, one forward and one trace (chord inputs padded too)
+    assert pad.n_compiles == 1 and pad.n_traces == 1 and raw.n_traces >= 2
+
+
+def test_bucket_sizes():
+    sizes = [K._bucket(n) for n in range(1, 4097)]
+    assert sizes[0] == 64 and all(b >= n for n, b in enumerate(sizes, 1)) and sizes == sorted(sizes)
+    assert all(b % 8 == 0 for b in sizes) and max(b / n for n, b in enumerate(sizes, 1) if n > 64) <= 1.25
+    assert len(set(sizes)) == 4 * 6 + 1 and sizes[-1] == 4096     # 64 .. 4096: four sizes per octave
 
 
 @pytest.fixture(scope="module")
