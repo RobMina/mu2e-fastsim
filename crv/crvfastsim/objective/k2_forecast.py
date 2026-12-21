@@ -288,7 +288,7 @@ class ChordForward:
         self.classes = SE.pixel_classes(pmap, scfg, n_classes)
         self.base = EXP.params_from_config(cfg, scfg, geom, np.zeros(4 * geom.nbars))
         self._ets = {}
-        self._fns = {}
+        self._fns = {}          # compiled forwards by chunk signature, most recent last (at most MAX_FNS kept)
 
     def chunk_arrays(self, steps, pdg, crossing):
         """Host structure of a chunk: rows per table key (static index arrays and flips), slots, t_ref."""
@@ -322,11 +322,16 @@ class ChordForward:
         return dict(keys=tuple(keys), fixed=fixed, slots=er.slots, t_ref=er.t_ref, propagation=er.propagation,
                     raw=er)
 
+    MAX_FNS = 2                 # each compiled forward holds GBs; the chunk signature changes from chunk to chunk
+
     def _fn(self, keys, propagation, n_slots, sbs):
         import jax
         sig = (keys, n_slots, sbs)
         if sig in self._fns:
+            self._fns[sig] = self._fns.pop(sig)
             return self._fns[sig]
+        while len(self._fns) >= self.MAX_FNS:
+            self._fns.pop(next(iter(self._fns)))
         import jax.numpy as jnp
         from scintfibrefastsim.backends import sipm_expected_jax as SE
         from scintfibrefastsim.response import expected_jax as EJ
