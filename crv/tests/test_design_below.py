@@ -589,7 +589,7 @@ def test_jax_time_window_on_replicas(counters, dtype):
 
 def _half_scattered(counters, n=300, seed=5):
     """Muons whose first half has scattered replicas (several segments each) and whose second half stays straight
-    lines, so blocks of the second half are straight (below.Reach.identity) while the sample is not."""
+    lines: blocks of the second half have no affected muons, yet are scored in the sample's replica view."""
     mu = _muons(n, seed=seed)
     bw = SlabWorld(4000.0, 5000.0)
     dg = M.build(M.Design(), counters)
@@ -618,6 +618,9 @@ def test_blocks_of_a_replica_sample_keep_the_replica_view(counters):
     assert F.sub_muons(F.sub_muons(mb, slice(150, 300)), slice(0, 10)).get("replica_view")
     assert BL.track_view(F.sub_muons(mu, slice(0, 37))).straight
     assert "replica_view" not in F.sub_muons(mu, slice(0, 37))
+    none = _with(mu, _straight(mu, []))                   # replicas, none affected: straight lines in every block
+    assert BL.track_view(none).straight and BL.track_view(F.sub_muons(none, slice(0, 37))).straight
+    assert "replica_view" not in F.sub_muons(none, slice(0, 37))
 
 
 def test_block_is_the_subset(counters):
@@ -646,7 +649,7 @@ FOM_KEYS = ("inefficiency", "inefficiency_err", "inefficiency_covered", "uncover
 @pytest.mark.parametrize("timing", [False, True, "auto"])
 def test_blocks_do_not_change_the_score(counters, dtype, timing):
     """Scoring in muon blocks (FomConfig.block_muons) gives the one-call figures of merit and per-muon P_miss exactly:
-    straight lines, and replicas with straight blocks among them; with and without the time window."""
+    straight lines, and replicas with blocks of unaffected muons among them; with and without the time window."""
     mu, mb = _half_scattered(counters)
     ctx = _ctx(counters)
     tw = V.TimeWindowConfig(sigma0=3.0, sigma0_chain=3.0, windows=(("A", 2.0), ("B", 2.0))) if timing else None
@@ -840,10 +843,10 @@ def test_device_replicas_order_is_undone(counters):
 
 
 def test_device_build_replicas_in_blocks(counters, tmp_path, monkeypatch):
-    """build_replicas on the device backend: each replica draws from its own stream (device_replicas), so blocks and
-    device batch sizes give the same replicas (to rounding; the same segments here); the replica index offset of each block is applied to the device output,
-    segments stay in replica order (and along each path, after the run in predicted-step order), and a rebuild is
-    identical."""
+    """build_replicas on the device backend: each replica draws from its own stream (device_replicas), so blocks give
+    the one-call replicas exactly and other device batch sizes the same replicas to rounding (the same segments here);
+    the replica index offset of each block is applied to the device output, segments stay in replica order (and along
+    each path, after the run in predicted-step order), and a rebuild is identical."""
     pytest.importorskip("jax")
     g = tmp_path / "w.gdml"
     g.write_text("<gdml/>")
@@ -865,16 +868,18 @@ def test_device_build_replicas_in_blocks(counters, tmp_path, monkeypatch):
     for k in (0, 149, 150, 299, 300, 359):
         s = np.flatnonzero(blk.seg_rep == k)
         np.testing.assert_allclose(blk.offset[s][1:], (blk.offset + blk.length)[s][:-1], rtol=1e-5, atol=1e-3)
-    # blocks and other device batch sizes: the same replicas (own streams), to rounding
+    # blocks (own streams, the same device batch): the one-call replicas exactly; another device batch size: the same
+    # replicas to rounding
+    for f in ("seg_rep", "start", "direction", "length", "p", "offset"):
+        np.testing.assert_array_equal(getattr(blk, f), getattr(one, f), err_msg=f)
     from mu2efastsim import precision as dprec
     tol = 1e-3 if dprec.SINGLE else 1e-9   # float32: transport rounding depends on the batch shape (a slow end segment)
     real = BL.device_transport
     monkeypatch.setattr(BL, "device_transport", lambda *a, **k: real(*a, **dict(k, batch_size=37)))
     small = BL.build_replicas(mu, cfg, dg)
-    for other in (blk, small):
-        np.testing.assert_array_equal(other.seg_rep, one.seg_rep)
-        for f in ("start", "direction", "length", "p", "offset"):
-            np.testing.assert_allclose(getattr(other, f), getattr(one, f), rtol=tol, atol=tol, err_msg=f)
+    np.testing.assert_array_equal(small.seg_rep, one.seg_rep)
+    for f in ("start", "direction", "length", "p", "offset"):
+        np.testing.assert_allclose(getattr(small, f), getattr(one, f), rtol=tol, atol=tol, err_msg=f)
 
 
 
