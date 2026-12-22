@@ -286,7 +286,8 @@ def _electronics_kernel_cached(c, cap, pair_cap, batch, entries=None, saturation
     compacted into chunks of 2 * batch rows, the loop's lane count; saturation_rows="auto" uses batch rows in float64,
     where they were measured bit-identical over full passes (in float32 they drift by roundoff, so 2 * batch stays).
     An entry overflow is flagged in entry_overflow, never truncated."""
-    return _electronics_parts(c, cap, pair_cap, batch, entries, saturation_rows, approx=approx).run
+    # approx is already an electronics_key: go straight to the cached parts (approx_key refuses pulse_kernel)
+    return _electronics_parts_cached(c, cap, pair_cap, batch, entries, saturation_rows, approx=approx).run
 
 
 _electronics_kernel.cache_clear = _electronics_kernel_cached.cache_clear
