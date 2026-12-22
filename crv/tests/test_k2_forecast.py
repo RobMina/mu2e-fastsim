@@ -467,6 +467,26 @@ def test_combine_refuses_mixed_smearing():
         K.combine([dict(smear=None), dict(smear=dict(sigma_mm=24.0))], K.Nominal())
 
 
+def test_combine_adds_cross_channel_couplings():
+    # smeared pairs couple the (e, o) of the SiPMs of one bar: combine places H_cc (c1 < c2) and its transpose
+    nom = K.Nominal()
+    pt, _ = _gauge_partial(big=1.0)
+    B = np.array([[0.3, 0.1], [0.05, 0.2]])
+    pt_cc = dict(pt, cc_channels=np.array([[0, 1]]), H_cc=B[None])
+    S0, S1 = K.combine([pt], nom)["S"], K.combine([pt_cc], nom)
+    names = S1["names"]
+    i = {n: names.index(n) for n in ("e[0]", "o[0]", "e[1]", "o[1]")}
+    dS = S1["S"] - S0
+    np.testing.assert_allclose(dS[np.ix_([i["e[0]"], i["o[0]"]], [i["e[1]"], i["o[1]"]])], B, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(dS, dS.T, rtol=0, atol=1e-12)
+    others = [k for k in range(len(names)) if k not in i.values()]
+    np.testing.assert_allclose(dS[others], 0.0, atol=1e-12)
+    # a coupling to a channel without its own block is refused
+    with pytest.raises(ValueError, match="without its own block"):
+        K.combine([dict(pt, cc_channels=np.array([[0, 7]]), H_cc=B[None])], nom)
+    np.testing.assert_allclose(K.scale_partials([pt_cc], 3 * pt["n_lines"])[0]["H_cc"], 3 * B[None])
+
+
 def test_scale_partials():
     rng = np.random.default_rng(3)
     pt = dict(H_gg=rng.normal(size=(4, 4)), H_gb=rng.normal(size=(2, 4, 3)), H_bb=rng.normal(size=(2, 3, 3)),
