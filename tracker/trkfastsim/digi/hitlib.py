@@ -426,6 +426,7 @@ _SCALARS = ("lsb", "start", "upper", "ewend", "t_search", "max_tdc", "max_adc", 
 def _transfer_kernel(dl, donor, rot, shift, off, ped, ra, capacity, lsb, start, upper, ewend, t_search, max_tdc,
                      max_adc, etd, mb):
     import jax.numpy as jnp
+    from jax import lax
     from hepsimlib import donors as HD
     from trkfastsim.digi import digitize as D
     ev, src, valid, _, overflow = HD.gather_rows_jax(dl.offsets, donor, capacity)
@@ -461,7 +462,10 @@ def _transfer_kernel(dl, donor, rot, shift, off, ped, ra, capacity, lsb, start, 
     keep = valid & jnp.where(ra[us], ok_all, ok_norm)
     adc = jnp.clip(g["adc"][src].astype(jnp.int64) + (ped[us] - ped[us_d])[:, None], 0, max_adc)
     n = jnp.sum(keep)
-    order = jnp.argsort(~keep, stable=True)                 # kept rows first, in (event, donor digi) order
+    # kept rows first, in the digitiser's order (event, StrawId, time): the rotation permutes straw ids. Ties keep the
+    # (event, donor digi) order (the row index is the last key), so this is numpy's stable lexsort of the kept rows.
+    iota = jnp.arange(capacity, dtype=jnp.int64)
+    *_, order = lax.sort(((~keep).astype(jnp.int32), ev.astype(jnp.int64), sid, t_analog[:, 0], iota), num_keys=5)
     out = dict(ev=ev, sid=sid, tdc=tdc, tot=g["tot"][src].astype(jnp.int64), pmp=g["pmp"][src].astype(jnp.int64),
                adc=adc, step=jnp.full((capacity, 2), -1, jnp.int64), t_analog=t_analog)
     return {k_: v[order] for k_, v in out.items()}, n, overflow
@@ -488,7 +492,5 @@ def transfer(dl, draw, cs):
     n = int(n)
     if int(overflow):
         raise OverflowError("hit library transfer: capacity exceeded")
-    out = {k: np.asarray(v)[:n] for k, v in jax.device_get(out).items()}     # cut on the host: no per-n compile
-    # the rotation permutes straw ids: back to the digitiser's order (event, StrawId, time), as consumers expect
-    order = np.lexsort((out["t_analog"][:, 0], out["sid"], out["ev"]))
-    return {k: v[order] for k, v in out.items()}
+    # sorted on the device (the kernel); one copy, cut on the host (no per-n compile)
+    return {k: np.asarray(v)[:n] for k, v in jax.device_get(out).items()}
