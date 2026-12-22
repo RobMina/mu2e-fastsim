@@ -71,8 +71,12 @@ def _select_tracks(trk, cuts, prefix):
     return counts, chosen
 
 
-def association_rows(ntuple, fit="trk", trk_cuts=None):
+def association_rows(ntuple, fit="trk", trk_cuts=None, require_match=True):
     """Read the selected track's association crossings and all CRV pulses from one EventNtuple.
+
+    ``require_match`` (default, the EX tag-and-probe export): only tracks the association matched with a layer probe.
+    ``require_match=False`` keeps every selected quality track with crossings (``crv_observations``: lines selected
+    without any CRV requirement, so that the per-SiPM rows are not biased by the response they measure).
 
     Returns flat arrays: per event (``run``, ``subrun``, ``event``, ``trk_selected``, ``trk_probe``), per crossing of
     the selected track (``x_*``, detector frame; ``x_probe_*`` are (n, 4) per layer) and per pulse (``p_*``).
@@ -111,7 +115,7 @@ def association_rows(ntuple, fit="trk", trk_cuts=None):
     gtrk = chosen[sel]
     trk_probe = np.full(len(counts), -1)
     trk_probe[sel] = np.where(matched[gtrk], probe[gtrk], -1)
-    good = matched[gtrk] & (probe[gtrk] >= 1)
+    good = matched[gtrk] & (probe[gtrk] >= 1) if require_match else np.ones(len(gtrk), bool)
     sel, gtrk = sel[good], gtrk[good]
     xt = ak.flatten(xings, axis=1)[gtrk]
     nx = _np(ak.num(xt, axis=1))

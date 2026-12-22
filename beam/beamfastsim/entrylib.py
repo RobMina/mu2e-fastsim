@@ -15,20 +15,40 @@ a CPU core. These libraries replace it by two donor draws (hep-simlib transfer l
   through the target included. Keys: species and exit surface (groups), the surface coordinate (z on the side, r on
   the end faces), cos(theta), psi and the kinetic energy. It depends on the field maps, the absorbers and the plane:
   their identity (and the CE-chain settings of the training transport) is pinned in its manifest and :func:`load`
-  refuses another layout; stage 2 is paired with the stage 1 it was built with.
+  refuses another layout; stage 2 is paired with the stage 1 it was built with, and :func:`load` checks the pair
+  row by row (stage 1 points into stage 2 by row number).
 
 The stop azimuth about the axis is not a key: every donor outcome is stored in the frame of its own entrance azimuth and
 turned to the query's (the turn of hepsimlib.donors.symmetric_transfer). This assumes the target, absorbers and DS field
-are symmetric about the axis; the validation tests it in azimuth sectors. Energy and time are carried as differences
-(the query's energy plus the donor's change), so a donor at a nearby energy serves a continuous spectrum.
+are symmetric about the axis; the validation tests it in azimuth sectors. Energy is carried as a difference (the
+query's energy plus the donor's change), so a donor at a nearby energy serves a continuous spectrum; a query whose
+energy would end at or below zero has stopped (no exit, no entry), as in the chain. Time is the donor's change
+corrected for the query's start (:func:`_transit`): scaled by the speed ratio (donor's start over query's), plus the
+axial offset of the two starts over the query's axial velocity when both go the same way along the axis (|u_z| above
+:data:`UZ_MIN`). The stage-2 plane direction is the donor's with its sin(theta) scaled by the query's over the donor's
+at the envelope exit (:func:`_pitch`: the field sets the ratio of the sines, and material loss scales the transverse and
+total momentum alike), so a donor at another pitch serves the query's; stage 1 does the same for the exit direction
+from the start's pitch. Multiple scattering adds to the angle and does not scale with the sine, so the ratio also
+stretches (or shrinks) the donor's own scattering; the nearer the donor's pitch, the smaller this error. The stage-2
+cos(theta) key is weighted
+:data:`BACK_W` below zero: going upstream, whether the field gradient sends the track back to the plane is a sharp edge
+in pitch, and the weight keeps upstream-going donors within it.
 
 A draw: within the query's cell (group x energy bin, x surface-coordinate bin in stage 2), the K nearest donors in the
-scaled keys among those within ``max_distance`` in cos(theta) (hepsimlib.donors.nearest_in_window_jax), one picked
-by a uniform. A query with no donor within ``max_distance`` takes a uniform donor of its cell (level 1), of its
-coarse group when the cell is empty (level 2); level 3 (no donor at all) has no exit. :func:`domain_counts` counts
-the levels. A start outside the target envelope is refused before any draw (OutOfDomain); a library for another
-target, layout, field or chain is refused at load (:class:`LibraryMismatch`). Device draws run in chunks of
-:data:`CHUNK` queries, so their memory does not grow with the call size.
+scaled keys among a window of the cell's donors around the query in cos(theta) (hepsimlib.donors.nearest_centered_jax),
+one picked by a uniform. The level is set by the picked donor's distance, not the nearest one's. Level 0: the pick
+is within ``max_distance``; level 1: the pick is farther (it is still one of the cell's K nearest, not a uniform
+donor of the cell; when only some of the K are within ``max_distance``, the uniform decides between levels 0 and 1);
+level 2: the cell is empty, a uniform donor of its coarse group; level 3 (no donor at all) has no exit.
+:func:`domain_counts` counts the levels. A stage-2 query at level 1 keeps the picked donor's decision whether the
+track reaches the plane, and where its stage-1 donor's own training path reaches it too (and the query's energy does
+not run out on it), takes the entry state of that path (:func:`_entry_row`): a stage-2 donor picked beyond
+``max_distance`` has an energy loss independent of the query's stage-1 loss, while along one training path the two
+are correlated (thicker foil crossings lose more in both stages); a draw that drops the correlation gives too many
+large total losses. A start outside
+the target envelope is refused before any draw (OutOfDomain); a library for another target, layout, field or chain is
+refused at load (:class:`LibraryMismatch`). Device draws run in chunks of :data:`CHUNK` queries, so their memory does
+not grow with the call size.
 
     rec = record(geom, maps, x, u, p, t, positron=False, seed=..)  # host: training transport with the envelope record
     t1, t2 = build([rec, ...], geom, maps_identity)                  # host: both stages from the same records
@@ -53,10 +73,14 @@ class LibraryMismatch(ValueError):
     """An entry library built for another target, layout, field or chain than the run's (refused at load)."""
 
 
-SCHEMA = 1
+SCHEMA = 5                      # 2: nearest donors beyond max_distance (level 1), start states for the time;
+#                                 3: stage-2 cos(theta) key weighted BACK_W below zero;
+#                                 4: stage 1 stores each record's own stage-2 row (ds_row), stage-2 level-1 draws
+#                                    take the entry state of the stage-1 donor's own path;
+#                                 5: the pitch transfer scales sin(theta), not the transverse momentum
 TARGET = "beam.entrylib-target"
 DS = "beam.entrylib-ds"
-FALLBACK = "donor_level"        # 0 nearest donors, 1 uniform in the cell, 2 uniform in the coarse group, 3 none
+FALLBACK = "donor_level"        # 0 nearest within max_distance, 1 nearest beyond, 2 uniform in the coarse group, 3 none
 MARGIN = 1.0                    # mm: envelope beyond the foils' outer radius and end faces
 K = 8                           # nearest donors drawn among
 MAX_DISTANCE = 0.06             # window half width in cos(theta), and the far threshold of the scaled distance
@@ -71,6 +95,11 @@ W1, W2 = KEYS1.index("cos"), KEYS2.index("cos")
 PSI1, PSI2 = KEYS1.index("psi"), KEYS2.index("psi")
 SIDES = 4                       # exit surface: 0 upstream face, 1 downstream face, 2 radius, 3 late (cechain_jax)
 ME = 0.51099895
+C_MM_NS = 299.792458
+UZ_MIN = 0.2                    # axial time shift only when both starts go the same way with |u_z| above this
+PERP_MIN = 0.05                 # pitch transfer only when both stage-start directions have sin(theta) above this
+S_CAP = 0.999                   # cap of the transferred sin(theta) (never below the donor's own)
+BACK_W = 10.0                   # stage-2 cos(theta) key weight below zero (the upstream magnetic mirror's edge)
 CHAIN = dict(h=10.0, s_max=30000.0, msc=True, layer_field=True, shell_curvature=True)  # DeviceChain's CE chain
 PERFORMANCE_KW = ("lanes", "unroll", "shrink", "chunk", "min_bucket", "cand_frac", "slab_frac")  # same physics
 CHUNK = 16384                   # queries per device draw step (memory ~ CHUNK x window x keys)
@@ -164,10 +193,13 @@ def keys1(xp, frame, x, u, T):
 
 def keys2(xp, frame, x, u, T, side):
     """Stage-2 keys of envelope exit states: (azimuth phi, keys [n, 4] in KEYS2 order); the surface coordinate is
-    z - zc on the radius (sides 2, 3) and r on the end faces."""
+    z - zc on the radius (sides 2, 3) and r on the end faces; cos(theta) is weighted :data:`BACK_W` below zero
+    (going upstream, whether the gradient field reflects the track to the plane is a sharp edge in pitch, about
+    0.02 wide in cos(theta), narrower than the unweighted donor window)."""
     r, phi, psi = _polar(xp, frame, x, u)
     s = xp.where(side >= 2, x[:, 2] - frame["zc"], r)
-    return phi, xp.stack([s, u[:, 2], psi, T], axis=1)
+    c = u[:, 2]
+    return phi, xp.stack([s, xp.where(c < 0, BACK_W * c, c), psi, T], axis=1)
 
 
 def _refuse_outside(frame, x):
@@ -194,6 +226,44 @@ def _rotz(xp, v, a):
 
 def _kinetic(p):
     return np.sqrt(np.asarray(p, float) ** 2 + ME ** 2) - ME
+
+
+def _beta(xp, T):
+    T = xp.maximum(T, 0.0)
+    return xp.maximum(xp.sqrt(T * (T + 2.0 * ME)) / (T + ME), 1e-6)
+
+
+def _transit(xp, dt_donor, T_donor, z_donor, uz_donor, T, z, uz):
+    """The donor's time change placed at the query's start: path length kept, so scaled by beta(donor start) /
+    beta(query start), plus the axial offset of the starts (donor z minus query z) over the query's axial velocity
+    when both go the same way along the axis with |u_z| > :data:`UZ_MIN` (going downstream, a query upstream of its
+    donor takes longer; going upstream, to an upstream face or a magnetic mirror, it arrives earlier)."""
+    bq = _beta(xp, T)
+    fwd = (xp.abs(uz) > UZ_MIN) & (xp.abs(uz_donor) > UZ_MIN) & (uz * uz_donor > 0)
+    shift = xp.where(fwd, (z_donor - z) / (C_MM_NS * bq * xp.where(fwd, uz, 1.0)), 0.0)
+    return dt_donor * (_beta(xp, T_donor) / bq) + shift
+
+
+def _pitch(xp, u1, uz, uz_donor):
+    """The query's direction at the end of a stage from its donor's: the donor's sin(theta) at the end times the ratio
+    of the query's to the donor's sin(theta) at the stage's start (stage 1: the start in the target; stage 2: the
+    envelope exit). The field sets the ratio of the sines along a path (adiabatic invariant p_perp^2 / B), and energy
+    loss in material scales the transverse and the total momentum alike, so the ratio needs no energies; scaling the
+    transverse momentum instead inflates the sine of a low-energy query, whose relative loss is larger than its
+    donor's. The transverse azimuth and the sign of u_z stay the donor's. Applied when both start directions have
+    sin(theta) > :data:`PERP_MIN`; the transferred sine is capped at :data:`S_CAP` (or the donor's own, if larger), so
+    no draw changes its outcome and an identical start changes nothing. Multiple scattering adds to the angle and does
+    not scale with the sine: the ratio stretches the donor's scattering too, by more the farther its pitch is."""
+    sq = xp.sqrt(xp.maximum(1.0 - uz * uz, 0.0))
+    sd = xp.sqrt(xp.maximum(1.0 - uz_donor * uz_donor, 0.0))
+    s1 = xp.hypot(u1[:, 0], u1[:, 1])
+    ok = (sq > PERP_MIN) & (sd > PERP_MIN) & (s1 > 1e-6)
+    s1d = xp.where(ok, s1, 1.0)
+    s1q = xp.minimum(s1d * sq / xp.where(ok, sd, 1.0), xp.maximum(S_CAP, s1d))
+    f = s1q / s1d
+    c1 = xp.where(u1[:, 2] < 0, -1.0, 1.0) * xp.sqrt(xp.maximum(1.0 - s1q * s1q, 0.0))
+    new = xp.stack([u1[:, 0] * f, u1[:, 1] * f, c1], axis=1)
+    return xp.where(ok[:, None], new, u1)
 
 
 # ---- training records (host) ---------------------------------------------------------------------------------------
@@ -301,7 +371,9 @@ def build(records, geom, maps_identity, storage=np.float32):
                 x=np.where(ok[:, None], _rotz(np, rec["env_x"] - org, -phi), 0.0).astype(st),
                 u=np.where(ok[:, None], _rotz(np, rec["env_u"], -phi), 0.0).astype(st),
                 dT=np.where(ok, rec["env_T"] - rec["T0"], 0.0).astype(st),
-                dt=np.where(ok, rec["env_t"] - rec["t0"], 0.0).astype(st))
+                dt=np.where(ok, rec["env_t"] - rec["t0"], 0.0).astype(st),
+                z0=(rec["x0"][:, 2] - fr["zc"]).astype(st), uz0=rec["u0"][:, 2].astype(st), T0=rec["T0"].astype(st),
+                ds_row=np.where(ok, np.cumsum(ok) - 1, -1).astype(np.int64))   # stage-2 rows are the exits in order
     t1 = _table("", group1, coarse1, 2 * nf * nt1, 2 * nf, _scale(kk, SCALES1).astype(st), W1, out1)
     t1.update(schema=np.int64(SCHEMA), t_edges=e1, foil_z=fr["foil_z"], foil_ht=fr["foil_ht"],
               foil_rin=fr["foil_rin"], foil_rout=fr["foil_rout"], r_env=np.float64(fr["r_env"]),
@@ -324,7 +396,9 @@ def build(records, geom, maps_identity, storage=np.float32):
                 x=np.where(has[:, None], _rotz(np, rec["x1"][j] - org, -phi2), 0.0).astype(st),
                 u=np.where(has[:, None], _rotz(np, rec["u1"][j], -phi2), 0.0).astype(st),
                 dT=np.where(has, rec["T1"][j] - rec["env_T"][j], 0.0).astype(st),
-                dt=np.where(has, rec["t1"][j] - rec["env_t"][j], 0.0).astype(st))
+                dt=np.where(has, rec["t1"][j] - rec["env_t"][j], 0.0).astype(st),
+                z0=(rec["env_x"][j, 2] - fr["zc"]).astype(st), uz0=rec["env_u"][j, 2].astype(st),
+                T0=rec["env_T"][j].astype(st))
     t2 = _table("", group2, coarse2, 2 * SIDES * nt2 * ns2, 2 * SIDES, _scale(k2, SCALES2).astype(st), W2, out2)
     t2.update(schema=np.int64(SCHEMA), t_edges=e2, s_edges=s_edges, ax=np.float64(fr["ax"]), zc=np.float64(fr["zc"]),
               r_env=np.float64(fr["r_env"]), z_lo=np.float64(fr["z_lo"]), z_hi=np.float64(fr["z_hi"]),
@@ -347,15 +421,39 @@ def _fields(name, kind_text, axes_text, outputs, tab, **provenance):
                  draws_per_row=4),
         domain=dict(coverage=axes_text + "; starts outside the target envelope are refused",
                     fallbacks=[dict(name=FALLBACK, levels={
-                        "0": "nearest donors", "1": "uniform in the cell", "2": "uniform in the coarse group",
-                        "3": "no donor: no exit"},
-                                    description="a query with no donor within max_distance falls back")]),
+                        "0": "the picked donor (one of the K nearest) within max_distance",
+                        "1": "the picked donor (still one of the cell's K nearest) beyond max_distance (stage 2: the "
+                             "entry state of the stage-1 donor's own path where it enters, the picked donor's "
+                             "decision whether to enter)",
+                        "2": "uniform in the coarse group (empty cell)", "3": "no donor: no exit"},
+                                    description="the level is the picked donor's: a pick beyond max_distance "
+                                    "is one of the cell's K nearest, not a uniform donor")]),
         assumptions=[dict(name="axial symmetry", description="target, absorbers and DS field symmetric about the DS "
                           "axis: the entrance azimuth is not a key, donors are turned to the query's", tested=False),
-                     dict(name="energy shift", description="the query takes the donor's energy and time change, "
-                          "from a donor within the energy bin and the key scales", tested=False)],
+                     dict(name="energy shift", description="the query takes the donor's energy change, from a donor "
+                          "within the energy bin and the key scales; an energy at or below zero has stopped",
+                          tested=False),
+                     dict(name="time transfer", description="the donor's time change scaled by the speed ratio of the "
+                          "starts, plus the axial offset of the starts over the query's axial velocity when both go "
+                          f"the same way along the axis (|u_z| > {UZ_MIN})", tested=False),
+                     dict(name="pitch transfer", description="both stages: the donor's sin(theta) at the stage's end "
+                          "scaled by the query's over the donor's at its start (the field sets the ratio of the sines; "
+                          "material loss scales transverse and total momentum alike; both start sines above "
+                          f"{PERP_MIN}, sine capped at {S_CAP}); multiple scattering does not scale with the sine, so "
+                          "the ratio also stretches the donor's scattering, the more the farther its pitch",
+                          tested=False),
+                     dict(name="mirror edge in pitch", description="stage 2: cos(theta) weighted "
+                          f"{BACK_W} below zero, so upstream-going queries take donors at their own pitch; whether "
+                          "the track comes back to the plane is a sharp edge in it", tested=False),
+                     dict(name="far stage-2 continuation", description="a stage-2 query whose picked donor is beyond "
+                          "max_distance takes the entry state of its stage-1 donor's own training path where that "
+                          "path enters (keeping the correlation of the two stages' energy losses); whether it enters "
+                          "is the picked donor's", tested=False)],
         config_hash=LH.digest(dict(K=K, max_distance=MAX_DISTANCE, cos_scale=COS_SCALE, keys1=KEYS1, scales1=SCALES1,
-                                   keys2=KEYS2, scales2=SCALES2, nt1=NT1, nt2=NT2, ns2=NS2, margin=MARGIN)))
+                                   keys2=KEYS2, scales2=SCALES2, nt1=NT1, nt2=NT2, ns2=NS2, margin=MARGIN,
+                                   draw="nearest_centered", uz_min=UZ_MIN, perp_min=PERP_MIN, s_cap=S_CAP,
+                                   back_w=BACK_W, far2="own_path", pitch="sine_ratio",
+                                   schema=SCHEMA)))
     reasons = dict(source="not given to save()", generator="not given to save()", release="not given to save()",
                    seeds="not given to save()", geometry="not given to save()", split="not given to save()")
     fields.update(provenance)
@@ -376,7 +474,12 @@ def manifest_target(tab, **provenance):
                dict(name="u", unit="1", dtype="float", description="exit direction, donor azimuth 0"),
                dict(name="dT", unit="MeV", dtype="float", description="exit minus start kinetic energy"),
                dict(name="dt", unit="ns", dtype="float", description="exit minus start time"),
-               dict(name="side", unit="1", dtype="int8", description="exit surface 0-3 (cechain_jax envelope)")]
+               dict(name="side", unit="1", dtype="int8", description="exit surface 0-3 (cechain_jax envelope)"),
+               dict(name="z0", unit="mm", dtype="float", description="start z minus the target centre (time transfer)"),
+               dict(name="uz0", unit="1", dtype="float", description="start direction z (time transfer)"),
+               dict(name="T0", unit="MeV", dtype="float", description="start kinetic energy (time transfer)"),
+               dict(name="ds_row", unit="1", dtype="int64", description="the record's own row of the downstream "
+                    "library (-1: no exit); far stage-2 draws continue it")]
     return _fields(TARGET, "Stopping target transfer: start state (species, foil, depth, r, cos(theta), psi, T) -> "
                    "first exit from the target envelope or none, drawn whole from the nearest training donors of the "
                    "default CE chain (opt-in approximation ce_transport=library, stage 1).",
@@ -388,7 +491,10 @@ def manifest_ds(tab, **provenance):
                dict(name="x", unit="mm", dtype="float", description="entry position, target frame, exit azimuth 0"),
                dict(name="u", unit="1", dtype="float", description="entry direction, exit azimuth 0"),
                dict(name="dT", unit="MeV", dtype="float", description="entry minus exit kinetic energy"),
-               dict(name="dt", unit="ns", dtype="float", description="entry minus exit time")]
+               dict(name="dt", unit="ns", dtype="float", description="entry minus exit time"),
+               dict(name="z0", unit="mm", dtype="float", description="exit z minus the target centre (time transfer)"),
+               dict(name="uz0", unit="1", dtype="float", description="exit direction z (time transfer)"),
+               dict(name="T0", unit="MeV", dtype="float", description="exit kinetic energy (time transfer)")]
     return _fields(DS, "Downstream transfer: target-envelope exit state (species, surface, surface coordinate, "
                    "cos(theta), psi, T) -> tracker entry plane state or lost, drawn whole from the nearest training "
                    "donors of the default CE chain (opt-in approximation ce_transport=library, stage 2); the "
@@ -406,12 +512,14 @@ def save_ds(path, tab, **provenance):
 
 def load(target_path, ds_path, geom, maps_identity):
     """Both stages (arrays, read-only), checked against the run's geometry and field maps: stage 1 against the
-    target, stage 2 against the whole layout and against stage 1's target. A mismatch is refused."""
+    target, stage 2 against the whole layout and against stage 1's target, and the two files against each other
+    (:func:`_check_pair`: from one build). A mismatch is refused."""
     t1 = LS.load(Path(target_path), expect={"name": TARGET}).as_dict()
     t2 = LS.load(Path(ds_path), expect={"name": DS}).as_dict()
-    for name, t in ((TARGET, t1), (DS, t2)):
+    for name, t, path in ((TARGET, t1, target_path), (DS, t2, ds_path)):
         if int(t["schema"]) != SCHEMA:
-            raise ValueError(f"{name}: schema {int(t['schema'])}, expected {SCHEMA}")
+            raise LibraryMismatch(f"{path}: {name} schema {int(t['schema'])}, this code reads schema {SCHEMA}; "
+                                  "rebuild the library from its training records")
     fr = target_frame(geom)
     want = target_identity(fr, maps_identity)
     if str(t1["identity"]) != want:
@@ -421,7 +529,26 @@ def load(target_path, ds_path, geom, maps_identity):
         raise LibraryMismatch(f"{DS}: built with another target library than this {TARGET}")
     if str(t2["identity"]) != layout_identity(geom, maps_identity):
         raise LibraryMismatch(f"{DS}: built for another layout, field or chain ({t2['identity']})")
+    _check_pair(t1, t2, target_path, ds_path)
     return dict(target=t1, ds=t2, frame=fr)
+
+
+def _check_pair(t1, t2, target_path, ds_path):
+    """Refuse a target and a downstream file from different builds (the identities match for every build of one
+    layout): stage 1 points into stage 2 by row number (``ds_row``), so every exit of stage 1 must be the start of its
+    stage-2 row, in energy (start plus change), exit z and exit direction z, within the storage rounding."""
+    ex = np.asarray(t1["exited"], bool)
+    n2 = len(t2["T0"])
+    rows = np.asarray(t1["ds_row"])[ex]
+    ok = int(ex.sum()) == n2 and np.array_equal(rows, np.arange(n2))
+    if ok and n2:
+        f = np.float64
+        pairs = ((f(t1["T0"][ex]) + f(t1["dT"][ex]), f(t2["T0"]), 1e-4),
+                 (f(t1["x"][ex, 2]), f(t2["z0"]), 1e-3), (f(t1["u"][ex, 2]), f(t2["uz0"]), 1e-5))
+        ok = all(np.allclose(a, b, rtol=1e-5, atol=tol) for a, b, tol in pairs)
+    if not ok:
+        raise LibraryMismatch(f"{ds_path}: not the {DS} built with {target_path} (its rows are not the exits of "
+                              f"this {TARGET}); load the pair from one build")
 
 
 # ---- draws ---------------------------------------------------------------------------------------------------------
@@ -435,37 +562,25 @@ def _psi_period(scales, psi):
 
 
 def _draw_numpy(t, group, coarse, kq, u, psi):
-    """Host twin of the device draw (loops over queries; tests and small checks)."""
-    n = len(group)
-    row = np.full(n, -1, np.int64)
-    level = np.full(n, 3, np.int8)
+    """Host twin of the device draw (hepsimlib.donors.nearest_centered; tests and small checks)."""
+    from hepsimlib import donors as HD
     per = _psi_period(t["scales"], psi)
-    w = int(t["window"])
     wk = W1 if kq.shape[1] == len(KEYS1) else W2
-    for i in range(n):
-        s, c = int(t["start"][group[i]]), int(t["count"][group[i]])
-        if c:
-            seg = t["skey"][s:s + c]
-            lo = np.searchsorted(seg, kq[i, wk] - MAX_DISTANCE, side="left")
-            hi = np.searchsorted(seg, kq[i, wk] + MAX_DISTANCE, side="right")
-            pos = np.arange(s + lo, s + min(hi, lo + w))
-            if pos.size:
-                d = t["keys"][pos].astype(float) - kq[i]
-                d[:, psi] = _periodic(d[:, psi], per)
-                d2 = np.sum(d * d, axis=1)
-                rows = t["order"][pos]
-                m = min(K, c)
-                rank = np.lexsort((rows, d2))
-                pick = min(int(u[i, 0] * m), m - 1)
-                if pick < len(rank) and d2[rank[pick]] <= MAX_DISTANCE ** 2:
-                    row[i], level[i] = rows[rank[pick]], 0
-                    continue
-            row[i], level[i] = t["order"][s + min(int(u[i, 1] * c), c - 1)], 1
-            continue
+    keys = t["keys"]
+
+    def metric(i, pos):
+        d = keys[pos].astype(float) - kq[i]
+        d[:, psi] = _periodic(d[:, psi], per)
+        return np.sum(d * d, axis=1)
+    start, count = t["start"][group], t["count"][group]
+    row, d2 = HD.nearest_centered(t["skey"], t["order"], start, count, kq[:, wk], MAX_DISTANCE, int(t["window"]),
+                                  metric, u[:, 0], k=K)
+    level = np.where(count > 0, np.where(d2 <= MAX_DISTANCE ** 2, 0, 1), 3).astype(np.int8)
+    for i in np.flatnonzero(count == 0):
         cs, cc = int(t["cstart"][coarse[i]]), int(t["ccount"][coarse[i]])
         if cc:
             row[i], level[i] = t["corder"][cs + min(int(u[i, 1] * cc), cc - 1)], 2
-    return row, level
+    return np.where(level < 3, row, -1), level
 
 
 def _stage1_cells(xp, t1, fr, x, u, T, species, nf):
@@ -488,6 +603,16 @@ def _stage2_cells(xp, t2, fr, x, u, T, side, species):
     return group, coarse, phi, kk * (COS_SCALE / xp.asarray(t2["scales"], kk.dtype))
 
 
+def _entry_row(xp, t1, t2, r1, r2, l2, Te):
+    """The stage-2 row that gives the entry state: the drawn row ``r2``, or at level 1 (the picked stage-2 donor beyond
+    max_distance) the stage-1 donor's own stage-2 row where that path reaches the plane and the query's energy
+    ``Te`` plus its change stays above zero. Whether the query enters stays the drawn row's decision."""
+    s = t1["ds_row"][r1]
+    sc = xp.maximum(s, 0)
+    own = (l2 == 1) & (s >= 0) & t2["has_entry"][sc] & (Te + t2["dT"][sc] > 0)
+    return xp.where(own, sc, r2)
+
+
 def sample_numpy(lib, rng, x, u, T, t, positron=False):
     """Host twin of :func:`sample` (float64; draws the same distribution, not the same numbers)."""
     return sample_numpy_uniforms(lib, rng.uniform(size=(len(x), 4)), x, u, T, t, positron)
@@ -508,18 +633,25 @@ def sample_numpy_uniforms(lib, us, x, u, T, t, positron=False):
     r1, l1 = _draw_numpy(t1, g, c, kq, us[:, :2], PSI1)
     rr = np.maximum(r1, 0)
     xe = _rotz(np, t1["x"][rr].astype(float), phi) + org
-    ue = _rotz(np, t1["u"][rr].astype(float), phi)
     Te = T + t1["dT"][rr]
-    te = t + t1["dt"][rr]
+    ue = _pitch(np, _rotz(np, t1["u"][rr].astype(float), phi), u[:, 2], t1["uz0"][rr].astype(float))
+    zq = x[:, 2] - fr["zc"]
+    te = t + _transit(np, t1["dt"][rr].astype(float), t1["T0"][rr].astype(float), t1["z0"][rr].astype(float),
+                      t1["uz0"][rr].astype(float), T, zq, u[:, 2])
     ex = (l1 < 3) & t1["exited"][rr] & (Te > 0)
     side = t1["side"][rr].astype(np.int64)
-    g2, c2, phi2, kq2 = _stage2_cells(np, t2, fr, xe, ue, Te, side, sp)
+    Tq2 = np.maximum(Te, 0.0)
+    g2, c2, phi2, kq2 = _stage2_cells(np, t2, fr, xe, ue, Tq2, side, sp)
     r2, l2 = _draw_numpy(t2, g2, c2, kq2, us[:, 2:], PSI2)
     rr2 = np.maximum(r2, 0)
-    has = ex & (l2 < 3) & t2["has_entry"][rr2]
-    return dict(has_entry=has, x=_rotz(np, t2["x"][rr2].astype(float), phi2) + org,
-                u=_rotz(np, t2["u"][rr2].astype(float), phi2), T=np.maximum(Te + t2["dT"][rr2], 0.0),
-                t=te + t2["dt"][rr2], exited=ex, level1=l1, level2=np.where(ex, l2, -1))
+    has = ex & (l2 < 3) & t2["has_entry"][rr2] & (Te + t2["dT"][rr2] > 0)
+    rr2 = _entry_row(np, t1, t2, rr, rr2, l2, Te)
+    T1 = Te + t2["dT"][rr2]
+    t1_ = te + _transit(np, t2["dt"][rr2].astype(float), t2["T0"][rr2].astype(float), t2["z0"][rr2].astype(float),
+                        t2["uz0"][rr2].astype(float), Tq2, xe[:, 2] - fr["zc"], ue[:, 2])
+    u1 = _pitch(np, _rotz(np, t2["u"][rr2].astype(float), phi2), ue[:, 2], t2["uz0"][rr2].astype(float))
+    return dict(has_entry=has, x=_rotz(np, t2["x"][rr2].astype(float), phi2) + org, u=u1, T=np.maximum(T1, 0.0),
+                t=t1_, exited=ex, level1=l1, level2=np.where(ex, l2, -1))
 
 
 class DeviceEntry(NamedTuple):
@@ -564,15 +696,14 @@ def _draw_jax(t, window, iters, period, group, coarse, kq, u, wk, psi):
         dp = d[..., psi]
         d = d.at[..., psi].set(dp - period * jnp.round(dp / period))
         return jnp.sum(d * d, axis=-1)
-    row, far = HD.nearest_in_window_jax(t["skey"], t["order"], start, count, kq[:, wk], MAX_DISTANCE, window, iters,
-                                        metric, u[:, 0], k=K, argmin=False)
+    row, d2 = HD.nearest_centered_jax(t["skey"], t["order"], start, count, kq[:, wk], MAX_DISTANCE, window, iters,
+                                      metric, u[:, 0], k=K)
     cs, cc = t["cstart"][coarse], t["ccount"][coarse]
     last = t["order"].shape[0] - 1
-    fine = t["order"][jnp.clip(start + jnp.minimum((u[:, 1] * count).astype(jnp.int64), count - 1), 0, last)]
     crs = t["corder"][jnp.clip(cs + jnp.minimum((u[:, 1] * cc).astype(jnp.int64), cc - 1), 0, last)]
-    level = jnp.where(~far, 0, jnp.where(count > 0, 1, jnp.where(cc > 0, 2, 3))).astype(jnp.int8)
-    row = jnp.where(level == 0, row, jnp.where(level == 1, fine, crs))
-    return row, level
+    level = jnp.where(count > 0, jnp.where(d2 <= MAX_DISTANCE * MAX_DISTANCE, 0, 1),
+                      jnp.where(cc > 0, 2, 3)).astype(jnp.int8)
+    return jnp.where(level == 2, crs, row), level
 
 
 def sample(dl, key, x, u, T, t, positron=False, chunk=None):
@@ -629,17 +760,22 @@ def _sample_rows(t1, t2, fr, us, x, u, T, t, static, positron):
     g, c, phi, kq = _stage1_cells(jnp, t1, fr, x, u, T, sp, fr["foil_z"].shape[0])
     r1, l1 = _draw_jax(t1, w1, it1, per1, g, c, kq, us[:, :2], W1, PSI1)
     xe = _rotz(jnp, t1["x"][r1], phi) + org
-    ue = _rotz(jnp, t1["u"][r1], phi)
     Te = T + t1["dT"][r1]
-    te = t + t1["dt"][r1]
+    ue = _pitch(jnp, _rotz(jnp, t1["u"][r1], phi), u[:, 2], t1["uz0"][r1])
+    te = t + _transit(jnp, t1["dt"][r1], t1["T0"][r1], t1["z0"][r1], t1["uz0"][r1], T, x[:, 2] - fr["zc"], u[:, 2])
     ex = (l1 < 3) & t1["exited"][r1] & (Te > 0)
     side = t1["side"][r1].astype(jnp.int64)
-    g2, c2, phi2, kq2 = _stage2_cells(jnp, t2, fr, xe, ue, jnp.maximum(Te, 0.0), side, sp)
+    Tq2 = jnp.maximum(Te, 0.0)
+    g2, c2, phi2, kq2 = _stage2_cells(jnp, t2, fr, xe, ue, Tq2, side, sp)
     r2, l2 = _draw_jax(t2, w2, it2, per2, g2, c2, kq2, us[:, 2:], W2, PSI2)
-    has = ex & (l2 < 3) & t2["has_entry"][r2]
-    return dict(has_entry=has, x=_rotz(jnp, t2["x"][r2], phi2) + org, u=_rotz(jnp, t2["u"][r2], phi2),
-                T=jnp.maximum(Te + t2["dT"][r2], 0.0), t=te + t2["dt"][r2], exited=ex, level1=l1,
-                level2=jnp.where(ex, l2, -1).astype(jnp.int8))
+    has = ex & (l2 < 3) & t2["has_entry"][r2] & (Te + t2["dT"][r2] > 0)
+    r2 = _entry_row(jnp, t1, t2, r1, r2, l2, Te)
+    T1 = Te + t2["dT"][r2]
+    t1_ = te + _transit(jnp, t2["dt"][r2], t2["T0"][r2], t2["z0"][r2], t2["uz0"][r2], Tq2, xe[:, 2] - fr["zc"],
+                        ue[:, 2])
+    u1 = _pitch(jnp, _rotz(jnp, t2["u"][r2], phi2), ue[:, 2], t2["uz0"][r2])
+    return dict(has_entry=has, x=_rotz(jnp, t2["x"][r2], phi2) + org, u=u1,
+                T=jnp.maximum(T1, 0.0), t=t1_, exited=ex, level1=l1, level2=jnp.where(ex, l2, -1).astype(jnp.int8))
 
 
 _JIT = []

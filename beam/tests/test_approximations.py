@@ -354,7 +354,7 @@ def test_records_are_json_and_list_the_fixed_approximations():
             assert r["fixed"] == sorted(w.fixed)
     assert BA.W2.select("fidelity").record()["no_stock_path"] == ["calo_albedo", "ce_transport", "eloss_poisson_rounds", "lane_floor",
                                                               "rpc_legs",
-                                                              "straw_wall", "tracker_rows"]
+                                                              "straw_wall", "tracker_hits", "tracker_rows"]
 
 
 def test_fidelity_preset_without_a_response_sets_only_the_wall():

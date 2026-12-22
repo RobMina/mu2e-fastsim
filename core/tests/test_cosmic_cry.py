@@ -19,6 +19,30 @@ def batch(ke=(100, 200), showers=(0, 1), pdg=(13, -13), clock=(1, 2)):
     return CryBatch(out, np.asarray(clock, float), 0)
 
 
+# A target reaching below the world floor, as the extracted preset's does (target floor -5000 mm, world floor
+# -3530 mm), at small scale: world y >= -15, target y >= -60, CRY plane at y = 20. Detector (x, y) start and direction
+# per line: straight down (enters the world's top at y = 15); from x = -300 with slope -0.2 (below the world floor by
+# x = -100, it meets no world face, then crosses the target's x = -10 face at y = -38); from x = -200 with the same
+# slope (enters the world's x = -100 face at y = 0, crosses the target below the world floor at y = -18).
+BELOW = CosmicConfig((0, 20, 0), (-10, -60, -10), (10, 10, 10), (-100, -15, -100), (100, 15, 100), "fixture",
+                     max_shower_mev=1000)
+_SLOPE = (1 / np.hypot(1, 0.2), -0.2 / np.hypot(1, 0.2))
+_DOWN, _OUT, _SIDE = (0.0, (0.0, -1.0)), (-300.0, _SLOPE), (-200.0, _SLOPE)
+BELOW_LINES = [(0, _DOWN), (0, _OUT), (0, _SIDE), (1, _OUT), (2, _DOWN)]     # shower 1: only the outside line
+
+
+def below_batch():
+    """BELOW_LINES as a host CryBatch: CRY y = detector x (m), CRY (v, w) = detector (x, y) direction, z = 0."""
+    out = np.zeros(len(BELOW_LINES), dtype=np.dtype(_Particle))
+    out["shower"] = [s for s, _ in BELOW_LINES]
+    out["pdg"], out["ke"] = 13, 100.0
+    out["y"] = [x / 1000 for _, (x, _) in BELOW_LINES]
+    out["v"], out["w"] = np.array([d for _, (_, d) in BELOW_LINES]).T
+    clocks = np.array([1.0, 2.0, 3.0])
+    out["t"] = clocks[out["shower"]]
+    return CryBatch(out, clocks, 0)
+
+
 def test_five_faces_lines_and_parallel():
     pos = np.array([[0, 20, 0], [0, -20, 0], [20, 0, 0], [20, -20, 0], [0, 0, 0]])
     direction = np.array([[0, -1, 0], [0, -1, 0], [-1, 0, 0], [0, 1, 0], [0, 0, 0]])
@@ -123,3 +147,17 @@ def test_world_box_of_presets(tmp_path, monkeypatch):
     assert run2.world_min_mm == (-999, -99, -1999) and run2.geometry_sha256 == digest
     ext = CosmicConfig.extracted(path)
     assert ext.max_shower_mev == 200000.0 and ext.world_max_mm == run2.world_max_mm
+
+
+def test_target_below_world_floor_drops_lines_outside_the_world():
+    """Lines that cross the target only below the world floor meet no world face: dropped and counted (stock
+    CosmicCRY aborts), the rest of the shower kept; shower 1 is left empty and makes no event, its clock still
+    counts."""
+    rows, sums, outside = project(below_batch(), BELOW, outside=True)
+    assert outside == 2 and rows.shower.tolist() == [0, 0, 2]
+    np.testing.assert_allclose(rows[["x", "y"]].to_numpy(), [[0, 15], [-100, 0], [0, 15]], atol=1e-9)
+    np.testing.assert_allclose(sums, [3 * 205.658367, 205.658367, 205.658367])
+    with CosmicSource(BELOW, raw_batch=3, source=Source([below_batch()])) as source:
+        gen, sr, receipt = source.generate(2)
+    assert gen.event.tolist() == [1, 1, 2] and receipt["outside_world_dropped"] == 2
+    assert sr.livetime.iloc[0] == 3

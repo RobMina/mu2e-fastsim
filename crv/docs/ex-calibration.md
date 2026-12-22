@@ -211,3 +211,81 @@ with independent calibrations, and quantify residuals versus distance, layer and
 FEB/event-correlated noise or pulse contamination; estimate coverage with run/event blocks before expanding beyond EX,
 and propagate correlated calibration variations through sampled pulses and coincidence finding to event-level veto
 inefficiency. W5 remains a downstream forward regression, not a calibration-recovery gate.
+
+## Asimov forecast of the response calibration (K2)
+
+`crvfastsim.objective.k2_forecast` answers, before any fit, which response and calibration constants a cosmic track
+sample constrains and how strongly they couple to the alignment geometry. It reads only straight tracker lines
+(`x0, z0, t0, sx, sz` at y = 0) and a bias-scan layout, and builds the expected information at nominal values:
+
+- cosmic rows: every top-sector crossing through both broad faces gives one censored row per SiPM
+  (`hepsimlib.likelihood.censored_information`), evaluated with the expected-mode response on chords that are exact JAX
+  functions of the geometry (per-sector tracker pose and slope scales as in tmplfit, plus per-module translations);
+- parameters: per-module log attenuation and speed, a T1 far-end reflector term, widths and walk, per-sector threshold,
+  per-channel log efficiency and time offset, and the SiPM overvoltage law (per-channel breakdown and gain slope,
+  per-FEB cross-talk, dark-rate and afterpulse coefficients, global PDE p2);
+- scan rows: per channel and bias step, the dark-pulse charge and delay spectra (`hepsimlib.likelihood.spectra`),
+  binned Poisson information; per-channel nuisances are profiled by Schur complement (`hepsimlib.fit.fisher`).
+
+`python -m crvfastsim.objective.k2_forecast partial LINES.npz COUNTERS OUT.npz --detector-z0-mm Z0 --shard i --nshards n`
+computes one shard of the cosmic information; `combine REPORT.json OUT_*.npz [--alignment COV.json]` adds the shards,
+the scan block and an alignment covariance (tmplfit-joint layout, tau marginalised) and writes the Cramér-Rao errors,
+the weakest eigen-directions, block correlations and the joint-versus-sequential assessment of geometry and response
+(every |rho| < 0.3 and induced bias < 0.3 sigma for a sequential fit). Results on detector data are not kept here.
+
+## Data inputs of the K2 forward (K1)
+
+`crvfastsim.objective.crv_observations` turns data ntuples into the per-SiPM rows the K2 forward consumes: the lines
+in the y = 0 form of `k2_forecast` and, for every bar a line crosses through both broad faces inside the margin
+(`k2_forecast.crossings`), one row per SiPM with the single first pulse (`sequenceIndex == 0`) on that exact channel
+within the time window, or a miss. Misses need every pulse in the ntuple (`crv.keepUnclusteredPulses: true`, with
+`coincidencesTag: CrvCoincidenceClusterFinder` and `recoPulsesTag: CrvRecoPulses` from the same producer); the export
+refuses clustered-only input. Two samples:
+
+- **CRV-only lines** (`kpp_crv` runs): `dump NTUPLE OUT.npz` keeps per event the `crvline` seed (z from EX/T2, x from
+  T1/taggers; `--allow-2d` keeps z-only lines), its time from the PE-weighted mean time of the chosen EX cluster's
+  first pulses (the `crvcoincs` time sits about 40 ns earlier), and every pulse within `--window-ns` of it.
+  The existing `crvlines --emit npz` dumps hold PE-weighted layer points only, not per-SiPM pulses.
+- **Tracker lines** (CRT runs, TrkCrvMatch): `trkdump NTUPLE COUNTERS OUT.npz` rebuilds the selected quality track's
+  line from its association crossing states (`ex_observations.association_rows(..., require_match=False)`, so the
+  lines carry no CRV requirement) and keeps its event's pulses.
+
+`rows LINES.npz COUNTERS CONDITIONS.csv OUT.npz --detector-z0-mm Z0 (--delay-ns D | --delays-in DELAYS.npz)` makes
+the rows. Both frame arguments are required: `--detector-z0-mm` is the reco geometry's `mu2e.detectorSystemZ0` (24171
+for extracted v04, 22935 for v05/v06), and the export refuses when fewer than half of the lines with an eligible
+crossed row see a pulse (`check_frame`), the sign of a wrong origin or delay. Other options:
+
+- `--leave-one-out` (CRV-only; **required for efficiencies and timing fits**). The seed is built from the chosen
+  clusters' bars and timed by the EX cluster's pulses, so plain rows score the bars that made the line: `in_seed` rows
+  are self-tagged, with efficiency biased high and time residuals too narrow. Leave-one-out refits the seed without
+  each probe layer (`seed_refit`: crvline's two fits, with the along-bar point from the end-to-end pulse times instead
+  of the crvcoincs position) and keeps that layer's rows. The event selection still needs an EX cluster (and a T1
+  cluster when no tagger has one): rows with `in_seed` whose `seed_layers_other` is below the cluster's layer
+  requirement are selected by their own response, so an efficiency drops them.
+- Line time. The CRV-only seed time carries the mean light-propagation delay, so for a dump the time is always
+  profiled from the pulses. Each row's shift is the median residual of the line's crossed rows in the other sectors
+  (`t0_shift_ns`), so a row's own pulse never centres its window. Rows with fewer than `--t0-min-pulses` (3) such
+  rows are not eligible (`t0_ok`). `--t0-window-ns` defaults to 50 ns, capped at the dump's pulse window.
+- `--channel-delays` gives per-channel median residuals of a wide first pass (with a per-sector fallback),
+  cross-fitted: each half of the lines (by index parity) uses the delays of the other half, so no row's window comes
+  from its own pulse. `--delays-out` saves the whole sample's delays for `--delays-in` on another period.
+  `delay_source` records which was used. **The K2 likelihood must use the per-row `nominal_time_ns` and
+  `time_half_width_ns`**: the window is centred here, not on the model time.
+- `--neighbours n` (tracker lines) adds rows for n bars on each side of the crossed bar, labelled `dbar`: the
+  tracker's pointing at the CRV is about one bar wide, and the forward marginalises the line displacement. A neighbour
+  row has path 0 and a NaN chord.
+- Two or more first pulses in the window make a row `ambiguous`: it counts as seen (earliest pulse, `n_window` the
+  count), but it is not `eligible` for the charge and time fit.
+- Conditions and dead periods. Channels without a CRVSiPM or CRVTime entry, or with a NaN pedestal, are disabled
+  (`calibrated`). Input that spans runs is refused unless `--allow-multi-run` is given, because conditions are per
+  run. A (subrun, channel) with at least `--dead-min-rows` (20) eligible rows and no pulse is flagged `dead_period` and
+  removed from `eligible`: an FEB or channel that is off is a condition, not a response.
+- `--allow-2d` dump lines have no x line and give no rows; the export reports how many.
+
+`crvfastsim.objective.crv_conditions TABLES... --nchan N --out OUT.csv` turns `dbTool print-content` output of the
+CRVSiPM / CRVTime / CRVBadChan tables (or text payloads in the same format) into the fast chain's conditions CSV. The
+tables' channel id is Offline's `4 x CRSScintillatorBarIndex + SiPM`, the same as the forward's, so the mapping is the
+identity. `roc`, `feb`, `febch` come from a `--template` CSV, because the online channel map is not in these tables.
+A last `missing` column (bit 0: no CRVSiPM, bit 1: no CRVTime) carries the uncalibrated channels to the rows; the fast
+chain reads only the first nine columns.
+Outputs of both modules hold detector data and CRV-group constants: they are not kept here.

@@ -25,18 +25,21 @@ name: tests
 # (.github/jax_cache_prune.sh) to stay in the repository's 10 GB budget. A manual run with jax_cache false starts cold
 # and saves nothing (the cold-cache time of each job); a manual run with jax_cache true on a branch saves into that
 # branch's cache scope, so the next manual run there measures the warm time (main never restores a branch's caches).
-# pytest runs on the runner's 4 cores with pytest-xdist (-n 4; beam --runslow: 2): --dist worksteal (idle workers take
-# queued tests from busy ones), or loadfile (one file per worker) where a file's module fixtures are costly (crv; its
-# --runslow tier uses worksteal, since there one file, test_lookupgen.py, would hold one worker for ~30 min; calo moved
-# to worksteal when test_device_chain.py alone held one worker for 16 min with a cold cache). The longest
+# pytest runs on the runner's 4 cores with pytest-xdist (-n 4; beam --runslow: 2) with --dist worksteal (idle workers
+# take queued tests from busy ones; the no-JAX jobs use loadfile). Under loadfile (one file per worker) a file's cold
+# compiles all fall on one worker: calo moved off it when test_device_chain.py alone held one worker for 16 min, crv
+# when test_design_swap.py and test_design_below.py each held one for 10-13 min (a few module fixtures are then built
+# once per worker). The longest
 # suites, umbrella, crv and beam, are split by test file into two jobs each, "suite (<suite> 1/2)" and
 # "suite (<suite> 2/2)" (.github/ci_shard.py: every test file runs in exactly one shard, balanced by
 # .github/ci_shard_weights.json), each shard with its own compilation cache; the --runslow tier has its own weights.
-# beam is split so that its two heaviest device test files (test_tsdevice.py, test_ptgt_chain_jax.py) do not share one
-# runner, and its --runslow shards run two pytest workers (matrix "workers_slow"; four elsewhere): with four, one beam
-# shard of the --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped, workers at 6.6/4.6/2.1/2.0 GB)
-# and the runner was shut down. The pytest step logs the runner's memory once a minute ("[mem]" lines), so a runner that
-# is lost mid-run ("lost communication with the server") leaves its last memory reading in the log.
+# In the --runslow tier beam is split so that its two heaviest device test files (test_tsdevice.py,
+# test_ptgt_chain_jax.py) do not share one runner (per PR they may: with both in one shard, a cold run peaked at 6.4 and
+# 6.6 GB of the 16 in the two shards), and its --runslow shards run two pytest workers (matrix "workers_slow"; four
+# elsewhere): with four, one beam shard of the --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped,
+# workers at 6.6/4.6/2.1/2.0 GB) and the runner was shut down. The pytest step logs the runner's memory once a minute
+# ("[mem]" lines), so a runner that is lost mid-run ("lost communication with the server") leaves its last memory
+# reading in the log.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
@@ -105,16 +108,12 @@ jobs:
             deps: '^(crv|core)(/|$)'
             shard: 1/2
             cache: crv-s1
-            dist: loadfile       # module fixtures (one shared reco chain) are built once per file, not per worker
-            dist_slow: worksteal # --runslow: test_lookupgen.py (~33 min in one worker) spreads over the four
           - suite: crv
             dir: crv
             path: crv:core
             deps: '^(crv|core)(/|$)'
             shard: 2/2
             cache: crv-s2
-            dist: loadfile
-            dist_slow: worksteal
           - suite: tracker
             dir: tracker
             path: tracker:core
