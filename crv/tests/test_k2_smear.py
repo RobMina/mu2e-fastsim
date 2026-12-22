@@ -189,8 +189,9 @@ def test_smeared_values_equal_the_gaussian_convolution(synth, sigma):
     # quadrature error: midpoint cells of 2 HW / 8 (exact Gaussian masses, the response at the cell centre); along the
     # bar away from the ends the line's own position is kept (exp(sigma^2 / 2 lambda^2) - 1 < 1e-3)
     # q is the mean given a crossing; times the crossing probability it is the mean over all offsets
-    # the cells cover the crossing interval: their masses sum to the crossing probability at the plan's geometry
-    np.testing.assert_allclose(r["cell_mass"], r["coverage"], rtol=1e-3, atol=1e-6)
+    # the cells cover the crossing interval (along the bar with a tail cell past the window): their masses sum to the
+    # crossing probability at the plan's geometry; pairs away from the ends leave out only P_along < 1 - Phi(-n_sigma)
+    np.testing.assert_allclose(r["cell_mass"], r["coverage"], rtol=1e-4, atol=1e-12)
     # the rows of a pair share its crossing probability
     for k in ("logP", "miss"):
         first = np.zeros(r["pair"].max() + 1, np.int64)
@@ -474,10 +475,103 @@ def test_pair_information_limits():
         assert np.all(ev.min(1) > -1e-9 * ev.max(1)), P
 
 
+def _pair_rows(n_pairs, rows_per_pair, nP, G, seed=9, bright=False):
+    """Synthetic smeared rows grouped in pairs (bar = pair, channel = 4 bar + SiPM slot): per-pair log P, miss and
+    DlogP, per-row censored predictions and Jacobians (no B_bd)."""
+    from hepsimlib.likelihood.censored import CrossingPrediction, Selection
+    rng = np.random.default_rng(seed)
+    pair, sipm = [], []
+    for q in range(n_pairs):
+        k = rows_per_pair if rows_per_pair else rng.integers(1, 5)
+        pair += [q] * k
+        sipm += sorted(rng.choice(4, k, replace=False))
+    pair, sipm = np.array(pair), np.array(sipm)
+    n = len(pair)
+    Pp = rng.uniform(0.02, 0.98, n_pairs)
+    DlP = rng.normal(size=(n_pairs, G))
+    if bright:
+        pred = CrossingPrediction(np.full(n, np.log(400.0)), np.full(n, 41.0), np.full(n, np.log(0.4)),
+                                  np.full(n, np.log(1.8)), np.full(n, 0.5), np.log(40.0))
+        sel = Selection(np.full(n, np.log(5.0)), np.full(n, 10.0), np.full(n, 70.0))
+    else:
+        pred, sel = _predictions(n, seed)
+    return dict(pair=pair, sipm=sipm, ch=4 * pair + sipm, logP=np.log(Pp)[pair], miss=(1 - Pp)[pair],
+                DlogP=DlP[pair], pred=pred, sel=sel, Jg=rng.normal(size=(n, 6, nP)),
+                Jb=np.concatenate([rng.normal(size=(n, 6, 2)), np.zeros((n, 6, 1))], 2), w=np.ones(n))
+
+
+def _blocks(r, Jg=None):
+    return K.pair_blocks(r["pair"], r["sipm"], r["ch"], r["logP"], r["miss"], r["DlogP"], r["pred"], r["sel"],
+                         r["Jg"] if Jg is None else Jg, r["Jb"], r["w"])
+
+
+def test_pair_blocks_equal_the_dense_assembly():
+    """The accumulation of smeared pairs (k2_forecast.pair_blocks, used by cosmic_partial) equals J^T I J with each
+    pair's dense Jacobian over the globals and its channels' (e, o, B_bd), I from _pair_hurdle_information."""
+    nP, G = 7, 3
+    r = _pair_rows(9, 0, nP, G)
+    blk = _blocks(r)
+    chans = np.unique(r["ch"])
+    ci = {c: i for i, c in enumerate(chans)}
+    Dn = nP + 3 * len(chans)
+    H = np.zeros((Dn, Dn))
+    A, m, g = K._seen_information(r["pred"], r["sel"])
+    for q in np.unique(r["pair"]):
+        rows = np.flatnonzero(r["pair"] == q)
+        A4, m4, g4 = np.zeros((1, 4, 6, 6)), np.ones((1, 4)), np.zeros((1, 4, 6))
+        A4[0, r["sipm"][rows]], m4[0, r["sipm"][rows]], g4[0, r["sipm"][rows]] = A[rows], m[rows], g[rows]
+        P = np.exp(r["logP"][rows[0]])
+        I = K._pair_hurdle_information(A4, m4, g4, np.array([P]), np.array([r["miss"][rows[0]]]))[0]
+        J = np.zeros((25, Dn))
+        for i in rows:
+            k = r["sipm"][i]
+            J[6 * k:6 * k + 6, :nP] = r["Jg"][i]
+            c0 = nP + 3 * ci[r["ch"][i]]
+            J[6 * k:6 * k + 6, c0:c0 + 3] = r["Jb"][i]
+        J[24, :G] = r["DlogP"][rows[0]]
+        H += J.T @ I @ J
+    tol = dict(rtol=1e-10, atol=1e-10 * np.abs(H).max())
+    np.testing.assert_allclose(blk["H_gg"], H[:nP, :nP], **tol)
+    np.testing.assert_array_equal(blk["channels"], chans)
+    for c, gb, bb in zip(blk["channels"], blk["H_gb"], blk["H_bb"]):
+        c0 = nP + 3 * ci[c]
+        np.testing.assert_allclose(gb, H[:nP, c0:c0 + 3], **tol)
+        np.testing.assert_allclose(bb, H[c0:c0 + 3, c0:c0 + 3], **tol)
+    # every coupling of two channels is listed once (c1 < c2), and only channels of one bar couple
+    seen = set()
+    for (a, b), B in zip(blk["cc_channels"], blk["H_cc"]):
+        assert a < b and a // 4 == b // 4
+        seen.add((a, b))
+        np.testing.assert_allclose(B, H[nP + 3 * ci[a]:nP + 3 * ci[a] + 2, nP + 3 * ci[b]:nP + 3 * ci[b] + 2], **tol)
+    for a in chans:
+        for b in chans:
+            if a < b and (a, b) not in seen:
+                np.testing.assert_allclose(H[nP + 3 * ci[a]:nP + 3 * ci[a] + 3, nP + 3 * ci[b]:nP + 3 * ci[b] + 3], 0.0,
+                                           atol=0)
+    assert len(seen) > 0
+    with pytest.raises(ValueError, match="one slot"):
+        K.pair_blocks(np.array([0, 0]), np.array([1, 1]), np.array([1, 1]), *([None] * 8))
+
+
+@pytest.mark.parametrize("rows_per_pair", [1, 2, 3, 4])
+def test_pair_blocks_count_the_crossing_once(rows_per_pair):
+    """Rows always seen given a crossing and a response that does not depend on the geometry: the geometry information
+    of the accumulated pairs is that of the crossing outcomes alone, sum_pairs P / (1 - P) DlogP DlogP^T, the same for
+    1 to 4 SiPM rows per bar."""
+    nP, G = 5, 3
+    r = _pair_rows(12, rows_per_pair, nP, G, seed=17, bright=True)
+    blk = _blocks(r, Jg=np.zeros_like(r["Jg"]))
+    first = np.unique(r["pair"], return_index=True)[1]
+    P = np.exp(r["logP"][first])
+    ref = np.einsum("q,qa,qb->ab", P / (1 - P), r["DlogP"][first], r["DlogP"][first])
+    np.testing.assert_allclose(blk["H_gg"][:G, :G], ref, rtol=1e-9)
+    np.testing.assert_allclose(blk["H_gg"][G:], 0.0, atol=0)
+
+
 def test_cells_follow_sigma():
     # no cell wider than sigma / 2, so the midpoint rule on the Gaussian weights stays accurate at small sigma (the fixed
-    # 2 HW / across_cells grid alone misses the coverage by ~25 % at sigma = 2 mm); at the forecast's sigmas (>= 24 mm)
-    # the cells are those of the fixed grid
+    # 2 HW / across_cells grid alone misses the coverage by ~25 % at sigma = 2 mm); at sigmas of tens of mm the cells are
+    # those of the fixed grid
     from math import erf, sqrt
     HW = 25.0
     for sigma in (2.0, 6.0, 24.0, 76.0):

@@ -584,8 +584,9 @@ def _pair_hurdle_information(A, m, g, P, one_minus_P):
         I[eta_k, log P] = -P M_-k g_k / L0,      I[log P, log P] = P (1 - M) / L0
 
     (the information with the crossing observed, P blockdiag(A_k + g_k g_k^T / m_k) + P / (1 - P) on log P, less what
-    merging "no crossing" with "crossing, all missed" loses). For one row this is the censored row times the crossing,
-    and with P = 1 the rows are the independent censored rows."""
+    merging "no crossing" with "crossing, all missed" loses). For one row it is the single-row hurdle (the row's miss
+    merged with no crossing: P A + P^2 g g^T / L0, not P times the censored information), and with P = 1 the rows
+    are the independent censored rows."""
     n, K = m.shape
     tiny = np.finfo(np.float64).tiny
     eye = np.eye(K, dtype=bool)
@@ -609,6 +610,79 @@ def _pair_hurdle_information(A, m, g, P, one_minus_P):
     out[:, 6 * K, :6 * K] = out[:, :6 * K, 6 * K]
     out[:, 6 * K, 6 * K] = P * (1 - M) * iL0
     return 0.5 * (out + np.swapaxes(out, 1, 2))
+
+
+def pair_blocks(pair, sipm, ch, logP, miss, DlogP, pred, sel, Jg, Jb, w):
+    """Information of smeared rows grouped by (line, bar) pair (``_pair_hurdle_information``).
+
+    Per row: ``pair`` (its pair), ``sipm`` (its slot 0-3), ``ch`` (channel), the pair's ``logP``, ``miss`` (1 - P) and
+    ``DlogP`` [n, G] (geometry: the first G global columns), the censored ``pred`` / ``sel``, the predictors' Jacobian
+    ``Jg`` [n, 6, P] on the globals and ``Jb`` [n, 6, 3] on the row's channel block (e, o, B_bd), and the weight ``w``
+    (one per pair). A pair's predictors are its SiPM rows' six (an absent slot is never seen) and its log P, which
+    depends on the geometry only. Returns ``H_gg`` [P, P], ``channels`` [c], ``H_gb`` [c, P, 3], ``H_bb`` [c, 3, 3], and
+    the couplings of the channels of a pair, ``cc_channels`` [k, 2] (c1 < c2) and ``H_cc`` [k, 2, 2] ((e, o) of c1 x
+    (e, o) of c2). Cross-channel B_bd couplings (cosmic bias offsets) are refused."""
+    k6, K = 6, 4
+    nP = Jg.shape[2]
+    G = DlogP.shape[1]
+    up, pid = np.unique(pair, return_inverse=True)
+    n = len(up)
+    slot = np.asarray(sipm, np.int64)
+    if len(np.unique(pid * K + slot)) != len(pid):
+        raise ValueError("two rows in one slot of a pair")
+    A, mk, gk = _seen_information(pred, sel)
+    A4 = np.zeros((n, K, k6, k6))
+    m4 = np.ones((n, K))
+    g4 = np.zeros((n, K, k6))
+    A4[pid, slot], m4[pid, slot], g4[pid, slot] = A, mk, gk
+    first = np.zeros(n, np.int64)
+    first[pid] = np.arange(len(pid))
+    wp = np.zeros(n)
+    wp[pid] = w
+    I = _pair_hurdle_information(A4, m4, g4, np.exp(logP[first]), miss[first]) * wp[:, None, None]
+    D = K * k6 + 1
+    J4 = np.zeros((n, K, k6, nP))
+    J4[pid, slot] = Jg
+    Jl = np.zeros((n, 1, nP))
+    Jl[:, 0, :G] = DlogP[first]
+    Jp = np.concatenate([J4.reshape(n, K * k6, nP), Jl], 1)
+    del J4
+    Jb4 = np.zeros((n, K, k6, 3))
+    Jb4[pid, slot] = Jb
+    ch4 = np.full((n, K), -1, np.int64)
+    ch4[pid, slot] = ch
+    Hgg = Jp.reshape(n * D, nP).T @ np.einsum("nkl,nlp->nkp", I, Jp).reshape(n * D, nP)
+    IJb = np.einsum("nlkd,nkdb->nklb", I[:, :, :K * k6].reshape(n, D, K, k6), Jb4)         # I J_b of slot k [n,K,D,3]
+    gb = np.einsum("nlp,nklb->nkpb", Jp, IJb)                                             # [n, K, P, 3]
+    bb = np.einsum("nkda,njkdb->nkjab", Jb4, IJb[:, :, :K * k6].reshape(n, K, K, k6, 3))  # [n, k, j, 3, 3]
+    nn, kk = np.nonzero(ch4 >= 0)
+    uc, inv = np.unique(ch4[nn, kk], return_inverse=True)
+    GB = np.zeros((len(uc), nP, 3))
+    BB = np.zeros((len(uc), 3, 3))
+    np.add.at(GB, inv, gb[nn, kk])
+    np.add.at(BB, inv, bb[nn, kk, kk])
+    cc_a, cc_b, cc_B = [], [], []
+    for k in range(K):
+        for j in range(k + 1, K):
+            mm = (ch4[:, k] >= 0) & (ch4[:, j] >= 0)
+            if not mm.any():
+                continue
+            B = bb[mm, k, j]
+            if np.any(B[:, 2, :] != 0) or np.any(B[:, :, 2] != 0):
+                raise RuntimeError("cross-channel B_bd couplings: not supported (no cosmic bias offsets)")
+            a, b = ch4[mm, k], ch4[mm, j]
+            sw = a > b
+            cc_a.append(np.where(sw, b, a))
+            cc_b.append(np.where(sw, a, b))
+            cc_B.append(np.where(sw[:, None, None], np.swapaxes(B[:, :2, :2], 1, 2), B[:, :2, :2]))
+    if cc_a:
+        key = np.c_[np.concatenate(cc_a), np.concatenate(cc_b)]
+        ukey, kinv = np.unique(key, axis=0, return_inverse=True)
+        HC = np.zeros((len(ukey), 2, 2))
+        np.add.at(HC, kinv.ravel(), np.concatenate(cc_B))
+    else:
+        ukey, HC = np.zeros((0, 2), np.int64), np.zeros((0, 2, 2))
+    return dict(H_gg=Hgg, channels=uc, H_gb=GB, H_bb=BB, cc_channels=ukey, H_cc=HC)
 
 
 def _pdf_terms(V, nom, law):
@@ -786,60 +860,20 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
             Hbb[c] += bb[m].sum(0)
 
     def add_pairs(ch, hr, pred, selc, Jg, Jb, w):
-        """Accumulate smeared rows by (line, bar) pair (``_pair_hurdle_information``): the pair's predictors are its
-        SiPM rows' six (slot = SiPM, an absent row never seen) and its log P, whose geometry derivative is ``DlogP``.
-        The rows of a pair are coupled, so their channels' (e, o) couple too (``Hcc``)."""
+        """Accumulate smeared rows by (line, bar) pair (``pair_blocks``)."""
         nonlocal Hgg
-        A, mk, gk = _seen_information(pred, selc)
-        up, pid = np.unique(hr["pair"], return_inverse=True)
-        n, K, k6 = len(up), 4, ROW_PREDICTORS
-        slot = np.asarray(hr["sipm"], np.int64)
-        A4 = np.zeros((n, K, k6, k6))
-        m4 = np.ones((n, K))
-        g4 = np.zeros((n, K, k6))
-        A4[pid, slot], m4[pid, slot], g4[pid, slot] = A, mk, gk
-        first = np.zeros(n, np.int64)
-        first[pid] = np.arange(len(pid))
-        wp = np.zeros(n)
-        wp[pid] = w
-        I = _pair_hurdle_information(A4, m4, g4, np.exp(hr["logP"][first]), hr["miss"][first]) * wp[:, None, None]
-        D = K * k6 + 1
-        J4 = np.zeros((n, K, k6, P))
-        J4[pid, slot] = Jg
-        Jl = np.zeros((n, 1, P))
-        Jl[:, 0, :N_GEO] = hr["DlogP"][first, :N_GEO]
-        Jp = np.concatenate([J4.reshape(n, K * k6, P), Jl], 1)
-        del J4
-        Jb4 = np.zeros((n, K, k6, 3))
-        Jb4[pid, slot] = Jb
-        ch4 = np.full((n, K), -1, np.int64)
-        ch4[pid, slot] = ch
-        Hgg += Jp.reshape(n * D, P).T @ np.einsum("nkl,nlp->nkp", I, Jp).reshape(n * D, P)
-        IJb = np.einsum("nlkd,nkdb->nklb", I[:, :, :K * k6].reshape(n, D, K, k6), Jb4)      # I J_b of slot k [n,K,D,3]
-        gb = np.einsum("nlp,nklb->nkpb", Jp, IJb)                                          # [n, K, P, 3]
-        bb = np.einsum("nkda,njkdb->nkjab", Jb4, IJb[:, :, :K * k6].reshape(n, K, K, k6, 3))  # [n, k, j, 3, 3]
-        nn, kk = np.nonzero(ch4 >= 0)
-        uc, inv = np.unique(ch4[nn, kk], return_inverse=True)
-        GB = np.zeros((len(uc), P, 3))
-        BB = np.zeros((len(uc), 3, 3))
-        np.add.at(GB, inv, gb[nn, kk])
-        np.add.at(BB, inv, bb[nn, kk, kk])
-        for i_, c in enumerate(uc):
+        blk = pair_blocks(hr["pair"], hr["sipm"], ch, hr["logP"], hr["miss"], hr["DlogP"][:, :N_GEO], pred, selc, Jg,
+                          Jb, w)
+        Hgg += blk["H_gg"]
+        for c, gb, bb in zip(blk["channels"], blk["H_gb"], blk["H_bb"]):
             if c not in Hgb:
                 Hgb[c] = np.zeros((P, 3))
                 Hbb[c] = np.zeros((3, 3))
-            Hgb[c] += GB[i_]
-            Hbb[c] += BB[i_]
-        for k in range(K):
-            for j in range(k + 1, K):
-                mm = (ch4[:, k] >= 0) & (ch4[:, j] >= 0)
-                if not mm.any():
-                    continue
-                if np.any(bb[mm, k, j][:, 2, :] != 0) or np.any(bb[mm, k, j][:, :, 2] != 0):
-                    raise RuntimeError("cross-channel B_bd couplings: not supported (no cosmic bias offsets)")
-                for a, b, B in zip(ch4[mm, k], ch4[mm, j], bb[mm, k, j][:, :2, :2]):
-                    key = (int(a), int(b)) if a < b else (int(b), int(a))
-                    Hcc[key] = Hcc.get(key, 0.0) + (B if a < b else B.T)
+            Hgb[c] += gb
+            Hbb[c] += bb
+        for (a, b), B in zip(blk["cc_channels"], blk["H_cc"]):
+            key = (int(a), int(b))
+            Hcc[key] = Hcc.get(key, 0.0) + B
 
     def accumulate(s, ch, q, tm, Dq, Dt, Dv, Dvt, vpos, vt, refl, w, hurdle=None):
         """Fisher rows of one block: (q, t) per row and their derivatives Dq, Dt [n, N_GEO + 2] (geometry, then log

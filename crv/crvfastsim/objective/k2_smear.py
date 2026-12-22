@@ -41,10 +41,12 @@ derivative of smooth weights (the integrable spikes integrate out exactly), and 
 slope scales, about 1/100 of the lever arm) still see the pointwise response derivative.
 
 Across the bar the cells cover the bar's width; along the bar the response is smooth away from the ends (attenuation and
-propagation on metre scales, curvature sigma^2 / lambda^2 < 1e-3), so there the line's along-bar position is kept (no
-along smear) unless the window X_l +- n_sigma sigma reaches an end. There the response is taken separable,
-R(w, l) = B(w) A(l) / R(w*, l*) (transverse structure times attenuation and end profile; (w*, l*) a point inside the
-bar), with B on the across cells at l* and A on along cells at w*.
+propagation on metre scales, curvature sigma^2 / lambda^2 < 1e-3), so there the cells keep the line's along-bar position
+and the along offset enters through the response's slopes, log-linear in PE and linear in time: the spreads s^2 (d log
+PE / dl)^2 and s^2 (dt / dl)^2 (the latter a few % of sigma_t^2 at tens of mm, since light propagation makes the time
+linear in the along position) and the matching mean shifts, in closed form. Where the window X_l +- n_sigma sigma reaches
+an end the response is taken separable, R(w, l) = B(w) A(l) / R(w*, l*) (transverse structure times attenuation and end
+profile; (w*, l*) a point inside the bar), with B on the across cells at l* and A on along cells at w*.
 
 **Cost.** Every bar of a layer class (same along-bar centre, size and table) has the same response in its own frame,
 so the cells are evaluated once per (line, layer class) on a representative bar and reused for every bar of the class
@@ -111,13 +113,19 @@ def across_cells(HW, r, sm):
 
 
 def along_cells(HL, r, X, sm):
-    """Cells along the bar within the window X +- n_sigma sigma, breaks at the ends shifted by +-r."""
+    """Cells along the bar within the window X +- n_sigma sigma, breaks at the ends shifted by +-r; where the crossing
+    interval [-HL - r, HL + r] extends past the window, one tail cell covers the rest of it, so the cells' masses sum
+    to the crossing probability (the tail's mass is below Phi(-n_sigma), its response that of its centre)."""
     s = sm.sigma_mm
     lo, hi = X - sm.n_sigma * s, X + sm.n_sigma * s
     br = np.array([-HL - r, -HL + r, HL - r, HL + r])
     br = np.unique(np.clip(br, lo, hi))
     ramp = tuple(i for i in range(len(br) - 1) if (br[i] < -HL + r - 1e-9) or (br[i] >= HL - r - 1e-9))
-    return _cells(br, sm.along_step * s, ramp, sm.max_ramp_cells, 0.5 * s)
+    c, w = _cells(br, sm.along_step * s, ramp, sm.max_ramp_cells, 0.5 * s)
+    for a, b in ((-HL - r, min(lo, HL + r)), (max(hi, -HL - r), HL + r)):
+        if b - a > 1e-9:
+            c, w = np.r_[c, 0.5 * (a + b)], np.r_[w, b - a]
+    return c, w
 
 
 def plan(p, d, geom, sm, sectors):
@@ -364,8 +372,9 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9):
     KS = _padded([loc_of[g][kind[loc_of[g]] == STAR_NODE] for g in groups], groups)[:, 0]
 
     def node_values(nidx, D, T):
-        """(q, dq, t, dt, have) [Q, K, 4(, G)] of a pair's node chords: the representative's values shifted to first
-        order by the pair's own chord offsets D [Q, 9]; tangents through T [Q, 9, ng]."""
+        """(q, dq, t, dt, have, ql, tl) [Q, K, 4(, G)] of a pair's node chords: the representative's values shifted to
+        first order by the pair's own chord offsets D [Q, 9]; tangents through T [Q, 9, ng]; ql, tl the derivatives of
+        q and t in a move of the chord along the bar (both ends' along coordinates, local inputs 2 and 5)."""
         ok = nidx >= 0
         ni = np.where(ok, nidx, 0)
         Jq, Jt = fJ[ni, :, 0], fJ[ni, :, 1]                            # [Q, K, 4, n_local + 2]
@@ -374,10 +383,12 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9):
         dq = np.concatenate([np.einsum("qksi,qig->qksg", Jq[..., :n_local], T), Jq[..., n_local:]], -1)
         dt = np.concatenate([np.einsum("qksi,qig->qksg", Jt[..., :n_local], T), Jt[..., n_local:]], -1)
         have = fh[ni] & ok[..., None]
-        return q, dq, t, dt, have
+        return q, dq, t, dt, have, Jq[..., 2] + Jq[..., 5], Jt[..., 2] + Jt[..., 5]
 
     def mix(nidx, D, T, axis, Pn, dPn):
-        q, dq, t, dt, have = node_values(nidx, D, T)
+        """Moments of the rows over the cells ``nidx`` along ``axis``, the cells' masses, and the along-bar slopes
+        (d log S / dl, dT / dl) of the mixture at the line's own along position."""
+        q, dq, t, dt, have, ql, tl = node_values(nidx, D, T)
         ok = nidx >= 0
         h = np.where(ok, pl["node_h"][nsel][np.where(ok, nidx, 0)], 0.0)
         uu = u[np.where(ok, nidx, 0)]
@@ -388,7 +399,13 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9):
         rs = lambda a: np.moveaxis(a, 2, 1).reshape((Q_ * 4, K_) + a.shape[3:])  # noqa: E731
         om4 = np.repeat(om[:, None], 4, 1).reshape(Q_ * 4, K_)
         dom4 = np.repeat(dom[:, None], 4, 1).reshape(Q_ * 4, K_, -1)
-        return moments(om4, dom4, rs(q), rs(dq), rs(t), rs(dt), rs(have), np.repeat(Pn, 4), np.repeat(dPn, 4, 0)), om4
+        mo = moments(om4, dom4, rs(q), rs(dq), rs(t), rs(dt), rs(have), np.repeat(Pn, 4), np.repeat(dPn, 4, 0))
+        hv = rs(have)
+        a = om4 * np.where(hv, np.exp(np.where(hv, rs(q), 0.0)), 0.0)
+        Sp = np.where(mo[8] > 0, mo[8], 1.0)
+        gl = (a * rs(ql)).sum(1) / Sp
+        hl = (a * (rs(tl) + (rs(t) - mo[2][:, None]) * rs(ql))).sum(1) / Sp
+        return mo, om4, (gl, hl)
 
     # crossing probability of each pair: across always, along too (below n_sigma sigma of an end only near pairs
     # differ from 1 by more than Phi(-n_sigma))
@@ -397,15 +414,24 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9):
     PA, mA, dPA = crossing_probability(X[:, 1], np.c_[dX[:, 1], zg], E[:, 1], np.c_[dE[:, 1], zg], pl["hl"][pg], s)
     DB = np.where(pnear[:, None], D_fix, D_mov)
     TB = np.where(pnear[:, None, None], T_fix, T_mov)
-    (lS, dlS, Tm, dTm, v, dv, Vt, dVt, S), wB = mix(KB[pg - g0], DB, TB, 0, PB, dPB)
+    (lS, dlS, Tm, dTm, v, dv, Vt, dVt, S), wB, (gl, hl) = mix(KB[pg - g0], DB, TB, 0, PB, dPB)
     good = S > 0
-    n4 = np.zeros(4 * len(qsel), bool)
+    n4 = np.repeat(pnear, 4)
+    # away from the ends the line's along-bar position is kept for the cells; the along offset (N(0, s^2)) still
+    # moves the response linearly in log PE (slope gl) and in time (slope hl): the mean log PE gains s^2 gl^2 / 2,
+    # the PE-weighted time s^2 gl hl, log(1 + relative variance) s^2 gl^2 and the time variance s^2 hl^2 (exact for
+    # a log-linear response; their geometry derivatives, through second derivatives along the bar, are neglected)
+    far4 = ~n4
+    s2 = s * s
+    lS = np.where(far4, lS + 0.5 * s2 * gl ** 2, lS)
+    Tm = np.where(far4, Tm + s2 * gl * hl, Tm)
+    v = np.where(far4, v + s2 * gl ** 2, v)
+    Vt = np.where(far4, Vt + s2 * hl ** 2, Vt)
     if np.any(pnear):
-        (lSa, dlSa, Ta, dTa, va, dva, Vta, dVta, Sa), wA = mix(KA[pg - g0], D_fix, T_fix, 1, PA, dPA)
-        qs, dqs, ts, dts, hs = node_values(KS[pg - g0][:, None], D_fix, T_fix)
+        (lSa, dlSa, Ta, dTa, va, dva, Vta, dVta, Sa), wA, _ = mix(KA[pg - g0], D_fix, T_fix, 1, PA, dPA)
+        qs, dqs, ts, dts, hs, _, _ = node_values(KS[pg - g0][:, None], D_fix, T_fix)
         qs, dqs, ts, dts, hs = qs[:, 0].ravel(), dqs[:, 0].reshape(-1, ng + 2), ts[:, 0].ravel(), \
             dts[:, 0].reshape(-1, ng + 2), hs[:, 0].ravel()
-        n4 = np.repeat(pnear, 4)
         # separable response R = B A / R*: given a crossing (across and along independent) the conditional moments
         # multiply, so log means and log(1 + relative variance) add
         lS = np.where(n4, lS + lSa - qs, lS)
