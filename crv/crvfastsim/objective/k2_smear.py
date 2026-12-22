@@ -11,23 +11,27 @@ position resolution sigma is the physical model, and it is smooth.
 isotropic sigma per coordinate; the line direction and its time at y = 0 are kept) and re-intersected with every bar
 of every top-sector layer within ``n_sigma`` sigma: neighbouring bars, modules and sectors included. Each (line, bar,
 SiPM) row then sees the mixture over delta of the expected response, which is zero where the moved line misses the bar.
-The row model is a hurdle (user decision 2026-12-22): whether the moved line crosses the bar at all is a Bernoulli
-outcome with the exact Gaussian probability P, and the signal given a crossing keeps the censored log-normal crossing
-likelihood of ``k2_forecast`` with the first two moments of the response over the crossing offsets:
+The row model is a hurdle (user decision 2026-12-22): hit or no hit is a Bernoulli outcome with the exact
+probability pi = sum_k w_k P_hit(R_k) over the cells k of the offset (Gaussian masses w_k, P_hit the censored row's
+selection probability at the cell's response R_k; ``k2_forecast._hit_probability``), and the charge and time given a
+hit follow the censored log-normal of ``k2_forecast`` with the moments of the response over the crossing offsets,
+truncated by the selection and normalised:
 
-    P     = P_delta(the moved line's chord meets the bar)           Gaussian mass of |X_w| < HW + r_w (and, near an
-                                                                    end, |X_l| < HL + r_l); X the mid-plane position,
-                                                                    r the chord's half extent
+    P     = P_delta(the moved line's chord meets the bar)           Gaussian mass of |X_w| < HW + r_w and
+                                                                    |X_l| < HL + r_l; X the mid-plane position, r the
+                                                                    chord's half extent
+    pi    = P sum_k w_k P_hit(R_k) / sum_k w_k                       the cells cover the crossing offsets
     PE    = E_delta[PE(delta) | crossing]                           expected PE given a crossing (the jensen mean)
     v_pos = log(1 + Var_delta[PE | crossing] / PE^2)                the log-normal with these moments: added to the
                                                                     log-PE variance of the row model
     t     = E_delta[PE t] / E_delta[PE],  var_t = E_delta[PE (t - t_mean)^2] / E_delta[PE]   var_t added to sigma_t^2
 
-A row is then silent with probability (1 - P) + P P(miss | crossing) and seen with density P f(q, t | crossing)
-(``k2_forecast._hurdle_information``). For a bar the line crosses with probability P at a fixed response the
-information on the line position is that of the hit/no-hit outcome, P'^2 / (P (1 - P)), for any P; a single censored
-log-normal around P times the response with the relative variance (1 - P) / P added would not (at 40 PE and a
-5 PE threshold, P = 0.01: 1e-7 of it with the variance added as is, 0.012 with log(1 + v)).
+So a row is silent with probability 1 - pi and seen with probability pi, with the density of the truncated log-normal
+(``k2_forecast._hurdle_information``); for a response that does not depend on the offset this is exactly the censored
+row times the crossing probability. For a bar the line crosses with probability P the information on the line position
+is then that of the hit/no-hit outcome, P'^2 / (P (1 - P)) for a signal always seen; a single censored log-normal
+around P times the response with the relative variance (1 - P) / P added would not carry it (at 40 PE and a 5 PE
+threshold, P = 0.01: 1e-7 of it with the variance added as is, 0.012 with log(1 + v)).
 
 **Quadrature.** The integral over delta is done on a grid fixed in the bar frame: the line's mid-plane position u runs
 over cells whose edges sit at the bar's side faces (and, near a bar end, its end faces), shifted by the chord's
@@ -298,7 +302,10 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9):
     ``bar``, ``sipm``, ``q`` (log expected PE given a crossing), ``t``, ``v`` (log(1 + relative PE variance) given a
     crossing), ``vt`` (time variance), their derivatives ``Dq``, ``Dt``, ``Dv``, ``Dvt`` [n, n_geo + 2] (geometry, then
     log attenuation and log speed), the crossing probability as ``logP``, ``DlogP`` [n, n_geo + 2] and ``miss`` (1 - P,
-    from the tails), ``coverage`` (P) and ``xl`` (the line's along-bar position in the bar frame), plus ``n_nodes``."""
+    from the tails), ``coverage`` (P) and ``xl`` (the line's along-bar position in the bar frame), plus ``n_nodes``.
+    The cells of the rows, for the exact hit probability: ``cell_mass`` [n] (the Gaussian mass of all cells) and
+    ``Dcell_mass``, and per cell with light (flat) ``node_row`` (index of its row), ``node_w`` (its Gaussian mass),
+    ``node_q``, ``node_t`` and their derivatives ``node_dw``, ``node_dq``, ``node_dt`` [N, n_geo + 2]."""
     s = sm.sigma_mm
     groups = np.arange(g0, g1)
     qsel = np.flatnonzero((pl["pair_grp"] >= g0) & (pl["pair_grp"] < g1))
@@ -380,14 +387,16 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9):
         rs = lambda a: np.moveaxis(a, 2, 1).reshape((Q_ * 4, K_) + a.shape[3:])  # noqa: E731
         om4 = np.repeat(om[:, None], 4, 1).reshape(Q_ * 4, K_)
         dom4 = np.repeat(dom[:, None], 4, 1).reshape(Q_ * 4, K_, -1)
-        return moments(om4, dom4, rs(q), rs(dq), rs(t), rs(dt), rs(have)), om.sum(1)
+        nodes = (om4, dom4, rs(q), rs(dq), rs(t), rs(dt), rs(have))
+        return moments(*nodes), nodes
 
     DB = np.where(pnear[:, None], D_fix, D_mov)
     TB = np.where(pnear[:, None, None], T_fix, T_mov)
-    (lS, dlS, Tm, dTm, v, dv, Vt, dVt, S), _ = mix(KB[pg - g0], DB, TB, 0)
+    (lS, dlS, Tm, dTm, v, dv, Vt, dVt, S), nB = mix(KB[pg - g0], DB, TB, 0)
     good = S > 0
+    n4 = np.zeros(4 * len(qsel), bool)
     if np.any(pnear):
-        (lSa, dlSa, Ta, dTa, va, dva, Vta, dVta, Sa), _ = mix(KA[pg - g0], D_fix, T_fix, 1)
+        (lSa, dlSa, Ta, dTa, va, dva, Vta, dVta, Sa), nA = mix(KA[pg - g0], D_fix, T_fix, 1)
         qs, dqs, ts, dts, hs = node_values(KS[pg - g0][:, None], D_fix, T_fix)
         qs, dqs, ts, dts, hs = qs[:, 0].ravel(), dqs[:, 0].reshape(-1, ng + 2), ts[:, 0].ravel(), \
             dts[:, 0].reshape(-1, ng + 2), hs[:, 0].ravel()
@@ -417,7 +426,41 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9):
     P4 = np.repeat(Pp, 4)
     keep = good & (P4 >= sm.min_weight) & np.isfinite(lS)
     pr = np.repeat(np.arange(len(qsel)), 4)[keep]
+    rows = np.flatnonzero(keep)
+    # the cells of each kept row (the across cells; near an end their products with the along cells, R = B A / R*):
+    # Gaussian mass, log PE, time and derivatives of every cell with light, for the exact hit probability
+    # sum_k w_k P_hit(R_k) (k2_forecast._hit_probability), and the mass of all cells (with or without light)
+    far = rows[~n4[rows]]
+    k = np.flatnonzero(nB[0][far] > 0)
+    wB, dwB, qB, dqB, tB, dtB, hB = nB
+    sumw = wB[rows].sum(1)
+    dsumw = dwB[rows].sum(1)
+    parts = []
+    fr, fk = np.unravel_index(k, wB[far].shape)
+    sel_ = hB[far][fr, fk]
+    fr, fk = fr[sel_], fk[sel_]
+    rf = far[fr]
+    parts.append((np.searchsorted(rows, rf), wB[rf, fk], dwB[rf, fk], qB[rf, fk], dqB[rf, fk], tB[rf, fk], dtB[rf, fk]))
+    near_rows = rows[n4[rows]]
+    if len(near_rows):
+        wA, dwA, qA, dqA, tA, dtA, hA = nA
+        pos = np.searchsorted(rows, near_rows)
+        sA = wA[near_rows].sum(1)
+        sumw[pos] = wB[near_rows].sum(1) * sA
+        dsumw[pos] = dwB[near_rows].sum(1) * sA[:, None] + wB[near_rows].sum(1)[:, None] * dwA[near_rows].sum(1)
+        for b0 in range(0, len(near_rows), 256):
+            rr = near_rows[b0:b0 + 256]
+            w2 = wB[rr][:, :, None] * wA[rr][:, None, :]
+            h2 = hB[rr][:, :, None] & hA[rr][:, None, :] & hs[rr][:, None, None] & (w2 > 0)
+            i, kb, ka = np.nonzero(h2)
+            r_ = rr[i]
+            parts.append((pos[b0 + i], w2[i, kb, ka],
+                          dwB[r_, kb] * wA[r_, ka][:, None] + wB[r_, kb][:, None] * dwA[r_, ka],
+                          qB[r_, kb] + qA[r_, ka] - qs[r_], dqB[r_, kb] + dqA[r_, ka] - dqs[r_],
+                          tB[r_, kb] + tA[r_, ka] - ts[r_], dtB[r_, kb] + dtA[r_, ka] - dts[r_]))
+    node = [np.concatenate([p_[j] for p_ in parts]) for j in range(7)]
     return dict(line=pl["line"][pg][pr], bar=pb[pr], sipm=np.tile(np.arange(4), len(qsel))[keep], q=lS[keep],
                 t=Tm[keep], v=v[keep], vt=Vt[keep], Dq=dlS[keep], Dt=dTm[keep], Dv=dv[keep], Dvt=dVt[keep],
-                logP=lP[pr], DlogP=dlP[pr], miss=miss[pr],
-                coverage=P4[keep], xl=X[pr, 1], n_nodes=len(nsel), n_pairs=len(qsel))
+                logP=lP[pr], DlogP=dlP[pr], miss=miss[pr], cell_mass=sumw, Dcell_mass=dsumw,
+                node_row=node[0], node_w=node[1], node_dw=node[2], node_q=node[3], node_dq=node[4], node_t=node[5],
+                node_dt=node[6], coverage=P4[keep], xl=X[pr, 1], n_nodes=len(nsel), n_pairs=len(qsel))

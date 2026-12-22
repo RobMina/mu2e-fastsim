@@ -3,8 +3,8 @@
 Fast tests drive ``k2_smear.evaluate`` with the exact chord inputs of ``k2_forecast.chord_inputs`` and a synthetic,
 separable response (the chord's inside fraction across and along the bar times an attenuation): the smeared values
 equal the Gaussian convolution computed on a fine grid, the geometry Jacobian equals central differences of the
-smeared rows, the crossing probability and its transverse derivative equal the analytic ones of a box (erf edges),
-and the hurdle row information equals a brute-force one. The slow tests use the
+smeared rows (the exact hit probability included), the crossing probability and its transverse derivative equal the
+analytic ones of a box (erf edges), and the hurdle row information equals a brute-force one. The slow tests use the
 traced expected forward (``ChordForward``) in float64 and float32: Jacobian = central differences of the smeared rows,
 and a smeared ``cosmic_partial`` (symmetric, positive semi-definite, float32 close to float64, less transverse
 information at a coarser resolution)."""
@@ -114,10 +114,28 @@ def _fd_rows(r, ru, rd, key, h):
     return i0[j0], (ru[key][iu[j0]] - rd[key][jd]) / (2 * h)
 
 
+ROW_KEYS = ("line", "bar", "sipm", "q", "t", "v", "vt", "Dq", "Dt", "Dv", "Dvt", "coverage", "logP", "DlogP", "miss",
+            "cell_mass", "Dcell_mass")
+NODE_KEYS = ("node_w", "node_dw", "node_q", "node_dq", "node_t", "node_dt")
+
+
 def _rows(pl, th, chord_fn, forward, sm):
     out = [SM.evaluate(pl, g0, g1, th, chord_fn, forward, sm) for g0, g1 in SM.chunks(pl, 4096)]
-    keys = ("line", "bar", "sipm", "q", "t", "v", "vt", "Dq", "Dt", "Dv", "Dvt", "coverage", "logP", "DlogP", "miss")
-    return {k: np.concatenate([o[k] for o in out]) for k in keys}
+    r = {k: np.concatenate([o[k] for o in out]) for k in ROW_KEYS + NODE_KEYS}
+    off = np.cumsum([0] + [len(o["q"]) for o in out[:-1]])
+    r["node_row"] = np.concatenate([o["node_row"] + c for o, c in zip(out, off)])
+    return r
+
+
+def _hit(r, t_lo, t_hi, nom=None):
+    """Exact hit probability of the rows (k2_forecast._hit_probability) for a frozen time window per row; log pi and
+    its geometry derivative."""
+    nom = nom or K.Nominal()
+    hp = K._hit_probability(nom, r["node_row"], r["node_q"], r["node_dq"], r["node_t"], r["node_dt"], r["node_w"],
+                            r["node_dw"], len(r["q"]), 0.0, np.log(nom.threshold_pe), t_lo, t_hi)
+    logpi = r["logP"] + np.log(hp["hit"]) - np.log(r["cell_mass"])
+    dlogpi = r["DlogP"] + hp["d_hit"] / hp["hit"][:, None] - r["Dcell_mass"] / r["cell_mass"][:, None]
+    return logpi, dlogpi
 
 
 @pytest.fixture(scope="module")
@@ -172,6 +190,13 @@ def test_smeared_values_equal_the_gaussian_convolution(synth, sigma):
     # bar away from the ends the line's own position is kept (exp(sigma^2 / 2 lambda^2) - 1 < 1e-3)
     # q is the mean given a crossing; times the crossing probability it is the mean over all offsets
     np.testing.assert_allclose(np.exp(r["logP"]) + r["miss"], 1.0, atol=1e-12)
+    # the cells with light carry the same conditional mean; all cells together the crossing probability
+    nr = r["node_row"]
+    sw = np.bincount(nr, r["node_w"], minlength=len(r["q"]))
+    swe = np.bincount(nr, r["node_w"] * np.exp(r["node_q"]), minlength=len(r["q"]))
+    np.testing.assert_allclose(np.log(swe / sw), r["q"], rtol=0, atol=1e-10)
+    assert np.all(sw <= r["cell_mass"] * (1 + 1e-12))
+    np.testing.assert_allclose(r["cell_mass"], r["coverage"], rtol=1e-3, atol=1e-6)
     dq = np.abs(r["q"] + r["logP"] - ref_q)[big]
     assert dq.max() < 5e-2 and np.median(dq) < 5e-3, (dq.max(), np.median(dq))
     np.testing.assert_allclose(r["t"][big], ref_t[big], atol=2e-2)
@@ -191,13 +216,23 @@ def test_smeared_jacobian_matches_finite_differences(synth, dtype, sigma):
     h = 1e-3 if dtype == "float64" else 0.05
     names = K.geometry_names()
     cols = [names.index(c) for c in COLS]
+    W = K.Nominal().window_ns
+    r["logpi"], r["Dlogpi"] = _hit(r, r["t"] - W, r["t"] + W)
+
+    def frozen(rr):
+        # the selection window stays that of the base rows (the forecast's selection is frozen)
+        i0, ii = _align(r, rr)
+        lo, hi = np.zeros(len(rr["q"])), np.full(len(rr["q"]), 1e9)
+        lo[ii], hi[ii] = r["t"][i0] - W, r["t"][i0] + W
+        rr["logpi"], rr["Dlogpi"] = _hit(rr, lo, hi)
+        return rr
     for c in COLS:
         j = names.index(c)
         tu, td = th0.copy(), th0.copy()
         tu[j] += h
         td[j] -= h
-        ru, rd = _rows(pl, tu, chord_fn, fwd, sm), _rows(pl, td, chord_fn, fwd, sm)
-        for k, dk in (("q", "Dq"), ("t", "Dt"), ("v", "Dv"), ("vt", "Dvt"), ("logP", "DlogP")):
+        ru, rd = frozen(_rows(pl, tu, chord_fn, fwd, sm)), frozen(_rows(pl, td, chord_fn, fwd, sm))
+        for k, dk in (("q", "Dq"), ("t", "Dt"), ("v", "Dv"), ("vt", "Dvt"), ("logP", "DlogP"), ("logpi", "Dlogpi")):
             i, fd = _fd_rows(r, ru, rd, k, h)
             assert len(i) > 0.98 * len(r["q"])
             jac = r[dk][i, j]
@@ -240,10 +275,10 @@ def test_transverse_derivative_is_the_gaussian_edge(synth):
     np.testing.assert_allclose(r["Dv"][big], 0.0, atol=1e-9)
 
 
-def _brute_hurdle_information(pred, sel, P, n=240):
-    """Hurdle information in (mu_logq, mu_t, log_sigma_q, log_sigma_t, walk, log P) by brute force: the seen density
-    P f(log q, t) on a Gauss-Legendre grid over the selected region, silent probability 1 - P + P (1 - int f), scores
-    from central differences of the log likelihood."""
+def _brute_hurdle_information(pred, sel, pi, n=240):
+    """Hurdle information in (mu_logq, mu_t, log_sigma_q, log_sigma_t, walk, log pi) by brute force: a row is silent
+    with probability 1 - pi and seen with probability pi with the censored seen density f truncated to the selected
+    region (f / int f), on a Gauss-Legendre grid; scores from central differences of the log likelihood."""
     mq, mt, lsq, lst, walk, ref = pred
     lthr, lo, hi = sel
     x, w = np.polynomial.legendre.leggauss(n)
@@ -256,18 +291,17 @@ def _brute_hurdle_information(pred, sel, P, n=240):
     W2 = Wu[:, None] * Wt[None, :]
 
     def logf(th):
-        mq_, mt_, lsq_, lst_, wk, lp = th
+        mq_, mt_, lsq_, lst_, wk = th[:5]
         sq, st = np.exp(lsq_), np.exp(lst_)
         z = (LQ - mq_) / sq
         rr = (TT - mt_ + wk * (LQ - ref)) / st
-        return lp - 0.5 * (z * z + rr * rr) - lsq_ - lst_ - np.log(2 * np.pi)
+        f = -0.5 * (z * z + rr * rr) - lsq_ - lst_ - np.log(2 * np.pi)
+        return th[5] + f - np.log(np.sum(W2 * np.exp(f)))
 
     def logq(th):
-        ps = np.sum(W2 * np.exp(logf(th) - th[5]))
-        Pp = np.exp(th[5])
-        return np.log((1 - Pp) + Pp * (1 - ps))
+        return np.log(1 - np.exp(th[5]))
 
-    th0 = np.array([mq, mt, lsq, lst, walk, np.log(P)])
+    th0 = np.array([mq, mt, lsq, lst, walk, np.log(pi)])
     h = 1e-5
     ss, sm_ = [], []
     for j in range(6):
@@ -276,46 +310,101 @@ def _brute_hurdle_information(pred, sel, P, n=240):
         ss.append((logf(th0 + e) - logf(th0 - e)) / (2 * h))
         sm_.append((logq(th0 + e) - logq(th0 - e)) / (2 * h))
     ss, sm_ = np.array(ss), np.array(sm_)
-    dens = W2 * np.exp(logf(th0))
-    I = np.einsum("ab,iab,jab->ij", dens, ss, ss)
+    I = np.einsum("ab,iab,jab->ij", W2 * np.exp(logf(th0)), ss, ss)
     I += np.exp(logq(th0)) * np.outer(sm_, sm_)
     return I
 
 
-@pytest.mark.parametrize("P", [0.01, 0.3, 0.9, 0.999])
-def test_hurdle_information_matches_brute_force(P):
+@pytest.mark.parametrize("pi", [0.01, 0.3, 0.9, 0.999])
+def test_hurdle_information_matches_brute_force(pi):
     from hepsimlib.likelihood.censored import CrossingPrediction, Selection
     pred = (np.log(12.0), 40.0, np.log(0.45), np.log(1.8), 0.6, np.log(40.0))
     sel = (np.log(5.0), 34.0, 48.0)
     I = K._hurdle_information(CrossingPrediction(*(np.array([v]) for v in pred)),
-                              Selection(*(np.array([v]) for v in sel)), np.array([np.log(P)]), np.array([1 - P]))[0]
-    ref = _brute_hurdle_information(pred, sel, P)
+                              Selection(*(np.array([v]) for v in sel)), np.array([np.log(pi)]), np.array([1 - pi]))[0]
+    ref = _brute_hurdle_information(pred, sel, pi)
     idx = [0, 1, 2, 3, 4, 6]                                             # the threshold keeps its own convention
     Ih = I[np.ix_(idx, idx)]
     np.testing.assert_allclose(Ih, Ih.T, rtol=1e-12)
     np.testing.assert_allclose(Ih, ref, rtol=2e-3, atol=2e-5 * np.abs(ref).max())
 
 
-def test_hurdle_information_limits():
-    from hepsimlib.likelihood.censored import CrossingPrediction, Selection, censored_information
-    rng = np.random.default_rng(4)
-    n = 50
+def _predictions(n, seed=4):
+    from hepsimlib.likelihood.censored import CrossingPrediction, Selection
+    rng = np.random.default_rng(seed)
     pred = CrossingPrediction(rng.uniform(0.5, 4.5, n), rng.uniform(30, 50, n), np.log(rng.uniform(0.2, 0.8, n)),
                               np.log(rng.uniform(1.0, 3.0, n)), rng.uniform(0.0, 1.0, n), np.log(40.0))
     sel = Selection(np.full(n, np.log(5.0)), np.full(n, 30.0), np.full(n, 52.0))
-    # always crossing: the censored information
-    I1 = K._hurdle_information(pred, sel, np.zeros(n), np.zeros(n))
+    return pred, sel
+
+
+def test_hurdle_information_limits():
+    from hepsimlib.likelihood.censored import censored_information
+    n = 50
+    pred, sel = _predictions(n)
+    # seen with the censored selection probability itself (a response that does not depend on the offset): chained
+    # with d log pi = d log p this is the censored information, threshold included
+    m, g = K._miss_gradient(pred, sel)
+    I = K._hurdle_information(pred, sel, np.log1p(-m), m)
+    J = np.zeros((n, 7, 6))
+    J[:, :6, :6] = np.eye(6)
+    J[:, 6, :] = -g / (1 - m)[:, None]
     Ic = censored_information(pred, sel)
-    np.testing.assert_allclose(I1[:, :6, :6], Ic, rtol=1e-9, atol=1e-12 * np.abs(Ic).max())
-    # a large signal always seen: the crossing outcome alone, P / (1 - P) on log P (P'^2 / (P (1 - P)) on a position)
-    P = rng.uniform(1e-3, 0.999, n)
-    big = pred._replace(mu_logq=np.full(n, 9.0), mu_t=np.full(n, 41.0), log_sigma_q=np.full(n, np.log(0.3)),
-                        log_sigma_t=np.zeros(n), walk=np.zeros(n))
-    Ib = K._hurdle_information(big, sel, np.log(P), 1 - P)
-    np.testing.assert_allclose(Ib[:, 6, 6], P / (1 - P), rtol=1e-9)
-    # and the information is positive semi-definite for any P
-    ev = np.linalg.eigvalsh(K._hurdle_information(pred, sel, np.log(P), 1 - P))
+    np.testing.assert_allclose(np.einsum("nki,nkl,nlj->nij", J, I, J), Ic, rtol=1e-8, atol=1e-11 * np.abs(Ic).max())
+    # the outcome alone on log pi, and positive semi-definite for any pi
+    pi = np.random.default_rng(5).uniform(1e-3, 0.999, n)
+    Ip = K._hurdle_information(pred, sel, np.log(pi), 1 - pi)
+    np.testing.assert_allclose(Ip[:, 6, 6], pi / (1 - pi), rtol=1e-12)
+    np.testing.assert_allclose(Ip[:, 6, :6], 0.0, atol=0)
+    ev = np.linalg.eigvalsh(Ip)
     assert ev.min() > -1e-10 * ev.max()
+
+
+def test_hit_probability_and_its_derivatives():
+    """sum_k w_k P_hit(R_k) per row against hepsimlib's selection probability, and its derivatives against central
+    differences in a cell-response direction and in every nuisance of the row model."""
+    from dataclasses import replace
+    from hepsimlib.likelihood.censored import CrossingPrediction, Selection, p_selected
+    rng = np.random.default_rng(8)
+    nrow, N, G = 7, 60, 3
+    row = np.sort(rng.integers(0, nrow, N))
+    row[:nrow] = np.arange(nrow)
+    nq, nt = rng.uniform(0.5, 4.0, N), rng.uniform(35, 47, N)
+    ndq, ndt, ndw = rng.normal(size=(N, G)), rng.normal(size=(N, G)), rng.normal(0, 0.01, (N, G))
+    nw = rng.uniform(0.01, 0.2, N)
+    lo, hi = np.full(nrow, 31.0), rng.uniform(45, 52, nrow)
+    nom = K.Nominal()
+    thr = np.log(nom.threshold_pe)
+
+    def hit(nom_=nom, dm0=0.0, thr_=thr, dnq=0.0, dnt=0.0, dnw=0.0):
+        return K._hit_probability(nom_, row, nq + dnq, ndq, nt + dnt, ndt, nw + dnw, ndw, nrow, dm0, thr_, lo, hi)
+
+    hp = hit()
+    m = nq
+    mu_q, lsq, *_ = K._row_predictors(m, nom, 0.0)
+    ps = p_selected(CrossingPrediction(mu_q, nt, lsq, np.log(nom.sigma_time_ns), nom.walk_ns_per_log_pe,
+                                       nom.log_pe_ref), Selection(thr, lo[row], hi[row]))
+    np.testing.assert_allclose(hp["hit"], np.bincount(row, nw * ps, minlength=nrow), rtol=1e-12)
+    np.testing.assert_allclose(hp["hit"] + hp["miss"], np.bincount(row, nw, minlength=nrow), rtol=1e-12)
+    h = 1e-5
+
+    def fd(**kw):
+        up = {k: v[0] for k, v in kw.items()}
+        dn = {k: v[1] for k, v in kw.items()}
+        return (hit(**up)["hit"] - hit(**dn)["hit"]) / (2 * h)
+    for j in range(G):
+        num = fd(dnq=(h * ndq[:, j], -h * ndq[:, j]), dnt=(h * ndt[:, j], -h * ndt[:, j]),
+                 dnw=(h * ndw[:, j], -h * ndw[:, j]))
+        np.testing.assert_allclose(hp["d_hit"][:, j], num, rtol=1e-6, atol=1e-10)
+    np.testing.assert_allclose(hp["e"], fd(dm0=(h, -h)), rtol=1e-6, atol=1e-10)
+    np.testing.assert_allclose(hp["o"], fd(dnt=(h, -h)), rtol=1e-6, atol=1e-10)
+    np.testing.assert_allclose(hp["log_threshold"], fd(thr_=(thr + h, thr - h)), rtol=1e-6, atol=1e-10)
+    for name, field, log in (("log_sigma_log_pe", "sigma_log_pe", True), ("excess_noise", "excess_noise", False),
+                             ("log_sigma_time", "sigma_time_ns", True), ("walk", "walk_ns_per_log_pe", False)):
+        x0 = getattr(nom, field)
+        up = replace(nom, **{field: x0 * np.exp(h) if log else x0 + h})
+        dn = replace(nom, **{field: x0 * np.exp(-h) if log else x0 - h})
+        np.testing.assert_allclose(hp[name], fd(nom_=(up, dn)), rtol=1e-6, atol=1e-10, err_msg=name)
 
 
 def test_cells_follow_sigma():

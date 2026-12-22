@@ -66,7 +66,7 @@ TOP_MODULES = ("EX0", "EX1", "EX2", "EX3", "T10", "T11", "T20", "T21")
 POSE = ("ax", "ay", "az", "wx", "wy", "wz")
 MODULE_DOF = ("dthick", "dwidth", "dlength")
 ROW_PREDICTORS = 6              # mu_logq, mu_t, log_sigma_q, log_sigma_t, walk, log_threshold
-SMEAR_ROW_MODEL = "hurdle"      # smeared rows: crossing probability x censored log-normal given a crossing (k2_smear)
+SMEAR_ROW_MODEL = "hurdle"      # smeared rows: exact hit probability, truncated log-normal given a hit (k2_smear)
 N_LOCAL = 9                     # per-crossing chord inputs: start (3), end (3) in the bar frame, t0, t1, length
 BLOCK = ("e", "o", "B_bd", "s", "ped", "sigma0", "sigma1")   # per-channel nuisances
 FEB_LAW = ("xt_a", "xt_b", "dark_r1", "dark_r2", "ap")
@@ -527,30 +527,18 @@ def _row_predictors(m, nom, v_extra=0.0):
     return mu_q, lsq, d_m, d_ls0, d_ex, v
 
 
-def _hurdle_information(pred, sel, log_p, miss):
-    """Expected information of a hurdle row, ``[n, 7, 7]`` in the censored predictors (``censored.INFO_PARAMETERS``:
-    mu_logq, mu_t, log_sigma_q, log_sigma_t, walk, log_threshold) and log P.
-
-    The row crosses its bar with probability P = exp(log_p) (``miss`` = 1 - P, given separately so that it is accurate
-    near P = 1); given a crossing it follows the censored crossing likelihood ``pred``, ``sel`` (seen with density f
-    on the selected region, silent with probability m = P(miss | crossing)). So a row is seen with density P f and
-    silent with probability Q = (1 - P) + P m. With A = int_seen f s s^T the seen part of the censored information
-    I_c and g = d m / d eta (eta the six predictors; d m / d log_threshold = D as in ``censored_information``):
-
-        I[eta, eta] = P A + P^2 g g^T / Q,   I[eta, log P] = -P g / Q,   I[log P, log P] = P (1 - m) / Q
-
-    At P = 1 this is I_c. The threshold keeps the detection-only convention of ``censored_information``."""
+def _miss_gradient(pred, sel):
+    """P(miss) m of the censored crossing likelihood and its gradient g = d m / d eta [n, 6] in
+    ``censored.INFO_PARAMETERS`` (the five predictors, then the log threshold: D of ``censored_information``)."""
     from scipy.special import ndtr
-    from hepsimlib.likelihood.censored import LOG_SQRT_2PI, censored_information, censored_nll
-    Ic, p_seen = censored_information(pred, sel, return_p_seen=True)
-    n = Ic.shape[0]
+    from hepsimlib.likelihood.censored import LOG_SQRT_2PI, censored_nll
+    n = np.broadcast(*[np.asarray(x) for x in tuple(pred) + tuple(sel)]).size
     mq, mt, lsq, lst, walk, ref = (np.broadcast_to(np.asarray(x, float), (n,)) for x in pred)
     lthr, lo, hi = (np.broadcast_to(np.asarray(x, float), (n,)) for x in sel)
     nll, gn = censored_nll(pred, sel, np.zeros(n, bool), grad=True)
     m = np.exp(-nll)
-    tiny = np.finfo(np.float64).tiny
     g = np.zeros((n, 6))
-    g[:, :5] = np.where(np.isfinite(gn) & (m > 0)[:, None], -m[:, None] * gn, 0.0)       # d m / d eta
+    g[:, :5] = np.where(np.isfinite(gn) & (m > 0)[:, None], -m[:, None] * gn, 0.0)
     sq, st = np.exp(lsq), np.exp(lst)
     a = np.clip((lthr - mq) / sq, -38.0, 38.0)
     c = mq - ref
@@ -558,22 +546,80 @@ def _hurdle_information(pred, sel, log_p, miss):
     D = pa * (ndtr(np.clip((hi - mt + walk * (c + sq * a)) / st, -38.0, 38.0))
               - ndtr(np.clip((lo - mt + walk * (c + sq * a)) / st, -38.0, 38.0))) / sq
     g[:, 5] = np.where(np.isfinite(D), D, 0.0)
-    # A = I_c - g g^T / m, the miss part removed as censored_information added it (threshold terms in closed form)
+    return m, g
+
+
+def _hurdle_information(pred, sel, log_pi, one_minus_pi):
+    """Expected information of a hurdle row, ``[n, 7, 7]`` in the censored predictors eta (``INFO_PARAMETERS``:
+    mu_logq, mu_t, log_sigma_q, log_sigma_t, walk, log_threshold) and log pi.
+
+    The row is seen with probability pi = exp(log_pi) (``one_minus_pi`` given separately, accurate near pi = 1), and
+    a seen row follows the censored crossing likelihood ``pred``, ``sel`` truncated to its selected region: density
+    f / p with f the censored seen density and p = 1 - m its selection probability. The outcome (seen or not) and the
+    truncated density have separate parameters, so
+
+        I[eta, eta] = pi (A / p - g g^T / p^2),   I[log pi, log pi] = pi / (1 - pi),   I[eta, log pi] = 0,
+
+    A = int_seen f s s^T the seen part of the censored information and g = d m / d eta (``_miss_gradient``). Chained
+    with d log pi = d log p (pi = p) this is the censored information. The threshold keeps the detection-only
+    convention of ``censored_information``: its information comes through pi."""
+    from hepsimlib.likelihood.censored import censored_information
+    Ic, p_seen = censored_information(pred, sel, return_p_seen=True)
+    n = Ic.shape[0]
+    m, g = _miss_gradient(pred, sel)
+    tiny = np.finfo(np.float64).tiny
     s = np.where((m > tiny)[:, None], g / np.maximum(m, tiny)[:, None], 0.0)          # d log m
+    # A = I_c - g g^T / m: the miss part removed as censored_information added it (threshold terms in closed form)
     A = Ic.copy()
     A[:, :5, :5] -= m[:, None, None] * s[:, :5, None] * s[:, None, :5]
     ok = (m > tiny) & (p_seen > tiny)
     A[:, :5, 5] = np.where(ok[:, None], g[:, 5:6] * s[:, :5] * m[:, None] / np.maximum(p_seen, tiny)[:, None], 0.0)
     A[:, 5, :5] = A[:, :5, 5]
     A[:, 5, 5] = np.where(ok, g[:, 5] ** 2 / np.maximum(p_seen, tiny), 0.0)
-    P = np.exp(np.asarray(log_p, float))
-    Q = np.maximum(np.asarray(miss, float) + P * m, tiny)
+    pi = np.exp(np.asarray(log_pi, float))
+    live = p_seen > 1e-200
+    ps = np.where(live, p_seen, 1.0)
     out = np.zeros((n, 7, 7))
-    out[:, :6, :6] = P[:, None, None] * A + (P ** 2 / Q)[:, None, None] * g[:, :, None] * g[:, None, :]
-    out[:, :6, 6] = -(P / Q)[:, None] * g
-    out[:, 6, :6] = out[:, :6, 6]
-    out[:, 6, 6] = P * p_seen / Q
-    return out
+    out[:, :6, :6] = np.where(live[:, None, None], pi[:, None, None] * (A / ps[:, None, None]
+                              - g[:, :, None] * g[:, None, :] / (ps ** 2)[:, None, None]), 0.0)
+    out[:, 6, 6] = pi / np.maximum(np.asarray(one_minus_pi, float), tiny)
+    return 0.5 * (out + np.swapaxes(out, 1, 2))
+
+
+def _hit_probability(nom, row, nq, ndq, nt, ndt, nw, ndw, n_rows, dm0, log_threshold, t_lo, t_hi):
+    """Exact hit probability sum_k w_k P_hit(R_k) of smeared rows over their cells, and its derivatives.
+
+    Cells (flat): ``row`` index of the row, ``nq`` log PE, ``nt`` mean time and their derivatives ``ndq``, ``ndt``
+    [N, G] in the row's geometry / log attenuation / log speed columns, ``nw`` Gaussian mass and ``ndw`` [N, G]. The
+    row model of each cell is the jensen censored row at m = nq + dm0 with the row's selection (log threshold, time
+    window). Returns per row: ``hit`` = sum w P_hit, ``miss`` = sum w P(miss), ``d_hit`` [n, G] (through the cells'
+    responses and masses), and the derivatives of ``hit`` in the row model's nuisances: ``e`` (log gain, i.e. m),
+    ``o`` (time offset), ``log_sigma_log_pe``, ``excess_noise``, ``log_sigma_time``, ``walk``, ``log_threshold``."""
+    from hepsimlib.likelihood.censored import CrossingPrediction, Selection
+    m = nq + dm0
+    mu_q, lsq, d_m, d_ls0, d_ex, v = _row_predictors(m, nom, 0.0)
+    N = len(m)
+    pred = CrossingPrediction(mu_q, nt, lsq, np.full(N, np.log(nom.sigma_time_ns)), np.full(N, nom.walk_ns_per_log_pe),
+                              nom.log_pe_ref)
+    sel = Selection(np.broadcast_to(log_threshold, (N,)), t_lo[row], t_hi[row])
+    mk, g = _miss_gradient(pred, sel)
+    pk = 1.0 - mk
+    gp = -g                                                     # d P_hit / d eta
+    c_q = gp[:, 0] * d_m[0] + gp[:, 2] * d_m[1]                 # d P_hit / d m
+    c_t = gp[:, 1]
+
+    def rsum(x):
+        if x.ndim == 1:
+            return np.bincount(row, x, minlength=n_rows)
+        out = np.zeros((n_rows,) + x.shape[1:])
+        np.add.at(out, row, x)
+        return out
+    return dict(hit=rsum(nw * pk), miss=rsum(nw * mk),
+                d_hit=rsum(nw[:, None] * (c_q[:, None] * ndq + c_t[:, None] * ndt) + pk[:, None] * ndw),
+                e=rsum(nw * c_q), o=rsum(nw * c_t),
+                log_sigma_log_pe=rsum(nw * (gp[:, 0] * d_ls0[0] + gp[:, 2] * d_ls0[1])),
+                excess_noise=rsum(nw * (gp[:, 0] * d_ex[0] + gp[:, 2] * d_ex[1])),
+                log_sigma_time=rsum(nw * gp[:, 3]), walk=rsum(nw * gp[:, 4]), log_threshold=rsum(nw * gp[:, 5]))
 
 
 def _pdf_terms(V, nom, law):
@@ -683,8 +729,8 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
     ``smear`` (``k2_smear.Smear``): average each row's expected response over the tracker line's position resolution
     at the CRV, moving the whole line and re-intersecting it with the bars in reach (module ``k2_smear``); the rows are
     then (line, bar, SiPM) for every bar in reach and ``n_crossings`` counts (line, bar) pairs. A smeared row is a hurdle:
-    the line crosses the bar with probability P, and given a crossing the censored log-normal row follows
-    (``_hurdle_information``). ``pad``: pad every
+    seen with the exact hit probability over the offsets (``_hit_probability``), and a seen row follows the censored
+    log-normal truncated to the selection (``_hurdle_information``). ``pad``: pad every
     chunk of a sector to one shape (``ChordForward``), one compile per sector; off, each new chunk shape compiles."""
     import jax
     import jax.numpy as jnp
@@ -747,8 +793,9 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
     def accumulate(s, ch, q, tm, Dq, Dt, Dv, Dvt, vpos, vt, refl, w, hurdle=None):
         """Fisher rows of one block: (q, t) per row and their derivatives Dq, Dt [n, N_GEO + 2] (geometry, then log
         attenuation and log speed of the row's module); vpos / vt and Dv / Dvt the track-position variances (smear),
-        zero for exact chords. ``hurdle`` (smeared rows): (log P, d log P [n, N_GEO + 2], 1 - P) of the crossing
-        probability; q, tm and the variances are then given a crossing (``_hurdle_information``)."""
+        zero for exact chords. ``hurdle`` (smeared rows): the rows of ``k2_smear.evaluate`` (crossing probability and
+        cells); the row is then seen with the exact hit probability over its cells (``_hit_probability``) and q, tm
+        and the variances give the log-normal of a seen row (``_hurdle_information``)."""
         nonlocal n_rows
         module_of = body_of_bar(geom)[ch // 4]
         G = N_GEO
@@ -773,12 +820,21 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
             if hurdle is None:
                 Irow = censored_information(pred, selc)
             else:
-                Irow = _hurdle_information(pred, selc, hurdle[0], hurdle[2])
+                hr = hurdle
+                hp = _hit_probability(nom, hr["node_row"], hr["node_q"], hr["node_dq"], hr["node_t"], hr["node_dt"],
+                                      hr["node_w"], hr["node_dw"], len(m), dm0, thr, tn - nom.window_ns,
+                                      tn + nom.window_ns)
+                sw = hr["cell_mass"]
+                live = (hp["hit"] > 0) & (sw > 0)
+                hit = np.where(live, hp["hit"], 1.0)
+                swp = np.where(live, sw, 1.0)
+                Pc = np.exp(hr["logP"])
+                log_pi = np.where(live, hr["logP"] + np.log(hit) - np.log(swp), -np.inf)
+                Irow = _hurdle_information(pred, selc, log_pi, hr["miss"] + Pc * hp["miss"] / swp)
+                Irow[~live] = 0.0
             npred = Irow.shape[1]
             # predictors' Jacobian: columns
             Jg = np.zeros((len(m), npred, P))
-            if hurdle is not None:
-                Jg[:, ROW_PREDICTORS, :G] = hurdle[1][:, :G]            # log P: geometry only
             Jg[:, 0, :G] = d_m[0][:, None] * Dq[:, :G] - 0.5 * Dv[:, :G]
             Jg[:, 2, :G] = d_m[1][:, None] * Dq[:, :G] + (0.5 / v)[:, None] * Dv[:, :G]
             Jg[:, 1, :G] = Dt[:, :G]
@@ -803,25 +859,52 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
             Jg[:, 3, gi["log_sigma_time"]] = 1.0 / (1.0 + vt / st2)
             Jg[:, 4, gi["walk"]] = 1.0
             Jg[:, 5, gi[f"{s}.log_threshold"]] = 1.0
+            if hurdle is not None:
+                # log pi = log P + log sum_k w_k P_hit,k - log sum_k w_k
+                K6 = ROW_PREDICTORS
+                Jg[:, K6, :G] = hr["DlogP"][:, :G] + hp["d_hit"][:, :G] / hit[:, None] \
+                    - hr["Dcell_mass"][:, :G] / swp[:, None]
+                for mi in np.unique(module_of):
+                    if mi < 0:
+                        continue
+                    msk = module_of == mi
+                    for cc, j in ((gi[f"{TOP_MODULES[mi]}.log_atten"], G), (gi[f"{TOP_MODULES[mi]}.log_speed"], G + 1)):
+                        Jg[msk, K6, cc] = hp["d_hit"][msk, j] / hit[msk] - hr["Dcell_mass"][msk, j] / swp[msk]
+                    if s == "T1":
+                        Jg[msk, K6, gi[f"{TOP_MODULES[mi]}.log_reflector"]] = hp["e"][msk] * refl[msk] / hit[msk]
+                for nm_ in ("log_sigma_log_pe", "excess_noise", "log_sigma_time", "walk"):
+                    Jg[:, K6, gi[nm_]] = hp[nm_] / hit
+                Jg[:, K6, gi[f"{s}.log_threshold"]] = hp["log_threshold"] / hit
+                Jg[~live, K6] = 0.0
             # per-channel block (e, o, B_bd)
             Jb = np.zeros((len(m), npred, 3))
             Jb[:, 0, 0] = d_m[0]
             Jb[:, 2, 0] = d_m[1]
             Jb[:, 1, 1] = 1.0
+            if hurdle is not None:
+                Jb[:, ROW_PREDICTORS, 0] = np.where(live, hp["e"] / hit, 0.0)
+                Jb[:, ROW_PREDICTORS, 1] = np.where(live, hp["o"] / hit, 0.0)
             if dB != 0:
                 dmB = -D_v + D_op                                  # d m / d B_bd (V = B - B_bd)
                 Jb[:, 0, 2] = d_m[0] * dmB
                 Jb[:, 2, 2] = d_m[1] * dmB
+                if hurdle is not None:
+                    Jb[:, ROW_PREDICTORS, 2] = np.where(live, hp["e"] / hit, 0.0) * dmB
                 fe = feb_all[ch]
                 jp2 = dp2_v - dp2_op
                 Jg[:, 0, gi["p2_dac"]] = d_m[0] * jp2
                 Jg[:, 2, gi["p2_dac"]] = d_m[1] * jp2
+                eh = np.where(live, hp["e"] / hit, 0.0) if hurdle is not None else None
+                if eh is not None:
+                    Jg[:, ROW_PREDICTORS, gi["p2_dac"]] = eh * jp2
                 for f in np.unique(fe):
                     msk = fe == f
                     for nm_, dd_ in (("xt_a", da_v - da_op), ("xt_b", db_v - db_op)):
                         cc = gi[f"feb{f}.{nm_}"]
                         Jg[msk, 0, cc] = d_m[0][msk] * dd_
                         Jg[msk, 2, cc] = d_m[1][msk] * dd_
+                        if eh is not None:
+                            Jg[msk, ROW_PREDICTORS, cc] = eh[msk] * dd_
             wrow = w * frac
             add(ch, np.arange(P), Jg, None, Jb, Irow, wrow)
             n_rows += int((wrow > 0).sum()) if dB == 0 else 0
@@ -869,7 +952,7 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
                 n_smear["pairs"] += r["n_pairs"]
                 ch = 4 * r["bar"] + r["sipm"]
                 accumulate(s, ch, r["q"], r["t"], r["Dq"], r["Dt"], r["Dv"], r["Dvt"], r["v"], r["vt"],
-                           t1_reflected(s, ch, r["xl"]), np.ones(len(ch)), hurdle=(r["logP"], r["DlogP"], r["miss"]))
+                           t1_reflected(s, ch, r["xl"]), np.ones(len(ch)), hurdle=r)
                 log(f"# {s}: smear chunk {ic + 1}/{len(ranges)} ({g1 - g0} line-layers, {r['n_nodes']} chords; "
                     f"{stamp()})")
             continue
