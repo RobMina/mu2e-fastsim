@@ -1,0 +1,118 @@
+# CRV SiPM bias scan (lowth_crv raw runs): stock dark-count calibration + a CRV-only EventNtuple of every reco pulse.
+#
+# Two pulse finders on the same digis:
+#   CrvRecoPulses     the stock calibration finder (DataJob PassN/CRV/CrvCalibration_extracted.fcl settings verbatim:
+#                     single-hit pulses, precision pedestal), read by the stock CrvCalibration analyzer, so each run
+#                     also gives the stock per-channel area/height histograms and its calibration table
+#   CrvRecoPulsesAll  the same settings without the single-hit cut (maxPulseLength left at its default), read by the
+#                     EventNtuple: the spectra reducer needs every pulse, including the ones close to a previous pulse
+# Release: Musings DataJob 1.15.0 (Offline v13_53_00). Output: one TFileService file with the ntuple and the
+# calibration histograms, plus the calibration table (tmpDBfileName).
+#include "Offline/fcl/standardProducers.fcl"
+#include "Offline/fcl/standardServices.fcl"
+#include "Offline/CRVReco/fcl/prolog.fcl"
+#include "EventNtuple/fcl/prolog.fcl"
+
+process_name : CrvBiasScanDump
+
+source : { module_type : RootInput }
+
+services : {
+  @table::Services.Core
+  @table::Services.Reco
+}
+
+physics : {
+  producers : {
+    CrvDigi : {
+      module_type   : CrvDigisFromArtdaqFragmentsFEBII
+      diagLevel     : 0
+      useROC4asROC2 : true
+    }
+    CrvRecoPulses    : @local::CrvRecoPulses
+    CrvRecoPulsesAll : @local::CrvRecoPulses
+  }
+  analyzers : {
+    CrvCalibration : @local::CrvCalibration
+    @table::EventNtuple.analyzers
+  }
+  t1 : [ CrvDigi, CrvRecoPulses, CrvRecoPulsesAll ]
+  e1 : [ CrvCalibration, @sequence::EventNtuple.EndPath ]
+  trigger_paths : [ t1 ]
+  end_paths     : [ e1 ]
+}
+
+#include "Production/JobConfig/common/epilog.fcl"
+
+# stock calibration finder (CrvCalibration_extracted.fcl)
+physics.producers.CrvRecoPulses.minPedestalDifference          : -10000.0
+physics.producers.CrvRecoPulses.maxPedestalDifference          :  10000.0
+physics.producers.CrvRecoPulses.minAdjustedPedestalDifference  : -10000.0
+physics.producers.CrvRecoPulses.maxAdjustedPedestalDifference  :  10000.0
+physics.producers.CrvRecoPulses.maxPulseLength                 : 12
+physics.producers.CrvRecoPulses.pedestalAdjustment             : true
+physics.producers.CrvRecoPulses.pedestalUndershootThreshold    : 10000.0
+physics.producers.CrvRecoPulses.minADCdifference               : 7.0
+physics.producers.CrvRecoPulses.defaultBeta                    : 10.0
+physics.producers.CrvRecoPulses.ignoreChannels                 : false
+physics.analyzers.CrvCalibration.tmpDBfileName                 : "calibration.txt"
+
+# every pulse: the same settings without the single-hit cut
+physics.producers.CrvRecoPulsesAll.minPedestalDifference         : -10000.0
+physics.producers.CrvRecoPulsesAll.maxPedestalDifference         :  10000.0
+physics.producers.CrvRecoPulsesAll.minAdjustedPedestalDifference : -10000.0
+physics.producers.CrvRecoPulsesAll.maxAdjustedPedestalDifference :  10000.0
+physics.producers.CrvRecoPulsesAll.pedestalAdjustment            : true
+physics.producers.CrvRecoPulsesAll.pedestalUndershootThreshold   : 10000.0
+physics.producers.CrvRecoPulsesAll.minADCdifference              : 7.0
+physics.producers.CrvRecoPulsesAll.defaultBeta                   : 10.0
+physics.producers.CrvRecoPulsesAll.ignoreChannels                : false
+
+# CRV-only ntuple of every pulse (CrvPass1_extracted_eventntuples.fcl settings, no coincidences, no digis)
+physics.analyzers.EventNtuple.mc.fill : false
+physics.analyzers.EventNtuple.EventHeaderTag : ""
+physics.analyzers.EventNtuple.trk.fill : false
+physics.analyzers.EventNtuple.calo.fill : false
+physics.analyzers.EventNtuple.helices.fill : false
+physics.analyzers.EventNtuple.timeclusters.fill : false
+physics.analyzers.EventNtuple.lineseeds.fill : false
+physics.analyzers.EventNtuple.lumistream.fill : false
+physics.analyzers.EventNtuple.subruns.genEventCount.include : false
+physics.analyzers.EventNtuple.subruns.cosmicLivetime.include : false
+physics.analyzers.EventNtuple.RecoCountTag : ""
+physics.analyzers.EventNtuple.PBTTag : ""
+physics.analyzers.EventNtuple.hasCRV : false
+physics.analyzers.EventNtuple.FillTriggerInfo : false
+physics.analyzers.EventNtuple.crv.digisTag : "CrvDigi"
+physics.analyzers.EventNtuple.crv.coincidencesTag : ""
+physics.analyzers.EventNtuple.crv.recoPulsesTag : "CrvRecoPulsesAll"
+physics.analyzers.EventNtuple.crv.fillDigis : false
+physics.analyzers.EventNtuple.crv.fillPulses : true
+physics.analyzers.EventNtuple.crv.keepUnclusteredPulses : true
+
+services.TFileService.fileName : "nts.biasscan.root"
+services.GeometryService.inputFile : "Offline/Mu2eG4/geom/geom_common_extracted.txt"
+services.ProditionsService.crvStatus.useDb      : false
+services.ProditionsService.crvCalib.useDb       : false
+services.ProditionsService.crvCalib.pedestal    : -1
+services.ProditionsService.crvCalib.pulseHeight : -1
+services.ProditionsService.crvCalib.pulseArea   : -1
+services.ProditionsService.crvCalib.timeOffset  :  0.0
+services.TimeTracker.printSummary : true
+services.scheduler.wantSummary    : true
+# one message service: the unpacker logs a recovered-corruption error for every event with a failed ROC fragment and
+# the EventNtuple warns once per event without coincidences; 10 of each are enough (about 33 kB per event otherwise)
+services.message : {
+  destinations : {
+    log : {
+      type : cout
+      threshold : INFO
+      outputStatistics : true
+      categories : {
+        ArtReport  : { reportEvery : 1  limit : 1  timespan : 600 }
+        ArtSummary : { limit : -1 }
+        default    : { limit : 10 }
+      }
+    }
+  }
+}

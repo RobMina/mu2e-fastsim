@@ -699,13 +699,15 @@ class TrackView:
 
 def track_view(muons):
     """Straight lines (no muons['below']) or, for the affected muons, their replica segments (their straight line
-    gets weight 0 and no segment)."""
+    gets weight 0 and no segment). A block of a sample with replicas (muons["replica_view"], fom.sub_muons) is the
+    replica view even when none of its muons is affected: its lines are then unbounded segments, as they are in the
+    whole sample's view, so crossings_reach takes the same path for them in any block."""
     o = np.asarray(muons["origin"])
     d = np.asarray(muons["direction"])
     p = np.asarray(muons["p"], np.float64)
     n = len(p)
     rp = muons.get("below")
-    if rp is None or not len(rp.aff):
+    if rp is None or not (len(rp.aff) or muons.get("replica_view")):
         z = np.arange(n)
         return TrackView(o, d, p, np.zeros(n), np.full(n, np.inf), z, z, np.ones(n), n, True,
                          world=muons.get("world"))
