@@ -408,13 +408,17 @@ def test_device_finder_flags_grow_in_place(setup):
     """A device finder overflow grows the tier's finder buffers where it is (no promotion: more rows would not help)
     and gives the roomy tier's table."""
     roomy = {**capacity(**ROOMY), "coinc_tiers": [[2, 64]]}
-    tight = {**capacity(**ROOMY), "coinc_hits": 1, "coinc_tiers": [[1, 2]]}
     steps, timing = coincident()
-    ref = R.respond(steps, timing, R.Route(env_of(setup), {16: roomy}, u=4, finder="device"), 7)
+    first = R.Route(env_of(setup), {16: roomy}, u=4, finder="device")
+    ref = R.respond(steps, timing, first, 7)
+    # the roomy tier after any charge-buffer growth of its own run: below, only the finder buffers can overflow (a
+    # charge-buffer overflow is row-driven and would rightly promote the group to the 32-row tier)
+    tight = {**first.tiers[16], "coinc_hits": 1, "coinc_tiers": [[1, 2]]}
     route = R.Route(env_of(setup), {16: tight, 32: tight}, u=4, finder="device")
     got = R.respond(steps, timing, route, 7)
-    assert route.stats["promoted"] == 0 and route.stats["regrown"] >= 1
-    assert set(route.stats["regrown_by"]) <= set(R.COINC_FLAGS) and set(route.stats["groups_by_tier"]) == {16}
+    stats = {k: route.stats[k] for k in ("promoted_by", "regrown_by", "groups_by_tier")}
+    assert route.stats["promoted"] == 0 and route.stats["regrown"] >= 1, stats
+    assert set(route.stats["regrown_by"]) <= set(R.COINC_FLAGS) and set(route.stats["groups_by_tier"]) == {16}, stats
     a, b = sorted_table(ref), sorted_table(got)
     for name in a:
         np.testing.assert_allclose(b[name], a[name], rtol=1e-5, atol=1e-3, err_msg=name)

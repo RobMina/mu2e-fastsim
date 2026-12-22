@@ -267,7 +267,8 @@ class Route:
             raise RuntimeError(f"fatal CRV flags {fatal}" + (" (a saturated plateau beyond the fit window: the host "
                                "refit of the full chain is not on this route)" if "crv_pulse_window" in fatal else ""))
         caps = json.loads(json.dumps(self.tiers[rows]))
-        if any(f in COINC_FLAGS for f in flags):
+        device_finder = self.finder == "device"     # the finder buffers exist only in the device finder's programs
+        if device_finder and any(f in COINC_FLAGS for f in flags):
             caps.setdefault("coinc_tiers", json.loads(json.dumps(DEVICE_COINC_TIERS)))
         for flag in flags:    # an arrival demand that is only a lower bound grows again on the next run
             if flag in BLOCK_FLAGS and BLOCK_FLAGS[flag][0] in caps:
@@ -275,12 +276,12 @@ class Route:
             elif flag in GROW:
                 for name in GROW[flag]:
                     caps[name] *= 2
-            elif flag == "crv_coinc_hits":                   # an event over the widest hit row
+            elif device_finder and flag == "crv_coinc_hits":                   # an event over the widest hit row
                 caps["coinc_tiers"][-1][1] *= 2
-            elif flag == "crv_coinc_tier_events":            # more events of a tier than its rows
+            elif device_finder and flag == "crv_coinc_tier_events":            # more events of a tier than its rows
                 for tier in caps["coinc_tiers"]:
                     tier[0] = min(2 * tier[0], self.u)
-            elif flag == "crv_coinc_combinations":
+            elif device_finder and flag == "crv_coinc_combinations":
                 caps["coinc_combinations"] *= 2
             else:
                 raise RuntimeError(f"CRV flag {flag} has no capacity to grow")
