@@ -5,8 +5,9 @@ is traced, so they are set before the first compile (bench.step keywords, run de
 - mva: mva.LEVEL, the time-cluster MVA (TimeClusterFinder's refinement and recovery): "stock" (MVATools::evalMVA's
   sequential float sums and glibc's expf), "fast" (float32 matmuls at full precision, jnp.exp), "tf32" (the same with
   TF32 matmul inputs on GPUs that have it), "bf16" (bfloat16 matmul inputs, float32 sums).
-- strict_float: "f64" (stock: the double steps of the time clusters and helices in float64 in either precision) or
-  "f32" (those steps in float32: timecluster.F64 and helix.F64 set to float32).
+- strict_float: "f64" (stock: the double steps that timecluster.py and helix.py take in their own F64 in float64, in
+  either precision) or "f32" (timecluster.F64 and helix.F64 set to float32; the time clusters' running t0 / t0err
+  updates go through mpr._d and stay float64).
 - tc_slots: "64x16" (stock capacity: timecluster.NCAND candidate bins and NPEAK peak slots per event), "32x12" (above
   the development dumps' largest event: 25 candidates, 10 peaks) or "16x8" (below it: overflow is flagged and counted).
 - tc_loops: timecluster.LOOPS, the per-cluster prefilter, refinement and recovery loops: "stock" (one hit removed or

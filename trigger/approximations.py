@@ -36,18 +36,21 @@ WORKFLOW = Workflow(
             fidelity="stock", alternative=PORT, stock="MVATools::evalMVA (the stock level is its transcription)",
             switch="trigger.device.mva.LEVEL; bench step(mva=); run decide --approx mva=fast"),
         Approximation(
-            "strict_float", "time clusters and helices: the stock double steps in float64 in either precision of the "
-            "chain (f64) or in float32 (f32); on the development dumps no decision changes in the float32 chain and "
-            "about 400 of 975,000 in the float64 chain",
+            "strict_float", "time clusters and helices: the double steps that timecluster.py and helix.py take in "
+            "their own F64 (time-cluster bin centres, the time-of-flight denominator, the initial t0 error, the calo "
+            "cluster z, the compact helix fit) in float64 in either precision of the chain (f64) or in float32 (f32); "
+            "the time clusters' running t0 / t0err updates stay float64; on the development dumps no decision changes "
+            "in the float32 chain and about 400 of 975,000 in the float64 chain",
             levels=("f64", "f32"), default="f64", sets={"f32": {"strict_float": "f32"}}, fast="f32", fidelity="f64",
-            alternative=PORT, stock="TimeClusterFinder / RobustHelixFinder double arithmetic (the f64 level)",
+            alternative=PORT, stock="TimeClusterFinder's double arithmetic and the compact helix fit in double (the "
+                                    "f64 level)",
             switch="trigger.device.timecluster.F64 and helix.F64; bench step(strict_float=); "
                    "run decide --approx strict_float=f32"),
         Approximation(
             "tc_slots", "time clusters: candidate bins x peak slots per event, 64x16 (stock capacity), 32x12 (above the "
             "development dumps' largest event, 25 candidates and 10 peaks) or 16x8 (below it; overflow flagged)",
             levels=("64x16", "32x12", "16x8"), default="64x16",
-            sets={"32x12": {"tc_slots": "32x12"}, "16x8": {"tc_slots": "16x8"}}, fast="16x8", fidelity="64x16",
+            sets={"32x12": {"tc_slots": "32x12"}, "16x8": {"tc_slots": "16x8"}}, fast="32x12", fidelity="64x16",
             alternative=PORT, stock="TimeClusterFinder (no fixed capacity; 64x16 holds every event seen)",
             switch="trigger.device.timecluster.NCAND / NPEAK; bench step(tc_slots=); "
                    "run decide --approx tc_slots=32x12"),
