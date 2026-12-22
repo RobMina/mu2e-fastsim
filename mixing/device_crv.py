@@ -20,13 +20,13 @@ CAPACITIES = ("substeps", "photons", "thermal", "ct1", "ct2", "ct3", "pixel_shor
               "coinc_hits", "coinc_combinations")
 OPTIONS = {"waveform": ("dense", "scatter"), "digi_starts": ("dense", "rows"), "pulse_scan": ("dense", "bounded"),
            "thermal_counters": ("all", "hit"), "cluster_fields": ("off", "on"), "binomial": ("jax", "stable"),
-           "pulse_model": ("fit", "closed_form")}
+           "pulse_model": ("fit", "closed_form"), "sipm_input": ("padded", "compact")}
 # the default of each option: the exact restructures (digi_starts "rows", pulse_scan "bounded") are on, "dense" stays
 # selectable as their equality reference; waveform "dense" and thermal_counters "all" (no approximation) as before
 # cluster_fields "on" adds the member-derived columns a deadtime ladder reads (tstart, tend, nhits, pe_layer, pe_side);
 # "off" (default) leaves the program and its outputs as they were
 DEFAULTS = {"waveform": "dense", "digi_starts": "rows", "pulse_scan": "bounded", "thermal_counters": "all",
-            "cluster_fields": "off", "binomial": "jax", "pulse_model": "fit"}
+            "cluster_fields": "off", "binomial": "jax", "pulse_model": "fit", "sipm_input": "padded"}
 STEP_FLOATS = ("edep", "x0", "y0", "z0", "x1", "y1", "z1", "px0", "py0", "pz0", "p1", "len")
 PERIOD = 1695.0
 
@@ -223,6 +223,8 @@ class Adapter:
     kind: str = "physics"
     support: tuple = ("crv_digis", "crv_reco")
     pulse_model: str = "fit"
+    sipm_input: str = "padded"
+    sipm_inputs: int = 0
 
     @property
     def metadata(self):
@@ -240,6 +242,8 @@ class Adapter:
                     **({"binomial": self.binomial} if self.binomial != "jax" else {}),
                     **({"substep_blocks": list(self.substep_blocks)} if self.substep_blocks else {}),
                     **({"pulse_model": self.pulse_model} if self.pulse_model != "fit" else {}),
+                    **({"sipm_input": self.sipm_input, "sipm_inputs": self.sipm_inputs}
+                       if self.sipm_input != "padded" else {}),
                     unsupported=["traps", "NZS", "background", "fused response"],
                     validation="local kernel/packing tests; no production closure or memory qualification")
 
@@ -333,7 +337,8 @@ class Adapter:
         sub_blocks, arrival_blocks = [], []
         for j, (block, blockkey) in enumerate(zip(self.blocks, keys)):
             # photon_blocks: this block's arrival buffer (default: the shared capacity). Its photons are padded back to
-            # the shared width below, so the SiPM stage sees every photon at the same position. substep_blocks: this
+            # the shared width below (sipm_input "padded"), so the SiPM stage sees every photon at the same position
+            # ("compact" ranks the live hits instead, which does not depend on the width either). substep_blocks: this
             # block's substep buffer, only with binomial "stable": jax.random.binomial (kernel_a's default) is not
             # prefix-stable, its rejection loop runs until every element of the array is accepted and keeps the last
             # acceptance, so a smaller buffer changes its draws; the stable sampler's draws do not depend on it
@@ -366,7 +371,7 @@ class Adapter:
             numeric_error |= jnp.any(valid & ~jnp.isfinite(times))
             valid &= ((assets["status"][channel] & 0b101) == 0) & (times <= self.cfg.window[1])
             block_photons = dict(chan=ev[rr] * CH.CHAN_MULT + channel, time=times, photon=rr, mask=valid)
-            if ab < cap["photons"]:
+            if ab < cap["photons"] and self.sipm_input == "padded":
                 block_photons = {name: jnp.pad(value, (0, cap["photons"] - ab)) for name, value in block_photons.items()}
             photons.append(block_photons)
         optical = {name: jnp.concatenate([p[name] for p in photons]) for name in photons[0]}
@@ -380,13 +385,28 @@ class Adapter:
         mask = jnp.concatenate([optical["mask"], dark["mask"]])
         root = jnp.concatenate([optical["photon"], jnp.full(cap["thermal"], -1, jnp.int64)])
         pixels = jnp.concatenate([jnp.full(optical["time"].size, -1, jnp.int64), dark["pixel"]])
+        sipm_over, sipm_used, draws = None, None, "offset"
+        if self.sipm_input == "compact":
+            # the live hits only, optical (block, then arrival order) then thermal, each at its rank among them: a
+            # hit's position depends on the data alone, and with the "section" draws so do its SiPM draws (no
+            # capacity moves them; another stream than "padded", same law)
+            size = self.sipm_inputs
+            sipm_used = mask.sum()
+            sipm_over = sipm_used > size
+            dest = jnp.where(mask, jnp.cumsum(mask) - 1, size)
+
+            def compact(value, fill):
+                return jnp.full(size, fill, value.dtype).at[dest].set(value, mode="drop")
+            slot, time, mask = compact(slot, 0), compact(time, 0), compact(mask, False)
+            root, pixels = compact(root, -1), compact(pixels, -1)
+            draws = "section"
         s = self.cfg.sipm
         total = slot.size + cap["ct1"] + cap["ct2"] + cap["ct3"]
         result = SJ.device_sipm(slot, time, mask, keys[-1], assets["pixel_cum"], self.pmap_ncol, assets["dead"],
                                assets["q_ct"], s.overvoltage, s.time_constant, s.p1, s.p2, s.capacitance,
                                slot.size, cap["ct1"], cap["ct2"], cap["ct3"], total, cap["pixel_short"],
                                cap["pixel_long_streams"], cap["pixel_long_hits"], s.n_pixels_x, s.n_pixels_y,
-                               pixel_override=pixels)
+                               pixel_override=pixels, **({"draws": draws} if draws != "offset" else {}))
         out = dict(chan=result["slot"], time=result["time"], charge=result["charge"], pe=result["pe"],
                    photon=root[jnp.minimum(result["root"], root.size - 1)], mask=result["fired"])
         order = jnp.lexsort((out["time"], out["chan"], ~out["mask"]))
@@ -396,8 +416,12 @@ class Adapter:
                       crv_substeps=sub_over, crv_photons=arrival_over, crv_thermal=thermal_over,
                       crv_optics_numeric=numeric_error,
                       crv_sipm_candidates=result["candidate_overflow"], crv_pixel_streams=result["stream_overflow"])
+        if sipm_over is not None:
+            errors["crv_sipm_inputs"] = sipm_over
         if report:
             out["usage"] = {"substeps": sub_used, "photons": arrival_used, "thermal": dark["demand"]}
+            if sipm_used is not None:
+                out["usage"]["sipm_inputs"] = sipm_used
             if block_usage:
                 out["usage"].update(substeps_blocks=jnp.stack(sub_blocks), photons_blocks=jnp.stack(arrival_blocks))
         return out, errors
@@ -742,9 +766,10 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     layer, and per layer and side); "off" (default) computes and returns none of them.
     `photon_blocks` (exact; absent by default): [photons, ...], one per charge block (table, reflector, sensor), each
     at most the shared photons: the block's arrival buffer, sized to its own demand (charges(..., report=True,
-    block_usage=True) reports it). Its photons are padded back to the shared width, so the SiPM stage and everything
-    after see the same photons at the same positions: same charges, digis, pulses and clusters (the arrival draws are
-    uniforms, prefix-stable under partitionable threefry, the JAX default).
+    block_usage=True) reports it). Its photons are padded back to the shared width (sipm_input "padded"; "compact"
+    ranks the live hits), so the SiPM stage and everything after see the same photons at the same positions: same
+    charges, digis, pulses and clusters (the arrival draws are uniforms, prefix-stable under partitionable threefry,
+    the JAX default).
     `binomial` "jax" (default) or "stable" (same law, a different random stream: outputs change, distributions do
     not; a new stream counts as an approximation option): kernel A's Binomial(n, p) substep arrivals by
     jax.random.binomial, whose draws depend on the substep buffer's size (its BTRS loop keeps each element's last
@@ -753,6 +778,18 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     `substep_blocks` (absent by default; needs binomial "stable"): [substeps, ...], one per charge block, each at most
     the shared substeps: the block's substep buffer sized to its own demand. With the stable sampler the charges,
     digis, pulses and clusters equal those of the shared substep buffer.
+    `sipm_input` "padded" (default) or "compact" (a different random stream of the same law, so an approximation
+    option; needs the capacity `sipm_inputs`): the SiPM stage's input. "padded" places every charge block's photons at
+    the shared photons width (padding included), then the thermal attempts, and draws by position in that list, so the
+    shared photons, thermal and cross-talk capacities select the stream. "compact" keeps only the live hits, optical
+    (block, then arrival order) then thermal, each at its rank among them, in a buffer of `sipm_inputs` slots, and
+    draws per section (scintfibrefastsim device_sipm draws="section"): the outputs do not depend on the photons,
+    photon_blocks, thermal, ct1-ct3, pixel_short, pixel_long_streams, pixel_long_hits or sipm_inputs capacities (any
+    sizes that hold the call; nor on substeps and substep_blocks with binomial "stable"; jax.random.binomial's draws
+    still depend on substeps), as every draw is a prefix of its own section under partitionable threefry (the JAX
+    default), and the SiPM stage processes the live hits instead of every padded slot. crv_sipm_inputs flags a call
+    with more live hits (an error: the thermal hits come last, so they are the ones that would not fit);
+    charges(report=True) reports their number (usage "sipm_inputs").
     Approximation (on in the W6 default capacity file; the code default stays "all"): `thermal_counters` "hit" draws SiPM thermal noise (dark counts) only on the four SiPMs of
     the counters that have an in-window step in the event, instead of on every SiPM ("all", default). A counter with
     no step then has no thermal hits; with the Run 1A conditions such counters carried no digi in real mixed batches.
@@ -768,6 +805,7 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     tiers = capacities.pop("coinc_tiers", None)
     photon_blocks = capacities.pop("photon_blocks", None)
     substep_blocks = capacities.pop("substep_blocks", None)
+    sipm_inputs = capacities.pop("sipm_inputs", None)
     for name, value in options.items():
         if value not in OPTIONS[name]:
             raise ValueError(f"CRV option {name} must be one of {OPTIONS[name]}")
@@ -801,6 +839,11 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
             raise ValueError("CRV substep_blocks must be positive integers per charge block, each at most the shared "
                              "substeps")
         substep_blocks = tuple(substep_blocks)
+    if options["sipm_input"] == "compact":   # the live SiPM hits (optical and thermal) of a call
+        if type(sipm_inputs) is not int or sipm_inputs < 1:
+            raise ValueError("CRV sipm_input 'compact' needs the capacity sipm_inputs, a positive integer")
+    elif sipm_inputs is not None:
+        raise ValueError("CRV capacity sipm_inputs is only used with sipm_input 'compact'")
     if cap["reco_samples"] < 3 or cap["waveform_samples"] < 3:
         raise ValueError("waveform buffers need at least three samples")
     cond = readout.apply(cond, geom, counters)
@@ -913,10 +956,10 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     assets = jax.tree_util.tree_map(lambda x: np.array(x, copy=True), assets)
     for leaf in jax.tree_util.tree_leaves(assets):
         leaf.setflags(write=False)
-    adapter = Adapter(assets, cap, tuple(blocks), tuple(statics),
+    return Adapter(assets, cap, tuple(blocks), tuple(statics),
                    tuple((int(t), p.ld, p.ns, p.uniform) for t, p in params.items()),
                    cfg, w, pcfg, fcfg, geom.nbars, len(ufeb), pmap.shape[1], options["waveform"],
                    options["digi_starts"], options["pulse_scan"], options["thermal_counters"], tiers or (),
                    options["cluster_fields"], _per_block("photon_blocks", photon_blocks, blocks), options["binomial"],
-                   _per_block("substep_blocks", substep_blocks, blocks))
-    return replace(adapter, pulse_model=options["pulse_model"])
+                   _per_block("substep_blocks", substep_blocks, blocks), sipm_input=options["sipm_input"],
+                   sipm_inputs=sipm_inputs or 0, pulse_model=options["pulse_model"])
