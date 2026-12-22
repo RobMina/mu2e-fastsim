@@ -15,7 +15,8 @@ a CPU core. These libraries replace it by two donor draws (hep-simlib transfer l
   through the target included. Keys: species and exit surface (groups), the surface coordinate (z on the side, r on
   the end faces), cos(theta), psi and the kinetic energy. It depends on the field maps, the absorbers and the plane:
   their identity (and the CE-chain settings of the training transport) is pinned in its manifest and :func:`load`
-  refuses another layout; stage 2 is paired with the stage 1 it was built with.
+  refuses another layout; stage 2 is paired with the stage 1 it was built with, and :func:`load` checks the pair
+  row by row (stage 1 points into stage 2 by row number).
 
 The stop azimuth about the axis is not a key: every donor outcome is stored in the frame of its own entrance azimuth and
 turned to the query's (the turn of hepsimlib.donors.symmetric_transfer). This assumes the target, absorbers and DS field
@@ -27,20 +28,24 @@ axial offset of the two starts over the query's axial velocity when both go the 
 :data:`UZ_MIN`). The stage-2 plane direction is the donor's with its sin(theta) scaled by the query's over the donor's
 at the envelope exit (:func:`_pitch`: the field sets the ratio of the sines, and material loss scales the transverse and
 total momentum alike), so a donor at another pitch serves the query's; stage 1 does the same for the exit direction
-from the start's pitch. The stage-2 cos(theta) key is weighted
+from the start's pitch. Multiple scattering adds to the angle and does not scale with the sine, so the ratio also
+stretches (or shrinks) the donor's own scattering; the nearer the donor's pitch, the smaller this error. The stage-2
+cos(theta) key is weighted
 :data:`BACK_W` below zero: going upstream, whether the field gradient sends the track back to the plane is a sharp edge
 in pitch, and the weight keeps upstream-going donors within it.
 
 A draw: within the query's cell (group x energy bin, x surface-coordinate bin in stage 2), the K nearest donors in the
 scaled keys among a window of the cell's donors around the query in cos(theta) (hepsimlib.donors.nearest_centered_jax),
-one picked by a uniform. Level 0: the pick is within ``max_distance``; level 1: the cell's nearest donors are all
-farther (the pick is still the nearest, not a uniform donor of the cell); level 2: the cell is empty, a uniform donor
-of its coarse group; level 3 (no donor at all) has no exit. :func:`domain_counts` counts the levels. A stage-2 query
-at level 1 keeps its nearest donor's decision whether the track reaches the plane, and where its stage-1 donor's own
-training path reaches it too (and the query's energy does not run out on it), takes the entry state of that path
-(:func:`_entry_row`): far from every stage-2 donor, the nearest one's energy loss is independent of the query's stage-1
-loss, while along one training path the two are correlated (thicker foil crossings lose more in both stages); a draw
-that drops the correlation gives too many large total losses. A start outside
+one picked by a uniform. The level is set by the picked donor's distance, not the nearest one's. Level 0: the pick
+is within ``max_distance``; level 1: the pick is farther (it is still one of the cell's K nearest, not a uniform
+donor of the cell; when only some of the K are within ``max_distance``, the uniform decides between levels 0 and 1);
+level 2: the cell is empty, a uniform donor of its coarse group; level 3 (no donor at all) has no exit.
+:func:`domain_counts` counts the levels. A stage-2 query at level 1 keeps the picked donor's decision whether the
+track reaches the plane, and where its stage-1 donor's own training path reaches it too (and the query's energy does
+not run out on it), takes the entry state of that path (:func:`_entry_row`): a stage-2 donor picked beyond
+``max_distance`` has an energy loss independent of the query's stage-1 loss, while along one training path the two
+are correlated (thicker foil crossings lose more in both stages); a draw that drops the correlation gives too many
+large total losses. A start outside
 the target envelope is refused before any draw (OutOfDomain); a library for another target, layout, field or chain is
 refused at load (:class:`LibraryMismatch`). Device draws run in chunks of :data:`CHUNK` queries, so their memory does
 not grow with the call size.
@@ -239,11 +244,6 @@ def _transit(xp, dt_donor, T_donor, z_donor, uz_donor, T, z, uz):
     return dt_donor * (_beta(xp, T_donor) / bq) + shift
 
 
-def _momentum(xp, T):
-    T = xp.maximum(T, 0.0)
-    return xp.sqrt(T * (T + 2.0 * ME))
-
-
 def _pitch(xp, u1, uz, uz_donor):
     """The query's direction at the end of a stage from its donor's: the donor's sin(theta) at the end times the ratio
     of the query's to the donor's sin(theta) at the stage's start (stage 1: the start in the target; stage 2: the
@@ -252,7 +252,8 @@ def _pitch(xp, u1, uz, uz_donor):
     transverse momentum instead inflates the sine of a low-energy query, whose relative loss is larger than its
     donor's. The transverse azimuth and the sign of u_z stay the donor's. Applied when both start directions have
     sin(theta) > :data:`PERP_MIN`; the transferred sine is capped at :data:`S_CAP` (or the donor's own, if larger), so
-    no draw changes its outcome and an identical start changes nothing."""
+    no draw changes its outcome and an identical start changes nothing. Multiple scattering adds to the angle and does
+    not scale with the sine: the ratio stretches the donor's scattering too, by more the farther its pitch is."""
     sq = xp.sqrt(xp.maximum(1.0 - uz * uz, 0.0))
     sd = xp.sqrt(xp.maximum(1.0 - uz_donor * uz_donor, 0.0))
     s1 = xp.hypot(u1[:, 0], u1[:, 1])
@@ -420,11 +421,13 @@ def _fields(name, kind_text, axes_text, outputs, tab, **provenance):
                  draws_per_row=4),
         domain=dict(coverage=axes_text + "; starts outside the target envelope are refused",
                     fallbacks=[dict(name=FALLBACK, levels={
-                        "0": "nearest donors within max_distance",
-                        "1": "nearest donors of the cell, beyond max_distance (stage 2: the entry state of the "
-                             "stage-1 donor's own path where it enters, the nearest donor's decision whether to enter)",
+                        "0": "the picked donor (one of the K nearest) within max_distance",
+                        "1": "the picked donor (still one of the cell's K nearest) beyond max_distance (stage 2: the "
+                             "entry state of the stage-1 donor's own path where it enters, the picked donor's "
+                             "decision whether to enter)",
                         "2": "uniform in the coarse group (empty cell)", "3": "no donor: no exit"},
-                                    description="a query with no donor within max_distance takes the cell's nearest")]),
+                                    description="the level is the picked donor's: a pick beyond max_distance "
+                                    "is one of the cell's K nearest, not a uniform donor")]),
         assumptions=[dict(name="axial symmetry", description="target, absorbers and DS field symmetric about the DS "
                           "axis: the entrance azimuth is not a key, donors are turned to the query's", tested=False),
                      dict(name="energy shift", description="the query takes the donor's energy change, from a donor "
@@ -436,14 +439,16 @@ def _fields(name, kind_text, axes_text, outputs, tab, **provenance):
                      dict(name="pitch transfer", description="both stages: the donor's sin(theta) at the stage's end "
                           "scaled by the query's over the donor's at its start (the field sets the ratio of the sines; "
                           "material loss scales transverse and total momentum alike; both start sines above "
-                          f"{PERP_MIN}, sine capped at {S_CAP})", tested=False),
+                          f"{PERP_MIN}, sine capped at {S_CAP}); multiple scattering does not scale with the sine, so "
+                          "the ratio also stretches the donor's scattering, the more the farther its pitch",
+                          tested=False),
                      dict(name="mirror edge in pitch", description="stage 2: cos(theta) weighted "
                           f"{BACK_W} below zero, so upstream-going queries take donors at their own pitch; whether "
                           "the track comes back to the plane is a sharp edge in it", tested=False),
-                     dict(name="far stage-2 continuation", description="a stage-2 query beyond max_distance of every "
-                          "donor of its cell takes the entry state of its stage-1 donor's own training path where that "
+                     dict(name="far stage-2 continuation", description="a stage-2 query whose picked donor is beyond "
+                          "max_distance takes the entry state of its stage-1 donor's own training path where that "
                           "path enters (keeping the correlation of the two stages' energy losses); whether it enters "
-                          "is the nearest donor's", tested=False)],
+                          "is the picked donor's", tested=False)],
         config_hash=LH.digest(dict(K=K, max_distance=MAX_DISTANCE, cos_scale=COS_SCALE, keys1=KEYS1, scales1=SCALES1,
                                    keys2=KEYS2, scales2=SCALES2, nt1=NT1, nt2=NT2, ns2=NS2, margin=MARGIN,
                                    draw="nearest_centered", uz_min=UZ_MIN, perp_min=PERP_MIN, s_cap=S_CAP,
@@ -507,12 +512,14 @@ def save_ds(path, tab, **provenance):
 
 def load(target_path, ds_path, geom, maps_identity):
     """Both stages (arrays, read-only), checked against the run's geometry and field maps: stage 1 against the
-    target, stage 2 against the whole layout and against stage 1's target. A mismatch is refused."""
+    target, stage 2 against the whole layout and against stage 1's target, and the two files against each other
+    (:func:`_check_pair`: from one build). A mismatch is refused."""
     t1 = LS.load(Path(target_path), expect={"name": TARGET}).as_dict()
     t2 = LS.load(Path(ds_path), expect={"name": DS}).as_dict()
-    for name, t in ((TARGET, t1), (DS, t2)):
+    for name, t, path in ((TARGET, t1, target_path), (DS, t2, ds_path)):
         if int(t["schema"]) != SCHEMA:
-            raise ValueError(f"{name}: schema {int(t['schema'])}, expected {SCHEMA}")
+            raise LibraryMismatch(f"{path}: {name} schema {int(t['schema'])}, this code reads schema {SCHEMA}; "
+                                  "rebuild the library from its training records")
     fr = target_frame(geom)
     want = target_identity(fr, maps_identity)
     if str(t1["identity"]) != want:
@@ -522,7 +529,26 @@ def load(target_path, ds_path, geom, maps_identity):
         raise LibraryMismatch(f"{DS}: built with another target library than this {TARGET}")
     if str(t2["identity"]) != layout_identity(geom, maps_identity):
         raise LibraryMismatch(f"{DS}: built for another layout, field or chain ({t2['identity']})")
+    _check_pair(t1, t2, target_path, ds_path)
     return dict(target=t1, ds=t2, frame=fr)
+
+
+def _check_pair(t1, t2, target_path, ds_path):
+    """Refuse a target and a downstream file from different builds (the identities match for every build of one
+    layout): stage 1 points into stage 2 by row number (``ds_row``), so every exit of stage 1 must be the start of its
+    stage-2 row, in energy (start plus change), exit z and exit direction z, within the storage rounding."""
+    ex = np.asarray(t1["exited"], bool)
+    n2 = len(t2["T0"])
+    rows = np.asarray(t1["ds_row"])[ex]
+    ok = int(ex.sum()) == n2 and np.array_equal(rows, np.arange(n2))
+    if ok and n2:
+        f = np.float64
+        pairs = ((f(t1["T0"][ex]) + f(t1["dT"][ex]), f(t2["T0"]), 1e-4),
+                 (f(t1["x"][ex, 2]), f(t2["z0"]), 1e-3), (f(t1["u"][ex, 2]), f(t2["uz0"]), 1e-5))
+        ok = all(np.allclose(a, b, rtol=1e-5, atol=tol) for a, b, tol in pairs)
+    if not ok:
+        raise LibraryMismatch(f"{ds_path}: not the {DS} built with {target_path} (its rows are not the exits of "
+                              f"this {TARGET}); load the pair from one build")
 
 
 # ---- draws ---------------------------------------------------------------------------------------------------------
@@ -578,7 +604,7 @@ def _stage2_cells(xp, t2, fr, x, u, T, side, species):
 
 
 def _entry_row(xp, t1, t2, r1, r2, l2, Te):
-    """The stage-2 row that gives the entry state: the drawn row ``r2``, or at level 1 (no stage-2 donor within
+    """The stage-2 row that gives the entry state: the drawn row ``r2``, or at level 1 (the picked stage-2 donor beyond
     max_distance) the stage-1 donor's own stage-2 row where that path reaches the plane and the query's energy
     ``Te`` plus its change stays above zero. Whether the query enters stays the drawn row's decision."""
     s = t1["ds_row"][r1]

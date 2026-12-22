@@ -227,6 +227,82 @@ def test_pitch_transfer_scales_the_sine(dtype):
     np.testing.assert_allclose(dev, out, atol=1e-4 if dtype == np.float32 else 1e-12)
 
 
+F1, F2 = 0.9, 0.7                                          # toy sin(theta) factors of stage 1 and stage 2
+
+
+def _scale_sine(u, f):
+    s = np.hypot(u[:, 0], u[:, 1])
+    return np.stack([f * u[:, 0], f * u[:, 1], np.sign(u[:, 2]) * np.sqrt(np.maximum(1.0 - (f * s) ** 2, 0.0))], 1)
+
+
+def _pitch_toy_record(geom, x, u, T, t, w):
+    """A toy whose sin(theta) changes by a different factor in each stage, at low energies with a per-record loss w in
+    both stages (relative losses up to 20 %): straight to the envelope along the start direction, which then turns to
+    sine x F1; straight along that to the plane z = ZP (cos(theta) > 0.3 at the start), arriving with sine x F1 x F2.
+    The ratio of the sines is constant, so the sine transfer gives every query its own entry sine."""
+    rec = _surface_toy_record(geom, x, u, T, t)
+    ue = _scale_sine(u, F1)
+    rec["env_u"] = ue
+    rec["env_T"] = T - 0.2 - w
+    l2 = np.where(rec["has_entry"], (ZP - rec["env_x"][:, 2]) / ue[:, 2], 0.0)
+    rec["x1"] = rec["env_x"] + l2[:, None] * ue
+    rec["u1"] = _scale_sine(ue, F2)
+    rec["T1"] = rec["env_T"] - 0.1 - w
+    rec["t1"] = rec["env_t"] + l2 / (EL.C_MM_NS * _beta(rec["env_T"]))
+    return rec
+
+
+@pytest.fixture(scope="module")
+def pitch_lib():
+    """Training records at 6 and 14 MeV: queries at 6 MeV find near donors in both stages; queries at 10 MeV are
+    beyond max_distance of every donor in energy (4 MeV = 8 scale steps), so both stages pick far donors, the nearest
+    in geometry, and stage 2 continues the stage-1 donor's own path."""
+    rng = np.random.default_rng(31)
+    g = _geom()
+    x, u, T, t = _starts(rng, 120000, g, mono=6.0)
+    T = np.where(np.arange(len(T)) % 2, 14.0, 6.0)
+    rec = _pitch_toy_record(g, x, u, T, t, rng.uniform(size=len(T)))
+    t1, t2 = EL.build([rec], g, "toy-maps", storage=np.float64)
+    return g, t1, t2
+
+
+@pytest.mark.parametrize("dtype", (np.float32, np.float64))
+def test_two_stage_pitch_transfer_gives_the_query_its_own_entry(pitch_lib, tmp_path, dtype):
+    """Stage 1 must scale with the query's start sine and stage 2 with its exit sine: the entry sine is the query's
+    start sine x F1 x F2 (passing the start direction to stage 2 would give x F2 alone; scaling the transverse momentum
+    would add the loss ratio). Far stage-2 draws, which continue the stage-1 donor's own path, reach the plane near the
+    query's own entry radius and transit time."""
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    g, t1, t2 = pitch_lib
+    L = _loaded(tmp_path, g, t1, t2)
+    rng = np.random.default_rng(32)
+    x, u, T, t = _starts(rng, 6000, g, mono=6.0)
+    T = np.where(np.arange(len(T)) % 2, 10.0, 6.0)
+    true = _pitch_toy_record(g, x, u, T, t, np.zeros(len(T)))
+    s0 = np.hypot(u[:, 0], u[:, 1])
+    h = EL.sample_numpy(L, np.random.default_rng(33), x, u, T, t)
+    d = {k: np.asarray(v) for k, v in EL.sample(EL.to_device(L, dtype), jax.random.PRNGKey(3), x, u, T, t).items()}
+    tol = 2e-3 if dtype == np.float32 else 1e-6
+    for out, tl in ((h, 1e-6), (d, tol)):
+        m = out["has_entry"] & true["has_entry"] & (s0 > 0.3)           # away from the near-axial limit
+        assert m.sum() > 1200
+        err = np.hypot(out["u"][m, 0], out["u"][m, 1]) - F1 * F2 * s0[m]
+        assert np.median(np.abs(err)) < tl and np.quantile(np.abs(err), 0.98) < 10 * tl
+        near, far = m & (T == 6.0), m & (T == 10.0)
+        assert ((out["level2"][near] == 0).mean() > 0.5) and ((out["level2"][far] == 1).mean() > 0.95)
+        fe = far & (out["level2"] == 1)
+        assert fe.sum() > 500
+
+        def r(v):
+            return np.hypot(v[:, 0] - AXIS, v[:, 1])
+        perm = np.random.default_rng(34).permutation(int(fe.sum()))
+        rq, tq = r(true["x1"][fe]), true["t1"][fe] - t[fe]
+        assert np.median(np.abs(r(out["x"][fe]) - rq)) < 0.5 * np.median(np.abs(rq[perm] - rq))
+        tr = out["t"][fe] - t[fe]
+        assert np.median(np.abs(tr - tq)) < 0.5 * np.median(np.abs(tq[perm] - tq))
+
+
 def test_stage2_cos_key_is_weighted_going_upstream(lib):
     """The stage-2 cos(theta) key is cos(theta) at and above zero and BACK_W times it below (monotonic, so the window
     order is kept); stage 1 is unweighted."""
@@ -407,6 +483,36 @@ def test_refusals(lib, tmp_path):
         EL.load(tmp_path / "t_other.npz", tmp_path / "d_other.npz", g, "toy-maps")
     with pytest.raises(ValueError, match="no shipped"):
         EL.resolve("default")
+
+
+def test_load_refuses_a_target_and_downstream_pair_from_different_builds(lib, tmp_path):
+    """Every build of one layout has the same identities, but stage 1 points into stage 2 by row number: a target file
+    with the downstream file of another build (other records, or the same exits with other energies) is refused."""
+    g, t1, t2 = lib
+    _loaded(tmp_path, g, t1, t2)
+    rec = _toy_record(*_starts(np.random.default_rng(8), 2000, g))
+    ta, da = EL.build([rec], g, "toy-maps")
+    shifted = dict(rec, T0=rec["T0"] + 1.0, env_T=rec["env_T"] + 1.0, T1=rec["T1"] + 1.0)
+    _, db = EL.build([shifted], g, "toy-maps")
+    EL.save_target(tmp_path / "ta.npz", ta)
+    EL.save_ds(tmp_path / "da.npz", da)
+    EL.save_ds(tmp_path / "db.npz", db)
+    EL.load(tmp_path / "ta.npz", tmp_path / "da.npz", g, "toy-maps")          # one build: accepted
+    for t_file, d_file in (("ta.npz", "d.npz"), ("t.npz", "da.npz"), ("ta.npz", "db.npz")):
+        with pytest.raises(EL.LibraryMismatch, match="not the .* built with"):
+            EL.load(tmp_path / t_file, tmp_path / d_file, g, "toy-maps")
+
+
+def test_load_refuses_an_old_schema(lib, tmp_path):
+    """Schema 4 files have the arrays of schema 5 (only the pitch rule differs): the schema number alone refuses them,
+    for each stage, naming the file and the remedy."""
+    g, t1, t2 = lib
+    _loaded(tmp_path, g, t1, t2)
+    EL.save_target(tmp_path / "t4.npz", dict(t1, schema=np.int64(4)))
+    EL.save_ds(tmp_path / "d4.npz", dict(t2, schema=np.int64(4)))
+    for t_file, d_file, bad in (("t4.npz", "d.npz", "t4.npz"), ("t.npz", "d4.npz", "d4.npz")):
+        with pytest.raises(EL.LibraryMismatch, match=f"{bad}.*schema 4.*rebuild"):
+            EL.load(tmp_path / t_file, tmp_path / d_file, g, "toy-maps")
 
 
 def _thin():
