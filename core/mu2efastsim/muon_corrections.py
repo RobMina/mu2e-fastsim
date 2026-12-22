@@ -28,7 +28,8 @@ ON = os.environ.get("MU2EFS_MUON_CORRECTIONS", "0") == "1"
 
 
 def flag():
-    """corrections= for calls on a Material: True when ON, else False (the hep-simkernels default)."""
+    """corrections= for calls on a Material: True when ON, else False. Pass it explicitly to hep-simkernels'
+    step_transport and StepTransport, whose own default is on (transport.CORRECTIONS)."""
     return bool(ON)
 
 

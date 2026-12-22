@@ -237,9 +237,9 @@ def transport_replicas(rng, bw, o, d, p, lo, hi, step=500.0, max_iter=400):
 
     Returns segments (replica [s], start [s, 3], direction [s, 3], length [s], |p| at start [s], path offset [s]) in
     order per replica, and per replica: path length travelled, |p| at the end, stopped (ranged out inside the box)."""
-    from mu2efastsim import transport as core_tr
+    from mu2efastsim import muon_corrections as MUC, transport as core_tr
     return core_tr.step_transport(rng, lambda o_, d_, t_: bw.column(o_, d_, t_, moments=True), bw.material, o, d, p,
-                                  lo, hi, step=step, max_iter=max_iter)
+                                  lo, hi, step=step, max_iter=max_iter, corrections=MUC.flag())
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -274,11 +274,11 @@ def device_transport(bw, lo, hi, step=500.0, batch_size=DEVICE_BATCH, reuse=True
     if bw.tubes:
         raise NotImplementedError("below backend jax: the tube / polycone shells (BelowConfig.tubes) have no device "
                                   "column yet; use backend numpy")
-    from mu2efastsim import transport_jax as HT
+    from mu2efastsim import muon_corrections as MUC, transport_jax as HT
     from .. import eloss_transport_jax as sampling
     def make():
         return HT.StepTransport(bw.pieces, bw.material, lo, hi, step=step, batch_size=batch_size,
-                                sampler=sampling.sample_loss)
+                                sampler=sampling.sample_loss, corrections=MUC.flag())
     if not reuse:
         return make()
     key = (id(bw), tuple(np.asarray(lo, float).tolist()), tuple(np.asarray(hi, float).tolist()), float(step),
