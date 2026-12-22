@@ -54,3 +54,31 @@ wall 39:43, VmHWM 1.93 GB. It used subrun 1001, which the tracker's `gen_as_v1` 
 different sample, but the same run/subrun/event keys): its output was renamed `...crygen_test_subrun1001...` and is not
 part of `crygen_v1`. Record every new sample (name, subruns, seeds) before submitting, so run/subrun/event keys never
 collide.
+
+## biasscan: CRV SiPM bias-scan spectra from the lowth_crv runs
+
+Per-channel dark-pulse spectra of the KPP CRV bias scans (`raw.mu2e.lowth_crv.kpp_crv.art`), the input of the
+per-channel SiPM law fit (V_bd and gain slope per channel, cross-talk, dark-rate and afterpulse laws per FEB, in
+bias-DAC units). No build and no tarball: the release is the CVMFS Musing `DataJob 1.15.0` (Offline v13_53_00), and
+each job streams its raw file with xrootd.
+
+| file | role |
+|---|---|
+| `fcl/biasscan_dump.fcl` | unpack + two pulse finders: the stock calibration one (CrvCalibration_extracted.fcl settings, read by the stock CrvCalibration analyzer) and the same without the single-hit cut, read by a CRV-only EventNtuple of every pulse |
+| `../crvfastsim/objective/biasscan.py` | reducer (`reduce` ntuple -> per-channel npz, `merge`, `summary`); NumPy + uproot + awkward, run by path with Mu2e `pyenv ana` |
+| `biasscan_runs.txt` | the runs used and why the threshold-0x50 runs are not |
+| `grid_biasscan.sh` | worker: one shard (a range of events of one file) -> `red_<id>.npz`, `calib_<id>.txt` (the stock calibration table), logs |
+| `submit_biasscan.sh manifest\|test\|campaign [--submit]` | metacat manifest; shard list; staging (content-addressed, read back) and the jobsub command (dry run without `--submit`) |
+
+Per channel the reducer keeps the area (`beta * height * e`, ADC ns) and height of the first pulse in each digi, the
+area of later pulses in the same digi, the delay from each pulse to the next one on the channel (starts at
+`t <= tstart_max`, every start counted, so the histogram is not censored by the window end), pulse counts, and per FEB
+the pulse-time histogram (window edges). Data features found on the lowth runs (GPVM check, 300-2000 events):
+
+- ZS digis of 12 samples (150 ns), one per pulse; a second pulse in the same digi is seen 19-80 ns after the first, the
+  next digi from ~112 ns on, so the delay spectrum below ~112 ns carries the readout acceptance;
+- readout window ~120-3090 ns (check `time_feb` per run before choosing `tstart_max` and `dmax`);
+- run 124291: the remapped ROC 4 fragment fails to decode in every even event ("ROC Event Tag" mismatch); the reducer
+  counts a ROC's events only when its multiplicity reaches 25 % of its median, and drops its pulses elsewhere;
+- the unpacker prints a raw-buffer hex dump per corrupt event on stdout (the worker cuts log lines to 300 characters);
+- cost: ~17 ms per event (0x5 run, GPVM), 0.9 GB RSS; the reducer ~1 ms per event, 0.5 GB.
