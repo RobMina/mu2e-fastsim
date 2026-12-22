@@ -280,6 +280,31 @@ def test_pipelined_output_equals_serial(template, cond, tmp_path, mode, writers,
         assert (a / "sampling.json").read_text() == (b / "sampling.json").read_text()
 
 
+@pytest.mark.parametrize("pipelined,writers,processes,match", [(False, 1, 1, "needs device_pipeline"),
+                                                                (True, 1, 2, "device_pipeline_writers >= 2")])
+def test_writer_processes_need_the_pipeline_and_enough_writers(template, cond, tmp_path, pipelined, writers,
+                                                               processes, match):
+    """Each writer thread waits on one writer process: P > W, or P > 0 without the pipelined loop, is refused."""
+    from types import SimpleNamespace
+    from trkfastsim.digi.digicond import Conditions
+    from mixing.device_backend import Backend
+    from mixing.stream_benchmark import run
+
+    c = Conditions(cond.s, cond.a)
+    c.s["onspill"] = True
+    capacity = tmp_path / "capacities.json"
+    capacity.write_text(json.dumps(CAPACITY))
+    args = SimpleNamespace(out=tmp_path / "out", frames_manifest=None, device_platform="cpu",
+                           device_kernel="mixing.device_integration:model", device_capacities=capacity,
+                           synthetic=False, backend="mixing.device_backend:Backend", events=2, batch_events=2,
+                           max_selected_rows=448, chunk=2, warmup_batches=0, seed=17, tracker_seed=19,
+                           sampling_seed=23, require_stage=[], template=template, device_output="root",
+                           device_pipeline=pipelined, device_pipeline_writers=writers,
+                           device_pipeline_processes=processes)
+    with pytest.raises(ValueError, match=match):
+        run(args, lambda manifest, **kwargs: source(c, **kwargs), Backend)
+
+
 @pytest.mark.parametrize("compression", ["zstd1", "none"])
 def test_output_compression_same_arrays(template, cond, tmp_path, compression):
     """output_compression changes the file bytes, not the decoded trees and branches."""

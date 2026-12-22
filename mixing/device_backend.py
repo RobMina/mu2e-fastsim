@@ -105,6 +105,13 @@ class Backend:
         processes = getattr(args, "device_pipeline_processes", None) or 0
         if type(processes) is not int or processes < 0:
             raise ValueError("device pipeline processes must be a non-negative integer")
+        if processes:   # each writer thread waits on one process: more processes than writers never run
+            writers = getattr(args, "device_pipeline_writers", None) or 1
+            if not getattr(args, "device_pipeline", False):
+                raise ValueError("device_pipeline_processes needs device_pipeline (the pipelined loop)")
+            if processes > writers:
+                raise ValueError(f"device_pipeline_processes {processes} needs device_pipeline_writers >= "
+                                 f"{processes} (got {writers}): at most one process per writer thread works")
         import threading
         self._writer_processes, self._writers, self._writers_lock = processes, None, threading.Lock()
         if self.sampling_receipt not in ("full", "compact"):
@@ -296,6 +303,8 @@ class Backend:
             raise ValueError("device event mask differs from requested census")
         receipt = host["receipt"]
         premix = getattr(self, "_premix", None)
+        if premix is not None:
+            from . import device_premix
         premix_fields = ("pool_shift", "pool_index", "donor_start") if premix is not None else ()
         for field in ("signal_indices", "signal_event_ids", "intensity", "multiplicities") + premix_fields:
             receipt[field] = receipt[field][:request.count]
@@ -304,7 +313,7 @@ class Backend:
                 if field in selection:
                     selection[field] = selection[field][:request.count]
         receipt.update(batch_index=request.batch_index, ordinal_start=request.ordinal_start,
-                       version=2 if premix is None else 3, rng=self.metadata["rng"],
+                       version=2 if premix is None else device_premix.RECEIPT_VERSION, rng=self.metadata["rng"],
                        model_kind=self.metadata["model_kind"])
         if self.metadata["sampling_receipt"] == "compact":
             receipt["donors"] = ("omitted: sequential donors follow from counts and initial_cursor"

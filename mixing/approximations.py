@@ -88,7 +88,8 @@ WORKFLOW = Workflow(
         Approximation(
             "premix_coincidences", "premixed pool, CRV coincidences of a batch with no FEB the primaries touch: the "
             "finder run over the merged pulses (recompute) or each event's pool coincidences copied, times moved "
-            "(copy_if_untouched; the finder uses time differences only, so equal to rounding)",
+            "(copy_if_untouched; the finder uses time differences only, so equal to rounding; +12 % events/s in "
+            "float32, +1.5 % in float64 at batch 256)",
             levels=("recompute", "copy_if_untouched"), default="recompute",
             sets={"copy_if_untouched": {"premix.coincidences": "copy_if_untouched"}},
             fidelity="recompute", alternative=NONE,
@@ -99,7 +100,8 @@ WORKFLOW = Workflow(
             "batch with the pool event's steps (compute), or each signal frame's primary digitised alone once at "
             "setup and merged with the pool event's digis per batch (library: ROC jitter swapped, window and "
             "digital dead time over the union; a straw both hit keeps the earlier digi instead of the summed "
-            "waveform)",
+            "waveform, and each signal frame's digis repeat on every event that draws it); the level's file also "
+            "copies coincidences (premix_coincidences copy_if_untouched) at batch 512",
             levels=("compute", "library"), default="compute",
             sets={"library": {"device_capacities": CAPACITIES + "run1a_mix1bb_batch512_premix_library.json"}},
             fidelity="compute", alternative=NONE,

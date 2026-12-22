@@ -70,8 +70,13 @@ def share(host):
         offsets.append(total)
         total += -(-value.nbytes // _ALIGN) * _ALIGN
     block = shared_memory.SharedMemory(create=True, size=max(total, 1))
-    for value, offset in zip(leaves, offsets):
-        np.ndarray(value.shape, value.dtype, buffer=block.buf, offset=offset)[...] = value
+    try:
+        for value, offset in zip(leaves, offsets):
+            np.ndarray(value.shape, value.dtype, buffer=block.buf, offset=offset)[...] = value
+    except BaseException:
+        block.close()
+        block.unlink()
+        raise
     return block, {"offsets": offsets, "skeleton": skeleton}
 
 
@@ -104,8 +109,10 @@ def finish_shared(request, name, shared, path):
         gc.collect()
         try:
             block.close()
-        except BufferError:     # a view still referenced: released with the process
-            pass
+        except BufferError:     # a view still referenced: the mapping stays until the process exits
+            import warnings
+            warnings.warn(f"writer process kept a reference into shared block {name}; its mapping is released only "
+                          "when the process exits", RuntimeWarning)
 
 
 def compact(host):

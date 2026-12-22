@@ -24,7 +24,7 @@ frames, all digitised with the event. With the premixed pool
     Coincidences: `"recompute"` (default) runs the finder over the merged pulses; `"copy_if_untouched"` copies, when
     no FEB of the batch is touched, each event's pool coincidences (stored at build, absolute times moved by the
     pool's reco_pbtime less the event's) and recomputes otherwise. The finder uses time differences only, so the copy
-    equals the recompute to rounding; it needs a pool built with its coincidences (table version 2).
+    equals the recompute to rounding; it needs a pool built with its coincidences (pool crv_cluster_* arrays).
 
 Fidelity cost: a background is reused about N / (shifts * P) times over N events, which inflates the
 background-driven variance of sums by about that factor; touched straws and FEBs take fresh draws, so the same pool
@@ -182,7 +182,7 @@ def tracker_part(c, out, n):
     tdc = np.asarray(out["tdc"])[m]
     return {"ev": _narrow("ev", np.asarray(out["ev"])[m], np.int32), "sid": _narrow("sid", sid, np.int32),
             "tdc": _narrow("tdc", tdc, np.int32), "tot": _narrow("tot", np.asarray(out["tot"])[m], np.int16),
-            "adc": np.asarray(out["adc"])[m].astype(np.int16), "pmp": np.asarray(out["pmp"])[m],
+            "adc": _narrow("adc", np.asarray(out["adc"])[m], np.int16), "pmp": np.asarray(out["pmp"])[m],
             "t_analog": np.asarray(out["t_analog"])[m], "dtime": dead_time_clock(c, sid, tdc)}
 
 
