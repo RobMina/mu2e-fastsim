@@ -487,7 +487,8 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
     def bulk(c, sel, sign):
         # approximation tc_loops: remove (sign -1) or add (sign +1) every hit in sel at once; the count, t0 (weighted
         # mean), t0err (the parallel-variance form of remove/add's running spread) and position combined in one step.
-        # Products rounded as written (exact.m) and IEEE quotients (_div), as remove/add: the same bits in every path.
+        # Products rounded as written (exact.m) and IEEE quotients (_div), as remove/add; the sums over the hit axis
+        # may round differently between paths (their reduction order is the compiler's).
         m, nsh, t0, t0err, p = c[:5]
         nb_i = jnp.sum(jnp.where(sel, nsh_i, 0)).astype(I32)
         wb = jnp.where(sel, _d(nsh_i), 0.0)
@@ -513,7 +514,11 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
         t0err = jnp.where(upd, t0e, t0err)
         pn = _f(_div(_m(_d(p), N) + sign * jnp.sum(_m(wb[:, None], _d(pos)), 0), dd))
         p = jnp.where(ok & any_, pn, p)
-        nsh = jnp.where(ok, (nsh + sign * nb_i) & 0xFFFF, nsh)
+        if sign > 0:
+            nsh = jnp.where(ok, (nsh + nb_i) & 0xFFFF, nsh)
+        else:                                         # every member removed: an empty cluster, count 0, dropped and
+            nsh = jnp.where(ok, (nsh - nb_i) & 0xFFFF, jnp.where(any_, 0, nsh)).astype(nsh.dtype)   # not recovered
+                                                      # (stock's last removal keeps one hit's count; it may recover)
         o = tuple(c[5:])
         if sign > 0:
             m = m | sel

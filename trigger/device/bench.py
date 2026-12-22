@@ -183,7 +183,7 @@ def _tiered(pool, hmin):
 
 
 _WARM = set()
-_STEPPED = [False]     # a step ran: the chain is traced with timecluster.MEDIAN
+_STEPPED = [False]     # a step ran: the chain is traced with the approximation levels (approx.current())
 
 
 def _warmup(ch, blocks):

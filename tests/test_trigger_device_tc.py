@@ -424,7 +424,8 @@ def test_tc_loops_levels(precision, tmp_path, monkeypatch):
     as each other at each level (the same hits in the same order, nsh and calo; t0, t0err and position to float
     rounding: the bulk sums are not the stock operation order, so the compiled fusion of a path may move their last
     bits); most stock clusters stay valid and keep t0 within 5 ns and their member count within two hits on the
-    synthetic sample; every member of a valid cluster is a valid hit; another value is refused."""
+    synthetic sample; members are valid hits and every valid cluster has members, also when refinement removes every
+    member (then bulk / once keep no cluster); another value is refused."""
     jax = pytest.importorskip("jax")
     from trigger.device import timecluster as TC
     assert TC.LOOPS == "stock"
@@ -462,10 +463,27 @@ def test_tc_loops_levels(precision, tmp_path, monkeypatch):
             dt0.append(np.abs(np.asarray(a["t0"])[both] - np.asarray(b["t0"])[both]))
             ma, mb = np.asarray(a["order"]) < TC.ORDER_NONE, np.asarray(b["order"]) < TC.ORDER_NONE
             dn.append(np.abs(ma.sum(-1) - mb.sum(-1))[both])
-            assert not np.any(mb & ~vb[..., None]), lv
+            assert not np.any(mb & ~np.asarray(ph["valid"])[:, None, :]), lv      # members are valid hits
+            assert np.all(mb.any(-1)[vb]), lv                                       # a valid cluster has members
         dt0, dn = np.concatenate(dt0), np.concatenate(dn)
         assert nkept >= 12 and nboth >= 0.5 * nkept, (lv, nboth, nkept)
         assert np.mean(dt0 < 5.0) >= 0.5 and np.mean(dn <= 2) >= 0.5, (lv, np.sort(dt0), np.sort(dn))
+    # refinement that removes every member (MinKeepHitMVA above any MVA value): bulk / once empty the cluster at once
+    # and drop it (count 0, no recovery); stock removes the hits one by one, its last removal keeps one hit's count,
+    # and recovery may then add hits back. No level keeps an empty valid cluster
+    ss_all = [{**TC.settings({**m, "MinKeepHitMVA": 1.1}, pitch=p), "order": True} for p in PITCHES]
+    nvalid = {}
+    for lv in ("stock", "bulk", "once"):
+        monkeypatch.setattr(TC, "LOOPS", lv)
+        full = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi(p, ss_all, dnets[0], _cl_unpack(c),
+                                                                          dnets[1]))(ph, cl))
+        nvalid[lv] = 0
+        for r in full:
+            v = np.asarray(r["valid"])
+            mem = np.asarray(r["order"]) < TC.ORDER_NONE
+            assert np.all(mem.any(-1)[v]), lv
+            nvalid[lv] += int(v.sum())
+    assert nvalid["bulk"] == nvalid["once"] == 0, nvalid
     monkeypatch.setattr(TC, "LOOPS", "twice")
     with pytest.raises(ValueError):
         TC._loops()
