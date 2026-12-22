@@ -1,6 +1,6 @@
 """Opt-in MU2EFS_PULSE_KERNEL=pallas: the electronics voltage sum of the run's own lanes through
-hepsimkernels.device.pulses (interpreted, or Triton on CUDA) digitises as the default XLA form does, bit for bit in
-float64 on a GPU, on clusters that overlap in time and large deposits."""
+hepsimkernels.device.pulses (interpreted, or Triton on CUDA) digitises as the default XLA form does (integer columns bit
+for bit, float columns to rounding; float64), on clusters that overlap in time and large deposits."""
 import numpy as np
 import pytest
 
@@ -30,9 +30,15 @@ def _digis(c, impl, monkeypatch):
 
 
 def _same(a, b):
+    """Integer columns bit for bit; float columns to rounding (the kernel sums the same terms in another order on
+    some processors)."""
     assert set(a) == set(b)
     for k in a:
-        np.testing.assert_array_equal(np.asarray(a[k]), np.asarray(b[k]), err_msg=k)
+        x, y = np.asarray(a[k]), np.asarray(b[k])
+        if x.dtype.kind == "f":
+            np.testing.assert_allclose(x, y, rtol=1e-9, atol=1e-9, err_msg=k)
+        else:
+            np.testing.assert_array_equal(x, y, err_msg=k)
 
 
 def test_default_is_xla(monkeypatch):

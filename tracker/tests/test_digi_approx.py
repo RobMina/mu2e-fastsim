@@ -81,6 +81,8 @@ def test_levels_run_and_stay_close(cond, approx, level):
     assert n_exact > 0 and abs(n_out - n_exact) <= max(1, n_exact // 5), (level, n_exact, n_out)
     if n_out == n_exact:   # threshold crossings move by a bounded number of TDC counts on these piles
         assert np.max(np.abs(out["tdc"].astype(np.int64) - exact["tdc"].astype(np.int64))) < 200, level
+    if "table_float" in level:   # half-precision tables change the response values: the level is applied
+        assert n_out != n_exact or any(not np.array_equal(out[k], exact[k]) for k in exact), level
 
 
 @pytest.mark.slow
@@ -96,6 +98,8 @@ def test_narrow_volt_windows_run(cond, approx, window):
     assert set(out) == set(exact) and len(out["ev"]) == len(exact["ev"]) > 0
     assert all(out[k].shape == exact[k].shape and out[k].dtype == exact[k].dtype for k in exact)
     assert np.all(out["tdc"] > 0)
+    if window <= 8:   # the window drops contributing clusters of this pile: the crossings move
+        assert not np.array_equal(out["tdc"], exact["tdc"]), window
 
 
 def test_kernel_cache_follows_the_level(cond, monkeypatch):

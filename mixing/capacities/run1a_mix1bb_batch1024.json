@@ -177,6 +177,7 @@
     "narrow_tier": "compact",
     "electronics_loops": "bounded"
    },
+   "precompute_rows": 421153,
    "frames_per_batch": 8192,
    "straws": 917504,
    "streams": [

@@ -80,14 +80,16 @@ def _three_point(t, y, w, p0, lo, hi):
     on s between the beta limits. Then u = exp(-z0) = (d2 + s) / (1 - exp(-s)), mu = t0 + b log u, A = exp(l0 + z0 + u).
     Same returns as _fit: parameters clipped to [lo, hi] (a clipped one is at its limit, so the near-limit rule marks
     the fit failed), the weighted chi2 over the window, and converged = hess_ok = the three points defined a pulse
-    (all inside the window and positive, not flat)."""
+    (the maximum not on the array edge, all three inside the window and positive, not flat)."""
     K, PW = y.shape
     ym = jnp.where(w > 0, y, -jnp.inf)
-    i = jnp.clip(jnp.argmax(ym, 1), 1, PW - 2)
+    imax = jnp.argmax(ym, 1)
+    i = jnp.clip(imax, 1, PW - 2)
     take = lambda x, k: jnp.take_along_axis(x, (i + k)[:, None], 1)[:, 0]
     ya, y0, yb = take(y, -1), take(y, 0), take(y, 1)
     t0, D = take(t, 0), take(t, 0) - take(t, -1)
     ok = (take(w, -1) > 0) & (take(w, 0) > 0) & (take(w, 1) > 0) & (jnp.minimum(jnp.minimum(ya, y0), yb) > 0) & (D > 0)
+    ok &= imax == i                                     # a maximum on the array edge has no two neighbours
     safe = lambda v: jnp.where(ok, v, 1.0)
     la, l0, lb = jnp.log(safe(ya)), jnp.log(safe(y0)), jnp.log(safe(yb))
     d1, d2 = l0 - la, lb - l0
@@ -98,7 +100,7 @@ def _three_point(t, y, w, p0, lo, hi):
     def bisect(_, ab):
         a, b = ab
         m = 0.5 * (a + b)
-        neg = h(m) < 0                                  # h increases in q, decreases in s: the root is above m
+        neg = h(m) < 0                                  # h decreases in s: h(m) < 0 puts the root below m
         return jnp.where(neg, a, m), jnp.where(neg, m, b)
     a, b = lax.fori_loop(0, 48, bisect, (s_lo, s_hi))
     sr = 0.5 * (a + b)
@@ -125,9 +127,9 @@ def reconstruct_dense(adc, n, start_tdc, pedestal_db, calib_area, calib_height, 
     that finds none never finds one later). Found pulses and every field of them are unchanged; the fields of
     rounds that are not run are zero instead of the unused fallback values.
 
-    model "closed_form" (an approximation; default "fit"): each pulse's Gumbel through its three largest window
-    samples (_three_point) instead of the Levenberg-Marquardt fit; the peak finder, window, failed-fit rule, fallbacks,
-    subtraction and flags are unchanged."""
+    model "closed_form" (an approximation; default "fit"): each pulse's Gumbel through its largest window sample and
+    its two neighbours (_three_point) instead of the Levenberg-Marquardt fit; the peak finder, window, failed-fit
+    rule, fallbacks, subtraction and flags are unchanged."""
     if model not in ("fit", "closed_form"):
         raise ValueError(f"pulse model must be 'fit' or 'closed_form', not {model!r}")
     return _reconstruct_dense(adc, n, start_tdc, pedestal_db, calib_area, calib_height, knobs_of(cfg),

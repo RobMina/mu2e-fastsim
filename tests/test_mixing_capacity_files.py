@@ -166,3 +166,28 @@ def test_premix_library_files_are_the_premix_files_with_the_signal_library(batch
     assert 1.4 * 32 * batch <= b.pop("library_rows") <= 1.6 * 32 * batch
     assert b.pop("sizing").startswith(a.pop("sizing")) and a.pop("coincidences") == "recompute"
     assert a == b
+
+
+def test_batch256_allreuse_changes_only_the_reused_straws_and_streams():
+    """The opt-in all-stream reuse file is the Neutrals file with EleBeamFlash reused as well: only the stream list
+    and the reused straws (x1.5) differ."""
+    folder = FILES[0].parent
+    neutrals = json.loads((folder / "run1a_mix1bb_batch256_neutrals.json").read_text())
+    allreuse = json.loads((folder / "run1a_mix1bb_batch256_allreuse.json").read_text())
+    a, b = neutrals["response"].pop("tracker_reuse"), allreuse["response"].pop("tracker_reuse")
+    assert allreuse == neutrals
+    assert sorted(b.pop("streams")) == sorted(a.pop("streams") + ["EleBeamFlash"])
+    assert b.pop("straws") == round(1.5 * a.pop("straws"))
+    assert a == b
+
+
+@pytest.mark.parametrize("batch", [512, 1024])
+def test_scaled_batch_files_pin_the_reuse_setup_rows(batch):
+    """The batch-512/1024 files keep the reuse setup of the batch-256 default: precompute_rows pins the setup row
+    budget at its rows.tracker (otherwise it follows the scaled rows), and precompute is unchanged."""
+    folder = FILES[0].parent
+    default = json.loads((folder / "run1a_mix1bb_batch256.json").read_text())
+    scaled = json.loads((folder / f"run1a_mix1bb_batch{batch}.json").read_text())
+    reuse, base = scaled["response"]["tracker_reuse"], default["response"]["tracker_reuse"]
+    assert reuse["precompute_rows"] == default["rows"]["tracker"] and "precompute_rows" not in base
+    assert reuse["precompute"] == base["precompute"] and reuse["frames_per_batch"] == base["frames_per_batch"]

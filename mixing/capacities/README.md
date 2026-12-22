@@ -112,9 +112,13 @@ NeutralsFlash pools at the stock intensity law.
 - **`run1a_mix1bb_batch512.json`, `run1a_mix1bb_batch1024.json`** (opt-in, under test): the batch-256 default with the
   per-batch buffers (rows; tracker and reuse `compute` steps, clusters, straws and end-tier counts; reused `straws`;
   CRV substeps, photons, thermal, cross-talk, charge clusters, digis and waveforms; output `tracker_rows`) times 2 and
-  4, not from a census.
+  4, not from a census; the batch-1024 file's third tracker end tier is 16,384 straws, 4 x 4,770 rounded down to
+  two whole launches of 8,192 (`electronics_batch`); the measured batch-1024 runs fitted it.
   Per-event, per-launch and per-setup-batch sizes (`max_donors`, cluster widths, `electronics_batch`, the reuse
-  `precompute`, the CRV coincidence tiers) are unchanged.
+  `precompute`, the CRV coincidence tiers) are unchanged. The reuse setup's row budget is pinned at the batch-256
+  default's `rows.tracker` (`tracker_reuse.precompute_rows` 421,153), so the setup batches, their draws and the saved
+  reuse table's key are those of the batch-256 default (without it the budget would follow the scaled
+  `rows.tracker`).
 
 - **`run1a_mix1bb_batch512_premix_library.json`, `run1a_mix1bb_batch1024_premix_library.json`** (opt-in): the premix
   files with `signal: "library"` and `coincidences: "copy_if_untouched"`. The signal library holds about 31 tracker
