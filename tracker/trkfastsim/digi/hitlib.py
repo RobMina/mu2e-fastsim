@@ -18,11 +18,12 @@ default chain, the tracker-entry helix, the ``nrow`` it gave the response layer 
 
 Donor search: cells of (|p|, tan dip) at the tracker entry; within a cell, the K nearest donors in a helix metric
 among a window sorted by centre radius (hepsimlib.donors.nearest_centered_jax). The metric (mm at the tracker) weights
-the helix's largest and smallest radius about the axis (r_max = centre radius + radius, r_min = centre radius -
-radius) and tan dip; the centre azimuth (modulo the symmetry angle) and the entry phase about the centre count less.
-The drawn ``nrow`` follows r_max (rows grow with the radius the helix reaches) and the response's CE cuts act on r_max
-and d0, so a donor matched in azimuth but not in r_max gives the query the wrong ``nrow`` for its own r_max (an
-``nrow`` - r_max relation flattened towards the cell mean, which lost CE-selected tracks at the r_max cut).
+the helix's outer radius about the axis r_max = rc + R and its signed counterpart rc - R (rc centre radius, R radius;
+|rc - R| is the closest approach to the axis) equally, which is the same as weighting rc and R by sqrt(2) W_RMAX each,
+and the tan-dip lever; the centre azimuth (modulo the symmetry angle) and the entry phase about the centre count less
+(W_ANGLE). The drawn ``nrow`` follows r_max and the response's CE cuts act on r_max and d0, so r_max and d0 are
+matched first. The price is a larger residual centre azimuth: the donor's digis are moved only by the nearest
+rotation of the symmetry, so they lie up to rc pi / nsym (typically a few cm) from where the query's own helix runs.
 A cell with fewer than ``min_count`` donors uses its |p| cell, then every donor (fallback levels 1 and 2).
 
     tab = build(has_entry, x, p, t, nrow, digis, cond, axis_xy, bz)        # host, from a default-chain training run
@@ -49,7 +50,7 @@ TANDIP_EDGES = np.round(np.arange(0.30, 1.501, 0.05), 6)
 K = 4                           # nearest donors drawn among
 MAX_DISTANCE = 15.0             # mm in centre radius: the search window half-width in the sorted key
 Z_LEVER = 3000.0                # mm: tan-dip lever arm of the metric (z extent of the tracker)
-W_RMAX = 3.0                    # metric weights: r_max and r_min (centre radius +- radius) ...
+W_RMAX = 3.0                    # metric weights: rc + R and rc - R (centre radius +- radius) ...
 W_RMIN = 3.0
 W_ANGLE = 0.3                   # ... against the centre azimuth and the entry phase (both as arc lengths)
 FALLBACK = "cell_level"         # 0 (|p|, tan dip) cell, 1 |p| cell, 2 every donor
