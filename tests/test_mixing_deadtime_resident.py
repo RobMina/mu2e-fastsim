@@ -421,29 +421,57 @@ def test_device_finder_options_without_compiling(setup):
         host.device_coinc(*mixed(), seed=7)
     # the finder's flags grow its buffers: the widest hit row, every tier's events (at most u), the combinations
     dev.grow(16, ["crv_coinc_hits"])
-    assert dev.tiers[16]["coinc_tiers"][-1] == [1, 8192] and dev.tiers[16]["coinc_tiers"][0] == [4, 512]
+    assert dev.tiers[16]["coinc_tiers"][-1] == [1, 8192, 16, 512]
+    assert dev.tiers[16]["coinc_tiers"][0] == [4, 512, 12, 64]
     dev.grow(16, ["crv_coinc_tier_events", "crv_coinc_combinations"])
-    assert [t[0] for t in dev.tiers[16]["coinc_tiers"]] == [4, 4, 2]
+    assert [t[0] for t in dev.tiers[16]["coinc_tiers"]] == [4, 4, 2, 2]
     assert dev.tiers[16]["coinc_combinations"] == 2 * caps["coinc_combinations"]
     assert dev.stats["regrown_by"] == {"crv_coinc_hits": 1, "crv_coinc_tier_events": 1, "crv_coinc_combinations": 1}
     # the default hit tiers widen from the file's coinc_hits; a file's wider event rows are kept; K stops at its cap
-    assert R.device_coinc_tiers({"coinc_hits": 600}) == [[2, 2048], [1, 4096]]
-    assert R.device_coinc_tiers({"coinc_hits": 5000}) == [[1, 10000]]
+    assert R.device_coinc_tiers({"coinc_hits": 600}) == [[2, 1024, 16, 128], [1, 2048, 16, 256], [1, 4096, 16, 512]]
+    assert R.device_coinc_tiers({"coinc_hits": 5000}) == [[1, 10000, 16, 512]]
     wide = R.Route(env_of(setup), {16: {**caps, "coinc_tiers": [[8, 64]], "coinc_combinations": 64}}, u=4,
                    finder="device")
     wide.grow(16, ["crv_coinc_tier_events", "crv_coinc_combinations"])
     assert wide.tiers[16]["coinc_tiers"] == [[8, 64]] and wide.tiers[16]["coinc_combinations"] == 128
     with pytest.raises(RuntimeError, match="host finder"):
         wide.grow(16, ["crv_coinc_combinations"])
+
+
+
+def test_device_finder_slots_grow_to_the_demand():
+    """crv_coinc_combinations with the finder's demand: coinc_combinations grows to the main buffer's (and plain
+    tiers') slots, a cluster-slot tier to its slots and CLUSTER_MARGIN x its clusters; tiers within their demand are
+    unchanged; past a cap the group stops naming the host finder."""
+    caps = {"coinc_hits": 128, "coinc_combinations": 64,
+            "coinc_tiers": [[4, 512, 12, 64], [2, 1024], [1, 2048, 16, 256]]}
+    usage = {"coinc_slots": 40, "coinc_tier_1_slots": 20, "coinc_tier_1_clusters": 70, "coinc_tier_2_slots": 90,
+             "coinc_tier_3_slots": 9, "coinc_tier_3_clusters": 100}
+    grown = json.loads(json.dumps(caps))
+    R.grow_slots(grown, usage)
+    assert grown["coinc_combinations"] == 90                     # the plain tier's demand, above the main buffer's
+    assert grown["coinc_tiers"] == [[4, 512, 20, 88], [2, 1024], [1, 2048, 16, 256]]
+    within = json.loads(json.dumps(caps))
+    R.grow_slots(within, {**usage, "coinc_tier_2_slots": 10, "coinc_tier_1_clusters": 10})
+    assert within["coinc_combinations"] == 64 and within["coinc_tiers"][0] == [4, 512, 20, 64]
+    for over in ({"coinc_tier_1_slots": R.CLUSTER_SLOTS_K_MAX + 1}, {"coinc_tier_3_clusters": R.CLUSTER_SLOTS_MAX + 1},
+                 {"coinc_slots": R.COINC_COMBINATIONS_MAX + 1}):
+        with pytest.raises(RuntimeError, match="host finder"):
+            R.grow_slots(json.loads(json.dumps(caps)), {**usage, **over})
+    assert R.DEVICE_COINC_TIERS[-1][2] <= R.CLUSTER_SLOTS_K_MAX
     empty = R.coinc_from_device(None, setup[0])
     assert set(empty) == {"ev", "stype", "time", "tstart", "tend", "pe", "nhits", "nlayers", "pe_layer", "pe_side",
                           "pos", "bar"} and len(empty["ev"]) == 0
 
 
-def test_device_finder_equals_the_host_finder(setup):
+@pytest.mark.parametrize("finder_caps", [{"coinc_tiers": [[2, 64]]},
+                                         {"coinc_hits": 2, "coinc_tiers": [[4, 64, 8, 16]]}],
+                         ids=["side_slots", "cluster_slots"])
+def test_device_finder_equals_the_host_finder(setup, finder_caps):
     """finder "device": the same pulses through the device finder give the host finder's coincidence table (to
-    rounding; bar is not carried), and the response has no host finder time."""
-    caps = {**capacity(**ROOMY), "coinc_tiers": [[2, 64]]}
+    rounding; bar is not carried), and the response has no host finder time; with the events in a tier row whose
+    combinations are slotted per first-stage cluster too."""
+    caps = {**capacity(**ROOMY), **finder_caps}
     steps, timing = coincident()
     host = R.Route(env_of(setup), {16: caps}, u=4)
     dev = R.Route(env_of(setup), {16: caps}, u=4, finder="device")

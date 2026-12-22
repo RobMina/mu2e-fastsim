@@ -266,7 +266,10 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
     with the same results; None: always K). cluster_slots C > 0: the slots are per first-stage cluster instead (K
     filtered hits per (cluster, layer), at most C clusters with hits in two or more layers per row; clusters in one
     layer pass no combination): the same combinations as the per-(side, layer) slots, so the same outputs; a row beyond
-    either bound sets overflow."""
+    either bound sets overflow. Per row, slot_demand is the slots the row needs (the largest slot count of a
+    filtered hit's (side, layer), or of a clustered hit's (cluster, layer) with cluster_slots) and cluster_demand the
+    first-stage clusters with hits in two or more layers (cluster_slots only; else 0): overflow is slot_demand > K, or
+    cluster_demand > cluster_slots."""
     max_dt, p0, p1, both, v, mti, toff, attach = (tp[i] for i in range(len(TP_COLS)))
     both = both > 0.5
     src = cu if uniform else cut
@@ -311,12 +314,16 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
         overflow = jnp.any(live & ((slot >= K) | (cl >= cluster_slots)), -1)
         put = live & (slot < K) & (cl < cluster_slots)
         U, unit = cluster_slots, cl
+        slot_demand = jnp.max(jnp.where(live, slot + 1, 0), -1)
+        cluster_demand = jnp.sum(root, -1)
     else:
         # slot of each filtered hit within its (side, layer)
         slot = jnp.sum(filt[:, None, :] & same_side & same_layer & before, -1)
         overflow = jnp.any(filt & (slot >= K), -1)
         put = filt & (slot < K)
         U, unit = 2, side
+        slot_demand = jnp.max(jnp.where(filt, slot + 1, 0), -1)
+        cluster_demand = jnp.zeros_like(slot_demand)
 
     def widths(Kc):
         """Each filtered hit's widened distance from the coincidence combinations (-inf: in none passing), with the
@@ -440,7 +447,8 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
     lay = jnp.stack([jnp.any(M & (layer == l)[:, None, :], -1) for l in range(C.N_LAYERS)], -1)
     return dict(label=jnp.where(kept, lab, -1), root=ok_r, pe=tot, start=start, end=end, slope=slope,
                 avgtime=avg - toff, poscalc=calc, pos=posw, sidepe=jnp.stack(spe, -1), sidetime=jnp.stack(stt, -1),
-                sidehits=jnp.stack(nh, -1), layers=lay, overflow=overflow)
+                sidehits=jnp.stack(nh, -1), layers=lay, overflow=overflow, slot_demand=slot_demand,
+                cluster_demand=cluster_demand)
 
 
 SPLIT_MIN = 64   # only (event, sector type) groups larger than this are split into blocks

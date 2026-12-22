@@ -17,8 +17,10 @@ for the ladder's member columns), its hit buffer in ``coinc_tiers`` rows (DEVICE
 gives them). The fixed-size (masked) cluster arrays come back to the host instead of the pulse table; their live rows
 make fastmc.coinc_table's table (``bar``, the first member's bar, is not carried: -1; ``nlayers`` counts the layers
 with member PE). Same pulses, same clusters to rounding. Its overflow flags (crv_coinc_hits, crv_coinc_tier_events,
-crv_coinc_combinations) grow the finder buffers of the tier in place: more step rows would not help them;
-coinc_combinations stops at COINC_COMBINATIONS_MAX.
+crv_coinc_combinations) grow the finder buffers of the tier in place: more step rows would not help them. The wide
+hit rows slot their combinations per first-stage cluster (DEVICE_COINC_TIERS, as the host finder's CLUSTER_TIERS),
+and the slots grow to the demand the finder reports (grow_slots), up to caps past which the group stops with an
+error naming the host finder.
 
 Capacities: ``deadtime_capacities/<run configuration>.json`` gives the row tiers of a group and each tier's
 ``device_crv`` capacities. A group that raises an overflow flag runs again on the next tier; on the top tier the
@@ -80,27 +82,73 @@ NEW_TIER_MARGIN = 1.25        # rows of a new tier above the top one: the group'
 SCALE_ROWS = ("substeps", "photons", "ct1", "ct2", "ct3", "charge_clusters", "digis", "reco_waveforms", "sipm_inputs")
 STEP_GATES = ("device", "host")
 FINDERS = ("host", "device")
-# finder="device": the hit-buffer tiers [events, hits] after the [u, coinc_hits] buffer, unless a tier gives its own
-# (the host finder's events reach ~2,500 hits of one sector type; the pairwise finder costs hits^2 per row)
-DEVICE_COINC_TIERS = [[4, 512], [2, 2048], [1, 4096]]
+# finder="device": the hit-buffer tiers [events, hits, slots, cluster_slots] after the [u, coinc_hits] buffer, unless
+# a tier gives its own (the host finder's events reach ~2,500 hits of one sector type; the pairwise finder costs
+# hits^2 per row). Their combinations are slotted per first-stage cluster as the host finder's wide rows
+# (coinc_jax.CLUSTER_TIERS (512, 12): 64, (1024, 16): 128, (2048, 16): 256): busy rows need hundreds of slots per
+# (side, layer), and the combination tensors cost slots^3-slots^4.
+DEVICE_COINC_TIERS = [[4, 512, 12, 64], [2, 1024, 16, 128], [1, 2048, 16, 256], [1, 4096, 16, 512]]
 # the device finder's overflow flags: they grow the tier's finder buffers in place (not by promotion)
 COINC_FLAGS = ("crv_coinc_hits", "crv_coinc_tier_events", "crv_coinc_combinations")
 # the largest coinc_combinations (K, slots per side and layer) a regrowth may reach: the finder's dense combination
 # tensors cost K^3-K^4 per row whatever the occupancy (K 64 -> 128 is 16 x the 4-layer tensor); above it the group
 # stops with an error naming the host finder, which bounds K and sends busy rows elsewhere
 COINC_COMBINATIONS_MAX = 128
+# a cluster-slot tier grows to its rows' demand (finder usage): slots up to the host's 4-layer cap
+# (coinc_jax.K_MAX_4LAYER), clusters to CLUSTER_MARGIN x the demand, at most CLUSTER_SLOTS_MAX
+CLUSTER_SLOTS_K_MAX = 32
+CLUSTER_SLOTS_MAX = 4096
+CLUSTER_MARGIN = 1.25
+CLUSTER_FIELDS = ("ev", "sectortype", "time", "tstart", "tend", "pe", "nhits", "pe_layer", "pe_side", "x", "y", "z")
+PULSE_FIELDS = ("ev", "idx", "bar", "sipm", "time", "pe", "seq")
+CACHE_HIT_EVENT = "/jax/compilation_cache/cache_hits"
+_cache_hits = [0]             # persistent-cache hits in this process (one listener, registered on first compile)
+_listening = [False]
 
 
 def device_coinc_tiers(caps):
     """The hit-buffer tiers of the device finder for a tier's capacities: DEVICE_COINC_TIERS' tiers wider than its
     coinc_hits (the tiers must widen from it), or one tier of twice coinc_hits."""
     wider = [list(t) for t in DEVICE_COINC_TIERS if t[1] > caps["coinc_hits"]]
-    return wider or [[1, 2 * int(caps["coinc_hits"])]]
-CLUSTER_FIELDS = ("ev", "sectortype", "time", "tstart", "tend", "pe", "nhits", "pe_layer", "pe_side", "x", "y", "z")
-PULSE_FIELDS = ("ev", "idx", "bar", "sipm", "time", "pe", "seq")
-CACHE_HIT_EVENT = "/jax/compilation_cache/cache_hits"
-_cache_hits = [0]             # persistent-cache hits in this process (one listener, registered on first compile)
-_listening = [False]
+    return wider or [[1, 2 * int(caps["coinc_hits"]), *DEVICE_COINC_TIERS[-1][2:]]]
+
+
+def grow_slots(caps, usage=None):
+    """crv_coinc_combinations: grow the finder slots the failed run's rows needed (finder usage, reported with
+    cluster-slot tiers): coinc_combinations (the main buffer, and tiers without cluster slots) to its demand, a
+    cluster-slot tier's slots to its demand and its clusters to CLUSTER_MARGIN x theirs. Without a demand
+    coinc_combinations doubles. Past COINC_COMBINATIONS_MAX, CLUSTER_SLOTS_K_MAX or CLUSTER_SLOTS_MAX the group stops
+    with an error naming the host finder (which sends such rows to NumPy)."""
+    def stop(what, need, cap):
+        raise RuntimeError(f"crv_coinc_combinations: a group needs {need} {what} (at most {cap}; the combination "
+                           f"tensors grow as slots^3-slots^4 per row); use the host finder")
+    usage = usage or {}
+    tiers = caps.get("coinc_tiers", [])
+    shared = [int(np.asarray(usage["coinc_slots"]))] if "coinc_slots" in usage else []
+    grown = False
+    for k, tier in enumerate(tiers, start=1):
+        slots, clusters = (int(np.asarray(usage[f"coinc_tier_{k}_{n}"])) if f"coinc_tier_{k}_{n}" in usage else 0
+                           for n in ("slots", "clusters"))
+        if len(tier) == 2:
+            shared.append(slots)
+            continue
+        if slots > tier[2]:
+            if slots > CLUSTER_SLOTS_K_MAX:
+                stop(f"slots per (cluster, layer) in a tier of {tier[1]} hits", slots, CLUSTER_SLOTS_K_MAX)
+            tier[2], grown = slots, True
+        if clusters > tier[3]:
+            if clusters > CLUSTER_SLOTS_MAX:
+                stop(f"multi-layer clusters in a row of {tier[1]} hits", clusters, CLUSTER_SLOTS_MAX)
+            tier[3], grown = min(int(math.ceil(CLUSTER_MARGIN * clusters)), CLUSTER_SLOTS_MAX), True
+    need, K0 = max(shared, default=0), caps["coinc_combinations"]
+    if need > K0:
+        if need > COINC_COMBINATIONS_MAX:
+            stop("slots per side and layer", need, COINC_COMBINATIONS_MAX)
+        caps["coinc_combinations"] = need
+    elif not grown:                                   # no demand above the slots: double them
+        if K0 >= COINC_COMBINATIONS_MAX:
+            stop("slots per side and layer", f"more than {K0}", COINC_COMBINATIONS_MAX)
+        caps["coinc_combinations"] = min(2 * K0, COINC_COMBINATIONS_MAX)
 
 
 def _on_event(event, *args, **kwargs):
@@ -241,7 +289,8 @@ class Route:
                         bad |= jnp.any(p["mask"] & ~jnp.isfinite(value))
                 if not on_device:
                     return p, {**eq, **ed, **ep, "crv_nonfinite": bad}, usage
-                c, ec = m.clusters(p, timing, assets)
+                c, ec = m.clusters(p, timing, assets, report=True)       # the finder's demand, for grow_slots
+                usage = {**usage, **c["usage"]}
                 c = {name: c[name] for name in ("mask", *CLUSTER_FIELDS)}
                 return c, {**eq, **ed, **ep, **ec, "crv_nonfinite": bad}, usage
             col, tm = self.group({c: np.zeros(0) for c in (*DC.STEP_FLOATS, "t0", "t1", "bar", "pdg", "event")},
@@ -298,11 +347,7 @@ class Route:
                 for tier in caps["coinc_tiers"]:
                     tier[0] = max(tier[0], min(2 * tier[0], self.u))
             elif device_finder and flag == "crv_coinc_combinations":
-                if caps["coinc_combinations"] >= COINC_COMBINATIONS_MAX:
-                    raise RuntimeError(f"crv_coinc_combinations: a group needs more than {caps['coinc_combinations']} "
-                                       f"finder slots per side and layer (COINC_COMBINATIONS_MAX; the combination "
-                                       f"tensors grow as slots^3-slots^4); use the host finder")
-                caps["coinc_combinations"] = min(2 * caps["coinc_combinations"], COINC_COMBINATIONS_MAX)
+                grow_slots(caps, usage)
             else:
                 raise RuntimeError(f"CRV flag {flag} has no capacity to grow")
         for flag in flags:

@@ -352,6 +352,45 @@ def test_coincidence_tiers_equal_one_wide_buffer(setup):
             adapter(setup, capacity(coinc_hits=4, coinc_tiers=bad))
 
 
+def test_coincidence_cluster_slot_tiers_equal_side_slots(setup):
+    """coinc_tiers [events, hits, slots, cluster_slots]: the tier rows slot their combinations per first-stage cluster
+    (find_dense cluster_slots), giving the clusters of the per-(side, layer) tiers exactly; with such a tier,
+    clusters(report=True) gives the slots and clusters each row needs, and a tier below them flags
+    crv_coinc_combinations. Tiers without cluster slots report no slot demand (the default usage is unchanged)."""
+    events = [3, 7, 0, 5, 2, 8]
+    _, timing = inputs(events=len(events))
+    pulses = _pulses_per_event(events)
+    side = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6], [2, 8]]))
+    clus = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], [2, 8, 8, 8]]))
+    assert clus.metadata["coinc_tiers"] == [[2, 6, 8, 8], [2, 8, 8, 8]]
+    reported = lambda model: (lambda p, t, a: model.clusters(p, t, a, report=True))   # noqa: E731
+    a, ea = run(reported(side), pulses, timing, side.assets)
+    b, eb = run(reported(clus), pulses, timing, clus.assets)
+    assert not any(ea.values()) and not any(eb.values()), (ea, eb)
+    ua, ub = a.pop("usage"), b.pop("usage")
+    assert a.keys() == b.keys() and int(np.asarray(a["mask"]).sum()) > 0
+    for name in a:
+        np.testing.assert_array_equal(np.asarray(a[name]), np.asarray(b[name]), err_msg=name)
+    assert not {"coinc_slots", "coinc_tier_1_slots", "coinc_tier_1_clusters"} & set(ua)
+    need = {k: int(np.asarray(ub[k])) for k in ("coinc_slots", "coinc_tier_1_slots", "coinc_tier_1_clusters",
+                                                 "coinc_tier_2_slots", "coinc_tier_2_clusters")}
+    assert need["coinc_tier_2_slots"] >= 1 and need["coinc_tier_2_clusters"] >= 1, need
+    k2, c2 = need["coinc_tier_2_slots"], need["coinc_tier_2_clusters"]
+    for tight in ([2, 8, k2 - 1, 8], [2, 8, 8, c2 - 1]):
+        if min(tight) < 1:
+            continue
+        short = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], tight]))
+        _, errors = run(short.clusters, pulses, timing, short.assets)
+        assert errors["crv_coinc_combinations"], tight
+    exact = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], [2, 8, k2, c2]]))
+    c, errors = run(exact.clusters, pulses, timing, exact.assets)
+    assert not any(errors.values()), errors
+    np.testing.assert_array_equal(np.asarray(c["pe"]), np.asarray(a["pe"]))
+    for bad in ([[2, 6, 8]], [[2, 6, 0, 8]], [[2, 6, 8, 0]], [[2, 6, 8, 8, 1]]):
+        with pytest.raises(ValueError, match="coinc_tiers"):
+            adapter(setup, capacity(coinc_hits=4, coinc_tiers=bad))
+
+
 FIELDS = ("tstart", "tend", "nhits", "pe_layer", "pe_side")
 
 
