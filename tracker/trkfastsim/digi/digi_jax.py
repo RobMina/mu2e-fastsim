@@ -34,9 +34,12 @@ _BACKEND_SIZES = {"BATCH": (2048, 32), "WAVEFORM_CLUSTER_LANES": (262144, 2048),
 # "volt_window=8,sat_rebin=2,table_float=float16", or the `approx` argument of _electronics_parts:
 #   volt_window=K   single-time voltage sums (the threshold searches) and the 8-time peak search keep only the K latest
 #                   clusters before the earliest query (older pulses' tails are dropped); lattice sums (TOT, ADC,
-#                   saturation) stay exact; a call whose clusters do not fit the window runs exactly. On chords of a
+#                   saturation) stay exact; a call whose clusters do not fit the window runs exactly. The fit is
+#                   decided per call over all its lanes: the single-time threshold searches always fit, while the
+#                   8-time peak search runs windowed only when every lane of the launch fits, so for the peak search
+#                   the result can depend on which straws share a launch (the level is opt-in). On chords of a
 #                   few tens of clusters K <= 16 moves the threshold crossings by hundreds of TDC counts; 64 covered
-#                   every contributing cluster of the test piles (bit-identical digis).
+#                   every contributing cluster of the test piles (identical integer columns, float columns to rounding).
 #   sat_rebin=F     the saturation response is sampled F times more coarsely (F x fewer response steps).
 #   table_float=float16|bfloat16   response tables stored at that precision (products and sums unchanged).
 #   fine_tol=NS     the threshold crossing's regula falsi stops at NS ns instead of 0.020 (fewer refinement passes;
@@ -68,6 +71,15 @@ def approx_key(approx=None):
         if (name, value) not in _EXACT_LEVELS:
             out[name] = value
     return tuple(sorted(out.items()))
+
+
+def electronics_key(approx=None):
+    """approx_key(approx) plus ("pulse_kernel", impl) when the voltage sums use a kernel other than XLA
+    (MU2EFS_PULSE_KERNEL; table_float forces XLA): what the electronics kernel cache keys on. Empty for the exact
+    default, so the default key and record are unchanged."""
+    key = approx_key(approx)
+    impl = "xla" if "table_float" in dict(key) else pulses.default_impl()
+    return key + ((("pulse_kernel", impl),) if impl != "xla" else ())
 
 
 def __getattr__(name):
@@ -262,9 +274,9 @@ def _saturation_rows(batch, saturation_rows=None):
 
 
 def _electronics_kernel(c, cap, pair_cap, batch, entries=None, saturation_rows=None, approx=None):
-    """_electronics_kernel_cached at the approximation levels of approx (None: TRKFASTSIM_APPROX, read at each call),
-    which are part of the cache key."""
-    return _electronics_kernel_cached(c, cap, pair_cap, batch, entries, saturation_rows, approx_key(approx))
+    """_electronics_kernel_cached at the approximation levels of approx (None: TRKFASTSIM_APPROX, read at each call)
+    and the pulse kernel (MU2EFS_PULSE_KERNEL), both part of the cache key (electronics_key)."""
+    return _electronics_kernel_cached(c, cap, pair_cap, batch, entries, saturation_rows, electronics_key(approx))
 
 
 @lru_cache(maxsize=32)
@@ -278,13 +290,15 @@ def _electronics_kernel_cached(c, cap, pair_cap, batch, entries=None, saturation
 
 
 _electronics_kernel.cache_clear = _electronics_kernel_cached.cache_clear
+_electronics_kernel.cache_info = _electronics_kernel_cached.cache_info
 
 
 def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=None, saturation_pool=False,
                        saturation_tiles=None, bounded_loops=False, approx=None):
-    """See _electronics_parts_cached; approx (None: TRKFASTSIM_APPROX) selects opt-in approximations (approx_key)."""
+    """See _electronics_parts_cached; approx (None: TRKFASTSIM_APPROX) selects opt-in approximations, keyed with the
+    pulse kernel (electronics_key)."""
     return _electronics_parts_cached(c, cap, pair_cap, batch, entries, saturation_rows, saturation_pool,
-                                     saturation_tiles, bounded_loops, approx_key(approx))
+                                     saturation_tiles, bounded_loops, electronics_key(approx))
 
 
 @lru_cache(maxsize=32)
@@ -334,7 +348,7 @@ def _electronics_parts_cached(c, cap, pair_cap, batch, entries=None, saturation_
 
     # MU2EFS_PULSE_KERNEL=pallas (default xla): the run's own lanes, laid out once per launch, sum through the
     # hepsimkernels.device.pulses Triton kernel (not saturation tiles, gathered lanes or volt_window calls)
-    pulse_impl = pulses.default_impl() if "table_float" not in opts else "xla"
+    pulse_impl = opts.get("pulse_kernel", "xla")   # electronics_key: MU2EFS_PULSE_KERNEL, XLA with table_float
     if pulse_impl != "xla" and len({v.shape[0] for v in tables.values()}) != 1:
         raise ValueError("the pulse kernel needs response tables with the same rows (one layout serves all three)")
 
@@ -348,8 +362,8 @@ def _electronics_parts_cached(c, cap, pair_cap, batch, entries=None, saturation_
                                         lookback=LB, first=cmin, lattice=lattice, origin=lattice_origin,
                                         offset=lattice_offset, dtype=df.FLOAT, impl=pulse_impl, laid=laid)
             return volt_sum(L, tq, path, cmin, lattice, lattice_origin, lattice_offset, ci)
-        # volt_window: the `width` clusters from the window-th latest before the earliest query; exact when they
-        # do not cover every included cluster of a lane (lax.cond over the call)
+        # volt_window: the `width` clusters from the window-th latest before the earliest query; the whole call runs
+        # exactly when, for any of its lanes, they do not reach the latest query's clusters (lax.cond over the call)
         lo = count_lanes(L, jnp.min(tq, 1) + LB)
         hi = count_lanes(L, jnp.max(tq, 1) + LB)
         start = jnp.maximum(lo - window, 0 if cmin is None else cmin)

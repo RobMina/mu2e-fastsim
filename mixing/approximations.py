@@ -40,8 +40,9 @@ WORKFLOW = Workflow(
                      ("exact", "64", "32"), (64, 32)),
         _electronics("sat_rebin", "tracker electronics: the saturation response sampled at the table's step (exact) "
                      "or F times more coarsely", ("exact", "2"), (2,)),
-        _electronics("table_float", "tracker electronics: response tables at the device float (exact) or stored at "
-                     "half precision (products and sums unchanged)", ("exact", "float16", "bfloat16"),
+        _electronics("table_float", "tracker electronics: response tables stored in float32 in both device floats "
+                     "(exact) or at half precision (products and sums unchanged; the voltage sums then run in XLA)",
+                     ("exact", "float16", "bfloat16"),
                      ("float16", "bfloat16")),
         _electronics("fine_tol", "tracker electronics: the threshold crossing's regula falsi stops at 0.020 ns "
                      "(exact) or at a coarser tolerance (crossings move by up to about the tolerance)",
@@ -57,7 +58,8 @@ WORKFLOW = Workflow(
             switch="environment MU2EFS_PULSE_KERNEL (trkfastsim.digi.digi_jax); not applied by the W6 commands"),
         Approximation(
             "crv_pulse_model", "CRV reco pulses: the least-squares Gumbel fit of each pulse (fit) or the Gumbel "
-            "through its three largest window samples (closed_form, crvfastsim.reco.pulsefit_jax); tracker unchanged",
+            "through its largest window sample and its two neighbours (closed_form, crvfastsim.reco.pulsefit_jax); "
+            "tracker unchanged",
             levels=("fit", "closed_form"), default="fit",
             sets={"closed_form": {"crv.pulse_model": "closed_form"}},
             fidelity="fit", alternative=NONE,

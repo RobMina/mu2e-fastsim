@@ -756,9 +756,9 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     Approximation (on in the W6 default capacity file; the code default stays "all"): `thermal_counters` "hit" draws SiPM thermal noise (dark counts) only on the four SiPMs of
     the counters that have an in-window step in the event, instead of on every SiPM ("all", default). A counter with
     no step then has no thermal hits; with the Run 1A conditions such counters carried no digi in real mixed batches.
-    Approximation (absent by default): `pulse_model` "closed_form" gives each reco pulse the Gumbel through its three
-    largest window samples instead of the least-squares fit (crvfastsim.reco.pulsefit_jax._three_point); "fit"
-    (default) is the fit.
+    Approximation (absent by default): `pulse_model` "closed_form" gives each reco pulse the Gumbel through its largest
+    window sample and its two neighbours instead of the least-squares fit (crvfastsim.reco.pulsefit_jax._three_point);
+    "fit" (default) is the fit.
     """
     if not jax.config.jax_enable_x64:
         raise ValueError("JAX_ENABLE_X64=1 is required")

@@ -1,6 +1,6 @@
 """pulse_model "closed_form" (an approximation of the CRV pulse fit, pulsefit_jax._three_point): noiseless Gumbel
-pulses are recovered exactly from their three largest samples; on noisy pulses PE and time stay close to the
-Levenberg-Marquardt fit; the found pulses and their count are those of the fit; bad model names are refused."""
+pulses are recovered exactly from their largest window sample and its two neighbours; on noisy pulses PE and time
+stay close to the Levenberg-Marquardt fit; the first round finds the fit's pulses; bad model names are refused."""
 import sys
 from pathlib import Path
 
