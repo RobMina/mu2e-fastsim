@@ -441,12 +441,17 @@ def channel_delays(rows, nchan, base_delay_ns=0.0, min_seen=20, by_sector=True, 
     """Per-channel delays for ``sipm_rows``: ``base_delay_ns`` plus the median time residual of the seen eligible rows
     (restricted to ``use`` when given, e.g. the other half of the lines for a cross-fit) of each channel. A channel with
     fewer than ``min_seen`` such rows gets the median of its sector (``by_sector``; sectors with fewer than
-    ``min_seen`` rows, and channels never in a row, get the median over all channels)."""
+    ``min_seen`` rows, and channels never in a row, get the median over all channels).
+
+    The residuals are taken against the line's own time (``nominal_time_ns - t0_shift_ns``), not the per-row
+    profiled time: a profile from the other sectors differs between sectors by their offsets, which a delay must not
+    absorb (with the delays applied, the profile of the next pass then only follows the per-line jitter)."""
     m = np.asarray(rows["seen"]) & np.asarray(rows["eligible"])
     if use is not None:
         m &= np.asarray(use, bool)
     ch = np.asarray(rows["channel"])[m]
-    r = (np.asarray(rows["time_ns"]) - np.asarray(rows["nominal_time_ns"]))[m]
+    nominal = np.asarray(rows["nominal_time_ns"]) - np.asarray(rows.get("t0_shift_ns", 0.0))
+    r = (np.asarray(rows["time_ns"]) - nominal)[m]
     base = np.broadcast_to(np.asarray(base_delay_ns, float), (nchan,)).copy()
     if not len(r):
         return base

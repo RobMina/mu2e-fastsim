@@ -316,6 +316,26 @@ def test_channel_delays_two_pass(dtype):
     assert not r["seen"].any()
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_channel_delays_with_profiled_line_time(dtype):
+    # sector offsets (EX +12 ns, T1 -3 ns) and a line time profiled from the other sector: the delays are taken
+    # against the line's own time, so the second pass (profile again, delays applied) centres every window
+    geom = _geometry()
+    present, status = _masks(geom)
+    nom = _nominal()
+    offsets = np.array([12.0] * 4 + [-3.0] * 4)
+    pulses = _pulses([(0, c, 10.0, nom[i] + offsets[i], 0, -1)
+                      for i, c in enumerate([8, 9, 10, 11, 20, 21, 22, 23])], dtype)
+    kw = dict(KW, t0_from_pulses=True, t0_min_pulses=1)
+    wide = co.sipm_rows(geom, _line(dtype), pulses, present, status, **dict(kw, time_window_ns=40.0))
+    assert wide["seen"].all()
+    delay = co.channel_delays(wide, 24, base_delay_ns=5.0, min_seen=1)
+    np.testing.assert_allclose(delay[[8, 20]], [17.0, 2.0], atol=1e-4)
+    r = co.sipm_rows(geom, _line(dtype), pulses, present, status, **dict(kw, time_window_ns=1.0, delay_ns=delay))
+    assert r["seen"].all()
+    np.testing.assert_allclose(r["t0_shift_ns"], 0.0, atol=1e-4)
+
+
 def test_flag_dead_periods():
     rows = dict(channel=np.array([0] * 25 + [1] * 25 + [2] * 5), eligible=np.ones(55, bool),
                 seen=np.r_[np.zeros(25, bool), np.ones(25, bool), np.zeros(5, bool)])
