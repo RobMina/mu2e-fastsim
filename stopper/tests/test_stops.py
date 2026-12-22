@@ -110,6 +110,14 @@ def test_stop_points_keys_charge_and_stop_time(monkeypatch):
 
     monkeypatch.setattr(S.trk_steps, "to_plane", to_plane)
     monkeypatch.setattr(S.trk_steps, "plane_y", lambda geom: y_plane)
+    real_range_out, seen = S.range_out, {}
+
+    def range_out(*a, **kw):                                          # the real one, keeping its path per stop
+        r = real_range_out(*a, **kw)
+        seen["dist"] = r[3]
+        return r
+
+    monkeypatch.setattr(S, "range_out", range_out)
     stops, counts = S.stop_points(gen, s, None, None, np.random.default_rng(4))
     assert counts["muons"] == counts["preselected"] == counts["alive"] == counts["entered"] == n
     assert len(stops) >= 0.95 * n and (S.StopperWorld(s).box_role[stops.box] == "plate").mean() > 0.9
@@ -119,8 +127,9 @@ def test_stop_points_keys_charge_and_stop_time(monkeypatch):
     np.testing.assert_array_equal(stops.pdg, np.where(mu % 3 == 0, -13, 13))
     beta = stops.p_plane.to_numpy() / np.hypot(stops.p_plane.to_numpy(), eloss.MMU)
     above = np.where(mu % 2 == 0, 40.0, L_world / (beta * S.C_MM_NS))
-    below = (stops.t.to_numpy() - stops.t0.to_numpy() - above) * beta * S.C_MM_NS - (300.0 - 1.0)   # path in the box
-    assert np.all(below > 0) and np.all(below < 100.0)
+    tin = 300.0 - 1.0                                                 # plane -> the 1 mm-padded stack top
+    np.testing.assert_allclose(stops.t.to_numpy() - stops.t0.to_numpy(),
+                               above + (tin + seen["dist"]) / (beta * S.C_MM_NS), rtol=1e-9, atol=1e-6)
 
 
 def test_run_batch_numbers_events_from_first_event(monkeypatch):
