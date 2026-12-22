@@ -56,6 +56,7 @@ def _chain(dtype, entry=None):
     ch.nrow = NR.to_device(_nrow_library(), ch.dt)
     ch._nrow_sample = jax.jit(NR.sample)
     ch.entry = entry
+    ch.hits = None
     return ch
 
 
