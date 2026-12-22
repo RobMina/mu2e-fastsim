@@ -68,8 +68,13 @@ def muon_blocks(n, size):
 
 
 def sub_muons(muons, sel):
-    """The muons at positions sel (a slice or indices): their lines and below-plane material (FomConfig.below)."""
+    """The muons at positions sel (a slice or indices): their lines and below-plane material (FomConfig.below). A
+    sample with replica segments marks its blocks ("replica_view"), so a block without affected muons is still scored
+    as the sample's view (below.track_view): each muon then takes the same path in every block."""
     out = {k: np.asarray(muons[k])[sel] for k in ("origin", "direction", "p")}
+    rp = muons.get("below")
+    if muons.get("replica_view") or (rp is not None and len(rp.aff)):
+        out["replica_view"] = True
     for k in ("below", "world"):
         if muons.get(k) is not None:
             if isinstance(sel, slice) and sel.indices(len(muons["p"]))[2] == 1:
@@ -130,7 +135,9 @@ class FomConfig:
                            # affected muons; None = straight lines from the MSC plane (no material below it)
     crossings_backend: str = "auto"    # bar, absorber and sheet crossings of the lines and replica segments:
                                        # "numpy" (veto.sector_crossings, veto._paths), "jax" (segments_jax: slab
-                                       # and window on the device; the same rows) or "auto" (jax for replicas when
+                                       # and window on the device; the same rows), "device" (stack_jax: those
+                                       # crossings and the stack's range-out in one device call per block; the
+                                       # same rows, values to rounding) or "auto" (device for replicas when
                                        # installed, numpy for lines)
     time_window_backend: str = "auto"  # the time window's samples and window search (veto.time_window_factor):
                                        # "jax" (timewindow_jax: equal to "numpy" up to float rounding, about 2x
@@ -623,9 +630,8 @@ def _block_scores(dg, muons, ctx, cfg, dtype, groups, thr, k, parent=None):
     o1 = dataclasses.replace(cfg.optics, aging=cfg.optics.aging * cfg.aging_o1)
     from . import below as BL
     tv = BL.track_view(muons)                # straight lines, or the below-plane replicas of the affected muons
-    idx, pos = BL.crossings(dg, tv, dtype, cfg.crossings_backend)
-    rc = BL.stack_reach(dg, tv, idx, pos, cfg.stack_model, cfg.stack_range,
-                         cfg.crossings_backend, dtype)   # the stack: rows reached, sub-tracks
+    idx, pos, rc = BL.crossings_reach(dg, tv, dtype, cfg.stack_model, cfg.stack_range,
+                                      cfg.crossings_backend)   # the bar rows; the stack: rows reached, sub-tracks
     idx_u = idx[rc.uniq]
     lines = muons if tv.straight else dict(origin=tv.origin, direction=tv.direction)
     pe_idx = np.stack([np.arange(len(idx_u)), idx_u[:, 1]], 1)    # light per reached row at its own |p|
