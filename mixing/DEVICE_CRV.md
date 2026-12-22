@@ -167,6 +167,17 @@ total is 0.06-0.10 % lower on average (per seed -0.19 % to +0.05 %, paired error
 per-event shapes are within the default's seed-to-seed spread. A real batch of 256 (A100): CRV 0.103 -> 0.093 s
 (float32), 0.137 -> 0.121 s (float64).
 
+## Compact SiPM input (approximation, opt-in)
+
+`"sipm_input": "compact"` (with the capacity `"sipm_inputs"`) gives the SiPM stage only the live hits: the optical
+photons in block and arrival order, then the thermal attempts, each at its rank among them. `device_sipm` then draws
+per section (`draws="section"`). A hit's draws depend on the data alone, so the outputs do not depend on the photons,
+`photon_blocks`, thermal, cross-talk, pixel-table or `sipm_inputs` capacities. They do not depend on the substep
+capacities either with `binomial` "stable". With the default `"padded"` input, the shared photons width,
+the thermal and the cross-talk capacities pick the stream. The stage also works on the live hits instead of every
+padded slot. It is another random stream of the same law. `crv_sipm_inputs` flags an overflow, and
+`charges(report=True)` reports the demand (`usage["sipm_inputs"]`). No default file sets it.
+
 ## Scope and validation
 
 Supported: staged stock onspill ZS response through reduced coincidence outputs.
