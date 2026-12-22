@@ -59,6 +59,27 @@ def test_spec_stack_stops_land_in_material_boxes():
     assert np.all(sw.box_row[box][sw.box_role[box] == "plate"] >= s.rows - 2)   # rows count up from -v
 
 
+@pytest.mark.parametrize("tilt,yaw", [(90, 0), (30, 25)])
+def test_range_out_finishes_for_grazing_slow_muons(tilt, yaw):
+    """The step cap (the box diagonal over the step, + 50) holds for the longest paths: slow muons started at one end
+    of the stack, skimming along its length through an air gap, so they graze the counter and plate faces and scatter
+    in them. step_transport raises at the cap; every track must range out or leave the box before it."""
+    s = T.toy(G.Pose(centre=(-3904.0, 0.0, 22400.0), tilt_deg=tilt, yaw_deg=yaw))
+    sw = S.StopperWorld(s)
+    rng = np.random.default_rng(6)
+    n = 2000
+    w_gap = -0.5 * s.thickness + T.COUNTER_T + 0.5 * T.GAP_T            # middle of the upstream air gap
+    xl = np.column_stack([np.full(n, -0.5 * s.length + 1.0), rng.uniform(-0.45, 0.45, n) * s.height,
+                          np.full(n, w_gap)])
+    dl = np.column_stack([np.ones(n), rng.normal(0, 0.02, n), rng.normal(0, 0.02, n)])
+    dl /= np.linalg.norm(dl, axis=1)[:, None]
+    p = np.exp(rng.uniform(np.log(40.0), np.log(400.0), n))           # ranges from millimetres to beyond the stack
+    idx, pos, box, dist, n_air = S.range_out(sw, s.to_global(xl), dl @ s.axes, p, rng, step_mm=S.STEP_MM)
+    lo, hi = s.global_bbox(1.0)
+    assert len(idx) + n_air > 0.1 * n                                  # the slow ones range out in the layers
+    assert np.all(dist <= (np.ceil(np.linalg.norm(hi - lo) / S.STEP_MM) + 50) * S.STEP_MM)
+
+
 def test_range_out_with_no_tracks():
     sw = S.StopperWorld(T.toy())
     idx, pos, box, dist, n_air = S.range_out(sw, np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0),
