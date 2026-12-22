@@ -33,7 +33,11 @@ Pedestal and the two peak widths are per-channel nuisances.
 **Gauges.** The per-channel log efficiency e[c] carries the light yield: a sector's yield is reported as the mean of
 e[c] over its channels (the #492 gauge, mean log gain = 0 with the yield carrying it); the absolute PE scale adds the
 scan's error on the gain at the operating point. The tracker-CRV time offset (tmplfit's tau) is the mean of o[c] and is
-not a geometry parameter here.
+not a geometry parameter here. Module translations are relative to their sector: per sector and axis, the translations
+of the modules with crossings sum to zero. ``combine`` imposes this exactly by eliminating the last such module (its
+translation is minus the sum of the others; ``report`` gives its error from theirs). A penalty on the sum cannot do
+it: a weight large enough to pin the sum fills the module diagonals, and the relative information then sits below the
+null threshold of the unit-diagonal metric.
 
 **Linear-limit approximation.** The overvoltage enters the cosmic rows (only at bias settings other than the operating
 one) as the factor PDE(V) / (1 - lambda(V)) relative to nominal, the low-occupancy limit of the SiPM model (cosmic MIPs
@@ -785,28 +789,58 @@ def combine(partials, nom, *, alignment=None, log=print):
         Hb_gb[ci, :P, 0] += Hgb[ci, :, 2]
         Hb_gb[ci, ie[ci], 0] += Hbb[ci, 0, 2]
         Hb_gb[ci, io[ci], 0] += Hbb[ci, 1, 2]
-    # gauge: a common translation of all modules of a sector is the sector translation (exactly degenerate); module
-    # translations are reported relative to their sector (their sum per sector and axis pinned to zero)
-    gauge = []
-    for sec in TOP_SECTORS:
-        mods = [m for m in TOP_MODULES if m.startswith(sec)]
-        for dof in MODULE_DOF:
-            u = np.zeros(D)
-            u[[gi[f"{m}.{dof}"] for m in mods]] = 1.0
-            gauge.append(u)
-    gscale = 1e3 * max(float(np.max(np.diag(H)[:N_GEO])), 1.0)
-    for u in gauge:
-        H += gscale * np.outer(u, u)
     if alignment is not None:
         for i, ni in enumerate(alignment["names"]):
             for j, nj in enumerate(alignment["names"]):
                 H[gi[ni], gi[nj]] += alignment["info"][i][j]
-    # parameters with no information at all (FEBs without channels, p2 without bias offsets): fixed
+    # gauge: a common translation of all modules of a sector is the sector translation (exactly degenerate); module
+    # translations are relative to their sector, eliminated exactly (see module_gauge)
+    H, Hb_gb, keep, dependent = module_gauge(H, Hb_gb, names)
+    gnames = [n for i, n in enumerate(names) if keep[i]]
+    # parameters with no information at all (FEBs without channels, p2 without bias offsets, uncrossed modules): fixed
     S, cov_blocks = profile_blocks(H, Hb_gb, Hb_bb)
     free = np.diag(S) > 0
-    return dict(S=S, names=names + [f"e[{c}]" for c in chans] + [f"o[{c}]" for c in chans], free=free,
-                channels=chans, n_global=P, cov_blocks=cov_blocks, scan_nominal=scan0.tolist(), Iscan=Iscan,
-                feb_of_channel=feb_all)
+    return dict(S=S, names=gnames + [f"e[{c}]" for c in chans] + [f"o[{c}]" for c in chans], free=free,
+                channels=chans, n_global=len(gnames), cov_blocks=cov_blocks, scan_nominal=scan0.tolist(),
+                Iscan=Iscan, feb_of_channel=feb_all, dependent=dependent)
+
+
+def module_gauge(H, Hb_gb, names):
+    """Impose the module gauge exactly: per sector and axis, the translations of the modules with information sum to
+    zero. The last such module is eliminated (x_last = -sum of the others), i.e. the information is transformed as
+    T^T H T with T's column of a kept module x_i equal to e_i - e_last.
+
+    ``H`` [D, D] and ``Hb_gb`` [B, D, k] (the channel-block couplings) with the first ``len(names)`` rows the globals.
+    Returns (H, Hb_gb, keep [D] bool, dependent {eliminated name: [the names it is minus the sum of]}). Modules without
+    information are left in (``combine`` fixes them); a sector-axis with a single crossed module pins that module.
+
+    "With information" is relative: a module whose diagonal is below ``1e-12`` of the largest in its sector-axis (the
+    null cut of ``_stable_cov``) stays out of the gauge. Inside it, its translation with the sector translation would
+    be a numerically null direction, as for an uncrossed module."""
+    H = np.array(H, np.float64)
+    Hb_gb = np.array(Hb_gb, np.float64)
+    gi = {n: i for i, n in enumerate(names)}
+    keep = np.ones(H.shape[0], bool)
+    dependent = {}
+    diag = np.diag(H).copy()
+    for sec in TOP_SECTORS:
+        for dof in MODULE_DOF:
+            mods = [f"{m}.{dof}" for m in TOP_MODULES if m.startswith(sec) and f"{m}.{dof}" in gi]
+            floor = 1e-12 * max([diag[gi[m]] for m in mods], default=0.0)
+            mods = [m for m in mods if diag[gi[m]] > floor and diag[gi[m]] > 0]
+            if not mods:
+                continue
+            last, others = mods[-1], mods[:-1]
+            j = gi[last]
+            ii = [gi[m] for m in others]
+            if ii:
+                H[:, ii] -= H[:, [j]]
+                H[ii, :] -= H[[j], :]
+                Hb_gb[:, ii, :] -= Hb_gb[:, [j], :]
+            keep[j] = False
+            dependent[last] = others
+    H = H[np.ix_(keep, keep)]
+    return 0.5 * (H + H.T), Hb_gb[:, keep, :], keep, dependent
 
 
 def blocks_of(names, n_global):
@@ -846,6 +880,21 @@ def report(comb, partials, nom, *, n_weak=12):
     err = np.where(on_null, np.inf, err)
     gl = [i for i, n in enumerate(nf) if not n.startswith(("e[", "o["))]
     crb = {nf[i]: float(err[i]) for i in gl}
+    # modules eliminated by the gauge: minus the sum of the others of their sector and axis. A module that is the only
+    # one with information in its sector-axis is fixed by the gauge (no error: NaN, listed in gauge_fixed); one whose
+    # others include a fixed or null parameter is not measured (inf)
+    dependent = comb.get("dependent", {})
+    pos_f = {n: i for i, n in enumerate(nf)}
+    gauge_fixed = [d for d, o in dependent.items() if not o]
+    for dep, others in dependent.items():
+        if not others:
+            crb[dep] = float("nan")
+            continue
+        ii = [pos_f[o] for o in others if o in pos_f]
+        if len(ii) < len(others) or any(on_null[i] for i in ii):
+            crb[dep] = float("inf")
+        else:
+            crb[dep] = float(np.sqrt(max(float(cov[np.ix_(ii, ii)].sum()), 0.0)))
     # per-channel distributions
     def dist(prefix):
         v = np.array([err[i] for i, n in enumerate(nf) if n.startswith(prefix)])
@@ -856,7 +905,10 @@ def report(comb, partials, nom, *, n_weak=12):
                crossings_per_sector={s: int(sum(p_["crossings_per_sector"][s] for p_ in partials))
                                      for s in TOP_SECTORS},
                n_channels=int(len(comb["channels"])), fixed_no_information=[names[i] for i in np.flatnonzero(~free)],
-               null_parameters=[nf[i] for i in np.flatnonzero(on_null) if not nf[i].startswith(("e[", "o["))],
+               null_parameters=([nf[i] for i in np.flatnonzero(on_null) if not nf[i].startswith(("e[", "o["))]
+                                + [d for d in dependent if np.isinf(crb[d])]),
+               module_gauge={d: ("-(" + " + ".join(o) + ")") if o else "0" for d, o in dependent.items()},
+               gauge_fixed=gauge_fixed,
                n_null_channel_terms=int(sum(on_null[i] for i, n in enumerate(nf) if n.startswith(("e[", "o[")))),
                crb_globals=crb, crb_channel_e=dist("e["), crb_channel_o=dist("o["))
     # derived: sector yields = mean e over the sector's channels (gauge mean log gain = 0)
@@ -942,12 +994,54 @@ def report(comb, partials, nom, *, n_weak=12):
             for ai, a_i in enumerate(ga):
                 j = int(np.nanargmax(np.abs(rr[ai])))
                 worst.append(dict(geometry=nf[a_i], max_abs_rho=float(abs(rr[ai, j])), with_=nf[gb[j]]))
-            out["k6"] = dict(max_abs_rho=k6["max_abs_rho"], max_bias_sigma=k6["max_bias_sigma"],
-                             sequential=k6["sequential"], rule="sequential only if every |rho| < 0.3 and every "
-                             "induced bias < 0.3 sequential sigma", per_geometry=top, rho_per_geometry=worst)
+            max_rho, max_bias = float(k6["max_abs_rho"]), float(k6["max_bias_sigma"])
+            # modules eliminated by the gauge are geometry too: x_dep = w . x_a with w = -1 on the others
+            dep_rows = _k6_dependent_rows(Sm + np.diag(np.diag(Sm)) * 1e-9, len(ga), [nf[i] for i in ga],
+                                          [nf[i] for i in gb], dependent)
+            for r in dep_rows:
+                top.append(r["bias"])
+                worst.append(r["rho"])
+                max_rho = max(max_rho, r["rho"]["max_abs_rho"])
+                max_bias = max(max_bias, r["bias"]["max_bias_sigma"], r["bias"]["propagated_sigma"])
+            out["k6"] = dict(max_abs_rho=max_rho, max_bias_sigma=max_bias,
+                             sequential=bool(max_rho < k6["rho_max"] and max_bias < k6["bias_max"]),
+                             rule="sequential only if every |rho| < 0.3 and every induced bias < 0.3 sequential "
+                             "sigma (gauge-eliminated modules included)", per_geometry=top, rho_per_geometry=worst)
         except np.linalg.LinAlgError as exc:
             out["k6"] = dict(error=f"singular block: {exc}")
     return out
+
+
+def _k6_dependent_rows(H, na, names_a, names_b, dependent):
+    """K6 rows for the gauge-eliminated modules: each is x_dep = w . x_a (w = -1 on the others of its sector-axis), so
+    its sequential and joint errors, its bias from each fixed ``b`` parameter and its correlations with ``b`` follow
+    from those of block ``a`` (the first ``na`` rows of ``H``). Modules fixed by the gauge, or whose others are not all
+    measured, are skipped."""
+    from hepsimlib.fit.fisher import fixed_block_bias
+    ia, ib = np.arange(na), na + np.arange(H.shape[0] - na)
+    pos = {n: i for i, n in enumerate(names_a)}
+    cov_a_seq = np.linalg.inv(H[np.ix_(ia, ia)])
+    cov_b_first = np.linalg.inv(H[np.ix_(ib, ib)])
+    sb_first = np.sqrt(np.diag(cov_b_first))
+    M = fixed_block_bias(H, ia, ib)
+    cov = np.linalg.inv(H)
+    sb_joint = np.sqrt(np.diag(cov)[ib])
+    rows = []
+    for dep, others in dependent.items():
+        if not others or any(o not in pos for o in others):
+            continue
+        w = np.zeros(na)
+        w[[pos[o] for o in others]] = -1.0
+        s_seq = float(np.sqrt(w @ cov_a_seq @ w))
+        s_joint = float(np.sqrt(w @ cov[np.ix_(ia, ia)] @ w))
+        per = np.abs((w @ M) * sb_first) / s_seq
+        prop = float(np.sqrt(max(float(w @ M @ cov_b_first @ M.T @ w), 0.0))) / s_seq
+        r = np.abs(w @ cov[np.ix_(ia, ib)]) / (s_joint * sb_joint)
+        j, k = int(np.argmax(per)), int(np.nanargmax(r))
+        rows.append(dict(bias=dict(geometry=dep, max_bias_sigma=float(per[j]), from_response=names_b[j],
+                                   propagated_sigma=prop, sigma_sequential=s_seq, sigma_joint=s_joint),
+                         rho=dict(geometry=dep, max_abs_rho=float(r[k]), with_=names_b[k])))
+    return rows
 
 
 def scale_partials(parts, n_lines):

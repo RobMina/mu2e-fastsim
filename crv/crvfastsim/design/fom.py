@@ -68,8 +68,13 @@ def muon_blocks(n, size):
 
 
 def sub_muons(muons, sel):
-    """The muons at positions sel (a slice or indices): their lines and below-plane material (FomConfig.below)."""
+    """The muons at positions sel (a slice or indices): their lines and below-plane material (FomConfig.below). A
+    sample with replica segments marks its blocks ("replica_view"), so a block without affected muons is still scored
+    as the sample's view (below.track_view): each muon then takes the same path in every block."""
     out = {k: np.asarray(muons[k])[sel] for k in ("origin", "direction", "p")}
+    rp = muons.get("below")
+    if muons.get("replica_view") or (rp is not None and len(rp.aff)):
+        out["replica_view"] = True
     for k in ("below", "world"):
         if muons.get(k) is not None:
             if isinstance(sel, slice) and sel.indices(len(muons["p"]))[2] == 1:
