@@ -764,8 +764,9 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     `photon_blocks` (exact; absent by default): [photons, ...], one per charge block (table, reflector, sensor), each
     at most the shared photons: the block's arrival buffer, sized to its own demand (charges(..., report=True,
     block_usage=True) reports it). Its photons are padded back to the shared width (sipm_input "padded"; "compact"
-    ranks the live hits), so the SiPM stage and everything after see the same photons at the same positions: same charges, digis, pulses and clusters (the arrival draws are
-    uniforms, prefix-stable under partitionable threefry, the JAX default).
+    ranks the live hits), so the SiPM stage and everything after see the same photons at the same positions: same
+    charges, digis, pulses and clusters (the arrival draws are uniforms, prefix-stable under partitionable threefry,
+    the JAX default).
     `binomial` "jax" (default) or "stable" (same law, a different random stream: outputs change, distributions do
     not; a new stream counts as an approximation option): kernel A's Binomial(n, p) substep arrivals by
     jax.random.binomial, whose draws depend on the substep buffer's size (its BTRS loop keeps each element's last
@@ -783,7 +784,8 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     photon_blocks, thermal, ct1-ct3, pixel_short, pixel_long_streams, pixel_long_hits or sipm_inputs capacities (any
     sizes that hold the call; nor on substeps and substep_blocks with binomial "stable"; jax.random.binomial's draws
     still depend on substeps), as every draw is a prefix of its own section under partitionable threefry (the JAX
-    default), and the SiPM stage processes the live hits instead of every padded slot. crv_sipm_inputs flags a call with more live hits;
+    default), and the SiPM stage processes the live hits instead of every padded slot. crv_sipm_inputs flags a call
+    with more live hits (an error: the thermal hits come last, so they are the ones that would not fit);
     charges(report=True) reports their number (usage "sipm_inputs").
     Approximation (on in the W6 default capacity file; the code default stays "all"): `thermal_counters` "hit" draws SiPM thermal noise (dark counts) only on the four SiPMs of
     the counters that have an in-window step in the event, instead of on every SiPM ("all", default). A counter with
