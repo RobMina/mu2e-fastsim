@@ -426,6 +426,15 @@ def test_device_finder_options_without_compiling(setup):
     assert [t[0] for t in dev.tiers[16]["coinc_tiers"]] == [4, 4, 2]
     assert dev.tiers[16]["coinc_combinations"] == 2 * caps["coinc_combinations"]
     assert dev.stats["regrown_by"] == {"crv_coinc_hits": 1, "crv_coinc_tier_events": 1, "crv_coinc_combinations": 1}
+    # the default hit tiers widen from the file's coinc_hits; a file's wider event rows are kept; K stops at its cap
+    assert R.device_coinc_tiers({"coinc_hits": 600}) == [[2, 2048], [1, 4096]]
+    assert R.device_coinc_tiers({"coinc_hits": 5000}) == [[1, 10000]]
+    wide = R.Route(env_of(setup), {16: {**caps, "coinc_tiers": [[8, 64]], "coinc_combinations": 64}}, u=4,
+                   finder="device")
+    wide.grow(16, ["crv_coinc_tier_events", "crv_coinc_combinations"])
+    assert wide.tiers[16]["coinc_tiers"] == [[8, 64]] and wide.tiers[16]["coinc_combinations"] == 128
+    with pytest.raises(RuntimeError, match="host finder"):
+        wide.grow(16, ["crv_coinc_combinations"])
     empty = R.coinc_from_device(None, setup[0])
     assert set(empty) == {"ev", "stype", "time", "tstart", "tend", "pe", "nhits", "nlayers", "pe_layer", "pe_side",
                           "pos", "bar"} and len(empty["ev"]) == 0

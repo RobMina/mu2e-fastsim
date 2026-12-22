@@ -14,10 +14,11 @@ draws for the same seed and batch):
 ``finder="device"`` (opt-in, ``--finder device``; exact) runs the coincidence finder inside each tier's program
 instead: ``Adapter.clusters`` (``coinc_jax.find_dense``, the full chain's finder model, with ``cluster_fields`` "on"
 for the ladder's member columns), its hit buffer in ``coinc_tiers`` rows (DEVICE_COINC_TIERS unless the capacity file
-gives them). Only the clusters come back to the host; their table is fastmc.coinc_table's (``bar``, the first member's
-bar, is not carried: -1; ``nlayers`` counts the layers with member PE). Same pulses, same clusters to rounding. Its
-overflow flags (crv_coinc_hits, crv_coinc_tier_events, crv_coinc_combinations) grow the finder buffers of the tier in
-place: more step rows would not help them.
+gives them). The fixed-size (masked) cluster arrays come back to the host instead of the pulse table; their live rows
+make fastmc.coinc_table's table (``bar``, the first member's bar, is not carried: -1; ``nlayers`` counts the layers
+with member PE). Same pulses, same clusters to rounding. Its overflow flags (crv_coinc_hits, crv_coinc_tier_events,
+crv_coinc_combinations) grow the finder buffers of the tier in place: more step rows would not help them;
+coinc_combinations stops at COINC_COMBINATIONS_MAX.
 
 Capacities: ``deadtime_capacities/<run configuration>.json`` gives the row tiers of a group and each tier's
 ``device_crv`` capacities. A group that raises an overflow flag runs again on the next tier; on the top tier the
@@ -84,6 +85,17 @@ FINDERS = ("host", "device")
 DEVICE_COINC_TIERS = [[4, 512], [2, 2048], [1, 4096]]
 # the device finder's overflow flags: they grow the tier's finder buffers in place (not by promotion)
 COINC_FLAGS = ("crv_coinc_hits", "crv_coinc_tier_events", "crv_coinc_combinations")
+# the largest coinc_combinations (K, slots per side and layer) a regrowth may reach: the finder's dense combination
+# tensors cost K^3-K^4 per row whatever the occupancy (K 64 -> 128 is 16 x the 4-layer tensor); above it the group
+# stops with an error naming the host finder, which bounds K and sends busy rows elsewhere
+COINC_COMBINATIONS_MAX = 128
+
+
+def device_coinc_tiers(caps):
+    """The hit-buffer tiers of the device finder for a tier's capacities: DEVICE_COINC_TIERS' tiers wider than its
+    coinc_hits (the tiers must widen from it), or one tier of twice coinc_hits."""
+    wider = [list(t) for t in DEVICE_COINC_TIERS if t[1] > caps["coinc_hits"]]
+    return wider or [[1, 2 * int(caps["coinc_hits"])]]
 CLUSTER_FIELDS = ("ev", "sectortype", "time", "tstart", "tend", "pe", "nhits", "pe_layer", "pe_side", "x", "y", "z")
 PULSE_FIELDS = ("ev", "idx", "bar", "sipm", "time", "pe", "seq")
 CACHE_HIT_EVENT = "/jax/compilation_cache/cache_hits"
@@ -194,7 +206,7 @@ class Route:
         caps = json.loads(json.dumps(self.tiers[rows]))
         if self.finder == "device":
             caps["cluster_fields"] = "on"
-            caps.setdefault("coinc_tiers", json.loads(json.dumps(DEVICE_COINC_TIERS)))
+            caps.setdefault("coinc_tiers", device_coinc_tiers(caps))
         return caps
 
     # ---------------------------------------------------------------------------------------------------- programs
@@ -273,7 +285,7 @@ class Route:
         caps = json.loads(json.dumps(self.tiers[rows]))
         device_finder = self.finder == "device"     # the finder buffers exist only in the device finder's programs
         if device_finder and any(f in COINC_FLAGS for f in flags):
-            caps.setdefault("coinc_tiers", json.loads(json.dumps(DEVICE_COINC_TIERS)))
+            caps.setdefault("coinc_tiers", device_coinc_tiers(caps))
         for flag in flags:    # an arrival demand that is only a lower bound grows again on the next run
             if flag in BLOCK_FLAGS and BLOCK_FLAGS[flag][0] in caps:
                 _grow_blocks(caps, *BLOCK_FLAGS[flag], usage)
@@ -284,9 +296,13 @@ class Route:
                 caps["coinc_tiers"][-1][1] *= 2
             elif device_finder and flag == "crv_coinc_tier_events":            # more events of a tier than its rows
                 for tier in caps["coinc_tiers"]:
-                    tier[0] = min(2 * tier[0], self.u)
+                    tier[0] = max(tier[0], min(2 * tier[0], self.u))
             elif device_finder and flag == "crv_coinc_combinations":
-                caps["coinc_combinations"] *= 2
+                if caps["coinc_combinations"] >= COINC_COMBINATIONS_MAX:
+                    raise RuntimeError(f"crv_coinc_combinations: a group needs more than {caps['coinc_combinations']} "
+                                       f"finder slots per side and layer (COINC_COMBINATIONS_MAX; the combination "
+                                       f"tensors grow as slots^3-slots^4); use the host finder")
+                caps["coinc_combinations"] = min(2 * caps["coinc_combinations"], COINC_COMBINATIONS_MAX)
             else:
                 raise RuntimeError(f"CRV flag {flag} has no capacity to grow")
         for flag in flags:
@@ -395,7 +411,7 @@ class Route:
                     col, tm = self.group(steps, timing, a, b, b0, rows)
                     prof["pack_s"] += time.perf_counter() - t0
                     self.stats["promoted"] += 1
-                    for f in bad:
+                    for f in row_driven:      # a finder flag raised with them grows on the next tier if it repeats
                         self.stats["promoted_by"][f] = self.stats["promoted_by"].get(f, 0) + 1
                 else:
                     regrows += 1
@@ -595,7 +611,8 @@ def main(argv=None):
                ladder=FM._ladder_rep(lad))
     if a.save_coinc:
         a.save_coinc.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(a.save_coinc, n=a.bunches, **coinc)          # fastmc --save-coinc's layout
+        # fastmc --save-coinc's layout, plus the finder (finder "device": bar -1, see coinc_from_device)
+        np.savez_compressed(a.save_coinc, n=a.bunches, finder=a.finder, **coinc)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(rep, indent=1, default=_json))
     print(json.dumps({k: v for k, v in rep.items() if k in ("coinc", "bunches_per_s_response", "tiers")}))
