@@ -99,11 +99,14 @@ def resolve_materials(gdml, names):
 
 
 def _range_table(mat):
-    """(T [MeV], CSDA range [mm]) of a muon in `mat`: the stock range table (hep-simkernels transport.range_table
-    through crvfastsim.transport._range_loss, Bethe from 15 MeV/c with the residual range below it)."""
-    from .. import transport as TR
-    TR._range_loss(mat, np.array([100.0]), np.array([0.0]))
-    return TR._RANGE_TABLES[getattr(mat, "name", id(mat))]
+    """(T [MeV], CSDA range [mm]) of a muon in `mat`: the stock range table (hep-simkernels transport.range_table,
+    Bethe from 15 MeV/c with the residual range below it), with the muon dE/dx corrections (charge-blind) only when
+    muon_corrections is on, as the stock absorber range-out (crvfastsim.transport._range)."""
+    from mu2efastsim import muon_corrections as MUC, transport as core_tr
+    if not MUC.flag():
+        return core_tr.range_table(mat)
+    MUC.require(core_tr.range_table, "the design range tables")
+    return core_tr.range_table(mat, corrections=True)
 
 
 _WORLDS = []          # recent BelowWorlds by below_world's key: the GDML walk takes seconds (most recent last)

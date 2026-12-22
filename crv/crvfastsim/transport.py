@@ -303,7 +303,7 @@ SUBSTEP_FRACTION = 0.1   # mean loss over the bar above this fraction of the kin
 SUBSTEP_N = 10
 # CSDA range table, range straggling and the range-out loss: hep-simkernels transport (generic since 2026-12)
 from mu2efastsim.transport import (RANGE_NEAR, RANGE_STRAGGLE, _RANGE_TABLES,  # noqa: E402,F401
-                                   range_loss as _range_loss)
+                                   range_loss as _range_loss, range_table)
 
 
 def _delta_energy(rng, p, length, cut):
