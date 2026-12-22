@@ -83,12 +83,15 @@ def test_chain_digis_bucketed_default_equals_unbucketed():
 
 def _volt_tolerance(QC, chain):
     """The two paths reduce a sample's charge terms (charge / refCharge) * template over differently padded Q, so in a
-    different order; the operands and the zero padding are the same in both. float64: 1e-12. float32: a dot product
-    of n float32 pairs, in any order and with or without fused multiply-adds, is within gamma(n) * sum |t_i w_i| of
-    its exact value (Higham, Accuracy and Stability of Numerical Algorithms, eq. 3.5; gamma(n) = n u / (1 - n u),
-    u = eps / 2), so two orders differ by at most 2 gamma(n) * sum |t_i w_i|. A sample's terms come from one cluster,
-    a subset of one channel's charges: n <= the channel's charge count and sum |t_i w_i| <= sum(charge / refCharge)
-    * max|template| * (1 + u)^2 (the float32 casts of w and t). The bound is the largest over channels."""
+    different order. The weights and the template are the same float32 values in both; padded and masked terms are exact
+    zeros, so they add no rounding and n counts real charges only. (The template indices are computed by the same
+    elementwise float32 arithmetic in both compilations; a flipped index would move a volt by a template step and fail
+    the check, not hide in the bound.) float64: 1e-12. float32: a dot product of n float32 pairs, in any order and with
+    or without fused multiply-adds, is within gamma(n) * sum |t_i w_i| of its exact value (Higham, Accuracy and
+    Stability of Numerical Algorithms, eq. 3.5; gamma(n) = n u / (1 - n u), u = eps / 2), so two orders differ by at
+    most 2 gamma(n) * sum |t_i w_i|. A sample's terms come from one cluster, a subset of one channel's charges: n <= the
+    channel's charge count and sum |t_i w_i| <= sum(charge / refCharge) * max|template| * (1 + u)^2 (the float32 casts
+    of w and t). The bound is the largest over channels."""
     from mu2efastsim import precision as dprec
     if not dprec.SINGLE:
         return 1e-12
