@@ -110,6 +110,9 @@ def load(n, seed=None):
     tiered = _blocks() == "tiered" and _order() == "hits"
     if not tiered and os.environ.get("TRIGGER_DEVICE_BLOCKS") == "tiered":
         raise ValueError("TRIGGER_DEVICE_BLOCKS=tiered needs TRIGGER_DEVICE_ORDER=hits")
+    if tiered and getattr(ch, "compact", False):     # the compact warm-up compiles one block size's capacities
+        raise ValueError("TRIGGER_DEVICE_BLOCKS=tiered with the compact path (TRIGGER_DEVICE_COMPACT=1, the CPU "
+                         "default): use TRIGGER_DEVICE_BLOCKS=fixed or TRIGGER_DEVICE_COMPACT=0")
     blocks, left, pool = [], n, []
     for d in dumps:
         if left <= 0:
@@ -151,7 +154,9 @@ def _blocks():
     """TRIGGER_DEVICE_BLOCKS: "tiered" (default on a GPU: the pass's events of all files in digi-count order, blocks
     sized by their hit axis, run.tiered_batches; the same decisions bit for bit, fewer blocks per pass) or "fixed"
     (default on a CPU: TRIGGER_DEVICE_BATCH events per block, each file on its own). Tiered needs the hit order."""
-    mode = os.environ.get("TRIGGER_DEVICE_BLOCKS", "fixed" if run.on_cpu() else "tiered")
+    mode = os.environ.get("TRIGGER_DEVICE_BLOCKS")
+    if mode is None:
+        mode = "fixed" if run.on_cpu() else "tiered"
     if mode not in ("fixed", "tiered"):
         raise ValueError(f"TRIGGER_DEVICE_BLOCKS must be fixed or tiered, not {mode!r}")
     return mode
@@ -160,8 +165,9 @@ def _blocks():
 def _tiered(pool, hmin):
     """The files' events (in file order, concatenated) blocked by run.tiered_batches (TRIGGER_DEVICE_HITBUDGET padded
     hit slots per block, default 2^18; blocks of min(128, EMAX) to TRIGGER_DEVICE_EMAX events, a power of two, default
-    8192). `shapes`: every tier's block shape up to TRIGGER_DEVICE_WARM_HMAX digis (default 1024), which _warmup
-    compiles in the first pass."""
+    8192). `shapes`: every tier's block shape up to TRIGGER_DEVICE_WARM_HMAX digis (default 1024) or the pass's largest
+    event, which _warmup compiles in the first pass; an event above both reaches its tier's shape in a later pass,
+    which then compiles it (the development dumps' largest event has 542 digis)."""
     keys = [k for ks, _ in pool for k in ks]
     ev = {}
     for k in pool[0][1]:
@@ -171,7 +177,8 @@ def _tiered(pool, hmin):
     kw = dict(budget=int(os.environ.get("TRIGGER_DEVICE_HITBUDGET", 1 << 18)), hmin=hmin, emin=min(128, emax), emax=emax)
     out = Pass((nb, b, rows) for rows, nb, b in run.tiered_batches(keys, ev, **kw))
     out.files = tuple(len(ks) for ks, _ in pool)
-    out.shapes = tuple(run.tiered_shapes(int(os.environ.get("TRIGGER_DEVICE_WARM_HMAX", 1024)), **kw))
+    hmax = max([int(os.environ.get("TRIGGER_DEVICE_WARM_HMAX", 1024))] + [len(s) for s in ev["sid"]])
+    out.shapes = tuple(run.tiered_shapes(hmax, **kw))
     return out
 
 

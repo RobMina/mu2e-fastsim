@@ -156,6 +156,15 @@ def test_trigger_tiered_load_pools_the_files_of_a_seeded_slice(trigger_dumps, mo
     monkeypatch.setenv("TRIGGER_DEVICE_ORDER", "input")
     with pytest.raises(ValueError, match="needs TRIGGER_DEVICE_ORDER=hits"):
         bench.load(4)
+    monkeypatch.setenv("TRIGGER_DEVICE_ORDER", "hits")
+
+    class Compact(str):
+        compact = True
+    from trigger.device import chain as chainmod
+    monkeypatch.setattr(bench, "_CHAINS", {})
+    monkeypatch.setattr(chainmod, "Chain", lambda *a, **kw: Compact("chain"))
+    with pytest.raises(ValueError, match="compact path"):
+        bench.load(4)
 
 
 def test_trigger_seeded_load_errors_when_the_dumps_run_out(trigger_dumps):
@@ -237,7 +246,7 @@ def test_trigger_tiered_batches_cover_every_event_within_the_budget():
     assert shapes <= set(run.tiered_shapes(max(sizes), budget=1 << 14, hmin=16, emin=8, emax=512))
     assert run.tiered_shapes(700, budget=1 << 14, hmin=16, emin=8, emax=512) == [
         (512, 16), (512, 32), (256, 64), (128, 128), (64, 256), (32, 512), (16, 1024)]
-    for bad in ({"emin": 0}, {"emin": 6}, {"emax": 6000}, {"emin": 64, "emax": 32}, {"budget": 0}):
+    for bad in ({"emin": 0}, {"emin": 6}, {"emax": 6000}, {"emin": 64, "emax": 32}, {"budget": 0}, {"hmin": 48}):
         with pytest.raises(ValueError):
             next(run.tiered_batches(keys, ev, **{"budget": 1 << 14, "hmin": 16, "emin": 8, "emax": 512, **bad}))
 
@@ -246,6 +255,8 @@ def test_trigger_tiered_pass_gives_the_per_file_results(monkeypatch):
     """TRIGGER_DEVICE_BLOCKS=tiered: one pass's events of all files in tiered blocks; every file's results (per-event
     values and its own prescale-counter sequence) equal the per-file fixed blocks'."""
     from trigger.device import bench, run
+    monkeypatch.setattr(bench, "_WARM", set())
+    monkeypatch.setattr(bench, "_STEPPED", [False])
     rng = np.random.default_rng(5)
     files = []
     for f, n in enumerate((370, 50, 610)):
@@ -291,7 +302,7 @@ def test_trigger_tiered_pass_gives_the_per_file_results(monkeypatch):
             assert not b["valid_event"].any() and all(v.shape[0] == b["valid"].shape[0] for v in b.values())
             self.seen.append(b["valid"].shape)
             return Fake.decide_packed(self, b)
-    monkeypatch.setattr(bench, "_WARM", set())
+    bench._WARM.clear()
     w = Warm()
     bench._warmup(w, [tiered])
     assert sorted(w.seen) == sorted(set(tiered.shapes) - set(shapes))

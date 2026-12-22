@@ -1,6 +1,6 @@
 """mixing.deadtime_resident on the tiny CRV setup of test_mixing_device_crv, in the device float of
-MU2EFS_DEVICE_FLOAT: the route's pulses against Adapter.apply with the same keys, tier promotion, the per-block
-buffer fallback, tier scaling, the shipped capacity file and the coincidence table."""
+MU2EFS_DEVICE_FLOAT: the route's pulses against Adapter.apply with the same keys, tier promotion, per-block
+buffer growth, tier scaling, the shipped capacity file and the coincidence table."""
 from types import SimpleNamespace
 
 import numpy as np
@@ -93,6 +93,8 @@ def test_route_pulses_equal_adapter_apply(setup):
     assert all(e["prepare_s"] >= 0 and e["compile_s"] > 0 for e in log)
     prof = route.stats["profile"]
     assert prof["runs"] == 2 and route.stats["groups_by_tier"] == {16: 2}
+    assert set(route.stats["demand"][16]) == {"substeps", "photons", "thermal"}   # no blocks: shared demand only
+    assert 0 < route.stats["demand"][16]["substeps"] <= caps["substeps"]
     assert prof["put_bytes"] > 0 and prof["get_bytes"] > 0
     assert min(prof[k] for k in ("pack_s", "put_s", "run_s", "get_s", "gather_s")) >= 0
     assert route.stats["device_s"] == pytest.approx(prof["put_s"] + prof["run_s"] + prof["get_s"], rel=1e-9)
@@ -112,18 +114,24 @@ def test_overflow_promotes_to_the_next_tier(setup):
     assert_same(P, R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7))
 
 
-def test_block_buffer_overflow_falls_back_to_the_shared_buffer(setup):
-    """On the top tier a per-block arrival buffer that overflows falls back to the shared buffer (same pulses as
-    the shared buffer, the per-block arrival buffers being exact)."""
+def test_block_buffer_overflow_grows_the_blocks(setup):
+    """On the top tier a per-block arrival buffer that overflows grows to BLOCK_MARGIN x its demand and stays a
+    per-block buffer (same pulses as the shared buffer, the per-block arrival buffers being exact)."""
     caps = capacity(**ROOMY)
     nblocks = len(D.prepare(*[setup[i] for i in (0, 1, 2, 3)], dict(caps), setup[4], setup[5]).blocks)
     steps, timing = mixed()
     route = R.Route(env_of(setup), {16: {**caps, "photon_blocks": [1] * nblocks}}, u=4)
     P = route.pulses(steps, timing, seed=7)
-    assert route.stats["regrown"] == 1 and "photon_blocks" not in route.tiers[16]
-    assert route.stats["regrown_by"]["crv_photons"] == 1 and route.stats["promoted_by"] == {}
-    assert [e["rows"] for e in route.stats["compile_log"]] == [16, 16] and route.stats["compiles"] == 2
-    assert route.stats["profile"]["runs"] == 3 and route.stats["groups_by_tier"] == {16: 2}   # one rerun
+    grown = route.tiers[16]["photon_blocks"]
+    assert route.stats["regrown"] >= 1 and route.stats["regrown_by"] == {"crv_photons": route.stats["regrown"]}
+    assert len(grown) == nblocks and max(grown) > 1 and route.tiers[16]["photons"] == caps["photons"]
+    demand = route.stats["demand"][16]["photons_blocks"]    # the largest demand per block of the groups that fit
+    assert len(demand) == nblocks and all(d <= w <= max(1, int(np.ceil(R.BLOCK_MARGIN * d)))
+                                          for d, w in zip(demand, grown))
+    k = route.stats["regrown"]                               # a rerun and a compile per regrowth
+    assert route.stats["promoted_by"] == {} and route.stats["compiles"] == 1 + k
+    assert [e["rows"] for e in route.stats["compile_log"]] == [16] * (1 + k)
+    assert route.stats["profile"]["runs"] == 2 + k and route.stats["groups_by_tier"] == {16: 2}
     assert_same(P, R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7))
 
 
@@ -138,12 +146,23 @@ def test_grow_and_new_tiers_without_compiling(setup):
     for name in R.SCALE_ROWS:
         assert new[name] == -(-caps[name] * rows // 16)
     assert new["thermal"] == caps["thermal"] and new["binomial"] == "stable"
-    route.grow(16, ["crv_substeps", "crv_digis"])
-    assert "substep_blocks" not in route.tiers[16] and route.tiers[16]["photon_blocks"] == [3, 4]
+    route.grow(16, ["crv_substeps", "crv_digis"])                  # no demand: every substep block doubles
+    assert route.tiers[16]["substep_blocks"] == [10, 12] and route.tiers[16]["photon_blocks"] == [3, 4]
     assert route.tiers[16]["digis"] == 2 * caps["digis"] and route.tiers[16]["substeps"] == caps["substeps"]
-    route.grow(16, ["crv_substeps"])
+    route.grow(16, ["crv_photons"], {"photons_blocks": np.array([2, 9])})   # only the block over its buffer grows
+    assert route.tiers[16]["photon_blocks"] == [3, int(np.ceil(R.BLOCK_MARGIN * 9))]
+    big = caps["substeps"] + 5                                     # a block over the shared buffer: it doubles
+    route.grow(16, ["crv_substeps"], {"substeps_blocks": np.array([1, big])})
     assert route.tiers[16]["substeps"] == 2 * caps["substeps"]
-    assert route.stats["regrown_by"] == {"crv_substeps": 2, "crv_digis": 1} and route.stats["regrown"] == 2
+    assert route.tiers[16]["substep_blocks"] == [10, min(int(np.ceil(R.BLOCK_MARGIN * big)), 2 * caps["substeps"])]
+    near = 2 * caps["substeps"] - 6         # within the shared buffer, 1.15 x over it: capped, the shared stays
+    route.grow(16, ["crv_substeps"], {"substeps_blocks": np.array([1, near])})
+    assert route.tiers[16]["substeps"] == 2 * caps["substeps"]
+    assert route.tiers[16]["substep_blocks"] == [10, 2 * caps["substeps"]]
+    assert route.stats["regrown_by"] == {"crv_substeps": 3, "crv_digis": 1, "crv_photons": 1}
+    assert route.stats["regrown"] == 4
+    route.grow(16, ["crv_photons"], {"photons_blocks": np.array([1, 1])})    # demand explains nothing: doubles
+    assert route.tiers[16]["photon_blocks"] == [6, 2 * int(np.ceil(R.BLOCK_MARGIN * 9))]
     with pytest.raises(RuntimeError, match="fatal"):
         route.grow(16, ["crv_nonfinite"])
     with pytest.raises(RuntimeError, match="no capacity"):

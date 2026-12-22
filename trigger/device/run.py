@@ -108,8 +108,16 @@ def tier_events(H, budget=1 << 18, emin=128, emax=8192):
     return min(emax, max(emin, 1 << (room.bit_length() - 1) if room >= 1 else emin))
 
 
+def _tier_bounds(budget, hmin, emin, emax):
+    pow2 = lambda x: int(x) >= 1 and int(x) & (int(x) - 1) == 0
+    if not (pow2(emin) and pow2(emax) and pow2(hmin) and emin <= emax and budget >= 1):
+        raise ValueError(f"tiered blocks: emin, emax and hmin must be powers of two with 1 <= emin <= emax, and "
+                         f"budget >= 1, not emin={emin}, emax={emax}, hmin={hmin}, budget={budget}")
+
+
 def tiered_shapes(hmax, budget=1 << 18, hmin=64, emin=128, emax=8192):
     """Every block shape (E, H) tiered_batches gives for events of at most hmax digis: one per hit tier."""
+    _tier_bounds(budget, hmin, emin, emax)
     out, H = [], bucket(1, hmin)
     while H <= bucket(max(int(hmax), 1), hmin):
         out.append((tier_events(H, budget, emin, emax), H))
@@ -124,12 +132,9 @@ def tiered_batches(keys, ev, budget=1 << 18, hmin=64, emin=128, emax=8192):
     emax]), so the many small events go in a few wide blocks and the few large ones in narrow blocks. Every block is
     full but the pass's last (padded to its E), and every block shape is one of tiered_shapes (one per tier), whatever
     the pass's events. Yields (rows, n, block) as `sorted_batches`: every event's result is the same (each event is
-    computed on its own hits; only the padding differs); put results back with `unsort`. emin and emax are powers of
-    two, 1 <= emin <= emax."""
-    pow2 = lambda x: int(x) >= 1 and int(x) & (int(x) - 1) == 0
-    if not (pow2(emin) and pow2(emax) and emin <= emax and budget >= 1):
-        raise ValueError(f"tiered_batches: emin and emax must be powers of two with 1 <= emin <= emax and budget >= 1, "
-                         f"not emin={emin}, emax={emax}, budget={budget}")
+    computed on its own hits; only the padding differs); put results back with `unsort`. emin, emax and hmin are powers
+    of two, 1 <= emin <= emax (so the tiers are the powers of two from hmin, as tiered_shapes lists them)."""
+    _tier_bounds(budget, hmin, emin, emax)
     order = hit_order(ev)
     cnt = np.array([len(s) for s in ev["sid"]], np.int64)[order]
     tier = np.array([bucket(max(int(c), 1), hmin) for c in cnt], np.int64)
