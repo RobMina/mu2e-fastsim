@@ -492,5 +492,6 @@ def transfer(dl, draw, cs):
     n = int(n)
     if int(overflow):
         raise OverflowError("hit library transfer: capacity exceeded")
-    # sorted on the device (the kernel); one copy, cut on the host (no per-n compile)
-    return {k: np.asarray(v)[:n] for k, v in jax.device_get(out).items()}
+    # sorted on the device (the kernel); copied to the host, then cut there (no per-n compile) into compact, writable
+    # arrays (a view would keep the whole capacity buffer alive, read-only)
+    return {k: np.array(np.asarray(v)[:n]) for k, v in jax.device_get(out).items()}
