@@ -33,11 +33,13 @@ name: tests
 # suites, umbrella, crv and beam, are split by test file into two jobs each, "suite (<suite> 1/2)" and
 # "suite (<suite> 2/2)" (.github/ci_shard.py: every test file runs in exactly one shard, balanced by
 # .github/ci_shard_weights.json), each shard with its own compilation cache; the --runslow tier has its own weights.
-# beam is split so that its two heaviest device test files (test_tsdevice.py, test_ptgt_chain_jax.py) do not share one
-# runner, and its --runslow shards run two pytest workers (matrix "workers_slow"; four elsewhere): with four, one beam
-# shard of the --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped, workers at 6.6/4.6/2.1/2.0 GB)
-# and the runner was shut down. The pytest step logs the runner's memory once a minute ("[mem]" lines), so a runner that
-# is lost mid-run ("lost communication with the server") leaves its last memory reading in the log.
+# In the --runslow tier beam is split so that its two heaviest device test files (test_tsdevice.py,
+# test_ptgt_chain_jax.py) do not share one runner (per PR they may: with both in one shard, a cold run peaked at 6.4 and
+# 6.6 GB of the 16 in the two shards), and its --runslow shards run two pytest workers (matrix "workers_slow"; four
+# elsewhere): with four, one beam shard of the --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped,
+# workers at 6.6/4.6/2.1/2.0 GB) and the runner was shut down. The pytest step logs the runner's memory once a minute
+# ("[mem]" lines), so a runner that is lost mid-run ("lost communication with the server") leaves its last memory
+# reading in the log.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]

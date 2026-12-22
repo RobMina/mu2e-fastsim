@@ -106,6 +106,36 @@ def _range_table(mat):
     return TR._RANGE_TABLES[getattr(mat, "name", id(mat))]
 
 
+_WORLDS = []          # recent BelowWorlds by below_world's key: the GDML walk takes seconds (most recent last)
+_TRANSPORTS = []      # recent device StepTransports by (world, box, step, batch): see device_transport
+_REUSE_KEEP = 4       # entries kept in each
+
+
+def _recent(cache, key, make):
+    """The cached value of key (moved to the end), or make() stored under it (the oldest entry dropped past
+    _REUSE_KEEP)."""
+    for i, (k, v) in enumerate(cache):
+        if k == key:
+            cache.append(cache.pop(i))
+            return v
+    v = make()
+    cache.append((key, v))
+    del cache[:-_REUSE_KEEP]
+    return v
+
+
+def below_world(gdml_path, lo, hi, y_plane, tubes=False, cell=250.0, tube_skip=()):
+    """BelowWorld(...), the same object again for the same arguments and an unchanged GDML file (path, inode, size,
+    modification and status-change times): a BelowWorld is read-only once built, so a caller building replicas or a
+    world path more than once in a process walks the GDML once."""
+    st = os.stat(gdml_path)
+    key = (os.path.abspath(gdml_path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+           tuple(np.asarray(lo, float).tolist()), tuple(np.asarray(hi, float).tolist()), float(y_plane), bool(tubes),
+           float(cell), tuple(tube_skip))
+    return _recent(_WORLDS, key, lambda: BelowWorld(gdml_path, lo, hi, y_plane, tubes=tubes, cell=cell,
+                                                    tube_skip=tube_skip))
+
+
 class BelowWorld:
     """Non-CRV material below y_plane inside [lo, hi] (global mm) of one GDML world."""
 
@@ -235,16 +265,26 @@ def replica_backend(backend, tubes=False):
     return backend
 
 
-def device_transport(bw, lo, hi, step=500.0, batch_size=DEVICE_BATCH):
+def device_transport(bw, lo, hi, step=500.0, batch_size=DEVICE_BATCH, reuse=True):
     """hep-simkernels StepTransport of a BelowWorld's pieces to the box [lo, hi], drawing slab slices with this
-    package's fast Urban sampler (eloss_transport_jax). The tube / polycone shells have no device column: fails closed."""
+    package's fast Urban sampler (eloss_transport_jax). The tube / polycone shells have no device column: fails closed.
+    The same instance again for the same world object and arguments: its compiled programs are then reused, where a
+    fresh instance compiles them again or reads them back from the persistent compile cache (seconds each). reuse
+    False: a fresh instance, not kept (a world built for one call, such as a CutWorld)."""
     if bw.tubes:
         raise NotImplementedError("below backend jax: the tube / polycone shells (BelowConfig.tubes) have no device "
                                   "column yet; use backend numpy")
     from mu2efastsim import transport_jax as HT
     from .. import eloss_transport_jax as sampling
-    return HT.StepTransport(bw.pieces, bw.material, lo, hi, step=step, batch_size=batch_size,
-                            sampler=sampling.sample_loss)
+    def make():
+        return HT.StepTransport(bw.pieces, bw.material, lo, hi, step=step, batch_size=batch_size,
+                                sampler=sampling.sample_loss)
+    if not reuse:
+        return make()
+    key = (id(bw), tuple(np.asarray(lo, float).tolist()), tuple(np.asarray(hi, float).tolist()), float(step),
+           int(batch_size))
+    # the entry holds the world, so its id is not reused while the entry lives
+    return _recent(_TRANSPORTS, key, lambda: (bw, make()))[1]
 
 
 def device_replicas(st, o, d, p, idx, R, seed, lo, hi):
@@ -491,7 +531,7 @@ def build_world(muons, cfg, dg, cache_dir=None, log=None, chunk=50_000):
     n = len(o)
     blo, bhi = bars_box(dg, cfg.margin_mm)
     y_plane = float(o[:, 1].max()) + 1.0 if n else 0.0
-    bw = BelowWorld(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
+    bw = below_world(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
     mats = tuple(bw.mats)
     mid = {m: i for i, m in enumerate(mats)}
     t_end = np.minimum(_t_end(dg, o, d, cfg.crv_pad_mm), exit_t(o, d, blo, bhi))
@@ -595,7 +635,7 @@ def build_replicas(muons, cfg, dg, cache_dir=None, log=None):
     p = np.asarray(muons["p"], np.float64)
     blo, bhi = bars_box(dg, cfg.margin_mm)
     y_plane = float(o[:, 1].max()) + 1.0 if len(o) else 0.0
-    bw = BelowWorld(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
+    bw = below_world(cfg.gdml, blo, bhi, y_plane, tubes=cfg.tubes, tube_skip=cfg.tube_skip)
     lo, hi = bars_box(dg, cfg.crv_pad_mm)
     if cfg.affect not in AFFECT:
         raise ValueError(f"below affect {cfg.affect!r}: expected one of {AFFECT}")
@@ -659,13 +699,15 @@ class TrackView:
 
 def track_view(muons):
     """Straight lines (no muons['below']) or, for the affected muons, their replica segments (their straight line
-    gets weight 0 and no segment)."""
+    gets weight 0 and no segment). A block of a sample with replicas (muons["replica_view"], fom.sub_muons) is the
+    replica view even when none of its muons is affected: its lines are then unbounded segments, as they are in the
+    whole sample's view, so crossings_reach takes the same path for them in any block."""
     o = np.asarray(muons["origin"])
     d = np.asarray(muons["direction"])
     p = np.asarray(muons["p"], np.float64)
     n = len(p)
     rp = muons.get("below")
-    if rp is None or not len(rp.aff):
+    if rp is None or not (len(rp.aff) or muons.get("replica_view")):
         z = np.arange(n)
         return TrackView(o, d, p, np.zeros(n), np.full(n, np.inf), z, z, np.ones(n), n, True,
                          world=muons.get("world"))
@@ -685,18 +727,35 @@ def track_view(muons):
                      F.proxy_hits(o, d)[rep_muon])
 
 
-CROSSINGS_BACKENDS = ("auto", "numpy", "jax")
+CROSSINGS_BACKENDS = ("auto", "numpy", "jax", "device")
 
 
 def resolve_backend(backend, straight):
-    """The crossings backend: "auto" is "jax" on a view with replica segments (several times faster there) when JAX
-    is installed, else "numpy" (straight lines: no gain); "numpy" and "jax" as given."""
+    """The backend of crossings and stack_reach called one at a time: "auto" is "jax" on a view with replica segments
+    (several times faster there) when JAX is installed, else "numpy" (straight lines: no gain); "device" (the
+    crossings and the stack in one device call, crossings_reach) is "jax" here; "numpy" and "jax" as given."""
     if backend not in CROSSINGS_BACKENDS:
         raise ValueError(f"backend {backend!r}: expected one of {CROSSINGS_BACKENDS}")
     if backend == "auto":
         from . import veto as V
         return "jax" if not straight and V.jax_available() else "numpy"
-    return backend
+    return "jax" if backend == "device" else backend
+
+
+def crossings_reach(dg, tv, dtype, model="range_out", stack=True, backend="auto"):
+    """(idx, pos, Reach): crossings, then stack_reach on them. backend "device", and "auto" where it applies (a view
+    with replica segments, model range_out with the stack, JAX installed): both in one device call per block
+    (stack_jax.crossings_reach: the same rows and values to rounding, no host loop over sectors or path ranks);
+    otherwise the two calls with resolve_backend's choice."""
+    from . import veto as V
+    if backend not in CROSSINGS_BACKENDS:
+        raise ValueError(f"backend {backend!r}: expected one of {CROSSINGS_BACKENDS}")
+    if backend in ("auto", "device") and not tv.straight and tv.world is None and model == "range_out" and stack \
+            and V.jax_available():
+        from . import stack_jax as SX
+        return SX.crossings_reach(dg, tv, dtype)
+    idx, pos = crossings(dg, tv, dtype, backend)
+    return idx, pos, stack_reach(dg, tv, idx, pos, model, stack, backend, dtype)
 
 
 def crossings(dg, tv, dtype, backend="auto"):
@@ -801,6 +860,9 @@ def _tables(mats):
     return [_range_table(m) for m in mats]
 
 
+_RANGE_CODE_OFFSET = 1e15   # per-material offset of _RangeTables' inverse search (stack_jax reproduces it)
+
+
 class _RangeTables:
     """CSDA range R(T) and its inverse for several materials at once (code per value); the stock tables share their
     T grid (transport._range_loss)."""
@@ -813,7 +875,7 @@ class _RangeTables:
         # monotone (Bethe below ~1 MeV is not: the lowest bins of a table may not rise), so R and T(R) invert
         self.rg = np.maximum.accumulate(np.stack([rg for _, rg in tabs]), axis=1)
         self.G = len(self.tg)
-        self.off = 1e15 * np.arange(len(tabs))
+        self.off = _RANGE_CODE_OFFSET * np.arange(len(tabs))
         self.flat = (self.rg + self.off[:, None]).ravel()
 
     def range(self, T, c):
@@ -985,11 +1047,19 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True, backend="numpy"
     allr = np.arange(n_rep)
     P_g = np.where(rep_proxy, np.where(np.isfinite(t_px), p_reach(allr, m_gate), 0.0),   # not on any segment: stopped
                    np.where(mcum > 0, p_reach(allr, m_gate), 1.0))
-    # sub-tracks: uncertain events (bars, gate) grouped by material coordinate, in order, per sub-track
+    return _sub_tracks(tv, rb, m_in[bi], P_b, brow[bi], frac, p_mid, P_g, m_gate, pos)
+
+
+def _sub_tracks(tv, rb, m_in_b, P_b, brow_b, frac, p_mid, P_g, m_gate, pos):
+    """stack_reach's sub-tracks from the reach of its bars (per bar element in path order: replica rb, material path
+    m_in_b, reach probability P_b, crossing row brow_b, kept fraction frac, |p| p_mid) and of its gate (per replica:
+    P_g at material path m_gate): the Reach."""
+    n_rep = tv.n_rep
+    # uncertain events (bars, gate) grouped by material coordinate, in order, per sub-track
     unc_b = (P_b > REACH_EPS) & (P_b < 1 - REACH_EPS)
     unc_g = (P_g > REACH_EPS) & (P_g < 1 - REACH_EPS)
     ev_r = np.r_[rb[unc_b], np.flatnonzero(unc_g)]
-    ev_m = np.r_[m_in[bi][unc_b], m_gate[unc_g]]
+    ev_m = np.r_[m_in_b[unc_b], m_gate[unc_g]]
     ev_P = np.r_[P_b[unc_b], P_g[unc_g]]
     oe = np.lexsort((ev_m, ev_r))
     ev_r, ev_m, ev_P = ev_r[oe], ev_m[oe], ev_P[oe]
@@ -1025,10 +1095,10 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True, backend="numpy"
     stopped = ~reach_g
     # rows: certain bars in every sub-track of theirs, uncertain bars of group j in sub-tracks k >= j
     keep_b = P_b > REACH_EPS
-    start = np.zeros(len(bi), np.int64)
+    start = np.zeros(len(rb), np.int64)
     if unc_b.any():
         is_bar_ev = np.r_[np.ones(int(unc_b.sum()), bool), np.zeros(int(unc_g.sum()), bool)][oe]
-        jb = np.zeros(len(bi), np.int64)
+        jb = np.zeros(len(rb), np.int64)
         src = np.r_[np.flatnonzero(unc_b), np.full(int(unc_g.sum()), -1)][oe]
         jb[src[is_bar_ev]] = g_j[gid][is_bar_ev]
         start = np.where(unc_b, jb, 0)
@@ -1038,8 +1108,7 @@ def stack_reach(dg, tv, idx, pos, model="range_out", stack=True, backend="numpy"
     k_e = np.repeat(start[kb], cnt) + _within(cnt)
     rep_e = base[rb[rows_b]] + k_e
     # unique reached rows, in crossing-table order
-    u_el = bi[kb]                                       # sorted-element positions of the kept bars
-    uniq = brow[u_el]
+    uniq = brow_b[kb]                                   # crossing rows of the kept bars
     pos_u = np.array(pos[uniq], np.float64)
     fr = frac[kb]
     pos_u[:, 3:] = pos_u[:, :3] + (pos_u[:, 3:] - pos_u[:, :3]) * fr[:, None]

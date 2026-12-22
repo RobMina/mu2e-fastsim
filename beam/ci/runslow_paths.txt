@@ -2,8 +2,10 @@
 # only by @pytest.mark.slow tests. A pull request that changes a matching file gets a notice suggesting the
 # runslow label (the label runs the suite with --runslow)
 # (.github/ci_tier.sh).
-# CE chain, flash navigator and TS device transport
-^beamfastsim/(cechain|cechain_jax|flash_navigator_jax|tsdevice)\.py$
+# CE chain, flash navigator, TS device transport and the production-target device chain (its float32 cases are slow)
+^beamfastsim/(cechain|cechain_jax|flash_navigator_jax|tsdevice|ptgt_chain_jax|ptgt_device)\.py$
 # the TS device test file holds @pytest.mark.slow tests (lane layout, float32 energy-loss option)
 ^tests/test_tsdevice\.py$
+# the production-target and CE device test files hold slow float32 cases (the float64 cases run per PR)
+^tests/test_(ptgt_chain|cechain)_jax\.py$
 ^ci/runslow
