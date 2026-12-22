@@ -232,6 +232,28 @@ def test_transverse_derivative_is_the_gaussian_edge(synth):
     np.testing.assert_allclose(r["v"][big], (1 - S[big]) / S[big], rtol=2e-3, atol=1e-4)
 
 
+def test_cells_follow_sigma():
+    # no cell wider than sigma / 2, so the midpoint rule on the Gaussian weights stays accurate at small sigma (the fixed
+    # 2 HW / across_cells grid alone misses the coverage by ~25 % at sigma = 2 mm); at the forecast's sigmas (>= 24 mm)
+    # the cells are those of the fixed grid
+    from math import erf, sqrt
+    HW = 25.0
+    for sigma in (2.0, 6.0, 24.0, 76.0):
+        sm = SM.Smear(sigma)
+        for r in (0.5, 6.5):
+            c, h = SM.across_cells(HW, r, sm)
+            assert h.max() <= 0.5 * sigma + 1e-9 and abs(h.sum() - 2 * (HW + r)) < 1e-9
+            for X in (0.0, 0.5 * HW, HW):
+                quad = np.sum(h * np.exp(-0.5 * ((c - X) / sigma) ** 2)) / (sqrt(2 * np.pi) * sigma)
+                exact = 0.5 * (erf((HW + r - X) / (sqrt(2) * sigma)) - erf((-HW - r - X) / (sqrt(2) * sigma)))
+                assert abs(quad - exact) < 3e-2 * exact, (sigma, r, X, quad, exact)
+            if sigma >= 24:
+                br = np.unique(np.array([-HW - r, -abs(HW - r), abs(HW - r), HW + r]))
+                c0, h0 = SM._cells(br, 2 * HW / sm.across_cells, (0, len(br) - 2), sm.max_ramp_cells)
+                np.testing.assert_array_equal(c, c0)
+                np.testing.assert_array_equal(h, h0)
+
+
 def test_plan_reaches_neighbouring_bars(synth):
     geom, _ = synth
     lines = _lines(geom, 30, seed=2)

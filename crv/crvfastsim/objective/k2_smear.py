@@ -68,9 +68,9 @@ class Smear:
             raise ValueError("sigma_mm must be positive")
 
 
-def _cells(breaks, h, ramp=(), max_ramp=4):
+def _cells(breaks, h, ramp=(), max_ramp=4, h_max=np.inf):
     """Midpoint cells of width <= h between consecutive ``breaks``; segments listed in ``ramp`` (indices) get at most
-    ``max_ramp`` cells. Returns (centres, widths)."""
+    ``max_ramp`` cells, but never cells wider than ``h_max``. Returns (centres, widths)."""
     c, w = [], []
     for i, (a, b) in enumerate(zip(breaks[:-1], breaks[1:])):
         L = b - a
@@ -78,7 +78,7 @@ def _cells(breaks, h, ramp=(), max_ramp=4):
             continue
         n = max(1, int(np.ceil(L / h - 1e-9)))
         if i in ramp:
-            n = min(n, max_ramp)
+            n = max(min(n, max_ramp), int(np.ceil(L / h_max - 1e-9)))
         e = a + L * np.arange(n + 1) / n
         c.append(0.5 * (e[1:] + e[:-1]))
         w.append(np.diff(e))
@@ -89,10 +89,13 @@ def _cells(breaks, h, ramp=(), max_ramp=4):
 
 def across_cells(HW, r, sm):
     """Cells over the line's mid-plane width position for a bar of half width HW and a chord of width half-extent r:
-    breaks at the faces shifted by +-r (fully inside / partly inside / outside)."""
+    breaks at the faces shifted by +-r (fully inside / partly inside / outside). No cell is wider than sigma / 2: the
+    midpoint rule on h phi_sigma(u - X) then errs by about 2 exp(-2 pi^2 sigma^2 / h^2) < 1e-15 for any sigma (a fixed
+    width of 2 HW / across_cells alone would err by ~30 % at sigma = 2 mm)."""
     br = np.unique(np.array([-HW - r, -abs(HW - r), abs(HW - r), HW + r]))
     ramp = (0, len(br) - 2) if r > 1e-9 else ()
-    return _cells(br, 2 * HW / sm.across_cells, ramp, sm.max_ramp_cells)
+    h_max = 0.5 * sm.sigma_mm
+    return _cells(br, min(2 * HW / sm.across_cells, h_max), ramp, sm.max_ramp_cells, h_max)
 
 
 def along_cells(HL, r, X, sm):
@@ -102,7 +105,7 @@ def along_cells(HL, r, X, sm):
     br = np.array([-HL - r, -HL + r, HL - r, HL + r])
     br = np.unique(np.clip(br, lo, hi))
     ramp = tuple(i for i in range(len(br) - 1) if (br[i] < -HL + r - 1e-9) or (br[i] >= HL - r - 1e-9))
-    return _cells(br, sm.along_step * s, ramp, sm.max_ramp_cells)
+    return _cells(br, sm.along_step * s, ramp, sm.max_ramp_cells, 0.5 * s)
 
 
 def plan(p, d, geom, sm, sectors):

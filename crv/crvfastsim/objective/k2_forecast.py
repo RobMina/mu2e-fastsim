@@ -943,6 +943,9 @@ def combine(partials, nom, *, alignment=None, log=print):
     the alignment fit at data size), or None. Returns the dense information of the reported parameters (globals plus
     per-channel e, o) with the scan nuisances profiled, the names, and bookkeeping."""
     from hepsimlib.fit.fisher import profile_blocks
+    smears = {json.dumps(pt.get("smear"), sort_keys=True) for pt in partials}
+    if len(smears) > 1:
+        raise ValueError(f"the partials mix track-position smearing settings ({sorted(smears)}): combine one at a time")
     names = partials[0]["names"]
     P = len(names)
     Hgg = sum(pt["H_gg"] for pt in partials)
@@ -1101,6 +1104,8 @@ def report(comb, partials, nom, *, n_weak=12):
                                           p84=float(np.percentile(v, 84)), max=float(v.max()))
     out = dict(schema=SCHEMA, nominal=asdict(nom), n_lines=int(sum(p_["n_lines"] for p_ in partials)),
                n_crossings=int(sum(p_["n_crossings"] for p_ in partials)),
+               smear=partials[0].get("smear"),
+               n_chords=int(sum(p_.get("n_chords", p_["n_crossings"]) for p_ in partials)),
                crossings_per_sector={s: int(sum(p_["crossings_per_sector"][s] for p_ in partials))
                                      for s in TOP_SECTORS},
                n_channels=int(len(comb["channels"])), fixed_no_information=[names[i] for i in np.flatnonzero(~free)],
@@ -1251,8 +1256,9 @@ def scale_partials(parts, n_lines):
         q = dict(p_)
         for k in ("H_gg", "H_gb", "H_bb"):
             q[k] = np.asarray(p_[k]) * f
-        for k in ("n_rows", "n_crossings", "n_lines"):
-            q[k] = int(round(p_[k] * f))
+        for k in ("n_rows", "n_crossings", "n_lines", "n_chords"):
+            if k in p_:
+                q[k] = int(round(p_[k] * f))
         q["crossings_per_sector"] = {s: int(round(v * f)) for s, v in p_["crossings_per_sector"].items()}
         q["scale"] = f
         out.append(q)
@@ -1350,6 +1356,8 @@ def main(argv=None):
             sel = sel[:args.max_lines]
         lines = {k: v[sel] for k, v in lines.items()}
         smear = None
+        if args.position_sigma_mm < 0:
+            ap.error("--position-sigma-mm must be >= 0 (0: exact chords)")
         if args.position_sigma_mm > 0:
             from .k2_smear import Smear
             smear = Smear(args.position_sigma_mm, n_sigma=args.smear_n_sigma, across_cells=args.smear_across_cells,
@@ -1374,7 +1382,9 @@ def main(argv=None):
                               channels=z["channels"], H_gb=z["H_gb"], H_bb=z["H_bb"], n_rows=int(z["n_rows"]),
                               n_crossings=int(z["n_crossings"]), n_lines=int(z["n_lines"]),
                               crossings_per_sector=json.loads(str(z["crossings_per_sector"])),
-                              feb_of_channel=z["feb_of_channel"], sector_of_channel=z["sector_of_channel"]))
+                              feb_of_channel=z["feb_of_channel"], sector_of_channel=z["sector_of_channel"],
+                              smear=json.loads(str(z["smear"])) if "smear" in z.files else None,
+                              n_chords=int(z["n_chords"]) if "n_chords" in z.files else int(z["n_crossings"])))
     if args.scale_to_lines:
         parts = scale_partials(parts, args.scale_to_lines)
     align = None

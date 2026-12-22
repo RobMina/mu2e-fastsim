@@ -461,11 +461,18 @@ def test_module_gauge_report_edge_cases():
     assert k6["sequential"] == (k6["max_abs_rho"] < 0.3 and k6["max_bias_sigma"] < 0.3)
 
 
+def test_combine_refuses_mixed_smearing():
+    # shards of different track-position resolutions (or smeared with exact) must not be added
+    with pytest.raises(ValueError, match="mix track-position smearing"):
+        K.combine([dict(smear=None), dict(smear=dict(sigma_mm=24.0))], K.Nominal())
+
+
 def test_scale_partials():
     rng = np.random.default_rng(3)
     pt = dict(H_gg=rng.normal(size=(4, 4)), H_gb=rng.normal(size=(2, 4, 3)), H_bb=rng.normal(size=(2, 3, 3)),
-              n_rows=40, n_crossings=10, n_lines=25, crossings_per_sector=dict(EX=6, T1=4, T2=0))
+              n_rows=40, n_crossings=10, n_lines=25, n_chords=12, crossings_per_sector=dict(EX=6, T1=4, T2=0))
     sc = K.scale_partials([pt], 75)[0]
+    assert sc["n_chords"] == 36
     np.testing.assert_allclose(sc["H_gg"], 3 * pt["H_gg"])
     np.testing.assert_allclose(sc["H_bb"], 3 * pt["H_bb"])
     assert sc["n_lines"] == 75 and sc["crossings_per_sector"] == dict(EX=18, T1=12, T2=0) and sc["scale"] == 3.0
