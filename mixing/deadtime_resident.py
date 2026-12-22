@@ -39,7 +39,9 @@ sizes, so the per-block buffers give the same pulses as the shared ones of the s
 shared ``photons``, ``thermal`` and cross-talk candidate (``ct1``-``ct3``) widths set each hit's position in the SiPM
 stage's input and its length, on which its draws depend: a group that runs on another tier, or after one of those
 buffers grew, gets another stream of the same law.
-``binomial="jax"`` (the ``device_crv`` default) is the other stream of the same law.
+``binomial="jax"`` (the ``device_crv`` default) is the other stream of the same law. ``step_gate="host"`` (opt-in)
+drops the steps outside the readout window before packing (device_crv drops them on the device): the same model, but
+the remaining steps take other rows, so another stream of the same law.
 """
 from __future__ import annotations
 
@@ -151,9 +153,9 @@ class Route:
                                        get_bytes=0, runs=0), groups_by_tier={})
 
     def gate(self, steps, timing):
-        """step_gate "host": the steps device_crv's step gate keeps, plus any with a malformed payload (the device
-        flags those; dropping them here would hide them). The dropped steps raise no photon on the device either:
-        same model; the remaining steps take other rows, so another random stream of the same law."""
+        """step_gate "host": the steps device_crv's step gate keeps, plus any with a malformed payload or bar index
+        (the device flags those; dropping them here would hide them). The dropped steps raise no photon on the device
+        either: same model; the remaining steps take other rows, so another random stream of the same law."""
         from mixing import device_crv as DC
         cfg = self.env[4]
         ev = np.asarray(steps["event"], np.int64)
@@ -173,17 +175,19 @@ class Route:
             bad |= ~np.isfinite(np.asarray(steps[name], float))
         for name in ("edep", "p1", "len"):
             bad |= np.asarray(steps[name], float) < 0
+        bar = np.asarray(steps["bar"], np.int64)
+        bad |= (bar < 0) | (bar >= self.env[1].nbars)
         return inside | bad
 
     @classmethod
-    def from_file(cls, env, path=None, binomial=None, finder="host"):
+    def from_file(cls, env, path=None, binomial=None, step_gate="device", finder="host"):
         rc = env[0]
         path = capacity_file(getattr(rc, "name", DEFAULT_RC)) if path is None else Path(path)
         file_rc, u, tiers = load_capacities(path, binomial)
         name = getattr(rc, "name", None)
         if name is not None and name != file_rc:
             raise ValueError(f"capacity file {path} is for run configuration {file_rc!r}, not {name!r}")
-        return cls(env, tiers, u, finder=finder)
+        return cls(env, tiers, u, step_gate=step_gate, finder=finder)
 
     def _caps(self, rows):
         """device_crv capacities of a tier's program: the tier's, with the device finder's options when it is on."""

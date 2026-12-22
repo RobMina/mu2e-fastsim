@@ -123,6 +123,12 @@ law. The tier's shared `photons`, `thermal` and cross-talk candidate (`ct1`-`ct3
 the SiPM stage's input and its length, on which its draws depend, so a group that runs on another tier (for example
 after a change of the capacity file) gets another stream of the same law.
 
+`--step-gate host` (opt-in; default `device`) drops on the host, before packing, the steps that `device_crv`'s step
+gate rejects (outside the readout window), and keeps any step with a malformed payload or bar index so the device
+still flags it. The dropped steps raise no photon on the device either, so the model is the same; the remaining steps
+take other rows, so it is another stream of the same law. Groups then need fewer rows; `route_stats.steps_dropped`
+counts the dropped steps.
+
 Each row tier is one compiled program, compiled before its first group. `--compile-cache DIR` keeps the executables
 in JAX's persistent compilation cache (`crvfastsim.compile_cache`). A later run with the same tiers, capacities,
 device precision, device, JAX/jaxlib version and XLA flags reads them instead of compiling, and gets the same outputs
