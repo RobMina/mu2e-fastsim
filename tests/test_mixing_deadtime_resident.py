@@ -437,7 +437,9 @@ def test_device_finder_options_without_compiling(setup):
     assert wide.tiers[16]["coinc_tiers"] == [[8, 64]] and wide.tiers[16]["coinc_combinations"] == 128
     with pytest.raises(RuntimeError, match="host finder"):
         wide.grow(16, ["crv_coinc_combinations"])
-
+    empty = R.coinc_from_device(None, setup[0])
+    assert set(empty) == {"ev", "stype", "time", "tstart", "tend", "pe", "nhits", "nlayers", "pe_layer", "pe_side",
+                          "pos", "bar"} and len(empty["ev"]) == 0
 
 
 def test_device_finder_slots_grow_to_the_demand():
@@ -460,9 +462,6 @@ def test_device_finder_slots_grow_to_the_demand():
         with pytest.raises(RuntimeError, match="host finder"):
             R.grow_slots(json.loads(json.dumps(caps)), {**usage, **over})
     assert R.DEVICE_COINC_TIERS[-1][2] <= R.CLUSTER_SLOTS_K_MAX
-    empty = R.coinc_from_device(None, setup[0])
-    assert set(empty) == {"ev", "stype", "time", "tstart", "tend", "pe", "nhits", "nlayers", "pe_layer", "pe_side",
-                          "pos", "bar"} and len(empty["ev"]) == 0
 
 
 @pytest.mark.parametrize("finder_caps", [{"coinc_tiers": [[2, 64]]},
