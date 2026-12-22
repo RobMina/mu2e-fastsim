@@ -11,9 +11,10 @@ comma-separated rows. Tables:
 
 The channel id of every table is Offline's ``4 x CRSScintillatorBarIndex + SiPM number``, the id the forward and the
 fast chain use (``crvfastsim.chain.Conditions``, ``ex_observations``, ``crv_observations``). The output is the fast
-chain's conditions CSV (``channel,pedestal,pulsearea,pulseheight,timeoffset,status,roc,feb,febch``), one row per
-channel of the geometry. Channels a table does not list keep a fill value and are flagged in ``missing`` (bit 0
-CRVSiPM, bit 1 CRVTime); a channel absent from CRVBadChan has status 0, as in the stock BadChan semantics. ``roc``,
+chain's conditions CSV (``channel,pedestal,pulsearea,pulseheight,timeoffset,status,roc,feb,febch``) plus a last
+``missing`` column, one row per channel of the geometry (the fast chain reads the first nine columns). Channels a
+table does not list keep a fill value and are flagged in ``missing`` (bit 0 CRVSiPM, bit 1 CRVTime): the per-SiPM
+rows disable them; a channel absent from CRVBadChan has status 0, as in the stock BadChan semantics. ``roc``,
 ``feb``, ``febch`` come from a template conditions CSV of the same geometry when given (the online channel map is not
 part of these tables), else -1.
 
@@ -25,7 +26,8 @@ import argparse
 
 import numpy as np
 
-COLUMNS = ("channel", "pedestal", "pulsearea", "pulseheight", "timeoffset", "status", "roc", "feb", "febch")
+COLUMNS = ("channel", "pedestal", "pulsearea", "pulseheight", "timeoffset", "status", "roc", "feb", "febch",
+           "missing")
 TABLES = {"CRVSiPM": ("channel", "pedestal", "pulseHeight", "pulseArea"),
           "CRVTime": ("channel", "timeOffset"),
           "CRVBadChan": ("channel", "status")}
@@ -82,7 +84,7 @@ def _channels(arr, name, nchan):
 
 
 def build(tables, nchan, template=None, fill=np.nan):
-    """Dense per-channel arrays (``COLUMNS`` plus ``missing``) for ``nchan`` channels from parsed ``tables``."""
+    """Dense per-channel arrays (``COLUMNS``) for ``nchan`` channels from parsed ``tables``."""
     out = {k: np.full(nchan, fill) for k in ("pedestal", "pulsearea", "pulseheight", "timeoffset")}
     out["channel"] = np.arange(nchan)
     out["status"] = np.zeros(nchan, np.int64)
@@ -116,8 +118,10 @@ def build(tables, nchan, template=None, fill=np.nan):
 
 
 def write_csv(path, cond, header=""):
+    cond = dict(cond)
+    cond.setdefault("missing", np.zeros(len(cond["channel"]), np.int64))
     cols = np.column_stack([cond[k] for k in COLUMNS])
-    fmt = ["%d", "%.6g", "%.6g", "%.6g", "%.6g", "%d", "%d", "%d", "%d"]
+    fmt = ["%d", "%.6g", "%.6g", "%.6g", "%.6g", "%d", "%d", "%d", "%d", "%d"]
     np.savetxt(path, cols, delimiter=",", fmt=fmt, header=(header + "\n" if header else "") + ",".join(COLUMNS))
 
 
@@ -129,7 +133,7 @@ def load_csv(path):
     out = {}
     for j, k in enumerate(COLUMNS):
         dt = float if 1 <= j <= 4 else np.int64
-        v = np.full(n, -1 if j >= 6 else 0, dt)
+        v = np.full(n, -1 if 6 <= j <= 8 else 0, dt)      # missing: 0 when the column is absent (older CSVs)
         if j < a.shape[1]:
             v[a[:, 0].astype(np.int64)] = a[:, j].astype(dt)
         out[k] = v

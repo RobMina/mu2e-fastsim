@@ -250,17 +250,42 @@ refuses clustered-only input. Two samples:
   line from its association crossing states (`ex_observations.association_rows(..., require_match=False)`, so the
   lines carry no CRV requirement) and keeps its event's pulses.
 
-`rows LINES.npz COUNTERS CONDITIONS.csv OUT.npz` makes the rows. Options: `--detector-z0-mm` (the reco geometry's
-`mu2e.detectorSystemZ0`: 24171 for extracted v04, 22935 for v05/v06); `--t0-from-pulses` (CRV-only: shifts each line's
-time by the median residual of its crossed rows, since the seed time carries the mean light-propagation delay);
-`--channel-delays` (a first pass with `--t0-window-ns` as the window gives per-channel median residuals, with a
-per-sector fallback, then the final pass uses them); `--neighbours n` (tracker lines: rows for n bars on each side of
-the crossed bar, labelled `dbar`, because the tracker's pointing at the CRV is about one bar wide and the forward
-marginalises the line displacement). The forward fits its own per-channel time offsets; the delays here only centre
-the window.
+`rows LINES.npz COUNTERS CONDITIONS.csv OUT.npz --detector-z0-mm Z0 (--delay-ns D | --delays-in DELAYS.npz)` makes
+the rows. Both frame arguments are required: `--detector-z0-mm` is the reco geometry's `mu2e.detectorSystemZ0` (24171
+for extracted v04, 22935 for v05/v06), and the export refuses when fewer than half of the lines with an eligible
+crossed row see a pulse (`check_frame`), the sign of a wrong origin or delay. Other options:
+
+- `--leave-one-out` (CRV-only; **required for efficiencies and timing fits**). The seed is built from the chosen
+  clusters' bars and timed by the EX cluster's pulses, so plain rows score the bars that made the line: `in_seed` rows
+  are self-tagged, with efficiency biased high and time residuals too narrow. Leave-one-out refits the seed without
+  each probe layer (`seed_refit`: crvline's two fits, with the along-bar point from the end-to-end pulse times instead
+  of the crvcoincs position) and keeps that layer's rows. The event selection still needs an EX cluster (and a T1
+  cluster when no tagger has one): rows with `in_seed` whose `seed_layers_other` is below the cluster's layer
+  requirement are selected by their own response, so an efficiency drops them.
+- Line time. The CRV-only seed time carries the mean light-propagation delay, so for a dump the time is always
+  profiled from the pulses. Each row's shift is the median residual of the line's crossed rows in the other sectors
+  (`t0_shift_ns`), so a row's own pulse never centres its window. Rows with fewer than `--t0-min-pulses` (3) such
+  rows are not eligible (`t0_ok`). `--t0-window-ns` defaults to 50 ns, capped at the dump's pulse window.
+- `--channel-delays` gives per-channel median residuals of a wide first pass (with a per-sector fallback),
+  cross-fitted: each half of the lines (by index parity) uses the delays of the other half, so no row's window comes
+  from its own pulse. `--delays-out` saves the whole sample's delays for `--delays-in` on another period.
+  `delay_source` records which was used. **The K2 likelihood must use the per-row `nominal_time_ns` and
+  `time_half_width_ns`**: the window is centred here, not on the model time.
+- `--neighbours n` (tracker lines) adds rows for n bars on each side of the crossed bar, labelled `dbar`: the
+  tracker's pointing at the CRV is about one bar wide, and the forward marginalises the line displacement. A neighbour
+  row has path 0 and a NaN chord.
+- Two or more first pulses in the window make a row `ambiguous`: it counts as seen (earliest pulse, `n_window` the
+  count), but it is not `eligible` for the charge and time fit.
+- Conditions and dead periods. Channels without a CRVSiPM or CRVTime entry, or with a NaN pedestal, are disabled
+  (`calibrated`). Input that spans runs is refused unless `--allow-multi-run` is given, because conditions are per
+  run. A (subrun, channel) with at least `--dead-min-rows` (20) eligible rows and no pulse is flagged `dead_period` and
+  removed from `eligible`: an FEB or channel that is off is a condition, not a response.
+- `--allow-2d` dump lines have no x line and give no rows; the export reports how many.
 
 `crvfastsim.objective.crv_conditions TABLES... --nchan N --out OUT.csv` turns `dbTool print-content` output of the
 CRVSiPM / CRVTime / CRVBadChan tables (or text payloads in the same format) into the fast chain's conditions CSV. The
 tables' channel id is Offline's `4 x CRSScintillatorBarIndex + SiPM`, the same as the forward's, so the mapping is the
 identity. `roc`, `feb`, `febch` come from a `--template` CSV, because the online channel map is not in these tables.
+A last `missing` column (bit 0: no CRVSiPM, bit 1: no CRVTime) carries the uncalibrated channels to the rows; the fast
+chain reads only the first nine columns.
 Outputs of both modules hold detector data and CRV-group constants: they are not kept here.

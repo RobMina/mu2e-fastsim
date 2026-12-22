@@ -103,3 +103,18 @@ def test_cli(tmp_path, capsys):
     with pytest.raises(ValueError, match="given twice"):
         cc.main([str(tmp_path / "sipm.txt"), str(tmp_path / "sipm.txt"), "--nchan", "5", "--out",
                  str(tmp_path / "x.csv")])
+
+
+def test_missing_column_reaches_the_rows(tmp_path):
+    from crvfastsim.objective import crv_observations as co
+    cc.write_csv(tmp_path / "c.csv", cc.build(cc.parse_tables(TEXT), nchan=5))
+    assert open(tmp_path / "c.csv").read().splitlines()[0].endswith("febch,missing")
+    np.testing.assert_array_equal(cc.load_csv(tmp_path / "c.csv")["missing"], [0, 0, 1, 2, 3])
+    status, uncal = co._load_conditions(tmp_path / "c.csv", 5)
+    np.testing.assert_array_equal(status, [0, 0, 0, 4, 0])
+    np.testing.assert_array_equal(uncal, [False, False, True, True, True])
+    # an older nine-column CSV: no missing bits, a NaN pedestal still disables the channel
+    a = np.loadtxt(tmp_path / "c.csv", delimiter=",", ndmin=2)[:, :9]
+    np.savetxt(tmp_path / "old.csv", a, delimiter=",", fmt="%.6g")
+    np.testing.assert_array_equal(cc.load_csv(tmp_path / "old.csv")["missing"], 0)
+    np.testing.assert_array_equal(co._load_conditions(tmp_path / "old.csv", 5)[1], [False, False, True, False, True])

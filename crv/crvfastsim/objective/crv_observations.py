@@ -21,6 +21,13 @@ true``): with clustered pulses only, a missed pulse is confounded with a pulse o
 refuses. Channel ids are Offline's (4 x bar index + SiPM number), the ids of the conditions tables
 (``crv_conditions``).
 
+Self-tagging: a CRV-only seed is built from the chosen clusters' bars and timed by the EX cluster's pulses, so plain
+``sipm_rows`` of those lines score the bars that made the line (``in_seed``): their efficiency is biased high and their
+time residuals too narrow. Such rows are not valid for an efficiency or a timing fit; ``leave_one_out_rows``
+(``rows --leave-one-out``) refits the seed without each probe layer and takes the line time from the other sectors.
+Channels without calibration or switched off for a period are disabled (``calibrated``, ``dead_period``), and the CLI
+takes one run per conditions CSV, so that neither reads as a miss.
+
 Outputs contain detector data: keep them private (no raw KPP numbers in public repos).
 """
 from __future__ import annotations
@@ -37,6 +44,9 @@ TAGGER = "TAG"                    # crvline slot name of the muon taggers
 PULSE_MATCH = "crvpulses_exact_sipm"
 LINE_KEYS = ("x0", "z0", "t0", "sx", "sz")
 SIGN = np.array([1., -1., 1., -1.])   # SiPMs 0, 2 read the low length-axis end (side 0), 1, 3 the high end
+T0_MIN_PULSES = 3                 # other-sector rows a line-time profile needs (t0_from_pulses)
+FRAME_MIN_SEEN = 0.5              # share of lines with an eligible crossed row that must see a pulse (check_frame)
+DEAD_MIN_ROWS = 20                # eligible rows of a (period, channel) with no pulse at all that mark it dead
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -123,49 +133,86 @@ def _check_pulses(p, nchan, n_lines):
     return line, chan
 
 
+def _group_median(v, g, n):
+    """Median and count of ``v`` per group ``g`` (integers in [0, n)); NaN where a group is empty."""
+    v, g = np.asarray(v, float), np.asarray(g).astype(np.int64)
+    cnt = np.bincount(g, minlength=n)[:n] if len(g) else np.zeros(n, np.int64)
+    med = np.full(n, np.nan)
+    if not len(v):
+        return med, cnt
+    o = np.lexsort((v, g))
+    v = v[o]
+    starts = np.r_[0, np.cumsum(cnt)[:-1]]
+    has = cnt > 0
+    med[has] = 0.5 * (v[(starts + (cnt - 1) // 2)[has]] + v[(starts + cnt // 2)[has]])
+    return med, cnt
+
+
+def _per_row(out, n):
+    return [k for k, v in out.items() if np.ndim(v) >= 1 and len(v) == n]
+
+
 def sipm_rows(geom, lines, pulses, present, status, *, detector_z0_mm, margin_mm, threshold_pe, time_window_ns,
               speed_mm_ns, delay_ns, sectors=TOP_SECTORS, allow_clustered_only=False, t0_from_pulses=False,
-              t0_window_ns=50.0, neighbours=0):
+              t0_window_ns=50.0, t0_min_pulses=T0_MIN_PULSES, neighbours=0, uncalibrated=None, delay_group=None,
+              probe=None):
     """One row per (line, crossed bar, SiPM) of the top sectors, plus with ``neighbours`` = n the rows of the n bars on
     each side of the crossed bar in the same layer (``dbar`` -n..n, 0 = crossed).
 
     ``lines``: y = 0 lines (detector frame, ``LINE_KEYS``). ``pulses``: flat arrays ``p_line`` (index into the
-    lines), ``p_channel`` (Offline channel id), ``p_pe``, ``p_time``, ``p_seq`` (sequenceIndex) and optionally
-    ``p_hit`` (crvHitIndex; -1 = unclustered). ``present`` [n_channels] bool (a SiPM exists) and ``status``
-    [n_channels] the CRVBadChan bit mask (bits 0-2 disable a channel, as the stock charge generator and
-    ``ex_observations``).
+    lines), ``p_channel`` (Offline channel id), ``p_pe``, ``p_time``, ``p_seq`` (sequenceIndex), optionally ``p_hit``
+    (crvHitIndex; -1 = unclustered) and ``p_chosen`` (the pulse is in a cluster that built the CRV-only seed).
+    ``present`` [n_channels] bool (a SiPM exists), ``status`` [n_channels] the CRVBadChan bit mask (bits 0-2 disable a
+    channel, as the stock charge generator and ``ex_observations``) and ``uncalibrated`` [n_channels] bool (no
+    CRVSiPM / CRVTime entry or a NaN pedestal: disabled as well; ``calibrated`` in the rows).
 
-    The nominal time of a SiPM is the line's time at the bar's mid-plane plus ``delay_ns`` (a scalar, or one value per
-    channel such as ``channel_delays`` of a wide-window pass: the per-channel time offsets the forward fits) plus the
-    along-bar distance
-    to that end over ``speed_mm_ns``; the pulse is the single first pulse on the exact channel within
-    ``time_window_ns`` of it with at least ``threshold_pe`` (more than one: ``ambiguous``, not eligible).
+    The nominal time of a SiPM is the line's time at the bar's mid-plane plus its delay plus the along-bar distance to
+    that end over ``speed_mm_ns``. ``delay_ns`` is a scalar, one value per channel, or one row of per-channel values
+    per line group (``delay_group`` [n_lines] picks the row; ``channel_delays`` cross-fitted on the other group). The
+    observation is the first pulse (``sequenceIndex == 0``) on the exact channel within ``time_window_ns`` of the
+    nominal time with at least ``threshold_pe``; with more than one such pulse the row is ``ambiguous`` (seen, with the
+    earliest pulse, ``n_window`` the count, and not ``eligible`` for the charge and time fit: an efficiency counts it as
+    seen). The K2 likelihood must use the per-row ``nominal_time_ns`` and ``time_half_width_ns``: the window is centred
+    here, not on the model time.
 
     ``t0_from_pulses`` (CRV-only lines, whose seed time is the EX cluster's mean pulse time and so carries the mean
-    light-propagation delay): before matching, each line's time is shifted by the median residual of the closest
-    first pulse per row within ``t0_window_ns`` (``t0_shift_ns``, from ``t0_pulses`` rows). The forward profiles the
-    line time per event anyway; this only centres the selection window on it.
+    light-propagation delay): each row's line time is shifted by the median residual of the closest first pulse (within
+    ``t0_window_ns``) of the line's crossed rows in the other sectors (``t0_shift_ns``, from ``t0_pulses`` rows), so a
+    row's own pulse never centres its window. A row with fewer than ``t0_min_pulses`` such rows has ``t0_ok`` false and
+    is not eligible.
+
+    Seed flags (from ``p_chosen``; false and 0 without it): ``in_seed``, the row's bar has a chosen first pulse of the
+    line (its position or time built the seed); ``seed_layers_other``, the layers of the row's sector other than its
+    own with a chosen first pulse. Rows with ``in_seed`` are self-tagged: use ``leave_one_out_rows`` for efficiencies.
 
     ``neighbours`` (tracker lines): the tracker's pointing at the CRV (about 60 mm) is wider than a 51 mm bar, so the
     muon's bar is often a neighbour of the predicted one; the forward marginalises the line displacement (route R) and
-    needs the observed hit pattern around the line. A neighbour row has the crossed bar's line position (its distance,
-    time and chord), ``path_mm`` 0 (no nominal chord), and its own channel and observation. Rows are unique per
-    (line, channel). The t0 profile uses the crossed bars only.
+    needs the observed hit pattern around the line. A neighbour row has the crossed bar's line position (its distance
+    and time), ``path_mm`` 0 and NaN chord (the line does not cross it), and its own channel and observation. Rows are
+    unique per (line, channel). The t0 profile uses the crossed bars only.
+
+    ``probe`` = (sector name, layer): rows of that layer only (the t0 profile still uses every sector), for
+    ``leave_one_out_rows``.
     """
-    positive = (threshold_pe, time_window_ns, speed_mm_ns, t0_window_ns)
+    positive = (threshold_pe, time_window_ns, speed_mm_ns, t0_window_ns, t0_min_pulses)
     if not np.isfinite((*positive, margin_mm, detector_z0_mm)).all() or min(positive) <= 0 or margin_mm < 0:
         raise ValueError("invalid selection or nominal response")
     nchan = 4 * geom.nbars
-    delay = np.broadcast_to(np.asarray(delay_ns, float), (nchan,)) if np.ndim(delay_ns) == 0 else np.asarray(delay_ns,
-                                                                                                          float)
-    if delay.shape != (nchan,) or not np.isfinite(delay).all():
-        raise ValueError("delay_ns must be a finite scalar or one value per geometry channel")
+    n_lines = len(np.asarray(lines["x0"]))
+    delay = np.asarray(delay_ns, float)
+    delay = np.full((1, nchan), float(delay)) if delay.ndim == 0 else (delay[None] if delay.ndim == 1 else delay)
+    if delay.ndim != 2 or delay.shape[1] != nchan or not np.isfinite(delay).all():
+        raise ValueError("delay_ns must be a finite scalar, one value per geometry channel, or one such row per group")
+    group = np.zeros(n_lines, np.int64) if delay_group is None else np.asarray(delay_group).astype(np.int64)
+    if group.shape != (n_lines,) or np.any((group < 0) | (group >= len(delay))):
+        raise ValueError("delay_group must give one delay row per line")
     present, status = np.asarray(present), np.asarray(status)
-    if present.shape != (nchan,) or present.dtype.kind != "b" or status.shape != (nchan,):
-        raise ValueError("present and status must cover all geometry channels")
+    uncal = np.zeros(nchan, bool) if uncalibrated is None else np.asarray(uncalibrated)
+    if (present.shape != (nchan,) or present.dtype.kind != "b" or status.shape != (nchan,)
+            or uncal.shape != (nchan,) or uncal.dtype.kind != "b"):
+        raise ValueError("present, status and uncalibrated must cover all geometry channels")
     if status.dtype.kind not in "iu" or np.any(status < 0):
         raise ValueError("status must contain nonnegative integer bit masks")
-    n_lines = len(np.asarray(lines["x0"]))
     pline, pchan = _check_pulses(pulses, nchan, n_lines)
     hit = np.asarray(pulses.get("p_hit", np.zeros(0)))
     if len(hit) and not (hit < 0).any() and not allow_clustered_only:
@@ -187,18 +234,18 @@ def sipm_rows(geom, lines, pulses, present, status, *, detector_z0_mm, margin_mm
     if neighbours:
         # rank of each bar along its layer's width axis, and the ordered bars of every (sector, layer)
         rank = np.full(geom.nbars, -1)
-        group = np.full(geom.nbars, -1)
+        grp = np.full(geom.nbars, -1)
         ordered = []
         for g, (isec, lay) in enumerate(sorted(set(zip(geom.sector.tolist(), geom.layer.tolist())))):
             idx = np.flatnonzero((geom.sector == isec) & (geom.layer == lay))
             idx = idx[np.argsort(geom.center[idx, geom.local_to_world[idx[0], 1]])]
-            rank[idx], group[idx] = np.arange(len(idx)), g
+            rank[idx], grp[idx] = np.arange(len(idx)), g
             ordered.append(idx)
         IL, B, D, C = [il], [bar], [dbar], [bar]
         for off in [o for k in range(1, int(neighbours) + 1) for o in (-k, k)]:
             r = rank[bar] + off
-            ok = np.array([0 <= rr < len(ordered[g]) for rr, g in zip(r, group[bar])], bool)
-            nb = np.array([ordered[g][rr] for rr, g in zip(r[ok], group[bar][ok])], np.int64)
+            ok = np.array([0 <= rr < len(ordered[g]) for rr, g in zip(r, grp[bar])], bool)
+            nb = np.array([ordered[g][rr] for rr, g in zip(r[ok], grp[bar][ok])], np.int64)
             IL.append(il[ok]), B.append(nb), D.append(np.full(len(nb), off)), C.append(bar[ok])
         il, bar, dbar, centre_bar = (np.concatenate(v) for v in (IL, B, D, C))
         order = np.lexsort((dbar, centre_bar, il))
@@ -219,18 +266,34 @@ def sipm_rows(geom, lines, pulses, present, status, *, detector_z0_mm, margin_mm
         lam = (geom.center[centre_bar, thick] - p[il, thick]) / d[il, thick]
     mid = p[il] + lam[:, None] * d[il]                    # the line at the bar's mid-plane (Mu2e frame)
     dh = half[k, thick] / np.abs(u[k, thick])
-    chord_in, chord_out = mid + dh[:, None] * u, mid - dh[:, None] * u   # upper face first (u_y > 0, muon goes down)
+    crossed = (dbar == 0)[:, None]
+    chord_in = np.where(crossed, mid + dh[:, None] * u, np.nan)   # upper face first (u_y > 0, muon goes down)
+    chord_out = np.where(crossed, mid - dh[:, None] * u, np.nan)
     t_mid = np.asarray(lines["t0"], float)[il] - mid[:, 1] * np.linalg.norm(d[il], axis=1) / C_MM_NS
     u_along = mid[k, along] - geom.center[bar, along]
     half_along = geom.halflen[bar][k, along]
 
     chan = (4 * bar[:, None] + np.arange(4)).ravel()
+    nrow = len(chan)
     rep = lambda v: np.repeat(v, 4)
     distance = (half_along[:, None] + u_along[:, None] * SIGN).ravel()
-    nominal_time = rep(t_mid) + delay[chan] + distance / speed_mm_ns
     line4 = rep(il)
+    chan_delay = delay[group[line4], chan]
+    nominal_time = rep(t_mid) + chan_delay + distance / speed_mm_ns
     dbar4 = rep(dbar)
-    enabled = present[chan] & ((status[chan] & 0b111) == 0)
+    sec4, lay4 = geom.sector[chan // 4], geom.layer[chan // 4]
+    enabled = present[chan] & ((status[chan] & 0b111) == 0) & ~uncal[chan]
+
+    # seed flags: chosen first pulses of the line on the row's bar / in the other layers of its sector
+    in_seed, seed_other = np.zeros(nrow, bool), np.zeros(nrow, np.int64)
+    if "p_chosen" in pulses:
+        cs = np.asarray(pulses["p_chosen"], bool) & (np.asarray(pulses["p_seq"]) == 0)
+        sl, sb = pline[cs], pchan[cs] // 4
+        in_seed = np.isin(line4 * geom.nbars + chan // 4, sl * geom.nbars + sb)
+        nsec, nlay = len(geom.sector_names), int(geom.layer.max()) + 1
+        lay_key = np.unique((sl * nsec + geom.sector[sb]) * nlay + geom.layer[sb])
+        n_lay = np.bincount(lay_key // nlay, minlength=n_lines * nsec)
+        seed_other = n_lay[line4 * nsec + sec4] - np.isin((line4 * nsec + sec4) * nlay + lay4, lay_key)
 
     pp, pt = np.asarray(pulses["p_pe"], float), np.asarray(pulses["p_time"], float)
     cand = np.flatnonzero((np.asarray(pulses["p_seq"]) == 0) & np.isfinite(pp) & np.isfinite(pt) & (pp >= threshold_pe))
@@ -238,57 +301,150 @@ def sipm_rows(geom, lines, pulses, present, status, *, detector_z0_mm, margin_mm
     key_r = line4 * nchan + chan
     order_r = np.argsort(key_r, kind="stable")
     key_p = pline[cand] * nchan + pchan[cand]
-    pos = np.clip(np.searchsorted(key_r[order_r], key_p), 0, max(len(key_r) - 1, 0))
-    row_p = np.where((len(key_r) > 0) & (key_r[order_r][pos] == key_p), order_r[pos], -1) if len(key_r) else \
-        np.full(len(cand), -1)
+    if nrow:
+        pos = np.clip(np.searchsorted(key_r[order_r], key_p), 0, nrow - 1)
+        row_p = np.where(key_r[order_r][pos] == key_p, order_r[pos], -1)
+    else:
+        row_p = np.full(len(cand), -1)
     on = row_p >= 0
     cand, row_p = cand[on], row_p[on]
     on = enabled[row_p]
     cand, row_p = cand[on], row_p[on]
 
-    t0_shift = np.zeros(n_lines)
-    n_t0 = np.zeros(n_lines, np.int64)
+    t0_shift, n_t0, t0_ok = np.zeros(nrow), np.zeros(nrow, np.int64), np.ones(nrow, bool)
     if t0_from_pulses:
-        # per line: the median residual of the closest first pulse per row within t0_window_ns (a profile of the
-        # line time, as the forward profiles it; the seed time of CRV-only lines carries the mean propagation delay)
+        # the closest first pulse of every crossed row within t0_window_ns; a row's shift is the median of those of
+        # the line's rows in other sectors (a profile of the line time that never uses the row's own sector)
         r = pt[cand] - nominal_time[row_p]
         w = (np.abs(r) <= t0_window_ns) & (dbar4[row_p] == 0)
         rr, rowr = r[w], row_p[w]
         o = np.lexsort((np.abs(rr), rowr))
         first = np.r_[True, rowr[o][1:] != rowr[o][:-1]] if len(o) else np.zeros(0, bool)
-        rr, ln = rr[o][first], line4[rowr[o][first]]
-        o = np.lexsort((rr, ln))
-        rr, ln = rr[o], ln[o]
-        n_t0 = np.bincount(ln, minlength=n_lines)
-        starts = np.r_[0, np.cumsum(n_t0)[:-1]]
-        has = n_t0 > 0
-        lo_i, hi_i = starts + (n_t0 - 1) // 2, starts + n_t0 // 2
-        t0_shift[has] = 0.5 * (rr[lo_i[has]] + rr[hi_i[has]])
-        nominal_time = nominal_time + t0_shift[line4]
-        t_mid = t_mid + t0_shift[il]
+        rr, rowr = rr[o][first], rowr[o][first]
+        for s in np.unique(sec4):
+            m = sec4[rowr] != s
+            med, cnt = _group_median(rr[m], line4[rowr[m]], n_lines)
+            rs = sec4 == s
+            t0_shift[rs], n_t0[rs] = med[line4[rs]], cnt[line4[rs]]
+        t0_ok = n_t0 >= t0_min_pulses
+        t0_shift = np.where(t0_ok, t0_shift, 0.0)
+        nominal_time = nominal_time + t0_shift
+        enabled &= t0_ok
+        on = enabled[row_p]
+        cand, row_p = cand[on], row_p[on]
 
     near = np.abs(pt[cand] - nominal_time[row_p]) <= time_window_ns
-    nnear = np.bincount(row_p[near], minlength=len(chan))
-    single = near & (nnear[row_p] == 1)
-    pe, tm = np.full(len(chan), np.nan), np.full(len(chan), np.nan)
-    pe[row_p[single]], tm[row_p[single]] = pp[cand[single]], pt[cand[single]]
-    ambiguous = nnear > 1
+    ci, ri = cand[near], row_p[near]
+    n_window = np.bincount(ri, minlength=nrow)
+    o = np.lexsort((pt[ci], ri))
+    first = np.r_[True, ri[o][1:] != ri[o][:-1]] if len(o) else np.zeros(0, bool)
+    pe, tm = np.full(nrow, np.nan), np.full(nrow, np.nan)
+    pe[ri[o][first]], tm[ri[o][first]] = pp[ci[o][first]], pt[ci[o][first]]
+    ambiguous = n_window > 1
     names = np.asarray(geom.sector_names)
-    return dict(line=line4, channel=chan, sector=names[geom.sector[chan // 4]], layer=geom.layer[chan // 4],
-                present=present[chan], status=status[chan], eligible=enabled & ~ambiguous, ambiguous=ambiguous,
-                seen=np.isfinite(pe), dbar=dbar4, path_mm=rep(np.where(dbar == 0, 2 * dh, 0.0)), distance_mm=distance,
-                track_time_ns=rep(t_mid),
-                threshold_pe=np.full(len(chan), float(threshold_pe)), nominal_time_ns=nominal_time,
-                time_half_width_ns=np.full(len(chan), float(time_window_ns)), pe=pe, time_ns=tm,
-                chord_in_mm=np.repeat(chord_in, 4, axis=0), chord_out_mm=np.repeat(chord_out, 4, axis=0),
-                t0_shift_ns=t0_shift[line4], t0_pulses=n_t0[line4], pulse_match=np.array(PULSE_MATCH))
+    out = dict(line=line4, channel=chan, sector=names[sec4], layer=lay4, present=present[chan], status=status[chan],
+               calibrated=~uncal[chan], eligible=enabled & ~ambiguous, ambiguous=ambiguous, n_window=n_window,
+               seen=np.isfinite(pe), dbar=dbar4, path_mm=rep(np.where(dbar == 0, 2 * dh, 0.0)), distance_mm=distance,
+               track_time_ns=rep(t_mid) + t0_shift, threshold_pe=np.full(nrow, float(threshold_pe)),
+               nominal_time_ns=nominal_time, time_half_width_ns=np.full(nrow, float(time_window_ns)), pe=pe,
+               time_ns=tm, chord_in_mm=np.repeat(chord_in, 4, axis=0), chord_out_mm=np.repeat(chord_out, 4, axis=0),
+               channel_delay_ns=chan_delay, t0_shift_ns=t0_shift, t0_pulses=n_t0, t0_ok=t0_ok, in_seed=in_seed,
+               seed_layers_other=seed_other, pulse_match=np.array(PULSE_MATCH))
+    if probe is not None:
+        sel = (out["sector"] == probe[0]) & (lay4 == probe[1])
+        for key in _per_row(out, nrow):
+            out[key] = out[key][sel]
+    return out
 
 
-def channel_delays(rows, nchan, base_delay_ns=0.0, min_seen=20, by_sector=True):
+def seed_refit(geom, lines, pulses, *, detector_z0_mm, exclude=None):
+    """The CRV-only seed refitted from the dump's chosen first pulses (``p_chosen``), without those of ``exclude`` =
+    (sector name, layer): ``crvline``'s two weighted fits in y, z from the bars stacked in z (EX/T2; every layer of a
+    module total weight 1/SIG_STACK^2, shared by PE) and x from the bars stacked in x (T1/taggers) plus one along-bar
+    point per z-stacked module read at both ends (x = bar centre + V_FIBER (t_side0 - t_side1) / 2, PE-weighted,
+    weight 1/SIG_LONG^2: crvline takes this point from the crvcoincs position instead). The time at Y_REF is the input
+    line's (``sipm_rows`` re-centres it with ``t0_from_pulses``). A fit without two distinct heights, or an x fit
+    without an x-stacked bar, gives NaN (the line has no rows)."""
+    from . import crvline as CL
+
+    n = len(np.asarray(lines["x0"]))
+    pline, pchan = _check_pulses(pulses, 4 * geom.nbars, n)
+    pe, t = np.asarray(pulses["p_pe"], float), np.asarray(pulses["p_time"], float)
+    m = np.asarray(pulses["p_chosen"], bool) & (np.asarray(pulses["p_seq"]) == 0) & np.isfinite(pe) & (pe > 0) \
+        & np.isfinite(t)
+    bar = pchan // 4
+    if exclude is not None:
+        names = np.asarray(geom.sector_names)
+        m &= ~((names[geom.sector[bar]] == exclude[0]) & (geom.layer[bar] == exclude[1]))
+    line, ch, bar, pe, t = pline[m], pchan[m], bar[m], pe[m], t[m]
+    c = geom.center[bar]
+    xd, yd, zd = c[:, 0] - DET_X_OFFSET, c[:, 1], c[:, 2] - detector_z0_mm
+    nsec, nmod, nlay = len(geom.sector_names), int(geom.module.max()) + 1, int(geom.layer.max()) + 1
+    mkey = (line * nsec + geom.sector[bar]) * nmod + geom.module[bar]
+    _, inv = np.unique(mkey * nlay + geom.layer[bar], return_inverse=True)
+    w = pe / np.bincount(inv, pe)[inv] / CL.SIG_STACK ** 2
+    width, length = geom.local_to_world[bar, 1], geom.local_to_world[bar, 2]
+    zs, xs = width == 2, width == 0
+    az, bz, _, _, okz = CL._wls(line[zs], yd[zs], zd[zs], w[zs], n)
+    zl = zs & (length == 0)
+    k = mkey[zl] * 2 + ch[zl] % 2
+    uk, inv = np.unique(k, return_inverse=True)
+    W = np.bincount(inv, pe[zl])
+    T, Y, X = (np.bincount(inv, pe[zl] * v[zl]) / W for v in (t, yd, xd))
+    kk, ss = uk // 2, uk % 2
+    both = np.flatnonzero((kk[1:] == kk[:-1]) & (ss[:-1] == 0) & (ss[1:] == 1))
+    lx = 0.5 * (X[both] + X[both + 1]) + CL.V_FIBER * (T[both] - T[both + 1]) / 2.0
+    ly, le = 0.5 * (Y[both] + Y[both + 1]), kk[both] // nmod // nsec
+    ax, bx, _, _, okx = CL._wls(np.concatenate([line[xs], le]), np.concatenate([yd[xs], ly]),
+                                np.concatenate([xd[xs], lx]),
+                                np.concatenate([w[xs], np.full(len(le), 1.0 / CL.SIG_LONG ** 2)]), n)
+    okx &= np.bincount(line[xs], minlength=n) > 0
+    _, _, t_ref = line_at_y(lines, CL.Y_REF)
+    nan = np.nan
+    return lines_to_y0(np.where(okx, ax, nan), np.where(okz, az, nan), t_ref, np.where(okx, bx, nan),
+                       np.where(okz, bz, nan), CL.Y_REF)
+
+
+def leave_one_out_rows(geom, lines, pulses, present, status, *, detector_z0_mm, sectors=TOP_SECTORS, **kw):
+    """Rows of CRV-only lines without self-tagging: for every probe layer of ``sectors``, the seed is refitted without
+    the probe layer's chosen pulses (``seed_refit``) and the line time is profiled from the other sectors
+    (``sipm_rows`` with ``t0_from_pulses``); the probe layer's rows of that line are kept. The rows of all probe
+    layers together, sorted by (line, channel), with ``leave_one_out`` true.
+
+    The event selection still needs a cluster in EX (and in T1 when there is no tagger cluster): a row whose sector's
+    cluster could not have formed without the probe layer (``in_seed`` and ``seed_layers_other`` below the cluster's
+    layer requirement) is selected by its own response; an efficiency keeps the other rows."""
+    if "p_chosen" not in pulses:
+        raise ValueError("leave-one-out rows need p_chosen (a CRV-only dump)")
+    kw = dict(kw, t0_from_pulses=True)
+    names = list(geom.sector_names)
+    parts = []
+    for s in sectors:
+        if s not in names:
+            continue
+        for lay in np.unique(geom.layer[geom.sector == names.index(s)]):
+            L = seed_refit(geom, lines, pulses, detector_z0_mm=detector_z0_mm, exclude=(s, int(lay)))
+            parts.append(sipm_rows(geom, L, pulses, present, status, detector_z0_mm=detector_z0_mm, sectors=sectors,
+                                   probe=(s, int(lay)), **kw))
+    if not parts:
+        raise ValueError("no probe sector in the geometry")
+    keys = _per_row(parts[0], len(parts[0]["line"]))
+    out = {k: (np.concatenate([q[k] for q in parts]) if k in keys else parts[0][k]) for k in parts[0]}
+    o = np.lexsort((out["channel"], out["line"]))
+    for k in keys:
+        out[k] = out[k][o]
+    out["leave_one_out"] = np.bool_(True)
+    return out
+
+
+def channel_delays(rows, nchan, base_delay_ns=0.0, min_seen=20, by_sector=True, use=None):
     """Per-channel delays for ``sipm_rows``: ``base_delay_ns`` plus the median time residual of the seen eligible rows
-    of each channel. A channel with fewer than ``min_seen`` such rows gets the median of its sector (``by_sector``;
-    sectors with fewer than ``min_seen`` rows, and channels never in a row, get the median over all channels)."""
+    (restricted to ``use`` when given, e.g. the other half of the lines for a cross-fit) of each channel. A channel with
+    fewer than ``min_seen`` such rows gets the median of its sector (``by_sector``; sectors with fewer than
+    ``min_seen`` rows, and channels never in a row, get the median over all channels)."""
     m = np.asarray(rows["seen"]) & np.asarray(rows["eligible"])
+    if use is not None:
+        m &= np.asarray(use, bool)
     ch = np.asarray(rows["channel"])[m]
     r = (np.asarray(rows["time_ns"]) - np.asarray(rows["nominal_time_ns"]))[m]
     base = np.broadcast_to(np.asarray(base_delay_ns, float), (nchan,)).copy()
@@ -302,13 +458,42 @@ def channel_delays(rows, nchan, base_delay_ns=0.0, min_seen=20, by_sector=True):
             rs = r[sec == s]
             if len(rs) >= min_seen:
                 med[np.unique(np.asarray(rows["channel"])[sec_all == s])] = np.median(rs)
-    o = np.lexsort((r, ch))
-    ch, r = ch[o], r[o]
-    n = np.bincount(ch, minlength=nchan)
-    starts = np.r_[0, np.cumsum(n)[:-1]]
+    own, n = _group_median(r, ch, nchan)
     ok = n >= min_seen
-    med[ok] = 0.5 * (r[(starts + (n - 1) // 2)[ok]] + r[(starts + n // 2)[ok]])
+    med[ok] = own[ok]
     return base + med
+
+
+def check_frame(rows, n_lines, min_share=FRAME_MIN_SEEN):
+    """Share of the lines with an eligible crossed row that have a seen eligible row; refuses below ``min_share``
+    (a detector frame origin or a delay that does not match the data turns every row into a miss)."""
+    if not n_lines:
+        return np.nan
+    line = np.asarray(rows["line"])
+    crossed = np.asarray(rows["eligible"]) & (np.asarray(rows["dbar"]) == 0)
+    want = np.unique(line[crossed])
+    if not len(want):
+        raise ValueError(f"none of {n_lines} lines has an eligible crossed row: check detector_z0_mm (the reco "
+                         "geometry's detector frame origin), the delay and the t0 window")
+    share = float(np.isin(want, line[np.asarray(rows["seen"]) & np.asarray(rows["eligible"])]).mean())
+    if share < min_share:
+        raise ValueError(f"only {share:.0%} of the lines with an eligible crossed row have a seen row: "
+                         "detector_z0_mm (the reco geometry's detector frame origin) or the delay does not match")
+    return share
+
+
+def flag_dead_periods(rows, period, min_rows=DEAD_MIN_ROWS):
+    """Marks ``dead_period`` the rows of every (``period``, channel) with at least ``min_rows`` eligible rows and no
+    pulse at all (a channel or FEB off for that period: conditions, not response) and removes them from
+    ``eligible``. ``period`` [n_rows] is an integer label, such as the subrun. Returns the number of such groups."""
+    key = np.asarray(period).astype(np.int64) * (int(np.max(rows["channel"], initial=0)) + 1) + rows["channel"]
+    _, inv = np.unique(key, return_inverse=True)
+    n_el = np.bincount(inv, np.asarray(rows["eligible"], float))
+    n_seen = np.bincount(inv, np.asarray(rows["seen"], float))
+    dead = (n_el >= min_rows) & (n_seen == 0)
+    rows["dead_period"] = dead[inv]
+    rows["eligible"] = np.asarray(rows["eligible"]) & ~rows["dead_period"]
+    return int(dead.sum())
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -335,7 +520,8 @@ def crvonly_dump(tree, *, window_ns=40.0, require_3d=True, chunk=50_000, entry_s
     cluster's first pulses; ``t_coinc_ex`` is the crvcoincs time, about 40 ns earlier), the line fit quality, run /
     subrun / event. Per pulse of a kept event: every top-sector and tagger pulse within ``window_ns`` of the EX cluster
     time (first and later pulses, clustered or not; the rows use the first ones), with its channel, PE, time,
-    sequenceIndex, crvHitIndex and whether it is in a chosen line cluster."""
+    sequenceIndex, crvHitIndex and whether it is in a chosen line cluster (``p_chosen``: the seed's own pulses, for
+    ``in_seed`` and ``leave_one_out_rows``). The rows' t0 window must not exceed ``window_ns``."""
     import awkward as ak
 
     from . import bars as G
@@ -414,11 +600,22 @@ def crvonly_dump(tree, *, window_ns=40.0, require_3d=True, chunk=50_000, entry_s
 # CLI
 
 def _load_conditions(path, nchan):
+    """Status bit masks and the uncalibrated mask (a ``missing`` CRVSiPM / CRVTime entry or a NaN pedestal) of the
+    geometry's channels from a ``crv_conditions`` CSV."""
     from .crv_conditions import load_csv
     c = load_csv(path)
     if len(c["status"]) < nchan:
         raise ValueError("conditions CSV must cover all geometry channels")
-    return c["status"][:nchan].astype(np.int64)
+    uncal = ((c["missing"][:nchan] & 0b11) != 0) | ~np.isfinite(c["pedestal"][:nchan])
+    return c["status"][:nchan].astype(np.int64), uncal
+
+
+def _load_delays(path, nchan):
+    z = np.load(path)
+    d = np.asarray(z["channel_delay_ns"], float)
+    if d.shape != (nchan,):
+        raise ValueError(f"{path}: channel_delay_ns must have one value per geometry channel ({nchan})")
+    return d
 
 
 def main(argv=None):
@@ -428,7 +625,7 @@ def main(argv=None):
     d.add_argument("ntuple")
     d.add_argument("out", help="output NPZ (detector data: keep private)")
     d.add_argument("--window-ns", type=float, default=40.0)
-    d.add_argument("--allow-2d", action="store_true", help="keep z-only lines (no T1/tagger x line)")
+    d.add_argument("--allow-2d", action="store_true", help="keep z-only lines (no T1/tagger x line; they give no rows)")
     d.add_argument("--entry-stop", type=int, default=None)
     t = sub.add_parser("trkdump", help="tracker lines + their events' pulses of one EventNtuple (TrkCrvMatch)")
     t.add_argument("ntuple")
@@ -438,18 +635,34 @@ def main(argv=None):
     r = sub.add_parser("rows", help="per-SiPM rows from a crvonly dump or a tracker-line NPZ")
     r.add_argument("lines", help="NPZ with LINE_KEYS and p_* pulse arrays (dump or trkdump)")
     r.add_argument("counters", help="extracted_v04 counters file")
-    r.add_argument("conditions", help="per-channel conditions CSV (crv_conditions; status column)")
+    r.add_argument("conditions", help="per-channel conditions CSV of the input's run (crv_conditions)")
     r.add_argument("out")
-    r.add_argument("--detector-z0-mm", type=float, default=DET_Z0_NOMINAL)
+    r.add_argument("--detector-z0-mm", type=float, required=True,
+                   help="the reco geometry's mu2e.detectorSystemZ0 (24171 extracted v04, 22935 v05/v06)")
+    dl = r.add_mutually_exclusive_group(required=True)
+    dl.add_argument("--delay-ns", type=float, help="one delay for every channel (base of --channel-delays)")
+    dl.add_argument("--delays-in", help="NPZ with channel_delay_ns per channel, from another sample (--delays-out)")
+    r.add_argument("--channel-delays", action="store_true",
+                   help="per-channel delays from a wide first pass, cross-fitted: each half of the lines (by index "
+                        "parity) uses the delays of the other half")
+    r.add_argument("--delays-out", help="write the delays of the whole sample's wide pass (for --delays-in)")
+    r.add_argument("--leave-one-out", action="store_true",
+                   help="CRV-only: refit the seed without each probe layer, line time from the other sectors")
     r.add_argument("--allow-clustered-only", action="store_true")
-    r.add_argument("--t0-from-pulses", action="store_true", help="profile each line's time from its pulses (CRV-only)")
-    r.add_argument("--t0-window-ns", type=float, default=50.0)
+    r.add_argument("--allow-multi-run", action="store_true",
+                   help="accept input spanning runs (the conditions CSV must hold for all of them)")
+    r.add_argument("--t0-from-pulses", action="store_true",
+                   help="profile each row's line time from the other sectors' pulses (on for CRV-only dumps)")
+    r.add_argument("--t0-window-ns", type=float, default=None,
+                   help="t0 profile and wide-pass window (default 50, at most the dump window)")
+    r.add_argument("--t0-min-pulses", type=int, default=T0_MIN_PULSES)
     r.add_argument("--neighbours", type=int, default=0,
                    help="rows for n bars each side of a crossed bar (tracker lines)")
-    r.add_argument("--channel-delays", action="store_true",
-                   help="first pass with --t0-window-ns as the window, per-channel delays from it, then the export")
+    r.add_argument("--dead-min-rows", type=int, default=DEAD_MIN_ROWS,
+                   help="flag (subrun, channel) with this many eligible rows and no pulse (0: off)")
+    r.add_argument("--min-frame-share", type=float, default=FRAME_MIN_SEEN)
     for knob, default in (("margin-mm", 2.0), ("threshold-pe", 5.0), ("time-window-ns", 10.0),
-                          ("speed-mm-ns", 140.0), ("delay-ns", 0.0)):
+                          ("speed-mm-ns", 140.0)):
         r.add_argument(f"--{knob}", type=float, default=default)
     args = parser.parse_args(argv)
     if args.cmd == "dump":
@@ -472,26 +685,66 @@ def main(argv=None):
         print(f"wrote {args.out}: {len(out['x0'])} lines from {int(out['n_events'])} events, {len(out['p_line'])} "
               f"pulses ({int(out['n_unclustered'])} unclustered)")
         return
+    nchan = 4 * geom.nbars
     with open(counters) as stream:
         present = readout.sensor_mask(geom, geometry.parse_simpleconfig(stream.read()))
-    status = _load_conditions(args.conditions, 4 * geom.nbars)
+    status, uncal = _load_conditions(args.conditions, nchan)
     z = dict(np.load(args.lines))
+    n_lines = len(z["x0"])
+    is_dump = "t_ex" in z
+    if args.leave_one_out and "p_chosen" not in z:
+        raise SystemExit("--leave-one-out needs a CRV-only dump (p_chosen)")
+    t0 = args.t0_from_pulses or is_dump or args.leave_one_out
+    if t0 and not args.t0_from_pulses:
+        print("# CRV-only dump: line time profiled from the pulses (the seed time carries the mean propagation delay)")
+    dump_window = float(z["window_ns"]) if "window_ns" in z else None
+    t0w = args.t0_window_ns if args.t0_window_ns is not None else min(50.0, dump_window or 50.0)
+    if dump_window is not None and t0w > dump_window:
+        raise SystemExit(f"--t0-window-ns {t0w} is wider than the dump's pulse window {dump_window}")
+    runs = np.unique(z["run"]) if "run" in z else np.zeros(0)
+    if len(runs) > 1 and not args.allow_multi_run:
+        raise SystemExit(f"input spans runs {runs.tolist()}: give one run per conditions CSV (or --allow-multi-run)")
+    n_nox = int((~np.isfinite(z["x0"]) | ~np.isfinite(z["sx"])).sum())
+    if n_nox:
+        print(f"# {n_nox} lines without an x line (--allow-2d dumps) give no rows")
     kw = dict(detector_z0_mm=args.detector_z0_mm, margin_mm=args.margin_mm, threshold_pe=args.threshold_pe,
-              speed_mm_ns=args.speed_mm_ns, allow_clustered_only=args.allow_clustered_only,
-              t0_from_pulses=args.t0_from_pulses, t0_window_ns=args.t0_window_ns, neighbours=args.neighbours)
+              speed_mm_ns=args.speed_mm_ns, allow_clustered_only=args.allow_clustered_only, t0_from_pulses=t0,
+              t0_window_ns=t0w, t0_min_pulses=args.t0_min_pulses, neighbours=args.neighbours, uncalibrated=uncal)
     lines = {k: z[k] for k in LINE_KEYS}
-    delay = args.delay_ns
-    if args.channel_delays:
-        wide = sipm_rows(geom, lines, z, present, status, time_window_ns=args.t0_window_ns, delay_ns=delay, **kw)
-        delay = channel_delays(wide, 4 * geom.nbars, delay)
-    rows = sipm_rows(geom, lines, z, present, status, time_window_ns=args.time_window_ns, delay_ns=delay, **kw)
-    rows["channel_delay_ns"] = np.broadcast_to(np.asarray(delay, float), (4 * geom.nbars,))[rows["channel"]]
+    group = None
+    if args.delays_in:
+        delay, source = _load_delays(args.delays_in, nchan), "file"
+    else:
+        delay, source = args.delay_ns, "scalar"
+    if args.channel_delays or args.delays_out:
+        wide = sipm_rows(geom, lines, z, present, status, time_window_ns=t0w, delay_ns=delay, **kw)
+        check_frame(wide, n_lines, args.min_frame_share)
+        if args.delays_out:
+            np.savez(args.delays_out, channel_delay_ns=channel_delays(wide, nchan, delay),
+                     run=runs, n_lines=np.int64(n_lines))
+        if args.channel_delays:
+            fold = np.arange(n_lines) % 2
+            delay = np.stack([channel_delays(wide, nchan, delay, use=fold[wide["line"]] != f) for f in (0, 1)])
+            group, source = fold, f"crossfit({source})"
+    make = leave_one_out_rows if args.leave_one_out else sipm_rows
+    rows = make(geom, lines, z, present, status, time_window_ns=args.time_window_ns, delay_ns=delay,
+                delay_group=group, **kw)
+    share = check_frame(rows, n_lines, args.min_frame_share)
     for k in ("run", "subrun", "event"):
         if k in z:
             rows[k] = z[k][rows["line"]]
+    n_dead = 0
+    if args.dead_min_rows > 0:
+        period = rows["subrun"] if "subrun" in rows else np.zeros(len(rows["line"]), np.int64)
+        n_dead = flag_dead_periods(rows, period, args.dead_min_rows)
+    rows["delay_source"] = np.array(source)
+    rows["frame_share"] = np.float64(share)
+    rows["leave_one_out"] = np.bool_(args.leave_one_out)
     np.savez_compressed(args.out, **rows)
     print(f"wrote {args.out}: {len(rows['channel'])} sensor rows, {int(rows['eligible'].sum())} eligible, "
-          f"{int(rows['seen'].sum())} seen, {int(rows['ambiguous'].sum())} ambiguous")
+          f"{int(rows['seen'].sum())} seen, {int(rows['ambiguous'].sum())} ambiguous, {int(rows['in_seed'].sum())} "
+          f"in the seed, {int((~rows['calibrated']).sum())} uncalibrated, {n_dead} dead (subrun, channel); "
+          f"delays {source}; frame share {share:.2f}")
 
 
 if __name__ == "__main__":

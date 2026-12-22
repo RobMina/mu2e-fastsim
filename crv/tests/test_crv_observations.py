@@ -118,8 +118,8 @@ def test_sipm_rows_seen_miss_ambiguous(dtype):
     pulses = _pulses([
         (0, 8, 10.0, nom[0] + 0.5, 0, 0),        # seen
         (0, 9, 3.0, nom[1], 0, 0),               # below threshold: miss
-        (0, 10, 10.0, nom[2] - 1.0, 0, 0),       # two in the window: ambiguous
-        (0, 10, 10.0, nom[2] + 1.0, 0, -1),
+        (0, 10, 10.0, nom[2] + 1.0, 0, -1),      # two in the window: ambiguous (seen, the earliest kept)
+        (0, 10, 11.0, nom[2] - 1.0, 0, 0),
         (0, 11, 10.0, nom[3] + 30.0, 0, -1),     # out of the window: miss
         (0, 11, 10.0, nom[3], 1, -1),            # a later pulse: not used
         (0, 20, 12.0, nom[4], 0, -1),            # T1, unclustered: seen
@@ -128,9 +128,15 @@ def test_sipm_rows_seen_miss_ambiguous(dtype):
     r = co.sipm_rows(geom, _line(dtype), pulses, present, status, **KW)
     np.testing.assert_array_equal(r["channel"], [8, 9, 10, 11, 20, 21, 22, 23])
     np.testing.assert_array_equal(r["sector"], ["EX"] * 4 + ["T1"] * 4)
-    np.testing.assert_array_equal(r["seen"], [1, 0, 0, 0, 1, 0, 0, 0])
+    np.testing.assert_array_equal(r["seen"], [1, 0, 1, 0, 1, 0, 0, 0])
     np.testing.assert_array_equal(r["ambiguous"], [0, 0, 1, 0, 0, 0, 0, 0])
+    np.testing.assert_array_equal(r["n_window"], [1, 0, 2, 0, 1, 0, 0, 0])
     np.testing.assert_array_equal(r["eligible"], ~r["ambiguous"])
+    assert r["pe"][2] == 11.0 and r["time_ns"][2] == float(pulses["p_time"][3])
+    np.testing.assert_array_equal(r["calibrated"], True)
+    np.testing.assert_array_equal(r["in_seed"], False)
+    np.testing.assert_array_equal(r["t0_ok"], True)
+    np.testing.assert_allclose(r["channel_delay_ns"], 5.0)
     np.testing.assert_array_equal(r["dbar"], 0)
     tol = dict(rtol=1e-6) if dtype == np.float32 else dict(rtol=1e-12)
     np.testing.assert_allclose(r["nominal_time_ns"], nom, **tol)
@@ -143,21 +149,51 @@ def test_sipm_rows_seen_miss_ambiguous(dtype):
     assert str(r["pulse_match"]) == co.PULSE_MATCH
 
 
-def test_sipm_rows_status_present_and_frame():
+def test_sipm_rows_status_present_uncalibrated():
     geom = _geometry()
     present, status = _masks(geom)
     present[10] = False
     status[9] = 0b100
     status[11] = 0b1000          # bit 3 does not disable a channel
+    uncal = np.zeros(24, bool)
+    uncal[8] = True              # no CRVSiPM / CRVTime entry
     nom = _nominal()
-    pulses = _pulses([(0, 9, 10.0, nom[1], 0, -1)], np.float64)
+    pulses = _pulses([(0, 9, 10.0, nom[1], 0, -1), (0, 8, 10.0, nom[0], 0, -1)], np.float64)
+    r = co.sipm_rows(geom, _line(np.float64), pulses, present, status, uncalibrated=uncal, **KW)
+    np.testing.assert_array_equal(r["eligible"][:4], [False, False, False, True])
+    np.testing.assert_array_equal(r["calibrated"][:4], [False, True, True, True])
+    assert not r["seen"][:2].any()                # a disabled channel is never matched
+
+
+def test_frame_check_refuses_wrong_origin_and_delay():
+    geom = _geometry()
+    present, status = _masks(geom)
+    nom = _nominal()
+    pulses = _pulses([(0, c, 10.0, nom[i], 0, -1) for i, c in enumerate([8, 9, 10, 11, 20, 21, 22, 23])],
+                     np.float64)
     r = co.sipm_rows(geom, _line(np.float64), pulses, present, status, **KW)
-    np.testing.assert_array_equal(r["eligible"][:4], [True, False, False, True])
-    assert not r["seen"][1]                       # a disabled channel is never matched
-    # the same line in a frame with another detector z0
+    assert co.check_frame(r, 1) == 1.0
+    # a v04-frame line read with the v05/v06 origin moves 1236 mm in z: off the layer, no crossed row
+    r2 = co.sipm_rows(geom, _line(np.float64), pulses, present, status, **dict(KW, detector_z0_mm=22935.0))
+    assert not (r2["sector"] == "EX").any()
     r2 = co.sipm_rows(geom, _line(np.float64, z0=Z0 - 22935.0), pulses, present, status,
                       **dict(KW, detector_z0_mm=22935.0))
-    np.testing.assert_array_equal(r2["channel"], r["channel"])
+    np.testing.assert_array_equal(r2["channel"], r["channel"])   # the line's own frame: the same bars
+    r3 = co.sipm_rows(geom, _line(np.float64, z0=1236.0), pulses, present, status, **KW)
+    with pytest.raises(ValueError, match="detector_z0_mm"):
+        co.check_frame(r3, 1)
+    # a wrong delay turns every row into a miss
+    r4 = co.sipm_rows(geom, _line(np.float64), pulses, present, status, **dict(KW, delay_ns=40.0))
+    with pytest.raises(ValueError, match="only 0%"):
+        co.check_frame(r4, 1)
+    assert np.isnan(co.check_frame(r4, 0))
+
+
+def test_rows_cli_requires_frame_and_delay():
+    with pytest.raises(SystemExit):
+        co.main(["rows", "l.npz", "c.txt", "k.csv", "o.npz", "--delay-ns", "0"])
+    with pytest.raises(SystemExit):
+        co.main(["rows", "l.npz", "c.txt", "k.csv", "o.npz", "--detector-z0-mm", "24171"])
 
 
 def test_sipm_rows_refuses_clustered_only_and_bad_inputs():
@@ -176,6 +212,9 @@ def test_sipm_rows_refuses_clustered_only_and_bad_inputs():
                      **KW)
     with pytest.raises(ValueError, match="invalid selection"):
         co.sipm_rows(geom, _line(np.float64), pulses, present, status, **dict(KW, threshold_pe=0.0))
+    with pytest.raises(ValueError, match="delay_group"):
+        co.sipm_rows(geom, _line(np.float64), pulses, present, status, allow_clustered_only=True,
+                     delay_group=np.array([1]), **KW)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -188,6 +227,7 @@ def test_sipm_rows_neighbours(dtype):
     np.testing.assert_array_equal(r["channel"], [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 20, 21, 22, 23])
     np.testing.assert_array_equal(r["dbar"], [-1] * 4 + [0] * 4 + [1] * 4 + [0] * 4)
     np.testing.assert_array_equal(r["path_mm"] > 0, r["dbar"] == 0)
+    np.testing.assert_array_equal(np.isfinite(r["chord_in_mm"]).all(1), r["dbar"] == 0)   # no chord off the line
     np.testing.assert_array_equal(r["seen"], np.arange(16) == 0)
     tol = dict(rtol=1e-6) if dtype == np.float32 else dict(rtol=1e-12)
     np.testing.assert_allclose(r["nominal_time_ns"][:4], nom[:4], **tol)   # the crossed bar's line position
@@ -206,12 +246,37 @@ def test_sipm_rows_t0_from_pulses(dtype):
     late = _line(dtype, t0=65.0)                                          # the seed time is 15 ns late
     r = co.sipm_rows(geom, late, pulses, present, status, **KW)
     assert not r["seen"].any()
-    r = co.sipm_rows(geom, late, pulses, present, status, t0_from_pulses=True, t0_window_ns=50.0, **KW)
+    # each row's line time from the other sector: EX rows from the T1 pulse, T1 rows from the two EX pulses
+    r = co.sipm_rows(geom, late, pulses, present, status, t0_from_pulses=True, t0_window_ns=50.0, t0_min_pulses=1,
+                     **KW)
     tol = dict(atol=1e-4) if dtype == np.float32 else dict(atol=1e-9)
     np.testing.assert_allclose(r["t0_shift_ns"], -15.0, **tol)
-    np.testing.assert_array_equal(r["t0_pulses"], 3)
+    np.testing.assert_array_equal(r["t0_pulses"], [1] * 4 + [2] * 4)
     np.testing.assert_array_equal(r["seen"], [1, 1, 0, 0, 1, 0, 0, 0])
     np.testing.assert_allclose(r["nominal_time_ns"], nom, **tol)
+    # with the default minimum (3 other-sector rows) no row has a profiled time: none eligible, none matched
+    r = co.sipm_rows(geom, late, pulses, present, status, t0_from_pulses=True, **KW)
+    assert not r["t0_ok"].any() and not r["eligible"].any() and not r["seen"].any()
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_t0_profile_never_uses_the_rows_own_pulse(dtype):
+    geom = _geometry()
+    present, status = _masks(geom)
+    nom = _nominal()
+    # every pulse on time except EX channel 8, 15 ns late: its window is centred by the T1 pulses, so it is a miss;
+    # the T1 rows' time is the median of the four EX pulses (one late), so they stay seen
+    pulses = _pulses([(0, c, 10.0, nom[i] + (15.0 if c == 8 else 0.0), 0, -1)
+                      for i, c in enumerate([8, 9, 10, 11, 20, 21, 22, 23])], dtype)
+    r = co.sipm_rows(geom, _line(dtype), pulses, present, status, t0_from_pulses=True, **KW)
+    tol = dict(atol=1e-4) if dtype == np.float32 else dict(atol=1e-9)
+    np.testing.assert_allclose(r["t0_shift_ns"], 0.0, **tol)
+    np.testing.assert_array_equal(r["t0_pulses"], 4)
+    np.testing.assert_array_equal(r["seen"], [0, 1, 1, 1, 1, 1, 1, 1])
+    # EX pulses alone: no other sector times the EX rows, so none is eligible (a lone pulse is never self-centred)
+    ex_only = {k: v[:4] for k, v in pulses.items()}
+    r = co.sipm_rows(geom, _line(dtype), ex_only, present, status, t0_from_pulses=True, t0_min_pulses=1, **KW)
+    assert not r["eligible"][:4].any() and not r["seen"][:4].any()
 
 
 def test_channel_delays():
@@ -221,6 +286,9 @@ def test_channel_delays():
     # channel 0 its own median, 1 too few rows (its sector's median), 2 its own, 3 never in a row (global median)
     np.testing.assert_allclose(co.channel_delays(rows, 4, base_delay_ns=1.0, min_seen=2), [3.0, 3.5, 7.0, 5.0])
     np.testing.assert_allclose(co.channel_delays(rows, 4, min_seen=2, by_sector=False), [2.0, 4.0, 6.0, 4.0])
+    # restricted to a subset of the rows (a cross-fit)
+    np.testing.assert_allclose(co.channel_delays(rows, 4, min_seen=1, by_sector=False,
+                                                 use=np.array([1, 0, 0, 1, 1, 0], bool)), [1.0, 10.0, 5.0, 5.0])
     rows["seen"][:] = False
     np.testing.assert_allclose(co.channel_delays(rows, 4, base_delay_ns=2.0), 2.0)
 
@@ -237,6 +305,25 @@ def test_channel_delays_two_pass(dtype):
     delay = co.channel_delays(wide, 24, base_delay_ns=5.0, min_seen=1)
     r = co.sipm_rows(geom, _line(dtype), pulses, present, status, **dict(KW, time_window_ns=1.0, delay_ns=delay))
     assert r["seen"].all()
+    # one delay row per line group: the line picks the fitted row, the other row misses
+    two = np.stack([np.full(24, 5.0), delay])
+    r = co.sipm_rows(geom, _line(dtype), pulses, present, status, delay_group=np.array([1]),
+                     **dict(KW, time_window_ns=1.0, delay_ns=two))
+    assert r["seen"].all()
+    np.testing.assert_allclose(r["channel_delay_ns"], 5.0 + offsets, atol=1e-4)
+    r = co.sipm_rows(geom, _line(dtype), pulses, present, status, delay_group=np.array([0]),
+                     **dict(KW, time_window_ns=1.0, delay_ns=two))
+    assert not r["seen"].any()
+
+
+def test_flag_dead_periods():
+    rows = dict(channel=np.array([0] * 25 + [1] * 25 + [2] * 5), eligible=np.ones(55, bool),
+                seen=np.r_[np.zeros(25, bool), np.ones(25, bool), np.zeros(5, bool)])
+    period = np.zeros(55, np.int64)
+    period[:5] = 1                                 # channel 0 in period 0: 20 rows, none seen
+    assert co.flag_dead_periods(rows, period, min_rows=20) == 1
+    np.testing.assert_array_equal(rows["dead_period"], np.r_[np.zeros(5, bool), np.ones(20, bool), np.zeros(30, bool)])
+    np.testing.assert_array_equal(rows["eligible"], ~rows["dead_period"])  # channel 2: too few rows to call dead
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -331,3 +418,81 @@ def test_crvonly_dump_2d_and_missing_hit_index(fake_crvline):
     np.testing.assert_array_equal(out["p_channel"][-1], 81)
     with pytest.raises(KeyError, match="crvHitIndex"):
         co.crvonly_dump(_Tree(hit_index=False))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Self-tagging: seed flags and leave-one-out rows
+
+def _stack_geometry():
+    # EX: four layers (y 100..160) of five bars stacked in z (width 52 mm), length along x; T1: two layers (y 2000,
+    # 2020) of five bars stacked in x, length along z. Bar index = 5 x layer-group + k.
+    centres, sector, layer, axes, half = [], [], [], [], []
+    for lay in range(4):
+        for k in range(5):
+            centres.append([-3904, 100 + 20 * lay, Z0 + 52 * (k - 2)]), sector.append(0), layer.append(lay)
+            axes.append([1, 2, 0]), half.append([500., 10., 26.])
+    for lay in range(2):
+        for k in range(5):
+            centres.append([-3904 + 52 * (k - 2), 2000 + 20 * lay, Z0]), sector.append(1), layer.append(lay)
+            axes.append([1, 0, 2]), half.append([26., 10., 500.])
+    n = len(centres)
+    return CRVGeometry(["EX", "T1"], np.array(sector), np.zeros(n, int), np.array(layer), np.arange(n),
+                       np.array(centres, float), np.array(half), np.array(axes))
+
+
+LOO_KW = dict(KW, speed_mm_ns=crvline.V_FIBER, delay_ns=5.0)
+
+
+def _stack_event(dtype):
+    """A slanted line through bar 2 of every layer and a pulse on time on every crossed channel, all in the seed."""
+    geom = _stack_geometry()
+    present, status = _masks(geom)
+    line = {k: np.array([v], dtype) for k, v in dict(x0=5.0, z0=5.0, t0=50.0, sx=0.005, sz=0.02).items()}
+    truth = co.sipm_rows(geom, line, _pulses([], dtype), present, status, **LOO_KW)
+    pulses = _pulses([(0, c, 10.0, t, 0, -1) for c, t in zip(truth["channel"], truth["nominal_time_ns"])], dtype)
+    pulses["p_chosen"] = np.ones(len(truth["channel"]), bool)
+    return geom, present, status, line, pulses, truth
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_seed_flags(dtype):
+    geom, present, status, line, pulses, truth = _stack_event(dtype)
+    np.testing.assert_array_equal(truth["channel"] // 4 % 5, 2)
+    pulses["p_chosen"][truth["sector"] == "T1"] = False
+    r = co.sipm_rows(geom, line, pulses, present, status, **LOO_KW)
+    np.testing.assert_array_equal(r["in_seed"], r["sector"] == "EX")
+    np.testing.assert_array_equal(r["seed_layers_other"], np.where(r["sector"] == "EX", 3, 0))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_seed_refit(dtype):
+    geom, present, status, line, pulses, truth = _stack_event(dtype)
+    L = co.seed_refit(geom, line, pulses, detector_z0_mm=Z0)
+    # z from the EX bar centres (all at z 0), x from the T1 bar centres and the EX end-to-end timing
+    assert abs(L["z0"][0]) < 1e-6 and abs(L["sz"][0]) < 1e-9
+    x_t1 = L["x0"][0] + L["sx"][0] * 2010.0
+    assert abs(x_t1) < 26.0
+    _, _, t = co.line_at_y(L, crvline.Y_REF)
+    _, _, t_in = co.line_at_y(line, crvline.Y_REF)
+    np.testing.assert_allclose(t, t_in, rtol=1e-6)
+    # without the x-stacked sector there is no x line: no rows
+    pulses["p_chosen"][truth["sector"] == "T1"] = False
+    assert np.isnan(co.seed_refit(geom, line, pulses, detector_z0_mm=Z0)["x0"]).all()
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_leave_one_out_rows(dtype):
+    geom, present, status, line, pulses, truth = _stack_event(dtype)
+    r = co.leave_one_out_rows(geom, line, pulses, present, status, **LOO_KW)
+    assert bool(r["leave_one_out"])
+    np.testing.assert_array_equal(r["channel"], truth["channel"])
+    assert r["seen"].all() and r["t0_ok"].all() and r["in_seed"].all()
+    np.testing.assert_array_equal(r["seed_layers_other"], np.where(r["sector"] == "EX", 3, 1))
+    # the probe's own pulses neither steer its line nor time it: a late EX layer-0 pulse stays a miss
+    late = dict(pulses, p_time=np.where(np.isin(pulses["p_channel"], [8]), pulses["p_time"] + 15.0,
+                                        pulses["p_time"]).astype(dtype))
+    r = co.leave_one_out_rows(geom, line, late, present, status, **LOO_KW)
+    assert not r["seen"][r["channel"] == 8].any() and r["seen"][r["channel"] != 8].all()
+    with pytest.raises(ValueError, match="p_chosen"):
+        co.leave_one_out_rows(geom, line, {k: v for k, v in pulses.items() if k != "p_chosen"}, present, status,
+                              **LOO_KW)
