@@ -33,7 +33,7 @@ from trkfastsim.sim import steps as trk_steps
 
 C_MM_NS = 299.792458
 MIN_KE_MEV = 0.0          # CRY kinetic-energy cut for the stopper study (Q1: no cut)
-STEP_MM = 2.0             # step_transport step inside the stopper (below the thinnest air gap of the blocks, 2.7 mm)
+STEP_MM = 2.0             # step_transport step inside the stopper (keep it below the thinnest air gap between layers)
 PAD_MM = 1000.0           # pre-selection: straight line from the vertex within this of the stopper box
 SNAP_MM = 5.0             # largest move back along the track to put a stop point into the box it left
 SNAP_STEP_MM = 0.25
@@ -98,11 +98,15 @@ def range_out(sw, o, d, p, rng, step_mm=STEP_MM):
     """Muons entering the stopper's bounding box at o along d with |p| p: step_transport through the stopper's pieces.
     Returns (indices of the muons that stop in a box, stop positions [k, 3], box index [k], path in the box [k],
     number stopped in air with no box within SNAP_MM)."""
+    if not len(o):
+        return np.zeros(0, int), np.zeros((0, 3)), np.zeros(0, int), np.zeros(0), 0
     lo, hi = sw.stack.global_bbox(1.0)
     max_iter = int(np.ceil(np.linalg.norm(hi - lo) / step_mm)) + 50      # the longest chord through the box
     segs, dist, p_end, stopped = htr.step_transport(rng, sw.column, sw.mats, o, d, p, lo, hi, step=step_mm,
                                                     max_iter=max_iter)
-    tr_, start, dirn, offset = segs[0], segs[1], segs[2], segs[5]
+    tr_, start, dirn, offset = segs[0].astype(int), segs[1], segs[2], segs[5]
+    if not len(tr_):
+        return np.zeros(0, int), np.zeros((0, 3)), np.zeros(0, int), np.zeros(0), 0
     # step_transport drops a track whose |p| falls to 1 MeV/c without the ranged-out flag (and draws its last segment
     # on to the box exit): such a track has stopped where its travelled path ends
     s = np.flatnonzero(stopped | (p_end <= 1.0))
@@ -121,8 +125,9 @@ def stop_points(gen, stack, geom, world, rng, step_mm=STEP_MM, pad=PAD_MM, slice
 
     stops: one row per muon that ranges out in a stopper box: KEY, mukey, pdg, charge, stop position (x, y, z), box
     index, material, row, layer, role, |p| at the plane and at the stopper entry, generated time t0 and stop time t
-    [ns]. counts: muons generated, pre-selected, alive at the plane, reaching the stopper box, stopped, stopped in
-    air (no box within SNAP_MM: kept out of stops)."""
+    [ns]: t0 + the flight time to the plane above the straws integrated over the world bands (to_plane's history) + the
+    path from the plane to the stop at the muon's speed at the plane. counts: muons generated, pre-selected, alive at
+    the plane, reaching the stopper box, stopped, stopped in air (no box within SNAP_MM: kept out of stops)."""
     sw = sw or StopperWorld(stack)
     allmu = all_primary_muons(gen)
     sel = preselect(allmu, stack, pad)
@@ -134,7 +139,8 @@ def stop_points(gen, stack, geom, world, rng, step_mm=STEP_MM, pad=PAD_MM, slice
     if stack.global_bbox()[1][1] >= y_pl:
         raise ValueError(f"stopper top above the stage C plane (y = {y_pl:.0f} mm): not supported")
     mu, o, d, p, L, alive = trk_steps.to_plane(sub, geom, rng, world, sliced_msc=sliced_msc,
-                                               near_margin=trk_steps.FOOTPRINT_MARGIN + pad)
+                                               near_margin=trk_steps.FOOTPRINT_MARGIN + pad, history=True)
+    t_world = (trk_steps.to_plane.last_history or {}).get("t_world", np.full(len(L), np.nan))
     mu = mu.reset_index(drop=True)
     mu["mukey"] = sub["mukey"].to_numpy()          # keys of the full event (to_plane renumbers within the subset)
     counts["alive"] = int(alive.sum())
@@ -155,7 +161,9 @@ def stop_points(gen, stack, geom, world, rng, step_mm=STEP_MM, pad=PAD_MM, slice
     counts["stopped_air"] = int(n_air)
     m = a[s]
     beta = p[m] / np.sqrt(p[m] ** 2 + eloss.MMU ** 2)
-    flight = (L[m] + tin[m] + dist) / (beta * C_MM_NS)      # ns; beta at the plane (the slow end is < 1 ns here)
+    below = (tin[m] + dist) / (beta * C_MM_NS)              # ns, plane -> stop at beta at the plane (slow end < 1 ns)
+    tw = t_world[m]
+    flight = np.where(np.isfinite(tw), tw, L[m] / (beta * C_MM_NS)) + below
     out = mu.loc[m, KEY + ["mukey", "pdg", "t"]].reset_index(drop=True).rename(columns={"t": "t0"})
     out["charge"] = np.where(out.pdg.to_numpy() < 0, 1, -1)    # pdg 13 = mu-, -13 = mu+
     out[["x", "y", "z"]] = pos
@@ -186,10 +194,11 @@ def at_rest(stops, rng):
     return out
 
 
-def run_batch(source, stack, geom, world, rng, events, sw=None, **kw):
-    """S0-S2 for `events` accepted CRY events: (stops with decays, counts with live_seconds and timings)."""
+def run_batch(source, stack, geom, world, rng, events, sw=None, first_event=1, **kw):
+    """S0-S2 for `events` accepted CRY events numbered from first_event (give each batch of a run its own range, so
+    (run, subrun, event) stays unique): (stops with decays, counts with live_seconds and timings)."""
     t = time.perf_counter()
-    gen, _, receipt = source.generate(int(events))
+    gen, _, receipt = source.generate(int(events), first_event=int(first_event))
     t_gen = time.perf_counter() - t
     t = time.perf_counter()
     stops, counts = stop_points(gen, stack, geom, world, rng, sw=sw, **kw)

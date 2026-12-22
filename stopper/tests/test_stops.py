@@ -8,7 +8,7 @@ import pytest
 
 from hepsimkernels import mustop
 from hepsimkernels import transport as htr
-from mu2efastsim import materials
+from mu2efastsim import eloss, materials
 from stopperfastsim import geometry as G
 from stopperfastsim import stops as S
 
@@ -31,7 +31,7 @@ def test_range_out_in_one_thick_layer():
     R = 400.0
     n = 4000
     p = np.full(n, _p_for_range(mat, R))
-    o = np.tile([0.0, 0.0, -500.0 - 0.5], (n, 1))                 # on the bounding box face (1 mm pad), along +w
+    o = np.tile([0.0, 0.0, -500.0 - 0.5], (n, 1))                 # 0.5 mm inside the 1 mm-padded box, along +w
     d = np.tile([0.0, 0.0, 1.0], (n, 1))
     idx, pos, box, dist, n_air = S.range_out(sw, o, d, p, np.random.default_rng(1), step_mm=2.0)
     assert len(idx) == n and n_air == 0 and np.all(box == 0)
@@ -57,6 +57,63 @@ def test_spec_stack_stops_land_in_material_boxes():
     assert np.all(s.locate(pos) == box)
     assert (sw.box_role[box] == "plate").mean() > 0.9
     assert np.all(sw.box_row[box][sw.box_role[box] == "plate"] >= s.rows - 2)   # rows count up from -v
+
+
+def test_range_out_with_no_tracks():
+    sw = S.StopperWorld(T.toy())
+    idx, pos, box, dist, n_air = S.range_out(sw, np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0),
+                                             np.random.default_rng(0))
+    assert len(idx) == len(pos) == len(box) == len(dist) == 0 and n_air == 0
+
+
+def test_stop_points_keys_charge_and_stop_time(monkeypatch):
+    """S1 with the world transport stubbed: muons fall from a plane 300 mm above the stack down the plate column.
+    Each stop keeps its own muon (mukey), the pdg sets the charge, and the stop time is t0 + the world flight time
+    (or, without it, the path at the plane's speed) + the path below the plane at the plane's speed."""
+    s = T.toy(G.Pose(centre=(0.0, 0.0, 0.0)))
+    n = 400
+    i = np.arange(n)
+    y_plane = 0.5 * s.height + 300.0
+    p0 = _p_for_range(materials.get(G.AL6061), 60.0)
+    gen = pd.DataFrame({"run": 1400, "subrun": 1, "event": i // 2 + 1, "idx": i % 2,
+                        "pdg": np.where(i % 3 == 0, -13, 13), "x": 0.0, "y": y_plane + 5000.0, "z": T.PLATE_W,
+                        "px": 0.0, "py": -p0, "pz": 0.0, "t": 10.0 + i})
+    L_world, t_world = 5000.0, np.where(i % 2 == 0, 40.0, np.nan)
+
+    def to_plane(sub, geom, rng, world, **kw):
+        assert kw.get("history")
+        k = len(sub)
+        to_plane.last_history = {"t_world": t_world[(sub.t.to_numpy() - 10.0).astype(int)]}
+        return (sub.copy(), np.tile([0.0, y_plane, T.PLATE_W], (k, 1)), np.tile([0.0, -1.0, 0.0], (k, 1)),
+                np.full(k, p0), np.full(k, L_world), np.ones(k, bool))
+
+    monkeypatch.setattr(S.trk_steps, "to_plane", to_plane)
+    monkeypatch.setattr(S.trk_steps, "plane_y", lambda geom: y_plane)
+    stops, counts = S.stop_points(gen, s, None, None, np.random.default_rng(4))
+    assert counts["muons"] == counts["preselected"] == counts["alive"] == counts["entered"] == n
+    assert len(stops) >= 0.95 * n and (S.StopperWorld(s).box_role[stops.box] == "plate").mean() > 0.9
+    assert np.all((stops.pdg.to_numpy() < 0) == (stops.charge.to_numpy() > 0)) and set(stops.charge) == {-1, 1}
+    mu = (stops.t0.to_numpy() - 10.0).astype(int)                     # the muon each stop came from
+    np.testing.assert_array_equal(stops.mukey, mu % 2 + 1)
+    np.testing.assert_array_equal(stops.pdg, np.where(mu % 3 == 0, -13, 13))
+    beta = stops.p_plane.to_numpy() / np.hypot(stops.p_plane.to_numpy(), eloss.MMU)
+    above = np.where(mu % 2 == 0, 40.0, L_world / (beta * S.C_MM_NS))
+    below = (stops.t.to_numpy() - stops.t0.to_numpy() - above) * beta * S.C_MM_NS - (300.0 - 1.0)   # path in the box
+    assert np.all(below > 0) and np.all(below < 100.0)
+
+
+def test_run_batch_numbers_events_from_first_event(monkeypatch):
+    calls = []
+
+    class Source:
+        def generate(self, count, *, run=1400, subrun=1, first_event=1):
+            calls.append((count, first_event))
+            return pd.DataFrame(), None, {"live_seconds": 1.0}
+
+    monkeypatch.setattr(S, "stop_points", lambda *a, **k: (pd.DataFrame(), {"muons": 0}))
+    S.run_batch(Source(), None, None, None, None, 5, first_event=11)
+    S.run_batch(Source(), None, None, None, None, 5)
+    assert calls == [(5, 11), (5, 1)]
 
 
 def test_at_rest_by_material_and_charge():

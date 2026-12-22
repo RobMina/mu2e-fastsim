@@ -32,13 +32,16 @@ def test_decay_positrons_leave_or_stop_with_energy_closed():
     dec = _decays(stack, 400, rng)
     out, photons, r = E.leave_stopper(dec, ew, rng)
     assert len(out) == 400 and np.all(out.stopped | out.escaped) and not np.any(out.stopped & out.escaped)
-    dep = out[[c for c in out.columns if c.startswith("edep_")]].to_numpy().sum(1)
+    dep = out[[c for c in out.columns if c.startswith("edep_")]].to_numpy().sum(1)   # the deltas' energy included
     sec = np.zeros(len(out))
     np.add.at(sec, r.photons.track, r.photons.energy)
-    np.add.at(sec, r.deltas.track, r.deltas.energy)
     np.add.at(sec, r.annihilation.track, r.annihilation.energy)
     pairs = np.bincount(r.annihilation.track, minlength=len(out)) // 2
-    np.testing.assert_allclose(out.T0, out["T"] + dep + r.air + sec - 2 * ME * pairs, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(out.T0, out["T"] + dep + out.air + sec - 2 * ME * pairs, rtol=1e-9, atol=1e-9)
+    delta_e = np.zeros(len(out))
+    np.add.at(delta_e, r.deltas.track, r.deltas.energy)
+    np.testing.assert_allclose(dep + out.air, sum(r.edep.values()) + r.air + delta_e, rtol=1e-9, atol=1e-9)
+    assert len(r.deltas.track) > 0                                    # the deltas' bookkeeping is exercised
     assert r.air.mean() < 0.2                                        # mm-wide air gaps
     assert 0.2 < out.escaped.mean() < 0.95     # sanity band only (inner plates sit between counters); not a validation
     lo, hi = stack.global_bbox(E.PAD_MM)

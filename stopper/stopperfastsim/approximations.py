@@ -1,5 +1,6 @@
-"""W11 (cosmic-muon stopper, field off): the approximations of stages S0-S2 (cosmic muons -> stop points in the
-stopper -> decay or capture at rest); the scheme is mu2efastsim.approximations. None has a switch yet."""
+"""W11 (cosmic-muon stopper, field off): the approximations of stages S0-S3a (cosmic muons -> stop points in the
+stopper -> decay or capture at rest -> the decay electron out of the stopper); the scheme is
+mu2efastsim.approximations. None has a switch yet."""
 from mu2efastsim.approximations import Workflow
 
 W11 = Workflow(
@@ -20,8 +21,13 @@ W11 = Workflow(
                         "G4MuonMinusBoundDecay, G4EmCaptureCascade's K level and G4ElementSelector): no cascade "
                         "X-rays or Auger electrons, no neutrinos, no nuclear-capture products; nuclear mass A u in "
                         "the bound-decay rate",
-        "stop_time": "the stop time is the generated time plus the path to the stop at the speed of the muon at the "
-                     "stage-C plane (the slow last centimetres, under a nanosecond, are not resolved)",
+        "stop_time": "the stop time is the generated time plus the flight time to the stage-C plane integrated over "
+                     "the world bands, plus the path from the plane to the stop at the muon's speed at the plane (the "
+                     "slow last centimetres, under a nanosecond, are not resolved)",
+        "electron_deltas_local": "S3a: Moller and Bhabha deltas above the cut are not transported: each one's energy "
+                                 "is deposited in the stopper piece (or the air) where it is made",
+        "electron_photons_listed": "S3a: bremsstrahlung and annihilation photons are listed (energy, position, "
+                                   "direction), not transported: no Compton or pair deposits in the stopper",
     },
 )
 
