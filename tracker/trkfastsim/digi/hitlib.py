@@ -17,9 +17,13 @@ default chain, the tracker-entry helix, the ``nrow`` it gave the response layer 
 - the ADC samples move by the difference of the two straws' pedestals; TOT and PMP are the donor's.
 
 Donor search: cells of (|p|, tan dip) at the tracker entry; within a cell, the K nearest donors in a helix metric
-(centre radius, centre azimuth modulo the symmetry angle, entry phase about the centre, radius, tan dip; all in mm at
-the tracker) among a window sorted by centre radius (hepsimlib.donors.nearest_centered_jax). A cell with fewer than
-``min_count`` donors uses its |p| cell, then every donor (fallback levels 1 and 2).
+among a window sorted by centre radius (hepsimlib.donors.nearest_centered_jax). The metric (mm at the tracker) weights
+the helix's largest and smallest radius about the axis (r_max = centre radius + radius, r_min = centre radius -
+radius) and tan dip; the centre azimuth (modulo the symmetry angle) and the entry phase about the centre count less.
+The drawn ``nrow`` follows r_max (rows grow with the radius the helix reaches) and the response's CE cuts act on r_max
+and d0, so a donor matched in azimuth but not in r_max gives the query the wrong ``nrow`` for its own r_max (an
+``nrow`` - r_max relation flattened towards the cell mean, which lost CE-selected tracks at the r_max cut).
+A cell with fewer than ``min_count`` donors uses its |p| cell, then every donor (fallback levels 1 and 2).
 
     tab = build(has_entry, x, p, t, nrow, digis, cond, axis_xy, bz)        # host, from a default-chain training run
     save(path, tab); dl = to_device(load(path), dtype)
@@ -45,6 +49,9 @@ TANDIP_EDGES = np.round(np.arange(0.30, 1.501, 0.05), 6)
 K = 4                           # nearest donors drawn among
 MAX_DISTANCE = 15.0             # mm in centre radius: the search window half-width in the sorted key
 Z_LEVER = 3000.0                # mm: tan-dip lever arm of the metric (z extent of the tracker)
+W_RMAX = 3.0                    # metric weights: r_max and r_min (centre radius +- radius) ...
+W_RMIN = 3.0
+W_ANGLE = 0.3                   # ... against the centre azimuth and the entry phase (both as arc lengths)
 FALLBACK = "cell_level"         # 0 (|p|, tan dip) cell, 1 |p| cell, 2 every donor
 DIGI_FIELDS = ("sid", "tdc", "tdc_frac", "tot", "pmp", "adc", "t_rel")
 
@@ -344,18 +351,20 @@ def _register_once():
 
 
 def _metric(dl, q, cand):
-    """Squared helix distance (mm^2) of each query to the donors at sorted positions cand [M, W]."""
+    """Squared helix distance (mm^2) of each query to the donors at sorted positions cand [M, W]: r_max and r_min
+    (weights W_RMAX, W_RMIN), the tan-dip lever, and the centre azimuth and entry phase as arc lengths (W_ANGLE)."""
     import jax.numpy as jnp
     r = dl.sorted_rows[cand]
     theta = 2.0 * np.pi / dl.nsym
-    rcq = q["rc"][:, None]
-    d_rc = rcq - dl.d_rc[r]
-    d_al = _wrap(q["ap"][:, None] - dl.d_ap[r], theta, jnp) * rcq
-    d_ps = _wrap(q["psi"][:, None] - dl.d_psi[r], 2.0 * np.pi, jnp) * q["R"][:, None]
-    d_R = 2.0 * (q["R"][:, None] - dl.d_R[r])
+    rcq, Rq = q["rc"][:, None], q["R"][:, None]
+    rcd, Rd = dl.d_rc[r], dl.d_R[r]
+    d_rmax = W_RMAX * ((rcq + Rq) - (rcd + Rd))
+    d_rmin = W_RMIN * ((rcq - Rq) - (rcd - Rd))
+    d_al = W_ANGLE * _wrap(q["ap"][:, None] - dl.d_ap[r], theta, jnp) * rcq
+    d_ps = W_ANGLE * _wrap(q["psi"][:, None] - dl.d_psi[r], 2.0 * np.pi, jnp) * Rq
     lam = jnp.maximum(q["lam"][:, None], 0.2)
     d_la = Z_LEVER * (q["lam"][:, None] - dl.d_lam[r]) / (lam * lam)
-    return d_rc ** 2 + d_al ** 2 + d_ps ** 2 + d_R ** 2 + d_la ** 2
+    return d_rmax ** 2 + d_rmin ** 2 + d_al ** 2 + d_ps ** 2 + d_la ** 2
 
 
 BLOCK = 16384                   # queries per donor-search block: memory ~ BLOCK x window distances

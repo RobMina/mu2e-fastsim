@@ -334,6 +334,24 @@ def test_rotated_digis_come_back_in_the_digitisers_order_and_the_search_start_cu
     assert np.all(out2["t_analog"] >= ts)
 
 
+def test_the_metric_prefers_the_donor_matched_in_rmax_over_one_matched_in_azimuth():
+    """nrow follows r_max: a donor at the query's r_max and r_min but 0.3 rad away in centre azimuth is nearer than
+    one at the query's azimuth with r_max 10 mm off (the earlier metric ranked them the other way)."""
+    jax = pytest.importorskip("jax")
+    import types
+    import jax.numpy as jnp
+    jax.config.update("jax_enable_x64", True)
+    rc, R, ap, psi, lam = 200.0, 300.0, 0.5, 0.2, 0.8
+    dl = types.SimpleNamespace(sorted_rows=jnp.arange(2), nsym=3, d_rc=jnp.array([rc, rc + 10.0]),
+                               d_R=jnp.array([R, R]), d_ap=jnp.array([ap + 0.3, ap]), d_psi=jnp.array([psi, psi]),
+                               d_lam=jnp.array([lam, lam]))
+    q = {k: jnp.array([v]) for k, v in dict(rc=rc, R=R, ap=ap, psi=psi, lam=lam).items()}
+    d2 = np.asarray(HL._metric(dl, q, jnp.array([[0, 1]])))[0]
+    assert d2[0] < d2[1]
+    assert d2[0] == pytest.approx((HL.W_ANGLE * 0.3 * rc) ** 2)
+    assert d2[1] == pytest.approx((HL.W_RMAX * 10.0) ** 2 + (HL.W_RMIN * 10.0) ** 2)
+
+
 def test_a_library_name_that_is_not_shipped_is_refused():
     with pytest.raises(ValueError, match="no shipped hit library"):
         HL.resolve("default")
