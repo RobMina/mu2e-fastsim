@@ -47,7 +47,9 @@ _TRACKER = (
         "ce_transport", "CE chain, start state to the tracker entry plane: transported (default: cechain_jax, eslab "
         "foils, absorbers and field maps), or drawn from two transfer libraries of the default chain's training "
         "transports (beamfastsim.entrylib: start -> target-envelope exit -> tracker plane, nearest donors in "
-        "target-local keys, entrance azimuth folded by the axial symmetry); everything after the plane unchanged. "
+        "target-local keys, entrance azimuth folded by the axial symmetry, sin(theta) scaled by the query's over the "
+        "donor's at each stage's start, far stage-2 draws continuing the stage-1 donor's own path); everything after "
+        "the plane unchanged. "
         "No library is shipped yet: the level takes DeviceChain(entry_library=(target.npz, downstream.npz))",
         levels=("transported", "library"), default="transported", sets={"library": {"entry_library": "default"}},
         fidelity="transported", alternative=NONE,
