@@ -25,6 +25,7 @@ from .exact import strict
 HELIX_TYPES = ("RobustHelixFinder", "AgnosticHelixFinder", "CalHelixFinder")
 KSF_TYPES = ("LoopHelixFit", "KinKalSeedFit", "LoopHelixDeFit")
 PRECISIONS = ("float64", "float32")
+X64_MODES = ("all", "paths")  # float64 chain: x64 on in every stage (all) or only in the path filters and response layer
 MPR_DRAW_BASE = 500           # response-draw keys of the mpr paths (the tpr/apr paths use 0, 1, ...)
 CPR_DRAW_BASE = 600           # response-draw keys of the cpr paths
 CPR_CLUSTERS = 32             # calo-cluster slots of the cpr time peaks (fixed, so the per-slot outputs keep one shape)
@@ -40,6 +41,15 @@ def _to32(a):
     """A 64-bit array as uint32 word pairs (crosses a float32-mode jit boundary unchanged); others unchanged."""
     if a.dtype in (jnp.float64, jnp.int64):
         return jax.lax.bitcast_convert_type(a, jnp.uint32)
+    return a
+
+
+def _narrow(a):
+    """A float64 / int64 result as float32 / int32 (Chain x64="paths": they leave a trace with x64 off)."""
+    if a.dtype == jnp.float64:
+        return a.astype(jnp.float32)
+    if a.dtype == jnp.int64:
+        return a.astype(jnp.int32)
     return a
 
 
@@ -85,9 +95,13 @@ class Chain:
     def __init__(self, cfg, cond, tc_mva_path, response=None, path_names=None, salt=20261107, debug=False,
                  precision="float64", compact=False, pairs=True, mpr=False, cpr=False, deltafinder=False, tz=False,
                  apr_helix=False, tpr_helix=False, tc_calo=False, tc_calo_mva_path=None, kalfit=False,
-                 kf_geometry=None, kf_maps=None, tracker_live=None):
+                 kf_geometry=None, kf_maps=None, tracker_live=None, x64="all"):
         if precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}")
+        if x64 not in X64_MODES:
+            raise ValueError(f"x64 must be one of {X64_MODES}, not {x64!r}")
+        if x64 == "paths" and (precision != "float64" or kalfit or compact):
+            raise ValueError("x64='paths' is a float64 option of the one-call path without kalfit")
         if tz and not deltafinder:
             raise ValueError("tz: TZClusterFinder reads TrigFlagPH's flags, run it with deltafinder=True")
         if apr_helix and not tz:
@@ -101,9 +115,14 @@ class Chain:
         # float32: the device arrays in 32-bit, except the stock double steps of the hit and mpr ports, which trace
         # in float64 in both precisions (exact.strict). JAX's x64 flag is process-wide, so set it before any device
         # array is made.
-        jax.config.update("jax_enable_x64", precision == "float64")
-        if precision == "float32":   # full float32 matmuls: XLA's default runs them on TF32 tensor cores (Ampere+)
-            jax.config.update("jax_default_matmul_precision", "highest")
+        # x64="paths" (float64 only): the stages traced as in the float32 chain (they give the same values in both
+        # precisions: exact.strict steps, inputs passed as words), the path filters and the response layer (its draws
+        # and pass probabilities) in float64 as in the float64 chain, so the same decisions with the float32 chain's
+        # stage cost
+        self.x64 = x64
+        jax.config.update("jax_enable_x64", precision == "float64" and x64 == "all")
+        if precision == "float32" or x64 == "paths":   # full float32 matmuls: XLA's default runs them on TF32 tensor
+            jax.config.update("jax_default_matmul_precision", "highest")   # cores (Ampere+)
         self.precision = precision
         self.cfg = cfg
         self.debug = debug
@@ -637,6 +656,10 @@ class Chain:
         kfres = None
         if self.kf_paths:
             kfres = ("pending", sh, pind, cl, kt)
+        if self.x64 == "paths":                       # x64 on for the filters and response layer only; their 64-bit
+            with jax.enable_x64(True):                # results leave as 32-bit (floats that are float32 values,
+                res = self._paths(batch, sh, ph, tcs, hxs, kfres, cl=cl if self.tc_calo else None)   # small ints)
+                return jax.tree.map(_narrow, res)
         return self._paths(batch, sh, ph, tcs, hxs, kfres, cl=cl if self.tc_calo else None)
 
     def _tc_groups(self):

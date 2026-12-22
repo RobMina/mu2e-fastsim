@@ -16,8 +16,14 @@ TRIGGER_DEVICE_KALFIT=1 fits the KalSeeds on the device (LoopHelixFit port, kink
 TRIGGER_DEVICE_DELTAFINDER=1 runs the TrigFlagPH DeltaFinder port (off by default); TRIGGER_DEVICE_TZ=1 the
 TZClusterFinder port and TRIGGER_DEVICE_APR_HELIX=1 the exact AgnosticHelixFinder port (with TZ and DeltaFinder; needed
 for menus that set the Run 1A finder options).
-`step(data, tc_median="exact", mva="fast", strict_float="f32", tc_slots="32x12", tc_loops="bulk")` (the timer's `--approx NAME=LEVEL`)
-selects approximation levels (trigger/device/approx.py; defaults: the stock behaviour) before the first compile.
+`step(data, tc_median="exact", mva="fast", strict_float="f32", tc_slots="32x12", tc_loops="bulk", tc_sums="tree",
+early_reject="exact")` (the timer's `--approx NAME=LEVEL`) selects approximation levels (trigger/device/approx.py;
+defaults: the stock behaviour) before the first compile (early_reject, which the bench applies itself, may change
+between steps; it needs tiered blocks).
+TRIGGER_DEVICE_X64=paths (float64 only): the stages traced as in the float32 chain, the path filters and the response
+layer in float64 (Chain x64; the same decisions as the default "all", float results as float32 values).
+TRIGGER_DEVICE_FETCH=block: each block's results copied to the host as it finishes and unpacked while the later blocks
+run (default all: one transfer after the pass; the same results).
 `load(N)` reads the first N events' digis into host memory and packs them into dense event blocks (not timed).
 `load(N, seed=S)` (the timer's `--fresh-inputs`, called before every pass) takes the disjoint slice of events
 [S x N, (S + 1) x N) of the dumps read in order, so each seed gets its own events; it raises if the dumps hold fewer
@@ -57,7 +63,7 @@ def _chain(dumps, tree):
     compact = compact and not use_kf
     key = (dumps[0], tree, os.environ["TRIGGER_DEVICE_MENU"], os.environ["TRIGGER_DEVICE_MVA"],
            _response(), os.environ.get("TRIGGER_DEVICE_PRECISION", "float64"), compact, pairs, use_mpr, use_df, use_kf,
-           use_tz, use_apr)
+           use_tz, use_apr, _x64())
     if key not in _CHAINS:
         cfg = menu.parse_fcl(Path(os.environ["TRIGGER_DEVICE_MENU"]).read_text())
         cond = run.conditions(dumps[0], tree)
@@ -65,8 +71,17 @@ def _chain(dumps, tree):
         _CHAINS[key] = chainmod.Chain(cfg, cond, os.environ["TRIGGER_DEVICE_MVA"], response=resp,
                                       precision=os.environ.get("TRIGGER_DEVICE_PRECISION", "float64"), compact=compact,
                                       pairs=pairs, mpr=use_mpr, deltafinder=use_df, tz=use_tz, apr_helix=use_apr,
-                                      kalfit=use_kf)
+                                      kalfit=use_kf, x64=_x64())
     return _CHAINS[key]
+
+
+def _x64():
+    """TRIGGER_DEVICE_X64 (float64 only): "all" (default: x64 on in every stage) or "paths" (the stages traced as in
+    the float32 chain, the path filters and response layer in float64: Chain x64)."""
+    mode = os.environ.get("TRIGGER_DEVICE_X64", "all")
+    if mode not in chainmod.X64_MODES:
+        raise ValueError(f"TRIGGER_DEVICE_X64 must be one of {', '.join(chainmod.X64_MODES)}, not {mode!r}")
+    return mode
 
 
 def _response():
@@ -148,6 +163,7 @@ class Pass(list):
     shape of its tiers (compiled by _warmup in the first pass)."""
     files = ()
     shapes = ()
+    counts = None
 
 
 def _blocks():
@@ -176,6 +192,8 @@ def _tiered(pool, hmin):
     emax = int(os.environ.get("TRIGGER_DEVICE_EMAX", 8192))
     kw = dict(budget=int(os.environ.get("TRIGGER_DEVICE_HITBUDGET", 1 << 18)), hmin=hmin, emin=min(128, emax), emax=emax)
     out = Pass((nb, b, rows) for rows, nb, b in run.tiered_batches(keys, ev, **kw))
+    cnt = np.array([len(s) for s in ev["sid"]], np.int64)
+    out.counts = [cnt[rows] for _, _, rows in out]   # the StrawDigis of each block's events (approximation early_reject)
     out.files = tuple(len(ks) for ks, _ in pool)
     hmax = max([int(os.environ.get("TRIGGER_DEVICE_WARM_HMAX", 1024))] + [len(s) for s in ev["sid"]])
     out.shapes = tuple(run.tiered_shapes(hmax, **kw))
@@ -221,6 +239,33 @@ def _warmup(ch, blocks):
         h *= 2
 
 
+def _fetch():
+    """TRIGGER_DEVICE_FETCH: "all" (default: one host transfer of every block's results after the pass) or "block"
+    (each block's results copied as it finishes and unpacked while the later blocks run; the same results)."""
+    mode = os.environ.get("TRIGGER_DEVICE_FETCH", "all")
+    if mode not in ("all", "block"):
+        raise ValueError(f"TRIGGER_DEVICE_FETCH must be all or block, not {mode!r}")
+    return mode
+
+
+def reject_bound(ch):
+    """The StrawDigi count below which approximation early_reject (approx.EARLY_REJECT) rejects an event: 0 when off;
+    "exact": the smallest MinNHits of the chain's time-cluster producers (an event with fewer StrawDigis has fewer
+    straw hits, so no time cluster and no tpr / apr path passes); a digi count otherwise. Refused when a path of
+    another family runs (its decision does not need a time cluster) or a stage seeds clusters without straw hits."""
+    level = approx.EARLY_REJECT
+    if level == "off":
+        return 0
+    fams = {p["family"] for p in ch.plan.values()}
+    if fams - {"tpr", "apr", "disabled"} or ch.tc_calo or ch.tz_s or ch.cpr_tp or ch.mprs or ch.stc or ch.lumi:
+        raise ValueError(f"early_reject needs a menu of tpr / apr paths only (families {sorted(fams)})")
+    exact = min(int(timecluster.settings(ch.mods[lbl])["minnhits"]) for lbl in ch._tc_labels())
+    return exact if level == "exact" else max(exact, int(level))
+
+
+BENCH_ONLY = ("early_reject",)    # levels the bench applies itself (no compiled stage reads them): free to change
+
+
 def _set_approx(levels):
     """The approximation levels (trigger/device/approx.py) before the first compile; a different level after it is
     refused (the jitted stages keep the levels they were traced with). Levels left None keep their default."""
@@ -229,8 +274,8 @@ def _set_approx(levels):
     now = approx.current()
     if want == now:
         return
-    if _WARM or _STEPPED[0]:
-        diff = {k: v for k, v in want.items() if now[k] != v}
+    diff = {k: v for k, v in want.items() if now[k] != v and k not in BENCH_ONLY}
+    if diff and (_WARM or _STEPPED[0]):
         raise ValueError(f"approximation levels {diff} after the chain compiled with {now}: start a new process")
     approx.apply(**want)
 
@@ -242,27 +287,59 @@ def _set_median(level):
     _set_approx({"tc_median": level})
 
 
-def step(data, tc_median=None, mva=None, strict_float=None, tc_slots=None, tc_loops=None):
+def step(data, tc_median=None, mva=None, strict_float=None, tc_slots=None, tc_loops=None, tc_sums=None,
+         early_reject=None):
     ch, blocks = data
     # the timer passes an approximation's keyword only for a level other than its default (trigger/approximations.py)
     _set_approx({"tc_median": tc_median, "mva": mva, "strict_float": strict_float, "tc_slots": tc_slots,
-                 "tc_loops": tc_loops})
+                 "tc_loops": tc_loops, "tc_sums": tc_sums, "early_reject": early_reject})
     _STEPPED[0] = True
     _warmup(ch, blocks)
+    bound = reject_bound(ch)
+    fetch = _fetch()
     out = []
     for file_blocks in blocks:                       # one file = one prescale-counter sequence
         res, ns = [], 0
-        for nb, b, _ in file_blocks:
-            res.append((nb,) + ch.decide_packed(b))
+        counts = getattr(file_blocks, "counts", None)
+        if bound and counts is None:
+            raise ValueError("early_reject needs tiered blocks (TRIGGER_DEVICE_BLOCKS=tiered)")
+        last = len(file_blocks) - 1
+        for i, (nb, b, _) in enumerate(file_blocks):
+            if bound and i < last and int(counts[i].max()) < bound:
+                res.append((nb, None, None))         # every event below the bound: not run (the last block always
+            else:                                    # runs: its results give the arrays' names and types)
+                key, arrs = ch.decide_packed(b)
+                if fetch == "block":                 # each block's copy starts when the block is done
+                    for a in arrs:
+                        getattr(a, "copy_to_host_async", lambda: None)()
+                res.append((nb, key, arrs))
             ns += nb
         # one host transfer of every block's results, stacked on the device into a few arrays per block (one copy
         # per array otherwise: about 180 per block)
-        host = jax.device_get([arrs for _, _, arrs in res])
+        ran = [r for r in res if r[2] is not None]
+        if fetch == "block":                         # block by block: the host unpacks a block while later ones run
+            host = (jax.device_get(arrs) for _, _, arrs in ran)
+        else:
+            host = iter(jax.device_get([arrs for _, _, arrs in ran]))
         dec, aux = [], []
-        for (nb, key, _), arrs in zip(res, host):
-            d, a = ch.unpack(key, arrs)
+        for nb, key, arrs in res:
+            if arrs is None:
+                dec.append(None)
+                aux.append(None)
+                continue
+            d, a = ch.unpack(key, next(host))
             dec.append({k: np.asarray(v)[:nb] for k, v in d.items()})
             aux.append({k: np.asarray(v)[:nb] for k, v in a.items()})
+        if bound:                                    # rejected events: every array zero (decisions false)
+            for i, (nb, _, _) in enumerate(res):
+                low = counts[i] < bound
+                if dec[i] is None:
+                    dec[i] = {k: np.zeros((nb,) + v.shape[1:], v.dtype) for k, v in dec[-1].items()}
+                    aux[i] = {k: np.zeros((nb,) + v.shape[1:], v.dtype) for k, v in aux[-1].items()}
+                elif low.any():
+                    zero = lambda v: np.where(low.reshape((-1,) + (1,) * (v.ndim - 1)), np.zeros((), v.dtype), v)
+                    dec[i] = {k: zero(v) for k, v in dec[i].items()}
+                    aux[i] = {k: zero(v) for k, v in aux[i].items()}
         if file_blocks[0][2] is not None:            # hit-sorted blocks: back to event order (prescale counter)
             rows = [r for _, _, r in file_blocks]
             dec, aux = run.unsort(rows, dec), run.unsort(rows, aux)

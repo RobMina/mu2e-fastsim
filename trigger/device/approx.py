@@ -12,6 +12,13 @@ is traced, so they are set before the first compile (bench.step keywords, run de
 - tc_loops: timecluster.LOOPS, the per-cluster prefilter, refinement and recovery loops: "stock" (one hit removed or
   added per iteration, the cluster updated in between), "bulk" (every offending hit at once per iteration, until an
   iteration changes nothing) or "once" (one bulk iteration each).
+- tc_sums: timecluster.SUMS, clusterMean's weighted sums: "stock" (float sums in hit order, one hit per loop step) or
+  "tree" (one reduction per sum, no loop: the sums' rounding changes).
+- early_reject: EARLY_REJECT here, read by the bench (bench.step): events with fewer StrawDigis than a bound get every
+  path false without running the chain, and tiered blocks whose events are all below it are not run. "off" (stock),
+  "exact" (the smallest MinNHits of the time-cluster producers: such an event has no time cluster, so the same
+  decisions; only when every path is a tpr / apr / disabled one) or a digi count ("16" ... "128", above the exact
+  bound: events that would pass are rejected).
 """
 from __future__ import annotations
 
@@ -20,15 +27,19 @@ import jax.numpy as jnp
 from . import helix, mva, timecluster
 
 LEVELS = {"tc_median": ("p2", "exact"), "mva": ("stock", "fast", "tf32", "bf16"), "strict_float": ("f64", "f32"),
-          "tc_slots": ("64x16", "32x12", "16x8"), "tc_loops": ("stock", "bulk", "once")}
-DEFAULTS = {"tc_median": "p2", "mva": "stock", "strict_float": "f64", "tc_slots": "64x16", "tc_loops": "stock"}
+          "tc_slots": ("64x16", "32x12", "16x8"), "tc_loops": ("stock", "bulk", "once"), "tc_sums": ("stock", "tree"),
+          "early_reject": ("off", "exact", "16", "24", "32", "48", "64", "96", "128")}
+DEFAULTS = {"tc_median": "p2", "mva": "stock", "strict_float": "f64", "tc_slots": "64x16", "tc_loops": "stock",
+            "tc_sums": "stock", "early_reject": "off"}
+EARLY_REJECT = "off"
 
 
 def current():
     """The levels the chain would be traced with now."""
     return {"tc_median": timecluster.MEDIAN, "mva": mva.LEVEL,
             "strict_float": "f32" if timecluster.F64 == jnp.float32 else "f64",
-            "tc_slots": f"{timecluster.NCAND}x{timecluster.NPEAK}", "tc_loops": timecluster.LOOPS}
+            "tc_slots": f"{timecluster.NCAND}x{timecluster.NPEAK}", "tc_loops": timecluster.LOOPS,
+            "tc_sums": timecluster.SUMS, "early_reject": EARLY_REJECT}
 
 
 def check(levels):
@@ -55,3 +66,8 @@ def apply(**levels):
         timecluster.NCAND, timecluster.NPEAK, timecluster.NTC = ncand, npeak, npeak
     if "tc_loops" in levels:
         timecluster.LOOPS = levels["tc_loops"]
+    if "tc_sums" in levels:
+        timecluster.SUMS = levels["tc_sums"]
+    if "early_reject" in levels:
+        global EARLY_REJECT
+        EARLY_REJECT = levels["early_reject"]

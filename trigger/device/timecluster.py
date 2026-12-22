@@ -67,6 +67,8 @@ UNROLL = None                 # samples per iteration of the P^2 and mean loops:
 MEDIAN = "p2"                 # per-cluster t0 / position median: "p2" (boost's weighted P^2, stock) or "exact"
 LOOPS = "stock"               # prefilter / refine / recover: "stock" (one hit per iteration), "bulk" (every offending
                               # hit per iteration, until none) or "once" (one bulk pass each); approximation tc_loops
+SUMS = "stock"                # clusterMean's sums: "stock" (float sums in hit order) or "tree" (one reduction each,
+                              # approximation tc_sums: the rounding of the sums changes)
 PAIR_TIERS = (1, 2, 4)        # pair capacities K x t tried in turn before the full path (time_clusters_multi_pairs)
 ORDER_NONE = np.int32(2 ** 30)       # TimeCluster hit-order key of a non-member
 INVSQRT12 = np.float32(1.0 / math.sqrt(12.0))
@@ -362,6 +364,13 @@ def _wp2_run(samples, w, mi, n):
     return st
 
 
+def _sums():
+    """SUMS, checked: "stock" or "tree" (approximation tc_sums)."""
+    if SUMS not in ("stock", "tree"):
+        raise ValueError(f"timecluster.SUMS must be 'stock' or 'tree', not {SUMS!r}")
+    return SUMS
+
+
 def _median():
     """MEDIAN, checked: "p2" (stock) or "exact" (approximation tc_median)."""
     if MEDIAN not in ("p2", "exact"):
@@ -596,8 +605,13 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
                     sw, ws, wm2, sx = (jnp.where(on, a_, b_) for a_, b_ in zip(new, (sw, ws, wm2, sx)))
             return j + U, sw, ws, wm2, sx
         z1 = jnp.zeros((), F32)
-        _, sw, ws, wm2, sx = jax.lax.while_loop(lambda a: a[0] < cnt, acc,
-                                                (jnp.int32(0), z1, z1, z1, jnp.zeros(3, F32)))
+        if _sums() == "tree":                        # approximation tc_sums: one reduction, not the hit-order sums
+            wm = jnp.where(m, wf, np.float32(0.0))
+            sw, ws = jnp.sum(wm), jnp.sum(_m(cht, wm))
+            wm2, sx = jnp.sum(_m(wm, _m(cht, cht))), jnp.sum(_m(pos, wm[:, None]), 0)
+        else:
+            _, sw, ws, wm2, sx = jax.lax.while_loop(lambda a: a[0] < cnt, acc,
+                                                    (jnp.int32(0), z1, z1, z1, jnp.zeros(3, F32)))
         swx = jnp.stack([sw, sw, sw])
         if useccpos:
             cw = np.float32(k["ccwt"])

@@ -1998,3 +1998,52 @@ def test_batch_to_device_matches_asarray():
                 assert got[k].dtype == ref.dtype and got[k].shape == ref.shape, k
                 assert got[k].sharding == ref.sharding and got[k].committed == ref.committed, k   # same jit cache key
                 np.testing.assert_array_equal(np.asarray(got[k]), np.asarray(ref))
+
+
+@pytest.mark.skipif(not (REPLAY_MENU and REPLAY_DUMP and REPLAY_MVA),
+                    reason="TRIGGER_DEVICE_MENU / TRIGGER_DEVICE_DUMP / TRIGGER_TC_MVA")
+def test_float64_chain_with_x64_in_the_paths_only_gives_the_same_decisions():
+    """Chain(precision="float64", x64="paths"): the stages traced as in the float32 chain, the path filters and the
+    response layer in float64; every path's decision and every boolean result equal the float64 chain's on the dump's
+    first blocks, its float results equal them as values (they leave as float32); x64="paths" is refused in
+    float32 and with the compact path."""
+    jax = pytest.importorskip("jax")
+    pytest.importorskip("trkfastsim")
+    from trigger.device import chain, run
+    cfg = menu.parse_fcl(Path(REPLAY_MENU).read_text())
+    cond = run.conditions(REPLAY_DUMP, REPLAY_TREE)
+    keys, ev, _ = run.load_dump(REPLAY_DUMP, REPLAY_TREE)
+    blocks = [b for _, (_, _, b) in zip(range(3), run.sorted_batches(keys, ev, 256, hmin=64))]
+    for bad in ({"precision": "float32", "x64": "paths"}, {"x64": "paths", "compact": True}, {"x64": "some"}):
+        with pytest.raises(ValueError, match="x64"):
+            chain.Chain(cfg, cond, REPLAY_MVA, **bad)
+    res = {}
+    for mode in ("all", "paths"):
+        ch = chain.Chain(cfg, cond, REPLAY_MVA, precision="float64", x64=mode)
+        res[mode] = [jax.device_get(ch.decide(b)[:2]) for b in blocks]
+    jax.config.update("jax_enable_x64", False)
+    npass = 0
+    for (o1, a1), (o2, a2) in zip(res["all"], res["paths"]):
+        assert set(o1) == set(o2) and set(a1) == set(a2)
+        for k in o1:
+            np.testing.assert_array_equal(np.asarray(o2[k]), np.asarray(o1[k]), err_msg=k)
+            npass += int(np.asarray(o1[k]).sum())
+        for k in a1:
+            x, y = np.asarray(a1[k]), np.asarray(a2[k])
+            assert x.shape == y.shape, k
+            if x.dtype == np.float64:
+                assert y.dtype == np.float32, k
+            np.testing.assert_array_equal(y.astype(x.dtype), x, err_msg=k)
+    assert npass > 0                                   # some path passes in the compared blocks
+
+
+def test_narrow_keeps_32_bit_results():
+    """chain._narrow: float64 -> float32, int64 -> int32, other dtypes unchanged."""
+    jax = pytest.importorskip("jax")
+    from trigger.device import chain
+    with jax.enable_x64(True):
+        import jax.numpy as jnp
+        for v, dt in ((jnp.zeros(2, jnp.float64), np.float32), (jnp.zeros(2, jnp.int64), np.int32),
+                      (jnp.zeros(2, bool), np.bool_), (jnp.zeros(2, jnp.uint32), np.uint32),
+                      (jnp.zeros(2, jnp.float32), np.float32)):
+            assert chain._narrow(v).dtype == dt
