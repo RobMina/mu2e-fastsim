@@ -54,7 +54,7 @@ def _geometry():
     )
 
 
-def _write_ntuple(path, *, clustered_only=False):
+def _write_ntuple(path, *, clustered_only=False, unmatched=()):
     q = _quality(nactive=25)
     up = [0, 1, 0]   # detector-frame direction, along the EX thickness (y)
     # Event: (tracks, association crossings per track, matched/probe per track)
@@ -71,8 +71,8 @@ def _write_ntuple(path, *, clustered_only=False):
          [[_xing([300, 100, 0], up)], [_xing([-300, 100, 0], up, tpred=90.)]]),
     ]
     trk = _split("trk", [e[0] for e in events])
-    crv = _split("trkcrv", [[dict(matched=True, probe=3, nxings=len(x), timeoffset=0.) for x in e[1]]
-                            for e in events])
+    crv = _split("trkcrv", [[dict(matched=i not in unmatched, probe=3 if i not in unmatched else -1, nxings=len(x),
+                                  timeoffset=0.) for x in e[1]] for i, e in enumerate(events)])
     xings = ak.Array([e[1] for e in events])
     pulses = {"barId": [[0, 0, 0, 0, 0, 1, 2], [0, 0, 0], [], [], [], [], [], [], [0]],
               "SiPMId": [[0, 1, 1, 2, 3, 1, 0], [0, 0, 1], [], [], [], [], [], [], [0]],
@@ -89,6 +89,25 @@ def _write_ntuple(path, *, clustered_only=False):
     with uproot.recreate(path) as root:
         root.mkrntuple("EventNtuple/ntuple", ak.zip(dict(evtinfo=evt, trk=trk, trkcrv=crv, trkcrvxings=xings,
                                                          crvpulses=p), depth_limit=1))
+
+
+def test_association_rows_without_match_requirement_and_trkdump(tmp_path):
+    # crv_observations reads every selected quality track (no CRV requirement) and rebuilds its line
+    from crvfastsim.objective import crv_observations as co
+    f = tmp_path / "events.root"
+    _write_ntuple(f, unmatched=(4,))
+    matched = obs.association_rows(f)
+    np.testing.assert_array_equal(matched["x_ev"], [0, 0, 1, 2, 3, 5, 7, 8])
+    rows = obs.association_rows(f, require_match=False)
+    np.testing.assert_array_equal(rows["x_ev"], [0, 0, 1, 2, 3, 4, 5, 7, 8])
+    out = co.association_dump(rows, ["EX", "T1"])
+    # event 3's track is parallel to the planes (no y = 0 form); event 6 has no quality track
+    np.testing.assert_array_equal(out["event"], [10, 11, 12, 14, 15, 17, 18])
+    np.testing.assert_allclose(out["x0"][0], 200.0)
+    np.testing.assert_allclose(out["sx"], 0.0, atol=1e-12)
+    np.testing.assert_array_equal(np.unique(out["p_line"]), [0, 1, 6])
+    assert int(out["n_events"]) == 9
+    assert 14 not in co.association_dump(matched, ["EX", "T1"])["event"]
 
 
 SETTINGS = dict(run=19, margin_mm=2., threshold_pe=8., time_window_ns=2., pe_per_mm=1., attenuation_mm=2000.,
