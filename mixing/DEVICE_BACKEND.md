@@ -150,6 +150,9 @@ The tracker ADC samples, most of the full-digi bytes, cross from the device as u
 (`d_adc` keeps its type and values): the tracker clips them to [0, maxADC] (12 bits), and a valid row outside the
 uint16 range rejects the batch (`response/output/tracker_adc_range`). The writer checks finiteness on float columns
 only and skips the by-event reorder when the tracker rows already come by event (they do). The files are unchanged.
+Measured on one 80 GB A100 (8 cores, batch 1,024 with the premixed pool and the signal library, lz4, 6-7 writer
+processes; decoded arrays identical): float64 10,100-10,600 events/s before, 11,700-13,100 after (six runs on
+three nodes); float32 10,600-11,000 before, 11,500-12,300 after.
 
 ## Device-side loops (core `MU2EFS_DEVICE_LOOPS`, on for this workflow)
 
@@ -284,6 +287,15 @@ was seen); its fidelity against stock is below.
   against stock; floor = stock reseeded): digi totals within the floor (ratio 0.986-1.005); ADC peak index 19-44
   (floor 7-11), ADC sample shape 144-242 (floor 128-151), TDC1-TDC0 76-156 (floor 75-89) in one or more
   realizations.
+- **On one CPU core** (Xeon Gold 6248, `device_platform: "cpu"`, serial loop, XLA single-threaded,
+  `run1a_mix1bb_batch256_premix_library.json`, the pool built once on a GPU and loaded with `premix_table`, lz4
+  output counted): 240 events/s in float32 and 225 in float64, about 23 and 22 times one stock core and 36-39
+  times the default chain on the same core; peak memory about 17 GB. Setup is about 10 minutes, most of it the
+  signal library build (7-8 minutes on that core). The held-out check above, repeated on the CPU with a pool
+  per realization, gives the same picture: digi totals 0.991-1.017 (floor 0.992-1.018, all within 0.1 sigma of
+  it), planes, TDC0 and TOT within the floor; ADC peak index 12-43 and TDC1-TDC0 64-154 as on the GPU; ADC sample
+  shape 148-277 (one realization above the GPU's 242). On one core the remaining batch time is mostly sorts:
+  the CRV truth join over the replayed particles (about 43 %) and the merge of pool and library digis (about 19 %).
 
 ## Reproducible synthetic integration
 
