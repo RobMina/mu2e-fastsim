@@ -54,14 +54,22 @@ def test_two_counters_in_the_window_tag_and_the_bottom_row_vetoes():
 
 def test_deposit_is_the_mean_loss_or_all_of_it_where_the_muon_stops():
     sw = _toy()
-    ent, cr = _tables([(1, UP + 4, 0.0, 20.0, 1000.0, 0.0), (1, UP + 3, 1.0, 20.0, 80.0, 0.0)])
+    ent, cr = _tables([(1, UP + 4, 0.0, 20.0, 1000.0, 0.0), (1, UP + 3, 1.0, 20.0, 80.0, 0.0),
+                       (1, UP + 2, 2.0, 20.0, 40.0, 0.0)])
     e = TG.deposits(sw, cr, ent)
     scint = materials.get(G.SCINT)
-    assert e[0] == pytest.approx(float(eloss.dedx_restricted(scint, np.array([1000.0]), TG.TCUT_MEV)[0]) * 20.0)
-    T80 = np.hypot(80.0, eloss.MMU) - eloss.MMU
-    assert e[1] == pytest.approx(T80)                       # 20 mm at 80 MeV/c would lose more than T: capped
+
+    def mean_loss(p):
+        return float(eloss.dedx_restricted(scint, np.array([p]), TG.TCUT_MEV)[0]) * 20.0
+
+    def T(p):
+        return np.hypot(p, eloss.MMU) - eloss.MMU
+
+    assert e[0] == pytest.approx(mean_loss(1000.0))
+    assert mean_loss(80.0) < T(80.0) and e[1] == pytest.approx(mean_loss(80.0))    # slow, but it gets through
+    assert mean_loss(40.0) > T(40.0) and e[2] == pytest.approx(T(40.0))            # 20 mm would take more than T
     ent.loc[0, "stop_box"] = UP + 4
-    assert TG.deposits(sw, cr, ent)[0] == pytest.approx(np.hypot(1000.0, eloss.MMU) - eloss.MMU)
+    assert TG.deposits(sw, cr, ent)[0] == pytest.approx(T(1000.0))
 
 
 def test_bars_split_a_layer_into_counters():
