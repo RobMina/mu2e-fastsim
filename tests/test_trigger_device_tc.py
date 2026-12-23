@@ -188,14 +188,14 @@ def _same(a, b):
         assert np.asarray(x["pos"], np.float32).tobytes() == np.asarray(y["pos"], np.float32).tobytes()
 
 
-def _close(a, b):
+def _close(a, b, t0err_rtol=1e-5):
     """_same for an approximation level: the same clusters and hits, t0 / t0err / position to float rounding."""
     assert len(a) == len(b)
     for x, y in zip(a, b):
         assert list(x["hits"]) == [int(i) for i in y["hits"]]
         assert x["nsh"] == y["nsh"] and x["calo"] == y["calo"]
         np.testing.assert_allclose(x["t0"], y["t0"], rtol=2e-7)
-        np.testing.assert_allclose(x["t0err"], y["t0err"], rtol=1e-5)
+        np.testing.assert_allclose(x["t0err"], y["t0err"], rtol=t0err_rtol)
         np.testing.assert_allclose(x["pos"], y["pos"], rtol=1e-5, atol=1e-3)
 
 
@@ -687,7 +687,10 @@ def test_tc_sums_levels(precision, tmp_path, monkeypatch):
                                                                                  _cl_unpack(c), dnets[1]))(ph, cl))
         for e in range(E):
             for j in range(len(ss)):
-                _close(_unpack(pairs[j], e, TC.ORDER_NONE), _unpack(full[j], e, TC.ORDER_NONE))
+                # tree: the pairs path reduces gathered rows (another shape, another sum order); t0err comes from
+                # the float difference wm2 / sw - mean^2 (t0 ~ 1e3 ns), which magnifies that rounding
+                _close(_unpack(pairs[j], e, TC.ORDER_NONE), _unpack(full[j], e, TC.ORDER_NONE),
+                       1e-5 if lv == "stock" else 2e-3)
         res[lv] = full
     nkept = nsame = 0
     for a, b in zip(res["stock"], res["tree"]):

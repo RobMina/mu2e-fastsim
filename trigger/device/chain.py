@@ -656,10 +656,10 @@ class Chain:
         kfres = None
         if self.kf_paths:
             kfres = ("pending", sh, pind, cl, kt)
-        if self.x64 == "paths":                       # x64 on for the filters and response layer only; their 64-bit
-            with jax.enable_x64(True):                # results leave as 32-bit (floats that are float32 values,
-                res = self._paths(batch, sh, ph, tcs, hxs, kfres, cl=cl if self.tc_calo else None)   # small ints)
-                return jax.tree.map(_narrow, res)
+        if self.x64 == "paths":                       # x64 on for the filters and response layer only (the stages
+            pre = self._path_stages(sh, ph, tcs, hxs, kfres, cl=cl if self.tc_calo else None)   # run without it);
+            with jax.enable_x64(True):                # their 64-bit results leave as 32-bit (floats that are float32
+                return jax.tree.map(_narrow, self._paths(batch, sh, ph, tcs, hxs, pre=pre))   # values, small ints)
         return self._paths(batch, sh, ph, tcs, hxs, kfres, cl=cl if self.tc_calo else None)
 
     def _tc_groups(self):
@@ -754,11 +754,8 @@ class Chain:
                 hxs[key] = self._fh(ph, tcs[key[0]], key=key, k=k)
         jax.block_until_ready(self._fpp(b, sh, ph, tcs, hxs))
 
-    def _paths(self, batch, sh, ph, tcs, hxs, kfres=None, cl=None):
-        out, aux = {}, {}
-        if "df_err" in ph:                       # events where DeltaFinder reaches a case stock leaves undefined
-            aux["TrigFlagPH:err"] = ph["df_err"]
-        ev = batch["event"]
+    def _path_stages(self, sh, ph, tcs, hxs, kfres=None, cl=None):
+        """The stages _paths runs before its filters (cst, mpr, the kalfit lanes) -> (tcs, hxs, kf, kfl, diag_off)."""
         diag_off = {}
         if self.stc:                             # cst paths: off-spill hits and SimpleTimeCluster clusters
             sh2 = hits.reflag_straw_hits(sh, self.sh_off)
@@ -775,6 +772,16 @@ class Chain:
             _, sh_k, pind, cl_k, kt = kfres
             kfl = self._kf_lanes(sh_k, pind, ph, tcs, hxs, cl_k, kt)
             kf = self.kf_paths
+        return tcs, hxs, kf, kfl, diag_off
+
+    def _paths(self, batch, sh, ph, tcs, hxs, kfres=None, cl=None, pre=None):
+        """The path filters and response layer on the stage results; `pre`: _path_stages's result, when it ran
+        already (x64="paths" runs it without x64)."""
+        tcs, hxs, kf, kfl, diag_off = pre if pre is not None else self._path_stages(sh, ph, tcs, hxs, kfres, cl=cl)
+        out, aux = {}, {}
+        if "df_err" in ph:                       # events where DeltaFinder reaches a case stock leaves undefined
+            aux["TrigFlagPH:err"] = ph["df_err"]
+        ev = batch["event"]
         nsd = jnp.sum(batch["valid"], axis=1)    # straw digis of the event (DigiFilter)
         tc_nsh = {lbl: jnp.max(jnp.where(tc["valid"], tc["nsh"], 0), axis=1) for lbl, tc in tcs.items()}
         if self.lumi:                            # the LumiStreamFilter counter runs on the host, per subrun
