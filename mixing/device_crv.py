@@ -20,13 +20,13 @@ CAPACITIES = ("substeps", "photons", "thermal", "ct1", "ct2", "ct3", "pixel_shor
               "coinc_hits", "coinc_combinations")
 OPTIONS = {"waveform": ("dense", "scatter"), "digi_starts": ("dense", "rows"), "pulse_scan": ("dense", "bounded"),
            "thermal_counters": ("all", "hit"), "cluster_fields": ("off", "on"), "binomial": ("jax", "stable"),
-           "sipm_input": ("padded", "compact")}
+           "pulse_model": ("fit", "closed_form"), "sipm_input": ("padded", "compact")}
 # the default of each option: the exact restructures (digi_starts "rows", pulse_scan "bounded") are on, "dense" stays
 # selectable as their equality reference; waveform "dense" and thermal_counters "all" (no approximation) as before
 # cluster_fields "on" adds the member-derived columns a deadtime ladder reads (tstart, tend, nhits, pe_layer, pe_side);
 # "off" (default) leaves the program and its outputs as they were
 DEFAULTS = {"waveform": "dense", "digi_starts": "rows", "pulse_scan": "bounded", "thermal_counters": "all",
-            "cluster_fields": "off", "binomial": "jax", "sipm_input": "padded"}
+            "cluster_fields": "off", "binomial": "jax", "pulse_model": "fit", "sipm_input": "padded"}
 STEP_FLOATS = ("edep", "x0", "y0", "z0", "x1", "y1", "z1", "px0", "py0", "pz0", "p1", "len")
 PERIOD = 1695.0
 
@@ -222,6 +222,7 @@ class Adapter:
     substep_blocks: tuple = ()
     kind: str = "physics"
     support: tuple = ("crv_digis", "crv_reco")
+    pulse_model: str = "fit"
     sipm_input: str = "padded"
     sipm_inputs: int = 0
 
@@ -240,6 +241,7 @@ class Adapter:
                     **({"photon_blocks": list(self.photon_blocks)} if self.photon_blocks else {}),
                     **({"binomial": self.binomial} if self.binomial != "jax" else {}),
                     **({"substep_blocks": list(self.substep_blocks)} if self.substep_blocks else {}),
+                    **({"pulse_model": self.pulse_model} if self.pulse_model != "fit" else {}),
                     **({"sipm_input": self.sipm_input, "sipm_inputs": self.sipm_inputs}
                        if self.sipm_input != "padded" else {}),
                     unsupported=["traps", "NZS", "background", "fused response"],
@@ -542,7 +544,8 @@ class Adapter:
         channels, event = ch[first], d["ev"][first]
         p = FJ.reconstruct_dense(adc, jnp.minimum(n, L), d["starttdc"][first], assets["pedestal"][channels],
                                 assets["pulsearea"][channels], assets["pulseheight"][channels], cfg=self.pcfg,
-                                **({"bounded": True} if self.pulse_mode == "bounded" else {}))
+                                **({"bounded": True} if self.pulse_mode == "bounded" else {}),
+                                **({"model": self.pulse_model} if self.pulse_model != "fit" else {}))
         valid = p["found"] & (n > 0)[:, None]
         if self.pcfg.ignore_channels:
             valid &= ((assets["raw_status"][channels] & 0b010) == 0)[:, None]
@@ -810,6 +813,9 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     Approximation (on in the W6 default capacity file; the code default stays "all"): `thermal_counters` "hit" draws SiPM thermal noise (dark counts) only on the four SiPMs of
     the counters that have an in-window step in the event, instead of on every SiPM ("all", default). A counter with
     no step then has no thermal hits; with the Run 1A conditions such counters carried no digi in real mixed batches.
+    Approximation (absent by default): `pulse_model` "closed_form" gives each reco pulse the Gumbel through its largest
+    window sample and its two neighbours instead of the least-squares fit (crvfastsim.reco.pulsefit_jax._three_point);
+    "fit" (default) is the fit.
     """
     if not jax.config.jax_enable_x64:
         raise ValueError("JAX_ENABLE_X64=1 is required")
@@ -977,4 +983,4 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
                    options["digi_starts"], options["pulse_scan"], options["thermal_counters"], tiers or (),
                    options["cluster_fields"], _per_block("photon_blocks", photon_blocks, blocks), options["binomial"],
                    _per_block("substep_blocks", substep_blocks, blocks), sipm_input=options["sipm_input"],
-                   sipm_inputs=sipm_inputs or 0)
+                   sipm_inputs=sipm_inputs or 0, pulse_model=options["pulse_model"])

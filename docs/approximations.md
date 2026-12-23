@@ -139,6 +139,14 @@ behaviour and any stock-art route outside the chain's levels:
 | W5 | `pulse_fit`: with --jax: 12-sample, 3-round device pulse fit, flagged waveforms refit at full length; full_length runs the NumPy response, which fits every waveform at full length | short_window, full_length | short_window | full_length | exact port: full-length pulse fit port (reco.pulsefit.reconstruct_full; stock Minuit oracle reco.stockfit) | runchain --jax (absent: NumPy response, full-length fit) |
 | W5 | `straight_line_transport` (no switch) | always on | - | no level | Geant4 transport; the stock-equivalent input is Geant4 CrvSteps from art through runchain --steps-input (response and reco only) | - |
 | W5 | `secondaries_library` (no switch) | always on | - | no level | Geant4 secondaries; the stock-equivalent input is Geant4 CrvSteps from art through runchain --steps-input (response and reco only) | - |
+| W6 | `trk_volt_window`: tracker electronics: the threshold searches and the 8-time peak search sum the voltage of every earlier cluster (exact), or only of the K latest before the earliest query (older pulses' tails dropped; lattice sums for TOT, ADC and saturation stay exact; a call whose clusters do not fit runs exactly). 64 gave identical digis on the test piles; 32 moved a two-chord pile's crossing by 212 TDC counts in float32 | exact, 64, 32 | exact | exact | none: the exact electronics digitiser (no TRKFASTSIM_APPROX); stock: StrawDigiMC (Offline TrackerMC) | environment TRKFASTSIM_APPROX (trkfastsim.digi.digi_jax); not applied by the W6 commands |
+| W6 | `trk_sat_rebin`: tracker electronics: the saturation response sampled at the table's step (exact) or F times more coarsely | exact, 2 | exact | exact | none: the exact electronics digitiser (no TRKFASTSIM_APPROX); stock: StrawDigiMC (Offline TrackerMC) | environment TRKFASTSIM_APPROX (trkfastsim.digi.digi_jax); not applied by the W6 commands |
+| W6 | `trk_table_float`: tracker electronics: response tables stored in float32 in both device floats (exact) or at half precision (products and sums unchanged; the voltage sums then run in XLA) | exact, float16, bfloat16 | exact | exact | none: the exact electronics digitiser (no TRKFASTSIM_APPROX); stock: StrawDigiMC (Offline TrackerMC) | environment TRKFASTSIM_APPROX (trkfastsim.digi.digi_jax); not applied by the W6 commands |
+| W6 | `trk_fine_tol`: tracker electronics: the threshold crossing's regula falsi stops at 0.020 ns (exact) or at a coarser tolerance (crossings move by up to about the tolerance) | exact, 0.1 | exact | exact | none: the exact electronics digitiser (no TRKFASTSIM_APPROX); stock: StrawDigiMC (Offline TrackerMC) | environment TRKFASTSIM_APPROX (trkfastsim.digi.digi_jax); not applied by the W6 commands |
+| W6 | `trk_fine_iters`: tracker electronics: at most 10 regula falsi passes for the threshold crossing (exact) or fewer | exact, 3 | exact | exact | none: the exact electronics digitiser (no TRKFASTSIM_APPROX); stock: StrawDigiMC (Offline TrackerMC) | environment TRKFASTSIM_APPROX (trkfastsim.digi.digi_jax); not applied by the W6 commands |
+| W6 | `pulse_kernel`: tracker electronics voltage sums: XLA (default) or the hepsimkernels.device.pulses Triton kernel over the run's own lanes, laid out once per launch (GPU only; the same terms, summed in another order: rounding) | xla, pallas | xla | xla | none: the exact electronics digitiser (no TRKFASTSIM_APPROX); stock: StrawDigiMC (Offline TrackerMC) | environment MU2EFS_PULSE_KERNEL (trkfastsim.digi.digi_jax); not applied by the W6 commands |
+| W6 | `crv_pulse_model`: CRV reco pulses: the least-squares Gumbel fit of each pulse (fit) or the Gumbel through its largest window sample and its two neighbours (closed_form, crvfastsim.reco.pulsefit_jax); tracker unchanged | fit, closed_form | fit | fit | none: the pulse fit (level fit); stock: CrvRecoPulsesFinder (Offline CRVReco) | capacity file response.crv.pulse_model (--device-capacities); not applied by the W6 commands |
+| W6 | `reuse_streams`: tracker donor-frame digi reuse: the streams whose frames are digitised once at setup and reused (default: MuStopPileup and MuBeamFlash, the W6 default file), NeutralsFlash added (neutrals), or EleBeamFlash added as well (all: only the primary's straws and straws with two or more sources digitised per batch; the small EleBeamFlash pool repeats its setup draws) | default, neutrals, all | default | default | none: the default file's reuse (run1a_mix1bb_batch256_exact.json: no reuse); stock: native art mixing (fcl/four_stream_response.fcl) | capacity file response.tracker_reuse.streams (--device-capacities); not applied by the W6 commands |
 | W6 | `finite_donor_pools` (no switch) | always on | - | no level | donor frames read in order and reused when the pool wraps; native art mixing (fcl/four_stream_response.fcl) | - |
 | W6 | `independent_sampler_draws` (no switch) | always on | - | no level | one shared intensity and four conditional Poissons from the JAX RNG, no event replay; stock seeded replay: fcl/four_stream_fast_inputs.fcl | - |
 | W6 | `tracker_crv_only` (no switch) | always on | - | no level | calorimeter and trigger not mixed; native art mixing (fcl/four_stream_response.fcl) | - |
@@ -212,8 +220,31 @@ behaviour and any stock-art route outside the chain's levels:
     with `--jax`, and the runchain timer, which always runs on JAX, refuses it.
   - `below_msc` matters only for run configurations with a below-plane world.
   - The stock-art input for the transport and the secondaries is Geant4 CrvSteps through `--steps-input`.
-- **W6, W8.** These have no switchable approximation yet. The stock alternatives are the native art mixers (W6) and
-  the stock trigger replay on the same digis (W8).
+- **W6, W8.** W8 has no switchable approximation yet. The W6 levels are record-only: the W6 commands record the
+  selected level, and the switch itself is set where it lives (the `TRKFASTSIM_APPROX` and `MU2EFS_PULSE_KERNEL`
+  environment variables, or the capacity file). The stock alternatives are the native art mixers (W6) and the stock
+  trigger replay on the same digis (W8).
+- **W6 opt-in electronics and CRV pulse levels** (all off by default). Measured on one 80 GB A100 against the W6
+  default (three warm passes of 12,800 events, median; two default runs bracket each wave and differ by up to 11 %
+  in float32, so a gain below that is not resolved):
+  - `trk_table_float` float16 or bfloat16: +16 % events/s in float32, none in float64. Held-out fidelity (subrun
+    1194, float32, against stock): every distribution within the stock reseeding floor.
+  - `trk_volt_window`, `trk_sat_rebin`, `trk_fine_tol`, `trk_fine_iters`: no gain resolved in either dtype (the
+    electronics are not the W6 bottleneck). Their fidelity was measured on the unit test piles only: `volt_window`
+    64 gives identical digis there, 32 moves one crossing by 212 TDC counts, and 16 or less moves crossings by
+    200-650 counts.
+  - `pulse_kernel` pallas: 15 % slower in float32 and 18 % in float64; not a W6 route.
+  - `crv_pulse_model` closed_form: +12 % events/s in float32 (at the edge of the 11 % run-to-run spread) and +17 % in
+    float64. The tracker output is identical.
+    CRV cost, paired on the same digis over the held-out subrun (2,720 events): pulses +2.0 % (+28 % in the 2-5 PE
+    bin), PE ratio median 0.992 (68 % in [0.93, 1.04]), pulse time difference 68 % in [-1.0, +0.5] ns, and 2
+    (float32) and 1 (float64) events of 2,720 that lose a coincidence.
+  - On the premixed-pool route none of these adds a resolved gain.
+- **W6 reuse of every donor stream (opt-in file, `reuse_streams` all).** `run1a_mix1bb_batch256_allreuse.json` adds
+  EleBeamFlash to the Neutrals file's reused streams. Gain against the default: +20 % events/s in float32 and +11 %
+  in float64. Fidelity cost (held-out subrun 1194): the EleBeamFlash pool is small, so its frames repeat their setup
+  draws; TOT0/TOT1 chi2/ndf against stock 18.6/16.7 (float32) and 27.6/28.1 (float64), ADC sample shape 217/230,
+  against the stock reseeding floor of 9-21 (TOT) and 128-151 (ADC sample).
 - **W6 device approximations set by the capacity file.** The default Run 1A file
   (`mixing/capacities/run1a_mix1bb_batch256.json`) has two: donor-frame digi reuse for the tracker (`tracker_reuse`,
   [mixing/DEVICE_TRACKER.md](../mixing/DEVICE_TRACKER.md)) and CRV thermal noise only on counters with steps

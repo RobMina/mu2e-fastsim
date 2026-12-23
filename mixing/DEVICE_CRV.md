@@ -167,6 +167,13 @@ total is 0.06-0.10 % lower on average (per seed -0.19 % to +0.05 %, paired error
 per-event shapes are within the default's seed-to-seed spread. A real batch of 256 (A100): CRV 0.103 -> 0.093 s
 (float32), 0.137 -> 0.121 s (float64).
 
+## Closed-form reco pulses (approximation, opt-in)
+
+`"pulse_model": "closed_form"` gives each reco pulse the Gumbel through its largest window sample and its two neighbours
+(`crvfastsim.reco.pulsefit_jax._three_point`, a bisection in the width) instead of the least-squares fit (`"fit"`,
+default). Digis, waveforms and the coincidence finder are unchanged. Recorded as `crv_pulse_model`
+(`mixing/approximations.py`); measured gain and cost in [../docs/approximations.md](../docs/approximations.md).
+
 ## Compact SiPM input (approximation, opt-in)
 
 `"sipm_input": "compact"` (with the capacity `"sipm_inputs"`) gives the SiPM stage only the live hits: the optical

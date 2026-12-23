@@ -809,6 +809,33 @@ def test_binomial_option_default_and_validation(setup):
             adapter(setup, {**cap, "binomial": "stable", "substep_blocks": bad})
 
 
+def test_pulse_model_option_default_and_validation(setup):
+    """pulse_model "fit" is the default and changes nothing (no metadata entry, the same outputs); "closed_form" is
+    recorded in the metadata, leaves the digis unchanged and changes the reco pulses; other names are refused."""
+    cap = capacity()
+    dense, explicit = adapter(setup, cap), adapter(setup, {**cap, "pulse_model": "fit"})
+    closed = adapter(setup, {**cap, "pulse_model": "closed_form"})
+    assert dense.pulse_model == explicit.pulse_model == "fit" and "pulse_model" not in dense.metadata
+    assert explicit.metadata == dense.metadata
+    assert closed.pulse_model == "closed_form" and closed.metadata["pulse_model"] == "closed_form"
+    collection, timing = inputs()
+    key = jax.random.key(23)
+    outs = []
+    for model in (dense, explicit, closed):
+        out, err = run(model.apply, collection, timing, model.assets, key)
+        assert not any(bool(v) for v in err.values()), err
+        outs.append(out)
+    for a, b in zip(jax.tree_util.tree_leaves(outs[0]), jax.tree_util.tree_leaves(outs[1])):
+        np.testing.assert_array_equal(a, b)
+    for a, b in zip(jax.tree_util.tree_leaves(outs[0]["digis"]), jax.tree_util.tree_leaves(outs[2]["digis"])):
+        np.testing.assert_array_equal(a, b)
+    assert outs[0]["pulses"]["mask"].sum() > 0
+    assert any(not np.array_equal(a, b) for a, b in zip(jax.tree_util.tree_leaves(outs[0]["pulses"]),
+                                                        jax.tree_util.tree_leaves(outs[2]["pulses"])))
+    with pytest.raises(ValueError, match="pulse_model"):
+        adapter(setup, {**cap, "pulse_model": "gauss"})
+
+
 def test_substep_blocks_flag_overflow(setup):
     """substep_blocks one below a block's demand flags crv_substeps (the shared buffer does not)."""
     cap = capacity(photons=256, binomial="stable")

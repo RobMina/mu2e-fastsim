@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax, random
 
+from hepsimkernels.device import pulses
 from hepsimkernels.device.rng import gamma_kept, gamma_one as _gamma_one
 from trkfastsim import devfloat as df
 from trkfastsim.digi import digitize as reference
@@ -28,6 +29,57 @@ CHARGE_BLOCK = 4096
 # (a workflow's mu2efastsim.devloops.select must come before that). Setting one on the module overrides it.
 _BACKEND_SIZES = {"BATCH": (2048, 32), "WAVEFORM_CLUSTER_LANES": (262144, 2048), "SATURATION_TILE": (64, 16),
                   "CHARGE_BLOCKS": (16, 1)}
+
+# Opt-in electronics approximations (none by default; the default is the exact digitiser). TRKFASTSIM_APPROX, e.g.
+# "volt_window=8,sat_rebin=2,table_float=float16", or the `approx` argument of _electronics_parts:
+#   volt_window=K   single-time voltage sums (the threshold searches) and the 8-time peak search keep only the K latest
+#                   clusters before the earliest query (older pulses' tails are dropped); lattice sums (TOT, ADC,
+#                   saturation) stay exact; a call whose clusters do not fit the window runs exactly. The fit is
+#                   decided per call over all its lanes: the single-time threshold searches always fit, while the
+#                   8-time peak search runs windowed only when every lane of the launch fits, so for the peak search
+#                   the result can depend on which straws share a launch (the level is opt-in). On chords of a
+#                   few tens of clusters K <= 16 moves the threshold crossings by hundreds of TDC counts; 64 covered
+#                   every contributing cluster of the test piles (identical integer columns, float columns to rounding).
+#   sat_rebin=F     the saturation response is sampled F times more coarsely (F x fewer response steps).
+#   table_float=float16|bfloat16   response tables stored at that precision (products and sums unchanged).
+#   fine_tol=NS     the threshold crossing's regula falsi stops at NS ns instead of 0.020 (fewer refinement passes;
+#                   crossings move by up to about NS).
+#   fine_iters=N    at most N regula falsi passes instead of 10.
+APPROX_ENV = "TRKFASTSIM_APPROX"
+APPROX_LEVELS = {"volt_window": int, "sat_rebin": int, "table_float": str, "fine_tol": float, "fine_iters": int}
+_EXACT_LEVELS = (("sat_rebin", 1), ("fine_tol", 0.020), ("fine_iters", 10))
+TABLE_FLOATS = ("float16", "bfloat16")
+
+
+def approx_key(approx=None):
+    """The electronics approximations as a sorted tuple of (name, value): from `approx` (a dict, a "k=v,..." string or
+    a tuple) or, when None, from TRKFASTSIM_APPROX. Unknown names and bad values are refused."""
+    import os
+    if approx is None:
+        approx = os.environ.get(APPROX_ENV, "")
+    if isinstance(approx, str):
+        approx = dict(item.split("=", 1) for item in approx.replace(" ", "").split(",") if item)
+    out = {}
+    for name, value in dict(approx).items():
+        if name not in APPROX_LEVELS:
+            raise ValueError(f"unknown tracker electronics approximation {name!r} (known: {sorted(APPROX_LEVELS)})")
+        value = APPROX_LEVELS[name](value)
+        if name in ("volt_window", "sat_rebin", "fine_iters") and value < 1 or name == "fine_tol" and not value > 0:
+            raise ValueError(f"tracker approximation {name} must be {'> 0' if name == 'fine_tol' else '>= 1'}, not {value}")
+        if name == "table_float" and value not in TABLE_FLOATS:
+            raise ValueError(f"tracker approximation table_float must be one of {TABLE_FLOATS}, not {value!r}")
+        if (name, value) not in _EXACT_LEVELS:
+            out[name] = value
+    return tuple(sorted(out.items()))
+
+
+def electronics_key(approx=None):
+    """approx_key(approx) plus ("pulse_kernel", impl) when the voltage sums use a kernel other than XLA
+    (MU2EFS_PULSE_KERNEL; table_float forces XLA): what the electronics kernel cache keys on. Empty for the exact
+    default, so the default key and record are unchanged."""
+    key = approx_key(approx)
+    impl = "xla" if "table_float" in dict(key) else pulses.default_impl()
+    return key + ((("pulse_kernel", impl),) if impl != "xla" else ())
 
 
 def __getattr__(name):
@@ -221,19 +273,38 @@ def _saturation_rows(batch, saturation_rows=None):
     return batch if saturation_rows == "auto" and not df.SINGLE else 2 * batch
 
 
+def _electronics_kernel(c, cap, pair_cap, batch, entries=None, saturation_rows=None, approx=None):
+    """_electronics_kernel_cached at the approximation levels of approx (None: TRKFASTSIM_APPROX, read at each call)
+    and the pulse kernel (MU2EFS_PULSE_KERNEL), both part of the cache key (electronics_key)."""
+    return _electronics_kernel_cached(c, cap, pair_cap, batch, entries, saturation_rows, electronics_key(approx))
+
+
 @lru_cache(maxsize=32)
-def _electronics_kernel(c, cap, pair_cap, batch, entries=None, saturation_rows=None):
+def _electronics_kernel_cached(c, cap, pair_cap, batch, entries=None, saturation_rows=None, approx=()):
     """entries: None digitises pair by pair over every lane (default); an int digitises the flat list of present
     (straw, pair) entries, at most `entries` per call, with the same keys and arithmetic. Saturated ends are
     compacted into chunks of 2 * batch rows, the loop's lane count; saturation_rows="auto" uses batch rows in float64,
     where they were measured bit-identical over full passes (in float32 they drift by roundoff, so 2 * batch stays).
     An entry overflow is flagged in entry_overflow, never truncated."""
-    return _electronics_parts(c, cap, pair_cap, batch, entries, saturation_rows).run
+    # approx is already an electronics_key: go straight to the cached parts (approx_key refuses pulse_kernel)
+    return _electronics_parts_cached(c, cap, pair_cap, batch, entries, saturation_rows, approx=approx).run
+
+
+_electronics_kernel.cache_clear = _electronics_kernel_cached.cache_clear
+_electronics_kernel.cache_info = _electronics_kernel_cached.cache_info
+
+
+def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=None, saturation_pool=False,
+                       saturation_tiles=None, bounded_loops=False, approx=None):
+    """See _electronics_parts_cached; approx (None: TRKFASTSIM_APPROX) selects opt-in approximations, keyed with the
+    pulse kernel (electronics_key)."""
+    return _electronics_parts_cached(c, cap, pair_cap, batch, entries, saturation_rows, saturation_pool,
+                                     saturation_tiles, bounded_loops, electronics_key(approx))
 
 
 @lru_cache(maxsize=32)
-def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=None, saturation_pool=False,
-                       saturation_tiles=None, bounded_loops=False):
+def _electronics_parts_cached(c, cap, pair_cap, batch, entries=None, saturation_rows=None, saturation_pool=False,
+                              saturation_tiles=None, bounded_loops=False, approx=()):
     """The electronics kernel `run` (as _electronics_kernel) and, with saturation_pool=True (flat digitisation only),
     the kernels that saturate the ends of many launches together.
 
@@ -252,6 +323,10 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
     if saturation_tiles not in (None, "bounded"):
         raise ValueError("saturation_tiles must be None or 'bounded'")
     srows = _saturation_rows(batch, saturation_rows)
+    opts = dict(approx)
+    window = opts.get("volt_window")
+    fine_tol, fine_iters = opts.get("fine_tol", .020), opts.get("fine_iters", 10)
+    sfac = c.saturationSampleFactor * opts.get("sat_rebin", 1)   # response bins per saturation step
     rb, sr, LB = c.responseBins, c.sampleRate, c.clusterLookbackTime
     R = batch * 2
     rows = jnp.arange(R)
@@ -261,8 +336,8 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
     if rel:
         df.check_common_period(c)
         per_adc, per_tdc = int(round(df.COMMON_PERIOD / c.ADCPeriod)), int(round(df.COMMON_PERIOD / c.TDCLSB))
-    tables = {k: cond["resp_" + k].astype(jnp.float32) for k in ("thresh", "adc", "sat")}
-    dts = c.saturationSampleFactor / sr
+    tables = {k: cond["resp_" + k].astype(opts.get("table_float", jnp.float32)) for k in ("thresh", "adc", "sat")}
+    dts = sfac / sr
     sat_steps = int(np.ceil((c.ttrunc + c.nADCSamples * c.ADCPeriod + 2 * LB) / dts)) + 2
     ticks = jnp.arange(1, c.maxTOT)
     adc_k = jnp.arange(c.nADCSamples)
@@ -272,9 +347,36 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
         cmp = L["t"] <= tlim[:, None] if inclusive else L["t"] < tlim[:, None]
         return jnp.sum(L["valid"] & cmp, axis=1).astype(jnp.int32)
 
-    def volt_lanes(L, tq, path="thresh", cmin=None, lattice=None, lattice_origin=None, lattice_offset=0):
+    # MU2EFS_PULSE_KERNEL=pallas (default xla): the run's own lanes, laid out once per launch, sum through the
+    # hepsimkernels.device.pulses Triton kernel (not saturation tiles, gathered lanes or volt_window calls)
+    pulse_impl = opts.get("pulse_kernel", "xla")   # electronics_key: MU2EFS_PULSE_KERNEL, XLA with table_float
+    if pulse_impl != "xla" and len({v.shape[0] for v in tables.values()}) != 1:
+        raise ValueError("the pulse kernel needs response tables with the same rows (one layout serves all three)")
+
+    def volt_lanes(L, tq, path="thresh", cmin=None, lattice=None, lattice_origin=None, lattice_offset=0, laid=None):
+        tq = tq.reshape(L["t"].shape[0], -1)
+        width = None if window is None or lattice is not None or tq.shape[1] > 8 else window + (tq.shape[1] > 1) * 8
+        if width is None or width >= cap:
+            if laid is not None and path != "sat":
+                return pulses.pulse_sum(L["t"], L["tr"], L["dk"], L["aa"], L["bb"], L["sc"], L["valid"], tq,
+                                        L["dv_a"] if path == "adc" else L["dv_t"], tables[path], rate=sr, bins=rb,
+                                        lookback=LB, first=cmin, lattice=lattice, origin=lattice_origin,
+                                        offset=lattice_offset, dtype=df.FLOAT, impl=pulse_impl, laid=laid)
+            return volt_sum(L, tq, path, cmin, lattice, lattice_origin, lattice_offset, ci)
+        # volt_window: the `width` clusters from the window-th latest before the earliest query; the whole call runs
+        # exactly when, for any of its lanes, they do not reach the latest query's clusters (lax.cond over the call)
+        lo = count_lanes(L, jnp.min(tq, 1) + LB)
+        hi = count_lanes(L, jnp.max(tq, 1) + LB)
+        start = jnp.maximum(lo - window, 0 if cmin is None else cmin)
+        start = jnp.clip(start, 0, cap - width)
+        idx = start[:, None] + jnp.arange(width)[None, :]
+        W = {k: (jnp.take_along_axis(v, idx, 1) if v.ndim == 2 else v) for k, v in L.items()}
+        fits = jnp.all(hi <= start + width)
+        return lax.cond(fits, lambda: volt_sum(W, tq, path, cmin, None, None, 0, idx),
+                        lambda: volt_sum(L, tq, path, cmin, None, None, 0, ci))
+
+    def volt_sum(L, tq, path, cmin, lattice, lattice_origin, lattice_offset, slot):
         t, tr, dk, aa, bb, sc, valid = (L[k] for k in ("t", "tr", "dk", "aa", "bb", "sc", "valid"))
-        tq = tq.reshape(t.shape[0], -1)
         T = tables[path]
         if lattice is None:
             u = ((tq[:, None, :] - t[:, :, None]) * sr + rb / 2.).astype(jnp.float32)
@@ -287,10 +389,11 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
             ix = jnp.clip(jnp.floor(u)[:, :, None] + stride, 0, rb - 1).astype(jnp.int32)
             ir = jnp.clip(jnp.floor(u - tr * sr)[:, :, None] + stride, 0, rb - 1).astype(jnp.int32)
         k = dk[:, :, None]
-        v = aa[:, :, None] * (T[k, ix] + sc[:, :, None] * T[k, ir]) + bb[:, :, None] * (T[k + 1, ix] + sc[:, :, None] * T[k + 1, ir])
+        f32 = lambda x: x.astype(jnp.float32)   # table_float: products from float32 copies of the stored entries
+        v = aa[:, :, None] * (f32(T[k, ix]) + sc[:, :, None] * f32(T[k, ir])) + bb[:, :, None] * (f32(T[k + 1, ix]) + sc[:, :, None] * f32(T[k + 1, ir]))
         ok = valid[:, :, None] & (t[:, :, None] - LB < tq[:, None, :])
         if cmin is not None:
-            ok &= (ci >= cmin[:, None])[:, :, None]
+            ok &= (slot >= cmin[:, None])[:, :, None]
         v = jnp.sum(jnp.where(ok, v, 0).astype(df.FLOAT), axis=1)
         v *= (L["dv_a"] if path == "adc" else L["dv_t"])[:, None]
         return v
@@ -317,14 +420,14 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
             offset = k * _c("SATURATION_TILE")
             tick = offset + jnp.arange(_c("SATURATION_TILE"))
             tq = t0[:, None] + dts * tick[None, :].astype(df.FLOAT)
-            values = volt_lanes(S, tq, "sat", cmin=i0, lattice=c.saturationSampleFactor,
+            values = volt_lanes(S, tq, "sat", cmin=i0, lattice=sfac,
                                 lattice_origin=t0, lattice_offset=offset)
             values = jnp.where(tick[None, :] < nstep[:, None], values, 0)
             return lax.dynamic_update_slice(response, values, (0, offset))
         # a traced bound takes the static loop's index dtype, so the tile body is the same program
         upper = ntiles if tiles is None else tiles.astype(jnp.asarray(ntiles).dtype)
         resp = lax.fori_loop(0, upper, tile, jnp.zeros((n_.shape[0], padded_steps)))
-        scale = c.saturationSampleFactor * S["dv_a"] / S["dv_t"]
+        scale = sfac * S["dv_a"] / S["dv_t"]
         if bounded_loops:   # ADC samples summed over the response tiles that ran, tile by tile
             resp = jnp.minimum(resp, c.saturationVoltage)
 
@@ -442,6 +545,7 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
         keys = jax.vmap(lambda x: random.fold_in(random.fold_in(key, (x >> 32).astype(jnp.uint32)), x.astype(jnp.uint32)))(straw_key)
         base = {"t": t, "tr": tr, "dk": dk, "aa": aa, "bb": bb, "sc": sc, "valid": valid, "dv_a": dv_a, "dv_t": dv_t,
                 "n": n}
+        base_laid = None if pulse_impl == "xla" else pulses.layout(t, tr, dk, aa, bb, sc, valid, tables["thresh"])
 
         def normal(stage, iteration, shape):
             kk = jax.vmap(lambda k: random.fold_in(random.fold_in(k, stage), iteration))(keys)
@@ -454,7 +558,8 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
             return count_lanes(lanes or base, tlim, inclusive)
 
         def volt(tq, path="thresh", cmin=None, lattice=None, lattice_origin=None, lattice_offset=0, lanes=None):
-            return volt_lanes(lanes or base, tq, path, cmin, lattice, lattice_origin, lattice_offset)
+            return volt_lanes(lanes or base, tq, path, cmin, lattice, lattice_origin, lattice_offset,
+                              laid=base_laid if lanes is None else None)
 
         def crosses(ic, time, thr, vcross, active):
             ic = jnp.where(active, jnp.maximum(ic, count(time + LB)), ic)
@@ -506,7 +611,7 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
 
             def finebody(_, state):
                 pre, post, pres, posts, tt, dt = state
-                act = found & (jnp.abs(dt) > .020)
+                act = found & (jnp.abs(dt) > fine_tol)
                 smp = volt(tt)[:, 0]
                 up = smp > thr
                 post = jnp.where(act & up, tt, post)
@@ -517,10 +622,10 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
                 return pre, post, pres, posts, jnp.where(act, newt, tt), jnp.where(act, newt - tt, dt)
             if bounded_loops:   # stop once no lane is refining: later passes leave every lane unchanged
                 _, (_, _, _, _, tt, _) = lax.while_loop(
-                    lambda x: (x[0] < 10) & jnp.any(found & (jnp.abs(x[1][5]) > .020)),
+                    lambda x: (x[0] < fine_iters) & jnp.any(found & (jnp.abs(x[1][5]) > fine_tol)),
                     lambda x: (x[0] + 1, finebody(x[0], x[1])), (jnp.int32(0), (pre, post, pres, posts, tt, dt)))
             else:
-                _, _, _, _, tt, _ = lax.fori_loop(0, 10, finebody, (pre, post, pres, posts, tt, dt))
+                _, _, _, _, tt, _ = lax.fori_loop(0, fine_iters, finebody, (pre, post, pres, posts, tt, dt))
             time = jnp.where(found, tt, time)
             vcross = jnp.where(found, thr, vcross)
             advance = jnp.maximum(star, count(tt + LB))
@@ -613,7 +718,7 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
                         offset = k * _c("SATURATION_TILE")
                         tick = offset + jnp.arange(_c("SATURATION_TILE"))
                         tq = t0[:, None] + dts * tick[None, :].astype(df.FLOAT)
-                        values = volt(tq, "sat", cmin=i0, lattice=c.saturationSampleFactor,
+                        values = volt(tq, "sat", cmin=i0, lattice=sfac,
                                       lattice_origin=t0, lattice_offset=offset)
                         values = jnp.where(tick[None, :] < nstep[:, None], values, 0)
                         return lax.dynamic_update_slice(response, values, (0, offset))
@@ -622,7 +727,7 @@ def _electronics_parts(c, cap, pair_cap, batch, entries=None, saturation_rows=No
                     resp = lax.fori_loop(0, padded_steps // _c("SATURATION_TILE"), tile, jnp.zeros((R, padded_steps)))
                     resp = jnp.minimum(resp[:, :sat_steps], c.saturationVoltage)
                     tq = t0[:, None] + dts * jnp.arange(sat_steps)[None, :].astype(df.FLOAT)
-                    scale = c.saturationSampleFactor * dv_a / dv_t
+                    scale = sfac * dv_a / dv_t
                     def sample(tm):
                         ii = jnp.clip(jnp.trunc((tm[:, None] - tq) * sr + rb / 2.), 0, rb - 1).astype(jnp.int32)
                         return jnp.sum(resp * cond["resp_imp"][ii], 1) * scale
