@@ -179,6 +179,15 @@ def test_cells_follow_sigma():
                                        sm.max_ramp_cells)
                     np.testing.assert_array_equal(c, c0)
                     np.testing.assert_array_equal(h, h0)
+                # within a window (the bars in reach) the cells still cover the crossing interval, with one tail cell
+                # beyond each side of the window; the end cells carry the edge flags
+                lo, hi = 0.3 * HW - 4 * sigma, 0.3 * HW + 4 * sigma
+                cw, hw_ = SM.across_cells(HW, r, sm, lo, hi)
+                assert abs(hw_.sum() - 2 * (HW + r)) < 1e-9
+                assert np.sum((cw + 0.5 * hw_ <= lo + 1e-9) | (cw - 0.5 * hw_ >= hi - 1e-9)) <= 2
+                fl = SM._edge_flags(cw, hw_, HW, r)
+                assert np.sum(fl & 1) == 1 and np.sum((fl & 2) > 0) == 1
+                assert fl[np.argmin(cw)] & 1 and fl[np.argmax(cw)] & 2
 
 
 def test_segments_widen_inwards_with_the_edge_smoothing():
@@ -279,7 +288,7 @@ def _grid(H, r, se, lo, hi, n_log, n_mid):
     strip, or -4 se, up to 2 r + 4 se), uniform in between."""
     s0 = 4.05 * se
     xa = -4.0 * se if se > 0 else 2e-7 * r
-    xb = 2.0 * r + 4.0 * se
+    xb = min(2.0 * min(r, H) + 4.0 * se, H + r)              # the overlap saturates at 2 min(r, H); strips meet
     z = np.linspace(np.log(xa + s0), np.log(xb + s0), n_log)
     x = np.exp(z) - s0
     wz = np.full(n_log, z[1] - z[0])
@@ -392,6 +401,27 @@ def test_far_rows_equal_the_brute_force_offset_average(geom, dtype, se, sigma):
     _compare_with_brute(geom, FAR_LINES["l"], sigma, se, dtype, select, False, 2000, 400, 1e-2)
 
 
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("se", [0.0, 0.5])
+def test_chord_wider_than_the_bar(geom, dtype, se):
+    """A steep line whose chord is wider than the bar (r > HW): on a strip the overlap saturates at 2 HW, when the
+    outer end reaches the far face, and both soft terms follow the outer end."""
+    if "l" not in WIDE_LINES:
+        c = geom.center[[2, 5]]
+        y = c[:, 1]
+        sx, sz = np.array([0.1, -0.05]), np.array([3.0, -2.8])
+        x = np.array([-200.0, 300.0])
+        z = c[:, 2] + np.array([4.0, -10.0])
+        WIDE_LINES["l"] = dict(x0=x - sx * y - K.DET_X_OFFSET, z0=z - sz * y, t0=np.array([80.0, 120.0]), sx=sx, sz=sz)
+
+    def select(r, keys):
+        pairs = np.unique(keys // 4)
+        assert not r["near"].any() and np.all(np.abs(r["E"][pairs, 0]) > HALF_W)
+        return pairs
+    _compare_with_brute(geom, WIDE_LINES["l"], 24.0, se, dtype, select, False, 2000, 400, 1e-2)
+
+
+WIDE_LINES = {}
 NEAR_LINES = {}
 
 

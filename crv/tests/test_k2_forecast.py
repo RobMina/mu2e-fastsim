@@ -473,7 +473,8 @@ def test_combine_refuses_mixed_smearing():
 
 
 def test_combine_adds_cross_channel_couplings():
-    # smeared pairs couple the (e, o) of the SiPMs of one bar: combine places H_cc (c1 < c2) and its transpose
+    # the per-line offset profile couples the (e, o) of the channels of a line: combine places H_cc (c1 < c2) and
+    # its transpose
     nom = K.Nominal()
     pt, _ = _gauge_partial(big=1.0)
     B = np.array([[0.3, 0.1], [0.05, 0.2]])

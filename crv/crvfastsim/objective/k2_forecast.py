@@ -666,24 +666,33 @@ class LineProfile:
         order = np.lexsort((chs, lines))
         ls, cs, Bs, BMs = lines[order], chs[order], B[order], BM[order]
         starts = np.r_[0, np.flatnonzero(np.diff(ls)) + 1, len(ls)]
-        ca, cb, cH = [], [], []
+        if np.any(Bs[:, 2, :] != 0):
+            raise RuntimeError("cross-channel B_bd couplings: not supported (no cosmic bias offsets)")
+        # (e, o) couplings of every two channels of a line, reduced by channel pair as they accumulate (a line at a
+        # coarse resolution crosses hundreds of channels)
+        ukey, HC = np.zeros((0, 2), np.int64), np.zeros((0, 2, 2))
+        ca, cb, cH, n_acc = [], [], [], 0
+
+        def reduce():
+            nonlocal ukey, HC, ca, cb, cH, n_acc
+            kk = np.r_[ukey, np.c_[np.concatenate(ca), np.concatenate(cb)]]
+            ukey, kinv = np.unique(kk, axis=0, return_inverse=True)
+            H_ = np.zeros((len(ukey), 2, 2))
+            np.add.at(H_, kinv.ravel(), np.r_[HC, np.concatenate(cH)])
+            HC = H_
+            ca, cb, cH, n_acc = [], [], [], 0
         for a, b in zip(starts[:-1], starts[1:]):
             if b - a < 2:
                 continue
             ii, jj = np.triu_indices(b - a, 1)
-            X = -np.einsum("nad,nbd->nab", BMs[a + ii], Bs[a + jj])
-            if np.any(X[:, 2, :] != 0) or np.any(X[:, :, 2] != 0):
-                raise RuntimeError("cross-channel B_bd couplings: not supported (no cosmic bias offsets)")
             ca.append(cs[a + ii])
             cb.append(cs[a + jj])
-            cH.append(X[:, :2, :2])
+            cH.append(-np.einsum("nad,nbd->nab", BMs[a + ii, :2], Bs[a + jj, :2]))
+            n_acc += len(ii)
+            if n_acc > 1 << 21:
+                reduce()
         if ca:
-            kk = np.c_[np.concatenate(ca), np.concatenate(cb)]
-            ukey, kinv = np.unique(kk, axis=0, return_inverse=True)
-            HC = np.zeros((len(ukey), 2, 2))
-            np.add.at(HC, kinv.ravel(), np.concatenate(cH))
-        else:
-            ukey, HC = np.zeros((0, 2), np.int64), np.zeros((0, 2, 2))
+            reduce()
         return dict(H_gg=dgg, channels=uc, H_gb=GB, H_bb=BB, cc_channels=ukey, H_cc=HC)
 
 
@@ -794,7 +803,8 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
     ``smear`` (``k2_smear.Smear``): the tracker line's position offset at the CRV is a nuisance per line with the
     Gaussian prior of the track-position resolution (module ``k2_smear``). The rows are the exact chord rows of the
     moved line, re-intersected with every bar in reach; their information is averaged over the offset, the prior is
-    added and the offset profiled per line (``LineProfile``); ``n_crossings`` then counts (line, bar) pairs. The
+    added and the offset profiled per line (``LineProfile``); ``n_crossings`` then counts the (line, bar) pairs in
+    reach, those below ``min_weight`` included. The
     channels of a line then couple, ``cc_channels`` [n, 2] (c1 < c2) and ``H_cc`` [n, 2, 2] ((e, o) of c1 x (e, o)
     of c2; empty without smearing). Smearing does not take cosmic bias offsets (their B_bd would couple across
     channels). ``pad``: pad every
@@ -1150,7 +1160,7 @@ def combine(partials, nom, *, alignment=None, log=print):
     H[ie, ie] = Hbb[:, 0, 0]
     H[io, io] = Hbb[:, 1, 1]
     H[ie, io] = H[io, ie] = Hbb[:, 0, 1]
-    # cross-channel (e, o) couplings of smeared pairs (the SiPMs of a bar share its crossing)
+    # cross-channel (e, o) couplings of the per-line offset profile (the channels of a line share its offset)
     cc_c = np.concatenate([np.asarray(pt.get("cc_channels", np.zeros((0, 2))), np.int64).reshape(-1, 2)
                            for pt in partials])
     cc_h = np.concatenate([np.asarray(pt.get("H_cc", np.zeros((0, 2, 2))), float).reshape(-1, 2, 2)

@@ -25,19 +25,24 @@ inside, partly inside, outside; a cell outside has no row). A cell fully inside 
 Gaussian mass of the cell. On a partly-inside strip (width 2 r at each face) the chord's inside length, and so its PE,
 is linear in the position and vanishes at the shifted face: there the response at the cell centre is carried to
 Gauss-Legendre points in log(distance to the shifted face) (three panels of ``ramp_points`` per cell, around the
-threshold crossing; no extra forward evaluation), since a chord clipping the edge measures its position to about its
+threshold crossing; no extra forward evaluation; the points keep the centre's time and time derivatives, a shift of
+about r / c), since a chord clipping the edge measures its position to about its
 own inside length and the information grows like 1 / x^2 down to the detection threshold. Averaged over the offset,
 the edge information of a line is then about 1 / r and grows like log(1 / smallest slope) over a sample, so the
 edges get a floor on their sharpness (user decision 2026-12-23): ``edge_sigma_mm`` (default 0.5 mm) smooths each
 bar's edges with an independent Gaussian of that width (multiple scattering, the coat, the bar's own edge quality), the
-overlap becoming E_eps[max(x + eps, 0)] - E_eps[max(x - 2 r + eps, 0)] and the strips widening by 4 edge sigmas
+overlap becoming E_eps[max(x + eps, 0)] - E_eps[max(x - 2 r + eps, 0)] (2 H for a chord wider than the bar) and the
+strips widening by 4 edge sigmas
 inwards; 0 keeps the exact geometric edges.
 
 **Approximation.** The chord's geometry Jacobian (``J``) is taken at zero offset: at offset delta the rotations' lever
 arms change by delta, a relative change of about sigma / (distance to the pivot), below a few per cent for the top
-sectors.
+sectors. A chord of nearly zero extent (exactly vertical in the bar's width or length) has strip derivatives of
+log PE in each end separately of order 1 / (2 r), which cancel in an offset but leave rounding noise in the
+rotations' columns; cosmic lines are never exactly vertical.
 
-Across the bar the cells cover the bar's width; along the bar the response is smooth away from the ends (attenuation and
+Across the bar the cells cover the bar's width within the window of the bars in reach (X_w +- n_sigma sigma, tail
+cells beyond); along the bar the response is smooth away from the ends (attenuation and
 propagation on metre scales), so there the rows keep the line's along-bar position and the along offset enters through
 the response's derivatives only. Where the window X_l +- n_sigma sigma reaches an end the response is taken separable,
 R(w, l) = B(w) A(l) / R(w*, l*) (transverse structure times attenuation and end profile; (w*, l*) a point inside the
@@ -107,27 +112,36 @@ def _segments(H, r, ext):
     return np.array([-H - r, -(k - e), k - e, H + r])
 
 
-def across_cells(HW, r, sm):
-    """Cells over the line's mid-plane width position for a bar of half width HW and a chord of width half-extent r:
-    the partly-inside strips (``_segments``) and the fully inside middle. No cell is wider than sigma / 2, so the
-    Gaussian weight varies little over a cell."""
-    br = _segments(HW, r, 4.0 * sm.edge_sigma_mm)
-    h_max = 0.5 * sm.sigma_mm
-    return _cells(br, min(2 * HW / sm.across_cells, h_max), (0, 2), sm.max_ramp_cells, h_max)
-
-
-def along_cells(HL, r, X, sm):
-    """Cells along the bar within the window X +- n_sigma sigma, breaks at the ends shifted by +-r (``_segments``);
-    where the crossing interval [-HL - r, HL + r] extends past the window, one tail cell covers the rest of it (its
-    mass below Phi(-n_sigma))."""
-    s = sm.sigma_mm
-    lo, hi = X - sm.n_sigma * s, X + sm.n_sigma * s
-    br = np.clip(_segments(HL, r, 4.0 * sm.edge_sigma_mm), lo, hi)
-    c, w = _cells(br, sm.along_step * s, (0, 2), sm.max_ramp_cells, 0.5 * s)
-    for a, b in ((-HL - r, min(lo, HL + r)), (max(hi, -HL - r), HL + r)):
+def _window_cells(H, r, lo, hi, step, sm):
+    """Cells of width <= ``step`` over the crossing interval [-H - r, H + r] within the window [lo, hi], breaks at
+    ``_segments``; where the interval extends past the window, one tail cell covers the rest of it on each side (its
+    mass below Phi(-n_sigma) for every bar the window was made for)."""
+    br = np.clip(_segments(H, r, 4.0 * sm.edge_sigma_mm), lo, hi)
+    c, w = _cells(br, step, (0, 2), sm.max_ramp_cells, 0.5 * sm.sigma_mm)
+    for a, b in ((-H - r, min(lo, H + r)), (max(hi, -H - r), H + r)):
         if b - a > 1e-9:
             c, w = np.r_[c, 0.5 * (a + b)], np.r_[w, b - a]
     return c, w
+
+
+def across_cells(HW, r, sm, lo=-np.inf, hi=np.inf):
+    """Cells over the line's mid-plane width position for a bar of half width HW and a chord of width half-extent r:
+    the partly-inside strips (``_segments``) and the fully inside middle, within the window [lo, hi] (the bars' X
+    +- n_sigma sigma). No cell is wider than sigma / 2, so the Gaussian weight varies little over a cell."""
+    return _window_cells(HW, r, lo, hi, min(2 * HW / sm.across_cells, 0.5 * sm.sigma_mm), sm)
+
+
+def along_cells(HL, r, X, sm):
+    """Cells along the bar within the window X +- n_sigma sigma (``_window_cells``)."""
+    s = sm.sigma_mm
+    return _window_cells(HL, r, X - sm.n_sigma * s, X + sm.n_sigma * s, sm.along_step * s, sm)
+
+
+def _edge_flags(c, h, H, r):
+    """Which cells start at the crossing interval's ends: 1 at -H - r, 2 at H + r (3 both)."""
+    tol = 1e-9 * (H + r)
+    return (np.where(np.abs(c - 0.5 * h + H + r) <= tol, 1, 0)
+            + np.where(np.abs(c + 0.5 * h - H - r) <= tol, 2, 0)).astype(np.int64)
 
 
 def plan(p, d, geom, sm, sectors):
@@ -136,7 +150,8 @@ def plan(p, d, geom, sm, sectors):
     groups: ``line``, ``rep`` (representative bar), ``near`` (window reaches an end), ``wstar``, ``lstar``, ``hw``,
     ``hl`` (the class's half width and half length), ``wa``, ``la`` (the world axes of the bar's width and length);
     nodes: ``grp``, ``kind`` (B_NODE across, A_NODE along, STAR_NODE), ``u`` (cell centre: width for B, length for A),
-    ``h`` (cell width);
+    ``h`` (cell width), ``edge`` (``_edge_flags``: the cell starts at an end of the crossing interval, decided here in
+    float64 so that a float32 chord cannot misplace it);
     pairs: ``grp``, ``bar``."""
     names = list(geom.sector_names)
     l2w, hl, C = geom.local_to_world, geom.halflen, geom.center
@@ -147,7 +162,7 @@ def plan(p, d, geom, sm, sectors):
             continue
         isec = names.index(s)
         G = dict(line=[], rep=[], near=[], wstar=[], lstar=[], hw=[], hl=[], wa=[], la=[])
-        N = dict(grp=[], kind=[], u=[], h=[])
+        N = dict(grp=[], kind=[], u=[], h=[], edge=[])
         Q = dict(grp=[], bar=[])
         for layer in np.unique(geom.layer[geom.sector == isec]):
             idx = np.flatnonzero((geom.sector == isec) & (geom.layer == layer))
@@ -186,17 +201,20 @@ def plan(p, d, geom, sm, sectors):
                     G["hl"].append(float(hlen))
                     G["wa"].append(int(wa))
                     G["la"].append(int(la))
-                    uc, hc = across_cells(hw, r_w, sm)
+                    xw_js = Xw[i, js]
+                    uc, hc = across_cells(hw, r_w, sm, xw_js.min() - sm.n_sigma * s_, xw_js.max() + sm.n_sigma * s_)
                     N["grp"] += [g] * len(uc)
                     N["kind"] += [B_NODE] * len(uc)
                     N["u"] += list(uc)
                     N["h"] += list(hc)
+                    N["edge"] += list(_edge_flags(uc, hc, hw, r_w))
                     if near:
                         ua, ha = along_cells(hlen, r_l, xl, sm)
                         N["grp"] += [g] * (len(ua) + 1)
                         N["kind"] += [A_NODE] * len(ua) + [STAR_NODE]
                         N["u"] += list(ua) + [0.0]
                         N["h"] += list(ha) + [0.0]
+                        N["edge"] += list(_edge_flags(ua, ha, hlen, r_l)) + [0]
                     Q["grp"] += [g] * len(js)
                     Q["bar"] += list(idx[js])
         out[s] = dict(line=np.asarray(G["line"], np.int64), rep=np.asarray(G["rep"], np.int64),
@@ -206,6 +224,7 @@ def plan(p, d, geom, sm, sectors):
                       la=np.asarray(G["la"], np.int64),
                       node_grp=np.asarray(N["grp"], np.int64), node_kind=np.asarray(N["kind"], np.int64),
                       node_u=np.asarray(N["u"], float), node_h=np.asarray(N["h"], float),
+                      node_edge=np.asarray(N["edge"], np.int64),
                       pair_grp=np.asarray(Q["grp"], np.int64), pair_bar=np.asarray(Q["bar"], np.int64))
     return out
 
@@ -273,12 +292,12 @@ def ramp_points(xc, h, two_r, touch, q_max, q_min, sm, log_threshold=None):
             x_dim = o0 * np.exp(np.minimum(log_threshold - q_min, 50.0))
     if se > 0:
         s0 = 4.05 * se
-        lo = np.where(touch, -4.0 * se, x_lo)
+        lo = np.where(touch, -4.0 * se, np.maximum(x_lo, -4.0 * se))
     else:
         s0 = 0.0
         floor = np.where(np.isfinite(x_bright), x_bright * np.exp(-10.0), 0.0)
         floor = np.maximum(floor, 1e-12 * x_hi)
-        lo = np.where(touch, np.minimum(floor, 0.5 * x_hi), x_lo)
+        lo = np.where(touch, np.minimum(floor, 0.5 * x_hi), np.maximum(x_lo, floor))
     zl, zh = np.log(lo + s0), np.log(x_hi + s0)
     with np.errstate(invalid="ignore"):
         b1 = np.where(np.isfinite(x_bright), np.log(x_bright * np.exp(-4.0) + s0), zl)
@@ -334,6 +353,7 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
     kind = pl["node_kind"][nsel]
     u = pl["node_u"][nsel]
     nh = pl["node_h"][nsel]
+    nedge = pl["node_edge"][nsel]
     near = pl["near"][ngrp]
     rn = rep_pair[ngrp - g0]
     wn = np.where(kind == B_NODE, u, pl["wstar"][ngrp])
@@ -390,17 +410,22 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
         R = np.flatnonzero(ramp)
         side = np.where(left, 1.0, -1.0)[R]                         # x = side u + H + r
         xc = side * uc[R] + H[R] + r[R]
-        two_r = np.maximum(2.0 * r[R], 1e-9)                       # a vertical chord: a step (edge smoothing only)
+        # the overlap saturates once the inner end has entered (2 r) or, for a chord wider than the bar, once the
+        # outer end has reached the far face (2 H); a vertical chord is a step (edge smoothing only)
+        wide = r[R] > H[R]
+        two_r = np.maximum(np.minimum(2.0 * r[R], 2.0 * H[R]), 1e-9)
+        touch = (nedge[node[R]] & np.where(side > 0, 1, 2)) > 0       # from the plan, in float64
         q_max = np.where(hv[R], q[R], -np.inf).max(1)
         q_min = np.where(hv[R], q[R], np.inf).min(1)
-        xk, dxk = ramp_points(xc, h[R], two_r, xc - 0.5 * h[R] <= 1e-9, q_max, q_min, sm, log_threshold)
+        xk, dxk = ramp_points(xc, h[R], two_r, touch, q_max, q_min, sm, log_threshold)
         m = xk.shape[1]
         uk = side[:, None] * (xk - H[R, None] - r[R, None])
         wk = dxk * _phi((uk - Xa[R, None]) / s) / s
         o, dSx, dSy = soft_overlap(xk, two_r[:, None], se)
         o0 = np.clip(xc, 0.0, two_r)
         # the chord-input derivative of the overlap: the outer end sets x, the inner one x - 2 r (left strip:
-        # x = max end + H, x - 2 r = min end + H; right strip: x = H - min end, x - 2 r = H - max end)
+        # x = max end + H, x - 2 r = min end + H; right strip: x = H - min end, x - 2 r = H - max end); for a chord
+        # wider than the bar the outer end sets both (x - 2 H: the outer end past the far face)
         i_hi = np.where(E[qi[R], axis] > 0, 1 + axis, 4 + axis)
         i_lo = np.where(E[qi[R], axis] > 0, 4 + axis, 1 + axis)
         i_out = np.where(side > 0, i_hi, i_lo)
@@ -408,7 +433,7 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
         e_out = np.zeros((len(R), jq.shape[2]))
         e_in = np.zeros_like(e_out)
         e_out[np.arange(len(R)), i_out] = side
-        e_in[np.arange(len(R)), i_in] = side
+        e_in[np.arange(len(R)), np.where(wide, i_out, i_in)] = side
         c0 = ((xc > 0) / o0)[:, None] * e_out - ((xc > two_r) / o0)[:, None] * e_in      # what the centre carries
         corr = (dSx / o)[..., None] * e_out[:, None] - (dSy / o)[..., None] * e_in[:, None] - c0[:, None]  # [nR, m, 11]
         flat = np.flatnonzero(~ramp)
@@ -421,7 +446,8 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
                    Jq=cat(jq[flat], (jq[R][:, None] + corr[:, :, None, :]).reshape(-1, 4, jq.shape[2])),
                    Jt=cat(jt[flat], np.repeat(jt[R], m, 0)),
                    have=cat(hv[flat], np.repeat(hv[R], m, 0)))
-        order = np.argsort(out["pair"], kind="stable")
+        keep = (out["w"] > 0) & out["have"].any(1)                   # (before the near-end product)
+        order = np.flatnonzero(keep)[np.argsort(out["pair"][keep], kind="stable")]
         return {k_: v[order] for k_, v in out.items()}, np.bincount(qi, mass, minlength=nQ)
 
     far = np.flatnonzero(~pnear)
