@@ -140,6 +140,11 @@ the bench timer uses the published headline pass sizes. No stock jobs were run.
   positrons) into calls of `PAIRS_PER_CALL`. With sampled rows (`tracker_rows=sampled`, no tracker transport) the
   rows time `cetracker.SAMPLED_BIRTHS_PER_CALL` births per call (`--events 2000000`, both dtypes): a call holds no
   tracker records, and the slowest lanes' drain is paid once per 2,000,000 births (measured on one A100-80: 1.8-2.5x the rate of 500,000-birth calls on W3 and W4, both dtypes).
+- **W2 births per call:** W2 rows with the hit library (`tracker_hits=library`) time and score one call of
+  `cetracker.HIT_BIRTHS_PER_CALL` CE births (`--events 1000000`, both dtypes; `run_batches` uses the same size). The
+  CE chain's drain, most of such a row's time, does not grow with the call. The draws are keyed per call and lane, so
+  the call size changes the random stream, not the distributions. The rows above (transported tracker) timed 200,000
+  births per call.
 - **W5, W6, W7:**
   - W6's float32 arm is now pure float32. On main `36362f7b` (#301: the bench defaults to the compact sampling receipt;
     detector outputs unchanged) W6 runs at x198 in both dtypes.
