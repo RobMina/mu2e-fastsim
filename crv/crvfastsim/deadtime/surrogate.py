@@ -1,4 +1,4 @@
-"""Tabulated coincidence surrogate of the deadtime chain (OPTDT A8; an approximation, opt-in).
+"""Tabulated coincidence surrogate of the deadtime chain (an approximation, opt-in).
 
 The exact route turns the mixed CRV steps of a microbunch into reco pulses and coincidences (device_crv + finder).
 This surrogate replaces that response by a library of the exact route's own coincidences, keyed on the deposits
@@ -22,7 +22,7 @@ that made them:
 
 Records are whole coincidences (time, start, end, PE, hits, layers, PE per layer and side, position, sector type,
 first bar), so the ladder's rungs and quality cuts read them as the exact table. Fidelity is checked against the
-exact route on held-out microbunches (OPTDT-plan criteria C1-C4, C7); the library is valid only for the run
+exact route on held-out microbunches (fidelity criteria declared before the run); the library is valid only for the run
 configuration, pools and intensity law it was trained on.
 """
 from __future__ import annotations

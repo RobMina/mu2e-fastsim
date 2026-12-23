@@ -1,4 +1,4 @@
-"""Tabulated coincidence surrogate (crvfastsim.deadtime.surrogate; OPTDT A8): on a synthetic layout where every
+"""Tabulated coincidence surrogate (crvfastsim.deadtime.surrogate): on a synthetic layout where every
 four-layer deposit makes one coincidence a fixed delay later and single-layer noise makes none, the library learns
 the delay, and its response reproduces each microbunch's coincidences (count, unit, time to a bin, records)."""
 import sys

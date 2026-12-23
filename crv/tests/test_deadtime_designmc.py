@@ -307,3 +307,27 @@ def test_design_setups_share_one_context(counters, tmp_path, monkeypatch):
     assert st[1][1][3].zs_pe == 6.0
     a.designs = None
     assert [n for n, _ in FM._design_setups(a)] == ["design"]
+
+
+def test_sector_calibration_scales_and_offsets():
+    """Per-sector PE scale and time offset (DesignResponse.sector_pe_scale / sector_t_offset): applied per
+    piece by its bar's sector, 1 / 0 elsewhere; unknown sector names are refused; sector_calibration moves a scale by
+    (full / design)^(1 / gamma) within clip and keeps sectors without coincidences."""
+    from types import SimpleNamespace
+    dg = SimpleNamespace(sector_names=["A", "B"], sector=np.array([0, 0, 1, 1]))
+    pieces = dict(bar=np.array([0, 1, 2, 3, 2]))
+    pe = np.ones((5, 2), np.float32)
+    delay = np.zeros((5, 2))
+    cfg = D.DesignResponse(sector_pe_scale=(("B", 2.0),), sector_t_offset=(("A", -3.0),))
+    pe2, d2 = D._sector_calibrate(pe, delay, pieces, dg, cfg)
+    np.testing.assert_array_equal(pe2[:, 0], [1, 1, 2, 2, 2])
+    np.testing.assert_array_equal(d2[:, 1], [-3, -3, 0, 0, 0])
+    assert pe2.dtype == np.float32
+    with pytest.raises(ValueError, match="not in the design"):
+        D._sector_calibrate(pe, delay, pieces, dg, D.DesignResponse(sector_pe_scale=(("C", 1.0),)))
+    new = dict(D.sector_calibration({"A": 2.0, "B": 1.0, "C": 0.0}, {"A": 0.5, "B": 1.0, "C": 0.3},
+                                    current=(("B", 1.2),), gamma=2.0, clip=(0.5, 1.5)))
+    assert new == {"A": 1.5, "B": 1.2, "C": 1.0}                     # A: (4)^(1/2) = 2, clipped to 1.5
+    from crvfastsim.deadtime import fastmc as FMC
+    r = FMC._design_response('{"pe_scale": 1.1, "sector_pe_scale": [["B", 2]], "sector_t_offset": [["A", -3]]}')
+    assert r.sector_pe_scale == (("B", 2.0),) and r.sector_t_offset == (("A", -3.0),) and r.pe_scale == 1.1

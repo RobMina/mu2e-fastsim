@@ -396,6 +396,16 @@ SWAP_COVERAGE_MIN = 0.98   # every swapped module's volume inside stock scintill
                            # dropped as in a segment gap, a property of the design, not a missing transport
 
 
+def _design_response(text):
+    """designmc.DesignResponse from --design-response JSON (per-sector calibrations as tuples of pairs)."""
+    from . import designmc as DM
+    fields = json.loads(text)
+    for k in ("sector_pe_scale", "sector_t_offset"):
+        if k in fields:
+            fields[k] = tuple((str(n), float(v)) for n, v in fields[k])
+    return DM.DesignResponse(**fields)
+
+
 def _design_setup(a, spec=None, ctx=None):
     """(design geometry, fom.Context, OpticsConfig, DesignResponse, extra) of a design spec ("nominal", a JSON path
     or string of module.Design fields, or {"swap": ...}: _swap_setup; default --design) on the run configuration's
@@ -422,7 +432,7 @@ def _design_setup(a, spec=None, ctx=None):
                            native_lookup_dir=a.native_lookup_dir)
     dg = M.build(design, ctx.counters, {n: s.yield_per_mev for n, s in ctx.sectors.items()})
     optics = O.OpticsConfig(photon_yield_scale=rc.photon_yield_scale, table_mode=a.table_mode)
-    return dg, ctx, optics, DM.DesignResponse(**json.loads(a.design_response)), {}
+    return dg, ctx, optics, _design_response(a.design_response), {}
 
 
 def _swap_setup(a, sp, ctx=None):
@@ -458,7 +468,7 @@ def _swap_setup(a, sp, ctx=None):
                  swap=dict(sp, mixed=mixed, n_swapped=len(mods),
                            replacements=[r.as_dict() for r in reps], searches=len(searches)),
                  volume_inside=DM.swap_volume_inside(sw, dg0))
-    return sw.dg, sctx, optics, DM.DesignResponse(**json.loads(a.design_response)), extra
+    return sw.dg, sctx, optics, _design_response(a.design_response), extra
 
 
 def _design_setups(a):
