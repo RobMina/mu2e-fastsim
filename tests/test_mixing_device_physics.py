@@ -83,11 +83,32 @@ def test_combined_physical_stream_roundtrip(template, cond, tmp_path):
             trk = root["trkdigi/events"].arrays(library="ak")
             assert {"d_tdc0", "d_tdc1", "d_tot0", "d_tot1", "d_flags", "d_nadc", "d_adc"} <= set(ak.fields(trk))
             assert ak.all(ak.num(trk.d_adc) == 15 * ak.num(trk.d_sid))
+            assert ak.to_numpy(ak.flatten(trk.d_adc)).dtype == np.uint32     # file type kept (uint16 transfer)
             totals["tracker"] += int(ak.sum(ak.num(trk.d_sid)))
             for name in ("digis", "pulses", "clusters"):
                 totals[name] += root["crvfast/" + name].num_entries
     assert all(totals.values()), totals
 
+
+
+@pytest.mark.parametrize("ev", [[0, 1, 1], [1, 0, 1]])
+def test_write_widens_adc_and_orders_rows_by_event(tmp_path, ev):
+    """The uint16 ADC transfer is written as uint32, and rows come out by event whether or not they arrive sorted."""
+    from mixing.device_backend import _write
+    keys = np.array([[1, 2, 3], [1, 2, 4]], np.uint32)
+    empty = {"mask": np.zeros(0, bool), "ev": np.zeros(0, np.int64), "bar": np.zeros(0, np.int64)}
+    tracker = {"mask": np.ones(3, bool), "ev": np.array(ev), "sid": np.array([7, 8, 9], np.uint32),
+               "adc": np.array([[1, 2], [3, 4], [5, 6]], np.uint16)}
+    timing = {name: np.zeros(2) for name in ("mc_pbtime", "reco_pbtime", "event_length")}
+    output = {"digis": empty, "pulses": empty, "clusters": empty, "tracker": tracker, "timing": timing}
+    _write(tmp_path / "fast.root", keys, 0, output, "lz4")
+    with uproot.open(tmp_path / "fast.root") as root:
+        trk = root["trkdigi/events"].arrays(library="ak")
+    expected = {0: (7, [1, 2]), 1: (8, [3, 4]), 2: (9, [5, 6])}
+    rows = [[i for i in np.argsort(ev, kind="stable") if ev[i] == e] for e in (0, 1)]
+    assert trk.d_sid.tolist() == [[expected[i][0] for i in r] for r in rows]
+    assert trk.d_adc.tolist() == [sum((expected[i][1] for i in r), []) for r in rows]
+    assert ak.to_numpy(ak.flatten(trk.d_adc)).dtype == np.uint32
 
 @pytest.mark.slow   # lifted kernels run inside the combined roundtrip
 def test_lifted_kernel_assets_are_explicit_operands():

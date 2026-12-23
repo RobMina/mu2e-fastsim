@@ -339,9 +339,12 @@ def _rows(table, events):
     ev = rows["ev"]
     if ev.dtype.kind not in "iu" or np.any(ev < 0) or np.any(ev >= events):
         raise ValueError("output event index outside requested census")
-    if any(not np.all(np.isfinite(values)) for values in rows.values()):
-        raise ValueError("nonfinite terminal detector output")
+    if any(values.dtype.kind in "fc" and not np.all(np.isfinite(values)) for values in rows.values()):
+        raise ValueError("nonfinite terminal detector output")     # integer and boolean columns are always finite
     return rows
+
+
+FILE_DTYPES = {"adc": np.uint32}    # tracker columns written wider than they cross from the device (combine)
 
 
 COMPRESSIONS = {"zstd1": lambda: uproot.ZSTD(1), "lz4": lambda: uproot.LZ4(1), "none": lambda: None}
@@ -355,12 +358,17 @@ def _write(path, keys, ordinal, output, compression=None):
     n = len(keys)
     crv = tuple(_rows(output[name], n) for name in ("digis", "pulses", "clusters"))
     tracker = _rows(output["tracker"], n)
-    order = np.argsort(tracker["ev"], kind="stable")
-    counts = np.bincount(tracker["ev"], minlength=n)
+    ev = tracker["ev"]
+    # the tracker emits its rows by event already: the stable sort is then the identity and is skipped
+    order = None if np.all(ev[1:] >= ev[:-1]) else np.argsort(ev, kind="stable")
+    counts = np.bincount(ev, minlength=n)
     columns = dict(zip(IDS, keys.T))
     for name, values in tracker.items():
         if name != "ev":
-            values = values[order]
+            if order is not None:
+                values = values[order]
+            if name in FILE_DTYPES:
+                values = values.astype(FILE_DTYPES[name], copy=False)
             columns["d_" + name] = ak.unflatten(values.reshape(-1), counts * values.shape[1]) if values.ndim == 2 else ak.unflatten(values, counts)
     timing = SimpleNamespace(**{name: output["timing"][name][:n] for name in ("mc_pbtime", "reco_pbtime", "event_length")})
     benchmark = {**dict(zip(IDS, keys.T)), "realization": np.arange(n, dtype=np.uint64) + np.uint64(ordinal)}

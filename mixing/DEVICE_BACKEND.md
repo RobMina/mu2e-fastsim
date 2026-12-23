@@ -146,6 +146,11 @@ a writer that dies fails its batch and every later one, which stops the run as a
 holds up to W batches' host arrays at once (about 0.1 GB per batch of 1,024 events with full-digi output), so
 `/dev/shm` needs that much room.
 
+The tracker ADC samples, most of the full-digi bytes, cross from the device as uint16 and are written as uint32
+(`d_adc` keeps its type and values): the tracker clips them to [0, maxADC] (12 bits), and a valid row outside the
+uint16 range rejects the batch (`response/output/tracker_adc_range`). The writer checks finiteness on float columns
+only and skips the by-event reorder when the tracker rows already come by event (they do). The files are unchanged.
+
 ## Device-side loops (core `MU2EFS_DEVICE_LOOPS`, on for this workflow)
 
 The batch step runs many short device loops (tracker electronics crossings and saturation, CRV SiPM and pulse

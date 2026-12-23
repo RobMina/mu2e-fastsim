@@ -92,8 +92,13 @@ def combine(tracker, crv, timing, *, synthetic_inputs=False, output=None):
             rows, over, used = compact_rows({name: td[name] for name in names}, output["tracker_rows"])
             td = {**td, **rows}
             output_errors["output/tracker_rows"], output_usage["output/tracker_rows"] = over, used
+        # ADC samples cross to the host as uint16 (the tracker clips them to [0, maxADC], 12 bits) and are widened to
+        # the file's uint32 by the writer (device_backend._write): the same values, half the transfer; a value out
+        # of the uint16 range on a valid row rejects the batch
+        adc = td["adc"]
+        output_errors["output/tracker_adc_range"] = jnp.any(td["mask"][:, None] & ((adc < 0) | (adc > 65535)))
         trk_columns = {"ev": td["ev"], "mask": td["mask"], "sid": td["sid"].astype(jnp.uint32),
-                       "pmp": td["pmp"].astype(jnp.uint32), "adc": td["adc"].astype(jnp.uint32),
+                       "pmp": td["pmp"].astype(jnp.uint32), "adc": adc.astype(jnp.uint16),
                        "nadc": jnp.full(td["sid"].shape, td["adc"].shape[1], jnp.uint32),
                        "flags": jnp.zeros(td["sid"].shape, jnp.uint32)}
         for name in ("tdc", "tot"):
