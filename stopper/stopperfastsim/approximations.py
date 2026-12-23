@@ -1,6 +1,6 @@
-"""W11 (cosmic-muon stopper, field off): the approximations of stages S0-S3b and S6 (cosmic muons -> stop points in
+"""W11 (cosmic-muon stopper, field off): the approximations of stages S0-S4 and S6 (cosmic muons -> stop points in
 the stopper -> decay or capture at rest -> the decay electron out of the stopper and on through the tracker,
-field off; the stop tag); the scheme is mu2efastsim.approximations. None has a switch yet."""
+field off, digitised and fit as a line; the stop tag); the scheme is mu2efastsim.approximations. None has a switch yet."""
 from mu2efastsim.approximations import Workflow
 
 W11 = Workflow(
@@ -46,6 +46,13 @@ W11 = Workflow(
                                         "not transported: their energy leaves the track",
         "electron_flight_time": "S3b: the electron's time at the envelope is the stop time plus the decay time plus "
                                 "its path in the stopper and the air at its speed where it leaves the stopper",
+        "tracker_window_shift": "S4: each event's clock is moved so the readout window starts where the configured "
+                                "trigger time puts it (t - t_ref + offset); the digitiser's off-spill window, noise "
+                                "and dead time are those of the conditions given, and steps outside the window are "
+                                "counted, not moved",
+        "tracker_line_fit": "S4: the electron's track is the stock-matched off-spill line chain (SimpleTimeCluster, "
+                            "LineFinder, F2 KinematicLine at a fixed 2 GeV/c, no material): scattering of the 10-50 "
+                            "MeV electron is not modelled in the fit",
     },
 )
 
