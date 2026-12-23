@@ -726,7 +726,8 @@ float64. One Xeon Gold 6248 core, 6,000 events per pass, same node:
 The helix fits pick at most one hit per face (the circle's eight Gauss-Newton steps, its final selection and the ZPhi
 pass of each helicity: `helix._face_best`). On a CPU backend the per-face minima are taken over a dense hit x face
 mask; elsewhere they are taken by scatter-min, which a CPU runs as a serial loop (`helix.FACE_BEST`, `_face_mode`; by
-`jax.default_backend()` at trace time). The selection is the same bit for bit either way.
+`jax.default_backend()` at trace time). The selection is the same bit for bit either way for the fits' inputs (face
+indices in [0, 72) on the selectable hits).
 
 ### One-call path on a GPU
 

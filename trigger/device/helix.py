@@ -450,9 +450,9 @@ def _face_best(score, ok, uf):
     s = jnp.where(ok, score, BIG)
     if _face_mode() == "dense":
         m = uf[:, None] == jnp.arange(NFACES, dtype=uf.dtype)[None, :]
-        best = jnp.min(jnp.where(m, s[:, None], BIG), axis=0)
+        best = jnp.min(jnp.where(m, s[:, None], BIG), axis=0, initial=BIG)
         cand = ok & (s == best[uf])
-        first = jnp.min(jnp.where(m & cand[:, None], jnp.arange(H)[:, None], H), axis=0)
+        first = jnp.min(jnp.where(m & cand[:, None], jnp.arange(H)[:, None], H), axis=0, initial=H)
         return cand & (jnp.arange(H) == first[uf])
     best = jnp.full(NFACES, BIG).at[uf].min(s)
     cand = ok & (s == best[uf])

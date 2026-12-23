@@ -256,9 +256,12 @@ def test_face_best_dense_equals_scatter(precision, monkeypatch):
         args = (jnp.asarray(score, ft), jnp.asarray(ok), jnp.asarray(uf, jnp.int32))
         out = {}
         for mode in ("scatter", "dense"):
-            monkeypatch.setattr(helix, "FACE_BEST", mode)
-            batched = np.asarray(jax.jit(jax.vmap(helix._face_best))(*args))
-            single = np.stack([np.asarray(jax.jit(helix._face_best)(*(a[i] for a in args))) for i in range(4)])
+            monkeypatch.setattr(helix, "FACE_BEST", mode)  # read at trace time: a fresh function per mode (no cache)
+            prims = str(jax.make_jaxpr(lambda *a: helix._face_best(*a))(*(a[0] for a in args)))
+            assert ("scatter" in prims) == (mode == "scatter"), mode
+            batched = np.asarray(jax.jit(jax.vmap(lambda *a: helix._face_best(*a)))(*args))
+            one = jax.jit(lambda *a: helix._face_best(*a))
+            single = np.stack([np.asarray(one(*(a[i] for a in args))) for i in range(4)])
             out[mode] = (batched, single)
         assert np.array_equal(out["dense"][0], out["scatter"][0])
         assert np.array_equal(out["dense"][1], out["scatter"][1])
