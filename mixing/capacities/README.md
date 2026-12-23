@@ -14,6 +14,11 @@ NeutralsFlash pools at the stock intensity law.
 | `run1a_mix1bb_batch256_cpu.json` | 256 events | **the W6 default on CPU**: `run1a_mix1bb_batch256.json` with finer tracker end tiers (below) |
 | `run1a_mix1bb_batch256_exact_cpu.json` | 256 events | the exact reference on CPU: `run1a_mix1bb_batch256_exact.json` with the same finer end tiers |
 | `run1a_mix1bb_batch256_neutrals.json` | 256 events | opt-in, a further approximation: the default with NeutralsFlash donor frames reused as well (below) |
+| `run1a_mix1bb_batch256_premix.json` | 256 events | opt-in, an approximation (fidelity in [../../docs/approximations.md](../../docs/approximations.md)): the default with `tracker_reuse` replaced by the premixed background pool (`premix`: 10,000 background events per time shift, [../DEVICE_BACKEND.md](../DEVICE_BACKEND.md)); its `premix` sizes (`copy_rows`, `touched_straws`, `crv_copy`, `compute`) are the usage maxima of 30 batches times 1.3-1.6; `crv_compute` is a first estimate (no touched FEB seen) |
+| `run1a_mix1bb_batch512_premix.json` | 512 events | opt-in, an approximation: `run1a_mix1bb_batch512.json` with the premixed pool, its `premix` sizes the batch-256 ones doubled (`crv_compute` unchanged) |
+| `run1a_mix1bb_batch1024_premix.json` | 1024 events | opt-in, an approximation: `run1a_mix1bb_batch1024.json` with the premixed pool, its `premix` sizes the batch-256 ones times four (`crv_compute` unchanged) |
+| `run1a_mix1bb_batch512_premix_library.json` | 512 events | opt-in, an approximation: `run1a_mix1bb_batch512_premix.json` with the signal library (`signal: "library"`, `library_rows` 24,576) and copied coincidences (`coincidences: "copy_if_untouched"`) (below) |
+| `run1a_mix1bb_batch1024_premix_library.json` | 1024 events | opt-in, an approximation: the batch-1024 premix file with the same two (`library_rows` 49,152); the fastest W6 configuration (below) |
 | `run1a_mix1bb_batch256_allreuse.json` | 256 events | opt-in, under test: the NeutralsFlash file with EleBeamFlash donor frames reused as well (all four streams; below) |
 | `run1a_mix1bb_batch512.json`, `run1a_mix1bb_batch1024.json` | 512, 1,024 events | opt-in, under test: the W6 default with every per-batch buffer scaled by 2 and 4 (below) |
 
@@ -114,6 +119,16 @@ NeutralsFlash pools at the stock intensity law.
   default's `rows.tracker` (`tracker_reuse.precompute_rows` 421,153), so the setup batches, their draws and the saved
   reuse table's key are those of the batch-256 default (without it the budget would follow the scaled
   `rows.tracker`).
+
+- **`run1a_mix1bb_batch512_premix_library.json`, `run1a_mix1bb_batch1024_premix_library.json`** (opt-in): the premix
+  files with `signal: "library"` and `coincidences: "copy_if_untouched"`. The signal library holds about 31 tracker
+  digis per signal frame (2,741 Run 1A signal frames, 86,000 digis). `library_rows`, the library digis copied per
+  batch, is about 1.5 times the batch's demand at 32 digis per event: the demand measured at batch 1,024 over
+  held-out and development passes in float32 and float64 was 31.3 digis per event on average and at most 32.5 in
+  one batch (33,235 digis), against 49,152; the batch-512 size scales it. Padded library rows sort after the valid
+  ones and are never kept, so a larger `library_rows` (131,072 in the measured batch-1024 runs) gives the same
+  digis. The other sizes are the premix files'. The batch-512 file has not run at this `library_rows`; the
+  batch-2,048 analogue did not fit an 80 GB device in the pool build.
 
 - **CPU end tiers** (`*_cpu.json`): on a GPU a launch costs little more for padded straws; on one CPU core every
   padded straw costs its full width. The CPU files keep each file's sizes and options and change only the tracker

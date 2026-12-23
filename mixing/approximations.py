@@ -76,6 +76,37 @@ WORKFLOW = Workflow(
             fidelity="default", alternative=NONE,
             stock="the default file's reuse (run1a_mix1bb_batch256_exact.json: no reuse); stock: " + NATIVE,
             switch=FILE_SWITCH.format("response.tracker_reuse.streams")),
+        Approximation(
+            "premix_pool", "background per signal event: drawn and digitised with the event (off), or one of P "
+            "background events per time shift drawn and digitised once at setup, with only the straws and CRV FEBs "
+            "the primary touches digitised per batch (premix)",
+            levels=("off", "premix"), default="off",
+            sets={"premix": {"device_capacities": CAPACITIES + "run1a_mix1bb_batch256_premix.json"}},
+            fidelity="off", alternative=NONE,
+            stock="a fresh background per event (level off); stock: " + NATIVE,
+            switch=FILE_SWITCH.format("response.premix (mixing.device_premix)")),
+        Approximation(
+            "premix_coincidences", "premixed pool, CRV coincidences of a batch with no FEB the primaries touch: the "
+            "finder run over the merged pulses (recompute) or each event's pool coincidences copied, times moved "
+            "(copy_if_untouched; the finder uses time differences only, so equal to rounding; +12 % events/s in "
+            "float32, +1.5 % in float64 at batch 256)",
+            levels=("recompute", "copy_if_untouched"), default="recompute",
+            sets={"copy_if_untouched": {"premix.coincidences": "copy_if_untouched"}},
+            fidelity="recompute", alternative=NONE,
+            stock="the coincidence finder on every batch (level recompute); stock: CrvCoincidenceFinder (Offline)",
+            switch=FILE_SWITCH.format("response.premix.coincidences")),
+        Approximation(
+            "premix_signal", "premixed pool, the signal primary's tracker digis: the touched straws digitised per "
+            "batch with the pool event's steps (compute), or each signal frame's primary digitised alone once at "
+            "setup and merged with the pool event's digis per batch (library: ROC jitter swapped, window and "
+            "digital dead time over the union; a straw both hit keeps the earlier digi instead of the summed "
+            "waveform, and each signal frame's digis repeat on every event that draws it); the level's file also "
+            "copies coincidences (premix_coincidences copy_if_untouched) at batch 512",
+            levels=("compute", "library"), default="compute",
+            sets={"library": {"device_capacities": CAPACITIES + "run1a_mix1bb_batch512_premix_library.json"}},
+            fidelity="compute", alternative=NONE,
+            stock="the touched straws digitised per batch (level compute); stock: " + NATIVE,
+            switch=FILE_SWITCH.format("response.premix.signal and library_rows")),
     ),
     fixed={
         "finite_donor_pools": "donor frames read in order and reused when the pool wraps; " + NATIVE,
