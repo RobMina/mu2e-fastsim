@@ -225,7 +225,8 @@ was seen); its fidelity against stock is below.
   donor of each stream), the per-panel unit ROC jitter, the tracker digis (CSR by pool event, in output order, with
   analog times and the dead-time clock) and the CRV digis, pulses and coincidence clusters. `premix_table` saves it
   (`mixing.device_premix_table`, keyed like the reuse table plus the CRV adapter, all four donor pools and the
-  sampling law); `python3 -m mixing.device_premix_table build CONFIG OUT --shifts ...` makes it once.
+  sampling law; bench configuration `premix_table`, stream benchmark `--premix-table`);
+  `python3 -m mixing.device_premix_table build CONFIG OUT --shifts ...` makes it once.
 - **Per batch:** `select` gives each signal event the next pool event of its shift (per-shift cursors in the backend
   state); the overlay is replayed from the descriptors (`sample_overlay(given=...)`: no draws, the donor cursors do
   not move), so the truth join and the receipt describe the background actually used.
