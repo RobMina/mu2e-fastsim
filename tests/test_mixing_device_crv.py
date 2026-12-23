@@ -30,6 +30,17 @@ def x64():
         jax.config.update("jax_enable_x64", previous)
 
 
+@pytest.fixture
+def fresh_jax():
+    """Release the compiled programs and traces of the earlier tests before a test that compiles many large ones: the
+    per-PR tier of this file in one process aborted inside the XLA CPU compiler at that test on a 4-core, 16 GB node
+    (not on the GitHub runners). Only the compile cache is released; the test's results do not depend on it."""
+    import gc
+    jax.clear_caches()
+    gc.collect()
+    yield
+
+
 @pytest.fixture(scope="module")
 def template():
     # Resolve the actual public Offline template; tests must never fetch assets.
@@ -906,7 +917,7 @@ def test_sipm_input_compact_validation_and_default(setup):
         adapter(setup, {**cap, "sipm_inputs": 512})
 
 
-def test_sipm_input_compact_does_not_depend_on_capacities(setup):
+def test_sipm_input_compact_does_not_depend_on_capacities(setup, fresh_jax):
     """sipm_input "compact": the charges, digis, pulses and clusters do not depend on the shared photons, thermal,
     cross-talk and pixel-table capacities, on photon_blocks, on substeps (binomial "stable") or on sipm_inputs (any
     sizes that hold the call). A higher thermal rate and cross-talk probability make sure thermal and cross-talk hits
