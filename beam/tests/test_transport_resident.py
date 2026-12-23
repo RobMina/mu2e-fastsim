@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 jax = pytest.importorskip("jax")
+import jax.numpy as jnp  # noqa: E402
 
 from beamfastsim import geometry, transport  # noqa: E402
 from test_boundaries import _state  # noqa: E402
@@ -227,3 +228,55 @@ def test_point_copies_tiles_the_table(tmp_path, monkeypatch):
     assert m["stop_frac_mu_minus"] == pytest.approx(np.sum(stops["q"] < 0) / 12)
     with pytest.raises(SystemExit):
         cli.main(["point", "--g4", "t.npz", "--out", str(out), "--copies", "0"])
+
+
+@pytest.mark.parametrize("z,expect", [(4000.0, 20.0), (4985.0, 2.0), (5030.0, 20.0), (5015.0, 2.0)])
+def test_long_step_only_far_from_the_foils(z, expect):
+    """ds_long_step: a lane steps ds_long only when no foil plane lies within one long step of its start (zero field,
+    straight flight along z; the foil at z 5000)."""
+    prm = transport.Params(ds=2.0, max_steps=10, msc=False, decay=False, z_up=-1e9, ds_long=20.0)
+    res, _ = transport.make_stepper(_uniform_map(0.0), _geom(nfoil=1, z0=5000.0), prm, chunk=1)(
+        jax.random.PRNGKey(1), _state(prm, z=z))
+    assert float(res.x[0, 2]) == pytest.approx(z + expect, abs=1e-9)
+    assert float(res.t[0]) == pytest.approx(expect * np.hypot(40.0, transport.eloss.MMU) / (40.0 * transport.C_MM_NS),
+                                            rel=1e-6)
+
+
+def test_long_step_capped_by_the_decay_and_off_by_default():
+    """The long step ends at the flight left before the sampled decay (7 mm here), and ds_long 0 (the default)
+    keeps the ds step."""
+    assert transport.Params().ds_long == 0.0
+    prm = transport.Params(ds=2.0, max_steps=10, msc=False, decay=True, z_up=-1e9, ds_long=20.0)
+    st = _state(prm, z=4000.0)
+    mmu = transport.eloss.MMU
+    st = st._replace(tau=jnp.zeros_like(st.tau), tau_max=jnp.full_like(st.tau_max, 7.0 * mmu / (40.0 * transport.C_MM_NS)))
+    res, _ = transport.make_stepper(_uniform_map(0.0), _geom(nfoil=1, z0=6000.0), prm, chunk=1)(jax.random.PRNGKey(1), st)
+    assert float(res.x[0, 2]) == pytest.approx(4007.0, abs=1e-6)
+    off, _ = transport.make_stepper(_uniform_map(0.0), _geom(nfoil=1, z0=6000.0), prm._replace(ds_long=0.0), chunk=1)(
+        jax.random.PRNGKey(1), _state(prm, z=4000.0))
+    assert float(off.x[0, 2]) == pytest.approx(4002.0, abs=1e-9)
+
+
+@pytest.mark.parametrize("x64", [True, False])
+def test_long_step_keeps_fates_and_foils(monkeypatch, x64):
+    """With deterministic physics (a foil hit stops the muon; no scattering or decay) in a 1 T field, the long vacuum
+    step gives the lanes the fates (stops, downstream, upstream and wall exits) and foils of the ds step, end points
+    within RK4 rounding of the longer chords, and fewer steps."""
+    monkeypatch.setattr(transport, "_layer", _stop_at_layer)
+    g = _exits_geom()
+    prm = PRM._replace(max_steps=20000)
+    lanes_in = _lanes(n=512)
+    with jax.enable_x64(x64):
+        fm = _uniform_map(1.0)
+        st = transport.initial_state(jax.random.PRNGKey(0), *lanes_in, prm)
+        ref, _ = transport.transport_resident(fm, g, prm, jax.random.PRNGKey(1), st, chunk=50, min_bucket=8)
+        res, _ = transport.transport_resident(fm, g, prm._replace(ds_long=20.0), jax.random.PRNGKey(1), st, chunk=50,
+                                              min_bucket=8)
+    rfate, fate = np.asarray(ref.fate), np.asarray(res.fate)
+    assert {1, 6, 7, 8} <= set(rfate.tolist())
+    assert np.sum(np.asarray(res.nstep)) < 0.8 * np.sum(np.asarray(ref.nstep))
+    same = fate == rfate
+    assert same.mean() >= (0.995 if x64 else 0.98)
+    stop = same & (rfate == 1)
+    np.testing.assert_array_equal(np.asarray(res.foil)[stop], np.asarray(ref.foil)[stop])
+    np.testing.assert_allclose(np.asarray(res.x)[stop], np.asarray(ref.x)[stop], rtol=0, atol=0.05 if x64 else 0.5)

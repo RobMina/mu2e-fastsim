@@ -890,12 +890,13 @@ _BENCH_RESIDENT = {}
 _VS, _VT = Settings._field_defaults["vacuum_step_mm"], Settings._field_defaults["vacuum_turn_cap"]
 
 
-def _bench_resident(vacuum_step=_VS, vacuum_turn_cap=_VT):
+def _bench_resident(vacuum_step=_VS, vacuum_turn_cap=_VT, ds_long=0.0):
     """References and chain for the bench hooks, loaded once per process and configuration (vacuum_step,
-    vacuum_turn_cap: approximation ts_vacuum_step, as Settings.vacuum_step_mm and Settings.vacuum_turn_cap)."""
+    vacuum_turn_cap: approximation ts_vacuum_step, as Settings.vacuum_step_mm and Settings.vacuum_turn_cap; ds_long:
+    approximation ds_long_step, as transport.Params.ds_long)."""
     names = ("TSDEV_REFERENCE", "TSDEV_GDML", "TSDEV_FIELD_CONFIG", "TSDEV_OFFLINE_ROOT", "TSDEV_MAPS", "TSDEV_DS_GEOM",
              "TSDEV_DS_OFFLINE_ROOT", "TSDEV_DS_MAP", "TSDEV_POOL", "TSDEV_DTYPE")
-    key = tuple(os.environ.get(name) for name in names) + (float(vacuum_step), float(vacuum_turn_cap))
+    key = tuple(os.environ.get(name) for name in names) + (float(vacuum_step), float(vacuum_turn_cap), float(ds_long))
     if key not in _BENCH_RESIDENT:
         ref = load_references(_env("TSDEV_REFERENCE").split(":"))
         settings = Settings(vacuum_step_mm=float(vacuum_step), vacuum_turn_cap=float(vacuum_turn_cap))
@@ -903,7 +904,8 @@ def _bench_resident(vacuum_step=_VS, vacuum_turn_cap=_VT):
                            _env("TSDEV_MAPS"), _env("TSDEV_DS_GEOM"), _env("TSDEV_DS_OFFLINE_ROOT"),
                            _env("TSDEV_DS_MAP"),
                            pool=int(os.environ["TSDEV_POOL"]) if os.environ.get("TSDEV_POOL") else None,
-                           settings=settings, dtype=os.environ.get("TSDEV_DTYPE", "float64"))
+                           settings=settings, ds_prm=dst.Params(ds_long=float(ds_long)),
+                           dtype=os.environ.get("TSDEV_DTYPE", "float64"))
         _BENCH_RESIDENT[key] = ref, chain
     return _BENCH_RESIDENT[key]
 
@@ -930,13 +932,14 @@ def bench_prepare(n, seed=None):
     return (chain, data) if seed is None else (chain, data, int(seed))
 
 
-def bench_chain(prepared, seed=20261107, vacuum_step=_VS, vacuum_turn_cap=_VT):
+def bench_chain(prepared, seed=20261107, vacuum_step=_VS, vacuum_turn_cap=_VT, ds_long=0.0):
     """Shared-timer entry point: one full pass TS entrance -> stops; returns the device stop arrays. A seeded
     prepare (fresh inputs) carries the transport seed of its pass, which then replaces ``seed``. vacuum_step and
-    vacuum_turn_cap other than the defaults (approximation ts_vacuum_step) run on a chain built once for them."""
+    vacuum_turn_cap other than the defaults (approximation ts_vacuum_step), and ds_long other than 0 (approximation
+    ds_long_step), run on a chain built once for them."""
     chain, (x, p, t, pdg) = prepared[:2]
-    if (vacuum_step, vacuum_turn_cap) != (_VS, _VT):
-        chain = _bench_resident(vacuum_step, vacuum_turn_cap)[1]
+    if (vacuum_step, vacuum_turn_cap, ds_long) != (_VS, _VT, 0.0):
+        chain = _bench_resident(vacuum_step, vacuum_turn_cap, ds_long)[1]
     if len(prepared) == 3:
         seed = prepared[2]
     ts, ds = run_chain(chain, x, p, t, pdg, seed)
@@ -977,6 +980,9 @@ def main(argv=None):
     ap.add_argument("--vacuum-turn-cap", type=float, default=_VT,
                     help="approximation ts_vacuum_step: also cap those steps at this turning angle [rad] "
                          "(default %(default)s, level long; 0: the sagitta cap only, level sagitta)")
+    ap.add_argument("--ds-long", type=float, default=0.0,
+                    help="approximation ds_long_step: DS steps of up to this length [mm] in vacuum far from foils, "
+                         "absorbers and exits (default 0: the 5 mm step everywhere, level short)")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--pool", type=int, help="TS lanes in flight (default: all inputs)")
     ap.add_argument("--dtype", choices=("float64", "float32"), default="float64")
@@ -999,7 +1005,7 @@ def main(argv=None):
     t0 = time.perf_counter()
     chain = load_chain(a.gdml, a.field_config, a.offline_root, a.maps, a.ds_geom, a.ds_offline_root or a.offline_root,
                        a.ds_map, Settings(step_mm=a.step, vacuum_step_mm=a.vacuum_step,
-                                vacuum_turn_cap=a.vacuum_turn_cap), pool=a.pool,
+                                vacuum_turn_cap=a.vacuum_turn_cap), ds_prm=dst.Params(ds_long=a.ds_long), pool=a.pool,
                        dtype=a.dtype)
     ref = load_references(a.reference, a.limit)
     load_s = time.perf_counter() - t0
@@ -1032,7 +1038,7 @@ def main(argv=None):
     out["pdg_ds"] = np.asarray(pdg_ds)
     jax.block_until_ready(ds.fate)
     meta.update(arm=a.arm, seed=a.seed, step_mm=a.step, vacuum_step_mm=a.vacuum_step,
-                vacuum_turn_cap=a.vacuum_turn_cap, dtype=a.dtype, load_s=load_s,
+                vacuum_turn_cap=a.vacuum_turn_cap, ds_long_mm=a.ds_long, dtype=a.dtype, load_s=load_s,
                 run_s=time.perf_counter() - t0,
                 device=str(jax.devices()[0]), ds_geom=a.ds_geom, approximations=selection.record())
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)

@@ -32,6 +32,17 @@ W1 = Workflow(
                   "levels is 25x looser, and the fixed 2.5 mm step is the closer, slower model",
             switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=); "
                    "Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
+        Approximation(
+            "ds_long_step", "DS stage step length in vacuum: the 5 mm RK4 step everywhere (default, short), or up to "
+            "20 mm where no foil plane, the IPA wall, the TSdA and OPA regions or an exit surface lies within one step "
+            "of the start (so none is stepped over), capped at 0.25 rad of gyration and at the flight left before the "
+            "sampled decay (long)",
+            levels=("short", "long"), default="short", sets={"long": {"ds_long": 20.0}}, fast="long",
+            fidelity="short", alternative=NONE,
+            stock="Geant4 steps the DS vacuum by its own field-propagation limits; both levels are the fastsim's RK4, "
+                  "the long level with 4x longer chords in vacuum only",
+            switch="tsdevice --ds-long; bench_chain(ds_long=); beamfastsim run/point --ds-long; "
+                   "transport.Params.ds_long, ds_long_turn"),
     ),
     fixed={
         "pion_nuclear_interactions": "not modelled: pions reaching the DS are counted, not transported",

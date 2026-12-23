@@ -341,7 +341,7 @@ def test_tsdevice_vacuum_step_level_reaches_the_settings(monkeypatch, tmp_path):
         with pytest.raises(Reached):
             dev.main(base + extra)
     assert seen == [(20.0, 0.1), (20.0, 0.1), (20.0, 0.0), (0.0, 0.1), (20.0, 0.0), (0.0, 0.1)]
-    assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0}
+    assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0, "ds_long": 20.0}
     assert BA.W1.select("fidelity").apply_kwargs({}) == {"arm": "stock-ds", "vacuum_step": 0.0}
     assert BA.W1.select("default").apply_kwargs({}) == {}
 
