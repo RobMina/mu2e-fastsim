@@ -866,6 +866,46 @@ def test_pulse_model_option_default_and_validation(setup):
         adapter(setup, {**cap, "pulse_model": "gauss"})
 
 
+def test_sipm_model_expected_option(setup):
+    """sipm_model "pixel" is the default and changes nothing (no metadata entry, the same outputs); "expected" (an
+    approximation) is recorded in the metadata, gives each fired hit charge capacitance x overvoltage x PE with PE >= 1
+    and no SiPM overflow, runs the whole chain, and keeps the total PE of the pixel model within its statistics (no
+    saturation at these occupancies); other names are refused."""
+    cap = capacity()
+    dense, explicit = adapter(setup, cap), adapter(setup, {**cap, "sipm_model": "pixel"})
+    approx = adapter(setup, {**cap, "sipm_model": "expected"})
+    assert dense.sipm_model == explicit.sipm_model == "pixel" and "sipm_model" not in dense.metadata
+    assert explicit.metadata == dense.metadata and "sipm_live" not in dense.assets
+    assert approx.metadata["sipm_model"] == "expected"
+    live = np.asarray(approx.assets["sipm_live"])
+    assert live.shape == (2,) and np.all((live > 0.5) & (live <= 1))
+    collection, timing = inputs()
+    key = jax.random.key(29)
+    outs = []
+    for model in (dense, explicit, approx):
+        out, err = run(model.apply, collection, timing, model.assets, key)
+        assert not any(bool(v) for v in err.values()), err
+        outs.append(out)
+    for a, b in zip(jax.tree_util.tree_leaves(outs[0]), jax.tree_util.tree_leaves(outs[1])):
+        np.testing.assert_array_equal(a, b)
+    assert outs[2]["digis"]["mask"].sum() > 0 and outs[2]["pulses"]["mask"].sum() > 0
+    s = setup[2].sipm
+    totals = [0.0, 0.0]
+    for i, model in enumerate((dense, approx)):
+        for seed in range(8):   # one program per model: the key is an argument
+            q, err = run(model.charges, collection, timing, model.assets, jax.random.key(31 + seed))
+            assert not any(bool(v) for v in err.values()), err
+            m = q["mask"]
+            totals[i] += float(q["pe"][m].sum())
+            if model is approx:
+                assert np.all(q["pe"][m] >= 1)
+                np.testing.assert_allclose(q["charge"][m], s.capacitance * s.overvoltage * q["pe"][m], rtol=1e-5)
+    assert totals[0] > 50, totals
+    assert abs(totals[1] / totals[0] - 1) < 0.3, totals
+    with pytest.raises(ValueError, match="sipm_model"):
+        adapter(setup, {**cap, "sipm_model": "mean"})
+
+
 def test_substep_blocks_flag_overflow(setup):
     """substep_blocks one below a block's demand flags crv_substeps (the shared buffer does not)."""
     cap = capacity(photons=256, binomial="stable")

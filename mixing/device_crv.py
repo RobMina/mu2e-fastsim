@@ -20,13 +20,15 @@ CAPACITIES = ("substeps", "photons", "thermal", "ct1", "ct2", "ct3", "pixel_shor
               "coinc_hits", "coinc_combinations")
 OPTIONS = {"waveform": ("dense", "scatter"), "digi_starts": ("dense", "rows"), "pulse_scan": ("dense", "bounded"),
            "thermal_counters": ("all", "hit"), "cluster_fields": ("off", "on"), "binomial": ("jax", "stable"),
-           "pulse_model": ("fit", "closed_form"), "sipm_input": ("padded", "compact")}
+           "pulse_model": ("fit", "closed_form"), "sipm_input": ("padded", "compact"),
+           "sipm_model": ("pixel", "expected")}
 # the default of each option: the exact restructures (digi_starts "rows", pulse_scan "bounded") are on, "dense" stays
 # selectable as their equality reference; waveform "dense" and thermal_counters "all" (no approximation) as before
 # cluster_fields "on" adds the member-derived columns a deadtime ladder reads (tstart, tend, nhits, pe_layer, pe_side);
 # "off" (default) leaves the program and its outputs as they were
 DEFAULTS = {"waveform": "dense", "digi_starts": "rows", "pulse_scan": "bounded", "thermal_counters": "all",
-            "cluster_fields": "off", "binomial": "jax", "pulse_model": "fit", "sipm_input": "padded"}
+            "cluster_fields": "off", "binomial": "jax", "pulse_model": "fit", "sipm_input": "padded",
+            "sipm_model": "pixel"}
 STEP_FLOATS = ("edep", "x0", "y0", "z0", "x1", "y1", "z1", "px0", "py0", "pz0", "p1", "len")
 PERIOD = 1695.0
 
@@ -198,6 +200,28 @@ def _particle_props(pdg):
 
 
 @dataclass(frozen=True)
+def _expected_sipm(slot, time, mask, dark, key, live, s, gens=SJ.GENERATIONS):
+    """sipm_model "expected" (an approximation): each optical or thermal hit fires with p_fire(overvoltage) x the live
+    fraction of the pixels it can land on (live: [optical, thermal]) as on a fully recovered pixel (charge
+    capacitance x overvoltage, 1 PE); its cross-talk is drawn by generation, as the pixel model's candidates (4
+    neighbours, then 3: the parent's pixel has just discharged), each neighbour firing with 1 - (1 - cross_talk)^(1/4),
+    and added to the hit's own charge at its time. No recovery, saturation, dead or edge neighbours. Same output keys as
+    SJ.device_sipm (one entry per input hit) and no overflow."""
+    dt = dprec.FLOAT
+    kf, *kg = jax.random.split(key, 1 + gens)
+    p = s.p_fire(s.overvoltage) * jnp.where(dark, live[1], live[0])
+    fired = mask & (jax.random.uniform(kf, mask.shape, dtype=dt) < p)
+    r = 1.0 - (1.0 - s.cross_talk) ** 0.25
+    n = fired.astype(dt)
+    pe = n
+    for g, k in enumerate(kg):
+        n = jax.random.binomial(k, (4.0 if g == 0 else 3.0) * n, r, dtype=dt)
+        pe = pe + n
+    no = jnp.array(False)
+    return dict(slot=slot, time=time, root=jnp.arange(slot.size), fired=fired, pe=pe,
+                charge=(s.capacitance * s.overvoltage) * pe, candidate_overflow=no, stream_overflow=no)
+
+
 class Adapter:
     assets: dict
     capacities: dict
@@ -225,6 +249,7 @@ class Adapter:
     pulse_model: str = "fit"
     sipm_input: str = "padded"
     sipm_inputs: int = 0
+    sipm_model: str = "pixel"
 
     @property
     def metadata(self):
@@ -244,6 +269,7 @@ class Adapter:
                     **({"pulse_model": self.pulse_model} if self.pulse_model != "fit" else {}),
                     **({"sipm_input": self.sipm_input, "sipm_inputs": self.sipm_inputs}
                        if self.sipm_input != "padded" else {}),
+                    **({"sipm_model": self.sipm_model} if self.sipm_model != "pixel" else {}),
                     unsupported=["traps", "NZS", "background", "fused response"],
                     validation="local kernel/packing tests; no production closure or memory qualification")
 
@@ -402,11 +428,14 @@ class Adapter:
             draws = "section"
         s = self.cfg.sipm
         total = slot.size + cap["ct1"] + cap["ct2"] + cap["ct3"]
-        result = SJ.device_sipm(slot, time, mask, keys[-1], assets["pixel_cum"], self.pmap_ncol, assets["dead"],
-                               assets["q_ct"], s.overvoltage, s.time_constant, s.p1, s.p2, s.capacitance,
-                               slot.size, cap["ct1"], cap["ct2"], cap["ct3"], total, cap["pixel_short"],
-                               cap["pixel_long_streams"], cap["pixel_long_hits"], s.n_pixels_x, s.n_pixels_y,
-                               pixel_override=pixels, **({"draws": draws} if draws != "offset" else {}))
+        if self.sipm_model == "expected":   # approximation: no pixel histories (see prepare)
+            result = _expected_sipm(slot, time, mask, pixels >= 0, keys[-1], assets["sipm_live"], s)
+        else:
+            result = SJ.device_sipm(slot, time, mask, keys[-1], assets["pixel_cum"], self.pmap_ncol, assets["dead"],
+                                   assets["q_ct"], s.overvoltage, s.time_constant, s.p1, s.p2, s.capacitance,
+                                   slot.size, cap["ct1"], cap["ct2"], cap["ct3"], total, cap["pixel_short"],
+                                   cap["pixel_long_streams"], cap["pixel_long_hits"], s.n_pixels_x, s.n_pixels_y,
+                                   pixel_override=pixels, **({"draws": draws} if draws != "offset" else {}))
         out = dict(chan=result["slot"], time=result["time"], charge=result["charge"], pe=result["pe"],
                    photon=root[jnp.minimum(result["root"], root.size - 1)], mask=result["fired"])
         order = jnp.lexsort((out["time"], out["chan"], ~out["mask"]))
@@ -823,6 +852,10 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     Approximation (absent by default): `pulse_model` "closed_form" gives each reco pulse the Gumbel through its largest
     window sample and its two neighbours instead of the least-squares fit (crvfastsim.reco.pulsefit_jax._three_point);
     "fit" (default) is the fit.
+    Approximation (absent by default): `sipm_model` "expected" replaces the SiPM pixel model (pixel streams, recovery,
+    cross-talk candidates; "pixel", default) by independent hits on fully recovered pixels with cross-talk drawn by
+    generation and added to the hit's charge (_expected_sipm); the photon arrivals and thermal attempts are unchanged.
+    The ct1-ct3, pixel_short and pixel_long_* capacities are then unused.
     """
     if not jax.config.jax_enable_x64:
         raise ValueError("JAX_ENABLE_X64=1 is required")
@@ -981,6 +1014,12 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
                   template=WF.template(w),
                   coincidence=coincidence,
                   **{name: np.asarray(getattr(cond, name)[:nchan]) for name in ("pedestal", "pulsearea", "pulseheight", "timeoffset")})
+    if options["sipm_model"] == "expected":   # live fractions of the photon-map draw (lrint: bin or bin + 1) and of the
+        w = (pmap / pmap.sum()).ravel()          # thermal draw (uniform over n_pixels_x x n_pixels_y)
+        bx, by = np.divmod(np.arange(w.size), pmap.shape[1])
+        on = np.mean([~dead[(bx + hx) * SI.NPIX + by + hy] for hx in (0, 1) for hy in (0, 1)], axis=0)
+        gx, gy = np.meshgrid(np.arange(s.n_pixels_x), np.arange(s.n_pixels_y), indexing="ij")
+        assets["sipm_live"] = np.array([float(w @ on), float(np.mean(~dead[gx * SI.NPIX + gy]))])
     assets = jax.tree_util.tree_map(lambda x: np.array(x, copy=True), assets)
     for leaf in jax.tree_util.tree_leaves(assets):
         leaf.setflags(write=False)
@@ -990,4 +1029,4 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
                    options["digi_starts"], options["pulse_scan"], options["thermal_counters"], tiers or (),
                    options["cluster_fields"], _per_block("photon_blocks", photon_blocks, blocks), options["binomial"],
                    _per_block("substep_blocks", substep_blocks, blocks), sipm_input=options["sipm_input"],
-                   sipm_inputs=sipm_inputs or 0, pulse_model=options["pulse_model"])
+                   sipm_inputs=sipm_inputs or 0, pulse_model=options["pulse_model"], sipm_model=options["sipm_model"])
