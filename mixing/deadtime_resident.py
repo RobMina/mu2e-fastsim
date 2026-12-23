@@ -658,6 +658,10 @@ def _parser():
     ap.add_argument("--finder", choices=FINDERS, default="host",
                     help="coincidence finder: host (default), device (inside each tier's program; exact) or windows "
                          "(device, combinations over time windows: no slot caps; exact)")
+    ap.add_argument("--surrogate-train", type=Path, default=None, metavar="LIB",
+                    help="also build the tabulated coincidence surrogate's library (crvfastsim.deadtime.surrogate) "
+                         "from this run's exact coincidences (finder host); applied by python -m "
+                         "crvfastsim.deadtime.surrogate")
     ap.add_argument("--pipeline", action="store_true",
                     help="pack and dispatch the next group while the device runs the current one (the same outputs)")
     ap.add_argument("--pool-mode", default="randomReplace")
@@ -704,6 +708,12 @@ def main(argv=None):
     if file_rc != a.rc:
         raise SystemExit(f"capacity file {path} is for run configuration {file_rc!r}, not {a.rc!r}")
     route = Route(env, tiers, u, step_gate=a.step_gate, finder=a.finder, pipeline=a.pipeline)
+    collector = None
+    if a.surrogate_train:
+        if a.finder != "host":
+            raise SystemExit("--surrogate-train needs --finder host (the library keeps each coincidence's first bar)")
+        from crvfastsim.deadtime import surrogate as SG
+        collector = SG.Collector(SG.Units.from_env(env[1], runconfig.REGISTRY[a.rc].counters))
     t_setup = time.perf_counter() - t0
     rng = np.random.default_rng(a.seed)                 # fastmc.main's draws, in the same order
     law = FM.StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
@@ -722,6 +732,8 @@ def main(argv=None):
         t0 = time.perf_counter()
         c = respond(steps, tm, route, a.seed + b0)
         t_resp += time.perf_counter() - t0
+        if collector is not None:
+            collector.add(steps, tm, c)
         c["ev"] = c["ev"] + b0
         parts.append(c)
         print(json.dumps({"bunches_done": b1, "coinc": int(len(c["ev"])), "response_s": round(t_resp, 1),
@@ -751,6 +763,12 @@ def main(argv=None):
                coinc_per_bunch=FM.per_bunch_rates(coinc, a.bunches, names),
                unassigned=float(np.mean(coinc["sector"] < 0)) if len(coinc["sector"]) else 0.0,
                ladder=FM._ladder_rep(lad))
+    if collector is not None:
+        lib = collector.build()
+        SG.save(lib, a.surrogate_train)
+        rep["surrogate_train"] = dict(lib=str(a.surrogate_train), n_coinc=int(lib["n_coinc"]),
+                                      unexplained=float(lib["unexplained"]), cells=int(len(lib["cell_key"])),
+                                      config=json.loads(str(lib["config"])))
     if a.save_coinc:
         a.save_coinc.parent.mkdir(parents=True, exist_ok=True)
         # fastmc --save-coinc's layout; the device finder adds finder "device" (bar -1, see coinc_from_device)

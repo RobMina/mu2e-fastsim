@@ -1,0 +1,341 @@
+"""Tabulated coincidence surrogate of the deadtime chain (OPTDT A8; an approximation, opt-in).
+
+The exact route turns the mixed CRV steps of a microbunch into reco pulses and coincidences (device_crv + finder).
+This surrogate replaces that response by a library of the exact route's own coincidences, keyed on the deposits
+that made them:
+
+- Cells: per microbunch, counter unit (sector, module) and time bin (``bin_ns`` of the bunch, in the digitisation
+  frame: the step time plus the microbunch's MC phase, folded into the bunch period, as onspill and designmc fold
+  the pulses).
+- Features of a cell: the deposit per layer of the unit's steps in the bin and the ``lookback_ns`` before it; the
+  key is (unit, layers above ``layer_mev`` in that window, layers above it in the bin alone (the onset), bin of the
+  window's k-th highest layer deposit in ``edep_edges``), k the sector's coincidence layers (SectorMap.k).
+- Training (``Collector``, fed by the exact route batch by batch): each exact coincidence goes to its first member's
+  unit, at the bin of its start time minus ``delay_ns`` (learned when None: the median distance from a
+  coincidence's start to the most energetic deposit bin of its unit before it), moved back to the nearest bin within
+  the lookback with an onset (layers above threshold in the bin itself). Every cell with at least one layer above
+  threshold in its window is a library entry with the coincidences attributed to it (often none).
+- Response (``apply``): every cell with a layer above threshold draws one library entry of its key uniformly and
+  copies its coincidences (times moved to the cell's bin and the microbunch's reconstructed bunch time); a key not
+  in the library falls back to (unit, layers, onset layers), then to none. Coincidences whose cell has no layer
+  above threshold are not reproduced: training reports their share (``unexplained``).
+
+Records are whole coincidences (time, start, end, PE, hits, layers, PE per layer and side, position, sector type,
+first bar), so the ladder's rungs and quality cuts read them as the exact table. Fidelity is checked against the
+exact route on held-out microbunches (OPTDT-plan criteria C1-C4, C7); the library is valid only for the run
+configuration, pools and intensity law it was trained on.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+RECORD_FLOATS = ("time", "tstart", "tend", "pe")
+RECORD_ARRAYS = ("pe_layer", "pe_side", "pos")
+RECORD_INTS = ("stype", "nhits", "nlayers", "bar")
+
+
+@dataclass(frozen=True)
+class SurrogateConfig:
+    bin_ns: float = 25.0
+    lookback_ns: float = 50.0
+    layer_mev: float = 0.5
+    edep_edges: tuple = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0)
+    period: float = 1695.0
+    delay_ns: float | None = None
+    delay_search_ns: float = 300.0
+
+
+class Units:
+    """Counter units (sector, module) of a CRV geometry: per bar its unit and layer, per unit its sector's k."""
+
+    def __init__(self, sector, module, layer, k_of_sector):
+        sector, module = np.asarray(sector, np.int64), np.asarray(module, np.int64)
+        pair = sector * (int(module.max(initial=0)) + 1) + module
+        keys, self.unit = np.unique(pair, return_inverse=True)
+        self.unit = self.unit.astype(np.int64)
+        self.layer = np.asarray(layer, np.int64)
+        self.n = len(keys)
+        self.n_layers = max(4, int(self.layer.max(initial=0)) + 1)
+        first = np.zeros(self.n, np.int64)
+        first[self.unit[::-1]] = np.arange(len(self.unit))[::-1]
+        self.k = np.asarray(k_of_sector, np.int64)[sector[first]]
+
+    @classmethod
+    def from_env(cls, geom, counters):
+        from .sectors import SectorMap
+        return cls(geom.sector, geom.module, geom.layer, SectorMap(counters).k)
+
+
+def _bins(cfg):
+    return int(np.ceil(cfg.period / cfg.bin_ns))
+
+
+def _features(steps, timing, units, cfg):
+    """(pair event, pair unit, layers above threshold [P, NB], edep bin [P, NB] (-1 below), deposit [P, NB]) of the
+    (microbunch, unit) pairs that have steps."""
+    nb, nl = _bins(cfg), units.n_layers
+    ev = np.asarray(steps["event"], np.int64)
+    bar = np.asarray(steps["bar"], np.int64)
+    ed = np.asarray(steps["edep"], float)
+    t0 = np.asarray(steps["t0"], float)
+    ok = np.isfinite(t0) & (ed > 0) & (bar >= 0)
+    ev, bar, ed, t0 = ev[ok], bar[ok], ed[ok], t0[ok]
+    tb = np.mod(t0 + np.asarray(timing.mc_pbtime, float)[ev], cfg.period)
+    b = np.minimum((tb / cfg.bin_ns).astype(np.int64), nb - 1)
+    pkey = ev * units.n + units.unit[bar]
+    pairs, pid = np.unique(pkey, return_inverse=True)
+    dep = np.zeros((len(pairs), nb, nl))
+    np.add.at(dep, (pid, b, units.layer[bar]), ed)
+    look = int(round(cfg.lookback_ns / cfg.bin_ns))
+    cs = np.cumsum(dep, axis=1)
+    win = cs.copy()
+    if look:
+        win[:, look + 1:] -= cs[:, :-(look + 1)]
+    nlay = (win >= cfg.layer_mev).sum(-1)
+    cur = (dep >= cfg.layer_mev).sum(-1)
+    pe_, pu = pairs // units.n, pairs % units.n
+    k = np.clip(units.k[pu], 1, nl)
+    kth = np.take_along_axis(-np.sort(-win, axis=-1), (k - 1)[:, None, None].repeat(nb, 1), axis=-1)[..., 0]
+    eb = np.where(nlay > 0, np.searchsorted(np.asarray(cfg.edep_edges), kth, side="right"), -1)
+    return pe_, pu, nlay, cur, eb, dep.sum(-1)
+
+
+def _key(unit, nlay, cur, eb, cfg):
+    ne = len(cfg.edep_edges) + 2
+    return ((unit * 8 + nlay) * 8 + cur) * ne + (eb + 1)
+
+
+class Collector:
+    """Training data of the library, batch by batch from the exact route: features of every cell and the exact
+    coincidences (host-finder tables: the first member's bar gives the unit)."""
+
+    def __init__(self, units, cfg=SurrogateConfig()):
+        self.units, self.cfg = units, cfg
+        self.cells, self.coinc, self.peaks, self.n = [], [], [], 0
+
+    def add(self, steps, timing, coinc):
+        cfg, u = self.cfg, self.units
+        n = len(timing.mc_pbtime)
+        pe_, pu, nlay, cur, eb, dep = _features(steps, timing, u, cfg)
+        bar = np.asarray(coinc["bar"], np.int64)
+        if np.any(bar < 0):
+            raise ValueError("surrogate training needs the host finder's coincidence table (first member's bar)")
+        cev = np.asarray(coinc["ev"], np.int64)
+        cu = u.unit[bar]
+        tb = np.asarray(coinc["tstart"], float) + np.asarray(timing.reco_pbtime, float)[cev]
+        # the most energetic deposit bin of the coincidence's unit within delay_search_ns before its start
+        pkey = pe_ * u.n + pu
+        o = np.argsort(pkey)
+        j = np.searchsorted(pkey[o], cev * u.n + cu)
+        has = j < len(o)
+        has[has] = pkey[o[j[has]]] == (cev * u.n + cu)[has]
+        peak = np.full(len(cev), np.nan)
+        nb = dep.shape[1]
+        centres = (np.arange(nb) + 0.5) * cfg.bin_ns
+        for i in np.flatnonzero(has):
+            d = tb[i] - centres
+            sel = (d >= 0) & (d <= cfg.delay_search_ns)
+            row = dep[o[j[i]]]
+            if sel.any() and row[sel].max() > 0:
+                peak[i] = d[sel][np.argmax(row[sel])]
+        live = (nlay > 0)
+        p_idx, b_idx = np.nonzero(live)
+        self.cells.append(dict(ev=pe_[p_idx] + self.n, unit=pu[p_idx], bin=b_idx, nlay=nlay[p_idx, b_idx],
+                               cur=cur[p_idx, b_idx], eb=eb[p_idx, b_idx]))
+        rec = {k: np.asarray(coinc[k]) for k in RECORD_FLOATS + RECORD_ARRAYS + RECORD_INTS}
+        for k in ("time", "tstart", "tend"):
+            rec[k] = np.asarray(rec[k], float) + np.asarray(timing.reco_pbtime, float)[cev]   # digitisation frame
+        rec.update(ev=cev + self.n, unit=cu)
+        self.coinc.append(rec)
+        self.peaks.append(peak)
+        self.n += n
+
+    def build(self):
+        """The library (a dict of arrays; save with np.savez)."""
+        cfg = self.cfg
+        cells = {k: np.concatenate([c[k] for c in self.cells]) for k in self.cells[0]}
+        rec = {k: np.concatenate([c[k] for c in self.coinc]) for k in self.coinc[0]}
+        peaks = np.concatenate(self.peaks)
+        delay = cfg.delay_ns
+        if delay is None:
+            good = np.isfinite(peaks)
+            delay = float(np.median(peaks[good])) if good.any() else 0.0
+        nb = _bins(cfg)
+        cb = np.floor((rec["tstart"] - delay) / cfg.bin_ns).astype(np.int64)
+        ok = (cb >= 0) & (cb < nb)
+        # the cell of each coincidence among the live cells: its bin, or the nearest bin before it within the lookback
+        # that has an onset
+        ckey = (cells["ev"] * self.units.n + cells["unit"]) * nb + cells["bin"]
+        order = np.argsort(ckey)
+
+        def cell_at(bins):
+            rkey = (rec["ev"] * self.units.n + rec["unit"]) * nb + np.clip(bins, 0, nb - 1)
+            j = np.searchsorted(ckey[order], rkey)
+            found = ok & (bins >= 0) & (j < len(order))
+            found[found] = ckey[order[j[found]]] == rkey[found]
+            return np.where(found, order[np.minimum(j, len(order) - 1)], -1)
+        cell_of = cell_at(cb)
+        onset = np.full(len(cb), -1, np.int64)
+        for back in range(int(round(cfg.lookback_ns / cfg.bin_ns)), -1, -1):     # the nearest onset wins
+            c = cell_at(cb - back)
+            has = (c >= 0)
+            has[has] = cells["cur"][c[has]] > 0
+            onset = np.where(has, c, onset)
+        cell_of = np.where(onset >= 0, onset, cell_of)
+        # records sorted by cell; per cell: first record and count
+        keep = cell_of >= 0
+        ro = np.argsort(cell_of[keep], kind="stable")
+        r = {k: v[keep][ro] for k, v in rec.items()}
+        rc = cell_of[keep][ro]
+        count = np.bincount(rc, minlength=len(ckey))
+        first = np.cumsum(count) - count
+        shift = cells["bin"][rc] * cfg.bin_ns
+        for k in ("time", "tstart", "tend"):
+            r[k] = r[k] - shift                                   # relative to the cell's bin start
+        key = _key(cells["unit"], cells["nlay"], cells["cur"], cells["eb"], cfg)
+        ko = np.argsort(key, kind="stable")
+        out = dict(config=json.dumps(dataclasses.asdict(dataclasses.replace(cfg, delay_ns=delay))),
+                   cell_key=key[ko], cell_first=first[ko], cell_count=count[ko],
+                   coarse_key=_key(cells["unit"], cells["nlay"], cells["cur"], np.full(len(key), -1), cfg)[ko],
+                   n_bunches=self.n, n_coinc=len(rec["ev"]), n_attributed=int(keep.sum()),
+                   unexplained=float(1.0 - keep.mean()) if len(keep) else 0.0)
+        out.update({f"rec_{k}": v for k, v in r.items() if k not in ("ev", "unit")})
+        return out
+
+
+def save(lib, path):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, **lib)
+
+
+def load(path):
+    with np.load(path) as f:
+        return {k: f[k] for k in f.files}
+
+
+def apply(steps, timing, lib, units, rng):
+    """The surrogate coincidence table of a batch of microbunches (events are timing rows; fastmc.coinc_table's
+    columns, bar the first member's)."""
+    cfg = SurrogateConfig(**json.loads(str(lib["config"])))
+    cfg = dataclasses.replace(cfg, edep_edges=tuple(cfg.edep_edges))
+    pe_, pu, nlay, cur, eb, _ = _features(steps, timing, units, cfg)
+    p_idx, b_idx = np.nonzero(nlay > 0)
+    ev, unit, b = pe_[p_idx], pu[p_idx], b_idx
+    key = _key(unit, nlay[p_idx, b_idx], cur[p_idx, b_idx], eb[p_idx, b_idx], cfg)
+    keys, kfirst, kcount = np.unique(lib["cell_key"], return_index=True, return_counts=True)
+    pos = np.searchsorted(keys, key)
+    hit = pos < len(keys)
+    hit[hit] = keys[pos[hit]] == key[hit]
+    at = np.minimum(pos, len(keys) - 1)
+    lo, n = np.where(hit, kfirst[at], 0), np.where(hit, kcount[at], 0)
+    miss = ~hit                                                   # fall back to (unit, layers, onset layers)
+    if miss.any():
+        ck = lib["coarse_key"]
+        co = np.argsort(ck, kind="stable")
+        ckeys, cfirst, ccount = np.unique(ck[co], return_index=True, return_counts=True)
+        want = _key(unit[miss], nlay[p_idx, b_idx][miss], cur[p_idx, b_idx][miss], np.full(int(miss.sum()), -1),
+                    cfg)
+        q = np.searchsorted(ckeys, want)
+        ch = q < len(ckeys)
+        ch[ch] = ckeys[q[ch]] == want[ch]
+        qa = np.minimum(q, len(ckeys) - 1)
+        draw = (rng.random(len(want)) * np.where(ch, ccount[qa], 0)).astype(np.int64)
+        pick = np.where(ch, cfirst[qa] + draw, -1)
+        coarse_cell = np.where(pick >= 0, co[np.maximum(pick, 0)], -1)
+    chosen = np.full(len(key), -1, np.int64)
+    chosen[hit] = lo[hit] + (rng.random(int(hit.sum())) * n[hit]).astype(np.int64)
+    if miss.any():
+        chosen[miss] = coarse_cell
+    live = chosen >= 0
+    cell = chosen[live]
+    cnt = lib["cell_count"][cell]
+    first = lib["cell_first"][cell]
+    rows = np.repeat(np.arange(len(cell)), cnt)
+    ridx = np.repeat(first, cnt) + (np.arange(int(cnt.sum())) - np.repeat(np.cumsum(cnt) - cnt, cnt))
+    cev = ev[live][rows]
+    shift = b[live][rows] * cfg.bin_ns - np.asarray(timing.reco_pbtime, float)[cev]
+    out = dict(ev=cev.astype(np.int64))
+    for k in ("time", "tstart", "tend"):
+        out[k] = lib[f"rec_{k}"][ridx] + shift
+    for k in ("pe",):
+        out[k] = lib[f"rec_{k}"][ridx]
+    for k in RECORD_ARRAYS + RECORD_INTS:
+        out[k] = lib[f"rec_{k}"][ridx]
+    o = np.lexsort((out["time"], out["ev"]))
+    return {k: v[o] for k, v in out.items()}
+
+
+# ------------------------------------------------------------------------------------------------------------ CLI
+def _parser():
+    import argparse
+    ap = argparse.ArgumentParser(description="deadtime ladder with the tabulated coincidence surrogate (CPU, NumPy)")
+    ap.add_argument("--lib", type=Path, required=True, help="library npz (deadtime_resident --surrogate-train)")
+    ap.add_argument("--pools", type=Path, required=True, help="manifest JSON of dumped pool files")
+    ap.add_argument("--tracks", type=Path, required=True, help="npz with t_trk: stock selected track times")
+    ap.add_argument("--bunches", type=int, default=2000)
+    ap.add_argument("--batch", type=int, default=1000)
+    ap.add_argument("--seed", type=int, default=20261206)
+    ap.add_argument("--rc", default="run2_v09_mdc2025bj")
+    ap.add_argument("--pool-mode", default="randomReplace")
+    ap.add_argument("--tracks-per-bunch", type=int, default=8)
+    ap.add_argument("--intensity-from", type=Path, default=None)
+    ap.add_argument("--save-coinc", type=Path)
+    ap.add_argument("--out", type=Path, required=True)
+    return ap
+
+
+def main(argv=None):
+    import time
+    from crvfastsim import onspill, runconfig
+    from . import fastmc as FM
+    a = _parser().parse_args(argv)
+    t0 = time.perf_counter()
+    approx = FM.Approximations(pool_mode=a.pool_mode, tracks_per_bunch=a.tracks_per_bunch)
+    pools = FM._pools_from_manifest(a.pools)
+    rc = runconfig.get(a.rc)
+    counters = runconfig.REGISTRY[a.rc].counters
+    units = Units.from_env(rc.geometry(), counters)
+    lib = load(a.lib)
+    t_setup = time.perf_counter() - t0
+    rng = np.random.default_rng(a.seed)                 # the exact route's mixing draws, in the same order
+    law = FM.StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
+                      if a.intensity_from else None)
+    timing_all = FM.event_timing(a.bunches, rng, law)
+    srng = np.random.default_rng([a.seed, 3])
+    parts, t_mix, t_resp, cursor, n_steps = [], 0.0, 0.0, None, 0
+    for b0 in range(0, a.bunches, a.batch):
+        b1 = min(b0 + a.batch, a.bunches)
+        t0 = time.perf_counter()
+        steps, _, _, cursor = FM.draw(pools, b1 - b0, rng, law, approx, cursor)
+        t_mix += time.perf_counter() - t0
+        n_steps += len(steps["event"])
+        tm = onspill.EventTiming(timing_all.keys[:b1 - b0], timing_all.mc_pbtime[b0:b1],
+                                 timing_all.reco_pbtime[b0:b1], timing_all.event_length[b0:b1], law.period)
+        t0 = time.perf_counter()
+        c = apply(steps, tm, lib, units, srng)
+        t_resp += time.perf_counter() - t0
+        c["ev"] = c["ev"] + b0
+        parts.append(c)
+    coinc = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+    lad, names, coinc = FM.deadtime_ladder(coinc, a.bunches, np.load(a.tracks)["t_trk"],
+                                           np.random.default_rng([a.seed, 2]), counters, approx, np.float64)
+    rep = dict(route="surrogate", lib=str(a.lib), lib_config=json.loads(str(lib["config"])), bunches=a.bunches,
+               seed=a.seed, rc=a.rc, steps=n_steps, coinc=int(len(coinc["ev"])),
+               timing_s=dict(setup=t_setup, mix=t_mix, response=t_resp),
+               s_per_bunch=dict(mix=t_mix / a.bunches, response=t_resp / a.bunches,
+                                total=(t_mix + t_resp) / a.bunches),
+               coinc_per_bunch=FM.per_bunch_rates(coinc, a.bunches, names), ladder=FM._ladder_rep(lad))
+    if a.save_coinc:
+        a.save_coinc.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(a.save_coinc, n=a.bunches, route="surrogate", **coinc)
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(rep, indent=1, default=float))
+
+
+if __name__ == "__main__":
+    main()
