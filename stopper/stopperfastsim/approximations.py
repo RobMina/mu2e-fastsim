@@ -1,6 +1,6 @@
-"""W11 (cosmic-muon stopper, field off): the approximations of stages S0-S3a and S6 (cosmic muons -> stop points in
-the stopper -> decay or capture at rest -> the decay electron out of the stopper; the stop tag); the scheme is
-mu2efastsim.approximations. None has a switch yet."""
+"""W11 (cosmic-muon stopper, field off): the approximations of stages S0-S3b and S6 (cosmic muons -> stop points in
+the stopper -> decay or capture at rest -> the decay electron out of the stopper and on through the tracker,
+field off; the stop tag); the scheme is mu2efastsim.approximations. None has a switch yet."""
 from mu2efastsim.approximations import Workflow
 
 W11 = Workflow(
@@ -35,6 +35,17 @@ W11 = Workflow(
         "stop_tag_energy_threshold": "S6: a counter is lit when that deposit reaches the rule's threshold in MeV: no "
                                      "light yield, attenuation along the bar, photo-statistics or electronics, and "
                                      "the counter's time is the muon's arrival at it",
+        "electron_air_to_envelope": "S3b: from the stopper to the tracker envelope the decay electron goes straight "
+                                    "through air only, with the fluctuated electron loss of trkfastsim "
+                                    "fieldsteps.electron_loss and no scattering: frames, supports and other material "
+                                    "outside the envelope are not counted",
+        "electron_tracker_field_off": "S3b: in the tracker envelope the electron is carried by trkfastsim "
+                                      "fieldsteps.transport with no field (straw gas, walls, wires, optional interior "
+                                      "shells; electron loss and a Highland kink per 20 mm chord)",
+        "electron_secondaries_dropped": "S3b: deltas and photons the electron makes after it leaves the stopper are "
+                                        "not transported: their energy leaves the track",
+        "electron_flight_time": "S3b: the electron's time at the envelope is the stop time plus the decay time plus "
+                                "its path in the stopper and the air at its speed where it leaves the stopper",
     },
 )
 
