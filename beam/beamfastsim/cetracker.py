@@ -783,19 +783,21 @@ HIT_BIRTHS_PER_CALL = {"float32": 1_000_000, "float64": 1_000_000}
 def run_batches(births, seed, *, positrons=None, batch=None, **chain_kw):
     """Generator-file births (births_from_starts; W3 DIO, W4 RPC) through run() in calls of `batch` births (default
     BIRTHS_PER_CALL for chain_kw's dtype, float64 as DeviceChain; PAIRS_PER_CALL with positrons;
-    SAMPLED_BIRTHS_PER_CALL with nrow_library, sampled rows). positrons (pair events): the positron births of the
-    same rows, cut at the same rows. Each call has its own seed, SeedSequence([seed, call]), so a call does not
-    repeat another's draws. Yields (first row of the call, run()'s dict) per call; the dicts are those of run(). The
-    sizes allow one call's device outputs at a time: copy what you keep to the host and drop each dict before taking
-    the next (a list of the dicts keeps every call's device outputs, its tracker records or its 2,000,000-lane
-    cechain result, on the device). The last call, of n % batch births, has a shape of its own and compiles once
-    more."""
+    SAMPLED_BIRTHS_PER_CALL with nrow_library, sampled rows; HIT_BIRTHS_PER_CALL with hit_library, drawn hits).
+    positrons (pair events): the positron births of the same rows, cut at the same rows; refused with nrow_library
+    or hit_library, which have no tracker steps for a positron leg. Each call has its own seed, SeedSequence([seed,
+    call]), so a call does not repeat another's draws. Yields (first row of the call, run()'s dict) per call; the
+    dicts are those of run(). The sizes allow one call's device outputs at a time: copy what you keep to the host
+    and drop each dict before taking the next (a list of the dicts keeps every call's device outputs, its tracker
+    records or its 2,000,000-lane cechain result, on the device). The last call, of n % batch births, has a shape of
+    its own and compiles once more."""
     n = len(births)
     if positrons is not None and len(positrons) != n:
         raise ValueError(f"run_batches: {n} births but {len(positrons)} positron births")
     if positrons is not None and (chain_kw.get("nrow_library") is not None or chain_kw.get("hit_library") is not None):
         raise ValueError("run_batches: nrow_library / hit_library have no tracker steps for a positron leg: pass the "
-                         "electron births only (an RPC file without digis runs the electron alone, exactly)")
+                         "electron births only (with nrow_library, which makes no digis, the electron alone gives the "
+                         "same observables; with hit_library it is the approximation rpc_legs=electron)")
     dt = np.dtype(chain_kw.get("dtype", "float64")).name
     if batch is None:
         sizes = PAIRS_PER_CALL if positrons is not None else \
