@@ -276,9 +276,9 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
     hit as their earliest member (by time, then index), over the hits of its first-stage cluster in the other layers
     that are at most the coincidence time window later (W per layer). A passing combination spans at most that window,
     so it is enumerated once, with the same members, slopes and widths: the same outputs as the slot modes, with no
-    bound on the hits per (side or cluster, layer) or on the clusters per row; the cost is H x W^(n-1) per combination
-    of n layers. slot_demand is then the largest window a hit needs; overflow is slot_demand > W. k_tiers then gives
-    the smaller window counts."""
+    bound on the hits per (side or cluster, layer) or on the clusters per row; the cost is n x H x W^(n-1) per
+    combination of n layers (each position takes the anchors of its layer). slot_demand is then the largest window
+    a hit needs; overflow is slot_demand > W. k_tiers then gives the smaller window counts."""
     max_dt, p0, p1, both, v, mti, toff, attach = (tp[i] for i in range(len(TP_COLS)))
     both = both > 0.5
     src = cu if uniform else cut
@@ -355,8 +355,9 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
     def check(n, X, Y, T, ok, A_, first, g):
         """The coincidence test of combinations of n layers, positions in layer order (X, Y, T, ok broadcast to the
         combination shape): each position's widened distance, -inf where the combination fails. A_(a): the slot
-        attribute a at each position; first(a): a at the first position; g: the per-hit cut attributes of the slots
-        (sdt, slo, shi, smsd, sncl, snmin, snmax; None with uniform cuts)."""
+        attribute a at each position; first(a): a at any position (nmin/nmax: constant in a first-stage cluster);
+        g: the per-hit cut attributes of the slots (sdt, slo, shi, smsd, sncl, snmin, snmax; None with uniform
+        cuts)."""
         tmax, tmin = T[0], T[0]
         for p in range(1, n):
             tmax, tmin = jnp.maximum(tmax, T[p]), jnp.minimum(tmin, T[p])

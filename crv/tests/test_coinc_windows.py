@@ -93,7 +93,7 @@ def test_windows_hold_rows_the_slots_overflow(cfg):
     status = np.zeros(4 * len(G.sector), np.int64)
     P = synth.coinc_events(120, G, seed=5, shower_frac=0.5, shower_mean=40)
     H = 64
-    rows = held = 0
+    rows = held = beyond = 0
     for TP, arr in _rows(P, G, status, cfg, H):
         need = int(_run(TP, arr, windows=1, demand=True)["slot_demand"].max())
         win = _run(TP, arr, windows=max(need, 1))
@@ -102,16 +102,37 @@ def test_windows_hold_rows_the_slots_overflow(cfg):
         _assert_rows_equal(wide, win, ~wide["overflow"], "side K=12 vs windows at the demand")
         small = _run(TP, arr, K=2, cluster_slots=H)
         over = np.flatnonzero(small["overflow"])
-        if len(over):   # the rows two slots per (cluster, layer) cannot hold: against a side K that holds them
-            side_need = int(_run(TP, arr, over, K=1, demand=True)["slot_demand"].max())
-            if side_need <= 24:
-                ref = _run(TP, arr, over, K=side_need)
+        beyond += len(over)   # rows two slots per (cluster, layer) cannot hold; the windows hold every row
+        if len(over):         # against a side K that holds them (at most 16: the 4-layer tensor is [2, K^4] per row)
+            need_side = _run(TP, arr, over, K=1, demand=True)["slot_demand"]
+            fit = over[need_side <= 16]
+            if len(fit):
+                ref = _run(TP, arr, fit, K=int(need_side[need_side <= 16].max()))
                 assert not ref["overflow"].any()
-                sub = {k: v[over] for k, v in win.items()}
+                sub = {k: v[fit] for k, v in win.items()}
                 _assert_rows_equal(ref, sub, slice(None), "windows vs side K at its demand (rows K=2 overflows)")
-                held += len(over)
+                held += len(fit)
         rows += len(win["overflow"])
-    assert rows > 50 and held >= 3
+    assert rows > 50 and beyond >= 3 and held >= 1, (rows, beyond, held)
+
+
+def test_windows_equal_times():
+    """Times on a 5 ns grid (many equal times across layers: the anchor's tie-break by index): the windows still
+    give the outputs of the side slots."""
+    G = _coinc_geom()
+    status = np.zeros(4 * len(G.sector), np.int64)
+    P = synth.coinc_events(150, G, seed=21, shower_frac=0.3, shower_mean=25)
+    P = dict(P, time=np.round(np.asarray(P["time"]) / 5.0) * 5.0)
+    rows = ties = 0
+    for TP, arr in _rows(P, G, status, C.FinderConfig(), 64):
+        side, win = _run(TP, arr, K=8), _run(TP, arr, windows=8)
+        ok = ~side["overflow"] & ~win["overflow"]
+        _assert_rows_equal(side, win, ok, "side slots vs windows, equal times")
+        rows += int(ok.sum())
+        v = arr["valid"][ok]
+        t = np.where(v, arr["t"][ok], np.nan)
+        ties += int(sum(len(r[~np.isnan(r)]) - len(np.unique(r[~np.isnan(r)])) for r in t))
+    assert rows > 100 and ties > 100
 
 
 def test_windows_bound_and_exclusive():

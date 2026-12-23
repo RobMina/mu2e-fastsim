@@ -483,6 +483,11 @@ def test_window_tiers_grow_to_the_demand(setup):
     with pytest.raises(RuntimeError, match="host finder"):
         R.grow_slots(json.loads(json.dumps(tiers)), {"coinc_tier_3_slots": R.WINDOWS_MAX + 1})
     assert R.DEVICE_COINC_WINDOW_TIERS[-1][2] <= R.WINDOWS_MAX
+    # the route's own regrowth keeps the window tiers (a file without coinc_tiers): the windows grow to the demand
+    assert "coinc_tiers" not in win.tiers[16]
+    win.grow(16, ["crv_coinc_combinations"], {"coinc_tier_1_slots": 12, "coinc_tier_2_slots": 3})
+    assert win.tiers[16]["coinc_tiers"] == [[4, 512, 12], *R.DEVICE_COINC_WINDOW_TIERS[1:]]
+    assert win.tiers[16]["coinc_combinations"] == caps["coinc_combinations"]
 
 
 def test_device_finder_rows_grow_to_the_demand():

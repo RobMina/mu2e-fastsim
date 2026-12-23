@@ -92,7 +92,8 @@ DEVICE_COINC_TIERS = [[4, 512, 12, 64], [2, 1024, 16, 128], [1, 2048, 16, 256], 
 # finder="windows": the same rows, the combinations enumerated from each hit over the hits of its first-stage cluster
 # within the coincidence time window, `windows` per layer (find_dense windows: no bound on the hits per (cluster,
 # layer) or on the clusters per row; the cost is hits x windows^3 per row). The windows grow to the demand the finder
-# reports (grow_slots), at most WINDOWS_MAX.
+# reports (grow_slots), at most WINDOWS_MAX. A capacity file's own coinc_tiers are kept as they are (their entries say
+# the mode: [events, hits, windows] or [events, hits, slots, cluster_slots]).
 DEVICE_COINC_WINDOW_TIERS = [[4, 512, 8], [2, 1024, 8], [1, 2048, 8], [1, 4096, 8]]
 WINDOWS_MAX = 32
 # the device finder's overflow flags: they grow the tier's finder buffers in place (not by promotion)
@@ -379,7 +380,7 @@ class Route:
         caps = json.loads(json.dumps(self.tiers[rows]))
         device_finder = self.finder != "host"     # the finder buffers exist only in the device finder's programs
         if device_finder and any(f in COINC_FLAGS for f in flags):
-            caps.setdefault("coinc_tiers", device_coinc_tiers(caps))
+            caps.setdefault("coinc_tiers", device_coinc_tiers(caps, windows=self.finder == "windows"))
         for flag in flags:    # an arrival demand that is only a lower bound grows again on the next run
             if flag in BLOCK_FLAGS and BLOCK_FLAGS[flag][0] in caps:
                 _grow_blocks(caps, *BLOCK_FLAGS[flag], usage)
@@ -440,7 +441,8 @@ class Route:
     def pulses(self, steps, timing, seed):
         """Reconstructed pulses of the microbunches of timing (steps["event"]: the timing row, ascending)."""
         if self.finder != "host":
-            raise RuntimeError("Route.pulses needs finder \"host\": with \"device\" the programs return clusters")
+            raise RuntimeError("Route.pulses needs finder \"host\": with a device finder the programs return "
+                               "clusters")
         return self._run(steps, timing, seed)
 
     def device_coinc(self, steps, timing, seed):

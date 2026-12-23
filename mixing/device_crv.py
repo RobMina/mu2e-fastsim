@@ -653,8 +653,11 @@ class Adapter:
         widths = (self.capacities["coinc_hits"],) + tuple(t[1] for t in self.coinc_tiers)
         rows_of = (B,) + tuple(t[0] for t in self.coinc_tiers)
         K0 = self.capacities["coinc_combinations"]
-        slots_of = ((K0, 0, 0),) + tuple((t[2], t[3], 0) if len(t) == 4 else (K0, 0, t[2]) if len(t) == 3
-                                         else (K0, 0, 0) for t in self.coinc_tiers)
+        # (K, cluster_slots, windows) per row width; window tiers take a constant K (unused): a coinc_combinations
+        # regrowth does not recompile them
+        slots_of = ((K0, 0, 0),) + tuple((t[2], t[3], 0) if len(t) == 4 else
+                                         (CJ.K_DEFAULT, 0, t[2]) if len(t) == 3 else (K0, 0, 0)
+                                         for t in self.coinc_tiers)
         a = assets["coincidence"]
         ch = p["bar"] * 4 + p["sipm"]
         outputs, hit_over, comb_over, tier_over = [], jnp.array(False), jnp.array(False), jnp.array(False)
