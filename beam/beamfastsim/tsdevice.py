@@ -108,6 +108,11 @@ CROSS_FRACTION = float(os.environ.get("TSDEV_CROSS_FRACTION", 1 / 64))   # DS-pl
 # fraction of the lanes (in-material lanes beyond it wait a step); 0 runs them on every lane. Every particle draws from
 # its own key and step count (particle_keys), so the bucket and its waits change no particle's random numbers.
 MATERIAL_FRACTION = float(os.environ.get("TSDEV_MATERIAL_FRACTION", 0.5))
+# dE/dx of every material (the step caps' mean loss) only on the lanes whose step chord has material, gathered into a
+# bucket of this fraction of the lanes when they fit (every lane otherwise, so no lane waits); 0 (default) computes it
+# on every lane. A lane without material has a zero column sum, so its caps never read its dE/dx: per-lane results are
+# those of the every-lane path.
+DEDX_FRACTION = float(os.environ.get("TSDEV_DEDX_FRACTION", 0.0))
 TS_CHUNK = int(os.environ.get("TSDEV_TS_CHUNK", 256))     # TS steps per resident chunk (refill and compaction between)
 # generic (non-tube) solids: the lanes whose chord box meets the box of any of them compute their interval lengths
 # in a gathered bucket of this fraction of the lanes (every lane when more are candidates); 0 computes every lane
@@ -373,7 +378,6 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
         h = jnp.minimum(jnp.minimum(s.step_mm, s.max_path_mm - st.path), decay_path)
         h = jnp.minimum(h, 0.1 * pm / jnp.maximum(ehelix.K * jnp.linalg.norm(b0, axis=1), 1e-30))
         h = jnp.where(live, h, 0.0)
-        dedx = dedx_all(pms, mass)
 
         def scale_of(cols):
             mean = jnp.sum(dedx * cols, axis=1)
@@ -406,6 +410,22 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
             h, xn, un, ok = jnp.where(accept, hv, h), jnp.where(pick, xv, xn), jnp.where(pick, uv, un), ok | accept
             cols = jnp.where(pick, colsv, cols)
 
+        n_lanes = h.shape[0]
+        kd = min(n_lanes, max(gather_floor(), int(np.ceil(n_lanes * DEDX_FRACTION)))) if DEDX_FRACTION > 0 else n_lanes
+        if kd >= n_lanes or not M:
+            dedx = dedx_all(pms, mass)
+        else:
+            # only the lanes with material on the chord read dE/dx (the caps of a lane with no column are 1 whatever
+            # its dE/dx, and shortening never starts for it); every lane when they do not fit the bucket
+            has_mat = live & (jnp.sum(cols, axis=1) > 0)
+
+            def gathered_dedx(_):
+                idx = jnp.nonzero(has_mat, size=kd, fill_value=n_lanes)[0]
+                j = jnp.minimum(idx, n_lanes - 1)
+                return jnp.zeros((n_lanes, M), pms.dtype).at[idx].set(dedx_all(pms[j], mass[j]), mode="drop")
+
+            dedx = lax.cond(jnp.sum(has_mat) <= kd, gathered_dedx, lambda _: dedx_all(pms, mass), None)
+
         def scale_on(cols, dedx_, kin_):
             mean = jnp.sum(dedx_ * cols, axis=1)
             length = jnp.sum(cols, axis=1)
@@ -435,7 +455,6 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
         # Shortening cascade: each level gathers the lanes still over a cap into a bucket of at most a fixed
         # fraction of the batch (falling back to every lane when more are pending); the first levels run one round
         # each, the last runs the remaining rounds. Per-lane arithmetic is that of the every-lane loop.
-        n_lanes = h.shape[0]
 
         def gathered(args, pending, frac, it0, rounds):
             """Run the round(s) on the pending lanes, gathered into a bucket of at most frac of the batch (no
@@ -747,13 +766,42 @@ def ds_initial(x, p3, t, q, tau_max, key):
                      dst.lane_keys(key, jnp.arange(n)), jnp.zeros(n, jnp.int32))
 
 
+# The DS stage on the DS-entering lanes only: gathered (in input order, padded to a power of two of at least the
+# bucket floor with inert lanes) before the first DS chunk, instead of a first chunk over every TS lane (a few
+# percent of which enter the DS). Each lane keeps its own key (ds_initial keys it by its input index first), so
+# every particle's DS history is unchanged. TSDEV_DS_GATHER=1 / 0 forces it; unset: on a CPU only, where a chunk
+# costs per lane.
+_DS_GATHER = os.environ.get("TSDEV_DS_GATHER", "")
+
+
+def ds_gather():
+    """Whether transport_ds gathers the DS-entering lanes first (TSDEV_DS_GATHER, else on a CPU only)."""
+    return _DS_GATHER == "1" if _DS_GATHER in ("0", "1") else _on_cpu()
+
+
 def transport_ds(ds_chunk, prm, x, p3, t, q, tau_max, enter, key, min_bucket=256):
     """DS stage on the lanes with `enter`; other lanes are inert (fate 9) and keep foil -1."""
     k_lane, key = jax.random.split(key)
     st = ds_initial(x, p3, t, q, tau_max, k_lane)
     st = st._replace(fate=jnp.where(enter, 0, 9).astype(jnp.int32))
-    out, _ = run_resident(ds_chunk, st, _ds_live, _ds_kill, key, max_chunks=int(np.ceil(dst.iteration_budget(prm) / DS_CHUNK)),
-                          min_bucket=min_bucket, strict=False, warm_ladder=WARM_LADDER)
+    budget = int(np.ceil(dst.iteration_budget(prm) / DS_CHUNK))
+    n = st.fate.shape[0]
+    rows = np.flatnonzero(np.asarray(enter)) if ds_gather() else None
+    m = None if rows is None or not len(rows) else max(min_bucket, 1 << int(np.ceil(np.log2(len(rows)))))
+    if rows is not None and not len(rows):
+        return st._replace(fate=jnp.full_like(st.fate, 9))
+    if m is None or m >= n:
+        out, _ = run_resident(ds_chunk, st, _ds_live, _ds_kill, key, max_chunks=budget, min_bucket=min_bucket,
+                              strict=False, warm_ladder=WARM_LADDER)
+    else:
+        k = len(rows)
+        sel = jnp.asarray(np.concatenate([rows, np.full(m - k, rows[0])]))
+        sub = jax.tree_util.tree_map(lambda a: a[sel], st)
+        sub = sub._replace(fate=sub.fate.at[k:].set(9))                  # padding lanes are inert
+        sub, _ = run_resident(ds_chunk, sub, _ds_live, _ds_kill, key, max_chunks=budget, min_bucket=min_bucket,
+                              strict=False, warm_ladder=WARM_LADDER)
+        rj = jnp.asarray(rows)
+        out = jax.tree_util.tree_map(lambda a, b: a.at[rj].set(b[:k]), st, sub)
     return out._replace(fate=jnp.where(out.fate == 0, 9, out.fate))
 
 

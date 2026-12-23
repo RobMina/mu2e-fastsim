@@ -5,6 +5,7 @@
                              [--dtype float64|float32] [--driver resident|host]
   python3 -m beamfastsim point --g4 g4ref.npz --out DIR [--geom F] [--n N] [--repeat R] [--stops-out F]
                                [--dtype float64|float32] [--driver resident|host]   (fastsimkit beam_point)
+                               [--pool LANES] [--min-bucket M]      (resident driver lane pool / drain bucket floor)
   python3 -m beamfastsim compare --g4 g4ref.npz --fast fast.npz --out DIR
   python3 -m beamfastsim fieldcheck            (field map lookups vs the text map at sampled grid points)
   python3 -m beamfastsim gunfile --g4 g4ref.npz --out particles.txt [--charge keep|plus|minus]
@@ -92,7 +93,8 @@ def _run(a, g, n, geom, prm, dtype, driver):
     def go(key, st):
         if driver == "host":
             return transport.transport_all(fm, geom, prm, key, st, chunk=a.chunk)
-        return transport.transport_resident(fm, geom, prm, key, st, chunk=a.chunk)
+        return transport.transport_resident(fm, geom, prm, key, st, chunk=a.chunk,
+                                            min_bucket=getattr(a, "min_bucket", 256), pool=getattr(a, "pool", None))
     t0 = time.time()
     fm = fieldmap.to_device(fieldmap.load(f"{MAPS}/{MAP}.header"))
     t_load = time.time() - t0
@@ -226,6 +228,11 @@ def _device_args(s):
     s.add_argument("--layer-fraction", dest="layer_fraction", type=float, default=None,
                    help="gathered foil/IPA layer bucket as a fraction of the lanes (default transport.Params; 0: the "
                         "layer on every lane); a speed setting, the per-lane physics is the same")
+    s.add_argument("--pool", type=int, default=None,
+                   help="resident driver: lanes in flight, refilled from the next inputs as lanes finish (default: "
+                        "the whole batch at once); a speed setting, the per-lane physics is the same")
+    s.add_argument("--min-bucket", dest="min_bucket", type=int, default=256,
+                   help="resident driver: smallest power-of-two lane bucket of the drain (default 256)")
 
 
 def main(argv=None):

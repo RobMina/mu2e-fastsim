@@ -111,6 +111,39 @@ def test_resident_float32(monkeypatch):
     np.testing.assert_array_equal(np.asarray(res.foil)[stop], np.asarray(ref.foil)[stop])
 
 
+@pytest.mark.parametrize("x64", [True, False])
+def test_pool_refill_keeps_per_particle_results(x64):
+    """A lane pool smaller than the inputs (refilled from the next inputs after each chunk) gives every particle the
+    fate, foil, step count, end point, momentum and time of the run with every input in flight (real layer, losses
+    and scattering): the draws follow each particle's key and step count, not its lane. It runs fewer lane-steps."""
+    prm = PRM._replace(msc=True, max_steps=20000)
+    g = _exits_geom()
+    lanes_in = _lanes(n=512)
+    with jax.enable_x64(x64):
+        fm = _uniform_map(1.0)
+        st = transport.initial_state(jax.random.PRNGKey(0), *lanes_in, prm)
+        ref, ref_steps = transport.transport_resident(fm, g, prm, jax.random.PRNGKey(1), st, chunk=50, min_bucket=8)
+        res, lane_steps = transport.transport_resident(fm, g, prm, jax.random.PRNGKey(1), st, chunk=50,
+                                                       min_bucket=8, pool=64)
+    rfate = np.asarray(ref.fate)
+    assert np.sum(rfate == 1) >= 4 and len(set(rfate.tolist())) >= 3
+    assert lane_steps < ref_steps
+    for f in ("fate", "foil", "nfoil", "nstep"):
+        np.testing.assert_array_equal(np.asarray(getattr(res, f)), np.asarray(getattr(ref, f)), err_msg=f)
+    tol = 1e-9 if x64 else 1e-3
+    for f in ("x", "p", "t"):
+        np.testing.assert_allclose(np.asarray(getattr(res, f)), np.asarray(getattr(ref, f)), rtol=0, atol=tol,
+                                   err_msg=f)
+
+
+@pytest.mark.parametrize("pool", [0, -2, 1.5, True])
+def test_invalid_pool_rejected(pool):
+    prm = transport.Params(msc=False, decay=False)
+    with pytest.raises(ValueError, match="pool"):
+        transport.transport_resident(_uniform_map(), _geom(nfoil=1), prm, jax.random.PRNGKey(1), _state(prm),
+                                     pool=pool)
+
+
 def test_layer_bucket_size():
     """The gathered layer bucket: layer_fraction of the lanes, at least layer_floor, every lane when that is all of
     them or layer_fraction is 0."""

@@ -380,6 +380,54 @@ def test_material_bucket_runs_only_in_material_lanes(monkeypatch):
         assert abs(path.mean() - ref.mean()) < 5 * np.hypot(path.std() / np.sqrt(len(path)), ref.std() / np.sqrt(len(ref)))
 
 
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("p", [20.0, 100.0])
+def test_dedx_bucket_changes_no_particle(monkeypatch, dtype, p):
+    """dE/dx on the gathered material lanes only (TSDEV_DEDX_FRACTION), through the bucket (0.5) and mostly the
+    every-lane branch (0.02): every TS state array equals the every-lane run. p = 20 MeV/c ranges out in the slab (the
+    in-material count falls as lanes stop); 100 MeV/c crosses it."""
+    monkeypatch.setattr(dev, "GATHER_FLOOR", 8)
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.1)
+    runs = {}
+    for frac in (0.0, 0.5, 0.02):
+        monkeypatch.setattr(dev, "DEDX_FRACTION", frac)
+        with dev.precision_scope(dtype):
+            runs[frac] = _host(_run(Tube(slab=20.0), 13, p, n=256, settings=settings))
+    ref = runs[0.0]
+    assert np.any(np.asarray(ref.mpath) > 0)
+    for frac in (0.5, 0.02):
+        for name in dev.TSState._fields:
+            np.testing.assert_array_equal(getattr(runs[frac], name), getattr(ref, name), err_msg=f"{frac} {name}")
+
+
+@pytest.mark.parametrize("x64", [True, False])
+def test_ds_gather_changes_no_particle(monkeypatch, x64):
+    """The DS stage on the gathered DS-entering lanes (TSDEV_DS_GATHER=1) gives every lane the DS state of the run over
+    every lane (TSDEV_DS_GATHER=0): each lane is keyed by its input index before the gather; lanes that do not enter
+    stay inert (fate 9, foil -1). Real layer, losses and scattering."""
+    from beamfastsim import transport as dst
+    from test_transport import _uniform_map
+    from test_transport_resident import PRM, _exits_geom, _lanes
+    prm = PRM._replace(msc=True)
+    x, p3, t, q = _lanes(n=1024, seed=5)
+    enter = np.random.default_rng(6).random(1024) < 0.1
+    out = {}
+    with jax.enable_x64(x64):
+        fm = _uniform_map(1.0)
+        chunk = dev.make_ds_chunk(fm, _exits_geom(), prm)
+        for flag in ("0", "1"):
+            monkeypatch.setattr(dev, "_DS_GATHER", flag)
+            res = dev.transport_ds(chunk, prm, *(jnp.asarray(a) for a in (x, p3, t, q)), jnp.full(1024, 1e9),
+                                   jnp.asarray(enter), jax.random.PRNGKey(3))
+            out[flag] = {f: np.asarray(getattr(res, f)) for f in dst.State._fields}
+    ref, gat = out["0"], out["1"]
+    assert np.sum(ref["fate"] == 1) >= 4
+    np.testing.assert_array_equal(ref["fate"][~enter], 9)
+    np.testing.assert_array_equal(ref["foil"][~enter], -1)
+    for f in dst.State._fields:
+        np.testing.assert_array_equal(gat[f], ref[f], err_msg=f)
+
+
 def test_solid_bucket_is_exact(geometry, monkeypatch):
     """Generic-solid interval lengths on a candidate bucket equal the every-lane result to rounding, through the
     bucket and through the every-lane branch."""
