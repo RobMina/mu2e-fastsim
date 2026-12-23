@@ -823,9 +823,9 @@ def test_pulse_model_option_default_and_validation(setup):
     collection, timing = inputs()
     key = jax.random.key(23)
     outs = []
-    for model in (dense, explicit, closed):
+    for i, model in enumerate((dense, explicit, closed)):
         out, err = run(model.apply, collection, timing, model.assets, key)
-        assert not any(bool(v) for v in err.values()), [name for name, v in err.items() if v]
+        assert not any(bool(v) for v in err.values()), (i, model.pulse_model, [name for name, v in err.items() if v])
         outs.append(out)
     for a, b in zip(jax.tree_util.tree_leaves(outs[0]), jax.tree_util.tree_leaves(outs[1])):
         np.testing.assert_array_equal(a, b)
