@@ -352,6 +352,46 @@ def test_coincidence_tiers_equal_one_wide_buffer(setup):
             adapter(setup, capacity(coinc_hits=4, coinc_tiers=bad))
 
 
+def test_coincidence_cluster_slot_tiers_equal_side_slots(setup):
+    """coinc_tiers [events, hits, slots, cluster_slots]: the tier rows slot their combinations per first-stage cluster
+    (find_dense cluster_slots), giving the clusters of the per-(side, layer) tiers exactly; with such a tier,
+    clusters(report=True) gives the slots and clusters each row needs, and a tier below them flags
+    crv_coinc_combinations. Tiers without cluster slots report no slot demand (the default usage is unchanged)."""
+    events = [3, 7, 0, 5, 2, 8]
+    _, timing = inputs(events=len(events))
+    pulses = _pulses_per_event(events)
+    pulses["time"][sum(events[:5]) + 4:sum(events)] += 200.    # event 5: SiPM-1 pulses 200 ns later, a second cluster
+    side = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6], [2, 8]]))
+    clus = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], [2, 8, 8, 8]]))
+    assert clus.metadata["coinc_tiers"] == [[2, 6, 8, 8], [2, 8, 8, 8]]
+    reported = lambda model: (lambda p, t, a: model.clusters(p, t, a, report=True))   # noqa: E731
+    a, ea = run(reported(side), pulses, timing, side.assets)
+    b, eb = run(reported(clus), pulses, timing, clus.assets)
+    assert not any(ea.values()) and not any(eb.values()), (ea, eb)
+    ua, ub = a.pop("usage"), b.pop("usage")
+    assert a.keys() == b.keys() and int(np.asarray(a["mask"]).sum()) > 0
+    for name in a:
+        np.testing.assert_array_equal(np.asarray(a[name]), np.asarray(b[name]), err_msg=name)
+    assert not {"coinc_slots", "coinc_tier_1_slots", "coinc_tier_1_clusters"} & set(ua)
+    need = {k: int(np.asarray(ub[k])) for k in ("coinc_slots", "coinc_tier_1_slots", "coinc_tier_1_clusters",
+                                                 "coinc_tier_2_slots", "coinc_tier_2_clusters")}
+    assert need["coinc_tier_2_slots"] >= 1 and need["coinc_tier_2_clusters"] >= 1, need
+    k2, c2 = need["coinc_tier_2_slots"], need["coinc_tier_2_clusters"]
+    # one cluster slot below the demand overflows (event 5's two clusters); these pulses have one hit per (cluster,
+    # layer), so the slot bound is checked at its demand only (test_demand_gives_the_overflow covers slots - 1)
+    assert c2 >= 2, need
+    short = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], [2, 8, 8, c2 - 1]]))
+    _, errors = run(short.clusters, pulses, timing, short.assets)
+    assert errors["crv_coinc_combinations"]
+    exact = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], [2, 8, k2, c2]]))
+    c, errors = run(exact.clusters, pulses, timing, exact.assets)
+    assert not any(errors.values()), errors
+    np.testing.assert_array_equal(np.asarray(c["pe"]), np.asarray(a["pe"]))
+    for bad in ([[2, 6, 8]], [[2, 6, 0, 8]], [[2, 6, 8, 0]], [[2, 6, 8, 8, 1]]):
+        with pytest.raises(ValueError, match="coinc_tiers"):
+            adapter(setup, capacity(coinc_hits=4, coinc_tiers=bad))
+
+
 FIELDS = ("tstart", "tend", "nhits", "pe_layer", "pe_side")
 
 
@@ -767,6 +807,33 @@ def test_binomial_option_default_and_validation(setup):
     for bad in ([1] * (nblocks + 1), [cap["substeps"] + 1] * nblocks, [0] * nblocks, [1.0] * nblocks, []):
         with pytest.raises(ValueError, match="substep_blocks"):
             adapter(setup, {**cap, "binomial": "stable", "substep_blocks": bad})
+
+
+def test_pulse_model_option_default_and_validation(setup):
+    """pulse_model "fit" is the default and changes nothing (no metadata entry, the same outputs); "closed_form" is
+    recorded in the metadata, leaves the digis unchanged and changes the reco pulses; other names are refused."""
+    cap = capacity()
+    dense, explicit = adapter(setup, cap), adapter(setup, {**cap, "pulse_model": "fit"})
+    closed = adapter(setup, {**cap, "pulse_model": "closed_form"})
+    assert dense.pulse_model == explicit.pulse_model == "fit" and "pulse_model" not in dense.metadata
+    assert explicit.metadata == dense.metadata
+    assert closed.pulse_model == "closed_form" and closed.metadata["pulse_model"] == "closed_form"
+    collection, timing = inputs()
+    key = jax.random.key(23)
+    outs = []
+    for model in (dense, explicit, closed):
+        out, err = run(model.apply, collection, timing, model.assets, key)
+        assert not any(bool(v) for v in err.values()), err
+        outs.append(out)
+    for a, b in zip(jax.tree_util.tree_leaves(outs[0]), jax.tree_util.tree_leaves(outs[1])):
+        np.testing.assert_array_equal(a, b)
+    for a, b in zip(jax.tree_util.tree_leaves(outs[0]["digis"]), jax.tree_util.tree_leaves(outs[2]["digis"])):
+        np.testing.assert_array_equal(a, b)
+    assert outs[0]["pulses"]["mask"].sum() > 0
+    assert any(not np.array_equal(a, b) for a, b in zip(jax.tree_util.tree_leaves(outs[0]["pulses"]),
+                                                        jax.tree_util.tree_leaves(outs[2]["pulses"])))
+    with pytest.raises(ValueError, match="pulse_model"):
+        adapter(setup, {**cap, "pulse_model": "gauss"})
 
 
 def test_substep_blocks_flag_overflow(setup):

@@ -120,8 +120,12 @@ def model(args, source, layout):
     from . import crv_inputs, device_tracker, device_crv
 
     capacity = json.loads(Path(args.device_capacities).read_text())["response"]
-    if set(capacity) - {"tracker_reuse", "output"} != {"tracker", "crv"}:
-        raise ValueError("physical response capacities require tracker and crv (and optionally tracker_reuse, output)")
+    if set(capacity) - {"tracker_reuse", "output", "premix"} != {"tracker", "crv"}:
+        raise ValueError("physical response capacities require tracker and crv (and optionally tracker_reuse, output, "
+                         "premix)")
+    if "premix" in capacity:   # approximation, off by default: premixed background pool (mixing.device_premix)
+        from . import device_premix
+        device_premix.check_response(capacity, layout.batch_events)
     config = digicond.parse_fhicl_dump(Path(args.expanded).read_text())
     cfg = crv_inputs.build_config(config, jax=True)
     rc = runconfig.get("run1a_v01")
@@ -129,7 +133,9 @@ def model(args, source, layout):
     cond = crv_inputs.load_conditions(args.truth, args.photon_csv, geom, counters)
     mc, reco, length = crv_inputs.read_timing(source.signal.event_ids, args.truth, args.stock)
     conditions = digicond.Conditions.load(args.tracker_conditions)
-    if "tracker_reuse" in capacity:   # approximation (W6 default file): donor-frame digi reuse (mixing.device_reuse)
+    if "premix" in capacity:
+        tracker = None              # the premix adapters are made below, after the CRV adapter
+    elif "tracker_reuse" in capacity:   # approximation (W6 default file): donor-frame digi reuse (mixing.device_reuse)
         from . import device_reuse, device_reuse_table
         from .device_source import pack_source
         data, _ = pack_source(source, layout)
@@ -149,5 +155,9 @@ def model(args, source, layout):
     with lookup.pinned(rc.asset_pin_map() if hasattr(rc, "asset_pin_map") else None):
         tabs, pmap = photons.load_tables(cfg.response), sipm.photon_map()
     crv = device_crv.prepare(geom, cond, cfg, counters, capacity["crv"], tabs, pmap)
+    if "premix" in capacity:   # `premix_table`: a saved pool (mixing.device_premix_table), loaded or built and saved
+        return device_premix.model(args, source, layout, conditions, crv, capacity,
+                                   {"mc_pbtime": np.asarray(mc), "reco_pbtime": np.asarray(reco),
+                                    "event_length": np.asarray(length)}, output=capacity.get("output"))
     return combine(tracker, crv, {"mc_pbtime": np.asarray(mc), "reco_pbtime": np.asarray(reco),
                                   "event_length": np.asarray(length)}, output=capacity.get("output"))

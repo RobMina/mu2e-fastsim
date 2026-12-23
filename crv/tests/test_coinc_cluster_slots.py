@@ -50,7 +50,7 @@ def _run(TP, arr, **kw):
 
 def _assert_rows_equal(a, b, rows, what):
     for k in a:
-        if k == "overflow":
+        if k in ("overflow", "slot_demand", "cluster_demand"):   # the slot bounds, not the clusters
             continue
         np.testing.assert_array_equal(a[k][rows], b[k][rows], err_msg=f"{what}: {k}")
 
@@ -106,6 +106,27 @@ def test_busy_rows_need_few_cluster_slots(cfg):
         _assert_rows_equal(clus, many, ~many["overflow"], "C=8 where it holds")
         bound += int((one["overflow"] & ~clus["overflow"]).sum())   # rows with two or more multi-layer clusters
     assert small >= 3 and big > 50 and bound > 10
+
+
+def test_demand_gives_the_overflow():
+    """slot_demand and cluster_demand are the bounds a row needs: overflow is slot_demand > K (per (side, layer)), or
+    also cluster_demand > cluster_slots (per first-stage cluster); at the demand itself the row fits."""
+    G = _coinc_geom()
+    status = np.zeros(4 * len(G.sector), np.int64)
+    P = synth.coinc_events(120, G, seed=5, shower_frac=0.5, shower_mean=40)
+    H, rows, over = 64, 0, 0
+    for TP, arr in _rows(P, G, status, C.FinderConfig(), H):
+        side = _run(TP, arr, K=4, demand=True)
+        np.testing.assert_array_equal(side["overflow"], side["slot_demand"] > 4)
+        assert (side["cluster_demand"] == 0).all()
+        clus = _run(TP, arr, K=4, cluster_slots=2, demand=True)
+        np.testing.assert_array_equal(clus["overflow"], (clus["slot_demand"] > 4) | (clus["cluster_demand"] > 2))
+        free = _run(TP, arr, K=4, cluster_slots=H, demand=True)
+        np.testing.assert_array_equal(free["slot_demand"], clus["slot_demand"])
+        np.testing.assert_array_equal(free["cluster_demand"], clus["cluster_demand"])
+        rows += len(side["overflow"])
+        over += int(side["overflow"].sum() + clus["overflow"].sum())
+    assert rows > 50 and over > 5
 
 
 def test_find_with_cluster_tiers_matches_numpy(monkeypatch):
