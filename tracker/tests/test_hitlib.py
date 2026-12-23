@@ -374,8 +374,7 @@ def test_the_trimmed_host_copy_equals_the_full_copy_at_every_row_count(dtype):
         cs = _cs(upper=int(upper))
         out = HL.transfer(dl, draw, cs)
         donor = draw["donor"]
-        lengths = jnp.where(donor >= 0, dl.offsets[jnp.maximum(donor, 0) + 1] - dl.offsets[jnp.maximum(donor, 0)], 0)
-        cap = 1 << max(10, int(np.ceil(np.log2(max(int(jnp.sum(lengths)), 1)))))
+        cap = HL._capacity(dl, donor)
         sc = tuple(cs[k] for k in HL._SCALARS)
         ref, n, _ = jax.jit(lambda *a: HL._transfer_kernel(*a, cap, *sc))(
             dl, donor, draw["rot"], draw["shift"], jnp.asarray(cs["off"], jnp.float64),
@@ -392,6 +391,24 @@ def test_the_trimmed_host_copy_equals_the_full_copy_at_every_row_count(dtype):
             assert out[k].flags.writeable and out[k].flags.owndata, k
         assert out["step"].dtype == np.int64 and out["step"].shape == (n, 2) and np.all(out["step"] == -1)
     assert len(seen) >= 3                                    # several row counts, so several copy lengths
+    # nothing kept (the TDC must exceed 0 and stay below 1): empty columns of the same dtypes and widths
+    empty = HL.transfer(dl, draw, _cs(upper=1))
+    assert list(empty) == list(full)
+    for k, v in empty.items():
+        assert v.shape == (0,) + full[k].shape[1:] and v.dtype == full[k].dtype, k
+
+
+def test_the_copy_width_holds_every_clipped_value():
+    """transfer copies the clipped TDC and ADC columns at the narrowest width that holds 0..limit (the values above
+    are compared with an int64 copy of the same kernel, so the width choice is checked here on its own)."""
+    assert HL._width(1023, np.int16) == np.int16
+    assert HL._width(32767, np.int16) == np.int16
+    assert HL._width(32768, np.int16) == np.int32
+    assert HL._width(2 ** 24 - 1) == np.int32
+    assert HL._width(2 ** 31 - 1) == np.int32
+    assert HL._width(2 ** 31) == np.int64
+    with pytest.raises(OverflowError):
+        HL._width(2 ** 63)
 
 
 def test_a_library_name_that_is_not_shipped_is_refused():
