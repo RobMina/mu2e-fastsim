@@ -387,9 +387,39 @@ def test_coincidence_cluster_slot_tiers_equal_side_slots(setup):
     c, errors = run(exact.clusters, pulses, timing, exact.assets)
     assert not any(errors.values()), errors
     np.testing.assert_array_equal(np.asarray(c["pe"]), np.asarray(a["pe"]))
-    for bad in ([[2, 6, 8]], [[2, 6, 0, 8]], [[2, 6, 8, 0]], [[2, 6, 8, 8, 1]]):
+    for bad in ([[2, 6, 0]], [[2, 6, 0, 8]], [[2, 6, 8, 0]], [[2, 6, 8, 8, 1]]):
         with pytest.raises(ValueError, match="coinc_tiers"):
             adapter(setup, capacity(coinc_hits=4, coinc_tiers=bad))
+
+
+def test_coincidence_window_tiers_equal_side_slots(setup):
+    """coinc_tiers [events, hits, windows]: the tier rows enumerate their combinations over time windows (find_dense
+    windows), giving the clusters of the per-(side, layer) tiers exactly; clusters(report=True) gives the windows each
+    tier's rows need (coinc_tier_<k>_slots) and no clusters; at that demand the clusters are unchanged."""
+    events = [3, 7, 0, 5, 2, 8]
+    _, timing = inputs(events=len(events))
+    pulses = _pulses_per_event(events)
+    pulses["time"][sum(events[:5]) + 4:sum(events)] += 200.    # event 5: SiPM-1 pulses 200 ns later, a second cluster
+    side = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6], [2, 8]]))
+    win = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8], [2, 8, 8]]))
+    assert win.metadata["coinc_tiers"] == [[2, 6, 8], [2, 8, 8]]
+    reported = lambda model: (lambda p, t, a: model.clusters(p, t, a, report=True))   # noqa: E731
+    a, ea = run(reported(side), pulses, timing, side.assets)
+    b, eb = run(reported(win), pulses, timing, win.assets)
+    assert not any(ea.values()) and not any(eb.values()), (ea, eb)
+    ua, ub = a.pop("usage"), b.pop("usage")
+    assert a.keys() == b.keys() and int(np.asarray(a["mask"]).sum()) > 0
+    for name in a:
+        np.testing.assert_array_equal(np.asarray(a[name]), np.asarray(b[name]), err_msg=name)
+    need = {k: int(np.asarray(ub[k])) for k in ("coinc_tier_1_slots", "coinc_tier_2_slots", "coinc_tier_1_clusters",
+                                                 "coinc_tier_2_clusters")}
+    assert need["coinc_tier_2_slots"] >= 1 and need["coinc_tier_1_clusters"] == need["coinc_tier_2_clusters"] == 0
+    exact = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, max(need["coinc_tier_1_slots"], 1)],
+                                                               [2, 8, need["coinc_tier_2_slots"]]]))
+    c, errors = run(exact.clusters, pulses, timing, exact.assets)
+    assert not any(errors.values()), errors
+    for name in a:
+        np.testing.assert_array_equal(np.asarray(c[name]), np.asarray(a[name]), err_msg=name)
 
 
 FIELDS = ("tstart", "tend", "nhits", "pe_layer", "pe_side")

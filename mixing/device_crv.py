@@ -642,16 +642,19 @@ class Adapter:
         A tier [events, hits, slots, cluster_slots] runs the combinations with `slots` filtered hits per (first-stage
         cluster, layer) and at most `cluster_slots` multi-layer clusters per row (find_dense cluster_slots, as the host
         finder's CLUSTER_TIERS): the same combinations as the per-(side, layer) slots, so the same clusters, with far
-        fewer slots on busy rows; [events, hits] tiers use coinc_combinations per (side, layer).
+        fewer slots on busy rows; a tier [events, hits, windows] enumerates them from each hit over `windows` hits per
+        layer within the coincidence time window (find_dense windows: no bound on the hits per cluster and layer or
+        on the clusters per row); [events, hits] tiers use coinc_combinations per (side, layer).
         report: the largest hits of an event (coinc_max_hits), the events of each tier (coinc_tier_<k>_events), and,
-        when a tier has cluster slots, the slots and multi-layer clusters a row needs, for the main buffer
-        (coinc_slots) and each tier (coinc_tier_<k>_slots, coinc_tier_<k>_clusters; find_dense slot_demand and
-        cluster_demand)."""
+        when a tier has cluster slots or windows, the slots (windows) and multi-layer clusters a row needs, for the
+        main buffer (coinc_slots) and each tier (coinc_tier_<k>_slots, coinc_tier_<k>_clusters; find_dense
+        slot_demand and cluster_demand)."""
         B = timing["event_mask"].size
         widths = (self.capacities["coinc_hits"],) + tuple(t[1] for t in self.coinc_tiers)
         rows_of = (B,) + tuple(t[0] for t in self.coinc_tiers)
         K0 = self.capacities["coinc_combinations"]
-        slots_of = ((K0, 0),) + tuple((t[2], t[3]) if len(t) == 4 else (K0, 0) for t in self.coinc_tiers)
+        slots_of = ((K0, 0, 0),) + tuple((t[2], t[3], 0) if len(t) == 4 else (K0, 0, t[2]) if len(t) == 3
+                                         else (K0, 0, 0) for t in self.coinc_tiers)
         a = assets["coincidence"]
         ch = p["bar"] * 4 + p["sipm"]
         outputs, hit_over, comb_over, tier_over = [], jnp.array(False), jnp.array(False), jnp.array(False)
@@ -698,10 +701,11 @@ class Adapter:
                 if dprec.SINGLE:
                     for name in ("t", "x", "y"):
                         args[name] = jnp.where(args["valid"], args[name] - args[name][:, :1], args[name])
-                K, cluster_slots = slots_of[k]
+                K, cluster_slots, windows = slots_of[k]
                 result = CJ.find_dense(**args, tp=a["types"][ti]["tp"], cu=a["types"][ti]["cu"],
                                        ld=ld, ns=ns, uniform=uniform, K=K, k_tiers=_coinc_k_tiers(), demand=True,
-                                       **({"cluster_slots": cluster_slots} if cluster_slots else {}))
+                                       **({"cluster_slots": cluster_slots} if cluster_slots else {}),
+                                       **({"windows": windows} if windows else {}))
                 comb_over |= jnp.any(result["overflow"])
                 slots_used[k] = jnp.maximum(slots_used[k], jnp.max(result["slot_demand"]))
                 clusters_used[k] = jnp.maximum(clusters_used[k], jnp.max(result["cluster_demand"]))
@@ -727,7 +731,7 @@ class Adapter:
         if report:
             out["usage"] = {"coinc_max_hits": hits_used,
                             **{f"coinc_tier_{k}_events": n for k, n in enumerate(tier_used, start=1)}}
-            if any(len(t) == 4 for t in self.coinc_tiers):        # slot demands only with cluster-slot tiers
+            if any(len(t) in (3, 4) for t in self.coinc_tiers):   # slot demands with cluster-slot or window tiers
                 out["usage"].update({"coinc_slots": slots_used[0],
                                      **{f"coinc_tier_{k}_slots": n for k, n in enumerate(slots_used[1:], start=1)},
                                      **{f"coinc_tier_{k}_clusters": n
@@ -835,12 +839,12 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     cap = dict(capacities)
     if any(type(v) is not int or v < 1 for v in cap.values()):
         raise ValueError("CRV capacities must be positive Python integers")
-    if tiers is not None:   # [[events, hits(, slots, cluster_slots)], ...]: wider hit rows for the few busy events
+    if tiers is not None:   # [[events, hits(, windows | slots, cluster_slots)], ...]: wider rows for the busy events
         if (not isinstance(tiers, (list, tuple)) or not tiers
-                or any(not isinstance(t, (list, tuple)) or len(t) not in (2, 4)
+                or any(not isinstance(t, (list, tuple)) or len(t) not in (2, 3, 4)
                        or any(type(v) is not int or v < 1 for v in t) for t in tiers)):
-            raise ValueError("CRV coinc_tiers must be a non-empty list of [events, hits] or [events, hits, slots, "
-                             "cluster_slots] positive integers")
+            raise ValueError("CRV coinc_tiers must be a non-empty list of [events, hits], [events, hits, windows] or "
+                             "[events, hits, slots, cluster_slots] positive integers")
         widths = [cap["coinc_hits"]] + [t[1] for t in tiers]
         if any(b <= a for a, b in zip(widths, widths[1:])):
             raise ValueError("CRV coinc_tiers hits must increase, from above coinc_hits")

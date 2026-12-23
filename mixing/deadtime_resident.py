@@ -11,7 +11,8 @@ draws for the same seed and batch):
   host    coinc_jax.find_async / finish on the pulses (JAX tiers, NumPy fallback for overflowing groups; the full
           chain's finder), fastmc.coinc_table, fastmc.deadtime_ladder
 
-``finder="device"`` (opt-in, ``--finder device``; exact) runs the coincidence finder inside each tier's program
+``finder="device"`` (opt-in, ``--finder device``; exact; ``"windows"``: its wide rows enumerate the combinations over
+time windows, DEVICE_COINC_WINDOW_TIERS) runs the coincidence finder inside each tier's program
 instead: ``Adapter.clusters`` (``coinc_jax.find_dense``, the full chain's finder model, with ``cluster_fields`` "on"
 for the ladder's member columns), its hit buffer in ``coinc_tiers`` rows (DEVICE_COINC_TIERS unless the capacity file
 gives them). The fixed-size (masked) cluster arrays come back to the host instead of the pulse table; their live rows
@@ -81,13 +82,19 @@ NEW_TIER_MARGIN = 1.25        # rows of a new tier above the top one: the group'
 # buffers that scale with the padded step rows of a tier (a new tier above the top one scales them)
 SCALE_ROWS = ("substeps", "photons", "ct1", "ct2", "ct3", "charge_clusters", "digis", "reco_waveforms", "sipm_inputs")
 STEP_GATES = ("device", "host")
-FINDERS = ("host", "device")
+FINDERS = ("host", "device", "windows")
 # finder="device": the hit-buffer tiers [events, hits, slots, cluster_slots] after the [u, coinc_hits] buffer, unless
 # a tier gives its own (the host finder's events reach ~2,500 hits of one sector type; the pairwise finder costs
 # hits^2 per row). Their combinations are slotted per first-stage cluster as the host finder's wide rows
 # (coinc_jax.CLUSTER_TIERS (512, 12): 64, (1024, 16): 128, (2048, 16): 256): busy rows need hundreds of slots per
 # (side, layer), and the combination tensors cost slots^3-slots^4.
 DEVICE_COINC_TIERS = [[4, 512, 12, 64], [2, 1024, 16, 128], [1, 2048, 16, 256], [1, 4096, 16, 512]]
+# finder="windows": the same rows, the combinations enumerated from each hit over the hits of its first-stage cluster
+# within the coincidence time window, `windows` per layer (find_dense windows: no bound on the hits per (cluster,
+# layer) or on the clusters per row; the cost is hits x windows^3 per row). The windows grow to the demand the finder
+# reports (grow_slots), at most WINDOWS_MAX.
+DEVICE_COINC_WINDOW_TIERS = [[4, 512, 8], [2, 1024, 8], [1, 2048, 8], [1, 4096, 8]]
+WINDOWS_MAX = 32
 # the device finder's overflow flags: they grow the tier's finder buffers in place (not by promotion)
 COINC_FLAGS = ("crv_coinc_hits", "crv_coinc_tier_events", "crv_coinc_combinations")
 # the largest coinc_combinations (K, slots per side and layer) a regrowth may reach: the finder's dense combination
@@ -106,11 +113,13 @@ _cache_hits = [0]             # persistent-cache hits in this process (one liste
 _listening = [False]
 
 
-def device_coinc_tiers(caps):
-    """The hit-buffer tiers of the device finder for a tier's capacities: DEVICE_COINC_TIERS' tiers wider than its
-    coinc_hits (the tiers must widen from it), or one tier of twice coinc_hits."""
-    wider = [list(t) for t in DEVICE_COINC_TIERS if t[1] > caps["coinc_hits"]]
-    return wider or [[1, 2 * int(caps["coinc_hits"]), *DEVICE_COINC_TIERS[-1][2:]]]
+def device_coinc_tiers(caps, windows=False):
+    """The hit-buffer tiers of the device finder for a tier's capacities: DEVICE_COINC_TIERS' (windows:
+    DEVICE_COINC_WINDOW_TIERS') tiers wider than its coinc_hits (the tiers must widen from it), or one tier of twice
+    coinc_hits."""
+    table = DEVICE_COINC_WINDOW_TIERS if windows else DEVICE_COINC_TIERS
+    wider = [list(t) for t in table if t[1] > caps["coinc_hits"]]
+    return wider or [[1, 2 * int(caps["coinc_hits"]), *table[-1][2:]]]
 
 
 HIT_ROW_STEP = 512     # crv_coinc_hits: the widest hit row grows to its demand rounded up to this
@@ -143,9 +152,11 @@ def grow_tier_events(caps, u, usage=None):
 
 def grow_slots(caps, usage=None):
     """crv_coinc_combinations: grow the finder slots the failed run's rows needed (finder usage, reported with
-    cluster-slot tiers): coinc_combinations (the main buffer, and tiers without cluster slots) to its demand, a
-    cluster-slot tier's slots to its demand and its clusters to CLUSTER_MARGIN x theirs. Without a demand
-    coinc_combinations doubles. Past COINC_COMBINATIONS_MAX, CLUSTER_SLOTS_K_MAX or CLUSTER_SLOTS_MAX the group stops
+    cluster-slot or window tiers): coinc_combinations (the main buffer, and tiers without cluster slots) to its
+    demand, a cluster-slot tier's slots to its demand and its clusters to CLUSTER_MARGIN x theirs, a window tier's
+    windows to its demand. Without a demand
+    coinc_combinations doubles. Past COINC_COMBINATIONS_MAX, CLUSTER_SLOTS_K_MAX, CLUSTER_SLOTS_MAX or WINDOWS_MAX the
+    group stops
     with an error naming the host finder (which sends such rows to NumPy)."""
     def stop(what, need, cap):
         raise RuntimeError(f"crv_coinc_combinations: a group needs {need} {what} (at most {cap}; the combination "
@@ -159,6 +170,12 @@ def grow_slots(caps, usage=None):
                            for n in ("slots", "clusters"))
         if len(tier) == 2:
             shared.append(slots)
+            continue
+        if len(tier) == 3:                  # windows per (hit, layer)
+            if slots > tier[2]:
+                if slots > WINDOWS_MAX:
+                    stop(f"hits per layer in a coincidence window in a tier of {tier[1]} hits", slots, WINDOWS_MAX)
+                tier[2], grown = slots, True
             continue
         if slots > tier[2]:
             if slots > CLUSTER_SLOTS_K_MAX:
@@ -280,9 +297,9 @@ class Route:
     def _caps(self, rows):
         """device_crv capacities of a tier's program: the tier's, with the device finder's options when it is on."""
         caps = json.loads(json.dumps(self.tiers[rows]))
-        if self.finder == "device":
+        if self.finder != "host":
             caps["cluster_fields"] = "on"
-            caps.setdefault("coinc_tiers", device_coinc_tiers(caps))
+            caps.setdefault("coinc_tiers", device_coinc_tiers(caps, windows=self.finder == "windows"))
         return caps
 
     # ---------------------------------------------------------------------------------------------------- programs
@@ -302,7 +319,7 @@ class Route:
                 self._assets = jax.device_put(m.assets)
             assets = self._assets
             blocks = any(name in self.tiers[rows] for name in BLOCKS)
-            on_device = self.finder == "device"
+            on_device = self.finder != "host"
 
             def run(collection, timing, assets, key):
                 kq, kd = jax.random.split(key)          # the charge and digi keys of Adapter.apply
@@ -360,7 +377,7 @@ class Route:
             raise RuntimeError(f"fatal CRV flags {fatal}" + (" (a saturated plateau beyond the fit window: the host "
                                "refit of the full chain is not on this route)" if "crv_pulse_window" in fatal else ""))
         caps = json.loads(json.dumps(self.tiers[rows]))
-        device_finder = self.finder == "device"     # the finder buffers exist only in the device finder's programs
+        device_finder = self.finder != "host"     # the finder buffers exist only in the device finder's programs
         if device_finder and any(f in COINC_FLAGS for f in flags):
             caps.setdefault("coinc_tiers", device_coinc_tiers(caps))
         for flag in flags:    # an arrival demand that is only a lower bound grows again on the next run
@@ -428,8 +445,8 @@ class Route:
 
     def device_coinc(self, steps, timing, seed):
         """fastmc's coincidence table of the microbunches of timing, from the device finder (finder "device")."""
-        if self.finder != "device":
-            raise RuntimeError("Route.device_coinc needs finder \"device\"")
+        if self.finder == "host":
+            raise RuntimeError("Route.device_coinc needs finder \"device\" or \"windows\"")
         return coinc_from_device(self._run(steps, timing, seed), self.env[1])
 
     def _run(self, steps, timing, seed):
@@ -499,7 +516,7 @@ class Route:
                           for c, v in p.items() if c != "mask"})
             prof["gather_s"] += time.perf_counter() - t0
         if not parts:
-            if self.finder == "device":
+            if self.finder != "host":
                 return None
             return {c: np.zeros(0, np.int64 if c in ("ev", "idx", "bar", "sipm", "seq") else float)
                     for c in PULSE_FIELDS}
@@ -566,7 +583,7 @@ def coinc_from_device(C, geom):
 
 def respond(steps, timing, route, seed):
     """Mixed steps of a batch -> fastmc's coincidence table (events are timing rows), on the resident route."""
-    if route.finder == "device":
+    if route.finder != "host":
         return route.device_coinc(steps, timing, seed)
     return route.clusters(route.pulses(steps, timing, seed))
 
@@ -590,7 +607,8 @@ def _parser():
                     help="where out-of-window steps are dropped: on the device (default) or on the host before the "
                          "rows are packed (fewer rows; another random stream of the same law)")
     ap.add_argument("--finder", choices=FINDERS, default="host",
-                    help="coincidence finder: host (default) or device (inside each tier's program; exact)")
+                    help="coincidence finder: host (default), device (inside each tier's program; exact) or windows "
+                         "(device, combinations over time windows: no slot caps; exact)")
     ap.add_argument("--pool-mode", default="randomReplace")
     ap.add_argument("--no-thermal", action="store_true")
     ap.add_argument("--tracks-per-bunch", type=int, default=8)
