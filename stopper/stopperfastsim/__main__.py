@@ -171,7 +171,7 @@ def cmd_multi(a):
         while done < a.events:
             n = min(a.batch, a.events - done)
             res = S.run_batch_multi(src, list(stacks), geom, world, rng, n, sws=sws, first_event=done + 1,
-                                    record=a.record, step_mm=a.step, pad=a.pad)
+                                    subrun=a.subrun, record=a.record, step_mm=a.step, pad=a.pad)
             for k, r in enumerate(res):
                 for name, tab in zip(("stops", "entered", "crossings"), (r[0],) + tuple(r[2:])):
                     if len(tab):
@@ -189,7 +189,8 @@ def cmd_multi(a):
         summary.update(name=e["name"], spec=e["spec"].get("name", ""), gap_mm=e["gap"], tilt_deg=e["pose"].tilt_deg,
                        yaw_deg=e["pose"].yaw_deg, y_mm=e["y"], x_mm=e["x"], z_first_straw_plane_mm=z_face,
                        centre_mm=list(stack.pose.centre), min_ke_mev=a.min_ke, step_mm=a.step, pad_mm=a.pad,
-                       seed=a.seed, stacks_in_run=len(plan), wall_seconds=wall)
+                       seed=a.seed, subrun=a.subrun, stacks_in_run=len(plan),
+                       wall_seconds=wall)
         for name, tab in tabs.items():
             if len(tab):
                 tab.to_parquet(os.path.join(a.outdir, f"{e['name']}_{name}.parquet"))
@@ -239,6 +240,7 @@ def main(argv=None):
     m.add_argument("--events", type=int, required=True, help="accepted CRY events")
     m.add_argument("--batch", type=int, default=200_000)
     m.add_argument("--seed", type=int, default=1)
+    m.add_argument("--subrun", type=int, default=1, help="CRY subrun (one per job keeps event keys unique)")
     m.add_argument("--min-ke", type=float, default=0.0, help="CRY kinetic-energy cut [MeV] (default none)")
     m.add_argument("--step", type=float, default=2.0, help="step in the stopper [mm]")
     m.add_argument("--pad", type=float, default=1000.0, help="pre-selection pad around each stopper [mm]")

@@ -298,13 +298,14 @@ def run_batch(source, stack, geom, world, rng, events, sw=None, first_event=1, *
     return stops, counts
 
 
-def run_batch_multi(source, stacks, geom, world, rng, events, sws=None, first_event=1, record=False, step_mm=STEP_MM,
-                    pad=PAD_MM, sliced_msc=True):
+def run_batch_multi(source, stacks, geom, world, rng, events, sws=None, first_event=1, subrun=1, record=False,
+                    step_mm=STEP_MM, pad=PAD_MM, sliced_msc=True):
     """S0-S2 for several stoppers on one CRY sample: CRY and the world transport to the plane are done once, the
-    range-out and the decays per stack (each stack sees exactly the muons a run on it alone would). Returns one
-    (stops, counts[, entered, crossings]) per stack, as run_batch (record: stops_in's tables)."""
+    range-out and the decays per stack (each stack sees exactly the muons a run on it alone would). Events are numbered
+    from first_event in `subrun` (give each job its own subrun, so (run, subrun, event) stays unique across jobs).
+    Returns one (stops, counts[, entered, crossings]) per stack, as run_batch (record: stops_in's tables)."""
     t = time.perf_counter()
-    gen, _, receipt = source.generate(int(events), first_event=int(first_event))
+    gen, _, receipt = source.generate(int(events), subrun=int(subrun), first_event=int(first_event))
     t_gen = time.perf_counter() - t
     t = time.perf_counter()
     ps = to_plane_states(gen, stacks, geom, world, rng, pad=pad, sliced_msc=sliced_msc)
