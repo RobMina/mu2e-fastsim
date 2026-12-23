@@ -288,8 +288,15 @@ def test_draws_reproduce_the_toy_transfer(toy, dtype):
     x, p, t, pdg = _starts(rng, 6000)
     out = _host(TL.sample(TL.to_device(tab, dtype), jax.random.PRNGKey(0), x, p, t, pdg))
     true = _toy_records(x, p, t, pdg)
-    assert (out["enter"] == true["enter"]).mean() > 0.9
     pm = np.linalg.norm(p, axis=1)
+    # away from the toy's sharp edges (cos(theta) 0.7, |p| 30 MeV/c, pions at 100 MeV/c) the nearest donors share
+    # the query's fate; within a donor neighbourhood of an edge they may not (that is the library's resolution)
+    c = p[:, 2] / pm
+    pion = np.abs(pdg) == 211
+    away = ((np.abs(c - 0.7) > 0.05) & (np.abs(np.log(pm / 30.0)) > 0.15)
+            & ~(pion & (np.abs(np.log(pm / 100.0)) < 0.15)))
+    assert away.sum() > 3000
+    assert (out["enter"] == true["enter"])[away].mean() > 0.98
     sq = np.hypot(p[:, 0], p[:, 1]) / pm
     m = out["enter"] & (sq > 0.1)
     assert m.sum() > 1000
