@@ -139,6 +139,17 @@ behaviour and any stock-art route outside the chain's levels:
 | W5 | `pulse_fit`: with --jax: 12-sample, 3-round device pulse fit, flagged waveforms refit at full length; full_length runs the NumPy response, which fits every waveform at full length | short_window, full_length | short_window | full_length | exact port: full-length pulse fit port (reco.pulsefit.reconstruct_full; stock Minuit oracle reco.stockfit) | runchain --jax (absent: NumPy response, full-length fit) |
 | W5 | `straight_line_transport` (no switch) | always on | - | no level | Geant4 transport; the stock-equivalent input is Geant4 CrvSteps from art through runchain --steps-input (response and reco only) | - |
 | W5 | `secondaries_library` (no switch) | always on | - | no level | Geant4 secondaries; the stock-equivalent input is Geant4 CrvSteps from art through runchain --steps-input (response and reco only) | - |
+| W6 | `trk_volt_window`: tracker electronics: the threshold searches and the 8-time peak search sum the voltage of every earlier cluster (exact), or only of the K latest before the earliest query (older pulses' tails dropped; lattice sums for TOT, ADC and saturation stay exact; a call whose clusters do not fit runs exactly). 64 gave identical digis on the test piles; 32 moved a two-chord pile's crossing by 212 TDC counts in float32 | exact, 64, 32 | exact | exact | none: the exact electronics digitiser (no TRKFASTSIM_APPROX); stock: StrawDigiMC (Offline TrackerMC) | environment TRKFASTSIM_APPROX (trkfastsim.digi.digi_jax); not applied by the W6 commands |
+| W6 | `trk_sat_rebin`: tracker electronics: the saturation response sampled at the table's step (exact) or F times more coarsely | exact, 2 | exact | exact | none: the exact electronics digitiser (no TRKFASTSIM_APPROX); stock: StrawDigiMC (Offline TrackerMC) | environment TRKFASTSIM_APPROX (trkfastsim.digi.digi_jax); not applied by the W6 commands |
+| W6 | `trk_table_float`: tracker electronics: response tables stored in float32 in both device floats (exact) or at half precision (products and sums unchanged; the voltage sums then run in XLA) | exact, float16, bfloat16 | exact | exact | none: the exact electronics digitiser (no TRKFASTSIM_APPROX); stock: StrawDigiMC (Offline TrackerMC) | environment TRKFASTSIM_APPROX (trkfastsim.digi.digi_jax); not applied by the W6 commands |
+| W6 | `trk_fine_tol`: tracker electronics: the threshold crossing's regula falsi stops at 0.020 ns (exact) or at a coarser tolerance (crossings move by up to about the tolerance) | exact, 0.1 | exact | exact | none: the exact electronics digitiser (no TRKFASTSIM_APPROX); stock: StrawDigiMC (Offline TrackerMC) | environment TRKFASTSIM_APPROX (trkfastsim.digi.digi_jax); not applied by the W6 commands |
+| W6 | `trk_fine_iters`: tracker electronics: at most 10 regula falsi passes for the threshold crossing (exact) or fewer | exact, 3 | exact | exact | none: the exact electronics digitiser (no TRKFASTSIM_APPROX); stock: StrawDigiMC (Offline TrackerMC) | environment TRKFASTSIM_APPROX (trkfastsim.digi.digi_jax); not applied by the W6 commands |
+| W6 | `pulse_kernel`: tracker electronics voltage sums: XLA (default) or the hepsimkernels.device.pulses Triton kernel over the run's own lanes, laid out once per launch (GPU only; the same terms, summed in another order: rounding) | xla, pallas | xla | xla | none: the exact electronics digitiser (no TRKFASTSIM_APPROX); stock: StrawDigiMC (Offline TrackerMC) | environment MU2EFS_PULSE_KERNEL (trkfastsim.digi.digi_jax); not applied by the W6 commands |
+| W6 | `crv_pulse_model`: CRV reco pulses: the least-squares Gumbel fit of each pulse (fit) or the Gumbel through its largest window sample and its two neighbours (closed_form, crvfastsim.reco.pulsefit_jax); tracker unchanged | fit, closed_form | fit | fit | none: the pulse fit (level fit); stock: CrvRecoPulsesFinder (Offline CRVReco) | capacity file response.crv.pulse_model (--device-capacities); not applied by the W6 commands |
+| W6 | `reuse_streams`: tracker donor-frame digi reuse: the streams whose frames are digitised once at setup and reused (default: MuStopPileup and MuBeamFlash, the W6 default file), NeutralsFlash added (neutrals), or EleBeamFlash added as well (all: only the primary's straws and straws with two or more sources digitised per batch; the small EleBeamFlash pool repeats its setup draws) | default, neutrals, all | default | default | none: the default file's reuse (run1a_mix1bb_batch256_exact.json: no reuse); stock: native art mixing (fcl/four_stream_response.fcl) | capacity file response.tracker_reuse.streams (--device-capacities); not applied by the W6 commands |
+| W6 | `premix_pool`: background per signal event: drawn and digitised with the event (off), or one of P background events per time shift drawn and digitised once at setup, with only the straws and CRV FEBs the primary touches digitised per batch (premix) | off, premix | off | off | none: a fresh background per event (level off); stock: native art mixing (fcl/four_stream_response.fcl) | capacity file response.premix (mixing.device_premix) (--device-capacities); not applied by the W6 commands |
+| W6 | `premix_coincidences`: premixed pool, CRV coincidences of a batch with no FEB the primaries touch: the finder run over the merged pulses (recompute) or each event's pool coincidences copied, times moved (copy_if_untouched; the finder uses time differences only, so equal to rounding; +12 % events/s in float32, +1.5 % in float64 at batch 256) | recompute, copy_if_untouched | recompute | recompute | none: the coincidence finder on every batch (level recompute); stock: CrvCoincidenceFinder (Offline) | capacity file response.premix.coincidences (--device-capacities); not applied by the W6 commands |
+| W6 | `premix_signal`: premixed pool, the signal primary's tracker digis: the touched straws digitised per batch with the pool event's steps (compute), or each signal frame's primary digitised alone once at setup and merged with the pool event's digis per batch (library: ROC jitter swapped, window and digital dead time over the union; a straw both hit keeps the earlier digi instead of the summed waveform, and each signal frame's digis repeat on every event that draws it); the level's file also copies coincidences (premix_coincidences copy_if_untouched) at batch 512 | compute, library | compute | compute | none: the touched straws digitised per batch (level compute); stock: native art mixing (fcl/four_stream_response.fcl) | capacity file response.premix.signal and library_rows (--device-capacities); not applied by the W6 commands |
 | W6 | `finite_donor_pools` (no switch) | always on | - | no level | donor frames read in order and reused when the pool wraps; native art mixing (fcl/four_stream_response.fcl) | - |
 | W6 | `independent_sampler_draws` (no switch) | always on | - | no level | one shared intensity and four conditional Poissons from the JAX RNG, no event replay; stock seeded replay: fcl/four_stream_fast_inputs.fcl | - |
 | W6 | `tracker_crv_only` (no switch) | always on | - | no level | calorimeter and trigger not mixed; native art mixing (fcl/four_stream_response.fcl) | - |
@@ -216,9 +227,30 @@ behaviour and any stock-art route outside the chain's levels:
     with `--jax`, and the runchain timer, which always runs on JAX, refuses it.
   - `below_msc` matters only for run configurations with a below-plane world.
   - The stock-art input for the transport and the secondaries is Geant4 CrvSteps through `--steps-input`.
-- **W6.** It has no switchable approximation yet. The stock alternative is the native art mixers.
-- **W8.** Every level's alternative is the port's own stock level; the stock trigger itself runs in the replay on
-  the same digis (trigger/replay.py).
+- **W6.** The W6 levels are record-only: the W6 commands record the selected level, and the switch itself is set
+  where it lives (the `TRKFASTSIM_APPROX` and `MU2EFS_PULSE_KERNEL` environment variables, or the capacity file). The
+  stock alternative is the native art mixers.
+- **W6 opt-in electronics and CRV pulse levels** (all off by default). Measured on one 80 GB A100 against the W6
+  default (three warm passes of 12,800 events, median; two default runs bracket each wave and differ by up to 11 %
+  in float32, so a gain below that is not resolved):
+  - `trk_table_float` float16 or bfloat16: +16 % events/s in float32, none in float64. Held-out fidelity (subrun
+    1194, float32, against stock): every distribution within the stock reseeding floor.
+  - `trk_volt_window`, `trk_sat_rebin`, `trk_fine_tol`, `trk_fine_iters`: no gain resolved in either dtype (the
+    electronics are not the W6 bottleneck). Their fidelity was measured on the unit test piles only: `volt_window`
+    64 gives identical digis there, 32 moves one crossing by 212 TDC counts, and 16 or less moves crossings by
+    200-650 counts.
+  - `pulse_kernel` pallas: 15 % slower in float32 and 18 % in float64; not a W6 route.
+  - `crv_pulse_model` closed_form: +12 % events/s in float32 (at the edge of the 11 % run-to-run spread) and +17 % in
+    float64. The tracker output is identical.
+    CRV cost, paired on the same digis over the held-out subrun (2,720 events): pulses +2.0 % (+28 % in the 2-5 PE
+    bin), PE ratio median 0.992 (68 % in [0.93, 1.04]), pulse time difference 68 % in [-1.0, +0.5] ns, and 2
+    (float32) and 1 (float64) events of 2,720 that lose a coincidence.
+  - On the premixed-pool route none of these adds a resolved gain.
+- **W6 reuse of every donor stream (opt-in file, `reuse_streams` all).** `run1a_mix1bb_batch256_allreuse.json` adds
+  EleBeamFlash to the Neutrals file's reused streams. Gain against the default: +20 % events/s in float32 and +11 %
+  in float64. Fidelity cost (held-out subrun 1194): the EleBeamFlash pool is small, so its frames repeat their setup
+  draws; TOT0/TOT1 chi2/ndf against stock 18.6/16.7 (float32) and 27.6/28.1 (float64), ADC sample shape 217/230,
+  against the stock reseeding floor of 9-21 (TOT) and 128-151 (ADC sample).
 - **W6 device approximations set by the capacity file.** The default Run 1A file
   (`mixing/capacities/run1a_mix1bb_batch256.json`) has two: donor-frame digi reuse for the tracker (`tracker_reuse`,
   [mixing/DEVICE_TRACKER.md](../mixing/DEVICE_TRACKER.md)) and CRV thermal noise only on counters with steps
@@ -238,6 +270,22 @@ behaviour and any stock-art route outside the chain's levels:
   most x1.029; occupancy unchanged at 10^5 events (per-plane chi2/36 0.01-0.02 against the no-reuse file, seed floor
   0.5-0.7). Setup on one CPU core: 24,405 s computed, 189 s loaded. Without `reuse_table` each job computes its own
   table, as before.
+- **W6 premixed background pool (opt-in file).** `run1a_mix1bb_batch256_premix.json` is the default
+  file with `tracker_reuse` replaced by a `premix` block (`mixing.device_premix`, saved pool `premix_table`,
+  `mixing.device_premix_table`): P background events per time shift are drawn and digitised once at setup, and each
+  signal event takes one of them; only the straws and CRV FEBs the primary touches are digitised per batch. Fidelity
+  cost: each background repeats N / (shifts x P) times over N events (x20 at 10^6 events with P = 10,000 and five
+  shifts, x4 with P = 50,000), which inflates the background-driven variance of sums by about that factor. Its sizes
+  are measured maxima times 1.3-1.6. Gain on one 80 GB A100 against the default: about x1.85 events/s in float32 and
+  x2.0 in float64 at batch 256. Fidelity cost (held-out subrun 1194, three pileup realizations, both dtypes): digi
+  ratio, planes, TDC and TOT within the stock reseeding floor; TDC1-TDC0 and ADC peak above it in one realization
+  and ADC sample shape in another. `premix_coincidences` copy_if_untouched copies the pool's coincidences when no FEB is touched (equal to
+  rounding; +12 % events/s in float32, +1.5 % in float64 at batch 256). `premix_signal` library (`run1a_mix1bb_batch512_premix_library.json`,
+  `run1a_mix1bb_batch1024_premix_library.json`) also takes the primary's digis from a setup library; with writer
+  processes (`device_pipeline_processes`) it is the fastest W6 configuration, at about 1,000-1,160 times one stock
+  core in both dtypes, at an ADC-shape cost (ADC peak index chi2/ndf 19-44 against a floor of 7-11); each signal frame's digis also repeat
+  on every event that draws the frame (about 365 times at 10^6 events), a cost the held-out check does not measure. See
+  [mixing/DEVICE_BACKEND.md](../mixing/DEVICE_BACKEND.md).
 - **W7.** `digi_response` defaults to `parametric`, an approximation: each (event, crystal) hit is drawn from a
   table of the full chain's outcome per bin of visible energy (`calofastsim.param_response`, shipped table v2)
   instead of photoelectrons, waveforms, digis and the template fit: steps -> hits + clusters, no digis.
@@ -280,4 +328,6 @@ behaviour and any stock-art route outside the chain's levels:
   - **Caveat:** on a second look at already-used held-out files the nearest rule flagged the cluster count per event
     on the front population (chi2/ndf 7.22, threshold 3.08); not seen on the development files or the fresh split.
 
+- **W8.** Every level's alternative is the port's own stock level; the stock trigger itself runs in the replay on
+  the same digis (trigger/replay.py).
 - **W10.** `secondary_weights` changes no expectation: `split` reproduces upstream's split stage 2 (copies per G4Region, the maxEnergy rule, the main and decay streams, one family per copied secondary), `forced` forces one interaction per process and region crossing at weight the integral of the rate (the analog secondaries there dropped), and `analog` makes every interaction once. They differ in variance per muon and in the number of family events (cosmic/tests/test_weights.py checks the expectations and that `forced` has the lowest variance). `photonuclear` (default `library`, as stock) makes muonNuclear discrete with its e+-/gamma from the Geant4 library; `mean_loss` drops those secondaries. Its fidelity cost, from `python3 -m cosmicfastsim.bench_photonuclear` (Al, Cu, Pb, 1-300 GeV): muonNuclear makes 0.1-1.1 % of the muon's e+-/gamma above the 80 MeV cut and 0.07-1.4 % of those in the CE window (95-110 MeV), the largest share at 1 GeV, where the pair rate is smallest. Its gain in the NumPy reference is none (1 m of Al: 1.86 s per muon at either level); the device gain is measured with the stage-C transport. `pair_xs` (default `table`, as stock) uses Geant4's muPairProd lambda table, which lies below the model's cross section between 0.85 and 1.2 GeV (0.63 of it at 0.99 GeV) and within 1.1 % above. `photonuclear_not_split` follows upstream's copier; `muon_secondaries_below_cut` becomes a switch when the soft secondaries in the calorimeter region are added. Stage C on the device (`cosmicfastsim.stagec_jax`) carries the muons through the DS region with the split and analog schemes and agrees with the reference on a copper slab (secondaries per process and muon, their spectra, the muon's loss; cosmic/tests/test_stagec_jax.py). Its `stagec_msc` and `stagec_loss_fluct` levels have no measured gain and cost yet: they are measured on the Run 1A geometry once its tracker straws, unsupported solids and materials are in (`python3 -m cosmicfastsim.dsgeometry` lists them).

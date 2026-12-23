@@ -84,7 +84,13 @@ def test_capacity_file_contract(path):
     assert tracker.end_tiers and tracker.charge_blocks_per_launch
     assert tracker == Capacities(**_without_layout_defaults(caps["response"]["tracker"]))
     assert tracker.straws % tracker.electronics_batch == 0
-    assert set(caps["response"]) - {"tracker_reuse", "output"} == {"tracker", "crv"}
+    assert set(caps["response"]) - {"tracker_reuse", "output", "premix"} == {"tracker", "crv"}
+    if "premix" in caps["response"]:             # premixed background pool: its compute tracker validates
+        from mixing.device_premix import check_response
+        premix = check_response(caps["response"], 256)
+        sized = Capacities(**premix.compute)
+        assert sized.straws % sized.electronics_batch == 0 and sized.straws <= premix.touched_straws
+        assert sized == Capacities(**_without_layout_defaults(premix.compute))
     if "output" in caps["response"]:             # terminal output sizes (device_physics.output_capacities)
         from mixing.device_physics import output_capacities
         output = output_capacities(caps["response"]["output"])
@@ -109,7 +115,11 @@ def test_capacity_file_contract(path):
     assert all(type(v) is int and v > 0 for v in crv.values())
     expected = {"waveform": "scatter", "digi_starts": "rows", "pulse_scan": "bounded"}
     if path.name in ("run1a_mix1bb_batch256.json", "run1a_mix1bb_batch256_cpu.json",   # W6 defaults: thermal on hit
-                     "run1a_mix1bb_batch256_neutrals.json"):                            # counters (and the opt-in file)
+                     "run1a_mix1bb_batch256_neutrals.json", "run1a_mix1bb_batch256_allreuse.json",  # counters (and
+                     "run1a_mix1bb_batch512.json", "run1a_mix1bb_batch1024.json",       # the opt-in files)
+                     "run1a_mix1bb_batch256_premix.json", "run1a_mix1bb_batch512_premix.json",
+                     "run1a_mix1bb_batch1024_premix.json", "run1a_mix1bb_batch512_premix_library.json",
+                     "run1a_mix1bb_batch1024_premix_library.json"):
         expected["thermal_counters"] = "hit"
     assert options == expected
 
@@ -128,3 +138,56 @@ def test_batch256_neutrals_changes_only_the_reuse_sizes_and_streams():
     assert {k for k in a["compute"] if a["compute"][k] != b["compute"][k]} <= sized
     assert [w for _, w in b["compute"]["end_tiers"]] == [w for _, w in a["compute"]["end_tiers"]]
     assert {k for k in a if k not in ("compute", "straws", "streams") and a[k] != b[k]} == set()
+
+
+def test_batch256_premix_is_the_default_without_reuse_plus_premix():
+    """The opt-in premix file is the default file with tracker_reuse replaced by a premix block (P 10,000 per shift);
+    every other buffer is the default's."""
+    folder = FILES[0].parent
+    default = json.loads((folder / "run1a_mix1bb_batch256.json").read_text())
+    premix = json.loads((folder / "run1a_mix1bb_batch256_premix.json").read_text())
+    block = premix["response"].pop("premix")
+    default["response"].pop("tracker_reuse")
+    assert premix == default
+    assert block["events_per_shift"] == 10000 and "measured" in block["sizing"]
+    assert block["coincidences"] == "recompute" and block["readall"] == "compute"
+
+
+@pytest.mark.parametrize("batch", [512, 1024])
+def test_premix_library_files_are_the_premix_files_with_the_signal_library(batch):
+    """The opt-in signal-library files are the premix files with copied coincidences, the signal library and its row
+    capacity (about 1.5 times the batch's measured library digis, 32 per event); every other buffer is unchanged."""
+    folder = FILES[0].parent
+    premix = json.loads((folder / f"run1a_mix1bb_batch{batch}_premix.json").read_text())
+    library = json.loads((folder / f"run1a_mix1bb_batch{batch}_premix_library.json").read_text())
+    a, b = premix["response"].pop("premix"), library["response"].pop("premix")
+    assert library == premix
+    assert b.pop("signal") == "library" and b.pop("coincidences") == "copy_if_untouched"
+    assert 1.4 * 32 * batch <= b.pop("library_rows") <= 1.6 * 32 * batch
+    assert b.pop("sizing").startswith(a.pop("sizing")) and a.pop("coincidences") == "recompute"
+    assert a == b
+
+
+def test_batch256_allreuse_changes_only_the_reused_straws_and_streams():
+    """The opt-in all-stream reuse file is the Neutrals file with EleBeamFlash reused as well: only the stream list
+    and the reused straws (x1.5) differ."""
+    folder = FILES[0].parent
+    neutrals = json.loads((folder / "run1a_mix1bb_batch256_neutrals.json").read_text())
+    allreuse = json.loads((folder / "run1a_mix1bb_batch256_allreuse.json").read_text())
+    a, b = neutrals["response"].pop("tracker_reuse"), allreuse["response"].pop("tracker_reuse")
+    assert allreuse == neutrals
+    assert sorted(b.pop("streams")) == sorted(a.pop("streams") + ["EleBeamFlash"])
+    assert b.pop("straws") == round(1.5 * a.pop("straws"))
+    assert a == b
+
+
+@pytest.mark.parametrize("batch", [512, 1024])
+def test_scaled_batch_files_pin_the_reuse_setup_rows(batch):
+    """The batch-512/1024 files keep the reuse setup of the batch-256 default: precompute_rows pins the setup row
+    budget at its rows.tracker (otherwise it follows the scaled rows), and precompute is unchanged."""
+    folder = FILES[0].parent
+    default = json.loads((folder / "run1a_mix1bb_batch256.json").read_text())
+    scaled = json.loads((folder / f"run1a_mix1bb_batch{batch}.json").read_text())
+    reuse, base = scaled["response"]["tracker_reuse"], default["response"]["tracker_reuse"]
+    assert reuse["precompute_rows"] == default["rows"]["tracker"] and "precompute_rows" not in base
+    assert reuse["precompute"] == base["precompute"] and reuse["frames_per_batch"] == base["frames_per_batch"]

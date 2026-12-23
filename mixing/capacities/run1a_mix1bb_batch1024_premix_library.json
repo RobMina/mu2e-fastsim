@@ -1,0 +1,165 @@
+{
+ "max_donors": 1570,
+ "rows": {
+  "particles": 3378896,
+  "gen": 1036876,
+  "tracker": 1684612,
+  "crv": 657736
+ },
+ "response": {
+  "tracker": {
+   "clusters_per_step": 64,
+   "long_steps": 6852,
+   "clusters_per_long_step": 1124,
+   "drift_clusters": 24087592,
+   "straws": 1114112,
+   "clusters_per_end": 24,
+   "end_tiers": [
+    [
+     196608,
+     64
+    ],
+    [
+     98304,
+     192
+    ],
+    [
+     16384,
+     768
+    ],
+    [
+     2048,
+     1536
+    ],
+    [
+     128,
+     6144
+    ]
+   ],
+   "pairs_per_straw": 8,
+   "electronics_batch": 8192,
+   "charge_blocks_per_launch": 128,
+   "flat_clusters": 16190468,
+   "minion_steps": 158268,
+   "minion_search": "compare_all",
+   "minion_unroll": 4,
+   "digit_entries_per_straw": 1.182,
+   "pack_sort": "packed",
+   "flat_saturation_rows": "auto",
+   "flat_saturation_pool": "tier",
+   "flat_saturation_tiles": "bounded",
+   "electronics_launches": "live",
+   "narrow_tier": "compact",
+   "electronics_loops": "bounded"
+  },
+  "crv": {
+   "substeps": 1242100,
+   "photons": 689176,
+   "thermal": 141328,
+   "ct1": 393216,
+   "ct2": 98304,
+   "ct3": 49152,
+   "pixel_short": 32,
+   "pixel_long_streams": 64,
+   "pixel_long_hits": 256,
+   "charge_clusters": 188428,
+   "charges_per_cluster": 553,
+   "waveform_samples": 256,
+   "digis": 36680,
+   "reco_waveforms": 36476,
+   "reco_samples": 192,
+   "pulse_rounds": 8,
+   "coinc_hits": 96,
+   "coinc_tiers": [
+    [
+     16,
+     192
+    ],
+    [
+     4,
+     384
+    ]
+   ],
+   "coinc_combinations": 64,
+   "waveform": "scatter",
+   "digi_starts": "rows",
+   "pulse_scan": "bounded",
+   "thermal_counters": "hit"
+  },
+  "premix": {
+   "events_per_shift": 10000,
+   "build_tracker": "exact",
+   "event_jitter": true,
+   "readall": "compute",
+   "coincidences": "copy_if_untouched",
+   "copy_rows": 917504,
+   "touched_straws": 65536,
+   "crv_copy": {
+    "digis": 49152,
+    "pulses": 49152
+   },
+   "compute": {
+    "clusters_per_step": 64,
+    "long_steps": 256,
+    "clusters_per_long_step": 1124,
+    "drift_clusters": 2621440,
+    "straws": 65536,
+    "clusters_per_end": 24,
+    "end_tiers": [
+     [
+      32768,
+      64
+     ],
+     [
+      16384,
+      192
+     ],
+     [
+      768,
+      768
+     ],
+     [
+      64,
+      1536
+     ],
+     [
+      32,
+      6144
+     ]
+    ],
+    "pairs_per_straw": 8,
+    "electronics_batch": 8192,
+    "charge_blocks_per_launch": 128,
+    "flat_clusters": 1048576,
+    "minion_steps": 49152,
+    "minion_search": "compare_all",
+    "minion_unroll": 4,
+    "digit_entries_per_straw": 1.0,
+    "pack_sort": "packed",
+    "flat_saturation_rows": "auto",
+    "flat_saturation_pool": "tier",
+    "flat_saturation_tiles": "bounded",
+    "electronics_launches": "live",
+    "narrow_tier": "compact",
+    "electronics_loops": "bounded"
+   },
+   "crv_compute": {
+    "substeps": 16384,
+    "photons": 16384,
+    "thermal": 4096,
+    "ct1": 8192,
+    "ct2": 2048,
+    "ct3": 1024,
+    "charge_clusters": 4096,
+    "digis": 1024,
+    "reco_waveforms": 1024
+   },
+   "sizing": "the batch-256 premix sizes times four (end tiers above 8192 straws rounded up to multiples of electronics_batch) (measured: the maxima of 30 batches of 256 (three seeds, warm passes) times about 1.3-1.6 (compute straws rounded up to a multiple of electronics_batch): copy_rows 162,980, touched_straws 12,174, crv_copy 7,590 digis and 7,912 pulses, compute straws 10,712, end tiers 5,551 / 2,459 / 82 / 1 / 0 straws, flat_clusters 170,334, drift_clusters 469,803, minion_steps 9,368, long_steps 9, digit entries 0.665 per straw; no touched FEB, so crv_compute stays a first estimate for a few touched FEBs per batch); library_rows about 1.5 times 1024 events x 32 signal library digis (measured at batch 1024: mean 31.3 and at most 32.5 digis per event)",
+   "signal": "library",
+   "library_rows": 49152
+  },
+  "output": {
+   "tracker_rows": 917504
+  }
+ }
+}
