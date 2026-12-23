@@ -84,6 +84,11 @@ class Backend:
         self.pools = jax.device_put(packed, self.device)
         self.state = jax.device_put({"first": np.array(True), "cursors": np.zeros(4, np.int64)}, self.device)
         model = factory(spec)(args, source, self.layout)
+        # premixed background pool (mixing.device_premix): absent unless the capacity file has a premix block
+        premix = self._premix = getattr(model, "premix", None)
+        if premix is not None:
+            self.state = jax.device_put({"first": np.array(True), "cursors": np.zeros(4, np.int64),
+                                         "premix": np.zeros(premix.shifts, np.int64)}, self.device)
         if model.kind not in ("synthetic", "physics"):
             raise ValueError("kernel kind must be synthetic or physics")
         if model.kind == "synthetic" and not getattr(args, "synthetic", False):
@@ -97,6 +102,18 @@ class Backend:
         if self.output_compression not in (None, *COMPRESSIONS):
             raise ValueError(f"output compression must be one of {sorted(COMPRESSIONS)}")
         self.sampling_receipt = getattr(args, "sampling_receipt", None) or "full"
+        processes = getattr(args, "device_pipeline_processes", None) or 0
+        if type(processes) is not int or processes < 0:
+            raise ValueError("device pipeline processes must be a non-negative integer")
+        if processes:   # each writer thread waits on one process: more processes than writers never run
+            writers = getattr(args, "device_pipeline_writers", None) or 1
+            if not getattr(args, "device_pipeline", False):
+                raise ValueError("device_pipeline_processes needs device_pipeline (the pipelined loop)")
+            if processes > writers:
+                raise ValueError(f"device_pipeline_processes {processes} needs device_pipeline_writers >= "
+                                 f"{processes} (got {writers}): at most one process per writer thread works")
+        import threading
+        self._writer_processes, self._writers, self._writers_lock = processes, None, threading.Lock()
         if self.sampling_receipt not in ("full", "compact"):
             raise ValueError("sampling receipt must be full or compact")
         if self.output_mode not in ("root", "occupancy"):
@@ -117,8 +134,24 @@ class Backend:
             return jax.random.fold_in(key, jnp.uint32(batch_index >> jnp.uint64(32)))
 
         def execute(pools, state, assets, seeds, ordinal, batch_index, size):
-            mixed, receipt, next_state, errors = sample_overlay(pools, state, domain(seeds[0], batch_index),
-                                                               ordinal, size, layout=self.layout, law=law)
+            if premix is None:
+                mixed, receipt, next_state, errors = sample_overlay(pools, state, domain(seeds[0], batch_index),
+                                                                   ordinal, size, layout=self.layout, law=law)
+            else:   # each event's pool event, then the overlay replayed from its donor descriptor
+                # the job's first batch starts each shift's cursor at a pool event drawn from the sampling key (as
+                # the donor streams' initial skip), so seeds and ordinal shards do not replay the same pool order
+                start = jax.random.randint(jax.random.fold_in(domain(seeds[0], batch_index), 0x9E37), (premix.shifts,),
+                                           0, premix.metadata["events_per_shift"], dtype=jnp.int64)
+                cursors = jnp.where(state["first"], start, state["premix"])
+                given, pool_cursors, pool_receipt = premix.select(assets["premix"], cursors, pools, ordinal, size)
+                mixed, receipt, next_state, errors = sample_overlay(
+                    pools, {"first": state["first"], "cursors": state["cursors"]}, domain(seeds[0], batch_index),
+                    ordinal, size, layout=self.layout, law=law, given=given)
+                next_state = {**next_state, "first": jnp.array(False), "premix": pool_cursors}
+                receipt = {**receipt, **pool_receipt}
+                for name in ("tracker", "crv"):
+                    mixed["collections"][name]["premix"] = given["pool"]
+                mixed["collections"]["tracker"]["signal"] = mixed["signal_indices"]   # signal "library"
             output, response_errors = model.apply(mixed, assets, domain(seeds[1], batch_index), domain(seeds[2], batch_index))
             errors = {**errors, **{"response/" + name: value for name, value in response_errors.items()}}
             usage = output.pop("usage", {}) if isinstance(output, dict) else {}
@@ -164,6 +197,8 @@ class Backend:
             "output_event_tables": [], "reconstruction": "not implemented",
             "sampling_receipt": "compact" if self.output_mode == "occupancy" else self.sampling_receipt,
         }
+        if premix is not None:
+            self.metadata["premix"] = premix.metadata
         if self.output_mode == "occupancy":
             self.metadata.update(
                 output_format="occupancy",
@@ -224,6 +259,9 @@ class Backend:
         the host work overlaps the device. The outputs are those of run(); a rejected batch raises in collect()."""
         self._check(request)
         result, state = self._dispatch(request)
+        if self._writer_processes:      # start the download now; collect() then only converts
+            for leaf in self.jax.tree_util.tree_leaves(result):
+                leaf.copy_to_host_async()
         self.source.commit(request)
         self.state = state
         return SimpleNamespace(request=request, result=result)
@@ -231,7 +269,25 @@ class Backend:
     def collect(self, pending, outdir):
         path = self._path(outdir)
         started = time.perf_counter()
-        usage = self._finish(pending.request, self.jax.device_get(pending.result), path)
+        host = self.jax.device_get(pending.result)
+        if self._writer_processes:      # checks and files in a writer process (mixing.device_writer)
+            from . import device_writer
+            if self._writers is None:
+                with self._writers_lock:
+                    if self._writers is None:
+                        self._writers = device_writer.pool(self, self._writer_processes)
+            if self.output_mode == "root":
+                host = device_writer.compact(host)
+            block, shared = device_writer.share(host)
+            del host
+            try:
+                usage = self._writers.submit(device_writer.finish_shared, pending.request, block.name, shared,
+                                             path).result()
+            finally:
+                block.close()
+                block.unlink()
+        else:
+            usage = self._finish(pending.request, host, path)
         return {"events": pending.request.count, "capacity_usage": usage, "pipelined": True,
                 "wait_transfer_and_write_s": time.perf_counter() - started, "terminal_device_get_calls": 1,
                 "model_kind": self.metadata["model_kind"]}
@@ -246,16 +302,23 @@ class Backend:
         if not np.array_equal(host["event_mask"], np.arange(self.layout.batch_events) < request.count):
             raise ValueError("device event mask differs from requested census")
         receipt = host["receipt"]
-        for field in ("signal_indices", "signal_event_ids", "intensity", "multiplicities"):
+        premix = getattr(self, "_premix", None)
+        if premix is not None:
+            from . import device_premix
+        premix_fields = ("pool_shift", "pool_index", "donor_start") if premix is not None else ()
+        for field in ("signal_indices", "signal_event_ids", "intensity", "multiplicities") + premix_fields:
             receipt[field] = receipt[field][:request.count]
         for selection in receipt["selections"].values():
             for field in ("counts", "donors", "mask", "source_event_ids"):
                 if field in selection:
                     selection[field] = selection[field][:request.count]
         receipt.update(batch_index=request.batch_index, ordinal_start=request.ordinal_start,
-                       version=2, rng=self.metadata["rng"], model_kind=self.metadata["model_kind"])
+                       version=2 if premix is None else device_premix.RECEIPT_VERSION, rng=self.metadata["rng"],
+                       model_kind=self.metadata["model_kind"])
         if self.metadata["sampling_receipt"] == "compact":
-            receipt["donors"] = "omitted: sequential donors follow from counts and initial_cursor"
+            receipt["donors"] = ("omitted: sequential donors follow from counts and initial_cursor"
+                                 if premix is None else
+                                 "omitted: each event's donors follow from donor_start and counts (premixed pool)")
         if self.output_mode == "occupancy":
             save_sampling(path.parent, receipt)
             device_occupancy.write(path.parent / "occupancy.npz", keys, request.ordinal_start,
@@ -270,7 +333,9 @@ def _rows(table, events):
     mask = np.asarray(table["mask"])
     if mask.ndim != 1 or mask.dtype.kind != "b":
         raise ValueError("output mask must be a boolean vector")
-    rows = {name: np.asarray(values)[mask] for name, values in table.items() if name != "mask"}
+    full = bool(mask.all())     # e.g. compacted by mixing.device_writer: the rows as they are, no copy
+    rows = {name: (np.asarray(values) if full else np.asarray(values)[mask]) for name, values in table.items()
+            if name != "mask"}
     ev = rows["ev"]
     if ev.dtype.kind not in "iu" or np.any(ev < 0) or np.any(ev >= events):
         raise ValueError("output event index outside requested census")
@@ -317,6 +382,21 @@ def _overflow_detail(flag, usage, capacities):
         return f"{flag} ({', '.join(parts) or 'see rows'})"
     if flag == "donor_capacity":
         return f"{flag} (demand {usage.get('max_donors')}, capacity {capacities['max_donors']})"
+    if "/premix/" in flag:      # premixed pool (mixing.device_premix): response/<detector>/premix/<path to a size>
+        head, rest = flag.split("/premix/", 1)
+        parts = rest.split("/")
+        if parts[0] == "crv_compute" and parts[-1].startswith("crv_"):
+            parts[-1] = parts[-1][4:]
+        demand = usage.get(head + "/premix/" + "/".join(parts))
+        limit = capacities.get("response", {}).get("premix", {})
+        for part in parts:
+            limit = limit.get(part) if isinstance(limit, dict) else None
+        if limit is None and parts[0] == "crv_compute":
+            limit = capacities.get("response", {}).get("crv", {}).get(parts[-1])
+        if demand is not None and isinstance(limit, int):
+            relation = ">=" if demand >= limit else "="
+            return f"{flag} (demand {relation} {demand}, capacity {limit})"
+        return flag
     detector = flag.split("/")[1] if flag.startswith("response/") and flag.count("/") >= 2 else None
     if detector:
         key = name[4:] if detector == "crv" and name.startswith("crv_") else name

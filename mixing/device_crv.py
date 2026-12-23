@@ -20,13 +20,13 @@ CAPACITIES = ("substeps", "photons", "thermal", "ct1", "ct2", "ct3", "pixel_shor
               "coinc_hits", "coinc_combinations")
 OPTIONS = {"waveform": ("dense", "scatter"), "digi_starts": ("dense", "rows"), "pulse_scan": ("dense", "bounded"),
            "thermal_counters": ("all", "hit"), "cluster_fields": ("off", "on"), "binomial": ("jax", "stable"),
-           "sipm_input": ("padded", "compact")}
+           "pulse_model": ("fit", "closed_form"), "sipm_input": ("padded", "compact")}
 # the default of each option: the exact restructures (digi_starts "rows", pulse_scan "bounded") are on, "dense" stays
 # selectable as their equality reference; waveform "dense" and thermal_counters "all" (no approximation) as before
 # cluster_fields "on" adds the member-derived columns a deadtime ladder reads (tstart, tend, nhits, pe_layer, pe_side);
 # "off" (default) leaves the program and its outputs as they were
 DEFAULTS = {"waveform": "dense", "digi_starts": "rows", "pulse_scan": "bounded", "thermal_counters": "all",
-            "cluster_fields": "off", "binomial": "jax", "sipm_input": "padded"}
+            "cluster_fields": "off", "binomial": "jax", "pulse_model": "fit", "sipm_input": "padded"}
 STEP_FLOATS = ("edep", "x0", "y0", "z0", "x1", "y1", "z1", "px0", "py0", "pz0", "p1", "len")
 PERIOD = 1695.0
 
@@ -222,6 +222,7 @@ class Adapter:
     substep_blocks: tuple = ()
     kind: str = "physics"
     support: tuple = ("crv_digis", "crv_reco")
+    pulse_model: str = "fit"
     sipm_input: str = "padded"
     sipm_inputs: int = 0
 
@@ -240,6 +241,7 @@ class Adapter:
                     **({"photon_blocks": list(self.photon_blocks)} if self.photon_blocks else {}),
                     **({"binomial": self.binomial} if self.binomial != "jax" else {}),
                     **({"substep_blocks": list(self.substep_blocks)} if self.substep_blocks else {}),
+                    **({"pulse_model": self.pulse_model} if self.pulse_model != "fit" else {}),
                     **({"sipm_input": self.sipm_input, "sipm_inputs": self.sipm_inputs}
                        if self.sipm_input != "padded" else {}),
                     unsupported=["traps", "NZS", "background", "fused response"],
@@ -542,7 +544,8 @@ class Adapter:
         channels, event = ch[first], d["ev"][first]
         p = FJ.reconstruct_dense(adc, jnp.minimum(n, L), d["starttdc"][first], assets["pedestal"][channels],
                                 assets["pulsearea"][channels], assets["pulseheight"][channels], cfg=self.pcfg,
-                                **({"bounded": True} if self.pulse_mode == "bounded" else {}))
+                                **({"bounded": True} if self.pulse_mode == "bounded" else {}),
+                                **({"model": self.pulse_model} if self.pulse_model != "fit" else {}))
         valid = p["found"] & (n > 0)[:, None]
         if self.pcfg.ignore_channels:
             valid &= ((assets["raw_status"][channels] & 0b010) == 0)[:, None]
@@ -635,15 +638,27 @@ class Adapter:
         holds its hits of the sector type, [batch, coinc_hits] first, then [events, hits] per tier. The finder is
         pairwise in the hits, so a few wide rows cost far less than one wide buffer for every event. Each event's
         hits keep their rank in its row, and the rows come back in (event, rank) order: the clusters of the single
-        buffer wide enough for every event, to rounding (the finder's sums run over the row width)."""
+        buffer wide enough for every event, to rounding (the finder's sums run over the row width).
+        A tier [events, hits, slots, cluster_slots] runs the combinations with `slots` filtered hits per (first-stage
+        cluster, layer) and at most `cluster_slots` multi-layer clusters per row (find_dense cluster_slots, as the host
+        finder's CLUSTER_TIERS): the same combinations as the per-(side, layer) slots, so the same clusters, with far
+        fewer slots on busy rows; [events, hits] tiers use coinc_combinations per (side, layer).
+        report: the largest hits of an event (coinc_max_hits), the events of each tier (coinc_tier_<k>_events), and,
+        when a tier has cluster slots, the slots and multi-layer clusters a row needs, for the main buffer
+        (coinc_slots) and each tier (coinc_tier_<k>_slots, coinc_tier_<k>_clusters; find_dense slot_demand and
+        cluster_demand)."""
         B = timing["event_mask"].size
-        widths = (self.capacities["coinc_hits"],) + tuple(h for _, h in self.coinc_tiers)
-        rows_of = (B,) + tuple(e for e, _ in self.coinc_tiers)
+        widths = (self.capacities["coinc_hits"],) + tuple(t[1] for t in self.coinc_tiers)
+        rows_of = (B,) + tuple(t[0] for t in self.coinc_tiers)
+        K0 = self.capacities["coinc_combinations"]
+        slots_of = ((K0, 0),) + tuple((t[2], t[3]) if len(t) == 4 else (K0, 0) for t in self.coinc_tiers)
         a = assets["coincidence"]
         ch = p["bar"] * 4 + p["sipm"]
         outputs, hit_over, comb_over, tier_over = [], jnp.array(False), jnp.array(False), jnp.array(False)
         hits_used = jnp.int64(0)
         tier_used = [jnp.int64(0)] * len(self.coinc_tiers)
+        slots_used = [jnp.int64(0)] * len(widths)
+        clusters_used = [jnp.int64(0)] * len(widths)
         for ti, (stype, ld, ns, uniform) in enumerate(self.coincidence_static):
             mask = p["mask"] & (a["stype"][ch] == stype)
             if self.fcfg.ignore_secondary_pulses:
@@ -683,10 +698,13 @@ class Adapter:
                 if dprec.SINGLE:
                     for name in ("t", "x", "y"):
                         args[name] = jnp.where(args["valid"], args[name] - args[name][:, :1], args[name])
+                K, cluster_slots = slots_of[k]
                 result = CJ.find_dense(**args, tp=a["types"][ti]["tp"], cu=a["types"][ti]["cu"],
-                                       ld=ld, ns=ns, uniform=uniform, K=self.capacities["coinc_combinations"],
-                                       k_tiers=_coinc_k_tiers())
+                                       ld=ld, ns=ns, uniform=uniform, K=K, k_tiers=_coinc_k_tiers(), demand=True,
+                                       **({"cluster_slots": cluster_slots} if cluster_slots else {}))
                 comb_over |= jnp.any(result["overflow"])
+                slots_used[k] = jnp.maximum(slots_used[k], jnp.max(result["slot_demand"]))
+                clusters_used[k] = jnp.maximum(clusters_used[k], jnp.max(result["cluster_demand"]))
                 position = result["pos"].reshape(-1, 3)
                 time = result["avgtime"] + (reference[:, None] if dprec.SINGLE else 0.)
                 ev = jnp.repeat(event_at, H)
@@ -709,6 +727,11 @@ class Adapter:
         if report:
             out["usage"] = {"coinc_max_hits": hits_used,
                             **{f"coinc_tier_{k}_events": n for k, n in enumerate(tier_used, start=1)}}
+            if any(len(t) == 4 for t in self.coinc_tiers):        # slot demands only with cluster-slot tiers
+                out["usage"].update({"coinc_slots": slots_used[0],
+                                     **{f"coinc_tier_{k}_slots": n for k, n in enumerate(slots_used[1:], start=1)},
+                                     **{f"coinc_tier_{k}_clusters": n
+                                        for k, n in enumerate(clusters_used[1:], start=1)}})
         return out, dict(crv_coinc_hits=hit_over, crv_coinc_tier_events=tier_over, crv_coinc_combinations=comb_over)
 
     def apply(self, collection, timing, assets, key):
@@ -790,6 +813,9 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     Approximation (on in the W6 default capacity file; the code default stays "all"): `thermal_counters` "hit" draws SiPM thermal noise (dark counts) only on the four SiPMs of
     the counters that have an in-window step in the event, instead of on every SiPM ("all", default). A counter with
     no step then has no thermal hits; with the Run 1A conditions such counters carried no digi in real mixed batches.
+    Approximation (absent by default): `pulse_model` "closed_form" gives each reco pulse the Gumbel through its largest
+    window sample and its two neighbours instead of the least-squares fit (crvfastsim.reco.pulsefit_jax._three_point);
+    "fit" (default) is the fit.
     """
     if not jax.config.jax_enable_x64:
         raise ValueError("JAX_ENABLE_X64=1 is required")
@@ -809,11 +835,12 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     cap = dict(capacities)
     if any(type(v) is not int or v < 1 for v in cap.values()):
         raise ValueError("CRV capacities must be positive Python integers")
-    if tiers is not None:   # [[events, hits], ...]: wider hit rows for the few events with many hits
+    if tiers is not None:   # [[events, hits(, slots, cluster_slots)], ...]: wider hit rows for the few busy events
         if (not isinstance(tiers, (list, tuple)) or not tiers
-                or any(not isinstance(t, (list, tuple)) or len(t) != 2 or any(type(v) is not int or v < 1 for v in t)
-                       for t in tiers)):
-            raise ValueError("CRV coinc_tiers must be a non-empty list of [events, hits] positive integers")
+                or any(not isinstance(t, (list, tuple)) or len(t) not in (2, 4)
+                       or any(type(v) is not int or v < 1 for v in t) for t in tiers)):
+            raise ValueError("CRV coinc_tiers must be a non-empty list of [events, hits] or [events, hits, slots, "
+                             "cluster_slots] positive integers")
         widths = [cap["coinc_hits"]] + [t[1] for t in tiers]
         if any(b <= a for a, b in zip(widths, widths[1:])):
             raise ValueError("CRV coinc_tiers hits must increase, from above coinc_hits")
@@ -956,4 +983,4 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
                    options["digi_starts"], options["pulse_scan"], options["thermal_counters"], tiers or (),
                    options["cluster_fields"], _per_block("photon_blocks", photon_blocks, blocks), options["binomial"],
                    _per_block("substep_blocks", substep_blocks, blocks), sipm_input=options["sipm_input"],
-                   sipm_inputs=sipm_inputs or 0)
+                   sipm_inputs=sipm_inputs or 0, pulse_model=options["pulse_model"])
