@@ -200,8 +200,9 @@ def test_smeared_values_equal_the_gaussian_convolution(synth, sigma):
     dq = np.abs(r["q"] + r["logP"] - ref_q)[big]
     assert dq.max() < 5e-2 and np.median(dq) < 5e-3, (dq.max(), np.median(dq))
     np.testing.assert_allclose(r["t"][big], ref_t[big], atol=2e-2)
-    # the spreads given a crossing; away from the ends the along-bar position is kept (no along spread in the rows,
-    # sigma^2 / lambda^2 < 1e-3 in the reference)
+    # the spreads given a crossing; away from the ends the along offset enters through the slopes (s^2 / lambda^2 in v
+    # here); on the partly-inside segments each cell adds its own spread (ramp_spread), so the midpoint error left is
+    # that of the Gaussian weight within a cell
     dv = np.abs(r["v"] - ref_v)[big]
     assert dv.max() < 5e-2 and np.median(dv) < 5e-3, (dv.max(), np.median(dv))
     assert np.corrcoef(r["v"][big], ref_v[big])[0, 1] > 0.99
@@ -215,12 +216,16 @@ def test_smeared_jacobian_matches_finite_differences(synth, dtype, sigma):
     geom, fwd = synth
     lines = _lines(geom, 16, seed=5)
     p, d, chord_fn = _context(geom, lines, dtype)
+    # the reference is always the float64 central difference: float32 chord inputs (positions ~1e3 mm) resolve
+    # ~1e-4 mm, so a float32 difference of a small column (a rotation) is noise of order 1e-4 |d/dX| / h
+    chord64 = chord_fn if dtype == "float64" else _context(geom, lines)[2]
     sm = SM.Smear(sigma)
     pl = SM.plan(p, d, geom, sm, ["EX"])["EX"]
     th0 = np.zeros(K.N_GEO)
     th0[K.geometry_names().index("EX.wx")] = 0.3
     r = _rows(pl, th0, chord_fn, fwd, sm)
-    h = 1e-3 if dtype == "float64" else 0.05
+    r64 = r if dtype == "float64" else _rows(pl, th0, chord64, fwd, sm)
+    h = 1e-3
     names = K.geometry_names()
     cols = [names.index(c) for c in COLS]
     for c in COLS:
@@ -228,14 +233,16 @@ def test_smeared_jacobian_matches_finite_differences(synth, dtype, sigma):
         tu, td = th0.copy(), th0.copy()
         tu[j] += h
         td[j] -= h
-        ru, rd = _rows(pl, tu, chord_fn, fwd, sm), _rows(pl, td, chord_fn, fwd, sm)
+        ru, rd = _rows(pl, tu, chord64, fwd, sm), _rows(pl, td, chord64, fwd, sm)
         for k, dk in (("q", "Dq"), ("t", "Dt"), ("v", "Dv"), ("vt", "Dvt"), ("logP", "DlogP")):
-            i, fd = _fd_rows(r, ru, rd, k, h)
+            i64, fd = _fd_rows(r64, ru, rd, k, h)
+            i, ifd = _align(r, {kk: r64[kk][i64] for kk in ("line", "bar", "sipm")})
+            fd = fd[ifd]
             assert len(i) > 0.98 * len(r["q"])
             jac = r[dk][i, j]
             # a column whose derivative is near zero (the time in a width move) is held to the largest of all columns
             scale = max(np.abs(fd).max(), np.abs(jac).max(), 1e-3 * np.abs(r[dk][:, cols]).max(), 1e-12)
-            # float32 chord inputs (positions ~1e3 mm) resolve ~1e-4 mm: the step and tolerance follow
+            # float32: the Jacobian of rows at chord inputs rounded to ~1e-4 mm, in float32 arithmetic
             tol = 1e-4 if dtype == "float64" else 3e-2
             ok = np.abs(jac - fd) <= tol * scale + (1e-6 if dtype == "float64" else 1e-3) * np.abs(fd)
             # the synthetic overlap has kinks where a cell edge crosses a face: allow a few rows there
@@ -566,6 +573,32 @@ def test_pair_blocks_count_the_crossing_once(rows_per_pair):
     ref = np.einsum("q,qa,qb->ab", P / (1 - P), r["DlogP"][first], r["DlogP"][first])
     np.testing.assert_allclose(blk["H_gg"][:G, :G], ref, rtol=1e-9)
     np.testing.assert_allclose(blk["H_gg"][G:], 0.0, atol=0)
+
+
+def test_ramp_spread_is_the_cell_second_moment():
+    """On a segment where the chord is partly inside (inside length linear in u, zero at the shifted face) a cell's
+    mean of PE^2 over a uniform position equals PE_c^2 (1 + kap); kap is zero on the fully inside segment and its
+    derivative in the half extent equals a central difference."""
+    H, sm = 25.42, SM.Smear(24.0)
+    for E in (1.9, -6.0, 31.0):                          # r < H, negative extent, r > H (the chord wider than the bar)
+        r = abs(E)
+        u, h = SM.across_cells(H, r, sm)
+        ok = np.ones((1, len(u)), bool)
+        kap, dkap = SM.ramp_spread(u[None], h[None], ok, np.array([H]), np.array([E]), np.array([[1.0]]))
+
+        def inside(x):
+            return np.clip(np.minimum(x + r, H) - np.maximum(x - r, -H), 0.0, None)
+        for c, w, k in zip(u, h, kap[0]):
+            x = c + w * (np.arange(4000) + 0.5) / 4000 - 0.5 * w
+            f = inside(x)
+            if abs(c) <= abs(H - r):
+                assert k == 0.0
+                continue
+            np.testing.assert_allclose(np.mean(f ** 2), inside(c) ** 2 * (1 + k), rtol=1e-6)
+        e = 1e-6
+        kp = SM.ramp_spread(u[None], h[None], ok, np.array([H]), np.array([E + e]), np.array([[1.0]]))[0]
+        km = SM.ramp_spread(u[None], h[None], ok, np.array([H]), np.array([E - e]), np.array([[1.0]]))[0]
+        np.testing.assert_allclose(dkap[0, :, 0], (kp - km)[0] / (2 * e), rtol=1e-5, atol=1e-9)
 
 
 def test_cells_follow_sigma():

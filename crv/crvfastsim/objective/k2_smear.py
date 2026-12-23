@@ -38,7 +38,9 @@ enters only through the Gaussian weights, the exact Gaussian mass of each cell a
 mid-plane position in the bar frame; the masses of the cells sum to that of the crossing interval), and through the
 chord direction and times. The derivative in a transverse move is therefore the
 derivative of smooth weights (the integrable spikes integrate out exactly), and only the direction tangents (rotations,
-slope scales, about 1/100 of the lever arm) still see the pointwise response derivative.
+slope scales, about 1/100 of the lever arm) still see the pointwise response derivative. Each cell takes the response
+at its centre; on the partly-inside segments, where the PE is linear in u and vanishes at the shifted face, the
+cell's own spread is added to the second moment exactly (``ramp_spread``: E_cell[PE^2] = PE_c^2 (1 + h^2 / 12 d^2)).
 
 Across the bar the cells cover the bar's width; along the bar the response is smooth away from the ends (attenuation and
 propagation on metre scales, curvature sigma^2 / lambda^2 < 1e-3), so there the cells keep the line's along-bar position
@@ -226,7 +228,7 @@ def _phi(x, s):
     return np.exp(-0.5 * (x / s) ** 2) / (s * np.sqrt(2 * np.pi))
 
 
-def moments(omega, domega, q, dq, t, dt, have, Pn, dPn):
+def moments(omega, domega, q, dq, t, dt, have, Pn, dPn, kap=None, dkap=None):
     """Moments over cells of the expected PE and time given a crossing, with derivatives.
 
     ``omega`` [R, K] cell weights (Gaussian masses), ``domega`` [R, K, G]; ``q`` log PE [R, K] and ``dq`` [R, K, G];
@@ -236,7 +238,9 @@ def moments(omega, domega, q, dq, t, dt, have, Pn, dPn):
     w = log(1 + Var(PE | crossing) / S_c^2) = log(Pn M2 / S^2) (M2 = sum omega PE^2; >= 0 by Cauchy-Schwarz as the
     cells sum to Pn), T the PE-weighted mean time and Vt the PE-weighted time variance. Normalising by the analytic
     Pn rather than the cells' sum keeps the crossing interval's own derivative (its ends move with the chord's half
-    extent, the cells' edges are those of the plan)."""
+    extent, the cells' edges are those of the plan). ``kap`` [R, K] (``dkap`` [R, K, G]) is each cell's own relative
+    second moment, E_cell[PE^2] = PE_c^2 (1 + kap): h^2 / 12 d^2 on a ramp where the PE is linear in the position and
+    vanishes a distance d from the cell centre (``ramp_spread``); the midpoint value alone undercounts M2 there."""
     P = np.where(have, np.exp(np.where(have, q, 0.0)), 0.0)
     a = omega * P                                                      # [R, K]
     da = domega * P[..., None] + a[..., None] * dq                     # [R, K, G]
@@ -248,9 +252,12 @@ def moments(omega, domega, q, dq, t, dt, have, Pn, dPn):
     T = (a * t).sum(1) / Sp
     dtc = t - T[:, None]
     dT = ((da * dtc[..., None]).sum(1) + (a[..., None] * dt).sum(1)) / Sp[:, None]
-    M2 = (a * P).sum(1)
+    k1 = 1.0 if kap is None else 1.0 + kap
+    M2 = (a * P * k1).sum(1)
     M2p = np.where(M2 > 0, M2, 1.0)
-    dM2 = (da * P[..., None]).sum(1) + (a[..., None] * P[..., None] * dq).sum(1)
+    dM2 = ((da * P[..., None] + a[..., None] * P[..., None] * dq) * np.asarray(k1)[..., None]).sum(1)
+    if dkap is not None:
+        dM2 = dM2 + (a[..., None] * P[..., None] * dkap).sum(1)
     w = np.log(Pcp) + np.log(M2p) - 2 * np.log(Sp)
     dw = dPc / Pcp[:, None] + dM2 / M2p[:, None] - 2 * dS / Sp[:, None]
     neg = w < 0                    # Pn M2 >= S^2 up to rounding and the cells' sum vs Pn (theta away from the plan)
@@ -260,6 +267,30 @@ def moments(omega, domega, q, dq, t, dt, have, Pn, dPn):
     Vt = Nt / Sp
     dVt = dNt / Sp[:, None] - Nt[:, None] * dS / Sp[:, None] ** 2
     return np.log(Sp) - np.log(Pcp), dS / Sp[:, None] - dPc / Pcp[:, None], T, dT, w, dw, Vt, dVt, S
+
+
+def ramp_spread(u, h, ok, H, E, dE):
+    """Relative second moment of the response within each cell [Q, K] and its derivative [Q, K, G].
+
+    On the outer segments of the crossing interval, between a face shifted by the chord's half extent r = |E| and the
+    other side of the kink (|u| > |H - r|), the chord is partly inside the bar: its inside length, and so its PE, is
+    linear in the position and vanishes at a = -(H + r) (left) or H + r (right). Over a cell of width h centred a
+    distance d = u - a from that point the mean PE is the centre's and E_cell[PE^2] = PE_c^2 (1 + h^2 / 12 d^2); the
+    midpoint value alone misses up to a quarter of M2 on a one-cell ramp (1/4 instead of 1/3). ``u``, ``h``, ``ok``
+    [Q, K] the cells (``ok``: present), ``H`` [Q] the half size along the axis, ``E`` [Q] the signed half extent and
+    ``dE`` [Q, G] its derivative; d moves with r only (the cells are the plan's)."""
+    r = np.abs(E)
+    dr = np.sign(E)[:, None] * dE
+    kink, end = np.abs(H - r)[:, None], (H + r)[:, None]
+    left, right = u < -kink, u > kink
+    sgn = np.where(left, -1.0, 1.0)
+    d = u - sgn * end                                                  # > 0 on the left ramp, < 0 on the right
+    ramp = ok & (left | right) & (np.abs(u) < end) & (np.abs(d) > 1e-9)
+    dp = np.where(ramp, d, 1.0)
+    kap = np.where(ramp, h ** 2 / (12.0 * dp ** 2), 0.0)
+    # dd = -sgn dr; dkap = -2 kap / d dd
+    dkap = (np.where(ramp, 2.0 * kap / dp * sgn, 0.0))[..., None] * dr[:, None, :]
+    return kap, dkap
 
 
 def weights(u, h, X, dX, s):
@@ -394,12 +425,17 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9):
         uu = u[np.where(ok, nidx, 0)]
         dXg = np.concatenate([dX[:, axis], np.zeros((len(qsel), 2))], 1)
         om, dom = weights(uu, h, X[:, axis], dXg, s)
+        Hax = (pl["hw"] if axis == 0 else pl["hl"])[pg]
+        kap, dkap = ramp_spread(uu, h, ok, Hax, E[:, axis], np.concatenate([dE[:, axis], np.zeros((len(qsel), 2))], 1))
         Q_, K_ = nidx.shape
         # rows = (pair, sipm): move the sipm axis next to the pair axis
         rs = lambda a: np.moveaxis(a, 2, 1).reshape((Q_ * 4, K_) + a.shape[3:])  # noqa: E731
         om4 = np.repeat(om[:, None], 4, 1).reshape(Q_ * 4, K_)
         dom4 = np.repeat(dom[:, None], 4, 1).reshape(Q_ * 4, K_, -1)
-        mo = moments(om4, dom4, rs(q), rs(dq), rs(t), rs(dt), rs(have), np.repeat(Pn, 4), np.repeat(dPn, 4, 0))
+        kap4 = np.repeat(kap[:, None], 4, 1).reshape(Q_ * 4, K_)
+        dkap4 = np.repeat(dkap[:, None], 4, 1).reshape(Q_ * 4, K_, -1)
+        mo = moments(om4, dom4, rs(q), rs(dq), rs(t), rs(dt), rs(have), np.repeat(Pn, 4), np.repeat(dPn, 4, 0),
+                     kap4, dkap4)
         hv = rs(have)
         a = om4 * np.where(hv, np.exp(np.where(hv, rs(q), 0.0)), 0.0)
         Sp = np.where(mo[8] > 0, mo[8], 1.0)
