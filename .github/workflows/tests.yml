@@ -30,9 +30,10 @@ name: tests
 # compiles all fall on one worker: calo moved off it when test_device_chain.py alone held one worker for 16 min, crv
 # when test_design_swap.py and test_design_below.py each held one for 10-13 min (a few module fixtures are then built
 # once per worker). The longest
-# suites, umbrella, crv and beam, are split by test file into two jobs each, "suite (<suite> 1/2)" and
-# "suite (<suite> 2/2)" (.github/ci_shard.py: every test file runs in exactly one shard, balanced by
-# .github/ci_shard_weights.json), each shard with its own compilation cache; the --runslow tier has its own weights.
+# suites, umbrella, crv and beam, are split by test file into jobs "suite (<suite> K/N)", three each for umbrella and
+# crv (with two, a cold-cache shard took 15-16 min) and two for beam (.github/ci_shard.py: every test file runs in
+# exactly one shard, balanced by .github/ci_shard_weights.json), each shard with its own compilation cache; the
+# --runslow tier has its own weights.
 # In the --runslow tier beam is split so that its two heaviest device test files (test_tsdevice.py,
 # test_ptgt_chain_jax.py) do not share one runner (per PR they may: with both in one shard, a cold run peaked at 6.4 and
 # 6.6 GB of the 16 in the two shards), and its --runslow shards run two pytest workers (matrix "workers_slow"; four
@@ -106,14 +107,20 @@ jobs:
             dir: crv
             path: crv:core
             deps: '^(crv|core)(/|$)'
-            shard: 1/2
+            shard: 1/3
             cache: crv-s1
           - suite: crv
             dir: crv
             path: crv:core
             deps: '^(crv|core)(/|$)'
-            shard: 2/2
+            shard: 2/3
             cache: crv-s2
+          - suite: crv
+            dir: crv
+            path: crv:core
+            deps: '^(crv|core)(/|$)'
+            shard: 3/3
+            cache: crv-s3
           - suite: tracker
             dir: tracker
             path: tracker:core
@@ -136,14 +143,20 @@ jobs:
             dir: .
             path: beam:core:tracker:crv:cosmic
             deps: '.'
-            shard: 1/2           # test files split by .github/ci_shard.py; container/tests runs in shard 1
+            shard: 1/3           # test files split by .github/ci_shard.py; container/tests runs in shard 1
             cache: umbrella-s1
           - suite: umbrella
             dir: .
             path: beam:core:tracker:crv:cosmic
             deps: '.'
-            shard: 2/2
+            shard: 2/3
             cache: umbrella-s2
+          - suite: umbrella
+            dir: .
+            path: beam:core:tracker:crv:cosmic
+            deps: '.'
+            shard: 3/3
+            cache: umbrella-s3
           - suite: calo
             dir: calo
             path: calo:beam:core
@@ -267,7 +280,7 @@ jobs:
           esac
           python -m pytest -q -p no:cacheprovider -n $workers --dist $dist --durations=15 \
             --junitxml="$RUNNER_TEMP/junit/${{ env.CACHE }}.xml" -o junit_family=xunit1 ${{ steps.tier.outputs.args }} $tests
-          if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/2' }}" = 1/2 ]; then
+          if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/3' }}" = 1/3 ]; then
             python -m pytest -q -p no:cacheprovider container/tests
           fi
       - name: Test IDs and durations (junit XML; .github/ci_shard_weights.json is rebalanced from these)
