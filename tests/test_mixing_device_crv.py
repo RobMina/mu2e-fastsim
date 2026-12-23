@@ -1,5 +1,6 @@
 """Actual-JAX contracts for resident physical CRV kernels and device stage packing."""
 from dataclasses import replace
+import gc
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,13 +33,12 @@ def x64():
 
 @pytest.fixture
 def fresh_jax():
-    """Release the compiled programs and traces of the earlier tests before a test that compiles many large ones: the
-    per-PR tier of this file in one process aborted inside the XLA CPU compiler at that test on a 4-core, 16 GB node
-    (not on the GitHub runners). Only the compile cache is released; the test's results do not depend on it."""
-    import gc
+    """Release JAX's in-memory caches (traces, lowerings, compiled programs) of the earlier tests before a test that
+    compiles many large ones: a mitigation (cause unconfirmed, suspected compile load) for the per-PR tier of this file
+    aborting in one process inside the XLA CPU compiler at that test on a 4-core, 16 GB node (not on the GitHub
+    runners). The test's results do not depend on these caches."""
     jax.clear_caches()
     gc.collect()
-    yield
 
 
 @pytest.fixture(scope="module")
