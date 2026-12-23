@@ -106,11 +106,14 @@ class Chain:
         # float32: the device arrays in 32-bit, except the stock double steps of the hit and mpr ports, which trace
         # in float64 in both precisions (exact.strict). JAX's x64 flag is process-wide, so set it before any device
         # array is made.
-        # x64="paths" (float64 only): the whole chain traced with x64 off, as the float32 chain (the stages give the
-        # same values in both precisions: exact.strict steps, inputs passed as words); the response layer decides as
-        # the float64 chain does, in 32-bit arithmetic: each float64 draw u < f as its threefry words against
-        # ceil(f 2^52) (paths.draw_words / below64), the bin edges rounded up to float32 (paths.edges_up32). The same
-        # decisions with the float32 chain's cost. (jax.enable_x64 inside the trace mixes 32- and 64-bit PRNG types.)
+        # x64="paths" (float64 only): the whole chain traced with x64 off, as the float32 chain, so the stages' float
+        # results are the float32 chain's (the exact.strict steps and the integer / boolean results agree; helix
+        # outputs differ at float32 rounding); the response layer draws as the float64 chain does, in 32-bit
+        # arithmetic: each float64 draw u < f as its threefry words against ceil(f 2^52) (paths.draw_words /
+        # below64), the time-cluster bin edges rounded up to float32 (paths.edges_up32). The helix cuts and the
+        # momentum bins read float32 stage values, so the decisions equal the float64 chain's only as measured (the
+        # development dumps: all equal), not by construction. JAX's flags are process-wide: one x64 mode per process.
+        # (jax.enable_x64 inside the trace mixes 32- and 64-bit PRNG types.)
         self.x64 = x64
         if x64 == "paths":
             paths.check_draw_words()

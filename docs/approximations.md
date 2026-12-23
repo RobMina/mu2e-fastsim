@@ -334,14 +334,17 @@ behaviour and any stock-art route outside the chain's levels:
   the same digis (trigger/replay.py). `early_reject` is applied by the bench, not by the chain, and needs tiered
   blocks.
   - `tc_sums` tree changes no decision on the development dumps (0 of 975,000 path decisions in either precision)
-    and its gain on one A100 is inside the run-to-run spread (x1.00-1.07).
+    and its gain on one A100 is inside the run-to-run spread (x1.00-1.07). Its sums round by the reduction's shape,
+    so a cluster's t0 error can differ slightly between the pair and full paths and between block sizes.
   - `early_reject` exact is refused on the replay menu (its cst, digi, lumi and disabled path families can pass
     events with no time cluster). On the development dumps 95.6 % of events have a valid time cluster, so a bound
     could skip at most 4.4 % of the events: at most x1.05, and the numeric levels lose passing events.
-  - The float64 chain's `TRIGGER_DEVICE_X64=paths` (bench; `Chain(x64="paths")`) is not a level: the chain is
-    traced as the float32 chain and the response layer draws as the float64 chain does, in 32-bit arithmetic. On the
-    development dumps its decisions and its integer and boolean stage results equal the default float64 chain's
-    (0 of 975,000); its float stage results are float32 values (helix outputs about 1e-4 relative). On one A100 it
+  - The float64 chain's `TRIGGER_DEVICE_X64=paths` (bench; `Chain(x64="paths")`) is an approximation without a
+    level in the table yet (the bench report does not record it): the chain is traced as the float32 chain and the
+    response layer draws as the float64 chain does, in 32-bit arithmetic. Its float stage results are float32 values
+    (helix outputs about 1e-4 relative) and the helix cuts read them, so equal decisions are measured, not
+    guaranteed: on the development dumps its decisions and its integer and boolean stage results equal the default
+    float64 chain's (0 of 975,000). On one A100 it
     runs the float64 chain at the float32 chain's rate: x1.13 alone and x2.0 with tc_median exact, mva tf32,
     tc_slots 32x12 and tc_loops once, against the default float64 chain.
 - **W10.** `secondary_weights` changes no expectation: `split` reproduces upstream's split stage 2 (copies per G4Region, the maxEnergy rule, the main and decay streams, one family per copied secondary), `forced` forces one interaction per process and region crossing at weight the integral of the rate (the analog secondaries there dropped), and `analog` makes every interaction once. They differ in variance per muon and in the number of family events (cosmic/tests/test_weights.py checks the expectations and that `forced` has the lowest variance). `photonuclear` (default `library`, as stock) makes muonNuclear discrete with its e+-/gamma from the Geant4 library; `mean_loss` drops those secondaries. Its fidelity cost, from `python3 -m cosmicfastsim.bench_photonuclear` (Al, Cu, Pb, 1-300 GeV): muonNuclear makes 0.1-1.1 % of the muon's e+-/gamma above the 80 MeV cut and 0.07-1.4 % of those in the CE window (95-110 MeV), the largest share at 1 GeV, where the pair rate is smallest. Its gain in the NumPy reference is none (1 m of Al: 1.86 s per muon at either level); the device gain is measured with the stage-C transport. `pair_xs` (default `table`, as stock) uses Geant4's muPairProd lambda table, which lies below the model's cross section between 0.85 and 1.2 GeV (0.63 of it at 0.99 GeV) and within 1.1 % above. `photonuclear_not_split` follows upstream's copier; `muon_secondaries_below_cut` becomes a switch when the soft secondaries in the calorimeter region are added. Stage C on the device (`cosmicfastsim.stagec_jax`) carries the muons through the DS region with the split and analog schemes and agrees with the reference on a copper slab (secondaries per process and muon, their spectra, the muon's loss; cosmic/tests/test_stagec_jax.py). Its `stagec_msc` and `stagec_loss_fluct` levels have no measured gain and cost yet: they are measured on the Run 1A geometry once its tracker straws, unsupported solids and materials are in (`python3 -m cosmicfastsim.dsgeometry` lists them).

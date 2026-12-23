@@ -20,8 +20,10 @@ for menus that set the Run 1A finder options).
 early_reject="exact")` (the timer's `--approx NAME=LEVEL`) selects approximation levels (trigger/device/approx.py;
 defaults: the stock behaviour) before the first compile (early_reject, which the bench applies itself, may change
 between steps; it needs tiered blocks).
-TRIGGER_DEVICE_X64=paths (float64 only): the chain traced as the float32 chain, the response layer deciding as the
-float64 chain in 32-bit arithmetic (Chain x64; the same decisions as the default "all", float results as float32).
+TRIGGER_DEVICE_X64=paths (float64 only; one-call path, so TRIGGER_DEVICE_COMPACT=0 on a CPU): the chain traced as the
+float32 chain, the response draws as the float64 chain's in 32-bit arithmetic (Chain x64). Float results are float32
+values and the helix cuts read them, so its decisions equal the default "all" only as measured (the development
+dumps: all equal); not recorded in the approximation report. One x64 mode per process.
 TRIGGER_DEVICE_FETCH=block: each block's results copied to the host as it finishes and unpacked while the later blocks
 run (default all: one transfer after the pass; the same results).
 `load(N)` reads the first N events' digis into host memory and packs them into dense event blocks (not timed).
@@ -77,7 +79,7 @@ def _chain(dumps, tree):
 
 def _x64():
     """TRIGGER_DEVICE_X64 (float64 only): "all" (default: x64 on in every stage) or "paths" (traced as the float32
-    chain, the response layer deciding as the float64 chain: Chain x64)."""
+    chain, the response draws as the float64 chain's: Chain x64)."""
     mode = os.environ.get("TRIGGER_DEVICE_X64", "all")
     if mode not in chainmod.X64_MODES:
         raise ValueError(f"TRIGGER_DEVICE_X64 must be one of {', '.join(chainmod.X64_MODES)}, not {mode!r}")
@@ -259,7 +261,10 @@ def reject_bound(ch):
     fams = {p["family"] for p in ch.plan.values()}
     if fams - {"tpr", "apr", "disabled"} or ch.tc_calo or ch.tz_s or ch.cpr_tp or ch.mprs or ch.stc or ch.lumi:
         raise ValueError(f"early_reject needs a menu of tpr / apr paths only (families {sorted(fams)})")
-    exact = min(int(timecluster.settings(ch.mods[lbl])["minnhits"]) for lbl in ch._tc_labels())
+    labels = list(ch._tc_labels())
+    if not labels:
+        raise ValueError("early_reject needs a time-cluster stage (the menu has none)")
+    exact = min(int(timecluster.settings(ch.mods[lbl])["minnhits"]) for lbl in labels)
     return exact if level == "exact" else max(exact, int(level))
 
 

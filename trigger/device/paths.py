@@ -249,9 +249,10 @@ def draw_words(events, salt):
 
 
 def thresholds64(f):
-    """Host: pass probabilities f (float64, clipped to [0, 1]) as T = ceil(f 2^52) in uint32 words (hi, lo): a
-    float64 draw m 2^-52 is below f exactly when m < T."""
-    t = np.ceil(np.ldexp(np.clip(np.asarray(f, np.float64), 0.0, 1.0), 52)).astype(np.uint64)
+    """Host: pass probabilities f (float64, clipped to [0, 1]; NaN as 0, since u < NaN is false) as T = ceil(f 2^52)
+    in uint32 words (hi, lo): a float64 draw m 2^-52 is below f exactly when m < T."""
+    f = np.asarray(f, np.float64)
+    t = np.ceil(np.ldexp(np.clip(np.where(np.isnan(f), 0.0, f), 0.0, 1.0), 52)).astype(np.uint64)
     return (t >> np.uint64(32)).astype(np.uint32), (t & np.uint64(0xFFFFFFFF)).astype(np.uint32)
 
 
