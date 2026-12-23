@@ -359,6 +359,10 @@ def test_run_batches_rejects_unpaired_positrons_and_empty_calls(monkeypatch):
         list(H.run_batches(g, 1, positrons=gp.iloc[:3]))
     with pytest.raises(ValueError, match="positive"):
         list(H.run_batches(g, 1, batch=0))
+    for lib in ("nrow_library", "hit_library"):                   # no positron leg without tracker steps
+        with pytest.raises(ValueError, match="no tracker steps"):
+            list(H.run_batches(g, 1, positrons=gp, **{lib: "default"}))
+        list(H.run_batches(g, 1, **{lib: "default"}))             # the electrons alone run
 
 
 @pytest.mark.parametrize("args", [["t.root", "--starts", "s.npz"], ["--stops", "x.npz", "--starts", "s.npz"],

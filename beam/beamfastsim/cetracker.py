@@ -793,6 +793,9 @@ def run_batches(births, seed, *, positrons=None, batch=None, **chain_kw):
     n = len(births)
     if positrons is not None and len(positrons) != n:
         raise ValueError(f"run_batches: {n} births but {len(positrons)} positron births")
+    if positrons is not None and (chain_kw.get("nrow_library") is not None or chain_kw.get("hit_library") is not None):
+        raise ValueError("run_batches: nrow_library / hit_library have no tracker steps for a positron leg: pass the "
+                         "electron births only (an RPC file without digis runs the electron alone, exactly)")
     dt = np.dtype(chain_kw.get("dtype", "float64")).name
     if batch is None:
         sizes = PAIRS_PER_CALL if positrons is not None else \
