@@ -189,9 +189,11 @@ class BelowWorld:
 
     def range_mm(self, m, p):
         """CSDA range [mm] in material m of a muon of momentum p [MeV/c]."""
-        if m not in self._range:
-            self._range[m] = _range_table(self.material[m])
-        tg, rg = self._range[m]
+        from mu2efastsim import muon_corrections as MUC
+        k = (m, bool(MUC.flag()))   # the table follows the switch (_range_table)
+        if k not in self._range:
+            self._range[k] = _range_table(self.material[m])
+        tg, rg = self._range[k]
         p = np.asarray(p, np.float64)
         return np.interp(np.sqrt(p ** 2 + eloss.MMU ** 2) - eloss.MMU, tg, rg)
 
@@ -285,7 +287,7 @@ def device_transport(bw, lo, hi, step=500.0, batch_size=DEVICE_BATCH, reuse=True
     if not reuse:
         return make()
     key = (id(bw), tuple(np.asarray(lo, float).tolist()), tuple(np.asarray(hi, float).tolist()), float(step),
-           int(batch_size))
+           int(batch_size), bool(MUC.flag()))
     # the entry holds the world, so its id is not reused while the entry lives
     return _recent(_TRANSPORTS, key, lambda: (bw, make()))[1]
 
