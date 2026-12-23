@@ -1,5 +1,5 @@
-"""W11 (cosmic-muon stopper, field off): the approximations of stages S0-S3a (cosmic muons -> stop points in the
-stopper -> decay or capture at rest -> the decay electron out of the stopper); the scheme is
+"""W11 (cosmic-muon stopper, field off): the approximations of stages S0-S3a and S6 (cosmic muons -> stop points in
+the stopper -> decay or capture at rest -> the decay electron out of the stopper; the stop tag); the scheme is
 mu2efastsim.approximations. None has a switch yet."""
 from mu2efastsim.approximations import Workflow
 
@@ -28,6 +28,13 @@ W11 = Workflow(
                                  "is deposited in the stopper piece (or the air) where it is made",
         "electron_photons_listed": "S3a: bremsstrahlung and annihilation photons are listed (energy, position, "
                                    "direction), not transported: no Compton or pair deposits in the stopper",
+        "stop_tag_deposit": "S6: the energy a muon leaves in a counter is its mean restricted loss (delta rays above "
+                            "1 MeV leave the counter) over its path at the |p| where it entered, at most its kinetic "
+                            "energy there, and all of it in the box where it stops: no Landau fluctuations, no deltas "
+                            "from neighbouring boxes",
+        "stop_tag_energy_threshold": "S6: a counter is lit when that deposit reaches the rule's threshold in MeV: no "
+                                     "light yield, attenuation along the bar, photo-statistics or electronics, and "
+                                     "the counter's time is the muon's arrival at it",
     },
 )
 
