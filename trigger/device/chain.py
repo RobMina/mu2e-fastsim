@@ -44,15 +44,6 @@ def _to32(a):
     return a
 
 
-def _narrow(a):
-    """A float64 / int64 result as float32 / int32 (Chain x64="paths": they leave a trace with x64 off)."""
-    if a.dtype == jnp.float64:
-        return a.astype(jnp.float32)
-    if a.dtype == jnp.int64:
-        return a.astype(jnp.int32)
-    return a
-
-
 def _from32(a, dt):
     return jax.lax.bitcast_convert_type(a, dt) if a.dtype == jnp.uint32 and dt != jnp.uint32 else a
 
@@ -115,11 +106,14 @@ class Chain:
         # float32: the device arrays in 32-bit, except the stock double steps of the hit and mpr ports, which trace
         # in float64 in both precisions (exact.strict). JAX's x64 flag is process-wide, so set it before any device
         # array is made.
-        # x64="paths" (float64 only): the stages traced as in the float32 chain (they give the same values in both
-        # precisions: exact.strict steps, inputs passed as words), the path filters and the response layer (its draws
-        # and pass probabilities) in float64 as in the float64 chain, so the same decisions with the float32 chain's
-        # stage cost
+        # x64="paths" (float64 only): the whole chain traced with x64 off, as the float32 chain (the stages give the
+        # same values in both precisions: exact.strict steps, inputs passed as words); the response layer decides as
+        # the float64 chain does, in 32-bit arithmetic: each float64 draw u < f as its threefry words against
+        # ceil(f 2^52) (paths.draw_words / below64), the bin edges rounded up to float32 (paths.edges_up32). The same
+        # decisions with the float32 chain's cost. (jax.enable_x64 inside the trace mixes 32- and 64-bit PRNG types.)
         self.x64 = x64
+        if x64 == "paths":
+            paths.check_draw_words()
         jax.config.update("jax_enable_x64", precision == "float64" and x64 == "all")
         if precision == "float32" or x64 == "paths":   # full float32 matmuls: XLA's default runs them on TF32 tensor
             jax.config.update("jax_default_matmul_precision", "highest")   # cores (Ampere+)
@@ -656,10 +650,6 @@ class Chain:
         kfres = None
         if self.kf_paths:
             kfres = ("pending", sh, pind, cl, kt)
-        if self.x64 == "paths":                       # x64 on for the filters and response layer only (the stages
-            pre = self._path_stages(sh, ph, tcs, hxs, kfres, cl=cl if self.tc_calo else None)   # run without it);
-            with jax.enable_x64(True):                # their 64-bit results leave as 32-bit (floats that are float32
-                return jax.tree.map(_narrow, self._paths(batch, sh, ph, tcs, hxs, pre=pre))   # values, small ints)
         return self._paths(batch, sh, ph, tcs, hxs, kfres, cl=cl if self.tc_calo else None)
 
     def _tc_groups(self):
@@ -754,8 +744,11 @@ class Chain:
                 hxs[key] = self._fh(ph, tcs[key[0]], key=key, k=k)
         jax.block_until_ready(self._fpp(b, sh, ph, tcs, hxs))
 
-    def _path_stages(self, sh, ph, tcs, hxs, kfres=None, cl=None):
-        """The stages _paths runs before its filters (cst, mpr, the kalfit lanes) -> (tcs, hxs, kf, kfl, diag_off)."""
+    def _paths(self, batch, sh, ph, tcs, hxs, kfres=None, cl=None):
+        out, aux = {}, {}
+        if "df_err" in ph:                       # events where DeltaFinder reaches a case stock leaves undefined
+            aux["TrigFlagPH:err"] = ph["df_err"]
+        ev = batch["event"]
         diag_off = {}
         if self.stc:                             # cst paths: off-spill hits and SimpleTimeCluster clusters
             sh2 = hits.reflag_straw_hits(sh, self.sh_off)
@@ -772,16 +765,6 @@ class Chain:
             _, sh_k, pind, cl_k, kt = kfres
             kfl = self._kf_lanes(sh_k, pind, ph, tcs, hxs, cl_k, kt)
             kf = self.kf_paths
-        return tcs, hxs, kf, kfl, diag_off
-
-    def _paths(self, batch, sh, ph, tcs, hxs, kfres=None, cl=None, pre=None):
-        """The path filters and response layer on the stage results; `pre`: _path_stages's result, when it ran
-        already (x64="paths" runs it without x64)."""
-        tcs, hxs, kf, kfl, diag_off = pre if pre is not None else self._path_stages(sh, ph, tcs, hxs, kfres, cl=cl)
-        out, aux = {}, {}
-        if "df_err" in ph:                       # events where DeltaFinder reaches a case stock leaves undefined
-            aux["TrigFlagPH:err"] = ph["df_err"]
-        ev = batch["event"]
         nsd = jnp.sum(batch["valid"], axis=1)    # straw digis of the event (DigiFilter)
         tc_nsh = {lbl: jnp.max(jnp.where(tc["valid"], tc["nsh"], 0), axis=1) for lbl, tc in tcs.items()}
         if self.lumi:                            # the LumiStreamFilter counter runs on the host, per subrun
@@ -836,7 +819,7 @@ class Chain:
                     aux[name + ":hs_raw"] = ok
                     f = 1.0 if (binned or name in kf) else float(self.response.get(name, {}).get("hs", 1.0))
                     if f < 1.0:
-                        ok = ok & (paths.draw(ev, self.salt + 1000 + k) < f)
+                        ok = ok & self._below(ev, self.salt + 1000 + k, f)
                     aux[name + ":hs"] = ok
                 elif role == "ks" and name in kf:
                     aux[name + ":pre_ks"] = ok            # the KalSeedFilter result joins in _kf_finish
@@ -846,24 +829,24 @@ class Chain:
                     aux[name + ":ks_raw"] = ok
                     f = 1.0 if binned else float(self.response.get(name, {}).get("ks", 1.0))
                     if f < 1.0:
-                        ok = ok & (paths.draw(ev, self.salt + k) < f)
+                        ok = ok & self._below(ev, self.salt + k, f)
             aux[name + ":tcnsh"] = tc_nsh[p["tc"]]
-            fdt = jnp.float32 if self.precision == "float32" else jnp.float64
+            fdt = jnp.float32 if self.precision == "float32" or self.x64 == "paths" else jnp.float64
             hp = jnp.max(jnp.where(hx["ok"], hx["p"], 0.0), axis=1).astype(fdt) if hx is not None else None
             if hp is not None:
                 aux[name + ":help"] = hp
             if binned:
                 aux[name + ":raw"] = ok
-                fb = jnp.asarray(binned["f"], fdt)
-                edges = jnp.asarray(binned["edges"], fdt)
-                ib = jnp.clip(jnp.searchsorted(edges, tc_nsh[p["tc"]].astype(fdt), side="right") - 1, 0, fb.shape[-1] - 1)
+                nf = np.shape(binned["f"])
+                edges = self._edges(binned["edges"], fdt)
+                ib = jnp.clip(jnp.searchsorted(edges, tc_nsh[p["tc"]].astype(fdt), side="right") - 1, 0, nf[-1] - 1)
                 if "edges_p" in binned and hp is not None:   # 2D: helix momentum rows x time-cluster hits
-                    ep = jnp.asarray(binned["edges_p"], fdt)
-                    jp = jnp.clip(jnp.searchsorted(ep, hp, side="right") - 1, 0, fb.shape[0] - 1)
-                    fe = fb[jp, ib]
+                    ep = self._edges(binned["edges_p"], fdt)
+                    jp = jnp.clip(jnp.searchsorted(ep, hp, side="right") - 1, 0, nf[0] - 1)
+                    sel = (jp, ib)
                 else:
-                    fe = fb[ib]
-                ok = ok & (paths.draw(ev, self.salt + 2000 + k) < fe)
+                    sel = (ib,)
+                ok = ok & self._below(ev, self.salt + 2000 + k, binned["f"], sel)
             out[name] = ok
             if hs_mask is not None:
                 aux[name + ":hsmask"] = hs_mask
@@ -872,6 +855,22 @@ class Chain:
         if kfl is not None:
             diag["_kf_lanes"] = kfl
         return out, aux, diag
+
+    def _below(self, ev, salt, f, sel=None):
+        """paths.draw(ev, salt) < f, f a pass probability or (with sel, index arrays into it) a table of them. With
+        x64="paths" the float64 draw's comparison done exactly in 32-bit arithmetic (paths.below64)."""
+        if self.x64 == "paths":
+            hi, lo = paths.thresholds64(f)
+            if sel is not None:
+                hi, lo = jnp.asarray(hi)[sel], jnp.asarray(lo)[sel]
+            return paths.below64(*paths.draw_words(ev, salt), hi, lo)
+        fdt = jnp.float32 if self.precision == "float32" else jnp.float64
+        return paths.draw(ev, salt) < (f if sel is None else jnp.asarray(f, fdt)[sel])
+
+    def _edges(self, e, fdt):
+        """Bin edges for searchsorted(side="right"); x64="paths": float32 edges rounded up, so a float32 value is
+        past an edge exactly when it is past the float64 edge."""
+        return paths.edges_up32(e) if self.x64 == "paths" else jnp.asarray(e, fdt)
 
     @staticmethod
     def _to_device(batch):

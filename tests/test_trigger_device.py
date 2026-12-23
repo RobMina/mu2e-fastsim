@@ -2003,9 +2003,9 @@ def test_batch_to_device_matches_asarray():
 @pytest.mark.skipif(not (REPLAY_MENU and REPLAY_DUMP and REPLAY_MVA),
                     reason="TRIGGER_DEVICE_MENU / TRIGGER_DEVICE_DUMP / TRIGGER_TC_MVA")
 def test_float64_chain_with_x64_in_the_paths_only_gives_the_same_decisions():
-    """Chain(precision="float64", x64="paths"): the stages traced as in the float32 chain, the path filters and the
-    response layer in float64; every path's decision and every boolean result equal the float64 chain's on the dump's
-    first blocks, its float results equal them as values (they leave as float32); x64="paths" is refused in
+    """Chain(precision="float64", x64="paths"): the chain traced as the float32 chain, the response layer deciding as
+    the float64 chain in 32-bit arithmetic; every path's decision and every boolean result equal the float64 chain's
+    on the dump's first blocks, its float results equal them as values (float32 here); x64="paths" is refused in
     float32 and with the compact path."""
     jax = pytest.importorskip("jax")
     pytest.importorskip("trkfastsim")
@@ -2037,13 +2037,38 @@ def test_float64_chain_with_x64_in_the_paths_only_gives_the_same_decisions():
     assert npass > 0                                   # some path passes in the compared blocks
 
 
-def test_narrow_keeps_32_bit_results():
-    """chain._narrow: float64 -> float32, int64 -> int32, other dtypes unchanged."""
+def test_float64_draws_in_32_bit_arithmetic():
+    """paths.draw_words / thresholds64 / below64 (Chain x64="paths"): the words give draw's float64 values bit for
+    bit, and u < f agrees with the float64 comparison, also for f at, just above and just below a drawn value, at 0
+    and 1, and outside [0, 1]; edges_up32 rounds a float64 edge up to float32 so that searchsorted agrees."""
     jax = pytest.importorskip("jax")
-    from trigger.device import chain
-    with jax.enable_x64(True):
-        import jax.numpy as jnp
-        for v, dt in ((jnp.zeros(2, jnp.float64), np.float32), (jnp.zeros(2, jnp.int64), np.int32),
-                      (jnp.zeros(2, bool), np.bool_), (jnp.zeros(2, jnp.uint32), np.uint32),
-                      (jnp.zeros(2, jnp.float32), np.float32)):
-            assert chain._narrow(v).dtype == dt
+    import jax.numpy as jnp
+    from trigger.device import paths
+    paths.check_draw_words()
+    ev = np.arange(0, 40000, 7, dtype=np.int32)
+    words = {}
+    for x64 in (False, True):
+        with jax.enable_x64(x64):
+            words[x64] = [np.asarray(w) for w in jax.jit(paths.draw_words, static_argnums=1)(jnp.asarray(ev), 1234)]
+            if x64:
+                u = np.asarray(jax.jit(paths.draw, static_argnums=1)(jnp.asarray(ev), 1234))
+    for a, b in zip(words[False], words[True]):
+        np.testing.assert_array_equal(a, b)
+    hi, lo = (w.astype(np.uint64) for w in words[False])
+    assert u.dtype == np.float64
+    np.testing.assert_array_equal(np.ldexp(((hi << np.uint64(32)) | lo) >> np.uint64(12), -52), u)
+    fs = np.concatenate([u[:50], np.nextafter(u[:50], 2.0), np.nextafter(u[:50], -1.0), [0.0, 1.0, -0.5, 1.5, 0.3]])
+    for f in fs:
+        t = paths.thresholds64(f)
+        got = np.asarray(paths.below64(jnp.asarray(words[False][0]), jnp.asarray(words[False][1]), *t))
+        np.testing.assert_array_equal(got, u < f, err_msg=repr(f))
+    th, tl = paths.thresholds64(fs)                       # a table, indexed as the binned response does
+    idx = np.arange(len(ev)) % len(fs)
+    got = np.asarray(paths.below64(jnp.asarray(words[False][0]), jnp.asarray(words[False][1]), th[idx], tl[idx]))
+    np.testing.assert_array_equal(got, u < fs[idx])
+    e = np.array([0.0, 0.1, 1.0 / 3.0, 7.5, 16.0, 1e8 + 1.0])
+    e32 = np.asarray(paths.edges_up32(e))
+    assert e32.dtype == np.float32 and np.all(e32.astype(np.float64) >= e)
+    x = np.concatenate([e32, np.nextafter(e32, np.float32(-np.inf)), np.float32([0.05, 0.2, 20.0])]).astype(np.float32)
+    np.testing.assert_array_equal(np.searchsorted(e32, x, side="right"), np.searchsorted(e, x.astype(np.float64),
+                                                                                         side="right"))
