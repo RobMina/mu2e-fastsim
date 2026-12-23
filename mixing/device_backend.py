@@ -169,8 +169,11 @@ class Backend:
                 result, next_state = full(pools, state, assets["model"], seeds, ordinal, batch_index, size)
                 occupancy, occupancy_errors = device_occupancy.reduce(result["output"], assets["sector_map"],
                                                                       nsectors, self.layout.batch_events)
+                # no ADC reaches the host, so the ADC transfer check (device_physics combine) goes with it and XLA can
+                # drop the ADC computation
+                errors = {name: value for name, value in result["errors"].items() if name != ADC_RANGE_ERROR}
                 result = {**result, "output": occupancy, "receipt": device_occupancy.compact_receipt(result["receipt"]),
-                          "errors": {**result["errors"], **occupancy_errors}}
+                          "errors": {**errors, **occupancy_errors}}
                 return result, next_state
         elif self.sampling_receipt == "compact":
             dense = execute
@@ -344,7 +347,10 @@ def _rows(table, events):
     return rows
 
 
-FILE_DTYPES = {"adc": np.uint32}    # tracker columns written wider than they cross from the device (combine)
+# tracker columns that cross from the device narrower than the file holds them (combine): (transfer, file) dtype;
+# other dtypes (e.g. the synthetic model's int16 ADC) are written as they come
+FILE_DTYPES = {"adc": (np.uint16, np.uint32)}
+ADC_RANGE_ERROR = "response/output/tracker_adc_range"
 
 
 COMPRESSIONS = {"zstd1": lambda: uproot.ZSTD(1), "lz4": lambda: uproot.LZ4(1), "none": lambda: None}
@@ -367,8 +373,8 @@ def _write(path, keys, ordinal, output, compression=None):
         if name != "ev":
             if order is not None:
                 values = values[order]
-            if name in FILE_DTYPES:
-                values = values.astype(FILE_DTYPES[name], copy=False)
+            if name in FILE_DTYPES and values.dtype == FILE_DTYPES[name][0]:
+                values = values.astype(FILE_DTYPES[name][1])
             columns["d_" + name] = ak.unflatten(values.reshape(-1), counts * values.shape[1]) if values.ndim == 2 else ak.unflatten(values, counts)
     timing = SimpleNamespace(**{name: output["timing"][name][:n] for name in ("mc_pbtime", "reco_pbtime", "event_length")})
     benchmark = {**dict(zip(IDS, keys.T)), "realization": np.arange(n, dtype=np.uint64) + np.uint64(ordinal)}
