@@ -25,7 +25,7 @@ from .exact import strict
 HELIX_TYPES = ("RobustHelixFinder", "AgnosticHelixFinder", "CalHelixFinder")
 KSF_TYPES = ("LoopHelixFit", "KinKalSeedFit", "LoopHelixDeFit")
 PRECISIONS = ("float64", "float32")
-X64_MODES = ("all", "paths")  # float64 chain: x64 on in every stage (all) or only in the path filters and response layer
+X64_MODES = ("all", "paths")  # float64 chain: x64 on (all) or off with float64 response draws in 32-bit words (paths)
 MPR_DRAW_BASE = 500           # response-draw keys of the mpr paths (the tpr/apr paths use 0, 1, ...)
 CPR_DRAW_BASE = 600           # response-draw keys of the cpr paths
 CPR_CLUSTERS = 32             # calo-cluster slots of the cpr time peaks (fixed, so the per-slot outputs keep one shape)

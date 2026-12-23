@@ -20,8 +20,8 @@ for menus that set the Run 1A finder options).
 early_reject="exact")` (the timer's `--approx NAME=LEVEL`) selects approximation levels (trigger/device/approx.py;
 defaults: the stock behaviour) before the first compile (early_reject, which the bench applies itself, may change
 between steps; it needs tiered blocks).
-TRIGGER_DEVICE_X64=paths (float64 only): the stages traced as in the float32 chain, the path filters and the response
-layer in float64 (Chain x64; the same decisions as the default "all", float results as float32 values).
+TRIGGER_DEVICE_X64=paths (float64 only): the chain traced as the float32 chain, the response layer deciding as the
+float64 chain in 32-bit arithmetic (Chain x64; the same decisions as the default "all", float results as float32).
 TRIGGER_DEVICE_FETCH=block: each block's results copied to the host as it finishes and unpacked while the later blocks
 run (default all: one transfer after the pass; the same results).
 `load(N)` reads the first N events' digis into host memory and packs them into dense event blocks (not timed).
@@ -76,8 +76,8 @@ def _chain(dumps, tree):
 
 
 def _x64():
-    """TRIGGER_DEVICE_X64 (float64 only): "all" (default: x64 on in every stage) or "paths" (the stages traced as in
-    the float32 chain, the path filters and response layer in float64: Chain x64)."""
+    """TRIGGER_DEVICE_X64 (float64 only): "all" (default: x64 on in every stage) or "paths" (traced as the float32
+    chain, the response layer deciding as the float64 chain: Chain x64)."""
     mode = os.environ.get("TRIGGER_DEVICE_X64", "all")
     if mode not in chainmod.X64_MODES:
         raise ValueError(f"TRIGGER_DEVICE_X64 must be one of {', '.join(chainmod.X64_MODES)}, not {mode!r}")
