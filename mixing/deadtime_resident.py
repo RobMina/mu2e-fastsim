@@ -113,6 +113,34 @@ def device_coinc_tiers(caps):
     return wider or [[1, 2 * int(caps["coinc_hits"]), *DEVICE_COINC_TIERS[-1][2:]]]
 
 
+HIT_ROW_STEP = 512     # crv_coinc_hits: the widest hit row grows to its demand rounded up to this
+
+
+def grow_hits(caps, usage=None):
+    """crv_coinc_hits: the widest hit row grows to the failed run's widest event (finder usage coinc_max_hits),
+    rounded up to HIT_ROW_STEP; without a demand it doubles."""
+    usage = usage or {}
+    tier = caps["coinc_tiers"][-1]
+    if "coinc_max_hits" in usage:
+        need = int(np.asarray(usage["coinc_max_hits"]))
+        tier[1] = max(tier[1], -(-need // HIT_ROW_STEP) * HIT_ROW_STEP)
+    else:
+        tier[1] *= 2
+
+
+def grow_tier_events(caps, u, usage=None):
+    """crv_coinc_tier_events: each tier whose rows the failed run's events outnumbered (finder usage
+    coinc_tier_<k>_events) grows to that demand, at most u (a group's microbunches); without a demand every tier
+    doubles, at most u."""
+    usage = usage or {}
+    for k, tier in enumerate(caps["coinc_tiers"], start=1):
+        key = f"coinc_tier_{k}_events"
+        if key in usage:
+            tier[0] = max(tier[0], min(int(np.asarray(usage[key])), u))
+        elif not any(n.endswith("_events") and n.startswith("coinc_tier_") for n in usage):
+            tier[0] = max(tier[0], min(2 * tier[0], u))
+
+
 def grow_slots(caps, usage=None):
     """crv_coinc_combinations: grow the finder slots the failed run's rows needed (finder usage, reported with
     cluster-slot tiers): coinc_combinations (the main buffer, and tiers without cluster slots) to its demand, a
@@ -342,10 +370,9 @@ class Route:
                 for name in GROW[flag]:
                     caps[name] *= 2
             elif device_finder and flag == "crv_coinc_hits":                   # an event over the widest hit row
-                caps["coinc_tiers"][-1][1] *= 2
+                grow_hits(caps, usage)
             elif device_finder and flag == "crv_coinc_tier_events":            # more events of a tier than its rows
-                for tier in caps["coinc_tiers"]:
-                    tier[0] = max(tier[0], min(2 * tier[0], self.u))
+                grow_tier_events(caps, self.u, usage)
             elif device_finder and flag == "crv_coinc_combinations":
                 grow_slots(caps, usage)
             else:
@@ -639,7 +666,7 @@ def main(argv=None):
     rep = dict(route="resident", bunches=a.bunches, batch=a.batch, rc=a.rc, precision=precision.NAME,
                approximations=dataclasses.asdict(approx), seed=a.seed,
                compile_cache=compile_cache.describe(),   # also a cache set by JAX_COMPILATION_CACHE_DIR
-               capacities=str(path), u=u, step_gate=a.step_gate, finder=a.finder,
+               capacities=str(path), u=u, step_gate=a.step_gate, **({"finder": a.finder} if a.finder != "host" else {}),
                binomial=sorted({c.get("binomial", "jax") for c in route.tiers.values()}),
                steps=n_steps, steps_per_bunch=n_steps / a.bunches,
                intensity_law="empirical" if law.empirical is not None else "lognormal",
@@ -656,8 +683,9 @@ def main(argv=None):
                ladder=FM._ladder_rep(lad))
     if a.save_coinc:
         a.save_coinc.parent.mkdir(parents=True, exist_ok=True)
-        # fastmc --save-coinc's layout, plus the finder (finder "device": bar -1, see coinc_from_device)
-        np.savez_compressed(a.save_coinc, n=a.bunches, finder=a.finder, **coinc)
+        # fastmc --save-coinc's layout; the device finder adds finder "device" (bar -1, see coinc_from_device)
+        extra = {"finder": a.finder} if a.finder != "host" else {}
+        np.savez_compressed(a.save_coinc, n=a.bunches, **extra, **coinc)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(rep, indent=1, default=_json))
     print(json.dumps({k: v for k, v in rep.items() if k in ("coinc", "bunches_per_s_response", "tiers")}))

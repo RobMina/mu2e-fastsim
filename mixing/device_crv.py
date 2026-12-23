@@ -697,7 +697,7 @@ class Adapter:
                         args[name] = jnp.where(args["valid"], args[name] - args[name][:, :1], args[name])
                 K, cluster_slots = slots_of[k]
                 result = CJ.find_dense(**args, tp=a["types"][ti]["tp"], cu=a["types"][ti]["cu"],
-                                       ld=ld, ns=ns, uniform=uniform, K=K, k_tiers=_coinc_k_tiers(),
+                                       ld=ld, ns=ns, uniform=uniform, K=K, k_tiers=_coinc_k_tiers(), demand=True,
                                        **({"cluster_slots": cluster_slots} if cluster_slots else {}))
                 comb_over |= jnp.any(result["overflow"])
                 slots_used[k] = jnp.maximum(slots_used[k], jnp.max(result["slot_demand"]))

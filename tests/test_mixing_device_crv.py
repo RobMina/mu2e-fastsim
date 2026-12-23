@@ -360,6 +360,7 @@ def test_coincidence_cluster_slot_tiers_equal_side_slots(setup):
     events = [3, 7, 0, 5, 2, 8]
     _, timing = inputs(events=len(events))
     pulses = _pulses_per_event(events)
+    pulses["time"][sum(events[:5]) + 4:sum(events)] += 200.    # event 5: SiPM-1 pulses 200 ns later, a second cluster
     side = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6], [2, 8]]))
     clus = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], [2, 8, 8, 8]]))
     assert clus.metadata["coinc_tiers"] == [[2, 6, 8, 8], [2, 8, 8, 8]]
@@ -376,9 +377,8 @@ def test_coincidence_cluster_slot_tiers_equal_side_slots(setup):
                                                  "coinc_tier_2_slots", "coinc_tier_2_clusters")}
     assert need["coinc_tier_2_slots"] >= 1 and need["coinc_tier_2_clusters"] >= 1, need
     k2, c2 = need["coinc_tier_2_slots"], need["coinc_tier_2_clusters"]
+    assert k2 >= 2 and c2 >= 2, need                    # both "one below the demand" checks below run
     for tight in ([2, 8, k2 - 1, 8], [2, 8, 8, c2 - 1]):
-        if min(tight) < 1:
-            continue
         short = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], tight]))
         _, errors = run(short.clusters, pulses, timing, short.assets)
         assert errors["crv_coinc_combinations"], tight

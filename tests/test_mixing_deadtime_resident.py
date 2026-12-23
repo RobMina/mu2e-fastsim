@@ -464,6 +464,26 @@ def test_device_finder_slots_grow_to_the_demand():
     assert R.DEVICE_COINC_TIERS[-1][2] <= R.CLUSTER_SLOTS_K_MAX
 
 
+def test_device_finder_rows_grow_to_the_demand():
+    """crv_coinc_hits and crv_coinc_tier_events with the finder's demand: the widest row grows to the widest event
+    (rounded up to HIT_ROW_STEP), only the tiers whose events outnumbered their rows grow (to that count, at most u);
+    without a demand they double as before."""
+    caps = {"coinc_tiers": [[1, 512], [1, 1024], [1, 4096]]}
+    wide = json.loads(json.dumps(caps))
+    R.grow_hits(wide, {"coinc_max_hits": 4100})
+    assert wide["coinc_tiers"][-1] == [1, 4096 + R.HIT_ROW_STEP]
+    R.grow_hits(wide)
+    assert wide["coinc_tiers"][-1] == [1, 2 * (4096 + R.HIT_ROW_STEP)]
+    busy = json.loads(json.dumps(caps))
+    R.grow_tier_events(busy, 4, {"coinc_tier_1_events": 1, "coinc_tier_2_events": 3, "coinc_tier_3_events": 0})
+    assert busy["coinc_tiers"] == [[1, 512], [3, 1024], [1, 4096]]
+    R.grow_tier_events(busy, 4, {"coinc_tier_1_events": 0, "coinc_tier_2_events": 9, "coinc_tier_3_events": 0})
+    assert busy["coinc_tiers"][1] == [4, 1024]                     # at most u
+    blind = json.loads(json.dumps(caps))
+    R.grow_tier_events(blind, 4)
+    assert blind["coinc_tiers"] == [[2, 512], [2, 1024], [2, 4096]]
+
+
 @pytest.mark.parametrize("finder_caps", [{"coinc_tiers": [[2, 64]]},
                                          {"coinc_hits": 2, "coinc_tiers": [[4, 64, 8, 16]]}],
                          ids=["side_slots", "cluster_slots"])

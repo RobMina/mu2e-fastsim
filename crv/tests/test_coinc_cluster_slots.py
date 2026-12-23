@@ -116,12 +116,12 @@ def test_demand_gives_the_overflow():
     P = synth.coinc_events(120, G, seed=5, shower_frac=0.5, shower_mean=40)
     H, rows, over = 64, 0, 0
     for TP, arr in _rows(P, G, status, C.FinderConfig(), H):
-        side = _run(TP, arr, K=4)
+        side = _run(TP, arr, K=4, demand=True)
         np.testing.assert_array_equal(side["overflow"], side["slot_demand"] > 4)
         assert (side["cluster_demand"] == 0).all()
-        clus = _run(TP, arr, K=4, cluster_slots=2)
+        clus = _run(TP, arr, K=4, cluster_slots=2, demand=True)
         np.testing.assert_array_equal(clus["overflow"], (clus["slot_demand"] > 4) | (clus["cluster_demand"] > 2))
-        free = _run(TP, arr, K=4, cluster_slots=H)
+        free = _run(TP, arr, K=4, cluster_slots=H, demand=True)
         np.testing.assert_array_equal(free["slot_demand"], clus["slot_demand"])
         np.testing.assert_array_equal(free["cluster_demand"], clus["cluster_demand"])
         rows += len(side["overflow"])
