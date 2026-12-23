@@ -307,13 +307,14 @@ def cmd_decide(args):
     batch = args.batch if args.batch is not None else cpu.get("batch", 512)
     hmin = args.hmin if args.hmin is not None else cpu.get("hmin", 64)
     compact = args.compact if args.compact is not None else cpu.get("compact", False)
-    if args.kalfit:
+    from . import approx
+    if args.kalfit or approx.X64 == "paths":              # both run the one-call path
         compact = False
     ch = chainmod.Chain(cfg, cond, args.tc_mva, response=resp, debug=args.check_hits, precision=args.precision,
                         compact=compact, pairs=args.pairs, mpr=args.mpr,
                         deltafinder=args.deltafinder, tz=args.tz, apr_helix=args.apr_helix, kalfit=args.kalfit,
                         kf_geometry=args.kf_geometry,
-                        kf_maps=args.kf_maps)
+                        kf_maps=args.kf_maps, x64=approx.X64)
     report, device, stages, stage_flags, path_vars = {}, {}, {}, {}, {}
     t_dev = 0.0
     for dump in args.dump:
@@ -471,6 +472,8 @@ def main(argv=None):
             if approx.EARLY_REJECT != "off":
                 raise ValueError("early_reject is applied by the bench (trigger.device.bench:step) only, not by "
                                  "run decide")
+            if approx.X64 == "paths" and (args.precision != "float64" or args.kalfit):
+                raise ValueError("x64=paths is a float64 option without --kalfit")
         except ValueError as e:
             d.error(str(e))
     {"response": cmd_response, "response-binned": cmd_response_binned, "decide": cmd_decide}[args.cmd](args)

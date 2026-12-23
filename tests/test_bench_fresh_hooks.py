@@ -549,3 +549,64 @@ def test_trigger_bench_cpu_defaults(monkeypatch):
     assert bench._cpu() == {"batch": 16, "hmin": 32, "compact": True}
     monkeypatch.setattr(run, "on_cpu", lambda: False)
     assert bench._cpu() == {}
+
+
+def test_trigger_x64_level_is_recorded_and_must_match_the_chain(monkeypatch):
+    """Approximation x64: approx.X64 set by its level; the bench refuses a step whose x64 level differs from the mode
+    the chain was built with (TRIGGER_DEVICE_X64), either way round, so the report records the level the chain runs;
+    run decide passes the level to the chain on the one-call path and refuses it in float32 or with --kalfit."""
+    pytest.importorskip("jax")
+    from trigger.device import approx, bench, chain as chainmod, helix, mva, run, timecluster as TC
+    for mod, names in ((TC, ("MEDIAN", "F64", "NCAND", "NPEAK", "NTC", "LOOPS", "SUMS")), (helix, ("F64",)),
+                       (mva, ("LEVEL",)), (approx, ("EARLY_REJECT",))):
+        for name in names:                           # the levels the steps and decide set: restored afterwards
+            monkeypatch.setattr(mod, name, getattr(mod, name))
+    monkeypatch.setattr(approx, "X64", "all")
+    monkeypatch.setattr(bench, "_WARM", set())
+    monkeypatch.setattr(bench, "_STEPPED", [False])
+    monkeypatch.setattr(bench, "_warmup", lambda ch, blocks: None)
+    with pytest.raises(ValueError):
+        approx.check({"x64": "half"})
+    approx.apply(x64="paths")
+    assert approx.X64 == "paths" and approx.current()["x64"] == "paths"
+    approx.apply(x64="all")
+
+    class Built:
+        def __init__(self, mode):
+            self.x64 = mode
+    with pytest.raises(ValueError, match="TRIGGER_DEVICE_X64=paths"):
+        bench.step((Built("all"), []), x64="paths")        # the level without the variable
+    monkeypatch.setattr(approx, "X64", "all")
+    with pytest.raises(ValueError, match="x64=all"):
+        bench.step((Built("paths"), []))                  # the variable without the level
+    monkeypatch.setattr(approx, "X64", "all")
+    assert bench.step((Built("paths"), []), x64="paths") == []
+    monkeypatch.setattr(approx, "X64", "all")
+    monkeypatch.setattr(bench, "_STEPPED", [False])
+    assert bench.step((Built("all"), [])) == []
+
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake(*a, **k):
+        seen.update(k)
+        raise Stop
+    monkeypatch.setattr(chainmod, "Chain", fake)
+    monkeypatch.setattr(run.menu, "parse_fcl", lambda text: {})
+    monkeypatch.setattr(run, "conditions", lambda *a: None)
+    monkeypatch.setattr(run, "load_response", lambda r: None)
+    monkeypatch.setattr(run, "Path", lambda p: type("P", (), {"read_text": lambda self: ""})())
+    monkeypatch.setattr(run, "on_cpu", lambda: True)
+    argv = ["decide", "--dump", "d.root", "--menu", "m", "--tc-mva", "t", "--output", "o.json"]
+    with pytest.raises(Stop):
+        run.main(argv + ["--approx", "x64=paths"])
+    assert seen["x64"] == "paths" and seen["compact"] is False
+    for bad in (["--precision", "float32"], ["--kalfit"]):
+        with pytest.raises(SystemExit):
+            run.main(argv + ["--approx", "x64=paths"] + bad)
+    seen.clear()
+    with pytest.raises(Stop):
+        run.main(argv)
+    assert seen["x64"] == "all" and seen["compact"] is True
