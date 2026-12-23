@@ -1,64 +1,52 @@
-"""Track-position smearing of the K2 cosmic rows: the expected response averaged over the tracker line's position
-uncertainty at the CRV (user decision 2026-12-20), for ``k2_forecast.cosmic_partial``.
+"""Track-position uncertainty of the K2 cosmic rows: the information of each row averaged over the tracker line's
+position offset at the CRV, for the per-line offset profile of ``k2_forecast.cosmic_partial`` (user decisions
+2026-12-20 and 2026-12-23).
 
 **Why.** The exact chord model treats the tracker line as known to the micron. Its derivative in a transverse move has
 integrable but unbounded spikes where a chord grazes a fibre, hole or rounded corner (the boundary term of the substep
-mask, scint-fibre-fastsim#32), and the per-crossing Fisher information (the square of that derivative) is then dominated
-by a few near-tangent crossings. The tracker does not know the line that well: averaging the response over the line's
-position resolution sigma is the physical model, and it is smooth.
+mask, scint-fibre-fastsim#32), and the per-crossing Fisher information is then dominated by a few near-tangent
+crossings. The tracker does not know the line that well: the line's offset delta = (delta_x, delta_z) at the CRV, in the
+plane of the top sectors, is a Gaussian N(0, sigma^2) per coordinate (the line direction and its time at y = 0 kept).
 
-**Model.** The whole line is moved by a Gaussian offset delta = (delta_x, delta_z) in the plane of the top sectors (an
-isotropic sigma per coordinate; the line direction and its time at y = 0 are kept) and re-intersected with every bar
-of every top-sector layer within ``n_sigma`` sigma: neighbouring bars, modules and sectors included. Each (line, bar,
-SiPM) row then sees the mixture over delta of the expected response, which is zero where the moved line misses the bar.
-The rows are a pair-level hurdle (user decisions 2026-12-22): the moved line crosses the bar or not, one Bernoulli
-outcome per (line, bar) pair shared by the pair's SiPM rows, and given a crossing each SiPM row follows the censored
-log-normal of ``k2_forecast``, independently of the others, with the moments of the response over the crossing offsets:
+**Model.** The offset is one nuisance per line, common to every bar, layer and sector the line crosses. At a given
+offset the rows are the exact chord rows of ``k2_forecast`` (the moved line re-intersected with every bar of every
+top-sector layer in reach; a bar it misses gives no row). The information of a line in (theta, delta) is averaged over
+the offset, E_delta[I(theta, delta)], the prior's 1 / sigma^2 is added on delta, and delta is profiled per line
+(``k2_forecast.LineProfile``). A module translation a enters only through delta - a, so no line carries more than
+1 / sigma^2 on it, however many bars and layers read it.
 
-    P     = P_delta(the moved line's chord meets the bar)           Gaussian mass of |X_w| < HW + r_w and
-                                                                    |X_l| < HL + r_l; X the mid-plane position, r the
-                                                                    chord's half extent
-    PE    = E_delta[PE(delta) | crossing]                           expected PE given a crossing (the jensen mean; an
-                                                                    offset that crosses without light counts as 0)
-    v_pos = log(1 + Var_delta[PE | crossing] / PE^2)                the log-normal with these moments: added to the
-                                                                    log-PE variance of the row model
-    t     = E_delta[PE t] / E_delta[PE],  var_t = E_delta[PE (t - t_mean)^2] / E_delta[PE]   var_t added to sigma_t^2
+This module gives the offset grid: the points (positions of the line's mid-plane crossing in the bar frame) with their
+Gaussian weights, the expected log PE and mean time of each (line, bar, SiPM) row at every point and their derivatives
+in the chord inputs (``evaluate``); ``k2_forecast`` turns them into censored-row information.
 
-A pair is silent if the line does not cross (1 - P) or crosses and every SiPM misses (P prod_k m_k); the information of
-the pair in its SiPMs' predictors and log P is ``k2_forecast._pair_hurdle_information``. For a signal always seen the
-information on the line position is that of the crossing outcome, P'^2 / (P (1 - P)), once per bar however many SiPMs
-read it; a single censored log-normal around P times the response with the relative variance (1 - P) / P added would
-not carry it (at 40 PE and a 5 PE threshold, P = 0.01: 1e-7 of it with the variance added as is, 0.012 with
-log(1 + v)).
+**Quadrature.** The grid is fixed in the bar frame: cells whose edges sit at the bar's side faces (and, near a bar end,
+its end faces), shifted by the chord's half-extent r, so that each cell sees a smooth piece of the response (fully
+inside, partly inside, outside; a cell outside has no row). A cell fully inside takes its centre with the exact
+Gaussian mass of the cell. On a partly-inside strip (width 2 r at each face) the chord's inside length, and so its PE,
+is linear in the position and vanishes at the shifted face: there the response at the cell centre is carried to
+Gauss-Legendre points in log(distance to the shifted face) (three panels of ``ramp_points`` per cell, around the
+threshold crossing; no extra forward evaluation), since a chord clipping the edge measures its position to about its
+own inside length and the information grows like 1 / x^2 down to the detection threshold. Averaged over the offset,
+the edge information of a line is then about 1 / r and grows like log(1 / smallest slope) over a sample, so the
+edges get a floor on their sharpness (user decision 2026-12-23): ``edge_sigma_mm`` (default 0.5 mm) smooths each
+bar's edges with an independent Gaussian of that width (multiple scattering, the coat, the bar's own edge quality), the
+overlap becoming E_eps[max(x + eps, 0)] - E_eps[max(x - 2 r + eps, 0)] and the strips widening by 4 edge sigmas
+inwards; 0 keeps the exact geometric edges.
 
-**Quadrature.** The integral over delta is done on a grid fixed in the bar frame: the line's mid-plane position u runs
-over cells whose edges sit at the bar's side faces (and, near a bar end, its end faces), shifted by the chord's
-half-extent so that each cell sees a smooth piece of the response (fully inside, partly inside, outside). The geometry
-enters only through the Gaussian weights, the exact Gaussian mass of each cell about X(theta) (X the moved line's
-mid-plane position in the bar frame; the masses of the cells sum to that of the crossing interval), and through the
-chord direction and times. The derivative in a transverse move is therefore the
-derivative of smooth weights (the integrable spikes integrate out exactly), and only the direction tangents (rotations,
-slope scales, about 1/100 of the lever arm) still see the pointwise response derivative. Each cell takes the response
-at its centre; on the partly-inside segments, where the PE is linear in u and vanishes at the shifted face, the
-cell's own spread is added to the second moment exactly (``ramp_spread``: E_cell[PE^2] = PE_c^2 (1 + h^2 / 12 d^2)).
+**Approximation.** The chord's geometry Jacobian (``J``) is taken at zero offset: at offset delta the rotations' lever
+arms change by delta, a relative change of about sigma / (distance to the pivot), below a few per cent for the top
+sectors.
 
 Across the bar the cells cover the bar's width; along the bar the response is smooth away from the ends (attenuation and
-propagation on metre scales, curvature sigma^2 / lambda^2 < 1e-3), so there the cells keep the line's along-bar position
-and the along offset enters through the response's slopes, log-linear in PE and linear in time: the spreads s^2 (d log
-PE / dl)^2 and s^2 (dt / dl)^2 (the latter a few % of sigma_t^2 at tens of mm, since light propagation makes the time
-linear in the along position) and the matching mean shifts, in closed form. Where the window X_l +- n_sigma sigma reaches
-an end the response is taken separable, R(w, l) = B(w) A(l) / R(w*, l*) (transverse structure times attenuation and end
-profile; (w*, l*) a point inside the bar), with B on the across cells at l* and A on along cells at w*.
+propagation on metre scales), so there the rows keep the line's along-bar position and the along offset enters through
+the response's derivatives only. Where the window X_l +- n_sigma sigma reaches an end the response is taken separable,
+R(w, l) = B(w) A(l) / R(w*, l*) (transverse structure times attenuation and end profile; (w*, l*) a point inside the
+bar), with B on the across cells at l* and A on the along cells at w*, and the grid is their product.
 
 **Cost.** Every bar of a layer class (same along-bar centre, size and table) has the same response in its own frame,
 so the cells are evaluated once per (line, layer class) on a representative bar and reused for every bar of the class
 in reach, with a first-order correction for its own times and along-bar position. A (line, layer) costs about
 ``across_cells`` + 2 forward chords (plus about 2 n_sigma / along_step near an end) for any sigma.
-
-**Limitation.** The SiPMs of a bar share its crossing; different bars of a line are treated as independent pairs. The
-offset delta is common to all bars of a line (neighbouring bars of a layer are nearly exclusive, bars of stacked layers
-nearly coincident), so their crossing outcomes are correlated too. A per-line offset profiled with a Gaussian prior would
-be the exact treatment.
 """
 from __future__ import annotations
 
@@ -71,17 +59,24 @@ B_NODE, A_NODE, STAR_NODE = 0, 1, 2
 
 @dataclass(frozen=True)
 class Smear:
-    """Track-position smearing: Gaussian sigma per coordinate of the line at the CRV [mm] and the quadrature."""
+    """Track-position uncertainty: Gaussian sigma per coordinate of the line at the CRV [mm] and the quadrature."""
     sigma_mm: float
     n_sigma: float = 4.0          # reach of the window
     across_cells: int = 8         # cells across a bar's width (inside part)
     along_step: float = 0.5       # along-bar cell width near an end, in sigma
-    max_ramp_cells: int = 4       # cells on a partly-inside segment
-    min_weight: float = 1e-4      # (line, bar) pairs whose crossing probability is below this are dropped
+    max_ramp_cells: int = 4       # cells on a partly-inside strip
+    min_weight: float = 1e-4      # (line, bar) pairs whose Gaussian mass of crossing offsets is below this are dropped
+    edge_sigma_mm: float = 0.5    # Gaussian width of each bar's edges, independent per bar (floor on their
+    #                               sharpness; user decision 2026-12-23); 0 = exact geometry
+    ramp_points: int = 12         # Gauss-Legendre points per panel (three per cell) of a partly-inside strip
 
     def __post_init__(self):
         if not self.sigma_mm > 0:
             raise ValueError("sigma_mm must be positive")
+        if not self.edge_sigma_mm >= 0:
+            raise ValueError("edge_sigma_mm must be >= 0")
+        if self.ramp_points < 1:
+            raise ValueError("ramp_points must be >= 1")
 
 
 def _cells(breaks, h, ramp=(), max_ramp=4, h_max=np.inf):
@@ -103,27 +98,32 @@ def _cells(breaks, h, ramp=(), max_ramp=4, h_max=np.inf):
     return np.concatenate(c), np.concatenate(w)
 
 
+def _segments(H, r, ext):
+    """Breaks of the crossing interval [-H - r, H + r] of a chord of half extent r through a face pair at +-H: the
+    partly-inside strips at both ends (segments 0 and 2), extended inwards by ``ext`` (the edge smoothing), and the
+    fully inside middle (segment 1; empty when the strips meet)."""
+    k = abs(H - r)
+    e = min(ext, k)
+    return np.array([-H - r, -(k - e), k - e, H + r])
+
+
 def across_cells(HW, r, sm):
     """Cells over the line's mid-plane width position for a bar of half width HW and a chord of width half-extent r:
-    breaks at the faces shifted by +-r (fully inside / partly inside / outside). No cell is wider than sigma / 2: the
-    midpoint rule on h phi_sigma(u - X) then errs by about 2 exp(-2 pi^2 sigma^2 / h^2) < 1e-15 for any sigma (a fixed
-    width of 2 HW / across_cells alone would err by ~30 % at sigma = 2 mm)."""
-    br = np.unique(np.array([-HW - r, -abs(HW - r), abs(HW - r), HW + r]))
-    ramp = (0, len(br) - 2) if r > 1e-9 else ()
+    the partly-inside strips (``_segments``) and the fully inside middle. No cell is wider than sigma / 2, so the
+    Gaussian weight varies little over a cell."""
+    br = _segments(HW, r, 4.0 * sm.edge_sigma_mm)
     h_max = 0.5 * sm.sigma_mm
-    return _cells(br, min(2 * HW / sm.across_cells, h_max), ramp, sm.max_ramp_cells, h_max)
+    return _cells(br, min(2 * HW / sm.across_cells, h_max), (0, 2), sm.max_ramp_cells, h_max)
 
 
 def along_cells(HL, r, X, sm):
-    """Cells along the bar within the window X +- n_sigma sigma, breaks at the ends shifted by +-r; where the crossing
-    interval [-HL - r, HL + r] extends past the window, one tail cell covers the rest of it, so the cells' masses sum
-    to the crossing probability (the tail's mass is below Phi(-n_sigma), its response that of its centre)."""
+    """Cells along the bar within the window X +- n_sigma sigma, breaks at the ends shifted by +-r (``_segments``);
+    where the crossing interval [-HL - r, HL + r] extends past the window, one tail cell covers the rest of it (its
+    mass below Phi(-n_sigma))."""
     s = sm.sigma_mm
     lo, hi = X - sm.n_sigma * s, X + sm.n_sigma * s
-    br = np.array([-HL - r, -HL + r, HL - r, HL + r])
-    br = np.unique(np.clip(br, lo, hi))
-    ramp = tuple(i for i in range(len(br) - 1) if (br[i] < -HL + r - 1e-9) or (br[i] >= HL - r - 1e-9))
-    c, w = _cells(br, sm.along_step * s, ramp, sm.max_ramp_cells, 0.5 * s)
+    br = np.clip(_segments(HL, r, 4.0 * sm.edge_sigma_mm), lo, hi)
+    c, w = _cells(br, sm.along_step * s, (0, 2), sm.max_ramp_cells, 0.5 * s)
     for a, b in ((-HL - r, min(lo, HL + r)), (max(hi, -HL - r), HL + r)):
         if b - a > 1e-9:
             c, w = np.r_[c, 0.5 * (a + b)], np.r_[w, b - a]
@@ -131,10 +131,10 @@ def along_cells(HL, r, X, sm):
 
 
 def plan(p, d, geom, sm, sectors):
-    """Groups, nodes and (line, bar) pairs of the smeared rows, at the nominal (theta = 0) line. Per sector a dict:
+    """Groups, nodes and (line, bar) pairs of the offset grid, at the nominal (theta = 0) line. Per sector a dict:
 
     groups: ``line``, ``rep`` (representative bar), ``near`` (window reaches an end), ``wstar``, ``lstar``, ``hw``,
-    ``hl`` (the class's half width and half length);
+    ``hl`` (the class's half width and half length), ``wa``, ``la`` (the world axes of the bar's width and length);
     nodes: ``grp``, ``kind`` (B_NODE across, A_NODE along, STAR_NODE), ``u`` (cell centre: width for B, length for A),
     ``h`` (cell width);
     pairs: ``grp``, ``bar``."""
@@ -146,7 +146,7 @@ def plan(p, d, geom, sm, sectors):
         if s not in names:
             continue
         isec = names.index(s)
-        G = dict(line=[], rep=[], near=[], wstar=[], lstar=[], hw=[], hl=[])
+        G = dict(line=[], rep=[], near=[], wstar=[], lstar=[], hw=[], hl=[], wa=[], la=[])
         N = dict(grp=[], kind=[], u=[], h=[])
         Q = dict(grp=[], bar=[])
         for layer in np.unique(geom.layer[geom.sector == isec]):
@@ -184,6 +184,8 @@ def plan(p, d, geom, sm, sectors):
                     G["lstar"].append(lstar)
                     G["hw"].append(float(hw))
                     G["hl"].append(float(hlen))
+                    G["wa"].append(int(wa))
+                    G["la"].append(int(la))
                     uc, hc = across_cells(hw, r_w, sm)
                     N["grp"] += [g] * len(uc)
                     N["kind"] += [B_NODE] * len(uc)
@@ -200,7 +202,8 @@ def plan(p, d, geom, sm, sectors):
         out[s] = dict(line=np.asarray(G["line"], np.int64), rep=np.asarray(G["rep"], np.int64),
                       near=np.asarray(G["near"], bool), wstar=np.asarray(G["wstar"], float),
                       lstar=np.asarray(G["lstar"], float), hw=np.asarray(G["hw"], float),
-                      hl=np.asarray(G["hl"], float),
+                      hl=np.asarray(G["hl"], float), wa=np.asarray(G["wa"], np.int64),
+                      la=np.asarray(G["la"], np.int64),
                       node_grp=np.asarray(N["grp"], np.int64), node_kind=np.asarray(N["kind"], np.int64),
                       node_u=np.asarray(N["u"], float), node_h=np.asarray(N["h"], float),
                       pair_grp=np.asarray(Q["grp"], np.int64), pair_bar=np.asarray(Q["bar"], np.int64))
@@ -222,142 +225,104 @@ def chunks(pl, max_nodes):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Moments of the mixture and their derivatives
+# Points of the offset grid
 
-def _phi(x, s):
-    return np.exp(-0.5 * (x / s) ** 2) / (s * np.sqrt(2 * np.pi))
-
-
-def moments(omega, domega, q, dq, t, dt, have, Pn, dPn, kap=None, dkap=None):
-    """Moments over cells of the expected PE and time given a crossing, with derivatives.
-
-    ``omega`` [R, K] cell weights (Gaussian masses), ``domega`` [R, K, G]; ``q`` log PE [R, K] and ``dq`` [R, K, G];
-    ``t`` [R, K] mean time and ``dt`` [R, K, G]; ``have`` [R, K] (False: the cell gives no light); ``Pn`` [R] the
-    crossing probability (``crossing_probability``) and ``dPn`` [R, G]. Returns (log S_c, d log S_c, T, dT, w, dw, Vt,
-    dVt, S) with S = sum omega PE, S_c = S / Pn the mean PE given a crossing (a cell without light counts as PE = 0),
-    w = log(1 + Var(PE | crossing) / S_c^2) = log(Pn M2 / S^2) (M2 = sum omega PE^2; >= 0 by Cauchy-Schwarz as the
-    cells sum to Pn), T the PE-weighted mean time and Vt the PE-weighted time variance. Normalising by the analytic
-    Pn rather than the cells' sum keeps the crossing interval's own derivative (its ends move with the chord's half
-    extent, the cells' edges are those of the plan). ``kap`` [R, K] (``dkap`` [R, K, G]) is each cell's own relative
-    second moment, E_cell[PE^2] = PE_c^2 (1 + kap): h^2 / 12 d^2 on a ramp where the PE is linear in the position and
-    vanishes a distance d from the cell centre (``ramp_spread``); the midpoint value alone undercounts M2 there."""
-    P = np.where(have, np.exp(np.where(have, q, 0.0)), 0.0)
-    a = omega * P                                                      # [R, K]
-    da = domega * P[..., None] + a[..., None] * dq                     # [R, K, G]
-    S = a.sum(1)
-    Sp = np.where(S > 0, S, 1.0)
-    dS = da.sum(1)
-    Pcp = np.where(Pn > 0, Pn, 1.0)
-    dPc = np.where((Pn > 0)[:, None], dPn, 0.0)
-    T = (a * t).sum(1) / Sp
-    dtc = t - T[:, None]
-    dT = ((da * dtc[..., None]).sum(1) + (a[..., None] * dt).sum(1)) / Sp[:, None]
-    k1 = 1.0 if kap is None else 1.0 + kap
-    M2 = (a * P * k1).sum(1)
-    M2p = np.where(M2 > 0, M2, 1.0)
-    dM2 = ((da * P[..., None] + a[..., None] * P[..., None] * dq) * np.asarray(k1)[..., None]).sum(1)
-    if dkap is not None:
-        dM2 = dM2 + (a[..., None] * P[..., None] * dkap).sum(1)
-    w = np.log(Pcp) + np.log(M2p) - 2 * np.log(Sp)
-    dw = dPc / Pcp[:, None] + dM2 / M2p[:, None] - 2 * dS / Sp[:, None]
-    neg = w < 0                    # Pn M2 >= S^2 up to rounding and the cells' sum vs Pn (theta away from the plan)
-    w, dw = np.where(neg, 0.0, w), np.where(neg[:, None], 0.0, dw)
-    Nt = (a * dtc ** 2).sum(1)
-    dNt = (da * dtc[..., None] ** 2).sum(1) + 2 * (a[..., None] * dtc[..., None] * (dt - dT[:, None, :])).sum(1)
-    Vt = Nt / Sp
-    dVt = dNt / Sp[:, None] - Nt[:, None] * dS / Sp[:, None] ** 2
-    return np.log(Sp) - np.log(Pcp), dS / Sp[:, None] - dPc / Pcp[:, None], T, dT, w, dw, Vt, dVt, S
+def _phi(x):
+    return np.exp(-0.5 * x * x) / np.sqrt(2 * np.pi)
 
 
-def ramp_spread(u, h, ok, H, E, dE):
-    """Relative second moment of the response within each cell [Q, K] and its derivative [Q, K, G].
-
-    On the outer segments of the crossing interval, between a face shifted by the chord's half extent r = |E| and the
-    other side of the kink (|u| > |H - r|), the chord is partly inside the bar: its inside length, and so its PE, is
-    linear in the position and vanishes at a = -(H + r) (left) or H + r (right). Over a cell of width h centred a
-    distance d = u - a from that point the mean PE is the centre's and E_cell[PE^2] = PE_c^2 (1 + h^2 / 12 d^2); the
-    midpoint value alone misses up to a quarter of M2 on a one-cell ramp (1/4 instead of 1/3). ``u``, ``h``, ``ok``
-    [Q, K] the cells (``ok``: present), ``H`` [Q] the half size along the axis, ``E`` [Q] the signed half extent and
-    ``dE`` [Q, G] its derivative; d moves with r only (the cells are the plan's)."""
-    r = np.abs(E)
-    dr = np.sign(E)[:, None] * dE
-    kink, end = np.abs(H - r)[:, None], (H + r)[:, None]
-    left, right = u < -kink, u > kink
-    sgn = np.where(left, -1.0, 1.0)
-    d = u - sgn * end                                                  # > 0 on the left ramp, < 0 on the right
-    ramp = ok & (left | right) & (np.abs(u) < end) & (np.abs(d) > 1e-9)
-    dp = np.where(ramp, d, 1.0)
-    kap = np.where(ramp, h ** 2 / (12.0 * dp ** 2), 0.0)
-    # dd = -sgn dr; dkap = -2 kap / d dd
-    dkap = (np.where(ramp, 2.0 * kap / dp * sgn, 0.0))[..., None] * dr[:, None, :]
-    return kap, dkap
-
-
-def weights(u, h, X, dX, s):
-    """Cell weights [R, K]: the Gaussian mass Phi((u + h/2 - X) / s) - Phi((u - h/2 - X) / s) of each cell (zero for
-    h = 0), and their derivative through X [R, K, G] (dX [R, G]). Exact masses: the cells of a contiguous interval sum
-    to its Gaussian mass, so the crossing probability given by the cells is exact for any cell width."""
+def soft_overlap(x, two_r, se):
+    """Inside extent of a chord across a face, as a function of x, the distance of the chord's outer end past the
+    face (shifted face: x = 0; fully inside from x = 2 r): max(x, 0) - max(x - 2 r, 0), each term smoothed as
+    E_eps[max(x + eps, 0)] with eps ~ N(0, se^2) (``edge_sigma_mm``; se = 0: the exact geometric overlap). Returns
+    (overlap, d/dx of the first term, d/dx of the second) (the second enters with a minus sign)."""
     from scipy.special import ndtr
-    zl = (u - 0.5 * h - X[:, None]) / s
-    zh = (u + 0.5 * h - X[:, None]) / s
-    om = np.where(h > 0, ndtr(zh) - ndtr(zl), 0.0)
-    dom = (np.where(h > 0, _phi(zl, 1.0) - _phi(zh, 1.0), 0.0) / s)[..., None] * dX[:, None, :]
-    return om, dom
+
+    def S(z):
+        if se <= 0:
+            return np.maximum(z, 0.0), (z > 0).astype(float)
+        a = z / se
+        return z * ndtr(a) + se * _phi(a), ndtr(a)
+    Sx, dx = S(x)
+    Sy, dy = S(x - two_r)
+    return Sx - Sy, dx, dy
 
 
-def crossing_probability(X, dX, E, dE, H, s):
-    """Gaussian probability that a chord of mid-plane position X and half extent E (signed) [Q] along one bar axis
-    meets the bar's [-H, H] when the line moves by N(0, s): P = Phi((H + r - X) / s) - Phi((-H - r - X) / s), r = |E|.
-    Returns (P, 1 - P, dP [Q, G]) from dX, dE [Q, G]; 1 - P is summed from the two tails (accurate near P = 1)."""
-    from scipy.special import ndtr
-    r = np.abs(E)
-    dr = np.sign(E)[:, None] * dE
-    zb = (H + r - X) / s
-    za = (-H - r - X) / s
-    miss = ndtr(za) + ndtr(-zb)
-    P = ndtr(zb) - ndtr(za)
-    dP = (_phi(zb, 1.0)[:, None] * (dr - dX) + _phi(za, 1.0)[:, None] * (dr + dX)) / s
-    return P, miss, dP
+def ramp_points(xc, h, two_r, touch, q_max, q_min, sm, log_threshold=None):
+    """Gauss-Legendre points over cells of a partly-inside strip, in z = log(x + s0) (x the distance past the shifted
+    face, ``soft_overlap``; s0 = 4.05 edge sigmas, 0 for exact edges). ``xc``, ``h`` [n] the cells' centres (in x) and
+    widths; ``touch`` the cells that start at the shifted face; ``q_max``, ``q_min`` [n] the largest and smallest log PE
+    of the cell centre's SiPMs. The information of a chord clipping the edge peaks where its PE crosses the threshold
+    (``log_threshold``; it falls like 1 / x^2 above and with the detection probability below), so the points come in
+    three panels of ``ramp_points`` each: below the brightest SiPM's threshold crossing less 4 e-folds of PE, up to the
+    dimmest one's plus 2, and above. A touching cell starts 10 e-folds below the brightest SiPM's threshold crossing
+    (exact edges; 1e-12 of the cell without a threshold) or at x = -4 edge sigmas (smoothed edges). Returns the points
+    x [n, 3 m] and their measure dx (Gauss-Legendre weights times the Jacobian; the Gaussian density is the
+    caller's)."""
+    from numpy.polynomial.legendre import leggauss
+    gx, gw = leggauss(sm.ramp_points)
+    se = sm.edge_sigma_mm
+    x_hi = xc + 0.5 * h
+    x_lo = xc - 0.5 * h
+    o0 = np.clip(xc, 0.0, two_r)
+    if log_threshold is None:
+        x_bright = x_dim = np.full_like(xc, np.nan)
+    else:
+        with np.errstate(over="ignore", invalid="ignore"):
+            x_bright = o0 * np.exp(np.minimum(log_threshold - q_max, 50.0))
+            x_dim = o0 * np.exp(np.minimum(log_threshold - q_min, 50.0))
+    if se > 0:
+        s0 = 4.05 * se
+        lo = np.where(touch, -4.0 * se, x_lo)
+    else:
+        s0 = 0.0
+        floor = np.where(np.isfinite(x_bright), x_bright * np.exp(-10.0), 0.0)
+        floor = np.maximum(floor, 1e-12 * x_hi)
+        lo = np.where(touch, np.minimum(floor, 0.5 * x_hi), x_lo)
+    zl, zh = np.log(lo + s0), np.log(x_hi + s0)
+    with np.errstate(invalid="ignore"):
+        b1 = np.where(np.isfinite(x_bright), np.log(x_bright * np.exp(-4.0) + s0), zl)
+        b2 = np.where(np.isfinite(x_dim), np.log(x_dim * np.exp(2.0) + s0), zl)
+    b1 = np.clip(np.nan_to_num(b1, nan=-np.inf), zl, zh)
+    b2 = np.clip(np.nan_to_num(b2, nan=-np.inf), b1, zh)
+    z, wz = [], []
+    for a_, b_ in ((zl, b1), (b1, b2), (b2, zh)):
+        z.append(0.5 * (a_ + b_)[:, None] + 0.5 * (b_ - a_)[:, None] * gx[None])
+        wz.append(0.5 * (b_ - a_)[:, None] * gw[None])
+    z, wz = np.concatenate(z, 1), np.concatenate(wz, 1)
+    x = np.exp(z) - s0
+    return x, wz * (x + s0)
 
 
-# ---------------------------------------------------------------------------------------------------------------------
-# Smeared rows of a range of groups
-
-def _padded(idx_of_group, groups):
-    """[n_groups, K] node indices per group (-1 pad) from a list of index arrays."""
-    K = max([len(x) for x in idx_of_group] + [1])
-    out = np.full((len(groups), K), -1, np.int64)
-    for i, x in enumerate(idx_of_group):
-        out[i, :len(x)] = x
-    return out
-
-
-def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9):
-    """Smeared rows of groups [g0, g1) of a sector plan ``pl`` at geometry ``theta``.
+def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=None):
+    """Rows of groups [g0, g1) of a sector plan ``pl`` over the offset grid, at geometry ``theta``.
 
     ``chord(theta, line, bar)`` -> (loc [n, 9], J [n, 9, n_geo]): the chord inputs of k2_forecast.chord_inputs and their
     geometry Jacobian; ``forward(bar, loc)`` -> (q [n, 4], t [n, 4], J [n, 4, 2, n_local + 2], have [n, 4]): the
     expected log PE and mean time per SiPM of each chord through ``bar`` and their derivatives in the chord inputs (and
-    the log attenuation and log speed tangents). Returns a dict of rows (one per (line, bar, SiPM) in reach): ``line``,
-    ``bar``, ``sipm``, ``pair`` (index of the row's (line, bar) pair in this call: the rows of a pair share the
-    crossing), ``q`` (log expected PE given a crossing), ``t``, ``v`` (log(1 + relative PE variance) given a crossing),
-    ``vt`` (time variance), their derivatives ``Dq``, ``Dt``, ``Dv``, ``Dvt`` [n, n_geo + 2] (geometry, then log
-    attenuation and log speed), the pair's crossing probability as ``logP``, ``DlogP`` [n, n_geo + 2] and ``miss``
-    (1 - P, from the tails), ``coverage`` (P), ``cell_mass`` (the Gaussian mass of the row's cells, = P at the plan's
-    geometry) and ``xl`` (the line's along-bar position in the bar frame), plus ``n_nodes`` and ``n_pairs``. A row of
-    a pair whose cells give no light is left out (given a crossing it is never seen)."""
-    s = sm.sigma_mm
+    the log attenuation and log speed tangents). ``log_threshold``: the rows' detection threshold in log PE, where the
+    points on a partly-inside strip concentrate (``ramp_points``).
+
+    Returns a dict. Per (line, bar) pair of this call: ``line``, ``bar``, ``J`` [Q, 9, n_geo] (the pair's chord
+    Jacobian: at a fixed offset the chord moves with theta as the line's own chord does), ``dcol`` [Q, 2] (the offset
+    coordinate, 0 = x and 1 = z, of the bar's width and length axes), ``mass`` (the Gaussian mass of the pair's cells:
+    its crossing probability), ``X`` and ``E`` [Q, 2] (the chord's mid-plane position and half extent across and along
+    the bar). Per row (point of the grid x SiPM, sorted by (pair, SiPM)): ``pair``, ``sipm``, ``w`` (the point's
+    Gaussian weight), ``q``, ``t`` (log PE and mean time at the point), ``Jq``, ``Jt`` [n, n_local + 2] (their
+    derivatives in the chord inputs, then log attenuation and log speed: the derivative in an offset across is
+    Jq[1] + Jq[4], along Jq[2] + Jq[5]) and ``xl`` (the point's along-bar position). Plus ``n_nodes``, ``n_pairs`` and
+    ``n_points``. Rows without light are left out, and so are pairs below ``min_weight``."""
+    from scipy.special import ndtr
+    s, se = sm.sigma_mm, sm.edge_sigma_mm
     groups = np.arange(g0, g1)
     qsel = np.flatnonzero((pl["pair_grp"] >= g0) & (pl["pair_grp"] < g1))
     nsel = np.flatnonzero((pl["node_grp"] >= g0) & (pl["node_grp"] < g1))
     pg, pb = pl["pair_grp"][qsel], pl["pair_bar"][qsel]
+    nQ = len(qsel)
     loc, J = chord(theta, pl["line"][pg], pb)
     loc, J = np.asarray(loc, np.float64), np.asarray(J, np.float64)
-    ng = J.shape[2]
     X = 0.5 * (loc[:, 1:3] + loc[:, 4:6])                       # mid-plane (w, l) in the bar frame
     E = 0.5 * (loc[:, 1:3] - loc[:, 4:6])                       # half-extent (direction)
-    dX = 0.5 * (J[:, 1:3] + J[:, 4:6])                          # [Q, 2, ng]
-    dE = 0.5 * (J[:, 1:3] - J[:, 4:6])
     # representative pair of each group
     rep_pair = np.full(len(groups), -1, np.int64)
     is_rep = pb == pl["rep"][pg]
@@ -368,19 +333,20 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9):
     ngrp = pl["node_grp"][nsel]
     kind = pl["node_kind"][nsel]
     u = pl["node_u"][nsel]
+    nh = pl["node_h"][nsel]
     near = pl["near"][ngrp]
-    r = rep_pair[ngrp - g0]
+    rn = rep_pair[ngrp - g0]
     wn = np.where(kind == B_NODE, u, pl["wstar"][ngrp])
-    ln = np.where(kind == A_NODE, u, np.where(near | (kind == STAR_NODE), pl["lstar"][ngrp], X[r, 1]))
-    nloc = loc[r].copy()
-    nloc[:, 1], nloc[:, 4] = wn + E[r, 0], wn - E[r, 0]
-    nloc[:, 2], nloc[:, 5] = ln + E[r, 1], ln - E[r, 1]
+    ln = np.where(kind == A_NODE, u, np.where(near | (kind == STAR_NODE), pl["lstar"][ngrp], X[rn, 1]))
+    nloc = loc[rn].copy()
+    nloc[:, 1], nloc[:, 4] = wn + E[rn, 0], wn - E[rn, 0]
+    nloc[:, 2], nloc[:, 5] = ln + E[rn, 1], ln - E[rn, 1]
     fq, ft, fJ, fh = forward(pl["rep"][ngrp], nloc)
     fq, ft, fJ, fh = (np.asarray(fq, np.float64), np.asarray(ft, np.float64), np.asarray(fJ, np.float64),
                       np.asarray(fh, bool))
-    # per pair: offsets of its own node chords from the representative's, and their geometry tangents
+    # per pair: offsets of its own node chords from the representative's (first-order shift of the values)
     rq = rep_pair[pg - g0]
-    D_fix = np.zeros((len(qsel), n_local))
+    D_fix = np.zeros((nQ, n_local))
     D_fix[:, 0], D_fix[:, 3] = loc[:, 0] - loc[rq, 0], loc[:, 3] - loc[rq, 3]
     D_fix[:, 1:3] = E - E[rq]
     D_fix[:, 4:6] = -(E - E[rq])
@@ -388,111 +354,111 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9):
     D_mov = D_fix.copy()
     D_mov[:, 2] += X[:, 1] - X[rq, 1]
     D_mov[:, 5] += X[:, 1] - X[rq, 1]
-    T_fix = np.zeros((len(qsel), n_local, ng))
-    T_fix[:, 0], T_fix[:, 3] = J[:, 0], J[:, 3]
-    T_fix[:, 1:3], T_fix[:, 4:6] = dE, -dE
-    T_fix[:, 6:9] = J[:, 6:9]
-    T_mov = T_fix.copy()
-    T_mov[:, 2] += dX[:, 1]
-    T_mov[:, 5] += dX[:, 1]
     pnear = pl["near"][pg]
-
     loc_of = {g: np.flatnonzero(ngrp == g) for g in groups}
-    KB = _padded([loc_of[g][kind[loc_of[g]] == B_NODE] for g in groups], groups)
-    KA = _padded([loc_of[g][kind[loc_of[g]] == A_NODE] for g in groups], groups)
-    KS = _padded([loc_of[g][kind[loc_of[g]] == STAR_NODE] for g in groups], groups)[:, 0]
 
-    def node_values(nidx, D, T):
-        """(q, dq, t, dt, have, ql, tl) [Q, K, 4(, G)] of a pair's node chords: the representative's values shifted to
-        first order by the pair's own chord offsets D [Q, 9]; tangents through T [Q, 9, ng]; ql, tl the derivatives of
-        q and t in a move of the chord along the bar (both ends' along coordinates, local inputs 2 and 5)."""
-        ok = nidx >= 0
-        ni = np.where(ok, nidx, 0)
-        Jq, Jt = fJ[ni, :, 0], fJ[ni, :, 1]                            # [Q, K, 4, n_local + 2]
-        q = fq[ni] + np.einsum("qksi,qi->qks", Jq[..., :n_local], D)
-        t = ft[ni] + np.einsum("qksi,qi->qks", Jt[..., :n_local], D)
-        dq = np.concatenate([np.einsum("qksi,qig->qksg", Jq[..., :n_local], T), Jq[..., n_local:]], -1)
-        dt = np.concatenate([np.einsum("qksi,qig->qksg", Jt[..., :n_local], T), Jt[..., n_local:]], -1)
-        have = fh[ni] & ok[..., None]
-        return q, dq, t, dt, have, Jq[..., 2] + Jq[..., 5], Jt[..., 2] + Jt[..., 5]
+    def nodes_of(pairs, k):
+        lists = [loc_of[g][kind[loc_of[g]] == k] for g in pg[pairs]]
+        K_ = max([len(x) for x in lists] + [1])
+        out = np.full((len(pairs), K_), -1, np.int64)
+        for i, x in enumerate(lists):
+            out[i, :len(x)] = x
+        return out
 
-    def mix(nidx, D, T, axis, Pn, dPn):
-        """Moments of the rows over the cells ``nidx`` along ``axis``, the cells' masses, and the along-bar slopes
-        (d log S / dl, dT / dl) of the mixture at the line's own along position."""
-        q, dq, t, dt, have, ql, tl = node_values(nidx, D, T)
-        ok = nidx >= 0
-        h = np.where(ok, pl["node_h"][nsel][np.where(ok, nidx, 0)], 0.0)
-        uu = u[np.where(ok, nidx, 0)]
-        dXg = np.concatenate([dX[:, axis], np.zeros((len(qsel), 2))], 1)
-        om, dom = weights(uu, h, X[:, axis], dXg, s)
-        Hax = (pl["hw"] if axis == 0 else pl["hl"])[pg]
-        kap, dkap = ramp_spread(uu, h, ok, Hax, E[:, axis], np.concatenate([dE[:, axis], np.zeros((len(qsel), 2))], 1))
-        Q_, K_ = nidx.shape
-        # rows = (pair, sipm): move the sipm axis next to the pair axis
-        rs = lambda a: np.moveaxis(a, 2, 1).reshape((Q_ * 4, K_) + a.shape[3:])  # noqa: E731
-        om4 = np.repeat(om[:, None], 4, 1).reshape(Q_ * 4, K_)
-        dom4 = np.repeat(dom[:, None], 4, 1).reshape(Q_ * 4, K_, -1)
-        kap4 = np.repeat(kap[:, None], 4, 1).reshape(Q_ * 4, K_)
-        dkap4 = np.repeat(dkap[:, None], 4, 1).reshape(Q_ * 4, K_, -1)
-        mo = moments(om4, dom4, rs(q), rs(dq), rs(t), rs(dt), rs(have), np.repeat(Pn, 4), np.repeat(dPn, 4, 0),
-                     kap4, dkap4)
-        hv = rs(have)
-        a = om4 * np.where(hv, np.exp(np.where(hv, rs(q), 0.0)), 0.0)
-        Sp = np.where(mo[8] > 0, mo[8], 1.0)
-        gl = (a * rs(ql)).sum(1) / Sp
-        hl = (a * (rs(tl) + (rs(t) - mo[2][:, None]) * rs(ql))).sum(1) / Sp
-        return mo, om4, (gl, hl)
+    def node_values(node, pair, D):
+        q = fq[node] + np.einsum("nsi,ni->ns", fJ[node, :, 0, :n_local], D[pair])
+        t = ft[node] + np.einsum("nsi,ni->ns", fJ[node, :, 1, :n_local], D[pair])
+        return q, t, fJ[node, :, 0], fJ[node, :, 1], fh[node]
 
-    # crossing probability of each pair: across always, along too (below n_sigma sigma of an end only near pairs
-    # differ from 1 by more than Phi(-n_sigma))
-    zg = np.zeros((len(qsel), 2))
-    PB, mB, dPB = crossing_probability(X[:, 0], np.c_[dX[:, 0], zg], E[:, 0], np.c_[dE[:, 0], zg], pl["hw"][pg], s)
-    PA, mA, dPA = crossing_probability(X[:, 1], np.c_[dX[:, 1], zg], E[:, 1], np.c_[dE[:, 1], zg], pl["hl"][pg], s)
-    DB = np.where(pnear[:, None], D_fix, D_mov)
-    TB = np.where(pnear[:, None, None], T_fix, T_mov)
-    (lS, dlS, Tm, dTm, v, dv, Vt, dVt, S), wB, (gl, hl) = mix(KB[pg - g0], DB, TB, 0, PB, dPB)
-    good = S > 0
-    n4 = np.repeat(pnear, 4)
-    # away from the ends the line's along-bar position is kept for the cells; the along offset (N(0, s^2)) still
-    # moves the response linearly in log PE (slope gl) and in time (slope hl): the mean log PE gains s^2 gl^2 / 2,
-    # the PE-weighted time s^2 gl hl, log(1 + relative variance) s^2 gl^2 and the time variance s^2 hl^2 (exact for
-    # a log-linear response; their geometry derivatives, through second derivatives along the bar, are neglected)
-    far4 = ~n4
-    s2 = s * s
-    lS = np.where(far4, lS + 0.5 * s2 * gl ** 2, lS)
-    Tm = np.where(far4, Tm + s2 * gl * hl, Tm)
-    v = np.where(far4, v + s2 * gl ** 2, v)
-    Vt = np.where(far4, Vt + s2 * hl ** 2, Vt)
-    if np.any(pnear):
-        (lSa, dlSa, Ta, dTa, va, dva, Vta, dVta, Sa), wA, _ = mix(KA[pg - g0], D_fix, T_fix, 1, PA, dPA)
-        qs, dqs, ts, dts, hs, _, _ = node_values(KS[pg - g0][:, None], D_fix, T_fix)
-        qs, dqs, ts, dts, hs = qs[:, 0].ravel(), dqs[:, 0].reshape(-1, ng + 2), ts[:, 0].ravel(), \
-            dts[:, 0].reshape(-1, ng + 2), hs[:, 0].ravel()
-        # separable response R = B A / R*: given a crossing (across and along independent) the conditional moments
-        # multiply, so log means and log(1 + relative variance) add
-        lS = np.where(n4, lS + lSa - qs, lS)
-        dlS = np.where(n4[:, None], dlS + dlSa - dqs, dlS)
-        Tm = np.where(n4, Tm + Ta - ts, Tm)
-        dTm = np.where(n4[:, None], dTm + dTa - dts, dTm)
-        v = np.where(n4, v + va, v)
-        dv = np.where(n4[:, None], dv + dva, dv)
-        Vt = np.where(n4, Vt + Vta, Vt)
-        dVt = np.where(n4[:, None], dVt + dVta, dVt)
-        good &= ~n4 | ((Sa > 0) & hs)
-    Pp = PB * PA
-    miss = mB + mA - mB * mA
-    with np.errstate(divide="ignore", invalid="ignore"):
-        dlP = np.where((Pp > 0)[:, None], dPB / np.where(PB > 0, PB, 1.0)[:, None]
-                       + dPA / np.where(PA > 0, PA, 1.0)[:, None], 0.0)
-        lP = np.log(np.where(Pp > 0, Pp, 1.0))
-    P4 = np.repeat(Pp, 4)
-    keep = good & (P4 >= sm.min_weight) & np.isfinite(lS)
-    pr = np.repeat(np.arange(len(qsel)), 4)[keep]
-    rows = np.flatnonzero(keep)
-    cell_mass = wB[rows].sum(1)
-    if np.any(pnear):
-        cell_mass = np.where(n4[rows], cell_mass * wA[rows].sum(1), cell_mass)
-    return dict(line=pl["line"][pg][pr], bar=pb[pr], sipm=np.tile(np.arange(4), len(qsel))[keep], pair=pr,
-                q=lS[keep], t=Tm[keep], v=v[keep], vt=Vt[keep], Dq=dlS[keep], Dt=dTm[keep], Dv=dv[keep],
-                Dvt=dVt[keep], logP=lP[pr], DlogP=dlP[pr], miss=miss[pr], cell_mass=cell_mass, coverage=P4[keep],
-                xl=X[pr, 1], n_nodes=len(nsel), n_pairs=len(qsel))
+    def points(pairs, axis, D):
+        """Points of the grid along ``axis`` for ``pairs`` (indices into the call's pairs), flat and sorted by pair:
+        (pair, w, u, q [n, 4], t, Jq [n, 4, 11], Jt, have [n, 4]) and the pairs' cell masses [nQ]."""
+        nidx = nodes_of(pairs, B_NODE if axis == 0 else A_NODE)
+        qi_, ki = np.nonzero(nidx >= 0)
+        qi = pairs[qi_]
+        node = nidx[qi_, ki]
+        uc, h = u[node], nh[node]
+        Xa, r = X[qi, axis], np.abs(E[qi, axis])
+        H = (pl["hw"] if axis == 0 else pl["hl"])[pg[qi]]
+        q, t, jq, jt, hv = node_values(node, qi, D)
+        mass = ndtr((uc + 0.5 * h - Xa) / s) - ndtr((uc - 0.5 * h - Xa) / s)
+        # partly-inside strips: beyond the kink |H - r| (moved inwards by the edge smoothing)
+        k = np.abs(H - r)
+        kk = k - np.minimum(4.0 * se, k)
+        left, right = uc < -kk, uc > kk
+        ramp = (left | right) & hv.any(1)
+        R = np.flatnonzero(ramp)
+        side = np.where(left, 1.0, -1.0)[R]                         # x = side u + H + r
+        xc = side * uc[R] + H[R] + r[R]
+        two_r = np.maximum(2.0 * r[R], 1e-9)                       # a vertical chord: a step (edge smoothing only)
+        q_max = np.where(hv[R], q[R], -np.inf).max(1)
+        q_min = np.where(hv[R], q[R], np.inf).min(1)
+        xk, dxk = ramp_points(xc, h[R], two_r, xc - 0.5 * h[R] <= 1e-9, q_max, q_min, sm, log_threshold)
+        m = xk.shape[1]
+        uk = side[:, None] * (xk - H[R, None] - r[R, None])
+        wk = dxk * _phi((uk - Xa[R, None]) / s) / s
+        o, dSx, dSy = soft_overlap(xk, two_r[:, None], se)
+        o0 = np.clip(xc, 0.0, two_r)
+        # the chord-input derivative of the overlap: the outer end sets x, the inner one x - 2 r (left strip:
+        # x = max end + H, x - 2 r = min end + H; right strip: x = H - min end, x - 2 r = H - max end)
+        i_hi = np.where(E[qi[R], axis] > 0, 1 + axis, 4 + axis)
+        i_lo = np.where(E[qi[R], axis] > 0, 4 + axis, 1 + axis)
+        i_out = np.where(side > 0, i_hi, i_lo)
+        i_in = np.where(side > 0, i_lo, i_hi)
+        e_out = np.zeros((len(R), jq.shape[2]))
+        e_in = np.zeros_like(e_out)
+        e_out[np.arange(len(R)), i_out] = side
+        e_in[np.arange(len(R)), i_in] = side
+        c0 = ((xc > 0) / o0)[:, None] * e_out - ((xc > two_r) / o0)[:, None] * e_in      # what the centre carries
+        corr = (dSx / o)[..., None] * e_out[:, None] - (dSy / o)[..., None] * e_in[:, None] - c0[:, None]  # [nR, m, 11]
+        flat = np.flatnonzero(~ramp)
+        cat = lambda a, b: np.concatenate([a, b])  # noqa: E731
+        out = dict(pair=cat(qi[flat], np.repeat(qi[R], m)),
+                   w=cat(mass[flat], wk.ravel()),
+                   u=cat(uc[flat], uk.ravel()),
+                   q=cat(q[flat], (q[R][:, None] + (np.log(o) - np.log(o0)[:, None])[..., None]).reshape(-1, 4)),
+                   t=cat(t[flat], np.repeat(t[R], m, 0)),
+                   Jq=cat(jq[flat], (jq[R][:, None] + corr[:, :, None, :]).reshape(-1, 4, jq.shape[2])),
+                   Jt=cat(jt[flat], np.repeat(jt[R], m, 0)),
+                   have=cat(hv[flat], np.repeat(hv[R], m, 0)))
+        order = np.argsort(out["pair"], kind="stable")
+        return {k_: v[order] for k_, v in out.items()}, np.bincount(qi, mass, minlength=nQ)
+
+    far = np.flatnonzero(~pnear)
+    nr = np.flatnonzero(pnear)
+    pts, mass = points(far, 0, D_mov)
+    pts["xl"] = X[pts["pair"], 1]
+    if len(nr):
+        pB, mB = points(nr, 0, D_fix)
+        pA, mA = points(nr, 1, D_fix)
+        ks = nodes_of(nr, STAR_NODE)[:, 0]
+        star = np.full(nQ, -1, np.int64)
+        star[nr] = ks
+        qs, ts, jqs, jts, hs = node_values(star[nr], nr, D_fix)
+        sq, st, sjq, sjt, sh = (np.zeros((nQ,) + a.shape[1:], a.dtype) for a in (qs, ts, jqs, jts, hs))
+        sq[nr], st[nr], sjq[nr], sjt[nr], sh[nr] = qs, ts, jqs, jts, hs
+        # the product grid of each near pair (B points x A points)
+        cB, cA = np.bincount(pB["pair"], minlength=nQ), np.bincount(pA["pair"], minlength=nQ)
+        oB, oA = np.cumsum(cB) - cB, np.cumsum(cA) - cA
+        tot = cB * cA
+        pp = np.repeat(np.arange(nQ), tot)
+        kk_ = np.arange(tot.sum()) - np.repeat(np.cumsum(tot) - tot, tot)
+        iB = oB[pp] + kk_ // np.maximum(cA[pp], 1)
+        iA = oA[pp] + kk_ % np.maximum(cA[pp], 1)
+        near_pts = dict(pair=pp, w=pB["w"][iB] * pA["w"][iA], u=pB["u"][iB],
+                        q=pB["q"][iB] + pA["q"][iA] - sq[pp], t=pB["t"][iB] + pA["t"][iA] - st[pp],
+                        Jq=pB["Jq"][iB] + pA["Jq"][iA] - sjq[pp], Jt=pB["Jt"][iB] + pA["Jt"][iA] - sjt[pp],
+                        have=pB["have"][iB] & pA["have"][iA] & sh[pp], xl=pA["u"][iA])
+        pts = {k_: np.concatenate([pts[k_], near_pts[k_]]) for k_ in pts}
+        mass = np.where(pnear, mB * mA, mass)
+    # rows: (point, SiPM) with light, sorted by (pair, SiPM), pairs below min_weight dropped
+    ok_pair = mass >= sm.min_weight
+    ip, isp = np.nonzero(pts["have"] & (pts["w"] > 0)[:, None] & ok_pair[pts["pair"]][:, None])
+    key = 4 * pts["pair"][ip] + isp
+    order = np.argsort(key, kind="stable")
+    ip, isp = ip[order], isp[order]
+    dcol = np.stack([np.where(pl["wa"][pg] == 0, 0, 1), np.where(pl["la"][pg] == 0, 0, 1)], 1)
+    return dict(line=pl["line"][pg], bar=pb, J=J, dcol=dcol, mass=mass, X=X, E=E,
+                pair=pts["pair"][ip], sipm=isp, w=pts["w"][ip], q=pts["q"][ip, isp], t=pts["t"][ip, isp],
+                Jq=pts["Jq"][ip, isp], Jt=pts["Jt"][ip, isp], xl=pts["xl"][ip],
+                n_nodes=len(nsel), n_pairs=nQ, n_points=len(pts["w"]))

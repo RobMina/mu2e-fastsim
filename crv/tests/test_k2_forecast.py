@@ -166,7 +166,11 @@ def test_traced_forward_equals_expected_response(setup, chunk, dtype):
 
 @pytest.mark.slow
 def test_traced_forward_local_derivatives(setup, chunk):
-    """d (log PE, time) / d chord inputs: forward-mode tangents = central differences of the traced value."""
+    """d (log PE, time) / d chord inputs: forward-mode tangents = central differences of the traced value, for the
+    inputs whose move crosses no source boundary inside the strip (along the bar, times, length). The width tangent
+    holds the boundary (Leibniz) term of scint-fibre-fastsim#32 at the fibre holes and fibres, the derivative of the
+    continuous model, which a difference of the substep sum does not resolve (tested against the continuous model in
+    scint-fibre-fastsim); here it is only checked to be finite."""
     s, c = setup, chunk
     fwd = K.ChordForward(s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], dtype="float64")
     ca = fwd.chunk_arrays(c["steps"], c["pdg"], c["event"])
@@ -174,7 +178,8 @@ def test_traced_forward_local_derivatives(setup, chunk):
     slot_step = np.empty(len(ca["slots"]), np.int64)
     for k in ca["keys"]:
         slot_step[ca["fixed"][k]["slot"]] = ca["fixed"][k]["step"]
-    for j, h in ((1, 1e-3), (2, 1e-2), (6, 1e-4), (7, 1e-4), (8, 1e-4)):
+    assert np.all(np.isfinite(jac[:, :, 1]))
+    for j, h in ((2, 1e-2), (6, 1e-4), (7, 1e-4), (8, 1e-4)):
         lu, ld = c["loc"].copy(), c["loc"].copy()
         lu[:, j] += h
         ld[:, j] -= h
