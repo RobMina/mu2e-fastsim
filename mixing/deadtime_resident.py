@@ -11,6 +11,17 @@ draws for the same seed and batch):
   host    coinc_jax.find_async / finish on the pulses (JAX tiers, NumPy fallback for overflowing groups; the full
           chain's finder), fastmc.coinc_table, fastmc.deadtime_ladder
 
+``finder="device"`` (opt-in, ``--finder device``; exact) runs the coincidence finder inside each tier's program
+instead: ``Adapter.clusters`` (``coinc_jax.find_dense``, the full chain's finder model, with ``cluster_fields`` "on"
+for the ladder's member columns), its hit buffer in ``coinc_tiers`` rows (DEVICE_COINC_TIERS unless the capacity file
+gives them). The fixed-size (masked) cluster arrays come back to the host instead of the pulse table; their live rows
+make fastmc.coinc_table's table (``bar``, the first member's bar, is not carried: -1; ``nlayers`` counts the layers
+with member PE). Same pulses, same clusters to rounding. Its overflow flags (crv_coinc_hits, crv_coinc_tier_events,
+crv_coinc_combinations) grow the finder buffers of the tier in place: more step rows would not help them. The wide
+hit rows slot their combinations per first-stage cluster (DEVICE_COINC_TIERS, as the host finder's CLUSTER_TIERS),
+and the slots grow to the demand the finder reports (grow_slots), up to caps past which the group stops with an
+error naming the host finder.
+
 Capacities: ``deadtime_capacities/<run configuration>.json`` gives the row tiers of a group and each tier's
 ``device_crv`` capacities. A group that raises an overflow flag runs again on the next tier; on the top tier the
 flagged buffers grow (a per-block charge buffer to 1.15 x its demand, so the faster per-block path stays) and the
@@ -70,10 +81,102 @@ NEW_TIER_MARGIN = 1.25        # rows of a new tier above the top one: the group'
 # buffers that scale with the padded step rows of a tier (a new tier above the top one scales them)
 SCALE_ROWS = ("substeps", "photons", "ct1", "ct2", "ct3", "charge_clusters", "digis", "reco_waveforms", "sipm_inputs")
 STEP_GATES = ("device", "host")
+FINDERS = ("host", "device")
+# finder="device": the hit-buffer tiers [events, hits, slots, cluster_slots] after the [u, coinc_hits] buffer, unless
+# a tier gives its own (the host finder's events reach ~2,500 hits of one sector type; the pairwise finder costs
+# hits^2 per row). Their combinations are slotted per first-stage cluster as the host finder's wide rows
+# (coinc_jax.CLUSTER_TIERS (512, 12): 64, (1024, 16): 128, (2048, 16): 256): busy rows need hundreds of slots per
+# (side, layer), and the combination tensors cost slots^3-slots^4.
+DEVICE_COINC_TIERS = [[4, 512, 12, 64], [2, 1024, 16, 128], [1, 2048, 16, 256], [1, 4096, 16, 512]]
+# the device finder's overflow flags: they grow the tier's finder buffers in place (not by promotion)
+COINC_FLAGS = ("crv_coinc_hits", "crv_coinc_tier_events", "crv_coinc_combinations")
+# the largest coinc_combinations (K, slots per side and layer) a regrowth may reach: the finder's dense combination
+# tensors cost K^3-K^4 per row whatever the occupancy (K 64 -> 128 is 16 x the 4-layer tensor); above it the group
+# stops with an error naming the host finder, which bounds K and sends busy rows elsewhere
+COINC_COMBINATIONS_MAX = 128
+# a cluster-slot tier grows to its rows' demand (finder usage): slots up to the host's 4-layer cap
+# (coinc_jax.K_MAX_4LAYER), clusters to CLUSTER_MARGIN x the demand, at most CLUSTER_SLOTS_MAX
+CLUSTER_SLOTS_K_MAX = 32
+CLUSTER_SLOTS_MAX = 4096
+CLUSTER_MARGIN = 1.25
+CLUSTER_FIELDS = ("ev", "sectortype", "time", "tstart", "tend", "pe", "nhits", "pe_layer", "pe_side", "x", "y", "z")
 PULSE_FIELDS = ("ev", "idx", "bar", "sipm", "time", "pe", "seq")
 CACHE_HIT_EVENT = "/jax/compilation_cache/cache_hits"
 _cache_hits = [0]             # persistent-cache hits in this process (one listener, registered on first compile)
 _listening = [False]
+
+
+def device_coinc_tiers(caps):
+    """The hit-buffer tiers of the device finder for a tier's capacities: DEVICE_COINC_TIERS' tiers wider than its
+    coinc_hits (the tiers must widen from it), or one tier of twice coinc_hits."""
+    wider = [list(t) for t in DEVICE_COINC_TIERS if t[1] > caps["coinc_hits"]]
+    return wider or [[1, 2 * int(caps["coinc_hits"]), *DEVICE_COINC_TIERS[-1][2:]]]
+
+
+HIT_ROW_STEP = 512     # crv_coinc_hits: the widest hit row grows to its demand rounded up to this
+
+
+def grow_hits(caps, usage=None):
+    """crv_coinc_hits: the widest hit row grows to the failed run's widest event (finder usage coinc_max_hits),
+    rounded up to HIT_ROW_STEP; without a demand it doubles."""
+    usage = usage or {}
+    tier = caps["coinc_tiers"][-1]
+    if "coinc_max_hits" in usage:
+        need = int(np.asarray(usage["coinc_max_hits"]))
+        tier[1] = max(tier[1], -(-need // HIT_ROW_STEP) * HIT_ROW_STEP)
+    else:
+        tier[1] *= 2
+
+
+def grow_tier_events(caps, u, usage=None):
+    """crv_coinc_tier_events: each tier whose rows the failed run's events outnumbered (finder usage
+    coinc_tier_<k>_events) grows to that demand, at most u (a group's microbunches); without a demand every tier
+    doubles, at most u."""
+    usage = usage or {}
+    for k, tier in enumerate(caps["coinc_tiers"], start=1):
+        key = f"coinc_tier_{k}_events"
+        if key in usage:
+            tier[0] = max(tier[0], min(int(np.asarray(usage[key])), u))
+        elif not any(n.endswith("_events") and n.startswith("coinc_tier_") for n in usage):
+            tier[0] = max(tier[0], min(2 * tier[0], u))
+
+
+def grow_slots(caps, usage=None):
+    """crv_coinc_combinations: grow the finder slots the failed run's rows needed (finder usage, reported with
+    cluster-slot tiers): coinc_combinations (the main buffer, and tiers without cluster slots) to its demand, a
+    cluster-slot tier's slots to its demand and its clusters to CLUSTER_MARGIN x theirs. Without a demand
+    coinc_combinations doubles. Past COINC_COMBINATIONS_MAX, CLUSTER_SLOTS_K_MAX or CLUSTER_SLOTS_MAX the group stops
+    with an error naming the host finder (which sends such rows to NumPy)."""
+    def stop(what, need, cap):
+        raise RuntimeError(f"crv_coinc_combinations: a group needs {need} {what} (at most {cap}; the combination "
+                           f"tensors grow as slots^3-slots^4 per row); use the host finder")
+    usage = usage or {}
+    tiers = caps.get("coinc_tiers", [])
+    shared = [int(np.asarray(usage["coinc_slots"]))] if "coinc_slots" in usage else []
+    grown = False
+    for k, tier in enumerate(tiers, start=1):
+        slots, clusters = (int(np.asarray(usage[f"coinc_tier_{k}_{n}"])) if f"coinc_tier_{k}_{n}" in usage else 0
+                           for n in ("slots", "clusters"))
+        if len(tier) == 2:
+            shared.append(slots)
+            continue
+        if slots > tier[2]:
+            if slots > CLUSTER_SLOTS_K_MAX:
+                stop(f"slots per (cluster, layer) in a tier of {tier[1]} hits", slots, CLUSTER_SLOTS_K_MAX)
+            tier[2], grown = slots, True
+        if clusters > tier[3]:
+            if clusters > CLUSTER_SLOTS_MAX:
+                stop(f"multi-layer clusters in a row of {tier[1]} hits", clusters, CLUSTER_SLOTS_MAX)
+            tier[3], grown = min(int(math.ceil(CLUSTER_MARGIN * clusters)), CLUSTER_SLOTS_MAX), True
+    need, K0 = max(shared, default=0), caps["coinc_combinations"]
+    if need > K0:
+        if need > COINC_COMBINATIONS_MAX:
+            stop("slots per side and layer", need, COINC_COMBINATIONS_MAX)
+        caps["coinc_combinations"] = need
+    elif not grown:                                   # no demand above the slots: double them
+        if K0 >= COINC_COMBINATIONS_MAX:
+            stop("slots per side and layer", f"more than {K0}", COINC_COMBINATIONS_MAX)
+        caps["coinc_combinations"] = min(2 * K0, COINC_COMBINATIONS_MAX)
 
 
 def _on_event(event, *args, **kwargs):
@@ -120,12 +223,14 @@ def load_capacities(path, binomial=None):
 class Route:
     """Row tiers and their compiled device programs for one run configuration (env: fastmc.setup)."""
 
-    def __init__(self, env, tiers, u=4, step_gate="device"):
+    def __init__(self, env, tiers, u=4, step_gate="device", finder="host"):
         if not tiers:
             raise ValueError("a resident route needs at least one row tier")
         if step_gate not in STEP_GATES:
             raise ValueError(f"step_gate must be one of {STEP_GATES}, got {step_gate!r}")
-        self.env, self.u, self.step_gate = env, int(u), step_gate
+        if finder not in FINDERS:
+            raise ValueError(f"finder must be one of {FINDERS}, got {finder!r}")
+        self.env, self.u, self.step_gate, self.finder = env, int(u), step_gate, finder
         self.tiers = {int(r): json.loads(json.dumps(c)) for r, c in sorted(tiers.items())}
         self._programs, self._assets = {}, None
         # promoted_by / regrown_by: per overflow flag, the groups it moved to the next tier and the top-tier regrowths
@@ -163,20 +268,28 @@ class Route:
         return inside | bad
 
     @classmethod
-    def from_file(cls, env, path=None, binomial=None, step_gate="device"):
+    def from_file(cls, env, path=None, binomial=None, step_gate="device", finder="host"):
         rc = env[0]
         path = capacity_file(getattr(rc, "name", DEFAULT_RC)) if path is None else Path(path)
         file_rc, u, tiers = load_capacities(path, binomial)
         name = getattr(rc, "name", None)
         if name is not None and name != file_rc:
             raise ValueError(f"capacity file {path} is for run configuration {file_rc!r}, not {name!r}")
-        return cls(env, tiers, u, step_gate=step_gate)
+        return cls(env, tiers, u, step_gate=step_gate, finder=finder)
+
+    def _caps(self, rows):
+        """device_crv capacities of a tier's program: the tier's, with the device finder's options when it is on."""
+        caps = json.loads(json.dumps(self.tiers[rows]))
+        if self.finder == "device":
+            caps["cluster_fields"] = "on"
+            caps.setdefault("coinc_tiers", device_coinc_tiers(caps))
+        return caps
 
     # ---------------------------------------------------------------------------------------------------- programs
     def program(self, rows):
-        """(Adapter, device assets, compiled charges -> digis -> pulses) of a tier, compiled ahead of its first
-        group (compile_s; device_s is then the warm device time). The assets do not depend on the capacities: one
-        device copy serves every tier."""
+        """(Adapter, device assets, compiled charges -> digis -> pulses [-> clusters with finder "device"]) of a tier,
+        compiled ahead of its first group (compile_s; device_s is then the warm device time). The assets do not
+        depend on the capacities: one device copy serves every tier."""
         if rows not in self._programs:
             import jax
             import jax.numpy as jnp
@@ -184,11 +297,12 @@ class Route:
             _, geom, counters, cond, cfg, tabs, pmap = self.env
             _listen_for_cache_hits()
             t0 = time.perf_counter()
-            m = DC.prepare(geom, cond, cfg, counters, json.loads(json.dumps(self.tiers[rows])), tabs, pmap)
+            m = DC.prepare(geom, cond, cfg, counters, self._caps(rows), tabs, pmap)
             if self._assets is None:
                 self._assets = jax.device_put(m.assets)
             assets = self._assets
             blocks = any(name in self.tiers[rows] for name in BLOCKS)
+            on_device = self.finder == "device"
 
             def run(collection, timing, assets, key):
                 kq, kd = jax.random.split(key)          # the charge and digi keys of Adapter.apply
@@ -201,7 +315,12 @@ class Route:
                 for value in p.values():
                     if value.dtype.kind == "f":
                         bad |= jnp.any(p["mask"] & ~jnp.isfinite(value))
-                return p, {**eq, **ed, **ep, "crv_nonfinite": bad}, usage
+                if not on_device:
+                    return p, {**eq, **ed, **ep, "crv_nonfinite": bad}, usage
+                c, ec = m.clusters(p, timing, assets, report=True)       # the finder's demand, for grow_slots
+                usage = {**usage, **c["usage"]}
+                c = {name: c[name] for name in ("mask", *CLUSTER_FIELDS)}
+                return c, {**eq, **ed, **ep, **ec, "crv_nonfinite": bad}, usage
             col, tm = self.group({c: np.zeros(0) for c in (*DC.STEP_FLOATS, "t0", "t1", "bar", "pdg", "event")},
                                  _Timing(np.zeros(self.u), np.zeros(self.u), np.ones(self.u)), 0, 0, 0, rows)
             key = jax.random.key(0)                   # before the hit count: its own small compile is not the tier's
@@ -241,12 +360,21 @@ class Route:
             raise RuntimeError(f"fatal CRV flags {fatal}" + (" (a saturated plateau beyond the fit window: the host "
                                "refit of the full chain is not on this route)" if "crv_pulse_window" in fatal else ""))
         caps = json.loads(json.dumps(self.tiers[rows]))
+        device_finder = self.finder == "device"     # the finder buffers exist only in the device finder's programs
+        if device_finder and any(f in COINC_FLAGS for f in flags):
+            caps.setdefault("coinc_tiers", device_coinc_tiers(caps))
         for flag in flags:    # an arrival demand that is only a lower bound grows again on the next run
             if flag in BLOCK_FLAGS and BLOCK_FLAGS[flag][0] in caps:
                 _grow_blocks(caps, *BLOCK_FLAGS[flag], usage)
             elif flag in GROW:
                 for name in GROW[flag]:
                     caps[name] *= 2
+            elif device_finder and flag == "crv_coinc_hits":                   # an event over the widest hit row
+                grow_hits(caps, usage)
+            elif device_finder and flag == "crv_coinc_tier_events":            # more events of a tier than its rows
+                grow_tier_events(caps, self.u, usage)
+            elif device_finder and flag == "crv_coinc_combinations":
+                grow_slots(caps, usage)
             else:
                 raise RuntimeError(f"CRV flag {flag} has no capacity to grow")
         for flag in flags:
@@ -294,6 +422,18 @@ class Route:
 
     def pulses(self, steps, timing, seed):
         """Reconstructed pulses of the microbunches of timing (steps["event"]: the timing row, ascending)."""
+        if self.finder != "host":
+            raise RuntimeError("Route.pulses needs finder \"host\": with \"device\" the programs return clusters")
+        return self._run(steps, timing, seed)
+
+    def device_coinc(self, steps, timing, seed):
+        """fastmc's coincidence table of the microbunches of timing, from the device finder (finder "device")."""
+        if self.finder != "device":
+            raise RuntimeError("Route.device_coinc needs finder \"device\"")
+        return coinc_from_device(self._run(steps, timing, seed), self.env[1])
+
+    def _run(self, steps, timing, seed):
+        """Each group's program output (pulses, or clusters with finder "device"), live rows, events as timing rows."""
         import jax
         ev = np.asarray(steps["event"], np.int64)
         if len(ev) and np.any(np.diff(ev) < 0):
@@ -336,13 +476,14 @@ class Route:
                 if not bad:
                     break
                 higher = [r for r in self.tiers if r > rows]
-                if higher and not any(f in FATAL for f in bad):
+                row_driven = [f for f in bad if f not in COINC_FLAGS]   # finder buffers grow in place
+                if higher and row_driven and not any(f in FATAL for f in bad):
                     rows = higher[0]
                     t0 = time.perf_counter()
                     col, tm = self.group(steps, timing, a, b, b0, rows)
                     prof["pack_s"] += time.perf_counter() - t0
                     self.stats["promoted"] += 1
-                    for f in bad:
+                    for f in row_driven:      # a finder flag raised with them grows on the next tier if it repeats
                         self.stats["promoted_by"][f] = self.stats["promoted_by"].get(f, 0) + 1
                 else:
                     regrows += 1
@@ -358,6 +499,8 @@ class Route:
                           for c, v in p.items() if c != "mask"})
             prof["gather_s"] += time.perf_counter() - t0
         if not parts:
+            if self.finder == "device":
+                return None
             return {c: np.zeros(0, np.int64 if c in ("ev", "idx", "bar", "sipm", "seq") else float)
                     for c in PULSE_FIELDS}
         return {c: np.concatenate([q[c] for q in parts]) for c in parts[0]}
@@ -403,8 +546,28 @@ def _grow_blocks(caps, blocks, shared, use, usage):
     caps[blocks] = [min(t, caps[shared]) for t in target]
 
 
+def coinc_from_device(C, geom):
+    """fastmc.coinc_table's columns from the device finder's live clusters (None: no microbunch): bar (the first
+    member's, not carried) is -1, nlayers counts the layers with member pulse PE."""
+    from crvfastsim.deadtime import fastmc as FM
+    if C is None or not len(C["ev"]):
+        return FM.coinc_table([], geom)
+    pe_layer = np.asarray(C["pe_layer"], float)
+    o = np.lexsort((np.asarray(C["time"], float), np.asarray(C["ev"], np.int64)))    # by event, then time
+    out = dict(ev=np.asarray(C["ev"], np.int64), stype=np.asarray(C["sectortype"], np.int64),
+               time=np.asarray(C["time"], float), tstart=np.asarray(C["tstart"], float),
+               tend=np.asarray(C["tend"], float), pe=np.asarray(C["pe"], float),
+               nhits=np.asarray(C["nhits"], np.int64), nlayers=(pe_layer > 0).sum(1).astype(np.int64),
+               pe_layer=pe_layer, pe_side=np.asarray(C["pe_side"], float),
+               pos=np.stack([np.asarray(C[k], float) for k in ("x", "y", "z")], 1),
+               bar=np.full(len(C["ev"]), -1, np.int64))
+    return {k: v[o] for k, v in out.items()}
+
+
 def respond(steps, timing, route, seed):
     """Mixed steps of a batch -> fastmc's coincidence table (events are timing rows), on the resident route."""
+    if route.finder == "device":
+        return route.device_coinc(steps, timing, seed)
     return route.clusters(route.pulses(steps, timing, seed))
 
 
@@ -426,6 +589,8 @@ def _parser():
     ap.add_argument("--step-gate", choices=STEP_GATES, default="device",
                     help="where out-of-window steps are dropped: on the device (default) or on the host before the "
                          "rows are packed (fewer rows; another random stream of the same law)")
+    ap.add_argument("--finder", choices=FINDERS, default="host",
+                    help="coincidence finder: host (default) or device (inside each tier's program; exact)")
     ap.add_argument("--pool-mode", default="randomReplace")
     ap.add_argument("--no-thermal", action="store_true")
     ap.add_argument("--tracks-per-bunch", type=int, default=8)
@@ -469,7 +634,7 @@ def main(argv=None):
     file_rc, u, tiers = load_capacities(path, a.binomial)
     if file_rc != a.rc:
         raise SystemExit(f"capacity file {path} is for run configuration {file_rc!r}, not {a.rc!r}")
-    route = Route(env, tiers, u, step_gate=a.step_gate)
+    route = Route(env, tiers, u, step_gate=a.step_gate, finder=a.finder)
     t_setup = time.perf_counter() - t0
     rng = np.random.default_rng(a.seed)                 # fastmc.main's draws, in the same order
     law = FM.StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
@@ -501,7 +666,7 @@ def main(argv=None):
     rep = dict(route="resident", bunches=a.bunches, batch=a.batch, rc=a.rc, precision=precision.NAME,
                approximations=dataclasses.asdict(approx), seed=a.seed,
                compile_cache=compile_cache.describe(),   # also a cache set by JAX_COMPILATION_CACHE_DIR
-               capacities=str(path), u=u, step_gate=a.step_gate,
+               capacities=str(path), u=u, step_gate=a.step_gate, **({"finder": a.finder} if a.finder != "host" else {}),
                binomial=sorted({c.get("binomial", "jax") for c in route.tiers.values()}),
                steps=n_steps, steps_per_bunch=n_steps / a.bunches,
                intensity_law="empirical" if law.empirical is not None else "lognormal",
@@ -518,7 +683,9 @@ def main(argv=None):
                ladder=FM._ladder_rep(lad))
     if a.save_coinc:
         a.save_coinc.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(a.save_coinc, n=a.bunches, **coinc)          # fastmc --save-coinc's layout
+        # fastmc --save-coinc's layout; the device finder adds finder "device" (bar -1, see coinc_from_device)
+        extra = {"finder": a.finder} if a.finder != "host" else {}
+        np.savez_compressed(a.save_coinc, n=a.bunches, **extra, **coinc)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(rep, indent=1, default=_json))
     print(json.dumps({k: v for k, v in rep.items() if k in ("coinc", "bunches_per_s_response", "tiers")}))

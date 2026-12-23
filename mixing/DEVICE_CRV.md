@@ -89,7 +89,7 @@ rejected. They are static allocation bounds, not physics cuts.
 | `reco_waveforms`, `reco_samples` | Concatenated reconstruction waveforms and sample length |
 | `pulse_rounds` | Pulse-fit rounds per waveform; a pulse in the last round is fatal |
 | `coinc_hits` | Hits per event and sector type (with `coinc_tiers`: in the main buffer) |
-| `coinc_tiers` | Optional `[[events, hits], ...]`, hits increasing: wider rows for the few events with more hits than `coinc_hits` |
+| `coinc_tiers` | Optional `[[events, hits], ...]`, hits increasing: wider rows for the few events with more hits than `coinc_hits`; a tier `[events, hits, slots, cluster_slots]` slots its combinations per first-stage cluster (see below) |
 | `coinc_combinations` | Filtered hit slots per side/layer in the coincidence kernel |
 
 Pulse-output capacity is `reco_waveforms*pulse_rounds`; cluster-output capacity is
@@ -99,7 +99,12 @@ the fourth power of `coinc_combinations`, and the coincidence finder is pairwise
 `coinc_tiers` each event takes the smallest row that holds its hits of the sector type (the main buffer, then each
 tier in turn), so a few wide rows replace one wide buffer for every event. The clusters are those of one buffer wide
 enough for every event, in the same (event, hit) order, to rounding (the finder's sums run over the row width). An
-event with more hits than the widest tier, or more events than a tier's rows, rejects the batch; charge waveform intermediates scale with
+event with more hits than the widest tier, or more events than a tier's rows, rejects the batch. A tier
+`[events, hits, slots, cluster_slots]` runs the combinations with `slots` filtered hits per (first-stage cluster,
+layer) and at most `cluster_slots` multi-layer clusters per row, as the host finder's `coinc_jax.CLUSTER_TIERS`: the
+same combinations as the per-(side, layer) slots, so the same clusters, while a busy row (hundreds of filtered hits
+per side and layer) needs few slots; with such a tier, `clusters(report=True)` gives the slots and clusters each row needs
+(`coinc_slots`, `coinc_tier_<k>_slots`, `coinc_tier_<k>_clusters`). Charge waveform intermediates scale with
 `charge_clusters*charges_per_cluster*waveform_samples`. **The tiny test capacities
 are not production recommendations.** No capacity overflow is accepted as a
 truncated event. The fixed three-generation SiPM model is inherited from the
