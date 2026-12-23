@@ -811,8 +811,10 @@ def test_binomial_option_default_and_validation(setup):
 
 def test_pulse_model_option_default_and_validation(setup):
     """pulse_model "fit" is the default and changes nothing (no metadata entry, the same outputs); "closed_form" is
-    recorded in the metadata, leaves the digis unchanged and changes the reco pulses; other names are refused."""
-    cap = capacity()
+    recorded in the metadata, leaves the digis unchanged and changes the reco pulses; other names are refused.
+
+    photons 256: the float32 draws (MU2EFS_DEVICE_FLOAT=float32) need more than the helper's 128."""
+    cap = capacity(photons=256)
     dense, explicit = adapter(setup, cap), adapter(setup, {**cap, "pulse_model": "fit"})
     closed = adapter(setup, {**cap, "pulse_model": "closed_form"})
     assert dense.pulse_model == explicit.pulse_model == "fit" and "pulse_model" not in dense.metadata
@@ -823,7 +825,7 @@ def test_pulse_model_option_default_and_validation(setup):
     outs = []
     for model in (dense, explicit, closed):
         out, err = run(model.apply, collection, timing, model.assets, key)
-        assert not any(bool(v) for v in err.values()), err
+        assert not any(bool(v) for v in err.values()), [name for name, v in err.items() if v]
         outs.append(out)
     for a, b in zip(jax.tree_util.tree_leaves(outs[0]), jax.tree_util.tree_leaves(outs[1])):
         np.testing.assert_array_equal(a, b)
