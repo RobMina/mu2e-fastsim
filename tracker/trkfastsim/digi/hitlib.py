@@ -476,8 +476,11 @@ def _transfer_kernel(dl, donor, rot, shift, off, ped, ra, capacity, lsb, start, 
     # (event, donor digi) order (the row index is the last key), so this is numpy's stable lexsort of the kept rows.
     iota = jnp.arange(capacity, dtype=jnp.int64)
     *_, order = lax.sort(((~keep).astype(jnp.int32), ev.astype(jnp.int64), sid, t_analog[:, 0], iota), num_keys=5)
-    out = dict(ev=ev, sid=sid, tdc=tdc, tot=g["tot"][src].astype(jnp.int64), pmp=g["pmp"][src].astype(jnp.int64),
-               adc=adc, step=jnp.full((capacity, 2), -1, jnp.int64), t_analog=t_analog)
+    # the integer digi columns leave the device at their stored widths (transfer widens them to int64 on the host: the
+    # same values with about a third of the bytes to copy); the step column is all -1 and is made on the host
+    adc_dt = jnp.int16 if max_adc <= np.iinfo(np.int16).max else jnp.int32
+    out = dict(ev=ev, sid=sid.astype(jnp.int32), tdc=tdc.astype(jnp.int32), tot=g["tot"][src],
+               pmp=g["pmp"][src], adc=adc.astype(adc_dt), t_analog=t_analog)
     return {k_: v[order] for k_, v in out.items()}, n, overflow
 
 
@@ -499,9 +502,19 @@ def transfer(dl, draw, cs):
         _KERNELS[key] = jax.jit(lambda dl_, d, r, s, o, pd, ra: _transfer_kernel(dl_, d, r, s, o, pd, ra, cap, *sc))
     out, n, overflow = _KERNELS[key](dl, donor, draw["rot"], draw["shift"], jnp.asarray(cs["off"], jnp.float64),
                                      jnp.asarray(cs["ped"], jnp.int64), jnp.asarray(cs["ra"], bool))
-    n = int(n)
-    if int(overflow):
+    h = jax.device_get(dict(n=n, overflow=overflow))
+    n = int(h["n"])
+    if int(h["overflow"]):
         raise OverflowError("hit library transfer: capacity exceeded")
-    # sorted on the device (the kernel); copied to the host, then cut there (no per-n compile) into compact, writable
-    # arrays (a view would keep the whole capacity buffer alive, read-only)
-    return {k: np.array(np.asarray(v)[:n]) for k, v in jax.device_get(out).items()}
+    # sorted on the device (the kernel), kept rows first. Only the first m >= n rows are copied, m rounded up to a
+    # sixteenth of the capacity (at most 17 slice shapes per capacity, so new data compiles nothing new), then cut to n
+    # on the host and widened to the digitiser's dtypes: compact, writable arrays (a view would keep the whole copied
+    # buffer alive, read-only)
+    q = max(cap // 16, 1)
+    m = min(cap, -(-n // q) * q)
+    host = jax.device_get({k: v[:m] for k, v in out.items()})
+    res = dict(ev=np.array(host["ev"][:n]))
+    res.update({k: np.array(host[k][:n], np.int64) for k in ("sid", "tdc", "tot", "pmp", "adc")})
+    res["step"] = np.full((n, 2), -1, np.int64)
+    res["t_analog"] = np.array(host["t_analog"][:n], np.float64)
+    return res

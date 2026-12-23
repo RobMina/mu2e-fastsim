@@ -355,6 +355,45 @@ def test_the_metric_prefers_the_donor_matched_in_rmax_over_one_matched_in_azimut
     assert d2[1] == pytest.approx((HL.W_RMAX * 10.0) ** 2 + (HL.W_RMIN * 10.0) ** 2, rel=1e-4)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_the_trimmed_host_copy_equals_the_full_copy_at_every_row_count(dtype):
+    """transfer copies only the first rows (rounded up to a sixteenth of the capacity) at the stored integer widths:
+    the host arrays equal a full-capacity int64 copy of the same kernel output cut to the kept rows, in the
+    digitiser's dtypes, compact and writable, whatever the number of kept rows."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    jax.config.update("jax_enable_x64", True)
+    rng = np.random.default_rng(23)
+    tab, tr = _library(rng)
+    dl = HL.to_device(tab, dtype)
+    q = np.flatnonzero(tr["has"])[:60]
+    draw = _draw(dl, _rotated_query(tr, q, int(tab["nsym"]), 11.5, dtype))
+    full = HL.transfer(dl, draw, CS)
+    seen = set()
+    for upper in np.quantile(full["tdc"][:, 0], [0.05, 0.3, 0.55, 0.8, 1.0]).astype(int) + 1:
+        cs = _cs(upper=int(upper))
+        out = HL.transfer(dl, draw, cs)
+        donor = draw["donor"]
+        lengths = jnp.where(donor >= 0, dl.offsets[jnp.maximum(donor, 0) + 1] - dl.offsets[jnp.maximum(donor, 0)], 0)
+        cap = 1 << max(10, int(np.ceil(np.log2(max(int(jnp.sum(lengths)), 1)))))
+        sc = tuple(cs[k] for k in HL._SCALARS)
+        ref, n, _ = jax.jit(lambda *a: HL._transfer_kernel(*a, cap, *sc))(
+            dl, donor, draw["rot"], draw["shift"], jnp.asarray(cs["off"], jnp.float64),
+            jnp.asarray(cs["ped"], jnp.int64), jnp.asarray(cs["ra"], bool))
+        n = int(n)
+        seen.add(n)
+        assert list(out) == ["ev", "sid", "tdc", "tot", "pmp", "adc", "step", "t_analog"]
+        for k, v in jax.device_get(ref).items():
+            want = np.asarray(v)[:n]
+            if k != "ev":
+                want = want.astype(np.float64 if k == "t_analog" else np.int64)
+            assert out[k].dtype == want.dtype and out[k].shape == want.shape, k
+            assert np.array_equal(out[k], want), k
+            assert out[k].flags.writeable and out[k].flags.owndata, k
+        assert out["step"].dtype == np.int64 and out["step"].shape == (n, 2) and np.all(out["step"] == -1)
+    assert len(seen) >= 3                                    # several row counts, so several copy lengths
+
+
 def test_a_library_name_that_is_not_shipped_is_refused():
     with pytest.raises(ValueError, match="no shipped hit library"):
         HL.resolve("default")
