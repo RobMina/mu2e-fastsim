@@ -551,10 +551,11 @@ def test_trigger_bench_cpu_defaults(monkeypatch):
     assert bench._cpu() == {}
 
 
-def test_trigger_x64_level_is_recorded_and_must_match_the_chain(monkeypatch):
+def test_trigger_x64_level_is_recorded_and_must_match_the_chain(monkeypatch, capsys):
     """Approximation x64: approx.X64 set by its level; the bench refuses a step whose x64 level differs from the mode
     the chain was built with (TRIGGER_DEVICE_X64), either way round, so the report records the level the chain runs;
-    run decide passes the level to the chain on the one-call path and refuses it in float32 or with --kalfit."""
+    run decide passes the level to the chain on the one-call path and refuses it in float32, with --kalfit or with
+    --compact."""
     pytest.importorskip("jax")
     from trigger.device import approx, bench, chain as chainmod, helix, mva, run, timecluster as TC
     for mod, names in ((TC, ("MEDIAN", "F64", "NCAND", "NPEAK", "NTC", "LOOPS", "SUMS")), (helix, ("F64",)),
@@ -603,9 +604,11 @@ def test_trigger_x64_level_is_recorded_and_must_match_the_chain(monkeypatch):
     with pytest.raises(Stop):
         run.main(argv + ["--approx", "x64=paths"])
     assert seen["x64"] == "paths" and seen["compact"] is False
-    for bad in (["--precision", "float32"], ["--kalfit"]):
+    capsys.readouterr()
+    for bad in (["--precision", "float32"], ["--kalfit"], ["--compact"]):
         with pytest.raises(SystemExit):
             run.main(argv + ["--approx", "x64=paths"] + bad)
+        assert "x64=paths is a float64 option" in capsys.readouterr().err, bad
     seen.clear()
     with pytest.raises(Stop):
         run.main(argv)

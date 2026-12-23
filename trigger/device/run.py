@@ -472,8 +472,8 @@ def main(argv=None):
             if approx.EARLY_REJECT != "off":
                 raise ValueError("early_reject is applied by the bench (trigger.device.bench:step) only, not by "
                                  "run decide")
-            if approx.X64 == "paths" and (args.precision != "float64" or args.kalfit):
-                raise ValueError("x64=paths is a float64 option without --kalfit")
+            if approx.X64 == "paths" and (args.precision != "float64" or args.kalfit or args.compact):
+                raise ValueError("x64=paths is a float64 option of the one-call path (no --kalfit, no --compact)")
         except ValueError as e:
             d.error(str(e))
     {"response": cmd_response, "response-binned": cmd_response_binned, "decide": cmd_decide}[args.cmd](args)
