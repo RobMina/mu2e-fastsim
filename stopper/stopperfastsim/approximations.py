@@ -1,6 +1,7 @@
-"""W11 (cosmic-muon stopper, field off): the approximations of stages S0-S4 and S6 (cosmic muons -> stop points in
+"""W11 (cosmic-muon stopper, field off): the approximations of stages S0-S5 and S6 (cosmic muons -> stop points in
 the stopper -> decay or capture at rest -> the decay electron out of the stopper and on through the tracker,
-field off, digitised and fit as a line; the stop tag); the scheme is mu2efastsim.approximations. None has a switch yet."""
+field off, digitised and fit as a line, into the calorimeter; the stop tag); the scheme is
+mu2efastsim.approximations. None has a switch yet."""
 from mu2efastsim.approximations import Workflow
 
 W11 = Workflow(
@@ -53,6 +54,14 @@ W11 = Workflow(
         "tracker_line_fit": "S4: the electron's track is the stock-matched off-spill line chain (SimpleTimeCluster, "
                             "LineFinder, F2 KinematicLine at a fixed 2 GeV/c, no material): scattering of the 10-50 "
                             "MeV electron is not modelled in the fit",
+        "calo_entry_straight_air": "S5: from the tracker envelope to the first calorimeter disk entry (front face or "
+                                   "inner edge, the library's own envelope) the electron goes straight through air "
+                                   "with the fluctuated electron loss and no scattering: tracker supports, cables and "
+                                   "calorimeter front plates outside the envelope are not counted",
+        "calo_library_cosmic_entrants": "S5: the decay electron's shower is drawn from the W7 per-entrant library "
+                                        "(conversion-electron donors, energies not rescaled): a 10-50 MeV entrant "
+                                        "takes the energy of a donor in its cell; calo_entry.coverage measures that "
+                                        "mismatch",
     },
 )
 
