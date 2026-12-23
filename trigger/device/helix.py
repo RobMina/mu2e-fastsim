@@ -27,6 +27,7 @@ NFACES = 72                   # StrawId::_ntotalfaces
 TRACKER_RIN, TRACKER_ROUT = 377.0, 810.0   # inner tracker envelope (tracker_v7 / detailed support model)
 MM2MEV = 0.3                  # HelixFilter's mm -> MeV/c (1 T)
 BIG = 1e9
+FACE_BEST = None              # per-face hit selection (_face_best): None = by backend (_face_mode), "scatter" or "dense"
 
 
 def settings(m):
@@ -430,10 +431,29 @@ def _circle_lsq(x, y, w):
     return a, bb, jnp.sqrt(jnp.maximum(c + a * a + bb * bb, 1.0))
 
 
+def _face_mode():
+    """FACE_BEST when set; else "dense" on a CPU backend (a scatter is a serial loop there, one update at a time) and
+    "scatter" on other backends. The backend is jax.default_backend() at trace time. Both give the same mask bit for
+    bit: a minimum and a first index do not depend on the order they are taken in."""
+    if FACE_BEST is not None:
+        if FACE_BEST not in ("scatter", "dense"):
+            raise ValueError(f"helix.FACE_BEST must be None, 'scatter' or 'dense', not {FACE_BEST!r}")
+        return FACE_BEST
+    return "dense" if jax.default_backend() == "cpu" else "scatter"
+
+
 def _face_best(score, ok, uf):
-    """Per face, the hit with the smallest score among ok hits: mask [H]."""
+    """Per face, the hit with the smallest score among ok hits (the first in collection order among ties): mask [H].
+    uf must be in [0, NFACES) for ok hits; other hits are never selected. "scatter": per-face minima by scatter-min;
+    "dense": the same minima over an [H, NFACES] hit x face mask (_face_mode)."""
     H = score.shape[0]
     s = jnp.where(ok, score, BIG)
+    if _face_mode() == "dense":
+        m = uf[:, None] == jnp.arange(NFACES, dtype=uf.dtype)[None, :]
+        best = jnp.min(jnp.where(m, s[:, None], BIG), axis=0)
+        cand = ok & (s == best[uf])
+        first = jnp.min(jnp.where(m & cand[:, None], jnp.arange(H)[:, None], H), axis=0)
+        return cand & (jnp.arange(H) == first[uf])
     best = jnp.full(NFACES, BIG).at[uf].min(s)
     cand = ok & (s == best[uf])
     # first hit in collection order among ties

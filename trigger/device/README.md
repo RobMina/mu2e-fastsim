@@ -723,6 +723,11 @@ float64. One Xeon Gold 6248 core, 6,000 events per pass, same node:
 (The second number of each pair is from the run with the two trees on swapped cores.) The three scan widths add
 30-55 s of compile at setup. Process memory at these settings is 3.9 GB (float32) / 4.9 GB (float64).
 
+The helix fits pick at most one hit per face (the circle's eight Gauss-Newton steps, its final selection and the ZPhi
+pass of each helicity: `helix._face_best`). On a CPU backend the per-face minima are taken over a dense hit x face
+mask; elsewhere they are taken by scatter-min, which a CPU runs as a serial loop (`helix.FACE_BEST`, `_face_mode`; by
+`jax.default_backend()` at trace time). The selection is the same bit for bit either way.
+
 ### One-call path on a GPU
 
 The one-call path (the GPU default) keeps the number of sequential loop iterations per batch low. With device loops

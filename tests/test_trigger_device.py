@@ -233,6 +233,53 @@ def test_nominal_face_z():
         helix.face_z({"straw": {"midz": mid + 10.0}})
 
 
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_face_best_dense_equals_scatter(precision, monkeypatch):
+    """helix._face_best: the dense hit x face minima (the CPU default) give the scatter-min mask bit for bit, with ties
+    (the first ok hit in collection order wins), hits that are not ok (face indices out of range among them, as padded
+    hits carry), every hit ok or none, single rows and rows under vmap; FACE_BEST None picks by backend."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import helix
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        ft = jnp.float64 if precision == "float64" else jnp.float32
+        rng = np.random.default_rng(7)
+        B, H = 64, 96
+        score = rng.integers(0, 6, (B, H)) * 0.25 + np.where(rng.random((B, H)) < 0.5, 0.0, rng.random((B, H)))
+        ok = rng.random((B, H)) < 0.6
+        ok[0], ok[1] = True, False
+        uf = rng.integers(0, helix.NFACES, (B, H))
+        uf[:, :8] = rng.integers(0, 3, (B, 8))                       # crowded faces: many ties per face
+        uf = np.where(ok | (rng.random((B, H)) < 0.5), uf, rng.choice([-1, helix.NFACES, helix.NFACES + 5], (B, H)))
+        args = (jnp.asarray(score, ft), jnp.asarray(ok), jnp.asarray(uf, jnp.int32))
+        out = {}
+        for mode in ("scatter", "dense"):
+            monkeypatch.setattr(helix, "FACE_BEST", mode)
+            batched = np.asarray(jax.jit(jax.vmap(helix._face_best))(*args))
+            single = np.stack([np.asarray(jax.jit(helix._face_best)(*(a[i] for a in args))) for i in range(4)])
+            out[mode] = (batched, single)
+        assert np.array_equal(out["dense"][0], out["scatter"][0])
+        assert np.array_equal(out["dense"][1], out["scatter"][1])
+        assert np.array_equal(out["scatter"][1], out["scatter"][0][:4])
+        sel = out["dense"][0]
+        assert not (sel & ~ok).any() and not sel[1].any()
+        assert sel.sum() > B * 20                                    # most rows select hits on many faces
+        for b in range(B):                                           # at most one per face, the first of the minima
+            for f in np.unique(uf[b][ok[b]]):
+                i = np.flatnonzero(ok[b] & (uf[b] == f))
+                best = i[np.asarray(args[0][b])[i] == np.asarray(args[0][b])[i].min()][0]
+                assert np.flatnonzero(sel[b] & (uf[b] == f)).tolist() == [best]
+        monkeypatch.setattr(helix, "FACE_BEST", None)
+        assert helix._face_mode() == ("dense" if jax.default_backend() == "cpu" else "scatter")
+        monkeypatch.setattr(helix, "FACE_BEST", "loop")
+        with pytest.raises(ValueError):
+            helix._face_mode()
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+
+
 STATUS_TABLES = """
 # Offline TrackerConditions/data/TrackerStatusTest.txt layout
 TABLE TrkPlaneStatus
