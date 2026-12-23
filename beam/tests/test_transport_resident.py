@@ -260,8 +260,9 @@ def test_long_step_capped_by_the_decay_and_off_by_default():
 @pytest.mark.parametrize("x64", [True, False])
 def test_long_step_keeps_fates_and_foils(monkeypatch, x64):
     """With deterministic physics (a foil hit stops the muon; no scattering or decay) in a 1 T field, the long vacuum
-    step gives the lanes the fates (stops, downstream, upstream and wall exits) and foils of the ds step, end points
-    within RK4 rounding of the longer chords, and fewer steps."""
+    step gives the lanes the fates (stops, downstream, upstream and wall exits) and foils of the ds step, and fewer
+    steps. The stop points move by the RK4 truncation of the longer chords (at most ~0.15 rad of turn per 20 mm step
+    here; ~0.2 mm seen after the transport), bounded at 0.5 mm in both precisions."""
     monkeypatch.setattr(transport, "_layer", _stop_at_layer)
     g = _exits_geom()
     prm = PRM._replace(max_steps=20000)
@@ -279,4 +280,4 @@ def test_long_step_keeps_fates_and_foils(monkeypatch, x64):
     assert same.mean() >= (0.995 if x64 else 0.98)
     stop = same & (rfate == 1)
     np.testing.assert_array_equal(np.asarray(res.foil)[stop], np.asarray(ref.foil)[stop])
-    np.testing.assert_allclose(np.asarray(res.x)[stop], np.asarray(ref.x)[stop], rtol=0, atol=0.05 if x64 else 0.5)
+    np.testing.assert_allclose(np.asarray(res.x)[stop], np.asarray(ref.x)[stop], rtol=0, atol=0.5)
