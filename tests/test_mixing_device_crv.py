@@ -377,11 +377,12 @@ def test_coincidence_cluster_slot_tiers_equal_side_slots(setup):
                                                  "coinc_tier_2_slots", "coinc_tier_2_clusters")}
     assert need["coinc_tier_2_slots"] >= 1 and need["coinc_tier_2_clusters"] >= 1, need
     k2, c2 = need["coinc_tier_2_slots"], need["coinc_tier_2_clusters"]
-    assert k2 >= 2 and c2 >= 2, need                    # both "one below the demand" checks below run
-    for tight in ([2, 8, k2 - 1, 8], [2, 8, 8, c2 - 1]):
-        short = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], tight]))
-        _, errors = run(short.clusters, pulses, timing, short.assets)
-        assert errors["crv_coinc_combinations"], tight
+    # one cluster slot below the demand overflows (event 5's two clusters); these pulses have one hit per (cluster,
+    # layer), so the slot bound is checked at its demand only (test_demand_gives_the_overflow covers slots - 1)
+    assert c2 >= 2, need
+    short = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], [2, 8, 8, c2 - 1]]))
+    _, errors = run(short.clusters, pulses, timing, short.assets)
+    assert errors["crv_coinc_combinations"]
     exact = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], [2, 8, k2, c2]]))
     c, errors = run(exact.clusters, pulses, timing, exact.assets)
     assert not any(errors.values()), errors
