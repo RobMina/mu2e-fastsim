@@ -241,7 +241,7 @@ def load_capacities(path, binomial=None):
 class Route:
     """Row tiers and their compiled device programs for one run configuration (env: fastmc.setup)."""
 
-    def __init__(self, env, tiers, u=4, step_gate="device", finder="host"):
+    def __init__(self, env, tiers, u=4, step_gate="device", finder="host", pipeline=False):
         if not tiers:
             raise ValueError("a resident route needs at least one row tier")
         if step_gate not in STEP_GATES:
@@ -249,6 +249,7 @@ class Route:
         if finder not in FINDERS:
             raise ValueError(f"finder must be one of {FINDERS}, got {finder!r}")
         self.env, self.u, self.step_gate, self.finder = env, int(u), step_gate, finder
+        self.pipeline = bool(pipeline)
         self.tiers = {int(r): json.loads(json.dumps(c)) for r, c in sorted(tiers.items())}
         self._programs, self._assets = {}, None
         # promoted_by / regrown_by: per overflow flag, the groups it moved to the next tier and the top-tier regrowths
@@ -256,7 +257,7 @@ class Route:
                           finder_s=0.0, promoted_by={}, regrown_by={}, cache_hits=0, compile_log=[],
                           demand={}, steps_dropped=0,
                           profile=dict(pack_s=0.0, put_s=0.0, run_s=0.0, get_s=0.0, gather_s=0.0, put_bytes=0,
-                                       get_bytes=0, runs=0), groups_by_tier={})
+                                       get_bytes=0, runs=0), groups_by_tier={}, speculated=0, speculation_used=0)
 
     def gate(self, steps, timing):
         """step_gate "host": the steps device_crv's step gate keeps, plus any with a malformed payload or bar index
@@ -286,14 +287,14 @@ class Route:
         return inside | bad
 
     @classmethod
-    def from_file(cls, env, path=None, binomial=None, step_gate="device", finder="host"):
+    def from_file(cls, env, path=None, binomial=None, step_gate="device", finder="host", pipeline=False):
         rc = env[0]
         path = capacity_file(getattr(rc, "name", DEFAULT_RC)) if path is None else Path(path)
         file_rc, u, tiers = load_capacities(path, binomial)
         name = getattr(rc, "name", None)
         if name is not None and name != file_rc:
             raise ValueError(f"capacity file {path} is for run configuration {file_rc!r}, not {name!r}")
-        return cls(env, tiers, u, step_gate=step_gate, finder=finder)
+        return cls(env, tiers, u, step_gate=step_gate, finder=finder, pipeline=pipeline)
 
     def _caps(self, rows):
         """device_crv capacities of a tier's program: the tier's, with the device finder's options when it is on."""
@@ -351,6 +352,33 @@ class Route:
             self.stats["cache_hits"] += int(hit)
             self.stats["compile_log"].append(dict(rows=rows, prepare_s=t1 - t0, compile_s=t2 - t1, cache_hit=hit))
         return self._programs[rows]
+
+    def _tier_state(self):
+        """The tiers' capacities as a value: a group dispatched ahead is used only if no tier changed since."""
+        return json.dumps(self.tiers, sort_keys=True)
+
+    def _speculate(self, steps, timing, a, b, b0, seed):
+        """pipeline: pack the group of microbunches b0.. (step rows a:b) and dispatch its program without waiting, so
+        the host packs and transfers while the device runs the current group. Its output is used only if the tiers
+        are unchanged when its turn comes (the serial loop's tier, capacities and key: the same outputs); a group
+        that needs a tier above the top one is not dispatched ahead (tier_for would add it after this group's
+        regrowths)."""
+        import jax
+        if b - a > max(self.tiers):
+            return None
+        prof = self.stats["profile"]
+        state = self._tier_state()
+        rows = self.tier_for(b - a)
+        t0 = time.perf_counter()
+        col, tm = self.group(steps, timing, a, b, b0, rows)
+        prof["pack_s"] += time.perf_counter() - t0
+        key = jax.random.fold_in(jax.random.key(seed), b0)
+        _, assets, fn = self.program(rows)
+        t0 = time.perf_counter()
+        out = fn(*jax.device_put((col, tm)), assets, key)
+        prof["put_s"] += time.perf_counter() - t0
+        self.stats["speculated"] += 1
+        return dict(b0=b0, rows=rows, col=col, tm=tm, key=key, out=out, tiers=state)
 
     def tier_for(self, n):
         """The smallest tier holding n step rows; above the top tier, a new tier of NEW_TIER_MARGIN x n rows with
@@ -466,20 +494,39 @@ class Route:
         prof = self.stats["profile"]
         edges = np.searchsorted(ev, np.arange(0, n + u, u))
         parts = []
-        for g, b0 in enumerate(range(0, n, u)):
+        spec = None      # pipeline: the next group, packed and dispatched while this one runs
+        starts = list(range(0, n, u))
+        for g, b0 in enumerate(starts):
             a, b = int(edges[g]), int(edges[g + 1])
-            rows = self.tier_for(b - a)
-            t0 = time.perf_counter()
-            col, tm = self.group(steps, timing, a, b, b0, rows)
-            prof["pack_s"] += time.perf_counter() - t0
-            key = jax.random.fold_in(jax.random.key(seed), b0)
+            pending = None
+            if spec is not None and spec["b0"] == b0 and spec["tiers"] == self._tier_state():
+                rows, col, tm, key, pending = spec["rows"], spec["col"], spec["tm"], spec["key"], spec["out"]
+                self.stats["speculation_used"] += 1
+            else:
+                rows = self.tier_for(b - a)
+                t0 = time.perf_counter()
+                col, tm = self.group(steps, timing, a, b, b0, rows)
+                prof["pack_s"] += time.perf_counter() - t0
+                key = jax.random.fold_in(jax.random.key(seed), b0)
+            spec = None
             regrows = 0
             while True:
                 _, assets, fn = self.program(rows)
                 t0 = time.perf_counter()
-                args = jax.block_until_ready(jax.device_put((col, tm)))
-                t1 = time.perf_counter()
-                out = jax.block_until_ready(fn(*args, assets, key))
+                if pending is not None:          # dispatched ahead (pipeline)
+                    out, pending = pending, None
+                    t1 = t0
+                elif self.pipeline:
+                    args = jax.device_put((col, tm))
+                    t1 = time.perf_counter()
+                    out = fn(*args, assets, key)
+                else:
+                    args = jax.block_until_ready(jax.device_put((col, tm)))
+                    t1 = time.perf_counter()
+                    out = fn(*args, assets, key)
+                if self.pipeline and spec is None and g + 1 < len(starts):
+                    spec = self._speculate(steps, timing, int(edges[g + 1]), int(edges[g + 2]), starts[g + 1], seed)
+                out = jax.block_until_ready(out)
                 t2 = time.perf_counter()
                 p, err, use = jax.device_get(out)
                 t3 = time.perf_counter()
@@ -611,6 +658,8 @@ def _parser():
     ap.add_argument("--finder", choices=FINDERS, default="host",
                     help="coincidence finder: host (default), device (inside each tier's program; exact) or windows "
                          "(device, combinations over time windows: no slot caps; exact)")
+    ap.add_argument("--pipeline", action="store_true",
+                    help="pack and dispatch the next group while the device runs the current one (the same outputs)")
     ap.add_argument("--pool-mode", default="randomReplace")
     ap.add_argument("--no-thermal", action="store_true")
     ap.add_argument("--tracks-per-bunch", type=int, default=8)
@@ -654,7 +703,7 @@ def main(argv=None):
     file_rc, u, tiers = load_capacities(path, a.binomial)
     if file_rc != a.rc:
         raise SystemExit(f"capacity file {path} is for run configuration {file_rc!r}, not {a.rc!r}")
-    route = Route(env, tiers, u, step_gate=a.step_gate, finder=a.finder)
+    route = Route(env, tiers, u, step_gate=a.step_gate, finder=a.finder, pipeline=a.pipeline)
     t_setup = time.perf_counter() - t0
     rng = np.random.default_rng(a.seed)                 # fastmc.main's draws, in the same order
     law = FM.StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
@@ -687,6 +736,7 @@ def main(argv=None):
                approximations=dataclasses.asdict(approx), seed=a.seed,
                compile_cache=compile_cache.describe(),   # also a cache set by JAX_COMPILATION_CACHE_DIR
                capacities=str(path), u=u, step_gate=a.step_gate, **({"finder": a.finder} if a.finder != "host" else {}),
+               **({"pipeline": True} if a.pipeline else {}),
                binomial=sorted({c.get("binomial", "jax") for c in route.tiers.values()}),
                steps=n_steps, steps_per_bunch=n_steps / a.bunches,
                intensity_law="empirical" if law.empirical is not None else "lognormal",
