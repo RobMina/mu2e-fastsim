@@ -16,8 +16,8 @@ TRIGGER_DEVICE_KALFIT=1 fits the KalSeeds on the device (LoopHelixFit port, kink
 TRIGGER_DEVICE_DELTAFINDER=1 runs the TrigFlagPH DeltaFinder port (off by default); TRIGGER_DEVICE_TZ=1 the
 TZClusterFinder port and TRIGGER_DEVICE_APR_HELIX=1 the exact AgnosticHelixFinder port (with TZ and DeltaFinder; needed
 for menus that set the Run 1A finder options).
-`step(data, tc_median="exact")` (the timer's `--approx tc_median=exact`) selects the approximation tc_median
-(timecluster.MEDIAN; default p2, the stock estimator) before the first compile.
+`step(data, tc_median="exact", mva="fast", strict_float="f32", tc_slots="32x12", tc_loops="bulk")` (the timer's `--approx NAME=LEVEL`)
+selects approximation levels (trigger/device/approx.py; defaults: the stock behaviour) before the first compile.
 `load(N)` reads the first N events' digis into host memory and packs them into dense event blocks (not timed).
 `load(N, seed=S)` (the timer's `--fresh-inputs`, called before every pass) takes the disjoint slice of events
 [S x N, (S + 1) x N) of the dumps read in order, so each seed gets its own events; it raises if the dumps hold fewer
@@ -39,7 +39,7 @@ from pathlib import Path
 import jax
 import numpy as np
 
-from . import chain as chainmod, menu, response, run, timecluster
+from . import approx, chain as chainmod, menu, response, run, timecluster
 
 
 _CHAINS = {}
@@ -183,7 +183,7 @@ def _tiered(pool, hmin):
 
 
 _WARM = set()
-_STEPPED = [False]     # a step ran: the chain is traced with timecluster.MEDIAN
+_STEPPED = [False]     # a step ran: the chain is traced with the approximation levels (approx.current())
 
 
 def _warmup(ch, blocks):
@@ -221,22 +221,32 @@ def _warmup(ch, blocks):
         h *= 2
 
 
-def _set_median(level):
-    """timecluster.MEDIAN before the first compile; a different level after it is refused (the jitted stages keep
-    the median they were traced with)."""
-    if level not in ("p2", "exact"):
-        raise ValueError(f"tc_median must be 'p2' or 'exact', not {level!r}")
-    if level == timecluster.MEDIAN:
+def _set_approx(levels):
+    """The approximation levels (trigger/device/approx.py) before the first compile; a different level after it is
+    refused (the jitted stages keep the levels they were traced with). Levels left None keep their default."""
+    want = {**approx.DEFAULTS, **{k: v for k, v in levels.items() if v is not None}}
+    approx.check(want)
+    now = approx.current()
+    if want == now:
         return
     if _WARM or _STEPPED[0]:
-        raise ValueError(f"tc_median={level!r} after the chain compiled with {timecluster.MEDIAN!r}: "
-                         "start a new process")
-    timecluster.MEDIAN = level
+        diff = {k: v for k, v in want.items() if now[k] != v}
+        raise ValueError(f"approximation levels {diff} after the chain compiled with {now}: start a new process")
+    approx.apply(**want)
 
 
-def step(data, tc_median=None):
+def _set_median(level):
+    """tc_median alone (as _set_approx)."""
+    if level not in ("p2", "exact"):
+        raise ValueError(f"tc_median must be 'p2' or 'exact', not {level!r}")
+    _set_approx({"tc_median": level})
+
+
+def step(data, tc_median=None, mva=None, strict_float=None, tc_slots=None, tc_loops=None):
     ch, blocks = data
-    _set_median(tc_median or "p2")               # the timer passes tc_median only for a level other than the default
+    # the timer passes an approximation's keyword only for a level other than its default (trigger/approximations.py)
+    _set_approx({"tc_median": tc_median, "mva": mva, "strict_float": strict_float, "tc_slots": tc_slots,
+                 "tc_loops": tc_loops})
     _STEPPED[0] = True
     _warmup(ch, blocks)
     out = []
