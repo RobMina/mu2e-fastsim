@@ -55,19 +55,9 @@ def supported(finder, timing):
     return None
 
 
-def _pad_size(n, lo=1024):
-    """Padded row count for n rows: the smallest of 2^k x (1, 1.25, 1.5, 1.75) that holds n (at least lo, a power of
-    two). Quarter-octave steps pad by at most 25 % (a power of two by up to 100 %) for four compiled shapes per
-    octave; the results do not depend on the padding."""
+def _pow2(n, lo=1024):
     n = max(int(n), lo)
-    b = 1 << (n - 1).bit_length()
-    if b <= lo:
-        return b
-    h = b >> 1
-    for q in (5, 6, 7):
-        if (h >> 2) * q >= n:
-            return (h >> 2) * q
-    return b
+    return 1 << (n - 1).bit_length()
 
 
 def _pdtr(kk, mu):
@@ -376,8 +366,8 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
         if group.shape != (nsec,) or np.any(group[group] != group):
             raise ValueError("group must map every sector to a representative sector of its group")
     layer = np.asarray(layer, np.int64)
-    M = _pad_size(m)
-    NT = _pad_size(n_tracks + 1)
+    M = _pow2(m)
+    NT = _pow2(n_tracks + 1, 1024)
 
     def pad(x, fill=0, dtype=None):
         x = np.asarray(x) if dtype is None else np.asarray(x, dtype)

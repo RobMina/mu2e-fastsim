@@ -186,11 +186,3 @@ def test_window_capacity_retry_and_host_fallback(monkeypatch, counters):
     with pytest.raises(PJ.CapacityError):
         V.p_miss(**d, backend="jax")
     np.testing.assert_array_equal(V.p_miss(**d, backend="auto")[0], V.p_miss(**d, backend="numpy")[0])
-
-
-def test_pad_sizes_are_quarter_octaves():
-    """Rows and tracks pad to the smallest 2^k x (1, 1.25, 1.5, 1.75) that holds them (at least 1024): at most 25 %."""
-    sizes = [PJ._pad_size(n) for n in range(1, 70_000, 37)]
-    assert all(s >= max(n, 1024) and s <= 1.25 * max(n, 1024) for n, s in zip(range(1, 70_000, 37), sizes))
-    assert {PJ._pad_size(n) for n in (1025, 1280, 1281, 1536, 1537, 1792, 1793)} == {1280, 1536, 1792, 2048}
-    assert PJ._pad_size(1) == 1024 and PJ._pad_size(2 ** 20) == 2 ** 20 and PJ._pad_size(2 ** 20 + 1) == 1310720
