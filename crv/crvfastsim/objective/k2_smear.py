@@ -474,6 +474,7 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
         star = np.full(nQ, -1, np.int64)
         star[nr] = ks
         qs, ts, jqs, jts, hs = node_values(star[nr], nr, D_fix)
+        hs = hs & (qs > Q_FLOOR)                                   # a dark star would lift the product's q
         sq, st, sjq, sjt, sh = (np.zeros((nQ,) + a.shape[1:], a.dtype) for a in (qs, ts, jqs, jts, hs))
         sq[nr], st[nr], sjq[nr], sjt[nr], sh[nr] = qs, ts, jqs, jts, hs
         # the product grid of each near pair (B points x A points)

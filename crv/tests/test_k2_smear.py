@@ -411,12 +411,12 @@ def test_far_rows_equal_the_brute_force_offset_average(geom, dtype, se, sigma):
 def test_rows_without_light_are_dropped(geom, dtype):
     """A chord with no light (the forward floors log PE at log tiny of its dtype and still flags the row, as
     ChordForward does) gives no row: in float64 its exp(-log PE) would overflow the censored row's variance."""
-    lines = _lines(geom, 10, seed=5, slope=0.25, end_frac=0.0, x_frac=0.5, min_slope=0.05)
+    lines = _lines(geom, 10, seed=5, slope=0.25, end_frac=0.5, x_frac=0.5, min_slope=0.05)
     p, d, chord_fn = _context(geom, lines, dtype)
     sm = SM.Smear(3.0, edge_sigma_mm=0.5)
     pl = SM.plan(p, d, geom, sm, ["EX"])["EX"]
     base = _synthetic_forward(dtype=dtype)
-    dark = float(np.log(np.finfo(np.float64).tiny))
+    dark = float(np.log(np.finfo(dtype).tiny))                # the forward's own floor
 
     def forward(bars, loc):
         q, t, J, hv = base(bars, loc)
@@ -424,6 +424,7 @@ def test_rows_without_light_are_dropped(geom, dtype):
         q[::2] = dark                                       # every other chord without light, still flagged
         return q, t, J, hv
     r = _rows(pl, TH0, chord_fn, forward, sm)
+    assert r["near"].any() and (~r["near"]).any()
     assert len(r["q"]) > 0 and np.all(r["q"] > SM.Q_FLOOR)
     _, Lam = _local(r)
     assert np.all(np.isfinite(Lam))
@@ -654,7 +655,10 @@ def test_small_sigma_matches_the_exact_rows(setup):
     sm = _partial(s, lines, "float64", SM.Smear(1.0))
     assert ex["n_crossings"] == sm["n_crossings"] == 12
     gi = {n: i for i, n in enumerate(ex["names"])}
-    # (not the threshold: these chords are all far above it, so its information is zero in both, about 1e-35)
     for name in ("log_sigma_log_pe", "excess_noise", "log_sigma_time", "walk", "EX0.log_atten", "EX0.log_speed"):
         j = gi[name]
         np.testing.assert_allclose(sm["H_gg"][j, j], ex["H_gg"][j, j], rtol=5e-2, err_msg=name)
+    # these chords are all far above the threshold: its information is zero in both (about 1e-35), not a ratio
+    j, top = gi["EX.log_threshold"], np.abs(np.diag(ex["H_gg"])).max()
+    assert sm["H_gg"][j, j] < 1e-12 * top and ex["H_gg"][j, j] < 1e-12 * top
+
