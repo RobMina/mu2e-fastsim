@@ -76,7 +76,8 @@ class Smear:
     min_weight: float = 1e-4      # (line, bar) pairs whose Gaussian mass of crossing offsets is below this are dropped
     edge_sigma_mm: float = 0.5    # Gaussian width of each bar's edges, independent per bar (floor on their
     #                               sharpness; user decision 2026-12-23); 0 = exact geometry
-    ramp_points: int = 12         # Gauss-Legendre points per panel of a partly-inside strip
+    ramp_points: int = 16         # Gauss-Legendre points per panel of a partly-inside strip (a chord wider than
+    #                               the bar, reached in the Gaussian tail: 12 -> 2e-2 of an entry, 16 -> 5e-3)
 
     def __post_init__(self):
         if not self.sigma_mm > 0:
