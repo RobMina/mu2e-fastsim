@@ -662,3 +662,59 @@ def test_small_sigma_matches_the_exact_rows(setup):
     j, top = gi["EX.log_threshold"], np.abs(np.diag(ex["H_gg"])).max()
     assert sm["H_gg"][j, j] < 1e-12 * top and ex["H_gg"][j, j] < 1e-12 * top
 
+
+def test_zz_diag_exact_edges(geom):
+    """TEMPORARY diagnostic (to be reverted): exact-edge (se = 0) far rows vs the brute force, with each side refined,
+    and both at a tiny edge smoothing. Always fails, printing the numbers."""
+    lines = _lines(geom, 10, seed=5, slope=0.25, end_frac=0.0, x_frac=0.5, min_slope=0.05)
+    p, d, chord_fn = _context(geom, lines)
+    out = []
+
+    def ev(sm, fwd):
+        pl = SM.plan(p, d, geom, sm, ["EX"])["EX"]
+        r = _rows(pl, TH0, chord_fn, fwd, sm)
+        keys, Lam = _local(r)
+        return r, keys, Lam
+
+    def brute(r, pairs, se, n_log, n_mid):
+        loc, _ = chord_fn(TH0, r["line"][pairs], r["bar"][pairs])
+        fwd = _synthetic_forward(se)
+        L = [_brute_information(lc, 24.0, se, False, fwd, n_log, n_mid) for lc in loc]
+        return L
+
+    def err(La, Lb):
+        d_ = np.sqrt(np.maximum(np.einsum("kii->ki", La), np.einsum("kii->ki", Lb)).clip(0, None))
+        sc = d_[:, :, None] * d_[:, None, :] + 1e-12 * max(d_.max() ** 2, 1e-300)
+        return np.abs(La - Lb) / sc
+
+    f0 = _synthetic_forward()
+    r, keys, E = ev(SM.Smear(24.0, edge_sigma_mm=0.0), f0)
+    pairs = np.unique(keys // 4)
+    B = brute(r, pairs, 0.0, 2000, 400)
+    Bf = brute(r, pairs, 0.0, 8000, 1600)
+    _, k2, E2 = ev(SM.Smear(24.0, edge_sigma_mm=0.0, ramp_points=32, threshold_panels=8, across_cells=32), f0)
+    _, k3, Es = ev(SM.Smear(24.0, edge_sigma_mm=0.02), f0)
+    Bs = brute(r, pairs, 0.02, 2000, 400)
+
+    def stack(L):
+        return np.concatenate([Lb[0][Lb[1]] for Lb in L])
+    Bm, Bfm, Bsm = stack(B), stack(Bf), stack(Bs)
+    out.append(f"keys equal: refined {np.array_equal(keys, k2)} soft {np.array_equal(keys, k3)}")
+    for name, a, b in (("E-B", E, Bm), ("B-Bfine", Bm, Bfm), ("E-Efine", E, E2), ("Efine-Bfine", E2, Bfm),
+                       ("Esoft-Bsoft", Es, Bsm), ("E-Esoft", E, Es), ("B-Bsoft", Bm, Bsm)):
+        if a.shape != b.shape:
+            out.append(f"{name}: shapes {a.shape} {b.shape}")
+            continue
+        e = err(a, b)
+        i = np.unravel_index(e.argmax(), e.shape)
+        out.append(f"{name}: max {e.max():.4g} at {i}; diag a {a[i[0], i[1], i[1]]:.6g} b {b[i[0], i[1], i[1]]:.6g}")
+    i = np.unravel_index(err(E, Bm).argmax(), E.shape)
+    pq = keys[i[0]] // 4
+    out.append(f"worst pair {pq}: X {r['X'][pq]} E {r['E'][pq]} sipm {keys[i[0]] % 4}")
+    for c in (1, 4):
+        rel = (np.einsum("kii->ki", E)[:, c] - np.einsum("kii->ki", Bm)[:, c]) / np.einsum("kii->ki", Bm)[:, c]
+        out.append(f"col {c} rel diag E/B - 1: " + " ".join(f"{x:+.4f}" for x in rel))
+        relf = (np.einsum("kii->ki", E2)[:, c] - np.einsum("kii->ki", Bfm)[:, c]) / np.einsum("kii->ki", Bfm)[:, c]
+        out.append(f"col {c} rel diag Efine/Bfine - 1: " + " ".join(f"{x:+.4f}" for x in relf))
+    out.append("rw per pair: " + " ".join(f"{abs(x):.3f}" for x in r["E"][pairs, 0]))
+    pytest.fail("\n".join(out))
