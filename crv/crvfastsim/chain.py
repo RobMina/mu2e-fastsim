@@ -305,10 +305,15 @@ def reco_chunks(n_events, backend=None):
     the host and the "device" are the same core, so the pipeline overlaps nothing, and every chunk pads its pulse fit
     and each coincidence tier to the tier's fixed batch (8192 groups for H32): a 7-chunk W5 shard ran ~28 mostly
     empty launches per tier. The clusters do not depend on the chunking (test_chain_chunk_invariance_exact_outputs_and_
-    member_links). backend: the JAX default backend (looked up when None)."""
+    member_links). backend: the JAX default backend (looked up when None; without JAX the accelerator count, which
+    the NumPy reco path takes as before)."""
     if backend is None:
-        import jax
-        backend = jax.default_backend()
+        try:
+            import jax
+        except ImportError:
+            backend = None
+        else:
+            backend = jax.default_backend()
     if backend == "cpu":
         return 1
     return max(1, min(8, n_events // 1000))
