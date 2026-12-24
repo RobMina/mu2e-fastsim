@@ -227,13 +227,13 @@ def test_soft_overlap_is_the_edge_average(se):
 @pytest.mark.parametrize("se", [0.0, 0.5])
 def test_ramp_points_cover_the_cells(se):
     sm = SM.Smear(24.0, edge_sigma_mm=se)
-    two_r = np.array([4.0, 4.0, 4.0, 0.5])
-    xc = np.array([0.5, 1.5, 3.5, 0.25])
-    h = np.array([1.0, 1.0, 1.0, 0.5])
+    two_r = np.array([4.0, 4.0, 4.0, 0.5, 4.0])
+    xc = np.array([0.5, 1.5, 3.5, 0.25, 2.0])
+    h = np.array([1.0, 1.0, 1.0, 0.5, 1.0])
     touch = xc - 0.5 * h <= 1e-9
     q = np.log(R0 * np.clip(xc, 0, two_r) / two_r)
     x, dx = SM.ramp_points(xc, h, two_r, touch, q, q - 0.2, sm, LOG_THR)
-    assert x.shape == (4, SM.ramp_panels(sm) * sm.ramp_points) and np.all(dx >= 0)
+    assert x.shape == (len(xc), SM.ramp_panels(sm) * sm.ramp_points) and np.all(dx >= 0)
     lo = np.where(touch, -4 * se if se > 0 else 0.0, xc - 0.5 * h)
     assert np.all(x >= lo[:, None] - 1e-12) and np.all(x <= (xc + 0.5 * h)[:, None] + 1e-12)
     span = dx.sum(1)
@@ -243,6 +243,10 @@ def test_ramp_points_cover_the_cells(se):
     # points below the brightest SiPM's threshold crossing (the information peaks there)
     x_thr = np.clip(xc, 0, two_r) * np.exp(LOG_THR - q)
     assert np.all((x < x_thr[:, None]).any(1)[touch])
+    if se > 0:
+        # the smoothed saturation's start (2 r - 4 se = 2 inside the last cell, [1.5, 2.5]) is a panel break
+        brk = two_r[-1] - 4 * se
+        assert ((x[-1] < brk) & (dx[-1] > 0)).any() and ((x[-1] > brk) & (dx[-1] > 0)).any()
 
 
 def test_plan_reaches_neighbouring_bars(geom):
@@ -337,8 +341,8 @@ def _grid(H, r, se, lo, hi, n_log, n_mid):
 
 def _brute_information(lc, sigma, se, along, fwd, n_log, n_mid, chunk=1 << 15):
     """Information per SiPM [4, K_LOC, K_LOC] of one (line, bar) pair with chord inputs ``lc`` [9], averaged by brute
-    force over the line's offset: the exact rows (``fwd``) on a fine trapezoid grid of the offset across the bar (and
-    along it for ``along``), Gaussian weights. Also which SiPMs had rows."""
+    force over the line's offset: the exact rows (``fwd``) on the fine Gauss-Legendre grid of ``_grid`` across the bar
+    (and along it for ``along``), Gaussian weights. Also which SiPMs had rows."""
     axes = (0, 1) if along else (0,)
     grids = []
     for ax in axes:
@@ -475,6 +479,26 @@ def test_chord_wider_than_the_bar(geom, dtype, se):
 
 WIDE_LINES = {}
 NEAR_LINES = {}
+NEAR_ONE = {}
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_near_end_product_one_line(geom, dtype):
+    """The per-PR check of the near-end product grid (B x A points less the star; the full near-end comparison runs
+    in the slow tier): one line ending just inside bar 3, 0.5 mm edges, against the 2D brute-force average."""
+    if "l" not in NEAR_ONE:
+        c = geom.center[3]
+        y = c[1]
+        sx, sz = np.array([0.25]), np.array([0.2])
+        NEAR_ONE["l"] = dict(x0=HALF_LENGTH - 10.0 - sx * y - K.DET_X_OFFSET, z0=c[2] + 5.0 - sz * y,
+                             t0=np.array([90.0]), sx=sx, sz=sz)
+
+    def select(r, keys):
+        pairs = np.unique(keys // 4)
+        pairs = pairs[r["bar"][pairs] == 3]
+        assert len(pairs) == 1 and r["near"][pairs].all()
+        return pairs
+    _compare_with_brute(geom, NEAR_ONE["l"], 24.0, 0.5, dtype, select, True, 96, 64, 2e-2)
 
 
 @pytest.mark.slow
