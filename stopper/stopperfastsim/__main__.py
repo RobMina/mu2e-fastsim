@@ -110,7 +110,7 @@ def cmd_stops(a):
                    yaw_deg=pose.yaw_deg, y_mm=a.y, x_mm=a.x, z_first_straw_plane_mm=z_face, centre_mm=list(stack.pose.centre),
                    min_ke_mev=a.min_ke, step_mm=a.step, pad_mm=a.pad, seed=a.seed, wall_seconds=time.perf_counter() - t_start,
                    s1_muons_per_second=total["preselected"] / max(total["seconds"]["s1"], 1e-9))
-    if a.stops_out and len(stops):
+    if a.stops_out:                                   # written even when empty, for the steps that read it
         stops.to_parquet(a.stops_out)
     with open(a.out, "w") as f:
         json.dump(summary, f, indent=1, default=float)

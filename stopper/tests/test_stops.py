@@ -110,6 +110,7 @@ def test_stop_points_keys_charge_and_stop_time(monkeypatch):
 
     monkeypatch.setattr(S.trk_steps, "to_plane", to_plane)
     monkeypatch.setattr(S.trk_steps, "plane_y", lambda geom: y_plane)
+    monkeypatch.setattr(S, "straw_box", lambda geom: (np.full(3, -1e9), np.full(3, 1e9)))
     real_range_out, seen = S.range_out, {}
 
     def range_out(*a, **kw):                                          # the real one, keeping its path per stop
@@ -196,3 +197,14 @@ def test_s0_s2_smoke():
     if len(stops):
         assert set(stops.material) <= {G.AL6061, G.SCINT}
         assert np.all(stack.locate(stops[["x", "y", "z"]].to_numpy()) == stops.box.to_numpy())
+
+
+def test_plane_margin_widens_to_hold_the_stopper_and_refuses_one_below_the_straws():
+    s = T.toy()                                             # centred at the origin, upright: |x| <= 750, |y| <= 250
+    lo, hi = s.global_bbox(1.0)
+    default = S.trk_steps.FOOTPRINT_MARGIN + 1000.0
+    assert S.plane_margin(s, (lo - 10.0, hi + 10.0), 1000.0) == default
+    far = (np.array([5000.0, lo[1] - 10.0, -100.0]), np.array([6000.0, hi[1], 100.0]))
+    assert S.plane_margin(s, far, 0.0) == pytest.approx(max(S.trk_steps.FOOTPRINT_MARGIN, 5000.0 - lo[0] + 1.0))
+    with pytest.raises(ValueError, match="below the straws"):
+        S.plane_margin(s, (np.array([-1e4, lo[1] + 10.0, -1e4]), np.array([1e4, 1e4, 1e4])), 1000.0)

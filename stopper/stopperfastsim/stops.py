@@ -33,7 +33,7 @@ from mu2efastsim.tables import KEY, all_primary_muons
 from trkfastsim.sim import steps as trk_steps
 
 C_MM_NS = 299.792458
-MIN_KE_MEV = 0.0          # CRY kinetic-energy cut for the stopper study (Q1: no cut)
+MIN_KE_MEV = 0.0          # CRY kinetic-energy cut for the stopper study (no cut)
 STEP_MM = 2.0             # step_transport step inside the stopper (keep it below the thinnest air gap between layers)
 PAD_MM = 1000.0           # pre-selection: straight line from the vertex within this of the stopper box
 SNAP_MM = 5.0             # largest move back along the track to put a stop point into the box it left
@@ -122,6 +122,27 @@ def range_out(sw, o, d, p, rng, step_mm=STEP_MM):
     return s[k], pos[k], box[k], dist[s[k]], int((~k).sum())
 
 
+def straw_box(geom):
+    """(lo, hi) [3] of the straw panels' boxes (Mu2e frame): the footprint to_plane's near-tracker cut measures from."""
+    from trkfastsim import crossings
+    lo, hi = crossings.panel_boxes(geom)
+    return lo.min(0), hi.max(0)
+
+
+def plane_margin(stack, box, pad=PAD_MM):
+    """near_margin for to_plane: FOOTPRINT_MARGIN + pad, widened until the straws' x-z footprint (box = straw_box)
+    plus the margin holds the stopper's box. to_plane keeps only lines that pass within the margin of the footprint
+    between its plane and the straws' bottom, so a muon through any part of the stopper is then carried. ValueError
+    for a stopper reaching below the straws' bottom (lines there are not carried)."""
+    lo, hi = (np.asarray(b, float) for b in box)
+    slo, shi = stack.global_bbox(1.0)
+    if slo[1] < lo[1]:
+        raise ValueError(f"stopper bottom (y = {slo[1]:.0f} mm) below the straws' bottom (y = {lo[1]:.0f} mm): "
+                         "to_plane does not carry muons there")
+    need = max(lo[0] - slo[0], shi[0] - hi[0], lo[2] - slo[2], shi[2] - hi[2], 0.0)
+    return max(trk_steps.FOOTPRINT_MARGIN + pad, need + 1.0)
+
+
 def stop_points(gen, stack, geom, world, rng, step_mm=STEP_MM, pad=PAD_MM, sliced_msc=True, sw=None):
     """S1. gen: CRY gen table (one row per particle). Returns (stops DataFrame, counts dict).
 
@@ -141,7 +162,7 @@ def stop_points(gen, stack, geom, world, rng, step_mm=STEP_MM, pad=PAD_MM, slice
     if stack.global_bbox()[1][1] >= y_pl:
         raise ValueError(f"stopper top above the stage C plane (y = {y_pl:.0f} mm): not supported")
     mu, o, d, p, L, alive = trk_steps.to_plane(sub, geom, rng, world, sliced_msc=sliced_msc,
-                                               near_margin=trk_steps.FOOTPRINT_MARGIN + pad, history=True)
+                                               near_margin=plane_margin(stack, straw_box(geom), pad), history=True)
     t_world = (trk_steps.to_plane.last_history or {}).get("t_world", np.full(len(L), np.nan))
     mu = mu.reset_index(drop=True)
     mu["mukey"] = sub["mukey"].to_numpy()          # keys of the full event (to_plane renumbers within the subset)
@@ -155,7 +176,8 @@ def stop_points(gen, stack, geom, world, rng, step_mm=STEP_MM, pad=PAD_MM, slice
     if not len(a):
         return pd.DataFrame(), {**counts, "stopped": 0, "stopped_air": 0}
     o_in = o[a] + d[a] * tin[a, None]
-    p_in = htr._p_after(p[a], eloss.dedx_restricted(materials.AIR, np.maximum(p[a], 1.0), 1e9) * tin[a])
+    p_in = htr._p_after(p[a], eloss.dedx_restricted(materials.AIR, np.maximum(p[a], 1.0), 1e9,
+                                                    corrections=MUC.flag()) * tin[a])
     live = p_in > 1.0
     a, o_in, p_in = a[live], o_in[live], p_in[live]
     s, pos, box, dist, n_air = range_out(sw, o_in, d[a], p_in, rng, step_mm)
