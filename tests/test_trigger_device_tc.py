@@ -491,6 +491,62 @@ def test_tc_loops_levels(precision, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 @pytest.mark.pr_params("float64")
+def test_tc_loops_once_lanes(precision, tmp_path, monkeypatch):
+    """With LOOPS "once" (approximation tc_loops) the backend default runs every gathered cluster in one vmapped step,
+    on a CPU too (stock and bulk keep one cluster per step there). In the pairs and compact paths one cluster per step
+    and all at once give the same clusters: validity, the same hits in the same order, nsh and calo bit for bit, t0 /
+    t0err / position to the bulk sums' float rounding; also with tc_median=exact and tc_sums=tree (no per-cluster loop
+    left)."""
+    jax = pytest.importorskip("jax")
+    from trigger.device import timecluster as TC
+    _, dnets = _nets(tmp_path)
+    m = {**TCF, "MinKeepHitMVA": 0.45, "MinAddHitMVA": 0.55}
+    ft = np.float64 if precision == "float64" else np.float32
+    evs = _events()
+    ph, cl = _arrays(evs, ft)
+    ss = [{**TC.settings(m, pitch=p), "order": True} for p in PITCHES]
+    jax.config.update("jax_enable_x64", precision == "float64")
+    E = len(evs)
+    cl = _cl_pack(cl)
+    K = 16 * E
+    monkeypatch.setattr(TC, "LOOPS", "once")
+    ncand = sum(int(np.asarray(jax.jit(lambda p, c, s=s: TC.candidates(p, s, _cl_unpack(c)))(ph, cl)[2]).sum())
+                for s in ss)
+    assert 0 < ncand <= K, ncand                     # the pairs branch (not the full fallback) runs
+    for med, sums in (("p2", "stock"), ("exact", "tree")):
+        monkeypatch.setattr(TC, "MEDIAN", med)
+        monkeypatch.setattr(TC, "SUMS", sums)
+        res = {}
+        for lanes in (1, None):
+            monkeypatch.setattr(TC, "LANES", lanes)
+            pairs = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi_pairs(p, ss, dnets[0], K,
+                                                                                     _cl_unpack(c), dnets[1]))(ph, cl))
+            cand = jax.jit(lambda p, c: TC.candidates(p, ss[0], _cl_unpack(c)))(ph, cl)
+            comp = jax.device_get(jax.jit(lambda c_: TC.refine_pairs(*c_, ss[0], dnets[0], E * 4, dnets[1]))(cand))
+            res[lanes] = pairs + [comp]
+        nvalid = 0
+        for a, b in zip(res[1], res[None]):
+            assert a.keys() == b.keys()
+            for k in ("valid", "nsh", "calo", "members", "order", "overflow"):
+                x, y = np.asarray(a[k]), np.asarray(b[k])
+                assert x.dtype == y.dtype and x.shape == y.shape and x.tobytes() == y.tobytes(), (med, sums, k)
+            for k in ("t0", "t0err", "pos"):
+                assert np.asarray(a[k]).dtype == np.asarray(b[k]).dtype, (med, sums, k)
+            for e in range(E):
+                _close(_unpack(a, e, TC.ORDER_NONE), _unpack(b, e, TC.ORDER_NONE))
+            nvalid += int(np.asarray(a["valid"]).sum())
+        assert nvalid >= 12, (med, sums, nvalid)
+    monkeypatch.setattr(TC, "LANES", None)
+    cpu = jax.default_backend() == "cpu"
+    for lv, want in (("stock", 1 if cpu else 7), ("bulk", 1 if cpu else 7), ("once", 7)):
+        monkeypatch.setattr(TC, "LOOPS", lv)
+        assert TC._lanes(7) == want, lv
+    monkeypatch.setattr(TC, "LANES", 2)
+    assert TC._lanes(7) == 2                         # LANES set wins over the level
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.pr_params("float64")
 def test_tc_median_exact_level(precision, tmp_path, monkeypatch):
     """MEDIAN = "exact" (approximation tc_median): the exact median is traced only at that level (the default, p2,
     never calls it); the full, pairs and compact paths give the same valid clusters as each other; most of the

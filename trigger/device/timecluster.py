@@ -31,9 +31,10 @@ per event in `overflow` (never dropped silently): 1 more bins >= Ymin than NCAND
 it so on the device; a float64 jit argument is rounded to float32 when x64 is off).
 
 The pair paths (time_clusters_multi_pairs, refine_pairs) run the gathered clusters one after the other on a CPU, so
-each cluster's loops run its own iteration counts, and all at once (vmapped) on a GPU (`LANES`, `_lanes`); refine
-evaluates the MVA on the members, REFINE_CAP rows at a time; the P^2 median and clusterMean loops take UNROLL
-samples per iteration (`_unroll`: 1 on a CPU, 4 elsewhere). Neither changes a value.
+each cluster's loops run its own iteration counts, and all at once (vmapped) on a GPU, and on a CPU with tc_loops=once
+(`LANES`, `_lanes`); refine evaluates the MVA on the members, REFINE_CAP rows at a time; the P^2 median and
+clusterMean loops take UNROLL samples per iteration (`_unroll`: 1 on a CPU, 4 elsewhere). Neither changes a value
+(with tc_loops bulk / once the bulk sums may move in their last bits, as between the paths).
 
 Approximation tc_median (W8, off by default): `MEDIAN = "exact"` takes each cluster's starting t0 and position from
 the lower weighted median of the members (a sort, `_wmed`) in place of boost's P^2 estimate; "p2" (the default) is
@@ -841,10 +842,15 @@ def _lanes(n):
     cluster, and a GPU runs the clusters side by side instead of n sequential steps of small kernels). The backend is
     jax.default_backend() at trace time: a jit placed on another device gets that backend's lane count (same results,
     other speed). All n lanes means memory in n x hits (a vmapped lax.cond runs both branches); n is the pair capacity
-    K, E x producers per group on the default path, 8 times that with calo-seeded clusters."""
+    K, E x producers per group on the default path, 8 times that with calo-seeded clusters.
+    With LOOPS "once" (approximation tc_loops) a CPU backend takes all n too: the prefilter, refinement and recovery
+    are one bulk pass each, so a cluster's only loops left are the P^2 median and the clusterMean sums (none with
+    tc_median=exact and tc_sums=tree), and one vectorised step over every cluster replaces n sequential steps."""
     if LANES is not None:
         return max(1, int(LANES))
-    return 1 if jax.default_backend() == "cpu" else max(1, n)
+    if jax.default_backend() != "cpu" or _loops() == "once":
+        return max(1, n)
+    return 1
 
 
 def _unroll():

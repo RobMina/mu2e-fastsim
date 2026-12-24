@@ -774,7 +774,8 @@ Device loops on and off give the same decisions on the GPU, bit for bit, and the
 paths in each dtype.
 
 The exact TimeClusterFinder port runs each gathered cluster's loops (P^2 median, MVA refinement, recovery) with its
-own iteration counts. On a CPU the gathered clusters run one after the other; on a GPU they run side by side, in one
+own iteration counts. On a CPU the gathered clusters run one after the other (side by side with the approximation
+tc_loops=once, whose prefilter, refinement and recovery are one pass each); on a GPU they run side by side, in one
 vmapped step (`timecluster.LANES` / `_lanes`; one after the other there is a sequential scan of K steps of small
 kernels, K the pair capacity: 2 x batch for the two TimeClusterFinder producers). Same job, NVIDIA A100-SXM4-80GB, 13,000 fresh events per pass, batch 1024, median of 3 runs:
 
