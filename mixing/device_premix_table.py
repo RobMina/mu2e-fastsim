@@ -20,6 +20,13 @@ the same pool. A shared pool repeats each background event over the whole produc
     python3 -m mixing.device_premix_table build CONFIG.json OUT.npz [--shifts S1,S2,...]
 
 CONFIG.json is a `mixing.device_bench` configuration whose capacity file has a premix block (its `out` is not used).
+
+A saved signal library (premix signal "library", `premix_library`) works the same way: `obtain_library` loads it if
+the path exists, else builds it (device_premix.build_library: every signal frame's primary digitised alone) and saves
+it there. It depends on the library seed (the pool's), the signal pool (event IDs and every collection's rows, by
+content), the signal frames' mc_pbtime and event length, the tracker conditions, the tracker float, and the build's
+tracker capacities and batch size; its key holds all of them and refuses to load on any difference. Loading it skips
+the build (minutes on one CPU core); the arrays are the ones the build makes.
 """
 import argparse
 import dataclasses
@@ -35,6 +42,7 @@ from hepsimlib.library.hashing import content_hash, digest
 from .device_reuse_table import SHIFT_TOLERANCE, conditions_digest
 
 VERSION = 3                     # bump when the pool's content, layout or key changes
+LIBRARY_VERSION = 1             # bump when the signal library's content, layout or key changes
 SCALARS = ("shifts", "events_per_shift", "length", "margin", "pairs", "reco_pbtime")
 
 
@@ -110,6 +118,48 @@ def table_key(c, crv, capacity, data, law, layout, seed):
             "setup": digest(setup, length=None)}
 
 
+def library_key(c, capacity, data, layout, timing, seed):
+    """What the signal library (device_premix.build_library) depends on: its saved key."""
+    from trkfastsim import devfloat
+    frames = int(np.asarray(data["sizes"])[0])
+    times = {name: np.asarray(timing[name], np.float64)[:frames] for name in ("mc_pbtime", "event_length")}
+    setup = {"tracker": capacity["tracker"], "batch_events": int(layout.batch_events), "timing": content_hash(times)}
+    return {"version": LIBRARY_VERSION, "kind": "premix signal library", "premix_seed": int(seed),
+            "tracker_float": devfloat.NAME, "signal": pools_digest(data, pools=(0,)), "conditions": conditions_digest(c),
+            "setup": digest(setup, length=None)}
+
+
+def _read(path, key, what):
+    """The arrays of a saved file whose key equals `key` (refused otherwise)."""
+    with np.load(path, allow_pickle=False) as f:
+        saved = json.loads(str(f["key"]))
+        bad = sorted(name for name in set(saved) | set(key) if saved.get(name) != key.get(name))
+        if bad:
+            raise ValueError(f"{what} {path} was made for another {', '.join(bad)} ({what} "
+                             f"{[saved.get(n) for n in bad]}, job {[key.get(n) for n in bad]})")
+        return {name: f[name] for name in f.files if name != "key"}
+
+
+def obtain_library(path, c, capacity, data, law, layout, timing, seed, *, log=None):
+    """The signal library for a job: loaded from `path` if it exists, else built and, with a path, saved there."""
+    from . import device_premix
+    key = library_key(c, capacity, data, layout, timing, seed)
+    if path is not None and Path(path).exists():
+        library = _read(path, key, "premix signal library")
+        if len(library["trk_offsets"]) != int(np.asarray(data["sizes"])[0]) + 1:
+            raise ValueError(f"premix signal library {path} does not hold one entry per signal frame")
+        if log is not None:
+            log(f"signal library loaded from {path}: {len(library['trk_offsets']) - 1} frames, "
+                f"{len(library['trk_sid'])} tracker digis")
+        return library
+    library = device_premix.build_library(c, capacity, data, law, layout, timing, seed, log=log)
+    if path is not None:
+        save(path, library, key)
+        if log is not None:
+            log(f"signal library saved to {path}")
+    return library
+
+
 def save(path, pool, key, starts=None):
     """Write the pool (device_premix.build output) with its key. Written to a temporary file, then renamed."""
     arrays = {name: np.asarray(value) for name, value in pool.items()}
@@ -146,13 +196,7 @@ def check(pool, path, *, shifts=None, counts=None, length=None, batch_events=Non
 
 def load(path, key, *, shifts=None, counts=None, length=None, batch_events=None):
     """Read a saved pool for a job; refuse it if its key differs from the job's (table_key) or check() fails."""
-    with np.load(path, allow_pickle=False) as f:
-        saved = json.loads(str(f["key"]))
-        bad = sorted(name for name in set(saved) | set(key) if saved.get(name) != key.get(name))
-        if bad:
-            raise ValueError(f"premix pool {path} was made for another {', '.join(bad)} (pool "
-                             f"{[saved.get(n) for n in bad]}, job {[key.get(n) for n in bad]})")
-        pool = {name: f[name] for name in f.files if name != "key"}
+    pool = _read(path, key, "premix pool")
     for name in SCALARS:
         if name != "shifts":
             pool[name] = pool[name][()]
