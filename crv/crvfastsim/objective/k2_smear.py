@@ -77,7 +77,7 @@ class Smear:
     edge_sigma_mm: float = 0.5    # Gaussian width of each bar's edges, independent per bar (floor on their
     #                               sharpness; user decision 2026-12-23); 0 = exact geometry
     ramp_points: int = 12         # Gauss-Legendre points per panel of a partly-inside strip
-    threshold_panels: int = 3     # panels over the SiPMs' threshold crossings (2 more per cell: below and above)
+    threshold_panels: int = 1     # panels over the SiPMs' threshold crossings (2 more per cell: below and above)
 
     def __post_init__(self):
         if not self.sigma_mm > 0:
@@ -281,8 +281,8 @@ def ramp_points(xc, h, two_r, touch, q_max, q_min, sm, log_threshold=None):
     of the cell centre's SiPMs. The information of a chord clipping the edge peaks where its PE crosses the threshold
     (``log_threshold``; it falls like 1 / x^2 above and with the detection probability below), so the points come in
     panels of ``ramp_points`` each: below the brightest SiPM's threshold crossing less 4 e-folds of PE, up to the
-    dimmest one's plus 2 (split into ``threshold_panels`` equal panels in z: with exact edges this range spans 6
-    e-folds and more, and the peak is about one log-PE width, 0.5, wide), and above. A touching cell starts 10 e-folds
+    dimmest one's plus 2 (``threshold_panels`` equal panels in z; one is converged to 1e-4 of the information against
+    32 points on 8 panels), and above. A touching cell starts 10 e-folds
     below the brightest SiPM's threshold crossing (exact edges; 1e-12 of the cell without a threshold) or at x = -4 edge
     sigmas (smoothed edges). Returns the points x [n, (2 + threshold_panels) m] and their measure dx (Gauss-Legendre
     weights times the Jacobian; the Gaussian density is the caller's)."""

@@ -287,27 +287,50 @@ def test_pair_mass_is_the_crossing_probability(geom, se, sigma):
 # ---------------------------------------------------------------------------------------------------------------------
 # Offset-averaged information against a brute-force average
 
+def _gl_panels(a, b, n, toward, d_min, n_gl):
+    """Gauss-Legendre nodes and weights on ``n`` panels over [a, b], geometric towards a (``toward`` -1) or b (+1) from
+    a first panel of ``d_min``, or uniform (0). No node sits on a panel edge, so a kink or jump of the integrand at a
+    piece's end (the exact edges) costs nothing."""
+    L = b - a
+    if L <= 0:
+        return np.zeros(0), np.zeros(0)
+    if toward == 0:
+        e = np.linspace(0.0, L, n + 1)
+    else:
+        e = np.r_[0.0, np.geomspace(min(d_min, 0.5 * L / n), L, n)]
+        if toward > 0:
+            e = L - e[::-1]
+    gx, gw = np.polynomial.legendre.leggauss(n_gl)
+    lo_, hi_ = a + e[:-1], a + e[1:]
+    x = 0.5 * (lo_ + hi_)[:, None] + 0.5 * (hi_ - lo_)[:, None] * gx[None]
+    return x.ravel(), (0.5 * (hi_ - lo_)[:, None] * gw[None]).ravel()
+
+
 def _grid(H, r, se, lo, hi, n_log, n_mid):
-    """Nodes u and trapezoid measure du over [lo, hi] of the crossing interval of a chord of half extent r through
-    faces at +-H with edges smoothed by ``se``: log-graded in the distance x past each shifted face (from 1e-7 of the
-    strip, or -4 se, up to 2 r + 4 se), uniform in between."""
-    s0 = 4.05 * se
-    xa = -4.0 * se if se > 0 else 2e-7 * r
-    xb = min(2.0 * min(r, H) + 4.0 * se, H + r)              # the overlap saturates at 2 min(r, H); strips meet
-    z = np.linspace(np.log(xa + s0), np.log(xb + s0), n_log)
-    x = np.exp(z) - s0
-    wz = np.full(n_log, z[1] - z[0])
-    wz[[0, -1]] *= 0.5
-    dx = wz * (x + s0)
-    pieces = [(x - H - r, dx), (H + r - x, dx)]
+    """Nodes u and measure du over [lo, hi] of the crossing interval of a chord of half extent r through faces at +-H
+    with edges smoothed by ``se``. On each partly-inside strip, in the distance x past the shifted face: Gauss-Legendre
+    panels graded towards the face (x = 0, where the PE vanishes and the edge information grows like 1 / x^2 down to
+    the threshold) and towards the saturation at 2 min(r, H) (exact edges: a jump of the edge derivative), from -4 se
+    up to 2 min(r, H) + 4 se; ``n_log`` points per graded piece. Uniform Gauss-Legendre panels in between (``n_mid``
+    points)."""
+    xk = 2.0 * min(r, H)                                     # the overlap saturates at 2 min(r, H)
+    xb = min(xk + 4.0 * se, H + r)                           # (strips meet)
+    n, g = max(2, n_log // 8), 8
+    if se > 0:
+        d_min = 1e-3 * se
+        pieces = [(-4.0 * se, 0.0, 1), (0.0, 0.5 * xk, -1), (0.5 * xk, xk, 1), (xk, xb, -1)]
+    else:
+        d_min = 1e-7 * xk
+        pieces = [(0.0, 0.5 * xk, -1), (0.5 * xk, xk, 1)]
+    xs = [_gl_panels(a, b, n, t, d_min, g) for a, b, t in pieces]
+    x = np.concatenate([v[0] for v in xs])
+    dx = np.concatenate([v[1] for v in xs])
+    parts = [(x - H - r, dx), (H + r - x, dx)]
     a, b = max(-H - r + xb, lo), min(H + r - xb, hi)
     if b > a:
-        um = np.linspace(a, b, n_mid)
-        wm = np.full(n_mid, (b - a) / (n_mid - 1))
-        wm[[0, -1]] *= 0.5
-        pieces.append((um, wm))
-    u = np.concatenate([pc[0] for pc in pieces])
-    du = np.concatenate([pc[1] for pc in pieces])
+        parts.append(_gl_panels(a, b, max(1, n_mid // 4), 0, 0.0, 4))
+    u = np.concatenate([pc[0] for pc in parts])
+    du = np.concatenate([pc[1] for pc in parts])
     keep = (u >= lo) & (u <= hi)
     return u[keep], du[keep]
 
@@ -392,7 +415,7 @@ FAR_LINES = {}
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 @pytest.mark.parametrize("se", [0.0, 0.5])
-@pytest.mark.parametrize("sigma", [3.0, 24.0, 76.0])
+@pytest.mark.parametrize("sigma", [3.0, 24.0, pytest.param(76.0, marks=pytest.mark.slow)])
 def test_far_rows_equal_the_brute_force_offset_average(geom, dtype, se, sigma):
     """Away from the bar ends the rows keep the line's along-bar position: the offset average is a 1D average across
     the bar of the exact rows at every offset (a bar the moved line misses gives no row), the partly-inside strips
@@ -404,7 +427,7 @@ def test_far_rows_equal_the_brute_force_offset_average(geom, dtype, se, sigma):
     def select(r, keys):
         assert not r["near"].any()
         return np.unique(keys // 4)
-    _compare_with_brute(geom, FAR_LINES["l"], sigma, se, dtype, select, False, 2000, 400, 1e-2)
+    _compare_with_brute(geom, FAR_LINES["l"], sigma, se, dtype, select, False, 320, 200, 1e-2)
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
@@ -447,13 +470,14 @@ def test_chord_wider_than_the_bar(geom, dtype, se):
         pairs = np.unique(keys // 4)
         assert not r["near"].any() and np.all(np.abs(r["E"][pairs, 0]) > HALF_W)
         return pairs
-    _compare_with_brute(geom, WIDE_LINES["l"], 24.0, se, dtype, select, False, 2000, 400, 1e-2)
+    _compare_with_brute(geom, WIDE_LINES["l"], 24.0, se, dtype, select, False, 320, 200, 1e-2)
 
 
 WIDE_LINES = {}
 NEAR_LINES = {}
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 @pytest.mark.parametrize("se", [0.0, 0.5])
 def test_near_end_rows_equal_the_2d_brute_force_average(geom, dtype, se):
@@ -474,14 +498,14 @@ def test_near_end_rows_equal_the_2d_brute_force_average(geom, dtype, se):
         pairs = pairs[r["bar"][pairs] == 3]
         assert len(pairs) == 2 and r["near"][pairs].all()
         return pairs
-    _compare_with_brute(geom, NEAR_LINES["l"], sigma, se, dtype, select, True, 300, 150, 2e-2)
+    _compare_with_brute(geom, NEAR_LINES["l"], sigma, se, dtype, select, True, 96, 64, 2e-2)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
 # The per-line profile
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-@pytest.mark.parametrize("sigma", [24.0, 76.0])
+@pytest.mark.parametrize("sigma", [24.0, pytest.param(76.0, marks=pytest.mark.slow)])
 def test_profiled_line_carries_at_most_the_prior_on_a_translation(geom, dtype, sigma):
     """A translation of the sector across the bars (EX.az) or of a module across its bars (dwidth) moves the line by
     minus it in the bar frame, exactly as the offset does with the opposite sign: once the offset is profiled with its
