@@ -76,7 +76,8 @@ def cmd_run(a):
     n = min(a.n or len(g["evt"]), len(g["evt"]))
     geom = _geom(a.geom, target_contract=True)
     over = {"z_up": a.z_up} if getattr(a, "z_up", None) is not None else {}
-    prm = transport.Params(ds=a.ds, msc=not a.no_msc, decay=not a.no_decay, n_slices=a.slices, tcut=a.tcut,
+    ds = a.ds if getattr(a, "ds", None) is not None else transport.b3_ds_step()   # approximation ds_step
+    prm = transport.Params(ds=ds, msc=not a.no_msc, decay=not a.no_decay, n_slices=a.slices, tcut=a.tcut,
                            max_steps=getattr(a, "max_steps", 3000), **over)
     if getattr(a, "layer_fraction", None) is not None:
         prm = prm._replace(layer_fraction=a.layer_fraction)
@@ -147,7 +148,7 @@ def cmd_point(a):
     """run + stopping-target metrics for one geometry -> OUT/metrics.json (flat, for the fastsimkit beam_point task)."""
     os.makedirs(a.out, exist_ok=True)
     a.no_msc = a.no_decay = False
-    a.slices, a.tcut, a.ds = 4, 1.0, 5.0
+    a.slices, a.tcut = 4, 1.0
     fast = os.path.join(a.out, "fast.npz")
     out_dir = a.out
     a.out = fast
@@ -239,7 +240,9 @@ def main(argv=None):
     s = sp.add_parser("run")
     s.add_argument("--g4", required=True); s.add_argument("--out", required=True)
     s.add_argument("--n", type=int, default=0); s.add_argument("--seed", type=int, default=1)
-    s.add_argument("--ds", type=float, default=5.0); s.add_argument("--batch", type=int, default=20000)
+    s.add_argument("--ds", type=float, default=None,
+                   help="DS step [mm] (approximation ds_step; default: 10 on a CPU device, 5 otherwise)")
+    s.add_argument("--batch", type=int, default=20000)
     s.add_argument("--max-steps", type=int, default=3000, help="numerical path cap, not a design parameter")
     s.add_argument("--slices", type=int, default=4); s.add_argument("--tcut", type=float, default=1.0)
     s.add_argument("--no-msc", action="store_true"); s.add_argument("--no-decay", action="store_true")
@@ -256,6 +259,8 @@ def main(argv=None):
     s.add_argument("--g4", required=True); s.add_argument("--out", required=True); s.add_argument("--geom", default=None)
     s.add_argument("--n", type=int, default=0); s.add_argument("--seed", type=int, default=1)
     s.add_argument("--batch", type=int, default=131072); s.add_argument("--chunk", type=int, default=400)
+    s.add_argument("--ds", type=float, default=None,
+                   help="DS step [mm] (approximation ds_step; default: 10 on a CPU device, 5 otherwise)")
     s.add_argument("--repeat", type=int, default=0)
     _copies_arg(s)
     s.add_argument("--stops-out", dest="stops_out", default=None, help="also write the target stops (npz)")

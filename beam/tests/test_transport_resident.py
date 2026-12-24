@@ -227,3 +227,22 @@ def test_point_copies_tiles_the_table(tmp_path, monkeypatch):
     assert m["stop_frac_mu_minus"] == pytest.approx(np.sum(stops["q"] < 0) / 12)
     with pytest.raises(SystemExit):
         cli.main(["point", "--g4", "t.npz", "--out", str(out), "--copies", "0"])
+
+
+def test_point_ds_step_default_is_the_platform_level(tmp_path, monkeypatch):
+    """beamfastsim point without --ds takes transport.b3_ds_step() (approximation ds_step, level platform: 10 mm on a
+    CPU device); --ds overrides it; the step is recorded in point_meta.json."""
+    import json
+    from beamfastsim import __main__ as cli, fieldmap, g4ref
+    monkeypatch.setattr(transport, "_layer", _stop_at_layer)
+    x, p3, t, q = _lanes(n=8)
+    table = dict(evt=np.arange(8), x=x[:, 0], y=x[:, 1], z=x[:, 2], px=p3[:, 0], py=p3[:, 1], pz=p3[:, 2], time=t, q=q)
+    monkeypatch.setattr(g4ref, "load", lambda path: table)
+    monkeypatch.setattr(fieldmap, "load", lambda path: _uniform_map(1.0))
+    monkeypatch.setattr(fieldmap, "to_device", lambda fm: fm)
+    monkeypatch.setattr(cli, "_geom", lambda *args, **kw: _exits_geom())
+    for extra, want in (([], transport.b3_ds_step()), (["--ds", "5"], 5.0), (["--ds", "10"], 10.0)):
+        out = tmp_path / f"pt{len(extra)}{want}"
+        cli.main(["point", "--g4", "t.npz", "--out", str(out), "--z-up", "3990"] + extra)
+        assert json.loads((out / "point_meta.json").read_text())["params"]["ds"] == want
+    assert transport.b3_ds_step() == (10.0 if jax.devices()[0].platform == "cpu" else 5.0)

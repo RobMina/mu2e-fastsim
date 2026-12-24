@@ -40,8 +40,21 @@ FATES = {0: "alive", 1: "stop_foil", 2: "stop_ipa", 3: "absorbed_tsda", 4: "abso
          6: "downstream", 7: "upstream", 8: "wall", 9: "step_cap"}
 
 
+DS_STEP_MM = 5.0         # the DS step (Params.ds) of the W1 chain and of beamfastsim run/point off a CPU
+DS_STEP_CPU_MM = 10.0    # beamfastsim run/point (B3) on a CPU device: approximation ds_step, level platform
+
+
+def b3_ds_step(platform=None):
+    """The DS step [mm] of beamfastsim run/point when --ds is not given (approximation ds_step, default level
+    platform): DS_STEP_CPU_MM on a CPU device, DS_STEP_MM otherwise. platform: a JAX platform name (default: that of
+    the first device)."""
+    if platform is None:
+        platform = jax.devices()[0].platform
+    return DS_STEP_CPU_MM if platform == "cpu" else DS_STEP_MM
+
+
 class Params(NamedTuple):
-    ds: float = 5.0             # step [mm]
+    ds: float = DS_STEP_MM      # step [mm]
     n_slices: int = 4           # energy-loss slices per layer crossing
     tcut: float = 1.0           # delta-ray production threshold [MeV] (restricted loss; G4 Al cut is ~0.6 MeV)
     max_steps: int = 3000

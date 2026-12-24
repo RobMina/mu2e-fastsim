@@ -326,11 +326,12 @@ def test_tsdevice_vacuum_step_level_reaches_the_settings(monkeypatch, tmp_path):
     n = 2
     ref = dict(id=np.arange(n), shard=np.zeros(n), pdg=np.full(n, 13), batch=np.zeros(n), x=np.zeros((n, 3)),
                p=np.ones((n, 3)), t=np.zeros(n))
-    seen = []
+    seen, ds_seen = [], []
 
     def load_chain(*a, **k):
         st = a[7] if len(a) > 7 else k["settings"]
         seen.append((st.vacuum_step_mm, st.vacuum_turn_cap))
+        ds_seen.append(k["ds_prm"].ds)
         raise Reached
     monkeypatch.setattr(dev, "load_chain", load_chain)
     monkeypatch.setattr(dev, "load_references", lambda refs, limit: ref)
@@ -341,8 +342,9 @@ def test_tsdevice_vacuum_step_level_reaches_the_settings(monkeypatch, tmp_path):
         with pytest.raises(Reached):
             dev.main(base + extra)
     assert seen == [(20.0, 0.1), (20.0, 0.1), (20.0, 0.0), (0.0, 0.1), (20.0, 0.0), (0.0, 0.1)]
-    assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0}
-    assert BA.W1.select("fidelity").apply_kwargs({}) == {"arm": "stock-ds", "vacuum_step": 0.0}
+    assert ds_seen == [5.0, 5.0, 5.0, 5.0, 10.0, 5.0]     # ds_step: the W1 chain keeps 5 mm at the default level
+    assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0, "ds": 10.0}
+    assert BA.W1.select("fidelity").apply_kwargs({}) == {"arm": "stock-ds", "vacuum_step": 0.0, "ds": 5.0}
     assert BA.W1.select("default").apply_kwargs({}) == {}
 
 
@@ -359,3 +361,17 @@ def test_records_are_json_and_list_the_fixed_approximations():
 
 def test_fidelity_preset_without_a_response_sets_only_the_wall():
     assert BA.W2.select("fidelity").apply_kwargs({}) == {"complete_outer_wall": True}
+
+
+def test_ds_step_levels_reach_the_w1_bench_entry_and_the_b3_commands():
+    """ds_step: every level's argument is a keyword of the W1 bench entry (tsdevice.bench_chain) and an option of
+    tsdevice and beamfastsim run/point; the default level (platform) takes 10 mm on a CPU device, 5 mm elsewhere, in
+    run/point only."""
+    pytest.importorskip("jax")
+    import inspect
+    from beamfastsim import transport, tsdevice as dev
+    a = BA.W1.get("ds_step")
+    assert a.default == "platform" and a.sets == {"fine": {"ds": 5.0}, "coarse": {"ds": 10.0}}
+    assert "ds" in inspect.signature(dev.bench_chain).parameters
+    assert transport.b3_ds_step("cpu") == 10.0 and transport.b3_ds_step("gpu") == 5.0
+    assert transport.b3_ds_step("cuda") == 5.0 and transport.Params().ds == 5.0
