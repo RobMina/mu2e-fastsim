@@ -920,3 +920,13 @@ def test_world_and_transport_are_reused(counters, tmp_path, monkeypatch):
         np.testing.assert_array_equal(getattr(one, f), getattr(two, f), err_msg=f)
         np.testing.assert_array_equal(getattr(one, f), getattr(fresh, f), err_msg=f)
     assert BL.device_transport(a, lo, hi, 500.0, reuse=False) is not BL.device_transport(a, lo, hi, 500.0)
+
+
+def test_device_batch_is_smaller_on_the_cpu_backend(monkeypatch):
+    """below.device_batch: DEVICE_BATCH_CPU on JAX's CPU backend, DEVICE_BATCH on an accelerator; device_transport uses
+    it when no batch_size is given."""
+    jax = pytest.importorskip("jax")
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
+    assert BL.device_batch() == BL.DEVICE_BATCH_CPU == 2048
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    assert BL.device_batch() == BL.DEVICE_BATCH == 8192
