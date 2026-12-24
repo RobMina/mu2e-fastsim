@@ -120,6 +120,10 @@ def test_trigger_offset_margins():
     assert TR.trigger_offset(dc) == 0.0                     # 200 ns after the trigger already leaves 200 ns
     assert TR.trigger_offset(dc, lo_ns=50.0) == 150.0
     assert TR.trigger_offset(SimpleNamespace(onspill=False, eventWindowLength=20200.0)) == 0.0
+    run1a = SimpleNamespace(onspill=False, eventWindowLength=100000.0, digitizationStart=450.0)
+    assert TR.trigger_offset(run1a) == 450.0                # the TDC start of the normal straws is the window's edge
+    st = pd.DataFrame({"t": [449.0, 450.0, 100000.0, 100001.0]})
+    assert TR.outside_window(st, run1a).tolist() == [True, False, False, True]
     with pytest.raises(ValueError, match="too short"):
         TR.trigger_offset(SimpleNamespace(onspill=False, eventWindowLength=20199.0))
     with pytest.raises(ValueError, match="off spill"):

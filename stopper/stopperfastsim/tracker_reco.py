@@ -5,7 +5,7 @@ settings "mc", 4 iterations, every seed's fit kept with its goodfit flag).
 
 Times: the digitiser's off-spill window starts at the event's own zero. The electron comes microseconds after the
 muon, so the caller moves each event's clock to the time the readout would be triggered (shift_to_window: t - t_ref
-+ offset); steps that then fall outside [0, eventWindowLength] are counted, not moved. trigger_ref gives t_ref:
++ offset); steps that then fall outside [digitizationStart, eventWindowLength] are counted, not moved. trigger_ref gives t_ref:
 "tag" (the golden path) is the stop tag's coincidence time t_tag (S6), so only tagged events are read out, as a
 tag-triggered readout would; "stop" (a diagnostic) is the true muon stop time and covers untagged stops too.
 trigger_offset gives the smallest offset that puts a delayed window [lo, hi] after t_ref inside the digitised window
@@ -69,26 +69,32 @@ def trigger_ref(stops, mode="tag"):
     return t.groupby(KEY, as_index=False)["t_ref"].min()
 
 
-def trigger_offset(dc, lo_ns=DELAYED_NS[0], hi_ns=DELAYED_NS[1], margin_ns=MARGIN_NS):
-    """The smallest offset [ns] (>= 0) with [lo + offset, hi + offset] inside [margin, eventWindowLength - margin]
-    of the off-spill window [0, eventWindowLength]; ValueError if the window is too short for it."""
+def window_edges(dc):
+    """The off-spill digitised window [ns]: from digitizationStart (the TDC start of the normal straws; 0 when the
+    conditions have none) to eventWindowLength."""
     if getattr(dc, "onspill", False):
         raise ValueError("W11 reads the tracker off spill: on-spill digitiser conditions given")
+    return float(getattr(dc, "digitizationStart", 0.0)), float(dc.eventWindowLength)
+
+
+def trigger_offset(dc, lo_ns=DELAYED_NS[0], hi_ns=DELAYED_NS[1], margin_ns=MARGIN_NS):
+    """The smallest offset [ns] (>= 0) with [lo + offset, hi + offset] inside the digitised window (window_edges)
+    less margin_ns at both ends; ValueError if the window is too short for it."""
+    w0, w1 = window_edges(dc)
     if hi_ns < lo_ns:
         raise ValueError("delayed window: hi below lo")
-    off = max(0.0, margin_ns - lo_ns)
-    if hi_ns + off > float(dc.eventWindowLength) - margin_ns:
+    off = max(0.0, w0 + margin_ns - lo_ns)
+    if hi_ns + off > w1 - margin_ns:
         raise ValueError(f"off-spill window {dc.eventWindowLength} ns is too short for [{lo_ns}, {hi_ns}] ns after "
                          f"the trigger with {margin_ns} ns margins")
     return off
 
 
 def outside_window(steps, dc):
-    """Mask of the steps outside the nominal off-spill window [0, dc.eventWindowLength] ns."""
-    if getattr(dc, "onspill", False):
-        raise ValueError("W11 reads the tracker off spill: on-spill digitiser conditions given")
+    """Mask of the steps outside the off-spill digitised window (window_edges)."""
+    w0, w1 = window_edges(dc)
     t = steps["t"].to_numpy() if len(steps) else np.zeros(0)
-    return (t < 0) | (t > dc.eventWindowLength)
+    return (t < w0) | (t > w1)
 
 
 def reconstruct(steps, keys, dc, rc, drift, rng, backend="numpy", compact=True):
