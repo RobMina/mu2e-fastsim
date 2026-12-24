@@ -468,6 +468,9 @@ def main(argv=None):
             from . import approx                           # approximation levels: before the chain compiles
             kw = selection.apply_kwargs({})
             approx.apply(**{**approx.DEFAULTS, **{k: v for k, v in kw.items() if k in approx.LEVELS}})
+            if approx.EARLY_REJECT != "off":
+                raise ValueError("early_reject is applied by the bench (trigger.device.bench:step) only, not by "
+                                 "run decide")
         except ValueError as e:
             d.error(str(e))
     {"response": cmd_response, "response-binned": cmd_response_binned, "decide": cmd_decide}[args.cmd](args)
