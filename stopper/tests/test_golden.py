@@ -62,6 +62,31 @@ def test_line_at_stopper_time_and_the_pad_edge():
     assert t[2] == pytest.approx(0.0, abs=1e-6)             # a miss: closest approach to the centre, same height
 
 
+def test_line_at_stopper_for_an_electron_going_up_and_downstream():
+    """The real layout: the stopper upstream of the tracker, the electron rising along +z to the tracker centre. The
+    F2 direction (a1, -1, b1) then points back at the stopper, against the electron; the time at the stopper is still
+    the time at the hits less the flight."""
+    up = TG.to_mu2e(np.array([0.0, -100.0, -2000.0]))
+    s = toy(G.Pose(centre=tuple(up), tilt_deg=90.0))
+    t_hits = 13000.0
+    tr = _tracks([(1, TG.to_mu2e(np.zeros(3)), (0.0, -1.0, -20.0), t_hits, True)])
+    cross, t = GD.line_at_stopper(tr, s)
+    assert cross.tolist() == [True]
+    assert t[0] == pytest.approx(t_hits - np.hypot(100.0, 2000.0) / C, abs=1e-6)
+
+
+def test_g3_and_g4_must_hold_on_the_same_line():
+    s = _stack()
+    tag = 10000.0
+    far = CENTRE + [0.5 * LENGTH + GD.PAD_MM + 10.0, 0.0, 0.0]
+    stops = _stops([1], [True], [tag])
+    tr = _tracks([(1, far, (0.0, -1.0, 0.0), tag + 3000.0, True),          # delayed, misses the stopper
+                  (1, CENTRE, (0.0, -1.0, 0.0), tag + 50.0, True)])         # through the stopper, too early
+    out = GD.select(stops, tr, None, s)
+    assert out.g3_delayed.tolist() == [True] and out.g4_pointing.tolist() == [False]
+    assert out.pointing_track.tolist() == [True]
+
+
 def test_select_cumulative_cuts_window_and_calo():
     s = _stack()
     tag = 10000.0

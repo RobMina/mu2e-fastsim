@@ -33,7 +33,7 @@ from mu2efastsim.tables import KEY, all_primary_muons
 from trkfastsim.sim import steps as trk_steps
 
 C_MM_NS = 299.792458
-MIN_KE_MEV = 0.0          # CRY kinetic-energy cut for the stopper study (Q1: no cut)
+MIN_KE_MEV = 0.0          # CRY kinetic-energy cut for the stopper study (no cut)
 STEP_MM = 2.0             # step_transport step inside the stopper (keep it below the thinnest air gap between layers)
 PAD_MM = 1000.0           # pre-selection: straight line from the vertex within this of the stopper box
 SNAP_MM = 5.0             # largest move back along the track to put a stop point into the box it left
@@ -142,8 +142,9 @@ def box_crossings(sw, segs, dist, chunk=20000):
     path, so a stopped track ends at its stop). Returns a DataFrame, one row per (track, box) with a path > 0:
     track, box, path_mm, s_in_mm (path from the stopper entry to the first point in the box), p_mev (|p| at the start
     of that segment), u_mm, v_mm, w_mm (that point in the stack frame: u along the layer's length, v across the row,
-    w through the layers; for bar segmentation and light attenuation in the tag)."""
-    cols = ["track", "box", "path_mm", "s_in_mm", "p_mev", "u_mm", "v_mm", "w_mm"]
+    w through the layers; for bar segmentation and light attenuation in the tag), v_out_mm (v where the track leaves
+    the box or stops: the tag splits the path among the bars between v_mm and v_out_mm)."""
+    cols = ["track", "box", "path_mm", "s_in_mm", "p_mev", "u_mm", "v_mm", "w_mm", "v_out_mm"]
     tr_ = np.asarray(segs[0]).astype(int)
     if not len(tr_):
         return pd.DataFrame({c: np.zeros(0, int if c in ("track", "box") else float) for c in cols})
@@ -168,21 +169,47 @@ def box_crossings(sw, segs, dist, chunk=20000):
             continue
         a = t0[si, bi]
         pt = xl[si] + ul[si] * a[:, None]
+        v_out = xl[si, 1] + ul[si, 1] * t1[si, bi]
         rows.append(pd.DataFrame({"track": tr_[sl][si], "box": bi, "path_mm": t1[si, bi] - a,
                                   "s_in_mm": offset[sl][si] + a, "p_mev": p_seg[sl][si],
-                                  "u_mm": pt[:, 0], "v_mm": pt[:, 1], "w_mm": pt[:, 2]}))
+                                  "u_mm": pt[:, 0], "v_mm": pt[:, 1], "w_mm": pt[:, 2], "v_out_mm": v_out}))
     if not rows:
         return pd.DataFrame({c: np.zeros(0, int if c in ("track", "box") else float) for c in cols})
     df = pd.concat(rows, ignore_index=True).sort_values(["track", "box", "s_in_mm"], kind="stable")
-    first = df.groupby(["track", "box"], sort=False).first().reset_index()
-    first["path_mm"] = df.groupby(["track", "box"], sort=False).path_mm.sum().to_numpy()
+    grp = df.groupby(["track", "box"], sort=False)
+    first = grp.first().reset_index()
+    first["path_mm"] = grp.path_mm.sum().to_numpy()
+    first["v_out_mm"] = grp.v_out_mm.last().to_numpy()
     return first[cols].reset_index(drop=True)
+
+
+def straw_box(geom):
+    """(lo, hi) [3] of the straw panels' boxes (Mu2e frame): the footprint to_plane's near-tracker cut measures from."""
+    from trkfastsim import crossings
+    lo, hi = crossings.panel_boxes(geom)
+    return lo.min(0), hi.max(0)
+
+
+def plane_margin(stack, box, pad=PAD_MM):
+    """near_margin for to_plane: FOOTPRINT_MARGIN + pad, widened until the straws' x-z footprint (box = straw_box)
+    plus the margin holds the stopper's box. to_plane keeps only lines that pass within the margin of the footprint
+    between its plane and the straws' bottom, so a muon through any part of the stopper is then carried. ValueError
+    for a stopper reaching below the straws' bottom (lines there are not carried)."""
+    lo, hi = (np.asarray(b, float) for b in box)
+    slo, shi = stack.global_bbox(1.0)
+    if slo[1] < lo[1]:
+        raise ValueError(f"stopper bottom (y = {slo[1]:.0f} mm) below the straws' bottom (y = {lo[1]:.0f} mm): "
+                         "to_plane does not carry muons there")
+    need = max(lo[0] - slo[0], shi[0] - hi[0], lo[2] - slo[2], shi[2] - hi[2], 0.0)
+    return max(trk_steps.FOOTPRINT_MARGIN + pad, need + 1.0)
+
 
 
 def to_plane_states(gen, stacks, geom, world, rng, pad=PAD_MM, sliced_msc=True):
     """S1, shared part: the primary muons that pass within pad of any of the stoppers, carried once through the world
     material to the plane above the straws (trkfastsim to_plane, history on). The result feeds stops_in for each
-    stack; each stack keeps only its own pre-selected muons, so its stops are those of a run on that stack alone."""
+    stack; each stack keeps only its own pre-selected muons, so its stops follow the same distribution as a run on that
+    stack alone (not the same draws: the shared rng is used for every stack's muons)."""
     allmu = all_primary_muons(gen)
     masks = [preselect(allmu, s, pad) for s in stacks]
     sel = np.logical_or.reduce(masks) if masks else np.zeros(len(allmu), bool)
@@ -194,8 +221,10 @@ def to_plane_states(gen, stacks, geom, world, rng, pad=PAD_MM, sliced_msc=True):
     for s in stacks:
         if s.global_bbox()[1][1] >= y_pl:
             raise ValueError(f"stopper top above the stage C plane (y = {y_pl:.0f} mm): not supported")
-    mu, o, d, p, L, alive = trk_steps.to_plane(sub, geom, rng, world, sliced_msc=sliced_msc,
-                                               near_margin=trk_steps.FOOTPRINT_MARGIN + pad, history=True)
+    box = straw_box(geom)
+    margin = max(plane_margin(s, box, pad) for s in stacks)
+    mu, o, d, p, L, alive = trk_steps.to_plane(sub, geom, rng, world, sliced_msc=sliced_msc, near_margin=margin,
+                                               history=True)
     t_world = (trk_steps.to_plane.last_history or {}).get("t_world", np.full(len(L), np.nan))
     mu = mu.reset_index(drop=True)
     mu["mukey"] = sub["mukey"].to_numpy()          # keys of the full event (to_plane renumbers within the subset)
@@ -225,7 +254,8 @@ def stops_in(ps, k, stack, rng, step_mm=STEP_MM, sw=None, record=False):
     if not len(a):
         return (pd.DataFrame(), {**counts, "stopped": 0, "stopped_air": 0}) + none
     o_in = o[a] + d[a] * tin[a, None]
-    p_in = htr._p_after(p[a], eloss.dedx_restricted(materials.AIR, np.maximum(p[a], 1.0), 1e9) * tin[a])
+    p_in = htr._p_after(p[a], eloss.dedx_restricted(materials.AIR, np.maximum(p[a], 1.0), 1e9,
+                                                    corrections=MUC.flag()) * tin[a])
     live = p_in > 1.0
     a, o_in, p_in = a[live], o_in[live], p_in[live]
     r = range_out(sw, o_in, d[a], p_in, rng, step_mm, return_segments=record)
@@ -314,8 +344,9 @@ def run_batch(source, stack, geom, world, rng, events, sw=None, first_event=1, *
 def run_batch_multi(source, stacks, geom, world, rng, events, sws=None, first_event=1, subrun=1, record=False,
                     step_mm=STEP_MM, pad=PAD_MM, sliced_msc=True):
     """S0-S2 for several stoppers on one CRY sample: CRY and the world transport to the plane are done once, the
-    range-out and the decays per stack (each stack sees exactly the muons a run on it alone would). Events are numbered
-    from first_event in `subrun` (give each job its own subrun, so (run, subrun, event) stays unique across jobs).
+    range-out and the decays per stack (each stack sees the muons a run on it alone would, in distribution). Events
+    are numbered from first_event in `subrun` (give each job its own subrun, so (run, subrun, event) stays unique
+    across jobs).
     Returns one (stops, counts[, entered, crossings]) per stack, as run_batch (record: stops_in's tables)."""
     t = time.perf_counter()
     gen, _, receipt = source.generate(int(events), subrun=int(subrun), first_event=int(first_event))

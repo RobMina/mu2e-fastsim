@@ -9,10 +9,12 @@ Cuts, cumulative in this order (an event is golden at most once):
   G4 pointing  that same line, extended both ways, crosses the stopper's envelope padded by pad_mm on every side
   G5 calo      a calo cluster with E > E_CALO_MEV and its time in the same delayed window (no match to the line's time)
 
-The line's time at the stopper is the fit t0 moved along the line, at c, to the middle of its chord through the padded
-envelope (to the point of closest approach to the envelope's centre for a line that misses it). The F2 line runs along
-(a1, -1, b1) in the detector frame (trkfastsim.geometry.to_mu2e takes it to the Mu2e frame of the stack) and its time
-grows along that direction, as for a downward cosmic.
+The line's time at the stopper: the fit's time where the line passes closest to the detector origin (the tracker
+centre, where the hits are), less the distance from there to the middle of its chord through the padded envelope (to
+the point of closest approach to the envelope's centre for a line that misses it) at c. The F2 line runs along
+(a1, -1, b1) in the detector frame (trkfastsim.geometry.to_mu2e takes it to the Mu2e frame of the stack) with its
+time growing downward, as for a cosmic; a decay electron always moves away from the stopper, whichever way it goes,
+so the time is taken back along the line from the hits rather than with the fit's own time direction.
 
 Times: S4 moved each event's clock to t - t_ref + offset; `t_ref` and `offset_ns` undo that for the line times. Calo
 cluster times are on the event's own clock (the CRY clock of S0-S3). Accidentals are not modelled: golden counts are
@@ -63,13 +65,15 @@ def line_at_stopper(tracks, stack, pad_mm=PAD_MM, origin=None):
     p = np.stack([a0, np.zeros(n), b0], 1)
     d = np.stack([a1, -np.ones(n), b1], 1)
     u = d / np.linalg.norm(d, axis=1, keepdims=True)
+    s_hits = -np.einsum("ij,ij->i", p, u)                   # closest approach to the detector origin (tracker centre)
+    t_hits = t0 + s_hits / C_MM_NS                          # the fit's time there
     p = TG.to_mu2e(p) if origin is None else TG.to_mu2e(p, origin)
     pl, ul = stack.local(p, u)
     lo, hi = stack.envelope()
     cross, s_in, s_out = box_chord(pl, ul, lo - pad_mm, hi + pad_mm)
     s_poca = -np.einsum("ij,ij->i", pl, ul)                 # closest approach to the envelope centre (local origin)
     s = np.where(cross, 0.5 * (s_in + s_out), s_poca)
-    return cross, t0 + s / C_MM_NS
+    return cross, t_hits - np.abs(s - s_hits) / C_MM_NS
 
 
 def select(stops, tracks, clusters, stack, t_ref=None, offset_ns=0.0, pad_mm=PAD_MM, window_ns=DELAYED_NS,

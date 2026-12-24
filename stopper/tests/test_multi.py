@@ -47,6 +47,7 @@ def straight_world(monkeypatch):
 
     monkeypatch.setattr(S.trk_steps, "to_plane", to_plane)
     monkeypatch.setattr(S.trk_steps, "plane_y", lambda geom: Y_PLANE)
+    monkeypatch.setattr(S, "straw_box", lambda geom: (np.full(3, -1e9), np.full(3, 1e9)))
 
 
 def _two_stacks():

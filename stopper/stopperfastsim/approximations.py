@@ -53,7 +53,8 @@ W11 = Workflow(
                                 "counted, not moved",
         "tracker_line_fit": "S4: the electron's track is the stock-matched off-spill line chain (SimpleTimeCluster, "
                             "LineFinder, F2 KinematicLine at a fixed 2 GeV/c, no material): scattering of the 10-50 "
-                            "MeV electron is not modelled in the fit",
+                            "MeV electron is not modelled in the fit, and the fit's time runs downward along "
+                            "the line as for a cosmic (S7 takes the time at the stopper back from the hits)",
         "calo_entry_straight_air": "S5: from the tracker envelope to the first calorimeter disk entry (front face or "
                                    "inner edge, the library's own envelope) the electron goes straight through air "
                                    "with the fluctuated electron loss and no scattering: tracker supports, cables and "

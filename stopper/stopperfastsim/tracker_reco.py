@@ -5,7 +5,8 @@ settings "mc", 4 iterations, every seed's fit kept with its goodfit flag).
 
 Times: the digitiser's off-spill window starts at the event's own zero. The electron comes microseconds after the
 muon, so the caller moves each event's clock to the time the readout would be triggered (shift_to_window: t - t_ref
-+ offset); steps that then fall outside [digitizationStart, eventWindowLength] are counted, not moved. trigger_ref gives t_ref:
++ offset); steps that then fall outside [digitizationStart, eventWindowLength] are counted, not moved. trigger_ref
+gives t_ref:
 "tag" (the golden path) is the stop tag's coincidence time t_tag (S6), so only tagged events are read out, as a
 tag-triggered readout would; "stop" (a diagnostic) is the true muon stop time and covers untagged stops too.
 trigger_offset gives the smallest offset that puts a delayed window [lo, hi] after t_ref inside the digitised window

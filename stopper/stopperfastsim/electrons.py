@@ -24,11 +24,12 @@ MAX_STEP_MM = 5.0
 PAD_MM = 5.0
 TCUT_MEV = KCUT_MEV = 0.1      # delta and photon production thresholds in the stopper (option-4-like slab default)
 ALUMINIUM = ("G4_Al", "Al6061")
+SCINTILLATORS = ("G4_POLYSTYRENE", "G4_PLASTIC_SC_VINYLTOLUENE")   # name prefixes: energy split by the piece's role
 
 
 def _column(material, role):
     """Output column of the energy left in a piece: scintillator by role, aluminium together, others by material."""
-    if material.startswith("G4_POLYSTYRENE"):
+    if material.startswith(SCINTILLATORS):
         return f"edep_{role or 'scint'}"
     return "edep_al" if material in ALUMINIUM else f"edep_{material.lower()}"
 

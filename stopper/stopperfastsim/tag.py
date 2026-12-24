@@ -5,8 +5,9 @@ lit (the tagger rule "two counters within 20 ns, the bottom counter dark" when t
 whose centres are the lowest in the stack, i.e. the ones a muon passing through the stack would leave by).
 
 Counters are the stopper boxes with one of the rule's `roles`; with `bar_width_mm` a box is split into bars of that
-width across its row (v), each bar a counter (a CRV module layer). A counter is lit when the muon's energy deposit
-in it is at least `threshold_mev`: the mean restricted loss (delta rays above TCUT_MEV leave the counter) over the
+width across its row (v), each bar a counter (a CRV module layer); a crossing's straight chord through the box
+(from v_mm to v_out_mm) lights every bar it passes, its path shared by the extent in v. A counter is lit when the
+muon's energy deposit in it is at least `threshold_mev`: the mean restricted loss (delta rays above TCUT_MEV leave the counter) over the
 path at the |p| where the muon entered it, at most its kinetic energy there; in the box where the muon stops, all of
 its kinetic energy. Light yield, attenuation, photo-statistics and the electronics are not modelled (the threshold is
 on deposited energy). The rule is part of the stopper spec:
@@ -70,8 +71,49 @@ def deposits(sw, crossings, entered):
     stop_box = crossings[KEY + ["mukey"]].merge(entered[KEY + ["mukey", "stop_box"]], on=KEY + ["mukey"],
                                                 how="left").stop_box.to_numpy()
     here = stop_box == box
+    if "ends" in crossings:                          # split into bars (split_bars): the stop is in the last piece,
+        ends = crossings["ends"].to_numpy().astype(bool)     # which takes what the earlier pieces left of T
+        xrow = crossings["xrow"].to_numpy()
+        before = np.bincount(xrow[~ends], weights=e[~ends], minlength=int(xrow.max()) + 1)[xrow]
+        here &= ends
+        e[here] = np.maximum(T[here] - before[here], 0.0)
+        return e
     e[here] = T[here]
     return e
+
+
+def split_bars(sw, rule, crossings):
+    """With bar segmentation and v_out_mm recorded: each crossing split into one row per bar its chord passes,
+    in the order the track passes them, the path shared by the chord's extent in v (all of it to one bar when v does
+    not change), v_mm set to that bar's centre, and `ends` True on the last piece (where the track leaves the box or
+    stops). Crossings without v_out_mm, or a rule without bars, come back unchanged."""
+    if rule.bar_width_mm is None or "v_out_mm" not in crossings or not len(crossings):
+        return crossings
+    w = float(rule.bar_width_mm)
+    box = crossings.box.to_numpy()
+    lo_v, hi_v = sw.lo_box[box, 1], sw.hi_box[box, 1]
+    nbar = np.maximum(np.ceil((hi_v - lo_v) / w - 1e-9).astype(int), 1)
+    v0 = np.clip(crossings.v_mm.to_numpy(float), lo_v, hi_v)
+    v1 = np.clip(crossings.v_out_mm.to_numpy(float), lo_v, hi_v)
+    b0 = np.clip(np.floor((v0 - lo_v) / w).astype(int), 0, nbar - 1)
+    b1 = np.clip(np.floor((v1 - lo_v) / w).astype(int), 0, nbar - 1)
+    n = np.abs(b1 - b0) + 1
+    row = np.repeat(np.arange(len(box)), n)
+    j = np.arange(len(row)) - np.repeat(np.cumsum(n) - n, n)
+    step = np.sign(b1 - b0)[row]
+    b = b0[row] + step * j
+    edge_lo = lo_v[row] + b * w
+    edge_hi = np.minimum(edge_lo + w, hi_v[row])
+    a, c = np.minimum(v0, v1)[row], np.maximum(v0, v1)[row]
+    dv = c - a
+    with np.errstate(divide="ignore", invalid="ignore"):
+        frac = np.where(dv > 1e-9, (np.minimum(c, edge_hi) - np.maximum(a, edge_lo)) / dv, 1.0)
+    out = crossings.iloc[row].reset_index(drop=True)
+    out["path_mm"] = out.path_mm.to_numpy() * np.clip(frac, 0.0, 1.0)
+    out["v_mm"] = 0.5 * (edge_lo + edge_hi)
+    out["ends"] = j == n[row] - 1
+    out["xrow"] = row
+    return out
 
 
 def _counters(sw, rule, crossings):
@@ -122,6 +164,7 @@ def tag(sw, rule, entered, crossings):
     out["t_tag"] = np.nan
     if not len(crossings) or not len(entered):
         return out
+    crossings = split_bars(sw, rule, crossings)
     e = deposits(sw, crossings, entered)
     is_c, cid, height = _counters(sw, rule, crossings)
     lit = is_c & (e >= rule.threshold_mev)

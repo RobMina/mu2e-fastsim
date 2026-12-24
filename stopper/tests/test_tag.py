@@ -87,6 +87,36 @@ def test_bars_split_a_layer_into_counters():
     assert out.tagged.to_dict() == {1: False, 2: True, 3: False} and out.vetoed[3]
 
 
+def test_split_bars_follows_the_chord_through_every_bar():
+    """With v_out_mm recorded (as box_crossings writes it): a chord across a bar edge lights both bars, a chord down
+    to the lowest bar is vetoed, the path is shared by the extent in v, and a muon stopping in the box leaves what is
+    left of its kinetic energy in the last bar."""
+    s = G.crv_module(1000.0, 400.0, pose=G.Pose(centre=(0.0, 0.0, 0.0)))
+    sw = S.StopperWorld(s)
+    bar1 = int(np.flatnonzero(sw.box_role == "bar1")[0])
+    lo_v = float(sw.lo_box[bar1, 1])
+    rule = TG.TagRule(roles=("bar1", "bar2", "bar3", "bar4"), threshold_mev=0.3, bar_width_mm=50.0)
+    ent, cr = _tables([(1, bar1, 0.0, 20.0, 1000.0, lo_v + 240.0),      # 240 -> 260: bars 4 and 5, half each
+                       (2, bar1, 0.0, 20.0, 1000.0, lo_v + 225.0),      # 225 -> 230: bar 4 only
+                       (3, bar1, 0.0, 20.0, 1000.0, lo_v + 120.0)])     # 120 -> 10: bars 2, 1, 0 (the lowest)
+    cr["v_out_mm"] = [lo_v + 260.0, lo_v + 230.0, lo_v + 10.0]
+    sp = TG.split_bars(sw, rule, cr)
+    assert sp.groupby("event").size().to_dict() == {1: 2, 2: 1, 3: 3}
+    np.testing.assert_allclose(sp.path_mm[sp.event == 1], [10.0, 10.0])
+    np.testing.assert_allclose(sp.path_mm[sp.event == 3], [20.0 * 20 / 110, 20.0 * 50 / 110, 20.0 * 40 / 110])
+    np.testing.assert_allclose(sp.v_mm[sp.event == 3] - lo_v, [125.0, 75.0, 25.0])
+    assert sp.ends.tolist() == [False, True, True, False, False, True]
+    assert TG.split_bars(sw, TG.TagRule(roles=("bar1",), threshold_mev=0.3), cr) is cr       # no bars: unchanged
+    out = TG.tag(sw, rule, ent, cr).set_index("event")
+    assert out.n_window.to_dict() == {1: 2, 2: 1, 3: 3}
+    assert out.tagged.to_dict() == {1: True, 2: False, 3: False} and out.vetoed[3] and not out.vetoed[1]
+    ent.loc[ent.event == 1, "stop_box"] = bar1                          # event 1 stops in bar 5
+    e = TG.deposits(sw, sp, ent)
+    p = 1000.0
+    T_kin = np.sqrt(p ** 2 + eloss.MMU ** 2) - eloss.MMU
+    assert e[0] < T_kin and e[0] + e[1] == pytest.approx(T_kin)
+
+
 def test_rule_from_spec():
     r = TG.rule_from_spec({"tag": {"roles": ["up"], "threshold_mev": 1, "veto": ["down"], "bar_width_mm": 51.3}})
     assert r == TG.TagRule(roles=("up",), threshold_mev=1.0, veto=("down",), bar_width_mm=51.3)
