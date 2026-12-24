@@ -13,7 +13,8 @@ that made them:
 - Training (``Collector``, fed by the exact route batch by batch): each exact coincidence goes to its first member's
   unit, at the bin of its start time minus ``delay_ns`` (learned when None: the median distance from a
   coincidence's start to the most energetic deposit bin of its unit before it), moved back to the nearest bin within
-  the lookback with an onset (layers above threshold in the bin itself). Every cell with at least one layer above
+  the lookback with an onset (layers above threshold in the bin itself), or else to the next bin when it has an onset
+  (a start just before its deposits' bin edge). Every cell with at least one layer above
   threshold in its window is a library entry with the coincidences attributed to it (often none).
 - Response (``apply``): every cell with a layer above threshold draws one library entry of its key uniformly and
   copies its coincidences (times moved to the cell's bin and the microbunch's reconstructed bunch time); a key not
@@ -187,6 +188,12 @@ class Collector:
             has[has] = cells["cur"][c[has]] > 0
             onset = np.where(has, c, onset)
         cell_of = np.where(onset >= 0, onset, cell_of)
+        # the learned delay is a median: a coincidence whose start lands just before its deposits' bin (time jitter
+        # across a bin edge) goes to the next bin when that bin has an onset
+        nxt = cell_at(cb + 1)
+        has = (cell_of < 0) & (nxt >= 0)
+        has[has] = cells["cur"][nxt[has]] > 0
+        cell_of = np.where(has, nxt, cell_of)
         # records sorted by cell; per cell: first record and count
         keep = cell_of >= 0
         ro = np.argsort(cell_of[keep], kind="stable")

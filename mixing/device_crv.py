@@ -199,7 +199,6 @@ def _particle_props(pdg):
             jnp.where(ion, ((absolute // 10000) % 1000) * jnp.sign(pdg), charge))
 
 
-@dataclass(frozen=True)
 def _expected_sipm(slot, time, mask, dark, key, live, s, gens=SJ.GENERATIONS):
     """sipm_model "expected" (an approximation): each optical or thermal hit fires with p_fire(overvoltage) x the live
     fraction of the pixels it can land on (live: [optical, thermal]) as on a fully recovered pixel (charge
@@ -222,6 +221,7 @@ def _expected_sipm(slot, time, mask, dark, key, live, s, gens=SJ.GENERATIONS):
                 charge=(s.capacitance * s.overvoltage) * pe, candidate_overflow=no, stream_overflow=no)
 
 
+@dataclass(frozen=True)
 class Adapter:
     assets: dict
     capacities: dict
