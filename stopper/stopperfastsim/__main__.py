@@ -104,7 +104,7 @@ def cmd_stops(a):
     rng = np.random.default_rng([int(a.seed), 7])
     tables, tot = [], _Totals()
     t_start = time.perf_counter()
-    with S.cosmic_source(gdml, a.seed, a.min_ke) as src:
+    with S.cosmic_source(gdml, a.seed, a.min_ke, gen=a.gen) as src:
         done = 0
         while done < a.events:
             n = min(a.batch, a.events - done)
@@ -121,7 +121,7 @@ def cmd_stops(a):
     summary = summarise(stops, total)
     summary.update(spec=spec.get("name", ""), gap_mm=gap, tilt_deg=pose.tilt_deg,
                    yaw_deg=pose.yaw_deg, y_mm=a.y, x_mm=a.x, z_first_straw_plane_mm=z_face, centre_mm=list(stack.pose.centre),
-                   min_ke_mev=a.min_ke, step_mm=a.step, pad_mm=a.pad, seed=a.seed, wall_seconds=time.perf_counter() - t_start,
+                   generator=a.gen, min_ke_mev=a.min_ke, step_mm=a.step, pad_mm=a.pad, seed=a.seed, wall_seconds=time.perf_counter() - t_start,
                    s1_muons_per_second=total["preselected"] / max(total["seconds"]["s1"], 1e-9))
     if a.stops_out and len(stops):
         stops.to_parquet(a.stops_out)
@@ -166,7 +166,7 @@ def cmd_multi(a):
     keep = [{"stops": [], "entered": [], "crossings": []} for _ in plan]
     tots = [_Totals() for _ in plan]
     t_start = time.perf_counter()
-    with S.cosmic_source(gdml, a.seed, a.min_ke) as src:
+    with S.cosmic_source(gdml, a.seed, a.min_ke, gen=a.gen) as src:
         done = 0
         while done < a.events:
             n = min(a.batch, a.events - done)
@@ -188,7 +188,7 @@ def cmd_multi(a):
         summary = summarise(tabs["stops"], tot.total)
         summary.update(name=e["name"], spec=e["spec"].get("name", ""), gap_mm=e["gap"], tilt_deg=e["pose"].tilt_deg,
                        yaw_deg=e["pose"].yaw_deg, y_mm=e["y"], x_mm=e["x"], z_first_straw_plane_mm=z_face,
-                       centre_mm=list(stack.pose.centre), min_ke_mev=a.min_ke, step_mm=a.step, pad_mm=a.pad,
+                       centre_mm=list(stack.pose.centre), generator=a.gen, min_ke_mev=a.min_ke, step_mm=a.step, pad_mm=a.pad,
                        seed=a.seed, subrun=a.subrun, stacks_in_run=len(plan),
                        wall_seconds=wall)
         for name, tab in tabs.items():
@@ -225,10 +225,12 @@ def main(argv=None):
     p.add_argument("--yaw", type=float, default=None, help="deg (default: the spec's pose, else 0)")
     p.add_argument("--y", type=float, default=0.0, help="stack centre height [mm, Mu2e frame]")
     p.add_argument("--x", type=float, default=-3904.0, help="stack centre x [mm, Mu2e frame; default the axis]")
-    p.add_argument("--events", type=int, required=True, help="accepted CRY events")
+    p.add_argument("--events", type=int, required=True, help="accepted events (CRY events, or muons with --gen cosmicmu)")
     p.add_argument("--batch", type=int, default=200_000)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--min-ke", type=float, default=0.0, help="CRY kinetic-energy cut [MeV] (default none)")
+    p.add_argument("--gen", choices=("cry", "cosmicmu"), default="cry",
+                   help="S0 source: cry (default) or cosmicmu (EcoMug single muons; needs --min-ke > 0)")
     p.add_argument("--step", type=float, default=2.0, help="step in the stopper [mm]")
     p.add_argument("--pad", type=float, default=1000.0, help="pre-selection pad around the stopper [mm]")
     p.add_argument("--gdml")
@@ -237,11 +239,13 @@ def main(argv=None):
     p.set_defaults(fn=cmd_stops)
     m = sub.add_parser("multi", help="S0-S2 for several stoppers on one CRY sample")
     m.add_argument("--plan", required=True, help="JSON plan of stacks (see load_plan)")
-    m.add_argument("--events", type=int, required=True, help="accepted CRY events")
+    m.add_argument("--events", type=int, required=True, help="accepted events (CRY events, or muons with --gen cosmicmu)")
     m.add_argument("--batch", type=int, default=200_000)
     m.add_argument("--seed", type=int, default=1)
     m.add_argument("--subrun", type=int, default=1, help="CRY subrun (one per job keeps event keys unique)")
     m.add_argument("--min-ke", type=float, default=0.0, help="CRY kinetic-energy cut [MeV] (default none)")
+    m.add_argument("--gen", choices=("cry", "cosmicmu"), default="cry",
+                   help="S0 source: cry (default) or cosmicmu (EcoMug single muons; needs --min-ke > 0)")
     m.add_argument("--step", type=float, default=2.0, help="step in the stopper [mm]")
     m.add_argument("--pad", type=float, default=1000.0, help="pre-selection pad around each stopper [mm]")
     m.add_argument("--record", action="store_true", help="also write the entered muons and their box crossings")

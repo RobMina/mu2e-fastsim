@@ -39,10 +39,21 @@ SNAP_MM = 5.0             # largest move back along the track to put a stop poin
 SNAP_STEP_MM = 0.25
 
 
-def cosmic_source(gdml, seed, min_ke_mev=MIN_KE_MEV, raw_batch=100000):
-    """CRY on the extracted-v04 CosmicCRY box with the kinetic-energy cut min_ke_mev (default none)."""
+GENERATORS = ("cry", "cosmicmu")
+
+
+def cosmic_source(gdml, seed, min_ke_mev=MIN_KE_MEV, raw_batch=100000, gen="cry"):
+    """The S0 source on the extracted-v04 CosmicCRY box with the kinetic-energy cut min_ke_mev (default none):
+    gen "cry" = CRY showers (mu2efastsim.cosmic_cry), "cosmicmu" = single muons from the EcoMug sea-level flux
+    (mu2efastsim.cosmic_mu, on the CPU here; it needs min_ke_mev > 0). Both give the same generate() contract; for
+    cosmicmu an event is one accepted muon."""
     from mu2efastsim.cosmic_cry import CosmicConfig, CosmicSource
     cfg = dataclasses.replace(CosmicConfig.extracted(gdml), min_ke_mev=float(min_ke_mev))
+    if gen == "cosmicmu":
+        from mu2efastsim.cosmic_mu import CosmicMuSource
+        return CosmicMuSource(cfg, seed=int(seed), require_gpu=False)
+    if gen != "cry":
+        raise ValueError(f"unknown generator {gen!r} (one of {GENERATORS})")
     return CosmicSource(cfg, seed=int(seed), raw_batch=raw_batch)
 
 
