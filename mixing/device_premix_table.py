@@ -6,7 +6,8 @@ file's rate on a GPU (5 x 10k events in about 75 s), far longer on a CPU. The po
 - the four donor pools (event IDs and every collection's rows, hashed by content, so the paths do not matter), the
   sampling law, rates and skip bounds, the batch size and donor capacity of the build;
 - the tracker conditions, the CRV adapter (configuration, conditions and capacities) and both device floats;
-- the premix setup (`events_per_shift`, `build_tracker`) and the tracker capacities of the build;
+- the premix setup (`events_per_shift`, `build_tracker`), the tracker capacities of the build and any opt-in tracker
+  electronics level or pulse kernel it ran with (`TRKFASTSIM_APPROX`, `MU2EFS_PULSE_KERNEL`);
 - its time shifts, P (events_per_shift raised to be coprime with the shifts' signal counts) and the event length.
 
 A saved pool holds the first four in its key and refuses to load on any difference. It holds its shifts, P and
@@ -24,9 +25,10 @@ CONFIG.json is a `mixing.device_bench` configuration whose capacity file has a p
 A saved signal library (premix signal "library", `premix_library`) works the same way: `obtain_library` loads it if
 the path exists, else builds it (device_premix.build_library: every signal frame's primary digitised alone) and saves
 it there. It depends on the library seed (the pool's), the signal pool (event IDs and every collection's rows, by
-content), the signal frames' mc_pbtime and event length, the tracker conditions, the tracker float, and the build's
-tracker capacities and batch size; its key holds all of them and refuses to load on any difference. Loading it skips
-the build (minutes on one CPU core); the arrays are the ones the build makes.
+content), the signal frames' mc_pbtime and event length, the tracker conditions, the tracker float, the build's
+tracker capacities and batch size, and any opt-in tracker electronics level; its key holds all of them and refuses to
+load on any difference. Loading it skips the build (minutes on one CPU core); the arrays are the builder's (on another
+device or JAX build, its digis are that device's).
 """
 import argparse
 import dataclasses
@@ -113,9 +115,19 @@ def table_key(c, crv, capacity, data, law, layout, seed):
              "max_donors": int(layout.max_donors),
              "law": {k: (None if v is None else float(v)) for k, v in dict(law).items()},
              "rates": np.asarray(data["rates"], np.float64).tolist(), "skip": np.asarray(data["skip"]).tolist()}
+    _electronics(setup)
     return {"version": VERSION, "premix_seed": int(seed), "tracker_float": devfloat.NAME, "crv_float": precision.NAME,
             "pools": pools_digest(data), "conditions": conditions_digest(c), "crv": crv_digest(crv),
             "setup": digest(setup, length=None)}
+
+
+def _electronics(setup):
+    """The opt-in tracker electronics levels / pulse kernel the build digitises with (as the reuse table's key): absent
+    for the exact electronics, so the key of an exact build does not change."""
+    from trkfastsim.digi import digi_jax
+    electronics = digi_jax.electronics_key()
+    if electronics:
+        setup["electronics"] = [list(item) for item in electronics]
 
 
 def library_key(c, capacity, data, layout, timing, seed):
@@ -124,6 +136,7 @@ def library_key(c, capacity, data, layout, timing, seed):
     frames = int(np.asarray(data["sizes"])[0])
     times = {name: np.asarray(timing[name], np.float64)[:frames] for name in ("mc_pbtime", "event_length")}
     setup = {"tracker": capacity["tracker"], "batch_events": int(layout.batch_events), "timing": content_hash(times)}
+    _electronics(setup)
     return {"version": LIBRARY_VERSION, "kind": "premix signal library", "premix_seed": int(seed),
             "tracker_float": devfloat.NAME, "signal": pools_digest(data, pools=(0,)), "conditions": conditions_digest(c),
             "setup": digest(setup, length=None)}

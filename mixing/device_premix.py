@@ -865,6 +865,9 @@ def model(args, source, layout, conditions, crv, capacity, timing, output=None):
                                       layout, seed, shifts=shifts, counts=counts,
                                       length=float(np.max(timing["event_length"])), log=print)
     library = None
+    if caps.signal != "library" and getattr(args, "premix_library", None) is not None:
+        raise ValueError("premix_library is the saved signal library of premix signal \"library\"; this capacity file "
+                         f"has signal \"{caps.signal}\"")
     if caps.signal == "library":   # `premix_library`: a saved signal library, loaded or built and saved
         path = getattr(args, "premix_library", None)
         library = device_premix_table.obtain_library(None if path is None else Path(path), conditions, capacity, data,

@@ -619,7 +619,8 @@ def test_signal_library_takes_pool_and_library_digis(conditions, helpers):
 
 
 def test_signal_library_reads_no_tracker_rows(conditions, helpers):
-    """With the signal library the tracker rows are deferred (never gathered): the same digis as from the rows."""
+    """With the signal library the tracker rows reach the tracker deferred (only their shapes are read): the same
+    digis as from the rows."""
     c = conditions
     f = _frames(c, helpers)
     pool = _tracker_pool(c, [[f["A"]], [f["C"], f["D"]]])
@@ -889,8 +890,10 @@ def test_crv_truth_join_touched_equals_always(setup, touched):
     assert late.joins_truth and not always.joins_truth
     key = jax.random.key(19)
     a, ea, ua = jax.device_get(jax.jit(always.apply_with_usage)(joined, timing, always.assets, key))
-    run = jax.jit(late.apply_with_usage)
-    b, eb, ub = jax.device_get(run({**crv, "particles": particles}, timing, late.assets, key))
+    def late_run(steps, particles, timing, assets, key):    # the particles deferred, as the premix replay hands them
+        return late.apply_with_usage({**steps, "particles": {"deferred": lambda: particles}}, timing, assets, key)
+    run = jax.jit(late_run)
+    b, eb, ub = jax.device_get(run(crv, particles, timing, late.assets, key))
     assert not any(np.any(v) for v in ea.values()) and not any(np.any(v) for v in eb.values()), (ea, eb)
     assert set(eb) == set(ea) | {"truth_pdg"} and set(ub) == set(ua)
     assert np.asarray(a["digis"]["mask"]).sum() > 0
@@ -900,7 +903,7 @@ def test_crv_truth_join_touched_equals_always(setup, touched):
             np.testing.assert_array_equal(a[name][field], b[name][field], err_msg=f"{name}.{field}")
     lost = {**particles, "mask": particles["mask"] & (np.arange(4) != 1)}     # step 1's particle missing
     assert bool(jax.device_get(join(crv, lost))[1])
-    _, eb, _ = jax.device_get(run({**crv, "particles": lost}, timing, late.assets, key))
+    _, eb, _ = jax.device_get(run(crv, lost, timing, late.assets, key))
     assert bool(eb["truth_pdg"]) == touched
 
 
@@ -1045,6 +1048,12 @@ def test_signal_library_key_covers_what_the_build_reads(conditions):
                   PT.library_key(conditions, {"tracker": {**CAPS, "straws": 9}}, data, layout, timing, 3),
                   PT.library_key(conditions, {"tracker": CAPS}, data, Layout(1, 4, {"tracker": 8}, 64), timing, 3)):
         assert other != base
+    from trkfastsim.digi import digi_jax       # an opt-in electronics level is keyed; the exact electronics add nothing
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(digi_jax, "electronics_key", lambda *a: ())
+        assert PT.library_key(conditions, {"tracker": CAPS}, data, layout, timing, 3) == base
+        mp.setattr(digi_jax, "electronics_key", lambda *a: (("volt_window", 8),))
+        assert PT.library_key(conditions, {"tracker": CAPS}, data, layout, timing, 3) != base
 
 
 def test_pools_digest_covers_the_donor_pools_only():
