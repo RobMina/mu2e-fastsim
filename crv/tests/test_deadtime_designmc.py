@@ -331,3 +331,11 @@ def test_sector_calibration_scales_and_offsets():
     from crvfastsim.deadtime import fastmc as FMC
     r = FMC._design_response('{"pe_scale": 1.1, "sector_pe_scale": [["B", 2]], "sector_t_offset": [["A", -3]]}')
     assert r.sector_pe_scale == (("B", 2.0),) and r.sector_t_offset == (("A", -3.0),) and r.pe_scale == 1.1
+
+
+def test_pulse_summary_accumulates():
+    from crvfastsim.deadtime import fastmc as FMC
+    acc = FMC.pulse_summary({}, dict(pe=np.array([10.0, 20.0]), time=np.array([300.0, 500.0])))
+    FMC.pulse_summary(acc, dict(pe=np.array([30.0]), time=np.array([700.0])))
+    assert acc["pulses"] == 3 and acc["pulse_pe_sum"] == 60.0 and acc["pulse_pe_sq"] == 1400.0
+    assert acc["pulse_time_sum"] == 1500.0 and acc["pulse_time_sq"] == 830000.0

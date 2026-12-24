@@ -583,6 +583,7 @@ class Route:
         o = np.lexsort((P["idx"], P["ev"]))
         P = {k: np.asarray(v)[o] for k, v in P.items()}
         refl = P["reflected"] if getattr(fcfg, "ignore_reflected_pulses", False) and "reflected" in P else None
+        FM.pulse_summary(self.stats, P)
         t0 = time.perf_counter()
         out = CJ.finish(CJ.find_async(P["ev"], P["idx"], P["bar"], P["sipm"], P["time"], P["pe"], P["seq"],
                                       CO.sector_geom(geom, counters), cond.status, fcfg, with_pos=True,

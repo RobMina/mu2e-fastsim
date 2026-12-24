@@ -513,7 +513,7 @@ def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10,
         t4 = _time.perf_counter()
         for k, v in (("rebin_s", t1 - t0), ("optics_s", t2 - t1), ("pulses_s", t3 - t2), ("finder_s", t4 - t3)):
             timers[k] = timers.get(k, 0.0) + v
-        timers["pulses"] = timers.get("pulses", 0) + len(P["ev"])
+        FM.pulse_summary(timers, P)
         timers["deposits"] = timers.get("deposits", 0) + len(pieces["bar"])
     table = _union([FM.coinc_table(o, sr.dg) for o, sr in zip(outs, searches)])
     return table, (kept / tot if tot > 0 else float("nan"))

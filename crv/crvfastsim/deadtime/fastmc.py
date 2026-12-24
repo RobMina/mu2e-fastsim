@@ -314,6 +314,16 @@ def _concat(outs):
     return C, {k: (np.concatenate(v) if v else np.zeros(0)) for k, v in P.items()}
 
 
+def pulse_summary(acc, P):
+    """Accumulate a pulse table's count and the sums of its PE and times (and their squares) into acc: the reco pulse
+    PE mean, pulses per microbunch and time mean of a route, for comparing routes on the same microbunches."""
+    pe, t = np.asarray(P["pe"], float), np.asarray(P["time"], float)
+    for k, v in (("pulses", len(pe)), ("pulse_pe_sum", pe.sum()), ("pulse_pe_sq", (pe * pe).sum()),
+                 ("pulse_time_sum", t.sum()), ("pulse_time_sq", (t * t).sum())):
+        acc[k] = acc.get(k, 0) + (int(v) if k == "pulses" else float(v))
+    return acc
+
+
 def coinc_table(outs, geom):
     C, P = _concat(outs)
     ncl = len(C["cl_event"])
