@@ -714,7 +714,8 @@ def main(argv=None):
         if a.finder != "host":
             raise SystemExit("--surrogate-train needs --finder host (the library keeps each coincidence's first bar)")
         from crvfastsim.deadtime import surrogate as SG
-        collector = SG.Collector(SG.Units.from_env(env[1], runconfig.REGISTRY[a.rc].counters))
+        collector = SG.Collector(SG.Units.from_env(env[1], runconfig.REGISTRY[a.rc].counters),
+                                 SG.SurrogateConfig(window=tuple(float(x) for x in env[4].window)))
     t_setup = time.perf_counter() - t0
     rng = np.random.default_rng(a.seed)                 # fastmc.main's draws, in the same order
     law = FM.StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())

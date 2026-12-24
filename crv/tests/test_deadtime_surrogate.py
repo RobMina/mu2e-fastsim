@@ -22,22 +22,25 @@ def _units():
     return S.Units(SECTOR, MODULE, LAYER, K)
 
 
-def _sample(n, seed, tracks=3, noise=6, aligned=False):
+def _sample(n, seed, tracks=3, noise=6, aligned=False, span=(250, 1300), window=None):
     """Steps of n microbunches: per microbunch `tracks` tracks (a deposit in each layer of one unit at one time) and
     `noise` single-layer deposits; the exact coincidences: one per track, DELAY after it (reco frame). aligned: the
-    tracks' deposits inside one 25 ns bin (none straddles a bin edge)."""
+    tracks' deposits inside one 25 ns bin (none straddles a bin edge). span: the tracks' times; window: only tracks
+    inside it make a coincidence (a readout window)."""
     rng = np.random.default_rng(seed)
     ev, bar, t0, ed, cev, cbar, ct, unit_t = [], [], [], [], [], [], [], []
     timing = SimpleNamespace(mc_pbtime=rng.uniform(0, 100, n), reco_pbtime=rng.uniform(0, 10, n))
     for e in range(n):
         for _ in range(tracks):
             s, m = rng.integers(0, 2), rng.integers(0, 2)
-            t = 25.0 * rng.integers(10, 52) + 10.0 if aligned else rng.uniform(250, 1300)
+            t = 25.0 * rng.integers(10, 52) + 10.0 if aligned else rng.uniform(*span)
             bars = ((s * 2 + m) * 4 + np.arange(4)) * 2 + rng.integers(0, 2)
             ev += [e] * 4
             bar += list(bars)
             t0 += list(t + rng.uniform(0, 2, 4) - timing.mc_pbtime[e])
             ed += list(rng.uniform(2, 6, 4))
+            if window is not None and not window[0] <= t <= window[1]:
+                continue
             cev.append(e)
             cbar.append(bars[0])
             ct.append(t + DELAY - timing.reco_pbtime[e])
@@ -109,3 +112,34 @@ def test_training_needs_the_first_bar():
     coinc["bar"] = np.full(len(coinc["bar"]), -1)
     with pytest.raises(ValueError, match="host finder"):
         col.add(steps, timing, coinc)
+
+
+def test_zones_of_the_readout_window():
+    cfg = S.SurrogateConfig(window=(400.0, 1200.0), edge_ns=50.0)       # start bin 16, end bin 48, 2 bins per edge
+    zones = S._zone(np.array([0, 13, 14, 16, 18, 19, 40, 45, 46, 48, 50, 51, 67]), cfg)
+    np.testing.assert_array_equal(zones, [0, 0, 1, 3, 5, 6, 6, 6, 7, 9, 11, 12, 12])
+    assert S._nzones(cfg) == 13 and S._nzones(S.SurrogateConfig()) == 1
+    assert not S._zone(np.arange(68), S.SurrogateConfig()).any()
+
+
+def test_window_zones_keep_deposits_outside_the_window_silent():
+    """Tracks outside the readout window make no coincidence: keyed on the window zone, their cells draw only
+    their own (empty) cells; without the zone they draw the inside cells' coincidences (the count, an average over
+    the window, stays about right; the times do not)."""
+    units, window = _units(), (500.0, 1000.0)
+    lib = {}
+    for name, cfg in (("zones", S.SurrogateConfig(window=window)), ("plain", S.SurrogateConfig())):
+        col = S.Collector(units, cfg)
+        for seed in range(3):
+            col.add(*_sample(60, seed, span=(100, 1600), window=window))
+        lib[name] = col.build()
+    assert S._config(lib["zones"]["config"]).window == window
+    steps, timing, coinc = _sample(80, 21, span=(100, 1600), window=window)
+    n_ref = len(coinc["ev"])
+    out = {k: S.apply(steps, timing, v, units, np.random.default_rng(3)) for k, v in lib.items()}
+    assert abs(len(out["zones"]["ev"]) - n_ref) <= 0.15 * n_ref
+
+    def outside(o):                                  # share of coincidences whose track lies outside the window
+        t = o["tstart"] + timing.reco_pbtime[o["ev"]] - DELAY
+        return float(np.mean((t < window[0] - 2 * 25.0) | (t > window[1] + 2 * 25.0)))
+    assert outside(out["zones"]) == 0.0 and outside(out["plain"]) > 0.3

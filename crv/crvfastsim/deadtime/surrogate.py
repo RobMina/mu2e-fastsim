@@ -8,8 +8,12 @@ that made them:
   frame: the step time plus the microbunch's MC phase, folded into the bunch period, as onspill and designmc fold
   the pulses).
 - Features of a cell: the deposit per layer of the unit's steps in the bin and the ``lookback_ns`` before it; the
-  key is (unit, layers above ``layer_mev`` in that window, layers above it in the bin alone (the onset), bin of the
-  window's k-th highest layer deposit in ``edep_edges``), k the sector's coincidence layers (SectorMap.k).
+  key is (unit, zone of the bin against the readout window, layers above ``layer_mev`` in that window, layers above
+  it in the bin alone (the onset), bin of the window's k-th highest layer deposit in ``edep_edges``), k the sector's
+  coincidence layers (SectorMap.k). The zone (with ``window``, the chain's readout window in the same folded frame):
+  before the window, each bin within ``edge_ns`` of its start or of its end, inside it, after it. Deposits outside
+  the window make no coincidence and those at its edges make truncated ones, so a cell there draws only cells of
+  its own place in the window.
 - Training (``Collector``, fed by the exact route batch by batch): each exact coincidence goes to its first member's
   unit, at the bin of its start time minus ``delay_ns`` (learned when None: the median distance from a
   coincidence's start to the most energetic deposit bin of its unit before it), moved to the bin with an onset
@@ -51,6 +55,17 @@ class SurrogateConfig:
     period: float = 1695.0
     delay_ns: float | None = None
     delay_search_ns: float = 300.0
+    window: tuple | None = None          # the chain's readout window (lo, hi) in the folded frame of the bins
+    edge_ns: float = 150.0               # bins this close to an edge of the window are keyed one by one
+
+
+def _config(text):
+    """A SurrogateConfig from its JSON (a library's ``config``): lists back to tuples."""
+    d = json.loads(str(text))
+    d["edep_edges"] = tuple(d["edep_edges"])
+    if d.get("window") is not None:
+        d["window"] = tuple(float(x) for x in d["window"])
+    return SurrogateConfig(**d)
 
 
 class Units:
@@ -108,9 +123,27 @@ def _features(steps, timing, units, cfg):
     return pe_, pu, nlay, cur, eb, dep.sum(-1)
 
 
-def _key(unit, nlay, cur, eb, cfg):
+def _nzones(cfg):
+    e = int(np.ceil(cfg.edge_ns / cfg.bin_ns))
+    return 1 if cfg.window is None else 4 * e + 5
+
+
+def _zone(bins, cfg):
+    """Zone of each time bin against the readout window (0 without one): before it, one zone per bin within
+    edge_ns of its start (either side), inside it, one per bin within edge_ns of its end (either side), after it."""
+    bins = np.asarray(bins, np.int64)
+    if cfg.window is None:
+        return np.zeros(len(bins), np.int64)
+    e = int(np.ceil(cfg.edge_ns / cfg.bin_ns))
+    lo, hi = (int(np.floor(w / cfg.bin_ns)) for w in cfg.window)
+    s, t = bins - lo, hi - bins                       # bins after the start bin, bins before the end bin
+    return np.select([s < -e, s <= e, t < -e, t <= e],
+                     [0, 1 + (s + e), 4 * e + 4, 2 * e + 3 + (e - t)], 2 * e + 2).astype(np.int64)
+
+
+def _key(unit, zone, nlay, cur, eb, cfg):
     ne = len(cfg.edep_edges) + 2
-    return ((unit * 8 + nlay) * 8 + cur) * ne + (eb + 1)
+    return ((((unit * _nzones(cfg) + zone) * 8 + nlay) * 8 + cur) * ne + (eb + 1)).astype(np.int64)
 
 
 class Collector:
@@ -207,11 +240,12 @@ class Collector:
         shift = cells["bin"][rc] * cfg.bin_ns
         for k in ("time", "tstart", "tend"):
             r[k] = r[k] - shift                                   # relative to the cell's bin start
-        key = _key(cells["unit"], cells["nlay"], cells["cur"], cells["eb"], cfg)
+        zone = _zone(cells["bin"], cfg)
+        key = _key(cells["unit"], zone, cells["nlay"], cells["cur"], cells["eb"], cfg)
         ko = np.argsort(key, kind="stable")
         out = dict(config=json.dumps(dataclasses.asdict(dataclasses.replace(cfg, delay_ns=delay))),
                    cell_key=key[ko], cell_first=first[ko], cell_count=count[ko],
-                   coarse_key=_key(cells["unit"], cells["nlay"], cells["cur"], np.full(len(key), -1), cfg)[ko],
+                   coarse_key=_key(cells["unit"], zone, cells["nlay"], cells["cur"], np.full(len(key), -1), cfg)[ko],
                    n_bunches=self.n, n_coinc=len(rec["ev"]), n_attributed=int(keep.sum()),
                    unexplained=float(1.0 - keep.mean()) if len(keep) else 0.0)
         out.update({f"rec_{k}": v for k, v in r.items() if k not in ("ev", "unit")})
@@ -231,12 +265,12 @@ def load(path):
 def apply(steps, timing, lib, units, rng):
     """The surrogate coincidence table of a batch of microbunches (events are timing rows; fastmc.coinc_table's
     columns, bar the first member's)."""
-    cfg = SurrogateConfig(**json.loads(str(lib["config"])))
-    cfg = dataclasses.replace(cfg, edep_edges=tuple(cfg.edep_edges))
+    cfg = _config(lib["config"])
     pe_, pu, nlay, cur, eb, _ = _features(steps, timing, units, cfg)
     p_idx, b_idx = np.nonzero(nlay > 0)
     ev, unit, b = pe_[p_idx], pu[p_idx], b_idx
-    key = _key(unit, nlay[p_idx, b_idx], cur[p_idx, b_idx], eb[p_idx, b_idx], cfg)
+    zone = _zone(b, cfg)
+    key = _key(unit, zone, nlay[p_idx, b_idx], cur[p_idx, b_idx], eb[p_idx, b_idx], cfg)
     keys, kfirst, kcount = np.unique(lib["cell_key"], return_index=True, return_counts=True)
     pos = np.searchsorted(keys, key)
     hit = pos < len(keys)
@@ -248,8 +282,8 @@ def apply(steps, timing, lib, units, rng):
         ck = lib["coarse_key"]
         co = np.argsort(ck, kind="stable")
         ckeys, cfirst, ccount = np.unique(ck[co], return_index=True, return_counts=True)
-        want = _key(unit[miss], nlay[p_idx, b_idx][miss], cur[p_idx, b_idx][miss], np.full(int(miss.sum()), -1),
-                    cfg)
+        want = _key(unit[miss], zone[miss], nlay[p_idx, b_idx][miss], cur[p_idx, b_idx][miss],
+                    np.full(int(miss.sum()), -1), cfg)
         q = np.searchsorted(ckeys, want)
         ch = q < len(ckeys)
         ch[ch] = ckeys[q[ch]] == want[ch]
@@ -284,7 +318,11 @@ def apply(steps, timing, lib, units, rng):
 def _parser():
     import argparse
     ap = argparse.ArgumentParser(description="deadtime ladder with the tabulated coincidence surrogate (CPU, NumPy)")
-    ap.add_argument("--lib", type=Path, required=True, help="library npz (deadtime_resident --surrogate-train)")
+    ap.add_argument("--lib", type=Path, required=True,
+                    help="library npz (deadtime_resident --surrogate-train); with --train-from, the library written")
+    ap.add_argument("--train-from", type=Path, default=None, metavar="COINC",
+                    help="build the library on the CPU instead of applying it: the exact route's --save-coinc table of "
+                         "the same pools, seed, --batch and bunches (its mixed steps are drawn again here)")
     ap.add_argument("--pools", type=Path, required=True, help="manifest JSON of dumped pool files")
     ap.add_argument("--tracks", type=Path, required=True, help="npz with t_trk: stock selected track times")
     ap.add_argument("--bunches", type=int, default=2000)
@@ -310,6 +348,9 @@ def main(argv=None):
     rc = runconfig.get(a.rc)
     counters = runconfig.REGISTRY[a.rc].counters
     units = Units.from_env(rc.geometry(), counters)
+    window = tuple(float(x) for x in rc.chain_config(jax=True).window)
+    if a.train_from:
+        return _train_from(a, pools, units, approx, window)
     lib = load(a.lib)
     t_setup = time.perf_counter() - t0
     rng = np.random.default_rng(a.seed)                 # the exact route's mixing draws, in the same order
@@ -345,6 +386,38 @@ def main(argv=None):
         np.savez_compressed(a.save_coinc, n=a.bunches, route="surrogate", **coinc)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(rep, indent=1, default=float))
+
+
+def _train_from(a, pools, units, approx, window):
+    """The library of a saved exact coincidence table: the steps of each batch drawn again in the exact route's order
+    (same seed, batch and bunches), the table's coincidences of that batch, Collector.add, build, save."""
+    from crvfastsim import onspill
+    from . import fastmc as FM
+    C = dict(np.load(a.train_from, allow_pickle=False))
+    n = int(C.pop("n"))
+    if n != a.bunches:
+        raise SystemExit(f"{a.train_from} holds {n} microbunches, not --bunches {a.bunches}")
+    ev = np.asarray(C["ev"], np.int64)
+    rng = np.random.default_rng(a.seed)
+    law = FM.StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
+                      if a.intensity_from else None)
+    timing_all = FM.event_timing(a.bunches, rng, law)
+    collector, cursor = Collector(units, SurrogateConfig(window=window)), None
+    for b0 in range(0, a.bunches, a.batch):
+        b1 = min(b0 + a.batch, a.bunches)
+        steps, _, _, cursor = FM.draw(pools, b1 - b0, rng, law, approx, cursor)
+        tm = onspill.EventTiming(timing_all.keys[:b1 - b0], timing_all.mc_pbtime[b0:b1],
+                                 timing_all.reco_pbtime[b0:b1], timing_all.event_length[b0:b1], law.period)
+        sel = (ev >= b0) & (ev < b1)
+        c = {k: (v[sel] - b0 if k == "ev" else v[sel]) for k, v in C.items() if np.ndim(v) and len(v) == len(ev)}
+        collector.add(steps, tm, c)
+    lib = collector.build()
+    save(lib, a.lib)
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(dict(route="surrogate-train", coinc=str(a.train_from), lib=str(a.lib),
+                                     n_coinc=int(lib["n_coinc"]), unexplained=float(lib["unexplained"]),
+                                     cells=int(len(lib["cell_key"])), config=json.loads(str(lib["config"]))),
+                                indent=1))
 
 
 if __name__ == "__main__":
