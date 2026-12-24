@@ -74,6 +74,7 @@ class State(NamedTuple):
 
 
 LANE_KEY_TAG = 0x1A7E
+TAU_KEY_TAG = 0x7A0D     # the decay proper time's root (initial_state), apart from the lane keys'
 
 
 def lane_keys(key, pid):
@@ -379,13 +380,20 @@ def transport_resident(fm, geom, prm, key, st, chunk=200, min_bucket=256):
 
 def initial_state(key, x, p3, t, q, prm, pid=None):
     """State from start positions (N,3) mm, momenta (N,3) MeV/c, times (N,) ns and charges (N,), in float64, or in
-    float32 under jax.enable_x64(False). pid: particle ids for the per-particle keys (default 0..N-1)."""
+    float32 under jax.enable_x64(False). pid: particle ids (default 0..N-1) for the per-particle keys and the decay
+    proper time, each drawn from the particle's id: a slice of the inputs with its ids gets the rows of the whole."""
     fdt = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
     x, p3 = np.asarray(x, np.float64), np.asarray(p3, np.float64)
     p = np.linalg.norm(p3, axis=1)
     n = len(p)
-    tau_max = jax.random.exponential(key, (n,), fdt) * TAU_MU if prm.decay else jnp.full(n, jnp.inf, fdt)
+    pid = np.arange(n) if pid is None else np.asarray(pid)
+    if prm.decay:
+        root = jax.random.fold_in(key, TAU_KEY_TAG)
+        tau_max = jax.vmap(lambda i: jax.random.exponential(jax.random.fold_in(root, i), (), fdt))(
+            jnp.asarray(pid, jnp.uint32)) * TAU_MU
+    else:
+        tau_max = jnp.full(n, jnp.inf, fdt)
     return State(jnp.asarray(x, fdt), jnp.asarray(p3 / p[:, None], fdt), jnp.asarray(p, fdt), jnp.asarray(t, fdt),
                  jnp.zeros(n, fdt), tau_max, jnp.asarray(q, fdt), jnp.zeros(n, jnp.int32),
                  jnp.full(n, -1, jnp.int32), jnp.zeros(n, jnp.int32),
-                 lane_keys(key, np.arange(n) if pid is None else pid), jnp.zeros(n, jnp.int32))
+                 lane_keys(key, pid), jnp.zeros(n, jnp.int32))
