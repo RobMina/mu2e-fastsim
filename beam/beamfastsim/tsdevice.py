@@ -94,6 +94,25 @@ def default_min_bucket():
 def gather_floor():
     """Gathered sub-batch floor of the step (TSDEV_GATHER_FLOOR, else 256 on a GPU and 16 on a CPU)."""
     return GATHER_FLOOR if GATHER_FLOOR is not None else (CPU_GATHER_FLOOR if _on_cpu() else GPU_GATHER_FLOOR)
+
+
+# The CPU defaults of dedx_fraction, ts_chunk and default_pool (with ds_gather) change the lane layout only. Every
+# particle draws from its own key and step count, so float64 results agree with the GPU layout to rounding; in float32,
+# XLA's shape-dependent rounding moves single lanes' step counts, and the samples agree statistically (stop fraction,
+# foil profile, stop radius, stop-time quantiles), as the approximations are judged.
+def dedx_fraction():
+    """Fraction of the lanes in the gathered dE/dx bucket (TSDEV_DEDX_FRACTION, else 0.5 on a CPU and 0 on a GPU)."""
+    return DEDX_FRACTION if DEDX_FRACTION is not None else (CPU_DEDX_FRACTION if _on_cpu() else GPU_DEDX_FRACTION)
+
+
+def ts_chunk():
+    """TS steps per resident chunk (TSDEV_TS_CHUNK, else 64 on a CPU and 256 on a GPU)."""
+    return TS_CHUNK if TS_CHUNK is not None else (CPU_TS_CHUNK if _on_cpu() else GPU_TS_CHUNK)
+
+
+def default_pool():
+    """TS lanes in flight when load_chain gets none (TSDEV_POOL, else 2048 on a CPU and every input on a GPU)."""
+    return POOL if POOL is not None else (CPU_POOL if _on_cpu() else None)
 # Material-cap shortening cascade: per level, the lanes still over a cap gathered into at most this fraction of the
 # batch (every lane as the fallback); the last level runs the remaining rounds. "" runs every round on every lane.
 SHRINK_MARGIN_F32 = 1e-2
@@ -111,8 +130,9 @@ MATERIAL_FRACTION = float(os.environ.get("TSDEV_MATERIAL_FRACTION", 0.5))
 # dE/dx of every material (the step caps' mean loss) only on the lanes whose step chord has material, gathered into a
 # bucket of this fraction of the lanes when they fit (every lane otherwise, so no lane waits); 0 (default) computes it
 # on every lane. A lane without material has a zero column sum, so its caps never read its dE/dx: per-lane results are
-# those of the every-lane path.
-DEDX_FRACTION = float(os.environ.get("TSDEV_DEDX_FRACTION", 0.0))
+# those of the every-lane path. Unset: 0.5 on a CPU (the cost is per lane), 0 on a GPU.
+DEDX_FRACTION = float(os.environ["TSDEV_DEDX_FRACTION"]) if os.environ.get("TSDEV_DEDX_FRACTION") else None
+CPU_DEDX_FRACTION, GPU_DEDX_FRACTION = 0.5, 0.0
 # the field at a step's end point (evaluated for its coverage check) is kept in the state and read as the next step's
 # start field instead of evaluating the same point again; a lane whose state holds none (a fresh or refilled lane)
 # makes that step evaluate every lane. The same point gives the same field up to XLA's rounding in the two contexts
@@ -124,7 +144,14 @@ FIELD_REUSE = os.environ.get("TSDEV_FIELD_REUSE", "0") == "1"
 # otherwise, so no lane waits); 0 (default) runs both on every lane. Per-lane arithmetic is that of the every-lane
 # path up to XLA's shape-dependent rounding (float64 agrees to rounding; float32 can move single lanes).
 VACUUM_FIRST = float(os.environ.get("TSDEV_VACUUM_FIRST", 0.0))
-TS_CHUNK = int(os.environ.get("TSDEV_TS_CHUNK", 256))     # TS steps per resident chunk (refill and compaction between)
+# TS steps per resident chunk (refill and compaction between): TSDEV_TS_CHUNK, else 64 on a CPU (finished lanes leave
+# the per-lane cost sooner) and 256 on a GPU (fewer host round trips)
+TS_CHUNK = int(os.environ["TSDEV_TS_CHUNK"]) if os.environ.get("TSDEV_TS_CHUNK") else None
+CPU_TS_CHUNK, GPU_TS_CHUNK = 64, 256
+# TS lanes in flight for load_chain and the bench hooks: TSDEV_POOL, else 2048 on a CPU (smaller buckets once the
+# lanes thin out) and every input on a GPU
+POOL = int(os.environ["TSDEV_POOL"]) if os.environ.get("TSDEV_POOL") else None
+CPU_POOL = 2048
 # generic (non-tube) solids: the lanes whose chord box meets the box of any of them compute their interval lengths
 # in a gathered bucket of this fraction of the lanes (every lane when more are candidates); 0 computes every lane
 SOLID_FRACTION = float(os.environ.get("TSDEV_SOLID_FRACTION", 0.25))
@@ -468,7 +495,8 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
             h, xn, un, ok = jnp.where(accept, hv, h), jnp.where(pick, xv, xn), jnp.where(pick, uv, un), ok | accept
             cols = jnp.where(pick, colsv, cols)
 
-        kd = min(n_lanes, max(gather_floor(), int(np.ceil(n_lanes * DEDX_FRACTION)))) if DEDX_FRACTION > 0 else n_lanes
+        frac = dedx_fraction()
+        kd = min(n_lanes, max(gather_floor(), int(np.ceil(n_lanes * frac)))) if frac > 0 else n_lanes
         if kd >= n_lanes or not M:
             dedx = dedx_all(pms, mass)
         else:
@@ -954,7 +982,8 @@ def load_chain(gdml, field_config, offline_root, maps, ds_geom_file, ds_offline_
                settings=Settings(), ds_prm=dst.Params(), pool=None, dtype="float64"):
     """Device chain from the TS GDML, the TS field configuration and maps, the DS geometry and the DS field map
     (with a persistent compilation cache configured, every compile is cached: cache_every_compile). The device
-    tables are built in precision_scope(dtype), and the chain runs in it (run_chain, stream_chain, run_ds_only)."""
+    tables are built in precision_scope(dtype), and the chain runs in it (run_chain, stream_chain, run_ds_only).
+    pool None: default_pool() (TSDEV_POOL, else 2048 lanes on a CPU and every input on a GPU)."""
     from mu2efastsim import devloops
     from . import fieldmap
     from .tsgeometry import Geometry
@@ -965,7 +994,8 @@ def load_chain(gdml, field_config, offline_root, maps, ds_geom_file, ds_offline_
         tsf = DeviceField.from_config(field_config, offline_root, maps)
         dsg = dsgeometry.from_offline(ds_geom_file, ds_offline_root)
         fm = fieldmap.to_device(fieldmap.load(ds_map))
-        return build_chain(tsf, tsg, fm, dsg, settings, ds_prm, ts_chunk=TS_CHUNK, pool=pool, dtype=dtype)
+        return build_chain(tsf, tsg, fm, dsg, settings, ds_prm, ts_chunk=ts_chunk(),
+                           pool=default_pool() if pool is None else pool, dtype=dtype)
 
 
 def load_reference(path, limit=None):
@@ -1011,7 +1041,6 @@ def _bench_resident(vacuum_step=_VS, vacuum_turn_cap=_VT):
         chain = load_chain(_env("TSDEV_GDML"), _env("TSDEV_FIELD_CONFIG"), _env("TSDEV_OFFLINE_ROOT"),
                            _env("TSDEV_MAPS"), _env("TSDEV_DS_GEOM"), _env("TSDEV_DS_OFFLINE_ROOT"),
                            _env("TSDEV_DS_MAP"),
-                           pool=int(os.environ["TSDEV_POOL"]) if os.environ.get("TSDEV_POOL") else None,
                            settings=settings, dtype=os.environ.get("TSDEV_DTYPE", "float64"))
         _BENCH_RESIDENT[key] = ref, chain
     return _BENCH_RESIDENT[key]
@@ -1087,7 +1116,8 @@ def main(argv=None):
                     help="approximation ts_vacuum_step: also cap those steps at this turning angle [rad] "
                          "(default %(default)s, level long; 0: the sagitta cap only, level sagitta)")
     ap.add_argument("--limit", type=int)
-    ap.add_argument("--pool", type=int, help="TS lanes in flight (default: all inputs)")
+    ap.add_argument("--pool", type=int,
+                    help="TS lanes in flight (default: TSDEV_POOL, else 2048 on a CPU and all inputs on a GPU)")
     ap.add_argument("--dtype", choices=("float64", "float32"), default="float64")
     ap.add_argument("--out", required=True)
     from mu2efastsim import approximations
