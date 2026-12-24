@@ -829,3 +829,27 @@ def test_device_entrant_draw_as_before(jnp, options):
         np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
     for x, y in zip(ec.sample_entrants(lib, q, u, return_far=True), _old_sample_entrants(lib, q, u)):
         np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+
+
+@pytest.mark.parametrize("fraction", [1, 8, 10**6])
+@pytest.mark.parametrize("dmax", [5.0, 60.0])
+def test_far_only_key_pool_is_the_pool_over_every_row(jnp, monkeypatch, fraction, dmax):
+    """Nearest rule with far = "cell": the K-pool runs only on the far entrants (a gathered block, or every row when
+    the block is too small); the donors are those of the pool over every row (the old sampler), in both dtypes."""
+    import jax
+    monkeypatch.setattr(ec, "FAR_POOL_FRACTION", fraction)
+    rng = np.random.default_rng(12)
+    library = _entrant_library(rng)
+    states = _entrant_states(rng, 600)
+    q = {k: jnp.asarray(v) for k, v in states.items()}
+    q["valid"] = jnp.asarray(np.arange(600) < 590)
+    u = jnp.asarray(rng.random(600))
+    for dtype in (np.float64, np.float32):
+        lib = _entrant_device(jnp, library, selection="nearest", nearest_k=3, far="cell", dmax=dmax, neighbors=2,
+                              dtype=dtype)
+        new = jax.jit(lambda q, u, lib=lib: ec.sample_entrants(lib, q, u, return_far=True))(q, u)
+        old = jax.jit(lambda q, u, lib=lib: _old_sample_entrants(lib, q, u))(q, u)
+        for x, y in zip(new, old):
+            assert x.dtype == y.dtype
+            np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+        assert np.asarray(new[-1]).sum() > 0                   # some far entrants take the cell draw

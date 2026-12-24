@@ -343,17 +343,26 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
     start, count = a["starts"][o], a["counts"][o]
     donor = D.cell_draw_jax(a["order"], start, count, uniform)
     K = lib.radius_neighbors          # key_neighbors (DeviceLibrary's neighbour field)
+    nearest_rule = lib.meta.get("selection") == "nearest"
+    kpool_args = None
     if K:
         # the K nearest in the position key within the cell, as device_chain.sample_donors' radius neighbours; the
         # bisection runs in a device loop (unrolled and fused with the entry features, the XLA CPU compile takes hours)
         draw = (uniform * K).astype(jnp.int64)
         kk = a["key_sorted"]          # packed on the host: a device gather here makes the CPU compile take hours
         iters = int(max(lib.meta["max_cell"], 1)).bit_length() + 1
-        eligible = D.key_pool_jax(kk, a["key_order"], a["entry_key"], start, count, key, K, iters)
-        pooled = jnp.take_along_axis(eligible, jnp.minimum(draw, K - 1)[:, None], axis=1)[:, 0]
-        donor = jnp.where(count <= K, donor, pooled)
+
+        def kpool(st, ct, kq, dr, kk=kk, iters=iters):     # bound now: the nearest search below rebinds iters
+            eligible = D.key_pool_jax(kk, a["key_order"], a["entry_key"], st, ct, kq, K, iters)
+            return jnp.take_along_axis(eligible, jnp.minimum(dr, K - 1)[:, None], axis=1)[:, 0]
+        if nearest_rule:
+            # under the nearest rule the cell draw serves only the far entrants (far="cell"; none with far="g4"):
+            # the K-pool runs after the nearest search, on those rows only (_far_kpool)
+            kpool_args = (kpool, draw)
+        else:
+            donor = jnp.where(count <= K, donor, kpool(start, count, key, draw))
     far = jnp.zeros(q["valid"].shape, bool)
-    if lib.meta.get("selection") == "nearest":
+    if nearest_rule:
         W, kq = lib.meta["window"], lib.meta["nearest_k"]
         dmax = lib.meta["max_entry_distance"]
         g5 = (g * ne + ie) * nc + ic
@@ -376,6 +385,8 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
                                                k=kq, argmin=lib.meta.get("nearest_argmin", True))
         far = far & q["valid"]
         if lib.meta["far"] == "cell":
+            if kpool_args is not None:
+                donor = _far_kpool(*kpool_args, donor, far & (count > K), start, count, key)
             donor = jnp.where(far, donor, nearest)
             fallback = jnp.where(far, fallback, oe | oc | op | ~known)
         else:
@@ -387,6 +398,33 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
     if return_far:
         return donor, fallback & q["valid"], edge, slot, position, far
     return donor, fallback & q["valid"], edge, slot, position
+
+
+FAR_POOL_FRACTION = 8      # K-pool rows for the far entrants: 1 / 8 of the entrant rows (CE: about 4.5 % far)
+
+
+def _far_kpool(kpool, draw, donor, need, start, count, key):
+    """``donor`` with the K-pool draw on the rows ``need`` (far entrants in cells of more than K entries), the other
+    rows unchanged. The rows are gathered into a block of 1 / FAR_POOL_FRACTION of the rows and the pool runs on that
+    block; a batch with more such rows runs it on every row. Either way each row gets the same pool draw as the pool
+    over all rows (the pool is computed row by row)."""
+    import jax
+    import jax.numpy as jnp
+    m = donor.shape[0]
+    cap = max(64, -(-m // FAR_POOL_FRACTION))
+    if cap >= m:
+        return jnp.where(need, kpool(start, count, key, draw), donor)
+    n = jnp.sum(need)
+
+    def block(_):
+        idx = jnp.nonzero(need, size=cap, fill_value=0)[0]
+        pooled = kpool(start[idx], count[idx], key[idx], draw[idx])
+        dest = jnp.where(jnp.arange(cap) < n, idx, m)           # padding slots write nowhere
+        return donor.at[dest].set(pooled, mode="drop")
+
+    def every_row(_):
+        return jnp.where(need, kpool(start, count, key, draw), donor)
+    return jax.lax.cond(n <= cap, block, every_row, None)
 
 
 def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.Caps = dc.Caps(),
