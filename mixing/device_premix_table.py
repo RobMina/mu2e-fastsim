@@ -34,7 +34,8 @@ from hepsimlib.library.hashing import content_hash, digest
 
 from .device_reuse_table import SHIFT_TOLERANCE, conditions_digest
 
-VERSION = 3                     # bump when the pool's content, layout or key changes
+VERSION = 4                     # bump when the pool's content, layout or key changes (4: tracker draws keyed by
+                                # event and step; older pools hold the old random numbers and are refused)
 SCALARS = ("shifts", "events_per_shift", "length", "margin", "pairs", "reco_pbtime")
 
 
