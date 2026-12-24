@@ -24,7 +24,6 @@ from hepsimkernels import slabcompare
 from hepsimkernels.slabcompare import (ME, UNIT, Sample, chi2, chi2_bins, compare_samples, cuts_from_log,  # noqa: F401
                                        quantile_edges, run_fast, summary, table)  # (moved there; names kept)
 
-from . import emsc
 
 CODE = {"annihil": 2, "eBrem": 16, "eIoni": 17, "primary": 56}
 BRANCHES = ["evt", "trk", "pdg", "code", "parent_id", "p", "px", "py", "pz", "x", "y", "z", "pstop", "pxstop",
@@ -107,10 +106,6 @@ def main(argv=None):
     ap.add_argument("--no-annihilation", action="store_true")
     ap.add_argument("--events", type=int, help="fast-arm primaries (default: as many as Geant4)")
     ap.add_argument("--seed", type=int, help="fast-arm seed (default: the case's)")
-    ap.add_argument("--max-step", type=float, help="fast-arm msc step cap [mm] (default: thickness / 10)")
-    ap.add_argument("--hard-per-step", type=float, help="fast-arm least hard collisions per msc step cap")
-    ap.add_argument("--mott", choices=("table", "mckinley", "none"), help="e- Mott factor on hard collisions "
-                    "(default: emsc.MOTT); mckinley and none are diagnostics")
     ap.add_argument("--pair", action="store_true", help="loss_pair of the two case directories given")
     ap.add_argument("--out")
     a = ap.parse_args(argv)
@@ -120,14 +115,11 @@ def main(argv=None):
         if a.out:
             Path(a.out).write_text(text)
         return
-    if a.mott:
-        emsc.MOTT = a.mott
     if a.table:
         print(table([r for c in a.cases for r in (lambda x: x if isinstance(x, list) else [x])(
             json.loads(Path(c).read_text()))]))
         return
-    kw = {k: v for k, v in (("max_step", a.max_step), ("hard_per_step", a.hard_per_step)) if v is not None}
-    rep = [compare(c, a.msc, not a.no_annihilation, a.events, a.seed, **kw) for c in a.cases]
+    rep = [compare(c, a.msc, not a.no_annihilation, a.events, a.seed) for c in a.cases]
     text = json.dumps(rep, indent=1)
     print(text)
     if a.out:

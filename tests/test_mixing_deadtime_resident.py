@@ -1,6 +1,7 @@
 """mixing.deadtime_resident on the tiny CRV setup of test_mixing_device_crv, in the device float of
 MU2EFS_DEVICE_FLOAT: the route's pulses against Adapter.apply with the same keys, tier promotion, per-block
 buffer growth, tier scaling, the shipped capacity file and the coincidence table."""
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -143,9 +144,11 @@ def test_grow_and_new_tiers_without_compiling(setup):
     assert rows == R.ROWS_QUANTUM and list(route.tiers) == [16, rows] and route.stats["new_tiers"] == 1
     new = route.tiers[rows]
     assert "photon_blocks" not in new and "substep_blocks" not in new
+    assert set(R.SCALE_ROWS) - set(caps) == {"sipm_inputs"}       # sipm_inputs: only with sipm_input "compact"
     for name in R.SCALE_ROWS:
-        assert new[name] == -(-caps[name] * rows // 16)
-    assert new["thermal"] == caps["thermal"] and new["binomial"] == "stable"
+        if name in caps:
+            assert new[name] == -(-caps[name] * rows // 16)
+    assert "sipm_inputs" not in new and new["thermal"] == caps["thermal"] and new["binomial"] == "stable"
     route.grow(16, ["crv_substeps", "crv_digis"])                  # no demand: every substep block doubles
     assert route.tiers[16]["substep_blocks"] == [10, 12] and route.tiers[16]["photon_blocks"] == [3, 4]
     assert route.tiers[16]["digis"] == 2 * caps["digis"] and route.tiers[16]["substeps"] == caps["substeps"]
@@ -280,3 +283,243 @@ def test_an_ahead_of_time_compile_reads_the_persistent_cache(tmp_path):
         env=env, cwd=root).stdout.strip().splitlines()[-1])
     first, second = run(), run()
     assert first == 0 and second >= 1 and any((tmp_path / "cache").iterdir())
+
+
+def test_host_step_gate_drops_out_of_window_steps(setup):
+    """step_gate "host" drops the steps device_crv's step gate rejects before packing: the same pulses as the device
+    gate on the steps without them (those take the same rows), the dropped ones counted; steps that are all inside
+    the window give the device gate's pulses unchanged."""
+    caps = capacity(**ROOMY)
+    steps, timing = mixed()
+    k = len(steps["event"])
+    P0 = R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7)
+    host = R.Route(env_of(setup), {16: caps}, u=4, step_gate="host")
+    assert_same(host.pulses(steps, timing, seed=7), P0)
+    assert host.stats["steps_dropped"] == 0
+    # out-of-window copies (before 100 ns and after 1500 ns), interleaved per event
+    late = {c: np.asarray(v).copy() for c, v in steps.items()}
+    late["t0"] = np.full(k, 1550.)
+    late["t1"] = np.full(k, 1551.)
+    early = {c: np.asarray(v).copy() for c, v in steps.items()}
+    early["t0"] = np.full(k, 20.)
+    early["t1"] = np.full(k, 21.)
+    order = np.argsort(np.concatenate([steps["event"]] * 3), kind="stable")
+    mixed3 = {c: np.concatenate([np.asarray(early[c]), np.asarray(steps[c]), np.asarray(late[c])])[order]
+              for c in steps}
+    assert not R.Route(env_of(setup), {16: caps}, u=4, step_gate="host").gate(early, timing).any()
+    assert not R.Route(env_of(setup), {16: caps}, u=4, step_gate="host").gate(late, timing).any()
+    route = R.Route(env_of(setup), {16: caps}, u=4, step_gate="host")
+    assert_same(route.pulses(mixed3, timing, seed=7), P0)
+    assert route.stats["steps_dropped"] == 2 * k
+
+
+@pytest.mark.parametrize("nan_end_time", ["skip", "start"])
+def test_host_step_gate_equals_the_device_gate(setup, nan_end_time):
+    """Route.gate is device_crv's step gate (both NaN end-time rules) or a malformed payload or bar, on times at and
+    around the window edges, the kept band before it, straddling steps, wrapped times and non-zero mc_pbtime."""
+    geom, cond, cfg, counters, tabs, pmap = setup
+    lo, hi = cfg.window
+    rng = np.random.default_rng(3)
+    n, k = 5, 4000
+    edges = np.array([lo - 100, lo, hi, D.PERIOD, 0.])
+    near = edges[rng.integers(0, len(edges), k)] + rng.choice([-1e-9, 0., 1e-9, -.5, .5, -30., 30.], k)
+    t0 = np.where(rng.random(k) < .6, near, rng.uniform(-2 * D.PERIOD, 3 * D.PERIOD, k))
+    t1 = t0 + np.where(rng.random(k) < .5, rng.uniform(0., 200., k), rng.uniform(-D.PERIOD, D.PERIOD, k))
+    t1[rng.random(k) < .05] = np.nan
+    t0[rng.random(k) < .02] = np.nan
+    t1[rng.random(k) < .01] = np.inf
+    ev = np.sort(rng.integers(0, n, k))
+    steps = {name: np.ones(k) for name in D.STEP_FLOATS}
+    steps.update(event=ev, bar=rng.integers(0, geom.nbars, k), pdg=np.full(k, 13, np.int64), t0=t0, t1=t1,
+                 edep=np.full(k, .5), p1=np.full(k, 1000.), len=np.full(k, .1))
+    steps["bar"][rng.random(k) < .01] = geom.nbars
+    steps["bar"][rng.random(k) < .01] = -1
+    steps["edep"][rng.random(k) < .01] = -1.
+    steps["x0"][rng.random(k) < .01] = np.nan
+    timing = SimpleNamespace(mc_pbtime=np.array([0., 37.5, -12.25, D.PERIOD - 1., -D.PERIOD + 3.]),
+                             reco_pbtime=np.zeros(n), event_length=np.full(n, 1675.))
+    gated = SimpleNamespace(window=cfg.window, response=SimpleNamespace(nan_end_time=nan_end_time))
+    route = R.Route((None, geom, counters, cond, gated, tabs, pmap), {16: capacity(**ROOMY)}, u=4, step_gate="host")
+    t1d = np.where(np.isnan(t1), t0, t1) if nan_end_time == "start" else t1
+    keep = np.asarray(D._step_gate(jax.numpy.asarray(t0), jax.numpy.asarray(t1d),
+                                   jax.numpy.asarray(timing.mc_pbtime[ev]), lo, hi))
+    bad = np.isinf(t0) | np.isinf(t1) | (steps["bar"] < 0) | (steps["bar"] >= geom.nbars) | (steps["edep"] < 0)
+    for name in D.STEP_FLOATS:
+        bad |= ~np.isfinite(steps[name])
+    got = route.gate(steps, timing)
+    assert keep.any() and (~keep & ~bad).any() and (bad & ~keep).any()
+    np.testing.assert_array_equal(got, keep | bad)
+
+
+def test_host_step_gate_keeps_malformed_steps_for_the_device(setup):
+    """A malformed step outside the window is not dropped: the device flags it (crv_input is fatal)."""
+    caps = capacity(**ROOMY)
+    steps, timing = mixed()
+    bad = {c: np.asarray(v).copy() for c, v in steps.items()}
+    bad["t0"][0], bad["t1"][0], bad["edep"][0] = 20., 21., -1.
+    route = R.Route(env_of(setup), {16: caps}, u=4, step_gate="host")
+    assert route.gate(bad, timing)[0]
+    with pytest.raises(RuntimeError, match="crv_input"):
+        route.pulses(bad, timing, seed=7)
+    bar = {c: np.asarray(v).copy() for c, v in steps.items()}         # a bar index out of range, outside the window
+    bar["t0"][0], bar["t1"][0], bar["bar"][0] = 20., 21., -1
+    assert route.gate(bar, timing)[0]
+    with pytest.raises(RuntimeError, match="crv_input"):
+        route.pulses(bar, timing, seed=7)
+    with pytest.raises(ValueError, match="step_gate"):
+        R.Route(env_of(setup), {16: caps}, u=4, step_gate="both")
+
+
+def test_compact_sipm_input_grows_and_scales(setup):
+    """sipm_inputs grows on crv_sipm_inputs and scales with a new tier's rows; tiers without it are unchanged."""
+    caps = {**capacity(**ROOMY), "sipm_input": "compact", "sipm_inputs": 64}
+    route = R.Route(env_of(setup), {16: caps}, u=4)
+    route.grow(16, ["crv_sipm_inputs"])
+    assert route.tiers[16]["sipm_inputs"] == 128 and route.stats["regrown_by"] == {"crv_sipm_inputs": 1}
+    rows = route.tier_for(40)
+    assert route.tiers[rows]["sipm_inputs"] == int(np.ceil(128 * rows / 16))
+    plain = R.Route(env_of(setup), {16: capacity(**ROOMY)}, u=4)
+    rows = plain.tier_for(40)                                      # tier_for replaces the tiers dict
+    assert "sipm_inputs" not in plain.tiers[rows]
+
+
+# ------------------------------------------------------------------------------------------------ device finder
+def coincident(n=6, seed=1):
+    """Steps of n microbunches that each cross the four bars within a few ns (a four-layer coincidence each in the
+    tiny setup), sorted by event, and their timing."""
+    rng = np.random.default_rng(seed)
+    ev = np.repeat(np.arange(n), 4)
+    k = len(ev)
+    bar = np.tile(np.arange(4), n)
+    steps = {name: np.zeros(k) for name in D.STEP_FLOATS}
+    t0 = 400. + 150. * ev + rng.uniform(0., 2., k)
+    steps.update(event=ev, bar=bar, pdg=np.full(k, 13, np.int64), t0=t0, t1=t0 + .1, x0=bar * 30.,
+                 x1=bar * 30. + .1, pz0=np.full(k, 1000.), p1=np.full(k, 1000.), len=np.full(k, 2.),
+                 edep=np.full(k, 3.))
+    timing = SimpleNamespace(mc_pbtime=np.zeros(n), reco_pbtime=np.full(n, 10.), event_length=np.full(n, 1675.))
+    return steps, timing
+
+
+def sorted_table(t):
+    o = np.lexsort((np.asarray(t["time"]), np.asarray(t["stype"]), np.asarray(t["ev"])))
+    return {k: np.asarray(v)[o] for k, v in t.items()}
+
+
+def test_device_finder_options_without_compiling(setup):
+    caps = capacity(**ROOMY)
+    host = R.Route(env_of(setup), {16: caps}, u=4)
+    dev = R.Route(env_of(setup), {16: caps}, u=4, finder="device")
+    assert host.finder == "host" and "cluster_fields" not in host._caps(16) and "coinc_tiers" not in host._caps(16)
+    assert dev._caps(16)["cluster_fields"] == "on" and dev._caps(16)["coinc_tiers"] == R.DEVICE_COINC_TIERS
+    assert "coinc_tiers" not in dev.tiers[16]                       # the tier keeps the file's capacities
+    own = R.Route(env_of(setup), {16: {**caps, "coinc_tiers": [[2, 64]]}}, u=4, finder="device")
+    assert own._caps(16)["coinc_tiers"] == [[2, 64]]
+    with pytest.raises(ValueError, match="finder"):
+        R.Route(env_of(setup), {16: caps}, u=4, finder="gpu")
+    with pytest.raises(RuntimeError, match="finder"):
+        dev.pulses(*mixed(), seed=7)
+    with pytest.raises(RuntimeError, match="finder"):
+        host.device_coinc(*mixed(), seed=7)
+    # the finder's flags grow its buffers: the widest hit row, every tier's events (at most u), the combinations
+    dev.grow(16, ["crv_coinc_hits"])
+    assert dev.tiers[16]["coinc_tiers"][-1] == [1, 8192, 16, 512]
+    assert dev.tiers[16]["coinc_tiers"][0] == [4, 512, 12, 64]
+    dev.grow(16, ["crv_coinc_tier_events", "crv_coinc_combinations"])
+    assert [t[0] for t in dev.tiers[16]["coinc_tiers"]] == [4, 4, 2, 2]
+    assert dev.tiers[16]["coinc_combinations"] == 2 * caps["coinc_combinations"]
+    assert dev.stats["regrown_by"] == {"crv_coinc_hits": 1, "crv_coinc_tier_events": 1, "crv_coinc_combinations": 1}
+    # the default hit tiers widen from the file's coinc_hits; a file's wider event rows are kept; K stops at its cap
+    assert R.device_coinc_tiers({"coinc_hits": 600}) == [[2, 1024, 16, 128], [1, 2048, 16, 256], [1, 4096, 16, 512]]
+    assert R.device_coinc_tiers({"coinc_hits": 5000}) == [[1, 10000, 16, 512]]
+    wide = R.Route(env_of(setup), {16: {**caps, "coinc_tiers": [[8, 64]], "coinc_combinations": 64}}, u=4,
+                   finder="device")
+    wide.grow(16, ["crv_coinc_tier_events", "crv_coinc_combinations"])
+    assert wide.tiers[16]["coinc_tiers"] == [[8, 64]] and wide.tiers[16]["coinc_combinations"] == 128
+    with pytest.raises(RuntimeError, match="host finder"):
+        wide.grow(16, ["crv_coinc_combinations"])
+    empty = R.coinc_from_device(None, setup[0])
+    assert set(empty) == {"ev", "stype", "time", "tstart", "tend", "pe", "nhits", "nlayers", "pe_layer", "pe_side",
+                          "pos", "bar"} and len(empty["ev"]) == 0
+
+
+def test_device_finder_slots_grow_to_the_demand():
+    """crv_coinc_combinations with the finder's demand: coinc_combinations grows to the main buffer's (and plain
+    tiers') slots, a cluster-slot tier to its slots and CLUSTER_MARGIN x its clusters; tiers within their demand are
+    unchanged; past a cap the group stops naming the host finder."""
+    caps = {"coinc_hits": 128, "coinc_combinations": 64,
+            "coinc_tiers": [[4, 512, 12, 64], [2, 1024], [1, 2048, 16, 256]]}
+    usage = {"coinc_slots": 40, "coinc_tier_1_slots": 20, "coinc_tier_1_clusters": 70, "coinc_tier_2_slots": 90,
+             "coinc_tier_3_slots": 9, "coinc_tier_3_clusters": 100}
+    grown = json.loads(json.dumps(caps))
+    R.grow_slots(grown, usage)
+    assert grown["coinc_combinations"] == 90                     # the plain tier's demand, above the main buffer's
+    assert grown["coinc_tiers"] == [[4, 512, 20, 88], [2, 1024], [1, 2048, 16, 256]]
+    within = json.loads(json.dumps(caps))
+    R.grow_slots(within, {**usage, "coinc_tier_2_slots": 10, "coinc_tier_1_clusters": 10})
+    assert within["coinc_combinations"] == 64 and within["coinc_tiers"][0] == [4, 512, 20, 64]
+    for over in ({"coinc_tier_1_slots": R.CLUSTER_SLOTS_K_MAX + 1}, {"coinc_tier_3_clusters": R.CLUSTER_SLOTS_MAX + 1},
+                 {"coinc_slots": R.COINC_COMBINATIONS_MAX + 1}):
+        with pytest.raises(RuntimeError, match="host finder"):
+            R.grow_slots(json.loads(json.dumps(caps)), {**usage, **over})
+    assert R.DEVICE_COINC_TIERS[-1][2] <= R.CLUSTER_SLOTS_K_MAX
+
+
+def test_device_finder_rows_grow_to_the_demand():
+    """crv_coinc_hits and crv_coinc_tier_events with the finder's demand: the widest row grows to the widest event
+    (rounded up to HIT_ROW_STEP), only the tiers whose events outnumbered their rows grow (to that count, at most u);
+    without a demand they double as before."""
+    caps = {"coinc_tiers": [[1, 512], [1, 1024], [1, 4096]]}
+    wide = json.loads(json.dumps(caps))
+    R.grow_hits(wide, {"coinc_max_hits": 4100})
+    assert wide["coinc_tiers"][-1] == [1, 4096 + R.HIT_ROW_STEP]
+    R.grow_hits(wide)
+    assert wide["coinc_tiers"][-1] == [1, 2 * (4096 + R.HIT_ROW_STEP)]
+    busy = json.loads(json.dumps(caps))
+    R.grow_tier_events(busy, 4, {"coinc_tier_1_events": 1, "coinc_tier_2_events": 3, "coinc_tier_3_events": 0})
+    assert busy["coinc_tiers"] == [[1, 512], [3, 1024], [1, 4096]]
+    R.grow_tier_events(busy, 4, {"coinc_tier_1_events": 0, "coinc_tier_2_events": 9, "coinc_tier_3_events": 0})
+    assert busy["coinc_tiers"][1] == [4, 1024]                     # at most u
+    blind = json.loads(json.dumps(caps))
+    R.grow_tier_events(blind, 4)
+    assert blind["coinc_tiers"] == [[2, 512], [2, 1024], [2, 4096]]
+
+
+@pytest.mark.parametrize("finder_caps", [{"coinc_tiers": [[2, 64]]},
+                                         {"coinc_hits": 2, "coinc_tiers": [[4, 64, 8, 16]]}],
+                         ids=["side_slots", "cluster_slots"])
+def test_device_finder_equals_the_host_finder(setup, finder_caps):
+    """finder "device": the same pulses through the device finder give the host finder's coincidence table (to
+    rounding; bar is not carried), and the response has no host finder time; with the events in a tier row whose
+    combinations are slotted per first-stage cluster too."""
+    caps = {**capacity(**ROOMY), **finder_caps}
+    steps, timing = coincident()
+    host = R.Route(env_of(setup), {16: caps}, u=4)
+    dev = R.Route(env_of(setup), {16: caps}, u=4, finder="device")
+    a, b = sorted_table(R.respond(steps, timing, host, 7)), sorted_table(R.respond(steps, timing, dev, 7))
+    assert len(a["ev"]) > 0 and a.keys() == b.keys() and dev.stats["finder_s"] == 0.0
+    assert (b["bar"] == -1).all()
+    for name in ("ev", "stype", "nhits", "nlayers"):
+        np.testing.assert_array_equal(b[name], a[name], err_msg=name)
+    for name in ("time", "tstart", "tend", "pe", "pe_layer", "pe_side", "pos"):
+        np.testing.assert_allclose(b[name], a[name], rtol=1e-5, atol=1e-3, err_msg=name)
+
+
+@pytest.mark.slow   # a compile per regrowth
+def test_device_finder_flags_grow_in_place(setup):
+    """A device finder overflow grows the tier's finder buffers where it is (no promotion: more rows would not help)
+    and gives the roomy tier's table."""
+    roomy = {**capacity(**ROOMY), "coinc_tiers": [[2, 64]]}
+    steps, timing = coincident()
+    first = R.Route(env_of(setup), {16: roomy}, u=4, finder="device")
+    ref = R.respond(steps, timing, first, 7)
+    # the roomy tier after any charge-buffer growth of its own run: below, only the finder buffers can overflow (a
+    # charge-buffer overflow is row-driven and would rightly promote the group to the 32-row tier)
+    tight = {**first.tiers[16], "coinc_hits": 1, "coinc_tiers": [[1, 2]]}
+    route = R.Route(env_of(setup), {16: tight, 32: tight}, u=4, finder="device")
+    got = R.respond(steps, timing, route, 7)
+    stats = {k: route.stats[k] for k in ("promoted_by", "regrown_by", "groups_by_tier")}
+    assert route.stats["promoted"] == 0 and route.stats["regrown"] >= 1, stats
+    assert set(route.stats["regrown_by"]) <= set(R.COINC_FLAGS) and set(route.stats["groups_by_tier"]) == {16}, stats
+    a, b = sorted_table(ref), sorted_table(got)
+    for name in a:
+        np.testing.assert_allclose(b[name], a[name], rtol=1e-5, atol=1e-3, err_msg=name)

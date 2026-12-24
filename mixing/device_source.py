@@ -83,8 +83,14 @@ def pack_source(source, layout):
     return data, constants
 
 
-def sample_overlay(pools, state, key, ordinal, size, *, layout, law):
-    """Pure JAX: return masked mixed rows, receipt, candidate cursor state and errors."""
+def sample_overlay(pools, state, key, ordinal, size, *, layout, law, given=None, primary=True):
+    """Pure JAX: return masked mixed rows, receipt, candidate cursor state and errors.
+
+    Premixed background pool only (mixing.device_premix; the defaults leave every operation as it was): `given`
+    ({"intensity" [b], "counts" [b, 4], "start" [b, 4]}) replays the overlay of pool events instead of drawing it:
+    no intensity, Poisson or skip draws, donors start + arange(d) per stream, the donor cursors unchanged, the CRV rows
+    tagged with `occurrence` as the tracker rows, and the receipt gets donor_start. primary=False (the pool build)
+    leaves the primary slot out."""
     import jax
     import jax.numpy as jnp
     from jax.scipy.special import ndtri
@@ -92,25 +98,35 @@ def sample_overlay(pools, state, key, ordinal, size, *, layout, law):
     b, d = layout.batch_events, layout.max_donors
     event_mask = jnp.arange(b) < size
     slots = ((jnp.arange(b, dtype=jnp.uint64) + ordinal) % pools["sizes"][0].astype(jnp.uint64)).astype(jnp.int64)
-    intensity_key, poisson_key, skip_key = jax.random.split(key, 3)
-    uniform = jax.random.uniform(intensity_key, (b,), dtype=jnp.float64)
-    prob = law["lower"] + (law["upper"] - law["lower"]) * uniform
-    prob = jnp.clip(prob, jnp.finfo(jnp.float64).tiny, jnp.nextafter(1., 0.))
-    intensity = jnp.rint(jnp.clip(jnp.exp(law["mu"] + law["sigma"] * ndtri(prob)),
-                                law["cut_min"], np.nextafter(law["cut_max"], law["cut_min"]))).astype(jnp.int64)
-    intensity = jnp.where(event_mask, intensity, 0)
-    counts = jax.random.poisson(poisson_key, intensity[:, None] * pools["rates"], dtype=jnp.int64)
-    counts = jnp.where(event_mask[:, None], counts, 0)
-    count_error = jnp.any((counts < 0) | (counts > d))
-    bounded = jnp.clip(counts, 0, d)
-    initial = jax.random.randint(skip_key, (4,), 0, pools["skip"] + 1, dtype=jnp.int64)
-    cursors = jnp.where(state["first"], initial % pools["sizes"][1:], state["cursors"])
-    before = jnp.cumsum(bounded, axis=0) - bounded
-    donors = (cursors[None, :, None] + before[:, :, None] + jnp.arange(d)) % pools["sizes"][None, 1:, None]
+    if given is None:
+        intensity_key, poisson_key, skip_key = jax.random.split(key, 3)
+        uniform = jax.random.uniform(intensity_key, (b,), dtype=jnp.float64)
+        prob = law["lower"] + (law["upper"] - law["lower"]) * uniform
+        prob = jnp.clip(prob, jnp.finfo(jnp.float64).tiny, jnp.nextafter(1., 0.))
+        intensity = jnp.rint(jnp.clip(jnp.exp(law["mu"] + law["sigma"] * ndtri(prob)),
+                                    law["cut_min"], np.nextafter(law["cut_max"], law["cut_min"]))).astype(jnp.int64)
+        intensity = jnp.where(event_mask, intensity, 0)
+        counts = jax.random.poisson(poisson_key, intensity[:, None] * pools["rates"], dtype=jnp.int64)
+        counts = jnp.where(event_mask[:, None], counts, 0)
+        count_error = jnp.any((counts < 0) | (counts > d))
+        bounded = jnp.clip(counts, 0, d)
+        initial = jax.random.randint(skip_key, (4,), 0, pools["skip"] + 1, dtype=jnp.int64)
+        cursors = jnp.where(state["first"], initial % pools["sizes"][1:], state["cursors"])
+        before = jnp.cumsum(bounded, axis=0) - bounded
+        donors = (cursors[None, :, None] + before[:, :, None] + jnp.arange(d)) % pools["sizes"][None, 1:, None]
+    else:   # premixed pool: the pool events' draws and sequential donors (device_premix)
+        intensity = jnp.where(event_mask, given["intensity"].astype(jnp.int64), 0)
+        counts = jnp.where(event_mask[:, None], given["counts"].astype(jnp.int64), 0)
+        count_error = jnp.any((counts < 0) | (counts > d))
+        bounded = jnp.clip(counts, 0, d)
+        cursors = state["cursors"]
+        start = given["start"].astype(jnp.int64)
+        donors = (start[:, :, None] + jnp.arange(d)) % pools["sizes"][None, 1:, None]
     donor_mask = jnp.arange(d) < bounded[:, :, None]
     frames = donors + pools["starts"][None, 1:, None]
     occurrence = jnp.concatenate([slots[:, None], frames.reshape(b, 4 * d)], axis=1)
-    valid = jnp.concatenate([event_mask[:, None], donor_mask.reshape(b, 4 * d)], axis=1)
+    first_slot = event_mask[:, None] if primary else jnp.zeros((b, 1), bool)
+    valid = jnp.concatenate([first_slot, donor_mask.reshape(b, 4 * d)], axis=1)
     pwidth = jnp.where(valid, pools["maxkey"][occurrence] + 1, 0)
     poffset = (jnp.cumsum(pwidth, axis=1) - pwidth).reshape(-1)
     go = pools["collections"]["gen"]["offsets"]
@@ -140,7 +156,8 @@ def sample_overlay(pools, state, key, ordinal, size, *, layout, law):
         else:
             columns["sp"] = columns["sp"] + poffset[owner]
         mixed[name] = {"columns": columns, "mask": row_mask, "event": owner // (1 + 4 * d)}
-        if name == "tracker":   # source frame of each step (global pool index; -1 for the primary): donor reuse
+        if name == "tracker" or (given is not None and name == "crv"):
+            # source frame of each step (global pool index; -1 for the primary): donor reuse, premixed pool
             mixed[name]["occurrence"] = jnp.where(row_mask & (owner % (1 + 4 * d) != 0), occurrence[owner], -1)
         totals[name] = total
         row_errors.append(total > capacity)
@@ -155,10 +172,16 @@ def sample_overlay(pools, state, key, ordinal, size, *, layout, law):
         receipt["selections"][stream] = {
             "counts": counts[:, column], "donors": jnp.where(mask, donors[:, column], -1),
             "mask": mask, "source_event_ids": jnp.where(mask[:, :, None], pools["ids"][frames[:, column]], 0),
-            "initial_cursor": cursors[column],
-            "next_cursor": (cursors[column] + bounded[:, column].sum()) % pools["sizes"][column + 1]}
-    next_state = {"first": jnp.array(False),
-                  "cursors": (cursors + bounded.sum(axis=0)) % pools["sizes"][1:]}
+            # the stream cursors only on the drawn path: a replay (premixed pool) does not read or move them
+            **({"initial_cursor": cursors[column],
+                "next_cursor": (cursors[column] + bounded[:, column].sum()) % pools["sizes"][column + 1]}
+               if given is None else {})}
+    if given is None:
+        next_state = {"first": jnp.array(False),
+                      "cursors": (cursors + bounded.sum(axis=0)) % pools["sizes"][1:]}
+    else:   # premixed pool: the donor cursors do not move
+        next_state = {"first": state["first"], "cursors": state["cursors"]}
+        receipt["donor_start"] = jnp.where(event_mask[:, None], start, -1)
     batch = {"keys": pools["ids"][slots], "signal_indices": slots,
              "event_mask": event_mask, "collections": mixed, "ordinal": ordinal, "size": size}
     return batch, receipt, next_state, errors

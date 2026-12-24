@@ -36,7 +36,7 @@ def test_range_table_ranges_out_and_agrees_far_from_it():
     assert loss[:2] == pytest.approx(tin[:2])                 # 4.2 and 15.8 MeV range out in 9.5 mm Al
     assert loss[2] < tin[2] and loss[2] > E.dedx_restricted(al, p[2:3], 1e9)[0] * 9.525   # dE/dx rises along it
     assert loss[3] == pytest.approx(E.dedx_restricted(al, p[3:], 1e9)[0] * 9.525, rel=1e-3)
-    tg, rg = T._RANGE_TABLES["G4_Al"]
+    tg, rg = T.range_table(al)
     assert np.interp(15.85, tg, rg) == pytest.approx(7.7, abs=0.2)   # CSDA range of a 60 MeV/c muon [mm]
     assert np.all(np.diff(rg) > 0) and rg[0] == 0.0
 
