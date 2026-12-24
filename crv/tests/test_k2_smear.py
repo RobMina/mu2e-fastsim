@@ -686,3 +686,83 @@ def test_small_sigma_matches_the_exact_rows(setup):
     j, top = gi["EX.log_threshold"], np.abs(np.diag(ex["H_gg"])).max()
     assert sm["H_gg"][j, j] < 1e-12 * top and ex["H_gg"][j, j] < 1e-12 * top
 
+
+
+def test_zz_diag_wide_soft(geom):
+    """TEMPORARY diagnostic (to be reverted): the wide chord with 0.5 mm edges against the brute force with the full
+    soft overlap and with evaluate's model (only the outer end's two soft terms). Always fails, printing numbers."""
+    se, sigma = 0.5, 24.0
+    c = geom.center[[2, 5]]
+    y = c[:, 1]
+    sx, sz = np.array([0.1, -0.05]), np.array([3.0, -2.8])
+    x = np.array([-200.0, 300.0])
+    z = c[:, 2] + np.array([4.0, -10.0])
+    lines = dict(x0=x - sx * y - K.DET_X_OFFSET, z0=z - sz * y, t0=np.array([80.0, 120.0]), sx=sx, sz=sz)
+    p, d, chord_fn = _context(geom, lines)
+    sm = SM.Smear(sigma, edge_sigma_mm=se)
+    pl = SM.plan(p, d, geom, sm, ["EX"])["EX"]
+    r = _rows(pl, TH0, chord_fn, _synthetic_forward(), sm)
+    keys, E = _local(r)
+    pairs = np.unique(keys // 4)
+    loc, _ = chord_fn(TH0, r["line"][pairs], r["bar"][pairs])
+
+    def overlap_outer(a, b, H, se_=se):
+        lo, hi = jnp.minimum(a, b), jnp.maximum(a, b)
+        L = hi - lo
+        left = 0.5 * (a + b) < 0
+        ins = jnp.where(left, _S(hi + H, se_) - _S(hi - H, se_), _S(H - lo, se_) - _S(-H - lo, se_))
+        return ins / L
+
+    def resp(l_):
+        dt = l_.dtype
+        HL = HALF_LENGTH
+        fw = overlap_outer(l_[1], l_[4], HALF_W)
+        fl = _overlap(l_[2], l_[5], HL, se)
+        lm = 0.5 * (l_[2] + l_[5])
+        dist = jnp.stack([HL + lm, HL + lm, HL - lm, HL - lm])
+        pe = R0 * fw * fl * jnp.exp(-dist / LAMBDA) * jnp.asarray([1.0, 0.9, 1.1, 1.0], dt)
+        q = jnp.log(jnp.maximum(pe, jnp.finfo(dt).tiny))
+        t = 0.5 * (l_[6] + l_[7]) + dist / SPEED
+        return jnp.stack([q, t], 1)
+    f = jax.jit(jax.vmap(resp))
+    jf = jax.jit(jax.vmap(jax.jacfwd(resp)))
+
+    def fwd_outer(bars, L_):
+        L_ = jnp.asarray(np.asarray(L_, np.float64))
+        v, J = np.asarray(f(L_), np.float64), np.asarray(jf(L_), np.float64)
+        J = np.concatenate([J, np.zeros(J.shape[:3] + (2,))], -1)
+        return v[..., 0], v[..., 1], J, np.isfinite(v[..., 0])
+
+    def err(La, Lb):
+        d_ = np.sqrt(np.maximum(np.einsum("kii->ki", La), np.einsum("kii->ki", Lb)).clip(0, None))
+        sc = d_[:, :, None] * d_[:, None, :] + 1e-12 * max(d_.max() ** 2, 1e-300)
+        return np.abs(La - Lb) / sc
+
+    def brute(fwd, n_log, n_mid):
+        out = [_brute_information(lc, sigma, se, False, fwd, n_log, n_mid) for lc in loc]
+        return np.concatenate([o[0][o[1]] for o in out])
+    soft = _synthetic_forward(se)
+    B = brute(soft, 320, 200)
+    Bf = brute(soft, 1280, 800)
+    Bo = brute(fwd_outer, 320, 200)
+    E2 = _local(_rows(pl, TH0, chord_fn, _synthetic_forward(),
+                      SM.Smear(sigma, edge_sigma_mm=se, ramp_points=32, across_cells=32, max_ramp_cells=16)))[1]
+    out = [f"pairs {len(pairs)} keys {len(keys)} shapes E {E.shape} B {B.shape} E2 {E2.shape}"]
+    for name, a, b in (("E-B", E, B), ("B-Bfine", B, Bf), ("E-Bouter", E, Bo), ("B-Bouter", B, Bo),
+                       ("E-Efine", E, E2)):
+        if a.shape != b.shape:
+            out.append(f"{name}: shapes {a.shape} {b.shape}")
+            continue
+        e = err(a, b)
+        i = np.unravel_index(e.argmax(), e.shape)
+        out.append(f"{name}: max {e.max():.4g} at {i}; a {a[i]:.6g} b {b[i]:.6g} diag a {a[i[0], i[1], i[1]]:.6g} "
+                   f"b {b[i[0], i[1], i[1]]:.6g} diag a {a[i[0], i[2], i[2]]:.6g} b {b[i[0], i[2], i[2]]:.6g}")
+    i = np.unravel_index(err(E, B).argmax(), E.shape)
+    pq = keys[i[0]] // 4
+    out.append(f"worst pair {pq}: line {r['line'][pq]} bar {r['bar'][pq]} X {r['X'][pq]} E {r['E'][pq]}")
+    for cc in range(K.K_LOC):
+        dE, dB = np.einsum("kii->ki", E)[:, cc], np.einsum("kii->ki", B)[:, cc]
+        if np.abs(dE - dB).max() > 1e-3 * max(np.abs(dB).max(), 1e-300):
+            out.append(f"col {cc} ({K.LOCAL_NAMES[cc]}) E/B-1: " + " ".join(f"{a_ / b_ - 1:+.4f}" if b_ > 0 else "nan"
+                                                                   for a_, b_ in zip(dE, dB)))
+    pytest.fail("\n".join(out))
