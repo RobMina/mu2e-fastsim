@@ -743,43 +743,26 @@ def test_zz_diag_wide_soft(geom):
         return np.concatenate([o[0][o[1]] for o in out])
     soft = _synthetic_forward(se)
     B = brute(soft, 320, 200)
-    Bf = brute(soft, 1280, 800)
-    Bo = brute(fwd_outer, 320, 200)
+    import time
     out = []
-    for kw in (dict(ramp_points=32), dict(across_cells=32), dict(max_ramp_cells=16),
-               dict(across_cells=32, max_ramp_cells=16)):
-        smk = SM.Smear(sigma, edge_sigma_mm=se, **kw)
+    far = _lines(geom, 10, seed=5, slope=0.25, end_frac=0.0, x_frac=0.5, min_slope=0.05)
+    near = _lines(geom, 10, seed=7, slope=0.25, end_frac=0.5, x_frac=0.5, min_slope=0.05)
+    ctx = {"far": _context(geom, far), "near": _context(geom, near)}
+    fwd0 = _synthetic_forward()
+    for m in (12, 16, 20, 24, 32):
+        smk = SM.Smear(sigma, edge_sigma_mm=se, ramp_points=m)
         plk = SM.plan(p, d, geom, smk, ["EX"])["EX"]
-        rk = _rows(plk, TH0, chord_fn, _synthetic_forward(), smk)
-        kk_, Ek = _local(rk)
-        same = np.array_equal(kk_, keys)
-        ek = err(Ek, B) if same else np.full(1, np.nan)
-        out.append(f"knob {kw}: keys same {same}; err vs B {np.nanmax(ek):.4g}; ramp nodes "
-                   f"{int(np.sum(plk['node_kind'] == SM.B_NODE))}")
-    E2 = Ek
-    # node chords come from the group's representative bar, shifted to first order (D) to the other bars
-    rep_of = pl["rep"][pl["pair_grp"]]
-    for pq_ in pairs[:10]:
-        lc_p, _ = chord_fn(TH0, r["line"][[pq_]], r["bar"][[pq_]])
-        b_rep = rep_of[np.flatnonzero((pl["pair_bar"] == r["bar"][pq_]))[0]] if False else None
-        out.append(f"pair {pq_} bar {r['bar'][pq_]} X {np.round(r['X'][pq_], 2)} loc {np.round(lc_p[0], 3)}")
-    out.append(f"group reps {pl['rep']} pair bars {pl['pair_bar']} pair grp {pl['pair_grp']}")
-    out.append(f"pairs {len(pairs)} keys {len(keys)} shapes E {E.shape} B {B.shape} E2 {E2.shape}")
-    for name, a, b in (("E-B", E, B), ("B-Bfine", B, Bf), ("E-Bouter", E, Bo), ("B-Bouter", B, Bo),
-                       ("E-Efine", E, E2)):
-        if a.shape != b.shape:
-            out.append(f"{name}: shapes {a.shape} {b.shape}")
-            continue
-        e = err(a, b)
-        i = np.unravel_index(e.argmax(), e.shape)
-        out.append(f"{name}: max {e.max():.4g} at {i}; a {a[i]:.6g} b {b[i]:.6g} diag a {a[i[0], i[1], i[1]]:.6g} "
-                   f"b {b[i[0], i[1], i[1]]:.6g} diag a {a[i[0], i[2], i[2]]:.6g} b {b[i[0], i[2], i[2]]:.6g}")
-    i = np.unravel_index(err(E, B).argmax(), E.shape)
-    pq = keys[i[0]] // 4
-    out.append(f"worst pair {pq}: line {r['line'][pq]} bar {r['bar'][pq]} X {r['X'][pq]} E {r['E'][pq]}")
-    for cc in range(K.K_LOC):
-        dE, dB = np.einsum("kii->ki", E)[:, cc], np.einsum("kii->ki", B)[:, cc]
-        if np.abs(dE - dB).max() > 1e-3 * max(np.abs(dB).max(), 1e-300):
-            out.append(f"col {cc} ({K.LOCAL_NAMES[cc]}) E/B-1: " + " ".join(f"{a_ / b_ - 1:+.4f}" if b_ > 0 else "nan"
-                                                                   for a_, b_ in zip(dE, dB)))
+        kk_, Ek = _local(_rows(plk, TH0, chord_fn, fwd0, smk))
+        ek = err(Ek, B) if np.array_equal(kk_, keys) else np.full(1, np.nan)
+        line = f"ramp_points {m}: wide err vs B {np.nanmax(ek):.4g};"
+        for nm, (pp, dd, cf) in ctx.items():
+            for sg in (24.0, 76.0):
+                smk = SM.Smear(sg, edge_sigma_mm=se, ramp_points=m)
+                plk = SM.plan(pp, dd, geom, smk, ["EX"])["EX"]
+                _rows(plk, TH0, cf, fwd0, smk)                       # warm the forward's shapes
+                t0 = time.perf_counter()
+                rk = _rows(plk, TH0, cf, fwd0, smk)
+                t1 = time.perf_counter()
+                line += f" {nm} s{int(sg)} {t1 - t0:.2f}s {len(rk['q'])} rows;"
+        out.append(line)
     pytest.fail("\n".join(out))
