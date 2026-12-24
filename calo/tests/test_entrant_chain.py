@@ -524,6 +524,9 @@ def test_bench_entry_point_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(bench, "_ENTRANT_CHAINS", {})
     prepared = bench.bench_prepare_entrants(6, seed=5, batch=4)
     assert len(prepared["batches"]) == 2
+    assert all("event_id" in t for _, t in prepared["batches"])
+    assert bench.entrant_batch() == bench.CPU_ENTRANT_BATCH                 # the tests run on a CPU backend
+    assert bench.entrant_rows(4) == 8 and bench.entrant_rows(4096) == 5184
     for dtype in ("float64", "float32"):
         outs = bench.bench_entrants(prepared, dtype=dtype, key_neighbors=8, rows=64, hits=64)
         assert len(outs) == 2 and not any(bench.overflow(outs).values())

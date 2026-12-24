@@ -32,9 +32,11 @@ W7 default, example::
 The stock-steps entry: ``calofastsim.bench:bench_steps --prepare calofastsim.bench:bench_prepare``, boundary
 "CE CaloShowerSteps -> calo hits + clusters".
 
-Batches: ``BATCH`` (65,536 events) for the default parametric response, which runs fastest at large batches;
-the waveform response runs fastest at ``WAVEFORM_BATCH`` (4,096): ``--prepare calofastsim.bench:
-bench_prepare_waveform`` with ``--kwargs '{"digi_response": "waveform", ...}'``.
+Batches: ``BATCH`` (65,536 events) for the default parametric response, which runs fastest at large batches on a
+GPU; the entrant chain on a CPU backend takes ``CPU_ENTRANT_BATCH`` (the steps chain on one core: batch 1,024 runs
+1.31-1.47x faster than 65,536); the waveform response runs fastest at ``WAVEFORM_BATCH`` (4,096): ``--prepare
+calofastsim.bench:bench_prepare_waveform`` with ``--kwargs '{"digi_response": "waveform", ...}'``. The entrant
+batches carry event ids, so their results per event do not depend on the batch size.
 """
 from __future__ import annotations
 
@@ -188,8 +190,24 @@ def bench_steps(prepared, dtype="float64", digi_response="parametric", seed=1, f
 # Boundary: calorimeter entrants (front and inner-edge entry states in the disk frame, every entrant of the bench
 # events, calofastsim.showers.entrants.read of the CALO_BENCH_TABLES exports) -> library draw -> placement -> hits ->
 # clusters (calofastsim.entrant_chain). The library is ``CALO_BENCH_LIBRARY`` (an entrants LIBSPEC npz).
-ENTRANTS_PER_EVENT = 2          # entrant rows per batch event (CE: 1.0 per stored event, at most 2 in 14,218)
-ENTRANT_STEPS = 64              # drawn steps per event (CE: 41 per entrant on average, at most 93)
+ENTRANTS_PER_EVENT = 1.25       # entrant rows per batch event (CE: 1.0 per stored event, at most 2 in 14,218)
+ENTRANT_STEPS = 48              # drawn steps per event (CE: 41 per entrant on average, at most 93)
+ENTRANT_CELLS = 16              # parametric (event, crystal) cells per event (CE: about 11)
+ENTRANT_MARGIN = 64             # extra rows per batch on each of these averages (small batches)
+CPU_ENTRANT_BATCH = 4096        # entrant events per call on a CPU backend (BATCH is a GPU size; it divides 163,840)
+
+
+def entrant_rows(batch):
+    """Entrant rows of a batch of ``batch`` events: ENTRANTS_PER_EVENT on average plus a margin, at most 2 per event.
+    With event ids (pack_entrant_batches) the rows, steps and cells capacities do not change any result while no
+    capacity overflows (entrants_batch refuses a batch over its rows; the chain counts step and cell overflows)."""
+    return int(min(2 * batch, np.ceil(ENTRANTS_PER_EVENT * batch) + ENTRANT_MARGIN))
+
+
+def entrant_batch():
+    """Events per entrant-chain call: BATCH on a GPU, CPU_ENTRANT_BATCH on a CPU backend."""
+    import jax
+    return CPU_ENTRANT_BATCH if jax.default_backend() == "cpu" else BATCH
 _ENTRANTS = {}
 _ENTRANT_CHAINS = {}
 
@@ -229,23 +247,26 @@ def pack_entrant_batches(events, n, batch=BATCH, seed=None):
         e = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
         e["event"] = np.repeat(np.arange(len(parts)), cnt)
         tm = {k: v[b0:b0 + batch] for k, v in timing.items()}
-        out.append(entrants_batch(e, tm, ENTRANTS_PER_EVENT * batch, batch, event_id=stream[b0:b0 + batch]))
+        out.append(entrants_batch(e, tm, entrant_rows(batch), batch, event_id=stream[b0:b0 + batch]))
     return out
 
 
-def bench_prepare_entrants(n, seed=None, batch=BATCH):
-    """mu2efastsim.bench --prepare for :func:`bench_entrants`: ``n`` events of the bench tables' entrants."""
+def bench_prepare_entrants(n, seed=None, batch=None):
+    """mu2efastsim.bench --prepare for :func:`bench_entrants`: ``n`` events of the bench tables' entrants, in batches
+    of ``batch`` events (default :func:`entrant_batch`)."""
+    batch = entrant_batch() if batch is None else int(batch)
     tables = tuple(os.environ["CALO_BENCH_TABLES"].split(":"))
     if tables not in _ENTRANTS:
         _ENTRANTS[tables] = load_entrants(tables)
     return {"batches": pack_entrant_batches(_ENTRANTS[tables], int(n), batch, seed), "seed": seed, "batch": batch}
 
 
-def entrant_chain(dtype="float64", batch=BATCH, digi_response="parametric", key_neighbors=8, placement="crystal",
+def entrant_chain(dtype="float64", batch=None, digi_response="parametric", key_neighbors=8, placement="crystal",
                   fit_hessian="analytic", *, selection="nearest", far="cell", nearest_k=1, max_entry_distance=20.0,
                   **cap_override):
     """The jitted entrant chain on ``CALO_BENCH_LIBRARY`` for this configuration, built once per process and library
     path (a library swapped within one process gets its own chain)."""
+    batch = entrant_batch() if batch is None else int(batch)
     library_path = os.path.abspath(os.environ["CALO_BENCH_LIBRARY"])
     key = (library_path, np.dtype(dtype).name, batch, digi_response, key_neighbors, placement, fit_hessian,
            selection, far, nearest_k, max_entry_distance, tuple(sorted(cap_override.items())))
@@ -257,7 +278,8 @@ def entrant_chain(dtype="float64", batch=BATCH, digi_response="parametric", key_
         library, _ = load(library_path)
         lib = pack_entrants(library, placement=placement, key_neighbors=key_neighbors, selection=selection, far=far,
                             nearest_k=nearest_k, max_entry_distance=max_entry_distance, dtype=np.dtype(dtype))
-        over = dict(steps=ENTRANT_STEPS * batch)
+        m = ENTRANT_MARGIN * ENTRANT_STEPS
+        over = dict(steps=ENTRANT_STEPS * batch + m, rows=ENTRANT_CELLS * batch + m)
         over.update(cap_override)
         _ENTRANT_CHAINS[key] = make_entrant_chain(lib, conditions(dtype, fit_hessian=fit_hessian), caps(batch, **over),
                                                   digi_response=digi_response)
