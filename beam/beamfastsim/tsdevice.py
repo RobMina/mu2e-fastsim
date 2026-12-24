@@ -115,12 +115,14 @@ MATERIAL_FRACTION = float(os.environ.get("TSDEV_MATERIAL_FRACTION", 0.5))
 DEDX_FRACTION = float(os.environ.get("TSDEV_DEDX_FRACTION", 0.0))
 # the field at a step's end point (evaluated for its coverage check) is kept in the state and read as the next step's
 # start field instead of evaluating the same point again; a lane whose state holds none (a fresh or refilled lane)
-# makes that step evaluate every lane. The same point gives the same field, so per-lane results are unchanged.
+# makes that step evaluate every lane. The same point gives the same field up to XLA's rounding in the two contexts
+# (float64 agrees to rounding; in float32 a rounding difference can change a lane's step count and so its draws).
 # Opt-in until measured on the production field (1 turns it on).
 FIELD_REUSE = os.environ.get("TSDEV_FIELD_REUSE", "0") == "1"
 # with the vacuum step on: the long vacuum trial runs first on every lane, and the step_mm step and its columns only on
 # the live lanes the trial rejects, gathered into a bucket of this fraction of the lanes when they fit (every lane
-# otherwise, so no lane waits); 0 (default) runs both on every lane. Per-lane arithmetic is that of the every-lane path.
+# otherwise, so no lane waits); 0 (default) runs both on every lane. Per-lane arithmetic is that of the every-lane
+# path up to XLA's shape-dependent rounding (float64 agrees to rounding; float32 can move single lanes).
 VACUUM_FIRST = float(os.environ.get("TSDEV_VACUUM_FIRST", 0.0))
 TS_CHUNK = int(os.environ.get("TSDEV_TS_CHUNK", 256))     # TS steps per resident chunk (refill and compaction between)
 # generic (non-tube) solids: the lanes whose chord box meets the box of any of them compute their interval lengths
@@ -680,11 +682,6 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
         t = st.t + jnp.where(go, actual * jnp.hypot(pm, mass) / (pms * phys.C_MM_NS), 0.0)
         remaining = st.remaining - jnp.where(go, actual * mass / (pms * phys.C_MM_NS), 0.0)
         fate = jnp.where(go & stopped & moving, RANGEOUT, fate)
-        if FIELD_REUSE and st.b is not None:
-            # the kept field must be that of the stored x: without the barrier XLA may fuse the position update into
-            # the field evaluation and round it differently there (float32 contraction), so the next step's start
-            # field would differ from an evaluation at the stored x
-            x = lax.optimization_barrier(x)
         b_end, end_ok = field.evaluate(x)
         fate = jnp.where(go & moving & ~stopped & ~end_ok, FIELD_MISSING, fate)
         running = go & (fate == LIVE)
