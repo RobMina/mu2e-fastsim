@@ -284,7 +284,7 @@ behaviour and any stock-art route outside the chain's levels:
   ratio, planes, TDC and TOT within the stock reseeding floor; TDC1-TDC0 and ADC peak above it in one realization
   and ADC sample shape in another. `premix_coincidences` copy_if_untouched copies the pool's coincidences when no FEB is touched (equal to
   rounding; +12 % events/s in float32, +1.5 % in float64 at batch 256). `premix_signal` library (`run1a_mix1bb_batch512_premix_library.json`,
-  `run1a_mix1bb_batch1024_premix_library.json`) also takes the primary's digis from a setup library; with writer
+  `run1a_mix1bb_batch1024_premix_library.json`; `run1a_mix1bb_batch256_premix_library.json` for one CPU core) also takes the primary's digis from a setup library; with writer
   processes (`device_pipeline_processes`) it is the fastest W6 configuration, at about 1,000-1,160 times one stock
   core in both dtypes, at an ADC-shape cost (ADC peak index chi2/ndf 19-44 against a floor of 7-11); each signal frame's digis also repeat
   on every event that draws the frame (about 365 times at 10^6 events), a cost the held-out check does not measure. See
