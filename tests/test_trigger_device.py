@@ -464,20 +464,26 @@ def test_helix_lambda_coherence_matches_the_complex_form(precision):
         def real(w, p):
             coh, c, s = helix._coherence(w[None, :], p)
             k = jnp.argmax(coh)
-            return k, jnp.arctan2(s[k], c[k])
+            return k, jnp.arctan2(s[k], c[k]), coh
 
         def cplx(w, p):
             coh = jnp.abs(jnp.sum(w[None, :] * jnp.exp(1j * p), axis=1))
             k = jnp.argmax(coh)
-            return k, jnp.angle(jnp.sum(w * jnp.exp(1j * p[k])))
+            return k, jnp.angle(jnp.sum(w * jnp.exp(1j * p[k]))), coh
 
-        kr, fr = jax.jit(jax.vmap(real))(wz, ph0)
-        kc, fc = jax.jit(jax.vmap(cplx))(wz, ph0)
-        np.testing.assert_array_equal(np.asarray(kr), np.asarray(kc))
-        np.testing.assert_allclose(np.asarray(fr), np.asarray(fc), rtol=0, atol=64 * np.finfo(ft).eps)
-        assert int(kr[0]) == 0 and float(fr[0]) == 0.0   # an all-zero row: the first lambda, phase 0
-        k1, f1 = jax.jit(real)(wz[5], ph0[5])            # one cluster alone, as the per-cluster call sees it
-        assert int(k1) == int(kr[5]) and float(f1) == pytest.approx(float(fr[5]), abs=64 * np.finfo(ft).eps)
+        kr, fr, cr = (np.asarray(a) for a in jax.jit(jax.vmap(real))(wz, ph0))
+        kc, fc, cc = (np.asarray(a) for a in jax.jit(jax.vmap(cplx))(wz, ph0))
+        tol = 64 * np.finfo(ft).eps
+        np.testing.assert_allclose(cr, cc, rtol=0, atol=tol * (np.asarray(wz).sum(axis=1)[:, None] + 1))
+        # the best row: the same, or (two rounding orders at a near-tie) another row of the same coherence to rounding
+        b = np.arange(B)
+        assert np.all((kr == kc) | (np.abs(cr[b, kr] - cr[b, kc]) <= tol * (np.asarray(wz).sum(axis=1) + 1)))
+        assert np.mean(kr == kc) > 0.9
+        same = kr == kc
+        np.testing.assert_allclose(fr[same], fc[same], rtol=0, atol=tol)
+        assert kr[0] == 0 and fr[0] == 0.0               # an all-zero row: the first lambda, phase 0
+        k1, f1, _ = jax.jit(real)(wz[5], ph0[5])         # one cluster alone, as the per-cluster call sees it
+        assert int(k1) == int(kr[5]) and float(f1) == pytest.approx(float(fr[5]), abs=tol)
         assert np.asarray(fr).dtype == np.dtype(ft)
     finally:
         jax.config.update("jax_enable_x64", x64)

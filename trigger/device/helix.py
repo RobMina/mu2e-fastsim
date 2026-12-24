@@ -489,10 +489,10 @@ def _circle(hit, m0, s):
 
 def _coherence(wz, ph0):
     """The lambda scan's phase coherence |sum_h wz exp(i ph0)| over the last axis, with the cos and sin sums it is made
-    of, in real arithmetic. exp(i x) is cos x + i sin x and a real weight times it adds no products, so the sums are
-    the real and imaginary parts of the complex sum and the magnitude is the same complex abs; only the order of the
-    sums may differ. No complex products: on a CPU the [cluster, lambda, hit] complex product was the helix stage's
-    largest fusion."""
+    of, in real arithmetic. exp(i x) is cos x + i sin x and the complex form's extra products by a real weight are
+    exact zeros, so the sums are the real and imaginary parts of the complex sum and the magnitude is the same complex
+    abs; equal up to the order of the sums and the cos/sin lowering (an ulp on some backends). No complex products: on
+    a CPU the [cluster, lambda, hit] complex product was the helix stage's largest fusion."""
     csum = jnp.sum(wz * jnp.cos(ph0), axis=-1)
     ssum = jnp.sum(wz * jnp.sin(ph0), axis=-1)
     return jnp.abs(jax.lax.complex(csum, ssum)), csum, ssum
