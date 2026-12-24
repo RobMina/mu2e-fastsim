@@ -5,8 +5,11 @@ settings "mc", 4 iterations, every seed's fit kept with its goodfit flag).
 
 Times: the digitiser's off-spill window starts at the event's own zero. The electron comes microseconds after the
 muon, so the caller moves each event's clock to the time the readout would be triggered (shift_to_window: t - t_ref
-+ offset); steps that then fall outside [0, eventWindowLength] are counted, not moved. The choice of t_ref and the
-offset (the trigger the reproduced run used) is the caller's configuration.
++ offset); steps that then fall outside [0, eventWindowLength] are counted, not moved. trigger_ref gives t_ref:
+"tag" (the golden path) is the stop tag's coincidence time t_tag (S6), so only tagged events are read out, as a
+tag-triggered readout would; "stop" (a diagnostic) is the true muon stop time and covers untagged stops too.
+trigger_offset gives the smallest offset that puts a delayed window [lo, hi] after t_ref inside the digitised window
+with a margin.
 
 The F2 fit is a straight line at a fixed 2 GeV/c with no material: a 10-50 MeV electron that scatters in the straws
 is fit as a line all the same (its chi2 carries the scattering).
@@ -41,6 +44,43 @@ def shift_to_window(steps, t_ref, offset_ns=0.0):
     out = steps.copy()
     out["t"] = steps["t"].to_numpy() - m.t_ref.to_numpy() + offset_ns
     return out
+
+
+TRIGGER_MODES = ("tag", "stop")
+DELAYED_NS = (200.0, 20000.0)   # the golden delayed window after the tag [ns]
+MARGIN_NS = 200.0               # kept free at both ends of the digitised window (flight, drift and the tag resolution)
+
+
+def trigger_ref(stops, mode="tag"):
+    """Per-event t_ref [ns] (DataFrame KEY + t_ref) from the stops table (S2, with S6's tag columns for "tag").
+    mode "tag": the earliest t_tag of the event's tagged stops; events with no tagged stop get no row (not read out).
+    mode "stop": the earliest true stop time t of the event's stops (diagnostic: no trigger model)."""
+    if mode not in TRIGGER_MODES:
+        raise ValueError(f"trigger mode {mode!r}: one of {TRIGGER_MODES}")
+    if not len(stops):
+        return pd.DataFrame(columns=KEY + ["t_ref"])
+    if mode == "tag":
+        if "t_tag" not in stops:
+            raise ValueError("trigger mode 'tag' needs the stops with S6's tag columns (tag.tag_stops)")
+        ok = stops["tagged"].eq(True).to_numpy() & np.isfinite(stops["t_tag"].to_numpy(float))
+        t = stops.loc[ok, KEY].assign(t_ref=stops.loc[ok, "t_tag"].to_numpy(float))
+    else:
+        t = stops[KEY].assign(t_ref=stops["t"].to_numpy(float))
+    return t.groupby(KEY, as_index=False)["t_ref"].min()
+
+
+def trigger_offset(dc, lo_ns=DELAYED_NS[0], hi_ns=DELAYED_NS[1], margin_ns=MARGIN_NS):
+    """The smallest offset [ns] (>= 0) with [lo + offset, hi + offset] inside [margin, eventWindowLength - margin]
+    of the off-spill window [0, eventWindowLength]; ValueError if the window is too short for it."""
+    if getattr(dc, "onspill", False):
+        raise ValueError("W11 reads the tracker off spill: on-spill digitiser conditions given")
+    if hi_ns < lo_ns:
+        raise ValueError("delayed window: hi below lo")
+    off = max(0.0, margin_ns - lo_ns)
+    if hi_ns + off > float(dc.eventWindowLength) - margin_ns:
+        raise ValueError(f"off-spill window {dc.eventWindowLength} ns is too short for [{lo_ns}, {hi_ns}] ns after "
+                         f"the trigger with {margin_ns} ns margins")
+    return off
 
 
 def outside_window(steps, dc):
