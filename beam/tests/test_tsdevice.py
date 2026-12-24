@@ -449,15 +449,15 @@ def test_vacuum_first_changes_no_particle(monkeypatch, dtype):
     p = rng.normal(0, 15, (n, 3)) + np.array([0, 0, 80.0])
     x = np.tile([-100.0, 0, 0], (n, 1))
     runs = {}
-    for frac in (0.0, 0.5, 0.02):
-        monkeypatch.setattr(dev, "VACUUM_FIRST", frac)
+    for frac, s in ((None, settings._replace(vacuum_step_mm=0.0)), (0.0, settings), (0.5, settings), (0.02, settings)):
+        monkeypatch.setattr(dev, "VACUUM_FIRST", frac or 0.0)
         with dev.precision_scope(dtype):
-            chunk = dev.make_ts_chunk(Bumpy(), Tube(slab=5.0), settings, chunk=16)
+            chunk = dev.make_ts_chunk(Bumpy(), Tube(slab=5.0), s, chunk=16)
             runs[frac] = _host(dev.transport_ts(chunk, Tube(slab=5.0), x, p, np.zeros(n), np.full(n, 13),
                                                 jax.random.PRNGKey(0), min_bucket=64))
     ref = runs[0.0]
-    steps, path = np.asarray(ref.steps), np.asarray(ref.path)
-    assert np.any(path > 7.0 * steps + 1.0) and np.any(np.asarray(ref.mpath) > 0)   # vacuum steps and material steps
+    # vacuum steps were taken (fewer steps than with the vacuum step off) and material steps too
+    assert np.sum(np.asarray(ref.steps)) < np.sum(np.asarray(runs[None].steps)) and np.any(np.asarray(ref.mpath) > 0)
     for frac in (0.5, 0.02):
         for name in dev.TSState._fields:
             np.testing.assert_array_equal(getattr(runs[frac], name), getattr(ref, name), err_msg=f"{frac} {name}")

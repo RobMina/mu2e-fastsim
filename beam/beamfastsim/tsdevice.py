@@ -680,6 +680,11 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
         t = st.t + jnp.where(go, actual * jnp.hypot(pm, mass) / (pms * phys.C_MM_NS), 0.0)
         remaining = st.remaining - jnp.where(go, actual * mass / (pms * phys.C_MM_NS), 0.0)
         fate = jnp.where(go & stopped & moving, RANGEOUT, fate)
+        if FIELD_REUSE and st.b is not None:
+            # the kept field must be that of the stored x: without the barrier XLA may fuse the position update into
+            # the field evaluation and round it differently there (float32 contraction), so the next step's start
+            # field would differ from an evaluation at the stored x
+            x = lax.optimization_barrier(x)
         b_end, end_ok = field.evaluate(x)
         fate = jnp.where(go & moving & ~stopped & ~end_ok, FIELD_MISSING, fate)
         running = go & (fate == LIVE)
