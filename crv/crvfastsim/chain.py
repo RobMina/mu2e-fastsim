@@ -299,6 +299,21 @@ def background_sampler(cfg, rng):
     return lambda events: cfg.background.sample(events, cfg.window, rng, rate_scale=cfg.background_scale)
 
 
+def reco_chunks(n_events, backend=None):
+    """Event chunks of the JAX reco pipeline (reco.chain_jax.run): on an accelerator one chunk per ~1000 events, at
+    most 8, so the host collects one chunk's pulses while the device fits the next; on the CPU backend one chunk. There
+    the host and the "device" are the same core, so the pipeline overlaps nothing, and every chunk pads its pulse fit
+    and each coincidence tier to the tier's fixed batch (8192 groups for H32): a 7-chunk W5 shard ran ~28 mostly
+    empty launches per tier. The clusters do not depend on the chunking (test_chain_chunk_invariance_exact_outputs_and_
+    member_links). backend: the JAX default backend (looked up when None)."""
+    if backend is None:
+        import jax
+        backend = jax.default_backend()
+    if backend == "cpu":
+        return 1
+    return max(1, min(8, n_events // 1000))
+
+
 def clusters(W, cond, geom, counters_cfg, cfg, timers=None, detail=False, rng=None, caps=None):
     """Reco waveforms -> pulses -> coincidence clusters. JAX: reco.chain_jax.run (pipelined pulses + coincidences);
     numpy: reco.pulsefit.reconstruct then reco.coinc.find_event per event (the validated references; no JAX needed).
@@ -315,7 +330,7 @@ def clusters(W, cond, geom, counters_cfg, cfg, timers=None, detail=False, rng=No
     rcfg = pulsefit.check_mc_waveform(rcfg, _waveform_cfg(cfg).single_pe_file)   # the digis are this chain's MC
     if cfg.jax:
         from .reco import chain_jax
-        return chain_jax.run(W, G, cond.status, n_chunks=max(1, min(8, len(np.unique(W["ev"])) // 1000)),
+        return chain_jax.run(W, G, cond.status, n_chunks=reco_chunks(len(np.unique(W["ev"]))),
                              rounds=cfg.rounds, L=12, timers=timers, keep_pulses=detail, with_pos=detail, coinc_cfg=fcfg, pulse_cfg=rcfg,
                              add_pulses=background_sampler(cfg, rng if rng is not None else np.random.default_rng()),
                              **({"device_refit": True} if cfg.device_refit else {}),
