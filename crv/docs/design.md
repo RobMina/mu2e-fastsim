@@ -186,7 +186,7 @@ Poisson rule, the finder's slope search (`hepsimkernels.combos_jax`, the same de
 cut, and the time window (candidates, slots, FEB slots, screening, the keyed samples and the window search,
 `hepsimkernels.coincidence_jax`). Per-cell sums and the per-track product follow NumPy's order
 (`hepsimkernels.device.sums.add_at_ordered`; sums over the same cells share one call). Rows and tracks are padded
-in quarter-octave steps (at most 25 % padding; the result does not depend on it). P_miss stays float64 in both chain dtypes and is within 1e-12 of
+in quarter-octave steps (at most 25 % above the 1024 floor; the result does not depend on it). P_miss stays float64 in both chain dtypes and is within 1e-12 of
 "numpy" per track: the Poisson tails, the Poisson-binomial recurrence and the device draws differ by float rounding
 only. The diagnostic finder options `finder_slope_test` "line" and `rect_finder` "most_lit", and a time window
 without track keys, stay on the host; so does a block with more than 1024 window candidates of one group on one
@@ -206,8 +206,8 @@ Every per-muon value depends on the muon alone (its own time-sample keys, stack 
 the one-call result exactly, and memory no longer grows with the sample beyond the stored replicas and per-muon results
 (about 15 MB per 1,000 muons of replica segments at R = 16; 25 MB per 1,000 muons measured in all). The replica build likewise transports 50,000 affected muons at a time (`below.BUILD_BLOCK`;
 on the NumPy backend block i > 0 draws from the stream (seed, i), so a sample of one block keeps its replicas and cache
-key; on the device backend each replica draws from its own stream, keyed by muon index x R + replica, so blocks and
-device batches do not change it, and the replicas run sorted by their straight line's step count to the box exit, so
+key; on the device backend each replica draws from its own stream, keyed by muon index x R + replica, so blocks do not
+change it (device batches only by float rounding), and the replicas run sorted by their straight line's step count to the box exit, so
 the lanes of a device batch finish together: in a 2M-event bench about 1.5x (float32) to 1.7x (float64) faster on an
 A100). The device batch is 8192 replicas on an accelerator and 2048 on JAX's CPU backend (`below.device_batch`): on one
 CPU core the smaller batch built a cosmic sample's replicas about 1.5x faster with half the process memory; another

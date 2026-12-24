@@ -251,9 +251,10 @@ def transport_replicas(rng, bw, o, d, p, lo, hi, step=500.0, max_iter=400):
 # device backend: hep-simkernels transport_jax.StepTransport on the BelowWorld's pieces
 
 BACKENDS = ("auto", "numpy", "jax")
-DEVICE_BATCH = 8192       # replicas per device batch on an accelerator (memory and speed only: each replica draws
-DEVICE_BATCH_CPU = 2048   # from its own stream); on the CPU backend, where a cosmic chain's below stage ran 32 %
-                          # faster at 2048 than at 8192 on one core and its process peaked at half the memory
+DEVICE_BATCH = 8192       # replicas per device batch on an accelerator (memory and speed; the replicas only by float
+DEVICE_BATCH_CPU = 2048   # rounding: each draws from its own stream); on the CPU backend, where a cosmic chain's
+                          # below stage took 32 % less time at 2048 than at 8192 on one core (~1.5x faster) and its
+                          # process peaked at half the memory
 
 
 def device_batch():
@@ -305,7 +306,8 @@ def device_transport(bw, lo, hi, step=500.0, batch_size=None, reuse=True):
 
 def device_replicas(st, o, d, p, idx, R, seed, lo, hi):
     """R replicas of each muon idx (indices into o, d, p) through a device StepTransport st. Replica r of muon m draws
-    from its own stream (track id m R + r), so neither blocks, device batches nor the order change a replica; the
+    from its own stream (track id m R + r), so neither blocks nor the order change a replica (another device batch
+    changes it by float rounding only: the transport's arithmetic depends on the batch shape); the
     replicas run in order of their predicted step count (the straight line to the box exit), so the lanes of a batch
     finish together instead of waiting for its slowest. Returns StepTransport.run's segments with the replica index
     (position in idx) R + r, in replica order and, per replica, along its path."""
@@ -604,6 +606,8 @@ def affected(bw, origin, direction, p, lo, hi, f_min, sy_min, chunk=100_000):
 
 
 def replicas_key(muons, cfg, dg):
+    """Cache key of a replica set. It holds neither the device batch nor the platform: replica sets that differ only
+    by them agree to float rounding and share a key."""
     h = hashlib.sha256(b"below-replicas-v1")
     backend = replica_backend(cfg.backend, cfg.tubes)
     if backend != "jax" and len(muons["p"]) > BUILD_BLOCK:   # numpy: blocks after the first draw from their own

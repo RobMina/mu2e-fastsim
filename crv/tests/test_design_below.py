@@ -928,5 +928,16 @@ def test_device_batch_is_smaller_on_the_cpu_backend(monkeypatch):
     jax = pytest.importorskip("jax")
     monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
     assert BL.device_batch() == BL.DEVICE_BATCH_CPU == 2048
+    seen = []
+
+    class FakeStep:
+        def __init__(self, *a, batch_size=None, **k):
+            seen.append(batch_size)
+    from mu2efastsim import transport_jax as HT
+    monkeypatch.setattr(HT, "StepTransport", FakeStep)
+    bw = type("W", (), {"tubes": False, "pieces": (), "material": ()})()
+    BL.device_transport(bw, np.zeros(3), np.ones(3), reuse=False)
+    BL.device_transport(bw, np.zeros(3), np.ones(3), batch_size=64, reuse=False)
+    assert seen == [2048, 64]
     monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
     assert BL.device_batch() == BL.DEVICE_BATCH == 8192

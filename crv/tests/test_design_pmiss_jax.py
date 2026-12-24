@@ -164,6 +164,12 @@ def test_ordered_sums_are_numpys():
     np.multiply.at(ref, idx, w)
     got = np.asarray(sums.multiply_at_ordered(jnp.ones(50), jnp.asarray(idx), jnp.asarray(w)))
     np.testing.assert_array_equal(got, ref)
+    v2 = np.stack([v, v * w, v ** 2], 1)                    # stacked values (pmiss_jax's shared-cell sums)
+    stacked = np.asarray(sums.add_at_ordered(jnp.zeros((50, 3)), jnp.asarray(idx), jnp.asarray(v2)))
+    for c in range(3):
+        np.testing.assert_array_equal(stacked[:, c],
+                                      np.asarray(sums.add_at_ordered(jnp.zeros(50), jnp.asarray(idx),
+                                                                     jnp.asarray(v2[:, c]))))
 
 
 def test_window_capacity_retry_and_host_fallback(monkeypatch, counters):
