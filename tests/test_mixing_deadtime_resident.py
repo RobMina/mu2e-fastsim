@@ -175,6 +175,64 @@ def test_grow_and_new_tiers_without_compiling(setup):
         route.pulses({k: v[::-1] for k, v in steps.items()}, timing, seed=1)
 
 
+def test_block_headroom_grows_every_block_without_compiling(setup):
+    """block_headroom > 1: a per-block overflow also grows every other block of that buffer to headroom x its
+    largest recorded demand (capped at the shared buffer); 1 (the default) grows only the block over its buffer."""
+    caps = capacity(**ROOMY, binomial="stable")
+    tier = {**caps, "photon_blocks": [3, 4, 5]}
+    seen = np.array([4, 2, 5])                           # block 0 over its buffer, the others within
+    for headroom, want in ((1.0, [int(np.ceil(R.BLOCK_MARGIN * 4)), 4, 5]), (1.5, [6, 4, 8])):
+        route = R.Route(env_of(setup), {16: tier}, u=4, block_headroom=headroom)
+        route._record_demand(16, {"photons_blocks": seen}, ["crv_photons"])
+        route.grow(16, ["crv_photons"], {"photons_blocks": seen})
+        assert route.tiers[16]["photon_blocks"] == want and route.tiers[16]["photons"] == caps["photons"]
+    route = R.Route(env_of(setup), {16: tier}, u=4, block_headroom=1e6)        # capped at the shared buffer
+    route._record_demand(16, {"photons_blocks": seen}, ["crv_photons"])
+    route.grow(16, ["crv_photons"], {"photons_blocks": seen})
+    assert route.tiers[16]["photon_blocks"] == [caps["photons"]] * 3 and route.tiers[16]["photons"] == caps["photons"]
+    with pytest.raises(ValueError, match="block_headroom"):
+        R.Route(env_of(setup), {16: tier}, u=4, block_headroom=0.5)
+
+
+def test_block_headroom_keeps_the_pulses(setup):
+    """Per-block arrival buffers grown with headroom give the shared buffer's pulses, in no more regrowths than
+    the default growth."""
+    caps = capacity(**ROOMY)
+    nblocks = len(D.prepare(*[setup[i] for i in (0, 1, 2, 3)], dict(caps), setup[4], setup[5]).blocks)
+    steps, timing = mixed()
+    tight = {**caps, "photon_blocks": [1] * nblocks}
+    plain = R.Route(env_of(setup), {16: tight}, u=4)
+    roomy = R.Route(env_of(setup), {16: tight}, u=4, block_headroom=2.0)
+    P = roomy.pulses(steps, timing, seed=7)
+    plain.pulses(steps, timing, seed=7)
+    assert 1 <= roomy.stats["regrown"] <= plain.stats["regrown"]
+    assert roomy.stats["compiles"] == 1 + roomy.stats["regrown"]
+    assert_same(P, R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7))
+
+
+def test_saved_capacities_reload_as_the_route_left_them(setup, tmp_path):
+    """save_capacities writes the grown and new tiers as a capacity file that load_capacities reads back."""
+    caps = capacity(**ROOMY, binomial="stable")
+    route = R.Route(env_of(setup), {16: {**caps, "photon_blocks": [3, 4], "substep_blocks": [5, 6]}}, u=4)
+    route.tier_for(17)                                             # a new tier
+    route.grow(16, ["crv_photons"], {"photons_blocks": np.array([2, 9])})
+    route.tiers[16]["digis"] = np.int64(route.tiers[16]["digis"])  # a NumPy scalar from a grow step serialises
+    path = tmp_path / "caps" / "run.json"
+    route.save_capacities(path, "rc_test")
+    assert not path.with_name(path.name + ".tmp").exists()
+    rc, u, tiers = R.load_capacities(path)
+    assert rc == "rc_test" and u == 4 and list(tiers) == sorted(route.tiers)
+    assert tiers == {r: {k: (int(v) if isinstance(v, np.integer) else v) for k, v in c.items()}
+                     for r, c in route.tiers.items()}
+    again = R.Route(env_of(setup), tiers, u)
+    assert again.tiers == tiers and again.tier_for(17) == max(tiers) and again.stats["new_tiers"] == 0
+    a = R._parser().parse_args(["--pools", "p.json", "--tracks", "t.npz", "--out", "o.json"])
+    assert a.block_headroom == 1.0 and a.save_capacities is None
+    a = R._parser().parse_args(["--pools", "p.json", "--tracks", "t.npz", "--out", "o.json", "--block-headroom",
+                                "1.5", "--save-capacities", str(path)])
+    assert a.block_headroom == 1.5 and a.save_capacities == path
+
+
 def test_shipped_capacity_file():
     path = R.capacity_file()
     rc, u, tiers = R.load_capacities(path)

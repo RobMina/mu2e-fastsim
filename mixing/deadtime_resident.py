@@ -26,7 +26,11 @@ Capacities: ``deadtime_capacities/<run configuration>.json`` gives the row tiers
 ``device_crv`` capacities. A group that raises an overflow flag runs again on the next tier; on the top tier the
 flagged buffers grow (a per-block charge buffer to 1.15 x its demand, so the faster per-block path stays) and the
 tier recompiles. A group larger than the top tier gets a new tier scaled from the top one. Outputs never carry an
-overflowed buffer.
+overflowed buffer. Each regrowth costs a compile, and a run that meets the tails of the per-block demand one block
+at a time pays several: ``--block-headroom F`` (opt-in, default 1) grows every block of the regrown buffer to F x the
+largest demand it has seen, not only the one over its buffer, and ``--save-capacities PATH`` writes the tiers as the
+run left them (a capacity file, rewritten after each batch) so the next run starts from them. With the stable
+sampler neither changes the pulses: the per-block buffer widths do not enter the draws.
 
 Compile cache: ``--compile-cache DIR`` turns on JAX's persistent compilation cache (``crvfastsim.compile_cache``;
 ``JAX_COMPILATION_CACHE_DIR`` does too, for compiles over JAX's one-second threshold). A later run with the same
@@ -223,14 +227,17 @@ def load_capacities(path, binomial=None):
 class Route:
     """Row tiers and their compiled device programs for one run configuration (env: fastmc.setup)."""
 
-    def __init__(self, env, tiers, u=4, step_gate="device", finder="host"):
+    def __init__(self, env, tiers, u=4, step_gate="device", finder="host", block_headroom=1.0):
         if not tiers:
             raise ValueError("a resident route needs at least one row tier")
         if step_gate not in STEP_GATES:
             raise ValueError(f"step_gate must be one of {STEP_GATES}, got {step_gate!r}")
         if finder not in FINDERS:
             raise ValueError(f"finder must be one of {FINDERS}, got {finder!r}")
+        if not block_headroom >= 1.0:
+            raise ValueError(f"block_headroom must be >= 1, got {block_headroom!r}")
         self.env, self.u, self.step_gate, self.finder = env, int(u), step_gate, finder
+        self.block_headroom = float(block_headroom)
         self.tiers = {int(r): json.loads(json.dumps(c)) for r, c in sorted(tiers.items())}
         self._programs, self._assets = {}, None
         # promoted_by / regrown_by: per overflow flag, the groups it moved to the next tier and the top-tier regrowths
@@ -266,6 +273,19 @@ class Route:
         bar = np.asarray(steps["bar"], np.int64)
         bad |= (bar < 0) | (bar >= self.env[1].nbars)
         return inside | bad
+
+    def capacity_spec(self, rc):
+        """The tiers as they stand (grown buffers and new tiers included), in load_capacities' layout."""
+        return dict(rc=rc, u=self.u, tiers={str(r): c for r, c in self.tiers.items()})
+
+    def save_capacities(self, path, rc):
+        """Write capacity_spec(rc) to path (through a temporary file, so a run stopped mid-write leaves the last
+        complete one): a capacity file for the next run of the same configuration."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(self.capacity_spec(rc), indent=1, default=_json))
+        tmp.replace(path)
 
     @classmethod
     def from_file(cls, env, path=None, binomial=None, step_gate="device", finder="host"):
@@ -353,8 +373,9 @@ class Route:
         """Grow a tier's flagged buffers. A per-block charge buffer that overflows grows to BLOCK_MARGIN x its
         demand (usage, the failed run's per-block demand; without it every block doubles), at most the shared
         capacity, which doubles when a block needs more; the blocks stay, so the route keeps the faster per-block
-        path. The substep demand is exact; the arrival demand is a lower bound when substeps overflowed too (it
-        grows again on the next run if needed)."""
+        path. With block_headroom > 1 every block of that buffer also grows to block_headroom x the largest demand
+        the tier has recorded for it. The substep demand is exact; the arrival demand is a lower bound when substeps
+        overflowed too (it grows again on the next run if needed)."""
         fatal = [f for f in flags if f in FATAL]
         if fatal:
             raise RuntimeError(f"fatal CRV flags {fatal}" + (" (a saturated plateau beyond the fit window: the host "
@@ -365,7 +386,8 @@ class Route:
             caps.setdefault("coinc_tiers", device_coinc_tiers(caps))
         for flag in flags:    # an arrival demand that is only a lower bound grows again on the next run
             if flag in BLOCK_FLAGS and BLOCK_FLAGS[flag][0] in caps:
-                _grow_blocks(caps, *BLOCK_FLAGS[flag], usage)
+                _grow_blocks(caps, *BLOCK_FLAGS[flag], usage, self.block_headroom,
+                             self.stats["demand"].get(rows, {}).get(BLOCK_FLAGS[flag][2]))
             elif flag in GROW:
                 for name in GROW[flag]:
                     caps[name] *= 2
@@ -526,12 +548,13 @@ class Route:
         return FM.coinc_table([out], geom)
 
 
-def _grow_blocks(caps, blocks, shared, use, usage):
+def _grow_blocks(caps, blocks, shared, use, usage, headroom=1.0, seen=None):
     """caps[blocks] (one buffer per charge block) after an overflow: each block whose demand exceeds its buffer grows
     to BLOCK_MARGIN x the demand, at most the shared capacity. The shared capacity doubles only until it holds the
     largest such demand: every block is padded back to the shared width, so a larger shared buffer costs the SiPM
     stage. Without a demand that explains the overflow, every block doubles (and the shared capacity with a full
-    block)."""
+    block). headroom > 1 (with seen, the largest demand recorded per block) also grows every block to headroom x
+    its recorded demand, so the next tail of another block does not cost another regrowth."""
     widths = [int(w) for w in caps[blocks]]
     demand = None if usage is None or use not in usage else [int(d) for d in np.asarray(usage[use])]
     over = [] if demand is None else [d for d, w in zip(demand, widths) if d > w]
@@ -541,6 +564,8 @@ def _grow_blocks(caps, blocks, shared, use, usage):
     else:
         target = [2 * w for w in widths]
         need = max(widths) + 1 if max(widths) >= caps[shared] else 0
+    if headroom > 1.0 and seen is not None and len(seen) == len(target):
+        target = [max(t, int(math.ceil(headroom * int(d)))) for t, d in zip(target, seen)]
     while caps[shared] < need:
         caps[shared] *= 2
     caps[blocks] = [min(t, caps[shared]) for t in target]
@@ -596,6 +621,12 @@ def _parser():
     ap.add_argument("--tracks-per-bunch", type=int, default=8)
     ap.add_argument("--intensity-from", type=Path, default=None,
                     help="npz with 'nprotons': resample these intensities (the reference sample's) instead of the law")
+    ap.add_argument("--block-headroom", type=float, default=1.0, metavar="F",
+                    help="on a per-block overflow grow every block of that buffer to F x its largest recorded demand "
+                         "(fewer regrowths and compiles; default 1: only the overflowing block grows)")
+    ap.add_argument("--save-capacities", type=Path, default=None, metavar="PATH",
+                    help="write the tiers as the run left them (grown buffers, new tiers) to PATH after each batch: "
+                         "a capacity file that lets the next run start without regrowing")
     ap.add_argument("--compile-cache", metavar="DIR",
                     help="JAX persistent compilation cache directory (crvfastsim.compile_cache); default off")
     ap.add_argument("--save-coinc", type=Path)
@@ -634,7 +665,7 @@ def main(argv=None):
     file_rc, u, tiers = load_capacities(path, a.binomial)
     if file_rc != a.rc:
         raise SystemExit(f"capacity file {path} is for run configuration {file_rc!r}, not {a.rc!r}")
-    route = Route(env, tiers, u, step_gate=a.step_gate, finder=a.finder)
+    route = Route(env, tiers, u, step_gate=a.step_gate, finder=a.finder, block_headroom=a.block_headroom)
     t_setup = time.perf_counter() - t0
     rng = np.random.default_rng(a.seed)                 # fastmc.main's draws, in the same order
     law = FM.StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
@@ -655,6 +686,8 @@ def main(argv=None):
         t_resp += time.perf_counter() - t0
         c["ev"] = c["ev"] + b0
         parts.append(c)
+        if a.save_capacities:
+            route.save_capacities(a.save_capacities, a.rc)
         print(json.dumps({"bunches_done": b1, "coinc": int(len(c["ev"])), "response_s": round(t_resp, 1),
                           "route": {k: _rounded(v) for k, v in route.stats.items() if k != "compile_log"}}),
               flush=True)
@@ -666,7 +699,10 @@ def main(argv=None):
     rep = dict(route="resident", bunches=a.bunches, batch=a.batch, rc=a.rc, precision=precision.NAME,
                approximations=dataclasses.asdict(approx), seed=a.seed,
                compile_cache=compile_cache.describe(),   # also a cache set by JAX_COMPILATION_CACHE_DIR
-               capacities=str(path), u=u, step_gate=a.step_gate, **({"finder": a.finder} if a.finder != "host" else {}),
+               capacities=str(path), u=u, step_gate=a.step_gate,
+               **({"block_headroom": a.block_headroom} if a.block_headroom != 1.0 else {}),
+               **({"saved_capacities": str(a.save_capacities)} if a.save_capacities else {}),
+               **({"finder": a.finder} if a.finder != "host" else {}),
                binomial=sorted({c.get("binomial", "jax") for c in route.tiers.values()}),
                steps=n_steps, steps_per_bunch=n_steps / a.bunches,
                intensity_law="empirical" if law.empirical is not None else "lognormal",
