@@ -435,6 +435,54 @@ def test_helix_fit_recovers_parameters():
     assert float(f["nsh"]) == n and float(f["chi2xy"]) < 1e-6
 
 
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_helix_lambda_coherence_matches_the_complex_form(precision):
+    """helix._coherence (the lambda scan in real arithmetic) against the complex form it replaces,
+    |sum wz exp(i ph0)| and the angle of the sum: the same best lambda row for every cluster and the same phase to
+    rounding, under jit and vmap, with zero-weight (unselected or padded) hits and an all-zero row."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import helix
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        ft = jnp.float64 if precision == "float64" else jnp.float32
+        rng = np.random.default_rng(11)
+        B, L, H = 32, 98, 72
+        phs = rng.uniform(-np.pi, np.pi, (B, H))
+        zs = rng.uniform(-1600, 1600, (B, H))
+        lam = rng.uniform(150, 400, B)
+        tight = rng.random(B) < 0.5                    # half the clusters on a helix, the other half random phases
+        phs = np.where(tight[:, None], (0.3 + zs / lam[:, None] + rng.normal(0, 0.05, (B, H))) % (2 * np.pi) - np.pi,
+                       phs)
+        wz = np.where(rng.random((B, H)) < 0.3, 0.0, rng.integers(1, 3, (B, H)))
+        wz[0] = 0.0                                    # no selected hit
+        lams = np.arange(30.0, 1000.0, 10.0)[:L]
+        ph0 = (phs[:, None, :] - zs[:, None, :] / lams[None, :, None]).astype(ft)
+        wz = jnp.asarray(wz, ft)
+
+        def real(w, p):
+            coh, c, s = helix._coherence(w[None, :], p)
+            k = jnp.argmax(coh)
+            return k, jnp.arctan2(s[k], c[k])
+
+        def cplx(w, p):
+            coh = jnp.abs(jnp.sum(w[None, :] * jnp.exp(1j * p), axis=1))
+            k = jnp.argmax(coh)
+            return k, jnp.angle(jnp.sum(w * jnp.exp(1j * p[k])))
+
+        kr, fr = jax.jit(jax.vmap(real))(wz, ph0)
+        kc, fc = jax.jit(jax.vmap(cplx))(wz, ph0)
+        np.testing.assert_array_equal(np.asarray(kr), np.asarray(kc))
+        np.testing.assert_allclose(np.asarray(fr), np.asarray(fc), rtol=0, atol=64 * np.finfo(ft).eps)
+        assert int(kr[0]) == 0 and float(fr[0]) == 0.0   # an all-zero row: the first lambda, phase 0
+        k1, f1 = jax.jit(real)(wz[5], ph0[5])            # one cluster alone, as the per-cluster call sees it
+        assert int(k1) == int(kr[5]) and float(f1) == pytest.approx(float(fr[5]), abs=64 * np.finfo(ft).eps)
+        assert np.asarray(fr).dtype == np.dtype(ft)
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+
+
 def test_helix_solve3_matches_a_pivoted_solve_and_keeps_the_fit_free_of_solver_calls():
     """helix._solve3 (the fit's 3 x 3 systems in plain ops) agrees with numpy's pivoted LU solve, also where the
     first column needs a row swap, and the circle fit traces to no LU or triangular-solve call (library calls a CUDA

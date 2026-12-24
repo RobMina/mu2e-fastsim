@@ -487,6 +487,17 @@ def _circle(hit, m0, s):
     return cx, cy, R, selxy, nxy, chi2xy
 
 
+def _coherence(wz, ph0):
+    """The lambda scan's phase coherence |sum_h wz exp(i ph0)| over the last axis, with the cos and sin sums it is made
+    of, in real arithmetic. exp(i x) is cos x + i sin x and a real weight times it adds no products, so the sums are
+    the real and imaginary parts of the complex sum and the magnitude is the same complex abs; only the order of the
+    sums may differ. No complex products: on a CPU the [cluster, lambda, hit] complex product was the helix stage's
+    largest fusion."""
+    csum = jnp.sum(wz * jnp.cos(ph0), axis=-1)
+    ssum = jnp.sum(wz * jnp.sin(ph0), axis=-1)
+    return jnp.abs(jax.lax.complex(csum, ssum)), csum, ssum
+
+
 def _phiz(hit, s, lam_sign, fz, circle, width=None, fzf=None):
     """The phi-z part of the fit for one helicity (sign of lambda), from the circle of _circle. With `width`, the lambda
     scan sums over the XY-selected hits only, gathered in collection order into `width` slots (width >= their count:
@@ -507,10 +518,10 @@ def _phiz(hit, s, lam_sign, fz, circle, width=None, fzf=None):
         slot = jnp.nonzero(selxy, size=width, fill_value=0)[0]
         wz, phs, zs = jnp.where(jnp.arange(width) < nxy, nsh[slot], 0.0), phi[slot], z[slot]
     ph0 = phs[None, :] - _div(zs[None, :], lams[:, None])
-    coh = jnp.abs(jnp.sum(wz[None, :] * jnp.exp(1j * ph0), axis=1))
+    coh, csum, ssum = _coherence(wz[None, :], ph0)
     k = jnp.argmax(coh)
     lam = lams[k]
-    fz0 = jnp.angle(jnp.sum(wz * jnp.exp(1j * ph0[k])))
+    fz0 = jnp.arctan2(ssum[k], csum[k])           # the angle of row k's phase sum
     tx, ty = _div(-(y - cy), jnp.maximum(R, 1.0)), _div(x - cx, jnp.maximum(R, 1.0))  # tangent (unit)
     pdot = ux * tx + uy * ty
     sphi2 = _div(werr2 * pdot ** 2 + terr2 * (1 - pdot ** 2), jnp.maximum(R, 1.0) ** 2)
