@@ -8,12 +8,17 @@
 truth, stock, photon_csv, tracker_conditions, batch_events, max_selected_rows, device_capacities,
 occupancy_geometry, out, and optionally seeds, device_kernel, device_output, device_platform, device_pipeline,
 device_pipeline_writers, and `reuse_table` / `reuse_table_shifts` for a saved donor-frame reuse table:
-`mixing.device_reuse_table`).
+`mixing.device_reuse_table`; with a capacity file that has a premix block, `premix_table` / `premix_table_shifts` /
+`premix_seed` for a saved premixed background pool: `mixing.device_premix_table`; `premix_census: true` writes the
+census of primary-touched straws and FEBs per signal frame, `premix_census.npz` and `.json` in `out`, when the
+backend is made: `mixing.device_premix.census`).
 
 Output is pipelined by default (`device_pipeline`, as `stream_benchmark --device-pipeline`): batch k is downloaded and
 written on one worker thread while batch k + 1 runs on the device. The outputs are those of the serial loop;
 `"device_pipeline": false` measures the serial loop. `"device_pipeline_writers": W` (default 3 here, 1 in
-`stream_benchmark`) collects up to W batches at once, each on its own thread: the same files. ROOT output is
+`stream_benchmark`) collects up to W batches at once, each on its own thread: the same files.
+`"device_pipeline_processes": P` (default 0: in the collecting thread) writes each batch's files in one of P spawned
+writer processes (`mixing.device_writer`), off the interpreter lock of the dispatching thread: the same files. ROOT output is
 compressed with ZSTD level 1 by default here (`"output_compression"`; `null` keeps uproot's ZLIB 1, as
 `stream_benchmark` does by default): the same decoded trees, different file bytes. The sampling receipt is compact by
 default here (`"sampling_receipt"`, as occupancy output: no per-donor arrays, which follow from counts and cursors;
@@ -84,7 +89,19 @@ class Prepared:
         if self.backend is None:
             from .device_backend import Backend
             self.backend = Backend(self.args, self.source)
+            if getattr(self.args, "premix_census", False):   # diagnostic only: host census, no device work
+                _premix_census(self.args, self.source, self.backend)
         return self.backend
+
+
+def _premix_census(args, source, backend):
+    """The premix census (mixing.device_premix.census) of the backend's pools, written to `out`."""
+    from .device_premix import run_census
+    assets = backend.assets.get("model", backend.assets)
+    crv = assets["crv"]
+    crv = crv.get("crv", crv)        # premix: the CRV adapter's assets beside its pool
+    feb_index = backend.jax.device_get(crv["feb_index"])
+    run_census(args, source, backend.layout, feb_index, args.out / "premix_census.npz")
 
 
 _SHARED = {}

@@ -36,6 +36,7 @@ from hybrid import pair as pairmod  # noqa: E402
 
 from trkfastsim.reco import hitreco  # noqa: E402
 
+from hepsimkernels.device.shapes import bucket  # noqa: E402
 from . import chain as chainmod, hits, menu  # noqa: E402
 from .response import APR_HELIX_PATHS, DEFAULT as RESPONSE_DEFAULT, NAMES as RESPONSE_NAMES, binned_rows  # noqa: E402
 from .response import load as load_response  # noqa: E402
@@ -76,24 +77,79 @@ def load_dump(path, tree="trigph"):
     return keys, ev, stock
 
 
+def _pack_block(keys, sub, E, hmin, nh=None):
+    """One block: the events of `sub` (keys: theirs) packed (hits.pack_events) and padded to E events."""
+    n = len(sub["sid"])
+    b = hits.pack_events(sub, nh=nh, hmin=hmin)
+    if n < E:                                       # pad events to the block's batch size (one compiled shape)
+        for k, v in b.items():
+            pad = np.zeros((E - n,) + v.shape[1:], v.dtype)
+            b[k] = np.concatenate([v, pad])
+    b["valid_event"] = np.arange(E) < n
+    b["event"] = np.array([k[2] for k in keys] + [0] * (E - n), np.int64)
+    b["run"] = np.array([k[0] for k in keys] + [0] * (E - n), np.int64)
+    b["subrun"] = np.array([k[1] for k in keys] + [0] * (E - n), np.int64)
+    return b
+
+
 def batches(keys, ev, size, hmin=64):
     """Blocks of `size` events in input order: yields (first event, n, block); the hit axis is padded to a power of
     two >= hmin (hits.pack_events)."""
     for lo in range(0, len(keys), size):
         sl = slice(lo, lo + size)
         sub = {k: (v[sl] if isinstance(v, list) else v[sl]) for k, v in ev.items()}
-        n = len(sub["sid"])
-        b = hits.pack_events(sub, hmin=hmin)
-        E = size
-        if n < E:                                   # pad events to the fixed batch size (one compiled shape)
-            for k, v in b.items():
-                pad = np.zeros((E - n,) + v.shape[1:], v.dtype)
-                b[k] = np.concatenate([v, pad])
-        b["valid_event"] = np.arange(E) < n
-        b["event"] = np.array([k[2] for k in keys[sl]] + [0] * (E - n), np.int64)
-        b["run"] = np.array([k[0] for k in keys[sl]] + [0] * (E - n), np.int64)
-        b["subrun"] = np.array([k[1] for k in keys[sl]] + [0] * (E - n), np.int64)
-        yield lo, n, b
+        yield lo, len(sub["sid"]), _pack_block(keys[sl], sub, size, hmin)
+
+
+def tier_events(H, budget=1 << 18, emin=128, emax=8192):
+    """Events per block of hit axis H in tiered blocks: the largest power of two with E x H <= budget, within [emin,
+    emax]."""
+    room = int(budget) // int(H)
+    return min(emax, max(emin, 1 << (room.bit_length() - 1) if room >= 1 else emin))
+
+
+def _tier_bounds(budget, hmin, emin, emax):
+    pow2 = lambda x: int(x) >= 1 and int(x) & (int(x) - 1) == 0
+    if not (pow2(emin) and pow2(emax) and pow2(hmin) and emin <= emax and budget >= 1):
+        raise ValueError(f"tiered blocks: emin, emax and hmin must be powers of two with 1 <= emin <= emax, and "
+                         f"budget >= 1, not emin={emin}, emax={emax}, hmin={hmin}, budget={budget}")
+
+
+def tiered_shapes(hmax, budget=1 << 18, hmin=64, emin=128, emax=8192):
+    """Every block shape (E, H) tiered_batches gives for events of at most hmax digis: one per hit tier."""
+    _tier_bounds(budget, hmin, emin, emax)
+    out, H = [], bucket(1, hmin)
+    while H <= bucket(max(int(hmax), 1), hmin):
+        out.append((tier_events(H, budget, emin, emax), H))
+        H *= 2
+    return out
+
+
+def tiered_batches(keys, ev, budget=1 << 18, hmin=64, emin=128, emax=8192):
+    """Blocks sized by their hit axis, over the events in digi-count order (hit_order): a block starting at event i
+    takes the next tier_events(H) events, H the largest hit tier among them (an event's tier: the power-of-two bucket of
+    its digi count, at least hmin; tier_events(H): the largest power of two with E x H <= `budget`, within [emin,
+    emax]), so the many small events go in a few wide blocks and the few large ones in narrow blocks. Every block is
+    full but the pass's last (padded to its E), and every block shape is one of tiered_shapes (one per tier), whatever
+    the pass's events. Yields (rows, n, block) as `sorted_batches`: every event's result is the same (each event is
+    computed on its own hits; only the padding differs); put results back with `unsort`. emin, emax and hmin are powers
+    of two, 1 <= emin <= emax (so the tiers are the powers of two from hmin, as tiered_shapes lists them)."""
+    _tier_bounds(budget, hmin, emin, emax)
+    order = hit_order(ev)
+    cnt = np.array([len(s) for s in ev["sid"]], np.int64)[order]
+    tier = np.array([bucket(max(int(c), 1), hmin) for c in cnt], np.int64)
+    N, i = len(order), 0
+    while i < N:
+        H = int(tier[i])
+        E = tier_events(H, budget, emin, emax)
+        while int(tier[min(i + E, N) - 1]) > H:       # a larger tier inside: its (smaller) block size, and its H
+            H = int(tier[min(i + E, N) - 1])
+            E = tier_events(H, budget, emin, emax)
+        take = min(E, N - i)
+        rows = order[i:i + take]
+        sub = {k: ([v[j] for j in rows] if isinstance(v, list) else np.asarray(v)[rows]) for k, v in ev.items()}
+        yield rows, take, _pack_block([keys[j] for j in rows], sub, E, hmin, nh=H)
+        i += take
 
 
 def hit_order(ev):
@@ -409,8 +465,12 @@ def main(argv=None):
         try:
             selection = approximations.from_args(args, WORKFLOW)
             args.approximations_record = selection.record()
-            from . import timecluster                      # approximation tc_median: before the chain compiles
-            timecluster.MEDIAN = selection.apply_kwargs({}).get("tc_median", "p2")
+            from . import approx                           # approximation levels: before the chain compiles
+            kw = selection.apply_kwargs({})
+            approx.apply(**{**approx.DEFAULTS, **{k: v for k, v in kw.items() if k in approx.LEVELS}})
+            if approx.EARLY_REJECT != "off":
+                raise ValueError("early_reject is applied by the bench (trigger.device.bench:step) only, not by "
+                                 "run decide")
         except ValueError as e:
             d.error(str(e))
     {"response": cmd_response, "response-binned": cmd_response_binned, "decide": cmd_decide}[args.cmd](args)

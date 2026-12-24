@@ -137,6 +137,36 @@ def test_trigger_seeded_slices_are_disjoint_and_built_once(trigger_dumps):
     assert [nb for file_blocks in blocks for nb, _, _ in file_blocks] == [1, 3]   # per-file blocks kept
 
 
+def test_trigger_tiered_load_pools_the_files_of_a_seeded_slice(trigger_dumps, monkeypatch):
+    """TRIGGER_DEVICE_BLOCKS=tiered (hit order): load pools the slice's events of every file into one Pass that
+    records each file's event count; tiered with the input order is refused."""
+    bench, reads, chains = trigger_dumps
+    from trigger.device import run
+    monkeypatch.setenv("TRIGGER_DEVICE_ORDER", "hits")
+    monkeypatch.setenv("TRIGGER_DEVICE_BLOCKS", "tiered")
+    seen = []
+
+    def tiered_batches(keys, ev, **kw):
+        seen.append(kw)
+        yield np.arange(len(keys)), len(keys), {"events": [k[2] for k in keys]}
+    monkeypatch.setattr(run, "tiered_batches", tiered_batches)
+    _, blocks = bench.load(4, seed=1)
+    assert len(blocks) == 1 and blocks[0].files == (1, 3) and events_of(blocks) == [4, 100, 101, 102]
+    assert seen[-1]["emin"] == 128 and seen[-1]["emax"] == 8192 and seen[-1]["budget"] == 1 << 18
+    monkeypatch.setenv("TRIGGER_DEVICE_ORDER", "input")
+    with pytest.raises(ValueError, match="needs TRIGGER_DEVICE_ORDER=hits"):
+        bench.load(4)
+    monkeypatch.setenv("TRIGGER_DEVICE_ORDER", "hits")
+
+    class Compact(str):
+        compact = True
+    from trigger.device import chain as chainmod
+    monkeypatch.setattr(bench, "_CHAINS", {})
+    monkeypatch.setattr(chainmod, "Chain", lambda *a, **kw: Compact("chain"))
+    with pytest.raises(ValueError, match="compact path"):
+        bench.load(4)
+
+
 def test_trigger_seeded_load_errors_when_the_dumps_run_out(trigger_dumps):
     bench, reads, chains = trigger_dumps
     with pytest.raises(ValueError, match="too few events for seed 2"):
@@ -186,6 +216,185 @@ def test_trigger_hit_order_gives_the_input_order_results(monkeypatch):
         np.testing.assert_array_equal(out["hits"][k], out["input"][k])
 
 
+def test_trigger_tiered_batches_cover_every_event_within_the_budget():
+    """run.tiered_batches: every event once, in digi-count order; each block of hit axis H (the largest tier of its
+    events, or of the events that shrank it at a tier boundary) holds tier_events(H) events (a power of two, emin to emax, E x H within the hit budget unless it is already
+    emin), full but the last, so its shapes are tiered_shapes'; each event's hits packed as in its own block."""
+    from trigger.device import run
+    rng = np.random.default_rng(11)
+    sizes = np.concatenate([rng.integers(0, 60, 900), rng.integers(60, 700, 40)])
+    rng.shuffle(sizes)
+    ev = {k: [rng.integers(1, 50, m) for m in sizes] for k in run.DIG}
+    ev["pbt"], ev["spill"] = np.zeros(len(sizes)), np.zeros(len(sizes), np.int64)
+    keys = [(1, 0, i) for i in range(len(sizes))]
+    got = list(run.tiered_batches(keys, ev, budget=1 << 14, hmin=16, emin=8, emax=512))
+    rows = np.concatenate([r for r, _, _ in got])
+    assert all(nb == b["valid"].shape[0] for _, nb, b in got[:-1])  # every block full but the last
+    assert sorted(rows.tolist()) == list(range(len(sizes))) and [sizes[i] for i in rows] == sorted(sizes)
+    assert len(got) < len(sizes) / 64                              # a few wide blocks
+    for r, nb, b in got:
+        E, H = b["valid"].shape
+        assert nb == len(r) <= E and E & (E - 1) == 0 and 8 <= E <= 512 and H & (H - 1) == 0 and H >= 16
+        assert E * H <= 1 << 14 or E == 8
+        assert E == run.tier_events(H, 1 << 14, 8, 512) and max(max(16, 1 << (max(int(sizes[i]), 1) - 1).bit_length())
+                                                                for i in r) <= H      # a boundary block: a larger tier's
+        assert b["event"][:nb].tolist() == r.tolist() and not b["valid_event"][nb:].any()
+        assert b["valid"].sum(axis=1)[:nb].tolist() == [sizes[i] for i in r]
+        for j, i in enumerate(r[:5]):
+            np.testing.assert_array_equal(b["sid"][j, :sizes[i]], ev["sid"][i])
+    shapes = {b["valid"].shape for _, _, b in got}
+    assert shapes <= set(run.tiered_shapes(max(sizes), budget=1 << 14, hmin=16, emin=8, emax=512))
+    assert run.tiered_shapes(700, budget=1 << 14, hmin=16, emin=8, emax=512) == [
+        (512, 16), (512, 32), (256, 64), (128, 128), (64, 256), (32, 512), (16, 1024)]
+    for bad in ({"emin": 0}, {"emin": 6}, {"emax": 6000}, {"emin": 64, "emax": 32}, {"budget": 0}, {"hmin": 48}):
+        with pytest.raises(ValueError):
+            next(run.tiered_batches(keys, ev, **{"budget": 1 << 14, "hmin": 16, "emin": 8, "emax": 512, **bad}))
+
+
+def test_trigger_tiered_pass_gives_the_per_file_results(monkeypatch):
+    """TRIGGER_DEVICE_BLOCKS=tiered: one pass's events of all files in tiered blocks; every file's results (per-event
+    values and its own prescale-counter sequence) equal the per-file fixed blocks'."""
+    from trigger.device import bench, run
+    monkeypatch.setattr(bench, "_WARM", set())
+    monkeypatch.setattr(bench, "_STEPPED", [False])
+    rng = np.random.default_rng(5)
+    files = []
+    for f, n in enumerate((370, 50, 610)):
+        sizes = np.concatenate([rng.integers(1, 40, n - 3), rng.integers(100, 400, 3)])
+        keys = [(1, f, 1000 * f + i) for i in range(n)]
+        ev = {k: [rng.integers(0, 50, m) for m in sizes] for k in run.DIG}
+        ev["pbt"], ev["spill"] = np.zeros(n), np.zeros(n, np.int64)
+        files.append((keys, ev, sizes))
+
+    class Fake:
+        def decide_packed(self, b):
+            nh = b["valid"].sum(axis=1)
+            return b["valid"].shape, [np.where(b["valid_event"], nh * 100000 + b["event"], -1), b["event"] % 3 == 0]
+
+        def unpack(self, key, arrays):
+            return {"p": arrays[0]}, {"a:tc": arrays[1]}
+
+        def finish(self, dec, aux, n_events):
+            return {"p": dec["p"][:n_events], "count": np.cumsum(aux["a:tc"][:n_events])}
+
+    fixed = [[(nb, b, rows) for rows, nb, b in run.sorted_batches(k, e, 8, hmin=16)] for k, e, _ in files]
+    ref = bench.step((Fake(), fixed))
+    monkeypatch.setenv("TRIGGER_DEVICE_HITBUDGET", str(1 << 14))
+    monkeypatch.setenv("TRIGGER_DEVICE_EMAX", "256")
+    tiered = bench._tiered([(k, e) for k, e, _ in files], 16)
+    assert tiered.files == (370, 50, 610) and len(tiered) < sum(len(f) for f in fixed)
+    shapes = [b["valid"].shape for _, b, _ in tiered]
+    assert all(E <= 256 and (E * H <= 1 << 14 or E == 128) for E, H in shapes), shapes
+    assert len({E for E, _ in shapes}) > 1                         # the budget narrowed the blocks of the large events
+    got = bench.step((Fake(), [tiered]))
+    assert len(got) == 3
+    for (keys, _, sizes), r, g in zip(files, ref, got):
+        np.testing.assert_array_equal(r["p"], sizes * 100000 + np.array([k[2] for k in keys]))
+        for k in r:
+            np.testing.assert_array_equal(g[k], r[k])
+    assert set(shapes) <= set(tiered.shapes) and len(tiered.shapes) == 7     # hit tiers 16 .. 1024
+
+    class Warm(Fake):                                              # the first pass compiles the tiers it lacks
+        compact = False
+        seen = []
+
+        def decide_packed(self, b):
+            assert not b["valid_event"].any() and all(v.shape[0] == b["valid"].shape[0] for v in b.values())
+            self.seen.append(b["valid"].shape)
+            return Fake.decide_packed(self, b)
+    bench._WARM.clear()
+    w = Warm()
+    bench._warmup(w, [tiered])
+    assert sorted(w.seen) == sorted(set(tiered.shapes) - set(shapes))
+    bench._warmup(w, [tiered])
+    assert len(w.seen) == len(set(tiered.shapes) - set(shapes))   # once per chain and shape
+    monkeypatch.delenv("TRIGGER_DEVICE_BLOCKS", raising=False)
+    for cpu, mode in ((True, "fixed"), (False, "tiered")):       # default: tiered on a GPU, fixed on a CPU
+        monkeypatch.setattr(run, "on_cpu", lambda cpu=cpu: cpu)
+        assert bench._blocks() == mode
+    monkeypatch.setenv("TRIGGER_DEVICE_BLOCKS", "bogus")
+    with pytest.raises(ValueError):
+        bench._blocks()
+
+
+def test_trigger_early_reject_and_block_fetch(monkeypatch):
+    """Approximation early_reject: events with fewer StrawDigis than the bound get every result zero (decisions
+    false), the tiered blocks whose events are all below it are not run, the others give the same results;
+    reject_bound: exact = the smallest time-cluster MinNHits, a digi count at least that, refused for other path
+    families. TRIGGER_DEVICE_FETCH=block gives the same results as all."""
+    from trigger.device import approx, bench, run, timecluster
+    monkeypatch.setattr(bench, "_WARM", set())
+    monkeypatch.setattr(bench, "_STEPPED", [False])
+    monkeypatch.setattr(bench, "_warmup", lambda ch, blocks: None)
+    rng = np.random.default_rng(9)
+    files = []
+    for f, n in enumerate((300, 80)):
+        sizes = np.concatenate([rng.integers(1, 30, n - 40), rng.integers(30, 300, 40)])
+        keys = [(1, f, 1000 * f + i) for i in range(n)]
+        ev = {k: [rng.integers(0, 50, m) for m in sizes] for k in run.DIG}
+        ev["pbt"], ev["spill"] = np.zeros(n), np.zeros(n, np.int64)
+        files.append((keys, ev, sizes))
+
+    class Fake:
+        plan = {"tpr_a": {"family": "tpr", "tc": "TC1"}, "apr_b": {"family": "apr", "tc": "TC2"},
+                "apr_off": {"family": "disabled"}}
+        mods = {"TC1": {"MinNHits": 12}, "TC2": {"MinNHits": 9}}
+        tc_calo, tz_s, cpr_tp, mprs, stc, lumi = False, {}, {}, {}, {}, False
+        runs = []
+
+        def _tc_labels(self):
+            return ["TC1", "TC2"]
+
+        def decide_packed(self, b):
+            self.runs.append(b["valid"].shape)
+            nh = b["valid"].sum(axis=1)
+            return b["valid"].shape, [np.where(b["valid_event"], nh * 100000 + b["event"], -1), b["event"] % 3 == 0]
+
+        def unpack(self, key, arrays):
+            return {"p": arrays[0]}, {"a:tc": arrays[1]}
+
+        def finish(self, dec, aux, n_events):
+            return {"p": dec["p"][:n_events], "count": np.cumsum(aux["a:tc"][:n_events])}
+
+    monkeypatch.setattr(timecluster, "settings", lambda m: {"minnhits": m["MinNHits"]})
+    monkeypatch.setenv("TRIGGER_DEVICE_HITBUDGET", str(1 << 12))
+    monkeypatch.setenv("TRIGGER_DEVICE_EMAX", "128")
+    tiered = bench._tiered([(k, e) for k, e, _ in files], 16)
+    assert [len(c) for c in tiered.counts] == [nb for nb, _, _ in tiered]
+    ch = Fake()
+    assert bench.reject_bound(ch) == 0
+    ref = bench.step((ch, [tiered]))
+    nref = len(ch.runs)
+    monkeypatch.setattr(approx, "EARLY_REJECT", "off")
+    for level, bound in (("exact", 9), ("16", 16), ("64", 64)):
+        ch.runs.clear()
+        got = bench.step((ch, [tiered]), early_reject=level)      # a bench-only level: it may change between steps
+        assert approx.EARLY_REJECT == level and bench.reject_bound(ch) == bound
+        skipped = sum(int(c.max()) < bound for c in tiered.counts[:-1])
+        assert len(ch.runs) == nref - skipped and (level == "exact" or skipped > 0), (level, skipped)
+        for (keys, _, sizes), r, g in zip(files, ref, got):
+            low = sizes < bound
+            np.testing.assert_array_equal(g["p"], np.where(low, 0, r["p"]))
+            tc = np.array([k[2] % 3 == 0 for k in keys]) & ~low
+            np.testing.assert_array_equal(g["count"], np.cumsum(tc))
+    with pytest.raises(ValueError, match="tiered"):
+        bench.step((ch, [[(nb, b, rows) for rows, nb, b in run.sorted_batches(*files[0][:2], 8, hmin=16)]]),
+                   early_reject="exact")
+    other = Fake()
+    other.plan = {**Fake.plan, "cst_c": {"family": "cst"}}
+    with pytest.raises(ValueError, match="tpr / apr"):
+        bench.reject_bound(other)
+    monkeypatch.setenv("TRIGGER_DEVICE_FETCH", "block")
+    blk = bench.step((ch, [tiered]))                             # early_reject back to off
+    assert approx.EARLY_REJECT == "off"
+    for r, g in zip(ref, blk):
+        for k in r:
+            np.testing.assert_array_equal(g[k], r[k])
+    monkeypatch.setenv("TRIGGER_DEVICE_FETCH", "some")
+    with pytest.raises(ValueError, match="FETCH"):
+        bench.step((ch, [tiered]))
+
+
 def test_trigger_sorted_batches_cover_every_event_once(monkeypatch):
     from trigger.device import run
     sizes = [5, 0, 70, 3, 3, 129, 1]
@@ -194,6 +403,7 @@ def test_trigger_sorted_batches_cover_every_event_once(monkeypatch):
     keys = [(1, 0, i) for i in range(len(sizes))]
     got = list(run.sorted_batches(keys, ev, 3, hmin=4))
     rows = np.concatenate([r for r, _, _ in got])
+    assert all(nb == b["valid"].shape[0] for _, nb, b in got[:-1])  # every block full but the last
     assert sorted(rows.tolist()) == list(range(len(sizes))) and [sizes[i] for i in rows] == sorted(sizes)
     for r, nb, b in got:
         assert nb == len(r) and b["event"][:nb].tolist() == r.tolist()

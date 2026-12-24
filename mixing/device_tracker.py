@@ -821,4 +821,7 @@ def prepare(c, capacities, batch_events):
                            electronics=electronics, capacities=cap,
                            metadata={"physics": "existing tracker JAX ionisation/drift/electronics kernels",
                                      "precision": df.NAME, "capacity_policy": "reject; no fallback",
-                                     "reconstruction": "not implemented"})
+                                     "reconstruction": "not implemented",
+                                     # the opt-in electronics levels and pulse kernel that ran (absent when exact)
+                                     **({"electronics_approximations": dict(dj.electronics_key())}
+                                        if dj.electronics_key() else {})})

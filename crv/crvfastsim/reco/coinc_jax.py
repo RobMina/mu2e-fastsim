@@ -255,9 +255,9 @@ def _attach_opposite(lab, kept, filt, comp, idx, bar, sipm, first, t, enabled, w
     return jnp.where(selected, chosen_lab, lab), kept | selected
 
 
-@partial(dprec.jit, static_argnames=("ld", "ns", "uniform", "K", "k_tiers", "cluster_slots"))
+@partial(dprec.jit, static_argnames=("ld", "ns", "uniform", "K", "k_tiers", "cluster_slots", "demand"))
 def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, pos, cut, tp, cu, ld, ns, uniform, K=K_DEFAULT,
-               k_tiers=None, cluster_slots=0):
+               k_tiers=None, cluster_slots=0, demand=False):
     """One sector type, [G, H] hits -> per-hit cluster label (root hit, -1 = no cluster) and per-root properties.
     cut [G, H, len(CUT_COLS)]: each hit's sector cuts; cu [len(CUT_COLS)]: the shared cuts when `uniform`;
     tp [len(TP_COLS)]: type-level settings. Static: ld (length axis), ns (combination sizes that can be needed),
@@ -266,7 +266,11 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
     with the same results; None: always K). cluster_slots C > 0: the slots are per first-stage cluster instead (K
     filtered hits per (cluster, layer), at most C clusters with hits in two or more layers per row; clusters in one
     layer pass no combination): the same combinations as the per-(side, layer) slots, so the same outputs; a row beyond
-    either bound sets overflow."""
+    either bound sets overflow. demand (static; off by default, which keeps the outputs and the program without it)
+    adds, per row, slot_demand: the slots the row needs (the largest slot count of a filtered hit's (side, layer), or
+    of a clustered hit's (cluster, layer) with cluster_slots), and cluster_demand: the first-stage clusters with hits
+    in two or more layers (cluster_slots only; else 0). overflow is slot_demand > K, or cluster_demand >
+    cluster_slots."""
     max_dt, p0, p1, both, v, mti, toff, attach = (tp[i] for i in range(len(TP_COLS)))
     both = both > 0.5
     src = cu if uniform else cut
@@ -300,7 +304,8 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
     if cluster_slots:
         # slot of each filtered hit within its (first-stage cluster, layer); the clusters with hits in two or more
         # layers are numbered by root hit (comp is the smallest member index, so each cluster has one root)
-        assert min(ns) >= 2
+        if min(ns) < 2:
+            raise ValueError(f"cluster_slots needs combinations of two or more layers (ns {ns})")
         same_c = filt[:, :, None] & filt[:, None, :] & (comp[:, :, None] == comp[:, None, :])
         slot = jnp.sum(same_c & same_layer & before, -1)
         nlay = sum(jnp.any(same_c & (layer == l)[:, None, :], -1).astype(jnp.int64) for l in range(C.N_LAYERS))
@@ -311,12 +316,16 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
         overflow = jnp.any(live & ((slot >= K) | (cl >= cluster_slots)), -1)
         put = live & (slot < K) & (cl < cluster_slots)
         U, unit = cluster_slots, cl
+        slot_demand = jnp.max(jnp.where(live, slot + 1, 0), -1)
+        cluster_demand = jnp.sum(root, -1)
     else:
         # slot of each filtered hit within its (side, layer)
         slot = jnp.sum(filt[:, None, :] & same_side & same_layer & before, -1)
         overflow = jnp.any(filt & (slot >= K), -1)
         put = filt & (slot < K)
         U, unit = 2, side
+        slot_demand = jnp.max(jnp.where(filt, slot + 1, 0), -1)
+        cluster_demand = jnp.zeros_like(slot_demand)
 
     def widths(Kc):
         """Each filtered hit's widened distance from the coincidence combinations (-inf: in none passing), with the
@@ -440,7 +449,8 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
     lay = jnp.stack([jnp.any(M & (layer == l)[:, None, :], -1) for l in range(C.N_LAYERS)], -1)
     return dict(label=jnp.where(kept, lab, -1), root=ok_r, pe=tot, start=start, end=end, slope=slope,
                 avgtime=avg - toff, poscalc=calc, pos=posw, sidepe=jnp.stack(spe, -1), sidetime=jnp.stack(stt, -1),
-                sidehits=jnp.stack(nh, -1), layers=lay, overflow=overflow)
+                sidehits=jnp.stack(nh, -1), layers=lay, overflow=overflow,
+                **(dict(slot_demand=slot_demand, cluster_demand=cluster_demand) if demand else {}))
 
 
 SPLIT_MIN = 64   # only (event, sector type) groups larger than this are split into blocks
