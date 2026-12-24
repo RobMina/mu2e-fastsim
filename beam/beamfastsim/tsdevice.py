@@ -113,6 +113,11 @@ MATERIAL_FRACTION = float(os.environ.get("TSDEV_MATERIAL_FRACTION", 0.5))
 # on every lane. A lane without material has a zero column sum, so its caps never read its dE/dx: per-lane results are
 # those of the every-lane path.
 DEDX_FRACTION = float(os.environ.get("TSDEV_DEDX_FRACTION", 0.0))
+# the field at a step's end point (evaluated for its coverage check) is kept in the state and read as the next step's
+# start field instead of evaluating the same point again; a lane whose state holds none (a fresh or refilled lane)
+# makes that step evaluate every lane. The same point gives the same field, so per-lane results are unchanged.
+# Opt-in until measured on the production field (1 turns it on).
+FIELD_REUSE = os.environ.get("TSDEV_FIELD_REUSE", "0") == "1"
 TS_CHUNK = int(os.environ.get("TSDEV_TS_CHUNK", 256))     # TS steps per resident chunk (refill and compaction between)
 # generic (non-tube) solids: the lanes whose chord box meets the box of any of them compute their interval lengths
 # in a gathered bucket of this fraction of the lanes (every lane when more are candidates); 0 computes every lane
@@ -235,6 +240,8 @@ class TSState(NamedTuple):
     mpath: object
     waits: object       # steps the lane was deferred (a gather bucket was full); its physics is unchanged
     key: object         # (N, 2) uint32: the particle's own random key; step k draws from fold_in(key, steps = k)
+    b: object = None    # (N, 3) field at x after the last step (FIELD_REUSE)
+    bflag: object = None  # (N,) int8: 0 b not set, 1 b set and x covered, 2 b set and x not covered
 
 
 # Per-particle random keys: every random number of a TS step (material losses and kicks, pion decay) comes from
@@ -372,7 +379,12 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
         u = st.p / pms[:, None]
         kq = ehelix.K * _charge(st.pdg) / pms
         decay_path = st.remaining * pm * phys.C_MM_NS / mass
-        b0, valid = field.evaluate(st.x)
+        if FIELD_REUSE and st.b is not None:
+            # the kept end-point field when every live lane has one, else every lane evaluates
+            b0, valid = lax.cond(jnp.all((st.bflag > 0) | (st.fate != LIVE)),
+                                 lambda _: (st.b, st.bflag == 1), lambda _: field.evaluate(st.x), None)
+        else:
+            b0, valid = field.evaluate(st.x)
         fate = jnp.where(live & ~valid, FIELD_MISSING, fate)
         live = live & valid
         h = jnp.minimum(jnp.minimum(s.step_mm, s.max_path_mm - st.path), decay_path)
@@ -625,7 +637,7 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
         t = st.t + jnp.where(go, actual * jnp.hypot(pm, mass) / (pms * phys.C_MM_NS), 0.0)
         remaining = st.remaining - jnp.where(go, actual * mass / (pms * phys.C_MM_NS), 0.0)
         fate = jnp.where(go & stopped & moving, RANGEOUT, fate)
-        _, end_ok = field.evaluate(x)
+        b_end, end_ok = field.evaluate(x)
         fate = jnp.where(go & moving & ~stopped & ~end_ok, FIELD_MISSING, fate)
         running = go & (fate == LIVE)
         # a step its decay length limited ends at the decay. The remaining proper time after it is a difference of
@@ -656,7 +668,10 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
         fate = jnp.where((fate == LIVE) & go & ((path >= s.max_path_mm - 1e-8) | (steps >= step_cap)), PATH_LIMIT,
                          fate)
         waits = st.waits + (deferred & (st.fate == LIVE)).astype(jnp.int32)
-        out = TSState(x, p, t, pdg, fate.astype(jnp.int8), path, remaining, decayed, steps, hist, mpath, waits, st.key)
+        kept = (b_end.astype(st.b.dtype), jnp.where(end_ok, 1, 2).astype(jnp.int8)) \
+            if FIELD_REUSE and st.b is not None else (st.b, st.bflag)
+        out = TSState(x, p, t, pdg, fate.astype(jnp.int8), path, remaining, decayed, steps, hist, mpath, waits, st.key,
+                      *kept)
         if DRAW_TRACE is not None:
             jax.debug.callback(DRAW_TRACE, lk, go, out.key, out.steps, out.path, out.decayed)
         return out
@@ -719,7 +734,8 @@ def ts_initial(x, p, t, pdg, n_materials, key):
     life = jax.vmap(lambda k: jax.random.exponential(k, (), fd))(_sub(keys, _DRAW_LIFE))
     return TSState(x.astype(fd), p.astype(fd), t.astype(fd), pdg.astype(jnp.int64 if fd == jnp.float64 else jnp.int32),
                    jnp.zeros(n, jnp.int8), jnp.zeros(n), life * _lifetime(pdg), jnp.zeros(n, bool),
-                   jnp.zeros(n, jnp.int32), jnp.zeros((n, n_materials)), jnp.zeros(n), jnp.zeros(n, jnp.int32), keys)
+                   jnp.zeros(n, jnp.int32), jnp.zeros((n, n_materials)), jnp.zeros(n), jnp.zeros(n, jnp.int32), keys,
+                   jnp.zeros((n, 3), fd), jnp.zeros(n, jnp.int8))
 
 
 def transport_ts(ts_chunk, geom, x, p, t, pdg, key, min_bucket=None, pool=None, tail=None):

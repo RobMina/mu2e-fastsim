@@ -400,6 +400,43 @@ def test_dedx_bucket_changes_no_particle(monkeypatch, dtype, p):
             np.testing.assert_array_equal(getattr(runs[frac], name), getattr(ref, name), err_msg=f"{frac} {name}")
 
 
+class Bumpy:
+    """Smooth non-uniform field, covered only below z = 95 mm (the lanes that step past it end as field_missing)."""
+    max_field_t = 1.2
+
+    def evaluate(self, x):
+        b = jnp.stack([0.05 * jnp.sin(x[:, 2] / 7.0), 0.04 * jnp.cos(x[:, 0] / 11.0),
+                       1.0 + 0.1 * jnp.sin(x[:, 2] / 13.0 + x[:, 1] / 17.0)], axis=1)
+        return b, x[:, 2] < 95.0
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("pool", [None, 64])
+def test_field_reuse_changes_no_particle(monkeypatch, dtype, pool):
+    """TSDEV_FIELD_REUSE: the start field read from the previous step's end evaluation gives every TS state array of
+    the evaluate-every-step run, in a non-uniform field with a coverage edge, with and without a refilled pool (fresh
+    lanes make their step evaluate every lane)."""
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.1)
+    rng = np.random.default_rng(9)
+    n = 256
+    p = rng.normal(0, 15, (n, 3)) + np.array([0, 0, 80.0])
+    x = np.tile([-100.0, 0, 0], (n, 1))
+    runs = {}
+    for reuse in (False, True):
+        monkeypatch.setattr(dev, "FIELD_REUSE", reuse)
+        with dev.precision_scope(dtype):
+            chunk = dev.make_ts_chunk(Bumpy(), Tube(slab=5.0), settings, chunk=16)
+            runs[reuse] = _host(dev.transport_ts(chunk, Tube(slab=5.0), x, p, np.zeros(n), np.full(n, 13),
+                                                 jax.random.PRNGKey(0), min_bucket=64, pool=pool))
+    ref, new = runs[False], runs[True]
+    fates = np.asarray(ref.fate)
+    assert np.any(fates == dev.FIELD_MISSING) and np.any(np.asarray(ref.mpath) > 0)
+    assert np.all(np.asarray(new.bflag) > 0)
+    for name in dev.TSState._fields:
+        if name not in ("b", "bflag"):
+            np.testing.assert_array_equal(getattr(new, name), getattr(ref, name), err_msg=name)
+
+
 @pytest.mark.parametrize("x64", [True, False])
 def test_ds_gather_changes_no_particle(monkeypatch, x64):
     """The DS stage on the gathered DS-entering lanes (TSDEV_DS_GATHER=1) gives every lane the DS state of the run over
