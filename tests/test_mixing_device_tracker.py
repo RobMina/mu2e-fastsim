@@ -120,6 +120,7 @@ def test_cluster_compaction_and_electron_expansion_exact(cond, helpers):
                          helpers._step(cond, 522), helpers._step(cond, 523, eion=1e-6)])
     st["shape"][1] = 3
     st["us"] = dg.unique_straw(st["sid"])
+    st["_ids"] = dc.step_ids(st["ev"])          # set by apply: the steps' random-stream identities
     selected = np.array([True, True, True, False])
     model = prepare(cond, Capacities(64, 1024, 4, 512, 4), 1)
     key = jax.random.fold_in(jax.random.key(5), 0)
@@ -287,8 +288,10 @@ def test_tiered_cluster_capacity_exact(cond, helpers):
     """Long steps through the gathered tier give the same clusters, order and electrons as one wide capacity."""
     import jax.numpy as jnp
     from trkfastsim.digi import digitize as dg
+    from trkfastsim.digi import digi_clusters_jax as dc
     st = _tier_steps(cond, helpers)
     st["us"] = dg.unique_straw(st["sid"])
+    st["_ids"] = dc.step_ids(st["ev"])
     selected = np.ones(len(st["sid"]), bool)
     wide = prepare(cond, Capacities(64, 2048, 8, 512, 4), 3)
     tiered = prepare(cond, Capacities(2, 2048, 8, 512, 4, long_steps=6, clusters_per_long_step=64), 3)
@@ -370,7 +373,7 @@ def test_an_event_s_digis_do_not_depend_on_the_other_events(wide, helpers):
     event 1, or event 0's steps in another row order, leave the other events' digis bit for bit (their step rows
     moved to the new rows)."""
     c, model = wide(False)
-    straws = [520, 521, 522, 523, 520, 522, 521, 523, 520, 521, 523, 522]
+    straws = [520, 521, 520, 521, 522, 523, 522, 523, 520, 522, 520, 522]     # 6 (event, straw) pairs: capacity 8
     ev = np.repeat([0, 1, 2], 4)
     rows = [helpers._step(c, us, b=0.4 * (i % 5) - 0.8, zpos=40. * i - 200., t=500. + 60. * i, eion=1e-3)
             for i, us in enumerate(straws)]
@@ -702,7 +705,8 @@ def test_batched_charge_blocks_equal_sequential(cond, group):
     position = np.tile(cond.straw_mid[520], (n, 1)) + [100., 1., 0.]
     position[:, 0] += np.linspace(-50., 50., n)
     cluster = {"step": np.arange(n), "pos": position, "ne": 1 + np.arange(n) % 3, "mask": np.arange(n) < n - 5}
-    st = {"us": us, "time": np.linspace(400., 900., n)}
+    from trkfastsim.digi import digi_clusters_jax as dc
+    st = {"us": us, "time": np.linspace(400., 900., n), "_ids": dc.step_ids(np.zeros(n, np.int64))}
     key = jax.random.key(7)
     def run(capacities):
         model = prepare(cond, capacities, 1)

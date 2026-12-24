@@ -304,7 +304,8 @@ def _pad(a, batch=None):
 def make_clusters(key, c, st, idx, ids=None):
     """Return NumPy (step_indices[int64], positions[float64,n,3], ne[int64]).
 
-    The draws of step idx[i] are keyed by ids[idx[i]] (default step_ids(st["ev"]): every row of st is a step).
+    The draws of step idx[i] are keyed by ids[idx[i]] (default step_ids(st["ev"]), or one event without "ev": every
+    row of st is a step).
 
     Like digi.make_clusters, single clusters come first, then multi-cluster steps
     in idx order. Minion multi-clusters expand into one entry per drift electron;
@@ -314,7 +315,9 @@ def make_clusters(key, c, st, idx, ids=None):
     """
     _require_jax()
     idx = np.asarray(idx, dtype=np.int64)
-    ids = step_ids(np.asarray(st["ev"])) if ids is None else np.asarray(ids, np.uint64)
+    if ids is None:                                   # every row of st is a step; no "ev" column: one event
+        ids = step_ids(np.asarray(st["ev"]) if "ev" in st else np.zeros(len(st.get("eion", ())), np.int64))
+    ids = np.asarray(ids, np.uint64)
     if idx.ndim != 1:
         raise ValueError("idx must be one-dimensional")
     if not idx.size:

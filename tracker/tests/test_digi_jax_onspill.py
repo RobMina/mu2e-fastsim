@@ -135,7 +135,7 @@ def test_offspill_matches_main_golden(cond_run2):
 
 
 def _fixed_clusters(monkeypatch, c):
-    monkeypatch.setattr(CJ, "make_clusters", lambda key, c, st, idx: (np.array([0, 1]), c.wire_mid[[520, 520]], np.ones(2, int)))
+    monkeypatch.setattr(CJ, "make_clusters", lambda key, c, st, idx, ids=None: (np.array([0, 1]), c.wire_mid[[520, 520]], np.ones(2, int)))
     gt = np.array([[100., 201.], [1600., 1500.]], np.float32) - (1000. if df.SINGLE else 0.)
     charge = np.array([.25, .5], np.float32)
     wd = np.array([[400., 600.], [450., 550.]], np.float32)
@@ -233,7 +233,7 @@ def test_ghost_crossings_retain_original_step_truth(onspill, monkeypatch):
     for name in ("strawNoise", "thresholdAnalogNoise", "TDCResolution", "adcAnalogNoise"):
         c.s[name] = 0.
     st = _steps([_step(c, 92, t=100.), _step(c, 92, t=1500.)])
-    monkeypatch.setattr(CJ, "make_clusters", lambda key, c, st, idx: (np.array([1]), c.wire_mid[[92]], np.ones(1, int)))
+    monkeypatch.setattr(CJ, "make_clusters", lambda key, c, st, idx, ids=None: (np.array([1]), c.wire_mid[[92]], np.ones(1, int)))
     gt = np.array([[1795., 1796.]], np.float32) - (1500. if df.SINGLE else 0.)
     monkeypatch.setattr(DJ, "_charge_blocks_kernel", lambda c: lambda *args: (gt, np.array([.2], np.float32), np.array([[400., 600.]], np.float32)))
     monkeypatch.setattr(DJ, "_panel_jitter", lambda key, ev, panel, scale: np.zeros(len(ev)))
@@ -248,7 +248,7 @@ def test_step_selection_uses_onspill_end_with_readall_bypass(onspill, monkeypatc
     st = _steps([_step(c, 520, t=1650.), _step(c, 521, t=1200.), _step(c, 92, t=1650.)])
     selected = []
 
-    def clusters(key, c, st, idx):
+    def clusters(key, c, st, idx, ids=None):
         selected.extend(idx.tolist())
         return np.array([], int), np.zeros((0, 3)), np.array([], int)
 

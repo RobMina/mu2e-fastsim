@@ -144,7 +144,8 @@ def test_gamma_split_equals_the_kernel_gamma(cond):
     typed = jax.random.split(jax.random.key(6), B * L).reshape(B, L)
     raw = jax.random.key_data(typed)
     k1 = jax.vmap(lambda k: jax.random.split(k, 3)[0])(raw.reshape(B * L, 2))
-    want = np.asarray(DJ._gamma_lanes(k1, DJ._aval(c, ne).reshape(-1))).reshape(B, L)
+    # under jit, as in the kernel (op-by-op dispatch can round a lane's loop differently in the last bit)
+    want = np.asarray(jax.jit(DJ._gamma_lanes)(k1, DJ._aval(c, ne).reshape(-1))).reshape(B, L)
     for keys in (typed, raw):
         for chunk in (1, 7, 1024):
             got = np.asarray(jax.lax.bitcast_convert_type(bits(c, keys, ne, chunk), result))
