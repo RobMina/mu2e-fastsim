@@ -36,7 +36,7 @@ Batches: ``BATCH`` (65,536 events) for the default parametric response, which ru
 GPU; the entrant chain on a CPU backend takes ``CPU_ENTRANT_BATCH`` (the steps chain on one core: batch 1,024 runs
 1.31-1.47x faster than 65,536); the waveform response runs fastest at ``WAVEFORM_BATCH`` (4,096): ``--prepare
 calofastsim.bench:bench_prepare_waveform`` with ``--kwargs '{"digi_response": "waveform", ...}'``. The entrant
-batches carry event ids, so their results per event do not depend on the batch size.
+batches carry event ids, so with the parametric response their results per event do not depend on the batch size.
 """
 from __future__ import annotations
 
@@ -279,7 +279,9 @@ def entrant_chain(dtype="float64", batch=None, digi_response="parametric", key_n
         lib = pack_entrants(library, placement=placement, key_neighbors=key_neighbors, selection=selection, far=far,
                             nearest_k=nearest_k, max_entry_distance=max_entry_distance, dtype=np.dtype(dtype))
         m = ENTRANT_MARGIN * ENTRANT_STEPS
-        over = dict(steps=ENTRANT_STEPS * batch + m, rows=ENTRANT_CELLS * batch + m)
+        over = dict(steps=ENTRANT_STEPS * batch + m)
+        if digi_response == "parametric":         # rows are (event, crystal) cells; the waveform's (event, SiPM)
+            over["rows"] = ENTRANT_CELLS * batch + m     # rows keep PER_EVENT's
         over.update(cap_override)
         _ENTRANT_CHAINS[key] = make_entrant_chain(lib, conditions(dtype, fit_hessian=fit_hessian), caps(batch, **over),
                                                   digi_response=digi_response)
@@ -300,9 +302,11 @@ def bench_entrants(prepared, dtype="float64", digi_response="parametric", key_ne
     key = jax.random.PRNGKey(prepared["seed"] if prepared["seed"] is not None else seed)
     outs = []
     for i, (q, t) in enumerate(prepared["batches"]):
-        # batches with event ids draw from per-event keys: every batch takes the pass's key
+        # parametric batches with event ids draw from per-event keys: every batch takes the pass's key; the waveform
+        # response draws over the batch, so it keeps a key per batch
+        per_event = "event_id" in t and digi_response == "parametric"
         r = run({k: jnp.asarray(v) for k, v in q.items()}, {k: jnp.asarray(v) for k, v in t.items()},
-                key if "event_id" in t else jax.random.fold_in(key, i))
+                key if per_event else jax.random.fold_in(key, i))
         outs.append({"clusters": r["clusters"], "overflow": r["overflow"]})
     return outs
 

@@ -853,3 +853,25 @@ def test_far_only_key_pool_is_the_pool_over_every_row(jnp, monkeypatch, fraction
             assert x.dtype == y.dtype
             np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
         assert np.asarray(new[-1]).sum() > 0                   # some far entrants take the cell draw
+
+
+@pytest.mark.parametrize("fraction,n_need", [(8, 40), (8, 75), (8, 76), (8, 300), (1, 300)])
+def test_far_kpool_block_and_fallback(jnp, monkeypatch, fraction, n_need):
+    """_far_kpool: the gathered block (at most 1 / FAR_POOL_FRACTION of the rows, here 75 of 600), the every-row
+    fallback (more rows) and the static every-row path (block not smaller than the rows) all give the pool's value on
+    the rows that need it and leave the others."""
+    import jax
+    monkeypatch.setattr(ec, "FAR_POOL_FRACTION", fraction)
+    rng = np.random.default_rng(14)
+    m = 600
+    start, count = jnp.asarray(rng.integers(0, 1000, m)), jnp.asarray(rng.integers(1, 50, m))
+    key, draw = jnp.asarray(rng.random(m)), jnp.asarray(rng.integers(0, 5, m))
+    donor = jnp.asarray(rng.integers(0, 10**6, m))
+    need = np.zeros(m, bool)
+    need[rng.choice(m, n_need, replace=False)] = True
+
+    def kpool(st, ct, kq, dr):                             # row by row, as key_pool_jax
+        return st * 7 + ct * 3 + dr + (kq * 1000).astype(st.dtype)
+    got = jax.jit(lambda nd: ec._far_kpool(kpool, draw, donor, nd, start, count, key))(jnp.asarray(need))
+    want = np.where(need, np.asarray(kpool(start, count, key, draw)), np.asarray(donor))
+    np.testing.assert_array_equal(np.asarray(got), want)
