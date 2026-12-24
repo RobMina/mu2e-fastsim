@@ -190,17 +190,19 @@ def test_block_headroom_grows_every_block_without_compiling(setup):
     route._record_demand(16, {"photons_blocks": seen}, ["crv_photons"])
     route.grow(16, ["crv_photons"], {"photons_blocks": seen})
     assert route.tiers[16]["photon_blocks"] == [caps["photons"]] * 3 and route.tiers[16]["photons"] == caps["photons"]
-    with pytest.raises(ValueError, match="block_headroom"):
-        R.Route(env_of(setup), {16: tier}, u=4, block_headroom=0.5)
+    for bad in (0.5, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="block_headroom"):
+            R.Route(env_of(setup), {16: tier}, u=4, block_headroom=bad)
 
 
-def test_block_headroom_keeps_the_pulses(setup):
-    """Per-block arrival buffers grown with headroom give the shared buffer's pulses, in no more regrowths than
-    the default growth."""
-    caps = capacity(**ROOMY)
+@pytest.mark.parametrize("blocks, binomial", [("photon_blocks", "jax"), ("substep_blocks", "stable")])
+def test_block_headroom_keeps_the_pulses(setup, blocks, binomial):
+    """Per-block buffers grown with headroom on the top tier give the shared buffers' pulses (arrival blocks with
+    either sampler, substep blocks with the stable one), in no more regrowths than the default growth."""
+    caps = capacity(**ROOMY, binomial=binomial)
     nblocks = len(D.prepare(*[setup[i] for i in (0, 1, 2, 3)], dict(caps), setup[4], setup[5]).blocks)
     steps, timing = mixed()
-    tight = {**caps, "photon_blocks": [1] * nblocks}
+    tight = {**caps, blocks: [1] * nblocks}
     plain = R.Route(env_of(setup), {16: tight}, u=4)
     roomy = R.Route(env_of(setup), {16: tight}, u=4, block_headroom=2.0)
     P = roomy.pulses(steps, timing, seed=7)
@@ -211,26 +213,28 @@ def test_block_headroom_keeps_the_pulses(setup):
 
 
 def test_saved_capacities_reload_as_the_route_left_them(setup, tmp_path):
-    """save_capacities writes the grown and new tiers as a capacity file that load_capacities reads back."""
+    """save_capacities writes the capacity file's tiers as grown, as a file load_capacities reads back; the tiers
+    the run added only with new_tiers. No temporary file is left behind."""
     caps = capacity(**ROOMY, binomial="stable")
     route = R.Route(env_of(setup), {16: {**caps, "photon_blocks": [3, 4], "substep_blocks": [5, 6]}}, u=4)
-    route.tier_for(17)                                             # a new tier
+    new = route.tier_for(17)                                       # a tier the run adds
     route.grow(16, ["crv_photons"], {"photons_blocks": np.array([2, 9])})
-    route.tiers[16]["digis"] = np.int64(route.tiers[16]["digis"])  # a NumPy scalar from a grow step serialises
     path = tmp_path / "caps" / "run.json"
     route.save_capacities(path, "rc_test")
-    assert not path.with_name(path.name + ".tmp").exists()
     rc, u, tiers = R.load_capacities(path)
-    assert rc == "rc_test" and u == 4 and list(tiers) == sorted(route.tiers)
-    assert tiers == {r: {k: (int(v) if isinstance(v, np.integer) else v) for k, v in c.items()}
-                     for r, c in route.tiers.items()}
+    assert rc == "rc_test" and u == 4 and tiers == {16: route.tiers[16]}
+    assert tiers[16]["photon_blocks"] == [3, int(np.ceil(R.BLOCK_MARGIN * 9))]
     again = R.Route(env_of(setup), tiers, u)
-    assert again.tiers == tiers and again.tier_for(17) == max(tiers) and again.stats["new_tiers"] == 0
+    assert again.tiers == tiers and again.tier_for(9) == 16 and again.stats["new_tiers"] == 0
+    route.save_capacities(path, "rc_test", new_tiers=True)
+    rc, u, tiers = R.load_capacities(path)
+    assert tiers == route.tiers and sorted(tiers) == [16, new]
+    assert sorted(q.name for q in path.parent.iterdir()) == ["run.json"]
     a = R._parser().parse_args(["--pools", "p.json", "--tracks", "t.npz", "--out", "o.json"])
-    assert a.block_headroom == 1.0 and a.save_capacities is None
+    assert a.block_headroom == 1.0 and a.save_capacities is None and not a.save_new_tiers
     a = R._parser().parse_args(["--pools", "p.json", "--tracks", "t.npz", "--out", "o.json", "--block-headroom",
-                                "1.5", "--save-capacities", str(path)])
-    assert a.block_headroom == 1.5 and a.save_capacities == path
+                                "1.5", "--save-capacities", str(path), "--save-new-tiers"])
+    assert a.block_headroom == 1.5 and a.save_capacities == path and a.save_new_tiers
 
 
 def test_shipped_capacity_file():

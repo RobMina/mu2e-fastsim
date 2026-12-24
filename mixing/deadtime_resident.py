@@ -28,9 +28,12 @@ flagged buffers grow (a per-block charge buffer to 1.15 x its demand, so the fas
 tier recompiles. A group larger than the top tier gets a new tier scaled from the top one. Outputs never carry an
 overflowed buffer. Each regrowth costs a compile, and a run that meets the tails of the per-block demand one block
 at a time pays several: ``--block-headroom F`` (opt-in, default 1) grows every block of the regrown buffer to F x the
-largest demand it has seen, not only the one over its buffer, and ``--save-capacities PATH`` writes the tiers as the
-run left them (a capacity file, rewritten after each batch) so the next run starts from them. With the stable
-sampler neither changes the pulses: the per-block buffer widths do not enter the draws.
+largest demand it has seen, not only the one over its buffer, and ``--save-capacities PATH`` writes the tiers of the
+capacity file as the run left them (grown buffers; tiers the run added are left out, see Route.save_capacities),
+rewritten after each batch and when a batch fails, so the next run starts from them. A per-block width does not enter
+the draws (the substep blocks need the stable sampler, as everywhere), so while the regrown tier is the top one the
+headroom gives the same pulses. Below the top tier a wider block can keep a group that would otherwise be promoted,
+and a run from a saved file can differ wherever a shared buffer grew: another stream of the same law.
 
 Compile cache: ``--compile-cache DIR`` turns on JAX's persistent compilation cache (``crvfastsim.compile_cache``;
 ``JAX_COMPILATION_CACHE_DIR`` does too, for compiles over JAX's one-second threshold). A later run with the same
@@ -234,10 +237,11 @@ class Route:
             raise ValueError(f"step_gate must be one of {STEP_GATES}, got {step_gate!r}")
         if finder not in FINDERS:
             raise ValueError(f"finder must be one of {FINDERS}, got {finder!r}")
-        if not block_headroom >= 1.0:
+        if not (math.isfinite(block_headroom) and block_headroom >= 1.0):
             raise ValueError(f"block_headroom must be >= 1, got {block_headroom!r}")
         self.env, self.u, self.step_gate, self.finder = env, int(u), step_gate, finder
         self.block_headroom = float(block_headroom)
+        self._given = set(self.tiers)              # the tiers of the capacity file (tier_for may add others)
         self.tiers = {int(r): json.loads(json.dumps(c)) for r, c in sorted(tiers.items())}
         self._programs, self._assets = {}, None
         # promoted_by / regrown_by: per overflow flag, the groups it moved to the next tier and the top-tier regrowths
@@ -274,18 +278,29 @@ class Route:
         bad |= (bar < 0) | (bar >= self.env[1].nbars)
         return inside | bad
 
-    def capacity_spec(self, rc):
-        """The tiers as they stand (grown buffers and new tiers included), in load_capacities' layout."""
-        return dict(rc=rc, u=self.u, tiers={str(r): c for r, c in self.tiers.items()})
+    def capacity_spec(self, rc, new_tiers=False):
+        """The tiers as they stand (grown buffers), in load_capacities' layout. Tiers that tier_for added are left
+        out unless new_tiers: such a tier has no per-block buffers, and above the old top tier it would turn that
+        tier's block overflows into promotions to the larger tier instead of regrowths."""
+        keep = self.tiers if new_tiers else {r: c for r, c in self.tiers.items() if r in self._given}
+        return dict(rc=rc, u=self.u, tiers={str(r): c for r, c in keep.items()})
 
-    def save_capacities(self, path, rc):
-        """Write capacity_spec(rc) to path (through a temporary file, so a run stopped mid-write leaves the last
-        complete one): a capacity file for the next run of the same configuration."""
+    def save_capacities(self, path, rc, new_tiers=False):
+        """Write capacity_spec(rc, new_tiers) to path through a temporary file of its own in the same directory (a
+        run stopped mid-write leaves the last complete file; runs sharing a path do not collide, the last writer
+        wins, their tiers are not merged): a capacity file for the next run of the same configuration."""
+        import os
+        import tempfile
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(self.capacity_spec(rc), indent=1, default=_json))
-        tmp.replace(path)
+        fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps(self.capacity_spec(rc, new_tiers), indent=1, default=_json))
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     @classmethod
     def from_file(cls, env, path=None, binomial=None, step_gate="device", finder="host"):
@@ -625,8 +640,11 @@ def _parser():
                     help="on a per-block overflow grow every block of that buffer to F x its largest recorded demand "
                          "(fewer regrowths and compiles; default 1: only the overflowing block grows)")
     ap.add_argument("--save-capacities", type=Path, default=None, metavar="PATH",
-                    help="write the tiers as the run left them (grown buffers, new tiers) to PATH after each batch: "
-                         "a capacity file that lets the next run start without regrowing")
+                    help="write the capacity file's tiers as the run left them (grown buffers; --binomial applied) to "
+                         "PATH after each batch and when a batch fails: the next run starts without regrowing")
+    ap.add_argument("--save-new-tiers", action="store_true",
+                    help="with --save-capacities, also save the tiers the run added above the top one (they have no "
+                         "per-block buffers: the old top tier's block overflows then promote instead of regrowing)")
     ap.add_argument("--compile-cache", metavar="DIR",
                     help="JAX persistent compilation cache directory (crvfastsim.compile_cache); default off")
     ap.add_argument("--save-coinc", type=Path)
@@ -639,6 +657,15 @@ def _rounded(v):
     if isinstance(v, dict):
         return {k: _rounded(x) for k, x in v.items()}
     return round(v, 1) if isinstance(v, float) else v
+
+
+def _save(route, a):
+    """--save-capacities: a failed write warns and the run goes on (its report does not depend on it)."""
+    import sys
+    try:
+        route.save_capacities(a.save_capacities, a.rc, new_tiers=a.save_new_tiers)
+    except OSError as err:
+        print(f"warning: --save-capacities {a.save_capacities}: {err}", file=sys.stderr, flush=True)
 
 
 def _json(x):
@@ -682,12 +709,14 @@ def main(argv=None):
         tm = onspill.EventTiming(timing_all.keys[:b1 - b0], timing_all.mc_pbtime[b0:b1],
                                  timing_all.reco_pbtime[b0:b1], timing_all.event_length[b0:b1], law.period)
         t0 = time.perf_counter()
-        c = respond(steps, tm, route, a.seed + b0)
+        try:
+            c = respond(steps, tm, route, a.seed + b0)
+        finally:                      # a failed batch's regrowths are what the next run needs most
+            if a.save_capacities:
+                _save(route, a)
         t_resp += time.perf_counter() - t0
         c["ev"] = c["ev"] + b0
         parts.append(c)
-        if a.save_capacities:
-            route.save_capacities(a.save_capacities, a.rc)
         print(json.dumps({"bunches_done": b1, "coinc": int(len(c["ev"])), "response_s": round(t_resp, 1),
                           "route": {k: _rounded(v) for k, v in route.stats.items() if k != "compile_log"}}),
               flush=True)
@@ -701,7 +730,8 @@ def main(argv=None):
                compile_cache=compile_cache.describe(),   # also a cache set by JAX_COMPILATION_CACHE_DIR
                capacities=str(path), u=u, step_gate=a.step_gate,
                **({"block_headroom": a.block_headroom} if a.block_headroom != 1.0 else {}),
-               **({"saved_capacities": str(a.save_capacities)} if a.save_capacities else {}),
+               **({"saved_capacities": str(a.save_capacities), "saved_new_tiers": a.save_new_tiers}
+                  if a.save_capacities else {}),
                **({"finder": a.finder} if a.finder != "host" else {}),
                binomial=sorted({c.get("binomial", "jax") for c in route.tiers.values()}),
                steps=n_steps, steps_per_bunch=n_steps / a.bunches,
