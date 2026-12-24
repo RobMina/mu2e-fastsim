@@ -28,6 +28,7 @@ from hepsimkernels import mustop
 from hepsimkernels import transport as htr
 from hepsimkernels import world as hworld
 from mu2efastsim import eloss, materials
+from mu2efastsim import muon_corrections as MUC
 from mu2efastsim.tables import KEY, all_primary_muons
 from trkfastsim.sim import steps as trk_steps
 
@@ -102,8 +103,9 @@ def range_out(sw, o, d, p, rng, step_mm=STEP_MM):
         return np.zeros(0, int), np.zeros((0, 3)), np.zeros(0, int), np.zeros(0), 0
     lo, hi = sw.stack.global_bbox(1.0)
     max_iter = int(np.ceil(np.linalg.norm(hi - lo) / step_mm)) + 50      # the longest chord through the box
+    # corrections passed explicitly (main's convention): hep-simkernels' step_transport defaults them on since 36df6b08
     segs, dist, p_end, stopped = htr.step_transport(rng, sw.column, sw.mats, o, d, p, lo, hi, step=step_mm,
-                                                    max_iter=max_iter)
+                                                    max_iter=max_iter, corrections=MUC.flag())
     tr_, start, dirn, offset = segs[0].astype(int), segs[1], segs[2], segs[5]
     if not len(tr_):
         return np.zeros(0, int), np.zeros((0, 3)), np.zeros(0, int), np.zeros(0), 0
