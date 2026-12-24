@@ -1,10 +1,11 @@
 """W8 (device digis -> trigger decisions): the approximations of the device trigger.
 
-tc_median, mva, strict_float, tc_slots and tc_loops have switches (trigger/device/approx.py); the others are listed with their stock alternative, the
+tc_median, mva, strict_float, tc_slots, tc_loops, tc_sums and early_reject have switches (trigger/device/approx.py); the others are listed with their stock alternative, the
 stock replay (trigger/replay.py with the fast digis, paired by trigger/hybrid), which runs the stock trigger instead
 of the device one. Read by
 ``python3 -m trigger.device.run decide`` (--approx-preset, --approx, --approximations) and by
-``python3 -m mu2efastsim.bench trigger.device.bench:step`` (keywords tc_median, mva, strict_float, tc_slots, tc_loops;
+``python3 -m mu2efastsim.bench trigger.device.bench:step`` (keywords tc_median, mva, strict_float, tc_slots, tc_loops, tc_sums,
+early_reject;
 trigger/device/approx.py sets them before the chain compiles); the record goes into the
 decide JSON and the bench report. The device precision (--precision) is not an approximation level here.
 """
@@ -61,6 +62,20 @@ WORKFLOW = Workflow(
             sets={"bulk": {"tc_loops": "bulk"}, "once": {"tc_loops": "once"}}, fast="once", fidelity="stock",
             alternative=PORT, stock="TimeClusterFinder::refineCluster / recoverHits (the stock level)",
             switch="trigger.device.timecluster.LOOPS; bench step(tc_loops=); run decide --approx tc_loops=bulk"),
+        Approximation(
+            "tc_sums", "time clusters: clusterMean's weighted sums of the members' times and positions as float sums "
+            "in hit order (stock) or as one reduction each (tree; the rounding of the sums changes)",
+            levels=("stock", "tree"), default="stock", sets={"tree": {"tc_sums": "tree"}}, fast="tree",
+            fidelity="stock", alternative=PORT, stock="TimeClusterFinder::clusterMean (the stock level)",
+            switch="trigger.device.timecluster.SUMS; bench step(tc_sums=)"),
+        Approximation(
+            "early_reject", "events with fewer StrawDigis than a bound get every path false without the chain: off "
+            "(stock), exact (the smallest time-cluster MinNHits: no such event has a time cluster, the same "
+            "decisions; tpr / apr menus only) or a digi count above it (16 to 128: events that would pass are lost)",
+            levels=("off", "exact", "16", "24", "32", "48", "64", "96", "128"), default="off",
+            sets={v: {"early_reject": v} for v in ("exact", "16", "24", "32", "48", "64", "96", "128")},
+            fast=None, fidelity="off", alternative=PORT, stock="every event through the trigger paths (off)",
+            switch="trigger.device.approx.EARLY_REJECT (bench only); bench step(early_reject=)"),
     ),
     fixed={
         "compact_helix_fit": "compact device helix fit in place of RobustHelixFinder/AgnosticHelixFinder; " + REPLAY,

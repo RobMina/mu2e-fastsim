@@ -317,6 +317,84 @@ def test_trigger_tiered_pass_gives_the_per_file_results(monkeypatch):
         bench._blocks()
 
 
+def test_trigger_early_reject_and_block_fetch(monkeypatch):
+    """Approximation early_reject: events with fewer StrawDigis than the bound get every result zero (decisions
+    false), the tiered blocks whose events are all below it are not run, the others give the same results;
+    reject_bound: exact = the smallest time-cluster MinNHits, a digi count at least that, refused for other path
+    families. TRIGGER_DEVICE_FETCH=block gives the same results as all."""
+    from trigger.device import approx, bench, run, timecluster
+    monkeypatch.setattr(bench, "_WARM", set())
+    monkeypatch.setattr(bench, "_STEPPED", [False])
+    monkeypatch.setattr(bench, "_warmup", lambda ch, blocks: None)
+    rng = np.random.default_rng(9)
+    files = []
+    for f, n in enumerate((300, 80)):
+        sizes = np.concatenate([rng.integers(1, 30, n - 40), rng.integers(30, 300, 40)])
+        keys = [(1, f, 1000 * f + i) for i in range(n)]
+        ev = {k: [rng.integers(0, 50, m) for m in sizes] for k in run.DIG}
+        ev["pbt"], ev["spill"] = np.zeros(n), np.zeros(n, np.int64)
+        files.append((keys, ev, sizes))
+
+    class Fake:
+        plan = {"tpr_a": {"family": "tpr", "tc": "TC1"}, "apr_b": {"family": "apr", "tc": "TC2"},
+                "apr_off": {"family": "disabled"}}
+        mods = {"TC1": {"MinNHits": 12}, "TC2": {"MinNHits": 9}}
+        tc_calo, tz_s, cpr_tp, mprs, stc, lumi = False, {}, {}, {}, {}, False
+        runs = []
+
+        def _tc_labels(self):
+            return ["TC1", "TC2"]
+
+        def decide_packed(self, b):
+            self.runs.append(b["valid"].shape)
+            nh = b["valid"].sum(axis=1)
+            return b["valid"].shape, [np.where(b["valid_event"], nh * 100000 + b["event"], -1), b["event"] % 3 == 0]
+
+        def unpack(self, key, arrays):
+            return {"p": arrays[0]}, {"a:tc": arrays[1]}
+
+        def finish(self, dec, aux, n_events):
+            return {"p": dec["p"][:n_events], "count": np.cumsum(aux["a:tc"][:n_events])}
+
+    monkeypatch.setattr(timecluster, "settings", lambda m: {"minnhits": m["MinNHits"]})
+    monkeypatch.setenv("TRIGGER_DEVICE_HITBUDGET", str(1 << 12))
+    monkeypatch.setenv("TRIGGER_DEVICE_EMAX", "128")
+    tiered = bench._tiered([(k, e) for k, e, _ in files], 16)
+    assert [len(c) for c in tiered.counts] == [nb for nb, _, _ in tiered]
+    ch = Fake()
+    assert bench.reject_bound(ch) == 0
+    ref = bench.step((ch, [tiered]))
+    nref = len(ch.runs)
+    monkeypatch.setattr(approx, "EARLY_REJECT", "off")
+    for level, bound in (("exact", 9), ("16", 16), ("64", 64)):
+        ch.runs.clear()
+        got = bench.step((ch, [tiered]), early_reject=level)      # a bench-only level: it may change between steps
+        assert approx.EARLY_REJECT == level and bench.reject_bound(ch) == bound
+        skipped = sum(int(c.max()) < bound for c in tiered.counts[:-1])
+        assert len(ch.runs) == nref - skipped and (level == "exact" or skipped > 0), (level, skipped)
+        for (keys, _, sizes), r, g in zip(files, ref, got):
+            low = sizes < bound
+            np.testing.assert_array_equal(g["p"], np.where(low, 0, r["p"]))
+            tc = np.array([k[2] % 3 == 0 for k in keys]) & ~low
+            np.testing.assert_array_equal(g["count"], np.cumsum(tc))
+    with pytest.raises(ValueError, match="tiered"):
+        bench.step((ch, [[(nb, b, rows) for rows, nb, b in run.sorted_batches(*files[0][:2], 8, hmin=16)]]),
+                   early_reject="exact")
+    other = Fake()
+    other.plan = {**Fake.plan, "cst_c": {"family": "cst"}}
+    with pytest.raises(ValueError, match="tpr / apr"):
+        bench.reject_bound(other)
+    monkeypatch.setenv("TRIGGER_DEVICE_FETCH", "block")
+    blk = bench.step((ch, [tiered]))                             # early_reject back to off
+    assert approx.EARLY_REJECT == "off"
+    for r, g in zip(ref, blk):
+        for k in r:
+            np.testing.assert_array_equal(g[k], r[k])
+    monkeypatch.setenv("TRIGGER_DEVICE_FETCH", "some")
+    with pytest.raises(ValueError, match="FETCH"):
+        bench.step((ch, [tiered]))
+
+
 def test_trigger_sorted_batches_cover_every_event_once(monkeypatch):
     from trigger.device import run
     sizes = [5, 0, 70, 3, 3, 129, 1]
