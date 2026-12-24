@@ -745,9 +745,26 @@ def test_zz_diag_wide_soft(geom):
     B = brute(soft, 320, 200)
     Bf = brute(soft, 1280, 800)
     Bo = brute(fwd_outer, 320, 200)
-    E2 = _local(_rows(pl, TH0, chord_fn, _synthetic_forward(),
-                      SM.Smear(sigma, edge_sigma_mm=se, ramp_points=32, across_cells=32, max_ramp_cells=16)))[1]
-    out = [f"pairs {len(pairs)} keys {len(keys)} shapes E {E.shape} B {B.shape} E2 {E2.shape}"]
+    out = []
+    for kw in (dict(ramp_points=32), dict(across_cells=32), dict(max_ramp_cells=16),
+               dict(across_cells=32, max_ramp_cells=16)):
+        smk = SM.Smear(sigma, edge_sigma_mm=se, **kw)
+        plk = SM.plan(p, d, geom, smk, ["EX"])["EX"]
+        rk = _rows(plk, TH0, chord_fn, _synthetic_forward(), smk)
+        kk_, Ek = _local(rk)
+        same = np.array_equal(kk_, keys)
+        ek = err(Ek, B) if same else np.full(1, np.nan)
+        out.append(f"knob {kw}: keys same {same}; err vs B {np.nanmax(ek):.4g}; ramp nodes "
+                   f"{int(np.sum(plk['node_kind'] == SM.B_NODE))}")
+    E2 = Ek
+    # node chords come from the group's representative bar, shifted to first order (D) to the other bars
+    rep_of = pl["rep"][pl["pair_grp"]]
+    for pq_ in pairs[:10]:
+        lc_p, _ = chord_fn(TH0, r["line"][[pq_]], r["bar"][[pq_]])
+        b_rep = rep_of[np.flatnonzero((pl["pair_bar"] == r["bar"][pq_]))[0]] if False else None
+        out.append(f"pair {pq_} bar {r['bar'][pq_]} X {np.round(r['X'][pq_], 2)} loc {np.round(lc_p[0], 3)}")
+    out.append(f"group reps {pl['rep']} pair bars {pl['pair_bar']} pair grp {pl['pair_grp']}")
+    out.append(f"pairs {len(pairs)} keys {len(keys)} shapes E {E.shape} B {B.shape} E2 {E2.shape}")
     for name, a, b in (("E-B", E, B), ("B-Bfine", B, Bf), ("E-Bouter", E, Bo), ("B-Bouter", B, Bo),
                        ("E-Efine", E, E2)):
         if a.shape != b.shape:
