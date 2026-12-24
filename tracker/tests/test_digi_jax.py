@@ -127,8 +127,9 @@ def test_flat_entries_equal_pair_loop(cond):
 
 
 def test_gamma_split_equals_the_kernel_gamma(cond):
-    """GAMMA_SPLIT's draws (_gamma_bits) are the charge kernel's _gamma(split(key, 3)[0], aval) bit for bit on every
-    lane the gain keeps (ne < nGainGauss; the others hold 0), with typed and raw block keys and any chunk size."""
+    """GAMMA_SPLIT's draws (_gamma_bits) are the charge kernel's _gamma_lanes(split(cluster key, 3)[0], aval) bit for
+    bit on every lane the gain keeps (ne < nGainGauss; the others hold 0), with typed and raw cluster keys and any
+    chunk size."""
     import jax.numpy as jnp
     c = cond
     assert DJ._gamma_one() is not None          # this JAX has the per-element sampler: the split is not off
@@ -140,8 +141,11 @@ def test_gamma_split_equals_the_kernel_gamma(cond):
     keep = np.asarray(ne < c.nGainGauss)
     result = DJ._gamma_dtypes()[1]
     bits = jax.jit(DJ._gamma_bits, static_argnums=(0, 3))
-    for keys in (jax.random.split(jax.random.key(6), B), jax.random.key_data(jax.random.split(jax.random.key(6), B))):
-        want = np.asarray(jax.vmap(lambda k, n: DJ._gamma(jax.random.split(k, 3)[0], DJ._aval(c, n)))(keys, ne))
+    typed = jax.random.split(jax.random.key(6), B * L).reshape(B, L)
+    raw = jax.random.key_data(typed)
+    k1 = jax.vmap(lambda k: jax.random.split(k, 3)[0])(raw.reshape(B * L, 2))
+    want = np.asarray(DJ._gamma_lanes(k1, DJ._aval(c, ne).reshape(-1))).reshape(B, L)
+    for keys in (typed, raw):
         for chunk in (1, 7, 1024):
             got = np.asarray(jax.lax.bitcast_convert_type(bits(c, keys, ne, chunk), result))
             np.testing.assert_array_equal(got[keep], want[keep])
@@ -163,6 +167,7 @@ def test_gamma_split_gives_the_same_charges(cond, monkeypatch):
         monkeypatch.setattr(DJ, "GAMMA_SPLIT", on)
         jax.clear_caches()                       # the setting is read when a kernel is traced
         kern = DJ._charge_blocks_kernel.__wrapped__(c, 2)
-        out[on] = kern(jax.random.key(3), jnp.int64(0), *map(jnp.asarray, DJ.df.dev((us, pos, ne, time))))
+        out[on] = kern(jax.random.key(3), jnp.arange(n, dtype=jnp.uint64), jnp.zeros(n, jnp.int64),
+                       *map(jnp.asarray, DJ.df.dev((us, pos, ne, time))))
     for x, y in zip(out[False], out[True]):
         np.testing.assert_array_equal(np.asarray(x), np.asarray(y))

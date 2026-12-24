@@ -131,11 +131,11 @@ def _gamma(key, a):
     return random.gamma(key, a)
 
 
-# Gas-gain gamma draws. The charge kernel draws _gamma(k1, aval) for every cluster of a block and the gain keeps it only
-# below nGainGauss electrons. jax.random.gamma gives each element its own key (split from k1) and runs a vmapped
-# Marsaglia-Tsang rejection loop until the slowest lane of the whole call accepts (with groups of blocks per launch,
-# hundreds of thousands of lanes). GAMMA_SPLIT draws the same per-element keys and runs JAX's per-element sampler
-# only on the kept lanes, in chunks of GAMMA_CHUNK lanes, each loop ending at its own slowest lane: a lane's draw
+# Gas-gain gamma draws. The charge kernel draws a gamma(aval) for every cluster with that cluster's own key k1 (split
+# from its cluster key, cluster_keys) and the gain keeps it only below nGainGauss electrons. Drawn in one vmapped
+# Marsaglia-Tsang rejection loop, every lane waits for the slowest lane of the whole call (with groups of blocks per
+# launch, hundreds of thousands of lanes). GAMMA_SPLIT draws with the same per-cluster keys and runs JAX's per-element
+# sampler only on the kept lanes, in chunks of GAMMA_CHUNK lanes, each loop ending at its own slowest lane: a lane's draw
 # depends only on its key and shape (a vmapped while loop stops updating a lane at that lane's end), so the gains are
 # the same bit for bit, in less work where the lanes run one after another (CPU). None: on with the CPU backend;
 # True / False force it (read when a kernel is traced: set it before the first call).
@@ -162,16 +162,42 @@ def _aval(c, ne):
     return jnp.where(ne == 1, c.polyaA, nef * (c.polyaA + 1) - 1).astype(df.FLOAT)
 
 
+def _raw(keys):
+    """Raw uint32 key data of typed or raw keys."""
+    return random.key_data(keys) if jnp.issubdtype(keys.dtype, jax.dtypes.prng_key) else keys
+
+
+def cluster_keys(key, ids, rank):
+    """One raw key [n, 2] per cluster from its step's identity ids (digi_clusters_jax.step_ids) and its ordinal among
+    its step's clusters (digi_clusters_jax.cluster_rank): the charge draws of a cluster depend on its event and the
+    event's own steps only, not on the other clusters or events of the batch or on block boundaries."""
+    from trkfastsim.digi.digi_clusters_jax import _step_keys
+    keys = _step_keys(random.fold_in(key, 1), jnp.asarray(ids).astype(jnp.uint64))
+    return _raw(jax.vmap(random.fold_in)(keys, jnp.asarray(rank).astype(jnp.uint32)))
+
+
+def _gamma_lanes(keys, a):
+    """The gamma(a) draw of every lane with its own key (raw [L, 2]): JAX's per-element sampler (what jax.random.gamma
+    runs on each element's key), in the device float (float64 draws rounded with DRAW64)."""
+    draw, result, _ = _gamma_dtypes()
+    typed = random.wrap_key_data(_raw(keys))
+    sampler = _gamma_one()
+    alpha = a.astype(draw)
+    if sampler is None:
+        g = jax.vmap(lambda k, x: random.gamma(k, x, dtype=draw))(typed, alpha)
+    else:
+        g = jax.vmap(lambda k, x: sampler(k, x, log_space=False))(typed, alpha)
+    return g.astype(result)
+
+
 def _gamma_bits(c, keys, ne, chunk=None):
-    """_gamma(random.split(key, 3)[0], aval) of blocks of clusters, on the lanes the gain keeps (ne < nGainGauss; the
-    other lanes hold 0), as the integer bits of _gamma's result so that a float32-mode kernel takes them unrounded.
-    keys [B] block keys (raw uint32 [B, 2] or typed), ne [B, L] -> [B, L] (see GAMMA_SPLIT)."""
+    """_gamma_lanes(k1, aval) of blocks of clusters, k1 = random.split(cluster key, 3)[0], on the lanes the gain keeps
+    (ne < nGainGauss; the other lanes hold 0), as the integer bits of the result so that a float32-mode kernel takes
+    them unrounded. keys [B, L, 2] raw cluster keys (cluster_keys), ne [B, L] -> [B, L] (see GAMMA_SPLIT)."""
     draw, result, bits = _gamma_dtypes()
-    k1 = jax.vmap(lambda k: random.split(k, 3)[0])(keys)
-    if not jnp.issubdtype(k1.dtype, jax.dtypes.prng_key):
-        k1 = random.wrap_key_data(k1)                    # raw keys, wrapped as jax.random.gamma does
     B, L = ne.shape
-    lanes = jax.vmap(lambda k: random.split(k, L))(k1).reshape(-1)   # jax.random.gamma's per-element keys
+    k1 = jax.vmap(lambda k: random.split(k, 3)[0])(_raw(keys).reshape(B * L, -1))
+    lanes = random.wrap_key_data(k1)                     # raw keys, wrapped as jax.random.gamma does
     alpha = _aval(c, ne).astype(draw).reshape(-1)
     use = (ne < c.nGainGauss).reshape(-1)
     g = gamma_kept(lanes, alpha, use, GAMMA_CHUNK if chunk is None else chunk).astype(result)
@@ -209,15 +235,17 @@ def _charge_kernel(c):
     pdir *= np.where(np.sum(pdir * c.wire_mid, axis=1) < 0, -1., 1.)[:, None]
     pdir = jnp.asarray(df.dev(pdir))
 
+    normal = jax.vmap(lambda k: df.draw(random.normal, k))
+
     @df.jit
-    def run(key, us, pos, ne, time, gamma_bits=None):
-        """gamma_bits: the block's _gamma_bits (GAMMA_SPLIT), else the gains' gamma draws are made here."""
-        k1, k2, k3 = random.split(key, 3)
+    def run(keys, us, pos, ne, time, gamma_bits=None):
+        """keys [L, 2]: each cluster's raw key (cluster_keys). gamma_bits: the block's _gamma_bits (GAMMA_SPLIT), else
+        the gains' gamma draws are made here."""
+        k1, k2, k3 = jnp.moveaxis(jax.vmap(lambda k: random.split(k, 3))(_raw(keys)), 1, 0)
         nef = ne.astype(df.FLOAT)
         aval = _aval(c, ne)
-        gam = _gamma(k1, aval) if gamma_bits is None else lax.bitcast_convert_type(gamma_bits, _gamma_dtypes()[1])
-        gain = jnp.where(ne < c.nGainGauss, gam / aval,
-                         1 + c.gainRMSSlope / jnp.sqrt(nef) * df.draw(random.normal, k2, ne.shape))
+        gam = _gamma_lanes(k1, aval) if gamma_bits is None else lax.bitcast_convert_type(gamma_bits, _gamma_dtypes()[1])
+        gain = jnp.where(ne < c.nGainGauss, gam / aval, 1 + c.gainRMSSlope / jnp.sqrt(nef) * normal(k2))
         charge = (c.Qe * nef * c.gasGain * gain).astype(jnp.float32)
         d = pos - a["straw_mid"][us]
         dw = jnp.sum(d * a["straw_dir"][us], 1)
@@ -235,7 +263,7 @@ def _charge_kernel(c):
             cp = d - zw[:, None] * a["wire_dir"][us]
             phi = jnp.arctan2(jnp.sum(cp * pdir[us], axis=1), cp[:, 2])
             td = _d2t(rho, phi, a["drift_dist"], a["drift_times"], c.drift_dD, c.drift_dphi)
-        td = (td + (dtv0 + dtv1 * rho) * df.draw(random.normal, k3, ne.shape)).astype(jnp.float32)
+        td = (td + (dtv0 + dtv1 * rho) * normal(k3)).astype(jnp.float32)
         hl = a["wire_halflen"][us]
         wd = jnp.stack([hl - zw, hl + zw], 1).astype(jnp.float32)
         prop = (wd / c.vprop).astype(jnp.float32)
@@ -246,15 +274,15 @@ def _charge_kernel(c):
 
 @lru_cache(maxsize=8)
 def _charge_blocks_kernel(c, blocks=None):
-    """The charge kernel over `blocks` (default CHARGE_BLOCKS) CHARGE_BLOCK-cluster blocks per call; each block's key
-    is folded with its first cluster's global index, so the grouping of blocks into calls leaves the draws unchanged."""
+    """The charge kernel over `blocks` (default CHARGE_BLOCKS) CHARGE_BLOCK-cluster blocks per call. Each cluster is
+    keyed by its step identity and its ordinal in the step (cluster_keys), so neither the grouping of blocks into calls
+    nor a cluster's position in the batch changes its draws."""
     charge = _charge_kernel(c)
     nb = _c("CHARGE_BLOCKS") if blocks is None else int(blocks)
 
     @df.jit
-    def run(key, first, us, pos, ne, time):
-        offsets = first + jnp.arange(nb, dtype=jnp.int64) * CHARGE_BLOCK
-        keys = jax.vmap(lambda offset: random.fold_in(random.fold_in(key, 1), offset))(offsets)
+    def run(key, ids, rank, us, pos, ne, time):
+        keys = cluster_keys(key, ids, rank).reshape(nb, CHARGE_BLOCK, -1)
         args = (us.reshape(nb, CHARGE_BLOCK), pos.reshape(nb, CHARGE_BLOCK, 3),
                 ne.reshape(nb, CHARGE_BLOCK), time.reshape(nb, CHARGE_BLOCK))
         if _gamma_split_on():
@@ -861,7 +889,7 @@ def digitize(st, nev, c, key, stats=None, *, event_timing=None):
     Host boundaries select and pack variable-sized arrays; ionisation and electronics
     are JAX kernels. Conditions must be immutable for the life of the kernel cache.
     """
-    from trkfastsim.digi.digi_clusters_jax import make_clusters
+    from trkfastsim.digi.digi_clusters_jax import make_clusters, step_ids, cluster_rank
     from trkfastsim.digi.timing import step_times, ghost_indices
     random.key_data(key)
     st = {k: np.asarray(v) for k, v in st.items()}
@@ -883,9 +911,11 @@ def digitize(st, nev, c, key, stats=None, *, event_timing=None):
     idx = np.flatnonzero((st["eion"] > c.minstepE) & (inwin | ra))
     if not len(idx):
         return _empty(c)
-    cs, pos, ne = make_clusters(random.fold_in(key, 0), c, st, idx)
+    ids = step_ids(np.asarray(ev))           # every row of st is a step
+    cs, pos, ne = make_clusters(random.fold_in(key, 0), c, st, idx, ids)
     if not len(cs):
         return _empty(c)
+    cids, crank = ids[cs], cluster_rank(cs)
     ctime = time[cs]
     if df.SINGLE:   # float32: positions relative to the straw middle, times to whole COMMON_PERIODs (host float64)
         pos = pos - np.asarray(c.straw_mid)[us[cs]]
@@ -899,7 +929,9 @@ def digitize(st, nev, c, key, stats=None, *, event_timing=None):
         pad = group_size - size
         args = (np.pad(us[cs[first:last]], (0, pad)), np.pad(pos[first:last], ((0, pad), (0, 0))),
                 np.pad(ne[first:last], (0, pad), constant_values=1), np.pad(ctime[first:last], (0, pad)))
-        result = _charge_blocks_kernel(c)(key, jnp.int64(first), *map(jnp.asarray, df.dev(args)))
+        result = _charge_blocks_kernel(c)(key, jnp.asarray(np.pad(cids[first:last], (0, pad))),
+                                          jnp.asarray(np.pad(crank[first:last], (0, pad))),
+                                          *map(jnp.asarray, df.dev(args)))
         charge_blocks.append(tuple(np.asarray(x)[:size] for x in result))
     gt, charge, wd = (np.concatenate([b[i] for b in charge_blocks]) for i in range(3))
     if df.SINGLE:

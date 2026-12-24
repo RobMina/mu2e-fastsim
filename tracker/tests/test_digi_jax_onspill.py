@@ -46,7 +46,8 @@ def test_charge_uses_wire_phi_not_first_table_column(cond):
     expected = (1000. + expected[:, None].astype(float) + prop.astype(float)).astype(np.float32)
     if df.SINGLE:
         pos -= c.straw_mid[us]
-    got = DJ._charge_kernel(c)(jax.random.key(2), *map(jnp.asarray, df.dev((us, pos, np.ones(4, int), np.full(4, 1000.)))))
+    keys = DJ.cluster_keys(jax.random.key(2), np.arange(4, dtype=np.uint64), np.zeros(4, np.int64))
+    got = DJ._charge_kernel(c)(keys, *map(jnp.asarray, df.dev((us, pos, np.ones(4, int), np.full(4, 1000.)))))
     np.testing.assert_allclose(got[0], expected, atol=2 * np.spacing(np.float32(1000)), rtol=0)
     assert np.ptp(np.asarray(got[0])[:, 0]) > 1
 

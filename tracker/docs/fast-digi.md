@@ -167,10 +167,13 @@ identity is not promised. Conditions must not be mutated while cached kernels us
 ### Shape and resource contracts
 
 - Ionisation uses fixed step batches (128 on CPU, 4,096 on GPU) and power-of-two initial-cluster buckets.
-  Sampling lanes are at most `min(step_batch, 262144 // cluster_capacity)`; step-index-folded keys preserve each
-  step's random stream across ionisation buckets. Minion residual energy is exhausted with a masked exact loop, no tail clip.
+  Sampling lanes are at most `min(step_batch, 262144 // cluster_capacity)`. Every ionisation draw is keyed by the
+  step's identity (`step_ids`: the event, and the step's rank among that event's steps in row order), so a step keeps its
+  random stream across ionisation buckets, batches, padding and the other events of the batch. Minion residual energy is exhausted with a masked exact loop, no tail clip.
 - Individual-electron expansion, compaction, straw grouping and bucket packing are host boundaries. Gain/drift use
-  4096-cluster random domains, grouped 16 at a time on GPU with the exact original per-domain keys.
+  4096-cluster blocks, grouped 16 at a time on GPU; each cluster's gain and drift draws are keyed by its step's
+  identity and its ordinal among that step's clusters (`cluster_keys`), not by its position in the block. With the
+  straw-keyed electronics, an event's digis depend only on the key, the event number and the event's own steps.
   Waveforms use dense padded `[2*batch, cluster_capacity]` rows, not a device-resident CSR pipeline.
   `batch = max(1, min(max_straws, lane_budget // cluster_capacity))` bounds memory independently of population:
   CPU `(max_straws,lane_budget)=(32,2048)`, GPU `(2048,262144)`.
