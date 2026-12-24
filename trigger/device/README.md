@@ -691,6 +691,14 @@ JAX's x64 flag is process-wide, so a process runs one precision. float32 also se
 `jax_default_matmul_precision` to `highest`, so the helix matmuls do not run on TF32 tensor cores. The time-cluster MVA
 is float32 in both precisions, as stock, and asks for `precision="highest"` itself.
 
+In float64, `TRIGGER_DEVICE_X64=paths` (bench; `Chain(x64="paths")`, one-call path without kalfit) traces the chain
+as the float32 chain and makes the response layer's float64 draws in 32-bit arithmetic: each draw `u < f` is compared
+as its threefry words against `ceil(f 2^52)` (`paths.draw_words`, `paths.below64`), and the binned response's edges
+are rounded up to float32 (`paths.edges_up32`), so the time-cluster bins and the draws are the float64 chain's. The
+float stage results are float32 values, and the helix cuts and the binned response's momentum axis read them, so the
+decisions equal the default (`all`) float64 chain's only as measured: on the development dumps all of them do. The
+bench needs the one-call path (`TRIGGER_DEVICE_COMPACT=0` on a CPU) and keeps one x64 mode per process.
+
 ### Batching and CPU settings
 
 `trigger/device/bench.py` batches events by digi count (`TRIGGER_DEVICE_ORDER=hits`, the default; `input` keeps the

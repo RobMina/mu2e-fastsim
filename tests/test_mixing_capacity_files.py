@@ -118,8 +118,8 @@ def test_capacity_file_contract(path):
                      "run1a_mix1bb_batch256_neutrals.json", "run1a_mix1bb_batch256_allreuse.json",  # counters (and
                      "run1a_mix1bb_batch512.json", "run1a_mix1bb_batch1024.json",       # the opt-in files)
                      "run1a_mix1bb_batch256_premix.json", "run1a_mix1bb_batch512_premix.json",
-                     "run1a_mix1bb_batch1024_premix.json", "run1a_mix1bb_batch512_premix_library.json",
-                     "run1a_mix1bb_batch1024_premix_library.json"):
+                     "run1a_mix1bb_batch1024_premix.json", "run1a_mix1bb_batch256_premix_library.json",
+                     "run1a_mix1bb_batch512_premix_library.json", "run1a_mix1bb_batch1024_premix_library.json"):
         expected["thermal_counters"] = "hit"
     assert options == expected
 
@@ -153,7 +153,7 @@ def test_batch256_premix_is_the_default_without_reuse_plus_premix():
     assert block["coincidences"] == "recompute" and block["readall"] == "compute"
 
 
-@pytest.mark.parametrize("batch", [512, 1024])
+@pytest.mark.parametrize("batch", [256, 512, 1024])
 def test_premix_library_files_are_the_premix_files_with_the_signal_library(batch):
     """The opt-in signal-library files are the premix files with copied coincidences, the signal library and its row
     capacity (about 1.5 times the batch's measured library digis, 32 per event); every other buffer is unchanged."""
