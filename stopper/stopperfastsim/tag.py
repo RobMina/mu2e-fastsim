@@ -1,0 +1,210 @@
+"""W11 S6: the stop tag, applied to the box crossings that `stops.stops_in(..., record=True)` writes.
+
+A muon is tagged when at least `min_hits` counters are lit within `window_ns` of each other and no veto counter is
+lit (the tagger rule "two counters within 20 ns, the bottom counter dark" when the veto is "lowest": the counters
+whose centres are the lowest in the stack, i.e. the ones a muon passing through the stack would leave by).
+
+Counters are the stopper boxes with one of the rule's `roles`; with `bar_width_mm` a box is split into bars of that
+width across its row (v), each bar a counter (a CRV module layer); a crossing's straight chord through the box
+(from v_mm to v_out_mm) lights every bar it passes, its path shared by the extent in v. A counter is lit when the
+muon's energy deposit in it is at least `threshold_mev`: the mean restricted loss (delta rays above TCUT_MEV leave the counter) over the
+path at the |p| where the muon entered it, at most its kinetic energy there; in the box where the muon stops, all of
+its kinetic energy. Light yield, attenuation, photo-statistics and the electronics are not modelled (the threshold is
+on deposited energy). The rule is part of the stopper spec:
+
+  "tag": {"roles": ["up1", ...], "threshold_mev": 0.5, "min_hits": 2, "window_ns": 20.0, "veto": "lowest" | null |
+          ["role", ...], "bar_width_mm": null}
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+from mu2efastsim import eloss, materials
+from mu2efastsim.tables import KEY
+
+TCUT_MEV = 1.0          # delta rays above this leave a counter (range of a 1 MeV electron in plastic ~4 mm)
+LOWEST_TOL_MM = 1.0     # counters whose centre is within this of the lowest counter centre form the bottom row
+
+
+@dataclass(frozen=True)
+class TagRule:
+    roles: tuple
+    threshold_mev: float
+    min_hits: int = 2
+    window_ns: float = 20.0
+    veto: object = "lowest"          # "lowest", None, or a tuple of roles
+    bar_width_mm: float | None = None
+
+    def __post_init__(self):
+        if not self.roles or self.threshold_mev <= 0 or self.min_hits < 1 or self.window_ns < 0:
+            raise ValueError(f"bad tag rule {self}")
+        if not (self.veto is None or self.veto == "lowest" or isinstance(self.veto, tuple)):
+            raise ValueError(f"veto must be 'lowest', None or a tuple of roles, not {self.veto!r}")
+
+
+def rule_from_spec(spec):
+    """The TagRule of a stopper spec's "tag" block (KeyError when the spec has none)."""
+    t = dict(spec["tag"])
+    veto = t.get("veto", "lowest")
+    return TagRule(roles=tuple(t["roles"]), threshold_mev=float(t["threshold_mev"]),
+                   min_hits=int(t.get("min_hits", 2)), window_ns=float(t.get("window_ns", 20.0)),
+                   veto=tuple(veto) if isinstance(veto, list) else veto,
+                   bar_width_mm=(None if t.get("bar_width_mm") is None else float(t["bar_width_mm"])))
+
+
+def deposits(sw, crossings, entered):
+    """Energy deposit [MeV] of each crossing (see the module docstring); crossings and entered as stops_in writes."""
+    if not len(crossings):
+        return np.zeros(0)
+    box = crossings.box.to_numpy()
+    p = np.maximum(crossings.p_mev.to_numpy(), 1e-3)
+    T = np.sqrt(p ** 2 + eloss.MMU ** 2) - eloss.MMU
+    e = np.zeros(len(crossings))
+    mats = sw.box_mat[box]
+    for m in np.unique(mats):
+        k = mats == m
+        e[k] = eloss.dedx_restricted(materials.get(m), p[k], TCUT_MEV) * crossings.path_mm.to_numpy()[k]
+    e = np.minimum(e, T)
+    stop_box = crossings[KEY + ["mukey"]].merge(entered[KEY + ["mukey", "stop_box"]], on=KEY + ["mukey"],
+                                                how="left").stop_box.to_numpy()
+    here = stop_box == box
+    if "ends" in crossings:                          # split into bars (split_bars): the stop is in the last piece,
+        ends = crossings["ends"].to_numpy().astype(bool)     # which takes what the earlier pieces left of T
+        xrow = crossings["xrow"].to_numpy()
+        before = np.bincount(xrow[~ends], weights=e[~ends], minlength=int(xrow.max()) + 1)[xrow]
+        here &= ends
+        e[here] = np.maximum(T[here] - before[here], 0.0)
+        return e
+    e[here] = T[here]
+    return e
+
+
+def split_bars(sw, rule, crossings):
+    """With bar segmentation and v_out_mm recorded: each crossing split into one row per bar its chord passes,
+    in the order the track passes them, the path shared by the chord's extent in v (all of it to one bar when v does
+    not change), v_mm set to that bar's centre, and `ends` True on the last piece (where the track leaves the box or
+    stops). Crossings without v_out_mm, or a rule without bars, come back unchanged."""
+    if rule.bar_width_mm is None or "v_out_mm" not in crossings or not len(crossings):
+        return crossings
+    w = float(rule.bar_width_mm)
+    box = crossings.box.to_numpy()
+    lo_v, hi_v = sw.lo_box[box, 1], sw.hi_box[box, 1]
+    nbar = np.maximum(np.ceil((hi_v - lo_v) / w - 1e-9).astype(int), 1)
+    v0 = np.clip(crossings.v_mm.to_numpy(float), lo_v, hi_v)
+    v1 = np.clip(crossings.v_out_mm.to_numpy(float), lo_v, hi_v)
+    b0 = np.clip(np.floor((v0 - lo_v) / w).astype(int), 0, nbar - 1)
+    b1 = np.clip(np.floor((v1 - lo_v) / w).astype(int), 0, nbar - 1)
+    n = np.abs(b1 - b0) + 1
+    row = np.repeat(np.arange(len(box)), n)
+    j = np.arange(len(row)) - np.repeat(np.cumsum(n) - n, n)
+    step = np.sign(b1 - b0)[row]
+    b = b0[row] + step * j
+    edge_lo = lo_v[row] + b * w
+    edge_hi = np.minimum(edge_lo + w, hi_v[row])
+    a, c = np.minimum(v0, v1)[row], np.maximum(v0, v1)[row]
+    dv = c - a
+    with np.errstate(divide="ignore", invalid="ignore"):
+        frac = np.where(dv > 1e-9, (np.minimum(c, edge_hi) - np.maximum(a, edge_lo)) / dv, 1.0)
+    out = crossings.iloc[row].reset_index(drop=True)
+    out["path_mm"] = out.path_mm.to_numpy() * np.clip(frac, 0.0, 1.0)
+    out["v_mm"] = 0.5 * (edge_lo + edge_hi)
+    out["ends"] = j == n[row] - 1
+    out["xrow"] = row
+    return out
+
+
+def _counters(sw, rule, crossings):
+    """(is_counter [c], counter id [c], centre height [c] in the Mu2e frame) per crossing."""
+    box = crossings.box.to_numpy()
+    is_c = np.isin(sw.box_role[box], np.array(rule.roles, object))
+    lo, hi = sw.lo_box[box], sw.hi_box[box]
+    if rule.bar_width_mm is None:
+        bar = np.zeros(len(box), int)
+        vc = 0.5 * (lo[:, 1] + hi[:, 1])
+    else:
+        bar = np.floor((crossings.v_mm.to_numpy() - lo[:, 1]) / rule.bar_width_mm).astype(int)
+        nbar = np.maximum(np.ceil((hi[:, 1] - lo[:, 1]) / rule.bar_width_mm - 1e-9).astype(int), 1)
+        bar = np.clip(bar, 0, nbar - 1)
+        vc = np.minimum(lo[:, 1] + (bar + 0.5) * rule.bar_width_mm, hi[:, 1])
+    nb = int(bar.max()) + 1 if len(bar) else 1
+    cid = box * nb + bar
+    centre = np.c_[np.zeros(len(box)), vc, 0.5 * (lo[:, 2] + hi[:, 2])]
+    height = sw.stack.to_global(centre)[:, 1] if len(box) else np.zeros(0)
+    return is_c, cid, height
+
+
+def _lowest_height(sw, rule):
+    """Height of the lowest counter centre in the stack (bars included)."""
+    keep = np.isin(sw.box_role, np.array(rule.roles, object))
+    lo, hi = sw.lo_box[keep], sw.hi_box[keep]
+    pts = []
+    for a, b in zip(lo, hi):
+        if rule.bar_width_mm is None:
+            vs = [0.5 * (a[1] + b[1])]
+        else:
+            n = max(int(np.ceil((b[1] - a[1]) / rule.bar_width_mm - 1e-9)), 1)
+            vs = [min(a[1] + (j + 0.5) * rule.bar_width_mm, b[1]) for j in range(n)]
+        for v in vs:
+            for u in (a[0], b[0]):                       # a tilted or yawed stack: either end of the counter
+                pts.append((u, v, 0.5 * (a[2] + b[2])))
+    return float(sw.stack.to_global(np.array(pts)).min(0)[1]) if pts else -np.inf
+
+
+def tag(sw, rule, entered, crossings):
+    """S6 per entered muon: entered + columns n_lit, n_window (most lit counters within window_ns), vetoed, tagged,
+    t_tag [ns] (time of the earliest lit counter in the tagging window; NaN if not tagged)."""
+    out = entered.reset_index(drop=True)            # row labels = positions (used below)
+    out["n_lit"] = 0
+    out["n_window"] = 0
+    out["vetoed"] = False
+    out["tagged"] = False
+    out["t_tag"] = np.nan
+    if not len(crossings) or not len(entered):
+        return out
+    crossings = split_bars(sw, rule, crossings)
+    e = deposits(sw, crossings, entered)
+    is_c, cid, height = _counters(sw, rule, crossings)
+    lit = is_c & (e >= rule.threshold_mev)
+    c = crossings.loc[lit, KEY + ["mukey", "t_ns", "box"]].copy()
+    c["cid"] = cid[lit]
+    c["height"] = height[lit]
+    if not len(c):
+        return out
+    c = c.sort_values("t_ns", kind="stable").groupby(KEY + ["mukey", "cid"], sort=False).first().reset_index()
+    key = out[KEY + ["mukey"]].reset_index()
+    c = c.merge(key, on=KEY + ["mukey"], how="inner")      # 'index' = the muon's row in entered
+    c = c.sort_values(["index", "t_ns"], kind="stable").reset_index(drop=True)
+    g = c["index"].to_numpy()
+    t = c.t_ns.to_numpy()
+    rank = np.unique(g, return_inverse=True)[1]
+    big = 10.0 * (np.ptp(t) + rule.window_ns + 1.0)
+    ts = t + rank * big                                     # groups far apart: one sorted array, no group mixing
+    n_in = np.searchsorted(ts, ts + rule.window_ns, side="right") - np.arange(len(ts))
+    best = pd.DataFrame({"index": g, "n": n_in, "t": t}).sort_values(["index", "n", "t"], ascending=[True, False, True])
+    best = best.groupby("index", sort=False).first()
+    n_lit = pd.Series(g).value_counts()
+    out.loc[n_lit.index, "n_lit"] = n_lit.to_numpy()
+    out.loc[best.index, "n_window"] = best.n.to_numpy()
+    if rule.veto == "lowest":
+        v = c.height.to_numpy() <= _lowest_height(sw, rule) + LOWEST_TOL_MM
+    elif rule.veto is None:
+        v = np.zeros(len(c), bool)
+    else:
+        v = np.isin(sw.box_role[c.box.to_numpy()], np.array(rule.veto, object))
+    vetoed = np.unique(g[v])
+    out.loc[vetoed, "vetoed"] = True
+    ok = (out.n_window.to_numpy() >= rule.min_hits) & ~out.vetoed.to_numpy()
+    out["tagged"] = ok
+    tt = np.full(len(out), np.nan)
+    tt[best.index.to_numpy()] = best.t.to_numpy()
+    out["t_tag"] = np.where(ok, tt, np.nan)
+    return out
+
+
+def tag_stops(stops, tagged):
+    """The stops table with the tag columns of its muons (tagged, n_window, vetoed, t_tag)."""
+    cols = KEY + ["mukey", "tagged", "n_window", "vetoed", "t_tag"]
+    return stops.merge(tagged[cols], on=KEY + ["mukey"], how="left")

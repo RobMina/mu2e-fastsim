@@ -75,7 +75,9 @@ def test_settings_keep_the_mu2e_names_and_hooks():
 def test_materials_registry_keeps_the_former_order_and_cuts():
     import hepsimkernels.materials as core
     assert materials.BY_NAME is core.BY_NAME and materials.get is core.get
-    assert tuple(core.BY_NAME) == FORMER_ORDER
+    assert tuple(core.BY_NAME)[:len(FORMER_ORDER)] == FORMER_ORDER
+    # hep-simkernels' own registry entries that mu2e did not list follow (36df6b08 added these three)
+    assert tuple(core.BY_NAME)[len(FORMER_ORDER):] == ("G4_Fe", "G4_STAINLESS-STEEL", "G4_PLASTIC_SC_VINYLTOLUENE")
     assert materials.POLYSTYRENE is core.POLYSTYRENE and core.POLYSTYRENE.cuts_e_MeV == {"crv": 0.0872, "tagger": 2.2296}
     assert core.get("CONCRETE_MARS") is materials.CONCRETE_MARS
 

@@ -49,7 +49,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from mu2efastsim import decays_jax, ehelix, eloss, eloss_jax
+from mu2efastsim import decays_jax, ehelix, eloss, eloss_jax, muon_corrections as MUC
 from hepsimkernels import ehelix_jax as HJ, field_jax as FJ, transport_jax as TJ
 from hepsimkernels.device import lanes
 
@@ -394,6 +394,11 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
     x0_mm = jnp.asarray(geom.x0)
     const_tab = [jnp.asarray(np.array([getattr(c, f) for c in geom.consts], float))
                  for f in eloss_jax.MatConsts._fields]
+    # muon dE/dx corrections (muon_corrections.ON): every material's correction table (muon mass, no delta cut),
+    # picked per lane by its material index; the dE/dx of the step-size cap (dedx_all) stays plain
+    corr_tab = MUC.table(geom.materials, eloss.MMU) if M and MUC.flag() else None
+    corr_dev = None if corr_tab is None else {dt: MUC.table_device(corr_tab, dt)
+                                              for dt in {_fdt(), jnp.dtype(loss_dt or _fdt())}}
 
     def dedx_all(pm, mass):
         return jnp.stack([eloss_jax._dedx(c, pm, 1e9, mass) for c in geom.consts], axis=1) if M else \
@@ -632,9 +637,9 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
 
         # material: the two largest columns of the step, largest first (a capped chord rarely spans more), each a
         # frozen-rate Urban loss and a cumulative Highland kick with per-lane material constants
-        def material(newp, cols, moving, mass, hist, mpath, keys):
+        def material(newp, cols, moving, mass, hist, mpath, keys, pdg):
             """The material slots of the step on these lanes: (momentum, travelled fraction, stopped, x/X0
-            history, material path). keys: each lane's key for this step."""
+            history, material path). keys: each lane's key for this step. pdg: muons take the corrections."""
             travelled = jnp.ones(newp.shape[0], newp.dtype)
             stopped = jnp.zeros(newp.shape[0], bool)
             lanes = jnp.arange(newp.shape[0])
@@ -651,10 +656,27 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
                 length = jnp.where(active, mm, 1.0)
                 mean = eloss_jax._dedx(c, pas, 1e9, mass) * length
                 sd = loss_dt or pas.dtype                  # the sampler computes in the dtype of p (float32 opt-in)
-                loss = jax.vmap(lambda k, c1, p1, l1, m1: eloss_jax._sample(
-                    k, c1, p1[None], l1[None], 1e9, m1, unroll=UNROLL_LOSS)[0])(
-                    _sub(keys, _DRAW_LOSS + 2 * slot), c, pas.astype(sd), length.astype(sd),
-                    mass.astype(sd)).astype(pas.dtype)
+                if corr_tab is None:
+                    loss = jax.vmap(lambda k, c1, p1, l1, m1: eloss_jax._sample(
+                        k, c1, p1[None], l1[None], 1e9, m1, unroll=UNROLL_LOSS)[0])(
+                        _sub(keys, _DRAW_LOSS + 2 * slot), c, pas.astype(sd), length.astype(sd),
+                        mass.astype(sd)).astype(pas.dtype)
+                else:
+                    # muons: the corrected mean, each lane with its material and its charge; the sampler draws
+                    # around that mean (in its own dtype), and it is the fallback for a sample above T
+                    mu, q = jnp.abs(pdg) == 13, _charge(pdg)
+
+                    def dedx_mu(dt):
+                        cd, pd, md = eloss_jax._consts_as(c, dt), pas.astype(dt), mass.astype(dt)
+                        plain = eloss_jax._dedx(cd, pd, 1e9, md)
+                        return jnp.where(mu, MUC.corrected_dedx(plain, cd, pd, md, corr_tab, m, q.astype(dt),
+                                                                corr_dev[jnp.dtype(dt)]), plain)
+                    mean = dedx_mu(pas.dtype) * length
+                    ms = mean if jnp.dtype(sd) == pas.dtype else dedx_mu(sd) * length.astype(sd)
+                    loss = jax.vmap(lambda k, c1, p1, l1, m1, s1: eloss_jax._sample(
+                        k, c1, p1[None], l1[None], 1e9, m1, unroll=UNROLL_LOSS, mean=s1[None])[0])(
+                        _sub(keys, _DRAW_LOSS + 2 * slot), c, pas.astype(sd), length.astype(sd),
+                        mass.astype(sd), ms.astype(sd)).astype(pas.dtype)
                 loss = jnp.maximum(jnp.where(loss >= tk, mean, loss), 0.0)
                 rem = jnp.maximum(tk - loss, 0.0)
                 stop = cold | (rem <= phys.TK_STOP_MEV)
@@ -683,7 +705,7 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
         km = n_lanes if MATERIAL_FRACTION <= 0 or not M else \
             min(n_lanes, max(gather_floor(), int(np.ceil(n_lanes * MATERIAL_FRACTION))))
         if km >= n_lanes:
-            newp, travelled, stopped, hist, mpath = material(newp, cols, moving, mass, st.hist, st.mpath, lk)
+            newp, travelled, stopped, hist, mpath = material(newp, cols, moving, mass, st.hist, st.mpath, lk, st.pdg)
         else:
             # only the lanes with material on the chord run the slots, gathered into a bucket of MATERIAL_FRACTION
             # of the lanes (sized from the measured demand); in-material lanes beyond it wait a step (deferred)
@@ -691,7 +713,7 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
             idx = jnp.nonzero(inmat, size=km, fill_value=n_lanes)[0]
             j = jnp.minimum(idx, n_lanes - 1)
             nj, tj, sj, hj, mj = material(newp[j], cols[j], inmat[j] & (idx < n_lanes), mass[j], st.hist[j],
-                                          st.mpath[j], lk[j])
+                                          st.mpath[j], lk[j], st.pdg[j])
             over = inmat & ~jnp.zeros(n_lanes, bool).at[idx].set(True, mode="drop")
             newp = newp.at[idx].set(nj, mode="drop")
             travelled = jnp.ones_like(h).at[idx].set(tj, mode="drop")

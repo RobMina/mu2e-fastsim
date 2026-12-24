@@ -30,7 +30,7 @@ def test_against_the_declarations():
     approximations = pytest.importorskip("mu2efastsim.approximations")
     workflows = []
     for package in ("beamfastsim", "crvfastsim", "crvfastsim.design", "calofastsim", "mixing", "trigger",
-                    "cosmicfastsim"):
+                    "cosmicfastsim", "stopperfastsim"):
         try:
             workflows += list(approximations.declared(package).values())
         except ImportError:   # calofastsim needs its numerical stack
