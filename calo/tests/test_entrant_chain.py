@@ -415,6 +415,56 @@ def test_chain_several_entrants_per_event(library, digi_response):
     np.testing.assert_array_equal(again["clusters"]["energy"], out["clusters"]["energy"])
 
 
+def test_entrants_batch_event_ids_and_ranks():
+    """entrants_batch event_id: the ids per batch event (padding -1) and each entrant's rank within its event."""
+    query = _queries(7, seed=3)
+    q, t = ec.entrants_batch(dict(query, event=np.array([2, 0, 2, 1, 2, 0, 3])), _timing(4), 9, 5,
+                             event_id=np.array([40, 10, 20, 30]))
+    np.testing.assert_array_equal(t["event_id"], [40, 10, 20, 30, -1])
+    np.testing.assert_array_equal(q["rank"], [0, 0, 1, 0, 2, 1, 0, 0, 0])
+    with pytest.raises(ValueError, match="unique"):
+        ec.entrants_batch(dict(query, event=np.zeros(7, int)), _timing(4), 9, 5, event_id=np.array([1, 1, 2, 3]))
+    with pytest.raises(ValueError, match="nonnegative"):
+        ec.entrants_batch(dict(query, event=np.zeros(7, int)), _timing(4), 9, 5, event_id=np.array([-1, 1, 2, 3]))
+    q0, t0 = ec.entrants_batch(dict(query, event=np.zeros(7, int)), _timing(4), 9, 5)
+    assert "event_id" not in t0 and "rank" not in q0
+
+
+def test_event_ids_make_the_results_independent_of_the_batch(library):
+    """With event ids the donors, the parametric hit draws and the bunch-time smear come from per-event keys: the
+    same events give the same donors and clusters in one batch of 32 events or in two of 16 (other capacities)."""
+    pos, disk = _grid()
+    resp = dc.pack_response(_sim(len(disk)), _pulse(), None,
+                            PropagationTable(np.array([[0.5, 1.0]], np.float32), np.array([0.5, 1.5], np.float32),
+                                             np.float32(400.0)), _geom(pos, disk), add_noise=False)
+    assert resp.pbt_reco_sigma > 0
+    lib = ec.pack_entrants(library, **ec.W7_DEFAULT)
+    query = _queries(60, seed=9)
+    query["pdg"][:] = 11
+    event = np.arange(60) // 2
+    ids = 5000 + 7 * np.arange(30)
+    key = jax.random.PRNGKey(11)
+
+    def run(n_ev, n_rows, steps, b0):
+        sel = (event >= b0) & (event < b0 + n_ev)
+        m = min(n_ev, 30 - b0)
+        caps = dc.Caps(events=n_ev, steps=steps, rows=32 * n_ev, hits=32 * n_ev, event_hits=48, rounds=6)
+        q, t = ec.entrants_batch({k: v[sel] for k, v in dict(query, event=event - b0).items()}, _timing(m), n_rows,
+                                 n_ev, event_id=ids[b0:b0 + m])
+        out = ec.run(ec.make_entrant_chain(lib, resp, caps), q, t, key)
+        cl = dc.flat_clusters(out["clusters"])
+        keep = cl["event"] < m
+        rows = np.column_stack([ids[b0 + cl["event"][keep]], cl["energy"][keep], cl["time"][keep]])
+        return out["donor"][:sel.sum()], rows[np.lexsort(rows.T[::-1])]
+
+    d1, c1 = run(32, 64, 4096, 0)
+    parts = [run(16, 40, 3000, b0) for b0 in (0, 16)]
+    d2, c2 = np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
+    assert len(c1) > 0 and (d1 >= 0).mean() > 0.8
+    np.testing.assert_array_equal(d1, d2)
+    np.testing.assert_array_equal(c1, c2[np.lexsort(c2.T[::-1])])
+
+
 def test_g4_steps_join_the_drawn_steps(library):
     """Edge entrants left to full simulation: their Geant4 steps, passed as g4, are clustered with the drawn ones."""
     pos, disk = _grid()

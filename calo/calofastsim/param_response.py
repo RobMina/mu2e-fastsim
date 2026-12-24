@@ -284,18 +284,23 @@ def cells(ev, crystal, energy, time, keep, n_crystals, n_cells, core_window=None
     return HC.segment_cells_jax(ev, crystal, energy, time, keep, n_crystals, n_cells, core_window=core_window)
 
 
-def draw(tb: DeviceTable, key, ok, E, T, v):
-    """(hit, e, t) per cell from the table (t before the reco bunch-time smear); v = T - the event's window end."""
+def draw(tb: DeviceTable, key, ok, E, T, v, u=None):
+    """(hit, e, t) per cell from the table (t before the reco bunch-time smear); v = T - the event's window end.
+    ``u`` (cells, 2), optional: the two uniforms of each cell (the pool pick, the survival test) in place of the
+    draws from ``key`` (per-cell keys: the draws then do not depend on the batch a cell is in)."""
     import jax
     import jax.numpy as jnp
     nb = tb.start.shape[0]
     b = jnp.clip(jnp.searchsorted(tb.log_edges, jnp.log(jnp.maximum(E, 1e-30)), side="right") - 1, 0, nb - 1)
-    k1, k2 = jax.random.split(key)
-    u = jax.random.uniform(k1, E.shape, jnp.float64)
+    if u is None:
+        k1, k2 = jax.random.split(key)
+        u, u2 = jax.random.uniform(k1, E.shape, jnp.float64), jax.random.uniform(k2, E.shape, jnp.float64)
+    else:
+        u, u2 = u[:, 0], u[:, 1]
     # no count is 0 (empty bins borrow a pool), so maximum(count - 1, 0) is count - 1: the original pick, unchanged
     j = HR.pool_pick_jax(tb.start[b], tb.count[b], None, u)
     nv = tb.survival.shape[0]
     vb = jnp.searchsorted(tb.v_edges, v, side="right") - 1
     s = jnp.where(vb < 0, 1.0, tb.survival[jnp.clip(vb, 0, nv - 1)])
-    hit = ok & tb.has_hit[j] & (jax.random.uniform(k2, E.shape, jnp.float64) < s)
+    hit = ok & tb.has_hit[j] & (u2 < s)
     return hit, (E * tb.ratio[j]).astype(jnp.float32), (T + tb.dt[j]).astype(jnp.float32)

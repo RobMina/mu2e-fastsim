@@ -133,7 +133,8 @@ def run(a):
             timing = {"pbtime": pbt_mc[rows], "mbtime": np.full(m, 1695.0, np.float32),
                       "event_length": np.full(m, 1700.0), "onspill": np.ones(m, bool),
                       "marker": np.full(m, 200.0, np.float32), "crystal_length": np.full(m, 200.0, np.float32)}
-            q, t = ec.entrants_batch(e, timing, n_entrants, B)
+            ev_id = (ids[b0:b0 + m, 0] << 40) | (ids[b0:b0 + m, 1] << 20) | ids[b0:b0 + m, 2]
+            q, t = ec.entrants_batch(e, timing, n_entrants, B, event_id=ev_id)
             g4 = None
             if g4_far:
                 # every entrant's own Geant4 steps, tagged with its batch row: the chain keeps those of far entrants
@@ -153,8 +154,8 @@ def run(a):
                                          energy_g4=css["energy_g4"][r], energy_birks=css["energy_birks"][r],
                                          time=css["time"][r],
                                          z_local=css["position"][r, 2] - cpos_z[crystal_row(css["crystal"][r])]), n_g4)
-            key, sub = jax.random.split(key)
-            res = ec.run(chain, q, t, sub, g4=g4, tolerate_overflow=True)
+            # per-event keys (event ids): every batch takes the run's key, results independent of --batch
+            res = ec.run(chain, q, t, key, g4=g4, tolerate_overflow=True)
             for k, v in res["overflow"].items():
                 overflow[k] = overflow.get(k, 0) + int(v)
             for k in ec.STAT_NAMES:

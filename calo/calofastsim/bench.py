@@ -211,18 +211,25 @@ def load_entrants(tables):
 
 
 def pack_entrant_batches(events, n, batch=BATCH, seed=None):
-    """``n`` events (wrapping around ``events``) as padded host batches ``(q, timing)`` for the entrant chain."""
+    """``n`` events (wrapping around ``events``) as padded host batches ``(q, timing)`` for the entrant chain.
+
+    Each event carries its position in the pass's event stream as its id (:func:`entrant_chain.entrants_batch`
+    ``event_id``) and the pass's timing is drawn once for all ``n`` events, so the chain's results per event do not
+    depend on ``batch``."""
     from .entrant_chain import entrants_batch
     rng = np.random.default_rng(seed)
     start = 0 if seed is None else int(rng.integers(len(events)))
-    idx = (start + np.arange(n)) % len(events)
+    stream = start + np.arange(n)
+    idx = stream % len(events)
+    timing = _timing(n, rng)
     out = []
     for b0 in range(0, n, batch):
         parts = [events[i] for i in idx[b0:b0 + batch]]
         cnt = np.array([len(p["face"]) for p in parts])
         e = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
         e["event"] = np.repeat(np.arange(len(parts)), cnt)
-        out.append(entrants_batch(e, _timing(len(parts), rng), ENTRANTS_PER_EVENT * batch, batch))
+        tm = {k: v[b0:b0 + batch] for k, v in timing.items()}
+        out.append(entrants_batch(e, tm, ENTRANTS_PER_EVENT * batch, batch, event_id=stream[b0:b0 + batch]))
     return out
 
 
@@ -271,8 +278,9 @@ def bench_entrants(prepared, dtype="float64", digi_response="parametric", key_ne
     key = jax.random.PRNGKey(prepared["seed"] if prepared["seed"] is not None else seed)
     outs = []
     for i, (q, t) in enumerate(prepared["batches"]):
+        # batches with event ids draw from per-event keys: every batch takes the pass's key
         r = run({k: jnp.asarray(v) for k, v in q.items()}, {k: jnp.asarray(v) for k, v in t.items()},
-                jax.random.fold_in(key, i))
+                key if "event_id" in t else jax.random.fold_in(key, i))
         outs.append({"clusters": r["clusters"], "overflow": r["overflow"]})
     return outs
 
