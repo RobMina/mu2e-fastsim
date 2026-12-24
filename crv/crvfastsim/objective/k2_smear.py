@@ -24,10 +24,10 @@ its end faces), shifted by the chord's half-extent r, so that each cell sees a s
 inside, partly inside, outside; a cell outside has no row). A cell fully inside takes its centre with the exact
 Gaussian mass of the cell. On a partly-inside strip (width 2 r at each face) the chord's inside length, and so its PE,
 is linear in the position and vanishes at the shifted face: there the response at the cell centre is carried to
-Gauss-Legendre points in log(distance to the shifted face) (three panels of ``ramp_points`` per cell, around the
-threshold crossing; no extra forward evaluation; the points keep the centre's time and time derivatives, a shift of
-about r / c), since a chord clipping the edge measures its position to about its
-own inside length and the information grows like 1 / x^2 down to the detection threshold. Averaged over the offset,
+Gauss-Legendre points in log(distance to the shifted face) (panels of ``ramp_points`` per cell, the threshold
+crossings split into ``threshold_panels``; no extra forward evaluation; the points keep the centre's time and time
+derivatives, a shift of about r / c), since a chord clipping the edge measures its position to about its own inside
+length and the information grows like 1 / x^2 down to the detection threshold. Averaged over the offset,
 the edge information of a line is then about 1 / r and grows like log(1 / smallest slope) over a sample, so the
 edges get a floor on their sharpness (user decision 2026-12-23): ``edge_sigma_mm`` (default 0.5 mm) smooths each
 bar's edges with an independent Gaussian of that width (multiple scattering, the coat, the bar's own edge quality), the
@@ -76,15 +76,16 @@ class Smear:
     min_weight: float = 1e-4      # (line, bar) pairs whose Gaussian mass of crossing offsets is below this are dropped
     edge_sigma_mm: float = 0.5    # Gaussian width of each bar's edges, independent per bar (floor on their
     #                               sharpness; user decision 2026-12-23); 0 = exact geometry
-    ramp_points: int = 12         # Gauss-Legendre points per panel (three per cell) of a partly-inside strip
+    ramp_points: int = 12         # Gauss-Legendre points per panel of a partly-inside strip
+    threshold_panels: int = 3     # panels over the SiPMs' threshold crossings (2 more per cell: below and above)
 
     def __post_init__(self):
         if not self.sigma_mm > 0:
             raise ValueError("sigma_mm must be positive")
         if not self.edge_sigma_mm >= 0:
             raise ValueError("edge_sigma_mm must be >= 0")
-        if self.ramp_points < 1:
-            raise ValueError("ramp_points must be >= 1")
+        if self.ramp_points < 1 or self.threshold_panels < 1:
+            raise ValueError("ramp_points and threshold_panels must be >= 1")
 
 
 def _cells(breaks, h, ramp=(), max_ramp=4, h_max=np.inf):
@@ -117,13 +118,16 @@ def _segments(H, r, ext):
 
 def _window_cells(H, r, lo, hi, step, sm):
     """Cells of width <= ``step`` over the crossing interval [-H - r, H + r] within the window [lo, hi], breaks at
-    ``_segments``; where the interval extends past the window, one tail cell covers the rest of it on each side (its
-    mass below Phi(-n_sigma) for every bar the window was made for)."""
-    br = np.clip(_segments(H, r, 4.0 * sm.edge_sigma_mm), lo, hi)
-    c, w = _cells(br, step, (0, 2), sm.max_ramp_cells, 0.5 * sm.sigma_mm)
-    for a, b in ((-H - r, min(lo, H + r)), (max(hi, -H - r), H + r)):
-        if b - a > 1e-9:
-            c, w = np.r_[c, 0.5 * (a + b)], np.r_[w, b - a]
+    ``_segments``; where the interval extends past the window, tail cells cover the rest of it on each side, one per
+    piece of a segment there (mass below Phi(-n_sigma) for every bar the window was made for). A partly-inside strip
+    past the window is thus one cell of its own, whose ramp points weigh the edge information there exactly, rather
+    than part of a cell whose centre may sit in the fully inside middle (no edge information)."""
+    seg = _segments(H, r, 4.0 * sm.edge_sigma_mm)
+    c, w = _cells(np.clip(seg, lo, hi), step, (0, 2), sm.max_ramp_cells, 0.5 * sm.sigma_mm)
+    for a0, b0 in zip(seg[:-1], seg[1:]):
+        for a, b in ((a0, min(b0, lo)), (max(a0, hi), b0)):
+            if b - a > 1e-9:
+                c, w = np.r_[c, 0.5 * (a + b)], np.r_[w, b - a]
     return c, w
 
 
@@ -276,11 +280,12 @@ def ramp_points(xc, h, two_r, touch, q_max, q_min, sm, log_threshold=None):
     widths; ``touch`` the cells that start at the shifted face; ``q_max``, ``q_min`` [n] the largest and smallest log PE
     of the cell centre's SiPMs. The information of a chord clipping the edge peaks where its PE crosses the threshold
     (``log_threshold``; it falls like 1 / x^2 above and with the detection probability below), so the points come in
-    three panels of ``ramp_points`` each: below the brightest SiPM's threshold crossing less 4 e-folds of PE, up to the
-    dimmest one's plus 2, and above. A touching cell starts 10 e-folds below the brightest SiPM's threshold crossing
-    (exact edges; 1e-12 of the cell without a threshold) or at x = -4 edge sigmas (smoothed edges). Returns the points
-    x [n, 3 m] and their measure dx (Gauss-Legendre weights times the Jacobian; the Gaussian density is the
-    caller's)."""
+    panels of ``ramp_points`` each: below the brightest SiPM's threshold crossing less 4 e-folds of PE, up to the
+    dimmest one's plus 2 (split into ``threshold_panels`` equal panels in z: with exact edges this range spans 6
+    e-folds and more, and the peak is about one log-PE width, 0.5, wide), and above. A touching cell starts 10 e-folds
+    below the brightest SiPM's threshold crossing (exact edges; 1e-12 of the cell without a threshold) or at x = -4 edge
+    sigmas (smoothed edges). Returns the points x [n, (2 + threshold_panels) m] and their measure dx (Gauss-Legendre
+    weights times the Jacobian; the Gaussian density is the caller's)."""
     from numpy.polynomial.legendre import leggauss
     gx, gw = leggauss(sm.ramp_points)
     se = sm.edge_sigma_mm
@@ -308,7 +313,9 @@ def ramp_points(xc, h, two_r, touch, q_max, q_min, sm, log_threshold=None):
     b1 = np.clip(np.nan_to_num(b1, nan=-np.inf), zl, zh)
     b2 = np.clip(np.nan_to_num(b2, nan=-np.inf), b1, zh)
     z, wz = [], []
-    for a_, b_ in ((zl, b1), (b1, b2), (b2, zh)):
+    f = np.linspace(0.0, 1.0, sm.threshold_panels + 1)
+    mids = [(b1 + (b2 - b1) * f0, b1 + (b2 - b1) * f1) for f0, f1 in zip(f[:-1], f[1:])]
+    for a_, b_ in [(zl, b1)] + mids + [(b2, zh)]:
         z.append(0.5 * (a_ + b_)[:, None] + 0.5 * (b_ - a_)[:, None] * gx[None])
         wz.append(0.5 * (b_ - a_)[:, None] * gw[None])
     z, wz = np.concatenate(z, 1), np.concatenate(wz, 1)

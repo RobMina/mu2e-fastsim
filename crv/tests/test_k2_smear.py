@@ -178,12 +178,18 @@ def test_cells_follow_sigma():
                                        sm.max_ramp_cells)
                     np.testing.assert_array_equal(c, c0)
                     np.testing.assert_array_equal(h, h0)
-                # within a window (the bars in reach) the cells still cover the crossing interval, with one tail cell
-                # beyond each side of the window; the end cells carry the edge flags
+                # within a window (the bars in reach) the cells still cover the crossing interval, with tail cells
+                # beyond each side of the window, one per segment piece there (none straddles a segment break); the
+                # end cells carry the edge flags
                 lo, hi = 0.3 * HW - 4 * sigma, 0.3 * HW + 4 * sigma
                 cw, hw_ = SM.across_cells(HW, r, sm, lo, hi)
                 assert abs(hw_.sum() - 2 * (HW + r)) < 1e-9
-                assert np.sum((cw + 0.5 * hw_ <= lo + 1e-9) | (cw - 0.5 * hw_ >= hi - 1e-9)) <= 2
+                tail = (cw + 0.5 * hw_ <= lo + 1e-9) | (cw - 0.5 * hw_ >= hi - 1e-9)
+                assert tail.sum() <= 6
+                br = SM._segments(HW, r, 4 * se)
+                a_, b_ = cw - 0.5 * hw_, cw + 0.5 * hw_
+                assert not np.any(tail[:, None] & (a_[:, None] < br[None, 1:3] - 1e-9)
+                                  & (b_[:, None] > br[None, 1:3] + 1e-9))
                 fl = SM._edge_flags(cw, hw_, HW, r)
                 assert np.sum(fl & 1) == 1 and np.sum((fl & 2) > 0) == 1
                 assert fl[np.argmin(cw)] & 1 and fl[np.argmax(cw)] & 2
@@ -227,7 +233,7 @@ def test_ramp_points_cover_the_cells(se):
     touch = xc - 0.5 * h <= 1e-9
     q = np.log(R0 * np.clip(xc, 0, two_r) / two_r)
     x, dx = SM.ramp_points(xc, h, two_r, touch, q, q - 0.2, sm, LOG_THR)
-    assert x.shape == (4, 3 * sm.ramp_points) and np.all(dx >= 0)
+    assert x.shape == (4, (2 + sm.threshold_panels) * sm.ramp_points) and np.all(dx >= 0)
     lo = np.where(touch, -4 * se if se > 0 else 0.0, xc - 0.5 * h)
     assert np.all(x >= lo[:, None] - 1e-12) and np.all(x <= (xc + 0.5 * h)[:, None] + 1e-12)
     span = dx.sum(1)
@@ -648,7 +654,7 @@ def test_small_sigma_matches_the_exact_rows(setup):
     sm = _partial(s, lines, "float64", SM.Smear(1.0))
     assert ex["n_crossings"] == sm["n_crossings"] == 12
     gi = {n: i for i, n in enumerate(ex["names"])}
-    for name in ("log_sigma_log_pe", "excess_noise", "log_sigma_time", "walk", "EX.log_threshold", "EX0.log_atten",
-                 "EX0.log_speed"):
+    # (not the threshold: these chords are all far above it, so its information is zero in both, about 1e-35)
+    for name in ("log_sigma_log_pe", "excess_noise", "log_sigma_time", "walk", "EX0.log_atten", "EX0.log_speed"):
         j = gi[name]
         np.testing.assert_allclose(sm["H_gg"][j, j], ex["H_gg"][j, j], rtol=5e-2, err_msg=name)
