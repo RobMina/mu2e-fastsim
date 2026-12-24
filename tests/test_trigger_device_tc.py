@@ -188,14 +188,14 @@ def _same(a, b):
         assert np.asarray(x["pos"], np.float32).tobytes() == np.asarray(y["pos"], np.float32).tobytes()
 
 
-def _close(a, b):
+def _close(a, b, t0err_rtol=1e-5, t0err_atol=0.0):
     """_same for an approximation level: the same clusters and hits, t0 / t0err / position to float rounding."""
     assert len(a) == len(b)
     for x, y in zip(a, b):
         assert list(x["hits"]) == [int(i) for i in y["hits"]]
         assert x["nsh"] == y["nsh"] and x["calo"] == y["calo"]
         np.testing.assert_allclose(x["t0"], y["t0"], rtol=2e-7)
-        np.testing.assert_allclose(x["t0err"], y["t0err"], rtol=1e-5)
+        np.testing.assert_allclose(x["t0err"], y["t0err"], rtol=t0err_rtol, atol=t0err_atol)
         np.testing.assert_allclose(x["pos"], y["pos"], rtol=1e-5, atol=1e-3)
 
 
@@ -660,23 +660,70 @@ def test_bench_sets_the_median_only_before_the_first_step(monkeypatch):
     assert TC.MEDIAN == "exact"
 
 
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.pr_params("float64")
+def test_tc_sums_levels(precision, tmp_path, monkeypatch):
+    """SUMS = "tree" (approximation tc_sums): clusterMean's sums as one reduction each. On the synthetic sample most
+    stock clusters stay valid with the same members, their t0 within 1e-3 ns and position within 1e-3 mm (the
+    sums' rounding only); the full and pairs paths agree at the tree level; another value is refused."""
+    jax = pytest.importorskip("jax")
+    from trigger.device import timecluster as TC
+    assert TC.SUMS == "stock"
+    _, dnets = _nets(tmp_path)
+    m = {**TCF, "MinKeepHitMVA": 0.45, "MinAddHitMVA": 0.55}
+    ft = np.float64 if precision == "float64" else np.float32
+    evs = _events()
+    ph, cl = _arrays(evs, ft)
+    ss = [{**TC.settings(m, pitch=p), "order": True} for p in PITCHES]
+    jax.config.update("jax_enable_x64", precision == "float64")
+    E = len(evs)
+    cl = _cl_pack(cl)
+    res = {}
+    for lv in ("stock", "tree"):
+        monkeypatch.setattr(TC, "SUMS", lv)
+        full = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi(p, ss, dnets[0], _cl_unpack(c),
+                                                                          dnets[1]))(ph, cl))
+        pairs = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi_pairs(p, ss, dnets[0], 2 * E,
+                                                                                 _cl_unpack(c), dnets[1]))(ph, cl))
+        for e in range(E):
+            for j in range(len(ss)):
+                # tree: the pairs path reduces gathered rows (another shape, another sum order); t0err comes from
+                # the float difference wm2 / sw - mean^2 with t0 ~ 1e3 ns, where a float32 rounding of wm2 / sw is
+                # ~0.1 ns^2: up to ~0.02 ns in t0err for a narrow cluster
+                tol = (1e-5, 0.0) if lv == "stock" else (2e-3, 0.05)
+                _close(_unpack(pairs[j], e, TC.ORDER_NONE), _unpack(full[j], e, TC.ORDER_NONE), *tol)
+        res[lv] = full
+    nkept = nsame = 0
+    for a, b in zip(res["stock"], res["tree"]):
+        va, vb = np.asarray(a["valid"]), np.asarray(b["valid"])
+        same = va & vb & np.all(np.asarray(a["order"]) == np.asarray(b["order"]), axis=-1)
+        nkept, nsame = nkept + int(va.sum()), nsame + int(same.sum())
+        assert np.all(np.abs(np.asarray(a["t0"]) - np.asarray(b["t0"]))[same] < 1e-3)
+        assert np.all(np.abs(np.asarray(a["pos"]) - np.asarray(b["pos"]))[same] < 1e-3)
+    assert nkept >= 12 and nsame >= 0.8 * nkept, (nsame, nkept)
+    monkeypatch.setattr(TC, "SUMS", "kahan")
+    with pytest.raises(ValueError):
+        TC._sums()
+
+
 def test_approx_levels_set_and_refused_after_the_first_step(monkeypatch):
     """trigger.device.approx: each level sets its module settings; bench refuses another level once a step ran."""
     pytest.importorskip("jax")
     import jax.numpy as jnp
     from trigger.device import approx, bench, helix, mva, timecluster as TC
     for mod, attr in ((TC, "MEDIAN"), (mva, "LEVEL"), (TC, "F64"), (helix, "F64"), (TC, "NCAND"), (TC, "NPEAK"),
-                      (TC, "NTC"), (TC, "LOOPS")):
+                      (TC, "NTC"), (TC, "LOOPS"), (TC, "SUMS"), (approx, "EARLY_REJECT")):
         monkeypatch.setattr(mod, attr, getattr(mod, attr))
     monkeypatch.setattr(bench, "_STEPPED", [False])
     monkeypatch.setattr(bench, "_WARM", set())
     assert approx.current() == approx.DEFAULTS
-    approx.apply(mva="fast", strict_float="f32", tc_slots="32x12", tc_loops="bulk")
-    assert (mva.LEVEL, TC.F64, helix.F64, TC.NCAND, TC.NPEAK, TC.NTC, TC.LOOPS) == (
-        "fast", jnp.float32, jnp.float32, 32, 12, 12, "bulk")
+    approx.apply(mva="fast", strict_float="f32", tc_slots="32x12", tc_loops="bulk", tc_sums="tree", early_reject="32")
+    assert (mva.LEVEL, TC.F64, helix.F64, TC.NCAND, TC.NPEAK, TC.NTC, TC.LOOPS, TC.SUMS, approx.EARLY_REJECT) == (
+        "fast", jnp.float32, jnp.float32, 32, 12, 12, "bulk", "tree", "32")
     assert approx.current() == {**approx.DEFAULTS, "mva": "fast", "strict_float": "f32", "tc_slots": "32x12",
-                                "tc_loops": "bulk"}
-    for bad in ({"mva": "int8"}, {"tc_slots": "8x4"}, {"tc_loops": "twice"}, {"bogus": "x"}):
+                                "tc_loops": "bulk", "tc_sums": "tree", "early_reject": "32"}
+    for bad in ({"mva": "int8"}, {"tc_slots": "8x4"}, {"tc_loops": "twice"}, {"tc_sums": "kahan"},
+                {"early_reject": "20"}, {"bogus": "x"}):
         with pytest.raises(ValueError):
             approx.apply(**bad)
     bench._set_approx({"mva": "tf32"})                  # before a step: the others go back to their defaults
@@ -687,6 +734,8 @@ def test_approx_levels_set_and_refused_after_the_first_step(monkeypatch):
         bench._set_approx({"mva": "stock"})
     with pytest.raises(ValueError):
         bench._set_approx({"mva": "tf32", "tc_slots": "16x8"})
+    bench._set_approx({"mva": "tf32", "early_reject": "exact"})     # a bench-only level may change after a step
+    assert approx.current() == {**approx.DEFAULTS, "mva": "tf32", "early_reject": "exact"}
 
 
 def test_mva_levels_agree_with_the_stock_evaluation(monkeypatch):

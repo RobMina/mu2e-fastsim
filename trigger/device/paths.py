@@ -231,6 +231,50 @@ def draw(events, salt):
     return jax.vmap(lambda e: jax.random.uniform(jax.random.fold_in(key, e)))(events)
 
 
+def check_draw_words():
+    """draw_words reproduces draw's float64 value only with JAX's partitionable threefry (the default)."""
+    if not jax.config.jax_threefry_partitionable or jax.config.jax_default_prng_impl != "threefry2x32":
+        raise ValueError("float64 draws in 32-bit arithmetic need jax_threefry_partitionable and the threefry2x32 PRNG")
+
+
+def draw_words(events, salt):
+    """The two 32-bit threefry words behind draw's float64 value, computed with 32-bit types: with x64 on,
+    jax.random.uniform takes the bits hi:lo (partitionable threefry, counts (0, 0) for one value) and returns
+    ((hi:lo) >> 12) 2^-52. Returns (hi, lo) [E] uint32."""
+    import jax.extend.random as jxr
+    key = jax.random.PRNGKey(salt)
+    zero = jnp.zeros(2, jnp.uint32)
+    w = jax.vmap(lambda e: jxr.threefry_2x32(jax.random.fold_in(key, e), zero))(events)
+    return w[:, 0], w[:, 1]
+
+
+def thresholds64(f):
+    """Host: pass probabilities f (float64, clipped to [0, 1]; NaN as 0, since u < NaN is false) as T = ceil(f 2^52)
+    in uint32 words (hi, lo): a float64 draw m 2^-52 is below f exactly when m < T."""
+    f = np.asarray(f, np.float64)
+    t = np.ceil(np.ldexp(np.clip(np.where(np.isnan(f), 0.0, f), 0.0, 1.0), 52)).astype(np.uint64)
+    return (t >> np.uint64(32)).astype(np.uint32), (t & np.uint64(0xFFFFFFFF)).astype(np.uint32)
+
+
+def below64(hi, lo, t_hi, t_lo):
+    """The float64 draw of words (hi, lo) below the threshold words (t_hi, t_lo) (thresholds64), in uint32: the
+    52-bit mantissa m = (hi:lo) >> 12 as m_hi (20 bits) : m_lo (32 bits), compared in that order."""
+    m_hi = hi >> np.uint32(12)
+    m_lo = (hi << np.uint32(20)) | (lo >> np.uint32(12))
+    t_hi, t_lo = jnp.asarray(t_hi, jnp.uint32), jnp.asarray(t_lo, jnp.uint32)
+    return (m_hi < t_hi) | ((m_hi == t_hi) & (m_lo < t_lo))
+
+
+def edges_up32(e):
+    """Host: float64 bin edges as the smallest float32 at or above each, so a float32 x satisfies e32 <= x exactly
+    when e <= x (searchsorted side="right" as in float64)."""
+    e = np.asarray(e, np.float64)
+    e32 = e.astype(np.float32)
+    up = e32.astype(np.float64) < e
+    e32[up] = np.nextafter(e32[up], np.float32(np.inf))
+    return jnp.asarray(e32)
+
+
 # (helicity, fit direction) -> fit particle: a positive-helicity helix is a downstream e- or an upstream e+
 PARTICLE = {(1.0, "downstream"): 11, (-1.0, "downstream"): -11, (1.0, "upstream"): -11, (-1.0, "upstream"): 11}
 
