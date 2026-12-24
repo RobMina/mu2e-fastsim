@@ -112,6 +112,8 @@ def main(argv=None):
         merged = selection.apply_kwargs(setup)
     except ValueError as e:
         p.error(str(e))
+    if "sipm_recovery" in merged:          # a ChainConfig field: part of the prepared context, like device_refit
+        setup["sipm_recovery"] = merged["sipm_recovery"]
     run_kw = {k: v for k, v in merged.items() if k not in setup}   # run-time options only (not the prepared context)
     run_kw["approximations"] = selection
     if a.capacities or a.record_capacities:
