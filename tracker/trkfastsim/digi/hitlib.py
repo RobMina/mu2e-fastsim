@@ -433,6 +433,22 @@ def cond_scalars(c):
 _SCALARS = ("lsb", "start", "upper", "ewend", "t_search", "max_tdc", "max_adc", "etd", "mb")
 
 
+def _width(limit, smallest=np.int32):
+    """The narrowest of smallest, int32, int64 that holds 0..limit (the copy width of a clipped digi column)."""
+    for d in (smallest, np.int32, np.int64):
+        if limit <= np.iinfo(d).max:
+            return d
+    raise OverflowError(f"digi column limit {limit} does not fit int64")
+
+
+def _capacity(dl, donor):
+    """Rows of the transfer buffer: the drawn donors' digi total rounded up to a power of two (at least 1024)."""
+    import jax.numpy as jnp
+    lengths = jnp.where(donor >= 0, dl.offsets[jnp.maximum(donor, 0) + 1] - dl.offsets[jnp.maximum(donor, 0)], 0)
+    total = int(jnp.sum(lengths))
+    return 1 << max(10, int(np.ceil(np.log2(max(total, 1)))))
+
+
 def _transfer_kernel(dl, donor, rot, shift, off, ped, ra, capacity, lsb, start, upper, ewend, t_search, max_tdc,
                      max_adc, etd, mb):
     import jax.numpy as jnp
@@ -476,12 +492,15 @@ def _transfer_kernel(dl, donor, rot, shift, off, ped, ra, capacity, lsb, start, 
     # (event, donor digi) order (the row index is the last key), so this is numpy's stable lexsort of the kept rows.
     iota = jnp.arange(capacity, dtype=jnp.int64)
     *_, order = lax.sort(((~keep).astype(jnp.int32), ev.astype(jnp.int64), sid, t_analog[:, 0], iota), num_keys=5)
-    out = dict(ev=ev, sid=sid, tdc=tdc, tot=g["tot"][src].astype(jnp.int64), pmp=g["pmp"][src].astype(jnp.int64),
-               adc=adc, step=jnp.full((capacity, 2), -1, jnp.int64), t_analog=t_analog)
+    # the integer digi columns leave the device at their stored widths (transfer widens them to int64 on the host: the
+    # same values with about a third of the bytes to copy); the step column is all -1 and is made on the host
+    out = dict(ev=ev, sid=sid.astype(jnp.int32), tdc=tdc.astype(_width(max_tdc)), tot=g["tot"][src],
+               pmp=g["pmp"][src], adc=adc.astype(_width(max_adc, np.int16)), t_analog=t_analog)
     return {k_: v[order] for k_, v in out.items()}, n, overflow
 
 
 _KERNELS = {}
+_SLICES = {}
 
 
 def transfer(dl, draw, cs):
@@ -490,18 +509,28 @@ def transfer(dl, draw, cs):
     import jax
     import jax.numpy as jnp
     donor = draw["donor"]
-    lengths = jnp.where(donor >= 0, dl.offsets[jnp.maximum(donor, 0) + 1] - dl.offsets[jnp.maximum(donor, 0)], 0)
-    total = int(jnp.sum(lengths))
-    cap = 1 << max(10, int(np.ceil(np.log2(max(total, 1)))))
+    cap = _capacity(dl, donor)
     sc = tuple(cs[k] for k in _SCALARS)
     key = (cap,) + sc
     if key not in _KERNELS:
         _KERNELS[key] = jax.jit(lambda dl_, d, r, s, o, pd, ra: _transfer_kernel(dl_, d, r, s, o, pd, ra, cap, *sc))
     out, n, overflow = _KERNELS[key](dl, donor, draw["rot"], draw["shift"], jnp.asarray(cs["off"], jnp.float64),
                                      jnp.asarray(cs["ped"], jnp.int64), jnp.asarray(cs["ra"], bool))
-    n = int(n)
-    if int(overflow):
+    h = jax.device_get(dict(n=n, overflow=overflow))
+    n = int(h["n"])
+    if int(h["overflow"]):
         raise OverflowError("hit library transfer: capacity exceeded")
-    # sorted on the device (the kernel); copied to the host, then cut there (no per-n compile) into compact, writable
-    # arrays (a view would keep the whole capacity buffer alive, read-only)
-    return {k: np.array(np.asarray(v)[:n]) for k, v in jax.device_get(out).items()}
+    # sorted on the device (the kernel), kept rows first. Only the first m >= n rows are copied, m rounded up to a
+    # sixteenth of the capacity (one jitted slice per m: at most 17 per capacity, so new data soon compiles nothing),
+    # then cut to n on the host and widened to the digitiser's dtypes: compact, writable arrays (a view would keep the
+    # whole copied buffer alive, read-only)
+    q = max(cap // 16, 1)
+    m = min(cap, -(-n // q) * q)
+    if m not in _SLICES:
+        _SLICES[m] = jax.jit(lambda o: {k: v[:m] for k, v in o.items()})
+    host = jax.device_get(_SLICES[m](out))
+    res = dict(ev=np.array(host["ev"][:n]))
+    res.update({k: np.array(host[k][:n], np.int64) for k in ("sid", "tdc", "tot", "pmp", "adc")})
+    res["step"] = np.full((n, 2), -1, np.int64)
+    res["t_analog"] = np.array(host["t_analog"][:n], np.float64)
+    return res
