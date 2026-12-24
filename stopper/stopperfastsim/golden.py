@@ -72,7 +72,8 @@ def line_at_stopper(tracks, stack, pad_mm=PAD_MM, origin=None):
     lo, hi = stack.envelope()
     cross, s_in, s_out = box_chord(pl, ul, lo - pad_mm, hi + pad_mm)
     s_poca = -np.einsum("ij,ij->i", pl, ul)                 # closest approach to the envelope centre (local origin)
-    s = np.where(cross, 0.5 * (s_in + s_out), s_poca)
+    with np.errstate(invalid="ignore"):                    # misses: -inf + inf, replaced by s_poca
+        s = np.where(cross, 0.5 * (s_in + s_out), s_poca)
     return cross, t_hits - np.abs(s - s_hits) / C_MM_NS
 
 
