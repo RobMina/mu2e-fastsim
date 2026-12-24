@@ -60,6 +60,9 @@ from dataclasses import dataclass
 import numpy as np
 
 B_NODE, A_NODE, STAR_NODE = 0, 1, 2
+# rows whose expected PE is below this have no light: the forward floors log PE at log(tiny) of its dtype (about
+# -708 in float64), where the censored row's exp(-log PE) overflows; one floor for both dtypes
+Q_FLOOR = float(np.log(np.finfo(np.float32).tiny)) + 1.0
 
 
 @dataclass(frozen=True)
@@ -319,8 +322,9 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
     ``chord(theta, line, bar)`` -> (loc [n, 9], J [n, 9, n_geo]): the chord inputs of k2_forecast.chord_inputs and their
     geometry Jacobian; ``forward(bar, loc)`` -> (q [n, 4], t [n, 4], J [n, 4, 2, n_local + 2], have [n, 4]): the
     expected log PE and mean time per SiPM of each chord through ``bar`` and their derivatives in the chord inputs (and
-    the log attenuation and log speed tangents). ``log_threshold``: the rows' detection threshold in log PE, where the
-    points on a partly-inside strip concentrate (``ramp_points``).
+    the log attenuation and log speed tangents); a row whose log PE is at most ``Q_FLOOR`` (no light) is dropped,
+    whatever ``have`` says. ``log_threshold``: the rows' detection threshold in log PE, where the points on a
+    partly-inside strip concentrate (``ramp_points``).
 
     Returns a dict. Per (line, bar) pair of this call: ``line``, ``bar``, ``J`` [Q, 9, n_geo] (the pair's chord
     Jacobian: at a fixed offset the chord moves with theta as the line's own chord does), ``dcol`` [Q, 2] (the offset
@@ -401,6 +405,7 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
         Xa, r = X[qi, axis], np.abs(E[qi, axis])
         H = (pl["hw"] if axis == 0 else pl["hl"])[pg[qi]]
         q, t, jq, jt, hv = node_values(node, qi, D)
+        hv = hv & (q > Q_FLOOR)                                    # a centre without light has no row
         mass = ndtr((uc + 0.5 * h - Xa) / s) - ndtr((uc - 0.5 * h - Xa) / s)
         # partly-inside strips: beyond the kink |H - r| (moved inwards by the edge smoothing)
         k = np.abs(H - r)
@@ -446,6 +451,7 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
                    Jq=cat(jq[flat], (jq[R][:, None] + corr[:, :, None, :]).reshape(-1, 4, jq.shape[2])),
                    Jt=cat(jt[flat], np.repeat(jt[R], m, 0)),
                    have=cat(hv[flat], np.repeat(hv[R], m, 0)))
+        out["have"] &= out["q"] > Q_FLOOR                          # a ramp point scaled below the floor
         keep = (out["w"] > 0) & out["have"].any(1)                   # (before the near-end product)
         order = np.flatnonzero(keep)[np.argsort(out["pair"][keep], kind="stable")]
         return {k_: v[order] for k_, v in out.items()}, np.bincount(qi, mass, minlength=nQ)
@@ -479,7 +485,8 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
         mass = np.where(pnear, mB * mA, mass)
     # rows: (point, SiPM) with light, sorted by (pair, SiPM), pairs below min_weight dropped
     ok_pair = mass >= sm.min_weight
-    ip, isp = np.nonzero(pts["have"] & (pts["w"] > 0)[:, None] & ok_pair[pts["pair"]][:, None])
+    have = pts["have"] & (pts["q"] > Q_FLOOR)
+    ip, isp = np.nonzero(have & (pts["w"] > 0)[:, None] & ok_pair[pts["pair"]][:, None])
     key = 4 * pts["pair"][ip] + isp
     order = np.argsort(key, kind="stable")
     ip, isp = ip[order], isp[order]

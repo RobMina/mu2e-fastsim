@@ -92,7 +92,6 @@ def _synthetic_forward(se=0.0, dtype="float64", chunk=1 << 15):
     resp = lambda l_: _synthetic_response(l_, HALF_LENGTH, se)  # noqa: E731
     f = jax.jit(jax.vmap(resp))
     jf = jax.jit(jax.vmap(jax.jacfwd(resp)))
-    floor = float(np.log(np.finfo(dt).tiny)) + 1.0
 
     def forward(bars, loc):
         loc = np.asarray(loc, np.float64)
@@ -106,7 +105,7 @@ def _synthetic_forward(se=0.0, dtype="float64", chunk=1 << 15):
             v[i:i + m] = np.asarray(f(xj), np.float64)[:m]
             J[i:i + m] = np.asarray(jf(xj), np.float64)[:m]
         J = np.concatenate([J, np.zeros(J.shape[:3] + (2,))], -1)
-        have = np.isfinite(v[..., 0]) & (v[..., 0] > floor)
+        have = np.isfinite(v[..., 0])                    # as ChordForward: a chord without light floors at log tiny
         return v[..., 0], v[..., 1], J, have
     return forward
 
@@ -332,7 +331,7 @@ def _brute_information(lc, sigma, se, along, fwd, n_log, n_mid, chunk=1 << 15):
         if along:
             L[:, 2], L[:, 5] = ul_[sl] + El, ul_[sl] - El
         q, t, J, hv = fwd(np.zeros(len(L), np.int64), L)
-        ip, isp = np.nonzero(hv & (w_[sl] > 0)[:, None])
+        ip, isp = np.nonzero(hv & (q > SM.Q_FLOOR) & (w_[sl] > 0)[:, None])
         if not len(ip):
             continue
         order = np.argsort(isp, kind="stable")
@@ -387,11 +386,12 @@ FAR_LINES = {}
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 @pytest.mark.parametrize("se", [0.0, 0.5])
-@pytest.mark.parametrize("sigma", [24.0, 76.0])
+@pytest.mark.parametrize("sigma", [3.0, 24.0, 76.0])
 def test_far_rows_equal_the_brute_force_offset_average(geom, dtype, se, sigma):
     """Away from the bar ends the rows keep the line's along-bar position: the offset average is a 1D average across
     the bar of the exact rows at every offset (a bar the moved line misses gives no row), the partly-inside strips
-    included (there the edge information grows like 1 / x^2 down to the threshold)."""
+    included (there the edge information grows like 1 / x^2 down to the threshold). At sigma = 3 mm the window
+    clips the bar: the windowed cells and their tail cells."""
     if "l" not in FAR_LINES:
         FAR_LINES["l"] = _lines(geom, 10, seed=5, slope=0.25, end_frac=0.0, x_frac=0.5, min_slope=0.05)
 
@@ -399,6 +399,28 @@ def test_far_rows_equal_the_brute_force_offset_average(geom, dtype, se, sigma):
         assert not r["near"].any()
         return np.unique(keys // 4)
     _compare_with_brute(geom, FAR_LINES["l"], sigma, se, dtype, select, False, 2000, 400, 1e-2)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_rows_without_light_are_dropped(geom, dtype):
+    """A chord with no light (the forward floors log PE at log tiny of its dtype and still flags the row, as
+    ChordForward does) gives no row: in float64 its exp(-log PE) would overflow the censored row's variance."""
+    lines = _lines(geom, 10, seed=5, slope=0.25, end_frac=0.0, x_frac=0.5, min_slope=0.05)
+    p, d, chord_fn = _context(geom, lines, dtype)
+    sm = SM.Smear(3.0, edge_sigma_mm=0.5)
+    pl = SM.plan(p, d, geom, sm, ["EX"])["EX"]
+    base = _synthetic_forward(dtype=dtype)
+    dark = float(np.log(np.finfo(np.float64).tiny))
+
+    def forward(bars, loc):
+        q, t, J, hv = base(bars, loc)
+        q = q.copy()
+        q[::2] = dark                                       # every other chord without light, still flagged
+        return q, t, J, hv
+    r = _rows(pl, TH0, chord_fn, forward, sm)
+    assert len(r["q"]) > 0 and np.all(r["q"] > SM.Q_FLOOR)
+    _, Lam = _local(r)
+    assert np.all(np.isfinite(Lam))
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
