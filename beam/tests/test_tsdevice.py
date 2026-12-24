@@ -437,6 +437,32 @@ def test_field_reuse_changes_no_particle(monkeypatch, dtype, pool):
             np.testing.assert_array_equal(getattr(new, name), getattr(ref, name), err_msg=name)
 
 
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_vacuum_first_changes_no_particle(monkeypatch, dtype):
+    """TSDEV_VACUUM_FIRST: the step_mm step only on the lanes the vacuum trial rejects, through the bucket (0.5) and
+    mostly the every-lane branch (0.02), gives every TS state array of the every-lane run (non-uniform field, slab,
+    coverage edge)."""
+    monkeypatch.setattr(dev, "GATHER_FLOOR", 8)
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.1)
+    rng = np.random.default_rng(10)
+    n = 256
+    p = rng.normal(0, 15, (n, 3)) + np.array([0, 0, 80.0])
+    x = np.tile([-100.0, 0, 0], (n, 1))
+    runs = {}
+    for frac in (0.0, 0.5, 0.02):
+        monkeypatch.setattr(dev, "VACUUM_FIRST", frac)
+        with dev.precision_scope(dtype):
+            chunk = dev.make_ts_chunk(Bumpy(), Tube(slab=5.0), settings, chunk=16)
+            runs[frac] = _host(dev.transport_ts(chunk, Tube(slab=5.0), x, p, np.zeros(n), np.full(n, 13),
+                                                jax.random.PRNGKey(0), min_bucket=64))
+    ref = runs[0.0]
+    steps, path = np.asarray(ref.steps), np.asarray(ref.path)
+    assert np.any(path > 7.0 * steps + 1.0) and np.any(np.asarray(ref.mpath) > 0)   # vacuum steps and material steps
+    for frac in (0.5, 0.02):
+        for name in dev.TSState._fields:
+            np.testing.assert_array_equal(getattr(runs[frac], name), getattr(ref, name), err_msg=f"{frac} {name}")
+
+
 @pytest.mark.parametrize("x64", [True, False])
 def test_ds_gather_changes_no_particle(monkeypatch, x64):
     """The DS stage on the gathered DS-entering lanes (TSDEV_DS_GATHER=1) gives every lane the DS state of the run over

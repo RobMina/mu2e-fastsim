@@ -118,6 +118,10 @@ DEDX_FRACTION = float(os.environ.get("TSDEV_DEDX_FRACTION", 0.0))
 # makes that step evaluate every lane. The same point gives the same field, so per-lane results are unchanged.
 # Opt-in until measured on the production field (1 turns it on).
 FIELD_REUSE = os.environ.get("TSDEV_FIELD_REUSE", "0") == "1"
+# with the vacuum step on: the long vacuum trial runs first on every lane, and the step_mm step and its columns only on
+# the live lanes the trial rejects, gathered into a bucket of this fraction of the lanes when they fit (every lane
+# otherwise, so no lane waits); 0 (default) runs both on every lane. Per-lane arithmetic is that of the every-lane path.
+VACUUM_FIRST = float(os.environ.get("TSDEV_VACUUM_FIRST", 0.0))
 TS_CHUNK = int(os.environ.get("TSDEV_TS_CHUNK", 256))     # TS steps per resident chunk (refill and compaction between)
 # generic (non-tube) solids: the lanes whose chord box meets the box of any of them compute their interval lengths
 # in a gathered bucket of this fraction of the lanes (every lane when more are candidates); 0 computes every lane
@@ -399,9 +403,49 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
 
         # material caps: shorten the step until no lane is over a cap; lanes still over a cap after SHRINK_ROUNDS end
         # as `unconverged` and are counted
-        xn, un, ok = HJ.rk4(field, st.x, u, kq, h, b0, rel)        # increment when rel (float32)
-        cols = cols_of(st.x, xn)
-        if s.vacuum_step_mm > s.step_mm:
+        n_lanes = h.shape[0]
+        kv = min(n_lanes, max(gather_floor(), int(np.ceil(n_lanes * VACUUM_FIRST)))) if VACUUM_FIRST > 0 else n_lanes
+        if s.vacuum_step_mm > s.step_mm and kv < n_lanes:
+            # the vacuum trial first on every lane; the step_mm step and its columns only on the live lanes it
+            # rejects, gathered into a bucket of VACUUM_FIRST of the lanes when they fit (every lane otherwise). The
+            # acceptance reads only the step_mm length, and a non-live lane has h = hv = 0, so every lane gets the
+            # values of the path below
+            radius = pm / jnp.maximum(ehelix.K * jnp.linalg.norm(b0, axis=1), 1e-30)
+            hv = jnp.minimum(jnp.minimum(s.vacuum_step_mm, s.max_path_mm - st.path), decay_path)
+            if s.vacuum_turn_cap > 0:
+                hv = jnp.minimum(hv, s.vacuum_turn_cap * radius)
+            hv = jnp.minimum(hv, jnp.sqrt(8 * radius * s.vacuum_chord_mm))
+            hv = jnp.where(live, hv, 0.0)
+            xv, uv, okv = HJ.rk4(field, st.x, u, kq, hv, b0, rel)
+            colsv = cols_of(st.x, xv)
+            endv = st.x + xv if rel else xv
+            accept = live & okv & (hv > h) & (jnp.sum(colsv, axis=1) <= 0) & (endv[:, 2] < geom.z_end)
+            for f in (0.25, 0.5, 0.75):
+                accept = accept & geom.inside(_hermite(st.x, u, endv, uv, hv, f))
+            accept = accept & geom.inside(endv)
+            short = live & ~accept
+
+            def short_gathered(_):
+                idx = jnp.nonzero(short, size=kv, fill_value=n_lanes)[0]
+                j = jnp.minimum(idx, n_lanes - 1)
+                xs, us, oks = HJ.rk4(field, st.x[j], u[j], kq[j], h[j], b0[j], rel)
+                cs = cols_of(st.x[j], xs)
+                return (xv.at[idx].set(xs, mode="drop"), uv.at[idx].set(us, mode="drop"),
+                        okv.at[idx].set(oks, mode="drop"), colsv.at[idx].set(cs, mode="drop"))
+
+            def short_every(_):
+                xs, us, oks = HJ.rk4(field, st.x, u, kq, h, b0, rel)
+                pick_s = short[:, None]
+                return (jnp.where(pick_s, xs, xv), jnp.where(pick_s, us, uv), jnp.where(short, oks, okv),
+                        jnp.where(pick_s, cols_of(st.x, xs), colsv))
+
+            xn, un, ok, cols = lax.cond(jnp.sum(short) <= kv, short_gathered, short_every, None)
+            ok = ok | accept
+            h = jnp.where(accept, hv, h)
+        else:
+            xn, un, ok = HJ.rk4(field, st.x, u, kq, h, b0, rel)        # increment when rel (float32)
+            cols = cols_of(st.x, xn)
+        if s.vacuum_step_mm > s.step_mm and kv >= n_lanes:
             # vacuum step: the long trial replaces the step_mm step only when its chord crosses no material,
             # every quarter point of its Hermite arc and its end are inside the envelope, its field is covered, and
             # it does not reach the DS plane (crossings, material and walls keep the step_mm stepping)
@@ -422,7 +466,6 @@ def make_ts_step(field, geom, s, layout=Layout(), eloss_dtype=None):
             h, xn, un, ok = jnp.where(accept, hv, h), jnp.where(pick, xv, xn), jnp.where(pick, uv, un), ok | accept
             cols = jnp.where(pick, colsv, cols)
 
-        n_lanes = h.shape[0]
         kd = min(n_lanes, max(gather_floor(), int(np.ceil(n_lanes * DEDX_FRACTION)))) if DEDX_FRACTION > 0 else n_lanes
         if kd >= n_lanes or not M:
             dedx = dedx_all(pms, mass)
