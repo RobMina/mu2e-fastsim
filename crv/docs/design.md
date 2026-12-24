@@ -185,7 +185,8 @@ the crossings, the stack, the light and the time window.
 Poisson rule, the finder's slope search (`hepsimkernels.combos_jax`, the same decisions as the host) and cluster-PE
 cut, and the time window (candidates, slots, FEB slots, screening, the keyed samples and the window search,
 `hepsimkernels.coincidence_jax`). Per-cell sums and the per-track product follow NumPy's order
-(`hepsimkernels.device.sums.add_at_ordered`). P_miss stays float64 in both chain dtypes and is within 1e-12 of
+(`hepsimkernels.device.sums.add_at_ordered`; sums over the same cells share one call). Rows and tracks are padded
+in quarter-octave steps (at most 25 % padding; the result does not depend on it). P_miss stays float64 in both chain dtypes and is within 1e-12 of
 "numpy" per track: the Poisson tails, the Poisson-binomial recurrence and the device draws differ by float rounding
 only. The diagnostic finder options `finder_slope_test` "line" and `rect_finder` "most_lit", and a time window
 without track keys, stay on the host; so does a block with more than 1024 window candidates of one group on one
@@ -208,7 +209,9 @@ on the NumPy backend block i > 0 draws from the stream (seed, i), so a sample of
 key; on the device backend each replica draws from its own stream, keyed by muon index x R + replica, so blocks and
 device batches do not change it, and the replicas run sorted by their straight line's step count to the box exit, so
 the lanes of a device batch finish together: in a 2M-event bench about 1.5x (float32) to 1.7x (float64) faster on an
-A100). A replica
+A100). The device batch is 8192 replicas on an accelerator and 2048 on JAX's CPU backend (`below.device_batch`): on one
+CPU core the smaller batch built a cosmic sample's replicas about 1.5x faster with half the process memory; another
+batch changes the replicas by float rounding only. A replica
 point's request comes from measured kit jobs (the kit's `below_resources`: about 1.5 GB + 0.9 GB per 1,000 muons of a
 block + 25 MB per 1,000 muons of the sample, and up to 50 ms per muon cold, with 1.5x headroom; prisms twice the block
 term and time; a swap +0.5 GB, 1.5x the per-muon term for its copy of the rescored muons' replicas, and twice the

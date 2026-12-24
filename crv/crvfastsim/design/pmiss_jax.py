@@ -55,9 +55,19 @@ def supported(finder, timing):
     return None
 
 
-def _pow2(n, lo=1024):
+def _pad_size(n, lo=1024):
+    """Padded row count for n rows: the smallest of 2^k x (1, 1.25, 1.5, 1.75) that holds n (at least lo, a power of
+    two). Quarter-octave steps pad by at most 25 % (a power of two by up to 100 %) for four compiled shapes per
+    octave; the results do not depend on the padding."""
     n = max(int(n), lo)
-    return 1 << (n - 1).bit_length()
+    b = 1 << (n - 1).bit_length()
+    if b <= lo:
+        return b
+    h = b >> 1
+    for q in (5, 6, 7):
+        if (h >> 2) * q >= n:
+            return (h >> 2) * q
+    return b
 
 
 def _pdtr(kk, mu):
@@ -168,8 +178,7 @@ def _finder(a, gi, cell, gvalid, thr_g, k_g, gs, sector, M, nmax, grouped, fmode
         y = fy[r_]
         if weighted:
             w = jnp.maximum(pet, 1e-12)
-            sw = sums.add_at_ordered(jnp.zeros(NC), cell, w, valid)
-            sx = sums.add_at_ordered(jnp.zeros(NC), cell, w * fx, valid)
+            sw, sx = sums.add_at_ordered(jnp.zeros((NC, 2)), cell, jnp.stack([w, w * fx], 1), valid).T
             x = jnp.where(tri[r_], sx / jnp.where(has, sw, 1.0), x)
         if xcorr:
             x = x - xc[r_]
@@ -243,11 +252,11 @@ def _time_window(a, gi, cell, gvalid, mu, thr_g, k_g, gs, sector, M, nmax, group
         p_s, t_s, v_s = pe[:, sd], tt[:, sd], vv[:, sd]
         # chain candidates: one per (group, layer) cell with lit chain crossings, PE-weighted
         ch = valid & chain & (p_s > 0)
-        mu_c = sums.add_at_ordered(jnp.zeros(NC), cell, p_s, ch)
-        Tn = sums.add_at_ordered(jnp.zeros(NC), cell, p_s * t_s, ch)
         n_eff = jnp.maximum(p_s, jnp.maximum(thr_x, 1.0))
         jv = s0c ** 2 + cc ** 2 * v_s / n_eff + osd ** 2 / max(int(ns), 1)
-        Vn = sums.add_at_ordered(jnp.zeros(NC), cell, p_s ** 2 * jv, ch)
+        # one ordered sum for the three per-cell sums (same cells and rows: one sort and one set of passes)
+        mu_c, Tn, Vn = sums.add_at_ordered(jnp.zeros((NC, 3)), cell, jnp.stack([p_s, p_s * t_s, p_s ** 2 * jv], 1),
+                                           ch).T
         chc = jnp.zeros(NC, bool).at[jnp.where(ch, cell, NC)].set(True, mode="drop")
         mu_cs = jnp.where(chc, mu_c, 1.0)
         Tc = Tn / mu_cs
@@ -367,8 +376,8 @@ def p_miss(n_tracks, track, sector, layer, pe_sides, n_layers_sec, thr_sec, k_se
         if group.shape != (nsec,) or np.any(group[group] != group):
             raise ValueError("group must map every sector to a representative sector of its group")
     layer = np.asarray(layer, np.int64)
-    M = _pow2(m)
-    NT = _pow2(n_tracks + 1, 1024)
+    M = _pad_size(m)
+    NT = _pad_size(n_tracks + 1)
 
     def pad(x, fill=0, dtype=None):
         x = np.asarray(x) if dtype is None else np.asarray(x, dtype)

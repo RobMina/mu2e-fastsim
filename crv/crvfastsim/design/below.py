@@ -251,7 +251,15 @@ def transport_replicas(rng, bw, o, d, p, lo, hi, step=500.0, max_iter=400):
 # device backend: hep-simkernels transport_jax.StepTransport on the BelowWorld's pieces
 
 BACKENDS = ("auto", "numpy", "jax")
-DEVICE_BATCH = 8192   # replicas per device batch (memory and speed only: each replica draws from its own stream)
+DEVICE_BATCH = 8192       # replicas per device batch on an accelerator (memory and speed only: each replica draws
+DEVICE_BATCH_CPU = 2048   # from its own stream); on the CPU backend, where a cosmic chain's below stage ran 32 %
+                          # faster at 2048 than at 8192 on one core and its process peaked at half the memory
+
+
+def device_batch():
+    """The default device batch of the replica transport: DEVICE_BATCH_CPU on JAX's CPU backend, else DEVICE_BATCH."""
+    import jax
+    return DEVICE_BATCH_CPU if jax.default_backend() == "cpu" else DEVICE_BATCH
 
 
 def replica_backend(backend, tubes=False):
@@ -270,12 +278,15 @@ def replica_backend(backend, tubes=False):
     return backend
 
 
-def device_transport(bw, lo, hi, step=500.0, batch_size=DEVICE_BATCH, reuse=True):
+def device_transport(bw, lo, hi, step=500.0, batch_size=None, reuse=True):
     """hep-simkernels StepTransport of a BelowWorld's pieces to the box [lo, hi], drawing slab slices with this
     package's fast Urban sampler (eloss_transport_jax). The tube / polycone shells have no device column: fails closed.
     The same instance again for the same world object and arguments: its compiled programs are then reused, where a
     fresh instance compiles them again or reads them back from the persistent compile cache (seconds each). reuse
-    False: a fresh instance, not kept (a world built for one call, such as a CutWorld)."""
+    False: a fresh instance, not kept (a world built for one call, such as a CutWorld). batch_size None: device_batch().
+    The batch changes memory and speed, and the replicas only by float rounding (float32 more than float64)."""
+    if batch_size is None:
+        batch_size = device_batch()
     if bw.tubes:
         raise NotImplementedError("below backend jax: the tube / polycone shells (BelowConfig.tubes) have no device "
                                   "column yet; use backend numpy")
