@@ -99,11 +99,14 @@ def resolve_materials(gdml, names):
 
 
 def _range_table(mat):
-    """(T [MeV], CSDA range [mm]) of a muon in `mat`: the stock range table (hep-simkernels transport.range_table
-    through crvfastsim.transport._range_loss, Bethe from 15 MeV/c with the residual range below it)."""
-    from .. import transport as TR
-    TR._range_loss(mat, np.array([100.0]), np.array([0.0]))
-    return TR._RANGE_TABLES[getattr(mat, "name", id(mat))]
+    """(T [MeV], CSDA range [mm]) of a muon in `mat`: the stock range table (hep-simkernels transport.range_table,
+    Bethe from 15 MeV/c with the residual range below it), with the muon dE/dx corrections (charge-blind) only when
+    muon_corrections is on, as the stock absorber range-out (crvfastsim.transport._range)."""
+    from mu2efastsim import muon_corrections as MUC, transport as core_tr
+    if not MUC.flag():
+        return core_tr.range_table(mat)
+    MUC.require(core_tr.range_table, "the design range tables")
+    return core_tr.range_table(mat, corrections=True)
 
 
 _WORLDS = []          # recent BelowWorlds by below_world's key: the GDML walk takes seconds (most recent last)
@@ -186,9 +189,11 @@ class BelowWorld:
 
     def range_mm(self, m, p):
         """CSDA range [mm] in material m of a muon of momentum p [MeV/c]."""
-        if m not in self._range:
-            self._range[m] = _range_table(self.material[m])
-        tg, rg = self._range[m]
+        from mu2efastsim import muon_corrections as MUC
+        k = (m, bool(MUC.flag()))   # the table follows the switch (_range_table)
+        if k not in self._range:
+            self._range[k] = _range_table(self.material[m])
+        tg, rg = self._range[k]
         p = np.asarray(p, np.float64)
         return np.interp(np.sqrt(p ** 2 + eloss.MMU ** 2) - eloss.MMU, tg, rg)
 
@@ -237,9 +242,9 @@ def transport_replicas(rng, bw, o, d, p, lo, hi, step=500.0, max_iter=400):
 
     Returns segments (replica [s], start [s, 3], direction [s, 3], length [s], |p| at start [s], path offset [s]) in
     order per replica, and per replica: path length travelled, |p| at the end, stopped (ranged out inside the box)."""
-    from mu2efastsim import transport as core_tr
+    from mu2efastsim import muon_corrections as MUC, transport as core_tr
     return core_tr.step_transport(rng, lambda o_, d_, t_: bw.column(o_, d_, t_, moments=True), bw.material, o, d, p,
-                                  lo, hi, step=step, max_iter=max_iter)
+                                  lo, hi, step=step, max_iter=max_iter, corrections=MUC.flag())
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -274,15 +279,15 @@ def device_transport(bw, lo, hi, step=500.0, batch_size=DEVICE_BATCH, reuse=True
     if bw.tubes:
         raise NotImplementedError("below backend jax: the tube / polycone shells (BelowConfig.tubes) have no device "
                                   "column yet; use backend numpy")
-    from mu2efastsim import transport_jax as HT
+    from mu2efastsim import muon_corrections as MUC, transport_jax as HT
     from .. import eloss_transport_jax as sampling
     def make():
         return HT.StepTransport(bw.pieces, bw.material, lo, hi, step=step, batch_size=batch_size,
-                                sampler=sampling.sample_loss)
+                                sampler=sampling.sample_loss, corrections=MUC.flag())
     if not reuse:
         return make()
     key = (id(bw), tuple(np.asarray(lo, float).tolist()), tuple(np.asarray(hi, float).tolist()), float(step),
-           int(batch_size))
+           int(batch_size), bool(MUC.flag()))
     # the entry holds the world, so its id is not reused while the entry lives
     return _recent(_TRANSPORTS, key, lambda: (bw, make()))[1]
 
