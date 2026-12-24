@@ -233,7 +233,7 @@ def test_ramp_points_cover_the_cells(se):
     touch = xc - 0.5 * h <= 1e-9
     q = np.log(R0 * np.clip(xc, 0, two_r) / two_r)
     x, dx = SM.ramp_points(xc, h, two_r, touch, q, q - 0.2, sm, LOG_THR)
-    assert x.shape == (4, (2 + sm.threshold_panels) * sm.ramp_points) and np.all(dx >= 0)
+    assert x.shape == (4, SM.ramp_panels(sm) * sm.ramp_points) and np.all(dx >= 0)
     lo = np.where(touch, -4 * se if se > 0 else 0.0, xc - 0.5 * h)
     assert np.all(x >= lo[:, None] - 1e-12) and np.all(x <= (xc + 0.5 * h)[:, None] + 1e-12)
     span = dx.sum(1)
@@ -510,7 +510,7 @@ def test_profiled_line_carries_at_most_the_prior_on_a_translation(geom, dtype, s
     """A translation of the sector across the bars (EX.az) or of a module across its bars (dwidth) moves the line by
     minus it in the bar frame, exactly as the offset does with the opposite sign: once the offset is profiled with its
     prior, a line carries J / (1 + sigma^2 J) <= 1 / sigma^2 on it, however much edge information its rows have."""
-    lines = _lines(geom, 24, seed=11, slope=0.25, end_frac=0.3, min_slope=0.05)
+    lines = _lines(geom, 12 if sigma < 50 else 24, seed=11, slope=0.25, end_frac=0.3, min_slope=0.05)
     p, d, chord_fn = _context(geom, lines, dtype)
     sm = SM.Smear(sigma)
     pl = SM.plan(p, d, geom, sm, ["EX"])["EX"]

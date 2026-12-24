@@ -24,10 +24,10 @@ its end faces), shifted by the chord's half-extent r, so that each cell sees a s
 inside, partly inside, outside; a cell outside has no row). A cell fully inside takes its centre with the exact
 Gaussian mass of the cell. On a partly-inside strip (width 2 r at each face) the chord's inside length, and so its PE,
 is linear in the position and vanishes at the shifted face: there the response at the cell centre is carried to
-Gauss-Legendre points in log(distance to the shifted face) (panels of ``ramp_points`` per cell, the threshold
-crossings split into ``threshold_panels``; no extra forward evaluation; the points keep the centre's time and time
-derivatives, a shift of about r / c), since a chord clipping the edge measures its position to about its own inside
-length and the information grows like 1 / x^2 down to the detection threshold. Averaged over the offset,
+Gauss-Legendre points in log(distance to the shifted face) (panels of ``ramp_points`` per cell around the threshold
+crossings and, with smoothed edges, the saturation; no extra forward evaluation; the points keep the centre's time
+and time derivatives, a shift of about r / c), since a chord clipping the edge measures its position to about its own
+inside length and the information grows like 1 / x^2 down to the detection threshold. Averaged over the offset,
 the edge information of a line is then about 1 / r and grows like log(1 / smallest slope) over a sample, so the
 edges get a floor on their sharpness (user decision 2026-12-23): ``edge_sigma_mm`` (default 0.5 mm) smooths each
 bar's edges with an independent Gaussian of that width (multiple scattering, the coat, the bar's own edge quality), the
@@ -77,15 +77,14 @@ class Smear:
     edge_sigma_mm: float = 0.5    # Gaussian width of each bar's edges, independent per bar (floor on their
     #                               sharpness; user decision 2026-12-23); 0 = exact geometry
     ramp_points: int = 12         # Gauss-Legendre points per panel of a partly-inside strip
-    threshold_panels: int = 1     # panels over the SiPMs' threshold crossings (2 more per cell: below and above)
 
     def __post_init__(self):
         if not self.sigma_mm > 0:
             raise ValueError("sigma_mm must be positive")
         if not self.edge_sigma_mm >= 0:
             raise ValueError("edge_sigma_mm must be >= 0")
-        if self.ramp_points < 1 or self.threshold_panels < 1:
-            raise ValueError("ramp_points and threshold_panels must be >= 1")
+        if self.ramp_points < 1:
+            raise ValueError("ramp_points must be >= 1")
 
 
 def _cells(breaks, h, ramp=(), max_ramp=4, h_max=np.inf):
@@ -281,10 +280,12 @@ def ramp_points(xc, h, two_r, touch, q_max, q_min, sm, log_threshold=None):
     of the cell centre's SiPMs. The information of a chord clipping the edge peaks where its PE crosses the threshold
     (``log_threshold``; it falls like 1 / x^2 above and with the detection probability below), so the points come in
     panels of ``ramp_points`` each: below the brightest SiPM's threshold crossing less 4 e-folds of PE, up to the
-    dimmest one's plus 2 (``threshold_panels`` equal panels in z; one is converged to 1e-4 of the information against
-    32 points on 8 panels), and above. A touching cell starts 10 e-folds
+    dimmest one's plus 2, and above (converged to 1e-4 of the information against 32 points on 8 threshold panels).
+    With smoothed edges the overlap saturates over 2 r +- 4 edge sigmas (the inner end's smoothed face, a bump of the
+    inner-end information one edge sigma wide, inside the strip's last cell): two more breaks there
+    (``ramp_panels``). A touching cell starts 10 e-folds
     below the brightest SiPM's threshold crossing (exact edges; 1e-12 of the cell without a threshold) or at x = -4 edge
-    sigmas (smoothed edges). Returns the points x [n, (2 + threshold_panels) m] and their measure dx (Gauss-Legendre
+    sigmas (smoothed edges). Returns the points x [n, ramp_panels(sm) m] and their measure dx (Gauss-Legendre
     weights times the Jacobian; the Gaussian density is the caller's)."""
     from numpy.polynomial.legendre import leggauss
     gx, gw = leggauss(sm.ramp_points)
@@ -312,15 +313,24 @@ def ramp_points(xc, h, two_r, touch, q_max, q_min, sm, log_threshold=None):
         b2 = np.where(np.isfinite(x_dim), np.log(x_dim * np.exp(2.0) + s0), zl)
     b1 = np.clip(np.nan_to_num(b1, nan=-np.inf), zl, zh)
     b2 = np.clip(np.nan_to_num(b2, nan=-np.inf), b1, zh)
+    breaks = [b1, b2]
+    if se > 0:                                                   # the smoothed saturation at 2 r
+        breaks += [np.clip(np.log(two_r + d + s0), zl, zh) for d in (-4.0 * se, 4.0 * se)]
+    edges = np.concatenate([zl[:, None], np.sort(np.stack(breaks, 1), 1), zh[:, None]], 1)
     z, wz = [], []
-    f = np.linspace(0.0, 1.0, sm.threshold_panels + 1)
-    mids = [(b1 + (b2 - b1) * f0, b1 + (b2 - b1) * f1) for f0, f1 in zip(f[:-1], f[1:])]
-    for a_, b_ in [(zl, b1)] + mids + [(b2, zh)]:
+    for j in range(edges.shape[1] - 1):
+        a_, b_ = edges[:, j], edges[:, j + 1]
         z.append(0.5 * (a_ + b_)[:, None] + 0.5 * (b_ - a_)[:, None] * gx[None])
         wz.append(0.5 * (b_ - a_)[:, None] * gw[None])
     z, wz = np.concatenate(z, 1), np.concatenate(wz, 1)
     x = np.exp(z) - s0
     return x, wz * (x + s0)
+
+
+def ramp_panels(sm):
+    """Panels per ramp cell (``ramp_points``): below, across and above the threshold crossings; with smoothed edges also
+    across and above the saturation."""
+    return 5 if sm.edge_sigma_mm > 0 else 3
 
 
 def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=None):
