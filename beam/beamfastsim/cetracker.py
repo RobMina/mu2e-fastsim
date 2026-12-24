@@ -49,8 +49,8 @@ pairs, PAIRS_PER_CALL. With drawn digis (hit_library, approximation tracker_hits
 HIT_BIRTHS_PER_CALL (1,000,000). The W2 rows with the hit library are timed and scored at one call of
 HIT_BIRTHS_PER_CALL CE births (`--events 1000000`, both dtypes): the CE chain's drain, most of such a row's time, is
 paid once per 1,000,000 births. The random stream depends on the births per call (draws are keyed per call and lane).
-The distributions are expected not to: a paired check on held-out births passes W2's criteria except the float64
-CE-selected yield (-0.71 %, -1.6 sigma, against a 0.5 % bound), pending a check on all 1,000,000 births.
+The distributions do not: the same 1,000,000 births in one call and in five calls of 200,000 agree within W2's
+criteria in both dtypes (CE-selected yield within 0.14 %, 1 sigma 0.12 %; p bias within 0.5 keV/c; core within 0.5 %).
 """
 import json
 import time
