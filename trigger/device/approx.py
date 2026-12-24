@@ -20,6 +20,9 @@ is traced, so they are set before the first compile (bench.step keywords, run de
   "exact" (the smallest MinNHits of the time-cluster producers: such an event has no time cluster, so the same
   decisions; only when every path is a tpr / apr / disabled one) or a digi count ("16" ... "128", above the exact
   bound: events that would pass are rejected).
+- x64: X64 here, read when the chain is built (Chain x64=; run decide; the bench's TRIGGER_DEVICE_X64, which must
+  agree with the level): the float64 chain with x64 on in every stage ("all", stock) or traced as the float32 chain
+  with the response draws as the float64 chain's in 32-bit arithmetic ("paths"; float64 one-call path only).
 """
 from __future__ import annotations
 
@@ -29,10 +32,11 @@ from . import helix, mva, timecluster
 
 LEVELS = {"tc_median": ("p2", "exact"), "mva": ("stock", "fast", "tf32", "bf16"), "strict_float": ("f64", "f32"),
           "tc_slots": ("64x16", "32x12", "16x8"), "tc_loops": ("stock", "bulk", "once"), "tc_sums": ("stock", "tree"),
-          "early_reject": ("off", "exact", "16", "24", "32", "48", "64", "96", "128")}
+          "early_reject": ("off", "exact", "16", "24", "32", "48", "64", "96", "128"), "x64": ("all", "paths")}
 DEFAULTS = {"tc_median": "p2", "mva": "stock", "strict_float": "f64", "tc_slots": "64x16", "tc_loops": "stock",
-            "tc_sums": "stock", "early_reject": "off"}
+            "tc_sums": "stock", "early_reject": "off", "x64": "all"}
 EARLY_REJECT = "off"
+X64 = "all"
 
 
 def current():
@@ -40,7 +44,7 @@ def current():
     return {"tc_median": timecluster.MEDIAN, "mva": mva.LEVEL,
             "strict_float": "f32" if timecluster.F64 == jnp.float32 else "f64",
             "tc_slots": f"{timecluster.NCAND}x{timecluster.NPEAK}", "tc_loops": timecluster.LOOPS,
-            "tc_sums": timecluster.SUMS, "early_reject": EARLY_REJECT}
+            "tc_sums": timecluster.SUMS, "early_reject": EARLY_REJECT, "x64": X64}
 
 
 def check(levels):
@@ -69,6 +73,8 @@ def apply(**levels):
         timecluster.LOOPS = levels["tc_loops"]
     if "tc_sums" in levels:
         timecluster.SUMS = levels["tc_sums"]
+    global EARLY_REJECT, X64
     if "early_reject" in levels:
-        global EARLY_REJECT
         EARLY_REJECT = levels["early_reject"]
+    if "x64" in levels:
+        X64 = levels["x64"]

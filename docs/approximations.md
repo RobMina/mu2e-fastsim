@@ -76,6 +76,7 @@ Where each workflow writes it:
 | W8 | `trigger.device.run decide`: the decide JSON |
 | W9 | `crvfastsim.design evaluate`: the metrics JSON (`approximations`) |
 | W10 | not yet: the chain has no command; `cosmicfastsim.weights.run_muon(scheme=)` takes the level |
+| W11 | not yet: no switchable approximation (stages S0-S3a have fixed ones only) |
 
 Every workflow also writes the entry to the timer report.
 
@@ -90,7 +91,7 @@ python3 -m mu2efastsim.approximations crvfastsim --record W5 --approx-preset fid
 The table is generated from the declarations; a test keeps it in sync. To regenerate it:
 
 ```bash
-python3 -m mu2efastsim.approximations beamfastsim crvfastsim crvfastsim.design calofastsim mixing trigger cosmicfastsim
+python3 -m mu2efastsim.approximations beamfastsim crvfastsim crvfastsim.design calofastsim mixing trigger cosmicfastsim stopperfastsim
 ```
 
 The alternative column says what gives the stock result. For an approximation with no switch, it gives the stock
@@ -122,6 +123,13 @@ behaviour and any stock-art route outside the chain's levels:
 | W10 | `stagec_no_em_recoil` (no switch) | always on | - | no level | stage C keeps the muon direction after muIoni, muBrems and muPairProd (only the energy transfer), as the reference weights.run_muon | - |
 | W10 | `stagec_forced_on_host` (no switch) | always on | - | no level | the forced scheme (W2) runs in weights.run_muon only; the device has split and analog | - |
 | W10 | `stagec_round_solids` (no switch) | always on | - | no level | stage-C geometry: round solids as equal-area n-gons (dsgeometry chord_tol or ngon), cone, polyhedra, torus and sphere solids not yet built (listed by the dsgeometry summary) | - |
+| W11 | `stopper_air_above` (no switch) | always on | - | no level | between the stage-C plane above the straws and the stopper the muon crosses air only (mean loss): tracker or support material a shallow muon meets before the stopper is not counted, and a stopper reaching above that plane is refused | - |
+| W11 | `stopper_layers` (no switch) | always on | - | no level | the stopper is the boxes of its spec, one uniform material per layer: wraps, fasteners, spacers and supports not listed in the spec are air | - |
+| W11 | `stopper_range_out` (no switch) | always on | - | no level | muon range-out in the stopper: hepsimkernels.transport.step_transport (straggled slab loss, CSDA range with range straggling near the end, Highland kinks per step); the stop point is placed at the straggled range past the material's mean entry in the step, and one that falls in an air gap moves back along the track to the box it left (at most 5 mm; the rest are counted as stopped_air and dropped) | - |
+| W11 | `muon_at_rest` (no switch) | always on | - | no level | hepsimkernels.mustop as Geant4 11.3.2 (G4MuonDecayChannel; G4MuonMinusCapture with G4MuonMinusBoundDecay, G4EmCaptureCascade's K level and G4ElementSelector): no cascade X-rays or Auger electrons, no neutrinos, no nuclear-capture products; nuclear mass A u in the bound-decay rate | - |
+| W11 | `stop_time` (no switch) | always on | - | no level | the stop time is the generated time plus the flight time to the stage-C plane integrated over the world bands, plus the path from the plane to the stop at the muon's speed at the plane (the slow last centimetres, under a nanosecond, are not resolved) | - |
+| W11 | `electron_deltas_local` (no switch) | always on | - | no level | S3a: Moller and Bhabha deltas above the cut are not transported: each one's energy is deposited in the stopper piece (or the air) where it is made | - |
+| W11 | `electron_photons_listed` (no switch) | always on | - | no level | S3a: bremsstrahlung and annihilation photons are listed (energy, position, direction), not transported: no Compton or pair deposits in the stopper | - |
 | W2-W4 | `ce_transport`: CE chain, start state to the tracker entry plane: transported (default: cechain_jax, eslab foils, absorbers and field maps), or drawn from two transfer libraries of the default chain's training transports (beamfastsim.entrylib: start -> target-envelope exit -> tracker plane, nearest donors in target-local keys, entrance azimuth folded by the axial symmetry, sin(theta) scaled by the query's over the donor's at each stage's start, far stage-2 draws continuing the stage-1 donor's own path); everything after the plane unchanged. No library is shipped yet: the level takes DeviceChain(entry_library=(target.npz, downstream.npz)) | transported, library | transported | transported | none: Geant4 transport through the target, absorbers and DS; the transported chain is the closer model (the libraries are built from it) | DeviceChain(entry_library=); bench entry cetracker:bench_run with chain kwargs (not the cetracker CLI) |
 | W2-W4 | `calo_albedo`: tracker returns from the calorimeter (backscatter): sampled from a Geant4-built library, or none; the NumPy tracker has no albedo | library, none | none | library | none: Geant4 transport through the calorimeter; no stock path in the chain (the library is built from it) | cetracker --albedo (device tracker); DeviceChain(albedo=) |
 | W2-W4 | `straw_wall`: straw wall material: counted only on chords that cross the gas (default), or the complete outer-minus-gas wall with wall-only chords | gas_chords, complete | gas_chords | complete | none: Geant4 straw walls; the complete wall is the closer model | cetracker --complete-outer-wall; DeviceChain(complete_outer_wall=) |
@@ -165,6 +173,7 @@ behaviour and any stock-art route outside the chain's levels:
 | W8 | `tc_loops`: time clusters: the prefilter, refinement and recovery loops, one hit removed or added per iteration with the cluster updated in between (stock), every offending hit at once per iteration until none is left (bulk), or one bulk iteration each (once) | stock, bulk, once | once | stock | exact port: TimeClusterFinder::refineCluster / recoverHits (the stock level) | trigger.device.timecluster.LOOPS; bench step(tc_loops=); run decide --approx tc_loops=bulk |
 | W8 | `tc_sums`: time clusters: clusterMean's weighted sums of the members' times and positions as float sums in hit order (stock) or as one reduction each (tree; the rounding of the sums changes) | stock, tree | tree | stock | exact port: TimeClusterFinder::clusterMean (the stock level) | trigger.device.timecluster.SUMS; bench step(tc_sums=) |
 | W8 | `early_reject`: events with fewer StrawDigis than a bound get every path false without the chain: off (stock), exact (the smallest time-cluster MinNHits: no such event has a time cluster, the same decisions; tpr / apr menus only) or a digi count above it (16 to 128: events that would pass are lost) | off, exact, 16, 24, 32, 48, 64, 96, 128 | off | off | exact port: every event through the trigger paths (off) | trigger.device.approx.EARLY_REJECT (bench only); bench step(early_reject=) |
+| W8 | `x64`: float64 chain: x64 on in every stage (all) or the chain traced as the float32 chain with the response draws as the float64 chain's in 32-bit arithmetic (paths; float64 one-call path only): the stages' float results are float32 values and the helix cuts read them, so equal decisions are measured, not guaranteed: the same decisions on the development dumps (0 of 975,000) at the float32 chain's rate | all, paths | all | all | exact port: the float64 chain with x64 on in every stage (the all level) | trigger.device.approx.X64 (Chain x64=); bench step(x64=) with TRIGGER_DEVICE_X64; run decide --approx x64=paths |
 | W8 | `compact_helix_fit` (no switch) | always on | - | no level | compact device helix fit in place of RobustHelixFinder/AgnosticHelixFinder; stock trigger replay on the same digis (trigger/replay.py --straw-digi-tag, trigger/hybrid pairing) | - |
 | W8 | `kalseed_response` (no switch) | always on | - | no level | KalSeedFilter as cuts plus a per-path pass probability, per process (decide --response ce, dio, rpc, none or a file; default ce): the shipped binned response, rows in time-cluster hits and helix momentum (CE/DIO: the apr helix paths; RPC: every tpr/apr track and helix path), scalar factors from CE for the other paths; none: probability 1; stock trigger replay on the same digis (trigger/replay.py --straw-digi-tag, trigger/hybrid pairing) | - |
 | W8 | `tracker_path_subset` (no switch) | always on | - | no level | 20 single-helix tracker paths of 52 on the device; the replay runs all 52 | - |
@@ -339,8 +348,8 @@ behaviour and any stock-art route outside the chain's levels:
   - `early_reject` exact is refused on the replay menu (its cst, digi, lumi and disabled path families can pass
     events with no time cluster). On the development dumps 95.6 % of events have a valid time cluster, so a bound
     could skip at most 4.4 % of the events: at most x1.05, and the numeric levels lose passing events.
-  - The float64 chain's `TRIGGER_DEVICE_X64=paths` (bench; `Chain(x64="paths")`) is an approximation without a
-    level in the table yet (the bench report does not record it): the chain is traced as the float32 chain and the
+  - `x64` paths (float64 chain; `Chain(x64="paths")`, run decide `--approx x64=paths`, the bench's
+    `TRIGGER_DEVICE_X64=paths` together with `--approx x64=paths`): the chain is traced as the float32 chain and the
     response layer draws as the float64 chain does, in 32-bit arithmetic. Its float stage results are float32 values
     (helix outputs about 1e-4 relative) and the helix cuts read them, so equal decisions are measured, not
     guaranteed: on the development dumps its decisions and its integer and boolean stage results equal the default
