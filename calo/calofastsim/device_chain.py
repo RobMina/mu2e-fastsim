@@ -439,10 +439,11 @@ def gather_steps(lib: DeviceLibrary, q, donor, slot, n_steps):
     rel = a["step_relative_position"][src]
     dframe = a["donor_frame"][d[row]]
     delta = jnp.einsum("nij,nj->ni", dframe, rel, precision=_physics(dframe, rel))
-    s = slot[row]
-    target_xy = q["position"][row, :2] - a["origin"][s, :2]
-    angle = jnp.arctan2(target_xy[:, 1], target_xy[:, 0]) - a["donor_angle"][d[row]]
-    c, sn = jnp.cos(angle), jnp.sin(angle)
+    # the turn to the query azimuth depends only on the query row: computed per row, then gathered per step (the same
+    # numbers as per step, without an arctan2, cos and sin per step)
+    target_xy = q["position"][:, :2] - a["origin"][slot, :2]
+    angle = jnp.arctan2(target_xy[:, 1], target_xy[:, 0]) - a["donor_angle"][d]
+    c, sn = jnp.cos(angle)[row], jnp.sin(angle)[row]
     x, y = delta[:, 0], delta[:, 1]
     delta = jnp.stack([c * x - sn * y, sn * x + c * y, delta[:, 2]], axis=1)
     steps = dict(valid=valid, row=row, donor=d[row], angle_c=c, angle_s=sn, source=a["step_source"][src],
