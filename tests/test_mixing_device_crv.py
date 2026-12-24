@@ -33,10 +33,12 @@ def x64():
 
 @pytest.fixture
 def fresh_jax():
-    """Release JAX's in-memory caches (traces, lowerings, compiled programs) of the earlier tests before a test that
-    compiles many large ones: a mitigation (cause unconfirmed, suspected compile load) for the per-PR tier of this file
-    aborting in one process inside the XLA CPU compiler at that test on a 4-core, 16 GB node (not on the GitHub
-    runners). The test's results do not depend on these caches."""
+    """Release the compiled programs of the earlier tests (JAX's in-memory caches and this file's jitted methods,
+    which keep their models alive) before a test that compiles many large ones: a mitigation (cause unconfirmed,
+    suspected compile load) for the per-PR tier of this file aborting in one process inside the XLA CPU compiler
+    at these tests on a 4-core, 16 GB node (not on the GitHub runners). The tests' results do not depend on these
+    caches."""
+    _JITTED.clear()
     jax.clear_caches()
     gc.collect()
 
@@ -864,7 +866,7 @@ def test_substep_blocks_flag_overflow(setup):
     assert errors["crv_substeps"]
 
 
-def test_stable_binomial_substep_blocks_match_shared_buffers(setup):
+def test_stable_binomial_substep_blocks_match_shared_buffers(setup, fresh_jax):
     """binomial "stable": per-block substep and arrival buffers sized to the demand give the same charges, digis,
     pulses and clusters as the shared buffers (the stable draws do not depend on the buffer size); the stable stream
     differs from the default one."""
