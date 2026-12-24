@@ -1015,11 +1015,11 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
                   coincidence=coincidence,
                   **{name: np.asarray(getattr(cond, name)[:nchan]) for name in ("pedestal", "pulsearea", "pulseheight", "timeoffset")})
     if options["sipm_model"] == "expected":   # live fractions of the photon-map draw (lrint: bin or bin + 1) and of the
-        w = (pmap / pmap.sum()).ravel()          # thermal draw (uniform over n_pixels_x x n_pixels_y)
-        bx, by = np.divmod(np.arange(w.size), pmap.shape[1])
+        pw = (pmap / pmap.sum()).ravel()         # thermal draw (uniform over n_pixels_x x n_pixels_y)
+        bx, by = np.divmod(np.arange(pw.size), pmap.shape[1])
         on = np.mean([~dead[(bx + hx) * SI.NPIX + by + hy] for hx in (0, 1) for hy in (0, 1)], axis=0)
         gx, gy = np.meshgrid(np.arange(s.n_pixels_x), np.arange(s.n_pixels_y), indexing="ij")
-        assets["sipm_live"] = np.array([float(w @ on), float(np.mean(~dead[gx * SI.NPIX + gy]))])
+        assets["sipm_live"] = np.array([float(pw @ on), float(np.mean(~dead[gx * SI.NPIX + gy]))])
     assets = jax.tree_util.tree_map(lambda x: np.array(x, copy=True), assets)
     for leaf in jax.tree_util.tree_leaves(assets):
         leaf.setflags(write=False)
