@@ -34,8 +34,9 @@ name: tests
 # and three for beam (.github/ci_shard.py: every test file runs in exactly one shard, balanced by
 # .github/ci_shard_weights.json), each shard with its own compilation cache; the --runslow tier has its own weights.
 # In the --runslow tier beam's three heaviest device test files (test_ptgt_chain_jax.py, test_tsdevice.py,
-# test_cechain_jax.py) each get a runner of their own (per PR two of them may share one: with test_tsdevice.py and
-# test_ptgt_chain_jax.py in one shard, a cold run peaked at 6.4 and 6.6 GB of the 16 in the two shards), and its
+# test_cechain_jax.py) each get a runner of their own (the per-PR weights currently separate them too, but per PR two
+# may share one: with test_tsdevice.py and test_ptgt_chain_jax.py in one of two shards, a cold run peaked at 6.4 and
+# 6.6 GB of the 16), and its
 # --runslow shards run two pytest workers (matrix "workers_slow"; four elsewhere): with four, one beam shard of the
 # --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped, workers at 6.6/4.6/2.1/2.0 GB) and the runner
 # was shut down. With two shards and two workers, the shard holding test_tsdevice.py and test_cechain_jax.py peaked
