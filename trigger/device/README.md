@@ -713,7 +713,8 @@ On a CPU backend (one core per process, as a grid slot) both use small batches a
 `TRIGGER_DEVICE_COMPACT=0|1`, or `decide --batch`, `--hmin`, `--no-compact`). The bench's default blocks are tiered on
 every backend (`TRIGGER_DEVICE_BLOCKS`, see `bench.py`), which run the one-call path, so on a CPU the bench uses the
 compact path only with `TRIGGER_DEVICE_BLOCKS=fixed` or `TRIGGER_DEVICE_COMPACT=1` (one CPU core, float32: tiered
-one-call 713.1 events/s against fixed compact 388.6, the same decisions on 3 x 13,000 events). The compact path
+one-call 713.1 events/s against fixed compact 388.6, the same decisions on 3 x 13,000 events); `run.py decide` keeps
+the compact path and fixed batches on a CPU. The compact path
 refines time clusters and fits helices only on the occupied (event, cluster) pairs (about a quarter of the
 `NTC` slots), in per-producer device calls with a host read of the counts between them; pair capacities are 1/4, 1/2 or
 all of the batch's cluster slots, and the bench compiles them all in its first pass (setup), so later passes compile

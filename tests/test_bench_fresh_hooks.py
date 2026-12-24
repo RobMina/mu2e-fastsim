@@ -216,6 +216,39 @@ def test_trigger_hit_order_gives_the_input_order_results(monkeypatch):
         np.testing.assert_array_equal(out["hits"][k], out["input"][k])
 
 
+def test_trigger_chain_compact_default_follows_the_blocks(monkeypatch, tmp_path):
+    """The bench chain's compact path: off with tiered blocks (the default on every backend), on a CPU only with fixed
+    blocks (TRIGGER_DEVICE_BLOCKS=fixed, the input order, or TRIGGER_DEVICE_COMPACT=1); never on a GPU by default."""
+    from trigger.device import bench, chain as chainmod, menu, response, run
+    seen = []
+    monkeypatch.setattr(menu, "parse_fcl", lambda text: "cfg")
+    monkeypatch.setattr(run, "conditions", lambda path, tree: "cond")
+    monkeypatch.setattr(response, "load", lambda spec: None)
+    monkeypatch.setattr(chainmod, "Chain", lambda *a, **kw: seen.append(kw["compact"]) or "chain")
+    (tmp_path / "menu.fcl").write_text("")
+    monkeypatch.setenv("TRIGGER_DEVICE_MENU", str(tmp_path / "menu.fcl"))
+    monkeypatch.setenv("TRIGGER_DEVICE_MVA", "mva.xml")
+    for k in ("TRIGGER_DEVICE_BLOCKS", "TRIGGER_DEVICE_ORDER", "TRIGGER_DEVICE_COMPACT", "TRIGGER_DEVICE_KALFIT"):
+        monkeypatch.delenv(k, raising=False)
+
+    def compact(cpu, **env):
+        monkeypatch.setattr(run, "on_cpu", lambda: cpu)
+        for k, v in env.items():
+            monkeypatch.setenv(f"TRIGGER_DEVICE_{k}", v)
+        monkeypatch.setattr(bench, "_CHAINS", {})
+        bench._chain(["d.root"], "tree")
+        for k in env:
+            monkeypatch.delenv(f"TRIGGER_DEVICE_{k}")
+        return seen[-1]
+
+    assert compact(True) is False                                # CPU default: tiered blocks, one-call path
+    assert compact(True, BLOCKS="fixed") is True
+    assert compact(True, ORDER="input") is True                  # no tiered blocks without the hit order
+    assert compact(True, COMPACT="1") is True
+    assert compact(False) is False                               # GPU default: tiered, one-call path
+    assert compact(False, BLOCKS="fixed") is False               # the compact path is a CPU default only
+
+
 def test_trigger_tiered_batches_cover_every_event_within_the_budget():
     """run.tiered_batches: every event once, in digi-count order; each block of hit axis H (the largest tier of its
     events, or of the events that shrank it at a tier boundary) holds tier_events(H) events (a power of two, emin to emax, E x H within the hit budget unless it is already
