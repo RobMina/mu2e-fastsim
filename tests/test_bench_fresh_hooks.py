@@ -309,9 +309,15 @@ def test_trigger_tiered_pass_gives_the_per_file_results(monkeypatch):
     bench._warmup(w, [tiered])
     assert len(w.seen) == len(set(tiered.shapes) - set(shapes))   # once per chain and shape
     monkeypatch.delenv("TRIGGER_DEVICE_BLOCKS", raising=False)
-    for cpu, mode in ((True, "fixed"), (False, "tiered")):       # default: tiered on a GPU, fixed on a CPU
+    monkeypatch.delenv("TRIGGER_DEVICE_COMPACT", raising=False)
+    for cpu in (True, False):                                    # default: tiered on every backend
         monkeypatch.setattr(run, "on_cpu", lambda cpu=cpu: cpu)
-        assert bench._blocks() == mode
+        assert bench._blocks() == "tiered"
+    monkeypatch.setenv("TRIGGER_DEVICE_COMPACT", "1")            # the compact path asked for: fixed blocks
+    assert bench._blocks() == "fixed"
+    monkeypatch.setenv("TRIGGER_DEVICE_COMPACT", "0")
+    assert bench._blocks() == "tiered"
+    monkeypatch.delenv("TRIGGER_DEVICE_COMPACT")
     monkeypatch.setenv("TRIGGER_DEVICE_BLOCKS", "bogus")
     with pytest.raises(ValueError):
         bench._blocks()

@@ -8,8 +8,9 @@
 
 TRIGGER_DEVICE_RESPONSE is a named response of trigger/device/response.py (default ce, the binned CE/DIO response;
 rpc for RPC events; none for no response layer) or a response JSON file.
-Batch, hit-axis floor and compact path default to run.CPU_BATCHING on a CPU backend (16, 32, on) and to 1024, 64, off
-otherwise; the variables override them. TRIGGER_DEVICE_PAIRS (default 1) runs cluster refinement and helix
+Batch and hit-axis floor default to run.CPU_BATCHING on a CPU backend (16, 32) and to 1024, 64 otherwise; the compact
+path is on only on a CPU with fixed blocks (tiered blocks, the default everywhere, run the one-call path); the variables
+override them. TRIGGER_DEVICE_PAIRS (default 1) runs cluster refinement and helix
 fits of the one-call path on the gathered candidate pairs (0: the full batched path; the same decisions).
 TRIGGER_DEVICE_MPR=1 adds the mpr paths (RobustMultiHelixFinder port; off by default, it is not tuned for speed).
 TRIGGER_DEVICE_KALFIT=1 fits the KalSeeds on the device (LoopHelixFit port, kinkal.py; TRIGGER_KF_GEOM, TRIGGER_KF_MAPS).
@@ -31,11 +32,11 @@ run (default all: one transfer after the pass; the same results).
 [S x N, (S + 1) x N) of the dumps read in order, so each seed gets its own events; it raises if the dumps hold fewer
 than (S + 1) x N events. The chain and the read dumps are kept for later calls in the process (built once, as in a
 production job);
-TRIGGER_DEVICE_BLOCKS=tiered (default on a GPU, with the hit order): the pass's events of all files sorted by digi
-count and blocked by their hit axis (run.tiered_batches: E x H <= TRIGGER_DEVICE_HITBUDGET, default 2^18 padded hit
+TRIGGER_DEVICE_BLOCKS=tiered (default with the hit order, on a GPU and on a CPU): the pass's events of all files
+sorted by digi count and blocked by their hit axis (run.tiered_batches: E x H <= TRIGGER_DEVICE_HITBUDGET, default 2^18 padded hit
 slots, E from 128 to TRIGGER_DEVICE_EMAX = 8192), so most events share a few wide blocks and the host pays the
 per-call cost of a few calls per pass; every file still gets its own prescale counters; the same decisions bit for bit.
-fixed (default on a CPU): TRIGGER_DEVICE_BATCH events per block, per file.
+fixed (default when TRIGGER_DEVICE_COMPACT=1 is set): TRIGGER_DEVICE_BATCH events per block, per file.
 `step(data)` runs a whole pass: host -> device transfer, hit reconstruction, time clusters, helices, every evaluated
 path's decision on the device, and the host-side D0-phi prescale counter; it returns the decisions.
 """
@@ -55,7 +56,8 @@ _DUMPS = {}
 
 
 def _chain(dumps, tree):
-    compact = os.environ.get("TRIGGER_DEVICE_COMPACT", "1" if _cpu().get("compact") else "0") == "1"
+    compact_default = "1" if _cpu().get("compact") and not _use_tiered() else "0"   # tiered blocks: one-call path
+    compact = os.environ.get("TRIGGER_DEVICE_COMPACT", compact_default) == "1"
     pairs = os.environ.get("TRIGGER_DEVICE_PAIRS", "1") == "1"
     use_mpr = os.environ.get("TRIGGER_DEVICE_MPR", "0") == "1"
     use_df = os.environ.get("TRIGGER_DEVICE_DELTAFINDER", "0") == "1"
@@ -124,12 +126,12 @@ def load(n, seed=None):
     size = int(os.environ.get("TRIGGER_DEVICE_BATCH", _cpu().get("batch", 1024)))
     hmin = int(os.environ.get("TRIGGER_DEVICE_HMIN", _cpu().get("hmin", 64)))
     skip = 0 if seed is None else seed * n           # events of the dumps (in order) before this slice
-    tiered = _blocks() == "tiered" and _order() == "hits"
+    tiered = _use_tiered()
     if not tiered and os.environ.get("TRIGGER_DEVICE_BLOCKS") == "tiered":
         raise ValueError("TRIGGER_DEVICE_BLOCKS=tiered needs TRIGGER_DEVICE_ORDER=hits")
     if tiered and getattr(ch, "compact", False):     # the compact warm-up compiles one block size's capacities
-        raise ValueError("TRIGGER_DEVICE_BLOCKS=tiered with the compact path (TRIGGER_DEVICE_COMPACT=1, the CPU "
-                         "default): use TRIGGER_DEVICE_BLOCKS=fixed or TRIGGER_DEVICE_COMPACT=0")
+        raise ValueError("TRIGGER_DEVICE_BLOCKS=tiered with the compact path (TRIGGER_DEVICE_COMPACT=1): use "
+                         "TRIGGER_DEVICE_BLOCKS=fixed or TRIGGER_DEVICE_COMPACT=0")
     blocks, left, pool = [], n, []
     for d in dumps:
         if left <= 0:
@@ -169,15 +171,22 @@ class Pass(list):
 
 
 def _blocks():
-    """TRIGGER_DEVICE_BLOCKS: "tiered" (default on a GPU: the pass's events of all files in digi-count order, blocks
-    sized by their hit axis, run.tiered_batches; the same decisions bit for bit, fewer blocks per pass) or "fixed"
-    (default on a CPU: TRIGGER_DEVICE_BATCH events per block, each file on its own). Tiered needs the hit order."""
+    """TRIGGER_DEVICE_BLOCKS: "tiered" (default: the pass's events of all files in digi-count order, blocks sized by
+    their hit axis, run.tiered_batches; the same decisions bit for bit, fewer blocks per pass; on one CPU core with the
+    one-call path f32 388.6 -> 713.1 events/s against fixed blocks with the compact path, 13,000 x 3 passes) or "fixed"
+    (TRIGGER_DEVICE_BATCH events per block, each file on its own; the default when TRIGGER_DEVICE_COMPACT=1 is set,
+    since the compact path compiles one block size's capacities). Tiered needs the hit order."""
     mode = os.environ.get("TRIGGER_DEVICE_BLOCKS")
     if mode is None:
-        mode = "fixed" if run.on_cpu() else "tiered"
+        mode = "fixed" if os.environ.get("TRIGGER_DEVICE_COMPACT") == "1" else "tiered"
     if mode not in ("fixed", "tiered"):
         raise ValueError(f"TRIGGER_DEVICE_BLOCKS must be fixed or tiered, not {mode!r}")
     return mode
+
+
+def _use_tiered():
+    """Tiered blocks in effect: TRIGGER_DEVICE_BLOCKS (or its default) is tiered and the order is hits."""
+    return _blocks() == "tiered" and _order() == "hits"
 
 
 def _tiered(pool, hmin):
