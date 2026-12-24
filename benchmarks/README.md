@@ -142,11 +142,11 @@ the bench timer uses the published headline pass sizes. No stock jobs were run.
   tracker records, and the slowest lanes' drain is paid once per 2,000,000 births (measured on one A100-80: 1.8-2.5x the rate of 500,000-birth calls on W3 and W4, both dtypes).
 - **W2 births per call:** W2 rows with the hit library (`tracker_hits=library`) time and score one call of
   `cetracker.HIT_BIRTHS_PER_CALL` CE births (`--events 1000000`, both dtypes; `run_batches` uses the same size). The
-  CE chain's drain, most of such a row's time, does not grow with the call (measured on one A100-80: x2.8 float32 and
-  x2.3 float64 the rate of 200,000-birth calls). The draws are keyed per call and lane, so the call size changes the
-  random stream, not the distributions: the same 1,000,000 births in one call and in five calls of 200,000 agree
-  within W2's criteria in both dtypes (CE-selected yield within 0.14 %, 1σ 0.12 %; p bias within 0.5 keV/c; core
-  resolution within 0.5 %; digis per track within 0.1 %).
+  CE chain's drain, most of such a row's time, does not grow with the call (measured on one A100-80: 2.8x (float32)
+  and 2.3x (float64) the rate of 200,000-birth calls). The draws are keyed per call and lane, so the call size changes
+  the random stream. Within W2's criteria it does not change the distributions: the same 1,000,000 births in one call
+  and in five calls of 200,000 agree in both dtypes (CE-selected yield within 0.13 %, 1σ 0.12 %; p bias within
+  0.5 keV/c; core resolution within 0.5 %; digis per track within 0.1 %).
 - **W5, W6, W7:**
   - W6's float32 arm is now pure float32. On main `36362f7b` (#301: the bench defaults to the compact sampling receipt;
     detector outputs unchanged) W6 runs at x198 in both dtypes.
