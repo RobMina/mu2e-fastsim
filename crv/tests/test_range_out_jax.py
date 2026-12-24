@@ -321,8 +321,7 @@ from mu2efastsim import eloss as E, materials as M, precision as dprec
 dprec.register(__name__)   # as range_out_jax: its creators follow MU2EFS_DEVICE_FLOAT (the old table was built there)
 
 def old_table(mat):
-    T._range_loss(mat, np.zeros(0), np.zeros(0))
-    return tuple(j.asarray(a) for a in T._RANGE_TABLES[getattr(mat, "name", id(mat))])
+    return tuple(j.asarray(a) for a in T.range_table(mat))
 
 def old_range_loss(p, length, knots, normal=None):
     tin = j.sqrt(p * p + E.MMU ** 2) - E.MMU
@@ -358,6 +357,7 @@ def test_range_out_matches_the_former_crv_kernel(device_float):
     from pathlib import Path
     env = {k: v for k, v in os.environ.items() if k != "HEPSIMKERNELS_ENV_PREFIX"}
     env["MU2EFS_DEVICE_FLOAT"] = device_float
+    env["MU2EFS_MUON_CORRECTIONS"] = "0"   # the former kernel had no corrections
     root = str(Path(__file__).resolve().parent.parent)
     env["PYTHONPATH"] = os.pathsep.join(q for q in (root, os.environ.get("PYTHONPATH", "")) if q)
     r = subprocess.run([sys.executable, "-c", _FROZEN], capture_output=True, text=True, timeout=300, env=env)

@@ -73,6 +73,10 @@ def table_key(c, capacities, data, seed, rows_capacity):
     setup = {"precompute": caps.precompute, "frames_per_batch": caps.frames_per_batch,
              "rows": caps.precompute_rows or int(rows_capacity), "streams": caps.streams, "shifts": caps.shifts,
              "phases": caps.phases, "periods": caps.periods}
+    from trkfastsim.digi import digi_jax
+    electronics = digi_jax.electronics_key()     # opt-in electronics levels / pulse kernel; the default key is unchanged
+    if electronics:
+        setup["electronics"] = [list(item) for item in electronics]
     return {"version": VERSION, "tracker_seed": int(seed), "tracker_float": devfloat.NAME,
             "pools": pools_digest(data, caps.reused_pools()), "conditions": conditions_digest(c),
             "setup": digest(setup, length=None)}

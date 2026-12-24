@@ -334,6 +334,83 @@ def test_rotated_digis_come_back_in_the_digitisers_order_and_the_search_start_cu
     assert np.all(out2["t_analog"] >= ts)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_the_metric_prefers_the_donor_matched_in_rmax_over_one_matched_in_azimuth(dtype):
+    """nrow follows r_max: a donor at the query's rc and R but 0.3 rad away in centre azimuth is nearer than one at
+    the query's azimuth with rc 10 mm off (r_max and rc - R both 10 mm off; the earlier metric ranked them the other
+    way)."""
+    jax = pytest.importorskip("jax")
+    import types
+    import jax.numpy as jnp
+    jax.config.update("jax_enable_x64", True)
+    rc, R, ap, psi, lam = 200.0, 300.0, 0.5, 0.2, 0.8
+    a = lambda *v: jnp.array(v, dtype)
+    dl = types.SimpleNamespace(sorted_rows=jnp.arange(2), nsym=3, d_rc=a(rc, rc + 10.0), d_R=a(R, R),
+                               d_ap=a(ap + 0.3, ap), d_psi=a(psi, psi), d_lam=a(lam, lam))
+    q = {k: a(v) for k, v in dict(rc=rc, R=R, ap=ap, psi=psi, lam=lam).items()}
+    d2 = np.asarray(HL._metric(dl, q, jnp.array([[0, 1]])))[0]
+    assert d2.dtype == dtype
+    assert d2[0] < d2[1]
+    assert d2[0] == pytest.approx((HL.W_ANGLE * 0.3 * rc) ** 2, rel=1e-4)
+    assert d2[1] == pytest.approx((HL.W_RMAX * 10.0) ** 2 + (HL.W_RMIN * 10.0) ** 2, rel=1e-4)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_the_trimmed_host_copy_equals_the_full_copy_at_every_row_count(dtype):
+    """transfer copies only the first rows (rounded up to a sixteenth of the capacity) at the stored integer widths:
+    the host arrays equal a full-capacity int64 copy of the same kernel output cut to the kept rows, in the
+    digitiser's dtypes, compact and writable, whatever the number of kept rows."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    jax.config.update("jax_enable_x64", True)
+    rng = np.random.default_rng(23)
+    tab, tr = _library(rng)
+    dl = HL.to_device(tab, dtype)
+    q = np.flatnonzero(tr["has"])[:60]
+    draw = _draw(dl, _rotated_query(tr, q, int(tab["nsym"]), 11.5, dtype))
+    full = HL.transfer(dl, draw, CS)
+    seen = set()
+    for upper in np.quantile(full["tdc"][:, 0], [0.05, 0.3, 0.55, 0.8, 1.0]).astype(int) + 1:
+        cs = _cs(upper=int(upper))
+        out = HL.transfer(dl, draw, cs)
+        donor = draw["donor"]
+        cap = HL._capacity(dl, donor)
+        sc = tuple(cs[k] for k in HL._SCALARS)
+        ref, n, _ = jax.jit(lambda *a: HL._transfer_kernel(*a, cap, *sc))(
+            dl, donor, draw["rot"], draw["shift"], jnp.asarray(cs["off"], jnp.float64),
+            jnp.asarray(cs["ped"], jnp.int64), jnp.asarray(cs["ra"], bool))
+        n = int(n)
+        seen.add(n)
+        assert list(out) == ["ev", "sid", "tdc", "tot", "pmp", "adc", "step", "t_analog"]
+        for k, v in jax.device_get(ref).items():
+            want = np.asarray(v)[:n]
+            if k != "ev":
+                want = want.astype(np.float64 if k == "t_analog" else np.int64)
+            assert out[k].dtype == want.dtype and out[k].shape == want.shape, k
+            assert np.array_equal(out[k], want), k
+            assert out[k].flags.writeable and out[k].flags.owndata, k
+        assert out["step"].dtype == np.int64 and out["step"].shape == (n, 2) and np.all(out["step"] == -1)
+    assert len(seen) >= 3                                    # several row counts, so several copy lengths
+    # nothing kept (the TDC must exceed 0 and stay below 1): empty columns of the same dtypes and widths
+    empty = HL.transfer(dl, draw, _cs(upper=1))
+    assert list(empty) == list(full)
+    for k, v in empty.items():
+        assert v.shape == (0,) + full[k].shape[1:] and v.dtype == full[k].dtype, k
+
+
+def test_the_copy_width_holds_every_clipped_value():
+    """transfer copies the clipped TDC and ADC columns at the narrowest width that holds 0..limit (the values above
+    are compared with an int64 copy of the same kernel, so the width choice is checked here on its own)."""
+    assert HL._width(1023, np.int16) == np.int16
+    assert HL._width(32767, np.int16) == np.int16
+    assert HL._width(32768, np.int16) == np.int32
+    assert HL._width(2 ** 24 - 1) == np.int32
+    assert HL._width(2 ** 31 - 1) == np.int32
+    assert HL._width(2 ** 31) == np.int64
+    with pytest.raises(OverflowError):
+        HL._width(2 ** 63)
+
+
 def test_a_library_name_that_is_not_shipped_is_refused():
     with pytest.raises(ValueError, match="no shipped hit library"):
         HL.resolve("default")

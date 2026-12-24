@@ -1,5 +1,6 @@
 """Actual-JAX contracts for resident physical CRV kernels and device stage packing."""
 from dataclasses import replace
+import gc
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +29,18 @@ def x64():
         yield
     finally:
         jax.config.update("jax_enable_x64", previous)
+
+
+@pytest.fixture
+def fresh_jax():
+    """Release the compiled programs of the earlier tests (JAX's in-memory caches and this file's jitted methods,
+    which keep their models alive) before a test that compiles many large ones: a mitigation (cause unconfirmed,
+    suspected compile load) for the per-PR tier of this file aborting in one process inside the XLA CPU compiler
+    at these tests on a 4-core, 16 GB node (not on the GitHub runners). The tests' results do not depend on these
+    caches."""
+    _JITTED.clear()
+    jax.clear_caches()
+    gc.collect()
 
 
 @pytest.fixture(scope="module")
@@ -348,6 +361,46 @@ def test_coincidence_tiers_equal_one_wide_buffer(setup):
     _, errors = run(tiered.clusters, _pulses_per_event([9]), inputs(events=1)[1], tiered.assets)
     assert errors["crv_coinc_hits"]                                               # more hits than the widest tier
     for bad in ([[2, 4]], [[2, 8], [2, 6]], [[0, 8]], [8]):
+        with pytest.raises(ValueError, match="coinc_tiers"):
+            adapter(setup, capacity(coinc_hits=4, coinc_tiers=bad))
+
+
+def test_coincidence_cluster_slot_tiers_equal_side_slots(setup):
+    """coinc_tiers [events, hits, slots, cluster_slots]: the tier rows slot their combinations per first-stage cluster
+    (find_dense cluster_slots), giving the clusters of the per-(side, layer) tiers exactly; with such a tier,
+    clusters(report=True) gives the slots and clusters each row needs, and a tier below them flags
+    crv_coinc_combinations. Tiers without cluster slots report no slot demand (the default usage is unchanged)."""
+    events = [3, 7, 0, 5, 2, 8]
+    _, timing = inputs(events=len(events))
+    pulses = _pulses_per_event(events)
+    pulses["time"][sum(events[:5]) + 4:sum(events)] += 200.    # event 5: SiPM-1 pulses 200 ns later, a second cluster
+    side = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6], [2, 8]]))
+    clus = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], [2, 8, 8, 8]]))
+    assert clus.metadata["coinc_tiers"] == [[2, 6, 8, 8], [2, 8, 8, 8]]
+    reported = lambda model: (lambda p, t, a: model.clusters(p, t, a, report=True))   # noqa: E731
+    a, ea = run(reported(side), pulses, timing, side.assets)
+    b, eb = run(reported(clus), pulses, timing, clus.assets)
+    assert not any(ea.values()) and not any(eb.values()), (ea, eb)
+    ua, ub = a.pop("usage"), b.pop("usage")
+    assert a.keys() == b.keys() and int(np.asarray(a["mask"]).sum()) > 0
+    for name in a:
+        np.testing.assert_array_equal(np.asarray(a[name]), np.asarray(b[name]), err_msg=name)
+    assert not {"coinc_slots", "coinc_tier_1_slots", "coinc_tier_1_clusters"} & set(ua)
+    need = {k: int(np.asarray(ub[k])) for k in ("coinc_slots", "coinc_tier_1_slots", "coinc_tier_1_clusters",
+                                                 "coinc_tier_2_slots", "coinc_tier_2_clusters")}
+    assert need["coinc_tier_2_slots"] >= 1 and need["coinc_tier_2_clusters"] >= 1, need
+    k2, c2 = need["coinc_tier_2_slots"], need["coinc_tier_2_clusters"]
+    # one cluster slot below the demand overflows (event 5's two clusters); these pulses have one hit per (cluster,
+    # layer), so the slot bound is checked at its demand only (test_demand_gives_the_overflow covers slots - 1)
+    assert c2 >= 2, need
+    short = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], [2, 8, 8, c2 - 1]]))
+    _, errors = run(short.clusters, pulses, timing, short.assets)
+    assert errors["crv_coinc_combinations"]
+    exact = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8, 8], [2, 8, k2, c2]]))
+    c, errors = run(exact.clusters, pulses, timing, exact.assets)
+    assert not any(errors.values()), errors
+    np.testing.assert_array_equal(np.asarray(c["pe"]), np.asarray(a["pe"]))
+    for bad in ([[2, 6, 8]], [[2, 6, 0, 8]], [[2, 6, 8, 0]], [[2, 6, 8, 8, 1]]):
         with pytest.raises(ValueError, match="coinc_tiers"):
             adapter(setup, capacity(coinc_hits=4, coinc_tiers=bad))
 
@@ -769,6 +822,35 @@ def test_binomial_option_default_and_validation(setup):
             adapter(setup, {**cap, "binomial": "stable", "substep_blocks": bad})
 
 
+def test_pulse_model_option_default_and_validation(setup):
+    """pulse_model "fit" is the default and changes nothing (no metadata entry, the same outputs); "closed_form" is
+    recorded in the metadata, leaves the digis unchanged and changes the reco pulses; other names are refused.
+
+    photons 256: the float32 draws (MU2EFS_DEVICE_FLOAT=float32) need more than the helper's 128."""
+    cap = capacity(photons=256)
+    dense, explicit = adapter(setup, cap), adapter(setup, {**cap, "pulse_model": "fit"})
+    closed = adapter(setup, {**cap, "pulse_model": "closed_form"})
+    assert dense.pulse_model == explicit.pulse_model == "fit" and "pulse_model" not in dense.metadata
+    assert explicit.metadata == dense.metadata
+    assert closed.pulse_model == "closed_form" and closed.metadata["pulse_model"] == "closed_form"
+    collection, timing = inputs()
+    key = jax.random.key(23)
+    outs = []
+    for i, model in enumerate((dense, explicit, closed)):
+        out, err = run(model.apply, collection, timing, model.assets, key)
+        assert not any(bool(v) for v in err.values()), (i, model.pulse_model, [name for name, v in err.items() if v])
+        outs.append(out)
+    for a, b in zip(jax.tree_util.tree_leaves(outs[0]), jax.tree_util.tree_leaves(outs[1])):
+        np.testing.assert_array_equal(a, b)
+    for a, b in zip(jax.tree_util.tree_leaves(outs[0]["digis"]), jax.tree_util.tree_leaves(outs[2]["digis"])):
+        np.testing.assert_array_equal(a, b)
+    assert outs[0]["pulses"]["mask"].sum() > 0
+    assert any(not np.array_equal(a, b) for a, b in zip(jax.tree_util.tree_leaves(outs[0]["pulses"]),
+                                                        jax.tree_util.tree_leaves(outs[2]["pulses"])))
+    with pytest.raises(ValueError, match="pulse_model"):
+        adapter(setup, {**cap, "pulse_model": "gauss"})
+
+
 def test_substep_blocks_flag_overflow(setup):
     """substep_blocks one below a block's demand flags crv_substeps (the shared buffer does not)."""
     cap = capacity(photons=256, binomial="stable")
@@ -784,7 +866,7 @@ def test_substep_blocks_flag_overflow(setup):
     assert errors["crv_substeps"]
 
 
-def test_stable_binomial_substep_blocks_match_shared_buffers(setup):
+def test_stable_binomial_substep_blocks_match_shared_buffers(setup, fresh_jax):
     """binomial "stable": per-block substep and arrival buffers sized to the demand give the same charges, digis,
     pulses and clusters as the shared buffers (the stable draws do not depend on the buffer size); the stable stream
     differs from the default one."""
@@ -819,3 +901,127 @@ def test_stable_binomial_substep_blocks_match_shared_buffers(setup):
     # every fired charge carries the same per-PE value: the streams differ in what was drawn (times, photons)
     assert nd != n or not all(np.array_equal(np.asarray(qd[name][:n]), np.asarray(q0[name][:n]))
                               for name in ("time", "photon"))
+
+
+def test_sipm_input_compact_validation_and_default(setup):
+    """sipm_input "padded" is the default (no metadata entry); "compact" needs the capacity sipm_inputs, which the
+    padded input refuses."""
+    cap = capacity(photons=256)
+    dense = adapter(setup, cap)
+    assert dense.sipm_input == "padded" and "sipm_input" not in dense.metadata and "sipm_inputs" not in dense.metadata
+    compact = adapter(setup, {**cap, "sipm_input": "compact", "sipm_inputs": 512})
+    assert compact.metadata["sipm_input"] == "compact" and compact.metadata["sipm_inputs"] == 512
+    with pytest.raises(ValueError, match="sipm_input"):
+        adapter(setup, {**cap, "sipm_input": "dense"})
+    for bad in (None, 0, -1, 1.0, "512"):
+        extra = {} if bad is None else {"sipm_inputs": bad}
+        with pytest.raises(ValueError, match="sipm_inputs"):
+            adapter(setup, {**cap, "sipm_input": "compact", **extra})
+    with pytest.raises(ValueError, match="sipm_inputs is only used"):
+        adapter(setup, {**cap, "sipm_inputs": 512})
+
+
+def test_sipm_input_compact_does_not_depend_on_capacities(setup, fresh_jax):
+    """sipm_input "compact": the charges, digis, pulses and clusters do not depend on the shared photons, thermal,
+    cross-talk and pixel-table capacities, on photon_blocks, on substeps (binomial "stable") or on sipm_inputs (any
+    sizes that hold the call). A higher thermal rate and cross-talk probability make sure thermal and cross-talk hits
+    are there to be moved. Control: the same two sizes change the padded input's outputs."""
+    geom, cond, cfg, counters, tables, pmap = setup
+    cfg = replace(cfg, sipm=replace(cfg.sipm, thermal_rate=1e-3, cross_talk=0.2))
+    # cross-talk candidate and pixel-stream buffers sized for cross_talk 0.2 on 1024 SiPM inputs (an overflow fails)
+    base = {**capacity(photons=256, thermal=256, ct1=1024, ct2=512, ct3=256, pixel_short=16, pixel_long_streams=16,
+                       pixel_long_hits=64), "binomial": "stable",
+            "sipm_input": "compact", "sipm_inputs": 1024}
+    small = adapter(setup, base, cfg=cfg)
+    collection, timing = inputs()
+    key = jax.random.key(23)
+    kq = jax.random.split(key)[0]
+    q0, e0 = run(_charges_report(small), collection, timing, small.assets, kq)
+    assert not any(e0.values()), e0
+    used = int(q0["usage"]["sipm_inputs"])
+    assert 0 < used <= 1024
+    n = int(q0["mask"].sum())
+    assert n > 0 and np.any(np.asarray(q0["photon"])[:n] == -1)        # fired thermal hits
+    _, ect = run(adapter(setup, {**base, "ct1": 1}, cfg=cfg).charges, collection, timing, small.assets, kq)
+    assert ect["crv_sipm_candidates"]                                   # cross-talk candidates are there
+    blocks = [max(int(a), 1) for a in np.asarray(q0["usage"]["photons_blocks"])]
+    larger = {"photons": 512, "thermal": 512, "ct1": 2048, "ct2": 1024, "ct3": 512, "pixel_short": 32,
+              "pixel_long_streams": 32, "pixel_long_hits": 128, "substeps": 2 * base["substeps"]}
+    big = adapter(setup, {**base, **larger, "sipm_inputs": 2048}, cfg=cfg)
+    tight = adapter(setup, {**base, "photon_blocks": blocks, "sipm_inputs": used}, cfg=cfg)
+    for other in (big, tight):
+        q1, e1 = run(_charges_report(other), collection, timing, other.assets, kq)
+        assert not any(e1.values()), e1
+        assert int(q1["mask"].sum()) == n and int(q1["usage"]["sipm_inputs"]) == used
+        for name in ("chan", "time", "charge", "pe", "photon"):
+            np.testing.assert_array_equal(q1[name][:n], q0[name][:n], err_msg=name)
+    out0, err0 = run(small.apply, collection, timing, small.assets, key)
+    assert not any(bool(v) for v in err0.values()), err0
+    for other in (big, tight):
+        out1, err1 = run(other.apply, collection, timing, other.assets, key)
+        assert not any(bool(v) for v in err1.values()), err1
+        for a, b in zip(jax.tree_util.tree_leaves(out0), jax.tree_util.tree_leaves(out1)):
+            np.testing.assert_array_equal(a, b)
+    padded = {k: v for k, v in base.items() if k not in ("sipm_input", "sipm_inputs")}
+    outs = []
+    for caps in (padded, {**padded, **larger}):
+        model = adapter(setup, caps, cfg=cfg)
+        q, err = run(model.charges, collection, timing, model.assets, kq)
+        assert not any(bool(v) for v in err.values()), err
+        outs.append(q)
+    a, b = outs
+    n0, n1 = int(np.asarray(a["mask"]).sum()), int(np.asarray(b["mask"]).sum())
+    assert n0 != n1 or any(not np.array_equal(np.asarray(a[c])[:n0], np.asarray(b[c])[:n0])
+                           for c in ("chan", "time", "charge"))
+
+
+def test_sipm_input_compact_flags_overflow(setup):
+    """One slot fewer than the live hits flags crv_sipm_inputs; the padded input has no such flag."""
+    cap = {**capacity(photons=256), "sipm_input": "compact", "sipm_inputs": 512}
+    model = adapter(setup, cap)
+    collection, timing = inputs()
+    kq = jax.random.split(jax.random.key(23))[0]
+    q, errors = run(_charges_report(model), collection, timing, model.assets, kq)
+    assert not errors["crv_sipm_inputs"]
+    used = int(q["usage"]["sipm_inputs"])
+    short = adapter(setup, {**cap, "sipm_inputs": used - 1})
+    _, errors = run(short.charges, collection, timing, short.assets, kq)
+    assert errors["crv_sipm_inputs"]
+    padded = adapter(setup, capacity(photons=256))
+    _, errors = run(padded.charges, collection, timing, padded.assets, kq)
+    assert "crv_sipm_inputs" not in errors
+
+
+def test_sipm_input_compact_same_law_as_padded(setup):
+    """The compact input is another stream of the same law. Under one key both inputs get the same photons (only the
+    SiPM draws differ), so the test is paired per key: the fired charges, their summed PE, the fired thermal hits and
+    the mean PE per fired charge agree within statistics of the per-key differences."""
+    cap = capacity(photons=256)
+    padded, compact = adapter(setup, cap), adapter(setup, {**cap, "sipm_input": "compact", "sipm_inputs": 512})
+    collection, timing = inputs()
+    stats = {}
+    for name, model in (("padded", padded), ("compact", compact)):
+        rows = []
+        for seed in range(24):
+            q, e = run(model.charges, collection, timing, model.assets, jax.random.key(1000 + seed))
+            assert not any(e.values()), e
+            m = np.asarray(q["mask"])
+            pe = np.asarray(q["pe"])[m]
+            rows.append((m.sum(), pe.sum(), (np.asarray(q["photon"])[m] == -1).sum(), pe.mean() if m.any() else 0.))
+        stats[name] = np.array(rows, float)
+    assert stats["padded"][:, 0].min() > 0
+    d = stats["compact"] - stats["padded"]
+    for i, what in enumerate(("fired", "pe", "thermal", "pe per fired")):
+        err = d[:, i].std(ddof=1) / np.sqrt(len(d))
+        assert abs(d[:, i].mean()) < 4 * err + 1e-9, (what, d[:, i].mean(), err)
+
+
+def test_sipm_input_compact_empty_batch(setup):
+    """An all-empty batch under the compact input: no flag, and only thermal hits (photon -1) can fire."""
+    model = adapter(setup, {**capacity(photons=256), "sipm_input": "compact", "sipm_inputs": 512})
+    collection, timing = inputs(active=False)
+    q, errors = run(_charges_report(model), collection, timing, model.assets, jax.random.key(5))
+    assert not any(errors.values()), errors
+    m = np.asarray(q["mask"])
+    assert np.all(np.asarray(q["photon"])[m] == -1)
+    assert int(q["usage"]["sipm_inputs"]) <= model.capacities["thermal"]

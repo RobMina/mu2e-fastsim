@@ -110,6 +110,11 @@ same seed and `--batch`), the coincidence table, the track pairing and the ladde
   demand, per block too.
 - **Finder.** The host coincidence finder (`coinc_jax`, with the reflected-pulse flags where the finder model
   ignores reflected pulses) builds fastmc's coincidence table from the pulses.
+- **Device finder (opt-in, exact).** `--finder device` runs `device_crv`'s coincidence finder (`find_dense`, the
+  same finder model, with `cluster_fields` "on" for the ladder's member columns) inside each tier's program; only
+  the clusters come back. Its hit buffer is in `coinc_tiers` rows (`DEVICE_COINC_TIERS` unless the capacity file
+  gives them), and its overflow flags grow those buffers in place. Same pulses, same coincidence table to rounding,
+  except `bar` (the first member's bar, which the ladder does not read), which is -1. `finder_s` is then 0.
 
 The response draws come from JAX keys, not `onspill.run`'s NumPy generator: the same model on another random stream.
 Kernel A uses the size-stable binomial (`binomial="stable"`) with per-block charge buffers. Those buffers give the
@@ -117,6 +122,12 @@ same pulses as the shared ones of the same tier and are faster; `--binomial jax`
 law. The tier's shared `photons`, `thermal` and cross-talk candidate (`ct1`-`ct3`) widths set each hit's position in
 the SiPM stage's input and its length, on which its draws depend, so a group that runs on another tier (for example
 after a change of the capacity file) gets another stream of the same law.
+
+`--step-gate host` (opt-in; default `device`) drops on the host, before packing, the steps that `device_crv`'s step
+gate rejects (outside the readout window), and keeps any step with a malformed payload or bar index so the device
+still flags it. The dropped steps raise no photon on the device either, so the model is the same; the remaining steps
+take other rows, so it is another stream of the same law. Groups then need fewer rows; `route_stats.steps_dropped`
+counts the dropped steps.
 
 Each row tier is one compiled program, compiled before its first group. `--compile-cache DIR` keeps the executables
 in JAX's persistent compilation cache (`crvfastsim.compile_cache`). A later run with the same tiers, capacities,

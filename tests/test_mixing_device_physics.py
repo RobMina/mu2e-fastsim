@@ -83,10 +83,33 @@ def test_combined_physical_stream_roundtrip(template, cond, tmp_path):
             trk = root["trkdigi/events"].arrays(library="ak")
             assert {"d_tdc0", "d_tdc1", "d_tot0", "d_tot1", "d_flags", "d_nadc", "d_adc"} <= set(ak.fields(trk))
             assert ak.all(ak.num(trk.d_adc) == 15 * ak.num(trk.d_sid))
+            assert ak.to_numpy(ak.flatten(trk.d_adc)).dtype == np.uint32     # file type kept (uint16 transfer)
             totals["tracker"] += int(ak.sum(ak.num(trk.d_sid)))
             for name in ("digis", "pulses", "clusters"):
                 totals[name] += root["crvfast/" + name].num_entries
     assert all(totals.values()), totals
+
+
+@pytest.mark.parametrize("dtype, file_dtype", [(np.uint16, np.uint32), (np.int16, np.int16)])
+@pytest.mark.parametrize("ev", [[0, 1, 1], [1, 0, 1]])
+def test_write_widens_adc_and_orders_rows_by_event(tmp_path, ev, dtype, file_dtype):
+    """The uint16 ADC transfer is written as uint32 (other ADC dtypes, e.g. the synthetic model's int16, as they come),
+    and rows come out by event whether or not they arrive sorted."""
+    from mixing.device_backend import _write
+    keys = np.array([[1, 2, 3], [1, 2, 4]], np.uint32)
+    empty = {"mask": np.zeros(0, bool), "ev": np.zeros(0, np.int64), "bar": np.zeros(0, np.int64)}
+    tracker = {"mask": np.ones(3, bool), "ev": np.array(ev), "sid": np.array([7, 8, 9], np.uint32),
+               "adc": np.array([[1, 2], [3, 4], [5, 6]], dtype)}
+    timing = {name: np.zeros(2) for name in ("mc_pbtime", "reco_pbtime", "event_length")}
+    output = {"digis": empty, "pulses": empty, "clusters": empty, "tracker": tracker, "timing": timing}
+    _write(tmp_path / "fast.root", keys, 0, output, "lz4")
+    with uproot.open(tmp_path / "fast.root") as root:
+        trk = root["trkdigi/events"].arrays(library="ak")
+    expected = {0: (7, [1, 2]), 1: (8, [3, 4]), 2: (9, [5, 6])}
+    rows = [[i for i in np.argsort(ev, kind="stable") if ev[i] == e] for e in (0, 1)]
+    assert trk.d_sid.tolist() == [[expected[i][0] for i in r] for r in rows]
+    assert trk.d_adc.tolist() == [sum((expected[i][1] for i in r), []) for r in rows]
+    assert ak.to_numpy(ak.flatten(trk.d_adc)).dtype == file_dtype
 
 
 @pytest.mark.slow   # lifted kernels run inside the combined roundtrip
@@ -229,11 +252,13 @@ def test_capacity_usage_matches_tables_and_overflow_names_demand(template, cond,
         run(args, lambda manifest, **kwargs: source(c, **kwargs), Backend)
 
 
-@pytest.mark.parametrize("mode,writers", [("root", 1), ("occupancy", 1), ("root", 3)])
-@pytest.mark.pr_params("root-1", "root-3")
-def test_pipelined_output_equals_serial(template, cond, tmp_path, mode, writers):
+@pytest.mark.parametrize("mode,writers,processes", [("root", 1, 0), ("occupancy", 1, 0), ("root", 3, 0),
+                                                    ("root", 3, 2), ("occupancy", 2, 1)])
+@pytest.mark.pr_params("root-1-0", "root-3-0", "root-3-2")
+def test_pipelined_output_equals_serial(template, cond, tmp_path, mode, writers, processes):
     """--device-pipeline dispatches batch k + 1 before writing batch k (with W writers, up to W batches are written
-    at once): the same files, byte for byte per array, and the ledger in dispatch order."""
+    at once; with P writer processes, the checks and files of each batch in one of them): the same files, byte for
+    byte per array, and the ledger in dispatch order."""
     from types import SimpleNamespace
     from trkfastsim.digi.digicond import Conditions
     from mixing.device_backend import Backend
@@ -254,7 +279,8 @@ def test_pipelined_output_equals_serial(template, cond, tmp_path, mode, writers)
                                max_selected_rows=448, chunk=2, warmup_batches=1, seed=17, tracker_seed=19,
                                sampling_seed=23, require_stage=[], template=template, device_output=mode,
                                occupancy_geometry=geometry, device_pipeline=pipelined,
-                               device_pipeline_writers=writers if pipelined else 1)
+                               device_pipeline_writers=writers if pipelined else 1,
+                               device_pipeline_processes=processes if pipelined else 0)
         report = run(args, lambda manifest, **kwargs: source(c, **kwargs), Backend)
         assert report["events"] == 5
     rows = {p: [json.loads(line) for line in (outs[p] / "batches.jsonl").read_text().splitlines()] for p in outs}
@@ -275,6 +301,31 @@ def test_pipelined_output_equals_serial(template, cond, tmp_path, mode, writers)
                         assert (ak.to_list(tree[branch].array(library="ak"))
                                 == ak.to_list(rb[name][branch].array(library="ak"))), f"{name}/{branch}"
         assert (a / "sampling.json").read_text() == (b / "sampling.json").read_text()
+
+
+@pytest.mark.parametrize("pipelined,writers,processes,match", [(False, 1, 1, "needs device_pipeline"),
+                                                                (True, 1, 2, "device_pipeline_writers >= 2")])
+def test_writer_processes_need_the_pipeline_and_enough_writers(template, cond, tmp_path, pipelined, writers,
+                                                               processes, match):
+    """Each writer thread waits on one writer process: P > W, or P > 0 without the pipelined loop, is refused."""
+    from types import SimpleNamespace
+    from trkfastsim.digi.digicond import Conditions
+    from mixing.device_backend import Backend
+    from mixing.stream_benchmark import run
+
+    c = Conditions(cond.s, cond.a)
+    c.s["onspill"] = True
+    capacity = tmp_path / "capacities.json"
+    capacity.write_text(json.dumps(CAPACITY))
+    args = SimpleNamespace(out=tmp_path / "out", frames_manifest=None, device_platform="cpu",
+                           device_kernel="mixing.device_integration:model", device_capacities=capacity,
+                           synthetic=False, backend="mixing.device_backend:Backend", events=2, batch_events=2,
+                           max_selected_rows=448, chunk=2, warmup_batches=0, seed=17, tracker_seed=19,
+                           sampling_seed=23, require_stage=[], template=template, device_output="root",
+                           device_pipeline=pipelined, device_pipeline_writers=writers,
+                           device_pipeline_processes=processes)
+    with pytest.raises(ValueError, match=match):
+        run(args, lambda manifest, **kwargs: source(c, **kwargs), Backend)
 
 
 @pytest.mark.parametrize("compression", ["zstd1", "none"])

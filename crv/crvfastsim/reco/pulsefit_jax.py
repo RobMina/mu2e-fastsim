@@ -71,20 +71,75 @@ def _fit(t, y, w, p0, lo, hi, lm_iter, gn_iter):
     return fit.params, fit.chi2, fit.converged, fit.hess_ok
 
 
-def reconstruct_dense(adc, n, start_tdc, pedestal_db, calib_area, calib_height, cfg=RecoConfig(), bounded=False):
+def _three_point(t, y, w, p0, lo, hi):
+    """pulse_model "closed_form" (an approximation of _fit): the Gumbel A exp(-z - exp(-z)), z = (t - mu) / b, through
+    the window's largest sample and its two neighbours, in place of the least-squares fit over the window.
+
+    With l = log y at t0 - D, t0, t0 + D, d1 = l0 - l-, d2 = l+ - l0 and s = D / b, the three points give
+    h(s) = exp(-s) d1 - d2 - (1 - exp(-s)) s = 0, increasing in q = exp(-s) on (0, 1): one root, found by bisection
+    on s between the beta limits. Then u = exp(-z0) = (d2 + s) / (1 - exp(-s)), mu = t0 + b log u, A = exp(l0 + z0 + u).
+    Same returns as _fit: parameters clipped to [lo, hi] (a clipped one is at its limit, so the near-limit rule marks
+    the fit failed), the weighted chi2 over the window, and converged = hess_ok = the three points defined a pulse
+    (the maximum not on the array edge, all three inside the window and positive, not flat)."""
+    K, PW = y.shape
+    ym = jnp.where(w > 0, y, -jnp.inf)
+    imax = jnp.argmax(ym, 1)
+    i = jnp.clip(imax, 1, PW - 2)
+    take = lambda x, k: jnp.take_along_axis(x, (i + k)[:, None], 1)[:, 0]
+    ya, y0, yb = take(y, -1), take(y, 0), take(y, 1)
+    t0, D = take(t, 0), take(t, 0) - take(t, -1)
+    ok = (take(w, -1) > 0) & (take(w, 0) > 0) & (take(w, 1) > 0) & (jnp.minimum(jnp.minimum(ya, y0), yb) > 0) & (D > 0)
+    ok &= imax == i                                     # a maximum on the array edge has no two neighbours
+    safe = lambda v: jnp.where(ok, v, 1.0)
+    la, l0, lb = jnp.log(safe(ya)), jnp.log(safe(y0)), jnp.log(safe(yb))
+    d1, d2 = l0 - la, lb - l0
+    ok &= d1 - d2 > 0
+    Ds = jnp.where(ok, D, 1.0)
+    h = lambda s: jnp.exp(-s) * d1 - d2 - (1 - jnp.exp(-s)) * s
+    s_lo, s_hi = Ds / hi[:, 2], Ds / lo[:, 2]          # b at max_beta, min_beta
+    def bisect(_, ab):
+        a, b = ab
+        m = 0.5 * (a + b)
+        neg = h(m) < 0                                  # h decreases in s: h(m) < 0 puts the root below m
+        return jnp.where(neg, a, m), jnp.where(neg, m, b)
+    a, b = lax.fori_loop(0, 48, bisect, (s_lo, s_hi))
+    sr = 0.5 * (a + b)
+    q = jnp.exp(-sr)
+    u = (d2 + sr) / jnp.where(q < 1, 1 - q, 1.0)
+    ok &= u > 0
+    beta = Ds / sr
+    z0 = -jnp.log(jnp.where(ok, u, 1.0))
+    mu = t0 - beta * z0
+    A = jnp.exp(l0 + z0 + jnp.where(ok, u, 0.0))
+    par = jnp.where(ok[:, None], jnp.stack([A, mu, beta], 1), p0)
+    par = jnp.clip(par, lo, hi)
+    z = (t - par[:, 1:2]) / par[:, 2:3]
+    chi2 = jnp.sum(w * (y - par[:, 0:1] * jnp.exp(-z - jnp.exp(-z))) ** 2, 1)
+    return par, chi2, ok, ok
+
+
+def reconstruct_dense(adc, n, start_tdc, pedestal_db, calib_area, calib_height, cfg=RecoConfig(), bounded=False,
+                      model="fit"):
     """adc [W,L] (padded), n, start_tdc, pedestal_db, calib_area, calib_height [W]. Dense outputs [W, P].
     Recompiles only for a new (W, L) or a new STATIC_FIELDS value; the other settings of cfg are data.
 
     bounded=True: the peak scans stop at the longest waveform and the rounds stop once no row found a pulse (a row
     that finds none never finds one later). Found pulses and every field of them are unchanged; the fields of
-    rounds that are not run are zero instead of the unused fallback values."""
+    rounds that are not run are zero instead of the unused fallback values.
+
+    model "closed_form" (an approximation; default "fit"): each pulse's Gumbel through its largest window sample and
+    its two neighbours (_three_point) instead of the Levenberg-Marquardt fit; the peak finder, window, failed-fit
+    rule, fallbacks, subtraction and flags are unchanged."""
+    if model not in ("fit", "closed_form"):
+        raise ValueError(f"pulse model must be 'fit' or 'closed_form', not {model!r}")
     return _reconstruct_dense(adc, n, start_tdc, pedestal_db, calib_area, calib_height, knobs_of(cfg),
                               P=cfg.max_pulses, sb=cfg.samples_before, sa=cfg.samples_after, lm=cfg.lm_iterations,
-                              bounded=bounded)
+                              bounded=bounded, model=model)
 
 
-@partial(dprec.jit, static_argnames=("P", "sb", "sa", "lm", "bounded"))
-def _reconstruct_dense(adc, n, start_tdc, pedestal_db, calib_area, calib_height, cfg, P, sb, sa, lm, bounded=False):
+@partial(dprec.jit, static_argnames=("P", "sb", "sa", "lm", "bounded", "model"))
+def _reconstruct_dense(adc, n, start_tdc, pedestal_db, calib_area, calib_height, cfg, P, sb, sa, lm, bounded=False,
+                       model="fit"):
     W, L = adc.shape
     cfg = _Knobs(cfg)
     PW = sb + sa + 1 + PLATEAU_SLOTS
@@ -116,7 +171,10 @@ def _reconstruct_dense(adc, n, start_tdc, pedestal_db, calib_area, calib_height,
         idxc = jnp.clip(idx, 0, L - 1)
         tt = jnp.take_along_axis(tgrid, idxc, 1)
         yy = jnp.take_along_axis(y, idxc, 1)
-        par, chi2, conv, hok = _fit(tt, yy, mask.astype(dprec.FLOAT), p0, lo, hi, lm, 8)
+        if model == "closed_form":
+            par, chi2, conv, hok = _three_point(tt, yy, mask.astype(dprec.FLOAT), p0, lo, hi)
+        else:
+            par, chi2, conv, hok = _fit(tt, yy, mask.astype(dprec.FLOAT), p0, lo, hi, lm, 8)
         npts = mask.sum(1)
         ndf = npts - 3
         span = hi - lo

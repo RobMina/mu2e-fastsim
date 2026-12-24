@@ -17,9 +17,14 @@ default chain, the tracker-entry helix, the ``nrow`` it gave the response layer 
 - the ADC samples move by the difference of the two straws' pedestals; TOT and PMP are the donor's.
 
 Donor search: cells of (|p|, tan dip) at the tracker entry; within a cell, the K nearest donors in a helix metric
-(centre radius, centre azimuth modulo the symmetry angle, entry phase about the centre, radius, tan dip; all in mm at
-the tracker) among a window sorted by centre radius (hepsimlib.donors.nearest_centered_jax). A cell with fewer than
-``min_count`` donors uses its |p| cell, then every donor (fallback levels 1 and 2).
+among a window sorted by centre radius (hepsimlib.donors.nearest_centered_jax). The metric (mm at the tracker) weights
+the helix's outer radius about the axis r_max = rc + R and its signed counterpart rc - R (rc centre radius, R radius;
+|rc - R| is the closest approach to the axis) equally, which is the same as weighting rc and R by sqrt(2) W_RMAX each,
+and the tan-dip lever; the centre azimuth (modulo the symmetry angle) and the entry phase about the centre count less
+(W_ANGLE). The drawn ``nrow`` follows r_max and the response's CE cuts act on r_max and d0, so r_max and d0 are
+matched first. The price is a larger residual centre azimuth: the donor's digis are moved only by the nearest
+rotation of the symmetry, so they lie up to rc pi / nsym (typically a few cm) from where the query's own helix runs.
+A cell with fewer than ``min_count`` donors uses its |p| cell, then every donor (fallback levels 1 and 2).
 
     tab = build(has_entry, x, p, t, nrow, digis, cond, axis_xy, bz)        # host, from a default-chain training run
     save(path, tab); dl = to_device(load(path), dtype)
@@ -45,6 +50,9 @@ TANDIP_EDGES = np.round(np.arange(0.30, 1.501, 0.05), 6)
 K = 4                           # nearest donors drawn among
 MAX_DISTANCE = 15.0             # mm in centre radius: the search window half-width in the sorted key
 Z_LEVER = 3000.0                # mm: tan-dip lever arm of the metric (z extent of the tracker)
+W_RMAX = 3.0                    # metric weights: rc + R and rc - R (centre radius +- radius) ...
+W_RMIN = 3.0
+W_ANGLE = 0.3                   # ... against the centre azimuth and the entry phase (both as arc lengths)
 FALLBACK = "cell_level"         # 0 (|p|, tan dip) cell, 1 |p| cell, 2 every donor
 DIGI_FIELDS = ("sid", "tdc", "tdc_frac", "tot", "pmp", "adc", "t_rel")
 
@@ -344,18 +352,20 @@ def _register_once():
 
 
 def _metric(dl, q, cand):
-    """Squared helix distance (mm^2) of each query to the donors at sorted positions cand [M, W]."""
+    """Squared helix distance (mm^2) of each query to the donors at sorted positions cand [M, W]: r_max and r_min
+    (weights W_RMAX, W_RMIN), the tan-dip lever, and the centre azimuth and entry phase as arc lengths (W_ANGLE)."""
     import jax.numpy as jnp
     r = dl.sorted_rows[cand]
     theta = 2.0 * np.pi / dl.nsym
-    rcq = q["rc"][:, None]
-    d_rc = rcq - dl.d_rc[r]
-    d_al = _wrap(q["ap"][:, None] - dl.d_ap[r], theta, jnp) * rcq
-    d_ps = _wrap(q["psi"][:, None] - dl.d_psi[r], 2.0 * np.pi, jnp) * q["R"][:, None]
-    d_R = 2.0 * (q["R"][:, None] - dl.d_R[r])
+    rcq, Rq = q["rc"][:, None], q["R"][:, None]
+    rcd, Rd = dl.d_rc[r], dl.d_R[r]
+    d_rmax = W_RMAX * ((rcq + Rq) - (rcd + Rd))
+    d_rmin = W_RMIN * ((rcq - Rq) - (rcd - Rd))
+    d_al = W_ANGLE * _wrap(q["ap"][:, None] - dl.d_ap[r], theta, jnp) * rcq
+    d_ps = W_ANGLE * _wrap(q["psi"][:, None] - dl.d_psi[r], 2.0 * np.pi, jnp) * Rq
     lam = jnp.maximum(q["lam"][:, None], 0.2)
     d_la = Z_LEVER * (q["lam"][:, None] - dl.d_lam[r]) / (lam * lam)
-    return d_rc ** 2 + d_al ** 2 + d_ps ** 2 + d_R ** 2 + d_la ** 2
+    return d_rmax ** 2 + d_rmin ** 2 + d_al ** 2 + d_ps ** 2 + d_la ** 2
 
 
 BLOCK = 16384                   # queries per donor-search block: memory ~ BLOCK x window distances
@@ -423,9 +433,26 @@ def cond_scalars(c):
 _SCALARS = ("lsb", "start", "upper", "ewend", "t_search", "max_tdc", "max_adc", "etd", "mb")
 
 
+def _width(limit, smallest=np.int32):
+    """The narrowest of smallest, int32, int64 that holds 0..limit (the copy width of a clipped digi column)."""
+    for d in (smallest, np.int32, np.int64):
+        if limit <= np.iinfo(d).max:
+            return d
+    raise OverflowError(f"digi column limit {limit} does not fit int64")
+
+
+def _capacity(dl, donor):
+    """Rows of the transfer buffer: the drawn donors' digi total rounded up to a power of two (at least 1024)."""
+    import jax.numpy as jnp
+    lengths = jnp.where(donor >= 0, dl.offsets[jnp.maximum(donor, 0) + 1] - dl.offsets[jnp.maximum(donor, 0)], 0)
+    total = int(jnp.sum(lengths))
+    return 1 << max(10, int(np.ceil(np.log2(max(total, 1)))))
+
+
 def _transfer_kernel(dl, donor, rot, shift, off, ped, ra, capacity, lsb, start, upper, ewend, t_search, max_tdc,
                      max_adc, etd, mb):
     import jax.numpy as jnp
+    from jax import lax
     from hepsimlib import donors as HD
     from trkfastsim.digi import digitize as D
     ev, src, valid, _, overflow = HD.gather_rows_jax(dl.offsets, donor, capacity)
@@ -461,13 +488,19 @@ def _transfer_kernel(dl, donor, rot, shift, off, ped, ra, capacity, lsb, start, 
     keep = valid & jnp.where(ra[us], ok_all, ok_norm)
     adc = jnp.clip(g["adc"][src].astype(jnp.int64) + (ped[us] - ped[us_d])[:, None], 0, max_adc)
     n = jnp.sum(keep)
-    order = jnp.argsort(~keep, stable=True)                 # kept rows first, in (event, donor digi) order
-    out = dict(ev=ev, sid=sid, tdc=tdc, tot=g["tot"][src].astype(jnp.int64), pmp=g["pmp"][src].astype(jnp.int64),
-               adc=adc, step=jnp.full((capacity, 2), -1, jnp.int64), t_analog=t_analog)
+    # kept rows first, in the digitiser's order (event, StrawId, time): the rotation permutes straw ids. Ties keep the
+    # (event, donor digi) order (the row index is the last key), so this is numpy's stable lexsort of the kept rows.
+    iota = jnp.arange(capacity, dtype=jnp.int64)
+    *_, order = lax.sort(((~keep).astype(jnp.int32), ev.astype(jnp.int64), sid, t_analog[:, 0], iota), num_keys=5)
+    # the integer digi columns leave the device at their stored widths (transfer widens them to int64 on the host: the
+    # same values with about a third of the bytes to copy); the step column is all -1 and is made on the host
+    out = dict(ev=ev, sid=sid.astype(jnp.int32), tdc=tdc.astype(_width(max_tdc)), tot=g["tot"][src],
+               pmp=g["pmp"][src], adc=adc.astype(_width(max_adc, np.int16)), t_analog=t_analog)
     return {k_: v[order] for k_, v in out.items()}, n, overflow
 
 
 _KERNELS = {}
+_SLICES = {}
 
 
 def transfer(dl, draw, cs):
@@ -476,19 +509,28 @@ def transfer(dl, draw, cs):
     import jax
     import jax.numpy as jnp
     donor = draw["donor"]
-    lengths = jnp.where(donor >= 0, dl.offsets[jnp.maximum(donor, 0) + 1] - dl.offsets[jnp.maximum(donor, 0)], 0)
-    total = int(jnp.sum(lengths))
-    cap = 1 << max(10, int(np.ceil(np.log2(max(total, 1)))))
+    cap = _capacity(dl, donor)
     sc = tuple(cs[k] for k in _SCALARS)
     key = (cap,) + sc
     if key not in _KERNELS:
         _KERNELS[key] = jax.jit(lambda dl_, d, r, s, o, pd, ra: _transfer_kernel(dl_, d, r, s, o, pd, ra, cap, *sc))
     out, n, overflow = _KERNELS[key](dl, donor, draw["rot"], draw["shift"], jnp.asarray(cs["off"], jnp.float64),
                                      jnp.asarray(cs["ped"], jnp.int64), jnp.asarray(cs["ra"], bool))
-    n = int(n)
-    if int(overflow):
+    h = jax.device_get(dict(n=n, overflow=overflow))
+    n = int(h["n"])
+    if int(h["overflow"]):
         raise OverflowError("hit library transfer: capacity exceeded")
-    out = {k: np.asarray(v)[:n] for k, v in jax.device_get(out).items()}     # cut on the host: no per-n compile
-    # the rotation permutes straw ids: back to the digitiser's order (event, StrawId, time), as consumers expect
-    order = np.lexsort((out["t_analog"][:, 0], out["sid"], out["ev"]))
-    return {k: v[order] for k, v in out.items()}
+    # sorted on the device (the kernel), kept rows first. Only the first m >= n rows are copied, m rounded up to a
+    # sixteenth of the capacity (one jitted slice per m: at most 17 per capacity, so new data soon compiles nothing),
+    # then cut to n on the host and widened to the digitiser's dtypes: compact, writable arrays (a view would keep the
+    # whole copied buffer alive, read-only)
+    q = max(cap // 16, 1)
+    m = min(cap, -(-n // q) * q)
+    if m not in _SLICES:
+        _SLICES[m] = jax.jit(lambda o: {k: v[:m] for k, v in o.items()})
+    host = jax.device_get(_SLICES[m](out))
+    res = dict(ev=np.array(host["ev"][:n]))
+    res.update({k: np.array(host[k][:n], np.int64) for k in ("sid", "tdc", "tot", "pmp", "adc")})
+    res["step"] = np.full((n, 2), -1, np.int64)
+    res["t_analog"] = np.array(host["t_analog"][:n], np.float64)
+    return res

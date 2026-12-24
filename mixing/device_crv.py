@@ -19,13 +19,14 @@ CAPACITIES = ("substeps", "photons", "thermal", "ct1", "ct2", "ct3", "pixel_shor
               "waveform_samples", "digis", "reco_waveforms", "reco_samples", "pulse_rounds",
               "coinc_hits", "coinc_combinations")
 OPTIONS = {"waveform": ("dense", "scatter"), "digi_starts": ("dense", "rows"), "pulse_scan": ("dense", "bounded"),
-           "thermal_counters": ("all", "hit"), "cluster_fields": ("off", "on"), "binomial": ("jax", "stable")}
+           "thermal_counters": ("all", "hit"), "cluster_fields": ("off", "on"), "binomial": ("jax", "stable"),
+           "pulse_model": ("fit", "closed_form"), "sipm_input": ("padded", "compact")}
 # the default of each option: the exact restructures (digi_starts "rows", pulse_scan "bounded") are on, "dense" stays
 # selectable as their equality reference; waveform "dense" and thermal_counters "all" (no approximation) as before
 # cluster_fields "on" adds the member-derived columns a deadtime ladder reads (tstart, tend, nhits, pe_layer, pe_side);
 # "off" (default) leaves the program and its outputs as they were
 DEFAULTS = {"waveform": "dense", "digi_starts": "rows", "pulse_scan": "bounded", "thermal_counters": "all",
-            "cluster_fields": "off", "binomial": "jax"}
+            "cluster_fields": "off", "binomial": "jax", "pulse_model": "fit", "sipm_input": "padded"}
 STEP_FLOATS = ("edep", "x0", "y0", "z0", "x1", "y1", "z1", "px0", "py0", "pz0", "p1", "len")
 PERIOD = 1695.0
 
@@ -221,6 +222,9 @@ class Adapter:
     substep_blocks: tuple = ()
     kind: str = "physics"
     support: tuple = ("crv_digis", "crv_reco")
+    pulse_model: str = "fit"
+    sipm_input: str = "padded"
+    sipm_inputs: int = 0
 
     @property
     def metadata(self):
@@ -237,6 +241,9 @@ class Adapter:
                     **({"photon_blocks": list(self.photon_blocks)} if self.photon_blocks else {}),
                     **({"binomial": self.binomial} if self.binomial != "jax" else {}),
                     **({"substep_blocks": list(self.substep_blocks)} if self.substep_blocks else {}),
+                    **({"pulse_model": self.pulse_model} if self.pulse_model != "fit" else {}),
+                    **({"sipm_input": self.sipm_input, "sipm_inputs": self.sipm_inputs}
+                       if self.sipm_input != "padded" else {}),
                     unsupported=["traps", "NZS", "background", "fused response"],
                     validation="local kernel/packing tests; no production closure or memory qualification")
 
@@ -330,7 +337,8 @@ class Adapter:
         sub_blocks, arrival_blocks = [], []
         for j, (block, blockkey) in enumerate(zip(self.blocks, keys)):
             # photon_blocks: this block's arrival buffer (default: the shared capacity). Its photons are padded back to
-            # the shared width below, so the SiPM stage sees every photon at the same position. substep_blocks: this
+            # the shared width below (sipm_input "padded"), so the SiPM stage sees every photon at the same position
+            # ("compact" ranks the live hits instead, which does not depend on the width either). substep_blocks: this
             # block's substep buffer, only with binomial "stable": jax.random.binomial (kernel_a's default) is not
             # prefix-stable, its rejection loop runs until every element of the array is accepted and keeps the last
             # acceptance, so a smaller buffer changes its draws; the stable sampler's draws do not depend on it
@@ -363,7 +371,7 @@ class Adapter:
             numeric_error |= jnp.any(valid & ~jnp.isfinite(times))
             valid &= ((assets["status"][channel] & 0b101) == 0) & (times <= self.cfg.window[1])
             block_photons = dict(chan=ev[rr] * CH.CHAN_MULT + channel, time=times, photon=rr, mask=valid)
-            if ab < cap["photons"]:
+            if ab < cap["photons"] and self.sipm_input == "padded":
                 block_photons = {name: jnp.pad(value, (0, cap["photons"] - ab)) for name, value in block_photons.items()}
             photons.append(block_photons)
         optical = {name: jnp.concatenate([p[name] for p in photons]) for name in photons[0]}
@@ -377,13 +385,28 @@ class Adapter:
         mask = jnp.concatenate([optical["mask"], dark["mask"]])
         root = jnp.concatenate([optical["photon"], jnp.full(cap["thermal"], -1, jnp.int64)])
         pixels = jnp.concatenate([jnp.full(optical["time"].size, -1, jnp.int64), dark["pixel"]])
+        sipm_over, sipm_used, draws = None, None, "offset"
+        if self.sipm_input == "compact":
+            # the live hits only, optical (block, then arrival order) then thermal, each at its rank among them: a
+            # hit's position depends on the data alone, and with the "section" draws so do its SiPM draws (no
+            # capacity moves them; another stream than "padded", same law)
+            size = self.sipm_inputs
+            sipm_used = mask.sum()
+            sipm_over = sipm_used > size
+            dest = jnp.where(mask, jnp.cumsum(mask) - 1, size)
+
+            def compact(value, fill):
+                return jnp.full(size, fill, value.dtype).at[dest].set(value, mode="drop")
+            slot, time, mask = compact(slot, 0), compact(time, 0), compact(mask, False)
+            root, pixels = compact(root, -1), compact(pixels, -1)
+            draws = "section"
         s = self.cfg.sipm
         total = slot.size + cap["ct1"] + cap["ct2"] + cap["ct3"]
         result = SJ.device_sipm(slot, time, mask, keys[-1], assets["pixel_cum"], self.pmap_ncol, assets["dead"],
                                assets["q_ct"], s.overvoltage, s.time_constant, s.p1, s.p2, s.capacitance,
                                slot.size, cap["ct1"], cap["ct2"], cap["ct3"], total, cap["pixel_short"],
                                cap["pixel_long_streams"], cap["pixel_long_hits"], s.n_pixels_x, s.n_pixels_y,
-                               pixel_override=pixels)
+                               pixel_override=pixels, **({"draws": draws} if draws != "offset" else {}))
         out = dict(chan=result["slot"], time=result["time"], charge=result["charge"], pe=result["pe"],
                    photon=root[jnp.minimum(result["root"], root.size - 1)], mask=result["fired"])
         order = jnp.lexsort((out["time"], out["chan"], ~out["mask"]))
@@ -393,8 +416,12 @@ class Adapter:
                       crv_substeps=sub_over, crv_photons=arrival_over, crv_thermal=thermal_over,
                       crv_optics_numeric=numeric_error,
                       crv_sipm_candidates=result["candidate_overflow"], crv_pixel_streams=result["stream_overflow"])
+        if sipm_over is not None:
+            errors["crv_sipm_inputs"] = sipm_over
         if report:
             out["usage"] = {"substeps": sub_used, "photons": arrival_used, "thermal": dark["demand"]}
+            if sipm_used is not None:
+                out["usage"]["sipm_inputs"] = sipm_used
             if block_usage:
                 out["usage"].update(substeps_blocks=jnp.stack(sub_blocks), photons_blocks=jnp.stack(arrival_blocks))
         return out, errors
@@ -517,7 +544,8 @@ class Adapter:
         channels, event = ch[first], d["ev"][first]
         p = FJ.reconstruct_dense(adc, jnp.minimum(n, L), d["starttdc"][first], assets["pedestal"][channels],
                                 assets["pulsearea"][channels], assets["pulseheight"][channels], cfg=self.pcfg,
-                                **({"bounded": True} if self.pulse_mode == "bounded" else {}))
+                                **({"bounded": True} if self.pulse_mode == "bounded" else {}),
+                                **({"model": self.pulse_model} if self.pulse_model != "fit" else {}))
         valid = p["found"] & (n > 0)[:, None]
         if self.pcfg.ignore_channels:
             valid &= ((assets["raw_status"][channels] & 0b010) == 0)[:, None]
@@ -610,15 +638,27 @@ class Adapter:
         holds its hits of the sector type, [batch, coinc_hits] first, then [events, hits] per tier. The finder is
         pairwise in the hits, so a few wide rows cost far less than one wide buffer for every event. Each event's
         hits keep their rank in its row, and the rows come back in (event, rank) order: the clusters of the single
-        buffer wide enough for every event, to rounding (the finder's sums run over the row width)."""
+        buffer wide enough for every event, to rounding (the finder's sums run over the row width).
+        A tier [events, hits, slots, cluster_slots] runs the combinations with `slots` filtered hits per (first-stage
+        cluster, layer) and at most `cluster_slots` multi-layer clusters per row (find_dense cluster_slots, as the host
+        finder's CLUSTER_TIERS): the same combinations as the per-(side, layer) slots, so the same clusters, with far
+        fewer slots on busy rows; [events, hits] tiers use coinc_combinations per (side, layer).
+        report: the largest hits of an event (coinc_max_hits), the events of each tier (coinc_tier_<k>_events), and,
+        when a tier has cluster slots, the slots and multi-layer clusters a row needs, for the main buffer
+        (coinc_slots) and each tier (coinc_tier_<k>_slots, coinc_tier_<k>_clusters; find_dense slot_demand and
+        cluster_demand)."""
         B = timing["event_mask"].size
-        widths = (self.capacities["coinc_hits"],) + tuple(h for _, h in self.coinc_tiers)
-        rows_of = (B,) + tuple(e for e, _ in self.coinc_tiers)
+        widths = (self.capacities["coinc_hits"],) + tuple(t[1] for t in self.coinc_tiers)
+        rows_of = (B,) + tuple(t[0] for t in self.coinc_tiers)
+        K0 = self.capacities["coinc_combinations"]
+        slots_of = ((K0, 0),) + tuple((t[2], t[3]) if len(t) == 4 else (K0, 0) for t in self.coinc_tiers)
         a = assets["coincidence"]
         ch = p["bar"] * 4 + p["sipm"]
         outputs, hit_over, comb_over, tier_over = [], jnp.array(False), jnp.array(False), jnp.array(False)
         hits_used = jnp.int64(0)
         tier_used = [jnp.int64(0)] * len(self.coinc_tiers)
+        slots_used = [jnp.int64(0)] * len(widths)
+        clusters_used = [jnp.int64(0)] * len(widths)
         for ti, (stype, ld, ns, uniform) in enumerate(self.coincidence_static):
             mask = p["mask"] & (a["stype"][ch] == stype)
             if self.fcfg.ignore_secondary_pulses:
@@ -658,10 +698,13 @@ class Adapter:
                 if dprec.SINGLE:
                     for name in ("t", "x", "y"):
                         args[name] = jnp.where(args["valid"], args[name] - args[name][:, :1], args[name])
+                K, cluster_slots = slots_of[k]
                 result = CJ.find_dense(**args, tp=a["types"][ti]["tp"], cu=a["types"][ti]["cu"],
-                                       ld=ld, ns=ns, uniform=uniform, K=self.capacities["coinc_combinations"],
-                                       k_tiers=_coinc_k_tiers())
+                                       ld=ld, ns=ns, uniform=uniform, K=K, k_tiers=_coinc_k_tiers(), demand=True,
+                                       **({"cluster_slots": cluster_slots} if cluster_slots else {}))
                 comb_over |= jnp.any(result["overflow"])
+                slots_used[k] = jnp.maximum(slots_used[k], jnp.max(result["slot_demand"]))
+                clusters_used[k] = jnp.maximum(clusters_used[k], jnp.max(result["cluster_demand"]))
                 position = result["pos"].reshape(-1, 3)
                 time = result["avgtime"] + (reference[:, None] if dprec.SINGLE else 0.)
                 ev = jnp.repeat(event_at, H)
@@ -684,6 +727,11 @@ class Adapter:
         if report:
             out["usage"] = {"coinc_max_hits": hits_used,
                             **{f"coinc_tier_{k}_events": n for k, n in enumerate(tier_used, start=1)}}
+            if any(len(t) == 4 for t in self.coinc_tiers):        # slot demands only with cluster-slot tiers
+                out["usage"].update({"coinc_slots": slots_used[0],
+                                     **{f"coinc_tier_{k}_slots": n for k, n in enumerate(slots_used[1:], start=1)},
+                                     **{f"coinc_tier_{k}_clusters": n
+                                        for k, n in enumerate(clusters_used[1:], start=1)}})
         return out, dict(crv_coinc_hits=hit_over, crv_coinc_tier_events=tier_over, crv_coinc_combinations=comb_over)
 
     def apply(self, collection, timing, assets, key):
@@ -738,9 +786,10 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     layer, and per layer and side); "off" (default) computes and returns none of them.
     `photon_blocks` (exact; absent by default): [photons, ...], one per charge block (table, reflector, sensor), each
     at most the shared photons: the block's arrival buffer, sized to its own demand (charges(..., report=True,
-    block_usage=True) reports it). Its photons are padded back to the shared width, so the SiPM stage and everything
-    after see the same photons at the same positions: same charges, digis, pulses and clusters (the arrival draws are
-    uniforms, prefix-stable under partitionable threefry, the JAX default).
+    block_usage=True) reports it). Its photons are padded back to the shared width (sipm_input "padded"; "compact"
+    ranks the live hits), so the SiPM stage and everything after see the same photons at the same positions: same
+    charges, digis, pulses and clusters (the arrival draws are uniforms, prefix-stable under partitionable threefry,
+    the JAX default).
     `binomial` "jax" (default) or "stable" (same law, a different random stream: outputs change, distributions do
     not; a new stream counts as an approximation option): kernel A's Binomial(n, p) substep arrivals by
     jax.random.binomial, whose draws depend on the substep buffer's size (its BTRS loop keeps each element's last
@@ -749,9 +798,24 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     `substep_blocks` (absent by default; needs binomial "stable"): [substeps, ...], one per charge block, each at most
     the shared substeps: the block's substep buffer sized to its own demand. With the stable sampler the charges,
     digis, pulses and clusters equal those of the shared substep buffer.
+    `sipm_input` "padded" (default) or "compact" (a different random stream of the same law, so an approximation
+    option; needs the capacity `sipm_inputs`): the SiPM stage's input. "padded" places every charge block's photons at
+    the shared photons width (padding included), then the thermal attempts, and draws by position in that list, so the
+    shared photons, thermal and cross-talk capacities select the stream. "compact" keeps only the live hits, optical
+    (block, then arrival order) then thermal, each at its rank among them, in a buffer of `sipm_inputs` slots, and
+    draws per section (scintfibrefastsim device_sipm draws="section"): the outputs do not depend on the photons,
+    photon_blocks, thermal, ct1-ct3, pixel_short, pixel_long_streams, pixel_long_hits or sipm_inputs capacities (any
+    sizes that hold the call; nor on substeps and substep_blocks with binomial "stable"; jax.random.binomial's draws
+    still depend on substeps), as every draw is a prefix of its own section under partitionable threefry (the JAX
+    default), and the SiPM stage processes the live hits instead of every padded slot. crv_sipm_inputs flags a call
+    with more live hits (an error: the thermal hits come last, so they are the ones that would not fit);
+    charges(report=True) reports their number (usage "sipm_inputs").
     Approximation (on in the W6 default capacity file; the code default stays "all"): `thermal_counters` "hit" draws SiPM thermal noise (dark counts) only on the four SiPMs of
     the counters that have an in-window step in the event, instead of on every SiPM ("all", default). A counter with
     no step then has no thermal hits; with the Run 1A conditions such counters carried no digi in real mixed batches.
+    Approximation (absent by default): `pulse_model` "closed_form" gives each reco pulse the Gumbel through its largest
+    window sample and its two neighbours instead of the least-squares fit (crvfastsim.reco.pulsefit_jax._three_point);
+    "fit" (default) is the fit.
     """
     if not jax.config.jax_enable_x64:
         raise ValueError("JAX_ENABLE_X64=1 is required")
@@ -761,6 +825,7 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     tiers = capacities.pop("coinc_tiers", None)
     photon_blocks = capacities.pop("photon_blocks", None)
     substep_blocks = capacities.pop("substep_blocks", None)
+    sipm_inputs = capacities.pop("sipm_inputs", None)
     for name, value in options.items():
         if value not in OPTIONS[name]:
             raise ValueError(f"CRV option {name} must be one of {OPTIONS[name]}")
@@ -770,11 +835,12 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     cap = dict(capacities)
     if any(type(v) is not int or v < 1 for v in cap.values()):
         raise ValueError("CRV capacities must be positive Python integers")
-    if tiers is not None:   # [[events, hits], ...]: wider hit rows for the few events with many hits
+    if tiers is not None:   # [[events, hits(, slots, cluster_slots)], ...]: wider hit rows for the few busy events
         if (not isinstance(tiers, (list, tuple)) or not tiers
-                or any(not isinstance(t, (list, tuple)) or len(t) != 2 or any(type(v) is not int or v < 1 for v in t)
-                       for t in tiers)):
-            raise ValueError("CRV coinc_tiers must be a non-empty list of [events, hits] positive integers")
+                or any(not isinstance(t, (list, tuple)) or len(t) not in (2, 4)
+                       or any(type(v) is not int or v < 1 for v in t) for t in tiers)):
+            raise ValueError("CRV coinc_tiers must be a non-empty list of [events, hits] or [events, hits, slots, "
+                             "cluster_slots] positive integers")
         widths = [cap["coinc_hits"]] + [t[1] for t in tiers]
         if any(b <= a for a, b in zip(widths, widths[1:])):
             raise ValueError("CRV coinc_tiers hits must increase, from above coinc_hits")
@@ -794,6 +860,11 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
             raise ValueError("CRV substep_blocks must be positive integers per charge block, each at most the shared "
                              "substeps")
         substep_blocks = tuple(substep_blocks)
+    if options["sipm_input"] == "compact":   # the live SiPM hits (optical and thermal) of a call
+        if type(sipm_inputs) is not int or sipm_inputs < 1:
+            raise ValueError("CRV sipm_input 'compact' needs the capacity sipm_inputs, a positive integer")
+    elif sipm_inputs is not None:
+        raise ValueError("CRV capacity sipm_inputs is only used with sipm_input 'compact'")
     if cap["reco_samples"] < 3 or cap["waveform_samples"] < 3:
         raise ValueError("waveform buffers need at least three samples")
     cond = readout.apply(cond, geom, counters)
@@ -911,4 +982,5 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
                    cfg, w, pcfg, fcfg, geom.nbars, len(ufeb), pmap.shape[1], options["waveform"],
                    options["digi_starts"], options["pulse_scan"], options["thermal_counters"], tiers or (),
                    options["cluster_fields"], _per_block("photon_blocks", photon_blocks, blocks), options["binomial"],
-                   _per_block("substep_blocks", substep_blocks, blocks))
+                   _per_block("substep_blocks", substep_blocks, blocks), sipm_input=options["sipm_input"],
+                   sipm_inputs=sipm_inputs or 0, pulse_model=options["pulse_model"])

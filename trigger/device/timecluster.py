@@ -65,6 +65,10 @@ LANES = None                  # gathered clusters per mapped step: None = by bac
 REFINE_CAP = 128              # refine's MVA on the members, this many rows at a time (in index order)
 UNROLL = None                 # samples per iteration of the P^2 and mean loops: None = by backend (_unroll)
 MEDIAN = "p2"                 # per-cluster t0 / position median: "p2" (boost's weighted P^2, stock) or "exact"
+LOOPS = "stock"               # prefilter / refine / recover: "stock" (one hit per iteration), "bulk" (every offending
+                              # hit per iteration, until none) or "once" (one bulk pass each); approximation tc_loops
+SUMS = "stock"                # clusterMean's sums: "stock" (float sums in hit order) or "tree" (one reduction each,
+                              # approximation tc_sums: the rounding of the sums changes)
 PAIR_TIERS = (1, 2, 4)        # pair capacities K x t tried in turn before the full path (time_clusters_multi_pairs)
 ORDER_NONE = np.int32(2 ** 30)       # TimeCluster hit-order key of a non-member
 INVSQRT12 = np.float32(1.0 / math.sqrt(12.0))
@@ -360,6 +364,13 @@ def _wp2_run(samples, w, mi, n):
     return st
 
 
+def _sums():
+    """SUMS, checked: "stock" or "tree" (approximation tc_sums)."""
+    if SUMS not in ("stock", "tree"):
+        raise ValueError(f"timecluster.SUMS must be 'stock' or 'tree', not {SUMS!r}")
+    return SUMS
+
+
 def _median():
     """MEDIAN, checked: "p2" (stock) or "exact" (approximation tc_median)."""
     if MEDIAN not in ("p2", "exact"):
@@ -386,6 +397,13 @@ def _wmed(samples, w, m, extra, extra_w, extra_on):
 def _wp2_init(L):
     z = jnp.zeros((L, 5), F32)
     return jnp.zeros(L, I32), jnp.zeros(L, F32), z, z, z
+
+
+def _loops():
+    """LOOPS, checked: "stock", "bulk" or "once" (approximation tc_loops)."""
+    if LOOPS not in ("stock", "bulk", "once"):
+        raise ValueError(f"timecluster.LOOPS must be 'stock', 'bulk' or 'once', not {LOOPS!r}")
+    return LOOPS
 
 
 def _members(m):
@@ -432,7 +450,7 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
     idx = jnp.arange(H, dtype=I32)
 
     def mva_of(x):
-        return mva.evaluate_stock(net_c, x, layers)
+        return mva.evaluate_level(net_c, x, layers)   # mva.LEVEL: stock unless approximation mva
 
     def inputs(t0, pphi, rows=None):
         c_, p_, f_ = (cht, phi_h, feats) if rows is None else (cht[rows], phi_h[rows], feats[rows])
@@ -475,6 +493,59 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
         o = (c[5].at[i].set(c[6]), c[6] + 1) if order else ()
         return (m.at[i].set(True), nsh, t0, t0err, p) + o
 
+    def bulk(c, sel, sign):
+        # approximation tc_loops: remove (sign -1) or add (sign +1) every hit in sel at once; the count, t0 (weighted
+        # mean), t0err (the parallel-variance form of remove/add's running spread) and position combined in one step.
+        # Products rounded as written (exact.m) and IEEE quotients (_div), as remove/add; the sums over the hit axis
+        # may round differently between paths (their reduction order is the compiler's).
+        m, nsh, t0, t0err, p = c[:5]
+        nb_i = jnp.sum(jnp.where(sel, nsh_i, 0)).astype(I32)
+        wb = jnp.where(sel, _d(nsh_i), 0.0)
+        nb, N = _d(nb_i), _d(nsh)
+        Nn = N + sign * nb
+        ok = Nn > 0
+        any_ = nb_i > 0
+        dd = jnp.where(ok, Nn, 1.0)
+        sc = jnp.sum(_m(wb, _d(cht)))                 # exact: integer weights x float times
+        cb = _div(sc, jnp.maximum(nb, 1.0))
+        dc = _d(cht) - cb
+        sb = jnp.sum(_m(wb, dc, dc))
+        S = _m(t0err, t0err, N)
+        if sign > 0:                                  # t0 kept as a float, as remove/add keep it
+            t0n = _d(_f(_div(_m(N, t0) + sc, dd)))
+            Sn = S + sb + _div(_m(cb - t0, cb - t0, N, nb), dd)
+        else:
+            t0n = _d(_f(_div(_m(N, t0) - sc, dd)))
+            Sn = S - sb - _div(_m(cb - t0n, cb - t0n, Nn, nb), jnp.where(N > 0, N, 1.0))
+        t0e = jnp.where(Sn > 0.0, jnp.sqrt(_div(jnp.where(Sn > 0.0, Sn, 1.0), dd)), t0err)
+        upd = ok & any_ & ~is_calo
+        t0 = jnp.where(upd, t0n, t0)
+        t0err = jnp.where(upd, t0e, t0err)
+        pn = _f(_div(_m(_d(p), N) + sign * jnp.sum(_m(wb[:, None], _d(pos)), 0), dd))
+        p = jnp.where(ok & any_, pn, p)
+        if sign > 0:
+            nsh = jnp.where(ok, (nsh + nb_i) & 0xFFFF, nsh)
+        else:                                         # every member removed: an empty cluster, count 0, dropped and
+            nsh = jnp.where(ok, (nsh - nb_i) & 0xFFFF, jnp.where(any_, 0, nsh)).astype(nsh.dtype)   # not recovered
+                                                      # (stock's last removal keeps one hit's count; it may recover)
+        o = tuple(c[5:])
+        if sign > 0:
+            m = m | sel
+            if order:
+                o = (jnp.where(sel, c[6] + jnp.cumsum(sel).astype(I32) - 1, c[5]), c[6] + jnp.sum(sel).astype(I32))
+        else:
+            m = m & ~sel
+        return (m, nsh, t0, t0err, p) + o
+
+    def bulk_loop(c, body, need_nsh):
+        # "bulk": body until it changes nothing; "once": one body
+        if loops == "once":
+            return body((c, jnp.bool_(True)))[0]
+        if need_nsh:
+            return jax.lax.while_loop(lambda st: st[1] & (st[0][1] > 0), body, (c, jnp.bool_(True)))[0]
+        return jax.lax.while_loop(lambda st: st[1], body, (c, jnp.bool_(True)))[0]
+
+    loops = _loops()
     m0 = sd["members"] & ok0
     # initCluster
     nsh0 = jnp.sum(jnp.where(m0, nsh_i, 0)) & 0xFFFF
@@ -501,7 +572,14 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
     if order:
         c = c + (jnp.where(m0, idx, ORDER_NONE), jnp.int32(H))
 
-    if s["prefilter"]:
+    if s["prefilter"] and loops != "stock":
+        def pf_bulk(st):
+            c, _ = st
+            pphi = poly_atan2(c[4][1], c[4][0])
+            sel = c[0] & (jnp.abs(_angles_dphi(phi_h, pphi)) > k["maxdphi"])
+            return bulk(c, sel, -1), jnp.any(sel)
+        c = bulk_loop(c, pf_bulk, True)
+    elif s["prefilter"]:
         def pf_body(st):
             c, _ = st
             pphi = poly_atan2(c[4][1], c[4][0])
@@ -532,8 +610,13 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
                     sw, ws, wm2, sx = (jnp.where(on, a_, b_) for a_, b_ in zip(new, (sw, ws, wm2, sx)))
             return j + U, sw, ws, wm2, sx
         z1 = jnp.zeros((), F32)
-        _, sw, ws, wm2, sx = jax.lax.while_loop(lambda a: a[0] < cnt, acc,
-                                                (jnp.int32(0), z1, z1, z1, jnp.zeros(3, F32)))
+        if _sums() == "tree":                        # approximation tc_sums: one reduction, not the hit-order sums
+            wm = jnp.where(m, wf, np.float32(0.0))
+            sw, ws = jnp.sum(wm), jnp.sum(_m(cht, wm))
+            wm2, sx = jnp.sum(_m(wm, _m(cht, cht))), jnp.sum(_m(pos, wm[:, None]), 0)
+        else:
+            _, sw, ws, wm2, sx = jax.lax.while_loop(lambda a: a[0] < cnt, acc,
+                                                    (jnp.int32(0), z1, z1, z1, jnp.zeros(3, F32)))
         swx = jnp.stack([sw, sw, sw])
         if useccpos:
             cw = np.float32(k["ccwt"])
@@ -546,7 +629,15 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
         t0 = jnp.where(is_calo, c[2], _d(mean))
         t0err = jnp.where(is_calo, c[3], t0e_m)
         c = (m, c[1], t0, t0err, _div(sx, swx)) + tuple(c[5:])      # elementwise: no reciprocal product
-        if s["refine"]:
+        if s["refine"] and loops != "stock":
+            def rf_bulk(st):
+                c, _ = st
+                pphi = poly_atan2(c[4][1], c[4][0])
+                v = mva_of(inputs(c[2], pphi))
+                sel = c[0] & (v < np.float32(100.0)) & (v < k["minkeep"])
+                return bulk(c, sel, -1), jnp.any(sel)
+            c = bulk_loop(c, rf_bulk, True)
+        elif s["refine"]:
             cap = min(H, REFINE_CAP)
 
             def worst_all(c, pphi):
@@ -583,7 +674,18 @@ def _cluster(ev, sd, ok0, s, net, cnet=None):
                 bad = (mn < np.float32(100.0)) & (mn < k["minkeep"])
                 return jax.lax.cond(bad, lambda: remove(c, i), lambda: c), bad
             c, _ = jax.lax.while_loop(lambda st: st[1] & (st[0][1] > 0), rf_body, (c, jnp.bool_(True)))
-        if s["recover"]:
+        if s["recover"] and loops != "stock":
+            def rc_bulk(st):
+                # recoverHits with the cluster held fixed over the pass: every windowed non-member above minadd at once
+                c, _ = st
+                pphi = poly_atan2(c[4][1], c[4][0])
+                dti = _f(jnp.abs(_d(cht) - c[2]))
+                cheap = (valid & ~c[0] & (_d(dti) < k["maxdt"] + c[3])
+                         & (jnp.abs(_angles_dphi(phi_h, pphi)) < k["maxdphi"]))
+                sel = cheap & (mva_of(inputs(c[2], pphi)) > k["minadd"])
+                return bulk(c, sel, 1), jnp.any(sel)
+            c = jax.lax.cond(c[1] > 0, lambda c: bulk_loop(c, rc_bulk, False), lambda c: c, c)
+        elif s["recover"]:
             def rc_pass(st):
                 c, _ = st
                 pphi = poly_atan2(c[4][1], c[4][0])

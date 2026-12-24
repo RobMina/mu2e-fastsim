@@ -227,8 +227,9 @@ steep muons at other offsets. A wider window also passes more accidental coincid
 CRY on the device with the stock Run 2 CosmicCRY preset (`CosmicConfig.run2`, core `docs/device-cry.md`), the
 preselected muons through the overburden with the stage-C device world transport of the extracted chain
 (`DeviceTransport.world` and its band-weighted Highland scattering to the MSC plane), then the Run 2 proxy. Only the
-proxy is Run 2-specific. Materials without loss constants above the plane (`G4_C`, `G4_Fe`, `Scintillator` in Run 2)
-are transported as concrete, the host `world_loss` rule; the sample provenance lists them. `--transport jax` on gen
+proxy is Run 2-specific. Materials without loss constants above the plane (`G4_C`, `Scintillator` in Run 2; `G4_Fe`
+until hep-simkernels registered it at 36df6b08) are transported as concrete, the host `world_loss` rule; the sample
+provenance lists them, and `merge` refuses shards whose lists differ. `--transport jax` on gen
 tables runs the same transport on stock CRY; `entrycmp` compares samples per generated CRY event; `subset` takes the
 first chunks of a device sample. Large samples are built as independent shards, each with its own `--seed` and
 `--run` (the run is column 0 of `event_key`, so keys of different shards never collide), then joined with

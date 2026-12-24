@@ -52,6 +52,8 @@ configuration, gives:
   doubles when a block needs more), so the tier keeps the faster per-block path. A grown per-block width does not
   change the pulses; a grown shared `photons`, `thermal` or `ct1`-`ct3` buffer does (another stream of the same law,
   see above).
+- With the compact SiPM input (`"sipm_input": "compact"`, `device_crv`; no shipped file sets it), `sipm_inputs`
+  doubles on `crv_sipm_inputs` and scales with a new tier's rows.
 - A group with more steps than the top tier gets a new tier of 1.25 times its rows, with its step-driven buffers
   (including the SiPM cross-talk candidates) scaled from the top one.
 - The run report counts the promotions, regrowths and new tiers (`route_stats`), the promotions and regrowths per overflow flag (`promoted_by`, `regrown_by`), gives each tier's capacities at the end of the run (`tier_capacities`): a run that regrew a buffer shows the size to put in this file. `route_stats.demand` gives, per tier, the largest demand of each charge buffer and of each block over the groups that ran on it, those that overflowed it included (the arrival demand only where the substeps fit): the input of a refit.
