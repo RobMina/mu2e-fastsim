@@ -343,7 +343,7 @@ def test_tsdevice_vacuum_step_level_reaches_the_settings(monkeypatch, tmp_path):
             dev.main(base + extra)
     assert seen == [(20.0, 0.1), (20.0, 0.1), (20.0, 0.0), (0.0, 0.1), (20.0, 0.0), (0.0, 0.1)]
     assert ds_seen == [5.0, 5.0, 5.0, 5.0, 10.0, 5.0]     # ds_step: the W1 chain keeps 5 mm at the default level
-    assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0, "ds": 10.0}
+    assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0, "ds": 10.0, "ds_long": 20.0}
     assert BA.W1.select("fidelity").apply_kwargs({}) == {"arm": "stock-ds", "vacuum_step": 0.0, "ds": 5.0}
     assert BA.W1.select("default").apply_kwargs({}) == {}
 
