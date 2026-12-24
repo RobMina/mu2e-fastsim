@@ -90,7 +90,8 @@ _TRACKER = (
         levels=("transported", "sampled"), default="transported", sets={"sampled": {"nrow_library": "default"}},
         fidelity="transported", alternative=NONE,
         stock="Geant4 tracker steps; the transported rows are the closer model (the library is built from them)",
-        switch="DeviceChain(nrow_library=); bench entry cetracker:bench_run (not the cetracker CLI, which writes steps)"),
+        switch="DeviceChain(nrow_library=); bench entries cetracker:bench_run (CE stops) and bench_run_starts (W3/W4 "
+               "generator files), not the cetracker CLI, which writes steps"),
     Approximation(
         "tracker_hits", "tracker digis and the response layer's rows per track: from the tracker transport, albedo "
         "and digitiser (default), or drawn whole from the nearest training track of the default chain "
