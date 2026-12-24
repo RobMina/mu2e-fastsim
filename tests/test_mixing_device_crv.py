@@ -870,8 +870,10 @@ def test_sipm_model_expected_option(setup):
     """sipm_model "pixel" is the default and changes nothing (no metadata entry, the same outputs); "expected" (an
     approximation) is recorded in the metadata, gives each fired hit charge capacitance x overvoltage x PE with PE >= 1
     and no SiPM overflow, runs the whole chain, and keeps the total PE of the pixel model within its statistics (no
-    saturation at these occupancies); other names are refused."""
-    cap = capacity()
+    saturation at these occupancies); other names are refused.
+
+    photons 512: the helper's 128 overflows on some of the keys drawn here, in both dtypes."""
+    cap = capacity(photons=512)
     dense, explicit = adapter(setup, cap), adapter(setup, {**cap, "sipm_model": "pixel"})
     approx = adapter(setup, {**cap, "sipm_model": "expected"})
     assert dense.sipm_model == explicit.sipm_model == "pixel" and "sipm_model" not in dense.metadata

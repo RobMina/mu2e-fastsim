@@ -12,9 +12,10 @@ that made them:
   window's k-th highest layer deposit in ``edep_edges``), k the sector's coincidence layers (SectorMap.k).
 - Training (``Collector``, fed by the exact route batch by batch): each exact coincidence goes to its first member's
   unit, at the bin of its start time minus ``delay_ns`` (learned when None: the median distance from a
-  coincidence's start to the most energetic deposit bin of its unit before it), moved to the bin with the most onset
-  layers (layers above threshold in the bin itself) among that bin, the next one (a start just before its deposits'
-  bin edge) and those within the lookback before it; ties: the bin, the next one, then the nearest earlier one.
+  coincidence's start to the most energetic deposit bin of its unit before it), moved to the bin with an onset
+  (layers above threshold in the bin itself) and the most layers in its window, then the most onset layers, among
+  that bin, the next one (a start just before its deposits' bin edge) and those within the lookback before it; ties:
+  the bin, the next one, then the nearest earlier one.
   Every cell with at least one layer above threshold in its window is a library entry with the coincidences
   attributed to it (often none).
 - Response (``apply``): every cell with a layer above threshold draws one library entry of its key uniformly and
@@ -182,17 +183,19 @@ class Collector:
             return np.where(found, order[np.minimum(j, len(order) - 1)], -1)
         cell_of = cell_at(cb)
         # among the cells with an onset from lookback_ns before the bin to the bin after it (a start just before its
-        # deposits' bin edge), the one with the most onset layers; ties go to the bin itself, then the bin after,
-        # then the nearest earlier bin. Single-layer noise in the lookback thus never takes a track's coincidence.
+        # deposits' bin edge), the one with the most layers in its window, then the most onset layers; ties go to the
+        # bin itself, then the bin after, then the nearest earlier bin. A track whose deposits straddle a bin edge
+        # thus goes to its later cell (all its layers in the window), never to a cell that noise alone can make.
         look = int(round(cfg.lookback_ns / cfg.bin_ns))
         onset, best = np.full(len(cb), -1, np.int64), np.zeros(len(cb), np.int64)
         for off in (0, 1, *range(-1, -look - 1, -1)):
             c = cell_at(cb + off)
-            cur = np.zeros(len(cb), np.int64)
+            score = np.zeros(len(cb), np.int64)
             has = c >= 0
-            cur[has] = cells["cur"][c[has]]
-            better = cur > best
-            onset, best = np.where(better, c, onset), np.where(better, cur, best)
+            has[has] = cells["cur"][c[has]] > 0
+            score[has] = cells["nlay"][c[has]] * 8 + cells["cur"][c[has]]
+            better = score > best
+            onset, best = np.where(better, c, onset), np.where(better, score, best)
         cell_of = np.where(onset >= 0, onset, cell_of)
         # records sorted by cell; per cell: first record and count
         keep = cell_of >= 0
