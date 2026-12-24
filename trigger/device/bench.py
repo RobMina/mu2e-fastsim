@@ -33,9 +33,10 @@ run (default all: one transfer after the pass; the same results).
 than (S + 1) x N events. The chain and the read dumps are kept for later calls in the process (built once, as in a
 production job);
 TRIGGER_DEVICE_BLOCKS=tiered (default with the hit order, on a GPU and on a CPU): the pass's events of all files
-sorted by digi count and blocked by their hit axis (run.tiered_batches: E x H <= TRIGGER_DEVICE_HITBUDGET, default 2^18 padded hit
-slots, E from 128 to TRIGGER_DEVICE_EMAX = 8192), so most events share a few wide blocks and the host pays the
-per-call cost of a few calls per pass; every file still gets its own prescale counters; the same decisions bit for bit.
+sorted by digi count and blocked by their hit axis (run.tiered_batches: E x H <= TRIGGER_DEVICE_HITBUDGET, default
+2^18 padded hit slots, E from 128 to TRIGGER_DEVICE_EMAX = 8192), so most events share a few wide blocks and the host
+pays the per-call cost of a few calls per pass; every file still gets its own prescale counters; the same decisions
+bit for bit.
 fixed (default when TRIGGER_DEVICE_COMPACT=1 is set): TRIGGER_DEVICE_BATCH events per block, per file.
 `step(data)` runs a whole pass: host -> device transfer, hit reconstruction, time clusters, helices, every evaluated
 path's decision on the device, and the host-side D0-phi prescale counter; it returns the decisions.
