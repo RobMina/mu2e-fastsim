@@ -387,6 +387,8 @@ def initial_state(key, x, p3, t, q, prm, pid=None):
     p = np.linalg.norm(p3, axis=1)
     n = len(p)
     pid = np.arange(n) if pid is None else np.asarray(pid)
+    if n and (pid.min() < 0 or pid.max() >= 2**32):
+        raise ValueError("particle ids must lie in [0, 2**32): the keys fold them in as uint32")
     if prm.decay:
         root = jax.random.fold_in(key, TAU_KEY_TAG)
         tau_max = jax.vmap(lambda i: jax.random.exponential(jax.random.fold_in(root, i), (), fdt))(

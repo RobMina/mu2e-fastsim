@@ -268,3 +268,42 @@ def test_run_batch_changes_no_muon(tmp_path, monkeypatch, dtype):
     for batch in (5, 16):
         for name in ("x", "p", "t", "fate", "foil", "nfoil"):
             np.testing.assert_array_equal(runs[batch][name], ref[name], err_msg=f"{batch} {name}")
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_run_batch_changes_no_muon_through_the_layer_bucket(tmp_path, monkeypatch, dtype):
+    """As above with the gathered layer bucket on at these lane counts (floor 1 instead of 256, so crossing lanes
+    beyond the bucket wait, as at production batch sizes): the waits keep each muon's step count and so its draws.
+    The bucket's array shapes differ per batch size, and XLA may round the same per-lane arithmetic differently at
+    another shape, so float64 keeps every integer array and agrees to rounding in the floats; float32, where one
+    rounding difference can move a foil crossing, keeps the fate and foil of all but one lane."""
+    from beamfastsim import __main__ as cli, fieldmap, g4ref
+    x, p3, t, q = _lanes(n=8)
+    table = dict(evt=np.arange(8), x=x[:, 0], y=x[:, 1], z=x[:, 2], px=p3[:, 0], py=p3[:, 1], pz=p3[:, 2], time=t, q=q)
+    monkeypatch.setattr(g4ref, "load", lambda path: table)
+    monkeypatch.setattr(fieldmap, "load", lambda path: _uniform_map(1.0))
+    monkeypatch.setattr(fieldmap, "to_device", lambda fm: fm)
+    monkeypatch.setattr(cli, "_geom", lambda *args, **kw: _exits_geom())
+    monkeypatch.setattr(transport, "layer_bucket",
+                        lambda n, prm: min(n, max(1, int(np.ceil(n * prm.layer_fraction)))))
+    monkeypatch.setattr(transport, "_CACHE", {})      # no stepper compiled with the 256-lane floor
+    runs = {}
+    for batch in (24, 5, 16):
+        out = tmp_path / f"b{batch}.npz"
+        cli.main(["run", "--g4", "t.npz", "--out", str(out), "--copies", "3", "--z-up", "3990", "--batch", str(batch),
+                  "--dtype", dtype])
+        runs[batch] = np.load(out)
+    ref = runs[24]
+    assert np.any(ref["nfoil"] > 0)
+    for batch in (5, 16):
+        got = runs[batch]
+        same = (got["fate"] == ref["fate"]) & (got["foil"] == ref["foil"]) & (got["nfoil"] == ref["nfoil"])
+        if dtype == "float64":
+            assert same.all(), batch
+            for name in ("x", "p", "t"):
+                np.testing.assert_allclose(got[name], ref[name], rtol=1e-12, atol=1e-9, err_msg=f"{batch} {name}")
+        else:
+            assert (~same).sum() <= 1, batch
+            for name in ("x", "p", "t"):
+                np.testing.assert_allclose(got[name][same], ref[name][same], rtol=1e-4, atol=1e-2,
+                                           err_msg=f"{batch} {name}")
