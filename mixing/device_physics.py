@@ -14,8 +14,9 @@ def _crv_pdg(collections):
     """Pure JAX lexicographic (event, particle key) join with checked identities."""
     import jax.numpy as jnp
     from jax import lax
+    from .device_source import materialize
 
-    particles, crv = collections["particles"], collections["crv"]
+    particles, crv = materialize(collections["particles"]), collections["crv"]
     pkey, pvalid = particles["columns"]["key"], particles["mask"]
     invalid_event = jnp.iinfo(jnp.int64).max
     order = jnp.lexsort((pkey, jnp.where(pvalid, particles["event"], invalid_event)))
@@ -83,9 +84,16 @@ def combine(tracker, crv, timing, *, synthetic_inputs=False, output=None):
         import jax.numpy as jnp
         times = {name: value[batch["signal_indices"]] for name, value in assets["timing"].items()}
         times["event_mask"] = batch["event_mask"]
-        detector, reference_error = _crv_pdg(batch["collections"])
+        late_join = getattr(crv, "joins_truth", False)
+        if late_join:   # the CRV adapter joins the truth only where it uses it (device_premix truth_join "touched")
+            detector = {**batch["collections"]["crv"], "particles": batch["collections"]["particles"]}
+        else:
+            detector, reference_error = _crv_pdg(batch["collections"])
         td, te, tu = tracker.apply_with_usage(batch["collections"]["tracker"], times, assets["tracker"], tracker_key)
         cd, ce, cu = crv.apply_with_usage(detector, times, assets["crv"], crv_key)
+        if late_join:
+            ce = dict(ce)
+            reference_error = ce.pop("truth_pdg")
         output_errors, output_usage = {}, {}
         if output.get("tracker_rows") is not None:
             names = ("ev", "mask", "sid", "pmp", "adc", "tdc", "tot")

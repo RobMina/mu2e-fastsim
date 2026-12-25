@@ -52,6 +52,14 @@ configuration, gives:
   doubles when a block needs more), so the tier keeps the faster per-block path. A grown per-block width does not
   change the pulses; a grown shared `photons`, `thermal` or `ct1`-`ct3` buffer does (another stream of the same law,
   see above).
+- Each regrowth recompiles. `--block-headroom F` (opt-in) grows every block of the overflowing buffer to F times the
+  largest demand recorded for it, at most the shared buffer (which grows as without it), so tails met one block at a
+  time cost fewer regrowths; while the regrown tier is the top one the pulses are the same. `--save-capacities PATH`
+  writes this file's tiers as the run left them after each batch (and when a batch stops on an overflow), for the
+  next run to start from; tiers the run added are saved only with `--save-new-tiers`, since a tier without blocks
+  above the old top turns its block overflows into promotions. A run from a saved file is another stream wherever a
+  shared buffer grew, and with `--save-new-tiers` also where a saved tier stands in for one a fresh run would size or
+  a block overflow becomes a promotion.
 - With the compact SiPM input (`"sipm_input": "compact"`, `device_crv`; no shipped file sets it), `sipm_inputs`
   doubles on `crv_sipm_inputs` and scales with a new tier's rows.
 - A group with more steps than the top tier gets a new tier of 1.25 times its rows, with its step-driven buffers

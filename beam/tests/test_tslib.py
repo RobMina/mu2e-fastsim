@@ -439,16 +439,23 @@ def test_bench_hooks(monkeypatch, toy, dtype, fdt, idt):
     _, tab = toy
     chain = TD.Chain(None, None, None, None, dtype=dtype)
     ref = {"x": np.arange(12.0).reshape(4, 3), "p": np.ones((4, 3)), "t": np.arange(4.0), "pdg": np.full(4, 13)}
-    monkeypatch.setattr(TD, "_bench_resident", lambda: (ref, chain))
+    built = []
+    ds_chain = TD.Chain(None, None, None, None, dtype=dtype)
+
+    def resident(**kw):
+        built.append(kw)
+        return ref, (ds_chain if kw else chain)
+    monkeypatch.setattr(TD, "_bench_resident", resident)
     monkeypatch.setattr(TL, "_bench_library", lambda d: ("dl", d))
     prepared = TL.bench_prepare(6)
     assert prepared[0] is chain and prepared[1] == ("dl", dtype)
     assert [a.dtype for a in prepared[2]] == [fdt, fdt, fdt, idt]
     assert len(TL.bench_prepare(6, seed=2)) == 4
-    seen = []
+    seen, chains = [], []
 
     def fake(chain_, dl, x, p, t, pdg, seed):
         seen.append(seed)
+        chains.append(chain_)
         ds = TD.dst.State(*(jnp.zeros(4) for _ in TD.dst.State._fields))
         return TL.LibraryTS(*(jnp.zeros(4) for _ in TL.LibraryTS._fields)), ds
     monkeypatch.setattr(TL, "run_chain_library", fake)
@@ -456,7 +463,14 @@ def test_bench_hooks(monkeypatch, toy, dtype, fdt, idt):
         TL.bench_chain(prepared)
     assert len(TL.bench_chain(prepared, ts_library=TL.SOURCE)) == 5
     TL.bench_chain(TL.bench_prepare(6, seed=2), seed=1, ts_library=TL.SOURCE)
-    assert seen == [20261107, 2]
+    assert seen == [20261107, 2] and chains == [chain, chain]
+    # the DS approximations build the DS stage's chain (ds_step, ds_long_step); the default builds none; the TS step
+    # settings are not keywords (the bench refuses ts_vacuum_step levels for the library entry)
+    del built[:]
+    TL.bench_chain(prepared, ts_library=TL.SOURCE, ds=10.0, ds_long=20.0)
+    TL.bench_chain(prepared, ts_library=TL.SOURCE, ds=None, ds_long=0.0)
+    assert built == [dict(ds=10.0, ds_long=20.0)] and chains[2:] == [ds_chain, chain]
+    assert not {"vacuum_step", "vacuum_turn_cap"} & set(inspect.signature(TL.bench_chain).parameters)
 
 
 def test_the_w1_level_reaches_only_the_tslib_entry(tmp_path, capsys):

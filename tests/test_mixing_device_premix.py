@@ -11,6 +11,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+import warnings
 
 import numpy as np
 import pytest
@@ -76,7 +77,9 @@ def test_capacities_validated():
         PM.PremixCapacities(**PREMIX, crv_compute={"pulse_rounds": 2})
     with pytest.raises(ValueError, match="crv_compute"):
         PM.PremixCapacities(**PREMIX, crv_compute={"photons": 0})
-    for name, bad in (("build_tracker", "reuse"), ("readall", "copy"), ("coincidences", "copy")):
+    assert caps.truth_join == "always" and PM.PremixCapacities(**PREMIX, truth_join="touched").truth_join == "touched"
+    for name, bad in (("build_tracker", "reuse"), ("readall", "copy"), ("coincidences", "copy"),
+                      ("truth_join", "never")):
         with pytest.raises(ValueError, match=name):
             PM.PremixCapacities(**PREMIX, **{name: bad})
     with pytest.raises(ValueError, match="event_jitter"):
@@ -205,6 +208,57 @@ def test_overlay_replay_equals_the_drawn_overlay():
     for name, collection in pools["collections"].items():
         primary = int(np.sum(collection["offsets"][slots + 1] - collection["offsets"][slots]))
         assert receipt3["actual_rows"][name] == receipt["actual_rows"][name] - primary, name
+
+
+def test_deferred_collections_gather_the_same_rows():
+    """sample_overlay(defer=...): the deferred collections hold no rows until materialize gathers them, the same rows
+    as without defer (keys added to the entry since are kept); the receipt and the flags do not change."""
+    import jax.numpy as jnp
+    from mixing.device_source import materialize, sample_overlay
+    src, layout, pools, law = _fake_pools()
+    dev = jax.device_put(pools)
+    state = {"first": np.array(True), "cursors": np.zeros(4, np.int64)}
+    given = {"intensity": np.array([3, 5, 2, 0]), "counts": np.array([[1, 0, 2, 1], [0, 1, 1, 0], [2, 0, 0, 1],
+                                                                        [0, 0, 0, 0]]),
+             "start": np.zeros((4, 4), np.int64)}
+    deferred = ("gen", "particles", "tracker")
+
+    def run(defer):
+        def fn(s, o, n, g):
+            batch, receipt, after, errors = sample_overlay(dev, s, jax.random.PRNGKey(5), o, n, layout=layout,
+                                                           law=law, given=g, defer=defer)
+            if defer:
+                assert all(set(batch["collections"][name]) == {"deferred"} for name in defer)
+                batch["collections"]["tracker"]["premix"] = jnp.arange(4)
+                batch = {**batch, "collections": {name: materialize(c) for name, c in batch["collections"].items()}}
+            return batch, receipt, after, errors
+        return jax.device_get(jax.jit(fn)(state, jnp.uint64(1), jnp.int64(3), given))
+    plain, lazy = run(()), run(deferred)
+    np.testing.assert_array_equal(lazy[0]["collections"]["tracker"].pop("premix"), np.arange(4))
+    for a, b in zip(jax.tree_util.tree_leaves_with_path(plain), jax.tree_util.tree_leaves_with_path(lazy)):
+        assert a[0] == b[0]
+        np.testing.assert_array_equal(np.asarray(a[1]), np.asarray(b[1]), err_msg=jax.tree_util.keystr(a[0]))
+    assert int(plain[1]["actual_rows"]["particles"]) > 0
+    with pytest.raises(ValueError, match="defer"):
+        sample_overlay(dev, state, jax.random.PRNGKey(5), jnp.uint64(0), jnp.int64(3), layout=layout, law=law,
+                       given=given, defer=("hits",))
+
+
+def test_premix_defers_unread_collections():
+    """The premix hook defers gen and particles, and the tracker rows with the signal library."""
+    def hook(caps):
+        pool = {"events_per_shift": np.int64(2), "shifts": np.array([0.]), "length": np.float64(1700.),
+                "intensity": np.zeros(2, np.int64), "counts": np.zeros((2, 4), np.int64),
+                "start": np.zeros((2, 4), np.int64)}
+        tracker = crv = SimpleNamespace()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(PM, "prepare_tracker", lambda *a, **k: tracker)
+            mp.setattr(PM, "prepare_crv", lambda *a, **k: crv)
+            return PM.prepare(None, caps, 2, pool, None, np.zeros(1, np.int64)).backend
+    assert hook(PREMIX).defer == ("gen", "particles")
+    library = hook(LIBRARY)
+    assert library.defer == ("gen", "particles", "tracker") and library.metadata["truth_join"] == "always"
+    assert hook({**PREMIX, "truth_join": "touched"}).metadata["truth_join"] == "touched"
 
 
 def overlay_digest(pools, layout, law):
@@ -565,6 +619,27 @@ def test_signal_library_takes_pool_and_library_digis(conditions, helpers):
     assert set(ev0) == set(p["sid"][p["ev"] == 0]) | set(q["sid"][q["ev"] == 1])
 
 
+def test_signal_library_reads_no_tracker_rows(conditions, helpers):
+    """With the signal library the tracker rows reach the tracker deferred (only their shapes are read): the same
+    digis as from the rows."""
+    c = conditions
+    f = _frames(c, helpers)
+    pool = _tracker_pool(c, [[f["A"]], [f["C"], f["D"]]])
+    library = _tracker_pool(c, [[f["P"]], [f["B"]]], seed=29)
+    model = PM.prepare_tracker(c, LIBRARY, 2, pool, library)
+    rows = _collection([f["P"], f["A"], f["C"], f["D"]], [0, 0, 1, 1], [-1, 1, 3, 4])
+    tags = {"premix": np.array([0, 1]), "signal": np.array([0, 1])}
+    plain, _, _ = _run_tracker(model, {**rows, **tags}, TIMES)
+
+    def run(rows, tags, times, assets, key):
+        return model.apply_with_usage({"deferred": lambda: rows, **tags}, times, assets, key)
+    out, errors, _ = jax.device_get(jax.jit(run)(rows, tags, TIMES, model.assets, jax.random.key(3)))
+    assert not any(np.any(v) for v in errors.values())
+    m = np.asarray(out["mask"])
+    for name, value in plain.items():
+        np.testing.assert_array_equal(np.asarray(out[name])[m], value, err_msg=name)
+
+
 def test_signal_library_dead_time_over_the_union(conditions, helpers):
     """A straw with a library digi and a pool digi: the digital dead time runs over both in time order (the earlier
     digi blocks a later one inside the dead time), as for two digis of one source."""
@@ -784,6 +859,86 @@ def test_crv_copied_coincidences_need_a_pool_with_them(setup):
         PM.prepare_crv(full, {**PREMIX, "coincidences": "copy_if_untouched"}, 2, old)
 
 
+PDGS = np.array([13, -13, 11, 2212])
+
+
+def _with_particles(collection):
+    """The CRV steps without their PDG column, with particle pointers `sp`, and the batch's particles (one per step,
+    each its own PDG, PDGS in turn, so a join that takes another particle's row shows): the inputs of the truth join
+    (device_physics._crv_pdg)."""
+    n = len(collection["mask"])
+    columns = {name: value for name, value in collection["columns"].items() if name != "pdg"}
+    crv = {**collection, "columns": {**columns, "sp": np.arange(n, dtype=np.int64)}}
+    particles = {"columns": {"key": np.arange(n, dtype=np.int64), "pdg": np.resize(PDGS, n).astype(np.int64)},
+                 "mask": np.ones(n, bool), "event": np.asarray(collection["event"], np.int64)}
+    return crv, particles
+
+
+@pytest.mark.parametrize("touched", [True, False])
+def test_crv_truth_join_touched_equals_always(setup, touched):
+    """truth_join "touched": the join inside the recompute gives the tables of the join before the adapter, bit for
+    bit, in a batch with a touched FEB and in one without; its flag is returned as truth_pdg (set by a step with no
+    particle where the recompute runs; not checked where nothing reads the PDG)."""
+    from mixing.device_physics import _crv_pdg
+    full = crv_adapter(setup, capacities=_hit())
+    collection, timing = crv_inputs()
+    donors = {**collection, "mask": collection["mask"] & (np.arange(4) > 0)}
+    pool = _crv_pool(full, donors, timing, jax.random.key(7))
+    occurrence = np.array([-1, 1, 2, 3]) if touched else np.array([0, 1, 2, 3])
+    crv, particles = _with_particles({**collection, "occurrence": occurrence, "premix": np.array([0, 1])})
+    join = jax.jit(lambda c, q: _crv_pdg({"crv": c, "particles": q}))
+    joined, error = jax.device_get(join(crv, particles))
+    assert not error and np.array_equal(joined["columns"]["pdg"], np.resize(PDGS, len(crv["mask"])))
+    caps = {**PREMIX, "coincidences": "copy_if_untouched"}
+    always = PM.prepare_crv(full, caps, 2, pool)
+    late = PM.prepare_crv(full, {**caps, "truth_join": "touched"}, 2, pool)
+    assert late.joins_truth and not always.joins_truth
+    key = jax.random.key(19)
+    a, ea, ua = jax.device_get(jax.jit(always.apply_with_usage)(joined, timing, always.assets, key))
+    def late_run(steps, particles, timing, assets, key):    # the particles deferred, as the premix replay hands them
+        return late.apply_with_usage({**steps, "particles": {"deferred": lambda: particles}}, timing, assets, key)
+    run = jax.jit(late_run)
+    b, eb, ub = jax.device_get(run(crv, particles, timing, late.assets, key))
+    assert not any(np.any(v) for v in ea.values()) and not any(np.any(v) for v in eb.values()), (ea, eb)
+    assert set(eb) == set(ea) | {"truth_pdg"} and set(ub) == set(ua)
+    assert np.asarray(a["digis"]["mask"]).sum() > 0
+    for name in ("digis", "pulses", "clusters"):
+        assert set(a[name]) == set(b[name]), name
+        for field in a[name]:
+            np.testing.assert_array_equal(a[name][field], b[name][field], err_msg=f"{name}.{field}")
+    lost = {**particles, "mask": particles["mask"] & (np.arange(4) != 1)}     # step 1's particle missing
+    assert bool(jax.device_get(join(crv, lost))[1])
+    _, eb, _ = jax.device_get(run(crv, lost, timing, late.assets, key))
+    assert bool(eb["truth_pdg"]) == touched
+
+
+def test_combine_takes_the_truth_flag_from_a_late_join():
+    """device_physics.combine with a CRV adapter that joins the truth itself (`joins_truth`): no join before it, the
+    batch's particles handed over as they are (a deferred entry stays deferred), its truth_pdg flag the batch's."""
+    import jax.numpy as jnp
+    from mixing.device_physics import combine
+    seen = {}
+
+    def tracker_apply(collection, timing, assets, key):
+        rows = {"ev": jnp.zeros(2, jnp.int64), "mask": jnp.zeros(2, bool), "sid": jnp.zeros(2, jnp.int64),
+                "pmp": jnp.zeros(2), "adc": jnp.zeros((2, 15), jnp.int64), "tdc": jnp.zeros((2, 2), jnp.int64),
+                "tot": jnp.zeros((2, 2), jnp.int64)}
+        return rows, {}, {}
+
+    def crv_apply(collection, timing, assets, key):
+        seen["particles"] = collection["particles"]
+        return {"digis": {"mask": jnp.zeros(1, bool)}}, {"truth_pdg": jnp.array(True), "x": jnp.array(False)}, {}
+    tracker = SimpleNamespace(apply_with_usage=tracker_apply, assets={}, metadata={})
+    crv = SimpleNamespace(apply_with_usage=crv_apply, assets={}, metadata={}, joins_truth=True)
+    model = combine(tracker, crv, {name: np.zeros(2) for name in ("mc_pbtime", "reco_pbtime", "event_length")})
+    deferred = {"deferred": lambda: pytest.fail("the particles were gathered")}
+    batch = {"signal_indices": jnp.arange(2), "event_mask": jnp.ones(2, bool),
+             "collections": {"tracker": {}, "crv": {"mask": jnp.ones(1, bool)}, "particles": deferred}}
+    _, errors = model.apply(batch, {"timing": model.assets["timing"], "tracker": {}, "crv": {}}, None, None)
+    assert seen["particles"] is deferred
+    assert bool(errors["truth_pdg"]) and "crv/truth_pdg" not in errors and not bool(errors["crv/x"])
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # saved pool
 
@@ -838,6 +993,116 @@ def test_saved_pool_refuses_another_job(tmp_path):
         PT.load(path, KEY, shifts=[-9., -2.], counts=[10, 3])
     with pytest.raises(ValueError, match="batch size"):
         PT.load(path, KEY, batch_events=8)
+
+
+def _library_dict(frames=3):
+    rng = np.random.default_rng(2)
+    offsets = np.r_[0, np.cumsum(rng.integers(0, 3, frames))]
+    m = int(offsets[-1])
+    return {"trk_offsets": offsets, "jitter": rng.normal(size=(frames, 216)), "trk_sid": rng.integers(0, 36000, m),
+            "trk_tdc": rng.integers(0, 2000, (m, 2)), "trk_tot": rng.integers(0, 16, (m, 2)),
+            "trk_adc": rng.integers(0, 1000, (m, 15)).astype(np.int16), "trk_pmp": rng.integers(0, 10, m),
+            "trk_t_analog": rng.normal(size=(m, 2)), "trk_dtime": rng.normal(size=m)}
+
+
+def test_saved_signal_library_round_trip(tmp_path, monkeypatch):
+    """obtain_library: built and saved on the first call, loaded (the same arrays, no build) on the next; a key
+    difference, or a library for another number of signal frames, is refused."""
+    built = []
+    library = _library_dict()
+    monkeypatch.setattr(PM, "build_library", lambda *a, **k: built.append(a) or library)
+    key = {"version": PT.LIBRARY_VERSION, "premix_seed": 3}
+    monkeypatch.setattr(PT, "library_key", lambda *a: dict(key))
+    data = {"sizes": np.array([3, 1, 1, 1, 1])}
+    path = tmp_path / "library.npz"
+    first = PT.obtain_library(path, None, {}, data, None, None, {}, 3)
+    assert first is library and len(built) == 1 and path.exists()
+    again = PT.obtain_library(path, None, {}, data, None, None, {}, 3)
+    assert len(built) == 1 and set(again) == set(library)
+    for name, value in library.items():
+        np.testing.assert_array_equal(again[name], value, err_msg=name)
+        assert again[name].dtype == value.dtype, name
+    with pytest.raises(ValueError, match="one entry per signal frame"):
+        PT.obtain_library(path, None, {}, {"sizes": np.array([4, 1, 1, 1, 1])}, None, None, {}, 3)
+    key["premix_seed"] = 4
+    with pytest.raises(ValueError, match="premix_seed"):
+        PT.obtain_library(path, None, {}, data, None, None, {}, 4)
+    assert PT.obtain_library(None, None, {}, data, None, None, {}, 3) is library and len(built) == 2
+
+
+def test_saved_library_refusals_and_build_info(tmp_path, monkeypatch):
+    """A library with a missing array, offsets that do not cover its digis, or arrays of another length is refused; so
+    is a file that is not a saved npz or has no key. A file built on another JAX backend loads with a warning."""
+    key = {"version": PT.LIBRARY_VERSION, "premix_seed": 3}
+    monkeypatch.setattr(PT, "library_key", lambda *a: dict(key))
+    monkeypatch.setattr(PM, "build_library", lambda *a, **k: pytest.fail("a saved library must not be rebuilt"))
+    data = {"sizes": np.array([3, 1, 1, 1, 1])}
+    library = _library_dict()
+    path = tmp_path / "library.npz"
+    for broken, match in (({k: v for k, v in library.items() if k != "trk_pmp"}, "lacks"),
+                          ({**library, "trk_offsets": library["trk_offsets"] + 1}, "offsets"),
+                          ({**library, "trk_tdc": library["trk_tdc"][:-1]}, "another length"),
+                          ({**library, "jitter": library["jitter"][:-1]}, "another length")):
+        PT.save(path, broken, key)
+        with pytest.raises(ValueError, match=match):
+            PT.obtain_library(path, None, {}, data, None, None, {}, 3)
+    path.write_bytes(b"not a zip file")
+    with pytest.raises(ValueError, match="cannot be read"):
+        PT.obtain_library(path, None, {}, data, None, None, {}, 3)
+    np.savez(path, **library)
+    with pytest.raises(ValueError, match="no key"):
+        PT.obtain_library(path, None, {}, data, None, None, {}, 3)
+    assert not list(tmp_path.glob("*.tmp*"))                  # the temporary files were renamed into place
+    PT.save(path, library, key)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")                        # the same backend and versions: no warning
+        PT.obtain_library(path, None, {}, data, None, None, {}, 3)
+    real = PT.build_info()
+    assert "backend" in real
+    monkeypatch.setattr(PT, "build_info", lambda: {**real, "backend": "elsewhere"})
+    with pytest.warns(UserWarning, match="built with backend"):
+        PT.obtain_library(path, None, {}, data, None, None, {}, 3)
+
+
+def test_invalid_pdg_rows():
+    """The pools' particle rows whose PDG the truth join flags: what decides whether truth_join "touched" is kept."""
+    def rows(pdg):
+        return PM.invalid_pdg_rows({"collections": {"particles": {"columns": {"pdg": np.asarray(pdg)}}}})
+    assert rows([13, -13, 0]) == 0 and rows(np.array([13., 11.])) == 0
+    assert rows([13., np.nan, 2.5, np.inf, 2.**63]) == 4
+    assert rows(np.array([1, 2**63], np.uint64)) == 1
+    assert PM.invalid_pdg_rows({"collections": {}}) == 0
+
+
+def test_signal_library_key_covers_what_the_build_reads(conditions):
+    """library_key changes with the seed, a signal-pool row, the signal timing, the tracker capacities and the batch
+    size; not with a donor-pool row."""
+    from mixing.device_source import Layout
+    data = {"ids": np.arange(6, dtype=np.uint64), "starts": np.array([0, 2, 3, 4, 5]),
+            "sizes": np.array([2, 1, 1, 1, 1]),
+            "collections": {"tracker": {"offsets": np.arange(7), "columns": {"t": np.arange(7, dtype=np.float64)}}}}
+    layout = Layout(2, 4, {"tracker": 8}, 64)
+    timing = {"mc_pbtime": np.array([-5., -5.]), "event_length": np.array([1700., 1700.])}
+    base = PT.library_key(conditions, {"tracker": CAPS}, data, layout, timing, 3)
+
+    def row(index):
+        columns = {"t": data["collections"]["tracker"]["columns"]["t"].copy()}
+        columns["t"][index] += 1
+        return {**data, "collections": {"tracker": {"offsets": np.arange(7), "columns": columns}}}
+    assert PT.library_key(conditions, {"tracker": CAPS}, row(4), layout, timing, 3) == base   # a donor row
+    for other in (PT.library_key(conditions, {"tracker": CAPS}, data, layout, timing, 4),
+                  PT.library_key(conditions, {"tracker": CAPS}, row(1), layout, timing, 3),
+                  PT.library_key(conditions, {"tracker": CAPS}, data, layout,
+                                 {**timing, "mc_pbtime": np.array([-5., -4.])}, 3),
+                  PT.library_key(conditions, {"tracker": {**CAPS, "straws": 9}}, data, layout, timing, 3),
+                  PT.library_key(conditions, {"tracker": CAPS}, data, Layout(1, 4, {"tracker": 8}, 64), timing, 3)):
+        assert other != base
+    from trkfastsim.digi import digi_jax       # an opt-in electronics level is keyed; the exact electronics add nothing
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(digi_jax, "electronics_key", lambda *a: ())
+        assert PT.library_key(conditions, {"tracker": CAPS}, data, layout, timing, 3) == base
+        mp.setattr(digi_jax, "electronics_key", lambda *a: (("volt_window", 8),))
+        assert PT.library_key(conditions, {"tracker": CAPS}, data, layout, timing, 3) != base
 
 
 def test_pools_digest_covers_the_donor_pools_only():
