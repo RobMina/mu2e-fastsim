@@ -361,7 +361,7 @@
   "tests/test_target_geometry_jax.py": 119,
   "tests/test_transport.py": 30,
   "tests/test_transport_resident.py": 609,
-  "tests/test_tsdevice.py": 1885,
+  "tests/test_tsdevice.py": 682,
   "tests/test_tslib.py": 105,
   "tests/test_tssensitivity.py": 3,
   "tests/test_tstransport.py": 7
