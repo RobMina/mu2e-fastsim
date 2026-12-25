@@ -237,7 +237,7 @@ def main(argv=None):
                    help="S0 source: cry (default) or cosmicmu (EcoMug single muons; needs --min-ke > 0)")
     p.add_argument("--step", type=float, default=2.0, help="step in the stopper [mm]")
     p.add_argument("--pad", type=float, default=None,
-                   help="pre-selection pad around the stopper [mm] (default stops.PAD_MM, 3000)")
+                   help="pre-selection pad around the stopper [mm] (default stops.PAD_MM)")
     p.add_argument("--gdml")
     p.add_argument("--out", required=True, help="JSON summary")
     p.add_argument("--stops-out", help="parquet stops table")
@@ -253,7 +253,7 @@ def main(argv=None):
                    help="S0 source: cry (default) or cosmicmu (EcoMug single muons; needs --min-ke > 0)")
     m.add_argument("--step", type=float, default=2.0, help="step in the stopper [mm]")
     m.add_argument("--pad", type=float, default=None,
-                   help="pre-selection pad around each stopper [mm] (default stops.PAD_MM, 3000)")
+                   help="pre-selection pad around each stopper [mm] (default stops.PAD_MM)")
     m.add_argument("--record", action="store_true", help="also write the entered muons and their box crossings")
     m.add_argument("--gdml")
     m.add_argument("--outdir", required=True, help="folder for <name>.json and <name>_{stops,entered,crossings}"
