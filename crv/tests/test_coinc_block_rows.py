@@ -179,8 +179,13 @@ def check_block_rows(widths=(16, 32, 64)):
                 got[key] = tuple(float(d[p][gi, ri]) + (float(tref[gi, ri]) if p in ("start", "end", "avgtime")
                                                          else 0.0) for p in PROPS) + (bool(d["poscalc"][gi, ri]),)
     assert set(got) == set(host), (len(set(got) - set(host)), len(set(host) - set(got)))
+    # float32: the slope is a least-squares fit over the members (a difference of sums), centred per block here and
+    # per host group there; its rounding reaches ~1e-4 relative (a few hundred float32 ulps). Times, PE to 1e-5.
+    stol = 1e-4 if dprec.SINGLE else 1e-5
+    tol = np.array([stol if p == "slope" else 1e-5 for p in PROPS])
     for key, ref in host.items():
-        np.testing.assert_allclose(got[key][:-1], ref[:-1], rtol=1e-5, atol=1e-5, err_msg=str(key))
+        g, r = np.asarray(got[key][:-1]), np.asarray(ref[:-1])
+        assert np.all(np.abs(g - r) <= tol * (1 + np.abs(r))), (key, g, r)
         assert got[key][-1] == ref[-1], key
     seen["clusters"] = len(host)
     return seen
@@ -199,7 +204,7 @@ print(json.dumps(dict(float=dprec.FLOAT.name, **T.check_block_rows())))
 def test_block_rows_give_the_host_finder_clusters(device_float):
     """Busy events (several hundred hits of a sector type, wider than any row) split into blocks and packed into rows
     of 16, 32 and 64 hits give the host finder's clusters: the same members, sector types and events, PE, times and
-    slopes to 1e-5, poscalc; rows hold blocks of several events, blocks that would cross a row's end start the next
+    slopes to 1e-5 (float32: 1e-4), poscalc; rows hold blocks of several events, blocks that would cross a row's end start the next
     row, and in rows of 16 and 32 hits the wider blocks are reported and not held past the row. Each device float in a
     fresh process (MU2EFS_DEVICE_FLOAT), find_dense and the host finder in that float, centred per block in float32."""
     import json
