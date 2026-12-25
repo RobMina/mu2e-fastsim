@@ -56,7 +56,7 @@ from jax import lax
 
 from mu2efastsim import decays_jax, ehelix, eloss, eloss_jax, muon_corrections as MUC
 from hepsimkernels import ehelix_jax as HJ, field_jax as FJ, transport_jax as TJ
-from hepsimkernels.device import lanes
+from hepsimkernels.device import lanes, rng as hsk_rng
 
 from . import geometry as dsgeometry, simpleconfig, transport as dst, tsphysics as phys
 from .tstransport import FATES as TS_FATES
@@ -146,6 +146,23 @@ CPU_DEDX_FRACTION, GPU_DEDX_FRACTION = 0.5, 0.0
 # (float64 agrees to rounding; in float32 a rounding difference can change a lane's step count and so its draws).
 # Opt-in until measured on the production field (1 turns it on).
 FIELD_REUSE = os.environ.get("TSDEV_FIELD_REUSE", "0") == "1"
+# Exact, off by default: TSDEV_THREEFRY_UNROLL=1 lowers jax.random's threefry hash unrolled on XLA:CPU, as JAX does on
+# a GPU (hepsimkernels.device.rng.unrolled_threefry_on_cpu): the same uint32 arithmetic, so the same draws, without the
+# host-driven five-round loop JAX's CPU lowering runs per hash (~240 such loops and ~1,300 copies per TS step, mostly
+# the Urban sampler's Gamma and Poisson rounds). Process-wide, for computations lowered after the switch; set at
+# import. Opt-in until timed (1 turns it on).
+THREEFRY_UNROLL = os.environ.get("TSDEV_THREEFRY_UNROLL", "0") == "1"
+
+
+def unrolled_threefry(enable=True):
+    """Switch jax.random's threefry lowering on XLA:CPU to the unrolled form (enable) or back to JAX's rolled one, for
+    computations lowered after the call (jax.clear_caches() drops those already compiled). True when set, False when
+    this JAX has no such lowering rules (nothing changed). No effect on a GPU run."""
+    return hsk_rng.unrolled_threefry_on_cpu(enable)
+
+
+if THREEFRY_UNROLL:
+    unrolled_threefry(True)
 # with the vacuum step on: the long vacuum trial runs first on every lane, and the step_mm step and its columns only on
 # the live lanes the trial rejects, gathered into a bucket of this fraction of the lanes when they fit (every lane
 # otherwise, so no lane waits); 0 (default) runs both on every lane. Per-lane arithmetic is that of the every-lane

@@ -15,6 +15,26 @@ the offset, E_delta[I(theta, delta)], the prior's 1 / sigma^2 is added on delta,
 (``k2_forecast.LineProfile``). A module translation a enters only through delta - a, so no line carries more than
 1 / sigma^2 on it, however many bars and layers read it.
 
+**Strips (``edge_model``, user decision 2026-12-25).** The average and its linear profile are right where the
+response is smooth in the offset over the line's own resolution of it. On a partly-inside strip (a chord clipping a
+bar's side or end, the inside length running from 0 to 2 r over a few mm) the response is a ramp in the offset: at a
+known offset the clipped chord pins the face to about its own inside length, so the averaged information of the face
+(and of everything that moves it: module width and length, rotations) grows like 1 / x^2 down to the threshold, and
+the response parameters read at a known PE from 0 up (threshold, widths, walk). The line does not know its offset on
+that scale, and the information of a mixture is below the mixture of the informations, by a factor that grows with
+how much the components differ: the averaged path overstates the strips, more so at a coarser resolution (the
+sigma > 0 scan of 2026-12-24 came out tighter than the exact sigma = 0 path). With ``"mixture"`` (the default) each
+strip of a (line, bar) pair is one row group: the offset is integrated over the strip (the points' Gaussian weights)
+and the group's information is that of the mixture, jointly over the bar's SiPMs, which share the offset. Inside the
+strip a move of the line and a move of the face it clips are the same; the group's points are held at their place
+relative to the outer face, so their Jacobians lose the part that moves the chord's outer end with the face and keep
+the rest (its extent, its along-bar place, the response): the group carries no information on the offset across the
+strip, and on the face only through the chord's extent. Which strip the line is on is taken as known (the line's other
+rows tell); the strips of two neighbouring bars that one chord clips are independent groups (their shared offset is
+not used), and the points' weights are held fixed (their move with the face, of order 1 / sigma over the strip, is
+left out; first order at a resolution of a few mm). The cells fully inside keep the averaged rows. ``"average"``
+keeps the strips averaged too (the scan of 2026-12-24).
+
 This module gives the offset grid: the points (positions of the line's mid-plane crossing in the bar frame) with their
 Gaussian weights, the expected log PE and mean time of each (line, bar, SiPM) row at every point and their derivatives
 in the chord inputs (``evaluate``); ``k2_forecast`` turns them into censored-row information.
@@ -60,6 +80,7 @@ from dataclasses import dataclass
 import numpy as np
 
 B_NODE, A_NODE, STAR_NODE = 0, 1, 2
+EDGE_MODELS = ("mixture", "average")
 # rows whose expected PE is below this have no light: the forward floors log PE at log(tiny) of its dtype (about
 # -708 in float64), where the censored row's exp(-log PE) overflows; one floor for both dtypes
 Q_FLOOR = float(np.log(np.finfo(np.float32).tiny)) + 1.0
@@ -78,6 +99,11 @@ class Smear:
     #                               sharpness; user decision 2026-12-23); 0 = exact geometry
     ramp_points: int = 16         # Gauss-Legendre points per panel of a partly-inside strip (a chord wider than
     #                               the bar, reached in the Gaussian tail: 12 -> 2e-2 of an entry, 16 -> 5e-3)
+    edge_model: str = "mixture"   # partly-inside strips: "mixture" (information of the offset mixture over each
+    #                               strip, k2_forecast.smeared_mixture_information) or "average" (its average)
+    mix_draws: int = 32           # Monte Carlo outcomes per strip group (mixture)
+    mix_max_components: int = 512  # a group with more points is resampled to this many (a corner of a bar end)
+    mix_seed: int = 0
 
     def __post_init__(self):
         if not self.sigma_mm > 0:
@@ -86,6 +112,10 @@ class Smear:
             raise ValueError("edge_sigma_mm must be >= 0")
         if self.ramp_points < 1:
             raise ValueError("ramp_points must be >= 1")
+        if self.edge_model not in EDGE_MODELS:
+            raise ValueError(f"edge_model must be one of {EDGE_MODELS}")
+        if self.mix_draws < 1 or self.mix_max_components < 1:
+            raise ValueError("mix_draws and mix_max_components must be >= 1")
 
 
 def _cells(breaks, h, ramp=(), max_ramp=4, h_max=np.inf):
@@ -351,8 +381,10 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
     the bar). Per row (point of the grid x SiPM, sorted by (pair, SiPM)): ``pair``, ``sipm``, ``w`` (the point's
     Gaussian weight), ``q``, ``t`` (log PE and mean time at the point), ``Jq``, ``Jt`` [n, n_local + 2] (their
     derivatives in the chord inputs, then log attenuation and log speed: the derivative in an offset across is
-    Jq[1] + Jq[4], along Jq[2] + Jq[5]) and ``xl`` (the point's along-bar position). Plus ``n_nodes``, ``n_pairs`` and
-    ``n_points``. Rows without light are left out, and so are pairs below ``min_weight``."""
+    Jq[1] + Jq[4], along Jq[2] + Jq[5]), ``xl`` (the point's along-bar position), ``pt`` (the point), ``mix`` (its
+    strip group, ``k2_forecast.smeared_mixture_information``; -1 off the strips) and ``iout0``, ``iout1`` (the chord
+    input of the outer end of the point's strip across and along the bar; -1 off a strip). Plus ``n_nodes``,
+    ``n_pairs`` and ``n_points``. Rows without light are left out, and so are pairs below ``min_weight``."""
     from scipy.special import ndtr
     s, se = sm.sigma_mm, sm.edge_sigma_mm
     groups = np.arange(g0, g1)
@@ -414,7 +446,9 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
 
     def points(pairs, axis, D):
         """Points of the grid along ``axis`` for ``pairs`` (indices into the call's pairs), flat and sorted by pair:
-        (pair, w, u, q [n, 4], t, Jq [n, 4, 11], Jt, have [n, 4]) and the pairs' cell masses [nQ]."""
+        (pair, w, u, q [n, 4], t, Jq [n, 4, 11], Jt, have [n, 4], tag (partly-inside strip: 1 at -H, 2 at +H, 0
+        none), iout (the chord input of the outer end on a strip, else -1), cell (the point's node)) and the pairs'
+        cell masses [nQ]."""
         nidx = nodes_of(pairs, B_NODE if axis == 0 else A_NODE)
         qi_, ki = np.nonzero(nidx >= 0)
         qi = pairs[qi_]
@@ -468,7 +502,10 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
                    t=cat(t[flat], np.repeat(t[R], m, 0)),
                    Jq=cat(jq[flat], (jq[R][:, None] + corr[:, :, None, :]).reshape(-1, 4, jq.shape[2])),
                    Jt=cat(jt[flat], np.repeat(jt[R], m, 0)),
-                   have=cat(hv[flat], np.repeat(hv[R], m, 0)))
+                   have=cat(hv[flat], np.repeat(hv[R], m, 0)),
+                   tag=cat(np.zeros(len(flat), np.int64), np.repeat(np.where(side > 0, 1, 2), m)),
+                   iout=cat(np.full(len(flat), -1, np.int64), np.repeat(i_out, m)),
+                   cell=cat(node[flat], np.repeat(node[R], m)))
         out["have"] &= out["q"] > Q_FLOOR                          # a ramp point scaled below the floor
         keep = (out["w"] > 0) & out["have"].any(1)                   # (before the near-end product)
         order = np.flatnonzero(keep)[np.argsort(out["pair"][keep], kind="stable")]
@@ -478,6 +515,10 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
     nr = np.flatnonzero(pnear)
     pts, mass = points(far, 0, D_mov)
     pts["xl"] = X[pts["pair"], 1]
+    pts["tag0"], pts["iout0"], pts["cell0"] = pts.pop("tag"), pts.pop("iout"), pts.pop("cell")
+    pts["tag1"] = np.zeros_like(pts["tag0"])
+    pts["iout1"] = np.full_like(pts["iout0"], -1)
+    pts["cell1"] = np.full_like(pts["cell0"], -1)
     if len(nr):
         pB, mB = points(nr, 0, D_fix)
         pA, mA = points(nr, 1, D_fix)
@@ -499,7 +540,9 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
         near_pts = dict(pair=pp, w=pB["w"][iB] * pA["w"][iA], u=pB["u"][iB],
                         q=pB["q"][iB] + pA["q"][iA] - sq[pp], t=pB["t"][iB] + pA["t"][iA] - st[pp],
                         Jq=pB["Jq"][iB] + pA["Jq"][iA] - sjq[pp], Jt=pB["Jt"][iB] + pA["Jt"][iA] - sjt[pp],
-                        have=pB["have"][iB] & pA["have"][iA] & sh[pp], xl=pA["u"][iA])
+                        have=pB["have"][iB] & pA["have"][iA] & sh[pp], xl=pA["u"][iA],
+                        tag0=pB["tag"][iB], iout0=pB["iout"][iB], cell0=pB["cell"][iB],
+                        tag1=pA["tag"][iA], iout1=pA["iout"][iA], cell1=pA["cell"][iA])
         pts = {k_: np.concatenate([pts[k_], near_pts[k_]]) for k_ in pts}
         mass = np.where(pnear, mB * mA, mass)
     # rows: (point, SiPM) with light, sorted by (pair, SiPM), pairs below min_weight dropped
@@ -510,7 +553,16 @@ def evaluate(pl, g0, g1, theta, chord, forward, sm, n_local=9, log_threshold=Non
     order = np.argsort(key, kind="stable")
     ip, isp = ip[order], isp[order]
     dcol = np.stack([np.where(pl["wa"][pg] == 0, 0, 1), np.where(pl["la"][pg] == 0, 0, 1)], 1)
+    # strip groups: the points of one partly-inside strip of a pair (across, and along near an end), at one cell of
+    # the other axis where that one is not on a strip (a corner: both strips)
+    on = (pts["tag0"] > 0) | (pts["tag1"] > 0)
+    gkey = np.stack([pts["pair"], pts["tag0"], np.where(pts["tag0"] > 0, -1, pts["cell0"]), pts["tag1"],
+                     np.where(pts["tag1"] > 0, -1, pts["cell1"])], 1)
+    mix = np.full(len(on), -1, np.int64)
+    if on.any():
+        mix[on] = np.unique(gkey[on], axis=0, return_inverse=True)[1].ravel()
     return dict(line=pl["line"][pg], bar=pb, J=J, dcol=dcol, mass=mass, X=X, E=E,
                 pair=pts["pair"][ip], sipm=isp, w=pts["w"][ip], q=pts["q"][ip, isp], t=pts["t"][ip, isp],
                 Jq=pts["Jq"][ip, isp], Jt=pts["Jt"][ip, isp], xl=pts["xl"][ip],
+                pt=ip, mix=mix[ip], iout0=pts["iout0"][ip], iout1=pts["iout1"][ip],
                 n_nodes=len(nsel), n_pairs=nQ, n_points=len(pts["w"]))

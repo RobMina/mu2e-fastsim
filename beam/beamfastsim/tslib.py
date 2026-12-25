@@ -20,14 +20,22 @@ direction about +z (the window key, in its own units), and the entrance x, y, u_
 is no azimuth fold: the TS bends in x and is not symmetric about any axis, so the entrance position and direction are
 keys and every donor outcome is used in the global frame.
 
-A draw: within the query's cell, the :data:`K` nearest donors in the scaled keys among the window of the cell's
-donors around the query in cos(theta) (hepsimlib.donors.nearest_centered_jax; a donor outside the window is not
-considered), one picked by a uniform. Level 0: the pick is within :data:`MAX_DISTANCE`; level 1: it is farther (still
-one of the K nearest in the window, not a uniform donor); level 2: the cell is empty, a uniform donor of the nearest
-occupied |p| bin of the query's species (:func:`nearest_occupied`); level 3: the species has no donor, the query does
-not enter (fate :data:`NO_DONOR`). :func:`domain_counts` counts the levels. A query of another species, with
-|p| <= 0, or off the training entrance plane (z beyond the training starts' range by more than :data:`Z_TOL`) is
-refused before any draw (OutOfDomain).
+Cells: the coarse cell (species x |p| bin) is split into :data:`NF` ** 4 fine cells by equal-population bins of
+:data:`FINE_KEYS` (per species, from the training starts). A query draws in its fine cell when that holds at least
+:data:`FINE_MIN` donors, else in its coarse cell (``coarse`` in the output). Both kinds of cell sit in one table (each
+donor once in each), so every query makes one draw of one compiled shape.
+
+A draw: within the query's cell, the :data:`K` nearest donors in the scaled keys among a window of at most
+:data:`WINDOW_CAP` of the cell's donors around the query in cos(theta) (hepsimlib.donors.nearest_centered_jax; a donor
+outside the window is not considered), one picked by a uniform. The fine cells and the cap bound the candidates per
+draw (the coarse-cell window of a large library holds ~1e6 donors); both are approximations of the coarse-cell search:
+a donor across a fine-cell edge, or beyond the cap in cos(theta), is not a candidate. A capped window is centred on
+the query's cos(theta); an uncapped one holds every donor within MAX_DISTANCE of it. Level 0: the pick is within
+:data:`MAX_DISTANCE`; level 1: it is farther (still one of the K nearest in the window, not a uniform donor); level 2:
+the coarse cell is empty, a uniform donor of the nearest occupied |p| bin of the query's species
+(:func:`nearest_occupied`); level 3: the species has no donor, the query does not enter (fate :data:`NO_DONOR`).
+:func:`domain_counts` counts the levels. A query of another species, with |p| <= 0, or off the training entrance
+plane (z beyond the training starts' range by more than :data:`Z_TOL`) is refused before any draw (OutOfDomain).
 
 Transfers from the picked donor (same species as the query):
 
@@ -87,7 +95,7 @@ class LibraryMismatch(ValueError):
     """A TS library built for another TS geometry, field or TS settings than the run's (refused at load)."""
 
 
-SCHEMA = 1
+SCHEMA = 2
 NAME = "beam.tslib-ts"
 FALLBACK = "donor_level"        # 0 nearest within max_distance, 1 nearest beyond, 2 nearest |p| bin, 3 none
 PDGS = (-211, 13, 211, -13)     # the groups: pi-, mu-, pi+, mu+
@@ -98,6 +106,10 @@ SPREAD_STEP = 0.1               # one scale step of a fine key: this fraction of
 KEYS = ("cos", "x", "y", "ux", "uy", "p")
 W = KEYS.index("cos")           # the window key
 NP = 16                         # log-spaced entrance |p| bins (at most)
+FINE_KEYS = ("x", "y", "ux", "uy")      # binned within a coarse cell into the fine cells
+NF = 4                          # equal-population bins per fine key and species (build time; NF**4 fine cells)
+FINE_MIN = K                    # a query's fine cell serves it when it holds at least this many donors
+WINDOW_CAP = 1024               # candidate donors per draw, at most (the cos(theta)-centred window; draw time)
 Z_TOL = 1.0                     # mm: queries this far beyond the training starts' z range are refused
 CHUNK = 16384                   # queries per device draw step, at most
 CHUNK_PAIRS = 1 << 22           # query x window-candidate pairs per draw step, at most (memory ~ pairs x keys)
@@ -191,6 +203,36 @@ def _bins(edges, v, xp=np):
     return xp.clip(xp.searchsorted(edges, v, side="right") - 1, 0, edges.shape[0] - 2)
 
 
+FINE_IDX = tuple(KEYS.index(k) for k in FINE_KEYS)
+
+
+def fine_edges(k, sp, nf=NF):
+    """Inner bin edges [4 species, 4 fine keys, nf - 1] of :data:`FINE_KEYS`: the per-species quantiles at 1/nf,
+    2/nf, ... of the unscaled keys ``k`` [n, 6] (equal-population bins); a species without rows gets +inf edges
+    (one bin)."""
+    out = np.full((len(PDGS), len(FINE_KEYS), max(nf - 1, 0)), np.inf)
+    if nf <= 1:
+        return out
+    q = np.arange(1, nf) / nf
+    for s in range(len(PDGS)):
+        rows = k[sp == s]
+        if len(rows):
+            out[s] = np.quantile(rows[:, FINE_IDX], q, axis=0).T
+    return out
+
+
+def fine_bin(xp, inner, sp, k):
+    """Fine-cell index in [0, nf**4) of each row: its bin of each fine key (the number of its species' inner edges at
+    or below the key) in mixed radix, ``inner`` from :func:`fine_edges`."""
+    nf = inner.shape[2] + 1
+    kf = xp.stack([k[:, i] for i in FINE_IDX], axis=1)
+    b = xp.sum(kf[:, :, None] >= inner[sp], axis=2)
+    idx = xp.zeros_like(b[:, 0])
+    for j in range(len(FINE_KEYS)):
+        idx = idx * nf + b[:, j]
+    return idx
+
+
 # ---- training starts and records (host) ----------------------------------------------------------------------------
 
 def _refuse_species(pdg):
@@ -272,21 +314,30 @@ def concat(records):
 
 # ---- build (host) --------------------------------------------------------------------------------------------------
 
-def _table(group, n_groups, skeys, outputs):
-    """Donors sorted by (cell, window key, row), per-cell start/count and the window (hepsimlib.donors.window_table);
-    outputs in record order. The level-2 draw reads the same per-cell blocks (:func:`nearest_occupied`)."""
+def _table(group, fine, n_coarse, n_groups, skeys, outputs):
+    """Donors sorted by (cell, window key, row), per-cell start/count and the window (hepsimlib.donors.window_table),
+    each donor once in its coarse cell (``group``, below n_coarse) and once in its fine cell (``fine``); ``order``
+    gives the record row of each sorted entry. Outputs in record order. The level-2 draw reads the coarse cells'
+    blocks (:func:`nearest_occupied`)."""
     from hepsimlib import donors as HD
-    order, start, count, ks, window = HD.window_table(group, skeys[:, W], n_groups, MAX_DISTANCE)
-    out = dict(order=order.astype(np.int64), start=start, count=count, skey=ks, keys=skeys[order],
+    n = len(group)
+    both = np.concatenate([group, fine])
+    order, start, count, ks, window = HD.window_table(both, np.concatenate([skeys[:, W], skeys[:, W]]), n_groups,
+                                                      MAX_DISTANCE)
+    rows = (order % n) if n else order
+    out = dict(order=rows.astype(np.int64), start=start, count=count, skey=ks, keys=skeys[rows],
                window=np.int64(window))
     out.update(outputs)
     return out
 
 
-def build(records, identity, storage=np.float32, train_dtype="unrecorded"):
+def build(records, identity, storage=np.float32, train_dtype="unrecorded", nf=NF, window_cap=WINDOW_CAP):
     """The library from training records (:func:`record`, concatenated or a list) of the chain whose identity is
     ``identity`` (:func:`ts_identity`, or a tag). Floats stored as ``storage`` (float32: about 1e-4 mm of rounding at
-    TS coordinates). train_dtype: the training chain's precision, recorded."""
+    TS coordinates). train_dtype: the training chain's precision, recorded. nf: fine bins per fine key; window_cap:
+    the default candidate cap (:func:`to_device` can lower or raise it up to the full window)."""
+    if int(nf) < 1 or int(window_cap) < K:
+        raise ValueError(f"tslib.build: nf must be >= 1 (got {nf}) and window_cap >= K = {K} (got {window_cap})")
     rec = concat(records) if isinstance(records, (list, tuple)) else records
     st = np.dtype(storage)
     sp = rec["species"].astype(np.int64)
@@ -296,6 +347,9 @@ def build(records, identity, storage=np.float32, train_dtype="unrecorded"):
     e = _log_edges(pm0, NP)
     nb = len(e) - 1
     group = sp * nb + _bins(e, pm0)
+    inner = fine_edges(k, sp, nf)
+    n_coarse, n_fine = len(PDGS) * nb, nf ** len(FINE_KEYS)
+    fine = n_coarse + group * n_fine + fine_bin(np, inner, sp, k)
     fate = np.asarray(rec["fate"]).astype(np.int8)
     pdg1 = np.asarray(rec["pdg1"]).astype(np.int64)
     ds = fate == TD.DS
@@ -307,8 +361,10 @@ def build(records, identity, storage=np.float32, train_dtype="unrecorded"):
                dp=np.where(ds, pm1 - pm0, 0.0).astype(st), dt=np.where(ds, rec["t1"] - rec["t0"], 0.0).astype(st),
                uz0=u0[:, 2].astype(st), p0=pm0.astype(st))
     z0 = np.asarray(rec["x0"], float)[:, 2]
-    tab = _table(group, len(PDGS) * nb, (k * (COS_SCALE / scales[sp])).astype(st), out)
-    tab.update(schema=np.int64(SCHEMA), p_edges=e, spread=spread, scales=scales,
+    tab = _table(group, fine, n_coarse, n_coarse * (1 + n_fine), (k * (COS_SCALE / scales[sp])).astype(st), out)
+    tab["window_full"] = tab["window"]
+    tab["window"] = np.int64(min(int(tab["window"]), int(window_cap)))
+    tab.update(schema=np.int64(SCHEMA), p_edges=e, spread=spread, scales=scales, fine_inner=inner,
                z_lo=np.float64(z0.min() if len(z0) else 0.0), z_hi=np.float64(z0.max() if len(z0) else 0.0),
                pdgs=np.asarray(PDGS, np.int64), identity=np.array(str(identity)),
                train_dtype=np.array(str(train_dtype)))
@@ -349,7 +405,7 @@ def manifest(tab, **provenance):
                         "0": "the picked donor (one of the K nearest) within max_distance",
                         "1": "the picked donor (still one of the K nearest in the cos(theta) window) beyond "
                              "max_distance",
-                        "2": "uniform in the nearest occupied |p| bin of the species (empty cell)",
+                        "2": "uniform in the nearest occupied |p| bin of the species (empty coarse cell)",
                         "3": "no donor of the species: not entering"},
                         description="the level is the picked donor's")]),
         assumptions=[dict(name="no azimuth fold", description="the TS is not symmetric: entrance x, y and direction "
@@ -364,10 +420,16 @@ def manifest(tab, **provenance):
                      dict(name="exit position", description="the donor's exit x, y on the DS plane, unchanged",
                           tested=False),
                      dict(name="memoryless decay", description="a fresh Exp(tau_mu) lifetime at the DS entrance",
-                          tested=False)],
+                          tested=False),
+                     dict(name="fine cells and candidate cap", description="the K nearest are searched in the "
+                          "query's fine cell (equal-population bins of x, y, u_x, u_y; its coarse cell when the fine "
+                          f"one holds under {FINE_MIN} donors) among at most window_cap donors centred on its "
+                          "cos(theta), not in the whole coarse cell", tested=False)],
         geometry=dict(tag="TS GDML, field maps and TS Settings (tslib.ts_identity)", hash=str(tab["identity"])),
         config_hash=LH.digest(dict(K=K, max_distance=MAX_DISTANCE, cos_scale=COS_SCALE, spread_step=SPREAD_STEP,
-                                   keys=KEYS, np=NP, z_tol=Z_TOL, draw="nearest_centered", pitch="sine_ratio",
+                                   keys=KEYS, np=NP, z_tol=Z_TOL, draw="nearest_centered",
+                                   fine_keys=FINE_KEYS, nf=int(np.asarray(tab["fine_inner"]).shape[2]) + 1,
+                                   fine_min=FINE_MIN, window_cap=int(tab["window"]), pitch="sine_ratio",
                                    entrylib_pitch=dict(perp_min=EL.PERP_MIN, s_cap=EL.S_CAP), schema=SCHEMA)))
     reasons = dict(source="not given to save()", generator="not given to save()", release="not given to save()",
                    seeds="not given to save()", split="not given to save()")
@@ -403,11 +465,20 @@ def load(path, identity):
 # ---- draws and transfers -------------------------------------------------------------------------------------------
 
 def _cells(xp, tab, x, p, pdg):
+    """Per query: the cell it draws in (its fine cell when that holds at least FINE_MIN donors, else its coarse
+    cell), its coarse cell, the scaled keys, unit direction and |p|, and whether it drew in its (non-empty) coarse
+    cell instead of its fine cell (False for a level-2/3 query, whose coarse cell is empty)."""
     k, u, pm = keys(xp, x, p)
     sp = species(xp, pdg)
     e = xp.asarray(tab["p_edges"])
-    group = sp * (e.shape[0] - 1) + _bins(e, pm, xp)
-    return group, sp, k * (COS_SCALE / xp.asarray(tab["scales"])[sp]), u, pm
+    coarse = sp * (e.shape[0] - 1) + _bins(e, pm, xp)
+    inner = xp.asarray(tab["fine_inner"]).astype(k.dtype)
+    n_fine = (inner.shape[2] + 1) ** len(FINE_KEYS)
+    fine = len(PDGS) * (e.shape[0] - 1) + coarse * n_fine + fine_bin(xp, inner, sp, k)   # after the coarse cells
+    count = xp.asarray(tab["count"])
+    use_coarse = count[fine] < FINE_MIN
+    group = xp.where(use_coarse, coarse, fine)
+    return group, coarse, k * (COS_SCALE / xp.asarray(tab["scales"])[sp]), u, pm, use_coarse & (count[coarse] > 0)
 
 
 def _transfer(xp, tab, row, level, u, pm, t, pdg, life):
@@ -433,8 +504,27 @@ def _transfer(xp, tab, row, level, u, pm, t, pdg, life):
                 level=level.astype(np.int8), donor=xp.where(ok, row, -1))
 
 
-def _draw_numpy(t, group, kq, u):
-    """Host twin of the device draw (hepsimlib.donors.nearest_centered; tests and small checks)."""
+def _placement(xp, skey, start, count, q, window, capped, iters=None):
+    """Per query, the half width its candidate window is placed on (hepsimlib.donors.nearest_centered*): MAX_DISTANCE
+    (the window centred on the cell's rows within MAX_DISTANCE of the query in cos(theta), so all of them are
+    candidates) when those rows fit the window, as always for the full window; 0 when a capped window cannot hold
+    them, so it is centred on the query itself (not started at the query's cos(theta) minus MAX_DISTANCE)."""
+    if not capped:
+        return xp.full(q.shape, MAX_DISTANCE, q.dtype)
+    if xp is np:
+        lo, hi = (np.array([s + np.searchsorted(skey[s:s + c], v + sgn * MAX_DISTANCE, side=side)
+                            for s, c, v in zip(start, count, q)], np.int64).reshape(len(q))
+                  for sgn, side in ((-1, "left"), (1, "right")))
+    else:
+        from hepsimlib import donors as HD
+        lo = HD.segment_searchsorted_jax(skey, start, start + count, q - MAX_DISTANCE, "left", iters)
+        hi = HD.segment_searchsorted_jax(skey, start, start + count, q + MAX_DISTANCE, "right", iters)
+    return xp.where(hi - lo > window, 0.0, MAX_DISTANCE).astype(q.dtype)
+
+
+def _draw_numpy(t, group, coarse, kq, u, window_cap=None):
+    """Host twin of the device draw (hepsimlib.donors.nearest_centered; tests and small checks). window_cap as
+    :func:`to_device`'s."""
     from hepsimlib import donors as HD
     keys_ = t["keys"]
 
@@ -442,11 +532,16 @@ def _draw_numpy(t, group, kq, u):
         d = keys_[pos] - kq[i]
         return np.sum(d * d, axis=1)
     start, count = t["start"][group], t["count"][group]
-    row, d2 = HD.nearest_centered(t["skey"], t["order"], start, count, kq[:, W], MAX_DISTANCE, int(t["window"]),
-                                  metric, u[:, 0], k=K)
+    window = int(t["window"]) if window_cap is None else min(int(window_cap), int(t["window_full"]))
+    md = _placement(np, t["skey"], start, count, kq[:, W], window, window < int(t["window_full"]))
+    row, d2 = np.full(len(group), -1, np.int64), np.full(len(group), np.inf)
+    for m in np.unique(md):          # the host rule takes one placement per call
+        idx = np.flatnonzero(md == m)
+        row[idx], d2[idx] = HD.nearest_centered(t["skey"], t["order"], start[idx], count[idx], kq[idx, W], float(m),
+                                                window, lambda i, pos, idx=idx: metric(idx[i], pos), u[idx, 0], k=K)
     level = np.where(count > 0, np.where(d2 <= MAX_DISTANCE ** 2, 0, 1), 3).astype(np.int8)
     for i in np.flatnonzero(count == 0):
-        g = int(t["near"][group[i]])
+        g = int(t["near"][coarse[i]])
         if g >= 0:
             cs, cc = int(t["start"][g]), int(t["count"][g])
             row[i], level[i] = t["order"][cs + min(int(u[i, 1] * cc), cc - 1)], 2
@@ -483,8 +578,21 @@ def nearest_occupied(count, nb):
     return near.reshape(-1)
 
 
+def fine_occupancy(tab):
+    """Fine-cell summary of a library: cells, occupied cells, those with at least FINE_MIN donors, and the largest
+    fine and coarse cells (donors)."""
+    nc = len(PDGS) * (len(np.asarray(tab["p_edges"])) - 1)
+    count = np.asarray(tab["count"])
+    fine = count[nc:]
+    return dict(fine_cells=int(fine.size), fine_occupied=int(np.sum(fine > 0)),
+                fine_served=int(np.sum(fine >= FINE_MIN)), fine_max=int(fine.max()) if fine.size else 0,
+                coarse_max=int(count[:nc].max()) if nc else 0)
+
+
 def _near(lib):
-    return nearest_occupied(lib["count"], len(np.asarray(lib["p_edges"])) - 1)
+    nb = len(np.asarray(lib["p_edges"])) - 1
+    nc = len(PDGS) * nb
+    return nearest_occupied(np.asarray(lib["count"])[:nc], len(np.asarray(lib["p_edges"])) - 1)
 
 
 def _host(lib):
@@ -493,37 +601,41 @@ def _host(lib):
     return out
 
 
-def sample_numpy(lib, rng, x, p, t, pdg):
+def sample_numpy(lib, rng, x, p, t, pdg, window_cap=None):
     """Host twin of :func:`sample` (float64; draws the same distribution, not the same numbers)."""
     n = len(pdg)
-    return sample_numpy_uniforms(lib, rng.uniform(size=(n, 2)), rng.exponential(phys.TAU_MU_NS, size=n), x, p, t, pdg)
+    return sample_numpy_uniforms(lib, rng.uniform(size=(n, 2)), rng.exponential(phys.TAU_MU_NS, size=n), x, p, t, pdg,
+                                 window_cap)
 
 
-def sample_numpy_uniforms(lib, us, life, x, p, t, pdg):
+def sample_numpy_uniforms(lib, us, life, x, p, t, pdg, window_cap=None):
     """:func:`sample_numpy` with the uniforms (n, 2) and the DS-entrance lifetimes (n,) given: with the same float64
-    uniforms it picks the device draw's donors (:func:`sample_uniforms`)."""
+    uniforms it picks the device draw's donors (:func:`sample_uniforms`). window_cap as :func:`to_device`'s."""
     tab = _host(lib)
     x, p, t, us, life = (np.asarray(v, float) for v in (x, p, t, us, life))
     pdg = np.asarray(pdg).astype(np.int64)
     _refuse(float(tab["z_lo"]), float(tab["z_hi"]), _codes(np, float(tab["z_lo"]), float(tab["z_hi"]), x, p, pdg))
-    group, _, kq, u, pm = _cells(np, tab, x, p, pdg)
-    row, level = _draw_numpy(tab, group, kq, us)
-    return _transfer(np, tab, row, level, u, pm, t, pdg, life)
+    group, coarse, kq, u, pm, fell = _cells(np, tab, x, p, pdg)
+    row, level = _draw_numpy(tab, group, coarse, kq, us, window_cap)
+    return dict(_transfer(np, tab, row, level, u, pm, t, pdg, life), coarse=fell)
 
 
 class DeviceTS(NamedTuple):
     tab: dict                   # device arrays of the library
     z_lo: float                 # training starts' z range
     z_hi: float
-    static: tuple               # (window, bisection steps): compile constants
+    static: tuple               # (window, bisection steps, capped): compile constants
     dtype: str                  # float32 or float64
 
 
-def to_device(lib, dtype=np.float64):
-    """Device copy: float tables in dtype, indices int64 (needs jax_enable_x64, as tsdevice sets at import)."""
+def to_device(lib, dtype=np.float64, window_cap=None):
+    """Device copy: float tables in dtype, indices int64 (needs jax_enable_x64, as tsdevice sets at import).
+    window_cap: candidates per draw, at most (default: the library's, set at build; at most its full window)."""
     if not jax.config.read("jax_enable_x64"):
         raise RuntimeError("tslib.to_device: needs jax_enable_x64 (int64 donor indices); call it outside a float32 "
                            "precision_scope")
+    if window_cap is not None and int(window_cap) < K:
+        raise ValueError(f"tslib.to_device: window_cap must be >= K = {K} (got {window_cap})")
     dt = np.dtype(dtype)
     tab = {}
     for k, v in lib.items():
@@ -532,7 +644,8 @@ def to_device(lib, dtype=np.float64):
             continue
         tab[k] = jnp.asarray(a, dt) if a.dtype.kind == "f" else jnp.asarray(a)
     tab["near"] = jnp.asarray(_near(lib))
-    static = (int(lib["window"]), int(np.max(lib["count"])).bit_length() + 1)
+    window = int(lib["window"]) if window_cap is None else min(int(window_cap), int(lib["window_full"]))
+    static = (window, int(np.max(lib["count"])).bit_length() + 1, window < int(lib["window_full"]))
     return DeviceTS(tab, float(lib["z_lo"]), float(lib["z_hi"]), static, dt.name)
 
 
@@ -591,16 +704,17 @@ def _sample_impl(tab, us, life, x, p, t, pdg, static, chunk):
     return {k: v.reshape((m * chunk,) + v.shape[2:])[:n] for k, v in out.items()}
 
 
-def _draw_jax(t, window, iters, group, kq, u):
+def _draw_jax(t, window, iters, capped, group, coarse, kq, u):
     from hepsimlib import donors as HD
     start, count = t["start"][group], t["count"][group]
 
     def metric(ci):
         d = t["keys"][ci] - kq[:, None, :]
         return jnp.sum(d * d, axis=-1)
-    row, d2 = HD.nearest_centered_jax(t["skey"], t["order"], start, count, kq[:, W], MAX_DISTANCE, window, iters,
-                                      metric, u[:, 0], k=K)
-    g = t["near"][group]
+    md = _placement(jnp, t["skey"], start, count, kq[:, W], window, capped, iters)
+    row, d2 = HD.nearest_centered_jax(t["skey"], t["order"], start, count, kq[:, W], md, window, iters, metric,
+                                      u[:, 0], k=K)
+    g = t["near"][coarse]
     gc = jnp.maximum(g, 0)
     cs, cc = t["start"][gc], jnp.where(g >= 0, t["count"][gc], 0)
     last = t["order"].shape[0] - 1
@@ -611,10 +725,10 @@ def _draw_jax(t, window, iters, group, kq, u):
 
 
 def _sample_rows(tab, us, life, x, p, t, pdg, static):
-    window, iters = static
-    group, _, kq, u, pm = _cells(jnp, tab, x, p, pdg)
-    row, level = _draw_jax(tab, window, iters, group, kq, us)
-    return _transfer(jnp, tab, row, level, u, pm, t, pdg, life)
+    window, iters, capped = static
+    group, coarse, kq, u, pm, fell = _cells(jnp, tab, x, p, pdg)
+    row, level = _draw_jax(tab, window, iters, capped, group, coarse, kq, us)
+    return dict(_transfer(jnp, tab, row, level, u, pm, t, pdg, life), coarse=fell)
 
 
 _JIT = []
@@ -648,6 +762,7 @@ class LibraryTS(NamedTuple):
     remaining: object           # DS-entrance proper lifetime where entering, else 0
     level: object               # donor level 0-3
     donor: object               # training row, -1 at level 3
+    coarse: object              # drew in its coarse cell (its fine cell held under FINE_MIN donors)
 
 
 def _library_ts(dl, key, x, p, t, pdg, dtype):
@@ -656,7 +771,8 @@ def _library_ts(dl, key, x, p, t, pdg, dtype):
         out = sample(dl, key, x, p, t, pdg)
         fd, idt = (jnp.float64, jnp.int64) if dtype == "float64" else (jnp.float32, jnp.int32)
         return LibraryTS(out["x"].astype(fd), out["p"].astype(fd), out["t"].astype(fd), out["pdg"].astype(idt),
-                         out["fate"], out["remaining"].astype(fd), out["level"], out["donor"].astype(idt))
+                         out["fate"], out["remaining"].astype(fd), out["level"], out["donor"].astype(idt),
+                         out["coarse"])
 
 
 def run_chain_library(chain, dl, x, p, t, pdg, seed=20261107):
@@ -683,9 +799,10 @@ _BENCH = {}
 
 def _bench_library(dtype):
     path = TD._env(SOURCE)
-    key = (path, dtype) + tuple(os.environ.get(n) for n in IDENTITY_ENV)
+    key = (path, dtype, os.environ.get("TSLIB_WINDOW_CAP")) + tuple(os.environ.get(n) for n in IDENTITY_ENV)
     if key not in _BENCH:
-        _BENCH[key] = to_device(load(path, env_identity()), dtype)
+        cap = os.environ.get("TSLIB_WINDOW_CAP")
+        _BENCH[key] = to_device(load(path, env_identity()), dtype, window_cap=int(cap) if cap else None)
     return _BENCH[key]
 
 
@@ -748,6 +865,9 @@ def main(argv=None):
         if name == "build":
             s.add_argument("--records", nargs="+", help="records files (instead of --reference)")
             s.add_argument("--storage", choices=("float32", "float64"), default="float32")
+            s.add_argument("--nf", type=int, default=NF, help="fine bins per fine key (default %(default)s)")
+            s.add_argument("--window-cap", type=int, default=WINDOW_CAP,
+                           help="candidate donors per draw, at most (default %(default)s)")
     a = ap.parse_args(argv)
     from_records = a.command == "build" and a.records
     if not from_records and (not a.reference or a.n is None or a.frac is None):
@@ -777,7 +897,8 @@ def main(argv=None):
         rec, meta = _make_records(a, settings)
         metas = [meta]
     m0 = metas[0]
-    tab = build(rec, m0["identity"], storage=np.dtype(a.storage), train_dtype=m0["dtype"])
+    tab = build(rec, m0["identity"], storage=np.dtype(a.storage), train_dtype=m0["dtype"], nf=a.nf,
+                window_cap=a.window_cap)
     provenance = dict(
         seeds={f"records{i}": dict(jitter=[m["seed"], 1], transport=m["seed"]) for i, m in enumerate(metas)},
         source=dict(samples=[dict(dataset=ref, selection=f"{m['n']} jittered starts (frac {m['frac']})",
@@ -787,7 +908,8 @@ def main(argv=None):
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     save(a.out, tab, **provenance)
     print(json.dumps(dict(identity=m0["identity"], records=len(rec["fate"]), entering=int(np.sum(tab["enter"])),
-                          window=int(tab["window"]), p_bins=len(tab["p_edges"]) - 1, out=Path(a.out).name), indent=1))
+                          window=int(tab["window"]), window_full=int(tab["window_full"]), nf=a.nf,
+                          p_bins=len(tab["p_edges"]) - 1, **fine_occupancy(tab), out=Path(a.out).name), indent=1))
 
 
 if __name__ == "__main__":

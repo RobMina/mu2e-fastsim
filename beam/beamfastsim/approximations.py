@@ -85,7 +85,9 @@ W1 = Workflow(
         Approximation(
             "ts_transport_library", "TS stage, TS entrance to the DS entrance plane: the condensed device transport "
             "(default), or drawn from a transfer library of its training transports (beamfastsim.tslib: nearest "
-            "donors per species and entrance |p| bin in cos(theta), entrance x, y, u_x, u_y and |p|, no azimuth fold; "
+            "donors in cos(theta), entrance x, y, u_x, u_y and |p| within the query's fine cell (species, |p| bin and "
+            "equal-population bins of x, y, u_x, u_y; its species and |p| bin when sparse), among at most a capped "
+            "window of candidates centred on its cos(theta), no azimuth fold; "
             "the donor's |p| change, its transit scaled by the entrance speed ratio, its exit sin(theta) scaled by the "
             "query's over the donor's at the entrance, its exit position; a fresh muon lifetime at the DS entrance); "
             "the DS stage unchanged. No library is shipped yet: the level takes the library file in TSLIB_PATH",
