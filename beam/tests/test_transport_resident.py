@@ -227,3 +227,83 @@ def test_point_copies_tiles_the_table(tmp_path, monkeypatch):
     assert m["stop_frac_mu_minus"] == pytest.approx(np.sum(stops["q"] < 0) / 12)
     with pytest.raises(SystemExit):
         cli.main(["point", "--g4", "t.npz", "--out", str(out), "--copies", "0"])
+
+
+@pytest.mark.parametrize("x64", [True, False])
+def test_initial_state_slices_keep_each_particle(x64):
+    """initial_state with particle ids: a slice of the inputs gets the decay proper time and the key of its rows in
+    the whole (the draws follow the particle's id, not the size or offset of its batch)."""
+    prm = transport.Params()
+    x, p3, t, q = _lanes(n=24)
+    k = jax.random.PRNGKey(7)
+    with jax.enable_x64(x64):
+        whole = transport.initial_state(k, x, p3, t, q, prm)
+        parts = [transport.initial_state(k, x[a:b], p3[a:b], t[a:b], q[a:b], prm, pid=np.arange(a, b))
+                 for a, b in ((0, 5), (5, 17), (17, 24))]
+    for name in ("tau_max", "key"):
+        np.testing.assert_array_equal(np.concatenate([np.asarray(getattr(s, name)) for s in parts]),
+                                      np.asarray(getattr(whole, name)), err_msg=name)
+    assert len(np.unique(np.asarray(whole.tau_max))) == 24
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_run_batch_changes_no_muon(tmp_path, monkeypatch, dtype):
+    """beamfastsim run --batch is a layout setting: the muons' draws (lane keys, decay proper time) are keyed by their
+    index in the whole input, so every output array is the same for any batch size (real layer physics, copies)."""
+    from beamfastsim import __main__ as cli, fieldmap, g4ref
+    x, p3, t, q = _lanes(n=8)
+    table = dict(evt=np.arange(8), x=x[:, 0], y=x[:, 1], z=x[:, 2], px=p3[:, 0], py=p3[:, 1], pz=p3[:, 2], time=t, q=q)
+    monkeypatch.setattr(g4ref, "load", lambda path: table)
+    monkeypatch.setattr(fieldmap, "load", lambda path: _uniform_map(1.0))
+    monkeypatch.setattr(fieldmap, "to_device", lambda fm: fm)
+    monkeypatch.setattr(cli, "_geom", lambda *args, **kw: _exits_geom())
+    runs = {}
+    for batch in (24, 5, 16):
+        out = tmp_path / f"b{batch}.npz"
+        cli.main(["run", "--g4", "t.npz", "--out", str(out), "--copies", "3", "--z-up", "3990", "--batch", str(batch),
+                  "--dtype", dtype])
+        runs[batch] = np.load(out)
+    ref = runs[24]
+    assert np.any(ref["nfoil"] > 0)
+    for batch in (5, 16):
+        for name in ("x", "p", "t", "fate", "foil", "nfoil"):
+            np.testing.assert_array_equal(runs[batch][name], ref[name], err_msg=f"{batch} {name}")
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_run_batch_changes_no_muon_through_the_layer_bucket(tmp_path, monkeypatch, dtype):
+    """As above with the gathered layer bucket on at these lane counts (floor 1 instead of 256, so crossing lanes
+    beyond the bucket wait, as at production batch sizes): the waits keep each muon's step count and so its draws.
+    The bucket's array shapes differ per batch size, and XLA may round the same per-lane arithmetic differently at
+    another shape, so float64 keeps every integer array and agrees to rounding in the floats; float32, where one
+    rounding difference can move a foil crossing, keeps the fate and foil of all but one lane."""
+    from beamfastsim import __main__ as cli, fieldmap, g4ref
+    x, p3, t, q = _lanes(n=8)
+    table = dict(evt=np.arange(8), x=x[:, 0], y=x[:, 1], z=x[:, 2], px=p3[:, 0], py=p3[:, 1], pz=p3[:, 2], time=t, q=q)
+    monkeypatch.setattr(g4ref, "load", lambda path: table)
+    monkeypatch.setattr(fieldmap, "load", lambda path: _uniform_map(1.0))
+    monkeypatch.setattr(fieldmap, "to_device", lambda fm: fm)
+    monkeypatch.setattr(cli, "_geom", lambda *args, **kw: _exits_geom())
+    monkeypatch.setattr(transport, "layer_bucket",
+                        lambda n, prm: min(n, max(1, int(np.ceil(n * prm.layer_fraction)))))
+    monkeypatch.setattr(transport, "_CACHE", {})      # no stepper compiled with the 256-lane floor
+    runs = {}
+    for batch in (24, 5, 16):
+        out = tmp_path / f"b{batch}.npz"
+        cli.main(["run", "--g4", "t.npz", "--out", str(out), "--copies", "3", "--z-up", "3990", "--batch", str(batch),
+                  "--dtype", dtype])
+        runs[batch] = np.load(out)
+    ref = runs[24]
+    assert np.any(ref["nfoil"] > 0)
+    for batch in (5, 16):
+        got = runs[batch]
+        same = (got["fate"] == ref["fate"]) & (got["foil"] == ref["foil"]) & (got["nfoil"] == ref["nfoil"])
+        if dtype == "float64":
+            assert same.all(), batch
+            for name in ("x", "p", "t"):
+                np.testing.assert_allclose(got[name], ref[name], rtol=1e-12, atol=1e-9, err_msg=f"{batch} {name}")
+        else:
+            assert (~same).sum() <= 1, batch
+            for name in ("x", "p", "t"):
+                np.testing.assert_allclose(got[name][same], ref[name][same], rtol=1e-4, atol=1e-2,
+                                           err_msg=f"{batch} {name}")

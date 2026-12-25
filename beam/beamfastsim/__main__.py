@@ -106,10 +106,11 @@ def _run(a, g, n, geom, prm, dtype, driver):
     timings = []
     for b0 in range(0, n, a.batch):
         b1 = min(n, b0 + a.batch)
-        kb = jax.random.fold_in(key, b0)
-        st = transport.initial_state(jax.random.fold_in(kb, 1), x[b0:b1], p3[b0:b1], t0s[b0:b1], qs[b0:b1], prm)
+        # the draws are keyed by the muon's index in the whole input (not by its batch), so --batch is a layout setting
+        st = transport.initial_state(jax.random.fold_in(key, 1), x[b0:b1], p3[b0:b1], t0s[b0:b1], qs[b0:b1], prm,
+                                     pid=np.arange(b0, b1))
         t1 = time.time()
-        res, nst = go(jax.random.fold_in(kb, 2), st)
+        res, nst = go(jax.random.fold_in(key, 2), st)   # the pass's key, not the batch's (the stepper draws none)
         jax.block_until_ready(res.fate)
         timings.append((b1 - b0, time.time() - t1, int(nst)))
         for k in out:
@@ -118,11 +119,11 @@ def _run(a, g, n, geom, prm, dtype, driver):
     for r in range(a.repeat):   # warm passes over the same muons (compiled shapes reused); results not kept
         for b0 in range(0, n, a.batch):
             b1 = min(n, b0 + a.batch)
-            kb = jax.random.fold_in(jax.random.fold_in(key, 1000 + r), b0)
-            st = transport.initial_state(jax.random.fold_in(kb, 1), x[b0:b1], p3[b0:b1], t0s[b0:b1], qs[b0:b1],
-                                         prm)
+            kr = jax.random.fold_in(key, 1000 + r)
+            st = transport.initial_state(jax.random.fold_in(kr, 1), x[b0:b1], p3[b0:b1], t0s[b0:b1], qs[b0:b1],
+                                         prm, pid=np.arange(b0, b1))
             t1 = time.time()
-            res, nst = go(jax.random.fold_in(kb, 2), st)
+            res, nst = go(jax.random.fold_in(kr, 2), st)
             jax.block_until_ready(res.fate)
             timings.append((b1 - b0, time.time() - t1, int(nst)))
     nb = -(-n // a.batch)
