@@ -22,7 +22,9 @@ docstring has the full model; this page covers how to use it.
   - silent rows contribute −log P(miss; thr0 + tau);
   - seen rows contribute −log f − log P(seen; thr0 + tau) + log P(seen; thr0).
 
-  K3's Poisson turn-on (`k3_detection`) is fitted afterwards at the fitted forward, as a check.
+  Its expected information (`detection_information`) is the Bernoulli of the outcome at thr0 + tau times the selected
+  density at thr0; at tau = 0 it is `censored_information`. K3's Poisson turn-on (`k3_detection`) is fitted
+  afterwards at the fitted forward, as a check.
 - **Fit:** Fisher scoring, re-linearised between outer passes:
   - the geometry moves through `alignment_theta`;
   - attenuation and speed move through the forward's base ratios;
@@ -33,8 +35,12 @@ docstring has the full model; this page covers how to use it.
   - the `t1_null` weakest eigen-directions of the T1 light block (attenuation, reflector, yield = mean e, threshold),
     with every other parameter profiled.
 
-  None of the four T1 parameters is fixed by itself. The report lists the block's eigen-directions, which ones are
-  held, and the errors of the constrained combinations.
+  None of the four T1 parameters is fixed by itself. A held T1 direction keeps its eigen-coordinate in the block's
+  coordinates; the fit then moves along the profiled flat direction W (the other parameters re-optimised), and the
+  pulls compare with the truth moved along W onto the held values. The report lists the block's eigen-directions,
+  which ones are held, and the errors of the constrained combinations.
+- **Rows' geometry:** each row carries the derivatives in its own module's 11 geometry columns (its sector's pose,
+  the slope scales, its module's translations).
 
 ## Commands
 
@@ -56,6 +62,8 @@ python -m crvfastsim.objective.k2_fit fit LINES.npz ROWS.npz COUNTERS out.json -
 - `sectors`: the yield (mean e) and the time zero (mean o) per sector, with errors.
 - `t1_block`: the held and constrained T1 directions.
 - Convergence: `n_outer`, `shifts` (the largest linearised move in sigma per pass), `converged`.
+- `negative_variance`: parameters whose covariance diagonal is negative (their sigma is NaN); empty for a sample that
+  constrains them.
 - `fit` also writes the per-channel e and o with their errors; `closure` writes the truth and the pulls.
 
 ## Tests
@@ -64,9 +72,10 @@ python -m crvfastsim.objective.k2_fit fit LINES.npz ROWS.npz COUNTERS out.json -
 
 - the gradient against finite differences;
 - the threshold likelihood against the censored NLL at tau = 0;
-- the expected information against the score covariance of pseudo-data;
+- the expected information against the score covariance of pseudo-data, at tau = 0 and away from it;
+- the row geometry columns and the clip fraction;
 - closure on linearised rows in float32 and float64, and their agreement;
-- the gauges and the degenerate T1 combination;
+- the gauges and the degenerate T1 combination (and pulls invariant along the flat directions);
 - `@pytest.mark.slow`: the K7 closure through the forward on the synthetic layer.
 
 ## Track-position marginal (`k2_marginal`, D2 option i)
@@ -80,17 +89,28 @@ n of about S × n_sigma / bar width.
   half-extent: T1 reads δx, EX and T2 read δz. A fully-inside cell takes its centre with its exact Gaussian mass; a
   strip takes Gauss-Legendre points. The 2D product grid is pruned on the 1D posteriors.
 - **Rows:** at each node of its own across coordinate, a row is the exact chord of the forward, clipped to the bar's
-  faces. The other coordinate moves the line along the bar and enters at first order.
-- **Unlit bars:** a bar the moved line misses is silent, or carries a pulse with probability `--p-accidental`.
+  faces. The other coordinate moves the line along the bar and enters at first order. Layers where that move could
+  reach a bar end do not read the line.
+- **Geometry across the bars:** the clipped chord length is exact in the geometry (the clip fraction at the moved
+  chord centre), not linear: near a face log length is singular. The rest of the geometry dependence is linear and
+  re-linearised per outer pass. Bars within 20 mm (`Marginal.reach_mm`) of the moved chord get jobs too, so that a
+  bar the geometry moves under the chord is lit at the next reference.
+- **Unlit bars:** a bar the moved line misses is silent, or carries a pulse with probability `--p-accidental`; a seen
+  row of a lit bar is lit or accidental.
 - **Fit:** Fisher scoring uses the posterior-averaged row information. The covariance is the Louis information (the
   averaged information minus the per-line posterior covariance of the node scores).
+- **Memory:** the node rows keep float32 derivatives in the row geometry columns, and the likelihood runs in blocks of
+  whole lines.
 
-The cost per outer pass is one forward chord per (line, node, bar lit). It is reported in the log as
+The cost per outer pass is one forward chord per (line, node, bar in reach). It is reported in the log as
 `marginal plan: N nodes, M chord jobs`.
 
 Tests: `crv/tests/test_k2_marginal.py`:
 - chord clipping; the grid weights and jobs;
 - the gradient against finite differences;
 - the σ → 0 limit equals the exact-chord likelihood;
-- closure with a fake job forward in float32 and float64;
+- closure with a fake job forward in float32 and float64, and with sector translations of 5-6 mm under a broad prior;
+- geometry moves of several strip widths keep the NLL finite with a matching gradient;
+- blocks do not change the likelihood; rows outside the layout are dropped;
+- slow: the mean Louis information against the score covariance of pseudo-data;
 - slow: the closure through the real forward.

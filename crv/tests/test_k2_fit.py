@@ -30,16 +30,16 @@ def _problem(seed=0, n_per=260, mods=("EX0", "EX1", "T10", "T11"), per_mod=6, t1
     module = np.array(mod_of)[ci]
     sector = np.array([K.TOP_SECTORS.index(K.TOP_MODULES[k][:2]) for k in module])
     n = len(ci)
-    Dq = np.zeros((n, F.G + 2))
-    Dt = np.zeros((n, F.G + 2))
-    Dq[:, :F.G] = rng.normal(0, 0.05, (n, F.G))
-    Dt[:, :F.G] = rng.normal(0, 0.05, (n, F.G))
-    Dq[:, F.G] = rng.uniform(-0.6, 0.6, n)          # log attenuation: position dependent
-    Dt[:, F.G + 1] = rng.uniform(-3, 3, n)          # log speed: distance dependent
+    Dq = np.zeros((n, F.NGR + 2))                   # the row module's geometry columns (GEO_COLS), atten, speed
+    Dt = np.zeros((n, F.NGR + 2))
+    Dq[:, :F.NGR] = rng.normal(0, 0.05, (n, F.NGR))
+    Dt[:, :F.NGR] = rng.normal(0, 0.05, (n, F.NGR))
+    Dq[:, F.NGR] = rng.uniform(-0.6, 0.6, n)        # log attenuation: position dependent
+    Dt[:, F.NGR + 1] = rng.uniform(-3, 3, n)        # log speed: distance dependent
     refl = np.where(sector == T1, rng.uniform(0.1, 0.4, n), 0.0)
     if t1_flat:
-        Dq[sector == T1, F.G] = 0.3
-        Dt[sector == T1, F.G] = 0.0
+        Dq[sector == T1, F.NGR] = 0.3
+        Dt[sector == T1, F.NGR] = 0.0
     q = rng.uniform(2.3, 4.5, n)
     t = rng.uniform(0, 30, n)
     prob = F.Problem(ci, sector, module, q, t, Dq, Dt, refl, np.zeros(n, bool), np.full(n, np.nan),
@@ -52,10 +52,11 @@ def _relinearize(prob0):
     """make_problem for the synthetic rows: exactly linear in the linearised globals, so a new reference only moves
     q and t along the derivatives."""
     def make(ref):
-        dq = prob0.Dq[:, :F.G] @ ref.theta + prob0.Dq[:, F.G] * ref.log_atten[prob0.module] \
-            + prob0.Dq[:, F.G + 1] * ref.log_speed[prob0.module]
-        dt = prob0.Dt[:, :F.G] @ ref.theta + prob0.Dt[:, F.G] * ref.log_atten[prob0.module] \
-            + prob0.Dt[:, F.G + 1] * ref.log_speed[prob0.module]
+        dg = F.row_geometry(ref.theta, prob0.module)
+        dq = np.einsum("nk,nk->n", prob0.Dq[:, :F.NGR], dg) + prob0.Dq[:, F.NGR] * ref.log_atten[prob0.module] \
+            + prob0.Dq[:, F.NGR + 1] * ref.log_speed[prob0.module]
+        dt = np.einsum("nk,nk->n", prob0.Dt[:, :F.NGR], dg) + prob0.Dt[:, F.NGR] * ref.log_atten[prob0.module] \
+            + prob0.Dt[:, F.NGR + 1] * ref.log_speed[prob0.module]
         return prob0._replace(q=prob0.q + dq, t=prob0.t + dt, ref=ref)
     return make
 
@@ -76,12 +77,47 @@ def _truth(layout, seed=1):
 
 def test_names_and_maps():
     assert len(F.GLOBALS) == F.P and len(set(F.GLOBALS)) == F.P
-    assert F.NL == F.G + 10 and F.LOC[F.G + 7] == "log_threshold"
+    assert F.NL == F.NGR + 10 and F.LOC[F.NGR + 7] == "log_threshold" and F.NGR == 11
     for k, m in enumerate(K.TOP_MODULES):
         cols = F.MODULE_MAP[k]
-        assert F.GLOBALS[cols[F.G]] == f"{m}.log_atten"
-        assert F.GLOBALS[cols[F.G + 7]] == f"{m[:2]}.log_threshold"
-        assert (cols[F.G + 2] >= 0) == (m in F.T1_MODULES)
+        assert [F.GLOBALS[i] for i in cols[:F.NGR]] == (
+            [f"{m[:2]}.{p}" for p in K.POSE] + ["e_x", "e_z"] + [f"{m}.{d}" for d in K.MODULE_DOF])
+        assert F.GLOBALS[cols[F.NGR]] == f"{m}.log_atten"
+        assert F.GLOBALS[cols[F.NGR + 7]] == f"{m[:2]}.log_threshold"
+        assert (cols[F.NGR + 2] >= 0) == (m in F.T1_MODULES)
+
+
+def test_to_local_compresses_and_refuses_foreign_geometry():
+    rng = np.random.default_rng(0)
+    mod = np.array([0, 4, 6])
+    D = np.zeros((3, F.G + 2))
+    for j, k in enumerate(mod):
+        D[j, F.GEO_COLS[k]] = rng.normal(size=F.NGR)
+    D[:, F.G:] = rng.normal(size=(3, 2))
+    out = F.to_local(D, mod)
+    assert out.shape == (3, F.NGR + 2)
+    for j, k in enumerate(mod):
+        np.testing.assert_array_equal(out[j, :F.NGR], D[j, F.GEO_COLS[k]])
+    np.testing.assert_array_equal(out[:, F.NGR:], D[:, F.G:])
+    assert F.as_local(out, mod) is out
+    D[0, F.GEO_COLS[6][0]] = 1.0                    # a T2 pose derivative on an EX row
+    with pytest.raises(ValueError, match="another module"):
+        F.to_local(D, mod)
+
+
+def test_clip_fraction():
+    hw = np.full(6, 25.0)
+    w = np.array([0.0, 22.0, 25.0, 28.0, 40.0, 24.8])
+    r = np.array([3.0, 3.0, 3.0, 3.0, 3.0, 0.0])
+    f, d = F.clip_fraction(w, r, hw)
+    np.testing.assert_allclose(f[:4], [1.0, 1.0, 0.5, F.F_MIN])
+    np.testing.assert_allclose(d[:4], [0.0, 0.0, -1 / 6, 0.0])
+    assert f[4] == F.F_MIN and d[4] == 0.0
+    np.testing.assert_allclose(f[5], (25.0 - 24.8 + F.R_MIN_MM) / (2 * F.R_MIN_MM))     # the half-extent floor
+    eps = 1e-6
+    fp, _ = F.clip_fraction(w + eps, r, hw)
+    fm, _ = F.clip_fraction(w - eps, r, hw)
+    np.testing.assert_allclose(d[[0, 2, 5]], ((fp - fm) / (2 * eps))[[0, 2, 5]], atol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
@@ -120,12 +156,15 @@ def test_threshold_likelihood_reduces_to_censored_at_tau_zero():
     assert prob.seen.any() and (~prob.seen).any()
 
 
-def test_expected_information_is_the_score_covariance():
-    """At tau = 0 the chained censored information equals the covariance of the score over pseudo-data at the truth
-    (and the score has mean zero)."""
+@pytest.mark.parametrize("tau", [0.0, 0.25])
+def test_expected_information_is_the_score_covariance(tau):
+    """The chained detection information equals the covariance of the score over pseudo-data at the truth (and the
+    score has mean zero), at tau = 0 (``censored_information``) and away from it."""
     prob, layout = _problem(n_per=25, per_mod=3)
     x = _truth(layout)
     x[F.I_THRESHOLD] = 0.0
+    x[F.GI["EX.log_threshold"]] = tau
+    x[F.GI["T1.log_threshold"]] = -0.8 * tau
     _, _, H = F.evaluate(prob, layout, x, NOM, info=True)
     rng = np.random.default_rng(9)
     S = []
@@ -220,6 +259,13 @@ def test_t1_degenerate_combination_is_held():
     np.testing.assert_allclose(c["T1.yield (mean e)"] / c["T10.log_atten"], -0.3, rtol=1e-6)
     p = F.pulls(res, xt, layout)
     assert all(abs(v) < 4 for v in p["pulls"].values()), p["pulls"]
+    # the held values are a choice along the fit's flat directions W (V^T W = 1): a truth moved along them pulls the
+    # same (a projection along V instead of W would not: the held T1 normal is not the flat direction)
+    V, W = res["V"], res["W"]
+    np.testing.assert_allclose(V.T @ W, np.eye(V.shape[1]), atol=1e-8)
+    p2 = F.pulls(res, xt + W @ np.random.default_rng(34).normal(0, 0.2, W.shape[1]), layout)
+    for k, v in p["pulls"].items():
+        assert abs(p2["pulls"][k] - v) < 1e-6, k
     # the reflector is fitted, not fixed
     i = F.GI["T10.log_reflector"]
     assert np.sqrt(res["cov"][i, i]) > 0

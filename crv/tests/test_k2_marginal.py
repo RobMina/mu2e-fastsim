@@ -37,10 +37,11 @@ def _lines(n, seed=3, slope=0.08):
     return dict(x0=x - K.DET_X_OFFSET, z0=z, t0=rng.uniform(50, 150, n), sx=sx, sz=sz)
 
 
-def _fake_forward(geom):
+def _fake_forward(geom, exact_length=True):
     """Factory ref -> job forward with the dict of ``k2_fit.Forward.jobs``: exact clipped chords (JAX, with their
     geometry and along-offset derivatives), PE = Y x inside length x exp(log_atten x l / 1 m), time = chord mid time
-    + 5 ns + log_speed x l / (150 mm/ns), l the along-bar position; SiPM s adds 0.1 s to log PE."""
+    + 5 ns + log_speed x l / (150 mm/ns), l the along-bar position; SiPM s adds 0.1 s to log PE. ``exact_length``:
+    the outputs of ``exact_length=True`` (the marginal's), else those of the exact-chord fit."""
     cs = K.sector_centres(geom)
     centre_s = np.stack([cs.get(s, np.zeros(3)) for s in K.TOP_SECTORS])
     body_bar = K.body_of_bar(geom)
@@ -58,16 +59,25 @@ def _fake_forward(geom):
         val, dval = jax.jvp(lambda db: f(th, db, p, eb, *a), (z,), (jnp.ones_like(z),))
         return val, jax.jacfwd(lambda t_: f(t_, z, p, eb, *a))(th), dval
 
+    @jax.jit
+    def u(th, p, d, t0, sec, body, centre, ax, ht, hw, hl):
+        def geo(t_):
+            loc = K.chord_inputs(t_, p, d, t0, sec, body, centre, ax, ht, jnp.asarray(centre_s), beta)
+            return jnp.stack([0.5 * (loc[:, 1] + loc[:, 4]), loc[:, 8]], 1)
+        loc = K.chord_inputs(th, p, d, t0, sec, body, centre, ax, ht, jnp.asarray(centre_s), beta)
+        val, jac = geo(th), jax.jacfwd(geo)(th)
+        return val[:, 0], 0.5 * jnp.abs(loc[:, 4] - loc[:, 1]), val[:, 1], jac[:, 0], jac[:, 1]
+
     def factory(ref):
         def forward(p, d, t0, bar, along):
             sec = np.array([K.TOP_SECTORS.index(names[i]) for i in geom.sector[bar]])
             eb = np.zeros((len(bar), 3))
             eb[np.arange(len(bar)), along] = 1.0
-            loc, J, dl = (np.asarray(v, np.float64) for v in g(
-                jnp.asarray(ref.theta), jnp.asarray(p), jnp.asarray(eb), jnp.asarray(d), jnp.asarray(t0),
-                jnp.asarray(sec), jnp.asarray(body_bar[bar]), jnp.asarray(geom.center[bar]), jnp.asarray(l2w[bar]),
-                jnp.asarray(geom.halflen[bar, l2w[bar, 0]]), jnp.asarray(geom.halflen[bar, l2w[bar, 1]]),
-                jnp.asarray(geom.halflen[bar, l2w[bar, 2]])))
+            args = (jnp.asarray(d), jnp.asarray(t0), jnp.asarray(sec), jnp.asarray(body_bar[bar]),
+                    jnp.asarray(geom.center[bar]), jnp.asarray(l2w[bar]), jnp.asarray(geom.halflen[bar, l2w[bar, 0]]),
+                    jnp.asarray(geom.halflen[bar, l2w[bar, 1]]), jnp.asarray(geom.halflen[bar, l2w[bar, 2]]))
+            th = jnp.asarray(ref.theta)
+            loc, J, dl = (np.asarray(v, np.float64) for v in g(th, jnp.asarray(p), jnp.asarray(eb), *args))
             ok = loc[:, 8] > 1e-6
             idx = np.flatnonzero(ok)
             loc, J, dl = loc[idx], J[idx], dl[idx]
@@ -78,14 +88,22 @@ def _fake_forward(geom):
             dtm = 0.5 * (J[:, 6] + J[:, 7])
             q = np.log(Y_PE_MM * ln) + la * lm / 1000
             t = 0.5 * (loc[:, 6] + loc[:, 7]) + 5 + ls * lm / 150
-            Dq = np.c_[dln / ln[:, None] + (la / 1000)[:, None] * dlm, lm / 1000, np.zeros(len(idx))]
+            extra = {}
+            if exact_length:            # the unclipped length's derivative; the clip fraction is exact in the fit
+                wc, rc, lu, jw, jlu = (np.asarray(v, np.float64)[idx] for v in u(th, jnp.asarray(p), *args))
+                dln, ln_d = jlu, lu
+                extra = dict(w=wc, r=rc, hw=geom.halflen[bar[idx], l2w[bar[idx], 1]], aw=jw, kq=np.ones(len(idx)))
+            else:
+                ln_d = ln
+            Dq = np.c_[dln / ln_d[:, None] + (la / 1000)[:, None] * dlm, lm / 1000, np.zeros(len(idx))]
             Dt = np.c_[dtm + (ls / 150)[:, None] * dlm, np.zeros(len(idx)), lm / 150]
             dqb = dl[:, 8] / ln + la / 1000 * 0.5 * (dl[:, 2] + dl[:, 5])
             dtb = 0.5 * (dl[:, 6] + dl[:, 7]) + ls / 150 * 0.5 * (dl[:, 2] + dl[:, 5])
             rep = lambda v: np.repeat(v, 4, axis=0)  # noqa: E731
             sipm = np.tile(np.arange(4), len(idx))
             return dict(job=rep(idx), channel=4 * rep(bar[idx]) + sipm, q=rep(q) + 0.1 * sipm, t=rep(t), Dq=rep(Dq),
-                        Dt=rep(Dt), refl=np.zeros(4 * len(idx)), dqb=rep(dqb), dtb=rep(dtb), length=rep(ln))
+                        Dt=rep(Dt), refl=np.zeros(4 * len(idx)), dqb=rep(dqb), dtb=rep(dtb), length=rep(ln),
+                        **{k: rep(v) for k, v in extra.items()})
         return forward
     return factory
 
@@ -103,9 +121,13 @@ def test_clip_chords():
 
 def test_plan_weights_and_jobs():
     geom = _geometry()
-    mg = M.Marginal(sigma_mm=12.0, h_max_mm=3.0)
+    mg = M.Marginal(sigma_mm=12.0, h_max_mm=3.0, reach_mm=0.0)
     p, d, _ = K.lines_to_mu2e(_lines(40), 0.0)
     nodes, jobs = M.plan(p, d, geom, mg, NOM.margin_mm)
+    # the reach margin adds (line, bar) jobs (bars a geometry move could light), never removes one
+    _, jobs_r = M.plan(p, d, geom, M.Marginal(sigma_mm=12.0, h_max_mm=3.0), NOM.margin_mm)
+    pairs = lambda j: set(zip(j["line"].tolist(), j["bar"].tolist()))  # noqa: E731
+    assert pairs(jobs) < pairs(jobs_r)
     for line in range(40):
         for ax in (0, 1):
             sel = (nodes.line == line) & (nodes.axis == ax)
@@ -184,10 +206,10 @@ def test_small_sigma_is_the_exact_chord_likelihood():
     crossed rows (the observations hold the crossed bars only, all lit at every node)."""
     geom = _geometry()
     lines = _lines(60, seed=9)
-    mg = M.Marginal(sigma_mm=1e-3, h_max_mm=1e-3, strip_points=2)
+    mg = M.Marginal(sigma_mm=1e-3, h_max_mm=1e-3, strip_points=2, p_accidental=1e-14)   # no accidental share
     p, d, t0 = K.lines_to_mu2e(lines, 0.0)
     il, bar = K.crossings(p, d, geom, NOM.margin_mm)
-    fac = _fake_forward(geom)(F.Reference())
+    fac = _fake_forward(geom, exact_length=False)(F.Reference())
     r = fac(p[il], d[il], t0[il], bar, geom.local_to_world[bar, 2])
     nch = 4 * geom.nbars
     key = il[r["job"]] * nch + r["channel"]
@@ -260,3 +282,107 @@ def test_marginal_closure_through_the_forward(dtype):
     assert all(abs(v) < 4 for v in c["pulls"].values()), c["pulls"]
     for k in ("pulls_e", "pulls_o"):
         assert c[k]["max_abs"] < 4.5 and abs(c[k]["mean"]) < 0.6, (k, c[k])
+
+
+def _prior_named(sigmas, default=0.3):
+    names = K.geometry_names()
+    sig = np.array([sigmas.get(n, default) for n in names])
+    return F.Prior(names, np.diag(1 / sig ** 2), np.zeros(len(names)))
+
+
+def test_blocks_do_not_change_the_marginal(monkeypatch):
+    geom, lines, mg = _closure_inputs(n=30)
+    mp, layout, xt = _problem_at(geom, lines, mg, lambda lay: F.truth_vector(lay, NOM, TRUTH, 0.1, 0.5,
+                                                                              np.random.default_rng(2)))
+    a = M.evaluate(mp, layout, xt, NOM, info=True, louis=True)
+    monkeypatch.setattr(M, "PAIR_BLOCK", 300)
+    monkeypatch.setattr(F, "INFO_CHUNK", 1000)
+    b = M.evaluate(mp, layout, xt, NOM, info=True, louis=True)
+    np.testing.assert_allclose(b[0], a[0], rtol=1e-12)
+    np.testing.assert_allclose(b[1], a[1], rtol=1e-9, atol=1e-9 * np.abs(a[1]).max())
+    np.testing.assert_allclose(b[2], a[2], rtol=1e-9, atol=1e-9 * np.abs(a[2]).max())
+
+
+def test_assemble_drops_rows_outside_the_layout():
+    geom, lines, mg = _closure_inputs(n=20)
+    p, d, t0 = K.lines_to_mu2e(lines, 0.0)
+    nodes, jobs = M.plan(p, d, geom, mg, NOM.margin_mm)
+    pj, dj, tj = M._job_points(p, d, t0, nodes, jobs)
+    r = _fake_forward(geom)(F.Reference())(pj, dj, tj, jobs["bar"], jobs["along"])
+    obs = M.pseudo_observations(r, jobs, nodes, geom, NOM)
+    ch = np.unique(obs.key % (4 * geom.nbars))
+    full = M.assemble(r, jobs, nodes, obs, F.Layout(ch, geom.sector[ch // 4]), geom, F.Reference(), mg, len(p),
+                      log=lambda *_: None)
+    small = F.Layout(ch[1:], geom.sector[ch[1:] // 4])
+    mp = M.assemble(r, jobs, nodes, obs, small, geom, F.Reference(), mg, len(p), log=lambda *_: None)
+    assert ch[0] not in small.channels[mp.rows.ci] and 0 < len(mp.rows.q) < len(full.rows.q)
+
+
+def test_large_geometry_moves_keep_the_marginal_finite():
+    """Strip nodes straddle the bar faces on purpose: a geometry move of several strip widths (and of a slope scale)
+    keeps the NLL finite and its gradient matching finite differences, as the clipped length is exact."""
+    geom, lines, mg = _closure_inputs(n=60)
+    mp, layout, xt = _problem_at(geom, lines, mg, lambda lay: F.truth_vector(lay, NOM, TRUTH, 0.1, 0.5,
+                                                                              np.random.default_rng(2)))
+    for name, dv in (("EX.az", 4.0), ("T1.ax", -4.0), ("e_x", 1e-2), ("T1.wy", 3.0)):
+        x = xt.copy()
+        x[F.GI[name]] += dv
+        f, g, _ = M.evaluate(mp, layout, x, NOM)
+        assert np.isfinite(f), name
+        i, h = F.GI[name], 1e-5 if name != "e_x" else 1e-8
+        xp, xm = x.copy(), x.copy()
+        xp[i] += h
+        xm[i] -= h
+        fd = (M.evaluate(mp, layout, xp, NOM)[0] - M.evaluate(mp, layout, xm, NOM)[0]) / (2 * h)
+        assert abs(fd - g[i]) < 1e-3 * max(1.0, abs(g[i])), (name, fd, g[i])
+
+
+OFFSETS = {"EX.az": 6.0, "T1.ax": -5.0}
+
+
+@pytest.fixture(scope="module")
+def offset_closure():
+    geom, lines, mg = _closure_inputs(n=300, seed=4)
+    return M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0,
+                     truth_overrides=dict(TRUTH, **OFFSETS), seed=11, dtype="float64",
+                     prior=_prior_named({k: 50.0 for k in OFFSETS}), forward=_fake_forward(geom), max_outer=8,
+                     log=lambda *_: None)
+
+
+def test_marginal_closure_recovers_mm_offsets(offset_closure):
+    """Sector translations of several prior widths of the offsets (5-6 mm against strips of ~1 mm), a broad prior:
+    the re-linearised fit walks there and closes."""
+    c = offset_closure
+    res = c["fit"]
+    assert res["converged"], res["shifts"]
+    assert all(abs(v) < 4 for v in c["pulls"].values()), c["pulls"]
+    assert not res["negative_variance"]
+    sig = np.sqrt(np.diag(res["cov"]))
+    for n, v in OFFSETS.items():
+        i = F.GI[n]
+        assert 0 < sig[i] < 2.0 and abs(res["x"][i] - v) < 4 * sig[i], (n, res["x"][i], sig[i])
+
+
+@pytest.mark.slow
+def test_louis_information_is_the_score_covariance():
+    """At the truth the mean Louis information over pseudo-data from the marginal model equals the covariance of the
+    marginal score (the posterior-covariance term carries the offsets' uncertainty, large for the translations)."""
+    geom = _geometry()
+    lines = _lines(14, seed=5)
+    mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.0, strip_points=2)
+    mp, layout, xt = _problem_at(geom, lines, mg, lambda lay: F.truth_vector(lay, NOM, TRUTH, 0.1, 0.5,
+                                                                              np.random.default_rng(2)))
+    rng = np.random.default_rng(6)
+    S, H = [], []
+    for k in range(200):
+        seen, logq, t, _ = M.sample(mp, layout, xt, NOM, rng)
+        o = mp.obs
+        m = mp._replace(rows=mp.rows._replace(seen=seen[o], logq=logq[o], tobs=t[o]))
+        f, g, Hk = M.evaluate(m, layout, xt, NOM, info=k < 40, louis=True)
+        S.append(g)
+        if Hk is not None:
+            H.append(Hk)
+    S, H = np.array(S), np.mean(H, 0)
+    idx = [F.GI[n] for n in ("EX.az", "T1.ax", "EX0.log_atten", "log_sigma_log_pe", "walk", "EX.log_threshold")]
+    emp = np.var(S[:, idx], 0, ddof=1)
+    np.testing.assert_allclose(emp / np.diag(H)[idx], 1.0, atol=0.35)
