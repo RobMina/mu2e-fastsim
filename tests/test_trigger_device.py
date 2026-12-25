@@ -453,8 +453,9 @@ def test_helix_lstep_coarser_scan_recovers_the_stock_fit(precision, monkeypatch)
              "lmin": 30.0, "lmax": 1000.0, "lstep": 10.0, "minR": 100.0, "maxR": 600.0, "minCR": 100.0,
              "maxCR": 700.0, "minabsl": 10.0, "maxabsl": 700.0, "helicities": (-1, 1)}
         assert len(np.arange(30.0, 1000.0 + 5.0, 10.0)) == 98
-        for R, lam, cx, cy, fz0 in ((250.0, 183.0, 120.0, -60.0, 0.4), (300.0, -347.0, -80.0, 40.0, -1.2),
-                                    (220.0, 515.0, 30.0, 90.0, 2.5)):
+        # centres at 134, 125 and 150 mm (inside minCR..maxCR, so the stock fit passes its selection)
+        for R, lam, cx, cy, fz0 in ((250.0, 183.0, 120.0, -60.0, 0.4), (300.0, -347.0, -110.0, 60.0, -1.2),
+                                    (220.0, 515.0, 90.0, 120.0, 2.5)):
             z = np.linspace(-1400, 1400, 40)
             ph = fz0 + z / lam
             n = len(z)
@@ -470,7 +471,8 @@ def test_helix_lstep_coarser_scan_recovers_the_stock_fit(precision, monkeypatch)
                 got[level] = jax.device_get(fit(hit))
                 assert helix.LSTEP == approx.LSTEPS[level]
             ref = got["stock"]
-            assert bool(ref["ok"]) and float(ref["lambda"]) == pytest.approx(lam, rel=10 * rtol + 1e-6)
+            assert bool(ref["ok"]), {k: float(v) for k, v in ref.items() if np.ndim(v) == 0}
+            assert float(ref["lambda"]) == pytest.approx(lam, rel=10 * rtol + 1e-6)
             for level in ("x2", "x4"):
                 f = got[level]
                 assert bool(f["ok"]) and float(f["nsh"]) == float(ref["nsh"]) == n, (level, lam)
