@@ -380,6 +380,169 @@ def test_material_bucket_runs_only_in_material_lanes(monkeypatch):
         assert abs(path.mean() - ref.mean()) < 5 * np.hypot(path.std() / np.sqrt(len(path)), ref.std() / np.sqrt(len(ref)))
 
 
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("p", [20.0, 100.0])
+def test_dedx_bucket_changes_no_particle(monkeypatch, dtype, p):
+    """dE/dx on the gathered material lanes only (TSDEV_DEDX_FRACTION), through the bucket (0.5) and mostly the
+    every-lane branch (0.02): every TS state array equals the every-lane run. p = 20 MeV/c ranges out in the slab (the
+    in-material count falls as lanes stop); 100 MeV/c crosses it."""
+    monkeypatch.setattr(dev, "GATHER_FLOOR", 8)
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.1)
+    runs = {}
+    for frac in (0.0, 0.5, 0.02):
+        monkeypatch.setattr(dev, "DEDX_FRACTION", frac)
+        with dev.precision_scope(dtype):
+            runs[frac] = _host(_run(Tube(slab=20.0), 13, p, n=256, settings=settings))
+    ref = runs[0.0]
+    assert np.any(np.asarray(ref.mpath) > 0)
+    for frac in (0.5, 0.02):
+        _agree_to_rounding(runs[frac], ref, dtype)
+
+
+class Bumpy:
+    """Smooth non-uniform field, covered only below z = 95 mm (the lanes that step past it end as field_missing)."""
+    max_field_t = 1.2
+
+    def evaluate(self, x):
+        b = jnp.stack([0.05 * jnp.sin(x[:, 2] / 7.0), 0.04 * jnp.cos(x[:, 0] / 11.0),
+                       1.0 + 0.1 * jnp.sin(x[:, 2] / 13.0 + x[:, 1] / 17.0)], axis=1)
+        return b, x[:, 2] < 95.0
+
+
+def _agree_to_rounding(new, ref, dtype, skip=("b", "bflag")):
+    """A lane layout's TS state against the reference layout's. XLA rounds the same per-lane arithmetic differently in
+    another fusion or array shape, so bit-equality is not asserted: float64 keeps every integer array (fates, step
+    counts, species) and agrees to rounding in the floats; float32, where one rounding difference can change a lane's
+    step count and so its draws, keeps the fate and step count of all but a few lanes."""
+    ints = [f for f in dev.TSState._fields if f not in skip and np.asarray(getattr(ref, f)).dtype.kind in "iub"]
+    if dtype == "float64":
+        for name in dev.TSState._fields:
+            if name in skip:
+                continue
+            a, b = np.asarray(getattr(new, name)), np.asarray(getattr(ref, name))
+            if name in ints:
+                np.testing.assert_array_equal(a, b, err_msg=name)
+            else:
+                np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-9, err_msg=name)
+        return
+    same = (np.asarray(new.fate) == np.asarray(ref.fate)) & (np.asarray(new.steps) == np.asarray(ref.steps))
+    assert same.mean() >= 0.98, same.mean()
+    np.testing.assert_allclose(np.asarray(new.x)[same], np.asarray(ref.x)[same], rtol=0, atol=1e-2)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("pool", [None, 64])
+def test_field_reuse_changes_no_particle(monkeypatch, dtype, pool):
+    """TSDEV_FIELD_REUSE: the start field read from the previous step's end evaluation gives the TS state of the
+    evaluate-every-step run (to rounding: _agree_to_rounding), in a non-uniform field with a coverage edge, with and
+    without a refilled pool (fresh lanes make their step evaluate every lane)."""
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.1)
+    rng = np.random.default_rng(9)
+    n = 256
+    p = rng.normal(0, 15, (n, 3)) + np.array([0, 0, 80.0])
+    x = np.tile([-100.0, 0, 0], (n, 1))
+    runs = {}
+    for reuse in (False, True):
+        monkeypatch.setattr(dev, "FIELD_REUSE", reuse)
+        with dev.precision_scope(dtype):
+            chunk = dev.make_ts_chunk(Bumpy(), Tube(slab=5.0), settings, chunk=16)
+            runs[reuse] = _host(dev.transport_ts(chunk, Tube(slab=5.0), x, p, np.zeros(n), np.full(n, 13),
+                                                 jax.random.PRNGKey(0), min_bucket=64, pool=pool))
+    ref, new = runs[False], runs[True]
+    fates = np.asarray(ref.fate)
+    assert np.any(fates == dev.FIELD_MISSING) and np.any(np.asarray(ref.mpath) > 0)
+    assert np.all(np.asarray(new.bflag) > 0)
+    _agree_to_rounding(new, ref, dtype)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_vacuum_first_changes_no_particle(monkeypatch, dtype):
+    """TSDEV_VACUUM_FIRST: the step_mm step only on the lanes the vacuum trial rejects, through the bucket (0.5) and
+    mostly the every-lane branch (0.02), gives the TS state of the every-lane run (to rounding: _agree_to_rounding;
+    non-uniform field, slab, coverage edge)."""
+    monkeypatch.setattr(dev, "GATHER_FLOOR", 8)
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.1)
+    rng = np.random.default_rng(10)
+    n = 256
+    p = rng.normal(0, 15, (n, 3)) + np.array([0, 0, 80.0])
+    x = np.tile([-100.0, 0, 0], (n, 1))
+    runs = {}
+    for frac, s in ((None, settings._replace(vacuum_step_mm=0.0)), (0.0, settings), (0.5, settings), (0.02, settings)):
+        monkeypatch.setattr(dev, "VACUUM_FIRST", frac or 0.0)
+        with dev.precision_scope(dtype):
+            chunk = dev.make_ts_chunk(Bumpy(), Tube(slab=5.0), s, chunk=16)
+            runs[frac] = _host(dev.transport_ts(chunk, Tube(slab=5.0), x, p, np.zeros(n), np.full(n, 13),
+                                                jax.random.PRNGKey(0), min_bucket=64))
+    ref = runs[0.0]
+    # vacuum steps were taken (fewer steps than with the vacuum step off) and material steps too
+    assert np.sum(np.asarray(ref.steps)) < np.sum(np.asarray(runs[None].steps)) and np.any(np.asarray(ref.mpath) > 0)
+    for frac in (0.5, 0.02):
+        _agree_to_rounding(runs[frac], ref, dtype)
+
+
+def test_lane_layout_defaults_follow_the_backend(monkeypatch):
+    """Unset knobs pick the lane layout per backend: on a CPU the gathered dE/dx bucket (0.5), 64-step chunks, a
+    2048-lane pool and the DS gather; on a GPU every-lane dE/dx, 256-step chunks, every input in flight and no DS
+    gather. A set knob wins on either backend, and load_chain passes the chosen chunk and pool to build_chain."""
+    for name in ("DEDX_FRACTION", "TS_CHUNK"):
+        monkeypatch.setattr(dev, name, None)
+    monkeypatch.delenv("TSDEV_POOL", raising=False)
+    monkeypatch.setattr(dev, "_DS_GATHER", "")
+    want = {True: (0.5, 64, 2048, True), False: (0.0, 256, None, False)}
+    for cpu, expect in want.items():
+        monkeypatch.setattr(dev, "_on_cpu", lambda cpu=cpu: cpu)
+        assert (dev.dedx_fraction(), dev.ts_chunk(), dev.default_pool(), dev.ds_gather()) == expect
+    monkeypatch.setattr(dev, "DEDX_FRACTION", 0.25)
+    monkeypatch.setattr(dev, "TS_CHUNK", 32)
+    monkeypatch.setenv("TSDEV_POOL", "512")
+    for cpu in (True, False):
+        monkeypatch.setattr(dev, "_on_cpu", lambda cpu=cpu: cpu)
+        assert (dev.dedx_fraction(), dev.ts_chunk(), dev.default_pool()) == (0.25, 32, 512)
+
+    import types
+    from beamfastsim import fieldmap, tsgeometry
+    seen = []
+    monkeypatch.setattr(dev, "build_chain", lambda *a, **k: seen.append(k))
+    monkeypatch.setattr(dev, "cache_every_compile", lambda: None)
+    monkeypatch.setattr(dev, "DeviceGeometry", lambda g: None)
+    monkeypatch.setattr(dev, "DeviceField", types.SimpleNamespace(from_config=lambda *a: None))
+    monkeypatch.setattr(dev.dsgeometry, "from_offline", lambda *a: None)
+    monkeypatch.setattr(fieldmap, "load", lambda p: None)
+    monkeypatch.setattr(fieldmap, "to_device", lambda m: None)
+    monkeypatch.setattr(tsgeometry, "Geometry", lambda g: None)
+    dev.load_chain(*["x"] * 7)
+    dev.load_chain(*["x"] * 7, pool=100)
+    assert [(k["ts_chunk"], k["pool"]) for k in seen] == [(32, 512), (32, 100)]
+
+
+@pytest.mark.parametrize("x64", [True, False])
+def test_ds_gather_changes_no_particle(monkeypatch, x64):
+    """The DS stage on the gathered DS-entering lanes (TSDEV_DS_GATHER=1) gives every lane the DS state of the run over
+    every lane (TSDEV_DS_GATHER=0): each lane is keyed by its input index before the gather; lanes that do not enter
+    stay inert (fate 9, foil -1). Real layer, losses and scattering."""
+    from beamfastsim import transport as dst
+    from test_transport import _uniform_map
+    from test_transport_resident import PRM, _exits_geom, _lanes
+    prm = PRM._replace(msc=True)
+    x, p3, t, q = _lanes(n=1024, seed=5)
+    enter = np.random.default_rng(6).random(1024) < 0.1
+    out = {}
+    with jax.enable_x64(x64):
+        fm = _uniform_map(1.0)
+        chunk = dev.make_ds_chunk(fm, _exits_geom(), prm)
+        for flag in ("0", "1"):
+            monkeypatch.setattr(dev, "_DS_GATHER", flag)
+            res = dev.transport_ds(chunk, prm, *(jnp.asarray(a) for a in (x, p3, t, q)), jnp.full(1024, 1e9),
+                                   jnp.asarray(enter), jax.random.PRNGKey(3))
+            out[flag] = {f: np.asarray(getattr(res, f)) for f in dst.State._fields}
+    ref, gat = out["0"], out["1"]
+    assert np.sum(ref["fate"] == 1) >= 4
+    np.testing.assert_array_equal(ref["fate"][~enter], 9)
+    np.testing.assert_array_equal(ref["foil"][~enter], -1)
+    for f in dst.State._fields:
+        np.testing.assert_array_equal(gat[f], ref[f], err_msg=f)
+
+
 def test_solid_bucket_is_exact(geometry, monkeypatch):
     """Generic-solid interval lengths on a candidate bucket equal the every-lane result to rounding, through the
     bucket and through the every-lane branch."""
