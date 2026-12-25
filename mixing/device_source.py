@@ -83,14 +83,48 @@ def pack_source(source, layout):
     return data, constants
 
 
-def sample_overlay(pools, state, key, ordinal, size, *, layout, law, given=None, primary=True):
+def materialize(entry):
+    """A collection of sample_overlay's batch: a deferred one (`defer`) gathered now, inside the caller's trace (e.g.
+    under a device conditional), with any keys added to the entry since; any other one as it is."""
+    if "deferred" not in entry:
+        return entry
+    return {**entry["deferred"](), **{name: value for name, value in entry.items() if name != "deferred"}}
+
+
+def _collection_rows(name, collection, occurrence, lengths, ends, row, row_mask, poffset, goffset, d, replay):
+    """The rows of one collection: columns gathered from the pool rows, truth pointers moved by the slot offsets."""
+    import jax.numpy as jnp
+    offsets = collection["offsets"]
+    owner = jnp.minimum(jnp.searchsorted(ends, row, side="right"), len(occurrence) - 1)
+    source_row = offsets[occurrence[owner]] + row - (ends[owner] - lengths[owner])
+    sentinel = len(next(iter(collection["columns"].values()))) - 1
+    source_row = jnp.where(row_mask, source_row, sentinel)
+    columns = {field: values[source_row] for field, values in collection["columns"].items()}
+    if name == "particles":
+        columns["key"] = columns["key"] + poffset[owner]
+        columns["parent"] = jnp.where(columns["parent"] >= 0, columns["parent"] + poffset[owner], -1)
+        columns["genidx"] = jnp.where(columns["genidx"] >= 0, columns["genidx"] + goffset[owner], -1)
+    elif name == "gen":
+        columns["idx"] = columns["idx"] + goffset[owner]
+    else:
+        columns["sp"] = columns["sp"] + poffset[owner]
+    entry = {"columns": columns, "mask": row_mask, "event": owner // (1 + 4 * d)}
+    if name == "tracker" or (replay and name == "crv"):
+        # source frame of each step (global pool index; -1 for the primary): donor reuse, premixed pool
+        entry["occurrence"] = jnp.where(row_mask & (owner % (1 + 4 * d) != 0), occurrence[owner], -1)
+    return entry
+
+
+def sample_overlay(pools, state, key, ordinal, size, *, layout, law, given=None, primary=True, defer=()):
     """Pure JAX: return masked mixed rows, receipt, candidate cursor state and errors.
 
     Premixed background pool only (mixing.device_premix; the defaults leave every operation as it was): `given`
     ({"intensity" [b], "counts" [b, 4], "start" [b, 4]}) replays the overlay of pool events instead of drawing it:
     no intensity, Poisson or skip draws, donors start + arange(d) per stream, the donor cursors unchanged, the CRV rows
     tagged with `occurrence` as the tracker rows, and the receipt gets donor_start. primary=False (the pool build)
-    leaves the primary slot out."""
+    leaves the primary slot out. `defer`: collections whose rows are not gathered here (their row counts, capacity
+    checks and receipt are): the batch holds {"deferred": ...} for them, gathered by `materialize` where a consumer
+    needs them (the same rows), or never."""
     import jax
     import jax.numpy as jnp
     from jax.scipy.special import ndtri
@@ -133,6 +167,9 @@ def sample_overlay(pools, state, key, ordinal, size, *, layout, law, given=None,
     gwidth = jnp.where(valid, go[occurrence + 1] - go[occurrence], 0)
     goffset = (jnp.cumsum(gwidth, axis=1) - gwidth).reshape(-1)
     occurrence, valid = occurrence.reshape(-1), valid.reshape(-1)
+    unknown = set(defer) - set(pools["collections"])
+    if unknown:
+        raise ValueError(f"sample_overlay cannot defer unknown collections {sorted(unknown)}")
     mixed, totals, row_errors = {}, {}, []
     for name, collection in pools["collections"].items():
         offsets = collection["offsets"]
@@ -141,24 +178,12 @@ def sample_overlay(pools, state, key, ordinal, size, *, layout, law, given=None,
         total = ends[-1]
         capacity = layout.rows[name]
         row = jnp.arange(capacity, dtype=jnp.int64)
-        owner = jnp.minimum(jnp.searchsorted(ends, row, side="right"), len(occurrence) - 1)
         row_mask = row < total
-        source_row = offsets[occurrence[owner]] + row - (ends[owner] - lengths[owner])
-        sentinel = len(next(iter(collection["columns"].values()))) - 1
-        source_row = jnp.where(row_mask, source_row, sentinel)
-        columns = {field: values[source_row] for field, values in collection["columns"].items()}
-        if name == "particles":
-            columns["key"] = columns["key"] + poffset[owner]
-            columns["parent"] = jnp.where(columns["parent"] >= 0, columns["parent"] + poffset[owner], -1)
-            columns["genidx"] = jnp.where(columns["genidx"] >= 0, columns["genidx"] + goffset[owner], -1)
-        elif name == "gen":
-            columns["idx"] = columns["idx"] + goffset[owner]
-        else:
-            columns["sp"] = columns["sp"] + poffset[owner]
-        mixed[name] = {"columns": columns, "mask": row_mask, "event": owner // (1 + 4 * d)}
-        if name == "tracker" or (given is not None and name == "crv"):
-            # source frame of each step (global pool index; -1 for the primary): donor reuse, premixed pool
-            mixed[name]["occurrence"] = jnp.where(row_mask & (owner % (1 + 4 * d) != 0), occurrence[owner], -1)
+
+        def rows(name=name, collection=collection, lengths=lengths, ends=ends, row=row, row_mask=row_mask):
+            return _collection_rows(name, collection, occurrence, lengths, ends, row, row_mask, poffset, goffset, d,
+                                    given is not None)
+        mixed[name] = {"deferred": rows} if name in defer else rows()
         totals[name] = total
         row_errors.append(total > capacity)
     selected_rows = sum(totals.values())

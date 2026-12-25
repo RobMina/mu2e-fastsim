@@ -1,10 +1,12 @@
 """The resident DS driver (transport.transport_resident): the exact step cap with a last partial chunk, the same
 per-lane results and lane-step count as the host loop (transport_all) where the physics is deterministic, and the
 float32 run under jax.enable_x64(False)."""
+import dataclasses
 import numpy as np
 import pytest
 
 jax = pytest.importorskip("jax")
+import jax.numpy as jnp  # noqa: E402
 
 from beamfastsim import geometry, transport  # noqa: E402
 from test_boundaries import _state  # noqa: E402
@@ -340,3 +342,86 @@ def test_run_batch_changes_no_muon_through_the_layer_bucket(tmp_path, monkeypatc
             for name in ("x", "p", "t"):
                 np.testing.assert_allclose(got[name][same], ref[name][same], rtol=1e-4, atol=1e-2,
                                            err_msg=f"{batch} {name}")
+
+
+def test_point_ds_step_default_is_the_platform_level(tmp_path, monkeypatch):
+    """beamfastsim point without --ds takes transport.b3_ds_step() (approximation ds_step, level platform: 10 mm on a
+    CPU device), and without --ds-long transport.b3_ds_long() (approximation ds_long_step, level platform: 20 mm on a
+    CPU device); the options override them; both are recorded in point_meta.json."""
+    import json
+    from beamfastsim import __main__ as cli, fieldmap, g4ref
+    monkeypatch.setattr(transport, "_layer", _stop_at_layer)
+    x, p3, t, q = _lanes(n=8)
+    table = dict(evt=np.arange(8), x=x[:, 0], y=x[:, 1], z=x[:, 2], px=p3[:, 0], py=p3[:, 1], pz=p3[:, 2], time=t, q=q)
+    monkeypatch.setattr(g4ref, "load", lambda path: table)
+    monkeypatch.setattr(fieldmap, "load", lambda path: _uniform_map(1.0))
+    monkeypatch.setattr(fieldmap, "to_device", lambda fm: fm)
+    monkeypatch.setattr(cli, "_geom", lambda *args, **kw: _exits_geom())
+    for extra, want in (([], transport.b3_ds_step()), (["--ds", "5"], 5.0), (["--ds", "10"], 10.0)):
+        out = tmp_path / f"pt{len(extra)}{want}"
+        cli.main(["point", "--g4", "t.npz", "--out", str(out), "--z-up", "3990"] + extra)
+        assert json.loads((out / "point_meta.json").read_text())["params"]["ds"] == want
+    assert transport.b3_ds_step() == (10.0 if jax.devices()[0].platform == "cpu" else 5.0)
+    # a target with a foil gap below 10 mm keeps 5 mm on a CPU (one foil plane per step); 20 mm gaps take 10 mm
+    tight = dataclasses.replace(_exits_geom(), foil_z=4200.0 + np.arange(3) * 8.0)
+    assert transport.b3_ds_step("cpu", tight) == 5.0 and transport.b3_ds_step("cpu", _exits_geom()) == 10.0
+    assert transport.b3_ds_step("gpu", _exits_geom()) == 5.0
+    for extra, want in (([], transport.b3_ds_long()), (["--ds-long", "0"], 0.0), (["--ds-long", "20"], 20.0)):
+        out = tmp_path / f"long{len(extra)}{want}"
+        cli.main(["point", "--g4", "t.npz", "--out", str(out), "--z-up", "3990"] + extra)
+        assert json.loads((out / "point_meta.json").read_text())["params"]["ds_long"] == want
+    assert transport.b3_ds_long() == (20.0 if jax.devices()[0].platform == "cpu" else 0.0)
+    assert (transport.b3_ds_long("cpu"), transport.b3_ds_long("gpu")) == (20.0, 0.0)
+
+
+@pytest.mark.parametrize("z,expect", [(4000.0, 20.0), (4985.0, 2.0), (5030.0, 20.0), (5015.0, 2.0)])
+def test_long_step_only_far_from_the_foils(z, expect):
+    """ds_long_step: a lane steps ds_long only when no foil plane lies within one long step of its start (zero field,
+    straight flight along z; the foil at z 5000)."""
+    prm = transport.Params(ds=2.0, max_steps=10, msc=False, decay=False, z_up=-1e9, ds_long=20.0)
+    res, _ = transport.make_stepper(_uniform_map(0.0), _geom(nfoil=1, z0=5000.0), prm, chunk=1)(
+        jax.random.PRNGKey(1), _state(prm, z=z))
+    assert float(res.x[0, 2]) == pytest.approx(z + expect, abs=1e-9)
+    assert float(res.t[0]) == pytest.approx(expect * np.hypot(40.0, transport.eloss.MMU) / (40.0 * transport.C_MM_NS),
+                                            rel=1e-6)
+
+
+def test_long_step_capped_by_the_decay_and_off_by_default():
+    """The long step ends at the flight left before the sampled decay (7 mm here), and ds_long 0 (the default)
+    keeps the ds step."""
+    assert transport.Params().ds_long == 0.0
+    prm = transport.Params(ds=2.0, max_steps=10, msc=False, decay=True, z_up=-1e9, ds_long=20.0)
+    st = _state(prm, z=4000.0)
+    mmu = transport.eloss.MMU
+    st = st._replace(tau=jnp.zeros_like(st.tau), tau_max=jnp.full_like(st.tau_max, 7.0 * mmu / (40.0 * transport.C_MM_NS)))
+    res, _ = transport.make_stepper(_uniform_map(0.0), _geom(nfoil=1, z0=6000.0), prm, chunk=1)(jax.random.PRNGKey(1), st)
+    assert float(res.x[0, 2]) == pytest.approx(4007.0, abs=1e-6)
+    off, _ = transport.make_stepper(_uniform_map(0.0), _geom(nfoil=1, z0=6000.0), prm._replace(ds_long=0.0), chunk=1)(
+        jax.random.PRNGKey(1), _state(prm, z=4000.0))
+    assert float(off.x[0, 2]) == pytest.approx(4002.0, abs=1e-9)
+
+
+@pytest.mark.parametrize("x64", [True, False])
+def test_long_step_keeps_fates_and_foils(monkeypatch, x64):
+    """With deterministic physics (a foil hit stops the muon; no scattering or decay) in a 1 T field, the long vacuum
+    step gives the lanes the fates (stops, downstream, upstream and wall exits) and foils of the ds step, and fewer
+    steps. The stop points move by the RK4 truncation of the longer chords (at most ~0.15 rad of turn per 20 mm step
+    here; ~0.2 mm seen after the transport), bounded at 0.5 mm in both precisions."""
+    monkeypatch.setattr(transport, "_layer", _stop_at_layer)
+    g = _exits_geom()
+    prm = PRM._replace(max_steps=20000)
+    lanes_in = _lanes(n=512)
+    with jax.enable_x64(x64):
+        fm = _uniform_map(1.0)
+        st = transport.initial_state(jax.random.PRNGKey(0), *lanes_in, prm)
+        ref, _ = transport.transport_resident(fm, g, prm, jax.random.PRNGKey(1), st, chunk=50, min_bucket=8)
+        res, _ = transport.transport_resident(fm, g, prm._replace(ds_long=20.0), jax.random.PRNGKey(1), st, chunk=50,
+                                              min_bucket=8)
+    rfate, fate = np.asarray(ref.fate), np.asarray(res.fate)
+    assert {1, 6, 7, 8} <= set(rfate.tolist())
+    assert np.sum(np.asarray(res.nstep)) < 0.8 * np.sum(np.asarray(ref.nstep))
+    same = fate == rfate
+    assert same.mean() >= (0.995 if x64 else 0.98)
+    stop = same & (rfate == 1)
+    np.testing.assert_array_equal(np.asarray(res.foil)[stop], np.asarray(ref.foil)[stop])
+    np.testing.assert_allclose(np.asarray(res.x)[stop], np.asarray(ref.x)[stop], rtol=0, atol=0.5)
