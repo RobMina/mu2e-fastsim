@@ -29,8 +29,8 @@ W1 = Workflow(
             stock="Geant4 steps the DS by its own field-propagation limits; the 5 mm step is the closer model. On "
                   "105,350 stock DS-entrance muons the 10 mm step passes every declared check against the 5 mm "
                   "step in both dtypes (stop fraction, foil profile, stop radius, time quantiles, upstream losses)",
-            switch="beamfastsim run/point --ds; tsdevice --ds; bench_chain(ds=); transport.Params.ds, "
-                   "transport.b3_ds_step"),
+            switch="beamfastsim run/point --ds; tsdevice --ds; bench_chain(ds=) (tsdevice and tslib); "
+                   "transport.Params.ds, transport.b3_ds_step"),
         Approximation(
             "ts_vacuum_step", "TS stage step length in vacuum: a long step where its chord crosses no material, "
             "stays inside the envelope and does not reach the DS plane, up to 20 mm, capped at a 0.25 mm sagitta and "
@@ -42,8 +42,8 @@ W1 = Workflow(
             stock="Geant4 steps at most 20 mm in the TS vacua (bfieldMaxStep), each step in chords of at most 0.01 mm "
                   "sagitta (deltaChord) at relative error 1e-5; the 0.25 mm sagitta cap of the long and sagitta "
                   "levels is 25x looser, and the fixed 2.5 mm step is the closer, slower model",
-            switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=); "
-                   "Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
+            switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=) "
+                   "(tsdevice only); Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
         Approximation(
             "ds_long_step", "DS stage step length in vacuum: up to 20 mm where no foil plane, the IPA wall, the TSdA "
             "and OPA regions or an exit surface lies within one step of the start (so none is stepped over), capped at "
@@ -58,7 +58,7 @@ W1 = Workflow(
                   "the long level with up to 4x longer chords in vacuum only. On stock DS-entrance muons the long "
                   "step passes every declared check against the short one in both dtypes (stop fraction, foil "
                   "profile, stop radius, time quantiles, upstream losses), alone and with the 10 mm DS step",
-            switch="tsdevice --ds-long; bench_chain(ds_long=); beamfastsim run/point --ds-long; "
+            switch="tsdevice --ds-long; bench_chain(ds_long=) (tsdevice and tslib); beamfastsim run/point --ds-long; "
                    "transport.Params.ds_long, ds_long_turn, transport.b3_ds_long"),
         Approximation(
             "ts_transport_library", "TS stage, TS entrance to the DS entrance plane: the condensed device transport "
