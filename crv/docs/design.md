@@ -209,9 +209,10 @@ key; on the device backend each replica draws from its own stream, keyed by muon
 change it (device batches only by float rounding), and the replicas run sorted by their straight line's step count to
 the box exit, so the lanes of a device batch finish together: in a 2M-event bench about 1.5x (float32) to 1.7x
 (float64) faster on an A100). The device batch is 8192 replicas on an accelerator and 2048 on JAX's CPU backend
-(`below.device_batch`): on one CPU core the smaller batch built a cosmic sample's replicas 1.4-1.5x faster with
-40-50 % less process memory. A replica point's request comes from measured kit jobs (the kit's `below_resources`: about 1.5 GB + 0.9 GB per 1,000 muons of a
-block + 25 MB per 1,000 muons of the sample, and up to 50 ms per muon cold, with 1.5x headroom; prisms twice the block
+(`below.device_batch`; backend "jax" there, since "auto" picks numpy on a CPU): on one CPU core the smaller batch
+built a cosmic sample's replicas 1.4-1.5x faster with 40-50 % less process memory. A replica point's request comes
+from measured kit jobs (the kit's `below_resources`: about 1.5 GB + 0.9 GB per 1,000 muons of a block + 25 MB per
+1,000 muons of the sample, and up to 50 ms per muon cold, with 1.5x headroom; prisms twice the block
 term and time; a swap +0.5 GB, 1.5x the per-muon term for its copy of the rescored muons' replicas, and twice the
 time). The time still grows with the muons.
 The P_coinc of a sector also carries the finder's slope window and minimum cluster PE (`veto.finder_factor`). The slope
