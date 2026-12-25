@@ -31,7 +31,10 @@ import numpy as np
 
 from hepsimlib.likelihood import detection as D
 
+MAX_FIT_THRESHOLD_PE = 60.0
 MIN_WIDTH_PE = 0.01
+MAX_WIDTH_PE = 10.0
+MIN_INEFFICIENCY = 1e-7
 MAX_INEFFICIENCY = 0.5
 
 
@@ -65,7 +68,8 @@ def _check_rows(mu, sector, seen, nsector):
 def turn_on_nll(theta, mu, sector, seen, nsector, *, grad=False):
     """Total seen/silent NLL of the rows at ``theta``. NumPy or JAX (inferred from ``theta`` and ``mu``);
     ``grad=True`` (NumPy) also returns ``d nll / d theta`` and ``d nll / d mu`` (per row, for chaining into the
-    forward)."""
+    forward). The JAX path cannot check traced inputs: sector indices outside [0, S) are clamped by the gather and
+    thresholds below ``MIN_THRESHOLD`` give NaN; check them on the host first."""
     xp = _xp(theta, mu)
     a, w, le = unpack(theta, nsector)
     sec = xp.asarray(sector)
@@ -88,25 +92,32 @@ def turn_on_nll(theta, mu, sector, seen, nsector, *, grad=False):
 def fit_turn_on(mu, sector, seen, nsector, *, start=None, fix_width=None, fix_inefficiency=None):
     """Maximum-likelihood turn-on at a fixed forward (NumPy, L-BFGS-B with the analytic gradient; the covariance is
     the inverse of the central-difference Hessian of the analytic gradient). ``fix_width`` / ``fix_inefficiency``
-    hold those terms at the given values. Sectors without rows keep their start threshold and get NaN errors.
-    Returns a dict: ``theta``, ``threshold_pe``, ``width_pe``, ``inefficiency``, ``cov`` (of the free parameters, in
-    theta coordinates), ``sigma`` (per theta entry, NaN when fixed), ``free``, ``nll``, ``success``, ``message``."""
+    hold those terms at the given values (inside the fit bounds, else ValueError). Sectors without rows keep their
+    start threshold and get NaN errors. A parameter that ends on a bound is flagged in ``at_bound``; its Hessian row
+    uses one-sided differences and its error is only indicative. Returns a dict: ``theta``, ``threshold_pe``,
+    ``width_pe``, ``inefficiency``, ``cov`` (of the free parameters, in theta coordinates), ``sigma`` (per theta
+    entry; NaN when fixed or where the Hessian is not positive), ``free``, ``at_bound``, ``nll``, ``success``,
+    ``message``."""
     from scipy import optimize
     mu = np.asarray(mu, np.float64)
     sector = np.asarray(sector)
     seen = np.asarray(seen, np.float64)
     _check_rows(mu, sector, seen, nsector)
     th0 = pack(np.full(nsector, 4.0), 0.5, 0.01) if start is None else np.asarray(start, np.float64).copy()
-    if fix_width is not None:
-        th0[nsector] = np.log(fix_width)
-    if fix_inefficiency is not None:
-        th0[nsector + 1] = np.log(fix_inefficiency)
+    bounds_all = ([(D.MIN_THRESHOLD, MAX_FIT_THRESHOLD_PE)] * nsector
+                  + [(np.log(MIN_WIDTH_PE), np.log(MAX_WIDTH_PE))]
+                  + [(np.log(MIN_INEFFICIENCY), np.log(MAX_INEFFICIENCY))])
+    for value, i, name in ((fix_width, nsector, "fix_width"), (fix_inefficiency, nsector + 1, "fix_inefficiency")):
+        if value is not None:
+            lo, hi = np.exp(bounds_all[i][0]), np.exp(bounds_all[i][1])
+            if not lo <= value <= hi:
+                raise ValueError(f"{name} must lie in [{lo:g}, {hi:g}]")
+            th0[i] = np.log(value)
     used = np.bincount(sector, minlength=nsector) > 0
     free = np.r_[used, fix_width is None, fix_inefficiency is None]
-    bounds_all = ([(D.MIN_THRESHOLD, 60.0)] * nsector + [(np.log(MIN_WIDTH_PE), np.log(10.0))]
-                  + [(np.log(1e-7), np.log(MAX_INEFFICIENCY))])
     bounds = [bd for bd, f in zip(bounds_all, free) if f]
-    th0 = np.clip(th0, [bd[0] for bd in bounds_all], [bd[1] for bd in bounds_all])
+    lo_all, hi_all = np.array(bounds_all).T
+    th0 = np.where(free, np.clip(th0, lo_all, hi_all), th0)      # only a free start is moved inside its bounds
 
     def full(x):
         th = th0.copy()
@@ -121,23 +132,34 @@ def fit_turn_on(mu, sector, seen, nsector, *, start=None, fix_width=None, fix_in
                             options=dict(maxiter=500, ftol=1e-13, gtol=1e-8))
     x = res.x
     k = x.size
+    lo_f, hi_f = lo_all[free], hi_all[free]
+    at_bound = np.zeros(th0.size, bool)
+    at_bound[free] = (x <= lo_f + 1e-9 * np.maximum(1, np.abs(lo_f))) | (x >= hi_f - 1e-9 * np.maximum(1, np.abs(hi_f)))
+    g0 = fg(x)[1]
     H = np.empty((k, k))
-    for i in range(k):
+    for i in range(k):        # central differences; one-sided where a step would leave the bounds
         h = 1e-5 * max(1.0, abs(x[i]))
         e = np.zeros(k)
         e[i] = h
-        H[i] = (fg(x + e)[1] - fg(x - e)[1]) / (2 * h)
+        if x[i] - h < lo_f[i]:
+            H[i] = (fg(x + e)[1] - g0) / h
+        elif x[i] + h > hi_f[i]:
+            H[i] = (g0 - fg(x - e)[1]) / h
+        else:
+            H[i] = (fg(x + e)[1] - fg(x - e)[1]) / (2 * h)
     H = 0.5 * (H + H.T)
     try:
         cov = np.linalg.inv(H)
     except np.linalg.LinAlgError:
         cov = np.full((k, k), np.nan)
     sigma = np.full(th0.size, np.nan)
-    sigma[free] = np.sqrt(np.clip(np.diag(cov), 0, None))
+    dg = np.diag(cov)
+    sigma[free] = np.where(dg > 0, np.sqrt(np.where(dg > 0, dg, 1.0)), np.nan)
     th = full(x)
     a, w, le = unpack(th, nsector)
     return dict(theta=th, threshold_pe=np.asarray(a), width_pe=float(w), inefficiency=float(np.exp(le)), cov=cov,
-                sigma=sigma, free=free, nll=float(res.fun), success=bool(res.success), message=str(res.message))
+                sigma=sigma, free=free, at_bound=at_bound, nll=float(res.fun), success=bool(res.success),
+                message=str(res.message))
 
 
 def turn_on_table(mu, sector, seen, nsector, edges, theta=None):

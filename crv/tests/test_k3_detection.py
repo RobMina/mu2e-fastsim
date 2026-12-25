@@ -14,7 +14,7 @@ from hepsimlib.testing import assert_gradient  # noqa: E402
 from crvfastsim.objective import k3_detection as K3  # noqa: E402
 
 NSEC = 3
-TRUTH = K3.pack([3.5, 4.5, 6.0], 0.6, 0.02)
+TRUTH = K3.pack([3.5, 4.5, 6.0], 1.0, 0.02)
 
 
 def _rows(rng, n):
@@ -32,7 +32,7 @@ def test_turn_on_closure_at_known_parameters():
     pull = (fit["theta"] - TRUTH) / fit["sigma"]
     assert np.all(np.abs(pull) < 4), (fit["theta"], fit["sigma"], pull)
     # a fixed width and plateau: only the thresholds float
-    fixed = K3.fit_turn_on(mu, sector, seen, NSEC, fix_width=0.6, fix_inefficiency=0.02)
+    fixed = K3.fit_turn_on(mu, sector, seen, NSEC, fix_width=1.0, fix_inefficiency=0.02)
     assert np.all(np.isnan(fixed["sigma"][NSEC:])) and np.all(np.isfinite(fixed["sigma"][:NSEC]))
     assert np.all(np.abs(fixed["threshold_pe"] - TRUTH[:NSEC]) < 4 * fixed["sigma"][:NSEC])
     # the binned table agrees with the fitted model
@@ -41,6 +41,21 @@ def test_turn_on_closure_at_known_parameters():
     assert tab["rows"].sum() == len(mu)
     err = np.sqrt(tab["model"] * (1 - tab["model"]) / tab["rows"]) + 1e-3
     assert np.all(np.abs(tab["efficiency"] - tab["model"]) < 5 * err)
+
+
+def test_threshold_at_its_lower_bound_does_not_crash():
+    rng = np.random.default_rng(17)
+    mu, sector = _rows(rng, 1500)
+    truth = K3.pack([0.5, 4.5, 6.0], 1.0, 0.02)
+    seen = K3.sample_seen(rng, mu, sector, truth, NSEC)
+    seen[(sector == 0)] = True                       # sector 0 sees everything: its threshold runs to the floor
+    fit = K3.fit_turn_on(mu, sector, seen, NSEC, fix_inefficiency=0.02)
+    assert fit["at_bound"][0] and fit["threshold_pe"][0] == pytest.approx(0.5)
+    assert np.all(np.isfinite(fit["theta"]))
+    with pytest.raises(ValueError):
+        K3.fit_turn_on(mu, sector, seen, NSEC, fix_width=20.0)
+    with pytest.raises(ValueError):
+        K3.fit_turn_on(mu, sector, seen, NSEC, fix_inefficiency=0.0)
 
 
 def test_sector_without_rows_keeps_its_start():
