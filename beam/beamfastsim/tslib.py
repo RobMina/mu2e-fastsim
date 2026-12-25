@@ -336,6 +336,8 @@ def build(records, identity, storage=np.float32, train_dtype="unrecorded", nf=NF
     ``identity`` (:func:`ts_identity`, or a tag). Floats stored as ``storage`` (float32: about 1e-4 mm of rounding at
     TS coordinates). train_dtype: the training chain's precision, recorded. nf: fine bins per fine key; window_cap:
     the default candidate cap (:func:`to_device` can lower or raise it up to the full window)."""
+    if int(nf) < 1 or int(window_cap) < K:
+        raise ValueError(f"tslib.build: nf must be >= 1 (got {nf}) and window_cap >= K = {K} (got {window_cap})")
     rec = concat(records) if isinstance(records, (list, tuple)) else records
     st = np.dtype(storage)
     sp = rec["species"].astype(np.int64)
@@ -361,7 +363,7 @@ def build(records, identity, storage=np.float32, train_dtype="unrecorded", nf=NF
     z0 = np.asarray(rec["x0"], float)[:, 2]
     tab = _table(group, fine, n_coarse, n_coarse * (1 + n_fine), (k * (COS_SCALE / scales[sp])).astype(st), out)
     tab["window_full"] = tab["window"]
-    tab["window"] = np.int64(max(1, min(int(tab["window"]), int(window_cap))))
+    tab["window"] = np.int64(min(int(tab["window"]), int(window_cap)))
     tab.update(schema=np.int64(SCHEMA), p_edges=e, spread=spread, scales=scales, fine_inner=inner,
                z_lo=np.float64(z0.min() if len(z0) else 0.0), z_hi=np.float64(z0.max() if len(z0) else 0.0),
                pdgs=np.asarray(PDGS, np.int64), identity=np.array(str(identity)),
@@ -464,7 +466,8 @@ def load(path, identity):
 
 def _cells(xp, tab, x, p, pdg):
     """Per query: the cell it draws in (its fine cell when that holds at least FINE_MIN donors, else its coarse
-    cell), its coarse cell, the scaled keys, unit direction and |p|, and whether it fell back to the coarse cell."""
+    cell), its coarse cell, the scaled keys, unit direction and |p|, and whether it drew in its (non-empty) coarse
+    cell instead of its fine cell (False for a level-2/3 query, whose coarse cell is empty)."""
     k, u, pm = keys(xp, x, p)
     sp = species(xp, pdg)
     e = xp.asarray(tab["p_edges"])
@@ -472,9 +475,10 @@ def _cells(xp, tab, x, p, pdg):
     inner = xp.asarray(tab["fine_inner"]).astype(k.dtype)
     n_fine = (inner.shape[2] + 1) ** len(FINE_KEYS)
     fine = len(PDGS) * (e.shape[0] - 1) + coarse * n_fine + fine_bin(xp, inner, sp, k)   # after the coarse cells
-    use_coarse = xp.asarray(tab["count"])[fine] < FINE_MIN
+    count = xp.asarray(tab["count"])
+    use_coarse = count[fine] < FINE_MIN
     group = xp.where(use_coarse, coarse, fine)
-    return group, coarse, k * (COS_SCALE / xp.asarray(tab["scales"])[sp]), u, pm, use_coarse
+    return group, coarse, k * (COS_SCALE / xp.asarray(tab["scales"])[sp]), u, pm, use_coarse & (count[coarse] > 0)
 
 
 def _transfer(xp, tab, row, level, u, pm, t, pdg, life):
@@ -500,15 +504,27 @@ def _transfer(xp, tab, row, level, u, pm, t, pdg, life):
                 level=level.astype(np.int8), donor=xp.where(ok, row, -1))
 
 
-def _placement(capped):
-    """The half width the candidate window is placed on (hepsimlib.donors.nearest_centered*): the cos(theta) window
-    (MAX_DISTANCE: every donor within it is a candidate) when the window is the full one; when it is capped, 0, so the
-    capped window is centred on the query itself (not started at the query's cos(theta) minus MAX_DISTANCE)."""
-    return 0.0 if capped else MAX_DISTANCE
+def _placement(xp, skey, start, count, q, window, capped, iters=None):
+    """Per query, the half width its candidate window is placed on (hepsimlib.donors.nearest_centered*): MAX_DISTANCE
+    (the window centred on the cell's rows within MAX_DISTANCE of the query in cos(theta), so all of them are
+    candidates) when those rows fit the window, as always for the full window; 0 when a capped window cannot hold
+    them, so it is centred on the query itself (not started at the query's cos(theta) minus MAX_DISTANCE)."""
+    if not capped:
+        return xp.full(q.shape, MAX_DISTANCE, q.dtype)
+    if xp is np:
+        lo, hi = (np.array([s + np.searchsorted(skey[s:s + c], v + sgn * MAX_DISTANCE, side=side)
+                            for s, c, v in zip(start, count, q)], np.int64).reshape(len(q))
+                  for sgn, side in ((-1, "left"), (1, "right")))
+    else:
+        from hepsimlib import donors as HD
+        lo = HD.segment_searchsorted_jax(skey, start, start + count, q - MAX_DISTANCE, "left", iters)
+        hi = HD.segment_searchsorted_jax(skey, start, start + count, q + MAX_DISTANCE, "right", iters)
+    return xp.where(hi - lo > window, 0.0, MAX_DISTANCE).astype(q.dtype)
 
 
-def _draw_numpy(t, group, coarse, kq, u):
-    """Host twin of the device draw (hepsimlib.donors.nearest_centered; tests and small checks)."""
+def _draw_numpy(t, group, coarse, kq, u, window_cap=None):
+    """Host twin of the device draw (hepsimlib.donors.nearest_centered; tests and small checks). window_cap as
+    :func:`to_device`'s."""
     from hepsimlib import donors as HD
     keys_ = t["keys"]
 
@@ -516,9 +532,13 @@ def _draw_numpy(t, group, coarse, kq, u):
         d = keys_[pos] - kq[i]
         return np.sum(d * d, axis=1)
     start, count = t["start"][group], t["count"][group]
-    capped = int(t["window"]) < int(t["window_full"])
-    row, d2 = HD.nearest_centered(t["skey"], t["order"], start, count, kq[:, W], _placement(capped), int(t["window"]),
-                                  metric, u[:, 0], k=K)
+    window = int(t["window"]) if window_cap is None else min(int(window_cap), int(t["window_full"]))
+    md = _placement(np, t["skey"], start, count, kq[:, W], window, window < int(t["window_full"]))
+    row, d2 = np.full(len(group), -1, np.int64), np.full(len(group), np.inf)
+    for m in np.unique(md):          # the host rule takes one placement per call
+        idx = np.flatnonzero(md == m)
+        row[idx], d2[idx] = HD.nearest_centered(t["skey"], t["order"], start[idx], count[idx], kq[idx, W], float(m),
+                                                window, lambda i, pos, idx=idx: metric(idx[i], pos), u[idx, 0], k=K)
     level = np.where(count > 0, np.where(d2 <= MAX_DISTANCE ** 2, 0, 1), 3).astype(np.int8)
     for i in np.flatnonzero(count == 0):
         g = int(t["near"][coarse[i]])
@@ -581,21 +601,22 @@ def _host(lib):
     return out
 
 
-def sample_numpy(lib, rng, x, p, t, pdg):
+def sample_numpy(lib, rng, x, p, t, pdg, window_cap=None):
     """Host twin of :func:`sample` (float64; draws the same distribution, not the same numbers)."""
     n = len(pdg)
-    return sample_numpy_uniforms(lib, rng.uniform(size=(n, 2)), rng.exponential(phys.TAU_MU_NS, size=n), x, p, t, pdg)
+    return sample_numpy_uniforms(lib, rng.uniform(size=(n, 2)), rng.exponential(phys.TAU_MU_NS, size=n), x, p, t, pdg,
+                                 window_cap)
 
 
-def sample_numpy_uniforms(lib, us, life, x, p, t, pdg):
+def sample_numpy_uniforms(lib, us, life, x, p, t, pdg, window_cap=None):
     """:func:`sample_numpy` with the uniforms (n, 2) and the DS-entrance lifetimes (n,) given: with the same float64
-    uniforms it picks the device draw's donors (:func:`sample_uniforms`)."""
+    uniforms it picks the device draw's donors (:func:`sample_uniforms`). window_cap as :func:`to_device`'s."""
     tab = _host(lib)
     x, p, t, us, life = (np.asarray(v, float) for v in (x, p, t, us, life))
     pdg = np.asarray(pdg).astype(np.int64)
     _refuse(float(tab["z_lo"]), float(tab["z_hi"]), _codes(np, float(tab["z_lo"]), float(tab["z_hi"]), x, p, pdg))
     group, coarse, kq, u, pm, fell = _cells(np, tab, x, p, pdg)
-    row, level = _draw_numpy(tab, group, coarse, kq, us)
+    row, level = _draw_numpy(tab, group, coarse, kq, us, window_cap)
     return dict(_transfer(np, tab, row, level, u, pm, t, pdg, life), coarse=fell)
 
 
@@ -613,6 +634,8 @@ def to_device(lib, dtype=np.float64, window_cap=None):
     if not jax.config.read("jax_enable_x64"):
         raise RuntimeError("tslib.to_device: needs jax_enable_x64 (int64 donor indices); call it outside a float32 "
                            "precision_scope")
+    if window_cap is not None and int(window_cap) < K:
+        raise ValueError(f"tslib.to_device: window_cap must be >= K = {K} (got {window_cap})")
     dt = np.dtype(dtype)
     tab = {}
     for k, v in lib.items():
@@ -621,7 +644,7 @@ def to_device(lib, dtype=np.float64, window_cap=None):
             continue
         tab[k] = jnp.asarray(a, dt) if a.dtype.kind == "f" else jnp.asarray(a)
     tab["near"] = jnp.asarray(_near(lib))
-    window = int(lib["window"]) if window_cap is None else max(1, min(int(window_cap), int(lib["window_full"])))
+    window = int(lib["window"]) if window_cap is None else min(int(window_cap), int(lib["window_full"]))
     static = (window, int(np.max(lib["count"])).bit_length() + 1, window < int(lib["window_full"]))
     return DeviceTS(tab, float(lib["z_lo"]), float(lib["z_hi"]), static, dt.name)
 
@@ -688,8 +711,9 @@ def _draw_jax(t, window, iters, capped, group, coarse, kq, u):
     def metric(ci):
         d = t["keys"][ci] - kq[:, None, :]
         return jnp.sum(d * d, axis=-1)
-    row, d2 = HD.nearest_centered_jax(t["skey"], t["order"], start, count, kq[:, W], _placement(capped), window,
-                                      iters, metric, u[:, 0], k=K)
+    md = _placement(jnp, t["skey"], start, count, kq[:, W], window, capped, iters)
+    row, d2 = HD.nearest_centered_jax(t["skey"], t["order"], start, count, kq[:, W], md, window, iters, metric,
+                                      u[:, 0], k=K)
     g = t["near"][coarse]
     gc = jnp.maximum(g, 0)
     cs, cc = t["start"][gc], jnp.where(g >= 0, t["count"][gc], 0)

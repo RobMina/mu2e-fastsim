@@ -508,6 +508,7 @@ def test_level_2_draws_from_the_nearest_momentum_bin(dtype):
     out = TL.sample_numpy_uniforms(tab, us, life, x[q], pd, t[q], pdg[q]) if dtype is None else \
         _dev(tab, dtype, us, life, x[q], pd, t[q], pdg[q])
     assert out["level"][0] == 2 and out["donor"][0] == 1
+    assert not out["coarse"][0]          # an empty coarse cell: the level-2 draw, not a coarse-cell draw
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -653,5 +654,37 @@ def test_sparse_fine_cells_fall_back_to_the_coarse_cell(toy):
     k, _, pm = TL.keys(np, x, p)
     coarse = sp * (len(tab["p_edges"]) - 1) + TL._bins(np.asarray(tab["p_edges"]), pm)
     fine = nc + coarse * 4 ** 4 + TL.fine_bin(np, np.asarray(tab["fine_inner"]), sp, k)
-    np.testing.assert_array_equal(out["coarse"], np.asarray(tab["count"])[fine] < TL.FINE_MIN)
+    count = np.asarray(tab["count"])
+    np.testing.assert_array_equal(out["coarse"], (count[fine] < TL.FINE_MIN) & (count[coarse] > 0))
     assert out["coarse"].mean() > 0.5
+
+
+def test_build_and_device_refuse_no_fine_bins_and_a_cap_below_k(toy):
+    """nf < 1 would put every species in one cell and a cap below K would weaken the K-nearest pick: refused."""
+    rec, tab = toy
+    for kw in (dict(nf=0), dict(nf=-2), dict(window_cap=TL.K - 1)):
+        with pytest.raises(ValueError):
+            TL.build(rec, "toy-ts", storage=np.float64, **kw)
+    with pytest.raises(ValueError):
+        TL.to_device(tab, window_cap=TL.K - 1)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_capped_placement_keeps_the_cos_block_when_it_fits(dtype):
+    """A capped window is placed on the rows within MAX_DISTANCE of the query (all of them candidates) when they fit
+    the cap, even when they lie mostly on one side of the query; it is centred on the query only when they do not
+    fit. Host and device agree."""
+    import jax.numpy as jnp
+    md, q0 = TL.MAX_DISTANCE, 0.5
+    skey = np.sort(np.concatenate([np.linspace(q0 - 5 * md, q0 - 1.5 * md, 2000),     # far below
+                                   np.linspace(q0 - 0.9 * md, q0 - 0.1 * md, 10),     # within, below
+                                   np.linspace(q0 + 0.1 * md, q0 + 0.9 * md, 200),    # within, above
+                                   np.linspace(q0 + 1.5 * md, q0 + 5 * md, 2000)])).astype(dtype)
+    start, count, q = np.array([0]), np.array([len(skey)]), np.array([q0], dtype)
+    iters = int(len(skey)).bit_length() + 1
+    for window, capped, want in ((256, True, md), (128, True, 0.0), (128, False, md)):
+        h = TL._placement(np, skey, start, count, q, window, capped)
+        d = TL._placement(jnp, jnp.asarray(skey), jnp.asarray(start), jnp.asarray(count), jnp.asarray(q), window,
+                          capped, iters)
+        np.testing.assert_allclose(h, [want], rtol=1e-6)
+        np.testing.assert_allclose(np.asarray(d), [want], rtol=1e-6)
