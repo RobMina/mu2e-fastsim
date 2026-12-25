@@ -457,7 +457,6 @@ def test_field_reuse_changes_no_particle(monkeypatch, dtype, pool):
     _agree_to_rounding(new, ref, dtype)
 
 
-@pytest.mark.slow   # four layouts: ~240 s each dtype on a runner (TSDEV_VACUUM_FIRST is opt-in)
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_unrolled_threefry_changes_no_particle(dtype):
     """TSDEV_THREEFRY_UNROLL: the unrolled threefry lowering on XLA:CPU draws the same numbers as JAX's rolled one, so
@@ -494,6 +493,7 @@ def test_unrolled_threefry_changes_no_particle(dtype):
     _agree_to_rounding(new, ref, dtype)
 
 
+@pytest.mark.slow   # four layouts: ~240 s each dtype on a runner (TSDEV_VACUUM_FIRST is opt-in)
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_vacuum_first_changes_no_particle(monkeypatch, dtype):
     """TSDEV_VACUUM_FIRST: the step_mm step only on the lanes the vacuum trial rejects, through the bucket (0.5) and
