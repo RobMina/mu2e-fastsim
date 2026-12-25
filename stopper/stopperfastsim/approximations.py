@@ -1,5 +1,6 @@
-"""W11 (cosmic-muon stopper, field off): the approximations of stages S0-S3a (cosmic muons -> stop points in the
-stopper -> decay or capture at rest -> the decay electron out of the stopper); the scheme is
+"""W11 (cosmic-muon stopper, field off): the approximations of stages S0-S5 and S6 (cosmic muons -> stop points in
+the stopper -> decay or capture at rest -> the decay electron out of the stopper and on through the tracker,
+field off, digitised and fit as a line, into the calorimeter; the stop tag); the scheme is
 mu2efastsim.approximations. None has a switch yet."""
 from mu2efastsim.approximations import Workflow
 
@@ -28,6 +29,40 @@ W11 = Workflow(
                                  "is deposited in the stopper piece (or the air) where it is made",
         "electron_photons_listed": "S3a: bremsstrahlung and annihilation photons are listed (energy, position, "
                                    "direction), not transported: no Compton or pair deposits in the stopper",
+        "stop_tag_deposit": "S6: the energy a muon leaves in a counter is its mean restricted loss (delta rays above "
+                            "1 MeV leave the counter) over its path at the |p| where it entered, at most its kinetic "
+                            "energy there, and all of it in the box where it stops: no Landau fluctuations, no deltas "
+                            "from neighbouring boxes",
+        "stop_tag_energy_threshold": "S6: a counter is lit when that deposit reaches the rule's threshold in MeV: no "
+                                     "light yield, attenuation along the bar, photo-statistics or electronics, and "
+                                     "the counter's time is the muon's arrival at it",
+        "electron_air_to_envelope": "S3b: from the stopper to the tracker envelope the decay electron goes straight "
+                                    "through air only, with the fluctuated electron loss of trkfastsim "
+                                    "fieldsteps.electron_loss and no scattering: frames, supports and other material "
+                                    "outside the envelope are not counted",
+        "electron_tracker_field_off": "S3b: in the tracker envelope the electron is carried by trkfastsim "
+                                      "fieldsteps.transport with no field (straw gas, walls, wires, optional interior "
+                                      "shells; electron loss and a Highland kink per 20 mm chord)",
+        "electron_secondaries_dropped": "S3b: deltas and photons the electron makes after it leaves the stopper are "
+                                        "not transported: their energy leaves the track",
+        "electron_flight_time": "S3b: the electron's time at the envelope is the stop time plus the decay time plus "
+                                "its path in the stopper and the air at its speed where it leaves the stopper",
+        "tracker_window_shift": "S4: each event's clock is moved so the readout window starts where the configured "
+                                "trigger time puts it (t - t_ref + offset); the digitiser's off-spill window, noise "
+                                "and dead time are those of the conditions given, and steps outside the window are "
+                                "counted, not moved",
+        "tracker_line_fit": "S4: the electron's track is the stock-matched off-spill line chain (SimpleTimeCluster, "
+                            "LineFinder, F2 KinematicLine at a fixed 2 GeV/c, no material): scattering of the 10-50 "
+                            "MeV electron is not modelled in the fit, and the fit's time runs downward along "
+                            "the line as for a cosmic (S7 takes the time at the stopper back from the hits)",
+        "calo_entry_straight_air": "S5: from the tracker envelope to the first calorimeter disk entry (front face or "
+                                   "inner edge, the library's own envelope) the electron goes straight through air "
+                                   "with the fluctuated electron loss and no scattering: tracker supports, cables and "
+                                   "calorimeter front plates outside the envelope are not counted",
+        "calo_library_cosmic_entrants": "S5: the decay electron's shower is drawn from the W7 per-entrant library "
+                                        "(conversion-electron donors, energies not rescaled): a 10-50 MeV entrant "
+                                        "takes the energy of a donor in its cell; calo_entry.coverage measures that "
+                                        "mismatch",
     },
 )
 
