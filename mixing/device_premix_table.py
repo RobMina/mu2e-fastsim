@@ -43,6 +43,7 @@ import socket
 import uuid
 import warnings
 import zipfile
+import zlib
 from collections.abc import Mapping
 from math import gcd
 from pathlib import Path
@@ -166,19 +167,29 @@ def build_info():
 def _read(path, key, what):
     """The arrays of a saved file whose key equals `key` (refused otherwise, and when the file cannot be read). A file
     built on another JAX backend or version loads with a warning (its digis are the build's)."""
+    unreadable = (zipfile.BadZipFile, EOFError, OSError, ValueError, zlib.error)
     try:
-        with np.load(path, allow_pickle=False) as f:
-            if "key" not in f.files:
-                raise ValueError(f"{what} {path} holds no key (not a saved {what})")
+        f = np.load(path, allow_pickle=False)
+    except unreadable as error:          # not an npz (np.load refuses pickled data with a ValueError), truncated, ...
+        raise ValueError(f"{what} {path} cannot be read ({error})") from error
+    if not isinstance(f, np.lib.npyio.NpzFile):
+        raise ValueError(f"{what} {path} cannot be read (not an npz archive)")
+    with f:
+        if "key" not in f.files:
+            raise ValueError(f"{what} {path} holds no key (not a saved {what})")
+        try:
             saved = json.loads(str(f["key"]))
-            bad = sorted(name for name in set(saved) | set(key) if saved.get(name) != key.get(name))
-            if bad:
-                raise ValueError(f"{what} {path} was made for another {', '.join(bad)} ({what} "
-                                 f"{[saved.get(n) for n in bad]}, job {[key.get(n) for n in bad]})")
+        except unreadable as error:
+            raise ValueError(f"{what} {path} cannot be read ({error})") from error
+        bad = sorted(name for name in set(saved) | set(key) if saved.get(name) != key.get(name))
+        if bad:
+            raise ValueError(f"{what} {path} was made for another {', '.join(bad)} ({what} "
+                             f"{[saved.get(n) for n in bad]}, job {[key.get(n) for n in bad]})")
+        try:
             built = json.loads(str(f["build"])) if "build" in f.files else {}
             arrays = {name: f[name] for name in f.files if name not in ("key", "build")}
-    except (zipfile.BadZipFile, EOFError, OSError) as error:
-        raise ValueError(f"{what} {path} cannot be read ({error})") from error
+        except unreadable as error:      # a damaged member
+            raise ValueError(f"{what} {path} cannot be read ({error})") from error
     here = build_info()
     differ = sorted(name for name in ("backend", "jax", "jaxlib") if name in built and built[name] != here.get(name))
     if differ:
