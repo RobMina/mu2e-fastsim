@@ -111,8 +111,12 @@ def test_a_failed_batch_falls_back_to_the_per_batch_loop(cond, monkeypatch):
 def test_short_last_batches_and_padded_batch_rows_give_the_same_digis(cond, monkeypatch):
     """Few sampling lanes and many straws: the cluster sampling runs several sub-batches with a short last one (all at
     one size), and the waveform buckets hold several batches whose rows are padded to a power of two. The same digis
-    as digi_jax, and _pack_at sees only power-of-two batch-row counts."""
+    as digi_jax, and _pack_at sees only power-of-two batch-row counts. The waveform batch sizes are pinned to the CPU
+    sizes on every backend: with the GPU sizes (2,048 batches of up to 262,144 cluster lanes) each bucket of this small
+    sample fits in one batch, and the multi-batch padding this test is about never happens."""
     c = cond
+    monkeypatch.setattr(DJ, "BATCH", 32, raising=False)
+    monkeypatch.setattr(DJ, "WAVEFORM_CLUSTER_LANES", 2048, raising=False)
     st = _random_steps(c, np.random.default_rng(2), nev=4, per_event=150, nstraws=300)
     key = jax.random.key(7)
     a = DJ.digitize(st, 4, c, key)
