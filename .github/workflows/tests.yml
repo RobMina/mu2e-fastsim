@@ -264,7 +264,8 @@ jobs:
         if: steps.tier.outputs.run == 'true'
         uses: actions/cache@v4
         with:
-          # fixed Offline tags: the files change only when offline_data.sh does
+          # fixed Offline tags: the files change only when offline_data.sh does (a ref argument or TEMPLATE_REF set
+          # here would have to join the key)
           path: ${{ runner.temp }}/offline_data
           key: offline-data-${{ hashFiles('core/ci/offline_data.sh') }}
       - name: Public Offline files
@@ -430,7 +431,8 @@ jobs:
         if: steps.tier.outputs.run == 'true'
         uses: actions/cache@v4
         with:
-          # fixed Offline tags: the files change only when offline_data.sh does
+          # fixed Offline tags: the files change only when offline_data.sh does (a ref argument or TEMPLATE_REF set
+          # here would have to join the key)
           path: ${{ runner.temp }}/offline_data
           key: offline-data-${{ hashFiles('core/ci/offline_data.sh') }}
       - name: Public Offline files

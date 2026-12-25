@@ -3,10 +3,12 @@
 set -e
 D=${1:?usage: offline_data.sh DEST [offline_ref]}; REF=${2:-v13_39_00}
 U=https://raw.githubusercontent.com/Mu2e/Offline/$REF
-# raw.githubusercontent.com answers 503 for minutes at a time: retry every 15 s for up to 5 min (curl retries 5xx and
-# timeouts), into a temporary name so an interrupted download never leaves a partial file that looks done
+# raw.githubusercontent.com answers 503 for minutes at a time: retry every 15 s until 5 min have passed (5xx, timeouts,
+# refused connections; at most 60 s per attempt), into a temporary name so an interrupted download never leaves a
+# partial file that looks done
 get() {
-  curl -fsSL --connect-timeout 20 --retry 8 --retry-delay 15 --retry-max-time 300 -o "$1.part" "$2" && mv "$1.part" "$1"
+  curl -fsSL --connect-timeout 20 --max-time 60 --retry 20 --retry-delay 15 --retry-max-time 300 --retry-connrefused \
+    -o "$1.part" "$2" && mv "$1.part" "$1"
 }
 for f in CRVResponse/data/singlePEWaveform_v3.txt Mu2eG4/geom/crv_counters_extracted_v04.txt \
          Mu2eG4/geom/crv_counters_v10.txt Mu2eG4/geom/ExtShieldUpstream_v07.txt \
