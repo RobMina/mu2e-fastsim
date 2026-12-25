@@ -484,8 +484,9 @@ def test_lane_layout_defaults_follow_the_backend(monkeypatch):
     """Unset knobs pick the lane layout per backend: on a CPU the gathered dE/dx bucket (0.5), 64-step chunks, a
     2048-lane pool and the DS gather; on a GPU every-lane dE/dx, 256-step chunks, every input in flight and no DS
     gather. A set knob wins on either backend, and load_chain passes the chosen chunk and pool to build_chain."""
-    for name in ("DEDX_FRACTION", "TS_CHUNK", "POOL"):
+    for name in ("DEDX_FRACTION", "TS_CHUNK"):
         monkeypatch.setattr(dev, name, None)
+    monkeypatch.delenv("TSDEV_POOL", raising=False)
     monkeypatch.setattr(dev, "_DS_GATHER", "")
     want = {True: (0.5, 64, 2048, True), False: (0.0, 256, None, False)}
     for cpu, expect in want.items():
@@ -493,7 +494,7 @@ def test_lane_layout_defaults_follow_the_backend(monkeypatch):
         assert (dev.dedx_fraction(), dev.ts_chunk(), dev.default_pool(), dev.ds_gather()) == expect
     monkeypatch.setattr(dev, "DEDX_FRACTION", 0.25)
     monkeypatch.setattr(dev, "TS_CHUNK", 32)
-    monkeypatch.setattr(dev, "POOL", 512)
+    monkeypatch.setenv("TSDEV_POOL", "512")
     for cpu in (True, False):
         monkeypatch.setattr(dev, "_on_cpu", lambda cpu=cpu: cpu)
         assert (dev.dedx_fraction(), dev.ts_chunk(), dev.default_pool()) == (0.25, 32, 512)

@@ -353,7 +353,10 @@ def transport_resident(fm, geom, prm, key, st, chunk=200, min_bucket=256, pool=N
     refilled from the next inputs after each chunk, so the slow-lane tail is paid once per call rather than the
     whole bucket running until its slowest lane; each particle still has its own step cap. The iteration budget
     (iteration_budget) then bounds the call as a whole: as many chunks as the inputs would need at the full budget
-    each, after which lanes still live end inert (fate 9), as without a pool."""
+    each, after which lanes still live end inert (fate 9). Without a pool every lane also ends after
+    iteration_budget iterations of its bucket; with one a lane is bounded by its own step cap and the call's limit,
+    so a particle that waits in the layer bucket for longer than its budget can end differently (rare: a wait needs
+    more crossing lanes than the bucket holds, step after step)."""
     for name, value in (("chunk", chunk), ("max_steps", prm.max_steps), ("min_bucket", min_bucket)):
         if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value <= 0:
             raise ValueError(f"{name} must be a positive integer")

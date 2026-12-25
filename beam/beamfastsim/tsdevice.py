@@ -111,8 +111,10 @@ def ts_chunk():
 
 
 def default_pool():
-    """TS lanes in flight when load_chain gets none (TSDEV_POOL, else 2048 on a CPU and every input on a GPU)."""
-    return POOL if POOL is not None else (CPU_POOL if _on_cpu() else None)
+    """TS lanes in flight when load_chain gets none (TSDEV_POOL, read at the call as the bench cache key is, else 2048
+    on a CPU and every input on a GPU)."""
+    v = os.environ.get("TSDEV_POOL")
+    return int(v) if v else (CPU_POOL if _on_cpu() else None)
 # Material-cap shortening cascade: per level, the lanes still over a cap gathered into at most this fraction of the
 # batch (every lane as the fallback); the last level runs the remaining rounds. "" runs every round on every lane.
 SHRINK_MARGIN_F32 = 1e-2
@@ -148,9 +150,8 @@ VACUUM_FIRST = float(os.environ.get("TSDEV_VACUUM_FIRST", 0.0))
 # the per-lane cost sooner) and 256 on a GPU (fewer host round trips)
 TS_CHUNK = int(os.environ["TSDEV_TS_CHUNK"]) if os.environ.get("TSDEV_TS_CHUNK") else None
 CPU_TS_CHUNK, GPU_TS_CHUNK = 64, 256
-# TS lanes in flight for load_chain and the bench hooks: TSDEV_POOL, else 2048 on a CPU (smaller buckets once the
-# lanes thin out) and every input on a GPU
-POOL = int(os.environ["TSDEV_POOL"]) if os.environ.get("TSDEV_POOL") else None
+# TS lanes in flight for load_chain and the bench hooks (default_pool): TSDEV_POOL, else 2048 on a CPU (smaller
+# buckets once the lanes thin out) and every input on a GPU
 CPU_POOL = 2048
 # generic (non-tube) solids: the lanes whose chord box meets the box of any of them compute their interval lengths
 # in a gathered bucket of this fraction of the lanes (every lane when more are candidates); 0 computes every lane
@@ -836,7 +837,10 @@ def ts_initial(x, p, t, pdg, n_materials, key):
 def transport_ts(ts_chunk, geom, x, p, t, pdg, key, min_bucket=None, pool=None, tail=None):
     k0, k1 = jax.random.split(key)
     st = ts_initial(x, p, t, pdg, len(geom.names), k0)
-    return run_resident(ts_chunk, st, _ts_live, _ts_kill, k1,
+    # chunk limit: a pooled run takes about (inputs / pool) x (chunks per particle) chunks, so the limit grows with
+    # the inputs (a 2048-lane pool of 64-step chunks needs about one chunk per 128 inputs)
+    n = int(np.shape(pdg)[0])
+    return run_resident(ts_chunk, st, _ts_live, _ts_kill, k1, max_chunks=max(100000, n // 8),
                         min_bucket=default_min_bucket() if min_bucket is None else min_bucket, pool=pool,
                         warm_ladder=WARM_LADDER, tail=tail)[0]
 
@@ -1195,7 +1199,10 @@ def main(argv=None):
     meta.update(arm=a.arm, seed=a.seed, step_mm=a.step, vacuum_step_mm=a.vacuum_step,
                 vacuum_turn_cap=a.vacuum_turn_cap, dtype=a.dtype, load_s=load_s,
                 run_s=time.perf_counter() - t0,
-                device=str(jax.devices()[0]), ds_geom=a.ds_geom, approximations=selection.record())
+                device=str(jax.devices()[0]), ds_geom=a.ds_geom, approximations=selection.record(),
+                layout=dict(dedx_fraction=dedx_fraction(), ts_chunk=ts_chunk(), pool=a.pool or default_pool(),
+                            ds_gather=ds_gather(), min_bucket=default_min_bucket(), field_reuse=FIELD_REUSE,
+                            vacuum_first=VACUUM_FIRST))
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(a.out, meta=json.dumps(meta), **out)
     print(json.dumps(meta, indent=1))
