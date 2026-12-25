@@ -335,7 +335,7 @@
  "beam": {
   "tests/test_boundaries.py": 2,
   "tests/test_cechain.py": 3,
-  "tests/test_cechain_jax.py": 664,
+  "tests/test_cechain_jax.py": 610,
   "tests/test_centuple.py": 6,
   "tests/test_cesob.py": 4,
   "tests/test_cetracker.py": 2,
