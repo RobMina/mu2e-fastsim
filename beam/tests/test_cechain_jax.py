@@ -233,9 +233,9 @@ def test_envelope_exit_through_the_end_face_is_the_recording_plane_crossing(dtyp
     assert a.env_ok is None
 
 
-# Per PR: the small case in float64 (256 lanes, 6 m path limit, still past the plane 2.7 m downstream: ~600 s for the
-# full case on a CI runner, most of it the near-transverse loopers that run the whole 30 m); the full case and float32
-# run nightly.
+# Per PR: the small case in float64 (128 lanes in one bucket, so two compiles, with and without the record; a 6 m path
+# limit, still past the plane 2.7 m downstream). The full case (600 lanes, buckets 1024 down to 64: ten compiles; 30 m)
+# took 190-600 s on a CI runner. The full case and float32 run nightly.
 @pytest.mark.pr_params("small-float64")
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize("case", ["small", "full"])
@@ -244,14 +244,14 @@ def test_envelope_record_of_foil_births_leaves_the_transport_unchanged(dtype, ca
     # envelope surface (radius or end faces), before the plane in time and energy; stopped electrons have none
     rng = np.random.default_rng(22)
     g = _geom(foil_z=tuple(5800.0 + 22.0 * np.arange(5)), ipa=(300.0, 0.5, 6000.0, 7000.0), ring=9.525)
-    n, s_max = (256, 6000.0) if case == "small" else (600, 30000.0)
+    n, s_max, bucket = (128, 6000.0, 128) if case == "small" else (600, 30000.0, 64)
     k = rng.integers(0, 5, n)
     r = np.sqrt(rng.uniform(21.5 ** 2, 75.0 ** 2, n))
     ph = rng.uniform(0, 2 * np.pi, n)
     x = np.stack([AXIS + r * np.cos(ph), r * np.sin(ph), g.beam.foil_z[k] + rng.uniform(-0.05, 0.05, n)], axis=1)
     u = C.isotropic(rng, n)
     env = (76.0, 5800.0 - 1.0, 5800.0 + 88.0 + 1.0)
-    kw = dict(dtype=dtype, min_bucket=64, s_max=s_max)
+    kw = dict(dtype=dtype, min_bucket=bucket, s_max=s_max)
     a = CJ.transport(jax.random.PRNGKey(4), g, [0.0, 0.0, 1.0], x, u, C.P_CE_AL, 0.0, **kw)
     b = CJ.transport(jax.random.PRNGKey(4), g, [0.0, 0.0, 1.0], x, u, C.P_CE_AL, 0.0, envelope=env, **kw)
     for f in ("fate", "x", "u", "T", "t", "path", "nfoil", "nipa", "nvac", "nslab", "nstall"):
