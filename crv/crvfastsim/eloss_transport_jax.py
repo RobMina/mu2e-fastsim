@@ -27,9 +27,13 @@ _poisson_cdfs = _lib._poisson_cdfs
 _poisson_ion = _lib._poisson_ion
 
 
-def sample_loss(key, mat, p, length, tcut, mass=MMU, K=K_POISSON, mean=None):
+def sample_loss(key, mat, p, length, tcut, mass=MMU, K=K_POISSON, mean=None, corrections=False, charge=None):
     """Sampled restricted energy loss [MeV] over `length` [mm] (arrays broadcast to p's shape), G4 Urban model, in
     the device float. key: jax.random key; mat: Material or MatConsts. jit-able (close over a Material, or pass
     MatConsts as arrays). mean: optional mean loss [MeV] replacing dE/dx(p) * length (the fluctuation width still uses
-    p, length, tcut)."""
-    return _lib.sample_loss_rounds(key, mat, jnp.asarray(p, dprec.FLOAT), length, tcut, mass, K=K, mean=mean)
+    p, length, tcut). corrections, charge: the muon dE/dx corrections of the mean (eloss_jax.sample_loss_rounds;
+    True with a Material, a mucorr_jax plan with MatConsts)."""
+    if corrections is False or corrections is None:
+        return _lib.sample_loss_rounds(key, mat, jnp.asarray(p, dprec.FLOAT), length, tcut, mass, K=K, mean=mean)
+    return _lib.sample_loss_rounds(key, mat, jnp.asarray(p, dprec.FLOAT), length, tcut, mass, K=K, mean=mean,
+                                   corrections=corrections, charge=charge)

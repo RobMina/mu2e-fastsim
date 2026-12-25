@@ -208,7 +208,7 @@ class ExpectedResponse:
                         avg=jnp.stack([p.yield_per_mev[r["sector"]] * r["edep"], r["ck_s"], r["ck_f"]], 1))
             o = EJ.expected_arrivals(self.ets[key], rows, S, t_ref=t_ref, grid=(t_ref, jnp.asarray(self.edges, dt)),
                                      interpolation=self.interpolation, chunk=self.chunk, SB=self.SB[key],
-                                     hist_sources=("scint",))
+                                     hist_sources=("scint",), boundary=False)   # fixed rows: no position derivative
             counts, tsum, hist = counts + o["counts"], tsum + o["tsum"], hist + o["hist"]
             scint = scint + o["source_counts"][0]
             clamped = clamped + o["clamped"].astype(jnp.int32)
