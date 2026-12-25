@@ -183,6 +183,29 @@ GDML = os.path.join(os.environ.get("M2FS_DATA", ""), "crv_fastsim/geometry/mu2e_
 
 
 @pytest.mark.skipif(not os.path.isfile(GDML), reason="needs the extracted v04 GDML ($M2FS_DATA)")
+def test_s0_s2_smoke_cosmicmu():
+    """The EcoMug single-muon source (--gen cosmicmu) through S0-S2: same contract as CRY, one muon per event, a positive
+    live time; it refuses a zero kinetic-energy cut."""
+    from trkfastsim import crossings, geometry as tg
+    from trkfastsim.sim import steps as trk_steps
+    geom = tg.from_gdml(GDML)
+    z_face = float(crossings.panel_boxes(geom)[0][:, 2].min())
+    stack = G.in_front_of(T.toy(), z_face, T.SPEC["gap_mm"], y=0.0, x=-3904.0)
+    world = trk_steps.load_world(GDML, geom)
+    with pytest.raises(ValueError):
+        S.cosmic_source(GDML, 5, 0.0, gen="cosmicmu")
+    with pytest.raises(ValueError):
+        S.cosmic_source(GDML, 5, gen="nope")
+    with S.cosmic_source(GDML, 5, 39.8, gen="cosmicmu") as src:
+        stops, counts = S.run_batch(src, stack, geom, world, np.random.default_rng(5), 20_000)
+    assert counts["muons"] == 20_000 and counts["live_seconds"] > 0
+    assert counts["preselected"] >= counts["alive"] >= counts["entered"] >= counts["stopped"]
+    if len(stops):
+        assert set(stops.material) <= {G.AL6061, G.SCINT}
+        assert set(stops.mukey) == {1}
+
+
+@pytest.mark.skipif(not os.path.isfile(GDML), reason="needs the extracted v04 GDML ($M2FS_DATA)")
 def test_s0_s2_smoke():
     from trkfastsim import crossings, geometry as tg
     from trkfastsim.sim import steps as trk_steps
