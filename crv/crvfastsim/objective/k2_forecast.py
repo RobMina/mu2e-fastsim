@@ -613,6 +613,271 @@ def smeared_maps(r, keys, sector, gi, P, module_of_bar):
     return Jg, Jb, Jd, r["line"][pair], 4 * bar + sipm
 
 
+# columns of a strip group's information (``smeared_mixture_information``): the shared local columns (``LOCAL_NAMES``
+# without e, o), then (e, o) of SiPMs 0-3
+MIX_SHARED = K_LOC - 2
+MIX_COLS = MIX_SHARED + 8
+# per-row fields of ``k2_smear.evaluate`` (the others are per pair or counts)
+ROW_FIELDS = ("pair", "sipm", "w", "q", "t", "Jq", "Jt", "xl", "pt", "mix", "iout0", "iout1")
+
+
+def strip_projected(r):
+    """Jacobians ``Jq``, ``Jt`` of the rows of ``k2_smear.evaluate`` held at their place on their strip: on a strip
+    across the bar (``iout0`` >= 0) the shift of the chord across, Jq[1] + Jq[4], moves the outer end's input instead
+    (the point keeps its distance past the face; the offset over the strip is integrated), G - (G[1] + G[4]) e_out, and
+    likewise along (``iout1``, inputs 2 and 5). Rows off the strips are unchanged."""
+    out = []
+    for G in (r["Jq"], r["Jt"]):
+        G = np.array(G, np.float64)
+        for ax, key in ((0, "iout0"), (1, "iout1")):
+            io = np.asarray(r[key])
+            m = np.flatnonzero(io >= 0)
+            if len(m):
+                sh = G[m, 1 + ax] + G[m, 4 + ax]
+                G[m, io[m]] -= sh
+        out.append(G)
+    return out
+
+
+def _miss_terms(mq, mt, lsq, lst, walk, ref, thr, lo, hi):
+    """P(miss) of censored crossings, d log P(miss) / d predictors [n, 5] and D = d P(miss) / d log threshold (as
+    ``censored_information``; flat float64 arrays)."""
+    from scipy.special import ndtr
+    from hepsimlib.likelihood.censored import CLIP, LOG_SQRT_2PI, CrossingPrediction, Selection, censored_nll
+    n = len(mq)
+    nll, g = censored_nll(CrossingPrediction(mq, mt, lsq, lst, walk, ref), Selection(thr, lo, hi), np.zeros(n, bool),
+                          grad=True)
+    p_miss = np.exp(-nll)
+    dlog = np.where(np.isfinite(g), -g, 0.0)
+    sq, st = np.exp(lsq), np.exp(lst)
+    a = np.clip((thr - mq) / sq, -CLIP, CLIP)
+    c = mq - ref
+    wl = np.clip((lo - mt + walk * (c + sq * a)) / st, -CLIP, CLIP)
+    wh = np.clip((hi - mt + walk * (c + sq * a)) / st, -CLIP, CLIP)
+    D = np.exp(-0.5 * a * a - LOG_SQRT_2PI) * (ndtr(wh) - ndtr(wl)) / sq
+    return p_miss, dlog, np.where(np.isfinite(D), D, 0.0)
+
+
+def _mixture_batch(cw, have, q, t, Jq, Jt, refl, nom, n_draws, rng, budget=1 << 20):
+    """Mixture information of a batch of strip groups, padded to K components ([G, K] weights ``cw``, 0 = padding;
+    [G, K, 4] ``have``, ``q``, ``t``, ``refl``; [G, K, 4, 11] ``Jq``, ``Jt``): [G, MIX_COLS, MIX_COLS]."""
+    G, K = cw.shape
+    W = cw.sum(1)
+    pi = cw / W[:, None]
+    mu_q, lsq, d_m, d_ls0, d_ex, _ = _row_predictors(np.where(have, q, 0.0), nom)
+    sq = np.exp(lsq)
+    st = nom.sigma_time_ns
+    lst = np.log(st)
+    walk, ref = nom.walk_ns_per_log_pe, nom.log_pe_ref
+    thr = np.log(nom.threshold_pe)
+    # the analysis selects the time window around the line's prediction, the same for every point of the strip
+    hp = pi[..., None] * have
+    tbar = (hp * t).sum(1) / np.maximum(hp.sum(1), 1e-300)                     # [G, 4]
+    lo, hi = tbar - nom.window_ns, tbar + nom.window_ns
+    flat = np.flatnonzero(have.ravel())
+    p_miss = np.ones(have.shape)
+    dlog = np.zeros(have.shape + (5,))
+    D = np.zeros(have.shape)
+    if len(flat):
+        lo_f = np.broadcast_to(lo[:, None], have.shape).ravel()[flat]
+        hi_f = np.broadcast_to(hi[:, None], have.shape).ravel()[flat]
+        pm, dl, dd = _miss_terms(mu_q.ravel()[flat], t.ravel()[flat], lsq.ravel()[flat], np.full(len(flat), lst),
+                                 np.full(len(flat), walk), np.full(len(flat), ref), np.full(len(flat), thr), lo_f, hi_f)
+        p_miss.ravel()[flat], D.ravel()[flat] = pm, dd
+        dlog.reshape(-1, 5)[flat] = dl
+    tiny = np.finfo(np.float64).tiny
+    p_seen = 1.0 - p_miss
+    s_thr_miss = np.where(have & (p_miss > tiny), D / np.maximum(p_miss, tiny), 0.0)
+    s_thr_seen = np.where(have & (p_seen > tiny), -D / np.maximum(p_seen, tiny), 0.0)
+    log_pm = np.log(np.maximum(p_miss, tiny))
+    # outcomes: a point drawn by weight (stratified over all draws), then each SiPM's (log q, t) from it; in blocks of
+    # draws that keep the [G, draws, K, 4] arrays within ``budget``
+    cdf = np.cumsum(pi, 1)
+    u_all = (np.arange(n_draws)[None] + rng.random((G, n_draws))) / n_draws
+    n_valid = (cw > 0).sum(1)[:, None]
+    gi_ = np.arange(G)[:, None]
+    H_ = have[:, None]
+    lpi = np.where(pi > 0, np.log(np.where(pi > 0, pi, 1.0)), -np.inf)[:, None]
+    Lam = np.zeros((G, MIX_COLS, MIX_COLS))
+    nb = max(1, budget // (G * K * 4))
+    for n0 in range(0, n_draws, nb):
+        u = u_all[:, n0:n0 + nb]
+        kn = np.minimum((cdf[:, None, :] < u[..., None]).sum(-1), n_valid - 1)          # [G, n]
+        hv = have[gi_, kn]                                                               # [G, n, 4]
+        lq = mu_q[gi_, kn] + sq[gi_, kn] * rng.standard_normal(hv.shape)
+        tt = t[gi_, kn] - walk * (lq - ref) + st * rng.standard_normal(hv.shape)
+        seen = hv & (lq >= thr) & (tt >= lo[:, None]) & (tt <= hi[:, None])
+        # every point's density and score of each outcome: [G, n, K, 4]
+        S = seen[:, :, None, :]
+        dq = lq[:, :, None, :] - ref
+        z = (lq[:, :, None, :] - mu_q[:, None]) / sq[:, None]
+        rr = (tt[:, :, None, :] - t[:, None] + walk * dq) / st
+        with np.errstate(divide="ignore"):
+            logp = np.where(S, np.where(H_, -0.5 * (z * z + rr * rr) - lsq[:, None] - lst - np.log(2 * np.pi), -np.inf),
+                            np.where(H_, log_pm[:, None], 0.0)).sum(-1)
+        lr = lpi + logp
+        lr -= lr.max(-1, keepdims=True)
+        rk = np.exp(lr)
+        rk /= rk.sum(-1, keepdims=True)                                                  # [G, n, K]
+        sc = [np.where(S, z / sq[:, None], dlog[:, None, ..., 0]),
+              np.where(S, rr / st, dlog[:, None, ..., 1]),
+              np.where(S, z * z - 1.0, dlog[:, None, ..., 2]),
+              np.where(S, rr * rr - 1.0, dlog[:, None, ..., 3]),
+              np.where(S, -rr * dq / st, dlog[:, None, ..., 4]),
+              np.where(S, s_thr_seen[:, None], s_thr_miss[:, None])]
+        sc = [np.where(H_, x, 0.0) * rk[..., None] for x in sc]                          # posterior-weighted
+        cq = sc[0] * d_m[0][:, None] + sc[2] * d_m[1][:, None]                          # d / d m of (mu_q, lsq)
+        out = np.zeros(z.shape[:2] + (MIX_COLS,))
+        out[..., :11] = np.einsum("gnks,gksc->gnc", cq, Jq) + np.einsum("gnks,gksc->gnc", sc[1], Jt)
+        out[..., 11] = (sc[0] * d_ls0[0] + sc[2] * d_ls0[1][:, None]).sum((2, 3))
+        out[..., 12] = (sc[0] * d_ex[0][:, None] + sc[2] * d_ex[1][:, None]).sum((2, 3))
+        out[..., 13] = sc[3].sum((2, 3))
+        out[..., 14] = sc[4].sum((2, 3))
+        out[..., 15] = sc[5].sum((2, 3))
+        out[..., 16] = (cq * refl[:, None]).sum((2, 3))
+        out[..., MIX_SHARED::2] = cq.sum(2)
+        out[..., MIX_SHARED + 1::2] = sc[1].sum(2)
+        Lam += np.einsum("gnc,gnd->gcd", out, out)
+    Lam *= (W / n_draws)[:, None, None]
+    return 0.5 * (Lam + np.swapaxes(Lam, 1, 2))
+
+
+def smeared_mixture_information(r, nom, refl, sm, rng, budget=1 << 20):
+    """Information of the strip groups of ``k2_smear.evaluate`` (rows with ``mix`` >= 0): per group the mixture over
+    its points (their Gaussian weights), jointly over the bar's SiPMs, which see the same offset. A point is the exact
+    censored crossing row of every SiPM with light (as ``smeared_local_information``; a SiPM without light at a point
+    misses there), its Jacobians held at its place on the strip (``strip_projected``), so the group carries no
+    information on the offset across its strip.
+
+    The information E[s s^T] of the mixture's score s (the posterior mean over the points of each point's score, in
+    the group's columns) is a Monte Carlo average over ``sm.mix_draws`` outcomes per group: a point drawn by weight
+    (stratified), the SiPMs' (seen, log q, t) drawn from it; the score of each outcome is exact. The threshold takes the
+    detection outcome's information, as ``censored_information``. A group of more than ``sm.mix_max_components``
+    points (a corner of a bar end) is resampled to that many by weight. ``refl`` [n] per row (T1 reflector fraction).
+
+    Returns (pair [g], sipm_present [g, 4], Lambda [g, MIX_COLS, MIX_COLS]); the columns are ``LOCAL_NAMES`` without
+    e, o, then (e, o) of SiPMs 0-3."""
+    sel = np.flatnonzero(np.asarray(r["mix"]) >= 0)
+    if not len(sel):
+        return np.zeros(0, np.int64), np.zeros((0, 4), bool), np.zeros((0, MIX_COLS, MIX_COLS))
+    Jq_all, Jt_all = strip_projected({k: np.asarray(r[k])[sel] for k in ("Jq", "Jt", "iout0", "iout1")})
+    order = np.lexsort((r["sipm"][sel], r["pt"][sel], r["mix"][sel]))
+    rows = sel[order]
+    Jq_all, Jt_all = Jq_all[order], Jt_all[order]
+    mix, pt, sp = r["mix"][rows], r["pt"][rows], r["sipm"][rows]
+    first = np.r_[True, (mix[1:] != mix[:-1]) | (pt[1:] != pt[:-1])]
+    comp = np.cumsum(first) - 1
+    nC = int(comp[-1]) + 1
+    c_have = np.zeros((nC, 4), bool)
+    c_q, c_t, c_refl = np.zeros((nC, 4)), np.zeros((nC, 4)), np.zeros((nC, 4))
+    nl = Jq_all.shape[1]
+    c_Jq, c_Jt = np.zeros((nC, 4, nl)), np.zeros((nC, 4, nl))
+    c_have[comp, sp] = True
+    c_q[comp, sp], c_t[comp, sp], c_refl[comp, sp] = r["q"][rows], r["t"][rows], refl[rows]
+    c_Jq[comp, sp], c_Jt[comp, sp] = Jq_all, Jt_all
+    c_w = np.asarray(r["w"], np.float64)[rows][first]
+    c_grp = mix[first]
+    ug, g_start, g_n = np.unique(c_grp, return_index=True, return_counts=True)
+    pair = np.asarray(r["pair"])[rows][first][g_start]
+    present = np.zeros((len(ug), 4), bool)
+    np.logical_or.at(present, np.repeat(np.arange(len(ug)), g_n), c_have)
+    Lam = np.zeros((len(ug), MIX_COLS, MIX_COLS))
+    M = sm.mix_max_components
+    # component lists: consecutive per group; a group above M resampled (systematic, by weight)
+    big = np.flatnonzero(g_n > M)
+    idx_lists, w_lists = {}, {}
+    for g in big.tolist():
+        cs = np.arange(g_start[g], g_start[g] + g_n[g])
+        w = c_w[cs]
+        cdf = np.cumsum(w) / w.sum()
+        pick = np.minimum(np.searchsorted(cdf, (np.arange(M) + rng.random()) / M), len(cs) - 1)
+        up, cnt = np.unique(pick, return_counts=True)
+        idx_lists[g], w_lists[g] = cs[up], cnt * (w.sum() / M)
+    n_eff = np.where(g_n > M, [len(idx_lists[g]) if g in idx_lists else 0 for g in range(len(ug))], g_n)
+    # batches of groups of similar size (padded to a power of two)
+    kp_of = np.maximum(1, 1 << np.ceil(np.log2(np.maximum(n_eff, 1))).astype(np.int64))
+    for kp in np.unique(kp_of).tolist():
+        gs = np.flatnonzero(kp_of == kp)
+        per = max(1, budget // (kp * 4 * min(sm.mix_draws, 64)))
+        for b0 in range(0, len(gs), per):
+            gb = gs[b0:b0 + per]
+            idx = np.full((len(gb), kp), -1, np.int64)
+            wt = np.zeros((len(gb), kp))
+            for i, g in enumerate(gb.tolist()):
+                if g in idx_lists:
+                    cs_, w_ = idx_lists[g], w_lists[g]
+                else:
+                    cs_ = np.arange(g_start[g], g_start[g] + g_n[g])
+                    w_ = c_w[cs_]
+                idx[i, :len(cs_)], wt[i, :len(cs_)] = cs_, w_
+            ok = idx >= 0
+            ic = np.where(ok, idx, 0)
+            hv = c_have[ic] & ok[..., None]
+            Lam[gb] = _mixture_batch(wt, hv, c_q[ic], c_t[ic], c_Jq[ic], c_Jt[ic], c_refl[ic], nom, sm.mix_draws, rng,
+                                     budget)
+    return pair, present, Lam
+
+
+def mixture_blocks(Lam, Jg):
+    """Blocks of strip groups (``smeared_mixture_information``) on the globals and the channels, with the shared
+    columns' map to the globals ``Jg`` [g, MIX_SHARED, P] (``smeared_maps``): the dense globals [P, P], per SiPM s the
+    channel couplings gb [g, P, 2] and bb [g, 2, 2] of its (e, o), and per SiPM pair s < s' the cross-channel (e, o)
+    blocks cc [g, 2, 2]."""
+    S, P = MIX_SHARED, Jg.shape[2]
+    LJ = np.einsum("gab,gbp->gap", Lam[:, :S, :S], Jg)
+    dgg = Jg.reshape(-1, P).T @ LJ.reshape(-1, P)
+    gb, bb, cc = {}, {}, {}
+    for s in range(4):
+        e = slice(S + 2 * s, S + 2 * s + 2)
+        gb[s] = np.einsum("gap,gab->gpb", Jg, Lam[:, :S, e])
+        bb[s] = Lam[:, e, e]
+        for s2 in range(s + 1, 4):
+            cc[(s, s2)] = Lam[:, e, S + 2 * s2:S + 2 * s2 + 2]
+    return 0.5 * (dgg + dgg.T), gb, bb, cc
+
+
+def add_strip_groups(acc, prof, line, chs, present, Jg, Jd, Lam):
+    """Accumulate strip groups (``smeared_mixture_information``) into ``acc`` (``H_gg`` [P, P] in place, ``H_gb`` and
+    ``H_bb``: channel -> [P, 3], [3, 3], ``cc``: lists of channel pairs [n, 2] and (e, o) blocks [n, 2, 2]) and the
+    line profile ``prof``: ``Jg``, ``Jd`` [g, MIX_SHARED, *] the shared columns' maps to the globals and the offset,
+    ``chs`` [g, 4] the channels of SiPMs 0-3 of each group's bar (``present`` [g, 4])."""
+    P = Jg.shape[2]
+    dgg, gb, bb, ccb = mixture_blocks(Lam, Jg)
+    acc["H_gg"] += dgg
+    for s in range(4):
+        m = np.flatnonzero(present[:, s])
+        if not len(m):
+            continue
+        uc, inv = np.unique(chs[m, s], return_inverse=True)
+        gsum, bsum = np.zeros((len(uc), P, 2)), np.zeros((len(uc), 2, 2))
+        np.add.at(gsum, inv, gb[s][m])
+        np.add.at(bsum, inv, bb[s][m])
+        for c, g_, b_ in zip(uc.tolist(), gsum, bsum):
+            if c not in acc["H_gb"]:
+                acc["H_gb"][c] = np.zeros((P, 3))
+                acc["H_bb"][c] = np.zeros((3, 3))
+            acc["H_gb"][c][:, :2] += g_
+            acc["H_bb"][c][:2, :2] += b_
+    for (s1, s2), blk in ccb.items():
+        m = np.flatnonzero(present[:, s1] & present[:, s2])
+        if len(m):
+            acc["cc"][0].append(np.c_[chs[m, s1], chs[m, s2]])
+            acc["cc"][1].append(blk[m])
+    prof.add_group(line, chs, present, Jg, Jd, Lam)
+
+
+def merge_cc(base, extra):
+    """Channel-pair (e, o) blocks ``base`` = (keys [n, 2], H [n, 2, 2]) plus the lists ``extra``, summed per pair."""
+    ck, cH = base
+    if not extra[0]:
+        return ck, cH
+    ck, inv = np.unique(np.r_[np.asarray(ck, np.int64).reshape(-1, 2), np.concatenate(extra[0])], axis=0,
+                        return_inverse=True)
+    H = np.zeros((len(ck), 2, 2))
+    np.add.at(H, inv.ravel(), np.r_[np.asarray(cH).reshape(-1, 2, 2), np.concatenate(extra[1])])
+    return ck, H
+
+
 class LineProfile:
     """The per-line offset delta (x, z at the CRV) as a nuisance with the Gaussian prior N(0, sigma^2) per coordinate,
     profiled per line: each line's information in (globals, its channels' (e, o, B_bd), delta) gets 1 / sigma^2 on
@@ -637,7 +902,24 @@ class LineProfile:
             IJd = IJd * w[:, None, None]
         np.add.at(self.Hgd, line, np.einsum("nkp,nkd->npd", Jg, IJd))
         np.add.at(self.Hdd, line, np.einsum("nke,nkd->ned", Jd, IJd))
-        bd = np.einsum("nkb,nkd->nbd", Jb, IJd)
+        self._add_bd(line, ch, np.einsum("nkb,nkd->nbd", Jb, IJd))
+
+    def add_group(self, line, ch, present, Jg, Jd, Lam):
+        """Strip groups (``smeared_mixture_information``): ``Jg`` [g, MIX_SHARED, P] and ``Jd`` [g, MIX_SHARED, 2] map
+        the shared columns, ``ch`` [g, 4] the channels of SiPMs 0-3 (``present`` [g, 4])."""
+        S = MIX_SHARED
+        LJd = np.einsum("gab,gbd->gad", Lam[:, :S, :S], Jd)
+        np.add.at(self.Hgd, line, np.einsum("gap,gad->gpd", Jg, LJd))
+        np.add.at(self.Hdd, line, np.einsum("gae,gad->ged", Jd, LJd))
+        for s in range(4):
+            m = np.flatnonzero(present[:, s])
+            if not len(m):
+                continue
+            bd = np.zeros((len(m), 3, 2))
+            bd[:, :2] = np.einsum("gab,gbd->gad", Lam[m, S + 2 * s:S + 2 * s + 2, :S], Jd[m])
+            self._add_bd(line[m], ch[m, s], bd)
+
+    def _add_bd(self, line, ch, bd):
         key = np.asarray(line, np.int64) * (1 << 32) + np.asarray(ch, np.int64)
         uk, inv = np.unique(key, return_inverse=True)
         acc = np.zeros((len(uk), 3, 2))
@@ -959,12 +1241,18 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
         back = nom.t1_reflectivity * np.exp(-(2 * L2 - dist) / att_mm)
         return back / (direct + back)
 
+    acc = dict(H_gg=Hgg, H_gb=Hgb, H_bb=Hbb, cc=([], []))
     if smear is not None:
         from . import k2_smear as SM
         pl_all = SM.plan(p, d, geom, smear, [s_ for s_ in sector_filter if s_ in names])
         chord_fn, forward_fn = smear_functions(p, d, t0, geom, centre_s, beta, fwd, nom.p_mu, dedx, chunk_steps)
         prof = LineProfile(len(p), P, smear.sigma_mm)
         module_of_bar = body_of_bar(geom)
+
+        def add_groups(s, gpair, present, GL, r):
+            Jg, _, Jd, gline, _ = smeared_maps(r, 4 * gpair, s, gi, P, module_of_bar)
+            chs = 4 * r["bar"][gpair][:, None] + np.arange(4)[None]
+            add_strip_groups(acc, prof, gline, chs, present, Jg[:, :MIX_SHARED], Jd[:, :MIX_SHARED], GL)
 
     n_smear = dict(nodes=0, pairs=0)
     import time
@@ -986,14 +1274,27 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
                 n_smear["nodes"] += r["n_nodes"]
                 n_smear["pairs"] += r["n_pairs"]
                 ch = 4 * r["bar"][r["pair"]] + r["sipm"]
-                keys, Lam = smeared_local_information(r, nom, t1_reflected(s, ch, r["xl"]))
-                Jg, Jb, Jd, kline, kch = smeared_maps(r, keys, s, gi, P, module_of_bar)
-                add(kch, np.arange(P), Jg, None, Jb, Lam, np.ones(len(keys)))
-                prof.add(kline, kch, Jg, Jb, Jd, Lam)
-                n_rows += len(keys)
-                del Jg, Jb, Jd, Lam
-                log(f"# {s}: smear chunk {ic + 1}/{len(ranges)} ({g1 - g0} line-layers, {r['n_nodes']} chords; "
-                    f"{stamp()})")
+                refl = t1_reflected(s, ch, r["xl"])
+                n_grp = 0
+                if smear.edge_model == "mixture":
+                    rng = np.random.default_rng([smear.mix_seed, TOP_SECTORS.index(s), int(pl["line"][g0]), ic])
+                    gpair, present, GL = smeared_mixture_information(r, nom, refl, smear, rng)
+                    n_grp = len(gpair)
+                    if n_grp:
+                        add_groups(s, gpair, present, GL, r)
+                        n_rows += int(present.sum())
+                    off = np.flatnonzero(r["mix"] < 0)
+                    r = {k_: (v[off] if k_ in ROW_FIELDS else v) for k_, v in r.items()}
+                    refl = refl[off]
+                if len(r["q"]):
+                    keys, Lam = smeared_local_information(r, nom, refl)
+                    Jg, Jb, Jd, kline, kch = smeared_maps(r, keys, s, gi, P, module_of_bar)
+                    add(kch, np.arange(P), Jg, None, Jb, Lam, np.ones(len(keys)))
+                    prof.add(kline, kch, Jg, Jb, Jd, Lam)
+                    n_rows += len(keys)
+                    del Jg, Jb, Jd, Lam
+                log(f"# {s}: smear chunk {ic + 1}/{len(ranges)} ({g1 - g0} line-layers, {r['n_nodes']} chords, "
+                    f"{n_grp} strip groups; {stamp()})")
             continue
         sel = np.flatnonzero(secname == s)
         if not len(sel):
@@ -1045,11 +1346,14 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
         for c, gb, bb in zip(corr["channels"].tolist(), corr["H_gb"], corr["H_bb"]):
             Hgb[c] += gb
             Hbb[c] += bb
-        cc = dict(cc_channels=corr["cc_channels"], H_cc=corr["H_cc"])
+        ck, cH = corr["cc_channels"], corr["H_cc"]
+        ck, cH = merge_cc((ck, cH), acc["cc"])
+        cc = dict(cc_channels=ck, H_cc=cH)
     chans = np.array(sorted(Hgb), np.int64)
     if smear is not None:
         per = {s_: int(len(pl_all[s_]["pair_bar"])) if s_ in pl_all else 0 for s_ in TOP_SECTORS}
-        extra = dict(smear=dict(asdict(smear), row_model=SMEAR_ROW_MODEL), n_chords=int(n_smear["nodes"]))
+        row_model = SMEAR_ROW_MODEL + ("+strip_mixture" if smear.edge_model == "mixture" else "")
+        extra = dict(smear=dict(asdict(smear), row_model=row_model), n_chords=int(n_smear["nodes"]))
     else:
         per = {s_: int((secname == s_).sum()) for s_ in TOP_SECTORS}
         extra = {}
@@ -1539,6 +1843,11 @@ def main(argv=None):
     a.add_argument("--smear-along-step", type=float, default=0.5, help="along-bar cell width near an end [sigma]")
     a.add_argument("--edge-sigma-mm", type=float, default=0.5,
                    help="Gaussian width of each bar's edges with smearing (floor on their sharpness; 0: exact)")
+    a.add_argument("--edge-model", default="mixture", choices=("mixture", "average"),
+                   help="partly-inside strips with smearing: information of the offset mixture over each strip "
+                        "(default) or its average (k2_smear)")
+    a.add_argument("--mix-draws", type=int, default=32, help="Monte Carlo outcomes per strip group (mixture)")
+    a.add_argument("--mix-seed", type=int, default=0)
     a.add_argument("--no-pad", action="store_true", help="compile each chunk shape (default: one shape per sector)")
     c = sub.add_parser("combine", help="add shards, the scan and the alignment block; write the report (JSON)")
     c.add_argument("out")
@@ -1565,7 +1874,8 @@ def main(argv=None):
         if args.position_sigma_mm > 0:
             from .k2_smear import Smear
             smear = Smear(args.position_sigma_mm, n_sigma=args.smear_n_sigma, across_cells=args.smear_across_cells,
-                          along_step=args.smear_along_step, edge_sigma_mm=args.edge_sigma_mm)
+                          along_step=args.smear_along_step, edge_sigma_mm=args.edge_sigma_mm,
+                          edge_model=args.edge_model, mix_draws=args.mix_draws, mix_seed=args.mix_seed)
         pt = cosmic_partial(lines, geom, chain.response, chain.sipm, tables, pmap, nom,
                             detector_z0_mm=args.detector_z0_mm, dtype=args.dtype, chunk_steps=args.chunk_steps,
                             smear=smear, pad=not args.no_pad)

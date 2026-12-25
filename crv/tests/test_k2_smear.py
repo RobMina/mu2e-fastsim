@@ -7,7 +7,12 @@ the analytic crossing probabilities; the offset-averaged information of every (l
 average over a fine offset grid of the exact rows (1D across the bar away from the ends, 2D near an end; with edge
 smoothing the brute force uses the response of Gaussian-smeared faces), with float64 and float32 chord inputs and
 forward; and after the per-line profile no line carries more than 1 / sigma^2 on a translation across the bars, in
-float64 and float32. ``LineProfile`` equals the dense Schur complement. The slow tests use the traced expected forward
+float64 and float32. ``LineProfile`` equals the dense Schur complement. Strip groups (``edge_model`` "mixture",
+``k2_forecast.smeared_mixture_information``): a group of one point converges to its rows' information; on the synthetic
+layer every group is one strip of one pair, its points held at their place there carry no shift of the chord, and the
+group no information on the offset across its strip, in float64 and float32; the mixture is below the weighted sum
+of its points' rows and well below it on the threshold; groups accumulate (globals, channels, cross-channel couplings,
+profile) as their dense information with the offset profiled. The slow tests use the traced expected forward
 (``ChordForward``): a smeared ``cosmic_partial`` in float64 and float32 (symmetric, positive semi-definite with the
 cross-channel couplings, bounded by n_lines / sigma^2 on a translation across the bars, less transverse information at
 a coarser resolution), and at a 1 mm resolution on lines through the bar centres the information of the exact path on
@@ -626,6 +631,188 @@ def test_line_profile_is_the_dense_schur_complement():
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Strip groups: the information of the offset mixture over a partly-inside strip
+
+def _layout(keys, Lam, group_of_key, n_groups):
+    """Per-(pair, SiPM) rows' information [k, K_LOC, K_LOC] summed into strip-group columns (``MIX_COLS``): the SiPMs
+    of a point are independent given the point, so their (e, o) do not couple."""
+    S = K.MIX_SHARED
+    out = np.zeros((n_groups, K.MIX_COLS, K.MIX_COLS))
+    for k, L, g in zip(keys, Lam, group_of_key):
+        e = slice(S + 2 * (k % 4), S + 2 * (k % 4) + 2)
+        out[g, :S, :S] += L[:S, :S]
+        out[g, :S, e] += L[:S, S:]
+        out[g, e, :S] += L[S:, :S]
+        out[g, e, e] += L[S:, S:]
+    return out
+
+
+def _strip_rows(geom, lines, sigma, se, dtype, **kw):
+    """``evaluate`` over every group of the EX plan in one call (strip group ids are per call)."""
+    p, d, chord_fn = _context(geom, lines, dtype)
+    sm = SM.Smear(sigma, edge_sigma_mm=se, **kw)
+    pl = SM.plan(p, d, geom, sm, ["EX"])["EX"]
+    r = SM.evaluate(pl, 0, len(pl["line"]), TH0, chord_fn, _synthetic_forward(dtype=dtype), sm,
+                    log_threshold=LOG_THR)
+    return r, sm
+
+
+def test_one_point_mixture_is_the_row_information():
+    """A strip group of one point is that point's rows: the Monte Carlo information of the mixture (every score
+    exact) converges to the censored rows' expected information, SiPMs with and without light, T1 reflector
+    column included."""
+    rng = np.random.default_rng(31)
+    rows = []
+    for g, sipms in enumerate(([0, 1, 2, 3], [0, 2], [1], [0, 1, 3])):
+        for s in sipms:
+            rows.append(dict(pair=g, sipm=s, w=0.1 + 0.2 * g, q=LOG_THR + rng.uniform(-0.5, 1.0),
+                             t=rng.uniform(40, 60), Jq=rng.normal(size=11), Jt=rng.normal(size=11), xl=0.0, pt=g,
+                             mix=g, iout0=-1, iout1=-1))
+    r = {k: np.array([x[k] for x in rows]) for k in rows[0]}
+    refl = rng.uniform(0, 0.3, len(r["q"]))
+    sm = SM.Smear(24.0, mix_draws=80000)
+    pair, present, Lmix = K.smeared_mixture_information(r, NOM, refl, sm, np.random.default_rng(1))
+    np.testing.assert_array_equal(pair, np.arange(4))
+    np.testing.assert_array_equal(present, [[1, 1, 1, 1], [1, 0, 1, 0], [0, 1, 0, 0], [1, 1, 0, 1]])
+    keys, Lrow = K.smeared_local_information(r, NOM, refl)
+    _assert_information_close(Lmix, _layout(keys, Lrow, keys // 4, 4), 3e-2)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("se", [0.0, 0.5])
+@pytest.mark.parametrize("sigma", [3.0, 24.0])
+def test_strip_groups_hold_the_outer_face(geom, dtype, se, sigma):
+    """Every strip group is one strip of one (line, bar) pair; held at their place on it, its points' Jacobians have
+    no shift of the chord along the strip's axis, and neither has the group's information: it carries nothing on the
+    offset across the strip (or along it, at a bar end), so no line's strips read a translation."""
+    lines = _lines(geom, 8, seed=41, slope=0.25, end_frac=0.4, min_slope=0.05)
+    r, sm = _strip_rows(geom, lines, sigma, se, dtype, mix_draws=64)
+    on = r["mix"] >= 0
+    assert on.any() and (~on).any()
+    for g in np.unique(r["mix"][on])[:50]:
+        m = r["mix"] == g
+        assert len(np.unique(r["pair"][m])) == 1
+        assert np.all((r["iout0"][m] >= 0) | (r["iout1"][m] >= 0))
+    Jq, Jt = K.strip_projected(r)
+    for ax, key in ((0, "iout0"), (1, "iout1")):
+        m = r[key] >= 0
+        for G, G0 in ((Jq, r["Jq"]), (Jt, r["Jt"])):
+            np.testing.assert_allclose(G[m, 1 + ax] + G[m, 4 + ax], 0.0, atol=1e-9 * np.abs(G0).max())
+    assert (r["iout1"] >= 0).any() or sigma < 10          # the near-end lines reach an end strip at 24 mm
+    pair, present, Lmix = K.smeared_mixture_information(r, NOM, np.zeros(len(r["q"])), sm, np.random.default_rng(2))
+    assert np.all(np.isfinite(Lmix))
+    ev = np.linalg.eigvalsh(Lmix)
+    assert np.all(ev.min(1) >= -1e-9 * np.maximum(ev.max(1), 1e-300))
+    ug = np.unique(r["mix"][on])                       # groups with rows (ids of groups without light are skipped)
+    for ax, key in ((0, "iout0"), (1, "iout1")):
+        g_ax = np.searchsorted(ug, np.unique(r["mix"][on & (r[key] >= 0)]))
+        shift = np.zeros(K.MIX_COLS)
+        shift[[1 + ax, 4 + ax]] = 1.0
+        scale = np.sqrt(np.einsum("gii->g", Lmix[g_ax]))
+        np.testing.assert_allclose(Lmix[g_ax] @ shift, 0.0, atol=1e-9 * max(scale.max(), 1e-300))
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("se", [0.0, 0.5])
+def test_mixture_is_below_the_average(geom, dtype, se):
+    """The information of a mixture is at most the mixture of the informations (with the points' Jacobians held on
+    the strip): per strip group the Monte Carlo mixture is below the weighted sum of its points' rows, up to its
+    noise, and well below it on the response parameters read on the ramp (the threshold)."""
+    lines = _lines(geom, 6, seed=43, slope=0.25, end_frac=0.0, x_frac=0.5, min_slope=0.05)
+    r, sm = _strip_rows(geom, lines, 24.0, se, dtype, mix_draws=12000)
+    # a few groups, each with points on both sides of the threshold crossing
+    ug = np.unique(r["mix"][r["mix"] >= 0])
+    pick = [g for g in ug if np.ptp(r["q"][r["mix"] == g]) > 2.0][:6]
+    assert len(pick) >= 3
+    sel = np.flatnonzero(np.isin(r["mix"], pick))
+    Jq, Jt = K.strip_projected({k: r[k][sel] for k in ("Jq", "Jt", "iout0", "iout1")})
+    # each point of a group as a pair of its own: the weighted sum of the points' rows
+    pts, ppt = np.unique(np.c_[r["mix"][sel], r["pt"][sel]], axis=0, return_inverse=True)
+    ppt = ppt.ravel()
+    o = np.lexsort((r["sipm"][sel], ppt))
+    rows = dict(pair=ppt[o], sipm=r["sipm"][sel][o], w=r["w"][sel][o], q=r["q"][sel][o], t=r["t"][sel][o],
+                Jq=Jq[o], Jt=Jt[o])
+    keys, Lrow = K.smeared_local_information(rows, NOM, np.zeros(len(o)))
+    groups, gk = np.unique(pts[:, 0], return_inverse=True)
+    avg = _layout(keys, Lrow, gk.ravel()[keys // 4], len(groups))
+    sub = {k: (v[sel] if k in K.ROW_FIELDS else v) for k, v in r.items()}
+    pair, present, Lmix = K.smeared_mixture_information(sub, NOM, np.zeros(len(sel)), sm, np.random.default_rng(3))
+    assert len(Lmix) == len(groups)
+    n_below = 0
+    for A, M in zip(avg, Lmix):
+        d = np.diag(A)
+        ok = d > 1e-9 * d.max()
+        Dm = 1.0 / np.sqrt(d[ok])
+        gap = (A - M)[np.ix_(ok, ok)] * Dm[:, None] * Dm[None]
+        assert np.linalg.eigvalsh(0.5 * (gap + gap.T)).min() > -0.15
+        j = 15                                                       # log threshold
+        n_below += bool(ok[j] and M[j, j] < 0.5 * A[j, j])
+    assert n_below > 0
+
+
+def test_strip_groups_accumulate_as_the_dense_information():
+    """``add_strip_groups`` and the profile give the dense information of the groups (globals, (e, o) per channel,
+    the offset per line) with the offset profiled under its prior: globals, channel blocks and the cross-channel
+    couplings of one bar's SiPMs and of one line's bars."""
+    rng = np.random.default_rng(19)
+    P, sigma, S, n = 5, 3.0, K.MIX_SHARED, 12
+    line = rng.integers(0, 3, n)
+    bar = np.array([rng.choice([1, 2]) if li == 0 else rng.choice([3, 5]) if li == 1 else 7 for li in line])
+    chs = 4 * bar[:, None] + np.arange(4)[None]
+    present = rng.random((n, 4)) < 0.7
+    present[:, 0] = True
+    Jg = rng.normal(size=(n, S, P))
+    Jd = rng.normal(size=(n, S, 2))
+    A = rng.normal(size=(n, K.MIX_COLS, K.MIX_COLS))
+    for s in range(4):
+        A[~present[:, s], :, S + 2 * s:S + 2 * s + 2] = 0.0
+    Lam = np.einsum("gij,gkj->gik", A, A) / K.MIX_COLS
+    acc = dict(H_gg=np.zeros((P, P)), H_gb={}, H_bb={}, cc=([], []))
+    pr = K.LineProfile(3, P, sigma)
+    K.add_strip_groups(acc, pr, line, chs, present, Jg, Jd, Lam)
+    c = pr.profile()
+    chans = np.array(sorted(acc["H_gb"]))
+    np.testing.assert_array_equal(chans, np.unique(chs[present]))
+    nc = len(chans)
+    N = P + 2 * nc + 2 * 3
+    H = np.zeros((N, N))
+    for g in range(n):
+        Jf = np.zeros((K.MIX_COLS, N))
+        Jf[:S, :P] = Jg[g]
+        Jf[:S, P + 2 * nc + 2 * line[g]:P + 2 * nc + 2 * line[g] + 2] = Jd[g]
+        for s in np.flatnonzero(present[g]):
+            ci = np.searchsorted(chans, chs[g, s])
+            Jf[S + 2 * s:S + 2 * s + 2, P + 2 * ci:P + 2 * ci + 2] = np.eye(2)
+        H += Jf.T @ Lam[g] @ Jf
+    X, D = slice(0, P + 2 * nc), slice(P + 2 * nc, N)
+    ref = H[X, X] - H[X, D] @ np.linalg.inv(H[D, D] + np.eye(6) / sigma ** 2) @ H[D, X]
+    tol = dict(rtol=1e-9, atol=1e-12 * np.abs(ref).max())
+    np.testing.assert_allclose(acc["H_gg"] + c["H_gg"], ref[:P, :P], **tol)
+    blk = lambda ci: slice(P + 2 * ci, P + 2 * ci + 2)  # noqa: E731
+    pc = {int(ch): i for i, ch in enumerate(c["channels"])}
+    for ci, ch in enumerate(chans.tolist()):
+        gb, bb = acc["H_gb"][ch].copy(), acc["H_bb"][ch].copy()
+        if ch in pc:
+            gb += c["H_gb"][pc[ch]]
+            bb += c["H_bb"][pc[ch]]
+        assert np.all(gb[:, 2] == 0) and np.all(bb[2] == 0)
+        np.testing.assert_allclose(gb[:, :2], ref[:P, blk(ci)], **tol)
+        np.testing.assert_allclose(bb[:2, :2], ref[blk(ci), blk(ci)], **tol)
+    ck, cH = K.merge_cc((c["cc_channels"], c["H_cc"]), acc["cc"])
+    got = {tuple(k): v for k, v in zip(ck.tolist(), cH)}
+    assert all(a < b for a, b in got)
+    for i1 in range(nc):
+        for i2 in range(i1 + 1, nc):
+            key = (int(chans[i1]), int(chans[i2]))
+            want = ref[blk(i1), blk(i2)]
+            if key in got:
+                np.testing.assert_allclose(got[key], want, **tol)
+            else:
+                np.testing.assert_allclose(want, 0.0, atol=tol["atol"])
+    assert (4, 5) in got or (4, 6) in got                # SiPMs of one bar couple
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # The traced expected forward
 
 @pytest.fixture(scope="module")
@@ -654,7 +841,7 @@ def test_smeared_cosmic_partial(setup):
     ev = np.linalg.eigvalsh(H)
     assert ev.min() > -1e-8 * ev.max()
     assert pt["smear"]["sigma_mm"] == 24.0 and pt["smear"]["edge_sigma_mm"] == 0.5
-    assert pt["smear"]["row_model"] == "line_profile" and pt["n_chords"] > 0
+    assert pt["smear"]["row_model"] == "line_profile+strip_mixture" and pt["n_chords"] > 0
     # the channels a line crosses share its offset: after the profile their (e, o) couple, and the dense information
     # with those couplings (globals, then e and o per channel) is symmetric and positive semi-definite
     cc, Hcc = pt["cc_channels"], pt["H_cc"]
