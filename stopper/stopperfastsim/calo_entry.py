@@ -1,5 +1,5 @@
-"""W11 stage S5 (entry half): the decay electron from the tracker envelope to the calorimeter disks, field off, and
-the coverage of the W7 per-entrant shower library for these entrants.
+"""W11 stage S5: the decay electron from the tracker envelope to the calorimeter disks, field off, the coverage of
+the W7 per-entrant shower library for these entrants, and the W7 device chain from those entrants to clusters.
 
 From S3b's final state (status 0: the electron left the tracker envelope) the electron goes straight to its first
 entry into a disk envelope, in the library's own geometry (calofastsim.showers.entrants): the front face (the front
@@ -12,9 +12,24 @@ Coverage: the library was built from conversion electrons (~100 MeV) and draws d
 so a 10-50 MeV entrant gets the energy of whatever donor its cell holds. `coverage` reports, per entrant, the donors
 in its cell (species, face, disk, energy, cosine and position bins) and the nearest donor energy in its species,
 face and disk, so the mismatch is measured before S5 clusters are used.
+
+Frame: the library's geometry (disk origins, virtual detectors) is the nominal Mu2e frame, DetectorSystem at
+z0 = 10171 mm (geom_common.txt). W11 runs the extracted detector, the same tracker and calorimeter 14000 mm
+downstream (detectorSystemZ0 24171, geom_common_extracted_v04.txt; the extracted GDML's garage volume holds the
+tracker and calorimeter mothers at their nominal local positions), same x and y. `disk_geometry` moves the disks by
+that shift (`shift="extracted"`, the default); entrants are handed to the chain in the disk frame, so nothing else
+changes.
+
+Clusters (`make_calo_chain`, `clusters`): W7's device chain (calofastsim.entrant_chain, the W7 default library rule
+and parametric response) has the on-spill readout window (digitisation 450-1795 ns after the proton bunch). The
+cosmic event is off-spill and up to 100 us long, so each stop's entrants are moved together to put its first entrant
+at PLACE_NS in that window, run as one calo event, and their clusters moved back by the same shift onto the event's
+own clock (the clock S7 compares with t_tag). Entrants more than SPAN_NS after their stop's first entrant are dropped
+and counted. Different stops of one event, and accidentals, do not share a waveform (no pile-up between them).
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import numpy as np
@@ -25,11 +40,23 @@ from mu2efastsim.tables import KEY
 C_MM_NS = 299.792458
 ME = 0.51099895
 T_MIN_MEV = 0.1
+DETECTOR_ORIGIN_NOMINAL = np.array([-3904.0, 0.0, 10171.0])    # geom_common.txt: solenoidOffset, detectorSystemZ0
+PLACE_NS = 700.0      # a stop's first calo entrant goes here in W7's window (step times kept from 240 ns, end 1595)
+SPAN_NS = 800.0       # entrants later than this after their stop's first one are dropped (and counted)
+W7_TIMING = dict(pbtime=0.0, mbtime=1695.0, event_length=1695.0, onspill=True, marker=200.0, crystal_length=200.0)
 
 
-def disk_geometry(library):
+def extracted_shift():
+    """The extracted detector's offset from the nominal one in the Mu2e frame (mm): (0, 0, 14000)."""
+    from trkfastsim.geometry import DETECTOR_ORIGIN_EXTRACTED
+    return np.asarray(DETECTOR_ORIGIN_EXTRACTED, float) - DETECTOR_ORIGIN_NOMINAL
+
+
+def disk_geometry(library, shift="extracted"):
     """Disk ids, origins, rotations (columns: disk x, y, z axes), envelope inner and outer radii, the front VD's local
-    z and the inner-depth range, from a library's geometry_* arrays."""
+    z and the inner-depth range, from a library's geometry_* arrays. `shift` moves the library's disks (nominal Mu2e
+    frame) to where the run has them: "extracted" (W11's detector, `extracted_shift`), "nominal" (none) or an
+    (x, y, z) offset in mm."""
     from calofastsim.showers import entrants as E
     ids = np.asarray(library["geometry_disk_disk"], np.int64)
     origin = np.column_stack([library["geometry_disk_origin_" + a] for a in "xyz"]).astype(float)
@@ -47,7 +74,13 @@ def disk_geometry(library):
     if np.isnan(front).any():
         raise ValueError("disks must be aligned with z (the front VD gives z only)")
     depth = np.asarray(library["bins_inner_depth"], float)
-    return SimpleNamespace(ids=ids, origin=origin, rot=rot, inner=np.asarray(library["geometry_disk_size_x"], float),
+    if isinstance(shift, str):
+        if shift not in ("extracted", "nominal"):
+            raise ValueError(f"shift: 'extracted', 'nominal' or an offset, not {shift!r}")
+        shift = extracted_shift() if shift == "extracted" else np.zeros(3)
+    shift = np.asarray(shift, float).reshape(3)
+    origin = origin + shift                 # the front VD's local z is unchanged (it moves with the disk)
+    return SimpleNamespace(ids=ids, origin=origin, rot=rot, shift=shift, inner=np.asarray(library["geometry_disk_size_x"], float),
                            outer=np.asarray(library["geometry_disk_size_y"], float), front=np.asarray(front),
                            depth=(float(depth[0]), float(depth[-1])))
 
@@ -152,3 +185,107 @@ def coverage(library, ent):
     return pd.DataFrame({"E_query": energy, "cosine": cosine, "key": key, "e_bin": cell[:, 0], "c_bin": cell[:, 1],
                          "p_bin": cell[:, 2], "outside_bins": outside, "n_cell": n_cell, "E_nearest": e_near,
                          "E_cell_mean": e_mean})
+
+
+@dataclass
+class CaloChain:
+    """W7's entrant chain for S5 (`make_calo_chain`): the jitted chain, its batch (calo events) and entrant capacity."""
+    chain: object
+    batch: int
+    n_entrants: int
+    library_hash: str
+    settings: dict
+
+
+def make_calo_chain(library, response, batch=256, dtype="float64", digi_response="parametric", any_library=False):
+    """W7's device chain (calofastsim.entrant_chain, W7_DEFAULT donor rule, crystal placement) for S5 entrants.
+    `library`: the per-entrant library dict (calofastsim.showers.entrants.load); it must be W7's (W7_LIBRARY_HASH)
+    unless `any_library`. `response`: calofastsim.device_chain.pack_response (calofastsim.w7_arm.response builds it
+    from the calorimeter conditions). Capacities are W7's per event (w7_arm), with 4 entrants per calo event."""
+    import jax
+    jax.config.update("jax_enable_x64", True)
+    from calofastsim import device_chain as dc, entrant_chain as ec
+    from mu2efastsim.library.hashing import content_hash
+    h = content_hash(dict(library))
+    if h != ec.W7_LIBRARY_HASH and not any_library:
+        raise ValueError(f"library content hash {h[:12]}... is not W7's ({ec.W7_LIBRARY_HASH[:12]}...)")
+    lib = ec.pack_entrants(library, dtype=np.dtype(dtype), **ec.W7_DEFAULT)
+    B = int(batch)
+    caps = dc.Caps(events=B, steps=B * 80, photoelectrons=B * 9000, rows=B * 48, digis=B * 48, digi_length=96,
+                   hits=B * 32, event_hits=64, rounds=8)
+    chain = ec.make_entrant_chain(lib, response, caps, digi_response=digi_response)
+    return CaloChain(chain, B, 4 * B, h, dict(ec.W7_DEFAULT, dtype=str(dtype), digi_response=digi_response))
+
+
+def _calo_events(ent):
+    """Group the entrants by stop (one calo event each): group index per entrant, first-entrant time and late mask."""
+    g = ent.groupby(KEY + ["stop"], sort=True).ngroup().to_numpy()
+    t = ent["time"].to_numpy(float)
+    first = np.full(g.max() + 1 if len(g) else 0, np.inf)
+    np.minimum.at(first, g, t)
+    late = t - first[g] > SPAN_NS
+    return g, first, late
+
+
+def clusters(ent, cc, key, run=None):
+    """S5 clusters of the entrants of `entrants_from_tracker` through the W7 chain `cc` (`make_calo_chain`).
+
+    Each stop's entrants form one calo event, moved by (first entrant time - PLACE_NS) into W7's window and its
+    clusters moved back (see the module docstring). `key`: a jax PRNG key, split per batch. Returns (DataFrame KEY +
+    stop, disk, e_mev, t (the event's own clock), x, y (disk frame); dict of counts: calo_events, entrants, late
+    (dropped), batches, draws, unsupported, and the chain's overflow counts). `run` replaces entrant_chain.run
+    (tests)."""
+    import jax
+    from calofastsim import device_chain as dc, entrant_chain as ec
+    run = ec.run if run is None else run
+    cols = KEY + ["stop", "disk", "e_mev", "t", "x", "y"]
+    counts = dict(calo_events=0, entrants=0, late=0, batches=0, draws=0, unsupported=0)
+    if not len(ent):
+        return pd.DataFrame(columns=cols), counts
+    ent = ent.reset_index(drop=True)
+    g, first, late = _calo_events(ent)
+    counts.update(calo_events=len(first), entrants=int((~late).sum()), late=int(late.sum()))
+    keep = ~late
+    ent, g = ent[keep].reset_index(drop=True), g[keep]
+    shift = first - PLACE_NS                                   # per calo event: event clock - W7 window clock
+    heads = ent.groupby(g, sort=True).head(1)
+    head = pd.DataFrame({"g": g[heads.index]}).join(heads[KEY + ["stop"]].reset_index(drop=True)).set_index("g")
+    order = np.argsort(g, kind="stable")
+    ids, starts = np.unique(g[order], return_index=True)
+    sizes = np.diff(np.append(starts, len(order)))
+    if sizes.max() > cc.n_entrants:
+        raise ValueError(f"a stop has {sizes.max()} calo entrants (capacity {cc.n_entrants})")
+    out = []
+    i = 0
+    while i < len(ids):
+        j, n = i, 0                                            # calo events i..j-1 in this batch
+        while j < len(ids) and j - i < cc.batch and n + sizes[j] <= cc.n_entrants:
+            n += sizes[j]
+            j += 1
+        rows = order[starts[i]:starts[i] + n]
+        local = np.searchsorted(ids[i:j], g[rows])             # batch-local calo event
+        e = as_entrants(ent.iloc[rows], local)
+        e["time"] = e["time"] - shift[g[rows]]
+        m = j - i
+        timing = {k: np.full(m, v) for k, v in W7_TIMING.items()}
+        q, t = ec.entrants_batch(e, timing, cc.n_entrants, cc.batch)
+        key, sub = jax.random.split(key)
+        res = run(cc.chain, q, t, sub)
+        for k, v in res["overflow"].items():
+            counts[k] = counts.get(k, 0) + int(v)
+        for k in ("draws", "unsupported"):
+            counts[k] += int(res["stats"][k])
+        fl = dc.flat_clusters(res["clusters"])
+        ok = np.asarray(fl["event"]) < m
+        gg = ids[i:j][np.asarray(fl["event"])[ok]]
+        c = head.loc[gg, KEY + ["stop"]].reset_index(drop=True)
+        c["disk"] = np.asarray(fl["disk"])[ok].astype(np.int64)
+        c["e_mev"] = np.asarray(fl["energy"], float)[ok]
+        c["t"] = np.asarray(fl["time"], float)[ok] + shift[gg]
+        c["x"] = np.asarray(fl["x"], float)[ok]
+        c["y"] = np.asarray(fl["y"], float)[ok]
+        out.append(c)
+        counts["batches"] += 1
+        i = j
+    res = pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=cols)
+    return res[cols], counts

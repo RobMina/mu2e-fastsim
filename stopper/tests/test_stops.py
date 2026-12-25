@@ -131,6 +131,7 @@ def test_stop_points_keys_charge_and_stop_time(monkeypatch):
     tin = 300.0 - 1.0                                                 # plane -> the 1 mm-padded stack top
     np.testing.assert_allclose(stops.t.to_numpy() - stops.t0.to_numpy(),
                                above + (tin + seen["dist"]) / (beta * S.C_MM_NS), rtol=1e-9, atol=1e-6)
+    np.testing.assert_array_equal(stops.pre_pad_mm, 0.0)               # every generated line goes through the box
 
 
 def test_run_batch_numbers_events_from_first_event(monkeypatch):
@@ -177,6 +178,27 @@ def test_preselect_and_ray_box():
     t0, t1 = S.ray_box(np.array([[0.0, 5.0, 0.0]]), np.array([[0.0, -1.0, 0.0]]), np.array([-1.0, -1, -1]),
                        np.array([1.0, 1, 1]))
     assert t0[0] == pytest.approx(4.0) and t1[0] == pytest.approx(6.0)
+
+
+def test_line_pad_is_the_smallest_pad_preselect_keeps():
+    """Vertical lines: through the box (0), 500 mm beside it in x (500), upward (inf); an oblique line crossing the
+    box's top plane 300 mm beyond its edge in x (171.4); preselect at that pad keeps each and 1 mm less drops it."""
+    s = T.toy(G.Pose(centre=(-3904.0, 0.0, 22400.0)))
+    lo, hi = s.global_bbox(0.0)
+    c = 0.5 * (lo + hi)
+    u = np.array([0.6, -0.8, 0.0])                       # oblique, through (hi_x + 300, hi_y) moving +x and down
+    o4 = np.array([hi[0] + 300.0, hi[1], c[2]]) - 4000.0 * u
+    mu = pd.DataFrame({"x": [c[0], hi[0] + 500.0, c[0], o4[0]], "y": [5000.0, 5000.0, 5000.0, o4[1]],
+                       "z": [c[2], c[2], c[2], c[2]], "px": [0.0, 0.0, 0.0, 600.0], "py": [-1000.0, -1000.0, 1000.0, -800.0],
+                       "pz": [0.0, 0.0, 0.0, 0.0]})
+    pad = S.line_pad(mu, s)
+    assert pad[0] == 0.0 and pad[1] == pytest.approx(500.0, abs=0.1) and np.isinf(pad[2])
+    # the widened box's top (y = hi + pad) meets the line at x = hi + 300 - 0.75 pad: inside when pad >= 300 / 1.75
+    assert pad[3] == pytest.approx(300.0 / 1.75, abs=0.1)
+    for k in (0, 1, 3):
+        assert S.preselect(mu.iloc[[k]], s, pad=pad[k] + 0.2)[0]
+        if pad[k] > 1.0:
+            assert not S.preselect(mu.iloc[[k]], s, pad=pad[k] - 1.0)[0]
 
 
 GDML = os.path.join(os.environ.get("M2FS_DATA", ""), "crv_fastsim/geometry/mu2e_extracted_v04.gdml")

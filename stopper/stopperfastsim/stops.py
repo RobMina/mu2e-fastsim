@@ -77,6 +77,28 @@ def preselect(mu, stack, pad=PAD_MM):
     return (t1 >= np.maximum(t0, 0.0)) & (d[:, 1] < 0)
 
 
+def line_pad(mu, stack, top=1e5, tol=0.1):
+    """Per muon: the smallest pad (mm) for which `preselect` keeps it, i.e. how far its straight line from the vertex
+    (forward, downward only) misses the stopper's bounding box, each side widened alike (0 for a line through the
+    box, inf for an upward line or one that misses even at `top`)."""
+    p = np.sqrt(mu.px ** 2 + mu.py ** 2 + mu.pz ** 2).to_numpy()
+    o = mu[["x", "y", "z"]].to_numpy()
+    d = mu[["px", "py", "pz"]].to_numpy() / p[:, None]
+    lo0, hi0 = stack.global_bbox(0.0)
+
+    def keeps(pad):
+        t0, t1 = ray_box(o, d, lo0 - pad[:, None], hi0 + pad[:, None])
+        return (t1 >= np.maximum(t0, 0.0)) & (d[:, 1] < 0)
+    a, b = np.zeros(len(o)), np.full(len(o), float(top))
+    ok = keeps(b)
+    inside = keeps(a)
+    while (b - a).max(initial=0.0) > tol:
+        mid = 0.5 * (a + b)
+        k = keeps(mid)
+        b, a = np.where(k, mid, b), np.where(k, a, mid)
+    return np.where(inside, 0.0, np.where(ok, b, np.inf))
+
+
 class StopperWorld:
     """The stopper's pieces as a hepsimkernels world: PieceSet column with moments and the materials it holds."""
 
@@ -229,7 +251,7 @@ def to_plane_states(gen, stacks, geom, world, rng, pad=PAD_MM, sliced_msc=True):
     mu = mu.reset_index(drop=True)
     mu["mukey"] = sub["mukey"].to_numpy()          # keys of the full event (to_plane renumbers within the subset)
     return {**out, "mu": mu, "o": o, "d": d, "p": p, "L": L, "alive": alive, "t_world": t_world,
-            "mine": [m[sel] for m in masks]}
+            "mine": [m[sel] for m in masks], "pre_pad": [line_pad(sub, s) for s in stacks]}
 
 
 def stops_in(ps, k, stack, rng, step_mm=STEP_MM, sw=None, record=False):
@@ -276,6 +298,7 @@ def stops_in(ps, k, stack, rng, step_mm=STEP_MM, sw=None, record=False):
     out["role"] = sw.box_role[box]
     out["p_plane"] = p[m]
     out["p_entry"] = p_in[s]
+    out["pre_pad_mm"] = ps["pre_pad"][k][m] if "pre_pad" in ps else np.nan   # how far the generated line misses
     out["t"] = t_plane[m] + (tin[m] + dist) / (beta * C_MM_NS)   # plane -> stop at beta at the plane (slow end < 1 ns)
     if not record:
         return out, counts

@@ -1,5 +1,9 @@
-"""W11 S5 entry: straight lines from the tracker envelope to the first calo disk entry (front face or inner edge) in a
-toy two-disk library geometry, and the library coverage report."""
+"""W11 S5: straight lines from the tracker envelope to the first calo disk entry (front face or inner edge) in a
+toy two-disk library geometry, the library coverage report, the extracted-frame shift of the disks, and the clusters
+step (each stop's entrants placed in W7's window and moved back), with a stub chain and, given the W7 library and
+calorimeter conditions ($M2FS_W7_LIBRARY, $M2FS_CAL1_INPUTS), with W7's chain."""
+import os
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -34,14 +38,14 @@ def _final(rows):
 
 
 def test_disk_geometry_from_the_library():
-    g = CE.disk_geometry(_library())
+    g = CE.disk_geometry(_library(), shift="nominal")
     assert g.ids.tolist() == [0, 1] and g.front.tolist() == [FRONT_LOCAL, FRONT_LOCAL]
     assert g.inner.tolist() == [INNER_R] * 2 and g.outer.tolist() == [OUTER_R] * 2 and g.depth == (-200.0, 200.0)
     np.testing.assert_allclose(g.origin[1], [0, 0, DZ])
 
 
 def test_entries_front_inner_edge_second_disk_and_misses():
-    g = CE.disk_geometry(_library())
+    g = CE.disk_geometry(_library(), shift="nominal")
     s = np.sqrt(1 - 0.05 ** 2)
     f = _final([(400.0, 0.0, -1000.0, 0.0, 0.0, 30.0, 50.0, 0),       # front of disk 0, 890 mm on
                 (0.0, 0.0, -150.0, 30.0 * s, 0.0, 30.0 * 0.05, 0.0, 0),  # in the hole, outward: inner edge of disk 0
@@ -66,7 +70,8 @@ def test_entries_front_inner_edge_second_disk_and_misses():
 
 
 def test_no_final_states():
-    ent, missed = CE.entrants_from_tracker(pd.DataFrame(), CE.disk_geometry(_library()), np.random.default_rng(0))
+    ent, missed = CE.entrants_from_tracker(pd.DataFrame(), CE.disk_geometry(_library(), shift="nominal"),
+                                         np.random.default_rng(0))
     assert len(ent) == 0 and missed == 0
 
 
@@ -89,3 +94,107 @@ def test_coverage_counts_the_cell_and_the_nearest_donor():
     assert c.E_nearest[0] == pytest.approx(20.0) and np.isnan(c.E_nearest[1])
     assert c.E_cell_mean[0] == pytest.approx(20.0) and np.isnan(c.E_cell_mean[1])
     assert not c.outside_bins.any()
+
+
+def test_disk_geometry_moves_the_disks_to_the_extracted_detector():
+    """The library is in the nominal frame; W11's detector is 14000 mm downstream (the default shift)."""
+    np.testing.assert_allclose(CE.extracted_shift(), [0.0, 0.0, 14000.0])
+    nominal, ext = CE.disk_geometry(_library(), shift="nominal"), CE.disk_geometry(_library())
+    np.testing.assert_allclose(ext.origin - nominal.origin, [[0.0, 0.0, 14000.0]] * 2)
+    assert ext.front.tolist() == nominal.front.tolist()
+    np.testing.assert_allclose(CE.disk_geometry(_library(), shift=(1.0, 2.0, 3.0)).origin[1], [1.0, 2.0, DZ + 3.0])
+    with pytest.raises(ValueError):
+        CE.disk_geometry(_library(), shift="garage")
+    f = _final([(400.0, 0.0, 14000.0 - 1000.0, 0.0, 0.0, 30.0, 0.0, 0)])     # in front of the extracted disk 0
+    ent, missed = CE.entrants_from_tracker(f, ext, np.random.default_rng(0), loss=lambda rng, m, p, L: 0.0 * L)
+    assert missed == 0 and ent.disk.tolist() == [0] and ent.lz.tolist() == pytest.approx([FRONT_LOCAL])
+    ent, missed = CE.entrants_from_tracker(f, nominal, np.random.default_rng(0), loss=lambda rng, m, p, L: 0.0 * L)
+    assert missed == 1
+
+
+def _entrants(rows):
+    """Entrant rows (event, stop, time, T): e- on the front of disk 0 at radius 400, along the axis."""
+    e = pd.DataFrame(rows, columns=["event", "stop", "time", "T"])
+    e["run"], e["subrun"], e["pdg"], e["disk"], e["face"] = 1400, 1, 11, 0, E.FRONT
+    e["lx"], e["ly"], e["lz"], e["lpx"], e["lpy"] = 400.0, 0.0, FRONT_LOCAL, 0.0, 0.0
+    e["lpz"] = np.sqrt(e["T"] * (e["T"] + 2 * CE.ME))
+    e["T_entry"] = e["T"]
+    return e
+
+
+def _echo_run(seen):
+    """A stand-in for entrant_chain.run: one cluster per calo event with an entrant, energy the sum of its entrants'
+    momenta, time its earliest entrant's (window clock) + 5 ns; records the window-clock times it was given."""
+    def run(chain, q, t, key):
+        B = len(t["pbtime"])
+        v = np.asarray(q["valid"])
+        ev, tm = np.asarray(q["event"])[v], np.asarray(q["time"])[v]
+        seen.append((ev.copy(), tm.copy(), {k: np.asarray(a) for k, a in t.items()}))
+        p = np.linalg.norm(np.asarray(q["local_momentum"])[v], axis=1)
+        cl = {k: np.zeros((B, 1)) for k in ("energy", "time", "x", "y", "z", "size", "disk", "split")}
+        cl["valid"] = np.zeros((B, 1), bool)
+        for e in np.unique(ev):
+            cl["valid"][e, 0] = True
+            cl["energy"][e, 0] = p[ev == e].sum()
+            cl["time"][e, 0] = tm[ev == e].min() + 5.0
+            cl["x"][e, 0] = 400.0
+        return {"clusters": cl, "overflow": {"steps": 0}, "stats": {"draws": int(v.sum()), "unsupported": 0}}
+    return run
+
+
+def test_clusters_place_each_stop_in_the_window_and_move_back():
+    jax = pytest.importorskip("jax")
+    # event 1: stops 0 and 1 (30 us apart: two calo events), stop 0 with a photon-like second entrant 20 ns later
+    # and one 2 us later (late: dropped); event 2: stop 0; event 3: stop 5
+    e = _entrants([(1, 0, 30000.0, 40.0), (1, 0, 30020.0, 2.0), (1, 0, 32000.0, 1.0), (1, 1, 60000.0, 30.0),
+                   (2, 0, 1500.0, 20.0), (3, 5, 99000.0, 50.0)])
+    seen = []
+    cc = CE.CaloChain(chain=None, batch=2, n_entrants=8, library_hash="", settings={})
+    cl, n = CE.clusters(e, cc, jax.random.PRNGKey(0), run=_echo_run(seen))
+    assert n["calo_events"] == 4 and n["late"] == 1 and n["entrants"] == 5 and n["batches"] == 2
+    assert n["draws"] == 5 and n["steps"] == 0
+    assert [len(s[0]) for s in seen] == [3, 2]                 # batch of 2 calo events each: (1,0) + (1,1), then the rest
+    for ev, tm, t in seen:
+        first = {k: tm[ev == k].min() for k in np.unique(ev)}
+        assert list(first.values()) == pytest.approx([CE.PLACE_NS] * len(first))
+        assert t["onspill"].all() and (t["pbtime"] == 0).all()
+    assert seen[0][1].tolist() == pytest.approx([CE.PLACE_NS, CE.PLACE_NS + 20.0, CE.PLACE_NS])
+    got = cl.sort_values(["event", "stop"]).reset_index(drop=True)
+    assert got[["event", "stop"]].values.tolist() == [[1, 0], [1, 1], [2, 0], [3, 5]]
+    assert got.t.tolist() == pytest.approx([30005.0, 60005.0, 1505.0, 99005.0])
+    p = lambda T: np.sqrt(T * (T + 2 * CE.ME))                  # noqa: E731
+    assert got.e_mev.tolist() == pytest.approx([p(40.0) + p(2.0), p(30.0), p(20.0), p(50.0)])
+    assert (got.run == 1400).all() and got.x.tolist() == pytest.approx([400.0] * 4)
+
+
+def test_clusters_of_no_entrants_and_a_stop_too_big_for_the_batch():
+    jax = pytest.importorskip("jax")
+    cc = CE.CaloChain(chain=None, batch=2, n_entrants=2, library_hash="", settings={})
+    cl, n = CE.clusters(_entrants([]), cc, jax.random.PRNGKey(0), run=_echo_run([]))
+    assert len(cl) == 0 and n["calo_events"] == 0
+    with pytest.raises(ValueError):
+        CE.clusters(_entrants([(1, 0, 100.0, 30.0)] * 3), cc, jax.random.PRNGKey(0), run=_echo_run([]))
+
+
+@pytest.mark.skipif(not (os.environ.get("M2FS_W7_LIBRARY") and os.environ.get("M2FS_CAL1_INPUTS")),
+                    reason="needs the W7 library ($M2FS_W7_LIBRARY) and calorimeter conditions ($M2FS_CAL1_INPUTS)")
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_w7_chain_puts_the_clusters_back_on_the_event_clock(dtype):
+    """W7's chain on decay-electron-like entrants (40 and 30 MeV e- on the front of disk 0, 400 mm out, along the
+    axis) at off-spill times 30 us apart in one event, and one in another event at 90 us: one cluster each above
+    10 MeV, its time within 25 ns after its entrant's on the event's clock."""
+    jax = pytest.importorskip("jax")
+    from calofastsim.showers import entrants as EN
+    from calofastsim.w7_arm import response
+    library, _ = EN.load(os.environ["M2FS_W7_LIBRARY"])
+    front = CE.disk_geometry(library).front[0]
+    cc = CE.make_calo_chain(library, response(os.environ["M2FS_CAL1_INPUTS"], dtype), batch=8, dtype=dtype)
+    e = _entrants([(1, 0, 30000.0, 40.0), (1, 1, 60000.0, 30.0), (2, 0, 90000.0, 40.0)])
+    e["lz"] = front
+    cl, n = CE.clusters(e, cc, jax.random.PRNGKey(3))
+    assert n["late"] == 0 and n["unsupported"] == 0 and n["draws"] == 3 and n.get("steps", 0) == 0
+    big = cl[cl.e_mev > 10.0].sort_values(["event", "stop"])
+    assert big[["event", "stop"]].values.tolist() == [[1, 0], [1, 1], [2, 0]]
+    dt = big.t.to_numpy() - np.array([30000.0, 60000.0, 90000.0])
+    print(f"{dtype}: cluster - entrant time {dt}, energies {big.e_mev.tolist()}")
+    assert ((dt > -5.0) & (dt < 25.0)).all()

@@ -63,6 +63,11 @@ W11 = Workflow(
                                         "(conversion-electron donors, energies not rescaled): a 10-50 MeV entrant "
                                         "takes the energy of a donor in its cell; calo_entry.coverage measures that "
                                         "mismatch",
+        "calo_window_placement": "S5: W7's chain has the on-spill readout window, so each stop's calorimeter "
+                                 "entrants are moved together to put the first at 700 ns in it, run as one calo "
+                                 "event, and the clusters moved back onto the event's clock: entrants more than 800 ns "
+                                 "after their stop's first are dropped (counted), and different stops of one event "
+                                 "do not share a waveform (no pile-up between them)",
     },
 )
 
