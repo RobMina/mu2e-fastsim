@@ -25,9 +25,9 @@ donors around the query in cos(theta) (hepsimlib.donors.nearest_centered_jax; a 
 considered), one picked by a uniform. Level 0: the pick is within :data:`MAX_DISTANCE`; level 1: it is farther (still
 one of the K nearest in the window, not a uniform donor); level 2: the cell is empty, a uniform donor of the nearest
 occupied |p| bin of the query's species (:func:`nearest_occupied`); level 3: the species has no donor, the query does
-not enter (fate :data:`NO_DONOR`). :func:`domain_counts` counts the levels. A query of another species, with |p| <= 0, or
-off the training entrance plane (z beyond the training starts' range by more than :data:`Z_TOL`) is refused before
-any draw (OutOfDomain).
+not enter (fate :data:`NO_DONOR`). :func:`domain_counts` counts the levels. A query of another species, with
+|p| <= 0, or off the training entrance plane (z beyond the training starts' range by more than :data:`Z_TOL`) is
+refused before any draw (OutOfDomain).
 
 Transfers from the picked donor (same species as the query):
 
@@ -349,7 +349,8 @@ def manifest(tab, **provenance):
                         "0": "the picked donor (one of the K nearest) within max_distance",
                         "1": "the picked donor (still one of the K nearest in the cos(theta) window) beyond "
                              "max_distance",
-                        "2": "uniform in the nearest occupied |p| bin of the species (empty cell)", "3": "no donor of the species: not entering"},
+                        "2": "uniform in the nearest occupied |p| bin of the species (empty cell)",
+                        "3": "no donor of the species: not entering"},
                         description="the level is the picked donor's")]),
         assumptions=[dict(name="no azimuth fold", description="the TS is not symmetric: entrance x, y and direction "
                           "are keys and donor outcomes are used in the global frame", tested=False),
