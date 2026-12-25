@@ -177,8 +177,8 @@ jobs:
             deps: '^(cosmic|core)(/|$)'
           - suite: stopper
             dir: stopper
-            path: stopper:tracker:core
-            deps: '^(stopper|tracker|core)(/|$)'
+            path: stopper:tracker:core:calo:beam
+            deps: '^(stopper|tracker|core|calo|beam)(/|$)'
           - suite: mcp
             dir: fastsim-mcp
             path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:stopper:.   # the approximation declarations of every package
@@ -380,8 +380,8 @@ jobs:
             deps: '^(cosmic|core)(/|$)'
           - suite: stopper
             dir: stopper
-            path: stopper:tracker:core
-            deps: '^(stopper|tracker|core)(/|$)'
+            path: stopper:tracker:core:calo:beam
+            deps: '^(stopper|tracker|core|calo|beam)(/|$)'
           - suite: mcp
             dir: fastsim-mcp
             path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:stopper:.   # the approximation declarations of every package
