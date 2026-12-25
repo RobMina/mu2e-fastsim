@@ -14,6 +14,13 @@ that made them:
   before the window, each bin within ``edge_ns`` of its start or of its end, inside it, after it. Deposits outside
   the window make no coincidence and those at its edges make truncated ones, so a cell there draws only cells of
   its own place in the window.
+- Context classes (opt-in, both off by default): with ``context_ns``, the onset bins of the cell's unit within
+  ``context_ns`` on either side of the cell, outside the cell's own window, binned in ``context_edges``; with
+  ``activity_quantiles``, the onset cells of the cell's microbunch (all units), binned at those quantiles of the
+  training microbunches (the edges are fixed at training and kept in the library's config). A cell's coincidences
+  depend on the activity around it (pile-up, combinations across tracks), which the deposits of its own window do
+  not hold; without these classes the response draws an average over quiet and busy cells and the per-microbunch
+  counts vary too little.
 - Training (``Collector``, fed by the exact route batch by batch): each exact coincidence goes to its first member's
   unit, at the bin of its start time minus ``delay_ns`` (learned when None: the median distance from a
   coincidence's start to the most energetic deposit bin of its unit before it), moved to the bin with an onset
@@ -24,7 +31,9 @@ that made them:
   attributed to it (often none).
 - Response (``apply``): every cell with a layer above threshold draws one library entry of its key uniformly and
   copies its coincidences (times moved to the cell's bin and the microbunch's reconstructed bunch time); a key not
-  in the library falls back to (unit, layers, onset layers), then to none. Coincidences whose cell has no layer
+  in the library, or held by fewer than ``min_group`` entries, falls back to the key without the activity class,
+  then without the context class, then to (unit, zone, layers, onset layers) at any group size, then to none.
+  Coincidences whose cell has no layer
   above threshold are not reproduced: training reports their share (``unexplained``).
 
 Records are whole coincidences (time, start, end, PE, hits, layers, PE per layer and side, position, sector type,
@@ -57,12 +66,19 @@ class SurrogateConfig:
     delay_search_ns: float = 300.0
     window: tuple | None = None          # the chain's readout window (lo, hi) in the folded frame of the bins
     edge_ns: float = 150.0               # bins this close to an edge of the window are keyed one by one
+    context_ns: float | None = None      # context class: onset bins of the unit this close, outside the own window
+    context_edges: tuple = (1, 2, 4)     # ... binned at these counts
+    activity_quantiles: tuple | None = None   # activity class: the microbunch's onset cells, at these quantiles
+    activity_edges: tuple | None = None  # ... of the training microbunches (set at training)
+    min_group: int = 1                   # fewer entries under a key: fall back to the next coarser key
 
 
 def _config(text):
     """A SurrogateConfig from its JSON (a library's ``config``): lists back to tuples."""
     d = json.loads(str(text))
-    d["edep_edges"] = tuple(d["edep_edges"])
+    for k in ("edep_edges", "context_edges", "activity_quantiles", "activity_edges"):
+        if d.get(k) is not None:
+            d[k] = tuple(d[k])
     if d.get("window") is not None:
         d["window"] = tuple(float(x) for x in d["window"])
     return SurrogateConfig(**d)
@@ -141,9 +157,58 @@ def _zone(bins, cfg):
                      [0, 1 + (s + e), 4 * e + 4, 2 * e + 3 + (e - t)], 2 * e + 2).astype(np.int64)
 
 
-def _key(unit, zone, nlay, cur, eb, cfg):
+def _nctx(cfg):
+    return 1 if cfg.context_ns is None else len(cfg.context_edges) + 1
+
+
+def _nact(cfg):
+    return 1 if cfg.activity_edges is None else len(cfg.activity_edges) + 1
+
+
+def _context(cur, pe_, cfg):
+    """Per (pair, bin): the onset bins of the pair's unit within context_ns of the bin, outside the bin's own window
+    (the lookback before it and the bin); per pair: the onset cells of its microbunch (all units)."""
+    onset = (np.asarray(cur) > 0).astype(np.int64)
+    nb = onset.shape[1]
+    act = np.bincount(pe_, weights=onset.sum(1), minlength=int(pe_.max(initial=-1)) + 1)[pe_].astype(np.int64)
+    if cfg.context_ns is None:
+        return np.zeros(onset.shape, np.int64), act
+    c = int(round(cfg.context_ns / cfg.bin_ns))
+    look = int(round(cfg.lookback_ns / cfg.bin_ns))
+    cs = np.concatenate([np.zeros((len(onset), 1), np.int64), np.cumsum(onset, axis=1)], axis=1)
+
+    def span(lo, hi):                                  # onset bins in [lo, hi] per bin, clipped to the bunch
+        lo, hi = np.clip(lo, 0, nb), np.clip(hi + 1, 0, nb)
+        return cs[:, hi] - cs[:, lo]
+    b = np.arange(nb)
+    return span(b - c, b + c) - span(b - look, b), act
+
+
+def _classes(ctx, act, cfg):
+    cc = np.searchsorted(np.asarray(cfg.context_edges), ctx, side="right") if cfg.context_ns is not None else 0 * ctx
+    ac = (np.searchsorted(np.asarray(cfg.activity_edges), act, side="right") if cfg.activity_edges is not None
+          else 0 * act)
+    return cc.astype(np.int64), ac.astype(np.int64)
+
+
+def _key(unit, zone, nlay, cur, eb, cfg, ctx=0, act=0):
+    """The cell key; with the context classes off (or zero) it is the plain key."""
     ne = len(cfg.edep_edges) + 2
-    return ((((unit * _nzones(cfg) + zone) * 8 + nlay) * 8 + cur) * ne + (eb + 1)).astype(np.int64)
+    k = ((((unit * _nzones(cfg) + zone) * 8 + nlay) * 8 + cur) * ne + (eb + 1)).astype(np.int64)
+    return (k * _nctx(cfg) + ctx) * _nact(cfg) + act
+
+
+def _levels(unit, zone, nlay, cur, eb, cc, ac, cfg):
+    """The keys of a cell, finest first: (context, activity), context only, neither, and the coarse key (no edep
+    bin); the middle ones only when the classes are on."""
+    z = np.zeros(len(unit), np.int64)
+    out = [_key(unit, zone, nlay, cur, eb, cfg, cc, ac)]
+    if _nact(cfg) > 1:
+        out.append(_key(unit, zone, nlay, cur, eb, cfg, cc, z))
+    if _nctx(cfg) > 1:
+        out.append(_key(unit, zone, nlay, cur, eb, cfg, z, z))
+    out.append(_key(unit, zone, nlay, cur, np.full(len(unit), -1), cfg, z, z))
+    return out
 
 
 class Collector:
@@ -152,12 +217,14 @@ class Collector:
 
     def __init__(self, units, cfg=SurrogateConfig()):
         self.units, self.cfg = units, cfg
-        self.cells, self.coinc, self.peaks, self.n = [], [], [], 0
+        self.cells, self.coinc, self.peaks, self.acts, self.n = [], [], [], [], 0
 
     def add(self, steps, timing, coinc):
         cfg, u = self.cfg, self.units
         n = len(timing.mc_pbtime)
         pe_, pu, nlay, cur, eb, dep = _features(steps, timing, u, cfg)
+        ctx, act = _context(cur, pe_, cfg)
+        self.acts.append(np.bincount(pe_, weights=(cur > 0).sum(1), minlength=n)[:n].astype(np.int64))
         bar = np.asarray(coinc["bar"], np.int64)
         if np.any(bar < 0):
             raise ValueError("surrogate training needs the host finder's coincidence table (first member's bar)")
@@ -182,7 +249,8 @@ class Collector:
         live = (nlay > 0)
         p_idx, b_idx = np.nonzero(live)
         self.cells.append(dict(ev=pe_[p_idx] + self.n, unit=pu[p_idx], bin=b_idx, nlay=nlay[p_idx, b_idx],
-                               cur=cur[p_idx, b_idx], eb=eb[p_idx, b_idx]))
+                               cur=cur[p_idx, b_idx], eb=eb[p_idx, b_idx], ctx=ctx[p_idx, b_idx],
+                               act=act[p_idx]))
         rec = {k: np.asarray(coinc[k]) for k in RECORD_FLOATS + RECORD_ARRAYS + RECORD_INTS}
         for k in ("time", "tstart", "tend"):
             rec[k] = np.asarray(rec[k], float) + np.asarray(timing.reco_pbtime, float)[cev]   # digitisation frame
@@ -240,14 +308,20 @@ class Collector:
         shift = cells["bin"][rc] * cfg.bin_ns
         for k in ("time", "tstart", "tend"):
             r[k] = r[k] - shift                                   # relative to the cell's bin start
+        edges = cfg.activity_edges
+        if cfg.activity_quantiles is not None and edges is None:     # fixed here, from the training microbunches
+            edges = tuple(float(x) for x in np.unique(np.quantile(np.concatenate(self.acts),
+                                                                  np.asarray(cfg.activity_quantiles, float))))
+        cfg = dataclasses.replace(cfg, delay_ns=delay, activity_edges=edges)
         zone = _zone(cells["bin"], cfg)
-        key = _key(cells["unit"], zone, cells["nlay"], cells["cur"], cells["eb"], cfg)
-        ko = np.argsort(key, kind="stable")
-        out = dict(config=json.dumps(dataclasses.asdict(dataclasses.replace(cfg, delay_ns=delay))),
-                   cell_key=key[ko], cell_first=first[ko], cell_count=count[ko],
-                   coarse_key=_key(cells["unit"], zone, cells["nlay"], cells["cur"], np.full(len(key), -1), cfg)[ko],
+        cc, ac = _classes(cells["ctx"], cells["act"], cfg)
+        levels = _levels(cells["unit"], zone, cells["nlay"], cells["cur"], cells["eb"], cc, ac, cfg)
+        ko = np.argsort(levels[0], kind="stable")
+        out = dict(config=json.dumps(dataclasses.asdict(cfg)),
+                   cell_key=levels[0][ko], cell_first=first[ko], cell_count=count[ko], coarse_key=levels[-1][ko],
                    n_bunches=self.n, n_coinc=len(rec["ev"]), n_attributed=int(keep.sum()),
                    unexplained=float(1.0 - keep.mean()) if len(keep) else 0.0)
+        out.update({f"key_l{i}": k[ko] for i, k in enumerate(levels[1:-1], 1)})
         out.update({f"rec_{k}": v for k, v in r.items() if k not in ("ev", "unit")})
         return out
 
@@ -262,39 +336,58 @@ def load(path):
         return {k: f[k] for k in f.files}
 
 
+_GROUPS = {}
+
+
+def _groups(lib):
+    """Per key level of a library, finest first: (sorted unique keys, first index into the level's order, count,
+    order); built once per library object."""
+    hit = _GROUPS.get(id(lib))
+    if hit is not None and hit[0] is lib:
+        return hit[1]
+    names = ["cell_key"] + sorted((k for k in lib if k.startswith("key_l")), key=lambda k: int(k[5:])) + ["coarse_key"]
+    out = []
+    for nm in names:
+        k = np.asarray(lib[nm])
+        order = np.arange(len(k)) if nm == "cell_key" else np.argsort(k, kind="stable")
+        keys, first, count = np.unique(k[order], return_index=True, return_counts=True)
+        out.append((keys, first, count, order))
+    _GROUPS.clear()                                   # one library at a time
+    _GROUPS[id(lib)] = (lib, out)
+    return out
+
+
 def apply(steps, timing, lib, units, rng):
     """The surrogate coincidence table of a batch of microbunches (events are timing rows; fastmc.coinc_table's
     columns, bar the first member's)."""
     cfg = _config(lib["config"])
     pe_, pu, nlay, cur, eb, _ = _features(steps, timing, units, cfg)
+    ctx, act = _context(cur, pe_, cfg)
     p_idx, b_idx = np.nonzero(nlay > 0)
     ev, unit, b = pe_[p_idx], pu[p_idx], b_idx
     zone = _zone(b, cfg)
-    key = _key(unit, zone, nlay[p_idx, b_idx], cur[p_idx, b_idx], eb[p_idx, b_idx], cfg)
-    keys, kfirst, kcount = np.unique(lib["cell_key"], return_index=True, return_counts=True)
-    pos = np.searchsorted(keys, key)
-    hit = pos < len(keys)
-    hit[hit] = keys[pos[hit]] == key[hit]
-    at = np.minimum(pos, len(keys) - 1)
-    lo, n = np.where(hit, kfirst[at], 0), np.where(hit, kcount[at], 0)
-    miss = ~hit                                                   # fall back to (unit, layers, onset layers)
-    if miss.any():
-        ck = lib["coarse_key"]
-        co = np.argsort(ck, kind="stable")
-        ckeys, cfirst, ccount = np.unique(ck[co], return_index=True, return_counts=True)
-        want = _key(unit[miss], zone[miss], nlay[p_idx, b_idx][miss], cur[p_idx, b_idx][miss],
-                    np.full(int(miss.sum()), -1), cfg)
-        q = np.searchsorted(ckeys, want)
-        ch = q < len(ckeys)
-        ch[ch] = ckeys[q[ch]] == want[ch]
-        qa = np.minimum(q, len(ckeys) - 1)
-        draw = (rng.random(len(want)) * np.where(ch, ccount[qa], 0)).astype(np.int64)
-        pick = np.where(ch, cfirst[qa] + draw, -1)
-        coarse_cell = np.where(pick >= 0, co[np.maximum(pick, 0)], -1)
-    chosen = np.full(len(key), -1, np.int64)
-    chosen[hit] = lo[hit] + (rng.random(int(hit.sum())) * n[hit]).astype(np.int64)
-    if miss.any():
-        chosen[miss] = coarse_cell
+    cc, ac = _classes(ctx[p_idx, b_idx], act[p_idx], cfg)
+    want = _levels(unit, zone, nlay[p_idx, b_idx], cur[p_idx, b_idx], eb[p_idx, b_idx], cc, ac, cfg)
+    groups = _groups(lib)
+    if len(groups) != len(want):
+        raise ValueError("library key levels do not match its config")
+    chosen = np.full(len(unit), -1, np.int64)
+    todo = np.ones(len(unit), bool)
+    for lvl, ((keys, first, count, order), key) in enumerate(zip(groups, want)):
+        if not todo.any():
+            break
+        if not len(keys):
+            continue
+        i = np.flatnonzero(todo)
+        q = np.searchsorted(keys, key[i])
+        qa = np.minimum(q, len(keys) - 1)
+        ok = (q < len(keys)) & (keys[qa] == key[i])
+        need = 1 if lvl == len(groups) - 1 else max(int(cfg.min_group), 1)
+        ok &= count[qa] >= need
+        j = i[ok]
+        draw = (rng.random(len(j)) * count[qa[ok]]).astype(np.int64)
+        chosen[j] = order[first[qa[ok]] + draw]
+        todo[j] = False
     live = chosen >= 0
     cell = chosen[live]
     cnt = lib["cell_count"][cell]
@@ -315,6 +408,14 @@ def apply(steps, timing, lib, units, rng):
 
 
 # ------------------------------------------------------------------------------------------------------------ CLI
+def _floats(text):
+    return tuple(float(x) for x in text.split(",") if x.strip())
+
+
+def _ints(text):
+    return tuple(int(x) for x in text.split(",") if x.strip())
+
+
 def _parser():
     import argparse
     ap = argparse.ArgumentParser(description="deadtime ladder with the tabulated coincidence surrogate (CPU, NumPy)")
@@ -323,6 +424,16 @@ def _parser():
     ap.add_argument("--train-from", type=Path, default=None, metavar="COINC",
                     help="build the library on the CPU instead of applying it: the exact route's --save-coinc table of "
                          "the same pools, seed, --batch and bunches (its mixed steps are drawn again here)")
+    ap.add_argument("--context-ns", type=float, default=None,
+                    help="with --train-from: context class, the unit's onset bins this close to a cell (outside its "
+                         "own window); off by default")
+    ap.add_argument("--context-edges", type=_ints, default=SurrogateConfig.context_edges,
+                    help="with --train-from: context class edges (onset bins), comma separated (default 1,2,4)")
+    ap.add_argument("--activity-quantiles", type=_floats, default=None,
+                    help="with --train-from: activity class, the microbunch's onset cells binned at these quantiles "
+                         "of the training microbunches, comma separated (e.g. 0.5,0.8,0.95); off by default")
+    ap.add_argument("--min-group", type=int, default=1,
+                    help="with --train-from: a key with fewer entries falls back to the next coarser key (default 1)")
     ap.add_argument("--pools", type=Path, required=True, help="manifest JSON of dumped pool files")
     ap.add_argument("--tracks", type=Path, required=True, help="npz with t_trk: stock selected track times")
     ap.add_argument("--bunches", type=int, default=2000)
@@ -402,7 +513,11 @@ def _train_from(a, pools, units, approx, window):
     law = FM.StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
                       if a.intensity_from else None)
     timing_all = FM.event_timing(a.bunches, rng, law)
-    collector, cursor = Collector(units, SurrogateConfig(window=window)), None
+    if a.min_group < 1:
+        raise SystemExit("--min-group must be at least 1")
+    cfg = SurrogateConfig(window=window, context_ns=a.context_ns, context_edges=tuple(a.context_edges),
+                          activity_quantiles=a.activity_quantiles, min_group=a.min_group)
+    collector, cursor = Collector(units, cfg), None
     for b0 in range(0, a.bunches, a.batch):
         b1 = min(b0 + a.batch, a.bunches)
         steps, _, _, cursor = FM.draw(pools, b1 - b0, rng, law, approx, cursor)

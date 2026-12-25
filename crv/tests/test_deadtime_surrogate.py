@@ -22,16 +22,19 @@ def _units():
     return S.Units(SECTOR, MODULE, LAYER, K)
 
 
-def _sample(n, seed, tracks=3, noise=6, aligned=False, span=(250, 1300), window=None):
-    """Steps of n microbunches: per microbunch `tracks` tracks (a deposit in each layer of one unit at one time) and
-    `noise` single-layer deposits; the exact coincidences: one per track, DELAY after it (reco frame). aligned: the
-    tracks' deposits inside one 25 ns bin (none straddles a bin edge). span: the tracks' times; window: only tracks
-    inside it make a coincidence (a readout window)."""
+def _sample(n, seed, tracks=3, noise=6, aligned=False, span=(250, 1300), window=None, busy=None):
+    """Steps of n microbunches: per microbunch `tracks` tracks (a deposit in each layer of one unit at one time; a
+    tuple: the count drawn from it per microbunch) and `noise` single-layer deposits; the exact coincidences: one per
+    track, DELAY after it (reco frame). aligned: the tracks' deposits inside one 25 ns bin (none straddles a bin
+    edge). span: the tracks' times; window: only tracks inside it make a coincidence (a readout window). busy: in a
+    microbunch with at least this many tracks each track makes two more coincidences, 10 and 20 ns after its first
+    (a response that depends on the activity around a cell, not on its own deposits)."""
     rng = np.random.default_rng(seed)
     ev, bar, t0, ed, cev, cbar, ct, unit_t = [], [], [], [], [], [], [], []
     timing = SimpleNamespace(mc_pbtime=rng.uniform(0, 100, n), reco_pbtime=rng.uniform(0, 10, n))
     for e in range(n):
-        for _ in range(tracks):
+        nt = int(rng.choice(tracks)) if np.ndim(tracks) else tracks
+        for _ in range(nt):
             s, m = rng.integers(0, 2), rng.integers(0, 2)
             t = 25.0 * rng.integers(10, 52) + 10.0 if aligned else rng.uniform(*span)
             bars = ((s * 2 + m) * 4 + np.arange(4)) * 2 + rng.integers(0, 2)
@@ -41,9 +44,10 @@ def _sample(n, seed, tracks=3, noise=6, aligned=False, span=(250, 1300), window=
             ed += list(rng.uniform(2, 6, 4))
             if window is not None and not window[0] <= t <= window[1]:
                 continue
-            cev.append(e)
-            cbar.append(bars[0])
-            ct.append(t + DELAY - timing.reco_pbtime[e])
+            for extra in ((0.0, 10.0, 20.0) if busy is not None and nt >= busy else (0.0,)):
+                cev.append(e)
+                cbar.append(bars[0])
+                ct.append(t + DELAY + extra - timing.reco_pbtime[e])
         for _ in range(noise):
             ev.append(e)
             bar.append(rng.integers(0, 32))
@@ -143,3 +147,54 @@ def test_window_zones_keep_deposits_outside_the_window_silent():
         t = o["tstart"] + timing.reco_pbtime[o["ev"]] - DELAY
         return float(np.mean((t < window[0] - 2 * 25.0) | (t > window[1] + 2 * 25.0)))
     assert outside(out["zones"]) == 0.0 and outside(out["plain"]) > 0.3
+
+
+def test_context_counts_the_unit_onsets_outside_the_own_window():
+    cfg = S.SurrogateConfig(context_ns=100.0)                  # 4 bins either side; lookback 50 ns = 2 bins
+    cur = np.zeros((2, 20), np.int64)
+    cur[0, [2, 5, 6, 12]] = [1, 2, 4, 1]
+    cur[1, 0] = 3
+    ctx, act = S._context(cur, np.array([0, 1]), cfg)
+    assert ctx[0, 6] == 1 and ctx[0, 12] == 0 and ctx[0, 3] == 2 and ctx[0, 9] == 3
+    np.testing.assert_array_equal(act, [4, 1])
+    off, act0 = S._context(cur, np.array([0, 1]), S.SurrogateConfig())
+    assert not off.any() and list(act0) == [4, 1]
+    cc, ac = S._classes(ctx, act, S.SurrogateConfig(context_ns=100.0, activity_edges=(2.0,)))
+    assert cc[0, 9] == 2 and cc[0, 12] == 0 and list(ac) == [1, 0]
+
+
+def test_activity_class_restores_the_per_microbunch_spread():
+    """Busy microbunches make three coincidences per track, quiet ones one: the plain key draws an average and the
+    per-microbunch counts vary too little; keyed on the microbunch's activity, the spread and the mean come back."""
+    units = _units()
+    cfgs = {"plain": S.SurrogateConfig(delay_ns=DELAY),
+            "v3": S.SurrogateConfig(delay_ns=DELAY, activity_quantiles=(0.5,), context_ns=100.0, min_group=2)}
+    lib = {}
+    for name, cfg in cfgs.items():
+        col = S.Collector(units, cfg)
+        for seed in range(4):
+            col.add(*_sample(60, seed, tracks=(4, 8), busy=6))
+        lib[name] = col.build()
+    v3 = S._config(lib["v3"]["config"])
+    assert v3.activity_edges is not None and len(v3.activity_edges) == 1
+    assert {"key_l1", "key_l2"} <= set(lib["v3"]) and "key_l1" not in lib["plain"]
+    steps, timing, coinc = _sample(200, 31, tracks=(4, 8), busy=6)
+    n_ref = np.bincount(coinc["ev"], minlength=200).astype(float)
+    n_out = {k: np.bincount(S.apply(steps, timing, v, units, np.random.default_rng(5))["ev"],
+                            minlength=200).astype(float) for k, v in lib.items()}
+    assert n_out["plain"].std() < 0.7 * n_ref.std()
+    assert abs(n_out["v3"].std() / n_ref.std() - 1) < 0.1
+    assert abs(n_out["v3"].sum() / n_ref.sum() - 1) < 0.08
+
+
+def test_min_group_falls_back_to_a_coarser_key():
+    units = _units()
+    col = S.Collector(units, S.SurrogateConfig(delay_ns=DELAY, activity_quantiles=(0.5,), min_group=10**9))
+    for seed in range(3):
+        col.add(*_sample(40, seed))
+    lib = col.build()
+    steps, timing, coinc = _sample(50, 11)
+    out = S.apply(steps, timing, lib, units, np.random.default_rng(0))
+    # every key level but the coarse one is refused: the response is the coarse key's (no edep bin)
+    assert abs(len(out["ev"]) - len(coinc["ev"])) <= 0.2 * len(coinc["ev"])
+    assert S._config(lib["config"]).min_group == 10**9
