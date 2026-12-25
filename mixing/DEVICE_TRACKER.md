@@ -10,10 +10,11 @@ modified. Track reconstruction is not part of this adapter.
 
 - Validate live flat steps and geometry/event identities; apply explicit MC PB
   offset, stock onspill folding and energy/time/read-all selection.
-- Existing per-original-step RNG domains produce single and multi-clusters.
+- Per-step RNG domains (`step_ids`: event and rank in the event) produce single and multi-clusters.
   Stable device compaction puts singles first, then multi-clusters in original
   order; minion clusters expand into individual drift electrons on device.
-- Drift/charge uses the original 4096-cluster blocks and key folding. All padded
+- Drift/charge uses the original 4096-cluster blocks; each cluster's draws are
+  keyed by its step's identity and its ordinal in the step. All padded
   lanes are masked from output. Tracker computation remains float64 with the
   original StrawCluster float32 charge/time rounding.
 - Device grouping identifies event/straw instances. Onspill ghosts retain the
@@ -194,8 +195,8 @@ were also tried: at most 1 % faster, and widths 16 and 128 change float32 ADC co
 
 `charge_blocks_per_launch: G` runs the drift/charge kernel on G blocks of 4,096 clusters
 per launch (vmapped, as the staged `digi_jax` runs `CHARGE_BLOCKS` per call) instead of one
-block per sequential step. Every block keeps its key (`fold_in(key, 1)` then its first
-cluster offset), so outputs equal the one-block path; `drift_clusters` is padded to a
+block per sequential step. Every cluster keeps its key (its step's identity and its ordinal
+in the step, `digi_jax.cluster_keys`), so outputs equal the one-block path; `drift_clusters` is padded to a
 multiple of `G x 4096`. Without the key the drift is unchanged.
 
 The launches run in sequence, and each one's Polya-gain draws (`random.gamma`) loop until every lane is accepted, so

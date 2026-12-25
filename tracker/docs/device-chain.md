@@ -76,8 +76,8 @@ reconstruction.
   NumPy, seeded from the chunk key (`stats["numpy_fallback_chunks"]`); before, the chain stopped (1 table in 80 at
   float64).
 - **Gas-gain gamma draws on CPU (default there, identical).** `digi_jax.GAMMA_SPLIT` (None: on with the CPU
-  backend). The charge kernel draws `_gamma(k1, aval)` for every cluster of a block; `jax.random.gamma` gives each
-  element its own key and runs one vmapped rejection loop until the slowest lane of the call accepts (with 128 blocks
+  backend). The charge kernel draws a gamma for every cluster of a block from that cluster's key
+  (`cluster_keys`) and runs one vmapped rejection loop until the slowest lane of the call accepts (with 128 blocks
   per launch, 524k lanes). `_gamma_bits` makes the same per-element keys and runs JAX's per-element sampler only on the
   lanes the gain keeps (ne < nGainGauss), in chunks of `GAMMA_CHUNK` (1,024), and hands them to the kernel as integer
   bits (a float32-mode kernel takes them unrounded). The draw dtype is read from `_gamma`. Gains identical to the

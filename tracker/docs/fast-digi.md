@@ -169,7 +169,10 @@ identity is not promised. Conditions must not be mutated while cached kernels us
 - Ionisation uses fixed step batches (128 on CPU, 4,096 on GPU) and power-of-two initial-cluster buckets.
   Sampling lanes are at most `min(step_batch, 262144 // cluster_capacity)`. Every ionisation draw is keyed by the
   step's identity (`step_ids`: the event, and the step's rank among that event's steps in row order), so a step keeps its
-  random stream across ionisation buckets, batches, padding and the other events of the batch. Minion residual energy is exhausted with a masked exact loop, no tail clip.
+  random stream across ionisation buckets, batches, padding and the other events of the batch. This holds within one
+  `digitize` call: callers that split the events into chunks (`fastdigi.digitize_table`, the W2 chain, the reuse
+  table's frame batches) fold the chunk into the key and pass chunk-local event numbers, so there an event's draws
+  still depend on the chunking. Minion residual energy is exhausted with a masked exact loop, no tail clip.
 - Individual-electron expansion, compaction, straw grouping and bucket packing are host boundaries. Gain/drift use
   4096-cluster blocks, grouped 16 at a time on GPU; each cluster's gain and drift draws are keyed by its step's
   identity and its ordinal among that step's clusters (`cluster_keys`), not by its position in the block. With the

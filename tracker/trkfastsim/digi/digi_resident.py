@@ -3,8 +3,8 @@
 Opt-in. `digitize(st, nev, c, key, ...)` takes flat device step arrays (the digi_jax column set plus `ev`) and returns
 the digi_jax output dict as device arrays. It runs the same kernels with the same keys, the same cluster order and the
 same per-call batches as digi_jax.digitize, so for the same inputs and key it gives the same digis bit for bit: every
-random draw in the digitiser is keyed by the original step index, the cluster ordinal, the global cluster index or the
-straw-instance key, never by a batch position. What moves to the device is the work between the kernels: the step
+random draw in the digitiser is keyed by the step's identity (its event and its rank among that event's steps), the
+cluster ordinal in the step or the straw-instance key, never by a batch position. What moves to the device is the work between the kernels: the step
 time window, the cluster expansion and its order, straw-instance grouping, microbunch ghosts, the per-bucket gathers
 and sorts, and the final compaction and sort. These run as jitted stages on arrays padded to power-of-two sizes, so a
 new chunk recompiles only when a size crosses a power of two; the host reads only counts and the per-batch failure

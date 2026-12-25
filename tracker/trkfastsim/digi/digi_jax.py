@@ -178,7 +178,8 @@ def cluster_keys(key, ids, rank):
 
 def _gamma_lanes(keys, a):
     """The gamma(a) draw of every lane with its own key (raw [L, 2]): JAX's per-element sampler (what jax.random.gamma
-    runs on each element's key), in the device float (float64 draws rounded with DRAW64)."""
+    runs on each element's key; a JAX without it falls back to random.gamma per lane, a different stream that still
+    agrees across the three paths), in the device float (float64 draws rounded with DRAW64)."""
     draw, result, _ = _gamma_dtypes()
     typed = random.wrap_key_data(_raw(keys))
     sampler = _gamma_one()

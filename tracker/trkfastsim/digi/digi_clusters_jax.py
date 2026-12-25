@@ -269,11 +269,11 @@ def _sample(key, idx, eion, nc, minion, p0, p1, sdir, width, eaverage, energies,
 
 
 @_jit
-def _sample_flat(key, step, slot, eion, nc, minion, p0, p1, sdir, width, eaverage, ids=None):
+def _sample_flat(key, step, slot, eion, nc, minion, p0, p1, sdir, width, eaverage, ids):
     """_sample's positions and non-minion electron counts for flat (step, slot) pairs: the same per-slot keys and
     arithmetic, without the [steps, capacity] padding. Per-step inputs are indexed by `step`, the keys by ids[step]
-    (step_ids; `step` itself without ids); minion counts come from _minion_clusters on those steps."""
-    keys = _fold(_step_keys(key, step if ids is None else ids[step]), 2)
+    (step_ids, required); minion counts come from _minion_clusters on those steps."""
+    keys = _fold(_step_keys(key, ids[step]), 2)
     slot_keys = jax.vmap(random.fold_in)(keys, slot.astype(jnp.uint32))
     u = _uniform(slot_keys)
     path = p1 - p0
