@@ -35,6 +35,9 @@ that made them:
   then without the context class, then to (unit, zone, layers, onset layers) at any group size, then to none.
   Coincidences whose cell has no layer
   above threshold are not reproduced: training reports their share (``unexplained``).
+- Device response: ``surrogate_jax.DeviceSurrogate`` runs ``apply`` in fixed-shape JAX programs over groups of
+  microbunches, the library resident on the device (``deadtime_resident --surrogate``); with the same explicit draws
+  (``apply(..., draws=)``) it gives the same table. This module stays the reference.
 
 Records are whole coincidences (time, start, end, PE, hits, layers, PE per layer and side, position, sector type,
 first bar), so the ladder's rungs and quality cuts read them as the exact table. Fidelity is checked against the
@@ -200,14 +203,14 @@ def _key(unit, zone, nlay, cur, eb, cfg, ctx=0, act=0):
 
 def _levels(unit, zone, nlay, cur, eb, cc, ac, cfg):
     """The keys of a cell, finest first: (context, activity), context only, neither, and the coarse key (no edep
-    bin); the middle ones only when the classes are on."""
-    z = np.zeros(len(unit), np.int64)
+    bin); the middle ones only when the classes are on. Array-module agnostic (surrogate_jax keys its device cells
+    with it): the dropped classes and edep bin enter as scalars."""
     out = [_key(unit, zone, nlay, cur, eb, cfg, cc, ac)]
     if _nact(cfg) > 1:
-        out.append(_key(unit, zone, nlay, cur, eb, cfg, cc, z))
+        out.append(_key(unit, zone, nlay, cur, eb, cfg, cc, 0))
     if _nctx(cfg) > 1:
-        out.append(_key(unit, zone, nlay, cur, eb, cfg, z, z))
-    out.append(_key(unit, zone, nlay, cur, np.full(len(unit), -1), cfg, z, z))
+        out.append(_key(unit, zone, nlay, cur, eb, cfg, 0, 0))
+    out.append(_key(unit, zone, nlay, cur, -1, cfg, 0, 0))
     return out
 
 
@@ -357,14 +360,20 @@ def _groups(lib):
     return out
 
 
-def apply(steps, timing, lib, units, rng):
+def apply(steps, timing, lib, units, rng, draws=None):
     """The surrogate coincidence table of a batch of microbunches (events are timing rows; fastmc.coinc_table's
-    columns, bar the first member's)."""
+    columns, bar the first member's). draws (optional; rng is then not used): one uniform per cell with a layer above
+    threshold, in (microbunch, unit, bin) order, the draw of the cell at whichever key level it resolves (surrogate_jax
+    takes the same array: the same table); without them each level draws from rng."""
     cfg = _config(lib["config"])
     pe_, pu, nlay, cur, eb, _ = _features(steps, timing, units, cfg)
     ctx, act = _context(cur, pe_, cfg)
     p_idx, b_idx = np.nonzero(nlay > 0)
     ev, unit, b = pe_[p_idx], pu[p_idx], b_idx
+    if draws is not None:
+        draws = np.asarray(draws, float)
+        if len(draws) < len(ev):
+            raise ValueError(f"{len(draws)} draws for {len(ev)} cells")
     zone = _zone(b, cfg)
     cc, ac = _classes(ctx[p_idx, b_idx], act[p_idx], cfg)
     want = _levels(unit, zone, nlay[p_idx, b_idx], cur[p_idx, b_idx], eb[p_idx, b_idx], cc, ac, cfg)
@@ -385,7 +394,7 @@ def apply(steps, timing, lib, units, rng):
         need = 1 if lvl == len(groups) - 1 else max(int(cfg.min_group), 1)
         ok &= count[qa] >= need
         j = i[ok]
-        draw = (rng.random(len(j)) * count[qa[ok]]).astype(np.int64)
+        draw = ((rng.random(len(j)) if draws is None else draws[j]) * count[qa[ok]]).astype(np.int64)
         chosen[j] = order[first[qa[ok]] + draw]
         todo[j] = False
     live = chosen >= 0

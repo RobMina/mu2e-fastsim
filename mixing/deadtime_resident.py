@@ -55,6 +55,15 @@ buffers grew, gets another stream of the same law.
 ``binomial="jax"`` (the ``device_crv`` default) is the other stream of the same law. ``step_gate="host"`` (opt-in)
 drops the steps outside the readout window before packing (device_crv drops them on the device): the same model, but
 the remaining steps take other rows, so another stream of the same law.
+
+Surrogate (opt-in approximation, ``--surrogate LIB``): the tabulated coincidence surrogate's library
+(``crvfastsim.deadtime.surrogate``, trained with ``--surrogate-train``) answers on the device instead of device_crv and
+the finder (``crvfastsim.deadtime.surrogate_jax.DeviceSurrogate``: groups of ``--surrogate-u`` microbunches, step rows
+in tiers, the output rows growing to the demand). The mixing, event timing, ladder and the coinc table and report
+formats are this route's; the report adds ``surrogate`` (library, its config, u, device float, tiers, capacity) and
+``s_per_bunch`` (mix, pack, put, device, get, gather, compile, response). Its draws come from JAX keys
+(``fold_in(key(seed + first microbunch of the batch), first microbunch of the group)``): the NumPy surrogate's
+response law (python -m crvfastsim.deadtime.surrogate), another stream.
 """
 from __future__ import annotations
 
@@ -122,6 +131,7 @@ CLUSTER_SLOTS_MAX = 4096
 CLUSTER_MARGIN = 1.25
 CLUSTER_FIELDS = ("ev", "sectortype", "time", "tstart", "tend", "pe", "nhits", "pe_layer", "pe_side", "x", "y", "z")
 PULSE_FIELDS = ("ev", "idx", "bar", "sipm", "time", "pe", "seq")
+SURROGATE_U = 50             # --surrogate: microbunches per device program
 CACHE_HIT_EVENT = "/jax/compilation_cache/cache_hits"
 _cache_hits = [0]             # persistent-cache hits in this process (one listener, registered on first compile)
 _listening = [False]
@@ -685,6 +695,8 @@ def coinc_from_device(C, geom):
 
 def respond(steps, timing, route, seed):
     """Mixed steps of a batch -> fastmc's coincidence table (events are timing rows), on the resident route."""
+    if getattr(route, "surrogate", False):     # --surrogate: surrogate_jax.DeviceSurrogate
+        return route.apply(steps, timing, seed=seed)
     if route.finder != "host":
         return route.device_coinc(steps, timing, seed)
     return route.clusters(route.pulses(steps, timing, seed))
@@ -715,6 +727,14 @@ def _parser():
                     help="also build the tabulated coincidence surrogate's library (crvfastsim.deadtime.surrogate) "
                          "from this run's exact coincidences (finder host); applied by python -m "
                          "crvfastsim.deadtime.surrogate")
+    ap.add_argument("--surrogate", type=Path, default=None, metavar="LIB",
+                    help="respond with the tabulated coincidence surrogate's library on the device (an approximation, "
+                         "opt-in; crvfastsim.deadtime.surrogate_jax) instead of device_crv and the finder")
+    ap.add_argument("--surrogate-u", type=int, default=None, metavar="U",
+                    help=f"with --surrogate: microbunches per device program (default {SURROGATE_U})")
+    ap.add_argument("--surrogate-capacity", type=int, default=None, metavar="N",
+                    help="with --surrogate: coincidence rows per program to start from (default 64 per microbunch); a "
+                         "group above it grows it and runs again")
     ap.add_argument("--pipeline", action="store_true",
                     help="pack and dispatch the next group while the device runs the current one (the same outputs)")
     ap.add_argument("--pool-mode", default="randomReplace")
@@ -768,6 +788,44 @@ def _json(x):
     return x.item() if isinstance(x, np.generic) else float(x)
 
 
+def _surrogate_report(a, route, lib, precision, approx, law, pools, n_steps, inten, mult, timing, coinc, lad, names):
+    """--surrogate: the report (the exact route's fields where they apply, plus the surrogate's and the per-microbunch
+    timing split) and the coincidence table (fastmc --save-coinc's layout, route "surrogate" as the NumPy
+    surrogate writes it)."""
+    from crvfastsim import compile_cache
+    from crvfastsim.deadtime import fastmc as FM
+    n, st = a.bunches, route.stats
+    prof, compile_s = st["profile"], st["compile_s"]
+    warm = timing["response"] - compile_s
+    rep = dict(route="resident-surrogate", bunches=n, batch=a.batch, rc=a.rc, precision=precision.NAME,
+               approximations=dataclasses.asdict(approx), seed=a.seed, compile_cache=compile_cache.describe(),
+               u=route.u, surrogate=dict(lib=str(a.surrogate), lib_config=json.loads(str(lib["config"])),
+                                         device_float=route.dtype.name, capacity=route.capacity,
+                                         lib_bytes=route.lib_bytes),
+               steps=n_steps, steps_per_bunch=n_steps / n,
+               intensity_law="empirical" if law.empirical is not None else "lognormal",
+               intensity_mean=float(inten.mean()), donors_per_bunch=dict(zip(FM.STREAMS, mult.mean(0).tolist())),
+               pool_events={s: int(sum(p.nevents for p in v)) for s, v in pools.items()},
+               timing_s=dict(timing, response_warm=warm), route_stats=st,
+               s_per_bunch=dict(mix=timing["mix"] / n, pack=prof["pack_s"] / n, put=prof["put_s"] / n,
+                                device=prof["run_s"] / n, get=prof["get_s"] / n, gather=prof["gather_s"] / n,
+                                compile=compile_s / n, response=timing["response"] / n, response_warm=warm / n,
+                                total_warm=(timing["mix"] + warm) / n),
+               tiers=list(route.tiers), coinc=int(len(coinc["ev"])),
+               bunches_per_s_response=n / timing["response"] if timing["response"] else None,
+               bunches_per_s_response_warm=n / warm if warm > 0 else None,
+               coinc_per_bunch=FM.per_bunch_rates(coinc, n, names),
+               unassigned=float(np.mean(coinc["sector"] < 0)) if len(coinc["sector"]) else 0.0,
+               ladder=FM._ladder_rep(lad))
+    if a.save_coinc:
+        a.save_coinc.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(a.save_coinc, n=n, route="surrogate", **coinc)
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(rep, indent=1, default=_json))
+    print(json.dumps({k: v for k, v in rep.items() if k in ("coinc", "bunches_per_s_response", "tiers")}))
+    return rep
+
+
 def main(argv=None):
     from crvfastsim import onspill, runconfig
     from crvfastsim.deadtime import fastmc as FM
@@ -775,6 +833,19 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.save_new_tiers and not a.save_capacities:
         ap.error("--save-new-tiers needs --save-capacities")
+    if a.surrogate:
+        clash = [f for f, on in (("--surrogate-train", a.surrogate_train is not None), ("--finder", a.finder != "host"),
+                                 ("--step-gate", a.step_gate != "device"), ("--pipeline", a.pipeline),
+                                 ("--capacities", a.capacities is not None), ("--binomial", a.binomial is not None),
+                                 ("--block-headroom", a.block_headroom != 1.0),
+                                 ("--save-capacities", a.save_capacities is not None), ("--no-thermal", a.no_thermal))
+                 if on]
+        if clash:
+            ap.error(f"--surrogate replaces device_crv and the finder: {', '.join(clash)} do not apply")
+        if a.surrogate_u is not None and a.surrogate_u < 1:
+            ap.error("--surrogate-u must be at least 1")
+    elif a.surrogate_u is not None or a.surrogate_capacity is not None:
+        ap.error("--surrogate-u and --surrogate-capacity need --surrogate")
     from crvfastsim import compile_cache
     if a.compile_cache:
         compile_cache.enable(a.compile_cache)    # before the first JAX compile
@@ -786,14 +857,22 @@ def main(argv=None):
     pools = FM._pools_from_manifest(a.pools)
     t_load = time.perf_counter() - t0
     t0 = time.perf_counter()
-    env = FM.setup(a.rc, approx)
-    path = a.capacities or capacity_file(a.rc)
-    file_rc, u, tiers = load_capacities(path, a.binomial)
-    if file_rc != a.rc:
-        raise SystemExit(f"capacity file {path} is for run configuration {file_rc!r}, not {a.rc!r}")
-    route = Route(env, tiers, u, step_gate=a.step_gate, finder=a.finder, pipeline=a.pipeline,
-                  block_headroom=a.block_headroom)
     collector = None
+    if a.surrogate:
+        from crvfastsim.deadtime import surrogate as SG, surrogate_jax as SJ
+        rc = runconfig.get(a.rc)
+        lib = SG.load(a.surrogate)
+        route = SJ.DeviceSurrogate(lib, SG.Units.from_env(rc.geometry(), runconfig.REGISTRY[a.rc].counters),
+                                   dtype=precision.FLOAT, u=a.surrogate_u or SURROGATE_U,
+                                   capacity=a.surrogate_capacity)
+    else:
+        env = FM.setup(a.rc, approx)
+        path = a.capacities or capacity_file(a.rc)
+        file_rc, u, tiers = load_capacities(path, a.binomial)
+        if file_rc != a.rc:
+            raise SystemExit(f"capacity file {path} is for run configuration {file_rc!r}, not {a.rc!r}")
+        route = Route(env, tiers, u, step_gate=a.step_gate, finder=a.finder, pipeline=a.pipeline,
+                      block_headroom=a.block_headroom)
     if a.surrogate_train:
         if a.finder != "host":
             raise SystemExit("--surrogate-train needs --finder host (the library keeps each coincidence's first bar)")
@@ -837,6 +916,9 @@ def main(argv=None):
     lad, names, coinc = FM.deadtime_ladder(coinc, a.bunches, np.load(a.tracks)["t_trk"],
                                            np.random.default_rng([a.seed, 2]), counters, approx, fdt)
     inten, mult = np.concatenate(inten_all), np.concatenate(mult_all)
+    if a.surrogate:
+        return _surrogate_report(a, route, lib, precision, approx, law, pools, n_steps, inten, mult,
+                                 dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp), coinc, lad, names)
     rep = dict(route="resident", bunches=a.bunches, batch=a.batch, rc=a.rc, precision=precision.NAME,
                approximations=dataclasses.asdict(approx), seed=a.seed,
                compile_cache=compile_cache.describe(),   # also a cache set by JAX_COMPILATION_CACHE_DIR
