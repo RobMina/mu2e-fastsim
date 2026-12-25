@@ -168,7 +168,8 @@ def _finder(a, gi, cell, gvalid, thr_g, k_g, gs, sector, M, nmax, grouped, fmode
         y = fy[r_]
         if weighted:
             w = jnp.maximum(pet, 1e-12)
-            sw, sx = sums.add_at_ordered(jnp.zeros((NC, 2)), cell, jnp.stack([w, w * fx], 1), valid).T
+            sw = sums.add_at_ordered(jnp.zeros(NC), cell, w, valid)
+            sx = sums.add_at_ordered(jnp.zeros(NC), cell, w * fx, valid)
             x = jnp.where(tri[r_], sx / jnp.where(has, sw, 1.0), x)
         if xcorr:
             x = x - xc[r_]
@@ -242,11 +243,11 @@ def _time_window(a, gi, cell, gvalid, mu, thr_g, k_g, gs, sector, M, nmax, group
         p_s, t_s, v_s = pe[:, sd], tt[:, sd], vv[:, sd]
         # chain candidates: one per (group, layer) cell with lit chain crossings, PE-weighted
         ch = valid & chain & (p_s > 0)
+        mu_c = sums.add_at_ordered(jnp.zeros(NC), cell, p_s, ch)
+        Tn = sums.add_at_ordered(jnp.zeros(NC), cell, p_s * t_s, ch)
         n_eff = jnp.maximum(p_s, jnp.maximum(thr_x, 1.0))
         jv = s0c ** 2 + cc ** 2 * v_s / n_eff + osd ** 2 / max(int(ns), 1)
-        # one ordered sum for the three per-cell sums (same cells and rows: one sort and one set of passes)
-        mu_c, Tn, Vn = sums.add_at_ordered(jnp.zeros((NC, 3)), cell, jnp.stack([p_s, p_s * t_s, p_s ** 2 * jv], 1),
-                                           ch).T
+        Vn = sums.add_at_ordered(jnp.zeros(NC), cell, p_s ** 2 * jv, ch)
         chc = jnp.zeros(NC, bool).at[jnp.where(ch, cell, NC)].set(True, mode="drop")
         mu_cs = jnp.where(chc, mu_c, 1.0)
         Tc = Tn / mu_cs
