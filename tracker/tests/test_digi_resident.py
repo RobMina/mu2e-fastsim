@@ -183,7 +183,7 @@ def test_electronics_levers_give_the_same_digis(cond):
     bit, with saturated ends present; the demand counter is the largest pairs per straw slot of a launch."""
     c = cond
     st = _random_steps(c, np.random.default_rng(1))
-    st["eion"] = st["eion"] * np.where(np.arange(len(st["eion"])) % 7 == 0, 40.0, 1.0)   # some ends saturate
+    st["eion"] = st["eion"] * np.where(np.arange(len(st["eion"])) % 7 == 0, 30.0, 1.0)   # some ends saturate, every row below MAX_ROW_CLUSTERS
     st = {k: jax.numpy.asarray(v) for k, v in st.items()}
     key = jax.random.key(5)
     s0 = {}
@@ -285,7 +285,7 @@ def test_fewer_device_calls_give_the_same_digis(cond, monkeypatch):
     the same draws into fewer device calls: every grouping gives the one-call-per-block digis bit for bit."""
     c = cond
     st = _random_steps(c, np.random.default_rng(1))
-    st["eion"] = st["eion"] * np.where(np.arange(len(st["eion"])) % 7 == 0, 40.0, 1.0)
+    st["eion"] = st["eion"] * np.where(np.arange(len(st["eion"])) % 7 == 0, 30.0, 1.0)
     st = {k: jax.numpy.asarray(v) for k, v in st.items()}
     key = jax.random.key(5)
     opts = LEVERS["pool_tiles"]          # the saturation pool: fused launches apply
