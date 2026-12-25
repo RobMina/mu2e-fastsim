@@ -233,9 +233,9 @@ def test_envelope_exit_through_the_end_face_is_the_recording_plane_crossing(dtyp
     assert a.env_ok is None
 
 
-# Per PR: the small case in float64 (128 lanes in one bucket, so two compiles, with and without the record; a 6 m path
-# limit, still past the plane 2.7 m downstream). The full case (600 lanes, buckets 1024 down to 64: ten compiles; 30 m)
-# took 190-600 s on a CI runner. The full case and float32 run nightly.
+# Per PR: the small case in float64 (256 lanes, enough for the 5 % late-exit bound, in one bucket, so two compiles, with
+# and without the record; a 6 m path limit, still past the plane 2.7 m downstream). The full case (600 lanes, buckets
+# 1024 down to 64: ten compiles; 30 m) took 190-600 s on a CI runner. The full case and float32 run nightly.
 @pytest.mark.pr_params("small-float64")
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize("case", ["small", "full"])
@@ -244,7 +244,7 @@ def test_envelope_record_of_foil_births_leaves_the_transport_unchanged(dtype, ca
     # envelope surface (radius or end faces), before the plane in time and energy; stopped electrons have none
     rng = np.random.default_rng(22)
     g = _geom(foil_z=tuple(5800.0 + 22.0 * np.arange(5)), ipa=(300.0, 0.5, 6000.0, 7000.0), ring=9.525)
-    n, s_max, bucket = (128, 6000.0, 128) if case == "small" else (600, 30000.0, 64)
+    n, s_max, bucket = (256, 6000.0, 256) if case == "small" else (600, 30000.0, 64)
     k = rng.integers(0, 5, n)
     r = np.sqrt(rng.uniform(21.5 ** 2, 75.0 ** 2, n))
     ph = rng.uniform(0, 2 * np.pi, n)
