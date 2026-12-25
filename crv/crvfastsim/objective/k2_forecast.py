@@ -187,9 +187,26 @@ def crossings(p, d, geom, margin_mm, sectors=TOP_SECTORS):
     return np.concatenate(L).astype(np.int64), np.concatenate(B).astype(np.int64)
 
 
-def feb_of_channel(geom):
-    """FEB label per channel (approximation: 64 channels = one module end, two layers): (body, end, layer // 2)."""
-    ch = np.arange(4 * geom.nbars)
+def feb_of_channel(geom, roc=None, feb=None):
+    """FEB label per channel (the per-FEB SiPM laws). With ``roc`` and ``feb`` per channel (Offline's CRVOrdinal map,
+    the one reco applies: ``crv_conditions`` columns roc/feb from ``extracted_v04.txt``, user decision 2026-12-21)
+    the label is the index of the channel's (roc, feb) in sorted order, and channels without a map entry (absent
+    SiPMs; roc or feb < 0) get -1. Without them, the approximation of the synthetic layouts: 64 channels = one module
+    end, two layers, (body, end, layer // 2)."""
+    nch = 4 * geom.nbars
+    if roc is not None or feb is not None:
+        if roc is None or feb is None:
+            raise ValueError("give both roc and feb")
+        roc, feb = (np.asarray(x, np.int64)[:nch] for x in (roc, feb))
+        if len(roc) != nch or len(feb) != nch:
+            raise ValueError(f"roc and feb need one entry per channel ({nch})")
+        ok = (roc >= 0) & (feb >= 0)
+        out = np.full(nch, -1, np.int64)
+        if ok.any():
+            _, inv = np.unique(np.stack([roc[ok], feb[ok]], 1), axis=0, return_inverse=True)
+            out[ok] = inv.ravel()
+        return out
+    ch = np.arange(nch)
     bar, sipm = ch // 4, ch % 4
     key = np.stack([geom.sector[bar], geom.module[bar], sipm % 2, geom.layer[bar] // 2], 1)
     _, inv = np.unique(key, axis=0, return_inverse=True)
@@ -1081,7 +1098,7 @@ def smear_functions(p, d, t0, geom, centre_s, beta, fwd, p_mu, dedx, chunk_steps
 
 def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, dtype="float64",
                    chunk_steps=1024, alignment_theta=None, sector_filter=TOP_SECTORS, smear=None, pad=True,
-                   log=print):
+                   feb_map=None, log=print):
     """Cosmic information of a set of lines: dict with the dense global block ``H_gg``, the channel-block couplings
     ``H_gb`` [n_ch, P, 3] and ``H_bb`` [n_ch, 3, 3] for the channel's (e, o, B_bd) (B_bd couples only with cosmic bias
     offsets, through the overvoltage terms), the channel list, the cross-channel ``H_cc`` (smearing), the
@@ -1097,7 +1114,9 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
     channels). ``smear.edge_model`` "mixture": the partly-inside strips are row groups with the information of the
     offset mixture over each strip (``smeared_mixture_information``); ``n_rows`` then counts their (group, SiPM)
     entries with the averaged rows. ``pad``: pad every
-    chunk of a sector to one shape (``ChordForward``), one compile per sector; off, each new chunk shape compiles."""
+    chunk of a sector to one shape (``ChordForward``), one compile per sector; off, each new chunk shape compiles.
+    ``feb_map`` (roc, feb) per channel (the CRVOrdinal map, :func:`feb_of_channel`); None = the synthetic
+    approximation."""
     import jax
     import jax.numpy as jnp
     from hepsimlib.likelihood.censored import CrossingPrediction, Selection, censored_information
@@ -1111,9 +1130,10 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
     secname = np.array(names)[geom.sector[bar]]
     sec_idx = np.array([TOP_SECTORS.index(s) for s in secname])
     body = body_of_bar(geom)[bar]
-    feb_all = feb_of_channel(geom)
+    feb_all = feb_of_channel(geom, *(feb_map if feb_map is not None else (None, None)))
     top = np.isin(geom.sector, [names.index(s_) for s_ in TOP_SECTORS if s_ in names])
     febs = np.unique(feb_all[(4 * np.flatnonzero(top)[:, None] + np.arange(4)).ravel()])  # same for every shard
+    febs = febs[febs >= 0]                       # absent SiPMs have no map entry
     gnames = global_names(febs)
     P = len(gnames)
     gi = {n: i for i, n in enumerate(gnames)}
@@ -1498,6 +1518,8 @@ def combine(partials, nom, *, alignment=None, log=print):
         Hb_bb[ci] = Iscan[:5, :5]
         Hb_bb[ci, 0, 0] += Hbb[ci, 2, 2]
         f = int(feb_all[c])
+        if f < 0:
+            raise ValueError(f"channel {c} has rows but no FEB in the channel map")
         cols = [gi[f"feb{f}.{law}"] for law in FEB_LAW]
         Hb_gb[ci, cols, :] = Iscan[5:, :5]
         H[np.ix_(cols, cols)] += Iscan[5:, 5:]
@@ -1858,6 +1880,9 @@ def main(argv=None):
     a.add_argument("--mix-draws", type=int, default=32, help="Monte Carlo outcomes per strip group (mixture)")
     a.add_argument("--mix-seed", type=int, default=0)
     a.add_argument("--no-pad", action="store_true", help="compile each chunk shape (default: one shape per sector)")
+    a.add_argument("--conditions", default=None,
+                   help="conditions CSV (crv_conditions, built with --ordinal) whose roc/feb columns label the FEBs; "
+                        "default: the synthetic approximation")
     c = sub.add_parser("combine", help="add shards, the scan and the alignment block; write the report (JSON)")
     c.add_argument("out")
     c.add_argument("partials", nargs="+")
@@ -1885,9 +1910,14 @@ def main(argv=None):
             smear = Smear(args.position_sigma_mm, n_sigma=args.smear_n_sigma, across_cells=args.smear_across_cells,
                           along_step=args.smear_along_step, edge_sigma_mm=args.edge_sigma_mm,
                           edge_model=args.edge_model, mix_draws=args.mix_draws, mix_seed=args.mix_seed)
+        feb_map = None
+        if args.conditions:
+            from .crv_conditions import load_csv
+            cond = load_csv(args.conditions)
+            feb_map = (cond["roc"], cond["feb"])
         pt = cosmic_partial(lines, geom, chain.response, chain.sipm, tables, pmap, nom,
                             detector_z0_mm=args.detector_z0_mm, dtype=args.dtype, chunk_steps=args.chunk_steps,
-                            smear=smear, pad=not args.no_pad)
+                            smear=smear, pad=not args.no_pad, feb_map=feb_map)
         np.savez(args.out, names=np.array(pt["names"]), febs=np.array(pt["febs"]), H_gg=pt["H_gg"],
                  channels=pt["channels"], H_gb=pt["H_gb"], H_bb=pt["H_bb"], n_rows=pt["n_rows"],
                  n_crossings=pt["n_crossings"], n_lines=pt["n_lines"],

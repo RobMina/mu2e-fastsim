@@ -118,3 +118,62 @@ def test_missing_column_reaches_the_rows(tmp_path):
     np.savetxt(tmp_path / "old.csv", a, delimiter=",", fmt="%.6g")
     np.testing.assert_array_equal(cc.load_csv(tmp_path / "old.csv")["missing"], 0)
     np.testing.assert_array_equal(co._load_conditions(tmp_path / "old.csv", 5)[1], [False, False, True, False, True])
+
+
+# ------------------------------------------------------------------------------------------------ CRVOrdinal map
+ORDINAL = """Channel\tROC\tFEB\tFEBchannel
+0\t1\t1\t0
+1\t1\t3\t0
+2\t1\t1\t1
+4\t2\t5\t7
+"""
+
+
+def test_parse_ordinal_and_build_with_the_map():
+    m = cc.parse_ordinal(ORDINAL)
+    np.testing.assert_array_equal(m, [[0, 1, 1, 0], [1, 1, 3, 0], [2, 1, 1, 1], [4, 2, 5, 7]])
+    c = cc.build(cc.parse_tables(TEXT), nchan=5, ordinal=m)
+    np.testing.assert_array_equal(c["roc"], [1, 1, 1, -1, 2])
+    np.testing.assert_array_equal(c["feb"], [1, 3, 1, -1, 5])
+    np.testing.assert_array_equal(c["febch"], [0, 0, 1, -1, 7])
+    np.testing.assert_array_equal(c["missing"], [0, 0, 1, 2 | 4, 3])    # bit 2: not in the map
+
+
+@pytest.mark.parametrize("text, match", [
+    ("Chan ROC FEB FEBchannel\n0 1 1 0\n", "header"),
+    ("Channel ROC FEB FEBchannel\n0 1 1\n", "4 columns"),
+    ("Channel ROC FEB FEBchannel\n0 1 1 0\n0 1 1 1\n", "duplicate channel"),
+    ("Channel ROC FEB FEBchannel\n0 1 1 0\n1 1 1 0\n", "duplicate \\(roc"),
+])
+def test_parse_ordinal_errors(text, match):
+    with pytest.raises(ValueError, match=match):
+        cc.parse_ordinal(text)
+
+
+def test_ordinal_outside_the_geometry():
+    with pytest.raises(ValueError, match="outside"):
+        cc.build({}, nchan=3, ordinal=cc.parse_ordinal(ORDINAL))
+
+
+def test_cli_with_the_ordinal_map(tmp_path, capsys):
+    (tmp_path / "t.txt").write_text(TEXT)
+    (tmp_path / "map.txt").write_text(ORDINAL)
+    out = tmp_path / "c.csv"
+    cc.main([str(tmp_path / "t.txt"), "--nchan", "5", "--ordinal", str(tmp_path / "map.txt"), "--out", str(out)])
+    c = cc.load_csv(out)
+    np.testing.assert_array_equal(c["feb"], [1, 3, 1, -1, 5])
+    assert "not in the channel map 1" in capsys.readouterr().out
+
+
+def test_feb_labels_from_the_map():
+    from types import SimpleNamespace
+    from crvfastsim.objective.k2_forecast import feb_of_channel
+    geom = SimpleNamespace(nbars=2)
+    c = cc.build({}, nchan=8, ordinal=cc.parse_ordinal(ORDINAL + "5\t1\t3\t1\n6\t2\t5\t6\n"))
+    lab = feb_of_channel(geom, c["roc"], c["feb"])
+    # (1,1) -> 0, (1,3) -> 1, (2,5) -> 2; unmapped channels -1
+    np.testing.assert_array_equal(lab, [0, 1, 0, -1, 2, 1, 2, -1])
+    with pytest.raises(ValueError):
+        feb_of_channel(geom, c["roc"], None)
+    with pytest.raises(ValueError):
+        feb_of_channel(geom, c["roc"][:5], c["feb"][:5])
