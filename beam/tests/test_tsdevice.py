@@ -457,6 +457,42 @@ def test_field_reuse_changes_no_particle(monkeypatch, dtype, pool):
     _agree_to_rounding(new, ref, dtype)
 
 
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_unrolled_threefry_changes_no_particle(dtype):
+    """TSDEV_THREEFRY_UNROLL: the unrolled threefry lowering on XLA:CPU draws the same numbers as JAX's rolled one, so
+    the TS run (slab: Urban Gamma/Poisson draws; non-uniform field with a coverage edge) is that of the rolled run, to
+    XLA's rounding in the other fusion (_agree_to_rounding); the suite's own lowering is put back after."""
+    if jax.default_backend() != "cpu":
+        pytest.skip("the switch is for XLA:CPU")
+    if not dev.unrolled_threefry(False):
+        pytest.skip("this JAX has no threefry lowering rules")
+
+    def lowered():
+        return jax.jit(lambda k: jax.random.bits(k, (8,), jnp.uint32)).lower(jax.random.PRNGKey(0)).as_text()
+
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.1)
+    rng = np.random.default_rng(11)
+    n = 128
+    p = rng.normal(0, 15, (n, 3)) + np.array([0, 0, 80.0])
+    x = np.tile([-100.0, 0, 0], (n, 1))
+    runs = {}
+    try:
+        for unrolled in (False, True):
+            assert dev.unrolled_threefry(unrolled)
+            jax.clear_caches()
+            assert ("stablehlo.while" in lowered()) != unrolled   # the switch took effect
+            with dev.precision_scope(dtype):
+                chunk = dev.make_ts_chunk(Bumpy(), Tube(slab=5.0), settings, chunk=16)
+                runs[unrolled] = _host(dev.transport_ts(chunk, Tube(slab=5.0), x, p, np.zeros(n), np.full(n, 13),
+                                                        jax.random.PRNGKey(0), min_bucket=64))
+    finally:
+        dev.unrolled_threefry(dev.THREEFRY_UNROLL)   # the suite's own setting (TSDEV_THREEFRY_UNROLL)
+        jax.clear_caches()
+    ref, new = runs[False], runs[True]
+    assert np.any(np.asarray(ref.fate) == dev.FIELD_MISSING) and np.any(np.asarray(ref.mpath) > 0)
+    _agree_to_rounding(new, ref, dtype)
+
+
 @pytest.mark.slow   # four layouts: ~240 s each dtype on a runner (TSDEV_VACUUM_FIRST is opt-in)
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_vacuum_first_changes_no_particle(monkeypatch, dtype):

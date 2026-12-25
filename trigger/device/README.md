@@ -709,9 +709,16 @@ floor is `TRIGGER_DEVICE_HMIN` (default 64, as `hits.pack_events`).
 
 `run.py decide` batches the same way (`--order hits`, the default; `--order input` keeps the dumps' order).
 
-On a CPU backend (one core per process, as a grid slot) `run.py decide` uses small batches and the compact cluster path
-by default (`run.CPU_BATCHING`: batch 16, hit-axis floor 32, compact on; override with `decide --batch`, `--hmin`,
-`--no-compact`). The bench's default blocks are tiered on every backend (`TRIGGER_DEVICE_BLOCKS`, see `bench.py`), which
+On a CPU backend (one core per process, as a grid slot) `run.py decide` uses tiered blocks (`run.tiered_batches`,
+hit-axis floor 32, `--hit-budget` padded hits per block, default 2^18) with the one-call path by default
+(`run.CPU_BATCHING`, `run.decide_layout`), with `--kalfit` and `--approx x64=paths` too; the compact path stays
+available as an opt-in: `decide --compact` (fixed blocks of `--batch`, default 16), or fixed blocks asked for by
+`--blocks fixed`, an explicit `--batch` or `--order input` (compact on unless `--no-compact`). Tiered blocks need a
+power-of-two `--hmin`. In float64 the compact path can exhaust
+the process's memory-map count while it compiles (about 120 executables, each mapped into memory; `vm.max_map_count` is
+commonly 65,530), and float32 comes within 2 % of that count; tiered blocks compile one executable per hit tier. On a
+GPU `decide` keeps fixed blocks of 512 with the one-call path (`--blocks tiered` asks for tiered blocks there). The
+bench's default blocks are tiered on every backend (`TRIGGER_DEVICE_BLOCKS`, see `bench.py`), which
 run the one-call path, so on a CPU the bench uses batch 16 and the compact path only without tiered blocks:
 `TRIGGER_DEVICE_BLOCKS=fixed`, `TRIGGER_DEVICE_ORDER=input` or `TRIGGER_DEVICE_COMPACT=1` (one CPU core, float32:
 tiered one-call 713.1 events/s against fixed compact 388.6, the same decisions on 3 x 13,000 events;
