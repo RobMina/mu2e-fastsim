@@ -459,7 +459,7 @@ def test_bench_hooks(monkeypatch, toy, dtype, fdt, idt):
     assert seen == [20261107, 2]
 
 
-def test_the_w1_level_reaches_only_the_tslib_entry(tmp_path):
+def test_the_w1_level_reaches_only_the_tslib_entry(tmp_path, capsys):
     """ts_transport_library=library sets the tslib bench entry's argument; the default and the presets set nothing
     of it; the tsdevice CLI has no such option and refuses the level."""
     a = BA.W1.get("ts_transport_library")
@@ -472,3 +472,58 @@ def test_the_w1_level_reaches_only_the_tslib_entry(tmp_path):
             "--ds-geom", "d", "--ds-map", "dm", "--out", str(tmp_path / "o.npz")]
     with pytest.raises(SystemExit):
         TD.main(base + ["--approx", "ts_transport_library=library"])
+    assert "ts_library" in capsys.readouterr().err
+
+
+def test_nearest_occupied_cell_of_the_same_species():
+    """Level 2 borrows the nearest occupied |p| bin of the query's species (the lower on a tie), never another
+    species' and never the whole species' donors; a species without donors gets -1."""
+    count = np.array([0, 3, 0, 0, 2,   0, 0, 0, 0, 0,   5, 0, 0, 0, 0])
+    np.testing.assert_array_equal(TL.nearest_occupied(count, 5),
+                                  [1, 1, 1, 4, 4, -1, -1, -1, -1, -1, 10, 10, 10, 10, 10])
+
+
+@pytest.mark.parametrize("dtype", (None,) + DTYPES)
+def test_level_2_draws_from_the_nearest_momentum_bin(dtype):
+    """A mu- query in an empty |p| bin takes a donor of the occupied mu- bin nearest in |p| (here the 150 MeV/c
+    donor, not the 25 MeV/c one), on the host and the device alike."""
+    rec = _hand_records()
+    n = len(rec["fate"])
+    lo = {k: v[:1] for k, v in rec.items()}
+    hi = {k: v[:1].copy() for k, v in rec.items()}
+    hi["p0"] = rec["p0"][:1] * (150.0 / np.linalg.norm(rec["p0"][0]))
+    lo["p0"] = rec["p0"][:1] * (25.0 / np.linalg.norm(rec["p0"][0]))
+    both = TL.concat([lo, hi, {k: v[1:n] for k, v in rec.items()}])
+    tab = TL.build(both, "hand", storage=np.float64)
+    e = np.asarray(tab["p_edges"])
+    nb = len(e) - 1
+    mu = TL.species(np, np.array([13]))[0]
+    assert (np.flatnonzero(np.asarray(tab["count"])[mu * nb + np.arange(nb)] > 0) == [0, nb - 1]).all()
+    x, p, t, pdg = _hand_queries()
+    q = np.array([0])
+    pd = p[q] / np.linalg.norm(p[q], axis=1)[:, None] * 130.0
+    assert 0 < TL._bins(e, np.array([130.0]))[0] < nb - 1          # an empty mu- bin, nearer the 150 MeV/c donor
+    us, life = np.full((1, 2), 0.5), np.ones(1)
+    out = TL.sample_numpy_uniforms(tab, us, life, x[q], pd, t[q], pdg[q]) if dtype is None else \
+        _dev(tab, dtype, us, life, x[q], pd, t[q], pdg[q])
+    assert out["level"][0] == 2 and out["donor"][0] == 1
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_pick_uniforms_are_per_query(dtype):
+    """The donor-pick uniforms come from each query's own key: a query's do not change with the call size."""
+    k = jax.random.PRNGKey(3)
+    all_ = np.asarray(TL.pick_uniforms(k, 600, np.dtype(dtype)))
+    np.testing.assert_array_equal(np.asarray(TL.pick_uniforms(k, 50, np.dtype(dtype))), all_[:50])
+    assert all_.shape == (600, 2) and (all_ >= 0).all() and (all_ < 1).all()
+
+
+def test_build_refuses_records_of_the_same_draws(tmp_path):
+    """Two records files of the same seed, references, n and frac hold the same draws: build refuses them."""
+    meta = dict(identity="hand", dtype="float64", seed=5, references=["r.npz"], n=3, frac=0.1, settings={})
+    paths = []
+    for i in range(2):
+        paths.append(str(tmp_path / f"r{i}.npz"))
+        TL.save_records(paths[-1], _hand_records(), meta)
+    with pytest.raises(SystemExit, match="same draws"):
+        TL.main(["build", "--records", *paths, "--out", str(tmp_path / "lib")])
