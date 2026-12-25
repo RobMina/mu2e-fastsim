@@ -436,6 +436,54 @@ def test_helix_fit_recovers_parameters():
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_helix_lstep_coarser_scan_recovers_the_stock_fit(precision, monkeypatch):
+    """Approximation helix_lstep (helix.LSTEP): the phi-z scan in 2 or 4 x fitFZStepLambda has half or a quarter of the
+    rows; on clean helices whose lambda lies between grid points of every level the line fit after the scan gives the
+    stock level's helix (the same selected hits, lambda and fz0 to rounding), for both helicities and under jit."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import approx, helix
+    monkeypatch.setattr(helix, "LSTEP", helix.LSTEP)
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        ft = jnp.float64 if precision == "float64" else jnp.float32
+        rtol = 1e-9 if precision == "float64" else 2e-4
+        s = {"maxrpull": 5.0, "maxdr": 100.0, "maxchisq": 25.0, "cradres": 20.0, "cperpres": 12.0, "minnsh": 10,
+             "lmin": 30.0, "lmax": 1000.0, "lstep": 10.0, "minR": 100.0, "maxR": 600.0, "minCR": 100.0,
+             "maxCR": 700.0, "minabsl": 10.0, "maxabsl": 700.0, "helicities": (-1, 1)}
+        assert len(np.arange(30.0, 1000.0 + 5.0, 10.0)) == 98
+        for R, lam, cx, cy, fz0 in ((250.0, 183.0, 120.0, -60.0, 0.4), (300.0, -347.0, -80.0, 40.0, -1.2),
+                                    (220.0, 515.0, 30.0, 90.0, 2.5)):
+            z = np.linspace(-1400, 1400, 40)
+            ph = fz0 + z / lam
+            n = len(z)
+            hit = {"x": jnp.asarray(cx + R * np.cos(ph), ft), "y": jnp.asarray(cy + R * np.sin(ph), ft),
+                   "z": jnp.asarray(z, ft), "udx": jnp.ones(n, ft), "udy": jnp.zeros(n, ft),
+                   "uvar": jnp.full(n, 900.0, ft), "vvar": jnp.full(n, 2.0, ft), "uface": jnp.arange(n),
+                   "nsh": jnp.ones(n, int)}
+            got = {}
+            for level in ("stock", "x2", "x4"):
+                approx.apply(helix_lstep=level)       # read when _phiz is traced: a new jit per level
+                fit = jax.jit(lambda h: helix._phiz(h, s, float(np.sign(lam)), h["z"],
+                                                    helix._circle(h, jnp.ones(n, bool), s)))
+                got[level] = jax.device_get(fit(hit))
+                assert helix.LSTEP == approx.LSTEPS[level]
+            ref = got["stock"]
+            assert bool(ref["ok"]) and float(ref["lambda"]) == pytest.approx(lam, rel=10 * rtol + 1e-6)
+            for level in ("x2", "x4"):
+                f = got[level]
+                assert bool(f["ok"]) and float(f["nsh"]) == float(ref["nsh"]) == n, (level, lam)
+                assert float(f["lambda"]) == pytest.approx(float(ref["lambda"]), rel=rtol), (level, lam)
+                assert float(f["R"]) == pytest.approx(float(ref["R"]), rel=rtol), (level, lam)
+                assert float(f["chi2zphi"]) <= float(ref["chi2zphi"]) + 1e-3, (level, lam)
+                assert np.asarray(f["lambda"]).dtype == np.dtype(ft)
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+        approx.apply(helix_lstep="stock")
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_helix_lambda_coherence_matches_the_complex_form(precision):
     """helix._coherence (the lambda scan in real arithmetic) against the complex form it replaces,
     |sum wz exp(i ph0)| and the angle of the sum: the same best lambda row for every cluster and the same phase to
