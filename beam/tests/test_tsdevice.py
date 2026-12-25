@@ -168,6 +168,87 @@ def test_vacuum_turn_cap_levels():
     assert np.max(steps["long"]) < np.min(steps["fixed"])
 
 
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_material_step_levels(dtype):
+    """ts_material_step: the material cap binds only in material, so in the vacuum tube the coarse level (1 mm)
+    gives the fine level's (0.25 mm) transport exactly. In an aluminium slab both levels range every muon out
+    (a rare decay in flight is allowed), the coarse one in fewer steps on average, and the mean stopping depth agrees within
+    4 sigma plus 2 % of the depth (the bound is set here, before any run: a 1 mm cap on a ~14 mm range)."""
+    n = 200
+    rng = np.random.default_rng(9)
+    pz = rng.uniform(60.0, 90.0, n)                  # muon ranges ~5-25 mm of aluminium
+    out = {}
+    with dev.precision_scope(dtype):
+        x = np.tile([-100.0, 0, 0], (n, 1))
+        p = np.stack([np.zeros(n), np.zeros(n), pz], 1)
+        for geom_name, geom in (("vacuum", Tube()), ("slab", Tube(slab=40.0))):
+            for level, cap in (("fine", 0.25), ("coarse", 1.0)):
+                chunk = dev.make_ts_chunk(Zero(), geom, dev.Settings(step_mm=7.0, material_step_mm=cap), chunk=64)
+                out[geom_name, level] = dev.transport_ts(chunk, geom, x, p, np.zeros(n), np.full(n, 13),
+                                                         jax.random.PRNGKey(12), min_bucket=256)
+    for f in dev.TSState._fields:
+        if f != "hist":
+            np.testing.assert_array_equal(np.asarray(getattr(out["vacuum", "coarse"], f)),
+                                          np.asarray(getattr(out["vacuum", "fine"], f)), err_msg=f)
+    depth, steps = {}, {}
+    for level in ("fine", "coarse"):
+        o = out["slab", level]
+        fate = np.asarray(o.fate)
+        rangeout = fate == dev.RANGEOUT
+        assert np.all(rangeout | (fate == dev.MU_DECAY)) and rangeout.sum() >= n - 5, level
+        assert not np.any(fate == dev.UNCONVERGED)
+        depth[level] = np.asarray(o.x, np.float64)[rangeout, 2] - 40.0
+        steps[level] = np.asarray(o.steps)[rangeout].mean()
+    assert steps["coarse"] < steps["fine"], steps     # the 5 % loss cap sets the range-out tail at both levels
+    d, c = depth["fine"], depth["coarse"]
+    sigma = np.hypot(d.std() / np.sqrt(len(d)), c.std() / np.sqrt(len(c)))
+    assert abs(c.mean() - d.mean()) < 4 * sigma + 0.02 * d.mean(), (d.mean(), c.mean(), sigma)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_eloss_dtype_keyword(monkeypatch, dtype):
+    """ts_eloss_dtype: make_ts_chunk(eloss_dtype=) sets the energy-loss sampling dtype and overrides ELOSS_DTYPE
+    (TSDEV_ELOSS_DTYPE). Read from the traced sampler and the lowered chunk (an equal program gives an equal
+    transport, bit for bit): in a float64 chain eloss_dtype="float32" samples in float32 and lowers to the
+    TSDEV_ELOSS_DTYPE=float32 program, eloss_dtype="default" samples in float64 under TSDEV_ELOSS_DTYPE=float32 and
+    lowers to the default program, and the float32 program differs from the default; in a float32 chain the float32
+    level lowers to the chain level's program. The transport statistics of the float32 level: the nightly
+    test_float32_eloss_option."""
+    n = 64
+    seen = []
+    sample = dev.eloss_jax._sample
+
+    def recording(key, c, p, *a, **k):
+        seen[-1].add(jnp.result_type(p))
+        return sample(key, c, p, *a, **k)
+
+    monkeypatch.setattr(dev.eloss_jax, "_sample", recording)
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.5)
+    cases = (("float32", "default"), ("default", "float32"), (None, "float32"), (None, "default"))
+    text = {}
+    with dev.precision_scope(dtype):
+        geom = Tube(slab=10.0)
+        key = jax.random.PRNGKey(7)
+        st = dev.ts_initial(np.tile([-100.0, 0, 0], (n, 1)), np.tile([0.0, 0, 70.0], (n, 1)), np.zeros(n),
+                            np.full(n, 13), len(geom.names), key)
+        for kw, env in cases:
+            seen.append(set())
+            monkeypatch.setattr(dev, "ELOSS_DTYPE", env)
+            chunk = dev.make_ts_chunk(Zero(), geom, settings, chunk=16, eloss_dtype=kw)
+            monkeypatch.setattr(dev, "ELOSS_DTYPE", "default")     # a change after the build does not reach it
+            text[kw, env] = jax.jit(chunk).lower(key, st).as_text()
+        with pytest.raises(ValueError, match="TSDEV_ELOSS_DTYPE"):
+            dev.make_ts_chunk(Zero(), geom, settings, chunk=16, eloss_dtype="float16")
+    fd, f32 = jnp.dtype(dtype), jnp.dtype("float32")
+    assert seen == [{f32}, {fd}, {f32}, {fd}]
+    assert text["float32", "default"] == text[None, "float32"]
+    assert text["default", "float32"] == text[None, "default"]
+    if dtype == "float64":
+        assert text["float32", "default"] != text[None, "default"]
+    else:
+        assert text["float32", "default"] == text[None, "default"]
+
+
 @pytest.mark.slow
 def test_full_gather_bucket_defers_lanes(monkeypatch):
     """With a small shrink bucket, over-cap lanes beyond it wait a step; every lane still ranges out."""

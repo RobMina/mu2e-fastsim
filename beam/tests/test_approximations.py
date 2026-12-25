@@ -344,10 +344,65 @@ def test_tsdevice_vacuum_step_level_reaches_the_settings(monkeypatch, tmp_path):
             dev.main(base + extra)
     assert seen == [(20.0, 0.1), (20.0, 0.1), (20.0, 0.0), (0.0, 0.1), (20.0, 0.0), (0.0, 0.1)]
     assert ds_seen == [5.0, 5.0, 5.0, 5.0, 10.0, 5.0]     # ds_step: the W1 chain keeps 5 mm at the default level
-    assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0, "ds": 10.0, "ds_long": 20.0}
+    assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0, "material_step": 1.0,
+                                                     "eloss_dtype": "float32", "ds": 10.0, "ds_long": 20.0}
     assert BA.W1.select("fidelity").apply_kwargs({}) == {"arm": "stock-ds", "vacuum_step": 0.0, "ds": 5.0,
                                                          "ds_long": 0.0}
     assert BA.W1.select("default").apply_kwargs({}) == {}
+
+
+def test_ts_material_step_and_eloss_dtype_levels_reach_the_chain(monkeypatch, tmp_path):
+    """ts_material_step and ts_eloss_dtype: each level reaches the chain the tsdevice CLI builds (the material cap in
+    Settings, the sampling dtype as load_chain's eloss_dtype), the record says the level that ran (a float32 chain
+    samples in float32 at either level, so it records chain; TSDEV_ELOSS_DTYPE=float32 records float32), and both
+    are keywords of the tsdevice bench entry but not of the library entry (tslib.bench_chain refuses TS levels)."""
+    pytest.importorskip("jax")
+    import inspect
+    from beamfastsim import tsdevice as dev, tslib
+    n = 2
+    ref = dict(id=np.arange(n), shard=np.zeros(n), pdg=np.full(n, 13), batch=np.zeros(n), x=np.zeros((n, 3)),
+               p=np.ones((n, 3)), t=np.zeros(n))
+    seen, records = [], []
+
+    def load_chain(*a, **k):
+        st = a[7] if len(a) > 7 else k["settings"]
+        seen.append((st.material_step_mm, k["eloss_dtype"]))
+        raise Reached
+
+    from_args = A.from_args
+
+    def recording(*a, **k):
+        sel = from_args(*a, **k)
+        records.append(sel)
+        return sel
+    monkeypatch.setattr(dev, "load_chain", load_chain)
+    monkeypatch.setattr(dev, "load_references", lambda refs, limit: ref)
+    monkeypatch.setattr(A, "from_args", recording)
+    base = ["--reference", "r", "--gdml", "g", "--field-config", "f", "--offline-root", "o", "--maps", "m",
+            "--ds-geom", "d", "--ds-map", "dm", "--out", str(tmp_path / "o.npz")]
+    runs = [([], "default"), (["--approx", "ts_material_step=coarse"], "default"),
+            (["--approx", "ts_eloss_dtype=float32"], "default"), (["--approx-preset", "fast"], "default"),
+            (["--approx-preset", "fidelity"], "default"), (["--material-step", "0.5"], "default"),
+            (["--approx", "ts_eloss_dtype=float32", "--dtype", "float32"], "default"), ([], "float32")]
+    for extra, env in runs:
+        monkeypatch.setattr(dev, "ELOSS_DTYPE", env)
+        with pytest.raises(Reached):
+            dev.main(base + extra)
+    assert seen == [(0.25, "default"), (1.0, "default"), (0.25, "float32"), (1.0, "float32"), (0.25, "default"),
+                    (0.5, "default"), (0.25, "float32"), (0.25, "float32")]
+    levels = [(r.effective_levels()["ts_material_step"], r.effective_levels()["ts_eloss_dtype"]) for r in records]
+    assert levels == [("fine", "chain"), ("coarse", "chain"), ("fine", "float32"), ("coarse", "float32"),
+                      ("fine", "chain"), ("coarse", "chain"), ("fine", "chain"), ("fine", "float32")]
+    with pytest.raises(SystemExit):        # an explicit option that contradicts the selected level is refused
+        dev.main(base + ["--approx", "ts_material_step=coarse", "--material-step", "0.5"])
+    for name, key in (("ts_material_step", "material_step"), ("ts_eloss_dtype", "eloss_dtype")):
+        a = BA.W1.get(name)
+        assert a.default == a.fidelity and a.fast != a.default and a.default not in a.sets
+        assert key in inspect.signature(dev.bench_chain).parameters
+        assert key not in inspect.signature(tslib.bench_chain).parameters
+    assert BA.W1.get("ts_material_step").sets == {"coarse": {"material_step": 1.0}}
+    assert BA.W1.get("ts_eloss_dtype").sets == {"float32": {"eloss_dtype": "float32"}}
+    assert dev.Settings().material_step_mm == 0.25
 
 
 def test_records_are_json_and_list_the_fixed_approximations():
