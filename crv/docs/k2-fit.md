@@ -69,7 +69,28 @@ python -m crvfastsim.objective.k2_fit fit LINES.npz ROWS.npz COUNTERS out.json -
 - the gauges and the degenerate T1 combination;
 - `@pytest.mark.slow`: the K7 closure through the forward on the synthetic layer.
 
-## Not yet in
+## Track-position marginal (`k2_marginal`, D2 option i)
 
-The per-line track-offset marginal (D2, option i): one 2D offset grid per line, shared by all its crossings, with
-Gaussian weights and exact chord rows. It adds to this module.
+With `--position-sigma-mm S > 0`, the fit and the closure integrate each line's likelihood over its offset
+(δx, δz) at the CRV. The prior is N(0, S²) per coordinate, and one grid per line is shared by all its crossings.
+The rows must come from `crv_observations rows --neighbours n`, so that the neighbour bars are observed too; take
+n of about S × n_sigma / bar width.
+
+- **Grid:** the cells of each coordinate have their edges at every bar face read on it, shifted by the chord's
+  half-extent: T1 reads δx, EX and T2 read δz. A fully-inside cell takes its centre with its exact Gaussian mass; a
+  strip takes Gauss-Legendre points. The 2D product grid is pruned on the 1D posteriors.
+- **Rows:** at each node of its own across coordinate, a row is the exact chord of the forward, clipped to the bar's
+  faces. The other coordinate moves the line along the bar and enters at first order.
+- **Unlit bars:** a bar the moved line misses is silent, or carries a pulse with probability `--p-accidental`.
+- **Fit:** Fisher scoring uses the posterior-averaged row information. The covariance is the Louis information (the
+  averaged information minus the per-line posterior covariance of the node scores).
+
+The cost per outer pass is one forward chord per (line, node, bar lit). It is reported in the log as
+`marginal plan: N nodes, M chord jobs`.
+
+Tests: `crv/tests/test_k2_marginal.py`:
+- chord clipping; the grid weights and jobs;
+- the gradient against finite differences;
+- the σ → 0 limit equals the exact-chord likelihood;
+- closure with a fake job forward in float32 and float64;
+- slow: the closure through the real forward.

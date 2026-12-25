@@ -64,7 +64,8 @@ is the reference for the CRT runs, and the fit with the 304 conditions gives the
 of the fitted values (K1 settlement).
 
 **Track position.** This module fits exact chords (the tracker line as known). The per-line offset marginal (user
-decision 2026-12-25, D2 option i) adds to it.
+decision 2026-12-25, D2 option i) is ``k2_marginal``. It uses the same rows, forward, outer loop and held directions,
+and is selected in the CLI with ``--position-sigma-mm``.
 
 Outputs contain detector data: keep them private (no raw KPP numbers in public repos).
 """
@@ -178,91 +179,172 @@ def reflected_fraction(geom, cfg, tables, nom, ch, xloc, atten_ratio):
     return back / (direct + back)
 
 
+def clip_chords(loc, half_w, half_l):
+    """Chord inputs [n, N_LOCAL] (JAX) clipped to the bar's side and end faces (|width| <= half_w, |length| <=
+    half_l in the bar frame): the part of the broad-face-to-broad-face chord inside the bar, with the times
+    interpolated and the length scaled. A chord fully inside is unchanged; one fully outside gets length 0."""
+    import jax.numpy as jnp
+    a, b = loc[:, 0:3], loc[:, 3:6]
+    dv = b - a
+    big = 1e30
+
+    def interval(a_, d_, h):
+        moving = jnp.abs(d_) > 1e-12
+        sd = jnp.where(moving, d_, 1.0)
+        s1, s2 = (-h - a_) / sd, (h - a_) / sd
+        inside = jnp.abs(a_) <= h
+        lo = jnp.where(moving, jnp.minimum(s1, s2), jnp.where(inside, -big, big))
+        hi = jnp.where(moving, jnp.maximum(s1, s2), jnp.where(inside, big, -big))
+        return lo, hi
+
+    lw, hw = interval(a[:, 1], dv[:, 1], half_w)
+    ll, hl = interval(a[:, 2], dv[:, 2], half_l)
+    s0 = jnp.clip(jnp.maximum(lw, ll), 0.0, 1.0)
+    s1 = jnp.clip(jnp.minimum(hw, hl), 0.0, 1.0)
+    s1 = jnp.maximum(s1, s0)
+    t_in, t_out = loc[:, 6], loc[:, 7]
+    return jnp.concatenate([a + s0[:, None] * dv, a + s1[:, None] * dv, (t_in + s0 * (t_out - t_in))[:, None],
+                            (t_in + s1 * (t_out - t_in))[:, None], ((s1 - s0) * loc[:, 8])[:, None]], 1)
+
+
+class Forward:
+    """The expected forward at a reference (``ChordForward`` with the reference's attenuation and speed in its base
+    ratios) and the per-job chord evaluation: :meth:`jobs` gives (q, t) per (job, SiPM) slot with their derivatives in
+    the geometry, the module's log attenuation and log speed, and optionally an along-bar line offset."""
+
+    def __init__(self, geom, cfg, scfg, tables, pmap, nom, ref, *, dtype="float64", pad=True):
+        from ..design.optics import dedx_polystyrene
+        from ..response.photons import particle_props
+        if nom.cosmic_bias_offsets:
+            raise NotImplementedError("the fit takes rows at the operating bias (no cosmic bias offsets)")
+        self.geom, self.cfg, self.tables, self.nom, self.ref = geom, cfg, tables, nom, ref
+        mass = float(particle_props(np.array([K.MUON_PDG]))[0][0])
+        self.beta = nom.p_mu / np.hypot(nom.p_mu, mass)
+        self.dedx = float(dedx_polystyrene(nom.p_mu))
+        self.body_bar = K.body_of_bar(geom)
+        centres = K.sector_centres(geom)
+        self.centre_s = np.stack([centres.get(s, np.zeros(3)) for s in K.TOP_SECTORS])
+        fwd = K.ChordForward(geom, cfg, scfg, tables, pmap, dtype=dtype, pad=pad)
+        fwd.cfg_p_mu = nom.p_mu
+        has = self.body_bar >= 0
+        la, ls = np.zeros(geom.nbars), np.zeros(geom.nbars)
+        la[has] = np.asarray(ref.log_atten)[self.body_bar[has]]
+        ls[has] = np.asarray(ref.log_speed)[self.body_bar[has]]
+        self.atten_ratio = np.asarray(fwd.base.atten_ratio, np.float64) * np.exp(la)
+        fwd.base = fwd.base._replace(atten_ratio=self.atten_ratio,
+                                     speed_ratio=np.asarray(fwd.base.speed_ratio, np.float64) * np.exp(ls))
+        self.fwd = fwd
+        self._fns = None
+
+    def _functions(self):
+        if self._fns is None:
+            import jax
+
+            def f(th, db, p, eb, *a):
+                loc = K.chord_inputs(th, p + db[:, None] * eb, *a[:-2])
+                return clip_chords(loc, a[-2], a[-1])
+
+            def g(th, p, eb, *a):
+                z = jax.numpy.zeros(p.shape[0], p.dtype)
+                val, dval = jax.jvp(lambda db: f(th, db, p, eb, *a), (z,), (jax.numpy.ones_like(z),))
+                jac = jax.jacfwd(lambda t_: f(t_, z, p, eb, *a))(th)
+                return val, jac, dval
+
+            self._fns = jax.jit(g)
+        return self._fns
+
+    def jobs(self, p, d, t0, bar, *, along=None, chunk_steps=1024, group=None, log=None):
+        """Per job (line point ``p`` [n, 3] already offset, direction ``d``, time ``t0``, bar): dict of slot arrays
+        ``job``, ``channel``, ``q``, ``t``, ``Dq``, ``Dt`` [n, N_GEO + 2], ``refl``, ``inside`` (chord length > 0) and,
+        with ``along`` [n] (world axis of an extra line offset per job), its derivatives ``dqb``, ``dtb``."""
+        import jax.numpy as jnp
+        geom = self.geom
+        l2w = geom.local_to_world
+        names = list(geom.sector_names)
+        sec_idx = np.array([K.TOP_SECTORS.index(names[i]) for i in geom.sector[bar]], np.int64)
+        eb = np.zeros((len(bar), 3))
+        if along is not None:
+            eb[np.arange(len(bar)), along] = 1.0
+        fn = self._functions()
+        out = {k: [] for k in ("job", "channel", "q", "t", "Dq", "Dt", "refl", "dqb", "dtb", "length")}
+        th = jnp.asarray(np.asarray(self.ref.theta, np.float64))
+        for s in K.TOP_SECTORS:
+            sel = np.flatnonzero(sec_idx == K.TOP_SECTORS.index(s))
+            for i0 in range(0, len(sel), chunk_steps):
+                idx = sel[i0:i0 + chunk_steps]
+                nreal = len(idx)
+                if nreal < chunk_steps:
+                    idx = np.r_[idx, np.resize(sel[:chunk_steps], chunk_steps - nreal)]
+                real = np.r_[np.ones(nreal, bool), np.zeros(len(idx) - nreal, bool)]
+                b = bar[idx]
+                args = (jnp.asarray(d[idx]), jnp.asarray(t0[idx]), jnp.asarray(sec_idx[idx]),
+                        jnp.asarray(self.body_bar[b]), jnp.asarray(geom.center[b]), jnp.asarray(l2w[b]),
+                        jnp.asarray(geom.halflen[b, l2w[b, 0]]), jnp.asarray(self.centre_s), self.beta,
+                        jnp.asarray(geom.halflen[b, l2w[b, 1]]), jnp.asarray(geom.halflen[b, l2w[b, 2]]))
+                v, J, dv = fn(th, jnp.asarray(p[idx]), jnp.asarray(eb[idx]), *args)
+                loc, Jloc, dloc = (np.asarray(a, np.float64) for a in (v, J, dv))
+                inside = loc[:, 8] > 1e-6
+                real &= inside
+                if not real.any():
+                    continue
+                steps = K._steps_of_chords(geom, b, np.where(inside[:, None], loc, _dummy_chord(loc)), self.nom.p_mu,
+                                           self.dedx)
+                ca = self.fwd.chunk_arrays(steps, np.full(len(b), K.MUON_PDG), np.arange(len(b)))
+                val, jac = self.fwd.evaluate(ca, loc, group=group or s)
+                slot_step = np.empty(len(ca["slots"]), np.int64)
+                for k in ca["keys"]:
+                    slot_step[ca["fixed"][k]["slot"]] = ca["fixed"][k]["step"]
+                keep = real[slot_step]
+                st = slot_step[keep]
+                ch = ca["slots"][:, 1][keep]
+                jl = jac[keep]
+                out["job"].append(idx[st])
+                out["channel"].append(ch)
+                out["q"].append(val[keep, 0])
+                out["t"].append(val[keep, 1])
+                out["Dq"].append(np.concatenate([np.einsum("sk,skg->sg", jl[:, 0, :K.N_LOCAL], Jloc[st]),
+                                                 jl[:, 0, K.N_LOCAL:K.N_LOCAL + 2]], 1))
+                out["Dt"].append(np.concatenate([np.einsum("sk,skg->sg", jl[:, 1, :K.N_LOCAL], Jloc[st]),
+                                                 jl[:, 1, K.N_LOCAL:K.N_LOCAL + 2]], 1))
+                out["dqb"].append(np.einsum("sk,sk->s", jl[:, 0, :K.N_LOCAL], dloc[st]))
+                out["dtb"].append(np.einsum("sk,sk->s", jl[:, 1, :K.N_LOCAL], dloc[st]))
+                out["length"].append(loc[st, 8])
+                refl = np.zeros(len(ch))
+                if s == "T1":
+                    refl = reflected_fraction(geom, self.cfg, self.tables, self.nom, ch,
+                                              0.5 * (loc[st, 2] + loc[st, 5]), self.atten_ratio)
+                out["refl"].append(refl)
+                if log:
+                    log(f"# forward {s}: chunk {i0 // chunk_steps + 1} ({nreal} jobs)")
+        shapes = dict(Dq=(0, G + 2), Dt=(0, G + 2))
+        return {k: (np.concatenate(v) if v else np.zeros(shapes.get(k, (0,)),
+                                                          np.int64 if k in ("job", "channel") else float))
+                for k, v in out.items()}
+
+
+def _dummy_chord(loc):
+    """A short chord through the bar centre for jobs whose clipped chord is empty (their slots are dropped; the
+    forward needs a valid step)."""
+    d = np.zeros_like(loc)
+    d[:, 0], d[:, 3] = 1.0, -1.0
+    d[:, 6], d[:, 7], d[:, 8] = loc[:, 6], loc[:, 6] + 1e-3, 2.0
+    return d
+
+
 def linearize(lines, geom, cfg, scfg, tables, pmap, nom, ref, *, detector_z0_mm, dtype="float64", chunk_steps=1024,
               sectors=K.TOP_SECTORS, pad=True, log=print):
-    """:class:`Linearization` of every exact-chord row of ``lines`` at reference ``ref`` (the forecast's chunk loop:
-    ``k2_forecast.cosmic_partial`` without the information)."""
-    import jax
-    import jax.numpy as jnp
-    from ..design.optics import dedx_polystyrene
-    from ..response.photons import particle_props
-    if nom.cosmic_bias_offsets:
-        raise NotImplementedError("the fit takes rows at the operating bias (no cosmic bias offsets)")
+    """:class:`Linearization` of every exact-chord row of ``lines`` at reference ``ref`` (the forecast's crossings:
+    both broad faces inside the edge margin, so the chords are not clipped)."""
     p, d, t0 = K.lines_to_mu2e(lines, detector_z0_mm)
     il, bar = K.crossings(p, d, geom, nom.margin_mm, sectors)
-    names = list(geom.sector_names)
-    secname = np.array(names)[geom.sector[bar]]
-    sec_idx = np.array([K.TOP_SECTORS.index(s) for s in secname], np.int64)
-    body_bar = K.body_of_bar(geom)
-    body = body_bar[bar]
-    centres = K.sector_centres(geom)
-    centre_s = np.stack([centres.get(s, np.zeros(3)) for s in K.TOP_SECTORS])
-    mass = float(particle_props(np.array([K.MUON_PDG]))[0][0])
-    beta = nom.p_mu / np.hypot(nom.p_mu, mass)
-    dedx = float(dedx_polystyrene(nom.p_mu))
-    fwd = K.ChordForward(geom, cfg, scfg, tables, pmap, dtype=dtype, pad=pad)
-    fwd.cfg_p_mu = nom.p_mu
-    has = body_bar >= 0
-    la = np.zeros(geom.nbars)
-    ls = np.zeros(geom.nbars)
-    la[has] = np.asarray(ref.log_atten)[body_bar[has]]
-    ls[has] = np.asarray(ref.log_speed)[body_bar[has]]
-    atten_ratio = np.asarray(fwd.base.atten_ratio, np.float64) * np.exp(la)
-    fwd.base = fwd.base._replace(atten_ratio=atten_ratio,
-                                 speed_ratio=np.asarray(fwd.base.speed_ratio, np.float64) * np.exp(ls))
-    l2w_all = geom.local_to_world
-    chord = jax.jit(lambda th, *a: K.chord_inputs(th, *a))
-    chord_jac = jax.jit(jax.jacfwd(lambda th, *a: K.chord_inputs(th, *a)))
+    fw = Forward(geom, cfg, scfg, tables, pmap, nom, ref, dtype=dtype, pad=pad)
+    r = fw.jobs(p[il], d[il], t0[il], bar, chunk_steps=chunk_steps, log=log)
     nch = 4 * geom.nbars
-    out = {k: [] for k in Linearization._fields}
-    for s in sectors:
-        sel = np.flatnonzero(secname == s)
-        if not len(sel):
-            continue
-        starts = range(0, len(sel), chunk_steps)
-        for i0 in starts:
-            idx = sel[i0:i0 + chunk_steps]
-            nreal = len(idx)
-            if nreal < chunk_steps:
-                idx = np.r_[idx, np.resize(sel[:chunk_steps], chunk_steps - nreal)]
-            real = np.r_[np.ones(nreal, bool), np.zeros(len(idx) - nreal, bool)]
-            b = bar[idx]
-            args = (jnp.asarray(p[il[idx]]), jnp.asarray(d[il[idx]]), jnp.asarray(t0[il[idx]]),
-                    jnp.asarray(sec_idx[idx]), jnp.asarray(body[idx]), jnp.asarray(geom.center[b]),
-                    jnp.asarray(l2w_all[b]), jnp.asarray(geom.halflen[b, l2w_all[b, 0]]), jnp.asarray(centre_s),
-                    beta)
-            th = jnp.asarray(np.asarray(ref.theta, np.float64))
-            loc = np.asarray(chord(th, *args), np.float64)
-            Jloc = np.asarray(chord_jac(th, *args), np.float64)
-            steps = K._steps_of_chords(geom, b, loc, nom.p_mu, dedx)
-            ca = fwd.chunk_arrays(steps, np.full(len(b), K.MUON_PDG), np.arange(len(b)))
-            val, jac = fwd.evaluate(ca, loc, group=s)
-            slot_step = np.empty(len(ca["slots"]), np.int64)
-            for k in ca["keys"]:
-                slot_step[ca["fixed"][k]["slot"]] = ca["fixed"][k]["step"]
-            keep = real[slot_step]
-            ch = ca["slots"][:, 1][keep]
-            st = slot_step[keep]
-            dq = np.einsum("sk,skg->sg", jac[keep, 0, :K.N_LOCAL], Jloc[st])
-            dt = np.einsum("sk,skg->sg", jac[keep, 1, :K.N_LOCAL], Jloc[st])
-            line = il[idx][st]
-            refl = np.zeros(len(ch))
-            if s == "T1":
-                xloc = 0.5 * (loc[st, 2] + loc[st, 5])
-                refl = reflected_fraction(geom, cfg, tables, nom, ch, xloc, atten_ratio)
-            out["key"].append(line * nch + ch)
-            out["line"].append(line)
-            out["channel"].append(ch)
-            out["sector"].append(np.full(len(ch), K.TOP_SECTORS.index(s)))
-            out["module"].append(body_bar[ch // 4])
-            out["q"].append(val[keep, 0])
-            out["t"].append(val[keep, 1])
-            out["Dq"].append(np.concatenate([dq, jac[keep, 0, K.N_LOCAL:K.N_LOCAL + 2]], 1))
-            out["Dt"].append(np.concatenate([dt, jac[keep, 1, K.N_LOCAL:K.N_LOCAL + 2]], 1))
-            out["refl"].append(refl)
-            log(f"# linearize {s}: chunk {i0 // chunk_steps + 1}/{len(starts)} ({nreal} crossings)")
-    empty = dict(Dq=np.zeros((0, G + 2)), Dt=np.zeros((0, G + 2)))
-    lin = Linearization(**{k: (np.concatenate(v) if v else empty.get(k, np.zeros(0))) for k, v in out.items()})
+    line = il[r["job"]]
+    names = list(geom.sector_names)
+    lin = Linearization(line * nch + r["channel"], line, r["channel"],
+                        np.array([K.TOP_SECTORS.index(names[i]) for i in geom.sector[r["channel"] // 4]], np.int64),
+                        fw.body_bar[r["channel"] // 4], r["q"], r["t"], r["Dq"], r["Dt"], r["refl"])
     if len(np.unique(lin.key)) != len(lin.key):
         raise ValueError("two forward rows of one (line, channel)")
     return lin
@@ -531,19 +613,69 @@ def _scatter(gl, prob, layout, rows):
     return out
 
 
+class InfoAccumulator:
+    """Expected information of rows, chained to the parameters: per module the dense local block, per channel the
+    couplings to its (e, o) (``dense`` assembles the full matrix)."""
+
+    def __init__(self, layout):
+        self.layout = layout
+        self.Hm = np.zeros((len(K.TOP_MODULES), NG_LOC, NG_LOC))
+        self.Hgb = np.zeros((layout.nc, NG_LOC, 2))
+        self.Hbb = np.zeros((layout.nc, 2, 2))
+        self.mod_of = np.full(layout.nc, -1, np.int64)
+
+    def add(self, pr, lo, hi, mod, ci, nom, w=None):
+        from hepsimlib.likelihood.censored import CrossingPrediction, Selection, censored_information
+        pred = CrossingPrediction(pr["mu_q"], pr["mu_t"], pr["lsq"], pr["lst"], pr["walk"], nom.log_pe_ref)
+        I = censored_information(pred, Selection(pr["lthr"], lo, hi))
+        if w is not None:
+            I = I * w[:, None, None]
+        J = pr["J"]
+        IJ = np.einsum("nkj,njl->nkl", I, J)
+        for k in np.unique(mod):
+            sel = mod == k
+            self.Hm[k] += np.einsum("nkl,nkm->lm", J[sel][:, :, :NG_LOC], IJ[sel][:, :, :NG_LOC])
+        np.add.at(self.Hgb, ci, np.einsum("nkl,nkb->nlb", J[:, :, :NG_LOC], IJ[:, :, NG_LOC:]))
+        np.add.at(self.Hbb, ci, np.einsum("nka,nkb->nab", J[:, :, NG_LOC:], IJ[:, :, NG_LOC:]))
+        self.mod_of[ci] = mod
+
+    def dense(self):
+        layout = self.layout
+        H = np.zeros((layout.n, layout.n))
+        for k in range(len(K.TOP_MODULES)):
+            cols = MODULE_MAP[k]
+            ok = np.flatnonzero(cols >= 0)
+            H[np.ix_(cols[ok], cols[ok])] += self.Hm[k][np.ix_(ok, ok)]
+        ie, io = P + np.arange(layout.nc), P + layout.nc + np.arange(layout.nc)
+        for c in np.flatnonzero(self.mod_of >= 0):
+            cols = MODULE_MAP[self.mod_of[c]]
+            ok = np.flatnonzero(cols >= 0)
+            for j, b in enumerate((ie[c], io[c])):
+                H[cols[ok], b] += self.Hgb[c][ok, j]
+                H[b, cols[ok]] += self.Hgb[c][ok, j]
+            H[np.ix_([ie[c], io[c]], [ie[c], io[c]])] += self.Hbb[c]
+        return H
+
+
+def add_prior(prior, x, nll, grad, H):
+    if prior is None:
+        return nll
+    ix = prior.index()
+    dlt = x[ix] - prior.mean
+    grad[ix] += prior.info @ dlt
+    if H is not None:
+        H[np.ix_(ix, ix)] += prior.info
+    return nll + 0.5 * float(dlt @ prior.info @ dlt)
+
+
 def evaluate(prob, layout, x, nom, *, dtype="float64", prior=None, info=False, chunk=INFO_CHUNK):
     """(NLL, gradient [n], expected information [n, n] or None) at ``x``: the rows (float64 sums of the per-row
     likelihood in ``dtype``) plus the prior. The information is the censored model's (``censored_information``)
     chained to the parameters."""
-    from hepsimlib.likelihood.censored import CrossingPrediction, Selection, censored_information
     nll = 0.0
     grad = np.zeros(layout.n)
-    H = np.zeros((layout.n, layout.n)) if info else None
+    acc = InfoAccumulator(layout) if info else None
     nrow = len(prob.q)
-    if info:
-        Hm = np.zeros((len(K.TOP_MODULES), NG_LOC, NG_LOC))
-        Hgb = np.zeros((layout.nc, NG_LOC, 2))
-        Hbb = np.zeros((layout.nc, 2, 2))
     for r0 in range(0, max(nrow, 1), chunk):
         rows = slice(r0, min(nrow, r0 + chunk))
         pr = predictors(prob, layout, x, jacobian=True, rows=rows)
@@ -551,40 +683,11 @@ def evaluate(prob, layout, x, nom, *, dtype="float64", prior=None, info=False, c
         if not np.all(np.isfinite(v)):
             return np.inf, None, None
         nll += float(np.sum(v))
-        J = pr["J"]
-        grad += _scatter(np.einsum("nk,nkl->nl", gp, J), prob, layout, rows)
+        grad += _scatter(np.einsum("nk,nkl->nl", gp, pr["J"]), prob, layout, rows)
         if info:
-            pred = CrossingPrediction(pr["mu_q"], pr["mu_t"], pr["lsq"], pr["lst"], pr["walk"], nom.log_pe_ref)
-            I = censored_information(pred, Selection(pr["lthr"], prob.lo[rows], prob.hi[rows]))
-            IJ = np.einsum("nkj,njl->nkl", I, J)
-            mod, ci = prob.module[rows], prob.ci[rows]
-            for k in np.unique(mod):
-                sel = mod == k
-                Hm[k] += np.einsum("nkl,nkm->lm", J[sel][:, :, :NG_LOC], IJ[sel][:, :, :NG_LOC])
-            np.add.at(Hgb, ci, np.einsum("nkl,nkb->nlb", J[:, :, :NG_LOC], IJ[:, :, NG_LOC:]))
-            np.add.at(Hbb, ci, np.einsum("nka,nkb->nab", J[:, :, NG_LOC:], IJ[:, :, NG_LOC:]))
-    if info:
-        for k in range(len(K.TOP_MODULES)):
-            cols = MODULE_MAP[k]
-            ok = np.flatnonzero(cols >= 0)
-            H[np.ix_(cols[ok], cols[ok])] += Hm[k][np.ix_(ok, ok)]
-        bmod = prob.module[np.unique(prob.ci, return_index=True)[1]] if nrow else np.zeros(0, np.int64)
-        chans_with = np.unique(prob.ci)
-        ie, io = P + np.arange(layout.nc), P + layout.nc + np.arange(layout.nc)
-        for c, k in zip(chans_with, bmod):
-            cols = MODULE_MAP[k]
-            ok = np.flatnonzero(cols >= 0)
-            for j, b in enumerate((ie[c], io[c])):
-                H[cols[ok], b] += Hgb[c][ok, j]
-                H[b, cols[ok]] += Hgb[c][ok, j]
-            H[np.ix_([ie[c], io[c]], [ie[c], io[c]])] += Hbb[c]
-    if prior is not None:
-        ix = prior.index()
-        dlt = x[ix] - prior.mean
-        nll += 0.5 * float(dlt @ prior.info @ dlt)
-        grad[ix] += prior.info @ dlt
-        if info:
-            H[np.ix_(ix, ix)] += prior.info
+            acc.add(pr, prob.lo[rows], prob.hi[rows], prob.module[rows], prob.ci[rows], nom)
+    H = acc.dense() if info else None
+    nll = add_prior(prior, x, nll, grad, H)
     return nll, grad, H
 
 
@@ -683,11 +786,13 @@ def t1_block(layout, H, V, n_null=1, prob=None):
 # ---------------------------------------------------------------------------------------------------------------------
 # Fisher scoring
 
-def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=30, tol=1e-6, log=print):
+def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=30, tol=1e-6, log=print,
+            evaluator=None):
     """Fisher scoring from ``x0`` with steps orthogonal to ``V``; backtracking on the NLL. Returns dict x, nll,
     H (expected information at x), cov (its constrained inverse), n_iter, decrement."""
+    evaluate_ = evaluate if evaluator is None else evaluator
     x = np.asarray(x0, float).copy()
-    f, g, H = evaluate(prob, layout, x, nom, dtype=dtype, prior=prior, info=True)
+    f, g, H = evaluate_(prob, layout, x, nom, dtype=dtype, prior=prior, info=True)
     if not np.isfinite(f):
         raise ValueError("the start has a non-finite NLL")
     dec = np.inf
@@ -700,7 +805,7 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
             break
         t = 1.0
         for _ in range(40):
-            f1, _, _ = evaluate(prob, layout, x + t * step, nom, dtype=dtype, prior=prior)
+            f1, _, _ = evaluate_(prob, layout, x + t * step, nom, dtype=dtype, prior=prior)
             if np.isfinite(f1) and f1 <= f - 1e-4 * t * dec:
                 break
             t *= 0.5
@@ -708,7 +813,7 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
             log(f"# scoring: line search failed at iteration {it} (decrement {dec:.3g})")
             break
         x = x + t * step
-        f, g, H = evaluate(prob, layout, x, nom, dtype=dtype, prior=prior, info=True)
+        f, g, H = evaluate_(prob, layout, x, nom, dtype=dtype, prior=prior, info=True)
         log(f"# scoring {it}: nll {f:.6f}, decrement {dec:.3g}, step {t:g}")
     return dict(x=x, nll=f, H=H, cov=constrained_inverse(H, V), n_iter=it, decrement=dec)
 
@@ -717,11 +822,15 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
 # Driver: re-linearised fit
 
 def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=None, t1_null=1, max_outer=6,
-                     tol_sigma=0.05, max_iter=30, log=print, seed=True):
+                     tol_sigma=0.05, max_iter=30, log=print, seed=True, evaluator=None, final_info=None):
     """Outer loop: ``make_problem(ref)`` -> :class:`Problem` at reference ``ref``; scoring; new reference; until no
     linearised parameter moves by more than ``tol_sigma`` of its error. Returns the scoring result of the last pass
     plus ``V`` (held directions), ``t1`` (report), ``n_outer``, ``converged``, ``shifts`` (largest |move| / sigma
-    per pass)."""
+    per pass). ``evaluator(prob, layout, x, nom, dtype=, prior=, info=)`` (default :func:`evaluate`) and
+    ``final_info(prob, layout, x, nom, dtype=, prior=)`` (the information of the covariance at the end; default the
+    evaluator's) let other row models (the track-offset marginal) use the loop; a problem with ``seed_view()`` seeds
+    the channels from that view."""
+    ev = evaluate if evaluator is None else evaluator
     x = np.asarray(x0, float).copy()
     V, t1 = None, None
     shifts = []
@@ -732,13 +841,14 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
         prob = make_problem(ref)
         if V is None:
             if seed:
-                x = seed_channels(prob, layout, x, nom.log_pe_ref)
-            _, _, H0 = evaluate(prob, layout, x, nom, dtype=dtype, prior=prior, info=True)
+                x = seed_channels(prob.seed_view() if hasattr(prob, "seed_view") else prob, layout, x,
+                                  nom.log_pe_ref)
+            _, _, H0 = ev(prob, layout, x, nom, dtype=dtype, prior=prior, info=True)
             gauge = gauge_directions(layout, H0)
             V0 = _orth(gauge, layout.n)
             nulls, t1 = t1_block(layout, H0, V0, t1_null, prob) if t1_null else ([], None)
             V = _orth(gauge + nulls, layout.n)
-        res = scoring(prob, layout, x, nom, V=V, dtype=dtype, prior=prior, max_iter=max_iter, log=log)
+        res = scoring(prob, layout, x, nom, V=V, dtype=dtype, prior=prior, max_iter=max_iter, log=log, evaluator=ev)
         sig = np.sqrt(np.clip(np.diag(res["cov"]), 0, None))
         mv = np.abs(res["x"] - x)[LINEAR]
         ok = sig[LINEAR] > 0
@@ -749,7 +859,10 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
         if shift < tol_sigma:
             converged = True
             break
-    return dict(res, V=V, t1=t1, n_outer=outer, converged=converged, shifts=shifts, n_rows=int(len(prob.q)),
+    if final_info is not None:
+        H = final_info(prob, layout, res["x"], nom, dtype=dtype, prior=prior)
+        res = dict(res, H=H, cov=constrained_inverse(H, V))
+    return dict(res, V=V, t1=t1, n_outer=outer, converged=converged, shifts=shifts, n_rows=int(len(getattr(prob, "rows", prob).q)),
                 ref={k: np.asarray(v).tolist() for k, v in asdict(ref).items()})
 
 
@@ -969,6 +1082,14 @@ def main(argv=None):
                        help="weakest T1 light-block directions held (an integer count; a value < 1 is an eigenvalue "
                             "cut in the unit-diagonal metric)")
         a.add_argument("--label", default=None)
+        a.add_argument("--position-sigma-mm", type=float, default=0.0,
+                       help="tracker line position resolution at the CRV per coordinate [mm]: marginalise each "
+                            "line's offset (k2_marginal; the rows need --neighbours); 0 = exact chords")
+        a.add_argument("--marginal-h-mm", type=float, default=2.0, help="largest offset cell [mm]")
+        a.add_argument("--marginal-n-sigma", type=float, default=4.0)
+        a.add_argument("--marginal-strip-points", type=int, default=6)
+        a.add_argument("--p-accidental", type=float, default=1e-4,
+                       help="probability of a pulse on a bar the moved line does not cross")
         if name == "closure":
             a.add_argument("--truth", help="JSON {global name: value} of the truth (others nominal)")
             a.add_argument("--e-sigma", type=float, default=0.1)
@@ -982,14 +1103,26 @@ def main(argv=None):
     t1n = int(args.t1_null) if args.t1_null >= 1 else float(args.t1_null)
     kw = dict(detector_z0_mm=args.detector_z0_mm, dtype=args.dtype, chunk_steps=args.chunk_steps, t1_null=t1n,
               max_outer=args.max_outer, tol_sigma=args.tol_sigma, prior=prior)
+    mg = None
+    if args.position_sigma_mm < 0:
+        ap.error("--position-sigma-mm must be >= 0")
+    if args.position_sigma_mm > 0:
+        from . import k2_marginal as M
+        mg = M.Marginal(args.position_sigma_mm, n_sigma=args.marginal_n_sigma, h_max_mm=args.marginal_h_mm,
+                        strip_points=args.marginal_strip_points, p_accidental=args.p_accidental)
     if args.cmd == "fit":
         rows = dict(np.load(args.rows))
         if args.max_lines:
             keep = rows["line"] < args.max_lines
             rows = {k: (v[keep] if np.ndim(v) and len(v) == len(keep) else v) for k, v in rows.items()}
-        obs = observations(rows, 4 * geom.nbars)
-        res = fit(lines, obs, geom, chain.response, chain.sipm, tables, pmap, nom,
-                  theta0=None if prior is None else _theta_of(prior), **kw)
+        theta0 = None if prior is None else _theta_of(prior)
+        if mg is None:
+            obs = observations(rows, 4 * geom.nbars)
+            res = fit(lines, obs, geom, chain.response, chain.sipm, tables, pmap, nom, theta0=theta0, **kw)
+        else:
+            obs = M.observations(rows, 4 * geom.nbars)
+            res = M.fit_data(lines, obs, geom, chain.response, chain.sipm, tables, pmap, nom, mg, theta0=theta0,
+                             **kw)
         out = report(res, nom, label=args.label)
         lay = res["layout"]
         out["channels"] = dict(channel=lay.channels.tolist(), e=res["x"][P:P + lay.nc].tolist(),
@@ -998,8 +1131,12 @@ def main(argv=None):
                                sigma_o=np.sqrt(np.clip(np.diag(res["cov"])[P + lay.nc:], 0, None)).tolist())
     else:
         truth = json.load(open(args.truth)) if args.truth else None
-        c = closure(lines, geom, chain.response, chain.sipm, tables, pmap, nom, truth_overrides=truth,
-                    e_sigma=args.e_sigma, o_sigma=args.o_sigma, seed=args.seed, **kw)
+        if mg is None:
+            c = closure(lines, geom, chain.response, chain.sipm, tables, pmap, nom, truth_overrides=truth,
+                        e_sigma=args.e_sigma, o_sigma=args.o_sigma, seed=args.seed, **kw)
+        else:
+            c = M.closure(lines, geom, chain.response, chain.sipm, tables, pmap, nom, mg, truth_overrides=truth,
+                          e_sigma=args.e_sigma, o_sigma=args.o_sigma, seed=args.seed, **kw)
         out = report(dict(c["fit"], layout=c["layout"]), nom, label=args.label)
         out.update(truth={n: float(c["truth"][i]) for i, n in enumerate(GLOBALS)}, pulls=c["pulls"],
                    pulls_e=c["pulls_e"], pulls_o=c["pulls_o"])
