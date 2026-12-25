@@ -44,13 +44,20 @@ DS_STEP_MM = 5.0         # the DS step (Params.ds) of the W1 chain and of beamfa
 DS_STEP_CPU_MM = 10.0    # beamfastsim run/point (B3) on a CPU device: approximation ds_step, level platform
 
 
-def b3_ds_step(platform=None):
+def b3_ds_step(platform=None, geom=None):
     """The DS step [mm] of beamfastsim run/point when --ds is not given (approximation ds_step, default level
     platform): DS_STEP_CPU_MM on a CPU device, DS_STEP_MM otherwise. platform: a JAX platform name (default: that of
-    the first device)."""
+    the first device). geom: the DS geometry; a stopping target with a foil gap below DS_STEP_CPU_MM (the stepper
+    takes at most one foil plane per step) keeps DS_STEP_MM."""
     if platform is None:
         platform = jax.devices()[0].platform
-    return DS_STEP_CPU_MM if platform == "cpu" else DS_STEP_MM
+    if platform != "cpu":
+        return DS_STEP_MM
+    if geom is not None:
+        z = np.asarray(geom.foil_z, float)
+        if z.size > 1 and np.min(np.diff(z)) < DS_STEP_CPU_MM:
+            return DS_STEP_MM
+    return DS_STEP_CPU_MM
 
 
 DS_LONG_CPU_MM = 20.0    # beamfastsim run/point (B3) on a CPU device: approximation ds_long_step, level platform

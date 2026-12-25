@@ -76,7 +76,7 @@ def cmd_run(a):
     n = min(a.n or len(g["evt"]), len(g["evt"]))
     geom = _geom(a.geom, target_contract=True)
     over = {k: getattr(a, k) for k in ("z_up", "ds_long_turn") if getattr(a, k, None) is not None}
-    ds = a.ds if getattr(a, "ds", None) is not None else transport.b3_ds_step()   # approximation ds_step
+    ds = a.ds if getattr(a, "ds", None) is not None else transport.b3_ds_step(geom=geom)   # approximation ds_step
     # approximation ds_long_step
     over["ds_long"] = a.ds_long if getattr(a, "ds_long", None) is not None else transport.b3_ds_long()
     prm = transport.Params(ds=ds, msc=not a.no_msc, decay=not a.no_decay, n_slices=a.slices, tcut=a.tcut,
@@ -133,7 +133,7 @@ def _run(a, g, n, geom, prm, dtype, driver):
     rate = sum(m for m, _, _ in warm) / sum(s for _, s, _ in warm)
     meta = dict(n=n, device=str(jax.devices()[0]), field_load_s=t_load, first_batch_s=timings[0][1],
                 first_pass_s=sum(s for _, s, _ in timings[:nb]), warm_passes=a.repeat, muons_per_s_warm=rate,
-                geom=a.geom or GEOM_FILE, lane_steps=[s for _, _, s in timings], params=prm._asdict(), map=MAP,
+                geom=a.geom or GEOM_FILE, lane_steps=[s for _, _, s in timings], params=prm._asdict(), ds_long_active=bool(prm.ds_long > prm.ds), map=MAP,
                 dtype=dtype, driver=driver, chunk=a.chunk, copies=copies)
     np.savez_compressed(a.out, **o, meta=json.dumps(meta))
     print(json.dumps(meta, indent=1))

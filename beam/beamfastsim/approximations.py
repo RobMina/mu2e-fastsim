@@ -21,14 +21,16 @@ W1 = Workflow(
             switch="tsdevice --arm (CLI only; the bench entry runs the condensed chain)"),
         Approximation(
             "ds_step", "DS stage step length: 10 mm on a CPU device and 5 mm otherwise in beamfastsim run/point "
-            "(B3, DS entrance to stops; default, platform; the W1 chain's DS stage keeps 5 mm at this level), 5 mm "
-            "everywhere (fine) or 10 mm everywhere (coarse)",
+            "(B3, DS entrance to stops; default, platform; the W1 chain's DS stage, the cesob, edepana and centuple "
+            "beam stages and targets with a foil gap below 10 mm keep 5 mm at this level), 5 mm (fine) or 10 mm "
+            "(coarse) where set",
             levels=("platform", "fine", "coarse"), default="platform",
             sets={"fine": {"ds": 5.0}, "coarse": {"ds": 10.0}}, fast="coarse", fidelity="fine", alternative=NONE,
             stock="Geant4 steps the DS by its own field-propagation limits; the 5 mm step is the closer model. On "
                   "105,350 stock DS-entrance muons the 10 mm step passes every declared check against the 5 mm "
                   "step in both dtypes (stop fraction, foil profile, stop radius, time quantiles, upstream losses)",
-            switch="beamfastsim run/point --ds; bench_chain(ds=); transport.Params.ds, transport.b3_ds_step"),
+            switch="beamfastsim run/point --ds; tsdevice --ds; bench_chain(ds=); transport.Params.ds, "
+                   "transport.b3_ds_step"),
         Approximation(
             "ts_vacuum_step", "TS stage step length in vacuum: a long step where its chord crosses no material, "
             "stays inside the envelope and does not reach the DS plane, up to 20 mm, capped at a 0.25 mm sagitta and "
@@ -46,8 +48,9 @@ W1 = Workflow(
             "ds_long_step", "DS stage step length in vacuum: up to 20 mm where no foil plane, the IPA wall, the TSdA "
             "and OPA regions or an exit surface lies within one step of the start (so none is stepped over), capped at "
             "0.25 rad of gyration and at the flight left before the sampled decay, in beamfastsim run/point (B3) on a "
-            "CPU device, the DS step everywhere otherwise (default, platform; the W1 chain's DS stage keeps the DS "
-            "step at this level), the DS step everywhere (short) or the long vacuum step everywhere (long)",
+            "CPU device, the DS step everywhere otherwise (default, platform; the W1 chain's DS stage and the cesob, "
+            "edepana and centuple beam stages keep the DS step at this level), the DS step (short) or the long vacuum "
+            "step (long) where set",
             levels=("platform", "short", "long"), default="platform",
             sets={"short": {"ds_long": 0.0}, "long": {"ds_long": 20.0}}, fast="long", fidelity="short",
             alternative=NONE,

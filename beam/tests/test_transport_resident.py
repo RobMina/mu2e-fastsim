@@ -1,6 +1,8 @@
 """The resident DS driver (transport.transport_resident): the exact step cap with a last partial chunk, the same
 per-lane results and lane-step count as the host loop (transport_all) where the physics is deterministic, and the
 float32 run under jax.enable_x64(False)."""
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -248,6 +250,10 @@ def test_point_ds_step_default_is_the_platform_level(tmp_path, monkeypatch):
         cli.main(["point", "--g4", "t.npz", "--out", str(out), "--z-up", "3990"] + extra)
         assert json.loads((out / "point_meta.json").read_text())["params"]["ds"] == want
     assert transport.b3_ds_step() == (10.0 if jax.devices()[0].platform == "cpu" else 5.0)
+    # a target with a foil gap below 10 mm keeps 5 mm on a CPU (one foil plane per step); 20 mm gaps take 10 mm
+    tight = dataclasses.replace(_exits_geom(), foil_z=4200.0 + np.arange(3) * 8.0)
+    assert transport.b3_ds_step("cpu", tight) == 5.0 and transport.b3_ds_step("cpu", _exits_geom()) == 10.0
+    assert transport.b3_ds_step("gpu", _exits_geom()) == 5.0
     for extra, want in (([], transport.b3_ds_long()), (["--ds-long", "0"], 0.0), (["--ds-long", "20"], 20.0)):
         out = tmp_path / f"long{len(extra)}{want}"
         cli.main(["point", "--g4", "t.npz", "--out", str(out), "--z-up", "3990"] + extra)
