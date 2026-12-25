@@ -188,13 +188,13 @@ def _same(a, b):
         assert np.asarray(x["pos"], np.float32).tobytes() == np.asarray(y["pos"], np.float32).tobytes()
 
 
-def _close(a, b, t0err_rtol=1e-5, t0err_atol=0.0):
+def _close(a, b, t0err_rtol=1e-5, t0err_atol=0.0, t0_rtol=2e-7):
     """_same for an approximation level: the same clusters and hits, t0 / t0err / position to float rounding."""
     assert len(a) == len(b)
     for x, y in zip(a, b):
         assert list(x["hits"]) == [int(i) for i in y["hits"]]
         assert x["nsh"] == y["nsh"] and x["calo"] == y["calo"]
-        np.testing.assert_allclose(x["t0"], y["t0"], rtol=2e-7)
+        np.testing.assert_allclose(x["t0"], y["t0"], rtol=t0_rtol)
         np.testing.assert_allclose(x["t0err"], y["t0err"], rtol=t0err_rtol, atol=t0err_atol)
         np.testing.assert_allclose(x["pos"], y["pos"], rtol=1e-5, atol=1e-3)
 
@@ -487,6 +487,68 @@ def test_tc_loops_levels(precision, tmp_path, monkeypatch):
     monkeypatch.setattr(TC, "LOOPS", "twice")
     with pytest.raises(ValueError):
         TC._loops()
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.pr_params("float64")
+def test_tc_loops_once_lanes(precision, tmp_path, monkeypatch):
+    """With LOOPS "once" (approximation tc_loops) the backend default runs every gathered cluster in one vmapped step,
+    on a CPU too (stock and bulk keep one cluster per step there). In the pairs and compact paths one cluster per step
+    and all at once give the same clusters: validity, the same hits in the same order, nsh and calo bit for bit, t0,
+    t0err and position to float rounding; also with tc_median=exact and tc_sums=tree (no per-cluster loop left), whose
+    float32 tree sums allow t0 to 1e-6 and t0err (a difference of sums) to 0.05 ns."""
+    jax = pytest.importorskip("jax")
+    from trigger.device import timecluster as TC
+    _, dnets = _nets(tmp_path)
+    m = {**TCF, "MinKeepHitMVA": 0.45, "MinAddHitMVA": 0.55}
+    ft = np.float64 if precision == "float64" else np.float32
+    evs = _events()
+    ph, cl = _arrays(evs, ft)
+    ss = [{**TC.settings(m, pitch=p), "order": True} for p in PITCHES]
+    jax.config.update("jax_enable_x64", precision == "float64")
+    E = len(evs)
+    cl = _cl_pack(cl)
+    K = 16 * E
+    monkeypatch.setattr(TC, "LOOPS", "once")
+    ncand = sum(int(np.asarray(jax.jit(lambda p, c, s=s: TC.candidates(p, s, _cl_unpack(c)))(ph, cl)[2]).sum())
+                for s in ss)
+    assert 0 < ncand <= K, ncand                     # the pairs branch (not the full fallback) runs
+    for med, sums in (("p2", "stock"), ("exact", "tree")):
+        monkeypatch.setattr(TC, "MEDIAN", med)
+        monkeypatch.setattr(TC, "SUMS", sums)
+        res = {}
+        for lanes in (1, None):
+            monkeypatch.setattr(TC, "LANES", lanes)
+            pairs = jax.device_get(jax.jit(lambda p, c: TC.time_clusters_multi_pairs(p, ss, dnets[0], K,
+                                                                                     _cl_unpack(c), dnets[1]))(ph, cl))
+            cand = jax.jit(lambda p, c: TC.candidates(p, ss[0], _cl_unpack(c)))(ph, cl)
+            comp = jax.device_get(jax.jit(lambda c_: TC.refine_pairs(*c_, ss[0], dnets[0], E * 4, dnets[1]))(cand))
+            res[lanes] = pairs + [comp]
+        nvalid = 0
+        for a, b in zip(res[1], res[None]):
+            assert a.keys() == b.keys()
+            for k in ("valid", "nsh", "calo", "members", "order", "overflow"):
+                x, y = np.asarray(a[k]), np.asarray(b[k])
+                assert x.dtype == y.dtype and x.shape == y.shape and x.tobytes() == y.tobytes(), (med, sums, k)
+            for k in ("t0", "t0err", "pos"):
+                assert np.asarray(a[k]).dtype == np.asarray(b[k]).dtype, (med, sums, k)
+            for e in range(E):
+                # stock sums are float64: float rounding only. tc_sums=tree reduces float32 sums in another order
+                # with vmapped lanes: t0 (~1e3 ns) moved by 4 float32 ulps in CI (2.4e-4 ns), and t0err, the
+                # difference wm2 / sw - mean^2, by 0.0155 ns on this sample (a cancellation, not a bound; as pairs
+                # vs full in test_tc_sums_levels); the W8 decisions stayed equal
+                tol = dict(t0err_rtol=1e-5) if sums == "stock" else dict(t0err_rtol=2e-3, t0err_atol=0.05,
+                                                                          t0_rtol=1e-6)
+                _close(_unpack(a, e, TC.ORDER_NONE), _unpack(b, e, TC.ORDER_NONE), **tol)
+            nvalid += int(np.asarray(a["valid"]).sum())
+        assert nvalid >= 12, (med, sums, nvalid)
+    monkeypatch.setattr(TC, "LANES", None)
+    cpu = jax.default_backend() == "cpu"
+    for lv, want in (("stock", 1 if cpu else 7), ("bulk", 1 if cpu else 7), ("once", 7)):
+        monkeypatch.setattr(TC, "LOOPS", lv)
+        assert TC._lanes(7) == want, lv
+    monkeypatch.setattr(TC, "LANES", 2)
+    assert TC._lanes(7) == 2                         # LANES set wins over the level
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
