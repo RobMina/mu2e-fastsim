@@ -374,7 +374,9 @@ def test_ds_step_levels_reach_the_w1_bench_entry_and_the_b3_commands():
     from beamfastsim import transport, tsdevice as dev
     a = BA.W1.get("ds_step")
     assert a.default == "platform" and a.sets == {"fine": {"ds": 5.0}, "coarse": {"ds": 10.0}}
+    from beamfastsim import tslib
     assert "ds" in inspect.signature(dev.bench_chain).parameters
+    assert "ds" in inspect.signature(tslib.bench_chain).parameters
     assert transport.b3_ds_step("cpu") == 10.0 and transport.b3_ds_step("gpu") == 5.0
     assert transport.b3_ds_step("cuda") == 5.0 and transport.Params().ds == 5.0
 

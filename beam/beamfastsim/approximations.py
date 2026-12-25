@@ -42,8 +42,8 @@ W1 = Workflow(
             stock="Geant4 steps at most 20 mm in the TS vacua (bfieldMaxStep), each step in chords of at most 0.01 mm "
                   "sagitta (deltaChord) at relative error 1e-5; the 0.25 mm sagitta cap of the long and sagitta "
                   "levels is 25x looser, and the fixed 2.5 mm step is the closer, slower model",
-            switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=); "
-                   "Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
+            switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=) "
+                   "(tsdevice only); Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
         Approximation(
             "ds_long_step", "DS stage step length in vacuum: up to 20 mm where no foil plane, the IPA wall, the TSdA "
             "and OPA regions or an exit surface lies within one step of the start (so none is stepped over), capped at "

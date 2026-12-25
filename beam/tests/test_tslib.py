@@ -464,11 +464,13 @@ def test_bench_hooks(monkeypatch, toy, dtype, fdt, idt):
     assert len(TL.bench_chain(prepared, ts_library=TL.SOURCE)) == 5
     TL.bench_chain(TL.bench_prepare(6, seed=2), seed=1, ts_library=TL.SOURCE)
     assert seen == [20261107, 2] and chains == [chain, chain]
-    # the DS approximations build the DS stage's chain (ds_step, ds_long_step); the TS step settings change nothing
+    # the DS approximations build the DS stage's chain (ds_step, ds_long_step); the default builds none; the TS step
+    # settings are not keywords (the bench refuses ts_vacuum_step levels for the library entry)
     del built[:]
-    TL.bench_chain(prepared, ts_library=TL.SOURCE, ds=10.0, ds_long=20.0, vacuum_turn_cap=0.0)
-    TL.bench_chain(prepared, ts_library=TL.SOURCE, vacuum_step=40.0, vacuum_turn_cap=0.0)
+    TL.bench_chain(prepared, ts_library=TL.SOURCE, ds=10.0, ds_long=20.0)
+    TL.bench_chain(prepared, ts_library=TL.SOURCE, ds=None, ds_long=0.0)
     assert built == [dict(ds=10.0, ds_long=20.0)] and chains[2:] == [ds_chain, chain]
+    assert not {"vacuum_step", "vacuum_turn_cap"} & set(inspect.signature(TL.bench_chain).parameters)
 
 
 def test_the_w1_level_reaches_only_the_tslib_entry(tmp_path, capsys):
