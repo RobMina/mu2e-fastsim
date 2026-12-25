@@ -1,10 +1,12 @@
 """The resident DS driver (transport.transport_resident): the exact step cap with a last partial chunk, the same
 per-lane results and lane-step count as the host loop (transport_all) where the physics is deterministic, and the
 float32 run under jax.enable_x64(False)."""
+import dataclasses
 import numpy as np
 import pytest
 
 jax = pytest.importorskip("jax")
+import jax.numpy as jnp  # noqa: E402
 
 from beamfastsim import geometry, transport  # noqa: E402
 from test_boundaries import _state  # noqa: E402
@@ -109,6 +111,39 @@ def test_resident_float32(monkeypatch):
     assert same.mean() >= 0.97
     stop = same & (np.asarray(ref.fate) == 1)
     np.testing.assert_array_equal(np.asarray(res.foil)[stop], np.asarray(ref.foil)[stop])
+
+
+@pytest.mark.parametrize("x64", [True, False])
+def test_pool_refill_keeps_per_particle_results(x64):
+    """A lane pool smaller than the inputs (refilled from the next inputs after each chunk) gives every particle the
+    fate, foil, step count, end point, momentum and time of the run with every input in flight (real layer, losses
+    and scattering): the draws follow each particle's key and step count, not its lane. It runs fewer lane-steps."""
+    prm = PRM._replace(msc=True, max_steps=20000)
+    g = _exits_geom()
+    lanes_in = _lanes(n=512)
+    with jax.enable_x64(x64):
+        fm = _uniform_map(1.0)
+        st = transport.initial_state(jax.random.PRNGKey(0), *lanes_in, prm)
+        ref, ref_steps = transport.transport_resident(fm, g, prm, jax.random.PRNGKey(1), st, chunk=50, min_bucket=8)
+        res, lane_steps = transport.transport_resident(fm, g, prm, jax.random.PRNGKey(1), st, chunk=50,
+                                                       min_bucket=8, pool=64)
+    rfate = np.asarray(ref.fate)
+    assert np.sum(rfate == 1) >= 4 and len(set(rfate.tolist())) >= 3
+    assert lane_steps < ref_steps
+    for f in ("fate", "foil", "nfoil", "nstep"):
+        np.testing.assert_array_equal(np.asarray(getattr(res, f)), np.asarray(getattr(ref, f)), err_msg=f)
+    tol = 1e-9 if x64 else 1e-3
+    for f in ("x", "p", "t"):
+        np.testing.assert_allclose(np.asarray(getattr(res, f)), np.asarray(getattr(ref, f)), rtol=0, atol=tol,
+                                   err_msg=f)
+
+
+@pytest.mark.parametrize("pool", [0, -2, 1.5, True])
+def test_invalid_pool_rejected(pool):
+    prm = transport.Params(msc=False, decay=False)
+    with pytest.raises(ValueError, match="pool"):
+        transport.transport_resident(_uniform_map(), _geom(nfoil=1), prm, jax.random.PRNGKey(1), _state(prm),
+                                     pool=pool)
 
 
 def test_layer_bucket_size():
@@ -227,3 +262,166 @@ def test_point_copies_tiles_the_table(tmp_path, monkeypatch):
     assert m["stop_frac_mu_minus"] == pytest.approx(np.sum(stops["q"] < 0) / 12)
     with pytest.raises(SystemExit):
         cli.main(["point", "--g4", "t.npz", "--out", str(out), "--copies", "0"])
+
+
+@pytest.mark.parametrize("x64", [True, False])
+def test_initial_state_slices_keep_each_particle(x64):
+    """initial_state with particle ids: a slice of the inputs gets the decay proper time and the key of its rows in
+    the whole (the draws follow the particle's id, not the size or offset of its batch)."""
+    prm = transport.Params()
+    x, p3, t, q = _lanes(n=24)
+    k = jax.random.PRNGKey(7)
+    with jax.enable_x64(x64):
+        whole = transport.initial_state(k, x, p3, t, q, prm)
+        parts = [transport.initial_state(k, x[a:b], p3[a:b], t[a:b], q[a:b], prm, pid=np.arange(a, b))
+                 for a, b in ((0, 5), (5, 17), (17, 24))]
+    for name in ("tau_max", "key"):
+        np.testing.assert_array_equal(np.concatenate([np.asarray(getattr(s, name)) for s in parts]),
+                                      np.asarray(getattr(whole, name)), err_msg=name)
+    assert len(np.unique(np.asarray(whole.tau_max))) == 24
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_run_batch_changes_no_muon(tmp_path, monkeypatch, dtype):
+    """beamfastsim run --batch is a layout setting: the muons' draws (lane keys, decay proper time) are keyed by their
+    index in the whole input, so every output array is the same for any batch size (real layer physics, copies)."""
+    from beamfastsim import __main__ as cli, fieldmap, g4ref
+    x, p3, t, q = _lanes(n=8)
+    table = dict(evt=np.arange(8), x=x[:, 0], y=x[:, 1], z=x[:, 2], px=p3[:, 0], py=p3[:, 1], pz=p3[:, 2], time=t, q=q)
+    monkeypatch.setattr(g4ref, "load", lambda path: table)
+    monkeypatch.setattr(fieldmap, "load", lambda path: _uniform_map(1.0))
+    monkeypatch.setattr(fieldmap, "to_device", lambda fm: fm)
+    monkeypatch.setattr(cli, "_geom", lambda *args, **kw: _exits_geom())
+    runs = {}
+    for batch in (24, 5, 16):
+        out = tmp_path / f"b{batch}.npz"
+        cli.main(["run", "--g4", "t.npz", "--out", str(out), "--copies", "3", "--z-up", "3990", "--batch", str(batch),
+                  "--dtype", dtype])
+        runs[batch] = np.load(out)
+    ref = runs[24]
+    assert np.any(ref["nfoil"] > 0)
+    for batch in (5, 16):
+        for name in ("x", "p", "t", "fate", "foil", "nfoil"):
+            np.testing.assert_array_equal(runs[batch][name], ref[name], err_msg=f"{batch} {name}")
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_run_batch_changes_no_muon_through_the_layer_bucket(tmp_path, monkeypatch, dtype):
+    """As above with the gathered layer bucket on at these lane counts (floor 1 instead of 256, so crossing lanes
+    beyond the bucket wait, as at production batch sizes): the waits keep each muon's step count and so its draws.
+    The bucket's array shapes differ per batch size, and XLA may round the same per-lane arithmetic differently at
+    another shape, so float64 keeps every integer array and agrees to rounding in the floats; float32, where one
+    rounding difference can move a foil crossing, keeps the fate and foil of all but one lane."""
+    from beamfastsim import __main__ as cli, fieldmap, g4ref
+    x, p3, t, q = _lanes(n=8)
+    table = dict(evt=np.arange(8), x=x[:, 0], y=x[:, 1], z=x[:, 2], px=p3[:, 0], py=p3[:, 1], pz=p3[:, 2], time=t, q=q)
+    monkeypatch.setattr(g4ref, "load", lambda path: table)
+    monkeypatch.setattr(fieldmap, "load", lambda path: _uniform_map(1.0))
+    monkeypatch.setattr(fieldmap, "to_device", lambda fm: fm)
+    monkeypatch.setattr(cli, "_geom", lambda *args, **kw: _exits_geom())
+    monkeypatch.setattr(transport, "layer_bucket",
+                        lambda n, prm: min(n, max(1, int(np.ceil(n * prm.layer_fraction)))))
+    monkeypatch.setattr(transport, "_CACHE", {})      # no stepper compiled with the 256-lane floor
+    runs = {}
+    for batch in (24, 5, 16):
+        out = tmp_path / f"b{batch}.npz"
+        cli.main(["run", "--g4", "t.npz", "--out", str(out), "--copies", "3", "--z-up", "3990", "--batch", str(batch),
+                  "--dtype", dtype])
+        runs[batch] = np.load(out)
+    ref = runs[24]
+    assert np.any(ref["nfoil"] > 0)
+    for batch in (5, 16):
+        got = runs[batch]
+        same = (got["fate"] == ref["fate"]) & (got["foil"] == ref["foil"]) & (got["nfoil"] == ref["nfoil"])
+        if dtype == "float64":
+            assert same.all(), batch
+            for name in ("x", "p", "t"):
+                np.testing.assert_allclose(got[name], ref[name], rtol=1e-12, atol=1e-9, err_msg=f"{batch} {name}")
+        else:
+            assert (~same).sum() <= 1, batch
+            for name in ("x", "p", "t"):
+                np.testing.assert_allclose(got[name][same], ref[name][same], rtol=1e-4, atol=1e-2,
+                                           err_msg=f"{batch} {name}")
+
+
+def test_point_ds_step_default_is_the_platform_level(tmp_path, monkeypatch):
+    """beamfastsim point without --ds takes transport.b3_ds_step() (approximation ds_step, level platform: 10 mm on a
+    CPU device), and without --ds-long transport.b3_ds_long() (approximation ds_long_step, level platform: 20 mm on a
+    CPU device); the options override them; both are recorded in point_meta.json."""
+    import json
+    from beamfastsim import __main__ as cli, fieldmap, g4ref
+    monkeypatch.setattr(transport, "_layer", _stop_at_layer)
+    x, p3, t, q = _lanes(n=8)
+    table = dict(evt=np.arange(8), x=x[:, 0], y=x[:, 1], z=x[:, 2], px=p3[:, 0], py=p3[:, 1], pz=p3[:, 2], time=t, q=q)
+    monkeypatch.setattr(g4ref, "load", lambda path: table)
+    monkeypatch.setattr(fieldmap, "load", lambda path: _uniform_map(1.0))
+    monkeypatch.setattr(fieldmap, "to_device", lambda fm: fm)
+    monkeypatch.setattr(cli, "_geom", lambda *args, **kw: _exits_geom())
+    for extra, want in (([], transport.b3_ds_step()), (["--ds", "5"], 5.0), (["--ds", "10"], 10.0)):
+        out = tmp_path / f"pt{len(extra)}{want}"
+        cli.main(["point", "--g4", "t.npz", "--out", str(out), "--z-up", "3990"] + extra)
+        assert json.loads((out / "point_meta.json").read_text())["params"]["ds"] == want
+    assert transport.b3_ds_step() == (10.0 if jax.devices()[0].platform == "cpu" else 5.0)
+    # a target with a foil gap below 10 mm keeps 5 mm on a CPU (one foil plane per step); 20 mm gaps take 10 mm
+    tight = dataclasses.replace(_exits_geom(), foil_z=4200.0 + np.arange(3) * 8.0)
+    assert transport.b3_ds_step("cpu", tight) == 5.0 and transport.b3_ds_step("cpu", _exits_geom()) == 10.0
+    assert transport.b3_ds_step("gpu", _exits_geom()) == 5.0
+    for extra, want in (([], transport.b3_ds_long()), (["--ds-long", "0"], 0.0), (["--ds-long", "20"], 20.0)):
+        out = tmp_path / f"long{len(extra)}{want}"
+        cli.main(["point", "--g4", "t.npz", "--out", str(out), "--z-up", "3990"] + extra)
+        assert json.loads((out / "point_meta.json").read_text())["params"]["ds_long"] == want
+    assert transport.b3_ds_long() == (20.0 if jax.devices()[0].platform == "cpu" else 0.0)
+    assert (transport.b3_ds_long("cpu"), transport.b3_ds_long("gpu")) == (20.0, 0.0)
+
+
+@pytest.mark.parametrize("z,expect", [(4000.0, 20.0), (4985.0, 2.0), (5030.0, 20.0), (5015.0, 2.0)])
+def test_long_step_only_far_from_the_foils(z, expect):
+    """ds_long_step: a lane steps ds_long only when no foil plane lies within one long step of its start (zero field,
+    straight flight along z; the foil at z 5000)."""
+    prm = transport.Params(ds=2.0, max_steps=10, msc=False, decay=False, z_up=-1e9, ds_long=20.0)
+    res, _ = transport.make_stepper(_uniform_map(0.0), _geom(nfoil=1, z0=5000.0), prm, chunk=1)(
+        jax.random.PRNGKey(1), _state(prm, z=z))
+    assert float(res.x[0, 2]) == pytest.approx(z + expect, abs=1e-9)
+    assert float(res.t[0]) == pytest.approx(expect * np.hypot(40.0, transport.eloss.MMU) / (40.0 * transport.C_MM_NS),
+                                            rel=1e-6)
+
+
+def test_long_step_capped_by_the_decay_and_off_by_default():
+    """The long step ends at the flight left before the sampled decay (7 mm here), and ds_long 0 (the default)
+    keeps the ds step."""
+    assert transport.Params().ds_long == 0.0
+    prm = transport.Params(ds=2.0, max_steps=10, msc=False, decay=True, z_up=-1e9, ds_long=20.0)
+    st = _state(prm, z=4000.0)
+    mmu = transport.eloss.MMU
+    st = st._replace(tau=jnp.zeros_like(st.tau), tau_max=jnp.full_like(st.tau_max, 7.0 * mmu / (40.0 * transport.C_MM_NS)))
+    res, _ = transport.make_stepper(_uniform_map(0.0), _geom(nfoil=1, z0=6000.0), prm, chunk=1)(jax.random.PRNGKey(1), st)
+    assert float(res.x[0, 2]) == pytest.approx(4007.0, abs=1e-6)
+    off, _ = transport.make_stepper(_uniform_map(0.0), _geom(nfoil=1, z0=6000.0), prm._replace(ds_long=0.0), chunk=1)(
+        jax.random.PRNGKey(1), _state(prm, z=4000.0))
+    assert float(off.x[0, 2]) == pytest.approx(4002.0, abs=1e-9)
+
+
+@pytest.mark.parametrize("x64", [True, False])
+def test_long_step_keeps_fates_and_foils(monkeypatch, x64):
+    """With deterministic physics (a foil hit stops the muon; no scattering or decay) in a 1 T field, the long vacuum
+    step gives the lanes the fates (stops, downstream, upstream and wall exits) and foils of the ds step, and fewer
+    steps. The stop points move by the RK4 truncation of the longer chords (at most ~0.15 rad of turn per 20 mm step
+    here; ~0.2 mm seen after the transport), bounded at 0.5 mm in both precisions."""
+    monkeypatch.setattr(transport, "_layer", _stop_at_layer)
+    g = _exits_geom()
+    prm = PRM._replace(max_steps=20000)
+    lanes_in = _lanes(n=512)
+    with jax.enable_x64(x64):
+        fm = _uniform_map(1.0)
+        st = transport.initial_state(jax.random.PRNGKey(0), *lanes_in, prm)
+        ref, _ = transport.transport_resident(fm, g, prm, jax.random.PRNGKey(1), st, chunk=50, min_bucket=8)
+        res, _ = transport.transport_resident(fm, g, prm._replace(ds_long=20.0), jax.random.PRNGKey(1), st, chunk=50,
+                                              min_bucket=8)
+    rfate, fate = np.asarray(ref.fate), np.asarray(res.fate)
+    assert {1, 6, 7, 8} <= set(rfate.tolist())
+    assert np.sum(np.asarray(res.nstep)) < 0.8 * np.sum(np.asarray(ref.nstep))
+    same = fate == rfate
+    assert same.mean() >= (0.995 if x64 else 0.98)
+    stop = same & (rfate == 1)
+    np.testing.assert_array_equal(np.asarray(res.foil)[stop], np.asarray(ref.foil)[stop])
+    np.testing.assert_allclose(np.asarray(res.x)[stop], np.asarray(ref.x)[stop], rtol=0, atol=0.5)

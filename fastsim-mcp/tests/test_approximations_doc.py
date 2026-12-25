@@ -30,7 +30,7 @@ def test_against_the_declarations():
     approximations = pytest.importorskip("mu2efastsim.approximations")
     workflows = []
     for package in ("beamfastsim", "crvfastsim", "crvfastsim.design", "calofastsim", "mixing", "trigger",
-                    "cosmicfastsim"):
+                    "cosmicfastsim", "stopperfastsim"):
         try:
             workflows += list(approximations.declared(package).values())
         except ImportError:   # calofastsim needs its numerical stack
@@ -53,8 +53,10 @@ def test_against_the_declarations():
 def test_describe_one_workflow_with_preset():
     d = ad.describe(TEXT, "W1", "fast")
     w1 = d["workflows"]["W1"]
-    assert {a["name"] for a in w1["switchable"]} == {"ts_transport", "ts_vacuum_step"}
-    assert w1["selected"] == {"ts_transport": "condensed", "ts_vacuum_step": "sagitta"}
+    assert {a["name"] for a in w1["switchable"]} == {"ts_transport", "ds_step", "ts_vacuum_step", "ds_long_step",
+                                                     "ts_transport_library"}
+    assert w1["selected"] == {"ts_transport": "condensed", "ds_step": "coarse", "ts_vacuum_step": "sagitta",
+                              "ds_long_step": "long", "ts_transport_library": "transport"}
     assert any("stock_ds_entrance" in n for n in w1["notes"])
     assert set(d["presets"]) == {"default", "fast", "fidelity"}
 

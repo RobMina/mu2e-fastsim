@@ -8,9 +8,11 @@
 
 TRIGGER_DEVICE_RESPONSE is a named response of trigger/device/response.py (default ce, the binned CE/DIO response;
 rpc for RPC events; none for no response layer) or a response JSON file.
-Batch, hit-axis floor and compact path default to run.CPU_BATCHING on a CPU backend (16, 32, on) and to 1024, 64, off
-otherwise; the variables override them. TRIGGER_DEVICE_PAIRS (default 1) runs cluster refinement and helix
-fits of the one-call path on the gathered candidate pairs (0: the full batched path; the same decisions).
+Batch and hit-axis floor default to run.CPU_BATCHING on a CPU backend (16, 32) and to 1024, 64 otherwise (the batch
+sizes fixed blocks only); the compact path is on only on a CPU without tiered blocks (tiered blocks, the default
+everywhere, run the one-call path); the variables override them. TRIGGER_DEVICE_PAIRS (default 1) runs cluster
+refinement and helix fits of the one-call path on the gathered candidate pairs (0: the full batched path; the same
+decisions).
 TRIGGER_DEVICE_MPR=1 adds the mpr paths (RobustMultiHelixFinder port; off by default, it is not tuned for speed).
 TRIGGER_DEVICE_KALFIT=1 fits the KalSeeds on the device (LoopHelixFit port, kinkal.py; TRIGGER_KF_GEOM, TRIGGER_KF_MAPS).
 TRIGGER_DEVICE_DELTAFINDER=1 runs the TrigFlagPH DeltaFinder port (off by default); TRIGGER_DEVICE_TZ=1 the
@@ -20,10 +22,11 @@ for menus that set the Run 1A finder options).
 early_reject="exact")` (the timer's `--approx NAME=LEVEL`) selects approximation levels (trigger/device/approx.py;
 defaults: the stock behaviour) before the first compile (early_reject, which the bench applies itself, may change
 between steps; it needs tiered blocks).
-TRIGGER_DEVICE_X64=paths (float64 only; one-call path, so TRIGGER_DEVICE_COMPACT=0 on a CPU): the chain traced as the
-float32 chain, the response draws as the float64 chain's in 32-bit arithmetic (Chain x64). Float results are float32
-values and the helix cuts read them, so its decisions equal the default "all" only as measured (the development
-dumps: all equal); not recorded in the approximation report. One x64 mode per process.
+TRIGGER_DEVICE_X64=paths (float64 only; it runs the one-call path, as kalfit does): the chain traced as the float32
+chain, the response draws as the float64 chain's in 32-bit arithmetic (Chain x64; approximation x64). The chain is
+built in load, so the variable sets it, and the step's x64 level (the timer's --approx x64=paths, which the report
+records) must agree with it: either alone is refused. Float results are float32 values and the helix cuts read them,
+so its decisions equal the default "all" only as measured (the development dumps: all equal). One x64 mode per process.
 TRIGGER_DEVICE_FETCH=block: each block's results copied to the host as it finishes and unpacked while the later blocks
 run (default all: one transfer after the pass; the same results).
 `load(N)` reads the first N events' digis into host memory and packs them into dense event blocks (not timed).
@@ -31,11 +34,12 @@ run (default all: one transfer after the pass; the same results).
 [S x N, (S + 1) x N) of the dumps read in order, so each seed gets its own events; it raises if the dumps hold fewer
 than (S + 1) x N events. The chain and the read dumps are kept for later calls in the process (built once, as in a
 production job);
-TRIGGER_DEVICE_BLOCKS=tiered (default on a GPU, with the hit order): the pass's events of all files sorted by digi
-count and blocked by their hit axis (run.tiered_batches: E x H <= TRIGGER_DEVICE_HITBUDGET, default 2^18 padded hit
-slots, E from 128 to TRIGGER_DEVICE_EMAX = 8192), so most events share a few wide blocks and the host pays the
-per-call cost of a few calls per pass; every file still gets its own prescale counters; the same decisions bit for bit.
-fixed (default on a CPU): TRIGGER_DEVICE_BATCH events per block, per file.
+TRIGGER_DEVICE_BLOCKS=tiered (default with the hit order, on a GPU and on a CPU): the pass's events of all files
+sorted by digi count and blocked by their hit axis (run.tiered_batches: E x H <= TRIGGER_DEVICE_HITBUDGET, default
+2^18 padded hit slots, E from 128 to TRIGGER_DEVICE_EMAX = 8192), so most events share a few wide blocks and the host
+pays the per-call cost of a few calls per pass; every file still gets its own prescale counters; the same decisions
+bit for bit.
+fixed (default when TRIGGER_DEVICE_COMPACT=1 is set): TRIGGER_DEVICE_BATCH events per block, per file.
 `step(data)` runs a whole pass: host -> device transfer, hit reconstruction, time clusters, helices, every evaluated
 path's decision on the device, and the host-side D0-phi prescale counter; it returns the decisions.
 """
@@ -55,14 +59,15 @@ _DUMPS = {}
 
 
 def _chain(dumps, tree):
-    compact = os.environ.get("TRIGGER_DEVICE_COMPACT", "1" if _cpu().get("compact") else "0") == "1"
+    compact_default = "1" if _cpu().get("compact") and not _use_tiered() else "0"   # tiered blocks: one-call path
+    compact = os.environ.get("TRIGGER_DEVICE_COMPACT", compact_default) == "1"
     pairs = os.environ.get("TRIGGER_DEVICE_PAIRS", "1") == "1"
     use_mpr = os.environ.get("TRIGGER_DEVICE_MPR", "0") == "1"
     use_df = os.environ.get("TRIGGER_DEVICE_DELTAFINDER", "0") == "1"
     use_kf = os.environ.get("TRIGGER_DEVICE_KALFIT", "0") == "1"
     use_tz = os.environ.get("TRIGGER_DEVICE_TZ", "0") == "1"
     use_apr = os.environ.get("TRIGGER_DEVICE_APR_HELIX", "0") == "1"
-    compact = compact and not use_kf
+    compact = compact and not use_kf and _x64() == "all"     # kalfit and x64=paths run the one-call path
     key = (dumps[0], tree, os.environ["TRIGGER_DEVICE_MENU"], os.environ["TRIGGER_DEVICE_MVA"],
            _response(), os.environ.get("TRIGGER_DEVICE_PRECISION", "float64"), compact, pairs, use_mpr, use_df, use_kf,
            use_tz, use_apr, _x64())
@@ -124,12 +129,12 @@ def load(n, seed=None):
     size = int(os.environ.get("TRIGGER_DEVICE_BATCH", _cpu().get("batch", 1024)))
     hmin = int(os.environ.get("TRIGGER_DEVICE_HMIN", _cpu().get("hmin", 64)))
     skip = 0 if seed is None else seed * n           # events of the dumps (in order) before this slice
-    tiered = _blocks() == "tiered" and _order() == "hits"
+    tiered = _use_tiered()
     if not tiered and os.environ.get("TRIGGER_DEVICE_BLOCKS") == "tiered":
         raise ValueError("TRIGGER_DEVICE_BLOCKS=tiered needs TRIGGER_DEVICE_ORDER=hits")
     if tiered and getattr(ch, "compact", False):     # the compact warm-up compiles one block size's capacities
-        raise ValueError("TRIGGER_DEVICE_BLOCKS=tiered with the compact path (TRIGGER_DEVICE_COMPACT=1, the CPU "
-                         "default): use TRIGGER_DEVICE_BLOCKS=fixed or TRIGGER_DEVICE_COMPACT=0")
+        raise ValueError("TRIGGER_DEVICE_BLOCKS=tiered with the compact path (TRIGGER_DEVICE_COMPACT=1): use "
+                         "TRIGGER_DEVICE_BLOCKS=fixed or TRIGGER_DEVICE_COMPACT=0")
     blocks, left, pool = [], n, []
     for d in dumps:
         if left <= 0:
@@ -169,15 +174,25 @@ class Pass(list):
 
 
 def _blocks():
-    """TRIGGER_DEVICE_BLOCKS: "tiered" (default on a GPU: the pass's events of all files in digi-count order, blocks
-    sized by their hit axis, run.tiered_batches; the same decisions bit for bit, fewer blocks per pass) or "fixed"
-    (default on a CPU: TRIGGER_DEVICE_BATCH events per block, each file on its own). Tiered needs the hit order."""
+    """TRIGGER_DEVICE_BLOCKS: "tiered" (default: the pass's events of all files in digi-count order, blocks sized by
+    their hit axis, run.tiered_batches; the same decisions bit for bit, fewer blocks per pass; on one CPU core with the
+    one-call path f32 388.6 -> 713.1 events/s against fixed blocks with the compact path, 13,000 x 3 passes) or "fixed"
+    (TRIGGER_DEVICE_BATCH events per block, each file on its own; the default when TRIGGER_DEVICE_COMPACT=1 asks for
+    the compact path, since it compiles one block size's capacities; kalfit and x64=paths run the one-call path, so
+    they keep tiered blocks). Tiered needs the hit order."""
     mode = os.environ.get("TRIGGER_DEVICE_BLOCKS")
     if mode is None:
-        mode = "fixed" if run.on_cpu() else "tiered"
+        compact = (os.environ.get("TRIGGER_DEVICE_COMPACT") == "1" and _x64() == "all"
+                   and os.environ.get("TRIGGER_DEVICE_KALFIT", "0") != "1")
+        mode = "fixed" if compact else "tiered"
     if mode not in ("fixed", "tiered"):
         raise ValueError(f"TRIGGER_DEVICE_BLOCKS must be fixed or tiered, not {mode!r}")
     return mode
+
+
+def _use_tiered():
+    """Tiered blocks in effect: TRIGGER_DEVICE_BLOCKS (or its default) is tiered and the order is hits."""
+    return _blocks() == "tiered" and _order() == "hits"
 
 
 def _tiered(pool, hmin):
@@ -293,11 +308,16 @@ def _set_median(level):
 
 
 def step(data, tc_median=None, mva=None, strict_float=None, tc_slots=None, tc_loops=None, tc_sums=None,
-         early_reject=None):
+         early_reject=None, x64=None):
     ch, blocks = data
     # the timer passes an approximation's keyword only for a level other than its default (trigger/approximations.py)
     _set_approx({"tc_median": tc_median, "mva": mva, "strict_float": strict_float, "tc_slots": tc_slots,
-                 "tc_loops": tc_loops, "tc_sums": tc_sums, "early_reject": early_reject})
+                 "tc_loops": tc_loops, "tc_sums": tc_sums, "early_reject": early_reject, "x64": x64})
+    built = getattr(ch, "x64", "all")
+    if approx.X64 != built:                          # the chain's x64 mode is fixed when load builds it
+        raise ValueError(f"approximation x64={approx.X64} with a chain built with TRIGGER_DEVICE_X64={built}: set "
+                         f"TRIGGER_DEVICE_X64={approx.X64} and pass x64={approx.X64} (--approx x64={approx.X64}) "
+                         "together, so the report records the level the chain runs")
     _STEPPED[0] = True
     _warmup(ch, blocks)
     bound = reject_bound(ch)

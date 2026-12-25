@@ -182,10 +182,46 @@ def unsort(rows, parts):
 
 
 # per-backend batching defaults of `decide` and the bench (bit-identical decisions at every setting): on a CPU (one
-# core per process, as a grid slot) small batches, a low hit-axis floor and the compact cluster path (one CPU core,
-# f32 358 -> 587, f64 204 -> 387 events/s against batch 64 and the one-call path); on a GPU the one-call path (the
-# compact path's host reads would stall the device) and the tool's own batch size
-CPU_BATCHING = {"batch": 16, "hmin": 32, "compact": True}
+# core per process, as a grid slot) tiered blocks (tiered_batches) with the one-call path, a hit-axis floor of 32, and
+# with fixed blocks (asked for) small batches and the compact cluster path ("compact": the CPU default with fixed
+# blocks only). Tiered blocks compile one executable per hit tier; the compact path compiles every pair capacity of
+# every block size (about 120 executables), and XLA:CPU maps each executable's code into memory, so in float64 the
+# compact path runs out of the process's memory-map count (vm.max_map_count, commonly 65,530) before it finishes
+# compiling (float32 comes within 2 % of it). One core (bench, 13,000 events x 3, the main of the helix lambda-scan
+# rewrite): tiered one-call f32 695, f64 616 events/s against fixed compact f32 531, f64 none. On a GPU the one-call path with fixed blocks of the tool's own batch size (the compact
+# path's host reads would stall the device).
+CPU_BATCHING = {"batch": 16, "hmin": 32, "compact": True, "blocks": "tiered"}
+
+
+def decide_layout(args, cpu):
+    """Block layout of `decide` from its arguments and the backend's defaults (CPU_BATCHING on a CPU, else {}):
+    {batch, hmin, compact, blocks}. Blocks: --blocks, else tiered on a CPU with the hit order unless --compact or an
+    explicit --batch asks for fixed blocks, else fixed. Compact: --compact/--no-compact, else the CPU default with fixed
+    blocks only; kalfit and x64=paths run the one-call path (with tiered blocks on a CPU by default). Tiered blocks need
+    the hit order, the one-call path and a power-of-two hit floor."""
+    from . import approx
+    blocks = args.blocks
+    if blocks is None:
+        blocks = ("tiered" if cpu.get("blocks") == "tiered" and args.order == "hits" and not args.compact
+                  and args.batch is None else "fixed")
+    if blocks == "tiered" and args.order != "hits":
+        raise ValueError("--blocks tiered needs --order hits")
+    if blocks == "tiered" and args.compact:
+        raise ValueError("--blocks tiered runs the one-call path: use --blocks fixed with --compact")
+    if blocks == "tiered" and args.batch is not None:
+        raise ValueError("--batch sizes fixed blocks: use --blocks fixed with --batch (tiered blocks: --hit-budget)")
+    compact = args.compact if args.compact is not None else (bool(cpu.get("compact")) and blocks == "fixed")
+    if args.kalfit or approx.X64 == "paths":              # both run the one-call path
+        compact = False
+    hmin = args.hmin if args.hmin is not None else cpu.get("hmin", 64)
+    if blocks == "tiered":
+        try:
+            _tier_bounds(args.hit_budget, hmin, 128, 8192)
+        except ValueError:
+            raise ValueError(f"tiered blocks need a power-of-two --hmin and --hit-budget >= 1, not --hmin {hmin} "
+                             f"--hit-budget {args.hit_budget}: change them or use --blocks fixed") from None
+    return {"batch": args.batch if args.batch is not None else cpu.get("batch", 512), "hmin": hmin,
+            "compact": compact, "blocks": blocks}
 
 
 def on_cpu():
@@ -303,17 +339,14 @@ def cmd_decide(args):
     cfg = menu.parse_fcl(Path(args.menu).read_text())
     cond = conditions(args.dump[0], args.tree)
     resp = load_response(args.response)
-    cpu = CPU_BATCHING if on_cpu() else {}
-    batch = args.batch if args.batch is not None else cpu.get("batch", 512)
-    hmin = args.hmin if args.hmin is not None else cpu.get("hmin", 64)
-    compact = args.compact if args.compact is not None else cpu.get("compact", False)
-    if args.kalfit:
-        compact = False
+    lay = decide_layout(args, CPU_BATCHING if on_cpu() else {})
+    batch, hmin, compact, blocks_mode = lay["batch"], lay["hmin"], lay["compact"], lay["blocks"]
+    from . import approx
     ch = chainmod.Chain(cfg, cond, args.tc_mva, response=resp, debug=args.check_hits, precision=args.precision,
                         compact=compact, pairs=args.pairs, mpr=args.mpr,
                         deltafinder=args.deltafinder, tz=args.tz, apr_helix=args.apr_helix, kalfit=args.kalfit,
                         kf_geometry=args.kf_geometry,
-                        kf_maps=args.kf_maps)
+                        kf_maps=args.kf_maps, x64=approx.X64)
     report, device, stages, stage_flags, path_vars = {}, {}, {}, {}, {}
     t_dev = 0.0
     for dump in args.dump:
@@ -324,8 +357,12 @@ def cmd_decide(args):
             if keys_off != keys:
                 raise ValueError(f"{dump}: the {args.offspill_tree} tree has other events than {args.tree}")
         outs, auxs, rows_all = [], [], []
-        blocks = (sorted_batches(keys, ev, batch, hmin=hmin) if args.order == "hits" else
-                  ((np.arange(lo, lo + n), n, b) for lo, n, b in batches(keys, ev, batch, hmin)))
+        if blocks_mode == "tiered":                      # blocks sized by their hit tier (E x H <= the budget)
+            blocks = tiered_batches(keys, ev, budget=args.hit_budget, hmin=hmin)
+        elif args.order == "hits":
+            blocks = sorted_batches(keys, ev, batch, hmin=hmin)
+        else:
+            blocks = ((np.arange(lo, lo + n), n, b) for lo, n, b in batches(keys, ev, batch, hmin))
         for rows, n, b in blocks:
             t0 = time.perf_counter()
             if args.check_hits:                          # diagnostics: the unpacked device results
@@ -363,8 +400,10 @@ def cmd_decide(args):
                 raise ValueError(f"event {key} in two dumps")
             device[key] = {p: bool(v[i]) for p, v in dec.items()}
     result = {"dumps": [str(d) for d in args.dump], "events": len(device), "paths": sorted(ch.plan),
-              "precision": ch.precision, "batching": {"order": args.order, "batch": batch, "hmin": hmin,
-                                                      "compact": compact, "pairs": args.pairs}, "skipped": ch.skipped, "response_stale": ch.response_stale, "response_spec": args.response, "response": resp, "stages": stages, "hits": report,
+              "precision": ch.precision, "batching": {"order": args.order, "blocks": blocks_mode,
+                                                      **({"hit_budget": args.hit_budget} if blocks_mode == "tiered"
+                                                         else {"batch": batch}),
+                                                      "hmin": hmin, "compact": compact, "pairs": args.pairs}, "skipped": ch.skipped, "response_stale": ch.response_stale, "response_spec": args.response, "response": resp, "stages": stages, "hits": report,
               "wall_s_including_compile": t_dev}
     if args.logs:
         manifest = json.loads((Path(args.prepared) / "manifest.json").read_text())
@@ -426,15 +465,26 @@ def main(argv=None):
     d.add_argument("--logs", nargs="*")
     d.add_argument("--prepared")
     d.add_argument("--event-mode", default="OffSpill")
-    d.add_argument("--batch", type=int, help="events per block (default 512; on a CPU 16)")
-    d.add_argument("--hmin", type=int, help="hit-axis floor of a block (default 64; on a CPU 32)")
+    d.add_argument("--batch", type=int, help="events per fixed block (default 512; on a CPU 16); asks for fixed "
+                                             "blocks on a CPU")
+    d.add_argument("--hmin", type=int, help="hit-axis floor of a block (default 64; on a CPU 32); a power of two with "
+                                            "tiered blocks")
+    d.add_argument("--blocks", choices=("fixed", "tiered"),
+                   help="fixed: --batch events per block; tiered: blocks sized by their hit tier (run.tiered_batches, "
+                        "E x H <= --hit-budget padded hits, 128 to 8192 events), the one-call path (the same "
+                        "decisions bit for bit). Default: tiered on a CPU with the hit order unless --compact or "
+                        "--batch, else fixed")
+    d.add_argument("--hit-budget", type=int, default=1 << 18,
+                   help="tiered blocks: padded hit slots per block (default 2^18; not used with fixed blocks)")
     d.add_argument("--order", choices=("hits", "input"), default="hits",
                    help="hits: blocks of events of similar digi count, results put back in event order (default; the "
                         "same decisions bit for bit); input: the dumps' order")
     d.add_argument("--precision", choices=chainmod.PRECISIONS, default="float64")
     d.add_argument("--compact", action=argparse.BooleanOptionalAction, default=None,
                    help="time-cluster refinement and helix fits on the occupied (event, cluster) pairs only (three "
-                        "device calls per batch; the same decisions; default on a CPU, off on a GPU)")
+                        "device calls per batch; the same decisions; opt-in, with fixed blocks; the default on a CPU "
+                        "only with fixed blocks: --blocks fixed, --batch or --order input; off on a GPU). In float64 on a CPU it can exhaust the process's "
+                        "memory-map count while compiling (see run.CPU_BATCHING)")
     d.add_argument("--pairs", action=argparse.BooleanOptionalAction, default=True,
                    help="one-call path: cluster refinement and helix fits on the gathered candidate pairs (default; "
                         "--no-pairs: the full batched path; the same decisions)")
@@ -471,6 +521,9 @@ def main(argv=None):
             if approx.EARLY_REJECT != "off":
                 raise ValueError("early_reject is applied by the bench (trigger.device.bench:step) only, not by "
                                  "run decide")
+            if approx.X64 == "paths" and (args.precision != "float64" or args.kalfit or args.compact):
+                raise ValueError("x64=paths is a float64 option of the one-call path (no --kalfit, no --compact)")
+            decide_layout(args, CPU_BATCHING if on_cpu() else {})   # refuse an inconsistent layout before compiling
         except ValueError as e:
             d.error(str(e))
     {"response": cmd_response, "response-binned": cmd_response_binned, "decide": cmd_decide}[args.cmd](args)
