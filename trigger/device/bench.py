@@ -11,7 +11,8 @@ rpc for RPC events; none for no response layer) or a response JSON file.
 Batch and hit-axis floor default to run.CPU_BATCHING on a CPU backend (16, 32) and to 1024, 64 otherwise (the batch
 sizes fixed blocks only); the compact path is on only on a CPU without tiered blocks (tiered blocks, the default
 everywhere, run the one-call path); the variables override them. TRIGGER_DEVICE_PAIRS (default 1) runs cluster
-refinement and helix fits of the one-call path on the gathered candidate pairs (0: the full batched path; the same decisions).
+refinement and helix fits of the one-call path on the gathered candidate pairs (0: the full batched path; the same
+decisions).
 TRIGGER_DEVICE_MPR=1 adds the mpr paths (RobustMultiHelixFinder port; off by default, it is not tuned for speed).
 TRIGGER_DEVICE_KALFIT=1 fits the KalSeeds on the device (LoopHelixFit port, kinkal.py; TRIGGER_KF_GEOM, TRIGGER_KF_MAPS).
 TRIGGER_DEVICE_DELTAFINDER=1 runs the TrigFlagPH DeltaFinder port (off by default); TRIGGER_DEVICE_TZ=1 the
