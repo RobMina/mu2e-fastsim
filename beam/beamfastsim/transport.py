@@ -74,6 +74,7 @@ class State(NamedTuple):
 
 
 LANE_KEY_TAG = 0x1A7E
+TAU_KEY_TAG = 0x7A0D     # the decay proper time's root (initial_state), apart from the lane keys'
 
 
 def lane_keys(key, pid):
@@ -340,17 +341,31 @@ def _inert(st, pad):
     return st._replace(fate=jnp.where(pad, 9, st.fate))
 
 
-def transport_resident(fm, geom, prm, key, st, chunk=200, min_bucket=256):
+def transport_resident(fm, geom, prm, key, st, chunk=200, min_bucket=256, pool=None):
     """transport_all with the lanes resident on the device: hepsimkernels.device.lanes.run_resident runs the same
     jitted stepper in chunks of `chunk` steps and compacts the live lanes into power-of-two buckets of at least
     min_bucket on the device, so only the live count crosses to the host (no state round trip, no host compaction).
     Per-lane physics, the random numbers (each particle's own key and step count), the per-particle step cap and the
     lane-step count are those of transport_all. Runs in the caller's x64
     setting: under jax.enable_x64(False) the state, the map and the arithmetic are float32. Returns (final State,
-    lane-steps run)."""
+    lane-steps run).
+
+    pool: lanes in flight (default: every input at once). With a pool smaller than the inputs, finished lanes are
+    refilled from the next inputs after each chunk, so the slow-lane tail is paid once per call rather than the
+    whole bucket running until its slowest lane; each particle still has its own step cap. The iteration budget
+    (iteration_budget) then bounds the call as a whole: as many chunks as the inputs would need at the full budget
+    each, after which lanes still live end inert (fate 9). Without a pool every lane also ends after
+    iteration_budget iterations of its bucket; with one a lane is bounded by its own step cap and the call's limit,
+    so a particle that waits in the layer bucket for longer than its budget can end differently (rare: a wait needs
+    more crossing lanes than the bucket holds, step after step)."""
     for name, value in (("chunk", chunk), ("max_steps", prm.max_steps), ("min_bucket", min_bucket)):
         if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value <= 0:
             raise ValueError(f"{name} must be a positive integer")
+    n = st.fate.shape[0]
+    if pool is not None:
+        if isinstance(pool, (bool, np.bool_)) or not isinstance(pool, (int, np.integer)) or pool <= 0:
+            raise ValueError("pool must be a positive integer")
+        pool = None if pool >= n else int(pool)
     budget = iteration_budget(prm)
     chunk = min(chunk, budget)
     full, rem = divmod(budget, chunk)
@@ -362,6 +377,15 @@ def transport_resident(fm, geom, prm, key, st, chunk=200, min_bucket=256):
         runs.append((n, s.fate.shape[0]))
         return out
 
+    if pool is not None:
+        # while inputs remain, each of the pool's lanes either finishes its particle or advances it a full chunk in
+        # every chunk; a particle has at most `per` chunks of budget: n (per + 1) / pool chunks, plus one budget for
+        # the drain
+        per = -(-budget // chunk)
+        out, _ = lanes.run_resident(run_chunk, st, _alive, _inert, key, max_chunks=-(-n * (per + 1) // pool) + per + 1,
+                                    min_bucket=min_bucket, pool=pool, strict=False)
+        lane_steps = sum(int(k) * m for k, m in runs)
+        return out._replace(fate=jnp.where(out.fate == 0, 9, out.fate)), lane_steps
     out, _ = lanes.run_resident(run_chunk, st, _alive, _inert, key, max_chunks=full, min_bucket=min_bucket,
                                 strict=False)
     lane_steps = sum(int(n) * m for n, m in runs)
@@ -379,13 +403,22 @@ def transport_resident(fm, geom, prm, key, st, chunk=200, min_bucket=256):
 
 def initial_state(key, x, p3, t, q, prm, pid=None):
     """State from start positions (N,3) mm, momenta (N,3) MeV/c, times (N,) ns and charges (N,), in float64, or in
-    float32 under jax.enable_x64(False). pid: particle ids for the per-particle keys (default 0..N-1)."""
+    float32 under jax.enable_x64(False). pid: particle ids (default 0..N-1) for the per-particle keys and the decay
+    proper time, each drawn from the particle's id: a slice of the inputs with its ids gets the rows of the whole."""
     fdt = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
     x, p3 = np.asarray(x, np.float64), np.asarray(p3, np.float64)
     p = np.linalg.norm(p3, axis=1)
     n = len(p)
-    tau_max = jax.random.exponential(key, (n,), fdt) * TAU_MU if prm.decay else jnp.full(n, jnp.inf, fdt)
+    pid = np.arange(n) if pid is None else np.asarray(pid)
+    if n and (pid.min() < 0 or pid.max() >= 2**32):
+        raise ValueError("particle ids must lie in [0, 2**32): the keys fold them in as uint32")
+    if prm.decay:
+        root = jax.random.fold_in(key, TAU_KEY_TAG)
+        tau_max = jax.vmap(lambda i: jax.random.exponential(jax.random.fold_in(root, i), (), fdt))(
+            jnp.asarray(pid, jnp.uint32)) * TAU_MU
+    else:
+        tau_max = jnp.full(n, jnp.inf, fdt)
     return State(jnp.asarray(x, fdt), jnp.asarray(p3 / p[:, None], fdt), jnp.asarray(p, fdt), jnp.asarray(t, fdt),
                  jnp.zeros(n, fdt), tau_max, jnp.asarray(q, fdt), jnp.zeros(n, jnp.int32),
                  jnp.full(n, -1, jnp.int32), jnp.zeros(n, jnp.int32),
-                 lane_keys(key, np.arange(n) if pid is None else pid), jnp.zeros(n, jnp.int32))
+                 lane_keys(key, pid), jnp.zeros(n, jnp.int32))
