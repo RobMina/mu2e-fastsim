@@ -161,7 +161,7 @@ def test_pre_pad_mm_is_each_stops_own_muons_for_its_own_stopper(monkeypatch):
     monkeypatch.setattr(S.trk_steps, "to_plane", to_plane)
     monkeypatch.setattr(S.trk_steps, "plane_y", lambda geom: y_plane)
     monkeypatch.setattr(S, "straw_box", lambda geom: (np.full(3, -1e9), np.full(3, 1e9)))
-    ps = S.to_plane_states(gen, [sa, sb], None, None, np.random.default_rng(4))
+    ps = S.to_plane_states(gen, [sa, sb], None, None, np.random.default_rng(4), pad=1000.0)
     assert far and len(ps["mu"]) == n - far                         # the far muons are left out of S1
     assert ps["preselected"] == [int(((i % 2 == k) & (off < 1000)).sum()) for k in (0, 1)]
     for k, stack in enumerate((sa, sb)):
