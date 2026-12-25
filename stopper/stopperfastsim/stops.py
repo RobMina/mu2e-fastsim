@@ -78,9 +78,10 @@ def preselect(mu, stack, pad=PAD_MM):
 
 
 def line_pad(mu, stack, top=1e5, tol=0.1):
-    """Per muon: the smallest pad (mm, to within `tol` above) for which `preselect` keeps it, i.e. how far its straight line from the vertex
-    (forward, downward only) misses the stopper's bounding box, each side widened alike (0 for a line through the
-    box, inf for an upward line or one that misses even at `top`)."""
+    """Per muon: the smallest pad (mm, to within `tol` above) for which `preselect` keeps it, i.e. how far its
+    straight line from the vertex (forward, downward only) misses the stopper's bounding box, each side widened alike
+    (0 for a line through the box, inf for an upward line or one that misses even at `top`). A run at a wider pad
+    (multi --pad) measures a narrower pad's loss as the share of its stops with pre_pad_mm above the narrower pad."""
     p = np.sqrt(mu.px ** 2 + mu.py ** 2 + mu.pz ** 2).to_numpy()
     o = mu[["x", "y", "z"]].to_numpy()
     d = mu[["px", "py", "pz"]].to_numpy() / p[:, None]

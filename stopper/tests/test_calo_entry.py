@@ -153,7 +153,7 @@ def test_clusters_place_each_stop_in_the_window_and_move_back():
     cl, n = CE.clusters(e, cc, jax.random.PRNGKey(0), run=_echo_run(seen))
     assert n["calo_events"] == 4 and n["late"] == 1 and n["entrants"] == 5 and n["batches"] == 2
     assert n["draws"] == 5 and n["steps"] == 0
-    assert [len(s[0]) for s in seen] == [3, 2]                 # batch of 2 calo events each: (1,0) + (1,1), then the rest
+    assert [len(s[0]) for s in seen] == [3, 2]                 # 2 calo events per batch: (1,0) + (1,1), then the rest
     for ev, tm, t in seen:
         first = {k: tm[ev == k].min() for k in np.unique(ev)}
         assert list(first.values()) == pytest.approx([CE.PLACE_NS] * len(first))
@@ -180,6 +180,36 @@ def test_clusters_batches_close_on_the_entrant_capacity():
     assert [sorted(set(s[0].tolist())) for s in seen] == [[0], [0, 1]]
     got = cl.sort_values("event").reset_index(drop=True)
     assert got.event.tolist() == [1, 2, 3] and got.t.tolist() == pytest.approx([5005.0, 9005.0, 105.0])
+
+
+def test_make_calo_chain_takes_off_the_bunch_time_smear_and_sizes_as_w7(monkeypatch):
+    """The chain gets the response with no reco bunch-time smear (the caller's is left as it was) and W7's per-event
+    capacities with 2 entrants per calo event."""
+    pytest.importorskip("jax")
+    from dataclasses import dataclass
+    from calofastsim import entrant_chain as ec
+
+    @dataclass
+    class Resp:
+        pbt_reco_sigma: float
+    got = {}
+    monkeypatch.setattr(ec, "pack_entrants", lambda library, dtype=None, **kw: "lib")
+    monkeypatch.setattr(ec, "make_entrant_chain",
+                        lambda lib, resp, caps, digi_response=None: got.update(resp=resp, caps=caps) or "chain")
+    r = Resp(0.5)
+    cc = CE.make_calo_chain({"a": np.zeros(2)}, r, batch=8, any_library=True)
+    assert got["resp"].pbt_reco_sigma == 0.0 and r.pbt_reco_sigma == 0.5
+    assert cc.chain == "chain" and cc.batch == 8 and cc.n_entrants == 16 and got["caps"].events == 8
+
+
+def test_kept_entrants_stay_clear_of_the_readout_end():
+    """The latest kept entrant (PLACE_NS + SPAN_NS) lands before the readout-end survival curve starts (its first
+    edge before the window end, digitization_end - pbtime - marker), with 50 ns left for the shower."""
+    from calofastsim import param_response
+    from calofastsim.readout import ReadoutConfig
+    end = ReadoutConfig().digitization_end - CE.W7_TIMING["pbtime"] - CE.W7_TIMING["marker"]
+    assert CE.PLACE_NS + CE.SPAN_NS + 50.0 < end + param_response.V_EDGES[0]
+    assert CE.PLACE_NS > ReadoutConfig().digitization_start - CE.W7_TIMING["marker"] + 50.0
 
 
 def test_clusters_of_no_entrants_and_a_stop_too_big_for_the_batch():

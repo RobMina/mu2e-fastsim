@@ -144,10 +144,12 @@ def test_pre_pad_mm_is_each_stops_own_muons_for_its_own_stopper(monkeypatch):
     y_plane = 0.5 * sa.height + 300.0
     p0 = _p_for_range(materials.get(G.AL6061), 60.0)
     off = 150.0 * ((i // 2) % 4)                                   # all four offsets at each stopper
-    zc = np.where(i % 2 == 0, 0.0, 5000.0) + T.PLATE_W
+    off[i % 10 == 9] = 3000.0                                       # and muons no stopper pre-selects, so the S1
+    zc = np.where(i % 2 == 0, 0.0, 5000.0) + T.PLATE_W              # subset is not all the muons
     gen = pd.DataFrame({"run": 1400, "subrun": 1, "event": i // 2 + 1, "idx": i % 2, "pdg": 13,
                         "x": sa.global_bbox(0.0)[1][0] + off, "y": y_plane + 5000.0, "z": zc,
                         "px": 0.0, "py": -p0, "pz": 0.0, "t": 10.0 + i})
+    far = int((off > 1000).sum())
 
     def to_plane(sub, geom, rng, world, **kw):
         k = len(sub)
@@ -160,11 +162,12 @@ def test_pre_pad_mm_is_each_stops_own_muons_for_its_own_stopper(monkeypatch):
     monkeypatch.setattr(S.trk_steps, "plane_y", lambda geom: y_plane)
     monkeypatch.setattr(S, "straw_box", lambda geom: (np.full(3, -1e9), np.full(3, 1e9)))
     ps = S.to_plane_states(gen, [sa, sb], None, None, np.random.default_rng(4))
-    assert ps["preselected"] == [n // 2, n // 2]
+    assert far and len(ps["mu"]) == n - far                         # the far muons are left out of S1
+    assert ps["preselected"] == [int(((i % 2 == k) & (off < 1000)).sum()) for k in (0, 1)]
     for k, stack in enumerate((sa, sb)):
         stops, _ = S.stops_in(ps, k, stack, np.random.default_rng(5 + k))
         mu = (stops.t0.to_numpy() - 10.0).astype(int)               # the muon each stop came from
-        assert len(stops) > 0.4 * n and (mu % 2 == k).all() and len(set(off[mu])) == 4
+        assert len(stops) > 0.35 * n and (mu % 2 == k).all() and len(set(off[mu])) == 4 and (off[mu] < 1000).all()
         assert (stops.pre_pad_mm.to_numpy() >= off[mu]).all()
         np.testing.assert_allclose(stops.pre_pad_mm, off[mu], atol=0.11)   # line_pad: within tol above
 
@@ -224,8 +227,8 @@ def test_line_pad_is_the_smallest_pad_preselect_keeps():
     u = np.array([0.6, -0.8, 0.0])                       # oblique, through (hi_x + 300, hi_y) moving +x and down
     o4 = np.array([hi[0] + 300.0, hi[1], c[2]]) - 4000.0 * u
     mu = pd.DataFrame({"x": [c[0], hi[0] + 500.0, c[0], o4[0]], "y": [5000.0, 5000.0, 5000.0, o4[1]],
-                       "z": [c[2], c[2], c[2], c[2]], "px": [0.0, 0.0, 0.0, 600.0], "py": [-1000.0, -1000.0, 1000.0, -800.0],
-                       "pz": [0.0, 0.0, 0.0, 0.0]})
+                       "z": [c[2], c[2], c[2], c[2]], "px": [0.0, 0.0, 0.0, 600.0],
+                       "py": [-1000.0, -1000.0, 1000.0, -800.0], "pz": [0.0, 0.0, 0.0, 0.0]})
     pad = S.line_pad(mu, s)
     assert pad[0] == 0.0 and pad[1] == pytest.approx(500.0, abs=0.1) and np.isinf(pad[2])
     # the widened box's top (y = hi + pad) meets the line at x = hi + 300 - 0.75 pad: inside when pad >= 300 / 1.75

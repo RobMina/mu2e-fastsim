@@ -81,7 +81,8 @@ def disk_geometry(library, shift="extracted"):
         shift = extracted_shift() if shift == "extracted" else np.zeros(3)
     shift = np.asarray(shift, float).reshape(3)
     origin = origin + shift                 # the front VD's local z is unchanged (it moves with the disk)
-    return SimpleNamespace(ids=ids, origin=origin, rot=rot, shift=shift, inner=np.asarray(library["geometry_disk_size_x"], float),
+    return SimpleNamespace(ids=ids, origin=origin, rot=rot, shift=shift,
+                           inner=np.asarray(library["geometry_disk_size_x"], float),
                            outer=np.asarray(library["geometry_disk_size_y"], float), front=np.asarray(front),
                            depth=(float(depth[0]), float(depth[-1])))
 
