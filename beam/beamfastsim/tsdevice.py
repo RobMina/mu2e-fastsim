@@ -1077,11 +1077,14 @@ def _bench_resident(vacuum_step=_VS, vacuum_turn_cap=_VT, ds=None, ds_long=0.0, 
     vacuum_turn_cap: approximation ts_vacuum_step, as Settings.vacuum_step_mm and Settings.vacuum_turn_cap; ds:
     approximation ds_step, the DS stage step [mm], None for the chain's transport.Params default; ds_long:
     approximation ds_long_step, as transport.Params.ds_long; material_step: approximation ts_material_step, as
-    Settings.material_step_mm; eloss_dtype: approximation ts_eloss_dtype, as make_ts_chunk, None: ELOSS_DTYPE)."""
+    Settings.material_step_mm; eloss_dtype: approximation ts_eloss_dtype, "default" or "float32", None:
+    ELOSS_DTYPE; in a float32 chain both are the same chain)."""
     names = ("TSDEV_REFERENCE", "TSDEV_GDML", "TSDEV_FIELD_CONFIG", "TSDEV_OFFLINE_ROOT", "TSDEV_MAPS", "TSDEV_DS_GEOM",
              "TSDEV_DS_OFFLINE_ROOT", "TSDEV_DS_MAP", "TSDEV_POOL", "TSDEV_DTYPE")
     eloss_dtype = ELOSS_DTYPE if eloss_dtype is None else eloss_dtype
     _loss_dtype(eloss_dtype)
+    if os.environ.get("TSDEV_DTYPE", "float64") == "float32":
+        eloss_dtype = "default"                  # a float32 chain samples in float32 at either level: one chain
     key = tuple(os.environ.get(name) for name in names) + (float(vacuum_step), float(vacuum_turn_cap),
                                                            None if ds is None else float(ds), float(ds_long),
                                                            float(material_step), eloss_dtype)
@@ -1098,6 +1101,14 @@ def _bench_resident(vacuum_step=_VS, vacuum_turn_cap=_VT, ds=None, ds_long=0.0, 
     return _BENCH_RESIDENT[key]
 
 
+def _bench_eloss_env():
+    """The tsdevice bench entries select the TS sampling dtype only through bench_chain(eloss_dtype=), so that the
+    bench's approximation record states it: TSDEV_ELOSS_DTYPE other than default is refused."""
+    if ELOSS_DTYPE != "default":
+        raise ValueError("the tsdevice bench entry does not read TSDEV_ELOSS_DTYPE (its record could not say so): "
+                         "select --approx ts_eloss_dtype=float32 instead")
+
+
 def bench_prepare(n, seed=None):
     """Shared-timer prepare: inputs, geometry and field loaded and on the device (reported as prepare_s).
     Paths from TSDEV_REFERENCE (one file, or several separated by ':' to stream them in one pass), TSDEV_GDML,
@@ -1109,6 +1120,7 @@ def bench_prepare(n, seed=None):
     ``seed``, and the transport of that pass runs with ``seed`` too, so every pass has its own input order and its
     own random histories. The references and the chain are loaded once per process and reused by later calls, as a
     production job loads them once and then processes new events."""
+    _bench_eloss_env()
     ref, chain = _bench_resident()
     rows = len(ref["pdg"])
     if seed is None:
@@ -1126,10 +1138,12 @@ def bench_chain(prepared, seed=20261107, vacuum_step=_VS, vacuum_turn_cap=_VT, d
     prepare (fresh inputs) carries the transport seed of its pass, which then replaces ``seed``. vacuum_step and
     vacuum_turn_cap other than the defaults (approximation ts_vacuum_step), a DS step ds (approximation ds_step;
     None: the chain's 5 mm), ds_long other than 0 (approximation ds_long_step), a material step other than 0.25 mm
-    (approximation ts_material_step) and eloss_dtype (approximation ts_eloss_dtype; None: ELOSS_DTYPE) run on a
-    chain built once for them."""
+    (approximation ts_material_step) and eloss_dtype "float32" (approximation ts_eloss_dtype; the bench refuses
+    TSDEV_ELOSS_DTYPE) run on a chain built once for them."""
+    _bench_eloss_env()
     chain, (x, p, t, pdg) = prepared[:2]
-    if (vacuum_step, vacuum_turn_cap, ds, ds_long, material_step, eloss_dtype) != (_VS, _VT, None, 0.0, _MS, None):
+    if (vacuum_step, vacuum_turn_cap, ds, ds_long, material_step, eloss_dtype) not in (
+            (_VS, _VT, None, 0.0, _MS, None), (_VS, _VT, None, 0.0, _MS, "default")):
         chain = _bench_resident(vacuum_step, vacuum_turn_cap, ds, ds_long, material_step, eloss_dtype)[1]
     if len(prepared) == 3:
         seed = prepared[2]
@@ -1174,9 +1188,9 @@ def main(argv=None):
     ap.add_argument("--material-step", type=float, default=_MS,
                     help="approximation ts_material_step: at most this much material [mm] per TS step (default "
                          "%(default)s, level fine; 1: level coarse)")
-    ap.add_argument("--eloss-dtype", choices=("default", "float32"), default=None,
+    ap.add_argument("--eloss-dtype", choices=("chain", "float32"), default=None,
                     help="approximation ts_eloss_dtype: float32 samples the TS energy loss in float32 inside a "
-                         "float64 chain (default: TSDEV_ELOSS_DTYPE, else the chain's dtype, level chain)")
+                         "float64 chain, chain in the chain's dtype (default: TSDEV_ELOSS_DTYPE, else chain)")
     ap.add_argument("--ds", type=float, default=None,
                     help="approximation ds_step: the DS stage step [mm] (default: transport.Params.ds, 5 mm, in the "
                          "W1 chain on any device)")
@@ -1203,13 +1217,15 @@ def main(argv=None):
         selection.set_effective("ts_vacuum_step", "fixed", "--vacuum-step <= --step")
     elif a.vacuum_turn_cap <= 0:
         selection.set_effective("ts_vacuum_step", "sagitta", "--vacuum-turn-cap 0")
-    if a.material_step > _MS:
+    if not a.material_step > 0:
+        ap.error("--material-step must be above 0")
+    if a.material_step > _MS:              # the record names the level; meta keeps the value (material_step_mm)
         selection.set_effective("ts_material_step", "coarse", f"--material-step {a.material_step:g}")
-    eloss_dtype = ELOSS_DTYPE if a.eloss_dtype is None else a.eloss_dtype
+    eloss_dtype = ELOSS_DTYPE if a.eloss_dtype is None else {"chain": "default"}.get(a.eloss_dtype, a.eloss_dtype)
     _loss_dtype(eloss_dtype)
     if a.dtype == "float32" or eloss_dtype == "default":   # float32 chain: the sampler runs in float32 at any level
         selection.set_effective("ts_eloss_dtype", "chain", "float32 chain" if a.dtype == "float32"
-                                else "--eloss-dtype default")
+                                else "--eloss-dtype chain")
     else:
         selection.set_effective("ts_eloss_dtype", "float32", "--eloss-dtype float32" if a.eloss_dtype
                                 else "TSDEV_ELOSS_DTYPE=float32")

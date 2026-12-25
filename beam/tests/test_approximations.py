@@ -395,6 +395,8 @@ def test_ts_material_step_and_eloss_dtype_levels_reach_the_chain(monkeypatch, tm
                       ("fine", "chain"), ("coarse", "chain"), ("fine", "chain"), ("fine", "float32")]
     with pytest.raises(SystemExit):        # an explicit option that contradicts the selected level is refused
         dev.main(base + ["--approx", "ts_material_step=coarse", "--material-step", "0.5"])
+    with pytest.raises(SystemExit):        # a cap of 0 would leave every material step unconverged
+        dev.main(base + ["--material-step", "0"])
     for name, key in (("ts_material_step", "material_step"), ("ts_eloss_dtype", "eloss_dtype")):
         a = BA.W1.get(name)
         assert a.default == a.fidelity and a.fast != a.default and a.default not in a.sets
@@ -403,6 +405,33 @@ def test_ts_material_step_and_eloss_dtype_levels_reach_the_chain(monkeypatch, tm
     assert BA.W1.get("ts_material_step").sets == {"coarse": {"material_step": 1.0}}
     assert BA.W1.get("ts_eloss_dtype").sets == {"float32": {"eloss_dtype": "float32"}}
     assert dev.Settings().material_step_mm == 0.25
+
+
+def test_tsdevice_bench_reads_the_eloss_dtype_only_from_its_keyword(monkeypatch):
+    """The tsdevice bench entries refuse TSDEV_ELOSS_DTYPE (the bench record states the level only from
+    bench_chain(eloss_dtype=)); in a float32 chain both ts_eloss_dtype levels share one chain."""
+    pytest.importorskip("jax")
+    from beamfastsim import tsdevice as dev
+    monkeypatch.setattr(dev, "ELOSS_DTYPE", "float32")
+    with pytest.raises(ValueError, match="TSDEV_ELOSS_DTYPE"):
+        dev.bench_prepare(4)
+    with pytest.raises(ValueError, match="TSDEV_ELOSS_DTYPE"):
+        dev.bench_chain((None, (None,) * 4), eloss_dtype="float32")
+    monkeypatch.setattr(dev, "ELOSS_DTYPE", "default")
+    built = []
+    monkeypatch.setattr(dev, "_BENCH_RESIDENT", {})
+    monkeypatch.setattr(dev, "load_references", lambda refs, limit=None: {})
+    monkeypatch.setattr(dev, "load_chain", lambda *a, **k: built.append(k["eloss_dtype"]) or len(built))
+    for name in ("TSDEV_REFERENCE", "TSDEV_GDML", "TSDEV_FIELD_CONFIG", "TSDEV_OFFLINE_ROOT", "TSDEV_MAPS",
+                 "TSDEV_DS_GEOM", "TSDEV_DS_OFFLINE_ROOT", "TSDEV_DS_MAP"):
+        monkeypatch.setenv(name, "x")
+    for dtype, chains in (("float32", ["default"]), ("float64", ["default", "float32"])):
+        built.clear()
+        monkeypatch.setenv("TSDEV_DTYPE", dtype)
+        assert dev._bench_resident()[1] == 1
+        assert dev._bench_resident(eloss_dtype="default")[1] == 1
+        assert dev._bench_resident(eloss_dtype="float32")[1] == len(chains)
+        assert built == chains
 
 
 def test_records_are_json_and_list_the_fixed_approximations():

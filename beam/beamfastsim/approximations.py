@@ -58,14 +58,14 @@ W1 = Workflow(
         Approximation(
             "ts_eloss_dtype", "TS stage energy-loss sampling precision in a float64 chain: the chain's dtype "
             "(default, chain), or float32 for the sampler's draws, its mean loss and its Gauss, Gamma and Urban "
-            "branches, with the ionisation sum, the transport and the DS stage kept in float64 (float32); a float32 "
-            "chain samples in float32 at both levels",
+            "branches, with the ionisation sum, the transport and the DS stage kept in float64 (level float32); a "
+            "float32 chain samples in float32 at both levels",
             levels=("chain", "float32"), default="chain", sets={"float32": {"eloss_dtype": "float32"}},
             fast="float32", fidelity="chain", alternative=NONE,
             stock="Geant4 samples the ionisation fluctuations in double precision; the chain level of a float64 "
                   "chain is the closer model",
-            switch="tsdevice --eloss-dtype; bench_chain(eloss_dtype=) (tsdevice only); TSDEV_ELOSS_DTYPE; "
-                   "make_ts_chunk(eloss_dtype=)"),
+            switch="tsdevice --eloss-dtype (or TSDEV_ELOSS_DTYPE); bench_chain(eloss_dtype=) (tsdevice only; the "
+                   "bench refuses TSDEV_ELOSS_DTYPE); make_ts_chunk(eloss_dtype=)"),
         Approximation(
             "ds_long_step", "DS stage step length in vacuum: up to 20 mm where no foil plane, the IPA wall, the TSdA "
             "and OPA regions or an exit surface lies within one step of the start (so none is stepped over), capped at "

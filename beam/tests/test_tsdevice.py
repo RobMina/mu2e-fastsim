@@ -168,41 +168,52 @@ def test_vacuum_turn_cap_levels():
     assert np.max(steps["long"]) < np.min(steps["fixed"])
 
 
+class HalfSlab(Tube):
+    """Tube with the aluminium slab only for lanes at x > -120 mm: lanes at x = -150 mm cross its z range in vacuum."""
+
+    def columns(self, a, b):
+        return jnp.where((a[:, 0] > -120.0)[:, None], super().columns(a, b), 0.0)
+
+
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-def test_material_step_levels(dtype):
-    """ts_material_step: the material cap binds only in material, so in the vacuum tube the coarse level (1 mm)
-    gives the fine level's (0.25 mm) transport exactly. In an aluminium slab both levels range every muon out
-    (a rare decay in flight is allowed), the coarse one in fewer steps on average, and the mean stopping depth agrees within
-    4 sigma plus 2 % of the depth (the bound is set here, before any run: a 1 mm cap on a ~14 mm range)."""
+def test_material_step_levels(monkeypatch, dtype):
+    """ts_material_step: the material cap binds only in material. In one pass, lanes that miss the slab get the same
+    transport at the coarse level (1 mm) as at the fine level (0.25 mm), bit for bit (every lane in one layout, no
+    gathered buckets or vacuum steps, so each lane runs the same arithmetic). Lanes that hit it range out at both
+    levels (a rare decay in flight is allowed), at the coarse level in fewer steps on average, and the mean per-muon
+    difference in stopping depth is within 4 sigma plus 2 % of the depth (bound set before any run)."""
+    monkeypatch.setattr(dev, "MATERIAL_FRACTION", 0.0)
+    monkeypatch.setattr(dev, "SHRINK_LEVELS", ())
     n = 200
-    rng = np.random.default_rng(9)
-    pz = rng.uniform(60.0, 90.0, n)                  # muon ranges ~5-25 mm of aluminium
+    hit = np.arange(n) % 2 == 0
+    pz = np.random.default_rng(9).uniform(60.0, 90.0, n)    # muon ranges ~5-25 mm of aluminium
     out = {}
     with dev.precision_scope(dtype):
-        x = np.tile([-100.0, 0, 0], (n, 1))
+        geom = HalfSlab(slab=40.0)
+        x = np.stack([np.where(hit, -100.0, -150.0), np.zeros(n), np.zeros(n)], 1)
         p = np.stack([np.zeros(n), np.zeros(n), pz], 1)
-        for geom_name, geom in (("vacuum", Tube()), ("slab", Tube(slab=40.0))):
-            for level, cap in (("fine", 0.25), ("coarse", 1.0)):
-                chunk = dev.make_ts_chunk(Zero(), geom, dev.Settings(step_mm=7.0, material_step_mm=cap), chunk=64)
-                out[geom_name, level] = dev.transport_ts(chunk, geom, x, p, np.zeros(n), np.full(n, 13),
-                                                         jax.random.PRNGKey(12), min_bucket=256)
+        for level, cap in (("fine", 0.25), ("coarse", 1.0)):
+            settings = dev.Settings(step_mm=7.0, material_step_mm=cap, vacuum_step_mm=0.0)
+            chunk = dev.make_ts_chunk(Zero(), geom, settings, chunk=64)
+            out[level] = dev.transport_ts(chunk, geom, x, p, np.zeros(n), np.full(n, 13), jax.random.PRNGKey(12),
+                                          min_bucket=256)
+    fine, coarse = out["fine"], out["coarse"]
+    assert np.mean(np.asarray(fine.fate)[~hit] == dev.DS) >= 0.97        # the misses fly through to the plane
     for f in dev.TSState._fields:
-        if f != "hist":
-            np.testing.assert_array_equal(np.asarray(getattr(out["vacuum", "coarse"], f)),
-                                          np.asarray(getattr(out["vacuum", "fine"], f)), err_msg=f)
-    depth, steps = {}, {}
-    for level in ("fine", "coarse"):
-        o = out["slab", level]
+        if getattr(fine, f) is not None and f != "hist":
+            np.testing.assert_array_equal(np.asarray(getattr(coarse, f))[~hit], np.asarray(getattr(fine, f))[~hit],
+                                          err_msg=f)
+    both = hit.copy()
+    for o in (fine, coarse):
         fate = np.asarray(o.fate)
-        rangeout = fate == dev.RANGEOUT
-        assert np.all(rangeout | (fate == dev.MU_DECAY)) and rangeout.sum() >= n - 5, level
+        assert np.all((fate[hit] == dev.RANGEOUT) | (fate[hit] == dev.MU_DECAY))
         assert not np.any(fate == dev.UNCONVERGED)
-        depth[level] = np.asarray(o.x, np.float64)[rangeout, 2] - 40.0
-        steps[level] = np.asarray(o.steps)[rangeout].mean()
-    assert steps["coarse"] < steps["fine"], steps     # the 5 % loss cap sets the range-out tail at both levels
-    d, c = depth["fine"], depth["coarse"]
-    sigma = np.hypot(d.std() / np.sqrt(len(d)), c.std() / np.sqrt(len(c)))
-    assert abs(c.mean() - d.mean()) < 4 * sigma + 0.02 * d.mean(), (d.mean(), c.mean(), sigma)
+        both &= fate == dev.RANGEOUT
+    assert both.sum() >= hit.sum() - 5
+    assert np.asarray(coarse.steps)[both].mean() < np.asarray(fine.steps)[both].mean()
+    d = np.asarray(fine.x, np.float64)[both, 2] - 40.0
+    diff = np.asarray(coarse.x, np.float64)[both, 2] - 40.0 - d
+    assert abs(diff.mean()) < 4 * diff.std() / np.sqrt(len(diff)) + 0.02 * d.mean(), (diff.mean(), diff.std())
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
