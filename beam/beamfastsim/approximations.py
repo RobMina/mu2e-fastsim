@@ -43,16 +43,20 @@ W1 = Workflow(
             switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=); "
                    "Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
         Approximation(
-            "ds_long_step", "DS stage step length in vacuum: the 5 mm RK4 step everywhere (default, short), or up to "
-            "20 mm where no foil plane, the IPA wall, the TSdA and OPA regions or an exit surface lies within one step "
-            "of the start (so none is stepped over), capped at 0.25 rad of gyration and at the flight left before the "
-            "sampled decay (long)",
-            levels=("short", "long"), default="short", sets={"long": {"ds_long": 20.0}}, fast="long",
-            fidelity="short", alternative=NONE,
+            "ds_long_step", "DS stage step length in vacuum: up to 20 mm where no foil plane, the IPA wall, the TSdA "
+            "and OPA regions or an exit surface lies within one step of the start (so none is stepped over), capped at "
+            "0.25 rad of gyration and at the flight left before the sampled decay, in beamfastsim run/point (B3) on a "
+            "CPU device, the DS step everywhere otherwise (default, platform; the W1 chain's DS stage keeps the DS "
+            "step at this level), the DS step everywhere (short) or the long vacuum step everywhere (long)",
+            levels=("platform", "short", "long"), default="platform",
+            sets={"short": {"ds_long": 0.0}, "long": {"ds_long": 20.0}}, fast="long", fidelity="short",
+            alternative=NONE,
             stock="Geant4 steps the DS vacuum by its own field-propagation limits; both levels are the fastsim's RK4, "
-                  "the long level with 4x longer chords in vacuum only",
+                  "the long level with up to 4x longer chords in vacuum only. On stock DS-entrance muons the long "
+                  "step passes every declared check against the short one in both dtypes (stop fraction, foil "
+                  "profile, stop radius, time quantiles, upstream losses), alone and with the 10 mm DS step",
             switch="tsdevice --ds-long; bench_chain(ds_long=); beamfastsim run/point --ds-long; "
-                   "transport.Params.ds_long, ds_long_turn"),
+                   "transport.Params.ds_long, ds_long_turn, transport.b3_ds_long"),
     ),
     fixed={
         "pion_nuclear_interactions": "not modelled: pions reaching the DS are counted, not transported",

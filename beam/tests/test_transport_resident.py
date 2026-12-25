@@ -232,7 +232,8 @@ def test_point_copies_tiles_the_table(tmp_path, monkeypatch):
 
 def test_point_ds_step_default_is_the_platform_level(tmp_path, monkeypatch):
     """beamfastsim point without --ds takes transport.b3_ds_step() (approximation ds_step, level platform: 10 mm on a
-    CPU device); --ds overrides it; the step is recorded in point_meta.json."""
+    CPU device), and without --ds-long transport.b3_ds_long() (approximation ds_long_step, level platform: 20 mm on a
+    CPU device); the options override them; both are recorded in point_meta.json."""
     import json
     from beamfastsim import __main__ as cli, fieldmap, g4ref
     monkeypatch.setattr(transport, "_layer", _stop_at_layer)
@@ -247,6 +248,12 @@ def test_point_ds_step_default_is_the_platform_level(tmp_path, monkeypatch):
         cli.main(["point", "--g4", "t.npz", "--out", str(out), "--z-up", "3990"] + extra)
         assert json.loads((out / "point_meta.json").read_text())["params"]["ds"] == want
     assert transport.b3_ds_step() == (10.0 if jax.devices()[0].platform == "cpu" else 5.0)
+    for extra, want in (([], transport.b3_ds_long()), (["--ds-long", "0"], 0.0), (["--ds-long", "20"], 20.0)):
+        out = tmp_path / f"long{len(extra)}{want}"
+        cli.main(["point", "--g4", "t.npz", "--out", str(out), "--z-up", "3990"] + extra)
+        assert json.loads((out / "point_meta.json").read_text())["params"]["ds_long"] == want
+    assert transport.b3_ds_long() == (20.0 if jax.devices()[0].platform == "cpu" else 0.0)
+    assert (transport.b3_ds_long("cpu"), transport.b3_ds_long("gpu")) == (20.0, 0.0)
 
 
 @pytest.mark.parametrize("z,expect", [(4000.0, 20.0), (4985.0, 2.0), (5030.0, 20.0), (5015.0, 2.0)])

@@ -53,6 +53,18 @@ def b3_ds_step(platform=None):
     return DS_STEP_CPU_MM if platform == "cpu" else DS_STEP_MM
 
 
+DS_LONG_CPU_MM = 20.0    # beamfastsim run/point (B3) on a CPU device: approximation ds_long_step, level platform
+
+
+def b3_ds_long(platform=None):
+    """The DS vacuum step [mm] of beamfastsim run/point when --ds-long is not given (approximation ds_long_step,
+    default level platform): DS_LONG_CPU_MM on a CPU device, 0 (off: every step Params.ds) otherwise. platform: a JAX
+    platform name (default: that of the first device)."""
+    if platform is None:
+        platform = jax.devices()[0].platform
+    return DS_LONG_CPU_MM if platform == "cpu" else 0.0
+
+
 class Params(NamedTuple):
     ds: float = DS_STEP_MM      # step [mm]
     n_slices: int = 4           # energy-loss slices per layer crossing
