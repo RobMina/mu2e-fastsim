@@ -494,9 +494,9 @@ def test_tc_loops_levels(precision, tmp_path, monkeypatch):
 def test_tc_loops_once_lanes(precision, tmp_path, monkeypatch):
     """With LOOPS "once" (approximation tc_loops) the backend default runs every gathered cluster in one vmapped step,
     on a CPU too (stock and bulk keep one cluster per step there). In the pairs and compact paths one cluster per step
-    and all at once give the same clusters: validity, the same hits in the same order, nsh and calo bit for bit, t0 and
-    position to the bulk sums' float32 rounding (t0 to 1e-6), t0err (a difference of sums) to 0.05 ns; also with
-    tc_median=exact and tc_sums=tree (no per-cluster loop left)."""
+    and all at once give the same clusters: validity, the same hits in the same order, nsh and calo bit for bit, t0,
+    t0err and position to float rounding; also with tc_median=exact and tc_sums=tree (no per-cluster loop left), whose
+    float32 tree sums allow t0 to 1e-6 and t0err (a difference of sums) to 0.05 ns."""
     jax = pytest.importorskip("jax")
     from trigger.device import timecluster as TC
     _, dnets = _nets(tmp_path)
@@ -533,10 +533,13 @@ def test_tc_loops_once_lanes(precision, tmp_path, monkeypatch):
             for k in ("t0", "t0err", "pos"):
                 assert np.asarray(a[k]).dtype == np.asarray(b[k]).dtype, (med, sums, k)
             for e in range(E):
-                # vmapped lanes reduce the float32 sums in another order: t0 (~1e3 ns) moves by a few float32 ulps
-                # (CI: 4 ulps, 2.4e-4 ns), and t0err, the difference wm2 / sw - mean^2, of a narrow cluster by up to
-                # ~0.02 ns (as pairs vs full in test_tc_sums_levels); the W8 decisions stay equal
-                _close(_unpack(a, e, TC.ORDER_NONE), _unpack(b, e, TC.ORDER_NONE), 2e-3, 0.05, t0_rtol=1e-6)
+                # stock sums are float64: float rounding only. tc_sums=tree reduces float32 sums in another order
+                # with vmapped lanes: t0 (~1e3 ns) moved by 4 float32 ulps in CI (2.4e-4 ns), and t0err, the
+                # difference wm2 / sw - mean^2, by 0.0155 ns on this sample (a cancellation, not a bound; as pairs
+                # vs full in test_tc_sums_levels); the W8 decisions stayed equal
+                tol = dict(t0err_rtol=1e-5) if sums == "stock" else dict(t0err_rtol=2e-3, t0err_atol=0.05,
+                                                                          t0_rtol=1e-6)
+                _close(_unpack(a, e, TC.ORDER_NONE), _unpack(b, e, TC.ORDER_NONE), **tol)
             nvalid += int(np.asarray(a["valid"]).sum())
         assert nvalid >= 12, (med, sums, nvalid)
     monkeypatch.setattr(TC, "LANES", None)

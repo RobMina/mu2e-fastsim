@@ -34,7 +34,9 @@ The pair paths (time_clusters_multi_pairs, refine_pairs) run the gathered cluste
 each cluster's loops run its own iteration counts, and all at once (vmapped) on a GPU, and on a CPU with tc_loops=once
 (`LANES`, `_lanes`); refine evaluates the MVA on the members, REFINE_CAP rows at a time; the P^2 median and
 clusterMean loops take UNROLL samples per iteration (`_unroll`: 1 on a CPU, 4 elsewhere). Neither changes a value
-(with tc_loops bulk / once the bulk sums may move in their last bits, as between the paths).
+beyond float rounding: with tc_loops bulk / once the bulk sums may move in their last bits, and with tc_sums=tree the
+float32 tree sums move t0 / position by a few float32 ulps and t0err (a difference of sums) by more, as between the
+paths; a hit at a cut edge could then change membership (not seen on the development dumps).
 
 Approximation tc_median (W8, off by default): `MEDIAN = "exact"` takes each cluster's starting t0 and position from
 the lower weighted median of the members (a sort, `_wmed`) in place of boost's P^2 estimate; "p2" (the default) is
@@ -845,7 +847,8 @@ def _lanes(n):
     K, E x producers per group on the default path, 8 times that with calo-seeded clusters.
     With LOOPS "once" (approximation tc_loops) a CPU backend takes all n too: the prefilter, refinement and recovery
     are one bulk pass each, so a cluster's only loops left are the P^2 median and the clusterMean sums (none with
-    tc_median=exact and tc_sums=tree), and one vectorised step over every cluster replaces n sequential steps."""
+    tc_median=exact and tc_sums=tree), and one vectorised step over every cluster replaces n sequential steps
+    (the same clusters as one lane on the test sample and in a 13,000-event bench; float sums may round differently)."""
     if LANES is not None:
         return max(1, int(LANES))
     if jax.default_backend() != "cpu" or _loops() == "once":
