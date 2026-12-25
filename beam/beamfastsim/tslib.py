@@ -693,7 +693,7 @@ def bench_prepare(n, seed=None):
     """Shared-timer prepare: tsdevice.bench_prepare's inputs and chain (TSDEV_* variables) and the library from
     TSLIB_PATH on the device in the chain's dtype, checked against the TSDEV_* chain's identity with the default TS
     Settings (loaded once per process)."""
-    prepared = TD.bench_prepare(n, seed)
+    prepared = TD._bench_prepare(n, seed)     # the library replaces the TS stage: TSDEV_ELOSS_DTYPE is its identity's
     return (prepared[0], _bench_library(prepared[0].dtype)) + tuple(prepared[1:])
 
 

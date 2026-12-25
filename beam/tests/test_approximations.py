@@ -432,6 +432,19 @@ def test_tsdevice_bench_reads_the_eloss_dtype_only_from_its_keyword(monkeypatch)
         assert dev._bench_resident(eloss_dtype="default")[1] == 1
         assert dev._bench_resident(eloss_dtype="float32")[1] == len(chains)
         assert built == chains
+    # bench_chain builds no chain for the default level, named or not: it runs on the prepared one
+    monkeypatch.setattr(dev, "_bench_resident", lambda *a, **k: pytest.fail("rebuilt the chain"))
+    monkeypatch.setattr(dev, "run_chain", lambda chain, *a: (chain, chain))
+    for kw in ({}, {"eloss_dtype": None}, {"eloss_dtype": "default"}, {"material_step": 0.25}):
+        with pytest.raises(AttributeError):          # the stub chain has no fates: the call reached run_chain
+            dev.bench_chain(("prepared", (1, 2, 3, 4)), **kw)
+    # tslib's prepare (the library replaces the TS stage) does not refuse TSDEV_ELOSS_DTYPE
+    from beamfastsim import tslib
+    monkeypatch.setattr(dev, "ELOSS_DTYPE", "float32")
+    monkeypatch.setattr(dev, "_bench_prepare", lambda n, seed=None: ("chain", "data"))
+    monkeypatch.setattr(tslib, "_bench_library", lambda dtype: "library")
+    with pytest.raises(AttributeError):                  # "chain" has no dtype: reached past the prepare
+        tslib.bench_prepare(4)
 
 
 def test_records_are_json_and_list_the_fixed_approximations():

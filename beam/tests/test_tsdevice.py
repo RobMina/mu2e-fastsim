@@ -178,12 +178,15 @@ class HalfSlab(Tube):
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_material_step_levels(monkeypatch, dtype):
     """ts_material_step: the material cap binds only in material. In one pass, lanes that miss the slab get the same
-    transport at the coarse level (1 mm) as at the fine level (0.25 mm), bit for bit (every lane in one layout, no
-    gathered buckets or vacuum steps, so each lane runs the same arithmetic). Lanes that hit it range out at both
+    transport at the coarse level (1 mm) as at the fine level (0.25 mm), bit for bit (every lane in one layout: no
+    gathered material, shortening, dE/dx or DS-plane buckets, no vacuum steps, no compaction below the 256-lane
+    bucket, so each lane runs the same arithmetic in both runs). Lanes that hit it range out at both
     levels (a rare decay in flight is allowed), at the coarse level in fewer steps on average, and the mean per-muon
     difference in stopping depth is within 4 sigma plus 2 % of the depth (bound set before any run)."""
     monkeypatch.setattr(dev, "MATERIAL_FRACTION", 0.0)
     monkeypatch.setattr(dev, "SHRINK_LEVELS", ())
+    monkeypatch.setattr(dev, "DEDX_FRACTION", 0.0)
+    monkeypatch.setattr(dev, "CROSS_FRACTION", 1.0)
     n = 200
     hit = np.arange(n) % 2 == 0
     pz = np.random.default_rng(9).uniform(60.0, 90.0, n)    # muon ranges ~5-25 mm of aluminium

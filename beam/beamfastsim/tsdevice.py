@@ -1110,6 +1110,12 @@ def _bench_eloss_env():
 
 
 def bench_prepare(n, seed=None):
+    """The tsdevice bench entry's prepare: _bench_prepare, refusing TSDEV_ELOSS_DTYPE (_bench_eloss_env)."""
+    _bench_eloss_env()
+    return _bench_prepare(n, seed)
+
+
+def _bench_prepare(n, seed=None):
     """Shared-timer prepare: inputs, geometry and field loaded and on the device (reported as prepare_s).
     Paths from TSDEV_REFERENCE (one file, or several separated by ':' to stream them in one pass), TSDEV_GDML,
     TSDEV_FIELD_CONFIG, TSDEV_OFFLINE_ROOT, TSDEV_MAPS, TSDEV_DS_GEOM, TSDEV_DS_OFFLINE_ROOT, TSDEV_DS_MAP; TSDEV_POOL
@@ -1120,7 +1126,6 @@ def bench_prepare(n, seed=None):
     ``seed``, and the transport of that pass runs with ``seed`` too, so every pass has its own input order and its
     own random histories. The references and the chain are loaded once per process and reused by later calls, as a
     production job loads them once and then processes new events."""
-    _bench_eloss_env()
     ref, chain = _bench_resident()
     rows = len(ref["pdg"])
     if seed is None:
