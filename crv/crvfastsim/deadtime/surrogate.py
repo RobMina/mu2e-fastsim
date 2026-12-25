@@ -15,7 +15,8 @@ that made them:
   the window make no coincidence and those at its edges make truncated ones, so a cell there draws only cells of
   its own place in the window.
 - Context classes (opt-in, both off by default): with ``context_ns``, the onset bins of the cell's unit within
-  ``context_ns`` on either side of the cell, outside the cell's own window, binned in ``context_edges``; with
+  ``context_ns`` on either side of the cell, outside the cell's own window (``context_side`` "before": only the
+  ``context_ns`` before that window), binned in ``context_edges``; with
   ``activity_quantiles``, the onset cells of the cell's microbunch (all units), binned at those quantiles of the
   training microbunches (the edges are fixed at training and kept in the library's config). A cell's coincidences
   depend on the activity around it (pile-up, combinations across tracks), which the deposits of its own window do
@@ -37,7 +38,8 @@ that made them:
   above threshold are not reproduced: training reports their share (``unexplained``).
 - Device response: ``surrogate_jax.DeviceSurrogate`` runs ``apply`` in fixed-shape JAX programs over groups of
   microbunches, the library resident on the device (``deadtime_resident --surrogate``); with the same explicit draws
-  (``apply(..., draws=)``) it gives the same table. This module stays the reference.
+  (``apply(..., draws=)``) it gives the same table up to the order of the deposit sums (a sum within rounding of a
+  threshold or edep edge can key its cell otherwise). This module stays the reference.
 
 Records are whole coincidences (time, start, end, PE, hits, layers, PE per layer and side, position, sector type,
 first bar), so the ladder's rungs and quality cuts read them as the exact table. Fidelity is checked against the
@@ -71,6 +73,7 @@ class SurrogateConfig:
     edge_ns: float = 150.0               # bins this close to an edge of the window are keyed one by one
     context_ns: float | None = None      # context class: onset bins of the unit this close, outside the own window
     context_edges: tuple = (1, 2, 4)     # ... binned at these counts
+    context_side: str = "both"           # "both": within context_ns on either side; "before": the context_ns before it
     activity_quantiles: tuple | None = None   # activity class: the microbunch's onset cells, at these quantiles
     activity_edges: tuple | None = None  # ... of the training microbunches (set at training)
     min_group: int = 1                   # fewer entries under a key: fall back to the next coarser key
@@ -98,6 +101,8 @@ class Units:
         self.layer = np.asarray(layer, np.int64)
         self.n = len(keys)
         self.n_layers = max(4, int(self.layer.max(initial=0)) + 1)
+        if self.n_layers >= 8:
+            raise ValueError(f"{self.n_layers} layers: the surrogate keys and scores hold layer counts below 8")
         first = np.zeros(self.n, np.int64)
         first[self.unit[::-1]] = np.arange(len(self.unit))[::-1]
         self.k = np.asarray(k_of_sector, np.int64)[sector[first]]
@@ -182,9 +187,20 @@ def _context(cur, pe_, cfg):
 
     def span(lo, hi):                                  # onset bins in [lo, hi] per bin, clipped to the bunch
         lo, hi = np.clip(lo, 0, nb), np.clip(hi + 1, 0, nb)
-        return cs[:, hi] - cs[:, lo]
+        return cs[:, np.maximum(hi, lo)] - cs[:, lo]
     b = np.arange(nb)
-    return span(b - c, b + c) - span(b - look, b), act
+    return _context_count(span, b, c, look, cfg.context_side), act
+
+
+def _context_count(span, b, c, look, side):
+    """The context count of bins b from span(lo, hi) (onset bins in [lo, hi]): either side within c bins, the own
+    window (the lookback and the bin) left out; or, side "before", the c bins before the own window (the activity a
+    deadtime or a pile-up of the cell's response follows)."""
+    if side == "both":
+        return span(b - c, b - look - 1) + span(b + 1, b + c)
+    if side == "before":
+        return span(b - look - c, b - look - 1)
+    raise ValueError(f"context_side {side!r}: 'both' or 'before'")
 
 
 def _classes(ctx, act, cfg):
@@ -264,6 +280,8 @@ class Collector:
 
     def build(self):
         """The library (a dict of arrays; save with np.savez)."""
+        if not self.cells:
+            raise ValueError("no training batch: Collector.add first")
         cfg = self.cfg
         cells = {k: np.concatenate([c[k] for c in self.cells]) for k in self.cells[0]}
         rec = {k: np.concatenate([c[k] for c in self.coinc]) for k in self.coinc[0]}
@@ -322,6 +340,7 @@ class Collector:
         ko = np.argsort(levels[0], kind="stable")
         out = dict(config=json.dumps(dataclasses.asdict(cfg)),
                    cell_key=levels[0][ko], cell_first=first[ko], cell_count=count[ko], coarse_key=levels[-1][ko],
+                   n_units=self.units.n, n_layers=self.units.n_layers, n_bins=nb,
                    n_bunches=self.n, n_coinc=len(rec["ev"]), n_attributed=int(keep.sum()),
                    unexplained=float(1.0 - keep.mean()) if len(keep) else 0.0)
         out.update({f"key_l{i}": k[ko] for i, k in enumerate(levels[1:-1], 1)})
@@ -360,11 +379,23 @@ def _groups(lib):
     return out
 
 
-def apply(steps, timing, lib, units, rng, draws=None):
+def check_library(lib, units):
+    """A library built for another geometry (counter units, layers, time bins) keys other modules: refuse it."""
+    cfg = _config(lib["config"])
+    want = dict(n_units=units.n, n_layers=units.n_layers, n_bins=_bins(cfg))
+    have = {k: int(lib[k]) for k in want if k in lib}
+    bad = {k: (have[k], v) for k, v in want.items() if k in have and have[k] != v}
+    if bad:
+        raise ValueError(f"library built for another geometry (library, here): {bad}")
+
+
+def apply(steps, timing, lib, units, rng, draws=None, stats=None):
     """The surrogate coincidence table of a batch of microbunches (events are timing rows; fastmc.coinc_table's
     columns, bar the first member's). draws (optional; rng is then not used): one uniform per cell with a layer above
     threshold, in (microbunch, unit, bin) order, the draw of the cell at whichever key level it resolves (surrogate_jax
-    takes the same array: the same table); without them each level draws from rng."""
+    takes the same array: the same table); without them each level draws from rng. stats (optional dict): adds the
+    cells resolved per key level (finest first, then unresolved) to stats["levels"]."""
+    check_library(lib, units)
     cfg = _config(lib["config"])
     pe_, pu, nlay, cur, eb, _ = _features(steps, timing, units, cfg)
     ctx, act = _context(cur, pe_, cfg)
@@ -397,6 +428,10 @@ def apply(steps, timing, lib, units, rng, draws=None):
         draw = ((rng.random(len(j)) if draws is None else draws[j]) * count[qa[ok]]).astype(np.int64)
         chosen[j] = order[first[qa[ok]] + draw]
         todo[j] = False
+        if stats is not None:
+            stats.setdefault("levels", [0] * (len(groups) + 1))[lvl] += len(j)
+    if stats is not None:
+        stats.setdefault("levels", [0] * (len(groups) + 1))[-1] += int(todo.sum())
     live = chosen >= 0
     cell = chosen[live]
     cnt = lib["cell_count"][cell]
@@ -417,6 +452,9 @@ def apply(steps, timing, lib, units, rng, draws=None):
 
 
 # ------------------------------------------------------------------------------------------------------------ CLI
+UNEXPLAINED_MAX = 0.05     # --train-from: a larger share of coincidences without a cell means a mismatched table
+
+
 def _floats(text):
     return tuple(float(x) for x in text.split(",") if x.strip())
 
@@ -438,13 +476,17 @@ def _parser():
                          "own window); off by default")
     ap.add_argument("--context-edges", type=_ints, default=SurrogateConfig.context_edges,
                     help="with --train-from: context class edges (onset bins), comma separated (default 1,2,4)")
+    ap.add_argument("--context-side", choices=("both", "before"), default="both",
+                    help="with --train-from: the context class counts onset bins on both sides of a cell (default) or "
+                         "only before its window")
     ap.add_argument("--activity-quantiles", type=_floats, default=None,
                     help="with --train-from: activity class, the microbunch's onset cells binned at these quantiles "
                          "of the training microbunches, comma separated (e.g. 0.5,0.8,0.95); off by default")
     ap.add_argument("--min-group", type=int, default=1,
                     help="with --train-from: a key with fewer entries falls back to the next coarser key (default 1)")
     ap.add_argument("--pools", type=Path, required=True, help="manifest JSON of dumped pool files")
-    ap.add_argument("--tracks", type=Path, required=True, help="npz with t_trk: stock selected track times")
+    ap.add_argument("--tracks", type=Path, default=None,
+                    help="npz with t_trk: stock selected track times (required unless --train-from)")
     ap.add_argument("--bunches", type=int, default=2000)
     ap.add_argument("--batch", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=20261206)
@@ -471,6 +513,8 @@ def main(argv=None):
     window = tuple(float(x) for x in rc.chain_config(jax=True).window)
     if a.train_from:
         return _train_from(a, pools, units, approx, window)
+    if a.tracks is None:
+        raise SystemExit("--tracks is required to apply the library")
     lib = load(a.lib)
     t_setup = time.perf_counter() - t0
     rng = np.random.default_rng(a.seed)                 # the exact route's mixing draws, in the same order
@@ -479,6 +523,7 @@ def main(argv=None):
     timing_all = FM.event_timing(a.bunches, rng, law)
     srng = np.random.default_rng([a.seed, 3])
     parts, t_mix, t_resp, cursor, n_steps = [], 0.0, 0.0, None, 0
+    lstats = {}
     for b0 in range(0, a.bunches, a.batch):
         b1 = min(b0 + a.batch, a.bunches)
         t0 = time.perf_counter()
@@ -488,7 +533,7 @@ def main(argv=None):
         tm = onspill.EventTiming(timing_all.keys[:b1 - b0], timing_all.mc_pbtime[b0:b1],
                                  timing_all.reco_pbtime[b0:b1], timing_all.event_length[b0:b1], law.period)
         t0 = time.perf_counter()
-        c = apply(steps, tm, lib, units, srng)
+        c = apply(steps, tm, lib, units, srng, stats=lstats)
         t_resp += time.perf_counter() - t0
         c["ev"] = c["ev"] + b0
         parts.append(c)
@@ -497,7 +542,7 @@ def main(argv=None):
                                            np.random.default_rng([a.seed, 2]), counters, approx, np.float64)
     rep = dict(route="surrogate", lib=str(a.lib), lib_config=json.loads(str(lib["config"])), bunches=a.bunches,
                seed=a.seed, rc=a.rc, steps=n_steps, coinc=int(len(coinc["ev"])),
-               timing_s=dict(setup=t_setup, mix=t_mix, response=t_resp),
+               timing_s=dict(setup=t_setup, mix=t_mix, response=t_resp), cells_by_level=lstats.get("levels"),
                s_per_bunch=dict(mix=t_mix / a.bunches, response=t_resp / a.bunches,
                                 total=(t_mix + t_resp) / a.bunches),
                coinc_per_bunch=FM.per_bunch_rates(coinc, a.bunches, names), ladder=FM._ladder_rep(lad))
@@ -525,6 +570,7 @@ def _train_from(a, pools, units, approx, window):
     if a.min_group < 1:
         raise SystemExit("--min-group must be at least 1")
     cfg = SurrogateConfig(window=window, context_ns=a.context_ns, context_edges=tuple(a.context_edges),
+                          context_side=a.context_side,
                           activity_quantiles=a.activity_quantiles, min_group=a.min_group)
     collector, cursor = Collector(units, cfg), None
     for b0 in range(0, a.bunches, a.batch):
@@ -536,6 +582,9 @@ def _train_from(a, pools, units, approx, window):
         c = {k: (v[sel] - b0 if k == "ev" else v[sel]) for k, v in C.items() if np.ndim(v) and len(v) == len(ev)}
         collector.add(steps, tm, c)
     lib = collector.build()
+    if float(lib["unexplained"]) > UNEXPLAINED_MAX:
+        raise SystemExit(f"{lib['unexplained']:.1%} of the coincidences have no cell: does {a.train_from} come from "
+                         "these pools, seed, --batch and intensity law?")
     save(lib, a.lib)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(dict(route="surrogate-train", coinc=str(a.train_from), lib=str(a.lib),

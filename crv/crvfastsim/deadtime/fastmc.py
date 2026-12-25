@@ -412,7 +412,8 @@ def _design_response(text):
     fields = json.loads(text)
     for k in ("sector_pe_scale", "sector_t_offset"):
         if k in fields:
-            fields[k] = tuple((str(n), float(v)) for n, v in fields[k])
+            v = fields[k]
+            fields[k] = tuple((str(n), float(x)) for n, x in (v.items() if isinstance(v, dict) else v))
     return DM.DesignResponse(**fields)
 
 

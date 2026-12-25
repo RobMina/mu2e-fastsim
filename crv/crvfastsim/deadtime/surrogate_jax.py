@@ -33,7 +33,9 @@ int32); per bar its unit and layer, per unit its sector's k. Built once from ``s
 
 Precision: integer keys, indices and counts are 64- or 32-bit (x64 must be on, as everywhere in the repo); deposits,
 times and records in the device float (``mu2efastsim.precision.FLOAT`` unless ``dtype`` is given). In float64 the
-table equals NumPy's for the same draws; in float32 a step within float32 rounding of a bin edge, or a deposit sum
+table equals NumPy's for the same draws up to the order of the deposit sums (host np.add.at against an XLA
+scatter-add: a sum within rounding of a threshold or edep edge can key its cell otherwise; the tests use exactly
+representable inputs); in float32 a step within float32 rounding of a bin edge, or a deposit sum
 within it of a threshold or edep edge, can key its cell otherwise, and record times carry float32 rounding (~1e-4 ns
 at 1e3 ns).
 
@@ -92,6 +94,7 @@ class DeviceSurrogate:
             raise ValueError("u must be at least 1")
         self.u, self.rows_quantum = int(u), int(rows_quantum)
         self.capacity = _round_up(capacity if capacity else CAPACITY_PER_BUNCH * self.u, CAPACITY_STEP)
+        S.check_library(lib, units)
         self.cfg = cfg = S._config(lib["config"])
         self.nb, self.nl, self.nu = S._bins(cfg), int(units.n_layers), int(units.n)
         groups = S._groups(lib)
@@ -180,8 +183,8 @@ class DeviceSurrogate:
 
                 def span(lo, hi):                          # surrogate._context's span (static bounds)
                     lo, hi = np.clip(lo, 0, nb), np.clip(hi + 1, 0, nb)
-                    return cs1[:, hi] - cs1[:, lo]
-                cc = jnp.searchsorted(jnp.asarray(ctx_edges), span(bb - c, bb + c) - span(bb - look, bb),
+                    return cs1[:, np.maximum(hi, lo)] - cs1[:, lo]
+                cc = jnp.searchsorted(jnp.asarray(ctx_edges), S._context_count(span, bb, c, look, cfg.context_side),
                                       side="right").astype(jnp.int64)
             else:
                 cc = jnp.zeros((U * nu, nb), jnp.int64)
@@ -292,6 +295,8 @@ class DeviceSurrogate:
         ev = np.asarray(steps["event"], np.int64)
         if len(ev) and np.any(np.diff(ev) < 0):
             raise ValueError("steps must be sorted by event (fastmc.draw order)")
+        if len(ev) and (ev[0] < 0 or ev[-1] >= len(timing.mc_pbtime)):
+            raise ValueError(f"step events {ev[0]}..{ev[-1]} outside the {len(timing.mc_pbtime)} timing rows")
         cols = dict(event=ev, bar=np.asarray(steps["bar"]), t0=np.asarray(steps["t0"], self.dtype),
                     edep=np.asarray(steps["edep"], self.dtype))
         n, U = len(timing.mc_pbtime), self.u

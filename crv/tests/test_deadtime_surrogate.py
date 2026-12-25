@@ -157,6 +157,10 @@ def test_context_counts_the_unit_onsets_outside_the_own_window():
     ctx, act = S._context(cur, np.array([0, 1]), cfg)
     assert ctx[0, 6] == 1 and ctx[0, 12] == 0 and ctx[0, 3] == 2 and ctx[0, 9] == 3
     np.testing.assert_array_equal(act, [4, 1])
+    before, _ = S._context(cur, np.array([0, 1]), S.SurrogateConfig(context_ns=100.0, context_side="before"))
+    assert before[0, 6] == 1 and before[0, 9] == 2 and before[0, 12] == 1 and before[0, 3] == 0
+    with pytest.raises(ValueError, match="context_side"):
+        S._context(cur, np.array([0, 1]), S.SurrogateConfig(context_ns=100.0, context_side="after"))
     off, act0 = S._context(cur, np.array([0, 1]), S.SurrogateConfig())
     assert not off.any() and list(act0) == [4, 1]
     cc, ac = S._classes(ctx, act, S.SurrogateConfig(context_ns=100.0, activity_edges=(2.0,)))
@@ -168,23 +172,23 @@ def test_activity_class_restores_the_per_microbunch_spread():
     per-microbunch counts vary too little; keyed on the microbunch's activity, the spread and the mean come back."""
     units = _units()
     cfgs = {"plain": S.SurrogateConfig(delay_ns=DELAY),
-            "v3": S.SurrogateConfig(delay_ns=DELAY, activity_quantiles=(0.5,), context_ns=100.0, min_group=2)}
+            "classes": S.SurrogateConfig(delay_ns=DELAY, activity_quantiles=(0.5,), context_ns=100.0, min_group=2)}
     lib = {}
     for name, cfg in cfgs.items():
         col = S.Collector(units, cfg)
         for seed in range(4):
             col.add(*_sample(60, seed, tracks=(4, 8), busy=6))
         lib[name] = col.build()
-    v3 = S._config(lib["v3"]["config"])
-    assert v3.activity_edges is not None and len(v3.activity_edges) == 1
-    assert {"key_l1", "key_l2"} <= set(lib["v3"]) and "key_l1" not in lib["plain"]
+    cls = S._config(lib["classes"]["config"])
+    assert cls.activity_edges is not None and len(cls.activity_edges) == 1
+    assert {"key_l1", "key_l2"} <= set(lib["classes"]) and "key_l1" not in lib["plain"]
     steps, timing, coinc = _sample(200, 31, tracks=(4, 8), busy=6)
     n_ref = np.bincount(coinc["ev"], minlength=200).astype(float)
     n_out = {k: np.bincount(S.apply(steps, timing, v, units, np.random.default_rng(5))["ev"],
                             minlength=200).astype(float) for k, v in lib.items()}
     assert n_out["plain"].std() < 0.7 * n_ref.std()
-    assert abs(n_out["v3"].std() / n_ref.std() - 1) < 0.1
-    assert abs(n_out["v3"].sum() / n_ref.sum() - 1) < 0.08
+    assert abs(n_out["classes"].std() / n_ref.std() - 1) < 0.1
+    assert abs(n_out["classes"].sum() / n_ref.sum() - 1) < 0.08
 
 
 def test_min_group_falls_back_to_a_coarser_key():
@@ -194,7 +198,35 @@ def test_min_group_falls_back_to_a_coarser_key():
         col.add(*_sample(40, seed))
     lib = col.build()
     steps, timing, coinc = _sample(50, 11)
-    out = S.apply(steps, timing, lib, units, np.random.default_rng(0))
-    # every key level but the coarse one is refused: the response is the coarse key's (no edep bin)
+    stats = {}
+    out = S.apply(steps, timing, lib, units, np.random.default_rng(0), stats=stats)
+    # every key level but the coarse one is refused: every cell resolves at the coarse key (no edep bin)
+    lev = stats["levels"]
+    assert len(lev) == 4 and lev[0] == lev[1] == 0 and lev[2] >= 0.9 * sum(lev)
     assert abs(len(out["ev"]) - len(coinc["ev"])) <= 0.2 * len(coinc["ev"])
     assert S._config(lib["config"]).min_group == 10**9
+    plain = {}
+    S.apply(steps, timing, lib | {"config": lib["config"].replace('"min_group": 1000000000', '"min_group": 1')},
+            units, np.random.default_rng(0), stats=plain)
+    assert plain["levels"][0] > 0                  # the same library at min_group 1 resolves at the finest key
+
+
+def test_context_both_sides_with_a_short_context():
+    """context_ns below the lookback: the count is the onset bins on either side outside the own window, never
+    negative."""
+    cur = np.zeros((1, 20), np.int64)
+    cur[0, [3, 4, 9]] = 1
+    ctx, _ = S._context(cur, np.array([0]), S.SurrogateConfig(context_ns=25.0))     # 1 bin; lookback 2 bins
+    assert ctx.min() == 0 and ctx[0, 5] == 0 and ctx[0, 8] == 1 and ctx[0, 2] == 1
+
+
+def test_library_refuses_another_geometry():
+    units = _units()
+    col = S.Collector(units)
+    col.add(*_sample(20, 0))
+    lib = col.build()
+    assert int(lib["n_units"]) == units.n and int(lib["n_bins"]) == 68
+    with pytest.raises(ValueError, match="another geometry"):
+        S.apply(*_sample(5, 1)[:2], lib | {"n_units": np.int64(units.n + 1)}, units, np.random.default_rng(0))
+    with pytest.raises(ValueError, match="no training batch"):
+        S.Collector(units).build()

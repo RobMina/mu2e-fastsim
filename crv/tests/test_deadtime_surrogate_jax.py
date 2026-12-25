@@ -90,8 +90,10 @@ def test_window_zones_match_numpy(dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_context_and_activity_classes_match_numpy(dtype):
-    cfg = S.SurrogateConfig(delay_ns=DELAY, activity_quantiles=(0.5,), context_ns=100.0, min_group=2)
+@pytest.mark.parametrize("side", ["both", "before"])
+def test_context_and_activity_classes_match_numpy(dtype, side):
+    cfg = S.SurrogateConfig(delay_ns=DELAY, activity_quantiles=(0.5,), context_ns=100.0, context_side=side,
+                            min_group=2)
     lib = _library(cfg, 4, n=60, tracks=(4, 8), busy=6)
     assert {"key_l1", "key_l2"} <= set(lib)
     steps, timing, _ = _grid(*_sample(120, 31, tracks=(4, 8), busy=6))

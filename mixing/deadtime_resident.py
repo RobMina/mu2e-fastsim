@@ -725,8 +725,9 @@ def _parser():
                          "(device, combinations over time windows: no slot caps; exact)")
     ap.add_argument("--surrogate-train", type=Path, default=None, metavar="LIB",
                     help="also build the tabulated coincidence surrogate's library (crvfastsim.deadtime.surrogate) "
-                         "from this run's exact coincidences (finder host); applied by python -m "
-                         "crvfastsim.deadtime.surrogate")
+                         "from this run's exact coincidences (finder host; plain key: the context classes and "
+                         "--min-group are set by python -m crvfastsim.deadtime.surrogate --train-from); applied by "
+                         "that module or by --surrogate")
     ap.add_argument("--surrogate", type=Path, default=None, metavar="LIB",
                     help="respond with the tabulated coincidence surrogate's library on the device (an approximation, "
                          "opt-in; crvfastsim.deadtime.surrogate_jax) instead of device_crv and the finder")
@@ -736,7 +737,9 @@ def _parser():
                     help="with --surrogate: coincidence rows per program to start from (default 64 per microbunch); a "
                          "group above it grows it and runs again")
     ap.add_argument("--pipeline", action="store_true",
-                    help="pack and dispatch the next group while the device runs the current one (the same outputs)")
+                    help="pack and dispatch the next group while the device runs the current one (the same outputs); "
+                         "two groups' programs and buffers are then on the device at once, and the profile's put_s "
+                         "and run_s overlap")
     ap.add_argument("--pool-mode", default="randomReplace")
     ap.add_argument("--no-thermal", action="store_true")
     ap.add_argument("--tracks-per-bunch", type=int, default=8)
