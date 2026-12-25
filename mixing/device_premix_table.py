@@ -29,11 +29,20 @@ content), the signal frames' mc_pbtime and event length, the tracker conditions,
 tracker capacities and batch size, and any opt-in tracker electronics level; its key holds all of them and refuses to
 load on any difference. Loading it skips the build (minutes on one CPU core); the arrays are the builder's (on another
 device or JAX build, its digis are that device's).
+
+Both files also record the build's JAX backend and the JAX / jaxlib / NumPy versions (not part of the key: a pool built
+on a GPU may be used on CPU jobs). A job on another backend or version loads the file with a warning: its digis are
+the build's, not bit for bit those the job would build itself. A file that cannot be read, or a library whose arrays
+are missing or inconsistent, is refused.
 """
 import argparse
 import dataclasses
 import json
 import os
+import socket
+import uuid
+import warnings
+import zipfile
 from collections.abc import Mapping
 from math import gcd
 from pathlib import Path
@@ -142,15 +151,61 @@ def library_key(c, capacity, data, layout, timing, seed):
             "setup": digest(setup, length=None)}
 
 
+def build_info():
+    """The build's JAX backend and JAX / jaxlib / NumPy versions (saved with a pool or library, outside the key)."""
+    info = {"numpy": np.__version__}
+    try:
+        import jax
+        import jaxlib
+        info.update(backend=jax.default_backend(), jax=jax.__version__, jaxlib=jaxlib.__version__)
+    except ImportError:
+        pass
+    return info
+
+
 def _read(path, key, what):
-    """The arrays of a saved file whose key equals `key` (refused otherwise)."""
-    with np.load(path, allow_pickle=False) as f:
-        saved = json.loads(str(f["key"]))
-        bad = sorted(name for name in set(saved) | set(key) if saved.get(name) != key.get(name))
-        if bad:
-            raise ValueError(f"{what} {path} was made for another {', '.join(bad)} ({what} "
-                             f"{[saved.get(n) for n in bad]}, job {[key.get(n) for n in bad]})")
-        return {name: f[name] for name in f.files if name != "key"}
+    """The arrays of a saved file whose key equals `key` (refused otherwise, and when the file cannot be read). A file
+    built on another JAX backend or version loads with a warning (its digis are the build's)."""
+    try:
+        with np.load(path, allow_pickle=False) as f:
+            if "key" not in f.files:
+                raise ValueError(f"{what} {path} holds no key (not a saved {what})")
+            saved = json.loads(str(f["key"]))
+            bad = sorted(name for name in set(saved) | set(key) if saved.get(name) != key.get(name))
+            if bad:
+                raise ValueError(f"{what} {path} was made for another {', '.join(bad)} ({what} "
+                                 f"{[saved.get(n) for n in bad]}, job {[key.get(n) for n in bad]})")
+            built = json.loads(str(f["build"])) if "build" in f.files else {}
+            arrays = {name: f[name] for name in f.files if name not in ("key", "build")}
+    except (zipfile.BadZipFile, EOFError, OSError) as error:
+        raise ValueError(f"{what} {path} cannot be read ({error})") from error
+    here = build_info()
+    differ = sorted(name for name in ("backend", "jax", "jaxlib") if name in built and built[name] != here.get(name))
+    if differ:
+        warnings.warn(f"{what} {path} was built with {', '.join(f'{n} {built[n]}' for n in differ)}; this job runs "
+                      f"{', '.join(f'{n} {here.get(n)}' for n in differ)}: its digis are the build's, not bit for bit "
+                      "those this job would build", stacklevel=3)
+    return arrays
+
+
+LIBRARY_ARRAYS = ("trk_offsets", "jitter") + tuple("trk_" + name for name in
+                                                   ("sid", "tdc", "tot", "adc", "pmp", "t_analog", "dtime"))
+
+
+def _check_library(library, path, frames):
+    """Refuse a library whose arrays are missing or do not fit together (one CSR entry per signal frame)."""
+    missing = [name for name in LIBRARY_ARRAYS if name not in library]
+    if missing:
+        raise ValueError(f"premix signal library {path} lacks {missing}")
+    offsets = np.asarray(library["trk_offsets"])
+    if len(offsets) != frames + 1:
+        raise ValueError(f"premix signal library {path} does not hold one entry per signal frame")
+    rows = len(library["trk_sid"])
+    if offsets[0] != 0 or np.any(np.diff(offsets) < 0) or offsets[-1] != rows:
+        raise ValueError(f"premix signal library {path}: offsets do not cover its {rows} digis")
+    short = [name for name in LIBRARY_ARRAYS[2:] if len(library[name]) != rows]
+    if short or len(library["jitter"]) != frames:
+        raise ValueError(f"premix signal library {path}: arrays of another length {short or ['jitter']}")
 
 
 def obtain_library(path, c, capacity, data, law, layout, timing, seed, *, log=None):
@@ -159,8 +214,7 @@ def obtain_library(path, c, capacity, data, law, layout, timing, seed, *, log=No
     key = library_key(c, capacity, data, layout, timing, seed)
     if path is not None and Path(path).exists():
         library = _read(path, key, "premix signal library")
-        if len(library["trk_offsets"]) != int(np.asarray(data["sizes"])[0]) + 1:
-            raise ValueError(f"premix signal library {path} does not hold one entry per signal frame")
+        _check_library(library, path, int(np.asarray(data["sizes"])[0]))
         if log is not None:
             log(f"signal library loaded from {path}: {len(library['trk_offsets']) - 1} frames, "
                 f"{len(library['trk_sid'])} tracker digis")
@@ -177,8 +231,10 @@ def save(path, pool, key, starts=None):
     """Write the pool (device_premix.build output) with its key. Written to a temporary file, then renamed."""
     arrays = {name: np.asarray(value) for name, value in pool.items()}
     arrays["key"] = np.array(json.dumps(key, sort_keys=True))
+    arrays["build"] = np.array(json.dumps(build_info(), sort_keys=True))
     path = Path(path)
-    tmp = path.with_name(path.name + f".tmp{os.getpid()}.npz")
+    # unique per writer (jobs on several nodes may share a pid): a rename never moves another writer's partial file
+    tmp = path.with_name(path.name + f".tmp.{socket.gethostname()}.{os.getpid()}.{uuid.uuid4().hex[:8]}.npz")
     np.savez(tmp, **arrays)
     os.replace(tmp, path)
 

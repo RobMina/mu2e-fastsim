@@ -11,6 +11,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+import warnings
 
 import numpy as np
 import pytest
@@ -858,13 +859,17 @@ def test_crv_copied_coincidences_need_a_pool_with_them(setup):
         PM.prepare_crv(full, {**PREMIX, "coincidences": "copy_if_untouched"}, 2, old)
 
 
-def _with_particles(collection, pdg=13):
+PDGS = np.array([13, -13, 11, 2212])
+
+
+def _with_particles(collection):
     """The CRV steps without their PDG column, with particle pointers `sp`, and the batch's particles (one per step,
-    PDG `pdg`): the inputs of the truth join (device_physics._crv_pdg)."""
+    each its own PDG, PDGS in turn, so a join that takes another particle's row shows): the inputs of the truth join
+    (device_physics._crv_pdg)."""
     n = len(collection["mask"])
     columns = {name: value for name, value in collection["columns"].items() if name != "pdg"}
     crv = {**collection, "columns": {**columns, "sp": np.arange(n, dtype=np.int64)}}
-    particles = {"columns": {"key": np.arange(n, dtype=np.int64), "pdg": np.full(n, pdg, np.int64)},
+    particles = {"columns": {"key": np.arange(n, dtype=np.int64), "pdg": np.resize(PDGS, n).astype(np.int64)},
                  "mask": np.ones(n, bool), "event": np.asarray(collection["event"], np.int64)}
     return crv, particles
 
@@ -883,7 +888,7 @@ def test_crv_truth_join_touched_equals_always(setup, touched):
     crv, particles = _with_particles({**collection, "occurrence": occurrence, "premix": np.array([0, 1])})
     join = jax.jit(lambda c, q: _crv_pdg({"crv": c, "particles": q}))
     joined, error = jax.device_get(join(crv, particles))
-    assert not error and np.all(joined["columns"]["pdg"] == 13)
+    assert not error and np.array_equal(joined["columns"]["pdg"], np.resize(PDGS, len(crv["mask"])))
     caps = {**PREMIX, "coincidences": "copy_if_untouched"}
     always = PM.prepare_crv(full, caps, 2, pool)
     late = PM.prepare_crv(full, {**caps, "truth_join": "touched"}, 2, pool)
@@ -1023,6 +1028,50 @@ def test_saved_signal_library_round_trip(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="premix_seed"):
         PT.obtain_library(path, None, {}, data, None, None, {}, 4)
     assert PT.obtain_library(None, None, {}, data, None, None, {}, 3) is library and len(built) == 2
+
+
+def test_saved_library_refusals_and_build_info(tmp_path, monkeypatch):
+    """A library with a missing array, offsets that do not cover its digis, or arrays of another length is refused; so
+    is a file that is not a saved npz or has no key. A file built on another JAX backend loads with a warning."""
+    key = {"version": PT.LIBRARY_VERSION, "premix_seed": 3}
+    monkeypatch.setattr(PT, "library_key", lambda *a: dict(key))
+    monkeypatch.setattr(PM, "build_library", lambda *a, **k: pytest.fail("a saved library must not be rebuilt"))
+    data = {"sizes": np.array([3, 1, 1, 1, 1])}
+    library = _library_dict()
+    path = tmp_path / "library.npz"
+    for broken, match in (({k: v for k, v in library.items() if k != "trk_pmp"}, "lacks"),
+                          ({**library, "trk_offsets": library["trk_offsets"] + 1}, "offsets"),
+                          ({**library, "trk_tdc": library["trk_tdc"][:-1]}, "another length"),
+                          ({**library, "jitter": library["jitter"][:-1]}, "another length")):
+        PT.save(path, broken, key)
+        with pytest.raises(ValueError, match=match):
+            PT.obtain_library(path, None, {}, data, None, None, {}, 3)
+    path.write_bytes(b"not a zip file")
+    with pytest.raises(ValueError, match="cannot be read"):
+        PT.obtain_library(path, None, {}, data, None, None, {}, 3)
+    np.savez(path, **library)
+    with pytest.raises(ValueError, match="no key"):
+        PT.obtain_library(path, None, {}, data, None, None, {}, 3)
+    assert not list(tmp_path.glob("*.tmp*"))                  # the temporary files were renamed into place
+    PT.save(path, library, key)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")                        # the same backend and versions: no warning
+        PT.obtain_library(path, None, {}, data, None, None, {}, 3)
+    real = PT.build_info()
+    assert "backend" in real
+    monkeypatch.setattr(PT, "build_info", lambda: {**real, "backend": "elsewhere"})
+    with pytest.warns(UserWarning, match="built with backend"):
+        PT.obtain_library(path, None, {}, data, None, None, {}, 3)
+
+
+def test_invalid_pdg_rows():
+    """The pools' particle rows whose PDG the truth join flags: what decides whether truth_join "touched" is kept."""
+    def rows(pdg):
+        return PM.invalid_pdg_rows({"collections": {"particles": {"columns": {"pdg": np.asarray(pdg)}}}})
+    assert rows([13, -13, 0]) == 0 and rows(np.array([13., 11.])) == 0
+    assert rows([13., np.nan, 2.5, np.inf, 2.**63]) == 4
+    assert rows(np.array([1, 2**63], np.uint64)) == 1
+    assert PM.invalid_pdg_rows({"collections": {}}) == 0
 
 
 def test_signal_library_key_covers_what_the_build_reads(conditions):

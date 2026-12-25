@@ -644,7 +644,8 @@ def prepare_crv(crv, caps, batch_events, pool):
     `occurrence` (-1: primary) and `premix`. With truth_join "touched" (`joins_truth`) it carries the batch's
     `particles` instead of the joined `pdg` column: the join runs inside the recompute and its flag is returned as
     errors["truth_pdg"] (False in a batch with no touched FEB, where nothing reads the PDG: the donors' steps were
-    joined at the pool build; a primary's particles are then checked only in batches whose primary reaches the CRV)."""
+    joined at the pool build). model() keeps "touched" only for pools whose particle PDGs all pass the join's check
+    (invalid_pdg_rows), so the truth_pdg flag is "always"'s in every batch."""
     import jax
     import jax.numpy as jnp
     from .device_physics import _crv_pdg
@@ -846,6 +847,25 @@ def prepare(c, caps, batch_events, pool, crv, signal_shift_index, library=None):
                            metadata=metadata)
 
 
+def invalid_pdg_rows(data):
+    """Particle rows of the packed pools (pack_source) whose PDG the truth join (device_physics._crv_pdg) flags: not
+    finite, not an integer or outside int64 (every row, when the column is not numeric)."""
+    particles = data.get("collections", {}).get("particles")
+    if particles is None or "pdg" not in particles["columns"]:
+        return 0
+    raw = np.asarray(particles["columns"]["pdg"])
+    if raw.dtype.kind == "f":
+        with np.errstate(invalid="ignore"):
+            bad = ~np.isfinite(raw) | (raw != np.floor(raw)) | (raw < -(2.**63)) | (raw >= 2.**63)
+    elif raw.dtype.kind == "u":
+        bad = raw >= np.uint64(2**63)
+    elif raw.dtype.kind == "i":
+        bad = np.zeros(raw.shape, bool)
+    else:
+        return len(raw)
+    return int(bad.sum())
+
+
 def model(args, source, layout, conditions, crv, capacity, timing, output=None):
     """device_physics.model's premix branch: the pool (loaded from `premix_table` if present, else built and saved
     there), with signal "library" the signal library (the same from `premix_library`), the adapters and the combined
@@ -856,6 +876,12 @@ def model(args, source, layout, conditions, crv, capacity, timing, output=None):
     from .device_source import pack_source
     caps = check_response(capacity, layout.batch_events)
     data, law = pack_source(source, layout)
+    if caps.truth_join == "touched" and invalid_pdg_rows(data):
+        # "always" flags (rejects) any batch holding such a particle; "touched" would check it only where the join
+        # runs. Joining every batch keeps the outputs and flags exact.
+        print(f"premix truth_join \"touched\": {invalid_pdg_rows(data)} particle rows of the pools have a PDG that is "
+              "not an integer; joining the truth in every batch (\"always\")")
+        caps.truth_join = "always"
     mc = np.asarray(timing["mc_pbtime"], np.float64)
     shifts, counts = event_shifts(mc, getattr(args, "premix_table_shifts", None) or ())
     seed = getattr(args, "premix_seed", None)
