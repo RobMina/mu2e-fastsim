@@ -143,7 +143,7 @@ def test_pre_pad_mm_is_each_stops_own_muons_for_its_own_stopper(monkeypatch):
     i = np.arange(n)
     y_plane = 0.5 * sa.height + 300.0
     p0 = _p_for_range(materials.get(G.AL6061), 60.0)
-    off = 150.0 * (i % 4)
+    off = 150.0 * ((i // 2) % 4)                                   # all four offsets at each stopper
     zc = np.where(i % 2 == 0, 0.0, 5000.0) + T.PLATE_W
     gen = pd.DataFrame({"run": 1400, "subrun": 1, "event": i // 2 + 1, "idx": i % 2, "pdg": 13,
                         "x": sa.global_bbox(0.0)[1][0] + off, "y": y_plane + 5000.0, "z": zc,
