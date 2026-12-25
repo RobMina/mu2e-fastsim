@@ -711,8 +711,10 @@ floor is `TRIGGER_DEVICE_HMIN` (default 64, as `hits.pack_events`).
 
 On a CPU backend (one core per process, as a grid slot) `run.py decide` uses tiered blocks (`run.tiered_batches`,
 hit-axis floor 32, `--hit-budget` padded hits per block, default 2^18) with the one-call path by default
-(`run.CPU_BATCHING`, `run.decide_layout`); the compact path stays available as an opt-in: `decide --compact` (fixed
-blocks of `--batch`, default 16) or `--blocks fixed` (fixed blocks, compact on). In float64 the compact path can exhaust
+(`run.CPU_BATCHING`, `run.decide_layout`), with `--kalfit` and `--approx x64=paths` too; the compact path stays
+available as an opt-in: `decide --compact` (fixed blocks of `--batch`, default 16), or fixed blocks asked for by
+`--blocks fixed`, an explicit `--batch` or `--order input` (compact on unless `--no-compact`). Tiered blocks need a
+power-of-two `--hmin`. In float64 the compact path can exhaust
 the process's memory-map count while it compiles (about 120 executables, each mapped into memory; `vm.max_map_count` is
 commonly 65,530), and float32 comes within 2 % of that count; tiered blocks compile one executable per hit tier. On a
 GPU `decide` keeps fixed blocks of 512 with the one-call path (`--blocks tiered` asks for tiered blocks there). The

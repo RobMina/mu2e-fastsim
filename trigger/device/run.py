@@ -187,30 +187,41 @@ def unsort(rows, parts):
 # blocks only). Tiered blocks compile one executable per hit tier; the compact path compiles every pair capacity of
 # every block size (about 120 executables), and XLA:CPU maps each executable's code into memory, so in float64 the
 # compact path runs out of the process's memory-map count (vm.max_map_count, commonly 65,530) before it finishes
-# compiling (float32 comes within 2 % of it). One core: tiered one-call f32 695, f64 616 events/s against fixed
-# compact f32 531, f64 none. On a GPU the one-call path with fixed blocks of the tool's own batch size (the compact
+# compiling (float32 comes within 2 % of it). One core (bench, 13,000 events x 3, the main of the helix lambda-scan
+# rewrite): tiered one-call f32 695, f64 616 events/s against fixed compact f32 531, f64 none. On a GPU the one-call path with fixed blocks of the tool's own batch size (the compact
 # path's host reads would stall the device).
 CPU_BATCHING = {"batch": 16, "hmin": 32, "compact": True, "blocks": "tiered"}
 
 
 def decide_layout(args, cpu):
     """Block layout of `decide` from its arguments and the backend's defaults (CPU_BATCHING on a CPU, else {}):
-    {batch, hmin, compact, blocks}. Blocks: --blocks, else tiered on a CPU with the hit order unless --compact asks
-    for the compact path (fixed blocks), else fixed. Compact: --compact/--no-compact, else the CPU default with fixed
-    blocks only; kalfit and x64=paths run the one-call path. Tiered blocks need the hit order and the one-call path."""
+    {batch, hmin, compact, blocks}. Blocks: --blocks, else tiered on a CPU with the hit order unless --compact or an
+    explicit --batch asks for fixed blocks, else fixed. Compact: --compact/--no-compact, else the CPU default with fixed
+    blocks only; kalfit and x64=paths run the one-call path (with tiered blocks on a CPU by default). Tiered blocks need
+    the hit order, the one-call path and a power-of-two hit floor."""
     from . import approx
     blocks = args.blocks
     if blocks is None:
-        blocks = "tiered" if cpu.get("blocks") == "tiered" and args.order == "hits" and not args.compact else "fixed"
+        blocks = ("tiered" if cpu.get("blocks") == "tiered" and args.order == "hits" and not args.compact
+                  and args.batch is None else "fixed")
+    if blocks == "tiered" and args.order != "hits":
+        raise ValueError("--blocks tiered needs --order hits")
+    if blocks == "tiered" and args.compact:
+        raise ValueError("--blocks tiered runs the one-call path: use --blocks fixed with --compact")
+    if blocks == "tiered" and args.batch is not None:
+        raise ValueError("--batch sizes fixed blocks: use --blocks fixed with --batch (tiered blocks: --hit-budget)")
     compact = args.compact if args.compact is not None else (bool(cpu.get("compact")) and blocks == "fixed")
     if args.kalfit or approx.X64 == "paths":              # both run the one-call path
         compact = False
-    if blocks == "tiered" and args.order != "hits":
-        raise ValueError("--blocks tiered needs --order hits")
-    if blocks == "tiered" and compact:
-        raise ValueError("--blocks tiered runs the one-call path: use --blocks fixed with --compact")
-    return {"batch": args.batch if args.batch is not None else cpu.get("batch", 512),
-            "hmin": args.hmin if args.hmin is not None else cpu.get("hmin", 64), "compact": compact, "blocks": blocks}
+    hmin = args.hmin if args.hmin is not None else cpu.get("hmin", 64)
+    if blocks == "tiered":
+        try:
+            _tier_bounds(args.hit_budget, hmin, 128, 8192)
+        except ValueError:
+            raise ValueError(f"tiered blocks need a power-of-two --hmin and --hit-budget >= 1, not --hmin {hmin} "
+                             f"--hit-budget {args.hit_budget}: change them or use --blocks fixed") from None
+    return {"batch": args.batch if args.batch is not None else cpu.get("batch", 512), "hmin": hmin,
+            "compact": compact, "blocks": blocks}
 
 
 def on_cpu():
@@ -389,9 +400,10 @@ def cmd_decide(args):
                 raise ValueError(f"event {key} in two dumps")
             device[key] = {p: bool(v[i]) for p, v in dec.items()}
     result = {"dumps": [str(d) for d in args.dump], "events": len(device), "paths": sorted(ch.plan),
-              "precision": ch.precision, "batching": {"order": args.order, "blocks": blocks_mode, "batch": batch,
-                                                      "hmin": hmin, "compact": compact, "pairs": args.pairs,
-                                                      **({"hit_budget": args.hit_budget} if blocks_mode == "tiered" else {})}, "skipped": ch.skipped, "response_stale": ch.response_stale, "response_spec": args.response, "response": resp, "stages": stages, "hits": report,
+              "precision": ch.precision, "batching": {"order": args.order, "blocks": blocks_mode,
+                                                      **({"hit_budget": args.hit_budget} if blocks_mode == "tiered"
+                                                         else {"batch": batch}),
+                                                      "hmin": hmin, "compact": compact, "pairs": args.pairs}, "skipped": ch.skipped, "response_stale": ch.response_stale, "response_spec": args.response, "response": resp, "stages": stages, "hits": report,
               "wall_s_including_compile": t_dev}
     if args.logs:
         manifest = json.loads((Path(args.prepared) / "manifest.json").read_text())
@@ -453,16 +465,17 @@ def main(argv=None):
     d.add_argument("--logs", nargs="*")
     d.add_argument("--prepared")
     d.add_argument("--event-mode", default="OffSpill")
-    d.add_argument("--batch", type=int, help="events per fixed block (default 512; on a CPU 16)")
+    d.add_argument("--batch", type=int, help="events per fixed block (default 512; on a CPU 16); asks for fixed "
+                                             "blocks on a CPU")
     d.add_argument("--hmin", type=int, help="hit-axis floor of a block (default 64; on a CPU 32); a power of two with "
                                             "tiered blocks")
     d.add_argument("--blocks", choices=("fixed", "tiered"),
                    help="fixed: --batch events per block; tiered: blocks sized by their hit tier (run.tiered_batches, "
                         "E x H <= --hit-budget padded hits, 128 to 8192 events), the one-call path (the same "
-                        "decisions bit for bit). Default: tiered on a CPU with the hit order unless --compact, else "
-                        "fixed")
+                        "decisions bit for bit). Default: tiered on a CPU with the hit order unless --compact or "
+                        "--batch, else fixed")
     d.add_argument("--hit-budget", type=int, default=1 << 18,
-                   help="tiered blocks: padded hit slots per block (default 2^18)")
+                   help="tiered blocks: padded hit slots per block (default 2^18; not used with fixed blocks)")
     d.add_argument("--order", choices=("hits", "input"), default="hits",
                    help="hits: blocks of events of similar digi count, results put back in event order (default; the "
                         "same decisions bit for bit); input: the dumps' order")
@@ -470,7 +483,7 @@ def main(argv=None):
     d.add_argument("--compact", action=argparse.BooleanOptionalAction, default=None,
                    help="time-cluster refinement and helix fits on the occupied (event, cluster) pairs only (three "
                         "device calls per batch; the same decisions; opt-in, with fixed blocks; the default on a CPU "
-                        "only with --blocks fixed, off on a GPU). In float64 on a CPU it can exhaust the process's "
+                        "only with fixed blocks: --blocks fixed, --batch or --order input; off on a GPU). In float64 on a CPU it can exhaust the process's "
                         "memory-map count while compiling (see run.CPU_BATCHING)")
     d.add_argument("--pairs", action=argparse.BooleanOptionalAction, default=True,
                    help="one-call path: cluster refinement and helix fits on the gathered candidate pairs (default; "
