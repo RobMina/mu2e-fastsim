@@ -44,6 +44,19 @@ W1 = Workflow(
                   "levels is 25x looser, and the fixed 2.5 mm step is the closer, slower model",
             switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=); "
                    "Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
+        Approximation(
+            "ts_transport_library", "TS stage, TS entrance to the DS entrance plane: the condensed device transport "
+            "(default), or drawn from a transfer library of its training transports (beamfastsim.tslib: nearest "
+            "donors per species and entrance |p| bin in cos(theta), entrance x, y, u_x, u_y and |p|, no azimuth fold; "
+            "the donor's |p| change, its transit scaled by the entrance speed ratio, its exit sin(theta) scaled by the "
+            "query's over the donor's at the entrance, its exit position; a fresh muon lifetime at the DS entrance); "
+            "the DS stage unchanged. No library is shipped yet: the level takes the library file in TSLIB_PATH",
+            levels=("transport", "library"), default="transport", sets={"library": {"ts_library": "TSLIB_PATH"}},
+            fidelity="transport", alternative=NONE,
+            stock="Geant4 transport through the TS; the condensed transport is the closer model (the library is "
+                  "built from it)",
+            switch="bench entry tslib:bench_chain with --prepare tslib:bench_prepare (library from TSLIB_PATH); "
+                   "tslib.run_chain_library (not the tsdevice CLI or bench entry)"),
     ),
     fixed={
         "pion_nuclear_interactions": "not modelled: pions reaching the DS are counted, not transported",
