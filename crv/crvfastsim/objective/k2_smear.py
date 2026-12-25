@@ -30,8 +30,10 @@ strip a move of the line and a move of the face it clips are the same; the group
 relative to the outer face, so their Jacobians lose the part that moves the chord's outer end with the face and keep
 the rest (its extent, its along-bar place, the response): the group carries no information on the offset across the
 strip, and on the face only through the chord's extent. Which strip the line is on is taken as known (the line's other
-rows and the bar's neighbour tell); the cells fully inside keep the averaged rows. ``"average"`` keeps the strips
-averaged too (the scan of 2026-12-24).
+rows tell); the strips of two neighbouring bars that one chord clips are independent groups (their shared offset is
+not used), and the points' weights are held fixed (their move with the face, of order 1 / sigma over the strip, is
+left out; first order at a resolution of a few mm). The cells fully inside keep the averaged rows. ``"average"``
+keeps the strips averaged too (the scan of 2026-12-24).
 
 This module gives the offset grid: the points (positions of the line's mid-plane crossing in the bar frame) with their
 Gaussian weights, the expected log PE and mean time of each (line, bar, SiPM) row at every point and their derivatives

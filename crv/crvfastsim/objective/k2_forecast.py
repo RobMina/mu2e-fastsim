@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import zlib
 from dataclasses import asdict, dataclass, field
 
 import numpy as np
@@ -747,7 +748,11 @@ def smeared_mixture_information(r, nom, refl, sm, rng, budget=1 << 20):
     its points (their Gaussian weights), jointly over the bar's SiPMs, which see the same offset. A point is the exact
     censored crossing row of every SiPM with light (as ``smeared_local_information``; a SiPM without light at a point
     misses there), its Jacobians held at its place on the strip (``strip_projected``), so the group carries no
-    information on the offset across its strip.
+    information on the offset across its strip. Unlike the averaged rows (each point's own time +- the window) the
+    time window is the same for every point of a group: around the weighted mean time of its points, as an analysis
+    selects around the line's prediction. The weights are held fixed: their move with the face (the Gaussian's slope
+    over the strip, 1 / sigma, and the strip's mass) is left out, as in the averaged rows; at a resolution not much
+    wider than the strip (a few mm) that is a first-order approximation.
 
     The information E[s s^T] of the mixture's score s (the posterior mean over the points of each point's score, in
     the group's columns) is a Monte Carlo average over ``sm.mix_draws`` outcomes per group: a point drawn by weight
@@ -1089,7 +1094,9 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
     reach, those below ``min_weight`` included. The
     channels of a line then couple, ``cc_channels`` [n, 2] (c1 < c2) and ``H_cc`` [n, 2, 2] ((e, o) of c1 x (e, o)
     of c2; empty without smearing). Smearing does not take cosmic bias offsets (their B_bd would couple across
-    channels). ``pad``: pad every
+    channels). ``smear.edge_model`` "mixture": the partly-inside strips are row groups with the information of the
+    offset mixture over each strip (``smeared_mixture_information``); ``n_rows`` then counts their (group, SiPM)
+    entries with the averaged rows. ``pad``: pad every
     chunk of a sector to one shape (``ChordForward``), one compile per sector; off, each new chunk shape compiles."""
     import jax
     import jax.numpy as jnp
@@ -1277,7 +1284,9 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
                 refl = t1_reflected(s, ch, r["xl"])
                 n_grp = 0
                 if smear.edge_model == "mixture":
-                    rng = np.random.default_rng([smear.mix_seed, TOP_SECTORS.index(s), int(pl["line"][g0]), ic])
+                    # streams per chunk from the chunk's own lines (shards of one run differ)
+                    tag = zlib.crc32(np.ascontiguousarray(np.c_[p, d][pl["line"][g0:g1]]).tobytes())
+                    rng = np.random.default_rng([smear.mix_seed, TOP_SECTORS.index(s), tag])
                     gpair, present, GL = smeared_mixture_information(r, nom, refl, smear, rng)
                     n_grp = len(gpair)
                     if n_grp:
