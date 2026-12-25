@@ -474,7 +474,9 @@ def test_helix_lambda_coherence_matches_the_complex_form(precision):
         kr, fr, cr = (np.asarray(a) for a in jax.jit(jax.vmap(real))(wz, ph0))
         kc, fc, cc = (np.asarray(a) for a in jax.jit(jax.vmap(cplx))(wz, ph0))
         tol = 64 * np.finfo(ft).eps
-        np.testing.assert_allclose(cr, cc, rtol=0, atol=tol * (np.asarray(wz).sum(axis=1)[:, None] + 1))
+        bound = tol * (np.asarray(wz).sum(axis=1)[:, None] + 1)    # rounding of a sum of weighted unit terms
+        worst = np.max(np.abs(cr - cc) / bound)
+        assert worst <= 1.0, f"coherence differs by up to {worst:.3g} x the rounding bound"
         # the best row: the same, or (two rounding orders at a near-tie) another row of the same coherence to rounding
         b = np.arange(B)
         assert np.all((kr == kc) | (np.abs(cr[b, kr] - cr[b, kc]) <= tol * (np.asarray(wz).sum(axis=1) + 1)))
