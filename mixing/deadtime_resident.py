@@ -238,11 +238,11 @@ class Route:
         if finder not in FINDERS:
             raise ValueError(f"finder must be one of {FINDERS}, got {finder!r}")
         if not (math.isfinite(block_headroom) and block_headroom >= 1.0):
-            raise ValueError(f"block_headroom must be >= 1, got {block_headroom!r}")
+            raise ValueError(f"block_headroom must be a finite number >= 1, got {block_headroom!r}")
         self.env, self.u, self.step_gate, self.finder = env, int(u), step_gate, finder
         self.block_headroom = float(block_headroom)
-        self._given = set(self.tiers)              # the tiers of the capacity file (tier_for may add others)
         self.tiers = {int(r): json.loads(json.dumps(c)) for r, c in sorted(tiers.items())}
+        self._given = set(self.tiers)              # the tiers of the capacity file (tier_for may add others)
         self._programs, self._assets = {}, None
         # promoted_by / regrown_by: per overflow flag, the groups it moved to the next tier and the top-tier regrowths
         self.stats = dict(groups=0, promoted=0, regrown=0, new_tiers=0, compiles=0, compile_s=0.0, device_s=0.0,
