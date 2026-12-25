@@ -380,6 +380,7 @@ def test_material_bucket_runs_only_in_material_lanes(monkeypatch):
         assert abs(path.mean() - ref.mean()) < 5 * np.hypot(path.std() / np.sqrt(len(path)), ref.std() / np.sqrt(len(ref)))
 
 
+@pytest.mark.pr_params("20.0-float64", "20.0-float32")   # 100 MeV/c nightly: ~220 s each dtype on a CI runner
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 @pytest.mark.parametrize("p", [20.0, 100.0])
 def test_dedx_bucket_changes_no_particle(monkeypatch, dtype, p):
@@ -430,6 +431,7 @@ def _agree_to_rounding(new, ref, dtype, skip=("b", "bflag")):
     np.testing.assert_allclose(np.asarray(new.x)[same], np.asarray(ref.x)[same], rtol=0, atol=1e-2)
 
 
+@pytest.mark.pr_params("64-float64", "64-float32")   # no pool nightly: ~140 s each dtype on a CI runner
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 @pytest.mark.parametrize("pool", [None, 64])
 def test_field_reuse_changes_no_particle(monkeypatch, dtype, pool):
@@ -455,6 +457,7 @@ def test_field_reuse_changes_no_particle(monkeypatch, dtype, pool):
     _agree_to_rounding(new, ref, dtype)
 
 
+@pytest.mark.slow   # four layouts: ~240 s each dtype on a runner (TSDEV_VACUUM_FIRST is opt-in)
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_vacuum_first_changes_no_particle(monkeypatch, dtype):
     """TSDEV_VACUUM_FIRST: the step_mm step only on the lanes the vacuum trial rejects, through the bucket (0.5) and
