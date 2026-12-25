@@ -21,10 +21,11 @@ for menus that set the Run 1A finder options).
 early_reject="exact")` (the timer's `--approx NAME=LEVEL`) selects approximation levels (trigger/device/approx.py;
 defaults: the stock behaviour) before the first compile (early_reject, which the bench applies itself, may change
 between steps; it needs tiered blocks).
-TRIGGER_DEVICE_X64=paths (float64 only; one-call path, so TRIGGER_DEVICE_COMPACT=0 on a CPU): the chain traced as the
-float32 chain, the response draws as the float64 chain's in 32-bit arithmetic (Chain x64). Float results are float32
-values and the helix cuts read them, so its decisions equal the default "all" only as measured (the development
-dumps: all equal); not recorded in the approximation report. One x64 mode per process.
+TRIGGER_DEVICE_X64=paths (float64 only; it runs the one-call path, as kalfit does): the chain traced as the float32
+chain, the response draws as the float64 chain's in 32-bit arithmetic (Chain x64; approximation x64). The chain is
+built in load, so the variable sets it, and the step's x64 level (the timer's --approx x64=paths, which the report
+records) must agree with it: either alone is refused. Float results are float32 values and the helix cuts read them,
+so its decisions equal the default "all" only as measured (the development dumps: all equal). One x64 mode per process.
 TRIGGER_DEVICE_FETCH=block: each block's results copied to the host as it finishes and unpacked while the later blocks
 run (default all: one transfer after the pass; the same results).
 `load(N)` reads the first N events' digis into host memory and packs them into dense event blocks (not timed).
@@ -65,7 +66,7 @@ def _chain(dumps, tree):
     use_kf = os.environ.get("TRIGGER_DEVICE_KALFIT", "0") == "1"
     use_tz = os.environ.get("TRIGGER_DEVICE_TZ", "0") == "1"
     use_apr = os.environ.get("TRIGGER_DEVICE_APR_HELIX", "0") == "1"
-    compact = compact and not use_kf
+    compact = compact and not use_kf and _x64() == "all"     # kalfit and x64=paths run the one-call path
     key = (dumps[0], tree, os.environ["TRIGGER_DEVICE_MENU"], os.environ["TRIGGER_DEVICE_MVA"],
            _response(), os.environ.get("TRIGGER_DEVICE_PRECISION", "float64"), compact, pairs, use_mpr, use_df, use_kf,
            use_tz, use_apr, _x64())
@@ -303,11 +304,16 @@ def _set_median(level):
 
 
 def step(data, tc_median=None, mva=None, strict_float=None, tc_slots=None, tc_loops=None, tc_sums=None,
-         early_reject=None):
+         early_reject=None, x64=None):
     ch, blocks = data
     # the timer passes an approximation's keyword only for a level other than its default (trigger/approximations.py)
     _set_approx({"tc_median": tc_median, "mva": mva, "strict_float": strict_float, "tc_slots": tc_slots,
-                 "tc_loops": tc_loops, "tc_sums": tc_sums, "early_reject": early_reject})
+                 "tc_loops": tc_loops, "tc_sums": tc_sums, "early_reject": early_reject, "x64": x64})
+    built = getattr(ch, "x64", "all")
+    if approx.X64 != built:                          # the chain's x64 mode is fixed when load builds it
+        raise ValueError(f"approximation x64={approx.X64} with a chain built with TRIGGER_DEVICE_X64={built}: set "
+                         f"TRIGGER_DEVICE_X64={approx.X64} and pass x64={approx.X64} (--approx x64={approx.X64}) "
+                         "together, so the report records the level the chain runs")
     _STEPPED[0] = True
     _warmup(ch, blocks)
     bound = reject_bound(ch)

@@ -45,7 +45,13 @@ event, so the float64 size is set by device memory on an 80 GB card). With sampl
 tracker_rows=sampled: no tracker transport, about 2-4 GB at 2,000,000 births) calls of SAMPLED_BIRTHS_PER_CALL
 (2,000,000) pay the slowest lanes' drain once per more births. The W3 and W4 bench rows without digis (one leg) are to
 time one call of BIRTHS_PER_CALL, or SAMPLED_BIRTHS_PER_CALL with sampled rows (`--events`); W4 rows with digis run
-pairs, PAIRS_PER_CALL.
+pairs, PAIRS_PER_CALL. With drawn digis (hit_library, approximation tracker_hits=library) run_batches uses calls of
+HIT_BIRTHS_PER_CALL (1,000,000). The W2 rows with the hit library are timed and scored at one call of
+HIT_BIRTHS_PER_CALL CE births (`--events 1000000`, both dtypes): the CE chain's drain, most of such a row's time, is
+paid once per 1,000,000 births. The random stream depends on the births per call (draws are keyed per call and lane).
+Within W2's criteria the distributions do not: the same 1,000,000 births in one call and in five calls of 200,000
+agree in both dtypes (CE-selected yield within 0.13 %, 1 sigma 0.12 %; p bias within 0.5 keV/c; core resolution
+within 0.5 %; digis per track within 0.1 %).
 """
 import json
 import time
