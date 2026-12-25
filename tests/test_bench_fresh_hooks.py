@@ -228,7 +228,8 @@ def test_trigger_chain_compact_default_follows_the_blocks(monkeypatch, tmp_path)
     (tmp_path / "menu.fcl").write_text("")
     monkeypatch.setenv("TRIGGER_DEVICE_MENU", str(tmp_path / "menu.fcl"))
     monkeypatch.setenv("TRIGGER_DEVICE_MVA", "mva.xml")
-    for k in ("TRIGGER_DEVICE_BLOCKS", "TRIGGER_DEVICE_ORDER", "TRIGGER_DEVICE_COMPACT", "TRIGGER_DEVICE_KALFIT"):
+    for k in ("TRIGGER_DEVICE_BLOCKS", "TRIGGER_DEVICE_ORDER", "TRIGGER_DEVICE_COMPACT", "TRIGGER_DEVICE_KALFIT",
+              "TRIGGER_DEVICE_X64"):
         monkeypatch.delenv(k, raising=False)
 
     def compact(cpu, **env):
@@ -247,6 +248,8 @@ def test_trigger_chain_compact_default_follows_the_blocks(monkeypatch, tmp_path)
     assert compact(True, COMPACT="1") is True
     assert compact(False) is False                               # GPU default: tiered, one-call path
     assert compact(False, BLOCKS="fixed") is False               # the compact path is a CPU default only
+    assert compact(False, COMPACT="1") is True                   # asked for on a GPU: fixed blocks, compact path
+    assert compact(True, COMPACT="1", KALFIT="1") is False       # kalfit runs the one-call path (tiered blocks)
 
 
 def test_trigger_tiered_batches_cover_every_event_within_the_budget():
@@ -343,11 +346,17 @@ def test_trigger_tiered_pass_gives_the_per_file_results(monkeypatch):
     assert len(w.seen) == len(set(tiered.shapes) - set(shapes))   # once per chain and shape
     monkeypatch.delenv("TRIGGER_DEVICE_BLOCKS", raising=False)
     monkeypatch.delenv("TRIGGER_DEVICE_COMPACT", raising=False)
+    monkeypatch.delenv("TRIGGER_DEVICE_KALFIT", raising=False)
+    monkeypatch.delenv("TRIGGER_DEVICE_X64", raising=False)
     for cpu in (True, False):                                    # default: tiered on every backend
         monkeypatch.setattr(run, "on_cpu", lambda cpu=cpu: cpu)
         assert bench._blocks() == "tiered"
     monkeypatch.setenv("TRIGGER_DEVICE_COMPACT", "1")            # the compact path asked for: fixed blocks
     assert bench._blocks() == "fixed"
+    for k, v in (("KALFIT", "1"), ("X64", "paths")):             # ... unless the one-call path is forced
+        monkeypatch.setenv(f"TRIGGER_DEVICE_{k}", v)
+        assert bench._blocks() == "tiered"
+        monkeypatch.delenv(f"TRIGGER_DEVICE_{k}")
     monkeypatch.setenv("TRIGGER_DEVICE_COMPACT", "0")
     assert bench._blocks() == "tiered"
     monkeypatch.delenv("TRIGGER_DEVICE_COMPACT")

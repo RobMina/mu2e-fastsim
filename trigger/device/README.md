@@ -709,13 +709,14 @@ floor is `TRIGGER_DEVICE_HMIN` (default 64, as `hits.pack_events`).
 
 `run.py decide` batches the same way (`--order hits`, the default; `--order input` keeps the dumps' order).
 
-On a CPU backend (one core per process, as a grid slot) both use small batches and the compact cluster path by default
-(`run.CPU_BATCHING`: batch 16, hit-axis floor 32, compact on; override with `TRIGGER_DEVICE_BATCH`, `TRIGGER_DEVICE_HMIN`,
-`TRIGGER_DEVICE_COMPACT=0|1`, or `decide --batch`, `--hmin`, `--no-compact`). The bench's default blocks are tiered on
-every backend (`TRIGGER_DEVICE_BLOCKS`, see `bench.py`), which run the one-call path, so on a CPU the bench uses the
-compact path only with `TRIGGER_DEVICE_BLOCKS=fixed` or `TRIGGER_DEVICE_COMPACT=1` (one CPU core, float32: tiered
-one-call 713.1 events/s against fixed compact 388.6, the same decisions on 3 x 13,000 events); `run.py decide` keeps
-the compact path and fixed batches on a CPU. The compact path
+On a CPU backend (one core per process, as a grid slot) `run.py decide` uses small batches and the compact cluster path
+by default (`run.CPU_BATCHING`: batch 16, hit-axis floor 32, compact on; override with `decide --batch`, `--hmin`,
+`--no-compact`). The bench's default blocks are tiered on every backend (`TRIGGER_DEVICE_BLOCKS`, see `bench.py`), which
+run the one-call path, so on a CPU the bench uses batch 16 and the compact path only without tiered blocks:
+`TRIGGER_DEVICE_BLOCKS=fixed`, `TRIGGER_DEVICE_ORDER=input` or `TRIGGER_DEVICE_COMPACT=1` (one CPU core, float32:
+tiered one-call 713.1 events/s against fixed compact 388.6, the same decisions on 3 x 13,000 events;
+`TRIGGER_DEVICE_BATCH`, `TRIGGER_DEVICE_HMIN` and `TRIGGER_DEVICE_COMPACT=0|1` override the bench's
+values). The compact path
 refines time clusters and fits helices only on the occupied (event, cluster) pairs (about a quarter of the
 `NTC` slots), in per-producer device calls with a host read of the counts between them; pair capacities are 1/4, 1/2 or
 all of the batch's cluster slots, and the bench compiles them all in its first pass (setup), so later passes compile

@@ -8,10 +8,10 @@
 
 TRIGGER_DEVICE_RESPONSE is a named response of trigger/device/response.py (default ce, the binned CE/DIO response;
 rpc for RPC events; none for no response layer) or a response JSON file.
-Batch and hit-axis floor default to run.CPU_BATCHING on a CPU backend (16, 32) and to 1024, 64 otherwise; the compact
-path is on only on a CPU with fixed blocks (tiered blocks, the default everywhere, run the one-call path); the variables
-override them. TRIGGER_DEVICE_PAIRS (default 1) runs cluster refinement and helix
-fits of the one-call path on the gathered candidate pairs (0: the full batched path; the same decisions).
+Batch and hit-axis floor default to run.CPU_BATCHING on a CPU backend (16, 32) and to 1024, 64 otherwise (the batch
+sizes fixed blocks only); the compact path is on only on a CPU without tiered blocks (tiered blocks, the default
+everywhere, run the one-call path); the variables override them. TRIGGER_DEVICE_PAIRS (default 1) runs cluster
+refinement and helix fits of the one-call path on the gathered candidate pairs (0: the full batched path; the same decisions).
 TRIGGER_DEVICE_MPR=1 adds the mpr paths (RobustMultiHelixFinder port; off by default, it is not tuned for speed).
 TRIGGER_DEVICE_KALFIT=1 fits the KalSeeds on the device (LoopHelixFit port, kinkal.py; TRIGGER_KF_GEOM, TRIGGER_KF_MAPS).
 TRIGGER_DEVICE_DELTAFINDER=1 runs the TrigFlagPH DeltaFinder port (off by default); TRIGGER_DEVICE_TZ=1 the
@@ -176,11 +176,14 @@ def _blocks():
     """TRIGGER_DEVICE_BLOCKS: "tiered" (default: the pass's events of all files in digi-count order, blocks sized by
     their hit axis, run.tiered_batches; the same decisions bit for bit, fewer blocks per pass; on one CPU core with the
     one-call path f32 388.6 -> 713.1 events/s against fixed blocks with the compact path, 13,000 x 3 passes) or "fixed"
-    (TRIGGER_DEVICE_BATCH events per block, each file on its own; the default when TRIGGER_DEVICE_COMPACT=1 is set,
-    since the compact path compiles one block size's capacities). Tiered needs the hit order."""
+    (TRIGGER_DEVICE_BATCH events per block, each file on its own; the default when TRIGGER_DEVICE_COMPACT=1 asks for
+    the compact path, since it compiles one block size's capacities; kalfit and x64=paths run the one-call path, so
+    they keep tiered blocks). Tiered needs the hit order."""
     mode = os.environ.get("TRIGGER_DEVICE_BLOCKS")
     if mode is None:
-        mode = "fixed" if os.environ.get("TRIGGER_DEVICE_COMPACT") == "1" else "tiered"
+        compact = (os.environ.get("TRIGGER_DEVICE_COMPACT") == "1" and _x64() == "all"
+                   and os.environ.get("TRIGGER_DEVICE_KALFIT", "0") != "1")
+        mode = "fixed" if compact else "tiered"
     if mode not in ("fixed", "tiered"):
         raise ValueError(f"TRIGGER_DEVICE_BLOCKS must be fixed or tiered, not {mode!r}")
     return mode
