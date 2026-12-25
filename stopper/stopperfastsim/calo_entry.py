@@ -29,7 +29,7 @@ and counted. Different stops of one event, and accidentals, do not share a wavef
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -42,7 +42,8 @@ ME = 0.51099895
 T_MIN_MEV = 0.1
 DETECTOR_ORIGIN_NOMINAL = np.array([-3904.0, 0.0, 10171.0])    # geom_common.txt: solenoidOffset, detectorSystemZ0
 PLACE_NS = 700.0      # a stop's first calo entrant goes here in W7's window (step times kept from 240 ns, end 1595)
-SPAN_NS = 800.0       # entrants later than this after their stop's first one are dropped (and counted)
+SPAN_NS = 600.0       # entrants later than this after their stop's first one are dropped (and counted): the last
+                      # kept lands at 1300 ns, clear of the readout-end survival curve (from 200 ns before 1595)
 W7_TIMING = dict(pbtime=0.0, mbtime=1695.0, event_length=1695.0, onspill=True, marker=200.0, crystal_length=200.0)
 
 
@@ -201,7 +202,8 @@ def make_calo_chain(library, response, batch=256, dtype="float64", digi_response
     """W7's device chain (calofastsim.entrant_chain, W7_DEFAULT donor rule, crystal placement) for S5 entrants.
     `library`: the per-entrant library dict (calofastsim.showers.entrants.load); it must be W7's (W7_LIBRARY_HASH)
     unless `any_library`. `response`: calofastsim.device_chain.pack_response (calofastsim.w7_arm.response builds it
-    from the calorimeter conditions). Capacities are W7's per event (w7_arm), with 4 entrants per calo event."""
+    from the calorimeter conditions); its reco bunch-time smear is set to 0 (an off-spill event has no proton bunch).
+    Capacities are W7's per calo event (w7_arm), 2 entrants each included: a batch is filled up to either limit."""
     import jax
     jax.config.update("jax_enable_x64", True)
     from calofastsim import device_chain as dc, entrant_chain as ec
@@ -213,8 +215,8 @@ def make_calo_chain(library, response, batch=256, dtype="float64", digi_response
     B = int(batch)
     caps = dc.Caps(events=B, steps=B * 80, photoelectrons=B * 9000, rows=B * 48, digis=B * 48, digi_length=96,
                    hits=B * 32, event_hits=64, rounds=8)
-    chain = ec.make_entrant_chain(lib, response, caps, digi_response=digi_response)
-    return CaloChain(chain, B, 4 * B, h, dict(ec.W7_DEFAULT, dtype=str(dtype), digi_response=digi_response))
+    chain = ec.make_entrant_chain(lib, replace(response, pbt_reco_sigma=0.0), caps, digi_response=digi_response)
+    return CaloChain(chain, B, 2 * B, h, dict(ec.W7_DEFAULT, dtype=str(dtype), digi_response=digi_response))
 
 
 def _calo_events(ent):
@@ -233,8 +235,8 @@ def clusters(ent, cc, key, run=None):
     Each stop's entrants form one calo event, moved by (first entrant time - PLACE_NS) into W7's window and its
     clusters moved back (see the module docstring). `key`: a jax PRNG key, split per batch. Returns (DataFrame KEY +
     stop, disk, e_mev, t (the event's own clock), x, y (disk frame); dict of counts: calo_events, entrants, late
-    (dropped), batches, draws, unsupported, and the chain's overflow counts). `run` replaces entrant_chain.run
-    (tests)."""
+    (dropped), batches, draws, unsupported, and the chain's overflow counts, which stay 0: entrant_chain.run raises on
+    an overflow). `run` replaces entrant_chain.run (tests)."""
     import jax
     from calofastsim import device_chain as dc, entrant_chain as ec
     run = ec.run if run is None else run

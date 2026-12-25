@@ -65,9 +65,17 @@ W11 = Workflow(
                                         "mismatch",
         "calo_window_placement": "S5: W7's chain has the on-spill readout window, so each stop's calorimeter "
                                  "entrants are moved together to put the first at 700 ns in it, run as one calo "
-                                 "event, and the clusters moved back onto the event's clock: entrants more than 800 ns "
-                                 "after their stop's first are dropped (counted), and different stops of one event "
-                                 "do not share a waveform (no pile-up between them)",
+                                 "event with no reco bunch-time smear, and the clusters moved back onto the "
+                                 "event's clock: entrants more than 600 ns after their stop's first are dropped "
+                                 "(counted), and different stops of one event do not share a waveform (no pile-up "
+                                 "between them)",
+        "stopper_preselect_pad": "S1: only muons whose straight line from the vertex passes within the "
+                                 "pre-selection pad (default 1000 mm, --pad) of the stopper's bounding box are "
+                                 "carried through the world; a muon scattered in from farther is lost. Measured "
+                                 "on the W11 study stoppers against a 2000 mm pad (each stop's pre_pad_mm): 1000 "
+                                 "mm loses 5.7-7.3 % of the stops (stop rate low by as much), the lost stops' mu+ "
+                                 "and mu- Al shares differ from the kept ones' by at most 0.005, and 1000 mm buys "
+                                 "at most 1.1x in S1 wall time",
     },
 )
 

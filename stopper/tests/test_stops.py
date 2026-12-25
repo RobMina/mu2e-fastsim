@@ -134,6 +134,41 @@ def test_stop_points_keys_charge_and_stop_time(monkeypatch):
     np.testing.assert_array_equal(stops.pre_pad_mm, 0.0)               # every generated line goes through the box
 
 
+def test_pre_pad_mm_is_each_stops_own_muons_for_its_own_stopper(monkeypatch):
+    """Two stoppers 5000 mm apart in z, one shared S1: each muon's generated line passes 0-450 mm beside one of them
+    in x and the stubbed world carries it onto that stopper. Each stop's pre_pad_mm is its own muon's distance from
+    its own stopper, not another row's or the other stopper's."""
+    sa, sb = T.toy(G.Pose(centre=(0.0, 0.0, 0.0))), T.toy(G.Pose(centre=(0.0, 0.0, 5000.0)))
+    n = 400
+    i = np.arange(n)
+    y_plane = 0.5 * sa.height + 300.0
+    p0 = _p_for_range(materials.get(G.AL6061), 60.0)
+    off = 150.0 * (i % 4)
+    zc = np.where(i % 2 == 0, 0.0, 5000.0) + T.PLATE_W
+    gen = pd.DataFrame({"run": 1400, "subrun": 1, "event": i // 2 + 1, "idx": i % 2, "pdg": 13,
+                        "x": sa.global_bbox(0.0)[1][0] + off, "y": y_plane + 5000.0, "z": zc,
+                        "px": 0.0, "py": -p0, "pz": 0.0, "t": 10.0 + i})
+
+    def to_plane(sub, geom, rng, world, **kw):
+        k = len(sub)
+        j = (sub.t.to_numpy() - 10.0).astype(int)
+        to_plane.last_history = {"t_world": np.full(k, np.nan)}
+        return (sub.copy(), np.c_[np.zeros(k), np.full(k, y_plane), zc[j]], np.tile([0.0, -1.0, 0.0], (k, 1)),
+                np.full(k, p0), np.full(k, 5000.0), np.ones(k, bool))
+
+    monkeypatch.setattr(S.trk_steps, "to_plane", to_plane)
+    monkeypatch.setattr(S.trk_steps, "plane_y", lambda geom: y_plane)
+    monkeypatch.setattr(S, "straw_box", lambda geom: (np.full(3, -1e9), np.full(3, 1e9)))
+    ps = S.to_plane_states(gen, [sa, sb], None, None, np.random.default_rng(4))
+    assert ps["preselected"] == [n // 2, n // 2]
+    for k, stack in enumerate((sa, sb)):
+        stops, _ = S.stops_in(ps, k, stack, np.random.default_rng(5 + k))
+        mu = (stops.t0.to_numpy() - 10.0).astype(int)               # the muon each stop came from
+        assert len(stops) > 0.4 * n and (mu % 2 == k).all() and len(set(off[mu])) == 4
+        assert (stops.pre_pad_mm.to_numpy() >= off[mu]).all()
+        np.testing.assert_allclose(stops.pre_pad_mm, off[mu], atol=0.11)   # line_pad: within tol above
+
+
 def test_run_batch_numbers_events_from_first_event(monkeypatch):
     calls = []
 

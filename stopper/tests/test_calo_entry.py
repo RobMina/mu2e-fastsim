@@ -167,6 +167,21 @@ def test_clusters_place_each_stop_in_the_window_and_move_back():
     assert (got.run == 1400).all() and got.x.tolist() == pytest.approx([400.0] * 4)
 
 
+def test_clusters_batches_close_on_the_entrant_capacity():
+    """With room for 4 calo events but 3 entrants, the entrant count closes the batches: stops of 2, 2 and 1
+    entrants go as [2] and [2, 1], and every cluster comes back on its own stop's clock."""
+    jax = pytest.importorskip("jax")
+    e = _entrants([(1, 0, 5000.0, 30.0), (1, 0, 5010.0, 3.0), (2, 0, 9000.0, 20.0), (2, 0, 9004.0, 4.0),
+                   (3, 0, 100.0, 40.0)])
+    seen = []
+    cc = CE.CaloChain(chain=None, batch=4, n_entrants=3, library_hash="", settings={})
+    cl, n = CE.clusters(e, cc, jax.random.PRNGKey(0), run=_echo_run(seen))
+    assert n["batches"] == 2 and [len(s[0]) for s in seen] == [2, 3]
+    assert [sorted(set(s[0].tolist())) for s in seen] == [[0], [0, 1]]
+    got = cl.sort_values("event").reset_index(drop=True)
+    assert got.event.tolist() == [1, 2, 3] and got.t.tolist() == pytest.approx([5005.0, 9005.0, 105.0])
+
+
 def test_clusters_of_no_entrants_and_a_stop_too_big_for_the_batch():
     jax = pytest.importorskip("jax")
     cc = CE.CaloChain(chain=None, batch=2, n_entrants=2, library_hash="", settings={})
