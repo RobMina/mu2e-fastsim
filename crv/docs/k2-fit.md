@@ -73,6 +73,7 @@ python -m crvfastsim.objective.k2_fit fit LINES.npz ROWS.npz COUNTERS out.json -
 - the gradient against finite differences;
 - the threshold likelihood against the censored NLL at tau = 0;
 - the expected information against the score covariance of pseudo-data, at tau = 0 and away from it;
+- the detection information against 2D quadrature of one row near threshold;
 - the row geometry columns and the clip fraction;
 - closure on linearised rows in float32 and float64, and their agreement;
 - the gauges and the degenerate T1 combination (and pulls invariant along the flat directions);
@@ -87,20 +88,23 @@ n of about S × n_sigma / bar width.
 
 - **Grid:** the cells of each coordinate have their edges at every bar face read on it, shifted by the chord's
   half-extent: T1 reads δx, EX and T2 read δz. A fully-inside cell takes its centre with its exact Gaussian mass; a
-  strip takes Gauss-Legendre points. The 2D product grid is pruned on the 1D posteriors.
+  strip takes Gauss-Legendre points. The 2D product grid is pruned on the 1D posteriors. The grid is re-planned at
+  each reference's faces, so the strips follow the faces as the fit moves the geometry.
 - **Rows:** at each node of its own across coordinate, a row is the exact chord of the forward, clipped to the bar's
   faces. The other coordinate moves the line along the bar and enters at first order. Layers where that move could
   reach a bar end do not read the line.
 - **Geometry across the bars:** the clipped chord length is exact in the geometry (the clip fraction at the moved
-  chord centre), not linear: near a face log length is singular. The rest of the geometry dependence is linear and
-  re-linearised per outer pass. Bars within 20 mm (`Marginal.reach_mm`) of the moved chord get jobs too, so that a
+  chord centre), not linear: near a face log length is singular. The rest of the geometry dependence is linear (the
+  unclipped chord's derivatives, smooth at the faces) and re-linearised per outer pass. Bars within 20 mm (`Marginal.reach_mm`) of the moved chord get jobs too, so that a
   bar the geometry moves under the chord is lit at the next reference.
 - **Unlit bars:** a bar the moved line misses is silent, or carries a pulse with probability `--p-accidental`; a seen
   row of a lit bar is lit or accidental.
 - **Fit:** Fisher scoring uses the posterior-averaged row information. The covariance is the Louis information (the
   averaged information minus the per-line posterior covariance of the node scores).
-- **Memory:** the node rows keep float32 derivatives in the row geometry columns, and the likelihood runs in blocks of
-  whole lines.
+- **Closure:** offsets are drawn continuously from the prior, and the pseudo-data come from the exact clipped chords
+  of the moved lines at the true geometry, so the closure tests the quadrature too.
+- **Memory:** the node rows keep float32 derivatives in the row geometry columns. The 2D grid and its pairs are built
+  per block of whole lines and evaluated in chunks.
 
 The cost per outer pass is one forward chord per (line, node, bar in reach). It is reported in the log as
 `marginal plan: N nodes, M chord jobs`.
@@ -109,8 +113,11 @@ Tests: `crv/tests/test_k2_marginal.py`:
 - chord clipping; the grid weights and jobs;
 - the gradient against finite differences;
 - the σ → 0 limit equals the exact-chord likelihood;
-- closure with a fake job forward in float32 and float64, and with sector translations of 5-6 mm under a broad prior;
+- the plan follows the reference's faces;
+- the real forward's exact-length rows predict a sector translation at the faces;
+- closure with a fake job forward in float32 and float64;
 - geometry moves of several strip widths keep the NLL finite with a matching gradient;
-- blocks do not change the likelihood; rows outside the layout are dropped;
+- blocks and chunks do not change the likelihood; rows outside the layout are dropped and the rest keep their mapping;
+- slow: closure with sector translations of 5-6 mm under a broad prior;
 - slow: the mean Louis information against the score covariance of pseudo-data;
 - slow: the closure through the real forward.

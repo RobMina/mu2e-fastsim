@@ -32,16 +32,26 @@ Layers where that move could reach a bar end (within ``n_sigma`` sigma plus the 
 The geometry moves the chord across its bar; near a face its length changes faster than any linear term can follow
 (log length is singular where the chord leaves the bar). So the clipped length is carried exactly: q adds
 kq log(clip fraction at the moved chord centre / at the reference) (``k2_fit.clip_fraction``, half-extent floored at
-``k2_fit.R_MIN_MM``), and the rest of the geometry dependence is linear. The geometry and the response are
-re-linearised between outer passes, as in ``k2_fit``; the grid is planned on the nominal faces.
+``k2_fit.R_MIN_MM``: a chord nearly along the bar's thickness keeps a finite slope at the face), and the rest of
+the geometry dependence is linear. The geometry and the response are re-linearised between outer passes, as in
+``k2_fit``, and the grid is re-planned at each reference's faces (:func:`plan` with ``theta``), so the strips follow
+the faces as the fit moves them.
 
 **Information.** Fisher scoring uses the posterior-averaged row information (positive). The covariance at the end is
 the Louis information: the averaged information minus, per line, the posterior covariance of the node scores. It is
 positive near the maximum for a sample that constrains the parameters; parameters where it is not are reported
-(``negative_variance``) and left out of the pulls.
+(``negative_variance``) and left out of the pulls. The scores carry the accidental mixture (scaled by the lit share);
+the averaged information is the lit rows' (an upper bound: the difference is of order p_accidental over the lit
+density, negligible except in a bar the moved chord barely enters, where the clip fraction already removes the
+light).
+
+**Closure.** The K7 closure draws continuous offsets and takes the exact clipped chords of the moved lines at the
+true geometry (:func:`sample_continuous`), so it tests the quadrature as well as the fit; ``sampling="nodes"`` draws
+from the discretised model instead (:func:`sample`, used for the Louis test).
 
 **Memory and blocks.** The node rows (about 10^3 - 10^4 per line) keep their derivatives in float32 in the row geometry
-columns (``k2_fit.GEO_COLS``); the likelihood runs in blocks of whole lines (``PAIR_BLOCK`` pairs).
+columns (``k2_fit.GEO_COLS``). The 2D grid and its (row, entry) pairs are built per block of whole lines
+(``PAIR_BLOCK`` pairs) and evaluated in chunks of ``PAIR_CHUNK`` pairs; the Louis scores accumulate sparsely per block.
 
 Outputs contain detector data: keep them private (no raw KPP numbers in public repos).
 """
@@ -111,8 +121,33 @@ def layer_geometry(geom, sectors=K.TOP_SECTORS):
     return out
 
 
-def plan(p, d, geom, mg, margin_mm, sectors=K.TOP_SECTORS):
-    """Offset nodes and forward jobs of lines ``p``, ``d`` (Mu2e frame, d_y = 1).
+PLAN_SLACK_MM = 50.0                 # bars this far beyond the reach are tested for the reference's face shift
+
+
+def centre_shift(geom, theta, p, d, bars):
+    """Per (line, bar): the shift [mm] of the unclipped chord's centre across the bar (bar frame, width axis) from
+    geometry 0 to ``theta`` (``k2_forecast.chord_inputs``). In the line's frame the bar's faces move by minus it."""
+    import jax.numpy as jnp
+    n = len(bars)
+    if n == 0:
+        return np.zeros(0)
+    names = list(geom.sector_names)
+    sec = np.array([K.TOP_SECTORS.index(names[i]) for i in geom.sector[bars]], np.int64)
+    cs = K.sector_centres(geom)
+    centre_s = np.stack([cs.get(s, np.zeros(3)) for s in K.TOP_SECTORS])
+    l2w = geom.local_to_world
+    args = tuple(jnp.asarray(a) for a in (d, np.zeros(n), sec, K.body_of_bar(geom)[bars], geom.center[bars],
+                                          l2w[bars], geom.halflen[bars, l2w[bars, 0]], centre_s))
+
+    def w(th):
+        loc = K.chord_inputs(jnp.asarray(np.asarray(th, np.float64)), jnp.asarray(p), *args, 1.0)
+        return np.asarray(0.5 * (loc[:, 1] + loc[:, 4]), np.float64)
+    return w(theta) - w(np.zeros(len(theta)))
+
+
+def plan(p, d, geom, mg, margin_mm, sectors=K.TOP_SECTORS, theta=None):
+    """Offset nodes and forward jobs of lines ``p``, ``d`` (Mu2e frame, d_y = 1) at the bar faces of geometry
+    ``theta`` (default 0).
 
     Returns (Nodes, jobs) with jobs a dict of ``line``, ``node`` (index into the nodes), ``bar``, ``axis`` (the
     node's offset axis), ``along`` (world index of the bar's length axis): one per (line, node, bar the moved line's
@@ -120,15 +155,17 @@ def plan(p, d, geom, mg, margin_mm, sectors=K.TOP_SECTORS):
     (n_sigma sigma) along the bars, stays inside the bars' length within ``margin_mm`` (as ``k2_forecast.crossings``:
     the along-bar offset is first order and assumes no bar end), and some bar of the layer is within reach.
 
-    The nodes and jobs are planned on the nominal faces. A job also goes to every bar within ``mg.reach_mm`` of the
-    moved chord: the fit's geometry moves the bars, and a bar that the chord misses at one reference (no row: the
-    forward drops empty chords) may be lit at a later one."""
+    The cell edges and strips sit at the faces of geometry ``theta`` (:func:`centre_shift` per line and bar: the
+    fit re-plans at each reference). A job also goes to every bar within ``mg.reach_mm`` of the moved chord: a bar
+    that the chord misses at one reference (no row: the forward drops empty chords) may be lit at a later
+    linearised step. Nodes are ordered by line, then axis."""
     layers = layer_geometry(geom, sectors)
     u = d / np.linalg.norm(d, axis=1, keepdims=True)
     S, W, RM = mg.sigma_mm, mg.n_sigma * mg.sigma_mm, mg.reach_mm
+    moved = theta is not None and np.any(np.asarray(theta) != 0)
     n = len(p)
-    per_line = [[[], []] for _ in range(n)]            # per line and axis: (breakpoints, strips, layer entries)
-    reads = [[[], []] for _ in range(n)]
+    per_line = [[[], []] for _ in range(n)]            # per line and axis: breakpoints
+    reads = [[[], []] for _ in range(n)]               # per line and axis: (bars, centres, half widths, w0, r, along)
     for L in layers:
         ta, wa, la = L["ta"], L["wa"], L["la"]
         ax = AXES.index(wa)
@@ -142,15 +179,29 @@ def plan(p, d, geom, mg, margin_mm, sectors=K.TOP_SECTORS):
         along_ok = np.zeros(n, bool)
         for k in range(len(L["bars"])):        # inside the length of the bar(s) under the line, with the margin
             along_ok |= (np.abs(l0 - L["cl"][k]) + dh * np.abs(u[:, la]) < L["hl"][k] - margin_mm - W) & \
-                        (np.abs(w0 - L["cw"][k]) < L["hw"][k] + W + r + RM)
+                        (np.abs(w0 - L["cw"][k]) < L["hw"][k] + W + r + RM + PLAN_SLACK_MM)
         ok = np.isfinite(lam) & (np.abs(u[:, ta]) > 1e-9) & along_ok
-        for i in np.flatnonzero(ok):
-            reach = (L["cw"] - L["hw"] < w0[i] + W + r[i] + RM) & (L["cw"] + L["hw"] > w0[i] - W - r[i] - RM)
+        reach_c = np.where(ok, W + r + RM + PLAN_SLACK_MM, -np.inf)
+        ci_, ck = np.nonzero(np.abs(L["cw"][None, :] - w0[:, None]) < L["hw"][None, :] + reach_c[:, None])
+        cw = L["cw"][ck].astype(float)
+        if moved and len(ci_):
+            dlt = centre_shift(geom, theta, p[ci_], d[ci_], L["bars"][ck])
+            if np.max(np.abs(dlt)) > 0.5 * PLAN_SLACK_MM:
+                raise ValueError(f"geometry moves a {L['sector']} face by {np.max(np.abs(dlt)):.1f} mm (plan slack "
+                                 f"{PLAN_SLACK_MM} mm)")
+            cw = cw - dlt
+        hw = L["hw"][ck]
+        bounds = np.searchsorted(ci_, np.arange(n + 1))
+        for i in np.flatnonzero(np.diff(bounds)):
+            sl = slice(bounds[i], bounds[i + 1])
+            cwi, hwi, ki = cw[sl], hw[sl], ck[sl]
+            reach = (cwi - hwi < w0[i] + W + r[i] + RM) & (cwi + hwi > w0[i] - W - r[i] - RM)
             if not reach.any():
                 continue
-            faces = np.r_[L["cw"][reach] - L["hw"][reach], L["cw"][reach] + L["hw"][reach]] - w0[i]
+            cwi, hwi, ki = cwi[reach], hwi[reach], ki[reach]
+            faces = np.r_[cwi - hwi, cwi + hwi] - w0[i]
             per_line[i][ax].append(np.r_[faces - r[i], faces + r[i]])
-            reads[i][ax].append((L, w0[i], r[i], np.flatnonzero(reach)))
+            reads[i][ax].append((L["bars"][ki], cwi - hwi - w0[i], cwi + hwi - w0[i], r[i], la))
     nl, na, nd, nw = [], [], [], []
     jl, jn, jb, jx, jal = [], [], [], [], []
     from numpy.polynomial.legendre import leggauss
@@ -161,27 +212,24 @@ def plan(p, d, geom, mg, margin_mm, sectors=K.TOP_SECTORS):
                 continue
             br = np.concatenate(per_line[i][ax])
             br = np.unique(np.clip(np.r_[br, -W, W], -W, W))
-            cells = []
-            for a, b in zip(br[:-1], br[1:]):
-                m = int(np.ceil((b - a) / mg.h_max_mm - 1e-9))
-                e = np.linspace(a, b, max(m, 1) + 1)
-                cells += list(zip(e[:-1], e[1:]))
-            pos, wts = [], []
-            for a, b in cells:
-                if b - a <= 1e-9:
-                    continue
-                mid = 0.5 * (a + b)
-                strip = any(np.any(np.abs((L["cw"][rc] - L["hw"][rc] - w0) - mid) < r) |
-                            np.any(np.abs((L["cw"][rc] + L["hw"][rc] - w0) - mid) < r)
-                            for L, w0, r, rc in reads[i][ax])
-                if strip:
-                    x = 0.5 * (a + b) + 0.5 * (b - a) * gx
-                    pos += list(x)
-                    wts += list(0.5 * (b - a) * gw * np.exp(-0.5 * (x / S) ** 2) / (S * np.sqrt(2 * np.pi)))
-                else:
-                    pos.append(mid)
-                    wts.append(_norm_cdf(b / S) - _norm_cdf(a / S))
-            pos, wts = np.array(pos), np.array(wts)
+            m = np.maximum(np.ceil((br[1:] - br[:-1]) / mg.h_max_mm - 1e-9).astype(int), 1)
+            a = np.repeat(br[:-1], m) + (np.arange(m.sum()) - np.repeat(np.cumsum(m) - m, m)) * \
+                np.repeat((br[1:] - br[:-1]) / m, m)
+            b = a + np.repeat((br[1:] - br[:-1]) / m, m)
+            good = b - a > 1e-9
+            a, b = a[good], b[good]
+            mid = 0.5 * (a + b)
+            faces = np.concatenate([np.r_[lo, hi] for _, lo, hi, _, _ in reads[i][ax]])
+            rr = np.concatenate([np.full(2 * len(lo), r) for _, lo, _, r, _ in reads[i][ax]])
+            strip = np.any(np.abs(faces[None, :] - mid[:, None]) < rr[None, :], axis=1)
+            sx = (mid[strip, None] + 0.5 * (b - a)[strip, None] * gx[None, :]).ravel()
+            sw = (0.5 * (b - a)[strip, None] * gw[None, :]).ravel() * np.exp(-0.5 * (sx / S) ** 2) / \
+                (S * np.sqrt(2 * np.pi))
+            cx = mid[~strip]
+            cwt = _norm_cdf(b[~strip] / S) - _norm_cdf(a[~strip] / S)
+            pos, wts = np.r_[sx, cx], np.r_[sw, cwt]
+            o = np.argsort(pos, kind="stable")
+            pos, wts = pos[o], wts[o]
             good = wts > 0
             pos, wts = pos[good], wts[good] / wts[good].sum()
             base = len(nl)
@@ -189,17 +237,15 @@ def plan(p, d, geom, mg, margin_mm, sectors=K.TOP_SECTORS):
             na += [ax] * len(pos)
             nd += list(pos)
             nw += list(np.log(wts))
-            # jobs: every bar of every layer read on this axis whose faces the moved chord overlaps
-            for L, w0, r, rc in reads[i][ax]:
-                lo = L["cw"][rc] - L["hw"][rc] - w0
-                hi = L["cw"][rc] + L["hw"][rc] - w0
+            # jobs: every bar of every layer read on this axis whose faces the moved chord overlaps (with the reach)
+            for bars, lo, hi, r, la in reads[i][ax]:
                 hit = (pos[:, None] + r + RM > lo[None, :]) & (pos[:, None] - r - RM < hi[None, :])
                 kk, bb = np.nonzero(hit)
                 jl += [i] * len(kk)
                 jn += list(base + kk)
-                jb += list(L["bars"][rc][bb])
+                jb += list(bars[bb])
                 jx += [ax] * len(kk)
-                jal += [L["la"]] * len(kk)
+                jal += [la] * len(kk)
     nodes = Nodes(np.array(nl, np.int64), np.array(na, np.int64), np.array(nd, float), np.array(nw, float))
     jobs = dict(line=np.array(jl, np.int64), node=np.array(jn, np.int64), bar=np.array(jb, np.int64),
                 axis=np.array(jx, np.int64), along=np.array(jal, np.int64))
@@ -223,13 +269,17 @@ class MarginalProblem(NamedTuple):
     mg: Marginal
     ref: object
 
-    def seed_view(self):
-        """The rows at each line's most central node per axis (for starting values)."""
+    def central_rows(self):
+        """Indices of the rows at each line's most central node per axis."""
         nd = self.nodes
         key = nd.line * 2 + nd.axis
         o = np.lexsort((np.abs(nd.delta), key))
         first = o[np.r_[True, key[o][1:] != key[o][:-1]]] if len(o) else o
-        return F.take(self.rows, np.isin(self.node, first))
+        return np.flatnonzero(np.isin(self.node, first))
+
+    def seed_view(self):
+        """The rows at each line's most central node per axis (for starting values)."""
+        return F.take(self.rows, self.central_rows())
 
     @property
     def ci(self):
@@ -258,11 +308,11 @@ def _forward_jobs(geom, cfg, scfg, tables, pmap, nom, ref, dtype, chunk_steps, l
 
 def build(lines, obs, layout, geom, cfg, scfg, tables, pmap, nom, ref, mg, *, detector_z0_mm, dtype="float64",
           chunk_steps=1024, sectors=K.TOP_SECTORS, log=print, forward=None):
-    """:class:`MarginalProblem` at reference ``ref``. ``obs`` (:func:`observations`) holds every observed row of the
+    """:class:`MarginalProblem` at reference ``ref`` (planned at its faces). ``obs`` (:func:`observations`) holds every observed row of the
     lines (crossed and neighbour bars). ``forward`` (tests): a callable (p, d, t0, bar, along) -> the dict of
     ``k2_fit.Forward.jobs(exact_length=True)``; default the expected forward at ``ref``."""
     p, d, t0 = K.lines_to_mu2e(lines, detector_z0_mm)
-    nodes, jobs = plan(p, d, geom, mg, nom.margin_mm, sectors)
+    nodes, jobs = plan(p, d, geom, mg, nom.margin_mm, sectors, theta=ref.theta)
     pj, dj, tj = _job_points(p, d, t0, nodes, jobs)
     run = forward or _forward_jobs(geom, cfg, scfg, tables, pmap, nom, ref, dtype, chunk_steps, log)
     r = run(pj, dj, tj, jobs["bar"], jobs["along"])
@@ -318,26 +368,36 @@ def observations(rows, n_channels, use=None):
 # ---------------------------------------------------------------------------------------------------------------------
 # Likelihood
 
-PAIR_BLOCK = 1 << 16                 # (row, grid entry) pairs per block of whole lines in evaluate
+PAIR_BLOCK = 1 << 20                 # (row, grid entry) pairs of whole lines indexed at once (24 bytes each)
+PAIR_CHUNK = 1 << 15                 # pairs evaluated at once (their predictor jacobians)
 
 
-def _grid(mp, keep):
-    """The pruned 2D grid: per entry its line, x node, z node (-1: the line reads no layer on that axis) and log
-    weight, sorted by line; ``keep`` [n_nodes] the 1D nodes that survive pruning."""
-    nd = mp.nodes
-    lines = np.unique(nd.line)
+def _check_order(nd):
+    """The node layout the blocks rely on: ordered by line, then axis."""
+    key = nd.line * 2 + nd.axis
+    if len(key) and np.any(np.diff(key) < 0):
+        raise ValueError("offset nodes must be ordered by line, then axis (plan)")
+
+
+def _grid(nd, keep, n0=0, n1=None):
+    """The pruned 2D grid of the lines of nodes [n0, n1) (whole lines): per entry its line, x node, z node (-1: the
+    line reads no layer on that axis) and log weight, ordered by line; ``keep`` [n_nodes] the 1D nodes that survive
+    pruning (at least one per line and axis)."""
+    n1 = len(nd.line) if n1 is None else n1
+    line, axis = nd.line[n0:n1], nd.axis[n0:n1]
+    lines = np.unique(line)
     nl = len(lines)
-    li = np.searchsorted(lines, nd.line)
+    li = np.searchsorted(lines, line)
     has = np.zeros((nl, 2), bool)
-    has[li, nd.axis] = True
+    has[li, axis] = True
     lists = []
     for ax in (0, 1):
-        k = np.flatnonzero(keep & (nd.axis == ax))          # nodes are ordered by line (plan)
+        k = np.flatnonzero(keep[n0:n1] & (axis == ax))
         cnt = np.bincount(li[k], minlength=nl)
         full = np.where(has[:, ax], cnt, 1)                  # a line without the axis: one placeholder -1
         start = np.cumsum(full) - full
         vals = np.full(int(full.sum()), -1, np.int64)
-        vals[start[li[k]] + np.arange(len(k)) - (np.cumsum(cnt) - cnt)[li[k]]] = k
+        vals[start[li[k]] + np.arange(len(k)) - (np.cumsum(cnt) - cnt)[li[k]]] = k + n0
         lists.append((vals, start, full))
     (xv, xs, xc), (zv, zs, zc) = lists
     ne = xc * zc
@@ -345,17 +405,13 @@ def _grid(mp, keep):
     j = np.arange(int(ne.sum())) - np.repeat(np.cumsum(ne) - ne, ne)
     X = xv[xs[lr] + j // np.maximum(zc[lr], 1)]
     Z = zv[zs[lr] + j % np.maximum(zc[lr], 1)]
-    L = lines[lr]
     lw = np.where(X >= 0, nd.logw[np.maximum(X, 0)], 0.0) + np.where(Z >= 0, nd.logw[np.maximum(Z, 0)], 0.0)
-    return L, X, Z, lw
+    return lines[lr], X, Z, lw
 
 
-def _pairs(mp, L, X, Z):
-    """(row, grid entry) pairs: every row at a node that a grid entry uses, with the other axis' offset; sorted by
-    entry (so by line)."""
-    nd = mp.nodes
-    order = np.argsort(mp.node, kind="stable")
-    starts = np.searchsorted(mp.node[order], np.arange(len(nd.line) + 1))
+def _pairs(nd, X, Z, order, starts):
+    """(row, grid entry) pairs: every row at a node that a grid entry uses, with the other axis' offset. ``order``
+    the rows sorted by node, ``starts`` [n_nodes + 1] each node's first position in it."""
     R, E, DB = [], [], []
     for which, other in ((X, Z), (Z, X)):
         e = np.flatnonzero(which >= 0)
@@ -366,9 +422,7 @@ def _pairs(mp, L, X, Z):
         R.append(order[first + offs])
         E.append(ee)
         DB.append(np.where(other[ee] >= 0, nd.delta[np.maximum(other[ee], 0)], 0.0))
-    R, E, DB = np.concatenate(R), np.concatenate(E), np.concatenate(DB)
-    o = np.argsort(E, kind="stable")
-    return R[o], E[o], DB[o]
+    return np.concatenate(R), np.concatenate(E), np.concatenate(DB)
 
 
 def _pair_problem(mp, R, DB):
@@ -396,16 +450,48 @@ def _line_blocks(cnt, budget=None):
     return out
 
 
+def _score_matrix(pp, layout, gl, E, n_entries):
+    """Sparse [n_entries, layout.n]: per grid entry the sum of its pairs' score contributions ``gl`` [pairs, NL]
+    (local columns) in the full parameter vector."""
+    from scipy import sparse
+    cols = F.MODULE_MAP[pp.module]                                    # [pairs, NG_LOC]
+    pr_i, lc = np.nonzero(cols >= 0)
+    e = np.r_[E[pr_i], E, E]
+    c = np.r_[cols[pr_i, lc], F.P + pp.ci, F.P + layout.nc + pp.ci]
+    v = np.r_[gl[pr_i, lc], gl[:, F.NL - 2], gl[:, F.NL - 1]]
+    return sparse.csr_matrix((v, (e, c)), shape=(n_entries, layout.n))   # duplicates summed
+
+
+def _add_score_covariance(C, S, li, pi, n_lines):
+    """C += sum over lines of the posterior covariance of the entries' scores: S^T diag(pi) S - sum_l m_l m_l^T with
+    m_l = sum_{e in l} pi_e s_e. ``S`` the block's sparse entry scores, ``li`` the entries' block-local lines."""
+    from scipy import sparse
+    S = S.tocsc()
+    uc = np.flatnonzero(np.diff(S.indptr))
+    if not len(uc):
+        return
+    S = S[:, uc]
+    A = (S.T @ sparse.diags(pi) @ S).toarray()
+    Mt = sparse.csr_matrix((pi, (li, np.arange(len(pi)))), shape=(n_lines, len(pi))) @ S
+    A -= (Mt.T @ Mt).toarray()
+    C[np.ix_(uc, uc)] += A
+
+
 def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, louis=False):
     """(NLL, gradient, information or None) of the marginal at ``x``. The information is the posterior-averaged row
     information; with ``louis`` the per-line posterior covariance of the node scores is subtracted (the covariance of
-    the fit). The rows and the (row, grid entry) pairs are processed in blocks (``k2_fit.INFO_CHUNK`` rows,
-    ``PAIR_BLOCK`` pairs of whole lines)."""
+    the fit).
+
+    Memory: the 1D pass runs in ``k2_fit.INFO_CHUNK`` rows. The 2D grid and its (row, entry) pairs are built per
+    block of whole lines (``PAIR_BLOCK`` pairs; a line above it alone: its pair indices are held, 24 bytes a pair)
+    and evaluated in ``PAIR_CHUNK`` pairs: a first pass for the line posteriors, a second for the gradient, the
+    information and the Louis scores (one pass when the block fits one chunk)."""
     mg = mp.mg
     log_acc = -np.log(mg.p_accidental)
     rows = mp.rows
     base_r = np.where(rows.seen, log_acc, 0.0)
     nd = mp.nodes
+    _check_order(nd)
     n = len(rows.q)
     # 1D pass (other offset 0): prune
     v0 = np.empty(n)
@@ -415,45 +501,74 @@ def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, lou
         v0[sl] = _mix(v, None, rows.seen[sl], log_acc)[0]
     if not np.all(np.isfinite(v0)):
         return np.inf, None, None
-    S1 = nd.logw - np.bincount(mp.node, v0 - base_r, len(nd.line))
+    nn = len(nd.line)
+    S1 = nd.logw - np.bincount(mp.node, v0 - base_r, nn)
     key = nd.line * 2 + nd.axis
     best = np.full(2 * mp.n_lines, -np.inf)
     np.maximum.at(best, key, S1)
     keep = S1 >= best[key] - mg.log_cut
-    L, X, Z, lw = _grid(mp, keep)
-    R, E, DB = _pairs(mp, L, X, Z)
-    lines_u, e_start = np.unique(L, return_index=True)
-    e_end = np.r_[e_start[1:], len(L)]
-    p_start = np.searchsorted(E, e_start)
-    p_end = np.r_[p_start[1:], len(E)]
+    order = np.argsort(mp.node, kind="stable")
+    starts = np.searchsorted(mp.node[order], np.arange(nn + 1))
+    nrow = np.diff(starts).astype(float)
+    lines_u, n_start = np.unique(nd.line, return_index=True)
+    n_end = np.r_[n_start[1:], nn]
+    lin = np.searchsorted(lines_u, nd.line)
+    kc = np.zeros((len(lines_u), 2))
+    rk = np.zeros((len(lines_u), 2))
+    np.add.at(kc, (lin[keep], nd.axis[keep]), 1.0)
+    np.add.at(rk, (lin[keep], nd.axis[keep]), nrow[keep])
+    kc = np.maximum(kc, 1.0)                                            # an axis the line does not read: one entry
+    pairs_line = rk[:, 0] * kc[:, 1] + rk[:, 1] * kc[:, 0]
     nll = float(np.sum(mp.n_seen * log_acc))
     grad = np.zeros(layout.n)
     acc = F.InfoAccumulator(layout) if info else None
     C = np.zeros((layout.n, layout.n)) if (info and louis) else None
-    for b0, b1 in (_line_blocks(p_end - p_start) if len(lines_u) else []):
-        e0, e1, q0, q1 = e_start[b0], e_end[b1 - 1], p_start[b0], p_end[b1 - 1]
-        Rb, Eb, DBb = R[q0:q1], E[q0:q1] - e0, DB[q0:q1]
-        pp = _pair_problem(mp, Rb, DBb)
-        pr = F.predictors(pp, layout, x, jacobian=True)
+
+    def rows_at(R, DB, jac):
+        pp = _pair_problem(mp, R, DB)
+        pr = F.predictors(pp, layout, x, jacobian=jac)
         v, gp = F.row_nll(pp, pr, nom, dtype)
         v, gp = _mix(v, gp, pp.seen, log_acc)
-        if not np.all(np.isfinite(v)):
-            return np.inf, None, None
-        T = lw[e0:e1] - np.bincount(Eb, v - base_r[Rb], e1 - e0)
-        li = np.searchsorted(lines_u[b0:b1], L[e0:e1])            # block-local line of each entry
+        return pp, pr, v, gp
+
+    for b0, b1 in (_line_blocks(pairs_line) if len(lines_u) else []):
+        L, X, Z, lw = _grid(nd, keep, n_start[b0], n_end[b1 - 1])
+        R, E, DB = _pairs(nd, X, Z, order, starts)
+        ne, npair = len(L), len(R)
+        chunks = [slice(c0, min(npair, c0 + PAIR_CHUNK)) for c0 in range(0, npair, PAIR_CHUNK)]
+        one = len(chunks) == 1
+        T = lw.copy()
+        kept = None
+        for c in chunks:
+            pp, pr, v, gp = rows_at(R[c], DB[c], jac=one)
+            if not np.all(np.isfinite(v)):
+                return np.inf, None, None
+            T -= np.bincount(E[c], v - base_r[R[c]], ne)
+            if one:
+                kept = (pp, pr, gp)
+        li = np.searchsorted(lines_u[b0:b1], L)                        # block-local line of each entry
         nb = b1 - b0
         mx = np.full(nb, -np.inf)
         np.maximum.at(mx, li, T)
         lse = mx + np.log(np.bincount(li, np.exp(T - mx[li]), nb))
         nll -= float(np.sum(lse))
         pi = np.exp(T - lse[li])
-        w = pi[Eb]
-        gl0 = np.einsum("nk,nkl->nl", gp, pr["J"])
-        grad += F._scatter(gl0 * w[:, None], pp, layout, slice(None))
-        if info:
-            acc.add(pr, pp.lo, pp.hi, pp.module, pp.ci, nom, pp.lthr0, w)
-            if louis:
-                C += _score_covariance(pp, layout, gl0, Eb, li, pi)
+        Sb = None
+        for c in chunks:
+            if one:
+                pp, pr, gp = kept
+            else:
+                pp, pr, _, gp = rows_at(R[c], DB[c], jac=True)
+            w = pi[E[c]]
+            gl0 = np.einsum("nk,nkl->nl", gp, pr["J"])
+            grad += F._scatter(gl0 * w[:, None], pp, layout, slice(None))
+            if info:
+                acc.add(pr, pp.lo, pp.hi, pp.module, pp.ci, nom, pp.lthr0, w)
+                if louis:
+                    Sc = _score_matrix(pp, layout, gl0, E[c], ne)
+                    Sb = Sc if Sb is None else Sb + Sc
+        if info and louis and Sb is not None:
+            _add_score_covariance(C, Sb, li, pi, nb)
     H = None
     if info:
         H = acc.dense()
@@ -461,31 +576,6 @@ def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, lou
             H -= C
     nll = F.add_prior(prior, x, nll, grad, H)
     return nll, grad, H
-
-
-def _score_covariance(pp, layout, gl, E, L, pi):
-    """Sum over lines of the posterior covariance of the grid entries' scores; ``gl`` [pairs, NL] the pairs' score
-    contributions in the local columns, ``E`` their grid entries, ``L`` the entries' lines, ``pi`` their posterior."""
-    cols = F.MODULE_MAP[pp.module]                                    # [pairs, NG_LOC]
-    ok = cols >= 0
-    pr_i, lc = np.nonzero(ok)
-    trip_e = np.r_[E[pr_i], E, E]
-    trip_c = np.r_[cols[pr_i, lc], F.P + pp.ci, F.P + layout.nc + pp.ci]
-    trip_v = np.r_[gl[pr_i, lc], gl[:, F.NL - 2], gl[:, F.NL - 1]]
-    trip_l = L[trip_e]
-    o = np.argsort(trip_l, kind="stable")
-    trip_e, trip_c, trip_v, trip_l = trip_e[o], trip_c[o], trip_v[o], trip_l[o]
-    C = np.zeros((layout.n, layout.n))
-    _, starts = np.unique(trip_l, return_index=True)
-    for b0, b1 in zip(starts, np.r_[starts[1:], len(trip_l)]):
-        ue, ie = np.unique(trip_e[b0:b1], return_inverse=True)
-        uc, ic = np.unique(trip_c[b0:b1], return_inverse=True)
-        S = np.zeros((len(ue), len(uc)))
-        np.add.at(S, (ie, ic), trip_v[b0:b1])
-        p_ = pi[ue]          # normalised per line; entries without pairs have zero score
-        m = p_ @ S
-        C[np.ix_(uc, uc)] += (S * p_[:, None]).T @ S - np.outer(m, m)
-    return C
 
 
 def final_information(mp, layout, x, nom, *, dtype="float64", prior=None):
@@ -551,44 +641,108 @@ def pseudo_observations(mp_rows, jobs, nodes, geom, nom, window_ns=None):
                           np.full(n, np.log(nom.threshold_pe)))
 
 
+def draw_offsets(mg, n, rng):
+    """Per line the offset (delta_x, delta_z) [n, 2] from the prior N(0, sigma^2) truncated at n_sigma sigma (the
+    quadrature's support)."""
+    W = mg.n_sigma * mg.sigma_mm
+    out = mg.sigma_mm * rng.standard_normal((n, 2))
+    bad = np.abs(out) > W
+    while bad.any():
+        out[bad] = mg.sigma_mm * rng.standard_normal(int(bad.sum()))
+        bad = np.abs(out) > W
+    return out
+
+
+TRUTH_PLAN = Marginal(sigma_mm=1e-3, n_sigma=1.0, h_max_mm=1.0, strip_points=1, reach_mm=0.0)
+
+
+def sample_continuous(p, d, t0, offsets, obs, layout, x, nom, geom, ref, run, rng, margin_mm, max_rounds=200):
+    """Pseudo-observations of ``obs`` from the exact model: each line moved by its continuous offset
+    [n_lines, 2], its chords re-intersected and clipped by the forward at the truth ``ref`` (``run(p, d, t0, bar,
+    along)``) for every bar it enters, the rows of the observed channels drawn from the fit's row model
+    (``k2_fit.sample``), every other row silent (accidentals left out). Returns (seen, logq, t) per observation."""
+    pm = p.copy()
+    pm[:, list(AXES)] += offsets
+    nodes, jobs = plan(pm, d, geom, TRUTH_PLAN, margin_mm, theta=ref.theta)
+    pj, dj, tj = _job_points(pm, d, t0, nodes, jobs)
+    mp = assemble(run(pj, dj, tj, jobs["bar"], jobs["along"]), jobs, nodes, obs, layout, geom, ref, TRUTH_PLAN,
+                  len(p), log=lambda *_: None)
+    R = mp.central_rows()
+    o = mp.obs[R]
+    if len(np.unique(o)) != len(o):
+        raise RuntimeError("one observation lit twice by the moved line")
+    s = F.sample(F.take(mp.rows, R), layout, x, nom, rng, max_rounds)
+    n = len(obs.key)
+    seen, logq, t = np.zeros(n, bool), np.full(n, np.nan), np.full(n, np.nan)
+    seen[o], logq[o], t[o] = s.seen, s.logq, s.tobs
+    return seen, logq, t
+
+
+def _ref_key(ref):
+    return tuple(np.round(np.r_[ref.theta, ref.log_atten, ref.log_speed], 12))
+
+
+def _replanned(p, d, t0, geom, mg, margin_mm, obs, layout, run_at, log, first=None):
+    """make(ref) for ``k2_fit.fit_problem_rows``: the nodes and jobs re-planned at the reference's faces, the forward
+    at the reference (``run_at(ref)`` -> job forward), assembled against ``obs``; the last one cached. ``first``
+    (ref, nodes, jobs, forward rows): a pass already run, reused for that reference."""
+    cache = {}
+
+    def make(ref):
+        key = _ref_key(ref)
+        if key not in cache:
+            cache.clear()
+            if first is not None and key == _ref_key(first[0]):
+                _, nodes, jobs, r = first
+            else:
+                nodes, jobs = plan(p, d, geom, mg, margin_mm, theta=ref.theta)
+                pj, dj, tj = _job_points(p, d, t0, nodes, jobs)
+                r = run_at(ref)(pj, dj, tj, jobs["bar"], jobs["along"])
+            cache[key] = assemble(r, jobs, nodes, obs, layout, geom, ref, mg, len(p), log=log)
+        return cache[key]
+    return make
+
+
 def closure(lines, geom, cfg, scfg, tables, pmap, nom, mg, *, detector_z0_mm, truth_overrides=None, e_sigma=0.1,
-            o_sigma=0.5, seed=0, dtype="float64", chunk_steps=1024, prior=None, forward=None, log=print, **kw):
-    """K7 with the offset marginal: offsets drawn per line from the prior, pseudo-data from the forward at the truth,
-    the marginal fit from the nominal start. ``forward(ref)`` (tests): a factory of the job forward; default the
-    expected forward. Returns dict truth, fit, layout, pulls, offsets."""
+            o_sigma=0.5, seed=0, dtype="float64", chunk_steps=1024, prior=None, forward=None, sampling="continuous",
+            log=print, **kw):
+    """K7 with the offset marginal: offsets drawn per line from the prior, pseudo-data at the truth, the marginal
+    fit from the nominal start. ``sampling``: "continuous" (default; :func:`sample_continuous`: continuous offsets,
+    exact clipped chords of the moved lines at the true geometry, so the quadrature is tested too) or "nodes"
+    (:func:`sample`: the discretised model itself). ``forward(ref)`` (tests): a factory of the job forward; default
+    the expected forward. Returns dict truth, fit, layout, pulls, offsets."""
+    if sampling not in ("continuous", "nodes"):
+        raise ValueError(f"unknown sampling {sampling!r}")
     rng = np.random.default_rng(seed)
     p, d, t0 = K.lines_to_mu2e(lines, detector_z0_mm)
+
+    def run_at(ref):
+        return forward(ref) if forward is not None else _forward_jobs(geom, cfg, scfg, tables, pmap, nom, ref, dtype,
+                                                                      chunk_steps, log)
+
+    ref0 = F.Reference()
     nodes, jobs = plan(p, d, geom, mg, nom.margin_mm)
     pj, dj, tj = _job_points(p, d, t0, nodes, jobs)
-
-    def run(ref):
-        fac = forward(ref) if forward is not None else _forward_jobs(geom, cfg, scfg, tables, pmap, nom, ref, dtype,
-                                                                     chunk_steps, log)
-        return fac(pj, dj, tj, jobs["bar"], jobs["along"])
-
-    r0 = run(F.Reference())
+    r0 = run_at(ref0)(pj, dj, tj, jobs["bar"], jobs["along"])
     obs = pseudo_observations(r0, jobs, nodes, geom, nom)
     ch = obs.key % (4 * geom.nbars)
-    ch_u, i_u = np.unique(ch, return_index=True)
+    ch_u = np.unique(ch)
     names = list(geom.sector_names)
     layout = F.Layout(ch_u, np.array([K.TOP_SECTORS.index(names[i]) for i in geom.sector[ch_u // 4]], np.int64))
     xt = F.truth_vector(layout, nom, truth_overrides, e_sigma, o_sigma, rng)
     ref_t = F.Reference.of(xt)
-    mp_t = assemble(run(ref_t), jobs, nodes, obs, layout, geom, ref_t, mg, len(p), log=log)
-    seen, logq, t, dl = sample(mp_t, layout, xt, nom, rng)
-    n = len(obs.key)
-    obs = obs._replace(seen=np.r_[seen, np.zeros(n - len(seen), bool)],
-                       logq=np.r_[logq, np.full(n - len(seen), np.nan)], t=np.r_[t, np.full(n - len(seen), np.nan)])
-    cache = {}
-
-    def make(ref):
-        key = tuple(np.round(np.r_[ref.theta, ref.log_atten, ref.log_speed], 12))
-        if key not in cache:
-            cache.clear()
-            cache[key] = assemble(r0 if not any(key) else run(ref), jobs, nodes, obs, layout, geom, ref, mg, len(p),
-                                  log=log)
-        return cache[key]
-
+    if sampling == "continuous":
+        dl = draw_offsets(mg, len(p), rng)
+        seen, logq, t = sample_continuous(p, d, t0, dl, obs, layout, xt, nom, geom, ref_t, run_at(ref_t), rng,
+                                          nom.margin_mm)
+    else:
+        mp_t = _replanned(p, d, t0, geom, mg, nom.margin_mm, obs, layout, run_at, log)(ref_t)
+        seen, logq, t, dl = sample(mp_t, layout, xt, nom, rng)
+        n = len(obs.key)
+        seen = np.r_[seen, np.zeros(n - len(seen), bool)]
+        logq, t = np.r_[logq, np.full(n - len(logq), np.nan)], np.r_[t, np.full(n - len(t), np.nan)]
+    obs = obs._replace(seen=seen, logq=logq, t=t)
+    make = _replanned(p, d, t0, geom, mg, nom.margin_mm, obs, layout, run_at, log, first=(ref0, nodes, jobs, r0))
     res = fit(make, layout, F.start_vector(layout, nom), nom, dtype=dtype, prior=prior, log=log, **kw)
     return dict(truth=xt, fit=res, layout=layout, offsets=dl, **F.pulls(res, xt, layout))
 
@@ -596,33 +750,23 @@ def closure(lines, geom, cfg, scfg, tables, pmap, nom, mg, *, detector_z0_mm, tr
 def fit_data(lines, obs, geom, cfg, scfg, tables, pmap, nom, mg, *, detector_z0_mm, theta0=None, prior=None,
              dtype="float64", chunk_steps=1024, log=print, **kw):
     """The marginal fit of observations ``obs`` (:func:`observations`: crossed and neighbour bars) of ``lines``
-    from the nominal start (geometry ``theta0``)."""
+    from the nominal start (geometry ``theta0``), re-planned at each reference's faces."""
     p, d, t0 = K.lines_to_mu2e(lines, detector_z0_mm)
-    nodes, jobs = plan(p, d, geom, mg, nom.margin_mm)
+    ref0 = F.Reference(np.zeros(F.G) if theta0 is None else np.asarray(theta0, float))
+    nodes, jobs = plan(p, d, geom, mg, nom.margin_mm, theta=ref0.theta)
     pj, dj, tj = _job_points(p, d, t0, nodes, jobs)
     log(f"# marginal plan: {len(nodes.delta)} nodes, {len(jobs['line'])} chord jobs for {len(p)} lines")
 
-    def run(ref):
-        return _forward_jobs(geom, cfg, scfg, tables, pmap, nom, ref, dtype, chunk_steps, log)(
-            pj, dj, tj, jobs["bar"], jobs["along"])
+    def run_at(ref):
+        return _forward_jobs(geom, cfg, scfg, tables, pmap, nom, ref, dtype, chunk_steps, log)
 
-    ref0 = F.Reference(np.zeros(F.G) if theta0 is None else np.asarray(theta0, float))
-    r0 = run(ref0)
+    r0 = run_at(ref0)(pj, dj, tj, jobs["bar"], jobs["along"])
     nch = 4 * geom.nbars
     key = jobs["line"][r0["job"]] * nch + r0["channel"]
     ch = np.unique(r0["channel"][np.isin(key, obs.key)])
     names = list(geom.sector_names)
     layout = F.Layout(ch, np.array([K.TOP_SECTORS.index(names[i]) for i in geom.sector[ch // 4]], np.int64))
-    cache = {}
-
-    def make(ref):
-        k = tuple(np.round(np.r_[ref.theta, ref.log_atten, ref.log_speed], 12))
-        if k not in cache:
-            first = not cache
-            cache.clear()
-            cache[k] = assemble(r0 if first else run(ref), jobs, nodes, obs, layout, geom, ref, mg, len(p), log=log)
-        return cache[k]
-
+    make = _replanned(p, d, t0, geom, mg, nom.margin_mm, obs, layout, run_at, log, first=(ref0, nodes, jobs, r0))
     res = fit(make, layout, F.start_vector(layout, nom, theta0), nom, dtype=dtype, prior=prior, log=log, **kw)
     res["layout"] = layout
     return res

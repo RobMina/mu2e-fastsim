@@ -107,17 +107,17 @@ def test_to_local_compresses_and_refuses_foreign_geometry():
 
 def test_clip_fraction():
     hw = np.full(6, 25.0)
-    w = np.array([0.0, 22.0, 25.0, 28.0, 40.0, 24.8])
+    w = np.array([0.0, 21.9, 25.0, 27.9, 40.0, 24.8])             # off the kinks at w = hw -+ r
     r = np.array([3.0, 3.0, 3.0, 3.0, 3.0, 0.0])
     f, d = F.clip_fraction(w, r, hw)
-    np.testing.assert_allclose(f[:4], [1.0, 1.0, 0.5, F.F_MIN])
-    np.testing.assert_allclose(d[:4], [0.0, 0.0, -1 / 6, 0.0])
+    np.testing.assert_allclose(f[:4], [1.0, 1.0, 0.5, 0.1 / 6])
+    np.testing.assert_allclose(d[:4], [0.0, 0.0, -1 / 6, -1 / 6])
     assert f[4] == F.F_MIN and d[4] == 0.0
     np.testing.assert_allclose(f[5], (25.0 - 24.8 + F.R_MIN_MM) / (2 * F.R_MIN_MM))     # the half-extent floor
     eps = 1e-6
     fp, _ = F.clip_fraction(w + eps, r, hw)
     fm, _ = F.clip_fraction(w - eps, r, hw)
-    np.testing.assert_allclose(d[[0, 2, 5]], ((fp - fm) / (2 * eps))[[0, 2, 5]], atol=1e-6)
+    np.testing.assert_allclose(d[[0, 1, 2, 3, 5]], ((fp - fm) / (2 * eps))[[0, 1, 2, 3, 5]], atol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
@@ -180,6 +180,35 @@ def test_expected_information_is_the_score_covariance(tau):
     assert np.all(np.abs(S[:, idx].mean(0)) < 4 * d / np.sqrt(len(S)))
     corr_e, corr_h = emp / np.outer(d, d), H[np.ix_(idx, idx)] / np.outer(d, d)
     np.testing.assert_allclose(corr_e, corr_h, atol=0.2)
+
+
+@pytest.mark.parametrize("tau", [0.2, -0.15])
+def test_detection_information_matches_quadrature(tau):
+    """One row near threshold: ``detection_information`` equals E[s s^T] of the row likelihood's score in the six
+    predictors, by 2D Gauss-Legendre quadrature over the seen region (log q >= thr0, t in the window) plus the
+    silent outcome."""
+    from types import SimpleNamespace
+    lthr0 = np.log(NOM.threshold_pe)
+    pr1 = dict(mu_q=np.array([lthr0 + 0.3]), mu_t=np.array([12.0]), lsq=np.array([np.log(0.45)]),
+               lst=np.array([np.log(1.6)]), walk=np.array([0.7]), lthr=np.array([lthr0 + tau]))
+    lo, hi = 2.0, 22.0
+    gq, wq = np.polynomial.legendre.leggauss(160)
+    gt, wt = np.polynomial.legendre.leggauss(160)
+    qa, qb = lthr0, pr1["mu_q"][0] + 9 * 0.45
+    LQ = 0.5 * (qb - qa) * gq + 0.5 * (qb + qa)
+    TT = 0.5 * (hi - lo) * gt + 0.5 * (hi + lo)
+    lq, tt = (a.ravel() for a in np.meshgrid(LQ, TT, indexing="ij"))
+    w = np.outer(0.5 * (qb - qa) * wq, 0.5 * (hi - lo) * wt).ravel()
+    n = len(lq) + 1
+    rows = SimpleNamespace(seen=np.r_[np.ones(n - 1, bool), False], logq=np.r_[lq, np.nan], tobs=np.r_[tt, np.nan],
+                           lthr0=np.full(n, lthr0), lo=np.full(n, lo), hi=np.full(n, hi))
+    pr = {k: np.repeat(v, n) for k, v in pr1.items()}
+    v, g = F.row_nll(rows, pr, NOM)
+    p = np.r_[w * np.exp(-v[:-1]), np.exp(-v[-1])]
+    np.testing.assert_allclose(p.sum(), 1.0, atol=1e-8)                 # the outcomes' probabilities
+    I_q = np.einsum("n,ni,nj->ij", p, g, g)
+    I = F.detection_information(pr1, NOM.log_pe_ref, np.array([lo]), np.array([hi]), np.array([lthr0]))[0]
+    np.testing.assert_allclose(I, I_q, atol=1e-6 * np.abs(I_q).max(), rtol=1e-5)
 
 
 def _fit(prob, layout, nom=NOM, dtype="float64", **kw):

@@ -1,6 +1,7 @@
 """Track-offset marginal of the K2 fit (``k2_marginal``): chord clipping, the offset grid, the marginal likelihood and
 its gradient, the sigma -> 0 limit (the exact-chord likelihood), and closure with a fake job forward (exact clipped
-chords, an analytic response) in float32 and float64. The closure through the real forward is slow."""
+chords, an analytic response; continuous offsets) in float32 and float64. The closure through the real forward is
+slow."""
 import numpy as np
 import pytest
 
@@ -60,13 +61,10 @@ def _fake_forward(geom, exact_length=True):
         return val, jax.jacfwd(lambda t_: f(t_, z, p, eb, *a))(th), dval
 
     @jax.jit
-    def u(th, p, d, t0, sec, body, centre, ax, ht, hw, hl):
-        def geo(t_):
-            loc = K.chord_inputs(t_, p, d, t0, sec, body, centre, ax, ht, jnp.asarray(centre_s), beta)
-            return jnp.stack([0.5 * (loc[:, 1] + loc[:, 4]), loc[:, 8]], 1)
-        loc = K.chord_inputs(th, p, d, t0, sec, body, centre, ax, ht, jnp.asarray(centre_s), beta)
-        val, jac = geo(th), jax.jacfwd(geo)(th)
-        return val[:, 0], 0.5 * jnp.abs(loc[:, 4] - loc[:, 1]), val[:, 1], jac[:, 0], jac[:, 1]
+    def u(th, p, d, t0, sec, body, centre, ax, ht, hw, hl):        # the unclipped chord and its jacobian
+        def ci(t_):
+            return K.chord_inputs(t_, p, d, t0, sec, body, centre, ax, ht, jnp.asarray(centre_s), beta)
+        return ci(th), jax.jacfwd(ci)(th)
 
     def factory(ref):
         def forward(p, d, t0, bar, along):
@@ -84,18 +82,19 @@ def _fake_forward(geom, exact_length=True):
             m = body_bar[bar[idx]]
             la, ls = np.asarray(ref.log_atten)[m], np.asarray(ref.log_speed)[m]
             ln, lm = loc[:, 8], 0.5 * (loc[:, 2] + loc[:, 5])
-            dln, dlm = J[:, 8], 0.5 * (J[:, 2] + J[:, 5])
-            dtm = 0.5 * (J[:, 6] + J[:, 7])
             q = np.log(Y_PE_MM * ln) + la * lm / 1000
             t = 0.5 * (loc[:, 6] + loc[:, 7]) + 5 + ls * lm / 150
             extra = {}
-            if exact_length:            # the unclipped length's derivative; the clip fraction is exact in the fit
-                wc, rc, lu, jw, jlu = (np.asarray(v, np.float64)[idx] for v in u(th, jnp.asarray(p), *args))
-                dln, ln_d = jlu, lu
-                extra = dict(w=wc, r=rc, hw=geom.halflen[bar[idx], l2w[bar[idx], 1]], aw=jw, kq=np.ones(len(idx)))
-            else:
-                ln_d = ln
-            Dq = np.c_[dln / ln_d[:, None] + (la / 1000)[:, None] * dlm, lm / 1000, np.zeros(len(idx))]
+            if exact_length:            # as Forward.jobs: the unclipped chord's derivatives, its length scaled
+                lu_, Ju = (np.asarray(v, np.float64)[idx] for v in u(th, jnp.asarray(p), *args))
+                J = Ju.copy()
+                J[:, 8] *= (ln / lu_[:, 8])[:, None]
+                extra = dict(w=0.5 * (lu_[:, 1] + lu_[:, 4]), r=0.5 * np.abs(lu_[:, 4] - lu_[:, 1]),
+                             hw=geom.halflen[bar[idx], l2w[bar[idx], 1]], aw=0.5 * (Ju[:, 1] + Ju[:, 4]),
+                             kq=np.ones(len(idx)))
+            dln, dlm = J[:, 8], 0.5 * (J[:, 2] + J[:, 5])
+            dtm = 0.5 * (J[:, 6] + J[:, 7])
+            Dq = np.c_[dln / ln[:, None] + (la / 1000)[:, None] * dlm, lm / 1000, np.zeros(len(idx))]
             Dt = np.c_[dtm + (ls / 150)[:, None] * dlm, np.zeros(len(idx)), lm / 150]
             dqb = dl[:, 8] / ln + la / 1000 * 0.5 * (dl[:, 2] + dl[:, 5])
             dtb = 0.5 * (dl[:, 6] + dl[:, 7]) + ls / 150 * 0.5 * (dl[:, 2] + dl[:, 5])
@@ -284,6 +283,44 @@ def test_marginal_closure_through_the_forward(dtype):
         assert c[k]["max_abs"] < 4.5 and abs(c[k]["mean"]) < 0.6, (k, c[k])
 
 
+def test_forward_exact_length_predicts_a_geometry_move():
+    """The real ``Forward.jobs(exact_length=True)`` on jobs whose chords straddle a face: q and t at a moved sector
+    (a translation across the bars) follow from the reference rows, the unclipped chord's derivatives plus the exact
+    clip fraction, to second order (the clip fraction alone moves q by ~0.1 there)."""
+    from test_expected_mode import _config, _geometry as _ex_geometry, _table
+    from test_k2_forecast import _lines as _ex_lines
+    from crvfastsim.response import sipm
+    geom, cfg, L = _ex_geometry(6), _config(), _table()
+    pmap = np.random.default_rng(2).random((40, 40)) ** 4
+    lines = _ex_lines(geom, 12, seed=21, slope=0.6)
+    p, d, t0 = K.lines_to_mu2e(lines, 0.0)
+    mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.0, strip_points=3, reach_mm=0.0)
+    nodes, jobs = M.plan(p, d, geom, mg, NOM.margin_mm)
+    pj, dj, tj = M._job_points(p, d, t0, nodes, jobs)
+    idx = np.random.default_rng(0).permutation(len(pj))[:96]
+    theta = np.zeros(F.G)
+    theta[F.GI["EX.az"]] = 0.25
+    out = []
+    for ref in (F.Reference(), F.Reference(theta)):
+        fw = F.Forward(geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, ref)
+        out.append(fw.jobs(pj[idx], dj[idx], tj[idx], jobs["bar"][idx], along=jobs["along"][idx], chunk_steps=128,
+                           exact_length=True))
+    r0, r1 = out
+    k0, k1 = r0["job"] * 4 * geom.nbars + r0["channel"], r1["job"] * 4 * geom.nbars + r1["channel"]
+    common, i0, i1 = np.intersect1d(k0, k1, return_indices=True)
+    mod = K.body_of_bar(geom)[r0["channel"][i0] // 4]
+    dgeo = F.row_geometry(theta, mod)
+    f0, _ = F.clip_fraction(r0["w"][i0], r0["r"][i0], r0["hw"][i0])
+    f1, _ = F.clip_fraction(r0["w"][i0] + np.einsum("nk,nk->n", r0["aw"][i0], dgeo), r0["r"][i0], r0["hw"][i0])
+    ok = (f0 > 0.05) & (f1 > 0.05)
+    clip = r0["kq"][i0] * (np.log(f1) - np.log(f0))
+    q_lin = r0["q"][i0] + np.einsum("nk,nk->n", r0["Dq"][i0][:, :F.NGR], dgeo) + clip
+    t_lin = r0["t"][i0] + np.einsum("nk,nk->n", r0["Dt"][i0][:, :F.NGR], dgeo)
+    assert np.sum(ok & (np.abs(clip) > 0.02)) >= 3                      # rows at a face are tested
+    assert np.max(np.abs(q_lin - r1["q"][i1])[ok]) < 3e-3
+    assert np.max(np.abs(t_lin - r1["t"][i1])[ok]) < 3e-2
+
+
 def _prior_named(sigmas, default=0.3):
     names = K.geometry_names()
     sig = np.array([sigmas.get(n, default) for n in names])
@@ -295,7 +332,8 @@ def test_blocks_do_not_change_the_marginal(monkeypatch):
     mp, layout, xt = _problem_at(geom, lines, mg, lambda lay: F.truth_vector(lay, NOM, TRUTH, 0.1, 0.5,
                                                                               np.random.default_rng(2)))
     a = M.evaluate(mp, layout, xt, NOM, info=True, louis=True)
-    monkeypatch.setattr(M, "PAIR_BLOCK", 300)
+    monkeypatch.setattr(M, "PAIR_BLOCK", 300)                # a line above it alone, chunked inside
+    monkeypatch.setattr(M, "PAIR_CHUNK", 97)
     monkeypatch.setattr(F, "INFO_CHUNK", 1000)
     b = M.evaluate(mp, layout, xt, NOM, info=True, louis=True)
     np.testing.assert_allclose(b[0], a[0], rtol=1e-12)
@@ -311,11 +349,40 @@ def test_assemble_drops_rows_outside_the_layout():
     r = _fake_forward(geom)(F.Reference())(pj, dj, tj, jobs["bar"], jobs["along"])
     obs = M.pseudo_observations(r, jobs, nodes, geom, NOM)
     ch = np.unique(obs.key % (4 * geom.nbars))
+    quiet = lambda *_: None  # noqa: E731
     full = M.assemble(r, jobs, nodes, obs, F.Layout(ch, geom.sector[ch // 4]), geom, F.Reference(), mg, len(p),
-                      log=lambda *_: None)
+                      log=quiet)
+    assert len(full.rows.q) == len(r["q"])                       # every forward row has its observation
     small = F.Layout(ch[1:], geom.sector[ch[1:] // 4])
-    mp = M.assemble(r, jobs, nodes, obs, small, geom, F.Reference(), mg, len(p), log=lambda *_: None)
-    assert ch[0] not in small.channels[mp.rows.ci] and 0 < len(mp.rows.q) < len(full.rows.q)
+    msgs = []
+    mp = M.assemble(r, jobs, nodes, obs, small, geom, F.Reference(), mg, len(p), log=msgs.append)
+    n_drop = int(np.sum(r["channel"] == ch[0]))
+    assert n_drop > 0 and len(mp.rows.q) == len(full.rows.q) - n_drop
+    assert any(f"{n_drop} node rows" in m for m in msgs)
+    # the kept rows keep their channel, line, node and observation
+    kept = r["channel"] != ch[0]
+    np.testing.assert_array_equal(small.channels[mp.rows.ci], r["channel"][kept])
+    np.testing.assert_array_equal(mp.line, jobs["line"][r["job"]][kept])
+    np.testing.assert_array_equal(mp.node, jobs["node"][r["job"]][kept])
+    np.testing.assert_array_equal(obs.key[mp.obs], mp.line * 4 * geom.nbars + r["channel"][kept])
+
+
+def test_plan_follows_the_reference_faces():
+    """A sector translation a moves its bars by a: the plan at that geometry equals the nominal plan of the lines
+    moved by -a on that sector's offset axis."""
+    geom = _geometry()
+    mg = M.Marginal(sigma_mm=8.0, h_max_mm=2.0, strip_points=3)
+    p, d, _ = K.lines_to_mu2e(_lines(30, seed=8), 0.0)
+    theta = np.zeros(F.G)
+    theta[F.GI["T1.ax"]] = 3.7
+    na, _ = M.plan(p, d, geom, mg, NOM.margin_mm, theta=theta)
+    nb, _ = M.plan(p - np.array([3.7, 0.0, 0.0]), d, geom, mg, NOM.margin_mm)
+    for nd in (na, nb):
+        assert np.all(np.diff(nd.line * 2 + nd.axis) >= 0)
+    a, b = na.axis == 0, nb.axis == 0
+    np.testing.assert_array_equal(na.line[a], nb.line[b])
+    np.testing.assert_allclose(na.delta[a], nb.delta[b], atol=1e-9)
+    np.testing.assert_allclose(na.logw[a], nb.logw[b], atol=1e-9)
 
 
 def test_large_geometry_moves_keep_the_marginal_finite():
@@ -349,6 +416,7 @@ def offset_closure():
                      log=lambda *_: None)
 
 
+@pytest.mark.slow
 def test_marginal_closure_recovers_mm_offsets(offset_closure):
     """Sector translations of several prior widths of the offsets (5-6 mm against strips of ~1 mm), a broad prior:
     the re-linearised fit walks there and closes."""

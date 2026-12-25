@@ -313,13 +313,8 @@ class Forward:
                 jac = jax.jacfwd(lambda t_: f(t_, z, p, eb, *a))(th)
                 return val, jac, dval
 
-            def u(th, p, *a):                  # the unclipped chord: centre across the bar, length, their derivatives
-                def geo(t_):
-                    loc = K.chord_inputs(t_, p, *a[:-2])
-                    return jax.numpy.stack([0.5 * (loc[:, 1] + loc[:, 4]), loc[:, 8]], 1)
-                loc = K.chord_inputs(th, p, *a[:-2])
-                val, jac = geo(th), jax.jacfwd(geo)(th)
-                return val[:, 0], 0.5 * jax.numpy.abs(loc[:, 4] - loc[:, 1]), val[:, 1], jac[:, 0], jac[:, 1]
+            def u(th, p, *a):                  # the unclipped chord and its geometry derivatives
+                return K.chord_inputs(th, p, *a[:-2]), jax.jacfwd(lambda t_: K.chord_inputs(t_, p, *a[:-2]))(th)
 
             self._fns = (jax.jit(g), jax.jit(u))
         return self._fns
@@ -331,11 +326,11 @@ class Forward:
         ``refl``, ``length`` and, with ``along`` [n] (world axis of an extra line offset per job), its derivatives
         ``dqb``, ``dtb``.
 
-        ``exact_length``: the chord's clipped length is carried exactly (``k2_marginal``). ``Dq`` then takes the
-        derivative through the unclipped length in place of the clipped one, and the slots add the unclipped chord's
-        centre ``w`` and half-extent ``r``
-        across the bar, the bar's half width ``hw``, d w / d geometry ``aw`` [n, NGR] and ``kq`` = d q / d log length:
-        the row model adds kq x log(clip_fraction at the moved centre / at the reference)."""
+        ``exact_length``: the chord's clipped length is carried exactly (``k2_marginal``). ``Dq`` and ``Dt`` then take
+        the unclipped chord's geometry derivatives (its length scaled to the clipped one) in place of the clipped
+        chord's, which are singular at the faces. The slots add the unclipped chord's centre ``w`` and half-extent
+        ``r`` across the bar, the bar's half width ``hw``, d w / d geometry ``aw`` [n, NGR] and ``kq`` = d q / d log
+        length: the row model adds kq x log(clip fraction at the moved centre / at the reference)."""
         import jax.numpy as jnp
         geom = self.geom
         l2w = geom.local_to_world
@@ -384,15 +379,19 @@ class Forward:
                 gq = np.einsum("sk,skg->sg", jl[:, 0, :K.N_LOCAL], Jloc[st])
                 gt = np.einsum("sk,skg->sg", jl[:, 1, :K.N_LOCAL], Jloc[st])
                 if exact_length:
-                    # length = unclipped length x clip fraction: the clipped length's linear derivative is replaced
-                    # by the unclipped one's (smooth: slopes, rotations), the clip fraction is exact in predictors
-                    wc, rc, lu, jw, jlu = (np.asarray(a, np.float64) for a in fu(th, jnp.asarray(p[idx]), *args))
-                    j8 = jl[:, 0, 8][:, None]
-                    gq = gq + j8 * (loc[st, 8] / lu[st])[:, None] * jlu[st] - j8 * Jloc[st, 8, :]
-                    out["w"].append(wc[st])
-                    out["r"].append(rc[st])
+                    # The clipped chord's geometry derivatives are singular at the faces (its ends slide along the
+                    # face as 1 / half-extent). They are replaced by the unclipped chord's (smooth: translations,
+                    # slopes, rotations) at the clipped chord's sensitivities, its length scaled to the clipped one;
+                    # the clip fraction itself is exact in predictors.
+                    lu_, Ju = (np.asarray(a, np.float64) for a in fu(th, jnp.asarray(p[idx]), *args))
+                    lu_, Ju = lu_[st], Ju[st]
+                    Ju[:, 8, :] *= (loc[st, 8] / lu_[:, 8])[:, None]
+                    gq = np.einsum("sk,skg->sg", jl[:, 0, :K.N_LOCAL], Ju)
+                    gt = np.einsum("sk,skg->sg", jl[:, 1, :K.N_LOCAL], Ju)
+                    out["w"].append(0.5 * (lu_[:, 1] + lu_[:, 4]))
+                    out["r"].append(0.5 * np.abs(lu_[:, 4] - lu_[:, 1]))
                     out["hw"].append(geom.halflen[b[st], l2w[b[st], 1]])
-                    out["aw"].append(to_local(jw[st], mod).astype(deriv_dtype))
+                    out["aw"].append(to_local(0.5 * (Ju[:, 1, :] + Ju[:, 4, :]), mod).astype(deriv_dtype))
                     out["kq"].append(jl[:, 0, 8] * loc[st, 8])
                 out["job"].append(idx[st])
                 out["channel"].append(ch)
