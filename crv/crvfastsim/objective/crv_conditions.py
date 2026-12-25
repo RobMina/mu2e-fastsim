@@ -113,7 +113,7 @@ def _channels(arr, name, nchan):
 
 def build(tables, nchan, template=None, fill=np.nan, ordinal=None):
     """Dense per-channel arrays (``COLUMNS``) for ``nchan`` channels from parsed ``tables``; ``ordinal`` (the
-    :func:`parse_ordinal` array) gives roc/feb/febch and takes precedence over ``template``."""
+    :func:`parse_ordinal` array) gives roc/feb/febch; ``template`` (not with ``ordinal``) copies them from a CSV."""
     out = {k: np.full(nchan, fill) for k in ("pedestal", "pulsearea", "pulseheight", "timeoffset")}
     out["channel"] = np.arange(nchan)
     out["status"] = np.zeros(nchan, np.int64)
@@ -133,6 +133,8 @@ def build(tables, nchan, template=None, fill=np.nan, ordinal=None):
         out["status"][ch] = st.astype(np.int64)
     listed = lambda t: np.isin(np.arange(nchan), t[:, 0].astype(np.int64)) if t is not None else np.zeros(nchan, bool)
     out["missing"] |= np.where(listed(sipm), 0, 1) | np.where(listed(time), 0, 2)
+    if ordinal is not None and template is not None:
+        raise ValueError("give the CRVOrdinal map or a template CSV for roc/feb/febch, not both")
     if ordinal is not None:
         ordinal = np.asarray(ordinal, np.int64)
         if np.any(ordinal[:, 0] < 0) or np.any(ordinal[:, 0] >= nchan):

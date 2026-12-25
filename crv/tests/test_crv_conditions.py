@@ -177,3 +177,8 @@ def test_feb_labels_from_the_map():
         feb_of_channel(geom, c["roc"], None)
     with pytest.raises(ValueError):
         feb_of_channel(geom, c["roc"][:5], c["feb"][:5])
+
+
+def test_build_refuses_map_and_template(tmp_path):
+    with pytest.raises(ValueError, match="not both"):
+        cc.build({}, nchan=8, template=str(tmp_path / "t.csv"), ordinal=cc.parse_ordinal(ORDINAL))

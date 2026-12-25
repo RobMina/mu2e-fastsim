@@ -197,8 +197,8 @@ def feb_of_channel(geom, roc=None, feb=None):
     if roc is not None or feb is not None:
         if roc is None or feb is None:
             raise ValueError("give both roc and feb")
-        roc, feb = (np.asarray(x, np.int64)[:nch] for x in (roc, feb))
-        if len(roc) != nch or len(feb) != nch:
+        roc, feb = (np.asarray(x, np.int64) for x in (roc, feb))
+        if roc.shape != (nch,) or feb.shape != (nch,):
             raise ValueError(f"roc and feb need one entry per channel ({nch})")
         ok = (roc >= 0) & (feb >= 0)
         out = np.full(nch, -1, np.int64)
@@ -211,6 +211,22 @@ def feb_of_channel(geom, roc=None, feb=None):
     key = np.stack([geom.sector[bar], geom.module[bar], sipm % 2, geom.layer[bar] // 2], 1)
     _, inv = np.unique(key, axis=0, return_inverse=True)
     return inv.ravel()
+
+
+def check_feb_labels(feb_all, present, geom, sectors=TOP_SECTORS):
+    """Refuse a channel map that leaves a SiPM of the ``sectors`` without a FEB: ``feb_all`` the labels of
+    :func:`feb_of_channel`, ``present`` the physical sensors (``readout.sensor_mask``). A conditions CSV built without
+    ``--ordinal`` (roc/feb all -1), or a map of another geometry, fails here instead of after the forward."""
+    feb_all, present = np.asarray(feb_all), np.asarray(present, bool)
+    nch = 4 * geom.nbars
+    if feb_all.shape != (nch,) or present.shape != (nch,):
+        raise ValueError(f"FEB labels and sensor mask need one entry per channel ({nch})")
+    names = list(geom.sector_names)
+    top = np.isin(geom.sector, [names.index(s) for s in sectors if s in names])
+    bad = np.flatnonzero(np.repeat(top, 4) & present & (feb_all < 0))
+    if len(bad):
+        raise ValueError(f"{len(bad)} SiPMs of {'/'.join(sectors)} have no FEB in the channel map (first: channel "
+                         f"{bad[0]}): build the conditions CSV with crv_conditions --ordinal")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1098,7 +1114,7 @@ def smear_functions(p, d, t0, geom, centre_s, beta, fwd, p_mu, dedx, chunk_steps
 
 def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, dtype="float64",
                    chunk_steps=1024, alignment_theta=None, sector_filter=TOP_SECTORS, smear=None, pad=True,
-                   feb_map=None, log=print):
+                   feb_map=None, present=None, log=print):
     """Cosmic information of a set of lines: dict with the dense global block ``H_gg``, the channel-block couplings
     ``H_gb`` [n_ch, P, 3] and ``H_bb`` [n_ch, 3, 3] for the channel's (e, o, B_bd) (B_bd couples only with cosmic bias
     offsets, through the overvoltage terms), the channel list, the cross-channel ``H_cc`` (smearing), the
@@ -1116,7 +1132,8 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
     entries with the averaged rows. ``pad``: pad every
     chunk of a sector to one shape (``ChordForward``), one compile per sector; off, each new chunk shape compiles.
     ``feb_map`` (roc, feb) per channel (the CRVOrdinal map, :func:`feb_of_channel`); None = the synthetic
-    approximation."""
+    approximation. With ``present`` (the sensor mask) a map that leaves a top-sector SiPM without a FEB is refused
+    before the forward (:func:`check_feb_labels`); without it, the first chunk with such a row raises."""
     import jax
     import jax.numpy as jnp
     from hepsimlib.likelihood.censored import CrossingPrediction, Selection, censored_information
@@ -1131,6 +1148,8 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
     sec_idx = np.array([TOP_SECTORS.index(s) for s in secname])
     body = body_of_bar(geom)[bar]
     feb_all = feb_of_channel(geom, *(feb_map if feb_map is not None else (None, None)))
+    if feb_map is not None and present is not None:
+        check_feb_labels(feb_all, present, geom, [s_ for s_ in sector_filter if s_ in TOP_SECTORS])
     top = np.isin(geom.sector, [names.index(s_) for s_ in TOP_SECTORS if s_ in names])
     febs = np.unique(feb_all[(4 * np.flatnonzero(top)[:, None] + np.arange(4)).ravel()])  # same for every shard
     febs = febs[febs >= 0]                       # absent SiPMs have no map entry
@@ -1183,6 +1202,8 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
         """Fisher rows of one block of exact chords: (q, t) per row and their derivatives Dq, Dt [n, N_GEO + 2]
         (geometry, then log attenuation and log speed of the row's module)."""
         nonlocal n_rows
+        if feb_map is not None and np.any(feb_all[ch[w > 0]] < 0):
+            raise ValueError(f"channel {ch[(w > 0) & (feb_all[ch] < 0)][0]} has rows but no FEB in the channel map")
         module_of = body_of_bar(geom)[ch // 4]
         G = N_GEO
         for dB, frac in offsets:
@@ -1510,6 +1531,10 @@ def combine(partials, nom, *, alignment=None, log=print):
     # offsets) to e[c] and the globals through B_bd
     Iscan, scan0 = scan_channel_information(nom)
     feb_all = partials[0]["feb_of_channel"]
+    for pt in partials[1:]:
+        if not np.array_equal(pt["feb_of_channel"], feb_all):
+            raise ValueError("the partials label the FEBs differently (another channel map, or one with --conditions "
+                             "and one without): combine shards of one map")
     gi = {n: i for i, n in enumerate(names)}
     k = 5
     Hb_gb = np.zeros((nC, D, k))
@@ -1913,8 +1938,12 @@ def main(argv=None):
         feb_map = None
         if args.conditions:
             from .crv_conditions import load_csv
+            from .. import geometry, readout
             cond = load_csv(args.conditions)
             feb_map = (cond["roc"], cond["feb"])
+            with open(geometry.find_counters(args.counters)) as stream:
+                present = readout.sensor_mask(geom, geometry.parse_simpleconfig(stream.read()))
+            check_feb_labels(feb_of_channel(geom, *feb_map), present, geom)
         pt = cosmic_partial(lines, geom, chain.response, chain.sipm, tables, pmap, nom,
                             detector_z0_mm=args.detector_z0_mm, dtype=args.dtype, chunk_steps=args.chunk_steps,
                             smear=smear, pad=not args.no_pad, feb_map=feb_map)
