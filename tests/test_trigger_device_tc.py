@@ -494,9 +494,9 @@ def test_tc_loops_levels(precision, tmp_path, monkeypatch):
 def test_tc_loops_once_lanes(precision, tmp_path, monkeypatch):
     """With LOOPS "once" (approximation tc_loops) the backend default runs every gathered cluster in one vmapped step,
     on a CPU too (stock and bulk keep one cluster per step there). In the pairs and compact paths one cluster per step
-    and all at once give the same clusters: validity, the same hits in the same order, nsh and calo bit for bit, t0 /
-    t0err / position to the bulk sums' float rounding; also with tc_median=exact and tc_sums=tree (no per-cluster loop
-    left)."""
+    and all at once give the same clusters: validity, the same hits in the same order, nsh and calo bit for bit, t0 and
+    position to the bulk sums' float rounding, t0err (a difference of sums) to 0.05 ns; also with tc_median=exact and
+    tc_sums=tree (no per-cluster loop left)."""
     jax = pytest.importorskip("jax")
     from trigger.device import timecluster as TC
     _, dnets = _nets(tmp_path)
@@ -533,7 +533,10 @@ def test_tc_loops_once_lanes(precision, tmp_path, monkeypatch):
             for k in ("t0", "t0err", "pos"):
                 assert np.asarray(a[k]).dtype == np.asarray(b[k]).dtype, (med, sums, k)
             for e in range(E):
-                _close(_unpack(a, e, TC.ORDER_NONE), _unpack(b, e, TC.ORDER_NONE))
+                # vmapped lanes reduce in another order; t0err comes from the difference wm2 / sw - mean^2 with
+                # t0 ~ 1e3 ns, so a last-bit change of wm2 / sw moves t0err of a narrow cluster by up to ~0.02 ns
+                # (as pairs vs full in test_tc_sums_levels); the W8 decisions stay equal
+                _close(_unpack(a, e, TC.ORDER_NONE), _unpack(b, e, TC.ORDER_NONE), 2e-3, 0.05)
             nvalid += int(np.asarray(a["valid"]).sum())
         assert nvalid >= 12, (med, sums, nvalid)
     monkeypatch.setattr(TC, "LANES", None)
