@@ -2,6 +2,7 @@
 MU2EFS_DEVICE_FLOAT: the route's pulses against Adapter.apply with the same keys, tier promotion, per-block
 buffer growth, tier scaling, the shipped capacity file and the coincidence table."""
 import json
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -235,6 +236,17 @@ def test_saved_capacities_reload_as_the_route_left_them(setup, tmp_path):
     a = R._parser().parse_args(["--pools", "p.json", "--tracks", "t.npz", "--out", "o.json", "--block-headroom",
                                 "1.5", "--save-capacities", str(path), "--save-new-tiers"])
     assert a.block_headroom == 1.5 and a.save_capacities == path and a.save_new_tiers
+    umask = os.umask(0)
+    os.umask(umask)
+    assert path.stat().st_mode & 0o777 == 0o666 & ~umask           # not mkstemp's owner-only mode
+    for bad in ("0.5", "inf", "nan"):
+        with pytest.raises(SystemExit):
+            R._parser().parse_args(["--pools", "p.json", "--tracks", "t.npz", "--out", "o.json",
+                                    "--block-headroom", bad])
+    with pytest.raises(SystemExit):                                 # before anything is loaded
+        R.main(["--pools", "p.json", "--tracks", "t.npz", "--out", "o.json", "--save-new-tiers"])
+    assert issubclass(R.RouteOverflow, RuntimeError)
+    assert R.Route.from_file(env_of(setup), path, block_headroom=1.5).block_headroom == 1.5
 
 
 def test_shipped_capacity_file():
