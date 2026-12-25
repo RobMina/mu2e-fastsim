@@ -214,8 +214,9 @@ def main(argv=None):
     write_csv(args.out, cond, args.label)
     miss = cond["missing"]
     print(f"wrote {args.out}: {args.nchan} channels; tables {sorted(tables)}; no CRVSiPM {int((miss & 1).sum())}, "
-          f"no CRVTime {int(((miss & 2) > 0).sum())}, not in the channel map {int(((miss & 4) > 0).sum())}, "
-          f"status != 0 {int((cond['status'] != 0).sum())}")
+          f"no CRVTime {int(((miss & 2) > 0).sum())}, "
+          + (f"not in the channel map {int(((miss & 4) > 0).sum())}, " if ordinal is not None else "")
+          + f"status != 0 {int((cond['status'] != 0).sum())}")
 
 
 if __name__ == "__main__":
