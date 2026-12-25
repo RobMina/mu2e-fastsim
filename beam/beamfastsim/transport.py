@@ -60,6 +60,18 @@ def b3_ds_step(platform=None, geom=None):
     return DS_STEP_CPU_MM
 
 
+DS_LONG_CPU_MM = 20.0    # beamfastsim run/point (B3) on a CPU device: approximation ds_long_step, level platform
+
+
+def b3_ds_long(platform=None):
+    """The DS vacuum step [mm] of beamfastsim run/point when --ds-long is not given (approximation ds_long_step,
+    default level platform): DS_LONG_CPU_MM on a CPU device, 0 (off: every step Params.ds) otherwise. platform: a JAX
+    platform name (default: that of the first device)."""
+    if platform is None:
+        platform = jax.devices()[0].platform
+    return DS_LONG_CPU_MM if platform == "cpu" else 0.0
+
+
 class Params(NamedTuple):
     ds: float = DS_STEP_MM      # step [mm]
     n_slices: int = 4           # energy-loss slices per layer crossing
@@ -76,6 +88,14 @@ class Params(NamedTuple):
     # hold every lane) runs the layer on every lane whenever any lane crosses.
     layer_fraction: float = 0.125
     layer_floor: int = 256
+    # Approximation ds_long_step, off by default (0): in vacuum far from everything the stepper tests, a lane steps
+    # ds_long instead of ds. Every point of a step of arc length L is within L of its start, so the long step is taken
+    # only when no foil plane, the IPA wall, the TSdA and OPA regions and the exit surfaces lie within L of the start
+    # point: no crossing, absorber or exit is stepped over. L is also capped at ds_long_turn radians of the local
+    # gyration (RK4 chord accuracy) and at the flight left before the sampled decay (a decay ends a step at most ds
+    # late, as with ds steps). What changes is the RK4 integration over the longer vacuum steps.
+    ds_long: float = 0.0
+    ds_long_turn: float = 0.25
 
 
 class State(NamedTuple):
@@ -217,11 +237,28 @@ def _build(geom, prm, chunk):
     h = prm.ds
     nmax = chunk or iteration_budget(prm)
 
+    def long_step(fm, st, alive, kq):
+        """Per-lane step length: ds_long where nothing the step tests lies within it of the start, else ds."""
+        L = prm.ds_long
+        x0 = st.x
+        z, r = x0[:, 2], jnp.hypot(x0[:, 0] - geom.axis_x, x0[:, 1])
+        clear = jnp.all(jnp.abs(z[:, None] - fz[None, :]) > L, axis=1)
+        clear &= (jnp.abs(r - geom.ipa_r) > L + geom.ipa_t) | (z < geom.ipa_z0 - L) | (z > geom.ipa_z1 + L)
+        clear &= (jnp.abs(z - geom.tsda_z) > geom.tsda_hl + L) | (r < geom.tsda_rin - L) | (r > geom.tsda_rout + L)
+        clear &= (z < geom.opa_z0 - L) | (z > geom.opa_z1 + L) | (r < geom.opa_rin - L)
+        clear &= (z > prm.z_up + L) & (z < geom.ipa_z1 - L) & (r < prm.r_wall - L)
+        bmag = jnp.linalg.norm(fieldmap.field(fm, x0), axis=1)
+        turn = prm.ds_long_turn / jnp.maximum(jnp.abs(kq) * bmag, 1e-30)      # ds_long_turn x gyroradius
+        to_decay = jnp.maximum(st.tau_max - st.tau, 0.0) * st.p * C_MM_NS / eloss.MMU if prm.decay else jnp.inf
+        hl = jnp.minimum(jnp.minimum(L, turn), to_decay)
+        return jnp.where(alive & clear & (hl > h), hl, h).astype(x0.dtype)
+
     def step(carry):
         fm, key, st, i = carry
         alive = st.fate == 0
         kq = K_LORENTZ * st.q / jnp.maximum(st.p, 1e-3)
-        xn, un, _ = HJ.rk4(partial(fieldmap.field, fm), st.x, st.u, kq, jnp.full(st.p.shape, h, st.x.dtype))
+        hs = long_step(fm, st, alive, kq) if prm.ds_long > h else jnp.full(st.p.shape, h, st.x.dtype)
+        xn, un, _ = HJ.rk4(partial(fieldmap.field, fm), st.x, st.u, kq, hs)
         xn = jnp.where(alive[:, None], xn, st.x)
         un = jnp.where(alive[:, None], un, st.u)
         z0, z1 = st.x[:, 2], xn[:, 2]
@@ -281,7 +318,7 @@ def _build(geom, prm, chunk):
             r1 = jnp.where(wait, r0, r1)
         # Thin-plane foil stops use the crossing fraction for both position and pre-step flight time.
         e = jnp.sqrt(st.p ** 2 + eloss.MMU ** 2)
-        flight = h * jnp.where(stop_l & hit, frac, 1.0)
+        flight = hs * jnp.where(stop_l & hit, frac, 1.0)
         dt = jnp.where(alive, flight * e / (jnp.maximum(st.p, 1e-3) * C_MM_NS), 0.0)
         tau = st.tau + dt * eloss.MMU / e
         # fates, in priority order

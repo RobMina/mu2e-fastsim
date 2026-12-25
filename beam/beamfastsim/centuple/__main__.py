@@ -141,7 +141,7 @@ def cmd_point(a):
     stops = str(out / "stops.npz")
     argv = ["point", "--g4", a.g4, "--out", str(out), "--n", str(a.muons), "--seed", str(a.seed), "--repeat", "0",
             "--batch", "131072", "--chunk", "400", "--stops-out", stops,
-            "--ds", "5"]   # the 5 mm DS step these workflows were validated with (approximation ds_step=fine)
+            "--ds", "5", "--ds-long", "0"]   # as validated: ds_step=fine, ds_long_step=short
     argv += ["--geom", a.geom] if a.geom else []
     argv += ["--z-up", str(a.z_up)] if a.z_up is not None else []
     beam_main(argv)

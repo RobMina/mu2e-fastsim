@@ -344,8 +344,9 @@ def test_tsdevice_vacuum_step_level_reaches_the_settings(monkeypatch, tmp_path):
             dev.main(base + extra)
     assert seen == [(20.0, 0.1), (20.0, 0.1), (20.0, 0.0), (0.0, 0.1), (20.0, 0.0), (0.0, 0.1)]
     assert ds_seen == [5.0, 5.0, 5.0, 5.0, 10.0, 5.0]     # ds_step: the W1 chain keeps 5 mm at the default level
-    assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0, "ds": 10.0}
-    assert BA.W1.select("fidelity").apply_kwargs({}) == {"arm": "stock-ds", "vacuum_step": 0.0, "ds": 5.0}
+    assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0, "ds": 10.0, "ds_long": 20.0}
+    assert BA.W1.select("fidelity").apply_kwargs({}) == {"arm": "stock-ds", "vacuum_step": 0.0, "ds": 5.0,
+                                                         "ds_long": 0.0}
     assert BA.W1.select("default").apply_kwargs({}) == {}
 
 
@@ -378,9 +379,24 @@ def test_ds_step_levels_reach_the_w1_bench_entry_and_the_b3_commands():
     assert transport.b3_ds_step("cuda") == 5.0 and transport.Params().ds == 5.0
 
 
+def test_ds_long_step_levels_reach_the_w1_bench_entry_and_the_b3_commands():
+    """ds_long_step: every level's argument is a keyword of the W1 bench entry (tsdevice.bench_chain); the default
+    level (platform) takes the 20 mm vacuum step on a CPU device and none elsewhere, in run/point only (the W1 chain
+    and transport.Params keep it off)."""
+    pytest.importorskip("jax")
+    import inspect
+    from beamfastsim import transport, tsdevice as dev
+    a = BA.W1.get("ds_long_step")
+    assert a.default == "platform" and a.sets == {"short": {"ds_long": 0.0}, "long": {"ds_long": 20.0}}
+    assert "ds_long" in inspect.signature(dev.bench_chain).parameters
+    assert transport.b3_ds_long("cpu") == 20.0 and transport.b3_ds_long("gpu") == 0.0
+    assert transport.b3_ds_long("cuda") == 0.0 and transport.Params().ds_long == 0.0
+
+
 def test_downstream_workflows_keep_the_5_mm_ds_step():
-    """The cesob, edepana and centuple beam stages call beamfastsim point in-process with --ds 5 (the step they were
-    validated with), so ds_step=platform changes B3 alone (read from the sources: centuple needs the tracker)."""
+    """The cesob, edepana and centuple beam stages call beamfastsim point in-process with --ds 5 --ds-long 0 (the step
+    they were validated with), so the platform levels of ds_step and ds_long_step change B3 alone (read from the
+    sources: centuple needs the tracker)."""
     import importlib.util
     import re
     root = Path(importlib.util.find_spec("beamfastsim").origin).parent
@@ -388,4 +404,4 @@ def test_downstream_workflows_keep_the_5_mm_ds_step():
         src = (root / rel).read_text()
         body = src[src.index("def cmd_point(a):"):]
         body = body[:body.index("beam_main(argv)")]
-        assert re.search(r'"--ds", "5"', body), rel
+        assert re.search(r'"--ds", "5"', body) and re.search(r'"--ds-long", "0"', body), rel
