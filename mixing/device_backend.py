@@ -146,7 +146,7 @@ class Backend:
                 given, pool_cursors, pool_receipt = premix.select(assets["premix"], cursors, pools, ordinal, size)
                 mixed, receipt, next_state, errors = sample_overlay(
                     pools, {"first": state["first"], "cursors": state["cursors"]}, domain(seeds[0], batch_index),
-                    ordinal, size, layout=self.layout, law=law, given=given)
+                    ordinal, size, layout=self.layout, law=law, given=given, defer=getattr(premix, "defer", ()))
                 next_state = {**next_state, "first": jnp.array(False), "premix": pool_cursors}
                 receipt = {**receipt, **pool_receipt}
                 for name in ("tracker", "crv"):

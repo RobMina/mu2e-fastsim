@@ -228,8 +228,8 @@ was seen); its fidelity against stock is below.
   with `reco_pbtime` 0. Per pool event the pool keeps a 72-byte donor descriptor (intensity, four counts, the first
   donor of each stream), the per-panel unit ROC jitter, the tracker digis (CSR by pool event, in output order, with
   analog times and the dead-time clock) and the CRV digis, pulses and coincidence clusters. `premix_table` saves it
-  (`mixing.device_premix_table`, keyed like the reuse table plus the CRV adapter, all four donor pools and the
-  sampling law; bench configuration `premix_table`, stream benchmark `--premix-table`);
+  (`mixing.device_premix_table`, keyed like the reuse table, opt-in tracker electronics levels included, plus the
+  CRV adapter, all four donor pools and the sampling law; bench configuration `premix_table`, stream benchmark `--premix-table`);
   `python3 -m mixing.device_premix_table build CONFIG OUT --shifts ...` makes it once.
 - **Per batch:** `select` gives each signal event the next pool event of its shift (per-shift cursors in the backend
   state); the overlay is replayed from the descriptors (`sample_overlay(given=...)`: no draws, the donor cursors do
@@ -295,8 +295,28 @@ was seen); its fidelity against stock is below.
   signal library build (7-8 minutes on that core). The held-out check above, repeated on the CPU with a pool
   per realization, gives the same picture: digi totals 0.991-1.017 (floor 0.992-1.018, all within 0.1 sigma of
   it), planes, TDC0 and TOT within the floor; ADC peak index 12-43 and TDC1-TDC0 64-154 as on the GPU; ADC sample
-  shape 148-277 (one realization above the GPU's 242). On one core the remaining batch time is mostly sorts:
-  the CRV truth join over the replayed particles (about 43 %) and the merge of pool and library digis (about 19 %).
+  shape 148-277 (one realization above the GPU's 242; the pool draws its events a batch at a time, so the batch-256
+  pools are other background realizations than the GPU check's batch-1,024 ones, and the two ranges compare
+  realizations, not devices). On one core the remaining batch time was then mostly sorts: the CRV truth join over the
+  replayed particles (about 43 %; see the truth join in touched batches below) and the merge of pool and library
+  digis (about 19 %).
+- **Lean replay** (exact, always on with the premixed pool). The overlay replay gathers no rows nobody reads: gen
+  never, the particles only where the CRV truth join runs, the tracker steps never with the signal library (its digis
+  come from the pool and the library). Row counts, capacity flags and the sampling receipt are as before
+  (`device_source.sample_overlay(defer=...)`, `materialize`). XLA already dropped the gathers nothing read; what this
+  changes is where the particle gather runs (with the truth join below).
+- **Truth join in touched batches** (`"truth_join": "touched"`, exact; default `"always"`). The CRV steps' particle
+  join, which only the touched-FEB recompute reads, runs inside it: a batch with no touched FEB skips the join (and
+  the particle gather). The donors' steps were joined at the pool build; a primary's particles are then checked
+  (`truth_pdg`) only in batches whose primary reaches the CRV. The same outputs; faster on one CPU core, where the
+  join is the largest sort, and set in `run1a_mix1bb_batch256_premix_library.json`; on a GPU the conditional costs
+  more than the join (measured 13 % slower), so the GPU files keep `"always"`.
+- **Saved signal library** (`premix_library`, stream benchmark `--premix-library`, exact): the library is loaded from
+  the path if it exists, else built and saved there (`mixing.device_premix_table.obtain_library`), keyed by the seed,
+  the signal pool by content, the signal frames' `mc_pbtime` and length, the tracker conditions and float, and the
+  build's tracker capacities and batch size, and any opt-in tracker electronics level. Loading skips the build (7-8
+  minutes on one CPU core, about a minute on a GPU). A library built on one device loads on another and then holds the
+  builder's digis (bit-identical to a local build on the same platform and JAX build), as a saved pool does.
 
 ## Reproducible synthetic integration
 
