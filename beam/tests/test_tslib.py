@@ -3,6 +3,7 @@ chains (the straight tube of test_tsdevice, the uniform-field DS of test_transpo
 the transfers by hand, the levels and the domain counter, refusals, host vs device draws in both dtypes, save/load,
 the training records and starts, and the library chain against the DS stage."""
 import inspect
+import json
 
 import numpy as np
 import pytest
@@ -527,3 +528,130 @@ def test_build_refuses_records_of_the_same_draws(tmp_path):
         TL.save_records(paths[-1], _hand_records(), meta)
     with pytest.raises(SystemExit, match="same draws"):
         TL.main(["build", "--records", *paths, "--out", str(tmp_path / "lib")])
+
+
+def test_fine_edges_are_equal_population_bins_per_species():
+    """fine_edges: per species, each fine key splits into NF bins of about equal population; a species without rows
+    gets one bin (infinite edges); fine_bin's mixed-radix index covers [0, NF**4)."""
+    rng = np.random.default_rng(11)
+    x, p, t, pdg = _starts(rng, 20000)
+    pdg = np.where(pdg == 211, 13, pdg)                       # no pi+ rows
+    k, _, _ = TL.keys(np, x, p)
+    sp = TL.species(np, pdg)
+    inner = TL.fine_edges(k, sp, 4)
+    assert inner.shape == (4, 4, 3)
+    assert np.isinf(inner[TL.PDGS.index(211)]).all()
+    idx = TL.fine_bin(np, inner, sp, k)
+    assert idx.min() >= 0 and idx.max() < 4 ** 4
+    for s in {TL.PDGS.index(c) for c in (-211, 13, -13)}:
+        rows = sp == s
+        for j in range(4):
+            digit = (idx[rows] // 4 ** (3 - j)) % 4
+            frac = np.bincount(digit, minlength=4) / rows.sum()
+            np.testing.assert_allclose(frac, 0.25, atol=0.01)
+    pip = np.full(len(sp), TL.PDGS.index(211))
+    assert (TL.fine_bin(np, inner, pip, k) == 0).all()
+
+
+@pytest.mark.parametrize("dtype", (None,) + DTYPES)
+def test_queries_draw_in_their_fine_cell_when_it_is_served(toy, dtype):
+    """With coarse fine cells (NF 2: most hold at least FINE_MIN donors) a query draws in its own fine cell: its
+    donor has the query's fine bin, and only queries whose fine cell holds under FINE_MIN donors fall back to the
+    coarse cell. Host and device agree on the fallback."""
+    rec, _ = toy
+    tab = TL.build(rec, "toy-ts", storage=np.float64, nf=2)
+    occ = TL.fine_occupancy(tab)
+    assert occ["fine_cells"] == 4 * (len(tab["p_edges"]) - 1) * 2 ** 4 and occ["fine_served"] > 0
+    rng = np.random.default_rng(12)
+    x, p, t, pdg = _starts(rng, 2000)
+    us, life = rng.uniform(size=(2000, 2)), np.ones(2000)
+    out = TL.sample_numpy_uniforms(tab, us, life, x, p, t, pdg) if dtype is None else \
+        _dev(tab, dtype, us, life, x, p, t, pdg)
+    host = TL.sample_numpy_uniforms(tab, us, life, x, p, t, pdg)
+    agree = out["coarse"] == host["coarse"]
+    assert agree.all() if dtype != np.float32 else agree.mean() > 0.99
+    fine = ~out["coarse"]
+    assert fine.mean() > 0.5
+    sp = TL.species(np, pdg)
+    kq, _, _ = TL.keys(np, x, p)
+    inner = np.asarray(tab["fine_inner"])
+    d = out["donor"][fine]
+    kd, _, _ = TL.keys(np, rec["x0"][d], rec["p0"][d])
+    same_bin = TL.fine_bin(np, inner, sp[fine], kq[fine]) == TL.fine_bin(np, inner, rec["species"][d].astype(int), kd)
+    assert same_bin.mean() == 1.0 if dtype != np.float32 else same_bin.mean() > 0.99
+
+
+def test_one_fine_cell_draws_as_the_coarse_cell(toy, monkeypatch):
+    """NF 1 makes each fine cell its whole coarse cell: the draws in the fine cells equal those with every query sent
+    to its coarse cell (FINE_MIN above any cell), so the doubled table keeps both cells' donors and order."""
+    rec, _ = toy
+    tab = TL.build(rec, "toy-ts", storage=np.float64, nf=1)
+    rng = np.random.default_rng(13)
+    x, p, t, pdg = _starts(rng, 1500)
+    us, life = rng.uniform(size=(1500, 2)), np.ones(1500)
+    a = TL.sample_numpy_uniforms(tab, us, life, x, p, t, pdg)
+    monkeypatch.setattr(TL, "FINE_MIN", 10 ** 9)
+    b = TL.sample_numpy_uniforms(tab, us, life, x, p, t, pdg)
+    assert (~a["coarse"]).mean() > 0.9 and b["coarse"].all()
+    for k in ("donor", "level", "fate"):
+        np.testing.assert_array_equal(a[k], b[k], err_msg=k)
+
+
+@pytest.mark.parametrize("dtype", (None,) + DTYPES)
+def test_capped_window_is_centred_on_the_query(toy, dtype):
+    """A window cap below the full window bounds the candidates (the compile constant) and centres them on the
+    query's cos(theta): a query equal to a donor's start still takes that donor at level 0, and device and host pick
+    the same donors."""
+    rec, _ = toy
+    tab = TL.build(rec, "toy-ts", storage=np.float64, window_cap=16)
+    assert int(tab["window"]) == 16 < int(tab["window_full"])
+    dl = TL.to_device(tab, np.float64 if dtype is None else dtype)
+    assert dl.static[0] == 16 and dl.static[2]
+    assert TL.to_device(tab, window_cap=10 ** 9).static[0] == int(tab["window_full"])
+    assert not TL.to_device(tab, window_cap=10 ** 9).static[2]
+    rows = np.random.default_rng(14).choice(len(rec["fate"]), 300, replace=False)
+    q = [rec[k][rows] for k in ("x0", "p0", "t0", "pdg0")]
+    us, life = np.zeros((300, 2)), np.ones(300)
+    out = TL.sample_numpy_uniforms(tab, us, life, *q) if dtype is None else _dev(tab, dtype, us, life, *q)
+    same = out["donor"] == rows
+    assert same.mean() == 1.0 if dtype != np.float32 else same.mean() > 0.99
+    assert (out["level"][same] == 0).all()
+    rng = np.random.default_rng(15)
+    x, p, t, pdg = _starts(rng, 1500)
+    us = rng.uniform(size=(1500, 2))
+    h = TL.sample_numpy_uniforms(tab, us, np.ones(1500), x, p, t, pdg)
+    d = h if dtype is None else _dev(tab, dtype, us, np.ones(1500), x, p, t, pdg)
+    assert (d["donor"] == h["donor"]).mean() == 1.0 if dtype != np.float32 else (d["donor"] == h["donor"]).mean() > 0.99
+
+
+def test_build_cli_takes_the_fine_bins_and_the_cap(tmp_path, capsys):
+    """tslib build --nf --window-cap reach the library: its fine edges, its window (at most the cap) and the printed
+    occupancy summary."""
+    rng = np.random.default_rng(16)
+    rec = _toy_records(*_starts(rng, 4000))
+    meta = dict(identity="toy-ts", dtype="float64", seed=5, references=["r.npz"], n=4000, frac=0.1, settings={})
+    path = str(tmp_path / "rec.npz")
+    TL.save_records(path, rec, meta)
+    TL.main(["build", "--records", path, "--nf", "3", "--window-cap", "8", "--out", str(tmp_path / "lib.npz")])
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["nf"] == 3 and printed["window"] <= 8 and printed["fine_cells"] > 0
+    lib = TL.load(tmp_path / "lib.npz", "toy-ts")
+    assert np.asarray(lib["fine_inner"]).shape == (4, 4, 2) and int(lib["window"]) <= 8
+
+
+def test_sparse_fine_cells_fall_back_to_the_coarse_cell(toy):
+    """With NF 4 the toy's fine cells hold a few donors each: queries in a cell under FINE_MIN draw in their coarse
+    cell (``coarse``), the others in their fine cell; the occupancy summary counts both."""
+    rec, tab = toy
+    occ = TL.fine_occupancy(tab)
+    assert occ["fine_served"] < occ["fine_occupied"] <= occ["fine_cells"] and occ["coarse_max"] >= occ["fine_max"]
+    rng = np.random.default_rng(17)
+    x, p, t, pdg = _starts(rng, 2000)
+    out = TL.sample_numpy_uniforms(tab, rng.uniform(size=(2000, 2)), np.ones(2000), x, p, t, pdg)
+    nc = 4 * (len(tab["p_edges"]) - 1)
+    sp = TL.species(np, pdg)
+    k, _, pm = TL.keys(np, x, p)
+    coarse = sp * (len(tab["p_edges"]) - 1) + TL._bins(np.asarray(tab["p_edges"]), pm)
+    fine = nc + coarse * 4 ** 4 + TL.fine_bin(np, np.asarray(tab["fine_inner"]), sp, k)
+    np.testing.assert_array_equal(out["coarse"], np.asarray(tab["count"])[fine] < TL.FINE_MIN)
+    assert out["coarse"].mean() > 0.5
