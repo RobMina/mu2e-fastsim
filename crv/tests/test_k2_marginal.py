@@ -286,7 +286,8 @@ def test_marginal_closure_through_the_forward(dtype):
 def test_forward_exact_length_predicts_a_geometry_move():
     """The real ``Forward.jobs(exact_length=True)`` on jobs whose chords straddle a face: q and t at a moved sector
     (a translation across the bars) follow from the reference rows, the unclipped chord's derivatives plus the exact
-    clip fraction, to second order (the clip fraction alone moves q by ~0.1 there)."""
+    clip fraction (the clip fraction alone moves q by ~0.1 there). Chords with half-extent below ``k2_fit.R_MIN_MM``
+    (the floor of the clip fraction, where it is not exact) are left out."""
     from test_expected_mode import _config, _geometry as _ex_geometry, _table
     from test_k2_forecast import _lines as _ex_lines
     from crvfastsim.response import sipm
@@ -312,7 +313,7 @@ def test_forward_exact_length_predicts_a_geometry_move():
     dgeo = F.row_geometry(theta, mod)
     f0, _ = F.clip_fraction(r0["w"][i0], r0["r"][i0], r0["hw"][i0])
     f1, _ = F.clip_fraction(r0["w"][i0] + np.einsum("nk,nk->n", r0["aw"][i0], dgeo), r0["r"][i0], r0["hw"][i0])
-    ok = (f0 > 0.05) & (f1 > 0.05)
+    ok = (f0 > 0.05) & (f1 > 0.05) & (r0["r"][i0] >= F.R_MIN_MM)
     clip = r0["kq"][i0] * (np.log(f1) - np.log(f0))
     q_lin = r0["q"][i0] + np.einsum("nk,nk->n", r0["Dq"][i0][:, :F.NGR], dgeo) + clip
     t_lin = r0["t"][i0] + np.einsum("nk,nk->n", r0["Dt"][i0][:, :F.NGR], dgeo)

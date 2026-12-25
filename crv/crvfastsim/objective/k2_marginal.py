@@ -18,6 +18,8 @@ so nothing is linearised in the offset.
 **Grid.** One grid per line, shared by all its crossings, in each offset coordinate. A layer whose bars are narrow
 along world x (T1) is read by delta_x, one narrow along z (EX, T2) by delta_z. Along each coordinate the cells have
 their edges at every kink of the layers it reads: the bar faces, shifted by the chord's half-extent across the bar.
+A coordinate on which the line reads no layer moves it only along its bars (first order): ``smooth_points``
+Gauss-Hermite nodes.
 - A cell fully inside one bar per layer takes its centre, with the cell's exact Gaussian mass.
 - A partly-inside strip takes ``strip_points`` Gauss-Legendre points, with weight density times width.
 
@@ -32,10 +34,11 @@ Layers where that move could reach a bar end (within ``n_sigma`` sigma plus the 
 The geometry moves the chord across its bar; near a face its length changes faster than any linear term can follow
 (log length is singular where the chord leaves the bar). So the clipped length is carried exactly: q adds
 kq log(clip fraction at the moved chord centre / at the reference) (``k2_fit.clip_fraction``, half-extent floored at
-``k2_fit.R_MIN_MM``: a chord nearly along the bar's thickness keeps a finite slope at the face), and the rest of
-the geometry dependence is linear. The geometry and the response are re-linearised between outer passes, as in
-``k2_fit``, and the grid is re-planned at each reference's faces (:func:`plan` with ``theta``), so the strips follow
-the faces as the fit moves them.
+``k2_fit.R_MIN_MM``: a chord nearly along the bar's thickness keeps a finite slope at the face; for such a chord,
+half-extent r < R_MIN, the geometry slope of q at a face is too small by about r / R_MIN: less information, no bias at
+the reference), and the rest of the geometry dependence is linear. The geometry and the response are
+re-linearised between outer passes, as in ``k2_fit``, and the grid is re-planned at each reference's faces
+(:func:`plan` with ``theta``), so the strips follow the faces as the fit moves them.
 
 **Information.** Fisher scoring uses the posterior-averaged row information (positive). The covariance at the end is
 the Louis information: the averaged information minus, per line, the posterior covariance of the node scores. It is
@@ -78,10 +81,12 @@ class Marginal:
     log_cut: float = 25.0
     p_accidental: float = 1e-4       # a density in the rows' (log q, t) units [1 / (ns unit log PE)], see _mix
     reach_mm: float = 20.0           # bars this far beyond the moved chord get jobs too (geometry moves, see plan)
+    smooth_points: int = 5           # Gauss-Hermite nodes of an offset the line reads no layer on (along its bars)
 
     def __post_init__(self):
         if not (self.sigma_mm > 0 and self.n_sigma > 0 and self.h_max_mm > 0 and self.strip_points >= 1
-                and self.log_cut > 0 and 0 < self.p_accidental < 1 and self.reach_mm >= 0):
+                and self.log_cut > 0 and 0 < self.p_accidental < 1 and self.reach_mm >= 0
+                and self.smooth_points >= 1):
             raise ValueError("invalid offset marginal settings")
 
 
@@ -158,14 +163,15 @@ def plan(p, d, geom, mg, margin_mm, sectors=K.TOP_SECTORS, theta=None):
     The cell edges and strips sit at the faces of geometry ``theta`` (:func:`centre_shift` per line and bar: the
     fit re-plans at each reference). A job also goes to every bar within ``mg.reach_mm`` of the moved chord: a bar
     that the chord misses at one reference (no row: the forward drops empty chords) may be lit at a later
-    linearised step. Nodes are ordered by line, then axis."""
+    linearised step. An offset on which the line reads no layer moves it only along its bars (first order, smooth):
+    it takes ``mg.smooth_points`` Gauss-Hermite nodes and no jobs. Nodes are ordered by line, then axis."""
     layers = layer_geometry(geom, sectors)
     u = d / np.linalg.norm(d, axis=1, keepdims=True)
     S, W, RM = mg.sigma_mm, mg.n_sigma * mg.sigma_mm, mg.reach_mm
     moved = theta is not None and np.any(np.asarray(theta) != 0)
     n = len(p)
     per_line = [[[], []] for _ in range(n)]            # per line and axis: breakpoints
-    reads = [[[], []] for _ in range(n)]               # per line and axis: (bars, centres, half widths, w0, r, along)
+    reads = [[[], []] for _ in range(n)]               # per line and axis: (bars, lo face, hi face, r, along axis)
     for L in layers:
         ta, wa, la = L["ta"], L["wa"], L["la"]
         ax = AXES.index(wa)
@@ -176,13 +182,11 @@ def plan(p, d, geom, mg, margin_mm, sectors=K.TOP_SECTORS, theta=None):
         half_t = float(np.median(L["half_t"]))
         r = half_t * np.abs(u[:, wa] / u[:, ta])
         dh = half_t / np.abs(u[:, ta])
-        along_ok = np.zeros(n, bool)
-        for k in range(len(L["bars"])):        # inside the length of the bar(s) under the line, with the margin
-            along_ok |= (np.abs(l0 - L["cl"][k]) + dh * np.abs(u[:, la]) < L["hl"][k] - margin_mm - W) & \
-                        (np.abs(w0 - L["cw"][k]) < L["hw"][k] + W + r + RM + PLAN_SLACK_MM)
-        ok = np.isfinite(lam) & (np.abs(u[:, ta]) > 1e-9) & along_ok
+        ok = np.isfinite(lam) & (np.abs(u[:, ta]) > 1e-9)
         reach_c = np.where(ok, W + r + RM + PLAN_SLACK_MM, -np.inf)
         ci_, ck = np.nonzero(np.abs(L["cw"][None, :] - w0[:, None]) < L["hw"][None, :] + reach_c[:, None])
+        # inside the length of a reached bar, with the margin and the along-bar reach
+        along = np.abs(l0[ci_] - L["cl"][ck]) + dh[ci_] * np.abs(u[ci_, la]) < L["hl"][ck] - margin_mm - W
         cw = L["cw"][ck].astype(float)
         if moved and len(ci_):
             dlt = centre_shift(geom, theta, p[ci_], d[ci_], L["bars"][ck])
@@ -196,7 +200,7 @@ def plan(p, d, geom, mg, margin_mm, sectors=K.TOP_SECTORS, theta=None):
             sl = slice(bounds[i], bounds[i + 1])
             cwi, hwi, ki = cw[sl], hw[sl], ck[sl]
             reach = (cwi - hwi < w0[i] + W + r[i] + RM) & (cwi + hwi > w0[i] - W - r[i] - RM)
-            if not reach.any():
+            if not (reach & along[sl]).any():
                 continue
             cwi, hwi, ki = cwi[reach], hwi[reach], ki[reach]
             faces = np.r_[cwi - hwi, cwi + hwi] - w0[i]
@@ -204,11 +208,20 @@ def plan(p, d, geom, mg, margin_mm, sectors=K.TOP_SECTORS, theta=None):
             reads[i][ax].append((L["bars"][ki], cwi - hwi - w0[i], cwi + hwi - w0[i], r[i], la))
     nl, na, nd, nw = [], [], [], []
     jl, jn, jb, jx, jal = [], [], [], [], []
+    from numpy.polynomial.hermite_e import hermegauss
     from numpy.polynomial.legendre import leggauss
     gx, gw = leggauss(mg.strip_points)
+    hx, hwt = hermegauss(mg.smooth_points)
+    hx, hwt = hx * S, hwt / hwt.sum()
+    hx, hwt = hx[np.abs(hx) <= W], hwt[np.abs(hx) <= W]
     for i in range(n):
         for ax in (0, 1):
             if not reads[i][ax]:
+                if reads[i][1 - ax] and len(hx):      # the offset moves the line along its bars only: smooth
+                    nl += [i] * len(hx)
+                    na += [ax] * len(hx)
+                    nd += list(hx)
+                    nw += list(np.log(hwt / hwt.sum()))
                 continue
             br = np.concatenate(per_line[i][ax])
             br = np.unique(np.clip(np.r_[br, -W, W], -W, W))
@@ -308,9 +321,10 @@ def _forward_jobs(geom, cfg, scfg, tables, pmap, nom, ref, dtype, chunk_steps, l
 
 def build(lines, obs, layout, geom, cfg, scfg, tables, pmap, nom, ref, mg, *, detector_z0_mm, dtype="float64",
           chunk_steps=1024, sectors=K.TOP_SECTORS, log=print, forward=None):
-    """:class:`MarginalProblem` at reference ``ref`` (planned at its faces). ``obs`` (:func:`observations`) holds every observed row of the
-    lines (crossed and neighbour bars). ``forward`` (tests): a callable (p, d, t0, bar, along) -> the dict of
-    ``k2_fit.Forward.jobs(exact_length=True)``; default the expected forward at ``ref``."""
+    """:class:`MarginalProblem` at reference ``ref`` (planned at its faces). ``obs`` (:func:`observations`) holds
+    every observed row of the lines (crossed and neighbour bars). ``forward`` (tests): a callable
+    (p, d, t0, bar, along) -> the dict of ``k2_fit.Forward.jobs(exact_length=True)``; default the expected forward
+    at ``ref``."""
     p, d, t0 = K.lines_to_mu2e(lines, detector_z0_mm)
     nodes, jobs = plan(p, d, geom, mg, nom.margin_mm, sectors, theta=ref.theta)
     pj, dj, tj = _job_points(p, d, t0, nodes, jobs)
@@ -653,7 +667,7 @@ def draw_offsets(mg, n, rng):
     return out
 
 
-TRUTH_PLAN = Marginal(sigma_mm=1e-3, n_sigma=1.0, h_max_mm=1.0, strip_points=1, reach_mm=0.0)
+TRUTH_PLAN = Marginal(sigma_mm=1e-3, n_sigma=1.0, h_max_mm=1.0, strip_points=1, reach_mm=1.0, smooth_points=1)
 
 
 def sample_continuous(p, d, t0, offsets, obs, layout, x, nom, geom, ref, run, rng, margin_mm, max_rounds=200):
@@ -709,8 +723,8 @@ def closure(lines, geom, cfg, scfg, tables, pmap, nom, mg, *, detector_z0_mm, tr
     """K7 with the offset marginal: offsets drawn per line from the prior, pseudo-data at the truth, the marginal
     fit from the nominal start. ``sampling``: "continuous" (default; :func:`sample_continuous`: continuous offsets,
     exact clipped chords of the moved lines at the true geometry, so the quadrature is tested too) or "nodes"
-    (:func:`sample`: the discretised model itself). ``forward(ref)`` (tests): a factory of the job forward; default
-    the expected forward. Returns dict truth, fit, layout, pulls, offsets."""
+    (:func:`sample`: the discretised model itself, as the Louis test samples). ``forward(ref)`` (tests): a factory of
+    the job forward; default the expected forward. Returns dict truth, fit, layout, pulls, offsets."""
     if sampling not in ("continuous", "nodes"):
         raise ValueError(f"unknown sampling {sampling!r}")
     rng = np.random.default_rng(seed)

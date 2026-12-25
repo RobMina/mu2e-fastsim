@@ -92,11 +92,13 @@ n of about S × n_sigma / bar width.
   each reference's faces, so the strips follow the faces as the fit moves the geometry.
 - **Rows:** at each node of its own across coordinate, a row is the exact chord of the forward, clipped to the bar's
   faces. The other coordinate moves the line along the bar and enters at first order. Layers where that move could
-  reach a bar end do not read the line.
+  reach a bar end do not read the line. An offset on which a line reads no layer takes a few Gauss-Hermite nodes.
 - **Geometry across the bars:** the clipped chord length is exact in the geometry (the clip fraction at the moved
   chord centre), not linear: near a face log length is singular. The rest of the geometry dependence is linear (the
-  unclipped chord's derivatives, smooth at the faces) and re-linearised per outer pass. Bars within 20 mm (`Marginal.reach_mm`) of the moved chord get jobs too, so that a
-  bar the geometry moves under the chord is lit at the next reference.
+  unclipped chord's derivatives, smooth at the faces) and re-linearised per outer pass. Bars within 20 mm
+  (`Marginal.reach_mm`) of the moved chord get jobs too, so that a bar the geometry moves under the chord is lit at
+  the next reference. The clip fraction floors the chord's half-extent at 0.5 mm: for near-vertical chords the
+  geometry slope at a face is underestimated (less information, no bias at the reference).
 - **Unlit bars:** a bar the moved line misses is silent, or carries a pulse with probability `--p-accidental`; a seen
   row of a lit bar is lit or accidental.
 - **Fit:** Fisher scoring uses the posterior-averaged row information. The covariance is the Louis information (the
