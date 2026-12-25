@@ -1,5 +1,6 @@
 """W1 and W2-W4 approximation levels reach the chains' code paths (beamfastsim.approximations)."""
 import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -375,3 +376,16 @@ def test_ds_step_levels_reach_the_w1_bench_entry_and_the_b3_commands():
     assert "ds" in inspect.signature(dev.bench_chain).parameters
     assert transport.b3_ds_step("cpu") == 10.0 and transport.b3_ds_step("gpu") == 5.0
     assert transport.b3_ds_step("cuda") == 5.0 and transport.Params().ds == 5.0
+
+
+def test_downstream_workflows_keep_the_5_mm_ds_step():
+    """The cesob, edepana and centuple beam stages call beamfastsim point in-process with --ds 5 (the step they were
+    validated with), so ds_step=platform changes B3 alone (read from the sources: centuple needs the tracker)."""
+    import importlib.util
+    import re
+    root = Path(importlib.util.find_spec("beamfastsim").origin).parent
+    for rel in ("cesob.py", "edepana.py", "centuple/__main__.py"):
+        src = (root / rel).read_text()
+        body = src[src.index("def cmd_point(a):"):]
+        body = body[:body.index("beam_main(argv)")]
+        assert re.search(r'"--ds", "5"', body), rel

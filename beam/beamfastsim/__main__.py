@@ -76,7 +76,7 @@ def cmd_run(a):
     n = min(a.n or len(g["evt"]), len(g["evt"]))
     geom = _geom(a.geom, target_contract=True)
     over = {"z_up": a.z_up} if getattr(a, "z_up", None) is not None else {}
-    ds = a.ds if getattr(a, "ds", None) is not None else transport.b3_ds_step()   # approximation ds_step
+    ds = a.ds if getattr(a, "ds", None) is not None else transport.b3_ds_step(geom=geom)   # approximation ds_step
     prm = transport.Params(ds=ds, msc=not a.no_msc, decay=not a.no_decay, n_slices=a.slices, tcut=a.tcut,
                            max_steps=getattr(a, "max_steps", 3000), **over)
     if getattr(a, "layer_fraction", None) is not None:

@@ -21,14 +21,16 @@ W1 = Workflow(
             switch="tsdevice --arm (CLI only; the bench entry runs the condensed chain)"),
         Approximation(
             "ds_step", "DS stage step length: 10 mm on a CPU device and 5 mm otherwise in beamfastsim run/point "
-            "(B3, DS entrance to stops; default, platform; the W1 chain's DS stage keeps 5 mm at this level), 5 mm "
-            "everywhere (fine) or 10 mm everywhere (coarse)",
+            "(B3, DS entrance to stops; default, platform; the W1 chain's DS stage, the cesob, edepana and centuple "
+            "beam stages and targets with a foil gap below 10 mm keep 5 mm at this level), 5 mm (fine) or 10 mm "
+            "(coarse) where set",
             levels=("platform", "fine", "coarse"), default="platform",
             sets={"fine": {"ds": 5.0}, "coarse": {"ds": 10.0}}, fast="coarse", fidelity="fine", alternative=NONE,
             stock="Geant4 steps the DS by its own field-propagation limits; the 5 mm step is the closer model. On "
                   "105,350 stock DS-entrance muons the 10 mm step passes every declared check against the 5 mm "
                   "step in both dtypes (stop fraction, foil profile, stop radius, time quantiles, upstream losses)",
-            switch="beamfastsim run/point --ds; bench_chain(ds=); transport.Params.ds, transport.b3_ds_step"),
+            switch="beamfastsim run/point --ds; tsdevice --ds; bench_chain(ds=); transport.Params.ds, "
+                   "transport.b3_ds_step"),
         Approximation(
             "ts_vacuum_step", "TS stage step length in vacuum: a long step where its chord crosses no material, "
             "stays inside the envelope and does not reach the DS plane, up to 20 mm, capped at a 0.25 mm sagitta and "
