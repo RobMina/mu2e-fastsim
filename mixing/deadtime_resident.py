@@ -12,7 +12,8 @@ draws for the same seed and batch):
           chain's finder), fastmc.coinc_table, fastmc.deadtime_ladder
 
 ``finder="device"`` (opt-in, ``--finder device``; exact; ``"windows"``: its wide rows enumerate the combinations over
-time windows, DEVICE_COINC_WINDOW_TIERS) runs the coincidence finder inside each tier's program
+time windows, DEVICE_COINC_WINDOW_TIERS; ``"blocks"``: the windows finder on hit-capped rows of exact link-blocks,
+DEVICE_COINC_BLOCK_TIERS) runs the coincidence finder inside each tier's program
 instead: ``Adapter.clusters`` (``coinc_jax.find_dense``, the full chain's finder model, with ``cluster_fields`` "on"
 for the ladder's member columns), its hit buffer in ``coinc_tiers`` rows (DEVICE_COINC_TIERS unless the capacity file
 gives them). The fixed-size (masked) cluster arrays come back to the host instead of the pulse table; their live rows
@@ -82,7 +83,7 @@ NEW_TIER_MARGIN = 1.25        # rows of a new tier above the top one: the group'
 # buffers that scale with the padded step rows of a tier (a new tier above the top one scales them)
 SCALE_ROWS = ("substeps", "photons", "ct1", "ct2", "ct3", "charge_clusters", "digis", "reco_waveforms", "sipm_inputs")
 STEP_GATES = ("device", "host")
-FINDERS = ("host", "device", "windows")
+FINDERS = ("host", "device", "windows", "blocks")
 # finder="device": the hit-buffer tiers [events, hits, slots, cluster_slots] after the [u, coinc_hits] buffer, unless
 # a tier gives its own (the host finder's events reach ~2,500 hits of one sector type; the pairwise finder costs
 # hits^2 per row). Their combinations are slotted per first-stage cluster as the host finder's wide rows
@@ -96,6 +97,14 @@ DEVICE_COINC_TIERS = [[4, 512, 12, 64], [2, 1024, 16, 128], [1, 2048, 16, 256], 
 # the mode: [events, hits, windows] or [events, hits, slots, cluster_slots]).
 DEVICE_COINC_WINDOW_TIERS = [[4, 512, 8], [2, 1024, 8], [1, 2048, 8], [1, 4096, 8]]
 WINDOWS_MAX = 32
+# finder="blocks": the windows finder on rows of a fixed hit width that hold exact link-blocks instead of events
+# (device_crv coinc_rows "blocks": an event above coinc_hits is split as the host finder splits its groups, and each
+# block goes to the narrowest tier that holds it, several blocks per row): [rows, hits, windows]. A row's width bounds
+# a block, not the busiest event, so the rows stay narrow (the finder's clustering costs hits^3 per row) and do not
+# regrow with each new busiest event. Rows grow to BLOCK_ROW_MARGIN x the rows the blocks needed (not bounded by u); a
+# block wider than the widest tier adds a one-row tier of its width (grow_hits), the narrower tiers unchanged.
+DEVICE_COINC_BLOCK_TIERS = [[32, 256, 8], [8, 512, 8], [2, 1024, 8]]
+BLOCK_ROW_MARGIN = 1.25
 # the device finder's overflow flags: they grow the tier's finder buffers in place (not by promotion)
 COINC_FLAGS = ("crv_coinc_hits", "crv_coinc_tier_events", "crv_coinc_combinations")
 # the largest coinc_combinations (K, slots per side and layer) a regrowth may reach: the finder's dense combination
@@ -114,11 +123,11 @@ _cache_hits = [0]             # persistent-cache hits in this process (one liste
 _listening = [False]
 
 
-def device_coinc_tiers(caps, windows=False):
+def device_coinc_tiers(caps, windows=False, blocks=False):
     """The hit-buffer tiers of the device finder for a tier's capacities: DEVICE_COINC_TIERS' (windows:
-    DEVICE_COINC_WINDOW_TIERS') tiers wider than its coinc_hits (the tiers must widen from it), or one tier of twice
-    coinc_hits."""
-    table = DEVICE_COINC_WINDOW_TIERS if windows else DEVICE_COINC_TIERS
+    DEVICE_COINC_WINDOW_TIERS', blocks: DEVICE_COINC_BLOCK_TIERS') tiers wider than its coinc_hits (the tiers must
+    widen from it), or one tier of twice coinc_hits."""
+    table = DEVICE_COINC_BLOCK_TIERS if blocks else DEVICE_COINC_WINDOW_TIERS if windows else DEVICE_COINC_TIERS
     wider = [list(t) for t in table if t[1] > caps["coinc_hits"]]
     return wider or [[1, 2 * int(caps["coinc_hits"]), *table[-1][2:]]]
 
@@ -126,29 +135,39 @@ def device_coinc_tiers(caps, windows=False):
 HIT_ROW_STEP = 512     # crv_coinc_hits: the widest hit row grows to its demand rounded up to this
 
 
-def grow_hits(caps, usage=None):
+def grow_hits(caps, usage=None, blocks=False):
     """crv_coinc_hits: the widest hit row grows to the failed run's widest event (finder usage coinc_max_hits),
-    rounded up to HIT_ROW_STEP; without a demand it doubles."""
+    rounded up to HIT_ROW_STEP; without a demand it doubles. blocks (rows of blocks): a one-row tier of that width
+    (the widest block's, with the widest tier's windows) is added instead, so the rows of the narrower blocks keep
+    their width."""
     usage = usage or {}
     tier = caps["coinc_tiers"][-1]
     if "coinc_max_hits" in usage:
-        need = int(np.asarray(usage["coinc_max_hits"]))
-        tier[1] = max(tier[1], -(-need // HIT_ROW_STEP) * HIT_ROW_STEP)
+        width = max(tier[1], -(-int(np.asarray(usage["coinc_max_hits"])) // HIT_ROW_STEP) * HIT_ROW_STEP)
     else:
-        tier[1] *= 2
+        width = 2 * tier[1]
+    if not blocks:
+        tier[1] = width
+    elif width > tier[1]:
+        caps["coinc_tiers"].append([1, width, *tier[2:]])
 
 
-def grow_tier_events(caps, u, usage=None):
+def grow_tier_events(caps, u, usage=None, blocks=False):
     """crv_coinc_tier_events: each tier whose rows the failed run's events outnumbered (finder usage
     coinc_tier_<k>_events) grows to that demand, at most u (a group's microbunches); without a demand every tier
-    doubles, at most u."""
+    doubles, at most u. blocks (rows of blocks; the usage counts rows): a tier whose blocks needed more rows than it
+    has grows to BLOCK_ROW_MARGIN x that demand, without the bound u; without a demand every tier doubles."""
     usage = usage or {}
+    cap = (lambda n: n) if blocks else (lambda n: min(n, u))
     for k, tier in enumerate(caps["coinc_tiers"], start=1):
         key = f"coinc_tier_{k}_events"
         if key in usage:
-            tier[0] = max(tier[0], min(int(np.asarray(usage[key])), u))
+            need = int(np.asarray(usage[key]))
+            if blocks and need > tier[0]:
+                need = int(math.ceil(BLOCK_ROW_MARGIN * need))
+            tier[0] = max(tier[0], cap(need))
         elif not any(n.endswith("_events") and n.startswith("coinc_tier_") for n in usage):
-            tier[0] = max(tier[0], min(2 * tier[0], u))
+            tier[0] = max(tier[0], cap(2 * tier[0]))
 
 
 def grow_slots(caps, usage=None):
@@ -300,8 +319,13 @@ class Route:
         caps = json.loads(json.dumps(self.tiers[rows]))
         if self.finder != "host":
             caps["cluster_fields"] = "on"
-            caps.setdefault("coinc_tiers", device_coinc_tiers(caps, windows=self.finder == "windows"))
+            caps.setdefault("coinc_tiers", self._coinc_tiers(caps))
+        if self.finder == "blocks":
+            caps["coinc_rows"] = "blocks"
         return caps
+
+    def _coinc_tiers(self, caps):
+        return device_coinc_tiers(caps, windows=self.finder == "windows", blocks=self.finder == "blocks")
 
     # ---------------------------------------------------------------------------------------------------- programs
     def program(self, rows):
@@ -380,7 +404,7 @@ class Route:
         caps = json.loads(json.dumps(self.tiers[rows]))
         device_finder = self.finder != "host"     # the finder buffers exist only in the device finder's programs
         if device_finder and any(f in COINC_FLAGS for f in flags):
-            caps.setdefault("coinc_tiers", device_coinc_tiers(caps, windows=self.finder == "windows"))
+            caps.setdefault("coinc_tiers", self._coinc_tiers(caps))
         for flag in flags:    # an arrival demand that is only a lower bound grows again on the next run
             if flag in BLOCK_FLAGS and BLOCK_FLAGS[flag][0] in caps:
                 _grow_blocks(caps, *BLOCK_FLAGS[flag], usage)
@@ -388,9 +412,9 @@ class Route:
                 for name in GROW[flag]:
                     caps[name] *= 2
             elif device_finder and flag == "crv_coinc_hits":                   # an event over the widest hit row
-                grow_hits(caps, usage)
+                grow_hits(caps, usage, blocks=self.finder == "blocks")
             elif device_finder and flag == "crv_coinc_tier_events":            # more events of a tier than its rows
-                grow_tier_events(caps, self.u, usage)
+                grow_tier_events(caps, self.u, usage, blocks=self.finder == "blocks")
             elif device_finder and flag == "crv_coinc_combinations":
                 grow_slots(caps, usage)
             else:
@@ -448,7 +472,7 @@ class Route:
     def device_coinc(self, steps, timing, seed):
         """fastmc's coincidence table of the microbunches of timing, from the device finder (finder "device")."""
         if self.finder == "host":
-            raise RuntimeError("Route.device_coinc needs finder \"device\" or \"windows\"")
+            raise RuntimeError("Route.device_coinc needs a device finder (\"device\", \"windows\" or \"blocks\")")
         return coinc_from_device(self._run(steps, timing, seed), self.env[1])
 
     def _run(self, steps, timing, seed):
@@ -609,8 +633,9 @@ def _parser():
                     help="where out-of-window steps are dropped: on the device (default) or on the host before the "
                          "rows are packed (fewer rows; another random stream of the same law)")
     ap.add_argument("--finder", choices=FINDERS, default="host",
-                    help="coincidence finder: host (default), device (inside each tier's program; exact) or windows "
-                         "(device, combinations over time windows: no slot caps; exact)")
+                    help="coincidence finder: host (default), device (inside each tier's program; exact), windows "
+                         "(device, combinations over time windows: no slot caps; exact) or blocks (windows on "
+                         "hit-capped rows of exact link-blocks instead of events; exact)")
     ap.add_argument("--pool-mode", default="randomReplace")
     ap.add_argument("--no-thermal", action="store_true")
     ap.add_argument("--tracks-per-bunch", type=int, default=8)

@@ -490,6 +490,52 @@ def test_window_tiers_grow_to_the_demand(setup):
     assert win.tiers[16]["coinc_combinations"] == caps["coinc_combinations"]
 
 
+def test_block_rows_grow_to_the_demand(setup):
+    """finder "blocks": the route's hit tiers are DEVICE_COINC_BLOCK_TIERS with coinc_rows "blocks"; a tier's rows
+    grow to BLOCK_ROW_MARGIN x the rows its blocks needed (not bounded by u), a block wider than the widest tier adds
+    a one-row tier of its width (the narrower tiers keep theirs), and the windows grow as the window tiers'."""
+    caps = capacity(**ROOMY)
+    blk = R.Route(env_of(setup), {16: caps}, u=4, finder="blocks")
+    assert blk._caps(16)["coinc_rows"] == "blocks" and blk._caps(16)["coinc_tiers"] == R.DEVICE_COINC_BLOCK_TIERS
+    assert "coinc_rows" not in R.Route(env_of(setup), {16: caps}, u=4, finder="windows")._caps(16)
+    assert R.device_coinc_tiers({"coinc_hits": 300}, blocks=True) == R.DEVICE_COINC_BLOCK_TIERS[1:]
+    with pytest.raises(RuntimeError, match="finder"):
+        blk.pulses(*mixed(), seed=7)
+    tiers = {"coinc_tiers": [[32, 256, 8], [8, 512, 8], [2, 1024, 8]]}
+    rows = json.loads(json.dumps(tiers))
+    R.grow_tier_events(rows, 4, {"coinc_tier_1_events": 40, "coinc_tier_2_events": 3, "coinc_tier_3_events": 2},
+                       blocks=True)
+    assert rows["coinc_tiers"] == [[50, 256, 8], [8, 512, 8], [2, 1024, 8]]
+    blind = json.loads(json.dumps(tiers))
+    R.grow_tier_events(blind, 4, blocks=True)
+    assert [t[0] for t in blind["coinc_tiers"]] == [64, 16, 4]
+    wide = json.loads(json.dumps(tiers))
+    R.grow_hits(wide, {"coinc_max_hits": 1500}, blocks=True)
+    assert wide["coinc_tiers"] == [*tiers["coinc_tiers"], [1, 1536, 8]]
+    R.grow_hits(wide, blocks=True)
+    assert wide["coinc_tiers"][-1] == [1, 3072, 8] and len(wide["coinc_tiers"]) == 5
+    blk.grow(16, ["crv_coinc_tier_events", "crv_coinc_combinations"],
+             {"coinc_tier_1_events": 33, "coinc_tier_2_slots": 12})
+    assert blk.tiers[16]["coinc_tiers"] == [[42, 256, 8], [8, 512, 12], [2, 1024, 8]]
+
+
+def test_blocks_finder_equals_the_host_finder(setup):
+    """finder "blocks": every microbunch's hits above coinc_hits are split into link-blocks, and the blocks of the
+    group's microbunches share the rows of one tier; the host finder's coincidence table (to rounding; bar is not
+    carried), with no host finder time."""
+    caps = {**capacity(**ROOMY), "coinc_hits": 2, "coinc_tiers": [[4, 32, 8]]}
+    steps, timing = coincident()
+    host = R.Route(env_of(setup), {16: caps}, u=4)
+    dev = R.Route(env_of(setup), {16: caps}, u=4, finder="blocks")
+    a, b = sorted_table(R.respond(steps, timing, host, 7)), sorted_table(R.respond(steps, timing, dev, 7))
+    assert len(a["ev"]) > 0 and a.keys() == b.keys() and dev.stats["finder_s"] == 0.0
+    assert (b["bar"] == -1).all()
+    for name in ("ev", "stype", "nhits", "nlayers"):
+        np.testing.assert_array_equal(b[name], a[name], err_msg=name)
+    for name in ("time", "tstart", "tend", "pe", "pe_layer", "pe_side", "pos"):
+        np.testing.assert_allclose(b[name], a[name], rtol=1e-5, atol=1e-3, err_msg=name)
+
+
 def test_device_finder_rows_grow_to_the_demand():
     """crv_coinc_hits and crv_coinc_tier_events with the finder's demand: the widest row grows to the widest event
     (rounded up to HIT_ROW_STEP), only the tiers whose events outnumbered their rows grow (to that count, at most u);

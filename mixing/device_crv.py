@@ -20,13 +20,14 @@ CAPACITIES = ("substeps", "photons", "thermal", "ct1", "ct2", "ct3", "pixel_shor
               "coinc_hits", "coinc_combinations")
 OPTIONS = {"waveform": ("dense", "scatter"), "digi_starts": ("dense", "rows"), "pulse_scan": ("dense", "bounded"),
            "thermal_counters": ("all", "hit"), "cluster_fields": ("off", "on"), "binomial": ("jax", "stable"),
-           "pulse_model": ("fit", "closed_form"), "sipm_input": ("padded", "compact")}
+           "pulse_model": ("fit", "closed_form"), "sipm_input": ("padded", "compact"), "coinc_rows": ("events", "blocks")}
 # the default of each option: the exact restructures (digi_starts "rows", pulse_scan "bounded") are on, "dense" stays
 # selectable as their equality reference; waveform "dense" and thermal_counters "all" (no approximation) as before
 # cluster_fields "on" adds the member-derived columns a deadtime ladder reads (tstart, tend, nhits, pe_layer, pe_side);
 # "off" (default) leaves the program and its outputs as they were
 DEFAULTS = {"waveform": "dense", "digi_starts": "rows", "pulse_scan": "bounded", "thermal_counters": "all",
-            "cluster_fields": "off", "binomial": "jax", "pulse_model": "fit", "sipm_input": "padded"}
+            "cluster_fields": "off", "binomial": "jax", "pulse_model": "fit", "sipm_input": "padded",
+            "coinc_rows": "events"}
 STEP_FLOATS = ("edep", "x0", "y0", "z0", "x1", "y1", "z1", "px0", "py0", "pz0", "p1", "len")
 PERIOD = 1695.0
 
@@ -225,6 +226,8 @@ class Adapter:
     pulse_model: str = "fit"
     sipm_input: str = "padded"
     sipm_inputs: int = 0
+    coinc_rows: str = "events"
+    coinc_links: tuple = ()           # coinc_rows "blocks": (t_link, x_link) per sector type (coinc_jax.split_scales)
 
     @property
     def metadata(self):
@@ -244,6 +247,7 @@ class Adapter:
                     **({"pulse_model": self.pulse_model} if self.pulse_model != "fit" else {}),
                     **({"sipm_input": self.sipm_input, "sipm_inputs": self.sipm_inputs}
                        if self.sipm_input != "padded" else {}),
+                    **({"coinc_rows": self.coinc_rows} if self.coinc_rows != "events" else {}),
                     unsupported=["traps", "NZS", "background", "fused response"],
                     validation="local kernel/packing tests; no production closure or memory qualification")
 
@@ -575,10 +579,11 @@ class Adapter:
 
     def _fields(self, result, args, pulse_pe, reference):
         """The optional ladder columns of one find_dense call (cluster_fields "on"), else none. Start and end are the
-        earliest and latest member hit times, in absolute time like the cluster time."""
+        earliest and latest member hit times, in absolute time like the cluster time. reference: the centring time of
+        each row [G] or of each hit's block [G, H] (reduced precision only)."""
         if self.cluster_fields != "on":
             return {}
-        shift = reference[:, None] if dprec.SINGLE else 0.
+        shift = (reference if reference.ndim == 2 else reference[:, None]) if dprec.SINGLE else 0.
         return dict(tstart=(result["start"] + shift).ravel(), tend=(result["end"] + shift).ravel(),
                     **_member_fields(result["label"], args["layer"], args["side"], pulse_pe()))
 
@@ -645,10 +650,19 @@ class Adapter:
         fewer slots on busy rows; a tier [events, hits, windows] enumerates them from each hit over `windows` hits per
         layer within the coincidence time window (find_dense windows: no bound on the hits per cluster and layer or
         on the clusters per row); [events, hits] tiers use coinc_combinations per (side, layer).
-        report: the largest hits of an event (coinc_max_hits), the events of each tier (coinc_tier_<k>_events), and,
-        when a tier has cluster slots or windows, the slots (windows) and multi-layer clusters a row needs, for the
-        main buffer (coinc_slots) and each tier (coinc_tier_<k>_slots, coinc_tier_<k>_clusters; find_dense
-        slot_demand and cluster_demand)."""
+        coinc_rows "blocks" (window tiers only): an event with more hits than coinc_hits is split into exact
+        link-blocks (coinc_jax.block_rows: the host finder's split, hits that can never share a cluster in different
+        blocks), and the tiers' rows hold blocks instead of events: each block in the smallest tier that holds it,
+        several blocks (of one event or of several) per row, packed next-fit, never cut across rows; find_dense keeps
+        the blocks of a row apart (seg) and, in reduced precision, centres each block on its first hit. A row's width
+        and windows then bound a block, not an event (events of any size run), and the tiers' events are rows of
+        blocks. The clusters come back in the same order, by (event, rank of the root hit).
+        report: the largest hits of an event (coinc_max_hits; with blocks the largest block, or event of the [batch,
+        coinc_hits] buffer), the events (with blocks: rows) each tier needs (coinc_tier_<k>_events), and, when a tier
+        has cluster slots or windows, the slots (windows) and multi-layer clusters a row needs, for the main buffer
+        (coinc_slots) and each tier (coinc_tier_<k>_slots, coinc_tier_<k>_clusters; find_dense slot_demand and
+        cluster_demand). Flags: crv_coinc_hits (an event, or block, wider than the widest tier), crv_coinc_tier_events
+        (more events, or rows of blocks, than a tier's rows), crv_coinc_combinations."""
         B = timing["event_mask"].size
         widths = (self.capacities["coinc_hits"],) + tuple(t[1] for t in self.coinc_tiers)
         rows_of = (B,) + tuple(t[0] for t in self.coinc_tiers)
@@ -665,6 +679,9 @@ class Adapter:
         tier_used = [jnp.int64(0)] * len(self.coinc_tiers)
         slots_used = [jnp.int64(0)] * len(widths)
         clusters_used = [jnp.int64(0)] * len(widths)
+        blocks = self.coinc_rows == "blocks"
+        # the sort key's rank span: an event's rank stays below its row width, or below the pulse buffer with blocks
+        span = p["mask"].size + 1 if blocks else widths[-1] + 1
         for ti, (stype, ld, ns, uniform) in enumerate(self.coincidence_static):
             mask = p["mask"] & (a["stype"][ch] == stype)
             if self.fcfg.ignore_secondary_pulses:
@@ -675,11 +692,27 @@ class Adapter:
             start = jnp.cumsum(counts) - counts
             rank = jnp.cumsum(mask) - 1 - start[p["ev"]]
             tier = jnp.searchsorted(jnp.array(widths, jnp.int64), counts, side="left")   # smallest tier that holds it
-            hit_over |= jnp.any(counts > widths[-1])
-            hits_used = jnp.maximum(hits_used, jnp.max(counts))
+            hit_t = p["time"] + a["tcorr"][ch]
+            if blocks:   # events above the [batch, coinc_hits] buffer: exact link-blocks, packed into the tier rows
+                big = mask & (counts[p["ev"]] > widths[0])
+                t_link, x_link = self.coinc_links[ti]
+                br = CJ.block_rows(p["ev"], big, hit_t.astype(jnp.float64), a["x"][p["bar"]].astype(jnp.float64), B,
+                                   t_link * (1 + CJ.SPLIT_SLACK), x_link * (1 + CJ.SPLIT_SLACK), widths[1:],
+                                   rows_of[1:])
+                unit = jnp.where(big, br["size"], counts[p["ev"]])     # the hits of a hit's row unit
+                hit_over |= jnp.any(mask & (unit > widths[-1]))
+                hits_used = jnp.maximum(hits_used, jnp.max(jnp.where(mask, unit, 0)))
+            else:
+                hit_over |= jnp.any(counts > widths[-1])
+                hits_used = jnp.maximum(hits_used, jnp.max(counts))
             parts = []
             for k, (G, H) in enumerate(zip(rows_of, widths)):
-                if k == 0:
+                packed = blocks and k > 0                                  # a row of blocks
+                if packed:
+                    held = big & (br["tier"] == k - 1) & (br["row"] < G) & (br["col"] < H)
+                    tier_over |= br["need"][k - 1] > G
+                    tier_used[k - 1] = jnp.maximum(tier_used[k - 1], br["need"][k - 1])
+                elif k == 0:
                     slot_of = jnp.where(tier == 0, jnp.arange(B), G)           # every event has its own row
                     event_at = jnp.arange(B)
                 else:
@@ -689,8 +722,11 @@ class Adapter:
                     event_at = jnp.full(G, B, jnp.int64).at[slot_of].set(jnp.arange(B), mode="drop")
                     tier_over |= member.sum() > G
                     tier_used[k - 1] = jnp.maximum(tier_used[k - 1], member.sum())
-                row = jnp.where(mask & (rank < H), slot_of[p["ev"]], G)
-                col = jnp.clip(rank, 0, H - 1)
+                if packed:
+                    row, col = jnp.where(held, br["row"], G), jnp.where(held, br["col"], 0)
+                else:
+                    row = jnp.where(mask & (rank < H), slot_of[p["ev"]], G)
+                    col = jnp.clip(rank, 0, H - 1)
                 def dense(value, G=G, H=H, row=row, col=col):
                     return jnp.zeros((G, H) + value.shape[1:], value.dtype).at[row, col].set(value, mode="drop")
                 bar = p["bar"]
@@ -698,26 +734,39 @@ class Adapter:
                             bar=dense(bar), sipm=dense(p["sipm"]), first=dense(p["seq"] == 0),
                             layer=dense(a["layer"][bar]), counter=dense(a["counter"][bar]),
                             x=dense(a["x"][bar]), y=dense(a["y"][bar]),
-                            t=dense(p["time"] + a["tcorr"][ch]), pe=dense(p["pe"] * a["pefac"][ch]),
+                            t=dense(hit_t), pe=dense(p["pe"] * a["pefac"][ch]),
                             pos=dense(a["pos"][bar]), cut=dense(a["cuts"][ch]))
-                reference = args["t"][:, 0]
-                if dprec.SINGLE:
-                    for name in ("t", "x", "y"):
-                        args[name] = jnp.where(args["valid"], args[name] - args[name][:, :1], args[name])
+                if packed:      # reduced precision: each block centred on its first hit (the host finder's groups)
+                    reference = dense(hit_t[br["first"]]) if dprec.SINGLE else None
+                    if dprec.SINGLE:
+                        for name, flat in (("t", hit_t), ("x", a["x"][bar]), ("y", a["y"][bar])):
+                            args[name] = jnp.where(args["valid"], args[name] - dense(flat[br["first"]]), args[name])
+                    shift = reference if dprec.SINGLE else 0.
+                else:
+                    reference = args["t"][:, 0]
+                    if dprec.SINGLE:
+                        for name in ("t", "x", "y"):
+                            args[name] = jnp.where(args["valid"], args[name] - args[name][:, :1], args[name])
+                    shift = reference[:, None] if dprec.SINGLE else 0.
                 K, cluster_slots, windows = slots_of[k]
                 result = CJ.find_dense(**args, tp=a["types"][ti]["tp"], cu=a["types"][ti]["cu"],
                                        ld=ld, ns=ns, uniform=uniform, K=K, k_tiers=_coinc_k_tiers(), demand=True,
                                        **({"cluster_slots": cluster_slots} if cluster_slots else {}),
-                                       **({"windows": windows} if windows else {}))
+                                       **({"windows": windows} if windows else {}),
+                                       **({"seg": dense(br["block"])} if packed else {}))
                 comb_over |= jnp.any(result["overflow"])
                 slots_used[k] = jnp.maximum(slots_used[k], jnp.max(result["slot_demand"]))
                 clusters_used[k] = jnp.maximum(clusters_used[k], jnp.max(result["cluster_demand"]))
                 position = result["pos"].reshape(-1, 3)
-                time = result["avgtime"] + (reference[:, None] if dprec.SINGLE else 0.)
-                ev = jnp.repeat(event_at, H)
-                live = (event_at < B)[:, None] & timing["event_mask"][jnp.clip(event_at, 0, B - 1)][:, None]
-                parts.append(dict(mask=(result["root"] & live).ravel(), ev=ev,
-                                  rank=jnp.tile(jnp.arange(H, dtype=jnp.int64), G),
+                time = result["avgtime"] + shift
+                if packed:      # each slot's own event and rank in it
+                    at = jnp.where(args["valid"], dense(p["ev"]), B)
+                    ev, place = at.ravel(), dense(rank).ravel()
+                    live = (at < B) & timing["event_mask"][jnp.clip(at, 0, B - 1)]
+                else:
+                    ev, place = jnp.repeat(event_at, H), jnp.tile(jnp.arange(H, dtype=jnp.int64), G)
+                    live = (event_at < B)[:, None] & timing["event_mask"][jnp.clip(event_at, 0, B - 1)][:, None]
+                parts.append(dict(mask=(result["root"] & live).ravel(), ev=ev, rank=place,
                                   sectortype=jnp.full(G * H, stype, jnp.int64),
                                   pe=result["pe"].ravel(), time=time.ravel(), poscalc=result["poscalc"].ravel(),
                                   x=position[:, 0], y=position[:, 1], z=position[:, 2],
@@ -725,7 +774,7 @@ class Adapter:
             part = {name: jnp.concatenate([q[name] for q in parts]) for name in parts[0]}
             # the single buffer's order: clusters by (event, rank of the root hit), empty rows after
             size = part["mask"].size
-            key = jnp.where(part["mask"], part["ev"] * (widths[-1] + 1) + part["rank"], B * (widths[-1] + 1) + jnp.arange(size))
+            key = jnp.where(part["mask"], part["ev"] * span + part["rank"], B * span + jnp.arange(size))
             o = jnp.argsort(key)
             part = {name: value[o] for name, value in part.items() if name != "rank"}
             part["ev"] = jnp.clip(part["ev"], 0, B - 1)
@@ -823,6 +872,9 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     Approximation (absent by default): `pulse_model` "closed_form" gives each reco pulse the Gumbel through its largest
     window sample and its two neighbours instead of the least-squares fit (crvfastsim.reco.pulsefit_jax._three_point);
     "fit" (default) is the fit.
+    Exact (absent by default): `coinc_rows` "blocks" (needs coinc_tiers of [rows, hits, windows]) gives the tiers rows
+    of exact link-blocks instead of events (Adapter._clusters_tiered): the same clusters, to rounding, with rows whose
+    width bounds a block rather than an event; "events" (default) keeps one event per row.
     """
     if not jax.config.jax_enable_x64:
         raise ValueError("JAX_ENABLE_X64=1 is required")
@@ -852,6 +904,9 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
         if any(b <= a for a, b in zip(widths, widths[1:])):
             raise ValueError("CRV coinc_tiers hits must increase, from above coinc_hits")
         tiers = tuple(tuple(t) for t in tiers)
+    if options["coinc_rows"] == "blocks" and (tiers is None or any(len(t) != 3 for t in tiers)):
+        raise ValueError("CRV coinc_rows 'blocks' needs coinc_tiers of [rows, hits, windows] (rows of blocks run the "
+                         "windows finder)")
     if photon_blocks is not None:   # [photons, ...] per charge block, at most the shared photons
         if (not isinstance(photon_blocks, (list, tuple)) or not photon_blocks
                 or any(type(v) is not int or not 1 <= v <= cap["photons"] for v in photon_blocks)):
@@ -972,6 +1027,8 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
     coincidence = CJ.hit_tables(G, cond.status, fcfg)
     coincidence.update(layer=G.layer, counter=G.counter_in_type, x=G.x, y=G.y, pos=G.pos,
                        types=tuple(dict(tp=p.tp, cu=p.cu) for p in params.values()))
+    links = (tuple(tuple(float(v) for v in CJ.split_scales(G, p, coincidence, t)) for t, p in params.items())
+             if options["coinc_rows"] == "blocks" else ())
     assets = dict(geometry=dict(center=np.asarray(geom.center), l2w=np.asarray(geom.local_to_world),
                     table=table_id, reflector=reflectors, **{"yield": yields}, speed=speed, atten=atten),
                   tables=tuple(tables), status=status, raw_status=np.asarray(cond.status[:nchan]),
@@ -990,4 +1047,5 @@ def prepare(geom, cond, cfg, counters, capacities, tabs, pmap):
                    options["digi_starts"], options["pulse_scan"], options["thermal_counters"], tiers or (),
                    options["cluster_fields"], _per_block("photon_blocks", photon_blocks, blocks), options["binomial"],
                    _per_block("substep_blocks", substep_blocks, blocks), sipm_input=options["sipm_input"],
-                   sipm_inputs=sipm_inputs or 0, pulse_model=options["pulse_model"])
+                   sipm_inputs=sipm_inputs or 0, pulse_model=options["pulse_model"],
+                   coinc_rows=options["coinc_rows"], coinc_links=links)
