@@ -697,15 +697,22 @@ def bench_prepare(n, seed=None):
     return (prepared[0], _bench_library(prepared[0].dtype)) + tuple(prepared[1:])
 
 
-def bench_chain(prepared, seed=20261107, ts_library=None):
+def bench_chain(prepared, seed=20261107, ts_library=None, ds=None, ds_long=0.0, vacuum_step=TD._VS,
+                vacuum_turn_cap=TD._VT):
     """Shared-timer entry point: one full pass TS entrance -> stops with the library TS (:func:`run_chain_library`);
     returns the device stop arrays as tsdevice.bench_chain. ts_library: the argument of approximation
     ts_transport_library=library (``"TSLIB_PATH"``); without it the entry refuses to run, so a run's approximation
-    record always says library. A seeded prepare (fresh inputs) carries the seed of its pass."""
+    record always says library. A seeded prepare (fresh inputs) carries the seed of its pass. The DS stage takes the
+    DS approximations as tsdevice.bench_chain does: a DS step ds (ds_step; None: the chain's 5 mm) and ds_long other
+    than 0 (ds_long_step) run on a chain built once for them. vacuum_step and vacuum_turn_cap (ts_vacuum_step) are
+    taken so a preset can select them, and change nothing here: the library replaces the TS stage, and its training
+    settings are part of the identity it was checked against."""
     if ts_library != SOURCE:
         raise ValueError("tslib.bench_chain draws the TS stage from the library at TSLIB_PATH: select it with "
                          "--approx ts_transport_library=library")
     chain, dl, (x, p, t, pdg) = prepared[:3]
+    if (ds, ds_long) != (None, 0.0):
+        chain = TD._bench_resident(ds=ds, ds_long=ds_long)[1]
     if len(prepared) == 4:
         seed = prepared[3]
     ts, ds = run_chain_library(chain, dl, x, p, t, pdg, seed)
