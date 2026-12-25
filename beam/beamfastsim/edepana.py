@@ -816,7 +816,8 @@ def cmd_point(a):
     stops = os.path.join(a.out, "stops.npz")
     t0 = time.time()
     argv = ["point", "--g4", a.g4, "--out", a.out, "--n", str(a.muons), "--seed", str(a.seed), "--repeat", "0",
-            "--batch", "131072", "--chunk", "400", "--stops-out", stops]
+            "--batch", "131072", "--chunk", "400", "--stops-out", stops,
+            "--ds", "5"]   # the 5 mm DS step these workflows were validated with (approximation ds_step=fine)
     if a.geom:
         argv += ["--geom", a.geom]
     if a.z_up is not None:

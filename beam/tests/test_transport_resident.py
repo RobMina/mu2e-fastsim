@@ -1,6 +1,7 @@
 """The resident DS driver (transport.transport_resident): the exact step cap with a last partial chunk, the same
 per-lane results and lane-step count as the host loop (transport_all) where the physics is deterministic, and the
 float32 run under jax.enable_x64(False)."""
+import dataclasses
 import numpy as np
 import pytest
 
@@ -340,3 +341,26 @@ def test_run_batch_changes_no_muon_through_the_layer_bucket(tmp_path, monkeypatc
             for name in ("x", "p", "t"):
                 np.testing.assert_allclose(got[name][same], ref[name][same], rtol=1e-4, atol=1e-2,
                                            err_msg=f"{batch} {name}")
+
+
+def test_point_ds_step_default_is_the_platform_level(tmp_path, monkeypatch):
+    """beamfastsim point without --ds takes transport.b3_ds_step() (approximation ds_step, level platform: 10 mm on a
+    CPU device); --ds overrides it; the step is recorded in point_meta.json."""
+    import json
+    from beamfastsim import __main__ as cli, fieldmap, g4ref
+    monkeypatch.setattr(transport, "_layer", _stop_at_layer)
+    x, p3, t, q = _lanes(n=8)
+    table = dict(evt=np.arange(8), x=x[:, 0], y=x[:, 1], z=x[:, 2], px=p3[:, 0], py=p3[:, 1], pz=p3[:, 2], time=t, q=q)
+    monkeypatch.setattr(g4ref, "load", lambda path: table)
+    monkeypatch.setattr(fieldmap, "load", lambda path: _uniform_map(1.0))
+    monkeypatch.setattr(fieldmap, "to_device", lambda fm: fm)
+    monkeypatch.setattr(cli, "_geom", lambda *args, **kw: _exits_geom())
+    for extra, want in (([], transport.b3_ds_step()), (["--ds", "5"], 5.0), (["--ds", "10"], 10.0)):
+        out = tmp_path / f"pt{len(extra)}{want}"
+        cli.main(["point", "--g4", "t.npz", "--out", str(out), "--z-up", "3990"] + extra)
+        assert json.loads((out / "point_meta.json").read_text())["params"]["ds"] == want
+    assert transport.b3_ds_step() == (10.0 if jax.devices()[0].platform == "cpu" else 5.0)
+    # a target with a foil gap below 10 mm keeps 5 mm on a CPU (one foil plane per step); 20 mm gaps take 10 mm
+    tight = dataclasses.replace(_exits_geom(), foil_z=4200.0 + np.arange(3) * 8.0)
+    assert transport.b3_ds_step("cpu", tight) == 5.0 and transport.b3_ds_step("cpu", _exits_geom()) == 10.0
+    assert transport.b3_ds_step("gpu", _exits_geom()) == 5.0
