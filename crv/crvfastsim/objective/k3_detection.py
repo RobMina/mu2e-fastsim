@@ -109,10 +109,10 @@ def fit_turn_on(mu, sector, seen, nsector, *, start=None, fix_width=None, fix_in
                   + [(np.log(MIN_INEFFICIENCY), np.log(MAX_INEFFICIENCY))])
     for value, i, name in ((fix_width, nsector, "fix_width"), (fix_inefficiency, nsector + 1, "fix_inefficiency")):
         if value is not None:
-            lo, hi = np.exp(bounds_all[i][0]), np.exp(bounds_all[i][1])
-            if not lo <= value <= hi:
-                raise ValueError(f"{name} must lie in [{lo:g}, {hi:g}]")
-            th0[i] = np.log(value)
+            lv = np.log(value) if value > 0 else -np.inf
+            if not bounds_all[i][0] - 1e-12 <= lv <= bounds_all[i][1] + 1e-12:
+                raise ValueError(f"{name} must lie in [{np.exp(bounds_all[i][0]):g}, {np.exp(bounds_all[i][1]):g}]")
+            th0[i] = min(max(lv, bounds_all[i][0]), bounds_all[i][1])
     used = np.bincount(sector, minlength=nsector) > 0
     free = np.r_[used, fix_width is None, fix_inefficiency is None]
     bounds = [bd for bd, f in zip(bounds_all, free) if f]

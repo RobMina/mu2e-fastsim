@@ -56,6 +56,8 @@ def test_threshold_at_its_lower_bound_does_not_crash():
         K3.fit_turn_on(mu, sector, seen, NSEC, fix_width=20.0)
     with pytest.raises(ValueError):
         K3.fit_turn_on(mu, sector, seen, NSEC, fix_inefficiency=0.0)
+    edge = K3.fit_turn_on(mu, sector, seen, NSEC, fix_width=K3.MIN_WIDTH_PE, fix_inefficiency=K3.MAX_INEFFICIENCY)
+    assert edge["width_pe"] == pytest.approx(K3.MIN_WIDTH_PE)
 
 
 def test_sector_without_rows_keeps_its_start():

@@ -15,7 +15,7 @@ hep-endpoints @ git+https://github.com/RobMina/hep-endpoints.git@6a57f0a3c8d6b71
 cryjax @ git+https://github.com/RobMina/cryjax.git@680b7be60971d16f7b799c179d4e5042ae5a0d94
 # hep-simlib: the library core and component banks (mu2efastsim.library, component_response), input manifests
 # (mu2efastsim.inputs), test selection (mu2efastsim.testselect), genealogy (crv census); same pin as pyproject.toml
-hep-simlib @ git+https://github.com/RobMina/hep-simlib.git@3793c701c4c03fa51ffe0193724c6213ea041fd9
+hep-simlib @ git+https://github.com/RobMina/hep-simlib.git@3518c3b52f57ee6a0a7a0c563224b51fff087534
 # hep-simbench: scorer, timer, approximation registry, stats (mu2efastsim.bench/approximations/stats, benchmarks/); same pin as pyproject.toml
 hep-simbench @ git+https://github.com/RobMina/hep-simbench.git@d4525b270b3e32b2ed013de9a15ef97445ecd9f0
 # hep-simkernels: the physics kernels (mu2efastsim.eloss, .materials, .precision, ...); same pin as pyproject.toml
