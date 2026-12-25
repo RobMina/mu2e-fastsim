@@ -435,6 +435,62 @@ def test_helix_fit_recovers_parameters():
     assert float(f["nsh"]) == n and float(f["chi2xy"]) < 1e-6
 
 
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_helix_lambda_coherence_matches_the_complex_form(precision):
+    """helix._coherence (the lambda scan in real arithmetic) against the complex form it replaces,
+    |sum wz exp(i ph0)| and the angle of the sum: the same best lambda row for every cluster and the same phase to
+    rounding, under jit and vmap, with zero-weight (unselected or padded) hits and an all-zero row."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import helix
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        ft = jnp.float64 if precision == "float64" else jnp.float32
+        rng = np.random.default_rng(11)
+        B, L, H = 32, 98, 72
+        phs = rng.uniform(-np.pi, np.pi, (B, H))
+        zs = rng.uniform(-1600, 1600, (B, H))
+        lam = rng.uniform(150, 400, B)
+        tight = rng.random(B) < 0.5                    # half the clusters on a helix, the other half random phases
+        phs = np.where(tight[:, None], (0.3 + zs / lam[:, None] + rng.normal(0, 0.05, (B, H))) % (2 * np.pi) - np.pi,
+                       phs)
+        wz = np.where(rng.random((B, H)) < 0.3, 0.0, rng.integers(1, 3, (B, H)))
+        wz[0] = 0.0                                    # no selected hit
+        lams = np.arange(30.0, 1000.0, 10.0)[:L]
+        ph0 = (phs[:, None, :] - zs[:, None, :] / lams[None, :, None]).astype(ft)
+        wz = jnp.asarray(wz, ft)
+
+        def real(w, p):
+            coh, c, s = helix._coherence(w[None, :], p)
+            k = jnp.argmax(coh)
+            return k, jnp.arctan2(s[k], c[k]), coh
+
+        def cplx(w, p):
+            coh = jnp.abs(jnp.sum(w[None, :] * jnp.exp(1j * p), axis=1))
+            k = jnp.argmax(coh)
+            return k, jnp.angle(jnp.sum(w * jnp.exp(1j * p[k]))), coh
+
+        kr, fr, cr = (np.asarray(a) for a in jax.jit(jax.vmap(real))(wz, ph0))
+        kc, fc, cc = (np.asarray(a) for a in jax.jit(jax.vmap(cplx))(wz, ph0))
+        tol = 64 * np.finfo(ft).eps
+        bound = tol * (np.asarray(wz).sum(axis=1)[:, None] + 1)    # rounding of a sum of weighted unit terms
+        worst = np.max(np.abs(cr - cc) / bound)
+        assert worst <= 1.0, f"coherence differs by up to {worst:.3g} x the rounding bound"
+        # the best row: the same, or (two rounding orders at a near-tie) another row of the same coherence to rounding
+        b = np.arange(B)
+        assert np.all((kr == kc) | (np.abs(cr[b, kr] - cr[b, kc]) <= tol * (np.asarray(wz).sum(axis=1) + 1)))
+        assert np.mean(kr == kc) > 0.9
+        same = kr == kc
+        np.testing.assert_allclose(fr[same], fc[same], rtol=0, atol=tol)
+        assert kr[0] == 0 and fr[0] == 0.0               # an all-zero row: the first lambda, phase 0
+        k1, f1, _ = jax.jit(real)(wz[5], ph0[5])         # one cluster alone, as the per-cluster call sees it
+        assert int(k1) == int(kr[5]) and float(f1) == pytest.approx(float(fr[5]), abs=tol)
+        assert np.asarray(fr).dtype == np.dtype(ft)
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+
+
 def test_helix_solve3_matches_a_pivoted_solve_and_keeps_the_fit_free_of_solver_calls():
     """helix._solve3 (the fit's 3 x 3 systems in plain ops) agrees with numpy's pivoted LU solve, also where the
     first column needs a row swap, and the circle fit traces to no LU or triangular-solve call (library calls a CUDA
@@ -1998,3 +2054,80 @@ def test_batch_to_device_matches_asarray():
                 assert got[k].dtype == ref.dtype and got[k].shape == ref.shape, k
                 assert got[k].sharding == ref.sharding and got[k].committed == ref.committed, k   # same jit cache key
                 np.testing.assert_array_equal(np.asarray(got[k]), np.asarray(ref))
+
+
+@pytest.mark.skipif(not (REPLAY_MENU and REPLAY_DUMP and REPLAY_MVA),
+                    reason="TRIGGER_DEVICE_MENU / TRIGGER_DEVICE_DUMP / TRIGGER_TC_MVA")
+def test_float64_chain_with_x64_in_the_paths_only_gives_the_same_decisions():
+    """Chain(precision="float64", x64="paths"): the chain traced as the float32 chain, the response layer deciding as
+    the float64 chain in 32-bit arithmetic; every path's decision and every boolean and integer result equal the
+    float64 chain's on the dump's first blocks; the float results are the float32 stages' values (helix momentum
+    and centre: almost all within 1e-3 relative); x64="paths" is refused in float32 and with the compact path."""
+    jax = pytest.importorskip("jax")
+    pytest.importorskip("trkfastsim")
+    from trigger.device import chain, run
+    cfg = menu.parse_fcl(Path(REPLAY_MENU).read_text())
+    cond = run.conditions(REPLAY_DUMP, REPLAY_TREE)
+    keys, ev, _ = run.load_dump(REPLAY_DUMP, REPLAY_TREE)
+    blocks = [b for _, (_, _, b) in zip(range(3), run.sorted_batches(keys, ev, 256, hmin=64))]
+    for bad in ({"precision": "float32", "x64": "paths"}, {"x64": "paths", "compact": True}, {"x64": "some"}):
+        with pytest.raises(ValueError, match="x64"):
+            chain.Chain(cfg, cond, REPLAY_MVA, **bad)
+    res = {}
+    for mode in ("all", "paths"):
+        ch = chain.Chain(cfg, cond, REPLAY_MVA, precision="float64", x64=mode)
+        res[mode] = [jax.device_get(ch.decide(b)[:2]) for b in blocks]
+    jax.config.update("jax_enable_x64", False)
+    npass = 0
+    for (o1, a1), (o2, a2) in zip(res["all"], res["paths"]):
+        assert set(o1) == set(o2) and set(a1) == set(a2)
+        for k in o1:
+            np.testing.assert_array_equal(np.asarray(o2[k]), np.asarray(o1[k]), err_msg=k)
+            npass += int(np.asarray(o1[k]).sum())
+        for k in a1:
+            x, y = np.asarray(a1[k]), np.asarray(a2[k])
+            assert x.shape == y.shape, k
+            if x.dtype == np.float64:
+                assert y.dtype == np.float32, k
+                close = np.isclose(y.astype(x.dtype), x, rtol=1e-3, atol=1e-6)
+                assert close.mean() >= 0.995, (k, close.mean())
+            else:
+                np.testing.assert_array_equal(y.astype(x.dtype), x, err_msg=k)
+    assert npass > 0                                   # some path passes in the compared blocks
+
+
+def test_float64_draws_in_32_bit_arithmetic():
+    """paths.draw_words / thresholds64 / below64 (Chain x64="paths"): the words give draw's float64 values bit for
+    bit, and u < f agrees with the float64 comparison, also for f at, just above and just below a drawn value, at 0
+    and 1, and outside [0, 1]; edges_up32 rounds a float64 edge up to float32 so that searchsorted agrees."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import paths
+    paths.check_draw_words()
+    ev = np.arange(0, 40000, 7, dtype=np.int32)
+    words = {}
+    for x64 in (False, True):
+        with jax.enable_x64(x64):
+            words[x64] = [np.asarray(w) for w in jax.jit(paths.draw_words, static_argnums=1)(jnp.asarray(ev), 1234)]
+            if x64:
+                u = np.asarray(jax.jit(paths.draw, static_argnums=1)(jnp.asarray(ev), 1234))
+    for a, b in zip(words[False], words[True]):
+        np.testing.assert_array_equal(a, b)
+    hi, lo = (w.astype(np.uint64) for w in words[False])
+    assert u.dtype == np.float64
+    np.testing.assert_array_equal(np.ldexp(((hi << np.uint64(32)) | lo) >> np.uint64(12), -52), u)
+    fs = np.concatenate([u[:50], np.nextafter(u[:50], 2.0), np.nextafter(u[:50], -1.0), [0.0, 1.0, -0.5, 1.5, 0.3]])
+    for f in fs:
+        t = paths.thresholds64(f)
+        got = np.asarray(paths.below64(jnp.asarray(words[False][0]), jnp.asarray(words[False][1]), *t))
+        np.testing.assert_array_equal(got, u < f, err_msg=repr(f))
+    th, tl = paths.thresholds64(fs)                       # a table, indexed as the binned response does
+    idx = np.arange(len(ev)) % len(fs)
+    got = np.asarray(paths.below64(jnp.asarray(words[False][0]), jnp.asarray(words[False][1]), th[idx], tl[idx]))
+    np.testing.assert_array_equal(got, u < fs[idx])
+    e = np.array([0.0, 0.1, 1.0 / 3.0, 7.5, 16.0, 1e8 + 1.0])
+    e32 = np.asarray(paths.edges_up32(e))
+    assert e32.dtype == np.float32 and np.all(e32.astype(np.float64) >= e)
+    x = np.concatenate([e32, np.nextafter(e32, np.float32(-np.inf)), np.float32([0.05, 0.2, 20.0])]).astype(np.float32)
+    np.testing.assert_array_equal(np.searchsorted(e32, x, side="right"), np.searchsorted(e, x.astype(np.float64),
+                                                                                         side="right"))

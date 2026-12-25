@@ -307,13 +307,14 @@ def cmd_decide(args):
     batch = args.batch if args.batch is not None else cpu.get("batch", 512)
     hmin = args.hmin if args.hmin is not None else cpu.get("hmin", 64)
     compact = args.compact if args.compact is not None else cpu.get("compact", False)
-    if args.kalfit:
+    from . import approx
+    if args.kalfit or approx.X64 == "paths":              # both run the one-call path
         compact = False
     ch = chainmod.Chain(cfg, cond, args.tc_mva, response=resp, debug=args.check_hits, precision=args.precision,
                         compact=compact, pairs=args.pairs, mpr=args.mpr,
                         deltafinder=args.deltafinder, tz=args.tz, apr_helix=args.apr_helix, kalfit=args.kalfit,
                         kf_geometry=args.kf_geometry,
-                        kf_maps=args.kf_maps)
+                        kf_maps=args.kf_maps, x64=approx.X64)
     report, device, stages, stage_flags, path_vars = {}, {}, {}, {}, {}
     t_dev = 0.0
     for dump in args.dump:
@@ -465,8 +466,14 @@ def main(argv=None):
         try:
             selection = approximations.from_args(args, WORKFLOW)
             args.approximations_record = selection.record()
-            from . import timecluster                      # approximation tc_median: before the chain compiles
-            timecluster.MEDIAN = selection.apply_kwargs({}).get("tc_median", "p2")
+            from . import approx                           # approximation levels: before the chain compiles
+            kw = selection.apply_kwargs({})
+            approx.apply(**{**approx.DEFAULTS, **{k: v for k, v in kw.items() if k in approx.LEVELS}})
+            if approx.EARLY_REJECT != "off":
+                raise ValueError("early_reject is applied by the bench (trigger.device.bench:step) only, not by "
+                                 "run decide")
+            if approx.X64 == "paths" and (args.precision != "float64" or args.kalfit or args.compact):
+                raise ValueError("x64=paths is a float64 option of the one-call path (no --kalfit, no --compact)")
         except ValueError as e:
             d.error(str(e))
     {"response": cmd_response, "response-binned": cmd_response_binned, "decide": cmd_decide}[args.cmd](args)

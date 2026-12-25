@@ -1,5 +1,6 @@
 """Actual-JAX contracts for resident physical CRV kernels and device stage packing."""
 from dataclasses import replace
+import gc
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +29,18 @@ def x64():
         yield
     finally:
         jax.config.update("jax_enable_x64", previous)
+
+
+@pytest.fixture
+def fresh_jax():
+    """Release the compiled programs of the earlier tests (JAX's in-memory caches and this file's jitted methods,
+    which keep their models alive) before a test that compiles many large ones: a mitigation (cause unconfirmed,
+    suspected compile load) for the per-PR tier of this file aborting in one process inside the XLA CPU compiler
+    at these tests on a 4-core, 16 GB node (not on the GitHub runners). The tests' results do not depend on these
+    caches."""
+    _JITTED.clear()
+    jax.clear_caches()
+    gc.collect()
 
 
 @pytest.fixture(scope="module")
@@ -841,8 +854,10 @@ def test_binomial_option_default_and_validation(setup):
 
 def test_pulse_model_option_default_and_validation(setup):
     """pulse_model "fit" is the default and changes nothing (no metadata entry, the same outputs); "closed_form" is
-    recorded in the metadata, leaves the digis unchanged and changes the reco pulses; other names are refused."""
-    cap = capacity()
+    recorded in the metadata, leaves the digis unchanged and changes the reco pulses; other names are refused.
+
+    photons 256: the float32 draws (MU2EFS_DEVICE_FLOAT=float32) need more than the helper's 128."""
+    cap = capacity(photons=256)
     dense, explicit = adapter(setup, cap), adapter(setup, {**cap, "pulse_model": "fit"})
     closed = adapter(setup, {**cap, "pulse_model": "closed_form"})
     assert dense.pulse_model == explicit.pulse_model == "fit" and "pulse_model" not in dense.metadata
@@ -851,9 +866,9 @@ def test_pulse_model_option_default_and_validation(setup):
     collection, timing = inputs()
     key = jax.random.key(23)
     outs = []
-    for model in (dense, explicit, closed):
+    for i, model in enumerate((dense, explicit, closed)):
         out, err = run(model.apply, collection, timing, model.assets, key)
-        assert not any(bool(v) for v in err.values()), err
+        assert not any(bool(v) for v in err.values()), (i, model.pulse_model, [name for name, v in err.items() if v])
         outs.append(out)
     for a, b in zip(jax.tree_util.tree_leaves(outs[0]), jax.tree_util.tree_leaves(outs[1])):
         np.testing.assert_array_equal(a, b)
@@ -923,7 +938,7 @@ def test_substep_blocks_flag_overflow(setup):
     assert errors["crv_substeps"]
 
 
-def test_stable_binomial_substep_blocks_match_shared_buffers(setup):
+def test_stable_binomial_substep_blocks_match_shared_buffers(setup, fresh_jax):
     """binomial "stable": per-block substep and arrival buffers sized to the demand give the same charges, digis,
     pulses and clusters as the shared buffers (the stable draws do not depend on the buffer size); the stable stream
     differs from the default one."""
@@ -978,7 +993,7 @@ def test_sipm_input_compact_validation_and_default(setup):
         adapter(setup, {**cap, "sipm_inputs": 512})
 
 
-def test_sipm_input_compact_does_not_depend_on_capacities(setup):
+def test_sipm_input_compact_does_not_depend_on_capacities(setup, fresh_jax):
     """sipm_input "compact": the charges, digis, pulses and clusters do not depend on the shared photons, thermal,
     cross-talk and pixel-table capacities, on photon_blocks, on substeps (binomial "stable") or on sipm_inputs (any
     sizes that hold the call). A higher thermal rate and cross-talk probability make sure thermal and cross-talk hits

@@ -2,6 +2,7 @@
 MU2EFS_DEVICE_FLOAT: the route's pulses against Adapter.apply with the same keys, tier promotion, per-block
 buffer growth, tier scaling, the shipped capacity file and the coincidence table."""
 import json
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -195,6 +196,79 @@ def test_grow_and_new_tiers_without_compiling(setup):
     with pytest.raises(ValueError, match="sorted by event"):
         steps, timing = mixed()
         route.pulses({k: v[::-1] for k, v in steps.items()}, timing, seed=1)
+
+
+def test_block_headroom_grows_every_block_without_compiling(setup):
+    """block_headroom > 1: a per-block overflow also grows every other block of that buffer to headroom x its
+    largest recorded demand (capped at the shared buffer); 1 (the default) grows only the block over its buffer."""
+    caps = capacity(**ROOMY, binomial="stable")
+    tier = {**caps, "photon_blocks": [3, 4, 5]}
+    seen = np.array([4, 2, 5])                           # block 0 over its buffer, the others within
+    for headroom, want in ((1.0, [int(np.ceil(R.BLOCK_MARGIN * 4)), 4, 5]), (1.5, [6, 4, 8])):
+        route = R.Route(env_of(setup), {16: tier}, u=4, block_headroom=headroom)
+        route._record_demand(16, {"photons_blocks": seen}, ["crv_photons"])
+        route.grow(16, ["crv_photons"], {"photons_blocks": seen})
+        assert route.tiers[16]["photon_blocks"] == want and route.tiers[16]["photons"] == caps["photons"]
+    route = R.Route(env_of(setup), {16: tier}, u=4, block_headroom=1e6)        # capped at the shared buffer
+    route._record_demand(16, {"photons_blocks": seen}, ["crv_photons"])
+    route.grow(16, ["crv_photons"], {"photons_blocks": seen})
+    assert route.tiers[16]["photon_blocks"] == [caps["photons"]] * 3 and route.tiers[16]["photons"] == caps["photons"]
+    for bad in (0.5, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="block_headroom"):
+            R.Route(env_of(setup), {16: tier}, u=4, block_headroom=bad)
+
+
+@pytest.mark.parametrize("blocks, binomial", [("photon_blocks", "jax"), ("substep_blocks", "stable")])
+def test_block_headroom_keeps_the_pulses(setup, blocks, binomial):
+    """Per-block buffers grown with headroom on the top tier give the shared buffers' pulses (arrival blocks with
+    either sampler, substep blocks with the stable one), in no more regrowths than the default growth."""
+    caps = capacity(**ROOMY, binomial=binomial)
+    nblocks = len(D.prepare(*[setup[i] for i in (0, 1, 2, 3)], dict(caps), setup[4], setup[5]).blocks)
+    steps, timing = mixed()
+    tight = {**caps, blocks: [1] * nblocks}
+    plain = R.Route(env_of(setup), {16: tight}, u=4)
+    roomy = R.Route(env_of(setup), {16: tight}, u=4, block_headroom=2.0)
+    P = roomy.pulses(steps, timing, seed=7)
+    plain.pulses(steps, timing, seed=7)
+    assert 1 <= roomy.stats["regrown"] <= plain.stats["regrown"]
+    assert roomy.stats["compiles"] == 1 + roomy.stats["regrown"]
+    assert_same(P, R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7))
+
+
+def test_saved_capacities_reload_as_the_route_left_them(setup, tmp_path):
+    """save_capacities writes the capacity file's tiers as grown, as a file load_capacities reads back; the tiers
+    the run added only with new_tiers. No temporary file is left behind."""
+    caps = capacity(**ROOMY, binomial="stable")
+    route = R.Route(env_of(setup), {16: {**caps, "photon_blocks": [3, 4], "substep_blocks": [5, 6]}}, u=4)
+    new = route.tier_for(17)                                       # a tier the run adds
+    route.grow(16, ["crv_photons"], {"photons_blocks": np.array([2, 9])})
+    path = tmp_path / "caps" / "run.json"
+    route.save_capacities(path, "rc_test")
+    rc, u, tiers = R.load_capacities(path)
+    assert rc == "rc_test" and u == 4 and tiers == {16: route.tiers[16]}
+    assert tiers[16]["photon_blocks"] == [3, int(np.ceil(R.BLOCK_MARGIN * 9))]
+    again = R.Route(env_of(setup), tiers, u)
+    assert again.tiers == tiers and again.tier_for(9) == 16 and again.stats["new_tiers"] == 0
+    route.save_capacities(path, "rc_test", new_tiers=True)
+    rc, u, tiers = R.load_capacities(path)
+    assert tiers == route.tiers and sorted(tiers) == [16, new]
+    assert sorted(q.name for q in path.parent.iterdir()) == ["run.json"]
+    a = R._parser().parse_args(["--pools", "p.json", "--tracks", "t.npz", "--out", "o.json"])
+    assert a.block_headroom == 1.0 and a.save_capacities is None and not a.save_new_tiers
+    a = R._parser().parse_args(["--pools", "p.json", "--tracks", "t.npz", "--out", "o.json", "--block-headroom",
+                                "1.5", "--save-capacities", str(path), "--save-new-tiers"])
+    assert a.block_headroom == 1.5 and a.save_capacities == path and a.save_new_tiers
+    umask = os.umask(0)
+    os.umask(umask)
+    assert path.stat().st_mode & 0o777 == 0o666 & ~umask           # not mkstemp's owner-only mode
+    for bad in ("0.5", "inf", "nan"):
+        with pytest.raises(SystemExit):
+            R._parser().parse_args(["--pools", "p.json", "--tracks", "t.npz", "--out", "o.json",
+                                    "--block-headroom", bad])
+    with pytest.raises(SystemExit):                                 # before anything is loaded
+        R.main(["--pools", "p.json", "--tracks", "t.npz", "--out", "o.json", "--save-new-tiers"])
+    assert issubclass(R.RouteOverflow, RuntimeError)
+    assert R.Route.from_file(env_of(setup), path, block_headroom=1.5).block_headroom == 1.5
 
 
 def test_shipped_capacity_file():

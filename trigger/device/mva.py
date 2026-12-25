@@ -124,6 +124,30 @@ def stock_layers(net):
     return [np.asarray(w, np.float32) for w in net["layers"]]
 
 
+LEVEL = "stock"     # the time-cluster MVA (approximation mva, trigger/device/approx.py): stock, fast, tf32 or bf16
+_LEVEL_MATMUL = {"fast": ("highest", F32), "tf32": ("default", F32), "bf16": ("default", jnp.bfloat16)}
+
+
+def evaluate_level(net, x, layers=None):
+    """The MVA at LEVEL (read at trace time): evaluate_stock, or for the approximation levels the layers as matmuls
+    (float32 sums; inputs at the level's precision) and the sigmoid by jnp.exp. `layers` as in evaluate_stock."""
+    if LEVEL == "stock":
+        return evaluate_stock(net, x, layers)
+    if LEVEL not in _LEVEL_MATMUL:
+        raise ValueError(f"mva.LEVEL must be stock, fast, tf32 or bf16, not {LEVEL!r}")
+    prec, dt = _LEVEL_MATMUL[LEVEL]
+    x = jnp.asarray(x).astype(F32)
+    if net["norm"]:
+        x = (x - jnp.asarray(net["offset"], F32)) * jnp.asarray(net["scale"], F32) - F32(1.0)
+    h = x
+    for w in (stock_layers(net) if layers is None else layers):
+        hb = jnp.concatenate([h, jnp.ones(h.shape[:-1] + (1,), F32)], axis=-1)
+        y = jnp.einsum("...i,...ij->...j", hb.astype(dt), jnp.asarray(w, F32).astype(dt), precision=prec,
+                       preferred_element_type=F32)
+        h = F32(1.0) / (F32(1.0) + jnp.exp(-y))
+    return h[..., 0]
+
+
 def evaluate_stock(net, x, layers=None):
     """MVATools::evalMVA on x [..., nvar] (float) -> [...] float32, under exact.strict. `layers` (optional) replaces
     the net's weight matrices by arrays of the same shapes (a per-row choice between two nets)."""

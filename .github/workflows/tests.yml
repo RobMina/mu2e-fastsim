@@ -30,16 +30,20 @@ name: tests
 # compiles all fall on one worker: calo moved off it when test_device_chain.py alone held one worker for 16 min, crv
 # when test_design_swap.py and test_design_below.py each held one for 10-13 min (a few module fixtures are then built
 # once per worker). The longest
-# suites, umbrella, crv and beam, are split by test file into two jobs each, "suite (<suite> 1/2)" and
-# "suite (<suite> 2/2)" (.github/ci_shard.py: every test file runs in exactly one shard, balanced by
-# .github/ci_shard_weights.json), each shard with its own compilation cache; the --runslow tier has its own weights.
-# In the --runslow tier beam is split so that its two heaviest device test files (test_tsdevice.py,
-# test_ptgt_chain_jax.py) do not share one runner (per PR they may: with both in one shard, a cold run peaked at 6.4 and
-# 6.6 GB of the 16 in the two shards), and its --runslow shards run two pytest workers (matrix "workers_slow"; four
-# elsewhere): with four, one beam shard of the --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped,
-# workers at 6.6/4.6/2.1/2.0 GB) and the runner was shut down. The pytest step logs the runner's memory once a minute
-# ("[mem]" lines), so a runner that is lost mid-run ("lost communication with the server") leaves its last memory
-# reading in the log.
+# suites, umbrella, crv and beam, are split by test file into three jobs each, "suite (<suite> K/3)"
+# (.github/ci_shard.py: every test file runs in exactly one shard, balanced by .github/ci_shard_weights.json), each
+# shard with its own compilation cache; the --runslow tier has its own weights. With two shards a cold-cache crv or
+# umbrella shard took 15-16 min.
+# In the --runslow tier beam's three heaviest device test files (test_ptgt_chain_jax.py, test_tsdevice.py,
+# test_cechain_jax.py) each get a runner of their own (the per-PR weights currently separate them too, but per PR two
+# may share one: with test_tsdevice.py and test_ptgt_chain_jax.py in one of two shards, a cold run peaked at 6.4 and
+# 6.6 GB of the 16), and its
+# --runslow shards run two pytest workers (matrix "workers_slow"; four elsewhere): with four, one beam shard of the
+# --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped, workers at 6.6/4.6/2.1/2.0 GB) and the runner
+# was shut down. With two shards and two workers, the shard holding test_tsdevice.py and test_cechain_jax.py peaked
+# at 13-14 GB and then filled the runner in both float tiers (15.7 GB used, 2.2-2.7 GB swapped, one worker at 11.5-11.8
+# GB). The pytest step logs the runner's memory once a minute ("[mem]" lines), so a runner that is lost mid-run ("lost
+# communication with the server", "received a shutdown signal") leaves its last memory reading in the log.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
@@ -106,14 +110,20 @@ jobs:
             dir: crv
             path: crv:core
             deps: '^(crv|core)(/|$)'
-            shard: 1/2
+            shard: 1/3
             cache: crv-s1
           - suite: crv
             dir: crv
             path: crv:core
             deps: '^(crv|core)(/|$)'
-            shard: 2/2
+            shard: 2/3
             cache: crv-s2
+          - suite: crv
+            dir: crv
+            path: crv:core
+            deps: '^(crv|core)(/|$)'
+            shard: 3/3
+            cache: crv-s3
           - suite: tracker
             dir: tracker
             path: tracker:core
@@ -122,28 +132,41 @@ jobs:
             dir: beam
             path: beam:core:calo           # beamfastsim.edepana draws calorimeter showers (calofastsim)
             deps: '^(beam|core|calo)(/|$)'
-            shard: 1/2
+            shard: 1/3           # three shards: one heavy device file per runner (see the header)
             cache: beam-s1
             workers_slow: 2      # --runslow: four workers filled the runner's 16 GB (see the header)
           - suite: beam
             dir: beam
             path: beam:core:calo
             deps: '^(beam|core|calo)(/|$)'
-            shard: 2/2
+            shard: 2/3
             cache: beam-s2
+            workers_slow: 2
+          - suite: beam
+            dir: beam
+            path: beam:core:calo
+            deps: '^(beam|core|calo)(/|$)'
+            shard: 3/3
+            cache: beam-s3
             workers_slow: 2
           - suite: umbrella
             dir: .
-            path: beam:core:tracker:crv:cosmic
+            path: beam:core:tracker:crv:cosmic:stopper
             deps: '.'
-            shard: 1/2           # test files split by .github/ci_shard.py; container/tests runs in shard 1
+            shard: 1/3           # test files split by .github/ci_shard.py; container/tests runs in shard 1
             cache: umbrella-s1
+          - suite: umbrella
+            dir: .
+            path: beam:core:tracker:crv:cosmic:stopper
+            deps: '.'
+            shard: 2/3
+            cache: umbrella-s2
           - suite: umbrella
             dir: .
             path: beam:core:tracker:crv:cosmic
             deps: '.'
-            shard: 2/2
-            cache: umbrella-s2
+            shard: 3/3
+            cache: umbrella-s3
           - suite: calo
             dir: calo
             path: calo:beam:core
@@ -152,10 +175,14 @@ jobs:
             dir: cosmic
             path: cosmic:core
             deps: '^(cosmic|core)(/|$)'
+          - suite: stopper
+            dir: stopper
+            path: stopper:tracker:core:calo:beam
+            deps: '^(stopper|tracker|core|calo|beam)(/|$)'
           - suite: mcp
             dir: fastsim-mcp
-            path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:.   # the approximation declarations of every package
-            deps: '^(fastsim-mcp|core|beam|calo|crv|cosmic|mixing|trigger)(/|$)|^docs/approximations\.md$'
+            path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:stopper:.   # the approximation declarations of every package
+            deps: '^(fastsim-mcp|core|beam|calo|crv|cosmic|stopper|mixing|trigger)(/|$)|^docs/approximations\.md$'
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"
@@ -267,7 +294,7 @@ jobs:
           esac
           python -m pytest -q -p no:cacheprovider -n $workers --dist $dist --durations=15 \
             --junitxml="$RUNNER_TEMP/junit/${{ env.CACHE }}.xml" -o junit_family=xunit1 ${{ steps.tier.outputs.args }} $tests
-          if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/2' }}" = 1/2 ]; then
+          if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/3' }}" = 1/3 ]; then
             python -m pytest -q -p no:cacheprovider container/tests
           fi
       - name: Test IDs and durations (junit XML; .github/ci_shard_weights.json is rebalanced from these)
@@ -341,7 +368,7 @@ jobs:
             deps: '^(beam|core|calo)(/|$)'
           - suite: umbrella
             dir: .
-            path: beam:core:tracker:crv:cosmic
+            path: beam:core:tracker:crv:cosmic:stopper
             deps: '.'
           - suite: calo
             dir: calo
@@ -351,10 +378,14 @@ jobs:
             dir: cosmic
             path: cosmic:core
             deps: '^(cosmic|core)(/|$)'
+          - suite: stopper
+            dir: stopper
+            path: stopper:tracker:core:calo:beam
+            deps: '^(stopper|tracker|core|calo|beam)(/|$)'
           - suite: mcp
             dir: fastsim-mcp
-            path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:.   # the approximation declarations of every package
-            deps: '^(fastsim-mcp|core|beam|calo|crv|cosmic|mixing|trigger)(/|$)|^docs/approximations\.md$'
+            path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:stopper:.   # the approximation declarations of every package
+            deps: '^(fastsim-mcp|core|beam|calo|crv|cosmic|stopper|mixing|trigger)(/|$)|^docs/approximations\.md$'
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"

@@ -45,7 +45,13 @@ event, so the float64 size is set by device memory on an 80 GB card). With sampl
 tracker_rows=sampled: no tracker transport, about 2-4 GB at 2,000,000 births) calls of SAMPLED_BIRTHS_PER_CALL
 (2,000,000) pay the slowest lanes' drain once per more births. The W3 and W4 bench rows without digis (one leg) are to
 time one call of BIRTHS_PER_CALL, or SAMPLED_BIRTHS_PER_CALL with sampled rows (`--events`); W4 rows with digis run
-pairs, PAIRS_PER_CALL.
+pairs, PAIRS_PER_CALL. With drawn digis (hit_library, approximation tracker_hits=library) run_batches uses calls of
+HIT_BIRTHS_PER_CALL (1,000,000). The W2 rows with the hit library are timed and scored at one call of
+HIT_BIRTHS_PER_CALL CE births (`--events 1000000`, both dtypes): the CE chain's drain, most of such a row's time, is
+paid once per 1,000,000 births. The random stream depends on the births per call (draws are keyed per call and lane).
+Within W2's criteria the distributions do not: the same 1,000,000 births in one call and in five calls of 200,000
+agree in both dtypes (CE-selected yield within 0.13 %, 1 sigma 0.12 %; p bias within 0.5 keV/c; core resolution
+within 0.5 %; digis per track within 0.1 %).
 """
 import json
 import time
@@ -783,16 +789,21 @@ HIT_BIRTHS_PER_CALL = {"float32": 1_000_000, "float64": 1_000_000}
 def run_batches(births, seed, *, positrons=None, batch=None, **chain_kw):
     """Generator-file births (births_from_starts; W3 DIO, W4 RPC) through run() in calls of `batch` births (default
     BIRTHS_PER_CALL for chain_kw's dtype, float64 as DeviceChain; PAIRS_PER_CALL with positrons;
-    SAMPLED_BIRTHS_PER_CALL with nrow_library, sampled rows). positrons (pair events): the positron births of the
-    same rows, cut at the same rows. Each call has its own seed, SeedSequence([seed, call]), so a call does not
-    repeat another's draws. Yields (first row of the call, run()'s dict) per call; the dicts are those of run(). The
-    sizes allow one call's device outputs at a time: copy what you keep to the host and drop each dict before taking
-    the next (a list of the dicts keeps every call's device outputs, its tracker records or its 2,000,000-lane
-    cechain result, on the device). The last call, of n % batch births, has a shape of its own and compiles once
-    more."""
+    SAMPLED_BIRTHS_PER_CALL with nrow_library, sampled rows; HIT_BIRTHS_PER_CALL with hit_library, drawn hits).
+    positrons (pair events): the positron births of the same rows, cut at the same rows; refused with nrow_library
+    or hit_library, which have no tracker steps for a positron leg. Each call has its own seed,
+    SeedSequence([seed, call]), so a call does not repeat another's draws. Yields (first row of the call, run()'s
+    dict) per call; the dicts are those of run(). The sizes allow one call's device outputs at a time: copy what you
+    keep to the host and drop each dict before taking the next (a list of the dicts keeps every call's device
+    outputs, its tracker records or its 2,000,000-lane cechain result, on the device). The last call, of n % batch
+    births, has a shape of its own and compiles once more."""
     n = len(births)
     if positrons is not None and len(positrons) != n:
         raise ValueError(f"run_batches: {n} births but {len(positrons)} positron births")
+    if positrons is not None and (chain_kw.get("nrow_library") is not None or chain_kw.get("hit_library") is not None):
+        raise ValueError("run_batches: nrow_library / hit_library have no tracker steps for a positron leg: pass the "
+                         "electron births only (with nrow_library, which makes no digis, the electron alone gives the "
+                         "same observables; with hit_library it is the approximation rpc_legs=electron)")
     dt = np.dtype(chain_kw.get("dtype", "float64")).name
     if batch is None:
         sizes = PAIRS_PER_CALL if positrons is not None else \

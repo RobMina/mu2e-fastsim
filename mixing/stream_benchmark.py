@@ -256,6 +256,12 @@ def main(argv=None):
     parser.add_argument("--sampling-receipt", choices=("full", "compact"), default="full",
                         help="device backend ROOT output only: sampling.npz with the per-donor arrays (full, default) "
                              "or without them (compact, as occupancy output: donors follow from counts and cursors)")
+    parser.add_argument("--premix-table", type=Path,
+                        help="device backend, capacity file with a premix block: the saved premixed pool "
+                             "(mixing.device_premix_table; loaded if it exists, else built and saved there)")
+    parser.add_argument("--premix-library", type=Path,
+                        help="device backend, premix signal \"library\": the saved signal library "
+                             "(mixing.device_premix_table; loaded if it exists, else built and saved there)")
     parser.add_argument("--device-pipeline", action="store_true",
                         help="device backend only: dispatch the next batch before writing the previous one")
     parser.add_argument("--device-pipeline-writers", type=int, default=1,

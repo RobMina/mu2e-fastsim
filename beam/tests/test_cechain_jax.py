@@ -233,21 +233,25 @@ def test_envelope_exit_through_the_end_face_is_the_recording_plane_crossing(dtyp
     assert a.env_ok is None
 
 
-@pytest.mark.pr_params("float64")   # the float32 case: slow
+# Per PR: the small case in float64 (256 lanes, enough for the 5 % late-exit bound, in one bucket, so two compiles, with
+# and without the record; a 6 m path limit, still past the plane 2.7 m downstream). The full case (600 lanes, buckets
+# 1024 down to 64: ten compiles; 30 m) took 190-600 s on a CI runner. The full case and float32 run nightly.
+@pytest.mark.pr_params("small-float64")
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_envelope_record_of_foil_births_leaves_the_transport_unchanged(dtype):
+@pytest.mark.parametrize("case", ["small", "full"])
+def test_envelope_record_of_foil_births_leaves_the_transport_unchanged(dtype, case):
     # electrons born in the foils, isotropic, 1 T: identical transport with and without the record; exits on the
     # envelope surface (radius or end faces), before the plane in time and energy; stopped electrons have none
     rng = np.random.default_rng(22)
     g = _geom(foil_z=tuple(5800.0 + 22.0 * np.arange(5)), ipa=(300.0, 0.5, 6000.0, 7000.0), ring=9.525)
-    n = 600
+    n, s_max, bucket = (256, 6000.0, 256) if case == "small" else (600, 30000.0, 64)
     k = rng.integers(0, 5, n)
     r = np.sqrt(rng.uniform(21.5 ** 2, 75.0 ** 2, n))
     ph = rng.uniform(0, 2 * np.pi, n)
     x = np.stack([AXIS + r * np.cos(ph), r * np.sin(ph), g.beam.foil_z[k] + rng.uniform(-0.05, 0.05, n)], axis=1)
     u = C.isotropic(rng, n)
     env = (76.0, 5800.0 - 1.0, 5800.0 + 88.0 + 1.0)
-    kw = dict(dtype=dtype, min_bucket=64)
+    kw = dict(dtype=dtype, min_bucket=bucket, s_max=s_max)
     a = CJ.transport(jax.random.PRNGKey(4), g, [0.0, 0.0, 1.0], x, u, C.P_CE_AL, 0.0, **kw)
     b = CJ.transport(jax.random.PRNGKey(4), g, [0.0, 0.0, 1.0], x, u, C.P_CE_AL, 0.0, envelope=env, **kw)
     for f in ("fate", "x", "u", "T", "t", "path", "nfoil", "nipa", "nvac", "nslab", "nstall"):
@@ -260,6 +264,7 @@ def test_envelope_record_of_foil_births_leaves_the_transport_unchanged(dtype):
                   np.where(b.env_side == 1, np.abs(b.env_x[:, 2] - env[2]), np.abs(b.env_x[:, 2] - env[1])))
     assert np.all(on[ok] < (1e-3 if dtype == np.float64 else 0.05))
     pl = (b.fate == C.PLANE) & b.env_ok
+    assert pl.any()    # the plane check below is not empty
     assert np.all(b.env_t[pl] <= b.t[pl] + 1e-3) and np.all(b.env_T[pl] >= b.T[pl] - 1e-3)
     with pytest.raises(ValueError, match="envelope"):
         CJ.transport(jax.random.PRNGKey(4), g, [0.0, 0.0, 1.0], x[:2], u[:2], C.P_CE_AL, 0.0, envelope=(1.0, 2.0, 1.0))

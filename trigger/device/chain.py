@@ -25,6 +25,7 @@ from .exact import strict
 HELIX_TYPES = ("RobustHelixFinder", "AgnosticHelixFinder", "CalHelixFinder")
 KSF_TYPES = ("LoopHelixFit", "KinKalSeedFit", "LoopHelixDeFit")
 PRECISIONS = ("float64", "float32")
+X64_MODES = ("all", "paths")  # float64 chain: x64 on (all) or off with float64 response draws in 32-bit words (paths)
 MPR_DRAW_BASE = 500           # response-draw keys of the mpr paths (the tpr/apr paths use 0, 1, ...)
 CPR_DRAW_BASE = 600           # response-draw keys of the cpr paths
 CPR_CLUSTERS = 32             # calo-cluster slots of the cpr time peaks (fixed, so the per-slot outputs keep one shape)
@@ -85,9 +86,13 @@ class Chain:
     def __init__(self, cfg, cond, tc_mva_path, response=None, path_names=None, salt=20261107, debug=False,
                  precision="float64", compact=False, pairs=True, mpr=False, cpr=False, deltafinder=False, tz=False,
                  apr_helix=False, tpr_helix=False, tc_calo=False, tc_calo_mva_path=None, kalfit=False,
-                 kf_geometry=None, kf_maps=None, tracker_live=None):
+                 kf_geometry=None, kf_maps=None, tracker_live=None, x64="all"):
         if precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}")
+        if x64 not in X64_MODES:
+            raise ValueError(f"x64 must be one of {X64_MODES}, not {x64!r}")
+        if x64 == "paths" and (precision != "float64" or kalfit or compact):
+            raise ValueError("x64='paths' is a float64 option of the one-call path without kalfit")
         if tz and not deltafinder:
             raise ValueError("tz: TZClusterFinder reads TrigFlagPH's flags, run it with deltafinder=True")
         if apr_helix and not tz:
@@ -101,9 +106,20 @@ class Chain:
         # float32: the device arrays in 32-bit, except the stock double steps of the hit and mpr ports, which trace
         # in float64 in both precisions (exact.strict). JAX's x64 flag is process-wide, so set it before any device
         # array is made.
-        jax.config.update("jax_enable_x64", precision == "float64")
-        if precision == "float32":   # full float32 matmuls: XLA's default runs them on TF32 tensor cores (Ampere+)
-            jax.config.update("jax_default_matmul_precision", "highest")
+        # x64="paths" (float64 only): the whole chain traced with x64 off, as the float32 chain, so the stages' float
+        # results are the float32 chain's (the exact.strict steps and the integer / boolean results agree; helix
+        # outputs differ at float32 rounding); the response layer draws as the float64 chain does, in 32-bit
+        # arithmetic: each float64 draw u < f as its threefry words against ceil(f 2^52) (paths.draw_words /
+        # below64), the time-cluster bin edges rounded up to float32 (paths.edges_up32). The helix cuts and the
+        # momentum bins read float32 stage values, so the decisions equal the float64 chain's only as measured (the
+        # development dumps: all equal), not by construction. JAX's flags are process-wide: one x64 mode per process.
+        # (jax.enable_x64 inside the trace mixes 32- and 64-bit PRNG types.)
+        self.x64 = x64
+        if x64 == "paths":
+            paths.check_draw_words()
+        jax.config.update("jax_enable_x64", precision == "float64" and x64 == "all")
+        if precision == "float32" or x64 == "paths":   # full float32 matmuls: XLA's default runs them on TF32 tensor
+            jax.config.update("jax_default_matmul_precision", "highest")   # cores (Ampere+)
         self.precision = precision
         self.cfg = cfg
         self.debug = debug
@@ -806,7 +822,7 @@ class Chain:
                     aux[name + ":hs_raw"] = ok
                     f = 1.0 if (binned or name in kf) else float(self.response.get(name, {}).get("hs", 1.0))
                     if f < 1.0:
-                        ok = ok & (paths.draw(ev, self.salt + 1000 + k) < f)
+                        ok = ok & self._below(ev, self.salt + 1000 + k, f)
                     aux[name + ":hs"] = ok
                 elif role == "ks" and name in kf:
                     aux[name + ":pre_ks"] = ok            # the KalSeedFilter result joins in _kf_finish
@@ -816,24 +832,24 @@ class Chain:
                     aux[name + ":ks_raw"] = ok
                     f = 1.0 if binned else float(self.response.get(name, {}).get("ks", 1.0))
                     if f < 1.0:
-                        ok = ok & (paths.draw(ev, self.salt + k) < f)
+                        ok = ok & self._below(ev, self.salt + k, f)
             aux[name + ":tcnsh"] = tc_nsh[p["tc"]]
-            fdt = jnp.float32 if self.precision == "float32" else jnp.float64
+            fdt = jnp.float32 if self.precision == "float32" or self.x64 == "paths" else jnp.float64
             hp = jnp.max(jnp.where(hx["ok"], hx["p"], 0.0), axis=1).astype(fdt) if hx is not None else None
             if hp is not None:
                 aux[name + ":help"] = hp
             if binned:
                 aux[name + ":raw"] = ok
-                fb = jnp.asarray(binned["f"], fdt)
-                edges = jnp.asarray(binned["edges"], fdt)
-                ib = jnp.clip(jnp.searchsorted(edges, tc_nsh[p["tc"]].astype(fdt), side="right") - 1, 0, fb.shape[-1] - 1)
+                nf = np.shape(binned["f"])
+                edges = self._edges(binned["edges"], fdt)
+                ib = jnp.clip(jnp.searchsorted(edges, tc_nsh[p["tc"]].astype(fdt), side="right") - 1, 0, nf[-1] - 1)
                 if "edges_p" in binned and hp is not None:   # 2D: helix momentum rows x time-cluster hits
-                    ep = jnp.asarray(binned["edges_p"], fdt)
-                    jp = jnp.clip(jnp.searchsorted(ep, hp, side="right") - 1, 0, fb.shape[0] - 1)
-                    fe = fb[jp, ib]
+                    ep = self._edges(binned["edges_p"], fdt)
+                    jp = jnp.clip(jnp.searchsorted(ep, hp, side="right") - 1, 0, nf[0] - 1)
+                    sel = (jp, ib)
                 else:
-                    fe = fb[ib]
-                ok = ok & (paths.draw(ev, self.salt + 2000 + k) < fe)
+                    sel = (ib,)
+                ok = ok & self._below(ev, self.salt + 2000 + k, binned["f"], sel)
             out[name] = ok
             if hs_mask is not None:
                 aux[name + ":hsmask"] = hs_mask
@@ -842,6 +858,22 @@ class Chain:
         if kfl is not None:
             diag["_kf_lanes"] = kfl
         return out, aux, diag
+
+    def _below(self, ev, salt, f, sel=None):
+        """paths.draw(ev, salt) < f, f a pass probability or (with sel, index arrays into it) a table of them. With
+        x64="paths" the float64 draw's comparison done exactly in 32-bit arithmetic (paths.below64)."""
+        if self.x64 == "paths":
+            hi, lo = paths.thresholds64(f)
+            if sel is not None:
+                hi, lo = jnp.asarray(hi)[sel], jnp.asarray(lo)[sel]
+            return paths.below64(*paths.draw_words(ev, salt), hi, lo)
+        fdt = jnp.float32 if self.precision == "float32" else jnp.float64
+        return paths.draw(ev, salt) < (f if sel is None else jnp.asarray(f, fdt)[sel])
+
+    def _edges(self, e, fdt):
+        """Bin edges for searchsorted(side="right"); x64="paths": float32 edges rounded up, so a float32 value is
+        past an edge exactly when it is past the float64 edge."""
+        return paths.edges_up32(e) if self.x64 == "paths" else jnp.asarray(e, fdt)
 
     @staticmethod
     def _to_device(batch):

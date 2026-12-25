@@ -14,8 +14,9 @@ def _crv_pdg(collections):
     """Pure JAX lexicographic (event, particle key) join with checked identities."""
     import jax.numpy as jnp
     from jax import lax
+    from .device_source import materialize
 
-    particles, crv = collections["particles"], collections["crv"]
+    particles, crv = materialize(collections["particles"]), collections["crv"]
     pkey, pvalid = particles["columns"]["key"], particles["mask"]
     invalid_event = jnp.iinfo(jnp.int64).max
     order = jnp.lexsort((pkey, jnp.where(pvalid, particles["event"], invalid_event)))
@@ -83,17 +84,29 @@ def combine(tracker, crv, timing, *, synthetic_inputs=False, output=None):
         import jax.numpy as jnp
         times = {name: value[batch["signal_indices"]] for name, value in assets["timing"].items()}
         times["event_mask"] = batch["event_mask"]
-        detector, reference_error = _crv_pdg(batch["collections"])
+        late_join = getattr(crv, "joins_truth", False)
+        if late_join:   # the CRV adapter joins the truth only where it uses it (device_premix truth_join "touched")
+            detector = {**batch["collections"]["crv"], "particles": batch["collections"]["particles"]}
+        else:
+            detector, reference_error = _crv_pdg(batch["collections"])
         td, te, tu = tracker.apply_with_usage(batch["collections"]["tracker"], times, assets["tracker"], tracker_key)
         cd, ce, cu = crv.apply_with_usage(detector, times, assets["crv"], crv_key)
+        if late_join:
+            ce = dict(ce)
+            reference_error = ce.pop("truth_pdg")
         output_errors, output_usage = {}, {}
         if output.get("tracker_rows") is not None:
             names = ("ev", "mask", "sid", "pmp", "adc", "tdc", "tot")
             rows, over, used = compact_rows({name: td[name] for name in names}, output["tracker_rows"])
             td = {**td, **rows}
             output_errors["output/tracker_rows"], output_usage["output/tracker_rows"] = over, used
+        # ADC samples cross to the host as uint16 (the tracker clips them to [0, maxADC], 12 bits) and are widened to
+        # the file's uint32 by the writer (device_backend._write): the same values, half the transfer; a value out
+        # of the uint16 range on a valid row rejects the batch
+        adc = td["adc"]
+        output_errors["output/tracker_adc_range"] = jnp.any(td["mask"][:, None] & ((adc < 0) | (adc > 65535)))
         trk_columns = {"ev": td["ev"], "mask": td["mask"], "sid": td["sid"].astype(jnp.uint32),
-                       "pmp": td["pmp"].astype(jnp.uint32), "adc": td["adc"].astype(jnp.uint32),
+                       "pmp": td["pmp"].astype(jnp.uint32), "adc": adc.astype(jnp.uint16),
                        "nadc": jnp.full(td["sid"].shape, td["adc"].shape[1], jnp.uint32),
                        "flags": jnp.zeros(td["sid"].shape, jnp.uint32)}
         for name in ("tdc", "tot"):

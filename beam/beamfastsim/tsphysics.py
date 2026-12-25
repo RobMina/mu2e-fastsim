@@ -7,7 +7,9 @@ limits. No pion nuclear interactions, capture, radiative losses or spin tracking
 are modelled. Mass-substituted core muon ionisation is only an approximation for
 spin-zero pions (the spin-zero corrections are missing).
 """
-from mu2efastsim import decays, eloss, transport
+import numpy as np
+
+from mu2efastsim import decays, eloss, muon_corrections as MUC, transport
 
 MPI = 139.57039
 MMU = eloss.MMU
@@ -88,6 +90,13 @@ def material_step(rng, mat, pvec, pdg, length_mm, thickness_x0_before=0):
     displacement or Rutherford tails). Add length_mm * fraction / X0 to the
     thickness history externally; X0 = eloss.radiation_length_mm(mat). These
     approximations do not describe pion nuclear interactions or capture.
+    Muons (|pdg| 13) take the G4MuBetheBlochModel corrections with their charge (muon_corrections.ON); pions keep
+    the plain Bethe loss.
     """
+    if not MUC.flag():
+        return transport.material_step(rng, mat, pvec, mass_mev(pdg), length_mm, thickness_x0_before,
+                                       tk_stop=TK_STOP_MEV, tcut=_TCUT_MEV)
+    pdg = np.asarray(pdg)
     return transport.material_step(rng, mat, pvec, mass_mev(pdg), length_mm, thickness_x0_before,
-                                   tk_stop=TK_STOP_MEV, tcut=_TCUT_MEV)
+                                   tk_stop=TK_STOP_MEV, tcut=_TCUT_MEV, corrections=np.abs(pdg) == 13,
+                                   charge=-np.sign(pdg).astype(float))

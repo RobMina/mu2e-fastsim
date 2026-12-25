@@ -317,6 +317,84 @@ def test_trigger_tiered_pass_gives_the_per_file_results(monkeypatch):
         bench._blocks()
 
 
+def test_trigger_early_reject_and_block_fetch(monkeypatch):
+    """Approximation early_reject: events with fewer StrawDigis than the bound get every result zero (decisions
+    false), the tiered blocks whose events are all below it are not run, the others give the same results;
+    reject_bound: exact = the smallest time-cluster MinNHits, a digi count at least that, refused for other path
+    families. TRIGGER_DEVICE_FETCH=block gives the same results as all."""
+    from trigger.device import approx, bench, run, timecluster
+    monkeypatch.setattr(bench, "_WARM", set())
+    monkeypatch.setattr(bench, "_STEPPED", [False])
+    monkeypatch.setattr(bench, "_warmup", lambda ch, blocks: None)
+    rng = np.random.default_rng(9)
+    files = []
+    for f, n in enumerate((300, 80)):
+        sizes = np.concatenate([rng.integers(1, 30, n - 40), rng.integers(30, 300, 40)])
+        keys = [(1, f, 1000 * f + i) for i in range(n)]
+        ev = {k: [rng.integers(0, 50, m) for m in sizes] for k in run.DIG}
+        ev["pbt"], ev["spill"] = np.zeros(n), np.zeros(n, np.int64)
+        files.append((keys, ev, sizes))
+
+    class Fake:
+        plan = {"tpr_a": {"family": "tpr", "tc": "TC1"}, "apr_b": {"family": "apr", "tc": "TC2"},
+                "apr_off": {"family": "disabled"}}
+        mods = {"TC1": {"MinNHits": 12}, "TC2": {"MinNHits": 9}}
+        tc_calo, tz_s, cpr_tp, mprs, stc, lumi = False, {}, {}, {}, {}, False
+        runs = []
+
+        def _tc_labels(self):
+            return ["TC1", "TC2"]
+
+        def decide_packed(self, b):
+            self.runs.append(b["valid"].shape)
+            nh = b["valid"].sum(axis=1)
+            return b["valid"].shape, [np.where(b["valid_event"], nh * 100000 + b["event"], -1), b["event"] % 3 == 0]
+
+        def unpack(self, key, arrays):
+            return {"p": arrays[0]}, {"a:tc": arrays[1]}
+
+        def finish(self, dec, aux, n_events):
+            return {"p": dec["p"][:n_events], "count": np.cumsum(aux["a:tc"][:n_events])}
+
+    monkeypatch.setattr(timecluster, "settings", lambda m: {"minnhits": m["MinNHits"]})
+    monkeypatch.setenv("TRIGGER_DEVICE_HITBUDGET", str(1 << 12))
+    monkeypatch.setenv("TRIGGER_DEVICE_EMAX", "128")
+    tiered = bench._tiered([(k, e) for k, e, _ in files], 16)
+    assert [len(c) for c in tiered.counts] == [nb for nb, _, _ in tiered]
+    ch = Fake()
+    assert bench.reject_bound(ch) == 0
+    ref = bench.step((ch, [tiered]))
+    nref = len(ch.runs)
+    monkeypatch.setattr(approx, "EARLY_REJECT", "off")
+    for level, bound in (("exact", 9), ("16", 16), ("64", 64)):
+        ch.runs.clear()
+        got = bench.step((ch, [tiered]), early_reject=level)      # a bench-only level: it may change between steps
+        assert approx.EARLY_REJECT == level and bench.reject_bound(ch) == bound
+        skipped = sum(int(c.max()) < bound for c in tiered.counts[:-1])
+        assert len(ch.runs) == nref - skipped and (level == "exact" or skipped > 0), (level, skipped)
+        for (keys, _, sizes), r, g in zip(files, ref, got):
+            low = sizes < bound
+            np.testing.assert_array_equal(g["p"], np.where(low, 0, r["p"]))
+            tc = np.array([k[2] % 3 == 0 for k in keys]) & ~low
+            np.testing.assert_array_equal(g["count"], np.cumsum(tc))
+    with pytest.raises(ValueError, match="tiered"):
+        bench.step((ch, [[(nb, b, rows) for rows, nb, b in run.sorted_batches(*files[0][:2], 8, hmin=16)]]),
+                   early_reject="exact")
+    other = Fake()
+    other.plan = {**Fake.plan, "cst_c": {"family": "cst"}}
+    with pytest.raises(ValueError, match="tpr / apr"):
+        bench.reject_bound(other)
+    monkeypatch.setenv("TRIGGER_DEVICE_FETCH", "block")
+    blk = bench.step((ch, [tiered]))                             # early_reject back to off
+    assert approx.EARLY_REJECT == "off"
+    for r, g in zip(ref, blk):
+        for k in r:
+            np.testing.assert_array_equal(g[k], r[k])
+    monkeypatch.setenv("TRIGGER_DEVICE_FETCH", "some")
+    with pytest.raises(ValueError, match="FETCH"):
+        bench.step((ch, [tiered]))
+
+
 def test_trigger_sorted_batches_cover_every_event_once(monkeypatch):
     from trigger.device import run
     sizes = [5, 0, 70, 3, 3, 129, 1]
@@ -471,3 +549,67 @@ def test_trigger_bench_cpu_defaults(monkeypatch):
     assert bench._cpu() == {"batch": 16, "hmin": 32, "compact": True}
     monkeypatch.setattr(run, "on_cpu", lambda: False)
     assert bench._cpu() == {}
+
+
+def test_trigger_x64_level_is_recorded_and_must_match_the_chain(monkeypatch, capsys):
+    """Approximation x64: approx.X64 set by its level; the bench refuses a step whose x64 level differs from the mode
+    the chain was built with (TRIGGER_DEVICE_X64), either way round, so the report records the level the chain runs;
+    run decide passes the level to the chain on the one-call path and refuses it in float32, with --kalfit or with
+    --compact."""
+    pytest.importorskip("jax")
+    from trigger.device import approx, bench, chain as chainmod, helix, mva, run, timecluster as TC
+    for mod, names in ((TC, ("MEDIAN", "F64", "NCAND", "NPEAK", "NTC", "LOOPS", "SUMS")), (helix, ("F64",)),
+                       (mva, ("LEVEL",)), (approx, ("EARLY_REJECT",))):
+        for name in names:                           # the levels the steps and decide set: restored afterwards
+            monkeypatch.setattr(mod, name, getattr(mod, name))
+    monkeypatch.setattr(approx, "X64", "all")
+    monkeypatch.setattr(bench, "_WARM", set())
+    monkeypatch.setattr(bench, "_STEPPED", [False])
+    monkeypatch.setattr(bench, "_warmup", lambda ch, blocks: None)
+    with pytest.raises(ValueError):
+        approx.check({"x64": "half"})
+    approx.apply(x64="paths")
+    assert approx.X64 == "paths" and approx.current()["x64"] == "paths"
+    approx.apply(x64="all")
+
+    class Built:
+        def __init__(self, mode):
+            self.x64 = mode
+    with pytest.raises(ValueError, match="TRIGGER_DEVICE_X64=paths"):
+        bench.step((Built("all"), []), x64="paths")        # the level without the variable
+    monkeypatch.setattr(approx, "X64", "all")
+    with pytest.raises(ValueError, match="x64=all"):
+        bench.step((Built("paths"), []))                  # the variable without the level
+    monkeypatch.setattr(approx, "X64", "all")
+    assert bench.step((Built("paths"), []), x64="paths") == []
+    monkeypatch.setattr(approx, "X64", "all")
+    monkeypatch.setattr(bench, "_STEPPED", [False])
+    assert bench.step((Built("all"), [])) == []
+
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake(*a, **k):
+        seen.update(k)
+        raise Stop
+    monkeypatch.setattr(chainmod, "Chain", fake)
+    monkeypatch.setattr(run.menu, "parse_fcl", lambda text: {})
+    monkeypatch.setattr(run, "conditions", lambda *a: None)
+    monkeypatch.setattr(run, "load_response", lambda r: None)
+    monkeypatch.setattr(run, "Path", lambda p: type("P", (), {"read_text": lambda self: ""})())
+    monkeypatch.setattr(run, "on_cpu", lambda: True)
+    argv = ["decide", "--dump", "d.root", "--menu", "m", "--tc-mva", "t", "--output", "o.json"]
+    with pytest.raises(Stop):
+        run.main(argv + ["--approx", "x64=paths"])
+    assert seen["x64"] == "paths" and seen["compact"] is False
+    capsys.readouterr()
+    for bad in (["--precision", "float32"], ["--kalfit"], ["--compact"]):
+        with pytest.raises(SystemExit):
+            run.main(argv + ["--approx", "x64=paths"] + bad)
+        assert "x64=paths is a float64 option" in capsys.readouterr().err, bad
+    seen.clear()
+    with pytest.raises(Stop):
+        run.main(argv)
+    assert seen["x64"] == "all" and seen["compact"] is True
