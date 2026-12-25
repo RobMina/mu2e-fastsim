@@ -291,3 +291,9 @@ def test_plane_margin_widens_to_hold_the_stopper_and_refuses_one_below_the_straw
     assert S.plane_margin(s, far, 0.0) == pytest.approx(max(S.trk_steps.FOOTPRINT_MARGIN, 5000.0 - lo[0] + 1.0))
     with pytest.raises(ValueError, match="below the straws"):
         S.plane_margin(s, (np.array([-1e4, lo[1] + 10.0, -1e4]), np.array([1e4, 1e4, 1e4])), 1000.0)
+
+
+def test_the_declared_pad_is_the_default():
+    """The stopper_preselect_pad approximation names the pad the code uses by default."""
+    from stopperfastsim.approximations import W11
+    assert S.PAD_MM == 3000.0 and f"(default {S.PAD_MM:.0f} mm, --pad)" in W11.fixed["stopper_preselect_pad"]
