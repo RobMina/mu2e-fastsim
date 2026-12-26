@@ -14,9 +14,13 @@ the Settings and the physics knobs of tsdevice) is pinned in its manifest, and :
 (:class:`LibraryMismatch`).
 
 Keys. Cells are species (pi-, mu-, pi+, mu+; the groups, :data:`PDGS`) x entrance |p| bin (:data:`NP` log-spaced
-bins over the training range). Within a cell the distance is taken in the keys :data:`KEYS`: cos(theta) of the
-direction about +z (the window key, in its own units), and the entrance x, y, u_x, u_y and |p|, each scaled so that
-:data:`SPREAD_STEP` of its per-species spread in the training starts counts as :data:`COS_SCALE` in cos(theta). There
+bins between the :data:`P_TAIL` and 1 - :data:`P_TAIL` quantiles of the training |p|; the rows beyond fall in the end
+bins, so a few near-zero training momenta do not stretch the bins over a range without donors). Within a cell the
+distance is taken in the keys :data:`KEYS`: cos(theta) of the direction about +z (the window key, in its own units),
+and the entrance x, y, u_x, u_y and |p|, each scaled so that :data:`SPREAD_STEP` of its per-species spread in the
+training starts counts as :data:`COS_SCALE` in cos(theta), the |p| step divided by the build's ``p_weight``
+(:data:`P_WEIGHT`; above 1 the |p| match is tighter: the |p| change is transferred additively, and the fate of a
+low-|p| query, which ranges out or not, depends steeply on |p|). There
 is no azimuth fold: the TS bends in x and is not symmetric about any axis, so the entrance position and direction are
 keys and every donor outcome is used in the global frame.
 
@@ -69,7 +73,7 @@ call size.
 CLI (training records with the TSDEV_* chain, then the library; or the two steps in two jobs):
   python -m beamfastsim.tslib build --reference DEV.npz --n N --frac F --seed S --out LIB.npz [--dtype ...]
   python -m beamfastsim.tslib records --reference DEV.npz --n N --frac F --seed S --out REC.npz [--dtype ...]
-  python -m beamfastsim.tslib build --records REC.npz [REC2.npz ...] --out LIB.npz
+  python -m beamfastsim.tslib build --records REC.npz [REC2.npz ...] --out LIB.npz [--p-weight W] [--p-tail Q]
 Bench entry: ``beamfastsim.tslib:bench_chain`` with ``--prepare beamfastsim.tslib:bench_prepare`` and
 ``--approx ts_transport_library=library``, the library from TSLIB_PATH. Mu2e frame, mm, ns, MeV.
 """
@@ -106,6 +110,8 @@ SPREAD_STEP = 0.1               # one scale step of a fine key: this fraction of
 KEYS = ("cos", "x", "y", "ux", "uy", "p")
 W = KEYS.index("cos")           # the window key
 NP = 16                         # log-spaced entrance |p| bins (at most)
+P_TAIL = 1e-4                   # the |p| bins span the training |p| between this quantile and 1 - it (build time)
+P_WEIGHT = 1.0                  # weight of the |p| key: its scale step is SPREAD_STEP of its spread / this (build time)
 FINE_KEYS = ("x", "y", "ux", "uy")      # binned within a coarse cell into the fine cells
 NF = 4                          # equal-population bins per fine key and species (build time; NF**4 fine cells)
 FINE_MIN = K                    # a query's fine cell serves it when it holds at least this many donors
@@ -181,20 +187,23 @@ def spreads(x, p, pdg):
     return _spreads_of(k, species(np, np.asarray(pdg)))
 
 
-def _scales(spread):
-    """Key scales [4, 6]: cos(theta) in its own units (:data:`COS_SCALE`), the fine keys :data:`SPREAD_STEP` times
-    their spread (one natural unit times SPREAD_STEP for a key without spread)."""
+def _scales(spread, p_weight=P_WEIGHT):
+    """Key scales [4, 6]: cos(theta) in its own units (:data:`COS_SCALE`), the other keys :data:`SPREAD_STEP` times
+    their spread (one natural unit times SPREAD_STEP for a key without spread), the |p| one divided by p_weight."""
     sc = SPREAD_STEP * np.where(spread > 0, spread, 1.0)
     sc[:, W] = COS_SCALE
+    sc[:, KEYS.index("p")] /= p_weight
     return sc
 
 
-def _log_edges(v, nb):
-    """At most nb log-spaced bins over the positive range of v (outer edges at -/+1e30)."""
+def _log_edges(v, nb, tail=P_TAIL):
+    """At most nb log-spaced bins between the ``tail`` and 1 - ``tail`` quantiles of the positive values of v (tail
+    0: their whole range); the outer edges at -/+1e30, so the values beyond fall in the end bins."""
     v = v[np.isfinite(v) & (v > 0)]
-    if len(v) == 0 or not v.max() > v.min():
+    lo, hi = (np.quantile(v, [tail, 1.0 - tail]) if len(v) else (0.0, 0.0))
+    if not hi > lo:
         return np.array([-1e30, 1e30])
-    e = np.geomspace(v.min(), v.max(), nb + 1)
+    e = np.geomspace(lo, hi, nb + 1)
     e[0], e[-1] = -1e30, 1e30
     return e
 
@@ -331,20 +340,24 @@ def _table(group, fine, n_coarse, n_groups, skeys, outputs):
     return out
 
 
-def build(records, identity, storage=np.float32, train_dtype="unrecorded", nf=NF, window_cap=WINDOW_CAP):
+def build(records, identity, storage=np.float32, train_dtype="unrecorded", nf=NF, window_cap=WINDOW_CAP,
+          p_weight=P_WEIGHT, p_tail=P_TAIL):
     """The library from training records (:func:`record`, concatenated or a list) of the chain whose identity is
     ``identity`` (:func:`ts_identity`, or a tag). Floats stored as ``storage`` (float32: about 1e-4 mm of rounding at
     TS coordinates). train_dtype: the training chain's precision, recorded. nf: fine bins per fine key; window_cap:
-    the default candidate cap (:func:`to_device` can lower or raise it up to the full window)."""
+    the default candidate cap (:func:`to_device` can lower or raise it up to the full window). p_weight: weight of
+    the |p| key (:data:`P_WEIGHT`); p_tail: the tail quantile of the |p| bins (:data:`P_TAIL`). Both are stored."""
     if int(nf) < 1 or int(window_cap) < K:
         raise ValueError(f"tslib.build: nf must be >= 1 (got {nf}) and window_cap >= K = {K} (got {window_cap})")
+    if not float(p_weight) > 0 or not 0 <= float(p_tail) < 0.5:
+        raise ValueError(f"tslib.build: p_weight must be > 0 (got {p_weight}) and p_tail in [0, 0.5) (got {p_tail})")
     rec = concat(records) if isinstance(records, (list, tuple)) else records
     st = np.dtype(storage)
     sp = rec["species"].astype(np.int64)
     k, u0, pm0 = keys(np, np.asarray(rec["x0"], float), np.asarray(rec["p0"], float))
     spread = _spreads_of(k, sp)
-    scales = _scales(spread)
-    e = _log_edges(pm0, NP)
+    scales = _scales(spread, float(p_weight))
+    e = _log_edges(pm0, NP, float(p_tail))
     nb = len(e) - 1
     group = sp * nb + _bins(e, pm0)
     inner = fine_edges(k, sp, nf)
@@ -365,6 +378,7 @@ def build(records, identity, storage=np.float32, train_dtype="unrecorded", nf=NF
     tab["window_full"] = tab["window"]
     tab["window"] = np.int64(min(int(tab["window"]), int(window_cap)))
     tab.update(schema=np.int64(SCHEMA), p_edges=e, spread=spread, scales=scales, fine_inner=inner,
+               p_weight=np.float64(p_weight), p_tail=np.float64(p_tail),
                z_lo=np.float64(z0.min() if len(z0) else 0.0), z_hi=np.float64(z0.max() if len(z0) else 0.0),
                pdgs=np.asarray(PDGS, np.int64), identity=np.array(str(identity)),
                train_dtype=np.array(str(train_dtype)))
@@ -427,7 +441,7 @@ def manifest(tab, **provenance):
                           "cos(theta), not in the whole coarse cell", tested=False)],
         geometry=dict(tag="TS GDML, field maps and TS Settings (tslib.ts_identity)", hash=str(tab["identity"])),
         config_hash=LH.digest(dict(K=K, max_distance=MAX_DISTANCE, cos_scale=COS_SCALE, spread_step=SPREAD_STEP,
-                                   keys=KEYS, np=NP, z_tol=Z_TOL, draw="nearest_centered",
+                                   keys=KEYS, np=NP, z_tol=Z_TOL, draw="nearest_centered", **_p_config(tab),
                                    fine_keys=FINE_KEYS, nf=int(np.asarray(tab["fine_inner"]).shape[2]) + 1,
                                    fine_min=FINE_MIN, window_cap=int(tab["window"]), pitch="sine_ratio",
                                    entrylib_pitch=dict(perp_min=EL.PERP_MIN, s_cap=EL.S_CAP), schema=SCHEMA)))
@@ -443,6 +457,12 @@ def manifest(tab, **provenance):
             unrecorded.setdefault(k, why)
     fields["unrecorded"] = unrecorded
     return fields
+
+
+def _p_config(tab):
+    """The |p| build constants of a library: its p_weight and p_tail (a library built before they were stored:
+    weight 1 and the whole |p| range, as it was built)."""
+    return dict(p_weight=float(tab.get("p_weight", 1.0)), p_tail=float(tab.get("p_tail", 0.0)))
 
 
 def save(path, tab, **provenance):
@@ -868,7 +888,14 @@ def main(argv=None):
             s.add_argument("--nf", type=int, default=NF, help="fine bins per fine key (default %(default)s)")
             s.add_argument("--window-cap", type=int, default=WINDOW_CAP,
                            help="candidate donors per draw, at most (default %(default)s)")
+            s.add_argument("--p-weight", type=float, default=P_WEIGHT,
+                           help="weight of the |p| key, > 0 (default %(default)s; above 1: a tighter |p| match)")
+            s.add_argument("--p-tail", type=float, default=P_TAIL,
+                           help="the |p| bins span the training |p| between this quantile and 1 - it, in [0, 0.5) "
+                                "(default %(default)s)")
     a = ap.parse_args(argv)
+    if a.command == "build" and not (a.p_weight > 0 and 0 <= a.p_tail < 0.5):
+        ap.error(f"--p-weight must be > 0 (got {a.p_weight}) and --p-tail in [0, 0.5) (got {a.p_tail})")
     from_records = a.command == "build" and a.records
     if not from_records and (not a.reference or a.n is None or a.frac is None):
         ap.error("give --reference, --n and --frac" + (" (or --records)" if a.command == "build" else ""))
@@ -898,7 +925,7 @@ def main(argv=None):
         metas = [meta]
     m0 = metas[0]
     tab = build(rec, m0["identity"], storage=np.dtype(a.storage), train_dtype=m0["dtype"], nf=a.nf,
-                window_cap=a.window_cap)
+                window_cap=a.window_cap, p_weight=a.p_weight, p_tail=a.p_tail)
     provenance = dict(
         seeds={f"records{i}": dict(jitter=[m["seed"], 1], transport=m["seed"]) for i, m in enumerate(metas)},
         source=dict(samples=[dict(dataset=ref, selection=f"{m['n']} jittered starts (frac {m['frac']})",
@@ -909,7 +936,8 @@ def main(argv=None):
     save(a.out, tab, **provenance)
     print(json.dumps(dict(identity=m0["identity"], records=len(rec["fate"]), entering=int(np.sum(tab["enter"])),
                           window=int(tab["window"]), window_full=int(tab["window_full"]), nf=a.nf,
-                          p_bins=len(tab["p_edges"]) - 1, **fine_occupancy(tab), out=Path(a.out).name), indent=1))
+                          p_bins=len(tab["p_edges"]) - 1, p_weight=a.p_weight, p_tail=a.p_tail,
+                          **fine_occupancy(tab), out=Path(a.out).name), indent=1))
 
 
 if __name__ == "__main__":
