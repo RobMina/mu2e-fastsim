@@ -131,6 +131,45 @@ def test_stop_points_keys_charge_and_stop_time(monkeypatch):
     tin = 300.0 - 1.0                                                 # plane -> the 1 mm-padded stack top
     np.testing.assert_allclose(stops.t.to_numpy() - stops.t0.to_numpy(),
                                above + (tin + seen["dist"]) / (beta * S.C_MM_NS), rtol=1e-9, atol=1e-6)
+    np.testing.assert_array_equal(stops.pre_pad_mm, 0.0)               # every generated line goes through the box
+
+
+def test_pre_pad_mm_is_each_stops_own_muons_for_its_own_stopper(monkeypatch):
+    """Two stoppers 5000 mm apart in z, one shared S1: each muon's generated line passes 0-450 mm beside one of them
+    in x and the stubbed world carries it onto that stopper. Each stop's pre_pad_mm is its own muon's distance from
+    its own stopper, not another row's or the other stopper's."""
+    sa, sb = T.toy(G.Pose(centre=(0.0, 0.0, 0.0))), T.toy(G.Pose(centre=(0.0, 0.0, 5000.0)))
+    n = 400
+    i = np.arange(n)
+    y_plane = 0.5 * sa.height + 300.0
+    p0 = _p_for_range(materials.get(G.AL6061), 60.0)
+    off = 150.0 * ((i // 2) % 4)                                   # all four offsets at each stopper
+    off[i % 10 == 9] = 3000.0                                       # and muons no stopper pre-selects, so the S1
+    zc = np.where(i % 2 == 0, 0.0, 5000.0) + T.PLATE_W              # subset is not all the muons
+    gen = pd.DataFrame({"run": 1400, "subrun": 1, "event": i // 2 + 1, "idx": i % 2, "pdg": 13,
+                        "x": sa.global_bbox(0.0)[1][0] + off, "y": y_plane + 5000.0, "z": zc,
+                        "px": 0.0, "py": -p0, "pz": 0.0, "t": 10.0 + i})
+    far = int((off > 1000).sum())
+
+    def to_plane(sub, geom, rng, world, **kw):
+        k = len(sub)
+        j = (sub.t.to_numpy() - 10.0).astype(int)
+        to_plane.last_history = {"t_world": np.full(k, np.nan)}
+        return (sub.copy(), np.c_[np.zeros(k), np.full(k, y_plane), zc[j]], np.tile([0.0, -1.0, 0.0], (k, 1)),
+                np.full(k, p0), np.full(k, 5000.0), np.ones(k, bool))
+
+    monkeypatch.setattr(S.trk_steps, "to_plane", to_plane)
+    monkeypatch.setattr(S.trk_steps, "plane_y", lambda geom: y_plane)
+    monkeypatch.setattr(S, "straw_box", lambda geom: (np.full(3, -1e9), np.full(3, 1e9)))
+    ps = S.to_plane_states(gen, [sa, sb], None, None, np.random.default_rng(4))
+    assert far and len(ps["mu"]) == n - far                         # the far muons are left out of S1
+    assert ps["preselected"] == [int(((i % 2 == k) & (off < 1000)).sum()) for k in (0, 1)]
+    for k, stack in enumerate((sa, sb)):
+        stops, _ = S.stops_in(ps, k, stack, np.random.default_rng(5 + k))
+        mu = (stops.t0.to_numpy() - 10.0).astype(int)               # the muon each stop came from
+        assert len(stops) > 0.35 * n and (mu % 2 == k).all() and len(set(off[mu])) == 4 and (off[mu] < 1000).all()
+        assert (stops.pre_pad_mm.to_numpy() >= off[mu]).all()
+        np.testing.assert_allclose(stops.pre_pad_mm, off[mu], atol=0.11)   # line_pad: within tol above
 
 
 def test_run_batch_numbers_events_from_first_event(monkeypatch):
@@ -177,6 +216,27 @@ def test_preselect_and_ray_box():
     t0, t1 = S.ray_box(np.array([[0.0, 5.0, 0.0]]), np.array([[0.0, -1.0, 0.0]]), np.array([-1.0, -1, -1]),
                        np.array([1.0, 1, 1]))
     assert t0[0] == pytest.approx(4.0) and t1[0] == pytest.approx(6.0)
+
+
+def test_line_pad_is_the_smallest_pad_preselect_keeps():
+    """Vertical lines: through the box (0), 500 mm beside it in x (500), upward (inf); an oblique line crossing the
+    box's top plane 300 mm beyond its edge in x (171.4); preselect at that pad keeps each and 1 mm less drops it."""
+    s = T.toy(G.Pose(centre=(-3904.0, 0.0, 22400.0)))
+    lo, hi = s.global_bbox(0.0)
+    c = 0.5 * (lo + hi)
+    u = np.array([0.6, -0.8, 0.0])                       # oblique, through (hi_x + 300, hi_y) moving +x and down
+    o4 = np.array([hi[0] + 300.0, hi[1], c[2]]) - 4000.0 * u
+    mu = pd.DataFrame({"x": [c[0], hi[0] + 500.0, c[0], o4[0]], "y": [5000.0, 5000.0, 5000.0, o4[1]],
+                       "z": [c[2], c[2], c[2], c[2]], "px": [0.0, 0.0, 0.0, 600.0],
+                       "py": [-1000.0, -1000.0, 1000.0, -800.0], "pz": [0.0, 0.0, 0.0, 0.0]})
+    pad = S.line_pad(mu, s)
+    assert pad[0] == 0.0 and pad[1] == pytest.approx(500.0, abs=0.1) and np.isinf(pad[2])
+    # the widened box's top (y = hi + pad) meets the line at x = hi + 300 - 0.75 pad: inside when pad >= 300 / 1.75
+    assert pad[3] == pytest.approx(300.0 / 1.75, abs=0.1)
+    for k in (0, 1, 3):
+        assert S.preselect(mu.iloc[[k]], s, pad=pad[k] + 0.2)[0]
+        if pad[k] > 1.0:
+            assert not S.preselect(mu.iloc[[k]], s, pad=pad[k] - 1.0)[0]
 
 
 GDML = os.path.join(os.environ.get("M2FS_DATA", ""), "crv_fastsim/geometry/mu2e_extracted_v04.gdml")
