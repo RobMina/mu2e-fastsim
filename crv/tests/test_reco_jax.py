@@ -352,6 +352,41 @@ def test_bounded_scan_matches_dense():
             np.testing.assert_array_equal(bounded[k][found], v[found], err_msg=k)
 
 
+def test_coinc_cpu_groups_per_call_give_the_same_clusters(monkeypatch):
+    """CPU_GROUPS_PER_CALL caps each tier's groups per kernel call on a CPU backend: the same clusters and cluster
+    properties as the uncapped tiers, with calls split into several (cap 16 on tiers of 256 / 64), quiet events and
+    showers, uniform and per-sector cuts; the cap applies on a CPU only and None turns it off."""
+    import dataclasses
+    from crvfastsim.reco import coinc as C
+    from crvfastsim.reco import coinc_jax as CJ
+    from crvfastsim.reco import synth
+    from crvfastsim.reco.cli import _coinc_geom
+    G = _coinc_geom()
+    status = np.zeros(4 * len(G.sector), np.int64)
+    cuts = dict(C.EXTRACTED_V04)
+    cuts["M2"] = dataclasses.replace(cuts["M2"], max_slope_diff=1.0)
+    tiers = ((16, 6, 256), (64, 12, 64))
+    monkeypatch.setattr(CJ.jax, "default_backend", lambda: "cpu")
+    monkeypatch.setattr(CJ, "CPU_GROUPS_PER_CALL", 16)
+    assert CJ.backend_tiers(tiers) == ((16, 6, 16), (64, 12, 16))
+    for shower in (0.0, 0.2):
+        P = synth.coinc_events(200, G, seed=13, shower_frac=shower, shower_mean=60)
+        cols = [P[k] for k in ("ev", "idx", "bar", "sipm", "time", "pe", "seq")]
+        for cfg in (C.FinderConfig(), C.FinderConfig(cuts=cuts)):
+            out = {}
+            for cap in (None, 16):
+                monkeypatch.setattr(CJ, "CPU_GROUPS_PER_CALL", cap)
+                out[cap] = CJ.find(*cols, G, status, cfg=cfg, tiers=tiers)
+            a, b = out[None], out[16]
+            assert len(a["cl_event"]) > 50
+            assert set(a) == set(b)
+            for k in a:
+                np.testing.assert_array_equal(np.asarray(a[k]), np.asarray(b[k]), err_msg=k)
+    monkeypatch.setattr(CJ, "CPU_GROUPS_PER_CALL", 16)
+    monkeypatch.setattr(CJ.jax, "default_backend", lambda: "gpu")
+    assert CJ.backend_tiers(tiers) == tiers
+
+
 def test_coinc_k_tiers_give_the_same_clusters(monkeypatch):
     """find_dense with combination slot-count tiers (k_tiers, the device mixing default on CPU): the same clusters and
     cluster properties as the single K, with uniform and per-sector cuts, quiet events (small tiers) and showers (busy
