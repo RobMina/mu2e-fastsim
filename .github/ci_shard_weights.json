@@ -74,6 +74,9 @@
   "tests/test_trigger_timing.py": 0
  },
  "crv": {
+  "tests/test_align_bars.py": 25,
+  "tests/test_align_chords.py": 32,
+  "tests/test_align_expected.py": 741,
   "tests/test_approximations.py": 0,
   "tests/test_background.py": 0,
   "tests/test_biasscan.py": 3,
@@ -144,6 +147,7 @@
   "tests/test_geometry_crossings.py": 1,
   "tests/test_joint_r3.py": 1,
   "tests/test_k2_forecast.py": 78,
+  "tests/test_k2_smear.py": 748,
   "tests/test_kernel_settings_prefix.py": 19,
   "tests/test_kit_uva.py": 2,
   "tests/test_kit_uva_node.py": 0,
