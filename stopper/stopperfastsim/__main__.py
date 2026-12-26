@@ -245,6 +245,8 @@ def cmd_tagged(a):
         live += float(summ["live_seconds"])
         if not os.path.exists(f["stops"]):
             continue
+        if not os.path.exists(f["entered"]):
+            raise SystemExit(f"{j}: stops but no {a.name}_entered.parquet: the multi run needs --record")
         st, en = pd.read_parquet(f["stops"]), pd.read_parquet(f["entered"])
         cr = pd.read_parquet(f["crossings"]) if os.path.exists(f["crossings"]) else pd.DataFrame()
         out.append(T.tag_stops(st, T.tag(sw, rule, en, cr)))

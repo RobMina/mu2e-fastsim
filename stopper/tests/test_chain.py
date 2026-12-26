@@ -32,11 +32,16 @@ def _stops(n=6):
 def test_each_takes_the_rows_once_with_new_keys_and_the_source_kept():
     st = _stops()
     p = CH.sample_stops(st, "each", np.random.default_rng(1), n=4, first=1, chunk=7)
-    assert p[KEY].values.tolist() == [[CH.GUN_RUN, 7, e] for e in (1, 2, 3, 4)]
+    assert p[KEY].values.tolist() == [[CH.GUN_RUN, 7, e] for e in (2, 3, 4, 5)]     # numbered from first + 1
     assert p.src_row.tolist() == [1, 2, 3, 4]
     assert p[CH.SRC].values.tolist() == st.loc[1:4, KEY].values.tolist()
     assert p.tagged.tolist() == [True, False, True, True] and p.t.tolist() == st.t[1:5].tolist()
     assert len(CH.sample_stops(st, "each", np.random.default_rng(1))) == len(st)
+    with pytest.raises(ValueError):
+        CH.sample_stops(st, "each", np.random.default_rng(1), first=-1)
+    na = st.assign(tagged=pd.array([True, None, False, True, None, True], dtype="boolean"))
+    assert CH.sample_stops(na, "each", np.random.default_rng(1)).tagged.tolist() == [True, False, False, True,
+                                                                                     False, True]
 
 
 def test_gun_draws_one_charge_with_replacement():
@@ -131,6 +136,7 @@ def test_chain_rows_per_decay_with_the_golden_and_the_gun_cuts(monkeypatch):
     assert len(rows) == len(d) and rows.event.tolist() == d.event.tolist()
     assert rows.e_escaped.all() and rows.at_envelope.all()
     assert (rows.straw_steps == 2).all() and (rows.digis == 2).all() and (rows.time_clusters == 1).all()
+    assert all(rows[c].dtype == np.int64 for c in ("straw_steps", "digis", "time_clusters", "lines", "good_lines"))
     assert (rows.good_lines == 1).all() and (rows.calo_e_max == 30.0).all()
     assert rows.edep_up.tolist() == [0.5] * 6 and rows.edep_al.tolist() == [1.0] * 6
     assert rows.golden.astype("boolean").fillna(False).tolist() == p.tagged.tolist()
@@ -149,7 +155,10 @@ def test_run_decays_batches_throw_s2_and_split_the_key(monkeypatch):
     class Fake:
         def run(self, d, rng, key):
             seen.append((len(d), np.asarray(key).tobytes()))
-            return d[KEY + ["decay_dt"]], {"counts": {"decays": len(d)}, "seconds": {"s3a": 1.0}}
+            r = d[KEY + ["decay_dt"]]
+            if len(seen) == 1:                                   # a piece only the first batch's electrons touched
+                r = r.assign(edep_al=1.0)
+            return r, {"counts": {"decays": len(d), "golden": None}, "seconds": {"s3a": 1.0}}
 
     monkeypatch.setattr(S, "at_rest", lambda p, rng: p.assign(decay_dt=rng.exponential(2000.0, len(p))))
     p = CH.sample_stops(_stops(), "gun", np.random.default_rng(4), n=11, charge=1)
@@ -157,6 +166,7 @@ def test_run_decays_batches_throw_s2_and_split_the_key(monkeypatch):
     assert [n for n, _ in seen] == [4, 4, 3] and len({k for _, k in seen}) == 3
     assert len(rows) == 11 and rows.event.is_unique
     assert tot["counts"]["decays"] == 11 and tot["seconds"]["s3a"] == 3.0 and "s2" in tot["seconds"]
+    assert rows.edep_al.tolist() == [1.0] * 4 + [0.0] * 7 and tot["counts"]["golden"] is None
 
 
 def test_tagged_merges_the_jobs_with_the_rule(tmp_path):

@@ -45,12 +45,15 @@ def sample_stops(stops, mode, rng, n=None, charge=None, chunk=1, first=0):
     """Stops to throw decays at, one row per decay with a new event key (see the module docstring).
     stops: S0-S2 stops with S6's tag columns (tag.tag_stops). mode "each": rows [first, first + n) of stops (all
     from first when n is None), each once; "gun": n draws with replacement among the stops of `charge` (+1 mu+, -1
-    mu-). Returns KEY, SRC, src_row (row in stops) and STOP_COLS."""
+    mu-). Returns KEY, SRC, src_row (row in stops) and STOP_COLS. Events are numbered first + 1, ... in each mode,
+    so "each" jobs split by `first` keep distinct keys (give each job its own chunk as well: it seeds the job)."""
     if mode not in MODES:
         raise ValueError(f"mode {mode!r}: one of {MODES}")
     missing = [c for c in KEY + STOP_COLS if c not in stops]
     if missing:
         raise ValueError(f"stops lack {missing} (the S0-S2 stops with the tag columns of tag.tag_stops)")
+    if int(first) < 0:
+        raise ValueError(f"first {first} < 0")
     if mode == "each":
         stop = len(stops) if n is None else min(len(stops), first + int(n))
         rows = np.arange(int(first), stop)
@@ -62,19 +65,25 @@ def sample_stops(stops, mode, rng, n=None, charge=None, chunk=1, first=0):
             raise ValueError(f"no stops of charge {charge}")
         rows = pool[rng.integers(0, len(pool), int(n))]
     src = stops.iloc[rows]
-    out = pd.DataFrame({"run": GUN_RUN, "subrun": int(chunk), "event": np.arange(1, len(rows) + 1, dtype=np.int64)})
+    out = pd.DataFrame({"run": GUN_RUN, "subrun": int(chunk), "event": np.arange(int(first) + 1, int(first) + len(rows) + 1,
+                                                                             dtype=np.int64)})
     for k, c in zip(KEY, SRC):
         out[c] = src[k].to_numpy()
     out["src_row"] = rows
     for c in STOP_COLS:
         out[c] = src[c].to_numpy()
-    out["tagged"] = out["tagged"].eq(True)
+    out["tagged"] = _bool(out["tagged"])
     return out
+
+
+def _bool(s):
+    """A column as a NumPy bool array, NA as False."""
+    return pd.array(s, dtype="boolean").fillna(False).to_numpy(bool)
 
 
 def readout_ref(decays):
     """S4 t_ref per event (KEY + t_ref): t_tag for a tagged stop, the true stop time t otherwise."""
-    tagged = decays["tagged"].eq(True).to_numpy() & np.isfinite(decays["t_tag"].to_numpy(float))
+    tagged = _bool(decays["tagged"]) & np.isfinite(decays["t_tag"].to_numpy(float))
     return decays[KEY].assign(t_ref=np.where(tagged, decays["t_tag"].to_numpy(float), decays["t"].to_numpy(float)))
 
 
@@ -87,9 +96,11 @@ def _per_event(frame, col, how, name, keys, fill=0):
     """keys (DataFrame KEY) with frame's `col` aggregated by `how` per event as `name` (fill where none)."""
     if frame is None or not len(frame):
         return keys.assign(**{name: fill})
-    agg = frame.groupby(KEY, as_index=False)[col].agg(how).rename(columns={col: name})
+    agg = frame.groupby(KEY).agg(**{name: (col, how)}).reset_index()
     out = keys.merge(agg, on=KEY, how="left")
     out[name] = out[name].fillna(fill)
+    if how == "size":
+        out[name] = out[name].astype(np.int64)
     return out
 
 
@@ -174,6 +185,7 @@ class Chain:
                 n_tc = np.bincount(np.asarray(tc["ev"], np.int64), minlength=len(ev))   # tc["ev"]: digi event
         evf = pd.DataFrame(ev, columns=KEY).assign(digis=n_digi, time_clusters=n_tc)
         per = per.merge(evf, on=KEY, how="left").fillna({"digis": 0, "time_clusters": 0})
+        per = per.astype({"digis": np.int64, "time_clusters": np.int64})
         good = tracks[tracks["goodfit"].astype(bool)] if len(tracks) else tracks
         per = _per_event(tracks, "goodfit", "size", "lines", per)
         per = _per_event(good, "goodfit", "size", "good_lines", per)
@@ -184,8 +196,11 @@ class Chain:
         out = out.merge(g, on=KEY, how="left")
         gn = gun.drop(columns=["t_tag"]).rename(columns={c: f"gun_{c}" for c in gun.columns if c not in KEY})
         out = out.merge(gn, on=KEY, how="left")
-        counts["golden"] = int(pd.array(out["golden"], dtype="boolean").fillna(False).sum())
-        counts["gun_golden"] = int(pd.array(out["gun_golden"], dtype="boolean").fillna(False).sum())
+        if clusters is None:                                    # no calo: G5 and golden are NA, not 0
+            counts["golden"] = counts["gun_golden"] = None
+        else:
+            counts["golden"] = int(_bool(out["golden"]).sum())
+            counts["gun_golden"] = int(_bool(out["gun_golden"]).sum())
         return out, {"counts": counts, "seconds": sec}
 
 
@@ -203,8 +218,12 @@ def run_decays(chain, picks, rng, key, batch=5000):
         r, c = chain.run(d, rng, sub)
         rows.append(r)
         for k, v in c["counts"].items():
-            tot["counts"][k] = tot["counts"].get(k, 0) + v
+            tot["counts"][k] = None if v is None else tot["counts"].get(k, 0) + v
         c["seconds"]["s2"] = s2
         for k, v in c["seconds"].items():
             tot["seconds"][k] = tot["seconds"].get(k, 0.0) + v
-    return (pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()), tot
+    out = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+    edep = [c for c in out.columns if c.startswith("edep_")]
+    if edep:                                   # a piece no electron of a batch touched has no column in that batch
+        out[edep] = out[edep].fillna(0.0)
+    return out, tot
