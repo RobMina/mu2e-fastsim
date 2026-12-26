@@ -367,15 +367,26 @@ class _Branch:
         return self.v[entry_start:entry_stop]
 
 
+# crvdigis. (one entry per ADC sample), event 0: channel 40 (bar 10, SiPM 0) at 87.5-125 ns holds the 101 ns pulse,
+# a later channel-40 digi at 300 ns, channel 1202 (bar 300, SiPM 2) at 100-125 ns holds the 110 ns pulse, channel 41
+# holds only the out-of-time 150 ns pulse; channel 1203 has no digi. Event 1: channel 81 at 200-212.5 ns.
+_DIGIS = {"barId": [[10] * 6 + [300] * 3 + [10] * 3, [20, 20], []],
+          "SiPMId": [[0] * 6 + [2] * 3 + [1] * 3, [1, 1], []],
+          "time": [[87.5, 100., 112.5, 125., 300., 312.5, 100., 112.5, 125., 137.5, 150., 162.5], [200., 212.5], []],
+          "adc": [[100., 140., 180., 120., 101., 99., 100., 200., 150., 100., 130., 110.], [100., 160.], []]}
+
+
 class _Tree:
     num_entries = 3
 
-    def __init__(self, hit_index=True):
+    def __init__(self, hit_index=True, digis=False, adc=None):
         self.pulses = {f"crvpulses.{k}": v for k, v in _PULSES.items() if hit_index or k != "crvHitIndex"}
         self.ids = {"evtinfo.run": [5, 5, 5], "evtinfo.subrun": [2, 2, 2], "evtinfo.event": [40, 41, 42]}
+        self.digis = {f"crvdigis.{k}": v for k, v in dict(_DIGIS, **({"adc": adc} if adc else {})).items()} \
+            if digis else {}
 
     def keys(self, recursive=True):
-        return [*self.pulses, *self.ids]
+        return [*self.pulses, *self.ids, *self.digis]
 
     def __getitem__(self, key):
         return _Branch(self.ids[key])
@@ -383,6 +394,8 @@ class _Tree:
     def arrays(self, branches, entry_start=0, entry_stop=None):
         if branches is crvline.COINC_BR:
             return ak.Array({"entry": np.arange(entry_start, entry_stop)})
+        if branches is co.DIGI_BR:
+            return ak.Array({k: v[entry_start:entry_stop] for k, v in self.digis.items()})
         return ak.Array({k: v[entry_start:entry_stop] for k, v in self.pulses.items()})
 
 
@@ -438,6 +451,76 @@ def test_crvonly_dump_2d_and_missing_hit_index(fake_crvline):
     np.testing.assert_array_equal(out["p_channel"][-1], 81)
     with pytest.raises(KeyError, match="crvHitIndex"):
         co.crvonly_dump(_Tree(hit_index=False))
+
+
+@pytest.mark.parametrize("chunk", [50_000, 2, 1])
+def test_crvonly_dump_digis(fake_crvline, chunk):
+    out = co.crvonly_dump(_Tree(digis=True), window_ns=40.0, chunk=chunk, digis=True)
+    np.testing.assert_array_equal(out["p_channel"], [40, 1202, 1203])
+    np.testing.assert_array_equal(out["p_digi"], [0, 1, -1])
+    np.testing.assert_allclose(out["p_digi_dt"][:2], [13.5, 10.0])
+    assert np.isnan(out["p_digi_dt"][2])
+    np.testing.assert_array_equal(out["p_digi_ncand"], [1, 1, 0])
+    np.testing.assert_array_equal(out["d_line"], [0, 0])
+    np.testing.assert_array_equal(out["d_channel"], [40, 1202])
+    np.testing.assert_allclose(out["d_t0"], [87.5, 100.0])
+    np.testing.assert_array_equal(out["d_len"], [4, 3])
+    np.testing.assert_array_equal(out["d_first"], [0, 4])
+    np.testing.assert_array_equal(out["d_adc"], [100, 140, 180, 120, 100, 200, 150])
+    assert out["d_adc"].dtype == np.int16 and out["p_digi_dt"].dtype == np.float32
+    assert int(out["n_digi_samples_input"]) == 12 and int(out["n_pulses_ambiguous_digi"]) == 0
+    assert float(out["digi_period_ns"]) == 12.5
+    # the old outputs are unchanged by --digis
+    ref = co.crvonly_dump(_Tree(), window_ns=40.0, chunk=chunk)
+    for k in ref:
+        np.testing.assert_array_equal(out[k], ref[k])
+    assert "p_digi" not in ref and "d_adc" not in ref
+
+
+def test_crvonly_dump_digis_2d_offsets_and_errors(fake_crvline):
+    out = co.crvonly_dump(_Tree(digis=True), window_ns=40.0, require_3d=False, chunk=1, digis=True)
+    np.testing.assert_array_equal(out["p_digi"], [0, 1, -1, 2])          # event 1's digi is the third, own chunk
+    np.testing.assert_array_equal(out["d_line"], [0, 0, 1])
+    np.testing.assert_array_equal(out["d_first"], [0, 4, 7])
+    np.testing.assert_array_equal(out["d_adc"][out["d_first"][2]:], [100, 160])
+    with pytest.raises(KeyError, match="fillDigis"):
+        co.crvonly_dump(_Tree(), digis=True)
+    bad = [[x + 0.5 for x in _DIGIS["adc"][0]], _DIGIS["adc"][1], []]
+    with pytest.raises(ValueError, match="int16"):
+        co.crvonly_dump(_Tree(digis=True, adc=bad), digis=True)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_split_digis(dtype):
+    base = 1.0e5                                   # large times: the float32 step must still be one period
+    t = base + np.array([0, 12.5, 25, 100, 112.5, 112.5, 125, 0, 12.5, 25, 37.5, 50], dtype)
+    ch = np.array([5, 5, 5, 5, 5, 6, 6, 7, 7, 7, 7, 7])
+    evt = np.array([0] * 7 + [1] * 5)
+    first, n = co.split_digis(evt, ch, t.astype(dtype))
+    np.testing.assert_array_equal(first, [0, 3, 5, 7])                     # gap, channel change, event change
+    np.testing.assert_array_equal(n, [3, 2, 2, 5])                         # contiguous digis of one SiPM merge
+    f0, n0 = co.split_digis(np.zeros(0, int), np.zeros(0, int), np.zeros(0, dtype))
+    assert len(f0) == 0 and len(n0) == 0
+    with pytest.raises(ValueError):
+        co.split_digis(evt[:-1], ch, t)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_match_pulses_to_digis(dtype):
+    # channel 3: digis [0, 50) and [60, 110); channel 4: [0, 25)
+    d = dict(d_evt=[0, 0, 0], d_channel=[3, 3, 4], d_t0=np.array([0., 60., 0.], dtype), d_len=[4, 4, 2])
+    pt = np.array([54., 200., -20., 70., 10., 10.], dtype)
+    pc = [3, 3, 3, 3, 4, 9]
+    j, nc = co.match_pulses_to_digis([0] * 6, pc, pt, **d)
+    np.testing.assert_array_equal(j, [0, -1, 0, 1, 2, -1])                 # nearest span; too far; offset; inside
+    np.testing.assert_array_equal(nc, [2, 0, 1, 2, 1, 0])
+    d2 = dict(d_evt=[0, 0], d_channel=[3, 3], d_t0=np.array([0., 60.], dtype), d_len=[4, 2])   # [0, 50), [60, 85)
+    j2, _ = co.match_pulses_to_digis([0], [3], np.array([55.], dtype), **d2)
+    np.testing.assert_array_equal(j2, [1])                                 # equal distance 5: nearer centre (72.5)
+    j3, _ = co.match_pulses_to_digis([1], [3], np.array([10.], dtype), **d)
+    np.testing.assert_array_equal(j3, [-1])                                # another event
+    j4, _ = co.match_pulses_to_digis([0], [3], np.array([54.], dtype), **d, max_dt_ns=3.0)
+    np.testing.assert_array_equal(j4, [-1])
 
 
 # ---------------------------------------------------------------------------------------------------------------

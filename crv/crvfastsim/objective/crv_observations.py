@@ -517,7 +517,67 @@ def _event_ids(tree, entry_start, entry_stop):
     return out
 
 
-def crvonly_dump(tree, *, window_ns=40.0, require_3d=True, chunk=50_000, entry_stop=None, log=None):
+DIGI_PERIOD_NS = 12.5          # Offline CRVConditions/inc/CRVDigitizationPeriod.hh
+DIGI_BR = ["crvdigis.adc", "crvdigis.time", "crvdigis.barId", "crvdigis.SiPMId"]
+DIGI_MAX_DT_NS = 50.0          # largest distance of a pulse time from its digi's sample span (CRVTime offsets)
+
+
+def split_digis(evt, channel, time, period_ns=DIGI_PERIOD_NS, tol=0.25):
+    """Digis of EventNtuple's ``crvdigis.`` branch, which holds one entry per ADC sample, digi after digi, samples in
+    order (CrvInfoHelper::FillCrvDigiInfoCollections; time = (startTDC + k) x period). A digi starts where the event
+    or the channel changes or the time step is not one period (within ``tol`` periods). Two digis of one SiPM that
+    follow each other without a gap become one longer digi (their samples are contiguous). The step is computed in
+    float64 whatever the input dtype. Returns (first sample index, number of samples) per digi."""
+    evt, channel = np.asarray(evt), np.asarray(channel)
+    t = np.asarray(time, np.float64)
+    n = len(t)
+    if not (len(evt) == len(channel) == n):
+        raise ValueError("split_digis: evt, channel and time must have one entry per sample")
+    new = np.ones(n, bool)
+    if n > 1:
+        new[1:] = (evt[1:] != evt[:-1]) | (channel[1:] != channel[:-1]) | \
+            (np.abs(np.diff(t) - period_ns) > tol * period_ns)
+    first = np.flatnonzero(new)
+    return first, np.diff(np.append(first, n))
+
+
+def match_pulses_to_digis(p_evt, p_channel, p_time, d_evt, d_channel, d_t0, d_len, period_ns=DIGI_PERIOD_NS,
+                          max_dt_ns=DIGI_MAX_DT_NS):
+    """The digi of each pulse: among the digis of its event and channel, the one whose sample span
+    [t0, t0 + len x period) is nearest to the pulse time (distance 0 inside), if within ``max_dt_ns``. Reco pulse
+    times carry the CRVTime offset and digi times do not, hence the tolerance. Ties go to the digi whose span centre
+    is nearer. Distances are computed in float64. Returns (digi index or -1, number of digis of the pulse's event
+    and channel within ``max_dt_ns``)."""
+    p_evt, p_channel = np.asarray(p_evt, np.int64), np.asarray(p_channel, np.int64)
+    pt = np.asarray(p_time, np.float64)
+    d_evt, d_channel = np.asarray(d_evt, np.int64), np.asarray(d_channel, np.int64)
+    t0 = np.asarray(d_t0, np.float64)
+    t1 = t0 + np.asarray(d_len, np.float64) * period_ns
+    span = max(int(d_channel.max(initial=0)), int(p_channel.max(initial=0))) + 1
+    dkey, pkey = d_evt * span + d_channel, p_evt * span + p_channel
+    order = np.lexsort((t0, dkey))
+    sk = dkey[order]
+    lo, hi = np.searchsorted(sk, pkey, "left"), np.searchsorted(sk, pkey, "right")
+    best = np.full(len(pt), -1, np.int64)
+    best_d = np.full(len(pt), np.inf)
+    best_c = np.full(len(pt), np.inf)
+    ncand = np.zeros(len(pt), np.int64)
+    for k in range(int((hi - lo).max(initial=0))):
+        has = lo + k < hi
+        j = order[np.where(has, lo + k, 0)]
+        dist = np.where(has, np.maximum(np.maximum(t0[j] - pt, pt - t1[j]), 0.0), np.inf)
+        cen = np.abs(pt - 0.5 * (t0[j] + t1[j]))
+        ncand += dist <= max_dt_ns
+        better = (dist < best_d) | ((dist == best_d) & (cen < best_c))
+        best = np.where(better, j, best)
+        best_d = np.where(better, dist, best_d)
+        best_c = np.where(better, cen, best_c)
+    best[best_d > max_dt_ns] = -1
+    return best, ncand
+
+
+def crvonly_dump(tree, *, window_ns=40.0, require_3d=True, chunk=50_000, entry_stop=None, log=None, digis=False,
+                 digi_max_dt_ns=DIGI_MAX_DT_NS):
     """Seed lines and in-time first pulses of the CRV-only lines of one EventNtuple tree (every pulse kept).
 
     Per kept event (a z line through EX/T2 and, with ``require_3d``, an x line through T1/taggers): the crvline seed
@@ -526,7 +586,14 @@ def crvonly_dump(tree, *, window_ns=40.0, require_3d=True, chunk=50_000, entry_s
     subrun / event. Per pulse of a kept event: every top-sector and tagger pulse within ``window_ns`` of the EX cluster
     time (first and later pulses, clustered or not; the rows use the first ones), with its channel, PE, time,
     sequenceIndex, crvHitIndex and whether it is in a chosen line cluster (``p_chosen``: the seed's own pulses, for
-    ``in_seed`` and ``leave_one_out_rows``). The rows' t0 window must not exceed ``window_ns``."""
+    ``in_seed`` and ``leave_one_out_rows``). The rows' t0 window must not exceed ``window_ns``.
+
+    ``digis`` (stage K5, needs an EventNtuple made with ``crv.fillDigis: true``): also the ADC samples of the digis
+    that hold the kept pulses (``match_pulses_to_digis``), one copy per digi. Per digi: ``d_line``, ``d_channel``,
+    ``d_t0`` (time of the first sample, no CRVTime offset), ``d_len`` and ``d_first`` (index of the first sample in
+    ``d_adc``, int16 ADC counts with the pedestal). Per pulse: ``p_digi`` (-1: no digi within ``digi_max_dt_ns``),
+    ``p_digi_dt`` (pulse time - d_t0, NaN without a digi) and ``p_digi_ncand`` (digis within the tolerance; > 1:
+    ambiguous)."""
     import awkward as ak
 
     from . import bars as G
@@ -536,10 +603,16 @@ def crvonly_dump(tree, *, window_ns=40.0, require_3d=True, chunk=50_000, entry_s
     keys = set(tree.keys(recursive=True))
     if not any(k == "crvpulses.crvHitIndex" or k.endswith("/crvpulses.crvHitIndex") for k in keys):
         raise KeyError("EventNtuple has no crvpulses.crvHitIndex (EventNtuple >= v06_12_00 needed)")
+    if digis and not any(k == "crvdigis.adc" or k.endswith("/crvdigis.adc") for k in keys):
+        raise KeyError("EventNtuple has no crvdigis.adc: make it with crv.fillDigis: true (and crv.digisTag: CrvDigi)")
     E = {k: [] for k in ("run", "subrun", "event", *LINE_KEYS, "chi2z", "nz", "chi2x", "nx", "t_ex", "t_coinc_ex",
                          "pe_ex", "has_T1", "has_T2", "has_TAG")}
     P = {k: [] for k in ("p_line", "p_channel", "p_pe", "p_time", "p_seq", "p_hit", "p_chosen")}
+    D = {k: [] for k in ("d_line", "d_channel", "d_t0", "d_len", "d_first", "d_adc")}
+    for k in ("p_digi", "p_digi_dt", "p_digi_ncand"):
+        P[k] = []
     n_kept = n_events = n_unclustered = 0
+    n_digis = n_samples = n_digi_samples_in = n_ambiguous = 0
     for start in range(0, n, chunk):
         stop = min(start + chunk, n)
         c = tree.arrays(CL.COINC_BR, entry_start=start, entry_stop=stop)
@@ -590,15 +663,73 @@ def crvonly_dump(tree, *, window_ns=40.0, require_3d=True, chunk=50_000, entry_s
         P["p_seq"].append(flat["crvpulses.sequenceIndex"][sel].astype(np.int16))
         P["p_hit"].append(hidx[sel].astype(np.int32))
         P["p_chosen"].append(in_chosen[sel])
+        if digis:
+            dg = _chunk_digis(tree, start, stop, newidx, evt[sel], P["p_channel"][-1], flat["crvpulses.time"][sel],
+                              digi_max_dt_ns, n_digis, n_samples)
+            for k in D:
+                D[k].append(dg[k])
+            for k in ("p_digi", "p_digi_dt", "p_digi_ncand"):
+                P[k].append(dg[k])
+            n_digis += len(dg["d_line"])
+            n_samples += len(dg["d_adc"])
+            n_digi_samples_in += dg["n_in"]
+            n_ambiguous += int((dg["p_digi_ncand"] > 1).sum())
         n_kept += len(kev)
         if log:
             log(f"# entries {start}-{stop}: {len(kev)} lines kept of {nev} events")
-    out = {k: np.concatenate(v) if v else np.zeros(0) for k, v in {**E, **P}.items()}
+    if not digis:
+        for k in ("p_digi", "p_digi_dt", "p_digi_ncand"):
+            del P[k]
+        D = {}
+    out = {k: np.concatenate(v) if v else np.zeros(0) for k, v in {**E, **P, **D}.items()}
+    if digis:
+        out["digi_period_ns"] = np.float64(DIGI_PERIOD_NS)
+        out["digi_max_dt_ns"] = np.float64(digi_max_dt_ns)
+        out["n_digi_samples_input"] = np.int64(n_digi_samples_in)
+        out["n_pulses_ambiguous_digi"] = np.int64(n_ambiguous)
     out["n_events"] = np.int64(n_events)
     out["n_unclustered"] = np.int64(n_unclustered)
     out["window_ns"] = np.float64(window_ns)
     out["require_3d"] = np.bool_(require_3d)
     return out
+
+
+def _chunk_digis(tree, start, stop, newidx, p_evt, p_channel, p_time, max_dt_ns, digi_offset, sample_offset):
+    """One chunk's digis for crvonly_dump: split, match the kept pulses, keep the matched digis once each."""
+    import awkward as ak
+
+    da = tree.arrays(DIGI_BR, entry_start=start, entry_stop=stop)
+    cnt = ak.to_numpy(ak.num(da["crvdigis.adc"]))
+    s_evt = np.repeat(np.arange(len(cnt)), cnt)
+    fl = {k: ak.to_numpy(ak.flatten(da[k])) for k in DIGI_BR}
+    keep = newidx[s_evt] >= 0 if len(s_evt) else np.zeros(0, bool)     # whole events, so whole digis
+    s_evt = s_evt[keep]
+    s_ch = (4 * fl["crvdigis.barId"][keep] + fl["crvdigis.SiPMId"][keep]).astype(np.int64)
+    s_t = fl["crvdigis.time"][keep]
+    adc = np.asarray(fl["crvdigis.adc"][keep], np.float64)
+    first, length = split_digis(s_evt, s_ch, s_t)
+    pd, nc = match_pulses_to_digis(p_evt, p_channel, p_time, s_evt[first], s_ch[first], s_t[first], length,
+                                   max_dt_ns=max_dt_ns)
+    used = np.unique(pd[pd >= 0])
+    remap = np.full(len(first), -1, np.int64)
+    remap[used] = np.arange(len(used))
+    take = np.concatenate([np.arange(first[u], first[u] + length[u]) for u in used]) if len(used) else \
+        np.zeros(0, np.int64)
+    a = adc[take]
+    if np.any(a != np.round(a)) or np.any(np.abs(a) > np.iinfo(np.int16).max):
+        raise ValueError("crvdigis.adc values are not int16 ADC counts")
+    d_first = sample_offset + np.concatenate([[0], np.cumsum(length[used])[:-1]]).astype(np.int64) if len(used) else \
+        np.zeros(0, np.int64)
+    t0 = np.asarray(s_t[first], np.float64)
+    ix = np.where(pd >= 0, pd, len(first))               # a sentinel slot for unmatched pulses (also when no digis)
+    pdt = np.asarray(p_time, np.float64) - np.append(t0, np.nan)[ix]
+    p_digi = np.append(digi_offset + remap, -1)[ix]
+    return dict(d_line=newidx[s_evt[first[used]]].astype(np.int64), d_channel=s_ch[first[used]],
+                d_t0=t0[used].astype(np.float32), d_len=length[used].astype(np.int16), d_first=d_first,
+                d_adc=a.astype(np.int16),
+                p_digi=p_digi.astype(np.int64),
+                p_digi_dt=pdt.astype(np.float32), p_digi_ncand=np.minimum(nc, 127).astype(np.int8),
+                n_in=int(keep.sum()))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -632,6 +763,11 @@ def main(argv=None):
     d.add_argument("--window-ns", type=float, default=40.0)
     d.add_argument("--allow-2d", action="store_true", help="keep z-only lines (no T1/tagger x line; they give no rows)")
     d.add_argument("--entry-stop", type=int, default=None)
+    d.add_argument("--digis", action="store_true",
+                   help="also the ADC samples of the kept pulses' digis (K5; needs crv.fillDigis: true)")
+    d.add_argument("--digi-max-dt-ns", type=float, default=DIGI_MAX_DT_NS,
+                   help="largest pulse distance from its digi's sample span")
+    d.add_argument("--chunk", type=int, default=50_000, help="entries per chunk (lower it with --digis)")
     t = sub.add_parser("trkdump", help="tracker lines + their events' pulses of one EventNtuple (TrkCrvMatch)")
     t.add_argument("ntuple")
     t.add_argument("counters", help="counters file (sector names)")
@@ -674,10 +810,15 @@ def main(argv=None):
         import uproot
         with uproot.open(args.ntuple) as root:
             out = crvonly_dump(root["EventNtuple/ntuple"], window_ns=args.window_ns, require_3d=not args.allow_2d,
-                               entry_stop=args.entry_stop, log=print)
+                               entry_stop=args.entry_stop, log=print, digis=args.digis,
+                               digi_max_dt_ns=args.digi_max_dt_ns, chunk=args.chunk)
         np.savez_compressed(args.out, **out)
         print(f"wrote {args.out}: {len(out['x0'])} lines from {int(out['n_events'])} events, {len(out['p_line'])} "
               f"pulses ({int(out['n_unclustered'])} unclustered pulses in the input)")
+        if args.digis:
+            print(f"  digis: {len(out['d_line'])} digis, {len(out['d_adc'])} samples; "
+                  f"{int((out['p_digi'] >= 0).sum())} of {len(out['p_digi'])} pulses matched, "
+                  f"{int(out['n_pulses_ambiguous_digi'])} ambiguous")
         return
     from .. import geometry, readout
     counters = geometry.find_counters(args.counters)
