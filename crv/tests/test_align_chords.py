@@ -126,7 +126,7 @@ def _F(L, pl, th0, dtype, pairs):
         th = jax.tree_util.tree_unflatten(tree, [q.reshape(np.shape(v)) for q, v in zip(parts, leaves)])
         dp = jnp.broadcast_to(x[len(idx):len(idx) + 3], (len(pl.u), 3))
         du = jnp.broadcast_to(jnp.concatenate([x[len(idx) + 3:len(idx) + 4], jnp.zeros(1, dtype),
-                                               x[len(idx) + 4:len(idx) + 5]]), (len(pl.u), 3))
+                                               x[len(idx) + 4:len(idx) + 5]]) * 1e-3, (len(pl.u), 3))   # mrad
         ch = C.chords(pl, B.bars(L, th, dtype), dp, du)
         return jnp.concatenate([ch.length[i, j], ch.local_in[i, j].ravel(), ch.local_out[i, j].ravel(),
                                 ch.dist_minus[i, j]])

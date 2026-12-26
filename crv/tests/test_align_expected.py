@@ -157,7 +157,7 @@ def test_gradients_match_finite_differences(setup, dtype):
                         common_offset=jnp.zeros(3, dtype).at[1].set(x[9]))
         th = B.AlignParams(*(jnp.asarray(v, dtype) for v in th))
         dp = jnp.broadcast_to(x[10:13], (len(p), 3))
-        du = jnp.broadcast_to(jnp.stack([x[13], jnp.zeros((), dtype), x[14]]), (len(p), 3))
+        du = jnp.broadcast_to(jnp.stack([x[13], jnp.zeros((), dtype), x[14]]) * 1e-3, (len(p), 3))   # mrad
         par = base._replace(yield_per_mev=jnp.asarray(base.yield_per_mev, dtype) * (1 + x[15]),
                             atten_ratio=jnp.full(nb, 0.9, dtype) * (1 + x[16]))
         o = resp.traced(th, par, dp, du)
