@@ -95,6 +95,14 @@ def evaluate(model, rows, times, seed=3):
     return {name: value[output["mask"]] for name, value in output.items() if name != "mask"}, errors
 
 
+def _atol(name):
+    """Output tolerance: 1e-6 (digitised integers match); in the float32 tracker mode analog times agree to float32
+    rounding of the per-straw relative time, which a different padded width or summation order can move by an ulp
+    (test_mixing_device_tracker_float32.ANALOG_NS)."""
+    from trkfastsim import devfloat as df
+    return 1e-5 if df.SINGLE and name == "t_analog" else 1e-6
+
+
 @pytest.mark.pr_params("True")   # onspill is the mixing mode
 @pytest.mark.parametrize("onspill", [False, True])
 def test_physical_outputs_match_staged_digis(wide, helpers, onspill):
@@ -109,12 +117,8 @@ def test_physical_outputs_match_staged_digis(wide, helpers, onspill):
     expected = reference.digitize(st, 3, c, jax.random.key(3),
                                   event_timing={"pbtime": times["mc_pbtime"], "event_length": times["event_length"]})
     assert len(got["sid"]) > 0
-    from trkfastsim import devfloat as df
     for name in expected:
-        # float32 tracker mode: analog times agree to float32 rounding of the per-straw relative time
-        # (test_mixing_device_tracker_float32.ANALOG_NS); digitised integers match in both modes
-        atol = 1e-5 if df.SINGLE and name == "t_analog" else 1e-6
-        np.testing.assert_allclose(got[name], expected[name], rtol=0, atol=atol, err_msg=name)
+        np.testing.assert_allclose(got[name], expected[name], rtol=0, atol=_atol(name), err_msg=name)
 
 
 def test_cluster_compaction_and_electron_expansion_exact(cond, helpers):
@@ -201,7 +205,7 @@ def test_larger_capacity_and_batch_preserve_output(cond, helpers):
     b, be = evaluate(prepare(cond, Capacities(64, 1024, 8, 512, 8, 4), 3), collection(st, 8), times)
     assert not any(ae.values()) and not any(be.values())
     for name in a:
-        np.testing.assert_allclose(a[name], b[name], atol=1e-6, rtol=0)
+        np.testing.assert_allclose(a[name], b[name], atol=_atol(name), rtol=0)
 
 
 @pytest.mark.slow   # ghost packing runs inside the onspill parity test per PR
