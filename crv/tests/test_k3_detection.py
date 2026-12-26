@@ -4,14 +4,10 @@ and the background remainder after the dark-count physics (Borel tail, closure, 
 import numpy as np
 import pytest
 
-pytest.importorskip("scipy")
-D = pytest.importorskip("hepsimlib.likelihood.detection")
-if not hasattr(D, "turn_on_nll"):
-    pytest.skip("needs hep-simlib with the K3 detection functions", allow_module_level=True)
+from hepsimlib.likelihood import detection as D  # a pinned dependency: a broken environment must fail, not skip
+from hepsimlib.testing import assert_gradient
 
-from hepsimlib.testing import assert_gradient  # noqa: E402
-
-from crvfastsim.objective import k3_detection as K3  # noqa: E402
+from crvfastsim.objective import k3_detection as K3
 
 NSEC = 3
 TRUTH = K3.pack([3.5, 4.5, 6.0], 1.0, 0.02)
@@ -52,6 +48,15 @@ def test_threshold_at_its_lower_bound_does_not_crash():
     fit = K3.fit_turn_on(mu, sector, seen, NSEC, fix_inefficiency=0.02)
     assert fit["at_bound"][0] and fit["threshold_pe"][0] == pytest.approx(0.5)
     assert np.all(np.isfinite(fit["theta"]))
+    # the bound threshold is held for the errors: NaN sigma, finite errors for the parameters away from bounds
+    assert np.isnan(fit["sigma"][0]) and np.all(np.isfinite(fit["sigma"][1:NSEC + 1]))
+    bad = seen.copy()
+    bad[0], mu0 = True, mu.copy()
+    mu0[0] = 0.0
+    with pytest.raises(ValueError, match="mu <= 0"):
+        K3.fit_turn_on(mu0, sector, bad, NSEC)
+    with pytest.raises(ValueError, match="start needs"):
+        K3.fit_turn_on(mu, sector, seen, NSEC, start=np.zeros(NSEC))
     with pytest.raises(ValueError):
         K3.fit_turn_on(mu, sector, seen, NSEC, fix_width=20.0)
     with pytest.raises(ValueError):
@@ -158,3 +163,9 @@ def test_background_remainder_closure_and_censoring():
     assert K3.sample_background(rng, exposure, known, template, 0.4).shape == (nch,)
     with pytest.raises(ValueError):
         K3.fit_background_remainder(counts, exposure, known, template, group[:-1])
+    # counts well below the physics alone: the remainder is censored at zero with a positive upper limit
+    low = rng.poisson(0.3 * exposure * known)
+    c = K3.fit_background_remainder(low, exposure, known, template)[0]
+    assert c.censored and c.scale == 0.0 and c.lower == 0.0 and c.limit > 0.0
+    # scalar counts broadcast against per-channel exposure
+    assert set(K3.fit_background_remainder(5.0, exposure, known, template)) == {0}

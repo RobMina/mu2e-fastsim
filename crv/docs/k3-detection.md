@@ -28,6 +28,15 @@ Which rows to use:
 
 - Self-tagged rows (`in_seed`) bias an efficiency upward. Use `leave_one_out_rows` for CRV-only lines.
 - Ambiguous rows count as seen.
+- Seen rows need `mu > 0`: `fit_turn_on` refuses a seen row with no expected light.
+
+Not modelled: accidental pulses. `p_seen` has no term for a dark or background pulse inside the row's time window,
+and `sample_seen` draws none, so the closure cannot see this. On data an accidental makes a low-`mu` row look seen,
+which pulls the thresholds down and the widths up. Keep the time window narrow, or add `1 - exp(-rate * window)`
+before fitting real rows (a model choice, open).
+
+A parameter that ends on a bound is held for the errors: its `sigma` is NaN and the covariance covers the
+parameters away from their bounds.
 
 ## Background remainder
 

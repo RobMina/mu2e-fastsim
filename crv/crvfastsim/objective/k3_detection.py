@@ -69,7 +69,7 @@ def turn_on_nll(theta, mu, sector, seen, nsector, *, grad=False):
     """Total seen/silent NLL of the rows at ``theta``. NumPy or JAX (inferred from ``theta`` and ``mu``);
     ``grad=True`` (NumPy) also returns ``d nll / d theta`` and ``d nll / d mu`` (per row, for chaining into the
     forward). The JAX path cannot check traced inputs: sector indices outside [0, S) are clamped by the gather and
-    thresholds below ``MIN_THRESHOLD`` give NaN; check them on the host first."""
+    thresholds far below ``D.MIN_THRESHOLD`` (a + 8 w < it) give NaN; check them on the host first."""
     xp = _xp(theta, mu)
     a, w, le = unpack(theta, nsector)
     sec = xp.asarray(sector)
@@ -93,8 +93,11 @@ def fit_turn_on(mu, sector, seen, nsector, *, start=None, fix_width=None, fix_in
     """Maximum-likelihood turn-on at a fixed forward (NumPy, L-BFGS-B with the analytic gradient; the covariance is
     the inverse of the central-difference Hessian of the analytic gradient). ``fix_width`` / ``fix_inefficiency``
     hold those terms at the given values (inside the fit bounds, else ValueError). Sectors without rows keep their
-    start threshold and get NaN errors. A parameter that ends on a bound is flagged in ``at_bound``; its Hessian row
-    uses one-sided differences and its error is only indicative. Returns a dict: ``theta``, ``threshold_pe``,
+    start threshold and get NaN errors. A parameter that ends on a bound is flagged in ``at_bound`` and treated as
+    fixed for the errors: the covariance is the inverse of the Hessian block of the free parameters away from their
+    bounds, and a bound parameter's ``sigma`` (and its row and column of ``cov``) is NaN. Seen rows need ``mu > 0``
+    (a seen row with no expected light has zero probability: exclude it or add an accidental term upstream).
+    Returns a dict: ``theta``, ``threshold_pe``,
     ``width_pe``, ``inefficiency``, ``cov`` (of the free parameters, in theta coordinates), ``sigma`` (per theta
     entry; NaN when fixed or where the Hessian is not positive), ``free``, ``at_bound``, ``nll``, ``success``,
     ``message``."""
@@ -103,7 +106,12 @@ def fit_turn_on(mu, sector, seen, nsector, *, start=None, fix_width=None, fix_in
     sector = np.asarray(sector)
     seen = np.asarray(seen, np.float64)
     _check_rows(mu, sector, seen, nsector)
+    if np.any((seen > 0) & ~(mu > 0)):
+        raise ValueError(f"{int(np.sum((seen > 0) & ~(mu > 0)))} seen rows have mu <= 0: the turn-on gives them zero "
+                         "probability (exclude them, or model accidentals upstream)")
     th0 = pack(np.full(nsector, 4.0), 0.5, 0.01) if start is None else np.asarray(start, np.float64).copy()
+    if th0.shape != (nsector + 2,):
+        raise ValueError(f"start needs {nsector + 2} entries (thresholds, log width, log inefficiency)")
     bounds_all = ([(D.MIN_THRESHOLD, MAX_FIT_THRESHOLD_PE)] * nsector
                   + [(np.log(MIN_WIDTH_PE), np.log(MAX_WIDTH_PE))]
                   + [(np.log(MIN_INEFFICIENCY), np.log(MAX_INEFFICIENCY))])
@@ -148,13 +156,17 @@ def fit_turn_on(mu, sector, seen, nsector, *, start=None, fix_width=None, fix_in
         else:
             H[i] = (fg(x + e)[1] - fg(x - e)[1]) / (2 * h)
     H = 0.5 * (H + H.T)
-    try:
-        cov = np.linalg.inv(H)
-    except np.linalg.LinAlgError:
-        cov = np.full((k, k), np.nan)
+    inner = ~at_bound[free]                  # bound parameters are held for the errors (their gradient is not zero)
+    cov = np.full((k, k), np.nan)
+    if inner.any():
+        try:
+            cov[np.ix_(inner, inner)] = np.linalg.inv(H[np.ix_(inner, inner)])
+        except np.linalg.LinAlgError:
+            pass
     sigma = np.full(th0.size, np.nan)
     dg = np.diag(cov)
-    sigma[free] = np.where(dg > 0, np.sqrt(np.where(dg > 0, dg, 1.0)), np.nan)
+    with np.errstate(invalid="ignore"):
+        sigma[free] = np.where(dg > 0, np.sqrt(np.where(dg > 0, dg, 1.0)), np.nan)
     th = full(x)
     a, w, le = unpack(th, nsector)
     return dict(theta=th, threshold_pe=np.asarray(a), width_pe=float(w), inefficiency=float(np.exp(le)), cov=cov,
@@ -210,7 +222,7 @@ def fit_background_remainder(counts, exposure_ns, known_rate, template_rate, gro
     ``hepsimlib.likelihood.detection.fit_remainder``: a dict label -> Remainder(scale, censored, lower, upper,
     limit)."""
     arrs = [np.asarray(x, np.float64) for x in (counts, exposure_ns, known_rate, template_rate)]
-    n = arrs[0].shape
+    n = np.broadcast_shapes(*(x.shape for x in arrs))
     arrs = [np.broadcast_to(x, n) for x in arrs]
     g = np.zeros(n, np.int64) if group is None else np.asarray(group)
     if g.shape != n:
