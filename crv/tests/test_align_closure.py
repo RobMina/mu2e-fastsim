@@ -1,0 +1,148 @@
+"""align.closure: the alignment fit from lines and pulses, and the closure harness (replicas, summaries, paired
+responses, forecast).
+
+On the synthetic counters file and lookup table of align_fixtures (no Mu2e assets): pulses made from toy observations
+drawn from the likelihood's own model at injected gaps go through the whole path (plan, response, observations with the
+time gate, the selection filter, the fit) and the fit recovers the injection; the toy-averaged forecast errors agree
+with the fit's; replica numbers are stable per event; summaries and paired responses on known inputs; the crvline
+conversion; the summarize CLI.
+"""
+import json
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+pytest.importorskip("hepsimlib.fit.blocks")
+pytest.importorskip("hepsimkernels.boxchord_jax")
+pytest.importorskip("scipy")
+jax.config.update("jax_enable_x64", True)
+
+import align_fixtures as AF                                                # noqa: E402
+from crvfastsim.align import closure as CL, pattern as PT                 # noqa: E402
+from crvfastsim.response import expected as EXP, sipm                     # noqa: E402
+
+SPEC = dict(align=[["gap", "A", 0], ["gap", "A", 1]], yield_sectors=["A"], threshold_sectors=["A"],
+            threshold_pe={"A": 3.0, "B": 3.0}, sigma0=0.15, excess=1.0, p_bkg=1e-3, bkg_pe=2.0, bkg_sigma_log=0.5,
+            prior_sigma=[1.0, 1.0, 2.0, 2.0], window=[-20.0, 40.0], recentre=200.0, margin=20.0, capacity=32,
+            nsub=16)
+
+
+@pytest.fixture(scope="module")
+def base(tmp_path_factory):
+    L, _ = AF.layout(tmp_path_factory.mktemp("closure"))
+    cfg = AF.config()
+    scfg = replace(sipm.MU2E_CRV_SIPM)
+    params0 = EXP.params_from_config(cfg, scfg, L.geom, np.zeros(4 * L.nbars))
+    inputs = CL.Inputs(cfg, scfg, AF.tables(), np.random.default_rng(2).random((40, 40)) ** 4, params0)
+    p, u = AF.lines(L, 50, seed=31, spread=0.15)
+    lines = dict(event=np.arange(50) * 3 + 1000, p=p, u=u, t0=np.full(50, 150.0))
+    return dict(L=L, inputs=inputs, lines=lines)
+
+
+def _pulses(lik, obs, event, rng):
+    """Pulses of the seen slots of ``obs``: the event of the slot's line, its bar and SiPM, exp(log q) PE, a time near
+    the expected one (spread inside the gate)."""
+    t_exp = lik.resp(PT.B.AlignParams.zeros(lik.resp.L), lik.glob.params0)["time"]
+    l, k, s = np.nonzero(obs.seen)
+    return dict(event=np.asarray(event)[l], bar=lik.resp.pl.cand[l, k], sipm=s, pe=np.exp(obs.logq[l, k, s]),
+                time=t_exp[l, k, s] + rng.normal(0, 2.0, l.size))
+
+
+def _toy(b, spec, g, nu, seed):
+    """(lines, pulses) of toy observations drawn at (g, nu) for the lines of ``b``."""
+    empty = dict(event=np.zeros(0, np.int64), bar=np.zeros(0, np.int64), sipm=np.zeros(0, np.int64), pe=np.zeros(0),
+                 time=np.zeros(0))
+    lik, info = CL.build(spec, b["L"], b["lines"], empty, b["inputs"])
+    rng = np.random.default_rng(seed)
+    obs = PT.simulate(lik, g, nu, rng)
+    return lik, info, _pulses(lik, obs, b["lines"]["event"][info["lines"]], rng)
+
+
+def test_fit_from_pulses_recovers_injected_gaps_and_the_forecast_agrees(base):
+    spec = CL.FitSpec.from_json(SPEC)
+    g_true = np.array([1.5, -1.0, 0.05, 0.03])
+    nu_true = np.random.default_rng(32).normal(0, 1, (50, 4)) * np.array(spec.prior_sigma)
+    lik, _, pulses = _toy(base, spec, g_true, nu_true, seed=33)
+    out = CL.fit_lines(spec, base["L"], base["lines"], pulses, base["inputs"])
+    assert out["converged"], out["message"]
+    assert out["names"] == ["gap[0,0]", "gap[0,1]", "log_yield[A]", "tau[A]"]
+    assert out["n_fit"] == 50 and out["dropped_reach"] == 0
+    pull = (np.array(out["theta"]) - g_true) / np.array(out["errors"])
+    assert np.all(np.abs(pull) < 4), pull
+    fc = CL.forecast(lik, g_true, nu_true, n_toys=6, seed=34)
+    ratio = np.array(fc["errors"]) / np.array(out["errors"])
+    assert np.all((ratio > 0.6) & (ratio < 1.6)), ratio
+    json.dumps(CL._jsonable(out))
+    json.dumps(CL._jsonable(fc))
+
+
+def test_lines_the_selection_cannot_accept_are_dropped(base):
+    spec = CL.FitSpec.from_json(dict(SPEC, coincidence={"A": 2}))
+    lik, info, pulses = _toy(base, CL.FitSpec.from_json(SPEC), np.zeros(4), np.zeros((50, 4)), seed=35)
+    g = base["L"].geom
+    reach = PT.C.plan(base["L"], base["lines"]["p"], base["lines"]["u"], margin=spec.margin,
+                      capacity=spec.capacity)
+    n_reach = int(CL._reach_ok(base["L"], reach, {"A": 2}).sum())
+    lik2, info2 = CL.build(spec, base["L"], base["lines"], pulses, base["inputs"])
+    assert info2["dropped_reach"] == 50 - n_reach and 0 < n_reach < 50
+    assert info2["n_fit"] == n_reach - info2["dropped_selection"]
+    assert np.all(PT.selected(lik2.obs, lik2.coinc))
+    assert np.all(np.isin(g.sector[lik2.resp.pl.cand[lik2.resp.pl.valid]], [0, 1]))
+
+
+def test_replicas_are_stable_per_event():
+    ev = np.arange(20000) * 7 + 5
+    r = CL.replica_of(ev, 10, seed=3)
+    assert np.array_equal(r, CL.replica_of(ev, 10, seed=3))
+    perm = np.random.default_rng(1).permutation(ev.size)
+    assert np.array_equal(CL.replica_of(ev[perm], 10, seed=3), r[perm])           # depends on the id, not the order
+    assert not np.array_equal(r, CL.replica_of(ev, 10, seed=4))
+    counts = np.bincount(r, minlength=10)
+    chi2 = np.sum((counts - ev.size / 10) ** 2 / (ev.size / 10))
+    assert chi2 < 30
+    lines = dict(event=ev, p=np.zeros((ev.size, 3)))
+    parts = [CL.select_replica(lines, i, 10, seed=3)["event"] for i in range(10)]
+    assert sum(p.size for p in parts) == ev.size and np.unique(np.concatenate(parts)).size == ev.size
+
+
+def test_summaries_and_paired_responses():
+    rng = np.random.default_rng(5)
+    th = 1.0 + rng.normal(0, 0.2, (400, 2))
+    res = [dict(names=["a", "b"], theta=t.tolist(), errors=[0.2, 0.2], converged=True) for t in th]
+    s = CL.summarize(res, {"a": 1.0, "b": 1.0})
+    assert np.all(np.abs(np.array(s["pull_mean"])) < 0.2) and np.all(np.abs(np.array(s["pull_std"]) - 1) < 0.1)
+    s = CL.summarize(res, {"a": 0.9})
+    assert np.isclose(s["bias"][0], th[:, 0].mean() - 0.9) and np.isclose(s["bias"][1], th[:, 1].mean())
+    moved = [dict(names=["a", "b"], theta=(t + [0.5, 0.0]).tolist()) for t in th]
+    nominal = [dict(names=["a", "b"], theta=t.tolist()) for t in th]
+    pr = CL.paired_response(moved, nominal, {"a": 0.5})
+    assert np.isclose(pr["response"][0], 1.0) and pr["response_sem"][0] < 1e-12 and np.isnan(pr["response"][1])
+
+
+def test_lines_from_crvline_are_downward_unit_lines_through_the_reference_plane():
+    from crvfastsim.objective import crvline as CLN, k2_forecast as K2
+    out = dict(nev=3, okz=np.array([True, True, False]), okx=np.array([True, False, True]),
+               x0=np.array([10.0, 0, 0]), z0=np.array([-20.0, 0, 0]), sx=np.array([0.1, 0, 0]),
+               sz=np.array([-0.2, 0, 0]))
+    d = CL.lines_from_crvline(out, 1000.0, event=np.array([7, 8, 9]))
+    assert d["event"].tolist() == [7]
+    np.testing.assert_allclose(d["p"][0], [10.0 + K2.DET_X_OFFSET, CLN.Y_REF, 980.0])
+    np.testing.assert_allclose(np.linalg.norm(d["u"], axis=1), 1.0)
+    assert d["u"][0, 1] < 0
+    np.testing.assert_allclose(d["u"][0, [0, 2]] / d["u"][0, 1], [0.1, -0.2])
+
+
+def test_summarize_cli(tmp_path):
+    paths = []
+    for i, t in enumerate([[1.1, 2.0], [0.9, 2.2]]):
+        p = tmp_path / f"r{i}.json"
+        p.write_text(json.dumps(dict(names=["a", "b"], theta=t, errors=[0.1, 0.1], converged=True)))
+        paths.append(str(p))
+    truth = tmp_path / "truth.json"
+    truth.write_text(json.dumps({"a": 1.0, "b": 2.0}))
+    out = tmp_path / "s.json"
+    assert CL.main(["summarize", str(out), *paths, "--truth", str(truth)]) == 0
+    s = json.loads(out.read_text())
+    np.testing.assert_allclose(s["bias"], [0.0, 0.1], atol=1e-12)
