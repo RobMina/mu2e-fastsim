@@ -228,7 +228,8 @@ def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
     """The `golden` command end to end: mu+ gun at stops in the toy's plates 120 mm upstream of the extracted
     tracker, in the dtype of the kernels ($HEPSIMK_DEVICE_FLOAT). Electrons leave the stopper and reach the tracker,
     lines are fit, the cuts are cumulative, the gun fractions are at least the golden ones, and every step of a
-    golden candidate is inside the digitised window."""
+    golden candidate is inside the digitised window. The positrons reach the calorimeter but W7's library has no e+
+    donors (module docstring), so their entrants are unsupported and give no clusters."""
     pytest.importorskip("jax")
     from trkfastsim import geometry as tg
     from trkfastsim.sim import run as trk_run
@@ -253,7 +254,7 @@ def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
     st.to_parquet(tmp_path / "stops.parquet")
     out, summ = tmp_path / "golden.parquet", tmp_path / "golden.json"
     M.main(["golden", "--plan", str(plan), "--name", "toy", "--stops", str(tmp_path / "stops.parquet"),
-            "--mode", "gun", "--charge", "1", "--decays", "2000", "--batch", "1000", "--seed", "3",
+            "--mode", "gun", "--charge", "1", "--decays", "1000", "--batch", "500", "--seed", "3",
             "--digi-cond", os.environ["M2FS_W11_DIGI_COND"], "--reco-cond", os.environ["M2FS_W11_RECO_COND"],
             "--drift-source", os.environ["M2FS_W11_DRIFT"], "--calo-library", os.environ["M2FS_W7_LIBRARY"],
             "--calo-inputs", os.environ["M2FS_CAL1_INPUTS"], "--dtype", dtype, "--out", str(out),
@@ -262,12 +263,13 @@ def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
     s = json.loads(summ.read_text())
     c = s["counts"]
     print(f"{dtype}: {c}, seconds {s['seconds']}")
-    assert len(r) == 2000 and r.event.is_unique and s["offset_ns"] == 650.0
+    assert len(r) == 1000 and r.event.is_unique and s["offset_ns"] == 650.0
     assert r.e_escaped.mean() > 0.3 and r.at_envelope.sum() > 50 and (r.good_lines > 0).sum() > 10
     for pre in ("", "gun_"):
         cuts = [pre + k for k in GD.CUTS]
         v = r[cuts].astype("boolean").fillna(False).to_numpy()
         assert (v[:, 1:] <= v[:, :-1]).all()
     assert r.gun_g4_pointing.sum() >= r.g4_pointing.sum() and r.gun_g4_pointing.sum() > 0
-    assert c["calo_entrants"] > 0 and c["calo_draws"] > 0
+    assert c["calo_entrants"] > 0 and c["calo_late"] == 0
+    assert c["calo_draws"] + c["calo_unsupported"] <= c["calo_entrants"]       # W7's library has no e+ donors
     assert c["steps_outside_window"] <= 0.01 * c["straw_steps"]

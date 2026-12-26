@@ -18,6 +18,11 @@ window [0, hi] are both read out.
 Selections (S7, golden.select): `golden` columns with the tag (G1-G5 after t_tag, DELAYED_NS); `gun_` columns with
 every stop counted as tagged at its true stop time and the window [0, hi] (no tag, no delay: the per-stopped-muon
 fractions). Accidentals are not modelled.
+
+Calorimeter coverage (S5): W7's per-entrant library (calo_entry.make_calo_chain) holds conversion-electron donors,
+e- at ~100 MeV with few below 50 MeV, and no e+. A decay positron's entrant is unsupported (no donor, no cluster:
+counts["calo_unsupported"]) and a 10-53 MeV electron draws from the few low-energy donors of its cell, so G5 and
+golden are not physics results until S5 has a decay-electron library; the gun cuts G1-G4 do not use the calorimeter.
 """
 from __future__ import annotations
 
