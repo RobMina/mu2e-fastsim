@@ -346,8 +346,12 @@ def cmd_golden_calo(a):
         src = json.load(fh)
     if src.get("dtype") != a.dtype:
         raise SystemExit(f"the golden run was {src.get('dtype')}; redo its calorimeter in the same dtype")
+    if not src.get("calo") or src.get("entrants") != os.path.abspath(a.entrants):
+        raise SystemExit(f"{a.golden_summary} is not the golden run that saved {a.entrants} (--save-entrants)")
     t_start = time.perf_counter()
     rows = pd.read_parquet(a.rows)
+    if len(rows) != src.get("decays"):
+        raise SystemExit(f"{a.rows} has {len(rows)} rows, the golden run {src.get('decays')} decays")
     ent = pd.read_parquet(a.entrants)
     _, cc = _calo(a)
     key = jax.random.fold_in(jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(int(a.seed)),

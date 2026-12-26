@@ -235,7 +235,7 @@ def run_decays(chain, picks, rng, key, batch=5000):
         key, sub = jax.random.split(key)
         r, c = chain.run(d, rng, sub)
         rows.append(r)
-        if c.get("entrants") is not None:
+        if c.get("entrants") is not None and len(c["entrants"]):
             ents.append(c["entrants"])
         for k, v in c["counts"].items():
             tot["counts"][k] = None if v is None else tot["counts"].get(k, 0) + v
@@ -259,16 +259,17 @@ def redo_calo(rows, clusters, window_ns, gun_window_ns):
     clock, e.g. calo_entry.clusters on the saved entrants). Returns (rows with g5_calo, golden, calo, their gun_
     columns and calo_e_max replaced, counts golden and gun_golden). G1-G4 are the saved ones; the windows are the
     original run's (its summary's window_ns and gun_window_ns)."""
+    if clusters is None:
+        raise ValueError("redo_calo needs clusters (an empty frame for none)")
     out = rows.copy()
     gold = GD.calo_cuts(out[KEY + ["t_tag", "g1_tag", "g4_pointing"]].copy(), clusters, window_ns)
     gun = out[KEY].assign(t_tag=out["t"].to_numpy(float), g1_tag=_bool(out["gun_g1_tag"]),
                           g4_pointing=_bool(out["gun_g4_pointing"]))
     gun = GD.calo_cuts(gun, clusters, gun_window_ns)
-    for col in CALO_COLS:
-        out[col] = gold[col].to_numpy()
-        out["gun_" + col] = gun[col].to_numpy()
-    if clusters is not None:
-        out = out.drop(columns=["calo_e_max"], errors="ignore")
-        out = _per_event(clusters, "e_mev", "max", "calo_e_max", out, fill=0.0)
+    for col in CALO_COLS:                                      # nullable boolean, as select writes them
+        out[col] = gold[col].array
+        out["gun_" + col] = gun[col].array
+    e_max = _per_event(clusters, "e_mev", "max", "calo_e_max", out[KEY], fill=0.0)
+    out["calo_e_max"] = e_max["calo_e_max"].to_numpy(float)
     counts = {"golden": int(_bool(out["golden"]).sum()), "gun_golden": int(_bool(out["gun_golden"]).sum())}
     return out, counts

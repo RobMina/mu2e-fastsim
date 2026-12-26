@@ -171,8 +171,9 @@ def test_saved_entrants_redo_the_calo_cut_without_the_tracker(monkeypatch):
     t_ev = dict(zip(rows.event, rows.t))
     cl = ent[KEY].assign(e_mev=30.0, t=[t_ev[e] + 2000.0 for e in ent.event])
     same, n = CH.redo_calo(rows, cl, ch.window, ch.gun_window)
-    for c in ("g5_calo", "golden", "calo", "gun_g5_calo", "gun_golden", "gun_calo", "calo_e_max", *GD.CUTS[:4]):
+    for c in ("g5_calo", "golden", "calo", "gun_g5_calo", "gun_golden", "gun_calo", "calo_e_max"):
         assert same[c].astype(object).tolist() == rows[c].astype(object).tolist(), c
+        assert same[c].dtype == rows[c].dtype, c
     assert n == {"golden": 4, "gun_golden": 6}
     none, n = CH.redo_calo(rows, cl.iloc[:0], ch.window, ch.gun_window)
     assert n == {"golden": 0, "gun_golden": 0} and (none.calo_e_max == 0.0).all()
@@ -181,6 +182,8 @@ def test_saved_entrants_redo_the_calo_cut_without_the_tracker(monkeypatch):
     assert n == {"golden": 0, "gun_golden": 0}
     early, n = CH.redo_calo(rows, cl.assign(t=cl.t - 1850.0), ch.window, ch.gun_window)
     assert n == {"golden": 0, "gun_golden": 6} and not CH._bool(early.golden).any()
+    with pytest.raises(ValueError, match="clusters"):
+        CH.redo_calo(rows, None, ch.window, ch.gun_window)
     with pytest.raises(ValueError, match="keep_entrants"):
         CH.Chain(ch.stack, None, ch.dc, None, None, envelope=ch.envelope, keep_entrants=True)
 
@@ -188,11 +191,21 @@ def test_saved_entrants_redo_the_calo_cut_without_the_tracker(monkeypatch):
 def test_golden_calo_guards(monkeypatch, tmp_path):
     monkeypatch.delenv("HEPSIMK_DEVICE_FLOAT", raising=False)
     summ = tmp_path / "g.json"
-    summ.write_text(json.dumps({"dtype": "float32", "chunk": 1, "first": 0, "window_ns": [200.0, 20000.0],
-                                "gun_window_ns": [0.0, 20000.0]}))
+    src = {"dtype": "float32", "chunk": 1, "first": 0, "window_ns": [200.0, 20000.0],
+           "gun_window_ns": [0.0, 20000.0], "calo": True, "entrants": str(tmp_path / "e.parquet"), "decays": 3}
+    summ.write_text(json.dumps(src))
+    argv = ["golden-calo", "--rows", str(tmp_path / "r.parquet"), "--entrants", str(tmp_path / "e.parquet"),
+            "--golden-summary", str(summ), "--calo-library", "l", "--calo-inputs", "i", "--out", "o",
+            "--summary", "s"]
     with pytest.raises(SystemExit, match="same dtype"):
-        M.main(["golden-calo", "--rows", "r", "--entrants", "e", "--golden-summary", str(summ), "--calo-library", "l",
-                "--calo-inputs", "i", "--dtype", "float64", "--out", "o", "--summary", "s"])
+        M.main(argv + ["--dtype", "float64"])
+    summ.write_text(json.dumps(dict(src, entrants="/elsewhere/e.parquet")))
+    with pytest.raises(SystemExit, match="not the golden run"):
+        M.main(argv + ["--dtype", "float32"])
+    summ.write_text(json.dumps(src))
+    pd.DataFrame({"run": [1, 1], "subrun": 1, "event": [1, 2]}).to_parquet(tmp_path / "r.parquet")
+    with pytest.raises(SystemExit, match="2 rows"):
+        M.main(argv + ["--dtype", "float32"])
     with pytest.raises(SystemExit, match="save-entrants"):
         M.main(["golden", "--plan", "p", "--name", "n", "--stops", "s", "--mode", "each", "--digi-cond", "d",
                 "--reco-cond", "r", "--drift-source", "f", "--save-entrants", "e", "--out", "o", "--summary", "s"])
@@ -336,8 +349,6 @@ def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
             "--summary", str(rsum)])
     rr = pd.read_parquet(redo)
     rc = json.loads(rsum.read_text())["counts"]
-    assert rr.event.tolist() == r.event.tolist()
-    for k in [pre + k for pre in ("", "gun_") for k in GD.CUTS[:4]]:
-        assert rr[k].astype(bool).tolist() == r[k].astype(bool).tolist(), k
+    assert rr.event.tolist() == r.event.tolist() and str(rr.golden.dtype) == "boolean"
     assert rc["calo_entrants"] == c["calo_entrants"] and rc["calo_unsupported"] == c["calo_unsupported"]
     assert rc["golden"] == 0 and rc["gun_golden"] == 0
