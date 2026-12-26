@@ -69,8 +69,9 @@ Device mixing (``--device-mix``, with ``--surrogate``; exact): the pools' step c
 (``crvfastsim.deadtime.devicemix.DevicePools``); the host keeps fastmc.draw's draws (``fastmc.draw_donors``, the same
 generator and order) and ships each group's donor ids, and the device overlays their steps in fastmc.overlay's order
 before the surrogate program. The table equals the one from the host steps; the report adds ``device_mix`` (pool
-bytes, events and steps, donor tiers, donors per microbunch) and ``s_per_bunch`` device_mix and device_mix_put
-(the overlay is part of the response time; ``mix`` is then the host draws only).
+bytes, events and steps, donor tiers, donors per microbunch) and ``s_per_bunch`` device_mix (the group's donor
+arrays, their transfer and the overlay program) and device_mix_put (the transfer); the overlay is part of the response
+time, and ``mix`` is then the host draws and the donor bookkeeping (devicemix.DevicePools.batch).
 """
 from __future__ import annotations
 
@@ -826,8 +827,8 @@ def _surrogate_report(a, route, lib, precision, approx, law, pools, n_steps, int
                                 device=prof["run_s"] / n, get=prof["get_s"] / n, gather=prof["gather_s"] / n,
                                 compile=compile_s / n, response=timing["response"] / n, response_warm=warm / n,
                                 total_warm=(timing["mix"] + warm) / n,
-                                **({"device_mix": prof.get("mix_s", 0.0) / n, "device_mix_put": prof.get("mix_put_s", 0.0) / n}
-                                   if dmix is not None else {})),
+                                **({"device_mix": prof.get("mix_s", 0.0) / n,
+                                    "device_mix_put": prof.get("mix_put_s", 0.0) / n} if dmix is not None else {})),
                tiers=list(route.tiers), coinc=int(len(coinc["ev"])),
                **({"device_mix": dict(pool_bytes=dmix.bytes, pool_events=dmix.n_events, pool_steps=dmix.n_steps,
                                       donor_tiers=list(dmix.tiers),

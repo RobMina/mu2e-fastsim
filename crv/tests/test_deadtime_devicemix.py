@@ -65,12 +65,12 @@ def _draw_reference(pools, n, rng, law, approx, cursor=None):
 
 
 def _pools(seed, empty=True):
-    """Two files per stream with unique bars, some donor events empty."""
+    """Three files per stream (one without events) with unique bars, some donor events empty."""
     rng = np.random.default_rng(seed)
     pools, nbar = {}, 0
     for s in M.STREAMS:
         pools[s] = []
-        for nev in (40, 25):
+        for nev in (40, 0, 25):
             lengths = rng.integers(0 if empty else 1, 6, nev)
             p = _pool(s, lengths, rng)
             p.steps["bar"] = p.steps["bar"] + nbar
@@ -124,6 +124,14 @@ def test_device_overlay_gives_the_host_steps(dtype, mode, u):
         assert not st["event"][k:].any() and not st["bar"][k:].any()
 
 
+def test_pool_offsets_must_cover_the_steps():
+    pools = _pools(6)
+    p = pools["MuBeamFlash"][0]
+    pools["MuBeamFlash"][0] = M.Pool(p.name, p.stream, {k: v[:-1] for k, v in p.steps.items()}, p.first)
+    with pytest.raises(ValueError, match="offsets end at"):
+        DMX.DevicePools(pools, dtype="float64")
+
+
 def test_batch_rejects_donors_outside_their_pool():
     pools = _pools(4)
     dp = DMX.DevicePools(pools, dtype="float64", donor_quantum=64)
@@ -170,6 +178,11 @@ def test_surrogate_from_the_device_overlay_equals_the_host_route(dtype, u):
     dp = DMX.DevicePools(pools, dtype=dtype, donor_quantum=64)
     out = dev.apply_mixed(dp, dp.batch(n, mult, donors), timing, draws=draws)
     assert len(host["ev"]) > 0
+    surrogate_compiles = dev.stats["compiles"] - dp.stats["compiles"]
+    again = dev.apply(steps, timing, draws=draws)          # the host route reuses the programs apply_mixed compiled
+    assert dev.stats["compiles"] - dp.stats["compiles"] == surrogate_compiles
+    for k in again:
+        np.testing.assert_array_equal(again[k], host[k], err_msg=k)
     for k in host:
         np.testing.assert_array_equal(out[k], host[k], err_msg=k)
     _same(S.apply(steps, timing, lib, _units(), None, draws=draws), out, dtype)

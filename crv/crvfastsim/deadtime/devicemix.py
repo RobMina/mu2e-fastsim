@@ -76,6 +76,9 @@ class DevicePools:
             if not pools.get(s):
                 raise ValueError(f"no pool for stream {s}")
             files += pools[s]
+        for p in files:
+            if len(p.steps["bar"]) != int(p.first[-1]):
+                raise ValueError(f"pool {p.name}: {len(p.steps['bar'])} steps, its offsets end at {int(p.first[-1])}")
         nev = np.array([p.nevents for p in files], np.int64)
         nst = np.array([int(p.first[-1]) for p in files], np.int64)
         fev = np.r_[0, np.cumsum(nev)]                   # global first event of each file
