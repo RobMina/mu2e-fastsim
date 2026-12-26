@@ -20,7 +20,8 @@ distance is taken in the keys :data:`KEYS`: cos(theta) of the direction about +z
 and the entrance x, y, u_x, u_y and |p|, each scaled so that :data:`SPREAD_STEP` of its per-species spread in the
 training starts counts as :data:`COS_SCALE` in cos(theta), the |p| step divided by the build's ``p_weight``
 (:data:`P_WEIGHT`; above 1 the |p| match is tighter: the |p| change is transferred additively, and the fate of a
-low-|p| query, which ranges out or not, depends steeply on |p|). There
+low-|p| query, which ranges out or not, depends steeply on |p|; the scaled distances grow with the weight while
+MAX_DISTANCE stays, so more draws are level 1). There
 is no azimuth fold: the TS bends in x and is not symmetric about any axis, so the entrance position and direction are
 keys and every donor outcome is used in the global frame.
 
@@ -349,8 +350,9 @@ def build(records, identity, storage=np.float32, train_dtype="unrecorded", nf=NF
     the |p| key (:data:`P_WEIGHT`); p_tail: the tail quantile of the |p| bins (:data:`P_TAIL`). Both are stored."""
     if int(nf) < 1 or int(window_cap) < K:
         raise ValueError(f"tslib.build: nf must be >= 1 (got {nf}) and window_cap >= K = {K} (got {window_cap})")
-    if not float(p_weight) > 0 or not 0 <= float(p_tail) < 0.5:
-        raise ValueError(f"tslib.build: p_weight must be > 0 (got {p_weight}) and p_tail in [0, 0.5) (got {p_tail})")
+    if not (np.isfinite(float(p_weight)) and float(p_weight) > 0) or not 0 <= float(p_tail) < 0.5:
+        raise ValueError(f"tslib.build: p_weight must be finite and > 0 (got {p_weight}) and p_tail in [0, 0.5) "
+                         f"(got {p_tail})")
     rec = concat(records) if isinstance(records, (list, tuple)) else records
     st = np.dtype(storage)
     sp = rec["species"].astype(np.int64)
@@ -460,9 +462,11 @@ def manifest(tab, **provenance):
 
 
 def _p_config(tab):
-    """The |p| build constants of a library: its p_weight and p_tail (a library built before they were stored:
-    weight 1 and the whole |p| range, as it was built)."""
-    return dict(p_weight=float(tab.get("p_weight", 1.0)), p_tail=float(tab.get("p_tail", 0.0)))
+    """The |p| build constants of a library for its config hash: its p_weight and p_tail, none when they are weight 1
+    and tail 0 (the whole |p| range), which is how a library built before they were stored was built, so its hash
+    is unchanged."""
+    c = dict(p_weight=float(tab.get("p_weight", 1.0)), p_tail=float(tab.get("p_tail", 0.0)))
+    return {} if c == dict(p_weight=1.0, p_tail=0.0) else c
 
 
 def save(path, tab, **provenance):
@@ -889,13 +893,15 @@ def main(argv=None):
             s.add_argument("--window-cap", type=int, default=WINDOW_CAP,
                            help="candidate donors per draw, at most (default %(default)s)")
             s.add_argument("--p-weight", type=float, default=P_WEIGHT,
-                           help="weight of the |p| key, > 0 (default %(default)s; above 1: a tighter |p| match)")
+                           help="weight of the |p| key, finite and > 0 (default %(default)s; above 1: a tighter |p| match, "
+                                "more level-1 draws)")
             s.add_argument("--p-tail", type=float, default=P_TAIL,
                            help="the |p| bins span the training |p| between this quantile and 1 - it, in [0, 0.5) "
                                 "(default %(default)s)")
     a = ap.parse_args(argv)
-    if a.command == "build" and not (a.p_weight > 0 and 0 <= a.p_tail < 0.5):
-        ap.error(f"--p-weight must be > 0 (got {a.p_weight}) and --p-tail in [0, 0.5) (got {a.p_tail})")
+    if a.command == "build" and not (np.isfinite(a.p_weight) and a.p_weight > 0 and 0 <= a.p_tail < 0.5):
+        ap.error(f"--p-weight must be finite and > 0 (got {a.p_weight}) and --p-tail in [0, 0.5) "
+                 f"(got {a.p_tail})")
     from_records = a.command == "build" and a.records
     if not from_records and (not a.reference or a.n is None or a.frac is None):
         ap.error("give --reference, --n and --frac" + (" (or --records)" if a.command == "build" else ""))
