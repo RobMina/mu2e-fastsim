@@ -30,6 +30,15 @@ WORKFLOW = Workflow(
             fidelity="full_length", alternative=PORT,
             stock="full-length pulse fit port (reco.pulsefit.reconstruct_full; stock Minuit oracle reco.stockfit)",
             switch="runchain --jax (absent: NumPy response, full-length fit)"),
+        Approximation(
+            "sipm_recovery", "with --jax: the SiPM pixel model with recovery (a pixel hit again within a few time "
+            "constants gives less charge and fires less often) or every hit on a fully recovered pixel (one PE; no "
+            "sort into pixel streams or scan; the same photon pixels, cross-talk and draws, so equal wherever no "
+            "pixel is hit twice)",
+            levels=("on", "off"), default="on", sets={"off": {"sipm_recovery": False}},
+            fidelity="on", alternative=PORT,
+            stock="CrvSiPMCharges pixel model (response.sipm NumPy port; JAX twin response.sipm_jax)",
+            switch="runchain --no-sipm-recovery"),
     ),
     fixed={
         "straight_line_transport": "Geant4 transport; the stock-equivalent input is " + STEPS_INPUT,

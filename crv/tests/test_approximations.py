@@ -83,3 +83,14 @@ def test_merge_refuses_shards_with_different_levels(tmp_path):
     (tmp_path / "c.json").write_text(json.dumps(a))
     res = runchain.merge([str(tmp_path / "a.json"), str(tmp_path / "c.json")], str(tmp_path))
     assert res["approximations"] == a["approximations"]
+
+
+def test_sipm_recovery_level_reaches_runchain(monkeypatch):
+    """sipm_recovery: on (default) passes today's options; off sets the runchain option (ChainConfig.sipm_recovery);
+    the NumPy path refuses it before any asset is read."""
+    assert _runchain_kw(monkeypatch, ["--jax"])["sipm_recovery"] is True
+    kw = _runchain_kw(monkeypatch, ["--jax", "--approx", "sipm_recovery=off"])
+    assert kw["sipm_recovery"] is False and kw["approximations"].non_default() == ["sipm_recovery"]
+    assert _runchain_kw(monkeypatch, ["--jax", "--no-sipm-recovery"])["sipm_recovery"] is False
+    with pytest.raises(SystemExit):
+        runchain._resolve(None, "nominal", None, None, False, None, None, None, sipm_recovery=False)

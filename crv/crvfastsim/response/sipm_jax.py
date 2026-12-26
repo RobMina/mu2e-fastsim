@@ -45,9 +45,11 @@ def long_buckets(r):
     return _lib.long_buckets(r, LONG_SL, LONG_LL)
 
 
-def run_device_sipm(args, cfg, *, pixel_override=None, draws="offset"):
-    """device_sipm with the default long table, retried once with measured buckets on a stream overflow."""
-    return _lib.run_device_sipm(args, cfg, pixel_override=pixel_override, draws=draws, dtype=dprec.FLOAT,
+def run_device_sipm(args, cfg, *, pixel_override=None, draws="offset", recovery=True):
+    """device_sipm with the default long table, retried once with measured buckets on a stream overflow.
+    recovery: False is the library's approximation without recovery (every hit on a fully recovered pixel)."""
+    return _lib.run_device_sipm(args, cfg, pixel_override=pixel_override, draws=draws, recovery=recovery,
+                                dtype=dprec.FLOAT,
                                 tables=(STREAM_L, LONG_SL, LONG_LL),
                                 device=lambda *a, **k: device_sipm(*a, **k))   # this module's, read at call time
 
@@ -62,14 +64,17 @@ def _host_fallback(*args, **kwargs):
 
 
 def simulate(chan, time, photon, pmap, cfg, rng, key, t_end=1e5, max_photons=1 << 23,
-             *, t_start=0.0, thermal_chans=None):
+             *, t_start=0.0, thermal_chans=None, recovery=True):
     """JAX equivalent of sipm.simulate, with opt-in thermal noise and no traps.
 
     thermal_chans must list every eligible channel/event label once, including labels without photons.
     Thermal attempts are generated on the host and share device recovery/cross-talk with optical hits.
     Returns the same dict (host arrays); dark hits and their descendants have photon id -1.
     Chunks that overflow are redone with the numpy port only when thermal_rate is zero.
+    recovery: False is the approximation sipm_recovery "off" (scintfibrefastsim sipm_pixel_jax recovery=False: every
+    hit on a fully recovered pixel, the same draws); only a cross-talk candidate overflow then reaches the numpy port.
     """
     SI.check_grid(cfg, "sipm_jax")
     return _lib.simulate(chan, time, photon, pmap, cfg, rng, key, t_end, max_photons, t_start=t_start,
-                         thermal_chans=thermal_chans, dtype=dprec.FLOAT, host_fallback=_host_fallback, run=_run)
+                         thermal_chans=thermal_chans, dtype=dprec.FLOAT, host_fallback=_host_fallback, run=_run,
+                         recovery=recovery)

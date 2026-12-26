@@ -233,7 +233,8 @@ def charges(steps, pdg, geom, cond, cfg, rng, key, tabs, pmap, status, event_key
         k2, sub = jax.random.split(k2)
         args = (slot, time, valid, sub, cum, pmap.shape[1], dead_d, q_ct, scfg.overvoltage,
                 scfg.time_constant, scfg.p1, scfg.p2, scfg.capacitance, NB, *Ms, Ntot)
-        r = sipm_jax.run_device_sipm(args, scfg, draws="offset" if caps is None else "section")
+        r = sipm_jax.run_device_sipm(args, scfg, draws="offset" if caps is None else "section",
+                                     recovery=cfg.sipm_recovery)
         if bool(r["overflow"]):
             ch, tm, ph = (np.asarray(x)[:m] for x in (lab_c, time, pho_c))
             outs.append(SI.simulate(ch, dprec.host(tm), ph, pmap, scfg, rng, t_end=t_end))

@@ -174,6 +174,9 @@ def build_parser():
             sp.add_argument("--device-refit", action="store_true",
                             help="with --jax: waveforms the short pulse fit flags are refit on the device at full "
                                  "length before any numpy refit (reco.chain_jax._device_refit)")
+            sp.add_argument("--no-sipm-recovery", dest="sipm_recovery", action="store_false",
+                            help="with --jax: approximation sipm_recovery off: every SiPM hit on a fully recovered "
+                                 "pixel (no recovery or saturation; ChainConfig.sipm_recovery)")
             sp.add_argument("--resident-response", action=argparse.BooleanOptionalAction, default=None,
                             help="with --jax: photons stay on the device into the SiPM stage (same charges as the "
                                  "two-stage twins; response.resident). Default: on with --jax unless "

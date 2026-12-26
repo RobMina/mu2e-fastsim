@@ -83,6 +83,8 @@ class ChainConfig:
                                         # device at full length (reco.chain_jax._device_refit) before any numpy refit
     resident_response: bool = False     # JAX: photons stay on the device into the SiPM stage (response.resident;
                                         # the same draws and charges as the two-stage twins, no thermal noise)
+    sipm_recovery: bool = True          # JAX SiPM twin: False = approximation sipm_recovery "off" (every hit on a
+                                        # fully recovered pixel; scintfibrefastsim sipm_pixel_jax recovery=False)
 
 
 # light-propagation keys (extracted v04): sectors, TAG = every muon tagger, and modules (photons.bar_keys)
@@ -161,6 +163,11 @@ def charges(steps, parts, geom, cond, cfg, rng, key=None, tabs=None, pmap=None, 
         pdg = steps.merge(parts[tables.KEY + ["key", "pdg"]].rename(columns={"key": "sp"}), on=tables.KEY + ["sp"],
                           how="left").pdg.fillna(0).to_numpy()
     t0 = _time.perf_counter()
+    if not cfg.sipm_recovery and not cfg.jax:
+        raise ValueError("sipm_recovery off is an approximation of the JAX SiPM twin; the NumPy port has no such level")
+    if not cfg.sipm_recovery and cfg.fused_response:
+        raise ValueError("sipm_recovery off is not in the fused response (response.device); use the resident or "
+                         "two-stage JAX response")
     if cfg.jax and cfg.fused_response:
         import jax
         from .response import device as DV
@@ -205,7 +212,7 @@ def charges(steps, parts, geom, cond, cfg, rng, key=None, tabs=None, pmap=None, 
     label = event_key(steps)[s] * CHAN_MULT + c
     t0 = _time.perf_counter()
     if cfg.jax:
-        Q = sipm_jax.simulate(label, t, s, pmap, cfg.sipm, rng, k2, t_end=cfg.window[1])
+        Q = sipm_jax.simulate(label, t, s, pmap, cfg.sipm, rng, k2, t_end=cfg.window[1], recovery=cfg.sipm_recovery)
     else:
         Q = SI.simulate(label, t, s, pmap, cfg.sipm, rng, t_end=cfg.window[1])
     timers["sipm_s"] = timers.get("sipm_s", 0.0) + _time.perf_counter() - t0
