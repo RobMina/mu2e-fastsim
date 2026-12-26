@@ -1,4 +1,4 @@
-"""align.bars: the CRV bar geometry as a JAX function of alignment parameters (route R, R1).
+"""align.bars: the CRV bar geometry as a JAX function of alignment parameters.
 
 The absolute centres equal, bit for bit, the CRVGeometry rebuilt (geometry.from_offline_config) from the counters file
 edited as the parameters say, at nominal and under moves (sector and common offsets, module translations and gaps,

@@ -1,4 +1,4 @@
-"""The CRV bar geometry as a JAX function of alignment parameters: ``bars(theta)`` (route R, component R1).
+"""The CRV bar geometry as a JAX function of alignment parameters: ``bars(theta)``.
 
 ``geometry.from_offline_config`` builds the bars of an Offline counters file on the host (NumPy), so moving a module
 means editing the file and rebuilding. Here the same placement is a traced function of :class:`AlignParams`, so an
@@ -15,7 +15,7 @@ alignment or calibration fit can differentiate through it:
 * ``layer_offset`` [S] (mm): change of ``crs.layerOffset`` (the layer stagger) for one sector;
 * ``module_rotation`` [S, M, 3] (mrad): a rotation of each module about its centre (the mean of its bar centres after
   the translations), the rotation vector (wx, wy, wz) about the Mu2e axes, R = exp([w]x). To first order it is any
-  small-angle convention (crvalign3d's, K2's Rz Ry Rx); it stays orthonormal, so the bars stay boxes.
+  small-angle convention (e.g. Rz Ry Rx); it stays orthonormal, so the bars stay boxes.
 
 S is the number of sectors and M the largest number of modules of a sector (entries past a sector's modules are
 unused). Every field is a delta from the counters file the :class:`BarLayout` was read from; ``AlignParams.zeros``
@@ -26,7 +26,8 @@ Two forms of the result:
 * :func:`centres` (float64): the absolute bar centres in the operation order of ``geometry.from_offline_config``.
   Without rotations it equals, bit for bit, the ``CRVGeometry`` rebuilt from the counters file edited as
   :func:`edited_text` edits it (per-sector pitch and stagger: each sector's rows from its own edited copy, since the
-  file's gap and offset keys are global). A rotation adds ``(R - I) (c - pivot)``, exactly zero at zero angle.
+  file's gap and offset keys are global). A rotation adds ``(R - I) (c - pivot)``, exactly zero at zero angle. Bit equality holds op by
+  op (eager, as the host helpers call it): under ``jax.jit`` XLA may fuse a multiply and an add into one rounding.
 * :func:`bars` (float32 or float64): the displacement of every bar centre from the file's geometry, its axes and half
   lengths, computed from the deltas (the placement is linear in every translation parameter), so float32 keeps
   sub-micron precision; the chords (``align.chords``) take line positions relative to the nominal centres.
@@ -116,6 +117,15 @@ class BarLayout:
         return self.geom.nbars
 
 
+def _x64():
+    """jax.numpy with 64-bit types enabled (the float64 centres and the host helpers need them; importing this module
+    does not import JAX, so the no-JAX test lanes can)."""
+    import jax
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+    return jnp
+
+
 def layout(path_or_config) -> BarLayout:
     """:class:`BarLayout` of a counters file (path) or of its parsed declarations (dict)."""
     c = (path_or_config if isinstance(path_or_config, dict)
@@ -190,7 +200,7 @@ def centres(L: BarLayout, theta: AlignParams):
     """(centre [n, 3], axes [n, 3, 3]) in float64: the absolute bar centres in ``geometry.from_offline_config``'s
     operation order, then each module rotated about its centre. Bit for bit the CRVGeometry of the edited file
     (:func:`edited_text`) when the rotations are zero."""
-    import jax.numpy as jnp
+    jnp = _x64()
     f64 = jnp.float64
     th = theta.astype(f64)
     g = L.geom
@@ -250,7 +260,7 @@ def bars(L: BarLayout, theta: AlignParams, dtype=None) -> Bars:
     """:class:`Bars` of ``theta`` in ``dtype`` (default: theta's): displacements from the file's centres, axes, half
     lengths (module docstring)."""
     import jax
-    import jax.numpy as jnp
+    jnp = _x64()
     dt = jnp.dtype(dtype) if dtype is not None else jnp.result_type(*jax.tree_util.tree_leaves(theta))
     th = theta.astype(dt)
     g = L.geom
@@ -297,7 +307,7 @@ def edits(L: BarLayout, theta: AlignParams, sector=None) -> dict:
     layerOffset set to that sector's values (these keys are global, so each sector's bars come from its own copy).
     Rotations have no counters-file form and are refused. Values are formed in float64 exactly as :func:`centres` forms
     them and written in repr, so they parse back to the same numbers."""
-    import jax.numpy as jnp
+    jnp = _x64()
     th = AlignParams(*(jnp.asarray(v, jnp.float64) for v in theta))
     if np.any(np.asarray(th.module_rotation) != 0):
         raise ValueError("module rotations have no counters-file form")
@@ -340,6 +350,7 @@ def moved_geometry(L: BarLayout, theta: AlignParams) -> G.CRVGeometry:
     sampled chain in a moved geometry."""
     if np.any(np.asarray(theta.module_rotation) != 0):
         raise ValueError("CRVGeometry has axis-aligned bars only: module rotations cannot be represented")
+    _x64()
     import jax
     with jax.default_device(jax.devices("cpu")[0]):
         c, _ = centres(L, theta)
