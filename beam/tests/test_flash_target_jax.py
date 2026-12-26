@@ -191,6 +191,10 @@ def test_empty_input_explicitly_rejected(vacuum_geom):
 def test_partial_magnetic_msc_step_matches_current_core(unroll):
     # A literal current-core one-step reference, for both charges, also exercises
     # the partial-slab projection when max_steps ends before a crossing completes.
+    # A core msc step that ends on a face leaves the slab there (hepsimkernels
+    # eslab_jax: "exited"); the navigator then carries that lane on through the
+    # vacuum in the same iteration, so its position, direction and path are the
+    # core's only at the face: such a lane is checked to have left through it.
     import jax.numpy as jnp
     g = _geom()
     n = 32
@@ -214,10 +218,21 @@ def test_partial_magnetic_msc_step_matches_current_core(unroll):
         assert np.all(np.asarray(r["capped"])[ids])
         for name in FN.TOTAL_FIELDS + ("T",):
             np.testing.assert_allclose(r["state"][name][ids], after[name], rtol=1e-11, atol=1e-11)
-        np.testing.assert_allclose(r["state"]["x"][ids], np.asarray(after["x"]) + x[ids] - [0., 0., 2.5],
-                                   atol=1e-9)
-        np.testing.assert_allclose(r["state"]["u"][ids], after["d"], atol=1e-11)
-        np.testing.assert_allclose(r["state"]["s"][ids], after["path"], atol=1e-11)
+        out = np.asarray(after["exited"])
+        inside = ~out      # a lane that stopped keeps the core position in the navigator too (no vacuum leg)
+        assert inside.sum() >= m // 2          # the partial-slab projection is exercised
+        xg = np.asarray(after["x"]) + x[ids] - [0., 0., 2.5]
+        np.testing.assert_allclose(r["state"]["x"][ids][inside], xg[inside], atol=1e-9)
+        np.testing.assert_allclose(r["state"]["u"][ids][inside], np.asarray(after["d"])[inside], atol=1e-11)
+        np.testing.assert_allclose(r["state"]["s"][ids][inside], np.asarray(after["path"])[inside], atol=1e-11)
+        # a lane the core step put on a face (z 0 or 5 of the 5 mm slab, pointing out) has left the slab
+        # through that face: it is beyond it, and its path is at least the core's
+        face = np.asarray(after["x"])[out, 2]
+        far = np.abs(face - 5.) <= 1e-9
+        assert np.all(far | (np.abs(face) <= 1e-9))
+        z = r["state"]["x"][ids][out, 2] - (x[ids][out, 2] - 2.5)
+        assert np.all(np.where(far, z >= 5. - 1e-9, z <= 1e-9))
+        assert np.all(r["state"]["s"][ids][out] >= np.asarray(after["path"])[out] - 1e-11)
         np.testing.assert_array_equal(r["count"][ids], emitted.valid)
         np.testing.assert_allclose(r["records"]["energy"][ids, 0], emitted.energy, atol=1e-11)
         valid = np.asarray(emitted.valid)

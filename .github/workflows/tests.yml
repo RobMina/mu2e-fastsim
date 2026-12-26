@@ -42,7 +42,9 @@ name: tests
 # --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped, workers at 6.6/4.6/2.1/2.0 GB) and the runner
 # was shut down. With two shards and two workers, the shard holding test_tsdevice.py and test_cechain_jax.py peaked
 # at 13-14 GB and then filled the runner in both float tiers (15.7 GB used, 2.2-2.7 GB swapped, one worker at 11.5-11.8
-# GB). The pytest step logs the runner's memory once a minute ("[mem]" lines), so a runner that is lost mid-run ("lost
+# GB); with test_tsdevice.py the only heavy device file of its shard one worker still reached ~12 GB, so test_tsdevice.py and
+# test_transport_resident.py release JAX's caches after every test under --runslow. The pytest step logs the runner's
+# memory once a minute ("[mem]" lines), so a runner that is lost mid-run ("lost
 # communication with the server", "received a shutdown signal") leaves its last memory reading in the log.
 on:
   pull_request:
