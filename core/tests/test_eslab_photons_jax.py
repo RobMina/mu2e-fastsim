@@ -198,23 +198,6 @@ def test_finite_state_only_matches_records_with_physical_tables(tables, positron
                     assert np.isfinite(av).all(), name
                 else:
                     np.testing.assert_array_equal(av, bv, err_msg=name)
-        if not np.asarray(final["exited"])[4:16].all():   # DIAG (temporary)
-            np.set_printoptions(precision=17, linewidth=250)
-            ex = np.asarray(final["exited"])
-            for i in np.flatnonzero(~ex[4:16]) + 4:
-                print("DIAG seed", seed, "lane", i, "mi", int(mi[i]), "params", positron, msc, field)
-                for k in range(steps):
-                    h = {nm: np.asarray(history[nm])[k, i] for nm in history}
-                    x = h["x"]
-                    print("DIAG step", k, "x", x, "r", repr(np.hypot(x[0], x[1])), "d", h["d"], "T", repr(h["T"]),
-                          "path", repr(h["path"]), "st", h["stopped"], "ex", h["exited"],
-                          {nm: h[nm] for nm in ("nph", "nde", "it") if nm in h})
-                xf = np.asarray(final["x"])[i:i + 1]
-                df = np.asarray(final["d"])[i:i + 1]
-                pm = np.sqrt(float(np.asarray(final["T"])[i]) * (float(np.asarray(final["T"])[i]) + 2 * 0.51099895))
-                c = A.crossing(jnp.asarray(xf), jnp.asarray(df), pm, -1.0 if not positron else 1.0,
-                               None if B is None else B[i:i + 1], 100.0, 10.0, 10.0, 1.0, 5.0)
-                print("DIAG crossing", c, "safety", A.safety(jnp.asarray(xf), 10.0, 10.0, 1.0, 5.0))
         assert np.asarray(final["exited"])[4:16].all()
         assert np.asarray(photons.valid).any()
         np.testing.assert_array_equal(np.asarray(rhistory["nph"])[-1], np.asarray(photons.valid).sum(axis=0))
