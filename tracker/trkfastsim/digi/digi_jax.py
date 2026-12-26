@@ -884,11 +884,23 @@ def _electronics_parts_cached(c, cap, pair_cap, batch, entries=None, saturation_
     return SimpleNamespace(run=run, pool_saturate=pool_saturate, pool_finish=pool_finish, srows=srows)
 
 
-def digitize(st, nev, c, key, stats=None, *, event_timing=None):
+def event_offset_checked(event_offset, nev):
+    """event_offset as an int: >= 0, and offset + nev events within the 32-bit event word of step_ids."""
+    off = int(event_offset)
+    if off != event_offset or off < 0 or off + int(nev) > 2**32:
+        raise ValueError(f"event_offset must be an integer in [0, 2**32 - nev], not {event_offset!r}")
+    return off
+
+
+def digitize(st, nev, c, key, stats=None, *, event_timing=None, event_offset=0):
     """Digitise flat steps with an explicit JAX key, returning host arrays like digi.digitize.
 
     Host boundaries select and pack variable-sized arrays; ionisation and electronics
     are JAX kernels. Conditions must be immutable for the life of the kernel cache.
+    event_offset: the events of st are events event_offset .. event_offset + nev - 1 of a larger population. Their
+    draws (step_ids, panel jitter, electronics) are keyed by that global index, so a caller that splits the population
+    into chunks and passes each chunk's first event here (one key for all chunks) gets the same digis for any chunking.
+    Outputs keep the chunk-local `ev`. 0: the draws of the events 0 .. nev - 1 (the default, as before).
     """
     from trkfastsim.digi.digi_clusters_jax import make_clusters, step_ids, cluster_rank
     from trkfastsim.digi.timing import step_times, ghost_indices
@@ -897,6 +909,7 @@ def digitize(st, nev, c, key, stats=None, *, event_timing=None):
     for field in ("t", "eion", "len", "width", "x0", "y0", "z0", "x1", "y1", "z1"):
         if not np.isfinite(st[field]).all():
             raise ValueError(f"nonfinite step {field}")
+    off = event_offset_checked(event_offset, nev)
     sid, ev = st["sid"].astype(np.int64), st["ev"].astype(np.int64)
     if np.any(ev < 0) or np.any(ev >= nev):
         raise ValueError("step event index outside event population")
@@ -912,7 +925,7 @@ def digitize(st, nev, c, key, stats=None, *, event_timing=None):
     idx = np.flatnonzero((st["eion"] > c.minstepE) & (inwin | ra))
     if not len(idx):
         return _empty(c)
-    ids = step_ids(np.asarray(ev))           # every row of st is a step
+    ids = step_ids(np.asarray(ev) + off)     # every row of st is a step; keyed by the global event index
     cs, pos, ne = make_clusters(random.fold_in(key, 0), c, st, idx, ids)
     if not len(cs):
         return _empty(c)
@@ -945,7 +958,7 @@ def digitize(st, nev, c, key, stats=None, *, event_timing=None):
     straw_us = reference.unique_straw(straw_sid)
     straw_ra = ((straw_sid & 0x7f) >= c.allStraw) & np.isin(straw_sid >> 10, c.allPlanes)
     panel = reference.unique_panel(straw_sid)
-    jitter = _panel_jitter(random.fold_in(key, 2), straw_ev, panel, c.eventWindowMarkerROCJitter)
+    jitter = _panel_jitter(random.fold_in(key, 2), straw_ev + off, panel, c.eventWindowMarkerROCJitter)
     counts = np.bincount(inst, minlength=ns)
     if c.onspill:
         buffer = (c.nADCSamples - c.nADCPresamples) * c.ADCPeriod
@@ -994,7 +1007,8 @@ def digitize(st, nev, c, key, stats=None, *, event_timing=None):
                 steps[:nb, end] = cs[ix]
             su = np.zeros(batch, np.int64); sr = np.zeros(batch, bool); sk = np.zeros(batch, np.int64)
             live = np.arange(batch) < nb; ji = np.zeros(batch)
-            su[:nb], sr[:nb], sk[:nb], ji[:nb] = straw_us[which], straw_ra[which], ukey[which], jitter[which]
+            sk[:nb] = ukey[which] + off * 65536          # the electronics keys: global event, straw
+            su[:nb], sr[:nb], ji[:nb] = straw_us[which], straw_ra[which], jitter[which]
             extra = ()
             if df.SINGLE:   # float32: times relative to the straw's first cluster, floored to a COMMON_PERIOD
                 valid = np.arange(cap)[None, None, :] < n[:nb, :, None]
