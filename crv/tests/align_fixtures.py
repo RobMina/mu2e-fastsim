@@ -1,4 +1,4 @@
-"""Synthetic inputs of the route-R forward tests (align.chords, align.expected): a small counters file, a synthetic
+"""Synthetic inputs of the alignment forward tests (align.chords, align.expected): a small counters file, a synthetic
 lookup table and response configuration (no Mu2e assets), and line sets."""
 import numpy as np
 
@@ -72,8 +72,20 @@ def table(seed=0):
                               0.126, 0.0, np.array([[0.5, 0], [1, 20.0]]), np.array([[0.5, 0], [1, 20.0]]), edges, T)
 
 
-def config():
-    return PH.ResponseConfig(sectors={"A": PH.SectorConfig("synth", 0, 39794.0), "B": PH.SectorConfig("synth", 0, 28610.0)},
+def tables(seed=0):
+    """{"synth": the synthetic table (no reflector), "synthR": the same with a reflector}."""
+    from dataclasses import replace
+    T = table(seed)
+    return {"synth": T, "synthR": replace(T, reflector=1)}
+
+
+def config(reflectors=(0, 0)):
+    """Response configuration of sectors A and B with the given reflector settings (0: read out at both ends, table
+    "synth"; -1 or +1: a reflector at one end, table "synthR")."""
+    tab = {r: ("synth" if r == 0 else "synthR") for r in reflectors}
+    ra, rb = reflectors
+    return PH.ResponseConfig(sectors={"A": PH.SectorConfig(tab[ra], ra, 39794.0),
+                                      "B": PH.SectorConfig(tab[rb], rb, 28610.0)},
                              photon_yield_scale=0.5, atten_ratio={"A": 0.9}, speed_ratio={"A": 1.1})
 
 

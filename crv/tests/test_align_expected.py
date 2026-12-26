@@ -1,4 +1,4 @@
-"""align.expected: the expected CRV response on traced chords (route R, R3).
+"""align.expected: the expected CRV response on traced chords.
 
 On a synthetic counters file and lookup table (no Mu2e assets): in a moved geometry the response equals
 response.expected.ExpectedResponse on host rows built from the same chords (the host path: world steps, the CRVGeometry
@@ -38,20 +38,30 @@ def setup(tmp_path_factory):
     mass = PH.particle_props(np.array([13]))[0][0]
     beta = PH.beta_of(np.full(len(p), P_MU), np.full(len(p), P_MU), np.full(len(p), mass))
     t0 = np.random.default_rng(22).uniform(100, 200, len(p))
-    tables = {"synth": AF.table()}
+    tables = AF.tables()
     return dict(L=L, p=p, u=u, pl=pl, beta=beta, t0=t0, tables=tables, cfg=AF.config(),
                 pmap=np.random.default_rng(2).random((40, 40)) ** 4, scfg=replace(sipm.MU2E_CRV_SIPM),
                 theta=AF.theta(L, np.random.default_rng(23)))
 
 
-def _params(s, **kw):
-    p = EXP.params_from_config(s["cfg"], s["scfg"], s["L"].geom, np.zeros(4 * s["L"].nbars))
+def _params(s, random=False, **kw):
+    """Parameters of the setup's configuration; ``random``: per-channel deviation, gain and t0 drawn at random (so
+    that a channel or bar indexing error shows)."""
+    n = 4 * s["L"].nbars
+    rng = np.random.default_rng(31)
+    p = EXP.params_from_config(s["cfg"], s["scfg"], s["L"].geom, rng.normal(0, 0.1, n) if random else np.zeros(n))
+    if random:
+        p = p._replace(gain=rng.uniform(0.8, 1.2, n), t0=rng.uniform(-3, 3, n))
     return p._replace(**kw)
 
 
 def _resp(s, **kw):
     return AE.ChordResponse(s["L"], s["pl"], s["cfg"], s["scfg"], s["tables"], s["pmap"], t0=s["t0"], beta=s["beta"],
                             dedx=np.full(len(s["p"]), DEDX), **kw)
+
+
+def _with_reflectors(s, reflectors):
+    return s if reflectors == (0, 0) else dict(s, cfg=AF.config(reflectors))
 
 
 def _steps(s, th):
@@ -70,15 +80,19 @@ def _steps(s, th):
     return st, np.full(len(i), 13), i * pl.cand.shape[1] + j
 
 
+@pytest.mark.parametrize("reflectors", [(0, 0), (-1, 1)], ids=["no-reflector", "reflectors-minus-plus"])
 @pytest.mark.parametrize("interpolation", ["linear", "nearest"])
-def test_equals_the_host_path_in_a_moved_geometry(setup, interpolation):
-    s = setup
+def test_equals_the_host_path_in_a_moved_geometry(setup, interpolation, reflectors):
+    """Per-channel deviation, gain and t0 at random, and sectors with a reflector at either end, so that the side,
+    flip and channel conventions and the per-channel indexing are compared with the host path's."""
+    s = _with_reflectors(setup, reflectors)
     th = s["theta"]
     steps, pdg, pair = _steps(s, th)
     geom = B.moved_geometry(s["L"], th)
     rows = EXP.build_rows(steps, pdg, geom, s["cfg"], s["tables"], event=pair)
-    ref = EXP.ExpectedResponse(rows, s["tables"], s["pmap"], s["scfg"], interpolation=interpolation)(_params(s))
-    out = _resp(s, interpolation=interpolation, freeze=th)(th, _params(s))
+    par = _params(s, random=True)
+    ref = EXP.ExpectedResponse(rows, s["tables"], s["pmap"], s["scfg"], interpolation=interpolation)(par)
+    out = _resp(s, interpolation=interpolation, freeze=th)(th, par)
     slot = rows.slots[:, 0] * 4 + rows.slots[:, 1] % 4
     assert len(slot) > 40
     for k, rtol in (("arrivals", 1e-9), ("pe", 1e-7)):
@@ -119,6 +133,36 @@ def test_frozen_substep_counts_change_only_the_quadrature(setup):
     live = a > 20
     np.testing.assert_allclose(b[live], a[live], rtol=5e-3)
     assert abs(b.sum() / a.sum() - 1) < 1e-3
+
+
+def test_a_candidate_missed_at_the_frozen_geometry_that_a_move_makes_a_hit(setup):
+    """A vertical line 3 mm beside the outermost bar of a sector misses at the file's geometry; moving the sector 6 mm
+    makes it cross the bar. Its substep count and time origin come from the margin-widened bar, so the response with
+    counts frozen at the file's geometry matches the one frozen at the moved geometry (the host path's), and the call
+    refuses a move beyond the margin."""
+    s = dict(setup)
+    L = s["L"]
+    g = L.geom
+    a0 = np.flatnonzero((g.sector == 0) & (g.layer == 0))
+    bar = a0[np.argmax(g.center[a0, 2])]
+    p = np.array([[g.center[bar, 0] + 200.0, g.center[:, 1].max() + 60.0,
+                   g.center[bar, 2] + g.halflen[bar, 2] + 3.0]])
+    u = np.array([[0.0, -1.0, 0.0]])
+    pl = C.plan(L, p, u, margin=10.0, capacity=24)
+    k = int(np.flatnonzero(pl.cand[0] == bar)[0])
+    assert pl.valid[0, k] and not np.any(np.asarray(C.chords(pl, B.bars(L, B.AlignParams.zeros(L))).hit))
+    th = B.AlignParams.zeros(L)._replace(sector_offset=np.zeros((2, 3)) + np.array([[0.0, 0.0, 6.0], [0, 0, 0]]))
+    assert bool(np.asarray(C.chords(pl, B.bars(L, th)).hit)[0, k])
+    s.update(p=p, u=u, pl=pl, t0=np.full(1, 150.0), beta=s["beta"][:1])
+    a = _resp(s)(th, _params(s))
+    b = _resp(s, freeze=th)(th, _params(s))
+    for key in ("arrivals", "pe"):
+        np.testing.assert_allclose(np.asarray(a[key])[0, k], np.asarray(b[key])[0, k], rtol=5e-3)
+    assert np.asarray(b["pe"])[0, k].sum() > 10
+    np.testing.assert_allclose(np.asarray(a["time"])[0, k], np.asarray(b["time"])[0, k], atol=0.05)
+    far = th._replace(sector_offset=np.zeros((2, 3)) + np.array([[0.0, 0.0, 30.0], [0, 0, 0]]))
+    with pytest.raises(ValueError, match="margin"):
+        _resp(s)(far, _params(s))
 
 
 def _vertical(s, n_lines=6):
@@ -167,7 +211,10 @@ def test_gradients_match_finite_differences(setup, dtype):
     x = np.zeros(17, dtype)
     v = np.asarray(F(jnp.asarray(x)))
     assert v.dtype == dtype and np.all(v[:len(slots)] > 1)
-    check_jacobian(F, x).assert_ok()
+    # float64: the expected PE sums thousands of substep terms, so its rounding is a few tens of eps |f|, above the
+    # check's 10 eps |f| floor at the default step (~6e-6); a step of 1e-4 (mm, mrad) keeps the difference quotient
+    # above that noise and still lies > 3 mm from every kink of the table or the chords
+    check_jacobian(F, x, rel_step=1e-4 if dtype == np.float64 else None).assert_ok()
 
 
 def test_float32_matches_float64(setup):

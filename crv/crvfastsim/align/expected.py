@@ -1,4 +1,4 @@
-"""Expected CRV response on traced chords (route R, component R3).
+"""Expected CRV response on traced chords.
 
 ``response.expected`` evaluates the mean of the sampled photon and SiPM chain on host-built rows: ``photons.step_inputs``
 turns world steps into bar-frame segments on the host, so the geometry is a constant there. Here the segments are the
@@ -86,12 +86,18 @@ class ChordResponse:
         beta = np.asarray(beta, np.float64)
         dedx = np.asarray(dedx, np.float64)
         charge = np.ones(nl) if charge is None else np.asarray(charge, np.float64)
-        # frozen geometry: substep counts and the time origin of each slot
+        # frozen geometry: substep counts and the time origin of each slot. A candidate the line misses there (it may
+        # cross the bar in a moved geometry) takes both from its chord through the bar widened by the plan's margin:
+        # its light then starts inside the time grid, and its substeps cover any chord it can have
         th_f = B.AlignParams.zeros(L) if freeze is None else freeze
-        ch_f = C.chords(pl, B.bars(L, th_f, jnp.float64))
-        len_f = np.asarray(ch_f.length, np.float64)
+        b_f = B.bars(L, th_f, jnp.float64)
+        ch_f = C.chords(pl, b_f)
+        ch_w = C.chords(pl, b_f._replace(half=b_f.half + pl.margin))
+        hit_f = np.asarray(ch_f.hit)
+        len_f = np.where(hit_f, np.asarray(ch_f.length, np.float64), np.asarray(ch_w.length, np.float64))
         tin_f, _ = C.times(pl, ch_f, None, beta)
-        t_pair = t0[:, None] + np.where(np.asarray(ch_f.hit), np.asarray(tin_f, np.float64), 0.0)
+        tin_w, _ = C.times(pl, ch_w, None, beta)
+        t_pair = t0[:, None] + np.where(hit_f, np.asarray(tin_f, np.float64), np.asarray(tin_w, np.float64))
         self.t_ref = np.repeat((t_pair - GRID_MARGIN_NS).reshape(-1), 4)                   # [slots], float64
         if nsub == "nominal":
             nsub_pair = np.maximum((len_f / PH.PRECISION_MM).astype(np.int64), 1)
@@ -172,7 +178,9 @@ class ChordResponse:
             d = loc_out[pr] * sg - a
             dxy = d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1]
             pos = dxy > 0
-            theta_f = jnp.arctan2(jnp.where(pos, jnp.sqrt(jnp.where(pos, dxy, 1.0)), 0.0), d[:, 2])
+            none = ~pos & (d[:, 2] == 0)                    # a missed chord: d = 0 (arctan2(0, 0) has a NaN tangent)
+            theta_f = jnp.where(none, 0.0, jnp.arctan2(jnp.where(pos, jnp.sqrt(jnp.where(pos, dxy, 1.0)), 0.0),
+                                                       jnp.where(none, 1.0, d[:, 2])))
             ln = length[pr]
             rows = dict(s=a, d=d, t0=t_in[pr], t1=t_out[pr], beta=r["beta"].astype(dt), theta=theta_f,
                         nsub=r["nsub"], slot=r["slot"],
@@ -201,11 +209,18 @@ class ChordResponse:
             out["p_detect"] = p_detect(pe, self.thresholds)
         return out
 
-    def __call__(self, theta, params, dp=None, du=None):
+    def __call__(self, theta, params, dp=None, du=None, check=True):
         """Expected response per (line, candidate, SiPM) [L, K, 4]: ``arrivals`` expected photons at the SiPM,
         ``charge`` expected SiPM charge, ``pe`` = charge x gain, ``time`` mean arrival time + t0 [ns] (float64, host
         time origin added back), ``p_detect`` with thresholds; ``length``, ``hit`` [L, K] the chords; ``clamped`` (as
-        ``response.expected``). Slots of channels a reflector sector does not simulate are zero."""
+        ``response.expected``). In slots of channels a reflector sector does not simulate, arrivals, charge and pe are
+        zero (time is the slot's time origin plus t0). ``check``: raise unless the plan's candidates cover ``theta``,
+        ``dp``, ``du`` (:func:`chords.covers`); :meth:`traced` does not check, so a fit checks its steps itself."""
+        if check:
+            import jax.numpy as jnp
+            if not C.covers(self.L, self.pl, B.bars(self.L, theta, jnp.float64), dp, du):
+                raise ValueError("the geometry or line offsets move further than the plan's margin: re-plan with a "
+                                 "larger margin")
         t_rel = self.t_line - self.t_ref[::4]                                     # [pairs] line t0 - t_ref
         o = self._fn(theta, tuple(params), dp, du, self._fixed, t_rel)
         out = {k: (v.reshape(self.shape) if getattr(v, "ndim", 0) == 1 and v.shape[0] == self.n_slots else v)

@@ -1,4 +1,4 @@
-"""Chords of measured lines through the moved CRV bars (route R, component R2: the Mu2e layer).
+"""Chords of measured lines through the moved CRV bars (the Mu2e layer of ``hepsimkernels.boxchord_jax``).
 
 Per line and candidate bar: the exact chord of the line through the bar of geometry ``theta`` (``align.bars``), its
 entry and exit points in the bar frame (thickness, width, length), the chord length, the position along the bar and
@@ -7,8 +7,9 @@ chords through oriented boxes, candidates within a margin) is ``hepsimkernels.bo
 CRV bars, the candidate margin and the precision handling.
 
 Candidates. :func:`plan` chooses, once and on the host, the bars each line may cross: those whose bounding box,
-widened by ``margin`` mm, the line crosses in the file's geometry. Every geometry whose bars move by at most the margin
-(``bars.max_displacement``; :func:`covers` checks it) is then traced over that fixed set, so the chord functions have
+widened by ``margin`` mm, the line crosses in the file's geometry. Every geometry whose bars, and line offsets that
+move the lines, together move by at most the margin (:func:`covers` checks it) is then traced over that fixed set, so
+the chord functions have
 static shapes and no discrete choice depends on ``theta``. A candidate the line does not cross has zero length and
 zero derivatives.
 
@@ -92,9 +93,25 @@ def plan(L: B.BarLayout, p, u, margin=10.0, capacity=48, chunk=4096) -> LinePlan
     return LinePlan(cand, valid, rel, u, float(margin))
 
 
-def covers(L: B.BarLayout, pl: LinePlan, b: B.Bars) -> bool:
-    """Whether every bar moved by at most the plan's margin in geometry ``b`` (so the candidate set is complete)."""
-    return bool(np.all(np.asarray(B.max_displacement(L, b)) <= pl.margin))
+def covers(L: B.BarLayout, pl: LinePlan, b: B.Bars, dp=None, du=None) -> bool:
+    """Whether the candidate set is complete in geometry ``b`` with the lines moved by ``dp``, ``du`` (optional, as in
+    :func:`chords`): the largest bar displacement plus the largest line displacement where any bar lies (``|dp| +
+    |du|`` times the distance from the line point to the farthest corner of any bar) is at most the plan's margin.
+    Conservative: a sufficient condition."""
+    move = float(np.max(np.asarray(B.max_displacement(L, b)), initial=0.0))
+    if dp is not None or du is not None:
+        g = L.geom
+        mid = g.center.mean(0)
+        p = pl.rel[:, 0] + g.center[pl.cand[:, 0]]                       # the line points (rel holds p - centre)
+        extent = np.max(np.linalg.norm(g.center - mid, axis=-1) + np.linalg.norm(L.half_local, axis=-1))
+        reach = np.linalg.norm(p - mid, axis=-1) + extent                # [L], >= distance to any bar corner
+        line = np.zeros(len(pl.u))
+        if dp is not None:
+            line = line + np.linalg.norm(np.broadcast_to(np.asarray(dp, np.float64), (len(pl.u), 3)), axis=-1)
+        if du is not None:
+            line = line + np.linalg.norm(np.broadcast_to(np.asarray(du, np.float64), (len(pl.u), 3)), axis=-1) * reach
+        move += float(np.max(line, initial=0.0))
+    return move <= pl.margin
 
 
 def chords(pl: LinePlan, b: B.Bars, dp=None, du=None) -> Chords:

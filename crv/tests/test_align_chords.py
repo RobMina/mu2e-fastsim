@@ -1,4 +1,4 @@
-"""align.chords: chords of lines through the moved CRV bars (route R, R2, the Mu2e layer of hepsimkernels.boxchord_jax).
+"""align.chords: chords of lines through the moved CRV bars (the Mu2e layer of hepsimkernels.boxchord_jax).
 
 Against the host crossings (crvfastsim.crossings) of the CRVGeometry of a translated geometry, against a NumPy slab in
 each rotated bar's frame, candidate coverage under moves within the margin, readout distances and times, gradients
@@ -176,3 +176,9 @@ def test_capacity_and_margin_checks(setup):
         C.plan(L, p, u, margin=MARGIN, capacity=1)
     th = AF.theta(L, np.random.default_rng(8))._replace(common_offset=np.array([0.0, 2 * MARGIN, 0.0]))
     assert not C.covers(L, pl, B.bars(L, th))
+    # line offsets count too: a shift, or a turn whose lever arm over the bars exceeds the margin
+    b0 = B.bars(L, B.AlignParams.zeros(L))
+    assert C.covers(L, pl, b0) and C.covers(L, pl, b0, dp=np.full(3, 0.1 * MARGIN))
+    assert not C.covers(L, pl, b0, dp=np.array([2 * MARGIN, 0.0, 0.0]))
+    assert C.covers(L, pl, b0, du=np.array([1e-6, 0.0, 0.0]))
+    assert not C.covers(L, pl, b0, du=np.array([0.05, 0.0, 0.0]))

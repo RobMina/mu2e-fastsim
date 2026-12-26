@@ -28,7 +28,7 @@ dependencies = ["numpy", "pandas", "uproot", "matplotlib", "scipy", "hep-endpoin
                 "cryjax @ git+https://github.com/RobMina/cryjax.git@680b7be60971d16f7b799c179d4e5042ae5a0d94",
                 "hep-simlib @ git+https://github.com/RobMina/hep-simlib.git@9db25ce96abd60f03472591ab05ede19eb56bf26",
                 "hep-simbench @ git+https://github.com/RobMina/hep-simbench.git@d4525b270b3e32b2ed013de9a15ef97445ecd9f0",
-                "hep-simkernels @ git+https://github.com/RobMina/hep-simkernels.git@a2b573bae6ed778eedcc255383691cb8fe4dd96d"]
+                "hep-simkernels @ git+https://github.com/RobMina/hep-simkernels.git@411ded0eabf14e7dfe28bff6bacfc817a2894785"]
 
 [project.optional-dependencies]
 jax = ["jax"]
