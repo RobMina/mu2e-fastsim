@@ -285,10 +285,10 @@ def test_marginal_closure(marginal_closures, dtype):
     c = marginal_closures[dtype]
     res = c["fit"]
     assert res["converged"], _diag(res)
-    assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), (c["pulls"], _diag(res))
+    assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), f"{c['pulls']} {_diag(res)}"
     for k in ("pulls_e", "pulls_o"):
         assert c[k]["n"] > 0 and c[k]["max_abs"] < 4.5 and abs(c[k]["mean"]) < 0.5 and 0.6 < c[k]["rms"] < 1.45, \
-            (k, c[k], _diag(res))
+            f"{k} {c[k]} {_diag(res)}"
     # the Louis covariance is positive on the moved subspace and below the averaged information's inverse
     w = np.linalg.eigvalsh(res["cov"])
     assert w.min() > -1e-9 * w.max()
@@ -464,7 +464,7 @@ def test_marginal_closure_recovers_mm_offsets(offset_closure):
     c = offset_closure
     res = c["fit"]
     assert res["converged"], _diag(res)
-    assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), (c["pulls"], _diag(res))
+    assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), f"{c['pulls']} {_diag(res)}"
     assert not res["negative_variance"], _diag(res)
     sig = np.sqrt(np.diag(res["cov"]))
     for n, v in OFFSETS.items():

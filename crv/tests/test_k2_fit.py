@@ -331,14 +331,19 @@ def test_float64_requires_x64():
 # K7 closure through the forward on the synthetic EX layer
 
 def _diag(res):
-    """Failure context of a fit: passes, shifts, variances and the information's spectrum."""
+    """Failure context of a fit (a string: pytest prints it whole): passes, shifts, variances, the information's
+    spectrum and the scoring error."""
     cov, H = np.asarray(res["cov"]), np.asarray(res["H"])
     dg = np.diag(cov)
     w = np.linalg.eigvalsh(0.5 * (H + H.T)) if np.all(np.isfinite(H)) else np.array([np.nan])
-    return dict(n_outer=res.get("n_outer"), shifts=res.get("shifts"), n_iter=res.get("n_iter"),
-                nan_cov=int(np.isnan(cov).sum()), nan_H=int(np.isnan(H).sum()), n_neg_var=int(np.sum(dg < 0)),
+    V = np.asarray(res.get("V", np.zeros((0, 0))))
+    t1 = res.get("t1") or {}
+    return str(dict(n_outer=res.get("n_outer"), shifts=res.get("shifts"), n_iter=res.get("n_iter"),
+                nan_cov=int(np.isnan(cov).sum()), nan_H=int(np.sum(~np.isfinite(H))),
+                nonfinite_V=int(np.sum(~np.isfinite(V))), nonfinite_x=int(np.sum(~np.isfinite(res["x"]))),
+                t1_eigenvalues=t1.get("eigenvalues"), n_neg_var=int(np.sum(dg < 0)),
                 n_zero_var=int(np.sum(dg == 0)), held=int(res["V"].shape[1]), eig_H=(float(w.min()), float(w.max())),
-                untested_linear=res.get("untested_linear"), info_error=res.get("info_error"))
+                untested_linear=res.get("untested_linear"), info_error=res.get("info_error")))
 
 
 @pytest.mark.slow
@@ -357,9 +362,9 @@ def test_closure_through_the_forward(dtype):
                   truth_overrides=truth, seed=5, dtype=dtype, chunk_steps=64, prior=prior, log=lambda *_: None)
     res = c["fit"]
     assert res["converged"], _diag(res)
-    assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), (c["pulls"], _diag(res))
+    assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), f"{c['pulls']} {_diag(res)}"
     for k in ("pulls_e", "pulls_o"):
-        assert c[k]["n"] > 0 and c[k]["max_abs"] < 4.5 and abs(c[k]["mean"]) < 0.6, (k, c[k], _diag(res))
+        assert c[k]["n"] > 0 and c[k]["max_abs"] < 4.5 and abs(c[k]["mean"]) < 0.6, f"{k} {c[k]} {_diag(res)}"
     # the linearised parameters are recovered through re-linearisation
     sig = np.sqrt(np.diag(res["cov"]))
     for n in ("EX0.log_atten", "EX0.log_speed"):

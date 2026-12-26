@@ -991,7 +991,19 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
     info_error = None
     for it in range(1, max_iter + 1):
         Pg = g - V @ (V.T @ g)
-        step = -constrained_inverse(H, V) @ Pg
+        C = constrained_inverse(H, V)
+        with np.errstate(invalid="ignore", over="ignore"):
+            step = -C @ Pg
+        if not np.all(np.isfinite(step)):           # name the source instead of a silent failed line search
+            nf = lambda a: int(np.sum(~np.isfinite(a)))                                        # noqa: E731
+            names = layout.names()
+            info_error = (f"non-finite scoring step at iteration {it}: non-finite entries H {nf(H)}, V {nf(V)}, "
+                          f"gradient {nf(g)} {[names[i] for i in np.flatnonzero(~np.isfinite(g))[:6]]}, "
+                          f"constrained inverse {nf(C)}, its diagonal "
+                          f"{[names[i] for i in np.flatnonzero(~np.isfinite(np.diag(C)))[:6]]}; "
+                          f"x {[names[i] for i in np.flatnonzero(~np.isfinite(x))[:6]]}")
+            log(f"# scoring: {info_error}")
+            break
         dec = float(-Pg @ step)
         if dec < tol:
             break
