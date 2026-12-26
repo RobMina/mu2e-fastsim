@@ -337,7 +337,8 @@ def _diag(res):
     w = np.linalg.eigvalsh(0.5 * (H + H.T)) if np.all(np.isfinite(H)) else np.array([np.nan])
     return dict(n_outer=res.get("n_outer"), shifts=res.get("shifts"), n_iter=res.get("n_iter"),
                 nan_cov=int(np.isnan(cov).sum()), nan_H=int(np.isnan(H).sum()), n_neg_var=int(np.sum(dg < 0)),
-                n_zero_var=int(np.sum(dg == 0)), held=int(res["V"].shape[1]), eig_H=(float(w.min()), float(w.max())))
+                n_zero_var=int(np.sum(dg == 0)), held=int(res["V"].shape[1]), eig_H=(float(w.min()), float(w.max())),
+                untested_linear=res.get("untested_linear"), info_error=res.get("info_error"))
 
 
 @pytest.mark.slow

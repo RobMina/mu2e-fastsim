@@ -122,4 +122,6 @@ Tests: `crv/tests/test_k2_marginal.py`:
 - blocks and chunks do not change the likelihood; rows outside the layout are dropped and the rest keep their mapping;
 - slow: closure with sector translations of 5-6 mm under a broad prior;
 - slow: the mean Louis information against the score covariance of pseudo-data;
-- slow: the closure through the real forward.
+- an offset on which a line reads no layer gets Gauss-Hermite smooth nodes and no jobs; the gradient on such lines;
+- opt-in (`K2_FORWARD_CLOSURE=1`, too heavy for CI): the closure through the real forward. Apart from the
+  exact-length geometry test, the marginal's real-forward route has no automated coverage in CI.

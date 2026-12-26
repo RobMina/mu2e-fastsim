@@ -200,9 +200,10 @@ def plan(p, d, geom, mg, margin_mm, sectors=K.TOP_SECTORS, theta=None):
             sl = slice(bounds[i], bounds[i + 1])
             cwi, hwi, ki = cw[sl], hw[sl], ck[sl]
             reach = (cwi - hwi < w0[i] + W + r[i] + RM) & (cwi + hwi > w0[i] - W - r[i] - RM)
-            if not (reach & along[sl]).any():
+            keep = reach & along[sl]                # each reached bar must hold the along-bar move
+            if not keep.any():
                 continue
-            cwi, hwi, ki = cwi[reach], hwi[reach], ki[reach]
+            cwi, hwi, ki = cwi[keep], hwi[keep], ki[keep]
             faces = np.r_[cwi - hwi, cwi + hwi] - w0[i]
             per_line[i][ax].append(np.r_[faces - r[i], faces + r[i]])
             reads[i][ax].append((L["bars"][ki], cwi - hwi - w0[i], cwi + hwi - w0[i], r[i], la))
@@ -394,9 +395,9 @@ def _check_order(nd):
 
 
 def _grid(nd, keep, n0=0, n1=None):
-    """The pruned 2D grid of the lines of nodes [n0, n1) (whole lines): per entry its line, x node, z node (-1: the
-    line reads no layer on that axis) and log weight, ordered by line; ``keep`` [n_nodes] the 1D nodes that survive
-    pruning (at least one per line and axis)."""
+    """The pruned 2D grid of the lines of nodes [n0, n1) (whole lines): per entry its line, x node, z node (-1: no node
+    of the line on that axis: it reads no layer there and no smooth node survives the cut) and log weight, ordered
+    by line; ``keep`` [n_nodes] the 1D nodes that survive pruning (at least one per line and axis)."""
     n1 = len(nd.line) if n1 is None else n1
     line, axis = nd.line[n0:n1], nd.axis[n0:n1]
     lines = np.unique(line)
@@ -562,7 +563,7 @@ def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, lou
             if one:
                 kept = (pp, pr, gp)
             else:
-                gps.append(gp)                                         # the row gradients (48 bytes a pair)
+                gps.append(gp)                                         # the row gradients (48 bytes a pair in float64)
         li = np.searchsorted(lines_u[b0:b1], L)                        # block-local line of each entry
         nb = b1 - b0
         mx = np.full(nb, -np.inf)

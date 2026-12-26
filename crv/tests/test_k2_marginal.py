@@ -1,7 +1,7 @@
 """Track-offset marginal of the K2 fit (``k2_marginal``): chord clipping, the offset grid, the marginal likelihood and
 its gradient, the sigma -> 0 limit (the exact-chord likelihood), and closure with a fake job forward (exact clipped
 chords, an analytic response; continuous offsets) in float32 and float64. The closure through the real forward is
-slow."""
+opt-in (``K2_FORWARD_CLOSURE=1``): too heavy for CI."""
 import os
 
 import numpy as np
@@ -39,6 +39,18 @@ def _lines(n, seed=3, slope=0.08):
     x, z = rng.uniform(-120, 120, n), rng.uniform(110, 360, n)
     sx, sz = rng.normal(0, slope, n), rng.normal(0, slope, n)
     return dict(x0=x - K.DET_X_OFFSET, z0=z, t0=rng.uniform(50, 150, n), sx=sx, sz=sz)
+
+
+def _lines_off_t1(n, seed=5, slope=0.08):
+    """Lines whose x lies outside the T1 bars (|x| > 259 mm) but inside the EX bars' length: they read EX only, so
+    their delta_x takes smooth nodes."""
+    lines = _lines(n, seed=seed, slope=slope)
+    x = np.random.default_rng(seed + 1).uniform(400.0, 600.0, n) * np.where(np.arange(n) % 2, 1, -1)
+    return dict(lines, x0=x - K.DET_X_OFFSET)
+
+
+def _merge(a, b):
+    return {k: np.r_[a[k], b[k]] for k in a}
 
 
 def _fake_forward(geom, exact_length=True):
@@ -147,6 +159,24 @@ def test_plan_weights_and_jobs():
     assert set(jobs["axis"][geom.sector[jobs["bar"]] == 1]) == {0}
 
 
+def test_plan_smooth_nodes_on_an_unread_axis():
+    from numpy.polynomial.hermite_e import hermegauss
+    geom = _geometry()
+    mg = M.Marginal(sigma_mm=6.0, h_max_mm=2.0, smooth_points=5)
+    n = 12
+    p, d, _ = K.lines_to_mu2e(_lines_off_t1(n), 0.0)
+    nodes, jobs = M.plan(p, d, geom, mg, NOM.margin_mm)
+    hx, hw = hermegauss(mg.smooth_points)
+    keep = np.abs(hx * mg.sigma_mm) <= mg.n_sigma * mg.sigma_mm
+    for i in range(n):
+        s0 = (nodes.line == i) & (nodes.axis == 0)
+        np.testing.assert_allclose(np.sort(nodes.delta[s0]), np.sort(hx[keep] * mg.sigma_mm), atol=1e-12)
+        np.testing.assert_allclose(np.exp(nodes.logw[s0]).sum(), 1.0, rtol=1e-12)
+        np.testing.assert_allclose(np.sort(np.exp(nodes.logw[s0])), np.sort(hw[keep] / hw[keep].sum()), rtol=1e-12)
+        assert ((nodes.line == i) & (nodes.axis == 1)).sum() > mg.smooth_points     # EX is read: a real grid
+    assert len(jobs["line"]) > 0 and set(jobs["axis"]) == {1}                     # no jobs on the smooth axis
+
+
 def _closure_inputs(n=180, sigma=6.0, seed=0):
     geom = _geometry()
     return geom, _lines(n, seed=seed), M.Marginal(sigma_mm=sigma, h_max_mm=2.0, strip_points=4, reach_mm=5.0)
@@ -184,9 +214,12 @@ def _problem_at(geom, lines, mg, x, layout=None, seed=1):
     return mp, layout, xx
 
 
+@pytest.mark.parametrize("smooth", [False, True])
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-def test_marginal_gradient_matches_finite_differences(dtype):
+def test_marginal_gradient_matches_finite_differences(dtype, smooth):
     geom, lines, mg = _closure_inputs(n=40)
+    if smooth:                       # half the lines read EX only: their delta_x is integrated on smooth nodes
+        lines = _merge({k: v[:20] for k, v in lines.items()}, _lines_off_t1(20))
     mp, layout, xt = _problem_at(geom, lines, mg, lambda lay: F.truth_vector(lay, NOM, TRUTH, 0.1, 0.5,
                                                                              np.random.default_rng(2)))
     x = xt + np.random.default_rng(3).normal(0, 0.01, layout.n)

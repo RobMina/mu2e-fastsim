@@ -802,8 +802,9 @@ class InfoAccumulator:
     def add(self, pr, lo, hi, mod, ci, nom, lthr0, w=None):
         I = detection_information(pr, nom.log_pe_ref, lo, hi, lthr0)
         J = pr["J"]
-        bad_i = ~np.all(np.isfinite(I), axis=(1, 2))
-        bad_j = ~np.all(np.isfinite(J), axis=(1, 2))
+        live = np.ones(len(I), bool) if w is None else np.asarray(w) != 0   # a zero weight contributes nothing
+        bad_i = live & ~np.all(np.isfinite(I), axis=(1, 2))
+        bad_j = live & ~np.all(np.isfinite(J), axis=(1, 2))
         if bad_i.any() or bad_j.any():
             k = int(np.flatnonzero(bad_i | bad_j)[0])
             row = {n: float(np.asarray(pr[n])[k]) for n in ("mu_q", "mu_t", "lsq", "lst", "walk", "lthr", "m")}
@@ -815,7 +816,8 @@ class InfoAccumulator:
                 f"non-finite I entries {np.argwhere(~np.isfinite(I[k])).tolist()}, "
                 f"J columns {sorted(set(np.argwhere(~np.isfinite(J[k]))[:, 1].tolist()))}")
         if w is not None:
-            I = I * w[:, None, None]
+            I = np.where(live[:, None, None], I, 0.0) * w[:, None, None]
+            J = np.where(live[:, None, None], J, 0.0)
         IJ = np.einsum("nkj,njl->nkl", I, J)
         for k in np.unique(mod):
             sel = mod == k
@@ -977,7 +979,8 @@ def t1_block(layout, H, V, n_null=1, prob=None):
 def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=30, tol=1e-6, log=print,
             evaluator=None):
     """Fisher scoring from ``x0`` with steps orthogonal to ``V``; backtracking on the NLL. Returns dict x, nll,
-    H (expected information at x), cov (its constrained inverse), n_iter, decrement."""
+    H (expected information at x), cov (its constrained inverse), n_iter, decrement, info_error (None, or the
+    message of a non-finite information at an accepted step: scoring stops at the last finite point)."""
     evaluate_ = evaluate if evaluator is None else evaluator
     x = np.asarray(x0, float).copy()
     f, g, H = evaluate_(prob, layout, x, nom, dtype=dtype, prior=prior, info=True)
@@ -985,6 +988,7 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
         raise ValueError("the start has a non-finite NLL")
     dec = np.inf
     it = 0
+    info_error = None
     for it in range(1, max_iter + 1):
         Pg = g - V @ (V.T @ g)
         step = -constrained_inverse(H, V) @ Pg
@@ -1000,10 +1004,15 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
         else:
             log(f"# scoring: line search failed at iteration {it} (decrement {dec:.3g})")
             break
-        x = x + t * step
-        f, g, H = evaluate_(prob, layout, x, nom, dtype=dtype, prior=prior, info=True)
+        try:
+            f1, g1, H1 = evaluate_(prob, layout, x + t * step, nom, dtype=dtype, prior=prior, info=True)
+        except FloatingPointError as err:
+            info_error = str(err)
+            log(f"# scoring: stopped at iteration {it}: {err}")
+            break
+        x, f, g, H = x + t * step, f1, g1, H1
         log(f"# scoring {it}: nll {f:.6f}, decrement {dec:.3g}, step {t:g}")
-    return dict(x=x, nll=f, H=H, cov=constrained_inverse(H, V), n_iter=it, decrement=dec)
+    return dict(x=x, nll=f, H=H, cov=constrained_inverse(H, V), n_iter=it, decrement=dec, info_error=info_error)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1014,7 +1023,9 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     """Outer loop: ``make_problem(ref)`` -> :class:`Problem` at reference ``ref``; scoring; new reference; until no
     linearised parameter moves by more than ``tol_sigma`` of its error. Returns the scoring result of the last pass
     plus ``V`` (held directions), ``t1`` (report), ``n_outer``, ``converged``, ``shifts`` (largest |move| / sigma
-    per pass). ``evaluator(prob, layout, x, nom, dtype=, prior=, info=)`` (default :func:`evaluate`) and
+    per pass), ``untested_linear`` (linearised parameters whose final variance is NaN or negative). It stops, not
+    converged, when no linearised parameter has an error or scoring met a non-finite information
+    (``info_error``). ``evaluator(prob, layout, x, nom, dtype=, prior=, info=)`` (default :func:`evaluate`) and
     ``final_info(prob, layout, x, nom, dtype=, prior=)`` (the information of the covariance at the end; default the
     evaluator's) let other row models (the track-offset marginal) use the loop; a problem with ``seed_view()`` seeds
     the channels from that view."""
@@ -1039,17 +1050,24 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
             nulls, t1 = t1_block(layout, H0, V0, t1_null, prob) if t1_null else ([], None)
             V = _orth(gauge + nulls, layout.n)
         res = scoring(prob, layout, x, nom, V=V, dtype=dtype, prior=prior, max_iter=max_iter, log=log, evaluator=ev)
-        sig = np.sqrt(np.clip(np.diag(res["cov"]), 0, None))
+        var = np.diag(res["cov"])[LINEAR]
+        untested = ~np.isfinite(var) | (var < 0)       # zero: held (spanned by V); NaN or negative: no error
+        sig = np.sqrt(np.where(untested, 0.0, var))
         mv = np.abs(res["x"] - x)[LINEAR]
-        ok = sig[LINEAR] > 0
+        ok = sig > 0
+        if untested.any():
+            log(f"# warning: {int(untested.sum())} linearised parameters have a non-finite or negative variance: "
+                f"their moves are not tested")
         if not ok.any():                       # no linearised parameter has a variance: no convergence test
             log("# warning: no linearised parameter has a positive variance")
             shift = np.inf
         else:
-            shift = float(np.max(mv[ok] / sig[LINEAR][ok]))
+            shift = float(np.max(mv[ok] / sig[ok]))
         shifts.append(shift)
         x = res["x"]
         log(f"# outer {outer}: largest linearised move {shift:.3g} sigma")
+        if not np.isfinite(shift) or res.get("info_error"):    # re-linearising cannot help: stop, not converged
+            break
         if shift < tol_sigma:
             converged = True
             break
@@ -1063,7 +1081,10 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     if neg:
         log(f"# warning: {len(neg)} parameters with a negative variance (information not positive there): "
             f"{', '.join(neg[:8])}")
-    return dict(res, V=V, W=W, negative_variance=neg, t1=t1, n_outer=outer, converged=converged, shifts=shifts,
+    vl = np.diag(res["cov"])[LINEAR]
+    untested = [names[i] for i in np.arange(layout.n)[LINEAR][~np.isfinite(vl) | (vl < 0)]]
+    return dict(res, V=V, W=W, negative_variance=neg, untested_linear=untested, t1=t1, n_outer=outer,
+                converged=converged, shifts=shifts,
                 n_rows=int(len(getattr(prob, "rows", prob).q)),
                 ref={k: np.asarray(v).tolist() for k, v in asdict(ref).items()})
 
