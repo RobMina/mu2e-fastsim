@@ -14,6 +14,17 @@ def test_default_digi_electronics_are_valid_levers():
     assert 1 <= opts["entries_per_straw"] <= 4 and opts["saturation_pool"] and opts["saturation_tiles"] == "bounded"
 
 
+@pytest.fixture(autouse=True, scope="module")
+def x64():
+    import jax
+    previous = jax.config.x64_enabled
+    jax.config.update("jax_enable_x64", True)
+    try:
+        yield
+    finally:
+        jax.config.update("jax_enable_x64", previous)
+
+
 @pytest.fixture(scope="module")
 def helpers():
     """The tracker's test_digi.py (public Run 1A conditions fixture and its step helper)."""
@@ -58,17 +69,18 @@ def _chain_steps(c, helpers, nev=6):
     return s
 
 
-@pytest.mark.parametrize("resident", [False, True])
-def test_chain_digis_do_not_depend_on_the_chunking_or_an_overflow_retry(helpers, resident, monkeypatch):
+@pytest.mark.parametrize("resident,electronics", [(False, None), (True, None), (True, "default")])
+def test_chain_digis_do_not_depend_on_the_chunking_or_an_overflow_retry(helpers, resident, electronics, monkeypatch):
     """DeviceChain.digitize keys each event's draws by its index in the batch (one key, each chunk's first event as
     the digitiser's event_offset): chunks of 6, 4, 2 and 1 events, and a chunk halved after an OverflowError, give the
-    same digis event by event."""
+    same digis event by event; also with the shipped electronics levers (DIGI_ELECTRONICS)."""
     from types import SimpleNamespace
     import numpy as np
     from trkfastsim.digi import digi_jax as DJ
     c = helpers._assemble(helpers.FIX)
     chain = object.__new__(H.DeviceChain)
-    chain.cond, chain.digi_chunk, chain.resident_digis, chain.digi_electronics = c, 8000, resident, None
+    chain.cond, chain.digi_chunk, chain.resident_digis, chain.digi_stats = c, 8000, resident, {}
+    chain.digi_electronics = None if electronics is None else DR.electronics_options(H.DIGI_ELECTRONICS)
     res = {"tracker": SimpleNamespace(steps=_chain_steps(c, helpers))}
 
     def same(a, b):

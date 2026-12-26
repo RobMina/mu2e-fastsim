@@ -162,21 +162,23 @@ The Python API is `digi_jax.digitize(st, nev, conditions, jax.random.key(seed), 
 host NumPy arrays in the reference layout. `event_offset` says which events of a larger population `st` holds (events
 `event_offset` .. `event_offset + nev - 1`): every event-indexed draw is keyed by that global index.
 `fastdigi.digitize_table(..., rng=key, backend="jax")` passes one key and each chunk's first event, so its digis do not
-depend on the chunk size (its `compact=True` mode still folds the key by chunk). CLI file streams fold by input-file
-index; the point runner uses a separate digitiser key domain. Repeatability requires the same inputs, seed, file order,
-bucket configuration and JAX/runtime version. Cross-device bitwise identity is not promised. Conditions must not be
-mutated while cached kernels use them.
+depend on the chunk size (except NumPy-fallback chunks; its `compact=True` mode still folds the key by chunk). CLI file
+streams fold by input-file index; the point runner uses a separate digitiser key domain. Repeatability requires the same
+inputs, seed, file order, bucket configuration (and chunk size for `compact=True` and NumPy-fallback chunks) and
+JAX/runtime version. Cross-device bitwise identity is not promised. Conditions must not be mutated while cached kernels
+use them.
 
 ### Shape and resource contracts
 
 - Ionisation uses fixed step batches (128 on CPU, 4,096 on GPU) and power-of-two initial-cluster buckets.
   Sampling lanes are at most `min(step_batch, 262144 // cluster_capacity)`. Every ionisation draw is keyed by the
   step's identity (`step_ids`: the event, and the step's rank among that event's steps in row order), so a step keeps its
-  random stream across ionisation buckets, batches, padding and the other events of the batch. Callers that split
-  the events into chunks keep one key and pass each chunk's first event as `event_offset` (`fastdigi.digitize_table`
-  and the W2 chain: their digis do not depend on the chunking or on the overflow retry that halves a chunk); the
-  reuse table's frame batches and `digitize_steps(compact=True)` still fold the chunk into the key. Minion residual
-  energy is exhausted with a masked exact loop, no tail clip.
+  random stream across ionisation buckets, batches, padding and the other events of the batch. Callers that split the
+  events into chunks keep one key and pass each chunk's first event as `event_offset`: the W2 chain's digis do not
+  depend on its chunk size or on the overflow retry that halves a chunk, and `fastdigi.digitize_table`'s JAX digis do
+  not depend on its chunk size, except in a chunk beyond the device capacity (digitised by NumPy, seeded from
+  `fold_in(key, chunk start)`). The reuse table's frame batches and `digitize_steps(compact=True)` still fold the chunk
+  into the key. Minion residual energy is exhausted with a masked exact loop, no tail clip.
 - Individual-electron expansion, compaction, straw grouping and bucket packing are host boundaries. Gain/drift use
   4096-cluster blocks, grouped 16 at a time on GPU; each cluster's gain and drift draws are keyed by its step's
   identity and its ordinal among that step's clusters (`cluster_keys`), not by its position in the block. With the

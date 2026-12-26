@@ -338,16 +338,18 @@ def test_no_steps_in_the_window_gives_the_empty_layout(cond):
 @pytest.mark.slow
 def test_float32_digis_equal_digi_jax(tmp_path):
     """Following the core float32 (TRKFASTSIM_DEVICE_FLOAT=core): the device-made relative positions and times give
-    digi_jax's float32 digis bit for bit, off spill, padded, with the per-batch loop and with the electronics levers."""
+    digi_jax's float32 digis bit for bit, off spill, padded, with the per-batch loop and with the electronics levers;
+    chunks with event offsets give one call's digis."""
     tests = Path(__file__).resolve().parent
     env = dict(os.environ, MU2EFS_DEVICE_FLOAT="float32", TRKFASTSIM_DEVICE_FLOAT="core", JAX_PLATFORMS="cpu",
                PYTHONPATH=os.pathsep.join([str(tests), str(tests.parent), os.environ.get("PYTHONPATH", "")]))
     env.pop("TRKFASTSIM_DRAW64", None)
     r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(Path(__file__).resolve()),
-                        "-k", "offspill or padded or without_host_reads or levers or other_events", "--runslow"],   # two are slow
+                        "-k", "offspill or padded or without_host_reads or levers or other_events or chunks_with "
+                        "or offset_across", "--runslow"],   # two are slow
                        cwd=tmp_path, env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-2000:]
-    assert "7 passed" in r.stdout, r.stdout[-2000:]   # with the short-last-batch / padded-rows test
+    assert "12 passed" in r.stdout, r.stdout[-2000:]   # with the short-last-batch / padded-rows and event_offset tests
 
 
 @pytest.mark.slow

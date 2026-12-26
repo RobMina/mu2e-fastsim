@@ -184,7 +184,7 @@ def digitize_steps(s, cond, rng, keys=None, chunk=1000, stats=None, backend="num
     indices are those of the full key list; the random streams differ from compact=False (compact JAX chunks fold
     the key with the chunk's first compact event, so there the draws still depend on the chunking).
     backend="jax": a chunk the device digitiser cannot hold (OverflowError: a straw beyond its fixed cluster capacity)
-    is digitised by NumPy, seeded from that chunk's key (counted in stats["numpy_fallback_chunks"]).
+    is digitised by NumPy, seeded from fold_in(rng, chunk start) (counted in stats["numpy_fallback_chunks"]).
     event_timing: pbtime and event_length arrays [len(keys)] in ns, aligned with the
     supplied full keys (not compact event IDs). Required when cond.onspill; no timing
     is sampled here. Empty events retain their keys and timing in the output population."""
@@ -240,7 +240,7 @@ def digitize_steps(s, cond, rng, keys=None, chunk=1000, stats=None, backend="num
         else:
             try:
                 if evmap is None:   # one key; draws keyed by the event's index in the full key list
-                    off = {"event_offset": e0} if e0 else {}
+                    off = {"event_offset": e0} if e0 else {}   # as digitize_jax: legacy replacements run chunk 0
                     d = digitize_jax(sub, min(chunk, nkeys - e0), cond, rng, stats, **off, **kw)
                 else:
                     d = digitize_jax(sub, min(chunk, nkeys - e0), cond, jr.fold_in(rng, e0), stats, **kw)
