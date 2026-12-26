@@ -45,6 +45,28 @@ W1 = Workflow(
             switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=) "
                    "(tsdevice only); Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
         Approximation(
+            "ts_material_step", "TS stage step length in material: a step is shortened until it holds at most 0.25 mm "
+            "of material (default, fine) or at most 1 mm (coarse); at both levels a step also loses at most 5 % of "
+            "the kinetic energy",
+            levels=("fine", "coarse"), default="fine", sets={"coarse": {"material_step": 1.0}}, fast="coarse",
+            fidelity="fine", alternative=NONE,
+            stock="Geant4 limits steps in matter by its energy-loss step function and its multiple-scattering step "
+                  "limit; the 0.25 mm cap (the NumPy TS transport's) is the closer model. The coarse level is not "
+                  "validated against it yet (collimator-edge transmission, range-out depth)",
+            switch="tsdevice --material-step; bench_chain(material_step=) (tsdevice only); "
+                   "Settings.material_step_mm"),
+        Approximation(
+            "ts_eloss_dtype", "TS stage energy-loss sampling precision in a float64 chain: the chain's dtype "
+            "(default, chain), or float32 for the sampler's draws, its mean loss and its Gauss, Gamma and Urban "
+            "branches, with the ionisation sum, the transport and the DS stage kept in float64 (level float32); a "
+            "float32 chain samples in float32 at both levels",
+            levels=("chain", "float32"), default="chain", sets={"float32": {"eloss_dtype": "float32"}},
+            fast="float32", fidelity="chain", alternative=NONE,
+            stock="Geant4 samples the ionisation fluctuations in double precision; the chain level of a float64 "
+                  "chain is the closer model",
+            switch="tsdevice --eloss-dtype (or TSDEV_ELOSS_DTYPE); bench_chain(eloss_dtype=) (tsdevice only; the "
+                   "bench refuses TSDEV_ELOSS_DTYPE); make_ts_chunk(eloss_dtype=)"),
+        Approximation(
             "ds_long_step", "DS stage step length in vacuum: up to 20 mm where no foil plane, the IPA wall, the TSdA "
             "and OPA regions or an exit surface lies within one step of the start (so none is stepped over), capped at "
             "0.25 rad of gyration and at the flight left before the sampled decay, in beamfastsim run/point (B3) on a "
@@ -63,7 +85,9 @@ W1 = Workflow(
         Approximation(
             "ts_transport_library", "TS stage, TS entrance to the DS entrance plane: the condensed device transport "
             "(default), or drawn from a transfer library of its training transports (beamfastsim.tslib: nearest "
-            "donors per species and entrance |p| bin in cos(theta), entrance x, y, u_x, u_y and |p|, no azimuth fold; "
+            "donors in cos(theta), entrance x, y, u_x, u_y and |p| within the query's fine cell (species, |p| bin and "
+            "equal-population bins of x, y, u_x, u_y; its species and |p| bin when sparse), among at most a capped "
+            "window of candidates centred on its cos(theta), no azimuth fold; "
             "the donor's |p| change, its transit scaled by the entrance speed ratio, its exit sin(theta) scaled by the "
             "query's over the donor's at the entrance, its exit position; a fresh muon lifetime at the DS entrance); "
             "the DS stage unchanged. No library is shipped yet: the level takes the library file in TSLIB_PATH",
