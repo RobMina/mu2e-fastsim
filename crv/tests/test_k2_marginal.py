@@ -100,13 +100,19 @@ def _fake_forward(geom, exact_length=True):
             q = np.log(Y_PE_MM * ln) + la * lm / 1000
             t = 0.5 * (loc[:, 6] + loc[:, 7]) + 5 + ls * lm / 150
             extra = {}
-            if exact_length:            # as Forward.jobs: the unclipped chord's derivatives, its length scaled
+            if exact_length:            # as Forward.jobs: the clipped ends at fixed s on the unclipped chord
                 lu_, Ju = (np.asarray(v, np.float64)[idx] for v in u(th, jnp.asarray(p), *args))
-                J = Ju.copy()
-                J[:, 8] *= (ln / lu_[:, 8])[:, None]
-                extra = dict(w=0.5 * (lu_[:, 1] + lu_[:, 4]), r=0.5 * np.abs(lu_[:, 4] - lu_[:, 1]),
-                             hw=geom.halflen[bar[idx], l2w[bar[idx], 1]], aw=0.5 * (Ju[:, 1] + Ju[:, 4]),
-                             kq=np.ones(len(idx)))
+                hv, ht_ = 0.5 * (lu_[:, 3:6] - lu_[:, 0:3]), 0.5 * (lu_[:, 7] - lu_[:, 6])
+                wu, ru, sd = 0.5 * (lu_[:, 1] + lu_[:, 4]), np.abs(hv[:, 1]), np.where(hv[:, 1] < 0, -1.0, 1.0)
+                hwb = geom.halflen[bar[idx], l2w[bar[idx], 1]]
+                jl = np.zeros((len(idx), 2, 9))      # d (q, t) / d local coordinates of this response
+                jl[:, 0, [2, 5]] = (la / 2000)[:, None]
+                jl[:, 0, 8] = 1 / ln
+                jl[:, 1, [2, 5]] = (ls / 300)[:, None]
+                jl[:, 1, [6, 7]] = 0.5
+                J, bq, bt = F.clipped_end_terms(Ju, ln / lu_[:, 8], F.chord_span(wu, ru, hwb, sd)[:2], jl, hv, ht_)
+                extra = dict(w=wu, r=ru, hw=hwb, aw=0.5 * (Ju[:, 1] + Ju[:, 4]), kq=np.ones(len(idx)), sd=sd,
+                             bq=bq, bt=bt)
             dln, dlm = J[:, 8], 0.5 * (J[:, 2] + J[:, 5])
             dtm = 0.5 * (J[:, 6] + J[:, 7])
             Dq = np.c_[dln / ln[:, None] + (la / 1000)[:, None] * dlm, lm / 1000, np.zeros(len(idx))]
