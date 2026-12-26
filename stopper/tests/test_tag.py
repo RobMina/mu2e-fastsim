@@ -52,6 +52,18 @@ def test_two_counters_in_the_window_tag_and_the_bottom_row_vetoes():
     assert by_role.set_index("event").vetoed[3]
 
 
+def test_a_muon_left_unfinished_at_the_step_cap_is_never_tagged():
+    """stops_in marks a muon still inside the box at the step cap (its path, and so its lit counters, cut short):
+    the tag rule passes on its counters but it is not tagged."""
+    sw = _toy()
+    ent, cr = _tables([(1, UP + 4, 100.0, 20.0, 1000.0, 0.0), (1, UP + 3, 101.0, 20.0, 1000.0, 0.0),
+                       (2, UP + 4, 100.0, 20.0, 1000.0, 0.0), (2, UP + 3, 101.0, 20.0, 1000.0, 0.0)])
+    ent["unfinished"] = [False, True]
+    out = TG.tag(sw, RULE, ent, cr).set_index("event")
+    assert out.tagged.to_dict() == {1: True, 2: False} and out.n_window.to_dict() == {1: 2, 2: 2}
+    assert np.isnan(out.t_tag[2])
+
+
 def test_deposit_is_the_mean_loss_or_all_of_it_where_the_muon_stops():
     sw = _toy()
     ent, cr = _tables([(1, UP + 4, 0.0, 20.0, 1000.0, 0.0), (1, UP + 3, 1.0, 20.0, 80.0, 0.0),

@@ -5,7 +5,8 @@ fit chosen for the device:
 - circle: weighted algebraic fit, then geometric Gauss-Newton steps, with hit selection as RobustHelixFinder's final
   XY pass: at most one hit per plane face, the one with the smallest radial pull, pull <= MaxRPull,
   |dr| <= MaxRadiusDiff, radial error from the wire and transverse resolutions;
-- phi-z: a scan of signed lambda (|lambda| from fitFZMinLambda to fitFZMaxLambda in fitFZStepLambda) maximising the
+- phi-z: a scan of signed lambda (|lambda| from fitFZMinLambda up to fitFZMaxLambda in fitFZStepLambda, or in LSTEP
+  times it: approximation helix_lstep) maximising the
   phase coherence of phi - z/lambda, 2-pi unwrapping, a weighted line fit, then RobustHelixFinder's final ZPhi pass:
   per face the hit with the smallest chisq (wire and transverse residuals to the helix at the hit z, including the
   Central{Radial,Perp}Resolution terms), chisq <= MaxChisquared.
@@ -23,6 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 
 F32, F64 = jnp.float32, jnp.float64
+LSTEP = 1                     # helix_lstep (approx.py): the phi-z scan steps lambda by LSTEP x fitFZStepLambda
 NFACES = 72                   # StrawId::_ntotalfaces
 TRACKER_RIN, TRACKER_ROUT = 377.0, 810.0   # inner tracker envelope (tracker_v7 / detailed support model)
 MM2MEV = 0.3                  # HelixFilter's mm -> MeV/c (1 T)
@@ -498,6 +500,13 @@ def _coherence(wz, ph0):
     return jnp.abs(jax.lax.complex(csum, ssum)), csum, ssum
 
 
+def _lstep():
+    """LSTEP, checked: 1 (stock), 2 or 4 (approximation helix_lstep)."""
+    if LSTEP not in (1, 2, 4):
+        raise ValueError(f"helix.LSTEP must be 1, 2 or 4 (approximation helix_lstep), not {LSTEP!r}")
+    return LSTEP
+
+
 def _phiz(hit, s, lam_sign, fz, circle, width=None, fzf=None):
     """The phi-z part of the fit for one helicity (sign of lambda), from the circle of _circle. With `width`, the lambda
     scan sums over the XY-selected hits only, gathered in collection order into `width` slots (width >= their count:
@@ -511,7 +520,8 @@ def _phiz(hit, s, lam_sign, fz, circle, width=None, fzf=None):
 
     # phi-z: signed-lambda scan of phase coherence, then unwrapped weighted line fit
     phi = jnp.arctan2(y - cy, x - cx)
-    lams = lam_sign * jnp.arange(s["lmin"], s["lmax"] + 0.5 * s["lstep"], s["lstep"])
+    step = s["lstep"] * _lstep()                 # LSTEP > 1 (helix_lstep): a coarser scan, refined by the line fit
+    lams = lam_sign * jnp.arange(s["lmin"], s["lmax"] + 0.5 * step, step)
     if width is None or width >= x.shape[0]:
         wz, phs, zs = jnp.where(selxy, nsh, 0.0), phi, z
     else:

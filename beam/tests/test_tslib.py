@@ -654,6 +654,109 @@ def test_build_cli_takes_the_fine_bins_and_the_cap(tmp_path, capsys):
     assert np.asarray(lib["fine_inner"]).shape == (4, 4, 2) and int(lib["window"]) <= 8
 
 
+def test_p_edges_span_the_training_bulk_not_its_outliers():
+    """A few near-zero training momenta (as jittered starts can give) do not stretch the |p| bins: with the default
+    P_TAIL the NP bins span the bulk (20-200 MeV/c) and every bin holds donors, the outliers in the first bin; with
+    p_tail 0 the bins span the whole range, as before, and most fall below the bulk with no donor. (2 outliers in
+    50000 rows: the default tail quantile sits at row ~5, well inside the bulk.)"""
+    rng = np.random.default_rng(21)
+    rec = _toy_records(*_starts(rng, 50000, sp=1))                   # mu- only
+    rec["p0"][:2] *= 1e-4 / np.linalg.norm(rec["p0"][:2], axis=1)[:, None]
+    e = np.asarray(TL._log_edges(np.linalg.norm(rec["p0"], axis=1), TL.NP))
+    assert len(e) == TL.NP + 1 and 19.0 < e[1] and e[-2] < 201.0
+    mu = TL.PDGS.index(13)
+    for p_tail, full in ((TL.P_TAIL, True), (0.0, False)):
+        tab = TL.build(rec, "toy-ts", storage=np.float64, p_tail=p_tail)
+        e = np.asarray(tab["p_edges"])
+        count = np.asarray(tab["count"])[mu * TL.NP + np.arange(TL.NP)]
+        assert float(tab["p_tail"]) == p_tail
+        assert (count > 0).all() == full
+        assert TL._bins(e, np.array([1e-4]))[0] == 0 and count[0] >= 2
+        if not full:
+            assert e[1] < 1e-3 and (count == 0).sum() >= TL.NP // 2
+    with pytest.raises(ValueError, match="p_tail"):
+        TL.build(rec, "toy-ts", p_tail=0.5)
+
+
+WEIGHT_U = np.array([0.3, 0.0, np.sqrt(1 - 0.09)])       # the query's and the near donors' direction
+
+
+def _weight_records():
+    """mu- donors at the query's direction (WEIGHT_U): 0-7 at its |p| (49 MeV/c) but 10 mm off in x, 8-15 at its x
+    but at 52 MeV/c; and two far donors (|p| 10 and 500 MeV/c, x -/+300 mm, azimuth -/+0.5 rad at the same cos) that
+    set the spreads (u_x and u_y too, so no key has a rounding-noise spread) and the |p| range."""
+    n = 18
+    phi = np.r_[np.zeros(16), -0.5, 0.5]
+    u = np.stack([0.3 * np.cos(phi), 0.3 * np.sin(phi), np.full(n, WEIGHT_U[2])], 1)
+    u[:16] = WEIGHT_U
+    pm = np.r_[np.full(8, 49.0), np.full(8, 52.0), 10.0, 500.0]
+    dx = np.r_[np.full(8, 10.0), np.zeros(8), -300.0, 300.0]
+    x0 = np.stack([X0 + dx, np.zeros(n), np.full(n, Z0)], 1)
+    pdg = np.full(n, 13)
+    return dict(species=TL.species(np, pdg).astype(np.int8), x0=x0, p0=pm[:, None] * u, t0=np.zeros(n), pdg0=pdg,
+                fate=np.full(n, TD.WALL, np.int8), x1=np.zeros((n, 3)), p1=np.zeros((n, 3)), t1=np.zeros(n),
+                pdg1=pdg, enter=np.zeros(n, bool))
+
+
+@pytest.mark.parametrize("dtype", (None,) + DTYPES)
+def test_p_weight_tightens_the_momentum_match(dtype):
+    """With p_weight 1 the K nearest donors of a mu- query are the 8 at its x but 3 MeV/c off; with p_weight 10 the 8
+    at its |p| but 10 mm off (the full scaled distances checked first), on the host and the device alike; the |p|
+    scale is the weight-1 one over the weight."""
+    rec = _weight_records()
+    x = np.array([[X0, 0.0, Z0]])
+    p = 49.0 * WEIGHT_U[None, :]
+    t, pdg = np.zeros(1), np.array([13])
+    ip, mu = TL.KEYS.index("p"), TL.PDGS.index(13)
+    tabs = {w: TL.build(rec, "hand", storage=np.float64, nf=1, p_tail=0.0, p_weight=w) for w in (1.0, 10.0)}
+    sc1, sc10 = (np.asarray(tabs[w]["scales"])[mu] for w in (1.0, 10.0))
+    np.testing.assert_allclose(sc10[ip], sc1[ip] / 10.0, rtol=1e-12)
+    np.testing.assert_array_equal(np.delete(sc10, ip), np.delete(sc1, ip))
+    for w, want in ((1.0, range(8, 16)), (10.0, range(0, 8))):
+        tab = tabs[w]
+        sc = (TL.COS_SCALE / np.asarray(tab["scales"])[mu])[None, :]
+        d = np.linalg.norm(TL.keys(np, rec["x0"], rec["p0"])[0] * sc - TL.keys(np, x, p)[0] * sc, axis=1)
+        other = np.setdiff1d(np.arange(len(d)), list(want))
+        assert d[list(want)].max() < 0.5 * d[other].min(), (w, d)
+        for u in (0.0, 0.5, 0.99):
+            us, life = np.array([[u, 0.5]]), np.ones(1)
+            out = TL.sample_numpy_uniforms(tab, us, life, x, p, t, pdg) if dtype is None else \
+                _dev(tab, dtype, us, life, x, p, t, pdg)
+            assert int(out["donor"][0]) in want, (w, u, int(out["donor"][0]))
+
+
+def test_build_cli_takes_the_p_weight_and_tail(tmp_path, capsys):
+    """tslib build --p-weight --p-tail reach the library (stored, printed, in the |p| scale and edges, and in the
+    manifest's config hash); a weight at or below 0 or a tail outside [0, 0.5) is refused. A library without the two
+    stored (built before them) hashes as weight 1 and tail 0."""
+    rng = np.random.default_rng(17)
+    rec = _toy_records(*_starts(rng, 4000))
+    meta = dict(identity="toy-ts", dtype="float64", seed=5, references=["r.npz"], n=4000, frac=0.1, settings={})
+    path = str(tmp_path / "rec.npz")
+    TL.save_records(path, rec, meta)
+    TL.main(["build", "--records", path, "--p-weight", "4", "--p-tail", "0.01", "--out", str(tmp_path / "w4.npz")])
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["p_weight"] == 4.0 and printed["p_tail"] == 0.01
+    lib = TL.load(tmp_path / "w4.npz", "toy-ts")
+    ref = TL.build(rec, "toy-ts")
+    assert float(lib["p_weight"]) == 4.0 and float(lib["p_tail"]) == 0.01
+    ip = TL.KEYS.index("p")
+    np.testing.assert_allclose(np.asarray(lib["scales"])[:, ip], np.asarray(ref["scales"])[:, ip] / 4.0, rtol=1e-12)
+    assert np.asarray(lib["p_edges"])[1] > np.asarray(ref["p_edges"])[1]
+    assert TL._p_config(lib) == dict(p_weight=4.0, p_tail=0.01)
+    w1, w4 = (TL.build(rec, "toy-ts", p_weight=w, p_tail=0.01) for w in (1.0, 4.0))   # same edges and window
+    assert int(w1["window"]) == int(w4["window"])
+    assert TL.manifest(w1)["config_hash"] != TL.manifest(w4)["config_hash"]
+    old = TL.build(rec, "toy-ts", p_weight=1.0, p_tail=0.0)
+    legacy = {k: v for k, v in old.items() if k not in ("p_weight", "p_tail")}
+    assert TL.manifest(legacy)["config_hash"] == TL.manifest(old)["config_hash"]
+    for bad in (["--p-weight", "0"], ["--p-weight", "inf"], ["--p-tail", "0.5"], ["--p-tail", "-0.1"]):
+        with pytest.raises(SystemExit):
+            TL.main(["build", "--records", path, *bad, "--out", str(tmp_path / "bad.npz")])
+        assert "--p-weight must be finite and > 0" in capsys.readouterr().err
+    assert not (tmp_path / "bad.npz").exists()
+
+
 def test_sparse_fine_cells_fall_back_to_the_coarse_cell(toy):
     """With NF 4 the toy's fine cells hold a few donors each: queries in a cell under FINE_MIN draw in their coarse
     cell (``coarse``), the others in their fine cell; the occupancy summary counts both."""

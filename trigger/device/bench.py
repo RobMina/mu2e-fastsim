@@ -19,7 +19,7 @@ TRIGGER_DEVICE_DELTAFINDER=1 runs the TrigFlagPH DeltaFinder port (off by defaul
 TZClusterFinder port and TRIGGER_DEVICE_APR_HELIX=1 the exact AgnosticHelixFinder port (with TZ and DeltaFinder; needed
 for menus that set the Run 1A finder options).
 `step(data, tc_median="exact", mva="fast", strict_float="f32", tc_slots="32x12", tc_loops="bulk", tc_sums="tree",
-early_reject="exact")` (the timer's `--approx NAME=LEVEL`) selects approximation levels (trigger/device/approx.py;
+helix_lstep="x2", early_reject="exact")` (the timer's `--approx NAME=LEVEL`) selects approximation levels (trigger/device/approx.py;
 defaults: the stock behaviour) before the first compile (early_reject, which the bench applies itself, may change
 between steps; it needs tiered blocks).
 TRIGGER_DEVICE_X64=paths (float64 only; it runs the one-call path, as kalfit does): the chain traced as the float32
@@ -308,11 +308,12 @@ def _set_median(level):
 
 
 def step(data, tc_median=None, mva=None, strict_float=None, tc_slots=None, tc_loops=None, tc_sums=None,
-         early_reject=None, x64=None):
+         helix_lstep=None, early_reject=None, x64=None):
     ch, blocks = data
     # the timer passes an approximation's keyword only for a level other than its default (trigger/approximations.py)
     _set_approx({"tc_median": tc_median, "mva": mva, "strict_float": strict_float, "tc_slots": tc_slots,
-                 "tc_loops": tc_loops, "tc_sums": tc_sums, "early_reject": early_reject, "x64": x64})
+                 "tc_loops": tc_loops, "tc_sums": tc_sums, "helix_lstep": helix_lstep, "early_reject": early_reject,
+                 "x64": x64})
     built = getattr(ch, "x64", "all")
     if approx.X64 != built:                          # the chain's x64 mode is fixed when load builds it
         raise ValueError(f"approximation x64={approx.X64} with a chain built with TRIGGER_DEVICE_X64={built}: set "
