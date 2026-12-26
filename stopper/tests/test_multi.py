@@ -60,9 +60,9 @@ def test_each_stack_gets_what_a_run_on_it_alone_gets(straight_world):
     a, b = _two_stacks()
     p0 = _p_for_range(materials.get(G.AL6061), 60.0)
     gen = _falling(np.r_[np.zeros(150), np.full(150, 5000.0)], p0)
-    alone, c_alone = S.stop_points(gen, a, None, None, np.random.default_rng(5))
+    alone, c_alone = S.stop_points(gen, a, None, None, np.random.default_rng(5), pad=1000.0)   # 5000 mm apart
     rng = np.random.default_rng(5)
-    ps = S.to_plane_states(gen, [a, b], None, None, rng)
+    ps = S.to_plane_states(gen, [a, b], None, None, rng, pad=1000.0)
     sa, ca = S.stops_in(ps, 0, a, rng)
     pd.testing.assert_frame_equal(sa, alone)
     assert ca == c_alone and ca["preselected"] == 150

@@ -104,6 +104,28 @@ def test_route_pulses_equal_adapter_apply(setup):
     assert_same(P, apply_pulses(route, steps, timing, 7, 16, caps))
 
 
+def test_pipeline_gives_the_serial_outputs(setup):
+    """pipeline: the next group is packed and dispatched ahead; its output is used when no tier changed since (every
+    group ahead on a roomy tier, and through promotions, which change no tier), and dispatched again when one did (a
+    regrowth): the pulses of the serial loop in each case."""
+    caps = capacity(**ROOMY)
+    steps, timing = mixed(n=12)
+    serial = R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7)
+    piped = R.Route(env_of(setup), {16: caps}, u=4, pipeline=True)
+    assert_same(piped.pulses(steps, timing, seed=7), serial)
+    assert piped.stats["groups"] == 3 and piped.stats["speculated"] == piped.stats["speculation_used"] == 2
+    promote = {8: {**caps, "substeps": 1}, 16: caps}                      # every group overflows tier 8
+    piped = R.Route(env_of(setup), promote, u=4, pipeline=True)
+    assert_same(piped.pulses(steps, timing, seed=7), serial)
+    assert piped.stats["promoted"] == 3 and piped.stats["speculation_used"] == 2
+    nblocks = len(D.prepare(*[setup[i] for i in (0, 1, 2, 3)], dict(caps), setup[4], setup[5]).blocks)
+    blocks = {16: {**caps, "photon_blocks": [1] * nblocks}}               # the first group regrows the tier
+    ref = R.Route(env_of(setup), blocks, u=4).pulses(steps, timing, seed=7)
+    piped = R.Route(env_of(setup), blocks, u=4, pipeline=True)
+    assert_same(piped.pulses(steps, timing, seed=7), ref)
+    assert piped.stats["regrown"] >= 1 and piped.stats["speculation_used"] < piped.stats["speculated"]
+
+
 def test_overflow_promotes_to_the_next_tier(setup):
     """A group that overflows its tier runs again on the next one, with that tier's pulses."""
     caps = capacity(**ROOMY)

@@ -56,6 +56,15 @@ buffers grew, gets another stream of the same law.
 ``binomial="jax"`` (the ``device_crv`` default) is the other stream of the same law. ``step_gate="host"`` (opt-in)
 drops the steps outside the readout window before packing (device_crv drops them on the device): the same model, but
 the remaining steps take other rows, so another stream of the same law.
+
+Surrogate (opt-in approximation, ``--surrogate LIB``): the tabulated coincidence surrogate's library
+(``crvfastsim.deadtime.surrogate``, trained with ``--surrogate-train``) answers on the device instead of device_crv and
+the finder (``crvfastsim.deadtime.surrogate_jax.DeviceSurrogate``: groups of ``--surrogate-u`` microbunches, step rows
+in tiers, the output rows growing to the demand). The mixing, event timing, ladder and the coinc table and report
+formats are this route's; the report adds ``surrogate`` (library, its config, u, device float, tiers, capacity) and
+``s_per_bunch`` (mix, pack, put, device, get, gather, compile, response). Its draws come from JAX keys
+(``fold_in(key(seed + first microbunch of the batch), first microbunch of the group)``): the NumPy surrogate's
+response law (python -m crvfastsim.deadtime.surrogate), another stream.
 """
 from __future__ import annotations
 
@@ -131,6 +140,7 @@ CLUSTER_SLOTS_MAX = 4096
 CLUSTER_MARGIN = 1.25
 CLUSTER_FIELDS = ("ev", "sectortype", "time", "tstart", "tend", "pe", "nhits", "pe_layer", "pe_side", "x", "y", "z")
 PULSE_FIELDS = ("ev", "idx", "bar", "sipm", "time", "pe", "seq")
+SURROGATE_U = 50             # --surrogate: microbunches per device program
 CACHE_HIT_EVENT = "/jax/compilation_cache/cache_hits"
 _cache_hits = [0]             # persistent-cache hits in this process (one listener, registered on first compile)
 _listening = [False]
@@ -273,7 +283,7 @@ def load_capacities(path, binomial=None):
 class Route:
     """Row tiers and their compiled device programs for one run configuration (env: fastmc.setup)."""
 
-    def __init__(self, env, tiers, u=4, step_gate="device", finder="host", block_headroom=1.0):
+    def __init__(self, env, tiers, u=4, step_gate="device", finder="host", pipeline=False, block_headroom=1.0):
         if not tiers:
             raise ValueError("a resident route needs at least one row tier")
         if step_gate not in STEP_GATES:
@@ -283,6 +293,7 @@ class Route:
         if not (math.isfinite(block_headroom) and block_headroom >= 1.0):
             raise ValueError(f"block_headroom must be a finite number >= 1, got {block_headroom!r}")
         self.env, self.u, self.step_gate, self.finder = env, int(u), step_gate, finder
+        self.pipeline = bool(pipeline)
         self.block_headroom = float(block_headroom)
         self.tiers = {int(r): json.loads(json.dumps(c)) for r, c in sorted(tiers.items())}
         self._given = set(self.tiers)              # the tiers of the capacity file (tier_for may add others)
@@ -292,7 +303,7 @@ class Route:
                           finder_s=0.0, promoted_by={}, regrown_by={}, cache_hits=0, compile_log=[],
                           demand={}, steps_dropped=0,
                           profile=dict(pack_s=0.0, put_s=0.0, run_s=0.0, get_s=0.0, gather_s=0.0, put_bytes=0,
-                                       get_bytes=0, runs=0), groups_by_tier={})
+                                       get_bytes=0, runs=0), groups_by_tier={}, speculated=0, speculation_used=0)
 
     def gate(self, steps, timing):
         """step_gate "host": the steps device_crv's step gate keeps, plus any with a malformed payload or bar index
@@ -350,14 +361,16 @@ class Route:
             raise
 
     @classmethod
-    def from_file(cls, env, path=None, binomial=None, step_gate="device", finder="host", block_headroom=1.0):
+    def from_file(cls, env, path=None, binomial=None, step_gate="device", finder="host", pipeline=False,
+                  block_headroom=1.0):
         rc = env[0]
         path = capacity_file(getattr(rc, "name", DEFAULT_RC)) if path is None else Path(path)
         file_rc, u, tiers = load_capacities(path, binomial)
         name = getattr(rc, "name", None)
         if name is not None and name != file_rc:
             raise ValueError(f"capacity file {path} is for run configuration {file_rc!r}, not {name!r}")
-        return cls(env, tiers, u, step_gate=step_gate, finder=finder, block_headroom=block_headroom)
+        return cls(env, tiers, u, step_gate=step_gate, finder=finder, pipeline=pipeline,
+                   block_headroom=block_headroom)
 
     def _caps(self, rows):
         """device_crv capacities of a tier's program: the tier's, with the device finder's options when it is on."""
@@ -420,6 +433,33 @@ class Route:
             self.stats["cache_hits"] += int(hit)
             self.stats["compile_log"].append(dict(rows=rows, prepare_s=t1 - t0, compile_s=t2 - t1, cache_hit=hit))
         return self._programs[rows]
+
+    def _tier_state(self):
+        """The tiers' capacities as a value: a group dispatched ahead is used only if no tier changed since."""
+        return json.dumps(self.tiers, sort_keys=True)
+
+    def _speculate(self, steps, timing, a, b, b0, seed):
+        """pipeline: pack the group of microbunches b0.. (step rows a:b) and dispatch its program without waiting, so
+        the host packs and transfers while the device runs the current group. Its output is used only if the tiers
+        are unchanged when its turn comes (the serial loop's tier, capacities and key: the same outputs); a group
+        that needs a tier above the top one is not dispatched ahead (tier_for would add it after this group's
+        regrowths)."""
+        import jax
+        if b - a > max(self.tiers):
+            return None
+        prof = self.stats["profile"]
+        state = self._tier_state()
+        rows = self.tier_for(b - a)
+        t0 = time.perf_counter()
+        col, tm = self.group(steps, timing, a, b, b0, rows)
+        prof["pack_s"] += time.perf_counter() - t0
+        key = jax.random.fold_in(jax.random.key(seed), b0)
+        _, assets, fn = self.program(rows)
+        t0 = time.perf_counter()
+        out = fn(*jax.device_put((col, tm)), assets, key)
+        prof["put_s"] += time.perf_counter() - t0
+        self.stats["speculated"] += 1
+        return dict(b0=b0, rows=rows, col=col, tm=tm, key=key, out=out, tiers=state)
 
     def tier_for(self, n):
         """The smallest tier holding n step rows; above the top tier, a new tier of NEW_TIER_MARGIN x n rows with
@@ -537,20 +577,39 @@ class Route:
         prof = self.stats["profile"]
         edges = np.searchsorted(ev, np.arange(0, n + u, u))
         parts = []
-        for g, b0 in enumerate(range(0, n, u)):
+        spec = None      # pipeline: the next group, packed and dispatched while this one runs
+        starts = list(range(0, n, u))
+        for g, b0 in enumerate(starts):
             a, b = int(edges[g]), int(edges[g + 1])
-            rows = self.tier_for(b - a)
-            t0 = time.perf_counter()
-            col, tm = self.group(steps, timing, a, b, b0, rows)
-            prof["pack_s"] += time.perf_counter() - t0
-            key = jax.random.fold_in(jax.random.key(seed), b0)
+            pending = None
+            if spec is not None and spec["b0"] == b0 and spec["tiers"] == self._tier_state():
+                rows, col, tm, key, pending = spec["rows"], spec["col"], spec["tm"], spec["key"], spec["out"]
+                self.stats["speculation_used"] += 1
+            else:
+                rows = self.tier_for(b - a)
+                t0 = time.perf_counter()
+                col, tm = self.group(steps, timing, a, b, b0, rows)
+                prof["pack_s"] += time.perf_counter() - t0
+                key = jax.random.fold_in(jax.random.key(seed), b0)
+            spec = None
             regrows = 0
             while True:
                 _, assets, fn = self.program(rows)
                 t0 = time.perf_counter()
-                args = jax.block_until_ready(jax.device_put((col, tm)))
-                t1 = time.perf_counter()
-                out = jax.block_until_ready(fn(*args, assets, key))
+                if pending is not None:          # dispatched ahead (pipeline)
+                    out, pending = pending, None
+                    t1 = t0
+                elif self.pipeline:
+                    args = jax.device_put((col, tm))
+                    t1 = time.perf_counter()
+                    out = fn(*args, assets, key)
+                else:
+                    args = jax.block_until_ready(jax.device_put((col, tm)))
+                    t1 = time.perf_counter()
+                    out = fn(*args, assets, key)
+                if self.pipeline and spec is None and g + 1 < len(starts):
+                    spec = self._speculate(steps, timing, int(edges[g + 1]), int(edges[g + 2]), starts[g + 1], seed)
+                out = jax.block_until_ready(out)
                 t2 = time.perf_counter()
                 p, err, use = jax.device_get(out)
                 t3 = time.perf_counter()
@@ -607,6 +666,7 @@ class Route:
         o = np.lexsort((P["idx"], P["ev"]))
         P = {k: np.asarray(v)[o] for k, v in P.items()}
         refl = P["reflected"] if getattr(fcfg, "ignore_reflected_pulses", False) and "reflected" in P else None
+        FM.pulse_summary(self.stats, P)
         t0 = time.perf_counter()
         out = CJ.finish(CJ.find_async(P["ev"], P["idx"], P["bar"], P["sipm"], P["time"], P["pe"], P["seq"],
                                       CO.sector_geom(geom, counters), cond.status, fcfg, with_pos=True,
@@ -659,6 +719,8 @@ def coinc_from_device(C, geom):
 
 def respond(steps, timing, route, seed):
     """Mixed steps of a batch -> fastmc's coincidence table (events are timing rows), on the resident route."""
+    if getattr(route, "surrogate", False):     # --surrogate: surrogate_jax.DeviceSurrogate
+        return route.apply(steps, timing, seed=seed)
     if route.finder != "host":
         return route.device_coinc(steps, timing, seed)
     return route.clusters(route.pulses(steps, timing, seed))
@@ -686,6 +748,23 @@ def _parser():
                     help="coincidence finder: host (default), device (inside each tier's program; exact), windows "
                          "(device, combinations over time windows: no slot caps; exact) or blocks (windows on "
                          "hit-capped rows of exact link-blocks instead of events; exact)")
+    ap.add_argument("--surrogate-train", type=Path, default=None, metavar="LIB",
+                    help="also build the tabulated coincidence surrogate's library (crvfastsim.deadtime.surrogate) "
+                         "from this run's exact coincidences (finder host; plain key: the context classes and "
+                         "--min-group are set by python -m crvfastsim.deadtime.surrogate --train-from); applied by "
+                         "that module or by --surrogate")
+    ap.add_argument("--surrogate", type=Path, default=None, metavar="LIB",
+                    help="respond with the tabulated coincidence surrogate's library on the device (an approximation, "
+                         "opt-in; crvfastsim.deadtime.surrogate_jax) instead of device_crv and the finder")
+    ap.add_argument("--surrogate-u", type=int, default=None, metavar="U",
+                    help=f"with --surrogate: microbunches per device program (default {SURROGATE_U})")
+    ap.add_argument("--surrogate-capacity", type=int, default=None, metavar="N",
+                    help="with --surrogate: coincidence rows per program to start from (default 64 per microbunch); a "
+                         "group above it grows it and runs again")
+    ap.add_argument("--pipeline", action="store_true",
+                    help="pack and dispatch the next group while the device runs the current one (the same outputs); "
+                         "two groups' programs and buffers are then on the device at once, and the profile's put_s "
+                         "and run_s overlap")
     ap.add_argument("--pool-mode", default="randomReplace")
     ap.add_argument("--no-thermal", action="store_true")
     ap.add_argument("--tracks-per-bunch", type=int, default=8)
@@ -737,6 +816,44 @@ def _json(x):
     return x.item() if isinstance(x, np.generic) else float(x)
 
 
+def _surrogate_report(a, route, lib, precision, approx, law, pools, n_steps, inten, mult, timing, coinc, lad, names):
+    """--surrogate: the report (the exact route's fields where they apply, plus the surrogate's and the per-microbunch
+    timing split) and the coincidence table (fastmc --save-coinc's layout, route "surrogate" as the NumPy
+    surrogate writes it)."""
+    from crvfastsim import compile_cache
+    from crvfastsim.deadtime import fastmc as FM
+    n, st = a.bunches, route.stats
+    prof, compile_s = st["profile"], st["compile_s"]
+    warm = timing["response"] - compile_s
+    rep = dict(route="resident-surrogate", bunches=n, batch=a.batch, rc=a.rc, precision=precision.NAME,
+               approximations=dataclasses.asdict(approx), seed=a.seed, compile_cache=compile_cache.describe(),
+               u=route.u, surrogate=dict(lib=str(a.surrogate), lib_config=json.loads(str(lib["config"])),
+                                         device_float=route.dtype.name, capacity=route.capacity,
+                                         lib_bytes=route.lib_bytes),
+               steps=n_steps, steps_per_bunch=n_steps / n,
+               intensity_law="empirical" if law.empirical is not None else "lognormal",
+               intensity_mean=float(inten.mean()), donors_per_bunch=dict(zip(FM.STREAMS, mult.mean(0).tolist())),
+               pool_events={s: int(sum(p.nevents for p in v)) for s, v in pools.items()},
+               timing_s=dict(timing, response_warm=warm), route_stats=st,
+               s_per_bunch=dict(mix=timing["mix"] / n, pack=prof["pack_s"] / n, put=prof["put_s"] / n,
+                                device=prof["run_s"] / n, get=prof["get_s"] / n, gather=prof["gather_s"] / n,
+                                compile=compile_s / n, response=timing["response"] / n, response_warm=warm / n,
+                                total_warm=(timing["mix"] + warm) / n),
+               tiers=list(route.tiers), coinc=int(len(coinc["ev"])),
+               bunches_per_s_response=n / timing["response"] if timing["response"] else None,
+               bunches_per_s_response_warm=n / warm if warm > 0 else None,
+               coinc_per_bunch=FM.per_bunch_rates(coinc, n, names),
+               unassigned=float(np.mean(coinc["sector"] < 0)) if len(coinc["sector"]) else 0.0,
+               ladder=FM._ladder_rep(lad))
+    if a.save_coinc:
+        a.save_coinc.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(a.save_coinc, n=n, route="surrogate", **coinc)
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(rep, indent=1, default=_json))
+    print(json.dumps({k: v for k, v in rep.items() if k in ("coinc", "bunches_per_s_response", "tiers")}))
+    return rep
+
+
 def main(argv=None):
     from crvfastsim import onspill, runconfig
     from crvfastsim.deadtime import fastmc as FM
@@ -744,6 +861,19 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.save_new_tiers and not a.save_capacities:
         ap.error("--save-new-tiers needs --save-capacities")
+    if a.surrogate:
+        clash = [f for f, on in (("--surrogate-train", a.surrogate_train is not None), ("--finder", a.finder != "host"),
+                                 ("--step-gate", a.step_gate != "device"), ("--pipeline", a.pipeline),
+                                 ("--capacities", a.capacities is not None), ("--binomial", a.binomial is not None),
+                                 ("--block-headroom", a.block_headroom != 1.0),
+                                 ("--save-capacities", a.save_capacities is not None), ("--no-thermal", a.no_thermal))
+                 if on]
+        if clash:
+            ap.error(f"--surrogate replaces device_crv and the finder: {', '.join(clash)} do not apply")
+        if a.surrogate_u is not None and a.surrogate_u < 1:
+            ap.error("--surrogate-u must be at least 1")
+    elif a.surrogate_u is not None or a.surrogate_capacity is not None:
+        ap.error("--surrogate-u and --surrogate-capacity need --surrogate")
     from crvfastsim import compile_cache
     if a.compile_cache:
         compile_cache.enable(a.compile_cache)    # before the first JAX compile
@@ -755,12 +885,28 @@ def main(argv=None):
     pools = FM._pools_from_manifest(a.pools)
     t_load = time.perf_counter() - t0
     t0 = time.perf_counter()
-    env = FM.setup(a.rc, approx)
-    path = a.capacities or capacity_file(a.rc)
-    file_rc, u, tiers = load_capacities(path, a.binomial)
-    if file_rc != a.rc:
-        raise SystemExit(f"capacity file {path} is for run configuration {file_rc!r}, not {a.rc!r}")
-    route = Route(env, tiers, u, step_gate=a.step_gate, finder=a.finder, block_headroom=a.block_headroom)
+    collector = None
+    if a.surrogate:
+        from crvfastsim.deadtime import surrogate as SG, surrogate_jax as SJ
+        rc = runconfig.get(a.rc)
+        lib = SG.load(a.surrogate)
+        route = SJ.DeviceSurrogate(lib, SG.Units.from_env(rc.geometry(), runconfig.REGISTRY[a.rc].counters),
+                                   dtype=precision.FLOAT, u=a.surrogate_u or SURROGATE_U,
+                                   capacity=a.surrogate_capacity)
+    else:
+        env = FM.setup(a.rc, approx)
+        path = a.capacities or capacity_file(a.rc)
+        file_rc, u, tiers = load_capacities(path, a.binomial)
+        if file_rc != a.rc:
+            raise SystemExit(f"capacity file {path} is for run configuration {file_rc!r}, not {a.rc!r}")
+        route = Route(env, tiers, u, step_gate=a.step_gate, finder=a.finder, pipeline=a.pipeline,
+                      block_headroom=a.block_headroom)
+    if a.surrogate_train:
+        if a.finder != "host":
+            raise SystemExit("--surrogate-train needs --finder host (the library keeps each coincidence's first bar)")
+        from crvfastsim.deadtime import surrogate as SG
+        collector = SG.Collector(SG.Units.from_env(env[1], runconfig.REGISTRY[a.rc].counters),
+                                 SG.SurrogateConfig(window=tuple(float(x) for x in env[4].window)))
     t_setup = time.perf_counter() - t0
     rng = np.random.default_rng(a.seed)                 # fastmc.main's draws, in the same order
     law = FM.StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
@@ -786,6 +932,8 @@ def main(argv=None):
         if a.save_capacities:
             _save(route, a)
         t_resp += time.perf_counter() - t0
+        if collector is not None:
+            collector.add(steps, tm, c)
         c["ev"] = c["ev"] + b0
         parts.append(c)
         print(json.dumps({"bunches_done": b1, "coinc": int(len(c["ev"])), "response_s": round(t_resp, 1),
@@ -796,6 +944,9 @@ def main(argv=None):
     lad, names, coinc = FM.deadtime_ladder(coinc, a.bunches, np.load(a.tracks)["t_trk"],
                                            np.random.default_rng([a.seed, 2]), counters, approx, fdt)
     inten, mult = np.concatenate(inten_all), np.concatenate(mult_all)
+    if a.surrogate:
+        return _surrogate_report(a, route, lib, precision, approx, law, pools, n_steps, inten, mult,
+                                 dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp), coinc, lad, names)
     rep = dict(route="resident", bunches=a.bunches, batch=a.batch, rc=a.rc, precision=precision.NAME,
                approximations=dataclasses.asdict(approx), seed=a.seed,
                compile_cache=compile_cache.describe(),   # also a cache set by JAX_COMPILATION_CACHE_DIR
@@ -804,6 +955,7 @@ def main(argv=None):
                **({"saved_capacities": str(a.save_capacities), "saved_new_tiers": a.save_new_tiers}
                   if a.save_capacities else {}),
                **({"finder": a.finder} if a.finder != "host" else {}),
+               **({"pipeline": True} if a.pipeline else {}),
                binomial=sorted({c.get("binomial", "jax") for c in route.tiers.values()}),
                steps=n_steps, steps_per_bunch=n_steps / a.bunches,
                intensity_law="empirical" if law.empirical is not None else "lognormal",
@@ -818,6 +970,12 @@ def main(argv=None):
                coinc_per_bunch=FM.per_bunch_rates(coinc, a.bunches, names),
                unassigned=float(np.mean(coinc["sector"] < 0)) if len(coinc["sector"]) else 0.0,
                ladder=FM._ladder_rep(lad))
+    if collector is not None:
+        lib = collector.build()
+        SG.save(lib, a.surrogate_train)
+        rep["surrogate_train"] = dict(lib=str(a.surrogate_train), n_coinc=int(lib["n_coinc"]),
+                                      unexplained=float(lib["unexplained"]), cells=int(len(lib["cell_key"])),
+                                      config=json.loads(str(lib["config"])))
     if a.save_coinc:
         a.save_coinc.parent.mkdir(parents=True, exist_ok=True)
         # fastmc --save-coinc's layout; the device finder adds finder "device" (bar -1, see coinc_from_device)
