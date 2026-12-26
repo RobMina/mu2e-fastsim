@@ -135,12 +135,29 @@ class CRVGeometry:
         return int(np.flatnonzero(m)[0])
 
 
+def module_offsets(c: dict, name: str, nmod: int) -> np.ndarray:
+    """[nmod, 3] per-module translations of sector ``name`` (mm, Mu2e frame): the optional ``crs.moduleOffsets<name>``
+    (x, y, z per module) of the Offline crv-module-alignment geometry, added to every counter of the module after the
+    module pitch and before the counter pitch (CosmicRayShieldMaker::makeSingleSector); zeros when absent."""
+    v = c.get(f"crs.moduleOffsets{name}")
+    if v is None:
+        return np.zeros((nmod, 3))
+    if len(v) != 3 * nmod:
+        raise ValueError(f"crs.moduleOffsets{name}: {len(v)} values for {nmod} modules (3 per module)")
+    return np.asarray(v, float).reshape(nmod, 3)
+
+
 def from_offline_config(path: str) -> CRVGeometry:
     """Bars of an Offline counters file. Prism sectors (crs.counterProfile[<sector>] "prism", the Offline CRV prism
     geometry): halflen is the bounding box, counters every width / 2, modules at counters x width / 2 + gap x L /
     thickness (L the slanted face) with crs.prismInterlock, else (counters + 1) x width / 2 + gap; orient +1 for even
-    module-local counters."""
-    c = parse_simpleconfig(open(path).read())
+    module-local counters. Per-module translations ``crs.moduleOffsets<sector>`` (:func:`module_offsets`) are applied
+    when present."""
+    return from_config(parse_simpleconfig(open(path).read()))
+
+
+def from_config(c: dict) -> CRVGeometry:
+    """Bars of parsed counters-file declarations (:func:`parse_simpleconfig`); see :func:`from_offline_config`."""
     interlock = bool(c.get("crs.prismInterlock", False))
     orient = []
     names = c["crs.sectorNames"]
@@ -158,6 +175,7 @@ def from_offline_config(path: str) -> CRVGeometry:
         length = c[f"crs.scintillatorBarLength{name}"]
         nmod, ncnt = int(c[f"crs.nModules{name}"]), int(c[f"crs.nCountersPerModule{name}"])
         first = np.array(c[f"crs.firstCounter{name}"])
+        mod_off = module_offsets(c, name, nmod)
         dl = dw = dt = 0
         for d in range(3):
             if gap_dir[d] == 0 and layer_dir[d] == 0:
@@ -190,9 +208,10 @@ def from_offline_config(path: str) -> CRVGeometry:
                 for ic in range(ncnt):
                     pos = first + layer_off[il]
                     if prism:
-                        pos = pos + im * v_pmod + ic * v_cnt
+                        pos = pos + im * v_pmod + mod_off[im] + ic * v_cnt
                     else:
                         pos = pos + im * ((ncnt // 2 - 1) * v_large + (ncnt // 2) * v_small) + im * v_mod
+                        pos = pos + mod_off[im]
                         pos = pos + (ic // 2) * v_large + ((ic + 1) // 2) * v_small
                     orient.append((1 if ic % 2 == 0 else -1) if prism else 0)
                     for k, v in (("sector", isec), ("module", im), ("layer", il), ("counter", ic),
