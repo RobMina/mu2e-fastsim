@@ -1,0 +1,263 @@
+"""W11 S2-S7 at recorded stops (chain.py) and the `tagged` / `golden` commands: the stop sampling and new event keys,
+the readout reference and the gun view, the chain's per-decay table with the stages stubbed, the batching of
+run_decays, the `tagged` merge over job folders, and (given the extracted GDML, the tracker conditions and the W7
+library on the cluster) the whole chain on the made-up toy stopper in front of the extracted tracker in both dtypes."""
+import json
+import os
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from mu2efastsim.tables import KEY
+from stopperfastsim import __main__ as M
+from stopperfastsim import chain as CH
+from stopperfastsim import geometry as G
+from stopperfastsim import golden as GD
+
+import _stopper_toy as T  # noqa: E402
+
+
+def _stops(n=6):
+    """Tagged stops of three source events per subrun: alternating charge, every third untagged."""
+    i = np.arange(n)
+    return pd.DataFrame({"run": 1400, "subrun": 4000 + i // 3, "event": 10 + i, "mukey": 1,
+                         "pdg": np.where(i % 2, 13, -13), "charge": np.where(i % 2, -1, 1),
+                         "x": i * 1.0, "y": 0.0, "z": 0.0, "box": i, "material": "G4_Al", "row": 0, "layer": 2,
+                         "role": "plate", "t": 1000.0 + i, "tagged": i % 3 != 2,
+                         "t_tag": np.where(i % 3 != 2, 990.0 + i, np.nan)})
+
+
+def test_each_takes_the_rows_once_with_new_keys_and_the_source_kept():
+    st = _stops()
+    p = CH.sample_stops(st, "each", np.random.default_rng(1), n=4, first=1, chunk=7)
+    assert p[KEY].values.tolist() == [[CH.GUN_RUN, 7, e] for e in (1, 2, 3, 4)]
+    assert p.src_row.tolist() == [1, 2, 3, 4]
+    assert p[CH.SRC].values.tolist() == st.loc[1:4, KEY].values.tolist()
+    assert p.tagged.tolist() == [True, False, True, True] and p.t.tolist() == st.t[1:5].tolist()
+    assert len(CH.sample_stops(st, "each", np.random.default_rng(1))) == len(st)
+
+
+def test_gun_draws_one_charge_with_replacement():
+    st = _stops()
+    p = CH.sample_stops(st, "gun", np.random.default_rng(2), n=500, charge=-1)
+    assert len(p) == 500 and (p.charge == -1).all() and set(p.src_row) == {1, 3, 5}
+    assert p.event.is_unique and (p.mukey == 1).all()
+    with pytest.raises(ValueError):
+        CH.sample_stops(st, "gun", np.random.default_rng(2), n=5)                 # no charge
+    with pytest.raises(ValueError):
+        CH.sample_stops(st.drop(columns="t_tag"), "each", np.random.default_rng(2))
+    with pytest.raises(ValueError):
+        CH.sample_stops(st, "beam", np.random.default_rng(2))
+
+
+def test_readout_on_the_tag_else_the_stop_and_the_gun_view():
+    p = CH.sample_stops(_stops(), "each", np.random.default_rng(1))
+    r = CH.readout_ref(p)
+    assert r.t_ref.tolist() == [990.0, 991.0, 1002.0, 993.0, 994.0, 1005.0]
+    g = CH.gun_view(p)
+    assert g.tagged.all() and (g.t_tag == p.t).all()
+
+
+def _decays(p, rng):
+    d = p.copy()
+    d["decay_dt"] = 2000.0
+    d["e_pdg"] = np.where(d.charge > 0, -11, 11)
+    d["e_T"] = 30.0
+    d[["ex", "ey", "ez"]] = [0.0, 0.0, 1.0]
+    d["cap_Z"], d["cap_A"] = 0, 0
+    return d
+
+
+def _stub_chain(monkeypatch, decays, after_ns=2000.0):
+    """A Chain on the toy whose stages are stubs: every decay electron escapes, reaches the envelope, leaves two straw
+    steps, one time cluster and one good line through the stopper `after_ns` after its stop, and one 30 MeV cluster
+    then (event clock)."""
+    from stopperfastsim import calo_entry as CE
+    from stopperfastsim import electrons as EL
+    from stopperfastsim import to_tracker as TT
+    from stopperfastsim import tracker_reco as TR
+    stack = T.toy(G.Pose(centre=(0.0, 0.0, 0.0)))
+    t_line = dict(zip(decays.event, decays.t.to_numpy() + after_ns))
+    t_ref = CH.readout_ref(decays).set_index("event").t_ref
+
+    def leave(dec, ew, rng):
+        el = pd.DataFrame({"stop": np.arange(len(dec)), "escaped": True, "stopped": False, "T": 25.0,
+                           "edep_up": 0.5, "edep_al": 1.0})
+        return el, pd.DataFrame(), None
+
+    def through(start, geom, rng, env, interior):
+        st = start[KEY].loc[start.index.repeat(2)].reset_index(drop=True)
+        st["t"] = 0.0
+        return st, start[KEY].assign(status=0, stop=start.stop)
+
+    def reco(steps, ev, dc, rc, drift, rng, stages=None):
+        stages["clusters"] = {"ev": np.arange(len(ev))}
+        return {"n": len(ev)}, {"ev": np.repeat(np.arange(len(ev)), 2)}, {}
+
+    def frame(tb, ev):
+        return pd.DataFrame(ev, columns=KEY).assign(a0=0.0, b0=0.0, a1=0.0, b1=0.0, t0=0.0, goodfit=True)
+
+    def at_stopper(tracks, stack, pad_mm=GD.PAD_MM, origin=None):      # on the S4 clock: + offset - t_ref
+        ev = tracks.event.to_numpy()
+        return np.ones(len(ev), bool), np.array([t_line[e] + 650.0 - t_ref[e] for e in ev])
+
+    monkeypatch.setattr(EL, "leave_stopper", leave)
+    monkeypatch.setattr(TT, "start_states", lambda el, dec, env, rng: (dec[KEY].assign(stop=np.arange(len(dec)),
+                                                                                         T_env=24.0), 0))
+    monkeypatch.setattr(TT, "through_tracker", through)
+    monkeypatch.setattr(TR, "reconstruct", reco)
+    monkeypatch.setattr(TR, "track_frame", frame)
+    monkeypatch.setattr(GD, "line_at_stopper", at_stopper)
+    monkeypatch.setattr(CE, "entrants_from_tracker", lambda final, geo, rng: (final, 0))
+    monkeypatch.setattr(CE, "clusters", lambda ent, cc, key: (
+        ent[KEY].assign(stop=0, disk=0, e_mev=30.0, t=[t_line[e] for e in ent.event], x=0.0, y=0.0),
+        {"entrants": len(ent)}))
+    dc = SimpleNamespace(onspill=False, digitizationStart=450.0, eventWindowLength=100000.0)
+    env = SimpleNamespace(axis=(0.0, 0.0), r=1.0, z0=0.0, z1=1.0)
+    return CH.Chain(stack, None, dc, None, None, calo_geo=object(), calo_chain=object(), envelope=env)
+
+
+def test_chain_rows_per_decay_with_the_golden_and_the_gun_cuts(monkeypatch):
+    """Line and cluster 2000 ns after the stop (about 2010 ns after t_tag): golden for the tagged stops, the gun cuts
+    for every stop; the per-event counts land on their decay. With the line 150 ns after the stop it is in the gun
+    window [0, 20 us] but not in the golden one [200 ns, 20 us]."""
+    p = CH.sample_stops(_stops(), "each", np.random.default_rng(1))
+    d = _decays(p, None)
+    ch = _stub_chain(monkeypatch, d)
+    assert ch.offset == 650.0 and ch.window == (200.0, 20000.0) and ch.gun_window == (0.0, 20000.0)
+    rows, c = ch.run(d, np.random.default_rng(3), None)
+    assert len(rows) == len(d) and rows.event.tolist() == d.event.tolist()
+    assert rows.e_escaped.all() and rows.at_envelope.all()
+    assert (rows.straw_steps == 2).all() and (rows.digis == 2).all() and (rows.time_clusters == 1).all()
+    assert (rows.good_lines == 1).all() and (rows.calo_e_max == 30.0).all()
+    assert rows.edep_up.tolist() == [0.5] * 6 and rows.edep_al.tolist() == [1.0] * 6
+    assert rows.golden.astype("boolean").fillna(False).tolist() == p.tagged.tolist()
+    assert rows.gun_golden.astype(bool).all()
+    assert c["counts"]["golden"] == 4 and c["counts"]["gun_golden"] == 6 and c["counts"]["decays"] == 6
+    assert set(c["seconds"]) == {"s3a", "s3b", "s4", "s5", "s7"}
+    early, _ = _stub_chain(monkeypatch, d, after_ns=150.0).run(d, np.random.default_rng(3), None)
+    assert not early.golden.astype("boolean").fillna(False).any() and early.gun_golden.astype(bool).all()
+
+
+def test_run_decays_batches_throw_s2_and_split_the_key(monkeypatch):
+    jax = pytest.importorskip("jax")
+    from stopperfastsim import stops as S
+    seen = []
+
+    class Fake:
+        def run(self, d, rng, key):
+            seen.append((len(d), np.asarray(key).tobytes()))
+            return d[KEY + ["decay_dt"]], {"counts": {"decays": len(d)}, "seconds": {"s3a": 1.0}}
+
+    monkeypatch.setattr(S, "at_rest", lambda p, rng: p.assign(decay_dt=rng.exponential(2000.0, len(p))))
+    p = CH.sample_stops(_stops(), "gun", np.random.default_rng(4), n=11, charge=1)
+    rows, tot = CH.run_decays(Fake(), p, np.random.default_rng(5), jax.random.PRNGKey(0), batch=4)
+    assert [n for n, _ in seen] == [4, 4, 3] and len({k for _, k in seen}) == 3
+    assert len(rows) == 11 and rows.event.is_unique
+    assert tot["counts"]["decays"] == 11 and tot["seconds"]["s3a"] == 3.0 and "s2" in tot["seconds"]
+
+
+def test_tagged_merges_the_jobs_with_the_rule(tmp_path):
+    """Two job folders of one stack: their stops tagged per job by the rule file, live time and events summed."""
+    spec = tmp_path / "toy.json"
+    spec.write_text(json.dumps(T.SPEC))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"stacks": [{"name": "toy", "spec": "toy.json"}]}))
+    rule = tmp_path / "rule.json"
+    rule.write_text(json.dumps({"roles": ["up", "down"], "threshold_mev": 0.5, "veto": None}))
+    up = 0
+    for j, sub in ((1, 4001), (2, 4002)):
+        d = tmp_path / "out" / f"j{j:03d}"
+        d.mkdir(parents=True)
+        st = pd.DataFrame({"run": 1, "subrun": sub, "event": [1, 2], "mukey": 1, "pdg": [-13, 13], "charge": [1, -1],
+                           "x": 0.0, "y": 0.0, "z": 0.0, "box": T.ROWS + 2, "material": "G4_Al", "row": 2,
+                           "layer": 2, "role": "plate", "t": 100.0})
+        en = st[KEY + ["mukey"]].assign(stop_box=T.ROWS + 2)
+        cr = pd.DataFrame({"run": 1, "subrun": sub, "event": [1, 1, 2], "mukey": 1, "box": [up + 2, up + 1, up + 2],
+                           "t_ns": [90.0, 91.0, 90.0], "path_mm": 20.0, "p_mev": 1000.0, "v_mm": 0.0,
+                           "s_in_mm": 0.0, "u_mm": 0.0, "w_mm": 0.0})
+        st.to_parquet(d / "toy_stops.parquet")
+        en.to_parquet(d / "toy_entered.parquet")
+        cr.to_parquet(d / "toy_crossings.parquet")
+        (d / "toy.json").write_text(json.dumps({"events": 100, "live_seconds": 21600.0}))
+    out, summ = tmp_path / "tagged.parquet", tmp_path / "tagged.json"
+    M.main(["tagged", "--plan", str(plan), "--name", "toy", "--root", str(tmp_path / "out"), "--tag-rule", str(rule),
+            "--out", str(out), "--summary", str(summ)])
+    st = pd.read_parquet(out)
+    s = json.loads(summ.read_text())
+    assert len(st) == 4 and st.tagged.tolist() == [True, False, True, False]
+    assert st.t_tag[0] == 90.0 and np.isnan(st.t_tag[1])
+    assert (s["jobs"], s["events"], s["live_seconds"], s["stops"], s["tagged"]) == (2, 200, 43200.0, 4, 2)
+    assert s["stops_per_day"] == pytest.approx(8.0) and s["tag_rule"]["roles"] == ["up", "down"]
+    with pytest.raises(SystemExit):
+        M.main(["tagged", "--plan", str(plan), "--name", "toy", "--root", str(tmp_path / "out"), "--out", str(out),
+                "--summary", str(summ)])                                     # the toy spec has no tag block
+
+
+def test_golden_refuses_a_dtype_other_than_the_kernels(monkeypatch, tmp_path):
+    monkeypatch.setenv("HEPSIMK_DEVICE_FLOAT", "float32")
+    with pytest.raises(SystemExit, match="HEPSIMK_DEVICE_FLOAT"):
+        M.main(["golden", "--plan", "p", "--name", "n", "--stops", "s", "--mode", "each", "--digi-cond", "d",
+                "--reco-cond", "r", "--drift-source", "f", "--dtype", "float64", "--out", "o", "--summary", "s"])
+    monkeypatch.delenv("HEPSIMK_DEVICE_FLOAT")
+    with pytest.raises(SystemExit, match="calo"):
+        M.main(["golden", "--plan", "p", "--name", "n", "--stops", "s", "--mode", "each", "--digi-cond", "d",
+                "--reco-cond", "r", "--drift-source", "f", "--calo-library", "l", "--out", "o", "--summary", "s"])
+
+
+W11_INPUTS = ("M2FS_DATA", "M2FS_W7_LIBRARY", "M2FS_CAL1_INPUTS", "M2FS_W11_DIGI_COND", "M2FS_W11_RECO_COND",
+              "M2FS_W11_DRIFT")
+
+
+@pytest.mark.skipif(not all(os.environ.get(k) for k in W11_INPUTS),
+                    reason="needs the extracted GDML, the W7 library and the tracker and calo conditions ($" +
+                           ", $".join(W11_INPUTS) + ")")
+def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
+    """The `golden` command end to end: mu+ gun at stops in the toy's plates 120 mm upstream of the extracted
+    tracker, in the dtype of the kernels ($HEPSIMK_DEVICE_FLOAT). Electrons leave the stopper and reach the tracker,
+    lines are fit, the cuts are cumulative, the gun fractions are at least the golden ones, and every step of a
+    golden candidate is inside the digitised window."""
+    pytest.importorskip("jax")
+    from trkfastsim import geometry as tg
+    from trkfastsim.sim import run as trk_run
+    dtype = os.environ.get("HEPSIMK_DEVICE_FLOAT", "float64")
+    spec = tmp_path / "toy.json"
+    spec.write_text(json.dumps(T.SPEC))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"stacks": [{"name": "toy", "spec": "toy.json", "tilt_deg": 90.0}]}))
+    geom = tg.from_gdml(trk_run.default_gdml())
+    e = M.load_plan(str(plan))[0]
+    stack, _ = M.stack_for(e["spec"], e["gap"], e["pose"], e["y"], e["x"], geom)
+    lo, hi, mat, row, lay, role = stack.boxes()
+    rng = np.random.default_rng(9)
+    n = 400
+    b = rng.choice(np.flatnonzero(role == "plate"), n)
+    xl = lo[b] + rng.random((n, 3)) * (hi[b] - lo[b])
+    pos = stack.to_global(xl)
+    st = pd.DataFrame({"run": 1, "subrun": 4001, "event": np.arange(1, n + 1), "mukey": 1, "pdg": -13, "charge": 1,
+                       "box": b, "material": mat[b], "row": row[b], "layer": lay[b], "role": role[b],
+                       "t": 5000.0, "tagged": True, "t_tag": 4990.0})
+    st[["x", "y", "z"]] = pos
+    st.to_parquet(tmp_path / "stops.parquet")
+    out, summ = tmp_path / "golden.parquet", tmp_path / "golden.json"
+    M.main(["golden", "--plan", str(plan), "--name", "toy", "--stops", str(tmp_path / "stops.parquet"),
+            "--mode", "gun", "--charge", "1", "--decays", "2000", "--batch", "1000", "--seed", "3",
+            "--digi-cond", os.environ["M2FS_W11_DIGI_COND"], "--reco-cond", os.environ["M2FS_W11_RECO_COND"],
+            "--drift-source", os.environ["M2FS_W11_DRIFT"], "--calo-library", os.environ["M2FS_W7_LIBRARY"],
+            "--calo-inputs", os.environ["M2FS_CAL1_INPUTS"], "--dtype", dtype, "--out", str(out),
+            "--summary", str(summ)])
+    r = pd.read_parquet(out)
+    s = json.loads(summ.read_text())
+    c = s["counts"]
+    print(f"{dtype}: {c}, seconds {s['seconds']}")
+    assert len(r) == 2000 and r.event.is_unique and s["offset_ns"] == 650.0
+    assert r.e_escaped.mean() > 0.3 and r.at_envelope.sum() > 50 and (r.good_lines > 0).sum() > 10
+    for pre in ("", "gun_"):
+        cuts = [pre + k for k in GD.CUTS]
+        v = r[cuts].astype("boolean").fillna(False).to_numpy()
+        assert (v[:, 1:] <= v[:, :-1]).all()
+    assert r.gun_g4_pointing.sum() >= r.g4_pointing.sum() and r.gun_g4_pointing.sum() > 0
+    assert c["calo_entrants"] > 0 and c["calo_draws"] > 0
+    assert c["steps_outside_window"] <= 0.01 * c["straw_steps"]

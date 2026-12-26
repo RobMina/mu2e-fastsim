@@ -4,6 +4,11 @@
             (parquet) and a JSON summary (counts, stops per day by material, role and charge, live time, timings).
   multi     S0-S2 for several stoppers on one CRY sample (a JSON plan of stacks); per stack the stops table, a JSON
             summary and, with --record, every muon entering the stack and its path in each box (for the stop tag).
+  tagged    merge the recorded stops of one stack over the jobs of a `multi --record` run, with the stop tag (S6)
+            applied per job; writes the tagged stops (parquet) and a JSON summary (jobs, events, live time, stops).
+  golden    S2-S7 at the tagged stops of `tagged`: decays thrown again at each stop ("each") or at stops drawn from
+            one charge ("gun"), then the electron through the stopper, tracker and calorimeter, the reconstruction and
+            the golden selection (chain.py); one parquet row per decay and a JSON summary (counts, stage timings).
   geometry  print a stopper spec's size, layers, box count and masses.
 
 The stopper is a JSON spec (--spec; format in geometry.stack_from_spec). Its optional "gap_mm" is the distance from
@@ -202,6 +207,131 @@ def cmd_multi(a):
                                         for e, kk, t in zip(plan, keep, tots)}}, default=float))
 
 
+def _tag_rule(a, spec):
+    from . import tag as T
+    if a.tag_rule:
+        with open(a.tag_rule) as f:
+            r = json.load(f)
+        veto = r.get("veto", "lowest")
+        return T.TagRule(roles=tuple(r["roles"]), threshold_mev=float(r["threshold_mev"]),
+                         min_hits=int(r.get("min_hits", 2)), window_ns=float(r.get("window_ns", 20.0)),
+                         veto=tuple(veto) if isinstance(veto, list) else veto,
+                         bar_width_mm=None if r.get("bar_width_mm") is None else float(r["bar_width_mm"]))
+    if "tag" not in spec:
+        raise SystemExit("the spec has no \"tag\" block: give --tag-rule")
+    return T.rule_from_spec(spec)
+
+
+def cmd_tagged(a):
+    import glob
+    import pandas as pd
+    from . import stops as S
+    from . import tag as T
+    e = {x["name"]: x for x in load_plan(a.plan)}.get(a.name)
+    if e is None:
+        raise SystemExit(f"no stack {a.name!r} in {a.plan}")
+    sw = S.StopperWorld(G.stack_from_spec(e["spec"], e["pose"]))     # tag heights: placing the stack only translates
+    rule = _tag_rule(a, e["spec"])
+    out, jobs, events, live = [], 0, 0, 0.0
+    for j in sorted(glob.glob(os.path.join(a.root, "j*"))):
+        f = {k: os.path.join(j, f"{a.name}_{k}.parquet") for k in ("stops", "entered", "crossings")}
+        js = os.path.join(j, f"{a.name}.json")
+        if not os.path.exists(js):
+            continue
+        with open(js) as fh:
+            summ = json.load(fh)
+        jobs += 1
+        events += int(summ["events"])
+        live += float(summ["live_seconds"])
+        if not os.path.exists(f["stops"]):
+            continue
+        st, en = pd.read_parquet(f["stops"]), pd.read_parquet(f["entered"])
+        cr = pd.read_parquet(f["crossings"]) if os.path.exists(f["crossings"]) else pd.DataFrame()
+        out.append(T.tag_stops(st, T.tag(sw, rule, en, cr)))
+    if not jobs:
+        raise SystemExit(f"no {a.name}.json under {a.root}/j*")
+    stops = pd.concat(out, ignore_index=True) if out else pd.DataFrame()
+    from mu2efastsim.tables import KEY
+    if len(stops) and stops.duplicated(KEY + ["mukey"]).any():
+        raise SystemExit("duplicate (run, subrun, event, mukey) across jobs: give each job its own subrun")
+    stops.to_parquet(a.out)
+    per_day = 86400.0 / live if live > 0 else float("nan")
+    n_tag = int(stops["tagged"].eq(True).sum()) if len(stops) else 0
+    summary = dict(name=a.name, root=os.path.abspath(a.root), jobs=jobs, events=events, live_seconds=live,
+                   stops=len(stops), tagged=n_tag, stops_per_day=len(stops) * per_day, tagged_per_day=n_tag * per_day,
+                   tag_rule=dict(roles=list(rule.roles), threshold_mev=rule.threshold_mev, min_hits=rule.min_hits,
+                                 window_ns=rule.window_ns,
+                                 veto=list(rule.veto) if isinstance(rule.veto, tuple) else rule.veto,
+                                 bar_width_mm=rule.bar_width_mm))
+    with open(a.summary, "w") as fh:
+        json.dump(summary, fh, indent=1, default=float)
+    print(json.dumps({k: summary[k] for k in ("jobs", "live_seconds", "stops", "tagged", "stops_per_day")},
+                     default=float))
+
+
+def cmd_golden(a):
+    import pandas as pd
+    from trkfastsim import geometry as tg
+    from . import chain as CH
+    env_dt = os.environ.get("HEPSIMK_DEVICE_FLOAT")
+    if env_dt and env_dt != a.dtype:
+        raise SystemExit(f"--dtype {a.dtype} but HEPSIMK_DEVICE_FLOAT={env_dt}: run both stages in one dtype")
+    if (a.calo_library is None) != (a.calo_inputs is None):
+        raise SystemExit("give both --calo-library and --calo-inputs, or neither (no calo: golden is NA)")
+    t_start = time.perf_counter()
+    gdml = _gdml(a)
+    geom = tg.from_gdml(gdml)
+    e = {x["name"]: x for x in load_plan(a.plan)}.get(a.name)
+    if e is None:
+        raise SystemExit(f"no stack {a.name!r} in {a.plan}")
+    stack, _ = stack_for(e["spec"], e["gap"], e["pose"], e["y"], e["x"], geom)
+    ch = CH.Chain(stack, geom, *_tracker_conditions(a), *_calo(a), interior=_interior(a, gdml, geom))
+    t_setup = time.perf_counter() - t_start
+    stops = pd.read_parquet(a.stops)
+    rng = np.random.default_rng([int(a.seed), int(a.chunk), 13])
+    picks = CH.sample_stops(stops, a.mode, rng, n=a.decays, charge=a.charge, chunk=a.chunk, first=a.first)
+    import jax
+    key = jax.random.fold_in(jax.random.PRNGKey(int(a.seed)), int(a.chunk))
+    rows, tot = CH.run_decays(ch, picks, rng, key, batch=a.batch)
+    rows.to_parquet(a.out)
+    summary = dict(name=a.name, mode=a.mode, charge=a.charge, decays=len(picks), first=a.first, chunk=a.chunk,
+                   seed=a.seed, dtype=a.dtype, stops=os.path.abspath(a.stops), stops_rows=len(stops),
+                   window_ns=list(ch.window), gun_window_ns=list(ch.gun_window), offset_ns=ch.offset,
+                   interior=not a.no_interior, calo=a.calo_library is not None,
+                   counts=tot["counts"], seconds=dict(tot["seconds"], setup=t_setup),
+                   wall_seconds=time.perf_counter() - t_start)
+    with open(a.summary, "w") as fh:
+        json.dump(summary, fh, indent=1, default=float)
+    print(json.dumps({k: summary[k] for k in ("name", "mode", "decays", "wall_seconds")} | summary["counts"],
+                     default=float))
+
+
+def _tracker_conditions(a):
+    from trkfastsim.digi import digicond
+    from trkfastsim.kit.kitpoint import validate_drift
+    from trkfastsim.reco import hitreco
+    from trkfastsim.reco.cli import _drift_table
+    return (digicond.Conditions.load(a.digi_cond), hitreco.load_conditions(a.reco_cond),
+            validate_drift(_drift_table(a.drift_source)))
+
+
+def _calo(a):
+    if a.calo_library is None:
+        return None, None
+    from calofastsim.showers import entrants as EN
+    from calofastsim.w7_arm import response
+    from . import calo_entry as CE
+    library, _ = EN.load(a.calo_library)
+    return CE.disk_geometry(library), CE.make_calo_chain(library, response(a.calo_inputs, a.dtype), dtype=a.dtype)
+
+
+def _interior(a, gdml, geom):
+    if a.no_interior:
+        return None
+    from trkfastsim.sim import steps as trk_steps
+    return trk_steps.TrackerInterior(gdml, geom)
+
+
 def cmd_geometry(a):
     from mu2efastsim import materials
     spec = G.load_spec(a.spec)
@@ -253,6 +383,38 @@ def main(argv=None):
     m.add_argument("--outdir", required=True, help="folder for <name>.json and <name>_{stops,entered,crossings}"
                                                     ".parquet")
     m.set_defaults(fn=cmd_multi)
+    t = sub.add_parser("tagged", help="merge one stack's recorded stops over the jobs, with the stop tag (S6)")
+    t.add_argument("--plan", required=True, help="the JSON plan the multi run used")
+    t.add_argument("--name", required=True, help="stack name in the plan")
+    t.add_argument("--root", required=True, help="folder of the multi --record job folders (j*/)")
+    t.add_argument("--tag-rule", help="JSON tag rule (tag.TagRule fields; default: the spec's \"tag\" block)")
+    t.add_argument("--out", required=True, help="tagged stops (parquet)")
+    t.add_argument("--summary", required=True, help="JSON summary")
+    t.set_defaults(fn=cmd_tagged)
+    o = sub.add_parser("golden", help="S2-S7 at the tagged stops: decays thrown again, golden selection")
+    o.add_argument("--plan", required=True, help="the JSON plan the multi run used (places the stack)")
+    o.add_argument("--name", required=True, help="stack name in the plan")
+    o.add_argument("--stops", required=True, help="tagged stops of `tagged` (parquet)")
+    o.add_argument("--mode", choices=("each", "gun"), required=True,
+                   help="each: every stop once (rows --first..); gun: --decays draws of one --charge")
+    o.add_argument("--charge", type=int, choices=(1, -1), help="gun: +1 mu+, -1 mu-")
+    o.add_argument("--decays", type=int, help="gun: draws; each: rows from --first (default all)")
+    o.add_argument("--first", type=int, default=0, help="each: first stops row")
+    o.add_argument("--chunk", type=int, default=1, help="subrun of the thrown events (one per job) and seed stream")
+    o.add_argument("--seed", type=int, default=1)
+    o.add_argument("--batch", type=int, default=5000, help="decays per chain pass")
+    o.add_argument("--digi-cond", required=True, help="off-spill digitiser conditions (digicond npz)")
+    o.add_argument("--reco-cond", required=True, help="reco conditions (JSON)")
+    o.add_argument("--drift-source", required=True, help="drift calibration source (ROOT)")
+    o.add_argument("--calo-library", help="W7 per-entrant library (npz); with --calo-inputs")
+    o.add_argument("--calo-inputs", help="calorimeter conditions folder (w7_arm.response)")
+    o.add_argument("--dtype", choices=("float64", "float32"), default="float64",
+                   help="calo chain dtype; must match HEPSIMK_DEVICE_FLOAT when set")
+    o.add_argument("--no-interior", action="store_true", help="leave the tracker supports out of S3b")
+    o.add_argument("--gdml")
+    o.add_argument("--out", required=True, help="one row per decay (parquet)")
+    o.add_argument("--summary", required=True, help="JSON summary")
+    o.set_defaults(fn=cmd_golden)
     g = sub.add_parser("geometry", help="print a stopper spec")
     g.add_argument("--spec", required=True, help="stopper spec (JSON)")
     g.add_argument("--tilt", type=float, default=None, help="deg (default: the spec's pose, else 90 = upright)")
