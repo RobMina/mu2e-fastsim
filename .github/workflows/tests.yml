@@ -163,7 +163,7 @@ jobs:
             cache: umbrella-s2
           - suite: umbrella
             dir: .
-            path: beam:core:tracker:crv:cosmic
+            path: beam:core:tracker:crv:cosmic:stopper
             deps: '.'
             shard: 3/3
             cache: umbrella-s3
