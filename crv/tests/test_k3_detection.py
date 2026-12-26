@@ -48,8 +48,9 @@ def test_threshold_at_its_lower_bound_does_not_crash():
     fit = K3.fit_turn_on(mu, sector, seen, NSEC, fix_inefficiency=0.02)
     assert fit["at_bound"][0] and fit["threshold_pe"][0] == pytest.approx(0.5)
     assert np.all(np.isfinite(fit["theta"]))
-    # the bound threshold is held for the errors: NaN sigma, finite errors for the parameters away from bounds
-    assert np.isnan(fit["sigma"][0]) and np.all(np.isfinite(fit["sigma"][1:NSEC + 1]))
+    # bound parameters are held for the errors (NaN sigma); the other sectors' thresholds keep finite errors.
+    # The width may also end on its floor here (sector 0 is a step), so it is not asserted finite.
+    assert np.all(np.isnan(fit["sigma"][fit["at_bound"]])) and np.all(np.isfinite(fit["sigma"][1:NSEC]))
     bad = seen.copy()
     bad[0], mu0 = True, mu.copy()
     mu0[0] = 0.0
