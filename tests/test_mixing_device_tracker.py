@@ -244,14 +244,22 @@ def test_charge_block_keys_cross_4096_boundary(cond):
     key = jax.random.key(5)
     got = jax.device_get(jax.jit(model.drift)(jax.device_put(st), jax.device_put(cluster), key, jax.device_put(model.assets)))
     assert not got[-1]
+    from trkfastsim import devfloat as df
+    pos, time, cref = position, st["time"], np.zeros(n)
+    if df.SINGLE:   # float32: positions relative to the straw middle, times to whole COMMON_PERIODs, as digi_jax
+        pos = position - np.asarray(cond.straw_mid)[us]
+        cref = df.COMMON_PERIOD * np.floor(time / df.COMMON_PERIOD)
+        time = time - cref
     for first in (0, 4096):
         take = min(4096, n - first)
         pad = 4096 - take
-        result = dj._charge_kernel(cond)(jax.random.fold_in(jax.random.fold_in(key, 1), first),
-            jnp.asarray(np.pad(us[first:first + take], (0, pad))),
-            jnp.asarray(np.pad(position[first:first + take], ((0, pad), (0, 0)))),
-            jnp.ones(4096, jnp.int64), jnp.asarray(np.pad(st["time"][first:first + take], (0, pad))))
-        for actual, expected in zip(got[:3], jax.device_get(result)):
+        args = (np.pad(us[first:first + take], (0, pad)), np.pad(pos[first:first + take], ((0, pad), (0, 0))),
+                np.ones(4096, np.int64), np.pad(time[first:first + take], (0, pad)))
+        result = list(jax.device_get(dj._charge_kernel(cond)(jax.random.fold_in(jax.random.fold_in(key, 1), first),
+                                                               *map(jnp.asarray, df.dev(args)))))
+        if df.SINGLE:
+            result[0] = (cref[first:first + take, None] + result[0][:take].astype(np.float64)).astype(np.float32)
+        for actual, expected in zip(got[:3], result):
             # Fused CUDA arithmetic can shift a rounded floating output by one ULP.
             np.testing.assert_array_max_ulp(actual[first:first + take], expected[:take], maxulp=1)
 
@@ -516,9 +524,11 @@ def test_flat_saturation_pool_options():
         Capacities(64, 1024, 8, 512, 8, 2, flat_saturation_pool="tier")
     pooled = {"entries": 4, "saturation_rows": "auto", "saturation_pool": True, "saturation_tiles": "bounded"}
     assert Capacities(64, 1024, 8, 512, 8, 2, digit_entries_per_straw=2).flat_kernel(2) == pooled
-    # 'auto' pools in float32 only (this process is float64; the float32 file checks the other side)
+    # 'auto' pools in float32 only (test_mixing_device_tracker_float32.py checks the float32 side in its own process)
+    from trkfastsim import devfloat as df
     assert Capacities(64, 1024, 8, 512, 8, 2, digit_entries_per_straw=2,
-                      flat_saturation_pool="auto").flat_kernel(2) == {"entries": 4, "saturation_rows": "auto"}
+                      flat_saturation_pool="auto").flat_kernel(2) == (
+        pooled if df.SINGLE else {"entries": 4, "saturation_rows": "auto"})
     assert Capacities(64, 1024, 8, 512, 8, 2).flat_kernel(2) == {}
 
 
@@ -631,8 +641,8 @@ def test_auto_saturation_rows_float64_only():
     """flat_saturation_rows 'auto': batch rows per saturation chunk in float64, the loop's 2 x batch otherwise."""
     from trkfastsim import devfloat as df
     from trkfastsim.digi import digi_jax as dj
-    assert not df.SINGLE
-    assert dj._saturation_rows(8192) == 2 * 8192 and dj._saturation_rows(8192, "auto") == 8192
+    assert dj._saturation_rows(8192) == 2 * 8192
+    assert dj._saturation_rows(8192, "auto") == (2 * 8192 if df.SINGLE else 8192)
     with pytest.raises(ValueError, match="saturation_rows"):
         dj._saturation_rows(8192, "half")
 

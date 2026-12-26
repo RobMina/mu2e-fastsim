@@ -235,9 +235,13 @@ def test_wire_coordinates_reference_and_degenerate_chord(cond):
     st["y1"][4:], st["z1"][4:] = st["y0"][4:], st["z0"][4:]
     cs, pos, ne = DJ.make_clusters(jax.random.key(3), c, st, np.arange(8))
     assert np.isfinite(pos).all()
-    np.testing.assert_array_equal(pos[cs < 4], np.tile([st[k][0] for k in ("x0", "y0", "z0")], (np.sum(cs < 4), 1)))
-    np.testing.assert_array_equal(pos[:, 1], st["y0"][cs])
-    np.testing.assert_array_equal(pos[:, 2], st["z0"][cs])
+    start = np.stack([st[k] for k in ("x0", "y0", "z0")], axis=1).astype(np.float64)
+    if DJ.df.SINGLE:   # float32: a multi-cluster step's start reaches the device relative to its straw middle,
+        mid = np.asarray(c.straw_mid, np.float64)[st["_us"]]   # rounded to float32 (single clusters stay on the host)
+        single = (st["shape"] == 3) | (np.asarray(st["len"], np.float64) < c.meanFreePath)
+        start = np.where(single[:, None], start, (start - mid).astype(np.float32).astype(np.float64) + mid)
+    np.testing.assert_array_equal(pos[cs < 4], start[cs[cs < 4]])
+    np.testing.assert_array_equal(pos[:, 1:], start[cs, 1:])
 
 
 def test_cluster_gain_distributions_and_unclipped_tail(cond):
