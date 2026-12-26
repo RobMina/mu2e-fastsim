@@ -261,7 +261,7 @@ def next_fit(size, cap, rows):
     """Next-fit packing of units, in order, into rows of cap slots (jittable; static cap and rows): a row takes the
     following units while their slots fit, a unit is never cut across rows, and a unit larger than cap takes a row of
     its own (the caller's overflow). size [n] (0: no unit). Built with fixed shapes by binary lifting on the next-row
-    map (no sequential loop over units). Returns each unit's row (rows and above: beyond the rows; -1: a zero unit
+    map (no sequential loop over units). Returns each unit's row (rows: beyond the rows; -1: a zero unit
     before the first unit), its first slot in the row, and the rows the units need (exact, also above rows)."""
     n = size.shape[0]
     size = size.astype(jnp.int64)
@@ -306,6 +306,8 @@ def block_rows(ev, live, t, x, n_events, t_link, x_link, widths, rows, max_iter=
     (the block's hits); and need [tiers] (the rows each tier's blocks need, exact), largest (the largest block)."""
     N = ev.shape[0]
     key = jnp.where(live, ev, n_events)
+    # dead hits (other sectors, padding) share one group at zero time and x, so they need no split rounds
+    t, x = jnp.where(live, t, 0), jnp.where(live, x, 0)
     block = jnp.where(live, split_blocks_device(key, t, x, t_link, x_link, max_iter), N)
     size = jnp.zeros(N + 1, jnp.int64).at[block].add(1)[:N]               # per block id
     order = jnp.argsort(block, stable=True)
