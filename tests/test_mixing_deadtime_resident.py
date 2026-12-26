@@ -646,3 +646,10 @@ def test_device_finder_flags_grow_in_place(setup):
     a, b = sorted_table(ref), sorted_table(got)
     for name in a:
         np.testing.assert_allclose(b[name], a[name], rtol=1e-5, atol=1e-3, err_msg=name)
+
+
+@pytest.mark.parametrize("flag", [["--device-mix"], ["--surrogate-u", "8"]])
+def test_surrogate_options_need_the_surrogate(flag, tmp_path):
+    args = ["--pools", str(tmp_path / "p.json"), "--tracks", str(tmp_path / "t.npz"), "--out", str(tmp_path / "o")]
+    with pytest.raises(SystemExit):
+        R.main([*args, *flag])
