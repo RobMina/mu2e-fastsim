@@ -23,6 +23,10 @@ Calorimeter coverage (S5): W7's per-entrant library (calo_entry.make_calo_chain)
 e- at ~100 MeV with few below 50 MeV, and no e+. A decay positron's entrant is unsupported (no donor, no cluster:
 counts["calo_unsupported"]) and a 10-53 MeV electron draws from the few low-energy donors of its cell, so G5 and
 golden are not physics results until S5 has a decay-electron library; the gun cuts G1-G4 do not use the calorimeter.
+
+Saved entrants (`Chain(keep_entrants=True)`, `golden --save-entrants`): each decay's calorimeter entrants (the S5
+input) are returned with the rows, so S5 and G5 can be run again on them with another library (`redo_calo`,
+`golden-calo`) without S3a-S4. Only G5 and the calo columns change; G1-G4 come from the saved rows.
 """
 from __future__ import annotations
 
@@ -117,10 +121,14 @@ class Chain:
     stack: the placed stack (as `stops` ran it); geom, interior: the tracker straws and supports
     (trkfastsim.geometry.from_gdml, trkfastsim.sim.steps.TrackerInterior; interior None leaves the supports out);
     dc, rc, drift: the off-spill digitiser conditions, the reco conditions and the drift calibration; calo_geo,
-    calo_chain: calo_entry.disk_geometry and calo_entry.make_calo_chain (None: no calo, golden is NA)."""
+    calo_chain: calo_entry.disk_geometry and calo_entry.make_calo_chain (None: no calo, golden is NA);
+    keep_entrants: return each batch's calorimeter entrants (run's info["entrants"]; needs calo_geo)."""
 
     def __init__(self, stack, geom, dc, rc, drift, calo_geo=None, calo_chain=None, interior=None, envelope=None,
-                 window_ns=TR.DELAYED_NS, margin_ns=TR.MARGIN_NS):
+                 window_ns=TR.DELAYED_NS, margin_ns=TR.MARGIN_NS, keep_entrants=False):
+        if keep_entrants and calo_chain is None:
+            raise ValueError("keep_entrants needs the calorimeter (calo_geo and calo_chain)")
+        self.keep_entrants = bool(keep_entrants)
         from trkfastsim.sim import fieldsteps as fs
         self.stack, self.geom, self.interior = stack, geom, interior
         self.dc, self.rc, self.drift = dc, rc, drift
@@ -158,7 +166,7 @@ class Chain:
         tracks = TR.track_frame(tb, ev)
         sec["s4"] = time.perf_counter() - t
         t = time.perf_counter()
-        clusters = None
+        clusters = ent = None
         if self.calo_chain is not None:
             from . import calo_entry as CE
             ent, cmiss = CE.entrants_from_tracker(final, self.calo_geo, rng)
@@ -208,14 +216,17 @@ class Chain:
         else:
             counts["golden"] = int(_bool(out["golden"]).sum())
             counts["gun_golden"] = int(_bool(out["gun_golden"]).sum())
-        return out, {"counts": counts, "seconds": sec}
+        info = {"counts": counts, "seconds": sec}
+        if self.keep_entrants:
+            info["entrants"] = ent
+        return out, info
 
 
 def run_decays(chain, picks, rng, key, batch=5000):
     """stops.at_rest on the picks (sample_stops rows) and Chain.run in batches of `batch` decays (one jax key split
     per batch). Returns (rows, totals: counts summed, seconds summed per stage, s2 included)."""
     import jax
-    rows, tot = [], {"counts": {}, "seconds": {}}
+    rows, ents, tot = [], [], {"counts": {}, "seconds": {}}
     for i in range(0, len(picks), int(batch)):
         p = picks.iloc[i:i + int(batch)]
         t = time.perf_counter()
@@ -224,6 +235,8 @@ def run_decays(chain, picks, rng, key, batch=5000):
         key, sub = jax.random.split(key)
         r, c = chain.run(d, rng, sub)
         rows.append(r)
+        if c.get("entrants") is not None:
+            ents.append(c["entrants"])
         for k, v in c["counts"].items():
             tot["counts"][k] = None if v is None else tot["counts"].get(k, 0) + v
         c["seconds"]["s2"] = s2
@@ -233,4 +246,29 @@ def run_decays(chain, picks, rng, key, batch=5000):
     edep = [c for c in out.columns if c.startswith("edep_")]
     if edep:                                   # a piece no electron of a batch touched has no column in that batch
         out[edep] = out[edep].fillna(0.0)
+    if chain.keep_entrants:
+        tot["entrants"] = pd.concat(ents, ignore_index=True) if ents else None
     return out, tot
+
+
+CALO_COLS = ("g5_calo", "golden", "calo")
+
+
+def redo_calo(rows, clusters, window_ns, gun_window_ns):
+    """G5 again on saved rows (Chain.run's per-decay table) with new S5 clusters (DataFrame KEY + e_mev + t, event
+    clock, e.g. calo_entry.clusters on the saved entrants). Returns (rows with g5_calo, golden, calo, their gun_
+    columns and calo_e_max replaced, counts golden and gun_golden). G1-G4 are the saved ones; the windows are the
+    original run's (its summary's window_ns and gun_window_ns)."""
+    out = rows.copy()
+    gold = GD.calo_cuts(out[KEY + ["t_tag", "g1_tag", "g4_pointing"]].copy(), clusters, window_ns)
+    gun = out[KEY].assign(t_tag=out["t"].to_numpy(float), g1_tag=_bool(out["gun_g1_tag"]),
+                          g4_pointing=_bool(out["gun_g4_pointing"]))
+    gun = GD.calo_cuts(gun, clusters, gun_window_ns)
+    for col in CALO_COLS:
+        out[col] = gold[col].to_numpy()
+        out["gun_" + col] = gun[col].to_numpy()
+    if clusters is not None:
+        out = out.drop(columns=["calo_e_max"], errors="ignore")
+        out = _per_event(clusters, "e_mev", "max", "calo_e_max", out, fill=0.0)
+    counts = {"golden": int(_bool(out["golden"]).sum()), "gun_golden": int(_bool(out["gun_golden"]).sum())}
+    return out, counts

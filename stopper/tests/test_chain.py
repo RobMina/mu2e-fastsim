@@ -79,7 +79,7 @@ def _decays(p, rng):
     return d
 
 
-def _stub_chain(monkeypatch, decays, after_ns=2000.0):
+def _stub_chain(monkeypatch, decays, after_ns=2000.0, keep_entrants=False):
     """A Chain on the toy whose stages are stubs: every decay electron escapes, reaches the envelope, leaves
     event % 3 + 1 straw steps (one digi each), event % 2 + 1 time clusters and one good line through the stopper
     `after_ns` after its stop, and one 30 MeV cluster then (event clock). The counts differ by event, so a
@@ -127,7 +127,8 @@ def _stub_chain(monkeypatch, decays, after_ns=2000.0):
         {"entrants": len(ent)}))
     dc = SimpleNamespace(onspill=False, digitizationStart=450.0, eventWindowLength=100000.0)
     env = SimpleNamespace(axis=(0.0, 0.0), r=1.0, z0=0.0, z1=1.0)
-    return CH.Chain(stack, None, dc, None, None, calo_geo=object(), calo_chain=object(), envelope=env)
+    return CH.Chain(stack, None, dc, None, None, calo_geo=object(), calo_chain=object(), envelope=env,
+                    keep_entrants=keep_entrants)
 
 
 def test_chain_rows_per_decay_with_the_golden_and_the_gun_cuts(monkeypatch):
@@ -152,6 +153,49 @@ def test_chain_rows_per_decay_with_the_golden_and_the_gun_cuts(monkeypatch):
     assert set(c["seconds"]) == {"s3a", "s3b", "s4", "s5", "s7"}
     early, _ = _stub_chain(monkeypatch, d, after_ns=150.0).run(d, np.random.default_rng(3), None)
     assert not early.golden.astype("boolean").fillna(False).any() and early.gun_golden.astype(bool).all()
+
+
+def test_saved_entrants_redo_the_calo_cut_without_the_tracker(monkeypatch):
+    """keep_entrants returns the S5 input with the rows; redo_calo with the same clusters gives the same G5 and golden,
+    with no cluster none, with a cluster under 10 MeV none, and with the cluster 150 ns after the stop the gun G5 but
+    not the golden one. G1-G4 stay the saved ones."""
+    jax = pytest.importorskip("jax")
+    from stopperfastsim import stops as S
+    p = CH.sample_stops(_stops(), "each", np.random.default_rng(1))
+    d = _decays(p, None)
+    ch = _stub_chain(monkeypatch, d, keep_entrants=True)
+    monkeypatch.setattr(S, "at_rest", lambda q, rng: _decays(q, None))
+    rows, tot = CH.run_decays(ch, p, np.random.default_rng(3), jax.random.PRNGKey(0), batch=4)
+    ent = tot["entrants"]
+    assert len(ent) == len(rows) and sorted(ent.event) == sorted(rows.event)
+    t_ev = dict(zip(rows.event, rows.t))
+    cl = ent[KEY].assign(e_mev=30.0, t=[t_ev[e] + 2000.0 for e in ent.event])
+    same, n = CH.redo_calo(rows, cl, ch.window, ch.gun_window)
+    for c in ("g5_calo", "golden", "calo", "gun_g5_calo", "gun_golden", "gun_calo", "calo_e_max", *GD.CUTS[:4]):
+        assert same[c].astype(object).tolist() == rows[c].astype(object).tolist(), c
+    assert n == {"golden": 4, "gun_golden": 6}
+    none, n = CH.redo_calo(rows, cl.iloc[:0], ch.window, ch.gun_window)
+    assert n == {"golden": 0, "gun_golden": 0} and (none.calo_e_max == 0.0).all()
+    assert none.g4_pointing.astype(bool).tolist() == rows.g4_pointing.astype(bool).tolist()
+    _, n = CH.redo_calo(rows, cl.assign(e_mev=9.0), ch.window, ch.gun_window)
+    assert n == {"golden": 0, "gun_golden": 0}
+    early, n = CH.redo_calo(rows, cl.assign(t=cl.t - 1850.0), ch.window, ch.gun_window)
+    assert n == {"golden": 0, "gun_golden": 6} and not CH._bool(early.golden).any()
+    with pytest.raises(ValueError, match="keep_entrants"):
+        CH.Chain(ch.stack, None, ch.dc, None, None, envelope=ch.envelope, keep_entrants=True)
+
+
+def test_golden_calo_guards(monkeypatch, tmp_path):
+    monkeypatch.delenv("HEPSIMK_DEVICE_FLOAT", raising=False)
+    summ = tmp_path / "g.json"
+    summ.write_text(json.dumps({"dtype": "float32", "chunk": 1, "first": 0, "window_ns": [200.0, 20000.0],
+                                "gun_window_ns": [0.0, 20000.0]}))
+    with pytest.raises(SystemExit, match="same dtype"):
+        M.main(["golden-calo", "--rows", "r", "--entrants", "e", "--golden-summary", str(summ), "--calo-library", "l",
+                "--calo-inputs", "i", "--dtype", "float64", "--out", "o", "--summary", "s"])
+    with pytest.raises(SystemExit, match="save-entrants"):
+        M.main(["golden", "--plan", "p", "--name", "n", "--stops", "s", "--mode", "each", "--digi-cond", "d",
+                "--reco-cond", "r", "--drift-source", "f", "--save-entrants", "e", "--out", "o", "--summary", "s"])
 
 
 def test_run_decays_batches_throw_s2_and_split_the_key(monkeypatch):
@@ -265,7 +309,7 @@ def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
             "--digi-cond", os.environ["M2FS_W11_DIGI_COND"], "--reco-cond", os.environ["M2FS_W11_RECO_COND"],
             "--drift-source", os.environ["M2FS_W11_DRIFT"], "--calo-library", os.environ["M2FS_W7_LIBRARY"],
             "--calo-inputs", os.environ["M2FS_CAL1_INPUTS"], "--dtype", dtype, "--out", str(out),
-            "--summary", str(summ)])
+            "--summary", str(summ), "--save-entrants", str(tmp_path / "entrants.parquet")])
     r = pd.read_parquet(out)
     s = json.loads(summ.read_text())
     c = s["counts"]
@@ -282,3 +326,18 @@ def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
     # states the S5 gap; it changes when a decay-electron e+- library is added.
     assert c["calo_draws"] == 0 and c["calo_unsupported"] > 0 and c["gun_golden"] == 0
     assert c["steps_outside_window"] <= 0.01 * c["straw_steps"]
+    # golden-calo on the saved entrants with the same library: the same entrants and G1-G4, no positron cluster
+    ent = pd.read_parquet(tmp_path / "entrants.parquet")
+    assert len(ent) == c["calo_entrants"] and set(ent.event) <= set(r.event)
+    redo, rsum = tmp_path / "redo.parquet", tmp_path / "redo.json"
+    M.main(["golden-calo", "--rows", str(out), "--entrants", str(tmp_path / "entrants.parquet"),
+            "--golden-summary", str(summ), "--calo-library", os.environ["M2FS_W7_LIBRARY"],
+            "--calo-inputs", os.environ["M2FS_CAL1_INPUTS"], "--dtype", dtype, "--out", str(redo),
+            "--summary", str(rsum)])
+    rr = pd.read_parquet(redo)
+    rc = json.loads(rsum.read_text())["counts"]
+    assert rr.event.tolist() == r.event.tolist()
+    for k in [pre + k for pre in ("", "gun_") for k in GD.CUTS[:4]]:
+        assert rr[k].astype(bool).tolist() == r[k].astype(bool).tolist(), k
+    assert rc["calo_entrants"] == c["calo_entrants"] and rc["calo_unsupported"] == c["calo_unsupported"]
+    assert rc["golden"] == 0 and rc["gun_golden"] == 0
