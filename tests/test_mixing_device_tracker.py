@@ -240,7 +240,7 @@ def test_charge_block_keys_cross_4096_boundary(cond):
     us = np.full(n, 520, np.int64)
     position = np.tile(cond.straw_mid[520], (n, 1)) + [100., 1., 0.]
     cluster = {"step": np.arange(n), "pos": position, "ne": np.ones(n, np.int64), "mask": np.ones(n, bool)}
-    st = {"us": us, "time": np.full(n, 500.)}
+    st = {"us": us, "time": np.full(n, 513.7)}   # not a whole COMMON_PERIOD: the float32 time frame is exercised
     key = jax.random.key(5)
     got = jax.device_get(jax.jit(model.drift)(jax.device_put(st), jax.device_put(cluster), key, jax.device_put(model.assets)))
     assert not got[-1]

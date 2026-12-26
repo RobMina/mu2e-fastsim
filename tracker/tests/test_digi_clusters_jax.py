@@ -236,7 +236,8 @@ def test_wire_coordinates_reference_and_degenerate_chord(cond):
     cs, pos, ne = DJ.make_clusters(jax.random.key(3), c, st, np.arange(8))
     assert np.isfinite(pos).all()
     start = np.stack([st[k] for k in ("x0", "y0", "z0")], axis=1).astype(np.float64)
-    if DJ.df.SINGLE:   # float32: a multi-cluster step's start reaches the device relative to its straw middle,
+    from trkfastsim import devfloat as df
+    if df.SINGLE:   # float32: a multi-cluster step's start reaches the device relative to its straw middle,
         mid = np.asarray(c.straw_mid, np.float64)[st["_us"]]   # rounded to float32 (single clusters stay on the host)
         single = (st["shape"] == 3) | (np.asarray(st["len"], np.float64) < c.meanFreePath)
         start = np.where(single[:, None], start, (start - mid).astype(np.float32).astype(np.float64) + mid)
