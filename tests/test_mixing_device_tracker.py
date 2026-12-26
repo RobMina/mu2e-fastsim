@@ -97,8 +97,9 @@ def evaluate(model, rows, times, seed=3):
 
 def _atol(name):
     """Output tolerance: 1e-6 (digitised integers match); in the float32 tracker mode analog times agree to float32
-    rounding of the per-straw relative time, which a different padded width or summation order can move by an ulp
-    (test_mixing_device_tracker_float32.ANALOG_NS)."""
+    rounding of the per-straw relative time, which a different padded width or summation order can move (measured
+    1.9e-6 ns, one ulp of a ~20 ns relative time; 1e-5 ns is ANALOG_NS of test_mixing_device_tracker_float32 and covers
+    one ulp below 128 ns, the range of these tests' straws; the TDC LSB is 19.5 ps)."""
     from trkfastsim import devfloat as df
     return 1e-5 if df.SINGLE and name == "t_analog" else 1e-6
 
@@ -645,8 +646,8 @@ def test_packed_sort_keys_order_like_lexsort(cond):
                                   jnp.lexsort((jnp.asarray(t), jnp.asarray(sid), jnp.asarray(ev))))
 
 
-def test_auto_saturation_rows_float64_only():
-    """flat_saturation_rows 'auto': batch rows per saturation chunk in float64, the loop's 2 x batch otherwise."""
+def test_auto_saturation_rows_by_mode():
+    """flat_saturation_rows 'auto': batch rows per saturation chunk in float64, the loop's 2 x batch in float32."""
     from trkfastsim import devfloat as df
     from trkfastsim.digi import digi_jax as dj
     assert dj._saturation_rows(8192) == 2 * 8192
