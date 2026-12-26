@@ -1,4 +1,4 @@
-# Export of epm_gun_library.fcl's art (the e± calorimeter-library gun) with the CaloLibraryDumper analyzer (the
+# Export of epm_gun_library.fcl's art (the e+- calorimeter-library gun) with the CaloLibraryDumper analyzer (the
 # calo/art satellite) in primary mode: the gun particle is FindMCPrimary's, the showers CaloShowerStepMaker's and the
 # entries the calorimeter-face virtual-detector steps. Same geometry and field as the transport (extracted detector,
 # no field), so the exported disk geometry is the extracted frame (stopperfastsim.calo_entry.library_frame).

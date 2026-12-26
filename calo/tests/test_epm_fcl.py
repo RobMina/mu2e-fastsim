@@ -10,6 +10,12 @@ def _text(name):
     return (FCL / name).read_text()
 
 
+def test_fcl_is_ascii():
+    """fhicl rejects non-ASCII bytes, comments included (the first pilot died on a comment's plus-minus sign)."""
+    for name in ("epm_gun_library.fcl", "dump_epm_library.fcl"):
+        (FCL / name).read_bytes().decode("ascii")
+
+
 def test_export_reads_the_transport():
     run, dump = _text("epm_gun_library.fcl"), _text("dump_epm_library.fcl")
     process = re.search(r"^process_name\s*:\s*(\w+)", run, re.M).group(1)

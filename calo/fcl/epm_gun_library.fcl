@@ -1,4 +1,4 @@
-# Transport for the e± calorimeter library of W11 stage S5 (decay electrons and positrons, 5-60 MeV): one e- or e+
+# Transport for the e+- calorimeter library of W11 stage S5 (decay electrons and positrons, 5-60 MeV): one e- or e+
 # per event from the G4beamline list of `stopperfastsim epm-gun`, started just before a calorimeter face of the
 # extracted detector, field off (geom_common_extracted + bfgeom_no_field, as Offline CosmicReco/test/Extracted.fcl),
 # with the production primary physics (ShieldingM_EMZ) and CaloShowerStepMaker. Full truth, no filters, no

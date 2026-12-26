@@ -73,6 +73,7 @@ def test_list_and_genconfig(tmp_path):
     assert [int(r[7]) for r in rows] == g["pdg"].tolist() and [int(r[8]) for r in rows] == [101, 102, 103, 104, 105]
     assert [r[9:] for r in rows] == [["1", "0", "1"]] * 5
     cfg = EG.genconfig("/abs/gun.txt")
+    cfg.encode("ascii")                                  # SimpleConfig and fhicl reject non-ASCII bytes
     for line in ("bool fromG4BLFile.do = true;", 'string fromG4BLFile.filename = "/abs/gun.txt";',
                  "double fromG4BLFile.mean = -1;", "bool fromG4BLFile.targetFrame = false;",
                  "vector<double> fromG4BLFile.g4beamlineOrigin = { 0., 0., 0. };"):

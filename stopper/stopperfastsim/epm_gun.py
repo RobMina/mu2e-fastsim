@@ -82,7 +82,7 @@ def genconfig(list_path):
     """EventGenerator `inputfile` text (SimpleConfig) that reads one particle per event from `list_path` in the Mu2e
     frame and throws if a start is outside the G4 world."""
     return "\n".join([
-        "// e± calorimeter-library gun (stopperfastsim.epm_gun): one particle per event from a G4beamline list",
+        "// e+- calorimeter-library gun (stopperfastsim.epm_gun): one particle per event from a G4beamline list",
         "bool fromG4BLFile.do = true;",
         f'string fromG4BLFile.filename = "{list_path}";',
         "double fromG4BLFile.mean = -1;",
