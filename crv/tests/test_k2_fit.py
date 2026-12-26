@@ -390,6 +390,13 @@ def _diag(res):
                 info_error=res.get("info_error")))
 
 
+def _smooth_pmap(n=40):
+    """A smooth response map (the re-linearised fit converges on it; a random cell map has kinks at the scale of the
+    moves, where a linearisation does not hold)."""
+    g = np.linspace(0.0, 1.0, n)
+    return 0.2 + 0.08 * np.add.outer(np.sin(2.5 * g), np.cos(1.7 * g))
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_closure_through_the_forward(dtype):
@@ -397,7 +404,7 @@ def test_closure_through_the_forward(dtype):
     from crvfastsim.response import sipm
     from test_k2_forecast import _lines
     geom, cfg, L = _geometry(8), _config(), _table()
-    pmap = np.random.default_rng(2).random((40, 40)) ** 4
+    pmap = _smooth_pmap()
     lines = _lines(geom, 200, seed=41)
     prior = _geometry_prior(0.3)
     truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": 0.15, "EX.wy": 0.2,

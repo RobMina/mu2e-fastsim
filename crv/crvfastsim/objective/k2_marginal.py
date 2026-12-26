@@ -338,7 +338,7 @@ def assemble(r, jobs, nodes, obs, layout, geom, ref, mg, n_lines, log=print):
     """Match the forward's job rows ``r`` (with the exact-length outputs) to the observations and build the
     :class:`MarginalProblem`. Rows of channels outside the layout are dropped (counted). The derivatives are kept in
     float32 (the memory of the node rows)."""
-    missing = [k for k in ("w", "r", "hw", "aw", "kq") if k not in r]
+    missing = [k for k in ("w", "r", "hw", "aw", "kq", "sd", "bq", "bt") if k not in r]
     if missing:
         raise ValueError(f"the marginal needs the forward's exact-length outputs (missing {missing})")
     nch = 4 * geom.nbars
@@ -366,7 +366,8 @@ def assemble(r, jobs, nodes, obs, layout, geom, ref, mg, n_lines, log=print):
     rows = F.Problem(ci, sector, module, r["q"][sel], r["t"][sel], loc("Dq"), loc("Dt"), r["refl"][sel],
                      obs.seen[oi], obs.logq[oi], obs.t[oi], obs.lo[oi], obs.hi[oi], obs.lthr0[oi], ref,
                      w=np.asarray(r["w"])[sel], r=np.asarray(r["r"])[sel], hw=np.asarray(r["hw"])[sel],
-                     aw=loc("aw", 0), kq=np.asarray(r["kq"])[sel])
+                     aw=loc("aw", 0), kq=np.asarray(r["kq"])[sel], sd=np.asarray(r["sd"])[sel],
+                     bq=np.asarray(r["bq"])[sel], bt=np.asarray(r["bt"])[sel])
     obs_line = obs.key // nch
     n_seen = np.bincount(obs_line[obs.seen], minlength=n_lines).astype(float)
     return MarginalProblem(rows, line[sel], jobs["node"][r["job"]][sel], oi, np.asarray(r["dqb"])[sel],
@@ -447,7 +448,8 @@ def _pair_problem(mp, R, DB):
 
 def _mix(v, gp, seen, log_acc):
     """A seen row may also be an accidental pulse: -log(exp(-v) + p_accidental), its gradient scaled by the lit
-    share. A bar the moved chord leaves (clip fraction F_MIN) so tends to the unlit bar's -log p_accidental."""
+    share. A bar the moved chord leaves (clip fraction F_MIN: 9.2 below in log PE) so tends to the unlit bar's
+    -log p_accidental."""
     vm = np.where(seen, -np.logaddexp(-v, -log_acc), v)
     return vm, (None if gp is None else gp * np.exp(vm - v)[:, None])
 

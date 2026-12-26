@@ -157,7 +157,7 @@ def row_geometry(dtheta, module):
 
 
 R_MIN_MM = 0.5                        # smallest half-extent of a chord across its bar (the edge floor of k2_smear)
-F_MIN = 1e-12
+F_MIN = 1e-4                          # clip fraction of a chord outside its bar: log PE 9.2 below the lit chord
 
 
 def clip_fraction(w, r, hw):
@@ -170,6 +170,39 @@ def clip_fraction(w, r, hw):
     d = ((w + re < hw).astype(float) - (w - re > -hw).astype(float)) / (2 * re)
     inside = f > F_MIN
     return np.where(inside, f, F_MIN), np.where(inside, d, 0.0)
+
+
+def chord_span(w, r, hw, sd):
+    """Chord-parameter range [s_lo, s_hi] of the part of the chord inside its bar across the width: the chord is
+    w + sd x r x s (s in [-1, 1]; sd the sign of exit - entry across the bar, r floored at ``R_MIN_MM`` as in
+    :func:`clip_fraction`), so (s_hi - s_lo) / 2 is the clip fraction. Returns s_lo, s_hi and their derivatives in
+    ``w`` (0 where the chord end is inside the bar)."""
+    re = np.maximum(r, R_MIN_MM)
+    a, b = (-hw - w) / (sd * re), (hw - w) / (sd * re)
+    lo_raw, hi_raw = np.minimum(a, b), np.maximum(a, b)
+    s_lo, s_hi = np.maximum(-1.0, lo_raw), np.minimum(1.0, hi_raw)
+    g = -sd / re
+    return s_lo, s_hi, np.where(lo_raw > -1.0, g, 0.0), np.where(hi_raw < 1.0, g, 0.0)
+
+
+def clipped_end_terms(Ju, scale, span, jl, hv, ht):
+    """The exact-length row's derivatives (``Forward.jobs``): ``Ju`` [n, 9, ng] the unclipped chord's local
+    coordinates (entry xyz, exit xyz, entry and exit time, length) in the geometry; ``scale`` clipped / unclipped
+    length; ``span`` (s_lo, s_hi) of the clipped ends at the reference; ``jl`` [n, 2, 9] d (q, t) / d local
+    coordinates of the clipped chord; ``hv`` [n, 3], ``ht`` [n] the unclipped chord's half vector and half time.
+    Returns the jacobian of the clipped chord's coordinates at fixed s (the length scaled) and ``bq``, ``bt`` [n, 2]:
+    d (q, t) / d s_lo and d s_hi."""
+    s_lo, s_hi = span
+    Jb = Ju.copy()
+    for j0, s_ in ((0, s_lo), (3, s_hi)):
+        a, b = (0.5 * (1 - s_))[:, None, None], (0.5 * (1 + s_))[:, None, None]
+        Jb[:, j0:j0 + 3] = a * Ju[:, 0:3] + b * Ju[:, 3:6]
+    for j, s_ in ((6, s_lo), (7, s_hi)):
+        Jb[:, j] = (0.5 * (1 - s_))[:, None] * Ju[:, 6] + (0.5 * (1 + s_))[:, None] * Ju[:, 7]
+    Jb[:, 8] = Ju[:, 8] * scale[:, None]
+    ends = [np.einsum("nk,nk->n", jl[:, i, j0:j0 + 3], hv) + jl[:, i, 6 + e] * ht
+            for i in (0, 1) for e, j0 in ((0, 0), (1, 3))]
+    return Jb, np.stack(ends[:2], 1), np.stack(ends[2:], 1)
 
 
 def module_map():
@@ -330,7 +363,10 @@ class Forward:
         the unclipped chord's geometry derivatives (its length scaled to the clipped one) in place of the clipped
         chord's, which are singular at the faces. The slots add the unclipped chord's centre ``w`` and half-extent
         ``r`` across the bar, the bar's half width ``hw``, d w / d geometry ``aw`` [n, NGR] and ``kq`` = d q / d log
-        length: the row model adds kq x log(clip fraction at the moved centre / at the reference)."""
+        length: the row model adds kq x log(clip fraction at the moved centre / at the reference). The clipped ends
+        are the points s_lo, s_hi of the unclipped chord (:func:`chord_span`): ``Dq``, ``Dt`` move them at fixed s,
+        and ``sd``, ``bq``, ``bt`` [n, 2] (d q, d t / d s_lo, d s_hi) let the row model add the exact change of s at
+        the moved centre (the response of the light's position, beside the length)."""
         import jax.numpy as jnp
         geom = self.geom
         l2w = geom.local_to_world
@@ -342,7 +378,7 @@ class Forward:
         fn, fu = self._functions()
         keys = ("job", "channel", "q", "t", "Dq", "Dt", "refl", "dqb", "dtb", "length")
         if exact_length:
-            keys += ("w", "r", "hw", "aw", "kq")
+            keys += ("w", "r", "hw", "aw", "kq", "sd", "bq", "bt")
         out = {k: [] for k in keys}
         th = jnp.asarray(np.asarray(self.ref.theta, np.float64))
         for s in K.TOP_SECTORS:
@@ -385,14 +421,21 @@ class Forward:
                     # the clip fraction itself is exact in predictors.
                     lu_, Ju = (np.asarray(a, np.float64) for a in fu(th, jnp.asarray(p[idx]), *args))
                     lu_, Ju = lu_[st], Ju[st]
-                    Ju[:, 8, :] *= (loc[st, 8] / lu_[:, 8])[:, None]
-                    gq = np.einsum("sk,skg->sg", jl[:, 0, :K.N_LOCAL], Ju)
-                    gt = np.einsum("sk,skg->sg", jl[:, 1, :K.N_LOCAL], Ju)
-                    out["w"].append(0.5 * (lu_[:, 1] + lu_[:, 4]))
-                    out["r"].append(0.5 * np.abs(lu_[:, 4] - lu_[:, 1]))
-                    out["hw"].append(geom.halflen[b[st], l2w[b[st], 1]])
+                    hv, ht_ = 0.5 * (lu_[:, 3:6] - lu_[:, 0:3]), 0.5 * (lu_[:, 7] - lu_[:, 6])
+                    wu, ru, sd = 0.5 * (lu_[:, 1] + lu_[:, 4]), np.abs(hv[:, 1]), np.where(hv[:, 1] < 0, -1.0, 1.0)
+                    hwb = geom.halflen[b[st], l2w[b[st], 1]]
+                    Jb, bq, bt = clipped_end_terms(Ju, loc[st, 8] / lu_[:, 8], chord_span(wu, ru, hwb, sd)[:2],
+                                                   jl[:, :2, :K.N_LOCAL], hv, ht_)
+                    gq = np.einsum("sk,skg->sg", jl[:, 0, :K.N_LOCAL], Jb)
+                    gt = np.einsum("sk,skg->sg", jl[:, 1, :K.N_LOCAL], Jb)
+                    out["w"].append(wu)
+                    out["r"].append(ru)
+                    out["hw"].append(hwb)
                     out["aw"].append(to_local(0.5 * (Ju[:, 1, :] + Ju[:, 4, :]), mod).astype(deriv_dtype))
                     out["kq"].append(jl[:, 0, 8] * loc[st, 8])
+                    out["sd"].append(sd)
+                    out["bq"].append(bq)
+                    out["bt"].append(bt)
                 out["job"].append(idx[st])
                 out["channel"].append(ch)
                 out["q"].append(val[keep, 0])
@@ -526,6 +569,9 @@ class Problem(NamedTuple):
     hw: np.ndarray = None
     aw: np.ndarray = None
     kq: np.ndarray = None
+    sd: np.ndarray = None   # sign of the chord across the bar (chord_span)
+    bq: np.ndarray = None   # [n, 2] d q / d s_lo, d q / d s_hi: the response to sliding the clipped ends along the chord
+    bt: np.ndarray = None   # [n, 2] the same for t
 
 
 def take(prob, idx):
@@ -604,20 +650,31 @@ def predictors(prob, layout, x, nom=None, jacobian=False, rows=slice(None)):
     den = 1 - f + f * er
     q = (prob.q[rows] + np.einsum("nk,nk->n", Dq[:, :NGR], dgeo) + Dq[:, NGR] * da[mod] + Dq[:, NGR + 1] * ds[mod]
          + np.log(den))
-    lenj = None
+    lenj, tpos, tposj = None, 0.0, None
     if prob.w is not None:                     # exact clipped length: kq log(clip fraction now / at the reference)
         w0, rr, hw, aw, kq = (getattr(prob, k)[rows] for k in ("w", "r", "hw", "aw", "kq"))
         f1, d1 = clip_fraction(w0 + np.einsum("nk,nk->n", aw, dgeo), rr, hw)
         f0, _ = clip_fraction(w0, rr, hw)
         q = q + kq * (np.log(f1) - np.log(f0))
         lenj = (kq * d1 / f1)[:, None] * aw
+        if prob.bq is not None:                # the clipped ends slide along the chord (chord_span), exactly
+            sd, bq, bt = prob.sd[rows], prob.bq[rows], prob.bt[rows]
+            s0lo, s0hi, _, _ = chord_span(w0, rr, hw, sd)
+            s1lo, s1hi, glo, ghi = chord_span(w0 + np.einsum("nk,nk->n", aw, dgeo), rr, hw, sd)
+            lit = f1 > F_MIN                   # a chord outside its bar: no position term (it is unlit)
+            dlo, dhi = np.where(lit, s1lo - s0lo, 0.0), np.where(lit, s1hi - s0hi, 0.0)
+            glo, ghi = np.where(lit, glo, 0.0), np.where(lit, ghi, 0.0)
+            q = q + bq[:, 0] * dlo + bq[:, 1] * dhi
+            tpos = bt[:, 0] * dlo + bt[:, 1] * dhi
+            lenj = lenj + (bq[:, 0] * glo + bq[:, 1] * ghi)[:, None] * aw
+            tposj = (bt[:, 0] * glo + bt[:, 1] * ghi)[:, None] * aw
     m = q + x[P + ci]
     s0sq = np.exp(2 * g[GI["log_sigma_log_pe"]])
     ex = g[GI["excess_noise"]]
     em = np.exp(-m)
     v = s0sq + ex * em
     mu_t = (prob.t[rows] + np.einsum("nk,nk->n", Dt[:, :NGR], dgeo) + Dt[:, NGR] * da[mod] + Dt[:, NGR + 1] * ds[mod]
-            + x[P + layout.nc + ci])
+            + x[P + layout.nc + ci] + tpos)
     out = dict(mu_q=m - 0.5 * v, mu_t=mu_t, lsq=0.5 * np.log(v), lst=np.full(len(m), g[GI["log_sigma_time"]]),
                walk=np.full(len(m), g[GI["walk"]]), lthr=prob.lthr0[rows] + g[I_THRESHOLD][sec], m=m)
     if not jacobian:
@@ -640,6 +697,8 @@ def predictors(prob, layout, x, nom=None, jacobian=False, rows=slice(None)):
     J[:, 0, NL - 2] = dm0
     J[:, 2, NL - 2] = dm1
     J[:, 1, :NGR + 2] = Dt
+    if tposj is not None:
+        J[:, 1, :NGR] += tposj
     J[:, 1, NL - 1] = 1.0
     J[:, 3, NGR + 5] = 1.0
     J[:, 4, NGR + 6] = 1.0
