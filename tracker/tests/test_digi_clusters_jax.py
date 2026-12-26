@@ -259,23 +259,25 @@ def test_cluster_gain_distributions_and_unclipped_tail(cond):
     assert DJ.cluster_gain(jax.random.key(1), c, np.empty(0, np.int64)).shape == (0,)
 
 
-def test_poisson_split_equals_vmapped_jax_poisson():
-    """POISSON_SPLIT (lanes sorted by mean, run in chunks with only the algorithm(s) they use) gives
-    vmap(jax.random.poisson)'s draws bit for bit: zero, small, around the Knuth / rejection boundary at 10 (float64
-    means that round to 10.0f included), large and NaN means, typed and raw keys, float64 and float32 means, any chunk."""
-    assert DJ._poisson_parts() is not None      # this JAX has the per-algorithm samplers: the split is not off
+def test_poisson_split_equals_the_stable_sampler():
+    """POISSON_SPLIT (lanes sorted by mean, run in chunks with only the algorithm(s) they use) gives the backend-stable
+    sampler's draws bit for bit: zero, small, around the Knuth / rejection boundary at 10 (float64 means that round to
+    10.0f included), large and NaN means, typed and raw keys, float64 and float32 means, any chunk; and those draws are
+    jax.random.poisson's but for float32 decisions within their rounding of a boundary."""
     rng = np.random.default_rng(3)
     mean = np.concatenate([np.zeros(37), rng.uniform(0, 1, 300), rng.uniform(1, 9.99, 300),
                            [9.999999, 10.0, 10.000001, 10 - 1e-9, 10 + 1e-9], rng.uniform(10, 40, 200),
                            [1e3, 1e5, 3e6, np.nan]])
     rng.shuffle(mean)
-    ref = jax.jit(jax.vmap(lambda k, m: jax.random.poisson(k, m, dtype=jnp.int64)))
-    split = jax.jit(DJ._poisson_chunks, static_argnums=2)
+    ref = jax.jit(DJ._poisson_stable)
+    jaxp = jax.jit(jax.vmap(lambda k, m: jax.random.poisson(k, m, dtype=jnp.int64)))
+    split = jax.jit(lambda k, m, chunk: DJ._poisson_chunks(k, m, chunk, stable=True), static_argnums=2)
     for keys in (jax.random.split(jax.random.key(11), len(mean)), jax.random.split(jax.random.PRNGKey(11), len(mean))):
         for dt in (np.float64, np.float32):
             m = jnp.asarray(mean.astype(dt))
             want = np.asarray(ref(keys, m))
             assert (want > 10).sum() > 100 and (want == 0).sum() > 37
+            assert np.mean(want != np.asarray(jaxp(keys, m))) < 5e-3
             for chunk in (1, 7, 64, 2048):
                 np.testing.assert_array_equal(np.asarray(split(keys, m, chunk)), want)
 
