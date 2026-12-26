@@ -51,6 +51,41 @@ def test_offspill_digis_equal_digi_jax(cond):
 
 
 
+def _event_rows(d, e):
+    m = np.asarray(d["ev"]) == e
+    return {k: np.asarray(v)[m] for k, v in d.items()}
+
+
+@pytest.mark.parametrize("path", ["digi_jax", "resident"])
+def test_an_event_s_digis_do_not_depend_on_the_other_events(cond, path):
+    """Every draw is keyed by the event and the step's rank among the event's own steps: an extra step in event 2 and
+    event 0's steps in another row order leave the digis of every other event bit for bit, only their step row
+    indices moved to the new rows."""
+    c = cond
+    st = _random_steps(c, np.random.default_rng(3))
+    ev = st["ev"]
+    rows = np.arange(len(ev))
+    e0, e2 = rows[ev == 0], rows[ev == 2]
+    order = np.r_[e0[::-1], rows[(ev > 0) & (ev < 2)], e2[:len(e2) // 2], len(ev), e2[len(e2) // 2:], rows[ev > 2]]
+    extra = {k: v[e2[:1]] for k, v in st.items()}
+    extra["t"] = extra["t"] + 7.0
+    moved = {k: np.concatenate([v, extra[k]])[order] for k, v in st.items()}
+    pos = np.empty(len(order), np.int64)
+    pos[order] = np.arange(len(order))           # old row -> new row
+    key = jax.random.key(5)
+    if path == "digi_jax":
+        a, b = DJ.digitize(st, 6, c, key), DJ.digitize(moved, 6, c, key)
+    else:
+        a = DR.digitize({k: jax.numpy.asarray(v) for k, v in st.items()}, 6, c, key)
+        b = DR.digitize({k: jax.numpy.asarray(v) for k, v in moved.items()}, 6, c, key)
+    for e in (1, 3, 4, 5):
+        x, y = _event_rows(a, e), _event_rows(b, e)
+        assert len(x["ev"]) > 0, e
+        step = x.pop("step")
+        x["step"] = np.where(step >= 0, pos[np.clip(step, 0, None)], step)
+        _same(x, y)
+
+
 def test_padded_steps_and_padded_output_give_the_same_digis(cond):
     """nstep= (steps already in the pad_steps layout) and padded=True (power-of-two output plus count) change only
     where the arrays are cut, not the digis."""
@@ -153,7 +188,7 @@ def test_electronics_levers_give_the_same_digis(cond):
     bit, with saturated ends present; the demand counter is the largest pairs per straw slot of a launch."""
     c = cond
     st = _random_steps(c, np.random.default_rng(1))
-    st["eion"] = st["eion"] * np.where(np.arange(len(st["eion"])) % 7 == 0, 40.0, 1.0)   # some ends saturate
+    st["eion"] = st["eion"] * np.where(np.arange(len(st["eion"])) % 7 == 0, 30.0, 1.0)   # some ends saturate, every row below MAX_ROW_CLUSTERS
     st = {k: jax.numpy.asarray(v) for k, v in st.items()}
     key = jax.random.key(5)
     s0 = {}
@@ -243,10 +278,10 @@ def test_float32_digis_equal_digi_jax(tmp_path):
                PYTHONPATH=os.pathsep.join([str(tests), str(tests.parent), os.environ.get("PYTHONPATH", "")]))
     env.pop("TRKFASTSIM_DRAW64", None)
     r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(Path(__file__).resolve()),
-                        "-k", "offspill or padded or without_host_reads or levers", "--runslow"],   # two are slow
+                        "-k", "offspill or padded or without_host_reads or levers or other_events", "--runslow"],   # two are slow
                        cwd=tmp_path, env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-2000:]
-    assert "5 passed" in r.stdout, r.stdout[-2000:]   # with the short-last-batch / padded-rows test
+    assert "7 passed" in r.stdout, r.stdout[-2000:]   # with the short-last-batch / padded-rows test
 
 
 @pytest.mark.slow
@@ -255,7 +290,7 @@ def test_fewer_device_calls_give_the_same_digis(cond, monkeypatch):
     the same draws into fewer device calls: every grouping gives the one-call-per-block digis bit for bit."""
     c = cond
     st = _random_steps(c, np.random.default_rng(1))
-    st["eion"] = st["eion"] * np.where(np.arange(len(st["eion"])) % 7 == 0, 40.0, 1.0)
+    st["eion"] = st["eion"] * np.where(np.arange(len(st["eion"])) % 7 == 0, 30.0, 1.0)
     st = {k: jax.numpy.asarray(v) for k, v in st.items()}
     key = jax.random.key(5)
     opts = LEVERS["pool_tiles"]          # the saturation pool: fused launches apply

@@ -277,6 +277,7 @@ def cmd_tagged(a):
 
 def cmd_golden(a):
     import pandas as pd
+    from mu2efastsim.tables import KEY
     from trkfastsim import geometry as tg
     from . import chain as CH
     env_dt = os.environ.get("HEPSIMK_DEVICE_FLOAT")
@@ -284,6 +285,8 @@ def cmd_golden(a):
         raise SystemExit(f"--dtype {a.dtype} but HEPSIMK_DEVICE_FLOAT={env_dt}: run both stages in one dtype")
     if (a.calo_library is None) != (a.calo_inputs is None):
         raise SystemExit("give both --calo-library and --calo-inputs, or neither (no calo: golden is NA)")
+    if a.save_entrants and a.calo_library is None:
+        raise SystemExit("--save-entrants needs the calorimeter (--calo-library and --calo-inputs)")
     t_start = time.perf_counter()
     gdml = _gdml(a)
     geom = tg.from_gdml(gdml)
@@ -291,7 +294,8 @@ def cmd_golden(a):
     if e is None:
         raise SystemExit(f"no stack {a.name!r} in {a.plan}")
     stack, _ = stack_for(e["spec"], e["gap"], e["pose"], e["y"], e["x"], geom)
-    ch = CH.Chain(stack, geom, *_tracker_conditions(a), *_calo(a), interior=_interior(a, gdml, geom))
+    ch = CH.Chain(stack, geom, *_tracker_conditions(a), *_calo(a), interior=_interior(a, gdml, geom),
+                  keep_entrants=a.save_entrants is not None)
     t_setup = time.perf_counter() - t_start
     stops = pd.read_parquet(a.stops)
     rng = np.random.default_rng([int(a.seed), int(a.chunk), int(a.first), 13])      # jobs split by --first differ
@@ -300,10 +304,14 @@ def cmd_golden(a):
     key = jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(int(a.seed)), int(a.chunk)), int(a.first))
     rows, tot = CH.run_decays(ch, picks, rng, key, batch=a.batch)
     rows.to_parquet(a.out)
+    if a.save_entrants:
+        ent = tot.pop("entrants")
+        (ent if ent is not None else pd.DataFrame(columns=KEY)).to_parquet(a.save_entrants)
     summary = dict(name=a.name, mode=a.mode, charge=a.charge, decays=len(picks), first=a.first, chunk=a.chunk,
                    seed=a.seed, dtype=a.dtype, stops=os.path.abspath(a.stops), stops_rows=len(stops),
                    window_ns=list(ch.window), gun_window_ns=list(ch.gun_window), offset_ns=ch.offset,
                    interior=not a.no_interior, calo=a.calo_library is not None,
+                   calo_library=_abs(a.calo_library), entrants=_abs(a.save_entrants),
                    counts=tot["counts"], seconds=dict(tot["seconds"], setup=t_setup),
                    wall_seconds=time.perf_counter() - t_start)
     with open(a.summary, "w") as fh:
@@ -319,6 +327,46 @@ def _tracker_conditions(a):
     from trkfastsim.reco.cli import _drift_table
     return (digicond.Conditions.load(a.digi_cond), hitreco.load_conditions(a.reco_cond),
             validate_drift(_drift_table(a.drift_source)))
+
+
+def _abs(path):
+    return os.path.abspath(path) if path else None
+
+
+def cmd_golden_calo(a):
+    """S5 and G5 again on a golden run's saved entrants with another calorimeter library."""
+    import pandas as pd
+    env_dt = os.environ.get("HEPSIMK_DEVICE_FLOAT")
+    if env_dt and env_dt != a.dtype:
+        raise SystemExit(f"--dtype {a.dtype} but HEPSIMK_DEVICE_FLOAT={env_dt}: run both stages in one dtype")
+    with open(a.golden_summary) as fh:
+        src = json.load(fh)
+    if src.get("dtype") != a.dtype:
+        raise SystemExit(f"the golden run was {src.get('dtype')}; redo its calorimeter in the same dtype")
+    if not src.get("calo") or src.get("entrants") != os.path.abspath(a.entrants):
+        raise SystemExit(f"{a.golden_summary} is not the golden run that saved {a.entrants} (--save-entrants)")
+    t_start = time.perf_counter()
+    rows = pd.read_parquet(a.rows)
+    if len(rows) != src.get("decays"):
+        raise SystemExit(f"{a.rows} has {len(rows)} rows, the golden run {src.get('decays')} decays")
+    import jax                                             # after the guards, which need no JAX
+    from . import calo_entry as CE
+    from . import chain as CH
+    ent = pd.read_parquet(a.entrants)
+    _, cc = _calo(a)
+    key = jax.random.fold_in(jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(int(a.seed)),
+                                                                   int(src["chunk"])), int(src["first"])), 5)
+    clusters, n = CE.clusters(ent, cc, key)                # no entrants: an empty frame, no cluster anywhere
+    out, counts = CH.redo_calo(rows, clusters, src["window_ns"], src["gun_window_ns"])
+    out.to_parquet(a.out)
+    counts.update({f"calo_{k.removeprefix('calo_')}": int(v) for k, v in n.items()})
+    summary = dict(golden_summary=_abs(a.golden_summary), rows=_abs(a.rows), entrants=_abs(a.entrants),
+                   entrant_rows=len(ent), decays=len(out), calo_library=_abs(a.calo_library), dtype=a.dtype,
+                   seed=a.seed, window_ns=src["window_ns"], gun_window_ns=src["gun_window_ns"], counts=counts,
+                   wall_seconds=time.perf_counter() - t_start)
+    with open(a.summary, "w") as fh:
+        json.dump(summary, fh, indent=1, default=float)
+    print(json.dumps(counts))
 
 
 def _calo(a):
@@ -420,9 +468,22 @@ def main(argv=None):
                    help="calo chain dtype; must match HEPSIMK_DEVICE_FLOAT when set")
     o.add_argument("--no-interior", action="store_true", help="leave the tracker supports out of S3b")
     o.add_argument("--gdml")
+    o.add_argument("--save-entrants", help="also write each decay's calorimeter entrants (parquet), for golden-calo")
     o.add_argument("--out", required=True, help="one row per decay (parquet)")
     o.add_argument("--summary", required=True, help="JSON summary")
     o.set_defaults(fn=cmd_golden)
+    r = sub.add_parser("golden-calo", help="S5 and G5 again on a golden run's saved entrants (another library)")
+    r.add_argument("--rows", required=True, help="the golden run's rows (parquet)")
+    r.add_argument("--entrants", required=True, help="the golden run's --save-entrants (parquet)")
+    r.add_argument("--golden-summary", required=True, help="the golden run's JSON summary (windows, chunk, dtype)")
+    r.add_argument("--calo-library", required=True, help="per-entrant library (npz)")
+    r.add_argument("--calo-inputs", required=True, help="calorimeter conditions folder (w7_arm.response)")
+    r.add_argument("--dtype", choices=("float64", "float32"), default="float64",
+                   help="calo chain dtype; must match the golden run and HEPSIMK_DEVICE_FLOAT when set")
+    r.add_argument("--seed", type=int, default=1)
+    r.add_argument("--out", required=True, help="the rows with G5 and the calo columns redone (parquet)")
+    r.add_argument("--summary", required=True, help="JSON summary")
+    r.set_defaults(fn=cmd_golden_calo)
     g = sub.add_parser("geometry", help="print a stopper spec")
     g.add_argument("--spec", required=True, help="stopper spec (JSON)")
     g.add_argument("--tilt", type=float, default=None, help="deg (default: the spec's pose, else 90 = upright)")
