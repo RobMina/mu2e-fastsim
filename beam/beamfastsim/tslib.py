@@ -112,7 +112,8 @@ FINE_MIN = K                    # a query's fine cell serves it when it holds at
 WINDOW_CAP = 1024               # candidate donors per draw, at most (the cos(theta)-centred window; draw time)
 Z_TOL = 1.0                     # mm: queries this far beyond the training starts' z range are refused
 CHUNK = 16384                   # queries per device draw step, at most
-CHUNK_PAIRS = 1 << 22           # query x window-candidate pairs per draw step, at most (memory ~ pairs x keys)
+CHUNK_PAIRS = 1 << 22           # query x window-candidate pairs per draw step on a GPU, at most (memory ~ pairs x keys)
+CPU_CHUNK_PAIRS = 1 << 18       # the same on a CPU: a step's window arrays stay in cache (draw_chunk_pairs)
 NO_DONOR = len(TD.FATES)        # fate of a query without any donor of its species (level 3)
 FATES = TD.FATES + ("no_donor",)
 LIFE_TAG = 0x7FFFFFF1           # folded into each query's key for its DS-entrance lifetime
@@ -649,9 +650,17 @@ def to_device(lib, dtype=np.float64, window_cap=None):
     return DeviceTS(tab, float(lib["z_lo"]), float(lib["z_hi"]), static, dt.name)
 
 
+def draw_chunk_pairs():
+    """Query x window-candidate pairs per draw step, at most: :data:`CHUNK_PAIRS` on a GPU, :data:`CPU_CHUNK_PAIRS` on
+    a CPU. On one CPU core, with a 1,024-candidate window, 256 queries per step (2^18 pairs) drew 1.5x (float32) and
+    1.3x (float64) faster than 4,096 (2^22). Only the lane layout changes: the same donors and levels; the
+    transferred states can differ by rounding (the compiled step's shape)."""
+    return CPU_CHUNK_PAIRS if TD._on_cpu() else CHUNK_PAIRS
+
+
 def default_chunk(dl):
-    """Queries per draw step: :data:`CHUNK`, fewer when the window is wide (at most :data:`CHUNK_PAIRS` pairs)."""
-    return max(1, min(CHUNK, CHUNK_PAIRS // max(int(dl.static[0]), 1)))
+    """Queries per draw step: :data:`CHUNK`, fewer when the window is wide (at most :func:`draw_chunk_pairs` pairs)."""
+    return max(1, min(CHUNK, draw_chunk_pairs() // max(int(dl.static[0]), 1)))
 
 
 def lifetimes(key, n, dtype):

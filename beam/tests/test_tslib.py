@@ -278,6 +278,16 @@ def test_chunked_draws_equal_one_step(toy, dtype):
     assert 1 <= TL.default_chunk(TL.to_device(tab)) <= TL.CHUNK
 
 
+@pytest.mark.parametrize("cpu", [True, False])
+def test_default_chunk_follows_the_backend(monkeypatch, cpu):
+    # a 1,024-candidate window: 256 queries per draw step on a CPU, 4,096 on a GPU; a narrow window: CHUNK on both
+    from types import SimpleNamespace
+    monkeypatch.setattr(TD, "_on_cpu", lambda: cpu)
+    assert TL.draw_chunk_pairs() == (TL.CPU_CHUNK_PAIRS if cpu else TL.CHUNK_PAIRS)
+    assert TL.default_chunk(SimpleNamespace(static=(1024, 12, True))) == (256 if cpu else 4096)
+    assert TL.default_chunk(SimpleNamespace(static=(8, 4, False))) == TL.CHUNK
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_draws_reproduce_the_toy_transfer(toy, dtype):
     """New queries: the toy's |p| shift, entrance-speed transit and sine ratio are what the transfers assume, so the
