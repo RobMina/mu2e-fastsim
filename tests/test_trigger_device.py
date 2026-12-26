@@ -436,6 +436,60 @@ def test_helix_fit_recovers_parameters():
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_helix_lstep_coarser_scan_recovers_the_stock_fit(precision, monkeypatch):
+    """Approximation helix_lstep (helix.LSTEP): the phi-z scan in 2 or 4 x fitFZStepLambda has half or a quarter of the
+    rows. On clean helices of both helicities whose nearest stock row is off the x2 and x4 grids (so the coarse levels
+    start the line fit from another row), the line fit gives the stock level's helix: the line fit reads its start only
+    through the 2-pi unwrap integers, so with the same unwrap the same selected hits, lambda and chi2dZPhi to a few ulp
+    (the same sums), under jit, in either precision."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import approx, helix
+    monkeypatch.setattr(helix, "LSTEP", helix.LSTEP)
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        ft = jnp.float64 if precision == "float64" else jnp.float32
+        ulp = 64 * float(np.finfo(np.float64 if precision == "float64" else np.float32).eps)
+        s = {"maxrpull": 5.0, "maxdr": 100.0, "maxchisq": 25.0, "cradres": 20.0, "cperpres": 12.0, "minnsh": 10,
+             "lmin": 30.0, "lmax": 1000.0, "lstep": 10.0, "minR": 100.0, "maxR": 600.0, "minCR": 100.0,
+             "maxCR": 700.0, "minabsl": 10.0, "maxabsl": 700.0, "helicities": (-1, 1)}
+        assert len(np.arange(30.0, 1000.0 + 5.0, 10.0)) == 98
+        # centres at 134, 125 and 150 mm (inside minCR..maxCR, so the stock fit passes its selection); |lambda| 183,
+        # 362, 497: nearest stock rows 180, 360, 500 (odd row index), which the x2 / x4 grids skip
+        for R, lam, cx, cy, fz0 in ((250.0, 183.0, 120.0, -60.0, 0.4), (300.0, -362.0, -110.0, 60.0, -1.2),
+                                    (220.0, 497.0, 90.0, 120.0, 2.5)):
+            assert round((abs(lam) - 30.0) / 10.0) % 2 == 1
+            z = np.linspace(-1400, 1400, 40)
+            ph = fz0 + z / lam
+            n = len(z)
+            hit = {"x": jnp.asarray(cx + R * np.cos(ph), ft), "y": jnp.asarray(cy + R * np.sin(ph), ft),
+                   "z": jnp.asarray(z, ft), "udx": jnp.ones(n, ft), "udy": jnp.zeros(n, ft),
+                   "uvar": jnp.full(n, 900.0, ft), "vvar": jnp.full(n, 2.0, ft), "uface": jnp.arange(n),
+                   "nsh": jnp.ones(n, int)}
+            got = {}
+            for level in ("stock", "x2", "x4"):
+                approx.apply(helix_lstep=level)       # read when _phiz is traced: a new jit per level
+                fit = jax.jit(lambda h: helix._phiz(h, s, float(np.sign(lam)), h["z"],
+                                                    helix._circle(h, jnp.ones(n, bool), s)))
+                got[level] = jax.device_get(fit(hit))
+                assert helix.LSTEP == approx.LSTEPS[level]
+            ref = got["stock"]
+            assert bool(ref["ok"]), {k: float(v) for k, v in ref.items() if np.ndim(v) == 0}
+            assert float(ref["lambda"]) == pytest.approx(lam, rel=1e-4)
+            for level in ("x2", "x4"):
+                f = got[level]
+                assert bool(f["ok"]) and float(f["nsh"]) == float(ref["nsh"]) == n, (level, lam)
+                assert float(f["lambda"]) == pytest.approx(float(ref["lambda"]), rel=ulp, abs=0), (level, lam)
+                assert abs(float(f["chi2zphi"]) - float(ref["chi2zphi"])) <= ulp * (1 + float(ref["chi2zphi"])), (
+                    level, lam)
+                assert np.asarray(f["lambda"]).dtype == np.dtype(ft)
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+        approx.apply(helix_lstep="stock")
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_helix_lambda_coherence_matches_the_complex_form(precision):
     """helix._coherence (the lambda scan in real arithmetic) against the complex form it replaces,
     |sum wz exp(i ph0)| and the angle of the sum: the same best lambda row for every cluster and the same phase to
