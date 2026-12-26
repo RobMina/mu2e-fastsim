@@ -1,0 +1,42 @@
+# Transport for the e± calorimeter library of W11 stage S5 (decay electrons and positrons, 5-60 MeV): one e- or e+
+# per event from the G4beamline list of `stopperfastsim epm-gun`, started just before a calorimeter face of the
+# extracted detector, field off (geom_common_extracted + bfgeom_no_field, as Offline CosmicReco/test/Extracted.fcl),
+# with the production primary physics (ShieldingM_EMZ) and CaloShowerStepMaker. Full truth, no filters, no
+# compression: dump_epm_library.fcl exports it for calofastsim.showers.entrants.
+#
+# Per job, an including FCL sets physics.producers.generate.inputfile (the --genconfig of epm-gun, which names the
+# list), services.SeedService.baseSeed, source.firstSubRun and the output file name.
+#include "Production/JobConfig/primary/StopParticle.fcl"
+
+process_name : CaloLibraryEpm
+services.GeometryService.inputFile : "Offline/Mu2eG4/geom/geom_common_extracted.txt"
+services.GeometryService.bFieldFile : "Offline/Mu2eG4/geom/bfgeom_no_field.txt"
+services.GeometryService.printConfig : true
+services.TFileService.fileName : "epm.hist.root"
+source.firstRun : 1430
+
+physics.producers.generate : {
+  module_type : EventGenerator
+  inputfile : @nil
+  allowReplacement : true
+  messageOnReplacement : false
+}
+physics.producers.g4run.inputs : { primaryType : "GenParticles" primaryTag : "generate" }
+# the Mu2eG4 default sensitive detectors: the extracted geometry has no stopping target or proton absorber
+physics.producers.g4run.SDConfig.enableSD : [ tracker, calorimeter, CRV, virtualdetector ]
+physics.producers.FindMCPrimary : { module_type : FindMCPrimary SimParticles : "g4run" PrimaryGenIds : [ "fromG4BLFile" ] }
+physics.filters.GenFilter : { module_type : FixedFilter ReturnValue : true }
+
+physics.EpmPath : [ @sequence::Common.generateSequence, GenFilter, @sequence::Common.g4Sequence,
+                    @sequence::CaloMC.StepSim, FindMCPrimary ]
+physics.trigger_paths : [ EpmPath ]
+outputs : {
+  EpmOutput : {
+    module_type : RootOutput
+    SelectEvents : [ ]
+    outputCommands : [ "keep *_*_*_*" ]
+    fileName : "sim.owner.CaloLibraryEpm.version.sequencer.art"
+  }
+}
+physics.EndPath : [ EpmOutput ]
+physics.end_paths : [ EndPath ]

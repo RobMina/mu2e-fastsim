@@ -1,0 +1,28 @@
+# Export of epm_gun_library.fcl's art (the e± calorimeter-library gun) with the CaloLibraryDumper analyzer (the
+# calo/art satellite) in primary mode: the gun particle is FindMCPrimary's, the showers CaloShowerStepMaker's and the
+# entries the calorimeter-face virtual-detector steps. Same geometry and field as the transport (extracted detector,
+# no field), so the exported disk geometry is the extracted frame (stopperfastsim.calo_entry.library_frame).
+#include "Offline/fcl/standardServices.fcl"
+process_name : CaloLibraryEpmDump
+source : { module_type : RootInput }
+services : { @table::Services.Sim }
+services.SeedService.baseSeed : 1
+services.GeometryService.inputFile : "Offline/Mu2eG4/geom/geom_common_extracted.txt"
+services.GeometryService.bFieldFile : "Offline/Mu2eG4/geom/bfgeom_no_field.txt"
+services.GeometryService.printConfig : true
+services.TFileService.fileName : "calo_library_tables.root"
+physics : {
+  analyzers : {
+    dump : {
+      module_type : CaloLibraryDumper
+      inputMode : "primary"
+      status : "g4run::CaloLibraryEpm"
+      transportParticles : "g4run::CaloLibraryEpm"
+      showers : "CaloShowerStepMaker::CaloLibraryEpm"
+      primaryParticles : "FindMCPrimary::CaloLibraryEpm"
+      steps : [ "g4run:virtualdetector:CaloLibraryEpm" ]
+    }
+  }
+  e1 : [ dump ]
+  end_paths : [ e1 ]
+}

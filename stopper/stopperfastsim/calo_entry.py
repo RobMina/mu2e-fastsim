@@ -13,12 +13,13 @@ so a 10-50 MeV entrant gets the energy of whatever donor its cell holds. `covera
 in its cell (species, face, disk, energy, cosine and position bins) and the nearest donor energy in its species,
 face and disk, so the mismatch is measured before S5 clusters are used.
 
-Frame: the library's geometry (disk origins, virtual detectors) is the nominal Mu2e frame, DetectorSystem at
-z0 = 10171 mm (geom_common.txt). W11 runs the extracted detector, the same tracker and calorimeter 14000 mm
-downstream (detectorSystemZ0 24171, geom_common_extracted_v04.txt; the extracted GDML's garage volume holds the
-tracker and calorimeter mothers at their nominal local positions), same x and y. `disk_geometry` moves the disks by
-that shift (`shift="extracted"`, the default); entrants are handed to the chain in the disk frame, so nothing else
-changes.
+Frame: a library's geometry (disk origins, virtual detectors) is the Mu2e frame of the Offline geometry its export
+ran: the nominal detector, DetectorSystem at z0 = 10171 mm (geom_common.txt, the W7 CE library), or the extracted
+one, the same tracker and calorimeter 14000 mm downstream (detectorSystemZ0 24171, geom_common_extracted_v04.txt;
+the e± library of epm_gun), same x and y. `library_frame` tells which from the disk origins. W11 runs the extracted
+detector (the extracted GDML's garage volume holds the tracker and calorimeter mothers at their nominal local
+positions), so `disk_geometry` moves a nominal library's disks by that shift and leaves an extracted one where it is
+(`shift="extracted"`, the default); entrants are handed to the chain in the disk frame, so nothing else changes.
 
 Clusters (`make_calo_chain`, `clusters`): W7's device chain (calofastsim.entrant_chain, the W7 default library rule
 and parametric response) has the on-spill readout window (digitisation 450-1795 ns after the proton bunch). The
@@ -53,11 +54,24 @@ def extracted_shift():
     return np.asarray(DETECTOR_ORIGIN_EXTRACTED, float) - DETECTOR_ORIGIN_NOMINAL
 
 
+def library_frame(origin):
+    """"nominal" or "extracted": the detector position a library's disk origins (N,3, Mu2e frame) were exported at,
+    from their z on either side of halfway between the two detector systems."""
+    z = np.asarray(origin, float).reshape(-1, 3)[:, 2]
+    mid = DETECTOR_ORIGIN_NOMINAL[2] + extracted_shift()[2] / 2
+    if len(z) and np.all(z < mid):
+        return "nominal"
+    if len(z) and np.all(z > mid):
+        return "extracted"
+    raise ValueError(f"disk origins z {z.tolist()} are neither all nominal nor all extracted")
+
+
 def disk_geometry(library, shift="extracted"):
     """Disk ids, origins, rotations (columns: disk x, y, z axes), envelope inner and outer radii, the front VD's local
-    z and the inner-depth range, from a library's geometry_* arrays. `shift` moves the library's disks (nominal Mu2e
-    frame) to where the run has them: "extracted" (W11's detector, `extracted_shift`), "nominal" (none) or an
-    (x, y, z) offset in mm."""
+    z and the inner-depth range, from a library's geometry_* arrays. `shift` puts the library's disks where the run
+    has them: "extracted" (W11's detector) or "nominal", from the library's own frame (`library_frame`; a nominal
+    library moves by `extracted_shift` to "extracted", an extracted one by minus that to "nominal"), or an explicit
+    (x, y, z) offset in mm added to the library's origins."""
     from calofastsim.showers import entrants as E
     ids = np.asarray(library["geometry_disk_disk"], np.int64)
     origin = np.column_stack([library["geometry_disk_origin_" + a] for a in "xyz"]).astype(float)
@@ -78,7 +92,8 @@ def disk_geometry(library, shift="extracted"):
     if isinstance(shift, str):
         if shift not in ("extracted", "nominal"):
             raise ValueError(f"shift: 'extracted', 'nominal' or an offset, not {shift!r}")
-        shift = extracted_shift() if shift == "extracted" else np.zeros(3)
+        frame = library_frame(origin)
+        shift = (extracted_shift() * ((shift == "extracted") - (frame == "extracted"))).astype(float)
     shift = np.asarray(shift, float).reshape(3)
     origin = origin + shift                 # the front VD's local z is unchanged (it moves with the disk)
     return SimpleNamespace(ids=ids, origin=origin, rot=rot, shift=shift,
