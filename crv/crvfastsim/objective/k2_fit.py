@@ -1086,7 +1086,7 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     """Outer loop: ``make_problem(ref)`` -> :class:`Problem` at reference ``ref``; scoring; new reference; until no
     linearised parameter moves by more than ``tol_sigma`` of its error. Returns the scoring result of the last pass
     plus ``V`` (held directions), ``t1`` (report), ``n_outer``, ``converged``, ``shifts`` (largest |move| / sigma
-    per pass), ``untested_linear`` (linearised parameters whose final variance is NaN or negative),
+    per pass) and ``shift_names`` (the parameter of each finite one), ``untested_linear`` (linearised parameters whose final variance is NaN or negative),
     ``lost_information`` (parameters held during scoring because their information vanished). The held directions
     start as :func:`gauge_directions` (with the never-seen channels) and the T1 nulls. It stops, not
     converged, when no linearised parameter has an error or scoring met a non-finite information
@@ -1097,7 +1097,7 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     ev = evaluate if evaluator is None else evaluator
     x = np.asarray(x0, float).copy()
     V, t1 = None, None
-    shifts, lost = [], []
+    shifts, shift_names, lost = [], [], []
     res = None
     converged = False
     for outer in range(1, max_outer + 1):
@@ -1129,10 +1129,13 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
             log("# warning: no linearised parameter has a positive variance")
             shift = np.inf
         else:
-            shift = float(np.max(mv[ok] / sig[ok]))
+            r = np.where(ok, mv / np.where(ok, sig, 1.0), -np.inf)
+            shift = float(np.max(r))
+            shift_names.append(np.asarray(layout.names())[:P][LINEAR][int(np.argmax(r))])
         shifts.append(shift)
         x = res["x"]
-        log(f"# outer {outer}: largest linearised move {shift:.3g} sigma")
+        log(f"# outer {outer}: largest linearised move {shift:.3g} sigma"
+            + (f" ({shift_names[-1]})" if np.isfinite(shift) else ""))
         if not np.isfinite(shift) or res.get("info_error"):    # re-linearising cannot help: stop, not converged
             break
         if shift < tol_sigma:
@@ -1151,7 +1154,7 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     vl = np.diag(res["cov"])[LINEAR]
     untested = [names[i] for i in np.arange(layout.n)[LINEAR][~np.isfinite(vl) | (vl < 0)]]
     return dict(res, V=V, W=W, negative_variance=neg, untested_linear=untested, lost_information=lost, t1=t1,
-                n_outer=outer, converged=converged, shifts=shifts,
+                n_outer=outer, converged=converged, shifts=shifts, shift_names=shift_names,
                 n_rows=int(len(getattr(prob, "rows", prob).q)),
                 ref={k: np.asarray(v).tolist() for k, v in asdict(ref).items()})
 

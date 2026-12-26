@@ -380,7 +380,8 @@ def _diag(res):
     w = np.linalg.eigvalsh(0.5 * (H + H.T)) if np.all(np.isfinite(H)) else np.array([np.nan])
     V = np.asarray(res.get("V", np.zeros((0, 0))))
     t1 = res.get("t1") or {}
-    return str(dict(n_outer=res.get("n_outer"), shifts=res.get("shifts"), n_iter=res.get("n_iter"),
+    return str(dict(n_outer=res.get("n_outer"), shifts=res.get("shifts"), shift_names=res.get("shift_names"),
+                n_iter=res.get("n_iter"),
                 nan_cov=int(np.isnan(cov).sum()), nan_H=int(np.sum(~np.isfinite(H))),
                 nonfinite_V=int(np.sum(~np.isfinite(V))), nonfinite_x=int(np.sum(~np.isfinite(res["x"]))),
                 t1_eigenvalues=t1.get("eigenvalues"), n_neg_var=int(np.sum(dg < 0)),
