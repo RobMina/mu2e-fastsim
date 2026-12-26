@@ -19,8 +19,8 @@ from test_tsgeometry import _fixture  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _release_jax_caches_per_test_with_runslow(request):
-    """With --runslow: after each test, drop the compiled programs and their buffers (jax.clear_caches())
-    and the bench's resident chains.
+    """With --runslow: after each test, drop the compiled programs and their buffers (jax.clear_caches()), and
+    (defensively) the bench's resident chains, which only a bench run with the TSDEV_* variables fills.
     The suite's conftest releases them per module only; with this module's slow tests added, its chains kept to the
     module's end filled a two-worker --runslow runner's 16 GB (one worker at ~12 GB, the runner shut down). Later
     tests recompile what they need, from the persistent compilation cache where it holds them. The per-change tier

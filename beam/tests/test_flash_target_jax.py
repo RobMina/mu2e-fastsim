@@ -219,7 +219,7 @@ def test_partial_magnetic_msc_step_matches_current_core(unroll):
         for name in FN.TOTAL_FIELDS + ("T",):
             np.testing.assert_allclose(r["state"][name][ids], after[name], rtol=1e-11, atol=1e-11)
         out = np.asarray(after["exited"])
-        inside = ~out & ~np.asarray(after["stopped"])
+        inside = ~out      # a lane that stopped keeps the core position in the navigator too (no vacuum leg)
         assert inside.sum() >= m // 2          # the partial-slab projection is exercised
         xg = np.asarray(after["x"]) + x[ids] - [0., 0., 2.5]
         np.testing.assert_allclose(r["state"]["x"][ids][inside], xg[inside], atol=1e-9)
