@@ -10,6 +10,8 @@
             one charge ("gun"), then the electron through the stopper, tracker and calorimeter, the reconstruction and
             the golden selection (chain.py); one parquet row per decay and a JSON summary (counts, stage timings).
   geometry  print a stopper spec's size, layers, box count and masses.
+  epm-gun   the particle list and EventGenerator config of the e± calorimeter-library gun (epm_gun.py) at S5's
+            disk faces, from a library's geometry, plus a JSON summary (counts per species, disk and face).
 
 The stopper is a JSON spec (--spec; format in geometry.stack_from_spec). Its optional "gap_mm" is the distance from
 its downstream face to the first straw plane, and its optional "pose" gives the tilt and yaw; --gap, --tilt and --yaw
@@ -351,6 +353,25 @@ def cmd_geometry(a):
     print("  mass [kg]: " + ", ".join(f"{m} {v:.1f}" for m, v in s.material_mass_kg(dens).items()))
 
 
+def cmd_epm_gun(a):
+    from calofastsim.showers import entrants as EN
+    from . import calo_entry as CE
+    from . import epm_gun as EG
+    library, _ = EN.load(a.calo_library)
+    geo = CE.disk_geometry(library, shift=a.detector)
+    g = EG.draw(geo, a.events, np.random.default_rng([int(a.seed), 11]), t_range=(a.t_min, a.t_max),
+                inner_fraction=a.inner_fraction, cos_min=a.cos_min, lead_mm=a.lead_mm)
+    EG.write_list(g, a.out_list, first_event=a.first_event)
+    with open(a.genconfig, "w") as fh:
+        fh.write(EG.genconfig(os.path.abspath(a.out_list)))
+    summary = dict(EG.summary(g), calo_library=os.path.abspath(a.calo_library), detector=a.detector, seed=a.seed,
+                   first_event=a.first_event, list=os.path.abspath(a.out_list), lead_mm=a.lead_mm,
+                   disk_origin=geo.origin.tolist())
+    with open(a.summary, "w") as fh:
+        json.dump(summary, fh, indent=1)
+    print(json.dumps({k: v for k, v in summary.items() if k != "disk_origin"}))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="stopperfastsim", description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -428,6 +449,22 @@ def main(argv=None):
     g.add_argument("--tilt", type=float, default=None, help="deg (default: the spec's pose, else 90 = upright)")
     g.add_argument("--yaw", type=float, default=None, help="deg (default: the spec's pose, else 0)")
     g.set_defaults(fn=cmd_geometry)
+    e = sub.add_parser("epm-gun", help="particle list for the e± calorimeter-library gun at S5's disk faces")
+    e.add_argument("--calo-library", required=True, help="a per-entrant library (npz) whose geometry places the disks")
+    e.add_argument("--detector", choices=("extracted", "nominal"), default="extracted",
+                   help="where the disks go (calo_entry.disk_geometry; W11: extracted)")
+    e.add_argument("--events", type=int, required=True, help="particles, one per event")
+    e.add_argument("--seed", type=int, required=True)
+    e.add_argument("--first-event", type=int, default=1, help="EventID of the first line")
+    e.add_argument("--t-min", type=float, default=5.0, help="MeV")
+    e.add_argument("--t-max", type=float, default=60.0, help="MeV")
+    e.add_argument("--inner-fraction", type=float, default=0.3, help="share entering the inner edge")
+    e.add_argument("--cos-min", type=float, default=0.2, help="lowest face cosine")
+    e.add_argument("--lead-mm", type=float, default=20.0, help="start this far before the face")
+    e.add_argument("--out-list", required=True, help="G4beamline-format particle list")
+    e.add_argument("--genconfig", required=True, help="EventGenerator inputfile (SimpleConfig text)")
+    e.add_argument("--summary", required=True, help="JSON summary")
+    e.set_defaults(fn=cmd_epm_gun)
     a = ap.parse_args(argv)
     a.fn(a)
 

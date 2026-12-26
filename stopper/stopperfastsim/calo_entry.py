@@ -4,7 +4,8 @@ the W7 per-entrant shower library for these entrants, and the W7 device chain fr
 From S3b's final state (status 0: the electron left the tracker envelope) the electron goes straight to its first
 entry into a disk envelope, in the library's own geometry (calofastsim.showers.entrants): the front face (the front
 virtual detector of the disk, radius between the envelope's inner and outer radius, moving along the disk axis) or
-the inner edge (the envelope's inner radius, moving outward, at a depth inside the library's inner-depth bins). The
+the inner edge (the envelope's inner radius, moving outward, between the front and back virtual detectors' planes,
+as Offline's inner-edge virtual detector spans the disk only, and inside the library's inner-depth bins). The
 air on the way loses energy by the given loss (fieldsteps.electron_loss by default) with no scattering. The result
 is the entrant table of calofastsim.entrant_chain.entrants_batch (disk-frame position and momentum).
 
@@ -13,12 +14,13 @@ so a 10-50 MeV entrant gets the energy of whatever donor its cell holds. `covera
 in its cell (species, face, disk, energy, cosine and position bins) and the nearest donor energy in its species,
 face and disk, so the mismatch is measured before S5 clusters are used.
 
-Frame: the library's geometry (disk origins, virtual detectors) is the nominal Mu2e frame, DetectorSystem at
-z0 = 10171 mm (geom_common.txt). W11 runs the extracted detector, the same tracker and calorimeter 14000 mm
-downstream (detectorSystemZ0 24171, geom_common_extracted_v04.txt; the extracted GDML's garage volume holds the
-tracker and calorimeter mothers at their nominal local positions), same x and y. `disk_geometry` moves the disks by
-that shift (`shift="extracted"`, the default); entrants are handed to the chain in the disk frame, so nothing else
-changes.
+Frame: a library's geometry (disk origins, virtual detectors) is the Mu2e frame of the Offline geometry its export
+ran: the nominal detector, DetectorSystem at z0 = 10171 mm (geom_common.txt, the W7 CE library), or the extracted
+one, the same tracker and calorimeter 14000 mm downstream (detectorSystemZ0 24171, geom_common_extracted_v04.txt;
+the e± library of epm_gun), same x and y. `library_frame` tells which from the disk origins. W11 runs the extracted
+detector (the extracted GDML's garage volume holds the tracker and calorimeter mothers at their nominal local
+positions), so `disk_geometry` moves a nominal library's disks by that shift and leaves an extracted one where it is
+(`shift="extracted"`, the default); entrants are handed to the chain in the disk frame, so nothing else changes.
 
 Clusters (`make_calo_chain`, `clusters`): W7's device chain (calofastsim.entrant_chain, the W7 default library rule
 and parametric response) has the on-spill readout window (digitisation 450-1795 ns after the proton bunch). The
@@ -53,11 +55,24 @@ def extracted_shift():
     return np.asarray(DETECTOR_ORIGIN_EXTRACTED, float) - DETECTOR_ORIGIN_NOMINAL
 
 
+def library_frame(origin):
+    """"nominal" or "extracted": the detector position a library's disk origins (N,3, Mu2e frame) were exported at,
+    from their z on either side of halfway between the two detector systems."""
+    z = np.asarray(origin, float).reshape(-1, 3)[:, 2]
+    mid = DETECTOR_ORIGIN_NOMINAL[2] + extracted_shift()[2] / 2
+    if len(z) and np.all(z < mid):
+        return "nominal"
+    if len(z) and np.all(z > mid):
+        return "extracted"
+    raise ValueError(f"disk origins z {z.tolist()} are neither all nominal nor all extracted")
+
+
 def disk_geometry(library, shift="extracted"):
     """Disk ids, origins, rotations (columns: disk x, y, z axes), envelope inner and outer radii, the front VD's local
-    z and the inner-depth range, from a library's geometry_* arrays. `shift` moves the library's disks (nominal Mu2e
-    frame) to where the run has them: "extracted" (W11's detector, `extracted_shift`), "nominal" (none) or an
-    (x, y, z) offset in mm."""
+    z and the inner-depth range, from a library's geometry_* arrays. `shift` puts the library's disks where the run
+    has them: "extracted" (W11's detector) or "nominal", from the library's own frame (`library_frame`; a nominal
+    library moves by `extracted_shift` to "extracted", an extracted one by minus that to "nominal"), or an explicit
+    (x, y, z) offset in mm added to the library's origins."""
     from calofastsim.showers import entrants as E
     ids = np.asarray(library["geometry_disk_disk"], np.int64)
     origin = np.column_stack([library["geometry_disk_origin_" + a] for a in "xyz"]).astype(float)
@@ -65,26 +80,38 @@ def disk_geometry(library, shift="extracted"):
                    axis=2).astype(float)
     vd_id = np.asarray(library["geometry_vd_id"])
     vd_z = np.asarray(library["geometry_vd_position_z"], float)
-    front = []
+    front, back = [], []
     for k, d in enumerate(ids):
         j = np.flatnonzero(vd_id == [vid for vid, (dd, f) in E.VD_FACES.items() if dd == d and f == E.FRONT][0])
         if len(j) != 1:
             raise ValueError(f"disk {d}: one front virtual detector expected")
-        front.append(((np.array([0.0, 0.0, vd_z[j[0]]]) - origin[k]) @ rot[k])[2] if abs(rot[k][2, 2]) > 0.999
-                     else np.nan)
+        jb = np.flatnonzero(vd_id == [vid for vid, (dd, f) in E.VD_FACES.items() if dd == d and f == E.BACK][0])
+        if len(jb) > 1:
+            raise ValueError(f"disk {d}: at most one back virtual detector expected")
+        aligned = abs(rot[k][2, 2]) > 0.999
+        local_z = lambda z: ((np.array([0.0, 0.0, z]) - origin[k]) @ rot[k])[2] if aligned else np.nan
+        front.append(local_z(vd_z[j[0]]))
+        back.append(local_z(vd_z[jb[0]]) if len(jb) else np.inf)      # no back VD: the depth bins bound the edge
     if np.isnan(front).any():
         raise ValueError("disks must be aligned with z (the front VD gives z only)")
     depth = np.asarray(library["bins_inner_depth"], float)
     if isinstance(shift, str):
         if shift not in ("extracted", "nominal"):
             raise ValueError(f"shift: 'extracted', 'nominal' or an offset, not {shift!r}")
-        shift = extracted_shift() if shift == "extracted" else np.zeros(3)
+        frame = library_frame(origin)
+        shift = (extracted_shift() * ((shift == "extracted") - (frame == "extracted"))).astype(float)
     shift = np.asarray(shift, float).reshape(3)
     origin = origin + shift                 # the front VD's local z is unchanged (it moves with the disk)
     return SimpleNamespace(ids=ids, origin=origin, rot=rot, shift=shift,
                            inner=np.asarray(library["geometry_disk_size_x"], float),
                            outer=np.asarray(library["geometry_disk_size_y"], float), front=np.asarray(front),
-                           depth=(float(depth[0]), float(depth[-1])))
+                           back=np.asarray(back), depth=(float(depth[0]), float(depth[-1])))
+
+
+def inner_edge_range(g, k):
+    """Local z range [mm] of disk k's inner-edge entries: between the front and back VD planes (Offline's inner-edge
+    VD spans the disk only) and inside the library's inner-depth bins."""
+    return max(g.depth[0], float(g.front[k])), min(g.depth[1], float(g.back[k]))
 
 
 def _first_entry(o, u, g, k):
@@ -106,7 +133,8 @@ def _first_entry(o, u, g, k):
         c = np.einsum("ij,ij->i", lo[:, :2], lo[:, :2]) - g.inner[k] ** 2
         t = (-b + np.sqrt(np.where(b * b - 4 * a * c >= 0, b * b - 4 * a * c, np.nan))) / (2 * a)   # outward root
         z = lo[:, 2] + lu[:, 2] * t
-        ok = np.isfinite(t) & (t >= 0) & (z >= g.depth[0]) & (z <= g.depth[1]) & (t < best)
+        z_lo, z_hi = inner_edge_range(g, k)
+        ok = np.isfinite(t) & (t >= 0) & (z >= z_lo) & (z <= z_hi) & (t < best)
         best = np.where(ok, t, best)
         face[ok] = E.INNER
     return best, face
