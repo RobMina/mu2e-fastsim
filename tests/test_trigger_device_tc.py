@@ -774,18 +774,25 @@ def test_approx_levels_set_and_refused_after_the_first_step(monkeypatch):
     import jax.numpy as jnp
     from trigger.device import approx, bench, helix, mva, timecluster as TC
     for mod, attr in ((TC, "MEDIAN"), (mva, "LEVEL"), (TC, "F64"), (helix, "F64"), (TC, "NCAND"), (TC, "NPEAK"),
-                      (TC, "NTC"), (TC, "LOOPS"), (TC, "SUMS"), (approx, "EARLY_REJECT")):
+                      (TC, "NTC"), (TC, "LOOPS"), (TC, "SUMS"), (helix, "LSTEP"), (approx, "EARLY_REJECT")):
         monkeypatch.setattr(mod, attr, getattr(mod, attr))
     monkeypatch.setattr(bench, "_STEPPED", [False])
     monkeypatch.setattr(bench, "_WARM", set())
     assert approx.current() == approx.DEFAULTS
-    approx.apply(mva="fast", strict_float="f32", tc_slots="32x12", tc_loops="bulk", tc_sums="tree", early_reject="32")
-    assert (mva.LEVEL, TC.F64, helix.F64, TC.NCAND, TC.NPEAK, TC.NTC, TC.LOOPS, TC.SUMS, approx.EARLY_REJECT) == (
-        "fast", jnp.float32, jnp.float32, 32, 12, 12, "bulk", "tree", "32")
+    approx.apply(mva="fast", strict_float="f32", tc_slots="32x12", tc_loops="bulk", tc_sums="tree", helix_lstep="x4",
+                 early_reject="32")
+    assert (mva.LEVEL, TC.F64, helix.F64, TC.NCAND, TC.NPEAK, TC.NTC, TC.LOOPS, TC.SUMS, helix.LSTEP,
+            approx.EARLY_REJECT) == ("fast", jnp.float32, jnp.float32, 32, 12, 12, "bulk", "tree", 4, "32")
     assert approx.current() == {**approx.DEFAULTS, "mva": "fast", "strict_float": "f32", "tc_slots": "32x12",
-                                "tc_loops": "bulk", "tc_sums": "tree", "early_reject": "32"}
+                                "tc_loops": "bulk", "tc_sums": "tree", "helix_lstep": "x4", "early_reject": "32"}
+    approx.apply(helix_lstep="x2")
+    assert helix.LSTEP == 2 and approx.current()["helix_lstep"] == "x2"
+    helix.LSTEP = 3                                     # set by hand outside the levels: refused, readably
+    with pytest.raises(ValueError, match="LSTEP"):
+        approx.current()
+    approx.apply(helix_lstep="x2")
     for bad in ({"mva": "int8"}, {"tc_slots": "8x4"}, {"tc_loops": "twice"}, {"tc_sums": "kahan"},
-                {"early_reject": "20"}, {"bogus": "x"}):
+                {"helix_lstep": "x3"}, {"early_reject": "20"}, {"bogus": "x"}):
         with pytest.raises(ValueError):
             approx.apply(**bad)
     bench._set_approx({"mva": "tf32"})                  # before a step: the others go back to their defaults
