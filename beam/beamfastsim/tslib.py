@@ -834,7 +834,7 @@ def bench_prepare(n, seed=None):
     """Shared-timer prepare: tsdevice.bench_prepare's inputs and chain (TSDEV_* variables) and the library from
     TSLIB_PATH on the device in the chain's dtype, checked against the TSDEV_* chain's identity with the default TS
     Settings (loaded once per process)."""
-    prepared = TD.bench_prepare(n, seed)
+    prepared = TD._bench_prepare(n, seed)     # the library replaces the TS stage: TSDEV_ELOSS_DTYPE is its identity's
     return (prepared[0], _bench_library(prepared[0].dtype)) + tuple(prepared[1:])
 
 
@@ -844,9 +844,9 @@ def bench_chain(prepared, seed=20261107, ts_library=None, ds=None, ds_long=0.0):
     ts_transport_library=library (``"TSLIB_PATH"``); without it the entry refuses to run, so a run's approximation
     record always says library. A seeded prepare (fresh inputs) carries the seed of its pass. The DS stage takes the
     DS approximations as tsdevice.bench_chain does: a DS step ds (ds_step; None: the chain's 5 mm) and ds_long other
-    than 0 (ds_long_step) run on a chain built once for them. The TS step approximations (ts_vacuum_step) are not
-    keywords here, so the bench refuses a level of them: the library replaces the TS stage, and its training settings
-    are part of the identity it was checked against."""
+    than 0 (ds_long_step) run on a chain built once for them. The TS stage approximations (ts_vacuum_step,
+    ts_material_step, ts_eloss_dtype) are not keywords here, so the bench refuses a level of them: the library
+    replaces the TS stage, and its training settings are part of the identity it was checked against."""
     if ts_library != SOURCE:
         raise ValueError("tslib.bench_chain draws the TS stage from the library at TSLIB_PATH: select it with "
                          "--approx ts_transport_library=library")
