@@ -54,7 +54,7 @@ from .device_reuse import _panel, _sid, dead_time_clock, jitter_table, widened, 
 
 PREMIX_DOMAIN = 0x70726D78     # fold_in constant of the pool build's RNG domain
 LEVELS = {"build_tracker": ("exact",), "readall": ("compute",), "coincidences": ("recompute", "copy_if_untouched"),
-          "signal": ("compute", "library")}
+          "signal": ("compute", "library"), "truth_join": ("always", "touched")}
 LIBRARY_DOMAIN = 0x7369676C   # fold_in constant of the signal library build's RNG domain
 CLUSTER_TIMES = ("time", "tstart", "tend")   # cluster columns in absolute time (moved with reco_pbtime)
 # CRV capacities the touched-FEB recompute may shrink (the others set static configuration: pulse_rounds, coinc_*)
@@ -78,10 +78,14 @@ class PremixCapacities(SimpleNamespace):
     event_jitter: copied TDCs take the event's ROC jitter; sizing: free text (how the sizes were made);
     signal: "compute" (default: the touched straws digitised per batch) or "library" (an approximation: each signal
     frame's primary digitised alone once at setup, its digis merged with the pool event's at the digi level, no
-    per-batch tracker digitisation; library_rows: library digis copied per batch)."""
+    per-batch tracker digitisation; library_rows: library digis copied per batch);
+    truth_join: where the CRV steps' particle join (device_physics._crv_pdg) runs, "always" (default: every batch,
+    before the CRV adapter) or "touched" (exact: only inside the touched-FEB recompute, its one user; the pool build
+    already joined the donors' steps; the same outputs, a device conditional around the join: faster on one CPU core,
+    slower on a GPU)."""
     def __init__(self, events_per_shift, copy_rows, touched_straws, crv_copy, compute, crv_compute=None,
                  build_tracker="exact", event_jitter=True, readall="compute", coincidences="recompute", streams=None,
-                 sizing=None, signal="compute", library_rows=None):
+                 sizing=None, signal="compute", library_rows=None, truth_join="always"):
         from .sampling import STREAMS
         for name, value in (("events_per_shift", events_per_shift), ("copy_rows", copy_rows),
                             ("touched_straws", touched_straws)):
@@ -99,7 +103,7 @@ class PremixCapacities(SimpleNamespace):
         for name, value in crv_compute.items():
             _positive(f"crv_compute {name}", value)
         for name, value in (("build_tracker", build_tracker), ("readall", readall), ("coincidences", coincidences),
-                            ("signal", signal)):
+                            ("signal", signal), ("truth_join", truth_join)):
             if value not in LEVELS[name]:
                 raise ValueError(f"premix {name} must be one of {list(LEVELS[name])}")
         if type(event_jitter) is not bool:
@@ -115,7 +119,8 @@ class PremixCapacities(SimpleNamespace):
         super().__init__(events_per_shift=events_per_shift, copy_rows=copy_rows, touched_straws=touched_straws,
                          crv_copy=dict(crv_copy), compute=compute, crv_compute=crv_compute,
                          build_tracker=build_tracker, event_jitter=event_jitter, readall=readall,
-                         coincidences=coincidences, sizing=sizing, signal=signal, library_rows=library_rows)
+                         coincidences=coincidences, sizing=sizing, signal=signal, library_rows=library_rows,
+                         truth_join=truth_join)
 
 
 def check_response(response, batch_events=None):
@@ -287,7 +292,7 @@ def build(c, crv, capacity, data, law, layout, seed, *, shifts, counts, length, 
     def step(pools, state, assets, key, shift):
         ks, kt, kc = jax.random.split(key, 3)
         mixed, receipt, next_state, errors = sample_overlay(pools, state, ks, jnp.uint64(0), jnp.int64(B),
-                                                            layout=layout, law=law, primary=False)
+                                                            layout=layout, law=law, primary=False, defer=("gen",))
         times = {"mc_pbtime": jnp.full(B, shift, jnp.float64), "reco_pbtime": jnp.zeros(B, jnp.float64),
                  "event_length": jnp.full(B, float(length) + margin, jnp.float64), "event_mask": jnp.ones(B, bool)}
         trk = mixed["collections"]["tracker"]
@@ -355,7 +360,7 @@ def build_library(c, capacity, data, law, layout, timing, seed, *, log=None):
         ks, kt = jax.random.split(key)
         state = {"first": jnp.array(True), "cursors": jnp.zeros(4, jnp.int64)}
         mixed, _, _, errors = sample_overlay(pools, state, ks, ordinal, jnp.int64(B), layout=layout, law=law,
-                                             given=none)
+                                             given=none, defer=("gen", "particles", "crv"))   # tracker rows only
         idx = mixed["signal_indices"]
         t = {"mc_pbtime": times["mc_pbtime"][idx], "event_length": times["event_length"][idx] + margin,
              "reco_pbtime": jnp.zeros(B, jnp.float64), "event_mask": jnp.ones(B, bool)}
@@ -603,7 +608,9 @@ def _library_tracker(c, caps, batch_events, pool, library):
             k_i = (rank == i) & inwin & (clock >= ready[first])
             ready = ready.at[jnp.where(k_i, first, N)].set(clock + c.deadTimeDigital, mode="drop")
             keep = keep | k_i
-        spec = jax.eval_shape(lambda a: compute.apply_with_usage(collection, timing, a, key)[0], assets_compute)
+        from .device_source import materialize     # the tracker rows are deferred (`defer`): shapes only here
+        spec = jax.eval_shape(lambda a: compute.apply_with_usage(materialize(collection), timing, a, key)[0],
+                              assets_compute)
         merged = {"adc": u["adc"], "tdc": tdc, "tot": u["tot"], "pmp": u["pmp"], "t_analog": u["t_analog"],
                   "mask": keep, "ev": owner, "sid": sid}
         merged = {name: value.astype(spec[name].dtype) for name, value in merged.items() if name in spec}
@@ -634,10 +641,16 @@ def _small_adapter(crv, caps):
 def prepare_crv(crv, caps, batch_events, pool):
     """Per-batch CRV adapter (apply_with_usage signature): touched FEBs recomputed with small capacities, the rest of
     the pool event's digis and pulses copied, coincidences recomputed with the full adapter. The collection carries
-    `occurrence` (-1: primary) and `premix`."""
+    `occurrence` (-1: primary) and `premix`. With truth_join "touched" (`joins_truth`) it carries the batch's
+    `particles` instead of the joined `pdg` column: the join runs inside the recompute and its flag is returned as
+    errors["truth_pdg"] (False in a batch with no touched FEB, where nothing reads the PDG: the donors' steps were
+    joined at the pool build). model() keeps "touched" only for pools whose particle PDGs all pass the join's check
+    (invalid_pdg_rows), so the truth_pdg flag is "always"'s in every batch."""
     import jax
     import jax.numpy as jnp
+    from .device_physics import _crv_pdg
     caps = caps if isinstance(caps, PremixCapacities) else PremixCapacities(**caps)
+    late_join = caps.truth_join == "touched"
     small = _small_adapter(crv, caps)
     CD, CP = caps.crv_copy["digis"], caps.crv_copy["pulses"]
     nbars, nfeb = crv.nbars, crv.nfeb
@@ -664,6 +677,9 @@ def prepare_crv(crv, caps, batch_events, pool):
         nclusters = int(pool["crv_cluster_offsets"][-1])
 
     def apply(collection, timing, assets, key):
+        if late_join:
+            particles = collection["particles"]
+            collection = {name: value for name, value in collection.items() if name != "particles"}
         A, S = assets["crv"], assets["pool"]
         b = timing["event_mask"].shape[0]
         emask = timing["event_mask"]
@@ -680,14 +696,17 @@ def prepare_crv(crv, caps, batch_events, pool):
         kq, kd = jax.random.split(key)
 
         def recompute(_):   # the touched FEBs' digis and pulses (no row when no FEB is touched: skipped then)
-            q, eq = small.charges({**collection, "mask": mask & on_touched}, timing, A, kq, report=True)
+            steps, truth_error = collection, jnp.array(False)
+            if late_join:
+                steps, truth_error = _crv_pdg({"particles": particles, "crv": collection})
+            q, eq = small.charges({**steps, "mask": mask & on_touched}, timing, A, kq, report=True)
             uq = q.pop("usage")
             d, ed = small.digis(q, timing, A, kd, report=True)
             ud = d.pop("usage")
             p, ep = small.pulses(d, timing, A, report=True)
             up = p.pop("usage")
-            return d, p, {**eq, **ed, **ep}, {**uq, **ud, **up}
-        d, p, e_small, u_small = _when(any_touched, recompute)
+            return d, p, {**eq, **ed, **ep}, {**uq, **ud, **up}, truth_error
+        d, p, e_small, u_small, truth_error = _when(any_touched, recompute)
 
         def touched_channel(event, bars, sipm):
             channel = jnp.clip(bars.astype(jnp.int64) * 4 + sipm.astype(jnp.int64), 0, feb.shape[0] - 1)
@@ -767,6 +786,8 @@ def prepare_crv(crv, caps, batch_events, pool):
         errors["crv_nonfinite"] = nonfinite
         rejected = jnp.any(jnp.stack(list(errors.values())))
         tables = {name: {**table, "mask": table["mask"] & ~rejected} for name, table in tables.items()}
+        if late_join:   # device_physics.combine moves it back to the batch's own truth_pdg flag
+            errors["truth_pdg"] = truth_error
         return tables, errors, usage
 
     def apply_plain(collection, timing, assets, key):
@@ -774,6 +795,7 @@ def prepare_crv(crv, caps, batch_events, pool):
         return tables, errors
 
     return SimpleNamespace(assets=assets, apply=apply_plain, apply_with_usage=apply, capacities=caps, small=small,
+                           joins_truth=late_join,
                            metadata={**crv.metadata, "approximation": "premixed background pool"})
 
 
@@ -810,26 +832,56 @@ def prepare(c, caps, batch_events, pool, crv, signal_shift_index, library=None):
     metadata = {"approximation": "premixed background pool", "events_per_shift": P,
                 "shifts": np.asarray(pool["shifts"]).tolist(), "length": float(pool["length"]),
                 "event_jitter": caps.event_jitter, "readall": caps.readall, "coincidences": caps.coincidences,
-                "signal": caps.signal,
+                "signal": caps.signal, "truth_join": caps.truth_join,
                 "receipt_version": RECEIPT_VERSION}
+    # collections the replay need not gather every batch (device_source.sample_overlay `defer`; exact): gen has no
+    # reader, particles only the truth join (gathered where it runs), the tracker rows none with the signal library
+    # (its digis come from the pool and the library)
+    defer = ("gen", "particles") + (("tracker",) if caps.signal == "library" else ())
 
     def select_fn(assets, cursors, pools, ordinal, size):
         return select(assets, cursors, pools, ordinal, size, batch_events=batch_events, events_per_shift=P,
                       shifts=shifts)
-    backend = SimpleNamespace(select=select_fn, shifts=shifts, metadata=metadata)
+    backend = SimpleNamespace(select=select_fn, shifts=shifts, metadata=metadata, defer=defer)
     return SimpleNamespace(tracker=tracker, crv=crv_adapter, select_assets=select_assets, backend=backend,
                            metadata=metadata)
 
 
+def invalid_pdg_rows(data):
+    """Particle rows of the packed pools (pack_source) whose PDG the truth join (device_physics._crv_pdg) flags: not
+    finite, not an integer or outside int64 (every row, when the column is not numeric)."""
+    particles = data.get("collections", {}).get("particles")
+    if particles is None or "pdg" not in particles["columns"]:
+        return 0
+    raw = np.asarray(particles["columns"]["pdg"])
+    if raw.dtype.kind == "f":
+        with np.errstate(invalid="ignore"):
+            bad = ~np.isfinite(raw) | (raw != np.floor(raw)) | (raw < -(2.**63)) | (raw >= 2.**63)
+    elif raw.dtype.kind == "u":
+        bad = raw >= np.uint64(2**63)
+    elif raw.dtype.kind == "i":
+        bad = np.zeros(raw.shape, bool)
+    else:
+        return len(raw)
+    return int(bad.sum())
+
+
 def model(args, source, layout, conditions, crv, capacity, timing, output=None):
     """device_physics.model's premix branch: the pool (loaded from `premix_table` if present, else built and saved
-    there), the adapters and the combined model with the backend hook (`model.premix`, assets["premix"])."""
+    there), with signal "library" the signal library (the same from `premix_library`), the adapters and the combined
+    model with the backend hook (`model.premix`, assets["premix"])."""
     from pathlib import Path
     from . import device_premix_table
     from .device_physics import combine
     from .device_source import pack_source
     caps = check_response(capacity, layout.batch_events)
     data, law = pack_source(source, layout)
+    if caps.truth_join == "touched" and invalid_pdg_rows(data):
+        # "always" flags (rejects) any batch holding such a particle; "touched" would check it only where the join
+        # runs. Joining every batch keeps the outputs and flags exact.
+        print(f"premix truth_join \"touched\": {invalid_pdg_rows(data)} particle rows of the pools have a PDG that is "
+              "not an integer; joining the truth in every batch (\"always\")")
+        caps.truth_join = "always"
     mc = np.asarray(timing["mc_pbtime"], np.float64)
     shifts, counts = event_shifts(mc, getattr(args, "premix_table_shifts", None) or ())
     seed = getattr(args, "premix_seed", None)
@@ -839,8 +891,13 @@ def model(args, source, layout, conditions, crv, capacity, timing, output=None):
                                       layout, seed, shifts=shifts, counts=counts,
                                       length=float(np.max(timing["event_length"])), log=print)
     library = None
-    if caps.signal == "library":
-        library = build_library(conditions, capacity, data, law, layout, timing, seed, log=print)
+    if caps.signal != "library" and getattr(args, "premix_library", None) is not None:
+        raise ValueError("premix_library is the saved signal library of premix signal \"library\"; this capacity file "
+                         f"has signal \"{caps.signal}\"")
+    if caps.signal == "library":   # `premix_library`: a saved signal library, loaded or built and saved
+        path = getattr(args, "premix_library", None)
+        library = device_premix_table.obtain_library(None if path is None else Path(path), conditions, capacity, data,
+                                                     law, layout, timing, seed, log=print)
     adapters = prepare(conditions, caps, layout.batch_events, pool, crv, shift_index(mc, pool["shifts"]), library)
     combined = combine(adapters.tracker, adapters.crv, timing, output=output)
     combined.assets["premix"] = adapters.select_assets

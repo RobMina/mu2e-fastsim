@@ -20,6 +20,18 @@ W1 = Workflow(
             stock="stock DS-entrance states of the reference (art ReadVirtualDetector) feed the DS stage",
             switch="tsdevice --arm (CLI only; the bench entry runs the condensed chain)"),
         Approximation(
+            "ds_step", "DS stage step length: 10 mm on a CPU device and 5 mm otherwise in beamfastsim run/point "
+            "(B3, DS entrance to stops; default, platform; the W1 chain's DS stage, the cesob, edepana and centuple "
+            "beam stages and targets with a foil gap below 10 mm keep 5 mm at this level), 5 mm (fine) or 10 mm "
+            "(coarse) where set",
+            levels=("platform", "fine", "coarse"), default="platform",
+            sets={"fine": {"ds": 5.0}, "coarse": {"ds": 10.0}}, fast="coarse", fidelity="fine", alternative=NONE,
+            stock="Geant4 steps the DS by its own field-propagation limits; the 5 mm step is the closer model. On "
+                  "105,350 stock DS-entrance muons the 10 mm step passes every declared check against the 5 mm "
+                  "step in both dtypes (stop fraction, foil profile, stop radius, time quantiles, upstream losses)",
+            switch="beamfastsim run/point --ds; tsdevice --ds; bench_chain(ds=) (tsdevice and tslib); "
+                   "transport.Params.ds, transport.b3_ds_step"),
+        Approximation(
             "ts_vacuum_step", "TS stage step length in vacuum: a long step where its chord crosses no material, "
             "stays inside the envelope and does not reach the DS plane, up to 20 mm, capped at a 0.25 mm sagitta and "
             "0.1 rad of turning (default, long), the same without the turning cap (sagitta), or the fixed step "
@@ -30,8 +42,61 @@ W1 = Workflow(
             stock="Geant4 steps at most 20 mm in the TS vacua (bfieldMaxStep), each step in chords of at most 0.01 mm "
                   "sagitta (deltaChord) at relative error 1e-5; the 0.25 mm sagitta cap of the long and sagitta "
                   "levels is 25x looser, and the fixed 2.5 mm step is the closer, slower model",
-            switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=); "
-                   "Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
+            switch="tsdevice --vacuum-step, --vacuum-turn-cap; bench_chain(vacuum_step=, vacuum_turn_cap=) "
+                   "(tsdevice only); Settings.vacuum_step_mm, Settings.vacuum_turn_cap"),
+        Approximation(
+            "ts_material_step", "TS stage step length in material: a step is shortened until it holds at most 0.25 mm "
+            "of material (default, fine) or at most 1 mm (coarse); at both levels a step also loses at most 5 % of "
+            "the kinetic energy",
+            levels=("fine", "coarse"), default="fine", sets={"coarse": {"material_step": 1.0}}, fast="coarse",
+            fidelity="fine", alternative=NONE,
+            stock="Geant4 limits steps in matter by its energy-loss step function and its multiple-scattering step "
+                  "limit; the 0.25 mm cap (the NumPy TS transport's) is the closer model. The coarse level is not "
+                  "validated against it yet (collimator-edge transmission, range-out depth)",
+            switch="tsdevice --material-step; bench_chain(material_step=) (tsdevice only); "
+                   "Settings.material_step_mm"),
+        Approximation(
+            "ts_eloss_dtype", "TS stage energy-loss sampling precision in a float64 chain: the chain's dtype "
+            "(default, chain), or float32 for the sampler's draws, its mean loss and its Gauss, Gamma and Urban "
+            "branches, with the ionisation sum, the transport and the DS stage kept in float64 (level float32); a "
+            "float32 chain samples in float32 at both levels",
+            levels=("chain", "float32"), default="chain", sets={"float32": {"eloss_dtype": "float32"}},
+            fast="float32", fidelity="chain", alternative=NONE,
+            stock="Geant4 samples the ionisation fluctuations in double precision; the chain level of a float64 "
+                  "chain is the closer model",
+            switch="tsdevice --eloss-dtype (or TSDEV_ELOSS_DTYPE); bench_chain(eloss_dtype=) (tsdevice only; the "
+                   "bench refuses TSDEV_ELOSS_DTYPE); make_ts_chunk(eloss_dtype=)"),
+        Approximation(
+            "ds_long_step", "DS stage step length in vacuum: up to 20 mm where no foil plane, the IPA wall, the TSdA "
+            "and OPA regions or an exit surface lies within one step of the start (so none is stepped over), capped at "
+            "0.25 rad of gyration and at the flight left before the sampled decay, in beamfastsim run/point (B3) on a "
+            "CPU device, the DS step everywhere otherwise (default, platform; the W1 chain's DS stage and the cesob, "
+            "edepana and centuple beam stages keep the DS step at this level), the DS step (short) or the long vacuum "
+            "step (long) where set",
+            levels=("platform", "short", "long"), default="platform",
+            sets={"short": {"ds_long": 0.0}, "long": {"ds_long": 20.0}}, fast="long", fidelity="short",
+            alternative=NONE,
+            stock="Geant4 steps the DS vacuum by its own field-propagation limits; both levels are the fastsim's RK4, "
+                  "the long level with up to 4x longer chords in vacuum only. On stock DS-entrance muons the long "
+                  "step passes every declared check against the short one in both dtypes (stop fraction, foil "
+                  "profile, stop radius, time quantiles, upstream losses), alone and with the 10 mm DS step",
+            switch="tsdevice --ds-long; bench_chain(ds_long=) (tsdevice and tslib); beamfastsim run/point --ds-long; "
+                   "transport.Params.ds_long, ds_long_turn, transport.b3_ds_long"),
+        Approximation(
+            "ts_transport_library", "TS stage, TS entrance to the DS entrance plane: the condensed device transport "
+            "(default), or drawn from a transfer library of its training transports (beamfastsim.tslib: nearest "
+            "donors in cos(theta), entrance x, y, u_x, u_y and |p| within the query's fine cell (species, |p| bin and "
+            "equal-population bins of x, y, u_x, u_y; its species and |p| bin when sparse), among at most a capped "
+            "window of candidates centred on its cos(theta), no azimuth fold; "
+            "the donor's |p| change, its transit scaled by the entrance speed ratio, its exit sin(theta) scaled by the "
+            "query's over the donor's at the entrance, its exit position; a fresh muon lifetime at the DS entrance); "
+            "the DS stage unchanged. No library is shipped yet: the level takes the library file in TSLIB_PATH",
+            levels=("transport", "library"), default="transport", sets={"library": {"ts_library": "TSLIB_PATH"}},
+            fidelity="transport", alternative=NONE,
+            stock="Geant4 transport through the TS; the condensed transport is the closer model (the library is "
+                  "built from it)",
+            switch="bench entry tslib:bench_chain with --prepare tslib:bench_prepare (library from TSLIB_PATH); "
+                   "tslib.run_chain_library (not the tsdevice CLI or bench entry)"),
     ),
     fixed={
         "pion_nuclear_interactions": "not modelled: pions reaching the DS are counted, not transported",

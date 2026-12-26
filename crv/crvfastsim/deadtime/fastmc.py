@@ -314,6 +314,16 @@ def _concat(outs):
     return C, {k: (np.concatenate(v) if v else np.zeros(0)) for k, v in P.items()}
 
 
+def pulse_summary(acc, P):
+    """Accumulate a pulse table's count and the sums of its PE and times (and their squares) into acc: the reco pulse
+    PE mean, pulses per microbunch and time mean of a route, for comparing routes on the same microbunches."""
+    pe, t = np.asarray(P["pe"], float), np.asarray(P["time"], float)
+    for k, v in (("pulses", len(pe)), ("pulse_pe_sum", pe.sum()), ("pulse_pe_sq", (pe * pe).sum()),
+                 ("pulse_time_sum", t.sum()), ("pulse_time_sq", (t * t).sum())):
+        acc[k] = acc.get(k, 0) + (int(v) if k == "pulses" else float(v))
+    return acc
+
+
 def coinc_table(outs, geom):
     C, P = _concat(outs)
     ncl = len(C["cl_event"])
@@ -396,6 +406,17 @@ SWAP_COVERAGE_MIN = 0.98   # every swapped module's volume inside stock scintill
                            # dropped as in a segment gap, a property of the design, not a missing transport
 
 
+def _design_response(text):
+    """designmc.DesignResponse from --design-response JSON (per-sector calibrations as tuples of pairs)."""
+    from . import designmc as DM
+    fields = json.loads(text)
+    for k in ("sector_pe_scale", "sector_t_offset"):
+        if k in fields:
+            v = fields[k]
+            fields[k] = tuple((str(n), float(x)) for n, x in (v.items() if isinstance(v, dict) else v))
+    return DM.DesignResponse(**fields)
+
+
 def _design_setup(a, spec=None, ctx=None):
     """(design geometry, fom.Context, OpticsConfig, DesignResponse, extra) of a design spec ("nominal", a JSON path
     or string of module.Design fields, or {"swap": ...}: _swap_setup; default --design) on the run configuration's
@@ -422,7 +443,7 @@ def _design_setup(a, spec=None, ctx=None):
                            native_lookup_dir=a.native_lookup_dir)
     dg = M.build(design, ctx.counters, {n: s.yield_per_mev for n, s in ctx.sectors.items()})
     optics = O.OpticsConfig(photon_yield_scale=rc.photon_yield_scale, table_mode=a.table_mode)
-    return dg, ctx, optics, DM.DesignResponse(**json.loads(a.design_response)), {}
+    return dg, ctx, optics, _design_response(a.design_response), {}
 
 
 def _swap_setup(a, sp, ctx=None):
@@ -458,7 +479,7 @@ def _swap_setup(a, sp, ctx=None):
                  swap=dict(sp, mixed=mixed, n_swapped=len(mods),
                            replacements=[r.as_dict() for r in reps], searches=len(searches)),
                  volume_inside=DM.swap_volume_inside(sw, dg0))
-    return sw.dg, sctx, optics, DM.DesignResponse(**json.loads(a.design_response)), extra
+    return sw.dg, sctx, optics, _design_response(a.design_response), extra
 
 
 def _design_setups(a):

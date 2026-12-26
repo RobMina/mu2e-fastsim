@@ -9,9 +9,9 @@ truth, stock, photon_csv, tracker_conditions, batch_events, max_selected_rows, d
 occupancy_geometry, out, and optionally seeds, device_kernel, device_output, device_platform, device_pipeline,
 device_pipeline_writers, and `reuse_table` / `reuse_table_shifts` for a saved donor-frame reuse table:
 `mixing.device_reuse_table`; with a capacity file that has a premix block, `premix_table` / `premix_table_shifts` /
-`premix_seed` for a saved premixed background pool: `mixing.device_premix_table`; `premix_census: true` writes the
-census of primary-touched straws and FEBs per signal frame, `premix_census.npz` and `.json` in `out`, when the
-backend is made: `mixing.device_premix.census`).
+`premix_seed` for a saved premixed background pool and `premix_library` for a saved signal library (premix signal
+"library"): `mixing.device_premix_table`; `premix_census: true` writes the census of primary-touched straws and FEBs
+per signal frame, `premix_census.npz` and `.json` in `out`, when the backend is made: `mixing.device_premix.census`).
 
 Output is pipelined by default (`device_pipeline`, as `stream_benchmark --device-pipeline`): batch k is downloaded and
 written on one worker thread while batch k + 1 runs on the device. The outputs are those of the serial loop;

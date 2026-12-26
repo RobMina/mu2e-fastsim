@@ -14,7 +14,7 @@ Output rows follow the CrvStep-table columns (tables.py) so v1compare reads them
 import numpy as np
 import pandas as pd
 
-from mu2efastsim import eloss, materials
+from mu2efastsim import eloss, materials, muon_corrections as MUC
 from mu2efastsim import world as world_mod
 from mu2efastsim import transport as core_tr
 from mu2efastsim.transport import msc_to_plane, slab_loss  # noqa: F401  (shared pieces; re-exported)
@@ -76,7 +76,31 @@ def world_loss(rng, o, d, p, world, edges=None):
     """Material between o and the MSC plane (mu2efastsim.transport.world_loss with the CRV bands BAND_EDGES_Y by default):
     (|p| at the plane, total x/X0, survived?, x/X0 per height band, path distance from each band's centre to the plane).
     A banded_world draws its materials in the piece list's order (mat_order), so both give the same steps for a seed."""
-    return core_tr.world_loss(rng, o, d, p, world, BAND_EDGES_Y if edges is None else edges)
+    return core_tr.world_loss(rng, o, d, p, world, BAND_EDGES_Y if edges is None else edges, **_world_kw())
+
+
+def _world_kw():
+    """world_loss keywords: none with the muon dE/dx corrections off (the call as before), else corrections=True."""
+    if not MUC.flag():
+        return {}
+    MUC.require(core_tr.world_loss, "the CRV world above the MSC plane")
+    return {"corrections": True}
+
+
+def _slab(rng, mat, p, length, on):
+    """slab_loss with the muon dE/dx corrections (charge-blind) when on; off, the call as before."""
+    if not on:
+        return slab_loss(rng, mat, p, length)
+    MUC.require(core_tr.slab_loss, "the CRV world slabs")
+    return slab_loss(rng, mat, p, length, corrections=True)
+
+
+def _range(mat, p, length, g, on):
+    """The absorber range-table loss (transport.range_loss) with the corrected range table when on."""
+    if not on:
+        return _range_loss(mat, p, length) if g is None else _range_loss(mat, p, length, g)
+    MUC.require(core_tr.range_loss, "the CRV absorber range-out")
+    return _range_loss(mat, p, length, g, corrections=True)
 
 
 def all_primary_muons(gen):
@@ -183,7 +207,8 @@ def scattered_crossings(rng, o, d, p_base, x_above, geom, below, cut, max_iter=1
     pos, dirn = np.array(o, float), np.array(d, float)
     carried, dist, xcum = np.zeros(n), np.zeros(n), np.array(x_above, float)
     last = np.full(n, -1, np.int64)
-    dedx_air = eloss.dedx_restricted(materials.AIR, np.maximum(p_base, 1.0), 1e9)
+    on = MUC.flag()   # muon dE/dx corrections (charge-blind)
+    dedx_air = eloss.dedx_restricted(materials.AIR, np.maximum(p_base, 1.0), 1e9, **MUC.kw(on))
     x0_poly = eloss.radiation_length_mm(materials.POLYSTYRENE)
     mats = {m: materials.BY_NAME.get(m, materials.CONCRETE_MARS) for m in below.mats}
     x0 = {m: eloss.radiation_length_mm(mat) for m, mat in mats.items()}
@@ -210,7 +235,7 @@ def scattered_crossings(rng, o, d, p_base, x_above, geom, below, cut, max_iter=1
             ok = pa > 1.0
             live[hit[~ok]] = False
             hit, pa = hit[ok], pa[ok]
-            carried[a[hit]] += slab_loss(rng, mats[m], pa, ln[hit])
+            carried[a[hit]] += _slab(rng, mats[m], pa, ln[hit], on)
             xg += ln / x0[m]
             s1 += m1 / x0[m]
             s2 += m2 / x0[m]
@@ -242,12 +267,12 @@ def scattered_crossings(rng, o, d, p_base, x_above, geom, below, cut, max_iter=1
         p_here = core_tr._p_after(p_base[a], dedx_air[a] * dist[a] + carried[a])
         ok = p_here > 1.0
         a, bar, entry, path, p_here = a[ok], bar[ok], entry[ok], path[ok], p_here[ok]
-        loss = eloss.sample_loss(rng, materials.POLYSTYRENE, p_here, path, cut[bar])
+        loss = eloss.sample_loss(rng, materials.POLYSTYRENE, p_here, path, cut[bar], **MUC.kw(on))
         tkin = np.sqrt(p_here ** 2 + eloss.MMU ** 2) - eloss.MMU
         stops = loss >= tkin
         loss[stops] = tkin[stops]
         path[stops] = np.minimum(path[stops], tkin[stops] / eloss.dedx_restricted(materials.POLYSTYRENE,
-                                                                                  p_here[stops], 1e9))
+                                                                                  p_here[stops], 1e9, **MUC.kw(on)))
         rows.append((a, bar, entry, dirn[a].copy(), p_here, path.copy(), loss, dist[a].copy()))
         carried[a] += loss
         go = ~stops
@@ -278,7 +303,7 @@ SUBSTEP_FRACTION = 0.1   # mean loss over the bar above this fraction of the kin
 SUBSTEP_N = 10
 # CSDA range table, range straggling and the range-out loss: hep-simkernels transport (generic since 2026-12)
 from mu2efastsim.transport import (RANGE_NEAR, RANGE_STRAGGLE, _RANGE_TABLES,  # noqa: E402,F401
-                                   range_loss as _range_loss)
+                                   range_loss as _range_loss, range_table)
 
 
 def _delta_energy(rng, p, length, cut):
@@ -286,7 +311,7 @@ def _delta_energy(rng, p, length, cut):
     out = np.zeros(len(p))
     for c in np.unique(cut):
         m = np.flatnonzero(cut == c)
-        di, dT = eloss.sample_deltas(rng, materials.POLYSTYRENE, p[m], length[m], c)
+        di, dT = eloss.sample_deltas(rng, materials.POLYSTYRENE, p[m], length[m], c, **MUC.kw())
         out[m] = np.bincount(di, weights=dT, minlength=len(m))
     return out
 
@@ -356,7 +381,7 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
         tail = None
         if stage == "C" and (msc_tail or sliced_msc):
             res = core_tr.world_loss(rng, o[down], d[down], p0[down], world, edges, return_band_p=True,
-                                     return_tail=msc_tail)
+                                     return_tail=msc_tail, **_world_kw())
             p_plane, xx0, alive_w, bxx0, bh, bp = res[:6]
             tail = dict(band_p=bp if sliced_msc else None, band_chic2=res[6] if msc_tail else None,
                         band_thn=res[7] if msc_tail else None, tail_k=tail_k)
@@ -413,12 +438,13 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
         it, bar, t_in, t_out, path = it[order], bar[order], t_in[order], t_out[order], path[order]
         # air loss to each bar entry (Bethe mean; air thickness ~13 m, fluctuations negligible), CRV losses accumulated
         air = materials.AIR
+        on = MUC.flag()   # muon dE/dx corrections (charge-blind)
         p_base = p_plane[it] if stage == "C" else p0[it]
         air_energy = np.zeros_like(path)
         if stage == "C":
-            air_energy = eloss.dedx_restricted(air, p_base, 1e9) * t_in
+            air_energy = eloss.dedx_restricted(air, p_base, 1e9, **MUC.kw(on)) * t_in
         elif air_loss:
-            air_energy = eloss.dedx_restricted(air, p_base, 1e9) * (t_in + t_off[it])
+            air_energy = eloss.dedx_restricted(air, p_base, 1e9, **MUC.kw(on)) * (t_in + t_off[it])
         pin = core_tr._p_after(p_base, air_energy)
         if bar_cut is not None:
             cut = np.asarray(bar_cut, float)[bar]
@@ -471,7 +497,7 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
                     pa = core_tr._p_after(p_base[q], air_energy[q] + carried[it[q]])
                     live = pa > 1.0
                     q, pa = q[live], pa[live]
-                    dE = slab_loss(rng, materials.BY_NAME.get(m, materials.CONCRETE_MARS), pa, c[hit][live])
+                    dE = _slab(rng, materials.BY_NAME.get(m, materials.CONCRETE_MARS), pa, c[hit][live], on)
                     carried[it[q]] += dE
             if ab_len is not None:   # loss in the absorber sheets before this bar (mean dE/dx at the current |p|)
                 pa = core_tr._p_after(p_base[s], air_energy[s] + carried[it[s]])
@@ -479,12 +505,12 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
                 dl = np.zeros(len(s))
                 if hit.any():
                     if absorber_straggling:   # Urban fluctuations of the full loss (large cut: deltas leave the sheet's muon)
-                        dl[hit] = eloss.sample_loss(rng, amat, pa[hit], ab_len[s][hit], 1e9)
+                        dl[hit] = eloss.sample_loss(rng, amat, pa[hit], ab_len[s][hit], 1e9, **MUC.kw(on))
                     else:
-                        dl[hit] = eloss.dedx_restricted(amat, pa[hit], 1e9) * ab_len[s][hit]
+                        dl[hit] = eloss.dedx_restricted(amat, pa[hit], 1e9, **MUC.kw(on)) * ab_len[s][hit]
                     if range_out:   # mean loss from the range table (dE/dx rises along the sheet), same fluctuation
-                        naive = eloss.dedx_restricted(amat, pa[hit], 1e9) * ab_len[s][hit]
-                        rl = _range_loss(amat, pa[hit], ab_len[s][hit])
+                        naive = eloss.dedx_restricted(amat, pa[hit], 1e9, **MUC.kw(on)) * ab_len[s][hit]
+                        rl = _range(amat, pa[hit], ab_len[s][hit], None, on)
                         tin = np.sqrt(pa[hit] ** 2 + eloss.MMU ** 2) - eloss.MMU
                         dl[hit] *= rl / np.maximum(naive, 1e-300)
                         # near the end of the range: straggle the range, so few muons leave with a few MeV
@@ -492,14 +518,14 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
                         if len(near):
                             g = range_rng.standard_normal(len(near))
                             h = np.flatnonzero(hit)[near]
-                            dl[h] = _range_loss(amat, pa[h], ab_len[s][h], g)
+                            dl[h] = _range(amat, pa[h], ab_len[s][h], g, on)
                 carried[it[s]] += dl
             p_here = core_tr._p_after(p_base[s], air_energy[s] + carried[it[s]])
             dead = p_here <= 1.0
             alive[s[dead]] = False
             alive_after[it[s[dead]]] = False
             s, p_here = s[~dead], p_here[~dead]
-            loss[s] = eloss.sample_loss(rng, materials.POLYSTYRENE, p_here, path[s], cut[s])
+            loss[s] = eloss.sample_loss(rng, materials.POLYSTYRENE, p_here, path[s], cut[s], **MUC.kw(on))
             tkin = np.sqrt(p_here ** 2 + eloss.MMU ** 2) - eloss.MMU
             dk = np.zeros(len(s))
             if range_out:
@@ -507,7 +533,8 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
             stops = loss[s] + dk >= tkin
             sub_stop = np.zeros(len(s), bool)
             if range_out:   # near the end of the range: the bar's loss in sub-steps at the running momentum
-                near = np.flatnonzero(eloss.dedx_restricted(materials.POLYSTYRENE, p_here, 1e9) * path[s]
+                near = np.flatnonzero(eloss.dedx_restricted(materials.POLYSTYRENE, p_here, 1e9, **MUC.kw(on))
+                                      * path[s]
                                       > SUBSTEP_FRACTION * tkin)
                 if len(near):
                     q = s[near]
@@ -520,7 +547,7 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
                         if not len(go):
                             break
                         pc = np.maximum(core_tr._p_after(p_here[near][go], tot[go]), 1.0)
-                        dl = eloss.sample_loss(sub_rng, materials.POLYSTYRENE, pc, ds[go], cut[q][go])
+                        dl = eloss.sample_loss(sub_rng, materials.POLYSTYRENE, pc, ds[go], cut[q][go], **MUC.kw(on))
                         kd = dl.copy()
                         kd += _delta_energy(delta_rng, pc, ds[go], cut[q][go])
                         rest = tkin[near][go] - tot[go]
@@ -541,7 +568,8 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
                 share = loss[k] / np.maximum(loss[k] + dk[w], 1e-300)   # deposited share; the rest leaves as deltas
                 dk[w] = tkin[w] * (1 - share)
                 loss[k] = tkin[w] * share
-                path[k] = np.minimum(path[k], tkin[w] / eloss.dedx_restricted(materials.POLYSTYRENE, p_here[w], 1e9))
+                path[k] = np.minimum(path[k], tkin[w] / eloss.dedx_restricted(materials.POLYSTYRENE, p_here[w], 1e9,
+                                                                              **MUC.kw(on)))
                 alive_after[it[s[stops]]] = False
             pin[s] = p_here
             klost[s] = dk

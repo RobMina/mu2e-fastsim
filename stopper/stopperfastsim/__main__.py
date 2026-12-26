@@ -1,0 +1,436 @@
+"""python -m stopperfastsim: W11 (cosmic-muon stopper) command line.
+
+  stops     S0-S2 for a stopper spec: CRY events -> stop points -> decay or capture; writes the stops table
+            (parquet) and a JSON summary (counts, stops per day by material, role and charge, live time, timings).
+  multi     S0-S2 for several stoppers on one CRY sample (a JSON plan of stacks); per stack the stops table, a JSON
+            summary and, with --record, every muon entering the stack and its path in each box (for the stop tag).
+  tagged    merge the recorded stops of one stack over the jobs of a `multi --record` run, with the stop tag (S6)
+            applied per job; writes the tagged stops (parquet) and a JSON summary (jobs, events, live time, stops).
+  golden    S2-S7 at the tagged stops of `tagged`: decays thrown again at each stop ("each") or at stops drawn from
+            one charge ("gun"), then the electron through the stopper, tracker and calorimeter, the reconstruction and
+            the golden selection (chain.py); one parquet row per decay and a JSON summary (counts, stage timings).
+  geometry  print a stopper spec's size, layers, box count and masses.
+
+The stopper is a JSON spec (--spec; format in geometry.stack_from_spec). Its optional "gap_mm" is the distance from
+its downstream face to the first straw plane, and its optional "pose" gives the tilt and yaw; --gap, --tilt and --yaw
+override them (the CLI places the centre itself: --x, --y and the gap).
+
+The GDML is the extracted v04 world (--gdml, or $M2FS_DATA/crv_fastsim/geometry/mu2e_extracted_v04.gdml).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import numpy as np
+
+from . import geometry as G
+
+def _gap(a, spec):
+    gap = a.gap if a.gap is not None else spec.get("gap_mm")
+    if gap is None:
+        raise SystemExit("give --gap or a \"gap_mm\" in the spec")
+    if float(gap) < 0:
+        raise SystemExit(f"gap {gap} mm < 0 would put the stopper inside the tracker")
+    return float(gap)
+
+
+def _pose(a, spec):
+    """Tilt and yaw: --tilt / --yaw, else the spec's pose, else upright (90 deg) and no yaw."""
+    sp = spec.get("pose", {})
+    tilt = a.tilt if a.tilt is not None else float(sp.get("tilt_deg", G.Pose().tilt_deg))
+    yaw = a.yaw if a.yaw is not None else float(sp.get("yaw_deg", G.Pose().yaw_deg))
+    return G.Pose(tilt_deg=tilt, yaw_deg=yaw)
+
+
+def stack_for(spec, gap, pose, y, x, geom):
+    from trkfastsim import crossings
+    s = G.stack_from_spec(spec, pose)
+    z_face = float(crossings.panel_boxes(geom)[0][:, 2].min())
+    return G.in_front_of(s, z_face, gap, y=y, x=x), z_face
+
+
+def _gdml(a):
+    if a.gdml:
+        return a.gdml
+    from trkfastsim.sim import run as trk_run
+    return trk_run.default_gdml()
+
+
+def summarise(stops, counts):
+    live = counts["live_seconds"]
+    per_day = 86400.0 / live if live > 0 else float("nan")
+    out = dict(counts)
+    out["stops_per_day"] = len(stops) * per_day
+    if len(stops):
+        for col in ("material", "role", "charge"):
+            out[f"per_day_by_{col}"] = {str(k): float(v) * per_day for k, v in stops.groupby(col).size().items()}
+        e = stops.e_pdg.to_numpy() != 0
+        out["decay_electrons_per_stop"] = float(e.mean())
+        out["mu_plus_fraction"] = float((stops.charge.to_numpy() > 0).mean())
+    return out
+
+
+class _Totals:
+    """Sum of run_batch counts over batches (timings summed per stage)."""
+
+    def __init__(self):
+        self.total = None
+
+    def add(self, c):
+        if self.total is None:
+            self.total = {k: v for k, v in c.items() if k != "seconds"}
+            self.total["seconds"] = dict(c["seconds"])
+            return
+        for k, v in c.items():
+            if k == "seconds":
+                for kk, vv in v.items():
+                    self.total["seconds"][kk] = self.total["seconds"].get(kk, 0.0) + vv
+            else:
+                self.total[k] += v
+
+
+def cmd_stops(a):
+    import pandas as pd
+    from trkfastsim import geometry as tg
+    from trkfastsim.sim import steps as trk_steps
+    from . import stops as S
+    if a.pad is None:
+        a.pad = S.PAD_MM
+    gdml = _gdml(a)
+    geom = tg.from_gdml(gdml)
+    spec = G.load_spec(a.spec)
+    gap = _gap(a, spec)
+    pose = _pose(a, spec)
+    stack, z_face = stack_for(spec, gap, pose, a.y, a.x, geom)
+    world = trk_steps.load_world(gdml, geom)
+    sw = S.StopperWorld(stack)
+    rng = np.random.default_rng([int(a.seed), 7])
+    tables, tot = [], _Totals()
+    t_start = time.perf_counter()
+    with S.cosmic_source(gdml, a.seed, a.min_ke, gen=a.gen) as src:
+        done = 0
+        while done < a.events:
+            n = min(a.batch, a.events - done)
+            st, c = S.run_batch(src, stack, geom, world, rng, n, sw=sw, first_event=done + 1, step_mm=a.step,
+                                pad=a.pad)
+            if len(st):
+                tables.append(st)
+            tot.add(c)
+            done += n
+            print(f"# {done:,} events, {sum(len(t) for t in tables):,} stops, {tot.total['live_seconds']:.1f} s live, "
+                  f"{time.perf_counter() - t_start:.0f} s wall", flush=True)
+    total = tot.total
+    stops = pd.concat(tables, ignore_index=True) if tables else pd.DataFrame()
+    summary = summarise(stops, total)
+    summary.update(spec=spec.get("name", ""), gap_mm=gap, tilt_deg=pose.tilt_deg,
+                   yaw_deg=pose.yaw_deg, y_mm=a.y, x_mm=a.x, z_first_straw_plane_mm=z_face, centre_mm=list(stack.pose.centre),
+                   generator=a.gen, min_ke_mev=a.min_ke, step_mm=a.step, pad_mm=a.pad, seed=a.seed, wall_seconds=time.perf_counter() - t_start,
+                   s1_muons_per_second=total["preselected"] / max(total["seconds"]["s1"], 1e-9))
+    if a.stops_out:                                   # written even when empty, for the steps that read it
+        stops.to_parquet(a.stops_out)
+    with open(a.out, "w") as f:
+        json.dump(summary, f, indent=1, default=float)
+    print(json.dumps({k: summary[k] for k in ("events", "live_seconds", "stops_per_day", "stopped_air", "wall_seconds")
+                      if k in summary}, default=float))
+
+
+def load_plan(path):
+    """A multi-stack plan: {"stacks": [{"name": str, "spec": path (relative to the plan's folder), "gap_mm": mm,
+    "tilt_deg": deg, "yaw_deg": deg, "x_mm": mm, "y_mm": mm}, ...]}. gap, tilt and yaw default to the spec's (as for
+    `stops`); x_mm and y_mm to the detector axis (-3904, 0). Names must be unique (they name the output files)."""
+    with open(path) as f:
+        plan = json.load(f)
+    base = os.path.dirname(os.path.abspath(path))
+    out = []
+    for e in plan["stacks"]:
+        spec = G.load_spec(e["spec"] if os.path.isabs(e["spec"]) else os.path.join(base, e["spec"]))
+        ns = argparse.Namespace(gap=e.get("gap_mm"), tilt=e.get("tilt_deg"), yaw=e.get("yaw_deg"))
+        out.append({"name": str(e["name"]), "spec": spec, "gap": _gap(ns, spec), "pose": _pose(ns, spec),
+                    "x": float(e.get("x_mm", -3904.0)), "y": float(e.get("y_mm", 0.0))})
+    names = [e["name"] for e in out]
+    if len(set(names)) != len(names) or not names:
+        raise SystemExit(f"plan needs at least one stack and unique names: {names}")
+    return out
+
+
+def cmd_multi(a):
+    import pandas as pd
+    from trkfastsim import geometry as tg
+    from trkfastsim.sim import steps as trk_steps
+    from . import stops as S
+    if a.pad is None:
+        a.pad = S.PAD_MM
+    gdml = _gdml(a)
+    geom = tg.from_gdml(gdml)
+    plan = load_plan(a.plan)
+    stacks, faces = zip(*(stack_for(e["spec"], e["gap"], e["pose"], e["y"], e["x"], geom) for e in plan))
+    sws = [S.StopperWorld(s) for s in stacks]
+    world = trk_steps.load_world(gdml, geom)
+    rng = np.random.default_rng([int(a.seed), 11])
+    os.makedirs(a.outdir, exist_ok=True)
+    keep = [{"stops": [], "entered": [], "crossings": []} for _ in plan]
+    tots = [_Totals() for _ in plan]
+    t_start = time.perf_counter()
+    with S.cosmic_source(gdml, a.seed, a.min_ke, gen=a.gen) as src:
+        done = 0
+        while done < a.events:
+            n = min(a.batch, a.events - done)
+            res = S.run_batch_multi(src, list(stacks), geom, world, rng, n, sws=sws, first_event=done + 1,
+                                    subrun=a.subrun, record=a.record, step_mm=a.step, pad=a.pad)
+            for k, r in enumerate(res):
+                for name, tab in zip(("stops", "entered", "crossings"), (r[0],) + tuple(r[2:])):
+                    if len(tab):
+                        keep[k][name].append(tab)
+                tots[k].add(r[1])
+            done += n
+            print(f"# {done:,} events, stops " + ", ".join(f"{e['name']} {sum(len(t) for t in kk['stops']):,}"
+                                                         for e, kk in zip(plan, keep))
+                  + f", {tots[0].total['live_seconds']:.1f} s live, {time.perf_counter() - t_start:.0f} s wall",
+                  flush=True)
+    wall = time.perf_counter() - t_start
+    for e, stack, z_face, kk, tot in zip(plan, stacks, faces, keep, tots):
+        tabs = {name: (pd.concat(v, ignore_index=True) if v else pd.DataFrame()) for name, v in kk.items()}
+        summary = summarise(tabs["stops"], tot.total)
+        summary.update(name=e["name"], spec=e["spec"].get("name", ""), gap_mm=e["gap"], tilt_deg=e["pose"].tilt_deg,
+                       yaw_deg=e["pose"].yaw_deg, y_mm=e["y"], x_mm=e["x"], z_first_straw_plane_mm=z_face,
+                       centre_mm=list(stack.pose.centre), generator=a.gen, min_ke_mev=a.min_ke, step_mm=a.step, pad_mm=a.pad,
+                       seed=a.seed, subrun=a.subrun, stacks_in_run=len(plan),
+                       wall_seconds=wall)
+        for name, tab in tabs.items():
+            if len(tab):
+                tab.to_parquet(os.path.join(a.outdir, f"{e['name']}_{name}.parquet"))
+        with open(os.path.join(a.outdir, f"{e['name']}.json"), "w") as f:
+            json.dump(summary, f, indent=1, default=float)
+    print(json.dumps({"events": a.events, "live_seconds": tots[0].total["live_seconds"], "wall_seconds": wall,
+                      "stops_per_day": {e["name"]: summarise(pd.concat(kk["stops"]) if kk["stops"] else pd.DataFrame(),
+                                                             t.total)["stops_per_day"]
+                                        for e, kk, t in zip(plan, keep, tots)}}, default=float))
+
+
+def _tag_rule(a, spec):
+    from . import tag as T
+    if a.tag_rule:
+        with open(a.tag_rule) as f:
+            r = json.load(f)
+        veto = r.get("veto", "lowest")
+        return T.TagRule(roles=tuple(r["roles"]), threshold_mev=float(r["threshold_mev"]),
+                         min_hits=int(r.get("min_hits", 2)), window_ns=float(r.get("window_ns", 20.0)),
+                         veto=tuple(veto) if isinstance(veto, list) else veto,
+                         bar_width_mm=None if r.get("bar_width_mm") is None else float(r["bar_width_mm"]))
+    if "tag" not in spec:
+        raise SystemExit("the spec has no \"tag\" block: give --tag-rule")
+    return T.rule_from_spec(spec)
+
+
+def cmd_tagged(a):
+    import glob
+    import pandas as pd
+    from . import stops as S
+    from . import tag as T
+    e = {x["name"]: x for x in load_plan(a.plan)}.get(a.name)
+    if e is None:
+        raise SystemExit(f"no stack {a.name!r} in {a.plan}")
+    sw = S.StopperWorld(G.stack_from_spec(e["spec"], e["pose"]))     # tag heights: placing the stack only translates
+    rule = _tag_rule(a, e["spec"])
+    out, jobs, events, live = [], 0, 0, 0.0
+    for j in sorted(glob.glob(os.path.join(a.root, "j*"))):
+        f = {k: os.path.join(j, f"{a.name}_{k}.parquet") for k in ("stops", "entered", "crossings")}
+        js = os.path.join(j, f"{a.name}.json")
+        if not os.path.exists(js):
+            continue
+        with open(js) as fh:
+            summ = json.load(fh)
+        jobs += 1
+        events += int(summ["events"])
+        live += float(summ["live_seconds"])
+        if not os.path.exists(f["stops"]):
+            continue
+        if not os.path.exists(f["entered"]):
+            raise SystemExit(f"{j}: stops but no {a.name}_entered.parquet: the multi run needs --record")
+        st, en = pd.read_parquet(f["stops"]), pd.read_parquet(f["entered"])
+        cr = pd.read_parquet(f["crossings"]) if os.path.exists(f["crossings"]) else pd.DataFrame()
+        out.append(T.tag_stops(st, T.tag(sw, rule, en, cr)))
+    if not jobs:
+        raise SystemExit(f"no {a.name}.json under {a.root}/j*")
+    stops = pd.concat(out, ignore_index=True) if out else pd.DataFrame()
+    from mu2efastsim.tables import KEY
+    if len(stops) and stops.duplicated(KEY + ["mukey"]).any():
+        raise SystemExit("duplicate (run, subrun, event, mukey) across jobs: give each job its own subrun")
+    stops.to_parquet(a.out)
+    per_day = 86400.0 / live if live > 0 else float("nan")
+    n_tag = int(stops["tagged"].eq(True).sum()) if len(stops) else 0
+    summary = dict(name=a.name, root=os.path.abspath(a.root), jobs=jobs, events=events, live_seconds=live,
+                   stops=len(stops), tagged=n_tag, stops_per_day=len(stops) * per_day, tagged_per_day=n_tag * per_day,
+                   tag_rule=dict(roles=list(rule.roles), threshold_mev=rule.threshold_mev, min_hits=rule.min_hits,
+                                 window_ns=rule.window_ns,
+                                 veto=list(rule.veto) if isinstance(rule.veto, tuple) else rule.veto,
+                                 bar_width_mm=rule.bar_width_mm))
+    with open(a.summary, "w") as fh:
+        json.dump(summary, fh, indent=1, default=float)
+    print(json.dumps({k: summary[k] for k in ("jobs", "live_seconds", "stops", "tagged", "stops_per_day")},
+                     default=float))
+
+
+def cmd_golden(a):
+    import pandas as pd
+    from trkfastsim import geometry as tg
+    from . import chain as CH
+    env_dt = os.environ.get("HEPSIMK_DEVICE_FLOAT")
+    if env_dt and env_dt != a.dtype:
+        raise SystemExit(f"--dtype {a.dtype} but HEPSIMK_DEVICE_FLOAT={env_dt}: run both stages in one dtype")
+    if (a.calo_library is None) != (a.calo_inputs is None):
+        raise SystemExit("give both --calo-library and --calo-inputs, or neither (no calo: golden is NA)")
+    t_start = time.perf_counter()
+    gdml = _gdml(a)
+    geom = tg.from_gdml(gdml)
+    e = {x["name"]: x for x in load_plan(a.plan)}.get(a.name)
+    if e is None:
+        raise SystemExit(f"no stack {a.name!r} in {a.plan}")
+    stack, _ = stack_for(e["spec"], e["gap"], e["pose"], e["y"], e["x"], geom)
+    ch = CH.Chain(stack, geom, *_tracker_conditions(a), *_calo(a), interior=_interior(a, gdml, geom))
+    t_setup = time.perf_counter() - t_start
+    stops = pd.read_parquet(a.stops)
+    rng = np.random.default_rng([int(a.seed), int(a.chunk), int(a.first), 13])      # jobs split by --first differ
+    picks = CH.sample_stops(stops, a.mode, rng, n=a.decays, charge=a.charge, chunk=a.chunk, first=a.first)
+    import jax
+    key = jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(int(a.seed)), int(a.chunk)), int(a.first))
+    rows, tot = CH.run_decays(ch, picks, rng, key, batch=a.batch)
+    rows.to_parquet(a.out)
+    summary = dict(name=a.name, mode=a.mode, charge=a.charge, decays=len(picks), first=a.first, chunk=a.chunk,
+                   seed=a.seed, dtype=a.dtype, stops=os.path.abspath(a.stops), stops_rows=len(stops),
+                   window_ns=list(ch.window), gun_window_ns=list(ch.gun_window), offset_ns=ch.offset,
+                   interior=not a.no_interior, calo=a.calo_library is not None,
+                   counts=tot["counts"], seconds=dict(tot["seconds"], setup=t_setup),
+                   wall_seconds=time.perf_counter() - t_start)
+    with open(a.summary, "w") as fh:
+        json.dump(summary, fh, indent=1, default=float)
+    print(json.dumps({k: summary[k] for k in ("name", "mode", "decays", "wall_seconds")} | summary["counts"],
+                     default=float))
+
+
+def _tracker_conditions(a):
+    from trkfastsim.digi import digicond
+    from trkfastsim.kit.kitpoint import validate_drift
+    from trkfastsim.reco import hitreco
+    from trkfastsim.reco.cli import _drift_table
+    return (digicond.Conditions.load(a.digi_cond), hitreco.load_conditions(a.reco_cond),
+            validate_drift(_drift_table(a.drift_source)))
+
+
+def _calo(a):
+    if a.calo_library is None:
+        return None, None
+    from calofastsim.showers import entrants as EN
+    from calofastsim.w7_arm import response
+    from . import calo_entry as CE
+    library, _ = EN.load(a.calo_library)
+    return CE.disk_geometry(library), CE.make_calo_chain(library, response(a.calo_inputs, a.dtype), dtype=a.dtype)
+
+
+def _interior(a, gdml, geom):
+    if a.no_interior:
+        return None
+    from trkfastsim.sim import steps as trk_steps
+    return trk_steps.TrackerInterior(gdml, geom)
+
+
+def cmd_geometry(a):
+    from mu2efastsim import materials
+    spec = G.load_spec(a.spec)
+    s = G.stack_from_spec(spec, _pose(a, spec))
+    lo, hi, mat, row, lay, role = s.boxes()
+    print(f"{s.name}: {s.rows} rows, pitch {s.row_pitch} mm, thickness {s.thickness:.2f} mm, height {s.height:.1f} mm,"
+          f" length {s.length:.1f} mm, {len(mat)} boxes")
+    for j, l in enumerate(s.layers):
+        print(f"  layer {j}: {l.material:15s} {l.thickness:7.3f} mm  {l.role}")
+    dens = {m: materials.get(m).rho for m in set(mat)}
+    print("  mass [kg]: " + ", ".join(f"{m} {v:.1f}" for m, v in s.material_mass_kg(dens).items()))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="stopperfastsim", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("stops", help="S0-S2: CRY -> stop points -> decay or capture")
+    p.add_argument("--spec", required=True, help="stopper spec (JSON, see geometry.stack_from_spec)")
+    p.add_argument("--gap", type=float, default=None, help="mm from the downstream face to the first straw plane")
+    p.add_argument("--tilt", type=float, default=None, help="deg (default: the spec's pose, else 90 = upright)")
+    p.add_argument("--yaw", type=float, default=None, help="deg (default: the spec's pose, else 0)")
+    p.add_argument("--y", type=float, default=0.0, help="stack centre height [mm, Mu2e frame]")
+    p.add_argument("--x", type=float, default=-3904.0, help="stack centre x [mm, Mu2e frame; default the axis]")
+    p.add_argument("--events", type=int, required=True, help="accepted events (CRY events, or muons with --gen cosmicmu)")
+    p.add_argument("--batch", type=int, default=200_000)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--min-ke", type=float, default=0.0, help="CRY kinetic-energy cut [MeV] (default none)")
+    p.add_argument("--gen", choices=("cry", "cosmicmu"), default="cry",
+                   help="S0 source: cry (default) or cosmicmu (EcoMug single muons; needs --min-ke > 0)")
+    p.add_argument("--step", type=float, default=2.0, help="step in the stopper [mm]")
+    p.add_argument("--pad", type=float, default=None,
+                   help="pre-selection pad around the stopper [mm] (default stops.PAD_MM)")
+    p.add_argument("--gdml")
+    p.add_argument("--out", required=True, help="JSON summary")
+    p.add_argument("--stops-out", help="parquet stops table")
+    p.set_defaults(fn=cmd_stops)
+    m = sub.add_parser("multi", help="S0-S2 for several stoppers on one CRY sample")
+    m.add_argument("--plan", required=True, help="JSON plan of stacks (see load_plan)")
+    m.add_argument("--events", type=int, required=True, help="accepted events (CRY events, or muons with --gen cosmicmu)")
+    m.add_argument("--batch", type=int, default=200_000)
+    m.add_argument("--seed", type=int, default=1)
+    m.add_argument("--subrun", type=int, default=1, help="CRY subrun (one per job keeps event keys unique)")
+    m.add_argument("--min-ke", type=float, default=0.0, help="CRY kinetic-energy cut [MeV] (default none)")
+    m.add_argument("--gen", choices=("cry", "cosmicmu"), default="cry",
+                   help="S0 source: cry (default) or cosmicmu (EcoMug single muons; needs --min-ke > 0)")
+    m.add_argument("--step", type=float, default=2.0, help="step in the stopper [mm]")
+    m.add_argument("--pad", type=float, default=None,
+                   help="pre-selection pad around each stopper [mm] (default stops.PAD_MM)")
+    m.add_argument("--record", action="store_true", help="also write the entered muons and their box crossings")
+    m.add_argument("--gdml")
+    m.add_argument("--outdir", required=True, help="folder for <name>.json and <name>_{stops,entered,crossings}"
+                                                    ".parquet")
+    m.set_defaults(fn=cmd_multi)
+    t = sub.add_parser("tagged", help="merge one stack's recorded stops over the jobs, with the stop tag (S6)")
+    t.add_argument("--plan", required=True, help="the JSON plan the multi run used")
+    t.add_argument("--name", required=True, help="stack name in the plan")
+    t.add_argument("--root", required=True, help="folder of the multi --record job folders (j*/)")
+    t.add_argument("--tag-rule", help="JSON tag rule (tag.TagRule fields; default: the spec's \"tag\" block)")
+    t.add_argument("--out", required=True, help="tagged stops (parquet)")
+    t.add_argument("--summary", required=True, help="JSON summary")
+    t.set_defaults(fn=cmd_tagged)
+    o = sub.add_parser("golden", help="S2-S7 at the tagged stops: decays thrown again, golden selection")
+    o.add_argument("--plan", required=True, help="the JSON plan the multi run used (places the stack)")
+    o.add_argument("--name", required=True, help="stack name in the plan")
+    o.add_argument("--stops", required=True, help="tagged stops of `tagged` (parquet)")
+    o.add_argument("--mode", choices=("each", "gun"), required=True,
+                   help="each: every stop once (rows --first..); gun: --decays draws of one --charge")
+    o.add_argument("--charge", type=int, choices=(1, -1), help="gun: +1 mu+, -1 mu-")
+    o.add_argument("--decays", type=int, help="gun: draws; each: rows from --first (default all)")
+    o.add_argument("--first", type=int, default=0, help="each: first stops row")
+    o.add_argument("--chunk", type=int, default=1, help="subrun of the thrown events (one per job) and seed stream")
+    o.add_argument("--seed", type=int, default=1)
+    o.add_argument("--batch", type=int, default=5000, help="decays per chain pass")
+    o.add_argument("--digi-cond", required=True, help="off-spill digitiser conditions (digicond npz)")
+    o.add_argument("--reco-cond", required=True, help="reco conditions (JSON)")
+    o.add_argument("--drift-source", required=True, help="drift calibration source (ROOT)")
+    o.add_argument("--calo-library", help="W7 per-entrant library (npz); with --calo-inputs")
+    o.add_argument("--calo-inputs", help="calorimeter conditions folder (w7_arm.response)")
+    o.add_argument("--dtype", choices=("float64", "float32"), default="float64",
+                   help="calo chain dtype; must match HEPSIMK_DEVICE_FLOAT when set")
+    o.add_argument("--no-interior", action="store_true", help="leave the tracker supports out of S3b")
+    o.add_argument("--gdml")
+    o.add_argument("--out", required=True, help="one row per decay (parquet)")
+    o.add_argument("--summary", required=True, help="JSON summary")
+    o.set_defaults(fn=cmd_golden)
+    g = sub.add_parser("geometry", help="print a stopper spec")
+    g.add_argument("--spec", required=True, help="stopper spec (JSON)")
+    g.add_argument("--tilt", type=float, default=None, help="deg (default: the spec's pose, else 90 = upright)")
+    g.add_argument("--yaw", type=float, default=None, help="deg (default: the spec's pose, else 0)")
+    g.set_defaults(fn=cmd_geometry)
+    a = ap.parse_args(argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

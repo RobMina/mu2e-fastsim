@@ -1,11 +1,11 @@
 """W8 (device digis -> trigger decisions): the approximations of the device trigger.
 
-tc_median, mva, strict_float, tc_slots, tc_loops, tc_sums and early_reject have switches (trigger/device/approx.py); the others are listed with their stock alternative, the
+tc_median, mva, strict_float, tc_slots, tc_loops, tc_sums, helix_lstep, early_reject and x64 have switches (trigger/device/approx.py); the others are listed with their stock alternative, the
 stock replay (trigger/replay.py with the fast digis, paired by trigger/hybrid), which runs the stock trigger instead
 of the device one. Read by
 ``python3 -m trigger.device.run decide`` (--approx-preset, --approx, --approximations) and by
 ``python3 -m mu2efastsim.bench trigger.device.bench:step`` (keywords tc_median, mva, strict_float, tc_slots, tc_loops, tc_sums,
-early_reject;
+helix_lstep, early_reject, x64;
 trigger/device/approx.py sets them before the chain compiles); the record goes into the
 decide JSON and the bench report. The device precision (--precision) is not an approximation level here.
 """
@@ -69,6 +69,15 @@ WORKFLOW = Workflow(
             fidelity="stock", alternative=PORT, stock="TimeClusterFinder::clusterMean (the stock level)",
             switch="trigger.device.timecluster.SUMS; bench step(tc_sums=)"),
         Approximation(
+            "helix_lstep", "helices: the phi-z lambda scan of the compact helix fit (the exact-port finders keep "
+            "their own) in steps of fitFZStepLambda (stock) or of twice (x2) or four times (x4) it, half or a quarter "
+            "of the scan rows; the line fit after the scan refines lambda, but the grid is coarser in 1/lambda by the "
+            "step over lambda^2, so small-|lambda| helices are the ones at risk (a best row off the coherence peak, a "
+            "wrong unwrap)",
+            levels=("stock", "x2", "x4"), default="stock", sets={v: {"helix_lstep": v} for v in ("x2", "x4")},
+            fast=None, fidelity="stock", alternative=PORT, stock="the scan in fitFZStepLambda (the stock level)",
+            switch="trigger.device.helix.LSTEP; bench step(helix_lstep=); run decide --approx helix_lstep=x2"),
+        Approximation(
             "early_reject", "events with fewer StrawDigis than a bound get every path false without the chain: off "
             "(stock), exact (the smallest time-cluster MinNHits: no such event has a time cluster, the same "
             "decisions; tpr / apr menus only) or a digi count above it (16 to 128: events that would pass are lost)",
@@ -76,6 +85,15 @@ WORKFLOW = Workflow(
             sets={v: {"early_reject": v} for v in ("exact", "16", "24", "32", "48", "64", "96", "128")},
             fast=None, fidelity="off", alternative=PORT, stock="every event through the trigger paths (off)",
             switch="trigger.device.approx.EARLY_REJECT (bench only); bench step(early_reject=)"),
+        Approximation(
+            "x64", "float64 chain: x64 on in every stage (all) or the chain traced as the float32 chain with the "
+            "response draws as the float64 chain's in 32-bit arithmetic (paths; float64 one-call path only): the "
+            "stages' float results are float32 values and the helix cuts read them, so equal decisions are measured, "
+            "not guaranteed: the same decisions on the development dumps (0 of 975,000) at the float32 chain's rate",
+            levels=("all", "paths"), default="all", sets={"paths": {"x64": "paths"}}, fast=None, fidelity="all",
+            alternative=PORT, stock="the float64 chain with x64 on in every stage (the all level)",
+            switch="trigger.device.approx.X64 (Chain x64=); bench step(x64=) with TRIGGER_DEVICE_X64; "
+                   "run decide --approx x64=paths"),
     ),
     fixed={
         "compact_helix_fit": "compact device helix fit in place of RobustHelixFinder/AgnosticHelixFinder; " + REPLAY,

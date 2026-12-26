@@ -1,5 +1,6 @@
 """Actual-JAX contracts for resident physical CRV kernels and device stage packing."""
 from dataclasses import replace
+import gc
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +29,18 @@ def x64():
         yield
     finally:
         jax.config.update("jax_enable_x64", previous)
+
+
+@pytest.fixture
+def fresh_jax():
+    """Release the compiled programs of the earlier tests (JAX's in-memory caches and this file's jitted methods,
+    which keep their models alive) before a test that compiles many large ones: a mitigation (cause unconfirmed,
+    suspected compile load) for the per-PR tier of this file aborting in one process inside the XLA CPU compiler
+    at these tests on a 4-core, 16 GB node (not on the GitHub runners). The tests' results do not depend on these
+    caches."""
+    _JITTED.clear()
+    jax.clear_caches()
+    gc.collect()
 
 
 @pytest.fixture(scope="module")
@@ -387,9 +400,39 @@ def test_coincidence_cluster_slot_tiers_equal_side_slots(setup):
     c, errors = run(exact.clusters, pulses, timing, exact.assets)
     assert not any(errors.values()), errors
     np.testing.assert_array_equal(np.asarray(c["pe"]), np.asarray(a["pe"]))
-    for bad in ([[2, 6, 8]], [[2, 6, 0, 8]], [[2, 6, 8, 0]], [[2, 6, 8, 8, 1]]):
+    for bad in ([[2, 6, 0]], [[2, 6, 0, 8]], [[2, 6, 8, 0]], [[2, 6, 8, 8, 1]]):
         with pytest.raises(ValueError, match="coinc_tiers"):
             adapter(setup, capacity(coinc_hits=4, coinc_tiers=bad))
+
+
+def test_coincidence_window_tiers_equal_side_slots(setup):
+    """coinc_tiers [events, hits, windows]: the tier rows enumerate their combinations over time windows (find_dense
+    windows), giving the clusters of the per-(side, layer) tiers exactly; clusters(report=True) gives the windows each
+    tier's rows need (coinc_tier_<k>_slots) and no clusters; at that demand the clusters are unchanged."""
+    events = [3, 7, 0, 5, 2, 8]
+    _, timing = inputs(events=len(events))
+    pulses = _pulses_per_event(events)
+    pulses["time"][sum(events[:5]) + 4:sum(events)] += 200.    # event 5: SiPM-1 pulses 200 ns later, a second cluster
+    side = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6], [2, 8]]))
+    win = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8], [2, 8, 8]]))
+    assert win.metadata["coinc_tiers"] == [[2, 6, 8], [2, 8, 8]]
+    reported = lambda model: (lambda p, t, a: model.clusters(p, t, a, report=True))   # noqa: E731
+    a, ea = run(reported(side), pulses, timing, side.assets)
+    b, eb = run(reported(win), pulses, timing, win.assets)
+    assert not any(ea.values()) and not any(eb.values()), (ea, eb)
+    ua, ub = a.pop("usage"), b.pop("usage")
+    assert a.keys() == b.keys() and int(np.asarray(a["mask"]).sum()) > 0
+    for name in a:
+        np.testing.assert_array_equal(np.asarray(a[name]), np.asarray(b[name]), err_msg=name)
+    need = {k: int(np.asarray(ub[k])) for k in ("coinc_tier_1_slots", "coinc_tier_2_slots", "coinc_tier_1_clusters",
+                                                 "coinc_tier_2_clusters")}
+    assert need["coinc_tier_2_slots"] >= 1 and need["coinc_tier_1_clusters"] == need["coinc_tier_2_clusters"] == 0
+    exact = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, max(need["coinc_tier_1_slots"], 1)],
+                                                               [2, 8, need["coinc_tier_2_slots"]]]))
+    c, errors = run(exact.clusters, pulses, timing, exact.assets)
+    assert not any(errors.values()), errors
+    for name in a:
+        np.testing.assert_array_equal(np.asarray(c[name]), np.asarray(a[name]), err_msg=name)
 
 
 FIELDS = ("tstart", "tend", "nhits", "pe_layer", "pe_side")
@@ -838,6 +881,48 @@ def test_pulse_model_option_default_and_validation(setup):
         adapter(setup, {**cap, "pulse_model": "gauss"})
 
 
+def test_sipm_model_expected_option(setup):
+    """sipm_model "pixel" is the default and changes nothing (no metadata entry, the same outputs); "expected" (an
+    approximation) is recorded in the metadata, gives each fired hit charge capacitance x overvoltage x PE with PE >= 1
+    and no SiPM overflow, runs the whole chain, and keeps the total PE of the pixel model within its statistics (no
+    saturation at these occupancies); other names are refused.
+
+    photons 512: the helper's 128 overflows on some of the keys drawn here, in both dtypes."""
+    cap = capacity(photons=512)
+    dense, explicit = adapter(setup, cap), adapter(setup, {**cap, "sipm_model": "pixel"})
+    approx = adapter(setup, {**cap, "sipm_model": "expected"})
+    assert dense.sipm_model == explicit.sipm_model == "pixel" and "sipm_model" not in dense.metadata
+    assert explicit.metadata == dense.metadata and "sipm_live" not in dense.assets
+    assert approx.metadata["sipm_model"] == "expected"
+    live = np.asarray(approx.assets["sipm_live"])
+    assert live.shape == (2,) and np.all((live > 0.5) & (live <= 1))
+    collection, timing = inputs()
+    key = jax.random.key(29)
+    outs = []
+    for model in (dense, explicit, approx):
+        out, err = run(model.apply, collection, timing, model.assets, key)
+        assert not any(bool(v) for v in err.values()), err
+        outs.append(out)
+    for a, b in zip(jax.tree_util.tree_leaves(outs[0]), jax.tree_util.tree_leaves(outs[1])):
+        np.testing.assert_array_equal(a, b)
+    assert outs[2]["digis"]["mask"].sum() > 0 and outs[2]["pulses"]["mask"].sum() > 0
+    s = setup[2].sipm
+    totals = [0.0, 0.0]
+    for i, model in enumerate((dense, approx)):
+        for seed in range(8):   # one program per model: the key is an argument
+            q, err = run(model.charges, collection, timing, model.assets, jax.random.key(31 + seed))
+            assert not any(bool(v) for v in err.values()), err
+            m = q["mask"]
+            totals[i] += float(q["pe"][m].sum())
+            if model is approx:
+                assert np.all(q["pe"][m] >= 1)
+                np.testing.assert_allclose(q["charge"][m], s.capacitance * s.overvoltage * q["pe"][m], rtol=1e-5)
+    assert totals[0] > 50, totals
+    assert abs(totals[1] / totals[0] - 1) < 0.3, totals
+    with pytest.raises(ValueError, match="sipm_model"):
+        adapter(setup, {**cap, "sipm_model": "mean"})
+
+
 def test_substep_blocks_flag_overflow(setup):
     """substep_blocks one below a block's demand flags crv_substeps (the shared buffer does not)."""
     cap = capacity(photons=256, binomial="stable")
@@ -853,7 +938,7 @@ def test_substep_blocks_flag_overflow(setup):
     assert errors["crv_substeps"]
 
 
-def test_stable_binomial_substep_blocks_match_shared_buffers(setup):
+def test_stable_binomial_substep_blocks_match_shared_buffers(setup, fresh_jax):
     """binomial "stable": per-block substep and arrival buffers sized to the demand give the same charges, digis,
     pulses and clusters as the shared buffers (the stable draws do not depend on the buffer size); the stable stream
     differs from the default one."""
@@ -908,7 +993,7 @@ def test_sipm_input_compact_validation_and_default(setup):
         adapter(setup, {**cap, "sipm_inputs": 512})
 
 
-def test_sipm_input_compact_does_not_depend_on_capacities(setup):
+def test_sipm_input_compact_does_not_depend_on_capacities(setup, fresh_jax):
     """sipm_input "compact": the charges, digis, pulses and clusters do not depend on the shared photons, thermal,
     cross-talk and pixel-table capacities, on photon_blocks, on substeps (binomial "stable") or on sipm_inputs (any
     sizes that hold the call). A higher thermal rate and cross-talk probability make sure thermal and cross-talk hits

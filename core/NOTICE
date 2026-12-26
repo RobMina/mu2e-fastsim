@@ -3,18 +3,18 @@ Copyright 2026 the Mu2e Genesis team (Mu2e Collaboration)
 
 Licensed under the Apache License, Version 2.0 (LICENSE).
 
-The energy-loss, fluctuation and material code re-implements published Geant4 11.3.2 models (G4MuBetheBlochModel,
-G4UniversalFluctuation, G4UrbanFluctuation, G4EmSaturation, G4IonisParamMat, G4DensityEffectData) in Python; Geant4
-is distributed under the Geant4 Software License. Code first written in mu2e-crv-fastsim (commit f451d7b).
-
-mu2efastsim/ebrem.py re-implements G4SeltzerBergerModel and G4Generator2BS (Geant4 11.3.2); mu2efastsim/emsc.py uses the
-screened-Rutherford cross section of G4WentzelOKandVIxSection and mu2efastsim/eannihil.py that of G4eeToTwoGammaModel.
-mu2efastsim/data/mott_G4MottData_11.3.2.npz holds the electron Mott/Rutherford fit coefficients (fMottCoef) of Geant4
-11.3.2 G4MottData.hh (Boschini et al., arXiv:1111.4042; Lijian et al., Radiat. Phys. Chem. 45 (1995) 235), values
-unchanged, distributed under the Geant4 Software License.
-mu2efastsim/data/brem_sb_G4EMLOW8.6.1.npz holds the Seltzer-Berger tables of G4EMLOW 8.6.1 (brem_SB/br<Z>) for the
-elements of mu2efastsim/materials.py, converted without change of values (SHA-256 of each source file inside); the
-G4EMLOW data are distributed by the Geant4 Collaboration under the Geant4 Software License (geant4.org/license).
+The energy-loss, fluctuation and material code (first written in mu2e-crv-fastsim, commit f451d7b) and the electron,
+multiple-scattering and muon radiative kernels written here later re-implement published Geant4 11.3.2 models
+(G4MuBetheBlochModel, G4UniversalFluctuation, G4UrbanFluctuation, G4EmSaturation, G4IonisParamMat,
+G4DensityEffectData, G4SeltzerBergerModel, G4Generator2BS, the screened-Rutherford cross section of
+G4WentzelOKandVIxSection, G4eeToTwoGammaModel and others) in Python; Geant4 is distributed under the Geant4 Software
+License. These kernels were extracted into the experiment-neutral package hep-simkernels (Apache-2.0), which this
+package depends on: their mu2efastsim module names (eloss, ebrem, emsc, eannihil, ...) re-export hep-simkernels, and
+mu2efastsim/materials.py adds the Mu2e geometry's materials and production cuts. The bundled Geant4 tables moved with
+them and are hep-simkernels data under the Geant4 Software License: the electron Mott/Rutherford fit coefficients
+(fMottCoef) of Geant4 11.3.2 G4MottData.hh (Boschini et al., arXiv:1111.4042; Lijian et al., Radiat. Phys. Chem. 45
+(1995) 235) and the Seltzer-Berger tables of G4EMLOW 8.6.1 (brem_SB/br<Z>), values unchanged; hep-simkernels' NOTICE
+and each table's manifest give their source files and SHA-256.
 
 The shared library core (mu2efastsim.library) and the component interaction banks (component_response) were
 extracted into the experiment-neutral package hep-simlib (same copyright and licence), which this package depends on
