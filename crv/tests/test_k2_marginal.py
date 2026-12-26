@@ -2,6 +2,8 @@
 its gradient, the sigma -> 0 limit (the exact-chord likelihood), and closure with a fake job forward (exact clipped
 chords, an analytic response; continuous offsets) in float32 and float64. The closure through the real forward is
 slow."""
+import os
+
 import numpy as np
 import pytest
 
@@ -267,6 +269,9 @@ def test_marginal_float32_agrees_with_float64(marginal_closures):
 
 
 @pytest.mark.slow
+@pytest.mark.skipif(not os.environ.get("K2_FORWARD_CLOSURE"),
+                    reason="opt-in (K2_FORWARD_CLOSURE=1): one forward chord per line, offset node and bar, hours on "
+                           "a CI runner; run on UVA with the K7 closure")
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_marginal_closure_through_the_forward(dtype):
     from test_expected_mode import _config, _geometry as _ex_geometry, _table

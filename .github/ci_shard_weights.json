@@ -143,6 +143,8 @@
   "tests/test_genealogy_wrappers.py": 1,
   "tests/test_geometry_crossings.py": 1,
   "tests/test_joint_r3.py": 1,
+  "tests/test_k2_fit.py": 450,
+  "tests/test_k2_marginal.py": 700,
   "tests/test_k2_forecast.py": 78,
   "tests/test_kernel_settings_prefix.py": 19,
   "tests/test_kit_uva.py": 2,
@@ -330,6 +332,8 @@
   "tests/test_valhist_reco_detail.py": 14,
   "tests/test_waveform_onspill.py": 6,
   "tests/test_world_loss_draw_order.py": 6,
+  "tests/test_k2_fit.py": 1300,
+  "tests/test_k2_marginal.py": 1500,
   "tests/test_k2_forecast.py": 360
  },
  "beam": {

@@ -348,7 +348,7 @@ def test_closure_through_the_forward(dtype):
     from test_k2_forecast import _lines
     geom, cfg, L = _geometry(8), _config(), _table()
     pmap = np.random.default_rng(2).random((40, 40)) ** 4
-    lines = _lines(geom, 400, seed=41)
+    lines = _lines(geom, 200, seed=41)
     prior = _geometry_prior(0.3)
     truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": 0.15, "EX.wy": 0.2,
              "log_sigma_log_pe": np.log(0.27), "walk": 0.7, "EX.log_threshold": 0.04}

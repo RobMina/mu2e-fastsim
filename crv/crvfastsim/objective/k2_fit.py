@@ -801,9 +801,21 @@ class InfoAccumulator:
 
     def add(self, pr, lo, hi, mod, ci, nom, lthr0, w=None):
         I = detection_information(pr, nom.log_pe_ref, lo, hi, lthr0)
+        J = pr["J"]
+        bad_i = ~np.all(np.isfinite(I), axis=(1, 2))
+        bad_j = ~np.all(np.isfinite(J), axis=(1, 2))
+        if bad_i.any() or bad_j.any():
+            k = int(np.flatnonzero(bad_i | bad_j)[0])
+            row = {n: float(np.asarray(pr[n])[k]) for n in ("mu_q", "mu_t", "lsq", "lst", "walk", "lthr", "m")}
+            raise FloatingPointError(
+                f"non-finite row information: {int(bad_i.sum())} rows in I, {int(bad_j.sum())} in J of {len(I)}; "
+                f"first row {k} (module {int(np.asarray(mod)[k])}, channel {int(np.asarray(ci)[k])}): {row}, "
+                f"lthr0 {float(np.asarray(lthr0)[k])}, "
+                f"window ({float(np.asarray(lo)[k])}, {float(np.asarray(hi)[k])}); "
+                f"non-finite I entries {np.argwhere(~np.isfinite(I[k])).tolist()}, "
+                f"J columns {sorted(set(np.argwhere(~np.isfinite(J[k]))[:, 1].tolist()))}")
         if w is not None:
             I = I * w[:, None, None]
-        J = pr["J"]
         IJ = np.einsum("nkj,njl->nkl", I, J)
         for k in np.unique(mod):
             sel = mod == k
