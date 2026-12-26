@@ -35,9 +35,9 @@ name: tests
 # shard with its own compilation cache; the --runslow tier has its own weights. With two shards a cold-cache crv or
 # umbrella shard took 15-16 min.
 # In the --runslow tier beam's three heaviest device test files (test_ptgt_chain_jax.py, test_tsdevice.py,
-# test_cechain_jax.py) each get a runner of their own (the per-PR weights currently separate them too, but per PR two
-# may share one: with test_tsdevice.py and test_ptgt_chain_jax.py in one of two shards, a cold run peaked at 6.4 and
-# 6.6 GB of the 16), and its
+# test_cechain_jax.py) each get a runner of their own (per PR two may share one: the per-PR weights currently put
+# test_cechain_jax.py and test_ptgt_chain_jax.py in one shard; with test_tsdevice.py and test_ptgt_chain_jax.py in one
+# of two shards, a cold run peaked at 6.4 and 6.6 GB of the 16), and its
 # --runslow shards run two pytest workers (matrix "workers_slow"; four elsewhere): with four, one beam shard of the
 # --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped, workers at 6.6/4.6/2.1/2.0 GB) and the runner
 # was shut down. With two shards and two workers, the shard holding test_tsdevice.py and test_cechain_jax.py peaked
