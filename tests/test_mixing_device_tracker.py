@@ -95,6 +95,15 @@ def evaluate(model, rows, times, seed=3):
     return {name: value[output["mask"]] for name, value in output.items() if name != "mask"}, errors
 
 
+def _atol(name):
+    """Output tolerance: 1e-6 (digitised integers match); in the float32 tracker mode analog times agree to float32
+    rounding of the per-straw relative time, which a different padded width or summation order can move (measured
+    1.9e-6 ns, one ulp of a ~20 ns relative time; 1e-5 ns is ANALOG_NS of test_mixing_device_tracker_float32 and covers
+    one ulp below 128 ns, the range of these tests' straws; the TDC LSB is 19.5 ps)."""
+    from trkfastsim import devfloat as df
+    return 1e-5 if df.SINGLE and name == "t_analog" else 1e-6
+
+
 @pytest.mark.pr_params("True")   # onspill is the mixing mode
 @pytest.mark.parametrize("onspill", [False, True])
 def test_physical_outputs_match_staged_digis(wide, helpers, onspill):
@@ -110,7 +119,7 @@ def test_physical_outputs_match_staged_digis(wide, helpers, onspill):
                                   event_timing={"pbtime": times["mc_pbtime"], "event_length": times["event_length"]})
     assert len(got["sid"]) > 0
     for name in expected:
-        np.testing.assert_allclose(got[name], expected[name], rtol=0, atol=1e-6, err_msg=name)
+        np.testing.assert_allclose(got[name], expected[name], rtol=0, atol=_atol(name), err_msg=name)
 
 
 def test_cluster_compaction_and_electron_expansion_exact(cond, helpers):
@@ -198,7 +207,7 @@ def test_larger_capacity_and_batch_preserve_output(cond, helpers):
     b, be = evaluate(prepare(cond, Capacities(64, 1024, 8, 512, 8, 4), 3), collection(st, 8), times)
     assert not any(ae.values()) and not any(be.values())
     for name in a:
-        np.testing.assert_allclose(a[name], b[name], atol=1e-6, rtol=0)
+        np.testing.assert_allclose(a[name], b[name], atol=_atol(name), rtol=0)
 
 
 @pytest.mark.slow   # ghost packing runs inside the onspill parity test per PR
@@ -243,18 +252,26 @@ def test_charge_keys_cross_4096_boundary(cond):
     position = np.tile(cond.straw_mid[520], (n, 1)) + [100., 1., 0.]
     cluster = {"step": np.arange(n), "pos": position, "ne": np.ones(n, np.int64), "mask": np.ones(n, bool)}
     ids = dc.step_ids(np.zeros(n, np.int64))
-    st = {"us": us, "time": np.full(n, 500.), "_ids": ids}
+    st = {"us": us, "time": np.full(n, 513.7), "_ids": ids}   # not a whole COMMON_PERIOD: the float32 time frame is exercised
     key = jax.random.key(5)
     got = jax.device_get(jax.jit(model.drift)(jax.device_put(st), jax.device_put(cluster), key, jax.device_put(model.assets)))
     assert not got[-1]
+    from trkfastsim import devfloat as df
+    pos, time, cref = position, st["time"], np.zeros(n)
+    if df.SINGLE:   # float32: positions relative to the straw middle, times to whole COMMON_PERIODs, as digi_jax
+        pos = position - np.asarray(cond.straw_mid)[us]
+        cref = df.COMMON_PERIOD * np.floor(time / df.COMMON_PERIOD)
+        time = time - cref
     for first in (0, 4096):
         take = min(4096, n - first)
         pad = 4096 - take
-        result = dj._charge_kernel(cond)(dj.cluster_keys(key, np.pad(ids[first:first + take], (0, pad)), np.zeros(4096, np.int64)),
-            jnp.asarray(np.pad(us[first:first + take], (0, pad))),
-            jnp.asarray(np.pad(position[first:first + take], ((0, pad), (0, 0)))),
-            jnp.ones(4096, jnp.int64), jnp.asarray(np.pad(st["time"][first:first + take], (0, pad))))
-        for actual, expected in zip(got[:3], jax.device_get(result)):
+        keys = dj.cluster_keys(key, np.pad(ids[first:first + take], (0, pad)), np.zeros(4096, np.int64))
+        args = (np.pad(us[first:first + take], (0, pad)), np.pad(pos[first:first + take], ((0, pad), (0, 0))),
+                np.ones(4096, np.int64), np.pad(time[first:first + take], (0, pad)))
+        result = list(jax.device_get(dj._charge_kernel(cond)(keys, *map(jnp.asarray, df.dev(args)))))
+        if df.SINGLE:
+            result[0] = (cref[first:first + take, None] + result[0][:take].astype(np.float64)).astype(np.float32)
+        for actual, expected in zip(got[:3], result):
             # Fused CUDA arithmetic can shift a rounded floating output by one ULP.
             np.testing.assert_array_max_ulp(actual[first:first + take], expected[:take], maxulp=1)
 
@@ -560,9 +577,11 @@ def test_flat_saturation_pool_options():
         Capacities(64, 1024, 8, 512, 8, 2, flat_saturation_pool="tier")
     pooled = {"entries": 4, "saturation_rows": "auto", "saturation_pool": True, "saturation_tiles": "bounded"}
     assert Capacities(64, 1024, 8, 512, 8, 2, digit_entries_per_straw=2).flat_kernel(2) == pooled
-    # 'auto' pools in float32 only (this process is float64; the float32 file checks the other side)
+    # 'auto' pools in float32 only (test_mixing_device_tracker_float32.py checks the float32 side in its own process)
+    from trkfastsim import devfloat as df
     assert Capacities(64, 1024, 8, 512, 8, 2, digit_entries_per_straw=2,
-                      flat_saturation_pool="auto").flat_kernel(2) == {"entries": 4, "saturation_rows": "auto"}
+                      flat_saturation_pool="auto").flat_kernel(2) == (
+        pooled if df.SINGLE else {"entries": 4, "saturation_rows": "auto"})
     assert Capacities(64, 1024, 8, 512, 8, 2).flat_kernel(2) == {}
 
 
@@ -671,12 +690,12 @@ def test_packed_sort_keys_order_like_lexsort(cond):
                                   jnp.lexsort((jnp.asarray(t), jnp.asarray(sid), jnp.asarray(ev))))
 
 
-def test_auto_saturation_rows_float64_only():
-    """flat_saturation_rows 'auto': batch rows per saturation chunk in float64, the loop's 2 x batch otherwise."""
+def test_auto_saturation_rows_by_mode():
+    """flat_saturation_rows 'auto': batch rows per saturation chunk in float64, the loop's 2 x batch in float32."""
     from trkfastsim import devfloat as df
     from trkfastsim.digi import digi_jax as dj
-    assert not df.SINGLE
-    assert dj._saturation_rows(8192) == 2 * 8192 and dj._saturation_rows(8192, "auto") == 8192
+    assert dj._saturation_rows(8192) == 2 * 8192
+    assert dj._saturation_rows(8192, "auto") == (2 * 8192 if df.SINGLE else 8192)
     with pytest.raises(ValueError, match="saturation_rows"):
         dj._saturation_rows(8192, "half")
 

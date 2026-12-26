@@ -197,6 +197,8 @@ def tag(sw, rule, entered, crossings):
     vetoed = np.unique(g[v])
     out.loc[vetoed, "vetoed"] = True
     ok = (out.n_window.to_numpy() >= rule.min_hits) & ~out.vetoed.to_numpy()
+    if "unfinished" in out:                  # stops_in: transport cut short at the step cap, its counters incomplete
+        ok &= ~out["unfinished"].eq(True).to_numpy()
     out["tagged"] = ok
     tt = np.full(len(out), np.nan)
     tt[best.index.to_numpy()] = best.t.to_numpy()
