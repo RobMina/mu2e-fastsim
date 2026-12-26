@@ -466,6 +466,47 @@ def test_module_gauge_report_edge_cases():
     assert k6["sequential"] == (k6["max_abs_rho"] < 0.3 and k6["max_bias_sigma"] < 0.3)
 
 
+def test_combine_refuses_mixed_feb_maps():
+    # shards labelled with different channel maps (or one with --conditions and one without) must not be added
+    nom = K.Nominal()
+    a, _ = _gauge_partial(big=3.0)
+    b, _ = _gauge_partial(big=3.0, seed=6)
+    b["feb_of_channel"] = np.r_[np.zeros(4, int), np.ones(4, int)]
+    with pytest.raises(ValueError, match="label the FEBs differently"):
+        K.combine([a, b], nom)
+    K.combine([a, dict(a)], nom)                  # same labels: fine
+
+
+def test_combine_refuses_channel_without_feb():
+    nom = K.Nominal()
+    pt, _ = _gauge_partial(big=3.0)
+    pt["feb_of_channel"] = np.r_[-1, np.zeros(7, int)]   # channel 0 has rows
+    with pytest.raises(ValueError, match="channel 0 has rows but no FEB"):
+        K.combine([pt], nom)
+
+
+def test_check_feb_labels():
+    from types import SimpleNamespace
+    geom = SimpleNamespace(nbars=3, sector=np.array([0, 1, 2]), sector_names=["EX", "T1", "TAG"])
+    present = np.ones(12, bool)
+    present[[4, 6]] = False                       # a T1 bar read at one end
+    lab = np.arange(12)
+    lab[[4, 6]] = -1                              # absent SiPMs: no map entry, fine
+    lab[8:] = -1                                  # outside the top sectors: not checked
+    K.check_feb_labels(lab, present, geom)
+    bad = lab.copy()
+    bad[5] = -1
+    with pytest.raises(ValueError, match="1 SiPMs of EX/T1/T2 have no FEB.*channel 5"):
+        K.check_feb_labels(bad, present, geom)
+    with pytest.raises(ValueError, match="2 SiPMs"):   # a CSV without roc/feb: every label -1
+        K.check_feb_labels(np.full(12, -1), np.r_[np.ones(2, bool), np.zeros(10, bool)], geom)
+    with pytest.raises(ValueError, match="one entry per channel"):
+        K.check_feb_labels(lab[:8], present, geom)
+    # the map must cover the geometry exactly (no silent truncation of a longer map)
+    with pytest.raises(ValueError, match="one entry per channel"):
+        K.feb_of_channel(geom, np.zeros(16, int), np.zeros(16, int))
+
+
 def test_combine_refuses_mixed_smearing():
     # shards of different track-position resolutions (or smeared with exact) must not be added
     with pytest.raises(ValueError, match="mix track-position smearing"):

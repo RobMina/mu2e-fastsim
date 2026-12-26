@@ -35,7 +35,7 @@ from trkfastsim.sim import steps as trk_steps
 C_MM_NS = 299.792458
 MIN_KE_MEV = 0.0          # CRY kinetic-energy cut for the stopper study (no cut)
 STEP_MM = 2.0             # step_transport step inside the stopper (keep it below the thinnest air gap between layers)
-PAD_MM = 1000.0           # pre-selection: straight line from the vertex within this of the stopper box
+PAD_MM = 3000.0           # pre-selection: straight line from the vertex within this of the stopper box
 SNAP_MM = 5.0             # largest move back along the track to put a stop point into the box it left
 SNAP_STEP_MM = 0.25
 

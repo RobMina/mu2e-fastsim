@@ -186,7 +186,7 @@ def test_pre_pad_mm_is_each_stops_own_muons_for_its_own_stopper(monkeypatch):
     monkeypatch.setattr(S.trk_steps, "to_plane", to_plane)
     monkeypatch.setattr(S.trk_steps, "plane_y", lambda geom: y_plane)
     monkeypatch.setattr(S, "straw_box", lambda geom: (np.full(3, -1e9), np.full(3, 1e9)))
-    ps = S.to_plane_states(gen, [sa, sb], None, None, np.random.default_rng(4))
+    ps = S.to_plane_states(gen, [sa, sb], None, None, np.random.default_rng(4), pad=1000.0)
     assert far and len(ps["mu"]) == n - far                         # the far muons are left out of S1
     assert ps["preselected"] == [int(((i % 2 == k) & (off < 1000)).sum()) for k in (0, 1)]
     for k, stack in enumerate((sa, sb)):
@@ -316,3 +316,9 @@ def test_plane_margin_widens_to_hold_the_stopper_and_refuses_one_below_the_straw
     assert S.plane_margin(s, far, 0.0) == pytest.approx(max(S.trk_steps.FOOTPRINT_MARGIN, 5000.0 - lo[0] + 1.0))
     with pytest.raises(ValueError, match="below the straws"):
         S.plane_margin(s, (np.array([-1e4, lo[1] + 10.0, -1e4]), np.array([1e4, 1e4, 1e4])), 1000.0)
+
+
+def test_the_declared_pad_is_the_default():
+    """The stopper_preselect_pad approximation names the pad the code uses by default."""
+    from stopperfastsim.approximations import W11
+    assert S.PAD_MM == 3000.0 and f"(default {S.PAD_MM:.0f} mm, --pad)" in W11.fixed["stopper_preselect_pad"]
