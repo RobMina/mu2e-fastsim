@@ -652,9 +652,10 @@ def to_device(lib, dtype=np.float64, window_cap=None):
 
 def draw_chunk_pairs():
     """Query x window-candidate pairs per draw step, at most: :data:`CHUNK_PAIRS` on a GPU, :data:`CPU_CHUNK_PAIRS` on
-    a CPU. On one CPU core, with a 1,024-candidate window, 256 queries per step (2^18 pairs) drew 1.5x (float32) and
-    1.3x (float64) faster than 4,096 (2^22). Only the lane layout changes: the same donors and levels; the
-    transferred states can differ by rounding (the compiled step's shape)."""
+    a CPU. On one CPU core, with a 1,024-candidate window and hep-simlib's selection pick (ranked_pick_jax, hep-simlib
+    #34), 256 queries per step (2^18 pairs) drew 1.5x (float32) and 1.3x (float64) faster than 4,096 (2^22). Only the
+    lane layout changes; the compiled step's shape can change rounding: on 8,192 held-out queries the donors and
+    levels were the same and the transferred states differed by rounding (test_chunked_draws_equal_one_step)."""
     return CPU_CHUNK_PAIRS if TD._on_cpu() else CHUNK_PAIRS
 
 
