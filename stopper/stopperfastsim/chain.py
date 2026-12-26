@@ -69,6 +69,8 @@ def sample_stops(stops, mode, rng, n=None, charge=None, chunk=1, first=0):
         if not len(pool):
             raise ValueError(f"no stops of charge {charge}")
         rows = pool[rng.integers(0, len(pool), int(n))]
+    if not len(rows):
+        raise ValueError(f"no decays to throw: mode {mode}, first {first}, n {n}, {len(stops)} stops")
     src = stops.iloc[rows]
     out = pd.DataFrame({"run": GUN_RUN, "subrun": int(chunk), "event": np.arange(int(first) + 1, int(first) + len(rows) + 1,
                                                                              dtype=np.int64)})
@@ -161,7 +163,7 @@ class Chain:
             from . import calo_entry as CE
             ent, cmiss = CE.entrants_from_tracker(final, self.calo_geo, rng)
             clusters, cc = CE.clusters(ent, self.calo_chain, key)
-            counts.update(calo_missed=int(cmiss), **{f"calo_{k}": int(v) for k, v in cc.items()})
+            counts.update(calo_missed=int(cmiss), **{f"calo_{k.removeprefix('calo_')}": int(v) for k, v in cc.items()})
         sec["s5"] = time.perf_counter() - t
         t = time.perf_counter()
         gold = GD.select(dec, tracks, clusters, self.stack, tref, self.offset, window_ns=self.window)

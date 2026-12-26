@@ -39,6 +39,10 @@ def test_each_takes_the_rows_once_with_new_keys_and_the_source_kept():
     assert len(CH.sample_stops(st, "each", np.random.default_rng(1))) == len(st)
     with pytest.raises(ValueError):
         CH.sample_stops(st, "each", np.random.default_rng(1), first=-1)
+    with pytest.raises(ValueError, match="no decays"):
+        CH.sample_stops(st, "each", np.random.default_rng(1), first=len(st))
+    with pytest.raises(ValueError, match="no decays"):
+        CH.sample_stops(st, "gun", np.random.default_rng(1), n=0, charge=1)
     na = st.assign(tagged=pd.array([True, None, False, True, None, True], dtype="boolean"))
     assert CH.sample_stops(na, "each", np.random.default_rng(1)).tagged.tolist() == [True, False, False, True,
                                                                                      False, True]
@@ -76,9 +80,10 @@ def _decays(p, rng):
 
 
 def _stub_chain(monkeypatch, decays, after_ns=2000.0):
-    """A Chain on the toy whose stages are stubs: every decay electron escapes, reaches the envelope, leaves two straw
-    steps, one time cluster and one good line through the stopper `after_ns` after its stop, and one 30 MeV cluster
-    then (event clock)."""
+    """A Chain on the toy whose stages are stubs: every decay electron escapes, reaches the envelope, leaves
+    event % 3 + 1 straw steps (one digi each), event % 2 + 1 time clusters and one good line through the stopper
+    `after_ns` after its stop, and one 30 MeV cluster then (event clock). The counts differ by event, so a
+    misaligned join shows."""
     from stopperfastsim import calo_entry as CE
     from stopperfastsim import electrons as EL
     from stopperfastsim import to_tracker as TT
@@ -93,13 +98,14 @@ def _stub_chain(monkeypatch, decays, after_ns=2000.0):
         return el, pd.DataFrame(), None
 
     def through(start, geom, rng, env, interior):
-        st = start[KEY].loc[start.index.repeat(2)].reset_index(drop=True)
+        st = start[KEY].loc[start.index.repeat(start.event.to_numpy() % 3 + 1)].reset_index(drop=True)
         st["t"] = 0.0
         return st, start[KEY].assign(status=0, stop=start.stop)
 
     def reco(steps, ev, dc, rc, drift, rng, stages=None):
-        stages["clusters"] = {"ev": np.arange(len(ev))}
-        return {"n": len(ev)}, {"ev": np.repeat(np.arange(len(ev)), 2)}, {}
+        e = np.asarray(ev)[:, 2]
+        stages["clusters"] = {"ev": np.repeat(np.arange(len(ev)), e % 2 + 1)}
+        return {"n": len(ev)}, {"ev": np.repeat(np.arange(len(ev)), e % 3 + 1)}, {}
 
     def frame(tb, ev):
         return pd.DataFrame(ev, columns=KEY).assign(a0=0.0, b0=0.0, a1=0.0, b1=0.0, t0=0.0, goodfit=True)
@@ -135,7 +141,8 @@ def test_chain_rows_per_decay_with_the_golden_and_the_gun_cuts(monkeypatch):
     rows, c = ch.run(d, np.random.default_rng(3), None)
     assert len(rows) == len(d) and rows.event.tolist() == d.event.tolist()
     assert rows.e_escaped.all() and rows.at_envelope.all()
-    assert (rows.straw_steps == 2).all() and (rows.digis == 2).all() and (rows.time_clusters == 1).all()
+    assert rows.straw_steps.tolist() == (rows.event % 3 + 1).tolist() == rows.digis.tolist()
+    assert rows.time_clusters.tolist() == (rows.event % 2 + 1).tolist()
     assert all(rows[c].dtype == np.int64 for c in ("straw_steps", "digis", "time_clusters", "lines", "good_lines"))
     assert (rows.good_lines == 1).all() and (rows.calo_e_max == 30.0).all()
     assert rows.edep_up.tolist() == [0.5] * 6 and rows.edep_al.tolist() == [1.0] * 6
@@ -271,5 +278,7 @@ def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
         assert (v[:, 1:] <= v[:, :-1]).all()
     assert r.gun_g4_pointing.sum() >= r.g4_pointing.sum() and r.gun_g4_pointing.sum() > 0
     assert c["calo_entrants"] > 0 and c["calo_late"] == 0
-    assert c["calo_draws"] + c["calo_unsupported"] <= c["calo_entrants"]       # W7's library has no e+ donors
+    # W7's library has no e+ donors: every positron entrant is unsupported, so no cluster and no gun golden. This
+    # states the S5 gap; it changes when a decay-electron e+- library is added.
+    assert c["calo_draws"] == 0 and c["calo_unsupported"] > 0 and c["gun_golden"] == 0
     assert c["steps_outside_window"] <= 0.01 * c["straw_steps"]

@@ -294,10 +294,10 @@ def cmd_golden(a):
     ch = CH.Chain(stack, geom, *_tracker_conditions(a), *_calo(a), interior=_interior(a, gdml, geom))
     t_setup = time.perf_counter() - t_start
     stops = pd.read_parquet(a.stops)
-    rng = np.random.default_rng([int(a.seed), int(a.chunk), 13])
+    rng = np.random.default_rng([int(a.seed), int(a.chunk), int(a.first), 13])      # jobs split by --first differ
     picks = CH.sample_stops(stops, a.mode, rng, n=a.decays, charge=a.charge, chunk=a.chunk, first=a.first)
     import jax
-    key = jax.random.fold_in(jax.random.PRNGKey(int(a.seed)), int(a.chunk))
+    key = jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(int(a.seed)), int(a.chunk)), int(a.first))
     rows, tot = CH.run_decays(ch, picks, rng, key, batch=a.batch)
     rows.to_parquet(a.out)
     summary = dict(name=a.name, mode=a.mode, charge=a.charge, decays=len(picks), first=a.first, chunk=a.chunk,
