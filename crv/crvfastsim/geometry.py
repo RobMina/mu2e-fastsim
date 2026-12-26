@@ -142,14 +142,29 @@ def parse_simpleconfig(text: str) -> dict:
         typ, key, val = m.group(1), m.group(2), m.group(3).strip()
         if typ.startswith("vector"):
             items = [v.strip().strip('"') for v in val.strip("{}").split(",") if v.strip()]
-            out[key] = [float(v) for v in items] if "string" not in typ else items
+            out[key] = [_number(v) for v in items] if "string" not in typ else items
         elif typ == "string":
             out[key] = val.strip('"')
         elif typ == "bool":
             out[key] = val.lower() == "true"
         else:
-            out[key] = float(val)
+            out[key] = _number(val)
     return out
+
+
+_LEADING_NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+def _number(text):
+    """A SimpleConfig number: like its stream read, the leading number of the token (Offline's DetectorSolenoid_v04.txt
+    has 'TrkPPhi0 = 204.96.;', read as 204.96)."""
+    try:
+        return float(text)
+    except ValueError:
+        m = _LEADING_NUMBER.match(text.strip())
+        if not m:
+            raise
+        return float(m.group(0))
 
 
 @dataclass

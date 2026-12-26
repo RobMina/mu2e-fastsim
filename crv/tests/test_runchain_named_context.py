@@ -22,7 +22,8 @@ def test_resolver_preserves_default_physics_and_contract(name, window):
     rc, cfg, gdml, contract, spec = R._resolve("lib", calib, None, "world", False, None, name, window)
     assert spec.name is None and spec.library == "lib" and spec.options == {}     # custom library: no placement
     old = R.runconfig.get(name, window if window or not name else "offspill")
-    old_cfg = old.chain_config(jax=False) if old.name != R.runconfig.DEFAULT or window else R.chain.ChainConfig(jax=False)
+    # the extracted worlds (v04, the default, and v06: the same CRV) keep the default chain unless a window is asked for
+    old_cfg = old.chain_config(jax=False) if not R.runconfig.is_extracted(old) or window else R.chain.ChainConfig(jax=False)
     assert dataclasses.asdict(cfg) == dataclasses.asdict(old_cfg)
     assert rc == old and gdml == "world"
     assert list(cfg.window) == contract["effective_window_ns"]
