@@ -1,0 +1,173 @@
+"""Scratch diagnostics for the failing K2 slow tests (k2-dbg-scratch branch only; run by the dispatch workflow)."""
+import sys
+import time
+
+import numpy as np
+
+np.set_printoptions(linewidth=200, precision=5, suppress=False)
+import jax  # noqa: E402
+
+jax.config.update("jax_enable_x64", True)
+from crvfastsim.objective import k2_fit as F  # noqa: E402
+from crvfastsim.objective import k2_forecast as K  # noqa: E402
+from crvfastsim.objective import k2_marginal as M  # noqa: E402
+import test_k2_marginal as T  # noqa: E402
+
+NOM = K.Nominal()
+t0_ = time.time()
+
+
+def say(*a):
+    print(f"[{time.time() - t0_:7.1f}s]", *a, flush=True)
+
+
+def grad32():
+    geom, lines, mg = T._closure_inputs(n=40)
+    mp, layout, xt = T._problem_at(geom, lines, mg, lambda lay: F.truth_vector(lay, NOM, T.TRUTH, 0.1, 0.5,
+                                                                                np.random.default_rng(2)))
+    x = xt + np.random.default_rng(3).normal(0, 0.01, layout.n)
+    rows = mp.rows
+    pr = F.predictors(rows, layout, x)
+    v64, _ = F.row_nll(rows, pr, NOM, "float64")
+    v32, _ = F.row_nll(rows, pr, NOM, "float32")
+    bad = ~np.isfinite(v32)
+    say(f"rows {len(v32)}; non-finite float32 {bad.sum()} (seen {np.sum(bad & rows.seen)}); "
+        f"non-finite float64 {np.sum(~np.isfinite(v64))}")
+    say(f"float32 nan {np.isnan(v32).sum()}, +inf {np.isposinf(v32).sum()}, -inf {np.isneginf(v32).sum()}")
+    for i in np.flatnonzero(bad)[:12]:
+        say(f"row {i}: seen {rows.seen[i]} v64 {v64[i]:.6g} v32 {v32[i]} mu_q {pr['mu_q'][i]:.4g} "
+            f"mu_t {pr['mu_t'][i]:.4g} lsq {pr['lsq'][i]:.4g} lst {pr['lst'][i]:.4g} lthr {pr['lthr'][i]:.4g} "
+            f"logq {rows.logq[i]:.4g} tobs {rows.tobs[i]:.4g} lo {rows.lo[i]:.4g} hi {rows.hi[i]:.4g} "
+            f"walk {pr['walk'][i]:.4g} lthr0 {rows.lthr0[i]:.4g}")
+    ok = np.isfinite(v32)
+    d = np.abs(v32 - v64)[ok]
+    say(f"finite rows |v32 - v64|: max {d.max():.3g}, median {np.median(d):.3g}")
+    f, g, _ = M.evaluate(mp, layout, x, NOM, dtype="float32", prior=T._prior())
+    say(f"evaluate float32: nll {f}, gradient {'None' if g is None else 'ok'}")
+
+
+def exactlen():
+    from test_expected_mode import _config, _geometry as _ex_geometry, _table
+    from test_k2_forecast import _lines as _ex_lines
+    from crvfastsim.response import sipm
+    geom, cfg, L = _ex_geometry(6), _config(), _table()
+    pmap = np.random.default_rng(2).random((40, 40)) ** 4
+    lines = _ex_lines(geom, 12, seed=21, slope=0.6)
+    p, d, t0 = K.lines_to_mu2e(lines, 0.0)
+    mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.0, strip_points=3, reach_mm=0.0)
+    nodes, jobs = M.plan(p, d, geom, mg, NOM.margin_mm)
+    pj, dj, tj = M._job_points(p, d, t0, nodes, jobs)
+    idx = np.random.default_rng(0).permutation(len(pj))[:96]
+    theta = np.zeros(F.G)
+    theta[F.GI["EX.az"]] = 0.25
+    out = []
+    for ref in (F.Reference(), F.Reference(theta)):
+        fw = F.Forward(geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, ref)
+        out.append(fw.jobs(pj[idx], dj[idx], tj[idx], jobs["bar"][idx], along=jobs["along"][idx], chunk_steps=128,
+                           exact_length=True))
+    r0, r1 = out
+    k0, k1 = r0["job"] * 4 * geom.nbars + r0["channel"], r1["job"] * 4 * geom.nbars + r1["channel"]
+    common, i0, i1 = np.intersect1d(k0, k1, return_indices=True)
+    mod = K.body_of_bar(geom)[r0["channel"][i0] // 4]
+    dgeo = F.row_geometry(theta, mod)
+    dw = np.einsum("nk,nk->n", r0["aw"][i0], dgeo)
+    f0, _ = F.clip_fraction(r0["w"][i0], r0["r"][i0], r0["hw"][i0])
+    f1, _ = F.clip_fraction(r0["w"][i0] + dw, r0["r"][i0], r0["hw"][i0])
+    ok = (f0 > 0.05) & (f1 > 0.05) & (r0["r"][i0] >= F.R_MIN_MM)
+    clip = r0["kq"][i0] * (np.log(f1) - np.log(f0))
+    dq = np.einsum("nk,nk->n", r0["Dq"][i0][:, :F.NGR], dgeo)
+    q_lin = r0["q"][i0] + dq + clip
+    err = np.abs(q_lin - r1["q"][i1])
+    say(f"rows {len(common)}, ok {ok.sum()}, only-in-ref0 {len(k0) - len(common)}, only-in-ref1 {len(k1) - len(common)}")
+    o = np.argsort(-np.where(ok, err, -1))[:10]
+    for j in o:
+        say(f"err {err[j]:.4g} ok {ok[j]} job {r0['job'][i0][j]} ch {r0['channel'][i0][j]} q0 {r0['q'][i0][j]:.5g} "
+            f"q1 {r1['q'][i1][j]:.5g} dq {dq[j]:.4g} clip {clip[j]:.4g} w {r0['w'][i0][j]:.4g} r {r0['r'][i0][j]:.4g} "
+            f"hw {r0['hw'][i0][j]:.4g} dw {dw[j]:.4g} f0 {f0[j]:.4g} f1 {f1[j]:.4g} kq {r0['kq'][i0][j]:.4g} "
+            f"w1 {r1['w'][i1][j]:.4g} r1 {r1['r'][i1][j]:.4g} len0 {r0.get('length', np.full(len(k0), np.nan))[i0][j]:.4g} "
+            f"len1 {r1.get('length', np.full(len(k1), np.nan))[i1][j]:.4g} t0 {r0['t'][i0][j]:.4g} t1 {r1['t'][i1][j]:.4g}")
+    say("keys", sorted(r0))
+
+
+def louis():
+    geom = T._geometry()
+    lines = T._lines(14, seed=5)
+    idxn = ("EX.az", "T1.ax", "EX0.log_atten", "log_sigma_log_pe", "walk", "EX.log_threshold")
+    for label, kw in (("default", {}), ("no accidentals", dict(p_accidental=1e-14)),
+                      ("no prune", dict(log_cut=200.0)), ("neither", dict(p_accidental=1e-14, log_cut=200.0))):
+        mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.0, strip_points=2, **kw)
+        mp, layout, xt = T._problem_at(geom, lines, mg, lambda lay: F.truth_vector(lay, NOM, T.TRUTH, 0.1, 0.5,
+                                                                                    np.random.default_rng(2)))
+        rng = np.random.default_rng(6)
+        S, H, A = [], [], []
+        for k in range(160):
+            seen, logq, t, _ = M.sample(mp, layout, xt, NOM, rng)
+            o = mp.obs
+            m = mp._replace(rows=mp.rows._replace(seen=seen[o], logq=logq[o], tobs=t[o]))
+            info = k < 40
+            f, g, Hk = M.evaluate(m, layout, xt, NOM, info=info, louis=True)
+            S.append(g)
+            if info:
+                H.append(Hk)
+                A.append(M.evaluate(m, layout, xt, NOM, info=True, louis=False)[2])
+        S, H, A = np.array(S), np.mean(H, 0), np.mean(A, 0)
+        idx = [F.GI[n] for n in idxn]
+        emp = np.var(S[:, idx], 0, ddof=1)
+        mean = np.mean(S[:, idx], 0)
+        say(f"{label}: emp/louis {np.round(emp / np.diag(H)[idx], 3)}; emp/avg-info {np.round(emp / np.diag(A)[idx], 3)};"
+            f" mean score/sd {np.round(mean / np.sqrt(emp / len(S)), 2)}")
+        say(f"   louis diag {np.diag(H)[idx]}; avg-info diag {np.diag(A)[idx]}; emp {emp}")
+
+
+def mclose():
+    geom, lines, mg = T._closure_inputs(n=200, seed=4)
+    say("offset closure (mm offsets), float64")
+    c = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0,
+                  truth_overrides=dict(T.TRUTH, **T.OFFSETS), seed=11, dtype="float64",
+                  prior=T._prior_named({k: 50.0 for k in T.OFFSETS}), forward=T._fake_forward(geom), max_outer=8,
+                  log=say)
+    _report(c)
+    geom, lines, mg = T._closure_inputs()
+    say("marginal closure, float64")
+    try:
+        c = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=T.TRUTH,
+                      seed=7, dtype="float64", prior=T._prior(), forward=T._fake_forward(geom), log=say)
+        _report(c)
+    except Exception as err:                                                             # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        say(f"closure raised {err!r}")
+
+
+def _report(c):
+    res = c["fit"]
+    names = np.array(F.Layout(np.zeros(0, int)).names())
+    x, xt = np.asarray(res["x"])[:F.P], np.asarray(c["truth"])[:F.P]
+    d = x - xt
+    o = np.argsort(-np.abs(d))[:15]
+    say("converged", res["converged"], "shifts", res["shifts"], "names", res.get("shift_names"))
+    say("lost", res.get("lost_information"), "info_error", res.get("info_error"))
+    for i in o:
+        say(f"   {names[i]:22s} fit {x[i]: .5g} truth {xt[i]: .5g}")
+    say("pulls", c.get("pulls"))
+
+
+def fclose():
+    import test_k2_fit as TF
+    from test_expected_mode import _config, _geometry, _table
+    from crvfastsim.response import sipm
+    from test_k2_forecast import _lines
+    geom, cfg, L = _geometry(8), _config(), _table()
+    pmap = np.random.default_rng(2).random((40, 40)) ** 4
+    lines = _lines(geom, 200, seed=41)
+    prior = TF._geometry_prior(0.3)
+    truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": 0.15, "EX.wy": 0.2,
+             "log_sigma_log_pe": np.log(0.27), "walk": 0.7, "EX.log_threshold": 0.04}
+    c = F.closure(lines, geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, detector_z0_mm=0.0,
+                  truth_overrides=truth, seed=5, dtype="float64", chunk_steps=64, prior=prior, log=say)
+    _report(c)
+    say("pulls_e", c["pulls_e"], "pulls_o", c["pulls_o"])
+
+
+if __name__ == "__main__":
+    globals()[sys.argv[1]]()

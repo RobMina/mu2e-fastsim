@@ -1,448 +1,52 @@
-# Test every package of the repository on pull requests and main, one job per suite.
-# The "suite (...)" jobs are the status checks of the main branch; the "no JAX (...)" jobs run the same suites without
-# JAX installed, where the JAX tests must skip cleanly.
+# k2-dbg-scratch only: runs crv/tests/k2dbg.py cases (scratch diagnostics for PR #592), never merged
 name: tests
-# Pull requests and pushes run the per-PR tier, every job within 15 minutes (timeout-minutes) with a cold compilation
-# cache too; on a pull request a suite whose own directory and dependencies (deps) did not change only reports success.
-# The nightly schedule (and a manual run with runslow) runs every suite with --runslow (the @pytest.mark.slow tests);
-# a pull request runs them only when it carries the "runslow" label (adding the label starts the run; jobs of a
-# labelled pull request may take 50 minutes, 45 in pytest). A pull request that changes a path listed in a suite's
-# ci/runslow_paths.txt gets a notice suggesting the label, and never runs the slow tier by itself. The weekly
-# schedule (and a manual run with weekly) runs only the @pytest.mark.weekly validations of the core suite
-# (--runweekly -m weekly). The nightly float32 schedule (and a manual run with device_float float32) runs the suites
-# with MU2EFS_DEVICE_FLOAT=float32, the production precision of the device code; every other run is float64.
-# Tiers: .github/ci_tier.sh.
-# JAX's persistent compilation cache is kept per suite (or shard), tier (pr, slow, weekly, f32-*) and runner processor
-# model, keyed jax2-<cache>-<tier>-<cpu>-<requirements hash>-<sha> (<cpu>: 8 hex digits of the /proc/cpuinfo model
-# name; XLA compiles for the host processor, so an entry saved on another model is never read): restored from main's
-# last run of the same tier, processor and requirements (else of the same tier and processor after a pin bump; else of
-# the companion tier of the same float, pr <-> slow, the --runslow cache holding every per-PR program) and saved by
-# runs on main. JAX keys each entry by program, compile options, target and jax/jaxlib
-# version, so an older cache only supplies the programs still valid.
-# Before a save, the entries this run neither read nor wrote are deleted (the restored files are dated 1970, so the
-# first read of each updates its access time), so a saved cache holds exactly its suite's programs and does not grow
-# with every pin bump; after a save, older caches of the same suite, tier and processor are deleted
-# (.github/jax_cache_prune.sh) to stay in the repository's 10 GB budget. A manual run with jax_cache false starts cold
-# and saves nothing (the cold-cache time of each job); a manual run with jax_cache true on a branch saves into that
-# branch's cache scope, so the next manual run there measures the warm time (main never restores a branch's caches).
-# pytest runs on the runner's 4 cores with pytest-xdist (-n 4; beam --runslow: 2) with --dist worksteal (idle workers
-# take queued tests from busy ones; the no-JAX jobs use loadfile). Under loadfile (one file per worker) a file's cold
-# compiles all fall on one worker: calo moved off it when test_device_chain.py alone held one worker for 16 min, crv
-# when test_design_swap.py and test_design_below.py each held one for 10-13 min (a few module fixtures are then built
-# once per worker). The longest
-# suites, umbrella, crv and beam, are split by test file into three jobs each, "suite (<suite> K/3)"
-# (.github/ci_shard.py: every test file runs in exactly one shard, balanced by .github/ci_shard_weights.json), each
-# shard with its own compilation cache; the --runslow tier has its own weights. With two shards a cold-cache crv or
-# umbrella shard took 15-16 min.
-# In the --runslow tier beam's three heaviest device test files (test_ptgt_chain_jax.py, test_tsdevice.py,
-# test_cechain_jax.py) each get a runner of their own (per PR two may share one: the per-PR weights currently put
-# test_cechain_jax.py and test_ptgt_chain_jax.py in one shard; with test_tsdevice.py and test_ptgt_chain_jax.py in one
-# of two shards, a cold run peaked at 6.4 and 6.6 GB of the 16), and its
-# --runslow shards run two pytest workers (matrix "workers_slow"; four elsewhere): with four, one beam shard of the
-# --runslow tier filled the runner's 16 GB (15.6 GB used, 2.8 GB swapped, workers at 6.6/4.6/2.1/2.0 GB) and the runner
-# was shut down. With two shards and two workers, the shard holding test_tsdevice.py and test_cechain_jax.py peaked
-# at 13-14 GB and then filled the runner in both float tiers (15.7 GB used, 2.2-2.7 GB swapped, one worker at 11.5-11.8
-# GB). The pytest step logs the runner's memory once a minute ("[mem]" lines), so a runner that is lost mid-run ("lost
-# communication with the server", "received a shutdown signal") leaves its last memory reading in the log.
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, labeled]
-  push:
-    branches: [main]
-  schedule:
-    - cron: "41 5 * * *"    # nightly: --runslow (NIGHTLY_CRON in ci_tier.sh)
-    - cron: "11 3 * * 0"    # weekly (Sunday): core suite, --runweekly -m weekly (WEEKLY_CRON in ci_tier.sh)
-    - cron: "41 7 * * *"    # nightly float32: per-PR tier with MU2EFS_DEVICE_FLOAT=float32 (F32_CRON in ci_tier.sh)
   workflow_dispatch:
     inputs:
       runslow:
-        description: "also run the @pytest.mark.slow tests (--runslow)"
         type: boolean
         default: true
       weekly:
-        description: "run only the @pytest.mark.weekly validations of the core suite (--runweekly -m weekly); overrides runslow"
         type: boolean
         default: false
       device_float:
-        description: "device float of the suites (MU2EFS_DEVICE_FLOAT); float32 skips the no-JAX jobs"
         type: choice
         options: [float64, float32]
         default: float64
       jax_cache:
-        description: "restore the JAX compilation cache (false: every job compiles cold, nothing is saved)"
         type: boolean
         default: true
 permissions:
   contents: read
-# A pull request or a push to main cancels the older run of its own group (adding a label other than runslow starts a
-# run of its own group whose jobs all skip, so it cancels nothing). Scheduled and manual runs have their own
-# group per schedule (and per device float for manual runs) and are never cancelled, so a push to main does not cancel
-# the nightly, weekly or float32 tier, and one schedule never waits behind or drops another (a new one waits).
-concurrency:
-  group: >-
-    tests-${{ github.event.action == 'labeled' && github.event.label.name != 'runslow' && github.run_id
-    || github.event.pull_request.number || format('{0}-{1}-{2}', github.ref, github.event_name,
-    github.event.schedule || inputs.device_float) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 jobs:
-  suite:
-    name: suite (${{ matrix.suite }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
-    if: github.event.action != 'labeled' || github.event.label.name == 'runslow'
+  dbg:
+    name: k2dbg (${{ matrix.case }})
     runs-on: ubuntu-24.04
-    # 15 minutes for the per-PR tier (pushes, pull requests); 50 for a pull request with the runslow label; 90 for the
-    # nightly, weekly and manual runs
-    timeout-minutes: >-
-      ${{ (github.event_name == 'push' || github.event_name == 'pull_request'
-      && !contains(github.event.pull_request.labels.*.name, 'runslow')) && 15
-      || github.event_name == 'pull_request' && 50 || 90 }}
-    permissions:
-      contents: read
-      actions: write    # .github/jax_cache_prune.sh deletes this suite's older caches after a save on main
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - suite: core
-            dir: core
-            path: core:crv:beam
-            deps: '^(core|crv|beam)(/|$)'
-          - suite: crv
-            dir: crv
-            path: crv:core
-            deps: '^(crv|core)(/|$)'
-            shard: 1/3
-            cache: crv-s1
-          - suite: crv
-            dir: crv
-            path: crv:core
-            deps: '^(crv|core)(/|$)'
-            shard: 2/3
-            cache: crv-s2
-          - suite: crv
-            dir: crv
-            path: crv:core
-            deps: '^(crv|core)(/|$)'
-            shard: 3/3
-            cache: crv-s3
-          - suite: tracker
-            dir: tracker
-            path: tracker:core
-            deps: '^(tracker|core)(/|$)'
-          - suite: beam
-            dir: beam
-            path: beam:core:calo           # beamfastsim.edepana draws calorimeter showers (calofastsim)
-            deps: '^(beam|core|calo)(/|$)'
-            shard: 1/3           # three shards: one heavy device file per runner (see the header)
-            cache: beam-s1
-            workers_slow: 2      # --runslow: four workers filled the runner's 16 GB (see the header)
-          - suite: beam
-            dir: beam
-            path: beam:core:calo
-            deps: '^(beam|core|calo)(/|$)'
-            shard: 2/3
-            cache: beam-s2
-            workers_slow: 2
-          - suite: beam
-            dir: beam
-            path: beam:core:calo
-            deps: '^(beam|core|calo)(/|$)'
-            shard: 3/3
-            cache: beam-s3
-            workers_slow: 2
-          - suite: umbrella
-            dir: .
-            path: beam:core:tracker:crv:cosmic:stopper
-            deps: '.'
-            shard: 1/3           # test files split by .github/ci_shard.py; container/tests runs in shard 1
-            cache: umbrella-s1
-          - suite: umbrella
-            dir: .
-            path: beam:core:tracker:crv:cosmic:stopper
-            deps: '.'
-            shard: 2/3
-            cache: umbrella-s2
-          - suite: umbrella
-            dir: .
-            path: beam:core:tracker:crv:cosmic:stopper
-            deps: '.'
-            shard: 3/3
-            cache: umbrella-s3
-          - suite: calo
-            dir: calo
-            path: calo:beam:core
-            deps: '^(calo|core|beam)(/|$)'
-          - suite: cosmic
-            dir: cosmic
-            path: cosmic:core
-            deps: '^(cosmic|core)(/|$)'
-          - suite: stopper
-            dir: stopper
-            path: stopper:tracker:core:calo:beam
-            deps: '^(stopper|tracker|core|calo|beam)(/|$)'
-          - suite: mcp
-            dir: fastsim-mcp
-            path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:stopper:.   # the approximation declarations of every package
-            deps: '^(fastsim-mcp|core|beam|calo|crv|cosmic|stopper|mixing|trigger)(/|$)|^docs/approximations\.md$'
-    env:
-      JAX_PLATFORMS: cpu
-      PYTHONDONTWRITEBYTECODE: "1"
-      CACHE: ${{ matrix.cache || matrix.suite }}    # JAX compilation cache name: the suite, or the suite's shard
-      JAX_COMPILATION_CACHE_DIR: ${{ github.workspace }}/.jax-cache
-      JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS: "0"
-      JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES: "0"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Decide (run or skip; per-PR tier or --runslow)
-        id: tier
-        env:
-          EVENT: ${{ github.event_name }}
-          SCHEDULE: ${{ github.event.schedule }}
-          DISPATCH_RUNSLOW: ${{ inputs.runslow }}
-          DISPATCH_WEEKLY: ${{ inputs.weekly }}
-          DISPATCH_FLOAT: ${{ inputs.device_float }}
-          RUNSLOW_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'runslow') }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          DEPS: ${{ matrix.deps }}
-          SUITE: ${{ matrix.suite }}
-          DIR: ${{ matrix.dir }}
-        run: bash .github/ci_tier.sh
-      - uses: actions/setup-python@v5
-        if: steps.tier.outputs.run == 'true'
-        with:
-          python-version: "3.13"
-          cache: pip
-          cache-dependency-path: core/ci/requirements.txt
-      - name: Python packages
-        if: steps.tier.outputs.run == 'true'
-        run: python -m pip install -q -r core/ci/requirements.txt pytest-xdist==3.9.0
-      - name: MCP packages (mcp suite)
-        if: matrix.suite == 'mcp' && steps.tier.outputs.run == 'true'
-        run: python -m pip install -q -r fastsim-mcp/ci/requirements.txt
-      - name: Cache key
-        id: key
-        if: steps.tier.outputs.run == 'true'
-        env:
-          TIER: ${{ steps.tier.outputs.tier }}
-        run: |
-          case "$TIER" in
-            pr) alt=slow ;; slow) alt=pr ;; f32-pr) alt=f32-slow ;; f32-slow) alt=f32-pr ;;
-            f32-*) alt=f32-pr ;; *) alt=pr ;;
-          esac
-          # XLA's CPU programs are compiled for the runner's processor, and the compilation cache key holds it: a
-          # cache saved on another processor model is never read, so each model has its own cache
-          model=$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1)
-          cpu=$(printf '%s' "$model" | sha256sum | cut -c1-8)
-          echo "processor: $model ($cpu)"
-          echo "cpu=$cpu" >> "$GITHUB_OUTPUT"
-          echo "prefix=jax2-$CACHE-$TIER-$cpu-${{ hashFiles('core/ci/requirements.txt') }}-" >> "$GITHUB_OUTPUT"
-          echo "alt=$alt" >> "$GITHUB_OUTPUT"
-      - name: Restore the JAX compilation cache
-        id: restore
-        if: steps.tier.outputs.run == 'true' && (github.event_name != 'workflow_dispatch' || inputs.jax_cache)
-        uses: actions/cache/restore@v4
-        with:
-          path: .jax-cache
-          key: ${{ steps.key.outputs.prefix }}${{ github.sha }}
-          restore-keys: |
-            ${{ steps.key.outputs.prefix }}
-            jax2-${{ env.CACHE }}-${{ steps.tier.outputs.tier }}-${{ steps.key.outputs.cpu }}-
-            jax2-${{ env.CACHE }}-${{ steps.key.outputs.alt }}-${{ steps.key.outputs.cpu }}-
-      - name: Date the restored cache entries 1970 (a read this run then updates their access time)
-        if: steps.tier.outputs.run == 'true'
-        run: |
-          mkdir -p .jax-cache
-          find .jax-cache -type f -exec touch -d @0 {} +
-          touch "$RUNNER_TEMP/jax-cache-start"
-      - name: Install beam as a package
-        if: matrix.suite == 'beam' && steps.tier.outputs.run == 'true'
-        run: |
-          python -m pip install -q --no-deps ./beam
-          cd "$RUNNER_TEMP" && python -c "import beamfastsim; print(beamfastsim.__file__)"
-      - name: Cache the public Offline files
-        if: steps.tier.outputs.run == 'true'
-        uses: actions/cache@v4
-        with:
-          # fixed Offline tags: the files change only when offline_data.sh does (a ref argument or TEMPLATE_REF set
-          # here would have to join the key)
-          path: ${{ runner.temp }}/offline_data
-          key: offline-data-${{ hashFiles('core/ci/offline_data.sh') }}
-      - name: Public Offline files
-        if: steps.tier.outputs.run == 'true'
-        run: |
-          bash core/ci/offline_data.sh "$RUNNER_TEMP/offline_data"
-          echo "MU2E_SEARCH_PATH=$RUNNER_TEMP/offline_data" >> "$GITHUB_ENV"
-      - name: pytest
-        if: steps.tier.outputs.run == 'true'
-        timeout-minutes: ${{ github.event_name == 'pull_request' && 45 || 85 }}
-        run: |
-          export PYTHONPATH=$(echo "${{ matrix.path }}" | tr ':' '\n' | sed "s#^#$GITHUB_WORKSPACE/#" | paste -sd:)
-          export MU2EFS_DEVICE_FLOAT=${{ steps.tier.outputs.float }}
-          # memory once a minute: used/total, swap, and the four largest python processes (the pytest workers)
-          ( while sleep 60; do
-              echo "[mem] $(date -u +%H:%M:%S) $(free -m | awk '/^Mem:/{printf "%d/%d MB used", $3, $2} /^Swap:/{printf ", swap %d MB", $3}');" \
-                "python RSS MB: $(ps -eo rss=,comm= --sort=-rss | awk '$2 ~ /^python/ {printf "%d ", $1 / 1024; if (++n == 4) exit}')"
-            done ) &
-          memlog=$!
-          trap 'kill $memlog 2>/dev/null' EXIT
-          cd "${{ matrix.dir }}"
-          tests=tests
-          if [ -n "${{ matrix.shard }}" ]; then
-            shard="$GITHUB_WORKSPACE/.github/ci_shard.py ${{ matrix.suite }} tests"
-            shard="$shard --tier ${{ steps.tier.outputs.tier }}"
-            python $shard --check "${{ matrix.shard }}"
-            tests=$(python $shard "${{ matrix.shard }}")
-          fi
-          dist=${{ matrix.dist || 'worksteal' }}; workers=${{ matrix.workers || 4 }}
-          case "${{ steps.tier.outputs.tier }}" in
-            slow|f32-slow)
-              dist=${{ matrix.dist_slow || matrix.dist || 'worksteal' }}
-              workers=${{ matrix.workers_slow || matrix.workers || 4 }} ;;
-          esac
-          python -m pytest -q -p no:cacheprovider -n $workers --dist $dist --durations=15 \
-            --junitxml="$RUNNER_TEMP/junit/${{ env.CACHE }}.xml" -o junit_family=xunit1 ${{ steps.tier.outputs.args }} $tests
-          if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/3' }}" = 1/3 ]; then
-            python -m pytest -q -p no:cacheprovider container/tests
-          fi
-      - name: Test IDs and durations (junit XML; .github/ci_shard_weights.json is rebalanced from these)
-        if: always() && steps.tier.outputs.run == 'true'
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: junit-${{ env.CACHE }}-${{ steps.tier.outputs.tier }}
-          path: ${{ runner.temp }}/junit/
-          retention-days: 14
-          if-no-files-found: ignore
-      - name: JAX cache entries used, unused, new and largest; unused ones dropped before a save
-        if: always() && steps.tier.outputs.run == 'true'
-        continue-on-error: true
-        env:
-          MATCHED: ${{ steps.restore.outputs.cache-matched-key }}
-          CPU: ${{ steps.key.outputs.cpu }}
-        run: |
-          echo "[jax-cache] processor $CPU; restored ${MATCHED:-nothing}"
-          total=$(find .jax-cache -type f | wc -l)
-          new=$(find .jax-cache -type f -newer "$RUNNER_TEMP/jax-cache-start" | wc -l)
-          unused=$(find .jax-cache -type f ! -anewer "$RUNNER_TEMP/jax-cache-start" | wc -l)
-          echo "[jax-cache] files $total, size $(du -sm .jax-cache | cut -f1) MB; new $new; restored and read" \
-               "$((total - new - unused)); restored and unused $unused ($(find .jax-cache -type f ! -anewer \
-               "$RUNNER_TEMP/jax-cache-start" -printf '%s\n' | awk '{s += $1} END {printf "%d", s / 1048576}') MB)"
-          find .jax-cache -type f -printf '%s %f\n' | sort -rn | head -5 \
-            | awk '{printf "[jax-cache] %6.1f MB %s\n", $1 / 1048576, $2}'
-          find .jax-cache -type f ! -anewer "$RUNNER_TEMP/jax-cache-start" -delete
-          echo "[jax-cache] kept $(find .jax-cache -type f | wc -l) files, $(du -sm .jax-cache | cut -f1) MB"
-      - name: Save the JAX compilation cache (main; and manual runs, in their branch's cache scope)
-        if: >-
-          steps.tier.outputs.run == 'true' && (github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-          || github.event_name == 'workflow_dispatch') && (github.event_name != 'workflow_dispatch' || inputs.jax_cache)
-        uses: actions/cache/save@v4
-        with:
-          path: .jax-cache
-          key: ${{ steps.key.outputs.prefix }}${{ github.sha }}
-      - name: Prune older JAX caches of this suite and tier (main only; elsewhere list them)
-        if: steps.tier.outputs.run == 'true'
-        continue-on-error: true    # a failed prune never fails the suite
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MODE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'delete' || 'list' }}
-        run: >-
-          bash .github/jax_cache_prune.sh "$CACHE" "${{ steps.tier.outputs.tier }}"
-          "${{ steps.key.outputs.prefix }}${{ github.sha }}" "$MODE"
-  nojax:
-    name: no JAX (${{ matrix.suite }})
-    if: github.event.action != 'labeled' || github.event.label.name == 'runslow'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - suite: core
-            dir: core
-            path: core:crv:beam
-            deps: '^(core|crv|beam)(/|$)'
-          - suite: crv
-            dir: crv
-            path: crv:core
-            deps: '^(crv|core)(/|$)'
-          - suite: tracker
-            dir: tracker
-            path: tracker:core
-            deps: '^(tracker|core)(/|$)'
-          - suite: beam
-            dir: beam
-            path: beam:core:calo           # beamfastsim.edepana draws calorimeter showers (calofastsim)
-            deps: '^(beam|core|calo)(/|$)'
-          - suite: umbrella
-            dir: .
-            path: beam:core:tracker:crv:cosmic:stopper
-            deps: '.'
-          - suite: calo
-            dir: calo
-            path: calo:beam:core
-            deps: '^(calo|core|beam)(/|$)'
-          - suite: cosmic
-            dir: cosmic
-            path: cosmic:core
-            deps: '^(cosmic|core)(/|$)'
-          - suite: stopper
-            dir: stopper
-            path: stopper:tracker:core:calo:beam
-            deps: '^(stopper|tracker|core|calo|beam)(/|$)'
-          - suite: mcp
-            dir: fastsim-mcp
-            path: fastsim-mcp:core:beam:calo:crv:tracker:cosmic:stopper:.   # the approximation declarations of every package
-            deps: '^(fastsim-mcp|core|beam|calo|crv|cosmic|stopper|mixing|trigger)(/|$)|^docs/approximations\.md$'
+        case: [grad32, exactlen, louis, mclose, fclose]
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Decide (run or skip)
-        id: tier
-        env:
-          EVENT: ${{ github.event_name }}
-          SCHEDULE: ${{ github.event.schedule }}
-          DISPATCH_WEEKLY: ${{ inputs.weekly }}
-          DISPATCH_FLOAT: ${{ inputs.device_float }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          DEPS: ${{ matrix.deps }}
-          SUITE: ${{ matrix.suite }}
-          DIR: ${{ matrix.dir }}
-          NOJAX: "true"
-        run: bash .github/ci_tier.sh
       - uses: actions/setup-python@v5
-        if: steps.tier.outputs.run == 'true'
         with:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: core/ci/requirements.txt
-      - name: Python packages without JAX
-        if: steps.tier.outputs.run == 'true'
-        run: |
-          grep -v -E '^(jax|jaxlib)==' core/ci/requirements.txt > "$RUNNER_TEMP/requirements-nojax.txt"
-          python -m pip install -q -r "$RUNNER_TEMP/requirements-nojax.txt" pytest-xdist==3.9.0
-          if python -c 'import jax' 2>/dev/null; then echo 'JAX is installed'; exit 1; fi
-          if [ "${{ matrix.suite }}" = mcp ]; then python -m pip install -q -r fastsim-mcp/ci/requirements.txt; fi
-      - name: Cache the public Offline files
-        if: steps.tier.outputs.run == 'true'
-        uses: actions/cache@v4
+      - run: python -m pip install -q -r core/ci/requirements.txt pytest
+      - uses: actions/cache@v4
         with:
-          # fixed Offline tags: the files change only when offline_data.sh does (a ref argument or TEMPLATE_REF set
-          # here would have to join the key)
           path: ${{ runner.temp }}/offline_data
           key: offline-data-${{ hashFiles('core/ci/offline_data.sh') }}
-      - name: Public Offline files
-        if: steps.tier.outputs.run == 'true'
-        run: |
+      - run: |
           bash core/ci/offline_data.sh "$RUNNER_TEMP/offline_data"
           echo "MU2E_SEARCH_PATH=$RUNNER_TEMP/offline_data" >> "$GITHUB_ENV"
-      - name: pytest
-        if: steps.tier.outputs.run == 'true'
+      - name: case
+        timeout-minutes: 85
         run: |
-          export PYTHONPATH=$(echo "${{ matrix.path }}" | tr ':' '\n' | sed "s#^#$GITHUB_WORKSPACE/#" | paste -sd:)
-          cd "${{ matrix.dir }}" && python -m pytest -q -p no:cacheprovider -n 4 --dist loadfile --durations=15 tests
-          if [ "${{ matrix.suite }}" = umbrella ]; then python -m pytest -q -p no:cacheprovider container/tests; fi
+          export PYTHONPATH=$GITHUB_WORKSPACE/crv:$GITHUB_WORKSPACE/core:$GITHUB_WORKSPACE/crv/tests
+          cd crv && python -u tests/k2dbg.py ${{ matrix.case }}
