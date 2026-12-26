@@ -42,10 +42,10 @@ def _select(s):
     return s.merge(keep, on=T.KEY)
 
 
-def _first(s):
+def _first(s, origin=geometry.DETECTOR_ORIGIN_EXTRACTED):
     f = s.sort_values("t").groupby(T.KEY, sort=False).first().reset_index()
     p = np.sqrt(f.px ** 2 + f.py ** 2 + f.pz ** 2)
-    pos = geometry.to_mu2e(f[["x0", "y0", "z0"]].to_numpy())
+    pos = geometry.to_mu2e(f[["x0", "y0", "z0"]].to_numpy(), origin)
     return {"p": p.to_numpy(), "ux": (f.px / p).to_numpy(), "uy": (f.py / p).to_numpy(), "uz": (f.pz / p).to_numpy(),
             "x": pos[:, 0], "y": pos[:, 1], "z": pos[:, 2]}
 
@@ -171,9 +171,11 @@ def _same_primary_straw(fast, g4, gen):
     return paired.row_f.to_numpy(), paired.row_g.to_numpy()
 
 
-def run(inputs, outdir, compare=None, **kw):
+def run(inputs, outdir, compare=None, gdml=None, **kw):
     if not compare:
         raise SystemExit("v1compare FAST --compare G4REF")
+    reg = geometry.geometry_for_gdml(gdml) if gdml else None   # --geometry: entry positions in that Mu2e frame
+    origin = reg.origin_array if reg is not None else geometry.DETECTOR_ORIGIN_EXTRACTED
     lt_f, lt_r = T.livetime(T.expand(inputs)), T.livetime(T.expand(compare))
     fa, ra = _primary_steps(inputs), _primary_steps(compare)
     f, r = _select(fa), _select(ra)
@@ -198,7 +200,7 @@ def run(inputs, outdir, compare=None, **kw):
     out["eion_keV"]["mpv_ratio_minus_1"] = mf / mr - 1
     out["eion_keV"]["mpv_ratio_err"] = float(mf / mr * np.hypot(sf / mf, sr / mr))
     out["eion_band"] = _band(ef, er)
-    a, b = _first(f), _first(r)
+    a, b = _first(f, origin), _first(r, origin)
     out["first_straw"] = {}
     for k in ("p", "ux", "uy", "uz", "x", "z"):
         out["first_straw"][k] = {"median_fast": float(np.median(a[k])), "median_g4": float(np.median(b[k])),

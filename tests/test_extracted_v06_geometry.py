@@ -15,6 +15,8 @@ def _config(path):
     try:
         return geo.read_offline_config(path, tag=geo.EXTRACTED_V06_TAG)
     except FileNotFoundError as e:
+        if os.environ.get("CI"):   # CI lays the pinned tree out first (core/ci/offline_data.sh): a miss is a failure
+            raise
         pytest.skip(str(e))
 
 

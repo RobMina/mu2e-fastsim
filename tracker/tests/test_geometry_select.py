@@ -39,9 +39,9 @@ def test_straw_geometry_origin_default_and_check():
     assert np.array_equal(g.origin, G.DETECTOR_ORIGIN_EXTRACTED) and g.origin is not G.DETECTOR_ORIGIN_EXTRACTED
     assert np.array_equal(dataclasses.replace(g, mid=g.mid + 1.0).origin, g.origin)
     assert np.array_equal(_geometry(V06.origin).origin, V06.origin_array)
-    for bad in ([1.0, 2.0], [0.0, 0.0, np.nan]):
+    for bad in ([1.0, 2.0], [0.0, 0.0, np.nan]):   # valid straws, bad origin only
         with pytest.raises(ValueError, match="origin"):
-            _geometry(bad)
+            dataclasses.replace(g, origin=bad)
 
 
 # --------------------------------------------------------------------------------------------- GDML file name -> origin
@@ -145,7 +145,9 @@ def _gen(n, rng, origin):
 POS = [f"{c}{e}" for e in "01" for c in "xyz"]
 
 
-def _moved_pair(backend, interior):
+def _moved_pair(backend, interior, vertices=None):
+    """make_steps on the same muons about the v04 and the v06 origin; vertices: a list that receives each call's
+    make_steps.path_vertices (the interior path behind the tracker VD crossings, exit scatter included)."""
     o4, o6 = V04.origin_array, V06.origin_array
     out = []
     for o in (o4, o6):
@@ -153,18 +155,81 @@ def _moved_pair(backend, interior):
         if interior:
             kw.update(interior=_interior(o), exit_scatter=backend == "numpy")
         out.append(st.make_steps(_gen(200, np.random.default_rng(21), o), _geometry(o), np.random.default_rng(5), **kw))
+        if vertices is not None:
+            vertices.append(st.make_steps.path_vertices)
     return out
 
 
 @pytest.mark.parametrize("interior", [False, True])
 def test_moved_tracker_writes_the_same_detector_frame_steps_numpy(interior):
-    (a, pa), (b, pb) = _moved_pair("numpy", interior)
+    vert = []
+    (a, pa), (b, pb) = _moved_pair("numpy", interior, vert)
     assert len(a) > 100 and list(a.columns) == list(b.columns)
     rest = [c for c in a.columns if c not in POS]
     pd.testing.assert_frame_equal(a[rest], b[rest], rtol=1e-9, atol=1e-9)
     pd.testing.assert_frame_equal(a[POS], b[POS], rtol=0, atol=1e-8)
     pd.testing.assert_frame_equal(pa, pb, rtol=1e-9, atol=1e-6)
+    if interior:   # interior + exit scatter: the VD-crossing path is the same in the detector frame
+        va, vb = vert
+        assert va is not None and len(va) > 100 and (va.path > 0).any()
+        xyz = list("xyz")
+        pd.testing.assert_frame_equal(va.drop(columns=xyz), vb.drop(columns=xyz), rtol=1e-9, atol=1e-9)
+        pd.testing.assert_frame_equal(va[xyz], vb[xyz], rtol=0, atol=1e-8)
 
+
+def _exit_lines(n=400):
+    rng = np.random.default_rng(4)
+    x = np.c_[rng.uniform(-700, 700, (n, 2)), rng.uniform(-1600, 1600, n)]   # detector frame, in and out of the envelope
+    d = rng.normal(size=(n, 3))
+    return x, d / np.linalg.norm(d, axis=1)[:, None]
+
+
+def test_envelope_exit_follows_the_origin_numpy():
+    x, d = _exit_lines()
+    a = st._envelope_exit(x + V04.origin_array, d, V04.origin_array)
+    b = st._envelope_exit(x + V06.origin_array, d, V06.origin_array)
+    assert (a > 0).sum() > 50
+    np.testing.assert_allclose(a, b, rtol=0, atol=1e-8)
+    it = _interior(V06.origin)   # TrackerInterior keeps its geometry's origin for the exit scatter
+    assert np.array_equal(it.origin, V06.origin_array)
+
+
+def test_envelope_exit_follows_the_origin_jax():
+    pytest.importorskip("jax")
+    from trkfastsim import devfloat
+    from trkfastsim.sim import steps_jax as sj
+    if devfloat.SINGLE:
+        pytest.skip("float64 twin; float32 is covered by test_moved_tracker_steps_jax_float32")
+    x, d = _exit_lines()
+    ref = st._envelope_exit(x + V04.origin_array, d, V04.origin_array)
+    for o in (V04.origin_array, V06.origin_array):
+        got = np.asarray(sj._envelope_exit(x + o, d, None, o))
+        np.testing.assert_allclose(got, ref, rtol=0, atol=1e-8)
+
+
+def test_validators_use_the_geometry_origin():
+    """The validators move detector-frame reference steps to the Mu2e frame with the GDML's origin: the same steps
+    against the moved (v06) straws give the same straw features as against the v04 straws, and no validator calls
+    to_mu2e with the implicit v04 origin."""
+    import ast, inspect
+    from trkfastsim import validation
+    from trkfastsim.validation import stepcheck as SK
+    g4, g6 = _geometry(V04.origin), _geometry(V06.origin)
+    n = 50
+    rng = np.random.default_rng(2)
+    js = rng.integers(0, NSTRAW, n)
+    x0 = g4.mid[js] - V04.origin_array + np.c_[rng.uniform(-400, 400, n), rng.uniform(-2, 2, (n, 2))]
+    x1 = x0 + np.c_[rng.uniform(-3, 3, n), rng.uniform(-1, 1, (n, 2))]
+    s = pd.DataFrame({"upanel": 0, "straw": js, **{f"{c}0": x0[:, i] for i, c in enumerate("xyz")},
+                      **{f"{c}1": x1[:, i] for i, c in enumerate("xyz")}, "px": 0.0, "py": -500.0, "pz": 0.0})
+    for a, b in zip(SK._features(s, g4), SK._features(s, g6)):
+        np.testing.assert_allclose(a, b, rtol=0, atol=1e-6)
+    import importlib
+    for name in ("v0check", "stepcheck", "msccheck", "worldcheck", "seccensus", "seedcheck", "v1compare"):
+        tree = ast.parse(inspect.getsource(importlib.import_module(f"{validation.__name__}.{name}")))
+        bare = [c.lineno for c in ast.walk(tree) if isinstance(c, ast.Call) and getattr(c.func, "attr", None) == "to_mu2e"
+                and len(c.args) + len(c.keywords) < 2]
+        assert not bare, (name, bare)
 
 def _jax_pair_summary():
     """The v04/v06 JAX step tables of _moved_pair compared on (event, sid): row counts, matched fraction and the largest

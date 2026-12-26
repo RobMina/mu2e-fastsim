@@ -1,7 +1,9 @@
 """extracted_v06 (F0): the extracted CRV in the v06 world. The Offline v06 geometry includes v04 and moves only the
 detector train, so the CRV (counters, bars), response, cuts and tier-1b library are v04's and only the GDML world
-differs. The Offline-text tests read the public geometry files at one pinned release (skipped when unreachable)."""
+differs. The Offline-text tests read the public geometry files at one pinned release (skipped when unreachable, except
+on CI, which lays them out first)."""
 import dataclasses
+import os
 
 import numpy as np
 import pytest
@@ -34,6 +36,9 @@ def test_tier1b_default_set_serves_both_extracted_worlds():
         assert spec.name == "strict_v5" and spec.library == "/x/library.root"
     assert tier1b_assets.default_for("run2_v10") is None
     assert tier1b_assets.EXTRACTED_CONFIGS == runconfig.EXTRACTED
+    from crvfastsim.analyses import tier1b as T1B   # tier1b-build keeps the extracted (not per-primary) identity
+    assert not T1B.named("extracted_v04") and not T1B.named("extracted_v06") and not T1B.named(None)
+    assert T1B.named("run2_v10")
 
 
 def test_v1compare_groups_are_the_extracted_ones():
@@ -47,6 +52,8 @@ def _config(path):
     try:
         return geo.read_offline_config(path, tag=geo.EXTRACTED_V06_TAG)
     except FileNotFoundError as e:
+        if os.environ.get("CI"):   # CI lays the pinned tree out first (core/ci/offline_data.sh): a miss is a failure
+            raise
         pytest.skip(str(e))
 
 

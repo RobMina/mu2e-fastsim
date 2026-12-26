@@ -41,8 +41,9 @@ other way round, independently of `steps --geometry`. The fast digitiser takes t
 ## Exporting the v06 GDML
 
 The v06 export uses the recipe of the v04 one (`crv/geometry/fcl/dump_geometry.fcl`: the stock `ExtractedCRY.fcl`
-world, wide world margins, CRV bar printout) with the geometry of Offline's `Mu2eG4/fcl/gdmldump_extracted_v06.fcl`, so
-the two exports differ only by geometry. It needs an Offline that has the v06 file (v13_43_00 or later):
+world, wide world margins, CRV bar printout) with the geometry of Offline's `Mu2eG4/fcl/gdmldump_extracted_v06.fcl`. The
+exports differ by the geometry file and by the Offline release that writes them: v04 comes from MDC2025ay (v13_39_00),
+and v06 needs an Offline that has the v06 file (v13_43_00 or later, SimJob MDC2025bb):
 
     SIMJOB=MDC2025bb crv/geometry/dump_all.sh extracted_v06     # -> $CRVFS_DATA/geometry/mu2e_extracted_v06.gdml
 

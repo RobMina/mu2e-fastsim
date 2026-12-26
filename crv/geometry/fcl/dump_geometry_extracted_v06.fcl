@@ -1,6 +1,7 @@
 # GDML export of the extracted v06 world for the fast simulation (tracker and CRV): dump_geometry.fcl (the v04 export)
-# with the geometry of Offline's Mu2eG4/fcl/gdmldump_extracted_v06.fcl, so the two exports differ only by geometry.
-# Needs an Offline with geom_common_extracted_v06.txt (v13_43_00 or later: SimJob MDC2025bb, the v06 stock sample).
+# with the geometry of Offline's Mu2eG4/fcl/gdmldump_extracted_v06.fcl: the same recipe, so the exports differ by the
+# geometry file and by the Offline release that writes them (v04: MDC2025ay, v13_39_00; v06 needs
+# geom_common_extracted_v06.txt, v13_43_00 or later: SimJob MDC2025bb, the v06 stock sample).
 #include "Production/JobConfig/cosmic/ExtractedCRY.fcl"
 
 source.firstRun : 1400

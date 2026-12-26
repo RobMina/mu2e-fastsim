@@ -79,6 +79,19 @@ def _public_tag(rel):
     return None
 
 
+_REPO = {}   # the CVMFS Stratum-1 client of this process (one catalog download for a whole #include chain), or None
+
+
+def _stratum1():
+    from mu2efastsim import cvmfsget
+    if cvmfsget.Repo not in _REPO:
+        try:
+            _REPO[cvmfsget.Repo] = cvmfsget.Repo("mu2e.opensciencegrid.org")
+        except Exception:   # noqa: BLE001  (unreachable: GitHub only, not retried per file)
+            _REPO[cvmfsget.Repo] = None
+    return _REPO[cvmfsget.Repo]
+
+
 def _fetch_public(rel, tag=None):
     """Sites without a CVMFS mount (UVA, Polaris jobs: the image holds only the extracted counters file): fetch a public
     Offline geometry text file (at OFFLINE_TAG) or single-PE template (at TEMPLATE_TAG) into $CRVFS_OFFLINE_CACHE
@@ -92,12 +105,16 @@ def _fetch_public(rel, tag=None):
     if os.path.exists(dest):
         return dest
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    try:
-        from mu2efastsim import cvmfsget
-        cvmfsget.Repo("mu2e.opensciencegrid.org").fetch(f"/Musings/Offline/{tag}/Offline/{rel}", dest)
-        return dest
-    except Exception:   # noqa: BLE001  (any failure: try GitHub)
-        pass
+    # a private name, then an atomic rename: a concurrent reader (another test worker) never sees a partial file
+    tmp = f"{dest}.{os.getpid()}"
+    repo = _stratum1()
+    if repo is not None:
+        try:
+            repo.fetch(f"/Musings/Offline/{tag}/Offline/{rel}", tmp)
+            os.replace(tmp, dest)
+            return dest
+        except Exception:   # noqa: BLE001  (any failure: try GitHub)
+            pass
     import urllib.request
     url = f"https://raw.githubusercontent.com/Mu2e/Offline/{tag}/{rel}"
     try:
@@ -105,7 +122,6 @@ def _fetch_public(rel, tag=None):
             data = r.read()
     except OSError:
         return None
-    tmp = f"{dest}.{os.getpid()}"
     with open(tmp, "wb") as f:
         f.write(data)
     os.replace(tmp, dest)
