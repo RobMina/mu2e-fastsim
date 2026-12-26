@@ -98,9 +98,9 @@ def test_range_out_drops_and_counts_unfinished_tracks(monkeypatch):
     d = np.tile(s.axes[0], (n, 1))
     p = np.where(np.arange(n) < n // 2, 2000.0, _p_for_range(materials.get(G.AL6061), 2.0))
     counts = {}
-    idx, pos, box, dist, n_air, segs, travelled = S.range_out(sw, o, d, p, np.random.default_rng(3), step_mm=2.0,
-                                                               return_segments=True, counts=counts)
-    assert counts["unfinished"] == n // 2
+    idx, pos, box, dist, n_air, segs, travelled, unf = S.range_out(sw, o, d, p, np.random.default_rng(3),
+                                                                    step_mm=2.0, return_segments=True, counts=counts)
+    assert counts["unfinished"] == n // 2 and unf.tolist() == [True] * (n // 2) + [False] * (n - n // 2)
     assert set(idx) == set(range(n // 2, n)) and n_air == 0
     assert len(travelled) == n and set(np.asarray(segs[0], int)) == set(range(n))
 

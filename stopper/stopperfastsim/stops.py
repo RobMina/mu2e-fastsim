@@ -133,11 +133,11 @@ def range_out(sw, o, d, p, rng, step_mm=STEP_MM, return_segments=False, counts=N
     """Muons entering the stopper's bounding box at o along d with |p| p: step_transport through the stopper's pieces.
     Returns (indices of the muons that stop in a box, stop positions [k, 3], box index [k], path in the box [k],
     number stopped in air with no box within SNAP_MM); with return_segments also (step_transport's segments, path
-    travelled per muon [n]) for box_crossings. A muon still inside the box after max_iter steps (step_transport's
-    unfinished="return") is not a stop: it is dropped and counted in counts["unfinished"] when a dict is given, so one
-    track cannot abort a batch; its segments end where it was left."""
+    travelled per muon [n], unfinished mask [n]) for box_crossings. A muon still inside the box after max_iter steps
+    (step_transport's unfinished="return") is not a stop: it is dropped and counted in counts["unfinished"] when a
+    dict is given, so one track cannot abort a batch; its segments end where it was left."""
     empty = (np.zeros(0, int), np.zeros((0, 3)), np.zeros(0, int), np.zeros(0), 0)
-    no_segs = ((np.zeros(0),) * 6, np.zeros(len(o)))
+    no_segs = ((np.zeros(0),) * 6, np.zeros(len(o)), np.zeros(len(o), bool))
     if not len(o):
         return empty + no_segs if return_segments else empty
     lo, hi = sw.stack.global_bbox(1.0)
@@ -149,7 +149,7 @@ def range_out(sw, o, d, p, rng, step_mm=STEP_MM, return_segments=False, counts=N
     if counts is not None:
         counts["unfinished"] = counts.get("unfinished", 0) + int(unfinished.sum())
     tr_, start, dirn, offset = segs[0].astype(int), segs[1], segs[2], segs[5]
-    extra = (segs, dist) if return_segments else ()
+    extra = (segs, dist, unfinished) if return_segments else ()
     if not len(tr_):
         return empty + extra
     # step_transport drops a track whose |p| falls to 1 MeV/c without the ranged-out flag (and draws its last segment
@@ -263,7 +263,7 @@ def to_plane_states(gen, stacks, geom, world, rng, pad=PAD_MM, sliced_msc=True):
 def stops_in(ps, k, stack, rng, step_mm=STEP_MM, sw=None, record=False):
     """S1, per stack: stack number k of to_plane_states(ps) from the plane to its stops. Returns (stops, counts) as
     stop_points, and with record also (entered, crossings): every muon that enters the stack's box (KEY, mukey, pdg,
-    t0, t_entry [ns], p_plane, p_entry, stopped, stop box) and its path in each box (box_crossings, with KEY, mukey and
+    t0, t_entry [ns], p_plane, p_entry, stopped, stop box, unfinished) and its path in each box (box_crossings, with KEY, mukey and
     the entry time t_ns [ns] at the muon's speed at the plane)."""
     sw = sw or StopperWorld(stack)
     counts = {"muons": ps["muons"], "preselected": ps["preselected"][k]}
@@ -310,7 +310,7 @@ def stops_in(ps, k, stack, rng, step_mm=STEP_MM, sw=None, record=False):
     out["t"] = t_plane[m] + (tin[m] + dist) / (beta * C_MM_NS)   # plane -> stop at beta at the plane (slow end < 1 ns)
     if not record:
         return out, counts
-    segs, dist_all = r[5], r[6]
+    segs, dist_all, unf = r[5], r[6], r[7]
     ent = mu.loc[a, KEY + ["mukey", "pdg", "t"]].reset_index(drop=True).rename(columns={"t": "t0"})
     ent["t_entry"] = t_plane[a] + tin[a] / (beta_all[a] * C_MM_NS)
     ent["p_plane"] = p[a]
@@ -319,6 +319,7 @@ def stops_in(ps, k, stack, rng, step_mm=STEP_MM, sw=None, record=False):
     ent.loc[s, "stopped"] = True
     ent["stop_box"] = -1
     ent.loc[s, "stop_box"] = box
+    ent["unfinished"] = np.asarray(unf, bool)        # left inside the box at the step cap: path cut short, never tagged
     cr = box_crossings(sw, segs, dist_all)
     j = cr.track.to_numpy()
     cr = pd.concat([ent.loc[j, KEY + ["mukey"]].reset_index(drop=True), cr.drop(columns="track")], axis=1)
