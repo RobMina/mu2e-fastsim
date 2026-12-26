@@ -8,11 +8,19 @@ light-yield and threshold nuisances) and four offsets per line, through the expe
 
     m       = log E[PE]                                                    (floored at ``pe_floor``)
     v       = sigma_0^2 + excess exp(-m),   log q ~ Normal(m - v / 2, sqrt(v))  (the log-normal mean match; ``jensen``)
-    seen    if log q >= log threshold[sector] + tau[sector]
-    + a background pulse in the gate with probability ``p_bkg`` (charge log-normal ``bkg_mu_logq``, ``bkg_log_sigma_q``)
+    seen    with probability Phi((log q - log threshold[sector] - tau[sector]) / w)  (w = ``threshold_width``;
+            w = 0: the hard cut, allowed only when no threshold floats: a floated hard threshold has no interior optimum)
+    + a passing background pulse in the gate with probability ``p_bkg`` (log-normal ``bkg_mu_logq``, ``bkg_log_sigma_q``)
 
 per slot ``hepsimlib.likelihood.censored.censored_charge_nll`` (the charge-only form of the censored crossing likelihood
 of ``objective.ex_expected`` and K2's rows). Time is used only to gate the pulses (:func:`observe`), not fitted.
+
+Approximations, for data: the slots are independent given the line, so the energy-deposit fluctuation the SiPMs of one
+bar share is left out (it widens the seen-charge spread and correlates the silent slots of a layer); a signal and a
+background pulse in one slot count as the signal, while :func:`observe` keeps the larger pulse; the selection below is
+"any live slot seen" per layer, which the reconstruction's coincidence (adjacency, timing, its own threshold) only
+approximates. The soft threshold stands for the reconstruction's pulse-height threshold seen in charge: the
+reconstruction's own cut must lie well below the model's turn-on, since :func:`observe` applies no charge cut.
 
 **Selection.** A line enters the sample because its event had a coincidence: at least ``k`` of the layers of each
 required sector fired. The likelihood is conditional on it: the NLL of a line gets ``+ log P(selection)``, with a
@@ -20,11 +28,13 @@ layer firing when any of its live slots is seen (``1 - prod P(silent)``) and the
 ``hepsimlib.likelihood.coincidence`` (layers independent given the line).
 
 **Lines.** The plan's lines are the measured lines. Each line moves by four nuisances ``nu`` in a frame transverse to its
-direction (:func:`line_frame`): two offsets of its plan point (mm) and two direction changes (mrad). They are profiled
+direction (:func:`line_frame`): two offsets of its plan point (mm) and two direction changes (mrad) about that point
+(the plan's directions must be unit vectors). They are profiled
 per line: the objective is a sum over lines, each line's term depends on the shared parameters and its own four
 offsets, so the fit is block-arrow (``hepsimlib.fit.blockfit``: exact Hessian blocks from Hessian-vector products, Schur
-elimination). An optional Gaussian prior per offset (``prior_sigma``) keeps a direction the CRV does not measure (for
-example along the bars of the only sector a line crosses) finite.
+elimination). An optional Gaussian prior on the offsets (``prior_sigma``: one width for both point offsets, one for both
+direction changes, since the transverse frame has no physical orientation) keeps directions the CRV does not measure
+finite.
 
 The candidate bars of each line are fixed by the plan: every step must stay inside its margin
 (:func:`chords.covers`); :meth:`PatternLikelihood.fit` checks the result and raises if it does not.
@@ -34,7 +44,8 @@ Usage::
     resp = expected.ChordResponse(L, pl, cfg, scfg, tables, pmap, t0=t0, beta=beta, dedx=dedx)
     obs = observe(resp, line_event, pulses, t_expected=resp(theta0, params0)["time"], window=(-20.0, 30.0))
     glob = Globals(L, params0, align=[("gap", (0, 0)), ("gap", (0, 1))], yield_sectors=[0], threshold_sectors=[0])
-    lik = PatternLikelihood(resp, obs, ChargeModel(np.log(thresholds)), glob, coincidence={"EX": 3})
+    lik = PatternLikelihood(resp, obs, ChargeModel(np.log(thresholds), threshold_width=0.15), glob,
+                            coincidence={"EX": 3})
     res = lik.fit(np.zeros(glob.size))       # hepsimlib.fit.blockfit.BlockFitResult; res.cov: shared parameters
 """
 from __future__ import annotations
@@ -62,7 +73,8 @@ class Observations(NamedTuple):
 
 class ChargeModel(NamedTuple):
     """The per-slot charge model (module docstring). ``log_threshold`` [n_sectors] the log PE threshold of each
-    sector; ``p_bkg`` a scalar or [L, K, 4] in-gate background probability per slot."""
+    sector; ``threshold_width`` the width of the turn-on in log charge (0: hard cut); ``p_bkg`` a scalar or [L, K, 4]
+    probability of a passing background pulse in the gate per slot."""
     log_threshold: object
     sigma0: float = 0.1
     excess: float = 1.0
@@ -71,6 +83,7 @@ class ChargeModel(NamedTuple):
     bkg_mu_logq: float = 0.0
     bkg_log_sigma_q: float = 0.0
     pe_floor: float = 1e-6
+    threshold_width: float = 0.0
 
 
 def simulated_slots(resp) -> np.ndarray:
@@ -90,7 +103,9 @@ def observe(resp, line_event, pulses, t_expected, window, *, live_channels=None,
     <= hi``. A slot is seen when it has an in-gate pulse; its charge is the largest in-gate pulse's. Pulses in bars
     that are not a line's candidates are not read. ``live_channels`` [4 n_bars] bool (default all live).
     ``recentre`` (ns, optional): first shift each line's gate by the median of ``time - t_expected`` over its pulses
-    within ``recentre`` of the expectation (lines whose time is known only roughly, e.g. from a cluster time)."""
+    on live slots within ``recentre`` of the expectation (lines whose time is known only roughly, e.g. from a cluster
+    time). A bar that is a candidate of two lines of one event cannot tell their pulses apart: its slots are not live
+    for either line."""
     pl, L = resp.pl, resp.L
     nl, K = pl.cand.shape
     nb = L.geom.nbars
@@ -98,25 +113,38 @@ def observe(resp, line_event, pulses, t_expected, window, *, live_channels=None,
     if line_event.shape != (nl,):
         raise ValueError("line_event must have one entry per line")
     key = (line_event[:, None] * nb + pl.cand).astype(np.int64)            # [L, K]
-    kv = key[pl.valid]
-    if np.unique(kv).size != kv.size:
-        raise ValueError("two lines of one event share a candidate bar: their pulses cannot be told apart")
+    uk, nk = np.unique(key[pl.valid], return_counts=True)
+    shared = pl.valid & np.isin(key, uk[nk > 1])                           # [L, K] a bar two lines of one event cross
+    use = pl.valid & ~shared
+    live = simulated_slots(resp) & use[:, :, None]
+    if live_channels is not None:
+        chan = pl.cand[:, :, None] * 4 + np.arange(4)
+        live = live & np.asarray(live_channels, bool)[chan]
+    sipm_all = np.asarray(pulses["sipm"], np.int64)
+    if sipm_all.size and (sipm_all.min() < 0 or sipm_all.max() > 3):
+        raise ValueError("pulses['sipm'] must be the SiPM of the bar, 0-3")
+    if np.shape(t_expected) != tuple(resp.shape):
+        raise ValueError(f"t_expected must be {tuple(resp.shape)}")
+    kv = key[use]
+    if kv.size == 0:
+        return Observations(np.zeros(resp.shape, bool), np.zeros(resp.shape), live)
     order = np.argsort(kv)
     ks = kv[order]
-    flat = np.flatnonzero(pl.valid.reshape(-1))[order]                     # slot pairs in key order
+    flat = np.flatnonzero(use.reshape(-1))[order]                          # slot pairs in key order
     ev = np.asarray(pulses["event"], np.int64)
     pk = ev * nb + np.asarray(pulses["bar"], np.int64)
     i = np.searchsorted(ks, pk)
     hit = (i < ks.size) & (ks[np.minimum(i, ks.size - 1)] == pk)
     pair = flat[np.minimum(i, ks.size - 1)][hit]
-    sipm = np.asarray(pulses["sipm"], np.int64)[hit]
+    sipm = sipm_all[hit]
     pe = np.asarray(pulses["pe"], np.float64)[hit]
     t = np.asarray(pulses["time"], np.float64)[hit]
     slot = pair * 4 + sipm
+    on = live.reshape(-1)[slot]
     dt = t - np.asarray(t_expected, np.float64).reshape(-1)[slot]
     if recentre is not None:
         line = pair // K
-        near = np.abs(dt) <= recentre
+        near = (np.abs(dt) <= recentre) & on & (pe > 0)
         ln, d = line[near], dt[near]
         order = np.lexsort((d, ln))
         ln, d = ln[order], d[order]
@@ -131,10 +159,6 @@ def observe(resp, line_event, pulses, t_expected, window, *, live_channels=None,
     best = np.full(nl * K * 4, -np.inf)
     np.maximum.at(best, slot[gate], np.log(pe[gate]))
     seen = np.isfinite(best).reshape(nl, K, 4)
-    live = simulated_slots(resp) & pl.valid[:, :, None]
-    if live_channels is not None:
-        chan = pl.cand[:, :, None] * 4 + np.arange(4)
-        live = live & np.asarray(live_channels, bool)[chan]
     return Observations(seen & live, np.where(seen & live, best.reshape(nl, K, 4), 0.0), live)
 
 
@@ -150,13 +174,29 @@ class Globals:
         self.theta0 = B.AlignParams.zeros(L) if theta0 is None else B.AlignParams(*(np.asarray(v, np.float64)
                                                                                     for v in theta0))
         fields = B.AlignParams._fields
-        self.align = [(fields.index(f), tuple(np.atleast_1d(i))) for f, i in align]
+        self.align = [(fields.index(f), tuple(int(x) for x in np.atleast_1d(i))) for f, i in align]
+        for f, i in self.align:
+            self._check(fields[f], i)
         self.yield_sectors = [int(s) for s in yield_sectors]
         self.threshold_sectors = [int(s) for s in threshold_sectors]
+        for s in self.yield_sectors + self.threshold_sectors:
+            if not 0 <= s < L.n_sectors:
+                raise ValueError(f"sector {s} out of range (0-{L.n_sectors - 1})")
         names = L.geom.sector_names
         self.names = ([f"{fields[f]}[{','.join(map(str, i))}]" for f, i in self.align]
                       + [f"log_yield[{names[s]}]" for s in self.yield_sectors]
                       + [f"tau[{names[s]}]" for s in self.threshold_sectors])
+
+    def _check(self, field, i):
+        """One entry per axis of the field, inside the field and inside the sector's own modules (JAX drops
+        out-of-range updates silently, and a short index would move a whole row)."""
+        shape = np.shape(getattr(self.theta0, field))
+        if len(i) != len(shape) or any(not 0 <= x < n for x, n in zip(i, shape)):
+            raise ValueError(f"{field}{list(i)}: needs one index per axis of {list(shape)}, inside it")
+        if field in ("module_offset", "module_rotation", "gap"):
+            nm = int(self.L.n_modules[i[0]]) - (1 if field == "gap" else 0)
+            if i[1] >= nm:
+                raise ValueError(f"{field}{list(i)}: sector {i[0]} has {nm} {'gaps' if field == 'gap' else 'modules'}")
 
     @property
     def size(self):
@@ -250,6 +290,11 @@ class PatternLikelihood:
         self.resp, self.obs, self.model, self.glob = resp, obs, model, glob
         self.dtype = resp.dtype
         pl, L = resp.pl, resp.L
+        un = np.linalg.norm(np.asarray(pl.u, np.float64), axis=1)
+        if np.any(np.abs(un - 1) > 1e-9):
+            raise ValueError("the plan's line directions must be unit vectors (the direction offsets are in mrad)")
+        if glob.threshold_sectors and not model.threshold_width > 0:
+            raise ValueError("a floated threshold needs a soft turn-on (ChargeModel.threshold_width > 0)")
         self.frame = line_frame(pl.u)
         self.sector = L.geom.sector[pl.cand][:, :, None] * np.ones((1, 1, 4), np.int64)   # [L, K, 4]
         self.coinc = None if not coincidence else Coincidence(L, pl, obs.live, coincidence)
@@ -257,6 +302,9 @@ class PatternLikelihood:
             self.prior_w = None
         else:
             s = np.asarray(prior_sigma, np.float64)
+            if s.shape != (N_LINE,) or np.any(s <= 0) or s[0] != s[1] or s[2] != s[3]:
+                raise ValueError("prior_sigma: 4 positive widths, equal in pairs (point, point, direction, direction); "
+                                 "hold an offset with fit_blocks' fixed_blocks instead of a zero width")
             self.prior_w = np.where(np.isfinite(s), 1.0 / np.where(np.isfinite(s), s, 1.0) ** 2, 0.0)
         self.n_lines = pl.cand.shape[0]
 
@@ -276,7 +324,8 @@ class PatternLikelihood:
         lsq = 0.5 * jnp.log(v)
         lthr = jnp.asarray(np.asarray(md.log_threshold, np.float64)[self.sector], dt) + tau[self.sector]
         kw = dict(p_bkg=jnp.asarray(md.p_bkg, dt), bkg_mu_logq=jnp.asarray(md.bkg_mu_logq, dt),
-                  bkg_log_sigma_q=jnp.asarray(md.bkg_log_sigma_q, dt))
+                  bkg_log_sigma_q=jnp.asarray(md.bkg_log_sigma_q, dt),
+                  threshold_width=jnp.asarray(md.threshold_width, dt))
         live = jnp.asarray(self.obs.live)
         nll = censored_charge_nll(mu_q, lsq, lthr, self.obs.seen, jnp.asarray(self.obs.logq, dt), **kw)
         log_silent = -censored_charge_nll(mu_q, lsq, lthr, np.zeros(self.obs.seen.shape, bool), None, **kw)
@@ -307,10 +356,12 @@ class PatternLikelihood:
 
     def fit(self, g0, nu0=None, **kw):
         """``hepsimlib.fit.blockfit.fit_blocks`` from ``g0`` [glob.size] and ``nu0`` [L, 4] (default zeros); keyword
-        arguments go to it. Raises when the result leaves the plan's margin (re-plan with a larger one)."""
+        arguments go to it (``value_noise`` defaults to 1e-3 for a float32 response). Raises when the result leaves
+        the plan's margin (re-plan with a larger one)."""
         from hepsimlib.fit.blockfit import fit_blocks
         terms, value = self.objective()
         nu0 = np.zeros((self.n_lines, N_LINE)) if nu0 is None else np.asarray(nu0, np.float64)
+        kw.setdefault("value_noise", 1e-3 if np.dtype(self.dtype) == np.float32 else 0.0)
         res = fit_blocks(terms, value, np.asarray(g0, np.float64), nu0, **kw)
         if not self.covers(res.theta, res.nu):
             raise ValueError("the fitted geometry or line offsets leave the plan's margin: re-plan with a larger margin")
@@ -318,7 +369,7 @@ class PatternLikelihood:
 
 
 def simulate(lik, g, nu, rng):
-    """Observations drawn from the likelihood's own model at ``(g, nu)`` (seen with probability P(seen), the charge of
+    """Observations drawn from the likelihood's own model at ``(g, nu)`` (seen with the turn-on probability, the charge of
     a seen slot from the signal or the background, as the model says), with the live slots of ``lik.obs``: toy data
     for closure tests of the likelihood itself. The coincidence selection is not applied (see :func:`selected`)."""
     import jax.numpy as jnp
@@ -332,13 +383,18 @@ def simulate(lik, g, nu, rng):
     mu_q = m - 0.5 * v if md.jensen else m
     sq = np.sqrt(v)
     lthr = np.asarray(md.log_threshold, np.float64)[lik.sector] + np.asarray(tau, np.float64)[lik.sector]
+    w = float(md.threshold_width)
     lq_sig = rng.normal(mu_q, sq)
-    sig = lq_sig >= lthr
+    sig = lq_sig + w * rng.normal(size=pe.shape) >= lthr                  # passes the (soft) threshold
     pb = np.broadcast_to(np.asarray(md.p_bkg, np.float64), pe.shape)
     bkg = ~sig & (rng.random(pe.shape) < pb)
-    sb = np.exp(md.bkg_log_sigma_q)
-    u = rng.uniform(stats.norm.cdf((lthr - md.bkg_mu_logq) / sb), 1.0)
-    lq_bkg = md.bkg_mu_logq + sb * stats.norm.ppf(np.minimum(u, 1 - 1e-16))
+    # a passing background pulse: s = x + w eps ~ N(mu_b, sb^2 + w^2) truncated at the threshold (drawn from the upper
+    # tail with isf, exact far out), then x given s
+    mb, sb = float(md.bkg_mu_logq), float(np.exp(md.bkg_log_sigma_q))
+    st = np.hypot(sb, w)
+    s_b = mb + st * stats.norm.isf(rng.uniform(size=pe.shape) * stats.norm.sf((lthr - mb) / st))
+    c = sb * sb / (st * st)
+    lq_bkg = mb + c * (s_b - mb) + (sb * w / st) * rng.normal(size=pe.shape)
     seen = (sig | bkg) & lik.obs.live
     logq = np.where(sig, lq_sig, np.where(bkg, lq_bkg, 0.0))
     return Observations(seen, np.where(seen, logq, 0.0), lik.obs.live.copy())

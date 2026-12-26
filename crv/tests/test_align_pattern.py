@@ -1,10 +1,13 @@
 """align.pattern: the per-SiPM hit-pattern likelihood of measured lines with profiled line offsets.
 
 On the synthetic counters file and lookup table of align_fixtures (no Mu2e assets): observations from pulses (gate,
-largest in-gate pulse, pulses off the candidates ignored); the k-of-n layer selection against enumeration; the per-line
-NLL's gradient in the shared parameters (geometry, yield, threshold) and the line offsets against central finite
-differences in float64 and float32, with the selection term; its block structure (each line's offsets enter only its
-own term); and a closure fit on toy observations drawn from the model at injected gaps, in float64 and float32.
+largest in-gate pulse, pulses off the candidates or on SiPMs a reflector sector does not read ignored, a bar shared by
+two lines of one event not live); the k-of-n layer selection against enumeration, with the layer membership checked
+slot by slot; the per-line NLL's gradient in the shared parameters (geometry, yield, threshold) and the line offsets
+against central finite differences in float64 and float32 (and with reflectors), with the selection term and the prior
+away from zero; its block structure (each line's offsets enter only its own term); argument checks; and (slow) closure
+fits on toy observations drawn from the model at injected gaps, in float64 and float32, without and with the
+selection (the selected lines only, so the sign of the selection term matters).
 """
 from dataclasses import replace
 
@@ -28,7 +31,7 @@ from crvfastsim.response import expected as EXP, photons as PH, sipm       # noq
 
 P_MU, DEDX = 3000.0, 0.2
 MODEL = PT.ChargeModel(log_threshold=np.log([3.0, 3.0]), sigma0=0.15, excess=1.0, p_bkg=1e-3,
-                       bkg_mu_logq=np.log(2.0), bkg_log_sigma_q=np.log(0.5))
+                       bkg_mu_logq=np.log(2.0), bkg_log_sigma_q=np.log(0.5), threshold_width=0.15)
 
 
 @pytest.fixture(scope="module")
@@ -112,6 +115,37 @@ def test_observations_take_the_largest_in_gate_pulse_of_each_slot(base):
     rec = PT.observe(resp, line_event, late, t_exp, (-20.0, 30.0), recentre=200.0)
     assert rec.seen[0, k0, 0] and rec.seen[0, k0, 1] and rec.seen[1, k1, 3]
     assert np.isclose(rec.logq[0, k0, 0], np.log(30.0))
+    # lines 0 and 1 in one event: the bars both cross are not live for either; the others still are
+    both = np.intersect1d(pl.cand[0][pl.valid[0]], pl.cand[1][pl.valid[1]])
+    same = line_event.copy()
+    same[1] = same[0]
+    sh = PT.observe(resp, same, pulses, t_exp, (-20.0, 30.0))
+    for i in (0, 1):
+        k_sh = np.isin(pl.cand[i], both) & pl.valid[i]
+        assert not sh.live[i][k_sh].any()
+        np.testing.assert_array_equal(sh.live[i][~k_sh], obs.live[i][~k_sh])
+    np.testing.assert_array_equal(sh.live[2:], obs.live[2:])
+    with pytest.raises(ValueError, match="SiPM"):
+        PT.observe(resp, line_event, dict(pulses, sipm=pulses["sipm"] + 4), t_exp, (-20.0, 30.0))
+
+
+def test_a_reflector_end_reads_no_pulses(base):
+    L = base["L"]
+    p, u = _vertical(L)
+    pl = C.plan(L, p, u, margin=10.0, capacity=24)
+    resp = _resp(dict(base, cfg=AF.config((-1, 1))), pl)
+    sim = PT.simulated_slots(resp)
+    nl, K = pl.cand.shape
+    off = np.argwhere(pl.valid[:, :, None] & ~sim)
+    on = np.argwhere(pl.valid[:, :, None] & sim)
+    assert len(off) and len(on)
+    (i0, k0, s0), (i1, k1, s1) = off[0], on[0]
+    pulses = dict(event=np.array([i0, i1]), bar=np.array([pl.cand[i0, k0], pl.cand[i1, k1]]),
+                  sipm=np.array([s0, s1]), pe=np.array([20.0, 20.0]), time=np.array([160.0, 160.0]))
+    obs = PT.observe(resp, np.arange(nl), pulses, np.full((nl, K, 4), 160.0), (-20.0, 30.0))
+    assert not obs.live[i0, k0, s0] and not obs.seen[i0, k0, s0]
+    assert obs.seen[i1, k1, s1] and obs.seen.sum() == 1
+    np.testing.assert_array_equal(obs.live, sim & pl.valid[:, :, None])
 
 
 def test_selection_probability_equals_enumeration(base):
@@ -132,6 +166,15 @@ def test_selection_probability_equals_enumeration(base):
     log_silent = np.where(live, np.log(rng.uniform(0.05, 1.0, live.shape)), 0.0)
     got = np.asarray(co.log_p(jnp.asarray(log_silent)))
     _, k, M = co.groups[0]
+    layers = np.unique(g.layer[g.sector == 0])
+    for i in range(len(keep)):                                   # layer membership, slot by slot
+        for kk in range(pl2.cand.shape[1]):
+            for sp in range(4):
+                want = np.zeros(layers.size)
+                b = pl2.cand[i, kk]
+                if live[i, kk, sp] and g.sector[b] == 0:
+                    want[np.searchsorted(layers, g.layer[b])] = 1.0
+                np.testing.assert_array_equal(M[i, kk * 4 + sp], want)
     for i in range(len(keep)):
         miss = np.exp(M[i].T @ log_silent[i].reshape(-1))        # P(layer silent) [n_layers]
         n = miss.size
@@ -143,20 +186,23 @@ def test_selection_probability_equals_enumeration(base):
         np.testing.assert_allclose(np.exp(got[i]), tot, rtol=1e-12)
 
 
-@pytest.mark.parametrize("dtype", [np.float64, np.float32], ids=["float64", "float32"])
-def test_gradients_match_finite_differences(base, dtype):
+@pytest.mark.parametrize("dtype,reflectors", [(np.float64, (0, 0)), (np.float32, (0, 0)), (np.float64, (-1, 1))],
+                         ids=["float64", "float32", "float64-reflectors"])
+def test_gradients_match_finite_differences(base, dtype, reflectors):
     L = base["L"]
     p, u = _vertical(L)
     pl = C.plan(L, p, u, margin=10.0, capacity=24)
-    lik = _likelihood(base, pl, np.dtype(dtype).name, coincidence={"A": 2}, prior_sigma=[2.0, 2.0, 3.0, 3.0])
-    assert lik.obs.seen.sum() > 20
+    b = base if reflectors == (0, 0) else dict(base, cfg=AF.config(reflectors))
+    lik = _likelihood(b, pl, np.dtype(dtype).name, coincidence={"A": 2}, prior_sigma=[2.0, 2.0, 3.0, 3.0])
+    assert lik.obs.seen.sum() > (20 if reflectors == (0, 0) else 10)
     ng, nl = lik.glob.size, len(p)
 
     def F(x):
         return lik.line_nll(x[:ng], x[ng:].reshape(nl, 4))
 
     F = jax.jit(F)
-    x = np.zeros(ng + 4 * nl, dtype)
+    # away from zero, so that the prior's gradient is not zero (small: the lines stay > 0.4 mm from every kink)
+    x = (0.03 * np.random.default_rng(6).normal(size=ng + 4 * nl)).astype(dtype)
     # float64: the NLL sums expected PE over thousands of substeps (rounding a few tens of eps |f|); a step of 1e-4 (mm,
     # mrad, log units) keeps the difference quotient above that noise and > 0.4 mm from every kink
     check_jacobian(F, x, rel_step=1e-4 if dtype == np.float64 else None).assert_ok()
@@ -200,3 +246,53 @@ def test_fit_recovers_injected_gaps(base):
     pull = (r64.theta - g_true) / sig
     assert np.all(np.abs(pull) < 4), pull
     assert np.all(np.abs(r32.theta - r64.theta) < 0.1 * sig), (r32.theta - r64.theta) / sig
+
+
+def test_arguments_are_checked(base):
+    L = base["L"]
+    p, u = _vertical(L)
+    pl = C.plan(L, p, u, margin=10.0, capacity=24)
+    lik = _likelihood(base, pl)
+    resp, obs, glob = lik.resp, lik.obs, lik.glob
+    for bad in ([("gap", (0,))], [("gap", (0, 99))], [("sector_offset", (0,))], [("module_offset", (5, 0, 0))]):
+        with pytest.raises(ValueError):
+            PT.Globals(L, base["params"], align=bad)
+    with pytest.raises(ValueError, match="sector"):
+        PT.Globals(L, base["params"], yield_sectors=[7])
+    with pytest.raises(ValueError, match="prior_sigma"):
+        PT.PatternLikelihood(resp, obs, MODEL, glob, prior_sigma=[1.0, 2.0, 3.0, 3.0])
+    with pytest.raises(ValueError, match="prior_sigma"):
+        PT.PatternLikelihood(resp, obs, MODEL, glob, prior_sigma=[0.0, 0.0, 3.0, 3.0])
+    with pytest.raises(ValueError, match="soft turn-on"):
+        PT.PatternLikelihood(resp, obs, MODEL._replace(threshold_width=0.0), glob)
+    from types import SimpleNamespace
+    pl_long = C.LinePlan(pl.cand, pl.valid, pl.rel, 2.0 * np.asarray(pl.u), pl.margin)
+    with pytest.raises(ValueError, match="unit"):        # checked before the response is used
+        PT.PatternLikelihood(SimpleNamespace(pl=pl_long, L=L, dtype=np.float64), obs, MODEL, glob)
+
+
+@pytest.mark.slow
+def test_fit_of_selected_lines_recovers_injected_gaps(base):
+    """Toy observations at injected parameters; only the lines that pass the 2-of-n layer selection of sector A are
+    kept, as in data, and fitted with the selection term: pulls within 4 sigma (float64)."""
+    L = base["L"]
+    g_geo = L.geom
+    p, u = AF.lines(L, 90, seed=21, spread=0.15)
+    pl = C.plan(L, p, u, margin=20.0, capacity=32)
+    sec = g_geo.sector[pl.cand]
+    reach = np.array([np.unique(g_geo.layer[pl.cand[i][pl.valid[i] & (sec[i] == 0)]]).size for i in range(len(p))])
+    keep = np.flatnonzero(reach >= 2)
+    pl = C.LinePlan(pl.cand[keep], pl.valid[keep], pl.rel[keep], pl.u[keep], pl.margin)
+    prior = np.array([1.0, 1.0, 2.0, 2.0])
+    g_true = np.array([1.2, -0.6, 0.05, 0.03])
+    nu_true = np.random.default_rng(22).normal(0, 1, (keep.size, 4)) * prior
+    toy = _likelihood(base, pl, prior_sigma=prior, seed=23, g=g_true, nu=nu_true, nsub=16, coincidence={"A": 2})
+    sel = PT.selected(toy.obs, toy.coinc)
+    assert 0.3 * sel.size < sel.sum() < sel.size                 # the selection removes some lines, not most
+    pl_s = C.LinePlan(pl.cand[sel], pl.valid[sel], pl.rel[sel], pl.u[sel], pl.margin)
+    obs_s = PT.Observations(toy.obs.seen[sel], toy.obs.logq[sel], toy.obs.live[sel])
+    lik = _likelihood(base, pl_s, prior_sigma=prior, obs=obs_s, nsub=16, coincidence={"A": 2})
+    res = lik.fit(np.zeros(lik.glob.size))
+    assert res.converged, res.message
+    pull = (res.theta - g_true) / np.sqrt(np.diag(res.cov))
+    assert np.all(np.abs(pull) < 4), pull
