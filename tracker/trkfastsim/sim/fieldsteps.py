@@ -55,7 +55,7 @@ class Envelope:
 
     def __init__(self, geom, pad_r=150.0, pad_z=150.0, axis_xy=None):
         ends = np.concatenate([geom.mid - geom.dir * geom.halflen[:, None], geom.mid + geom.dir * geom.halflen[:, None]])
-        self.axis = np.asarray(geometry.DETECTOR_ORIGIN_EXTRACTED[:2] if axis_xy is None else axis_xy, float)
+        self.axis = np.asarray(geom.origin[:2] if axis_xy is None else axis_xy, float)
         self.r = float(np.hypot(*(ends[:, :2] - self.axis).T).max() + geom.radius + pad_r)
         self.z0 = float(ends[:, 2].min() - geom.radius - pad_z)
         self.z1 = float(ends[:, 2].max() + geom.radius + pad_z)
@@ -68,12 +68,13 @@ class Envelope:
         return ((r > self.r) & (ur > 0)) | ((x[:, 2] < self.z0) & (u[:, 2] < 0)) | ((x[:, 2] > self.z1) & (u[:, 2] > 0))
 
 
-def interior(gdml_path, geom, envelope, origin=geometry.DETECTOR_ORIGIN_EXTRACTED, pad=150.0):
+def interior(gdml_path, geom, envelope, origin=None, pad=150.0):
     """Tracker support structure for the field transport: the tube/polycone pieces of the GDML near the straws
     (TrackerInterior's selection, without the calorimeter) that reach inside the envelope cylinder. Pieces wholly
     outside it (the DS coils and cryostat in a Run 1A/Run 2 world) are never crossed by a track that stops at the
     envelope, so they are left out. Returns a steps.TrackerInterior."""
     from mu2efastsim import world as world_mod
+    origin = geom.origin if origin is None else origin
     lo, hi = crossings.panel_boxes(geom)
     tubes = world_mod.load_tubes(gdml_path, bbox=(lo.min(0) - pad, hi.max(0) + pad), skip_names=st.INTERIOR_SKIP)
     keep = []
@@ -85,7 +86,7 @@ def interior(gdml_path, geom, envelope, origin=geometry.DETECTOR_ORIGIN_EXTRACTE
             keep.append(tb)
     it = st.TrackerInterior.__new__(st.TrackerInterior)
     it.shells = st.InteriorColumn(world_mod.CoaxialShells(keep, axis_point=np.asarray(origin, float)), None)
-    it.nsub, it.calo_skipped = 8, {}
+    it.nsub, it.calo_skipped, it.origin = 8, {}, np.asarray(origin, float)
     it.unknown = sorted({tb[0] for tb in keep} - set(materials.BY_NAME))
     if it.unknown:
         raise KeyError(f"tracker interior materials without constants: {it.unknown}")
@@ -260,7 +261,7 @@ def _columns(n, parts):
 
 
 def transport(rng, start, geom, field, interior=None, *, chord_mm=20.0, sagitta_mm=0.02, envelope=None,
-              origin=geometry.DETECTOR_ORIGIN_EXTRACTED, bnom=None, max_path_mm=30000.0, max_chords=20000,
+              origin=None, bnom=None, max_path_mm=30000.0, max_chords=20000,
               wire=True, tail=True, tail_k=None, msc=True, loss=None, radiative=None, gas=None,
               complete_outer_wall=False):
     """Field-on StrawGasSteps of the tracks in `start` (DataFrame: KEY columns, sp, pdg, x, y, z [mm, Mu2e frame],
@@ -275,6 +276,7 @@ def transport(rng, start, geom, field, interior=None, *, chord_mm=20.0, sagitta_
     the arithmetic and RNG order of the gas-gated route; gas steps and wire handling remain independent.
     Returns (steps DataFrame in the sgsteps layout, final DataFrame per track: x, y, z, px, py, pz, t, path, chords,
     status 0 = left the envelope, 1 = stopped, 2 = path/chord cap)."""
+    origin = geom.origin if origin is None else origin
     n = len(start)
     pdg = start["pdg"].to_numpy().astype(np.int64)
     q = np.array([CHARGE.get(int(k), np.nan) for k in pdg])

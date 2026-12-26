@@ -1,0 +1,3 @@
+# Reconstruction geometry extracted v04 (geom_reco_extracted_v06.fcl): the fcls' own default, for jobs whose base fcl
+# names another one (a v06 stock reco fcl reconstructing with v04, the L6-z / F1 "v06 sim, v04 reco" point).
+services.GeometryService.inputFile : "Offline/Mu2eG4/geom/geom_common_extracted_v04.txt"

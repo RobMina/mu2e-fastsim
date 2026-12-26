@@ -6,6 +6,7 @@ plots/<cmd>); --emit X.json / --merge for batchable ones.
 import argparse
 import sys
 
+from trkfastsim import geometry
 from trkfastsim.sim import buildlib, run as steps
 from trkfastsim.validation import elosscheck, fatecheck, msccheck, refcheck, stepcheck, slabcheck, surfcheck, tv2compare, v0check, v1compare, worldcheck
 from trkfastsim.validation import seedcheck
@@ -63,6 +64,8 @@ def build_parser():
         sp.add_argument("--outdir", default=None, help="output dir (default plots/<cmd>)")
         if name in ("v0check", "steps", "buildlib", "worldcheck", "msccheck", "stepcheck", "fatecheck", "seccensus", "selfpaste"):
             sp.add_argument("--gdml", default=None, help="GDML world export (default $M2FS_DATA/crv_fastsim/geometry/...)")
+            sp.add_argument("--geometry", default=None, choices=sorted(geometry.GEOMETRIES),
+                            help="simulation geometry: GDML export and DetectorSystem origin (default extracted_v04)")
         if name == "steps":
             sp.add_argument("--seed", type=int, default=1, help="base seed; file i uses (seed, i)")
             sp.add_argument("--stage", default="C", choices=["A", "C"],
@@ -118,6 +121,8 @@ def build_parser():
                                  "JAX device (CPU or GPU; different random streams; validate with jaxcheck)")
         if name == "jaxcheck":
             sp.add_argument("--gdml", default=None, help="GDML world export (default $M2FS_DATA/crv_fastsim/geometry/...)")
+            sp.add_argument("--geometry", default=None, choices=sorted(geometry.GEOMETRIES),
+                            help="simulation geometry: GDML export and DetectorSystem origin (default extracted_v04)")
             sp.add_argument("--seed", type=int, default=1, help="base seed; file i uses (seed, i), as steps")
             sp.add_argument("--stage", default="C", choices=["A", "C"])
             sp.add_argument("--repeat", type=int, default=2, help="jax passes on the same seed (the first compiles)")
@@ -133,6 +138,8 @@ def build_parser():
                             help="one more jax pass with every steps_jax kernel synchronised and timed")
         if name == "seedcheck":
             sp.add_argument("--gdml", default=None, help="GDML world export (default $M2FS_DATA/crv_fastsim/geometry/...)")
+            sp.add_argument("--geometry", default=None, choices=sorted(geometry.GEOMETRIES),
+                            help="simulation geometry: GDML export and DetectorSystem origin (default extracted_v04)")
             sp.add_argument("--crv", nargs="+", required=True, metavar="ROOT", help="G4 reference CrvStep tables (crvsteps.*.root)")
             sp.add_argument("--seed", type=int, default=1)
             sp.add_argument("--kink-sup-xx0", type=float, default=0.25,
@@ -174,6 +181,8 @@ def build_parser():
             sp.add_argument("--preamp", default=None, metavar="CSV", help="TrkPreampStraw content (dbTool print-run ... --content)")
             sp.add_argument("--align", default=None, metavar="CSV", help="TrkAlignStrawSim content (wire-end offsets of alignedTrackerSim)")
             sp.add_argument("--gdml", default=None, help="GDML world export (default $M2FS_DATA/crv_fastsim/geometry/...)")
+            sp.add_argument("--geometry", default=None, choices=sorted(geometry.GEOMETRIES),
+                            help="reconstruction geometry of the digitiser straw table (its GDML export and DetectorSystem origin; default extracted_v04)")
             sp.add_argument("--global-constants", default=None, metavar="TXT", help="GlobalConstantsService physicsParams file")
             sp.add_argument("--out", default=None, metavar="NPZ", help="conditions file (default <outdir>/digicond.npz)")
             sp.add_argument("--check-ref", default=None, metavar="ROOT", help="StrawHitTableDumper file: compare the straws with its tracker")
@@ -281,6 +290,10 @@ def main(argv=None):
     cmd = kw.pop("cmd")
     inputs = kw.pop("inputs")
     outdir = kw.pop("outdir") or f"plots/{cmd}"
+    if "geometry" in kw:   # the origin follows the GDML file name (geometry.from_gdml)
+        name = kw.pop("geometry")
+        if name is not None or kw.get("gdml") is not None:
+            kw["gdml"] = steps.resolve_gdml(kw.get("gdml"), name)
     ANALYSES[cmd][0](inputs, outdir, **kw)
 
 

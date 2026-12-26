@@ -39,3 +39,17 @@ repository).
 
 The GDML also holds the passive material (building, hatch blocks, G-blocks, CRV aluminium sheets and strongbacks)
 that the muon transport needs next.
+
+## Extracted v06
+
+`fcl/dump_geometry_extracted_v06.fcl` + `fcl/geom_dump_extracted_v06.txt` export the v06 world with the v04 recipe (the
+geometry of Offline's `Mu2eG4/fcl/gdmldump_extracted_v06.fcl`); it needs SimJob MDC2025bb or later:
+
+```bash
+SIMJOB=MDC2025bb geometry/dump_all.sh extracted_v06
+python3 -m crvfastsim v0check $O/mu2e_extracted_v06.gdml --g4log $O/dump_extracted_v06.log --outdir $O/v06
+```
+
+v06 includes v04 and changes no CRV parameter, so the bars are v04's (`tests/test_extracted_v06.py` checks the full
+v06 configuration against v04 at the pinned Offline release); V0 on the v06 export checks the same in Geant4. The
+tracker fast simulation reads the same export (tracker `docs/geometry-selection.md`).

@@ -24,27 +24,49 @@ OFFLINE_TAG = "v13_39_00"     # the geometry text files
 TEMPLATE_TAG = "v13_52_00"
 OFFLINE_ROOTS = tuple(r for r in (os.environ.get("CRVFS_OFFLINE_ROOT"), f"{CVMFS_OFFLINE}/{OFFLINE_TAG}",
                                    f"{CVMFS_OFFLINE}/{TEMPLATE_TAG}") if r)
+# the first pinned release with geom_common_extracted_v06.txt (Offline 792c73b9e; the same file as SimJob MDC2025bb's
+# v13_43_00); its v04 include chain and CRV counters file are those of OFFLINE_TAG except geom_run1_a_stickman.txt
+EXTRACTED_V06_TAG = "v13_52_00"
 
 
-def find_counters(path):
+def find_counters(path, tag=None):
     """Resolve an Offline-relative counters file (e.g. 'Offline/Mu2eG4/geom/crv_counters_extracted_v04.txt').
 
     Absolute or existing paths are returned as is; otherwise MU2E_SEARCH_PATH, then an optional local Offline tree
     ($CRVFS_OFFLINE_ROOT) and the pinned CVMFS Offline releases (OFFLINE_TAG, then TEMPLATE_TAG for the templates
-    first released there) are searched.
+    first released there) are searched. tag: read the file at that Offline release only (its CVMFS musing, else the
+    public fetch at that tag), for files of one consistent release (read_offline_config).
     """
     if os.path.exists(path):
         return path
     rel = path[len("Offline/"):] if path.startswith("Offline/") else path
-    roots = [p for p in os.environ.get("MU2E_SEARCH_PATH", "").split(":") if p] + list(OFFLINE_ROOTS)
+    roots = ([p for p in os.environ.get("MU2E_SEARCH_PATH", "").split(":") if p] + list(OFFLINE_ROOTS) if tag is None
+             else [f"{CVMFS_OFFLINE}/{tag}"])
     for r in roots:
         for cand in (os.path.join(r, path), os.path.join(r, "Offline", rel)):
             if os.path.exists(cand):
                 return cand
-    got = _fetch_public(rel)
+    got = _fetch_public(rel, tag)
     if got:
         return got
-    raise FileNotFoundError(f"counters file {path} not found under MU2E_SEARCH_PATH or {OFFLINE_ROOTS}")
+    raise FileNotFoundError(f"counters file {path} not found under MU2E_SEARCH_PATH or {OFFLINE_ROOTS}"
+                            if tag is None else f"Offline file {path} not found at {tag}")
+
+
+_INCLUDE = re.compile(r'^\s*#include\s+"([^"]+)"[^\n]*$', re.M)
+
+
+def read_offline_config(path, tag=None):
+    """SimpleConfig parameters of an Offline geometry text file with its #includes expanded in place (later definitions
+    win, as in SimpleConfig). Every file is resolved with find_counters(..., tag), so tag pins one Offline release."""
+    def expand(p, seen):
+        f = find_counters(p, tag)
+        key = os.path.realpath(f)
+        if key in seen:
+            raise ValueError(f"#include cycle at {p}")
+        text = re.sub(r"//[^\n]*", "", open(f).read())
+        return _INCLUDE.sub(lambda m: expand(m.group(1), seen | {key}) + "\n", text)
+    return parse_simpleconfig(expand(path, frozenset()))
 
 
 def _public_tag(rel):
@@ -57,12 +79,12 @@ def _public_tag(rel):
     return None
 
 
-def _fetch_public(rel):
+def _fetch_public(rel, tag=None):
     """Sites without a CVMFS mount (UVA, Polaris jobs: the image holds only the extracted counters file): fetch a public
     Offline geometry text file (at OFFLINE_TAG) or single-PE template (at TEMPLATE_TAG) into $CRVFS_OFFLINE_CACHE
     (default ~/.cache/crvfastsim/offline), from the CVMFS Stratum-1 over HTTP (mu2efastsim.cvmfsget, the route the jobs
     already use for the tables), else from GitHub; None for other files or if both fetches fail."""
-    tag = _public_tag(rel)
+    tag = _public_tag(rel) if tag is None or _public_tag(rel) is None else tag
     if tag is None or os.environ.get("CRVFS_NO_FETCH"):
         return None
     root = os.environ.get("CRVFS_OFFLINE_CACHE", os.path.expanduser("~/.cache/crvfastsim/offline"))

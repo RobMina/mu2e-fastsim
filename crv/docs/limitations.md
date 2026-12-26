@@ -34,7 +34,13 @@ PE tail above 2000 PE (0.923 +- 0.014 -> 0.991 +- 0.014), and the adjacent-layer
 
 ## Configurations
 
-- The **extracted (KPP) configuration** (`extracted_v04`) is the default. Of the named configurations (`run1a_v01`,
+- The **extracted (KPP) configuration** (`extracted_v04`) is the default. `extracted_v06` is the same CRV (counters,
+  response, cuts, tier-1b set) in the v06 world (detector train moved; `crvfastsim.runconfig`); only the GDML world
+  differs. Its transport, tier-1b and coincidence validation against the v06 stock sample has not run yet.
+- **Tier-1b showers do not follow a moved CRV.** The library's non-muon showers keep the library's bar indices and
+  positions (the extracted counters file). Moving a module away from the counters file (`crvfastsim.align`, the fastsim
+  geometry scan) moves the muon crossings but not the showers drawn for them; the size of that effect on a given
+  observable has to be bounded (scan step F1) or the scan run without the shower library. Of the named configurations (`run1a_v01`,
   `run1b_v01` = alias of Run 1A, `run2_v10`), only `run1a_v01` has a tier-1b set of its own (`--tier1b run1a_v01`,
   opt-in); the others need a custom `--library`. The `strict_v*` sets describe the extracted layer structure and are
   refused for named configurations.
