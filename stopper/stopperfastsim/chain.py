@@ -246,7 +246,7 @@ def run_decays(chain, picks, rng, key, batch=5000):
     edep = [c for c in out.columns if c.startswith("edep_")]
     if edep:                                   # a piece no electron of a batch touched has no column in that batch
         out[edep] = out[edep].fillna(0.0)
-    if chain.keep_entrants:
+    if getattr(chain, "keep_entrants", False):                # a chain without the option keeps none
         tot["entrants"] = pd.concat(ents, ignore_index=True) if ents else None
     return out, tot
 
