@@ -126,6 +126,58 @@ def test_zones_of_the_readout_window():
     assert not S._zone(np.arange(68), S.SurrogateConfig()).any()
 
 
+def test_time_slices_cut_the_window_inside():
+    cfg = S.SurrogateConfig(window=(400.0, 1200.0), edge_ns=50.0, slice_ns=200.0)   # inside: bins 19-45, 8 per slice
+    zones = S._zone(np.array([0, 13, 14, 16, 18, 19, 26, 27, 42, 43, 45, 46, 48, 50, 51, 67]), cfg)
+    np.testing.assert_array_equal(zones, [0, 0, 1, 3, 5, 6, 6, 7, 8, 9, 9, 10, 12, 14, 15, 15])
+    assert S._nzones(cfg) == 16
+    flat = S.SurrogateConfig(slice_ns=200.0)                                       # no window: the whole period
+    np.testing.assert_array_equal(S._zone(np.array([0, 7, 8, 63, 64, 67]), flat), [0, 0, 1, 7, 8, 8])
+    assert S._nzones(flat) == 9
+    with pytest.raises(ValueError, match="below one bin"):
+        S._nzones(S.SurrogateConfig(slice_ns=5.0))
+
+
+def _later_after(coinc, timing, at=800.0, by=20.0):
+    """The sample's coincidences of tracks at or after `at` (folded frame) come `by` later: a response that depends on
+    where in the microbunch a track is."""
+    t = np.asarray(coinc["tstart"], float) + np.asarray(timing.reco_pbtime, float)[coinc["ev"]] - DELAY
+    late = t >= at
+    out = dict(coinc)
+    for k in ("time", "tstart", "tend"):
+        out[k] = np.where(late, np.asarray(coinc[k], float) + by, coinc[k])
+    return out
+
+
+def test_time_slices_follow_a_time_dependent_response():
+    """Coincidences of late tracks come 20 ns later: the plain key draws a mixture (early ones late, late ones
+    early); keyed on the time slice each part keeps its own delay."""
+    units = _units()
+    libs = {}
+    for name, cfg in (("plain", S.SurrogateConfig(delay_ns=DELAY)),
+                      ("slices", S.SurrogateConfig(delay_ns=DELAY, slice_ns=400.0))):
+        col = S.Collector(units, cfg)
+        for seed in range(4):
+            steps, timing, coinc = _sample(60, seed)
+            col.add(steps, timing, _later_after(coinc, timing))
+        libs[name] = col.build()
+        assert libs[name]["unexplained"] < 0.02
+    steps, timing, coinc = _sample(200, 41)
+    ref = _later_after(coinc, timing)
+
+    def halves(c):
+        t = np.asarray(c["tstart"], float)
+        early = t + np.asarray(timing.reco_pbtime, float)[c["ev"]] - DELAY < 800.0
+        return t[early].mean(), t[~early].mean()
+    r_early, r_late = halves(ref)
+    d = {}
+    for name, lib in libs.items():
+        o_early, o_late = halves(S.apply(steps, timing, lib, units, np.random.default_rng(6)))
+        d[name] = (o_early - r_early, o_late - r_late)
+    assert d["plain"][0] > 5 and d["plain"][1] < -5, d
+    assert abs(d["slices"][0]) < 3 and abs(d["slices"][1]) < 3, d
+
+
 def test_window_zones_keep_deposits_outside_the_window_silent():
     """Tracks outside the readout window make no coincidence: keyed on the window zone, their cells draw only
     their own (empty) cells; without the zone they draw the inside cells' coincidences (the count, an average over

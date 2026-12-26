@@ -13,7 +13,10 @@ that made them:
   coincidence layers (SectorMap.k). The zone (with ``window``, the chain's readout window in the same folded frame):
   before the window, each bin within ``edge_ns`` of its start or of its end, inside it, after it. Deposits outside
   the window make no coincidence and those at its edges make truncated ones, so a cell there draws only cells of
-  its own place in the window.
+  its own place in the window. With ``slice_ns`` (opt-in) the inside of the window (without a window: the whole
+  period) is cut into slices of that length from its first bin, each its own zone: the response of a cell depends on
+  where in the microbunch it sits (the busy early part against the quiet late part), which the deposits of its own
+  window do not hold.
 - Context classes (opt-in, both off by default): with ``context_ns``, the onset bins of the cell's unit within
   ``context_ns`` on either side of the cell, outside the cell's own window (``context_side`` "before": only the
   ``context_ns`` before that window), binned in ``context_edges``; with
@@ -71,6 +74,7 @@ class SurrogateConfig:
     delay_search_ns: float = 300.0
     window: tuple | None = None          # the chain's readout window (lo, hi) in the folded frame of the bins
     edge_ns: float = 150.0               # bins this close to an edge of the window are keyed one by one
+    slice_ns: float | None = None        # the window's inside (or the period) cut into zones of this length
     context_ns: float | None = None      # context class: onset bins of the unit this close, outside the own window
     context_edges: tuple = (1, 2, 4)     # ... binned at these counts
     context_side: str = "both"           # "both": within context_ns on either side; "before": the context_ns before it
@@ -147,22 +151,42 @@ def _features(steps, timing, units, cfg):
     return pe_, pu, nlay, cur, eb, dep.sum(-1)
 
 
+def _slices(cfg):
+    """(bins per slice, slices of the window's inside or of the period); (0, 1) without slice_ns."""
+    if cfg.slice_ns is None:
+        return 0, 1
+    sb = int(round(cfg.slice_ns / cfg.bin_ns))
+    if sb < 1:
+        raise ValueError(f"slice_ns {cfg.slice_ns} is below one bin ({cfg.bin_ns} ns)")
+    if cfg.window is None:
+        inside = _bins(cfg)
+    else:
+        e = int(np.ceil(cfg.edge_ns / cfg.bin_ns))
+        lo, hi = (int(np.floor(w / cfg.bin_ns)) for w in cfg.window)
+        inside = max(hi - lo - 2 * e - 1, 1)
+    return sb, int(np.ceil(inside / sb))
+
+
 def _nzones(cfg):
+    _, ns = _slices(cfg)
     e = int(np.ceil(cfg.edge_ns / cfg.bin_ns))
-    return 1 if cfg.window is None else 4 * e + 5
+    return ns if cfg.window is None else 4 * e + 4 + ns
 
 
 def _zone(bins, cfg):
     """Zone of each time bin against the readout window (0 without one): before it, one zone per bin within
-    edge_ns of its start (either side), inside it, one per bin within edge_ns of its end (either side), after it."""
+    edge_ns of its start (either side), inside it (with slice_ns: one zone per slice of its inside), one per bin
+    within edge_ns of its end (either side), after it. Without a window and with slice_ns: the slice of the bin."""
     bins = np.asarray(bins, np.int64)
+    sb, ns = _slices(cfg)
     if cfg.window is None:
-        return np.zeros(len(bins), np.int64)
+        return np.minimum(bins // sb, ns - 1).astype(np.int64) if sb else np.zeros(len(bins), np.int64)
     e = int(np.ceil(cfg.edge_ns / cfg.bin_ns))
     lo, hi = (int(np.floor(w / cfg.bin_ns)) for w in cfg.window)
     s, t = bins - lo, hi - bins                       # bins after the start bin, bins before the end bin
+    inside = 2 * e + 2 + (np.clip((s - e - 1) // sb, 0, ns - 1) if sb else 0)
     return np.select([s < -e, s <= e, t < -e, t <= e],
-                     [0, 1 + (s + e), 4 * e + 4, 2 * e + 3 + (e - t)], 2 * e + 2).astype(np.int64)
+                     [0, 1 + (s + e), 4 * e + 3 + ns, 2 * e + 2 + ns + (e - t)], inside).astype(np.int64)
 
 
 def _nctx(cfg):
@@ -482,6 +506,9 @@ def _parser():
     ap.add_argument("--activity-quantiles", type=_floats, default=None,
                     help="with --train-from: activity class, the microbunch's onset cells binned at these quantiles "
                          "of the training microbunches, comma separated (e.g. 0.5,0.8,0.95); off by default")
+    ap.add_argument("--slice-ns", type=float, default=None,
+                    help="with --train-from: time slices, the readout window's inside cut into zones of this length "
+                         "(e.g. 200); off by default")
     ap.add_argument("--min-group", type=int, default=1,
                     help="with --train-from: a key with fewer entries falls back to the next coarser key (default 1)")
     ap.add_argument("--pools", type=Path, required=True, help="manifest JSON of dumped pool files")
@@ -570,7 +597,7 @@ def _train_from(a, pools, units, approx, window):
     if a.min_group < 1:
         raise SystemExit("--min-group must be at least 1")
     cfg = SurrogateConfig(window=window, context_ns=a.context_ns, context_edges=tuple(a.context_edges),
-                          context_side=a.context_side,
+                          context_side=a.context_side, slice_ns=a.slice_ns,
                           activity_quantiles=a.activity_quantiles, min_group=a.min_group)
     collector, cursor = Collector(units, cfg), None
     for b0 in range(0, a.bunches, a.batch):
