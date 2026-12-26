@@ -893,8 +893,8 @@ def main(argv=None):
             s.add_argument("--window-cap", type=int, default=WINDOW_CAP,
                            help="candidate donors per draw, at most (default %(default)s)")
             s.add_argument("--p-weight", type=float, default=P_WEIGHT,
-                           help="weight of the |p| key, finite and > 0 (default %(default)s; above 1: a tighter |p| match, "
-                                "more level-1 draws)")
+                           help="weight of the |p| key, finite and > 0 (default %(default)s; above 1: a tighter "
+                                "|p| match, more level-1 draws)")
             s.add_argument("--p-tail", type=float, default=P_TAIL,
                            help="the |p| bins span the training |p| between this quantile and 1 - it, in [0, 0.5) "
                                 "(default %(default)s)")
