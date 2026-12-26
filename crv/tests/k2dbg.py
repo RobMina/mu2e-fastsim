@@ -93,11 +93,14 @@ def louis():
     geom = T._geometry()
     lines = T._lines(14, seed=5)
     idxn = ("EX.az", "T1.ax", "EX0.log_atten", "log_sigma_log_pe", "walk", "EX.log_threshold")
-    for label, kw in (("default", {}), ("no accidentals", dict(p_accidental=1e-14)),
-                      ("no prune", dict(log_cut=200.0)), ("neither", dict(p_accidental=1e-14, log_cut=200.0))):
-        mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.0, strip_points=2, **kw)
-        mp, layout, xt = T._problem_at(geom, lines, mg, lambda lay: F.truth_vector(lay, NOM, T.TRUTH, 0.1, 0.5,
+    no_az = {k: v for k, v in T.TRUTH.items() if k != "EX.az"}
+    for label, kw, tr in (("default", {}, T.TRUTH), ("truth without EX.az", {}, no_az),
+                          ("sigma 0.05 mm", dict(sigma_mm=0.05, h_max_mm=0.02), T.TRUTH)):
+        kw = dict(dict(sigma_mm=5.0, h_max_mm=2.0, strip_points=2), **kw)
+        mg = M.Marginal(**kw)
+        mp, layout, xt = T._problem_at(geom, lines, mg, lambda lay: F.truth_vector(lay, NOM, tr, 0.1, 0.5,
                                                                                     np.random.default_rng(2)))
+        say(f"{label}: rows {len(mp.rows.q)}, face rows (f < 1) {int(np.sum(F.clip_fraction(mp.rows.w, mp.rows.r, mp.rows.hw)[0] < 1))}")
         rng = np.random.default_rng(6)
         S, H, A = [], [], []
         for k in range(160):
