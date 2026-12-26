@@ -129,6 +129,7 @@ def test_cluster_compaction_and_electron_expansion_exact(cond, helpers):
                          helpers._step(cond, 522), helpers._step(cond, 523, eion=1e-6)])
     st["shape"][1] = 3
     st["us"] = dg.unique_straw(st["sid"])
+    st["_ids"] = dc.step_ids(st["ev"])          # set by apply: the steps' random-stream identities
     selected = np.array([True, True, True, False])
     model = prepare(cond, Capacities(64, 1024, 4, 512, 4), 1)
     key = jax.random.fold_in(jax.random.key(5), 0)
@@ -241,15 +242,17 @@ def test_ghost_packing_exact_at_boundaries(cond):
         np.testing.assert_array_equal(packed[3][0, end, :n], source[selected] // 2)
 
 
-def test_charge_block_keys_cross_4096_boundary(cond):
+def test_charge_keys_cross_4096_boundary(cond):
+    """drift keys every cluster by its step identity and ordinal (digi_jax.cluster_keys), across block boundaries."""
     import jax.numpy as jnp
-    from trkfastsim.digi import digi_jax as dj
+    from trkfastsim.digi import digi_jax as dj, digi_clusters_jax as dc
     n = 4100
     model = prepare(cond, Capacities(4, n, 1, 4, 1, 1), 1)
     us = np.full(n, 520, np.int64)
     position = np.tile(cond.straw_mid[520], (n, 1)) + [100., 1., 0.]
     cluster = {"step": np.arange(n), "pos": position, "ne": np.ones(n, np.int64), "mask": np.ones(n, bool)}
-    st = {"us": us, "time": np.full(n, 513.7)}   # not a whole COMMON_PERIOD: the float32 time frame is exercised
+    ids = dc.step_ids(np.zeros(n, np.int64))
+    st = {"us": us, "time": np.full(n, 513.7), "_ids": ids}   # not a whole COMMON_PERIOD: the float32 time frame is exercised
     key = jax.random.key(5)
     got = jax.device_get(jax.jit(model.drift)(jax.device_put(st), jax.device_put(cluster), key, jax.device_put(model.assets)))
     assert not got[-1]
@@ -262,10 +265,10 @@ def test_charge_block_keys_cross_4096_boundary(cond):
     for first in (0, 4096):
         take = min(4096, n - first)
         pad = 4096 - take
+        keys = dj.cluster_keys(key, np.pad(ids[first:first + take], (0, pad)), np.zeros(4096, np.int64))
         args = (np.pad(us[first:first + take], (0, pad)), np.pad(pos[first:first + take], ((0, pad), (0, 0))),
                 np.ones(4096, np.int64), np.pad(time[first:first + take], (0, pad)))
-        result = list(jax.device_get(dj._charge_kernel(cond)(jax.random.fold_in(jax.random.fold_in(key, 1), first),
-                                                               *map(jnp.asarray, df.dev(args)))))
+        result = list(jax.device_get(dj._charge_kernel(cond)(keys, *map(jnp.asarray, df.dev(args)))))
         if df.SINGLE:
             result[0] = (cref[first:first + take, None] + result[0][:take].astype(np.float64)).astype(np.float32)
         for actual, expected in zip(got[:3], result):
@@ -302,8 +305,10 @@ def test_tiered_cluster_capacity_exact(cond, helpers):
     """Long steps through the gathered tier give the same clusters, order and electrons as one wide capacity."""
     import jax.numpy as jnp
     from trkfastsim.digi import digitize as dg
+    from trkfastsim.digi import digi_clusters_jax as dc
     st = _tier_steps(cond, helpers)
     st["us"] = dg.unique_straw(st["sid"])
+    st["_ids"] = dc.step_ids(st["ev"])
     selected = np.ones(len(st["sid"]), bool)
     wide = prepare(cond, Capacities(64, 2048, 8, 512, 4), 3)
     tiered = prepare(cond, Capacities(2, 2048, 8, 512, 4, long_steps=6, clusters_per_long_step=64), 3)
@@ -378,6 +383,45 @@ def test_tiered_straw_electronics_exact(cond, helpers, onspill):
         Capacities(64, 2048, 8, 512, 8, 2, end_tiers=[(4, 512)])
     with pytest.raises(ValueError, match="pairs"):
         Capacities(64, 2048, 8, 4, 8, 2, end_tiers=[(4,)])
+
+
+def test_an_event_s_digis_do_not_depend_on_the_other_events(wide, helpers):
+    """The device chain keys every draw by the event and the step's rank among the event's own steps: an extra step in
+    event 1, or event 0's steps in another row order, leave the other events' digis bit for bit (their step rows
+    moved to the new rows)."""
+    c, model = wide(False)
+    straws = [520, 521, 520, 521, 522, 523, 522, 523, 520, 522, 520, 522]     # 6 (event, straw) pairs: capacity 8
+    ev = np.repeat([0, 1, 2], 4)
+    rows = [helpers._step(c, us, b=0.4 * (i % 5) - 0.8, zpos=40. * i - 200., t=500. + 60. * i, eion=1e-3)
+            for i, us in enumerate(straws)]
+    st = helpers._steps(rows, ev)
+    times = timing([100000.] * 3)
+    base, errors = evaluate(model, collection(st, 16), times)
+    assert not any(errors.values()), errors
+
+    def moved(order, extra=None):
+        cols = {k: v if extra is None else np.concatenate([v, extra[k]]) for k, v in st.items()}
+        out, errors = evaluate(model, collection({k: v[order] for k, v in cols.items()}, 16), times)
+        assert not any(errors.values()), errors
+        pos = np.empty(len(order), np.int64)
+        pos[order] = np.arange(len(order))
+        return out, pos
+
+    extra = {k: v[4:5].copy() for k, v in st.items()}
+    extra["t"] = extra["t"] + 7.
+    cases = [(np.r_[3, 2, 1, 0, 4:12], (1, 2)),                       # event 0 reversed
+             (np.r_[0:6, 12, 6:12], (0, 2))]                          # an extra step inside event 1
+    for order, kept in cases:
+        out, pos = moved(order, extra if len(order) > 12 else None)
+        for e in kept:
+            a = {k: np.asarray(v)[np.asarray(base["ev"]) == e] for k, v in base.items()}
+            b = {k: np.asarray(v)[np.asarray(out["ev"]) == e] for k, v in out.items()}
+            assert len(a["sid"]) > 0, e
+            if "step" in a:
+                a["step"] = np.where(a["step"] >= 0, pos[np.clip(a["step"], 0, None)], a["step"])
+            assert set(a) == set(b)
+            for name in a:
+                np.testing.assert_array_equal(a[name], b[name], err_msg=f"event {e} {name}")
 
 
 def test_long_step_and_end_tiers_digis_equal_wide(wide, helpers):
@@ -680,7 +724,8 @@ def test_batched_charge_blocks_equal_sequential(cond, group):
     position = np.tile(cond.straw_mid[520], (n, 1)) + [100., 1., 0.]
     position[:, 0] += np.linspace(-50., 50., n)
     cluster = {"step": np.arange(n), "pos": position, "ne": 1 + np.arange(n) % 3, "mask": np.arange(n) < n - 5}
-    st = {"us": us, "time": np.linspace(400., 900., n)}
+    from trkfastsim.digi import digi_clusters_jax as dc
+    st = {"us": us, "time": np.linspace(400., 900., n), "_ids": dc.step_ids(np.zeros(n, np.int64))}
     key = jax.random.key(7)
     def run(capacities):
         model = prepare(cond, capacities, 1)

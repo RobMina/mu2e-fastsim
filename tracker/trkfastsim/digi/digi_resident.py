@@ -3,8 +3,8 @@
 Opt-in. `digitize(st, nev, c, key, ...)` takes flat device step arrays (the digi_jax column set plus `ev`) and returns
 the digi_jax output dict as device arrays. It runs the same kernels with the same keys, the same cluster order and the
 same per-call batches as digi_jax.digitize, so for the same inputs and key it gives the same digis bit for bit: every
-random draw in the digitiser is keyed by the original step index, the cluster ordinal, the global cluster index or the
-straw-instance key, never by a batch position. What moves to the device is the work between the kernels: the step
+random draw in the digitiser is keyed by the step's identity (its event and its rank among that event's steps), the
+cluster ordinal in the step or the straw-instance key, never by a batch position. What moves to the device is the work between the kernels: the step
 time window, the cluster expansion and its order, straw-instance grouping, microbunch ghosts, the per-bucket gathers
 and sorts, and the final compaction and sort. These run as jitted stages on arrays padded to power-of-two sizes, so a
 new chunk recompiles only when a size crosses a power of two; the host reads only counts and the per-batch failure
@@ -180,14 +180,14 @@ def _cluster_prep(c):
 
 
 @partial(jax.jit, static_argnames=("cap", "k", "rel"))
-def _class_slots(key, mm, nmm, idx, eion, nc, minion, p0, p1, sdir, width, eaverage, energies, probabilities, ref, cap,
+def _class_slots(key, mm, nmm, kidx, eion, nc, minion, p0, p1, sdir, width, eaverage, energies, probabilities, ref, cap,
                  k, rel):
     """DC._sample on the multi steps mm[:nmm] (padded to k); the kept slots with their sort key local * 2^13 + slot.
     rel (float32 mode): p0, p1 are relative to the step's straw middle ref; the positions come back absolute (float64),
     as digi_clusters_jax.make_clusters returns them."""
     lane = jnp.arange(k) < nmm
     m = jnp.where(lane, mm, 0)
-    pos, ne = DC._sample(key, idx[m], eion[m], jnp.where(lane, nc[m], 0), minion[m], p0[m], p1[m], sdir[m], width[m],
+    pos, ne = DC._sample(key, kidx[m], eion[m], jnp.where(lane, nc[m], 0), minion[m], p0[m], p1[m], sdir[m], width[m],
                          eaverage, energies, probabilities, cap, MINION_UNROLL, SEARCH_METHOD)
     if rel:
         pos = pos.astype(jnp.float64) + ref[m][:, None, :]
@@ -220,11 +220,12 @@ def _expand(skey, pos, ne, minion, idx, s_rows, n_single, n_multi_slots, total_b
 
 def make_clusters(key, c, st, idx, nidx):
     """digi_clusters_jax.make_clusters on padded device arrays: (cluster step indices, positions [n, 3], ne, ncl), the
-    first ncl entries in the reference order with the reference draws."""
+    first ncl entries in the reference order with the reference draws (keyed by st["_ids"], DC.step_ids)."""
     eion, length, single, minion, p0, p1, valid = _cluster_prep(c)(st, idx, nidx)
+    kidx = st["_ids"][idx]                      # the steps' random-stream identities
     energies = jnp.asarray(c.EIonize, jnp.float64)
     probabilities = jnp.asarray(c.intNProb, jnp.float64)
-    nc, single_ne = DC._counts(key, idx, eion, length, single & valid, minion, c.meanFreePath, c.EAverage,
+    nc, single_ne = DC._counts(key, kidx, eion, length, single & valid, minion, c.meanFreePath, c.EAverage,
                                np.asarray(c.EIonize, np.float64)[0], c.maxnclu)
     single = single & valid
     multi = valid & ~single & (nc > 0)
@@ -260,7 +261,7 @@ def make_clusters(key, c, st, idx, nidx):
             for s0 in range(0, nsel, lanes):
                 nm = min(lanes, nsel - s0)
                 mm = jax.lax.dynamic_slice(_padto(mm_all, max(mm_all.shape[0], s0 + k)), (s0,), (k,))
-                sk, ps, ns_ = _class_slots(key, mm, nm, idx, eion, nc, minion, q0, q1, sdir, width, c.EAverage,
+                sk, ps, ns_ = _class_slots(key, mm, nm, kidx, eion, nc, minion, q0, q1, sdir, width, c.EAverage,
                                            energies, probabilities, ref, cap_used, k, rel)
                 keys.append(sk); poss.append(ps); nes.append(ns_)
     if keys:
@@ -701,6 +702,7 @@ def digitize(st, nev, c, key, stats=None, *, event_timing=None, nstep=None, padd
         evlen = _padto(jnp.asarray(event_timing["event_length"], jnp.float64), eb, float(c.eventWindowLength))
     time, sel, us = _window(c)(s, nstep, pbtime, evlen)
     s["_us"] = us
+    s["_ids"] = DC.step_ids(s["ev"], jnp.arange(s["ev"].shape[0]) < nstep)   # per-event random-stream identities
     nidx = int(jnp.sum(sel))
     if not nidx:
         return _empty(c, padded)
@@ -721,8 +723,11 @@ def digitize(st, nev, c, key, stats=None, *, event_timing=None, nstep=None, padd
     nmask = jnp.arange(tb + padg) < ncl
     usc, posg, neg, ctg = (jnp.where(nmask.reshape((-1,) + (1,) * (a.ndim - 1)), a, v)
                            for a, v in ((usc, 0), (posg, 0.0), (neg, 1), (ctg, 0.0)))
+    csg = _padto(cs, tb + padg)
+    cid = jnp.where(nmask, s["_ids"][csg], jnp.uint64(0))             # each cluster's key: its step and ordinal
+    crank = DC.cluster_rank(csg, nmask)
     for first in range(0, ncl, group):
-        r = kern(key, jnp.int64(first), *(jax.lax.dynamic_slice_in_dim(a, first, group) for a in (usc, posg, neg, ctg)))
+        r = kern(key, *(jax.lax.dynamic_slice_in_dim(a, first, group) for a in (cid, crank, usc, posg, neg, ctg)))
         gt_l.append(r[0]); ch_l.append(r[1]); wd_l.append(r[2])
     gt, charge, wd = (_padto(jnp.concatenate(x), tb) if sum(y.shape[0] for y in x) < tb else
                       jnp.concatenate(x)[:tb] for x in (gt_l, ch_l, wd_l))

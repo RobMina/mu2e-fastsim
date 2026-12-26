@@ -18,8 +18,10 @@ def test_grouped_charge_preserves_keys_and_float32_precision(cond, monkeypatch):
     tm = rng.uniform(1000, 1001, 8192)
     key = jax.random.key(91)
     try:
-        grouped = dj._charge_blocks_kernel(cond)(key, jnp.int64(4096), *map(jnp.asarray, (us, pos, ne, tm)))
-        chunks = [dj._charge_kernel(cond)(jax.random.fold_in(jax.random.fold_in(key, 1), 4096 + first),
+        ids = dc.step_ids(rng.integers(0, 50, 8192))
+        rank = rng.integers(0, 6, 8192)
+        grouped = dj._charge_blocks_kernel(cond)(key, jnp.asarray(ids), jnp.asarray(rank), *map(jnp.asarray, (us, pos, ne, tm)))
+        chunks = [dj._charge_kernel(cond)(dj.cluster_keys(key, ids[first:first + 4096], rank[first:first + 4096]),
                   *map(jnp.asarray, (us[first:first + 4096], pos[first:first + 4096], ne[first:first + 4096], tm[first:first + 4096])))
                   for first in (0, 4096)]
         for i in range(3):
@@ -27,10 +29,12 @@ def test_grouped_charge_preserves_keys_and_float32_precision(cond, monkeypatch):
             expected = np.concatenate([np.asarray(x[i]) for x in chunks])
             bound = 2 * np.abs(np.spacing(expected))
             assert np.all(np.abs(actual - expected) <= bound), (i, np.max(np.abs(actual - expected)))
-        offsets = jnp.array([4096, 8192], jnp.int64)
-        grouped_keys = jax.jit(jax.vmap(lambda x: jax.random.fold_in(jax.random.fold_in(key, 1), x)))(offsets)
-        keys = jnp.stack([jax.random.fold_in(jax.random.fold_in(key, 1), x) for x in (4096, 8192)])
-        np.testing.assert_array_equal(jax.random.key_data(grouped_keys), jax.random.key_data(keys))
+        # a cluster's key is its own: the same in any position, batch or subset
+        perm = rng.permutation(8192)
+        np.testing.assert_array_equal(np.asarray(jax.jit(dj.cluster_keys)(key, ids[perm], rank[perm])),
+                                      np.asarray(dj.cluster_keys(key, ids, rank))[perm])
+        np.testing.assert_array_equal(np.asarray(dj.cluster_keys(key, ids[:7], rank[:7])),
+                                      np.asarray(dj.cluster_keys(key, ids, rank))[:7])
     finally:
         dj._charge_blocks_kernel.cache_clear()
 

@@ -2,8 +2,9 @@
 
 Only shape selection, padding, compaction and minion electron expansion run on the
 host. Device kernels use bounded step batches and power-of-two cluster buckets.
-Random streams are folded by the original step index and cluster ordinal; resource
-batch changes preserve those keys. Arithmetic need not be bitwise across devices.
+Random streams are folded by the step's identity (step_ids: its event and its rank among that event's steps) and the
+cluster ordinal, so an event's draws do not depend on the other events of the batch; resource batch changes preserve
+those keys. Arithmetic need not be bitwise across devices.
 Minion residual energy is exhausted by an uncapped, masked JAX while loop.
 
 JAX is optional until a public function is called; this backend enables float64 (x64); the sampling kernels follow
@@ -76,10 +77,61 @@ def _fold(keys, tag):
 
 
 def _step_keys(key, idx):
+    """One key per step from its 64-bit identity (step_ids: rank in the low word, event in the high word)."""
     lo = idx.astype(jnp.uint32)
     hi = (idx.astype(jnp.uint64) >> 32).astype(jnp.uint32)
     keys = jax.vmap(lambda i: random.fold_in(key, i))(lo)
     return jax.vmap(random.fold_in)(keys, hi)
+
+
+def step_ids(ev, valid=None):
+    """Each step's random-stream identity: event << 32 | the step's rank among the valid steps of its event, in row
+    order (0 on invalid rows). The draws keyed by it depend on the event and the event's own steps only: not on the
+    other events of the batch, on padding rows, or on where the event's steps sit in the batch. NumPy in, NumPy out
+    (host); otherwise jax.numpy."""
+    if isinstance(ev, np.ndarray) and (valid is None or isinstance(valid, np.ndarray)):
+        ev = ev.astype(np.int64)
+        valid = np.ones(len(ev), bool) if valid is None else np.asarray(valid, bool)
+        key = np.where(valid, ev, np.iinfo(np.int64).max)
+        order = np.argsort(key, kind="stable")
+        ks = key[order]
+        rank = np.empty(len(ev), np.int64)
+        rank[order] = np.arange(len(ev)) - np.searchsorted(ks, ks, side="left")
+        ids = (np.maximum(ev, 0).astype(np.uint64) << np.uint64(32)) | rank.astype(np.uint64)
+        return np.where(valid, ids, np.uint64(0))
+    ev = jnp.asarray(ev).astype(jnp.int64)
+    n = ev.shape[0]
+    valid = jnp.ones(n, bool) if valid is None else jnp.asarray(valid, bool)
+    key = jnp.where(valid, ev, jnp.iinfo(jnp.int64).max)
+    order = jnp.argsort(key, stable=True)
+    ks = key[order]
+    rank = jnp.zeros(n, jnp.int64).at[order].set(jnp.arange(n, dtype=jnp.int64) - jnp.searchsorted(ks, ks, side="left"))
+    ids = (jnp.maximum(ev, 0).astype(jnp.uint64) << jnp.uint64(32)) | rank.astype(jnp.uint64)
+    return jnp.where(valid, ids, jnp.uint64(0))
+
+
+def cluster_rank(step, valid=None):
+    """Each cluster's ordinal among the valid clusters of its step. A step's clusters are contiguous in every
+    make_clusters order (singles, then each multi step's slots in order, minion slots repeated), so the ordinal is the
+    position in its run of equal `step` over the valid clusters. NumPy in, NumPy out; otherwise jax.numpy."""
+    if isinstance(step, np.ndarray) and (valid is None or isinstance(valid, np.ndarray)):
+        valid = np.ones(len(step), bool) if valid is None else np.asarray(valid, bool)
+        out = np.zeros(len(step), np.int64)
+        cstep = step[valid]
+        if len(cstep):
+            i = np.arange(len(cstep))
+            new = np.r_[True, cstep[1:] != cstep[:-1]]
+            out[valid] = i - np.maximum.accumulate(np.where(new, i, 0))
+        return out
+    step = jnp.asarray(step)
+    n = step.shape[0]
+    valid = jnp.ones(n, bool) if valid is None else jnp.asarray(valid, bool)
+    pos = jnp.cumsum(valid.astype(jnp.int64)) - 1
+    cstep = jnp.full(n, -1, jnp.int64).at[jnp.where(valid, pos, n)].set(step.astype(jnp.int64), mode="drop")
+    i = jnp.arange(n, dtype=jnp.int64)
+    new = jnp.concatenate([jnp.ones(1, bool), cstep[1:] != cstep[:-1]])
+    crank = i - lax.cummax(jnp.where(new, i, 0), axis=0)
+    return jnp.where(valid, crank[jnp.clip(pos, 0, n - 1)], 0)
 
 
 def _uniform(keys):
@@ -217,11 +269,11 @@ def _sample(key, idx, eion, nc, minion, p0, p1, sdir, width, eaverage, energies,
 
 
 @_jit
-def _sample_flat(key, step, slot, eion, nc, minion, p0, p1, sdir, width, eaverage):
+def _sample_flat(key, step, slot, eion, nc, minion, p0, p1, sdir, width, eaverage, ids):
     """_sample's positions and non-minion electron counts for flat (step, slot) pairs: the same per-slot keys and
-    arithmetic, without the [steps, capacity] padding. Per-step inputs are indexed by `step`; minion counts come from
-    _minion_clusters on those steps."""
-    keys = _fold(_step_keys(key, step), 2)
+    arithmetic, without the [steps, capacity] padding. Per-step inputs are indexed by `step`, the keys by ids[step]
+    (step_ids, required); minion counts come from _minion_clusters on those steps."""
+    keys = _fold(_step_keys(key, ids[step]), 2)
     slot_keys = jax.vmap(random.fold_in)(keys, slot.astype(jnp.uint32))
     u = _uniform(slot_keys)
     path = p1 - p0
@@ -249,8 +301,11 @@ def _pad(a, batch=None):
     return np.pad(a, ((0, batch - len(a)),) + ((0, 0),) * (a.ndim - 1))
 
 
-def make_clusters(key, c, st, idx):
+def make_clusters(key, c, st, idx, ids=None):
     """Return NumPy (step_indices[int64], positions[float64,n,3], ne[int64]).
+
+    The draws of step idx[i] are keyed by ids[idx[i]] (default step_ids(st["ev"]), or one event without "ev": every
+    row of st is a step).
 
     Like digi.make_clusters, single clusters come first, then multi-cluster steps
     in idx order. Minion multi-clusters expand into one entry per drift electron;
@@ -260,6 +315,9 @@ def make_clusters(key, c, st, idx):
     """
     _require_jax()
     idx = np.asarray(idx, dtype=np.int64)
+    if ids is None:                                   # every row of st is a step; no "ev" column: one event
+        ids = step_ids(np.asarray(st["ev"]) if "ev" in st else np.zeros(len(st.get("eion", ())), np.int64))
+    ids = np.asarray(ids, np.uint64)
     if idx.ndim != 1:
         raise ValueError("idx must be one-dimensional")
     if not idx.size:
@@ -290,7 +348,7 @@ def make_clusters(key, c, st, idx):
     nc, single_ne = np.empty(len(idx), np.int64), np.empty(len(idx), np.int64)
     for start in range(0, len(idx), _batch_size()):
         sl = slice(start, start + _batch_size())
-        counts, electrons = _counts(key, _pad(idx[sl]), _pad(eion[sl]), _pad(length[sl]),
+        counts, electrons = _counts(key, _pad(ids[idx[sl]]), _pad(eion[sl]), _pad(length[sl]),
                                     _pad(single[sl]), _pad(minion[sl]), c.meanFreePath,
                                     c.EAverage, energies[0], c.maxnclu)
         n = len(idx[sl])
@@ -311,7 +369,7 @@ def make_clusters(key, c, st, idx):
                 width = np.asarray(st["width"][idx[m]], np.float64) if c.randrad else np.zeros(len(m))
                 # float32: positions relative to the step's straw middle on the device, absolute again on the host
                 ref = np.asarray(c.straw_mid, np.float64)[st["_us"][idx[m]]] if df.SINGLE else 0.0
-                pos, ne = _sample(key, _pad(idx[m], batch), _pad(eion[m], batch), _pad(nc[m], batch), _pad(minion[m], batch),
+                pos, ne = _sample(key, _pad(ids[idx[m]], batch), _pad(eion[m], batch), _pad(nc[m], batch), _pad(minion[m], batch),
                                   _pad(p0[m] - ref, batch), _pad(p1[m] - ref, batch), _pad(sdir, batch), _pad(width, batch),
                                   c.EAverage, energies, probabilities, int(capacity), MINION_UNROLL, SEARCH_METHOD)
                 keep = np.arange(capacity)[None, :] < nc[m, None]

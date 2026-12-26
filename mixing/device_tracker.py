@@ -195,7 +195,7 @@ def prepare(c, capacities, batch_events):
     # gas-gain gamma draws made outside the per-block kernel on the kept lanes only (digi_jax GAMMA_SPLIT: the same
     # draws, passed to the kernel as their integer bits)
     gamma_split = dj._gamma_split_on()
-    charge_kernel = lift(dj._charge_kernel(c), spec((2,), np.uint32), spec((dj.CHARGE_BLOCK,), np.int64),
+    charge_kernel = lift(dj._charge_kernel(c), spec((dj.CHARGE_BLOCK, 2), np.uint32), spec((dj.CHARGE_BLOCK,), np.int64),
                          spec((dj.CHARGE_BLOCK, 3), np.float64), spec((dj.CHARGE_BLOCK,), np.int64),
                          spec((dj.CHARGE_BLOCK,), np.float64),
                          *([spec((dj.CHARGE_BLOCK,), dj._gamma_dtypes()[2])] if gamma_split else []))
@@ -325,7 +325,7 @@ def prepare(c, capacities, batch_events):
         direction = assets["straw_dir"][st["us"][idx]] if c.randrad else jnp.zeros_like(p0)
         width = st["width"][idx] if c.randrad else jnp.zeros_like(st["width"][idx])
         p0, p1, ref = sample_frame(st, idx, p0, p1, assets)
-        pos, ne = dc._sample(key, idx, st["eion"][idx], bounded, minion, p0, p1, direction, width,
+        pos, ne = dc._sample(key, st["_ids"][idx], st["eion"][idx], bounded, minion, p0, p1, direction, width,
                              c.EAverage, assets["energies"], assets["probabilities"],
                              capacity, unroll, method)
         return absolute(pos, ref), ne
@@ -341,7 +341,7 @@ def prepare(c, capacities, batch_events):
         idx = jnp.arange(n, dtype=jnp.int64)
         single = selected & ((st["shape"] == 3) | (st["len"] < c.meanFreePath))
         minion = st["ion"] == 0
-        nc, single_ne = dc._counts(key, idx, st["eion"], st["len"], single, minion,
+        nc, single_ne = dc._counts(key, st["_ids"], st["eion"], st["len"], single, minion,
                                    c.meanFreePath, c.EAverage, energies[0], c.maxnclu)
         multi = selected & ~single & (nc > 0)
         long = multi & (nc > cap.clusters_per_step)
@@ -399,7 +399,7 @@ def prepare(c, capacities, batch_events):
         idx = jnp.arange(n, dtype=jnp.int64)
         single = selected & ((st["shape"] == 3) | (st["len"] < c.meanFreePath))
         minion = st["ion"] == 0
-        nc, single_ne = dc._counts(key, idx, st["eion"], st["len"], single, minion,
+        nc, single_ne = dc._counts(key, st["_ids"], st["eion"], st["len"], single, minion,
                                    c.meanFreePath, c.EAverage, energies[0], c.maxnclu)
         multi = selected & ~single & (nc > 0)
         long = multi & (nc > cap.clusters_per_step)
@@ -422,13 +422,13 @@ def prepare(c, capacities, batch_events):
         width = st["width"] if c.randrad else jnp.zeros_like(st["width"])
         q0, q1, ref = sample_frame(st, idx, p0, p1, assets)
         pos_f, ne_f = dc._sample_flat(key, fstep, fslot, st["eion"], short_n, minion, q0, q1, direction, width,
-                                      c.EAverage)
+                                      c.EAverage, ids=st["_ids"])
         pos_f = pos_f if ref is None else pos_f.astype(jnp.float64) + ref[fstep]
         # minimum-ionising electron counts: the per-step loops on the short minimum-ionising steps only
         mmask = multi & ~long & minion
         midx = jnp.nonzero(mmask, size=cap.minion_steps, fill_value=0)[0]
         mlive = jnp.arange(cap.minion_steps) < mmask.sum()
-        mine, _ = dc._minion_clusters(dc._step_keys(key, midx), assets["energies"], assets["probabilities"],
+        mine, _ = dc._minion_clusters(dc._step_keys(key, st["_ids"][midx]), assets["energies"], assets["probabilities"],
                                       st["eion"][midx], jnp.where(mlive, short_n[midx], 0), cap.clusters_per_step,
                                       unroll, method)
         mrow = jnp.zeros(n, jnp.int64).at[jnp.where(mlive, midx, n)].set(jnp.arange(cap.minion_steps), mode="drop")
@@ -482,7 +482,7 @@ def prepare(c, capacities, batch_events):
         idx = jnp.arange(len(selected), dtype=jnp.int64)
         single = selected & ((st["shape"] == 3) | (st["len"] < c.meanFreePath))
         minion = st["ion"] == 0
-        nc, single_ne = dc._counts(key, idx, st["eion"], st["len"], single, minion,
+        nc, single_ne = dc._counts(key, st["_ids"], st["eion"], st["len"], single, minion,
                                    c.meanFreePath, c.EAverage, energies[0], c.maxnclu)
         multi = selected & ~single & (nc > 0)
         overflow = jnp.any(multi & (nc > cap.clusters_per_step))
@@ -492,7 +492,7 @@ def prepare(c, capacities, batch_events):
         direction = assets["straw_dir"][st["us"]] if c.randrad else jnp.zeros_like(p0)
         width = st["width"] if c.randrad else jnp.zeros_like(st["width"])
         q0, q1, ref = sample_frame(st, idx, p0, p1, assets)
-        pos, ne = dc._sample(key, idx, st["eion"], bounded, minion, q0, q1, direction, width,
+        pos, ne = dc._sample(key, st["_ids"], st["eion"], bounded, minion, q0, q1, direction, width,
                              c.EAverage, assets["energies"], assets["probabilities"],
                              cap.clusters_per_step, unroll, method)
         pos = absolute(pos, ref)
@@ -521,22 +521,26 @@ def prepare(c, capacities, batch_events):
             pos = pos - assets["straw_mid"][us]
             cref = period * jnp.floor(times / period)
             times = times - cref
-        arrays = (jnp.arange(ncharge // dj.CHARGE_BLOCK, dtype=jnp.int64) * dj.CHARGE_BLOCK,
+        # each cluster's key from its step's identity and its ordinal in the step (dj.cluster_keys): the draws do not
+        # depend on the other events of the batch or on where the cluster sits
+        ids = jnp.pad(jnp.where(cluster["mask"], st["_ids"][cluster["step"]], jnp.uint64(0)), (0, pad))
+        rank = jnp.pad(dc.cluster_rank(cluster["step"], cluster["mask"]), (0, pad))
+        lanes = dj.cluster_keys(key, ids, rank)
+        arrays = (lanes.reshape(-1, dj.CHARGE_BLOCK, lanes.shape[-1]),
                   us.reshape(-1, dj.CHARGE_BLOCK), pos.reshape(-1, dj.CHARGE_BLOCK, 3),
                   ne.reshape(-1, dj.CHARGE_BLOCK), times.reshape(-1, dj.CHARGE_BLOCK))
-        block_key = lambda first: random.key_data(random.fold_in(random.fold_in(key, 1), first))
 
         def block(inputs):
-            first, us_, pos_, ne_, time_, *gamma = inputs
-            return charge_kernel.apply(assets["charge_kernel"], block_key(first), us_, pos_, ne_, time_, *gamma)
+            keys_, us_, pos_, ne_, time_, *gamma = inputs
+            return charge_kernel.apply(assets["charge_kernel"], keys_, us_, pos_, ne_, time_, *gamma)
 
         def with_gamma(blocks):   # blocks [n, ...]: the gamma bits of each block's kept lanes, drawn together
             if not gamma_split:
                 return blocks
-            return blocks + (dj._gamma_bits(c, jax.vmap(block_key)(blocks[0]), blocks[3]),)
+            return blocks + (dj._gamma_bits(c, blocks[0], blocks[3]),)
         if cap.charge_blocks_per_launch is None:
             result = lax.map(lambda one: block(tuple(x[0] for x in with_gamma(tuple(a[None] for a in one)))), arrays)
-        else:   # groups of blocks per launch (as digi_jax CHARGE_BLOCKS); each block keeps its own key
+        else:   # groups of blocks per launch (as digi_jax CHARGE_BLOCKS); each cluster keeps its own key
             g = cap.charge_blocks_per_launch
             grouped = tuple(a.reshape((-1, g) + a.shape[1:]) for a in arrays)
             result = lax.map(lambda group: jax.vmap(block)(with_gamma(group)), grouped)
@@ -770,6 +774,7 @@ def prepare(c, capacities, batch_events):
         for name in required:
             st[name] = jnp.where(safe, st[name], 0.).astype(jnp.float64)
         st["sid"], st["ev"] = jnp.where(safe, sid, 0), jnp.where(safe, ev, 0)
+        st["_ids"] = dc.step_ids(ev, mask)     # random-stream identities: event and rank among its steps
         st["us"] = ((st["sid"] >> 10) * 6 + ((st["sid"] >> 7) & 7)) * 96 + (st["sid"] & 127)
         time = st["t"] + timing["mc_pbtime"][st["ev"]]
         invalid_timing = (~jnp.isfinite(timing["mc_pbtime"]) | ~jnp.isfinite(timing["event_length"])

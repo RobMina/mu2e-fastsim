@@ -33,8 +33,9 @@ from pathlib import Path
 import numpy as np
 from hepsimlib.library.hashing import content_hash, digest
 
-VERSION = 2                     # bump when the table's content, layout or key changes (2: key digests are
-                                # hepsimlib.library.hashing content_hash/digest; version-1 tables are refused)
+VERSION = 3                     # bump when the table's content, layout or key changes (2: key digests are
+                                # hepsimlib.library.hashing content_hash/digest; 3: tracker draws keyed by event and
+                                # step, so older tables hold the old random numbers and are refused)
 SHIFT_TOLERANCE = 1e-6          # ns: a job's shift must equal one of the table's copy shifts to this
 FIELDS = ("frame", "copy", "sid", "tdc", "tot", "adc", "pmp", "t_analog", "jitter", "dtime")
 
