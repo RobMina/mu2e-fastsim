@@ -48,12 +48,15 @@ def test_entries_front_inner_edge_second_disk_and_misses():
     g = CE.disk_geometry(_library(), shift="nominal")
     s = np.sqrt(1 - 0.05 ** 2)
     f = _final([(400.0, 0.0, -1000.0, 0.0, 0.0, 30.0, 50.0, 0),       # front of disk 0, 890 mm on
-                (0.0, 0.0, -150.0, 30.0 * s, 0.0, 30.0 * 0.05, 0.0, 0),  # in the hole, outward: inner edge of disk 0
+                (0.0, 0.0, -100.0, 30.0 * s, 0.0, 30.0 * 0.05, 0.0, 0),  # in the hole, outward: inner edge of disk 0
                 (800.0, 0.0, -1000.0, 0.0, 0.0, 30.0, 0.0, 0),        # beyond the outer radius: misses
                 (0.0, 500.0, 200.0, 0.0, 0.0, 30.0, 0.0, 0),          # behind disk 0: front of disk 1
-                (400.0, 0.0, -1000.0, 0.0, 0.0, 30.0, 0.0, 1)])       # stopped in the tracker: not carried
+                (400.0, 0.0, -1000.0, 0.0, 0.0, 30.0, 0.0, 1),        # stopped in the tracker: not carried
+                # crosses the inner radius at z -133, upstream of the front plane (Offline's inner-edge VD spans the
+                # disk only): no inner-edge entry; at the front plane it is beyond the outer radius: misses
+                (0.0, 0.0, -150.0, 30.0 * s, 0.0, 30.0 * 0.05, 0.0, 0)])
     ent, missed = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=lambda rng, m, p, L: 1e-3 * L)
-    assert missed == 1 and ent.stop.tolist() == [0, 1, 3]
+    assert missed == 2 and ent.stop.tolist() == [0, 1, 3]
     assert ent.face.tolist() == [E.FRONT, E.INNER, E.FRONT] and ent.disk.tolist() == [0, 0, 1]
     a = ent.iloc[0]
     T0 = np.hypot(30.0, CE.ME) - CE.ME
@@ -63,7 +66,7 @@ def test_entries_front_inner_edge_second_disk_and_misses():
     beta = np.sqrt(T0 * (T0 + 2 * CE.ME)) / (T0 + CE.ME)
     assert a.time == pytest.approx(50.0 + 890.0 / (beta * CE.C_MM_NS))
     b = ent.iloc[1]
-    assert np.hypot(b.lx, b.ly) == pytest.approx(INNER_R) and b.lz == pytest.approx(-150.0 + 340.0 * 0.05 / s)
+    assert np.hypot(b.lx, b.ly) == pytest.approx(INNER_R) and b.lz == pytest.approx(-100.0 + 340.0 * 0.05 / s)
     assert ent.iloc[2].lz == pytest.approx(FRONT_LOCAL) and ent.iloc[2].ly == pytest.approx(500.0)
     q = CE.as_entrants(ent, [0, 1, 1])
     assert q["local_position"].shape == (3, 3) and q["event"].tolist() == [0, 1, 1]
@@ -243,3 +246,20 @@ def test_w7_chain_puts_the_clusters_back_on_the_event_clock(dtype):
     dt = big.t.to_numpy() - np.array([30000.0, 60000.0, 90000.0])
     print(f"{dtype}: cluster - entrant time {dt}, energies {big.e_mev.tolist()}")
     assert ((dt > -5.0) & (dt < 25.0)).all()
+
+
+def test_inner_edge_ends_at_the_back_virtual_detector():
+    """With back VDs (74/76) in the library, the inner edge spans the front to the back plane (Offline's inner-edge VD
+    spans the disk only): an outward line crossing the inner radius behind the back plane is no inner-edge entry."""
+    lib = _library()
+    lib["geometry_vd_id"] = np.append(lib["geometry_vd_id"], [74, 76])
+    lib["geometry_vd_position_z"] = np.append(lib["geometry_vd_position_z"], [-FRONT_LOCAL, DZ - FRONT_LOCAL])
+    g = CE.disk_geometry(lib, shift="nominal")
+    assert g.back.tolist() == [-FRONT_LOCAL] * 2
+    assert CE.inner_edge_range(g, 0) == (FRONT_LOCAL, -FRONT_LOCAL)
+    assert CE.inner_edge_range(CE.disk_geometry(_library(), shift="nominal"), 0) == (FRONT_LOCAL, 200.0)
+    s = np.sqrt(1 - 0.05 ** 2)
+    f = _final([(0.0, 0.0, 50.0, 30.0 * s, 0.0, 30.0 * 0.05, 0.0, 0),     # crosses at z 67: inner edge
+                (0.0, 0.0, 150.0, 30.0 * s, 0.0, 30.0 * 0.05, 0.0, 0)])    # crosses at z 167, behind the back plane
+    ent, missed = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=lambda rng, m, p, L: 0.0 * L)
+    assert ent.stop.tolist() == [0] and ent.face.tolist() == [E.INNER] and missed == 1

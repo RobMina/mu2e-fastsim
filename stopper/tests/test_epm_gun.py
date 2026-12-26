@@ -34,7 +34,7 @@ def test_mixture_ranges_and_entries():
     assert np.all(r[front] >= INNER_R - 1e-9) and np.all(r[front] <= OUTER_R + 1e-9)
     np.testing.assert_allclose(le[front, 2], FRONT_LOCAL)
     np.testing.assert_allclose(r[~front], INNER_R)
-    assert np.all(le[~front, 2] >= geo.depth[0]) and np.all(le[~front, 2] <= geo.depth[1])
+    assert np.all(le[~front, 2] >= max(geo.depth[0], FRONT_LOCAL)) and np.all(le[~front, 2] <= geo.depth[1])
     # uniform in area on the front face: the median radius splits the annulus area in two
     assert np.median(r[front]) == pytest.approx(np.sqrt((INNER_R ** 2 + OUTER_R ** 2) / 2), rel=0.03)
     # the start is lead_mm before the face: upstream of the front plane, inside the inner radius
@@ -106,11 +106,14 @@ def test_cli(tmp_path, monkeypatch):
     assert (tmp_path / "gun2.txt").read_text() == (tmp_path / "gun.txt").read_text()     # same seed, same list
 
 
+def _moved(lib, dz):
+    return dict(lib, geometry_disk_origin_z=lib["geometry_disk_origin_z"] + dz,
+                geometry_vd_position_z=lib["geometry_vd_position_z"] + dz)
+
+
 def test_extracted_frame_library_is_not_moved_again():
-    nominal = _library()
-    ext = _library()
-    ext["geometry_disk_origin_z"] = nominal["geometry_disk_origin_z"] + 14000.0
-    ext["geometry_vd_position_z"] = nominal["geometry_vd_position_z"] + 14000.0
+    nominal = _moved(_library(), 11842.0)                  # the toy disks where the nominal calorimeter is
+    ext = _moved(nominal, 14000.0)                          # and exported at the extracted detector
     assert CE.library_frame(np.column_stack([nominal["geometry_disk_origin_" + a] for a in "xyz"])) == "nominal"
     assert CE.library_frame(np.column_stack([ext["geometry_disk_origin_" + a] for a in "xyz"])) == "extracted"
     a, b = CE.disk_geometry(nominal), CE.disk_geometry(ext)                      # both at W11's extracted detector

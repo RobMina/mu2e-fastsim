@@ -4,7 +4,8 @@ the W7 per-entrant shower library for these entrants, and the W7 device chain fr
 From S3b's final state (status 0: the electron left the tracker envelope) the electron goes straight to its first
 entry into a disk envelope, in the library's own geometry (calofastsim.showers.entrants): the front face (the front
 virtual detector of the disk, radius between the envelope's inner and outer radius, moving along the disk axis) or
-the inner edge (the envelope's inner radius, moving outward, at a depth inside the library's inner-depth bins). The
+the inner edge (the envelope's inner radius, moving outward, between the front and back virtual detectors' planes,
+as Offline's inner-edge virtual detector spans the disk only, and inside the library's inner-depth bins). The
 air on the way loses energy by the given loss (fieldsteps.electron_loss by default) with no scattering. The result
 is the entrant table of calofastsim.entrant_chain.entrants_batch (disk-frame position and momentum).
 
@@ -79,13 +80,18 @@ def disk_geometry(library, shift="extracted"):
                    axis=2).astype(float)
     vd_id = np.asarray(library["geometry_vd_id"])
     vd_z = np.asarray(library["geometry_vd_position_z"], float)
-    front = []
+    front, back = [], []
     for k, d in enumerate(ids):
         j = np.flatnonzero(vd_id == [vid for vid, (dd, f) in E.VD_FACES.items() if dd == d and f == E.FRONT][0])
         if len(j) != 1:
             raise ValueError(f"disk {d}: one front virtual detector expected")
-        front.append(((np.array([0.0, 0.0, vd_z[j[0]]]) - origin[k]) @ rot[k])[2] if abs(rot[k][2, 2]) > 0.999
-                     else np.nan)
+        jb = np.flatnonzero(vd_id == [vid for vid, (dd, f) in E.VD_FACES.items() if dd == d and f == E.BACK][0])
+        if len(jb) > 1:
+            raise ValueError(f"disk {d}: at most one back virtual detector expected")
+        aligned = abs(rot[k][2, 2]) > 0.999
+        local_z = lambda z: ((np.array([0.0, 0.0, z]) - origin[k]) @ rot[k])[2] if aligned else np.nan
+        front.append(local_z(vd_z[j[0]]))
+        back.append(local_z(vd_z[jb[0]]) if len(jb) else np.inf)      # no back VD: the depth bins bound the edge
     if np.isnan(front).any():
         raise ValueError("disks must be aligned with z (the front VD gives z only)")
     depth = np.asarray(library["bins_inner_depth"], float)
@@ -99,7 +105,13 @@ def disk_geometry(library, shift="extracted"):
     return SimpleNamespace(ids=ids, origin=origin, rot=rot, shift=shift,
                            inner=np.asarray(library["geometry_disk_size_x"], float),
                            outer=np.asarray(library["geometry_disk_size_y"], float), front=np.asarray(front),
-                           depth=(float(depth[0]), float(depth[-1])))
+                           back=np.asarray(back), depth=(float(depth[0]), float(depth[-1])))
+
+
+def inner_edge_range(g, k):
+    """Local z range [mm] of disk k's inner-edge entries: between the front and back VD planes (Offline's inner-edge
+    VD spans the disk only) and inside the library's inner-depth bins."""
+    return max(g.depth[0], float(g.front[k])), min(g.depth[1], float(g.back[k]))
 
 
 def _first_entry(o, u, g, k):
@@ -121,7 +133,8 @@ def _first_entry(o, u, g, k):
         c = np.einsum("ij,ij->i", lo[:, :2], lo[:, :2]) - g.inner[k] ** 2
         t = (-b + np.sqrt(np.where(b * b - 4 * a * c >= 0, b * b - 4 * a * c, np.nan))) / (2 * a)   # outward root
         z = lo[:, 2] + lu[:, 2] * t
-        ok = np.isfinite(t) & (t >= 0) & (z >= g.depth[0]) & (z <= g.depth[1]) & (t < best)
+        z_lo, z_hi = inner_edge_range(g, k)
+        ok = np.isfinite(t) & (t >= 0) & (z >= z_lo) & (z <= z_hi) & (t < best)
         best = np.where(ok, t, best)
         face[ok] = E.INNER
     return best, face

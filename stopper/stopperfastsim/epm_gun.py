@@ -8,8 +8,9 @@ One e- or e+ per event (positron fraction `positron_fraction`), kinetic energy u
 disk (half each) at S5's own faces (`calo_entry.disk_geometry`, so the gun and S5 agree on where the faces are):
 - front face, a fraction 1 - `inner_fraction`: radius uniform in area between the envelope's inner and outer radius
   on the front virtual detector's plane, cosine to the disk axis uniform over [`cos_min`, 1], azimuth uniform;
-- inner edge, a fraction `inner_fraction`: depth along the disk axis uniform over the library's inner-depth range on
-  the envelope's inner radius, outward cosine uniform over [`cos_min`, 1], the rest of the direction at a uniform
+- inner edge, a fraction `inner_fraction`: depth along the disk axis uniform over S5's inner-edge range
+  (`calo_entry.inner_edge_range`: between the front and back VD planes, inside the library's depth bins) on the
+  envelope's inner radius, outward cosine uniform over [`cos_min`, 1], the rest of the direction at a uniform
   angle between the tangent and the disk axis.
 Each particle starts `lead_mm` before its face along the reversed direction (that far upstream of the front plane,
 or about that far inside the inner radius), at time 0, so its first disk entry is the drawn one.
@@ -48,7 +49,8 @@ def draw(geo, n, rng, *, t_range=(5.0, 60.0), inner_fraction=0.3, cos_min=0.2, l
     inner, outer = geo.inner[k], geo.outer[k]
     front = face == E.FRONT
     r = np.where(front, np.sqrt(rng.uniform(inner ** 2, outer ** 2)), inner)
-    z = np.where(front, geo.front[k], rng.uniform(geo.depth[0], geo.depth[1], n))
+    edge = np.array([CE.inner_edge_range(geo, j) for j in range(len(geo.ids))])
+    z = np.where(front, geo.front[k], rng.uniform(edge[k, 0], edge[k, 1]))
     radial = np.column_stack([np.cos(phi), np.sin(phi), np.zeros(n)])
     tangent = np.column_stack([-np.sin(phi), np.cos(phi), np.zeros(n)])
     axis = np.tile([0.0, 0.0, 1.0], (n, 1))
