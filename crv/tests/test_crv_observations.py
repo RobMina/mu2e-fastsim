@@ -356,7 +356,9 @@ _HITS = dict(slot=[0, 0, 1, 0], evt=[0, 0, 0, 1], pe=[10., 30., 50., 20.], time=
 _CHOSEN = {0: [0, 0, -1], 1: [1, -1, -1], 2: [-1, -1, -1], 3: [-1, -1, -1]}
 _PULSES = {"barId": [[10, 10, 300, 300], [20], [30]], "SiPMId": [[0, 1, 2, 3], [1], [0]],
            "PEs": [[10., 11., 12., 13.], [9.], [5.]], "time": [[101., 150., 110., 95.], [205.], [0.]],
-           "sequenceIndex": [[0, 0, 0, 1], [0], [0]], "crvHitIndex": [[0, 0, -1, 1], [-1], [-1]]}
+           "sequenceIndex": [[0, 0, 0, 1], [0], [0]], "crvHitIndex": [[0, 0, -1, 1], [-1], [-1]],
+           "pulseHeight": [[1., 2., 3., 4.], [5.], [6.]], "pulseBeta": [[10., 11., 12., 13.], [14.], [15.]],
+           "pulseFitChi2": [[0.5, 0.6, 0.7, 0.8], [0.9], [1.0]]}
 
 
 class _Branch:
@@ -369,11 +371,14 @@ class _Branch:
 
 # crvdigis. (one entry per ADC sample), event 0: channel 40 (bar 10, SiPM 0) at 87.5-125 ns holds the 101 ns pulse,
 # a later channel-40 digi at 300 ns, channel 1202 (bar 300, SiPM 2) at 100-125 ns holds the 110 ns pulse, channel 41
-# holds only the out-of-time 150 ns pulse; channel 1203 has no digi. Event 1: channel 81 at 200-212.5 ns.
+# holds only the out-of-time 150 ns pulse (kept, unmatched: it overlaps the widened window); channel 1203 has no digi.
+# Event 1: channel 81 at 200-212.5 ns.
 _DIGIS = {"barId": [[10] * 6 + [300] * 3 + [10] * 3, [20, 20], []],
           "SiPMId": [[0] * 6 + [2] * 3 + [1] * 3, [1, 1], []],
           "time": [[87.5, 100., 112.5, 125., 300., 312.5, 100., 112.5, 125., 137.5, 150., 162.5], [200., 212.5], []],
-          "adc": [[100., 140., 180., 120., 101., 99., 100., 200., 150., 100., 130., 110.], [100., 160.], []]}
+          "adc": [[100., 140., 180., 120., 101., 99., 100., 200., 150., 100., 130., 110.], [100., 160.], []],
+          "ROC": [[1] * 12, [1, 1], []], "FEB": [[2] * 6 + [7] * 3 + [2] * 3, [3, 3], []],
+          "FEBchannel": [[40] * 6 + [10] * 3 + [41] * 3, [17, 17], []]}
 
 
 class _Tree:
@@ -461,33 +466,47 @@ def test_crvonly_dump_digis(fake_crvline, chunk):
     np.testing.assert_allclose(out["p_digi_dt"][:2], [13.5, 10.0])
     assert np.isnan(out["p_digi_dt"][2])
     np.testing.assert_array_equal(out["p_digi_ncand"], [1, 1, 0])
-    np.testing.assert_array_equal(out["d_line"], [0, 0])
-    np.testing.assert_array_equal(out["d_channel"], [40, 1202])
-    np.testing.assert_allclose(out["d_t0"], [87.5, 100.0])
-    np.testing.assert_array_equal(out["d_len"], [4, 3])
-    np.testing.assert_array_equal(out["d_first"], [0, 4])
-    np.testing.assert_array_equal(out["d_adc"], [100, 140, 180, 120, 100, 200, 150])
+    np.testing.assert_allclose(out["p_height"], [1.0, 3.0, 4.0])
+    np.testing.assert_allclose(out["p_beta"], [10.0, 12.0, 13.0])
+    np.testing.assert_allclose(out["p_fitchi2"], [0.5, 0.7, 0.8])
+    # the 300 ns channel-40 digi is outside the widened window; the channel-41 digi is inside, unmatched
+    np.testing.assert_array_equal(out["d_line"], [0, 0, 0])
+    np.testing.assert_array_equal(out["d_channel"], [40, 1202, 41])
+    np.testing.assert_array_equal(out["d_matched"], [True, True, False])
+    np.testing.assert_array_equal(out["d_roc"], [1, 1, 1])
+    np.testing.assert_array_equal(out["d_feb"], [2, 7, 2])
+    np.testing.assert_array_equal(out["d_febch"], [40, 10, 41])
+    np.testing.assert_allclose(out["d_t0"], [87.5, 100.0, 137.5])
+    np.testing.assert_array_equal(out["d_len"], [4, 3, 3])
+    np.testing.assert_array_equal(out["d_first"], [0, 4, 7])
+    np.testing.assert_array_equal(out["d_adc"], [100, 140, 180, 120, 100, 200, 150, 100, 130, 110])
     assert out["d_adc"].dtype == np.int16 and out["p_digi_dt"].dtype == np.float32
-    assert int(out["n_digi_samples_input"]) == 12 and int(out["n_pulses_ambiguous_digi"]) == 0
+    assert out["d_matched"].dtype == np.bool_ and out["d_feb"].dtype == np.int16
+    assert int(out["n_digi_samples_kept_events"]) == 12 and int(out["n_pulses_ambiguous_digi"]) == 0
     assert float(out["digi_period_ns"]) == 12.5
     # the old outputs are unchanged by --digis
     ref = co.crvonly_dump(_Tree(), window_ns=40.0, chunk=chunk)
     for k in ref:
         np.testing.assert_array_equal(out[k], ref[k])
-    assert "p_digi" not in ref and "d_adc" not in ref
+    assert "p_digi" not in ref and "d_adc" not in ref and "p_height" not in ref
 
 
 def test_crvonly_dump_digis_2d_offsets_and_errors(fake_crvline):
     out = co.crvonly_dump(_Tree(digis=True), window_ns=40.0, require_3d=False, chunk=1, digis=True)
-    np.testing.assert_array_equal(out["p_digi"], [0, 1, -1, 2])          # event 1's digi is the third, own chunk
-    np.testing.assert_array_equal(out["d_line"], [0, 0, 1])
-    np.testing.assert_array_equal(out["d_first"], [0, 4, 7])
-    np.testing.assert_array_equal(out["d_adc"][out["d_first"][2]:], [100, 160])
+    np.testing.assert_array_equal(out["p_digi"], [0, 1, -1, 3])          # event 1's digi is the fourth, own chunk
+    np.testing.assert_array_equal(out["d_line"], [0, 0, 0, 1])
+    np.testing.assert_array_equal(out["d_first"], [0, 4, 7, 10])
+    np.testing.assert_array_equal(out["d_adc"][out["d_first"][3]:], [100, 160])
     with pytest.raises(KeyError, match="fillDigis"):
         co.crvonly_dump(_Tree(), digis=True)
     bad = [[x + 0.5 for x in _DIGIS["adc"][0]], _DIGIS["adc"][1], []]
     with pytest.raises(ValueError, match="int16"):
         co.crvonly_dump(_Tree(digis=True, adc=bad), digis=True)
+
+
+def test_crvonly_dump_digis_nothing_kept_keeps_dtypes(fake_crvline):
+    out = co.crvonly_dump(_Tree(digis=True), window_ns=40.0, digis=True, entry_stop=0)
+    assert len(out["d_adc"]) == 0 and out["d_adc"].dtype == np.int16 and out["p_digi"].dtype == np.int64
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

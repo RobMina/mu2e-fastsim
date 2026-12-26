@@ -518,7 +518,13 @@ def _event_ids(tree, entry_start, entry_stop):
 
 
 DIGI_PERIOD_NS = 12.5          # Offline CRVConditions/inc/CRVDigitizationPeriod.hh
-DIGI_BR = ["crvdigis.adc", "crvdigis.time", "crvdigis.barId", "crvdigis.SiPMId"]
+DIGI_BR = ["crvdigis.adc", "crvdigis.time", "crvdigis.barId", "crvdigis.SiPMId", "crvdigis.ROC", "crvdigis.FEB",
+           "crvdigis.FEBchannel"]
+PULSE_FIT_BR = ["crvpulses.pulseHeight", "crvpulses.pulseBeta", "crvpulses.pulseFitChi2"]
+DIGI_DTYPES = dict(d_line=np.int64, d_channel=np.int64, d_roc=np.int16, d_feb=np.int16, d_febch=np.int16,
+                   d_t0=np.float32, d_len=np.int16, d_first=np.int64, d_adc=np.int16, d_matched=np.bool_,
+                   p_digi=np.int64, p_digi_dt=np.float32, p_digi_ncand=np.int8, p_height=np.float32,
+                   p_beta=np.float32, p_fitchi2=np.float32)
 DIGI_MAX_DT_NS = 50.0          # largest distance of a pulse time from its digi's sample span (CRVTime offsets)
 
 
@@ -588,12 +594,16 @@ def crvonly_dump(tree, *, window_ns=40.0, require_3d=True, chunk=50_000, entry_s
     sequenceIndex, crvHitIndex and whether it is in a chosen line cluster (``p_chosen``: the seed's own pulses, for
     ``in_seed`` and ``leave_one_out_rows``). The rows' t0 window must not exceed ``window_ns``.
 
-    ``digis`` (stage K5, needs an EventNtuple made with ``crv.fillDigis: true``): also the ADC samples of the digis
-    that hold the kept pulses (``match_pulses_to_digis``), one copy per digi. Per digi: ``d_line``, ``d_channel``,
-    ``d_t0`` (time of the first sample, no CRVTime offset), ``d_len`` and ``d_first`` (index of the first sample in
-    ``d_adc``, int16 ADC counts with the pedestal). Per pulse: ``p_digi`` (-1: no digi within ``digi_max_dt_ns``),
-    ``p_digi_dt`` (pulse time - d_t0, NaN without a digi) and ``p_digi_ncand`` (digis within the tolerance; > 1:
-    ambiguous)."""
+    ``digis`` (stage K5, needs an EventNtuple made with ``crv.fillDigis: true``): also the ADC samples of every digi
+    of a kept event whose span overlaps the pulse window widened by ``digi_max_dt_ns`` (``d_matched``: it holds a
+    kept pulse, ``match_pulses_to_digis``; unmatched ones are digis where reco made no kept pulse), one copy per digi.
+    Per digi: ``d_line``, ``d_channel``, ``d_roc``, ``d_feb``, ``d_febch``, ``d_t0`` (time of the first sample in the
+    digitizer frame: no CRVTime offset), ``d_len``, ``d_first`` (index of the first sample in ``d_adc``, int16 ADC
+    counts with the pedestal) and ``d_matched``. Per pulse: ``p_digi`` (-1: no digi within ``digi_max_dt_ns``),
+    ``p_digi_dt`` (pulse time - d_t0: the pulse's position in its digi plus its channel's CRVTime offset, NaN without
+    a digi), ``p_digi_ncand`` (digis within the tolerance; > 1: ambiguous) and the reco fit's ``p_height``,
+    ``p_beta``, ``p_fitchi2``. Pulse and line times carry the CRVTime offsets of the conditions the reco ran with;
+    subtract the channel's CRVTime offset (CRV conditions of that run) to put a pulse in the digi frame."""
     import awkward as ak
 
     from . import bars as G
@@ -608,8 +618,10 @@ def crvonly_dump(tree, *, window_ns=40.0, require_3d=True, chunk=50_000, entry_s
     E = {k: [] for k in ("run", "subrun", "event", *LINE_KEYS, "chi2z", "nz", "chi2x", "nx", "t_ex", "t_coinc_ex",
                          "pe_ex", "has_T1", "has_T2", "has_TAG")}
     P = {k: [] for k in ("p_line", "p_channel", "p_pe", "p_time", "p_seq", "p_hit", "p_chosen")}
-    D = {k: [] for k in ("d_line", "d_channel", "d_t0", "d_len", "d_first", "d_adc")}
-    for k in ("p_digi", "p_digi_dt", "p_digi_ncand"):
+    D = {k: [] for k in ("d_line", "d_channel", "d_roc", "d_feb", "d_febch", "d_t0", "d_len", "d_first", "d_adc",
+                         "d_matched")}
+    PD = ("p_digi", "p_digi_dt", "p_digi_ncand", "p_height", "p_beta", "p_fitchi2")
+    for k in PD:
         P[k] = []
     n_kept = n_events = n_unclustered = 0
     n_digis = n_samples = n_digi_samples_in = n_ambiguous = 0
@@ -664,12 +676,15 @@ def crvonly_dump(tree, *, window_ns=40.0, require_3d=True, chunk=50_000, entry_s
         P["p_hit"].append(hidx[sel].astype(np.int32))
         P["p_chosen"].append(in_chosen[sel])
         if digis:
-            dg = _chunk_digis(tree, start, stop, newidx, evt[sel], P["p_channel"][-1], flat["crvpulses.time"][sel],
-                              digi_max_dt_ns, n_digis, n_samples)
+            dg = _chunk_digis(tree, start, stop, newidx, t_ex, window_ns, evt[sel], P["p_channel"][-1],
+                              flat["crvpulses.time"][sel], digi_max_dt_ns, n_digis, n_samples)
             for k in D:
                 D[k].append(dg[k])
             for k in ("p_digi", "p_digi_dt", "p_digi_ncand"):
                 P[k].append(dg[k])
+            pf = tree.arrays(PULSE_FIT_BR, entry_start=start, entry_stop=stop)
+            for k, b in zip(("p_height", "p_beta", "p_fitchi2"), PULSE_FIT_BR):
+                P[k].append(ak.to_numpy(ak.flatten(pf[b]))[sel].astype(np.float32))
             n_digis += len(dg["d_line"])
             n_samples += len(dg["d_adc"])
             n_digi_samples_in += dg["n_in"]
@@ -678,14 +693,16 @@ def crvonly_dump(tree, *, window_ns=40.0, require_3d=True, chunk=50_000, entry_s
         if log:
             log(f"# entries {start}-{stop}: {len(kev)} lines kept of {nev} events")
     if not digis:
-        for k in ("p_digi", "p_digi_dt", "p_digi_ncand"):
+        for k in PD:
             del P[k]
         D = {}
     out = {k: np.concatenate(v) if v else np.zeros(0) for k, v in {**E, **P, **D}.items()}
     if digis:
+        for k, dt in DIGI_DTYPES.items():
+            out[k] = out[k].astype(dt)
         out["digi_period_ns"] = np.float64(DIGI_PERIOD_NS)
         out["digi_max_dt_ns"] = np.float64(digi_max_dt_ns)
-        out["n_digi_samples_input"] = np.int64(n_digi_samples_in)
+        out["n_digi_samples_kept_events"] = np.int64(n_digi_samples_in)
         out["n_pulses_ambiguous_digi"] = np.int64(n_ambiguous)
     out["n_events"] = np.int64(n_events)
     out["n_unclustered"] = np.int64(n_unclustered)
@@ -694,42 +711,47 @@ def crvonly_dump(tree, *, window_ns=40.0, require_3d=True, chunk=50_000, entry_s
     return out
 
 
-def _chunk_digis(tree, start, stop, newidx, p_evt, p_channel, p_time, max_dt_ns, digi_offset, sample_offset):
-    """One chunk's digis for crvonly_dump: split, match the kept pulses, keep the matched digis once each."""
+def _chunk_digis(tree, start, stop, newidx, t_ex, window_ns, p_evt, p_channel, p_time, max_dt_ns, digi_offset,
+                 sample_offset):
+    """One chunk's digis for crvonly_dump: split the kept events' samples, match the kept pulses, keep every digi
+    that holds a kept pulse or overlaps the widened pulse window, once each."""
     import awkward as ak
 
-    da = tree.arrays(DIGI_BR, entry_start=start, entry_stop=stop)
+    kept = np.flatnonzero(newidx >= 0)
+    da = tree.arrays(DIGI_BR, entry_start=start, entry_stop=stop)[newidx >= 0]     # kept events before flattening
     cnt = ak.to_numpy(ak.num(da["crvdigis.adc"]))
-    s_evt = np.repeat(np.arange(len(cnt)), cnt)
+    s_evt = np.repeat(kept, cnt)
     fl = {k: ak.to_numpy(ak.flatten(da[k])) for k in DIGI_BR}
-    keep = newidx[s_evt] >= 0 if len(s_evt) else np.zeros(0, bool)     # whole events, so whole digis
-    s_evt = s_evt[keep]
-    s_ch = (4 * fl["crvdigis.barId"][keep] + fl["crvdigis.SiPMId"][keep]).astype(np.int64)
-    s_t = fl["crvdigis.time"][keep]
-    adc = np.asarray(fl["crvdigis.adc"][keep], np.float64)
+    s_ch = (4 * fl["crvdigis.barId"] + fl["crvdigis.SiPMId"]).astype(np.int64)
+    s_t = fl["crvdigis.time"]
     first, length = split_digis(s_evt, s_ch, s_t)
-    pd, nc = match_pulses_to_digis(p_evt, p_channel, p_time, s_evt[first], s_ch[first], s_t[first], length,
-                                   max_dt_ns=max_dt_ns)
-    used = np.unique(pd[pd >= 0])
+    d_evt = s_evt[first]
+    t0 = np.asarray(s_t[first], np.float64)
+    t1 = t0 + length * DIGI_PERIOD_NS
+    pd, nc = match_pulses_to_digis(p_evt, p_channel, p_time, d_evt, s_ch[first], t0, length, max_dt_ns=max_dt_ns)
+    matched = np.zeros(len(first), bool)
+    matched[pd[pd >= 0]] = True
+    te = np.asarray(t_ex, np.float64)[d_evt]
+    inwin = (t1 > te - window_ns - max_dt_ns) & (t0 < te + window_ns + max_dt_ns)
+    used = np.flatnonzero(matched | inwin)
     remap = np.full(len(first), -1, np.int64)
     remap[used] = np.arange(len(used))
-    take = np.concatenate([np.arange(first[u], first[u] + length[u]) for u in used]) if len(used) else \
-        np.zeros(0, np.int64)
-    a = adc[take]
+    L = length[used]
+    offs = np.concatenate([[0], np.cumsum(L)[:-1]]).astype(np.int64) if len(used) else np.zeros(0, np.int64)
+    take = np.repeat(first[used] - offs, L) + np.arange(int(L.sum()))
+    a = np.asarray(fl["crvdigis.adc"], np.float64)[take]
     if np.any(a != np.round(a)) or np.any(np.abs(a) > np.iinfo(np.int16).max):
         raise ValueError("crvdigis.adc values are not int16 ADC counts")
-    d_first = sample_offset + np.concatenate([[0], np.cumsum(length[used])[:-1]]).astype(np.int64) if len(used) else \
-        np.zeros(0, np.int64)
-    t0 = np.asarray(s_t[first], np.float64)
     ix = np.where(pd >= 0, pd, len(first))               # a sentinel slot for unmatched pulses (also when no digis)
-    pdt = np.asarray(p_time, np.float64) - np.append(t0, np.nan)[ix]
-    p_digi = np.append(digi_offset + remap, -1)[ix]
-    return dict(d_line=newidx[s_evt[first[used]]].astype(np.int64), d_channel=s_ch[first[used]],
-                d_t0=t0[used].astype(np.float32), d_len=length[used].astype(np.int16), d_first=d_first,
-                d_adc=a.astype(np.int16),
-                p_digi=p_digi.astype(np.int64),
-                p_digi_dt=pdt.astype(np.float32), p_digi_ncand=np.minimum(nc, 127).astype(np.int8),
-                n_in=int(keep.sum()))
+    fu = first[used]
+    return dict(d_line=newidx[d_evt[used]].astype(np.int64), d_channel=s_ch[fu],
+                d_roc=fl["crvdigis.ROC"][fu].astype(np.int16), d_feb=fl["crvdigis.FEB"][fu].astype(np.int16),
+                d_febch=fl["crvdigis.FEBchannel"][fu].astype(np.int16), d_t0=t0[used].astype(np.float32),
+                d_len=L.astype(np.int16), d_first=sample_offset + offs, d_adc=a.astype(np.int16),
+                d_matched=matched[used],
+                p_digi=np.append(digi_offset + remap, -1)[ix].astype(np.int64),
+                p_digi_dt=(np.asarray(p_time, np.float64) - np.append(t0, np.nan)[ix]).astype(np.float32),
+                p_digi_ncand=np.minimum(nc, 127).astype(np.int8), n_in=int(len(s_evt)))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -764,7 +786,7 @@ def main(argv=None):
     d.add_argument("--allow-2d", action="store_true", help="keep z-only lines (no T1/tagger x line; they give no rows)")
     d.add_argument("--entry-stop", type=int, default=None)
     d.add_argument("--digis", action="store_true",
-                   help="also the ADC samples of the kept pulses' digis (K5; needs crv.fillDigis: true)")
+                   help="also the ADC samples of the digis near the kept pulses (K5; needs crv.fillDigis: true)")
     d.add_argument("--digi-max-dt-ns", type=float, default=DIGI_MAX_DT_NS,
                    help="largest pulse distance from its digi's sample span")
     d.add_argument("--chunk", type=int, default=50_000, help="entries per chunk (lower it with --digis)")

@@ -246,20 +246,28 @@ refuses clustered-only input. Two samples:
   T1/taggers; `--allow-2d` keeps z-only lines), its time from the PE-weighted mean time of the chosen EX cluster's
   first pulses (the `crvcoincs` time sits about 40 ns earlier), and every pulse within `--window-ns` of it.
   The existing `crvlines --emit npz` dumps hold PE-weighted layer points only, not per-SiPM pulses.
-  `--digis` (stage K5, expected waveform) also keeps the ADC samples of the digis that hold the kept pulses. It needs
-  an ntuple made with `crv.fillDigis: true` and `crv.digisTag: CrvDigi`, whose `crvdigis.` branch has one entry per
+  `--digis` (stage K5, expected waveform) also keeps ADC samples. It needs an ntuple made with `crv.fillDigis: true`
+  and a `crv.digisTag` that names the file's CrvDigi product (`CrvDigi` in the KPP reco files, as in EventNtuple's
+  `from_rec-crv-kpp.fcl`; the EventNtuple default is `SelectReco`). Its `crvdigis.` branch has one entry per
   ADC sample. The steps:
   - **Split:** the samples are split into digis (`split_digis`): a new digi starts where the event or channel changes
-    or the time step is not one 12.5 ns period. Two gap-free digis of one SiPM become one.
+    or the time step is not one 12.5 ns period. Two gap-free digis of one SiPM become one, so `d_len` can exceed a
+    CrvDigi's length.
   - **Match:** each kept pulse goes to the digi of its channel whose sample span is nearest in time
     (`match_pulses_to_digis`), within `--digi-max-dt-ns` (50 ns), because reco pulse times carry the CRVTime offset
     and digi times do not.
-  - **Store:** each matched digi is stored once. Per digi: `d_line`, `d_channel`, `d_t0`, `d_len`, `d_first` into
-    `d_adc` (int16 counts, pedestal included). Per pulse: `p_digi` (-1: none), `p_digi_dt` (pulse time − `d_t0`) and
-    `p_digi_ncand` (> 1: ambiguous).
-  - **Noise:** comes from the samples before each pulse, since zero-suppressed data has no pulse-free digis.
-  - **Memory:** lower `--chunk` (default 50k entries) with `--digis`, because `crvdigis.` is about 12 entries per
-    digi.
+  - **Store:** every digi of a kept event that overlaps the pulse window widened by that tolerance is stored once,
+    matched or not (`d_matched`). Unmatched digis are where reco made no kept pulse. Per digi: `d_line`, `d_channel`,
+    `d_roc`, `d_feb`, `d_febch`, `d_t0`, `d_len`, `d_first` into `d_adc` (int16 counts, pedestal included). Per
+    pulse: `p_digi` (-1: none), `p_digi_dt` (pulse time − `d_t0`), `p_digi_ncand` (> 1: ambiguous) and the reco
+    fit's `p_height`, `p_beta`, `p_fitchi2`.
+  - **Time frames:** `d_t0` is in the digitizer frame. Pulse and line times include the CRVTime offsets of the
+    conditions the reco used, so subtract the channel's CRVTime offset (from the CRV conditions of that run) to put
+    a pulse in the digi frame.
+  - **Use in K5 (plan):** noise comes from the samples before each pulse, since zero-suppressed data has no
+    pulse-free digis.
+  - **Memory:** lower `--chunk` (default 50k entries) with `--digis`, because `crvdigis.` holds one entry per sample
+    of every digi in the event.
 - **Tracker lines** (CRT runs, TrkCrvMatch): `trkdump NTUPLE COUNTERS OUT.npz` rebuilds the selected quality track's
   line from its association crossing states (`ex_observations.association_rows(..., require_match=False)`, so the
   lines carry no CRV requirement) and keeps its event's pulses.
