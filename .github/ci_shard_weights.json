@@ -245,7 +245,7 @@
   "tests/test_world_energy_crv.py": 2,
   "tests/test_world_loss_draw_order.py": 36,
   "tests/test_align_pattern.py": 330,
-  "tests/test_align_closure.py": 180
+  "tests/test_align_closure.py": 240
  },
  "umbrella@slow": {
   "tests/test_benchmarks_fastsim.py": 83,
@@ -338,7 +338,7 @@
   "tests/test_world_loss_draw_order.py": 6,
   "tests/test_k2_forecast.py": 360,
   "tests/test_align_pattern.py": 900,
-  "tests/test_align_closure.py": 600
+  "tests/test_align_closure.py": 1000
  },
  "beam": {
   "tests/test_boundaries.py": 2,

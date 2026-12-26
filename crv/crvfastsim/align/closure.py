@@ -5,9 +5,9 @@ through the plan of candidate bars (``align.chords``), the expected response on 
 (``align.expected.ChordResponse``), the observations per SiPM slot and the hit-pattern likelihood with the lines
 profiled (``align.pattern``). What is fitted is a :class:`FitSpec`: alignment entries (``AlignParams`` field, sector,
 index), per-sector light-yield and threshold nuisances, the charge model, the coincidence selection, the line prior,
-the time gate, the plan's margin and capacity, the substep rule and the dtype. Lines the selection cannot have
-accepted (fewer layers in reach than required, or an observed pattern that fails it) are dropped before the fit and
-counted. The result is a JSON-ready dict.
+the time gate, the plan's margin and capacity, the substep rule and the dtype. Lines that reach no bar, and lines the
+selection cannot have accepted (fewer layers in reach than required, or an observed pattern that fails it), are
+dropped before the fit and counted. The result is a JSON-ready dict.
 
 **Closure harness.**
 - :func:`replica_of`: a stable replica number per event id (a hash, not array order), so that two samples of the same
@@ -15,10 +15,12 @@ counted. The result is a JSON-ready dict.
   difference cancels the statistical fluctuation of the sample.
 - :func:`paired_response`: per parameter, the mean of ``fit(moved) - fit(nominal)`` over paired replicas divided by
   the injected value, with its standard error.
-- :func:`summarize`: bias, its error, pull mean and pull standard deviation over replicas, against a truth.
-- :func:`forecast`: the information of the shared parameters at a point (lines profiled), averaged over toy
-  observations drawn from the model (``pattern.simulate``): an Asimov-style Fisher forecast of the errors before any
-  run, and the weak directions of the information.
+- :func:`summarize`: bias, its error, pull mean and pull standard deviation over the converged replicas, against a
+  truth.
+- :func:`forecast`: the information of the shared parameters at a point with the lines profiled: the block Hessians
+  averaged over toy observations drawn from the model (``pattern.simulate``; with a selection, each toy line redrawn
+  until it passes, and the selection term in the likelihood, as in the fit), then profiled once. An Asimov-style
+  Fisher forecast of the errors before any run, and the weak directions of the information.
 
 Inputs on disk: a lines NPZ (``event`` [n], ``p`` [n, 3] a point of each line, ``u`` [n, 3] its direction, optional
 ``t0``, ``beta``, ``dedx``), a pulses NPZ (``event``, ``bar``, ``sipm`` 0-3, ``pe``, ``time``), a spec JSON and a counters
@@ -28,7 +30,7 @@ CLI::
 
     python -m crvfastsim.align.closure fit SPEC LINES PULSES COUNTERS OUT [--replica i --n-replicas n] [--dtype f]
     python -m crvfastsim.align.closure summarize OUT RESULT... [--truth JSON] [--nominal RESULT...]
-    python -m crvfastsim.align.closure forecast SPEC LINES COUNTERS OUT [--toys n]
+    python -m crvfastsim.align.closure forecast SPEC LINES COUNTERS OUT [--toys n] [--dtype f]
 """
 from __future__ import annotations
 
@@ -50,13 +52,15 @@ ALIGN_GLOBAL = ("common_offset",)                    # AlignParams fields withou
 class FitSpec:
     """What a fit fits and how (module docstring). ``align``: entries ``[field, sector, *index]`` (``[field, *index]``
     for ``common_offset``), e.g. ``["gap", "EX", 0]``; ``yield_sectors`` / ``threshold_sectors``: sector names;
-    ``threshold_pe``: {sector: threshold in PE}; ``coincidence``: {sector: k} (empty: no selection term);
+    ``threshold_pe``: {sector: threshold in PE} for every sector; ``threshold_width``: the threshold's turn-on width
+    in log charge (> 0 when a threshold floats); ``coincidence``: {sector: k} (empty: no selection term);
     ``prior_sigma``: line-offset prior (mm, mm, mrad, mrad; null for none); ``window``: the time gate (ns) around the
     expected slot time after re-centring each line on its pulses within ``recentre`` ns (null: no re-centring)."""
     align: list
     yield_sectors: list = field(default_factory=list)
     threshold_sectors: list = field(default_factory=list)
     threshold_pe: dict = field(default_factory=dict)
+    threshold_width: float = 0.15
     sigma0: float = 0.1
     excess: float = 1.0
     jensen: bool = True
@@ -133,8 +137,11 @@ def load_pulses(path):
 
 def lines_from_crvline(out, detector_z0_mm, *, event=None, ok=None):
     """Lines NPZ content (Mu2e frame) from ``objective.crvline`` fits (detector frame, ``x(y) = x0 + sx (y - Y_REF)``,
-    ``z(y) = z0 + sz (y - Y_REF)``): points at ``y = Y_REF``, downward unit directions; ``event`` the event ids
-    (default the fit's event index); ``ok`` (default ``okz & okx``) the events with both projections fitted."""
+    ``z(y) = z0 + sz (y - Y_REF)``): points at ``y = Y_REF``, downward unit directions, ``t0`` the event's EX cluster
+    time (``feat["t_EX"]``; 0 where it is missing: the fit's ``recentre`` must then cover the event time); ``event``
+    the event ids (default the fit's event index); ``ok`` (default ``okz & okx``) the events with both projections
+    fitted. The lines are fitted from nominal bar centres: with a line prior the alignment is pulled towards nominal
+    by that prior."""
     from ..objective import crvline as CL
     from ..objective import k2_forecast as K2
     ok = np.asarray(out["okz"] & out["okx"], bool) if ok is None else np.asarray(ok, bool)
@@ -143,7 +150,9 @@ def lines_from_crvline(out, detector_z0_mm, *, event=None, ok=None):
     sx, sz = np.asarray(out["sx"], float)[ok], np.asarray(out["sz"], float)[ok]
     p = np.stack([x0 + K2.DET_X_OFFSET, np.full(x0.size, CL.Y_REF), z0 + detector_z0_mm], 1)
     u = -np.stack([sx, np.ones_like(sx), sz], 1)
-    return dict(event=ev[ok], p=p, u=u / np.linalg.norm(u, axis=1, keepdims=True), t0=np.zeros(x0.size))
+    t_ex = np.asarray(out.get("feat", {}).get("t_EX", np.zeros(len(ok))), float)[ok]
+    return dict(event=ev[ok], p=p, u=u / np.linalg.norm(u, axis=1, keepdims=True),
+                t0=np.where(np.isfinite(t_ex), t_ex, 0.0))
 
 
 def _beta_dedx(n, p_mu):
@@ -167,19 +176,37 @@ def _reach_ok(L, pl, required):
     return ok
 
 
-def build(spec, L, lines, pulses, inputs, *, dtype=None):
+def _observed_ok(L, pl, seen, required):
+    """[L] bool: the lines whose seen slots fire at least ``k`` layers of each required sector (also implies that
+    many live layers, so :class:`pattern.Coincidence` accepts them)."""
+    g = L.geom
+    names = list(g.sector_names)
+    ok = np.ones(pl.cand.shape[0], bool)
+    any_seen = seen.any(-1)                                                # [L, K]
+    for name, k in required.items():
+        s = names.index(name)
+        sec, lay = g.sector[pl.cand], g.layer[pl.cand]
+        n = sum((any_seen & (sec == s) & (lay == l)).any(1) for l in np.unique(g.layer[g.sector == s]))
+        ok &= n >= k
+    return ok
+
+
+def build(spec, L, lines, pulses, inputs, *, dtype=None, observed_selection=True):
     """(PatternLikelihood, info) for ``lines`` (dict of the lines NPZ) and ``pulses``. ``info``: the counts of lines
-    given, dropped by reach and by the observed selection, and fitted."""
+    given, dropped by reach (no bar, or fewer layers than the selection needs) and by the observed selection, and
+    fitted. ``observed_selection=False`` keeps lines whose pulses fail the selection (a forecast, which has none)."""
     from . import expected as AE
     dtype = spec.dtype if dtype is None else dtype
     keep = np.arange(len(lines["event"]))
     info = dict(n_lines=int(keep.size), dropped_reach=0, dropped_selection=0)
+    pl = C.plan(L, np.asarray(lines["p"]), np.asarray(lines["u"]), margin=spec.margin, capacity=spec.capacity)
+    ok = pl.valid.any(1)
     if spec.coincidence:
-        pl = C.plan(L, np.asarray(lines["p"])[keep], np.asarray(lines["u"])[keep], margin=spec.margin,
-                    capacity=spec.capacity)
-        ok = _reach_ok(L, pl, spec.coincidence)
-        info["dropped_reach"] = int((~ok).sum())
-        keep = keep[ok]
+        ok &= _reach_ok(L, pl, spec.coincidence)
+    info["dropped_reach"] = int((~ok).sum())
+    keep = keep[ok]
+    if keep.size == 0:
+        raise ValueError("no line reaches the bars the spec needs")
     for attempt in range(2):                    # a second pass only when the observed selection drops lines
         sub = {k: np.asarray(v)[keep] for k, v in lines.items()}
         n = keep.size
@@ -190,9 +217,12 @@ def build(spec, L, lines, pulses, inputs, *, dtype=None):
                                 dtype=dtype, interpolation=spec.interpolation, nsub=spec.nsub)
         t_exp = resp(B.AlignParams.zeros(L), inputs.params0)["time"]
         obs = PT.observe(resp, sub["event"], pulses, t_exp, spec.window, recentre=spec.recentre)
-        if attempt == 0 and spec.coincidence:
-            ok = PT.selected(obs, PT.Coincidence(L, pl, obs.live, spec.coincidence))
+        if attempt == 0 and spec.coincidence and observed_selection:
+            # dropping lines can only make shared bars live again (more seen slots), so the kept lines still pass
+            ok = _observed_ok(L, pl, obs.seen, spec.coincidence)
             info["dropped_selection"] = int((~ok).sum())
+            if not ok.any():
+                raise ValueError("no line's pulses pass the selection (check the time gate and the pulses' times)")
             if not ok.all():
                 keep = keep[ok]
                 continue
@@ -201,12 +231,17 @@ def build(spec, L, lines, pulses, inputs, *, dtype=None):
     glob = PT.Globals(L, inputs.params0, align=spec.align_entries(L),
                       yield_sectors=[names.index(s) for s in spec.yield_sectors],
                       threshold_sectors=[names.index(s) for s in spec.threshold_sectors])
-    thr = np.array([np.log(spec.threshold_pe.get(n, 5.0)) for n in names])
+    missing = [n for n in names if n not in spec.threshold_pe]
+    if missing:
+        raise ValueError(f"threshold_pe has no entry for sector(s) {missing}")
+    thr = np.array([np.log(spec.threshold_pe[n]) for n in names])
     model = PT.ChargeModel(thr, spec.sigma0, spec.excess, spec.jensen, spec.p_bkg, np.log(spec.bkg_pe),
-                           np.log(spec.bkg_sigma_log))
+                           np.log(spec.bkg_sigma_log), threshold_width=spec.threshold_width)
     lik = PT.PatternLikelihood(resp, obs, model, glob, coincidence=spec.coincidence or None,
                                prior_sigma=spec.prior_sigma)
     info.update(n_fit=int(keep.size), n_seen=int(obs.seen.sum()), n_live=int(obs.live.sum()), lines=keep)
+    if observed_selection and info["n_seen"] == 0:
+        raise ValueError("no slot is seen: check the time gate, t0 and the pulses' times")
     return lik, info
 
 
@@ -233,8 +268,8 @@ def fit_lines(spec, L, lines, pulses, inputs, *, g0=None, dtype=None):
 
 def replica_of(event, n_replicas, seed=0):
     """Stable replica number [n] in 0..n_replicas-1 of each event id (splitmix64 of ``event ^ seed``)."""
-    x = (np.asarray(event, np.uint64) ^ np.uint64(seed & 0xFFFFFFFFFFFFFFFF)) + np.uint64(0x9E3779B97F4A7C15)
     with np.errstate(over="ignore"):
+        x = (np.asarray(event, np.uint64) ^ np.uint64(seed & 0xFFFFFFFFFFFFFFFF)) + np.uint64(0x9E3779B97F4A7C15)
         x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
         x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
         x = x ^ (x >> np.uint64(31))
@@ -242,22 +277,48 @@ def replica_of(event, n_replicas, seed=0):
 
 
 def select_replica(lines, replica, n_replicas, seed=0):
+    if not (n_replicas >= 1 and 0 <= replica < n_replicas):
+        raise ValueError(f"replica {replica} of {n_replicas}")
     m = replica_of(lines["event"], n_replicas, seed) == replica
     return {k: np.asarray(v)[m] for k, v in lines.items()}
 
 
-def summarize(results, truth=None):
-    """Per parameter over replica results (dicts of :func:`fit_lines`): mean, its error, and with ``truth`` (dict
-    name -> value, missing names 0) the bias and its error, the pull mean and the pull standard deviation."""
+def _names(results):
     names = results[0]["names"]
-    th = np.array([r["theta"] for r in results], float)
-    er = np.array([r["errors"] for r in results], float)
+    for r in results[1:]:
+        if r["names"] != names:
+            raise ValueError(f"results with different parameters: {names} and {r['names']}")
+    return names
+
+
+def _values(names, d, what):
+    d = d or {}
+    unknown = sorted(set(d) - set(names))
+    if unknown:
+        raise ValueError(f"{what} names {unknown} are not parameters of the fit ({names})")
+    return np.array([d.get(k, 0.0) for k in names], float)
+
+
+def _usable(r):
+    return bool(r.get("converged", True)) and np.all(np.isfinite(np.asarray(r.get("errors", r["theta"]), float)))
+
+
+def summarize(results, truth=None):
+    """Per parameter over replica results (dicts of :func:`fit_lines`; those not converged or without errors are
+    left out and counted): mean, its error, and with ``truth`` (dict name -> value, missing names 0, unknown names an
+    error) the bias and its error, the pull mean and the pull standard deviation."""
+    names = _names(results)
+    use = [r for r in results if _usable(r)]
+    if not use:
+        raise ValueError("no converged result with finite errors")
+    th = np.array([r["theta"] for r in use], float)
+    er = np.array([r["errors"] for r in use], float)
     n = th.shape[0]
-    out = dict(names=names, n=n, converged=int(sum(r["converged"] for r in results)),
+    out = dict(names=names, n=n, n_given=len(results), n_left_out=len(results) - n,
                mean=th.mean(0).tolist(), sem=(th.std(0, ddof=1) / np.sqrt(n)).tolist() if n > 1 else None,
                mean_error=er.mean(0).tolist())
     if truth is not None:
-        t = np.array([truth.get(k, 0.0) for k in names], float)
+        t = _values(names, truth, "truth")
         pull = (th - t) / er
         out.update(truth=t.tolist(), bias=(th.mean(0) - t).tolist(),
                    bias_over_sigma=((th.mean(0) - t) / er.mean(0)).tolist(),
@@ -265,44 +326,80 @@ def summarize(results, truth=None):
     return out
 
 
+def _replica_key(r):
+    if r.get("replica") is None:
+        raise ValueError("paired results need their replica (fit with --replica and --n-replicas)")
+    return (r.get("seed", 0), r.get("n_replicas"), r["replica"])
+
+
 def paired_response(moved, nominal, injected):
-    """Per parameter: the mean of ``fit(moved) - fit(nominal)`` over paired replicas (equal-length lists of results,
-    the same replica in the same position) divided by ``injected`` (dict name -> value; parameters with no injection
-    report the mean shift), with standard errors."""
-    names = moved[0]["names"]
-    d = np.array([m["theta"] for m in moved], float) - np.array([n["theta"] for n in nominal], float)
+    """Per parameter: the mean of ``fit(moved) - fit(nominal)`` over the replicas both have (paired on ``(seed,
+    n_replicas, replica)``; pairs with a result not converged are left out and counted) divided by ``injected``
+    (dict name -> value; parameters with no injection report the mean shift; unknown names an error), with standard
+    errors."""
+    names = _names(list(moved) + list(nominal))
+    nm = {_replica_key(r): r for r in nominal}
+    mv = {_replica_key(r): r for r in moved}
+    if len(nm) != len(nominal) or len(mv) != len(moved):
+        raise ValueError("a replica appears twice")
+    keys = sorted(set(mv) & set(nm))
+    pairs = [(mv[k], nm[k]) for k in keys if _usable(mv[k]) and _usable(nm[k])]
+    if not pairs:
+        raise ValueError("no paired replicas")
+    d = np.array([a["theta"] for a, _ in pairs], float) - np.array([b["theta"] for _, b in pairs], float)
     n = d.shape[0]
-    inj = np.array([injected.get(k, 0.0) for k in names], float)
+    inj = _values(names, injected, "injected")
     mean = d.mean(0)
     sem = d.std(0, ddof=1) / np.sqrt(n) if n > 1 else np.full(mean.shape, np.nan)
     scale = np.where(inj != 0, inj, 1.0)
-    return dict(names=names, n=n, injected=inj.tolist(), shift=mean.tolist(), shift_sem=sem.tolist(),
+    return dict(names=names, n=n, n_unpaired=len(set(mv) ^ set(nm)), n_left_out=len(keys) - n,
+                injected=inj.tolist(), shift=mean.tolist(), shift_sem=sem.tolist(),
                 response=np.where(inj != 0, mean / scale, np.nan).tolist(),
                 response_sem=np.where(inj != 0, sem / np.abs(scale), np.nan).tolist())
 
 
+def _selected_toy(lik, g, nu, rng, max_rounds=200):
+    """Toy observations of every line, each line redrawn until its pattern passes the likelihood's selection."""
+    obs = PT.simulate(lik, g, nu, rng)
+    if lik.coinc is None:
+        return obs
+    seen, logq = obs.seen.copy(), obs.logq.copy()
+    todo = ~PT.selected(obs, lik.coinc)
+    for _ in range(max_rounds):
+        if not todo.any():
+            return PT.Observations(seen, logq, obs.live)
+        o = PT.simulate(lik, g, nu, rng)
+        take = todo & PT.selected(o, lik.coinc)
+        seen[take], logq[take] = o.seen[take], o.logq[take]
+        todo &= ~take
+    raise ValueError(f"{int(todo.sum())} line(s) did not pass the selection in {max_rounds} draws")
+
+
 def forecast(lik, g, nu=None, *, n_toys=10, seed=0):
-    """Information of the shared parameters at ``(g, nu)`` with the lines profiled, averaged over ``n_toys`` toy
-    observations from the model; dict with ``info``, ``cov``, ``errors`` and the weak directions."""
+    """Information of the shared parameters at ``(g, nu)`` with the lines profiled: the block Hessians of the NLL
+    (the fit's own: selection term and prior included) averaged over ``n_toys`` toy observations drawn from the model
+    (each line redrawn until it passes the selection), then profiled once. Dict with ``info``, ``cov``, ``errors``
+    and the weak directions."""
     from hepsimlib.fit import fisher
     from hepsimlib.fit.blockfit import block_terms
+    if n_toys < 1:
+        raise ValueError("n_toys must be at least 1")
+    g = np.asarray(g, float)
     nu = np.zeros((lik.n_lines, PT.N_LINE)) if nu is None else np.asarray(nu, float)
     rng = np.random.default_rng(seed)
-    S = 0.0
+    H_tt = H_tn = H_nn = 0.0
     for _ in range(n_toys):
-        obs = PT.simulate(lik, g, nu, rng)
-        toy = PT.PatternLikelihood(lik.resp, obs, lik.model, lik.glob, coincidence=None,
-                                   prior_sigma=None if lik.prior_w is None else
-                                   np.where(lik.prior_w > 0, 1 / np.sqrt(np.where(lik.prior_w > 0, lik.prior_w, 1)),
-                                            np.inf))
+        obs = _selected_toy(lik, g, nu, rng)
+        toy = PT.PatternLikelihood(lik.resp, obs, lik.model, lik.glob)
+        toy.coinc, toy.prior_w = lik.coinc, lik.prior_w        # the fit's selection term and prior (same live slots)
         bt = block_terms(toy.line_nll, g, nu, dtype=lik.dtype)
-        s, _ = fisher.profile_blocks(bt.H_tt, bt.H_tn, bt.H_nn)
-        S = S + s / n_toys
+        H_tt, H_tn, H_nn = H_tt + bt.H_tt / n_toys, H_tn + bt.H_tn / n_toys, H_nn + bt.H_nn / n_toys
+    S, _ = fisher.profile_blocks(H_tt, H_tn, H_nn)
     cov = fisher.covariance(S)
     w = fisher.weak_directions(S, lik.glob.names)
     return dict(names=lik.glob.names, info=np.asarray(S).tolist(), cov=np.asarray(cov).tolist(),
                 errors=fisher.errors(cov).tolist(), weak=w if isinstance(w, (dict, list)) else str(w),
-                n_toys=n_toys)
+                n_toys=n_toys, dtype=np.dtype(lik.dtype).name)
 
 
 def _jsonable(x):
@@ -315,6 +412,15 @@ def _jsonable(x):
     if isinstance(x, (np.floating, np.integer)):
         return x.item()
     return x
+
+
+_EMPTY = dict(event=np.zeros(0, np.int64), bar=np.zeros(0, np.int64), sipm=np.zeros(0, np.int64), pe=np.zeros(0),
+              time=np.zeros(0))
+
+
+def _read(path):
+    with open(path) as stream:
+        return json.load(stream)
 
 
 def _write(path, obj):
@@ -338,19 +444,22 @@ def main(argv=None):
     s.add_argument("out")
     s.add_argument("results", nargs="+")
     s.add_argument("--truth", help="JSON {name: value}")
-    s.add_argument("--nominal", nargs="+", help="paired nominal results (same order): the injection response")
+    s.add_argument("--nominal", nargs="+", help="paired nominal results (paired on their replica): the response")
     c = sub.add_parser("forecast", help="toy-averaged information of the spec at nominal")
     for a in ("spec", "lines", "counters", "out"):
         c.add_argument(a)
     c.add_argument("--config")
     c.add_argument("--toys", type=int, default=10)
     c.add_argument("--seed", type=int, default=0)
+    c.add_argument("--dtype", choices=("float64", "float32"))
     args = ap.parse_args(argv)
+    if args.cmd == "fit" and (args.replica is None) != (args.n_replicas is None):
+        ap.error("--replica and --n-replicas go together")
     if args.cmd == "summarize":
-        res = [json.load(open(p)) for p in args.results]
-        truth = json.load(open(args.truth)) if args.truth else None
+        res = [_read(p) for p in args.results]
+        truth = _read(args.truth) if args.truth else None
         if args.nominal:
-            nom = [json.load(open(p)) for p in args.nominal]
+            nom = [_read(p) for p in args.nominal]
             _write(args.out, paired_response(res, nom, truth or {}))
         else:
             _write(args.out, summarize(res, truth))
@@ -365,18 +474,19 @@ def main(argv=None):
     if args.cmd == "fit":
         if args.replica is not None:
             lines = select_replica(lines, args.replica, args.n_replicas, args.seed)
-        out = fit_lines(spec, L, lines, load_pulses(args.pulses), inputs, dtype=args.dtype)
+        if args.dtype:
+            spec.dtype = args.dtype
+        out = fit_lines(spec, L, lines, load_pulses(args.pulses), inputs)
         out.update(spec=spec.to_json(), replica=args.replica, n_replicas=args.n_replicas, seed=args.seed)
         _write(args.out, out)
         return 0
-    # forecast: toy observations need only the live slots; no pulses are read
-    n = len(lines["event"])
-    empty = dict(event=np.zeros(0, np.int64), bar=np.zeros(0, np.int64), sipm=np.zeros(0, np.int64),
-                 pe=np.zeros(0), time=np.zeros(0))
-    spec_nc = FitSpec(**{**spec.to_json(), "coincidence": {}})
-    lik, info = build(spec_nc, L, lines, empty, inputs)
+    # forecast: toy observations need only the live slots; no pulses are read (the reach drop applies)
+    if args.dtype:
+        spec.dtype = args.dtype
+    lik, info = build(spec, L, lines, _EMPTY, inputs, observed_selection=False)
     out = forecast(lik, np.zeros(lik.glob.size), n_toys=args.toys, seed=args.seed)
-    out.update(spec=spec.to_json(), n_lines=n)
+    out.update(spec=spec.to_json(), n_lines=info["n_lines"], n_fit=info["n_fit"],
+               dropped_reach=info["dropped_reach"])
     _write(args.out, out)
     return 0
 

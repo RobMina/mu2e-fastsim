@@ -3,9 +3,10 @@ responses, forecast).
 
 On the synthetic counters file and lookup table of align_fixtures (no Mu2e assets): pulses made from toy observations
 drawn from the likelihood's own model at injected gaps go through the whole path (plan, response, observations with the
-time gate, the selection filter, the fit) and the fit recovers the injection; the toy-averaged forecast errors agree
-with the fit's; replica numbers are stable per event; summaries and paired responses on known inputs; the crvline
-conversion; the summarize CLI.
+time gate, the selection filter, the fit) and the fit recovers the injection in float64 and float32; the toy-averaged
+forecast errors agree with the fit's; lines without a bar or whose pulses fail the selection are dropped; replica
+numbers are stable per event and equal a reference splitmix64; summaries and paired responses on known inputs
+(pairing by replica, unknown names, fits that did not converge); the crvline conversion; the summarize CLI.
 """
 import json
 from dataclasses import replace
@@ -54,7 +55,7 @@ def _toy(b, spec, g, nu, seed):
     """(lines, pulses) of toy observations drawn at (g, nu) for the lines of ``b``."""
     empty = dict(event=np.zeros(0, np.int64), bar=np.zeros(0, np.int64), sipm=np.zeros(0, np.int64), pe=np.zeros(0),
                  time=np.zeros(0))
-    lik, info = CL.build(spec, b["L"], b["lines"], empty, b["inputs"])
+    lik, info = CL.build(spec, b["L"], b["lines"], empty, b["inputs"], observed_selection=False)
     rng = np.random.default_rng(seed)
     obs = PT.simulate(lik, g, nu, rng)
     return lik, info, _pulses(lik, obs, b["lines"]["event"][info["lines"]], rng)
@@ -72,9 +73,16 @@ def test_fit_from_pulses_recovers_injected_gaps_and_the_forecast_agrees(base):
     assert out["n_fit"] == 50 and out["dropped_reach"] == 0
     pull = (np.array(out["theta"]) - g_true) / np.array(out["errors"])
     assert np.all(np.abs(pull) < 4), pull
+    out32 = CL.fit_lines(replace(spec, dtype="float32"), base["L"], base["lines"], pulses, base["inputs"])
+    assert out32["converged"] and out32["dtype"] == "float32", out32["message"]
+    d = (np.array(out32["theta"]) - np.array(out["theta"])) / np.array(out["errors"])
+    assert np.all(np.abs(d) < 0.1), d
     fc = CL.forecast(lik, g_true, nu_true, n_toys=6, seed=34)
     ratio = np.array(fc["errors"]) / np.array(out["errors"])
     assert np.all((ratio > 0.6) & (ratio < 1.6)), ratio
+    lik32, _, _ = _toy(base, replace(spec, dtype="float32"), g_true, nu_true, seed=33)
+    fc32 = CL.forecast(lik32, g_true, nu_true, n_toys=6, seed=34)
+    np.testing.assert_allclose(fc32["errors"], fc["errors"], rtol=0.05)
     json.dumps(CL._jsonable(out))
     json.dumps(CL._jsonable(fc))
 
@@ -83,14 +91,31 @@ def test_lines_the_selection_cannot_accept_are_dropped(base):
     spec = CL.FitSpec.from_json(dict(SPEC, coincidence={"A": 2}))
     lik, info, pulses = _toy(base, CL.FitSpec.from_json(SPEC), np.zeros(4), np.zeros((50, 4)), seed=35)
     g = base["L"].geom
-    reach = PT.C.plan(base["L"], base["lines"]["p"], base["lines"]["u"], margin=spec.margin,
-                      capacity=spec.capacity)
-    n_reach = int(CL._reach_ok(base["L"], reach, {"A": 2}).sum())
-    lik2, info2 = CL.build(spec, base["L"], base["lines"], pulses, base["inputs"])
-    assert info2["dropped_reach"] == 50 - n_reach and 0 < n_reach < 50
-    assert info2["n_fit"] == n_reach - info2["dropped_selection"]
+    pl = PT.C.plan(base["L"], base["lines"]["p"], base["lines"]["u"], margin=spec.margin, capacity=spec.capacity)
+    n_layers = []                                     # layers of sector A each line can reach, counted directly
+    for i in range(50):
+        bars_a = [b for b, v in zip(pl.cand[i], pl.valid[i]) if v and g.sector[b] == 0]
+        n_layers.append(len({int(g.layer[b]) for b in bars_a}))
+    reach = np.array(n_layers) >= 2
+    assert 0 < reach.sum() < 50
+    # remove every pulse of two lines that reach: their observed pattern cannot pass
+    ev = base["lines"]["event"]
+    gone = ev[np.flatnonzero(reach)[:2]]
+    cut = {k: v[~np.isin(pulses["event"], gone)] for k, v in pulses.items()}
+    lik2, info2 = CL.build(spec, base["L"], base["lines"], cut, base["inputs"])
+    assert info2["dropped_reach"] == int((~reach).sum())
+    assert info2["dropped_selection"] >= 2
+    assert info2["n_fit"] == int(reach.sum()) - info2["dropped_selection"]
+    kept = ev[info2["lines"]]
+    assert not np.isin(gone, kept).any() and np.isin(kept, ev[reach]).all()
     assert np.all(PT.selected(lik2.obs, lik2.coinc))
-    assert np.all(np.isin(g.sector[lik2.resp.pl.cand[lik2.resp.pl.valid]], [0, 1]))
+    # a line that reaches no bar is dropped without a selection too
+    far = {k: np.concatenate([v, v[:1]]) for k, v in base["lines"].items()}
+    far["p"] = far["p"].copy()
+    far["p"][-1] += [0.0, 0.0, 1e6]
+    far["event"][-1] = 10 ** 9
+    _, info3 = CL.build(CL.FitSpec.from_json(SPEC), base["L"], far, pulses, base["inputs"])
+    assert info3["dropped_reach"] == 1 and info3["n_fit"] == 50
 
 
 def test_replicas_are_stable_per_event():
@@ -100,6 +125,17 @@ def test_replicas_are_stable_per_event():
     perm = np.random.default_rng(1).permutation(ev.size)
     assert np.array_equal(CL.replica_of(ev[perm], 10, seed=3), r[perm])           # depends on the id, not the order
     assert not np.array_equal(r, CL.replica_of(ev, 10, seed=4))
+    def splitmix64(x):                                # the reference, in Python integers
+        m = (1 << 64) - 1
+        x = (x + 0x9E3779B97F4A7C15) & m
+        x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & m
+        x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & m
+        return x ^ (x >> 31)
+
+    assert [int(v) for v in r[:50]] == [splitmix64(int(e) ^ 3) % 10 for e in ev[:50]]
+    assert int(CL.replica_of(np.array([2 ** 40 + 17]), 7)[0]) == splitmix64(2 ** 40 + 17) % 7
+    with pytest.raises(ValueError):
+        CL.select_replica(dict(event=ev), 10, 10)
     counts = np.bincount(r, minlength=10)
     chi2 = np.sum((counts - ev.size / 10) ** 2 / (ev.size / 10))
     assert chi2 < 30
@@ -116,10 +152,23 @@ def test_summaries_and_paired_responses():
     assert np.all(np.abs(np.array(s["pull_mean"])) < 0.2) and np.all(np.abs(np.array(s["pull_std"]) - 1) < 0.1)
     s = CL.summarize(res, {"a": 0.9})
     assert np.isclose(s["bias"][0], th[:, 0].mean() - 0.9) and np.isclose(s["bias"][1], th[:, 1].mean())
-    moved = [dict(names=["a", "b"], theta=(t + [0.5, 0.0]).tolist()) for t in th]
-    nominal = [dict(names=["a", "b"], theta=t.tolist()) for t in th]
-    pr = CL.paired_response(moved, nominal, {"a": 0.5})
+    with pytest.raises(ValueError, match="not parameters"):
+        CL.summarize(res, {"c": 1.0})
+    with pytest.raises(ValueError, match="different parameters"):
+        CL.summarize(res + [dict(res[0], names=["a", "c"])])
+    bad = [dict(res[0], converged=False, theta=[99.0, 99.0])]
+    s2 = CL.summarize(res + bad, {"a": 1.0, "b": 1.0})
+    assert s2["n"] == 400 and s2["n_left_out"] == 1 and np.allclose(s2["mean"], CL.summarize(res)["mean"])
+    moved = [dict(names=["a", "b"], theta=(t + [0.5, 0.0]).tolist(), replica=i, n_replicas=400, seed=0)
+             for i, t in enumerate(th)]
+    nominal = [dict(names=["a", "b"], theta=t.tolist(), replica=i, n_replicas=400, seed=0) for i, t in enumerate(th)]
+    order = np.random.default_rng(6).permutation(len(nominal))        # pairs by replica, not by list position
+    pr = CL.paired_response(moved, [nominal[i] for i in order], {"a": 0.5})
     assert np.isclose(pr["response"][0], 1.0) and pr["response_sem"][0] < 1e-12 and np.isnan(pr["response"][1])
+    pr = CL.paired_response(moved[:-3], nominal, {"a": 0.5})
+    assert pr["n"] == 397 and pr["n_unpaired"] == 3
+    with pytest.raises(ValueError, match="replica"):
+        CL.paired_response([dict(m, replica=None) for m in moved], nominal, {"a": 0.5})
 
 
 def test_lines_from_crvline_are_downward_unit_lines_through_the_reference_plane():
@@ -147,3 +196,10 @@ def test_summarize_cli(tmp_path):
     assert CL.main(["summarize", str(out), *paths, "--truth", str(truth)]) == 0
     s = json.loads(out.read_text())
     np.testing.assert_allclose(s["bias"], [0.0, 0.1], atol=1e-12)
+
+
+def test_spec_needs_every_sector_threshold(base):
+    spec = CL.FitSpec.from_json(dict(SPEC, threshold_pe={"A": 3.0}))
+    with pytest.raises(ValueError, match="threshold_pe"):
+        CL.build(spec, base["L"], base["lines"], CL._EMPTY, base["inputs"], observed_selection=False)
+    assert CL.FitSpec.from_json(CL.FitSpec.from_json(SPEC).to_json()) == CL.FitSpec.from_json(SPEC)
