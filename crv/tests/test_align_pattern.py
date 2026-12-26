@@ -106,6 +106,12 @@ def test_observations_take_the_largest_in_gate_pulse_of_each_slot(base):
     assert obs.seen[1, k1, 3] and np.isclose(obs.logq[1, k1, 3], np.log(22.0))
     assert obs.seen.sum() == 3                                                        # off-candidate pulse not read
     assert np.all(obs.live == (PT.simulated_slots(resp) & pl.valid[:, :, None]))
+    # a line whose time is off by 100 ns: the gate follows the median of its pulses with recentre
+    late = dict(pulses, time=pulses["time"] + np.where(pulses["event"] == 3, 100.0, 0.0))
+    assert not PT.observe(resp, line_event, late, t_exp, (-20.0, 30.0)).seen[0].any()
+    rec = PT.observe(resp, line_event, late, t_exp, (-20.0, 30.0), recentre=200.0)
+    assert rec.seen[0, k0, 0] and rec.seen[0, k0, 1] and rec.seen[1, k1, 3]
+    assert np.isclose(rec.logq[0, k0, 0], np.log(30.0))
 
 
 def test_selection_probability_equals_enumeration(base):

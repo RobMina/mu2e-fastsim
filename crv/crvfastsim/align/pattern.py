@@ -81,14 +81,16 @@ def simulated_slots(resp) -> np.ndarray:
     return sim.reshape(resp.shape)
 
 
-def observe(resp, line_event, pulses, t_expected, window, *, live_channels=None) -> Observations:
+def observe(resp, line_event, pulses, t_expected, window, *, live_channels=None, recentre=None) -> Observations:
     """Observations of the plan's lines from reconstructed pulses.
 
     ``line_event`` [L] the event of each line; ``pulses`` a mapping with arrays ``event``, ``bar``, ``sipm`` (0-3,
     the SiPM of the bar), ``pe`` and ``time`` (ns); ``t_expected`` [L, K, 4] the expected time per slot (for example
     ``resp(theta0, params0)["time"]``); ``window`` (lo, hi): a pulse is in the gate when ``lo <= time - t_expected
     <= hi``. A slot is seen when it has an in-gate pulse; its charge is the largest in-gate pulse's. Pulses in bars
-    that are not a line's candidates are not read. ``live_channels`` [4 n_bars] bool (default all live)."""
+    that are not a line's candidates are not read. ``live_channels`` [4 n_bars] bool (default all live).
+    ``recentre`` (ns, optional): first shift each line's gate by the median of ``time - t_expected`` over its pulses
+    within ``recentre`` of the expectation (lines whose time is known only roughly, e.g. from a cluster time)."""
     pl, L = resp.pl, resp.L
     nl, K = pl.cand.shape
     nb = L.geom.nbars
@@ -112,6 +114,19 @@ def observe(resp, line_event, pulses, t_expected, window, *, live_channels=None)
     t = np.asarray(pulses["time"], np.float64)[hit]
     slot = pair * 4 + sipm
     dt = t - np.asarray(t_expected, np.float64).reshape(-1)[slot]
+    if recentre is not None:
+        line = pair // K
+        near = np.abs(dt) <= recentre
+        ln, d = line[near], dt[near]
+        order = np.lexsort((d, ln))
+        ln, d = ln[order], d[order]
+        first = np.searchsorted(ln, np.arange(nl))
+        count = np.bincount(ln, minlength=nl)
+        lo = first + np.maximum(count - 1, 0) // 2
+        hi = first + count // 2
+        shift = np.where(count > 0, 0.5 * (d[np.minimum(lo, d.size - 1)] + d[np.minimum(hi, d.size - 1)])
+                         if d.size else 0.0, 0.0)
+        dt = dt - shift[line]
     gate = (dt >= window[0]) & (dt <= window[1]) & (pe > 0)
     best = np.full(nl * K * 4, -np.inf)
     np.maximum.at(best, slot[gate], np.log(pe[gate]))
