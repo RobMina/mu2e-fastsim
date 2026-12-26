@@ -22,7 +22,7 @@ layer firing when any of its live slots is seen (``1 - prod P(silent)``) and the
 **Lines.** The plan's lines are the measured lines. Each line moves by four nuisances ``nu`` in a frame transverse to its
 direction (:func:`line_frame`): two offsets of its plan point (mm) and two direction changes (mrad). They are profiled
 per line: the objective is a sum over lines, each line's term depends on the shared parameters and its own four
-offsets, so the fit is block-arrow (``hepsimlib.fit.blocks``: exact Hessian blocks from Hessian-vector products, Schur
+offsets, so the fit is block-arrow (``hepsimlib.fit.blockfit``: exact Hessian blocks from Hessian-vector products, Schur
 elimination). An optional Gaussian prior per offset (``prior_sigma``) keeps a direction the CRV does not measure (for
 example along the bars of the only sector a line crosses) finite.
 
@@ -35,7 +35,7 @@ Usage::
     obs = observe(resp, line_event, pulses, t_expected=resp(theta0, params0)["time"], window=(-20.0, 30.0))
     glob = Globals(L, params0, align=[("gap", (0, 0)), ("gap", (0, 1))], yield_sectors=[0], threshold_sectors=[0])
     lik = PatternLikelihood(resp, obs, ChargeModel(np.log(thresholds)), glob, coincidence={"EX": 3})
-    res = lik.fit(np.zeros(glob.size))       # hepsimlib.fit.blocks.BlockFitResult; res.cov: shared parameters
+    res = lik.fit(np.zeros(glob.size))       # hepsimlib.fit.blockfit.BlockFitResult; res.cov: shared parameters
 """
 from __future__ import annotations
 
@@ -294,8 +294,8 @@ class PatternLikelihood:
         return out
 
     def objective(self):
-        """(terms, value) of ``hepsimlib.fit.blocks.jax_objective`` for the shared parameters and the line blocks."""
-        from hepsimlib.fit.blocks import jax_objective
+        """(terms, value) of ``hepsimlib.fit.blockfit.jax_objective`` for the shared parameters and the line blocks."""
+        from hepsimlib.fit.blockfit import jax_objective
         return jax_objective(self.line_nll, dtype=self.dtype)
 
     def covers(self, g, nu):
@@ -306,9 +306,9 @@ class PatternLikelihood:
         return C.covers(self.resp.L, self.resp.pl, B.bars(self.resp.L, theta, jnp.float64), dp, du)
 
     def fit(self, g0, nu0=None, **kw):
-        """``hepsimlib.fit.blocks.fit_blocks`` from ``g0`` [glob.size] and ``nu0`` [L, 4] (default zeros); keyword
+        """``hepsimlib.fit.blockfit.fit_blocks`` from ``g0`` [glob.size] and ``nu0`` [L, 4] (default zeros); keyword
         arguments go to it. Raises when the result leaves the plan's margin (re-plan with a larger one)."""
-        from hepsimlib.fit.blocks import fit_blocks
+        from hepsimlib.fit.blockfit import fit_blocks
         terms, value = self.objective()
         nu0 = np.zeros((self.n_lines, N_LINE)) if nu0 is None else np.asarray(nu0, np.float64)
         res = fit_blocks(terms, value, np.asarray(g0, np.float64), nu0, **kw)
