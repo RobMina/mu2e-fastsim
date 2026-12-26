@@ -63,7 +63,8 @@ def test_spec_stack_stops_land_in_material_boxes():
 def test_range_out_finishes_for_grazing_slow_muons(tilt, yaw):
     """The step cap (the box diagonal over the step, + 50) holds for the longest paths: slow muons started at one end
     of the stack, skimming along its length through an air gap, so they graze the counter and plate faces and scatter
-    in them. step_transport raises at the cap; every track must range out or leave the box before it."""
+    in them. range_out counts a track still inside the box at the cap as unfinished; every track must range out or
+    leave the box before it."""
     s = T.toy(G.Pose(centre=(-3904.0, 0.0, 22400.0), tilt_deg=tilt, yaw_deg=yaw))
     sw = S.StopperWorld(s)
     rng = np.random.default_rng(6)
@@ -74,10 +75,34 @@ def test_range_out_finishes_for_grazing_slow_muons(tilt, yaw):
     dl = np.column_stack([np.ones(n), rng.normal(0, 0.02, n), rng.normal(0, 0.02, n)])
     dl /= np.linalg.norm(dl, axis=1)[:, None]
     p = np.exp(rng.uniform(np.log(40.0), np.log(400.0), n))           # ranges from millimetres to beyond the stack
-    idx, pos, box, dist, n_air = S.range_out(sw, s.to_global(xl), dl @ s.axes, p, rng, step_mm=S.STEP_MM)
+    counts = {}
+    idx, pos, box, dist, n_air = S.range_out(sw, s.to_global(xl), dl @ s.axes, p, rng, step_mm=S.STEP_MM,
+                                             counts=counts)
     lo, hi = s.global_bbox(1.0)
+    assert counts["unfinished"] == 0
     assert len(idx) + n_air > 0.1 * n                                  # the slow ones range out in the layers
     assert np.all(dist <= (np.ceil(np.linalg.norm(hi - lo) / S.STEP_MM) + 50) * S.STEP_MM)
+
+
+def test_range_out_drops_and_counts_unfinished_tracks(monkeypatch):
+    """With the step cap cut to 3 steps, fast muons along the stack's length are still inside the box when it runs
+    out: they are counted as unfinished and are not stops (no error); slow ones that range out within 3 steps still
+    stop. The segments of every track come back for box_crossings."""
+    s = T.toy(G.Pose(centre=(0.0, 0.0, 0.0)))
+    sw = S.StopperWorld(s)
+    real = S.htr.step_transport
+    monkeypatch.setattr(S.htr, "step_transport", lambda *a, **kw: real(*a, **dict(kw, max_iter=3)))
+    n = 40
+    w_plate = T.PLATE_W
+    o = s.to_global(np.tile([-0.5 * s.length + 1.0, 0.0, w_plate], (n, 1)))
+    d = np.tile(s.axes[0], (n, 1))
+    p = np.where(np.arange(n) < n // 2, 2000.0, _p_for_range(materials.get(G.AL6061), 2.0))
+    counts = {}
+    idx, pos, box, dist, n_air, segs, travelled = S.range_out(sw, o, d, p, np.random.default_rng(3), step_mm=2.0,
+                                                               return_segments=True, counts=counts)
+    assert counts["unfinished"] == n // 2
+    assert set(idx) == set(range(n // 2, n)) and n_air == 0
+    assert len(travelled) == n and set(np.asarray(segs[0], int)) == set(range(n))
 
 
 def test_range_out_with_no_tracks():
