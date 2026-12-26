@@ -191,3 +191,12 @@ def test_launch_shape_stays_the_tier_batch(monkeypatch, batch, expected):
     assert [shape[0] for shape, _ in seen] == [batch] * expected
     assert all(shape[1] == 16 and K == 8 for shape, K in seen)
     np.testing.assert_array_equal(out["label"], arr["idx"])
+
+
+def test_reco_chunks_one_on_cpu_and_unchanged_on_accelerators():
+    """The CPU backend runs the reco pipeline in one chunk (nothing to overlap, no per-chunk padding); accelerators
+    keep one chunk per ~1000 events, at most 8."""
+    from crvfastsim.chain import reco_chunks
+    for n in (0, 500, 7960, 50_000):
+        assert reco_chunks(n, backend="cpu") == 1
+    assert [reco_chunks(n, backend="gpu") for n in (0, 999, 1000, 7960, 50_000)] == [1, 1, 1, 7, 8]
