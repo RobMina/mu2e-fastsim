@@ -12,14 +12,14 @@ import numpy as np
 import pytest
 
 jax = pytest.importorskip("jax")
-pytest.importorskip("hepsimlib.fit.blocks")
+pytest.importorskip("hepsimlib.fit.blockfit")
 pytest.importorskip("hepsimkernels.boxchord_jax")
 pytest.importorskip("scipy")
 import jax.numpy as jnp                                                    # noqa: E402
 
 jax.config.update("jax_enable_x64", True)
 
-from hepsimlib.fit.blocks import check_block_terms                         # noqa: E402
+from hepsimlib.fit.blockfit import check_block_terms                         # noqa: E402
 from hepsimlib.testing.gradcheck import check_jacobian                     # noqa: E402
 
 import align_fixtures as AF                                                # noqa: E402
@@ -171,11 +171,12 @@ def test_each_line_offset_enters_only_its_own_term(base):
     g = rng.normal(0, 0.3, lik.glob.size) * np.array([1, 1, 0.1, 0.1])
     nu = rng.normal(0, 0.3, (len(p), 4))
     bt_err = check_block_terms(lik.line_nll, g, nu)
-    from hepsimlib.fit.blocks import block_terms
+    from hepsimlib.fit.blockfit import block_terms
     scale = np.max(np.abs(block_terms(lik.line_nll, g, nu).dense()[0]))
     assert bt_err <= 1e-10 * scale
 
 
+@pytest.mark.slow
 def test_fit_recovers_injected_gaps(base):
     """Toy observations drawn from the model at injected gaps, yield and threshold, and line offsets drawn from the
     prior; the fit from nominal recovers them within 4 sigma (float64), float32 agrees with float64 within 0.1 sigma,
