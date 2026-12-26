@@ -22,6 +22,11 @@ sagitta stays below 0.25 mm and it turns at most 0.1 rad. Level `sagitta` drops 
 step 0) takes the step_mm step everywhere. Mu2e stock's Geant4 also limits vacuum steps to 20 mm (bfieldMaxStep), but integrates each
 in chords of at most 0.01 mm sagitta (deltaChord) at relative error 1e-5, so the long steps are looser than stock;
 the fixed 2.5 mm step is the closer one.
+Approximation W1 ts_material_step (Settings.material_step_mm / --material-step): a step through material is shortened
+until it holds at most this much material (default level `fine`, 0.25 mm, as tstransport; level `coarse`, 1 mm); the
+cap at 5 % of the kinetic energy lost in a step (Settings.loss_fraction) applies at both levels.
+Approximation W1 ts_eloss_dtype (TSDEV_ELOSS_DTYPE / --eloss-dtype, see ELOSS_DTYPE): level `float32` samples the TS
+energy loss in float32 inside a float64 chain; default level `chain` samples in the chain's dtype.
 The DS stage is `transport.make_stepper` unchanged; DS-entrance muons keep their remaining proper lifetime.
 Charged pions reaching the DS plane are counted, not transported (the DS stepper is muon-only).
 
@@ -51,7 +56,7 @@ from jax import lax
 
 from mu2efastsim import decays_jax, ehelix, eloss, eloss_jax, muon_corrections as MUC
 from hepsimkernels import ehelix_jax as HJ, field_jax as FJ, transport_jax as TJ
-from hepsimkernels.device import lanes
+from hepsimkernels.device import lanes, rng as hsk_rng
 
 from . import geometry as dsgeometry, simpleconfig, transport as dst, tsphysics as phys
 from .tstransport import FATES as TS_FATES
@@ -141,6 +146,23 @@ CPU_DEDX_FRACTION, GPU_DEDX_FRACTION = 0.5, 0.0
 # (float64 agrees to rounding; in float32 a rounding difference can change a lane's step count and so its draws).
 # Opt-in until measured on the production field (1 turns it on).
 FIELD_REUSE = os.environ.get("TSDEV_FIELD_REUSE", "0") == "1"
+# Exact, off by default: TSDEV_THREEFRY_UNROLL=1 lowers jax.random's threefry hash unrolled on XLA:CPU, as JAX does on
+# a GPU (hepsimkernels.device.rng.unrolled_threefry_on_cpu): the same uint32 arithmetic, so the same draws, without the
+# host-driven five-round loop JAX's CPU lowering runs per hash (~240 such loops and ~1,300 copies per TS step, mostly
+# the Urban sampler's Gamma and Poisson rounds). Process-wide, for computations lowered after the switch; set at
+# import. Opt-in until timed (1 turns it on).
+THREEFRY_UNROLL = os.environ.get("TSDEV_THREEFRY_UNROLL", "0") == "1"
+
+
+def unrolled_threefry(enable=True):
+    """Switch jax.random's threefry lowering on XLA:CPU to the unrolled form (enable) or back to JAX's rolled one, for
+    computations lowered after the call (jax.clear_caches() drops those already compiled). True when set, False when
+    this JAX has no such lowering rules (nothing changed). No effect on a GPU run."""
+    return hsk_rng.unrolled_threefry_on_cpu(enable)
+
+
+if THREEFRY_UNROLL:
+    unrolled_threefry(True)
 # with the vacuum step on: the long vacuum trial runs first on every lane, and the step_mm step and its columns only on
 # the live lanes the trial rejects, gathered into a bucket of this fraction of the lanes when they fit (every lane
 # otherwise, so no lane waits); 0 (default) runs both on every lane. Per-lane arithmetic is that of the every-lane
@@ -311,7 +333,7 @@ class Settings(NamedTuple):
     max_path_mm: float = 100000.0
     max_steps: int = 20000     # step cap, both dtypes (fate path_limit): bounds the slow-lane tail; on the Run 1A
                                # held-out cohort DS-reaching lanes need at most 13,480 steps
-    material_step_mm: float = 0.25
+    material_step_mm: float = 0.25    # approximation W1 ts_material_step: 0.25 (fine, default), 1.0 (coarse)
     loss_fraction: float = 0.05
     # approximation W1 ts_vacuum_step: a step of up to this length (0: off, level `fixed`) where its chord crosses
     # no material, stays inside the envelope and does not reach the DS plane, else the step_mm step; the step is
@@ -792,12 +814,14 @@ def run_resident(run_chunk, state, live_of, kill, key, max_chunks=100000, min_bu
                               progress=bool(os.environ.get("TSDEV_PROGRESS")))
 
 
-def make_ts_chunk(field, geom, s, chunk=256, layout=Layout()):
+def make_ts_chunk(field, geom, s, chunk=256, layout=Layout(), eloss_dtype=None):
     """(key, TSState) -> TSState running up to `chunk` steps (STEPS_PER_ITERATION per loop iteration). The field
     grid is an argument of the jitted function, not a closed-over constant: the executables stay small, compile
-    faster and load quickly from the persistent compilation cache. layout: as make_ts_step."""
+    faster and load quickly from the persistent compilation cache. layout: as make_ts_step. eloss_dtype: "default"
+    or "float32" (approximation ts_eloss_dtype; None: ELOSS_DTYPE, read now)."""
     iterations = max(1, chunk // STEPS_PER_ITERATION)
-    eloss_dtype = ELOSS_DTYPE                    # fixed at build: every bucket shape's trace samples alike
+    # fixed at build: every bucket shape's trace samples alike
+    eloss_dtype = ELOSS_DTYPE if eloss_dtype is None else eloss_dtype
     _loss_dtype(eloss_dtype)                     # refuse a bad TSDEV_ELOSS_DTYPE here, not at the first trace
 
     @jax.jit
@@ -931,16 +955,17 @@ class Chain(NamedTuple):
 
 
 def build_chain(ts_field, ts_geom, ds_fm, ds_geom, settings=Settings(), ds_prm=dst.Params(), ts_chunk=256,
-                pool=None, dtype="float64"):
+                pool=None, dtype="float64", eloss_dtype=None):
     """Compile-ready chain from device field/geometry objects (DeviceField, DeviceGeometry, DS FieldMap on device,
     DS BeamGeometry), which the caller builds inside precision_scope(dtype) (load_chain does). pool: TS lanes in
     flight (default: all inputs at once). Buckets of at most TAIL_LANES lanes run the tail_layout() chunk. dtype:
     float64 or float32; the chunks (and the DS tables make_ds_chunk puts on the device) are built in its
-    precision_scope, and the field/geometry tables must already be in that dtype."""
+    precision_scope, and the field/geometry tables must already be in that dtype. eloss_dtype: as make_ts_chunk
+    (approximation ts_eloss_dtype; None: ELOSS_DTYPE)."""
     with precision_scope(dtype):
-        tail = (TAIL_LANES, make_ts_chunk(ts_field, ts_geom, settings, ts_chunk, tail_layout())) \
+        tail = (TAIL_LANES, make_ts_chunk(ts_field, ts_geom, settings, ts_chunk, tail_layout(), eloss_dtype)) \
             if TAIL_LANES > 0 else None
-        return Chain(make_ts_chunk(ts_field, ts_geom, settings, ts_chunk), ts_geom,
+        return Chain(make_ts_chunk(ts_field, ts_geom, settings, ts_chunk, eloss_dtype=eloss_dtype), ts_geom,
                      make_ds_chunk(ds_fm, ds_geom, ds_prm), ds_prm, pool, tail, dtype)
 
 
@@ -1005,11 +1030,12 @@ def cache_every_compile():
 
 
 def load_chain(gdml, field_config, offline_root, maps, ds_geom_file, ds_offline_root, ds_map,
-               settings=Settings(), ds_prm=dst.Params(), pool=None, dtype="float64"):
+               settings=Settings(), ds_prm=dst.Params(), pool=None, dtype="float64", eloss_dtype=None):
     """Device chain from the TS GDML, the TS field configuration and maps, the DS geometry and the DS field map
     (with a persistent compilation cache configured, every compile is cached: cache_every_compile). The device
     tables are built in precision_scope(dtype), and the chain runs in it (run_chain, stream_chain, run_ds_only).
-    pool None: default_pool() (TSDEV_POOL, else 2048 lanes on a CPU and every input on a GPU)."""
+    pool None: default_pool() (TSDEV_POOL, else 2048 lanes on a CPU and every input on a GPU). eloss_dtype: as
+    build_chain."""
     from mu2efastsim import devloops
     from . import fieldmap
     from .tsgeometry import Geometry
@@ -1021,7 +1047,7 @@ def load_chain(gdml, field_config, offline_root, maps, ds_geom_file, ds_offline_
         dsg = dsgeometry.from_offline(ds_geom_file, ds_offline_root)
         fm = fieldmap.to_device(fieldmap.load(ds_map))
         return build_chain(tsf, tsg, fm, dsg, settings, ds_prm, ts_chunk=ts_chunk(),
-                           pool=default_pool() if pool is None else pool, dtype=dtype)
+                           pool=default_pool() if pool is None else pool, dtype=dtype, eloss_dtype=eloss_dtype)
 
 
 def load_reference(path, limit=None):
@@ -1059,30 +1085,54 @@ def _ds_params(ds=None, ds_long=0.0):
 
 
 _VS, _VT = Settings._field_defaults["vacuum_step_mm"], Settings._field_defaults["vacuum_turn_cap"]
+_MS = Settings._field_defaults["material_step_mm"]
 
 
-def _bench_resident(vacuum_step=_VS, vacuum_turn_cap=_VT, ds=None, ds_long=0.0):
+def _bench_resident(vacuum_step=_VS, vacuum_turn_cap=_VT, ds=None, ds_long=0.0, material_step=_MS,
+                    eloss_dtype=None):
     """References and chain for the bench hooks, loaded once per process and configuration (vacuum_step,
     vacuum_turn_cap: approximation ts_vacuum_step, as Settings.vacuum_step_mm and Settings.vacuum_turn_cap; ds:
     approximation ds_step, the DS stage step [mm], None for the chain's transport.Params default; ds_long:
-    approximation ds_long_step, as transport.Params.ds_long)."""
+    approximation ds_long_step, as transport.Params.ds_long; material_step: approximation ts_material_step, as
+    Settings.material_step_mm; eloss_dtype: approximation ts_eloss_dtype, "default" or "float32", None:
+    ELOSS_DTYPE; in a float32 chain both are the same chain)."""
     names = ("TSDEV_REFERENCE", "TSDEV_GDML", "TSDEV_FIELD_CONFIG", "TSDEV_OFFLINE_ROOT", "TSDEV_MAPS", "TSDEV_DS_GEOM",
              "TSDEV_DS_OFFLINE_ROOT", "TSDEV_DS_MAP", "TSDEV_POOL", "TSDEV_DTYPE")
+    eloss_dtype = ELOSS_DTYPE if eloss_dtype is None else eloss_dtype
+    _loss_dtype(eloss_dtype)
+    if os.environ.get("TSDEV_DTYPE", "float64") == "float32":
+        eloss_dtype = "default"                  # a float32 chain samples in float32 at either level: one chain
     key = tuple(os.environ.get(name) for name in names) + (float(vacuum_step), float(vacuum_turn_cap),
-                                                           None if ds is None else float(ds), float(ds_long))
+                                                           None if ds is None else float(ds), float(ds_long),
+                                                           float(material_step), eloss_dtype)
     if key not in _BENCH_RESIDENT:
         ref = load_references(_env("TSDEV_REFERENCE").split(":"))
-        settings = Settings(vacuum_step_mm=float(vacuum_step), vacuum_turn_cap=float(vacuum_turn_cap))
+        settings = Settings(vacuum_step_mm=float(vacuum_step), vacuum_turn_cap=float(vacuum_turn_cap),
+                            material_step_mm=float(material_step))
         chain = load_chain(_env("TSDEV_GDML"), _env("TSDEV_FIELD_CONFIG"), _env("TSDEV_OFFLINE_ROOT"),
                            _env("TSDEV_MAPS"), _env("TSDEV_DS_GEOM"), _env("TSDEV_DS_OFFLINE_ROOT"),
                            _env("TSDEV_DS_MAP"),
                            settings=settings, ds_prm=_ds_params(ds, ds_long),
-                           dtype=os.environ.get("TSDEV_DTYPE", "float64"))
+                           dtype=os.environ.get("TSDEV_DTYPE", "float64"), eloss_dtype=eloss_dtype)
         _BENCH_RESIDENT[key] = ref, chain
     return _BENCH_RESIDENT[key]
 
 
+def _bench_eloss_env():
+    """The tsdevice bench entries select the TS sampling dtype only through bench_chain(eloss_dtype=), so that the
+    bench's approximation record states it: TSDEV_ELOSS_DTYPE other than default is refused."""
+    if ELOSS_DTYPE != "default":
+        raise ValueError("the tsdevice bench entry does not read TSDEV_ELOSS_DTYPE (its record could not say so): "
+                         "select --approx ts_eloss_dtype=float32 instead")
+
+
 def bench_prepare(n, seed=None):
+    """The tsdevice bench entry's prepare: _bench_prepare, refusing TSDEV_ELOSS_DTYPE (_bench_eloss_env)."""
+    _bench_eloss_env()
+    return _bench_prepare(n, seed)
+
+
+def _bench_prepare(n, seed=None):
     """Shared-timer prepare: inputs, geometry and field loaded and on the device (reported as prepare_s).
     Paths from TSDEV_REFERENCE (one file, or several separated by ':' to stream them in one pass), TSDEV_GDML,
     TSDEV_FIELD_CONFIG, TSDEV_OFFLINE_ROOT, TSDEV_MAPS, TSDEV_DS_GEOM, TSDEV_DS_OFFLINE_ROOT, TSDEV_DS_MAP; TSDEV_POOL
@@ -1104,15 +1154,19 @@ def bench_prepare(n, seed=None):
     return (chain, data) if seed is None else (chain, data, int(seed))
 
 
-def bench_chain(prepared, seed=20261107, vacuum_step=_VS, vacuum_turn_cap=_VT, ds=None, ds_long=0.0):
+def bench_chain(prepared, seed=20261107, vacuum_step=_VS, vacuum_turn_cap=_VT, ds=None, ds_long=0.0,
+                material_step=_MS, eloss_dtype=None):
     """Shared-timer entry point: one full pass TS entrance -> stops; returns the device stop arrays. A seeded
     prepare (fresh inputs) carries the transport seed of its pass, which then replaces ``seed``. vacuum_step and
     vacuum_turn_cap other than the defaults (approximation ts_vacuum_step), a DS step ds (approximation ds_step;
-    None: the chain's 5 mm) and ds_long other than 0 (approximation ds_long_step) run on a chain built once for
-    them."""
+    None: the chain's 5 mm), ds_long other than 0 (approximation ds_long_step), a material step other than 0.25 mm
+    (approximation ts_material_step) and eloss_dtype "float32" (approximation ts_eloss_dtype; the bench refuses
+    TSDEV_ELOSS_DTYPE) run on a chain built once for them."""
+    _bench_eloss_env()
     chain, (x, p, t, pdg) = prepared[:2]
-    if (vacuum_step, vacuum_turn_cap, ds, ds_long) != (_VS, _VT, None, 0.0):
-        chain = _bench_resident(vacuum_step, vacuum_turn_cap, ds, ds_long)[1]
+    if (vacuum_step, vacuum_turn_cap, ds, ds_long, material_step, eloss_dtype) not in (
+            (_VS, _VT, None, 0.0, _MS, None), (_VS, _VT, None, 0.0, _MS, "default")):
+        chain = _bench_resident(vacuum_step, vacuum_turn_cap, ds, ds_long, material_step, eloss_dtype)[1]
     if len(prepared) == 3:
         seed = prepared[2]
     ts, ds = run_chain(chain, x, p, t, pdg, seed)
@@ -1153,6 +1207,12 @@ def main(argv=None):
     ap.add_argument("--vacuum-turn-cap", type=float, default=_VT,
                     help="approximation ts_vacuum_step: also cap those steps at this turning angle [rad] "
                          "(default %(default)s, level long; 0: the sagitta cap only, level sagitta)")
+    ap.add_argument("--material-step", type=float, default=_MS,
+                    help="approximation ts_material_step: at most this much material [mm] per TS step (default "
+                         "%(default)s, level fine; 1: level coarse)")
+    ap.add_argument("--eloss-dtype", choices=("chain", "float32"), default=None,
+                    help="approximation ts_eloss_dtype: float32 samples the TS energy loss in float32 inside a "
+                         "float64 chain, chain in the chain's dtype (default: TSDEV_ELOSS_DTYPE, else chain)")
     ap.add_argument("--ds", type=float, default=None,
                     help="approximation ds_step: the DS stage step [mm] (default: transport.Params.ds, 5 mm, in the "
                          "W1 chain on any device)")
@@ -1179,11 +1239,23 @@ def main(argv=None):
         selection.set_effective("ts_vacuum_step", "fixed", "--vacuum-step <= --step")
     elif a.vacuum_turn_cap <= 0:
         selection.set_effective("ts_vacuum_step", "sagitta", "--vacuum-turn-cap 0")
+    if not a.material_step > 0:
+        ap.error("--material-step must be above 0")
+    if a.material_step > _MS:              # the record names the level; meta keeps the value (material_step_mm)
+        selection.set_effective("ts_material_step", "coarse", f"--material-step {a.material_step:g}")
+    eloss_dtype = ELOSS_DTYPE if a.eloss_dtype is None else {"chain": "default"}.get(a.eloss_dtype, a.eloss_dtype)
+    _loss_dtype(eloss_dtype)
+    if a.dtype == "float32" or eloss_dtype == "default":   # float32 chain: the sampler runs in float32 at any level
+        selection.set_effective("ts_eloss_dtype", "chain", "float32 chain" if a.dtype == "float32"
+                                else "--eloss-dtype chain")
+    else:
+        selection.set_effective("ts_eloss_dtype", "float32", "--eloss-dtype float32" if a.eloss_dtype
+                                else "TSDEV_ELOSS_DTYPE=float32")
     t0 = time.perf_counter()
     chain = load_chain(a.gdml, a.field_config, a.offline_root, a.maps, a.ds_geom, a.ds_offline_root or a.offline_root,
                        a.ds_map, Settings(step_mm=a.step, vacuum_step_mm=a.vacuum_step,
-                                vacuum_turn_cap=a.vacuum_turn_cap),
-                       ds_prm=_ds_params(a.ds, a.ds_long), pool=a.pool, dtype=a.dtype)
+                                vacuum_turn_cap=a.vacuum_turn_cap, material_step_mm=a.material_step),
+                       ds_prm=_ds_params(a.ds, a.ds_long), pool=a.pool, dtype=a.dtype, eloss_dtype=eloss_dtype)
     ref = load_references(a.reference, a.limit)
     load_s = time.perf_counter() - t0
     t0 = time.perf_counter()
@@ -1215,7 +1287,8 @@ def main(argv=None):
     out["pdg_ds"] = np.asarray(pdg_ds)
     jax.block_until_ready(ds.fate)
     meta.update(arm=a.arm, seed=a.seed, step_mm=a.step, vacuum_step_mm=a.vacuum_step,
-                vacuum_turn_cap=a.vacuum_turn_cap, ds_step_mm=dst.Params().ds if a.ds is None else a.ds,
+                vacuum_turn_cap=a.vacuum_turn_cap, material_step_mm=a.material_step, eloss_dtype=eloss_dtype,
+                ds_step_mm=dst.Params().ds if a.ds is None else a.ds,
                 ds_long_mm=a.ds_long, dtype=a.dtype, load_s=load_s,
                 run_s=time.perf_counter() - t0,
                 device=str(jax.devices()[0]), ds_geom=a.ds_geom, approximations=selection.record(),

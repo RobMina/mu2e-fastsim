@@ -216,6 +216,42 @@ def test_trigger_hit_order_gives_the_input_order_results(monkeypatch):
         np.testing.assert_array_equal(out["hits"][k], out["input"][k])
 
 
+def test_trigger_chain_compact_default_follows_the_blocks(monkeypatch, tmp_path):
+    """The bench chain's compact path: off with tiered blocks (the default on every backend), on a CPU only with fixed
+    blocks (TRIGGER_DEVICE_BLOCKS=fixed, the input order, or TRIGGER_DEVICE_COMPACT=1); never on a GPU by default."""
+    from trigger.device import bench, chain as chainmod, menu, response, run
+    seen = []
+    monkeypatch.setattr(menu, "parse_fcl", lambda text: "cfg")
+    monkeypatch.setattr(run, "conditions", lambda path, tree: "cond")
+    monkeypatch.setattr(response, "load", lambda spec: None)
+    monkeypatch.setattr(chainmod, "Chain", lambda *a, **kw: seen.append(kw["compact"]) or "chain")
+    (tmp_path / "menu.fcl").write_text("")
+    monkeypatch.setenv("TRIGGER_DEVICE_MENU", str(tmp_path / "menu.fcl"))
+    monkeypatch.setenv("TRIGGER_DEVICE_MVA", "mva.xml")
+    for k in ("TRIGGER_DEVICE_BLOCKS", "TRIGGER_DEVICE_ORDER", "TRIGGER_DEVICE_COMPACT", "TRIGGER_DEVICE_KALFIT",
+              "TRIGGER_DEVICE_X64"):
+        monkeypatch.delenv(k, raising=False)
+
+    def compact(cpu, **env):
+        monkeypatch.setattr(run, "on_cpu", lambda: cpu)
+        for k, v in env.items():
+            monkeypatch.setenv(f"TRIGGER_DEVICE_{k}", v)
+        monkeypatch.setattr(bench, "_CHAINS", {})
+        bench._chain(["d.root"], "tree")
+        for k in env:
+            monkeypatch.delenv(f"TRIGGER_DEVICE_{k}")
+        return seen[-1]
+
+    assert compact(True) is False                                # CPU default: tiered blocks, one-call path
+    assert compact(True, BLOCKS="fixed") is True
+    assert compact(True, ORDER="input") is True                  # no tiered blocks without the hit order
+    assert compact(True, COMPACT="1") is True
+    assert compact(False) is False                               # GPU default: tiered, one-call path
+    assert compact(False, BLOCKS="fixed") is False               # the compact path is a CPU default only
+    assert compact(False, COMPACT="1") is True                   # asked for on a GPU: fixed blocks, compact path
+    assert compact(True, COMPACT="1", KALFIT="1") is False       # kalfit runs the one-call path (tiered blocks)
+
+
 def test_trigger_tiered_batches_cover_every_event_within_the_budget():
     """run.tiered_batches: every event once, in digi-count order; each block of hit axis H (the largest tier of its
     events, or of the events that shrank it at a tier boundary) holds tier_events(H) events (a power of two, emin to emax, E x H within the hit budget unless it is already
@@ -309,9 +345,21 @@ def test_trigger_tiered_pass_gives_the_per_file_results(monkeypatch):
     bench._warmup(w, [tiered])
     assert len(w.seen) == len(set(tiered.shapes) - set(shapes))   # once per chain and shape
     monkeypatch.delenv("TRIGGER_DEVICE_BLOCKS", raising=False)
-    for cpu, mode in ((True, "fixed"), (False, "tiered")):       # default: tiered on a GPU, fixed on a CPU
+    monkeypatch.delenv("TRIGGER_DEVICE_COMPACT", raising=False)
+    monkeypatch.delenv("TRIGGER_DEVICE_KALFIT", raising=False)
+    monkeypatch.delenv("TRIGGER_DEVICE_X64", raising=False)
+    for cpu in (True, False):                                    # default: tiered on every backend
         monkeypatch.setattr(run, "on_cpu", lambda cpu=cpu: cpu)
-        assert bench._blocks() == mode
+        assert bench._blocks() == "tiered"
+    monkeypatch.setenv("TRIGGER_DEVICE_COMPACT", "1")            # the compact path asked for: fixed blocks
+    assert bench._blocks() == "fixed"
+    for k, v in (("KALFIT", "1"), ("X64", "paths")):             # ... unless the one-call path is forced
+        monkeypatch.setenv(f"TRIGGER_DEVICE_{k}", v)
+        assert bench._blocks() == "tiered"
+        monkeypatch.delenv(f"TRIGGER_DEVICE_{k}")
+    monkeypatch.setenv("TRIGGER_DEVICE_COMPACT", "0")
+    assert bench._blocks() == "tiered"
+    monkeypatch.delenv("TRIGGER_DEVICE_COMPACT")
     monkeypatch.setenv("TRIGGER_DEVICE_BLOCKS", "bogus")
     with pytest.raises(ValueError):
         bench._blocks()
@@ -525,17 +573,21 @@ def _decide_main(monkeypatch, tmp_path, extra, cpu):
 def test_trigger_decide_hit_order_and_backend_defaults_give_the_same_decisions(monkeypatch, tmp_path):
     ref, s = _decide_main(monkeypatch, tmp_path, ["--order", "input", "--batch", "512", "--hmin", "64",
                                                   "--no-compact", "--check-hits"], cpu=False)
-    assert s["compact"] is False and ref["batching"] == {"order": "input", "batch": 512, "hmin": 64, "compact": False,
-                                                                 "pairs": True}
+    assert s["compact"] is False and ref["batching"] == {"order": "input", "blocks": "fixed", "batch": 512, "hmin": 64,
+                                                         "compact": False, "pairs": True}
     assert ref["hits"]["straw"]["events_same_count"] == 37 and ref["hits"]["straw"]["exact"]["sid"][0] > 0
     gpu, s = _decide_main(monkeypatch, tmp_path, ["--check-hits"], cpu=False)
-    assert s["compact"] is False and gpu["batching"] == {"order": "hits", "batch": 512, "hmin": 64, "compact": False,
-                                                                 "pairs": True}
-    cpu, s = _decide_main(monkeypatch, tmp_path, ["--check-hits"], cpu=True)
-    assert s["compact"] is True and cpu["batching"] == {"order": "hits", "batch": 16, "hmin": 32, "compact": True,
-                                                                 "pairs": True}
+    assert s["compact"] is False and gpu["batching"] == {"order": "hits", "blocks": "fixed", "batch": 512, "hmin": 64,
+                                                         "compact": False, "pairs": True}
+    cpu, s = _decide_main(monkeypatch, tmp_path, ["--check-hits"], cpu=True)     # CPU default: tiered, one-call
+    assert s["compact"] is False and cpu["batching"] == {"order": "hits", "blocks": "tiered", "hit_budget": 1 << 18,
+                                                         "hmin": 32, "compact": False, "pairs": True}
+    assert all(e >= 128 for e, _ in s["shapes"])
+    cpc, s = _decide_main(monkeypatch, tmp_path, ["--check-hits", "--compact"], cpu=True)   # the compact path, asked for
+    assert s["compact"] is True and cpc["batching"] == {"order": "hits", "blocks": "fixed", "batch": 16, "hmin": 32,
+                                                        "compact": True, "pairs": True}
     assert len(s["shapes"]) == 3 and {e for e, _ in s["shapes"]} == {16}
-    for other in (gpu, cpu):
+    for other in (gpu, cpu, cpc):
         assert other["decisions"] == ref["decisions"] and other["hits"] == ref["hits"]
     _, s = _decide_main(monkeypatch, tmp_path, ["--no-compact", "--batch", "8"], cpu=True)
     assert s["compact"] is False and {e for e, _ in s["shapes"]} == {8}
@@ -546,7 +598,7 @@ def test_trigger_bench_cpu_defaults(monkeypatch):
     for var in ("TRIGGER_DEVICE_BATCH", "TRIGGER_DEVICE_HMIN", "TRIGGER_DEVICE_COMPACT"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(run, "on_cpu", lambda: True)
-    assert bench._cpu() == {"batch": 16, "hmin": 32, "compact": True}
+    assert bench._cpu() == {"batch": 16, "hmin": 32, "compact": True, "blocks": "tiered"}   # bench: blocks unused
     monkeypatch.setattr(run, "on_cpu", lambda: False)
     assert bench._cpu() == {}
 
@@ -612,4 +664,95 @@ def test_trigger_x64_level_is_recorded_and_must_match_the_chain(monkeypatch, cap
     seen.clear()
     with pytest.raises(Stop):
         run.main(argv)
-    assert seen["x64"] == "all" and seen["compact"] is True
+    assert seen["x64"] == "all" and seen["compact"] is False     # CPU default: tiered blocks, one-call path
+    seen.clear()
+    with pytest.raises(Stop):
+        run.main(argv + ["--compact"])
+    assert seen["x64"] == "all" and seen["compact"] is True      # the compact path, asked for
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_trigger_decide_cpu_default_is_tiered_one_call(monkeypatch, tmp_path, precision):
+    """run decide on a CPU: tiered blocks with the one-call path by default (the compact path compiles about 120
+    executables and can exhaust the process's memory-map count in float64); --compact or --blocks fixed asks for fixed
+    blocks with the compact path, as does the input order; a GPU keeps fixed blocks of 512 unless --blocks tiered; an
+    inconsistent layout is refused before the chain is built. Every layout gives the same per-event decisions, in
+    event order (the prescale counter), and the result records the layout and the precision."""
+    pytest.importorskip("jax")
+    from trigger.device import approx, chain as chainmod, helix, mva, run, timecluster as TC
+    for mod, names in ((TC, ("MEDIAN", "F64", "NCAND", "NPEAK", "NTC", "LOOPS", "SUMS")), (helix, ("F64",)),
+                       (mva, ("LEVEL",)), (approx, ("EARLY_REJECT", "X64"))):
+        for name in names:                           # the levels decide sets (its defaults): restored afterwards
+            monkeypatch.setattr(mod, name, getattr(mod, name))
+    monkeypatch.setattr(approx, "X64", "all")
+    rng = np.random.default_rng(5)
+    n = 300
+    sizes = rng.integers(1, 200, n)
+    keys = [(1, 0, 1000 + i) for i in range(n)]
+    ev = {k: [rng.integers(0, 50, m) for m in sizes] for k in run.DIG}
+    ev["pbt"], ev["spill"] = np.zeros(n), np.zeros(n, np.int64)
+    seen = []
+
+    class Fake:
+        plan, skipped, response_stale = ["p"], [], False
+
+        def __init__(self, *a, **kw):
+            self.precision = kw["precision"]
+            seen.append({"compact": kw["compact"], "shapes": []})
+
+        def decide_packed(self, b):                  # a per-event result: its digi count and event number
+            seen[-1]["shapes"].append(tuple(b["valid"].shape))
+            nh = np.asarray(b["valid"]).sum(axis=1)
+            return None, ({"p": (nh + np.asarray(b["event"])) % 3 == 0}, {})
+
+        def unpack(self, key, arrays):
+            return arrays
+
+        def finish(self, dec, aux, n_events):
+            return {"p": dec["p"][:n_events]}
+
+    monkeypatch.setattr(chainmod, "Chain", Fake)
+    monkeypatch.setattr(run.menu, "parse_fcl", lambda text: {})
+    monkeypatch.setattr(run, "conditions", lambda *a: None)
+    monkeypatch.setattr(run, "load_response", lambda r: None)
+    monkeypatch.setattr(run, "load_dump", lambda path, tree="trigph": (keys, ev, {}))
+    menu_f = tmp_path / "menu.fcl"
+    menu_f.write_text("")
+
+    def decide(cpu, *extra):
+        monkeypatch.setattr(run, "on_cpu", lambda: cpu)
+        out = tmp_path / f"out{len(seen)}.json"
+        run.main(["decide", "--dump", "d.root", "--menu", str(menu_f), "--tc-mva", "t", "--output", str(out),
+                  "--precision", precision, *extra])
+        r = json.loads(out.read_text())
+        assert r["precision"] == precision and r["events"] == n
+        return r["batching"], r["decisions"], seen[-1]
+
+    bt, dt, st = decide(True)
+    assert bt["blocks"] == "tiered" and bt["compact"] is False and st["compact"] is False
+    assert bt["hmin"] == 32 and bt["hit_budget"] == 1 << 18
+    assert all(E >= 128 for E, _ in st["shapes"]) and sum(1 for v in dt.values() if v) > 0
+    bf, df, sf = decide(True, "--compact")
+    assert bf["blocks"] == "fixed" and bf["compact"] is True and sf["compact"] is True
+    assert all(E == 16 for E, _ in sf["shapes"])
+    layouts = {"--blocks fixed": (True, ("--blocks", "fixed"), "fixed", True),
+               "--order input": (True, ("--order", "input"), "fixed", True),
+               "--no-compact": (True, ("--no-compact",), "tiered", False),
+               "--batch 64": (True, ("--batch", "64"), "fixed", True),      # an explicit batch: fixed blocks
+               "--kalfit": (True, ("--kalfit",), "tiered", False),           # kalfit: the one-call path, tiered
+               "--hmin 48 --blocks fixed": (True, ("--hmin", "48", "--blocks", "fixed"), "fixed", True),
+               "gpu": (False, (), "fixed", False),
+               "gpu --blocks tiered": (False, ("--blocks", "tiered"), "tiered", False)}
+    for name, (cpu, extra, blocks, compact) in layouts.items():
+        b, d, sx = decide(cpu, *extra)
+        assert (b["blocks"], b["compact"], sx["compact"]) == (blocks, compact, compact), name
+        assert d == dt, name                         # the same per-event decisions in every layout
+    assert all(E == 512 for E, _ in seen[-2]["shapes"])     # the GPU default: fixed blocks of 512
+    monkeypatch.setattr(approx, "X64", "all")
+    for bad in (["--blocks", "tiered", "--order", "input"], ["--blocks", "tiered", "--compact"],
+                ["--kalfit", "--blocks", "tiered", "--compact"], ["--blocks", "tiered", "--batch", "64"],
+                ["--hmin", "48"], ["--hit-budget", "0"]):
+        built = len(seen)
+        with pytest.raises(SystemExit):
+            decide(True, *bad)
+        assert len(seen) == built, bad               # refused before the chain is built

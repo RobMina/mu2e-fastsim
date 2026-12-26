@@ -709,9 +709,21 @@ floor is `TRIGGER_DEVICE_HMIN` (default 64, as `hits.pack_events`).
 
 `run.py decide` batches the same way (`--order hits`, the default; `--order input` keeps the dumps' order).
 
-On a CPU backend (one core per process, as a grid slot) both use small batches and the compact cluster path by default
-(`run.CPU_BATCHING`: batch 16, hit-axis floor 32, compact on; override with `TRIGGER_DEVICE_BATCH`, `TRIGGER_DEVICE_HMIN`,
-`TRIGGER_DEVICE_COMPACT=0|1`, or `decide --batch`, `--hmin`, `--no-compact`). The compact path
+On a CPU backend (one core per process, as a grid slot) `run.py decide` uses tiered blocks (`run.tiered_batches`,
+hit-axis floor 32, `--hit-budget` padded hits per block, default 2^18) with the one-call path by default
+(`run.CPU_BATCHING`, `run.decide_layout`), with `--kalfit` and `--approx x64=paths` too; the compact path stays
+available as an opt-in: `decide --compact` (fixed blocks of `--batch`, default 16), or fixed blocks asked for by
+`--blocks fixed`, an explicit `--batch` or `--order input` (compact on unless `--no-compact`). Tiered blocks need a
+power-of-two `--hmin`. In float64 the compact path can exhaust
+the process's memory-map count while it compiles (about 120 executables, each mapped into memory; `vm.max_map_count` is
+commonly 65,530), and float32 comes within 2 % of that count; tiered blocks compile one executable per hit tier. On a
+GPU `decide` keeps fixed blocks of 512 with the one-call path (`--blocks tiered` asks for tiered blocks there). The
+bench's default blocks are tiered on every backend (`TRIGGER_DEVICE_BLOCKS`, see `bench.py`), which
+run the one-call path, so on a CPU the bench uses batch 16 and the compact path only without tiered blocks:
+`TRIGGER_DEVICE_BLOCKS=fixed`, `TRIGGER_DEVICE_ORDER=input` or `TRIGGER_DEVICE_COMPACT=1` (one CPU core, float32:
+tiered one-call 713.1 events/s against fixed compact 388.6, the same decisions on 3 x 13,000 events;
+`TRIGGER_DEVICE_BATCH`, `TRIGGER_DEVICE_HMIN` and `TRIGGER_DEVICE_COMPACT=0|1` override the bench's
+values). The compact path
 refines time clusters and fits helices only on the occupied (event, cluster) pairs (about a quarter of the
 `NTC` slots), in per-producer device calls with a host read of the counts between them; pair capacities are 1/4, 1/2 or
 all of the batch's cluster slots, and the bench compiles them all in its first pass (setup), so later passes compile
@@ -774,7 +786,8 @@ Device loops on and off give the same decisions on the GPU, bit for bit, and the
 paths in each dtype.
 
 The exact TimeClusterFinder port runs each gathered cluster's loops (P^2 median, MVA refinement, recovery) with its
-own iteration counts. On a CPU the gathered clusters run one after the other; on a GPU they run side by side, in one
+own iteration counts. On a CPU the gathered clusters run one after the other (side by side with the approximation
+tc_loops=once, whose prefilter, refinement and recovery are one pass each); on a GPU they run side by side, in one
 vmapped step (`timecluster.LANES` / `_lanes`; one after the other there is a sequential scan of K steps of small
 kernels, K the pair capacity: 2 x batch for the two TimeClusterFinder producers). Same job, NVIDIA A100-SXM4-80GB, 13,000 fresh events per pass, batch 1024, median of 3 runs:
 

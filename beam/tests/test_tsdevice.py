@@ -168,6 +168,101 @@ def test_vacuum_turn_cap_levels():
     assert np.max(steps["long"]) < np.min(steps["fixed"])
 
 
+class HalfSlab(Tube):
+    """Tube with the aluminium slab only for lanes at x > -120 mm: lanes at x = -150 mm cross its z range in vacuum."""
+
+    def columns(self, a, b):
+        return jnp.where((a[:, 0] > -120.0)[:, None], super().columns(a, b), 0.0)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_material_step_levels(monkeypatch, dtype):
+    """ts_material_step: the material cap binds only in material. In one pass, lanes that miss the slab get the same
+    transport at the coarse level (1 mm) as at the fine level (0.25 mm), bit for bit (every lane in one layout: no
+    gathered material, shortening, dE/dx or DS-plane buckets, no vacuum steps, no compaction below the 256-lane
+    bucket, so each lane runs the same arithmetic in both runs). Lanes that hit it range out at both
+    levels (a rare decay in flight is allowed), at the coarse level in fewer steps on average, and the mean per-muon
+    difference in stopping depth is within 4 sigma plus 2 % of the depth (bound set before any run)."""
+    monkeypatch.setattr(dev, "MATERIAL_FRACTION", 0.0)
+    monkeypatch.setattr(dev, "SHRINK_LEVELS", ())
+    monkeypatch.setattr(dev, "DEDX_FRACTION", 0.0)
+    monkeypatch.setattr(dev, "CROSS_FRACTION", 1.0)
+    n = 200
+    hit = np.arange(n) % 2 == 0
+    pz = np.random.default_rng(9).uniform(60.0, 90.0, n)    # muon ranges ~5-25 mm of aluminium
+    out = {}
+    with dev.precision_scope(dtype):
+        geom = HalfSlab(slab=40.0)
+        x = np.stack([np.where(hit, -100.0, -150.0), np.zeros(n), np.zeros(n)], 1)
+        p = np.stack([np.zeros(n), np.zeros(n), pz], 1)
+        for level, cap in (("fine", 0.25), ("coarse", 1.0)):
+            settings = dev.Settings(step_mm=7.0, material_step_mm=cap, vacuum_step_mm=0.0)
+            chunk = dev.make_ts_chunk(Zero(), geom, settings, chunk=64)
+            out[level] = dev.transport_ts(chunk, geom, x, p, np.zeros(n), np.full(n, 13), jax.random.PRNGKey(12),
+                                          min_bucket=256)
+    fine, coarse = out["fine"], out["coarse"]
+    assert np.mean(np.asarray(fine.fate)[~hit] == dev.DS) >= 0.97        # the misses fly through to the plane
+    for f in dev.TSState._fields:
+        if getattr(fine, f) is not None and f != "hist":
+            np.testing.assert_array_equal(np.asarray(getattr(coarse, f))[~hit], np.asarray(getattr(fine, f))[~hit],
+                                          err_msg=f)
+    both = hit.copy()
+    for o in (fine, coarse):
+        fate = np.asarray(o.fate)
+        assert np.all((fate[hit] == dev.RANGEOUT) | (fate[hit] == dev.MU_DECAY))
+        assert not np.any(fate == dev.UNCONVERGED)
+        both &= fate == dev.RANGEOUT
+    assert both.sum() >= hit.sum() - 5
+    assert np.asarray(coarse.steps)[both].mean() < np.asarray(fine.steps)[both].mean()
+    d = np.asarray(fine.x, np.float64)[both, 2] - 40.0
+    diff = np.asarray(coarse.x, np.float64)[both, 2] - 40.0 - d
+    assert abs(diff.mean()) < 4 * diff.std() / np.sqrt(len(diff)) + 0.02 * d.mean(), (diff.mean(), diff.std())
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_eloss_dtype_keyword(monkeypatch, dtype):
+    """ts_eloss_dtype: make_ts_chunk(eloss_dtype=) sets the energy-loss sampling dtype and overrides ELOSS_DTYPE
+    (TSDEV_ELOSS_DTYPE). Read from the traced sampler and the lowered chunk (an equal program gives an equal
+    transport, bit for bit): in a float64 chain eloss_dtype="float32" samples in float32 and lowers to the
+    TSDEV_ELOSS_DTYPE=float32 program, eloss_dtype="default" samples in float64 under TSDEV_ELOSS_DTYPE=float32 and
+    lowers to the default program, and the float32 program differs from the default; in a float32 chain the float32
+    level lowers to the chain level's program. The transport statistics of the float32 level: the nightly
+    test_float32_eloss_option."""
+    n = 64
+    seen = []
+    sample = dev.eloss_jax._sample
+
+    def recording(key, c, p, *a, **k):
+        seen[-1].add(jnp.result_type(p))
+        return sample(key, c, p, *a, **k)
+
+    monkeypatch.setattr(dev.eloss_jax, "_sample", recording)
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.5)
+    cases = (("float32", "default"), ("default", "float32"), (None, "float32"), (None, "default"))
+    text = {}
+    with dev.precision_scope(dtype):
+        geom = Tube(slab=10.0)
+        key = jax.random.PRNGKey(7)
+        st = dev.ts_initial(np.tile([-100.0, 0, 0], (n, 1)), np.tile([0.0, 0, 70.0], (n, 1)), np.zeros(n),
+                            np.full(n, 13), len(geom.names), key)
+        for kw, env in cases:
+            seen.append(set())
+            monkeypatch.setattr(dev, "ELOSS_DTYPE", env)
+            chunk = dev.make_ts_chunk(Zero(), geom, settings, chunk=16, eloss_dtype=kw)
+            monkeypatch.setattr(dev, "ELOSS_DTYPE", "default")     # a change after the build does not reach it
+            text[kw, env] = jax.jit(chunk).lower(key, st).as_text()
+        with pytest.raises(ValueError, match="TSDEV_ELOSS_DTYPE"):
+            dev.make_ts_chunk(Zero(), geom, settings, chunk=16, eloss_dtype="float16")
+    fd, f32 = jnp.dtype(dtype), jnp.dtype("float32")
+    assert seen == [{f32}, {fd}, {f32}, {fd}]
+    assert text["float32", "default"] == text[None, "float32"]
+    assert text["default", "float32"] == text[None, "default"]
+    if dtype == "float64":
+        assert text["float32", "default"] != text[None, "default"]
+    else:
+        assert text["float32", "default"] == text[None, "default"]
+
+
 @pytest.mark.slow
 def test_full_gather_bucket_defers_lanes(monkeypatch):
     """With a small shrink bucket, over-cap lanes beyond it wait a step; every lane still ranges out."""
@@ -454,6 +549,42 @@ def test_field_reuse_changes_no_particle(monkeypatch, dtype, pool):
     fates = np.asarray(ref.fate)
     assert np.any(fates == dev.FIELD_MISSING) and np.any(np.asarray(ref.mpath) > 0)
     assert np.all(np.asarray(new.bflag) > 0)
+    _agree_to_rounding(new, ref, dtype)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_unrolled_threefry_changes_no_particle(dtype):
+    """TSDEV_THREEFRY_UNROLL: the unrolled threefry lowering on XLA:CPU draws the same numbers as JAX's rolled one, so
+    the TS run (slab: Urban Gamma/Poisson draws; non-uniform field with a coverage edge) is that of the rolled run, to
+    XLA's rounding in the other fusion (_agree_to_rounding); the suite's own lowering is put back after."""
+    if jax.default_backend() != "cpu":
+        pytest.skip("the switch is for XLA:CPU")
+    if not dev.unrolled_threefry(False):
+        pytest.skip("this JAX has no threefry lowering rules")
+
+    def lowered():
+        return jax.jit(lambda k: jax.random.bits(k, (8,), jnp.uint32)).lower(jax.random.PRNGKey(0)).as_text()
+
+    settings = dev.Settings(step_mm=7.0, material_step_mm=0.1)
+    rng = np.random.default_rng(11)
+    n = 128
+    p = rng.normal(0, 15, (n, 3)) + np.array([0, 0, 80.0])
+    x = np.tile([-100.0, 0, 0], (n, 1))
+    runs = {}
+    try:
+        for unrolled in (False, True):
+            assert dev.unrolled_threefry(unrolled)
+            jax.clear_caches()
+            assert ("stablehlo.while" in lowered()) != unrolled   # the switch took effect
+            with dev.precision_scope(dtype):
+                chunk = dev.make_ts_chunk(Bumpy(), Tube(slab=5.0), settings, chunk=16)
+                runs[unrolled] = _host(dev.transport_ts(chunk, Tube(slab=5.0), x, p, np.zeros(n), np.full(n, 13),
+                                                        jax.random.PRNGKey(0), min_bucket=64))
+    finally:
+        dev.unrolled_threefry(dev.THREEFRY_UNROLL)   # the suite's own setting (TSDEV_THREEFRY_UNROLL)
+        jax.clear_caches()
+    ref, new = runs[False], runs[True]
+    assert np.any(np.asarray(ref.fate) == dev.FIELD_MISSING) and np.any(np.asarray(ref.mpath) > 0)
     _agree_to_rounding(new, ref, dtype)
 
 
