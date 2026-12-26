@@ -64,6 +64,14 @@ formats are this route's; the report adds ``surrogate`` (library, its config, u,
 ``s_per_bunch`` (mix, pack, put, device, get, gather, compile, response). Its draws come from JAX keys
 (``fold_in(key(seed + first microbunch of the batch), first microbunch of the group)``): the NumPy surrogate's
 response law (python -m crvfastsim.deadtime.surrogate), another stream.
+
+Device mixing (``--device-mix``, with ``--surrogate``; exact): the pools' step columns stay on the device
+(``crvfastsim.deadtime.devicemix.DevicePools``); the host keeps fastmc.draw's draws (``fastmc.draw_donors``, the same
+generator and order) and ships each group's donor ids, and the device overlays their steps in fastmc.overlay's order
+before the surrogate program. The table equals the one from the host steps; the report adds ``device_mix`` (pool
+bytes, events and steps, donor tiers, donors per microbunch) and ``s_per_bunch`` device_mix (the group's donor
+arrays, their transfer and the overlay program) and device_mix_put (the transfer); the overlay is part of the response
+time, and ``mix`` is then the host draws and the donor bookkeeping (devicemix.DevicePools.batch).
 """
 from __future__ import annotations
 
@@ -736,6 +744,10 @@ def _parser():
     ap.add_argument("--surrogate-capacity", type=int, default=None, metavar="N",
                     help="with --surrogate: coincidence rows per program to start from (default 64 per microbunch); a "
                          "group above it grows it and runs again")
+    ap.add_argument("--device-mix", action="store_true",
+                    help="with --surrogate: hold the pools' step columns on the device and overlay each group there "
+                         "from its donor ids (crvfastsim.deadtime.devicemix; exact: the host draws as fastmc.draw "
+                         "and the device overlays the same steps in the same order)")
     ap.add_argument("--pipeline", action="store_true",
                     help="pack and dispatch the next group while the device runs the current one (the same outputs); "
                          "two groups' programs and buffers are then on the device at once, and the profile's put_s "
@@ -791,7 +803,8 @@ def _json(x):
     return x.item() if isinstance(x, np.generic) else float(x)
 
 
-def _surrogate_report(a, route, lib, precision, approx, law, pools, n_steps, inten, mult, timing, coinc, lad, names):
+def _surrogate_report(a, route, lib, precision, approx, law, pools, n_steps, inten, mult, timing, coinc, lad, names,
+                      dmix=None):
     """--surrogate: the report (the exact route's fields where they apply, plus the surrogate's and the per-microbunch
     timing split) and the coincidence table (fastmc --save-coinc's layout, route "surrogate" as the NumPy
     surrogate writes it)."""
@@ -813,8 +826,15 @@ def _surrogate_report(a, route, lib, precision, approx, law, pools, n_steps, int
                s_per_bunch=dict(mix=timing["mix"] / n, pack=prof["pack_s"] / n, put=prof["put_s"] / n,
                                 device=prof["run_s"] / n, get=prof["get_s"] / n, gather=prof["gather_s"] / n,
                                 compile=compile_s / n, response=timing["response"] / n, response_warm=warm / n,
-                                total_warm=(timing["mix"] + warm) / n),
+                                total_warm=(timing["mix"] + warm) / n,
+                                **({"device_mix": prof.get("mix_s", 0.0) / n,
+                                    "device_mix_put": prof.get("mix_put_s", 0.0) / n} if dmix is not None else {})),
                tiers=list(route.tiers), coinc=int(len(coinc["ev"])),
+               **({"device_mix": dict(pool_bytes=dmix.bytes, pool_events=dmix.n_events, pool_steps=dmix.n_steps,
+                                      donor_tiers=list(dmix.tiers),
+                                      donors_per_bunch=dmix.stats["donors"] / n,
+                                      stats={k: v for k, v in dmix.stats.items() if k != "compile_log"})}
+                  if dmix is not None else {}),
                bunches_per_s_response=n / timing["response"] if timing["response"] else None,
                bunches_per_s_response_warm=n / warm if warm > 0 else None,
                coinc_per_bunch=FM.per_bunch_rates(coinc, n, names),
@@ -847,8 +867,8 @@ def main(argv=None):
             ap.error(f"--surrogate replaces device_crv and the finder: {', '.join(clash)} do not apply")
         if a.surrogate_u is not None and a.surrogate_u < 1:
             ap.error("--surrogate-u must be at least 1")
-    elif a.surrogate_u is not None or a.surrogate_capacity is not None:
-        ap.error("--surrogate-u and --surrogate-capacity need --surrogate")
+    elif a.surrogate_u is not None or a.surrogate_capacity is not None or a.device_mix:
+        ap.error("--surrogate-u, --surrogate-capacity and --device-mix need --surrogate")
     from crvfastsim import compile_cache
     if a.compile_cache:
         compile_cache.enable(a.compile_cache)    # before the first JAX compile
@@ -882,6 +902,10 @@ def main(argv=None):
         from crvfastsim.deadtime import surrogate as SG
         collector = SG.Collector(SG.Units.from_env(env[1], runconfig.REGISTRY[a.rc].counters),
                                  SG.SurrogateConfig(window=tuple(float(x) for x in env[4].window)))
+    dmix = None
+    if a.device_mix:
+        from crvfastsim.deadtime import devicemix as DMX
+        dmix = DMX.DevicePools(pools, dtype=route.dtype)
     t_setup = time.perf_counter() - t0
     rng = np.random.default_rng(a.seed)                 # fastmc.main's draws, in the same order
     law = FM.StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
@@ -891,15 +915,23 @@ def main(argv=None):
     for b0 in range(0, a.bunches, a.batch):
         b1 = min(b0 + a.batch, a.bunches)
         t0 = time.perf_counter()
-        steps, inten, mult, cursor = FM.draw(pools, b1 - b0, rng, law, approx, cursor)
+        if dmix is not None:          # fastmc.draw's draws; the overlay runs on the device, inside the response
+            inten, mult, donors, cursor = FM.draw_donors(pools, b1 - b0, rng, law, approx, cursor)
+            batch = dmix.batch(b1 - b0, mult, donors)
+            n_steps += batch.n_steps
+        else:
+            steps, inten, mult, cursor = FM.draw(pools, b1 - b0, rng, law, approx, cursor)
+            n_steps += len(steps["event"])
         t_mix += time.perf_counter() - t0
-        n_steps += len(steps["event"])
         inten_all.append(inten), mult_all.append(mult)
         tm = onspill.EventTiming(timing_all.keys[:b1 - b0], timing_all.mc_pbtime[b0:b1],
                                  timing_all.reco_pbtime[b0:b1], timing_all.event_length[b0:b1], law.period)
         t0 = time.perf_counter()
         try:
-            c = respond(steps, tm, route, a.seed + b0)
+            if dmix is not None:
+                c = route.apply_mixed(dmix, batch, tm, seed=a.seed + b0)
+            else:
+                c = respond(steps, tm, route, a.seed + b0)
         except RouteOverflow:         # its regrowths are what the next run needs; any other failure (a compile, the
             if a.save_capacities:     # device memory) may come from the last regrowth itself: not saved
                 _save(route, a)
@@ -921,7 +953,8 @@ def main(argv=None):
     inten, mult = np.concatenate(inten_all), np.concatenate(mult_all)
     if a.surrogate:
         return _surrogate_report(a, route, lib, precision, approx, law, pools, n_steps, inten, mult,
-                                 dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp), coinc, lad, names)
+                                 dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp), coinc, lad, names,
+                                 dmix)
     rep = dict(route="resident", bunches=a.bunches, batch=a.batch, rc=a.rc, precision=precision.NAME,
                approximations=dataclasses.asdict(approx), seed=a.seed,
                compile_cache=compile_cache.describe(),   # also a cache set by JAX_COMPILATION_CACHE_DIR
