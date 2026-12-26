@@ -87,14 +87,19 @@ class ChordResponse:
         dedx = np.asarray(dedx, np.float64)
         charge = np.ones(nl) if charge is None else np.asarray(charge, np.float64)
         # frozen geometry: substep counts and the time origin of each slot. A candidate the line misses there (it may
-        # cross the bar in a moved geometry) takes both from its chord through the bar widened by the plan's margin:
-        # its light then starts inside the time grid, and its substeps cover any chord it can have
+        # cross the bar in a moved geometry) takes its time origin from its chord through the bar widened by the plan's
+        # margin, so that its light starts inside the time grid, and its substep count from the chord of a line with its
+        # direction through the bar's centre, the longest chord it can have
         th_f = B.AlignParams.zeros(L) if freeze is None else freeze
         b_f = B.bars(L, th_f, jnp.float64)
         ch_f = C.chords(pl, b_f)
         ch_w = C.chords(pl, b_f._replace(half=b_f.half + pl.margin))
         hit_f = np.asarray(ch_f.hit)
-        len_f = np.where(hit_f, np.asarray(ch_f.length, np.float64), np.asarray(ch_w.length, np.float64))
+        ax_f = np.asarray(b_f.axes, np.float64)[pl.cand]
+        u_loc = np.abs(np.einsum("lkij,lj->lki", ax_f, np.asarray(pl.u, np.float64)))
+        with np.errstate(divide="ignore"):
+            len_c = np.min(np.where(u_loc > 0, 2.0 * np.asarray(b_f.half, np.float64)[pl.cand] / u_loc, np.inf), -1)
+        len_f = np.where(hit_f, np.asarray(ch_f.length, np.float64), len_c)
         tin_f, _ = C.times(pl, ch_f, None, beta)
         tin_w, _ = C.times(pl, ch_w, None, beta)
         t_pair = t0[:, None] + np.where(hit_f, np.asarray(tin_f, np.float64), np.asarray(tin_w, np.float64))

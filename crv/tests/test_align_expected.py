@@ -94,7 +94,7 @@ def test_equals_the_host_path_in_a_moved_geometry(setup, interpolation, reflecto
     ref = EXP.ExpectedResponse(rows, s["tables"], s["pmap"], s["scfg"], interpolation=interpolation)(par)
     out = _resp(s, interpolation=interpolation, freeze=th)(th, par)
     slot = rows.slots[:, 0] * 4 + rows.slots[:, 1] % 4
-    assert len(slot) > 40
+    assert len(slot) > (40 if reflectors == (0, 0) else 20)               # a reflector end has no SiPMs
     for k, rtol in (("arrivals", 1e-9), ("pe", 1e-7)):
         got = np.asarray(out[k]).reshape(-1)
         np.testing.assert_allclose(got[slot], np.asarray(ref[k]), rtol=rtol)
@@ -137,9 +137,9 @@ def test_frozen_substep_counts_change_only_the_quadrature(setup):
 
 def test_a_candidate_missed_at_the_frozen_geometry_that_a_move_makes_a_hit(setup):
     """A vertical line 3 mm beside the outermost bar of a sector misses at the file's geometry; moving the sector 6 mm
-    makes it cross the bar. Its substep count and time origin come from the margin-widened bar, so the response with
-    counts frozen at the file's geometry matches the one frozen at the moved geometry (the host path's), and the call
-    refuses a move beyond the margin."""
+    makes it cross the bar. Its time origin comes from the margin-widened bar and its substep count from the chord
+    through the bar's centre (here the moved chord's), so the response with counts frozen at the file's geometry
+    matches the one frozen at the moved geometry (the host path's), and the call refuses a move beyond the margin."""
     s = dict(setup)
     L = s["L"]
     g = L.geom
