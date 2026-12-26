@@ -1,4 +1,5 @@
 """Device TS transport: geometry and field parity with the NumPy route, and transport invariants."""
+import gc
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -14,6 +15,21 @@ from mu2efastsim import ehelix, eloss_jax, materials  # noqa: E402
 
 from test_tsfield import header  # noqa: E402
 from test_tsgeometry import _fixture  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _release_jax_caches_per_test_with_runslow(request):
+    """With --runslow: after each test, drop the compiled programs and their buffers (jax.clear_caches())
+    and the bench's resident chains.
+    The suite's conftest releases them per module only; with this module's slow tests added, its chains kept to the
+    module's end filled a two-worker --runslow runner's 16 GB (one worker at ~12 GB, the runner shut down). Later
+    tests recompile what they need, from the persistent compilation cache where it holds them. The per-change tier
+    (no --runslow) keeps the per-module release."""
+    yield
+    if request.config.getoption("--runslow", default=False):
+        jax.clear_caches()
+        dev._BENCH_RESIDENT.clear()
+        gc.collect()
 
 
 @pytest.fixture(scope="module")
