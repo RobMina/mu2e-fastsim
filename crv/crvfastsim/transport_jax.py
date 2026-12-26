@@ -74,7 +74,13 @@ def scatter(key, o, d, p, y_plane, xx0, bh):
 class DeviceTransport:
     """Prepared immutable geometry/world constants; reuse for warm passes."""
     def __init__(self, geom, world=None, absorbers=None, tagger_bar=None, bar_cut=None,
-                 stage="C", air_loss=True, absorber_straggling=True, batch_size=4096, capacity=64, range_out=False):
+                 stage="C", air_loss=True, absorber_straggling=True, batch_size=4096, capacity=64, range_out=False,
+                 reference=None):
+        """reference: the geometry of the world side (MSC plane, world bands, the near-CRV footprint) when ``geom``
+        is a moved geometry (align.sampled); default geom. Rotated bars (geometry ``axes``) and, in stage C, bars
+        moved above the reference plane are refused (the NumPy transport handles both)."""
+        if getattr(geom, "axes", None) is not None:
+            raise NotImplementedError("JAX transport: rotated bars (geometry axes) need the NumPy transport")
         if stage not in ("A", "C"):
             raise ValueError("JAX transport supports stages A and C only")
         if batch_size < 1 or capacity < 1:
@@ -83,8 +89,15 @@ class DeviceTransport:
         if self.range_out and stage != "C":
             raise ValueError("device range_out supports stage C only")
         self.batch_size, self.capacity = batch_size, capacity
-        self.y = float(nt.msc_plane(geom))   # Python floats: weak-typed in the device kernels
+        self.reference = geom if reference is None else reference
+        self.y = float(nt.msc_plane(self.reference))   # Python floats: weak-typed in the device kernels
+        if reference is not None and stage == "C" and float((geom.center + geom.halflen)[:, 1].max()) > self.y:
+            raise NotImplementedError("JAX transport: bars moved above the reference MSC plane need the NumPy "
+                                      "transport (it extends the lines back above the plane)")
         self.lo, self.hi = (jnp.asarray(a) for a in (geom.center - geom.halflen, geom.center + geom.halflen))
+        # the footprint of the near-CRV cut (batch): the bars of the reference geometry
+        self.foot_lo, self.foot_hi = ((self.lo, self.hi) if reference is None else
+                                      (jnp.asarray(a) for a in nt.G.bounds(reference)))
         tag = np.arange(geom.nbars) >= nt.TAGGER_FIRST_BAR if tagger_bar is None else np.asarray(tagger_bar, bool)
         cut = np.where(tag, materials.POLYSTYRENE.cuts_e_MeV["tagger"], materials.POLYSTYRENE.cuts_e_MeV["crv"])
         self.cut = jnp.asarray(cut if bar_cut is None else bar_cut)
@@ -200,10 +213,10 @@ class DeviceTransport:
         if self.stage == "C":
             length = (o[:, 1] - self.y) / -jnp.where(d[:, 1] < 0, d[:, 1], -1.)
             plane = o + d * length[:, None]
-            near = (active & (d[:, 1] < 0) & (plane[:, 0] > self.lo[:, 0].min() - nt.CRV_FOOTPRINT_MARGIN)
-                    & (plane[:, 0] < self.hi[:, 0].max() + nt.CRV_FOOTPRINT_MARGIN)
-                    & (plane[:, 2] > self.lo[:, 2].min() - nt.CRV_FOOTPRINT_MARGIN)
-                    & (plane[:, 2] < self.hi[:, 2].max() + nt.CRV_FOOTPRINT_MARGIN))
+            near = (active & (d[:, 1] < 0) & (plane[:, 0] > self.foot_lo[:, 0].min() - nt.CRV_FOOTPRINT_MARGIN)
+                    & (plane[:, 0] < self.foot_hi[:, 0].max() + nt.CRV_FOOTPRINT_MARGIN)
+                    & (plane[:, 2] > self.foot_lo[:, 2].min() - nt.CRV_FOOTPRINT_MARGIN)
+                    & (plane[:, 2] < self.foot_hi[:, 2].max() + nt.CRV_FOOTPRINT_MARGIN))
             pp, alive, xx, bh = self.world(jax.random.fold_in(key, 0), o, d, p, near)
             pm = jnp.maximum(jnp.sqrt(p * jnp.maximum(pp, 1.)), 1.)
             os, ds, ls = scatter(jax.random.fold_in(key, 1), o, d, pm, self.y, xx, bh)
@@ -215,11 +228,13 @@ class DeviceTransport:
 
 def transport(gen, geom, rng, *, stage="C", world=None, absorbers=None, tagger_bar=None, bar_cut=None,
               air_loss=True, all_muons=True, absorber_straggling=True, prepared=None, timers=None,
-              batch_size=4096, capacity=64, range_out=None, **unsupported):
+              batch_size=4096, capacity=64, range_out=None, reference=None, **unsupported):
     """Return ordinary CrvStep/particle frames at the host tier-1b boundary.
 
     Optional NumPy physics variants are rejected, never silently approximated.
     An explicit prepared DeviceTransport avoids geometry transfers between passes.
+    reference: the nominal geometry of a moved geom (DeviceTransport); a prepared transport must have been built with
+    the same one.
     """
     bad = [k for k, v in unsupported.items() if v is not None and v is not False]
     if bad:
@@ -227,9 +242,12 @@ def transport(gen, geom, rng, *, stage="C", world=None, absorbers=None, tagger_b
     a = time.perf_counter()
     effective_range = prepared.range_out if range_out is None and prepared is not None else bool(range_out)
     dev = prepared or DeviceTransport(geom, world, absorbers, tagger_bar, bar_cut, stage, air_loss,
-                                      absorber_straggling, batch_size, capacity, range_out=effective_range)
+                                      absorber_straggling, batch_size, capacity, range_out=effective_range,
+                                      reference=reference)
     if dev.geom is not geom or dev.stage != stage or dev.range_out != effective_range:
         raise ValueError("prepared transport does not match the geometry/stage")
+    if reference is not None and dev.reference is not reference:
+        raise ValueError("prepared transport was built with another reference geometry")
     mu = nt.all_primary_muons(gen) if all_muons else tables.primary_muons(gen)
     mukey = mu.mukey.to_numpy() if all_muons else np.ones(len(mu), np.int64)
     mom = mu[["px", "py", "pz"]].to_numpy()
@@ -249,7 +267,7 @@ def transport(gen, geom, rng, *, stage="C", world=None, absorbers=None, tagger_b
     if stage == "C":
         lo, hi = (geom.center-geom.halflen).min(0), (geom.center+geom.halflen).max(0)
         ti, to = nt.crossings.slab_crossings(origins, direction, lo[None], hi[None], backend="numpy")
-        indices = np.flatnonzero(nt.near_crv(origins, direction, geom, y_plane=dev.y)
+        indices = np.flatnonzero(nt.near_crv(origins, direction, dev.reference, y_plane=dev.y)
                                  | (to[:, 0] > np.maximum(ti[:, 0], 0.)))
     for start in range(0, len(indices), dev.batch_size):
         selected = indices[start:start+dev.batch_size]

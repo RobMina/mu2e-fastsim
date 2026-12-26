@@ -63,6 +63,10 @@ Matching is **by truth-particle identity, never by time or distance** (a Mu2e an
   bit to the geometry of the edited counters file without rotations; a displacement form for float32.
   `find_counters` resolves `Offline/...` paths through `MU2E_SEARCH_PATH`, the pinned CVMFS release, then the
   laptop mirror.
+- `align.sampled`: the sampled chain (transport → steps → photons → SiPM charges) in the moved geometry of alignment
+  parameters (`bars.moved_geometry`, rotated bars through `CRVGeometry.axes`), with the MSC plane and world side of the
+  nominal geometry and optional common random numbers keyed on event, muon, bar and SiPM ids (`keyed.py`);
+  `runchain --align PARAMS` runs the full chain in a moved geometry.
 - `from_gdml` / `gdml_global_placements` read the Geant4 GDML export (translations only; V0 found no rotations on
   any path to a bar).
 - `crossings.slab_crossings` is the JAX slab method over N tracks × 576 axis-aligned bars (float64 enabled).

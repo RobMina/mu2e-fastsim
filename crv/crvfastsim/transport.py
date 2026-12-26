@@ -19,7 +19,8 @@ from mu2efastsim import world as world_mod
 from mu2efastsim import transport as core_tr
 from mu2efastsim.transport import msc_to_plane, slab_loss  # noqa: F401  (shared pieces; re-exported)
 
-from . import crossings, tables
+from . import crossings, geometry as G, tables
+from .keyed import draw as _draw, normals as _normals
 from .tables import primary_muons
 
 C_MM_PER_NS = 299.792458
@@ -33,8 +34,9 @@ CRV_FOOTPRINT_MARGIN = 1500.0
 
 def msc_plane(geom):
     """MSC plane height of a CRV geometry: Y_MSC_PLANE for the extracted CRV (bit-identical), else 0.8 mm above the
-    highest bar top (the extracted plane's margin), rounded up to 1 mm."""
-    top = float((geom.center[:, 1] + geom.halflen[:, 1]).max())
+    highest bar top (the extracted plane's margin), rounded up to 1 mm. A moved geometry (align) takes the plane of its
+    nominal geometry (transport's ``reference``), so moving bars never moves the plane."""
+    top = float(G.bounds(geom)[1][:, 1].max())
     if abs(top - 4719.2) < 0.05:
         return Y_MSC_PLANE
     return float(np.ceil(top + 0.8))
@@ -51,8 +53,8 @@ def band_edges(y_plane):
 def near_crv_box(o, d, geom, margin=CRV_FOOTPRINT_MARGIN):
     """Downward tracks whose straight line enters the CRV's 3D bounding box grown by `margin` (CRVs with side walls:
     a steep muon can cross the MSC plane far outside the x-z footprint and still reach a wall below it)."""
-    lo = (geom.center - geom.halflen).min(0) - margin
-    hi = (geom.center + geom.halflen).max(0) + margin
+    blo, bhi = G.bounds(geom)
+    lo, hi = blo.min(0) - margin, bhi.max(0) + margin
     t_in, t_out = crossings.slab_crossings(o, d, lo[None, :], hi[None, :])
     return (d[:, 1] < 0) & (t_out[:, 0] > np.maximum(t_in[:, 0], 0.0))
 
@@ -60,8 +62,8 @@ def near_crv_box(o, d, geom, margin=CRV_FOOTPRINT_MARGIN):
 def near_crv(o, d, geom, margin=CRV_FOOTPRINT_MARGIN, y_plane=None):
     """Downward tracks whose straight line crosses the MSC plane within `margin` of the bars' x-z footprint."""
     y_plane = Y_MSC_PLANE if y_plane is None else y_plane
-    lo = (geom.center - geom.halflen).min(0)
-    hi = (geom.center + geom.halflen).max(0)
+    blo, bhi = G.bounds(geom)
+    lo, hi = blo.min(0), bhi.max(0)
     down = d[:, 1] < 0
     L = np.where(down, (o[:, 1] - y_plane) / -np.where(down, d[:, 1], -1.0), 0.0)
     x = o[:, 0] + d[:, 0] * L
@@ -184,6 +186,21 @@ def _next_crossing(o, d, geom, exclude):
     it, bar, t_in, t_out = it[order], bar[order], t_in[order], t_out[order]
     first = np.r_[True, it[1:] != it[:-1]] if len(it) else np.zeros(0, bool)
     return it[first], bar[first], t_in[first], t_out[first]
+
+
+def _with_lifted(xs, o, d, back, geom, y_plane):
+    """Crossing rows ``xs`` (track, bar, t_in, t_out, path) of lines from their points ``o`` on the MSC plane, with the
+    bars that reach above the plane (a moved geometry with the nominal plane) crossed on the lines extended ``back``
+    [n] mm above it: t stays relative to o (negative above the plane). Rows of the other bars are kept as they are."""
+    lifted = G.bounds(geom)[1][:, 1] > y_plane
+    keep = ~lifted[xs[:, 1].astype(np.int64)]
+    xb = crossings.crossings(o - d * back[:, None], d, geom)
+    xb = xb[lifted[xb[:, 1].astype(np.int64)]]
+    k = xb[:, 0].astype(np.int64)
+    xb[:, 2] -= back[k]
+    xb[:, 3] -= back[k]
+    x = np.concatenate([xs[keep], xb])
+    return x[np.lexsort((x[:, 1], x[:, 0]))]
 
 
 # correlated (angle, displacement) sampling and the kick: hep-simkernels transport (generic since 2026-12)
@@ -318,7 +335,7 @@ def _delta_energy(rng, p, length, cut):
 
 def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=False, tail_k=None, sliced_msc=False,
               all_muons=True, absorbers=None, absorber_straggling=True, tagger_bar=None, bar_cut=None, below=None,
-              below_msc=False, transport_backend="numpy", range_out=False, device=None):
+              below_msc=False, transport_backend="numpy", range_out=False, device=None, reference=None, keyed=None):
     """Return (steps, particles) for the primary muons in `gen`.
 
     Stage A: air, no MSC. B: air + MSC to Y_MSC_PLANE. C: GDML world material (world = world.load(...)) + MSC.
@@ -353,17 +370,33 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
     sub-steps at the running momentum, and the absorber loss follows the CSDA range table (T(R(T) - L), the range
     straggled by RANGE_STRAGGLE when the mean loss exceeds RANGE_NEAR of T). Three own random streams; without it no
     draw changes. See docs/transport-range-out.md.
+    reference (a moved geometry, align.sampled): the geometry that sets the world side, i.e. the MSC plane, the world
+    bands and the muons traced through the world (near_crv); default geom. With the nominal geometry here, a moved
+    geometry changes nothing above the plane: the same muons reach the plane at the same points and momenta, with the
+    same draws. The bars crossed below it are those of geom; bars a move lifts above the plane are crossed on the
+    scattered line extended back above it (negative distance from the plane, no air loss there).
+    keyed (crvfastsim.keyed.KeyedStreams): the draws in the CRV (bar losses, deltas, sub-steps, absorber and gap losses)
+    come from streams keyed on (run, subrun, event, muon key, bar) of each crossing, not from rng, so a crossing present
+    in two geometries draws the same numbers in both (rng still makes the draws above the plane). NumPy straight-line
+    transport only (not below_msc). Default None: every draw from rng, as before.
     """
     if transport_backend == "jax":
         from .transport_jax import transport as device_transport
         if msc_tail or sliced_msc or below is not None or below_msc:
             raise ValueError("JAX transport supports the straight-line default only; no tail/sliced/below variants")
+        if keyed is not None:
+            raise ValueError("keyed CRV streams run on the NumPy transport")
         return device_transport(gen, geom, rng, air_loss=air_loss, stage=stage, world=world,
                                 all_muons=all_muons, absorbers=absorbers, absorber_straggling=absorber_straggling,
-                                tagger_bar=tagger_bar, bar_cut=bar_cut, range_out=range_out, prepared=device)
+                                tagger_bar=tagger_bar, bar_cut=bar_cut, range_out=range_out, prepared=device,
+                                **({} if reference is None else {"reference": reference}))
     if transport_backend != "numpy":
         raise ValueError(f"unknown transport backend: {transport_backend}")
-    y_plane = msc_plane(geom)
+    if (keyed is not None or reference is not None) and below_msc and below is not None:
+        raise ValueError("keyed CRV streams and moved geometries: the bar-to-bar scattering (below_msc) is not "
+                         "supported")
+    ref = geom if reference is None else reference
+    y_plane = msc_plane(ref)
     edges = world.edges if isinstance(world, core_tr.BandedWorld) else band_edges(y_plane)
     mu = all_primary_muons(gen) if all_muons else primary_muons(gen)
     mukey = mu.mukey.to_numpy() if all_muons else np.ones(len(mu), np.int64)
@@ -371,12 +404,13 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
     o = mu[["x", "y", "z"]].to_numpy()
     d = mu[["px", "py", "pz"]].to_numpy() / p0[:, None]
     t_off = np.zeros(len(mu))   # path length already travelled before the origin used for the crossings
+    back = None                 # [n] mm: lines extended back above the plane (bars lifted above it, reference)
     p_plane = p0.copy()         # |p| at the MSC plane (stage C: after the world material)
     xx0 = None                  # x/X0 above the plane (stage C)
     if below_msc and below is not None and stage != "C":
         raise ValueError("below_msc needs stage C (the below-plane world starts at the MSC plane)")
     if stage in ("B", "C"):
-        down = near_crv_box(o, d, geom) if below is not None else near_crv(o, d, geom, y_plane=y_plane)
+        down = near_crv_box(o, d, ref) if below is not None else near_crv(o, d, ref, y_plane=y_plane)
         bxx0 = bh = None
         tail = None
         if stage == "C" and (msc_tail or sliced_msc):
@@ -398,6 +432,11 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
                                                    eloss.radiation_length_mm(materials.AIR), xx0, *bands,
                                                    **(tail or {}))
         o, d, t_off = o2, d2, L
+        if reference is not None:   # bars a move lifted above the nominal plane: the lines extended back above it
+            lift = float(G.bounds(geom)[1][:, 1].max()) - y_plane
+            if lift > 0:
+                back = np.zeros(len(mu))
+                back[down] = (lift + 1.0) / np.maximum(-d[down, 1], 1e-9)
         if stage == "C":
             pp = p0.copy()
             pp[down] = p_plane
@@ -415,7 +454,8 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
         x_above = np.zeros(len(mu))
         if xx0 is not None:
             x_above[np.flatnonzero(down)] = xx0
-        lo_all, hi_all = (geom.center - geom.halflen).min(0), (geom.center + geom.halflen).max(0)
+        blo, bhi = G.bounds(geom)
+        lo_all, hi_all = blo.min(0), bhi.max(0)
         b_in, b_out = crossings.slab_crossings(o, d, lo_all[None, :], hi_all[None, :])
         near = np.flatnonzero((b_out[:, 0] > np.maximum(b_in[:, 0], 0.0)) & (p_base_mu > 1.0))
         it, bar, pos0, dirs, pin, path, loss, dist = scattered_crossings(
@@ -426,23 +466,35 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
         pos1 = pos0 + dirs * path[:, None]
     else:
         # only tracks whose line enters the CRV bounding box can cross a bar (exact superset: one slab test per track)
-        lo_all, hi_all = (geom.center - geom.halflen).min(0), (geom.center + geom.halflen).max(0)
-        b_in, b_out = crossings.slab_crossings(o, d, lo_all[None, :], hi_all[None, :])
+        blo, bhi = G.bounds(geom)
+        lo_all, hi_all = blo.min(0), bhi.max(0)
+        oc = o if back is None else o - d * back[:, None]
+        b_in, b_out = crossings.slab_crossings(oc, d, lo_all[None, :], hi_all[None, :])
         near = np.flatnonzero(b_out[:, 0] > np.maximum(b_in[:, 0], 0.0))
         xs = crossings.crossings(o[near], d[near], geom)
+        if back is not None:
+            xs = _with_lifted(xs, o[near], d[near], back[near], geom, y_plane)
         xs[:, 0] = near[xs[:, 0].astype(np.int64)]
         it = xs[:, 0].astype(np.int64)
         bar = xs[:, 1].astype(np.int64)
         t_in, t_out, path = xs[:, 2], xs[:, 3], xs[:, 4]
         order = np.lexsort((t_in, it))
         it, bar, t_in, t_out, path = it[order], bar[order], t_in[order], t_out[order], path[order]
+        # keyed CRV streams: one per (crossing, draw site), keyed on (run, subrun, event, muon key, bar)
+        k_gap = k_ab = k_range = k_bar = k_delta = k_sub = None
+        if keyed is not None:
+            xkeys = np.c_[mu.run.to_numpy().astype(np.int64)[it], mu.subrun.to_numpy().astype(np.int64)[it],
+                          mu.event.to_numpy().astype(np.int64)[it], np.asarray(mukey, np.int64)[it], bar]
+            k_gap, k_ab, k_range, k_bar, k_delta, k_sub = (
+                keyed.rows(f"transport.{n}", xkeys) for n in ("gap", "absorber", "absorber_range", "bar", "delta",
+                                                               "substep"))
         # air loss to each bar entry (Bethe mean; air thickness ~13 m, fluctuations negligible), CRV losses accumulated
         air = materials.AIR
         on = MUC.flag()   # muon dE/dx corrections (charge-blind)
         p_base = p_plane[it] if stage == "C" else p0[it]
         air_energy = np.zeros_like(path)
-        if stage == "C":
-            air_energy = eloss.dedx_restricted(air, p_base, 1e9, **MUC.kw(on)) * t_in
+        if stage == "C":   # (t_in < 0: a bar lifted above the plane, crossed before it)
+            air_energy = eloss.dedx_restricted(air, p_base, 1e9, **MUC.kw(on)) * np.maximum(t_in, 0.0)
         elif air_loss:
             air_energy = eloss.dedx_restricted(air, p_base, 1e9, **MUC.kw(on)) * (t_in + t_off[it])
         pin = core_tr._p_after(p_base, air_energy)
@@ -497,7 +549,8 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
                     pa = core_tr._p_after(p_base[q], air_energy[q] + carried[it[q]])
                     live = pa > 1.0
                     q, pa = q[live], pa[live]
-                    dE = _slab(rng, materials.BY_NAME.get(m, materials.CONCRETE_MARS), pa, c[hit][live], on)
+                    dE = _draw(rng, k_gap, q, _slab, materials.BY_NAME.get(m, materials.CONCRETE_MARS), pa,
+                               c[hit][live], on)
                     carried[it[q]] += dE
             if ab_len is not None:   # loss in the absorber sheets before this bar (mean dE/dx at the current |p|)
                 pa = core_tr._p_after(p_base[s], air_energy[s] + carried[it[s]])
@@ -505,7 +558,8 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
                 dl = np.zeros(len(s))
                 if hit.any():
                     if absorber_straggling:   # Urban fluctuations of the full loss (large cut: deltas leave the sheet's muon)
-                        dl[hit] = eloss.sample_loss(rng, amat, pa[hit], ab_len[s][hit], 1e9, **MUC.kw(on))
+                        dl[hit] = _draw(rng, k_ab, s[hit], eloss.sample_loss, amat, pa[hit], ab_len[s][hit], 1e9,
+                                        **MUC.kw(on))
                     else:
                         dl[hit] = eloss.dedx_restricted(amat, pa[hit], 1e9, **MUC.kw(on)) * ab_len[s][hit]
                     if range_out:   # mean loss from the range table (dE/dx rises along the sheet), same fluctuation
@@ -516,8 +570,8 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
                         # near the end of the range: straggle the range, so few muons leave with a few MeV
                         near = np.flatnonzero(rl > RANGE_NEAR * tin)
                         if len(near):
-                            g = range_rng.standard_normal(len(near))
                             h = np.flatnonzero(hit)[near]
+                            g = _draw(range_rng, k_range, s[h], _normals, h)
                             dl[h] = _range(amat, pa[h], ab_len[s][h], g, on)
                 carried[it[s]] += dl
             p_here = core_tr._p_after(p_base[s], air_energy[s] + carried[it[s]])
@@ -525,11 +579,12 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
             alive[s[dead]] = False
             alive_after[it[s[dead]]] = False
             s, p_here = s[~dead], p_here[~dead]
-            loss[s] = eloss.sample_loss(rng, materials.POLYSTYRENE, p_here, path[s], cut[s], **MUC.kw(on))
+            loss[s] = _draw(rng, k_bar, s, eloss.sample_loss, materials.POLYSTYRENE, p_here, path[s], cut[s],
+                            **MUC.kw(on))
             tkin = np.sqrt(p_here ** 2 + eloss.MMU ** 2) - eloss.MMU
             dk = np.zeros(len(s))
             if range_out:
-                dk = _delta_energy(delta_rng, p_here, path[s], cut[s])
+                dk = _draw(delta_rng, k_delta, s, _delta_energy, p_here, path[s], cut[s])
             stops = loss[s] + dk >= tkin
             sub_stop = np.zeros(len(s), bool)
             if range_out:   # near the end of the range: the bar's loss in sub-steps at the running momentum
@@ -547,9 +602,10 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
                         if not len(go):
                             break
                         pc = np.maximum(core_tr._p_after(p_here[near][go], tot[go]), 1.0)
-                        dl = eloss.sample_loss(sub_rng, materials.POLYSTYRENE, pc, ds[go], cut[q][go], **MUC.kw(on))
+                        dl = _draw(sub_rng, k_sub, q[go], eloss.sample_loss, materials.POLYSTYRENE, pc, ds[go],
+                                   cut[q][go], **MUC.kw(on))
                         kd = dl.copy()
-                        kd += _delta_energy(delta_rng, pc, ds[go], cut[q][go])
+                        kd += _draw(delta_rng, k_delta, q[go], _delta_energy, pc, ds[go], cut[q][go])
                         rest = tkin[near][go] - tot[go]
                         out_ = kd >= rest
                         frac = np.where(out_, rest / np.maximum(kd, 1e-300), 1.0)
