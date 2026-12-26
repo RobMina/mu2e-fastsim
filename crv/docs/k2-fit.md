@@ -30,7 +30,9 @@ docstring has the full model; this page covers how to use it.
   - attenuation and speed move through the forward's base ratios;
   - the T1 reflector is exact in the two-exponential model.
 - **Held directions:** steps never move
-  - parameters without information;
+  - parameters without information (diagonal at most 1e-12 of the largest);
+  - e[c] and o[c] of a channel with rows but no seen row (its charge offset has only an upper bound);
+  - a parameter whose information vanishes during scoring, from that iteration on (listed in `lost_information`);
   - the per-sector sum of the module translations;
   - the `t1_null` weakest eigen-directions of the T1 light block (attenuation, reflector, yield = mean e, threshold),
     with every other parameter profiled.
@@ -77,6 +79,7 @@ python -m crvfastsim.objective.k2_fit fit LINES.npz ROWS.npz COUNTERS out.json -
 - the row geometry columns and the clip fraction;
 - closure on linearised rows in float32 and float64, and their agreement;
 - the gauges and the degenerate T1 combination (and pulls invariant along the flat directions);
+- a never-seen channel is held, and scoring holds a parameter whose information vanishes;
 - `@pytest.mark.slow`: the K7 closure through the forward on the synthetic layer.
 
 ## Track-position marginal (`k2_marginal`, D2 option i)

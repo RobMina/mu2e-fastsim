@@ -270,6 +270,48 @@ def test_gauges_hold_module_sums_and_empty_parameters():
     assert set(rep["sectors"]) == {"EX", "T1"} and rep["sectors"]["EX"]["yield_mean_e"]["sigma"] > 0
 
 
+def test_never_seen_channel_is_held():
+    prob, layout = _problem(seed=31, n_per=150, per_mod=3)
+    xt = _truth(layout, seed=32)
+    data = F.sample(prob, layout, xt, NOM, np.random.default_rng(33))
+    gone = data.ci == 0                             # channel 0: rows but no seen row
+    data = data._replace(seen=np.where(gone, False, data.seen), logq=np.where(gone, np.nan, data.logq),
+                         tobs=np.where(gone, np.nan, data.tobs))
+    np.testing.assert_array_equal(F.unseen_channels(data, layout), [F.P, F.P + layout.nc])
+    res = _fit(data, layout)
+    held = F.held_mask(res["V"], layout.n)
+    assert held[F.P] and held[F.P + layout.nc] and not held[F.P + 1]
+    assert res["converged"] and not res["lost_information"] and np.all(np.isfinite(res["cov"]))
+
+
+def test_scoring_holds_a_parameter_whose_information_vanishes():
+    layout = F.Layout(np.array([7]), np.array([0]))
+    n = layout.n
+    rng = np.random.default_rng(3)
+    B = rng.normal(0, 0.1, (n, n))
+    A = np.eye(n) * 4.0 + B @ B.T
+    a = rng.normal(0, 0.2, n)
+    k = F.GI["EX0.log_speed"]
+    calls = []
+
+    def evaluator(prob, layout, x, nom, dtype=None, prior=None, info=False):
+        d = x - a
+        f, g = 0.5 * d @ A @ d, A @ d
+        if not info:
+            return f, None, None
+        calls.append(1)
+        H = A.copy()
+        if len(calls) > 1:                          # after the first step the parameter's information is gone
+            H[k, :] = H[:, k] = 0.0
+            H[k, k] = 1e-320
+        return f, g, H
+
+    res = F.scoring(None, layout, np.zeros(n), NOM, V=np.zeros((n, 0)), evaluator=evaluator, log=lambda *_: None)
+    assert res["lost_information"] == ["EX0.log_speed"] and res["info_error"] is None
+    assert F.held_mask(res["V"], n)[k] and np.all(np.isfinite(res["cov"]))
+    assert np.all(np.isfinite(res["x"]))
+
+
 def test_t1_degenerate_combination_is_held():
     """T1 rows whose attenuation derivative is one constant c: attenuation and yield are exactly degenerate
     (d atten = 1 with d e = -c leaves every row unchanged). The held direction is that one, and the rest closes."""
@@ -343,7 +385,8 @@ def _diag(res):
                 nonfinite_V=int(np.sum(~np.isfinite(V))), nonfinite_x=int(np.sum(~np.isfinite(res["x"]))),
                 t1_eigenvalues=t1.get("eigenvalues"), n_neg_var=int(np.sum(dg < 0)),
                 n_zero_var=int(np.sum(dg == 0)), held=int(res["V"].shape[1]), eig_H=(float(w.min()), float(w.max())),
-                untested_linear=res.get("untested_linear"), info_error=res.get("info_error")))
+                untested_linear=res.get("untested_linear"), lost_information=res.get("lost_information"),
+                info_error=res.get("info_error")))
 
 
 @pytest.mark.slow

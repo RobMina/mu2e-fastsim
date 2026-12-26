@@ -887,15 +887,41 @@ def _unit(n, i):
     return v
 
 
-def gauge_directions(layout, H):
-    """Unit vectors of parameters without information, and per sector and axis the sum of the translations of the
+NO_INFO_REL = 1e-12          # information below this fraction of the largest diagonal counts as none
+
+
+def no_information(H):
+    """Parameters whose information (diagonal of ``H``) is not above ``NO_INFO_REL`` of the largest."""
+    d = np.diag(H)
+    return ~(d > NO_INFO_REL * max(float(np.max(d, initial=0.0)), 0.0))
+
+
+def unseen_channels(prob, layout):
+    """Indices of e[c] and o[c] of the channels with rows but no seen row: their charge offset has only an upper
+    bound (the scoring step would run it to minus infinity while its information vanishes) and their time offset no
+    information."""
+    view = getattr(prob, "rows", prob)              # the track-offset marginal: every node's rows
+    seen = getattr(view, "seen", None)
+    if seen is None:
+        return np.zeros(0, np.int64)
+    has_seen = np.bincount(view.ci[np.asarray(seen, bool)], minlength=layout.nc) > 0
+    c = np.flatnonzero(~has_seen)
+    return np.r_[P + c, P + layout.nc + c].astype(np.int64)
+
+
+def gauge_directions(layout, H, prob=None):
+    """Unit vectors of parameters without information (:func:`no_information`) and, given ``prob``, of the e[c] and
+    o[c] of channels never seen (:func:`unseen_channels`), and per sector and axis the sum of the translations of the
     modules with information (``k2_forecast.combine``'s gauge)."""
     d = np.diag(H)
-    out = [_unit(layout.n, i) for i in np.flatnonzero(d <= 0)]
+    none = no_information(H)
+    if prob is not None:
+        none[unseen_channels(prob, layout)] = True
+    out = [_unit(layout.n, i) for i in np.flatnonzero(none)]
     for s in K.TOP_SECTORS:
         for dof in K.MODULE_DOF:
             idx = [GI[f"{m}.{dof}"] for m in K.TOP_MODULES if m.startswith(s)]
-            idx = [i for i in idx if d[i] > 0]
+            idx = [i for i in idx if not none[i]]
             if idx:
                 v = np.zeros(layout.n)
                 v[idx] = 1.0
@@ -980,7 +1006,9 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
             evaluator=None):
     """Fisher scoring from ``x0`` with steps orthogonal to ``V``; backtracking on the NLL. Returns dict x, nll,
     H (expected information at x), cov (its constrained inverse), n_iter, decrement, info_error (None, or the
-    message of a non-finite information at an accepted step: scoring stops at the last finite point)."""
+    message of a non-finite information or step: scoring stops at the last finite point), V (``V`` plus the unit
+    vectors of parameters whose information vanished on the way: :func:`no_information`; they are held from that
+    iteration) and lost_information (their names)."""
     evaluate_ = evaluate if evaluator is None else evaluator
     x = np.asarray(x0, float).copy()
     f, g, H = evaluate_(prob, layout, x, nom, dtype=dtype, prior=prior, info=True)
@@ -989,19 +1017,27 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
     dec = np.inf
     it = 0
     info_error = None
+    names = layout.names()
+    lost = []
     for it in range(1, max_iter + 1):
+        new = np.flatnonzero(no_information(H) & ~held_mask(V, layout.n))
+        if len(new):                                # information vanished at this point: hold those parameters too
+            lost += [names[i] for i in new]
+            log(f"# scoring: iteration {it}: {len(new)} parameters lost their information and are held: "
+                f"{', '.join(names[i] for i in new[:8])}")
+            V = _orth([V[:, j] for j in range(V.shape[1])] + [_unit(layout.n, i) for i in new], layout.n)
         Pg = g - V @ (V.T @ g)
         C = constrained_inverse(H, V)
         with np.errstate(invalid="ignore", over="ignore"):
             step = -C @ Pg
         if not np.all(np.isfinite(step)):           # name the source instead of a silent failed line search
             nf = lambda a: int(np.sum(~np.isfinite(a)))                                        # noqa: E731
-            names = layout.names()
             info_error = (f"non-finite scoring step at iteration {it}: non-finite entries H {nf(H)}, V {nf(V)}, "
                           f"gradient {nf(g)} {[names[i] for i in np.flatnonzero(~np.isfinite(g))[:6]]}, "
                           f"constrained inverse {nf(C)}, its diagonal "
                           f"{[names[i] for i in np.flatnonzero(~np.isfinite(np.diag(C)))[:6]]}; "
-                          f"x {[names[i] for i in np.flatnonzero(~np.isfinite(x))[:6]]}")
+                          f"x {[names[i] for i in np.flatnonzero(~np.isfinite(x))[:6]]}; "
+                          f"{_weakest(H, V, names)}")
             log(f"# scoring: {info_error}")
             break
         dec = float(-Pg @ step)
@@ -1024,7 +1060,22 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
             break
         x, f, g, H = x + t * step, f1, g1, H1
         log(f"# scoring {it}: nll {f:.6f}, decrement {dec:.3g}, step {t:g}")
-    return dict(x=x, nll=f, H=H, cov=constrained_inverse(H, V), n_iter=it, decrement=dec, info_error=info_error)
+    return dict(x=x, nll=f, H=H, cov=constrained_inverse(H, V), n_iter=it, decrement=dec, info_error=info_error,
+                V=V, lost_information=lost)
+
+
+def _weakest(H, V, names, k=3, top=5):
+    """Text: the ``k`` smallest eigenvalues of H on the complement of ``V`` (the matrix
+    :func:`constrained_inverse` inverts) and the ``top`` largest loadings of the weakest direction."""
+    if not np.all(np.isfinite(H)) or not np.all(np.isfinite(V)):
+        return "weakest directions: not computable (non-finite H or V)"
+    HV = H @ V
+    A = H - V @ HV.T - HV @ V.T + V @ (V.T @ HV) @ V.T + V @ V.T
+    w, U = np.linalg.eigh(0.5 * (A + A.T))
+    u = U[:, 0]
+    o = np.argsort(-np.abs(u))[:top]
+    return (f"smallest eigenvalues {[float(f'{v:.3g}') for v in w[:k]]} (largest {w[-1]:.3g}), weakest direction "
+            f"{[(names[i], round(float(u[i]), 3)) for i in o]}")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1035,7 +1086,9 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     """Outer loop: ``make_problem(ref)`` -> :class:`Problem` at reference ``ref``; scoring; new reference; until no
     linearised parameter moves by more than ``tol_sigma`` of its error. Returns the scoring result of the last pass
     plus ``V`` (held directions), ``t1`` (report), ``n_outer``, ``converged``, ``shifts`` (largest |move| / sigma
-    per pass), ``untested_linear`` (linearised parameters whose final variance is NaN or negative). It stops, not
+    per pass), ``untested_linear`` (linearised parameters whose final variance is NaN or negative),
+    ``lost_information`` (parameters held during scoring because their information vanished). The held directions
+    start as :func:`gauge_directions` (with the never-seen channels) and the T1 nulls. It stops, not
     converged, when no linearised parameter has an error or scoring met a non-finite information
     (``info_error``). ``evaluator(prob, layout, x, nom, dtype=, prior=, info=)`` (default :func:`evaluate`) and
     ``final_info(prob, layout, x, nom, dtype=, prior=)`` (the information of the covariance at the end; default the
@@ -1044,7 +1097,7 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     ev = evaluate if evaluator is None else evaluator
     x = np.asarray(x0, float).copy()
     V, t1 = None, None
-    shifts = []
+    shifts, lost = [], []
     res = None
     converged = False
     for outer in range(1, max_outer + 1):
@@ -1057,11 +1110,13 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
             _, _, H0 = ev(prob, layout, x, nom, dtype=dtype, prior=prior, info=True)
             if H0 is None:
                 raise ValueError("the start has a non-finite NLL: no information to set the held directions")
-            gauge = gauge_directions(layout, H0)
+            gauge = gauge_directions(layout, H0, prob)
             V0 = _orth(gauge, layout.n)
             nulls, t1 = t1_block(layout, H0, V0, t1_null, prob) if t1_null else ([], None)
             V = _orth(gauge + nulls, layout.n)
         res = scoring(prob, layout, x, nom, V=V, dtype=dtype, prior=prior, max_iter=max_iter, log=log, evaluator=ev)
+        lost += res["lost_information"]
+        V = res["V"]                            # parameters whose information vanished stay held from here on
         var = np.diag(res["cov"])[LINEAR]
         untested = ~np.isfinite(var) | (var < 0)       # zero: held (spanned by V); NaN or negative: no error
         sig = np.sqrt(np.where(untested, 0.0, var))
@@ -1095,8 +1150,8 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
             f"{', '.join(neg[:8])}")
     vl = np.diag(res["cov"])[LINEAR]
     untested = [names[i] for i in np.arange(layout.n)[LINEAR][~np.isfinite(vl) | (vl < 0)]]
-    return dict(res, V=V, W=W, negative_variance=neg, untested_linear=untested, t1=t1, n_outer=outer,
-                converged=converged, shifts=shifts,
+    return dict(res, V=V, W=W, negative_variance=neg, untested_linear=untested, lost_information=lost, t1=t1,
+                n_outer=outer, converged=converged, shifts=shifts,
                 n_rows=int(len(getattr(prob, "rows", prob).q)),
                 ref={k: np.asarray(v).tolist() for k, v in asdict(ref).items()})
 
