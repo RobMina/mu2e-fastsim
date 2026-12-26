@@ -6,6 +6,10 @@ stock Offline configuration, so every stage of the fast chain (transport, tier 1
 Sources (Offline v13_39_00):
   extracted_v04  crv_counters_extracted_v04, CRVResponse epilog_extracted_v05 (Production digitize/Extracted.fcl),
                  CRVReco epilog_extracted_v04 (data operating point), offspill window 0..100 us.
+  extracted_v06  extracted_v04 in the v06 world (Offline v13_52_00 geom_common_extracted_v06, which includes v04 and
+                 does not override the CRV: the same counters file, bars, response, cuts and window). Only the GDML
+                 world differs: the detector train (tracker, calorimeter, MBS) at its combined-run position, the
+                 tracker 1236 mm upstream. EXTRACTED lists both; every stage treats them alike except for the world.
   run1a_v01      crv_counters_run1a_v01 (T1 17 + T2 3 modules on the hatch blocks), CRVResponse/CRVReco
                  epilog_run1a_v01 (Production digitize/epilog.fcl), on-spill digitisation window 200..1500 ns.
   run1b_v01      Run 1A's CRV (geom_run1_b_v01 includes geom_run1_a and does not override the CRV); own world (relocated
@@ -16,7 +20,10 @@ Sources (Offline v13_39_00):
   run2_v09_mdc2025bj
                  crv_counters_v09 under the Offline v13_52_00 model (SimJob MDC2025bj, Production JobConfig/common/
                  MDC2020.fcl): CRVResponse / CRVReco epilog_MDC2020_v01; the deadtime chain's default on recorded steps.
-Tier 1b: the library was built on extracted v04 G4 (EX/T1/T2/taggers). Other configurations map every sector to the
+Tier 1b: the library was built on extracted v04 G4 (EX/T1/T2/taggers); extracted_v06 has the same bars, so it takes
+the same library. The library's non-muon showers keep the library's bar indices (absolute extracted bar positions): they
+do not follow a CRV module moved away from the counters file (crvfastsim.align, the fastsim geometry scan F1/F2), which
+bounds what a moved-geometry run can say about shower-dominated observables. Other configurations map every sector to the
 library group of the same counter kind (lib_group); the non-muon showers keep absolute extracted bar positions, so they
 are off outside extracted_v04 (showers=False; ~15 % of the CRV visible energy, mostly events of their own).
 """
@@ -281,8 +288,20 @@ RUN2_V09_MDC2025BJ = dataclasses.replace(
     sectors={n: PH.SectorConfig(t, r, float(_R2V09_BJ_YIELDS[n])) for n, (t, r, _) in _R2V09.items()},
     photon_yield_scale=0.84, sipm_pixel_id=None, offline_model="v13_52_00")
 
-REGISTRY = {rc.name: rc for rc in (EXTRACTED_V04, RUN1A_V01, RUN1B_V01, RUN2_V10, RUN2_V09, RUN2_V09_MDC2025BJ)}
+EXTRACTED_V06 = dataclasses.replace(
+    EXTRACTED_V04, name="extracted_v06", gdml=f"{GEOM_DIR}/mu2e_extracted_v06.gdml",
+    geom_text="Offline/Mu2eG4/geom/geom_common_extracted_v06.txt")
+
+REGISTRY = {rc.name: rc for rc in (EXTRACTED_V04, EXTRACTED_V06, RUN1A_V01, RUN1B_V01, RUN2_V10, RUN2_V09,
+                                   RUN2_V09_MDC2025BJ)}
 DEFAULT = "extracted_v04"
+EXTRACTED = ("extracted_v04", "extracted_v06")   # the extracted (KPP) configurations: one CRV, worlds differ
+
+
+def is_extracted(rc):
+    """True for an extracted configuration (a RunConfig, its name, or None = the default)."""
+    name = DEFAULT if rc is None else getattr(rc, "name", rc)
+    return name in EXTRACTED
 
 
 def get(name=None, window=None):

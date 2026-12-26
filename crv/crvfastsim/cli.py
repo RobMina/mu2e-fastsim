@@ -159,7 +159,7 @@ def build_parser():
                             help="run configurations with below_world: read the below-plane material inside the CRV box "
                                  "grown by MM (default: the configuration's below_margin)")
             sp.add_argument("--run-config", default=None, help="named CRV run configuration (crvfastsim.runconfig: "
-                            "extracted_v04 default, run1a_v01, run1b_v01, run2_v10): counters, GDML, response, cuts, window")
+                            "extracted_v04 default, extracted_v06, run1a_v01, run1b_v01, run2_v10): counters, GDML, response, cuts, window")
             sp.add_argument("--window", default=None, help="digitisation window override: offspill, onspill")
             sp.add_argument("--jax", action="store_true", help="JAX twins for photons, SiPM charges, waveforms")
             sp.add_argument("--max-events", type=int, default=None, help="first N generated events per file")

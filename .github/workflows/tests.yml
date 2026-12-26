@@ -273,6 +273,7 @@ jobs:
         run: |
           bash core/ci/offline_data.sh "$RUNNER_TEMP/offline_data"
           echo "MU2E_SEARCH_PATH=$RUNNER_TEMP/offline_data" >> "$GITHUB_ENV"
+          echo "CRVFS_OFFLINE_CACHE=$RUNNER_TEMP/offline_data/cache" >> "$GITHUB_ENV"
       - name: pytest
         if: steps.tier.outputs.run == 'true'
         timeout-minutes: ${{ github.event_name == 'pull_request' && 45 || 85 }}
@@ -440,6 +441,7 @@ jobs:
         run: |
           bash core/ci/offline_data.sh "$RUNNER_TEMP/offline_data"
           echo "MU2E_SEARCH_PATH=$RUNNER_TEMP/offline_data" >> "$GITHUB_ENV"
+          echo "CRVFS_OFFLINE_CACHE=$RUNNER_TEMP/offline_data/cache" >> "$GITHUB_ENV"
       - name: pytest
         if: steps.tier.outputs.run == 'true'
         run: |

@@ -12,9 +12,17 @@ radius): `radius` is that inner radius, read from the wall solid; half lengths c
 (T-V0, 2026-10-16: every G4 primary-muon step enters and leaves at 2.5085 mm.) Rotations use mu2efastsim.world._rot (the convention validated by the CRV V0 check).
 
 Frames: the GDML world frame is the Mu2e frame for this world (CRV V0: Mu2e origin at (0,0,0)). StrawGasStep and
-StepPointMC positions are in the DETECTOR frame (Mu2eG4 StrawSD subtracts the DetectorSystem origin, which for the
-extracted geometry is (-mu2e.solenoidOffset, 0, mu2e.detectorSystemZ0) = (-3904, 0, 24171) mm). `to_detector` /
-`to_mu2e` convert; the fast sim transports in the Mu2e frame (CRY primaries) and writes steps in the detector frame.
+StepPointMC positions are in the DETECTOR frame (Mu2eG4 StrawSD subtracts the DetectorSystem origin
+(-mu2e.solenoidOffset, 0, mu2e.detectorSystemZ0) of the Offline geometry file: (-3904, 0, 24171) mm for extracted v04,
+(-3904, 0, 22935) mm for extracted v06, where only the detector train moves, by -1236 mm in z). `to_detector` / `to_mu2e`
+convert; the fast sim transports in the Mu2e frame (CRY primaries) and writes steps in the detector frame of its own
+geometry (`StrawGeometry.origin`).
+
+Geometries (GEOMETRIES, `select`): each named extracted geometry pins its GDML export, the Offline geometry file it was
+made from and the detector origin read from that file (`detector_origin`; tests check the pin against the file). The
+simulation geometry (GDML world, straws, origin of the written steps) and the reconstruction geometry (the Offline
+geometry file of the digitisation and reco jobs, the digitiser straw table) are separate choices (T5, fastsim geometry
+scan F1/F2): `select(sim)` and `select(reco)`.
 
 Alignment: `apply_alignment` moves the nominal straws with tracker, plane and panel rigid transforms in the
 AlignedTrackerMaker composition (aligned = T_trk * (plane_to_DS * T_plane) * (panel_to_plane * T_panel)), so sim and
@@ -31,9 +39,61 @@ import numpy as np
 from mu2efastsim.world import _rot, _strip
 
 NPLANES, NPANELS, NSTRAWS = 36, 6, 96
-# DetectorSystem origin in the Mu2e frame, extracted geometry (geom_run1_a_stickman.txt solenoidOffset 3904;
-# geom_common_extracted_v04.txt detectorSystemZ0 24171)
+# DetectorSystem origin in the Mu2e frame, extracted v04 geometry (geom_run1_a_stickman.txt solenoidOffset 3904;
+# geom_common_extracted_v04.txt detectorSystemZ0 24171): the default of every function that takes an origin
 DETECTOR_ORIGIN_EXTRACTED = np.array([-3904.0, 0.0, 24171.0])
+
+
+@dataclass(frozen=True)
+class ExtractedGeometry:
+    """One extracted geometry: GDML export (under $M2FS_DATA), the Offline geometry file it was dumped from, the
+    DetectorSystem origin of that file (Mu2e frame, mm) and the Offline file that dumps the GDML."""
+    name: str
+    gdml: str
+    geom_text: str
+    origin: tuple
+    gdmldump: str
+
+    @property
+    def origin_array(self):
+        return np.array(self.origin, float)
+
+
+GEOMETRIES = {g.name: g for g in (
+    ExtractedGeometry("extracted_v04", "crv_fastsim/geometry/mu2e_extracted_v04.gdml",
+                      "Offline/Mu2eG4/geom/geom_common_extracted_v04.txt", (-3904.0, 0.0, 24171.0),
+                      "Offline/Mu2eG4/fcl/gdmldump_extracted.fcl (v04 pinned, crv/geometry/fcl/dump_geometry.fcl)"),
+    # v06: the KPP setup of v04 with the detector train at its combined-run position: tracker (and the
+    # DetectorSystem) -1236 mm in z, calorimeter and MBS moved, fake DS3 volume extended; CRV unchanged
+    ExtractedGeometry("extracted_v06", "crv_fastsim/geometry/mu2e_extracted_v06.gdml",
+                      "Offline/Mu2eG4/geom/geom_common_extracted_v06.txt", (-3904.0, 0.0, 22935.0),
+                      "Offline/Mu2eG4/fcl/gdmldump_extracted_v06.fcl"),
+)}
+DEFAULT_GEOMETRY = "extracted_v04"
+
+
+def select(name=None) -> ExtractedGeometry:
+    """Named extracted geometry (None = DEFAULT_GEOMETRY)."""
+    try:
+        return GEOMETRIES[name or DEFAULT_GEOMETRY]
+    except KeyError:
+        raise ValueError(f"unknown geometry {name!r}; one of {sorted(GEOMETRIES)}") from None
+
+
+def detector_origin(config) -> np.ndarray:
+    """DetectorSystem origin in the Mu2e frame from an Offline geometry (SimpleConfig parameters, #includes resolved):
+    (-mu2e.solenoidOffset, 0, mu2e.detectorSystemZ0), as GeometryService's DetectorSystemMaker builds it."""
+    return np.array([-float(config["mu2e.solenoidOffset"]), 0.0, float(config["mu2e.detectorSystemZ0"])])
+
+
+def geometry_for_gdml(path):
+    """The registered geometry whose GDML export has this file name, or None."""
+    import os
+    base = os.path.basename(str(path))
+    for g in GEOMETRIES.values():
+        if os.path.basename(g.gdml) == base:
+            return g
+    return None
 
 
 def to_detector(x, origin=DETECTOR_ORIGIN_EXTRACTED):
@@ -70,6 +130,18 @@ class StrawGeometry:
     metal_t: float = 0.0     # thickness of the wall's outer metal layer (Al6061), inside wall_rmax
     wire_r: float = 0.0      # sense wire outer radius (W core + Au plating); 0 = no wire
     wire_plate_t: float = 0.0  # Au plating thickness, inside wire_r
+    origin: np.ndarray = None  # DetectorSystem origin (Mu2e frame) of this geometry; None = DETECTOR_ORIGIN_EXTRACTED
+
+    def __post_init__(self):
+        self.origin = (DETECTOR_ORIGIN_EXTRACTED.copy() if self.origin is None else np.asarray(self.origin, float))
+        if self.origin.shape != (3,) or not np.isfinite(self.origin).all():
+            raise ValueError("origin must be three finite Mu2e-frame coordinates")
+
+    @property
+    def tracker_centre(self):
+        """Mean of the 36 plane-envelope centres (Mu2e frame): the tracker centre of the GDML, at the detector origin
+        in the extracted geometries (tracker.z0 = mu2e.detectorSystemZ0); T-V0 checks it against `origin`."""
+        return self.plane_t.mean(axis=0)
 
     @property
     def nstraws(self):
@@ -92,7 +164,14 @@ def _placement(pv):
     return _rot(pv.find("rotation")), pos
 
 
-def from_gdml(path: str) -> StrawGeometry:
+def from_gdml(path: str, origin=None) -> StrawGeometry:
+    """Straws of a GDML world export. origin: the DetectorSystem origin (Mu2e frame) of its geometry, or a registered
+    geometry name; None = the registered geometry of this file name (GEOMETRIES), else DETECTOR_ORIGIN_EXTRACTED."""
+    if origin is None:
+        reg = geometry_for_gdml(path)
+        origin = reg.origin if reg is not None else None
+    elif isinstance(origin, str):
+        origin = select(origin).origin
     root = ET.parse(path).getroot()
     vols = {v.get("name"): v for v in root.find("structure").findall("volume")}
     solids = {s.get("name"): s for s in root.find("solids")}
@@ -179,7 +258,8 @@ def from_gdml(path: str) -> StrawGeometry:
                          mid=mid, dir=dirs / np.linalg.norm(dirs, axis=1)[:, None],
                          halflen=np.tile(sl_h, NPLANES * NPANELS), radius=radius,
                          panel_R=panel_R, panel_t=panel_t, plane_R=plane_R, plane_t=plane_t,
-                         wall_rmax=wall_rmax, metal_t=metal_t, wire_r=wire_r, wire_plate_t=wire_plate_t)
+                         wall_rmax=wall_rmax, metal_t=metal_t, wire_r=wire_r, wire_plate_t=wire_plate_t,
+                         origin=origin)
 
 
 def rotation_xyz(rx, ry, rz):

@@ -1,0 +1,10 @@
+// Stock extracted v06 geometry (the v04 KPP setup with the detector train at its combined-run position; the CRV is
+// v04's), plus CRV bar-placement printout; world margins as geom_dump_extracted_v04.txt.
+#include "Offline/Mu2eG4/geom/geom_common_extracted_v06.txt"
+
+double world.minimalMargin.xmin = 500000;
+double world.minimalMargin.xmax = 500000;
+double world.minimalMargin.zmin = 500000;
+double world.minimalMargin.zmax = 500000;
+
+int crs.verbosityLevel = 5;

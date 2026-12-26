@@ -1,8 +1,9 @@
 #!/bin/bash
 # GDML world export + bar printout for each named run configuration, serially on one GPVM (geometry/README.md).
-# usage: dump_all.sh [config ...]   (default run1a_v01 run2_v10; Run 1B uses the Run 1A world); outputs in $CRVFS_DATA/geometry
+# usage: [SIMJOB=MDC2025bb] dump_all.sh [config ...]   (default run1a_v01 run2_v10; Run 1B uses the Run 1A world;
+# extracted_v06 needs SIMJOB=MDC2025bb or later); outputs in $CRVFS_DATA/geometry
 source /cvmfs/mu2e.opensciencegrid.org/setupmu2e-art.sh >/dev/null 2>&1 || true
-muse setup SimJob MDC2025ay >/dev/null 2>&1 || true
+muse setup SimJob "${SIMJOB:-MDC2025ay}" >/dev/null 2>&1 || true
 set -u
 G=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); O=${CRVFS_DATA:?source site.env}/geometry
 cd "$O" && export FHICL_FILE_PATH=$G/fcl:$FHICL_FILE_PATH MU2E_SEARCH_PATH=$G/fcl:$MU2E_SEARCH_PATH

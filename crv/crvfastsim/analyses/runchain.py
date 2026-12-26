@@ -81,14 +81,15 @@ def _resolve(library, calib, deviation, gdml, jax, counters, run_config, window,
     check_conditions(rc, calib)
     if counters:
         rc = dataclasses.replace(rc, counters=counters)
-    cfg = rc.chain_config(jax=bool(jax)) if rc.name != runconfig.DEFAULT or window else chain.ChainConfig(jax=bool(jax))
+    cfg = (rc.chain_config(jax=bool(jax)) if not runconfig.is_extracted(rc) or window
+           else chain.ChainConfig(jax=bool(jax)))
     if fused_response:
         cfg = dataclasses.replace(cfg, fused_response=True)
     if resident_default(resident_response, jax, fused_response):
         cfg = dataclasses.replace(cfg, resident_response=True)
     if device_refit:
         cfg = dataclasses.replace(cfg, device_refit=True)
-    gdml_path = gdml or (rc.gdml_path() if rc.name != runconfig.DEFAULT else default_gdml())
+    gdml_path = gdml or (default_gdml() if rc.name == runconfig.DEFAULT else rc.gdml_path())
     try:
         spec = tier1b_assets.resolve(tier1b_set, library, tier1b_dir, rc.name)
     except ValueError as e:
@@ -189,7 +190,7 @@ def _load_setup(rc, cfg, gdml_path, explicit_gdml, spec, calib, deviation, jax, 
                          "--calib nominal is only for configurations without stock conditions (it treats every "
                          "channel as live)")
     cond = readout.apply(cond, geom, ccfg)   # physically absent SiPMs make no charges (Offline hasCMB)
-    tagger = rc.tagger_bar(geom) if rc.name != runconfig.DEFAULT else None
+    tagger = rc.tagger_bar(geom) if not runconfig.is_extracted(rc) else None
     bar_cut = rc.bar_cut(geom)
     timers = {"geometry_conditions_config_s": time.perf_counter() - geometry_start}
     a = time.perf_counter()
@@ -206,7 +207,7 @@ def _load_setup(rc, cfg, gdml_path, explicit_gdml, spec, calib, deviation, jax, 
         tabs = {k: photons_jax.DeviceTable(v) for k, v in tabs.items()}
     pmap = rc.photon_map()
     timers["setup_s"] = time.perf_counter() - a
-    stype_name = runconfig.sector_type_names(geom, ccfg) if rc.name != runconfig.DEFAULT else SECTOR_TYPES
+    stype_name = runconfig.sector_type_names(geom, ccfg) if not runconfig.is_extracted(rc) else SECTOR_TYPES
     return dict(rc=rc, cfg=cfg, geom=geom, ccfg=ccfg, cond=cond, tagger=tagger, bar_cut=bar_cut,
                 world=world, ab=ab, below=below, lib=lib, tabs=tabs, pmap=pmap, stype_name=stype_name,
                 conditions_metadata=conditions_metadata), timers
@@ -320,7 +321,7 @@ def resolve_backends(jax, transport_backend, tier1b_backend, rc, spec, below, kw
     """Backends of transport and tier 1b. "auto" (the runchain CLI default) is the device backend when the chain runs
     on JAX (--jax) and the device twin covers the configuration: the extracted run configuration with the straight-line
     world (no below-plane material or MSC), a strict asset set for tier 1b and no prefetch; NumPy otherwise."""
-    device = bool(jax) and rc.name == runconfig.DEFAULT
+    device = bool(jax) and runconfig.is_extracted(rc)
     if transport_backend == "auto":
         transport_backend = "jax" if device and below is None and not kw.get("below_msc") else "numpy"
     if tier1b_backend == "auto":
@@ -373,8 +374,8 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
             raise ValueError("native gen-seed must be uint64")
         if max_events or prepared is not None or benchmark is not None or kw.get("prefetch") or compare:
             raise ValueError("native generation does not support max-events/prepared/benchmark/prefetch/paired compare")
-        if run_config not in (None, "extracted_v04"):
-            raise ValueError("native CRY is currently configured only for extracted_v04")
+        if not runconfig.is_extracted(run_config):
+            raise ValueError("native CRY is currently configured only for the extracted configurations")
     elif gen_events is not None or gen_seed is not None:
         raise ValueError("gen-events/gen-seed require --gen native")
     if save_gen and not native:
@@ -436,7 +437,7 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
         raise ValueError(f"unknown tier1b backend {tier1b_backend!r}")
     if tier1b_backend == "jax":
         from ..tier1b_jax import DeviceRandom, DeviceTier1b
-        if spec.name not in DEVICE_TIER1B_SETS or rc.name != runconfig.DEFAULT:
+        if spec.name not in DEVICE_TIER1B_SETS or not runconfig.is_extracted(rc):
             raise ValueError("device tier1b supports the extracted strict_v5 set only")
         if kw.get("prefetch"):
             raise ValueError("device tier1b prefetch is not certified")

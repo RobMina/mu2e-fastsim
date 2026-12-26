@@ -1,6 +1,8 @@
 """v0check -- T-V0 straw geometry from the GDML against the Geant4 reference steps (no extra G4 job).
 
-Reference step positions are in the detector frame and are moved to the Mu2e frame (geometry.to_mu2e) first.
+Reference step positions are in the detector frame and are moved to the Mu2e frame (geometry.to_mu2e, with the
+GDML's geometry origin) first; the GDML tracker centre must lie at that origin (a v06 GDML read with the v04 origin, or
+the reverse, stops here).
 Every G4 StrawGasStep of the reference was produced inside the gas volume of its StrawId. For each step this checks,
 with the straws built by geometry.from_gdml: the entry and exit points lie within the straw radius of the straw axis
 and within its half length, and (for primary-muon steps, which are straight) both lie on the cylinder surface. A wrong
@@ -19,6 +21,9 @@ def _axis_dist(geom, js, x):
     return np.linalg.norm(w - wa[:, None] * a, axis=1), np.abs(wa)
 
 
+CENTRE_TOL_MM = 618.0   # half the extracted v04 -> v06 tracker shift (1236 mm)
+
+
 def run(inputs, outdir, gdml=None, **kw):
     from trkfastsim.sim.run import default_gdml
     g = geometry.from_gdml(gdml or default_gdml())
@@ -28,16 +33,20 @@ def run(inputs, outdir, gdml=None, **kw):
     js = (s.upanel.to_numpy() * geometry.NSTRAWS + s.straw.to_numpy()).astype(np.int64)
     if not np.array_equal(g.sid[js], s.sid.to_numpy()):
         raise SystemExit("StrawId <-> straw index mapping disagrees with the reference sid column")
-    out = {"straws": int(g.nstraws), "radius_mm": g.radius, "steps": int(len(s))}
+    off = g.tracker_centre - g.origin   # a GDML read with another geometry's origin is off by >= the v04/v06 shift
+    if np.abs(off).max() > CENTRE_TOL_MM:
+        raise SystemExit(f"GDML tracker centre is {off.tolist()} mm from the origin {g.origin.tolist()}: GDML/geometry mismatch")
+    out = {"straws": int(g.nstraws), "radius_mm": g.radius, "steps": int(len(s)), "origin_mm": g.origin.tolist(),
+           "tracker_centre_minus_origin_mm": off.tolist()}
     for end in ("0", "1"):
-        x = geometry.to_mu2e(s[[f"x{end}", f"y{end}", f"z{end}"]].to_numpy())
+        x = geometry.to_mu2e(s[[f"x{end}", f"y{end}", f"z{end}"]].to_numpy(), g.origin)
         r, z = _axis_dist(g, js, x)
         out[f"end{end}"] = {"r_max_mm": float(r.max()), "r_over_radius_p999": float(np.quantile(r, 0.999) / g.radius),
                             "frac_r_gt_radius_plus_1um": float((r > g.radius + 1e-3).mean()),
                             "frac_beyond_halflen_plus_1um": float((z > g.halflen[js] + 1e-3).mean())}
     mu = (s.ismcprim == 1) & (s.pdg.abs() == 13) & (s["shape"] == 0)
-    r0, _ = _axis_dist(g, js[mu], geometry.to_mu2e(s.loc[mu, ["x0", "y0", "z0"]].to_numpy()))
-    r1, _ = _axis_dist(g, js[mu], geometry.to_mu2e(s.loc[mu, ["x1", "y1", "z1"]].to_numpy()))
+    r0, _ = _axis_dist(g, js[mu], geometry.to_mu2e(s.loc[mu, ["x0", "y0", "z0"]].to_numpy(), g.origin))
+    r1, _ = _axis_dist(g, js[mu], geometry.to_mu2e(s.loc[mu, ["x1", "y1", "z1"]].to_numpy(), g.origin))
     out["primary_muon_surface"] = {"steps": int(mu.sum()),
                                    "entry_r_minus_radius_um_p01_p50_p99": (1e3 * np.quantile(r0 - g.radius, [0.01, 0.5, 0.99])).tolist(),
                                    "exit_r_minus_radius_um_p01_p50_p99": (1e3 * np.quantile(r1 - g.radius, [0.01, 0.5, 0.99])).tolist()}

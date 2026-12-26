@@ -33,8 +33,8 @@ def _features(s, geom):
     p = np.linalg.norm(u, axis=1)
     u = u / np.maximum(p, 1e-12)[:, None]
     c = np.abs(np.einsum("ij,ij->i", u, geom.dir[js]))
-    a = geometry.to_mu2e(s[["x0", "y0", "z0"]].to_numpy(float))
-    b = geometry.to_mu2e(s[["x1", "y1", "z1"]].to_numpy(float))
+    a = geometry.to_mu2e(s[["x0", "y0", "z0"]].to_numpy(float), geom.origin)
+    b = geometry.to_mu2e(s[["x1", "y1", "z1"]].to_numpy(float), geom.origin)
     w = 0.5 * (a + b) - geom.mid[js]
     imp = np.linalg.norm(w - np.einsum("ij,ij->i", w, geom.dir[js])[:, None] * geom.dir[js], axis=1)
     return c, imp, p

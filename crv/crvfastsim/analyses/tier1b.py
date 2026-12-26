@@ -26,8 +26,8 @@ DEFAULT_COUNTERS = "Offline/Mu2eG4/geom/crv_counters_extracted_v04.txt"
 
 
 def named(run_config):
-    """True for a named run configuration (not the extracted default): per-primary library identity."""
-    return bool(run_config) and run_config != tier1b_assets.EXTRACTED
+    """True for a named run configuration (not an extracted one, v04 or v06: same bars): per-primary library identity."""
+    return bool(run_config) and run_config not in tier1b_assets.EXTRACTED_CONFIGS
 
 
 def _geom(counters, run_config=None):

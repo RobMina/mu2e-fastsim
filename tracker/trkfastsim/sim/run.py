@@ -4,7 +4,12 @@ Input: gen tables of the G4 reference (`gen` + `subruns` trees: crvfastsim's gen
 tracker dumper's gen_tables.*.root). Output: fasttrk.<input>.root with the sgsteps/particles/gen/subruns trees in the
 StrawGasStepTableDumper layout, same (run, subrun, event) keys, so `v1compare FAST --compare G4` matches events.
 
-    steps gen.001400_00000001.root [...] --gdml mu2e_extracted_v04.gdml --outdir DIR [--seed N] [--stage C|A]
+    steps gen.001400_00000001.root [...] [--geometry extracted_v04|extracted_v06 | --gdml mu2e_extracted_v04.gdml]
+          --outdir DIR [--seed N] [--stage C|A]
+
+The simulation geometry (--geometry, default extracted_v04; trkfastsim.geometry.GEOMETRIES) is the GDML world and the
+DetectorSystem origin the steps are written in. The reconstruction geometry is the Offline geometry file of the stock
+digitisation and reco jobs that read the tables, chosen there (art/TrkFastSim/fcl/geom_reco_*.fcl), independently.
 
 --stage C (default): GDML world material and multiple scattering down to the tracker, with per-band |p| in the
 Highland scattering (--no-sliced-msc: one |p| for the column); A: straight from the generated vertex.
@@ -25,14 +30,27 @@ from mu2efastsim import tables as core_tables
 from trkfastsim import geometry, tables
 from trkfastsim.sim import library as lib_mod, steps as st, surfaces
 
-GDML_NAME = "crv_fastsim/geometry/mu2e_extracted_v04.gdml"   # under $M2FS_DATA (crv/geometry/README.md)
+GDML_NAME = geometry.select().gdml   # under $M2FS_DATA (crv/geometry/README.md); the default geometry's
 
 
-def default_gdml():
+def default_gdml(geometry_name=None):
+    """GDML export of a registered geometry (default extracted_v04) under $M2FS_DATA."""
     data = os.environ.get("M2FS_DATA")
     if not data:
         raise SystemExit("pass --gdml or set M2FS_DATA (source site.env)")
-    return os.path.join(data, GDML_NAME)
+    return os.path.join(data, geometry.select(geometry_name).gdml)
+
+
+def resolve_gdml(gdml=None, geometry_name=None):
+    """The GDML of a (--gdml, --geometry) pair: --gdml as given (its file name must be the geometry's export when both
+    are given, since the origin follows the file name), else the geometry's export under $M2FS_DATA."""
+    if gdml is None:
+        return default_gdml(geometry_name)
+    if geometry_name is not None:
+        reg = geometry.geometry_for_gdml(gdml)
+        if reg is None or reg.name != geometry.select(geometry_name).name:
+            raise SystemExit(f"--gdml {gdml} is not the {geometry_name} export ({os.path.basename(geometry.select(geometry_name).gdml)})")
+    return gdml
 
 
 def run(inputs, outdir, seed=1, gdml=None, stage="C", library=None, no_offaxis=False, offaxis_plane_bin=6, library_drop_muons=False, offaxis_plane_sign=False, offaxis_shift_from_muon=False, instraw_fine_length=False, tag="",

@@ -112,7 +112,7 @@ def _g4_counts(paths, pm):
     return out
 
 
-def envelope_from(ss, pm, ev):
+def envelope_from(ss, pm, ev, origin=geometry.DETECTOR_ORIGIN_EXTRACTED):
     """First (in time) primary-muon SurfaceStep on the tracker envelope per event: (iev, origin Mu2e frame, unit
     direction, |p|, sid). ss: surfsteps (detector frame), pm: primary (KEY + sp), ev: events (KEY + iev)."""
     s = ss[ss.surf.isin(ENVELOPE_SIDS)].merge(pm, on=KEY + ["sp"]).merge(ev[KEY + ["iev"]], on=KEY)
@@ -120,7 +120,7 @@ def envelope_from(ss, pm, ev):
     mid = 0.5 * (s[["x0", "y0", "z0"]].to_numpy(float) + s[["x1", "y1", "z1"]].to_numpy(float))
     pv = s[["px", "py", "pz"]].to_numpy(float)
     p = np.linalg.norm(pv, axis=1)
-    return s.iev.to_numpy(), geometry.to_mu2e(mid), pv / np.maximum(p, 1e-12)[:, None], p, s.surf.to_numpy()
+    return s.iev.to_numpy(), geometry.to_mu2e(mid, origin), pv / np.maximum(p, 1e-12)[:, None], p, s.surf.to_numpy()
 
 
 def chord_seeds(g4_paths, ev, y_pl):
@@ -134,7 +134,7 @@ def chord_seeds(g4_paths, ev, y_pl):
     return seg["iev"][jl], o, u, _p_of_ke(seg["kb"][jl])
 
 
-def _g4_first_dir(g4_paths, pm, ev):
+def _g4_first_dir(g4_paths, pm, ev, origin=geometry.DETECTOR_ORIGIN_EXTRACTED):
     """Unit momentum [n_ev, 3] and entry point (Mu2e frame) [n_ev, 3] of each event's first (in time) primary-muon
     StrawGasStep (NaN where none)."""
     s = T.read_many(g4_paths, "sgsteps").merge(pm, on=KEY + ["sp"]).merge(ev[KEY + ["iev"]], on=KEY)
@@ -143,7 +143,7 @@ def _g4_first_dir(g4_paths, pm, ev):
     pos = np.full((len(ev), 3), np.nan)
     v = f[["px", "py", "pz"]].to_numpy(float)
     out[f.iev.to_numpy()] = v / np.linalg.norm(v, axis=1)[:, None]
-    pos[f.iev.to_numpy()] = geometry.to_mu2e(f[["x0", "y0", "z0"]].to_numpy(float))
+    pos[f.iev.to_numpy()] = geometry.to_mu2e(f[["x0", "y0", "z0"]].to_numpy(float), origin)
     return out, pos
 
 
@@ -306,14 +306,14 @@ def run(inputs, outdir, crv=None, gdml=None, seed=1, kink_sup_xx0=st.KINK_SUP_XX
     ev["g4_any_pass"] = ev.g4_any_pass.fillna(False).astype(bool)
     ev["ngood_g4_any"] = ev.ngood_g4_any.fillna(0).astype(int)
     ev = ev.sort_values("iev").reset_index(drop=True)
-    v_g4, x_g4 = _g4_first_dir(g4_paths, pm, ev)
+    v_g4, x_g4 = _g4_first_dir(g4_paths, pm, ev, geom.origin)
     g4_stop = _g4_end(g4_paths, pm, ev, geom)
     filt = {"events": int(len(ev)), "trk": int(ev.g4_pass.sum()), "crv": int(ev.crv_pass.sum()),
             "trk_and_crv": int((ev.g4_pass & ev.crv_pass).sum()), "neither": int((~ev.g4_pass & ~ev.crv_pass).sum()),
             "trk_any": int(ev.g4_any_pass.sum()), "trk_any_and_crv": int((ev.g4_any_pass & ev.crv_pass).sum()),
             "neither_any": int((~ev.g4_any_pass & ~ev.crv_pass).sum())}
     ec, oc, uc, pc = chord_seeds(g4_paths, ev, y_pl)
-    ee, oe, ue, pe, sid = envelope_from(T.read_many(g4_paths, "surfsteps"), pm, ev)
+    ee, oe, ue, pe, sid = envelope_from(T.read_many(g4_paths, "surfsteps"), pm, ev, geom.origin)
     down = uc[:, 1] < 0
     variants = {"top": (ec[down], oc[down], uc[down], pc[down], "top"),
                 "plane": (ec[down], oc[down], uc[down], pc[down], "as_is"),
