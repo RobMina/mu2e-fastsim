@@ -109,8 +109,12 @@ def test_physical_outputs_match_staged_digis(wide, helpers, onspill):
     expected = reference.digitize(st, 3, c, jax.random.key(3),
                                   event_timing={"pbtime": times["mc_pbtime"], "event_length": times["event_length"]})
     assert len(got["sid"]) > 0
+    from trkfastsim import devfloat as df
     for name in expected:
-        np.testing.assert_allclose(got[name], expected[name], rtol=0, atol=1e-6, err_msg=name)
+        # float32 tracker mode: analog times agree to float32 rounding of the per-straw relative time
+        # (test_mixing_device_tracker_float32.ANALOG_NS); digitised integers match in both modes
+        atol = 1e-5 if df.SINGLE and name == "t_analog" else 1e-6
+        np.testing.assert_allclose(got[name], expected[name], rtol=0, atol=atol, err_msg=name)
 
 
 def test_cluster_compaction_and_electron_expansion_exact(cond, helpers):
