@@ -37,6 +37,3 @@ test = ["pytest"]
 
 [tool.setuptools.packages.find]
 include = ["mu2efastsim*"]
-
-[tool.setuptools.package-data]
-mu2efastsim = ["data/*.npz", "data/*.json"]

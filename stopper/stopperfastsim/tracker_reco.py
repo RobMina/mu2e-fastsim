@@ -98,10 +98,11 @@ def outside_window(steps, dc):
     return (t < w0) | (t > w1)
 
 
-def reconstruct(steps, keys, dc, rc, drift, rng, backend="numpy", compact=True):
+def reconstruct(steps, keys, dc, rc, drift, rng, backend="numpy", compact=True, stages=None):
     """Digitise the steps of the events `keys` and reconstruct lines. Returns (track table of from_f2_digis, digis in
     hitreco.read_digis layout, digitiser stats); (None, None, stats) when there are no events. steps:
-    fieldsteps.transport rows (fastdigi.STEP_COLS present)."""
+    fieldsteps.transport rows (fastdigi.STEP_COLS present). `stages`: dict that receives from_f2_digis's intermediate
+    products (straw hits, time clusters, seeds, fits) and timings."""
     from trkfastsim.digi import fastdigi
     from trkfastsim.reco import tracktable
     if getattr(dc, "onspill", False):
@@ -115,7 +116,7 @@ def reconstruct(steps, keys, dc, rc, drift, rng, backend="numpy", compact=True):
                                           compact=compact)
     d = fastdigi.digis_as_read(keys, digis, dc.nADCSamples)
     tb = tracktable.from_f2_digis(d, fastdigi.events_as_read(keys), rc, settings="mc", niter=4, all_fits=True,
-                                  drift=drift)
+                                  drift=drift, stages=stages)
     return tb, d, stats
 
 
