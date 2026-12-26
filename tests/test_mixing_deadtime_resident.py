@@ -104,6 +104,28 @@ def test_route_pulses_equal_adapter_apply(setup):
     assert_same(P, apply_pulses(route, steps, timing, 7, 16, caps))
 
 
+def test_pipeline_gives_the_serial_outputs(setup):
+    """pipeline: the next group is packed and dispatched ahead; its output is used when no tier changed since (every
+    group ahead on a roomy tier, and through promotions, which change no tier), and dispatched again when one did (a
+    regrowth): the pulses of the serial loop in each case."""
+    caps = capacity(**ROOMY)
+    steps, timing = mixed(n=12)
+    serial = R.Route(env_of(setup), {16: caps}, u=4).pulses(steps, timing, seed=7)
+    piped = R.Route(env_of(setup), {16: caps}, u=4, pipeline=True)
+    assert_same(piped.pulses(steps, timing, seed=7), serial)
+    assert piped.stats["groups"] == 3 and piped.stats["speculated"] == piped.stats["speculation_used"] == 2
+    promote = {8: {**caps, "substeps": 1}, 16: caps}                      # every group overflows tier 8
+    piped = R.Route(env_of(setup), promote, u=4, pipeline=True)
+    assert_same(piped.pulses(steps, timing, seed=7), serial)
+    assert piped.stats["promoted"] == 3 and piped.stats["speculation_used"] == 2
+    nblocks = len(D.prepare(*[setup[i] for i in (0, 1, 2, 3)], dict(caps), setup[4], setup[5]).blocks)
+    blocks = {16: {**caps, "photon_blocks": [1] * nblocks}}               # the first group regrows the tier
+    ref = R.Route(env_of(setup), blocks, u=4).pulses(steps, timing, seed=7)
+    piped = R.Route(env_of(setup), blocks, u=4, pipeline=True)
+    assert_same(piped.pulses(steps, timing, seed=7), ref)
+    assert piped.stats["regrown"] >= 1 and piped.stats["speculation_used"] < piped.stats["speculated"]
+
+
 def test_overflow_promotes_to_the_next_tier(setup):
     """A group that overflows its tier runs again on the next one, with that tier's pulses."""
     caps = capacity(**ROOMY)
@@ -538,6 +560,32 @@ def test_device_finder_slots_grow_to_the_demand():
     assert R.DEVICE_COINC_TIERS[-1][2] <= R.CLUSTER_SLOTS_K_MAX
 
 
+def test_window_tiers_grow_to_the_demand(setup):
+    """finder "windows": the route's hit tiers are DEVICE_COINC_WINDOW_TIERS ([events, hits, windows]); a window
+    tier grows to its rows' window demand, tiers within it are unchanged, past WINDOWS_MAX the group stops naming the
+    host finder."""
+    caps = capacity(**ROOMY)
+    win = R.Route(env_of(setup), {16: caps}, u=4, finder="windows")
+    assert win._caps(16)["cluster_fields"] == "on" and win._caps(16)["coinc_tiers"] == R.DEVICE_COINC_WINDOW_TIERS
+    assert R.device_coinc_tiers({"coinc_hits": 600}, windows=True) == [[2, 1024, 8], [1, 2048, 8], [1, 4096, 8]]
+    assert R.device_coinc_tiers({"coinc_hits": 5000}, windows=True) == [[1, 10000, 8]]
+    with pytest.raises(RuntimeError, match="finder"):
+        win.pulses(*mixed(), seed=7)
+    tiers = {"coinc_combinations": 8, "coinc_tiers": [[4, 512, 8], [2, 1024, 8], [1, 2048, 8]]}
+    grown = json.loads(json.dumps(tiers))
+    R.grow_slots(grown, {"coinc_slots": 3, "coinc_tier_1_slots": 5, "coinc_tier_2_slots": 13,
+                         "coinc_tier_3_slots": 8, "coinc_tier_2_clusters": 0})
+    assert grown == {"coinc_combinations": 8, "coinc_tiers": [[4, 512, 8], [2, 1024, 13], [1, 2048, 8]]}
+    with pytest.raises(RuntimeError, match="host finder"):
+        R.grow_slots(json.loads(json.dumps(tiers)), {"coinc_tier_3_slots": R.WINDOWS_MAX + 1})
+    assert R.DEVICE_COINC_WINDOW_TIERS[-1][2] <= R.WINDOWS_MAX
+    # the route's own regrowth keeps the window tiers (a file without coinc_tiers): the windows grow to the demand
+    assert "coinc_tiers" not in win.tiers[16]
+    win.grow(16, ["crv_coinc_combinations"], {"coinc_tier_1_slots": 12, "coinc_tier_2_slots": 3})
+    assert win.tiers[16]["coinc_tiers"] == [[4, 512, 12], *R.DEVICE_COINC_WINDOW_TIERS[1:]]
+    assert win.tiers[16]["coinc_combinations"] == caps["coinc_combinations"]
+
+
 def test_device_finder_rows_grow_to_the_demand():
     """crv_coinc_hits and crv_coinc_tier_events with the finder's demand: the widest row grows to the widest event
     (rounded up to HIT_ROW_STEP), only the tiers whose events outnumbered their rows grow (to that count, at most u);
@@ -559,12 +607,13 @@ def test_device_finder_rows_grow_to_the_demand():
 
 
 @pytest.mark.parametrize("finder_caps", [{"coinc_tiers": [[2, 64]]},
-                                         {"coinc_hits": 2, "coinc_tiers": [[4, 64, 8, 16]]}],
-                         ids=["side_slots", "cluster_slots"])
+                                         {"coinc_hits": 2, "coinc_tiers": [[4, 64, 8, 16]]},
+                                         {"coinc_hits": 2, "coinc_tiers": [[4, 64, 8]]}],
+                         ids=["side_slots", "cluster_slots", "windows"])
 def test_device_finder_equals_the_host_finder(setup, finder_caps):
     """finder "device": the same pulses through the device finder give the host finder's coincidence table (to
     rounding; bar is not carried), and the response has no host finder time; with the events in a tier row whose
-    combinations are slotted per first-stage cluster too."""
+    combinations are slotted per first-stage cluster, or enumerated over time windows, too."""
     caps = {**capacity(**ROOMY), **finder_caps}
     steps, timing = coincident()
     host = R.Route(env_of(setup), {16: caps}, u=4)
