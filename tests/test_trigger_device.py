@@ -154,6 +154,42 @@ def _stock_combine(h, s, e):
     return out
 
 
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_take_in_and_take_fields_equal_take_along_axis(precision):
+    """hits.take_in / take_fields (the in-bounds gathers of the panel combine and the simple time clusters): the same
+    values as jnp.take_along_axis per field for in-bounds indices, for float, integer and boolean fields of mixed
+    dtypes, index arrays [E, H] and [E, H, K], under jit; take_in lowers with no select / clamp around the gather."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import hits
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        ft = jnp.float64 if precision == "float64" else jnp.float32
+        rng = np.random.default_rng(3)
+        E, H, K = 5, 37, 8
+        arrs = {"a": jnp.asarray(rng.normal(size=(E, H)), ft), "b": jnp.asarray(rng.normal(size=(E, H)), jnp.float32),
+                "n": jnp.asarray(rng.integers(-9, 9, (E, H)), jnp.int32), "v": jnp.asarray(rng.random((E, H)) < 0.5),
+                "s": jnp.asarray(rng.integers(0, 1 << 20, (E, H)))}
+        for shape in ((E, H), (E, H, K), (E, 3)):
+            idx = jnp.asarray(rng.integers(0, H, shape), jnp.int32)
+            got = jax.jit(hits.take_fields)(arrs, idx)
+            assert set(got) == set(arrs)
+            for k, v in arrs.items():
+                want = jnp.take_along_axis(v.reshape(E, H, *([1] * (len(shape) - 2))), idx, axis=1) \
+                    if len(shape) > 2 else jnp.take_along_axis(v, idx, axis=1)
+                assert got[k].shape == shape and got[k].dtype == v.dtype, (k, shape)
+                assert np.asarray(got[k]).tobytes() == np.asarray(want).tobytes(), (k, shape)
+            if len(shape) == 2:
+                for k, v in arrs.items():
+                    a, b = jax.jit(hits.take_in)(v, idx), jnp.take_along_axis(v, idx, axis=1)
+                    assert np.asarray(a).tobytes() == np.asarray(b).tobytes(), k
+        hlo = jax.jit(hits.take_in).lower(arrs["a"], idx[:, :3]).as_text()
+        assert "gather" in hlo and "select" not in hlo and "clamp" not in hlo
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+
+
 def test_panel_combine_matches_the_stock_arithmetic():
     """Random panels with multi-hit combos: the device ComboHits equal the stock C++ arithmetic bit for bit."""
     pytest.importorskip("jax")
