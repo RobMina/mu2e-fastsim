@@ -312,6 +312,17 @@ def test_lane_step_with_mixed_layer_types_equals_one_slab_call_per_type(dtype, m
         tol = 1e-11 if dtype == np.float64 else 2e-5
         for a, b in ((st["T"], r.T), (st["d"], r.direction), (st["x"], r.position), (st["path"], r.path),
                      (st["eph"], r.photon_energy), (st["ede"], r.delta_energy)):
+            if not np.allclose(a[j], b[j], rtol=tol, atol=tol):   # DIAG (temporary)
+                np.set_printoptions(precision=10, linewidth=250)
+                e = np.abs(np.asarray(a[j], float) - np.asarray(b[j], float))
+                e = e.reshape(e.shape[0], -1).max(axis=1)
+                ids = np.flatnonzero(j)
+                for w in np.argsort(-e)[:6]:
+                    i = ids[w]
+                    print("DIAG mat", m, "lane", i, "err", e[w], "a", a[i], "b", b[i], "T0", T[i], "d0", d[i],
+                          "Tf", st["T"][i], r.T[i], "path", st["path"][i], r.path[i], "x", st["x"][i], r.position[i],
+                          "nph", st["nph"][i], "nde", st["nde"][i], "it", st.get("it"))
+                print("DIAG errs over", np.sum(e > tol), "of", len(e), "quantiles", np.percentile(e, [50, 90, 99, 100]))
             assert np.allclose(a[j], b[j], rtol=tol, atol=tol)
 
 
