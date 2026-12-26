@@ -383,8 +383,9 @@ behaviour and any stock-art route outside the chain's levels:
     the shipped menu, up to 990 in place of 1000). The line fit after the scan refines lambda from the best row, but
     the grid is coarser in 1/lambda by the step over lambda^2: with ~2.8 m of hits the coherence peak is ~2e-3 /mm
     wide, so small-|lambda| helices (below roughly 70 mm at x2, 130 mm at x4, against menus' minAbsLambda of 40-50)
-    are the ones whose best row can sit off the peak or unwrap wrongly. Its decision changes are measured on the
-    development dumps before any preset takes it.
+    are the ones whose best row can sit off the peak or unwrap wrongly. On 13,000 development-dump events (325,000
+    path decisions) x2 and x4 change 70 and 71 decisions against the same stack without them, in either precision,
+    and add about 5 % and 10 % to the rate on one CPU core.
   - `early_reject` exact is refused on the replay menu (its cst, digi, lumi and disabled path families can pass
     events with no time cluster). On the development dumps 95.6 % of events have a valid time cluster, so a bound
     could skip at most 4.4 % of the events: at most x1.05, and the numeric levels lose passing events.
