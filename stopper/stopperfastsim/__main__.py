@@ -336,9 +336,6 @@ def _abs(path):
 def cmd_golden_calo(a):
     """S5 and G5 again on a golden run's saved entrants with another calorimeter library."""
     import pandas as pd
-    import jax
-    from . import calo_entry as CE
-    from . import chain as CH
     env_dt = os.environ.get("HEPSIMK_DEVICE_FLOAT")
     if env_dt and env_dt != a.dtype:
         raise SystemExit(f"--dtype {a.dtype} but HEPSIMK_DEVICE_FLOAT={env_dt}: run both stages in one dtype")
@@ -352,6 +349,9 @@ def cmd_golden_calo(a):
     rows = pd.read_parquet(a.rows)
     if len(rows) != src.get("decays"):
         raise SystemExit(f"{a.rows} has {len(rows)} rows, the golden run {src.get('decays')} decays")
+    import jax                                             # after the guards, which need no JAX
+    from . import calo_entry as CE
+    from . import chain as CH
     ent = pd.read_parquet(a.entrants)
     _, cc = _calo(a)
     key = jax.random.fold_in(jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(int(a.seed)),
