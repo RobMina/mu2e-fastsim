@@ -61,6 +61,10 @@ Matching is **by truth-particle identity, never by time or distance** (a Mu2e an
 - `align.bars` (route R, R1): the same placement as a JAX function of alignment deltas (sector and common offsets,
   module translations and 6-DOF small-angle rotations, inter-module gaps, per-sector pitch and stagger), equal bit for
   bit to the geometry of the edited counters file without rotations; a displacement form for float32.
+- `align.chords` (R2): lines → candidate bars (fixed once within a margin) → exact chords through the moved bars, bar-frame
+  entry/exit, along-bar position, distances to both readout ends, times; generic algebra in
+  `hepsimkernels.boxchord_jax`. `align.expected` (R3): the expected response (`response.expected`) on those traced
+  chords, differentiable in the geometry, the response parameters and line offsets together; substep counts frozen.
   `find_counters` resolves `Offline/...` paths through `MU2E_SEARCH_PATH`, the pinned CVMFS release, then the
   laptop mirror.
 - `from_gdml` / `gdml_global_placements` read the Geant4 GDML export (translations only; V0 found no rotations on
