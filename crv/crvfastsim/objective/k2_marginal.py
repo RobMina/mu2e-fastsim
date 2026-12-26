@@ -498,8 +498,9 @@ def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, lou
 
     Memory: the 1D pass runs in ``k2_fit.INFO_CHUNK`` rows. The 2D grid and its (row, entry) pairs are built per
     block of whole lines (``PAIR_BLOCK`` pairs; a line above it alone: its pair indices are held, 24 bytes a pair)
-    and evaluated in ``PAIR_CHUNK`` pairs: a first pass for the line posteriors, a second for the gradient, the
-    information and the Louis scores (one pass when the block fits one chunk)."""
+    and evaluated in ``PAIR_CHUNK`` pairs: a first pass for the line posteriors (keeping the row gradients), a second
+    for the predictor jacobians, the gradient, the information and the Louis scores (one pass when the block fits one
+    chunk)."""
     mg = mp.mg
     log_acc = -np.log(mg.p_accidental)
     rows = mp.rows
@@ -552,7 +553,7 @@ def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, lou
         chunks = [slice(c0, min(npair, c0 + PAIR_CHUNK)) for c0 in range(0, npair, PAIR_CHUNK)]
         one = len(chunks) == 1
         T = lw.copy()
-        kept = None
+        kept, gps = None, []
         for c in chunks:
             pp, pr, v, gp = rows_at(R[c], DB[c], jac=one)
             if not np.all(np.isfinite(v)):
@@ -560,6 +561,8 @@ def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, lou
             T -= np.bincount(E[c], v - base_r[R[c]], ne)
             if one:
                 kept = (pp, pr, gp)
+            else:
+                gps.append(gp)                                         # the row gradients (48 bytes a pair)
         li = np.searchsorted(lines_u[b0:b1], L)                        # block-local line of each entry
         nb = b1 - b0
         mx = np.full(nb, -np.inf)
@@ -568,11 +571,12 @@ def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, lou
         nll -= float(np.sum(lse))
         pi = np.exp(T - lse[li])
         Sb = None
-        for c in chunks:
+        for ic, c in enumerate(chunks):
             if one:
                 pp, pr, gp = kept
-            else:
-                pp, pr, _, gp = rows_at(R[c], DB[c], jac=True)
+            else:                                                       # the predictor jacobians only
+                pp = _pair_problem(mp, R[c], DB[c])
+                pr, gp = F.predictors(pp, layout, x, jacobian=True), gps[ic]
             w = pi[E[c]]
             gl0 = np.einsum("nk,nkl->nl", gp, pr["J"])
             grad += F._scatter(gl0 * w[:, None], pp, layout, slice(None))

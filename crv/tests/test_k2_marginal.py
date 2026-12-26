@@ -14,6 +14,7 @@ from crvfastsim.geometry import CRVGeometry  # noqa: E402
 from crvfastsim.objective import k2_fit as F  # noqa: E402
 from crvfastsim.objective import k2_forecast as K  # noqa: E402
 from crvfastsim.objective import k2_marginal as M  # noqa: E402
+from test_k2_fit import _diag  # noqa: E402
 
 NOM = K.Nominal()
 NB = 10
@@ -144,9 +145,9 @@ def test_plan_weights_and_jobs():
     assert set(jobs["axis"][geom.sector[jobs["bar"]] == 1]) == {0}
 
 
-def _closure_inputs(n=300, sigma=8.0, seed=0):
+def _closure_inputs(n=180, sigma=6.0, seed=0):
     geom = _geometry()
-    return geom, _lines(n, seed=seed), M.Marginal(sigma_mm=sigma, h_max_mm=2.0, strip_points=4)
+    return geom, _lines(n, seed=seed), M.Marginal(sigma_mm=sigma, h_max_mm=2.0, strip_points=4, reach_mm=5.0)
 
 
 def _prior(sigma=0.3):
@@ -248,10 +249,11 @@ def marginal_closures():
 def test_marginal_closure(marginal_closures, dtype):
     c = marginal_closures[dtype]
     res = c["fit"]
-    assert res["converged"], res["shifts"]
-    assert all(abs(v) < 4 for v in c["pulls"].values()), c["pulls"]
+    assert res["converged"], _diag(res)
+    assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), (c["pulls"], _diag(res))
     for k in ("pulls_e", "pulls_o"):
-        assert c[k]["max_abs"] < 4.5 and abs(c[k]["mean"]) < 0.5 and 0.6 < c[k]["rms"] < 1.45, (k, c[k])
+        assert c[k]["n"] > 0 and c[k]["max_abs"] < 4.5 and abs(c[k]["mean"]) < 0.5 and 0.6 < c[k]["rms"] < 1.45, \
+            (k, c[k], _diag(res))
     # the Louis covariance is positive on the moved subspace and below the averaged information's inverse
     w = np.linalg.eigvalsh(res["cov"])
     assert w.min() > -1e-9 * w.max()
@@ -273,14 +275,14 @@ def test_marginal_closure_through_the_forward(dtype):
     geom, cfg, L = _ex_geometry(8), _config(), _table()
     pmap = np.random.default_rng(2).random((40, 40)) ** 4
     lines = _ex_lines(geom, 150, seed=42)
-    mg = M.Marginal(sigma_mm=6.0, h_max_mm=2.0, strip_points=4)
+    mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.5, strip_points=3, reach_mm=5.0)
     truth = {"EX0.log_atten": 0.05, "log_sigma_log_pe": np.log(0.27), "walk": 0.7, "EX.log_threshold": 0.04}
     c = M.closure(lines, geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, mg, detector_z0_mm=0.0,
                   truth_overrides=truth, seed=6, dtype=dtype, chunk_steps=256, prior=_prior(), log=lambda *_: None)
-    assert c["fit"]["converged"], c["fit"]["shifts"]
-    assert all(abs(v) < 4 for v in c["pulls"].values()), c["pulls"]
+    assert c["fit"]["converged"], _diag(c["fit"])
+    assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), (c["pulls"], _diag(c["fit"]))
     for k in ("pulls_e", "pulls_o"):
-        assert c[k]["max_abs"] < 4.5 and abs(c[k]["mean"]) < 0.6, (k, c[k])
+        assert c[k]["n"] > 0 and c[k]["max_abs"] < 4.5 and abs(c[k]["mean"]) < 0.6, (k, c[k], _diag(c["fit"]))
 
 
 def test_forward_exact_length_predicts_a_geometry_move():
@@ -410,7 +412,7 @@ OFFSETS = {"EX.az": 6.0, "T1.ax": -5.0}
 
 @pytest.fixture(scope="module")
 def offset_closure():
-    geom, lines, mg = _closure_inputs(n=300, seed=4)
+    geom, lines, mg = _closure_inputs(n=200, seed=4)
     return M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0,
                      truth_overrides=dict(TRUTH, **OFFSETS), seed=11, dtype="float64",
                      prior=_prior_named({k: 50.0 for k in OFFSETS}), forward=_fake_forward(geom), max_outer=8,
@@ -423,9 +425,9 @@ def test_marginal_closure_recovers_mm_offsets(offset_closure):
     the re-linearised fit walks there and closes."""
     c = offset_closure
     res = c["fit"]
-    assert res["converged"], res["shifts"]
-    assert all(abs(v) < 4 for v in c["pulls"].values()), c["pulls"]
-    assert not res["negative_variance"]
+    assert res["converged"], _diag(res)
+    assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), (c["pulls"], _diag(res))
+    assert not res["negative_variance"], _diag(res)
     sig = np.sqrt(np.diag(res["cov"]))
     for n, v in OFFSETS.items():
         i = F.GI[n]

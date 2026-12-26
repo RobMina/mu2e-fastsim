@@ -1030,7 +1030,11 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
         sig = np.sqrt(np.clip(np.diag(res["cov"]), 0, None))
         mv = np.abs(res["x"] - x)[LINEAR]
         ok = sig[LINEAR] > 0
-        shift = float(np.max(mv[ok] / sig[LINEAR][ok])) if ok.any() else 0.0
+        if not ok.any():                       # no linearised parameter has a variance: no convergence test
+            log("# warning: no linearised parameter has a positive variance")
+            shift = np.inf
+        else:
+            shift = float(np.max(mv[ok] / sig[LINEAR][ok]))
         shifts.append(shift)
         x = res["x"]
         log(f"# outer {outer}: largest linearised move {shift:.3g} sigma")
