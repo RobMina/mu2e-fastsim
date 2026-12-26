@@ -69,9 +69,11 @@ WORKFLOW = Workflow(
             fidelity="stock", alternative=PORT, stock="TimeClusterFinder::clusterMean (the stock level)",
             switch="trigger.device.timecluster.SUMS; bench step(tc_sums=)"),
         Approximation(
-            "helix_lstep", "helices: the phi-z lambda scan of the compact helix fit in steps of fitFZStepLambda "
-            "(stock) or of twice (x2) or four times (x4) it, half or a quarter of the scan rows; the weighted line fit "
-            "after the scan refines lambda, so a fit changes only where the coarser grid picks another coherence peak",
+            "helix_lstep", "helices: the phi-z lambda scan of the compact helix fit (the exact-port finders keep "
+            "their own) in steps of fitFZStepLambda (stock) or of twice (x2) or four times (x4) it, half or a quarter "
+            "of the scan rows; the line fit after the scan refines lambda, but the grid is coarser in 1/lambda by the "
+            "step over lambda^2, so small-|lambda| helices are the ones at risk (a best row off the coherence peak, a "
+            "wrong unwrap)",
             levels=("stock", "x2", "x4"), default="stock", sets={v: {"helix_lstep": v} for v in ("x2", "x4")},
             fast=None, fidelity="stock", alternative=PORT, stock="the scan in fitFZStepLambda (the stock level)",
             switch="trigger.device.helix.LSTEP; bench step(helix_lstep=); run decide --approx helix_lstep=x2"),

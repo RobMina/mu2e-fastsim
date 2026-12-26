@@ -787,6 +787,10 @@ def test_approx_levels_set_and_refused_after_the_first_step(monkeypatch):
                                 "tc_loops": "bulk", "tc_sums": "tree", "helix_lstep": "x4", "early_reject": "32"}
     approx.apply(helix_lstep="x2")
     assert helix.LSTEP == 2 and approx.current()["helix_lstep"] == "x2"
+    helix.LSTEP = 3                                     # set by hand outside the levels: refused, readably
+    with pytest.raises(ValueError, match="LSTEP"):
+        approx.current()
+    approx.apply(helix_lstep="x2")
     for bad in ({"mva": "int8"}, {"tc_slots": "8x4"}, {"tc_loops": "twice"}, {"tc_sums": "kahan"},
                 {"helix_lstep": "x3"}, {"early_reject": "20"}, {"bogus": "x"}):
         with pytest.raises(ValueError):

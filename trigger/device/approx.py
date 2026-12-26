@@ -15,9 +15,10 @@ is traced, so they are set before the first compile (bench.step keywords, run de
   iteration changes nothing) or "once" (one bulk iteration each).
 - tc_sums: timecluster.SUMS, clusterMean's weighted sums: "stock" (float sums in hit order, one hit per loop step) or
   "tree" (one reduction per sum, no loop: the sums' rounding changes).
-- helix_lstep: helix.LSTEP, the step of the helix fit's phi-z lambda scan: "stock" (fitFZStepLambda), "x2" or "x4"
-  (twice or four times it: half or a quarter of the scan rows); the weighted line fit after the scan refines lambda,
-  so a fit changes only where the coarser grid picks another coherence peak.
+- helix_lstep: helix.LSTEP, the step of the compact helix fit's phi-z lambda scan: "stock" (fitFZStepLambda), "x2" or
+  "x4" (twice or four times it: half or a quarter of the scan rows). The weighted line fit after the scan refines
+  lambda, but the grid is coarser in 1/lambda by the step over lambda^2: small-|lambda| helices are the ones whose
+  best row can sit off the coherence peak or unwrap wrongly. The exact-port finders keep their own scans.
 - early_reject: EARLY_REJECT here, read by the bench (bench.step): events with fewer StrawDigis than a bound get every
   path false without running the chain, and tiered blocks whose events are all below it are not run. "off" (stock),
   "exact" (the smallest MinNHits of the time-cluster producers: such an event has no time cluster, so the same
@@ -49,7 +50,7 @@ def current():
     return {"tc_median": timecluster.MEDIAN, "mva": mva.LEVEL,
             "strict_float": "f32" if timecluster.F64 == jnp.float32 else "f64",
             "tc_slots": f"{timecluster.NCAND}x{timecluster.NPEAK}", "tc_loops": timecluster.LOOPS,
-            "tc_sums": timecluster.SUMS, "helix_lstep": {v: k for k, v in LSTEPS.items()}[helix.LSTEP],
+            "tc_sums": timecluster.SUMS, "helix_lstep": {v: k for k, v in LSTEPS.items()}[helix._lstep()],
             "early_reject": EARLY_REJECT, "x64": X64}
 
 
