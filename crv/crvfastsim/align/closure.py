@@ -285,7 +285,7 @@ def forecast(lik, g, nu=None, *, n_toys=10, seed=0):
     """Information of the shared parameters at ``(g, nu)`` with the lines profiled, averaged over ``n_toys`` toy
     observations from the model; dict with ``info``, ``cov``, ``errors`` and the weak directions."""
     from hepsimlib.fit import fisher
-    from hepsimlib.fit.blocks import block_terms
+    from hepsimlib.fit.blockfit import block_terms
     nu = np.zeros((lik.n_lines, PT.N_LINE)) if nu is None else np.asarray(nu, float)
     rng = np.random.default_rng(seed)
     S = 0.0

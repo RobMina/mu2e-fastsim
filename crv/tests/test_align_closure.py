@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 jax = pytest.importorskip("jax")
-pytest.importorskip("hepsimlib.fit.blocks")
+pytest.importorskip("hepsimlib.fit.blockfit")
 pytest.importorskip("hepsimkernels.boxchord_jax")
 pytest.importorskip("scipy")
 jax.config.update("jax_enable_x64", True)
@@ -60,6 +60,7 @@ def _toy(b, spec, g, nu, seed):
     return lik, info, _pulses(lik, obs, b["lines"]["event"][info["lines"]], rng)
 
 
+@pytest.mark.slow
 def test_fit_from_pulses_recovers_injected_gaps_and_the_forecast_agrees(base):
     spec = CL.FitSpec.from_json(SPEC)
     g_true = np.array([1.5, -1.0, 0.05, 0.03])
