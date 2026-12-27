@@ -155,10 +155,12 @@ def validate_backend(backend):
         raise ValueError(f"unsupported digitizer backend {backend!r}; expected 'numpy' or 'jax'")
 
 
-def digitize_jax(st, nev, cond, key, stats=None, *, event_timing=None):
+def digitize_jax(st, nev, cond, key, stats=None, *, event_timing=None, event_offset=0):
     """Load the optional JAX digitizer only when selected."""
     from trkfastsim.digi.digi_jax import digitize
     kw = {} if event_timing is None else {"event_timing": event_timing}
+    if event_offset:     # only when needed: a kernel with the legacy signature still runs a single chunk
+        kw["event_offset"] = event_offset
     return digitize(st, nev, cond, key, stats, **kw)
 
 
@@ -166,7 +168,8 @@ def digitize_table(path, cond, rng, keys=None, chunk=1000, stats=None, backend="
     """Return (event keys [E,3], digis indexing keys, step count).
 
     rng is a NumPy Generator by default, or an explicit JAX root key for backend='jax'.
-    JAX folds in each chunk's event offset; reproducibility requires the same chunk size.
+    JAX keys each event's draws by its index in the key list (one key, each chunk's first event as the digitiser's
+    event_offset): the digis do not depend on the chunk size.
     event_timing is forwarded to digitize_steps, aligned with the supplied full keys.
     """
     validate_backend(backend)
@@ -178,9 +181,10 @@ def digitize_steps(s, cond, rng, keys=None, chunk=1000, stats=None, backend="num
     """digitize_table on an in-memory StrawGasStep DataFrame (STEP_COLS); same outputs as after a table round trip.
     compact (opt-in): chunk over the events that have steps only, so a sparse population (most generated events
     have no tracker step) takes a few large calls instead of one per `chunk` generated events. Digis and their event
-    indices are those of the full key list; the random streams differ from compact=False (another chunking).
+    indices are those of the full key list; the random streams differ from compact=False (compact JAX chunks fold
+    the key with the chunk's first compact event, so there the draws still depend on the chunking).
     backend="jax": a chunk the device digitiser cannot hold (OverflowError: a straw beyond its fixed cluster capacity)
-    is digitised by NumPy, seeded from that chunk's key (counted in stats["numpy_fallback_chunks"]).
+    is digitised by NumPy, seeded from fold_in(rng, chunk start) (counted in stats["numpy_fallback_chunks"]).
     event_timing: pbtime and event_length arrays [len(keys)] in ns, aligned with the
     supplied full keys (not compact event IDs). Required when cond.onspill; no timing
     is sampled here. Empty events retain their keys and timing in the output population."""
@@ -235,7 +239,11 @@ def digitize_steps(s, cond, rng, keys=None, chunk=1000, stats=None, backend="num
             d = D.digitize(sub, min(chunk, nkeys - e0), cond, rng, stats, **kw)
         else:
             try:
-                d = digitize_jax(sub, min(chunk, nkeys - e0), cond, jr.fold_in(rng, e0), stats, **kw)
+                if evmap is None:   # one key; draws keyed by the event's index in the full key list
+                    off = {"event_offset": e0} if e0 else {}   # as digitize_jax: legacy replacements run chunk 0
+                    d = digitize_jax(sub, min(chunk, nkeys - e0), cond, rng, stats, **off, **kw)
+                else:
+                    d = digitize_jax(sub, min(chunk, nkeys - e0), cond, jr.fold_in(rng, e0), stats, **kw)
             except OverflowError:   # a straw beyond the device digitiser's fixed capacity: this chunk on NumPy
                 seed = np.asarray(jr.key_data(jr.fold_in(rng, e0))).astype(np.uint64).tolist()
                 d = D.digitize(sub, min(chunk, nkeys - e0), cond, np.random.default_rng(seed), stats, **kw)

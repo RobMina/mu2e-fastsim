@@ -39,9 +39,22 @@ TIERS = ((16, 6, 16384), (32, 8, 8192), (64, 12, 2048), (128, 16, 256), (256, 24
 ONEAPI_SKIP_H = (32,)
 
 
+# Groups per kernel call on a CPU backend. TIERS' groups per call are sized for a GPU; every call is padded to them, so
+# on a CPU a tier with fewer groups computes the padding (16,384 groups at H=16 for a few thousand). Capping the calls
+# keeps one fixed shape per tier. Cluster sums may round with the batch shape (_dispatch_tier; crv/docs/limitations.md);
+# measured on jax 0.11.2 CPU, the outputs were identical with and without the cap (a one-core W5 run, 3,000 events,
+# every output array, both dtypes; the cap test). The cap keys on jax.default_backend(). Capacity files: coinc_hits is
+# per call, so record it on the backend that uses it. None keeps TIERS' batches.
+CPU_GROUPS_PER_CALL = 1024
+
+
 def backend_tiers(tiers):
-    """Tiers usable on the current backend: on oneAPI those with H in ONEAPI_SKIP_H are dropped (rows go one tier up)."""
-    return tuple(t for t in tiers if t[0] not in ONEAPI_SKIP_H) if is_oneapi() else tuple(tiers)
+    """Tiers usable on the current backend: on oneAPI those with H in ONEAPI_SKIP_H are dropped (rows go one tier up);
+    on a CPU each tier's groups per call are capped at CPU_GROUPS_PER_CALL."""
+    tiers = tuple(t for t in tiers if t[0] not in ONEAPI_SKIP_H) if is_oneapi() else tuple(tiers)
+    if CPU_GROUPS_PER_CALL and jax.default_backend() == "cpu":
+        tiers = tuple((h, k, min(int(b), int(CPU_GROUPS_PER_CALL))) for h, k, b in tiers)
+    return tiers
 
 
 def is_oneapi():

@@ -243,9 +243,9 @@ def test_displacement_bound_holds_at_the_corners(case):
 def test_refusals(case):
     _, L = case
     th = _theta(L, np.random.default_rng(14), rotations=True)
-    with pytest.raises(ValueError):
-        B.moved_geometry(L, th)
-    with pytest.raises(ValueError):
+    g = B.moved_geometry(L, th)              # rotations: the geometry carries the rotated bar axes
+    np.testing.assert_array_equal(g.axes, np.asarray(B.centres(L, th)[1]))
+    with pytest.raises(ValueError):          # but a counters file cannot hold them
         B.edits(L, th)
     with pytest.raises(ValueError):          # per-sector pitch without a sector copy
         B.edits(L, _theta(L, np.random.default_rng(15)))

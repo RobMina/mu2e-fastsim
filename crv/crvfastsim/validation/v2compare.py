@@ -82,7 +82,8 @@ def response_layout(run_config, geom=None):
     if nlayers <= 0 or np.any((geom.sector < 0) | (geom.sector >= len(geom.sector_names))):
         raise ValueError("invalid named geometry")
     arrays = {f.name: (getattr(geom, f.name).tolist() if isinstance(getattr(geom, f.name), np.ndarray)
-                       else getattr(geom, f.name)) for f in dataclasses.fields(geom)}
+                       else getattr(geom, f.name)) for f in dataclasses.fields(geom)
+              if not (f.name == "axes" and getattr(geom, f.name) is None)}   # unrotated: the identity as before axes
     payload = {"schema": "crv-v2-named-v1", "run_config": dataclasses.asdict(rc),
                "geometry_sha256": hashlib.sha256(_canonical(arrays).encode()).hexdigest(),
                "counters_sha256": hashlib.sha256(_canonical(ccfg).encode()).hexdigest(),
