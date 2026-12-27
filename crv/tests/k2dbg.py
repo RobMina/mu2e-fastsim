@@ -266,6 +266,68 @@ def unit():
     say("unit ok")
 
 
+class _Stop(Exception):
+    pass
+
+
+def mdiverge():
+    import sys as _s
+    which = _s.argv[2] if len(_s.argv) > 2 else "continuous"
+    geom, lines, mg = T._closure_inputs()
+    orig = M.evaluate
+    state = {"first": None}
+
+    def ev(mp, layout, x, nom, **kw):
+        out = orig(mp, layout, x, nom, **kw)
+        f = out[0]
+        if state["first"] is None and np.isfinite(f):
+            state["first"] = f
+            state["x0"] = np.array(x)
+        if np.isfinite(f) and state["first"] is not None and f < state["first"] - 300:
+            nm = np.array(layout.names())
+            x0 = state["x0"]
+            d = np.asarray(x) - x0
+            o = np.argsort(-np.abs(d))[:15]
+            say(f"NLL {f:.2f} (start {state['first']:.2f}); largest moves from the start:")
+            for k in o:
+                say(f"   {nm[k]:22s} {x0[k]: .5g} -> {x[k]: .5g}")
+            rows = mp.rows
+            pr = F.predictors(rows, layout, x)
+            v, _ = F.row_nll(rows, pr, nom, "float64")
+            pr0 = F.predictors(rows, layout, x0)
+            v0, _ = F.row_nll(rows, pr0, nom, "float64")
+            dv = v - v0
+            say(f"rows {len(v)}: sum dv {dv.sum():.1f}; seen rows sum dv {dv[rows.seen].sum():.1f}; "
+                f"unseen {dv[~rows.seen].sum():.1f}; min v {v.min():.3g}")
+            for i in np.argsort(dv)[:10]:
+                say(f"   row {i} seen {rows.seen[i]} v {v[i]:.4g} (start {v0[i]:.4g}) mu_q {pr['mu_q'][i]:.4g} "
+                    f"lsq {pr['lsq'][i]:.4g} m {pr['m'][i]:.4g} mu_t {pr['mu_t'][i]:.4g} lst {pr['lst'][i]:.4g} "
+                    f"lthr {pr['lthr'][i]:.4g} logq {rows.logq[i]:.4g} tobs {rows.tobs[i]:.4g} "
+                    f"lo {rows.lo[i]:.4g} hi {rows.hi[i]:.4g} start mu_q {pr0['mu_q'][i]:.4g} lsq {pr0['lsq'][i]:.4g}")
+            raise _Stop()
+        return out
+
+    M.evaluate = ev
+    kw = dict(sampling=which)
+    try:
+        M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=T.TRUTH,
+                  seed=7, dtype="float64", prior=T._prior(), forward=T._fake_forward(geom), log=say, **kw)
+        say("closure finished without the drop")
+    except _Stop:
+        pass
+
+
+def exactlen2():
+    T.test_forward_exact_length_predicts_a_geometry_move()
+    say("exact-length test passes")
+
+
+def fclose2():
+    import test_k2_fit as TF
+    TF.test_closure_through_the_forward("float64")
+    say("forward closure passes")
+
+
 def louis():
     geom = T._geometry()
     lines = T._lines(14, seed=5)

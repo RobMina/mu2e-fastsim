@@ -337,9 +337,10 @@ def test_forward_exact_length_predicts_a_geometry_move():
     left out."""
     from test_expected_mode import _config, _geometry as _ex_geometry, _table
     from test_k2_forecast import _lines as _ex_lines
+    from test_k2_fit import _smooth_pmap
     from crvfastsim.response import sipm
     geom, cfg, L = _ex_geometry(6), _config(), _table()
-    pmap = np.random.default_rng(2).random((40, 40)) ** 4
+    pmap = _smooth_pmap()                     # the response itself near-linear over the move: the clip terms are tested
     lines = _ex_lines(geom, 12, seed=21, slope=0.6)
     p, d, t0 = K.lines_to_mu2e(lines, 0.0)
     mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.0, strip_points=3, reach_mm=0.0)
@@ -485,7 +486,8 @@ def test_marginal_closure_recovers_mm_offsets(offset_closure):
 @pytest.mark.slow
 def test_louis_information_is_the_score_covariance():
     """At the truth the mean Louis information over pseudo-data from the marginal model equals the covariance of the
-    marginal score (the posterior-covariance term carries the offsets' uncertainty, large for the translations)."""
+    marginal score (the posterior-covariance term carries the offsets' uncertainty, large for the translations), and
+    the mean score is zero, both within their sampling errors."""
     geom = _geometry()
     lines = _lines(14, seed=5)
     mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.0, strip_points=2)
@@ -503,5 +505,14 @@ def test_louis_information_is_the_score_covariance():
             H.append(Hk)
     S, H = np.array(S), np.mean(H, 0)
     idx = [F.GI[n] for n in ("EX.az", "T1.ax", "EX0.log_atten", "log_sigma_log_pe", "walk", "EX.log_threshold")]
+    Sc = S[:, idx] - S[:, idx].mean(0)
+    n = len(S)
     emp = np.var(S[:, idx], 0, ddof=1)
-    np.testing.assert_allclose(emp / np.diag(H)[idx], 1.0, atol=0.35)
+    # the scores are heavy-tailed (rare seen rows near a face, where the clip fraction is small, score a lot): the
+    # variance is compared within its own standard error, from the fourth moment
+    kurt = np.mean(Sc ** 4, 0) / np.mean(Sc ** 2, 0) ** 2
+    se = np.sqrt(np.maximum(kurt - 1, 0) / n)
+    ratio = emp / np.diag(H)[idx]
+    msg = f"ratio {np.round(ratio, 3)} se {np.round(se, 3)} kurtosis {np.round(kurt, 1)}"
+    assert np.all(np.abs(ratio - 1) < np.maximum(0.35, 4 * se)), msg
+    assert np.all(np.abs(S[:, idx].mean(0)) < 4 * np.sqrt(emp / n)), f"mean score {S[:, idx].mean(0)} {msg}"
