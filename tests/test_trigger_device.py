@@ -193,6 +193,40 @@ def test_take_in_and_take_fields_equal_take_along_axis(precision):
         jax.config.update("jax_enable_x64", x64)
 
 
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_nonzero1_equals_jnp_nonzero(precision, monkeypatch):
+    """indexing.nonzero1 (the per-event compactions of the time-cluster peaks and the helix phi-z slots): the same
+    integers and dtype as jnp.nonzero(mask, size=, fill_value=)[0] for masks with no, few, exactly size and more than
+    size True entries, under jit and vmap; lowers with no scatter (nonzero's bincount)."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device.indexing import nonzero1
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        rng = np.random.default_rng(17)
+        n = 418
+        rows = [np.zeros(n, bool), np.ones(n, bool)]
+        for k in (1, 5, 16, 32, 40):
+            r = np.zeros(n, bool)
+            r[rng.choice(n, k, replace=False)] = True
+            rows.append(r)
+        rows += list(rng.random((8, n)) < 0.05)
+        m = jnp.asarray(np.stack(rows))
+        for size in (16, 32):
+            for fill in (0, n):
+                got = jax.jit(jax.vmap(lambda r: nonzero1(r, size, fill)))(m)
+                want = jax.jit(jax.vmap(lambda r: jnp.nonzero(r, size=size, fill_value=fill)[0]))(m)
+                assert got.dtype == want.dtype and got.shape == want.shape == (m.shape[0], size)
+                np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+        lower = lambda: jax.jit(jax.vmap(lambda r: nonzero1(r, 32))).lower(m).as_text()   # noqa: E731
+        assert ("scatter" in lower()) == (jax.default_backend() != "cpu")
+        monkeypatch.setattr(jax, "default_backend", lambda: "gpu")      # another backend: jnp.nonzero itself
+        assert "scatter" in lower()
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+
+
 def test_panel_combine_matches_the_stock_arithmetic():
     """Random panels with multi-hit combos: the device ComboHits equal the stock C++ arithmetic bit for bit."""
     pytest.importorskip("jax")

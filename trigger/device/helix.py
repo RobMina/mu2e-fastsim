@@ -23,6 +23,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .indexing import nonzero1
+
 F32, F64 = jnp.float32, jnp.float64
 LSTEP = 1                     # helix_lstep (approx.py): the phi-z scan steps lambda by LSTEP x fitFZStepLambda
 NFACES = 72                   # StrawId::_ntotalfaces
@@ -554,7 +556,7 @@ def _phiz(hit, s, lam_sign, fz, circle, width=None, fzf=None):
     if width is None or width >= x.shape[0]:
         wz, phs, zs = jnp.where(selxy, nsh, 0.0), phi, z
     else:
-        slot = jnp.nonzero(selxy, size=width, fill_value=0)[0]
+        slot = nonzero1(selxy, width)                    # jnp.nonzero(selxy, size=width, fill_value=0)[0]
         wz, phs, zs = jnp.where(jnp.arange(width) < nxy, nsh[slot], 0.0), phi[slot], z[slot]
     ph0 = phs[None, :] - _div(zs[None, :], lams[:, None])
     coh, csum, ssum = _coherence(wz[None, :], ph0)
