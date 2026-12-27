@@ -50,16 +50,18 @@ ALIGN_GLOBAL = ("common_offset",)                    # AlignParams fields withou
 
 @dataclass
 class FitSpec:
-    """What a fit fits and how (module docstring). ``align``: entries ``[field, sector, *index]`` (``[field, *index]``
-    for ``common_offset``), e.g. ``["gap", "EX", 0]``; ``yield_sectors`` / ``threshold_sectors``: sector names;
-    ``threshold_pe``: {sector: threshold in PE} for every sector; ``threshold_width``: the threshold's turn-on width
-    in log charge (> 0 when a threshold floats); ``coincidence``: {sector: k} (empty: no selection term);
+    """What a fit fits and how (module docstring). ``align``: entries ``[field, sector, *index]`` (``[field,
+    *index]`` for ``common_offset``), e.g. ``["gap", "EX", 0]``; ``yield_sectors`` / ``threshold_sectors``: sector
+    names; ``threshold_pe``: {sector: threshold in PE} for every sector; ``threshold_width``: the threshold's turn-on
+    width in log charge (> 0 when a threshold floats); ``coincidence``: {sector: k} (empty: no selection term);
     ``prior_sigma``: line-offset prior (mm, mm, mrad, mrad; null for none); ``window``: the time gate (ns) around the
     expected slot time after re-centring each line on its pulses within ``recentre`` ns (null: no re-centring);
-    ``sipm``: the SiPM model of the response, "frozen" (the linear response times the full model's per-slot factor
-    at nominal, ``ChordResponse.freeze_sipm``; the default), "linear" (no factor) or "full" (the recovery scan:
-    exact, but its gradients cost ~50 MB per slot); ``boundary``: the response's substep membership, "fractional" (the
-    default: continuous in the geometry, which the fit's damped steps need; ``expected`` module docstring), true (the
+    ``sipm``: the SiPM model of the response, "frozen" (the linear response times the full model's per-slot factor at
+    nominal, ``ChordResponse.freeze_sipm``; the default), "linear" (no factor) or "full" (the recovery scan: exact,
+    but its gradients cost ~50 MB per slot); ``boundary``: the response's substep membership, "soft" (smooth, over
+    ``soft_width`` mm, default ``expected_jax.SOFT_WIDTH_MM``, with ``nsub`` substeps shorter than that: what the
+    fit's damped steps need; ``expected`` module docstring), "fractional" (the default: continuous, but with
+    unbounded slopes where a line grazes a fibre hole or a rounded corner, at which fits can stall), true (the
     sampled chain's substep sum, which jumps where a face or hole crosses a substep midpoint) or false; ``hessian``:
     the fit's matrix, "gauss-newton" (the default: the response differentiated once, ``PatternLikelihood.objective``)
     or "exact"; ``refreeze``: with ``sipm="frozen"``, that many more passes re-freezing the factor at the result and
@@ -88,6 +90,7 @@ class FitSpec:
     p_mu: float = 3000.0
     sipm: str = "frozen"
     boundary: object = "fractional"
+    soft_width: float = None
     hessian: str = "gauss-newton"
     refreeze: int = 1
 
@@ -227,7 +230,8 @@ def build(spec, L, lines, pulses, inputs, *, dtype=None, observed_selection=True
         resp = AE.ChordResponse(L, pl, inputs.cfg, inputs.scfg, inputs.tables, inputs.pmap,
                                 t0=sub.get("t0", np.zeros(n)), beta=sub.get("beta", beta), dedx=sub.get("dedx", dedx),
                                 dtype=dtype, interpolation=spec.interpolation, nsub=spec.nsub,
-                                sipm="full" if spec.sipm == "full" else "linear", boundary=spec.boundary)
+                                sipm="full" if spec.sipm == "full" else "linear", boundary=spec.boundary,
+                                soft_width=spec.soft_width)
         if spec.sipm == "frozen":
             resp.freeze_sipm(B.AlignParams.zeros(L), inputs.params0)
         elif spec.sipm not in ("full", "linear"):

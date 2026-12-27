@@ -28,6 +28,8 @@ SPEC = dict(align=[["gap", "A", 0], ["gap", "A", 1]], yield_sectors=["A"], thres
             threshold_pe={"A": 3.0, "B": 3.0}, sigma0=0.15, excess=1.0, p_bkg=1e-3, bkg_pe=2.0, bkg_sigma_log=0.5,
             prior_sigma=[1.0, 1.0, 2.0, 2.0], window=[-20.0, 40.0], recentre=200.0, margin=20.0, capacity=32,
             nsub=16)
+# the fits' response: soft membership over 0.5 mm with substeps shorter than that (test_align_pattern.FIT)
+FIT = dict(boundary="soft", soft_width=0.5, nsub=48)
 
 
 @pytest.fixture(scope="module")
@@ -64,7 +66,7 @@ def _toy(b, spec, g, nu, seed):
 
 @pytest.mark.slow
 def test_fit_from_pulses_recovers_injected_gaps_and_the_forecast_agrees(base):
-    spec = CL.FitSpec.from_json(SPEC)
+    spec = CL.FitSpec.from_json(dict(SPEC, **FIT))
     g_true = np.array([1.5, -1.0, 0.05, 0.03])
     nu_true = np.random.default_rng(32).normal(0, 1, (50, 4)) * np.array(spec.prior_sigma)
     lik, info, pulses = _toy(base, spec, g_true, nu_true, seed=33)
