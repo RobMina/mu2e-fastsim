@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 
 from .exact import strict
+from .hits import take_in
 
 
 def settings(m):
@@ -56,9 +57,9 @@ def _clusters(ph, s):
     v = ph["valid"]
     E, H = v.shape
     order = jnp.argsort(jnp.where(v, ph["time"], jnp.inf), axis=1, stable=True)
-    t = jnp.take_along_axis(ph["time"], order, axis=1).astype(jnp.float64)   # float times: exact differences in x64
-    vs = jnp.take_along_axis(v, order, axis=1)
-    n = jnp.where(vs, jnp.take_along_axis(ph["ncombo"], order, axis=1), 0)
+    t = take_in(ph["time"], order).astype(jnp.float64)   # float times: exact differences in x64 (argsort: in bounds)
+    vs = take_in(v, order)
+    n = jnp.where(vs, take_in(ph["ncombo"], order), 0)
     jpos = jnp.broadcast_to(jnp.arange(H)[None, :], (E, H))
     gap = jnp.concatenate([jnp.full((E, 1), jnp.inf, t.dtype), t[:, 1:] - t[:, :-1]], axis=1)
     start = vs & (gap > s["tstep"])
@@ -66,7 +67,7 @@ def _clusters(ph, s):
     end = vs & nxt_start
     rs = jax.lax.cummax(jnp.where(start, jpos, 0), axis=1)
     cs = jnp.cumsum(n, axis=1)
-    count = cs - jnp.take_along_axis(cs - n, rs, axis=1)
-    span = t - jnp.take_along_axis(t, rs, axis=1)
+    count = cs - take_in(cs - n, rs)                                          # rs: a cummax of positions, in [0, H)
+    span = t - take_in(t, rs)
     ok = end & (span <= s["twin"]) & (count >= s["minnsh"]) & (count >= s["minngood"])
     return {"valid": ok, "nsh": count}
