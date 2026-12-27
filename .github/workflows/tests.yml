@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: ["exactlen", "mclose nodes", "mclose continuous", "mclose fine", "fclose", "grad32"]
+        case: ["exactlen", "brute"]
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"

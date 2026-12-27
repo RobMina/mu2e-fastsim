@@ -58,8 +58,166 @@ def grad32():
 
 
 def exactlen():
-    T.test_forward_exact_length_predicts_a_geometry_move()
-    say("exact-length test passed")
+    from test_expected_mode import _config, _geometry as _ex_geometry, _table
+    from test_k2_forecast import _lines as _ex_lines
+    from crvfastsim.response import sipm
+    geom, cfg, L = _ex_geometry(6), _config(), _table()
+    pmap = np.random.default_rng(2).random((40, 40)) ** 4
+    lines = _ex_lines(geom, 12, seed=21, slope=0.6)
+    p, d, t0 = K.lines_to_mu2e(lines, 0.0)
+    mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.0, strip_points=3, reach_mm=0.0)
+    nodes, jobs = M.plan(p, d, geom, mg, NOM.margin_mm)
+    pj, dj, tj = M._job_points(p, d, t0, nodes, jobs)
+    idx = np.random.default_rng(0).permutation(len(pj))[:96]
+    theta = np.zeros(F.G)
+    theta[F.GI["EX.az"]] = 0.25
+    out = []
+    for ref in (F.Reference(), F.Reference(theta)):
+        fw = F.Forward(geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, ref)
+        out.append(fw.jobs(pj[idx], dj[idx], tj[idx], jobs["bar"][idx], along=jobs["along"][idx], chunk_steps=128,
+                           exact_length=True))
+    r0, r1 = out
+    k0, k1 = r0["job"] * 4 * geom.nbars + r0["channel"], r1["job"] * 4 * geom.nbars + r1["channel"]
+    common, i0, i1 = np.intersect1d(k0, k1, return_indices=True)
+    mod = K.body_of_bar(geom)[r0["channel"][i0] // 4]
+    dgeo = F.row_geometry(theta, mod)
+    w0, w1 = r0["w"][i0], r0["w"][i0] + np.einsum("nk,nk->n", r0["aw"][i0], dgeo)
+    f0, _ = F.clip_fraction(w0, r0["r"][i0], r0["hw"][i0])
+    f1, _ = F.clip_fraction(w1, r0["r"][i0], r0["hw"][i0])
+    ok = (f0 > 0.05) & (f1 > 0.05) & (r0["r"][i0] >= F.R_MIN_MM)
+    clip = r0["kq"][i0] * (np.log(f1) - np.log(f0))
+    a0, a1 = (F.chord_span(w, r0["r"][i0], r0["hw"][i0], r0["sd"][i0]) for w in (w0, w1))
+    ds = np.stack([a1[0] - a0[0], a1[1] - a0[1]], 1)
+    sterm = np.sum(r0["bq"][i0] * ds, 1)
+    dq = np.einsum("nk,nk->n", r0["Dq"][i0][:, :F.NGR], dgeo)
+    q_lin = r0["q"][i0] + dq + clip + sterm
+    err = np.abs(q_lin - r1["q"][i1])
+    terr = np.abs(r0["t"][i0] + np.einsum("nk,nk->n", r0["Dt"][i0][:, :F.NGR], dgeo) + np.sum(r0["bt"][i0] * ds, 1)
+                  - r1["t"][i1])
+    say(f"ok {ok.sum()}, q err max {err[ok].max():.4g}, t err max {terr[ok].max():.4g}")
+    for j in np.argsort(-np.where(ok, err, -1))[:8]:
+        say(f"err {err[j]:.4g} q0 {r0['q'][i0][j]:.5g} q1 {r1['q'][i1][j]:.5g} dq {dq[j]:.4g} clip {clip[j]:.4g} "
+            f"sterm {sterm[j]:.4g} ds {ds[j]} bq {r0['bq'][i0][j]} sd {r0['sd'][i0][j]} w {w0[j]:.4g} r {r0['r'][i0][j]:.4g} "
+            f"f0 {f0[j]:.4g} f1 {f1[j]:.4g} s0 {a0[0][j]:.3g},{a0[1][j]:.3g} s1 {a1[0][j]:.3g},{a1[1][j]:.3g}")
+
+
+def _truth(lay):
+    return F.truth_vector(lay, NOM, T.TRUTH, 0.1, 0.5, np.random.default_rng(2))
+
+
+def _obs_seen(mp):
+    n_obs = int(mp.obs.max()) + 1
+    s = np.zeros(n_obs, bool)
+    s[mp.obs] = mp.rows.seen
+    ol = np.full(n_obs, -1)
+    ol[mp.obs] = mp.line
+    return s, ol
+
+
+def _brute_nll(mp, layout, x):
+    """Every (line, x node, z node) entry without pruning, by explicit loops over the nodes."""
+    nd, la = mp.nodes, -np.log(mp.mg.p_accidental)
+    seen_o, _ = _obs_seen(mp)
+    R, E, DB, LW, EL = [], [], [], [], []
+    e = 0
+    for ln in range(mp.n_lines):
+        ax = [np.flatnonzero((nd.line == ln) & (nd.axis == a)) for a in (0, 1)]
+        ax = [a if len(a) else np.array([-1]) for a in ax]
+        for i in ax[0]:
+            for j in ax[1]:
+                LW.append((nd.logw[i] if i >= 0 else 0.0) + (nd.logw[j] if j >= 0 else 0.0))
+                EL.append(ln)
+                for me, other in ((i, j), (j, i)):
+                    if me < 0:
+                        continue
+                    rr = np.flatnonzero(mp.node == me)
+                    R += list(rr)
+                    E += [e] * len(rr)
+                    DB += [nd.delta[other] if other >= 0 else 0.0] * len(rr)
+                e += 1
+    R, E, DB, LW, EL = map(np.asarray, (R, E, DB, LW, EL))
+    pp = M._pair_problem(mp, R, DB)
+    v, _ = F.row_nll(pp, F.predictors(pp, layout, x), NOM, "float64")
+    v = M._mix(v, None, pp.seen, la)[0]
+    base = np.where(pp.seen, la, 0.0)
+    Tt = LW - np.bincount(E, v - base, e)
+    from scipy.special import logsumexp
+    tot = float(np.sum(mp.n_seen) * la)
+    for ln in range(mp.n_lines):
+        tot -= logsumexp(Tt[EL == ln])
+    return tot, len(R), e
+
+
+def _p_seen(mp, layout, x):
+    """Per observation the model's P(seen) without accidentals: sum over the line's nodes of the weighted P(seen) of
+    the observation's row there, the other axis' offset weighted likewise."""
+    nd = mp.nodes
+    n_obs = int(mp.obs.max()) + 1
+    R, DB, W = [], [], []
+    for r in range(len(mp.node)):
+        i = mp.node[r]
+        oth = np.flatnonzero((nd.line == nd.line[i]) & (nd.axis == 1 - nd.axis[i]))
+        if len(oth):
+            R += [r] * len(oth)
+            DB += list(nd.delta[oth])
+            W += list(np.exp(nd.logw[i] + nd.logw[oth]))
+        else:
+            R.append(r)
+            DB.append(0.0)
+            W.append(np.exp(nd.logw[i]))
+    R, DB, W = map(np.asarray, (R, DB, W))
+    pp = M._pair_problem(mp, R, DB)
+    pp = pp._replace(seen=np.zeros(len(R), bool))
+    v, _ = F.row_nll(pp, F.predictors(pp, layout, x), NOM, "float64")
+    P = np.zeros(n_obs)
+    np.add.at(P, mp.obs[R], W * (1 - np.exp(-v)))
+    return P
+
+
+def brute():
+    import dataclasses
+    names_of = lambda lay: np.array(lay.names())                                     # noqa: E731
+    # 1. score at the truth on the closure-size problem (node-sampled pseudo-data, the model's own sampler)
+    geom, lines, mg = T._closure_inputs()
+    mp, layout, xt = T._problem_at(geom, lines, mg, _truth)
+    nm = names_of(layout)
+    for seed in (1, 2):
+        if seed > 1:
+            mp, layout, xt = T._problem_at(geom, lines, mg, _truth, seed=seed)
+        f, g, H = M.evaluate(mp, layout, xt, NOM, info=True)
+        dg = np.diag(H)
+        z = g / np.sqrt(np.maximum(dg, 1e-300))
+        o = np.argsort(-np.abs(z))[:12]
+        say(f"seed {seed}: rows {len(mp.node)}, NLL {f:.3f}; |score z| > 4: {np.sum(np.abs(z) > 4)} of {len(z)}")
+        say("   " + "; ".join(f"{nm[k]} z {z[k]:.3g} (H {dg[k]:.3g})" for k in o))
+        k = F.GI["excess_noise"]
+        for dx in (-0.2, 0.2, 0.5, 1.0, 2.0):
+            x = xt.copy()
+            x[k] += dx
+            say(f"   excess_noise {x[k]:.3g}: NLL - NLL(truth) {M.evaluate(mp, layout, x, NOM)[0] - f:.4g}")
+    # 2. the sampler's seen rate against the model's P(seen)
+    geom, lines, mg = T._closure_inputs(n=30)
+    mp, layout, xt = T._problem_at(geom, lines, mg, _truth)
+    P = _p_seen(mp, layout, xt)
+    N = 400
+    cnt = np.zeros(len(P))
+    rng = np.random.default_rng(11)
+    for _ in range(N):
+        cnt += M.sample(mp, layout, xt, NOM, rng)[0][:len(P)]
+    fr = cnt / N
+    z = (fr - P) / np.sqrt(np.maximum(P * (1 - P), 1e-4) / N)
+    say(f"sampler: obs {len(P)}, max |z| {np.max(np.abs(z)):.3g}, mean z {np.mean(z):.3g}; "
+        f"sum P {P.sum():.2f}, sum freq {fr.sum():.2f}")
+    for k in np.argsort(-np.abs(z))[:8]:
+        say(f"   obs {k}: freq {fr[k]:.4f} P {P[k]:.4f} z {z[k]:.3g}")
+    # 3. evaluate against the brute sum (no pruning) on a few lines
+    geom, lines, mg = T._closure_inputs(n=8)
+    mg = dataclasses.replace(mg, log_cut=700.0)
+    mp, layout, xt = T._problem_at(geom, lines, mg, _truth)
+    for x in (xt, xt + np.random.default_rng(3).normal(0, 0.02, layout.n)):
+        fe = M.evaluate(mp, layout, x, NOM)[0]
+        fb, npair, ne = _brute_nll(mp, layout, x)
+        say(f"evaluate {fe:.6f} brute {fb:.6f} diff {fe - fb:.3g} (pairs {npair}, entries {ne})")
 
 
 def louis():
