@@ -17,6 +17,8 @@ dropped before the fit and counted. The result is a JSON-ready dict.
   the injected value, with its standard error.
 - :func:`summarize`: bias, its error, pull mean and pull standard deviation over the converged replicas, against a
   truth.
+- :func:`width_bias`: the bias of the soft-membership model (``boundary="soft"``, the fits' default) from the same
+  replicas fitted at two soft widths (it grows like the width squared).
 - :func:`forecast`: the information of the shared parameters at a point with the lines profiled: the block Hessians
   averaged over toy observations drawn from the model (``pattern.simulate``; with a selection, each toy line redrawn
   until it passes, and the selection term in the likelihood, as in the fit), then profiled once. An Asimov-style
@@ -29,7 +31,9 @@ file. :func:`lines_from_crvline` converts ``objective.crvline`` fits (detector f
 CLI::
 
     python -m crvfastsim.align.closure fit SPEC LINES PULSES COUNTERS OUT [--replica i --n-replicas n] [--dtype f]
+    python -m crvfastsim.align.closure fit ... --soft-width w2                 # the same replicas at a second width
     python -m crvfastsim.align.closure summarize OUT RESULT... [--truth JSON] [--nominal RESULT...]
+    python -m crvfastsim.align.closure summarize OUT RESULT... --width-pair RESULT_AT_W2...
     python -m crvfastsim.align.closure forecast SPEC LINES COUNTERS OUT [--toys n] [--dtype f]
 """
 from __future__ import annotations
@@ -58,13 +62,13 @@ class FitSpec:
     expected slot time after re-centring each line on its pulses within ``recentre`` ns (null: no re-centring);
     ``sipm``: the SiPM model of the response, "frozen" (the linear response times the full model's per-slot factor at
     nominal, ``ChordResponse.freeze_sipm``; the default), "linear" (no factor) or "full" (the recovery scan: exact,
-    but its gradients cost ~50 MB per slot); ``boundary``: the response's substep membership, "soft" (smooth, over
-    ``soft_width`` mm, default ``expected_jax.SOFT_WIDTH_MM``, with ``nsub`` substeps shorter than that: what the
-    fit's damped steps need; ``expected`` module docstring), "fractional" (the default: continuous, but with
-    unbounded slopes where a line grazes a fibre hole or a rounded corner, at which fits can stall), true (the
-    sampled chain's substep sum, which jumps where a face or hole crosses a substep midpoint) or false; ``hessian``:
-    the fit's matrix, "gauss-newton" (the default: the response differentiated once, ``PatternLikelihood.objective``)
-    or "exact"; ``refreeze``: with ``sipm="frozen"``, that many more passes re-freezing the factor at the result and
+    but its gradients cost ~50 MB per slot); ``boundary``: the response's substep membership, "soft" (the default:
+    smooth, over ``soft_width`` mm, default ``expected_jax.SOFT_WIDTH_MM``, with ``nsub`` substeps shorter than that:
+    what the fit's damped steps need; ``expected`` module docstring), "fractional" (continuous, but with unbounded
+    slopes where a line grazes a fibre hole or a rounded corner, at which fits can stall), true (the sampled chain's
+    substep sum, which jumps where a face or hole crosses a substep midpoint) or false; ``hessian``: the fit's
+    matrix, "gauss-newton" (the default: the response differentiated once, ``PatternLikelihood.objective``) or
+    "exact"; ``refreeze``: with ``sipm="frozen"``, that many more passes re-freezing the factor at the result and
     fitting again (``PatternLikelihood.fit``)."""
     align: list
     yield_sectors: list = field(default_factory=list)
@@ -89,7 +93,7 @@ class FitSpec:
     value_noise: float = None
     p_mu: float = 3000.0
     sipm: str = "frozen"
-    boundary: object = "fractional"
+    boundary: object = "soft"
     soft_width: float = None
     hessian: str = "gauss-newton"
     refreeze: int = 1
@@ -272,7 +276,8 @@ def result_dict(lik, res, info, seconds):
     return dict(names=lik.glob.names, theta=res.theta.tolist(), errors=err.tolist(),
                 cov=None if cov is None else cov.tolist(), nll=res.nll, converged=bool(res.converged),
                 message=res.message, iterations=int(res.iterations), rejected_steps=int(res.rejected_steps),
-                dtype=np.dtype(lik.dtype).name, seconds=seconds,
+                dtype=np.dtype(lik.dtype).name, seconds=seconds, boundary=lik.resp.boundary,
+                soft_width=lik.resp.soft_width if lik.resp.boundary == "soft" else None,
                 **{k: v for k, v in info.items() if k != "lines"})
 
 
@@ -380,6 +385,34 @@ def paired_response(moved, nominal, injected):
                 response_sem=np.where(inj != 0, sem / np.abs(scale), np.nan).tolist())
 
 
+def width_bias(at_w, at_w2):
+    """The soft-membership bias of fits at width ``w`` (``at_w``) from the same replicas fitted at a second width
+    ``w2`` (``at_w2``; paired on their replica, as :func:`paired_response`). The soft model blurs a curved boundary by
+    about ``w^2 / radius`` (``align.expected``), so a fit's bias from it grows like ``w^2``: with the paired shift
+    ``D = fit(w2) - fit(w)``, the bias at ``w`` is ``D w^2 / (w2^2 - w^2)`` (``D / 3`` for ``w2 = 2 w``), relative to
+    the hard-edged model the sample was made with. Per parameter: the shift, the bias and their standard errors, and
+    the bias over the mean fit error at ``w``."""
+    widths = []
+    for rs in (at_w, at_w2):
+        ws = {r.get("soft_width") for r in rs}
+        if len(ws) != 1 or None in ws:
+            raise ValueError("each set needs one soft width (results of boundary='soft' fits), not "
+                             f"{sorted(map(str, ws))}")
+        widths.append(float(ws.pop()))
+    w, w2 = widths
+    if w == w2:
+        raise ValueError(f"the two sets have the same soft width {w}")
+    pr = paired_response(at_w2, at_w, {})
+    names = pr["names"]
+    nw = {_replica_key(r): r for r in at_w}
+    err = np.array([nw[k]["errors"] for k in nw if _usable(nw[k])], float).mean(0)
+    f = w * w / (w2 * w2 - w * w)
+    bias, sem = np.array(pr["shift"]) * f, np.array(pr["shift_sem"]) * abs(f)
+    return dict(names=names, n=pr["n"], n_unpaired=pr["n_unpaired"], n_left_out=pr["n_left_out"], soft_width=w,
+                soft_width_2=w2, shift=pr["shift"], shift_sem=pr["shift_sem"], bias=bias.tolist(),
+                bias_sem=sem.tolist(), bias_over_sigma=(bias / err).tolist())
+
+
 def _selected_toy(lik, g, nu, rng, max_rounds=200):
     """Toy observations of every line, each line redrawn until its pattern passes the likelihood's selection."""
     obs = PT.simulate(lik, g, nu, rng)
@@ -464,11 +497,13 @@ def main(argv=None):
     f.add_argument("--n-replicas", type=int)
     f.add_argument("--seed", type=int, default=0)
     f.add_argument("--dtype", choices=("float64", "float32"))
+    f.add_argument("--soft-width", type=float, help="the spec's soft_width, overridden (e.g. a width-bias refit)")
     s = sub.add_parser("summarize", help="bias and pulls over replica results, or a paired response")
     s.add_argument("out")
     s.add_argument("results", nargs="+")
     s.add_argument("--truth", help="JSON {name: value}")
     s.add_argument("--nominal", nargs="+", help="paired nominal results (paired on their replica): the response")
+    s.add_argument("--width-pair", nargs="+", help="the same replicas fitted at a second soft width: the soft bias")
     c = sub.add_parser("forecast", help="toy-averaged information of the spec at nominal")
     for a in ("spec", "lines", "counters", "out"):
         c.add_argument(a)
@@ -482,7 +517,11 @@ def main(argv=None):
     if args.cmd == "summarize":
         res = [_read(p) for p in args.results]
         truth = _read(args.truth) if args.truth else None
-        if args.nominal:
+        if args.nominal and args.width_pair:
+            ap.error("--nominal and --width-pair are separate summaries")
+        if args.width_pair:
+            _write(args.out, width_bias(res, [_read(p) for p in args.width_pair]))
+        elif args.nominal:
             nom = [_read(p) for p in args.nominal]
             _write(args.out, paired_response(res, nom, truth or {}))
         else:
@@ -500,6 +539,8 @@ def main(argv=None):
             lines = select_replica(lines, args.replica, args.n_replicas, args.seed)
         if args.dtype:
             spec.dtype = args.dtype
+        if args.soft_width is not None:
+            spec.soft_width = args.soft_width
         out = fit_lines(spec, L, lines, load_pulses(args.pulses), inputs)
         out.update(spec=spec.to_json(), replica=args.replica, n_replicas=args.n_replicas, seed=args.seed)
         _write(args.out, out)

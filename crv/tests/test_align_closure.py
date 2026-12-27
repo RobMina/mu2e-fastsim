@@ -73,6 +73,7 @@ def test_fit_from_pulses_recovers_injected_gaps_and_the_forecast_agrees(base):
     nu_fit = nu_true[info["lines"]]
     out = CL.fit_lines(spec, base["L"], base["lines"], pulses, base["inputs"])
     assert out["converged"], out["message"]
+    assert out["boundary"] == "soft" and out["soft_width"] == FIT["soft_width"]
     assert out["names"] == ["gap[0,0]", "gap[0,1]", "log_yield[A]", "tau[A]"]
     assert out["n_fit"] == info["n_fit"] >= 15 and out["dropped_reach"] == info["dropped_reach"]
     pull = (np.array(out["theta"]) - g_true) / np.array(out["errors"])
@@ -176,6 +177,31 @@ def test_summaries_and_paired_responses():
         CL.paired_response([dict(m, replica=None) for m in moved], nominal, {"a": 0.5})
 
 
+def test_width_bias_extrapolates_the_paired_shift_in_the_width_squared():
+    """Fits of the same replicas at w and 2 w: a bias b w^2 / w0^2 per fit gives the paired shift 3 b at w = w0, and
+    width_bias returns b; sets of mixed or equal widths, or of fits without a soft width, are refused."""
+    rng = np.random.default_rng(7)
+    th = 1.0 + rng.normal(0, 0.2, (50, 2))
+    b = np.array([0.03, -0.01])
+
+    def at(w):
+        return [dict(names=["a", "b"], theta=(t + b * (w / 0.15) ** 2).tolist(), errors=[0.2, 0.1], converged=True,
+                     replica=i, n_replicas=50, seed=0, boundary="soft", soft_width=w) for i, t in enumerate(th)]
+
+    wb = CL.width_bias(at(0.15), at(0.3))
+    assert wb["n"] == 50 and wb["soft_width"] == 0.15 and wb["soft_width_2"] == 0.3
+    np.testing.assert_allclose(wb["shift"], 3 * b, rtol=1e-9)
+    np.testing.assert_allclose(wb["bias"], b, rtol=1e-9)
+    np.testing.assert_allclose(wb["bias_over_sigma"], b / [0.2, 0.1], rtol=1e-9)
+    assert np.all(np.array(wb["bias_sem"]) < 1e-9)
+    with pytest.raises(ValueError, match="same soft width"):
+        CL.width_bias(at(0.15), at(0.15))
+    with pytest.raises(ValueError, match="one soft width"):
+        CL.width_bias(at(0.15)[:25] + at(0.2)[25:], at(0.3))
+    with pytest.raises(ValueError, match="one soft width"):
+        CL.width_bias([dict(r, soft_width=None) for r in at(0.15)], at(0.3))
+
+
 def test_lines_from_crvline_are_downward_unit_lines_through_the_reference_plane():
     from crvfastsim.objective import crvline as CLN, k2_forecast as K2
     out = dict(nev=3, okz=np.array([True, True, False]), okx=np.array([True, False, True]),
@@ -201,6 +227,14 @@ def test_summarize_cli(tmp_path):
     assert CL.main(["summarize", str(out), *paths, "--truth", str(truth)]) == 0
     s = json.loads(out.read_text())
     np.testing.assert_allclose(s["bias"], [0.0, 0.1], atol=1e-12)
+    pair = []
+    for i, w in enumerate([0.15, 0.3]):
+        p = tmp_path / f"w{i}.json"
+        p.write_text(json.dumps(dict(names=["a"], theta=[1.0 + 0.03 * (w / 0.15) ** 2], errors=[0.1], converged=True,
+                                     replica=0, n_replicas=1, seed=0, soft_width=w)))
+        pair.append(str(p))
+    assert CL.main(["summarize", str(out), pair[0], "--width-pair", pair[1]]) == 0
+    np.testing.assert_allclose(json.loads(out.read_text())["bias"], [0.03], rtol=1e-9)
 
 
 def test_spec_needs_every_sector_threshold(base):
