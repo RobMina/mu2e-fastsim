@@ -47,7 +47,9 @@ def base(tmp_path_factory):
 
 
 def _resp(b, pl, dtype="float64", **kw):
+    """The response with the linear SiPM (the fit's; the full recovery scan is too heavy for second derivatives)."""
     n = pl.cand.shape[0]
+    kw.setdefault("sipm", "linear")
     return AE.ChordResponse(b["L"], pl, b["cfg"], b["scfg"], b["tables"], b["pmap"], t0=np.full(n, 150.0),
                             beta=np.full(n, b["beta"]), dedx=np.full(n, DEDX), dtype=dtype, **kw)
 
@@ -70,7 +72,7 @@ def _vertical(L):
 
 
 def _likelihood(b, pl, dtype="float64", coincidence=None, prior_sigma=None, seed=5, g=None, nu=None, obs=None,
-                **kw):
+                model=MODEL, **kw):
     """A likelihood whose observations are ``obs`` or, by default, drawn from its own model at (g, nu) (default
     zeros)."""
     resp = _resp(b, pl, dtype, **kw)
@@ -78,11 +80,11 @@ def _likelihood(b, pl, dtype="float64", coincidence=None, prior_sigma=None, seed
     if obs is None:
         live = PT.simulated_slots(resp) & pl.valid[:, :, None]
         empty = PT.Observations(np.zeros(live.shape, bool), np.zeros(live.shape), live)
-        lik0 = PT.PatternLikelihood(resp, empty, MODEL, glob)
+        lik0 = PT.PatternLikelihood(resp, empty, model, glob)
         g = np.zeros(glob.size) if g is None else g
         nu = np.zeros((pl.cand.shape[0], 4)) if nu is None else nu
         obs = PT.simulate(lik0, g, nu, np.random.default_rng(seed))
-    return PT.PatternLikelihood(resp, obs, MODEL, glob, coincidence=coincidence, prior_sigma=prior_sigma)
+    return PT.PatternLikelihood(resp, obs, model, glob, coincidence=coincidence, prior_sigma=prior_sigma)
 
 
 def test_observations_take_the_largest_in_gate_pulse_of_each_slot(base):
@@ -150,14 +152,14 @@ def test_a_reflector_end_reads_no_pulses(base):
 
 def test_selection_probability_equals_enumeration(base):
     L = base["L"]
-    p, u = AF.lines(L, 8, seed=3, spread=0.1)
+    p, u = AF.lines(L, 48, seed=3, spread=0.1)
     pl = C.plan(L, p, u, margin=10.0, capacity=24)
     resp = _resp(base, pl)
     live = PT.simulated_slots(resp) & pl.valid[:, :, None]
     g = L.geom
     sec = g.sector[pl.cand]
     reach = [np.unique(g.layer[pl.cand[i][pl.valid[i] & (sec[i] == 0)]]).size for i in range(len(p))]
-    keep = np.flatnonzero(np.array(reach) >= 2)
+    keep = np.flatnonzero(np.array(reach) >= 2)[:8]
     assert keep.size >= 3
     live = live[keep]
     pl2 = C.LinePlan(pl.cand[keep], pl.valid[keep], pl.rel[keep], pl.u[keep], pl.margin)
@@ -205,7 +207,8 @@ def test_gradients_match_finite_differences(base, dtype, reflectors):
     x = (0.03 * np.random.default_rng(6).normal(size=ng + 4 * nl)).astype(dtype)
     # float64: the NLL sums expected PE over thousands of substeps (rounding a few tens of eps |f|); a step of 1e-4 (mm,
     # mrad, log units) keeps the difference quotient above that noise and > 0.4 mm from every kink
-    check_jacobian(F, x, rel_step=1e-4 if dtype == np.float64 else None).assert_ok()
+    # float32: per-line NLLs of a few hundred carry ~3e-5 of rounding, so a 5e-2 step (still > 0.4 mm from kinks)
+    check_jacobian(F, x, rel_step=1e-4 if dtype == np.float64 else 5e-2).assert_ok()
 
 
 def test_each_line_offset_enters_only_its_own_term(base):
@@ -277,22 +280,50 @@ def test_fit_of_selected_lines_recovers_injected_gaps(base):
     kept, as in data, and fitted with the selection term: pulls within 4 sigma (float64)."""
     L = base["L"]
     g_geo = L.geom
-    p, u = AF.lines(L, 90, seed=21, spread=0.15)
+    p, u = AF.lines(L, 240, seed=21, spread=0.15)
     pl = C.plan(L, p, u, margin=20.0, capacity=32)
     sec = g_geo.sector[pl.cand]
     reach = np.array([np.unique(g_geo.layer[pl.cand[i][pl.valid[i] & (sec[i] == 0)]]).size for i in range(len(p))])
-    keep = np.flatnonzero(reach >= 2)
+    keep = np.flatnonzero(reach >= 2)[:60]
+    assert keep.size >= 25
     pl = C.LinePlan(pl.cand[keep], pl.valid[keep], pl.rel[keep], pl.u[keep], pl.margin)
+    # thresholds near the typical PE, so that layers go silent and the selection removes lines
+    model = MODEL._replace(log_threshold=np.log([12.0, 12.0]))
     prior = np.array([1.0, 1.0, 2.0, 2.0])
     g_true = np.array([1.2, -0.6, 0.05, 0.03])
     nu_true = np.random.default_rng(22).normal(0, 1, (keep.size, 4)) * prior
-    toy = _likelihood(base, pl, prior_sigma=prior, seed=23, g=g_true, nu=nu_true, nsub=16, coincidence={"A": 2})
+    toy = _likelihood(base, pl, prior_sigma=prior, seed=23, g=g_true, nu=nu_true, nsub=16, coincidence={"A": 2},
+                      model=model)
     sel = PT.selected(toy.obs, toy.coinc)
-    assert 0.3 * sel.size < sel.sum() < sel.size                 # the selection removes some lines, not most
+    assert 15 <= sel.sum() < sel.size                            # the selection removes lines
     pl_s = C.LinePlan(pl.cand[sel], pl.valid[sel], pl.rel[sel], pl.u[sel], pl.margin)
     obs_s = PT.Observations(toy.obs.seen[sel], toy.obs.logq[sel], toy.obs.live[sel])
-    lik = _likelihood(base, pl_s, prior_sigma=prior, obs=obs_s, nsub=16, coincidence={"A": 2})
+    lik = _likelihood(base, pl_s, prior_sigma=prior, obs=obs_s, nsub=16, coincidence={"A": 2}, model=model)
     res = lik.fit(np.zeros(lik.glob.size))
     assert res.converged, res.message
     pull = (res.theta - g_true) / np.sqrt(np.diag(res.cov))
     assert np.all(np.abs(pull) < 4), pull
+
+
+def test_the_linear_sipm_with_a_frozen_factor_follows_the_full_model(base):
+    """sipm="linear" with :meth:`freeze_sipm` equals the full SiPM model at the freeze point and stays within 0.2 % of
+    it at a geometry moved by millimetres (the factor's change left out); the unfrozen linear response is reported."""
+    from crvfastsim.align import bars as BA
+    L = base["L"]
+    p, u = AF.lines(L, 12, seed=41, spread=0.15)
+    pl = C.plan(L, p, u, margin=10.0, capacity=24)
+    full = _resp(base, pl, sipm="full", nsub=16)
+    lin = _resp(base, pl, nsub=16)
+    th0 = BA.AlignParams.zeros(L)
+    r = lin.freeze_sipm(th0, base["params"], chunk_slots=97)          # an odd chunk exercises the chunking
+    assert r.shape == lin.shape and np.all(np.isfinite(r)) and np.all(r > 0) and np.all(r <= 1 + 1e-6)
+    a, b = np.asarray(full(th0, base["params"])["pe"]), np.asarray(lin(th0, base["params"])["pe"])
+    np.testing.assert_allclose(b, a, rtol=1e-10, atol=1e-12)
+    th = th0._replace(gap=th0.gap + 1.5, sector_offset=th0.sector_offset + np.array([[0.8, 0.0, -1.2], [0.0, 0.0, 0.0]]))
+    a, b = np.asarray(full(th, base["params"])["pe"]), np.asarray(lin(th, base["params"])["pe"])
+    on = a > 1.0
+    assert on.sum() > 50
+    rel = np.abs(b[on] / a[on] - 1)
+    print(f"frozen-factor linear SiPM vs full at a moved geometry: max {rel.max():.2e}, mean {rel.mean():.2e}; "
+          f"unfrozen linear / full at nominal: min {r[r < 1].min() if (r < 1).any() else 1:.4f}")
+    assert rel.max() < 2e-3
