@@ -461,5 +461,66 @@ def neargrid():
     print("err(brute 48x32, brute 96x64) one-line/se0/se0.5:",
           [err(a[1], b[1]) for a, b in zip(got[(48, 32)], got[(96, 64)])], flush=True)
 
+
+def mtrace():
+    """Marginal closure (as marginal_closures, float64): time every M.evaluate, and print the parameters and the
+    information diagonal when scoring holds a parameter, and at each outer pass."""
+    import sys as _s
+    import cProfile
+    import pstats
+    which = _s.argv[2] if len(_s.argv) > 2 else "continuous"
+    geom, lines, mg = T._closure_inputs()
+    orig = M.evaluate
+    st = {"n": 0, "x": None, "layout": None, "t": {}, "H": None}
+    prof = cProfile.Profile()
+
+    def ev(mp, layout, x, nom, **kw):
+        t0 = time.time()
+        prof.enable()
+        out = orig(mp, layout, x, nom, **kw)
+        prof.disable()
+        dt = time.time() - t0
+        key = (bool(kw.get("info", True)), bool(kw.get("louis", False)))
+        n, tot = st["t"].get(key, (0, 0.0))
+        st["t"][key] = (n + 1, tot + dt)
+        st["n"] += 1
+        st["x"], st["layout"] = np.array(x), layout
+        if out[2] is not None:
+            st["H"] = np.asarray(out[2])
+        if st["n"] % 10 == 0:
+            say(f"evaluate calls {st['n']}: (info, louis) -> (n, s) {st['t']}")
+        return out
+
+    def show(tag):
+        x, lay = st["x"], st["layout"]
+        if x is None:
+            return
+        nm = np.array(lay.names())
+        g = [i for i, n in enumerate(nm) if not (n.startswith("e[") or n.startswith("o["))]
+        H = st["H"]
+        say(f"--- {tag}: globals")
+        for i in g:
+            hd = "" if H is None else f"  I_ii {H[i, i]:.3g}"
+            say(f"   {nm[i]:22s} {x[i]: .5g}{hd}")
+
+    def log(msg):
+        say(msg)
+        if "lost their information" in msg or msg.startswith("outer"):
+            show(msg[:60])
+
+    M.evaluate = ev
+    try:
+        c = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=T.TRUTH,
+                      seed=7, dtype="float64", prior=T._prior(), forward=T._fake_forward(geom), log=log,
+                      sampling=which)
+        _report(c)
+    except Exception as err:                                                             # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        say(f"closure raised {err!r}")
+    finally:
+        say(f"evaluate totals {st['t']}")
+        pstats.Stats(prof).sort_stats("cumulative").print_stats(30)
+
 if __name__ == "__main__":
     globals()[sys.argv[1]]()

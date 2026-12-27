@@ -22,11 +22,11 @@ jobs:
   dbg:
     name: k2dbg (${{ matrix.case }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
-        case: ["neargrid"]
+        case: ["mtrace continuous", "mtrace nodes"]
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"
@@ -46,7 +46,7 @@ jobs:
           bash core/ci/offline_data.sh "$RUNNER_TEMP/offline_data"
           echo "MU2E_SEARCH_PATH=$RUNNER_TEMP/offline_data" >> "$GITHUB_ENV"
       - name: case
-        timeout-minutes: 85
+        timeout-minutes: 290
         run: |
           export PYTHONPATH=$GITHUB_WORKSPACE/crv:$GITHUB_WORKSPACE/core:$GITHUB_WORKSPACE/crv/tests
           cd crv && python -u tests/k2dbg.py ${{ matrix.case }}
