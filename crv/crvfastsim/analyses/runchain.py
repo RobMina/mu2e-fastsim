@@ -263,7 +263,10 @@ def _load_setup(rc, cfg, gdml_path, explicit_gdml, spec, calib, deviation, jax, 
                 conditions_metadata=conditions_metadata), timers
 
 
-def approximations_record(selection, jax, fused_response=False):
+PHOTON_SUBSTEP_LEVELS = {1: "substep", 4: "group4", 10: "group10"}
+
+
+def approximations_record(selection, jax, fused_response=False, photon_stride=None):
     """The approximations record of a run (mu2efastsim.approximations): ``selection`` is a Selection (the CLI), a
     config section ({preset: ..., NAME: LEVEL}) or None (the default levels). Python callers pass the options the
     levels set themselves (Selection.apply_kwargs); this only records them."""
@@ -277,11 +280,14 @@ def approximations_record(selection, jax, fused_response=False):
     if not jax:
         selection.set_effective("pulse_fit", "full_length", "no --jax: the NumPy response fits every waveform at "
                                                             "full length")
-    if selection.levels.get("photon_substeps") == "auto":
-        stride = auto_photon_stride(jax, fused_response)
-        selection.set_effective("photon_substeps", "group4" if stride == 4 else "substep",
-                                "level auto: group4 on the JAX path in float64, every substep otherwise")
-    return selection.record()
+    record = selection.record()
+    # the level photon_substeps resolves to (auto, or an explicit --photon-stride): its own key, since the framework
+    # counts an effective level as non-default
+    if photon_stride is None and selection.levels.get("photon_substeps") == "auto":
+        photon_stride = auto_photon_stride(jax, fused_response)
+    if photon_stride is not None:
+        record["resolved"] = {"photon_substeps": PHOTON_SUBSTEP_LEVELS.get(int(photon_stride), str(photon_stride))}
+    return record
 
 
 def _save_reco(path, outs, n_events, run_config, approximations=None, extra=None):
@@ -421,7 +427,7 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
                                 "unbanded_world", "no_below_world"})
     if removed:
         raise ValueError(f"runchain: options {removed} were removed (the transport subcommand keeps them)")
-    approx = approximations_record(approximations, jax, kw.get("fused_response", False))
+    approx = approximations_record(approximations, jax, kw.get("fused_response", False), kw.get("photon_stride"))
     caps = kw.get("capacities")   # crvfastsim.capacity.Capacities: fixed device shapes (resident JAX path)
     if caps is not None and not jax:
         raise ValueError("capacities need the JAX path")

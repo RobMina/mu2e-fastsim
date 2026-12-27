@@ -43,7 +43,8 @@ def test_each_level_reaches_its_runchain_option(monkeypatch):
     assert kw["below_msc"] is True
     kw = _runchain_kw(monkeypatch, ["--approx-preset", "fidelity"])
     assert kw["below_msc"] is True and kw["jax"] is False and kw["legacy_transport"] is False
-    assert kw["approximations"].non_default() == ["below_msc", "pulse_fit"]
+    assert kw["approximations"].non_default() == ["below_msc", "photon_substeps", "pulse_fit"]   # substep: stride 1
+    assert kw["photon_stride"] == 1
 
 
 def test_photon_float_level_reaches_runchain_and_is_refused_off_its_paths(monkeypatch):
@@ -75,17 +76,23 @@ def test_photon_substeps_level_reaches_runchain_and_is_refused_off_its_paths(mon
 
 def test_photon_substeps_auto_is_group4_in_float64_only(monkeypatch):
     """Level auto (the default): stride 4 on the JAX two-stage / resident path in float64, 1 in float32, without
-    --jax and with the fused response; the record names the resolved level."""
+    --jax and with the fused response; the record names the resolved level under "resolved" (not non-default), and
+    an explicit stride is what it records."""
     from mu2efastsim import precision as dprec
     for name, want in (("float64", 4), ("float32", 1)):
         monkeypatch.setattr(dprec, "FLOAT", np.dtype(name))
         assert runchain.auto_photon_stride(True) == want
         assert runchain.auto_photon_stride(False) == runchain.auto_photon_stride(True, fused_response=True) == 1
-        eff = runchain.approximations_record(None, jax=True)["effective"]
-        assert eff.get("photon_substeps", {}).get("level") == ("group4" if want == 4 else None)
+        r = runchain.approximations_record(None, jax=True)
+        assert r["non_default"] == [] and r["effective"] == {}
+        assert r["resolved"] == {"photon_substeps": "group4" if want == 4 else "substep"}
+        assert runchain.approximations_record(None, jax=False)["resolved"] == {"photon_substeps": "substep"}
     monkeypatch.setattr(dprec, "FLOAT", np.dtype("float64"))
-    r = runchain.approximations_record({"photon_substeps": "substep"}, jax=True)
-    assert r["non_default"] == ["photon_substeps"] and "photon_substeps" not in r["effective"]
+    for stride, level in ((1, "substep"), (10, "group10")):
+        assert runchain.approximations_record(None, jax=True, photon_stride=stride)["resolved"] == {
+            "photon_substeps": level}
+    r = runchain.approximations_record({"photon_substeps": "substep"}, jax=True, photon_stride=1)
+    assert r["non_default"] == ["photon_substeps"] and r["resolved"] == {"photon_substeps": "substep"}
 
 
 def test_option_against_the_level_is_refused(monkeypatch):
@@ -100,10 +107,8 @@ def test_record_of_runchain_marks_the_numpy_full_length_fit():
     assert r["levels"]["pulse_fit"] == "full_length" and r["selected"]["pulse_fit"] == "short_window"
     assert "pulse_fit" in r["effective"]
     r = runchain.approximations_record(None, jax=True)
-    f64 = runchain.auto_photon_stride(True) == 4
-    assert r["non_default"] == []
-    assert r["effective"] == ({"photon_substeps": {"level": "group4", "reason": r["effective"]["photon_substeps"]
-                                                   ["reason"]}} if f64 else {})
+    assert r["non_default"] == [] and r["effective"] == {}
+    assert r["resolved"] == {"photon_substeps": "group4" if runchain.auto_photon_stride(True) == 4 else "substep"}
     r = runchain.approximations_record({"preset": "fidelity"}, jax=False)
     assert r["preset"] == "fidelity" and r["levels"]["below_msc"] == "scattered"
     json.dumps(r)

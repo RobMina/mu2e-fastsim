@@ -279,8 +279,10 @@ behaviour and any stock-art route outside the chain's levels:
     `photon_substeps` needs a scint-fibre-fastsim with the arrivals_jax substep stride.
   - `photon_substeps` defaults to `auto`: group4 on the JAX two-stage or resident path when the device float is
     float64 (the W5 float64 default, decided 2026-12-27: validity 12/12 against stock, ×1.52 on one CPU core), and
-    every substep in float32 or off that path. The run record lists the resolved level under `effective`;
-    `--approx photon_substeps=substep` (or `--photon-stride 1`) keeps every substep in float64.
+    every substep in float32 or off that path (also with `photon_float=float32`: that pairing scored 12/12 too). The
+    run record names the resolved level under `resolved`; `--approx photon_substeps=substep` (or `--photon-stride 1`)
+    keeps every substep in float64. The level is runchain's: other entry points (vr4, r3, the veto chain,
+    response.bench) keep every substep.
 - **W6.** The W6 levels are record-only: the W6 commands record the selected level, and the switch itself is set
   where it lives (the `TRKFASTSIM_APPROX` and `MU2EFS_PULSE_KERNEL` environment variables, or the capacity file). The
   stock alternative is the native art mixers.
