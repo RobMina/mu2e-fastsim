@@ -70,9 +70,9 @@ def test_jax_chunk_keys_and_truth_routing(cond, monkeypatch):
     jax = pytest.importorskip("jax")
     calls, stats = [], {}
     monkeypatch.setattr(fastdigi, "load_steps", lambda p: _frame(cond))
-    def fake(st, nev, c, key, counters):
+    def fake(st, nev, c, key, counters, event_offset=0):
         assert c is cond and counters is stats
-        calls.append((nev, jax.random.key_data(key), st["ev"].copy()))
+        calls.append((nev, jax.random.key_data(key), st["ev"].copy(), event_offset))
         counters["calls"] = counters.get("calls", 0) + 1
         n = len(st["ev"])
         return {"ev": st["ev"].copy(), "sid": st["sid"].copy(), "step": np.repeat(np.arange(n)[:, None], 2, axis=1)}
@@ -82,11 +82,10 @@ def test_jax_chunk_keys_and_truth_routing(cond, monkeypatch):
     assert nstep == 3 and np.array_equal(keys, _keys()) and stats["calls"] == 3
     assert np.array_equal(d["ev"], [0, 1, 2])
     assert np.array_equal(d["step"], [[0, 0], [2, 2], [3, 3]])
-    for (nev, key, ev), offset in zip(calls, (0, 2, 4)):
+    for (nev, key, ev, event_offset), offset in zip(calls, (0, 2, 4)):   # one key; chunk-local ev, global offset
         assert nev == min(2, 5 - offset)
-        assert np.array_equal(key, jax.random.key_data(jax.random.fold_in(root, offset)))
+        assert np.array_equal(key, jax.random.key_data(root)) and event_offset == offset
         assert np.all((ev >= 0) & (ev < nev))
-    assert not np.array_equal(calls[0][1], calls[1][1])
 
 
 @pytest.mark.parametrize("backend", ["numpy", "jax"])

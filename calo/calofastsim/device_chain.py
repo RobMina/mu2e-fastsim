@@ -439,10 +439,11 @@ def gather_steps(lib: DeviceLibrary, q, donor, slot, n_steps):
     rel = a["step_relative_position"][src]
     dframe = a["donor_frame"][d[row]]
     delta = jnp.einsum("nij,nj->ni", dframe, rel, precision=_physics(dframe, rel))
-    s = slot[row]
-    target_xy = q["position"][row, :2] - a["origin"][s, :2]
-    angle = jnp.arctan2(target_xy[:, 1], target_xy[:, 0]) - a["donor_angle"][d[row]]
-    c, sn = jnp.cos(angle), jnp.sin(angle)
+    # the turn to the query azimuth depends only on the query row: computed per row, then gathered per step (the same
+    # numbers as per step, without an arctan2, cos and sin per step)
+    target_xy = q["position"][:, :2] - a["origin"][slot, :2]
+    angle = jnp.arctan2(target_xy[:, 1], target_xy[:, 0]) - a["donor_angle"][d]
+    c, sn = jnp.cos(angle)[row], jnp.sin(angle)[row]
     x, y = delta[:, 0], delta[:, 1]
     delta = jnp.stack([c * x - sn * y, sn * x + c * y, delta[:, 2]], axis=1)
     steps = dict(valid=valid, row=row, donor=d[row], angle_c=c, angle_s=sn, source=a["step_source"][src],
@@ -852,11 +853,14 @@ def fit_and_hits(resp: DeviceResponse, t, dg, pbt_reco, caps: Caps):
     return hits, jnp.maximum(n_hits - H, 0), stats
 
 
-def param_hits(resp: DeviceResponse, table, ev, t, st, crystal, depth, mapped, key, pbt_reco, caps: Caps):
+def param_hits(resp: DeviceResponse, table, ev, t, st, crystal, depth, mapped, key, pbt_reco, caps: Caps,
+               event_keys=None):
     """Hits from the parametric digi response (:mod:`calofastsim.param_response`; approximation
     ``digi_response=parametric``) instead of photoelectrons, digitisation and the template fit: per (event, crystal)
     cell the visible energy and energy-weighted time of the accepted steps (the rules of :func:`photoelectrons`),
-    then one table draw. Returns (hits as :func:`fit_and_hits`, overflow dict, stats)."""
+    then one table draw. ``event_keys`` (events, key), optional: one random key per batch event; each cell then
+    draws from its event's key folded with its crystal (draws independent of the batch), else from ``key``.
+    Returns (hits as :func:`fit_and_hits`, overflow dict, stats)."""
     import jax.numpy as jnp
     from . import param_response as PR
     from . import response_jax as rj
@@ -872,7 +876,12 @@ def param_hits(resp: DeviceResponse, table, ev, t, st, crystal, depth, mapped, k
                                  birks=cfg.birks, longitudinal=cfg.lru)
     ok, cev, ccr, E, T, over_cells = PR.cells(ev, cr, energy, hit_t, keep, resp.n_crystals, caps.rows,
                                               core_window=table.core_window)
-    hit, e, th = PR.draw(table, key, ok, E, T, T - window_end(cfg, t)[cev])
+    u = None
+    if event_keys is not None:
+        import jax
+        kc = jax.vmap(jax.random.fold_in)(event_keys[cev], ccr.astype(jnp.uint32))
+        u = jax.vmap(lambda k: jax.random.uniform(k, (2,), jnp.float64))(kc)
+    hit, e, th = PR.draw(table, key, ok, E, T, T - window_end(cfg, t)[cev], u=u)
     # the table's times carry no reco bunch-time smear: subtract this event's (pbt_reco - pbtime)
     shift = pbt_reco.astype(jnp.float64) - t["pbtime"].astype(jnp.float32).astype(jnp.float64)
     th = (th.astype(jnp.float64) - shift[cev]).astype(jnp.float32)
@@ -910,13 +919,18 @@ def _digi_table(digi_response):
     return PR.to_device(PR.load("default" if digi_response == "parametric" else digi_response))
 
 
-def _smeared_pbt(resp, t, k_pbt):
+def _smeared_pbt(resp, t, k_pbt, event_keys=None):
+    """The reco proton-bunch time per event: pbtime plus a Gaussian smear drawn from ``k_pbt``, or with
+    ``event_keys`` (events, key) from each event's own key folded with ``k_pbt`` (independent of the batch)."""
     import jax
     import jax.numpy as jnp
     pbt = t["pbtime"].astype(jnp.float32)
     if resp.pbt_reco_sigma > 0:
-        pbt = (pbt.astype(jnp.float64) + resp.pbt_reco_sigma *
-               jax.random.normal(k_pbt, pbt.shape, dtype=jnp.float64)).astype(jnp.float32)
+        if event_keys is None:
+            z = jax.random.normal(k_pbt, pbt.shape, dtype=jnp.float64)
+        else:
+            z = jax.vmap(lambda k: jax.random.normal(k, (), jnp.float64))(event_keys)
+        pbt = (pbt.astype(jnp.float64) + resp.pbt_reco_sigma * z).astype(jnp.float32)
     return pbt
 
 

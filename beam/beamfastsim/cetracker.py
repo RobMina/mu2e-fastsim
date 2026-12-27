@@ -332,7 +332,7 @@ class DeviceChain:
     observables). digi_cond: device digitiser conditions (.npz,
     trkfastsim.digi.digicond) or None (no digis). ce_unroll, ce_shrink: cechain_jax's unroll and bucket shrink
     factor (a large shrink compacts less often and compiles fewer bucket shapes). digi_chunk: events per digitiser
-    call (default 8,000; the random stream depends on the chunking, the distributions do not). resident_digis: use trkfastsim.digi.digi_resident (the same digis as digi_jax for the same keys and chunks,
+    call (default 8,000; the digis do not depend on it: each event's draws are keyed by its index in the batch). resident_digis: use trkfastsim.digi.digi_resident (the same digis as digi_jax for the same keys and chunks,
     with the packing on the device; both tracker device floats). albedo: the downstream albedo of the tracked electrons
     (trkfastsim.sim.albedo): "default" (the shipped Geant4 Run 1A library, on by default), a library .npz or
     albedo.Library, or None (off: the transport before the albedo); albedo_species "all" (the electron and its shower
@@ -612,8 +612,9 @@ class DeviceChain:
         """Device digitiser on the chain's steps (trkfastsim.digi.digi_jax; its host packing reads the steps once).
         event_timing: pbtime and event_length per event (default 0 and the conditions' event window). Returns the
         digis (host arrays, `ev` = event index of the batch). chunk: events per digitiser call (fewer, larger calls
-        are faster); a chunk beyond the digitiser's cluster capacity is split in two and retried. The random stream
-        depends on the chunking (keys are folded with each chunk's first event)."""
+        are faster); a chunk beyond the digitiser's cluster capacity is split in two and retried. One key for every
+        chunk, and each chunk's first event as the digitiser's event_offset: an event's draws are keyed by its index in
+        the batch, so the digis do not depend on the chunking or on a retry."""
         import jax
         from trkfastsim.digi import digi_jax
         chunk = self.digi_chunk if chunk is None else chunk
@@ -640,7 +641,7 @@ class DeviceChain:
             sub = {k: v[m] for k, v in st.items()}
             sub["ev"] = sub["ev"] - e0
             try:
-                d = digi_jax.digitize(sub, ne, self.cond, jax.random.fold_in(key, e0), **_timing(event_timing, e0, ne))
+                d = digi_jax.digitize(sub, ne, self.cond, key, event_offset=e0, **_timing(event_timing, e0, ne))
             except OverflowError:                     # beyond the digitiser's cluster capacity: halve the chunk
                 if ne == 1:
                     raise
@@ -677,7 +678,7 @@ class DeviceChain:
                 continue
             sub = chunk_steps(st, jnp.int64(a), jnp.int64(b - a), jnp.int64(e0), DR._b(b - a))
             try:
-                d, cnt = DR.digitize(sub, ne, self.cond, jax.random.fold_in(key, e0), nstep=b - a, padded=True,
+                d, cnt = DR.digitize(sub, ne, self.cond, key, nstep=b - a, padded=True, event_offset=e0,
                                      **_timing(event_timing, e0, ne), **elec)
             except OverflowError:                     # beyond the digitiser's cluster capacity: halve the chunk
                 if ne == 1:
