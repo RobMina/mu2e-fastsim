@@ -326,10 +326,15 @@ class ChordForward:
     shape, so one trace and compile serve them all: the union of the group's table keys, rows per key, slots and chord
     inputs rounded up to :func:`_bucket` sizes, substep capacities per key, each a high-water mark over the group's
     chunks. Padded rows have no substeps (``nsub`` 0) and write to a slot past the real ones, so they contribute exactly
-    zero; padded chord inputs are read by no row."""
+    zero; padded chord inputs are read by no row.
+
+    ``boundary``: ``expected_arrivals``' boundary mode. True (default): the sampled chain's substep sum, a step function
+    of the chord ends where a face or hole crosses a substep centre, with the continuous model's derivative.
+    "fractional": each substep counts the fraction of its interval inside the source region, so the value is continuous
+    in the chord ends and its derivative is the same (scint-fibre-fastsim #39); the K2 fit's forward uses it."""
 
     def __init__(self, geom, cfg, scfg, tables, pmap, dtype="float64", grid_ns=128, n_classes=32, chunk=1 << 12,
-                 sb=None, pad=True):
+                 sb=None, pad=True, boundary=True):
         from scintfibrefastsim.backends import sipm_expected_jax as SE
         from ..response import expected as EXP
         self.geom, self.cfg, self.scfg, self.tables = geom, cfg, scfg, tables
@@ -342,6 +347,7 @@ class ChordForward:
         self._ets = {}
         self._fns = {}          # compiled forwards by chunk signature, most recent last (at most MAX_FNS kept)
         self.pad = pad
+        self.boundary = boundary
         self._hw = {}           # per group: high-water shapes (rows and capacity per key, slots) and row templates
         self._prop = {}         # table key -> propagation (for keys a padded chunk carries without rows)
         self.n_compiles = 0     # forwards built (one per chunk signature)
@@ -439,7 +445,7 @@ class ChordForward:
                 # #32), the derivative of the continuous model behind the substep sum
                 o = EJ.expected_arrivals(ets[k], rows, S, t_ref=t_ref, grid=(t_ref, edges),
                                          interpolation="linear", chunk=self.chunk, SB=sbs[keys.index(k)],
-                                         hist_sources=("scint",), boundary=True)
+                                         hist_sources=("scint",), boundary=self.boundary)
                 counts, tsum, hist = counts + o["counts"], tsum + o["tsum"], hist + o["hist"]
                 scint = scint + o["source_counts"][0]
             h = hist * jnp.where(scint > 0, counts / jnp.where(scint > 0, scint, 1.0), 0.0)[:, None]

@@ -323,7 +323,10 @@ class Forward:
         self.body_bar = K.body_of_bar(geom)
         centres = K.sector_centres(geom)
         self.centre_s = np.stack([centres.get(s, np.zeros(3)) for s in K.TOP_SECTORS])
-        fwd = K.ChordForward(geom, cfg, scfg, tables, pmap, dtype=dtype, pad=pad)
+        # fractional substep membership: the value is continuous in the chord (the substep sum jumped by a substep's light
+        # where a fibre hole or face crossed a substep centre, 0.002-0.05 in log PE, while the derivative is the
+        # continuous model's), so a re-linearisation and the closures see the model the derivatives describe
+        fwd = K.ChordForward(geom, cfg, scfg, tables, pmap, dtype=dtype, pad=pad, boundary="fractional")
         fwd.cfg_p_mu = nom.p_mu
         has = self.body_bar >= 0
         la, ls = np.zeros(geom.nbars), np.zeros(geom.nbars)
@@ -336,7 +339,7 @@ class Forward:
         self._fns = None
         # the row structure (substep counts, table keys) per chunk of chords: a dict shared by the forwards of one fit
         # keeps the first reference's for every later one, so the forward is smooth in the reference (a substep
-        # count or table key that changes between references moved one line's q by 0.05 for any e_z step)
+        # count or table key that changed between references would move a row's q by a step)
         self.structure = structure
 
     def _functions(self):
