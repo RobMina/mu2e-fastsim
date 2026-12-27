@@ -77,7 +77,6 @@
   "tests/test_align_bars.py": 25,
   "tests/test_align_chords.py": 32,
   "tests/test_align_expected.py": 741,
-  "tests/test_align_sampled.py": 250,
   "tests/test_approximations.py": 0,
   "tests/test_background.py": 0,
   "tests/test_biasscan.py": 3,
