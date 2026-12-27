@@ -345,3 +345,24 @@ def test_the_linear_sipm_with_a_frozen_factor_follows_the_full_model(base):
     assert rel.mean() < 5e-3 and rel.max() < 5e-2
     lin.freeze_sipm(th, base["params"])
     np.testing.assert_allclose(np.asarray(lin(th, base["params"])["pe"]), a, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.slow
+def test_refreeze_fits_again_with_the_factor_at_the_result(base):
+    """fit(refreeze=1): the factor is re-frozen at the first pass's result and the second pass fits with it (its
+    returned NLL is the NLL of the re-frozen response at the result)."""
+    from crvfastsim.align import bars as BA
+    L = base["L"]
+    p, u = AF.lines(L, 12, seed=43, spread=0.15)
+    pl = C.plan(L, p, u, margin=20.0, capacity=24)
+    prior = np.array([1.0, 1.0, 2.0, 2.0])
+    g_true = np.array([1.5, -0.8, 0.05, 0.03])
+    toy = _likelihood(base, pl, prior_sigma=prior, seed=44, g=g_true, nsub=16)
+    lik = _likelihood(base, pl, prior_sigma=prior, obs=toy.obs, nsub=16)
+    r0 = np.array(lik.resp.freeze_sipm(BA.AlignParams.zeros(L), base["params"]))
+    res = lik.fit(np.zeros(lik.glob.size), refreeze=1)
+    assert res.converged, res.message
+    r1 = lik.resp.sipm_ratio.reshape(r0.shape)
+    assert np.max(np.abs(r1 - r0)) > 1e-6                       # the factor moved with the geometry
+    fresh = float(np.sum(np.asarray(lik.line_nll(jnp.asarray(res.theta), jnp.asarray(res.nu)), np.float64)))
+    np.testing.assert_allclose(res.nll, fresh, rtol=1e-10)

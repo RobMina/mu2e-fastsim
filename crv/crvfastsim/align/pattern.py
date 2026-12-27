@@ -368,7 +368,8 @@ class PatternLikelihood:
         NLL, differentiated exactly. The response's own second derivatives are not the model's: its tables are
         multilinear (no curvature between knots, none of the kinks) and its strip-face, hole and fibre crossings
         enter through ``stop_gradient`` boundary terms whose first derivatives only are exact. ``"exact"``:
-        ``jax_objective``, the traced Hessian of the whole NLL (for tests on smooth toys)."""
+        ``jax_objective``, the traced Hessian of the whole NLL (for tests on smooth toys). The compiled functions
+        hold the response's frozen SiPM factor as a constant: build them again after ``freeze_sipm``."""
         from hepsimlib.fit.blockfit import gauss_newton_objective, jax_objective
         if hessian == "exact":
             return jax_objective(self.line_nll, dtype=self.dtype)
@@ -396,7 +397,6 @@ class PatternLikelihood:
         from hepsimlib.fit.blockfit import fit_blocks
         if refreeze and getattr(self.resp, "sipm", None) != "linear":
             raise ValueError("refreeze needs a sipm='linear' response")
-        terms, value = self.objective(hessian)
         nu0 = np.zeros((self.n_lines, N_LINE)) if nu0 is None else np.asarray(nu0, np.float64)
         kw.setdefault("value_noise", 1e-3 if np.dtype(self.dtype) == np.float32 else 0.0)
         g = np.asarray(g0, np.float64)
@@ -406,6 +406,8 @@ class PatternLikelihood:
                 dp, du = line_offsets(self.frame, jnp.asarray(res.nu, self.dtype))
                 self.resp.freeze_sipm(theta, params, dp, du)
                 g, nu0 = res.theta, res.nu
+            # built per pass: the compiled objective holds the response's frozen factor as a constant
+            terms, value = self.objective(hessian)
             res = fit_blocks(terms, value, g, nu0, **kw)
             if not self.covers(res.theta, res.nu):
                 raise ValueError("the fitted geometry or line offsets leave the plan's margin: re-plan with a larger "
