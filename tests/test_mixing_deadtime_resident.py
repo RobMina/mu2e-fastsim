@@ -612,7 +612,7 @@ def test_block_rows_grow_to_the_demand(setup):
     assert wide["coinc_tiers"][-1] == [1, 3072, 8] and len(wide["coinc_tiers"]) == 5
     blk.grow(16, ["crv_coinc_tier_events", "crv_coinc_combinations"],
              {"coinc_tier_1_events": 33, "coinc_tier_2_slots": 12})
-    assert blk.tiers[16]["coinc_tiers"] == [[42, 256, 8], [8, 512, 12], [2, 1024, 8]]
+    assert blk.tiers[16]["coinc_tiers"] == [[42, 256, 8], [8, 512, 12], *R.DEVICE_COINC_BLOCK_TIERS[2:]]
 
 
 def test_blocks_finder_equals_the_host_finder(setup):

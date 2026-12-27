@@ -132,8 +132,11 @@ WINDOWS_MAX = 32
 # block goes to the narrowest tier that holds it, several blocks per row): [rows, hits, windows]. A row's width bounds
 # a block, not the busiest event, so the rows stay narrow (the finder's clustering costs hits^3 per row) and do not
 # regrow with each new busiest event. Rows grow to BLOCK_ROW_MARGIN x the rows the blocks needed (not bounded by u); a
-# block wider than the widest tier adds a one-row tier of its width (grow_hits), the narrower tiers unchanged.
-DEVICE_COINC_BLOCK_TIERS = [[32, 256, 8], [8, 512, 8], [2, 1024, 8]]
+# block wider than the widest tier adds a one-row tier of its width (grow_hits), the narrower tiers unchanged. The
+# defaults hold the demand of a census at the run2 intensities (three intensity tiers, 100 microbunches each: blocks
+# of up to 2,239 hits, at most 5 rows of 1,024-hit blocks and 2 blocks above 1,024 hits in a group, up to 18 windows
+# in the widest rows), so a run starts without regrowing: each regrowth recompiles the tier's program.
+DEVICE_COINC_BLOCK_TIERS = [[32, 256, 8], [8, 512, 8], [5, 1024, 9], [2, 2560, 18]]
 BLOCK_ROW_MARGIN = 1.25
 # the device finder's overflow flags: they grow the tier's finder buffers in place (not by promotion)
 COINC_FLAGS = ("crv_coinc_hits", "crv_coinc_tier_events", "crv_coinc_combinations")
