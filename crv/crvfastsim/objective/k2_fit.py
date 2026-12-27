@@ -410,17 +410,21 @@ class Forward:
                 real &= inside
                 if not real.any():
                     continue
-                # the chunk's chords (line inputs, bars, which are inside) name its structure; the geometry does not
-                skey = (s, b.tobytes(), np.asarray(p[idx]).tobytes(), np.asarray(d[idx]).tobytes(), inside.tobytes())
-                ca = None if self.structure is None else self.structure.get(skey)
-                if ca is None:
+                # the chunk's chords (line inputs, bars) name its structure, the geometry does not. A structure serves
+                # while every chord inside now was inside when it was built: a chord that a move takes out of its bar
+                # keeps its slots there (dropped above), so the others keep their substep counts (a new count moves
+                # a row's q through the per-substep rounding, by up to 0.08 in log PE)
+                skey = (s, b.tobytes(), np.asarray(p[idx]).tobytes(), np.asarray(d[idx]).tobytes())
+                hit = None if self.structure is None else self.structure.get(skey)
+                if hit is not None and not np.any(inside & ~hit[0]):
+                    ca = hit[1]
+                    self.fwd.adopt(ca)
+                else:
                     steps = K._steps_of_chords(geom, b, np.where(inside[:, None], loc, _dummy_chord(loc)),
                                                self.nom.p_mu, self.dedx)
                     ca = self.fwd.chunk_arrays(steps, np.full(len(b), K.MUON_PDG), np.arange(len(b)))
                     if self.structure is not None:
-                        self.structure[skey] = ca
-                else:
-                    self.fwd.adopt(ca)
+                        self.structure[skey] = (inside, ca)
                 val, jac = self.fwd.evaluate(ca, loc, group=group or s)
                 slot_step = np.empty(len(ca["slots"]), np.int64)
                 for k in ca["keys"]:
