@@ -77,7 +77,13 @@ def run(a):
                                        ("max_entry_distance", a.max_entry_distance), ("far", a.far)) if v is not None})
     g4_far = settings["selection"] == "nearest" and settings["far"] == "g4"
     if a.window_tiers:
-        settings["window_tiers"] = tuple(tuple(float(x) for x in t.split(":")) for t in a.window_tiers.split(","))
+        try:
+            tiers = tuple(tuple(float(x) for x in t.split(":")) for t in a.window_tiers.split(","))
+        except ValueError:
+            tiers = ()
+        if not tiers or any(len(t) != 2 for t in tiers):
+            raise SystemExit(f"--window-tiers needs QUERY_FRACTION:WINDOW_FRACTION[,...], not {a.window_tiers!r}")
+        settings["window_tiers"] = tiers
     if a.feature_float:
         settings["feature_float"] = a.feature_float
     lib = ec.pack_entrants(library, dtype=np.dtype(a.dtype), **settings)

@@ -212,10 +212,12 @@ def _sample(lb, qd, u):
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_window_tiers_give_the_same_donors(library, dtype):
+def test_window_tiers_give_the_same_donors(library, dtype, monkeypatch):
     """window_tiers (exact): the same donors, fallback, edge and far flags as the full window, for plans that fit and
-    plans too narrow (the full window), several distances and both far rules; refused off the nearest k=1 rule and
-    for malformed plans; without hepsimlib's tiered search the option is refused (fail-closed)."""
+    plans too narrow (the full window), several distances and both far rules, with both paths seen taken (hepsimlib's
+    diagnostics); refused off the nearest k=1 rule and for malformed plans; without hepsimlib's tiered search the
+    option is refused (fail-closed)."""
+    import inspect
     from hepsimlib import donors as D
     query = _queries(300, seed=21)
     u = np.random.default_rng(23).random(320)
@@ -225,7 +227,17 @@ def test_window_tiers_give_the_same_donors(library, dtype):
     if not hasattr(D, "nearest_in_window_tiered_jax"):
         with pytest.raises(RuntimeError, match="window_tiers"):
             ec.pack_entrants(library, max_entry_distance=20.0, window_tiers=((0.4, 0.25),), **kw)
-        return
+        pytest.skip("hepsimlib without nearest_in_window_tiered_jax: refusal checked, tiers untested")
+    paths = []
+    diagnostics = "diagnostics" in inspect.signature(D.nearest_in_window_tiered_jax).parameters
+    if diagnostics:
+        orig = D.nearest_in_window_tiered_jax
+
+        def spy(*args, **kwargs):   # records which path (tiers or the full-window fallback) each call took
+            nearest, far, fits = orig(*args, diagnostics=True, **kwargs)
+            jax.debug.callback(lambda f: paths.append(bool(f)), fits)
+            return nearest, far
+        monkeypatch.setattr(D, "nearest_in_window_tiered_jax", spy)
     tiered = 0
     for dmax, far in ((5.0, "g4"), (20.0, "cell"), (80.0, "g4")):
         ref = _sample(ec.pack_entrants(library, max_entry_distance=dmax, far=far, **kw), qd, u)
@@ -235,6 +247,8 @@ def test_window_tiers_give_the_same_donors(library, dtype):
             for got, want in zip(_sample(lib, qd, u), ref):
                 np.testing.assert_array_equal(got, want)
     assert tiered >= 3
+    if diagnostics:
+        assert True in paths and False in paths, paths   # the tiers ran, and so did the fallback
     for bad in (((0.5, 1.0),), ((0.6, 0.2), (0.5, 0.4)), ((0.3, 0.5), (0.3, 0.4)), ()):
         with pytest.raises(ValueError, match="window_tiers"):
             ec.pack_entrants(library, max_entry_distance=20.0, window_tiers=bad, **kw)

@@ -32,6 +32,7 @@ sampler's (:func:`entrants.sample`), so the W7 setting is passed explicitly.
 from __future__ import annotations
 
 import dataclasses
+import warnings
 
 import numpy as np
 from hepsimlib import donors as D
@@ -216,10 +217,14 @@ def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=Non
             W = nearest_meta["window"]
             widths = [max(1, int(np.ceil(w * W))) for _, w in window_tiers]
             plan = tuple((f, wd) for (f, _), wd in zip(window_tiers, widths) if wd < W)   # narrower than the window
+            nearest_meta["window_tiers_requested"] = window_tiers
             try:
                 nearest_meta["window_tiers"] = D.window_tiers(W, plan) if plan else None
-            except ValueError:   # a window too small for distinct widths: untiered (the same donors)
+            except ValueError:   # a window too small for distinct widths
                 nearest_meta["window_tiers"] = None
+            if nearest_meta["window_tiers"] is None:   # untiered: the same donors, no speed-up
+                warnings.warn(f"window_tiers {window_tiers}: no distinct tier narrower than the window ({W} rows); "
+                              "the nearest search runs untiered", RuntimeWarning, stacklevel=2)
     meta = dict(entrants=int(len(phi)), steps=int(len(step_crystal)), occupied_cells=int(len(counts)),
                 max_cell=int(counts.max(initial=0)), max_steps=int(np.diff(a["offsets"]).max(initial=0)),
                 d_edge=float(d_edge), key_neighbors=int(key_neighbors),
