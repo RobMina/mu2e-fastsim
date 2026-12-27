@@ -39,9 +39,16 @@ finite.
 The candidate bars of each line are fixed by the plan: every step must stay inside its margin
 (:func:`chords.covers`); :meth:`PatternLikelihood.fit` checks the result and raises if it does not.
 
+**Response for fits.** The damped Newton steps test themselves on the NLL, so the response must be continuous where its
+derivative says it is: build it with ``boundary="fractional"`` (the substep sum jumps where a strip face or fibre hole
+crosses a substep midpoint, and the fit stalls there) and ``sipm="linear"`` with
+:meth:`expected.ChordResponse.freeze_sipm` (second derivatives through the full SiPM scan do not fit in memory).
+
 Usage::
 
-    resp = expected.ChordResponse(L, pl, cfg, scfg, tables, pmap, t0=t0, beta=beta, dedx=dedx)
+    resp = expected.ChordResponse(L, pl, cfg, scfg, tables, pmap, t0=t0, beta=beta, dedx=dedx,
+                                  boundary="fractional", sipm="linear")
+    resp.freeze_sipm(theta0, params0)
     obs = observe(resp, line_event, pulses, t_expected=resp(theta0, params0)["time"], window=(-20.0, 30.0))
     glob = Globals(L, params0, align=[("gap", (0, 0)), ("gap", (0, 1))], yield_sectors=[0], threshold_sectors=[0])
     lik = PatternLikelihood(resp, obs, ChargeModel(np.log(thresholds), threshold_width=0.15), glob,
