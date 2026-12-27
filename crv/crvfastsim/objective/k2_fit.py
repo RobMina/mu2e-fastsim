@@ -242,7 +242,9 @@ class Linearization(NamedTuple):
     """Per row of the forward (one per line, crossed bar, SiPM): the key ``line * n_channels + channel``, the
     sector (index into TOP_SECTORS) and module (index into TOP_MODULES), the expected log PE ``q`` and mean time ``t``
     at the reference, their derivatives ``Dq``, ``Dt`` [n, NGR + 2] in the row's geometry columns (GEO_COLS) and its log
-    attenuation and log speed, and the T1 reflected fraction ``refl`` (0 elsewhere)."""
+    attenuation and log speed, and the T1 reflected fraction ``refl`` (0 elsewhere). ``exact``: the forward's
+    exact-length slots (``Forward.jobs(exact_length=True)``: w, r, hw, aw, kq, sd, bq, bt), so a chord a geometry
+    move clips at a face keeps its exact length (:func:`predictors`); None without them."""
     key: np.ndarray
     line: np.ndarray
     channel: np.ndarray
@@ -253,6 +255,7 @@ class Linearization(NamedTuple):
     Dq: np.ndarray
     Dt: np.ndarray
     refl: np.ndarray
+    exact: dict = None
 
 
 def reflected_fraction(geom, cfg, tables, nom, ch, xloc, atten_ratio):
@@ -469,20 +472,26 @@ def _dummy_chord(loc):
     return d
 
 
+EXACT_KEYS = ("w", "r", "hw", "aw", "kq", "sd", "bq", "bt")
+
+
 def linearize(lines, geom, cfg, scfg, tables, pmap, nom, ref, *, detector_z0_mm, dtype="float64", chunk_steps=1024,
-              sectors=K.TOP_SECTORS, pad=True, log=print):
+              sectors=K.TOP_SECTORS, pad=True, exact_length=True, log=print):
     """:class:`Linearization` of every exact-chord row of ``lines`` at reference ``ref`` (the forecast's crossings:
-    both broad faces inside the edge margin, so the chords are not clipped)."""
+    both broad faces inside the edge margin at the nominal geometry). ``exact_length``: carry the exact clipped
+    length, so a chord that a geometry move (the reference's, or the fit's away from it) takes to a face is clipped
+    exactly, not through the clipped chord's derivatives (singular there)."""
     p, d, t0 = K.lines_to_mu2e(lines, detector_z0_mm)
     il, bar = K.crossings(p, d, geom, nom.margin_mm, sectors)
     fw = Forward(geom, cfg, scfg, tables, pmap, nom, ref, dtype=dtype, pad=pad)
-    r = fw.jobs(p[il], d[il], t0[il], bar, chunk_steps=chunk_steps, log=log)
+    r = fw.jobs(p[il], d[il], t0[il], bar, chunk_steps=chunk_steps, log=log, exact_length=exact_length)
     nch = 4 * geom.nbars
     line = il[r["job"]]
     names = list(geom.sector_names)
     lin = Linearization(line * nch + r["channel"], line, r["channel"],
                         np.array([K.TOP_SECTORS.index(names[i]) for i in geom.sector[r["channel"] // 4]], np.int64),
-                        fw.body_bar[r["channel"] // 4], r["q"], r["t"], r["Dq"], r["Dt"], r["refl"])
+                        fw.body_bar[r["channel"] // 4], r["q"], r["t"], r["Dq"], r["Dt"], r["refl"],
+                        {k: r[k] for k in EXACT_KEYS} if exact_length else None)
     if len(np.unique(lin.key)) != len(lin.key):
         raise ValueError("two forward rows of one (line, channel)")
     return lin
@@ -563,7 +572,7 @@ class Problem(NamedTuple):
     hi: np.ndarray
     lthr0: np.ndarray
     ref: object
-    # exact clipped length (k2_marginal; None in the exact-chord fit): see Forward.jobs(exact_length=True)
+    # exact clipped length (None without it): see Forward.jobs(exact_length=True)
     w: np.ndarray = None
     r: np.ndarray = None
     hw: np.ndarray = None
@@ -592,8 +601,13 @@ def match(lin, obs, layout, ref, log=print):
     if np.any(lin.module[ia] < 0):
         raise ValueError("a row of a bar outside the top modules")
     mod = lin.module[ia]
+    ex = {}
+    if lin.exact is not None:
+        ex = {k: np.asarray(lin.exact[k])[ia] for k in EXACT_KEYS}
+        ex["aw"] = as_local(ex["aw"], mod, 0)
     return Problem(ci, lin.sector[ia], mod, lin.q[ia], lin.t[ia], as_local(lin.Dq[ia], mod), as_local(lin.Dt[ia], mod),
-                   lin.refl[ia], obs.seen[ib], obs.logq[ib], obs.t[ib], obs.lo[ib], obs.hi[ib], obs.lthr0[ib], ref)
+                   lin.refl[ia], obs.seen[ib], obs.logq[ib], obs.t[ib], obs.lo[ib], obs.hi[ib], obs.lthr0[ib], ref,
+                   **ex)
 
 
 def start_vector(layout, nom, theta=None):
