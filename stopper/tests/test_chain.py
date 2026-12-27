@@ -188,6 +188,23 @@ def test_saved_entrants_redo_the_calo_cut_without_the_tracker(monkeypatch):
         CH.Chain(ch.stack, None, ch.dc, None, None, envelope=ch.envelope, keep_entrants=True)
 
 
+def test_golden_calo_lifts_the_w7_library_guard(monkeypatch):
+    """golden-calo builds its chain with any_library=True; the golden run keeps W7's hash guard."""
+    import argparse
+    from calofastsim import w7_arm
+    from calofastsim.showers import entrants as EN
+    from stopperfastsim import calo_entry as CE
+    seen = []
+    monkeypatch.setattr(EN, "load", lambda path: ({}, {}))
+    monkeypatch.setattr(w7_arm, "response", lambda path, dtype: None)
+    monkeypatch.setattr(CE, "disk_geometry", lambda lib: "geo")
+    monkeypatch.setattr(CE, "make_calo_chain", lambda lib, resp, dtype, any_library=False: seen.append(any_library))
+    a = argparse.Namespace(calo_library="lib.npz", calo_inputs="cal", dtype="float64")
+    M._calo(a)
+    M._calo(a, any_library=True)
+    assert seen == [False, True]
+
+
 def test_golden_calo_guards(monkeypatch, tmp_path):
     monkeypatch.delenv("HEPSIMK_DEVICE_FLOAT", raising=False)
     summ = tmp_path / "g.json"

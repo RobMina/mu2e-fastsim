@@ -182,15 +182,35 @@ def entrants_from_tracker(final, geo, rng, loss=None):
     return out[cols], missed
 
 
+def check_same_geometry(a, b, tol_mm=0.1):
+    """Raise ValueError unless two `disk_geometry` results place the same disks: ids, origins, axes, front and back
+    planes, radii and inner-edge depth bins (within `tol_mm`, axes within 1e-6). `reclassify` is exact only for
+    entrants saved with the geometry it is given."""
+    bad = [] if np.array_equal(a.ids, b.ids) else ["ids"]
+    if not bad:
+        for k in ("origin", "front", "back", "inner", "outer", "depth"):
+            x, y = np.asarray(getattr(a, k), float), np.asarray(getattr(b, k), float)
+            if x.shape != y.shape or not np.allclose(x, y, rtol=0.0, atol=tol_mm):
+                bad.append(k)
+        if not np.allclose(a.rot, b.rot, rtol=0.0, atol=1e-6):
+            bad.append("rot")
+    if bad:
+        raise ValueError(f"calorimeter geometries differ in {', '.join(bad)}: saved entrants need the geometry they "
+                         "were saved with")
+
+
 def reclassify(ent, geo, rng, loss=None, eps_mm=1e-3):
     """Saved S5 entrants (`entrants_from_tracker` columns, e.g. golden --save-entrants) under `geo`'s entry rule.
+    `geo` must be the geometry the entrants were saved with (`check_same_geometry`).
 
     A saved entry that `geo` still allows (a front-face entry, or an inner-edge entry inside `inner_edge_range`) is
     kept as it is. Any other (an inner-edge crossing outside that range, which S5 counted before the range ended at
-    the front and back VD planes) has no valid entry between its line's start and the saved point, so its first
-    entry under `geo` is the line's next one: S5 follows the straight line again from `eps_mm` before the saved
-    point, with the saved energy, time and the same `loss` over the extra path (`entrants_from_tracker`). Returns
-    (entrants, counts: kept, moved, dropped)."""
+    the front and back VD planes) has no valid entry between its line's start and the saved point (the current
+    rule only narrowed the inner-edge range), so its first entry under `geo` is the line's next one: S5 follows the
+    straight line again from `eps_mm` before the saved point, with the saved energy and time and `loss` over the
+    extra path (`entrants_from_tracker`). The geometry is exact; the loss over the extra path is a new draw. Rows keep
+    their order (a moved row in its place, a dropped one removed). Returns (entrants, counts: kept, moved,
+    dropped)."""
     from calofastsim.showers import entrants as E
     cols = KEY + ["stop", "pdg", "disk", "face", "time", "T_entry", "lx", "ly", "lz", "lpx", "lpy", "lpz"]
     if not len(ent):
@@ -210,13 +230,16 @@ def reclassify(ent, geo, rng, loss=None, eps_mm=1e-3):
     x = geo.origin[kr] + np.einsum("nij,nj->ni", geo.rot[kr], redo[["lx", "ly", "lz"]].to_numpy(float))
     p = np.einsum("nij,nj->ni", geo.rot[kr], redo[["lpx", "lpy", "lpz"]].to_numpy(float))
     u = p / np.linalg.norm(p, axis=1)[:, None]
-    final = redo[KEY + ["stop", "pdg"]].reset_index(drop=True)
+    final = redo[KEY + ["pdg"]].reset_index(drop=True)
+    final["stop"] = redo.index.to_numpy()                      # the row, to put each moved entrant back in place
     final[["x", "y", "z"]] = x - u * eps_mm
     final[["px", "py", "pz"]] = p
     final["t"], final["status"] = redo["time"].to_numpy(float), 0
     moved, _ = entrants_from_tracker(final, geo, rng, loss=loss)
-    out = pd.concat([ent[ok][cols], moved[cols]], ignore_index=True)
-    out = out.sort_values(KEY + ["stop", "time"], kind="stable").reset_index(drop=True)
+    row = moved["stop"].to_numpy()
+    moved["stop"] = ent["stop"].to_numpy()[row]
+    moved.index = row
+    out = pd.concat([ent[ok][cols], moved[cols]]).sort_index(kind="stable").reset_index(drop=True)
     return out, dict(kept=int(ok.sum()), moved=len(moved), dropped=int(len(redo) - len(moved)))
 
 

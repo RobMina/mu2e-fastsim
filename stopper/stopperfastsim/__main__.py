@@ -337,9 +337,10 @@ def _abs(path):
 
 def cmd_golden_calo(a):
     """S5 and G5 again on a golden run's saved entrants with another calorimeter library (any library: W7's hash
-    guard applies to the golden run only). The saved entrants first go through S5's entry rule with this library's
-    geometry (calo_entry.reclassify), so a run saved before the inner edge ended at the VD planes is redone under
-    the current rule."""
+    guard applies to the golden run only; the summary records the library's content hash). The library must place the
+    disks where the golden run's library did (calo_entry.check_same_geometry). The saved entrants first go through
+    S5's entry rule with this geometry (calo_entry.reclassify), so a run saved before the inner edge ended at the VD
+    planes is redone under the current rule."""
     import pandas as pd
     env_dt = os.environ.get("HEPSIMK_DEVICE_FLOAT")
     if env_dt and env_dt != a.dtype:
@@ -359,6 +360,9 @@ def cmd_golden_calo(a):
     from . import chain as CH
     ent = pd.read_parquet(a.entrants)
     geo, cc = _calo(a, any_library=True)
+    if src.get("calo_library") and os.path.abspath(src["calo_library"]) != os.path.abspath(a.calo_library):
+        from calofastsim.showers import entrants as EN
+        CE.check_same_geometry(CE.disk_geometry(EN.load(src["calo_library"])[0]), geo)
     saved = len(ent)
     ent, moved = CE.reclassify(ent, geo, np.random.default_rng([int(a.seed), int(src["chunk"]), int(src["first"]), 6]))
     key = jax.random.fold_in(jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(int(a.seed)),
@@ -369,8 +373,9 @@ def cmd_golden_calo(a):
     counts.update({f"calo_{k.removeprefix('calo_')}": int(v) for k, v in n.items()})
     counts.update({f"s5_entrants_{k}": int(v) for k, v in moved.items()})
     summary = dict(golden_summary=_abs(a.golden_summary), rows=_abs(a.rows), entrants=_abs(a.entrants),
-                   entrant_rows=saved, decays=len(out), calo_library=_abs(a.calo_library), dtype=a.dtype,
-                   seed=a.seed, window_ns=src["window_ns"], gun_window_ns=src["gun_window_ns"], counts=counts,
+                   entrant_rows=saved, decays=len(out), calo_library=_abs(a.calo_library),
+                   calo_library_hash=cc.library_hash, dtype=a.dtype, seed=a.seed, window_ns=src["window_ns"],
+                   gun_window_ns=src["gun_window_ns"], counts=counts,
                    wall_seconds=time.perf_counter() - t_start)
     with open(a.summary, "w") as fh:
         json.dump(summary, fh, indent=1, default=float)

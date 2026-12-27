@@ -290,3 +290,56 @@ def test_reclassify_saved_entrants_under_the_current_inner_edge_rule():
     assert m.T_entry == pytest.approx(ent.T_entry[1]) and m.time > 5.0
     same, n0 = CE.reclassify(ent.iloc[[0, 3]], g, np.random.default_rng(0))
     assert n0 == dict(kept=2, moved=0, dropped=0)
+    pd.testing.assert_frame_equal(same, ent.iloc[[0, 3]][out.columns].reset_index(drop=True))
+
+
+def _turned_library():
+    """The toy library with disk 1 turned by 90 degrees about its axis and moved 30 mm in x, and back VDs."""
+    lib = _library()
+    lib["geometry_disk_origin_x"] = np.array([0.0, 30.0])
+    lib["geometry_disk_axis_x_x"], lib["geometry_disk_axis_x_y"] = np.array([1.0, 0.0]), np.array([0.0, 1.0])
+    lib["geometry_disk_axis_y_x"], lib["geometry_disk_axis_y_y"] = np.array([0.0, -1.0]), np.array([1.0, 0.0])
+    lib["geometry_vd_id"] = np.append(lib["geometry_vd_id"], [74, 76])
+    lib["geometry_vd_position_z"] = np.append(lib["geometry_vd_position_z"], [-FRONT_LOCAL, DZ - FRONT_LOCAL])
+    return lib
+
+
+def test_reclassify_equals_s5_under_the_current_rule(monkeypatch):
+    """Entrants saved under the old rule (inner edge anywhere in the depth bins) and reclassified are the entrants
+    S5 gives under the current rule, row for row (no loss): random lines, a turned and moved second disk, back VDs."""
+    g = CE.disk_geometry(_turned_library(), shift="nominal")
+    rng = np.random.default_rng(12)
+    n = 4000
+    r = INNER_R * np.sqrt(rng.random(n)) * 0.95
+    a = rng.uniform(0, 2 * np.pi, n)
+    z = rng.uniform(-400.0, DZ + 150.0, n)
+    c = rng.uniform(-0.3, 0.6, n)                              # axial share: forward, sideways and backward lines
+    b = rng.uniform(0, 2 * np.pi, n)
+    d = np.column_stack([np.sqrt(1 - c ** 2) * np.cos(b), np.sqrt(1 - c ** 2) * np.sin(b), c]) * 30.0
+    f = _final([(r[i] * np.cos(a[i]), r[i] * np.sin(a[i]), z[i], *d[i], 10.0, 0) for i in range(n)])
+    no_loss = lambda rng, m, p, L: 0.0 * L
+    with monkeypatch.context() as mp:
+        mp.setattr(CE, "inner_edge_range", lambda geo, k: geo.depth)          # the rule before the fix
+        old, _ = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=no_loss)
+    new, _ = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=no_loss)
+    rec, counts = CE.reclassify(old, g, np.random.default_rng(1), loss=no_loss)
+    assert counts["moved"] > 20 and counts["dropped"] > 20 and counts["kept"] > 1000
+    assert set(new.disk) == {0, 1} and (new.disk == 1).sum() > 100
+    assert rec.stop.tolist() == new.stop.tolist()
+    for col in ("disk", "face", "pdg", "run", "subrun", "event"):
+        np.testing.assert_array_equal(rec[col].to_numpy(), new[col].to_numpy())
+    np.testing.assert_allclose(rec[["lx", "ly", "lz"]].to_numpy(), new[["lx", "ly", "lz"]].to_numpy(), atol=1e-6)
+    np.testing.assert_allclose(rec[["lpx", "lpy", "lpz"]].to_numpy(), new[["lpx", "lpy", "lpz"]].to_numpy(), rtol=1e-9)
+    np.testing.assert_allclose(rec.time.to_numpy(), new.time.to_numpy(), atol=1e-5)
+    np.testing.assert_allclose(rec.T_entry.to_numpy(), new.T_entry.to_numpy(), rtol=1e-12)
+
+
+def test_check_same_geometry():
+    a = CE.disk_geometry(_library(), shift="nominal")
+    CE.check_same_geometry(a, CE.disk_geometry(_library(), shift="nominal"))
+    moved = _library()
+    moved["geometry_disk_origin_x"] = np.array([0.0, 1.0])
+    with pytest.raises(ValueError, match="origin"):
+        CE.check_same_geometry(a, CE.disk_geometry(moved, shift="nominal"))
+    with pytest.raises(ValueError, match="back"):
+        CE.check_same_geometry(a, CE.disk_geometry(_turned_library(), shift="nominal"))
