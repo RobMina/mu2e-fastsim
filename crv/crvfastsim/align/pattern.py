@@ -42,7 +42,9 @@ The candidate bars of each line are fixed by the plan: every step must stay insi
 **Response for fits.** The damped Newton steps test themselves on the NLL, so the response must be continuous where its
 derivative says it is: build it with ``boundary="fractional"`` (the substep sum jumps where a strip face or fibre hole
 crosses a substep midpoint, and the fit stalls there) and ``sipm="linear"`` with
-:meth:`expected.ChordResponse.freeze_sipm` (second derivatives through the full SiPM scan do not fit in memory).
+:meth:`expected.ChordResponse.freeze_sipm` (derivatives through the full SiPM scan do not fit in memory; re-freeze at
+the result with ``fit(refreeze=1)``). The fit's matrix is the generalized Gauss-Newton one
+(:meth:`PatternLikelihood.objective`): the response is differentiated once, the likelihood of its PE exactly twice.
 
 Usage::
 
@@ -53,7 +55,7 @@ Usage::
     glob = Globals(L, params0, align=[("gap", (0, 0)), ("gap", (0, 1))], yield_sectors=[0], threshold_sectors=[0])
     lik = PatternLikelihood(resp, obs, ChargeModel(np.log(thresholds), threshold_width=0.15), glob,
                             coincidence={"EX": 3})
-    res = lik.fit(np.zeros(glob.size))       # hepsimlib.fit.blockfit.BlockFitResult; res.cov: shared parameters
+    res = lik.fit(np.zeros(glob.size), refreeze=1)   # hepsimlib.fit.blockfit.BlockFitResult; res.cov: shared
 """
 from __future__ import annotations
 
@@ -315,14 +317,22 @@ class PatternLikelihood:
             self.prior_w = np.where(np.isfinite(s), 1.0 / np.where(np.isfinite(s), s, 1.0) ** 2, 0.0)
         self.n_lines = pl.cand.shape[0]
 
-    def slot_terms(self, g, nu):
-        """(NLL per slot [L, K, 4] of the observations, log P(silent) per slot), zero on slots that are not live."""
+    def line_pe(self, g, nu):
+        """Expected PE per slot [L, K, 4] (JAX, traced in ``g`` and ``nu``): the response, the inner map of the
+        Gauss-Newton fit."""
+        theta, params, _ = self.glob.split(g)
+        dp, du = line_offsets(self.frame, nu)
+        return self.resp.traced(theta, params, dp, du)["pe"].reshape(self.resp.shape)
+
+    def slot_terms(self, g, nu, pe=None):
+        """(NLL per slot [L, K, 4] of the observations, log P(silent) per slot), zero on slots that are not live;
+        ``pe`` [L, K, 4] defaults to :meth:`line_pe`."""
         import jax.numpy as jnp
         from hepsimlib.likelihood.censored import censored_charge_nll
         md = self.model
-        theta, params, tau = self.glob.split(g)
-        dp, du = line_offsets(self.frame, nu)
-        pe = self.resp.traced(theta, params, dp, du)["pe"].reshape(self.resp.shape)
+        _, _, tau = self.glob.split(g)
+        if pe is None:
+            pe = self.line_pe(g, nu)
         dt = pe.dtype
         floor = jnp.asarray(md.pe_floor, dt)
         m = jnp.log(jnp.where(pe > floor, pe, floor))
@@ -338,10 +348,11 @@ class PatternLikelihood:
         log_silent = -censored_charge_nll(mu_q, lsq, lthr, np.zeros(self.obs.seen.shape, bool), None, **kw)
         return jnp.where(live, nll, 0.0), jnp.where(live, log_silent, 0.0)
 
-    def line_nll(self, g, nu):
-        """NLL per line [L] (JAX, traced in ``g`` [glob.size] and ``nu`` [L, 4], the response's dtype)."""
+    def line_nll(self, g, nu, pe=None):
+        """NLL per line [L] (JAX, traced in ``g`` [glob.size] and ``nu`` [L, 4], the response's dtype); ``pe`` as
+        :meth:`slot_terms`."""
         import jax.numpy as jnp
-        nll, log_silent = self.slot_terms(g, nu)
+        nll, log_silent = self.slot_terms(g, nu, pe)
         out = jnp.sum(nll.reshape(nll.shape[0], -1), axis=1)
         if self.coinc is not None:
             out = out + self.coinc.log_p(log_silent)
@@ -349,10 +360,21 @@ class PatternLikelihood:
             out = out + 0.5 * jnp.sum(jnp.asarray(self.prior_w, nu.dtype) * nu * nu, axis=1)
         return out
 
-    def objective(self):
-        """(terms, value) of ``hepsimlib.fit.blockfit.jax_objective`` for the shared parameters and the line blocks."""
-        from hepsimlib.fit.blockfit import jax_objective
-        return jax_objective(self.line_nll, dtype=self.dtype)
+    def objective(self, hessian="gauss-newton"):
+        """(terms, value) for ``hepsimlib.fit.blockfit.fit_blocks`` over the shared parameters and the line blocks.
+
+        ``hessian="gauss-newton"`` (default): ``gauss_newton_objective`` with the response (:meth:`line_pe`) as the
+        inner map, differentiated once in forward mode, and the charge, coincidence and prior terms as the outer
+        NLL, differentiated exactly. The response's own second derivatives are not the model's: its tables are
+        multilinear (no curvature between knots, none of the kinks) and its strip-face, hole and fibre crossings
+        enter through ``stop_gradient`` boundary terms whose first derivatives only are exact. ``"exact"``:
+        ``jax_objective``, the traced Hessian of the whole NLL (for tests on smooth toys)."""
+        from hepsimlib.fit.blockfit import gauss_newton_objective, jax_objective
+        if hessian == "exact":
+            return jax_objective(self.line_nll, dtype=self.dtype)
+        if hessian != "gauss-newton":
+            raise ValueError("hessian must be 'gauss-newton' or 'exact'")
+        return gauss_newton_objective(self.line_pe, lambda pe, g, nu: self.line_nll(g, nu, pe), dtype=self.dtype)
 
     def covers(self, g, nu):
         """True when the plan's candidates cover the geometry and line offsets of ``(g, nu)`` (:func:`chords.covers`)."""
@@ -361,17 +383,33 @@ class PatternLikelihood:
         dp, du = line_offsets(self.frame, np.asarray(nu, np.float64))
         return C.covers(self.resp.L, self.resp.pl, B.bars(self.resp.L, theta, jnp.float64), dp, du)
 
-    def fit(self, g0, nu0=None, **kw):
-        """``hepsimlib.fit.blockfit.fit_blocks`` from ``g0`` [glob.size] and ``nu0`` [L, 4] (default zeros); keyword
-        arguments go to it (``value_noise`` defaults to 1e-3 for a float32 response). Raises when the result leaves
-        the plan's margin (re-plan with a larger one)."""
+    def fit(self, g0, nu0=None, hessian="gauss-newton", refreeze=0, **kw):
+        """``hepsimlib.fit.blockfit.fit_blocks`` from ``g0`` [glob.size] and ``nu0`` [L, 4] (default zeros) with the
+        matrix of :meth:`objective`; keyword arguments go to it (``value_noise`` defaults to 1e-3 for a float32
+        response). Raises when the result leaves the plan's margin (re-plan with a larger one).
+
+        ``refreeze`` (a frozen ``sipm="linear"`` response): that many more passes, each re-freezing the SiPM factor
+        at the last result (:meth:`expected.ChordResponse.freeze_sipm`) and fitting again from it, so that the
+        model at the optimum is the full SiPM model there (the factor is frozen per slot, and slots whose light
+        changes by tens of percent move it by up to a few percent)."""
+        import jax.numpy as jnp
         from hepsimlib.fit.blockfit import fit_blocks
-        terms, value = self.objective()
+        if refreeze and getattr(self.resp, "sipm", None) != "linear":
+            raise ValueError("refreeze needs a sipm='linear' response")
+        terms, value = self.objective(hessian)
         nu0 = np.zeros((self.n_lines, N_LINE)) if nu0 is None else np.asarray(nu0, np.float64)
         kw.setdefault("value_noise", 1e-3 if np.dtype(self.dtype) == np.float32 else 0.0)
-        res = fit_blocks(terms, value, np.asarray(g0, np.float64), nu0, **kw)
-        if not self.covers(res.theta, res.nu):
-            raise ValueError("the fitted geometry or line offsets leave the plan's margin: re-plan with a larger margin")
+        g = np.asarray(g0, np.float64)
+        for k in range(int(refreeze) + 1):
+            if k:
+                theta, params, _ = self.glob.split(jnp.asarray(res.theta, self.dtype))
+                dp, du = line_offsets(self.frame, jnp.asarray(res.nu, self.dtype))
+                self.resp.freeze_sipm(theta, params, dp, du)
+                g, nu0 = res.theta, res.nu
+            res = fit_blocks(terms, value, g, nu0, **kw)
+            if not self.covers(res.theta, res.nu):
+                raise ValueError("the fitted geometry or line offsets leave the plan's margin: re-plan with a larger "
+                                 "margin")
         return res
 
 
