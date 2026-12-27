@@ -192,20 +192,59 @@ def test_field_on_offspill_default_timing_is_identity(offspill_digis):
 
 @pytest.mark.pr_params("numpy")   # jax digitiser per PR: stock golden and d2t oracle; field-on jax runs nightly
 def test_field_on_offspill_straw_endpoints_and_no_time_folding(offspill_digis):
-    """End ordering follows propagation; noisy, unequal end responses also cause threshold time walk."""
+    """Each end's time is the step time plus its propagation plus a positive drift and response delay, after the
+    on-spill digitization end and without folding. The end difference itself is checked over many hits below: one
+    hit's threshold time walk is noise of the separation's own size."""
     c, st, result, _ = offspill_digis
     assert len(result["sid"]) == 2
     z = np.array([120.0, -120.0])
     times = result["tdc"] * c.TDCLSB
-    difference = times[:, 1] - times[:, 0]
-    assert np.all(difference * z > 0)
-    np.testing.assert_allclose(difference, 2 * z / c.vprop, rtol=0, atol=1.5)
     propagation = np.stack([HL - z, HL + z], axis=1) / c.vprop
     residual = times - st["t"][:, None] - propagation
     assert np.all((residual > 0) & (residual < 100.0))
     assert np.all(times[1] > c.digitizationEnd)
     assert np.all(result["tdc"] > c.digitizationStartTDC)
     assert np.all((result["tot"] >= 1) & (result["tot"] <= c.maxTOT))
+
+
+# Off-spill end difference over many hits. Beyond the propagation 2 z / vprop each end's response depends on its wire
+# distance (response tables interpolated in it, plus the end reflection), and the far end crosses threshold later: the
+# end difference grows with |z| at about 1.4 times the propagation, and one hit scatters by about 0.7 ns with tails of
+# several ns. The median over WALK_HITS hits per end, minus the propagation, was
+# measured over 400 keys per backend (numpy, jax) and device float (float64, float32) at |z| = 300 mm: mean 0.92 ns
+# (z > 0) and 0.77 ns (z < 0), sigma 0.14 ns, every key within 0.36-1.51 ns, numpy and jax alike. WALK_RANGE holds
+# that with at least 5 sigma to spare and fails if the propagation is missing (about -1.2 ns) or doubled (about 2.9).
+WALK_HITS = 16
+WALK_Z = 300.0          # mm, within the half-length HL
+WALK_RANGE = (-0.5, 2.2)   # ns, median end difference minus 2 z / vprop
+WALK_MISSING = 2        # hits per end allowed to give no digi (about 0.5 % of keys lose one)
+
+
+@pytest.fixture(scope="module", params=BACKENDS)
+def offspill_ends(field_on_run2, request):
+    c = field_on_run2
+    straws = [5 * 96 + 40 + 2 * i for i in range(WALK_HITS)] + [5 * 96 + 41 + 2 * i for i in range(WALK_HITS)]
+    z = np.r_[np.full(WALK_HITS, WALK_Z), np.full(WALK_HITS, -WALK_Z)]
+    rows = [_step(c, s, zpos=zz, t=1000.0 if zz > 0 else 10000.0) for s, zz in zip(straws, z)]
+    st = _steps(rows, ev=np.r_[np.zeros(WALK_HITS, int), np.ones(WALK_HITS, int)])
+    if request.param == "numpy":
+        result = DG.digitize(st, 2, c, np.random.default_rng(3))
+    else:
+        result = DJ.digitize(st, 2, c, jax.random.key(3))
+    return c, dict(zip(st["sid"], z)), result
+
+
+@pytest.mark.pr_params("numpy")   # field-on jax runs nightly
+def test_field_on_offspill_end_difference_is_the_propagation(offspill_ends):
+    """Over many hits each end's median time difference is the propagation 2 z / vprop plus a bounded walk."""
+    c, z_of, result = offspill_ends
+    z = np.array([z_of[s] for s in result["sid"]])
+    difference = (result["tdc"][:, 1] - result["tdc"][:, 0]) * c.TDCLSB
+    for sign in (1, -1):
+        end = sign * z > 0
+        assert end.sum() >= WALK_HITS - WALK_MISSING
+        walk = sign * np.median(difference[end]) - 2 * WALK_Z / c.vprop
+        assert WALK_RANGE[0] < walk < WALK_RANGE[1], (sign, walk)
 
 
 @pytest.mark.slow
