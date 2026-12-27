@@ -76,7 +76,9 @@ def run(a):
     settings.update({k: v for k, v in (("selection", a.selection), ("nearest_k", a.nearest_k),
                                        ("max_entry_distance", a.max_entry_distance), ("far", a.far)) if v is not None})
     g4_far = settings["selection"] == "nearest" and settings["far"] == "g4"
-    if a.window_tiers:
+    if a.window_tiers == "off":
+        settings["window_tiers"] = None
+    elif a.window_tiers:
         try:
             tiers = tuple(tuple(float(x) for x in t.split(":")) for t in a.window_tiers.split(","))
         except ValueError:
@@ -214,8 +216,9 @@ def main(argv=None):
                    help="donor rule (default W7's: nearest): the cell rule or the Mu2eG4 host's nearest entry point")
     p.add_argument("--nearest-k", type=int, default=None, help="nearest rule (default W7's: 1)")
     p.add_argument("--max-entry-distance", type=float, default=None, help="mm, nearest rule (default W7's: 20)")
-    p.add_argument("--window-tiers", default=None, metavar="F:W,...",
-                   help="nearest rule, k=1: tiers of (query fraction:window fraction), exact (pack_entrants)")
+    p.add_argument("--window-tiers", default=None, metavar="F:W,...|off",
+                   help="nearest rule, k=1: tiers of (query fraction:window fraction), exact (pack_entrants); "
+                        "default W7_WINDOW_TIERS, off for the full window")
     p.add_argument("--feature-float", choices=["library"], default=None,
                    help="entry features in the library dtype (approximation entry_features_float)")
     p.add_argument("--far", default=None, choices=("g4", "cell"),

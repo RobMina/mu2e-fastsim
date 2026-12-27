@@ -365,6 +365,8 @@ behaviour and any stock-art route outside the chain's levels:
     features and distances in the library dtype, and `entry_distance=mm15|mm10` searches a shorter key window. Both
     are opt-in and not in any preset. `pack_entrants(window_tiers=)` is not an approximation: it gives the same
     donors (hepsimlib `nearest_in_window_tiered_jax`; refused without it), so it is an option rather than a level.
+    W7 runs it by default (`W7_DEFAULT`, plan `W7_WINDOW_TIERS` = ((0.4, 0.25), (0.3, 0.75)): the same clusters, 1.22x
+    float32 and 1.11x float64 on one CPU core); `w7_arm --window-tiers off` or `window_tiers="off"` uses the full window.
   - **Gain** (held-out CE files never opened for the calorimeter, 13,941 events, 11,893 with a primary disk-front
     entry; stock and reseeded-floor arms on the same events): validity 1.000 in both populations and both dtypes for
     both rules, but the cluster radius at 380-460 mm (innermost crystal ring) misses with the cell rule (chi2/ndf

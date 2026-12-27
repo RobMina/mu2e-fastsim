@@ -41,13 +41,17 @@ from . import device_chain as dc
 from .showers import entrants as E
 
 __all__ = ["pack_entrants", "entrants_batch", "sample_entrants", "near_edge", "make_entrant_chain", "STAT_NAMES",
-           "W7_DEFAULT", "W7_LIBRARY_HASH", "event_keys", "entrant_uniforms"]
+           "W7_DEFAULT", "W7_WINDOW_TIERS", "W7_LIBRARY_HASH", "resolve_window_tiers", "event_keys", "entrant_uniforms"]
 
 # W7's default shower source: the per-entrant library (decision 2026-11-20 after the held-out comparison and the A100
 # rate check) with the nearest-donor rule, far entrants on the cell rule (decision 2026-11-20 after the fresh held-out
 # split and its A100 rate check): the pack_entrants settings and the content hash of the library they were validated with
+# The nearest search runs in window tiers by default (decision 2026-12-27: exact, the same clusters as the full window
+# in float32 and float64, and 1.22x / 1.11x faster on one CPU core); window_tiers="default" resolves to this plan for
+# the nearest rule with k=1 (resolve_window_tiers) and to no tiers otherwise.
+W7_WINDOW_TIERS = ((0.4, 0.25), (0.3, 0.75))
 W7_DEFAULT = dict(placement="crystal", key_neighbors=8, d_edge=0.0, psi_bins=None, selection="nearest", nearest_k=1,
-                  max_entry_distance=20.0, far="cell")
+                  max_entry_distance=20.0, far="cell", window_tiers="default")
 W7_LIBRARY_HASH = "406bd7b463e3e0a6fb74764da73ee6bb2d4464992ec8d953fdf68a730c09e898"
 
 SPECIES_GROUPS = len(E.SPECIES_NAMES)        # e-, e+, gamma, other
@@ -91,6 +95,20 @@ def _cell_tables(library, disk_ids, psi_bins=None):
     return table, fallback, order, starts, counts, (ne, nc, npos, npsi)
 
 
+def resolve_window_tiers(window_tiers, selection="nearest", nearest_k=1):
+    """pack_entrants' window_tiers: "default" -> :data:`W7_WINDOW_TIERS` for the nearest rule with k=1 (no tiers
+    otherwise); None or "off" -> no tiers; a plan -> the plan as tuples of floats (validated by pack_entrants)."""
+    if isinstance(window_tiers, str):
+        if window_tiers == "default":
+            return W7_WINDOW_TIERS if selection == "nearest" and int(nearest_k) == 1 else None
+        if window_tiers == "off":
+            return None
+        raise ValueError(f'window_tiers must be "default", "off", None or a plan, not {window_tiers!r}')
+    if window_tiers is None:
+        return None
+    return tuple(tuple(float(x) for x in t) for t in window_tiers)
+
+
 def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=None, pixel=8.0, candidate_width=12,
                   d_edge=0.0, selection="cell", nearest_k=1, max_entry_distance=20.0, far="g4", dtype=np.float64,
                   window_tiers=None, feature_float=None):
@@ -106,8 +124,9 @@ def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=Non
     geometry (cell lookup, draws and times stay double). The disks must share the global axes (the Mu2e layout):
     the host rotation about the disk axis then equals the device's rotation in global x-y.
 
-    ``window_tiers`` (nearest rule with ``nearest_k=1``, opt-in, exact): ((fraction of the queries, fraction of the
-    window), ...) for hepsimlib's nearest_in_window_tiered_jax; queries sorted by the key window they need run in
+    ``window_tiers`` (nearest rule with ``nearest_k=1``, exact; None here, "default" in :data:`W7_DEFAULT`:
+    :func:`resolve_window_tiers`): ((fraction of the queries, fraction of the window), ...) for hepsimlib's
+    nearest_in_window_tiered_jax; queries sorted by the key window they need run in
     tiers of shorter windows, the rest in the full window, with the full window for the whole batch whenever a tier
     is too narrow: the same donors. ``feature_float`` (opt-in approximation W7 ``entry_features_float``): None keeps
     the entry features and the nearest-rule distances in float64; "library" computes them in ``dtype`` (no float64
@@ -132,6 +151,7 @@ def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=Non
             raise ValueError("psi_bins applies to the cell rule only")
     if feature_float not in FEATURE_FLOATS:
         raise ValueError(f"feature_float must be one of {FEATURE_FLOATS}, not {feature_float!r}")
+    window_tiers = resolve_window_tiers(window_tiers, selection, nearest_k)
     if window_tiers is not None:
         if selection != "nearest" or nearest_k != 1:
             raise ValueError("window_tiers needs the nearest rule with nearest_k=1")

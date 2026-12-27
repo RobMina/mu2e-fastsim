@@ -653,8 +653,15 @@ def test_w7_default_settings_match_the_bench():
     assert sig["key_neighbors"].default == ec.W7_DEFAULT["key_neighbors"] == 8
     assert sig["placement"].default == ec.W7_DEFAULT["placement"] == "crystal"
     assert ec.W7_DEFAULT["d_edge"] == 0.0 and ec.W7_DEFAULT["psi_bins"] is None
-    for k, v in (("selection", "nearest"), ("far", "cell"), ("nearest_k", 1), ("max_entry_distance", 20.0)):
+    for k, v in (("selection", "nearest"), ("far", "cell"), ("nearest_k", 1), ("max_entry_distance", 20.0),
+                 ("window_tiers", "default")):
         assert sig[k].default == ec.W7_DEFAULT[k] == v
+    assert ec.resolve_window_tiers("default") == ec.W7_WINDOW_TIERS == ((0.4, 0.25), (0.3, 0.75))
+    assert ec.resolve_window_tiers("default", nearest_k=3) is None
+    assert ec.resolve_window_tiers("default", selection="cell") is None
+    assert ec.resolve_window_tiers("off") is None and ec.resolve_window_tiers(None) is None
+    with pytest.raises(ValueError, match="window_tiers"):
+        ec.resolve_window_tiers("on")
     assert len(ec.W7_LIBRARY_HASH) == 64 and ec.W7_LIBRARY_HASH.startswith("406bd7b4")
 
 
