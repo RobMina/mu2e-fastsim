@@ -193,6 +193,92 @@ def test_take_in_and_take_fields_equal_take_along_axis(precision):
         jax.config.update("jax_enable_x64", x64)
 
 
+def _group_take_along_axis(h, s):
+    """hits._group as it was before take_stacked (one jnp.take_along_axis per field per iteration): the reference."""
+    import jax
+    import jax.numpy as jnp
+    from trigger.device import hits
+    E, H = h["valid"].shape
+    valid = h["valid"]
+    good = hits._good(h, s)
+    jpos = jnp.broadcast_to(jnp.arange(H)[None, :], (E, H))
+    up = h["upanel"]
+    cont = jnp.concatenate([jnp.zeros((E, 1), bool), (up[:, 1:] == up[:, :-1]) & valid[:, 1:] & valid[:, :-1]], axis=1)
+    newrun = valid & ~cont
+    rs = jax.lax.cummax(jnp.where(newrun, jpos, 0), axis=1)
+    pos = jnp.where(valid, jpos - rs, -1)
+    nrun = jnp.max(pos) + 1
+    rid = jnp.cumsum(newrun, axis=1)
+
+    def body(state):
+        i, used, owner = state
+        sidx = rs + i
+        sc = jnp.minimum(sidx, H - 1)
+        g = lambda a: jnp.take_along_axis(a, sc, axis=1)
+        in_run = (sidx < H) & g(valid) & (g(rid) == rid)
+        gseed = in_run & ~g(used) & g(good)
+        seed = valid & (pos == i) & ~used
+        ok = valid & (pos > i) & ~used & good & gseed
+        ok &= jnp.abs(h["straw"] - g(h["straw"])) <= s["maxds"]
+        ok &= jnp.abs(g(h["time"]) - h["time"]) <= hits._f32(s["maxdt"])
+        ok &= (jnp.abs(g(h["wdist"]) - h["wdist"]) / jnp.sqrt(g(h["uvar"]) + h["uvar"])) <= hits._f32(s["maxwdchi"])
+        cs = jnp.cumsum(ok, axis=1)
+        before = jnp.take_along_axis(cs - ok, rs, axis=1)
+        take = ok & (cs - before <= hits.MAXNCOMBO - 1)
+        used = used | seed | take
+        owner = jnp.where(take, sidx, owner)
+        owner = jnp.where(seed & good, jpos, owner)
+        return i + 1, used, owner
+
+    return jax.lax.while_loop(lambda st: st[0] < nrun, body, (jnp.zeros((), nrun.dtype), jnp.zeros((E, H), bool),
+                                                               jnp.full((E, H), -1, jnp.int64)))[2]
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_group_take_stacked_equals_the_per_field_gathers(precision):
+    """hits._group (the CombineStrawHits greedy loop) with its loop-invariant seed fields gathered by take_stacked
+    (one gather per dtype per iteration): the same owner per hit as the per-field take_along_axis loop, on panels
+    with long runs, hits that fail the selection or are padding, under jit; stack_fields once, take_stacked by two
+    index arrays, equals take_along_axis per field."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import hits
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        ft = jnp.float64 if precision == "float64" else jnp.float32
+        rng = np.random.default_rng(11)
+        E, H = 8, 64
+        valid = np.zeros((E, H), bool)
+        sid = np.zeros((E, H), np.int64)
+        for e in range(E):
+            n = int(rng.integers(8, H))
+            panel = np.sort(rng.integers(0, 4, n)) + 6 * int(rng.integers(0, 30))      # few panels: long runs
+            valid[e, :n] = True
+            sid[e, :n] = ((panel // 6) << 10) | ((panel % 6) << 7) | rng.integers(0, 12, n)
+        sel = (1 << 1) | (1 << 2) | (1 << 3)
+        flag = np.where(valid, np.where(rng.random((E, H)) < 0.85, sel, 1 << 1), 0).astype(np.uint32)
+        h = {"valid": jnp.asarray(valid), "flag": jnp.asarray(flag),
+             "upanel": jnp.asarray((sid >> 10) * 6 + ((sid & 0x380) >> 7)), "straw": jnp.asarray(sid & 0x7F),
+             "time": jnp.asarray(900 + rng.normal(0, 20, (E, H)), ft),
+             "wdist": jnp.asarray(rng.uniform(-400, 400, (E, H)), ft),
+             "uvar": jnp.asarray(rng.uniform(900, 4000, (E, H)), ft)}
+        s = {"maxdt": 45.0, "maxds": 3, "maxwdchi": 5.0, "sel": sel, "mask": 0}
+        got = np.asarray(jax.jit(lambda hh: hits._group(hh, s))(h))
+        want = np.asarray(jax.jit(lambda hh: _group_take_along_axis(hh, s))(h))
+        np.testing.assert_array_equal(got, want)
+        own = got[valid]
+        assert (own >= 0).sum() > 0 and (np.bincount(own[own >= 0]) > 1).sum() > 10    # multi-hit combos formed
+        arrs = {k: h[k] for k in ("valid", "straw", "time", "wdist", "uvar")}
+        st = hits.stack_fields(arrs)
+        for idx in (jnp.asarray(rng.integers(0, H, (E, H)), jnp.int32), jnp.asarray(rng.integers(0, H, (E, 5)))):
+            g = jax.jit(lambda i: hits.take_stacked(st, i))(idx)              # names stay static
+            for k, v in arrs.items():
+                assert np.asarray(g[k]).tobytes() == np.asarray(jnp.take_along_axis(v, idx, axis=1)).tobytes(), k
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+
+
 def test_panel_combine_matches_the_stock_arithmetic():
     """Random panels with multi-hit combos: the device ComboHits equal the stock C++ arithmetic bit for bit."""
     pytest.importorskip("jax")

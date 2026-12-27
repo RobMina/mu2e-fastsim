@@ -46,21 +46,33 @@ def take_in(a, idx, axis=1):
     return jnp.take_along_axis(a, idx, axis=axis, mode="promise_in_bounds", wrap_negative_indices=False)
 
 
-def take_fields(arrs, idx):
-    """{name: arr [E, H]} gathered along axis 1 by idx [E, ...] (indices in [0, H)): one gather per dtype of the stacked
-    fields in place of one per field; {name: [E, *idx.shape[1:]]}, the same values as take_along_axis per field."""
-    E = idx.shape[0]
-    rest = idx.shape[1:]
-    flat = idx.reshape(E, math.prod(rest), 1)
+def stack_fields(arrs):
+    """{name: arr [E, H]} as one [E, H, F] stack per dtype: [(names, stack), ...], for take_stacked (built once, e.g.
+    outside a loop that gathers the same fields by new indices)."""
     groups = {}
     for k, v in arrs.items():
         groups.setdefault(jnp.asarray(v).dtype, []).append(k)
+    return [(ks, jnp.stack([arrs[k] for k in ks], axis=-1)) for ks in groups.values()]
+
+
+def take_stacked(stacks, idx):
+    """stack_fields' stacks gathered along axis 1 by idx [E, ...] (indices in [0, H)): one gather per stack;
+    {name: [E, *idx.shape[1:]]}, the same values as take_along_axis per field."""
+    E = idx.shape[0]
+    rest = idx.shape[1:]
+    flat = idx.reshape(E, math.prod(rest), 1)
     out = {}
-    for ks in groups.values():
-        g = take_in(jnp.stack([arrs[k] for k in ks], axis=-1), flat)                     # [E, prod(rest), F]
+    for ks, st in stacks:
+        g = take_in(st, flat)                                                           # [E, prod(rest), F]
         for i, k in enumerate(ks):
             out[k] = g[..., i].reshape((E,) + rest)
     return out
+
+
+def take_fields(arrs, idx):
+    """{name: arr [E, H]} gathered along axis 1 by idx [E, ...] (indices in [0, H)): one gather per dtype of the stacked
+    fields in place of one per field; {name: [E, *idx.shape[1:]]}, the same values as take_along_axis per field."""
+    return take_stacked(stack_fields(arrs), idx)
 
 
 STRAW_FLAGS = {"TimeSelection": FLAG["timesel"], "EnergySelection": FLAG["energysel"],
@@ -362,20 +374,24 @@ def _group(h, s):
     def cond(state):
         return state[0] < nrun
 
+    # the loop-invariant seed fields, stacked once per dtype: one gather per dtype per iteration (take_stacked)
+    seedf = stack_fields({"vg": valid & good, "rid": rid, "straw": h["straw"], "time": h["time"],
+                          "wdist": h["wdist"], "uvar": h["uvar"]})
+
     def body(state):
         i, used, owner = state
         sidx = rs + i                                                 # the seed of each hit's run in this iteration
-        sc = jnp.minimum(sidx, H - 1)
-        g = lambda a: jnp.take_along_axis(a, sc, axis=1)
-        in_run = (sidx < H) & g(valid) & (g(rid) == rid)
-        gseed = in_run & ~g(used) & g(good)                           # the run's seed is unused and good
+        sc = jnp.minimum(sidx, H - 1)                                 # 0 <= rs <= sc < H
+        g = take_stacked(seedf, sc)
+        in_run = (sidx < H) & (g["rid"] == rid)
+        gseed = in_run & g["vg"] & ~take_in(used, sc)                 # the run's seed is valid, good and unused
         seed = valid & (pos == i) & ~used
         ok = valid & (pos > i) & ~used & good & gseed
-        ok &= jnp.abs(h["straw"] - g(h["straw"])) <= s["maxds"]
-        ok &= jnp.abs(g(h["time"]) - h["time"]) <= _f32(s["maxdt"])                     # float dt, float cut
-        ok &= (jnp.abs(g(h["wdist"]) - h["wdist"]) / jnp.sqrt(g(h["uvar"]) + h["uvar"])) <= _f32(s["maxwdchi"])
+        ok &= jnp.abs(h["straw"] - g["straw"]) <= s["maxds"]
+        ok &= jnp.abs(g["time"] - h["time"]) <= _f32(s["maxdt"])                         # float dt, float cut
+        ok &= (jnp.abs(g["wdist"] - h["wdist"]) / jnp.sqrt(g["uvar"] + h["uvar"])) <= _f32(s["maxwdchi"])
         cs = jnp.cumsum(ok, axis=1)
-        before = jnp.take_along_axis(cs - ok, rs, axis=1)              # candidates of the run before its first hit
+        before = take_in(cs - ok, rs)                                 # candidates of the run before its first hit
         take = ok & (cs - before <= MAXNCOMBO - 1)
         used = used | seed | take
         owner = jnp.where(take, sidx, owner)
