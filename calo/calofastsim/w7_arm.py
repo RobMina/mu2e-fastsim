@@ -76,6 +76,10 @@ def run(a):
     settings.update({k: v for k, v in (("selection", a.selection), ("nearest_k", a.nearest_k),
                                        ("max_entry_distance", a.max_entry_distance), ("far", a.far)) if v is not None})
     g4_far = settings["selection"] == "nearest" and settings["far"] == "g4"
+    if a.window_tiers:
+        settings["window_tiers"] = tuple(tuple(float(x) for x in t.split(":")) for t in a.window_tiers.split(","))
+    if a.feature_float:
+        settings["feature_float"] = a.feature_float
     lib = ec.pack_entrants(library, dtype=np.dtype(a.dtype), **settings)
     resp = response(a.cal1_inputs, a.dtype)
     B = a.batch
@@ -196,6 +200,10 @@ def main(argv=None):
                    help="donor rule (default W7's: nearest): the cell rule or the Mu2eG4 host's nearest entry point")
     p.add_argument("--nearest-k", type=int, default=None, help="nearest rule (default W7's: 1)")
     p.add_argument("--max-entry-distance", type=float, default=None, help="mm, nearest rule (default W7's: 20)")
+    p.add_argument("--window-tiers", default=None, metavar="F:W,...",
+                   help="nearest rule, k=1: tiers of (query fraction:window fraction), exact (pack_entrants)")
+    p.add_argument("--feature-float", choices=["library"], default=None,
+                   help="entry features in the library dtype (approximation entry_features_float)")
     p.add_argument("--far", default=None, choices=("g4", "cell"),
                    help="nearest rule, no donor within the distance (default W7's: cell): the entrant's own Geant4 "
                         "steps (the Mu2eG4 host's behaviour, validation only) or the cell rule")

@@ -50,6 +50,7 @@ W7_DEFAULT = dict(placement="crystal", key_neighbors=8, d_edge=0.0, psi_bins=Non
 W7_LIBRARY_HASH = "406bd7b463e3e0a6fb74764da73ee6bb2d4464992ec8d953fdf68a730c09e898"
 
 SPECIES_GROUPS = len(E.SPECIES_NAMES)        # e-, e+, gamma, other
+FEATURE_FLOATS = (None, "library")           # pack_entrants(feature_float=): entry features in float64 or the dtype
 FACE_GROUPS = len(E.SUPPORTED_FACES)         # front, inner
 STAT_NAMES = ("draws", "fallback", "edge", "far", "unsupported", "steps", "mapped", "g4_steps")
 
@@ -90,7 +91,8 @@ def _cell_tables(library, disk_ids, psi_bins=None):
 
 
 def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=None, pixel=8.0, candidate_width=12,
-                  d_edge=0.0, selection="cell", nearest_k=1, max_entry_distance=20.0, far="g4", dtype=np.float64):
+                  d_edge=0.0, selection="cell", nearest_k=1, max_entry_distance=20.0, far="g4", dtype=np.float64,
+                  window_tiers=None, feature_float=None):
     """Pack an entrant library (:func:`entrants.build` / :func:`entrants.load`) into a
     :class:`device_chain.DeviceLibrary` for :func:`make_entrant_chain`.
 
@@ -101,7 +103,14 @@ def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=Non
     donor in entry point; far entrants are edge entrants with ``far="g4"``); ``d_edge`` [mm] the edge rule (front entrants within this
     distance of the disk's inner or outer radius are not drawn); ``dtype`` the precision of positions, frames and
     geometry (cell lookup, draws and times stay double). The disks must share the global axes (the Mu2e layout):
-    the host rotation about the disk axis then equals the device's rotation in global x-y."""
+    the host rotation about the disk axis then equals the device's rotation in global x-y.
+
+    ``window_tiers`` (nearest rule with ``nearest_k=1``, opt-in, exact): ((fraction of the queries, fraction of the
+    window), ...) for hepsimlib's nearest_in_window_tiered_jax; queries sorted by the key window they need run in
+    tiers of shorter windows, the rest in the full window, with the full window for the whole batch whenever a tier
+    is too narrow: the same donors. ``feature_float`` (opt-in approximation W7 ``entry_features_float``): None keeps
+    the entry features and the nearest-rule distances in float64; "library" computes them in ``dtype`` (no float64
+    casts in a float32 chain; the nearest key and azimuth tables in ``dtype``)."""
     import jax.numpy as jnp
     if placement not in ("crystal", "geometric"):
         raise ValueError("placement must be crystal or geometric")
@@ -120,6 +129,19 @@ def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=Non
             raise ValueError("the device nearest rule needs a finite max_entry_distance")
         if psi_bins is not None:
             raise ValueError("psi_bins applies to the cell rule only")
+    if feature_float not in FEATURE_FLOATS:
+        raise ValueError(f"feature_float must be one of {FEATURE_FLOATS}, not {feature_float!r}")
+    if window_tiers is not None:
+        if selection != "nearest" or nearest_k != 1:
+            raise ValueError("window_tiers needs the nearest rule with nearest_k=1")
+        if not hasattr(D, "nearest_in_window_tiered_jax"):
+            raise RuntimeError("window_tiers needs hepsimlib with donors.nearest_in_window_tiered_jax")
+        window_tiers = tuple((float(f), float(w)) for f, w in window_tiers)
+        if (not window_tiers or not all(0.0 < f < 1.0 and 0.0 < w < 1.0 for f, w in window_tiers)
+                or sum(f for f, _ in window_tiers) >= 1.0
+                or any(b[1] <= a_[1] for a_, b in zip(window_tiers, window_tiers[1:]))):
+            raise ValueError("window_tiers needs (query fraction, window fraction) pairs in (0, 1), window fractions "
+                             f"increasing and query fractions summing below 1: {window_tiers}")
     disk_ids = np.asarray(library["geometry_disk_disk"])
     if np.any(np.diff(disk_ids) <= 0):
         raise ValueError("disk geometry must be sorted")
@@ -187,11 +209,23 @@ def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=Non
     if selection == "nearest":
         a.update(_nearest_tables(library, disk_ids, shape, float(max_entry_distance)))
         nearest_meta = dict(max_group=int(a["near_count"].max(initial=0)), window=int(a.pop("near_window")))
+        if feature_float == "library":
+            for k in ("near_key", "near_phi"):
+                a[k] = np.asarray(a[k], dtype)
+        if window_tiers is not None:
+            W = nearest_meta["window"]
+            widths = [max(1, int(np.ceil(w * W))) for _, w in window_tiers]
+            plan = tuple((f, wd) for (f, _), wd in zip(window_tiers, widths) if wd < W)   # narrower than the window
+            try:
+                nearest_meta["window_tiers"] = D.window_tiers(W, plan) if plan else None
+            except ValueError:   # a window too small for distinct widths: untiered (the same donors)
+                nearest_meta["window_tiers"] = None
     meta = dict(entrants=int(len(phi)), steps=int(len(step_crystal)), occupied_cells=int(len(counts)),
                 max_cell=int(counts.max(initial=0)), max_steps=int(np.diff(a["offsets"]).max(initial=0)),
                 d_edge=float(d_edge), key_neighbors=int(key_neighbors),
                 psi_bins=psi_bins, dtype=np.dtype(dtype).name, selection=selection, nearest_k=int(nearest_k),
-                max_entry_distance=float(max_entry_distance), far=far, library="entrants", **nearest_meta)
+                max_entry_distance=float(max_entry_distance), far=far, library="entrants",
+                feature_float=feature_float, **nearest_meta)
     return dc.DeviceLibrary({k: jnp.asarray(v) for k, v in a.items()}, shape, int(key_neighbors), placement, n_pix,
                             float(pixel), meta)
 
@@ -246,11 +280,13 @@ def entrants_batch(entrants, timing, n_entrants, n_events):
     return q, t
 
 
-def _features(q):
-    """Device twin of :func:`entrants.entry_features` (float64): energy, cosine, key, azimuth, radius, species."""
+def _features(q, dtype=None):
+    """Device twin of :func:`entrants.entry_features` (float64, or ``dtype``: pack_entrants feature_float): energy,
+    cosine, key, azimuth, radius, species."""
     import jax.numpy as jnp
-    lp = q["local_position"].astype(jnp.float64)
-    lm = q["local_momentum"].astype(jnp.float64)
+    dtype = jnp.float64 if dtype is None else dtype
+    lp = q["local_position"].astype(dtype)
+    lm = q["local_momentum"].astype(dtype)
     pdg = q["pdg"]
     species = jnp.where(pdg == 11, 0, jnp.where(pdg == -11, 1, jnp.where(pdg == 22, 2, 3)))
     p = jnp.sqrt(jnp.sum(lm * lm, axis=1))
@@ -275,7 +311,8 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
     import jax.numpy as jnp
     a = lib.arrays
     pdt = a["centers"].dtype
-    energy, cosine, key, phi, rho, species, psi = _features(q)
+    fdt = pdt if lib.meta.get("feature_float") == "library" else jnp.float64
+    energy, cosine, key, phi, rho, species, psi = _features(q, fdt)
 
     locate = D.cell_index_jax          # closed upper edge, as entrants.cells
     inner = q["face"] == E.INNER
@@ -297,7 +334,7 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
     fallback = oe | oc | op | ~known | a["cell_fallback"][g, flat]
     d_edge = lib.meta["d_edge"]
     if d_edge > 0:
-        lo, hi = a["inner"][slot].astype(jnp.float64), a["outer"][slot].astype(jnp.float64)
+        lo, hi = a["inner"][slot].astype(fdt), a["outer"][slot].astype(fdt)
         edge = (q["face"] == E.FRONT) & (jnp.minimum(rho - lo, hi - rho) < d_edge) & q["valid"]
     else:
         edge = jnp.zeros(q["valid"].shape, bool)
@@ -325,17 +362,25 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
         nk = a["near_key"]
         iters = int(max(lib.meta["max_group"], 1)).bit_length() + 1
 
-        def entry_d2(ci):
-            # entries.entry_distance2 on the window: the donor's 180-degree image counts (fold_half_turn)
-            dphi = phi[:, None] - a["near_phi"][ci]
+        def entry_d2(ci, qi=None):
+            # entries.entry_distance2 on the window: the donor's 180-degree image counts (fold_half_turn); qi: the
+            # queries of a tier (nearest_in_window_tiered_jax), None for all
+            pick = (lambda v: v) if qi is None else (lambda v: v[qi])
+            dphi = pick(phi)[:, None] - a["near_phi"][ci]
             dphi = dphi - jnp.round(dphi / jnp.pi) * jnp.pi
             dk = nk[ci]
-            kk_, rr = key[:, None], rho[:, None]
-            return jnp.where(inner[:, None], (kk_ - dk) ** 2 + (rr * dphi) ** 2,
+            kk_, rr = pick(key)[:, None], pick(rho)[:, None]
+            return jnp.where(pick(inner)[:, None], (kk_ - dk) ** 2 + (rr * dphi) ** 2,
                              kk_ * kk_ + dk * dk - 2.0 * kk_ * dk * jnp.cos(dphi))
-        # k = 1 (nearest_argmin): the nearest donor, ties to the lowest library row, without sorting the window
-        nearest, far = D.nearest_in_window_jax(nk, a["near_order"], st5, ct5, key, dmax, W, iters, entry_d2, uniform,
-                                               k=kq, argmin=lib.meta.get("nearest_argmin", True))
+        tiers = lib.meta.get("window_tiers")
+        if tiers and kq == 1 and lib.meta.get("nearest_argmin", True):
+            # the same nearest donors in need-sorted tiers of shorter windows (full window when a tier is too narrow)
+            nearest, far = D.nearest_in_window_tiered_jax(nk, a["near_order"], st5, ct5, key, dmax, W, iters,
+                                                          entry_d2, tiers)
+        else:
+            # k = 1 (nearest_argmin): the nearest donor, ties to the lowest library row, without sorting the window
+            nearest, far = D.nearest_in_window_jax(nk, a["near_order"], st5, ct5, key, dmax, W, iters, entry_d2,
+                                                   uniform, k=kq, argmin=lib.meta.get("nearest_argmin", True))
         far = far & q["valid"]
         if lib.meta["far"] == "cell":
             donor = jnp.where(far, donor, nearest)

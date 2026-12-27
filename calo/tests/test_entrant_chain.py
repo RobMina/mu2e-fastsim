@@ -204,6 +204,71 @@ def test_nearest_k1_argmin_picks_the_lexsort_donors(library, dtype):
         assert (out[0][0][:300] >= 0).sum() > 0
 
 
+def _sample(lb, qd, u):
+    import dataclasses
+    return jax.tree_util.tree_map(np.asarray, jax.jit(
+        lambda arrays, q, u: ec.sample_entrants(dataclasses.replace(lb, arrays=arrays), q, u, return_far=True))(
+            lb.arrays, qd, jnp.asarray(u)))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_window_tiers_give_the_same_donors(library, dtype):
+    """window_tiers (exact): the same donors, fallback, edge and far flags as the full window, for plans that fit and
+    plans too narrow (the full window), several distances and both far rules; refused off the nearest k=1 rule and
+    for malformed plans; without hepsimlib's tiered search the option is refused (fail-closed)."""
+    from hepsimlib import donors as D
+    query = _queries(300, seed=21)
+    u = np.random.default_rng(23).random(320)
+    q, _ = _batch(query, 320)
+    qd = {kk: jnp.asarray(v) for kk, v in q.items()}
+    kw = dict(key_neighbors=3, selection="nearest", nearest_k=1, dtype=dtype)
+    if not hasattr(D, "nearest_in_window_tiered_jax"):
+        with pytest.raises(RuntimeError, match="window_tiers"):
+            ec.pack_entrants(library, max_entry_distance=20.0, window_tiers=((0.4, 0.25),), **kw)
+        return
+    tiered = 0
+    for dmax, far in ((5.0, "g4"), (20.0, "cell"), (80.0, "g4")):
+        ref = _sample(ec.pack_entrants(library, max_entry_distance=dmax, far=far, **kw), qd, u)
+        for plan in (((0.4, 0.25),), ((0.4, 0.25), (0.3, 0.75)), ((0.95, 0.01),)):
+            lib = ec.pack_entrants(library, max_entry_distance=dmax, far=far, window_tiers=plan, **kw)
+            tiered += lib.meta["window_tiers"] is not None
+            for got, want in zip(_sample(lib, qd, u), ref):
+                np.testing.assert_array_equal(got, want)
+    assert tiered >= 3
+    for bad in (((0.5, 1.0),), ((0.6, 0.2), (0.5, 0.4)), ((0.3, 0.5), (0.3, 0.4)), ()):
+        with pytest.raises(ValueError, match="window_tiers"):
+            ec.pack_entrants(library, max_entry_distance=20.0, window_tiers=bad, **kw)
+    with pytest.raises(ValueError, match="window_tiers"):
+        ec.pack_entrants(library, max_entry_distance=20.0, window_tiers=((0.4, 0.25),),
+                         **dict(kw, nearest_k=3))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_feature_float_library(library, dtype):
+    """feature_float="library" (approximation entry_features_float): in a float64 chain the same draws as the
+    default; in a float32 chain the entry features and distances in float32 pick the same donor for nearly every
+    entrant (rounding moves only near ties); other values are refused."""
+    query = _queries(300, seed=25)
+    u = np.random.default_rng(27).random(320)
+    q, _ = _batch(query, 320)
+    qd = {kk: jnp.asarray(v) for kk, v in q.items()}
+    kw = dict(key_neighbors=3, selection="nearest", nearest_k=1, max_entry_distance=20.0, far="cell", dtype=dtype)
+    ref = _sample(ec.pack_entrants(library, **kw), qd, u)
+    lib = ec.pack_entrants(library, feature_float="library", **kw)
+    assert lib.meta["feature_float"] == "library" and lib.arrays["near_key"].dtype == np.dtype(dtype)
+    got = _sample(lib, qd, u)
+    if np.dtype(dtype) == np.float64:
+        for g, w in zip(got, ref):
+            np.testing.assert_array_equal(g, w)
+    else:
+        valid = np.asarray(q["valid"])
+        same = (got[0] == ref[0])[valid]
+        assert same.mean() >= 0.95 and (ref[0][valid] >= 0).sum() > 0
+        np.testing.assert_array_equal(got[3], ref[3])                        # entry-disk slot
+    with pytest.raises(ValueError, match="feature_float"):
+        ec.pack_entrants(library, feature_float="float32", **kw)
+
+
 def test_nearest_distance_counts_the_half_turn_image():
     """entry_distance2: the 180-degree image of a donor is at distance 0; front distances are chords on the face,
     inner-edge distances sqrt(dz^2 + (rho dphi)^2) with dphi folded into [-pi/2, pi/2]."""
