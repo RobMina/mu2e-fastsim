@@ -58,7 +58,9 @@ class FitSpec:
     expected slot time after re-centring each line on its pulses within ``recentre`` ns (null: no re-centring);
     ``sipm``: the SiPM model of the response, "frozen" (the linear response times the full model's per-slot factor
     at nominal, ``ChordResponse.freeze_sipm``; the default), "linear" (no factor) or "full" (the recovery scan:
-    exact, but its gradients cost ~50 MB per slot)."""
+    exact, but its gradients cost ~50 MB per slot); ``boundary``: the response's substep membership, "fractional" (the
+    default: continuous in the geometry, which the fit's damped steps need; ``expected`` module docstring), true (the
+    sampled chain's substep sum, which jumps where a face or hole crosses a substep midpoint) or false."""
     align: list
     yield_sectors: list = field(default_factory=list)
     threshold_sectors: list = field(default_factory=list)
@@ -82,6 +84,7 @@ class FitSpec:
     value_noise: float = None
     p_mu: float = 3000.0
     sipm: str = "frozen"
+    boundary: object = "fractional"
 
     @classmethod
     def from_json(cls, path_or_dict):
@@ -219,7 +222,7 @@ def build(spec, L, lines, pulses, inputs, *, dtype=None, observed_selection=True
         resp = AE.ChordResponse(L, pl, inputs.cfg, inputs.scfg, inputs.tables, inputs.pmap,
                                 t0=sub.get("t0", np.zeros(n)), beta=sub.get("beta", beta), dedx=sub.get("dedx", dedx),
                                 dtype=dtype, interpolation=spec.interpolation, nsub=spec.nsub,
-                                sipm="full" if spec.sipm == "full" else "linear")
+                                sipm="full" if spec.sipm == "full" else "linear", boundary=spec.boundary)
         if spec.sipm == "frozen":
             resp.freeze_sipm(B.AlignParams.zeros(L), inputs.params0)
         elif spec.sipm not in ("full", "linear"):
