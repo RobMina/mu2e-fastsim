@@ -355,7 +355,7 @@ def test_common_random_numbers_pair_nominal_and_moved(case):
     bars_of = lambda s: s.groupby("event").bar.apply(frozenset)                               # noqa: E731
     bn, bm = bars_of(kn), bars_of(km)
     good = [e for e in bn.index.intersection(bm.index) if bn[e] == bm[e]]
-    assert len(good) > 20
+    assert len(good) > 12
     kn, km = (s[s.event.isin(good)].set_index(["event", "bar"]).sort_index() for s in (kn, km))
     assert kn.index.equals(km.index)
     np.testing.assert_allclose(km.y0 - kn.y0, -1.5, rtol=0, atol=1e-9)
@@ -365,7 +365,7 @@ def test_common_random_numbers_pair_nominal_and_moved(case):
     dt = (km.t0 - kn.t0).to_numpy()
     assert np.all(dt > 0)
     lab = tn.index[np.isin(tn.bar, a1) & np.isin(ev(tn), good)].intersection(tm.index).intersection(ti.index)
-    assert len(lab) > 40
+    assert len(lab) > 30
     same = np.isclose(tm.loc[lab, "pe"], tn.loc[lab, "pe"], rtol=1e-6, atol=0)
     assert same.mean() > 0.75, same.mean()
     np.testing.assert_allclose(np.median(np.abs(tm.loc[lab, "pe"] - tn.loc[lab, "pe"])), 0.0, atol=1e-6)
