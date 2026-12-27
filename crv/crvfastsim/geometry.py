@@ -178,6 +178,10 @@ class CRVGeometry:
     halflen: np.ndarray     # [nbars, 3] half lengths along Mu2e x, y, z, mm
     local_to_world: np.ndarray  # [nbars, 3]: Mu2e axis of (thickness, width, length)
     orient: np.ndarray | None = None  # [nbars] prisms: +1 apex along layerDirection, -1 against it; None: no prisms
+    # [nbars, 3, 3] rotated bars (align.bars.moved_geometry with module rotations): row k the Mu2e-frame unit vector of
+    # local axis k (thickness, width, length); None: every bar on its file axes (local_to_world). halflen keeps the
+    # bars' own half lengths on those file axes either way (local half lengths: half_local)
+    axes: np.ndarray | None = None
 
     @property
     def nbars(self) -> int:
@@ -186,6 +190,54 @@ class CRVGeometry:
     def bar_index(self, sector, module, layer, counter):
         m = (self.sector == sector) & (self.module == module) & (self.layer == layer) & (self.counter == counter)
         return int(np.flatnonzero(m)[0])
+
+
+def half_local(geom) -> np.ndarray:
+    """[nbars, 3] half lengths along each bar's own (thickness, width, length) axes."""
+    return np.take_along_axis(np.asarray(geom.halflen), np.asarray(geom.local_to_world), 1)
+
+
+def bar_frames(geom) -> np.ndarray:
+    """[nbars, 3, 3] row k the Mu2e-frame unit vector of each bar's local axis k (thickness, width, length): the
+    rotated axes of a geometry with ``axes``, else the file axes (rows of the identity picked by local_to_world)."""
+    axes = getattr(geom, "axes", None)
+    return np.eye(3)[np.asarray(geom.local_to_world)] if axes is None else np.asarray(axes)
+
+
+def rotated_bars(geom) -> np.ndarray:
+    """[nbars] bool: bars whose axes differ from their file axes (all False without ``axes``)."""
+    axes = getattr(geom, "axes", None)
+    if axes is None:
+        return np.zeros(len(geom.center), bool)
+    return np.any(np.asarray(axes) != np.eye(3)[np.asarray(geom.local_to_world)], axis=(1, 2))
+
+
+def bounds(geom):
+    """(lo, hi) [nbars, 3]: the Mu2e-axis-aligned box of every bar, center -/+ halflen (bit for bit, the box of an
+    unrotated bar), and for rotated bars the box that encloses the rotated bar."""
+    c, h = np.asarray(geom.center), np.asarray(geom.halflen)
+    if getattr(geom, "axes", None) is None:
+        return c - h, c + h
+    rot = rotated_bars(geom)
+    ext = h.copy()
+    if rot.any():
+        ext[rot] = np.einsum("nk,nkj->nj", half_local(geom)[rot], np.abs(np.asarray(geom.axes)[rot]))
+    return c - ext, c + ext
+
+
+def to_local(geom, bar, points):
+    """[n, 3] points (Mu2e frame, mm) in the frame of bar ``bar`` [n]: (thickness, width, length) from its centre."""
+    bar = np.asarray(bar, np.int64)
+    d = np.asarray(points, float) - np.asarray(geom.center)[bar]
+    if getattr(geom, "axes", None) is None:
+        return np.take_along_axis(d, np.asarray(geom.local_to_world)[bar], 1)
+    return np.sum(np.asarray(geom.axes)[bar] * d[:, None, :], -1)
+
+
+def from_local(geom, bar, local):
+    """Inverse of :func:`to_local`: [n, 3] Mu2e-frame points of bar-frame coordinates ``local``."""
+    bar = np.asarray(bar, np.int64)
+    return np.asarray(geom.center)[bar] + np.sum(bar_frames(geom)[bar] * np.asarray(local, float)[:, :, None], 1)
 
 
 def module_offsets(c: dict, name: str, nmod: int) -> np.ndarray:

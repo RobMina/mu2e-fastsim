@@ -159,3 +159,19 @@ def test_save_load_and_root_export(export, tmp_path):
         np.testing.assert_array_equal(e["step_end"] - e["step_begin"], np.diff(library["offsets"]))
         np.testing.assert_allclose(s["x"], library["step_relative_position"][:, 0])
         np.testing.assert_allclose(f["bins_inner_depth"]["edge"].array(library="np"), library["bins_inner_depth"])
+
+
+def test_cli_energy_edges(export, tmp_path, capsys):
+    """--energy-edges sets the energy bins of the built library (the e± decay-electron library: 0-60 MeV); bad edges
+    fail before the exports are read; the default stays the CE binning."""
+    E.main([str(tmp_path / "def.npz"), str(export)])
+    lib, _ = E.load(tmp_path / "def.npz")
+    np.testing.assert_array_equal(lib["bins_energy"], E.Binning().energy)
+    edges = [0., 10., 20., 30., 40., 50., 61.]
+    E.main([str(tmp_path / "epm.npz"), str(export), "--energy-edges"] + [str(v) for v in edges])
+    lib, _ = E.load(tmp_path / "epm.npz")
+    np.testing.assert_array_equal(lib["bins_energy"], edges)
+    np.testing.assert_array_equal(lib["bins_cosine"], E.Binning().cosine)
+    with pytest.raises(ValueError, match="strictly increasing"):
+        E.main([str(tmp_path / "bad.npz"), str(tmp_path / "missing.root"), "--energy-edges", "0", "50", "20"])
+    assert not (tmp_path / "bad.npz").exists()
