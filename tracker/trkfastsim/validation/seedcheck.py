@@ -84,9 +84,7 @@ def _g4_paths(paths, ev, y_pl):
 
 def crv_pass_from(steps):
     """Events whose CrvSteps pass the production CRV term (any particle, one step suffices): DataFrame KEY + crv_pass."""
-    p = np.sqrt(steps.px0 ** 2 + steps.py0 ** 2 + steps.pz0 ** 2)
-    ok = (steps.edep > T.FILTER_MIN_CRV_EDEP) & (p > T.FILTER_MIN_MOM) & (p < T.FILTER_MAX_MOM)
-    return steps.loc[ok, KEY].drop_duplicates().assign(crv_pass=True)
+    return steps.loc[T.crv_term_pass(steps), KEY].drop_duplicates().assign(crv_pass=True)
 
 
 def _primaries(paths):
