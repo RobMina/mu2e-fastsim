@@ -357,7 +357,8 @@ def test_the_linear_sipm_with_a_frozen_factor_follows_the_full_model(base):
 @pytest.mark.slow
 def test_refreeze_fits_again_with_the_factor_at_the_result(base):
     """fit(refreeze=1): the factor is re-frozen at the first pass's result and the second pass fits with it (its
-    returned NLL is the NLL of the re-frozen response at the result, whose PE there is the full SiPM model's)."""
+    returned NLL is the NLL of the re-frozen response at the result, whose PE there is close to the full SiPM model's:
+    the factor is frozen at the first pass's result, and the second pass moves the optimum only a little)."""
     from crvfastsim.align import bars as BA
     L = base["L"]
     p, u = AF.lines(L, 12, seed=43, spread=0.15)
@@ -373,9 +374,15 @@ def test_refreeze_fits_again_with_the_factor_at_the_result(base):
     assert np.max(np.abs(r1 - r0)) > 1e-6                       # the factor moved with the geometry
     fresh = float(np.sum(np.asarray(lik.line_nll(jnp.asarray(res.theta), jnp.asarray(res.nu)), np.float64)))
     np.testing.assert_allclose(res.nll, fresh, rtol=1e-10)
-    # frozen at the result (geometry, parameters and line offsets): the linear response there is the full one
+    # frozen at the first pass's result: at the final result the linear response is within 1e-3 of the full one
     th, par, _ = lik.glob.split(jnp.asarray(res.theta))
     dp, du = PT.line_offsets(lik.frame, np.asarray(res.nu))
-    full = _resp(base, pl, sipm="full", **FIT)
-    np.testing.assert_allclose(np.asarray(lik.resp(th, par, dp, du)["pe"]), np.asarray(full(th, par, dp, du)["pe"]),
-                               rtol=1e-9, atol=1e-12)
+    full = np.asarray(_resp(base, pl, sipm="full", **FIT)(th, par, dp, du)["pe"])
+    nominal = _resp(base, pl, sipm="linear", **FIT)
+    nominal.freeze_sipm(BA.AlignParams.zeros(L), base["params"])
+    on = full > 1.0
+    assert on.sum() >= 30
+    rel = np.abs(np.asarray(lik.resp(th, par, dp, du)["pe"])[on] / full[on] - 1).max()
+    rel0 = np.abs(np.asarray(nominal(th, par, dp, du)["pe"])[on] / full[on] - 1).max()
+    print(f"linear / full SiPM PE at the result: max |ratio - 1| {rel:.2e} re-frozen, {rel0:.2e} frozen at nominal")
+    assert rel < 1e-3

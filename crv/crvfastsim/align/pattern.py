@@ -406,8 +406,9 @@ class PatternLikelihood:
 
         ``refreeze`` (a frozen ``sipm="linear"`` response): that many more passes, each re-freezing the SiPM factor
         at the last result (:meth:`expected.ChordResponse.freeze_sipm`) and fitting again from it, so that the
-        model at the optimum is the full SiPM model there (the factor is frozen per slot, and slots whose light
-        changes by tens of percent move it by up to a few percent)."""
+        model near the optimum is the full SiPM model (the factor is frozen per slot, and slots whose light changes
+        by tens of percent move it by up to a few percent; after one re-freeze the second pass moves the optimum
+        little, and the linear PE there stays within about 1e-3 of the full model's)."""
         import jax.numpy as jnp
         from hepsimlib.fit.blockfit import fit_blocks
         if refreeze and getattr(self.resp, "sipm", None) != "linear":
