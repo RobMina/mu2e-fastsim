@@ -21,15 +21,24 @@ _AHEAD = {}   # (path, seed, file index, max_events) -> future submitted ahead (
 
 def numpy_host_stage(gen, rng, ctx, timers):
     """Transport (stage C) and tier 1b of one file's generated events with the NumPy backends. ctx: the prepared
-    context (geom, world, ab, tagger, bar_cut, below, range_out, below_msc, lib, tier1b_options)."""
+    context (geom, world, ab, tagger, bar_cut, below, range_out, below_msc, lib, tier1b_options; optional moved: a moved
+    geometry of geom, runchain --align, crossed by the transport with geom's world side and given to tier 1b through
+    the nominal bar frames, align.sampled.to_frame)."""
     from . import tier1b, transport as tr
+    moved = ctx.get("moved")
     a = time.perf_counter()
-    st, pa = tr.transport(gen, ctx["geom"], rng, stage="C", world=ctx["world"], absorbers=ctx["ab"],
-                          tagger_bar=ctx["tagger"], bar_cut=ctx["bar_cut"], below=ctx["below"],
-                          range_out=ctx["range_out"], below_msc=ctx["below_msc"])
+    st, pa = tr.transport(gen, ctx["geom"] if moved is None else moved, rng, stage="C", world=ctx["world"],
+                          absorbers=ctx["ab"], tagger_bar=ctx["tagger"], bar_cut=ctx["bar_cut"], below=ctx["below"],
+                          range_out=ctx["range_out"], below_msc=ctx["below_msc"],
+                          **({} if moved is None else {"reference": ctx["geom"]}))
     timers["transport_s"] = time.perf_counter() - a
     a = time.perf_counter()
+    if moved is not None:
+        from .align.sampled import to_frame
+        st = to_frame(st, moved, ctx["geom"])
     st, pa, _ = tier1b.sample(st, pa, gen, ctx["lib"], ctx["geom"], rng, **ctx["tier1b_options"])
+    if moved is not None:
+        st = to_frame(st, ctx["geom"], moved)
     timers["tier1b_s"] = time.perf_counter() - a
     return st, pa
 
