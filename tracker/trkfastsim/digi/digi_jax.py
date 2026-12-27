@@ -418,8 +418,13 @@ def _electronics_parts_cached(c, cap, pair_cap, batch, entries=None, saturation_
             ix = jnp.clip(jnp.floor(u)[:, :, None] + stride, 0, rb - 1).astype(jnp.int32)
             ir = jnp.clip(jnp.floor(u - tr * sr)[:, :, None] + stride, 0, rb - 1).astype(jnp.int32)
         k = dk[:, :, None]
-        f32 = lambda x: x.astype(jnp.float32)   # table_float: products from float32 copies of the stored entries
-        v = aa[:, :, None] * (f32(T[k, ix]) + sc[:, :, None] * f32(T[k, ir])) + bb[:, :, None] * (f32(T[k + 1, ix]) + sc[:, :, None] * f32(T[k + 1, ir]))
+        # float32 copies of the stored entries (table_float) and of the cluster amplitudes, multiplied and summed in
+        # the device float: in float64 a product of two float32 values is exact, so the CPU's fused multiply-adds and
+        # the GPU's separate ones agree to float64 roundoff (in float32 products they differed by a float32 ulp, and a
+        # threshold crossing's regula falsi could then stop one pass apart: a TDC count)
+        f32 = lambda x: x.astype(jnp.float32).astype(df.FLOAT)
+        aa, bb, sc = (x.astype(df.FLOAT)[:, :, None] for x in (aa, bb, sc))
+        v = aa * (f32(T[k, ix]) + sc * f32(T[k, ir])) + bb * (f32(T[k + 1, ix]) + sc * f32(T[k + 1, ir]))
         ok = valid[:, :, None] & (t[:, :, None] - LB < tq[:, None, :])
         if cmin is not None:
             ok &= (slot >= cmin[:, None])[:, :, None]
