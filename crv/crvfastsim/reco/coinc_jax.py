@@ -41,8 +41,10 @@ ONEAPI_SKIP_H = (32,)
 
 # Groups per kernel call on a CPU backend. TIERS' groups per call are sized for a GPU; every call is padded to them, so
 # on a CPU a tier with fewer groups computes the padding (16,384 groups at H=16 for a few thousand). Capping the calls
-# keeps one fixed shape per tier; the clusters were identical with and without the cap on a one-core W5 identity run
-# in both dtypes (3,000 events, every output array). None keeps TIERS' batches.
+# keeps one fixed shape per tier. Cluster sums may round with the batch shape (_dispatch_tier; crv/docs/limitations.md);
+# measured on jax 0.11.2 CPU, the outputs were identical with and without the cap (a one-core W5 run, 3,000 events,
+# every output array, both dtypes; the cap test). The cap keys on jax.default_backend(). Capacity files: coinc_hits is
+# per call, so record it on the backend that uses it. None keeps TIERS' batches.
 CPU_GROUPS_PER_CALL = 1024
 
 

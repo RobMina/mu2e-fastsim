@@ -354,8 +354,9 @@ def test_bounded_scan_matches_dense():
 
 def test_coinc_cpu_groups_per_call_give_the_same_clusters(monkeypatch):
     """CPU_GROUPS_PER_CALL caps each tier's groups per kernel call on a CPU backend: the same clusters and cluster
-    properties as the uncapped tiers, with calls split into several (cap 16 on tiers of 256 / 64), quiet events and
-    showers, uniform and per-sector cuts; the cap applies on a CPU only and None turns it off."""
+    properties as the uncapped tiers, with calls split into several (cap 16 on tiers of 256 / 64: more find_dense
+    calls, none above 16 groups), quiet events and showers, uniform and per-sector cuts; the cap applies on a CPU only
+    and None turns it off."""
     import dataclasses
     from crvfastsim.reco import coinc as C
     from crvfastsim.reco import coinc_jax as CJ
@@ -366,6 +367,12 @@ def test_coinc_cpu_groups_per_call_give_the_same_clusters(monkeypatch):
     cuts = dict(C.EXTRACTED_V04)
     cuts["M2"] = dataclasses.replace(cuts["M2"], max_slope_diff=1.0)
     tiers = ((16, 6, 256), (64, 12, 64))
+    original, calls = CJ.find_dense, []
+
+    def spy(valid, *a, **k):   # groups per kernel call
+        calls.append(valid.shape[0])
+        return original(valid, *a, **k)
+    monkeypatch.setattr(CJ, "find_dense", spy)
     monkeypatch.setattr(CJ.jax, "default_backend", lambda: "cpu")
     monkeypatch.setattr(CJ, "CPU_GROUPS_PER_CALL", 16)
     assert CJ.backend_tiers(tiers) == ((16, 6, 16), (64, 12, 16))
@@ -373,10 +380,13 @@ def test_coinc_cpu_groups_per_call_give_the_same_clusters(monkeypatch):
         P = synth.coinc_events(200, G, seed=13, shower_frac=shower, shower_mean=60)
         cols = [P[k] for k in ("ev", "idx", "bar", "sipm", "time", "pe", "seq")]
         for cfg in (C.FinderConfig(), C.FinderConfig(cuts=cuts)):
-            out = {}
+            out, shapes = {}, {}
             for cap in (None, 16):
                 monkeypatch.setattr(CJ, "CPU_GROUPS_PER_CALL", cap)
+                calls.clear()
                 out[cap] = CJ.find(*cols, G, status, cfg=cfg, tiers=tiers)
+                shapes[cap] = list(calls)
+            assert max(shapes[16]) <= 16 < max(shapes[None]) and len(shapes[16]) > len(shapes[None])
             a, b = out[None], out[16]
             assert len(a["cl_event"]) > 50
             assert set(a) == set(b)
