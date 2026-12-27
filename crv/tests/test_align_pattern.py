@@ -30,6 +30,9 @@ from crvfastsim.align import chords as C, expected as AE, pattern as PT    # noq
 from crvfastsim.response import expected as EXP, photons as PH, sipm       # noqa: E402
 
 P_MU, DEDX = 3000.0, 0.2
+# the fits' response: soft membership over 0.5 mm with substeps shorter than that (48 per padded chord); production fits
+# take the 0.15 mm default with 0.1 mm substeps, ~5 times the cost
+FIT = dict(boundary="soft", soft_width=0.5, nsub=48)
 MODEL = PT.ChargeModel(log_threshold=np.log([3.0, 3.0]), sigma0=0.15, excess=1.0, p_bkg=1e-3,
                        bkg_mu_logq=np.log(2.0), bkg_log_sigma_q=np.log(0.5), threshold_width=0.15)
 
@@ -47,8 +50,8 @@ def base(tmp_path_factory):
 
 
 def _resp(b, pl, dtype="float64", **kw):
-    """The response the fits use: the linear SiPM (the full recovery scan is too heavy for second derivatives) and
-    fractional substep membership (continuous values: a damped Newton step tests itself on the value)."""
+    """The response the tests use: the linear SiPM (the full recovery scan is too heavy for second derivatives) and,
+    by default, fractional substep membership (continuous values, cheap at 16 substeps; the fits pass ``FIT``)."""
     n = pl.cand.shape[0]
     kw.setdefault("sipm", "linear")
     kw.setdefault("boundary", "fractional")
@@ -254,7 +257,7 @@ def test_fit_recovers_injected_gaps(base):
     nu_true = rng.normal(0, 1, (len(p), 4)) * prior
     out, obs = {}, None
     for dt in ("float64", "float32"):                     # the same toy observations (drawn in float64) for both
-        lik = _likelihood(base, pl, dt, prior_sigma=prior, seed=13, g=g_true, nu=nu_true, obs=obs, nsub=16)
+        lik = _likelihood(base, pl, dt, prior_sigma=prior, seed=13, g=g_true, nu=nu_true, obs=obs, **FIT)
         obs = lik.obs
         out[dt] = lik.fit(np.zeros(lik.glob.size), value_noise=1e-3 if dt == "float32" else 0.0)
     r64, r32 = out["float64"], out["float32"]
@@ -307,13 +310,13 @@ def test_fit_of_selected_lines_recovers_injected_gaps(base):
     prior = np.array([1.0, 1.0, 2.0, 2.0])
     g_true = np.array([1.2, -0.6, 0.05, 0.03])
     nu_true = np.random.default_rng(22).normal(0, 1, (keep.size, 4)) * prior
-    toy = _likelihood(base, pl, prior_sigma=prior, seed=23, g=g_true, nu=nu_true, nsub=16, coincidence={"A": 2},
+    toy = _likelihood(base, pl, prior_sigma=prior, seed=23, g=g_true, nu=nu_true, **FIT, coincidence={"A": 2},
                       model=model)
     sel = PT.selected(toy.obs, toy.coinc)
     assert 15 <= sel.sum() < sel.size                            # the selection removes lines
     pl_s = C.LinePlan(pl.cand[sel], pl.valid[sel], pl.rel[sel], pl.u[sel], pl.margin)
     obs_s = PT.Observations(toy.obs.seen[sel], toy.obs.logq[sel], toy.obs.live[sel])
-    lik = _likelihood(base, pl_s, prior_sigma=prior, obs=obs_s, nsub=16, coincidence={"A": 2}, model=model)
+    lik = _likelihood(base, pl_s, prior_sigma=prior, obs=obs_s, **FIT, coincidence={"A": 2}, model=model)
     res = lik.fit(np.zeros(lik.glob.size))
     assert res.converged, res.message
     pull = (res.theta - g_true) / np.sqrt(np.diag(res.cov))
@@ -357,8 +360,8 @@ def test_refreeze_fits_again_with_the_factor_at_the_result(base):
     pl = C.plan(L, p, u, margin=20.0, capacity=24)
     prior = np.array([1.0, 1.0, 2.0, 2.0])
     g_true = np.array([1.5, -0.8, 0.05, 0.03])
-    toy = _likelihood(base, pl, prior_sigma=prior, seed=44, g=g_true, nsub=16)
-    lik = _likelihood(base, pl, prior_sigma=prior, obs=toy.obs, nsub=16)
+    toy = _likelihood(base, pl, prior_sigma=prior, seed=44, g=g_true, **FIT)
+    lik = _likelihood(base, pl, prior_sigma=prior, obs=toy.obs, **FIT)
     r0 = np.array(lik.resp.freeze_sipm(BA.AlignParams.zeros(L), base["params"]))
     res = lik.fit(np.zeros(lik.glob.size), refreeze=1)
     assert res.converged, res.message

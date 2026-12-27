@@ -39,9 +39,12 @@ finite.
 The candidate bars of each line are fixed by the plan: every step must stay inside its margin
 (:func:`chords.covers`); :meth:`PatternLikelihood.fit` checks the result and raises if it does not.
 
-**Response for fits.** The damped Newton steps test themselves on the NLL, so the response must be continuous where its
-derivative says it is: build it with ``boundary="fractional"`` (the substep sum jumps where a strip face or fibre hole
-crosses a substep midpoint, and the fit stalls there) and ``sipm="linear"`` with
+**Response for fits.** The damped Newton steps test themselves on the NLL against a quadratic model, so the response
+must be smooth: build it with ``boundary="soft"`` and substeps shorter than its width (the default ``nsub="nominal"``,
+0.1 mm, with the default 0.15 mm width). The substep sum (``boundary=True``) jumps where a strip face or fibre hole
+crosses a substep midpoint; the fractional sum is continuous but loses light like the square root of the depth where a
+line grazes a fibre hole or a rounded corner, an unbounded slope that a silent slot pushes its line onto and the fit
+stops at (fits from different starts then end in different points). Also ``sipm="linear"`` with
 :meth:`expected.ChordResponse.freeze_sipm` (derivatives through the full SiPM scan do not fit in memory; re-freeze at
 the result with ``fit(refreeze=1)``). The fit's matrix is the generalized Gauss-Newton one
 (:meth:`PatternLikelihood.objective`): the response is differentiated once, the likelihood of its PE exactly twice.
@@ -49,7 +52,7 @@ the result with ``fit(refreeze=1)``). The fit's matrix is the generalized Gauss-
 Usage::
 
     resp = expected.ChordResponse(L, pl, cfg, scfg, tables, pmap, t0=t0, beta=beta, dedx=dedx,
-                                  boundary="fractional", sipm="linear")
+                                  boundary="soft", sipm="linear")
     resp.freeze_sipm(theta0, params0)
     obs = observe(resp, line_event, pulses, t_expected=resp(theta0, params0)["time"], window=(-20.0, 30.0))
     glob = Globals(L, params0, align=[("gap", (0, 0)), ("gap", (0, 1))], yield_sectors=[0], threshold_sectors=[0])
@@ -69,6 +72,7 @@ from . import chords as C
 
 MRAD = 1e-3
 N_LINE = 4                       # line offsets: two transverse point offsets (mm), two direction changes (mrad)
+FIT_TOL = 1e-3                   # PatternLikelihood.fit: the Newton decrement (NLL units) at convergence
 _YIELD = EXP.ExpectedParams._fields.index("yield_per_mev")
 
 
@@ -387,7 +391,11 @@ class PatternLikelihood:
     def fit(self, g0, nu0=None, hessian="gauss-newton", refreeze=0, **kw):
         """``hepsimlib.fit.blockfit.fit_blocks`` from ``g0`` [glob.size] and ``nu0`` [L, 4] (default zeros) with the
         matrix of :meth:`objective`; keyword arguments go to it (``value_noise`` defaults to 1e-3 for a float32
-        response). Raises when the result leaves the plan's margin (re-plan with a larger one).
+        response; ``tol``, the Newton decrement at convergence, to ``FIT_TOL``: a decrement of 1e-3 leaves each
+        parameter within about 0.05 sigma of the optimum, while a smaller one is often below what a step can verify,
+        the NLL summing thousands of substep terms). Raises when the result leaves the plan's margin (re-plan with a
+        larger one). The fits need a smooth response, ``boundary="soft"`` with substeps shorter than the soft width
+        (module docstring).
 
         ``refreeze`` (a frozen ``sipm="linear"`` response): that many more passes, each re-freezing the SiPM factor
         at the last result (:meth:`expected.ChordResponse.freeze_sipm`) and fitting again from it, so that the
@@ -399,6 +407,7 @@ class PatternLikelihood:
             raise ValueError("refreeze needs a sipm='linear' response")
         nu0 = np.zeros((self.n_lines, N_LINE)) if nu0 is None else np.asarray(nu0, np.float64)
         kw.setdefault("value_noise", 1e-3 if np.dtype(self.dtype) == np.float32 else 0.0)
+        kw.setdefault("tol", FIT_TOL)
         g = np.asarray(g0, np.float64)
         for k in range(int(refreeze) + 1):
             if k:

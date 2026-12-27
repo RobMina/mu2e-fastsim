@@ -19,7 +19,11 @@ crosses its midpoint, while the derivative is the continuous model's. ``boundary
 the fraction of its interval inside the region instead: the value is continuous and its derivative is the same, which
 a fit that tests its steps on the value needs (the damped Newton steps of ``hepsimlib.fit.blockfit`` are all rejected
 where a jump and the derivative disagree). It differs from the substep sum by at most half a substep's light per
-crossing.
+crossing. Continuous is not smooth: a chord that grazes a fibre hole or a rounded corner gains or loses light like the
+square root of its depth, a wall of unbounded slope that damped Newton steps stop at. ``boundary="soft"`` weighs each
+substep by a smooth membership over ``soft_width`` (default ``expected_jax.SOFT_WIDTH_MM``) instead, a model with the
+boundaries blurred over a few widths whose values and derivatives are smooth; its chords run through each bar grown by
+``SOFT_PAD`` widths, so that the rows hold the whole soft edge.
 
 Substeps. The sampled chain splits a step into ``max(int(length / photons.PRECISION_MM), 1)`` substeps, an integer
 that cannot follow ``theta``. Here the number per row is frozen when the response is built: ``nsub="nominal"`` (the
@@ -57,6 +61,7 @@ from . import bars as B
 from . import chords as C
 
 GRID_MARGIN_NS = EXP.GRID_MARGIN_NS
+SOFT_PAD = 10.0                         # boundary="soft": the chords' bars grown by this many soft widths
 
 
 def _sides(refl):
@@ -73,13 +78,13 @@ class ChordResponse:
     scintillator (MeV/mm, e.g. ``design.optics.dedx_polystyrene``), ``charge`` [L] (default 1); ``dtype``;
     ``interpolation``; ``nsub`` "nominal" or an int and ``freeze`` (AlignParams, default zeros): the frozen substep
     counts (module docstring); ``thresholds`` [L, K, 4] integer PE thresholds for ``p_detect`` (optional);
-    ``boundary``: the position-derivative boundary terms, True (default), False or "fractional" (module docstring:
-    the fits' choice); ``sipm``: "full" or "linear" (module
+    ``boundary``: the position-derivative boundary terms, True (default), False or "fractional", or "soft" with
+    ``soft_width`` (module docstring: the fits' choice); ``sipm``: "full" or "linear" (module
     docstring, :meth:`freeze_sipm`)."""
 
     def __init__(self, L, pl, cfg, scfg, tables, pmap, *, t0, beta, dedx, charge=None, dtype="float64",
                  interpolation="linear", nsub="nominal", freeze=None, grid_ns=EXP.DEFAULT_GRID_NS, n_classes=32,
-                 chunk=1 << 12, thresholds=None, boundary=True, sipm="full"):
+                 chunk=1 << 12, thresholds=None, boundary=True, sipm="full", soft_width=None):
         import jax
         import jax.numpy as jnp
         from scintfibrefastsim.backends import sipm_expected_jax as SE
@@ -88,9 +93,15 @@ class ChordResponse:
         self.L, self.pl, self.cfg, self.scfg, self.tables = L, pl, cfg, scfg, tables
         self.dtype = np.dtype(dtype)
         self.interpolation = interpolation
-        if boundary not in (True, False, "fractional"):
-            raise ValueError(f"boundary must be True, False or 'fractional', not {boundary!r}")
-        self.boundary = "fractional" if boundary == "fractional" else bool(boundary)
+        if boundary not in (True, False, "fractional", "soft"):
+            raise ValueError(f"boundary must be True, False, 'fractional' or 'soft', not {boundary!r}")
+        self.boundary = boundary if boundary in ("fractional", "soft") else bool(boundary)
+        self.soft_width = float(EJ.SOFT_WIDTH_MM if soft_width is None else soft_width)
+        if boundary == "soft" and not self.soft_width > 0:
+            raise ValueError("soft_width must be positive")
+        # soft: chords through each bar grown by SOFT_PAD widths, so that the rows hold the whole soft edge (its weight
+        # where they are cut is the logistic's tail there, 5e-5)
+        self.pad = SOFT_PAD * self.soft_width if boundary == "soft" else 0.0
         if sipm not in ("full", "linear"):
             raise ValueError(f"sipm must be 'full' or 'linear', not {sipm!r}")
         self.sipm = sipm
@@ -112,6 +123,7 @@ class ChordResponse:
         # direction through the bar's centre, the longest chord it can have
         th_f = B.AlignParams.zeros(L) if freeze is None else freeze
         b_f = B.bars(L, th_f, jnp.float64)
+        b_f = b_f._replace(half=b_f.half + self.pad)
         ch_f = C.chords(pl, b_f)
         ch_w = C.chords(pl, b_f._replace(half=b_f.half + pl.margin))
         hit_f = np.asarray(ch_f.hit)
@@ -202,6 +214,8 @@ class ChordResponse:
         dt = self.dtype
         p = EXP.ExpectedParams(*(jnp.asarray(v, dt) for v in params))
         b = B.bars(self.L, theta, dt)
+        if self.pad:
+            b = b._replace(half=b.half + jnp.asarray(self.pad, dt))
         ch = C.chords(self.pl, b, dp, du)
         tin, tout = C.times(self.pl, ch, None, self.beta, du)
         P = ch.length.size
@@ -239,7 +253,7 @@ class ChordResponse:
                                        r["cks"].astype(dt) * ln, r["ckf"].astype(dt) * ln], 1))
             o = EJ.expected_arrivals(self.ets[key], rows, S, t_ref=zeros, grid=(zeros, edges),
                                      interpolation=self.interpolation, chunk=self.chunk, SB=self.SB[key],
-                                     hist_sources=("scint",), boundary=self.boundary)
+                                     hist_sources=("scint",), boundary=self.boundary, soft_width=self.soft_width)
             counts, tsum, hist = counts + o["counts"], tsum + o["tsum"], hist + o["hist"]
             scint = scint + o["source_counts"][0]
             clamped = clamped + o["clamped"].astype(jnp.int32)
