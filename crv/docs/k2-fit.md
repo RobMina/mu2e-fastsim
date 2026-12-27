@@ -23,7 +23,12 @@ docstring has the full model; this page covers how to use it.
   - seen rows contribute −log f − log P(seen; thr0 + tau) + log P(seen; thr0).
 
   Its expected information (`detection_information`) is the Bernoulli of the outcome at thr0 + tau times the selected
-  density at thr0; at tau = 0 it is `censored_information`. K3's Poisson turn-on (`k3_detection`) is fitted
+  density at thr0; at tau = 0 it is `censored_information`.
+  - P(seen) in the seen rows' ratio is floored at `PS_MIN` = 1e-9 (or 64 machine epsilons in float32). Without the
+    floor a seen row far below the threshold, for example an accidental, adds log P(seen; thr0) ≈ −708 and makes
+    the NLL unbounded below.
+  - A row with P(seen) below `PS_MIN` at either threshold adds only the Bernoulli of its outcome to the information.
+    Dividing by its P(seen) would overflow. K3's Poisson turn-on (`k3_detection`) is fitted
   afterwards at the fitted forward, as a check.
 - **Fit:** Fisher scoring, re-linearised between outer passes:
   - the geometry moves through `alignment_theta`;
@@ -43,6 +48,15 @@ docstring has the full model; this page covers how to use it.
   which ones are held, and the errors of the constrained combinations.
 - **Rows' geometry:** each row carries the derivatives in its own module's 11 geometry columns (its sector's pose,
   the slope scales, its module's translations).
+  - The clipped chord length is carried exactly between re-linearisations (`clip_fraction`, `chord_span`,
+    `clipped_end_terms`), as in the marginal below.
+  - The forward's row structure (substep counts and table keys per chord chunk) is discrete. It is computed once per
+    fit and reused at every reference and finite-difference step (`structure`), so a small geometry move cannot
+    jump a row between structures.
+  - The forward counts each substep by the fraction of its interval inside the scintillator or a fibre
+    (scint-fibre-fastsim `boundary="fractional"`). The sampled chain's midpoint sum jumps by a substep's light
+    (0.002 to 0.05 in log PE) where a fibre hole or face crosses a substep centre, while its derivative is the
+    continuous model's; the outer passes then chased the jumps and never converged.
 
 ## Commands
 
@@ -80,6 +94,7 @@ python -m crvfastsim.objective.k2_fit fit LINES.npz ROWS.npz COUNTERS out.json -
 - closure on linearised rows in float32 and float64, and their agreement;
 - the gauges and the degenerate T1 combination (and pulls invariant along the flat directions);
 - a never-seen channel is held, and scoring holds a parameter whose information vanishes;
+- unlit rows add a small, finite detection information, and seen rows far below the threshold keep a bounded NLL;
 - `@pytest.mark.slow`: the K7 closure through the forward on the synthetic layer.
 
 ## Track-position marginal (`k2_marginal`, D2 option i)

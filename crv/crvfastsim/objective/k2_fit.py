@@ -323,7 +323,10 @@ class Forward:
         self.body_bar = K.body_of_bar(geom)
         centres = K.sector_centres(geom)
         self.centre_s = np.stack([centres.get(s, np.zeros(3)) for s in K.TOP_SECTORS])
-        fwd = K.ChordForward(geom, cfg, scfg, tables, pmap, dtype=dtype, pad=pad)
+        # fractional substep membership: the value is continuous in the chord (the substep sum jumped by a substep's light
+        # where a fibre hole or face crossed a substep centre, 0.002-0.05 in log PE, while the derivative is the
+        # continuous model's), so a re-linearisation and the closures see the model the derivatives describe
+        fwd = K.ChordForward(geom, cfg, scfg, tables, pmap, dtype=dtype, pad=pad, boundary="fractional")
         fwd.cfg_p_mu = nom.p_mu
         has = self.body_bar >= 0
         la, ls = np.zeros(geom.nbars), np.zeros(geom.nbars)
@@ -334,9 +337,9 @@ class Forward:
                                      speed_ratio=np.asarray(fwd.base.speed_ratio, np.float64) * np.exp(ls))
         self.fwd = fwd
         self._fns = None
-        # the row structure (substep counts, table keys) per chunk of bars: a dict shared by the forwards of one fit
+        # the row structure (substep counts, table keys) per chunk of chords: a dict shared by the forwards of one fit
         # keeps the first reference's for every later one, so the forward is smooth in the reference (a substep
-        # count or table key that changes between references moved one line's q by 0.05 for any e_z step)
+        # count or table key that changed between references would move a row's q by a step)
         self.structure = structure
 
     def _functions(self):
@@ -407,14 +410,21 @@ class Forward:
                 real &= inside
                 if not real.any():
                     continue
-                skey = (s, b.tobytes())
-                ca = None if self.structure is None else self.structure.get(skey)
-                if ca is None:
+                # the chunk's chords (line inputs, bars) name its structure, the geometry does not. A structure serves
+                # while every chord inside now was inside when it was built: a chord that a move takes out of its bar
+                # keeps its slots there (dropped above), so the others keep their substep counts (a new count moves
+                # a row's q through the per-substep rounding, by up to 0.08 in log PE)
+                skey = (s, b.tobytes(), np.asarray(p[idx]).tobytes(), np.asarray(d[idx]).tobytes())
+                hit = None if self.structure is None else self.structure.get(skey)
+                if hit is not None and not np.any(inside & ~hit[0]):
+                    ca = hit[1]
+                    self.fwd.adopt(ca)
+                else:
                     steps = K._steps_of_chords(geom, b, np.where(inside[:, None], loc, _dummy_chord(loc)),
                                                self.nom.p_mu, self.dedx)
                     ca = self.fwd.chunk_arrays(steps, np.full(len(b), K.MUON_PDG), np.arange(len(b)))
                     if self.structure is not None:
-                        self.structure[skey] = ca
+                        self.structure[skey] = (inside, ca)
                 val, jac = self.fwd.evaluate(ca, loc, group=group or s)
                 slot_step = np.empty(len(ca["slots"]), np.int64)
                 for k in ca["keys"]:
