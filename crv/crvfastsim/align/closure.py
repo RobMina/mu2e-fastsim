@@ -60,7 +60,10 @@ class FitSpec:
     at nominal, ``ChordResponse.freeze_sipm``; the default), "linear" (no factor) or "full" (the recovery scan:
     exact, but its gradients cost ~50 MB per slot); ``boundary``: the response's substep membership, "fractional" (the
     default: continuous in the geometry, which the fit's damped steps need; ``expected`` module docstring), true (the
-    sampled chain's substep sum, which jumps where a face or hole crosses a substep midpoint) or false."""
+    sampled chain's substep sum, which jumps where a face or hole crosses a substep midpoint) or false; ``hessian``:
+    the fit's matrix, "gauss-newton" (the default: the response differentiated once, ``PatternLikelihood.objective``)
+    or "exact"; ``refreeze``: with ``sipm="frozen"``, that many more passes re-freezing the factor at the result and
+    fitting again (``PatternLikelihood.fit``)."""
     align: list
     yield_sectors: list = field(default_factory=list)
     threshold_sectors: list = field(default_factory=list)
@@ -85,6 +88,8 @@ class FitSpec:
     p_mu: float = 3000.0
     sipm: str = "frozen"
     boundary: object = "fractional"
+    hessian: str = "gauss-newton"
+    refreeze: int = 1
 
     @classmethod
     def from_json(cls, path_or_dict):
@@ -274,7 +279,8 @@ def fit_lines(spec, L, lines, pulses, inputs, *, g0=None, dtype=None):
     vn = spec.value_noise
     if vn is None:
         vn = 1e-3 if np.dtype(lik.dtype) == np.float32 else 0.0
-    res = lik.fit(np.zeros(lik.glob.size) if g0 is None else np.asarray(g0, float), value_noise=vn)
+    res = lik.fit(np.zeros(lik.glob.size) if g0 is None else np.asarray(g0, float), value_noise=vn,
+                  hessian=spec.hessian, refreeze=spec.refreeze if spec.sipm == "frozen" else 0)
     return result_dict(lik, res, info, time.perf_counter() - t)
 
 
@@ -388,12 +394,13 @@ def _selected_toy(lik, g, nu, rng, max_rounds=200):
 
 
 def forecast(lik, g, nu=None, *, n_toys=10, seed=0):
-    """Information of the shared parameters at ``(g, nu)`` with the lines profiled: the block Hessians of the NLL
-    (the fit's own: selection term and prior included) averaged over ``n_toys`` toy observations drawn from the model
-    (each line redrawn until it passes the selection), then profiled once. Dict with ``info``, ``cov``, ``errors``
-    and the weak directions."""
+    """Information of the shared parameters at ``(g, nu)`` with the lines profiled: the fit's Gauss-Newton block
+    matrices (selection term and prior included; their average over toys is the Fisher information, the dropped
+    curvature of the response having zero mean) averaged over ``n_toys`` toy observations drawn from the model (each
+    line redrawn until it passes the selection), then profiled once. Dict with ``info``, ``cov``, ``errors`` and the
+    weak directions."""
     from hepsimlib.fit import fisher
-    from hepsimlib.fit.blockfit import block_terms
+    from hepsimlib.fit.blockfit import gauss_newton_terms
     if n_toys < 1:
         raise ValueError("n_toys must be at least 1")
     g = np.asarray(g, float)
@@ -404,7 +411,8 @@ def forecast(lik, g, nu=None, *, n_toys=10, seed=0):
         obs = _selected_toy(lik, g, nu, rng)
         toy = PT.PatternLikelihood(lik.resp, obs, lik.model, lik.glob)
         toy.coinc, toy.prior_w = lik.coinc, lik.prior_w        # the fit's selection term and prior (same live slots)
-        bt = block_terms(toy.line_nll, g, nu, dtype=lik.dtype)
+        bt = gauss_newton_terms(toy.line_pe, lambda pe, g_, nu_, t=toy: t.line_nll(g_, nu_, pe), g, nu,
+                                dtype=lik.dtype)
         H_tt, H_tn, H_nn = H_tt + bt.H_tt / n_toys, H_tn + bt.H_tn / n_toys, H_nn + bt.H_nn / n_toys
     S, _ = fisher.profile_blocks(H_tt, H_tn, H_nn)
     cov = fisher.covariance(S)
