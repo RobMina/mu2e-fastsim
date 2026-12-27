@@ -433,5 +433,33 @@ def fclose():
     say("pulls_e", c["pulls_e"], "pulls_o", c["pulls_o"])
 
 
+
+def neargrid():
+    """Near-end 2D brute force: (96, 64) against (48, 32), float64; err as _assert_information_close."""
+    import numpy as np
+    import test_k2_smear as T
+
+    def err(La, Lb):
+        d = np.sqrt(np.maximum(np.einsum("kii->ki", La), np.einsum("kii->ki", Lb)).clip(0, None))
+        scale = d[:, :, None] * d[:, None, :] + 1e-12 * max(d.max() ** 2, 1e-300)
+        return float((np.abs(La - Lb) / scale).max())
+    orig = T._compare_with_brute
+    geom = T._geometry(T.NBARS)
+    got = {}
+    for grid in ((96, 64), (48, 32)):
+        rec = []
+        T._assert_information_close = lambda La, Lb, tol, rec=rec: rec.append((La, Lb))
+        T._compare_with_brute = lambda *a, grid=grid: orig(*a[:7], *grid, a[9])
+        T._BRUTE.clear()
+        t0 = time.time()
+        T.test_near_end_product_one_line(geom, "float64")
+        for se in (0.0, 0.5):
+            T.test_near_end_rows_equal_the_2d_brute_force_average(geom, "float64", se)
+        got[grid] = rec
+        print("grid", grid, "time", round(time.time() - t0), "s; err(evaluate, brute) one-line/se0/se0.5:",
+              [err(La, Lb) for La, Lb in rec], flush=True)
+    print("err(brute 48x32, brute 96x64) one-line/se0/se0.5:",
+          [err(a[1], b[1]) for a, b in zip(got[(48, 32)], got[(96, 64)])], flush=True)
+
 if __name__ == "__main__":
     globals()[sys.argv[1]]()
