@@ -58,7 +58,12 @@ def _lines(geom, n, seed=3, slope=0.2, end_frac=0.3, x_frac=0.8, z_spread=30.0, 
 
 def _first(lines, n):
     """The first ``n`` lines (a cheaper case of the same set: the wide plans of sigma = 76 mm)."""
-    return {k: np.asarray(v)[:n] for k, v in lines.items()}
+    return _pick(lines, np.arange(n))
+
+
+def _pick(lines, idx):
+    """The lines ``idx`` of a set (a cheaper case that keeps the set's lines near and beyond the bar ends)."""
+    return {k: np.asarray(v)[idx] for k, v in lines.items()}
 
 
 def _S(z, se):
@@ -548,7 +553,11 @@ def test_profiled_line_carries_at_most_the_prior_on_a_translation(geom, dtype, s
     """A translation of the sector across the bars (EX.az) or of a module across its bars (dwidth) moves the line by
     minus it in the bar frame, exactly as the offset does with the opposite sign: once the offset is profiled with its
     prior, a line carries J / (1 + sigma^2 J) <= 1 / sigma^2 on it, however much edge information its rows have."""
-    lines = _lines(geom, 8 if sigma < 50 else 4, seed=11, slope=0.25, end_frac=0.3, min_slope=0.05)
+    if sigma < 50:
+        # 8 of 12 lines, with the three near the bar ends (one beyond: |x| = 1029, 977, 946 mm)
+        lines = _pick(_lines(geom, 12, seed=11, slope=0.25, end_frac=0.3, min_slope=0.05), [0, 1, 2, 3, 4, 5, 8, 11])
+    else:
+        lines = _lines(geom, 4, seed=11, slope=0.25, end_frac=0.3, min_slope=0.05)  # one beyond an end, |x| = 1003 mm
     p, d, chord_fn = _context(geom, lines, dtype)
     sm = SM.Smear(sigma)
     pl = SM.plan(p, d, geom, sm, ["EX"])["EX"]
@@ -844,7 +853,7 @@ def _partial(s, lines, dtype, smear):
 @pytest.mark.slow
 def test_smeared_cosmic_partial(setup):
     s = setup
-    lines = _lines(s["geom"], 6, seed=21, end_frac=0.2)
+    lines = _first(_lines(s["geom"], 12, seed=21, end_frac=0.2), 6)  # one line beyond a bar end, |x| = 1010 mm
     # the float32 comparison takes the averaged strips: the strip groups' Monte Carlo would compare two random streams
     out = {(dt, sig, em): _partial(s, lines, dt, SM.Smear(sig, edge_model=em))
            for dt, sig, em in (("float64", 24.0, "mixture"), ("float64", 76.0, "mixture"), ("float64", 24.0, "average"),
