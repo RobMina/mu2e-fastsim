@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: ["exactsym", "fclose2", "mclose"]
+        case: ["fclose3", "fclose3s", "mpytest"]
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"

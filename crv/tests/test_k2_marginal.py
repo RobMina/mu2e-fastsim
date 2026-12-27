@@ -188,9 +188,11 @@ def _closure_inputs(n=180, sigma=6.0, seed=0):
     return geom, _lines(n, seed=seed), M.Marginal(sigma_mm=sigma, h_max_mm=2.0, strip_points=4, reach_mm=5.0)
 
 
-def _prior(sigma=0.3):
+def _prior(sigma=0.3, slope=None):
+    """Independent Gaussian geometry priors (``sigma``); ``slope``: a separate width for the slope scales e_x, e_z."""
     names = K.geometry_names()
-    return F.Prior(names, np.eye(len(names)) / sigma ** 2, np.zeros(len(names)))
+    w = np.array([slope if slope is not None and n in ("e_x", "e_z") else sigma for n in names], float)
+    return F.Prior(names, np.diag(1.0 / w ** 2), np.zeros(len(names)))
 
 
 TRUTH = {"EX0.log_atten": 0.05, "T10.log_speed": -0.04, "log_sigma_log_pe": np.log(0.28), "walk": 0.7,
@@ -282,7 +284,8 @@ def marginal_closures():
     out = {}
     for dt in ("float64", "float32"):
         out[dt] = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=TRUTH,
-                            seed=7, dtype=dt, prior=_prior(), forward=_fake_forward(geom), log=lambda *_: None)
+                            seed=7, dtype=dt, prior=_prior(slope=2e-3), forward=_fake_forward(geom),
+                            log=lambda *_: None)
     return out
 
 

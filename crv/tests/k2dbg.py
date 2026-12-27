@@ -328,7 +328,12 @@ def fclose2():
     say("forward closure passes")
 
 
-def fclose3():
+def fclose3s():
+    """fclose3 with the truth rotation at 0.03 (inside the forward's linear range)."""
+    fclose3(az=0.03)
+
+
+def fclose3(az=0.15):
     """The forward closure with its log: exact NLL at each reference (first scoring line of a pass), the moves per
     outer pass of the geometry and response parameters, and their errors."""
     import test_k2_fit as TF
@@ -338,8 +343,8 @@ def fclose3():
     geom, cfg, L = _geometry(8), _config(), _table()
     pmap = TF._smooth_pmap()
     lines = _lines(geom, 200, seed=41)
-    prior = TF._geometry_prior(0.3)
-    truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": 0.15, "EX.wy": 0.2,
+    prior = TF._geometry_prior(0.3, slope=2e-3)
+    truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": az, "EX.wy": 0.2,
              "log_sigma_log_pe": np.log(0.27), "walk": 0.7, "EX.log_threshold": 0.04}
     xs = []
     orig = F.scoring
@@ -424,7 +429,7 @@ def exactsym():
             say(f"    row {j}: sym err {es[j]:.3g} one-sided {e1[j]:.3g} w {r0['w'][j]:.4g} r {r0['r'][j]:.3g}")
 
 
-def mclose():
+def mpytest():
     import pytest
     rc = pytest.main(["-q", "-x", "--durations=0", "-p", "no:cacheprovider", "tests/test_k2_marginal.py",
                       "-k", "marginal_closure or float32_agrees_with_float64"])
@@ -529,8 +534,8 @@ def fclose():
     geom, cfg, L = _geometry(8), _config(), _table()
     pmap = TF._smooth_pmap()
     lines = _lines(geom, 200, seed=41)
-    prior = TF._geometry_prior(0.3)
-    truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": 0.15, "EX.wy": 0.2,
+    prior = TF._geometry_prior(0.3, slope=2e-3)
+    truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": az, "EX.wy": 0.2,
              "log_sigma_log_pe": np.log(0.27), "walk": 0.7, "EX.log_threshold": 0.04}
     c = F.closure(lines, geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, detector_z0_mm=0.0,
                   truth_overrides=truth, seed=5, dtype="float64", chunk_steps=64, prior=prior, log=say)
