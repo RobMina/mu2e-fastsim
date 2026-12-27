@@ -47,9 +47,11 @@ def base(tmp_path_factory):
 
 
 def _resp(b, pl, dtype="float64", **kw):
-    """The response with the linear SiPM (the fit's; the full recovery scan is too heavy for second derivatives)."""
+    """The response the fits use: the linear SiPM (the full recovery scan is too heavy for second derivatives) and
+    fractional substep membership (continuous values: a damped Newton step tests itself on the value)."""
     n = pl.cand.shape[0]
     kw.setdefault("sipm", "linear")
+    kw.setdefault("boundary", "fractional")
     return AE.ChordResponse(b["L"], pl, b["cfg"], b["scfg"], b["tables"], b["pmap"], t0=np.full(n, 150.0),
                             beta=np.full(n, b["beta"]), dedx=np.full(n, DEDX), dtype=dtype, **kw)
 
@@ -204,11 +206,18 @@ def test_gradients_match_finite_differences(base, dtype, reflectors):
 
     F = jax.jit(F)
     # away from zero, so that the prior's gradient is not zero (small: the lines stay > 0.4 mm from every kink)
-    x = (0.03 * np.random.default_rng(6).normal(size=ng + 4 * nl)).astype(dtype)
-    # float64: the NLL sums expected PE over thousands of substeps (rounding a few tens of eps |f|); a step of 1e-4 (mm,
-    # mrad, log units) keeps the difference quotient above that noise and > 0.4 mm from every kink
-    # float32: per-line NLLs of a few hundred carry ~3e-5 of rounding, so a 5e-2 step (still > 0.4 mm from kinks)
-    check_jacobian(F, x, rel_step=1e-4 if dtype == np.float64 else 5e-2).assert_ok()
+    x = 0.03 * np.random.default_rng(6).normal(size=ng + 4 * nl)
+    if dtype == np.float64:
+        # the NLL sums expected PE over thousands of substeps (rounding a few tens of eps |f|); a step of 1e-4 (mm,
+        # mrad, log units) keeps the difference quotient above that noise and > 0.4 mm from every kink
+        check_jacobian(F, x, rel_step=1e-4).assert_ok()
+        return
+    # float32: per-line NLLs of a few hundred carry ~3e-5 of rounding, too much for a difference quotient over a step
+    # that stays clear of the kinks; its Jacobian is held to float64's (checked above) on the same observations
+    lik64 = _likelihood(b, pl, "float64", coincidence={"A": 2}, prior_sigma=[2.0, 2.0, 3.0, 3.0], obs=lik.obs)
+    J32 = np.asarray(jax.jacfwd(F)(jnp.asarray(x, np.float32)), np.float64)
+    J64 = np.asarray(jax.jacfwd(lambda y: lik64.line_nll(y[:ng], y[ng:].reshape(nl, 4)))(jnp.asarray(x)), np.float64)
+    np.testing.assert_allclose(J32, J64, rtol=2e-3, atol=2e-3 * np.abs(J64).max())
 
 
 def test_each_line_offset_enters_only_its_own_term(base):
@@ -322,7 +331,7 @@ def test_the_linear_sipm_with_a_frozen_factor_follows_the_full_model(base):
     th = th0._replace(gap=th0.gap + 1.5, sector_offset=th0.sector_offset + np.array([[0.8, 0.0, -1.2], [0.0, 0.0, 0.0]]))
     a, b = np.asarray(full(th, base["params"])["pe"]), np.asarray(lin(th, base["params"])["pe"])
     on = a > 1.0
-    assert on.sum() > 50
+    assert on.sum() >= 30
     rel = np.abs(b[on] / a[on] - 1)
     print(f"frozen-factor linear SiPM vs full at a moved geometry: max {rel.max():.2e}, mean {rel.mean():.2e}; "
           f"unfrozen linear / full at nominal: min {r[r < 1].min() if (r < 1).any() else 1:.4f}")

@@ -13,7 +13,13 @@ deposit ``dE/dx x length`` times the sector yield and the Cerenkov yields per mm
 probabilities are read from the tables with ``interpolation="linear"`` (multilinear between bin centres: gradients in
 the positions; the default) or ``"nearest"`` (the sampled chain's bins: its exact mean, no position gradients). The
 derivative in the segment ends includes the boundary term of the scintillator and fibre regions
-(``scintfibrefastsim.response.expected_jax``, ``boundary=True``).
+(``scintfibrefastsim.response.expected_jax``, ``boundary=True``). The value is then the sampled chain's substep sum, a
+step function of the chord: a substep counts in full or not at all as a region boundary (a strip face, a fibre hole)
+crosses its midpoint, while the derivative is the continuous model's. ``boundary="fractional"`` counts each substep by
+the fraction of its interval inside the region instead: the value is continuous and its derivative is the same, which
+a fit that tests its steps on the value needs (the damped Newton steps of ``hepsimlib.fit.blockfit`` are all rejected
+where a jump and the derivative disagree). It differs from the substep sum by at most half a substep's light per
+crossing.
 
 Substeps. The sampled chain splits a step into ``max(int(length / photons.PRECISION_MM), 1)`` substeps, an integer
 that cannot follow ``theta``. Here the number per row is frozen when the response is built: ``nsub="nominal"`` (the
@@ -67,7 +73,8 @@ class ChordResponse:
     scintillator (MeV/mm, e.g. ``design.optics.dedx_polystyrene``), ``charge`` [L] (default 1); ``dtype``;
     ``interpolation``; ``nsub`` "nominal" or an int and ``freeze`` (AlignParams, default zeros): the frozen substep
     counts (module docstring); ``thresholds`` [L, K, 4] integer PE thresholds for ``p_detect`` (optional);
-    ``boundary``: the position-derivative boundary terms (default True); ``sipm``: "full" or "linear" (module
+    ``boundary``: the position-derivative boundary terms, True (default), False or "fractional" (module docstring:
+    the fits' choice); ``sipm``: "full" or "linear" (module
     docstring, :meth:`freeze_sipm`)."""
 
     def __init__(self, L, pl, cfg, scfg, tables, pmap, *, t0, beta, dedx, charge=None, dtype="float64",
@@ -81,7 +88,9 @@ class ChordResponse:
         self.L, self.pl, self.cfg, self.scfg, self.tables = L, pl, cfg, scfg, tables
         self.dtype = np.dtype(dtype)
         self.interpolation = interpolation
-        self.boundary = bool(boundary)
+        if boundary not in (True, False, "fractional"):
+            raise ValueError(f"boundary must be True, False or 'fractional', not {boundary!r}")
+        self.boundary = "fractional" if boundary == "fractional" else bool(boundary)
         if sipm not in ("full", "linear"):
             raise ValueError(f"sipm must be 'full' or 'linear', not {sipm!r}")
         self.sipm = sipm
