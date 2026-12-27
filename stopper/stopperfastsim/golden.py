@@ -116,11 +116,19 @@ def select(stops, tracks, clusters, stack, t_ref=None, offset_ns=0.0, pad_mm=PAD
     out["g4_pointing"] = out["g3_delayed"].to_numpy() & g4
     out["pointing_track"] = pt
 
+    return calo_cuts(out, clusters, window_ns, e_calo_mev)[cols]
+
+
+def calo_cuts(out, clusters, window_ns=DELAYED_NS, e_calo_mev=E_CALO_MEV):
+    """G5 on S7 rows `out` (KEY, t_tag, g1_tag, g4_pointing): sets g5_calo, golden and calo (NA when clusters is
+    None) and returns `out`. A cluster above `e_calo_mev` in [t_tag + window_ns[0], t_tag + window_ns[1]] (event
+    clock) counts. select uses it, and chain.redo_calo uses it on saved entrants."""
+    lo_w, hi_w = float(window_ns[0]), float(window_ns[1])
     if clusters is None:
         out["g5_calo"] = pd.array([pd.NA] * len(out), dtype="boolean")
         out["golden"] = pd.array([pd.NA] * len(out), dtype="boolean")
         out["calo"] = pd.array([pd.NA] * len(out), dtype="boolean")
-        return out[cols]
+        return out
     c = clusters[clusters["e_mev"].to_numpy(float) > e_calo_mev]
     calo = np.zeros(len(out), bool)
     if len(c):
@@ -131,5 +139,5 @@ def select(stops, tracks, clusters, stack, t_ref=None, offset_ns=0.0, pad_mm=PAD
     out["g5_calo"] = pd.array(out["g4_pointing"].to_numpy() & calo, dtype="boolean")
     out["golden"] = out["g5_calo"]
     out["calo"] = pd.array(out["g1_tag"].to_numpy() & calo, dtype="boolean")
-    return out[cols]
+    return out
 

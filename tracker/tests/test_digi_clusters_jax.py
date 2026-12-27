@@ -301,3 +301,37 @@ def test_poisson_split_gives_the_same_clusters(cond, monkeypatch):
     assert len(out[True][2]) > n and np.asarray(out[True][2]).max() > 10
     for x, y in zip(out[False], out[True]):
         np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+
+
+def test_step_ids_are_event_and_rank_within_the_event():
+    """step_ids: event << 32 | rank among the event's valid rows, in row order; NumPy and jax.numpy agree; padding rows
+    and the other events change no valid row's identity."""
+    ev = np.array([3, 3, 0, 3, 7, 0, 7, 3], np.int64)
+    want = np.array([(3 << 32) | 0, (3 << 32) | 1, 0, (3 << 32) | 2, (7 << 32) | 0, 1, (7 << 32) | 1, (3 << 32) | 3],
+                    np.uint64)
+    got = DJ.step_ids(ev)
+    assert got.dtype == np.uint64
+    np.testing.assert_array_equal(got, want)
+    np.testing.assert_array_equal(np.asarray(DJ.step_ids(jnp.asarray(ev))), want)
+    valid = np.array([1, 0, 1, 1, 1, 1, 0, 1], bool)
+    masked = DJ.step_ids(ev, valid)
+    np.testing.assert_array_equal(masked[~valid], 0)
+    np.testing.assert_array_equal(masked[valid], DJ.step_ids(ev[valid]))
+    np.testing.assert_array_equal(np.asarray(DJ.step_ids(jnp.asarray(ev), jnp.asarray(valid))), masked)
+    # rows of event 3 alone: the same identities with or without the other events around them
+    np.testing.assert_array_equal(DJ.step_ids(ev[ev == 3]), got[ev == 3])
+
+
+def test_cluster_rank_counts_within_each_steps_run():
+    step = np.array([4, 4, 4, 1, 9, 9, 2, 2, 2, 2], np.int64)
+    want = np.array([0, 1, 2, 0, 0, 1, 0, 1, 2, 3])
+    np.testing.assert_array_equal(DJ.cluster_rank(step), want)
+    np.testing.assert_array_equal(np.asarray(DJ.cluster_rank(jnp.asarray(step))), want)
+    # invalid (padding) rows inside or after a run are skipped and get 0
+    padded = np.array([4, 0, 4, 4, 1, 9, 0, 9, 2, 2, 2, 2, 0, 0], np.int64)
+    valid = np.array([1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 0], bool)
+    got = DJ.cluster_rank(padded, valid)
+    np.testing.assert_array_equal(got[valid], want)
+    np.testing.assert_array_equal(got[~valid], 0)
+    np.testing.assert_array_equal(np.asarray(DJ.cluster_rank(jnp.asarray(padded), jnp.asarray(valid))), got)
+    assert len(DJ.cluster_rank(np.zeros(0, np.int64))) == 0
