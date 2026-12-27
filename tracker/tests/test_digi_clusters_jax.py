@@ -277,7 +277,9 @@ def test_poisson_split_equals_the_stable_sampler():
             m = jnp.asarray(mean.astype(dt))
             want = np.asarray(ref(keys, m))
             assert (want > 10).sum() > 100 and (want == 0).sum() > 37
-            assert np.mean(want != np.asarray(jaxp(keys, m))) < 5e-3
+            other = want != np.asarray(jaxp(keys, m))
+            assert np.mean(other) < 5e-3
+            assert not other[mean < 1e3].any()   # near-ties are ~1e-6 per draw below 1e3, ~1e-4 at 1e3 and up
             for chunk in (1, 7, 64, 2048):
                 np.testing.assert_array_equal(np.asarray(split(keys, m, chunk)), want)
 

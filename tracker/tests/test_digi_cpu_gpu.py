@@ -1,4 +1,5 @@
-"""The same digis on the CPU and on a GPU, in the process's device float (run once per MU2EFS_DEVICE_FLOAT).
+"""The same digis on the CPU and on a GPU, in each tracker device float (TRKFASTSIM_DEVICE_FLOAT=float64, and =core
+with MU2EFS_DEVICE_FLOAT=float32).
 
 float64: every integer word (event, straw, steps, TDC, TOT, ADC) is identical and the float columns agree to
 roundoff. The backends' primitives still differ by a few ulps (transcendentals, sum order, the CPU's fused
@@ -28,6 +29,7 @@ _SCRIPT = r"""
 import sys, numpy as np, jax
 sys.path.insert(0, sys.argv[1])
 from test_digi import _assemble, FIX, _step, _steps
+from trkfastsim import devfloat as df
 from trkfastsim.digi import digi_jax as DJ
 c = _assemble(FIX)
 rng = np.random.default_rng(23)
@@ -41,7 +43,7 @@ for i in heavy:
     rows[i]["eion"], rows[i]["ion"] = 0.04, 1
 st = _steps(rows, ev=np.sort(rng.integers(0, nev, n)))
 out = DJ.digitize(st, nev, c, jax.random.key(29))
-np.savez(sys.argv[2], backend=jax.default_backend(), **out)
+np.savez(sys.argv[2], backend=jax.default_backend(), float=df.NAME, **out)
 """
 
 
@@ -53,8 +55,12 @@ def _gpu_platform():
     return "cuda" if "gpu" in platforms else None
 
 
-def _run(platform, out):
-    env = dict(os.environ, JAX_PLATFORMS=platform)
+FLOATS = {"float64": {"TRKFASTSIM_DEVICE_FLOAT": "float64", "MU2EFS_DEVICE_FLOAT": "float64"},
+          "float32": {"TRKFASTSIM_DEVICE_FLOAT": "core", "MU2EFS_DEVICE_FLOAT": "float32"}}
+
+
+def _run(platform, out, name):
+    env = dict(os.environ, JAX_PLATFORMS=platform, **FLOATS[name])
     done = subprocess.run([sys.executable, "-c", _SCRIPT, str(HERE), str(out)], env=env, capture_output=True,
                           text=True, cwd=HERE)
     assert done.returncode == 0, done.stderr[-4000:]
@@ -62,16 +68,17 @@ def _run(platform, out):
 
 
 @pytest.mark.slow
-def test_cpu_and_gpu_digis(tmp_path):
+@pytest.mark.parametrize("name", sorted(FLOATS))
+def test_cpu_and_gpu_digis(tmp_path, name):
     platform = _gpu_platform()
     if platform is None:
         pytest.skip("needs a GPU backend next to the CPU")
-    a, b = _run("cpu", tmp_path / "cpu.npz"), _run(platform, tmp_path / "gpu.npz")
+    a, b = _run("cpu", tmp_path / "cpu.npz", name), _run(platform, tmp_path / "gpu.npz", name)
     assert str(a.pop("backend")) == "cpu" and str(b.pop("backend")) == "gpu"
+    assert str(a.pop("float")) == name and str(b.pop("float")) == name
     assert a.keys() == b.keys()
     assert len(a["sid"]) > 1000
-    single = os.environ.get("MU2EFS_DEVICE_FLOAT", "float64") != "float64"
-    if not single:
+    if name == "float64":
         for k in WORDS:
             np.testing.assert_array_equal(a[k], b[k], err_msg=k)
         for k in sorted(set(a) - set(WORDS)):
