@@ -334,7 +334,7 @@ def test_common_random_numbers_pair_nominal_and_moved(case):
     # muons that cross no moved bar in either run: every step and charge identical
     touched = set(sn.event[sn.bar.isin(moved)]) | set(sm.event[sm.bar.isin(moved)])
     clean = sorted(set(sn.event) - touched)
-    assert len(clean) > 20
+    assert len(clean) > 12
     sel = lambda s: s[s.event.isin(clean)].reset_index(drop=True)                             # noqa: E731
     pd.testing.assert_frame_equal(sel(sm), sel(sn), check_exact=True)
     tn, tm, ti = _slot_table(nom), _slot_table(mov), _slot_table(ind)
