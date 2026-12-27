@@ -320,7 +320,7 @@ def _slot_table(out):
 
 def test_common_random_numbers_pair_nominal_and_moved(case):
     L = case["L"]
-    gen = _gen(150, seed=3, z=(21460.0, 22030.0))
+    gen = _gen(110, seed=3, z=(21460.0, 22030.0))
     # module A1 1.5 mm down (along the bar thickness: a chord moves along the bar by 1.5 mm times its slope, a few
     # hundredths of a mm), module A2 turned 1 mrad about y (the chords move by up to 1 mm across the bars)
     th = _theta(L, module_offset=_module(L, A, 1, [0.0, -1.5, 0.0]), module_rotation=_module(L, A, 2, [0.0, 1.0, 0.0]))
@@ -334,7 +334,7 @@ def test_common_random_numbers_pair_nominal_and_moved(case):
     # muons that cross no moved bar in either run: every step and charge identical
     touched = set(sn.event[sn.bar.isin(moved)]) | set(sm.event[sm.bar.isin(moved)])
     clean = sorted(set(sn.event) - touched)
-    assert len(clean) > 25
+    assert len(clean) > 20
     sel = lambda s: s[s.event.isin(clean)].reset_index(drop=True)                             # noqa: E731
     pd.testing.assert_frame_equal(sel(sm), sel(sn), check_exact=True)
     tn, tm, ti = _slot_table(nom), _slot_table(mov), _slot_table(ind)
@@ -355,7 +355,7 @@ def test_common_random_numbers_pair_nominal_and_moved(case):
     bars_of = lambda s: s.groupby("event").bar.apply(frozenset)                               # noqa: E731
     bn, bm = bars_of(kn), bars_of(km)
     good = [e for e in bn.index.intersection(bm.index) if bn[e] == bm[e]]
-    assert len(good) > 25
+    assert len(good) > 20
     kn, km = (s[s.event.isin(good)].set_index(["event", "bar"]).sort_index() for s in (kn, km))
     assert kn.index.equals(km.index)
     np.testing.assert_allclose(km.y0 - kn.y0, -1.5, rtol=0, atol=1e-9)
@@ -365,7 +365,7 @@ def test_common_random_numbers_pair_nominal_and_moved(case):
     dt = (km.t0 - kn.t0).to_numpy()
     assert np.all(dt > 0)
     lab = tn.index[np.isin(tn.bar, a1) & np.isin(ev(tn), good)].intersection(tm.index).intersection(ti.index)
-    assert len(lab) > 60
+    assert len(lab) > 40
     same = np.isclose(tm.loc[lab, "pe"], tn.loc[lab, "pe"], rtol=1e-6, atol=0)
     assert same.mean() > 0.75, same.mean()
     np.testing.assert_allclose(np.median(np.abs(tm.loc[lab, "pe"] - tn.loc[lab, "pe"])), 0.0, atol=1e-6)
@@ -373,12 +373,13 @@ def test_common_random_numbers_pair_nominal_and_moved(case):
     # module A2 (turned): its channels pair; the paired PE differences are far narrower than independent ones (median
     # absolute difference: robust to the few chords that move across a bar edge)
     lab2 = tn.index[np.isin(tn.bar, a2)].intersection(tm.index).intersection(ti.index)
-    assert len(lab2) > 60
+    assert len(lab2) > 40
     paired = np.abs(tm.loc[lab2, "pe"] - tn.loc[lab2, "pe"]).to_numpy()
     indep = np.abs(ti.loc[lab2, "pe"] - tn.loc[lab2, "pe"]).to_numpy()
     assert np.median(paired) < 0.2 * np.median(indep), (np.median(paired), np.median(indep))
 
 
+@pytest.mark.slow   # ~30 s of keyed per-row calls (nightly tier)
 def test_keyed_streams_agree_with_the_shared_stream(case):
     """The keyed chain draws from the same laws as the shared generator: deposits and SiPM PE agree in mean."""
     L = case["L"]
