@@ -25,12 +25,14 @@ def site_code(site: str) -> int:
 
 
 class KeyedStreams:
-    """Streams per (site, key) of one seed; keys are sequences of non-negative integers."""
+    """Streams per (site, key) of one seed; keys are sequences of integers in [0, 2**32). Streams continue across
+    calls: give every run (geometry) a fresh object (or :meth:`clear` it), or the second run continues the first's
+    streams instead of repeating them."""
 
     def __init__(self, seed):
         seed = int(seed)
-        if seed < 0:
-            raise ValueError("keyed streams need a non-negative seed")
+        if not 0 <= seed < 2 ** 32:
+            raise ValueError("keyed streams need a seed in [0, 2**32)")
         self.seed = seed
         self._gens = {}
 
@@ -39,8 +41,8 @@ class KeyedStreams:
         k = (site, tuple(int(v) for v in np.ravel(key)))
         g = self._gens.get(k)
         if g is None:
-            if any(v < 0 for v in k[1]):
-                raise ValueError(f"keyed streams need non-negative keys, got {k[1]}")
+            if any(v < 0 or v >= 2 ** 32 for v in k[1]):   # one 32-bit word per key component: no aliasing
+                raise ValueError(f"keyed streams need keys in [0, 2**32), got {k[1]}")
             g = self._gens[k] = np.random.default_rng([self.seed, site_code(site), *k[1]])
         return g
 
@@ -59,7 +61,7 @@ class KeyedRows:
     def __init__(self, streams, site, keys):
         self.streams, self.site = streams, site
         keys = np.asarray(keys, np.int64)
-        self.keys = keys.reshape(len(keys), -1)
+        self.keys = keys[:, None] if keys.ndim == 1 else keys      # [n, k]; n = 0 is fine (no row draws)
 
     def generator(self, row):
         return self.streams.generator(self.site, self.keys[int(row)])

@@ -8,6 +8,7 @@ moved chord) and agree statistically with the shared stream; the expected respon
 geometry is the mean of the sampled photons (NumPy keyed and the JAX twin in the device float); the device transport
 keeps the world side of the reference; tier 1b sees the nominal bar frames; parameter files and the runchain flag.
 """
+import copy
 import json
 from dataclasses import replace
 
@@ -107,10 +108,10 @@ def case(tmp_path_factory):
     return dict(L=L, cond=cond, tables={"synth": _table()}, pmap=pmap)
 
 
-def _gen(n, seed=1, spread=0.02, z=(21460.0, 23300.0), p=3000.0):
-    """Downward muons through (x, 4500, z), x in [-4700, -4320], generated at y = 6000."""
+def _gen(n, seed=1, spread=0.02, z=(21460.0, 23300.0), p=3000.0, x=(-4700.0, -4320.0)):
+    """Downward muons through (x, 4500, z), generated at y = 6000."""
     rng = np.random.default_rng(seed)
-    P = np.c_[rng.uniform(-4700, -4320, n), np.full(n, 4500.0), rng.uniform(*z, n)]
+    P = np.c_[rng.uniform(*x, n), np.full(n, 4500.0), rng.uniform(*z, n)]
     u = np.c_[rng.normal(0, spread, n), -np.ones(n), rng.normal(0, spread, n)]
     u /= np.linalg.norm(u, axis=1, keepdims=True)
     o = P - u * (1500.0 / -u[:, 1])[:, None]
@@ -269,7 +270,7 @@ def test_zero_move_is_todays_chain_bit_for_bit(case):
     few = gen.iloc[:40].reset_index(drop=True)
     k1 = AS.run(few, L, B.AlignParams.zeros(L), case["cond"], CFG, case["tables"], case["pmap"], seed=9, world=WORLD)
     k2 = AS.run(few, L, B.AlignParams.zeros(L), case["cond"], CFG, case["tables"], case["pmap"], seed=9, world=WORLD,
-                nominal=L.geom)
+                nominal=copy.copy(L.geom))                   # a run-configuration copy of the nominal geometry
     pd.testing.assert_frame_equal(k1["steps"], k2["steps"], check_exact=True)
     for k in k1["charges"]:
         np.testing.assert_array_equal(k1["charges"][k], k2["charges"][k])
@@ -412,6 +413,19 @@ def test_keyed_streams_reuse_and_vectorised_fallback():
                                   np.random.default_rng(5).standard_normal(3))
     with pytest.raises(ValueError):
         s.generator("a", (-1,))
+    with pytest.raises(ValueError):
+        s.generator("a", (2 ** 32,))
+    assert AS.sipm_key(((3 << 20) | 17) * chain.CHAN_MULT + 5, 2) == (2, 3, 17, 5)
+    # no row: no draw
+    empty = s.rows("d", np.zeros((0, 5), np.int64))
+    assert len(empty.call([], lambda g, v: g.normal(v), np.zeros(0))) == 0
+
+
+def test_keyed_chain_without_crossings(case):
+    L = case["L"]
+    gen = _gen(5, seed=12, spread=0.0, x=(-5900.0, -5800.0))     # near the CRV (traced to the plane), no bar crossed
+    out = AS.run(gen, L, B.AlignParams.zeros(L), case["cond"], CFG, case["tables"], case["pmap"], seed=3, world=WORLD)
+    assert len(out["steps"]) == 0 and len(out["charges"]["chan"]) == 0 and len(out["slots"]["pe"]) == 0
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -468,7 +482,7 @@ def test_expected_equals_sampled_in_a_rotated_geometry(case):
         counts[r] = np.bincount(k, minlength=len(slots))
     pull = _pulls(slots, exp, counts)
     assert np.max(np.abs(pull)) < 5, pull
-    # the same steps in the unrotated frame would read other bins: the rotation is seen
+    # the steps carried rigidly into the unrotated geometry (to_frame) give the same response
     s0, e0 = _expected_arrivals(case, B.moved_geometry(case["L"], B.AlignParams.zeros(case["L"])),
                                 AS.to_frame(st, g, case["L"].geom), pdg)
     np.testing.assert_allclose(e0, exp, rtol=1e-9)         # carried with the bar: the same response
@@ -506,6 +520,9 @@ def test_device_transport_keeps_the_reference_world_side(case):
     lifted = B.moved_geometry(L, _theta(L, sector_offset=np.array([[0.0, 2.0, 0.0], [0.0, 0.0, 0.0]])))
     with pytest.raises(NotImplementedError):
         TJ.DeviceTransport(lifted, [], stage="C", reference=L.geom)
+    far = B.moved_geometry(L, _theta(L, sector_offset=np.array([[0.0, 0.0, 0.0], [0.0, -2 * TJ.ALIGN_BOX_MARGIN, 0.0]])))
+    with pytest.raises(ValueError, match="reference box"):
+        TJ.DeviceTransport(far, [], stage="C", reference=L.geom)
     dn = TJ.DeviceTransport(L.geom, [], stage="C", batch_size=64, capacity=16)
     dm = TJ.DeviceTransport(g, [], stage="C", batch_size=64, capacity=16, reference=L.geom)
     assert dm.y == dn.y == TR.msc_plane(L.geom) != TR.msc_plane(g)

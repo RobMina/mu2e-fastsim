@@ -25,8 +25,11 @@ moved geometry of those parameters (align.sampled): the transport crosses the mo
 (MSC plane, bands, the muons traced through the world), tier 1b samples in the nominal bar frames and its steps move
 with their bars, the response reads the moved (and rotated) bar frames, the reco reads the nominal bar centres
 (--align-reco moved: the moved ones). The draws are the chain's own (one generator per file): above the MSC plane they
-are the same in every geometry, below it they are not paired (align.sampled.run has keyed streams for that). Device
-transport refuses rotated bars. Not with a prepared context, host workers or steps input.
+are the same in every geometry, below it they are not paired (align.sampled.run has keyed streams for that). Rotated
+bars and bars lifted above the MSC plane run on the NumPy transport (the auto backend picks it). Passive material
+(absorber sheets, the world below the plane) stays at its nominal place. With --align-reco moved the reco reads the
+moved centres on the file axes of the bars (a rotation is not seen there). Not with a prepared context, host workers,
+steps input or below_msc.
 """
 import json
 import os
@@ -445,6 +448,16 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
     tgeom = geom if moved is None else moved                  # the bars the transport crosses and the response reads
     reco_geom = moved if moved is not None and align_reco == "moved" else geom
     out_cl, n_gen, gen_parts = [], 0, []
+    if moved is not None:
+        if below is not None and (rc.below_msc or kw.get("below_msc")):
+            raise ValueError("--align: the bar-to-bar scattering below the MSC plane (below_msc) is not supported")
+        from ..geometry import bounds
+        from ..transport import msc_plane
+        numpy_only = moved.axes is not None or float(bounds(moved)[1][:, 1].max()) > msc_plane(geom)
+        if numpy_only and kw.get("transport_backend", "numpy") == "auto":   # rotated or lifted bars: NumPy transport
+            kw["transport_backend"] = "numpy"
+        elif numpy_only and kw.get("transport_backend") == "jax":
+            raise ValueError("--align: rotated bars or bars above the MSC plane need the NumPy transport")
     kw["transport_backend"], tier1b_backend = resolve_backends(jax, kw.get("transport_backend", "numpy"), tier1b_backend,
                                                                rc, spec, below, kw)
     device_transport = None

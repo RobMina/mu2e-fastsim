@@ -14,12 +14,14 @@ nominal geometry object that carries run-configuration attributes. The chain rea
   are moved into the nominal bar frames (:func:`to_frame`), sampled there, and every step is moved back with its bar.
 * **Reco**: the coincidence finder reads the bar centres of the geometry it is given: the nominal one by default (the
   reconstruction does not know the move, as with data), the moved one on request.
+* **Passive material** (absorber sheets, the world below the plane) stays at its nominal place: a move changes the
+  bars only.
 
 Common random numbers (``keyed=True``, the default here): the draws above the MSC plane come from one generator in the
 same order in every geometry; every draw below it (energy loss and deltas per crossing, photon numbers and arrivals per
 step, SiPM pixels per channel) comes from a stream keyed on stable ids (``crvfastsim.keyed``): (run, subrun, event,
-muon key, bar) per crossing, (run, subrun, event, particle key, bar, occurrence) per step, the SiPM label (event key x
-CHAN_MULT + channel) per SiPM. A bar crossed in two geometries with the same chord gets the same photons and charges;
+muon key, bar) per crossing, (run, subrun, event, particle key, bar, occurrence) per step, (run, subrun, event, SiPM
+channel) per SiPM. A bar crossed in two geometries with the same chord gets the same photons and charges;
 with a moved chord its draws follow the same streams. The keyed chain stops at the SiPM charges (the input of the
 expected-mode response) and has no tier 1b (muon steps only); ``keyed=False`` runs the chain's own two-stage response
 (``chain.charges``, one generator) on the same steps.
@@ -184,18 +186,26 @@ def photons(steps, pdg, geom, cfg, tables, deviation, streams: KeyedStreams):
     return tuple(np.concatenate([p[k] for p in parts]) for k in range(3))
 
 
-def sipm(label, time, photon, pmap, scfg, streams: KeyedStreams, t_end=1e5):
-    """sipm.simulate per SiPM label on its own stream (site "sipm", key the label), the label's photons in time order
-    (ties in input order): dict chan, time, charge, pe, photon, labels in increasing order."""
+def sipm_key(label, run=0) -> tuple:
+    """Stream key of a SiPM label (event key x CHAN_MULT + channel, chain.event_key): (run, subrun, event, channel)."""
+    ek, ch = divmod(int(label), chain.CHAN_MULT)
+    return int(run), ek >> 20, ek & ((1 << 20) - 1), ch
+
+
+def sipm(label, time, photon, pmap, scfg, streams: KeyedStreams, t_end=1e5, run=None):
+    """sipm.simulate per SiPM label on its own stream (site "sipm", key :func:`sipm_key` of the label and its run;
+    ``run`` [P] per photon, default 0), the label's photons in time order (ties in input order): dict chan, time,
+    charge, pe, photon, labels in increasing order."""
     label, time, photon = (np.asarray(a) for a in (label, time, photon))
+    run = np.zeros(len(label), np.int64) if run is None else np.asarray(run, np.int64)
     order = np.lexsort((time, label))
-    label, time, photon = label[order], time[order], photon[order]
+    label, time, photon, run = label[order], time[order], photon[order], run[order]
     u, start = np.unique(label, return_index=True)
     stop = np.r_[start[1:], len(label)]
     out = []
     for lab, a, b in zip(u, start, stop):
-        out.append(SI.simulate(label[a:b], time[a:b], photon[a:b], pmap, scfg, streams.generator("sipm", (lab,)),
-                               t_end=t_end))
+        out.append(SI.simulate(label[a:b], time[a:b], photon[a:b], pmap, scfg,
+                               streams.generator("sipm", sipm_key(lab, run[a])), t_end=t_end))
     keys = ("chan", "time", "charge", "pe", "photon")
     if not out:
         return {"chan": np.zeros(0, np.int64), "time": np.zeros(0), "charge": np.zeros(0), "pe": np.zeros(0),
@@ -225,7 +235,7 @@ def charges(steps, parts, geom, cond, cfg, tables, pmap, streams: KeyedStreams, 
     if len(c) and int(c.max()) >= chain.CHAN_MULT:
         raise ValueError(f"channel {int(c.max())} >= CHAN_MULT {chain.CHAN_MULT}")
     label = chain.event_key(steps)[s] * chain.CHAN_MULT + c
-    return sipm(label, t, s, pmap, cfg.sipm, streams, t_end=cfg.window[1])
+    return sipm(label, t, s, pmap, cfg.sipm, streams, t_end=cfg.window[1], run=steps.run.to_numpy()[s])
 
 
 def slots(Q):
@@ -251,9 +261,9 @@ def run(gen, L: B.BarLayout, theta: B.AlignParams, cond, cfg, tables, pmap, seed
     photon = step row), slots (:func:`slots`).
 
     nominal: the geometry of the world side (default the layout's, ``L.geom``); it must be the layout's counters file.
-    keyed (default True): common random numbers across geometries (module docstring); False: the transport and
-    ``chain.charges`` draw from one generator (default_rng([seed, 1])), as the chain does. The draws above the MSC
-    plane come from default_rng([seed, ABOVE_PLANE_STREAM]) either way (keyed) or from that one generator (not keyed).
+    keyed (default True): common random numbers across geometries (module docstring): the draws above the MSC plane
+    from default_rng([seed, ABOVE_PLANE_STREAM]), every later draw from KeyedStreams(seed) (a fresh one per call).
+    False: the transport and ``chain.charges`` draw from one generator, default_rng([seed, 1]), as the chain does.
     stage, world, absorbers, tagger_bar, bar_cut, range_out, air_loss, absorber_straggling, all_muons, below:
     transport.transport's. cfg: chain.ChainConfig; cond: chain.Conditions; tables: {name: LookupTable} (or device
     tables with cfg.jax and keyed=False); pmap: the SiPM photon map."""

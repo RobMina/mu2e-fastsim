@@ -71,6 +71,9 @@ def scatter(key, o, d, p, y_plane, xx0, bh):
     return MJ.band_scatter(zt, zy, o, d, p, y_plane, xx0, bh)
 
 
+ALIGN_BOX_MARGIN = 100.0   # mm: a moved geometry's muons are those of the reference's box grown by this (stage C)
+
+
 class DeviceTransport:
     """Prepared immutable geometry/world constants; reuse for warm passes."""
     def __init__(self, geom, world=None, absorbers=None, tagger_bar=None, bar_cut=None,
@@ -94,6 +97,11 @@ class DeviceTransport:
         if reference is not None and stage == "C" and float((geom.center + geom.halflen)[:, 1].max()) > self.y:
             raise NotImplementedError("JAX transport: bars moved above the reference MSC plane need the NumPy "
                                       "transport (it extends the lines back above the plane)")
+        if reference is not None:
+            rlo, rhi = nt.G.bounds(reference)
+            if (np.any((geom.center - geom.halflen).min(0) < rlo.min(0) - ALIGN_BOX_MARGIN)
+                    or np.any((geom.center + geom.halflen).max(0) > rhi.max(0) + ALIGN_BOX_MARGIN)):
+                raise ValueError(f"JAX transport: the moved bars leave the reference box grown by {ALIGN_BOX_MARGIN} mm")
         self.lo, self.hi = (jnp.asarray(a) for a in (geom.center - geom.halflen, geom.center + geom.halflen))
         # the footprint of the near-CRV cut (batch): the bars of the reference geometry
         self.foot_lo, self.foot_hi = ((self.lo, self.hi) if reference is None else
@@ -266,6 +274,9 @@ def transport(gen, geom, rng, *, stage="C", world=None, absorbers=None, tagger_b
     indices = np.arange(len(mu))
     if stage == "C":
         lo, hi = (geom.center-geom.halflen).min(0), (geom.center+geom.halflen).max(0)
+        if dev.reference is not geom:   # the reference box (grown): the same muons, rows and draws in every geometry
+            rlo, rhi = nt.G.bounds(dev.reference)
+            lo, hi = rlo.min(0) - ALIGN_BOX_MARGIN, rhi.max(0) + ALIGN_BOX_MARGIN
         ti, to = nt.crossings.slab_crossings(origins, direction, lo[None], hi[None], backend="numpy")
         indices = np.flatnonzero(nt.near_crv(origins, direction, dev.reference, y_plane=dev.y)
                                  | (to[:, 0] > np.maximum(ti[:, 0], 0.)))

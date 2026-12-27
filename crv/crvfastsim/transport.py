@@ -378,7 +378,8 @@ def transport(gen, geom, rng, air_loss=True, stage="A", world=None, msc_tail=Fal
     keyed (crvfastsim.keyed.KeyedStreams): the draws in the CRV (bar losses, deltas, sub-steps, absorber and gap losses)
     come from streams keyed on (run, subrun, event, muon key, bar) of each crossing, not from rng, so a crossing present
     in two geometries draws the same numbers in both (rng still makes the draws above the plane). NumPy straight-line
-    transport only (not below_msc). Default None: every draw from rng, as before.
+    transport only (not below_msc). Pass a fresh KeyedStreams per run (streams continue across calls). Default None:
+    every draw from rng, as before.
     """
     if transport_backend == "jax":
         from .transport_jax import transport as device_transport
