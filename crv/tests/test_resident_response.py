@@ -115,3 +115,27 @@ def test_float32_photon_tables_two_stage_equals_resident():
     np.testing.assert_array_equal(t, t.astype(np.float32).astype(np.float64))
     with pytest.raises(ValueError, match="photon_float"):
         photons_jax.photon_dtype("bfloat16")
+
+
+
+def test_photon_stride_two_stage_equals_resident_or_is_refused():
+    """Approximation photon_substeps: tables built with photon_stride=4 take 4 substeps as one in kernel A on both
+    paths (the same charges); without the library's substep stride the table is refused (fail-closed)."""
+    from scintfibrefastsim.response import arrivals_jax as lib
+    cpu = jax.devices("cpu")[0]
+    with jax.default_device(cpu):
+        geom, cfg, tabs, steps, pdg, cond = setup()
+        if not hasattr(lib, "kernel_substeps"):
+            with pytest.raises(RuntimeError, match="substep stride"):
+                photons_jax.DeviceTable(next(iter(tabs.values())).L, photon_stride=4)
+            return
+        tabs4 = {k: photons_jax.DeviceTable(v.L, photon_stride=4) for k, v in tabs.items()}
+        assert all(t.stride == 4 for t in tabs4.values())
+        a, na, ra = two_stage(geom, cfg, tabs4, steps, pdg, cond, 1 << 23)
+        b, nb, rb = resident_path(geom, cfg, tabs4, steps, pdg, cond, 1 << 23)
+        ref, nref, _ = two_stage(geom, cfg, tabs, steps, pdg, cond, 1 << 23)
+    assert len(a["chan"]) > 50 and na == nb
+    for k in ("chan", "time", "charge", "pe", "photon"):
+        np.testing.assert_array_equal(a[k], b[k], err_msg=k)
+    np.testing.assert_array_equal(ra, rb)
+    assert abs(na / nref - 1) < 0.1 + 5 / np.sqrt(nref)          # the same law within the quantisation

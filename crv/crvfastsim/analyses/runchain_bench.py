@@ -36,7 +36,7 @@ from pathlib import Path
 BOUNDARY = "generated CRY cosmics -> CRV coincidence clusters (runchain)"
 
 
-PREPARE_OPTIONS = ("photon_float",)   # approximation options that runchain.prepare takes
+PREPARE_OPTIONS = ("photon_float", "photon_stride")   # approximation options that runchain.prepare takes
 
 
 def main(argv=None):

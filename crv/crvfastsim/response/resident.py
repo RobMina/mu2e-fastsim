@@ -60,12 +60,13 @@ def _photon_pieces(steps, pdg, geom, cfg, device_tables, deviation, rng, key, ca
             for n in photons_jax.ROW_KEYS:
                 chunk[n] = jnp.asarray(np.pad(photons_jax._row(rows, n)[a:b], (0, pad)))
             chunk["nsub"] = jnp.asarray(np.pad(nsub[a:b], (0, pad)))
-            ns = int(nsub[a:b].sum())
+            stride = getattr(dt, "stride", 1)
+            ns = int(photons_jax.kernel_substeps(nsub[a:b], stride).sum())
             SB = bucket(ns, photons_jax.MIN_BUCKET)
             SB = SB if caps is None else caps.size("photon_substeps", ns, SB)
             k, ka, kb = jax.random.split(k, 3)
             narr, gbin, t, ri = photons_jax._kernel_a(chunk, ka, dt.edges, dt.prob, SB, dt.nb, dt.const, dt.offsets,
-                                                      dtype=dt.dtype)
+                                                      dtype=dt.dtype, stride=stride)
             total = int(narr.sum())
             if total == 0:
                 continue
