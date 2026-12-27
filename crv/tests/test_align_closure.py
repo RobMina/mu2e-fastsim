@@ -222,6 +222,10 @@ def test_width_bias_extrapolates_the_paired_shift_in_the_width_squared():
         CL.width_bias(at(0.15)[:25] + at(0.2)[25:], at(0.3))
     with pytest.raises(ValueError, match="one soft width"):
         CL.width_bias([dict(r, soft_width=None) for r in at(0.15)], at(0.3))
+    with pytest.raises(ValueError, match="dtype"):
+        CL.width_bias(at(0.15), [dict(r, dtype="float32") for r in at(0.3)])
+    wb = CL.width_bias(at(0.3), at(0.15))                     # the second width below the first: the same model
+    np.testing.assert_allclose(wb["bias"], 4 * b, rtol=1e-9)
 
 
 def test_lines_from_crvline_are_downward_unit_lines_through_the_reference_plane():

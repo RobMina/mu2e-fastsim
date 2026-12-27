@@ -216,6 +216,11 @@ def build(spec, L, lines, pulses, inputs, *, dtype=None, observed_selection=True
     fitted. ``observed_selection=False`` keeps lines whose pulses fail the selection (a forecast, which has none)."""
     from . import expected as AE
     dtype = spec.dtype if dtype is None else dtype
+    if spec.sipm not in ("frozen", "full", "linear"):
+        raise ValueError(f"sipm must be 'frozen', 'linear' or 'full', not {spec.sipm!r}")
+    ev = np.asarray(lines["event"])
+    if np.unique(ev).size != ev.size:
+        raise ValueError("one line per event: the observations and the selection are per event")
     keep = np.arange(len(lines["event"]))
     info = dict(n_lines=int(keep.size), dropped_reach=0, dropped_selection=0)
     pl = C.plan(L, np.asarray(lines["p"]), np.asarray(lines["u"]), margin=spec.margin, capacity=spec.capacity)
@@ -238,8 +243,6 @@ def build(spec, L, lines, pulses, inputs, *, dtype=None, observed_selection=True
                                 soft_width=spec.soft_width)
         if spec.sipm == "frozen":
             resp.freeze_sipm(B.AlignParams.zeros(L), inputs.params0)
-        elif spec.sipm not in ("full", "linear"):
-            raise ValueError(f"sipm must be 'frozen', 'linear' or 'full', not {spec.sipm!r}")
         t_exp = resp(B.AlignParams.zeros(L), inputs.params0)["time"]
         obs = PT.observe(resp, sub["event"], pulses, t_exp, spec.window, recentre=spec.recentre)
         if attempt == 0 and spec.coincidence and observed_selection:
@@ -391,7 +394,9 @@ def width_bias(at_w, at_w2):
     about ``w^2 / radius`` (``align.expected``), so a fit's bias from it grows like ``w^2``: with the paired shift
     ``D = fit(w2) - fit(w)``, the bias at ``w`` is ``D w^2 / (w2^2 - w^2)`` (``D / 3`` for ``w2 = 2 w``), relative to
     the hard-edged model the sample was made with. Per parameter: the shift, the bias and their standard errors, and
-    the bias over the mean fit error at ``w``."""
+    the bias over the mean fit error at ``w`` of the paired replicas. The ``w^2`` scaling is assumed: fit with substeps
+    well under both widths (a quadrature error of the soft edge does not scale so), or check it with a third width.
+    The pairs must share the dtype and the fitted line count."""
     widths = []
     for rs in (at_w, at_w2):
         ws = {r.get("soft_width") for r in rs}
@@ -405,7 +410,14 @@ def width_bias(at_w, at_w2):
     pr = paired_response(at_w2, at_w, {})
     names = pr["names"]
     nw = {_replica_key(r): r for r in at_w}
-    err = np.array([nw[k]["errors"] for k in nw if _usable(nw[k])], float).mean(0)
+    n2 = {_replica_key(r): r for r in at_w2}
+    keys = [k for k in sorted(set(nw) & set(n2)) if _usable(nw[k]) and _usable(n2[k])]
+    for k in keys:
+        for f_ in ("dtype", "n_fit"):
+            if nw[k].get(f_) != n2[k].get(f_):
+                raise ValueError(f"replica {k}: the two widths' fits differ in {f_} ({nw[k].get(f_)} and "
+                                 f"{n2[k].get(f_)})")
+    err = np.array([nw[k]["errors"] for k in keys], float).mean(0)
     f = w * w / (w2 * w2 - w * w)
     bias, sem = np.array(pr["shift"]) * f, np.array(pr["shift_sem"]) * abs(f)
     return dict(names=names, n=pr["n"], n_unpaired=pr["n_unpaired"], n_left_out=pr["n_left_out"], soft_width=w,
@@ -514,6 +526,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.cmd == "fit" and (args.replica is None) != (args.n_replicas is None):
         ap.error("--replica and --n-replicas go together")
+    if args.cmd == "summarize" and args.width_pair and args.truth:
+        ap.error("--width-pair takes no --truth (the bias is from the two widths)")
     if args.cmd == "summarize":
         res = [_read(p) for p in args.results]
         truth = _read(args.truth) if args.truth else None
@@ -540,6 +554,8 @@ def main(argv=None):
         if args.dtype:
             spec.dtype = args.dtype
         if args.soft_width is not None:
+            if spec.boundary != "soft":
+                ap.error(f"--soft-width needs a spec with boundary 'soft', not {spec.boundary!r}")
             spec.soft_width = args.soft_width
         out = fit_lines(spec, L, lines, load_pulses(args.pulses), inputs)
         out.update(spec=spec.to_json(), replica=args.replica, n_replicas=args.n_replicas, seed=args.seed)
