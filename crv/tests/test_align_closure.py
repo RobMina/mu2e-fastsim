@@ -44,6 +44,23 @@ def base(tmp_path_factory):
     return dict(L=L, inputs=inputs, lines=lines)
 
 
+def _module_lines(L, per_module, seed, sector=0, spread=0.15):
+    """Lines through every module of ``sector`` (``per_module`` each, inside its footprint, points 60 mm above the top
+    bar, directions as ``align_fixtures.lines``): each module's alignment then has crossings to fit."""
+    rng = np.random.default_rng(seed)
+    g = L.geom
+    top = (g.center + g.halflen).max(0)[1] + 60.0
+    ps, us = [], []
+    for m in np.unique(g.module[g.sector == sector]):
+        on = (g.sector == sector) & (g.module == m)
+        lo, hi = (g.center[on] - g.halflen[on]).min(0), (g.center[on] + g.halflen[on]).max(0)
+        ps.append(np.c_[rng.uniform(lo[0] + 50, hi[0] - 50, per_module), np.full(per_module, top),
+                        rng.uniform(lo[2] + 15, hi[2] - 15, per_module)])
+        us.append(np.c_[rng.normal(0, spread, per_module), -np.ones(per_module), rng.normal(0, spread, per_module)])
+    p, u = np.concatenate(ps), np.concatenate(us)
+    return p, u / np.linalg.norm(u, axis=1, keepdims=True)
+
+
 def _pulses(lik, obs, event, rng):
     """Pulses of the seen slots of ``obs``: the event of the slot's line, its bar and SiPM, exp(log q) PE, a time near
     the expected one (spread inside the gate)."""
@@ -66,9 +83,14 @@ def _toy(b, spec, g, nu, seed):
 
 @pytest.mark.slow
 def test_fit_from_pulses_recovers_injected_gaps_and_the_forecast_agrees(base):
+    # lines through every sector-A module: a module no line crosses leaves its gap free to wander off at no cost (a
+    # fit from nominal then moved it 127 mm along the gap direction, where the margin check stops it)
+    p, u = _module_lines(base["L"], 12, seed=31)
+    n = len(p)
+    base = dict(base, lines=dict(event=np.arange(n) * 3 + 1000, p=p, u=u, t0=np.full(n, 150.0)))
     spec = CL.FitSpec.from_json(dict(SPEC, **FIT))
     g_true = np.array([1.5, -1.0, 0.05, 0.03])
-    nu_true = np.random.default_rng(32).normal(0, 1, (50, 4)) * np.array(spec.prior_sigma)
+    nu_true = np.random.default_rng(32).normal(0, 1, (n, 4)) * np.array(spec.prior_sigma)
     lik, info, pulses = _toy(base, spec, g_true, nu_true, seed=33)
     nu_fit = nu_true[info["lines"]]
     out = CL.fit_lines(spec, base["L"], base["lines"], pulses, base["inputs"])
