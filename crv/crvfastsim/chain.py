@@ -154,6 +154,21 @@ def event_key(df):
     return (df.subrun.to_numpy().astype(np.int64) << 20) | df.event.to_numpy().astype(np.int64)
 
 
+def _check_photon_tables(tabs, cfg):
+    """The JAX photon tables carry the photon_float / photon_stride levels and cfg records them: refuse a mismatch
+    (for example stride-4 tables with a default cfg) instead of running the other level silently."""
+    from scintfibrefastsim.response import arrivals_jax
+    from .response.photons_jax import photon_dtype
+    want = np.dtype(photon_dtype(cfg.photon_float))
+    for name, t in (tabs.items() if isinstance(tabs, dict) else enumerate(tabs)):
+        if not isinstance(t, arrivals_jax.DeviceTable):
+            continue
+        if getattr(t, "stride", 1) != cfg.photon_stride or np.dtype(t.dtype) != want:
+            raise ValueError(f"photon table {name}: stride {getattr(t, 'stride', 1)}, {np.dtype(t.dtype).name}; the "
+                             f"chain config asks for photon_stride {cfg.photon_stride}, photon_float "
+                             f"{cfg.photon_float} ({want.name})")
+
+
 def charges(steps, parts, geom, cond, cfg, rng, key=None, tabs=None, pmap=None, timers=None, pdg=None, caps=None):
     """CrvSteps (+ particles for pdg, or pdg per step given) -> SiPM charges. Returns dict chan (label), time, charge,
     pe, photon (step row). caps (crvfastsim.capacity.Capacities, resident JAX path only): fixed device shapes."""
@@ -163,6 +178,8 @@ def charges(steps, parts, geom, cond, cfg, rng, key=None, tabs=None, pmap=None, 
     if (cfg.photon_float is not None or cfg.photon_stride != 1) and not (cfg.jax and not cfg.fused_response):
         raise ValueError("photon_float / photon_stride need the JAX two-stage or resident response (not NumPy, not "
                          "fused)")
+    if cfg.jax and not cfg.fused_response and tabs:
+        _check_photon_tables(tabs, cfg)
     timers = timers if timers is not None else {}
     status = readout.effective_status(cond)
     if pdg is None:

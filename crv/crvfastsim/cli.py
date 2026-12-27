@@ -181,7 +181,7 @@ def build_parser():
             sp.add_argument("--photon-float", choices=["float32"], default=None,
                             help="with --jax: photon kernels in float32 inside a float64 chain (approximation "
                                  "photon_float; two-stage or resident response)")
-            sp.add_argument("--photon-stride", type=int, default=None, metavar="M",
+            sp.add_argument("--photon-stride", type=int, choices=[4, 10], default=None, metavar="M",
                             help="with --jax: photon kernel A takes M substeps as one at the group centre "
                                  "(approximation photon_substeps; two-stage or resident response)")
             sp.add_argument("--fused-response", action="store_true",

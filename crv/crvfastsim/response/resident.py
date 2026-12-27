@@ -63,7 +63,8 @@ def _photon_pieces(steps, pdg, geom, cfg, device_tables, deviation, rng, key, ca
             stride = getattr(dt, "stride", 1)
             ns = int(photons_jax.kernel_substeps(nsub[a:b], stride).sum())
             SB = bucket(ns, photons_jax.MIN_BUCKET)
-            SB = SB if caps is None else caps.size("photon_substeps", ns, SB)
+            SB = SB if caps is None else caps.size("photon_substeps", ns, SB)   # kernel-A substeps (1/stride of them
+            # with photon_substeps): a capacity recorded at one stride over-sizes (or refits) at another
             k, ka, kb = jax.random.split(k, 3)
             narr, gbin, t, ri = photons_jax._kernel_a(chunk, ka, dt.edges, dt.prob, SB, dt.nb, dt.const, dt.offsets,
                                                       dtype=dt.dtype, stride=stride)

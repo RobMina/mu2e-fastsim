@@ -41,7 +41,11 @@ PHOTON_FLOATS = (None, "float32")   # ChainConfig.photon_float (photons_jax): No
 def photon_stride_value(photon_stride=1):
     """ChainConfig.photon_stride as a positive int (ValueError otherwise); photons_jax.check_stride adds the library
     check. Kept here (no JAX import) so runchain validates the option where JAX is not installed."""
-    if isinstance(photon_stride, bool) or int(photon_stride) != photon_stride or photon_stride < 1:
+    try:
+        ok = not isinstance(photon_stride, bool) and int(photon_stride) == photon_stride and photon_stride >= 1
+    except (TypeError, ValueError):
+        ok = False
+    if not ok:
         raise ValueError(f"photon_stride must be a positive integer, not {photon_stride!r}")
     return int(photon_stride)
 

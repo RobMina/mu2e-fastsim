@@ -125,12 +125,21 @@ def test_photon_float_refuses_other_floats():
         photons_jax.photon_dtype("bfloat16")
 
 
-def test_photon_stride_is_refused_without_the_library_stride():
+def test_chain_refuses_tables_of_another_photon_level():
+    """chain.charges refuses photon tables whose float or stride is not the level its config records."""
+    geom, cfg, tabs, steps, pdg, cond = setup()
+    chain._check_photon_tables(tabs, cfg)                               # the default tables, the default config
+    if photons_jax.photon_dtype(None) == np.float32:
+        pytest.skip("device float32: the default tables are float32 tables")
+    with pytest.raises(ValueError, match="photon table"):
+        chain._check_photon_tables(tabs, replace(cfg, photon_float="float32"))
+
+
+def test_photon_stride_is_refused_without_the_library_stride(monkeypatch):
     """Approximation photon_substeps is fail-closed: without scint-fibre-fastsim's substep stride a table with
-    photon_stride above 1 is refused."""
+    photon_stride above 1 is refused (the library's stride is hidden when it has one)."""
     from scintfibrefastsim.response import arrivals_jax as lib
-    if hasattr(lib, "kernel_substeps"):
-        pytest.skip("this scint-fibre-fastsim has the substep stride")
+    monkeypatch.delattr(lib, "kernel_substeps", raising=False)
     geom, cfg, tabs, steps, pdg, cond = setup()
     with pytest.raises(RuntimeError, match="substep stride"):
         photons_jax.DeviceTable(next(iter(tabs.values())).L, photon_stride=4)
