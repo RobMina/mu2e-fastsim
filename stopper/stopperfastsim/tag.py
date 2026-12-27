@@ -25,7 +25,6 @@ import pandas as pd
 from mu2efastsim import eloss, materials
 from mu2efastsim.tables import KEY
 
-ME_MEV = 0.51099895     # electron mass (annihilation photons carry the pair's 2 m_e)
 TCUT_MEV = 1.0          # delta rays above this leave a counter (range of a 1 MeV electron in plastic ~4 mm)
 LOWEST_TOL_MM = 1.0     # counters whose centre is within this of the lowest counter centre form the bottom row
 
@@ -213,40 +212,64 @@ def tag_stops(stops, tagged):
     return stops.merge(tagged[cols], on=KEY + ["mukey"], how="left")
 
 
-def electron_counter_deposits(sw, rule, result, stop):
+def electron_counter_deposits(sw, rule, result, stop, locate=None):
     """Energy [MeV] each decay electron leaves in each counter of `rule` (see the module docstring), from
-    hepsimkernels.estep.transport's result with segments (electrons.leave_stopper(..., segments=True)). `stop`: the
-    decay row of each transported track (leave_stopper's electrons["stop"], in track order). Returns DataFrame
-    stop, cid (the tag's counter id), role, edep: one row per electron and counter it left energy in."""
+    hepsimkernels.estep.transport's result with segments (electrons.leave_stopper(..., segments=True)). The energy is
+    S3a's own: each counter box's continuous deposit (result.edep) and the deltas made in it (located by `locate`,
+    default the stack's; give electrons.ElectronWorld.world.locate to locate them as leave_stopper does), so summed
+    over a role's counters it is leave_stopper's edep_<role>. Within a box the continuous deposit is shared among the
+    bars by the track's steps there (each step's loss of kinetic energy to the bar holding its midpoint). `stop`: the
+    decay row of each transported track (leave_stopper's electrons["stop"], in track order). Returns DataFrame stop,
+    cid (the tag's counter id), role, edep: one row per electron and counter it left energy in."""
     cols = ["stop", "cid", "role", "edep"]
-    tr, a, b, T0 = result.segments
     stop = np.asarray(stop, np.int64)
-    if not len(tr):
-        return pd.DataFrame(columns=cols)
+    locate = sw.stack.locate if locate is None else locate
+    counter = np.isin(sw.box_role, np.array(rule.roles, object))
+    lo_v, hi_v = sw.lo_box[:, 1], sw.hi_box[:, 1]
+    tr, a, b, T0 = result.segments
     tr = np.asarray(tr, np.int64)
-    same = np.r_[tr[1:] == tr[:-1], False]                  # segments are in order per track
-    T_next = np.where(same, np.r_[T0[1:], 0.0], np.asarray(result.T, float)[tr])
-    track = [tr]
-    point = [0.5 * (np.asarray(a, float) + np.asarray(b, float))]
-    energy = [np.maximum(np.asarray(T0, float) - T_next, 0.0)]
-    for sec, rest in ((result.photons, 0.0), (result.annihilation, ME_MEV)):
-        if len(sec.track):                                  # photons leave: take their energy (less m_e) back
-            track.append(np.asarray(sec.track, np.int64))
-            point.append(np.asarray(sec.position, float))
-            energy.append(-np.maximum(np.asarray(sec.energy, float) - rest, 0.0))
-    track, point, energy = np.concatenate(track), np.concatenate(point), np.concatenate(energy)
-    box = sw.stack.locate(point)
-    keep = box >= 0
-    track, point, energy, box = track[keep], point[keep], energy[keep], box[keep]
-    if not len(box):
+    if len(tr):
+        same = np.r_[tr[1:] == tr[:-1], False]              # segments are in order per track
+        T_next = np.where(same, np.r_[np.asarray(T0, float)[1:], 0.0], np.asarray(result.T, float)[tr])
+        mid = 0.5 * (np.asarray(a, float) + np.asarray(b, float))
+        seg = pd.DataFrame({"track": tr, "box": sw.stack.locate(mid), "v": sw.stack.local(mid)[:, 1],
+                            "w": np.maximum(np.asarray(T0, float) - T_next, 0.0)})
+        seg = seg[seg["box"].to_numpy() >= 0]
+    else:
+        seg = pd.DataFrame(columns=["track", "box", "v", "w"])
+    parts = []
+    for piece, dep in result.edep.items():
+        dep = np.asarray(dep, float)
+        trk = np.flatnonzero(dep > 0)
+        if not counter[piece] or not len(trk):
+            continue
+        s = seg[(seg["box"].to_numpy() == piece) & np.isin(seg["track"].to_numpy(), trk)]
+        tot = s.groupby("track")["w"].transform("sum").to_numpy(float)
+        cnt = s.groupby("track")["w"].transform("size").to_numpy(float)
+        share = np.where(tot > 0, s["w"].to_numpy(float) / np.where(tot > 0, tot, 1.0), 1.0 / np.maximum(cnt, 1))
+        parts.append(pd.DataFrame({"track": s["track"].to_numpy(), "box": piece, "v": s["v"].to_numpy(float),
+                                   "e": dep[s["track"].to_numpy()] * share}))
+        bare = np.setdiff1d(trk, s["track"].to_numpy())     # no step midpoint in the box: its centre
+        if len(bare):
+            parts.append(pd.DataFrame({"track": bare, "box": piece, "v": 0.5 * (lo_v[piece] + hi_v[piece]),
+                                       "e": dep[bare]}))
+    dl = result.deltas
+    if len(dl.track):
+        where = np.asarray(locate(np.asarray(dl.position, float)))
+        k = where >= 0
+        k[k] = counter[where[k]]
+        if k.any():
+            pos = np.asarray(dl.position, float)[k]
+            parts.append(pd.DataFrame({"track": np.asarray(dl.track, np.int64)[k], "box": where[k],
+                                       "v": sw.stack.local(pos)[:, 1], "e": np.asarray(dl.energy, float)[k]}))
+    if not parts:
         return pd.DataFrame(columns=cols)
-    v = sw.stack.local(point)[:, 1]
-    is_c, cid, _ = _counters(sw, rule, pd.DataFrame({"box": box, "v_mm": v}))
-    d = pd.DataFrame({"stop": stop[track[is_c]], "cid": cid[is_c], "role": sw.box_role[box[is_c]],
-                      "edep": energy[is_c]})
-    d = d.groupby(["stop", "cid", "role"], as_index=False, sort=True)["edep"].sum()
-    d["edep"] = d["edep"].clip(lower=0.0)
-    return d[cols]
+    e = pd.concat(parts, ignore_index=True)
+    e["v"] = np.clip(e["v"].to_numpy(float), lo_v[e["box"].to_numpy()], hi_v[e["box"].to_numpy()])
+    _, cid, _ = _counters(sw, rule, e.rename(columns={"v": "v_mm"}))
+    d = pd.DataFrame({"stop": stop[e["track"].to_numpy(np.int64)], "cid": cid,
+                      "role": sw.box_role[e["box"].to_numpy()], "edep": e["e"].to_numpy(float)})
+    return d.groupby(["stop", "cid", "role"], as_index=False, sort=True)["edep"].sum()[cols]
 
 
 def delayed_pulses(decays, deposits, rule):

@@ -434,7 +434,8 @@ def cmd_pulses(a):
         for i in range(0, len(picks), int(a.batch)):
             d = S.at_rest(picks.iloc[i:i + int(a.batch)].reset_index(drop=True), rng)
             el, _, res = EL.leave_stopper(d, ew, rng, segments=True)
-            dep = (T.electron_counter_deposits(sw, rule, res, el["stop"].to_numpy()) if res is not None
+            dep = (T.electron_counter_deposits(sw, rule, res, el["stop"].to_numpy(), locate=ew.world.locate)
+                   if res is not None
                    else pd.DataFrame(columns=["stop", "cid", "role", "edep"]))
             p = T.delayed_pulses(d, dep, rule)
             counts["decays"] += len(p)

@@ -279,7 +279,7 @@ def move_disks(ent, geo, dz_mm, rng, loss=None):
     z0 = min(float((geo.origin[j] + geo.rot[j][:, 2] * geo.front[j])[2]) for j in range(len(geo.ids)))
     fwd = u[:, 2] > 0                                   # a line not moving downstream cannot reach a moved disk
     s_back = np.where(fwd, np.maximum(x[:, 2] - z0, 0.0) / np.where(fwd, u[:, 2], 1.0), 0.0)
-    T = ent["T_entry"].to_numpy(float)
+    T = np.array(ent["T_entry"], float)
     back = s_back > 0
     if back.any():                                      # the energy at the restart point: the air loss added back
         T[back] = T[back] + loss(rng, materials.AIR, pm[back], s_back[back])
