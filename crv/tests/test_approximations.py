@@ -46,6 +46,18 @@ def test_each_level_reaches_its_runchain_option(monkeypatch):
     assert kw["approximations"].non_default() == ["below_msc", "pulse_fit"]
 
 
+def test_photon_float_level_reaches_runchain_and_is_refused_off_its_paths(monkeypatch):
+    """photon_float=float32 sets runchain's photon_float (default None); runchain refuses it without --jax, with the
+    fused response and for any other value, before loading assets."""
+    assert _runchain_kw(monkeypatch, ["--jax"])["photon_float"] is None
+    kw = _runchain_kw(monkeypatch, ["--jax", "--approx", "photon_float=float32"])
+    assert kw["photon_float"] == "float32" and kw["approximations"].non_default() == ["photon_float"]
+    for jax, fused, value in ((False, False, "float32"), (True, True, "float32"), (True, False, "float16")):
+        with pytest.raises(ValueError, match="photon_float"):
+            runchain._resolve(None, "nominal", None, None, jax, None, None, None, fused_response=fused,
+                              photon_float=value)
+
+
 def test_option_against_the_level_is_refused(monkeypatch):
     with pytest.raises(SystemExit):
         _runchain_kw(monkeypatch, ["--jax", "--approx", "pulse_fit=full_length"])

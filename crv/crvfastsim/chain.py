@@ -83,6 +83,9 @@ class ChainConfig:
                                         # device at full length (reco.chain_jax._device_refit) before any numpy refit
     resident_response: bool = False     # JAX: photons stay on the device into the SiPM stage (response.resident;
                                         # the same draws and charges as the two-stage twins, no thermal noise)
+    photon_float: str = None            # JAX photon kernels' float: None = the device float; "float32" runs them in
+                                        # float32 in a float64 chain (approximation photon_float; two-stage and
+                                        # resident paths; the fused response refuses it)
 
 
 # light-propagation keys (extracted v04): sectors, TAG = every muon tagger, and modules (photons.bar_keys)
@@ -155,6 +158,8 @@ def charges(steps, parts, geom, cond, cfg, rng, key=None, tabs=None, pmap=None, 
     from .response.contract import validate_sipm, validate_window, require_complete
     validate_sipm(cfg.sipm)
     validate_window(cfg.window, fused=cfg.jax and cfg.fused_response)
+    if cfg.photon_float is not None and not (cfg.jax and not cfg.fused_response):
+        raise ValueError("photon_float needs the JAX two-stage or resident response (not NumPy, not fused)")
     timers = timers if timers is not None else {}
     status = readout.effective_status(cond)
     if pdg is None:

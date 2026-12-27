@@ -30,6 +30,16 @@ WORKFLOW = Workflow(
             fidelity="full_length", alternative=PORT,
             stock="full-length pulse fit port (reco.pulsefit.reconstruct_full; stock Minuit oracle reco.stockfit)",
             switch="runchain --jax (absent: NumPy response, full-length fit)"),
+        Approximation(
+            "photon_float", "with --jax in a float64 chain: the photon kernels (substep positions and times, arrival "
+            "and delay draws, arrival times) in the device float, or in float32 with the times widened back; float32 "
+            "is a new random stream of the same model (other photons) with float32 rounding of the arrival times "
+            "(about 1e-7 relative, 8 ps at 100 us); in a float32 chain both levels are the same",
+            levels=("device", "float32"), default="device", sets={"float32": {"photon_float": "float32"}},
+            fidelity="device", alternative=PORT,
+            stock="the device photon kernels in the chain's float (scint-fibre-fastsim arrivals_jax; float64 chain: "
+                  "every photon in float64)",
+            switch="runchain --photon-float float32 (with --jax; not --fused-response)"),
     ),
     fixed={
         "straight_line_transport": "Geant4 transport; the stock-equivalent input is " + STEPS_INPUT,

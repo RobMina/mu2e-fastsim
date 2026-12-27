@@ -64,14 +64,17 @@ def _photon_pieces(steps, pdg, geom, cfg, device_tables, deviation, rng, key, ca
             SB = bucket(ns, photons_jax.MIN_BUCKET)
             SB = SB if caps is None else caps.size("photon_substeps", ns, SB)
             k, ka, kb = jax.random.split(k, 3)
-            narr, gbin, t, ri = photons_jax._kernel_a(chunk, ka, dt.edges, dt.prob, SB, dt.nb, dt.const, dt.offsets)
+            narr, gbin, t, ri = photons_jax._kernel_a(chunk, ka, dt.edges, dt.prob, SB, dt.nb, dt.const, dt.offsets,
+                                                      dtype=dt.dtype)
             total = int(narr.sum())
             if total == 0:
                 continue
             AB = bucket(total, photons_jax.MIN_BUCKET)
             if caps is not None:
                 AB = caps.size("photon_arrivals", total, AB)
-            tt, rr, _ = photons_jax._kernel_b(narr, gbin, t, ri, kb, dt.cum, dt.dsum, AB)
+            tt, rr, _ = photons_jax._kernel_b(narr, gbin, t, ri, kb, dt.cum, dt.dsum, AB, dtype=dt.dtype)
+            if tt.dtype != dprec.FLOAT:   # float32 photon tables in a float64 chain (photon_float): widen
+                tt = tt.astype(dprec.FLOAT)
             s, c = _take_rows(step_d, chan_d, rr, a)
             pieces.append((s, c, tt, total))
     return pieces

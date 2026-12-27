@@ -36,6 +36,9 @@ from pathlib import Path
 BOUNDARY = "generated CRY cosmics -> CRV coincidence clusters (runchain)"
 
 
+PREPARE_OPTIONS = ("photon_float",)   # approximation options that runchain.prepare takes
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("inputs", nargs="+", help="CRY gen tables (gen.*.root)")
@@ -113,6 +116,9 @@ def main(argv=None):
     except ValueError as e:
         p.error(str(e))
     run_kw = {k: v for k, v in merged.items() if k not in setup}   # run-time options only (not the prepared context)
+    for k in PREPARE_OPTIONS:   # levels that shape the prepared context (its tables): to prepare and run alike
+        if k in run_kw:
+            setup[k] = run_kw.pop(k)
     run_kw["approximations"] = selection
     if a.capacities or a.record_capacities:
         from ..capacity import Capacities

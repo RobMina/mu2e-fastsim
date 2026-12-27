@@ -91,3 +91,27 @@ def test_chain_charges_flag_routes_to_resident(monkeypatch):
         assert seen
     for k in off:
         np.testing.assert_array_equal(off[k], on[k], err_msg=k)
+
+
+def test_float32_photon_tables_two_stage_equals_resident():
+    """Approximation photon_float=float32: tables built with photon_float="float32" run the photon kernels in float32;
+    the two-stage and resident paths still give the same charges, and the arrival times are float32 values widened to
+    float64 on the host."""
+    cpu = jax.devices("cpu")[0]
+    with jax.default_device(cpu):
+        geom, cfg, tabs, steps, pdg, cond = setup()
+        tabs32 = {k: photons_jax.DeviceTable(v.L, "float32") for k, v in tabs.items()}
+        assert all(t.dtype == np.float32 and t.prob.dtype == np.float32 for t in tabs32.values())
+        a, na, ra = two_stage(geom, cfg, tabs32, steps, pdg, cond, 1 << 23)
+        b, nb, rb = resident_path(geom, cfg, tabs32, steps, pdg, cond, 1 << 23)
+        _, _, t = photons_jax.make_photons(steps, pdg, geom, cfg.response, tabs32, cond.deviation,
+                                           np.random.default_rng(SEED), jax.random.PRNGKey(SEED))
+    assert len(a["chan"]) > 50 and na == nb
+    for k in ("chan", "time", "charge", "pe", "photon"):
+        np.testing.assert_array_equal(a[k], b[k], err_msg=k)
+        assert a[k].dtype == b[k].dtype, k
+    np.testing.assert_array_equal(ra, rb)
+    assert t.dtype == np.float64 and len(t) > 50
+    np.testing.assert_array_equal(t, t.astype(np.float32).astype(np.float64))
+    with pytest.raises(ValueError, match="photon_float"):
+        photons_jax.photon_dtype("bfloat16")

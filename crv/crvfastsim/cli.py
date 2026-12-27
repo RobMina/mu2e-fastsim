@@ -178,6 +178,9 @@ def build_parser():
                             help="with --jax: photons stay on the device into the SiPM stage (same charges as the "
                                  "two-stage twins; response.resident). Default: on with --jax unless "
                                  "--fused-response; --no-resident-response keeps the two-stage path")
+            sp.add_argument("--photon-float", choices=["float32"], default=None,
+                            help="with --jax: photon kernels in float32 inside a float64 chain (approximation "
+                                 "photon_float; two-stage or resident response)")
             sp.add_argument("--fused-response", action="store_true",
                             help="with --jax: photons -> SiPM charges in one device pass (response.device, as reco-r3)")
             sp.add_argument("--emit", default=None, metavar="JSON", help="per-shard accumulators for runchain-merge")

@@ -11,7 +11,9 @@ Only the arrival total crosses to the host between the kernels (to choose kernel
 
 Precision: the tables and kernels run in the device float of MU2EFS_DEVICE_FLOAT (dprec.FLOAT: float32 by default,
 float64 on request; crv/docs/device-precision.md), read when a table is built or a kernel is called; host results are
-float64. No matmuls (the TF32 trap does not apply). The v6 tables have zero fibre decay time, which this twin requires.
+float64. A table built with photon_float="float32" (runchain --photon-float float32, approximation photon_float) runs
+the photon kernels in float32 inside a float64 chain; its arrival times are widened to the device float on the way
+out. No matmuls (the TF32 trap does not apply). The v6 tables have zero fibre decay time, which this twin requires.
 """
 import numpy as np
 
@@ -37,26 +39,40 @@ _row = _lib.row_value
 _find_bin = _lib.find_bin
 
 
-class DeviceTable(_lib.DeviceTable):
-    """A v6 lookup table on the device in the device float (scintfibrefastsim arrivals_jax.DeviceTable)."""
+PHOTON_FLOATS = (None, "float32")   # ChainConfig.photon_float: None = the device float
 
-    def __init__(self, L):
+
+def photon_dtype(photon_float=None):
+    """The photon kernels' float for ChainConfig.photon_float: None -> the device float, "float32" -> float32."""
+    if photon_float not in PHOTON_FLOATS:
+        raise ValueError(f"photon_float must be one of {PHOTON_FLOATS}, not {photon_float!r}")
+    return dprec.FLOAT if photon_float is None else np.dtype(photon_float)
+
+
+class DeviceTable(_lib.DeviceTable):
+    """A v6 lookup table on the device (scintfibrefastsim arrivals_jax.DeviceTable), in the device float or in
+    ``photon_dtype(photon_float)``; the kernels called with this table run in its ``dtype``."""
+
+    def __init__(self, L, photon_float=None):
         if L.fiber_decay_time != 0:
             raise NotImplementedError("photons_jax assumes zero fibre decay time (v6 tables)")
-        super().__init__(L, dprec.FLOAT)
+        super().__init__(L, photon_dtype(photon_float))
 
 
-def _kernel_a(rows, key, edges, prob, SB, nb, const, offsets, binomial="jax"):
+def _kernel_a(rows, key, edges, prob, SB, nb, const, offsets, binomial="jax", dtype=None):
     """Rows (padded) -> per substep: arrivals per type [SB, 3], their table bins [SB, 3], times [SB], row ids [SB].
-    binomial: "jax" (default) or "stable" (scintfibrefastsim arrivals_jax.kernel_a)."""
+    binomial: "jax" (default) or "stable" (scintfibrefastsim arrivals_jax.kernel_a). dtype: the table's (None: the
+    device float)."""
+    dtype = dprec.FLOAT if dtype is None else dtype
     if binomial == "jax":        # the call as before the option (same compiled program)
-        return _lib.kernel_a(rows, key, edges, prob, SB, nb, const, offsets, dtype=dprec.FLOAT)
-    return _lib.kernel_a(rows, key, edges, prob, SB, nb, const, offsets, dtype=dprec.FLOAT, binomial=binomial)
+        return _lib.kernel_a(rows, key, edges, prob, SB, nb, const, offsets, dtype=dtype)
+    return _lib.kernel_a(rows, key, edges, prob, SB, nb, const, offsets, dtype=dtype, binomial=binomial)
 
 
-def _kernel_b(narr, gbin, t, ri, key, cum, dsum, AB):
-    """One entry per arrival: substep, delay draw, time; plus the validity mask of the padded tail."""
-    return _lib.kernel_b(narr, gbin, t, ri, key, cum, dsum, AB, dtype=dprec.FLOAT)
+def _kernel_b(narr, gbin, t, ri, key, cum, dsum, AB, dtype=None):
+    """One entry per arrival: substep, delay draw, time; plus the validity mask of the padded tail. dtype: as
+    _kernel_a."""
+    return _lib.kernel_b(narr, gbin, t, ri, key, cum, dsum, AB, dtype=dprec.FLOAT if dtype is None else dtype)
 
 
 def substep_photons(dt, rows, key, max_sub=1 << 22):
