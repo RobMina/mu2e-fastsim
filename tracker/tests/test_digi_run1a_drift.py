@@ -75,10 +75,10 @@ def field_on(cond, drift_tables):
 
 @pytest.fixture(scope="module")
 def field_on_run2(cond_run2, drift_tables):
-    """Field-on conditions with the Run 2 tracker conditions (thresholdAnalogNoise 1.25, gasGain 7e4): the off-spill
-    end-ordering contract below separates the ends by 2 x 120 mm / vprop = 0.8 ns. With the Run 1A values (noise 3.5 on
-    a signal 5.53e4 / 7e4 as large) the threshold time walk of one hit is of that size, so one draw does not order the
-    ends; the contract is the propagation, not the noise."""
+    """Field-on conditions with the Run 2 tracker conditions (thresholdAnalogNoise 1.25, gasGain 7e4), for the off-spill
+    tests below. Even with the Run 2 noise one hit's threshold time walk (about 0.7 ns, tails of several ns) is of the
+    size of the end separation 2 x 120 mm / vprop = 0.8 ns, so the end difference is checked on a 16-hit median per end
+    at |z| = 300 mm (test_field_on_offspill_end_difference_is_the_propagation)."""
     return _field_on(cond_run2, drift_tables)
 
 
@@ -192,9 +192,9 @@ def test_field_on_offspill_default_timing_is_identity(offspill_digis):
 
 @pytest.mark.pr_params("numpy")   # jax digitiser per PR: stock golden and d2t oracle; field-on jax runs nightly
 def test_field_on_offspill_straw_endpoints_and_no_time_folding(offspill_digis):
-    """Each end's time is the step time plus its propagation plus a positive drift and response delay, after the
-    on-spill digitization end and without folding. The end difference itself is checked over many hits below: one
-    hit's threshold time walk is noise of the separation's own size."""
+    """Each end's time is the step time plus its propagation plus a positive drift and response delay, without
+    folding; the late hit's ends come after the on-spill digitization end. The end difference itself is checked over
+    many hits below: one hit's threshold time walk is noise of the separation's own size."""
     c, st, result, _ = offspill_digis
     assert len(result["sid"]) == 2
     z = np.array([120.0, -120.0])
@@ -231,14 +231,14 @@ def offspill_ends(field_on_run2, request):
         result = DG.digitize(st, 2, c, np.random.default_rng(3))
     else:
         result = DJ.digitize(st, 2, c, jax.random.key(3))
-    return c, dict(zip(st["sid"], z)), result
+    return c, result
 
 
 @pytest.mark.pr_params("numpy")   # field-on jax runs nightly
 def test_field_on_offspill_end_difference_is_the_propagation(offspill_ends):
     """Over many hits each end's median time difference is the propagation 2 z / vprop plus a bounded walk."""
-    c, z_of, result = offspill_ends
-    z = np.array([z_of[s] for s in result["sid"]])
+    c, result = offspill_ends
+    z = np.where(result["ev"] == 0, WALK_Z, -WALK_Z)   # event 0 holds the z > 0 hits, event 1 the z < 0 hits
     difference = (result["tdc"][:, 1] - result["tdc"][:, 0]) * c.TDCLSB
     for sign in (1, -1):
         end = sign * z > 0
