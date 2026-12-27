@@ -48,12 +48,15 @@ def test_entries_front_inner_edge_second_disk_and_misses():
     g = CE.disk_geometry(_library(), shift="nominal")
     s = np.sqrt(1 - 0.05 ** 2)
     f = _final([(400.0, 0.0, -1000.0, 0.0, 0.0, 30.0, 50.0, 0),       # front of disk 0, 890 mm on
-                (0.0, 0.0, -150.0, 30.0 * s, 0.0, 30.0 * 0.05, 0.0, 0),  # in the hole, outward: inner edge of disk 0
+                (0.0, 0.0, -100.0, 30.0 * s, 0.0, 30.0 * 0.05, 0.0, 0),  # in the hole, outward: inner edge of disk 0
                 (800.0, 0.0, -1000.0, 0.0, 0.0, 30.0, 0.0, 0),        # beyond the outer radius: misses
                 (0.0, 500.0, 200.0, 0.0, 0.0, 30.0, 0.0, 0),          # behind disk 0: front of disk 1
-                (400.0, 0.0, -1000.0, 0.0, 0.0, 30.0, 0.0, 1)])       # stopped in the tracker: not carried
+                (400.0, 0.0, -1000.0, 0.0, 0.0, 30.0, 0.0, 1),        # stopped in the tracker: not carried
+                # crosses the inner radius at z -133, upstream of the front plane (Offline's inner-edge VD spans the
+                # disk only): no inner-edge entry; at the front plane it is beyond the outer radius: misses
+                (0.0, 0.0, -150.0, 30.0 * s, 0.0, 30.0 * 0.05, 0.0, 0)])
     ent, missed = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=lambda rng, m, p, L: 1e-3 * L)
-    assert missed == 1 and ent.stop.tolist() == [0, 1, 3]
+    assert missed == 2 and ent.stop.tolist() == [0, 1, 3]
     assert ent.face.tolist() == [E.FRONT, E.INNER, E.FRONT] and ent.disk.tolist() == [0, 0, 1]
     a = ent.iloc[0]
     T0 = np.hypot(30.0, CE.ME) - CE.ME
@@ -63,7 +66,7 @@ def test_entries_front_inner_edge_second_disk_and_misses():
     beta = np.sqrt(T0 * (T0 + 2 * CE.ME)) / (T0 + CE.ME)
     assert a.time == pytest.approx(50.0 + 890.0 / (beta * CE.C_MM_NS))
     b = ent.iloc[1]
-    assert np.hypot(b.lx, b.ly) == pytest.approx(INNER_R) and b.lz == pytest.approx(-150.0 + 340.0 * 0.05 / s)
+    assert np.hypot(b.lx, b.ly) == pytest.approx(INNER_R) and b.lz == pytest.approx(-100.0 + 340.0 * 0.05 / s)
     assert ent.iloc[2].lz == pytest.approx(FRONT_LOCAL) and ent.iloc[2].ly == pytest.approx(500.0)
     q = CE.as_entrants(ent, [0, 1, 1])
     assert q["local_position"].shape == (3, 3) and q["event"].tolist() == [0, 1, 1]
@@ -243,3 +246,100 @@ def test_w7_chain_puts_the_clusters_back_on_the_event_clock(dtype):
     dt = big.t.to_numpy() - np.array([30000.0, 60000.0, 90000.0])
     print(f"{dtype}: cluster - entrant time {dt}, energies {big.e_mev.tolist()}")
     assert ((dt > -5.0) & (dt < 25.0)).all()
+
+
+def test_inner_edge_ends_at_the_back_virtual_detector():
+    """With back VDs (74/76) in the library, the inner edge spans the front to the back plane (Offline's inner-edge VD
+    spans the disk only): an outward line crossing the inner radius behind the back plane is no inner-edge entry."""
+    lib = _library()
+    lib["geometry_vd_id"] = np.append(lib["geometry_vd_id"], [74, 76])
+    lib["geometry_vd_position_z"] = np.append(lib["geometry_vd_position_z"], [-FRONT_LOCAL, DZ - FRONT_LOCAL])
+    g = CE.disk_geometry(lib, shift="nominal")
+    assert g.back.tolist() == [-FRONT_LOCAL] * 2
+    assert CE.inner_edge_range(g, 0) == (FRONT_LOCAL, -FRONT_LOCAL)
+    assert CE.inner_edge_range(CE.disk_geometry(_library(), shift="nominal"), 0) == (FRONT_LOCAL, 200.0)
+    s = np.sqrt(1 - 0.05 ** 2)
+    f = _final([(0.0, 0.0, 50.0, 30.0 * s, 0.0, 30.0 * 0.05, 0.0, 0),     # crosses at z 67: inner edge
+                (0.0, 0.0, 150.0, 30.0 * s, 0.0, 30.0 * 0.05, 0.0, 0)])    # crosses at z 167, behind the back plane
+    ent, missed = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=lambda rng, m, p, L: 0.0 * L)
+    assert ent.stop.tolist() == [0] and ent.face.tolist() == [E.INNER] and missed == 1
+
+
+def test_reclassify_saved_entrants_under_the_current_inner_edge_rule():
+    """Entrants saved before the inner edge ended at the front plane: an inner-edge entry still inside the range is
+    kept as saved; one upstream of the front plane moves to the line's next entry (here the front face) or, when the
+    line has none, is dropped."""
+    g = CE.disk_geometry(_library(), shift="nominal")
+    s = np.sqrt(1 - 0.05 ** 2)
+    rows = [(0, E.INNER, 0.0, (INNER_R, 0.0, 0.0), (20.0 * s, 0.0, 20.0 * 0.05)),        # inside the range: kept
+            (1, E.INNER, 5.0, (INNER_R, 0.0, -120.0), (18.0, 0.0, 24.0)),                  # 10 mm upstream: front
+            (2, E.INNER, 7.0, (INNER_R, 0.0, -133.0), (30.0 * s, 0.0, 30.0 * 0.05)),       # beyond the outer radius
+            (3, E.FRONT, 9.0, (500.0, 0.0, FRONT_LOCAL), (0.0, 0.0, 30.0))]                # front face: kept
+    ent = pd.DataFrame({"run": 1400, "subrun": 1, "event": [r[0] + 1 for r in rows], "stop": [r[0] for r in rows],
+                        "pdg": -11, "disk": 0, "face": [r[1] for r in rows], "time": [r[2] for r in rows]})
+    ent[["lx", "ly", "lz"]] = [r[3] for r in rows]
+    ent[["lpx", "lpy", "lpz"]] = [r[4] for r in rows]
+    ent["T_entry"] = np.hypot(np.linalg.norm(ent[["lpx", "lpy", "lpz"]].to_numpy(), axis=1), CE.ME) - CE.ME
+    out, n = CE.reclassify(ent, g, np.random.default_rng(0), loss=lambda rng, m, p, L: 0.0 * L)
+    assert n == dict(kept=2, moved=1, dropped=1) and out.stop.tolist() == [0, 1, 3]
+    pd.testing.assert_frame_equal(out[out.stop != 1].reset_index(drop=True), ent.iloc[[0, 3]][out.columns].reset_index(drop=True))
+    m = out[out.stop == 1].iloc[0]
+    assert m.face == E.FRONT and m.disk == 0
+    np.testing.assert_allclose([m.lx, m.ly, m.lz], [INNER_R + 7.5, 0.0, FRONT_LOCAL], atol=1e-2)
+    np.testing.assert_allclose([m.lpx, m.lpy, m.lpz], [18.0, 0.0, 24.0], rtol=1e-12)
+    assert m.T_entry == pytest.approx(ent.T_entry[1]) and m.time > 5.0
+    same, n0 = CE.reclassify(ent.iloc[[0, 3]], g, np.random.default_rng(0))
+    assert n0 == dict(kept=2, moved=0, dropped=0)
+    pd.testing.assert_frame_equal(same, ent.iloc[[0, 3]][out.columns].reset_index(drop=True))
+
+
+def _turned_library():
+    """The toy library with disk 1 turned by 90 degrees about its axis and moved 30 mm in x, and back VDs."""
+    lib = _library()
+    lib["geometry_disk_origin_x"] = np.array([0.0, 30.0])
+    lib["geometry_disk_axis_x_x"], lib["geometry_disk_axis_x_y"] = np.array([1.0, 0.0]), np.array([0.0, 1.0])
+    lib["geometry_disk_axis_y_x"], lib["geometry_disk_axis_y_y"] = np.array([0.0, -1.0]), np.array([1.0, 0.0])
+    lib["geometry_vd_id"] = np.append(lib["geometry_vd_id"], [74, 76])
+    lib["geometry_vd_position_z"] = np.append(lib["geometry_vd_position_z"], [-FRONT_LOCAL, DZ - FRONT_LOCAL])
+    return lib
+
+
+def test_reclassify_equals_s5_under_the_current_rule(monkeypatch):
+    """Entrants saved under the old rule (inner edge anywhere in the depth bins) and reclassified are the entrants
+    S5 gives under the current rule, row for row (no loss): random lines, a turned and moved second disk, back VDs."""
+    g = CE.disk_geometry(_turned_library(), shift="nominal")
+    rng = np.random.default_rng(12)
+    n = 4000
+    r = INNER_R * np.sqrt(rng.random(n)) * 0.95
+    a = rng.uniform(0, 2 * np.pi, n)
+    z = rng.uniform(-400.0, DZ + 150.0, n)
+    c = rng.uniform(-0.3, 0.6, n)                              # axial share: forward, sideways and backward lines
+    b = rng.uniform(0, 2 * np.pi, n)
+    d = np.column_stack([np.sqrt(1 - c ** 2) * np.cos(b), np.sqrt(1 - c ** 2) * np.sin(b), c]) * 30.0
+    f = _final([(r[i] * np.cos(a[i]), r[i] * np.sin(a[i]), z[i], *d[i], 10.0, 0) for i in range(n)])
+    no_loss = lambda rng, m, p, L: 0.0 * L
+    with monkeypatch.context() as mp:
+        mp.setattr(CE, "inner_edge_range", lambda geo, k: geo.depth)          # the rule before the fix
+        old, _ = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=no_loss)
+    new, _ = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=no_loss)
+    rec, counts = CE.reclassify(old, g, np.random.default_rng(1), loss=no_loss)
+    assert counts["moved"] > 20 and counts["dropped"] > 20 and counts["kept"] > 1000
+    assert set(new.disk) == {0, 1} and (new.disk == 1).sum() > 100
+    assert rec.stop.tolist() == new.stop.tolist()
+    for col in ("disk", "face", "pdg", "run", "subrun", "event"):
+        np.testing.assert_array_equal(rec[col].to_numpy(), new[col].to_numpy())
+    np.testing.assert_allclose(rec[["lx", "ly", "lz"]].to_numpy(), new[["lx", "ly", "lz"]].to_numpy(), atol=1e-6)
+    np.testing.assert_allclose(rec[["lpx", "lpy", "lpz"]].to_numpy(), new[["lpx", "lpy", "lpz"]].to_numpy(), rtol=1e-9)
+    np.testing.assert_allclose(rec.time.to_numpy(), new.time.to_numpy(), atol=1e-5)
+    np.testing.assert_allclose(rec.T_entry.to_numpy(), new.T_entry.to_numpy(), rtol=1e-12)
+
+
+def test_check_same_geometry():
+    a = CE.disk_geometry(_library(), shift="nominal")
+    CE.check_same_geometry(a, CE.disk_geometry(_library(), shift="nominal"))
+    moved = _library()
+    moved["geometry_disk_origin_x"] = np.array([0.0, 1.0])
+    with pytest.raises(ValueError, match="origin"):
+        CE.check_same_geometry(a, CE.disk_geometry(moved, shift="nominal"))
+    with pytest.raises(ValueError, match="back"):
+        CE.check_same_geometry(a, CE.disk_geometry(_turned_library(), shift="nominal"))
