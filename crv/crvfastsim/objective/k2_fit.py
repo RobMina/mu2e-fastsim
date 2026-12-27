@@ -415,6 +415,8 @@ class Forward:
                     ca = self.fwd.chunk_arrays(steps, np.full(len(b), K.MUON_PDG), np.arange(len(b)))
                     if self.structure is not None:
                         self.structure[skey] = ca
+                else:
+                    self.fwd.adopt(ca)
                 val, jac = self.fwd.evaluate(ca, loc, group=group or s)
                 slot_step = np.empty(len(ca["slots"]), np.int64)
                 for k in ca["keys"]:

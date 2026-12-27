@@ -347,10 +347,18 @@ class ChordForward:
         self.n_compiles = 0     # forwards built (one per chunk signature)
         self.n_traces = 0       # jit traces: every new input shape of a built forward traces and compiles again
 
+    def adopt(self, ca):
+        """Register the tables of a chunk structure (from chunk_arrays, possibly of another forward on the same
+        geometry and tables): its keys get their expected tables and propagation here."""
+        from scintfibrefastsim.response import expected_jax as EJ
+        for k in ca["keys"]:
+            if k not in self._ets:
+                self._ets[k] = EJ.ExpectedTable(self.tables[ca["propagation"][k][0]], self.dtype)
+            self._prop[k] = ca["propagation"][k]
+
     def chunk_arrays(self, steps, pdg, crossing):
         """Host structure of a chunk: rows per table key (static index arrays and flips), slots, t_ref."""
         from ..response import expected as EXP
-        from scintfibrefastsim.response import expected_jax as EJ
         er = EXP.build_rows(steps, pdg, self.geom, self.cfg, self.tables, event=crossing)
         keys = sorted(er.tables)
         fixed = {}
@@ -368,10 +376,7 @@ class ChordForward:
                             ckf=cerenkov_per_mm(r["beta"], one, L.ck_fiber),
                             sign=np.stack([np.ones(len(side)), np.where(flip_w, -1.0, 1.0),
                                            np.where(flip_l, -1.0, 1.0)], 1))
-            if k not in self._ets:
-                tname = er.propagation[k][0]
-                self._ets[k] = EJ.ExpectedTable(self.tables[tname], self.dtype)
-            self._prop[k] = er.propagation[k]
+        self.adopt(dict(keys=keys, propagation=er.propagation))
         counts = np.zeros(len(er.slots), np.int64)
         for k in keys:
             np.add.at(counts, fixed[k]["slot"], 1)

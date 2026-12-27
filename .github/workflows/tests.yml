@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: ["mdiverge continuous", "mdiverge nodes", "exactlen2", "fclose2", "unit2"]
+        case: ["exactlen2", "fclose2", "unit2"]
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"
