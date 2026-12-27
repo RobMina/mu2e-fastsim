@@ -703,6 +703,7 @@ def test_w7_arm_writes_the_scoring_clusters(tmp_path, monkeypatch):
         assert [c["failed_events_skipped"] for c in s["census"]] == [0, 1]
         assert s["stats"]["draws"] == 6 and not s["w7_library"] and not any(s["overflow"].values())
         assert s["settings"] == {k: v for k, v in ec.W7_DEFAULT.items() if k != "psi_bins"}
+        assert "window_tiers_plan" in s                 # the resolved plan (None when the window is too small)
         ids = {tuple(r) for r in z["all_ids"]}
         assert len(z["ids"]) == len(z["energy"]) and all(tuple(r) in ids for r in z["ids"])
     # the nearest rule with Geant4 steps for far entrants: each entrant finds its own library entry (distance 0)

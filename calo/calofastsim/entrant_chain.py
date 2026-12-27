@@ -151,6 +151,7 @@ def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=Non
             raise ValueError("psi_bins applies to the cell rule only")
     if feature_float not in FEATURE_FLOATS:
         raise ValueError(f"feature_float must be one of {FEATURE_FLOATS}, not {feature_float!r}")
+    default_tiers = isinstance(window_tiers, str) and window_tiers == "default"
     window_tiers = resolve_window_tiers(window_tiers, selection, nearest_k)
     if window_tiers is not None:
         if selection != "nearest" or nearest_k != 1:
@@ -242,7 +243,8 @@ def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=Non
                 nearest_meta["window_tiers"] = D.window_tiers(W, plan) if plan else None
             except ValueError:   # a window too small for distinct widths
                 nearest_meta["window_tiers"] = None
-            if nearest_meta["window_tiers"] is None:   # untiered: the same donors, no speed-up
+            if nearest_meta["window_tiers"] is None and not default_tiers:   # untiered: the same donors, no speed-up
+                # (quiet for the W7 default on a library too small for tiers: the caller asked for nothing)
                 warnings.warn(f"window_tiers {window_tiers}: no distinct tier narrower than the window ({W} rows); "
                               "the nearest search runs untiered", RuntimeWarning, stacklevel=2)
     meta = dict(entrants=int(len(phi)), steps=int(len(step_crystal)), occupied_cells=int(len(counts)),
