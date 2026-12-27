@@ -328,6 +328,42 @@ def fclose2():
     say("forward closure passes")
 
 
+def fclose3():
+    """The forward closure with its log: exact NLL at each reference (first scoring line of a pass), the moves per
+    outer pass of the geometry and response parameters, and their errors."""
+    import test_k2_fit as TF
+    from test_expected_mode import _config, _geometry, _table
+    from crvfastsim.response import sipm
+    from test_k2_forecast import _lines
+    geom, cfg, L = _geometry(8), _config(), _table()
+    pmap = TF._smooth_pmap()
+    lines = _lines(geom, 200, seed=41)
+    prior = TF._geometry_prior(0.3)
+    truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": 0.15, "EX.wy": 0.2,
+             "log_sigma_log_pe": np.log(0.27), "walk": 0.7, "EX.log_threshold": 0.04}
+    xs = []
+    orig = F.scoring
+
+    def scoring(prob, layout, x, *a, **k):
+        r = orig(prob, layout, x, *a, **k)
+        xs.append((np.asarray(x).copy(), np.asarray(r["x"]).copy(), np.sqrt(np.abs(np.diag(r["cov"])))))
+        return r
+    F.scoring = scoring
+    c = F.closure(lines, geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, detector_z0_mm=0.0,
+                  truth_overrides=truth, seed=5, dtype="float64", chunk_steps=64, prior=prior,
+                  log=lambda m: say(m) if ("outer" in m or "scoring 0" in m or "scoring 1:" in m
+                                            or "lost" in m or "failed" in m) else None)
+    F.scoring = orig
+    names = list(c["fit"].get("names", [])) or None
+    tr = c["truth"]
+    for n in ("EX0.log_atten", "EX.wy", "EX.az", "e_z", "e_x", "EX0.dwidth"):
+        i = F.GI[n] if n in F.GI else None
+        if i is None:
+            continue
+        say(n + " truth %.4g: " % tr[i] + "  ".join("%.4g->%.4g (s %.3g)" % (a[i], b[i], s[i]) for a, b, s in xs))
+    say("converged", c["fit"]["converged"], "shifts", np.round(c["fit"]["shifts"], 3).tolist())
+
+
 def unit2():
     import test_k2_fit as TF
     for dt in ("float64", "float32"):
