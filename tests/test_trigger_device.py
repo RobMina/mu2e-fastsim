@@ -627,10 +627,11 @@ def test_helix_solve3_matches_a_pivoted_solve_and_keeps_the_fit_free_of_solver_c
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
-def test_helix_mtm_matches_the_matmuls_and_leaves_no_dot_in_the_circle_fit(precision):
-    """helix._mtm (the circle fits' normal equations as reductions): L^T R and L^T r of the matmuls it replaces to the
-    rounding of a sum (the products are the same, the summation order differs), with zero-weight rows, under jit and
-    vmap; the circle fit (_circle: algebraic fit and Gauss-Newton steps) traces to no dot_general."""
+def test_helix_mtm_matches_the_matmuls_and_reduces_only_in_float32_on_a_cpu(precision, monkeypatch):
+    """helix._mtm (the circle fits' normal equations): L^T R and L^T r of the matmuls to the rounding of a sum, with
+    zero-weight rows, under jit and vmap. In float32 on a CPU it reduces (the circle fit, _circle: algebraic fit and
+    Gauss-Newton steps, traces to no dot_general); in float64, and on any other backend, it is the matmuls
+    themselves: bit-identical to them, and _circle keeps its dot_general."""
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     from trigger.device import helix
@@ -668,12 +669,21 @@ def test_helix_mtm_matches_the_matmuls_and_leaves_no_dot_in_the_circle_fit(preci
         ref_v = np.einsum("bha,bh,bh->ba", Jn, wn, rn)
         assert np.all(np.abs(M - ref_M) <= bM) and np.all(np.abs(Mr - ref_M) <= bM)
         assert np.all(np.abs(v - ref_v) <= bv) and np.all(np.abs(vr - ref_v) <= bv)
+        reduce = precision == "float32" and jax.default_backend() == "cpu"
+        assert helix._mtm_reduce(ft) == reduce
+        if not reduce:                                                  # the matmuls themselves
+            np.testing.assert_array_equal(M, Mr)
+            np.testing.assert_array_equal(v, vr)
         hit = {k: jnp.asarray(rng.uniform(-500, 500, 24), ft) for k in ("x", "y")}
         hit.update({k: jnp.ones(24, ft) for k in ("udx", "uvar", "vvar")}, udy=jnp.zeros(24, ft),
                    uface=jnp.arange(24), nsh=jnp.ones(24, int))
         s = {"maxrpull": 5.0, "maxdr": 100.0}
-        hlo = jax.jit(lambda h, m: helix._circle(h, m, s)).lower(hit, jnp.ones(24, bool)).as_text()
-        assert "dot_general" not in hlo
+
+        def circle_hlo():
+            return jax.jit(lambda h, m: helix._circle(h, m, s)).lower(hit, jnp.ones(24, bool)).as_text()
+        assert ("dot_general" in circle_hlo()) == (not reduce)
+        monkeypatch.setattr(jax, "default_backend", lambda: "gpu")      # another backend keeps the matmuls
+        assert not helix._mtm_reduce(ft) and "dot_general" in circle_hlo()
     finally:
         jax.config.update("jax_enable_x64", x64)
 

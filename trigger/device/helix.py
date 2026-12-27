@@ -422,13 +422,24 @@ def _solve3(m, r):
     return jnp.stack([x0, x1, x2])
 
 
+def _mtm_reduce(dtype):
+    """True when _mtm builds the normal equations from reductions: a CPU backend at trace time and float32. Measured
+    on one CPU core (same job, 0 differing decisions): float32 +3 % exact / +4 % with the opt-in stack; float64 -1.5
+    to -2 %, so float64 keeps the matmuls. Other backends keep them too (not measured there), so float64 and the
+    GPU trace exactly as before."""
+    return jax.default_backend() == "cpu" and jnp.dtype(dtype) == jnp.float32
+
+
 def _mtm(L, R, r):
     """The 3 x 3 product M[i, j] = sum_h L[i][h] R[j][h] and v[i] = sum_h L[i][h] r[h] (L, R: three [H] columns each;
-    L^T R and L^T r of the [H, 3] matrices) as nine plus three reductions: the same products as the matmuls, summed
-    in another order. On a CPU the vmapped [3, H] x [H, 3] dot_generals of the helix fit cost more than the
-    reductions, which fuse into one pass over the hits."""
-    M = jnp.stack([jnp.stack([jnp.sum(a * b) for b in R]) for a in L])
-    return M, jnp.stack([jnp.sum(a * r) for a in L])
+    L^T R and L^T r of the [H, 3] matrices). Where _mtm_reduce says so, as nine plus three reductions: the same
+    products as the matmuls, summed in another order, which fuse into one pass over the hits and cost less than the
+    vmapped [3, H] x [H, 3] dot_generals on a CPU core in float32. Otherwise the matmuls themselves."""
+    if _mtm_reduce(L[0].dtype):
+        M = jnp.stack([jnp.stack([jnp.sum(a * b) for b in R]) for a in L])
+        return M, jnp.stack([jnp.sum(a * r) for a in L])
+    lt = jnp.stack(L, -1).T
+    return lt @ jnp.stack(R, -1), lt @ r
 
 
 def _circle_lsq(x, y, w):
