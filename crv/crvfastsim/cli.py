@@ -192,6 +192,12 @@ def build_parser():
             sp.add_argument("--save-reco", default=None, metavar="NPZ",
                             help="one input (or a native generator): write its clusters, cluster members and pulses "
                                  "(validation input; a native run adds the bar -> sector maps and its live time)")
+            sp.add_argument("--align", default=None, metavar="PARAMS",
+                            help="run the chain in a moved geometry: CRV alignment parameters as JSON or .npz "
+                                 "(crvfastsim.align.bars.AlignParams fields; crvfastsim.align.sampled.load_params)")
+            sp.add_argument("--align-reco", default="nominal", choices=("nominal", "moved"),
+                            help="with --align: the bar centres the coincidence reco reads (default nominal: the "
+                                 "reconstruction does not know the move)")
             sp.add_argument("--save-gen", default=None, metavar="NPZ",
                             help="native generator: write the generated rows of all chunks and the source receipt "
                                  "(analyses.sourcecompare input)")

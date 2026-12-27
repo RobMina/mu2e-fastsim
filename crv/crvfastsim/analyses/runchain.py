@@ -5,6 +5,7 @@ files of the stock chain on the same shards) it reports clusters per generated e
     runchain gen.<shard>.root [...] --calib crvcalib.csv [--deviation crvphoton.csv] [--jax]
              [--tier1b strict_v5 [--tier1b-dir DIR] | --library lib.root]
              [--reco-cpu] [--max-events N] [--compare ref.<shard>.root ...] [--emit shard.json] --outdir DIR
+             [--align theta.json [--align-reco nominal|moved]]   (the chain in a moved geometry; below)
              [--steps-input] [--save-reco reco.npz]   (CrvStep tables in: no transport or tier 1b; clusters, members
                                                        and pulses of one input file out, for validation). With
                                                        --steps-input generated_events counts the events with steps
@@ -18,6 +19,17 @@ Tier 1b (crvfastsim.tier1b_assets): default asset set strict_v5 for extracted_v0
 crossing context, containment, point and topology placement, v3 templates, chord placement, root-coherent draws);
 run1a_v01 has its own set (--tier1b run1a_v01, opt-in); the other named configurations need --library, a custom
 library sampled without placement options. A set may switch the non-muon showers on (options['showers']).
+
+--align PARAMS (JSON or .npz of crvfastsim.align.bars.AlignParams, align.sampled.load_params): the same chain in the
+moved geometry of those parameters (align.sampled): the transport crosses the moved bars with the nominal world side
+(MSC plane, bands, the muons traced through the world), tier 1b samples in the nominal bar frames and its steps move
+with their bars, the response reads the moved (and rotated) bar frames, the reco reads the nominal bar centres
+(--align-reco moved: the moved ones). The draws are the chain's own (one generator per file): above the MSC plane they
+are the same in every geometry, below it they are not paired (align.sampled.run has keyed streams for that). Rotated
+bars and bars lifted above the MSC plane run on the NumPy transport (the auto backend picks it). Passive material
+(absorber sheets, the world below the plane) stays at its nominal place. With --align-reco moved the reco reads the
+moved centres on the file axes of the bars (a rotation is not seen there). Not with a prepared context, host workers,
+steps input or below_msc.
 """
 import json
 import os
@@ -363,13 +375,28 @@ def _add_receipt(total, part):
     return out
 
 
+def _aligned_geometry(align, geom, ccfg):
+    """(moved geometry, record) of --align (None, None without): ``align`` a parameter file (align.sampled.load_params)
+    or AlignParams; the layout is the run configuration's counters file (ccfg), the moved geometry a copy of geom."""
+    if align is None:
+        return None, None
+    from ..align import bars as AB, sampled as AS
+    L = AB.layout(ccfg)
+    theta = align if isinstance(align, AB.AlignParams) else AS.load_params(align, L)
+    moved = AS.moved(L, theta, like=geom)
+    record = {"params": {k: np.asarray(v, np.float64).tolist() for k, v in zip(AS.FIELDS, theta)},
+              "source": None if isinstance(align, AB.AlignParams) else os.path.basename(os.fspath(align)),
+              "moved_bars": int(AS.moved_bars(geom, moved).sum()), "rotated": moved.axes is not None}
+    return moved, record
+
+
 def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax=False, max_events=None, seed=1,
         compare=None, counters=None, reco_cpu=False, emit=None, run_config=None, window=None, benchmark=None,
         prepared=None,
         tier1b_set=None, tier1b_dir=None, steps_input=False, save_reco=None,
         transport_context=None, tier1b_context=None, tier1b_backend="numpy",
         gen="table", gen_events=None, gen_seed=None, gen_subrun=1, gen_chunk=50000, gen_tables=None,
-        approximations=None, save_gen=None, **kw):
+        approximations=None, save_gen=None, align=None, align_reco="nominal", **kw):
     removed = sorted(set(kw) & {"msc_tail", "tail_k", "sliced_msc", "first_muon_only", "no_absorbers",
                                 "unbanded_world", "no_below_world"})
     if removed:
@@ -408,6 +435,10 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
         raise ValueError("--save-reco runs without benchmark, prepared context or prefetch")
     if save_reco and not native and len(list(tables.expand(inputs))) != 1:
         raise ValueError("--save-reco takes one input file (or a native generator)")
+    if align is not None and (prepared is not None or kw.get("host_workers") or steps_input):
+        raise ValueError("--align runs without a prepared context, host workers or steps input")
+    if align_reco not in ("nominal", "moved"):
+        raise ValueError("--align-reco must be nominal or moved")
     native_receipt = None
     bench_start = time.perf_counter() if benchmark is not None else None
     rc, cfg, gdml_path, time_window, spec = _resolve(library, calib, deviation, gdml, jax, counters, run_config, window,
@@ -437,7 +468,20 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
     lib, tabs, pmap, stype_name = (payload[k] for k in ("lib", "tabs", "pmap", "stype_name"))
     conditions_metadata = payload.get("conditions_metadata",
                                       {"status": "unverified_legacy", "calib": calib, "deviation": deviation})
+    moved, align_record = _aligned_geometry(align, geom, ccfg)
+    tgeom = geom if moved is None else moved                  # the bars the transport crosses and the response reads
+    reco_geom = moved if moved is not None and align_reco == "moved" else geom
     out_cl, n_gen, gen_parts = [], 0, []
+    if moved is not None:
+        if below is not None and (rc.below_msc or kw.get("below_msc")):
+            raise ValueError("--align: the bar-to-bar scattering below the MSC plane (below_msc) is not supported")
+        from ..geometry import bounds
+        from ..transport import msc_plane
+        numpy_only = moved.axes is not None or float(bounds(moved)[1][:, 1].max()) > msc_plane(geom)
+        if numpy_only and kw.get("transport_backend", "numpy") == "auto":   # rotated or lifted bars: NumPy transport
+            kw["transport_backend"] = "numpy"
+        elif numpy_only and kw.get("transport_backend") == "jax":
+            raise ValueError("--align: rotated bars or bars above the MSC plane need the NumPy transport")
     kw["transport_backend"], tier1b_backend = resolve_backends(jax, kw.get("transport_backend", "numpy"), tier1b_backend,
                                                                rc, spec, below, kw)
     device_transport = None
@@ -449,9 +493,10 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
         if transport_context is not None and prepared is None:
             raise ValueError("device transport reuse requires an audited prepared chain context")
         cached = transport_context.get("device") if transport_context is not None else None
-        if cached is not None and (cached.geom is not geom or cached.stage != "C" or cached.range_out != bool(range_out)):
+        if cached is not None and (cached.geom is not tgeom or cached.stage != "C" or cached.range_out != bool(range_out)):
             raise ValueError("cached device transport does not match prepared geometry")
-        device_transport = cached or DeviceTransport(geom, world, ab, tagger, bar_cut, range_out=range_out)
+        device_transport = cached or DeviceTransport(tgeom, world, ab, tagger, bar_cut, range_out=range_out,
+                                                     reference=None if moved is None else geom)
         if transport_context is not None:
             transport_context["device"] = device_transport
 
@@ -479,7 +524,7 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
     tier1b_options = {"showers": rc.showers, **spec.options}
     host_ctx = dict(geom=geom, world=world, ab=ab, tagger=tagger, bar_cut=bar_cut, below=below, range_out=range_out,
                     below_msc=below is not None and (rc.below_msc or bool(kw.get("below_msc"))), lib=lib,
-                    tier1b_options=tier1b_options)
+                    tier1b_options=tier1b_options, **({} if moved is None else {"moved": moved}))
 
     def host_stage(i, f):
         """CPU part of file i (read, transport, tier 1b) with its own rng and timers: the same draws whether it runs
@@ -529,18 +574,23 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
             return ngen, st, pa, rng, t, keys
         a = time.perf_counter()
         if device_transport is not None:
-            st, pa = run_device_transport(gen, geom, rng, prepared=device_transport)
+            st, pa = run_device_transport(gen, tgeom, rng, prepared=device_transport)
         else:
-            st, pa = tr.transport(gen, geom, rng, stage="C", world=world, absorbers=ab, tagger_bar=tagger,
+            st, pa = tr.transport(gen, tgeom, rng, stage="C", world=world, absorbers=ab, tagger_bar=tagger,
                                   bar_cut=bar_cut, below=below, range_out=range_out,
-                                  below_msc=host_ctx["below_msc"])
+                                  below_msc=host_ctx["below_msc"], **({} if moved is None else {"reference": geom}))
         t["transport_s"] = time.perf_counter() - a
         a = time.perf_counter()
+        if moved is not None:   # tier 1b in the nominal bar frames (its library), steps moved back with their bars
+            from ..align.sampled import to_frame
+            st = to_frame(st, moved, geom)
         if device_tier1b is None:
             st, pa, _ = tier1b.sample(st, pa, gen, lib, geom, rng, **tier1b_options)
         else:
             device_rng = DeviceRandom(int(rng.integers(0, 2**32, dtype=np.uint32)))
             st, pa, _ = device_tier1b.sample(st, pa, gen, device_rng, **tier1b_options)
+        if moved is not None:
+            st = to_frame(st, geom, moved)
         t["tier1b_s"] = time.perf_counter() - a
         return ngen, st, pa, rng, t, keys
 
@@ -582,7 +632,7 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
             T["steps"] = T.get("steps", 0) + len(st)
             T["events_with_steps"] = T.get("events_with_steps", 0) + int(st[tables.KEY].drop_duplicates().shape[0])
             file_timers = {} if benchmark is not None else T
-            Q = chain.charges(st, pa, geom, cond, cfg, rng, tabs=tabs, pmap=pmap, timers=file_timers, **caps_kw)
+            Q = chain.charges(st, pa, tgeom, cond, cfg, rng, tabs=tabs, pmap=pmap, timers=file_timers, **caps_kw)
             D = chain.digis(Q, cond, cfg, rng, timers=file_timers, **caps_kw)
             a = time.perf_counter() if benchmark is not None else None
             W = chain.reco_waveforms(D, cond)
@@ -593,9 +643,9 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
             if reco_cpu and jax:   # response on the accelerator, reco with the JAX CPU backend (oneAPI: reco kernels slow)
                 import jax as _jax
                 with _jax.default_device(_jax.devices("cpu")[0]):
-                    outs, _ = chain.clusters(W, cond, geom, ccfg, cfg, timers=file_timers, **caps_kw, **detail_kw)
+                    outs, _ = chain.clusters(W, cond, reco_geom, ccfg, cfg, timers=file_timers, **caps_kw, **detail_kw)
             else:
-                outs, _ = chain.clusters(W, cond, geom, ccfg, cfg, timers=file_timers, **caps_kw, **detail_kw)
+                outs, _ = chain.clusters(W, cond, reco_geom, ccfg, cfg, timers=file_timers, **caps_kw, **detail_kw)
             file_timers["reco_s"] = file_timers.get("reco_s", 0.0) + time.perf_counter() - a
             if benchmark is not None:
                 for k_, v_ in file_timers.items():
@@ -640,6 +690,8 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
                                       for k in np.unique(cl_type)}}
     if caps is not None:
         res["capacity"] = caps.report()
+    if align_record is not None:
+        res["align"] = dict(align_record, reco_geometry=align_reco)
     if native_receipt is not None:
         live = native_receipt["live_seconds"]
         res["native_generator"] = native_receipt
@@ -676,7 +728,8 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
                        "events_basis": "events_with_steps" if steps_input else "generated",
                        "type_names": {int(k): v for k, v in stype_name.items()},
                        "device": res.get("device"), "reco_device": res.get("reco_device"),
-                       "precision": res.get("precision"), "inputs": list(tables.expand(inputs))}, fh)
+                       "precision": res.get("precision"), "inputs": list(tables.expand(inputs)),
+                       **({"align": res["align"]} if "align" in res else {})}, fh)
     if benchmark is not None:
         res["sector_type_names"] = {str(k): v for k, v in stype_name.items()}
         res["instrumented_wall_before_stats_s"] = time.perf_counter() - bench_start
