@@ -346,15 +346,18 @@ def edited_text(text: str, L: BarLayout, theta: AlignParams, sector=None) -> str
 
 
 def moved_geometry(L: BarLayout, theta: AlignParams) -> G.CRVGeometry:
-    """The CRVGeometry (host, float64) of ``theta`` (rotations refused: CRVGeometry bars are axis-aligned): the
-    sampled chain in a moved geometry."""
-    if np.any(np.asarray(theta.module_rotation) != 0):
-        raise ValueError("CRVGeometry has axis-aligned bars only: module rotations cannot be represented")
+    """The CRVGeometry (host, float64) of ``theta``: the sampled chain in a moved geometry. Centres from
+    :func:`centres` (bit for bit the edited counters file's without rotations). With module rotations the geometry
+    carries the rotated bar axes (``CRVGeometry.axes``, row k the world vector of local axis k), which the crossings
+    and the bar-frame step coordinates use; ``halflen`` keeps the bars' own half lengths on their file axes. Without
+    rotations ``axes`` is None (an axis-aligned geometry, as from the counters file)."""
     _x64()
     import jax
     with jax.default_device(jax.devices("cpu")[0]):
-        c, _ = centres(L, theta)
+        c, axes = centres(L, theta)
+    rotated = bool(np.any(np.asarray(theta.module_rotation) != 0))
     g = L.geom
     return G.CRVGeometry(list(g.sector_names), g.sector.copy(), g.module.copy(), g.layer.copy(), g.counter.copy(),
                          np.asarray(c, np.float64), g.halflen.copy(), g.local_to_world.copy(),
-                         None if g.orient is None else g.orient.copy())
+                         None if g.orient is None else g.orient.copy(),
+                         np.asarray(axes, np.float64) if rotated else None)
