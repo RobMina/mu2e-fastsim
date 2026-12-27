@@ -42,16 +42,17 @@ WORKFLOW = Workflow(
             switch="runchain --photon-float float32 (with --jax; not --fused-response)"),
         Approximation(
             "photon_substeps",
-            "with --jax: photon kernel A per 0.1 mm substep (default), or per group of 4 or 10 substeps taken as one "
-            "at the group centre with the group's photon numbers (row totals kept); the emission points along a step "
-            "are quantised to 0.4 or 1 mm (table bins, scintillator and fibre membership, emission time): a new "
-            "random stream with about 4 or 10 times fewer kernel-A substeps",
-            levels=("substep", "group4", "group10"), default="substep",
-            sets={"group4": {"photon_stride": 4}, "group10": {"photon_stride": 10}},
+            "with --jax: photon kernel A per 0.1 mm substep, or per group of 4 or 10 substeps taken as one at the "
+            "group centre with the group's photon numbers (row totals kept); the emission points along a step are "
+            "quantised to 0.4 or 1 mm (table bins, scintillator and fibre membership, emission time): a new random "
+            "stream with about 4 or 10 times fewer kernel-A substeps. The default, auto, is group4 when the device "
+            "float is float64 (the W5 float64 default, decision 2026-12-27: validity 12/12) and per substep otherwise",
+            levels=("auto", "substep", "group4", "group10"), default="auto",
+            sets={"substep": {"photon_stride": 1}, "group4": {"photon_stride": 4}, "group10": {"photon_stride": 10}},
             fidelity="substep", alternative=PORT,
             stock="the device photon kernels per 0.1 mm substep (scint-fibre-fastsim arrivals_jax), as the stock "
                   "photon stage",
-            switch="runchain --photon-stride 4 or 10 (with --jax; not --fused-response)"),
+            switch="runchain --photon-stride 1, 4 or 10 (with --jax; not --fused-response)"),
     ),
     fixed={
         "straight_line_transport": "Geant4 transport; the stock-equivalent input is " + STEPS_INPUT,

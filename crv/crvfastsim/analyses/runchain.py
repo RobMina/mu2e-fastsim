@@ -80,6 +80,20 @@ def check_conditions(rc, calib):
                          f"CRVConditions/data/{{calib,status,photonyield}}_{rc.conditions}.txt")
 
 
+# W5 default of approximation photon_substeps (level auto): group4 in float64 (decision 2026-12-27, validity 12/12
+# against stock), every substep in float32 and off the JAX two-stage / resident path
+AUTO_PHOTON_STRIDE_FLOAT64 = 4
+
+
+def auto_photon_stride(jax, fused_response=False):
+    """photon_stride of level auto: AUTO_PHOTON_STRIDE_FLOAT64 on the JAX two-stage / resident path when the device
+    float is float64, else 1 (every substep)."""
+    from mu2efastsim import precision as dprec
+    if jax and not fused_response and np.dtype(dprec.FLOAT) == np.float64:
+        return AUTO_PHOTON_STRIDE_FLOAT64
+    return 1
+
+
 def _resolve(library, calib, deviation, gdml, jax, counters, run_config, window, fused_response=False,
              tier1b_set=None, tier1b_dir=None, resident_response=None, device_refit=False, photon_float=None,
              photon_stride=None):
@@ -87,8 +101,8 @@ def _resolve(library, calib, deviation, gdml, jax, counters, run_config, window,
 
     resident_response: resident_default (None: on with jax on an accelerator unless fused_response, off on the CPU
     backend; False: the two-stage path). photon_float: ChainConfig.photon_float (None, or "float32": the photon
-    kernels in float32); photon_stride: ChainConfig.photon_stride (None or 1: every substep; M: kernel A takes M
-    substeps as one); both JAX two-stage or resident response only."""
+    kernels in float32); photon_stride: ChainConfig.photon_stride (None: level auto, auto_photon_stride; 1: every
+    substep; M: kernel A takes M substeps as one); both JAX two-stage or resident response only."""
     if not calib:
         raise SystemExit("runchain needs --calib (a CRVCalib CSV or nominal)")
     from .transport import default_gdml
@@ -111,7 +125,9 @@ def _resolve(library, calib, deviation, gdml, jax, counters, run_config, window,
             raise ValueError("runchain: photon_float needs --jax and the two-stage or resident response "
                              "(not --fused-response)")
         cfg = dataclasses.replace(cfg, photon_float=photon_float)
-    if photon_stride not in (None, 1):
+    if photon_stride is None:
+        photon_stride = auto_photon_stride(jax, fused_response)
+    if photon_stride != 1:
         from ..response.photons import photon_stride_value
         stride = photon_stride_value(photon_stride)
         if not jax or fused_response:
@@ -247,7 +263,7 @@ def _load_setup(rc, cfg, gdml_path, explicit_gdml, spec, calib, deviation, jax, 
                 conditions_metadata=conditions_metadata), timers
 
 
-def approximations_record(selection, jax):
+def approximations_record(selection, jax, fused_response=False):
     """The approximations record of a run (mu2efastsim.approximations): ``selection`` is a Selection (the CLI), a
     config section ({preset: ..., NAME: LEVEL}) or None (the default levels). Python callers pass the options the
     levels set themselves (Selection.apply_kwargs); this only records them."""
@@ -261,6 +277,10 @@ def approximations_record(selection, jax):
     if not jax:
         selection.set_effective("pulse_fit", "full_length", "no --jax: the NumPy response fits every waveform at "
                                                             "full length")
+    if selection.levels.get("photon_substeps") == "auto":
+        stride = auto_photon_stride(jax, fused_response)
+        selection.set_effective("photon_substeps", "group4" if stride == 4 else "substep",
+                                "level auto: group4 on the JAX path in float64, every substep otherwise")
     return selection.record()
 
 
@@ -401,7 +421,7 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
                                 "unbanded_world", "no_below_world"})
     if removed:
         raise ValueError(f"runchain: options {removed} were removed (the transport subcommand keeps them)")
-    approx = approximations_record(approximations, jax)
+    approx = approximations_record(approximations, jax, kw.get("fused_response", False))
     caps = kw.get("capacities")   # crvfastsim.capacity.Capacities: fixed device shapes (resident JAX path)
     if caps is not None and not jax:
         raise ValueError("capacities need the JAX path")

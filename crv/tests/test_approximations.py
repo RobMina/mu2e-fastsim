@@ -63,7 +63,7 @@ def test_photon_substeps_level_reaches_runchain_and_is_refused_off_its_paths(mon
     """photon_substeps=group4 / group10 set runchain's photon_stride (default None); runchain refuses a stride without
     --jax, with the fused response, below 1 or not an integer (and above 1 without the library's substep stride)."""
     assert _runchain_kw(monkeypatch, ["--jax"])["photon_stride"] is None
-    for level, stride in (("group4", 4), ("group10", 10)):
+    for level, stride in (("substep", 1), ("group4", 4), ("group10", 10)):
         kw = _runchain_kw(monkeypatch, ["--jax", "--approx", f"photon_substeps={level}"])
         assert kw["photon_stride"] == stride and kw["approximations"].non_default() == ["photon_substeps"]
     monkeypatch.setattr(runchain, "resident_default", lambda *a, **k: False)   # no JAX import: runs without JAX
@@ -71,6 +71,21 @@ def test_photon_substeps_level_reaches_runchain_and_is_refused_off_its_paths(mon
         with pytest.raises((ValueError, RuntimeError), match="photon_stride"):
             runchain._resolve(None, "nominal", None, None, jax, None, None, None, fused_response=fused,
                               photon_stride=value)
+
+
+def test_photon_substeps_auto_is_group4_in_float64_only(monkeypatch):
+    """Level auto (the default): stride 4 on the JAX two-stage / resident path in float64, 1 in float32, without
+    --jax and with the fused response; the record names the resolved level."""
+    from mu2efastsim import precision as dprec
+    for name, want in (("float64", 4), ("float32", 1)):
+        monkeypatch.setattr(dprec, "FLOAT", np.dtype(name))
+        assert runchain.auto_photon_stride(True) == want
+        assert runchain.auto_photon_stride(False) == runchain.auto_photon_stride(True, fused_response=True) == 1
+        eff = runchain.approximations_record(None, jax=True)["effective"]
+        assert eff.get("photon_substeps", {}).get("level") == ("group4" if want == 4 else None)
+    monkeypatch.setattr(dprec, "FLOAT", np.dtype("float64"))
+    r = runchain.approximations_record({"photon_substeps": "substep"}, jax=True)
+    assert r["non_default"] == ["photon_substeps"] and "photon_substeps" not in r["effective"]
 
 
 def test_option_against_the_level_is_refused(monkeypatch):
@@ -85,7 +100,10 @@ def test_record_of_runchain_marks_the_numpy_full_length_fit():
     assert r["levels"]["pulse_fit"] == "full_length" and r["selected"]["pulse_fit"] == "short_window"
     assert "pulse_fit" in r["effective"]
     r = runchain.approximations_record(None, jax=True)
-    assert r["non_default"] == [] and r["effective"] == {}
+    f64 = runchain.auto_photon_stride(True) == 4
+    assert r["non_default"] == []
+    assert r["effective"] == ({"photon_substeps": {"level": "group4", "reason": r["effective"]["photon_substeps"]
+                                                   ["reason"]}} if f64 else {})
     r = runchain.approximations_record({"preset": "fidelity"}, jax=False)
     assert r["preset"] == "fidelity" and r["levels"]["below_msc"] == "scattered"
     json.dumps(r)
