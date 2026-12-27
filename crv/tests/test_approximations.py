@@ -52,6 +52,7 @@ def test_photon_float_level_reaches_runchain_and_is_refused_off_its_paths(monkey
     assert _runchain_kw(monkeypatch, ["--jax"])["photon_float"] is None
     kw = _runchain_kw(monkeypatch, ["--jax", "--approx", "photon_float=float32"])
     assert kw["photon_float"] == "float32" and kw["approximations"].non_default() == ["photon_float"]
+    monkeypatch.setattr(runchain, "resident_default", lambda *a, **k: False)   # no JAX import: runs without JAX
     for jax, fused, value in ((False, False, "float32"), (True, True, "float32"), (True, False, "float16")):
         with pytest.raises(ValueError, match="photon_float"):
             runchain._resolve(None, "nominal", None, None, jax, None, None, None, fused_response=fused,
@@ -65,6 +66,7 @@ def test_photon_substeps_level_reaches_runchain_and_is_refused_off_its_paths(mon
     for level, stride in (("group4", 4), ("group10", 10)):
         kw = _runchain_kw(monkeypatch, ["--jax", "--approx", f"photon_substeps={level}"])
         assert kw["photon_stride"] == stride and kw["approximations"].non_default() == ["photon_substeps"]
+    monkeypatch.setattr(runchain, "resident_default", lambda *a, **k: False)   # no JAX import: runs without JAX
     for jax, fused, value in ((False, False, 4), (True, True, 4), (True, False, 0), (True, False, 2.5)):
         with pytest.raises((ValueError, RuntimeError), match="photon_stride"):
             runchain._resolve(None, "nominal", None, None, jax, None, None, None, fused_response=fused,

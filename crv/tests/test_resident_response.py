@@ -93,6 +93,7 @@ def test_chain_charges_flag_routes_to_resident(monkeypatch):
         np.testing.assert_array_equal(off[k], on[k], err_msg=k)
 
 
+@pytest.mark.slow   # compiles both paths in float32 (CI shard time)
 def test_float32_photon_tables_two_stage_equals_resident():
     """Approximation photon_float=float32: tables built with photon_float="float32" run the photon kernels in float32;
     the two-stage and resident paths still give the same charges, and the arrival times are float32 values widened to
@@ -118,17 +119,33 @@ def test_float32_photon_tables_two_stage_equals_resident():
 
 
 
-def test_photon_stride_two_stage_equals_resident_or_is_refused():
-    """Approximation photon_substeps: tables built with photon_stride=4 take 4 substeps as one in kernel A on both
-    paths (the same charges); without the library's substep stride the table is refused (fail-closed)."""
+def test_photon_float_refuses_other_floats():
+    assert photons_jax.photon_dtype("float32") == np.float32
+    with pytest.raises(ValueError, match="photon_float"):
+        photons_jax.photon_dtype("bfloat16")
+
+
+def test_photon_stride_is_refused_without_the_library_stride():
+    """Approximation photon_substeps is fail-closed: without scint-fibre-fastsim's substep stride a table with
+    photon_stride above 1 is refused."""
     from scintfibrefastsim.response import arrivals_jax as lib
+    if hasattr(lib, "kernel_substeps"):
+        pytest.skip("this scint-fibre-fastsim has the substep stride")
+    geom, cfg, tabs, steps, pdg, cond = setup()
+    with pytest.raises(RuntimeError, match="substep stride"):
+        photons_jax.DeviceTable(next(iter(tabs.values())).L, photon_stride=4)
+
+
+@pytest.mark.slow   # compiles both paths with the stride (CI shard time)
+def test_photon_stride_two_stage_equals_resident():
+    """Approximation photon_substeps: tables built with photon_stride=4 take 4 substeps as one in kernel A on both
+    paths (the same charges, the same photon law within the quantisation)."""
+    from scintfibrefastsim.response import arrivals_jax as lib
+    if not hasattr(lib, "kernel_substeps"):
+        pytest.skip("needs scint-fibre-fastsim with the substep stride")
     cpu = jax.devices("cpu")[0]
     with jax.default_device(cpu):
         geom, cfg, tabs, steps, pdg, cond = setup()
-        if not hasattr(lib, "kernel_substeps"):
-            with pytest.raises(RuntimeError, match="substep stride"):
-                photons_jax.DeviceTable(next(iter(tabs.values())).L, photon_stride=4)
-            return
         tabs4 = {k: photons_jax.DeviceTable(v.L, photon_stride=4) for k, v in tabs.items()}
         assert all(t.stride == 4 for t in tabs4.values())
         a, na, ra = two_stage(geom, cfg, tabs4, steps, pdg, cond, 1 << 23)
