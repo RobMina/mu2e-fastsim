@@ -19,6 +19,8 @@ epilog, and either set traces here unchanged.
 """
 from __future__ import annotations
 
+import math
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -31,8 +33,35 @@ from .digis import pmp_column
 from .exact import div as _dv, g as _g, m as _m
 
 F32, F64 = jnp.float32, jnp.float64
+
+
 MAXNCOMBO = 8                      # ComboHit::MaxNCombo
 SPILL_OFF = 0                      # EventWindowMarker::offspill
+
+
+def take_in(a, idx, axis=1):
+    """jnp.take_along_axis for indices known to lie in [0, a.shape[axis]): no negative-index wrap and no out-of-bounds
+    fill, so the gather lowers without the select / mask ops around it (on a CPU they cost as much as the gather).
+    The same values as take_along_axis wherever its indices are in bounds."""
+    return jnp.take_along_axis(a, idx, axis=axis, mode="promise_in_bounds", wrap_negative_indices=False)
+
+
+def take_fields(arrs, idx):
+    """{name: arr [E, H]} gathered along axis 1 by idx [E, ...] (indices in [0, H)): one gather per dtype of the stacked
+    fields in place of one per field; {name: [E, *idx.shape[1:]]}, the same values as take_along_axis per field."""
+    E = idx.shape[0]
+    rest = idx.shape[1:]
+    flat = idx.reshape(E, math.prod(rest), 1)
+    groups = {}
+    for k, v in arrs.items():
+        groups.setdefault(jnp.asarray(v).dtype, []).append(k)
+    out = {}
+    for ks in groups.values():
+        g = take_in(jnp.stack([arrs[k] for k in ks], axis=-1), flat)                     # [E, prod(rest), F]
+        for i, k in enumerate(ks):
+            out[k] = g[..., i].reshape((E,) + rest)
+    return out
+
 
 STRAW_FLAGS = {"TimeSelection": FLAG["timesel"], "EnergySelection": FLAG["energysel"],
                "RadiusSelection": FLAG["radsel"], "Dead": FLAG["dead"], "Noisy": FLAG["noisy"],
@@ -384,7 +413,7 @@ def _panel_hits(h, s):
     def rank_step(st):
         dd, rank = st
         k = hpos - dd
-        same = (own >= 0) & (k >= own) & (jnp.take_along_axis(own, jnp.maximum(k, 0), axis=1) == own)
+        same = (own >= 0) & (k >= own) & (take_in(own, jnp.maximum(k, 0)) == own)       # max(k, 0) < H
         return dd + 1, rank + same.astype(rank.dtype)
 
     _, rank = jax.lax.while_loop(lambda st: st[0] <= span, rank_step, (jnp.ones((), span.dtype), jnp.zeros((E, H), jnp.int32)))
@@ -396,7 +425,12 @@ def _panel_hits(h, s):
     ncombo = jnp.zeros((E, H), jnp.int32).at[rows, jnp.where(own >= 0, own, H)].add(1, mode="drop")
     d = lambda x: jnp.asarray(x).astype(F64)
     f = lambda x: jnp.asarray(x).astype(F32)
-    col = lambda k, j: jnp.take_along_axis(h[k], midx[:, :, j], axis=1)                      # member j of each seed
+    # every member of every seed at once (midx is in [0, H): unset slots point at hit 0 and are masked by `on`)
+    names = ["wdist", "edep", "vvar", "time", "x", "udx", "y", "udy", "z"] + (["et0", "et1"] if "et0" in h else [])
+    # the double reciprocals of the time and wire variances per hit, gathered: the same values as 1.0 / d(member's)
+    rec = {"twt": 1.0 / jnp.asarray(h["timevar"]).astype(F64), "wwt": 1.0 / jnp.asarray(h["uvar"]).astype(F64)}
+    cols = take_fields({**{k: h[k] for k in names}, **rec}, midx)                         # {k: [E, H, K]}
+    col = lambda k, j: cols[k][:, :, j]                                                    # member j of each seed
     z32, z64 = jnp.zeros((E, H), F32), jnp.zeros((E, H), F64)
     eacc = ctacc = twtsum = wacc = wacc2 = wwtsum = vacc = et0acc = et1acc = z64
     mx = my = mz = z32
@@ -409,10 +443,10 @@ def _panel_hits(h, s):
             et0acc = acc(et0acc, d(col("et0", j)))
             et1acc = acc(et1acc, d(col("et1", j)))
         vacc = acc(vacc, d(col("vvar", j)))
-        twt = 1.0 / d(col("timevar", j))
+        twt = col("twt", j)                                                              # 1.0 / d(timevar)
         twtsum = acc(twtsum, twt)
         ctacc = acc(ctacc, _m(d(col("time", j)), twt))
-        wwt = 1.0 / d(col("uvar", j))
+        wwt = col("wwt", j)                                                              # 1.0 / d(uvar)
         wwtsum = acc(wwtsum, wwt)
         wacc = acc(wacc, _m(d(wd), wwt))
         wacc2 = acc(wacc2, _m(d(_m(wd, wd)), wwt))                                      # float wd*wd, then * double
@@ -449,9 +483,10 @@ def _panel_hits(h, s):
     order = jnp.argsort(jnp.where(is_seed, jpos, H + jpos), axis=1)
     if s.get("members"):                      # the straw-hit indices of each panel hit (ComboHit::_pind), opt-in
         out["pind"] = jnp.where(jnp.arange(K)[None, None, :] < ncombo[..., None], midx, -1)
-    out = {k: (jnp.take_along_axis(v, order, axis=1) if v.ndim == 2 else
-               jnp.take_along_axis(v, order[..., None], axis=1)) for k, v in out.items()}
-    out["valid"] = jnp.take_along_axis(is_seed, order, axis=1)
+    # order is an argsort, so in [0, H)
+    flat = take_fields({**{k: v for k, v in out.items() if v.ndim == 2}, "valid": is_seed}, order)
+    out = {k: (flat[k] if v.ndim == 2 else take_in(v, order[..., None])) for k, v in out.items()}
+    out["valid"] = flat["valid"]
     out["plane"] = out["sid"] >> 10
     out["face"] = (out["sid"] >> 7) & 1       # StrawId face bit (see _facemsk); checked against stock in validate.py
     return out
