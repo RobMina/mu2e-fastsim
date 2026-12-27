@@ -87,7 +87,9 @@ class Observations(NamedTuple):
 class ChargeModel(NamedTuple):
     """The per-slot charge model (module docstring). ``log_threshold`` [n_sectors] the log PE threshold of each
     sector; ``threshold_width`` the width of the turn-on in log charge (0: hard cut); ``p_bkg`` a scalar or [L, K, 4]
-    probability of a passing background pulse in the gate per slot."""
+    probability in [0, 1) of a passing background pulse in the gate per slot. With ``p_bkg = 0`` a seen slot of a bar
+    the line misses (no light, ``pe`` at ``pe_floor``) costs a large constant with no gradient back towards the bar:
+    start a fit within the soft padding of the seen bars, or give ``p_bkg > 0``."""
     log_threshold: object
     sigma0: float = 0.1
     excess: float = 1.0
@@ -259,7 +261,8 @@ def line_offsets(frame, nu):
 class Coincidence:
     """The k-of-n layer selection of each required sector, per line: ``required`` {sector name: k}. Layer groups are
     built from the plan's candidates and the live slots; a line without ``k`` layers that can fire in a required sector
-    is refused (it could not have been selected)."""
+    is refused (it could not have been selected): the caller drops such lines first, including lines whose only bars
+    in a required layer are shared with another line of the event (``observe`` marks those slots not live)."""
 
     def __init__(self, L, pl, live, required):
         g = L.geom
@@ -308,6 +311,9 @@ class PatternLikelihood:
             raise ValueError("the plan's line directions must be unit vectors (the direction offsets are in mrad)")
         if glob.threshold_sectors and not model.threshold_width > 0:
             raise ValueError("a floated threshold needs a soft turn-on (ChargeModel.threshold_width > 0)")
+        pb = np.asarray(model.p_bkg, np.float64)
+        if np.any(pb < 0) or np.any(pb >= 1):
+            raise ValueError("ChargeModel.p_bkg must lie in [0, 1)")
         self.frame = line_frame(pl.u)
         self.sector = L.geom.sector[pl.cand][:, :, None] * np.ones((1, 1, 4), np.int64)   # [L, K, 4]
         self.coinc = None if not coincidence else Coincidence(L, pl, obs.live, coincidence)
@@ -370,8 +376,9 @@ class PatternLikelihood:
         ``hessian="gauss-newton"`` (default): ``gauss_newton_objective`` with the response (:meth:`line_pe`) as the
         inner map, differentiated once in forward mode, and the charge, coincidence and prior terms as the outer
         NLL, differentiated exactly. The response's own second derivatives are not the model's: its tables are
-        multilinear (no curvature between knots, none of the kinks) and its strip-face, hole and fibre crossings
-        enter through ``stop_gradient`` boundary terms whose first derivatives only are exact. ``"exact"``:
+        multilinear (no curvature between knots, none of the kinks), and with ``boundary=True`` or ``"fractional"``
+        its strip-face, hole and fibre crossings enter through ``stop_gradient`` boundary terms whose first
+        derivatives only are exact (``"soft"``, the fits' choice, has none). ``"exact"``:
         ``jax_objective``, the traced Hessian of the whole NLL (for tests on smooth toys). The compiled functions
         hold the response's frozen SiPM factor as a constant: build them again after ``freeze_sipm``."""
         from hepsimlib.fit.blockfit import gauss_newton_objective, jax_objective
@@ -386,7 +393,7 @@ class PatternLikelihood:
         import jax.numpy as jnp
         theta, _, _ = self.glob.split(jnp.asarray(g, jnp.float64))
         dp, du = line_offsets(self.frame, np.asarray(nu, np.float64))
-        return C.covers(self.resp.L, self.resp.pl, B.bars(self.resp.L, theta, jnp.float64), dp, du)
+        return C.covers(self.resp.L, self.resp.pl, B.bars(self.resp.L, theta, jnp.float64), dp, du, self.resp.pad)
 
     def fit(self, g0, nu0=None, hessian="gauss-newton", refreeze=0, **kw):
         """``hepsimlib.fit.blockfit.fit_blocks`` from ``g0`` [glob.size] and ``nu0`` [L, 4] (default zeros) with the

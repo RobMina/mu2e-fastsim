@@ -193,14 +193,18 @@ def test_selection_probability_equals_enumeration(base):
         np.testing.assert_allclose(np.exp(got[i]), tot, rtol=1e-12)
 
 
-@pytest.mark.parametrize("dtype,reflectors", [(np.float64, (0, 0)), (np.float32, (0, 0)), (np.float64, (-1, 1))],
-                         ids=["float64", "float32", "float64-reflectors"])
-def test_gradients_match_finite_differences(base, dtype, reflectors):
+@pytest.mark.parametrize("dtype,reflectors,soft", [(np.float64, (0, 0), False), (np.float32, (0, 0), False),
+                                                   (np.float64, (-1, 1), False), (np.float64, (0, 0), True),
+                                                   (np.float32, (0, 0), True)],
+                         ids=["float64", "float32", "float64-reflectors", "float64-soft", "float32-soft"])
+def test_gradients_match_finite_differences(base, dtype, reflectors, soft):
+    # soft: the fits' response (FIT), chords through the padded bars and the smooth membership
     L = base["L"]
     p, u = _vertical(L)
     pl = C.plan(L, p, u, margin=10.0, capacity=24)
     b = base if reflectors == (0, 0) else dict(base, cfg=AF.config(reflectors))
-    lik = _likelihood(b, pl, np.dtype(dtype).name, coincidence={"A": 2}, prior_sigma=[2.0, 2.0, 3.0, 3.0])
+    kw = FIT if soft else {}
+    lik = _likelihood(b, pl, np.dtype(dtype).name, coincidence={"A": 2}, prior_sigma=[2.0, 2.0, 3.0, 3.0], **kw)
     assert lik.obs.seen.sum() > (20 if reflectors == (0, 0) else 10)
     ng, nl = lik.glob.size, len(p)
 
@@ -217,7 +221,7 @@ def test_gradients_match_finite_differences(base, dtype, reflectors):
         return
     # float32: per-line NLLs of a few hundred carry ~3e-5 of rounding, too much for a difference quotient over a step
     # that stays clear of the kinks; its Jacobian is held to float64's (checked above) on the same observations
-    lik64 = _likelihood(b, pl, "float64", coincidence={"A": 2}, prior_sigma=[2.0, 2.0, 3.0, 3.0], obs=lik.obs)
+    lik64 = _likelihood(b, pl, "float64", coincidence={"A": 2}, prior_sigma=[2.0, 2.0, 3.0, 3.0], obs=lik.obs, **kw)
     J32 = np.asarray(jax.jacfwd(F)(jnp.asarray(x, np.float32)), np.float64)
     J64 = np.asarray(jax.jacfwd(lambda y: lik64.line_nll(y[:ng], y[ng:].reshape(nl, 4)))(jnp.asarray(x)), np.float64)
     np.testing.assert_allclose(J32, J64, rtol=2e-3, atol=2e-3 * np.abs(J64).max())
@@ -353,7 +357,7 @@ def test_the_linear_sipm_with_a_frozen_factor_follows_the_full_model(base):
 @pytest.mark.slow
 def test_refreeze_fits_again_with_the_factor_at_the_result(base):
     """fit(refreeze=1): the factor is re-frozen at the first pass's result and the second pass fits with it (its
-    returned NLL is the NLL of the re-frozen response at the result)."""
+    returned NLL is the NLL of the re-frozen response at the result, whose PE there is the full SiPM model's)."""
     from crvfastsim.align import bars as BA
     L = base["L"]
     p, u = AF.lines(L, 12, seed=43, spread=0.15)
@@ -369,3 +373,9 @@ def test_refreeze_fits_again_with_the_factor_at_the_result(base):
     assert np.max(np.abs(r1 - r0)) > 1e-6                       # the factor moved with the geometry
     fresh = float(np.sum(np.asarray(lik.line_nll(jnp.asarray(res.theta), jnp.asarray(res.nu)), np.float64)))
     np.testing.assert_allclose(res.nll, fresh, rtol=1e-10)
+    # frozen at the result (geometry, parameters and line offsets): the linear response there is the full one
+    th, par, _ = lik.glob.split(jnp.asarray(res.theta))
+    dp, du = PT.line_offsets(lik.frame, np.asarray(res.nu))
+    full = _resp(base, pl, sipm="full", **FIT)
+    np.testing.assert_allclose(np.asarray(lik.resp(th, par, dp, du)["pe"]), np.asarray(full(th, par, dp, du)["pe"]),
+                               rtol=1e-9, atol=1e-12)
