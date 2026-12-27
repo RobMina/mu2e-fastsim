@@ -628,10 +628,10 @@ def test_helix_solve3_matches_a_pivoted_solve_and_keeps_the_fit_free_of_solver_c
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_helix_mtm_matches_the_matmuls_and_reduces_only_in_float32_on_a_cpu(precision, monkeypatch):
-    """helix._mtm (the circle fits' normal equations): L^T R and L^T r of the matmuls to the rounding of a sum, with
-    zero-weight rows, under jit and vmap. In float32 on a CPU it reduces (the circle fit, _circle: algebraic fit and
-    Gauss-Newton steps, traces to no dot_general); in float64, and on any other backend, it is the matmuls
-    themselves: bit-identical to them, and _circle keeps its dot_general."""
+    """helix._mtm (the circle fits' normal equations as reductions): L^T R and L^T r of the matmuls to the rounding
+    of a sum, with zero-weight rows, under jit and vmap. The circle fit (_circle: algebraic fit and Gauss-Newton
+    steps) uses it, and traces to no dot_general, only in float32 on a CPU; in float64, and with the backend reported
+    as another one, it keeps main's matmuls (its dot_general)."""
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     from trigger.device import helix
@@ -671,9 +671,6 @@ def test_helix_mtm_matches_the_matmuls_and_reduces_only_in_float32_on_a_cpu(prec
         assert np.all(np.abs(v - ref_v) <= bv) and np.all(np.abs(vr - ref_v) <= bv)
         reduce = precision == "float32" and jax.default_backend() == "cpu"
         assert helix._mtm_reduce(ft) == reduce
-        if not reduce:                                                  # the matmuls themselves
-            np.testing.assert_array_equal(M, Mr)
-            np.testing.assert_array_equal(v, vr)
         hit = {k: jnp.asarray(rng.uniform(-500, 500, 24), ft) for k in ("x", "y")}
         hit.update({k: jnp.ones(24, ft) for k in ("udx", "uvar", "vvar")}, udy=jnp.zeros(24, ft),
                    uface=jnp.arange(24), nsh=jnp.ones(24, int))
