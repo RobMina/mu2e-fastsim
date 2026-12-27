@@ -8,6 +8,12 @@ The G4 tables hold only filter-accepted events, so a rate is compared per second
 CRY primaries, so the live times are equal), never by restricting the fast sim to the G4-accepted events: that drops
 fast muons whose G4 twin scattered out of the tracker and biases the fast arm low.
 
+When the G4 tables come from filtered production files whose gen stream holds only the accepted events (e.g. MDC2025bb
+dts), the fast arm cannot run on every generated event. --crv-term G4_CRVSTEPS restricts both arms to the events the
+PrimaryFilter CRV term accepts by itself (>= FILTER_MIN_CRV_STEPS CrvSteps above FILTER_MIN_CRV_EDEP in the G4 CrvStep
+tables of the same files): there acceptance does not depend on the tracker, so the paired tracker comparison (rate
+ratio included) is unbiased on that subset. The absolute rate then needs unfiltered primaries (gen-only, unpaired).
+
 Compared distributions among selected events, against the agreed T-V1 thresholds: straws per muon (mean within 1 %),
 per-plane counts, path length (mean within 0.5 %, binned ratio +-2 %), eIon (MPV within 2 % after a 2-sigma
 allowance, from a Moyal fit to the peak, stats.mpv_fit; mean within 3 %, binned ratio +-5 %); and the world-model observables at the first straw: |p|, direction cosines and entry position (median
@@ -171,17 +177,33 @@ def _same_primary_straw(fast, g4, gen):
     return paired.row_f.to_numpy(), paired.row_g.to_numpy()
 
 
-def run(inputs, outdir, compare=None, gdml=None, **kw):
+def crv_term_events(paths):
+    """Events whose G4 CrvSteps pass the PrimaryFilter CRV term (KEY frame, one row per event)."""
+    c = T.read_many(paths, "steps", T.KEY + ["edep"])
+    return c[c.edep > T.FILTER_MIN_CRV_EDEP].groupby(T.KEY).size().loc[lambda n: n >= T.FILTER_MIN_CRV_STEPS] \
+        .reset_index()[T.KEY]
+
+
+def _restrict(df, events):
+    return df.merge(events, on=T.KEY)
+
+
+def run(inputs, outdir, compare=None, gdml=None, crv_term=None, **kw):
     if not compare:
         raise SystemExit("v1compare FAST --compare G4REF")
     reg = geometry.geometry_for_gdml(gdml) if gdml else None   # --geometry: entry positions in that Mu2e frame
     origin = reg.origin_array if reg is not None else geometry.DETECTOR_ORIGIN_EXTRACTED
     lt_f, lt_r = T.livetime(T.expand(inputs)), T.livetime(T.expand(compare))
     fa, ra = _primary_steps(inputs), _primary_steps(compare)
-    f, r = _select(fa), _select(ra)
     fa_all, ra_all = _all_steps(inputs), _all_steps(compare)
+    subset = None
+    if crv_term:   # both arms on the events the G4 CRV term accepts by itself (filtered references)
+        ev = crv_term_events(T.expand(crv_term))
+        fa, ra, fa_all, ra_all = (_restrict(x, ev) for x in (fa, ra, fa_all, ra_all))
+        subset = {"name": "g4_crv_term", "events": int(len(ev))}
+    f, r = _select(fa), _select(ra)
     nf, nr = f.groupby(T.KEY).size(), r.groupby(T.KEY).size()
-    out = {"livetime_s": {"fast": lt_f, "g4": lt_r},
+    out = {"event_subset": subset, "livetime_s": {"fast": lt_f, "g4": lt_r},
            "events_selected": {"fast": int(len(nf)), "g4": int(len(nr))},
            "rate_per_s": {"fast": len(nf) / lt_f, "g4": len(nr) / lt_r, "ratio_minus_1": _rel(len(nf) / lt_f, len(nr) / lt_r),
                           "stat_err_rel": float(np.sqrt(1 / max(len(nf), 1) + 1 / max(len(nr), 1)))},

@@ -67,6 +67,9 @@ def build_parser():
             sp.add_argument("--geometry", default=None, choices=sorted(geometry.GEOMETRIES),
                             help="simulation geometry: GDML export and DetectorSystem origin (default extracted_v04)")
         if name == "v1compare":
+            sp.add_argument("--crv-term", nargs="+", default=None, metavar="ROOT",
+                            help="G4 CrvStep tables of the reference files: compare only events the PrimaryFilter CRV term "
+                                 "accepts by itself (filtered references whose gen stream holds only accepted events)")
             sp.add_argument("--geometry", default=None, choices=sorted(geometry.GEOMETRIES),
                             help="simulation geometry of both arms: the Mu2e-frame origin of the entry positions (default extracted_v04)")
         if name == "steps":
