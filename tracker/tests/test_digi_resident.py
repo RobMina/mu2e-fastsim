@@ -86,6 +86,72 @@ def test_an_event_s_digis_do_not_depend_on_the_other_events(cond, path):
         _same(x, y)
 
 
+def _digitize(path, st, nev, c, key, **kw):
+    if path == "digi_jax":
+        return DJ.digitize(st, nev, c, key, **kw)
+    return DR.digitize({k: jax.numpy.asarray(v) for k, v in st.items()}, nev, c, key, **kw)
+
+
+def _chunked(path, st, c, key, chunks):
+    """Each chunk (first event e0, count n) on its own, one key, event_offset=e0; outputs back in global events and
+    rows."""
+    rows, outs = np.arange(len(st["ev"])), []
+    for e0, n in chunks:
+        m = (st["ev"] >= e0) & (st["ev"] < e0 + n)
+        sub = {k: v[m] for k, v in st.items()}
+        sub["ev"] = sub["ev"] - e0
+        d = {k: np.asarray(v) for k, v in _digitize(path, sub, n, c, key, event_offset=e0).items()}
+        d["ev"] = d["ev"] + e0
+        d["step"] = np.where(d["step"] >= 0, rows[m][np.clip(d["step"], 0, None)], d["step"])
+        outs.append(d)
+    return {k: np.concatenate([o[k] for o in outs]) for k in outs[0]}
+
+
+@pytest.mark.parametrize("path", ["digi_jax", "resident"])
+def test_chunks_with_event_offsets_give_the_digis_of_one_call(cond, path):
+    """event_offset keys every event-indexed draw (step_ids, panel jitter, electronics) by the global event: events
+    split into uneven chunks, each digitised with the same key and its first event as the offset, get the digis of
+    one call over all of them, event by event."""
+    c = cond
+    st = _random_steps(c, np.random.default_rng(3))
+    key = jax.random.key(5)
+    one = {k: np.asarray(v) for k, v in _digitize(path, st, 6, c, key).items()}
+    split = _chunked(path, st, c, key, [(0, 2), (2, 3), (5, 1)])
+    assert len(split["ev"]) == len(one["ev"])
+    for e in range(6):
+        x, y = _event_rows(one, e), _event_rows(split, e)
+        assert len(x["ev"]) > 0, e
+        _same(x, y)
+
+
+@pytest.mark.parametrize("path", ["digi_jax", "resident", "resident_jitter_loop"])
+def test_an_event_offset_across_a_jitter_block_gives_the_global_events_digis(cond, path, monkeypatch):
+    """Events 126..131 (event_offset=126, chunk-local ev 0..5) straddle the first two panel-jitter blocks
+    (JITTER_BATCH = 128): their digis are those of the same steps as events 126..131 of one 132-event call."""
+    if path == "resident_jitter_loop":
+        monkeypatch.setattr(DR, "JITTER_VMAP", False)
+        path = "resident"
+    c = cond
+    off = DJ.JITTER_BATCH - 2
+    st = _random_steps(c, np.random.default_rng(4))
+    key = jax.random.key(9)
+    a = {k: np.asarray(v) for k, v in _digitize(path, st, 6, c, key, event_offset=off).items()}
+    wide = dict(st, ev=st["ev"] + off)
+    b = {k: np.asarray(v) for k, v in _digitize(path, wide, off + 6, c, key).items()}
+    b["ev"] = b["ev"] - off
+    assert len(a["ev"]) > 20 and len(np.unique(a["ev"])) == 6
+    for e in range(6):
+        _same(_event_rows(a, e), _event_rows(b, e))
+
+
+@pytest.mark.parametrize("path", ["digi_jax", "resident"])
+@pytest.mark.parametrize("bad", [-1, 1.5, 2**32])
+def test_event_offset_is_checked(cond, path, bad):
+    st = _random_steps(cond, np.random.default_rng(1), nev=2, per_event=4)
+    with pytest.raises(ValueError, match="event_offset"):
+        _digitize(path, st, 2, cond, jax.random.key(1), event_offset=bad)
+
+
 def test_padded_steps_and_padded_output_give_the_same_digis(cond):
     """nstep= (steps already in the pad_steps layout) and padded=True (power-of-two output plus count) change only
     where the arrays are cut, not the digis."""
@@ -272,16 +338,18 @@ def test_no_steps_in_the_window_gives_the_empty_layout(cond):
 @pytest.mark.slow
 def test_float32_digis_equal_digi_jax(tmp_path):
     """Following the core float32 (TRKFASTSIM_DEVICE_FLOAT=core): the device-made relative positions and times give
-    digi_jax's float32 digis bit for bit, off spill, padded, with the per-batch loop and with the electronics levers."""
+    digi_jax's float32 digis bit for bit, off spill, padded, with the per-batch loop and with the electronics levers;
+    chunks with event offsets give one call's digis."""
     tests = Path(__file__).resolve().parent
     env = dict(os.environ, MU2EFS_DEVICE_FLOAT="float32", TRKFASTSIM_DEVICE_FLOAT="core", JAX_PLATFORMS="cpu",
                PYTHONPATH=os.pathsep.join([str(tests), str(tests.parent), os.environ.get("PYTHONPATH", "")]))
     env.pop("TRKFASTSIM_DRAW64", None)
     r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(Path(__file__).resolve()),
-                        "-k", "offspill or padded or without_host_reads or levers or other_events", "--runslow"],   # two are slow
+                        "-k", "offspill or padded or without_host_reads or levers or other_events or chunks_with "
+                        "or offset_across", "--runslow"],   # two are slow
                        cwd=tmp_path, env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-2000:]
-    assert "7 passed" in r.stdout, r.stdout[-2000:]   # with the short-last-batch / padded-rows test
+    assert "12 passed" in r.stdout, r.stdout[-2000:]   # with the short-last-batch / padded-rows and event_offset tests
 
 
 @pytest.mark.slow

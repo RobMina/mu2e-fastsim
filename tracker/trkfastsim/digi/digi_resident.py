@@ -651,21 +651,24 @@ def _waveforms_sync(c, plan, key3, tabs, gt, charge, wd, cs, straw, straw_ev, st
                     stats[field] = stats.get(field, 0) + int(val)
     return buf, offset
 
-def _jitter(key, straw_ev, panel, nev, scale):
-    """digi_jax._panel_jitter: the same (JITTER_BATCH, NUPANELS) blocks, gathered on the device."""
-    nb = (nev + DJ.JITTER_BATCH - 1) // DJ.JITTER_BATCH
+def _jitter(key, straw_ev, panel, nev, scale, offset=0):
+    """digi_jax._panel_jitter of the events offset + straw_ev: the same (JITTER_BATCH, NUPANELS) blocks (those
+    holding events offset .. offset + nev - 1), gathered on the device."""
+    jb = DJ.JITTER_BATCH
+    b0 = offset // jb
+    nb = (offset + nev - 1) // jb - b0 + 1        # (nev + jb - 1) // jb at offset 0
     if JITTER_VMAP:
-        blocks = _jitter_blocks(key, nb)
+        blocks = _jitter_blocks(key, nb, jnp.uint32(b0))
     else:
-        blocks = jnp.stack([DJ._jitter_block(random.fold_in(key, b)) for b in range(nb)])
-    e = jnp.clip(straw_ev, 0, nev - 1)
-    return blocks[e // DJ.JITTER_BATCH, e % DJ.JITTER_BATCH, panel] * scale
+        blocks = jnp.stack([DJ._jitter_block(random.fold_in(key, b0 + b)) for b in range(nb)])
+    e = jnp.clip(straw_ev, 0, nev - 1) + offset
+    return blocks[e // jb - b0, e % jb, panel] * scale
 
 
 @partial(jax.jit, static_argnames=("nb",))
-def _jitter_blocks(key, nb):
-    """digi_jax._jitter_block of blocks 0..nb-1 (key folded with the block index) in one vectorised call."""
-    return jax.vmap(lambda b: DJ._jitter_block(random.fold_in(key, b)))(jnp.arange(nb, dtype=jnp.uint32))
+def _jitter_blocks(key, nb, b0):
+    """digi_jax._jitter_block of blocks b0..b0+nb-1 (key folded with the block index) in one vectorised call."""
+    return jax.vmap(lambda b: DJ._jitter_block(random.fold_in(key, b)))(jnp.arange(nb, dtype=jnp.uint32) + b0)
 
 
 def pad_steps(st, nstep):
@@ -674,14 +677,18 @@ def pad_steps(st, nstep):
     return {k: _padto(jnp.asarray(st[k]), sb) for k in COLS}
 
 
-def digitize(st, nev, c, key, stats=None, *, event_timing=None, nstep=None, padded=False, electronics=None):
+def digitize(st, nev, c, key, stats=None, *, event_timing=None, nstep=None, padded=False, electronics=None,
+             event_offset=0):
     """digi_jax.digitize with device-resident packing (same digis for the same inputs and key). st: flat device step
     arrays (COLS; `ev` the event index in [0, nev)). Returns a dict of device arrays.
     nstep: st is already padded (pad_steps: the first nstep rows are the steps, the rest zero, length _b(nstep)), so
     no array of a data-dependent length is made here. padded: return (digis at a power-of-two length, count) and
     leave the cut to the caller (host side), so the call compiles nothing per output size.
     electronics: opt-in electronics levers (electronics_options; the same digis); stats then also gets
-    "entries_per_straw_milli_max" (the largest per-launch demand) and "electronics_entry_fallbacks"."""
+    "entries_per_straw_milli_max" (the largest per-launch demand) and "electronics_entry_fallbacks".
+    event_offset: as digi_jax.digitize (draws keyed by the global event index event_offset + ev; one key for every
+    chunk then gives the same digis for any chunking; outputs keep the chunk-local `ev`)."""
+    off = DJ.event_offset_checked(event_offset, nev)
     elec = electronics_options(electronics)
     if nstep is None:
         nstep = int(np.shape(st["ev"])[0])
@@ -702,7 +709,7 @@ def digitize(st, nev, c, key, stats=None, *, event_timing=None, nstep=None, padd
         evlen = _padto(jnp.asarray(event_timing["event_length"], jnp.float64), eb, float(c.eventWindowLength))
     time, sel, us = _window(c)(s, nstep, pbtime, evlen)
     s["_us"] = us
-    s["_ids"] = DC.step_ids(s["ev"], jnp.arange(s["ev"].shape[0]) < nstep)   # per-event random-stream identities
+    s["_ids"] = DC.step_ids(s["ev"] + off, jnp.arange(s["ev"].shape[0]) < nstep)   # global-event stream identities
     nidx = int(jnp.sum(sel))
     if not nidx:
         return _empty(c, padded)
@@ -742,7 +749,7 @@ def digitize(st, nev, c, key, stats=None, *, event_timing=None, nstep=None, padd
     straw_us = _unique_straw(straw_sid)
     allp = jnp.asarray(np.asarray(c.allPlanes, np.int64))
     straw_ra = ((straw_sid & 0x7f) >= c.allStraw) & jnp.isin(straw_sid >> 10, allp)
-    jitter = _jitter(random.fold_in(key, 2), straw_ev, _unique_panel(straw_sid), nev, c.eventWindowMarkerROCJitter)
+    jitter = _jitter(random.fold_in(key, 2), straw_ev, _unique_panel(straw_sid), nev, c.eventWindowMarkerROCJitter, off)
     lengths = evlen[jnp.clip(straw_ev, 0, eb - 1)]
     if c.onspill:
         buffer = (c.nADCSamples - c.nADCPresamples) * c.ADCPeriod
@@ -755,7 +762,7 @@ def digitize(st, nev, c, key, stats=None, *, event_timing=None, nstep=None, padd
     if counts_h.max() > DJ.MAX_ROW_CLUSTERS:
         raise OverflowError(f"waveform cluster count exceeds MAX_ROW_CLUSTERS={DJ.MAX_ROW_CLUSTERS}; no output returned")
     caps_h = np.left_shift(np.int64(1), np.ceil(np.log2(counts_h)).astype(np.int64))
-    straw = (straw_us, straw_ra, ukey, jitter, lengths)
+    straw = (straw_us, straw_ra, ukey + off * 65536, jitter, lengths)     # the electronics keys: global event, straw
     obuf = _b(4 * ns, 1024)
     plan = [(int(cap), np.flatnonzero(caps_h == cap)) for cap in np.unique(caps_h)]
     key3 = random.fold_in(key, 3)

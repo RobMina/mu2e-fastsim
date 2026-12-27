@@ -45,11 +45,12 @@ def test_full_population_timing_routes_through_chunks(monkeypatch, backend, comp
     keys = _keys()
     frame = _frame(keys[[5, 0, 2]])
     timing = _timing(len(keys))
-    calls, fallback_calls, stats = [], [], {}
+    calls, fallback_calls, stats, offsets = [], [], {}, []
 
-    def fake(st, nev, c, rng, counters, *, event_timing):
+    def fake(st, nev, c, rng, counters, *, event_timing, event_offset=0):
         assert c.onspill and counters is stats
         calls.append((nev, {k: v.copy() for k, v in event_timing.items()}))
+        offsets.append(event_offset)
         if backend == "fallback":
             raise OverflowError("mock device capacity")
         return _digis(st)
@@ -82,6 +83,8 @@ def test_full_population_timing_routes_through_chunks(monkeypatch, backend, comp
                 np.testing.assert_array_equal(fallback_calls[i][name], values[name])
     if backend == "fallback":
         assert stats["numpy_fallback_chunks"] == len(calls)
+    if backend != "numpy":   # JAX: one key, each chunk's first event as the offset (compact still folds the key)
+        assert offsets == ([0] * len(calls) if compact else [2 * i for i in range(len(calls))])
     # Empty events survive in the full output population, including their pbtime.
     read = F.digis_as_read(keys, d, 3, event_timing=timing)
     np.testing.assert_array_equal(read["pbt"], timing["pbtime"].astype(np.float32))
@@ -161,6 +164,10 @@ def test_jax_wrapper_forwards_only_explicit_timing(monkeypatch):
     monkeypatch.setitem(sys.modules, "trkfastsim.digi.digi_jax", SimpleNamespace(digitize=fake))
     assert F.digitize_jax({}, 2, None, None) == "result"
     assert calls[-1] == {}
+    F.digitize_jax({}, 2, None, None, event_offset=0)
+    assert calls[-1] == {}
+    F.digitize_jax({}, 2, None, None, event_offset=4)
+    assert calls[-1] == {"event_offset": 4}
     timing = _timing(2)
     F.digitize_jax({}, 2, None, None, event_timing=timing)
     assert calls[-1]["event_timing"] is timing
@@ -170,10 +177,13 @@ def test_jax_wrapper_forwards_only_explicit_timing(monkeypatch):
 def test_none_timing_keeps_legacy_kernel_signature(monkeypatch, backend):
     def fake(st, nev, c, rng, stats):  # deliberately no kwargs
         return _digis(st)
-    def overflow(st, nev, c, rng, stats):
+    def fake_jax(st, nev, c, rng, stats, **kw):  # no event_timing kwarg; event_offset beyond the first chunk only
+        assert set(kw) <= {"event_offset"} and kw.get("event_offset", 1) > 0
+        return _digis(st)
+    def overflow(st, nev, c, rng, stats, **kw):
         raise OverflowError("mock capacity")
     monkeypatch.setattr(F.D, "digitize", fake)
-    monkeypatch.setattr(F, "digitize_jax", overflow if backend == "fallback" else fake)
+    monkeypatch.setattr(F, "digitize_jax", overflow if backend == "fallback" else fake_jax)
     rng = None if backend == "numpy" else pytest.importorskip("jax").random.key(3)
     keys, d, n = F.digitize_steps(_frame(_keys()[:1]), SimpleNamespace(onspill=False), rng,
                                 _keys(), chunk=2, backend="numpy" if backend == "numpy" else "jax")
