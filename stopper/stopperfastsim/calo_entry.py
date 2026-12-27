@@ -243,6 +243,61 @@ def reclassify(ent, geo, rng, loss=None, eps_mm=1e-3):
     return out, dict(kept=int(ok.sum()), moved=len(moved), dropped=int(len(redo) - len(moved)))
 
 
+def moved_geometry(geo, dz_mm):
+    """`geo` (disk_geometry) with every disk moved dz_mm along +z (the disks' local frames, faces and radii unchanged)."""
+    d = np.array([0.0, 0.0, float(dz_mm)])
+    return SimpleNamespace(**{**vars(geo), "origin": geo.origin + d, "shift": geo.shift + d})
+
+
+def move_disks(ent, geo, dz_mm, rng, loss=None):
+    """Saved S5 entrants (saved with `geo`) onto the disks moved dz_mm >= 0 downstream (`moved_geometry`), e.g. a
+    detector whose calorimeter sits further from the tracker. S5's line from the tracker is straight (field off) and
+    only air lies where the disks were, so each entrant's line is followed again: from where it crosses the most
+    upstream front plane of `geo` (no moved disk lies upstream of it), with the saved energy and the air loss over
+    the way back to there drawn again (`loss`, as entrants_from_tracker, so the mean loss to the new entry is the
+    loss over the extra path), to its first entry into the moved disks. Exact geometry for every saved line; lines
+    that missed `geo`'s disks were not saved, so one that would enter only the moved disks is missing. Rows keep
+    their order (a dropped one removed). Returns (entrants on the moved geometry, moved geometry, counts: moved,
+    dropped)."""
+    if loss is None:
+        from trkfastsim.sim.fieldsteps import electron_loss as loss
+    from mu2efastsim import materials
+    if not float(dz_mm) >= 0.0:
+        raise ValueError(f"dz {dz_mm} mm: the disks can only move downstream (a line's start upstream is not saved)")
+    cols = KEY + ["stop", "pdg", "disk", "face", "time", "T_entry", "lx", "ly", "lz", "lpx", "lpy", "lpz"]
+    new = moved_geometry(geo, dz_mm)
+    if not len(ent):
+        return ent, new, dict(moved=0, dropped=0)
+    ent = ent.reset_index(drop=True)
+    k = np.searchsorted(geo.ids, ent["disk"].to_numpy())
+    if np.any(k >= len(geo.ids)) or np.any(geo.ids[np.minimum(k, len(geo.ids) - 1)] != ent["disk"].to_numpy()):
+        raise ValueError("saved entrants on a disk the library does not have")
+    x = geo.origin[k] + np.einsum("nij,nj->ni", geo.rot[k], ent[["lx", "ly", "lz"]].to_numpy(float))
+    p = np.einsum("nij,nj->ni", geo.rot[k], ent[["lpx", "lpy", "lpz"]].to_numpy(float))
+    pm = np.linalg.norm(p, axis=1)
+    u = p / pm[:, None]
+    z0 = min(float((geo.origin[j] + geo.rot[j][:, 2] * geo.front[j])[2]) for j in range(len(geo.ids)))
+    fwd = u[:, 2] > 0                                   # a line not moving downstream cannot reach a moved disk
+    s_back = np.where(fwd, np.maximum(x[:, 2] - z0, 0.0) / np.where(fwd, u[:, 2], 1.0), 0.0)
+    T = ent["T_entry"].to_numpy(float)
+    back = s_back > 0
+    if back.any():                                      # the energy at the restart point: the air loss added back
+        T[back] = T[back] + loss(rng, materials.AIR, pm[back], s_back[back])
+    beta = np.sqrt(T * (T + 2 * ME)) / (T + ME)
+    final = ent.loc[fwd, KEY + ["pdg"]].reset_index(drop=True)
+    final["stop"] = np.flatnonzero(fwd)                 # the row, to keep the order
+    final[["x", "y", "z"]] = (x - u * s_back[:, None])[fwd]
+    final[["px", "py", "pz"]] = (u * np.sqrt(T * (T + 2 * ME))[:, None])[fwd]
+    final["t"] = (ent["time"].to_numpy(float) - s_back / (beta * C_MM_NS))[fwd]
+    final["status"] = 0
+    moved, _ = entrants_from_tracker(final, new, rng, loss=loss)
+    row = moved["stop"].to_numpy()
+    moved["stop"] = ent["stop"].to_numpy()[row]
+    moved.index = row
+    moved = moved.sort_index(kind="stable").reset_index(drop=True)
+    return moved[cols], new, dict(moved=len(moved), dropped=int(len(ent) - len(moved)))
+
+
 def as_entrants(ent, event):
     """The dict of calofastsim.entrant_chain.entrants_batch from an entrant DataFrame and its batch-local events."""
     return {"event": np.asarray(event, np.int64), "pdg": ent.pdg.to_numpy(), "face": ent.face.to_numpy(),

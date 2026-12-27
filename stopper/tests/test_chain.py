@@ -370,3 +370,65 @@ def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
     assert rc["calo_entrants"] == c["calo_entrants"] and rc["calo_unsupported"] == c["calo_unsupported"]
     assert rc["golden"] == 0 and rc["gun_golden"] == 0
     assert rc["s5_entrants_moved"] == 0 and rc["s5_entrants_dropped"] == 0      # saved under the current S5 rule
+    # the same with the disks moved 1 m downstream, clusters and entrants written out
+    shifted, ssum = tmp_path / "shift.parquet", tmp_path / "shift.json"
+    M.main(["golden-calo", "--rows", str(out), "--entrants", str(tmp_path / "entrants.parquet"),
+            "--golden-summary", str(summ), "--calo-library", os.environ["M2FS_W7_LIBRARY"],
+            "--calo-inputs", os.environ["M2FS_CAL1_INPUTS"], "--dtype", dtype, "--out", str(shifted),
+            "--summary", str(ssum), "--calo-shift-z", "1000", "--clusters-out", str(tmp_path / "cl.parquet"),
+            "--entrants-out", str(tmp_path / "ent_shift.parquet")])
+    sj = json.loads(ssum.read_text())
+    sc = sj["counts"]
+    assert sj["calo_shift_z_mm"] == 1000.0
+    assert sc["s5_shift_moved"] + sc["s5_shift_dropped"] == c["calo_entrants"] and sc["s5_shift_dropped"] > 0
+    es = pd.read_parquet(tmp_path / "ent_shift.parquet")
+    assert len(es) == sc["s5_shift_moved"] == sc["calo_entrants"] and set(es.stop) <= set(ent.stop)
+    assert list(pd.read_parquet(tmp_path / "cl.parquet").columns) == KEY + ["stop", "disk", "e_mev", "t", "x", "y"]
+
+
+def test_golden_calo_refuses_disks_moved_upstream(monkeypatch, tmp_path):
+    monkeypatch.delenv("HEPSIMK_DEVICE_FLOAT", raising=False)
+    from stopperfastsim import calo_entry as CE
+    with pytest.raises(ValueError, match="downstream"):
+        CE.move_disks(pd.DataFrame({"disk": [0]}), SimpleNamespace(ids=np.array([0])), -5.0,
+                      np.random.default_rng(0))
+
+
+@pytest.mark.skipif(not os.environ.get("M2FS_DATA"), reason="needs the extracted GDML ($M2FS_DATA)")
+def test_pulses_command_on_the_toy(tmp_path):
+    """The `pulses` command end to end: mu+ and mu- stops in the toy's plates, one untagged; each tagged stop thrown
+    three times. One row per decay at a tagged stop, unique keys, a pulse where a counter has >= threshold, the delay
+    the decay time after the tag; mu- captures in aluminium give no pulse."""
+    pytest.importorskip("hepsimkernels.estep")
+    from trkfastsim import geometry as tg
+    from trkfastsim.sim import run as trk_run
+    spec = tmp_path / "toy.json"
+    spec.write_text(json.dumps(T.SPEC))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"stacks": [{"name": "toy", "spec": "toy.json", "tilt_deg": 90.0}]}))
+    rule = tmp_path / "rule.json"
+    rule.write_text(json.dumps({"roles": ["up", "down"], "threshold_mev": 1.0, "veto": None, "bar_width_mm": 50.0}))
+    e = M.load_plan(str(plan))[0]
+    stack, _ = M.stack_for(e["spec"], e["gap"], e["pose"], e["y"], e["x"], tg.from_gdml(trk_run.default_gdml()))
+    lo, hi, mat, row, lay, role = stack.boxes()
+    rng = np.random.default_rng(5)
+    n = 300
+    b = rng.choice(np.flatnonzero(role == "plate"), n)
+    q = np.where(np.arange(n) % 2, 1, -1)
+    st = pd.DataFrame({"run": 1, "subrun": 4001, "event": np.arange(1, n + 1), "mukey": 1, "pdg": -13 * q,
+                       "charge": q, "box": b, "material": mat[b], "row": row[b], "layer": lay[b], "role": role[b],
+                       "t": 5000.0, "tagged": np.arange(n) != 0, "t_tag": np.where(np.arange(n) != 0, 4990.0, np.nan)})
+    st[["x", "y", "z"]] = stack.to_global(lo[b] + rng.random((n, 3)) * (hi[b] - lo[b]))
+    st.to_parquet(tmp_path / "stops.parquet")
+    M.main(["pulses", "--plan", str(plan), "--name", "toy", "--stops", str(tmp_path / "stops.parquet"),
+            "--tag-rule", str(rule), "--repeat", "3", "--chunk", "2", "--batch", "200",
+            "--out", str(tmp_path / "p.parquet"), "--summary", str(tmp_path / "p.json")])
+    r = pd.read_parquet(tmp_path / "p.parquet")
+    s = json.loads((tmp_path / "p.json").read_text())
+    assert len(r) == 3 * (n - 1) == s["counts"]["decays"] and not r.duplicated(KEY).any()
+    assert sorted(set(r.subrun)) == [2000, 2001, 2002] and r.src_row.min() == 1
+    assert r.pulse.sum() == s["counts"]["pulses"] and 0.05 < r.pulse.mean() < 1.0      # sanity band only
+    p = r[r.pulse]
+    np.testing.assert_allclose(p.pulse_delay_ns, p.t + p.decay_dt - p.t_tag)
+    assert (p.pulse_edep >= 1.0).all() and r[~r.pulse].pulse_delay_ns.isna().all()
+    assert not r[(r.e_pdg == 0)].pulse.any() and (r.e_pdg == 0).sum() > 0             # captures: no pulse

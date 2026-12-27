@@ -25,6 +25,7 @@ import pandas as pd
 from mu2efastsim import eloss, materials
 from mu2efastsim.tables import KEY
 
+ME_MEV = 0.51099895     # electron mass (annihilation photons carry the pair's 2 m_e)
 TCUT_MEV = 1.0          # delta rays above this leave a counter (range of a 1 MeV electron in plastic ~4 mm)
 LOWEST_TOL_MM = 1.0     # counters whose centre is within this of the lowest counter centre form the bottom row
 
@@ -210,3 +211,58 @@ def tag_stops(stops, tagged):
     """The stops table with the tag columns of its muons (tagged, n_window, vetoed, t_tag)."""
     cols = KEY + ["mukey", "tagged", "n_window", "vetoed", "t_tag"]
     return stops.merge(tagged[cols], on=KEY + ["mukey"], how="left")
+
+
+def electron_counter_deposits(sw, rule, result, stop):
+    """Energy [MeV] each decay electron leaves in each counter of `rule` (see the module docstring), from
+    hepsimkernels.estep.transport's result with segments (electrons.leave_stopper(..., segments=True)). `stop`: the
+    decay row of each transported track (leave_stopper's electrons["stop"], in track order). Returns DataFrame
+    stop, cid (the tag's counter id), role, edep: one row per electron and counter it left energy in."""
+    cols = ["stop", "cid", "role", "edep"]
+    tr, a, b, T0 = result.segments
+    stop = np.asarray(stop, np.int64)
+    if not len(tr):
+        return pd.DataFrame(columns=cols)
+    tr = np.asarray(tr, np.int64)
+    same = np.r_[tr[1:] == tr[:-1], False]                  # segments are in order per track
+    T_next = np.where(same, np.r_[T0[1:], 0.0], np.asarray(result.T, float)[tr])
+    track = [tr]
+    point = [0.5 * (np.asarray(a, float) + np.asarray(b, float))]
+    energy = [np.maximum(np.asarray(T0, float) - T_next, 0.0)]
+    for sec, rest in ((result.photons, 0.0), (result.annihilation, ME_MEV)):
+        if len(sec.track):                                  # photons leave: take their energy (less m_e) back
+            track.append(np.asarray(sec.track, np.int64))
+            point.append(np.asarray(sec.position, float))
+            energy.append(-np.maximum(np.asarray(sec.energy, float) - rest, 0.0))
+    track, point, energy = np.concatenate(track), np.concatenate(point), np.concatenate(energy)
+    box = sw.stack.locate(point)
+    keep = box >= 0
+    track, point, energy, box = track[keep], point[keep], energy[keep], box[keep]
+    if not len(box):
+        return pd.DataFrame(columns=cols)
+    v = sw.stack.local(point)[:, 1]
+    is_c, cid, _ = _counters(sw, rule, pd.DataFrame({"box": box, "v_mm": v}))
+    d = pd.DataFrame({"stop": stop[track[is_c]], "cid": cid[is_c], "role": sw.box_role[box[is_c]],
+                      "edep": energy[is_c]})
+    d = d.groupby(["stop", "cid", "role"], as_index=False, sort=True)["edep"].sum()
+    d["edep"] = d["edep"].clip(lower=0.0)
+    return d[cols]
+
+
+def delayed_pulses(decays, deposits, rule):
+    """The delayed module pulse per decay row (decays: S2 rows with t, decay_dt, tagged, t_tag; deposits:
+    electron_counter_deposits, `stop` = row position in decays). Adds pulse_edep (largest deposit in one counter),
+    pulse (pulse_edep >= threshold_mev), pulse_delay_ns (t + decay_dt - t_tag for a tagged stop with a pulse, NaN
+    otherwise)."""
+    out = decays.reset_index(drop=True).copy()
+    e = np.zeros(len(out))
+    if len(deposits):
+        m = deposits.groupby("stop")["edep"].max()
+        e[m.index.to_numpy(np.int64)] = m.to_numpy(float)
+    out["pulse_edep"] = e
+    out["pulse"] = e >= rule.threshold_mev
+    tagged = pd.array(out["tagged"], dtype="boolean").fillna(False).to_numpy(bool)
+    ok = out["pulse"].to_numpy() & tagged & np.isfinite(out["t_tag"].to_numpy(float))
+    delay = out["t"].to_numpy(float) + out["decay_dt"].to_numpy(float) - out["t_tag"].to_numpy(float)
+    out["pulse_delay_ns"] = np.where(ok, delay, np.nan)
+    return out

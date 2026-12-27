@@ -9,6 +9,11 @@
   golden    S2-S7 at the tagged stops of `tagged`: decays thrown again at each stop ("each") or at stops drawn from
             one charge ("gun"), then the electron through the stopper, tracker and calorimeter, the reconstruction and
             the golden selection (chain.py); one parquet row per decay and a JSON summary (counts, stage timings).
+  golden-calo  S5 and G5 again on a golden run's saved entrants: another calorimeter library, the disks moved
+            downstream (--calo-shift-z), the clusters and entrants written out (for a track-cluster match).
+  pulses    S2, S3a and the delayed module pulse (tag.delayed_pulses) at the tagged stops of `tagged`, each stop
+            thrown --repeat times: one parquet row per decay at a tagged stop (the P3 delay of the first module
+            pulse after the tag) and a JSON summary.
   geometry  print a stopper spec's size, layers, box count and masses.
   epm-gun   the particle list and EventGenerator config of the e± calorimeter-library gun (epm_gun.py) at S5's
             disk faces, from a library's geometry, plus a JSON summary (counts per species, disk and face).
@@ -340,7 +345,9 @@ def cmd_golden_calo(a):
     guard applies to the golden run only; the summary records the library's content hash). The library must place the
     disks where the golden run's library did (calo_entry.check_same_geometry). The saved entrants first go through
     S5's entry rule with this geometry (calo_entry.reclassify), so a run saved before the inner edge ended at the VD
-    planes is redone under the current rule."""
+    planes is redone under the current rule. --calo-shift-z moves the disks that far downstream (calo_entry.move_disks:
+    exact for the saved lines; lines that missed the saved disks are not saved). --clusters-out and --entrants-out
+    write the S5 clusters (disk-frame x, y) and the entrants the clusters were made from."""
     import pandas as pd
     env_dt = os.environ.get("HEPSIMK_DEVICE_FLOAT")
     if env_dt and env_dt != a.dtype:
@@ -365,6 +372,10 @@ def cmd_golden_calo(a):
         CE.check_same_geometry(CE.disk_geometry(EN.load(src["calo_library"])[0]), geo)
     saved = len(ent)
     ent, moved = CE.reclassify(ent, geo, np.random.default_rng([int(a.seed), int(src["chunk"]), int(src["first"]), 6]))
+    shifted = {}
+    if a.calo_shift_z:
+        ent, _, shifted = CE.move_disks(ent, geo, a.calo_shift_z,
+                                        np.random.default_rng([int(a.seed), int(src["chunk"]), int(src["first"]), 7]))
     key = jax.random.fold_in(jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(int(a.seed)),
                                                                    int(src["chunk"])), int(src["first"])), 5)
     clusters, n = CE.clusters(ent, cc, key)                # no entrants: an empty frame, no cluster anywhere
@@ -372,11 +383,71 @@ def cmd_golden_calo(a):
     out.to_parquet(a.out)
     counts.update({f"calo_{k.removeprefix('calo_')}": int(v) for k, v in n.items()})
     counts.update({f"s5_entrants_{k}": int(v) for k, v in moved.items()})
+    counts.update({f"s5_shift_{k}": int(v) for k, v in shifted.items()})
+    if a.clusters_out:
+        clusters.to_parquet(a.clusters_out)
+    if a.entrants_out:
+        ent.to_parquet(a.entrants_out)
     summary = dict(golden_summary=_abs(a.golden_summary), rows=_abs(a.rows), entrants=_abs(a.entrants),
                    entrant_rows=saved, decays=len(out), calo_library=_abs(a.calo_library),
-                   calo_library_hash=cc.library_hash, dtype=a.dtype, seed=a.seed, window_ns=src["window_ns"],
+                   calo_library_hash=cc.library_hash, calo_shift_z_mm=float(a.calo_shift_z),
+                   clusters_out=_abs(a.clusters_out), entrants_out=_abs(a.entrants_out),
+                   dtype=a.dtype, seed=a.seed, window_ns=src["window_ns"],
                    gun_window_ns=src["gun_window_ns"], counts=counts,
                    wall_seconds=time.perf_counter() - t_start)
+    with open(a.summary, "w") as fh:
+        json.dump(summary, fh, indent=1, default=float)
+    print(json.dumps(counts))
+
+
+PULSE_COLS = ["src_row", "charge", "material", "role", "t", "tagged", "t_tag", "decay_dt", "e_pdg", "e_T", "cap_Z",
+              "pulse_edep", "pulse", "pulse_delay_ns"]
+
+
+def cmd_pulses(a):
+    """S2 (decays thrown again), S3a and the delayed module pulse (tag.delayed_pulses) at the tagged stops of
+    `tagged`: every tagged stop of rows [first, first + n) thrown `repeat` times (decays given a stop are independent;
+    the repeats share the stop, so errors on stop properties such as the charge ratio are clustered by src_row). The
+    counters are the tag rule's (--tag-rule or the spec's). Events: GUN_RUN, chunk * 1000 + repeat, row + 1."""
+    import pandas as pd
+    from mu2efastsim.tables import KEY
+    from trkfastsim import geometry as tg
+    from . import chain as CH
+    from . import electrons as EL
+    from . import stops as S
+    from . import tag as T
+    if not 1 <= a.repeat < 1000:
+        raise SystemExit(f"--repeat {a.repeat}: 1 to 999")
+    t_start = time.perf_counter()
+    e = {x["name"]: x for x in load_plan(a.plan)}.get(a.name)
+    if e is None:
+        raise SystemExit(f"no stack {a.name!r} in {a.plan}")
+    stack, _ = stack_for(e["spec"], e["gap"], e["pose"], e["y"], e["x"], tg.from_gdml(_gdml(a)))
+    rule = _tag_rule(a, e["spec"])
+    sw, ew = S.StopperWorld(stack), EL.ElectronWorld(stack)
+    stops = pd.read_parquet(a.stops)
+    rng = np.random.default_rng([int(a.seed), int(a.chunk), int(a.first), 17])
+    out, counts = [], dict(decays=0, electrons=0, pulses=0)
+    for r in range(int(a.repeat)):
+        picks = CH.sample_stops(stops, "each", rng, n=a.n, chunk=int(a.chunk) * 1000 + r, first=a.first)
+        picks = picks[picks["tagged"].to_numpy(bool)].reset_index(drop=True)
+        for i in range(0, len(picks), int(a.batch)):
+            d = S.at_rest(picks.iloc[i:i + int(a.batch)].reset_index(drop=True), rng)
+            el, _, res = EL.leave_stopper(d, ew, rng, segments=True)
+            dep = (T.electron_counter_deposits(sw, rule, res, el["stop"].to_numpy()) if res is not None
+                   else pd.DataFrame(columns=["stop", "cid", "role", "edep"]))
+            p = T.delayed_pulses(d, dep, rule)
+            counts["decays"] += len(p)
+            counts["electrons"] += len(el)
+            counts["pulses"] += int(p["pulse"].sum())
+            out.append(p[KEY + PULSE_COLS])
+    rows = pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=KEY + PULSE_COLS)
+    rows.to_parquet(a.out)
+    summary = dict(name=a.name, stops=os.path.abspath(a.stops), stops_rows=len(stops), first=a.first, n=a.n,
+                   repeat=a.repeat, chunk=a.chunk, seed=a.seed,
+                   tag_rule=dict(roles=list(rule.roles), threshold_mev=rule.threshold_mev,
+                                 bar_width_mm=rule.bar_width_mm),
+                   counts=counts, wall_seconds=time.perf_counter() - t_start)
     with open(a.summary, "w") as fh:
         json.dump(summary, fh, indent=1, default=float)
     print(json.dumps(counts))
@@ -514,9 +585,28 @@ def main(argv=None):
     r.add_argument("--dtype", choices=("float64", "float32"), default="float64",
                    help="calo chain dtype; must match the golden run and HEPSIMK_DEVICE_FLOAT when set")
     r.add_argument("--seed", type=int, default=1)
+    r.add_argument("--calo-shift-z", type=float, default=0.0,
+                   help="move the disks this far downstream [mm, >= 0] (calo_entry.move_disks)")
+    r.add_argument("--clusters-out", help="also write the S5 clusters (parquet: KEY, stop, disk, e_mev, t, x, y)")
+    r.add_argument("--entrants-out", help="also write the entrants the clusters were made from (parquet)")
     r.add_argument("--out", required=True, help="the rows with G5 and the calo columns redone (parquet)")
     r.add_argument("--summary", required=True, help="JSON summary")
     r.set_defaults(fn=cmd_golden_calo)
+    u = sub.add_parser("pulses", help="S2, S3a and the delayed module pulse at the tagged stops (P3)")
+    u.add_argument("--plan", required=True, help="the JSON plan the multi run used (places the stack)")
+    u.add_argument("--name", required=True, help="stack name in the plan")
+    u.add_argument("--stops", required=True, help="tagged stops of `tagged` (parquet)")
+    u.add_argument("--tag-rule", help="JSON tag rule (default: the spec's \"tag\" block)")
+    u.add_argument("--repeat", type=int, default=1, help="decays thrown at each tagged stop")
+    u.add_argument("--first", type=int, default=0, help="first stops row")
+    u.add_argument("--n", type=int, help="stops rows from --first (default all)")
+    u.add_argument("--chunk", type=int, default=1, help="subrun base of the thrown events and seed stream")
+    u.add_argument("--seed", type=int, default=1)
+    u.add_argument("--batch", type=int, default=5000, help="decays per S3a pass")
+    u.add_argument("--gdml")
+    u.add_argument("--out", required=True, help="one row per decay at a tagged stop (parquet)")
+    u.add_argument("--summary", required=True, help="JSON summary")
+    u.set_defaults(fn=cmd_pulses)
     g = sub.add_parser("geometry", help="print a stopper spec")
     g.add_argument("--spec", required=True, help="stopper spec (JSON)")
     g.add_argument("--tilt", type=float, default=None, help="deg (default: the spec's pose, else 90 = upright)")

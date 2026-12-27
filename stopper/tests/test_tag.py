@@ -1,5 +1,7 @@
 """W11 S6 stop tag on recorded box crossings: the rule (hits in a window, the bottom-row veto, bars), the deposits,
 and end to end on stops_in's tables with the world transport stubbed."""
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -165,3 +167,94 @@ def test_end_to_end_down_the_counter_column(straight_world):  # noqa: F811
     assert out.loc[slow_ev][out.loc[slow_ev].stopped].tagged.mean() > 0.9
     ts = TG.tag_stops(stops, out.reset_index())
     assert len(ts) == len(stops) and ts.tagged.mean() > 0.9
+
+
+# --- the delayed module pulse (P3) -----------------------------------------------------------------------------------
+
+def _sec(track=(), energy=(), position=None):
+    track = np.asarray(track, np.int64)
+    pos = np.zeros((0, 3)) if position is None else np.asarray(position, float)
+    return SimpleNamespace(track=track, energy=np.asarray(energy, float), position=pos)
+
+
+def test_counter_deposits_take_each_step_to_its_counter_less_the_photons():
+    """Hand-made steps: two in bar 0 of an up counter (a brems photon made there), one in the plate (not a counter),
+    one in bar 1 of the same counter, one in air; a positron's last step in a down counter, annihilating in flight."""
+    stack = T.toy(G.Pose(centre=(0.0, 0.0, 0.0)))
+    sw = S.StopperWorld(stack)
+    lo, hi, *_ = stack.boxes()
+    rule = TG.TagRule(roles=("up", "down"), threshold_mev=0.5, veto=None, bar_width_mm=50.0)
+
+    def at(box, v_frac):                      # a point inside `box` at fraction v_frac of its height
+        p = 0.5 * (lo[box] + hi[box])
+        p[1] = lo[box][1] + v_frac * (hi[box][1] - lo[box][1])
+        return stack.to_global(p[None])[0]
+
+    up0, plate, down2 = UP + 0, T.ROWS + 0, DOWN + 2
+    a = np.array([at(up0, 0.2), at(up0, 0.25), at(plate, 0.5), at(up0, 0.8), at(up0, 0.8) + [0, 0, 0],
+                  at(down2, 0.3)])
+    b = a.copy()
+    b[4] = stack.to_global(np.array([[0.0, 0.0, 0.5 * stack.thickness + 30.0]]))[0]     # air beyond the stack
+    a[4] = stack.to_global(np.array([[0.0, 0.0, 0.5 * stack.thickness + 20.0]]))[0]
+    tr = np.array([0, 0, 0, 0, 0, 1])
+    T0 = np.array([30.0, 28.0, 25.0, 20.0, 18.0, 3.0])
+    res = SimpleNamespace(segments=(tr, a, b, T0), T=np.array([17.5, 0.0]),
+                          photons=_sec([0], [1.0], [at(up0, 0.22)]),
+                          annihilation=_sec([1, 1], [TG.ME_MEV + 1.0, TG.ME_MEV + 0.5], [at(down2, 0.3)] * 2))
+    d = TG.electron_counter_deposits(sw, rule, res, np.array([7, 9]))
+    d = d.sort_values(["stop", "edep"]).reset_index(drop=True)
+    assert d.stop.tolist() == [7, 7, 9] and d.role.tolist() == ["up", "up", "down"]
+    np.testing.assert_allclose(d.edep, [20.0 - 18.0, (30.0 - 25.0) - 1.0, 3.0 - 1.5])
+    assert d.cid[0] != d.cid[1]                                     # two bars of one counter layer row
+    no_bars = TG.electron_counter_deposits(sw, TG.TagRule(roles=("up", "down"), threshold_mev=0.5, veto=None),
+                                           res, np.array([7, 9]))
+    assert sorted(no_bars.edep.round(9).tolist()) == [1.5, 6.0]   # one counter per box
+    empty = SimpleNamespace(segments=(np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0)),
+                            T=np.zeros(0), photons=_sec(), annihilation=_sec())
+    assert len(TG.electron_counter_deposits(sw, rule, empty, np.zeros(0))) == 0
+
+
+def test_counter_deposits_close_on_s3a_per_role_deposits():
+    """Real S3a transport (estep) of decay positrons born in the toy's plates: summed over each role's counters, the
+    deposits from the steps equal leave_stopper's per-role columns (one counter per box); with bars the sum over a
+    role's bars stays within a step's rounding of them."""
+    pytest.importorskip("hepsimkernels.estep")
+    from hepsimkernels import mustop
+    from stopperfastsim import electrons as EL
+    rng = np.random.default_rng(21)
+    stack = T.toy(G.Pose(centre=(-3904.0, 0.0, 22400.0)))
+    sw, ew = S.StopperWorld(stack), EL.ElectronWorld(stack)
+    lo, hi, mat, row, lay, role = stack.boxes()
+    plates = np.flatnonzero(role == "plate")
+    n = 300
+    b = plates[rng.integers(0, len(plates), n)]
+    _, T_e, d = mustop.mu_plus_decay(rng, n)
+    dec = pd.DataFrame({"e_pdg": np.full(n, -11), "e_T": T_e})
+    dec[["x", "y", "z"]] = stack.to_global(lo[b] + rng.random((n, 3)) * (hi[b] - lo[b]))
+    dec[["ex", "ey", "ez"]] = d
+    out, _, res = EL.leave_stopper(dec, ew, rng, segments=True)
+    # a delta or photon made on a piece's face can be located in the neighbour by S3a: allow a few such tracks
+    for rule in (TG.TagRule(roles=("up", "down"), threshold_mev=0.5, veto=None),
+                 TG.TagRule(roles=("up", "down"), threshold_mev=0.5, veto=None, bar_width_mm=30.0)):
+        dep = TG.electron_counter_deposits(sw, rule, res, out["stop"].to_numpy())
+        per = dep.pivot_table(index="stop", columns="role", values="edep", aggfunc="sum").reindex(range(n)).fillna(0.0)
+        for r in ("up", "down"):
+            want = out.set_index("stop")[f"edep_{r}"].reindex(range(n)).fillna(0.0).to_numpy()
+            got = per[r].to_numpy() if r in per else np.zeros(n)
+            assert (np.abs(got - want) > 1e-6).mean() < 0.03
+            assert got.sum() == pytest.approx(want.sum(), rel=0.01)
+            assert (want > 0).sum() > 20                              # the counters are reached
+    lit = TG.delayed_pulses(dec.assign(t=0.0, decay_dt=1000.0, tagged=True, t_tag=0.0), dep, rule)
+    assert 0.05 < lit.pulse.mean() < 1.0                         # sanity band only, not a validation
+
+
+def test_delayed_pulse_needs_the_threshold_and_the_tag():
+    rule = TG.TagRule(roles=("up",), threshold_mev=1.0, veto=None)
+    dec = pd.DataFrame({"t": [100.0, 200.0, 300.0, 400.0], "decay_dt": [2000.0, 500.0, 50.0, 800.0],
+                        "tagged": [True, True, False, True], "t_tag": [95.0, 190.0, np.nan, 399.0]})
+    dep = pd.DataFrame({"stop": [0, 0, 1, 2], "cid": [1, 2, 1, 1], "role": "up", "edep": [0.4, 1.5, 0.9, 5.0]})
+    out = TG.delayed_pulses(dec, dep, rule)
+    assert out.pulse.tolist() == [True, False, True, False]
+    np.testing.assert_allclose(out.pulse_edep, [1.5, 0.9, 5.0, 0.0])
+    assert out.pulse_delay_ns[0] == pytest.approx(100.0 + 2000.0 - 95.0)
+    assert out.pulse_delay_ns[1:].isna().all()                   # below threshold, untagged, no electron
