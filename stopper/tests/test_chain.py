@@ -352,3 +352,4 @@ def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
     assert rr.event.tolist() == r.event.tolist() and str(rr.golden.dtype) == "boolean"
     assert rc["calo_entrants"] == c["calo_entrants"] and rc["calo_unsupported"] == c["calo_unsupported"]
     assert rc["golden"] == 0 and rc["gun_golden"] == 0
+    assert rc["s5_entrants_moved"] == 0 and rc["s5_entrants_dropped"] == 0      # saved under the current S5 rule

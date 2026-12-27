@@ -336,7 +336,10 @@ def _abs(path):
 
 
 def cmd_golden_calo(a):
-    """S5 and G5 again on a golden run's saved entrants with another calorimeter library."""
+    """S5 and G5 again on a golden run's saved entrants with another calorimeter library (any library: W7's hash
+    guard applies to the golden run only). The saved entrants first go through S5's entry rule with this library's
+    geometry (calo_entry.reclassify), so a run saved before the inner edge ended at the VD planes is redone under
+    the current rule."""
     import pandas as pd
     env_dt = os.environ.get("HEPSIMK_DEVICE_FLOAT")
     if env_dt and env_dt != a.dtype:
@@ -355,15 +358,18 @@ def cmd_golden_calo(a):
     from . import calo_entry as CE
     from . import chain as CH
     ent = pd.read_parquet(a.entrants)
-    _, cc = _calo(a)
+    geo, cc = _calo(a, any_library=True)
+    saved = len(ent)
+    ent, moved = CE.reclassify(ent, geo, np.random.default_rng([int(a.seed), int(src["chunk"]), int(src["first"]), 6]))
     key = jax.random.fold_in(jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(int(a.seed)),
                                                                    int(src["chunk"])), int(src["first"])), 5)
     clusters, n = CE.clusters(ent, cc, key)                # no entrants: an empty frame, no cluster anywhere
     out, counts = CH.redo_calo(rows, clusters, src["window_ns"], src["gun_window_ns"])
     out.to_parquet(a.out)
     counts.update({f"calo_{k.removeprefix('calo_')}": int(v) for k, v in n.items()})
+    counts.update({f"s5_entrants_{k}": int(v) for k, v in moved.items()})
     summary = dict(golden_summary=_abs(a.golden_summary), rows=_abs(a.rows), entrants=_abs(a.entrants),
-                   entrant_rows=len(ent), decays=len(out), calo_library=_abs(a.calo_library), dtype=a.dtype,
+                   entrant_rows=saved, decays=len(out), calo_library=_abs(a.calo_library), dtype=a.dtype,
                    seed=a.seed, window_ns=src["window_ns"], gun_window_ns=src["gun_window_ns"], counts=counts,
                    wall_seconds=time.perf_counter() - t_start)
     with open(a.summary, "w") as fh:
@@ -371,14 +377,15 @@ def cmd_golden_calo(a):
     print(json.dumps(counts))
 
 
-def _calo(a):
+def _calo(a, any_library=False):
     if a.calo_library is None:
         return None, None
     from calofastsim.showers import entrants as EN
     from calofastsim.w7_arm import response
     from . import calo_entry as CE
     library, _ = EN.load(a.calo_library)
-    return CE.disk_geometry(library), CE.make_calo_chain(library, response(a.calo_inputs, a.dtype), dtype=a.dtype)
+    return CE.disk_geometry(library), CE.make_calo_chain(library, response(a.calo_inputs, a.dtype), dtype=a.dtype,
+                                                         any_library=any_library)
 
 
 def _interior(a, gdml, geom):

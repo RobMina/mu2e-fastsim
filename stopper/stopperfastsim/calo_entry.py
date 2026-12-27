@@ -182,6 +182,44 @@ def entrants_from_tracker(final, geo, rng, loss=None):
     return out[cols], missed
 
 
+def reclassify(ent, geo, rng, loss=None, eps_mm=1e-3):
+    """Saved S5 entrants (`entrants_from_tracker` columns, e.g. golden --save-entrants) under `geo`'s entry rule.
+
+    A saved entry that `geo` still allows (a front-face entry, or an inner-edge entry inside `inner_edge_range`) is
+    kept as it is. Any other (an inner-edge crossing outside that range, which S5 counted before the range ended at
+    the front and back VD planes) has no valid entry between its line's start and the saved point, so its first
+    entry under `geo` is the line's next one: S5 follows the straight line again from `eps_mm` before the saved
+    point, with the saved energy, time and the same `loss` over the extra path (`entrants_from_tracker`). Returns
+    (entrants, counts: kept, moved, dropped)."""
+    from calofastsim.showers import entrants as E
+    cols = KEY + ["stop", "pdg", "disk", "face", "time", "T_entry", "lx", "ly", "lz", "lpx", "lpy", "lpz"]
+    if not len(ent):
+        return ent, dict(kept=0, moved=0, dropped=0)
+    ent = ent.reset_index(drop=True)
+    k = np.searchsorted(geo.ids, ent["disk"].to_numpy())
+    if np.any(k >= len(geo.ids)) or np.any(geo.ids[np.minimum(k, len(geo.ids) - 1)] != ent["disk"].to_numpy()):
+        raise ValueError("saved entrants on a disk the library does not have")
+    lz = ent["lz"].to_numpy(float)
+    rng_lo, rng_hi = np.array([inner_edge_range(geo, j) for j in range(len(geo.ids))]).T
+    inner = ent["face"].to_numpy() == E.INNER
+    ok = ~inner | ((lz >= rng_lo[k]) & (lz <= rng_hi[k]))
+    redo = ent[~ok]
+    if not len(redo):
+        return ent[cols], dict(kept=len(ent), moved=0, dropped=0)
+    kr = k[~ok]
+    x = geo.origin[kr] + np.einsum("nij,nj->ni", geo.rot[kr], redo[["lx", "ly", "lz"]].to_numpy(float))
+    p = np.einsum("nij,nj->ni", geo.rot[kr], redo[["lpx", "lpy", "lpz"]].to_numpy(float))
+    u = p / np.linalg.norm(p, axis=1)[:, None]
+    final = redo[KEY + ["stop", "pdg"]].reset_index(drop=True)
+    final[["x", "y", "z"]] = x - u * eps_mm
+    final[["px", "py", "pz"]] = p
+    final["t"], final["status"] = redo["time"].to_numpy(float), 0
+    moved, _ = entrants_from_tracker(final, geo, rng, loss=loss)
+    out = pd.concat([ent[ok][cols], moved[cols]], ignore_index=True)
+    out = out.sort_values(KEY + ["stop", "time"], kind="stable").reset_index(drop=True)
+    return out, dict(kept=int(ok.sum()), moved=len(moved), dropped=int(len(redo) - len(moved)))
+
+
 def as_entrants(ent, event):
     """The dict of calofastsim.entrant_chain.entrants_batch from an entrant DataFrame and its batch-local events."""
     return {"event": np.asarray(event, np.int64), "pdg": ent.pdg.to_numpy(), "face": ent.face.to_numpy(),

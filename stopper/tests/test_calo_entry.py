@@ -263,3 +263,30 @@ def test_inner_edge_ends_at_the_back_virtual_detector():
                 (0.0, 0.0, 150.0, 30.0 * s, 0.0, 30.0 * 0.05, 0.0, 0)])    # crosses at z 167, behind the back plane
     ent, missed = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=lambda rng, m, p, L: 0.0 * L)
     assert ent.stop.tolist() == [0] and ent.face.tolist() == [E.INNER] and missed == 1
+
+
+def test_reclassify_saved_entrants_under_the_current_inner_edge_rule():
+    """Entrants saved before the inner edge ended at the front plane: an inner-edge entry still inside the range is
+    kept as saved; one upstream of the front plane moves to the line's next entry (here the front face) or, when the
+    line has none, is dropped."""
+    g = CE.disk_geometry(_library(), shift="nominal")
+    s = np.sqrt(1 - 0.05 ** 2)
+    rows = [(0, E.INNER, 0.0, (INNER_R, 0.0, 0.0), (20.0 * s, 0.0, 20.0 * 0.05)),        # inside the range: kept
+            (1, E.INNER, 5.0, (INNER_R, 0.0, -120.0), (18.0, 0.0, 24.0)),                  # 10 mm upstream: front
+            (2, E.INNER, 7.0, (INNER_R, 0.0, -133.0), (30.0 * s, 0.0, 30.0 * 0.05)),       # beyond the outer radius
+            (3, E.FRONT, 9.0, (500.0, 0.0, FRONT_LOCAL), (0.0, 0.0, 30.0))]                # front face: kept
+    ent = pd.DataFrame({"run": 1400, "subrun": 1, "event": [r[0] + 1 for r in rows], "stop": [r[0] for r in rows],
+                        "pdg": -11, "disk": 0, "face": [r[1] for r in rows], "time": [r[2] for r in rows]})
+    ent[["lx", "ly", "lz"]] = [r[3] for r in rows]
+    ent[["lpx", "lpy", "lpz"]] = [r[4] for r in rows]
+    ent["T_entry"] = np.hypot(np.linalg.norm(ent[["lpx", "lpy", "lpz"]].to_numpy(), axis=1), CE.ME) - CE.ME
+    out, n = CE.reclassify(ent, g, np.random.default_rng(0), loss=lambda rng, m, p, L: 0.0 * L)
+    assert n == dict(kept=2, moved=1, dropped=1) and out.stop.tolist() == [0, 1, 3]
+    pd.testing.assert_frame_equal(out[out.stop != 1].reset_index(drop=True), ent.iloc[[0, 3]][out.columns].reset_index(drop=True))
+    m = out[out.stop == 1].iloc[0]
+    assert m.face == E.FRONT and m.disk == 0
+    np.testing.assert_allclose([m.lx, m.ly, m.lz], [INNER_R + 7.5, 0.0, FRONT_LOCAL], atol=1e-2)
+    np.testing.assert_allclose([m.lpx, m.lpy, m.lpz], [18.0, 0.0, 24.0], rtol=1e-12)
+    assert m.T_entry == pytest.approx(ent.T_entry[1]) and m.time > 5.0
+    same, n0 = CE.reclassify(ent.iloc[[0, 3]], g, np.random.default_rng(0))
+    assert n0 == dict(kept=2, moved=0, dropped=0)
