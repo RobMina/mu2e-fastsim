@@ -19,6 +19,8 @@ epilog, and either set traces here unchanged.
 """
 from __future__ import annotations
 
+import math
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -33,6 +35,10 @@ from .exact import div as _dv, g as _g, m as _m
 F32, F64 = jnp.float32, jnp.float64
 
 
+MAXNCOMBO = 8                      # ComboHit::MaxNCombo
+SPILL_OFF = 0                      # EventWindowMarker::offspill
+
+
 def take_in(a, idx, axis=1):
     """jnp.take_along_axis for indices known to lie in [0, a.shape[axis]): no negative-index wrap and no out-of-bounds
     fill, so the gather lowers without the select / mask ops around it (on a CPU they cost as much as the gather).
@@ -45,7 +51,7 @@ def take_fields(arrs, idx):
     fields in place of one per field; {name: [E, *idx.shape[1:]]}, the same values as take_along_axis per field."""
     E = idx.shape[0]
     rest = idx.shape[1:]
-    flat = idx.reshape(E, -1, 1)
+    flat = idx.reshape(E, math.prod(rest), 1)
     groups = {}
     for k, v in arrs.items():
         groups.setdefault(jnp.asarray(v).dtype, []).append(k)
@@ -55,8 +61,7 @@ def take_fields(arrs, idx):
         for i, k in enumerate(ks):
             out[k] = g[..., i].reshape((E,) + rest)
     return out
-MAXNCOMBO = 8                      # ComboHit::MaxNCombo
-SPILL_OFF = 0                      # EventWindowMarker::offspill
+
 
 STRAW_FLAGS = {"TimeSelection": FLAG["timesel"], "EnergySelection": FLAG["energysel"],
                "RadiusSelection": FLAG["radsel"], "Dead": FLAG["dead"], "Noisy": FLAG["noisy"],
@@ -408,7 +413,7 @@ def _panel_hits(h, s):
     def rank_step(st):
         dd, rank = st
         k = hpos - dd
-        same = (own >= 0) & (k >= own) & (take_in(own, jnp.maximum(k, 0)) == own)       # 0 <= k < H
+        same = (own >= 0) & (k >= own) & (take_in(own, jnp.maximum(k, 0)) == own)       # max(k, 0) < H
         return dd + 1, rank + same.astype(rank.dtype)
 
     _, rank = jax.lax.while_loop(lambda st: st[0] <= span, rank_step, (jnp.ones((), span.dtype), jnp.zeros((E, H), jnp.int32)))

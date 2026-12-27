@@ -186,6 +186,9 @@ def test_take_in_and_take_fields_equal_take_along_axis(precision):
                     assert np.asarray(a).tobytes() == np.asarray(b).tobytes(), k
         hlo = jax.jit(hits.take_in).lower(arrs["a"], idx[:, :3]).as_text()
         assert "gather" in hlo and "select" not in hlo and "clamp" not in hlo
+        k3 = jnp.asarray(rng.integers(0, H, (E, H, K)), jnp.int32)          # the stacked [E, H x K, 1] path
+        hlo = jax.jit(hits.take_fields).lower({k: arrs[k] for k in ("a", "b")}, k3).as_text()
+        assert "gather" in hlo and "select" not in hlo and "clamp" not in hlo
     finally:
         jax.config.update("jax_enable_x64", x64)
 
