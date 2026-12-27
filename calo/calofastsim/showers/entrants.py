@@ -645,9 +645,14 @@ def main(argv=None):
     parser.add_argument("--name", default="unnamed")
     parser.add_argument("--skip-failed", action="store_true",
                         help="drop failed-transport events instead of raising (counted in the census)")
+    parser.add_argument("--energy-edges", type=float, nargs="+",
+                        help=f"total entry energy bin edges [MeV] (default {list(Binning().energy)}); "
+                             "the other bins stay the defaults")
     args = parser.parse_args(argv)
+    binning = Binning() if args.energy_edges is None else Binning(energy=tuple(args.energy_edges))
+    binning.arrays()                                   # bad edges fail before the exports are read
     entrants, css, geometry, census = read_many(args.exports, skip_failed=args.skip_failed)
-    library = build(entrants, css, geometry)
+    library = build(entrants, css, geometry, binning=binning)
     metadata = dict(name=args.name, exports=[str(p) for p in args.exports], census=census,
                     entrants=int(len(entrants["face"])), steps=int(len(css["entrant"])))
     save(args.out, library, metadata)
