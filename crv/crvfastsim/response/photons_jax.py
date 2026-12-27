@@ -41,7 +41,7 @@ _row = _lib.row_value
 _find_bin = _lib.find_bin
 
 
-PHOTON_FLOATS = (None, "float32")   # ChainConfig.photon_float: None = the device float
+PHOTON_FLOATS = photons.PHOTON_FLOATS   # ChainConfig.photon_float: None = the device float
 
 
 def photon_dtype(photon_float=None):
@@ -53,11 +53,10 @@ def photon_dtype(photon_float=None):
 
 def check_stride(photon_stride=1):
     """ChainConfig.photon_stride: a positive integer; above 1 it needs a scint-fibre-fastsim with the substep stride."""
-    if isinstance(photon_stride, bool) or int(photon_stride) != photon_stride or photon_stride < 1:
-        raise ValueError(f"photon_stride must be a positive integer, not {photon_stride!r}")
+    photon_stride = photons.photon_stride_value(photon_stride)
     if photon_stride != 1 and not hasattr(_lib, "kernel_substeps"):
         raise RuntimeError("photon_stride needs scint-fibre-fastsim with the arrivals_jax substep stride")
-    return int(photon_stride)
+    return photon_stride
 
 
 class DeviceTable(_lib.DeviceTable):

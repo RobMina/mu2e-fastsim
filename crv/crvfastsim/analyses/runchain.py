@@ -92,7 +92,7 @@ def _resolve(library, calib, deviation, gdml, jax, counters, run_config, window,
     if device_refit:
         cfg = dataclasses.replace(cfg, device_refit=True)
     if photon_float is not None:
-        from ..response.photons_jax import PHOTON_FLOATS
+        from ..response.photons import PHOTON_FLOATS
         if photon_float not in PHOTON_FLOATS:
             raise ValueError(f"runchain: photon_float must be one of {PHOTON_FLOATS}, not {photon_float!r}")
         if not jax or fused_response:
@@ -100,11 +100,14 @@ def _resolve(library, calib, deviation, gdml, jax, counters, run_config, window,
                              "(not --fused-response)")
         cfg = dataclasses.replace(cfg, photon_float=photon_float)
     if photon_stride not in (None, 1):
-        from ..response.photons_jax import check_stride
-        stride = check_stride(photon_stride)
+        from ..response.photons import photon_stride_value
+        stride = photon_stride_value(photon_stride)
         if not jax or fused_response:
             raise ValueError("runchain: photon_stride needs --jax and the two-stage or resident response "
                              "(not --fused-response)")
+        if stride != 1:   # the library check (imports JAX): only on the path that uses it
+            from ..response.photons_jax import check_stride
+            check_stride(stride)
         cfg = dataclasses.replace(cfg, photon_stride=stride)
     gdml_path = gdml or (rc.gdml_path() if rc.name != runconfig.DEFAULT else default_gdml())
     try:
