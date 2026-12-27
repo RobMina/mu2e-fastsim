@@ -10,6 +10,8 @@
             one charge ("gun"), then the electron through the stopper, tracker and calorimeter, the reconstruction and
             the golden selection (chain.py); one parquet row per decay and a JSON summary (counts, stage timings).
   geometry  print a stopper spec's size, layers, box count and masses.
+  epm-gun   the particle list and EventGenerator config of the e± calorimeter-library gun (epm_gun.py) at S5's
+            disk faces, from a library's geometry, plus a JSON summary (counts per species, disk and face).
 
 The stopper is a JSON spec (--spec; format in geometry.stack_from_spec). Its optional "gap_mm" is the distance from
 its downstream face to the first straw plane, and its optional "pose" gives the tilt and yaw; --gap, --tilt and --yaw
@@ -277,6 +279,7 @@ def cmd_tagged(a):
 
 def cmd_golden(a):
     import pandas as pd
+    from mu2efastsim.tables import KEY
     from trkfastsim import geometry as tg
     from . import chain as CH
     env_dt = os.environ.get("HEPSIMK_DEVICE_FLOAT")
@@ -284,6 +287,8 @@ def cmd_golden(a):
         raise SystemExit(f"--dtype {a.dtype} but HEPSIMK_DEVICE_FLOAT={env_dt}: run both stages in one dtype")
     if (a.calo_library is None) != (a.calo_inputs is None):
         raise SystemExit("give both --calo-library and --calo-inputs, or neither (no calo: golden is NA)")
+    if a.save_entrants and a.calo_library is None:
+        raise SystemExit("--save-entrants needs the calorimeter (--calo-library and --calo-inputs)")
     t_start = time.perf_counter()
     gdml = _gdml(a)
     geom = tg.from_gdml(gdml)
@@ -291,7 +296,8 @@ def cmd_golden(a):
     if e is None:
         raise SystemExit(f"no stack {a.name!r} in {a.plan}")
     stack, _ = stack_for(e["spec"], e["gap"], e["pose"], e["y"], e["x"], geom)
-    ch = CH.Chain(stack, geom, *_tracker_conditions(a), *_calo(a), interior=_interior(a, gdml, geom))
+    ch = CH.Chain(stack, geom, *_tracker_conditions(a), *_calo(a), interior=_interior(a, gdml, geom),
+                  keep_entrants=a.save_entrants is not None)
     t_setup = time.perf_counter() - t_start
     stops = pd.read_parquet(a.stops)
     rng = np.random.default_rng([int(a.seed), int(a.chunk), int(a.first), 13])      # jobs split by --first differ
@@ -300,10 +306,14 @@ def cmd_golden(a):
     key = jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(int(a.seed)), int(a.chunk)), int(a.first))
     rows, tot = CH.run_decays(ch, picks, rng, key, batch=a.batch)
     rows.to_parquet(a.out)
+    if a.save_entrants:
+        ent = tot.pop("entrants")
+        (ent if ent is not None else pd.DataFrame(columns=KEY)).to_parquet(a.save_entrants)
     summary = dict(name=a.name, mode=a.mode, charge=a.charge, decays=len(picks), first=a.first, chunk=a.chunk,
                    seed=a.seed, dtype=a.dtype, stops=os.path.abspath(a.stops), stops_rows=len(stops),
                    window_ns=list(ch.window), gun_window_ns=list(ch.gun_window), offset_ns=ch.offset,
                    interior=not a.no_interior, calo=a.calo_library is not None,
+                   calo_library=_abs(a.calo_library), entrants=_abs(a.save_entrants),
                    counts=tot["counts"], seconds=dict(tot["seconds"], setup=t_setup),
                    wall_seconds=time.perf_counter() - t_start)
     with open(a.summary, "w") as fh:
@@ -321,14 +331,66 @@ def _tracker_conditions(a):
             validate_drift(_drift_table(a.drift_source)))
 
 
-def _calo(a):
+def _abs(path):
+    return os.path.abspath(path) if path else None
+
+
+def cmd_golden_calo(a):
+    """S5 and G5 again on a golden run's saved entrants with another calorimeter library (any library: W7's hash
+    guard applies to the golden run only; the summary records the library's content hash). The library must place the
+    disks where the golden run's library did (calo_entry.check_same_geometry). The saved entrants first go through
+    S5's entry rule with this geometry (calo_entry.reclassify), so a run saved before the inner edge ended at the VD
+    planes is redone under the current rule."""
+    import pandas as pd
+    env_dt = os.environ.get("HEPSIMK_DEVICE_FLOAT")
+    if env_dt and env_dt != a.dtype:
+        raise SystemExit(f"--dtype {a.dtype} but HEPSIMK_DEVICE_FLOAT={env_dt}: run both stages in one dtype")
+    with open(a.golden_summary) as fh:
+        src = json.load(fh)
+    if src.get("dtype") != a.dtype:
+        raise SystemExit(f"the golden run was {src.get('dtype')}; redo its calorimeter in the same dtype")
+    if not src.get("calo") or src.get("entrants") != os.path.abspath(a.entrants):
+        raise SystemExit(f"{a.golden_summary} is not the golden run that saved {a.entrants} (--save-entrants)")
+    t_start = time.perf_counter()
+    rows = pd.read_parquet(a.rows)
+    if len(rows) != src.get("decays"):
+        raise SystemExit(f"{a.rows} has {len(rows)} rows, the golden run {src.get('decays')} decays")
+    import jax                                             # after the guards, which need no JAX
+    from . import calo_entry as CE
+    from . import chain as CH
+    ent = pd.read_parquet(a.entrants)
+    geo, cc = _calo(a, any_library=True)
+    if src.get("calo_library") and os.path.abspath(src["calo_library"]) != os.path.abspath(a.calo_library):
+        from calofastsim.showers import entrants as EN
+        CE.check_same_geometry(CE.disk_geometry(EN.load(src["calo_library"])[0]), geo)
+    saved = len(ent)
+    ent, moved = CE.reclassify(ent, geo, np.random.default_rng([int(a.seed), int(src["chunk"]), int(src["first"]), 6]))
+    key = jax.random.fold_in(jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(int(a.seed)),
+                                                                   int(src["chunk"])), int(src["first"])), 5)
+    clusters, n = CE.clusters(ent, cc, key)                # no entrants: an empty frame, no cluster anywhere
+    out, counts = CH.redo_calo(rows, clusters, src["window_ns"], src["gun_window_ns"])
+    out.to_parquet(a.out)
+    counts.update({f"calo_{k.removeprefix('calo_')}": int(v) for k, v in n.items()})
+    counts.update({f"s5_entrants_{k}": int(v) for k, v in moved.items()})
+    summary = dict(golden_summary=_abs(a.golden_summary), rows=_abs(a.rows), entrants=_abs(a.entrants),
+                   entrant_rows=saved, decays=len(out), calo_library=_abs(a.calo_library),
+                   calo_library_hash=cc.library_hash, dtype=a.dtype, seed=a.seed, window_ns=src["window_ns"],
+                   gun_window_ns=src["gun_window_ns"], counts=counts,
+                   wall_seconds=time.perf_counter() - t_start)
+    with open(a.summary, "w") as fh:
+        json.dump(summary, fh, indent=1, default=float)
+    print(json.dumps(counts))
+
+
+def _calo(a, any_library=False):
     if a.calo_library is None:
         return None, None
     from calofastsim.showers import entrants as EN
     from calofastsim.w7_arm import response
     from . import calo_entry as CE
     library, _ = EN.load(a.calo_library)
-    return CE.disk_geometry(library), CE.make_calo_chain(library, response(a.calo_inputs, a.dtype), dtype=a.dtype)
+    return CE.disk_geometry(library), CE.make_calo_chain(library, response(a.calo_inputs, a.dtype), dtype=a.dtype,
+                                                         any_library=any_library)
 
 
 def _interior(a, gdml, geom):
@@ -349,6 +411,25 @@ def cmd_geometry(a):
         print(f"  layer {j}: {l.material:15s} {l.thickness:7.3f} mm  {l.role}")
     dens = {m: materials.get(m).rho for m in set(mat)}
     print("  mass [kg]: " + ", ".join(f"{m} {v:.1f}" for m, v in s.material_mass_kg(dens).items()))
+
+
+def cmd_epm_gun(a):
+    from calofastsim.showers import entrants as EN
+    from . import calo_entry as CE
+    from . import epm_gun as EG
+    library, _ = EN.load(a.calo_library)
+    geo = CE.disk_geometry(library, shift="extracted")   # the frame of calo/fcl/epm_gun_library.fcl
+    g = EG.draw(geo, a.events, np.random.default_rng([int(a.seed), 11]), t_range=(a.t_min, a.t_max),
+                inner_fraction=a.inner_fraction, cos_min=a.cos_min, lead_mm=a.lead_mm)
+    EG.write_list(g, a.out_list, first_event=a.first_event)
+    with open(a.genconfig, "w") as fh:
+        fh.write(EG.genconfig(os.path.abspath(a.out_list)))
+    summary = dict(EG.summary(g), calo_library=os.path.abspath(a.calo_library), detector="extracted", seed=a.seed,
+                   first_event=a.first_event, list=os.path.abspath(a.out_list), lead_mm=a.lead_mm,
+                   disk_origin=geo.origin.tolist())
+    with open(a.summary, "w") as fh:
+        json.dump(summary, fh, indent=1)
+    print(json.dumps({k: v for k, v in summary.items() if k != "disk_origin"}))
 
 
 def main(argv=None):
@@ -420,14 +501,42 @@ def main(argv=None):
                    help="calo chain dtype; must match HEPSIMK_DEVICE_FLOAT when set")
     o.add_argument("--no-interior", action="store_true", help="leave the tracker supports out of S3b")
     o.add_argument("--gdml")
+    o.add_argument("--save-entrants", help="also write each decay's calorimeter entrants (parquet), for golden-calo")
     o.add_argument("--out", required=True, help="one row per decay (parquet)")
     o.add_argument("--summary", required=True, help="JSON summary")
     o.set_defaults(fn=cmd_golden)
+    r = sub.add_parser("golden-calo", help="S5 and G5 again on a golden run's saved entrants (another library)")
+    r.add_argument("--rows", required=True, help="the golden run's rows (parquet)")
+    r.add_argument("--entrants", required=True, help="the golden run's --save-entrants (parquet)")
+    r.add_argument("--golden-summary", required=True, help="the golden run's JSON summary (windows, chunk, dtype)")
+    r.add_argument("--calo-library", required=True, help="per-entrant library (npz)")
+    r.add_argument("--calo-inputs", required=True, help="calorimeter conditions folder (w7_arm.response)")
+    r.add_argument("--dtype", choices=("float64", "float32"), default="float64",
+                   help="calo chain dtype; must match the golden run and HEPSIMK_DEVICE_FLOAT when set")
+    r.add_argument("--seed", type=int, default=1)
+    r.add_argument("--out", required=True, help="the rows with G5 and the calo columns redone (parquet)")
+    r.add_argument("--summary", required=True, help="JSON summary")
+    r.set_defaults(fn=cmd_golden_calo)
     g = sub.add_parser("geometry", help="print a stopper spec")
     g.add_argument("--spec", required=True, help="stopper spec (JSON)")
     g.add_argument("--tilt", type=float, default=None, help="deg (default: the spec's pose, else 90 = upright)")
     g.add_argument("--yaw", type=float, default=None, help="deg (default: the spec's pose, else 0)")
     g.set_defaults(fn=cmd_geometry)
+    e = sub.add_parser("epm-gun", help="particle list for the e± calorimeter-library gun at S5's disk faces")
+    e.add_argument("--calo-library", required=True, help="a per-entrant library (npz) whose geometry places the disks")
+    e.add_argument("--events", type=int, required=True, help="particles, one per event")
+    e.add_argument("--seed", type=int, required=True)
+    e.add_argument("--first-event", type=int, default=1, help="EventID of the first line")
+    e.add_argument("--t-min", type=float, default=5.0, help="MeV")
+    e.add_argument("--t-max", type=float, default=60.0, help="MeV")
+    e.add_argument("--inner-fraction", type=float, default=0.3, help="share entering the inner edge")
+    e.add_argument("--cos-min", type=float, default=0.2, help="lowest face cosine")
+    e.add_argument("--lead-mm", type=float, default=20.0, help="start this far before the face")
+    e.add_argument("--out-list", required=True, help="G4beamline-format particle list")
+    e.add_argument("--genconfig", required=True,
+                   help="EventGenerator inputfile (SimpleConfig text; names the list by its absolute path)")
+    e.add_argument("--summary", required=True, help="JSON summary")
+    e.set_defaults(fn=cmd_epm_gun)
     a = ap.parse_args(argv)
     a.fn(a)
 
