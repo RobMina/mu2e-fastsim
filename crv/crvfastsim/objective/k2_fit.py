@@ -334,7 +334,7 @@ class Forward:
                                      speed_ratio=np.asarray(fwd.base.speed_ratio, np.float64) * np.exp(ls))
         self.fwd = fwd
         self._fns = None
-        # the row structure (substep counts, table keys) per chunk of bars: a dict shared by the forwards of one fit
+        # the row structure (substep counts, table keys) per chunk of chords: a dict shared by the forwards of one fit
         # keeps the first reference's for every later one, so the forward is smooth in the reference (a substep
         # count or table key that changes between references moved one line's q by 0.05 for any e_z step)
         self.structure = structure
@@ -407,7 +407,8 @@ class Forward:
                 real &= inside
                 if not real.any():
                     continue
-                skey = (s, b.tobytes())
+                # the chunk's chords (line inputs, bars, which are inside) name its structure; the geometry does not
+                skey = (s, b.tobytes(), np.asarray(p[idx]).tobytes(), np.asarray(d[idx]).tobytes(), inside.tobytes())
                 ca = None if self.structure is None else self.structure.get(skey)
                 if ca is None:
                     steps = K._steps_of_chords(geom, b, np.where(inside[:, None], loc, _dummy_chord(loc)),

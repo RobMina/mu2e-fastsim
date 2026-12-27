@@ -522,5 +522,106 @@ def mtrace():
         say(f"evaluate totals {st['t']}")
         pstats.Stats(prof).sort_stats("cumulative").print_stats(30)
 
+
+def exactlen3():
+    """The exact-length geometry test at three move sizes: max |q_lin - q| by row class; scaling ~ move: first-order
+    error, ~ move^2: nonlinearity."""
+    from test_expected_mode import _config, _geometry as _ex_geometry, _table
+    from test_k2_forecast import _lines as _ex_lines
+    from test_k2_fit import _smooth_pmap
+    from crvfastsim.response import sipm
+    geom, cfg, L = _ex_geometry(6), _config(), _table()
+    pmap = _smooth_pmap()
+    lines = _ex_lines(geom, 12, seed=21, slope=0.6)
+    p, d, t0 = K.lines_to_mu2e(lines, 0.0)
+    mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.0, strip_points=3, reach_mm=0.0)
+    nodes, jobs = M.plan(p, d, geom, mg, NOM.margin_mm)
+    pj, dj, tj = M._job_points(p, d, t0, nodes, jobs)
+    idx = np.random.default_rng(0).permutation(len(pj))[:96]
+    for name, sizes in (("EX.az", (0.25, 0.1, 0.04)), ("e_z", (2e-3, 8e-4, 3.2e-4))):
+      for share in (True, False):
+        structure = {} if share else None
+        fw0 = F.Forward(geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, F.Reference(), structure=structure)
+        r0 = fw0.jobs(pj[idx], dj[idx], tj[idx], jobs["bar"][idx], along=jobs["along"][idx], chunk_steps=128,
+                      exact_length=True)
+        for size in sizes:
+            theta = np.zeros(F.G)
+            theta[F.GI[name]] = size
+            fw = F.Forward(geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, F.Reference(theta),
+                           structure=structure)
+            r1 = fw.jobs(pj[idx], dj[idx], tj[idx], jobs["bar"][idx], along=jobs["along"][idx], chunk_steps=128,
+                         exact_length=True)
+            k0, k1 = r0["job"] * 4 * geom.nbars + r0["channel"], r1["job"] * 4 * geom.nbars + r1["channel"]
+            common, i0, i1 = np.intersect1d(k0, k1, return_indices=True)
+            mod = K.body_of_bar(geom)[r0["channel"][i0] // 4]
+            dgeo = F.row_geometry(theta, mod)
+            w0 = r0["w"][i0]
+            w1 = w0 + np.einsum("nk,nk->n", r0["aw"][i0], dgeo)
+            f0, _ = F.clip_fraction(w0, r0["r"][i0], r0["hw"][i0])
+            f1, _ = F.clip_fraction(w1, r0["r"][i0], r0["hw"][i0])
+            ok = (f0 > 0.05) & (f1 > 0.05) & (r0["r"][i0] >= F.R_MIN_MM)
+            clip = r0["kq"][i0] * (np.log(f1) - np.log(f0))
+            a0, a1 = (F.chord_span(w, r0["r"][i0], r0["hw"][i0], r0["sd"][i0])[:2] for w in (w0, w1))
+            ds = np.stack([a1[0] - a0[0], a1[1] - a0[1]], 1)
+            lin = np.einsum("nk,nk->n", r0["Dq"][i0][:, :F.NGR], dgeo)
+            q_lin = r0["q"][i0] + lin + clip + np.sum(r0["bq"][i0] * ds, 1)
+            e = np.abs(q_lin - r1["q"][i1])
+            dq = np.abs(r1["q"][i1] - r0["q"][i0])
+            un = ok & (f0 >= 1) & (f1 >= 1)
+            cl = ok & ~un
+            say(f"{name} {size:g} share={share}: rows {len(i0)} (lost {len(k0) - len(i0)}, new {len(k1) - len(i1)}); "
+                f"unclipped {un.sum()} max err {e[un].max() if un.any() else 0:.3g} (max |dq| {dq[un].max() if un.any() else 0:.3g}); "
+                f"clipped {cl.sum()} max err {e[cl].max() if cl.any() else 0:.3g} (max |dq| {dq[cl].max() if cl.any() else 0:.3g})")
+            for j in np.argsort(-np.where(ok, e, 0))[:4]:
+                say(f"    row {j}: err {e[j]:.3g} dq {r1['q'][i1][j] - r0['q'][i0][j]:.4g} lin {lin[j]:.4g} clip {clip[j]:.4g} "
+                    f"slide {np.sum(r0['bq'][i0][j] * ds[j]):.4g} f0 {f0[j]:.4g} f1 {f1[j]:.4g} r {r0['r'][i0][j]:.3g} "
+                    f"w {w0[j]:.4g} hw {r0['hw'][i0][j]:.4g} ch {r0['channel'][i0][j]} job {r0['job'][i0][j]}")
+
+
+def fjac2():
+    """fjac with one shared row structure and the exact-length prediction (clip fraction + clipped-end slide), as the
+    fit's predictors use them."""
+    import test_k2_fit as TF
+    from test_expected_mode import _config, _geometry, _table
+    from crvfastsim.response import sipm
+    from test_k2_forecast import _lines
+    geom, cfg, L = _geometry(8), _config(), _table()
+    pmap = TF._smooth_pmap()
+    lines = _lines(geom, 200, seed=41)
+    th0 = np.zeros(F.G)
+    th0[F.GI["EX.az"]], th0[F.GI["EX.wy"]] = 0.15, 0.2
+    args = (lines, geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM)
+    structure = {}
+    kw = dict(detector_z0_mm=0.0, chunk_steps=64, log=lambda *_: None, structure=structure)
+    l0 = F.linearize(*args, F.Reference(th0), **kw)
+    for name, dl in (("e_z", 0.02), ("e_z", 0.005), ("e_z", 0.00125), ("e_x", 0.02), ("EX.wy", 0.05),
+                     ("EX.az", 0.05), ("EX0.dwidth", 0.05)):
+        th = th0.copy()
+        th[F.GI[name]] += dl
+        l1 = F.linearize(*args, F.Reference(th), **kw)
+        k, i0, i1 = np.intersect1d(l0.key, l1.key, return_indices=True)
+        mod = l0.module[i0]
+        dgeo = F.row_geometry(th - th0, mod)
+        Dq = F.as_local(l0.Dq[i0], mod)
+        ex = {kk: np.asarray(l0.exact[kk])[i0] for kk in F.EXACT_KEYS}
+        aw = F.as_local(ex["aw"], mod, 0)
+        w0, w1 = ex["w"], ex["w"] + np.einsum("nk,nk->n", aw, dgeo)
+        f0, _ = F.clip_fraction(w0, ex["r"], ex["hw"])
+        f1, _ = F.clip_fraction(w1, ex["r"], ex["hw"])
+        a0, a1 = (F.chord_span(w, ex["r"], ex["hw"], ex["sd"])[:2] for w in (w0, w1))
+        lin = np.einsum("nk,nk->n", Dq[:, :F.NGR], dgeo)
+        clip = ex["kq"] * (np.log(f1) - np.log(f0))
+        slide = ex["bq"][:, 0] * (a1[0] - a0[0]) + ex["bq"][:, 1] * (a1[1] - a0[1])
+        pq = lin + clip + slide
+        aq = l1.q[i1] - l0.q[i0]
+        r = aq - pq
+        sq = float(np.dot(aq, pq) / max(np.dot(pq, pq), 1e-300))
+        say(f"{name} +{dl}: rows {len(k)} (lost {len(l0.key) - len(k)}, new {len(l1.key) - len(k)}); rms actual "
+            f"{np.sqrt(np.mean(aq**2)):.4g} pred {np.sqrt(np.mean(pq**2)):.4g} slope {sq:.4g} rms resid "
+            f"{np.sqrt(np.mean(r**2)):.4g} max {np.max(np.abs(r)):.4g}; clipped rows {np.sum((f0 < 1) | (f1 < 1))}")
+        for m in np.argsort(-np.abs(r))[:4]:
+            say(f"     row {k[m]}: dq {aq[m]:.4g} lin {lin[m]:.4g} clip {clip[m]:.4g} slide {slide[m]:.4g} f0 "
+                f"{f0[m]:.4g} f1 {f1[m]:.4g} r {ex['r'][m]:.3g} w {w0[m]:.4g} hw {ex['hw'][m]:.4g}")
+
 if __name__ == "__main__":
     globals()[sys.argv[1]]()
