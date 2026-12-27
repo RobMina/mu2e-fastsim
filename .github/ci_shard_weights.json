@@ -274,6 +274,7 @@
   "tests/test_trigger_device_tz.py": 20
  },
  "crv@slow": {
+  "tests/test_align_sampled.py": 250,
   "tests/test_capacity.py": 50,
   "tests/test_chain_reco_contract.py": 50,
   "tests/test_coinc_attachment_jax.py": 12,
