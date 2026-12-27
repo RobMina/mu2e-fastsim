@@ -211,6 +211,21 @@ def test_detection_information_matches_quadrature(tau):
     np.testing.assert_allclose(I, I_q, atol=1e-6 * np.abs(I_q).max(), rtol=1e-5)
 
 
+@pytest.mark.parametrize("tau", [0.2, -0.15])
+def test_detection_information_of_unlit_rows_is_small(tau):
+    """Rows far below the threshold (the moved chord leaves the bar: P(seen) rounds to zero) at a moved threshold:
+    their information is finite and negligible (``k2_fit.PS_MIN``)."""
+    lthr0 = np.log(NOM.threshold_pe)
+    d = np.array([3.0, 6.0, 8.0, 12.0, 20.0, 40.0])                    # log PE below the threshold
+    n = len(d)
+    pr = dict(mu_q=lthr0 - d, mu_t=np.full(n, 12.0), lsq=np.full(n, np.log(0.45)), lst=np.full(n, np.log(1.6)),
+              walk=np.full(n, 0.7), lthr=np.full(n, lthr0 + tau))
+    I = F.detection_information(pr, NOM.log_pe_ref, np.full(n, 2.0), np.full(n, 22.0), np.full(n, lthr0))
+    assert np.all(np.isfinite(I))
+    assert np.abs(I[1:]).max() < 1e-6                                 # P(seen) < 1e-20 there
+    assert np.abs(I[0]).max() < 0.1
+
+
 def _fit(prob, layout, nom=NOM, dtype="float64", **kw):
     x0 = F.start_vector(layout, nom)
     return F.fit_problem_rows(_relinearize(prob), layout, x0, nom, dtype=dtype, prior=_geometry_prior(),

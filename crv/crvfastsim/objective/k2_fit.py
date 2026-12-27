@@ -800,6 +800,9 @@ def _scatter(gl, prob, layout, rows):
     return out
 
 
+PS_MIN = 1e-9                         # P(seen) below which a row's selected part is left out of its information
+
+
 def detection_information(pr, log_pe_ref, lo, hi, lthr0):
     """Expected information [n, 6, 6] of the detection-outcome row likelihood (module docstring) in the predictors of
     ``censored_information``, at the effective threshold ``pr["lthr"]`` = thr0 + tau.
@@ -836,11 +839,17 @@ def detection_information(pr, log_pe_ref, lo, hi, lthr0):
     I0 = censored_information(CrossingPrediction(*sub), Selection(np.asarray(lthr0, np.float64)[moved], lo_, hi_))
     pm0, g0 = parts(np.asarray(lthr0, np.float64)[moved])
     pm1, g1 = parts(lthr[moved])
-    ps0, ps1 = np.maximum(1 - pm0, tiny), np.maximum(1 - pm1, tiny)
+    ps0r, ps1r = 1 - pm0, 1 - pm1
+    # a row (nearly) never seen: 1 - P(miss) has lost its digits, so g / P(seen) is noise (up to 1e284 where it rounds
+    # to zero). The selected part of a row with P(seen) below PS_MIN at thr0 or thr is left out (below PS_MIN of the
+    # row); where only thr0's is below it, the Bernoulli's g g^T / P(seen) at thr stays
+    lit = (ps0r >= PS_MIN) & (ps1r >= PS_MIN)
+    ps0, ps1 = np.where(lit, ps0r, 1.0), np.where(lit, ps1r, 1.0)
+    bern = np.where(~lit & (ps1r >= PS_MIN), 1.0 / np.where(lit, 1.0, np.maximum(ps1r, PS_MIN)), 0.0)
     seen0 = I0[:, :5, :5] - g0[:, :, None] * g0[:, None, :] / pm0[:, None, None]
-    c = g1 / ps1[:, None] - g0 / ps0[:, None]
-    r = (ps1 / ps0)[:, None, None]
-    I5 = (g1[:, :, None] * g1[:, None, :] / pm1[:, None, None]
+    c = np.where(lit[:, None], g1 / ps1[:, None] - g0 / ps0[:, None], 0.0)
+    r = np.where(lit, ps1 / ps0, 0.0)[:, None, None]
+    I5 = (g1[:, :, None] * g1[:, None, :] * (1 / pm1 + bern)[:, None, None]
           + r * (seen0 + g0[:, :, None] * c[:, None, :] + c[:, :, None] * g0[:, None, :]
                  + ps0[:, None, None] * c[:, :, None] * c[:, None, :]))
     I[moved, :5, :5] = 0.5 * (I5 + np.swapaxes(I5, 1, 2))
