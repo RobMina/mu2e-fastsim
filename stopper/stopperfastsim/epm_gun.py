@@ -13,7 +13,14 @@ disk (half each) at S5's own faces (`calo_entry.disk_geometry`, so the gun and S
   envelope's inner radius, outward cosine uniform over [`cos_min`, 1], the rest of the direction at a uniform
   angle between the tangent and the disk axis.
 Each particle starts `lead_mm` before its face along the reversed direction (that far upstream of the front plane,
-or about that far inside the inner radius), at time 0, so its first disk entry is the drawn one.
+or that far inside the inner radius), at time 0, so its first disk entry is the drawn one. Going back along an
+inner-edge direction also moves the start sideways by lead_mm * tan(angle); `draw` refuses a `lead_mm` and `cos_min`
+whose starts could then reach the inner radius (lead_mm / cos_min**2 >= 2 * inner radius), which would put them in
+the disk before the drawn entry. A front-face start near the outer radius with an inward direction lies up to
+lead_mm * tan(angle) outside it, where Offline places the FEB crates; the export's first-entrant check measures that.
+
+Positions are in the extracted frame (W11's detector, `calo_entry.disk_geometry` with shift "extracted"), the frame
+of the transport FCL (calo/fcl/epm_gun_library.fcl, geom_common_extracted).
 
 `write_list` gives the G4beamline-format list (x y z px py pz t PDGid EventID TrackID ParentID Weight, Mu2e frame,
 mm, MeV/c, ns) that `genconfig` points EventGenerator at, with g4beamlineOrigin (0, 0, 0) and one particle per event.
@@ -34,10 +41,19 @@ def draw(geo, n, rng, *, t_range=(5.0, 60.0), inner_fraction=0.3, cos_min=0.2, l
     momentum (N,3, MeV/c)."""
     from calofastsim.showers import entrants as E
     lo, hi = (float(v) for v in t_range)
-    if not (0 < lo < hi) or not (0 <= inner_fraction <= 1) or not (0 <= cos_min < 1) or lead_mm < 0 \
-            or not (0 <= positron_fraction <= 1):
-        raise ValueError("need 0 < t_min < t_max, fractions in [0, 1], 0 <= cos_min < 1 and lead_mm >= 0")
     n = int(n)
+    if n < 1 or not (0 < lo < hi) or not (0 <= inner_fraction <= 1) or not (0 < cos_min < 1) or lead_mm < 0 \
+            or not (0 <= positron_fraction <= 1):
+        raise ValueError("need n >= 1, 0 < t_min < t_max, fractions in [0, 1], 0 < cos_min < 1 and lead_mm >= 0")
+    edge = np.array([CE.inner_edge_range(geo, j) for j in range(len(geo.ids))])
+    if inner_fraction > 0:
+        if np.any(edge[:, 0] >= edge[:, 1]):
+            raise ValueError(f"empty inner-edge range {edge.tolist()}: the library's depth bins end before the front plane")
+        # an inner-edge start lies at radius sqrt((R - L)**2 + (L tan(angle) cos(psi))**2), below R for every
+        # direction iff L / cos_min**2 < 2 R
+        if lead_mm / cos_min ** 2 >= 2 * float(np.min(geo.inner)):
+            raise ValueError(f"lead_mm / cos_min**2 = {lead_mm / cos_min ** 2:.0f} mm >= twice the inner radius "
+                             f"({2 * float(np.min(geo.inner)):.0f} mm): inner-edge starts could lie in the disk")
     pdg = np.where(rng.random(n) < positron_fraction, -11, 11)
     k = rng.integers(0, len(geo.ids), n)
     face = np.where(rng.random(n) < inner_fraction, E.INNER, E.FRONT)
@@ -49,7 +65,6 @@ def draw(geo, n, rng, *, t_range=(5.0, 60.0), inner_fraction=0.3, cos_min=0.2, l
     inner, outer = geo.inner[k], geo.outer[k]
     front = face == E.FRONT
     r = np.where(front, np.sqrt(rng.uniform(inner ** 2, outer ** 2)), inner)
-    edge = np.array([CE.inner_edge_range(geo, j) for j in range(len(geo.ids))])
     z = np.where(front, geo.front[k], rng.uniform(edge[k, 0], edge[k, 1]))
     radial = np.column_stack([np.cos(phi), np.sin(phi), np.zeros(n)])
     tangent = np.column_stack([-np.sin(phi), np.cos(phi), np.zeros(n)])
@@ -83,6 +98,7 @@ def genconfig(list_path):
     frame and throws if a start is outside the G4 world."""
     return "\n".join([
         "// e+- calorimeter-library gun (stopperfastsim.epm_gun): one particle per event from a G4beamline list",
+        "// positions in the extracted frame: pair with geom_common_extracted (calo/fcl/epm_gun_library.fcl)",
         "bool fromG4BLFile.do = true;",
         f'string fromG4BLFile.filename = "{list_path}";',
         "double fromG4BLFile.mean = -1;",

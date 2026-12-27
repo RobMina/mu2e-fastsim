@@ -22,7 +22,7 @@ def _draw(n=4000, seed=3, **kw):
 
 def test_mixture_ranges_and_entries():
     geo, g = _draw()
-    n = len(g["pdg"])
+    assert len(g["pdg"]) == 4000
     assert set(np.unique(g["pdg"])) == {11, -11} and abs((g["pdg"] == -11).mean() - 0.5) < 0.03
     assert set(np.unique(g["disk"])) == {0, 1} and abs((g["disk"] == 1).mean() - 0.5) < 0.03
     assert abs((g["face"] == E.INNER).mean() - 0.3) < 0.03
@@ -41,18 +41,46 @@ def test_mixture_ranges_and_entries():
     start = g["start"] - geo.origin[np.searchsorted(geo.ids, g["disk"])]
     np.testing.assert_allclose(start[front, 2], FRONT_LOCAL - 20.0)
     assert np.all(np.hypot(start[~front, 0], start[~front, 1]) < INNER_R)
-    assert n == 4000
+
+
+def test_inner_edge_starts_stay_in_the_hole_at_the_limit():
+    """Just inside the refusal bound (lead / cos_min**2 < 2 R) every inner-edge start is still inside the inner
+    radius, so no particle crosses disk material before its drawn entry."""
+    lead = 0.99 * 2 * INNER_R * 0.2 ** 2
+    geo, g = _draw(n=20000, seed=8, inner_fraction=1.0, lead_mm=lead)
+    start = g["start"] - geo.origin[np.searchsorted(geo.ids, g["disk"])]
+    r = np.hypot(start[:, 0], start[:, 1])
+    assert r.max() < INNER_R and r.max() > 0.95 * INNER_R      # the sideways shift does reach toward the wall
+
+
+def test_gun_respects_the_back_virtual_detector():
+    """With back VDs in the library the inner-edge depths stop at the back plane, and S5 still finds every drawn
+    entry."""
+    lib = _library()
+    lib["geometry_vd_id"] = np.append(lib["geometry_vd_id"], [74, 76])
+    lib["geometry_vd_position_z"] = np.append(lib["geometry_vd_position_z"], [-FRONT_LOCAL, DZ - FRONT_LOCAL])
+    geo = CE.disk_geometry(lib)
+    g = EG.draw(geo, 3000, np.random.default_rng(9), inner_fraction=1.0)
+    lz = g["local_entry"][:, 2]
+    assert lz.min() >= FRONT_LOCAL and lz.max() <= -FRONT_LOCAL and lz.max() > 0.9 * -FRONT_LOCAL
+    ent, missed = _s5(g, geo)
+    assert missed == 0 and np.all(ent.face == E.INNER)
+    np.testing.assert_allclose(ent[["lx", "ly", "lz"]].to_numpy(), g["local_entry"], atol=1e-6)
+
+
+def _s5(g, geo):
+    f = pd.DataFrame(g["start"], columns=["x", "y", "z"])
+    f[["px", "py", "pz"]] = g["momentum"]
+    f["t"], f["status"], f["run"], f["subrun"] = 0.0, 0, 1, 1
+    f["event"], f["stop"], f["pdg"] = np.arange(1, len(f) + 1), np.arange(len(f)), g["pdg"]
+    return CE.entrants_from_tracker(f, geo, np.random.default_rng(0), loss=lambda rng, m, p, L: 0.0 * L)
 
 
 def test_every_particle_first_enters_its_drawn_face_under_s5():
     """S5's own first-entry rule, from each start, finds the drawn disk, face and entry point: the gun fills the
     library cells that S5's entrants query."""
     geo, g = _draw(n=2000, seed=5)
-    f = pd.DataFrame(g["start"], columns=["x", "y", "z"])
-    f[["px", "py", "pz"]] = g["momentum"]
-    f["t"], f["status"], f["run"], f["subrun"] = 0.0, 0, 1, 1
-    f["event"], f["stop"], f["pdg"] = np.arange(1, len(f) + 1), np.arange(len(f)), g["pdg"]
-    ent, missed = CE.entrants_from_tracker(f, geo, np.random.default_rng(0), loss=lambda rng, m, p, L: 0.0 * L)
+    ent, missed = _s5(g, geo)
     assert missed == 0 and len(ent) == len(f)
     np.testing.assert_array_equal(ent.disk, g["disk"])
     np.testing.assert_array_equal(ent.face, g["face"])
@@ -74,6 +102,7 @@ def test_list_and_genconfig(tmp_path):
     assert [r[9:] for r in rows] == [["1", "0", "1"]] * 5
     cfg = EG.genconfig("/abs/gun.txt")
     cfg.encode("ascii")                                  # SimpleConfig and fhicl reject non-ASCII bytes
+    assert "geom_common_extracted" in cfg                # the frame the positions are in
     for line in ("bool fromG4BLFile.do = true;", 'string fromG4BLFile.filename = "/abs/gun.txt";',
                  "double fromG4BLFile.mean = -1;", "bool fromG4BLFile.targetFrame = false;",
                  "vector<double> fromG4BLFile.g4beamlineOrigin = { 0., 0., 0. };"):
@@ -82,10 +111,21 @@ def test_list_and_genconfig(tmp_path):
 
 def test_bad_arguments():
     geo = CE.disk_geometry(_library())
-    for kw in (dict(t_range=(0.0, 60.0)), dict(t_range=(60.0, 5.0)), dict(inner_fraction=1.5), dict(cos_min=1.0),
-               dict(lead_mm=-1.0), dict(positron_fraction=-0.1)):
+    for n, kw in ((10, dict(t_range=(0.0, 60.0))), (10, dict(t_range=(60.0, 5.0))), (10, dict(inner_fraction=1.5)),
+                  (10, dict(cos_min=1.0)), (10, dict(cos_min=0.0)), (10, dict(lead_mm=-1.0)),
+                  (10, dict(positron_fraction=-0.1)), (0, {})):
         with pytest.raises(ValueError):
+            EG.draw(geo, n, np.random.default_rng(0), **kw)
+    # inner-edge starts that could reach the disk: lead / cos_min**2 >= 2 R (toy R 340 mm)
+    for kw in (dict(cos_min=0.15), dict(lead_mm=30.0)):
+        with pytest.raises(ValueError, match="inside|could lie in the disk"):
             EG.draw(geo, 10, np.random.default_rng(0), **kw)
+    EG.draw(geo, 10, np.random.default_rng(0), cos_min=0.15, inner_fraction=0.0)       # front face only: allowed
+    # an inner-edge range that is empty (depth bins ending before the front plane)
+    lib = _library()
+    lib["bins_inner_depth"] = np.array([-300.0, -200.0, -150.0])
+    with pytest.raises(ValueError, match="empty inner-edge range"):
+        EG.draw(CE.disk_geometry(lib), 10, np.random.default_rng(0))
 
 
 def test_cli(tmp_path, monkeypatch):

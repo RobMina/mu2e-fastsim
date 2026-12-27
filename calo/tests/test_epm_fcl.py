@@ -25,6 +25,10 @@ def test_export_reads_the_transport():
     for label in {m for m, _, _ in tags}:
         assert label in ("g4run", "CaloShowerStepMaker", "FindMCPrimary")
     assert "FindMCPrimary" in run and "CaloMC.StepSim" in run and 'inputMode : "primary"' in dump
+    # the dumper's primary mode needs FindMCPrimary's SimParticles to be the product it reads as transportParticles
+    sim = re.search(r'FindMCPrimary\b[^}]*SimParticles\s*:\s*"(\w+)"', run).group(1)
+    transport = re.search(r'transportParticles\s*:\s*"(\w+):', dump).group(1)
+    assert sim == transport == "g4run"
     for key in ("GeometryService.inputFile", "GeometryService.bFieldFile"):
         values = [re.search(re.escape(key) + r'\s*:\s*"([^"]+)"', t).group(1) for t in (run, dump)]
         assert values[0] == values[1], key

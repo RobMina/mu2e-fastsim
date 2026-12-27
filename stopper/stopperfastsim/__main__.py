@@ -358,13 +358,13 @@ def cmd_epm_gun(a):
     from . import calo_entry as CE
     from . import epm_gun as EG
     library, _ = EN.load(a.calo_library)
-    geo = CE.disk_geometry(library, shift=a.detector)
+    geo = CE.disk_geometry(library, shift="extracted")   # the frame of calo/fcl/epm_gun_library.fcl
     g = EG.draw(geo, a.events, np.random.default_rng([int(a.seed), 11]), t_range=(a.t_min, a.t_max),
                 inner_fraction=a.inner_fraction, cos_min=a.cos_min, lead_mm=a.lead_mm)
     EG.write_list(g, a.out_list, first_event=a.first_event)
     with open(a.genconfig, "w") as fh:
         fh.write(EG.genconfig(os.path.abspath(a.out_list)))
-    summary = dict(EG.summary(g), calo_library=os.path.abspath(a.calo_library), detector=a.detector, seed=a.seed,
+    summary = dict(EG.summary(g), calo_library=os.path.abspath(a.calo_library), detector="extracted", seed=a.seed,
                    first_event=a.first_event, list=os.path.abspath(a.out_list), lead_mm=a.lead_mm,
                    disk_origin=geo.origin.tolist())
     with open(a.summary, "w") as fh:
@@ -451,8 +451,6 @@ def main(argv=None):
     g.set_defaults(fn=cmd_geometry)
     e = sub.add_parser("epm-gun", help="particle list for the e± calorimeter-library gun at S5's disk faces")
     e.add_argument("--calo-library", required=True, help="a per-entrant library (npz) whose geometry places the disks")
-    e.add_argument("--detector", choices=("extracted", "nominal"), default="extracted",
-                   help="where the disks go (calo_entry.disk_geometry; W11: extracted)")
     e.add_argument("--events", type=int, required=True, help="particles, one per event")
     e.add_argument("--seed", type=int, required=True)
     e.add_argument("--first-event", type=int, default=1, help="EventID of the first line")
@@ -462,7 +460,8 @@ def main(argv=None):
     e.add_argument("--cos-min", type=float, default=0.2, help="lowest face cosine")
     e.add_argument("--lead-mm", type=float, default=20.0, help="start this far before the face")
     e.add_argument("--out-list", required=True, help="G4beamline-format particle list")
-    e.add_argument("--genconfig", required=True, help="EventGenerator inputfile (SimpleConfig text)")
+    e.add_argument("--genconfig", required=True,
+                   help="EventGenerator inputfile (SimpleConfig text; names the list by its absolute path)")
     e.add_argument("--summary", required=True, help="JSON summary")
     e.set_defaults(fn=cmd_epm_gun)
     a = ap.parse_args(argv)
