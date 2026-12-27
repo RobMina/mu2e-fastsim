@@ -587,6 +587,58 @@ def test_helix_solve3_matches_a_pivoted_solve_and_keeps_the_fit_free_of_solver_c
     assert not walk(jax.make_jaxpr(lambda h, m: helix._circle(h, m, s))(hit, jnp.ones(8, bool)).jaxpr, set()) & solver
 
 
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_helix_mtm_matches_the_matmuls_and_leaves_no_dot_in_the_circle_fit(precision):
+    """helix._mtm (the circle fits' normal equations as reductions): L^T R and L^T r of the matmuls it replaces to the
+    rounding of a sum (the products are the same, the summation order differs), with zero-weight rows, under jit and
+    vmap; the circle fit (_circle: algebraic fit and Gauss-Newton steps) traces to no dot_general."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import helix
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        ft = jnp.float64 if precision == "float64" else jnp.float32
+        eps = float(np.finfo(np.float64 if precision == "float64" else np.float32).eps)
+        rng = np.random.default_rng(13)
+        B, H = 16, 72
+        dx, dy = rng.uniform(-600, 600, (B, H)), rng.uniform(-600, 600, (B, H))
+        rr = np.hypot(dx, dy)
+        wt = np.where(rng.random((B, H)) < 0.4, 0.0, rng.uniform(1e-4, 1e-2, (B, H)))
+        r = rng.normal(0, 2, (B, H))
+        J = [jnp.asarray(-dx / rr, ft), jnp.asarray(-dy / rr, ft), -jnp.ones((B, H), ft)]
+        wtj, rj = jnp.asarray(wt, ft), jnp.asarray(r, ft)
+
+        def ours(j0, j1, j2, w, rv):
+            return helix._mtm([j0 * w, j1 * w, j2 * w], [j0, j1, j2], rv)
+
+        def mm(j0, j1, j2, w, rv):
+            Jm = jnp.stack([j0, j1, j2], -1)
+            JtW = Jm.T * w
+            return JtW @ Jm, JtW @ rv
+
+        M, v = (np.asarray(a) for a in jax.jit(jax.vmap(ours))(*J, wtj, rj))
+        Mr, vr = (np.asarray(a) for a in jax.jit(jax.vmap(mm))(*J, wtj, rj))
+        assert M.dtype == np.dtype(ft) and M.shape == (B, 3, 3) and v.shape == (B, 3)
+        Jn = np.stack([np.asarray(a, np.float64) for a in J], -1)                    # [B, H, 3]
+        wn, rn = np.asarray(wtj, np.float64), np.asarray(rj, np.float64)
+        # rounding bound of a sum of H products: H eps sum |terms| (each side), against a float64 reference
+        bM = 4 * H * eps * np.einsum("bha,bh,bhc->bac", np.abs(Jn), wn, np.abs(Jn)) + 1e-300
+        bv = 4 * H * eps * np.einsum("bha,bh,bh->ba", np.abs(Jn), wn, np.abs(rn)) + 1e-300
+        ref_M = np.einsum("bha,bh,bhc->bac", Jn, wn, Jn)
+        ref_v = np.einsum("bha,bh,bh->ba", Jn, wn, rn)
+        assert np.all(np.abs(M - ref_M) <= bM) and np.all(np.abs(Mr - ref_M) <= bM)
+        assert np.all(np.abs(v - ref_v) <= bv) and np.all(np.abs(vr - ref_v) <= bv)
+        hit = {k: jnp.asarray(rng.uniform(-500, 500, 24), ft) for k in ("x", "y")}
+        hit.update({k: jnp.ones(24, ft) for k in ("udx", "uvar", "vvar")}, udy=jnp.zeros(24, ft),
+                   uface=jnp.arange(24), nsh=jnp.ones(24, int))
+        s = {"maxrpull": 5.0, "maxdr": 100.0}
+        hlo = jax.jit(lambda h, m: helix._circle(h, m, s)).lower(hit, jnp.ones(24, bool)).as_text()
+        assert "dot_general" not in hlo
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+
+
 F32_SCRIPT = r'''
 import sys, numpy as np
 sys.path.insert(0, sys.argv[1])

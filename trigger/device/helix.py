@@ -422,12 +422,22 @@ def _solve3(m, r):
     return jnp.stack([x0, x1, x2])
 
 
+def _mtm(L, R, r):
+    """The 3 x 3 product M[i, j] = sum_h L[i][h] R[j][h] and v[i] = sum_h L[i][h] r[h] (L, R: three [H] columns each;
+    L^T R and L^T r of the [H, 3] matrices) as nine plus three reductions: the same products as the matmuls, summed
+    in another order. On a CPU the vmapped [3, H] x [H, 3] dot_generals of the helix fit cost more than the
+    reductions, which fuse into one pass over the hits."""
+    M = jnp.stack([jnp.stack([jnp.sum(a * b) for b in R]) for a in L])
+    return M, jnp.stack([jnp.sum(a * r) for a in L])
+
+
 def _circle_lsq(x, y, w):
     """Weighted algebraic circle fit x^2+y^2 = 2a x + 2b y + c."""
-    A = jnp.stack([2 * x, 2 * y, jnp.ones_like(x)], -1) * jnp.sqrt(w)[:, None]
-    b = (x * x + y * y) * jnp.sqrt(w)
-    ata = A.T @ A + 1e-9 * jnp.eye(3)
-    sol = _solve3(ata, A.T @ b)
+    sw = jnp.sqrt(w)
+    A = [2 * x * sw, 2 * y * sw, jnp.ones_like(x) * sw]                # the columns of A (rows scaled by sqrt(w))
+    b = (x * x + y * y) * sw
+    ata, atb = _mtm(A, A, b)                                           # A^T A, A^T b
+    sol = _solve3(ata + 1e-9 * jnp.eye(3), atb)
     a, bb, c = sol
     return a, bb, jnp.sqrt(jnp.maximum(c + a * a + bb * bb, 1.0))
 
@@ -474,10 +484,10 @@ def _circle(hit, m0, s):
         dx, dy = x - cx, y - cy
         rr = jnp.sqrt(dx * dx + dy * dy)
         r = rr - R
-        J = jnp.stack([-dx / rr, -dy / rr, -jnp.ones_like(rr)], -1)
+        J = [-dx / rr, -dy / rr, -jnp.ones_like(rr)]                   # the columns of the Jacobian
         wt = jnp.where(sel, 1.0 / rres ** 2, 0.0)
-        JtW = J.T * wt
-        step = _solve3(JtW @ J + 1e-6 * jnp.eye(3), -(JtW @ r))
+        jtwj, jtwr = _mtm([j * wt for j in J], J, r)                   # (J^T W) J, (J^T W) r
+        step = _solve3(jtwj + 1e-6 * jnp.eye(3), -jtwr)
         good = jnp.sum(sel) >= 3
         new = (cx + step[0], cy + step[1], R + step[2])
         return tuple(jnp.where(good, n, o) for n, o in zip(new, (cx, cy, R))), None
