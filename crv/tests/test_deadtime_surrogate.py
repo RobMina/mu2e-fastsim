@@ -16,35 +16,49 @@ DELAY = 40.0
 SECTOR, MODULE, LAYER = (np.repeat(np.arange(n), r) for n, r in ((2, 16), (4, 8), (16, 2)))
 MODULE, LAYER = MODULE % 2, LAYER % 4
 K = np.array([3, 4])
+TYPES = np.array([5, 7])                  # one sector type per sector (numbered 0, 1 in the Units)
 
 
 def _units():
-    return S.Units(SECTOR, MODULE, LAYER, K)
+    return S.Units(SECTOR, MODULE, LAYER, K, TYPES)
 
 
-def _sample(n, seed, tracks=3, noise=6, aligned=False, span=(250, 1300), window=None, busy=None):
+def _sample(n, seed, tracks=3, noise=6, aligned=False, span=(250, 1300), window=None, busy=None, per_sector=None,
+            busy_sector=None):
     """Steps of n microbunches: per microbunch `tracks` tracks (a deposit in each layer of one unit at one time; a
     tuple: the count drawn from it per microbunch) and `noise` single-layer deposits; the exact coincidences: one per
     track, DELAY after it (reco frame). aligned: the tracks' deposits inside one 25 ns bin (none straddles a bin
     edge). span: the tracks' times; window: only tracks inside it make a coincidence (a readout window). busy: in a
     microbunch with at least this many tracks each track makes two more coincidences, 10 and 20 ns after its first
-    (a response that depends on the activity around a cell, not on its own deposits)."""
+    (a response that depends on the activity around a cell, not on its own deposits). per_sector: instead of
+    `tracks`, each sector's track count drawn from it; busy_sector: a track whose own sector holds at least this many
+    tracks makes the two more coincidences (a burst in one sector of a microbunch)."""
     rng = np.random.default_rng(seed)
     ev, bar, t0, ed, cev, cbar, ct, unit_t = [], [], [], [], [], [], [], []
     timing = SimpleNamespace(mc_pbtime=rng.uniform(0, 100, n), reco_pbtime=rng.uniform(0, 10, n))
     for e in range(n):
-        nt = int(rng.choice(tracks)) if np.ndim(tracks) else tracks
-        for _ in range(nt):
-            s, m = rng.integers(0, 2), rng.integers(0, 2)
+        if per_sector is not None:
+            secs = [s for s in (0, 1) for _ in range(int(rng.choice(per_sector)))]
+            nt = len(secs)
+        else:
+            secs, nt = None, (int(rng.choice(tracks)) if np.ndim(tracks) else tracks)
+        trk = []
+        for i in range(nt):
+            s = rng.integers(0, 2) if secs is None else secs[i]
+            m = rng.integers(0, 2)
             t = 25.0 * rng.integers(10, 52) + 10.0 if aligned else rng.uniform(*span)
             bars = ((s * 2 + m) * 4 + np.arange(4)) * 2 + rng.integers(0, 2)
             ev += [e] * 4
             bar += list(bars)
             t0 += list(t + rng.uniform(0, 2, 4) - timing.mc_pbtime[e])
             ed += list(rng.uniform(2, 6, 4))
+            trk.append((int(s), t, bars))
+        in_sector = np.bincount(np.asarray([x[0] for x in trk], np.int64), minlength=2)
+        for s, t, bars in trk:
             if window is not None and not window[0] <= t <= window[1]:
                 continue
-            for extra in ((0.0, 10.0, 20.0) if busy is not None and nt >= busy else (0.0,)):
+            hot = (busy is not None and nt >= busy) or (busy_sector is not None and in_sector[s] >= busy_sector)
+            for extra in ((0.0, 10.0, 20.0) if hot else (0.0,)):
                 cev.append(e)
                 cbar.append(bars[0])
                 ct.append(t + DELAY + extra - timing.reco_pbtime[e])
@@ -68,6 +82,10 @@ def test_units():
     assert u.n == 4 and u.n_layers == 4
     np.testing.assert_array_equal(u.unit, np.repeat(np.arange(4), 8))
     np.testing.assert_array_equal(u.k, [3, 3, 4, 4])
+    np.testing.assert_array_equal(u.atype, [0, 0, 1, 1])
+    assert u.n_atypes == 2
+    plain = S.Units(SECTOR, MODULE, LAYER, K)             # without sector types: one activity group
+    assert plain.n_atypes == 1 and not plain.atype.any()
 
 
 def test_library_learns_the_delay_and_reproduces_the_coincidences():
@@ -241,6 +259,71 @@ def test_activity_class_restores_the_per_microbunch_spread():
     assert n_out["plain"].std() < 0.7 * n_ref.std()
     assert abs(n_out["classes"].std() / n_ref.std() - 1) < 0.1
     assert abs(n_out["classes"].sum() / n_ref.sum() - 1) < 0.08
+
+
+def test_sector_type_activity_counts_the_own_sector_type():
+    units = _units()
+    cur = np.zeros((2, 20), np.int64)
+    cur[0, [2, 5, 6, 12]] = [1, 2, 4, 1]
+    cur[1, 0] = 3
+    st = S.SurrogateConfig(activity_scope="sector_type")
+    _, act_t = S._context(cur, np.array([0, 0]), st, np.array([0, 2]), units)    # one microbunch; types 0 and 1
+    np.testing.assert_array_equal(act_t, [4, 1])
+    _, act_b = S._context(cur, np.array([0, 0]), S.SurrogateConfig())
+    np.testing.assert_array_equal(act_b, [5, 5])
+    with pytest.raises(ValueError, match="pairs' units"):
+        S._context(cur, np.array([0, 0]), st)
+    with pytest.raises(ValueError, match="activity_scope"):
+        S._agroup(S.SurrogateConfig(activity_scope="unit"), units)
+    edges = S.SurrogateConfig(activity_scope="sector_type", activity_edges=((3.0,), (2.0,)))
+    assert S._nact(edges) == 2
+    _, ac = S._classes(np.zeros(2, np.int64), act_t, edges, np.array([0, 1]))
+    assert list(ac) == [1, 0]
+    with pytest.raises(ValueError, match="group"):
+        S._classes(np.zeros(2, np.int64), act_t, edges)
+
+
+def test_sector_type_activity_follows_a_burst_in_one_sector():
+    """Each sector holds 4 or 8 tracks; a track makes three coincidences when its own sector holds 8, one otherwise.
+    The whole-microbunch activity cannot tell which sector is busy when only one is (its classes split the totals
+    8 / 12 / 16 at their best), so the per-sector counts vary too little; counted per sector type (one sector per
+    type here, edges between 4 and 8 onset cells) the spread and the mean come back."""
+    units = _units()
+    base = dict(delay_ns=DELAY, min_group=2)
+    cfgs = {"bunch": S.SurrogateConfig(**base, activity_edges=(10.0, 14.0)),
+            "sector_type": S.SurrogateConfig(**base, activity_scope="sector_type", activity_edges=((4.5,), (4.5,)))}
+    sample = dict(per_sector=(4, 8), busy_sector=8, aligned=True, noise=0)
+    lib = {}
+    for name, cfg in cfgs.items():
+        col = S.Collector(units, cfg)
+        for seed in range(4):
+            col.add(*_sample(60, seed, **sample))
+        lib[name] = col.build()
+    assert S._config(lib["sector_type"]["config"]).activity_edges == ((4.5,), (4.5,))
+    n = 300
+    steps, timing, coinc = _sample(n, 41, **sample)
+
+    def per_sector(tab):
+        sec = SECTOR[np.asarray(tab["bar"], np.int64)]
+        return np.stack([np.bincount(np.asarray(tab["ev"])[sec == s], minlength=n) for s in (0, 1)], 1).astype(float)
+    ref = per_sector(coinc)
+    out = {k: per_sector(S.apply(steps, timing, v, units, np.random.default_rng(5))) for k, v in lib.items()}
+    ratio = {k: v.std(0) / ref.std(0) for k, v in out.items()}
+    assert np.all(np.abs(ratio["sector_type"] - 1) < 0.1), ratio
+    assert np.abs(ratio["bunch"] - 1).max() > 2 * np.abs(ratio["sector_type"] - 1).max(), ratio
+    assert abs(out["sector_type"].sum() / ref.sum() - 1) < 0.08
+
+
+def test_library_refuses_other_activity_groups():
+    units = _units()
+    col = S.Collector(units, S.SurrogateConfig(delay_ns=DELAY, activity_quantiles=(0.5,), activity_scope="sector_type"))
+    col.add(*_sample(20, 0))
+    lib = col.build()
+    edges = S._config(lib["config"]).activity_edges        # quantiles per sector type, kept as a tuple per type
+    assert len(edges) == units.n_atypes == 2 and all(isinstance(e, tuple) and len(e) == 1 for e in edges)
+    S.apply(*_sample(5, 1)[:2], lib, units, np.random.default_rng(0))
+    with pytest.raises(ValueError, match="activity_groups"):
+        S.apply(*_sample(5, 1)[:2], lib, S.Units(SECTOR, MODULE, LAYER, K), np.random.default_rng(0))
 
 
 def test_min_group_falls_back_to_a_coarser_key():
