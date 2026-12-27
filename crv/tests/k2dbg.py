@@ -328,6 +328,16 @@ def fclose2():
     say("forward closure passes")
 
 
+def unit2():
+    import test_k2_fit as TF
+    for dt in ("float64", "float32"):
+        TF.test_seen_row_far_below_threshold_is_bounded(dt)
+    for tau in (0.2, -0.15):
+        TF.test_detection_information_of_unlit_rows_is_small(tau)
+        TF.test_detection_information_matches_quadrature(tau)
+    say("unit ok")
+
+
 def louis():
     geom = T._geometry()
     lines = T._lines(14, seed=5)

@@ -349,9 +349,9 @@ def test_forward_exact_length_predicts_a_geometry_move():
     idx = np.random.default_rng(0).permutation(len(pj))[:96]
     theta = np.zeros(F.G)
     theta[F.GI["EX.az"]] = 0.25
-    out = []
+    out, structure = [], {}                   # one row structure for both references, as in a fit
     for ref in (F.Reference(), F.Reference(theta)):
-        fw = F.Forward(geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, ref)
+        fw = F.Forward(geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, ref, structure=structure)
         out.append(fw.jobs(pj[idx], dj[idx], tj[idx], jobs["bar"][idx], along=jobs["along"][idx], chunk_steps=128,
                            exact_length=True))
     r0, r1 = out
