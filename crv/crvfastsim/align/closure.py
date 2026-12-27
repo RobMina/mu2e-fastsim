@@ -55,7 +55,10 @@ class FitSpec:
     ``threshold_pe``: {sector: threshold in PE} for every sector; ``threshold_width``: the threshold's turn-on width
     in log charge (> 0 when a threshold floats); ``coincidence``: {sector: k} (empty: no selection term);
     ``prior_sigma``: line-offset prior (mm, mm, mrad, mrad; null for none); ``window``: the time gate (ns) around the
-    expected slot time after re-centring each line on its pulses within ``recentre`` ns (null: no re-centring)."""
+    expected slot time after re-centring each line on its pulses within ``recentre`` ns (null: no re-centring);
+    ``sipm``: the SiPM model of the response, "frozen" (the linear response times the full model's per-slot factor
+    at nominal, ``ChordResponse.freeze_sipm``; the default), "linear" (no factor) or "full" (the recovery scan:
+    exact, but its gradients cost ~50 MB per slot)."""
     align: list
     yield_sectors: list = field(default_factory=list)
     threshold_sectors: list = field(default_factory=list)
@@ -78,6 +81,7 @@ class FitSpec:
     dtype: str = "float64"
     value_noise: float = None
     p_mu: float = 3000.0
+    sipm: str = "frozen"
 
     @classmethod
     def from_json(cls, path_or_dict):
@@ -214,7 +218,12 @@ def build(spec, L, lines, pulses, inputs, *, dtype=None, observed_selection=True
         beta, dedx = _beta_dedx(n, spec.p_mu)
         resp = AE.ChordResponse(L, pl, inputs.cfg, inputs.scfg, inputs.tables, inputs.pmap,
                                 t0=sub.get("t0", np.zeros(n)), beta=sub.get("beta", beta), dedx=sub.get("dedx", dedx),
-                                dtype=dtype, interpolation=spec.interpolation, nsub=spec.nsub)
+                                dtype=dtype, interpolation=spec.interpolation, nsub=spec.nsub,
+                                sipm="full" if spec.sipm == "full" else "linear")
+        if spec.sipm == "frozen":
+            resp.freeze_sipm(B.AlignParams.zeros(L), inputs.params0)
+        elif spec.sipm not in ("full", "linear"):
+            raise ValueError(f"sipm must be 'frozen', 'linear' or 'full', not {spec.sipm!r}")
         t_exp = resp(B.AlignParams.zeros(L), inputs.params0)["time"]
         obs = PT.observe(resp, sub["event"], pulses, t_exp, spec.window, recentre=spec.recentre)
         if attempt == 0 and spec.coincidence and observed_selection:

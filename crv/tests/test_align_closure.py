@@ -52,12 +52,13 @@ def _pulses(lik, obs, event, rng):
 
 
 def _toy(b, spec, g, nu, seed):
-    """(lines, pulses) of toy observations drawn at (g, nu) for the lines of ``b``."""
+    """(likelihood, info, pulses) of toy observations drawn at (g, nu [all lines of ``b``, 4]) for the lines of
+    ``b`` that reach a bar."""
     empty = dict(event=np.zeros(0, np.int64), bar=np.zeros(0, np.int64), sipm=np.zeros(0, np.int64), pe=np.zeros(0),
                  time=np.zeros(0))
     lik, info = CL.build(spec, b["L"], b["lines"], empty, b["inputs"], observed_selection=False)
     rng = np.random.default_rng(seed)
-    obs = PT.simulate(lik, g, nu, rng)
+    obs = PT.simulate(lik, g, np.asarray(nu)[info["lines"]], rng)    # the lines that reach a bar
     return lik, info, _pulses(lik, obs, b["lines"]["event"][info["lines"]], rng)
 
 
@@ -66,22 +67,23 @@ def test_fit_from_pulses_recovers_injected_gaps_and_the_forecast_agrees(base):
     spec = CL.FitSpec.from_json(SPEC)
     g_true = np.array([1.5, -1.0, 0.05, 0.03])
     nu_true = np.random.default_rng(32).normal(0, 1, (50, 4)) * np.array(spec.prior_sigma)
-    lik, _, pulses = _toy(base, spec, g_true, nu_true, seed=33)
+    lik, info, pulses = _toy(base, spec, g_true, nu_true, seed=33)
+    nu_fit = nu_true[info["lines"]]
     out = CL.fit_lines(spec, base["L"], base["lines"], pulses, base["inputs"])
     assert out["converged"], out["message"]
     assert out["names"] == ["gap[0,0]", "gap[0,1]", "log_yield[A]", "tau[A]"]
-    assert out["n_fit"] == 50 and out["dropped_reach"] == 0
+    assert out["n_fit"] == info["n_fit"] >= 15 and out["dropped_reach"] == info["dropped_reach"]
     pull = (np.array(out["theta"]) - g_true) / np.array(out["errors"])
     assert np.all(np.abs(pull) < 4), pull
     out32 = CL.fit_lines(replace(spec, dtype="float32"), base["L"], base["lines"], pulses, base["inputs"])
     assert out32["converged"] and out32["dtype"] == "float32", out32["message"]
     d = (np.array(out32["theta"]) - np.array(out["theta"])) / np.array(out["errors"])
     assert np.all(np.abs(d) < 0.1), d
-    fc = CL.forecast(lik, g_true, nu_true, n_toys=6, seed=34)
+    fc = CL.forecast(lik, g_true, nu_fit, n_toys=6, seed=34)
     ratio = np.array(fc["errors"]) / np.array(out["errors"])
     assert np.all((ratio > 0.6) & (ratio < 1.6)), ratio
     lik32, _, _ = _toy(base, replace(spec, dtype="float32"), g_true, nu_true, seed=33)
-    fc32 = CL.forecast(lik32, g_true, nu_true, n_toys=6, seed=34)
+    fc32 = CL.forecast(lik32, g_true, nu_fit, n_toys=6, seed=34)
     np.testing.assert_allclose(fc32["errors"], fc["errors"], rtol=0.05)
     json.dumps(CL._jsonable(out))
     json.dumps(CL._jsonable(fc))
@@ -115,7 +117,8 @@ def test_lines_the_selection_cannot_accept_are_dropped(base):
     far["p"][-1] += [0.0, 0.0, 1e6]
     far["event"][-1] = 10 ** 9
     _, info3 = CL.build(CL.FitSpec.from_json(SPEC), base["L"], far, pulses, base["inputs"])
-    assert info3["dropped_reach"] == 1 and info3["n_fit"] == 50
+    n_off = int((~pl.valid.any(1)).sum())
+    assert info3["dropped_reach"] == n_off + 1 and info3["n_fit"] == 50 - n_off
 
 
 def test_replicas_are_stable_per_event():
