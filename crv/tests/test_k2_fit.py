@@ -226,6 +226,25 @@ def test_detection_information_of_unlit_rows_is_small(tau):
     assert np.abs(I[0]).max() < 0.1
 
 
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_seen_row_far_below_threshold_is_bounded(dtype):
+    """A seen pulse on a row the moved chord leaves unlit (P(seen) rounds to zero at thr0 and thr): its NLL stays the
+    plain density (it once gained log(tiny) = -708 there, which the marginal fit followed to thresholds of -5)."""
+    from types import SimpleNamespace
+    lthr0 = np.log(NOM.threshold_pe)
+    n = 3
+    pr = dict(mu_q=np.array([-130.0, -40.0, lthr0 + 1.0]), mu_t=np.full(n, 80.0), lsq=np.full(n, np.log(15.8)),
+              lst=np.full(n, np.log(1.9)), walk=np.full(n, 0.7), lthr=np.full(n, lthr0 - 0.8))
+    pr["lsq"][2] = np.log(0.4)
+    rows = SimpleNamespace(seen=np.ones(n, bool), logq=np.full(n, 4.5), tobs=np.full(n, 79.0), lthr0=np.full(n, lthr0),
+                           lo=np.full(n, 70.0), hi=np.full(n, 90.0))
+    v, g = F.row_nll(rows, pr, NOM, dtype)
+    assert np.all(np.isfinite(v)) and np.all(np.isfinite(g))
+    z = (4.5 - pr["mu_q"]) / np.exp(pr["lsq"])
+    plain = 0.5 * z ** 2 + pr["lsq"] + pr["lst"]                       # the density alone, up to constants
+    assert np.all(v[:2] > plain[:2])
+
+
 def _fit(prob, layout, nom=NOM, dtype="float64", **kw):
     x0 = F.start_vector(layout, nom)
     return F.fit_problem_rows(_relinearize(prob), layout, x0, nom, dtype=dtype, prior=_geometry_prior(),

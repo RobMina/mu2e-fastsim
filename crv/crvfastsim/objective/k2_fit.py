@@ -311,7 +311,7 @@ class Forward:
     ratios) and the per-job chord evaluation: :meth:`jobs` gives (q, t) per (job, SiPM) slot with their derivatives in
     the geometry, the module's log attenuation and log speed, and optionally an along-bar line offset."""
 
-    def __init__(self, geom, cfg, scfg, tables, pmap, nom, ref, *, dtype="float64", pad=True):
+    def __init__(self, geom, cfg, scfg, tables, pmap, nom, ref, *, dtype="float64", pad=True, structure=None):
         from ..design.optics import dedx_polystyrene
         from ..response.photons import particle_props
         if nom.cosmic_bias_offsets:
@@ -334,6 +334,10 @@ class Forward:
                                      speed_ratio=np.asarray(fwd.base.speed_ratio, np.float64) * np.exp(ls))
         self.fwd = fwd
         self._fns = None
+        # the row structure (substep counts, table keys) per chunk of bars: a dict shared by the forwards of one fit
+        # keeps the first reference's for every later one, so the forward is smooth in the reference (a substep
+        # count or table key that changes between references moved one line's q by 0.05 for any e_z step)
+        self.structure = structure
 
     def _functions(self):
         if self._fns is None:
@@ -403,9 +407,14 @@ class Forward:
                 real &= inside
                 if not real.any():
                     continue
-                steps = K._steps_of_chords(geom, b, np.where(inside[:, None], loc, _dummy_chord(loc)), self.nom.p_mu,
-                                           self.dedx)
-                ca = self.fwd.chunk_arrays(steps, np.full(len(b), K.MUON_PDG), np.arange(len(b)))
+                skey = (s, b.tobytes())
+                ca = None if self.structure is None else self.structure.get(skey)
+                if ca is None:
+                    steps = K._steps_of_chords(geom, b, np.where(inside[:, None], loc, _dummy_chord(loc)),
+                                               self.nom.p_mu, self.dedx)
+                    ca = self.fwd.chunk_arrays(steps, np.full(len(b), K.MUON_PDG), np.arange(len(b)))
+                    if self.structure is not None:
+                        self.structure[skey] = ca
                 val, jac = self.fwd.evaluate(ca, loc, group=group or s)
                 slot_step = np.empty(len(ca["slots"]), np.int64)
                 for k in ca["keys"]:
@@ -476,14 +485,15 @@ EXACT_KEYS = ("w", "r", "hw", "aw", "kq", "sd", "bq", "bt")
 
 
 def linearize(lines, geom, cfg, scfg, tables, pmap, nom, ref, *, detector_z0_mm, dtype="float64", chunk_steps=1024,
-              sectors=K.TOP_SECTORS, pad=True, exact_length=True, log=print):
+              sectors=K.TOP_SECTORS, pad=True, exact_length=True, structure=None, log=print):
     """:class:`Linearization` of every exact-chord row of ``lines`` at reference ``ref`` (the forecast's crossings:
     both broad faces inside the edge margin at the nominal geometry). ``exact_length``: carry the exact clipped
     length, so a chord that a geometry move (the reference's, or the fit's away from it) takes to a face is clipped
-    exactly, not through the clipped chord's derivatives (singular there)."""
+    exactly, not through the clipped chord's derivatives (singular there). ``structure``: see :class:`Forward` (one
+    dict for every reference of a fit)."""
     p, d, t0 = K.lines_to_mu2e(lines, detector_z0_mm)
     il, bar = K.crossings(p, d, geom, nom.margin_mm, sectors)
-    fw = Forward(geom, cfg, scfg, tables, pmap, nom, ref, dtype=dtype, pad=pad)
+    fw = Forward(geom, cfg, scfg, tables, pmap, nom, ref, dtype=dtype, pad=pad, structure=structure)
     r = fw.jobs(p[il], d[il], t0[il], bar, chunk_steps=chunk_steps, log=log, exact_length=exact_length)
     nch = 4 * geom.nbars
     line = il[r["job"]]
@@ -727,6 +737,9 @@ def predictors(prob, layout, x, nom=None, jacobian=False, rows=slice(None)):
 _ROW_FNS = {}
 
 
+PS_MIN = 1e-9                         # P(seen) below which a row's selected part is left out (row_nll, information)
+
+
 def _row_fn(dtype):
     """Jitted per-row (nll [n], d nll / d (mu_q, mu_t, lsq, lst, walk, lthr) [n, 6]) in ``dtype``."""
     if dtype in _ROW_FNS:
@@ -738,10 +751,13 @@ def _row_fn(dtype):
     def nll(mq, mt, lsq, lst, walk, lthr, ref, lthr0, lo, hi, seen, logq, t):
         pred = CrossingPrediction(mq, mt, lsq, lst, walk, ref)
         base = censored_nll(pred, Selection(lthr, lo, hi), seen, logq, t)
-        tiny = jnp.finfo(mq.dtype).tiny
+        # P(seen) = 1 - P(miss) has no digits left below the floor (it rounds to 0 on a row the moved chord leaves
+        # unlit, and log(tiny) = -708 then rewarded a seen pulse there without bound): both are floored alike, so a
+        # row below it keeps the plain density (as in detection_information)
+        floor = max(PS_MIN, 64 * float(jnp.finfo(mq.dtype).eps))
         ps = p_selected(pred, Selection(lthr, lo, hi))
         ps0 = p_selected(pred, Selection(lthr0, lo, hi))
-        return jnp.where(seen, base - jnp.log(jnp.maximum(ps, tiny)) + jnp.log(jnp.maximum(ps0, tiny)), base)
+        return jnp.where(seen, base - jnp.log(jnp.maximum(ps, floor)) + jnp.log(jnp.maximum(ps0, floor)), base)
 
     def value_grad(preds, rest):
         val, vjp = jax.vjp(lambda *a: nll(*a, *rest), *preds)
@@ -812,9 +828,6 @@ def _scatter(gl, prob, layout, rows):
     out[P:P + layout.nc] += np.bincount(ci, gl[:, NL - 2], layout.nc)
     out[P + layout.nc:] += np.bincount(ci, gl[:, NL - 1], layout.nc)
     return out
-
-
-PS_MIN = 1e-9                         # P(seen) below which a row's selected part is left out of its information
 
 
 def detection_information(pr, log_pe_ref, lo, hi, lthr0):
@@ -1248,18 +1261,20 @@ def _layout(lin, use=None):
 
 
 def fit(lines, obs, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, theta0=None, prior=None,
-        dtype="float64", chunk_steps=1024, t1_null=1, max_outer=6, tol_sigma=0.05, log=print):
-    """Fit observations ``obs`` (:func:`observations`) of ``lines`` from the nominal start (geometry ``theta0``)."""
+        dtype="float64", chunk_steps=1024, t1_null=1, max_outer=6, tol_sigma=0.05, structure=None, log=print):
+    """Fit observations ``obs`` (:func:`observations`) of ``lines`` from the nominal start (geometry ``theta0``).
+    Every reference uses one forward row structure (``structure``, see :class:`Forward`; default a new dict)."""
+    structure = {} if structure is None else structure
     lin0 = linearize(lines, geom, cfg, scfg, tables, pmap, nom, Reference(
         np.zeros(G) if theta0 is None else np.asarray(theta0, float)), detector_z0_mm=detector_z0_mm, dtype=dtype,
-        chunk_steps=chunk_steps, log=log)
+        chunk_steps=chunk_steps, structure=structure, log=log)
     layout = _layout(lin0, np.isin(lin0.key, obs.key))
     first = [True]
 
     def make(ref):                       # the first pass is at lin0's reference; every later one re-linearises
         lin = lin0 if first[0] else linearize(lines, geom, cfg, scfg, tables, pmap, nom, ref,
                                               detector_z0_mm=detector_z0_mm, dtype=dtype, chunk_steps=chunk_steps,
-                                              log=log)
+                                              structure=structure, log=log)
         first[0] = False
         return match(lin, obs, layout, ref, log=log)
 
@@ -1323,15 +1338,17 @@ def closure(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, truth_
             o_sigma=0.5, seed=0, dtype="float64", chunk_steps=1024, t1_null=1, max_outer=6, tol_sigma=0.05,
             prior=None, log=print):
     """K7: pseudo-data from the forward at the truth (geometry, attenuation and speed of ``truth_overrides``), then
-    :func:`fit` from the nominal start. Returns dict truth, fit, pulls (globals), e/o pull summaries."""
+    :func:`fit` from the nominal start. Returns dict truth, fit, pulls (globals), e/o pull summaries. The truth and
+    the fit share one forward row structure (the nominal's), so the closure tests the fit, not that discretisation."""
     rng = np.random.default_rng(seed)
+    structure = {}
     probe = linearize(lines, geom, cfg, scfg, tables, pmap, nom, Reference(), detector_z0_mm=detector_z0_mm,
-                      dtype=dtype, chunk_steps=chunk_steps, log=log)
+                      dtype=dtype, chunk_steps=chunk_steps, structure=structure, log=log)
     layout = _layout(probe)
     xt = truth_vector(layout, nom, truth_overrides, e_sigma, o_sigma, rng)
     ref_t = Reference.of(xt)
     lin_t = linearize(lines, geom, cfg, scfg, tables, pmap, nom, ref_t, detector_z0_mm=detector_z0_mm, dtype=dtype,
-                      chunk_steps=chunk_steps, log=log)
+                      chunk_steps=chunk_steps, structure=structure, log=log)
     obs = pseudo_observations(lin_t, nom)
     prob_t = match(lin_t, obs, layout, ref_t, log=log)
     smp = sample(prob_t, layout, xt, nom, rng)
@@ -1341,7 +1358,7 @@ def closure(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, truth_
     obs.seen[k], obs.logq[k], obs.t[k] = smp.seen, smp.logq, smp.tobs
     res = fit(lines, obs, geom, cfg, scfg, tables, pmap, nom, detector_z0_mm=detector_z0_mm, prior=prior,
               dtype=dtype, chunk_steps=chunk_steps, t1_null=t1_null, max_outer=max_outer, tol_sigma=tol_sigma,
-              log=log)
+              structure=structure, log=log)
     if not np.array_equal(res["layout"].channels, layout.channels):
         raise RuntimeError("the fit's channels differ from the truth's")
     return dict(truth=xt, layout=layout, fit=res, **pulls(res, xt, layout))
