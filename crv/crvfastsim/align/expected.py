@@ -102,6 +102,9 @@ class ChordResponse:
         # soft: chords through each bar grown by SOFT_PAD widths, so that the rows hold the whole soft edge (its weight
         # where they are cut is the logistic's tail there, 5e-5)
         self.pad = SOFT_PAD * self.soft_width if boundary == "soft" else 0.0
+        if self.pad >= pl.margin:
+            raise ValueError(f"the plan's margin ({pl.margin} mm) must exceed the soft padding ({self.pad} mm: "
+                             f"{SOFT_PAD} soft widths)")
         if sipm not in ("full", "linear"):
             raise ValueError(f"sipm must be 'full' or 'linear', not {sipm!r}")
         self.sipm = sipm
@@ -280,13 +283,15 @@ class ChordResponse:
     def __call__(self, theta, params, dp=None, du=None, check=True):
         """Expected response per (line, candidate, SiPM) [L, K, 4]: ``arrivals`` expected photons at the SiPM,
         ``charge`` expected SiPM charge, ``pe`` = charge x gain, ``time`` mean arrival time + t0 [ns] (float64, host
-        time origin added back), ``p_detect`` with thresholds; ``length``, ``hit`` [L, K] the chords; ``clamped`` (as
-        ``response.expected``). In slots of channels a reflector sector does not simulate, arrivals, charge and pe are
-        zero (time is the slot's time origin plus t0). ``check``: raise unless the plan's candidates cover ``theta``,
-        ``dp``, ``du`` (:func:`chords.covers`); :meth:`traced` does not check, so a fit checks its steps itself."""
+        time origin added back), ``p_detect`` with thresholds; ``length``, ``hit`` [L, K] the chords (with
+        ``boundary="soft"``, through the bars grown by ``pad``: a line up to ``pad`` outside a bar counts as a hit);
+        ``clamped`` (as ``response.expected``). In slots of channels a reflector sector does not simulate, arrivals,
+        charge and pe are zero (time is the slot's time origin plus t0). ``check``: raise unless the plan's
+        candidates cover ``theta``, ``dp``, ``du`` (:func:`chords.covers`); :meth:`traced` does not check, so a fit
+        checks its steps itself."""
         if check:
             import jax.numpy as jnp
-            if not C.covers(self.L, self.pl, B.bars(self.L, theta, jnp.float64), dp, du):
+            if not C.covers(self.L, self.pl, B.bars(self.L, theta, jnp.float64), dp, du, self.pad):
                 raise ValueError("the geometry or line offsets move further than the plan's margin: re-plan with a "
                                  "larger margin")
         t_rel = self.t_line - self.t_ref[::4]                                     # [pairs] line t0 - t_ref
