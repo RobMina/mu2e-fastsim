@@ -44,49 +44,22 @@ def grad32():
     say(f"finite rows |v32 - v64|: max {d.max():.3g}, median {np.median(d):.3g}")
     f, g, _ = M.evaluate(mp, layout, x, NOM, dtype="float32", prior=T._prior())
     say(f"evaluate float32: nll {f}, gradient {'None' if g is None else 'ok'}")
+    big = np.argsort(-np.abs(v32 - v64))[:5]
+    for i in big:
+        say(f"row {i}: seen {rows.seen[i]} v64 {v64[i]:.6g} v32 {v32[i]:.6g} mu_q {pr['mu_q'][i]:.4g} lsq {pr['lsq'][i]:.4g} "
+            f"lthr {pr['lthr'][i]:.4g} logq {rows.logq[i]:.4g}")
+    for dt in ("float32", "float64"):
+        for sm in (False, True):
+            try:
+                T.test_marginal_gradient_matches_finite_differences(dt, sm)
+                say(f"gradient test {dt} smooth={sm}: passed")
+            except AssertionError as err:
+                say(f"gradient test {dt} smooth={sm}: FAILED {err}")
 
 
 def exactlen():
-    from test_expected_mode import _config, _geometry as _ex_geometry, _table
-    from test_k2_forecast import _lines as _ex_lines
-    from crvfastsim.response import sipm
-    geom, cfg, L = _ex_geometry(6), _config(), _table()
-    pmap = np.random.default_rng(2).random((40, 40)) ** 4
-    lines = _ex_lines(geom, 12, seed=21, slope=0.6)
-    p, d, t0 = K.lines_to_mu2e(lines, 0.0)
-    mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.0, strip_points=3, reach_mm=0.0)
-    nodes, jobs = M.plan(p, d, geom, mg, NOM.margin_mm)
-    pj, dj, tj = M._job_points(p, d, t0, nodes, jobs)
-    idx = np.random.default_rng(0).permutation(len(pj))[:96]
-    theta = np.zeros(F.G)
-    theta[F.GI["EX.az"]] = 0.25
-    out = []
-    for ref in (F.Reference(), F.Reference(theta)):
-        fw = F.Forward(geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, ref)
-        out.append(fw.jobs(pj[idx], dj[idx], tj[idx], jobs["bar"][idx], along=jobs["along"][idx], chunk_steps=128,
-                           exact_length=True))
-    r0, r1 = out
-    k0, k1 = r0["job"] * 4 * geom.nbars + r0["channel"], r1["job"] * 4 * geom.nbars + r1["channel"]
-    common, i0, i1 = np.intersect1d(k0, k1, return_indices=True)
-    mod = K.body_of_bar(geom)[r0["channel"][i0] // 4]
-    dgeo = F.row_geometry(theta, mod)
-    dw = np.einsum("nk,nk->n", r0["aw"][i0], dgeo)
-    f0, _ = F.clip_fraction(r0["w"][i0], r0["r"][i0], r0["hw"][i0])
-    f1, _ = F.clip_fraction(r0["w"][i0] + dw, r0["r"][i0], r0["hw"][i0])
-    ok = (f0 > 0.05) & (f1 > 0.05) & (r0["r"][i0] >= F.R_MIN_MM)
-    clip = r0["kq"][i0] * (np.log(f1) - np.log(f0))
-    dq = np.einsum("nk,nk->n", r0["Dq"][i0][:, :F.NGR], dgeo)
-    q_lin = r0["q"][i0] + dq + clip
-    err = np.abs(q_lin - r1["q"][i1])
-    say(f"rows {len(common)}, ok {ok.sum()}, only-in-ref0 {len(k0) - len(common)}, only-in-ref1 {len(k1) - len(common)}")
-    o = np.argsort(-np.where(ok, err, -1))[:10]
-    for j in o:
-        say(f"err {err[j]:.4g} ok {ok[j]} job {r0['job'][i0][j]} ch {r0['channel'][i0][j]} q0 {r0['q'][i0][j]:.5g} "
-            f"q1 {r1['q'][i1][j]:.5g} dq {dq[j]:.4g} clip {clip[j]:.4g} w {r0['w'][i0][j]:.4g} r {r0['r'][i0][j]:.4g} "
-            f"hw {r0['hw'][i0][j]:.4g} dw {dw[j]:.4g} f0 {f0[j]:.4g} f1 {f1[j]:.4g} kq {r0['kq'][i0][j]:.4g} "
-            f"w1 {r1['w'][i1][j]:.4g} r1 {r1['r'][i1][j]:.4g} len0 {r0.get('length', np.full(len(k0), np.nan))[i0][j]:.4g} "
-            f"len1 {r1.get('length', np.full(len(k1), np.nan))[i1][j]:.4g} t0 {r0['t'][i0][j]:.4g} t1 {r1['t'][i1][j]:.4g}")
-    say("keys", sorted(r0))
+    T.test_forward_exact_length_predicts_a_geometry_move()
+    say("exact-length test passed")
 
 
 def louis():
@@ -123,18 +96,19 @@ def louis():
 
 
 def mclose():
-    geom, lines, mg = T._closure_inputs(n=200, seed=4)
-    say("offset closure (mm offsets), float64")
-    c = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0,
-                  truth_overrides=dict(T.TRUTH, **T.OFFSETS), seed=11, dtype="float64",
-                  prior=T._prior_named({k: 50.0 for k in T.OFFSETS}), forward=T._fake_forward(geom), max_outer=8,
-                  log=say)
-    _report(c)
+    import sys as _s
+    which = _s.argv[2] if len(_s.argv) > 2 else "nodes"
     geom, lines, mg = T._closure_inputs()
-    say("marginal closure, float64")
+    kw = dict(sampling="continuous")
+    if which == "nodes":
+        kw = dict(sampling="nodes")
+    elif which == "fine":
+        import dataclasses
+        mg = dataclasses.replace(mg, strip_points=12)
+    say(f"marginal closure float64, {which}: {mg}")
     try:
         c = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=T.TRUTH,
-                      seed=7, dtype="float64", prior=T._prior(), forward=T._fake_forward(geom), log=say)
+                      seed=7, dtype="float64", prior=T._prior(), forward=T._fake_forward(geom), log=say, **kw)
         _report(c)
     except Exception as err:                                                             # noqa: BLE001
         import traceback
@@ -153,6 +127,17 @@ def _report(c):
     for i in o:
         say(f"   {names[i]:22s} fit {x[i]: .5g} truth {xt[i]: .5g}")
     say("pulls", c.get("pulls"))
+    lay = c.get("layout")
+    if lay is not None:
+        x = np.asarray(res["x"])
+        e = x[F.P:F.P + lay.nc]
+        o2 = np.argsort(e)[:5]
+        say("lowest e[c]", [(int(lay.channels[k]), round(float(e[k]), 3)) for k in o2])
+        H = np.asarray(res["H"])
+        nm = np.array(lay.names())
+        dg = np.diag(H)
+        o3 = np.argsort(-np.abs(dg))[:6]
+        say("largest information diagonal", [(nm[k], float(f"{dg[k]:.3g}")) for k in o3])
 
 
 def fclose():
@@ -161,7 +146,7 @@ def fclose():
     from crvfastsim.response import sipm
     from test_k2_forecast import _lines
     geom, cfg, L = _geometry(8), _config(), _table()
-    pmap = np.random.default_rng(2).random((40, 40)) ** 4
+    pmap = TF._smooth_pmap()
     lines = _lines(geom, 200, seed=41)
     prior = TF._geometry_prior(0.3)
     truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": 0.15, "EX.wy": 0.2,
