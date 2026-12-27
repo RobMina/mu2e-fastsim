@@ -81,7 +81,7 @@ def test_every_particle_first_enters_its_drawn_face_under_s5():
     library cells that S5's entrants query."""
     geo, g = _draw(n=2000, seed=5)
     ent, missed = _s5(g, geo)
-    assert missed == 0 and len(ent) == len(f)
+    assert missed == 0 and len(ent) == len(g["pdg"])
     np.testing.assert_array_equal(ent.disk, g["disk"])
     np.testing.assert_array_equal(ent.face, g["face"])
     np.testing.assert_allclose(ent[["lx", "ly", "lz"]].to_numpy(), g["local_entry"], atol=1e-6)
