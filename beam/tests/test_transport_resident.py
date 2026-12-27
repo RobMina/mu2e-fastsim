@@ -2,6 +2,7 @@
 per-lane results and lane-step count as the host loop (transport_all) where the physics is deterministic, and the
 float32 run under jax.enable_x64(False)."""
 import dataclasses
+import gc
 import numpy as np
 import pytest
 
@@ -11,6 +12,20 @@ import jax.numpy as jnp  # noqa: E402
 from beamfastsim import geometry, transport  # noqa: E402
 from test_boundaries import _state  # noqa: E402
 from test_transport import _geom, _uniform_map  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _release_jax_caches_per_test_with_runslow(request):
+    """With --runslow: after each test, drop the compiled programs and their buffers (jax.clear_caches()).
+    The suite's conftest releases them per module only. In the --runslow tier this module shares its shard and
+    workers with test_tsdevice.py, whose chains kept to the module's end filled a two-worker runner's 16 GB (one
+    worker at ~12 GB, the runner shut down); this module's resident chains add to that worker. Later tests recompile
+    what they need, from the persistent compilation cache where it holds them. The per-change tier (no --runslow)
+    keeps the per-module release."""
+    yield
+    if request.config.getoption("--runslow", default=False):
+        jax.clear_caches()
+        gc.collect()
 
 
 @pytest.mark.parametrize("cap,chunk", [(7, 4), (3, 8), (8, 4), (13, 5)])
