@@ -10,6 +10,8 @@
             one charge ("gun"), then the electron through the stopper, tracker and calorimeter, the reconstruction and
             the golden selection (chain.py); one parquet row per decay and a JSON summary (counts, stage timings).
   geometry  print a stopper spec's size, layers, box count and masses.
+  epm-gun   the particle list and EventGenerator config of the e± calorimeter-library gun (epm_gun.py) at S5's
+            disk faces, from a library's geometry, plus a JSON summary (counts per species, disk and face).
 
 The stopper is a JSON spec (--spec; format in geometry.stack_from_spec). Its optional "gap_mm" is the distance from
 its downstream face to the first straw plane, and its optional "pose" gives the tilt and yaw; --gap, --tilt and --yaw
@@ -334,7 +336,11 @@ def _abs(path):
 
 
 def cmd_golden_calo(a):
-    """S5 and G5 again on a golden run's saved entrants with another calorimeter library."""
+    """S5 and G5 again on a golden run's saved entrants with another calorimeter library (any library: W7's hash
+    guard applies to the golden run only; the summary records the library's content hash). The library must place the
+    disks where the golden run's library did (calo_entry.check_same_geometry). The saved entrants first go through
+    S5's entry rule with this geometry (calo_entry.reclassify), so a run saved before the inner edge ended at the VD
+    planes is redone under the current rule."""
     import pandas as pd
     env_dt = os.environ.get("HEPSIMK_DEVICE_FLOAT")
     if env_dt and env_dt != a.dtype:
@@ -353,30 +359,38 @@ def cmd_golden_calo(a):
     from . import calo_entry as CE
     from . import chain as CH
     ent = pd.read_parquet(a.entrants)
-    _, cc = _calo(a)
+    geo, cc = _calo(a, any_library=True)
+    if src.get("calo_library") and os.path.abspath(src["calo_library"]) != os.path.abspath(a.calo_library):
+        from calofastsim.showers import entrants as EN
+        CE.check_same_geometry(CE.disk_geometry(EN.load(src["calo_library"])[0]), geo)
+    saved = len(ent)
+    ent, moved = CE.reclassify(ent, geo, np.random.default_rng([int(a.seed), int(src["chunk"]), int(src["first"]), 6]))
     key = jax.random.fold_in(jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(int(a.seed)),
                                                                    int(src["chunk"])), int(src["first"])), 5)
     clusters, n = CE.clusters(ent, cc, key)                # no entrants: an empty frame, no cluster anywhere
     out, counts = CH.redo_calo(rows, clusters, src["window_ns"], src["gun_window_ns"])
     out.to_parquet(a.out)
     counts.update({f"calo_{k.removeprefix('calo_')}": int(v) for k, v in n.items()})
+    counts.update({f"s5_entrants_{k}": int(v) for k, v in moved.items()})
     summary = dict(golden_summary=_abs(a.golden_summary), rows=_abs(a.rows), entrants=_abs(a.entrants),
-                   entrant_rows=len(ent), decays=len(out), calo_library=_abs(a.calo_library), dtype=a.dtype,
-                   seed=a.seed, window_ns=src["window_ns"], gun_window_ns=src["gun_window_ns"], counts=counts,
+                   entrant_rows=saved, decays=len(out), calo_library=_abs(a.calo_library),
+                   calo_library_hash=cc.library_hash, dtype=a.dtype, seed=a.seed, window_ns=src["window_ns"],
+                   gun_window_ns=src["gun_window_ns"], counts=counts,
                    wall_seconds=time.perf_counter() - t_start)
     with open(a.summary, "w") as fh:
         json.dump(summary, fh, indent=1, default=float)
     print(json.dumps(counts))
 
 
-def _calo(a):
+def _calo(a, any_library=False):
     if a.calo_library is None:
         return None, None
     from calofastsim.showers import entrants as EN
     from calofastsim.w7_arm import response
     from . import calo_entry as CE
     library, _ = EN.load(a.calo_library)
-    return CE.disk_geometry(library), CE.make_calo_chain(library, response(a.calo_inputs, a.dtype), dtype=a.dtype)
+    return CE.disk_geometry(library), CE.make_calo_chain(library, response(a.calo_inputs, a.dtype), dtype=a.dtype,
+                                                         any_library=any_library)
 
 
 def _interior(a, gdml, geom):
@@ -397,6 +411,25 @@ def cmd_geometry(a):
         print(f"  layer {j}: {l.material:15s} {l.thickness:7.3f} mm  {l.role}")
     dens = {m: materials.get(m).rho for m in set(mat)}
     print("  mass [kg]: " + ", ".join(f"{m} {v:.1f}" for m, v in s.material_mass_kg(dens).items()))
+
+
+def cmd_epm_gun(a):
+    from calofastsim.showers import entrants as EN
+    from . import calo_entry as CE
+    from . import epm_gun as EG
+    library, _ = EN.load(a.calo_library)
+    geo = CE.disk_geometry(library, shift="extracted")   # the frame of calo/fcl/epm_gun_library.fcl
+    g = EG.draw(geo, a.events, np.random.default_rng([int(a.seed), 11]), t_range=(a.t_min, a.t_max),
+                inner_fraction=a.inner_fraction, cos_min=a.cos_min, lead_mm=a.lead_mm)
+    EG.write_list(g, a.out_list, first_event=a.first_event)
+    with open(a.genconfig, "w") as fh:
+        fh.write(EG.genconfig(os.path.abspath(a.out_list)))
+    summary = dict(EG.summary(g), calo_library=os.path.abspath(a.calo_library), detector="extracted", seed=a.seed,
+                   first_event=a.first_event, list=os.path.abspath(a.out_list), lead_mm=a.lead_mm,
+                   disk_origin=geo.origin.tolist())
+    with open(a.summary, "w") as fh:
+        json.dump(summary, fh, indent=1)
+    print(json.dumps({k: v for k, v in summary.items() if k != "disk_origin"}))
 
 
 def main(argv=None):
@@ -489,6 +522,21 @@ def main(argv=None):
     g.add_argument("--tilt", type=float, default=None, help="deg (default: the spec's pose, else 90 = upright)")
     g.add_argument("--yaw", type=float, default=None, help="deg (default: the spec's pose, else 0)")
     g.set_defaults(fn=cmd_geometry)
+    e = sub.add_parser("epm-gun", help="particle list for the e± calorimeter-library gun at S5's disk faces")
+    e.add_argument("--calo-library", required=True, help="a per-entrant library (npz) whose geometry places the disks")
+    e.add_argument("--events", type=int, required=True, help="particles, one per event")
+    e.add_argument("--seed", type=int, required=True)
+    e.add_argument("--first-event", type=int, default=1, help="EventID of the first line")
+    e.add_argument("--t-min", type=float, default=5.0, help="MeV")
+    e.add_argument("--t-max", type=float, default=60.0, help="MeV")
+    e.add_argument("--inner-fraction", type=float, default=0.3, help="share entering the inner edge")
+    e.add_argument("--cos-min", type=float, default=0.2, help="lowest face cosine")
+    e.add_argument("--lead-mm", type=float, default=20.0, help="start this far before the face")
+    e.add_argument("--out-list", required=True, help="G4beamline-format particle list")
+    e.add_argument("--genconfig", required=True,
+                   help="EventGenerator inputfile (SimpleConfig text; names the list by its absolute path)")
+    e.add_argument("--summary", required=True, help="JSON summary")
+    e.set_defaults(fn=cmd_epm_gun)
     a = ap.parse_args(argv)
     a.fn(a)
 
