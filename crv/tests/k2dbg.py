@@ -220,6 +220,44 @@ def brute():
         say(f"evaluate {fe:.6f} brute {fb:.6f} diff {fe - fb:.3g} (pairs {npair}, entries {ne})")
 
 
+def fjac():
+    """Forward rows at a reference and at the reference moved by one geometry parameter: the actual q, t change
+    against the row jacobian's prediction (non-exact rows, as the forward closure's fit uses)."""
+    import test_k2_fit as TF
+    from test_expected_mode import _config, _geometry, _table
+    from crvfastsim.response import sipm
+    from test_k2_forecast import _lines
+    geom, cfg, L = _geometry(8), _config(), _table()
+    pmap = TF._smooth_pmap()
+    lines = _lines(geom, 200, seed=41)
+    th0 = np.zeros(F.G)
+    th0[F.GI["EX.az"]], th0[F.GI["EX.wy"]] = 0.15, 0.2
+    args = (lines, geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM)
+    kw = dict(detector_z0_mm=0.0, chunk_steps=64, log=lambda *_: None)
+    l0 = F.linearize(*args, F.Reference(th0), **kw)
+    for name, dl in (("e_z", 0.02), ("e_z", 0.005), ("e_x", 0.02), ("EX.wy", 0.05), ("EX.az", 0.05),
+                     ("EX0.dwidth", 0.05)):
+        th = th0.copy()
+        th[F.GI[name]] += dl
+        l1 = F.linearize(*args, F.Reference(th), **kw)
+        k, i0, i1 = np.intersect1d(l0.key, l1.key, return_indices=True)
+        dgeo = F.row_geometry(th - th0, l0.module[i0])
+        Dq, Dt = F.as_local(l0.Dq[i0], l0.module[i0]), F.as_local(l0.Dt[i0], l0.module[i0])
+        pq = np.einsum("nk,nk->n", Dq[:, :F.NGR], dgeo)
+        pt = np.einsum("nk,nk->n", Dt[:, :F.NGR], dgeo)
+        aq, at = l1.q[i1] - l0.q[i0], l1.t[i1] - l0.t[i0]
+        sq = float(np.dot(aq, pq) / max(np.dot(pq, pq), 1e-300))
+        st = float(np.dot(at, pt) / max(np.dot(pt, pt), 1e-300))
+        say(f"{name} +{dl}: rows {len(k)} (lost {len(l0.key) - len(k)}, new {len(l1.key) - len(k)}); "
+            f"q: rms actual {np.sqrt(np.mean(aq**2)):.4g} rms pred {np.sqrt(np.mean(pq**2)):.4g} slope {sq:.3g} "
+            f"rms resid {np.sqrt(np.mean((aq - pq)**2)):.4g} max {np.max(np.abs(aq - pq)):.4g}; "
+            f"t: rms actual {np.sqrt(np.mean(at**2)):.4g} pred {np.sqrt(np.mean(pt**2)):.4g} slope {st:.3g} "
+            f"resid {np.sqrt(np.mean((at - pt)**2)):.4g}")
+        o = np.argsort(-np.abs(aq - pq))[:4]
+        for m in o:
+            say(f"     row {k[m]}: dq actual {aq[m]:.4g} pred {pq[m]:.4g}; dt actual {at[m]:.4g} pred {pt[m]:.4g}")
+
+
 def louis():
     geom = T._geometry()
     lines = T._lines(14, seed=5)
