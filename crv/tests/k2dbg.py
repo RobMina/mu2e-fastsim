@@ -258,6 +258,14 @@ def fjac():
             say(f"     row {k[m]}: dq actual {aq[m]:.4g} pred {pq[m]:.4g}; dt actual {at[m]:.4g} pred {pt[m]:.4g}")
 
 
+def unit():
+    import test_k2_fit as TF
+    for tau in (0.2, -0.15):
+        TF.test_detection_information_of_unlit_rows_is_small(tau)
+        TF.test_detection_information_matches_quadrature(tau)
+    say("unit ok")
+
+
 def louis():
     geom = T._geometry()
     lines = T._lines(14, seed=5)
