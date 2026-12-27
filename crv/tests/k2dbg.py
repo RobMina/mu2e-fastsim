@@ -364,6 +364,75 @@ def fclose3():
     say("converged", c["fit"]["converged"], "shifts", np.round(c["fit"]["shifts"], 3).tolist())
 
 
+def exactsym():
+    """The exact-length test's move (EX.az) at +-size: max |q_lin - q| one-sided and of the symmetric half-difference
+    (q(+) - q(-)) / 2 (curvature cancels), by row class."""
+    from test_expected_mode import _config, _geometry as _ex_geometry, _table
+    from test_k2_forecast import _lines as _ex_lines
+    from test_k2_fit import _smooth_pmap
+    from crvfastsim.response import sipm
+    geom, cfg, L = _ex_geometry(6), _config(), _table()
+    pmap = _smooth_pmap()
+    lines = _ex_lines(geom, 12, seed=21, slope=0.6)
+    p, d, t0 = K.lines_to_mu2e(lines, 0.0)
+    mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.0, strip_points=3, reach_mm=0.0)
+    nodes, jobs = M.plan(p, d, geom, mg, NOM.margin_mm)
+    pj, dj, tj = M._job_points(p, d, t0, nodes, jobs)
+    idx = np.random.default_rng(0).permutation(len(pj))[:96]
+    structure = {}
+
+    def run(theta):
+        fw = F.Forward(geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, F.Reference(theta), structure=structure)
+        return fw.jobs(pj[idx], dj[idx], tj[idx], jobs["bar"][idx], along=jobs["along"][idx], chunk_steps=128,
+                       exact_length=True)
+    r0 = run(np.zeros(F.G))
+    k0 = r0["job"] * 4 * geom.nbars + r0["channel"]
+    mod = K.body_of_bar(geom)[r0["channel"] // 4]
+    for size in (0.25, 0.1, 0.04):
+        pred, act, okm = [], [], []
+        for sgn in (1.0, -1.0):
+            theta = np.zeros(F.G)
+            theta[F.GI["EX.az"]] = sgn * size
+            r1 = run(theta)
+            k1 = r1["job"] * 4 * geom.nbars + r1["channel"]
+            pos = {k: i for i, k in enumerate(k1)}
+            have = np.array([k in pos for k in k0])
+            i1 = np.array([pos.get(k, 0) for k in k0])
+            dgeo = F.row_geometry(theta, mod)
+            w0 = r0["w"]
+            w1 = w0 + np.einsum("nk,nk->n", r0["aw"], dgeo)
+            f0, _ = F.clip_fraction(w0, r0["r"], r0["hw"])
+            f1, _ = F.clip_fraction(w1, r0["r"], r0["hw"])
+            ok = have & (f0 > 0.05) & (f1 > 0.05) & (r0["r"] >= F.R_MIN_MM)
+            clip = r0["kq"] * (np.log(np.maximum(f1, 1e-300)) - np.log(f0))
+            a0, a1 = (F.chord_span(w, r0["r"], r0["hw"], r0["sd"])[:2] for w in (w0, w1))
+            ds = np.stack([a1[0] - a0[0], a1[1] - a0[1]], 1)
+            ql = r0["q"] + np.einsum("nk,nk->n", r0["Dq"][:, :F.NGR], dgeo) + clip + np.sum(r0["bq"] * ds, 1)
+            pred.append(ql)
+            act.append(np.where(have, r1["q"][i1], np.nan))
+            okm.append(ok & ((f0 >= 1) & (f1 >= 1)))
+            okm.append(ok)
+        un = okm[0] & okm[2]
+        al = okm[1] & okm[3]
+        cl = al & ~un
+        e1 = np.abs(pred[0] - act[0])
+        es = np.abs(0.5 * (pred[0] - pred[1]) - 0.5 * (act[0] - act[1]))
+        say(f"EX.az +-{size:g}: one-sided max err unclipped {np.nanmax(e1[un]):.3g} clipped {np.nanmax(e1[cl]):.3g}; "
+            f"symmetric unclipped {np.nanmax(es[un]):.3g} clipped {np.nanmax(es[cl]):.3g} (rows {un.sum()} / {cl.sum()}; "
+            f"clipped with |clip| > 0.02 at +: n/a)")
+        for j in np.argsort(-np.where(al, es, 0))[:3]:
+            say(f"    row {j}: sym err {es[j]:.3g} one-sided {e1[j]:.3g} w {r0['w'][j]:.4g} r {r0['r'][j]:.3g}")
+
+
+def mclose():
+    import pytest
+    rc = pytest.main(["-q", "-x", "--durations=0", "-p", "no:cacheprovider", "tests/test_k2_marginal.py",
+                      "-k", "marginal_closure or float32_agrees_with_float64"])
+    say("pytest rc", rc)
+    if rc:
+        raise SystemExit(rc)
+
+
 def unit2():
     import test_k2_fit as TF
     for dt in ("float64", "float32"):

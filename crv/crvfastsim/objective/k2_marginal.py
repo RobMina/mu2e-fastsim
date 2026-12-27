@@ -497,7 +497,7 @@ def _add_score_covariance(C, S, li, pi, n_lines):
 def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, louis=False):
     """(NLL, gradient, information or None) of the marginal at ``x``. The information is the posterior-averaged row
     information; with ``louis`` the per-line posterior covariance of the node scores is subtracted (the covariance of
-    the fit).
+    the fit); ``louis="step"``: the scoring metric of :func:`_step_information`.
 
     Memory: the 1D pass runs in ``k2_fit.INFO_CHUNK`` rows. The 2D grid and its (row, entry) pairs are built per
     block of whole lines (``PAIR_BLOCK`` pairs; a line above it alone: its pair indices are held, 24 bytes a pair)
@@ -593,10 +593,36 @@ def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, lou
     H = None
     if info:
         H = acc.dense()
-        if louis:
+        if louis == "step":
+            H = _step_information(H, C, prior)
+        elif louis:
             H -= C
     nll = F.add_prior(prior, x, nll, grad, H)
     return nll, grad, H
+
+
+STEP_NEG_TOL = 1e-6         # Louis information with an eigenvalue below -tol x largest: not positive, not a step metric
+
+
+def _step_information(H, C, prior):
+    """The scoring metric of the marginal fit: the Louis information H - C where it is positive semidefinite (with the
+    prior), else the averaged information H. The averaged information exceeds the marginal's curvature by the
+    posterior covariance of the node scores, so scoring with it converges linearly (decrements of 0.02-0.3 per
+    iteration over 30 iterations in the closures); the Louis matrix gives Newton-like steps. The line search keeps
+    every step a descent either way."""
+    Hl = H - C
+    T = Hl.copy()
+    if prior is not None:
+        ix = prior.index()
+        T[np.ix_(ix, ix)] += prior.info
+    w = np.linalg.eigvalsh(0.5 * (T + T.T))
+    return Hl if w[0] >= -STEP_NEG_TOL * max(w[-1], 1.0) else H
+
+
+def step_evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False):
+    """:func:`evaluate` with the Louis step metric (:func:`_step_information`) as its information: the evaluator of
+    :func:`fit`'s scoring."""
+    return evaluate(mp, layout, x, nom, dtype=dtype, prior=prior, info=info, louis="step" if info else False)
 
 
 def final_information(mp, layout, x, nom, *, dtype="float64", prior=None):
@@ -642,8 +668,10 @@ def sample(mp, layout, x, nom, rng, max_rounds=200):
 
 
 def fit(make_problem, layout, x0, nom, **kw):
-    """``k2_fit.fit_problem_rows`` with the marginal likelihood and the Louis covariance."""
-    return F.fit_problem_rows(make_problem, layout, x0, nom, evaluator=evaluate, final_info=final_information, **kw)
+    """``k2_fit.fit_problem_rows`` with the marginal likelihood, Louis scoring steps (:func:`step_evaluate`) and the
+    Louis covariance."""
+    return F.fit_problem_rows(make_problem, layout, x0, nom, evaluator=step_evaluate, final_info=final_information,
+                              **kw)
 
 
 def pseudo_observations(mp_rows, jobs, nodes, geom, nom, window_ns=None):
