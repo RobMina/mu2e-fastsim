@@ -195,37 +195,37 @@ def test_take_in_and_take_fields_equal_take_along_axis(precision):
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_nonzero1_equals_jnp_nonzero(precision, monkeypatch):
-    """indexing.nonzero1 (the per-event candidate-bin compaction of the time-cluster peaks): the same
+    """indexing.nonzero1 (the per-event candidate-bin compaction of the time-cluster peaks), on its CPU path: the same
     integers and dtype as jnp.nonzero(mask, size=, fill_value=)[0] for masks with no, few, exactly size and more than
-    size True entries, under jit and vmap; lowers with no scatter (nonzero's bincount) on a CPU up to DENSE_MAX, and is
-    jnp.nonzero itself past it or on another backend."""
+    size True entries, under jit and vmap, at a small size and at the call site's size (NCAND slots over the shipped
+    menu's bins); lowers with no scatter (nonzero's bincount) there; jnp.nonzero itself on another backend."""
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
+    from trigger.device import timecluster
     from trigger.device.indexing import nonzero1
     x64 = jax.config.jax_enable_x64
     jax.config.update("jax_enable_x64", precision == "float64")
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")          # the CPU path on any host
     try:
         rng = np.random.default_rng(17)
-        n = 418
-        rows = [np.zeros(n, bool), np.ones(n, bool)]
-        for k in (1, 5, 16, 32, 40):
-            r = np.zeros(n, bool)
-            r[rng.choice(n, k, replace=False)] = True
-            rows.append(r)
-        rows += list(rng.random((8, n)) < 0.05)
-        m = jnp.asarray(np.stack(rows))
-        for size in (16, 32):
-            for fill in (0, n):
-                got = jax.jit(jax.vmap(lambda r: nonzero1(r, size, fill)))(m)
-                want = jax.jit(jax.vmap(lambda r: jnp.nonzero(r, size=size, fill_value=fill)[0]))(m)
-                assert got.dtype == want.dtype and got.shape == want.shape == (m.shape[0], size)
-                np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-        lower = lambda: jax.jit(jax.vmap(lambda r: nonzero1(r, 32))).lower(m).as_text()   # noqa: E731
-        assert ("scatter" in lower()) == (jax.default_backend() != "cpu")
-        wide = jnp.zeros((2, 1024), bool).at[:, ::7].set(True)            # 32 x 1024 > DENSE_MAX: jnp.nonzero itself
-        np.testing.assert_array_equal(np.asarray(jax.vmap(lambda r: nonzero1(r, 32))(wide)),
-                                      np.asarray(jax.vmap(lambda r: jnp.nonzero(r, size=32, fill_value=0)[0])(wide)))
-        assert "scatter" in jax.jit(jax.vmap(lambda r: nonzero1(r, 32))).lower(wide).as_text()
+        f = np.float32                                                  # shipped menu: Tmin 0, Tmax 100000, Tbin 15
+        n_menu = int(np.rint(f(f(100000.0) / f(15.0)))) + 2            # _peaks: bins 0 .. nb, nb = n + 1
+        for n, sizes in ((418, (16, 32)), (n_menu, (timecluster.NCAND,))):
+            rows = [np.zeros(n, bool), np.ones(n, bool)]
+            for k in (1, 5, 16, 32, 40, 64, 80):
+                r = np.zeros(n, bool)
+                r[rng.choice(n, k, replace=False)] = True
+                rows.append(r)
+            rows += list(rng.random((8, n)) < 0.01)
+            m = jnp.asarray(np.stack(rows))
+            for size in sizes:
+                for fill in (0, n):
+                    got = jax.jit(jax.vmap(lambda r: nonzero1(r, size, fill)))(m)
+                    want = jax.jit(jax.vmap(lambda r: jnp.nonzero(r, size=size, fill_value=fill)[0]))(m)
+                    assert got.dtype == want.dtype and got.shape == want.shape == (m.shape[0], size)
+                    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+        lower = lambda: jax.jit(jax.vmap(lambda r: nonzero1(r, timecluster.NCAND))).lower(m).as_text()  # noqa: E731
+        assert "scatter" not in lower()
         monkeypatch.setattr(jax, "default_backend", lambda: "gpu")      # another backend: jnp.nonzero itself
         assert "scatter" in lower()
     finally:
