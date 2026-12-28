@@ -2,6 +2,7 @@
 toy two-disk library geometry, the library coverage report, the extracted-frame shift of the disks, and the clusters
 step (each stop's entrants placed in W7's window and moved back), with a stub chain and, given the W7 library and
 calorimeter conditions ($M2FS_W7_LIBRARY, $M2FS_CAL1_INPUTS), with W7's chain."""
+import json
 import os
 
 import numpy as np
@@ -343,3 +344,116 @@ def test_check_same_geometry():
         CE.check_same_geometry(a, CE.disk_geometry(moved, shift="nominal"))
     with pytest.raises(ValueError, match="back"):
         CE.check_same_geometry(a, CE.disk_geometry(_turned_library(), shift="nominal"))
+
+
+def _random_finals(n, seed):
+    """Straight lines from upstream of disk 0's front plane, forward and slightly sideways (as from the tracker)."""
+    rng = np.random.default_rng(seed)
+    r = 600.0 * np.sqrt(rng.random(n))
+    a = rng.uniform(0, 2 * np.pi, n)
+    z = rng.uniform(-900.0, -200.0, n)
+    c = rng.uniform(0.75, 1.0, n)
+    b = rng.uniform(0, 2 * np.pi, n)
+    d = np.column_stack([np.sqrt(1 - c ** 2) * np.cos(b), np.sqrt(1 - c ** 2) * np.sin(b), c]) * 30.0
+    return _final([(r[i] * np.cos(a[i]), r[i] * np.sin(a[i]), z[i], *d[i], 10.0, 0) for i in range(n)])
+
+
+@pytest.mark.parametrize("dz", [0.0, 300.0, 1000.0])
+def test_move_disks_equals_s5_on_the_moved_disks_for_every_saved_line(dz):
+    """Lines that entered the toy disks, saved and moved dz downstream, enter the moved disks where S5 run on the
+    moved geometry puts them (no loss): same disk, face, point, momentum and time, row for row; dz 0 is the
+    identity. Lines that entered only the moved disks are not in the saved entrants (the documented gap)."""
+    g = CE.disk_geometry(_turned_library(), shift="nominal")
+    f = _random_finals(4000, 31)
+    no_loss = lambda rng, m, p, L: 0.0 * L
+    saved, _ = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=no_loss)
+    moved, new, n = CE.move_disks(saved, g, dz, np.random.default_rng(1), loss=no_loss)
+    np.testing.assert_allclose(new.origin, g.origin + [0.0, 0.0, dz])
+    direct, _ = CE.entrants_from_tracker(f, new, np.random.default_rng(0), loss=no_loss)
+    direct = direct[direct.stop.isin(saved.stop)].reset_index(drop=True)
+    assert n["moved"] == len(moved) and n["moved"] + n["dropped"] == len(saved)
+    assert moved.stop.tolist() == direct.stop.tolist() and len(moved) > 300
+    for col in ("disk", "face", "pdg", "run", "subrun", "event"):
+        np.testing.assert_array_equal(moved[col].to_numpy(), direct[col].to_numpy())
+    np.testing.assert_allclose(moved[["lx", "ly", "lz"]].to_numpy(), direct[["lx", "ly", "lz"]].to_numpy(), atol=1e-6)
+    np.testing.assert_allclose(moved[["lpx", "lpy", "lpz"]].to_numpy(), direct[["lpx", "lpy", "lpz"]].to_numpy(),
+                               rtol=1e-9)
+    np.testing.assert_allclose(moved.time.to_numpy(), direct.time.to_numpy(), atol=1e-6)
+    if dz == 0.0:
+        pd.testing.assert_frame_equal(moved, saved[moved.columns], check_exact=False, atol=1e-6)
+    else:
+        assert n["dropped"] > 0                                  # outward lines miss the moved disks
+
+
+def test_move_disks_air_loss_and_guards():
+    """The loss is drawn back over the way to the restart plane and forward to the new entry: with a linear loss the
+    new energy is the saved one less the loss over the extra path. dz < 0 is refused."""
+    g = CE.disk_geometry(_library(), shift="nominal")
+    k = 1e-3                                                     # MeV per mm
+    lin = lambda rng, m, p, L: k * L
+    f = _final([(400.0, 0.0, -1000.0, 0.0, 0.0, 30.0, 0.0, 0),                         # disk 0 front
+                (300.0 - 890.0 * 80.0 / 700.0, 0.0, -1000.0, 80.0 * 30.0 / 700.0, 0.0, 30.0, 0.0, 0)])  # hole: disk 1
+    saved, _ = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=lin)
+    assert saved.disk.tolist() == [0, 1]
+    moved, _, n = CE.move_disks(saved, g, 1000.0, np.random.default_rng(1), loss=lin)
+    assert n == dict(moved=2, dropped=0) and moved.disk.tolist() == [0, 0] and (moved.face == E.FRONT).all()
+    assert moved.T_entry[0] == pytest.approx(saved.T_entry[0] - k * 1000.0)
+    u = f[["px", "py", "pz"]].to_numpy()[1] / np.linalg.norm(f[["px", "py", "pz"]].to_numpy()[1])
+    assert moved.T_entry[1] == pytest.approx(saved.T_entry[1] - k * (1000.0 - 700.0) / u[2], rel=1e-9)
+    assert (moved.time > saved.time).all()
+    with pytest.raises(ValueError, match="downstream"):
+        CE.move_disks(saved, g, -1.0, np.random.default_rng(1))
+    none, _, n0 = CE.move_disks(saved.iloc[:0], g, 1000.0, np.random.default_rng(1))
+    assert len(none) == 0 and n0 == dict(moved=0, dropped=0)
+
+
+def _entry_z(ent, g):
+    k = np.searchsorted(g.ids, ent["disk"].to_numpy())
+    return (g.origin[k] + np.einsum("nij,nj->ni", g.rot[k], ent[["lx", "ly", "lz"]].to_numpy(float)))[:, 2]
+
+
+def test_move_disks_draws_the_loss_over_the_extra_path_only():
+    """With a fluctuating loss (exponential draws): dz 0 gives back the saved energies (to the T -> p -> T rounding); moved downstream, an
+    entrant further along its line than its saved entry never gains energy and one nearer never loses (the saved
+    path is not drawn again). A line turned to go upstream is dropped. A restart plane upstream of where lines may
+    start (start_z_max past z0) is refused."""
+    g = CE.disk_geometry(_turned_library(), shift="nominal")
+    f = _random_finals(3000, 37)
+    expo = lambda rng, m, p, L: rng.exponential(2e-3 * np.asarray(L, float))
+    saved, _ = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=expo)
+    same, _, n0 = CE.move_disks(saved, g, 0.0, np.random.default_rng(1), loss=expo)
+    assert n0["dropped"] == 0
+    np.testing.assert_allclose(same.T_entry.to_numpy(), saved.T_entry.to_numpy(), rtol=1e-12)  # T -> p -> T
+    moved, new, n = CE.move_disks(saved, g, 1000.0, np.random.default_rng(1), loss=expo)
+    old = saved.set_index("stop").loc[moved.stop]
+    z_new, z_old = _entry_z(moved, new), _entry_z(old.reset_index(), g)
+    T_new, T_old = moved.T_entry.to_numpy(), old.T_entry.to_numpy()
+    further = z_new >= z_old
+    assert further.sum() > 300 and (T_new[further] <= T_old[further]).all()
+    assert (T_new[~further] >= T_old[~further]).all()
+    back = saved.copy()
+    k = np.searchsorted(g.ids, back.disk.to_numpy()[:1])[0]
+    p = g.rot[k] @ back[["lpx", "lpy", "lpz"]].to_numpy(float)[0]
+    back.loc[0, ["lpx", "lpy", "lpz"]] = g.rot[k].T @ (p * [1.0, 1.0, -1.0])
+    bm, _, nb = CE.move_disks(back, g, 1000.0, np.random.default_rng(1), loss=expo)
+    assert back.stop[0] not in set(bm.stop) and nb["moved"] + nb["dropped"] == len(back)
+    z0 = min(float((g.origin[j] + g.rot[j][:, 2] * g.front[j])[2]) for j in range(len(g.ids)))
+    CE.move_disks(saved, g, 1000.0, np.random.default_rng(1), loss=expo, start_z_max=z0 - 1.0)
+    with pytest.raises(ValueError, match="past the disks"):
+        CE.move_disks(saved, g, 1000.0, np.random.default_rng(1), loss=expo, start_z_max=z0 + 1.0)
+
+
+def test_calo_settings_record_the_resolved_levels():
+    """S5's recorded settings are W7_DEFAULT with each named level resolved: no "default" left for window_tiers
+    (the plan the chain runs with, or None), and the dtype and digitiser response as given."""
+    from calofastsim import entrant_chain as ec
+    s = CE.calo_settings("float32", "parametric")
+    assert s["dtype"] == "float32" and s["digi_response"] == "parametric"
+    assert {k: v for k, v in s.items() if k not in ("dtype", "digi_response", "window_tiers")} == \
+        {k: v for k, v in ec.W7_DEFAULT.items() if k != "window_tiers"}
+    assert "default" not in [v for v in s.values() if isinstance(v, str)]
+    if "window_tiers" in ec.W7_DEFAULT:
+        want = ec.resolve_window_tiers(ec.W7_DEFAULT["window_tiers"], ec.W7_DEFAULT["selection"],
+                                       ec.W7_DEFAULT["nearest_k"])
+        assert s["window_tiers"] == (None if want is None else [list(t) for t in want])
+        json.dumps(s)

@@ -142,7 +142,9 @@ def _first_entry(o, u, g, k):
 
 def entrants_from_tracker(final, geo, rng, loss=None):
     """(entrant DataFrame, missed count) for the S3b final states that left the tracker envelope (status 0).
-    Columns: KEY, stop, pdg, disk, face, time, T_entry, lx, ly, lz (disk frame), lpx, lpy, lpz."""
+    Columns: KEY, stop, pdg, disk, face, time, T_entry, lx, ly, lz (disk frame), lpx, lpy, lpz. An optional column
+    s_free [mm] is path whose air loss the state's energy already holds (move_disks): the loss is drawn over the path
+    beyond it only (and, for an entry nearer than s_free, the loss over the difference is given back)."""
     if loss is None:
         from trkfastsim.sim.fieldsteps import electron_loss as loss
     from mu2efastsim import materials
@@ -165,7 +167,14 @@ def entrants_from_tracker(final, geo, rng, loss=None):
     missed = int((~hit).sum())
     f, o, u, pm, dist, disk, face = f[hit], o[hit], u[hit], pm[hit], dist[hit], disk[hit], face[hit]
     T0 = np.sqrt(pm ** 2 + ME ** 2) - ME
-    T = T0 - loss(rng, materials.AIR, pm, dist)
+    if "s_free" in f.columns:
+        extra = dist - f["s_free"].to_numpy(float)
+        T = T0.copy()
+        for sign, sel in ((1.0, extra > 0), (-1.0, extra < 0)):
+            if sel.any():
+                T[sel] = T0[sel] - sign * loss(rng, materials.AIR, pm[sel], np.abs(extra[sel]))
+    else:
+        T = T0 - loss(rng, materials.AIR, pm, dist)
     live = T > T_MIN_MEV
     f, o, u, dist, disk, face, T0, T = f[live], o[live], u[live], dist[live], disk[live], face[live], T0[live], T[live]
     beta = np.sqrt(T0 * (T0 + 2 * ME)) / (T0 + ME)
@@ -243,6 +252,62 @@ def reclassify(ent, geo, rng, loss=None, eps_mm=1e-3):
     return out, dict(kept=int(ok.sum()), moved=len(moved), dropped=int(len(redo) - len(moved)))
 
 
+def moved_geometry(geo, dz_mm):
+    """`geo` (disk_geometry) with every disk moved dz_mm along +z (the disks' local frames, faces and radii unchanged)."""
+    d = np.array([0.0, 0.0, float(dz_mm)])
+    return SimpleNamespace(**{**vars(geo), "origin": geo.origin + d, "shift": geo.shift + d})
+
+
+def move_disks(ent, geo, dz_mm, rng, loss=None, start_z_max=None):
+    """Saved S5 entrants (saved with `geo`) onto the disks moved dz_mm >= 0 downstream (`moved_geometry`), e.g. a
+    detector whose calorimeter sits further from the tracker. S5's line from the tracker is straight (field off) and
+    only air lies where the disks were, so each entrant's line is followed again: from where it crosses the most
+    upstream front plane z0 of `geo` (no moved disk lies upstream of it) to its first entry into the moved disks,
+    with the saved energy, which already holds the air loss to the old entry: `loss` (as entrants_from_tracker) is
+    drawn over the extra path to the new entry only. The saved lines must start upstream of z0 (S3b's tracker
+    envelope ends there): `start_z_max`, the most downstream z a line can start at (the envelope's z1), is checked
+    against z0. Exact geometry for every saved line; lines that missed `geo`'s disks were not saved, so one that
+    would enter only the moved disks is missing. Rows keep their order (a dropped one removed). Returns (entrants on
+    the moved geometry, moved geometry, counts: moved, dropped)."""
+    if loss is None:
+        from trkfastsim.sim.fieldsteps import electron_loss as loss
+    if not float(dz_mm) >= 0.0:
+        raise ValueError(f"dz {dz_mm} mm: the disks can only move downstream (a line's start upstream is not saved)")
+    cols = KEY + ["stop", "pdg", "disk", "face", "time", "T_entry", "lx", "ly", "lz", "lpx", "lpy", "lpz"]
+    new = moved_geometry(geo, dz_mm)
+    if not len(ent):
+        return ent, new, dict(moved=0, dropped=0)
+    ent = ent.reset_index(drop=True)
+    k = np.searchsorted(geo.ids, ent["disk"].to_numpy())
+    if np.any(k >= len(geo.ids)) or np.any(geo.ids[np.minimum(k, len(geo.ids) - 1)] != ent["disk"].to_numpy()):
+        raise ValueError("saved entrants on a disk the library does not have")
+    x = geo.origin[k] + np.einsum("nij,nj->ni", geo.rot[k], ent[["lx", "ly", "lz"]].to_numpy(float))
+    p = np.einsum("nij,nj->ni", geo.rot[k], ent[["lpx", "lpy", "lpz"]].to_numpy(float))
+    pm = np.linalg.norm(p, axis=1)
+    u = p / pm[:, None]
+    z0 = min(float((geo.origin[j] + geo.rot[j][:, 2] * geo.front[j])[2]) for j in range(len(geo.ids)))
+    if start_z_max is not None and float(start_z_max) > z0:
+        raise ValueError(f"lines may start at z up to {float(start_z_max):.1f} mm, past the disks' front plane "
+                         f"z0 {z0:.1f} mm: a restart at z0 would follow a line back past its start")
+    fwd = u[:, 2] > 0                                   # a line not moving downstream cannot reach a moved disk
+    s_back = np.where(fwd, np.maximum(x[:, 2] - z0, 0.0) / np.where(fwd, u[:, 2], 1.0), 0.0)
+    T = np.array(ent["T_entry"], float)                 # the loss to z0 is in it: s_free below
+    beta = np.sqrt(T * (T + 2 * ME)) / (T + ME)
+    final = ent.loc[fwd, KEY + ["pdg"]].reset_index(drop=True)
+    final["stop"] = np.flatnonzero(fwd)                 # the row, to keep the order
+    final[["x", "y", "z"]] = (x - u * s_back[:, None])[fwd]
+    final[["px", "py", "pz"]] = (u * np.sqrt(T * (T + 2 * ME))[:, None])[fwd]
+    final["t"] = (ent["time"].to_numpy(float) - s_back / (beta * C_MM_NS))[fwd]
+    final["status"] = 0
+    final["s_free"] = s_back[fwd]
+    moved, _ = entrants_from_tracker(final, new, rng, loss=loss)
+    row = moved["stop"].to_numpy()
+    moved["stop"] = ent["stop"].to_numpy()[row]
+    moved.index = row
+    moved = moved.sort_index(kind="stable").reset_index(drop=True)
+    return moved[cols], new, dict(moved=len(moved), dropped=int(len(ent) - len(moved)))
+
+
 def as_entrants(ent, event):
     """The dict of calofastsim.entrant_chain.entrants_batch from an entrant DataFrame and its batch-local events."""
     return {"event": np.asarray(event, np.int64), "pdg": ent.pdg.to_numpy(), "face": ent.face.to_numpy(),
@@ -288,6 +353,18 @@ class CaloChain:
     settings: dict
 
 
+def calo_settings(dtype="float64", digi_response="parametric"):
+    """The settings S5's W7 chain runs with, as recorded in CaloChain.settings and the run summaries: W7_DEFAULT with
+    every named level resolved to the one used (window_tiers "default" -> the plan, or None), plus dtype and
+    digi_response."""
+    from calofastsim import entrant_chain as ec
+    out = dict(ec.W7_DEFAULT, dtype=str(dtype), digi_response=digi_response)
+    if "window_tiers" in out and hasattr(ec, "resolve_window_tiers"):
+        tiers = ec.resolve_window_tiers(out["window_tiers"], out["selection"], out["nearest_k"])
+        out["window_tiers"] = None if tiers is None else [list(t) for t in tiers]
+    return out
+
+
 def make_calo_chain(library, response, batch=256, dtype="float64", digi_response="parametric", any_library=False):
     """W7's device chain (calofastsim.entrant_chain, W7_DEFAULT donor rule, crystal placement) for S5 entrants.
     `library`: the per-entrant library dict (calofastsim.showers.entrants.load); it must be W7's (W7_LIBRARY_HASH)
@@ -306,7 +383,7 @@ def make_calo_chain(library, response, batch=256, dtype="float64", digi_response
     caps = dc.Caps(events=B, steps=B * 80, photoelectrons=B * 9000, rows=B * 48, digis=B * 48, digi_length=96,
                    hits=B * 32, event_hits=64, rounds=8)
     chain = ec.make_entrant_chain(lib, replace(response, pbt_reco_sigma=0.0), caps, digi_response=digi_response)
-    return CaloChain(chain, B, 2 * B, h, dict(ec.W7_DEFAULT, dtype=str(dtype), digi_response=digi_response))
+    return CaloChain(chain, B, 2 * B, h, calo_settings(dtype, digi_response))
 
 
 def _calo_events(ent):
