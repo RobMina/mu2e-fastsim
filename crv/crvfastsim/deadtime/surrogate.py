@@ -111,6 +111,8 @@ class SurrogateConfig:
             if self.activity_scope != "bunch" or (self.activity_quantiles is None and self.activity_edges is None):
                 raise ValueError("local activity class: on top of the whole-microbunch class (activity_scope "
                                  "'bunch' with activity_quantiles or activity_edges)")
+            if self.local_activity_quantiles is not None and not len(self.local_activity_quantiles):
+                raise ValueError("local_activity_quantiles: at least one quantile")
             le = self.local_activity_edges
             if le is not None and (not le or not all(isinstance(x, (tuple, list)) for x in le)
                                    or len({len(x) for x in le}) != 1 or not len(le[0])):

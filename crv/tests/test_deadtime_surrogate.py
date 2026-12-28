@@ -359,7 +359,9 @@ def test_local_activity_class_counts_the_own_sector_type():
     one = np.zeros(3, np.int64)
     levels = S._levels(one, one, one + 4, one + 1, one, one, ac, cfg)
     assert len(levels) == 4                            # full, without the local class, neither, coarse
-    np.testing.assert_array_equal(levels[1], S._levels(one, one, one + 4, one + 1, one, one, ac - ac % 2, cfg)[0])
+    np.testing.assert_array_equal(levels[1], S._key(one, one, one + 4, one + 1, one, cfg, one, np.array([0, 2, 2])))
+    with pytest.raises(ValueError, match="at least one quantile"):
+        S.SurrogateConfig(activity_quantiles=(0.5,), local_activity_quantiles=())
 
 
 def test_local_activity_follows_a_burst_on_top_of_the_bunch_class():
@@ -403,7 +405,7 @@ def test_local_activity_edges_are_learned_per_sector_type():
     S.apply(*_sample(5, 1)[:2], lib, units, np.random.default_rng(0))
     with pytest.raises(ValueError, match="local_activity_types"):
         S.apply(*_sample(5, 1)[:2], lib, S.Units(SECTOR, MODULE, LAYER, K), np.random.default_rng(0))
-    with pytest.raises(ValueError, match="activity_types"):
+    with pytest.raises(ValueError, match="'activity_types'"):                # as many types, other ones
         S.apply(*_sample(5, 1)[:2], lib, S.Units(SECTOR, MODULE, LAYER, K, np.array([5, 9])),
                 np.random.default_rng(0))
 
