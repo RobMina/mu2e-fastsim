@@ -170,6 +170,7 @@ class TrackerInterior(kinked.KinkedTransport):
     mass = eloss.MMU
     kink_max = 0.6          # = EXIT_KINK_MAX (checked below its definition)
     split_probes = SPLIT_PROBES
+    origin = geometry.DETECTOR_ORIGIN_EXTRACTED   # DetectorSystem origin of the straws (geom.origin when built here)
 
     def __init__(self, gdml_path, geom, nsub=8, pad=300.0, calo=True):
         super().__init__(material=materials.get, mass=eloss.MMU, kink_max=EXIT_KINK_MAX, split_probes=self.SPLIT_PROBES)
@@ -178,7 +179,8 @@ class TrackerInterior(kinked.KinkedTransport):
         bbox = (lo.min(0) - pad, hi.max(0) + pad)
         tubes = world_mod.load_tubes(gdml_path, bbox=bbox, skip_names=INTERIOR_SKIP)
         tubes = [t for t in tubes if t[0] != "StrawGas"]           # gas manifolds: negligible, not a loss material
-        shells = world_mod.CoaxialShells(tubes, axis_point=geometry.DETECTOR_ORIGIN_EXTRACTED)
+        self.origin = geom.origin
+        shells = world_mod.CoaxialShells(tubes, axis_point=geom.origin)
         mats = {t[0] for t in tubes}
         self.calo_skipped = {}
         if calo:
@@ -207,7 +209,7 @@ class TrackerInterior(kinked.KinkedTransport):
         as transport's last_kinks (end, pos, dir, path from o, p) and the per-muon number of kinks."""
         # stop where the straight line leaves the tracker VD envelope (TT_OutSurf r and TT_Front/Back z, detector frame):
         # material beyond the exit crossing does not change it, and scattering there only grows the displacement
-        length = np.minimum(np.full(len(o), float(length)), _envelope_exit(o, d) + ENVELOPE_PAD_MM)
+        length = np.minimum(np.full(len(o), float(length)), _envelope_exit(o, d, self.origin) + ENVELOPE_PAD_MM)
         return super().exit_scatter(rng, o, d, p, xcum, length, KINK_SUP_XX0, tail, tail_k)
 
     def _scatter_in_kink(self, rng, lanes, s0, o, d, tk_start, lost, xcum, travelled, comp, stopped, box, geom, tail,
@@ -539,12 +541,12 @@ EXIT_KINK_MAX = 0.6     # rad: largest space angle of one exit_scatter kink (G4 
 assert TrackerInterior.kink_max == EXIT_KINK_MAX
 
 
-def _envelope_exit(o, d):
+def _envelope_exit(o, d, origin=geometry.DETECTOR_ORIGIN_EXTRACTED):
     """Path length [mm] from o (Mu2e frame) along d to where the line leaves the tracker VD envelope: the cylinder
     r = surfaces.R_OUT about the detector z axis, capped by the planes z = Z_FRONT and z = Z_BACK (detector frame);
-    0 if o is already outside."""
+    0 if o is already outside. origin: the DetectorSystem origin (Mu2e frame)."""
     from trkfastsim.sim import surfaces as S
-    x = geometry.to_detector(o)
+    x = geometry.to_detector(o, origin)
     A = d[:, 0] ** 2 + d[:, 1] ** 2
     B = 2 * (x[:, 0] * d[:, 0] + x[:, 1] * d[:, 1])
     C = x[:, 0] ** 2 + x[:, 1] ** 2 - S.R_OUT ** 2
@@ -676,7 +678,7 @@ def to_plane(gen, geom, rng, world, sliced_msc=False, near_margin=FOOTPRINT_MARG
 SECONDARY_KEY0 = 1000   # SimParticle keys of library secondaries: 1000 + n within the event (the muon is key 1)
 
 
-def _paste_local(st, m, a, half, radius, q0, q1, pmu, uref_fn):
+def _paste_local(st, m, a, half, radius, q0, q1, pmu, uref_fn, origin=geometry.DETECTOR_ORIGIN_EXTRACTED):
     """Library v2 step ends (du, r, phi, mub in `st`) rebuilt around a fast muon: straw (m, a, half), muon line through
     q0 -> q1 (Mu2e frame) with momentum pmu; uref_fn(m, a, half, q0, q1, d) gives the along-wire reference. Detector frame."""
     from trkfastsim.sim import library as L
@@ -687,9 +689,9 @@ def _paste_local(st, m, a, half, radius, q0, q1, pmu, uref_fn):
     if "cn0" in st:   # chord coordinates (in-straw): e2 mirrored with the side, so h keeps its sense towards/away from the wire
         b = L._dot(q0 - m, e2)
         return [geometry.to_detector(L.from_chord(st[f"du{e}"].to_numpy(), st[f"cn{e}"].to_numpy(), flip * st[f"h{e}"].to_numpy(),
-                                                  m, a, s, e1, e2, uref, half, b, radius)) for e in "01"]
+                                                  m, a, s, e1, e2, uref, half, b, radius), origin) for e in "01"]
     return [geometry.to_detector(L.from_local(st[f"du{e}"].to_numpy(), st[f"r{e}"].to_numpy(), flip * st[f"phi{e}"].to_numpy(),
-                                              m, a, s, e1, e2, uref, half, radius)) for e in "01"]
+                                              m, a, s, e1, e2, uref, half, radius), origin) for e in "01"]
 
 
 def _ledgers(mu, geom, it, js, s_in, path, p, ke_tr, lost, comps, eion, t_gen_beta, t_int, p_start, alive, fin, sel,
@@ -740,8 +742,8 @@ def _ledgers(mu, geom, it, js, s_in, path, p, ke_tr, lost, comps, eion, t_gen_be
     return seg, mm
 
 
-def _xyz_mu2e(df, end):
-    return geometry.to_mu2e(df[[f"x{end}", f"y{end}", f"z{end}"]].to_numpy(float))
+def _xyz_mu2e(df, end, origin=geometry.DETECTOR_ORIGIN_EXTRACTED):
+    return geometry.to_mu2e(df[[f"x{end}", f"y{end}", f"z{end}"]].to_numpy(float), origin)
 
 
 def add_instraw_secondaries(steps, parts, sampler, geom=None):
@@ -767,9 +769,10 @@ def add_instraw_secondaries(steps, parts, sampler, geom=None):
     if geom is not None and "du0" in st:
         from trkfastsim.sim import library as L
         js = (src.upanel.to_numpy() * NSTRAWS_ + src.straw.to_numpy()).astype(np.int64)
-        x0, x1 = _paste_local(st, geom.mid[js], geom.dir[js], geom.halflen[js], geom.radius, _xyz_mu2e(src, "0"),
-                              _xyz_mu2e(src, "1"), src[["px", "py", "pz"]].to_numpy(float),
-                              lambda m, a, h, q0, q1, d: L.chord_u(m, a, q0, q1))
+        x0, x1 = _paste_local(st, geom.mid[js], geom.dir[js], geom.halflen[js], geom.radius,
+                              _xyz_mu2e(src, "0", geom.origin), _xyz_mu2e(src, "1", geom.origin),
+                              src[["px", "py", "pz"]].to_numpy(float),
+                              lambda m, a, h, q0, q1, d: L.chord_u(m, a, q0, q1), geom.origin)
         for j, c in enumerate("xyz"):
             new[f"{c}0"], new[f"{c}1"] = x0[:, j], x1[:, j]
     new["px"] = new["py"] = new["pz"] = 0.0      # secondary momentum is not in the library (digi uses step type)
@@ -894,12 +897,13 @@ def add_offaxis_secondaries(steps, parts, sampler, geom):
     new["t"] = t_anc + st.dt.to_numpy()
     if v2:
         from trkfastsim.sim import library as L
-        p0, p1 = _paste_local(st, geom.mid[js], geom.dir[js], geom.halflen[js], geom.radius, _xyz_mu2e(anc, "0"),
-                              _xyz_mu2e(anc, "1"), anc[["px", "py", "pz"]].to_numpy(float),
-                              lambda m, a, h, q0, q1, d: L.line_u(m, a, h, q0, d))
+        p0, p1 = _paste_local(st, geom.mid[js], geom.dir[js], geom.halflen[js], geom.radius,
+                              _xyz_mu2e(anc, "0", geom.origin), _xyz_mu2e(anc, "1", geom.origin),
+                              anc[["px", "py", "pz"]].to_numpy(float),
+                              lambda m, a, h, q0, q1, d: L.line_u(m, a, h, q0, d), geom.origin)
     else:
-        p0 = geometry.to_detector(geom.mid[js] - geom.dir[js] * half[:, None])
-        p1 = geometry.to_detector(geom.mid[js] + geom.dir[js] * half[:, None])
+        p0 = geometry.to_detector(geom.mid[js] - geom.dir[js] * half[:, None], geom.origin)
+        p1 = geometry.to_detector(geom.mid[js] + geom.dir[js] * half[:, None], geom.origin)
     for j, c in enumerate("xyz"):
         new[f"{c}0"], new[f"{c}1"] = p0[:, j], p1[:, j]
         new[f"p{c}"] = 0.0
@@ -932,7 +936,7 @@ def add_offaxis_secondaries(steps, parts, sampler, geom):
 PATH_EXTEND = 4000.0   # straight extension before the interior start and after the last kink [mm]
 
 
-def _path_vertices(mu, sel, o, d, p_start, t_off, p0_all, kinks):
+def _path_vertices(mu, sel, o, d, p_start, t_off, p0_all, kinks, origin=geometry.DETECTOR_ORIGIN_EXTRACTED):
     """The transported muon path as ordered vertices (detector frame), for the tracker VD crossings (surfaces.py).
 
     Per muon: a point PATH_EXTEND before the interior start, the start (top of the support rings), then for each kink the
@@ -960,7 +964,7 @@ def _path_vertices(mu, sel, o, d, p_start, t_off, p0_all, kinks):
     order = np.lexsort((path, i0))
     v = pd.DataFrame({k: mu[k].to_numpy()[i0[order]] for k in KEY})
     v["sp"] = mu.mukey.to_numpy()[i0[order]] if "mukey" in mu.columns else 1   # the muon's key (1..n per event)
-    xyz = geometry.to_detector(pos[order])
+    xyz = geometry.to_detector(pos[order], origin)
     for j, c in enumerate("xyz"):
         v[c] = xyz[:, j]
         v[f"u{c}"] = dirs[order][:, j]
@@ -1073,7 +1077,7 @@ def make_steps(gen, geom, rng, air_loss=True, stage="A", world=None, sampler=Non
             ek = dict(ek, path=ek["path"] + fin["path"][ek["it"]])
             kinks = {k: np.concatenate([kinks[k], ek[k]]) for k in kinks}
         make_steps.path_vertices = _path_vertices(mu, sel, o, d, p_start, t_off, p0_all=np.sqrt(
-            mu.px ** 2 + mu.py ** 2 + mu.pz ** 2).to_numpy(), kinks=kinks)
+            mu.px ** 2 + mu.py ** 2 + mu.pz ** 2).to_numpy(), kinks=kinks, origin=geom.origin)
         it = sel[tr_["it"]]
         js = tr_["js"]
         w0, w1, dirs = tr_["pos0"], tr_["pos1"], tr_["dir"]
@@ -1134,8 +1138,8 @@ def make_steps(gen, geom, rng, air_loss=True, stage="A", world=None, sampler=Non
             sel if interior is not None and interior_msc else None, t_int0 if interior is not None and interior_msc
             else None, dict(ledger.Arms(writer="momentum" if air_loss else "none").as_dict(),
                             **ledger.core_world_convention()))
-    pos0 = geometry.to_detector(w0)
-    pos1 = geometry.to_detector(w1)
+    pos0 = geometry.to_detector(w0, geom.origin)
+    pos1 = geometry.to_detector(w1, geom.origin)
     steps = pd.DataFrame({k: mu[k].to_numpy()[it] for k in KEY})
     steps["nsgs"] = np.bincount(it, minlength=len(mu))[it]
     steps["sid"] = geom.sid[js]

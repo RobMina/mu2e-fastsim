@@ -91,3 +91,77 @@ def test_chain_charges_flag_routes_to_resident(monkeypatch):
         assert seen
     for k in off:
         np.testing.assert_array_equal(off[k], on[k], err_msg=k)
+
+
+@pytest.mark.slow   # compiles both paths in float32 (CI shard time)
+def test_float32_photon_tables_two_stage_equals_resident():
+    """Approximation photon_float=float32: tables built with photon_float="float32" run the photon kernels in float32;
+    the two-stage and resident paths still give the same charges, and the arrival times are float32 values widened to
+    float64 on the host."""
+    cpu = jax.devices("cpu")[0]
+    with jax.default_device(cpu):
+        geom, cfg, tabs, steps, pdg, cond = setup()
+        tabs32 = {k: photons_jax.DeviceTable(v.L, "float32") for k, v in tabs.items()}
+        assert all(t.dtype == np.float32 and t.prob.dtype == np.float32 for t in tabs32.values())
+        a, na, ra = two_stage(geom, cfg, tabs32, steps, pdg, cond, 1 << 23)
+        b, nb, rb = resident_path(geom, cfg, tabs32, steps, pdg, cond, 1 << 23)
+        _, _, t = photons_jax.make_photons(steps, pdg, geom, cfg.response, tabs32, cond.deviation,
+                                           np.random.default_rng(SEED), jax.random.PRNGKey(SEED))
+    assert len(a["chan"]) > 50 and na == nb
+    for k in ("chan", "time", "charge", "pe", "photon"):
+        np.testing.assert_array_equal(a[k], b[k], err_msg=k)
+        assert a[k].dtype == b[k].dtype, k
+    np.testing.assert_array_equal(ra, rb)
+    assert t.dtype == np.float64 and len(t) > 50
+    np.testing.assert_array_equal(t, t.astype(np.float32).astype(np.float64))
+    with pytest.raises(ValueError, match="photon_float"):
+        photons_jax.photon_dtype("bfloat16")
+
+
+
+def test_photon_float_refuses_other_floats():
+    assert photons_jax.photon_dtype("float32") == np.float32
+    with pytest.raises(ValueError, match="photon_float"):
+        photons_jax.photon_dtype("bfloat16")
+
+
+def test_chain_refuses_tables_of_another_photon_level():
+    """chain.charges refuses photon tables whose float or stride is not the level its config records."""
+    geom, cfg, tabs, steps, pdg, cond = setup()
+    chain._check_photon_tables(tabs, cfg)                               # the default tables, the default config
+    if photons_jax.photon_dtype(None) == np.float32:
+        pytest.skip("device float32: the default tables are float32 tables")
+    with pytest.raises(ValueError, match="photon table"):
+        chain._check_photon_tables(tabs, replace(cfg, photon_float="float32"))
+
+
+def test_photon_stride_is_refused_without_the_library_stride(monkeypatch):
+    """Approximation photon_substeps is fail-closed: without scint-fibre-fastsim's substep stride a table with
+    photon_stride above 1 is refused (the library's stride is hidden when it has one)."""
+    from scintfibrefastsim.response import arrivals_jax as lib
+    monkeypatch.delattr(lib, "kernel_substeps", raising=False)
+    geom, cfg, tabs, steps, pdg, cond = setup()
+    with pytest.raises(RuntimeError, match="substep stride"):
+        photons_jax.DeviceTable(next(iter(tabs.values())).L, photon_stride=4)
+
+
+@pytest.mark.slow   # compiles both paths with the stride (CI shard time)
+def test_photon_stride_two_stage_equals_resident():
+    """Approximation photon_substeps: tables built with photon_stride=4 take 4 substeps as one in kernel A on both
+    paths (the same charges, the same photon law within the quantisation)."""
+    from scintfibrefastsim.response import arrivals_jax as lib
+    if not hasattr(lib, "kernel_substeps"):
+        pytest.skip("needs scint-fibre-fastsim with the substep stride")
+    cpu = jax.devices("cpu")[0]
+    with jax.default_device(cpu):
+        geom, cfg, tabs, steps, pdg, cond = setup()
+        tabs4 = {k: photons_jax.DeviceTable(v.L, photon_stride=4) for k, v in tabs.items()}
+        assert all(t.stride == 4 for t in tabs4.values())
+        a, na, ra = two_stage(geom, cfg, tabs4, steps, pdg, cond, 1 << 23)
+        b, nb, rb = resident_path(geom, cfg, tabs4, steps, pdg, cond, 1 << 23)
+        ref, nref, _ = two_stage(geom, cfg, tabs, steps, pdg, cond, 1 << 23)
+    assert len(a["chan"]) > 50 and na == nb
+    for k in ("chan", "time", "charge", "pe", "photon"):
+        np.testing.assert_array_equal(a[k], b[k], err_msg=k)
+    np.testing.assert_array_equal(ra, rb)
+    assert abs(na / nref - 1) < 0.1 + 5 / np.sqrt(nref)          # the same law within the quantisation

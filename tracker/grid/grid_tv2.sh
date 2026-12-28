@@ -9,6 +9,10 @@ set -o pipefail
 OUTDIR="${1:?need OUTDIR (pnfs scratch)}"
 ARM="${ARM:?fast|g4}"; LIST_PNFS="${LIST_PNFS:?}"; FCL_PNFS="${FCL_PNFS:?}"; CODE_TARBALL="${CODE_TARBALL:?}"
 NEVTS="${NEVTS:--1}"; K="${PROCESS:?}"
+# RECO_GEOMETRY (e.g. extracted_v06): reconstruction geometry epilog (TrkFastSim/fcl/geom_reco_<name>.fcl) on the digi,
+# reco and ntuple jobs; unset = the fcls' own geometry. The simulation geometry is the fast table's (steps --geometry).
+RECO_GEOMETRY="${RECO_GEOMETRY:-}"
+reco_geom() { [ -z "$RECO_GEOMETRY" ] || printf '#include "TrkFastSim/fcl/geom_reco_%s.fcl"\n' "$RECO_GEOMETRY" >> "$1"; }
 OWNER="${OWNER:?need OWNER, the owner field of the output file names (submit_tv2.sh passes TRKFS_OWNER)}"
 echo "=== grid_tv2: arm $ARM shard $K host $(hostname) $(date -u)"
 
@@ -57,6 +61,7 @@ if [ "$ARM" = fast ]; then
 else
   printf '#include "digi_g4_alltrig.fcl"\n' > fcl/digi.fcl
 fi
+reco_geom fcl/digi.fcl
 /usr/bin/time -v mu2e -c fcl/digi.fcl -S inputs.txt -o "$DIG" -n "$NEVTS" > digi.log 2>&1 || { tail -40 digi.log; echo "DIGI FAILED"; exit 3; }
 T1=$(date +%s)
 rm -f input_*.art
@@ -65,10 +70,13 @@ if [ "${DUMP:-0}" = 1 ]; then
   printf '#include "reco_kkts_extrap_nofilter_v04.fcl"\nphysics.analyzers.trkdump : { module_type : StrawHitTableDumper  ProtonBunchTimeTag : @local::physics.producers.makeSH.ProtonBunchTimeTag }\nphysics.EndPath : [ @sequence::physics.EndPath, trkdump ]\nservices.TFileService.fileName : "%s"\n' "$HIT" > fcl/reco_dump.fcl
   RECO=fcl/reco_dump.fcl
 fi
+if [ -n "$RECO_GEOMETRY" ]; then printf '#include "%s"\n' "$(basename "$RECO")" > fcl/reco_geom.fcl; reco_geom fcl/reco_geom.fcl; RECO=fcl/reco_geom.fcl; fi
 mu2e -c $RECO -s "$DIG" --output "$MCS" > reco.log 2>&1 || { tail -40 reco.log; echo "RECO FAILED"; exit 3; }
 T2=$(date +%s)
 if [ "$HAVE_NTS" = 0 ]; then
-  mu2e -c fcl/ntuple_kkts_extrap_v04.fcl -s "$MCS" -T "$NTS" > ntuple.log 2>&1 || { tail -40 ntuple.log; echo "NTUPLE FAILED"; exit 4; }
+  NTF=fcl/ntuple_kkts_extrap_v04.fcl
+  if [ -n "$RECO_GEOMETRY" ]; then printf '#include "ntuple_kkts_extrap_v04.fcl"\n' > fcl/ntuple_geom.fcl; reco_geom fcl/ntuple_geom.fcl; NTF=fcl/ntuple_geom.fcl; fi
+  mu2e -c $NTF -s "$MCS" -T "$NTS" > ntuple.log 2>&1 || { tail -40 ntuple.log; echo "NTUPLE FAILED"; exit 4; }
 else
   echo "ntuple exists, not remade" > ntuple.log
 fi

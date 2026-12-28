@@ -32,6 +32,7 @@ sampler's (:func:`entrants.sample`), so the W7 setting is passed explicitly.
 from __future__ import annotations
 
 import dataclasses
+import warnings
 
 import numpy as np
 from hepsimlib import donors as D
@@ -40,16 +41,21 @@ from . import device_chain as dc
 from .showers import entrants as E
 
 __all__ = ["pack_entrants", "entrants_batch", "sample_entrants", "near_edge", "make_entrant_chain", "STAT_NAMES",
-           "W7_DEFAULT", "W7_LIBRARY_HASH"]
+           "W7_DEFAULT", "W7_WINDOW_TIERS", "W7_LIBRARY_HASH", "resolve_window_tiers", "event_keys", "entrant_uniforms"]
 
 # W7's default shower source: the per-entrant library (decision 2026-11-20 after the held-out comparison and the A100
 # rate check) with the nearest-donor rule, far entrants on the cell rule (decision 2026-11-20 after the fresh held-out
 # split and its A100 rate check): the pack_entrants settings and the content hash of the library they were validated with
+# The nearest search runs in window tiers by default (decision 2026-12-27: exact, the same clusters as the full window
+# in float32 and float64, and 1.22x / 1.11x faster on one CPU core); window_tiers="default" resolves to this plan for
+# the nearest rule with k=1 (resolve_window_tiers) and to no tiers otherwise.
+W7_WINDOW_TIERS = ((0.4, 0.25), (0.3, 0.75))
 W7_DEFAULT = dict(placement="crystal", key_neighbors=8, d_edge=0.0, psi_bins=None, selection="nearest", nearest_k=1,
-                  max_entry_distance=20.0, far="cell")
+                  max_entry_distance=20.0, far="cell", window_tiers="default")
 W7_LIBRARY_HASH = "406bd7b463e3e0a6fb74764da73ee6bb2d4464992ec8d953fdf68a730c09e898"
 
 SPECIES_GROUPS = len(E.SPECIES_NAMES)        # e-, e+, gamma, other
+FEATURE_FLOATS = (None, "library")           # pack_entrants(feature_float=): entry features in float64 or the dtype
 FACE_GROUPS = len(E.SUPPORTED_FACES)         # front, inner
 STAT_NAMES = ("draws", "fallback", "edge", "far", "unsupported", "steps", "mapped", "g4_steps")
 
@@ -89,8 +95,23 @@ def _cell_tables(library, disk_ids, psi_bins=None):
     return table, fallback, order, starts, counts, (ne, nc, npos, npsi)
 
 
+def resolve_window_tiers(window_tiers, selection="nearest", nearest_k=1):
+    """pack_entrants' window_tiers: "default" -> :data:`W7_WINDOW_TIERS` for the nearest rule with k=1 (no tiers
+    otherwise); None or "off" -> no tiers; a plan -> the plan as tuples of floats (validated by pack_entrants)."""
+    if isinstance(window_tiers, str):
+        if window_tiers == "default":
+            return W7_WINDOW_TIERS if selection == "nearest" and int(nearest_k) == 1 else None
+        if window_tiers == "off":
+            return None
+        raise ValueError(f'window_tiers must be "default", "off", None or a plan, not {window_tiers!r}')
+    if window_tiers is None:
+        return None
+    return tuple(tuple(float(x) for x in t) for t in window_tiers)
+
+
 def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=None, pixel=8.0, candidate_width=12,
-                  d_edge=0.0, selection="cell", nearest_k=1, max_entry_distance=20.0, far="g4", dtype=np.float64):
+                  d_edge=0.0, selection="cell", nearest_k=1, max_entry_distance=20.0, far="g4", dtype=np.float64,
+                  window_tiers=None, feature_float=None):
     """Pack an entrant library (:func:`entrants.build` / :func:`entrants.load`) into a
     :class:`device_chain.DeviceLibrary` for :func:`make_entrant_chain`.
 
@@ -101,7 +122,15 @@ def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=Non
     donor in entry point; far entrants are edge entrants with ``far="g4"``); ``d_edge`` [mm] the edge rule (front entrants within this
     distance of the disk's inner or outer radius are not drawn); ``dtype`` the precision of positions, frames and
     geometry (cell lookup, draws and times stay double). The disks must share the global axes (the Mu2e layout):
-    the host rotation about the disk axis then equals the device's rotation in global x-y."""
+    the host rotation about the disk axis then equals the device's rotation in global x-y.
+
+    ``window_tiers`` (nearest rule with ``nearest_k=1``, exact; None here, "default" in :data:`W7_DEFAULT`:
+    :func:`resolve_window_tiers`): ((fraction of the queries, fraction of the window), ...) for hepsimlib's
+    nearest_in_window_tiered_jax; queries sorted by the key window they need run in
+    tiers of shorter windows, the rest in the full window, with the full window for the whole batch whenever a tier
+    is too narrow: the same donors. ``feature_float`` (opt-in approximation W7 ``entry_features_float``): None keeps
+    the entry features and the nearest-rule distances in float64; "library" computes them in ``dtype`` (no float64
+    casts in a float32 chain; the nearest key and azimuth tables in ``dtype``)."""
     import jax.numpy as jnp
     if placement not in ("crystal", "geometric"):
         raise ValueError("placement must be crystal or geometric")
@@ -120,6 +149,21 @@ def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=Non
             raise ValueError("the device nearest rule needs a finite max_entry_distance")
         if psi_bins is not None:
             raise ValueError("psi_bins applies to the cell rule only")
+    if feature_float not in FEATURE_FLOATS:
+        raise ValueError(f"feature_float must be one of {FEATURE_FLOATS}, not {feature_float!r}")
+    default_tiers = isinstance(window_tiers, str) and window_tiers == "default"
+    window_tiers = resolve_window_tiers(window_tiers, selection, nearest_k)
+    if window_tiers is not None:
+        if selection != "nearest" or nearest_k != 1:
+            raise ValueError("window_tiers needs the nearest rule with nearest_k=1")
+        if not hasattr(D, "nearest_in_window_tiered_jax"):
+            raise RuntimeError("window_tiers needs hepsimlib with donors.nearest_in_window_tiered_jax")
+        window_tiers = tuple((float(f), float(w)) for f, w in window_tiers)
+        if (not window_tiers or not all(0.0 < f < 1.0 and 0.0 < w < 1.0 for f, w in window_tiers)
+                or sum(f for f, _ in window_tiers) >= 1.0
+                or any(b[1] <= a_[1] for a_, b in zip(window_tiers, window_tiers[1:]))):
+            raise ValueError("window_tiers needs (query fraction, window fraction) pairs in (0, 1), window fractions "
+                             f"increasing and query fractions summing below 1: {window_tiers}")
     disk_ids = np.asarray(library["geometry_disk_disk"])
     if np.any(np.diff(disk_ids) <= 0):
         raise ValueError("disk geometry must be sorted")
@@ -187,11 +231,28 @@ def pack_entrants(library, *, placement="crystal", key_neighbors=0, psi_bins=Non
     if selection == "nearest":
         a.update(_nearest_tables(library, disk_ids, shape, float(max_entry_distance)))
         nearest_meta = dict(max_group=int(a["near_count"].max(initial=0)), window=int(a.pop("near_window")))
+        if feature_float == "library":
+            for k in ("near_key", "near_phi"):
+                a[k] = np.asarray(a[k], dtype)
+        if window_tiers is not None:
+            W = nearest_meta["window"]
+            widths = [max(1, int(np.ceil(w * W))) for _, w in window_tiers]
+            plan = tuple((f, wd) for (f, _), wd in zip(window_tiers, widths) if wd < W)   # narrower than the window
+            nearest_meta["window_tiers_requested"] = window_tiers
+            try:
+                nearest_meta["window_tiers"] = D.window_tiers(W, plan) if plan else None
+            except ValueError:   # a window too small for distinct widths
+                nearest_meta["window_tiers"] = None
+            if nearest_meta["window_tiers"] is None and not default_tiers:   # untiered: the same donors, no speed-up
+                # (quiet for the W7 default on a library too small for tiers: the caller asked for nothing)
+                warnings.warn(f"window_tiers {window_tiers}: no distinct tier narrower than the window ({W} rows); "
+                              "the nearest search runs untiered", RuntimeWarning, stacklevel=2)
     meta = dict(entrants=int(len(phi)), steps=int(len(step_crystal)), occupied_cells=int(len(counts)),
                 max_cell=int(counts.max(initial=0)), max_steps=int(np.diff(a["offsets"]).max(initial=0)),
                 d_edge=float(d_edge), key_neighbors=int(key_neighbors),
                 psi_bins=psi_bins, dtype=np.dtype(dtype).name, selection=selection, nearest_k=int(nearest_k),
-                max_entry_distance=float(max_entry_distance), far=far, library="entrants", **nearest_meta)
+                max_entry_distance=float(max_entry_distance), far=far, library="entrants",
+                feature_float=feature_float, **nearest_meta)
     return dc.DeviceLibrary({k: jnp.asarray(v) for k, v in a.items()}, shape, int(key_neighbors), placement, n_pix,
                             float(pixel), meta)
 
@@ -222,11 +283,15 @@ def near_edge(face, local_position, inner, outer, d_edge):
         np.zeros(len(rho), bool)
 
 
-def entrants_batch(entrants, timing, n_entrants, n_events):
+def entrants_batch(entrants, timing, n_entrants, n_events, event_id=None):
     """Pad entrants (several per event allowed) and per-event timing for :func:`make_entrant_chain`.
 
     ``entrants``: ``event`` (batch-local), ``pdg``, ``face``, ``disk``, ``time``, ``local_position`` (N,3),
-    ``local_momentum`` (N,3). ``timing`` as :func:`device_chain.entries_batch`. Returns (q, t) of NumPy arrays."""
+    ``local_momentum`` (N,3). ``timing`` as :func:`device_chain.entries_batch`. ``event_id`` (optional, one
+    nonnegative int64 per batch event, unique in the run, e.g. run << 40 | subrun << 20 | event): the chain then
+    draws each event's random numbers from that id (:func:`make_entrant_chain`), so the results do not depend on how
+    the events are batched; ``q["rank"]`` holds each entrant's index among its event's entrants (in input order).
+    Returns (q, t) of NumPy arrays."""
     m = len(entrants["event"])
     if m > n_entrants:
         raise ValueError("more entrants than the batch capacity")
@@ -243,14 +308,31 @@ def entrants_batch(entrants, timing, n_entrants, n_events):
     empty = {k: np.zeros((0, 3) if k in ("position", "direction") else 0)
              for k in ("energy", "cosine", "radius", "disk", "time", "position", "direction")}
     _, t = dc.entries_batch(empty, timing, np.zeros(0, np.int64), n_events)
+    if event_id is not None:
+        event_id = np.asarray(event_id, np.int64)
+        if event_id.ndim != 1 or len(event_id) > n_events or np.any(event_id < 0):
+            raise ValueError("event_id needs one nonnegative id per batch event")
+        if len(np.unique(event_id)) != len(event_id):
+            raise ValueError("event ids must be unique")
+        ids = np.full(n_events, -1, np.int64)                 # padding events (no entrants) keep -1
+        ids[:len(event_id)] = event_id
+        t["event_id"] = ids
+        ev = q["event"][:m]
+        order = np.argsort(ev, kind="stable")
+        first = np.searchsorted(ev[order], ev[order])
+        rank = np.zeros(n_entrants, np.int64)
+        rank[order] = np.arange(m) - first
+        q["rank"] = rank
     return q, t
 
 
-def _features(q):
-    """Device twin of :func:`entrants.entry_features` (float64): energy, cosine, key, azimuth, radius, species."""
+def _features(q, dtype=None):
+    """Device twin of :func:`entrants.entry_features` (float64, or ``dtype``: pack_entrants feature_float): energy,
+    cosine, key, azimuth, radius, species."""
     import jax.numpy as jnp
-    lp = q["local_position"].astype(jnp.float64)
-    lm = q["local_momentum"].astype(jnp.float64)
+    dtype = jnp.float64 if dtype is None else dtype
+    lp = q["local_position"].astype(dtype)
+    lm = q["local_momentum"].astype(dtype)
     pdg = q["pdg"]
     species = jnp.where(pdg == 11, 0, jnp.where(pdg == -11, 1, jnp.where(pdg == 22, 2, 3)))
     p = jnp.sqrt(jnp.sum(lm * lm, axis=1))
@@ -268,6 +350,25 @@ def _features(q):
     return energy, cosine, key, phi, rho, species, psi
 
 
+def event_keys(key, event_id):
+    """One random key per batch event: ``key`` folded with the event id's high and low 32-bit words."""
+    import jax
+    import jax.numpy as jnp
+    event_id = event_id.astype(jnp.int64)
+    hi = (event_id >> 32).astype(jnp.uint32)
+    lo = (event_id & 0xFFFFFFFF).astype(jnp.uint32)
+    return jax.vmap(lambda h, l: jax.random.fold_in(jax.random.fold_in(key, h), l))(hi, lo)
+
+
+def entrant_uniforms(key, event_id, event, rank):
+    """One uniform in [0, 1) per entrant row from its event's key (:func:`event_keys`) folded with its rank."""
+    import jax
+    import jax.numpy as jnp
+    ke = event_keys(key, event_id)[event]
+    k = jax.vmap(jax.random.fold_in)(ke, rank.astype(jnp.uint32))
+    return jax.vmap(lambda kk: jax.random.uniform(kk, (), jnp.float64))(k)
+
+
 def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
     """Donor row per entrant (-1: no donor), fallback (another cell or outside the bins), edge (left to full
     simulation by the edge rule, or far from any donor under the nearest rule with ``far="g4"``), entry-disk slot and
@@ -275,7 +376,8 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
     import jax.numpy as jnp
     a = lib.arrays
     pdt = a["centers"].dtype
-    energy, cosine, key, phi, rho, species, psi = _features(q)
+    fdt = pdt if lib.meta.get("feature_float") == "library" else jnp.float64
+    energy, cosine, key, phi, rho, species, psi = _features(q, fdt)
 
     locate = D.cell_index_jax          # closed upper edge, as entrants.cells
     inner = q["face"] == E.INNER
@@ -297,7 +399,7 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
     fallback = oe | oc | op | ~known | a["cell_fallback"][g, flat]
     d_edge = lib.meta["d_edge"]
     if d_edge > 0:
-        lo, hi = a["inner"][slot].astype(jnp.float64), a["outer"][slot].astype(jnp.float64)
+        lo, hi = a["inner"][slot].astype(fdt), a["outer"][slot].astype(fdt)
         edge = (q["face"] == E.FRONT) & (jnp.minimum(rho - lo, hi - rho) < d_edge) & q["valid"]
     else:
         edge = jnp.zeros(q["valid"].shape, bool)
@@ -305,17 +407,26 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
     start, count = a["starts"][o], a["counts"][o]
     donor = D.cell_draw_jax(a["order"], start, count, uniform)
     K = lib.radius_neighbors          # key_neighbors (DeviceLibrary's neighbour field)
+    nearest_rule = lib.meta.get("selection") == "nearest"
+    kpool_args = None
     if K:
         # the K nearest in the position key within the cell, as device_chain.sample_donors' radius neighbours; the
         # bisection runs in a device loop (unrolled and fused with the entry features, the XLA CPU compile takes hours)
         draw = (uniform * K).astype(jnp.int64)
         kk = a["key_sorted"]          # packed on the host: a device gather here makes the CPU compile take hours
         iters = int(max(lib.meta["max_cell"], 1)).bit_length() + 1
-        eligible = D.key_pool_jax(kk, a["key_order"], a["entry_key"], start, count, key, K, iters)
-        pooled = jnp.take_along_axis(eligible, jnp.minimum(draw, K - 1)[:, None], axis=1)[:, 0]
-        donor = jnp.where(count <= K, donor, pooled)
+
+        def kpool(st, ct, kq, dr, kk=kk, iters=iters):     # bound now: the nearest search below rebinds iters
+            eligible = D.key_pool_jax(kk, a["key_order"], a["entry_key"], st, ct, kq, K, iters)
+            return jnp.take_along_axis(eligible, jnp.minimum(dr, K - 1)[:, None], axis=1)[:, 0]
+        if nearest_rule:
+            # under the nearest rule the cell draw serves only the far entrants (far="cell"; none with far="g4"):
+            # the K-pool runs after the nearest search, on those rows only (_far_kpool)
+            kpool_args = (kpool, draw)
+        else:
+            donor = jnp.where(count <= K, donor, kpool(start, count, key, draw))
     far = jnp.zeros(q["valid"].shape, bool)
-    if lib.meta.get("selection") == "nearest":
+    if nearest_rule:
         W, kq = lib.meta["window"], lib.meta["nearest_k"]
         dmax = lib.meta["max_entry_distance"]
         g5 = (g * ne + ie) * nc + ic
@@ -325,19 +436,29 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
         nk = a["near_key"]
         iters = int(max(lib.meta["max_group"], 1)).bit_length() + 1
 
-        def entry_d2(ci):
-            # entries.entry_distance2 on the window: the donor's 180-degree image counts (fold_half_turn)
-            dphi = phi[:, None] - a["near_phi"][ci]
+        def entry_d2(ci, qi=None):
+            # entries.entry_distance2 on the window: the donor's 180-degree image counts (fold_half_turn); qi: the
+            # queries of a tier (nearest_in_window_tiered_jax), None for all
+            pick = (lambda v: v) if qi is None else (lambda v: v[qi])
+            dphi = pick(phi)[:, None] - a["near_phi"][ci]
             dphi = dphi - jnp.round(dphi / jnp.pi) * jnp.pi
             dk = nk[ci]
-            kk_, rr = key[:, None], rho[:, None]
-            return jnp.where(inner[:, None], (kk_ - dk) ** 2 + (rr * dphi) ** 2,
+            kk_, rr = pick(key)[:, None], pick(rho)[:, None]
+            return jnp.where(pick(inner)[:, None], (kk_ - dk) ** 2 + (rr * dphi) ** 2,
                              kk_ * kk_ + dk * dk - 2.0 * kk_ * dk * jnp.cos(dphi))
-        # k = 1 (nearest_argmin): the nearest donor, ties to the lowest library row, without sorting the window
-        nearest, far = D.nearest_in_window_jax(nk, a["near_order"], st5, ct5, key, dmax, W, iters, entry_d2, uniform,
-                                               k=kq, argmin=lib.meta.get("nearest_argmin", True))
+        tiers = lib.meta.get("window_tiers")
+        if tiers and kq == 1 and lib.meta.get("nearest_argmin", True):
+            # the same nearest donors in need-sorted tiers of shorter windows (full window when a tier is too narrow)
+            nearest, far = D.nearest_in_window_tiered_jax(nk, a["near_order"], st5, ct5, key, dmax, W, iters,
+                                                          entry_d2, tiers)
+        else:
+            # k = 1 (nearest_argmin): the nearest donor, ties to the lowest library row, without sorting the window
+            nearest, far = D.nearest_in_window_jax(nk, a["near_order"], st5, ct5, key, dmax, W, iters, entry_d2,
+                                                   uniform, k=kq, argmin=lib.meta.get("nearest_argmin", True))
         far = far & q["valid"]
         if lib.meta["far"] == "cell":
+            if kpool_args is not None:
+                donor = _far_kpool(*kpool_args, donor, far & (count > K), start, count, key)
             donor = jnp.where(far, donor, nearest)
             fallback = jnp.where(far, fallback, oe | oc | op | ~known)
         else:
@@ -351,6 +472,33 @@ def sample_entrants(lib: dc.DeviceLibrary, q, uniform, return_far=False):
     return donor, fallback & q["valid"], edge, slot, position
 
 
+FAR_POOL_FRACTION = 8      # K-pool rows for the far entrants: 1 / 8 of the entrant rows (CE: about 4.5 % far)
+
+
+def _far_kpool(kpool, draw, donor, need, start, count, key):
+    """``donor`` with the K-pool draw on the rows ``need`` (far entrants in cells of more than K entries), the other
+    rows unchanged. The rows are gathered into a block of 1 / FAR_POOL_FRACTION of the rows and the pool runs on that
+    block; a batch with more such rows runs it on every row. Either way each row gets the same pool draw as the pool
+    over all rows (the pool is computed row by row)."""
+    import jax
+    import jax.numpy as jnp
+    m = donor.shape[0]
+    cap = max(64, -(-m // FAR_POOL_FRACTION))
+    if cap >= m:
+        return jnp.where(need, kpool(start, count, key, draw), donor)
+    n = jnp.sum(need)
+
+    def block(_):
+        idx = jnp.nonzero(need, size=cap, fill_value=0)[0]
+        pooled = kpool(start[idx], count[idx], key[idx], draw[idx])
+        dest = jnp.where(jnp.arange(cap) < n, idx, m)           # padding slots write nowhere
+        return donor.at[dest].set(pooled, mode="drop")
+
+    def every_row(_):
+        return jnp.where(need, kpool(start, count, key, draw), donor)
+    return jax.lax.cond(n <= cap, block, every_row, None)
+
+
 def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.Caps = dc.Caps(),
                        digi_response="parametric", truth=False):
     """Return ``chain(q, t, key, uniform=None, g4=None, *, arrays=None)``: entrants -> clusters, one jitted call per
@@ -359,7 +507,11 @@ def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.
     ``q``/``t`` from :func:`entrants_batch` (``t`` has ``caps.events`` rows; ``q`` any number of entrant rows);
     ``uniform`` (per entrant, in [0,1)) replaces the draw's random numbers, for tests; ``g4`` (optional) Geant4
     CaloShowerSteps in the :func:`device_chain.steps_batch` layout that join the drawn steps (the edge entrants'
-    full simulation). ``caps.steps`` bounds the drawn steps. The result has the layout of
+    full simulation). ``caps.steps`` bounds the drawn steps. With ``t["event_id"]`` (:func:`entrants_batch`
+    ``event_id``) the donor draws, the parametric hit draws and the reco bunch-time smear come from per-event keys
+    (``key`` folded with the event id, then the entrant's rank or the crystal), so an event's result does not depend
+    on the batch it is in, the batch size or the capacities; the waveform response keeps per-batch draws. Without
+    it every draw comes from the call's ``key`` over the batch arrays. The result has the layout of
     :func:`device_chain.make_chain` plus ``edge`` (per entrant) and the stats :data:`STAT_NAMES`.
     ``digi_response``, ``truth`` and ``arrays`` (values of the traced response arrays,
     :data:`device_chain.TRACED_RESPONSE`; with the parametric hit response only
@@ -382,8 +534,10 @@ def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.
         lb = dataclasses.replace(lib, arrays=arrays)
         rs = dc._with_arrays(resp, rarrays)     # the response with its traced arrays (the call's arguments)
         k_draw, k_pe, k_digi, k_pbt = jax.random.split(key, 4)
+        by_id = "event_id" in t      # per-event keys: draws independent of the batching (entrants_batch event_id)
         if uniform is None:
-            uniform = jax.random.uniform(k_draw, q["valid"].shape, dtype=jnp.float64)
+            uniform = (entrant_uniforms(k_draw, t["event_id"], q["event"], q["rank"]) if by_id else
+                       jax.random.uniform(k_draw, q["valid"].shape, dtype=jnp.float64))
         donor, fallback, edge, slot, position, far = sample_entrants(lb, q, uniform, return_far=True)
         qq = dict(q, position=position, time=q["time"].astype(jnp.float64))
         st, over_steps = dc.gather_steps(lb, qq, donor, slot, caps.steps)
@@ -423,8 +577,9 @@ def make_entrant_chain(lib: dc.DeviceLibrary, resp: dc.DeviceResponse, caps: dc.
                       unsupported=jnp.sum(q["valid"] & ~edge & (donor < 0)), steps=jnp.sum(st["valid"]),
                       mapped=jnp.sum(mapped), g4_steps=n_g4)
         if table is not None:
-            hits, over_resp, stats = dc.param_hits(rs, table, ev, t, sc, crystal, depth, mapped, k_pe,
-                                                   dc._smeared_pbt(rs, t, k_pbt), caps)
+            pbt = dc._smeared_pbt(rs, t, k_pbt, event_keys(k_pbt, t["event_id"]) if by_id else None)
+            hits, over_resp, stats = dc.param_hits(rs, table, ev, t, sc, crystal, depth, mapped, k_pe, pbt, caps,
+                                                   event_keys=event_keys(k_pe, t["event_id"]) if by_id else None)
             cl, over_cl = dc.clusters(rs, with_truth(hits), B, caps)
             over = dict(steps=over_steps, **over_resp, **over_cl)
             stats.update(common, photoelectrons=jnp.float64(0), digis=jnp.int64(0), hits=jnp.sum(hits["ok"]))

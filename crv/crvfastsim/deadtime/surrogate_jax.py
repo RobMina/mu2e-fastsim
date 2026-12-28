@@ -13,7 +13,9 @@ microbunches each, the library resident on the device:
   (microbunch, unit, bin) the layers above threshold in the lookback window, the onset layers, the bin of the k-th
   layer deposit, the zone of the bin, the context and activity classes, the key levels (``surrogate._levels``, the
   same function), as ``surrogate._features`` / ``_context`` / ``_classes`` compute them for the pairs with steps. The
-  activity edges compare as their ceilings (exact for integer counts in either float).
+  activity edges compare as their ceilings (exact for integer counts in either float); with ``activity_scope``
+  "sector_type" the onset cells are summed per (microbunch, sector type) and each unit compares with its type's
+  edges.
 - Lookup: per level (finest first) ``searchsorted`` in the level's sorted unique keys; a cell resolves at the first
   level holding its key with at least ``min_group`` entries (any count at the coarse level) and draws entry
   ``order[first + floor(uniform * count)]``.
@@ -97,6 +99,7 @@ class DeviceSurrogate:
         S.check_library(lib, units)
         self.cfg = cfg = S._config(lib["config"])
         self.nb, self.nl, self.nu = S._bins(cfg), int(units.n_layers), int(units.n)
+        self._agrp, self._nagrp = S._agroup(cfg, units)
         groups = S._groups(lib)
         nlev = 2 + (S._nact(cfg) > 1) + (S._nctx(cfg) > 1)
         if len(groups) != nlev:
@@ -150,6 +153,7 @@ class DeviceSurrogate:
         act_edges = (np.ceil(np.asarray(cfg.activity_edges, float)).astype(np.int64)
                      if cfg.activity_edges is not None else None)
         need, ordered, level_index = list(self._need), list(self._ordered), list(self._level_index)
+        agrp, ng = np.asarray(self._agrp, np.int64), int(self._nagrp)
 
         def run(steps, timing, lib, rand, draw0):
             ev, bar, t0, ed = steps["event"], steps["bar"], steps["t0"], steps["edep"]
@@ -188,14 +192,21 @@ class DeviceSurrogate:
                                       side="right").astype(jnp.int64)
             else:
                 cc = jnp.zeros((U * nu, nb), jnp.int64)
-            ac = (jnp.searchsorted(jnp.asarray(act_edges), act, side="right").astype(jnp.int64)
-                  if act_edges is not None else jnp.zeros(U, jnp.int64))
+            if act_edges is None:
+                ac = jnp.zeros((U, nu), jnp.int64)
+            elif cfg.activity_scope == "bunch":
+                ac = jnp.broadcast_to(jnp.searchsorted(jnp.asarray(act_edges), act, side="right")
+                                      .astype(jnp.int64)[:, None], (U, nu))
+            else:                                          # per (microbunch, sector type), the type's edges
+                per_unit = onset.reshape(U, nu, nb).sum(2)
+                per_grp = jnp.zeros((U, ng), jnp.int64).at[:, agrp].add(per_unit)
+                ac = (jnp.asarray(act_edges)[agrp][None] <= per_grp[:, agrp][..., None]).sum(-1).astype(jnp.int64)
             # flat cells in (microbunch, unit, bin) order: surrogate.apply's order
             flat = jnp.arange(M, dtype=jnp.int64)
             unit = (flat // nb) % nu
             zone = jnp.asarray(zone_of_bin)[flat % nb]
             nlay, cur, eb, cc = nlay.reshape(M), cur.reshape(M), eb.reshape(M).astype(jnp.int64), cc.reshape(M)
-            ac = jnp.repeat(ac, nu * nb)
+            ac = jnp.repeat(ac.reshape(U * nu), nb)
             want = S._levels(unit, zone, nlay, cur, eb, cc, ac, cfg)
             live = nlay > 0
             if explicit:
@@ -268,7 +279,7 @@ class DeviceSurrogate:
     def pack(self, cols, timing, a, b, b0, rows):
         """Device inputs of the steps [a, b) of microbunches [b0, b0 + u), padded to rows and u (cols: the batch's
         event, bar, t0, edep columns)."""
-        k, U = b - a, self.u
+        k = b - a
         st = {}
         for name, dt in (("event", np.int32), ("bar", np.int32), ("t0", self.dtype), ("edep", self.dtype)):
             v = np.zeros(rows, dt)
@@ -276,13 +287,17 @@ class DeviceSurrogate:
             st[name] = v
         st["valid"] = np.zeros(rows, bool)
         st["valid"][:k] = True
-        n = min(U, len(timing.mc_pbtime) - b0)
+        return st, self.pack_timing(timing, b0)
+
+    def pack_timing(self, timing, b0):
+        """The MC and reconstructed bunch times of microbunches [b0, b0 + u), padded to u."""
+        n = min(self.u, len(timing.mc_pbtime) - b0)
         tm = {}
         for name in ("mc_pbtime", "reco_pbtime"):
-            v = np.zeros(U, self.dtype)
+            v = np.zeros(self.u, self.dtype)
             v[:n] = np.asarray(getattr(timing, name), float)[b0:b0 + n]
             tm[name] = v
-        return st, tm
+        return tm
 
     def apply(self, steps, timing, seed=0, draws=None, grow=True):
         """surrogate.apply on the device: the coincidence table of a batch of microbunches (events are timing rows,
@@ -302,20 +317,69 @@ class DeviceSurrogate:
         n, U = len(timing.mc_pbtime), self.u
         edges = np.searchsorted(ev, np.arange(0, n + U, U))
         prof["pack_s"] += time.perf_counter() - t0
+
+        def groups():
+            for g, b0 in enumerate(range(0, n, U)):
+                a, b = int(edges[g]), int(edges[g + 1])
+                rows = self.tier_for(b - a)
+                t0 = time.perf_counter()
+                st, tm = self.pack(cols, timing, a, b, b0, rows)
+                prof["pack_s"] += time.perf_counter() - t0
+                t0 = time.perf_counter()
+                args = jax.block_until_ready(jax.device_put((st, tm)))
+                t1 = time.perf_counter()
+                prof["put_s"] += t1 - t0
+                prof["put_bytes"] += sum(int(v.nbytes) for v in (*st.values(), *tm.values()))
+                self.stats["device_s"] += t1 - t0
+                yield b0, rows, args
+        return self._respond(groups(), seed, draws, grow)
+
+    def apply_mixed(self, pools, batch, timing, seed=0, draws=None, grow=True):
+        """apply on the steps of a devicemix.Batch overlaid on the device from devicemix.DevicePools (the table
+        apply gives on fastmc.overlay's steps of the same donors): no host steps, no step transfer."""
+        import jax
+        if pools.dtype != self.dtype:
+            raise ValueError(f"pools in {pools.dtype}, surrogate in {self.dtype}")
+        n, U = batch.n, self.u
+        if n != len(timing.mc_pbtime):
+            raise ValueError(f"{n} microbunches for {len(timing.mc_pbtime)} timing rows")
+        prof = self.stats["profile"]
+        for k in ("mix_s", "mix_put_s", "mix_put_bytes"):
+            prof.setdefault(k, 0)
+
+        def groups():
+            for b0 in range(0, n, U):
+                rows = self.tier_for(pools.rows(batch, b0, U))
+                p0 = dict(pools.stats["profile"])
+                t0 = time.perf_counter()
+                st, compile_s = pools.overlay(batch, b0, U, rows)
+                dt = time.perf_counter() - t0 - compile_s
+                self.stats["compile_s"] += compile_s
+                self.stats["compiles"] += int(compile_s > 0)
+                pp = pools.stats["profile"]
+                prof["mix_put_s"] += pp["put_s"] - p0["put_s"]
+                prof["mix_put_bytes"] += pp["put_bytes"] - p0["put_bytes"]
+                prof["mix_s"] += dt
+                self.stats["device_s"] += dt
+                t0 = time.perf_counter()
+                tm = self.pack_timing(timing, b0)
+                prof["pack_s"] += time.perf_counter() - t0
+                t0 = time.perf_counter()
+                tm = jax.block_until_ready(jax.device_put(tm))
+                t1 = time.perf_counter()
+                prof["put_s"] += t1 - t0
+                prof["put_bytes"] += sum(int(np.asarray(v).nbytes) for v in tm.values())
+                self.stats["device_s"] += t1 - t0
+                yield b0, rows, (st, tm)
+        return self._respond(groups(), seed, draws, grow)
+
+    def _respond(self, groups, seed, draws, grow):
+        """The surrogate programs over the groups (b0, row tier, device (steps, timing)) -> the table."""
+        import jax
+        prof = self.stats["profile"]
         dev_draws = None if draws is None else jax.device_put(np.asarray(draws, np.float64))
         offset, parts = 0, []
-        for g, b0 in enumerate(range(0, n, U)):
-            a, b = int(edges[g]), int(edges[g + 1])
-            rows = self.tier_for(b - a)
-            t0 = time.perf_counter()
-            st, tm = self.pack(cols, timing, a, b, b0, rows)
-            prof["pack_s"] += time.perf_counter() - t0
-            t0 = time.perf_counter()
-            args = jax.block_until_ready(jax.device_put((st, tm)))
-            t1 = time.perf_counter()
-            prof["put_s"] += t1 - t0
-            prof["put_bytes"] += sum(int(v.nbytes) for v in (*st.values(), *tm.values()))
-            self.stats["device_s"] += t1 - t0
+        for b0, rows, args in groups:
             rand = (jax.random.fold_in(jax.random.key(seed), b0) if dev_draws is None else dev_draws)
             draw0 = np.int64(offset)
             while True:

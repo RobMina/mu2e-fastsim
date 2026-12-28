@@ -12,7 +12,8 @@ draws for the same seed and batch):
           chain's finder), fastmc.coinc_table, fastmc.deadtime_ladder
 
 ``finder="device"`` (opt-in, ``--finder device``; exact; ``"windows"``: its wide rows enumerate the combinations over
-time windows, DEVICE_COINC_WINDOW_TIERS) runs the coincidence finder inside each tier's program
+time windows, DEVICE_COINC_WINDOW_TIERS; ``"blocks"``: the windows finder on hit-capped rows of exact link-blocks,
+DEVICE_COINC_BLOCK_TIERS) runs the coincidence finder inside each tier's program
 instead: ``Adapter.clusters`` (``coinc_jax.find_dense``, the full chain's finder model, with ``cluster_fields`` "on"
 for the ladder's member columns), its hit buffer in ``coinc_tiers`` rows (DEVICE_COINC_TIERS unless the capacity file
 gives them). The fixed-size (masked) cluster arrays come back to the host instead of the pulse table; their live rows
@@ -64,6 +65,14 @@ formats are this route's; the report adds ``surrogate`` (library, its config, u,
 ``s_per_bunch`` (mix, pack, put, device, get, gather, compile, response). Its draws come from JAX keys
 (``fold_in(key(seed + first microbunch of the batch), first microbunch of the group)``): the NumPy surrogate's
 response law (python -m crvfastsim.deadtime.surrogate), another stream.
+
+Device mixing (``--device-mix``, with ``--surrogate``; exact): the pools' step columns stay on the device
+(``crvfastsim.deadtime.devicemix.DevicePools``); the host keeps fastmc.draw's draws (``fastmc.draw_donors``, the same
+generator and order) and ships each group's donor ids, and the device overlays their steps in fastmc.overlay's order
+before the surrogate program. The table equals the one from the host steps; the report adds ``device_mix`` (pool
+bytes, events and steps, donor tiers, donors per microbunch) and ``s_per_bunch`` device_mix (the group's donor
+arrays, their transfer and the overlay program) and device_mix_put (the transfer); the overlay is part of the response
+time, and ``mix`` is then the host draws and the donor bookkeeping (devicemix.DevicePools.batch).
 """
 from __future__ import annotations
 
@@ -104,7 +113,7 @@ NEW_TIER_MARGIN = 1.25        # rows of a new tier above the top one: the group'
 # buffers that scale with the padded step rows of a tier (a new tier above the top one scales them)
 SCALE_ROWS = ("substeps", "photons", "ct1", "ct2", "ct3", "charge_clusters", "digis", "reco_waveforms", "sipm_inputs")
 STEP_GATES = ("device", "host")
-FINDERS = ("host", "device", "windows")
+FINDERS = ("host", "device", "windows", "blocks")
 # finder="device": the hit-buffer tiers [events, hits, slots, cluster_slots] after the [u, coinc_hits] buffer, unless
 # a tier gives its own (the host finder's events reach ~2,500 hits of one sector type; the pairwise finder costs
 # hits^2 per row). Their combinations are slotted per first-stage cluster as the host finder's wide rows
@@ -118,6 +127,17 @@ DEVICE_COINC_TIERS = [[4, 512, 12, 64], [2, 1024, 16, 128], [1, 2048, 16, 256], 
 # the mode: [events, hits, windows] or [events, hits, slots, cluster_slots]).
 DEVICE_COINC_WINDOW_TIERS = [[4, 512, 8], [2, 1024, 8], [1, 2048, 8], [1, 4096, 8]]
 WINDOWS_MAX = 32
+# finder="blocks": the windows finder on rows of a fixed hit width that hold exact link-blocks instead of events
+# (device_crv coinc_rows "blocks": an event above coinc_hits is split as the host finder splits its groups, and each
+# block goes to the narrowest tier that holds it, several blocks per row): [rows, hits, windows]. A row's width bounds
+# a block, not the busiest event, so the rows stay narrow (the finder's clustering costs hits^3 per row) and do not
+# regrow with each new busiest event. Rows grow to BLOCK_ROW_MARGIN x the rows the blocks needed (not bounded by u); a
+# block wider than the widest tier adds a one-row tier of its width (grow_hits), the narrower tiers unchanged. The
+# defaults hold the demand of a census at the run2 intensities (three intensity tiers, 100 microbunches each: blocks
+# of up to 2,239 hits, at most 5 rows of 1,024-hit blocks and 2 blocks above 1,024 hits in a group, up to 18 windows
+# in the widest rows), so a run starts without regrowing: each regrowth recompiles the tier's program.
+DEVICE_COINC_BLOCK_TIERS = [[32, 256, 8], [8, 512, 8], [5, 1024, 9], [2, 2560, 18]]
+BLOCK_ROW_MARGIN = 1.25
 # the device finder's overflow flags: they grow the tier's finder buffers in place (not by promotion)
 COINC_FLAGS = ("crv_coinc_hits", "crv_coinc_tier_events", "crv_coinc_combinations")
 # the largest coinc_combinations (K, slots per side and layer) a regrowth may reach: the finder's dense combination
@@ -137,11 +157,11 @@ _cache_hits = [0]             # persistent-cache hits in this process (one liste
 _listening = [False]
 
 
-def device_coinc_tiers(caps, windows=False):
+def device_coinc_tiers(caps, windows=False, blocks=False):
     """The hit-buffer tiers of the device finder for a tier's capacities: DEVICE_COINC_TIERS' (windows:
-    DEVICE_COINC_WINDOW_TIERS') tiers wider than its coinc_hits (the tiers must widen from it), or one tier of twice
-    coinc_hits."""
-    table = DEVICE_COINC_WINDOW_TIERS if windows else DEVICE_COINC_TIERS
+    DEVICE_COINC_WINDOW_TIERS', blocks: DEVICE_COINC_BLOCK_TIERS') tiers wider than its coinc_hits (the tiers must
+    widen from it), or one tier of twice coinc_hits."""
+    table = DEVICE_COINC_BLOCK_TIERS if blocks else DEVICE_COINC_WINDOW_TIERS if windows else DEVICE_COINC_TIERS
     wider = [list(t) for t in table if t[1] > caps["coinc_hits"]]
     return wider or [[1, 2 * int(caps["coinc_hits"]), *table[-1][2:]]]
 
@@ -149,29 +169,39 @@ def device_coinc_tiers(caps, windows=False):
 HIT_ROW_STEP = 512     # crv_coinc_hits: the widest hit row grows to its demand rounded up to this
 
 
-def grow_hits(caps, usage=None):
+def grow_hits(caps, usage=None, blocks=False):
     """crv_coinc_hits: the widest hit row grows to the failed run's widest event (finder usage coinc_max_hits),
-    rounded up to HIT_ROW_STEP; without a demand it doubles."""
+    rounded up to HIT_ROW_STEP; without a demand it doubles. blocks (rows of blocks): a one-row tier of that width
+    (the widest block's, with the widest tier's windows) is added instead, so the rows of the narrower blocks keep
+    their width."""
     usage = usage or {}
     tier = caps["coinc_tiers"][-1]
     if "coinc_max_hits" in usage:
-        need = int(np.asarray(usage["coinc_max_hits"]))
-        tier[1] = max(tier[1], -(-need // HIT_ROW_STEP) * HIT_ROW_STEP)
+        width = max(tier[1], -(-int(np.asarray(usage["coinc_max_hits"])) // HIT_ROW_STEP) * HIT_ROW_STEP)
     else:
-        tier[1] *= 2
+        width = 2 * tier[1]
+    if not blocks:
+        tier[1] = width
+    elif width > tier[1]:
+        caps["coinc_tiers"].append([1, width, *tier[2:]])
 
 
-def grow_tier_events(caps, u, usage=None):
+def grow_tier_events(caps, u, usage=None, blocks=False):
     """crv_coinc_tier_events: each tier whose rows the failed run's events outnumbered (finder usage
     coinc_tier_<k>_events) grows to that demand, at most u (a group's microbunches); without a demand every tier
-    doubles, at most u."""
+    doubles, at most u. blocks (rows of blocks; the usage counts rows): a tier whose blocks needed more rows than it
+    has grows to BLOCK_ROW_MARGIN x that demand, without the bound u; without a demand every tier doubles."""
     usage = usage or {}
+    cap = (lambda n: n) if blocks else (lambda n: min(n, u))
     for k, tier in enumerate(caps["coinc_tiers"], start=1):
         key = f"coinc_tier_{k}_events"
         if key in usage:
-            tier[0] = max(tier[0], min(int(np.asarray(usage[key])), u))
+            need = int(np.asarray(usage[key]))
+            if blocks and need > tier[0]:
+                need = int(math.ceil(BLOCK_ROW_MARGIN * need))
+            tier[0] = max(tier[0], cap(need))
         elif not any(n.endswith("_events") and n.startswith("coinc_tier_") for n in usage):
-            tier[0] = max(tier[0], min(2 * tier[0], u))
+            tier[0] = max(tier[0], cap(2 * tier[0]))
 
 
 def grow_slots(caps, usage=None):
@@ -358,8 +388,13 @@ class Route:
         caps = json.loads(json.dumps(self.tiers[rows]))
         if self.finder != "host":
             caps["cluster_fields"] = "on"
-            caps.setdefault("coinc_tiers", device_coinc_tiers(caps, windows=self.finder == "windows"))
+            caps.setdefault("coinc_tiers", self._coinc_tiers(caps))
+        if self.finder == "blocks":
+            caps["coinc_rows"] = "blocks"
         return caps
+
+    def _coinc_tiers(self, caps):
+        return device_coinc_tiers(caps, windows=self.finder == "windows", blocks=self.finder == "blocks")
 
     # ---------------------------------------------------------------------------------------------------- programs
     def program(self, rows):
@@ -466,7 +501,7 @@ class Route:
         caps = json.loads(json.dumps(self.tiers[rows]))
         device_finder = self.finder != "host"     # the finder buffers exist only in the device finder's programs
         if device_finder and any(f in COINC_FLAGS for f in flags):
-            caps.setdefault("coinc_tiers", device_coinc_tiers(caps, windows=self.finder == "windows"))
+            caps.setdefault("coinc_tiers", self._coinc_tiers(caps))
         for flag in flags:    # an arrival demand that is only a lower bound grows again on the next run
             if flag in BLOCK_FLAGS and BLOCK_FLAGS[flag][0] in caps:
                 _grow_blocks(caps, *BLOCK_FLAGS[flag], usage, self.block_headroom,
@@ -475,9 +510,9 @@ class Route:
                 for name in GROW[flag]:
                     caps[name] *= 2
             elif device_finder and flag == "crv_coinc_hits":                   # an event over the widest hit row
-                grow_hits(caps, usage)
+                grow_hits(caps, usage, blocks=self.finder == "blocks")
             elif device_finder and flag == "crv_coinc_tier_events":            # more events of a tier than its rows
-                grow_tier_events(caps, self.u, usage)
+                grow_tier_events(caps, self.u, usage, blocks=self.finder == "blocks")
             elif device_finder and flag == "crv_coinc_combinations":
                 grow_slots(caps, usage)
             else:
@@ -535,7 +570,7 @@ class Route:
     def device_coinc(self, steps, timing, seed):
         """fastmc's coincidence table of the microbunches of timing, from the device finder (finder "device")."""
         if self.finder == "host":
-            raise RuntimeError("Route.device_coinc needs finder \"device\" or \"windows\"")
+            raise RuntimeError("Route.device_coinc needs a device finder (\"device\", \"windows\" or \"blocks\")")
         return coinc_from_device(self._run(steps, timing, seed), self.env[1])
 
     def _run(self, steps, timing, seed):
@@ -721,8 +756,9 @@ def _parser():
                     help="where out-of-window steps are dropped: on the device (default) or on the host before the "
                          "rows are packed (fewer rows; another random stream of the same law)")
     ap.add_argument("--finder", choices=FINDERS, default="host",
-                    help="coincidence finder: host (default), device (inside each tier's program; exact) or windows "
-                         "(device, combinations over time windows: no slot caps; exact)")
+                    help="coincidence finder: host (default), device (inside each tier's program; exact), windows "
+                         "(device, combinations over time windows: no slot caps; exact) or blocks (windows on "
+                         "hit-capped rows of exact link-blocks instead of events; exact)")
     ap.add_argument("--surrogate-train", type=Path, default=None, metavar="LIB",
                     help="also build the tabulated coincidence surrogate's library (crvfastsim.deadtime.surrogate) "
                          "from this run's exact coincidences (finder host; plain key: the context classes and "
@@ -736,6 +772,10 @@ def _parser():
     ap.add_argument("--surrogate-capacity", type=int, default=None, metavar="N",
                     help="with --surrogate: coincidence rows per program to start from (default 64 per microbunch); a "
                          "group above it grows it and runs again")
+    ap.add_argument("--device-mix", action="store_true",
+                    help="with --surrogate: hold the pools' step columns on the device and overlay each group there "
+                         "from its donor ids (crvfastsim.deadtime.devicemix; exact: the host draws as fastmc.draw "
+                         "and the device overlays the same steps in the same order)")
     ap.add_argument("--pipeline", action="store_true",
                     help="pack and dispatch the next group while the device runs the current one (the same outputs); "
                          "two groups' programs and buffers are then on the device at once, and the profile's put_s "
@@ -791,7 +831,8 @@ def _json(x):
     return x.item() if isinstance(x, np.generic) else float(x)
 
 
-def _surrogate_report(a, route, lib, precision, approx, law, pools, n_steps, inten, mult, timing, coinc, lad, names):
+def _surrogate_report(a, route, lib, precision, approx, law, pools, n_steps, inten, mult, timing, coinc, lad, names,
+                      dmix=None):
     """--surrogate: the report (the exact route's fields where they apply, plus the surrogate's and the per-microbunch
     timing split) and the coincidence table (fastmc --save-coinc's layout, route "surrogate" as the NumPy
     surrogate writes it)."""
@@ -813,8 +854,15 @@ def _surrogate_report(a, route, lib, precision, approx, law, pools, n_steps, int
                s_per_bunch=dict(mix=timing["mix"] / n, pack=prof["pack_s"] / n, put=prof["put_s"] / n,
                                 device=prof["run_s"] / n, get=prof["get_s"] / n, gather=prof["gather_s"] / n,
                                 compile=compile_s / n, response=timing["response"] / n, response_warm=warm / n,
-                                total_warm=(timing["mix"] + warm) / n),
+                                total_warm=(timing["mix"] + warm) / n,
+                                **({"device_mix": prof.get("mix_s", 0.0) / n,
+                                    "device_mix_put": prof.get("mix_put_s", 0.0) / n} if dmix is not None else {})),
                tiers=list(route.tiers), coinc=int(len(coinc["ev"])),
+               **({"device_mix": dict(pool_bytes=dmix.bytes, pool_events=dmix.n_events, pool_steps=dmix.n_steps,
+                                      donor_tiers=list(dmix.tiers),
+                                      donors_per_bunch=dmix.stats["donors"] / n,
+                                      stats={k: v for k, v in dmix.stats.items() if k != "compile_log"})}
+                  if dmix is not None else {}),
                bunches_per_s_response=n / timing["response"] if timing["response"] else None,
                bunches_per_s_response_warm=n / warm if warm > 0 else None,
                coinc_per_bunch=FM.per_bunch_rates(coinc, n, names),
@@ -847,8 +895,8 @@ def main(argv=None):
             ap.error(f"--surrogate replaces device_crv and the finder: {', '.join(clash)} do not apply")
         if a.surrogate_u is not None and a.surrogate_u < 1:
             ap.error("--surrogate-u must be at least 1")
-    elif a.surrogate_u is not None or a.surrogate_capacity is not None:
-        ap.error("--surrogate-u and --surrogate-capacity need --surrogate")
+    elif a.surrogate_u is not None or a.surrogate_capacity is not None or a.device_mix:
+        ap.error("--surrogate-u, --surrogate-capacity and --device-mix need --surrogate")
     from crvfastsim import compile_cache
     if a.compile_cache:
         compile_cache.enable(a.compile_cache)    # before the first JAX compile
@@ -882,6 +930,10 @@ def main(argv=None):
         from crvfastsim.deadtime import surrogate as SG
         collector = SG.Collector(SG.Units.from_env(env[1], runconfig.REGISTRY[a.rc].counters),
                                  SG.SurrogateConfig(window=tuple(float(x) for x in env[4].window)))
+    dmix = None
+    if a.device_mix:
+        from crvfastsim.deadtime import devicemix as DMX
+        dmix = DMX.DevicePools(pools, dtype=route.dtype)
     t_setup = time.perf_counter() - t0
     rng = np.random.default_rng(a.seed)                 # fastmc.main's draws, in the same order
     law = FM.StockLaw(empirical=tuple(np.load(a.intensity_from)["nprotons"].astype(np.int64).tolist())
@@ -891,15 +943,23 @@ def main(argv=None):
     for b0 in range(0, a.bunches, a.batch):
         b1 = min(b0 + a.batch, a.bunches)
         t0 = time.perf_counter()
-        steps, inten, mult, cursor = FM.draw(pools, b1 - b0, rng, law, approx, cursor)
+        if dmix is not None:          # fastmc.draw's draws; the overlay runs on the device, inside the response
+            inten, mult, donors, cursor = FM.draw_donors(pools, b1 - b0, rng, law, approx, cursor)
+            batch = dmix.batch(b1 - b0, mult, donors)
+            n_steps += batch.n_steps
+        else:
+            steps, inten, mult, cursor = FM.draw(pools, b1 - b0, rng, law, approx, cursor)
+            n_steps += len(steps["event"])
         t_mix += time.perf_counter() - t0
-        n_steps += len(steps["event"])
         inten_all.append(inten), mult_all.append(mult)
         tm = onspill.EventTiming(timing_all.keys[:b1 - b0], timing_all.mc_pbtime[b0:b1],
                                  timing_all.reco_pbtime[b0:b1], timing_all.event_length[b0:b1], law.period)
         t0 = time.perf_counter()
         try:
-            c = respond(steps, tm, route, a.seed + b0)
+            if dmix is not None:
+                c = route.apply_mixed(dmix, batch, tm, seed=a.seed + b0)
+            else:
+                c = respond(steps, tm, route, a.seed + b0)
         except RouteOverflow:         # its regrowths are what the next run needs; any other failure (a compile, the
             if a.save_capacities:     # device memory) may come from the last regrowth itself: not saved
                 _save(route, a)
@@ -921,7 +981,8 @@ def main(argv=None):
     inten, mult = np.concatenate(inten_all), np.concatenate(mult_all)
     if a.surrogate:
         return _surrogate_report(a, route, lib, precision, approx, law, pools, n_steps, inten, mult,
-                                 dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp), coinc, lad, names)
+                                 dict(load=t_load, setup=t_setup, mix=t_mix, response=t_resp), coinc, lad, names,
+                                 dmix)
     rep = dict(route="resident", bunches=a.bunches, batch=a.batch, rc=a.rc, precision=precision.NAME,
                approximations=dataclasses.asdict(approx), seed=a.seed,
                compile_cache=compile_cache.describe(),   # also a cache set by JAX_COMPILATION_CACHE_DIR

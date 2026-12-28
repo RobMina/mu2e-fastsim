@@ -169,27 +169,49 @@ def load_pool(root_path, log_path, stream, name=None):
 def draw(pools, n, rng, law=StockLaw(), approx=Approximations(), cursor=None):
     """n microbunches -> (steps dict with run/subrun/event keys, intensity [n], donors per stream [n, 4]).
     pools: {stream: [Pool, ...]}; a stream's files form one pool, drawn with replacement (approx.pool_mode
-    "randomReplace") or sequentially from a random start as the stock mixer does ("sequential")."""
+    "randomReplace") or sequentially from a random start as the stock mixer does ("sequential"). The draws
+    (``draw_donors``) and the overlay (``overlay``) are separate steps: a device route can overlay the same donors
+    from pools held on the device (crvfastsim.deadtime.devicemix)."""
+    inten, mult, donors, cursor = draw_donors(pools, n, rng, law, approx, cursor)
+    return overlay(pools, n, mult, donors), inten, mult, cursor
+
+
+def draw_donors(pools, n, rng, law=StockLaw(), approx=Approximations(), cursor=None):
+    """The random part of ``draw``, in its order: intensity [n], multiplicities [n, 4] and per stream the donor
+    events drawn (indices into the stream's files laid end to end, in draw order: the owners are
+    repeat(arange(n), mult[:, js])), and the updated cursor."""
     rates = law.rates()
     inten = law.intensity(rng, n)
     mult = rng.poisson(inten[:, None] * np.array([rates[s] for s in STREAMS])[None, :])
-    cols, evs = [], []
     cursor = dict(cursor or {})
+    donors = []
     for js, s in enumerate(STREAMS):
         plist = pools.get(s, [])
         if not plist:
             raise ValueError(f"no pool for stream {s}")
-        sizes = np.array([p.nevents for p in plist], np.int64)
-        base = np.r_[0, np.cumsum(sizes)]
+        nev = int(sum(p.nevents for p in plist))
         total = int(mult[:, js].sum())
         if approx.pool_mode == "randomReplace":
-            donor = rng.integers(base[-1], size=total)
+            donor = rng.integers(nev, size=total)
         elif approx.pool_mode == "sequential":
-            c = cursor.get(s, int(rng.integers(base[-1])))
-            donor = (c + np.arange(total)) % base[-1]
-            cursor[s] = int((c + total) % base[-1])
+            c = cursor.get(s, int(rng.integers(nev)))
+            donor = (c + np.arange(total)) % nev
+            cursor[s] = int((c + total) % nev)
         else:
             raise ValueError("pool_mode: randomReplace or sequential")
+        donors.append(donor)
+    return inten, mult, donors, cursor
+
+
+def overlay(pools, n, mult, donors):
+    """The donors' steps of ``draw_donors`` overlaid on their microbunches: steps sorted by event (stable), within an
+    event by stream, then pool file, then draw order, each donor's steps in pool order."""
+    cols, evs = [], []
+    for js, s in enumerate(STREAMS):
+        plist = pools[s]
+        sizes = np.array([p.nevents for p in plist], np.int64)
+        base = np.r_[0, np.cumsum(sizes)]
+        donor = donors[js]
         owner = np.repeat(np.arange(n), mult[:, js])
         f = np.searchsorted(base, donor, side="right") - 1
         local = donor - base[f]
@@ -213,7 +235,7 @@ def draw(pools, n, rng, law=StockLaw(), approx=Approximations(), cursor=None):
     o = np.argsort(ev, kind="stable")
     steps = {k: v[o] for k, v in steps.items()}
     steps.update(run=np.ones(len(o), np.int64), subrun=np.zeros(len(o), np.int64), event=ev[o].astype(np.int64))
-    return steps, inten, mult, cursor
+    return steps
 
 
 def event_timing(n, rng, law=StockLaw(), phase0=None):

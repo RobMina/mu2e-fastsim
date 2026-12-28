@@ -34,7 +34,7 @@ P_EDGES = np.array([0.0, 500.0, 750.0, 1000.0, 1500.0, 2000.0, 3000.0, 5000.0, 1
 COL_EDGES = np.array([0.0, 50.0, 150.0, 300.0, 450.0, 600.0, 1e9])                               # g/cm2 above the plane
 
 
-def _arm(paths):
+def _arm(paths, origin=geometry.DETECTOR_ORIGIN_EXTRACTED):
     s = T.read_many(paths, "sgsteps")
     p = T.read_many(paths, "particles", T.KEY + ["key", "pdg", "ismcprim"]).rename(columns={"key": "sp"})
     s = s.merge(p, on=T.KEY + ["sp"], how="inner")
@@ -43,7 +43,7 @@ def _arm(paths):
     s = s.merge(f[f.pass_trk].reset_index()[T.KEY], on=T.KEY)
     first = s.sort_values("t").groupby(T.KEY, sort=False).first().reset_index()
     first["p_first"] = np.sqrt(first.px ** 2 + first.py ** 2 + first.pz ** 2)
-    pos = geometry.to_mu2e(first[["x0", "y0", "z0"]].to_numpy())   # step positions are detector frame, gen is Mu2e
+    pos = geometry.to_mu2e(first[["x0", "y0", "z0"]].to_numpy(), origin)   # step positions are detector frame, gen is Mu2e
     first["x_first"], first["y_first"], first["z_first"] = pos[:, 0], pos[:, 1], pos[:, 2]
     for c in ("px", "py", "pz"):
         first["u" + c[1]] = first[c] / first.p_first
@@ -171,7 +171,7 @@ def run(inputs, outdir, compare=None, gdml=None, **kw):
     d = gen[["px", "py", "pz"]].to_numpy() / gen.p_gen.to_numpy()[:, None]
     near = st.near_tracker(o, d, geom, y_pl).astype(bool)
     gen["miss_mm"] = _miss_distance(o, d, geom, y_pl)
-    f, r = _arm(fast_paths), _arm(g4_paths)
+    f, r = _arm(fast_paths, geom.origin), _arm(g4_paths, geom.origin)
     ev = gen[near].reset_index(drop=True)
     ev = ev.merge(f, on=T.KEY, how="left").merge(r.rename(columns={c: c + "_g4" for c in r.columns if c not in T.KEY}),
                                                  on=T.KEY, how="left")

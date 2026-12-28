@@ -76,6 +76,18 @@ def run(a):
     settings.update({k: v for k, v in (("selection", a.selection), ("nearest_k", a.nearest_k),
                                        ("max_entry_distance", a.max_entry_distance), ("far", a.far)) if v is not None})
     g4_far = settings["selection"] == "nearest" and settings["far"] == "g4"
+    if a.window_tiers in ("off", "default"):
+        settings["window_tiers"] = None if a.window_tiers == "off" else "default"
+    elif a.window_tiers:
+        try:
+            tiers = tuple(tuple(float(x) for x in t.split(":")) for t in a.window_tiers.split(","))
+        except ValueError:
+            tiers = ()
+        if not tiers or any(len(t) != 2 for t in tiers):
+            raise SystemExit(f"--window-tiers needs QUERY_FRACTION:WINDOW_FRACTION[,...], not {a.window_tiers!r}")
+        settings["window_tiers"] = tiers
+    if a.feature_float:
+        settings["feature_float"] = a.feature_float
     lib = ec.pack_entrants(library, dtype=np.dtype(a.dtype), **settings)
     resp = response(a.cal1_inputs, a.dtype)
     B = a.batch
@@ -133,7 +145,10 @@ def run(a):
             timing = {"pbtime": pbt_mc[rows], "mbtime": np.full(m, 1695.0, np.float32),
                       "event_length": np.full(m, 1700.0), "onspill": np.ones(m, bool),
                       "marker": np.full(m, 200.0, np.float32), "crystal_length": np.full(m, 200.0, np.float32)}
-            q, t = ec.entrants_batch(e, timing, n_entrants, B)
+            if (ids[b0:b0 + m, 1:] >> 20).any() or (ids[b0:b0 + m, 0] >> 23).any():
+                raise SystemExit("run/subrun/event ids beyond 23/20/20 bits: the packed event ids would collide")
+            ev_id = (ids[b0:b0 + m, 0] << 40) | (ids[b0:b0 + m, 1] << 20) | ids[b0:b0 + m, 2]
+            q, t = ec.entrants_batch(e, timing, n_entrants, B, event_id=ev_id)
             g4 = None
             if g4_far:
                 # every entrant's own Geant4 steps, tagged with its batch row: the chain keeps those of far entrants
@@ -153,7 +168,12 @@ def run(a):
                                          energy_g4=css["energy_g4"][r], energy_birks=css["energy_birks"][r],
                                          time=css["time"][r],
                                          z_local=css["position"][r, 2] - cpos_z[crystal_row(css["crystal"][r])]), n_g4)
-            key, sub = jax.random.split(key)
+            # parametric: per-event keys (event ids), every batch takes the run's key, results independent of
+            # --batch; the waveform response draws over the batch, so it keeps a key per batch
+            if a.digi_response == "parametric":
+                sub = key
+            else:
+                key, sub = jax.random.split(key)
             res = ec.run(chain, q, t, sub, g4=g4, tolerate_overflow=True)
             for k, v in res["overflow"].items():
                 overflow[k] = overflow.get(k, 0) + int(v)
@@ -167,6 +187,7 @@ def run(a):
         print(f"{Path(tables).name}: {n_ev} events, {len(ent['face'])} entrants; {time.time() - t0:.0f}s", flush=True)
     summary = dict(library=str(a.library), content_hash=lib_hash, w7_library=lib_hash == ec.W7_LIBRARY_HASH,
                    settings={k: v for k, v in settings.items() if k != "psi_bins"}, dtype=a.dtype, seed=a.seed,
+                   window_tiers_plan=lib.meta.get("window_tiers"),     # the plan the run used (None: full window)
                    digi_response=a.digi_response, batch=B, front_definition=front_def, overflow=overflow, stats=stats,
                    census=census, seconds=time.time() - t0)
     (a.out / "summary.json").write_text(json.dumps(summary, indent=1, default=float) + "\n")
@@ -196,6 +217,11 @@ def main(argv=None):
                    help="donor rule (default W7's: nearest): the cell rule or the Mu2eG4 host's nearest entry point")
     p.add_argument("--nearest-k", type=int, default=None, help="nearest rule (default W7's: 1)")
     p.add_argument("--max-entry-distance", type=float, default=None, help="mm, nearest rule (default W7's: 20)")
+    p.add_argument("--window-tiers", default=None, metavar="F:W,...|default|off",
+                   help="nearest rule, k=1: tiers of (query fraction:window fraction), exact (pack_entrants); "
+                        "default W7_WINDOW_TIERS, off for the full window")
+    p.add_argument("--feature-float", choices=["library"], default=None,
+                   help="entry features in the library dtype (approximation entry_features_float)")
     p.add_argument("--far", default=None, choices=("g4", "cell"),
                    help="nearest rule, no donor within the distance (default W7's: cell): the entrant's own Geant4 "
                         "steps (the Mu2eG4 host's behaviour, validation only) or the cell rule")

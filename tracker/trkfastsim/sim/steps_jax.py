@@ -164,10 +164,11 @@ def _group_tail(T, key, L, p, a, tail_k):
     return tt, jnp.sum(ovn | ove)
 
 
-def _envelope_exit(o, d, frame=None):
-    """steps._envelope_exit (o in the kernel frame of origin `frame`)."""
+def _envelope_exit(o, d, frame=None, origin=geometry.DETECTOR_ORIGIN_EXTRACTED):
+    """steps._envelope_exit (o in the kernel frame of origin `frame`; origin: the DetectorSystem origin)."""
     from trkfastsim.sim import surfaces as S
-    x = o - jnp.asarray(geometry.DETECTOR_ORIGIN_EXTRACTED - frame if df.SINGLE else geometry.DETECTOR_ORIGIN_EXTRACTED)
+    origin = np.asarray(origin, float)
+    x = o - jnp.asarray(origin - frame if df.SINGLE else origin)
     A = d[:, 0] ** 2 + d[:, 1] ** 2
     B = 2 * (x[:, 0] * d[:, 0] + x[:, 1] * d[:, 1])
     C = x[:, 0] ** 2 + x[:, 1] ** 2 - S.R_OUT ** 2
@@ -1036,6 +1037,7 @@ class DeviceInterior:
                 gm = np.array([mi[str(ps.mats[q])] for q in ps.mat], np.int32)
                 self.calo_sets.append(tuple(jnp.asarray(x) for x in (ps.lo, ps.hi, ps.P, gm)) + (float(sign),))
         self.frame = df.frame_of(geom.mid)
+        self.origin = geom.origin
         if df.SINGLE:   # float32: straws, panels, shells and calorimeter in the frame centred on the straws
             T = _shift_tables(T, self.frame)
             self.calo_sets = [(lo_ - self.frame, hi_ - self.frame, _shift_planes(P_, self.frame), gm_, sg)
@@ -1259,7 +1261,7 @@ class DeviceInterior:
         R1 = _rows(N)
         pad = lambda x, v=0.0: jnp.asarray(np.concatenate([x, np.full((R1 - N,) + x.shape[1:], v, x.dtype)]))
         oj, dj = pad(o), jnp.asarray(np.r_[d, np.tile([[0.0, -1.0, 0.0]], (R1 - N, 1))])
-        L = jnp.minimum(jnp.full(R1, float(length)), _envelope_exit(oj, dj, self.frame) + st.ENVELOPE_PAD_MM)
+        L = jnp.minimum(jnp.full(R1, float(length)), _envelope_exit(oj, dj, self.frame, self.origin) + st.ENVELOPE_PAD_MM)
         kt = jax.random.fold_in(key, KEY_EXIT)
         S = {"o": oj, "d": dj, "p": pad(p), "xc": pad(xcum), "trav": jnp.zeros(R1), "length": L,
              "nk": jnp.zeros(R1, jnp.int32),

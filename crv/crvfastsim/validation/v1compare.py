@@ -206,7 +206,7 @@ def set_groups(run_config=None):
     """Sector groups of the comparison: the extracted groups (EX, T1, T2, M) or, for another run configuration, one
     group per sector type of its counters file (Run 2: R1-R6, L1-L3, T1-T5, E1-E2, U, D1-D4, C1-C2; every sector)."""
     global GROUPS
-    if not run_config or run_config == runconfig.DEFAULT:
+    if runconfig.is_extracted(run_config or None):
         GROUPS = dict(EXTRACTED_GROUPS)
         return
     rc = runconfig.get(run_config)

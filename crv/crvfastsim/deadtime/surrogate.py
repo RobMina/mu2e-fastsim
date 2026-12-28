@@ -13,12 +13,18 @@ that made them:
   coincidence layers (SectorMap.k). The zone (with ``window``, the chain's readout window in the same folded frame):
   before the window, each bin within ``edge_ns`` of its start or of its end, inside it, after it. Deposits outside
   the window make no coincidence and those at its edges make truncated ones, so a cell there draws only cells of
-  its own place in the window.
+  its own place in the window. With ``slice_ns`` (opt-in) the inside of the window (without a window: the whole
+  period) is cut into slices of that length from its first bin, each its own zone: the response of a cell depends on
+  where in the microbunch it sits (the busy early part against the quiet late part), which the deposits of its own
+  window do not hold.
 - Context classes (opt-in, both off by default): with ``context_ns``, the onset bins of the cell's unit within
   ``context_ns`` on either side of the cell, outside the cell's own window (``context_side`` "before": only the
   ``context_ns`` before that window), binned in ``context_edges``; with
   ``activity_quantiles``, the onset cells of the cell's microbunch (all units), binned at those quantiles of the
-  training microbunches (the edges are fixed at training and kept in the library's config). A cell's coincidences
+  training microbunches (the edges are fixed at training and kept in the library's config); with
+  ``activity_scope`` "sector_type" (opt-in) the onset cells of the microbunch in the units of the cell's sector type,
+  binned at those quantiles per sector type (a burst in one part of the detector, which the whole-microbunch count
+  dilutes). A cell's coincidences
   depend on the activity around it (pile-up, combinations across tracks), which the deposits of its own window do
   not hold; without these classes the response draws an average over quiet and busy cells and the per-microbunch
   counts vary too little.
@@ -60,6 +66,9 @@ RECORD_ARRAYS = ("pe_layer", "pe_side", "pos")
 RECORD_INTS = ("stype", "nhits", "nlayers", "bar")
 
 
+ACTIVITY_SCOPES = ("bunch", "sector_type")
+
+
 @dataclass(frozen=True)
 class SurrogateConfig:
     bin_ns: float = 25.0
@@ -71,12 +80,28 @@ class SurrogateConfig:
     delay_search_ns: float = 300.0
     window: tuple | None = None          # the chain's readout window (lo, hi) in the folded frame of the bins
     edge_ns: float = 150.0               # bins this close to an edge of the window are keyed one by one
+    slice_ns: float | None = None        # the window's inside (or the period) cut into zones of this length
     context_ns: float | None = None      # context class: onset bins of the unit this close, outside the own window
     context_edges: tuple = (1, 2, 4)     # ... binned at these counts
     context_side: str = "both"           # "both": within context_ns on either side; "before": the context_ns before it
     activity_quantiles: tuple | None = None   # activity class: the microbunch's onset cells, at these quantiles
-    activity_edges: tuple | None = None  # ... of the training microbunches (set at training)
+    activity_edges: tuple | None = None  # ... of the training microbunches (set at training; per group a tuple)
+    activity_scope: str = "bunch"        # activity counted over the microbunch ("bunch") or its sector type
     min_group: int = 1                   # fewer entries under a key: fall back to the next coarser key
+
+    def __post_init__(self):
+        if self.activity_scope not in ACTIVITY_SCOPES:
+            raise ValueError(f"activity_scope {self.activity_scope!r}: one of {ACTIVITY_SCOPES}")
+        if self.activity_scope != "bunch" and self.activity_quantiles is None and self.activity_edges is None:
+            raise ValueError(f"activity_scope {self.activity_scope!r} needs activity_quantiles or activity_edges")
+        e = self.activity_edges
+        if e is not None:
+            nested = [isinstance(x, (tuple, list)) for x in e]
+            if self.activity_scope == "bunch" and any(nested):
+                raise ValueError("activity_edges: one flat tuple of edges with activity_scope 'bunch'")
+            if self.activity_scope != "bunch" and (not e or not all(nested) or len({len(x) for x in e}) != 1
+                                                   or not len(e[0])):
+                raise ValueError("activity_edges: one tuple of edges per group, all of the same nonzero length")
 
 
 def _config(text):
@@ -84,7 +109,7 @@ def _config(text):
     d = json.loads(str(text))
     for k in ("edep_edges", "context_edges", "activity_quantiles", "activity_edges"):
         if d.get(k) is not None:
-            d[k] = tuple(d[k])
+            d[k] = tuple(tuple(x) if isinstance(x, list) else x for x in d[k])
     if d.get("window") is not None:
         d["window"] = tuple(float(x) for x in d["window"])
     return SurrogateConfig(**d)
@@ -93,7 +118,7 @@ def _config(text):
 class Units:
     """Counter units (sector, module) of a CRV geometry: per bar its unit and layer, per unit its sector's k."""
 
-    def __init__(self, sector, module, layer, k_of_sector):
+    def __init__(self, sector, module, layer, k_of_sector, type_of_sector=None):
         sector, module = np.asarray(sector, np.int64), np.asarray(module, np.int64)
         pair = sector * (int(module.max(initial=0)) + 1) + module
         keys, self.unit = np.unique(pair, return_inverse=True)
@@ -106,11 +131,20 @@ class Units:
         first = np.zeros(self.n, np.int64)
         first[self.unit[::-1]] = np.arange(len(self.unit))[::-1]
         self.k = np.asarray(k_of_sector, np.int64)[sector[first]]
+        # per unit its sector type, numbered from 0 (the activity groups of activity_scope "sector_type")
+        if type_of_sector is None:
+            self.atype, self.n_atypes = np.zeros(self.n, np.int64), 1
+            self.atype_values = np.zeros(1, np.int64)
+        else:
+            kinds, inv = np.unique(np.asarray(type_of_sector, np.int64)[sector[first]], return_inverse=True)
+            self.atype, self.n_atypes = inv.astype(np.int64).reshape(-1), len(kinds)
+            self.atype_values = kinds.astype(np.int64)          # the geometry's sector types behind 0..n_atypes-1
 
     @classmethod
     def from_env(cls, geom, counters):
         from .sectors import SectorMap
-        return cls(geom.sector, geom.module, geom.layer, SectorMap(counters).k)
+        sm = SectorMap(counters)
+        return cls(geom.sector, geom.module, geom.layer, sm.k, sm.types)
 
 
 def _bins(cfg):
@@ -147,38 +181,77 @@ def _features(steps, timing, units, cfg):
     return pe_, pu, nlay, cur, eb, dep.sum(-1)
 
 
+def _slices(cfg):
+    """(bins per slice, slices of the window's inside or of the period); (0, 1) without slice_ns."""
+    if cfg.slice_ns is None:
+        return 0, 1
+    sb = int(round(cfg.slice_ns / cfg.bin_ns))
+    if sb < 1:
+        raise ValueError(f"slice_ns {cfg.slice_ns} is below one bin ({cfg.bin_ns} ns)")
+    if cfg.window is None:
+        inside = _bins(cfg)
+    else:
+        e = int(np.ceil(cfg.edge_ns / cfg.bin_ns))
+        lo, hi = (int(np.floor(w / cfg.bin_ns)) for w in cfg.window)
+        inside = max(hi - lo - 2 * e - 1, 1)
+    return sb, int(np.ceil(inside / sb))
+
+
 def _nzones(cfg):
+    _, ns = _slices(cfg)
     e = int(np.ceil(cfg.edge_ns / cfg.bin_ns))
-    return 1 if cfg.window is None else 4 * e + 5
+    return ns if cfg.window is None else 4 * e + 4 + ns
 
 
 def _zone(bins, cfg):
     """Zone of each time bin against the readout window (0 without one): before it, one zone per bin within
-    edge_ns of its start (either side), inside it, one per bin within edge_ns of its end (either side), after it."""
+    edge_ns of its start (either side), inside it (with slice_ns: one zone per slice of its inside), one per bin
+    within edge_ns of its end (either side), after it. Without a window and with slice_ns: the slice of the bin."""
     bins = np.asarray(bins, np.int64)
+    sb, ns = _slices(cfg)
     if cfg.window is None:
-        return np.zeros(len(bins), np.int64)
+        return np.minimum(bins // sb, ns - 1).astype(np.int64) if sb else np.zeros(len(bins), np.int64)
     e = int(np.ceil(cfg.edge_ns / cfg.bin_ns))
     lo, hi = (int(np.floor(w / cfg.bin_ns)) for w in cfg.window)
     s, t = bins - lo, hi - bins                       # bins after the start bin, bins before the end bin
+    inside = 2 * e + 2 + (np.clip((s - e - 1) // sb, 0, ns - 1) if sb else 0)
     return np.select([s < -e, s <= e, t < -e, t <= e],
-                     [0, 1 + (s + e), 4 * e + 4, 2 * e + 3 + (e - t)], 2 * e + 2).astype(np.int64)
+                     [0, 1 + (s + e), 4 * e + 3 + ns, 2 * e + 2 + ns + (e - t)], inside).astype(np.int64)
 
 
 def _nctx(cfg):
     return 1 if cfg.context_ns is None else len(cfg.context_edges) + 1
 
 
+def _agroup(cfg, units):
+    """Per unit its activity group and the number of groups: one group ("bunch") or the unit's sector type."""
+    if cfg.activity_scope == "bunch":
+        return np.zeros(units.n, np.int64), 1
+    if cfg.activity_scope == "sector_type":
+        return units.atype, units.n_atypes
+    raise ValueError(f"activity_scope {cfg.activity_scope!r}: one of {ACTIVITY_SCOPES}")
+
+
 def _nact(cfg):
-    return 1 if cfg.activity_edges is None else len(cfg.activity_edges) + 1
+    if cfg.activity_edges is None:
+        return 1
+    return (len(cfg.activity_edges) if cfg.activity_scope == "bunch" else len(cfg.activity_edges[0])) + 1
 
 
-def _context(cur, pe_, cfg):
+def _context(cur, pe_, cfg, pu=None, units=None):
     """Per (pair, bin): the onset bins of the pair's unit within context_ns of the bin, outside the bin's own window
-    (the lookback before it and the bin); per pair: the onset cells of its microbunch (all units)."""
+    (the lookback before it and the bin); per pair: the onset cells of its microbunch (all units; with activity_scope
+    "sector_type" those of the units of its unit's sector type, which needs the pairs' units pu and the Units)."""
     onset = (np.asarray(cur) > 0).astype(np.int64)
     nb = onset.shape[1]
-    act = np.bincount(pe_, weights=onset.sum(1), minlength=int(pe_.max(initial=-1)) + 1)[pe_].astype(np.int64)
+    if cfg.activity_scope == "bunch":
+        key = np.asarray(pe_, np.int64)
+    else:
+        if pu is None or units is None:
+            raise ValueError(f"activity_scope {cfg.activity_scope!r} needs the pairs' units")
+        g, ng = _agroup(cfg, units)
+        key = np.asarray(pe_, np.int64) * ng + g[np.asarray(pu, np.int64)]
+    act = np.bincount(key, weights=onset.sum(1), minlength=int(key.max(initial=-1)) + 1)[key].astype(np.int64)
     if cfg.context_ns is None:
         return np.zeros(onset.shape, np.int64), act
     c = int(round(cfg.context_ns / cfg.bin_ns))
@@ -203,10 +276,19 @@ def _context_count(span, b, c, look, side):
     raise ValueError(f"context_side {side!r}: 'both' or 'before'")
 
 
-def _classes(ctx, act, cfg):
+def _classes(ctx, act, cfg, grp=None):
+    """Context and activity classes; with an activity_scope other than "bunch" the edges are per group and grp is
+    each cell's group."""
     cc = np.searchsorted(np.asarray(cfg.context_edges), ctx, side="right") if cfg.context_ns is not None else 0 * ctx
-    ac = (np.searchsorted(np.asarray(cfg.activity_edges), act, side="right") if cfg.activity_edges is not None
-          else 0 * act)
+    act = np.asarray(act)
+    if cfg.activity_edges is None:
+        ac = 0 * act
+    elif cfg.activity_scope == "bunch":
+        ac = np.searchsorted(np.asarray(cfg.activity_edges), act, side="right")
+    else:
+        if grp is None:
+            raise ValueError(f"activity_scope {cfg.activity_scope!r} needs each cell's group")
+        ac = (np.asarray(cfg.activity_edges, float)[np.asarray(grp, np.int64)] <= act[:, None]).sum(1)
     return cc.astype(np.int64), ac.astype(np.int64)
 
 
@@ -242,8 +324,10 @@ class Collector:
         cfg, u = self.cfg, self.units
         n = len(timing.mc_pbtime)
         pe_, pu, nlay, cur, eb, dep = _features(steps, timing, u, cfg)
-        ctx, act = _context(cur, pe_, cfg)
-        self.acts.append(np.bincount(pe_, weights=(cur > 0).sum(1), minlength=n)[:n].astype(np.int64))
+        ctx, act = _context(cur, pe_, cfg, pu, u)
+        g, ng = _agroup(cfg, u)                        # per microbunch and activity group: its onset cells
+        self.acts.append(np.bincount(pe_ * ng + g[pu], weights=(cur > 0).sum(1),
+                                     minlength=n * ng)[:n * ng].reshape(n, ng).astype(np.int64))
         bar = np.asarray(coinc["bar"], np.int64)
         if np.any(bar < 0):
             raise ValueError("surrogate training needs the host finder's coincidence table (first member's bar)")
@@ -331,16 +415,20 @@ class Collector:
             r[k] = r[k] - shift                                   # relative to the cell's bin start
         edges = cfg.activity_edges
         if cfg.activity_quantiles is not None and edges is None:     # fixed here, from the training microbunches
-            edges = tuple(float(x) for x in np.unique(np.quantile(np.concatenate(self.acts),
-                                                                  np.asarray(cfg.activity_quantiles, float))))
+            acts, q = np.concatenate(self.acts), np.asarray(cfg.activity_quantiles, float)   # [microbunches, groups]
+            if cfg.activity_scope == "bunch":
+                edges = tuple(float(x) for x in np.unique(np.quantile(acts[:, 0], q)))
+            else:                      # per group, every quantile kept (equal edges leave a class empty)
+                edges = tuple(tuple(float(x) for x in np.quantile(acts[:, j], q)) for j in range(acts.shape[1]))
         cfg = dataclasses.replace(cfg, delay_ns=delay, activity_edges=edges)
         zone = _zone(cells["bin"], cfg)
-        cc, ac = _classes(cells["ctx"], cells["act"], cfg)
+        cc, ac = _classes(cells["ctx"], cells["act"], cfg, _agroup(cfg, self.units)[0][cells["unit"]])
         levels = _levels(cells["unit"], zone, cells["nlay"], cells["cur"], cells["eb"], cc, ac, cfg)
         ko = np.argsort(levels[0], kind="stable")
         out = dict(config=json.dumps(dataclasses.asdict(cfg)),
                    cell_key=levels[0][ko], cell_first=first[ko], cell_count=count[ko], coarse_key=levels[-1][ko],
                    n_units=self.units.n, n_layers=self.units.n_layers, n_bins=nb,
+                   activity_types=self.units.atype_values,
                    n_bunches=self.n, n_coinc=len(rec["ev"]), n_attributed=int(keep.sum()),
                    unexplained=float(1.0 - keep.mean()) if len(keep) else 0.0)
         out.update({f"key_l{i}": k[ko] for i, k in enumerate(levels[1:-1], 1)})
@@ -385,6 +473,12 @@ def check_library(lib, units):
     want = dict(n_units=units.n, n_layers=units.n_layers, n_bins=_bins(cfg))
     have = {k: int(lib[k]) for k in want if k in lib}
     bad = {k: (have[k], v) for k, v in want.items() if k in have and have[k] != v}
+    if cfg.activity_scope != "bunch" and cfg.activity_edges is not None:
+        ng = _agroup(cfg, units)[1]
+        if len(cfg.activity_edges) != ng:
+            bad["activity_groups"] = (len(cfg.activity_edges), ng)
+        elif "activity_types" in lib and not np.array_equal(np.asarray(lib["activity_types"]), units.atype_values):
+            bad["activity_types"] = (np.asarray(lib["activity_types"]).tolist(), units.atype_values.tolist())
     if bad:
         raise ValueError(f"library built for another geometry (library, here): {bad}")
 
@@ -398,7 +492,7 @@ def apply(steps, timing, lib, units, rng, draws=None, stats=None):
     check_library(lib, units)
     cfg = _config(lib["config"])
     pe_, pu, nlay, cur, eb, _ = _features(steps, timing, units, cfg)
-    ctx, act = _context(cur, pe_, cfg)
+    ctx, act = _context(cur, pe_, cfg, pu, units)
     p_idx, b_idx = np.nonzero(nlay > 0)
     ev, unit, b = pe_[p_idx], pu[p_idx], b_idx
     if draws is not None:
@@ -406,7 +500,7 @@ def apply(steps, timing, lib, units, rng, draws=None, stats=None):
         if len(draws) < len(ev):
             raise ValueError(f"{len(draws)} draws for {len(ev)} cells")
     zone = _zone(b, cfg)
-    cc, ac = _classes(ctx[p_idx, b_idx], act[p_idx], cfg)
+    cc, ac = _classes(ctx[p_idx, b_idx], act[p_idx], cfg, _agroup(cfg, units)[0][unit])
     want = _levels(unit, zone, nlay[p_idx, b_idx], cur[p_idx, b_idx], eb[p_idx, b_idx], cc, ac, cfg)
     groups = _groups(lib)
     if len(groups) != len(want):
@@ -482,6 +576,12 @@ def _parser():
     ap.add_argument("--activity-quantiles", type=_floats, default=None,
                     help="with --train-from: activity class, the microbunch's onset cells binned at these quantiles "
                          "of the training microbunches, comma separated (e.g. 0.5,0.8,0.95); off by default")
+    ap.add_argument("--activity-scope", choices=ACTIVITY_SCOPES, default="bunch",
+                    help="with --train-from: the activity class counts the onset cells of the whole microbunch "
+                         "(default) or of the cell's sector type (quantiles per sector type)")
+    ap.add_argument("--slice-ns", type=float, default=None,
+                    help="with --train-from: time slices, the readout window's inside cut into zones of this length "
+                         "(e.g. 200); off by default")
     ap.add_argument("--min-group", type=int, default=1,
                     help="with --train-from: a key with fewer entries falls back to the next coarser key (default 1)")
     ap.add_argument("--pools", type=Path, required=True, help="manifest JSON of dumped pool files")
@@ -570,8 +670,9 @@ def _train_from(a, pools, units, approx, window):
     if a.min_group < 1:
         raise SystemExit("--min-group must be at least 1")
     cfg = SurrogateConfig(window=window, context_ns=a.context_ns, context_edges=tuple(a.context_edges),
-                          context_side=a.context_side,
-                          activity_quantiles=a.activity_quantiles, min_group=a.min_group)
+                          context_side=a.context_side, slice_ns=a.slice_ns,
+                          activity_quantiles=a.activity_quantiles, activity_scope=a.activity_scope,
+                          min_group=a.min_group)
     collector, cursor = Collector(units, cfg), None
     for b0 in range(0, a.bunches, a.batch):
         b1 = min(b0 + a.batch, a.bunches)
