@@ -28,7 +28,10 @@ Photons (S5, `Chain(photons=...)`): S3a's bremsstrahlung and annihilation photon
 (calo_entry.photon_entrants: uncollided out of the stopper, `photons="uncollided"`, the default; "all" carries every
 one out, an upper bound; None leaves them out, as before 2026-12-28) and join their stop's calo event. The e± library
 of epm_gun holds no photon donors above a few MeV, so a photon entrant needs a library with photons (epm_gun
-photon_fraction) before its clusters mean anything (counts calo_unsupported).
+photon_fraction) before its clusters mean anything (counts calo_unsupported; W7's own gamma donors are low-energy
+shower secondaries). Each photon of at least the threshold takes draws from the run's NumPy stream after S5, so
+with photons on, every later draw differs from a run before photons were carried: reproduce such a run with
+photons=None (golden --photons none).
 
 Saved entrants (`Chain(keep_entrants=True)`, `golden --save-entrants`): each decay's calorimeter entrants (the S5
 input) are returned with the rows, so S5 and G5 can be run again on them with another library (`redo_calo`,
@@ -143,6 +146,8 @@ class Chain:
         from . import calo_entry as CE
         self.photons = photons
         self.photon_e_min = CE.PHOTON_E_MIN_MEV if photon_e_min is None else float(photon_e_min)
+        if not self.photon_e_min >= CE.T_MIN_MEV:
+            raise ValueError(f"photon_e_min {self.photon_e_min} MeV: at least S5's T_MIN_MEV {CE.T_MIN_MEV}")
         self.keep_entrants = bool(keep_entrants)
         from trkfastsim.sim import fieldsteps as fs
         self.stack, self.geom, self.interior = stack, geom, interior
@@ -187,7 +192,7 @@ class Chain:
             ent, cmiss = CE.entrants_from_tracker(final, self.calo_geo, rng)
             if self.photons is not None:
                 pent, pc = CE.photon_entrants(photons, dec, self.ew, self.calo_geo, rng, e_min=self.photon_e_min,
-                                              attenuate=self.photons == "uncollided")
+                                              attenuate=self.photons == "uncollided", pad=EL.PAD_MM)
                 counts.update({k if k == "photons" else f"photon_{k}": v for k, v in pc.items()},
                               photon_entrants=len(pent))
                 if len(pent):

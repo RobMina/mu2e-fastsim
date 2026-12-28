@@ -394,7 +394,8 @@ def photon_entrants(photons, decays, ew, geo, rng, e_min=PHOTON_E_MIN_MEV, atten
     """S5 entrants (`entrants_from_tracker` columns, pdg 22) of S3a's photons (electrons.leave_stopper's photons:
     stop row of `decays`, energy, x, y, z, ux, uy, uz) with energy >= e_min MeV; see the module docstring. ew:
     electrons.ElectronWorld (the stopper's pieces and materials); attenuate False carries every photon out of the
-    stopper (no interaction there: an upper bound beside the uncollided default). Returns (entrants, counts: photons,
+    stopper (no interaction there: an upper bound beside the uncollided default); pad: S3a's box padding
+    (electrons.PAD_MM), the box the photons are made in. Returns (entrants, counts: photons,
     above_e_min, interacted (in the stopper's box), missed (no disk entry, or interacted in the air on the way))."""
     from mu2efastsim import materials
     cols = KEY + ["stop", "pdg", "disk", "face", "time", "T_entry", "lx", "ly", "lz", "lpx", "lpy", "lpz"]

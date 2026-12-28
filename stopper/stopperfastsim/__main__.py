@@ -321,7 +321,8 @@ def cmd_golden(a):
                    interior=not a.no_interior, calo=a.calo_library is not None,
                    calo_library=_abs(a.calo_library), entrants=_abs(a.save_entrants),
                    calo_settings=ch.calo_chain.settings if ch.calo_chain is not None else None,
-                   photons=ch.photons, photon_e_min=ch.photon_e_min,
+                   photons=(ch.photons or "none") if ch.calo_chain is not None else None,
+                   photon_e_min=ch.photon_e_min if ch.photons and ch.calo_chain is not None else None,
                    counts=tot["counts"], seconds=dict(tot["seconds"], setup=t_setup),
                    wall_seconds=time.perf_counter() - t_start)
     with open(a.summary, "w") as fh:
