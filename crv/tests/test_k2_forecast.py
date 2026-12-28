@@ -207,7 +207,8 @@ def test_table_tangents(setup, chunk, dtype):
     """ChordForward(table_tangents=...): without them the forward is the default one (values and jac); with them the
     values are unchanged (the tangents enter at eps = 0), the first N_LOCAL + 2 columns agree and each extra column
     is the derivative along its table tangent: central differences of forwards on tables moved along it (float64;
-    a yield tangent and a delay-shape tangent of the scintillation table)."""
+    a yield tangent and a delay-shape tangent of the scintillation table; the latter also with boundary="fractional",
+    the K2 fit's mode)."""
     s, c = setup, chunk
     L = s["tables"]["synth"]
     rng = np.random.default_rng(7)
@@ -253,6 +254,14 @@ def test_table_tangents(setup, chunk, dtype):
         col = jt[:, :, K.N_LOCAL + 2 + i]
         np.testing.assert_allclose(col, fd, rtol=1e-4, atol=1e-6 * max(1.0, np.abs(fd).max()), err_msg=f"tangent {i}")
         assert np.abs(fd).max() > 0
+    # the delay-shape tangent again in the K2 fit's boundary mode
+    h = 1e-4
+    vu, _ = run({"synth": _tangent_tables(L, h, np.zeros(N), dq)}, boundary="fractional")
+    vd, _ = run({"synth": _tangent_tables(L, -h, np.zeros(N), dq)}, boundary="fractional")
+    fd = (vu - vd) / (2 * h)
+    np.testing.assert_allclose(jft[:, :, K.N_LOCAL + 3], fd, rtol=1e-4, atol=1e-6 * max(1.0, np.abs(fd).max()),
+                               err_msg="delay-shape tangent, fractional boundary")
+    assert np.abs(fd).max() > 0
 
 
 def _chunks(s, seeds=(31, 32, 33), n=(14, 9, 20)):
