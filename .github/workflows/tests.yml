@@ -30,12 +30,15 @@ name: tests
 # compiles all fall on one worker: calo moved off it when test_device_chain.py alone held one worker for 16 min, crv
 # when test_design_swap.py and test_design_below.py each held one for 10-13 min (a few module fixtures are then built
 # once per worker). The longest
-# suites are split by test file into jobs, "suite (<suite> K/N)": beam into three, crv and umbrella into four
+# suites are split by test file into jobs, "suite (<suite> K/N)": beam into three, crv and umbrella into five
 # (.github/ci_shard.py: every test file runs in exactly one shard, balanced by .github/ci_shard_weights.json), each
 # shard with its own compilation cache; the --runslow tier has its own weights. With two shards a cold-cache crv or
-# umbrella shard took 15-16 min; with three, umbrella's balanced shards each summed about 2,350 s of cold-cache test
-# time (about 10-11 min on 4 workers), and a third of the per-PR crv shards ran pytest for over 11 min (2026-12-27):
-# the heaviest shards hit the 15-min limit on slow runners.
+# umbrella shard took 15-16 min; with three, a third of the per-PR crv shards ran pytest for over 11 min (2026-12-27);
+# with four, cold-cache shards (no compilation cache restored) on an AMD EPYC 7763 runner ran pytest for 722-730 s,
+# over the 12-minute pytest limit (2026-12-28). The per-PR crv and umbrella weights are cold-cache times (each file's
+# largest junit sum over the shard jobs that restored no cache; a cold shard's pytest took at most 1.16 x its summed
+# weight / 4), so five shards of about 1,920 s (umbrella) and 2,010 s (crv) bound a cold shard at about 560-580 s on
+# the slowest runner model seen.
 # In the --runslow tier beam's three heaviest device test files (test_ptgt_chain_jax.py, test_tsdevice.py,
 # test_cechain_jax.py) each get a runner of their own (per PR two may share one: the per-PR weights currently put
 # test_cechain_jax.py and test_ptgt_chain_jax.py in one shard; with test_tsdevice.py and test_ptgt_chain_jax.py in one
@@ -120,26 +123,32 @@ jobs:
             dir: crv
             path: crv:core
             deps: '^(crv|core)(/|$)'
-            shard: 1/4
+            shard: 1/5
             cache: crv-s1
           - suite: crv
             dir: crv
             path: crv:core
             deps: '^(crv|core)(/|$)'
-            shard: 2/4
+            shard: 2/5
             cache: crv-s2
           - suite: crv
             dir: crv
             path: crv:core
             deps: '^(crv|core)(/|$)'
-            shard: 3/4
+            shard: 3/5
             cache: crv-s3
           - suite: crv
             dir: crv
             path: crv:core
             deps: '^(crv|core)(/|$)'
-            shard: 4/4
+            shard: 4/5
             cache: crv-s4
+          - suite: crv
+            dir: crv
+            path: crv:core
+            deps: '^(crv|core)(/|$)'
+            shard: 5/5
+            cache: crv-s5
           - suite: tracker
             dir: tracker
             path: tracker:core
@@ -169,26 +178,32 @@ jobs:
             dir: .
             path: beam:core:tracker:crv:cosmic:stopper
             deps: '.'
-            shard: 1/4           # test files split by .github/ci_shard.py; container/tests runs in shard 1
+            shard: 1/5           # test files split by .github/ci_shard.py; container/tests runs in shard 1
             cache: umbrella-s1
           - suite: umbrella
             dir: .
             path: beam:core:tracker:crv:cosmic:stopper
             deps: '.'
-            shard: 2/4
+            shard: 2/5
             cache: umbrella-s2
           - suite: umbrella
             dir: .
             path: beam:core:tracker:crv:cosmic:stopper
             deps: '.'
-            shard: 3/4
+            shard: 3/5
             cache: umbrella-s3
           - suite: umbrella
             dir: .
             path: beam:core:tracker:crv:cosmic:stopper
             deps: '.'
-            shard: 4/4
+            shard: 4/5
             cache: umbrella-s4
+          - suite: umbrella
+            dir: .
+            path: beam:core:tracker:crv:cosmic:stopper
+            deps: '.'
+            shard: 5/5
+            cache: umbrella-s5
           - suite: calo
             dir: calo
             path: calo:beam:core
@@ -341,7 +356,7 @@ jobs:
           # every collected test ran, passed or failed (exit 0 or 1; not a collection error, an interruption, the
           # timeout (124) or a kill): only then are the restored cache entries that no test read dropped before a save
           if [ $rc -le 1 ]; then touch "$RUNNER_TEMP/pytest-finished"; fi
-          if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/4' }}" = 1/4 ]; then
+          if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/5' }}" = 1/5 ]; then
             python -m pytest -q -p no:cacheprovider container/tests || rc=$?
           fi
           exit $rc
