@@ -183,9 +183,9 @@ def test_plan_smooth_nodes_on_an_unread_axis():
     assert len(jobs["line"]) > 0 and set(jobs["axis"]) == {1}                     # no jobs on the smooth axis
 
 
-def _closure_inputs(n=180, sigma=6.0, seed=0):
+def _closure_inputs(n=180, sigma=6.0, seed=0, h_max=2.0, strip=4):
     geom = _geometry()
-    return geom, _lines(n, seed=seed), M.Marginal(sigma_mm=sigma, h_max_mm=2.0, strip_points=4, reach_mm=5.0)
+    return geom, _lines(n, seed=seed), M.Marginal(sigma_mm=sigma, h_max_mm=h_max, strip_points=strip, reach_mm=5.0)
 
 
 def _prior(sigma=0.3, slope=None):
@@ -280,7 +280,8 @@ def test_small_sigma_is_the_exact_chord_likelihood():
 
 @pytest.fixture(scope="module")
 def marginal_closures():
-    geom, lines, mg = _closure_inputs()
+    # 60 lines, 13k node rows: ~4 min a dtype on a CI runner (the 180-line fixture, 50k rows, took 15 min)
+    geom, lines, mg = _closure_inputs(n=60, h_max=2.5, strip=3)
     out = {}
     for dt in ("float64", "float32"):
         out[dt] = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=TRUTH,
