@@ -778,5 +778,25 @@ def mtime():
     pstats.Stats(pr).sort_stats("cumulative").print_stats(30)
 
 
+def msize():
+    """The marginal closure on a smaller fixture: argv[2:] = n_lines h_max_mm strip_points [dtype]; time, node rows,
+    convergence, pulls (the test's checks)."""
+    n, hmax, strip = int(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4])
+    dtype = sys.argv[5] if len(sys.argv) > 5 else "float64"
+    geom = T._geometry()
+    lines = T._lines(n, seed=0)
+    mg = M.Marginal(sigma_mm=6.0, h_max_mm=hmax, strip_points=strip, reach_mm=5.0)
+    t0 = time.time()
+    c = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=T.TRUTH,
+                  seed=7, dtype=dtype, prior=T._prior(slope=2e-3), forward=T._fake_forward(geom),
+                  log=lambda m: say(m) if ("outer" in m or "marginal:" in m or "lost" in m) else None)
+    res = c["fit"]
+    say(f"n {n} h_max {hmax} strip {strip} {dtype}: converged {res['converged']} n_outer {res['n_outer']} halvings "
+        f"{res.get('halvings')} shifts {np.round(res['shifts'], 3).tolist()} time {time.time() - t0:.0f} s")
+    say("max |pull|", max(abs(float(v)) for v in c["pulls"].values()), "pulls_e", c["pulls_e"], "pulls_o", c["pulls_o"])
+    w = np.linalg.eigvalsh(res["cov"])
+    say("cov eig min / max", w.min(), w.max())
+
+
 if __name__ == "__main__":
     globals()[sys.argv[1]]()
