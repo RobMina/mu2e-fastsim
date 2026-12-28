@@ -1894,6 +1894,20 @@ def alignment_block(cov, tmplfit_names=None):
 # ---------------------------------------------------------------------------------------------------------------------
 # CLI
 
+def load_partial(path):
+    """A partial written by the ``partial`` command (NPZ) as the dict ``cosmic_partial`` returns."""
+    with np.load(path, allow_pickle=False) as z:
+        return dict(names=[str(x) for x in z["names"]], febs=z["febs"].tolist(), H_gg=z["H_gg"],
+                    channels=z["channels"], H_gb=z["H_gb"], H_bb=z["H_bb"], n_rows=int(z["n_rows"]),
+                    n_crossings=int(z["n_crossings"]), n_lines=int(z["n_lines"]),
+                    crossings_per_sector=json.loads(str(z["crossings_per_sector"])),
+                    feb_of_channel=z["feb_of_channel"], sector_of_channel=z["sector_of_channel"],
+                    smear=json.loads(str(z["smear"])) if "smear" in z.files else None,
+                    n_chords=int(z["n_chords"]) if "n_chords" in z.files else int(z["n_crossings"]),
+                    cc_channels=z["cc_channels"] if "cc_channels" in z.files else np.zeros((0, 2), np.int64),
+                    H_cc=z["H_cc"] if "H_cc" in z.files else np.zeros((0, 2, 2)))
+
+
 def _setup(args):
     import jax
     jax.config.update("jax_enable_x64", args.dtype == "float64")
@@ -2007,18 +2021,7 @@ def main(argv=None):
     import jax
     jax.config.update("jax_enable_x64", True)
     nom = _nominal(args)
-    parts = []
-    for f in args.partials:
-        with np.load(f, allow_pickle=False) as z:
-            parts.append(dict(names=[str(x) for x in z["names"]], febs=z["febs"].tolist(), H_gg=z["H_gg"],
-                              channels=z["channels"], H_gb=z["H_gb"], H_bb=z["H_bb"], n_rows=int(z["n_rows"]),
-                              n_crossings=int(z["n_crossings"]), n_lines=int(z["n_lines"]),
-                              crossings_per_sector=json.loads(str(z["crossings_per_sector"])),
-                              feb_of_channel=z["feb_of_channel"], sector_of_channel=z["sector_of_channel"],
-                              smear=json.loads(str(z["smear"])) if "smear" in z.files else None,
-                              n_chords=int(z["n_chords"]) if "n_chords" in z.files else int(z["n_crossings"]),
-                              cc_channels=z["cc_channels"] if "cc_channels" in z.files else np.zeros((0, 2), np.int64),
-                              H_cc=z["H_cc"] if "H_cc" in z.files else np.zeros((0, 2, 2))))
+    parts = [load_partial(f) for f in args.partials]
     if args.scale_to_lines:
         parts = scale_partials(parts, args.scale_to_lines)
     align = None

@@ -101,3 +101,31 @@ def test_unbiased_block_is_the_cross_product_of_the_halves():
     np.testing.assert_allclose(Hu[:3, 3:], Jo.T @ (0.5 * (JA + JB)))
     np.testing.assert_allclose(Hu[3:, 3:], 0.5 * (JA.T @ JB + JB.T @ JA))
     np.testing.assert_allclose(Hu, Hu.T)
+
+
+def test_optical_report_removes_the_noise_bias_and_profiles():
+    """On a linear-Gaussian toy with exact tangents Jt and two noisy halves: the report's marginal errors are those of
+    the exact tangents to the noise of the cross product (and well below the single-half ones' bias), the noise ratio
+    sees the added noise, fixing a parameter that shadows an optical one shrinks that one's error."""
+    rng = np.random.default_rng(9)
+    nobs = 400000
+    Jo = rng.normal(size=(nobs, 2))
+    Jt = np.c_[rng.normal(size=nobs), 0.3 * rng.normal(size=nobs) + 0.9 * Jo[:, 0]]      # opt.b shadows o.log_atten
+    sn = 0.5
+    JA = Jt + sn * rng.normal(size=Jt.shape)
+    JB = Jt + sn * rng.normal(size=Jt.shape)
+    keys = ("a", "b")
+    gnames = ["M0.log_atten", "o1"] + K4.names(keys)
+    J = np.c_[Jo, JA, JB]
+    S = J.T @ J
+    rep = K4.optical_report(S, gnames, keys)
+    Jx = np.c_[Jo, Jt]
+    cov = np.linalg.inv(Jx.T @ Jx)
+    for i, k in enumerate(keys):
+        assert rep["sigma"][k] == pytest.approx(np.sqrt(cov[2 + i, 2 + i]), rel=0.02)
+        assert rep["noise_ratio"][k] == pytest.approx(sn ** 2 / np.mean(Jt[:, i] ** 2), rel=0.05)
+    assert not rep["indefinite"] and len(rep["weakest"]) == 2
+    fixed = K4.optical_report(S, gnames, keys, fixed=("*.log_atten",))
+    covf = np.linalg.inv(Jx[:, 1:].T @ Jx[:, 1:])
+    assert fixed["sigma"]["b"] == pytest.approx(np.sqrt(covf[2, 2]), rel=0.02)
+    assert fixed["sigma"]["b"] < 0.5 * rep["sigma"]["b"]

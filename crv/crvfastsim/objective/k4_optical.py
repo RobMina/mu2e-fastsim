@@ -140,4 +140,95 @@ def unbiased_block(H, gnames, keys, halves=HALVES):
     return out, [gnames[i] for i in io] + [f"opt.{k}" for k in keys]
 
 
-__all__ = ["COUNTERS", "SOURCES", "HALVES", "load", "names", "table_tangents", "forward_tangents", "unbiased_block"]
+def optical_report(S, gnames, keys, fixed=(), halves=HALVES, n_weak=6):
+    """Identifiability of the optical parameters from a combined information ``S`` over ``gnames`` (``k2_forecast
+    .combine``: the scan nuisances profiled; the optical columns do not couple to them, so the split-half correction
+    applies after it) holding both halves of each key. Parameters named in ``fixed`` (exact names or ``*suffix``
+    patterns, e.g. ``*.log_atten``) are held fixed; the others are profiled.
+
+    Returns a dict: per key the marginal error ``sigma`` (relative units: of log theta), the conditional error with
+    every other parameter fixed ``sigma_cond``, the noise ratio (single-half minus cross-half diagonal, over the
+    cross-half one: the share of the single-half information that is record noise); the eigen-decomposition of the
+    profiled optical information (eigenvalues ascending, 1 / sigma^2 of each direction, and the weakest ``n_weak``
+    directions); ``indefinite``: the profiled cross-half block has a negative eigenvalue beyond rounding (the records
+    do not resolve that direction: more records, or drop the parameters it loads on)."""
+    from .k2_forecast import _stable_cov
+    S = np.asarray(S, float)
+    keys = [k for k in keys if f"opt.{halves[0]}.{k}" in gnames]
+    gi = {n: i for i, n in enumerate(gnames)}
+    ia = np.array([gi[f"opt.{halves[0]}.{k}"] for k in keys], int)
+    ib = np.array([gi[f"opt.{halves[1]}.{k}"] for k in keys], int)
+    single = 0.5 * (np.diag(S)[ia] + np.diag(S)[ib])
+
+    def is_fixed(n):
+        return any(n == f or (f.startswith("*") and n.endswith(f[1:])) for f in fixed)
+    Hu, nu = unbiased_block(S, gnames, keys, halves)
+    P = len(keys)
+    other = [i for i in range(len(nu) - P) if not is_fixed(nu[i]) and Hu[i, i] > 0]
+    Hoo = Hu[np.ix_(other, other)]
+    Hop = Hu[np.ix_(other, range(len(nu) - P, len(nu)))]
+    Hpp = Hu[-P:, -P:]
+    cov_oo = _stable_cov(Hoo)[0] if len(other) else np.zeros((0, 0))
+    F = Hpp - Hop.T @ cov_oo @ Hop                     # the optical information with the others profiled
+    F = 0.5 * (F + F.T)
+    d = np.sqrt(np.clip(np.diag(F), 1e-300, None))
+    ev, V = np.linalg.eigh(F / np.outer(d, d))
+    indefinite = bool(ev.min() < -1e-9 * max(ev.max(), 1e-300))
+    pos = ev > 1e-12 * max(ev.max(), 1e-300)
+    cov = (V[:, pos] / ev[pos]) @ V[:, pos].T / np.outer(d, d)
+    sig = np.where(np.abs(V[:, ~pos]).max(1, initial=0) > 1e-3, np.inf, np.sqrt(np.clip(np.diag(cov), 0, None)))
+    evr, Vr = np.linalg.eigh(F)
+    weak = [dict(info=float(evr[j]), sigma=float(1 / np.sqrt(evr[j])) if evr[j] > 0 else float("inf"),
+                 direction={k: float(v) for k, v in zip(keys, Vr[:, j]) if abs(v) > 0.05})
+            for j in range(min(n_weak, P))]
+    cross = np.diag(Hpp)
+    return dict(keys=keys, fixed=list(fixed), sigma={k: float(v) for k, v in zip(keys, sig)},
+                sigma_cond={k: float(1 / np.sqrt(v)) if v > 0 else float("inf") for k, v in zip(keys, np.diag(F))},
+                noise_ratio={k: float((a - c) / c) if c > 0 else float("inf") for k, a, c in zip(keys, single, cross)},
+                eigenvalues=[float(x) for x in evr], weakest=weak, indefinite=indefinite,
+                correlation=(cov / np.outer(np.sqrt(np.abs(np.diag(cov))) + 1e-300,
+                                            np.sqrt(np.abs(np.diag(cov))) + 1e-300)).tolist())
+
+
+def main(argv=None):
+    """``report OUT PARTIALS...``: combine K2 partials made with ``--table-tangents`` and write the optical report
+    (JSON) for the variants: the K2 response parameters free, and with the per-module attenuation and T1 reflector
+    fixed (the optical parameters then carry them)."""
+    import argparse
+    from . import k2_forecast as K
+    ap = argparse.ArgumentParser(description=main.__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("report")
+    r.add_argument("out")
+    r.add_argument("partials", nargs="+")
+    r.add_argument("--nominal")
+    r.add_argument("--scale-to-lines", type=float, default=0.0)
+    args = ap.parse_args(argv)
+    import jax
+    jax.config.update("jax_enable_x64", True)
+    nom = K._nominal(args)
+    parts = [K.load_partial(f) for f in args.partials]
+    if args.scale_to_lines:
+        parts = K.scale_partials(parts, args.scale_to_lines)
+    keys = [n.split(".", 2)[2] for n in parts[0]["names"] if n.startswith(f"opt.{HALVES[0]}.")]
+    if not keys:
+        ap.error("the partials have no optical columns (run partial with --table-tangents)")
+    comb = K.combine(parts, nom)
+    free = np.asarray(comb["free"], bool)
+    names = [n for n, f in zip(comb["names"], free) if f]
+    S = np.asarray(comb["S"])[np.ix_(free, free)]
+    out = dict(n_lines=int(sum(p["n_lines"] for p in parts)), n_rows=int(sum(p["n_rows"] for p in parts)),
+               variants={"k2_response_free": optical_report(S, names, keys),
+                         "atten_reflector_fixed": optical_report(S, names, keys,
+                                                                 fixed=("*.log_atten", "*.log_reflector"))})
+    with open(args.out, "w") as fh:
+        json.dump(out, fh, indent=1, allow_nan=True)
+        fh.write("\n")
+
+
+__all__ = ["COUNTERS", "SOURCES", "HALVES", "load", "names", "table_tangents", "forward_tangents", "unbiased_block",
+           "optical_report"]
+
+
+if __name__ == "__main__":
+    main()
