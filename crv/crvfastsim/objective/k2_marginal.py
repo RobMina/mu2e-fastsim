@@ -681,11 +681,17 @@ def sample(mp, layout, x, nom, rng, max_rounds=200):
 GEOMETRY = np.arange(F.G)            # the global indices held by ``hold_geometry`` (module docstring)
 
 
-def fit(make_problem, layout, x0, nom, *, hold_geometry=True, **kw):
+SCORING_TOL = 1e-4          # the marginal's scoring stops at a decrement below this: ~0.01 sigma from the optimum
+
+
+def fit(make_problem, layout, x0, nom, *, hold_geometry=True, scoring_tol=SCORING_TOL, **kw):
     """``k2_fit.fit_problem_rows`` with the marginal likelihood, Louis scoring steps (:func:`step_evaluate`) and the
-    Louis covariance. ``hold_geometry``: every geometry parameter held at its value in ``x0`` (module docstring)."""
+    Louis covariance. ``hold_geometry``: every geometry parameter held at its value in ``x0`` (module docstring).
+    ``scoring_tol``: each iteration costs a Louis evaluate, and below a decrement of 1e-4 the steps move the
+    parameters by ~0.01 sigma; in float32 the NLL's rounding (~3e-6 on 10^4 rows) stops the line search near 1e-6, so
+    the exact fit's 1e-6 made float32 fits run to the iteration limit on steps of 1e-8."""
     return F.fit_problem_rows(make_problem, layout, x0, nom, evaluator=step_evaluate, final_info=final_information,
-                              hold=GEOMETRY if hold_geometry else None, **kw)
+                              hold=GEOMETRY if hold_geometry else None, scoring_tol=scoring_tol, **kw)
 
 
 def pseudo_observations(mp_rows, jobs, nodes, geom, nom, window_ns=None):

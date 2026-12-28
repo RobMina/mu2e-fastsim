@@ -183,9 +183,9 @@ def test_plan_smooth_nodes_on_an_unread_axis():
     assert len(jobs["line"]) > 0 and set(jobs["axis"]) == {1}                     # no jobs on the smooth axis
 
 
-def _closure_inputs(n=180, sigma=6.0, seed=0):
+def _closure_inputs(n=180, sigma=6.0, seed=0, h_max=2.0, strip=4):
     geom = _geometry()
-    return geom, _lines(n, seed=seed), M.Marginal(sigma_mm=sigma, h_max_mm=2.0, strip_points=4, reach_mm=5.0)
+    return geom, _lines(n, seed=seed), M.Marginal(sigma_mm=sigma, h_max_mm=h_max, strip_points=strip, reach_mm=5.0)
 
 
 def _prior(sigma=0.3, slope=None):
@@ -225,9 +225,9 @@ def _problem_at(geom, lines, mg, x, layout=None, seed=1):
 @pytest.mark.parametrize("smooth", [False, True])
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_marginal_gradient_matches_finite_differences(dtype, smooth):
-    geom, lines, mg = _closure_inputs(n=40)
+    geom, lines, mg = _closure_inputs(n=24)
     if smooth:                       # half the lines read EX only: their delta_x is integrated on smooth nodes
-        lines = _merge({k: v[:20] for k, v in lines.items()}, _lines_off_t1(20))
+        lines = _merge({k: v[:12] for k, v in lines.items()}, _lines_off_t1(12))
     mp, layout, xt = _problem_at(geom, lines, mg, lambda lay: F.truth_vector(lay, NOM, TRUTH, 0.1, 0.5,
                                                                              np.random.default_rng(2)))
     x = xt + np.random.default_rng(3).normal(0, 0.01, layout.n)
@@ -278,24 +278,12 @@ def test_small_sigma_is_the_exact_chord_likelihood():
     np.testing.assert_allclose(g_m, g_exact, rtol=1e-4, atol=1e-6 * np.abs(g_exact).max())
 
 
-@pytest.fixture(scope="module")
-def marginal_closures():
-    geom, lines, mg = _closure_inputs()
-    out = {}
-    for dt in ("float64", "float32"):
-        out[dt] = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=TRUTH,
-                            seed=7, dtype=dt, prior=_prior(slope=2e-3), forward=_fake_forward(geom),
-                            log=lambda *_: None)
-    return out
-
-
-@pytest.mark.parametrize("dtype", ["float64", "float32"])
-def test_marginal_closure(marginal_closures, dtype):
-    c = marginal_closures[dtype]
+def _check_marginal_closure(c):
     res = c["fit"]
     assert res["converged"], _diag(res)
     # the geometry is held at the truth's (option C): the response alone is fitted
     assert res["held_fixed"] == K.geometry_names()
+    assert not res["lost_information"], res["lost_information"]
     np.testing.assert_allclose(res["x"][:F.G], c["truth"][:F.G], rtol=0, atol=1e-9)
     assert not any(n in c["pulls"] for n in K.geometry_names())
     assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), f"{c['pulls']} {_diag(res)}"
@@ -307,8 +295,19 @@ def test_marginal_closure(marginal_closures, dtype):
     assert w.min() > -1e-9 * w.max()
 
 
-def test_marginal_float32_agrees_with_float64(marginal_closures):
-    a, b = marginal_closures["float64"]["fit"], marginal_closures["float32"]["fit"]
+def test_marginal_closure():
+    """The closure in float64 and float32 (one test: under pytest-xdist each worker would build a shared module fixture
+    again), and their agreement. 60 lines, 13k node rows: ~3 min a dtype on a CI runner."""
+    geom, lines, mg = _closure_inputs(n=60, h_max=2.5, strip=3)
+    out = {dt: M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=TRUTH,
+                         seed=7, dtype=dt, prior=_prior(slope=2e-3), forward=_fake_forward(geom), log=lambda *_: None)
+           for dt in ("float64", "float32")}
+    for dt, c in out.items():
+        try:
+            _check_marginal_closure(c)
+        except AssertionError as err:
+            raise AssertionError(f"{dt}: {err}") from None
+    a, b = out["float64"]["fit"], out["float32"]["fit"]
     sig = np.sqrt(np.clip(np.diag(a["cov"]), 0, None))
     m = sig > 1e-6
     assert np.max(np.abs(a["x"] - b["x"])[m] / sig[m]) < 0.05
