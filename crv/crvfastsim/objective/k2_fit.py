@@ -1186,7 +1186,7 @@ def _weakest(H, V, names, k=3, top=5):
 # ---------------------------------------------------------------------------------------------------------------------
 # Driver: re-linearised fit
 
-OUTER_HALVINGS = 12        # outer steps halved in one fit at most (a step is halved while the exact NLL rises)
+OUTER_HALVINGS = 6         # outer steps halved in one fit at most (a step is halved while the exact NLL rises)
 
 
 def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=None, t1_null=1, max_outer=6,
