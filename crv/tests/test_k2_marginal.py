@@ -297,6 +297,7 @@ def test_marginal_closure(marginal_closures, dtype):
     assert res["converged"], _diag(res)
     # the geometry is held at the truth's (option C): the response alone is fitted
     assert res["held_fixed"] == K.geometry_names()
+    assert not res["lost_information"], res["lost_information"]
     np.testing.assert_allclose(res["x"][:F.G], c["truth"][:F.G], rtol=0, atol=1e-9)
     assert not any(n in c["pulls"] for n in K.geometry_names())
     assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), f"{c['pulls']} {_diag(res)}"

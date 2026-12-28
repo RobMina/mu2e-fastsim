@@ -997,10 +997,12 @@ def _unit(n, i):
 NO_INFO_REL = 1e-12          # information below this fraction of the largest diagonal counts as none
 
 
-def no_information(H):
-    """Parameters whose information (diagonal of ``H``) is not above ``NO_INFO_REL`` of the largest."""
+def no_information(H, among=None):
+    """Parameters whose information (diagonal of ``H``) is not above ``NO_INFO_REL`` of the largest (of the parameters
+    ``among``, a mask; default all)."""
     d = np.diag(H)
-    return ~(d > NO_INFO_REL * max(float(np.max(d, initial=0.0)), 0.0))
+    ref = d if among is None else d[among]
+    return ~(d > NO_INFO_REL * max(float(np.max(ref, initial=0.0)), 0.0))
 
 
 def unseen_channels(prob, layout):
@@ -1127,7 +1129,10 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
     names = layout.names()
     lost = []
     for it in range(1, max_iter + 1):
-        new = np.flatnonzero(no_information(H) & ~held_mask(V, layout.n))
+        # the scale is that of the moved parameters: a held one (the geometry in the track-offset marginal: a slope
+        # scale's information is ~1e12 in its units) would put a weakly determined threshold below NO_INFO_REL
+        free = ~held_mask(V, layout.n)
+        new = np.flatnonzero(no_information(H, among=free) & free)
         if len(new):                                # information vanished at this point: hold those parameters too
             lost += [names[i] for i in new]
             log(f"# scoring: iteration {it}: {len(new)} parameters lost their information and are held: "

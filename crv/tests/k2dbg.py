@@ -792,7 +792,11 @@ def msize():
                   log=lambda m: say(f"[{time.time() - t0:7.1f}s] {m}") if ("outer" in m or "marginal:" in m or "lost" in m
                                                                      or "scoring" in m) else None)
     res = c["fit"]
-    say("held", res.get("held_fixed", [])[:3], "...", len(res.get("held_fixed", [])))
+    say("held", res.get("held_fixed", [])[:3], "...", len(res.get("held_fixed", [])), "lost", res.get("lost_information"))
+    for nm in ("EX.log_threshold", "T1.log_threshold"):
+        i = F.GI[nm]
+        say(nm, "truth", c["truth"][i], "fit", res["x"][i], "sigma", np.sqrt(max(res["cov"][i, i], 0)),
+            "pull", c["pulls"].get(nm))
     say(f"n {n} h_max {hmax} strip {strip} {dtype}: converged {res['converged']} n_outer {res['n_outer']} halvings "
         f"{res.get('halvings')} shifts {np.round(res['shifts'], 3).tolist()} time {time.time() - t0:.0f} s")
     say("max |pull|", max(abs(float(v)) for v in c["pulls"].values()), "pulls_e", c["pulls_e"], "pulls_o", c["pulls_o"])
