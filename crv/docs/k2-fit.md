@@ -50,9 +50,10 @@ docstring has the full model; this page covers how to use it.
   the slope scales, its module's translations).
   - The clipped chord length is carried exactly between re-linearisations (`clip_fraction`, `chord_span`,
     `clipped_end_terms`), as in the marginal below.
-  - The forward's row structure (substep counts and table keys per chord chunk) is discrete. It is computed once per
-    fit and reused at every reference and finite-difference step (`structure`), so a small geometry move cannot
-    jump a row between structures.
+  - The forward's row structure (substep counts and table keys per chord chunk) is discrete. The exact-chord fit keeps
+    one per chord set (`structure`) and reuses it at later references and finite-difference steps, so a small
+    geometry move does not jump a row between structures; a chord that newly enters its bar gives a new one. The
+    marginal's job forward does not share it (its geometry is held).
   - The forward counts each substep by the fraction of its interval inside the scintillator or a fibre
     (scint-fibre-fastsim `boundary="fractional"`). The sampled chain's midpoint sum jumps by a substep's light
     (0.002 to 0.05 in log PE) where a fibre hole or face crosses a substep centre, while its derivative is the
@@ -120,8 +121,9 @@ n of about S × n_sigma / bar width.
 - **Unlit bars:** a bar the moved line misses is silent, or carries a pulse with probability `--p-accidental`; a seen
   row of a lit bar is lit or accidental.
 - **Geometry held (user decision 2026-12-28, option C):** the marginal fit holds every geometry parameter at its
-  start (the data fit at `theta0`, the alignment's; the closure at the truth) and fits the response only. The report
-  lists them in `held_fixed` and records `marginal.hold_geometry`. Floated, the geometry stalled at 0.3-1 σ per outer
+  start (the data fit at `theta0`, the alignment's: the CLI requires `--alignment`; the closure at the truth) and
+  fits the response only. The report lists them in `held_fixed` and records `marginal.hold_geometry` and
+  `marginal.geometry_held_at`. Floated, the geometry stalled at 0.3-1 σ per outer
   pass whatever the fixture size: chords nearly along a bar's thickness (half-extent 0.01-0.2 mm) at a side face
   have a clip fraction that is nearly a step, floored to a 1 mm ramp and sampled by ~2 mm nodes, so the linearised
   geometry gradient was off by factors of 2-10 (the response gradients agree to ~1%). The geometry comes from the

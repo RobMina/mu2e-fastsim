@@ -1036,12 +1036,18 @@ def gauge_directions(layout, H, prob=None):
     return out
 
 
+ORTH_TOL = 1e-10              # singular values of the stacked (unit) directions below this: dependent
+
+
 def _orth(vecs, n):
+    """An orthonormal basis [n, r] of the span of ``vecs`` (unit vectors). An SVD, not a QR without pivoting: there a
+    column that depends on earlier ones gets an arbitrary orthonormal Q column, and dropping it also drops every later
+    column's component along it (a held module translation made the sector's gauge sum dependent, and the T1 null
+    after it lost its attenuation part)."""
     if not vecs:
         return np.zeros((n, 0))
-    Q, R = np.linalg.qr(np.stack(vecs, 1))
-    keep = np.abs(np.diag(R)) > 1e-10
-    return Q[:, keep]
+    U, sv, _ = np.linalg.svd(np.stack(vecs, 1), full_matrices=False)
+    return U[:, sv > ORTH_TOL]
 
 
 def constrained_inverse(H, V):
@@ -1463,6 +1469,7 @@ def report(res, nom, *, label=None):
             sectors[s] = ent
     out = dict(schema=SCHEMA, label=label, n_channels=layout.nc, n_rows=res.get("n_rows"), nll=float(res["nll"]),
                n_outer=res["n_outer"], converged=bool(res["converged"]), shifts=res["shifts"],
+               shift_names=list(res.get("shift_names", [])), halvings=res.get("halvings"),
                decrement=float(res["decrement"]), globals=glob, sectors=sectors, t1_block=res["t1"],
                negative_variance=list(res.get("negative_variance", [])), reference=res["ref"], nominal=asdict(nom),
                held_fixed=list(res.get("held_fixed", [])))
@@ -1549,6 +1556,8 @@ def main(argv=None):
         from . import k2_marginal as M
         mg = M.Marginal(args.position_sigma_mm, n_sigma=args.marginal_n_sigma, h_max_mm=args.marginal_h_mm,
                         strip_points=args.marginal_strip_points, p_accidental=args.p_accidental)
+    if args.cmd == "fit" and mg is not None and prior is None:
+        ap.error("the marginal fit holds the geometry at the alignment's: give --alignment")
     if args.cmd == "fit":
         rows = dict(np.load(args.rows))
         if args.max_lines:
@@ -1563,8 +1572,8 @@ def main(argv=None):
             res = M.fit_data(lines, obs, geom, chain.response, chain.sipm, tables, pmap, nom, mg, theta0=theta0,
                              **kw)
         out = report(res, nom, label=args.label)
-        if mg is not None:
-            out["marginal"] = dict(asdict(mg), hold_geometry=True)     # k2_marginal: geometry held (option C)
+        if mg is not None:                       # k2_marginal: geometry held at the alignment's (option C)
+            out["marginal"] = dict(asdict(mg), hold_geometry=bool(res["held_fixed"]), geometry_held_at="alignment")
         lay = res["layout"]
         out["channels"] = dict(channel=lay.channels.tolist(), e=res["x"][P:P + lay.nc].tolist(),
                                o=res["x"][P + lay.nc:].tolist(),
@@ -1580,7 +1589,7 @@ def main(argv=None):
                           e_sigma=args.e_sigma, o_sigma=args.o_sigma, seed=args.seed, **kw)
         out = report(dict(c["fit"], layout=c["layout"]), nom, label=args.label)
         if mg is not None:
-            out["marginal"] = dict(asdict(mg), hold_geometry=True)
+            out["marginal"] = dict(asdict(mg), hold_geometry=bool(c["fit"]["held_fixed"]), geometry_held_at="truth")
         out.update(truth={n: float(c["truth"][i]) for i, n in enumerate(GLOBALS)}, pulls=c["pulls"],
                    pulls_e=c["pulls_e"], pulls_o=c["pulls_o"])
     with open(args.out, "w") as fh:
