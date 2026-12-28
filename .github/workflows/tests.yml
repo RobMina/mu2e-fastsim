@@ -86,7 +86,11 @@ concurrency:
     tests-${{ github.event.action == 'labeled' && github.event.label.name != 'runslow' && github.run_id
     || github.event.pull_request.number || format('{0}-{1}-{2}', github.ref, github.event_name,
     github.event.schedule || inputs.device_float) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  # Only pull requests cancel their own runs in progress. A push to main waits for the main run in progress (a newer
+  # push replaces one still pending), so main runs finish and save their compilation caches: with pushes cancelling
+  # each other, 19 of 25 main runs (2026-12-26 to 12-28) were cancelled, and pull-request shards that landed on a
+  # processor model without a saved cache compiled cold, near the 15-minute limit.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   suite:
     name: suite (${{ matrix.suite }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
