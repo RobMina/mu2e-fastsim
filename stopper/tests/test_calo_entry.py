@@ -457,3 +457,103 @@ def test_calo_settings_record_the_resolved_levels():
                                        ec.W7_DEFAULT["nearest_k"])
         assert s["window_tiers"] == (None if want is None else [list(t) for t in want])
         json.dumps(s)
+
+
+# --- S3a photons to the disks (photon_entrants) ---------------------------------------------------------------------
+
+def _photon_stack():
+    from stopperfastsim import electrons as EL
+    from stopperfastsim import geometry as G
+    import _stopper_toy as T
+    return EL.ElectronWorld(T.toy(G.Pose(centre=(0.0, 0.0, -2000.0))))       # upright: w along +z
+
+
+def test_photon_paths_through_the_toy_pieces():
+    """From the plate's mid-plane along +w: half the plate (aluminium), the air gap, the counter, the pad to the
+    box; along u inside the plate: half its length; in a gap along u: air only."""
+    pytest.importorskip("hepsimkernels.estep")
+    import _stopper_toy as T
+    from stopperfastsim import geometry as G
+    ew = _photon_stack()
+    lo, hi = ew.stack.global_bbox(5.0)
+    col = {m: k for k, m in enumerate(ew.world.mats)}
+    al, sc = col[G.AL6061], col[G.SCINT]
+    gap_w = -0.5 * (2 * T.COUNTER_T + 2 * T.GAP_T + T.PLATE_T) + T.COUNTER_T + 0.5 * T.GAP_T
+    x = ew.stack.to_global(np.array([[400.0, 0.0, T.PLATE_W], [400.0, 0.0, T.PLATE_W], [0.0, 0.0, T.PLATE_W],
+                                     [0.0, 0.0, gap_w]]))
+    u = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    L, air = CE.photon_paths(ew.world, x, u, lo, hi)
+    for i in (0, 1):
+        assert L[i, al] == pytest.approx(0.5 * T.PLATE_T, abs=1e-5) and L[i, sc] == pytest.approx(T.COUNTER_T, abs=1e-5)
+        assert air[i] == pytest.approx(T.GAP_T + 5.0, abs=1e-5)
+    assert L[2, al] == pytest.approx(0.5 * T.LENGTH, abs=1e-5) and L[2, sc] == 0.0 and air[2] == pytest.approx(5.0, abs=1e-5)
+    assert L[3].sum() == 0.0 and air[3] == pytest.approx(0.5 * T.LENGTH + 5.0, abs=1e-5)
+
+
+def _photons(ew, n, energy, w=None):
+    import _stopper_toy as T
+    w = T.PLATE_W if w is None else w
+    ph = pd.DataFrame({"stop": np.arange(n) % 3, "kind": "brems", "energy": energy})
+    ph[["x", "y", "z"]] = ew.stack.to_global(np.tile([400.0, 0.0, w], (n, 1)))
+    ph[["ux", "uy", "uz"]] = [0.0, 0.0, 1.0]
+    dec = pd.DataFrame({"run": 7011, "subrun": 1, "event": [1, 2, 3], "t": [10.0, 20.0, 30.0],
+                        "decay_dt": [100.0, 200.0, 300.0]})
+    dec[["x", "y", "z"]] = ew.stack.to_global(np.tile([400.0, 0.0, w - 3.0], (3, 1)))
+    return ph, dec
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_photon_entrants_survive_uncollided_and_enter_the_front_face(dtype):
+    """20 MeV photons from the plate's mid-plane along +z: the uncollided share exp(-sum mu L) over the plate, the
+    counter and the air (5 sigma), each at the disk-0 front face with T = E, |p| = E, pdg 22 and the time of a
+    photon made 3 mm after the decay at c; attenuate False keeps every one but the air's; below e_min none."""
+    pytest.importorskip("hepsimkernels.gammasec")
+    from mu2efastsim import materials
+    ew = _photon_stack()
+    g = CE.disk_geometry(_library(), shift="nominal")
+    n, eg = 20000, np.dtype(dtype).type(20.0)
+    ph, dec = _photons(ew, n, eg)
+    ent, c = CE.photon_entrants(ph, dec, ew, g, np.random.default_rng(5))
+    lo, hi = ew.stack.global_bbox(5.0)
+    L, air = CE.photon_paths(ew.world, ph[["x", "y", "z"]].to_numpy(float)[:1], np.array([[0.0, 0.0, 1.0]]), lo, hi)
+    mu = sum(CE.photon_rate_per_mm(ew.mats[m], 20.0) * L[0, k] for k, m in enumerate(ew.world.mats))
+    mu += CE.photon_rate_per_mm(materials.AIR, 20.0) * (1890.0 - L[0].sum())      # air in the box and beyond
+    p = np.exp(-mu)
+    assert 0.6 < p < 0.99 and c["photons"] == c["above_e_min"] == n
+    assert abs(len(ent) / n - p) < 5 * np.sqrt(p * (1 - p) / n)
+    assert c["interacted"] + c["missed"] + len(ent) == n
+    assert (ent.pdg == 22).all() and (ent.face == E.FRONT).all() and (ent.disk == 0).all()
+    np.testing.assert_allclose(ent.T_entry, 20.0, rtol=1e-12)
+    np.testing.assert_allclose(np.linalg.norm(ent[["lpx", "lpy", "lpz"]].to_numpy(float), axis=1), 20.0, rtol=1e-12)
+    np.testing.assert_allclose(ent[["lx", "lz"]].to_numpy(float), np.tile([400.0, FRONT_LOCAL], (len(ent), 1)))
+    t0 = dec.t.to_numpy() + dec.decay_dt.to_numpy()
+    np.testing.assert_allclose(ent.time, t0[ent.stop] + (3.0 + 1890.0) / CE.C_MM_NS, rtol=1e-12)
+    assert ent.event.tolist() == dec.event.to_numpy()[ent.stop].tolist()
+    every, c2 = CE.photon_entrants(ph, dec, ew, g, np.random.default_rng(5), attenuate=False)
+    assert c2["interacted"] == 0 and len(every) > len(ent) and len(every) / n > 0.99
+    none, c3 = CE.photon_entrants(ph.assign(energy=0.5), dec, ew, g, np.random.default_rng(5))
+    assert len(none) == 0 and c3["above_e_min"] == 0 and c3["photons"] == n
+
+
+def test_photon_rows_leave_the_electron_draws_alone(monkeypatch):
+    """entrants_from_tracker with photons added: the electrons' entrants (a drawn loss) are those of the electron-only
+    call; a photon has no loss, beta 1 and survives the air with exp(-mu L) (a stub rate of 1e-3 / mm over 890 mm)."""
+    g = CE.disk_geometry(_library(), shift="nominal")
+    expo = lambda rng, m, p, L: rng.exponential(2e-3 * np.asarray(L, float))
+    el = _final([(400.0, 0.0, -1000.0, 0.0, 0.0, 30.0, 50.0, 0)] * 50)
+    gam = _final([(400.0, 0.0, -1000.0, 0.0, 0.0, 30.0, 50.0, 0)] * 20000).assign(pdg=22)
+    a, _ = CE.entrants_from_tracker(el, g, np.random.default_rng(4), loss=expo)
+    monkeypatch.setattr(CE, "photon_rate_per_mm", lambda mat, eg: np.full(np.shape(eg), 1e-3))
+    b, missed = CE.entrants_from_tracker(pd.concat([el, gam], ignore_index=True), g, np.random.default_rng(4),
+                                         loss=expo)
+    pd.testing.assert_frame_equal(b[b.pdg != 22].reset_index(drop=True), a.reset_index(drop=True))
+    ph = b[b.pdg == 22]
+    p = np.exp(-0.89)
+    assert abs(len(ph) / 20000 - p) < 5 * np.sqrt(p * (1 - p) / 20000) and missed == 20000 - len(ph)
+    np.testing.assert_allclose(ph.T_entry, 30.0, rtol=1e-12)
+    np.testing.assert_allclose(ph.time, 50.0 + 890.0 / CE.C_MM_NS, rtol=1e-12)
+    monkeypatch.setattr(CE, "photon_rate_per_mm", lambda mat, eg: np.zeros(np.shape(eg)))
+    moved, _, n = CE.move_disks(ph.head(50), g, 0.0, np.random.default_rng(1), loss=expo)
+    assert n["dropped"] == 0
+    np.testing.assert_allclose(moved.T_entry, 30.0, rtol=1e-12)
+    np.testing.assert_allclose(moved.time, ph.head(50).time, rtol=1e-12)

@@ -28,6 +28,15 @@ cosmic event is off-spill and up to 100 us long, so each stop's entrants are mov
 at PLACE_NS in that window, run as one calo event, and their clusters moved back by the same shift onto the event's
 own clock (the clock S7 compares with t_tag). Entrants more than SPAN_NS after their stop's first entrant are dropped
 and counted. Different stops of one event, and accidentals, do not share a waveform (no pile-up between them).
+
+Photons (`photon_entrants`): S3a's bremsstrahlung and annihilation photons above `PHOTON_E_MIN_MEV` go straight from
+where they are made to their first disk entry (same entry rule, pdg 22, no loss, speed c). In the stopper each one
+survives, uncollided, with probability exp(-sum mu L): conversion plus Compton (hepsimkernels.gammasec, Geant4 option
+0) over its path L in each piece, and in air (inside the stopper's padded box here, on to the disk in
+`entrants_from_tracker`). A photon that interacts is dropped (its scattered photon and pair are not followed), and
+the tracker and its supports between the stopper and the disks are not in its way. Its time is the stop time + the
+decay time + the straight distance from the decay point to where it was made, at c (the electron's own path there is
+at beta > 0.99 and a few mm longer at most). Photon entrants join their stop's calo event with its electron.
 """
 from __future__ import annotations
 
@@ -42,6 +51,9 @@ from mu2efastsim.tables import KEY
 C_MM_NS = 299.792458
 ME = 0.51099895
 T_MIN_MEV = 0.1
+PHOTON_E_MIN_MEV = 1.0    # S3a photons below this are not carried to the calorimeter
+PHOTON = 22
+MAX_CROSSINGS = 10_000
 DETECTOR_ORIGIN_NOMINAL = np.array([-3904.0, 0.0, 10171.0])    # geom_common.txt: solenoidOffset, detectorSystemZ0
 PLACE_NS = 700.0      # a stop's first calo entrant goes here in W7's window (step times kept from 240 ns, end 1595)
 SPAN_NS = 600.0       # entrants later than this after their stop's first one are dropped (and counted): the last
@@ -140,11 +152,32 @@ def _first_entry(o, u, g, k):
     return best, face
 
 
+def mass(pdg):
+    """Rest mass [MeV] per pdg code of an S5 entrant: 0 for a photon (22), the electron's for e±."""
+    return np.where(np.asarray(pdg) == PHOTON, 0.0, ME)
+
+
+def photon_rate_per_mm(mat, eg):
+    """Conversion + Compton interactions per mm of `mat` for photons of energy eg [MeV] (gammasec, option 0)."""
+    from hepsimkernels import gammasec as gs
+    eg = np.asarray(eg, float)
+    return gs.conv_rate_per_mm(mat, eg) + gs.compton_rate_per_mm(mat, eg)
+
+
+def _attenuate(rng, mat, eg, path):
+    """Survivors (bool) of photons eg crossing `path` mm of `mat` uncollided."""
+    return rng.random(len(eg)) < np.exp(-photon_rate_per_mm(mat, eg) * np.asarray(path, float))
+
+
 def entrants_from_tracker(final, geo, rng, loss=None):
     """(entrant DataFrame, missed count) for the S3b final states that left the tracker envelope (status 0).
     Columns: KEY, stop, pdg, disk, face, time, T_entry, lx, ly, lz (disk frame), lpx, lpy, lpz. An optional column
     s_free [mm] is path whose air loss the state's energy already holds (move_disks): the loss is drawn over the path
-    beyond it only (and, for an entry nearer than s_free, the loss over the difference is given back)."""
+    beyond it only (and, for an entry nearer than s_free, the loss over the difference is given back).
+
+    A photon (pdg 22, `photon_entrants`) has no loss: it reaches the disk uncollided in air with probability
+    exp(-mu L) over the same path (beyond s_free; nothing is given back for an entry nearer than s_free), and is
+    dropped otherwise (counted as missed). Electrons draw exactly as before when no photon is in `final`."""
     if loss is None:
         from trkfastsim.sim.fieldsteps import electron_loss as loss
     from mu2efastsim import materials
@@ -166,21 +199,29 @@ def entrants_from_tracker(final, geo, rng, loss=None):
     hit = np.isfinite(dist)
     missed = int((~hit).sum())
     f, o, u, pm, dist, disk, face = f[hit], o[hit], u[hit], pm[hit], dist[hit], disk[hit], face[hit]
-    T0 = np.sqrt(pm ** 2 + ME ** 2) - ME
+    m = mass(f["pdg"].to_numpy())
+    gam = m == 0.0
+    T0 = np.sqrt(pm ** 2 + m ** 2) - m
+    T = T0.copy()
+    extra = dist - f["s_free"].to_numpy(float) if "s_free" in f.columns else dist
+    el = ~gam                                     # electrons only: the same draws as before photons were carried
     if "s_free" in f.columns:
-        extra = dist - f["s_free"].to_numpy(float)
-        T = T0.copy()
         for sign, sel in ((1.0, extra > 0), (-1.0, extra < 0)):
+            sel = sel & el
             if sel.any():
                 T[sel] = T0[sel] - sign * loss(rng, materials.AIR, pm[sel], np.abs(extra[sel]))
-    else:
-        T = T0 - loss(rng, materials.AIR, pm, dist)
+    elif el.any():
+        T[el] = T0[el] - loss(rng, materials.AIR, pm[el], dist[el])
     live = T > T_MIN_MEV
-    f, o, u, dist, disk, face, T0, T = f[live], o[live], u[live], dist[live], disk[live], face[live], T0[live], T[live]
-    beta = np.sqrt(T0 * (T0 + 2 * ME)) / (T0 + ME)
+    if gam.any():
+        live[gam] &= _attenuate(rng, materials.AIR, T0[gam], np.maximum(extra[gam], 0.0))
+    missed += int((~live & gam).sum())
+    f, o, u, dist, disk, face, T0, T, m = (f[live], o[live], u[live], dist[live], disk[live], face[live], T0[live],
+                                           T[live], m[live])
+    beta = np.sqrt(T0 * (T0 + 2 * m)) / (T0 + m)
     x = o + u * dist[:, None]
     lx = np.einsum("nji,nj->ni", geo.rot[disk], x - geo.origin[disk])
-    lp = np.einsum("nji,nj->ni", geo.rot[disk], u) * np.sqrt(T * (T + 2 * ME))[:, None]
+    lp = np.einsum("nji,nj->ni", geo.rot[disk], u) * np.sqrt(T * (T + 2 * m))[:, None]
     out = f[KEY].reset_index(drop=True)
     out["stop"], out["pdg"] = f["stop"].to_numpy(), f["pdg"].to_numpy().astype(np.int64)
     out["disk"], out["face"] = geo.ids[disk], face
@@ -292,11 +333,12 @@ def move_disks(ent, geo, dz_mm, rng, loss=None, start_z_max=None):
     fwd = u[:, 2] > 0                                   # a line not moving downstream cannot reach a moved disk
     s_back = np.where(fwd, np.maximum(x[:, 2] - z0, 0.0) / np.where(fwd, u[:, 2], 1.0), 0.0)
     T = np.array(ent["T_entry"], float)                 # the loss to z0 is in it: s_free below
-    beta = np.sqrt(T * (T + 2 * ME)) / (T + ME)
+    m = mass(ent["pdg"].to_numpy())
+    beta = np.sqrt(T * (T + 2 * m)) / (T + m)
     final = ent.loc[fwd, KEY + ["pdg"]].reset_index(drop=True)
     final["stop"] = np.flatnonzero(fwd)                 # the row, to keep the order
     final[["x", "y", "z"]] = (x - u * s_back[:, None])[fwd]
-    final[["px", "py", "pz"]] = (u * np.sqrt(T * (T + 2 * ME))[:, None])[fwd]
+    final[["px", "py", "pz"]] = (u * np.sqrt(T * (T + 2 * m))[:, None])[fwd]
     final["t"] = (ent["time"].to_numpy(float) - s_back / (beta * C_MM_NS))[fwd]
     final["status"] = 0
     final["s_free"] = s_back[fwd]
@@ -306,6 +348,94 @@ def move_disks(ent, geo, dz_mm, rng, loss=None, start_z_max=None):
     moved.index = row
     moved = moved.sort_index(kind="stable").reset_index(drop=True)
     return moved[cols], new, dict(moved=len(moved), dropped=int(len(ent) - len(moved)))
+
+
+def _box_exit(x, u, lo, hi):
+    """Path along u from x (inside the box [lo, hi]) to its boundary."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(u > 0, (hi - x) / u, np.where(u < 0, (lo - x) / u, np.inf))
+    return np.clip(t.min(1), 0.0, None)
+
+
+def photon_paths(world, x, u, lo, hi, eps=1e-6):
+    """(path [n, len(world.mats)] of each straight ray (x, u) in each material of `world` (hepsimkernels.estep
+    .PieceWorld, columns in world.mats order), path in air between the pieces) until the ray leaves the box [lo, hi]."""
+    x = np.array(x, float, copy=True)
+    u = np.asarray(u, float)
+    n = len(x)
+    L, air = np.zeros((n, len(world.mats))), np.zeros(n)
+    live = np.ones(n, bool)
+    idx = world.locate(x) if n else np.zeros(0, np.int64)
+    for _ in range(MAX_CROSSINGS):
+        a = np.flatnonzero(live)
+        if not len(a):
+            return L, air
+        tb = _box_exit(x[a], u[a], lo, hi)
+        step = np.empty(len(a))
+        ins = idx[a] >= 0
+        if ins.any():
+            i = a[ins]
+            d = np.minimum(world.exit_distance(x[i], u[i], idx[i]), tb[ins])
+            np.add.at(L, (i, world.mat[idx[i]]), d)
+            step[ins] = d
+        if (~ins).any():
+            j = a[~ins]
+            t, _ = world.next_piece(x[j], u[j])
+            d = np.minimum(t, tb[~ins])
+            air[j] += d
+            step[~ins] = d
+        x[a] += u[a] * (step + eps)[:, None]
+        live[a[step >= tb]] = False
+        idx[a] = world.locate(x[a])
+    raise RuntimeError(f"photon_paths: rays still inside the box after {MAX_CROSSINGS} crossings")
+
+
+def photon_entrants(photons, decays, ew, geo, rng, e_min=PHOTON_E_MIN_MEV, attenuate=True, pad=5.0):
+    """S5 entrants (`entrants_from_tracker` columns, pdg 22) of S3a's photons (electrons.leave_stopper's photons:
+    stop row of `decays`, energy, x, y, z, ux, uy, uz) with energy >= e_min MeV; see the module docstring. ew:
+    electrons.ElectronWorld (the stopper's pieces and materials); attenuate False carries every photon out of the
+    stopper (no interaction there: an upper bound beside the uncollided default). Returns (entrants, counts: photons,
+    above_e_min, interacted (in the stopper's box), missed (no disk entry, or interacted in the air on the way))."""
+    from mu2efastsim import materials
+    cols = KEY + ["stop", "pdg", "disk", "face", "time", "T_entry", "lx", "ly", "lz", "lpx", "lpy", "lpz"]
+    counts = dict(photons=0 if photons is None else len(photons), above_e_min=0, interacted=0, missed=0)
+    if photons is None or not len(photons):
+        return pd.DataFrame(columns=cols), counts
+    ph = photons[photons["energy"].to_numpy(float) >= float(e_min)]
+    counts["above_e_min"] = len(ph)
+    if not len(ph):
+        return pd.DataFrame(columns=cols), counts
+    x = ph[["x", "y", "z"]].to_numpy(float)
+    u = ph[["ux", "uy", "uz"]].to_numpy(float)
+    u = u / np.linalg.norm(u, axis=1)[:, None]
+    eg = ph["energy"].to_numpy(float)
+    s_free = np.zeros(len(ph))
+    keep = np.ones(len(ph), bool)
+    if attenuate:
+        lo, hi = ew.stack.global_bbox(pad)
+        L, air = photon_paths(ew.world, x, u, lo, hi)
+        mu = photon_rate_per_mm(materials.AIR, eg) * air
+        for k, name in enumerate(ew.world.mats):
+            sel = L[:, k] > 0
+            if sel.any():
+                mu[sel] += photon_rate_per_mm(ew.mats[name], eg[sel]) * L[sel, k]
+        keep = rng.random(len(ph)) < np.exp(-mu)
+        s_free = L.sum(1) + air
+        counts["interacted"] = int((~keep).sum())
+    ph, x, u, eg, s_free = ph[keep], x[keep], u[keep], eg[keep], s_free[keep]
+    stop = ph["stop"].to_numpy(np.int64)
+    dec = decays.iloc[stop]
+    final = dec[KEY].reset_index(drop=True)
+    final["stop"], final["pdg"] = stop, PHOTON
+    final[["x", "y", "z"]] = x
+    final[["px", "py", "pz"]] = u * eg[:, None]
+    made = np.linalg.norm(x - dec[["x", "y", "z"]].to_numpy(float), axis=1)
+    final["t"] = dec["t"].to_numpy(float) + dec["decay_dt"].to_numpy(float) + made / C_MM_NS
+    final["status"] = 0
+    final["s_free"] = s_free
+    ent, missed = entrants_from_tracker(final, geo, rng)
+    counts["missed"] = int(missed)
+    return ent[cols], counts
 
 
 def as_entrants(ent, event):

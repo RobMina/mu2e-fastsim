@@ -443,3 +443,39 @@ def test_pulses_command_on_the_toy(tmp_path):
     np.testing.assert_allclose(p.pulse_delay_ns, p.t + p.decay_dt - p.t_tag)
     assert (p.pulse_edep >= 1.0).all() and r[~r.pulse].pulse_delay_ns.isna().all()
     assert not r[(r.e_pdg == 0)].pulse.any() and (r.e_pdg == 0).sum() > 0             # captures: no pulse
+
+
+def test_chain_carries_the_stopper_photons_into_the_stop_calo_event(monkeypatch):
+    """S3a's photons go to calo_entry.photon_entrants with the chain's mode and threshold; their entrants join the
+    electrons' (kept entrants hold both) and the counts carry the photon numbers; photons=None calls nothing; a mode
+    outside the three is refused."""
+    from stopperfastsim import calo_entry as CE
+    from stopperfastsim import electrons as EL
+    p = CH.sample_stops(_stops(), "each", np.random.default_rng(1))
+    d = _decays(p, None)
+    ch = _stub_chain(monkeypatch, d, keep_entrants=True)
+    leave = EL.leave_stopper
+
+    def leave_ph(dec, ew, rng):
+        el, _, r = leave(dec, ew, rng)
+        return el, pd.DataFrame({"stop": [0, 2], "energy": [20.0, 5.0]}), r
+
+    seen = {}
+
+    def ph_ent(photons, dec, ew, geo, rng, e_min, attenuate):
+        seen.update(n=len(photons), e_min=e_min, attenuate=attenuate)
+        out = dec[KEY].iloc[photons.stop].reset_index(drop=True).assign(stop=photons.stop.to_numpy(), pdg=22)
+        return out, dict(photons=len(photons), above_e_min=len(photons), interacted=0, missed=0)
+
+    monkeypatch.setattr(EL, "leave_stopper", leave_ph)
+    monkeypatch.setattr(CE, "photon_entrants", ph_ent)
+    rows, c = ch.run(d, np.random.default_rng(3), None)
+    assert seen == dict(n=2, e_min=CE.PHOTON_E_MIN_MEV, attenuate=True)
+    assert c["counts"]["photons"] == 2 and c["counts"]["photon_entrants"] == 2
+    assert (c["entrants"].pdg == 22).sum() == 2 and len(c["entrants"]) == len(d) + 2
+    seen.clear()
+    ch.photons = None
+    rows, c = ch.run(d, np.random.default_rng(3), None)
+    assert not seen and "photons" not in c["counts"] and len(c["entrants"]) == len(d)
+    with pytest.raises(ValueError, match="photons"):
+        CH.Chain(ch.stack, None, ch.dc, None, None, envelope=ch.envelope, photons="some")
