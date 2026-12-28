@@ -1,5 +1,5 @@
 {
- "_comment": "Per-file pytest seconds (junit, 4 pytest-xdist workers on one GitHub runner; the per-PR \"crv\" weights are cold-cache times, from a manual run with jax_cache false) used only to balance the shards of .github/ci_shard.py; a file not listed counts as 5 s. \"<suite>\" is the per-PR tier, \"<suite>@slow\" the --runslow tier (nightly). The per-PR \"umbrella\" weights are the largest per-file junit sum over eleven per-PR CI runs (2026-12-26 to 12-28), close to the cold-cache times. Stale weights only unbalance the shards: every test file always runs in exactly one shard.",
+ "_comment": "Per-file pytest seconds (junit, 4 pytest-xdist workers on one GitHub runner; the per-PR \"crv\" weights are cold-cache times, from a manual run with jax_cache false) used only to balance the shards of .github/ci_shard.py; a file not listed counts as 5 s. \"<suite>\" is the per-PR tier, \"<suite>@slow\" the --runslow tier (nightly). The per-PR \"umbrella\" weights are the largest per-file junit sum over eleven per-PR CI runs (2026-12-26 to 12-28 UTC; the largest come from runs whose compilation caches missed). Stale weights only unbalance the shards: every test file always runs in exactly one shard.",
  "umbrella": {
   "tests/test_approximations.py": 0,
   "tests/test_beam_package.py": 1,
