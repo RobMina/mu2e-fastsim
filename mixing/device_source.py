@@ -128,6 +128,7 @@ def sample_overlay(pools, state, key, ordinal, size, *, layout, law, given=None,
     import jax
     import jax.numpy as jnp
     from jax.scipy.special import ndtri
+    from hepsimkernels.device.rng import poisson_stable_array
 
     b, d = layout.batch_events, layout.max_donors
     event_mask = jnp.arange(b) < size
@@ -140,7 +141,8 @@ def sample_overlay(pools, state, key, ordinal, size, *, layout, law, given=None,
         intensity = jnp.rint(jnp.clip(jnp.exp(law["mu"] + law["sigma"] * ndtri(prob)),
                                     law["cut_min"], np.nextafter(law["cut_max"], law["cut_min"]))).astype(jnp.int64)
         intensity = jnp.where(event_mask, intensity, 0)
-        counts = jax.random.poisson(poisson_key, intensity[:, None] * pools["rates"], dtype=jnp.int64)
+        # jax.random.poisson's draws with float64 decisions: the same counts on every backend
+        counts = poisson_stable_array(poisson_key, intensity[:, None] * pools["rates"])
         counts = jnp.where(event_mask[:, None], counts, 0)
         count_error = jnp.any((counts < 0) | (counts > d))
         bounded = jnp.clip(counts, 0, d)
