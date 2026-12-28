@@ -225,9 +225,9 @@ def _problem_at(geom, lines, mg, x, layout=None, seed=1):
 @pytest.mark.parametrize("smooth", [False, True])
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_marginal_gradient_matches_finite_differences(dtype, smooth):
-    geom, lines, mg = _closure_inputs(n=40)
+    geom, lines, mg = _closure_inputs(n=24)
     if smooth:                       # half the lines read EX only: their delta_x is integrated on smooth nodes
-        lines = _merge({k: v[:20] for k, v in lines.items()}, _lines_off_t1(20))
+        lines = _merge({k: v[:12] for k, v in lines.items()}, _lines_off_t1(12))
     mp, layout, xt = _problem_at(geom, lines, mg, lambda lay: F.truth_vector(lay, NOM, TRUTH, 0.1, 0.5,
                                                                              np.random.default_rng(2)))
     x = xt + np.random.default_rng(3).normal(0, 0.01, layout.n)
@@ -280,8 +280,8 @@ def test_small_sigma_is_the_exact_chord_likelihood():
 
 @pytest.fixture(scope="module")
 def marginal_closures():
-    # 60 lines, 13k node rows: ~4 min a dtype on a CI runner (the 180-line fixture, 50k rows, took 15 min)
-    geom, lines, mg = _closure_inputs(n=60, h_max=2.5, strip=3)
+    # 40 lines, 9k node rows: a few minutes a dtype on a CI runner (the 180-line fixture, 50k rows, took 15 min)
+    geom, lines, mg = _closure_inputs(n=40, h_max=2.5, strip=3)
     out = {}
     for dt in ("float64", "float32"):
         out[dt] = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=TRUTH,

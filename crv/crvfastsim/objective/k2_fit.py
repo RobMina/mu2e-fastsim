@@ -997,12 +997,10 @@ def _unit(n, i):
 NO_INFO_REL = 1e-12          # information below this fraction of the largest diagonal counts as none
 
 
-def no_information(H, among=None):
-    """Parameters whose information (diagonal of ``H``) is not above ``NO_INFO_REL`` of the largest (of the parameters
-    ``among``, a mask; default all)."""
+def no_information(H):
+    """Parameters whose information (diagonal of ``H``) is not above ``NO_INFO_REL`` of the largest."""
     d = np.diag(H)
-    ref = d if among is None else d[among]
-    return ~(d > NO_INFO_REL * max(float(np.max(ref, initial=0.0)), 0.0))
+    return ~(d > NO_INFO_REL * max(float(np.max(d, initial=0.0)), 0.0))
 
 
 def unseen_channels(prob, layout):
@@ -1129,10 +1127,7 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
     names = layout.names()
     lost = []
     for it in range(1, max_iter + 1):
-        # the scale is that of the moved parameters: a held one (the geometry in the track-offset marginal: a slope
-        # scale's information is ~1e12 in its units) would put a weakly determined threshold below NO_INFO_REL
-        free = ~held_mask(V, layout.n)
-        new = np.flatnonzero(no_information(H, among=free) & free)
+        new = np.flatnonzero(no_information(H) & ~held_mask(V, layout.n))
         if len(new):                                # information vanished at this point: hold those parameters too
             lost += [names[i] for i in new]
             log(f"# scoring: iteration {it}: {len(new)} parameters lost their information and are held: "
@@ -1197,7 +1192,8 @@ OUTER_HALVINGS = 6         # outer steps halved in one fit at most (a step is ha
 
 
 def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=None, t1_null=1, max_outer=6,
-                     tol_sigma=0.05, max_iter=30, log=print, seed=True, evaluator=None, final_info=None, hold=None):
+                     tol_sigma=0.05, max_iter=30, log=print, seed=True, evaluator=None, final_info=None, hold=None,
+                     scoring_tol=1e-6):
     """Outer loop: ``make_problem(ref)`` -> :class:`Problem` at reference ``ref``; scoring; new reference; until no
     linearised parameter moves by more than ``tol_sigma`` of its error. Returns the scoring result of the last pass
     plus ``V`` (held directions), ``t1`` (report), ``n_outer``, ``converged``, ``shifts`` (largest |move| / sigma
@@ -1211,7 +1207,8 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     (``info_error``). ``evaluator(prob, layout, x, nom, dtype=, prior=, info=)`` (default :func:`evaluate`) and
     ``final_info(prob, layout, x, nom, dtype=, prior=)`` (the information of the covariance at the end; default the
     evaluator's) let other row models (the track-offset marginal) use the loop; a problem with ``seed_view()`` seeds
-    the channels from that view."""
+    the channels from that view. ``scoring_tol``: scoring stops at a decrement (the squared step in the metric's
+    sigma units) below it."""
     ev = evaluate if evaluator is None else evaluator
     x = np.asarray(x0, float).copy()
     hold = np.zeros(0, np.int64) if hold is None else np.unique(np.asarray(hold, np.int64))
@@ -1252,7 +1249,8 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
             nulls, t1 = t1_block(layout, H0, V0, t1_null, prob) if t1_null else ([], None)
             V = _orth(gauge + nulls, layout.n)
             f_acc, x_acc = ev(prob, layout, x, nom, dtype=dtype, prior=prior, info=False)[0], x.copy()
-        res = scoring(prob, layout, x, nom, V=V, dtype=dtype, prior=prior, max_iter=max_iter, log=log, evaluator=ev)
+        res = scoring(prob, layout, x, nom, V=V, dtype=dtype, prior=prior, max_iter=max_iter, tol=scoring_tol, log=log,
+                      evaluator=ev)
         lost += res["lost_information"]
         V = res["V"]                            # parameters whose information vanished stay held from here on
         var = np.diag(res["cov"])[LINEAR]
