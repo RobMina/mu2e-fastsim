@@ -30,10 +30,12 @@ name: tests
 # compiles all fall on one worker: calo moved off it when test_device_chain.py alone held one worker for 16 min, crv
 # when test_design_swap.py and test_design_below.py each held one for 10-13 min (a few module fixtures are then built
 # once per worker). The longest
-# suites, umbrella, crv and beam, are split by test file into three jobs each, "suite (<suite> K/3)"
+# suites are split by test file into jobs, "suite (<suite> K/N)": beam into three, crv and umbrella into four
 # (.github/ci_shard.py: every test file runs in exactly one shard, balanced by .github/ci_shard_weights.json), each
 # shard with its own compilation cache; the --runslow tier has its own weights. With two shards a cold-cache crv or
-# umbrella shard took 15-16 min.
+# umbrella shard took 15-16 min; with three, umbrella's balanced shards each summed about 2,350 s of cold-cache test
+# time (about 10-11 min on 4 workers), and a third of the per-PR crv shards ran pytest for over 11 min (2026-12-27):
+# the heaviest shards hit the 15-min limit on slow runners.
 # In the --runslow tier beam's three heaviest device test files (test_ptgt_chain_jax.py, test_tsdevice.py,
 # test_cechain_jax.py) each get a runner of their own (per PR two may share one: the per-PR weights currently put
 # test_cechain_jax.py and test_ptgt_chain_jax.py in one shard; with test_tsdevice.py and test_ptgt_chain_jax.py in one
@@ -76,16 +78,22 @@ on:
         default: true
 permissions:
   contents: read
-# A pull request or a push to main cancels the older run of its own group (adding a label other than runslow starts a
-# run of its own group whose jobs all skip, so it cancels nothing). Scheduled and manual runs have their own
-# group per schedule (and per device float for manual runs) and are never cancelled, so a push to main does not cancel
-# the nightly, weekly or float32 tier, and one schedule never waits behind or drops another (a new one waits).
+# A pull request cancels the older run of its own group (adding a label other than runslow starts a run of its own
+# group whose jobs all skip, so it cancels nothing); a push to main waits for the main run in progress (below).
+# Scheduled and manual runs have their own group per schedule (and per device float for manual runs) and are never
+# cancelled, so a push to main does not cancel the nightly, weekly or float32 tier, and one schedule never waits
+# behind or drops another (a new one waits).
 concurrency:
   group: >-
     tests-${{ github.event.action == 'labeled' && github.event.label.name != 'runslow' && github.run_id
     || github.event.pull_request.number || format('{0}-{1}-{2}', github.ref, github.event_name,
     github.event.schedule || inputs.device_float) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  # Only pull requests cancel their own runs in progress. A push to main waits for the main run in progress (a newer
+  # push replaces one still pending), so the first and the last main run of a burst of merges finish and save their
+  # compilation caches. With pushes cancelling each other, 16 of 25 main runs (2026-12-26 to 12-28) were cancelled by
+  # a later push (3 more hit the job time limit), and pull-request shards that landed on a processor model without a
+  # saved cache compiled cold, near the 15-minute limit.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   suite:
     name: suite (${{ matrix.suite }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
@@ -112,20 +120,26 @@ jobs:
             dir: crv
             path: crv:core
             deps: '^(crv|core)(/|$)'
-            shard: 1/3
+            shard: 1/4
             cache: crv-s1
           - suite: crv
             dir: crv
             path: crv:core
             deps: '^(crv|core)(/|$)'
-            shard: 2/3
+            shard: 2/4
             cache: crv-s2
           - suite: crv
             dir: crv
             path: crv:core
             deps: '^(crv|core)(/|$)'
-            shard: 3/3
+            shard: 3/4
             cache: crv-s3
+          - suite: crv
+            dir: crv
+            path: crv:core
+            deps: '^(crv|core)(/|$)'
+            shard: 4/4
+            cache: crv-s4
           - suite: tracker
             dir: tracker
             path: tracker:core
@@ -155,20 +169,26 @@ jobs:
             dir: .
             path: beam:core:tracker:crv:cosmic:stopper
             deps: '.'
-            shard: 1/3           # test files split by .github/ci_shard.py; container/tests runs in shard 1
+            shard: 1/4           # test files split by .github/ci_shard.py; container/tests runs in shard 1
             cache: umbrella-s1
           - suite: umbrella
             dir: .
             path: beam:core:tracker:crv:cosmic:stopper
             deps: '.'
-            shard: 2/3
+            shard: 2/4
             cache: umbrella-s2
           - suite: umbrella
             dir: .
             path: beam:core:tracker:crv:cosmic:stopper
             deps: '.'
-            shard: 3/3
+            shard: 3/4
             cache: umbrella-s3
+          - suite: umbrella
+            dir: .
+            path: beam:core:tracker:crv:cosmic:stopper
+            deps: '.'
+            shard: 4/4
+            cache: umbrella-s4
           - suite: calo
             dir: calo
             path: calo:beam:core
@@ -278,7 +298,18 @@ jobs:
           echo "CRVFS_OFFLINE_CACHE=$RUNNER_TEMP/offline_data/cache" >> "$GITHUB_ENV"
       - name: pytest
         if: steps.tier.outputs.run == 'true'
-        timeout-minutes: ${{ github.event_name == 'pull_request' && 45 || 85 }}
+        # Per-PR tier: pytest is stopped after 12 minutes (PYTEST_LIMIT: SIGINT to its process group, the xdist workers
+        # included, SIGKILL 30 s later), the step after 13, inside the job's 15. A pytest that runs out of time fails
+        # this step, and the later steps still save what it compiled; a job that reaches its own limit is cancelled
+        # and saves nothing.
+        timeout-minutes: >-
+          ${{ (github.event_name == 'push' || github.event_name == 'pull_request'
+          && !contains(github.event.pull_request.labels.*.name, 'runslow')) && 13
+          || github.event_name == 'pull_request' && 45 || 85 }}
+        env:
+          PYTEST_LIMIT: >-
+            ${{ (github.event_name == 'push' || github.event_name == 'pull_request'
+            && !contains(github.event.pull_request.labels.*.name, 'runslow')) && '12m' || '0' }}
         run: |
           export PYTHONPATH=$(echo "${{ matrix.path }}" | tr ':' '\n' | sed "s#^#$GITHUB_WORKSPACE/#" | paste -sd:)
           export MU2EFS_DEVICE_FLOAT=${{ steps.tier.outputs.float }}
@@ -303,11 +334,17 @@ jobs:
               dist=${{ matrix.dist_slow || matrix.dist || 'worksteal' }}
               workers=${{ matrix.workers_slow || matrix.workers || 4 }} ;;
           esac
-          python -m pytest -q -p no:cacheprovider -n $workers --dist $dist --durations=15 \
-            --junitxml="$RUNNER_TEMP/junit/${{ env.CACHE }}.xml" -o junit_family=xunit1 ${{ steps.tier.outputs.args }} $tests
-          if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/3' }}" = 1/3 ]; then
-            python -m pytest -q -p no:cacheprovider container/tests
+          rc=0
+          timeout -s INT -k 30s "$PYTEST_LIMIT" python -m pytest -q -p no:cacheprovider -n $workers --dist $dist \
+            --durations=15 --junitxml="$RUNNER_TEMP/junit/${{ env.CACHE }}.xml" -o junit_family=xunit1 \
+            ${{ steps.tier.outputs.args }} $tests || rc=$?
+          # every collected test ran, passed or failed (exit 0 or 1; not a collection error, an interruption, the
+          # timeout (124) or a kill): only then are the restored cache entries that no test read dropped before a save
+          if [ $rc -le 1 ]; then touch "$RUNNER_TEMP/pytest-finished"; fi
+          if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/4' }}" = 1/4 ]; then
+            python -m pytest -q -p no:cacheprovider container/tests || rc=$?
           fi
+          exit $rc
       - name: Test IDs and durations (junit XML; .github/ci_shard_weights.json is rebalanced from these)
         if: always() && steps.tier.outputs.run == 'true'
         continue-on-error: true
@@ -333,18 +370,23 @@ jobs:
                "$RUNNER_TEMP/jax-cache-start" -printf '%s\n' | awk '{s += $1} END {printf "%d", s / 1048576}') MB)"
           find .jax-cache -type f -printf '%s %f\n' | sort -rn | head -5 \
             | awk '{printf "[jax-cache] %6.1f MB %s\n", $1 / 1048576, $2}'
-          find .jax-cache -type f ! -anewer "$RUNNER_TEMP/jax-cache-start" -delete
+          if [ -e "$RUNNER_TEMP/pytest-finished" ]; then
+            find .jax-cache -type f ! -anewer "$RUNNER_TEMP/jax-cache-start" -delete
+          else    # pytest did not run every test: the tests it never reached keep their restored programs
+            echo "[jax-cache] pytest did not run every test: every restored entry kept"
+          fi
           echo "[jax-cache] kept $(find .jax-cache -type f | wc -l) files, $(du -sm .jax-cache | cut -f1) MB"
       - name: Save the JAX compilation cache (main; and manual runs, in their branch's cache scope)
         if: >-
-          steps.tier.outputs.run == 'true' && (github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+          !cancelled() && steps.tier.outputs.run == 'true'
+          && (github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
           || github.event_name == 'workflow_dispatch') && (github.event_name != 'workflow_dispatch' || inputs.jax_cache)
         uses: actions/cache/save@v4
         with:
           path: .jax-cache
           key: ${{ steps.key.outputs.prefix }}${{ github.sha }}
       - name: Prune older JAX caches of this suite and tier (main only; elsewhere list them)
-        if: steps.tier.outputs.run == 'true'
+        if: "!cancelled() && steps.tier.outputs.run == 'true'"
         continue-on-error: true    # a failed prune never fails the suite
         env:
           GH_TOKEN: ${{ github.token }}
