@@ -387,11 +387,22 @@ def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
 
 
 def test_golden_calo_refuses_disks_moved_upstream(monkeypatch, tmp_path):
+    """The command line refuses a negative --calo-shift-z before reading anything (move_disks would too)."""
     monkeypatch.delenv("HEPSIMK_DEVICE_FLOAT", raising=False)
+    with pytest.raises(SystemExit, match="downstream"):
+        M.main(["golden-calo", "--rows", "r", "--entrants", "e", "--golden-summary", str(tmp_path / "none.json"),
+                "--calo-library", "l", "--calo-inputs", "c", "--out", "o", "--summary", "s",
+                "--calo-shift-z", "-5"])
     from stopperfastsim import calo_entry as CE
     with pytest.raises(ValueError, match="downstream"):
         CE.move_disks(pd.DataFrame({"disk": [0]}), SimpleNamespace(ids=np.array([0])), -5.0,
                       np.random.default_rng(0))
+
+
+def test_pulses_refuses_an_empty_batch():
+    with pytest.raises(SystemExit, match="at least 1"):
+        M.main(["pulses", "--plan", "p", "--name", "n", "--stops", "s", "--batch", "0", "--out", "o",
+                "--summary", "j"])
 
 
 @pytest.mark.skipif(not os.environ.get("M2FS_DATA"), reason="needs the extracted GDML ($M2FS_DATA)")

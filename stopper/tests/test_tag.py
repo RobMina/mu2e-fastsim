@@ -179,8 +179,8 @@ def _sec(track=(), energy=(), position=None):
 
 def test_counter_deposits_share_each_box_deposit_among_its_bars_by_the_steps():
     """Hand-made S3a result: track 0 leaves 6 MeV in an up counter box with three steps there (losses 2, 3 in bar 0,
-    5 in bar 1: shares 0.2, 0.3, 0.5) and a delta of 0.7 MeV made in bar 1, 4 MeV in the plate (not a counter); track 1
-    leaves 1.5 MeV in a down counter box where it has no step midpoint (its centre's bar)."""
+    5 in bar 1, of which a 0.7 MeV delta made in bar 1: continuous 2, 3, 4.3) and 4 MeV in the plate (not a counter);
+    track 1 leaves 1.5 MeV in a down counter box where it has no step midpoint (its centre's bar)."""
     stack = T.toy(G.Pose(centre=(0.0, 0.0, 0.0)))
     sw = S.StopperWorld(stack)
     lo, hi, *_ = stack.boxes()
@@ -201,7 +201,7 @@ def test_counter_deposits_share_each_box_deposit_among_its_bars_by_the_steps():
                           photons=_sec(), annihilation=_sec())
     d = TG.electron_counter_deposits(sw, rule, res, np.array([7, 9])).sort_values(["stop", "edep"])
     assert d.stop.tolist() == [7, 7, 9] and d.role.tolist() == ["up", "up", "down"]
-    np.testing.assert_allclose(d.edep, [6.0 * 0.5, 6.0 * 0.5 + 0.7, 1.5])
+    np.testing.assert_allclose(d.edep, [6.0 * 5.0 / 9.3, 6.0 * 4.3 / 9.3 + 0.7, 1.5])
     assert d.cid.iloc[0] != d.cid.iloc[1]                            # two bars of one counter row
     whole = TG.electron_counter_deposits(sw, TG.TagRule(roles=("up", "down"), threshold_mev=0.5, veto=None),
                                          res, np.array([7, 9]))
@@ -209,6 +209,35 @@ def test_counter_deposits_share_each_box_deposit_among_its_bars_by_the_steps():
     empty = SimpleNamespace(segments=(np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0)),
                             T=np.zeros(0), edep={}, deltas=_sec(), photons=_sec(), annihilation=_sec())
     assert len(TG.electron_counter_deposits(sw, rule, empty, np.zeros(0))) == 0
+
+
+def test_counter_deposits_share_by_the_continuous_loss_and_keep_the_counter_ids():
+    """A step that makes a 5 MeV photon and a step where the positron annihilates in flight (two photons of 0.511 +
+    0.5 MeV): the shares follow the continuous loss of each step (6 - 5 = 1 and 4 - 1 = 3), not the drop in kinetic
+    energy. A counter's id does not depend on which bars the call's tracks reached."""
+    stack = T.toy(G.Pose(centre=(0.0, 0.0, 0.0)))
+    sw = S.StopperWorld(stack)
+    lo, hi, *_ = stack.boxes()
+    rule = TG.TagRule(roles=("up", "down"), threshold_mev=0.5, veto=None, bar_width_mm=50.0)
+
+    def at(box, v_frac):
+        p = 0.5 * (lo[box] + hi[box])
+        p[1] = lo[box][1] + v_frac * (hi[box][1] - lo[box][1])
+        return stack.to_global(p[None])[0]
+
+    up1 = UP + 1
+    a = np.array([at(up1, 0.2), at(up1, 0.8)])
+    me = 0.51099895
+    res = SimpleNamespace(segments=(np.array([0, 0]), a, a, np.array([30.0, 24.0])), T=np.array([20.0]),
+                          edep={up1: np.array([5.0])}, deltas=_sec(),
+                          photons=_sec([0], [5.0], [at(up1, 0.21)]),
+                          annihilation=_sec([0, 0], [me + 0.5, me + 0.5], [at(up1, 0.79), at(up1, 0.79)]))
+    d = TG.electron_counter_deposits(sw, rule, res, np.array([3])).sort_values("edep")
+    np.testing.assert_allclose(d.edep, [5.0 * 0.25, 5.0 * 0.75])
+    one = SimpleNamespace(segments=(np.array([0]), a[:1], a[:1], np.array([30.0])), T=np.array([25.0]),
+                          edep={up1: np.array([5.0])}, deltas=_sec(), photons=_sec(), annihilation=_sec())
+    d1 = TG.electron_counter_deposits(sw, rule, one, np.array([3]))
+    assert len(d1) == 1 and d1.cid.iloc[0] == d.cid.iloc[0]            # bar 0 of the box: one id in both calls
 
 
 def test_counter_deposits_close_on_s3a_per_role_deposits():

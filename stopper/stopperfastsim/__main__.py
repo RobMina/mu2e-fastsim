@@ -346,9 +346,12 @@ def cmd_golden_calo(a):
     disks where the golden run's library did (calo_entry.check_same_geometry). The saved entrants first go through
     S5's entry rule with this geometry (calo_entry.reclassify), so a run saved before the inner edge ended at the VD
     planes is redone under the current rule. --calo-shift-z moves the disks that far downstream (calo_entry.move_disks:
-    exact for the saved lines; lines that missed the saved disks are not saved). --clusters-out and --entrants-out
-    write the S5 clusters (disk-frame x, y) and the entrants the clusters were made from."""
+    exact for the saved lines; lines that missed the saved disks are not saved; the tracker envelope of --gdml must
+    end upstream of the disks). --clusters-out and --entrants-out write the S5 clusters (disk-frame x, y) and the
+    entrants the clusters were made from."""
     import pandas as pd
+    if not a.calo_shift_z >= 0.0:
+        raise SystemExit(f"--calo-shift-z {a.calo_shift_z}: the disks can only move downstream (>= 0 mm)")
     env_dt = os.environ.get("HEPSIMK_DEVICE_FLOAT")
     if env_dt and env_dt != a.dtype:
         raise SystemExit(f"--dtype {a.dtype} but HEPSIMK_DEVICE_FLOAT={env_dt}: run both stages in one dtype")
@@ -374,8 +377,14 @@ def cmd_golden_calo(a):
     ent, moved = CE.reclassify(ent, geo, np.random.default_rng([int(a.seed), int(src["chunk"]), int(src["first"]), 6]))
     shifted = {}
     if a.calo_shift_z:
-        ent, _, shifted = CE.move_disks(ent, geo, a.calo_shift_z,
-                                        np.random.default_rng([int(a.seed), int(src["chunk"]), int(src["first"]), 7]))
+        from trkfastsim import geometry as tg
+        from trkfastsim.sim import fieldsteps as fs
+        z1 = float(fs.Envelope(tg.from_gdml(_gdml(a))).z1)     # where S3b's lines may start, at most
+        try:
+            ent, _, shifted = CE.move_disks(ent, geo, a.calo_shift_z, np.random.default_rng(
+                [int(a.seed), int(src["chunk"]), int(src["first"]), 7]), start_z_max=z1)
+        except ValueError as err:
+            raise SystemExit(f"--calo-shift-z: {err}")
     key = jax.random.fold_in(jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(int(a.seed)),
                                                                    int(src["chunk"])), int(src["first"])), 5)
     clusters, n = CE.clusters(ent, cc, key)                # no entrants: an empty frame, no cluster anywhere
@@ -418,6 +427,8 @@ def cmd_pulses(a):
     from . import tag as T
     if not 1 <= a.repeat < 1000:
         raise SystemExit(f"--repeat {a.repeat}: 1 to 999")
+    if a.batch < 1:
+        raise SystemExit(f"--batch {a.batch}: at least 1")
     t_start = time.perf_counter()
     e = {x["name"]: x for x in load_plan(a.plan)}.get(a.name)
     if e is None:
@@ -590,6 +601,7 @@ def main(argv=None):
                    help="move the disks this far downstream [mm, >= 0] (calo_entry.move_disks)")
     r.add_argument("--clusters-out", help="also write the S5 clusters (parquet: KEY, stop, disk, e_mev, t, x, y)")
     r.add_argument("--entrants-out", help="also write the entrants the clusters were made from (parquet)")
+    r.add_argument("--gdml", help="the tracker GDML of the golden run (its envelope bounds --calo-shift-z's restart)")
     r.add_argument("--out", required=True, help="the rows with G5 and the calo columns redone (parquet)")
     r.add_argument("--summary", required=True, help="JSON summary")
     r.set_defaults(fn=cmd_golden_calo)
@@ -603,7 +615,8 @@ def main(argv=None):
     u.add_argument("--n", type=int, help="stops rows from --first (default all)")
     u.add_argument("--chunk", type=int, default=1, help="subrun base of the thrown events and seed stream")
     u.add_argument("--seed", type=int, default=1)
-    u.add_argument("--batch", type=int, default=5000, help="decays per S3a pass")
+    u.add_argument("--batch", type=int, default=5000,
+                   help="decays per S3a pass (S2 draws its random numbers per batch: keep it fixed to reproduce a run)")
     u.add_argument("--gdml")
     u.add_argument("--out", required=True, help="one row per decay at a tagged stop (parquet)")
     u.add_argument("--summary", required=True, help="JSON summary")

@@ -404,3 +404,39 @@ def test_move_disks_air_loss_and_guards():
         CE.move_disks(saved, g, -1.0, np.random.default_rng(1))
     none, _, n0 = CE.move_disks(saved.iloc[:0], g, 1000.0, np.random.default_rng(1))
     assert len(none) == 0 and n0 == dict(moved=0, dropped=0)
+
+
+def _entry_z(ent, g):
+    k = np.searchsorted(g.ids, ent["disk"].to_numpy())
+    return (g.origin[k] + np.einsum("nij,nj->ni", g.rot[k], ent[["lx", "ly", "lz"]].to_numpy(float)))[:, 2]
+
+
+def test_move_disks_draws_the_loss_over_the_extra_path_only():
+    """With a fluctuating loss (exponential draws): dz 0 gives back the saved energies exactly; moved downstream, an
+    entrant further along its line than its saved entry never gains energy and one nearer never loses (the saved
+    path is not drawn again). A line turned to go upstream is dropped. A restart plane upstream of where lines may
+    start (start_z_max past z0) is refused."""
+    g = CE.disk_geometry(_turned_library(), shift="nominal")
+    f = _random_finals(3000, 37)
+    expo = lambda rng, m, p, L: rng.exponential(2e-3 * np.asarray(L, float))
+    saved, _ = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=expo)
+    same, _, n0 = CE.move_disks(saved, g, 0.0, np.random.default_rng(1), loss=expo)
+    assert n0["dropped"] == 0
+    np.testing.assert_array_equal(same.T_entry.to_numpy(), saved.T_entry.to_numpy())
+    moved, new, n = CE.move_disks(saved, g, 1000.0, np.random.default_rng(1), loss=expo)
+    old = saved.set_index("stop").loc[moved.stop]
+    z_new, z_old = _entry_z(moved, new), _entry_z(old.reset_index(), g)
+    T_new, T_old = moved.T_entry.to_numpy(), old.T_entry.to_numpy()
+    further = z_new >= z_old
+    assert further.sum() > 300 and (T_new[further] <= T_old[further]).all()
+    assert (T_new[~further] >= T_old[~further]).all()
+    back = saved.copy()
+    k = np.searchsorted(g.ids, back.disk.to_numpy()[:1])[0]
+    p = g.rot[k] @ back[["lpx", "lpy", "lpz"]].to_numpy(float)[0]
+    back.loc[0, ["lpx", "lpy", "lpz"]] = g.rot[k].T @ (p * [1.0, 1.0, -1.0])
+    bm, _, nb = CE.move_disks(back, g, 1000.0, np.random.default_rng(1), loss=expo)
+    assert back.stop[0] not in set(bm.stop) and nb["moved"] + nb["dropped"] == len(back)
+    z0 = min(float((g.origin[j] + g.rot[j][:, 2] * g.front[j])[2]) for j in range(len(g.ids)))
+    CE.move_disks(saved, g, 1000.0, np.random.default_rng(1), loss=expo, start_z_max=z0 - 1.0)
+    with pytest.raises(ValueError, match="past the disks"):
+        CE.move_disks(saved, g, 1000.0, np.random.default_rng(1), loss=expo, start_z_max=z0 + 1.0)
