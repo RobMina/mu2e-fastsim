@@ -66,6 +66,9 @@ RECORD_ARRAYS = ("pe_layer", "pe_side", "pos")
 RECORD_INTS = ("stype", "nhits", "nlayers", "bar")
 
 
+ACTIVITY_SCOPES = ("bunch", "sector_type")
+
+
 @dataclass(frozen=True)
 class SurrogateConfig:
     bin_ns: float = 25.0
@@ -85,6 +88,20 @@ class SurrogateConfig:
     activity_edges: tuple | None = None  # ... of the training microbunches (set at training; per group a tuple)
     activity_scope: str = "bunch"        # activity counted over the microbunch ("bunch") or its sector type
     min_group: int = 1                   # fewer entries under a key: fall back to the next coarser key
+
+    def __post_init__(self):
+        if self.activity_scope not in ACTIVITY_SCOPES:
+            raise ValueError(f"activity_scope {self.activity_scope!r}: one of {ACTIVITY_SCOPES}")
+        if self.activity_scope != "bunch" and self.activity_quantiles is None and self.activity_edges is None:
+            raise ValueError(f"activity_scope {self.activity_scope!r} needs activity_quantiles or activity_edges")
+        e = self.activity_edges
+        if e is not None:
+            nested = [isinstance(x, (tuple, list)) for x in e]
+            if self.activity_scope == "bunch" and any(nested):
+                raise ValueError("activity_edges: one flat tuple of edges with activity_scope 'bunch'")
+            if self.activity_scope != "bunch" and (not e or not all(nested) or len({len(x) for x in e}) != 1
+                                                   or not len(e[0])):
+                raise ValueError("activity_edges: one tuple of edges per group, all of the same nonzero length")
 
 
 def _config(text):
@@ -117,9 +134,11 @@ class Units:
         # per unit its sector type, numbered from 0 (the activity groups of activity_scope "sector_type")
         if type_of_sector is None:
             self.atype, self.n_atypes = np.zeros(self.n, np.int64), 1
+            self.atype_values = np.zeros(1, np.int64)
         else:
             kinds, inv = np.unique(np.asarray(type_of_sector, np.int64)[sector[first]], return_inverse=True)
             self.atype, self.n_atypes = inv.astype(np.int64).reshape(-1), len(kinds)
+            self.atype_values = kinds.astype(np.int64)          # the geometry's sector types behind 0..n_atypes-1
 
     @classmethod
     def from_env(cls, geom, counters):
@@ -202,9 +221,6 @@ def _zone(bins, cfg):
 
 def _nctx(cfg):
     return 1 if cfg.context_ns is None else len(cfg.context_edges) + 1
-
-
-ACTIVITY_SCOPES = ("bunch", "sector_type")
 
 
 def _agroup(cfg, units):
@@ -412,6 +428,7 @@ class Collector:
         out = dict(config=json.dumps(dataclasses.asdict(cfg)),
                    cell_key=levels[0][ko], cell_first=first[ko], cell_count=count[ko], coarse_key=levels[-1][ko],
                    n_units=self.units.n, n_layers=self.units.n_layers, n_bins=nb,
+                   activity_types=self.units.atype_values,
                    n_bunches=self.n, n_coinc=len(rec["ev"]), n_attributed=int(keep.sum()),
                    unexplained=float(1.0 - keep.mean()) if len(keep) else 0.0)
         out.update({f"key_l{i}": k[ko] for i, k in enumerate(levels[1:-1], 1)})
@@ -460,6 +477,8 @@ def check_library(lib, units):
         ng = _agroup(cfg, units)[1]
         if len(cfg.activity_edges) != ng:
             bad["activity_groups"] = (len(cfg.activity_edges), ng)
+        elif "activity_types" in lib and not np.array_equal(np.asarray(lib["activity_types"]), units.atype_values):
+            bad["activity_types"] = (np.asarray(lib["activity_types"]).tolist(), units.atype_values.tolist())
     if bad:
         raise ValueError(f"library built for another geometry (library, here): {bad}")
 

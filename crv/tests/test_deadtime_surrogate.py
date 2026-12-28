@@ -266,7 +266,7 @@ def test_sector_type_activity_counts_the_own_sector_type():
     cur = np.zeros((2, 20), np.int64)
     cur[0, [2, 5, 6, 12]] = [1, 2, 4, 1]
     cur[1, 0] = 3
-    st = S.SurrogateConfig(activity_scope="sector_type")
+    st = S.SurrogateConfig(activity_scope="sector_type", activity_quantiles=(0.5,))
     _, act_t = S._context(cur, np.array([0, 0]), st, np.array([0, 2]), units)    # one microbunch; types 0 and 1
     np.testing.assert_array_equal(act_t, [4, 1])
     _, act_b = S._context(cur, np.array([0, 0]), S.SurrogateConfig())
@@ -274,7 +274,13 @@ def test_sector_type_activity_counts_the_own_sector_type():
     with pytest.raises(ValueError, match="pairs' units"):
         S._context(cur, np.array([0, 0]), st)
     with pytest.raises(ValueError, match="activity_scope"):
-        S._agroup(S.SurrogateConfig(activity_scope="unit"), units)
+        S.SurrogateConfig(activity_scope="unit", activity_quantiles=(0.5,))
+    with pytest.raises(ValueError, match="needs activity_quantiles"):
+        S.SurrogateConfig(activity_scope="sector_type")
+    for scope, edges in (("bunch", ((1.0,), (2.0,))), ("sector_type", (1.0, 2.0)),
+                         ("sector_type", ((1.0,), (1.0, 2.0))), ("sector_type", ())):
+        with pytest.raises(ValueError, match="activity_edges"):
+            S.SurrogateConfig(activity_scope=scope, activity_edges=edges)
     edges = S.SurrogateConfig(activity_scope="sector_type", activity_edges=((3.0,), (2.0,)))
     assert S._nact(edges) == 2
     _, ac = S._classes(np.zeros(2, np.int64), act_t, edges, np.array([0, 1]))
@@ -324,6 +330,10 @@ def test_library_refuses_other_activity_groups():
     S.apply(*_sample(5, 1)[:2], lib, units, np.random.default_rng(0))
     with pytest.raises(ValueError, match="activity_groups"):
         S.apply(*_sample(5, 1)[:2], lib, S.Units(SECTOR, MODULE, LAYER, K), np.random.default_rng(0))
+    np.testing.assert_array_equal(lib["activity_types"], TYPES)
+    with pytest.raises(ValueError, match="activity_types"):           # as many types, other ones: other edges
+        S.apply(*_sample(5, 1)[:2], lib, S.Units(SECTOR, MODULE, LAYER, K, np.array([5, 9])),
+                np.random.default_rng(0))
 
 
 def test_min_group_falls_back_to_a_coarser_key():
