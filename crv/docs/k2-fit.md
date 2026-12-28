@@ -119,6 +119,15 @@ n of about S × n_sigma / bar width.
   geometry slope at a face is underestimated (less information, no bias at the reference).
 - **Unlit bars:** a bar the moved line misses is silent, or carries a pulse with probability `--p-accidental`; a seen
   row of a lit bar is lit or accidental.
+- **Geometry held (user decision 2026-12-28, option C):** the marginal fit holds every geometry parameter at its
+  start (the data fit at `theta0`, the alignment's; the closure at the truth) and fits the response only. The report
+  lists them in `held_fixed` and records `marginal.hold_geometry`. Floated, the geometry stalled at 0.3-1 σ per outer
+  pass whatever the fixture size: chords nearly along a bar's thickness (half-extent 0.01-0.2 mm) at a side face
+  have a clip fraction that is nearly a step, floored to a 1 mm ramp and sampled by ~2 mm nodes, so the linearised
+  geometry gradient was off by factors of 2-10 (the response gradients agree to ~1%). The geometry comes from the
+  exact-chord fit and the alignment; its uncertainty is not in the marginal's response errors. Floating it needs the
+  exact face derivative (the boundary term of the offset integral: option D, a possible follow-up, not started);
+  `hold_geometry=False` (Python only) keeps the old behaviour for that work.
 - **Fit:** Fisher scoring uses the posterior-averaged row information. The covariance is the Louis information (the
   averaged information minus the per-line posterior covariance of the node scores).
 - **Closure:** offsets are drawn continuously from the prior, and the pseudo-data come from the exact clipped chords
@@ -135,10 +144,10 @@ Tests: `crv/tests/test_k2_marginal.py`:
 - the σ → 0 limit equals the exact-chord likelihood;
 - the plan follows the reference's faces;
 - the real forward's exact-length rows predict a sector translation at the faces;
-- closure with a fake job forward in float32 and float64;
+- closure with a fake job forward in float32 and float64, the geometry held;
 - geometry moves of several strip widths keep the NLL finite with a matching gradient;
 - blocks and chunks do not change the likelihood; rows outside the layout are dropped and the rest keep their mapping;
-- slow: closure with sector translations of 5-6 mm under a broad prior;
+- skipped until option D: closure with sector translations of 5-6 mm under a broad prior (the geometry floated);
 - slow: the mean Louis information against the score covariance of pseudo-data;
 - an offset on which a line reads no layer gets Gauss-Hermite smooth nodes and no jobs; the gradient on such lines;
 - opt-in (`K2_FORWARD_CLOSURE=1`, too heavy for CI): the closure through the real forward. Apart from the

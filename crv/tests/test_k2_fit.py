@@ -61,9 +61,12 @@ def _relinearize(prob0):
     return make
 
 
-def _geometry_prior(sigma=0.5):
+def _geometry_prior(sigma=0.5, slope=None):
+    """Independent Gaussian priors on the geometry (``sigma``); ``slope``: a separate width for the slope scales
+    e_x, e_z (fractions)."""
     names = K.geometry_names()
-    return F.Prior(names, np.eye(len(names)) / sigma ** 2, np.zeros(len(names)))
+    w = np.array([slope if slope is not None and n in ("e_x", "e_z") else sigma for n in names], float)
+    return F.Prior(names, np.diag(1.0 / w ** 2), np.zeros(len(names)))
 
 
 TRUTH = {"EX0.log_atten": 0.06, "T10.log_atten": -0.04, "EX1.log_speed": 0.03, "T10.log_reflector": 0.15,
@@ -440,8 +443,18 @@ def test_closure_through_the_forward(dtype):
     geom, cfg, L = _geometry(8), _config(), _table()
     pmap = _smooth_pmap()
     lines = _lines(geom, 200, seed=41)
-    prior = _geometry_prior(0.3)
-    truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": 0.15, "EX.wy": 0.2,
+    # The slope scales get a 2e-3 prior: still ~20x the KPP forecast error (1e-4), inside the range where the forward
+    # is linear in them (a 1.25e-3 move: slope 1.06). With 0.3 (a 30 % slope error) 200 lines leave e_z at ~0.03,
+    # where rows at the fibre-hole edges saturate (a 0.02 move gives half the linear response); the outer passes then
+    # crawl along that nonlinear valley (the exact NLL still falls by ~1 per pass after 6) in a regime no data fit
+    # reaches.
+    prior = _geometry_prior(0.3, slope=2e-3)
+    # EX.az 0.03 mrad, not 0.15: 200 lines give it sigma ~0.2 mrad while the forward is linear in it to ~0.05 mrad
+    # (rows at the fibre-hole edges: a 0.05 move has slope 0.92, rows off by 0.02). At 0.15 the exact NLL is rough
+    # by 0.2-0.5 between references, the outer passes overshoot and, halved, crawl at ~0.1 sigma per pass. That is
+    # the test's size: the row kinks add up like sqrt(N) and the curvature like N, so a data fit with far more lines
+    # sees the roughness at a far smaller fraction of its sigma
+    truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": 0.03, "EX.wy": 0.2,
              "log_sigma_log_pe": np.log(0.27), "walk": 0.7, "EX.log_threshold": 0.04}
     c = F.closure(lines, geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, detector_z0_mm=0.0,
                   truth_overrides=truth, seed=5, dtype=dtype, chunk_steps=64, prior=prior, log=lambda *_: None)

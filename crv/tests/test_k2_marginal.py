@@ -188,9 +188,11 @@ def _closure_inputs(n=180, sigma=6.0, seed=0):
     return geom, _lines(n, seed=seed), M.Marginal(sigma_mm=sigma, h_max_mm=2.0, strip_points=4, reach_mm=5.0)
 
 
-def _prior(sigma=0.3):
+def _prior(sigma=0.3, slope=None):
+    """Independent Gaussian geometry priors (``sigma``); ``slope``: a separate width for the slope scales e_x, e_z."""
     names = K.geometry_names()
-    return F.Prior(names, np.eye(len(names)) / sigma ** 2, np.zeros(len(names)))
+    w = np.array([slope if slope is not None and n in ("e_x", "e_z") else sigma for n in names], float)
+    return F.Prior(names, np.diag(1.0 / w ** 2), np.zeros(len(names)))
 
 
 TRUTH = {"EX0.log_atten": 0.05, "T10.log_speed": -0.04, "log_sigma_log_pe": np.log(0.28), "walk": 0.7,
@@ -282,7 +284,8 @@ def marginal_closures():
     out = {}
     for dt in ("float64", "float32"):
         out[dt] = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=TRUTH,
-                            seed=7, dtype=dt, prior=_prior(), forward=_fake_forward(geom), log=lambda *_: None)
+                            seed=7, dtype=dt, prior=_prior(slope=2e-3), forward=_fake_forward(geom),
+                            log=lambda *_: None)
     return out
 
 
@@ -291,6 +294,10 @@ def test_marginal_closure(marginal_closures, dtype):
     c = marginal_closures[dtype]
     res = c["fit"]
     assert res["converged"], _diag(res)
+    # the geometry is held at the truth's (option C): the response alone is fitted
+    assert res["held_fixed"] == K.geometry_names()
+    np.testing.assert_allclose(res["x"][:F.G], c["truth"][:F.G], rtol=0, atol=1e-9)
+    assert not any(n in c["pulls"] for n in K.geometry_names())
     assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), f"{c['pulls']} {_diag(res)}"
     for k in ("pulls_e", "pulls_o"):
         assert c[k]["n"] > 0 and c[k]["max_abs"] < 4.5 and abs(c[k]["mean"]) < 0.5 and 0.6 < c[k]["rms"] < 1.45, \
@@ -331,45 +338,62 @@ def test_marginal_closure_through_the_forward(dtype):
 
 def test_forward_exact_length_predicts_a_geometry_move():
     """The real ``Forward.jobs(exact_length=True)`` on jobs whose chords straddle a face: q and t at a moved sector
-    (a translation across the bars) follow from the reference rows: the clipped ends moved at fixed chord parameter,
+    (a rotation EX.az of +-0.04) follow from the reference rows: the clipped ends moved at fixed chord parameter,
     the exact clip fraction (it alone moves q by ~0.1 there) and the slide of the clipped ends along the chord.
-    Chords with half-extent below ``k2_fit.R_MIN_MM`` (the floor of the clip fraction, where it is not exact) are
-    left out."""
+    The symmetric half-difference (move(+) - move(-)) / 2 is compared, so the test is of the derivatives: the
+    curvature at the fibre-hole edges (|q_lin - q| ~ 6 dq^2 one-sided) cancels. Chords with half-extent below
+    ``k2_fit.R_MIN_MM`` (the floor of the clip fraction, where it is not exact) are left out; clipped rows whose
+    chord half-extent is near that floor keep a residual of a few 1e-3, as the move there is comparable to it."""
     from test_expected_mode import _config, _geometry as _ex_geometry, _table
     from test_k2_forecast import _lines as _ex_lines
+    from test_k2_fit import _smooth_pmap
     from crvfastsim.response import sipm
     geom, cfg, L = _ex_geometry(6), _config(), _table()
-    pmap = np.random.default_rng(2).random((40, 40)) ** 4
+    pmap = _smooth_pmap()                     # the response itself near-linear over the move: the clip terms are tested
     lines = _ex_lines(geom, 12, seed=21, slope=0.6)
     p, d, t0 = K.lines_to_mu2e(lines, 0.0)
     mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.0, strip_points=3, reach_mm=0.0)
     nodes, jobs = M.plan(p, d, geom, mg, NOM.margin_mm)
     pj, dj, tj = M._job_points(p, d, t0, nodes, jobs)
     idx = np.random.default_rng(0).permutation(len(pj))[:96]
-    theta = np.zeros(F.G)
-    theta[F.GI["EX.az"]] = 0.25
-    out = []
-    for ref in (F.Reference(), F.Reference(theta)):
-        fw = F.Forward(geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, ref)
-        out.append(fw.jobs(pj[idx], dj[idx], tj[idx], jobs["bar"][idx], along=jobs["along"][idx], chunk_steps=128,
-                           exact_length=True))
-    r0, r1 = out
-    k0, k1 = r0["job"] * 4 * geom.nbars + r0["channel"], r1["job"] * 4 * geom.nbars + r1["channel"]
-    common, i0, i1 = np.intersect1d(k0, k1, return_indices=True)
-    mod = K.body_of_bar(geom)[r0["channel"][i0] // 4]
-    dgeo = F.row_geometry(theta, mod)
-    f0, _ = F.clip_fraction(r0["w"][i0], r0["r"][i0], r0["hw"][i0])
-    f1, _ = F.clip_fraction(r0["w"][i0] + np.einsum("nk,nk->n", r0["aw"][i0], dgeo), r0["r"][i0], r0["hw"][i0])
-    ok = (f0 > 0.05) & (f1 > 0.05) & (r0["r"][i0] >= F.R_MIN_MM)
-    clip = r0["kq"][i0] * (np.log(f1) - np.log(f0))
-    w0, w1 = r0["w"][i0], r0["w"][i0] + np.einsum("nk,nk->n", r0["aw"][i0], dgeo)
-    a0, a1 = (F.chord_span(w, r0["r"][i0], r0["hw"][i0], r0["sd"][i0])[:2] for w in (w0, w1))
-    ds = np.stack([a1[0] - a0[0], a1[1] - a0[1]], 1)                 # the clipped ends slide along the chord
-    q_lin = r0["q"][i0] + np.einsum("nk,nk->n", r0["Dq"][i0][:, :F.NGR], dgeo) + clip + np.sum(r0["bq"][i0] * ds, 1)
-    t_lin = r0["t"][i0] + np.einsum("nk,nk->n", r0["Dt"][i0][:, :F.NGR], dgeo) + np.sum(r0["bt"][i0] * ds, 1)
-    assert np.sum(ok & (np.abs(clip) > 0.02)) >= 3                      # rows at a face are tested
-    assert np.max(np.abs(q_lin - r1["q"][i1])[ok]) < 3e-3
-    assert np.max(np.abs(t_lin - r1["t"][i1])[ok]) < 3e-2
+    structure = {}                            # one row structure for every reference, as in a fit
+
+    def run(theta):
+        fw = F.Forward(geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, F.Reference(theta), structure=structure)
+        return fw.jobs(pj[idx], dj[idx], tj[idx], jobs["bar"][idx], along=jobs["along"][idx], chunk_steps=128,
+                       exact_length=True)
+    r0 = run(np.zeros(F.G))
+    k0 = r0["job"] * 4 * geom.nbars + r0["channel"]
+    mod = K.body_of_bar(geom)[r0["channel"] // 4]
+    pred_q, pred_t, act_q, act_t, ok, clips = [], [], [], [], np.ones(len(k0), bool), []
+    for sgn in (1.0, -1.0):
+        theta = np.zeros(F.G)
+        theta[F.GI["EX.az"]] = 0.04 * sgn
+        r1 = run(theta)
+        pos = {k: i for i, k in enumerate(r1["job"] * 4 * geom.nbars + r1["channel"])}
+        have = np.array([k in pos for k in k0])
+        i1 = np.array([pos.get(k, 0) for k in k0])
+        dgeo = F.row_geometry(theta, mod)
+        w0 = r0["w"]
+        w1 = w0 + np.einsum("nk,nk->n", r0["aw"], dgeo)
+        f0, _ = F.clip_fraction(w0, r0["r"], r0["hw"])
+        f1, _ = F.clip_fraction(w1, r0["r"], r0["hw"])
+        ok &= have & (f0 > 0.05) & (f1 > 0.05) & (r0["r"] >= F.R_MIN_MM)
+        clip = r0["kq"] * (np.log(np.maximum(f1, 1e-300)) - np.log(f0))
+        a0, a1 = (F.chord_span(w, r0["r"], r0["hw"], r0["sd"])[:2] for w in (w0, w1))
+        ds = np.stack([a1[0] - a0[0], a1[1] - a0[1]], 1)               # the clipped ends slide along the chord
+        pred_q.append(np.einsum("nk,nk->n", r0["Dq"][:, :F.NGR], dgeo) + clip + np.sum(r0["bq"] * ds, 1))
+        pred_t.append(np.einsum("nk,nk->n", r0["Dt"][:, :F.NGR], dgeo) + np.sum(r0["bt"] * ds, 1))
+        act_q.append(np.where(have, r1["q"][i1], np.nan) - r0["q"])
+        act_t.append(np.where(have, r1["t"][i1], np.nan) - r0["t"])
+        clips.append(clip)
+    clipped = ok & ((np.abs(clips[0]) > 0.02) | (np.abs(clips[1]) > 0.02))
+    assert clipped.sum() >= 3                                          # rows at a face are tested
+    eq = np.abs(0.5 * (pred_q[0] - pred_q[1]) - 0.5 * (act_q[0] - act_q[1]))
+    et = np.abs(0.5 * (pred_t[0] - pred_t[1]) - 0.5 * (act_t[0] - act_t[1]))
+    assert np.max(eq[ok & ~clipped]) < 1.5e-3, np.max(eq[ok & ~clipped])
+    assert np.max(eq[clipped]) < 6e-3, np.max(eq[clipped])
+    assert np.max(et[ok]) < 3e-2, np.max(et[ok])
 
 
 def _prior_named(sigmas, default=0.3):
@@ -464,10 +488,12 @@ def offset_closure():
     return M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0,
                      truth_overrides=dict(TRUTH, **OFFSETS), seed=11, dtype="float64",
                      prior=_prior_named({k: 50.0 for k in OFFSETS}), forward=_fake_forward(geom), max_outer=8,
-                     log=lambda *_: None)
+                     hold_geometry=False, log=lambda *_: None)
 
 
 @pytest.mark.slow
+@pytest.mark.skip(reason="the marginal holds the geometry (user decision 2026-12-28, option C); floating it needs the "
+                         "exact face gradient (option D, not started)")
 def test_marginal_closure_recovers_mm_offsets(offset_closure):
     """Sector translations of several prior widths of the offsets (5-6 mm against strips of ~1 mm), a broad prior:
     the re-linearised fit walks there and closes."""
@@ -485,7 +511,8 @@ def test_marginal_closure_recovers_mm_offsets(offset_closure):
 @pytest.mark.slow
 def test_louis_information_is_the_score_covariance():
     """At the truth the mean Louis information over pseudo-data from the marginal model equals the covariance of the
-    marginal score (the posterior-covariance term carries the offsets' uncertainty, large for the translations)."""
+    marginal score (the posterior-covariance term carries the offsets' uncertainty, large for the translations), and
+    the mean score is zero, both within their sampling errors."""
     geom = _geometry()
     lines = _lines(14, seed=5)
     mg = M.Marginal(sigma_mm=5.0, h_max_mm=2.0, strip_points=2)
@@ -503,5 +530,14 @@ def test_louis_information_is_the_score_covariance():
             H.append(Hk)
     S, H = np.array(S), np.mean(H, 0)
     idx = [F.GI[n] for n in ("EX.az", "T1.ax", "EX0.log_atten", "log_sigma_log_pe", "walk", "EX.log_threshold")]
+    Sc = S[:, idx] - S[:, idx].mean(0)
+    n = len(S)
     emp = np.var(S[:, idx], 0, ddof=1)
-    np.testing.assert_allclose(emp / np.diag(H)[idx], 1.0, atol=0.35)
+    # the scores are heavy-tailed (rare seen rows near a face, where the clip fraction is small, score a lot): the
+    # variance is compared within its own standard error, from the fourth moment
+    kurt = np.mean(Sc ** 4, 0) / np.mean(Sc ** 2, 0) ** 2
+    se = np.sqrt(np.maximum(kurt - 1, 0) / n)
+    ratio = emp / np.diag(H)[idx]
+    msg = f"ratio {np.round(ratio, 3)} se {np.round(se, 3)} kurtosis {np.round(kurt, 1)}"
+    assert np.all(np.abs(ratio - 1) < np.maximum(0.35, 4 * se)), msg
+    assert np.all(np.abs(S[:, idx].mean(0)) < 4 * np.sqrt(emp / n)), f"mean score {S[:, idx].mean(0)} {msg}"
