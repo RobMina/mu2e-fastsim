@@ -353,12 +353,22 @@ def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
     assert r.gun_g4_pointing.sum() >= r.g4_pointing.sum() and r.gun_g4_pointing.sum() > 0
     assert c["calo_entrants"] > 0 and c["calo_late"] == 0
     # W7's library has no e+ donors: every positron entrant is unsupported, so no cluster and no gun golden. This
-    # states the S5 gap; it changes when a decay-electron e+- library is added.
-    assert c["calo_draws"] == 0 and c["calo_unsupported"] > 0 and c["gun_golden"] == 0
-    assert c["steps_outside_window"] <= 0.01 * c["straw_steps"]
-    # golden-calo on the saved entrants with the same library: the same entrants and G1-G4, no positron cluster
+    # states the S5 gap; it changes when a decay-electron e+- library is added. The stopper's photons (pdg 22, Chain
+    # photons="uncollided") may draw W7's gamma donors (shower secondaries), so every draw is a photon's.
     ent = pd.read_parquet(tmp_path / "entrants.parquet")
     assert len(ent) == c["calo_entrants"] and set(ent.event) <= set(r.event)
+    from calofastsim.showers import entrants as EN
+    from stopperfastsim import calo_entry as CE
+    pos = ent.pdg.to_numpy() == -11
+    cov = CE.coverage(EN.load(os.environ["M2FS_W7_LIBRARY"])[0], ent[pos])
+    assert pos.sum() > 0 and (cov.n_cell == 0).all() and cov.E_nearest.isna().all()
+    assert set(ent.pdg) <= {-11, 22} and (ent.pdg == 22).sum() == c["photon_entrants"]
+    assert c["calo_unsupported"] >= pos.sum() and c["calo_draws"] + c["calo_unsupported"] == c["calo_entrants"]
+    assert c["calo_draws"] <= c["photon_entrants"] and c["gun_golden"] == 0
+    assert c["photons"] >= c["photon_above_e_min"] == c["photon_interacted"] + c["photon_missed"] + c["photon_entrants"]
+    assert s["photons"] == "uncollided"
+    assert c["steps_outside_window"] <= 0.01 * c["straw_steps"]
+    # golden-calo on the saved entrants with the same library: the same entrants and G1-G4, no positron cluster
     redo, rsum = tmp_path / "redo.parquet", tmp_path / "redo.json"
     M.main(["golden-calo", "--rows", str(out), "--entrants", str(tmp_path / "entrants.parquet"),
             "--golden-summary", str(summ), "--calo-library", os.environ["M2FS_W7_LIBRARY"],
