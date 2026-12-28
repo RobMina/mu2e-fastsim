@@ -24,6 +24,15 @@ e- at ~100 MeV with few below 50 MeV, and no e+. A decay positron's entrant is u
 counts["calo_unsupported"]) and a 10-53 MeV electron draws from the few low-energy donors of its cell, so G5 and
 golden are not physics results until S5 has a decay-electron library; the gun cuts G1-G4 do not use the calorimeter.
 
+Photons (S5, `Chain(photons=...)`): S3a's bremsstrahlung and annihilation photons go straight on to the disks
+(calo_entry.photon_entrants: uncollided out of the stopper, `photons="uncollided"`, the default; "all" carries every
+one out, an upper bound; None leaves them out, as before 2026-12-28) and join their stop's calo event. The e± library
+of epm_gun holds no photon donors above a few MeV, so a photon entrant needs a library with photons (epm_gun
+photon_fraction) before its clusters mean anything (counts calo_unsupported; W7's own gamma donors are low-energy
+shower secondaries). Each photon of at least the threshold takes draws from the run's NumPy stream after S5, so
+with photons on, every later draw differs from a run before photons were carried: reproduce such a run with
+photons=None (golden --photons none).
+
 Saved entrants (`Chain(keep_entrants=True)`, `golden --save-entrants`): each decay's calorimeter entrants (the S5
 input) are returned with the rows, so S5 and G5 can be run again on them with another library (`redo_calo`,
 `golden-calo`) without S3a-S4. Only G5 and the calo columns change; G1-G4 come from the saved rows.
@@ -122,12 +131,23 @@ class Chain:
     (trkfastsim.geometry.from_gdml, trkfastsim.sim.steps.TrackerInterior; interior None leaves the supports out);
     dc, rc, drift: the off-spill digitiser conditions, the reco conditions and the drift calibration; calo_geo,
     calo_chain: calo_entry.disk_geometry and calo_entry.make_calo_chain (None: no calo, golden is NA);
-    keep_entrants: return each batch's calorimeter entrants (run's info["entrants"]; needs calo_geo)."""
+    keep_entrants: return each batch's calorimeter entrants (run's info["entrants"]; needs calo_geo);
+    photons: "uncollided" (default), "all" or None (module docstring), photon_e_min: their threshold [MeV]."""
+
+    PHOTON_MODES = ("uncollided", "all", None)
 
     def __init__(self, stack, geom, dc, rc, drift, calo_geo=None, calo_chain=None, interior=None, envelope=None,
-                 window_ns=TR.DELAYED_NS, margin_ns=TR.MARGIN_NS, keep_entrants=False):
+                 window_ns=TR.DELAYED_NS, margin_ns=TR.MARGIN_NS, keep_entrants=False, photons="uncollided",
+                 photon_e_min=None):
         if keep_entrants and calo_chain is None:
             raise ValueError("keep_entrants needs the calorimeter (calo_geo and calo_chain)")
+        if photons not in self.PHOTON_MODES:
+            raise ValueError(f"photons {photons!r}: one of {self.PHOTON_MODES}")
+        from . import calo_entry as CE
+        self.photons = photons
+        self.photon_e_min = CE.PHOTON_E_MIN_MEV if photon_e_min is None else float(photon_e_min)
+        if not self.photon_e_min >= CE.T_MIN_MEV:
+            raise ValueError(f"photon_e_min {self.photon_e_min} MeV: at least S5's T_MIN_MEV {CE.T_MIN_MEV}")
         self.keep_entrants = bool(keep_entrants)
         from trkfastsim.sim import fieldsteps as fs
         self.stack, self.geom, self.interior = stack, geom, interior
@@ -147,7 +167,7 @@ class Chain:
         dec = decays.reset_index(drop=True)
         keys = dec[KEY]
         t = time.perf_counter()
-        el, _, _ = EL.leave_stopper(dec, self.ew, rng)
+        el, photons, _ = EL.leave_stopper(dec, self.ew, rng)
         sec["s3a"] = time.perf_counter() - t
         counts["electrons"] = len(el)
         t = time.perf_counter()
@@ -170,6 +190,13 @@ class Chain:
         if self.calo_chain is not None:
             from . import calo_entry as CE
             ent, cmiss = CE.entrants_from_tracker(final, self.calo_geo, rng)
+            if self.photons is not None:
+                pent, pc = CE.photon_entrants(photons, dec, self.ew, self.calo_geo, rng, e_min=self.photon_e_min,
+                                              attenuate=self.photons == "uncollided", pad=EL.PAD_MM)
+                counts.update({k if k == "photons" else f"photon_{k}": v for k, v in pc.items()},
+                              photon_entrants=len(pent))
+                if len(pent):
+                    ent = pd.concat([ent, pent], ignore_index=True) if len(ent) else pent
             clusters, cc = CE.clusters(ent, self.calo_chain, key)
             counts.update(calo_missed=int(cmiss), **{f"calo_{k.removeprefix('calo_')}": int(v) for k, v in cc.items()})
         sec["s5"] = time.perf_counter() - t

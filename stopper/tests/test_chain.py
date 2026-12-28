@@ -353,12 +353,24 @@ def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
     assert r.gun_g4_pointing.sum() >= r.g4_pointing.sum() and r.gun_g4_pointing.sum() > 0
     assert c["calo_entrants"] > 0 and c["calo_late"] == 0
     # W7's library has no e+ donors: every positron entrant is unsupported, so no cluster and no gun golden. This
-    # states the S5 gap; it changes when a decay-electron e+- library is added.
-    assert c["calo_draws"] == 0 and c["calo_unsupported"] > 0 and c["gun_golden"] == 0
-    assert c["steps_outside_window"] <= 0.01 * c["straw_steps"]
-    # golden-calo on the saved entrants with the same library: the same entrants and G1-G4, no positron cluster
+    # states the S5 gap; it changes when a decay-electron e+- library is added. The stopper's photons (pdg 22, Chain
+    # photons="uncollided") may draw W7's gamma donors (shower secondaries), so every draw is a photon's.
     ent = pd.read_parquet(tmp_path / "entrants.parquet")
     assert len(ent) == c["calo_entrants"] and set(ent.event) <= set(r.event)
+    from calofastsim.showers import entrants as EN
+    from stopperfastsim import calo_entry as CE
+    pos = ent.pdg.to_numpy() == -11
+    cov = CE.coverage(EN.load(os.environ["M2FS_W7_LIBRARY"])[0], ent[pos])
+    assert pos.sum() > 0 and (cov.n_cell == 0).all() and cov.E_nearest.isna().all()
+    assert set(ent.pdg) <= {-11, 22} and (ent.pdg == 22).sum() == c["photon_entrants"]
+    assert c["calo_unsupported"] >= pos.sum() and c["calo_draws"] + c["calo_unsupported"] == c["calo_entrants"]
+    assert 0 < c["photon_entrants"] and c["calo_draws"] <= c["photon_entrants"]
+    # no golden: the gamma donors W7 has are low-energy shower secondaries (no 10 MeV cluster from a photon alone)
+    assert c["gun_golden"] == 0
+    assert c["photons"] >= c["photon_above_e_min"] == c["photon_interacted"] + c["photon_missed"] + c["photon_entrants"]
+    assert s["photons"] == "uncollided"
+    assert c["steps_outside_window"] <= 0.01 * c["straw_steps"]
+    # golden-calo on the saved entrants with the same library: the same entrants and G1-G4, no positron cluster
     redo, rsum = tmp_path / "redo.parquet", tmp_path / "redo.json"
     M.main(["golden-calo", "--rows", str(out), "--entrants", str(tmp_path / "entrants.parquet"),
             "--golden-summary", str(summ), "--calo-library", os.environ["M2FS_W7_LIBRARY"],
@@ -370,6 +382,15 @@ def test_whole_chain_on_the_toy_in_front_of_the_extracted_tracker(tmp_path):
     assert rc["calo_entrants"] == c["calo_entrants"] and rc["calo_unsupported"] == c["calo_unsupported"]
     assert rc["golden"] == 0 and rc["gun_golden"] == 0
     assert rc["s5_entrants_moved"] == 0 and rc["s5_entrants_dropped"] == 0      # saved under the current S5 rule
+    # the positron entrants alone through the same chain: not one draw (the gap the electron-only run stated)
+    ent[pos].to_parquet(tmp_path / "positrons.parquet")
+    (tmp_path / "pos_src.json").write_text(json.dumps(dict(s, entrants=str(tmp_path / "positrons.parquet"))))
+    M.main(["golden-calo", "--rows", str(out), "--entrants", str(tmp_path / "positrons.parquet"),
+            "--golden-summary", str(tmp_path / "pos_src.json"), "--calo-library", os.environ["M2FS_W7_LIBRARY"],
+            "--calo-inputs", os.environ["M2FS_CAL1_INPUTS"], "--dtype", dtype, "--out", str(tmp_path / "pos.parquet"),
+            "--summary", str(tmp_path / "pos.json")])
+    pc = json.loads((tmp_path / "pos.json").read_text())["counts"]
+    assert pc["calo_entrants"] == pos.sum() and pc["calo_draws"] == 0 and pc["calo_unsupported"] == pos.sum()
     # the same with the disks moved 1 m downstream, clusters and entrants written out
     shifted, ssum = tmp_path / "shift.parquet", tmp_path / "shift.json"
     M.main(["golden-calo", "--rows", str(out), "--entrants", str(tmp_path / "entrants.parquet"),
@@ -443,3 +464,41 @@ def test_pulses_command_on_the_toy(tmp_path):
     np.testing.assert_allclose(p.pulse_delay_ns, p.t + p.decay_dt - p.t_tag)
     assert (p.pulse_edep >= 1.0).all() and r[~r.pulse].pulse_delay_ns.isna().all()
     assert not r[(r.e_pdg == 0)].pulse.any() and (r.e_pdg == 0).sum() > 0             # captures: no pulse
+
+
+def test_chain_carries_the_stopper_photons_into_the_stop_calo_event(monkeypatch):
+    """S3a's photons go to calo_entry.photon_entrants with the chain's mode and threshold; their entrants join the
+    electrons' (kept entrants hold both) and the counts carry the photon numbers; photons=None calls nothing; a mode
+    outside the three is refused."""
+    from stopperfastsim import calo_entry as CE
+    from stopperfastsim import electrons as EL
+    p = CH.sample_stops(_stops(), "each", np.random.default_rng(1))
+    d = _decays(p, None)
+    ch = _stub_chain(monkeypatch, d, keep_entrants=True)
+    leave = EL.leave_stopper
+
+    def leave_ph(dec, ew, rng):
+        el, _, r = leave(dec, ew, rng)
+        return el, pd.DataFrame({"stop": [0, 2], "energy": [20.0, 5.0]}), r
+
+    seen = {}
+
+    def ph_ent(photons, dec, ew, geo, rng, e_min, attenuate, pad):
+        seen.update(n=len(photons), e_min=e_min, attenuate=attenuate, pad=pad)
+        out = dec[KEY].iloc[photons.stop].reset_index(drop=True).assign(stop=photons.stop.to_numpy(), pdg=22)
+        return out, dict(photons=len(photons), above_e_min=len(photons), interacted=0, missed=0)
+
+    monkeypatch.setattr(EL, "leave_stopper", leave_ph)
+    monkeypatch.setattr(CE, "photon_entrants", ph_ent)
+    rows, c = ch.run(d, np.random.default_rng(3), None)
+    assert seen == dict(n=2, e_min=CE.PHOTON_E_MIN_MEV, attenuate=True, pad=EL.PAD_MM)
+    with pytest.raises(ValueError, match="photon_e_min"):
+        CH.Chain(ch.stack, None, ch.dc, None, None, envelope=ch.envelope, photon_e_min=0.0)
+    assert c["counts"]["photons"] == 2 and c["counts"]["photon_entrants"] == 2
+    assert (c["entrants"].pdg == 22).sum() == 2 and len(c["entrants"]) == len(d) + 2
+    seen.clear()
+    ch.photons = None
+    rows, c = ch.run(d, np.random.default_rng(3), None)
+    assert not seen and "photons" not in c["counts"] and len(c["entrants"]) == len(d)
+    with pytest.raises(ValueError, match="photons"):
+        CH.Chain(ch.stack, None, ch.dc, None, None, envelope=ch.envelope, photons="some")

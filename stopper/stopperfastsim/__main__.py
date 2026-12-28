@@ -302,7 +302,8 @@ def cmd_golden(a):
         raise SystemExit(f"no stack {a.name!r} in {a.plan}")
     stack, _ = stack_for(e["spec"], e["gap"], e["pose"], e["y"], e["x"], geom)
     ch = CH.Chain(stack, geom, *_tracker_conditions(a), *_calo(a), interior=_interior(a, gdml, geom),
-                  keep_entrants=a.save_entrants is not None)
+                  keep_entrants=a.save_entrants is not None,
+                  photons=None if a.photons == "none" else a.photons, photon_e_min=a.photon_e_min)
     t_setup = time.perf_counter() - t_start
     stops = pd.read_parquet(a.stops)
     rng = np.random.default_rng([int(a.seed), int(a.chunk), int(a.first), 13])      # jobs split by --first differ
@@ -320,6 +321,8 @@ def cmd_golden(a):
                    interior=not a.no_interior, calo=a.calo_library is not None,
                    calo_library=_abs(a.calo_library), entrants=_abs(a.save_entrants),
                    calo_settings=ch.calo_chain.settings if ch.calo_chain is not None else None,
+                   photons=(ch.photons or "none") if ch.calo_chain is not None else None,
+                   photon_e_min=ch.photon_e_min if ch.photons and ch.calo_chain is not None else None,
                    counts=tot["counts"], seconds=dict(tot["seconds"], setup=t_setup),
                    wall_seconds=time.perf_counter() - t_start)
     with open(a.summary, "w") as fh:
@@ -505,12 +508,14 @@ def cmd_epm_gun(a):
     library, _ = EN.load(a.calo_library)
     geo = CE.disk_geometry(library, shift="extracted")   # the frame of calo/fcl/epm_gun_library.fcl
     g = EG.draw(geo, a.events, np.random.default_rng([int(a.seed), 11]), t_range=(a.t_min, a.t_max),
-                inner_fraction=a.inner_fraction, cos_min=a.cos_min, lead_mm=a.lead_mm)
+                inner_fraction=a.inner_fraction, cos_min=a.cos_min, lead_mm=a.lead_mm,
+                photon_fraction=a.photon_fraction)
     EG.write_list(g, a.out_list, first_event=a.first_event)
     with open(a.genconfig, "w") as fh:
         fh.write(EG.genconfig(os.path.abspath(a.out_list)))
     summary = dict(EG.summary(g), calo_library=os.path.abspath(a.calo_library), detector="extracted", seed=a.seed,
                    first_event=a.first_event, list=os.path.abspath(a.out_list), lead_mm=a.lead_mm,
+                   photon_fraction=a.photon_fraction,
                    disk_origin=geo.origin.tolist())
     with open(a.summary, "w") as fh:
         json.dump(summary, fh, indent=1)
@@ -587,6 +592,9 @@ def main(argv=None):
     o.add_argument("--no-interior", action="store_true", help="leave the tracker supports out of S3b")
     o.add_argument("--gdml")
     o.add_argument("--save-entrants", help="also write each decay's calorimeter entrants (parquet), for golden-calo")
+    o.add_argument("--photons", choices=("uncollided", "all", "none"), default="uncollided",
+                   help="S3a photons to the calorimeter: uncollided out of the stopper (default), all, or none")
+    o.add_argument("--photon-e-min", type=float, default=None, help="MeV (default calo_entry.PHOTON_E_MIN_MEV)")
     o.add_argument("--out", required=True, help="one row per decay (parquet)")
     o.add_argument("--summary", required=True, help="JSON summary")
     o.set_defaults(fn=cmd_golden)
@@ -638,6 +646,8 @@ def main(argv=None):
     e.add_argument("--inner-fraction", type=float, default=0.3, help="share entering the inner edge")
     e.add_argument("--cos-min", type=float, default=0.2, help="lowest face cosine")
     e.add_argument("--lead-mm", type=float, default=20.0, help="start this far before the face")
+    e.add_argument("--photon-fraction", type=float, default=0.0,
+                   help="share of photons (pdg 22, energy uniform over --t-min..--t-max); 0 draws as before")
     e.add_argument("--out-list", required=True, help="G4beamline-format particle list")
     e.add_argument("--genconfig", required=True,
                    help="EventGenerator inputfile (SimpleConfig text; names the list by its absolute path)")
