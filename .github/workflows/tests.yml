@@ -78,9 +78,10 @@ on:
 permissions:
   contents: read
 # A pull request cancels the older run of its own group (adding a label other than runslow starts a run of its own
-# group whose jobs all skip, so it cancels nothing); a push to main waits for the main run in progress (below). Scheduled and manual runs have their own
-# group per schedule (and per device float for manual runs) and are never cancelled, so a push to main does not cancel
-# the nightly, weekly or float32 tier, and one schedule never waits behind or drops another (a new one waits).
+# group whose jobs all skip, so it cancels nothing); a push to main waits for the main run in progress (below).
+# Scheduled and manual runs have their own group per schedule (and per device float for manual runs) and are never
+# cancelled, so a push to main does not cancel the nightly, weekly or float32 tier, and one schedule never waits
+# behind or drops another (a new one waits).
 concurrency:
   group: >-
     tests-${{ github.event.action == 'labeled' && github.event.label.name != 'runslow' && github.run_id
@@ -290,12 +291,18 @@ jobs:
           echo "CRVFS_OFFLINE_CACHE=$RUNNER_TEMP/offline_data/cache" >> "$GITHUB_ENV"
       - name: pytest
         if: steps.tier.outputs.run == 'true'
-        # 12 minutes in the per-PR tier, inside the job's 15: a pytest that runs out of time fails this step, and the
-        # later steps still save what it compiled (a job that reaches its own limit is cancelled and saves nothing)
+        # Per-PR tier: pytest is stopped after 11 minutes (PYTEST_LIMIT: SIGINT to its process group, the xdist workers
+        # included, SIGKILL 30 s later), the step after 12, inside the job's 15. A pytest that runs out of time fails
+        # this step, and the later steps still save what it compiled; a job that reaches its own limit is cancelled
+        # and saves nothing.
         timeout-minutes: >-
           ${{ (github.event_name == 'push' || github.event_name == 'pull_request'
           && !contains(github.event.pull_request.labels.*.name, 'runslow')) && 12
           || github.event_name == 'pull_request' && 45 || 85 }}
+        env:
+          PYTEST_LIMIT: >-
+            ${{ (github.event_name == 'push' || github.event_name == 'pull_request'
+            && !contains(github.event.pull_request.labels.*.name, 'runslow')) && '11m' || '0' }}
         run: |
           export PYTHONPATH=$(echo "${{ matrix.path }}" | tr ':' '\n' | sed "s#^#$GITHUB_WORKSPACE/#" | paste -sd:)
           export MU2EFS_DEVICE_FLOAT=${{ steps.tier.outputs.float }}
@@ -321,10 +328,12 @@ jobs:
               workers=${{ matrix.workers_slow || matrix.workers || 4 }} ;;
           esac
           rc=0
-          python -m pytest -q -p no:cacheprovider -n $workers --dist $dist --durations=15 \
-            --junitxml="$RUNNER_TEMP/junit/${{ env.CACHE }}.xml" -o junit_family=xunit1 ${{ steps.tier.outputs.args }} $tests \
-            || rc=$?
-          touch "$RUNNER_TEMP/pytest-finished"    # every test ran (passed or not): the unused cache entries can go
+          timeout -s INT -k 30s "$PYTEST_LIMIT" python -m pytest -q -p no:cacheprovider -n $workers --dist $dist \
+            --durations=15 --junitxml="$RUNNER_TEMP/junit/${{ env.CACHE }}.xml" -o junit_family=xunit1 \
+            ${{ steps.tier.outputs.args }} $tests || rc=$?
+          # every collected test ran, passed or failed (exit 0 or 1; not a collection error, an interruption, the
+          # timeout (124) or a kill): only then are the restored cache entries that no test read dropped before a save
+          if [ $rc -le 1 ]; then touch "$RUNNER_TEMP/pytest-finished"; fi
           if [ "${{ matrix.suite }}" = umbrella ] && [ "${{ matrix.shard || '1/4' }}" = 1/4 ]; then
             python -m pytest -q -p no:cacheprovider container/tests || rc=$?
           fi
@@ -356,13 +365,14 @@ jobs:
             | awk '{printf "[jax-cache] %6.1f MB %s\n", $1 / 1048576, $2}'
           if [ -e "$RUNNER_TEMP/pytest-finished" ]; then
             find .jax-cache -type f ! -anewer "$RUNNER_TEMP/jax-cache-start" -delete
-          else    # pytest ran out of time or crashed: the tests it never reached keep their restored programs
-            echo "[jax-cache] pytest did not finish: every restored entry kept"
+          else    # pytest did not run every test: the tests it never reached keep their restored programs
+            echo "[jax-cache] pytest did not run every test: every restored entry kept"
           fi
           echo "[jax-cache] kept $(find .jax-cache -type f | wc -l) files, $(du -sm .jax-cache | cut -f1) MB"
       - name: Save the JAX compilation cache (main; and manual runs, in their branch's cache scope)
         if: >-
-          !cancelled() && steps.tier.outputs.run == 'true' && (github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+          !cancelled() && steps.tier.outputs.run == 'true'
+          && (github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
           || github.event_name == 'workflow_dispatch') && (github.event_name != 'workflow_dispatch' || inputs.jax_cache)
         uses: actions/cache/save@v4
         with:
