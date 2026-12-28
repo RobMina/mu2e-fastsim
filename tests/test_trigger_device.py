@@ -195,9 +195,10 @@ def test_take_in_and_take_fields_equal_take_along_axis(precision):
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_nonzero1_equals_jnp_nonzero(precision, monkeypatch):
-    """indexing.nonzero1 (the per-event compactions of the time-cluster peaks and the helix phi-z slots): the same
+    """indexing.nonzero1 (the per-event candidate-bin compaction of the time-cluster peaks): the same
     integers and dtype as jnp.nonzero(mask, size=, fill_value=)[0] for masks with no, few, exactly size and more than
-    size True entries, under jit and vmap; lowers with no scatter (nonzero's bincount)."""
+    size True entries, under jit and vmap; lowers with no scatter (nonzero's bincount) on a CPU up to DENSE_MAX, and is
+    jnp.nonzero itself past it or on another backend."""
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     from trigger.device.indexing import nonzero1
@@ -221,6 +222,10 @@ def test_nonzero1_equals_jnp_nonzero(precision, monkeypatch):
                 np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
         lower = lambda: jax.jit(jax.vmap(lambda r: nonzero1(r, 32))).lower(m).as_text()   # noqa: E731
         assert ("scatter" in lower()) == (jax.default_backend() != "cpu")
+        wide = jnp.zeros((2, 1024), bool).at[:, ::7].set(True)            # 32 x 1024 > DENSE_MAX: jnp.nonzero itself
+        np.testing.assert_array_equal(np.asarray(jax.vmap(lambda r: nonzero1(r, 32))(wide)),
+                                      np.asarray(jax.vmap(lambda r: jnp.nonzero(r, size=32, fill_value=0)[0])(wide)))
+        assert "scatter" in jax.jit(jax.vmap(lambda r: nonzero1(r, 32))).lower(wide).as_text()
         monkeypatch.setattr(jax, "default_backend", lambda: "gpu")      # another backend: jnp.nonzero itself
         assert "scatter" in lower()
     finally:
