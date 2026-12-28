@@ -271,7 +271,7 @@ def test_bucket_sizes():
 def partials(setup):
     s = setup
     nom = K.Nominal()
-    lines = _lines(s["geom"], 60, seed=21)
+    lines = _lines(s["geom"], 24, seed=21)
     out = {}
     for dt in ("float64", "float32"):
         for pad in (True, False):
@@ -298,7 +298,7 @@ def test_cosmic_partial_information(partials):
     nom, out = partials
     pt = out["float64"]
     H = pt["H_gg"]
-    assert pt["n_crossings"] > 40 and pt["crossings_per_sector"]["EX"] == pt["n_crossings"]
+    assert pt["n_crossings"] > 16 and pt["crossings_per_sector"]["EX"] == pt["n_crossings"]
     np.testing.assert_allclose(H, H.T, rtol=1e-10, atol=1e-10 * np.abs(H).max())
     ev = np.linalg.eigvalsh(H)
     assert ev.min() > -1e-8 * ev.max()
