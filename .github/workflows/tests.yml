@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: ["prof gradient_matches_finite_differences and float64-False", "prof exact_length", "prof blocks_do_not", "pytest tests/test_k2_marginal.py -k closure"]
+        case: ["prof gradient_matches and float64", "prof exact_length", "prof blocks_do_not", "pytest tests/test_k2_marginal.py -k closure"]
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"
