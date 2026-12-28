@@ -2,6 +2,7 @@
 toy two-disk library geometry, the library coverage report, the extracted-frame shift of the disks, and the clusters
 step (each stop's entrants placed in W7's window and moved back), with a stub chain and, given the W7 library and
 calorimeter conditions ($M2FS_W7_LIBRARY, $M2FS_CAL1_INPUTS), with W7's chain."""
+import json
 import os
 
 import numpy as np
@@ -440,3 +441,19 @@ def test_move_disks_draws_the_loss_over_the_extra_path_only():
     CE.move_disks(saved, g, 1000.0, np.random.default_rng(1), loss=expo, start_z_max=z0 - 1.0)
     with pytest.raises(ValueError, match="past the disks"):
         CE.move_disks(saved, g, 1000.0, np.random.default_rng(1), loss=expo, start_z_max=z0 + 1.0)
+
+
+def test_calo_settings_record_the_resolved_levels():
+    """S5's recorded settings are W7_DEFAULT with each named level resolved: no "default" left for window_tiers
+    (the plan the chain runs with, or None), and the dtype and digitiser response as given."""
+    from calofastsim import entrant_chain as ec
+    s = CE.calo_settings("float32", "parametric")
+    assert s["dtype"] == "float32" and s["digi_response"] == "parametric"
+    assert {k: v for k, v in s.items() if k not in ("dtype", "digi_response", "window_tiers")} == \
+        {k: v for k, v in ec.W7_DEFAULT.items() if k != "window_tiers"}
+    assert "default" not in [v for v in s.values() if isinstance(v, str)]
+    if "window_tiers" in ec.W7_DEFAULT:
+        want = ec.resolve_window_tiers(ec.W7_DEFAULT["window_tiers"], ec.W7_DEFAULT["selection"],
+                                       ec.W7_DEFAULT["nearest_k"])
+        assert s["window_tiers"] == (None if want is None else [list(t) for t in want])
+        json.dumps(s)

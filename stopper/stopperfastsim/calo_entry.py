@@ -353,6 +353,18 @@ class CaloChain:
     settings: dict
 
 
+def calo_settings(dtype="float64", digi_response="parametric"):
+    """The settings S5's W7 chain runs with, as recorded in CaloChain.settings and the run summaries: W7_DEFAULT with
+    every named level resolved to the one used (window_tiers "default" -> the plan, or None), plus dtype and
+    digi_response."""
+    from calofastsim import entrant_chain as ec
+    out = dict(ec.W7_DEFAULT, dtype=str(dtype), digi_response=digi_response)
+    if "window_tiers" in out and hasattr(ec, "resolve_window_tiers"):
+        tiers = ec.resolve_window_tiers(out["window_tiers"], out["selection"], out["nearest_k"])
+        out["window_tiers"] = None if tiers is None else [list(t) for t in tiers]
+    return out
+
+
 def make_calo_chain(library, response, batch=256, dtype="float64", digi_response="parametric", any_library=False):
     """W7's device chain (calofastsim.entrant_chain, W7_DEFAULT donor rule, crystal placement) for S5 entrants.
     `library`: the per-entrant library dict (calofastsim.showers.entrants.load); it must be W7's (W7_LIBRARY_HASH)
@@ -371,7 +383,7 @@ def make_calo_chain(library, response, batch=256, dtype="float64", digi_response
     caps = dc.Caps(events=B, steps=B * 80, photoelectrons=B * 9000, rows=B * 48, digis=B * 48, digi_length=96,
                    hits=B * 32, event_hits=64, rounds=8)
     chain = ec.make_entrant_chain(lib, replace(response, pbt_reco_sigma=0.0), caps, digi_response=digi_response)
-    return CaloChain(chain, B, 2 * B, h, dict(ec.W7_DEFAULT, dtype=str(dtype), digi_response=digi_response))
+    return CaloChain(chain, B, 2 * B, h, calo_settings(dtype, digi_response))
 
 
 def _calo_events(ent):

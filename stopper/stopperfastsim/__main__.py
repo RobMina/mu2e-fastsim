@@ -319,6 +319,7 @@ def cmd_golden(a):
                    window_ns=list(ch.window), gun_window_ns=list(ch.gun_window), offset_ns=ch.offset,
                    interior=not a.no_interior, calo=a.calo_library is not None,
                    calo_library=_abs(a.calo_library), entrants=_abs(a.save_entrants),
+                   calo_settings=ch.calo_chain.settings if ch.calo_chain is not None else None,
                    counts=tot["counts"], seconds=dict(tot["seconds"], setup=t_setup),
                    wall_seconds=time.perf_counter() - t_start)
     with open(a.summary, "w") as fh:
@@ -399,7 +400,8 @@ def cmd_golden_calo(a):
         ent.to_parquet(a.entrants_out)
     summary = dict(golden_summary=_abs(a.golden_summary), rows=_abs(a.rows), entrants=_abs(a.entrants),
                    entrant_rows=saved, decays=len(out), calo_library=_abs(a.calo_library),
-                   calo_library_hash=cc.library_hash, calo_shift_z_mm=float(a.calo_shift_z),
+                   calo_library_hash=cc.library_hash, calo_settings=cc.settings,
+                   calo_shift_z_mm=float(a.calo_shift_z),
                    clusters_out=_abs(a.clusters_out), entrants_out=_abs(a.entrants_out),
                    dtype=a.dtype, seed=a.seed, window_ns=src["window_ns"],
                    gun_window_ns=src["gun_window_ns"], counts=counts,
