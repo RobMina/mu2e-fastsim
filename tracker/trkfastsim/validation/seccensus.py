@@ -121,7 +121,7 @@ def _classify(s, geom):
     s["loc"] = loc
     s["dplmin"] = dmin
     js = (s.upanel.to_numpy() * geometry.NSTRAWS + s.straw.to_numpy()).astype(np.int64)
-    xm = geometry.to_mu2e(0.5 * (s[["x0", "y0", "z0"]].to_numpy(float) + s[["x1", "y1", "z1"]].to_numpy(float)))
+    xm = geometry.to_mu2e(0.5 * (s[["x0", "y0", "z0"]].to_numpy(float) + s[["x1", "y1", "z1"]].to_numpy(float)), geom.origin)
     v = xm - geom.mid[js]
     u = np.einsum("ij,ij->i", v, geom.dir[js])
     s["r"] = np.linalg.norm(v - u[:, None] * geom.dir[js], axis=1)

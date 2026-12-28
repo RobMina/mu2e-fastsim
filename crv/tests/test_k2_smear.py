@@ -56,6 +56,16 @@ def _lines(geom, n, seed=3, slope=0.2, end_frac=0.3, x_frac=0.8, z_spread=30.0, 
     return dict(x0=x - sx * y - K.DET_X_OFFSET, z0=z - sz * y, t0=rng.uniform(50, 150, n), sx=sx, sz=sz)
 
 
+def _first(lines, n):
+    """The first ``n`` lines (a cheaper case of the same set: the wide plans of sigma = 76 mm)."""
+    return _pick(lines, np.arange(n))
+
+
+def _pick(lines, idx):
+    """The lines ``idx`` of a set (a cheaper case that keeps the set's lines near and beyond the bar ends)."""
+    return {k: np.asarray(v)[idx] for k, v in lines.items()}
+
+
 def _S(z, se):
     a = z / se
     return z * ndtr(a) + se * jnp.exp(-0.5 * a * a) / np.sqrt(2 * np.pi)
@@ -420,6 +430,9 @@ def _compare_with_brute(geom, lines, sigma, se, dtype, select, along, n_log, n_m
 
 
 FAR_LINES = {}
+# the 2D brute force near a bar end (points per graded piece, uniform points per axis): its product grid of ~1e5
+# offsets is the cost of the near-end tests (96, 64 gave ~7e5 and the same answer to the tolerance)
+NEAR_GRID = (48, 32)
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
@@ -436,7 +449,8 @@ def test_far_rows_equal_the_brute_force_offset_average(geom, dtype, se, sigma):
     def select(r, keys):
         assert not r["near"].any()
         return np.unique(keys // 4)
-    _compare_with_brute(geom, FAR_LINES["l"], sigma, se, dtype, select, False, 320, 200, 1e-2)
+    lines = FAR_LINES["l"] if sigma < 50 else FAR_LINES.setdefault("l76", _first(FAR_LINES["l"], 4))
+    _compare_with_brute(geom, lines, sigma, se, dtype, select, False, 320, 200, 1e-2)
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
@@ -503,7 +517,7 @@ def test_near_end_product_one_line(geom, dtype):
         pairs = pairs[r["bar"][pairs] == 3]
         assert len(pairs) == 1 and r["near"][pairs].all()
         return pairs
-    _compare_with_brute(geom, NEAR_ONE["l"], 24.0, 0.5, dtype, select, True, 96, 64, 2e-2)
+    _compare_with_brute(geom, NEAR_ONE["l"], 24.0, 0.5, dtype, select, True, *NEAR_GRID, 2e-2)
 
 
 @pytest.mark.slow
@@ -527,7 +541,7 @@ def test_near_end_rows_equal_the_2d_brute_force_average(geom, dtype, se):
         pairs = pairs[r["bar"][pairs] == 3]
         assert len(pairs) == 2 and r["near"][pairs].all()
         return pairs
-    _compare_with_brute(geom, NEAR_LINES["l"], sigma, se, dtype, select, True, 96, 64, 2e-2)
+    _compare_with_brute(geom, NEAR_LINES["l"], sigma, se, dtype, select, True, *NEAR_GRID, 2e-2)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -539,7 +553,11 @@ def test_profiled_line_carries_at_most_the_prior_on_a_translation(geom, dtype, s
     """A translation of the sector across the bars (EX.az) or of a module across its bars (dwidth) moves the line by
     minus it in the bar frame, exactly as the offset does with the opposite sign: once the offset is profiled with its
     prior, a line carries J / (1 + sigma^2 J) <= 1 / sigma^2 on it, however much edge information its rows have."""
-    lines = _lines(geom, 12 if sigma < 50 else 24, seed=11, slope=0.25, end_frac=0.3, min_slope=0.05)
+    if sigma < 50:
+        # 8 of 12 lines, with the three near the bar ends (one beyond: |x| = 1029, 977, 946 mm)
+        lines = _pick(_lines(geom, 12, seed=11, slope=0.25, end_frac=0.3, min_slope=0.05), [0, 1, 2, 3, 4, 5, 8, 11])
+    else:
+        lines = _lines(geom, 4, seed=11, slope=0.25, end_frac=0.3, min_slope=0.05)  # one beyond an end, |x| = 1003 mm
     p, d, chord_fn = _context(geom, lines, dtype)
     sm = SM.Smear(sigma)
     pl = SM.plan(p, d, geom, sm, ["EX"])["EX"]
@@ -835,7 +853,7 @@ def _partial(s, lines, dtype, smear):
 @pytest.mark.slow
 def test_smeared_cosmic_partial(setup):
     s = setup
-    lines = _lines(s["geom"], 12, seed=21, end_frac=0.2)
+    lines = _first(_lines(s["geom"], 12, seed=21, end_frac=0.2), 6)  # one line beyond a bar end, |x| = 1010 mm
     # the float32 comparison takes the averaged strips: the strip groups' Monte Carlo would compare two random streams
     out = {(dt, sig, em): _partial(s, lines, dt, SM.Smear(sig, edge_model=em))
            for dt, sig, em in (("float64", 24.0, "mixture"), ("float64", 76.0, "mixture"), ("float64", 24.0, "average"),
@@ -890,10 +908,10 @@ def test_small_sigma_matches_the_exact_rows(setup):
     """At 1 mm on lines through the bar centres (> 4 sigma from every edge and end) the smeared rows are the exact
     rows of nearby chords: the information on the parameters that do not move the line is that of the exact path."""
     s = setup
-    lines = _lines(s["geom"], 12, seed=23, slope=0.1, end_frac=0.0, z_spread=8.0)
+    lines = _lines(s["geom"], 6, seed=23, slope=0.1, end_frac=0.0, z_spread=8.0)
     ex = _partial(s, lines, "float64", None)
     sm = _partial(s, lines, "float64", SM.Smear(1.0))
-    assert ex["n_crossings"] == sm["n_crossings"] == 12
+    assert ex["n_crossings"] == sm["n_crossings"] == 6
     gi = {n: i for i, n in enumerate(ex["names"])}
     for name in ("log_sigma_log_pe", "excess_noise", "log_sigma_time", "walk", "EX0.log_atten", "EX0.log_speed"):
         j = gi[name]

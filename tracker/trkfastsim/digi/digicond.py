@@ -361,7 +361,8 @@ def sim_straws(g, align_rows=None, detector_origin=None):
     Offline Panel UVW: u = wire direction of straw 0, v = unit(origin(straw 94) - origin(straw 0)), w = u x v.
     Straw direction points from the HV end to the cal end (cal end = mid + halflength * dir).
     """
-    origin = geometry.DETECTOR_ORIGIN_EXTRACTED if detector_origin is None else np.asarray(detector_origin, float)
+    origin = np.asarray(getattr(g, "origin", geometry.DETECTOR_ORIGIN_EXTRACTED) if detector_origin is None
+                        else detector_origin, float)
     if origin.shape != (3,) or not np.isfinite(origin).all():
         raise ValueError("detector_origin must be three finite Mu2e-frame coordinates")
     mid = geometry.to_detector(g.mid, origin=origin)
@@ -471,7 +472,8 @@ def assemble(d, preamp_rows, g, align_rows=None, delays=None, gc=None, sources=N
     if not scal["nonlindrift"]:
         raise NotImplementedError("useNonLinearDrift false (constant drift speed) is not implemented")
     scal["drift_dD"], scal["drift_dphi"] = drift.pop("drift_dD"), drift.pop("drift_dphi")
-    origin = geometry.DETECTOR_ORIGIN_EXTRACTED if detector_origin is None else np.asarray(detector_origin, float)
+    origin = np.asarray(getattr(g, "origin", geometry.DETECTOR_ORIGIN_EXTRACTED) if detector_origin is None
+                        else detector_origin, float)
     scal["sources"] = dict(sources or {}, bFieldFile=bfile, field_bz_T=field_bz_T,
                            detector_origin=origin.tolist())
     return Conditions(scal, {**phys, **drift, **el, **straws})
