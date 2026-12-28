@@ -336,6 +336,78 @@ def test_library_refuses_other_activity_groups():
                 np.random.default_rng(0))
 
 
+def test_local_activity_class_counts_the_own_sector_type():
+    units = _units()
+    cur = np.zeros((2, 20), np.int64)
+    cur[0, [2, 5, 6, 12]] = [1, 2, 4, 1]
+    cur[1, 0] = 3
+    np.testing.assert_array_equal(S._local_act(cur, np.array([0, 0]), np.array([0, 2]), units), [4, 1])
+    for bad in (dict(local_activity_quantiles=(0.5,)),                                  # no whole-microbunch class
+                dict(activity_scope="sector_type", activity_quantiles=(0.5,), local_activity_quantiles=(0.5,))):
+        with pytest.raises(ValueError, match="local activity class"):
+            S.SurrogateConfig(**bad)
+    for edges in ((1.0, 2.0), ((1.0,), (1.0, 2.0)), ()):
+        with pytest.raises(ValueError, match="local_activity_edges"):
+            S.SurrogateConfig(activity_edges=(2.0,), local_activity_edges=edges)
+    cfg = S.SurrogateConfig(activity_edges=(2.0,), local_activity_edges=((3.0,), (2.0,)))
+    assert S._nlact(cfg) == 2 and S._nact(cfg) == 4
+    act, lact, ltype = np.array([1, 5, 5]), np.array([4, 1, 2]), np.array([0, 1, 1])
+    _, ac = S._classes(np.zeros(3, np.int64), act, cfg, None, lact, ltype)
+    assert list(ac) == [1, 2, 3]                       # whole-microbunch class x 2 + local class
+    with pytest.raises(ValueError, match="local activity"):
+        S._classes(np.zeros(3, np.int64), act, cfg)
+    one = np.zeros(3, np.int64)
+    levels = S._levels(one, one, one + 4, one + 1, one, one, ac, cfg)
+    assert len(levels) == 4                            # full, without the local class, neither, coarse
+    np.testing.assert_array_equal(levels[1], S._levels(one, one, one + 4, one + 1, one, one, ac - ac % 2, cfg)[0])
+
+
+def test_local_activity_follows_a_burst_on_top_of_the_bunch_class():
+    """As test_sector_type_activity_follows_a_burst_in_one_sector: the whole-microbunch class alone cannot tell which
+    sector is busy; with the local class added on top of it the per-sector spread and the mean come back."""
+    units = _units()
+    base = dict(delay_ns=DELAY, min_group=2, activity_edges=(10.0, 14.0))
+    cfgs = {"bunch": S.SurrogateConfig(**base),
+            "local": S.SurrogateConfig(**base, local_activity_edges=((4.5,), (4.5,)))}
+    sample = dict(per_sector=(4, 8), busy_sector=8, aligned=True, noise=0)
+    lib = {}
+    for name, cfg in cfgs.items():
+        col = S.Collector(units, cfg)
+        for seed in range(4):
+            col.add(*_sample(60, seed, **sample))
+        lib[name] = col.build()
+    assert {"key_l1", "key_l2"} <= set(lib["local"]) and "key_l2" not in lib["bunch"]
+    n = 300
+    steps, timing, coinc = _sample(n, 41, **sample)
+
+    def per_sector(tab):
+        sec = SECTOR[np.asarray(tab["bar"], np.int64)]
+        return np.stack([np.bincount(np.asarray(tab["ev"])[sec == s], minlength=n) for s in (0, 1)], 1).astype(float)
+    ref = per_sector(coinc)
+    out = {k: per_sector(S.apply(steps, timing, v, units, np.random.default_rng(5))) for k, v in lib.items()}
+    ratio = {k: v.std(0) / ref.std(0) for k, v in out.items()}
+    assert np.all(np.abs(ratio["local"] - 1) < 0.1), ratio
+    assert np.abs(ratio["bunch"] - 1).max() > 2 * np.abs(ratio["local"] - 1).max(), ratio
+    assert abs(out["local"].sum() / ref.sum() - 1) < 0.08
+
+
+def test_local_activity_edges_are_learned_per_sector_type():
+    units = _units()
+    col = S.Collector(units, S.SurrogateConfig(delay_ns=DELAY, activity_quantiles=(0.5,),
+                                               local_activity_quantiles=(0.5, 0.8)))
+    col.add(*_sample(20, 0))
+    lib = col.build()
+    cfg = S._config(lib["config"])
+    assert len(cfg.local_activity_edges) == units.n_atypes == 2
+    assert all(isinstance(e, tuple) and len(e) == 2 for e in cfg.local_activity_edges)
+    S.apply(*_sample(5, 1)[:2], lib, units, np.random.default_rng(0))
+    with pytest.raises(ValueError, match="local_activity_types"):
+        S.apply(*_sample(5, 1)[:2], lib, S.Units(SECTOR, MODULE, LAYER, K), np.random.default_rng(0))
+    with pytest.raises(ValueError, match="activity_types"):
+        S.apply(*_sample(5, 1)[:2], lib, S.Units(SECTOR, MODULE, LAYER, K, np.array([5, 9])),
+                np.random.default_rng(0))
+
+
 def test_min_group_falls_back_to_a_coarser_key():
     units = _units()
     col = S.Collector(units, S.SurrogateConfig(delay_ns=DELAY, activity_quantiles=(0.5,), min_group=10**9))
