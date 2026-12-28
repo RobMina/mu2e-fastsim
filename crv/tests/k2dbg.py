@@ -798,5 +798,56 @@ def msize():
     say("cov eig min / max", w.min(), w.max())
 
 
+def mcons():
+    """Consistency of the marginal's linearisation with re-linearisation (the closure's outer loop): per parameter,
+    the gradient of the problem built at x's own reference vs the central difference of the exact NLL
+    f(x) = evaluate(build(ref = x), x), and the same with the node plan held at the first reference."""
+    n = int(sys.argv[2]) if len(sys.argv) > 2 else 60
+    geom, lines, mg = T._closure_inputs(n=n)
+    fac = T._fake_forward(geom)
+    p, d, t0 = K.lines_to_mu2e(lines, 0.0)
+    quiet = lambda *_: None  # noqa: E731
+    nodes, jobs = M.plan(p, d, geom, mg, NOM.margin_mm)
+    pj, dj, tj = M._job_points(p, d, t0, nodes, jobs)
+    r = fac(F.Reference())(pj, dj, tj, jobs["bar"], jobs["along"])
+    obs = M.pseudo_observations(r, jobs, nodes, geom, NOM)
+    ch = np.unique(obs.key % (4 * geom.nbars))
+    layout = F.Layout(ch, geom.sector[ch // 4])
+    mp0 = M.assemble(r, jobs, nodes, obs, layout, geom, F.Reference(), mg, len(p), log=quiet)
+    xt = F.truth_vector(layout, NOM, T.TRUTH, 0.1, 0.5, np.random.default_rng(2))
+    seen, logq, t, _ = M.sample(mp0, layout, xt, NOM, np.random.default_rng(1))
+    pad = len(obs.key) - len(seen)
+    obs = obs._replace(seen=np.r_[seen, np.zeros(pad, bool)], logq=np.r_[logq, np.full(pad, np.nan)],
+                       t=np.r_[t, np.full(pad, np.nan)])
+    prior = T._prior(slope=2e-3)
+
+    def prob(x, fixed_plan=False):
+        ref = F.Reference.of(x)
+        if not fixed_plan:
+            return M.build(lines, obs, layout, geom, None, None, None, None, NOM, ref, mg, detector_z0_mm=0.0,
+                           forward=fac(ref), log=quiet)
+        rr = fac(ref)(pj, dj, tj, jobs["bar"], jobs["along"])
+        return M.assemble(rr, jobs, nodes, obs, layout, geom, ref, mg, len(p), log=quiet)
+
+    for fixed in (False, True):
+        x0 = xt.copy()
+        g = M.evaluate(prob(x0, fixed), layout, x0, NOM, prior=prior)[1]
+        for name, h in (("T1.ax", 0.05), ("T1.ax", 0.01), ("EX.az", 0.02), ("T1.wy", 0.05), ("EX.wy", 0.05),
+                        ("T10.log_atten", 0.01), ("EX0.log_speed", 0.01), ("e_z", 2e-4), ("T10.dwidth", 0.05)):
+            i = F.GI[name]
+            xp, xm = x0.copy(), x0.copy()
+            xp[i] += h
+            xm[i] -= h
+            fp = M.evaluate(prob(xp, fixed), layout, xp, NOM, prior=prior)[0]
+            fm = M.evaluate(prob(xm, fixed), layout, xm, NOM, prior=prior)[0]
+            # the linearised problem at x0, evaluated at the same points
+            p0 = prob(x0, fixed)
+            lp = M.evaluate(p0, layout, xp, NOM, prior=prior)[0]
+            lm = M.evaluate(p0, layout, xm, NOM, prior=prior)[0]
+            say(f"plan {'fixed' if fixed else 'moved'} {name:14s} h {h:g}: g_lin {g[i]: .4f}  FD exact "
+                f"{(fp - fm) / (2 * h): .4f}  FD lin {(lp - lm) / (2 * h): .4f}  exact-lin at +h {fp - lp: .4f} "
+                f"at -h {fm - lm: .4f}")
+
+
 if __name__ == "__main__":
     globals()[sys.argv[1]]()

@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: ["msize 90 3 3", "msize 60 3 2", "msize 120 2.5 3"]
+        case: ["mcons 60"]
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"
