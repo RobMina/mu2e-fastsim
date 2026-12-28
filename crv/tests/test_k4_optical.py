@@ -20,12 +20,13 @@ THETA0 = {"y11_scale": 1.0, "tio2_scale": 1.0, "refl_reflector": 0.0, "tau_y11":
 NT = 150
 
 
-def _write(tmp_path, L, counter="3200_0", seed=3):
-    """Random step-A files for table L in the layout k4_tangents writes; returns their arrays."""
+def _write(tmp_path, L, counter="3200_0", seed=3, theta0=THETA0, target=None, keys_of=None):
+    """Random step-A files for table L in the layout the step-A driver writes (module docstring); returns their arrays.
+    ``keys_of``: {sim type: keys} to write another parameter list for that sim type."""
     rng = np.random.default_rng(seed)
     base = tmp_path / K4.COUNTERS[counter]
     base.mkdir()
-    meta = json.dumps(dict(target=None, keys=list(KEYS), blocks={"s0_b0": dict(theta0=THETA0)}))
+    meta = json.dumps(dict(target=target, keys=list(KEYS), blocks={"s0_b0": dict(theta0=theta0)}))
     out = {}
     for st, src in enumerate(K4.SOURCES):
         N = len(L.tables[src].prob)
@@ -39,7 +40,7 @@ def _write(tmp_path, L, counter="3200_0", seed=3):
                 q = rng.normal(size=(N, NT, len(KEYS)))
                 z[f"dpmf_{h}"] = (q - q.mean(1, keepdims=True)).astype(np.float32)
         z["gen"] = np.full(N, 1e4)
-        np.savez(base / f"tangents_s{st}.npz", **z, keys=np.array(KEYS), meta=np.array(meta))
+        np.savez(base / f"tangents_s{st}.npz", **z, keys=np.array((keys_of or {}).get(st, KEYS)), meta=np.array(meta))
         out[src] = z
     return out
 
@@ -82,6 +83,25 @@ def test_table_tangents_follow_the_step_a_arrays(tmp_path, dtype):
     np.testing.assert_allclose(a, np.asarray(tans[0]["timed"]["scint"]["yield_"]), rtol=tol, atol=tol)
     with pytest.raises(ValueError):                                          # no table with records
         K4.forward_tangents({"9999_0": L}, tmp_path, dtype)
+    with pytest.raises(ValueError):                                          # taken at another target
+        K4.forward_tangents({"3200_0": L}, tmp_path, dtype, target="current_psppo_corrected")
+
+
+def test_step_a_files_must_agree(tmp_path):
+    """load refuses sim types of one counter with different parameter lists; absolute tangents refuse counters at
+    different theta0 (relative ones take each counter's own)."""
+    L = _table()
+    _write(tmp_path, L, counter="3200_0")
+    _write(tmp_path, L, counter="2370_1", theta0=dict(THETA0, tio2_scale=0.9))
+    _write(tmp_path, L, counter="6000_0", keys_of={2: KEYS[::-1]})
+    with pytest.raises(ValueError, match="another keys"):
+        K4.load(tmp_path, "6000_0")
+    tables = {"3200_0": L, "2370_1": L}
+    names, per = K4.forward_tangents(tables, tmp_path, "float64")
+    assert list(per) == ["3200_0", "2370_1"]
+    with pytest.raises(ValueError, match="theta0"):
+        K4.forward_tangents(tables, tmp_path, "float64", relative=False)
+    K4.forward_tangents(tables, tmp_path, "float64", relative=False, keys=("y11_scale",))
 
 
 def test_unbiased_block_is_the_cross_product_of_the_halves():
@@ -129,3 +149,52 @@ def test_optical_report_removes_the_noise_bias_and_profiles():
     covf = np.linalg.inv(Jx[:, 1:].T @ Jx[:, 1:])
     assert fixed["sigma"]["b"] == pytest.approx(np.sqrt(covf[2, 2]), rel=0.02)
     assert fixed["sigma"]["b"] < 0.5 * rep["sigma"]["b"]
+
+
+def test_optical_report_profiles_without_the_coupling_noise():
+    """With many other parameters (here half as many as observations) the profiled term carries the couplings' noise
+    once per other direction: profiling with the mean of the halves overstates sigma (by ~40% here), the cross product
+    of the halves' couplings does not."""
+    rng = np.random.default_rng(21)
+    nobs, no, sn = 6000, 3000, 1.0
+    Jo = rng.normal(size=(nobs, no))
+    Jt = rng.normal(size=(nobs, 2))
+    JA = Jt + sn * rng.normal(size=Jt.shape)
+    JB = Jt + sn * rng.normal(size=Jt.shape)
+    keys = ("a", "b")
+    gnames = [f"o{i}" for i in range(no)] + K4.names(keys)
+    J = np.c_[Jo, JA, JB]
+    S = J.T @ J
+    rep = K4.optical_report(S, gnames, keys)
+    Jx = np.c_[Jo, Jt]
+    exact = np.sqrt(np.diag(np.linalg.inv(Jx.T @ Jx))[no:])
+    Hu, _ = K4.unbiased_block(S, gnames, keys)
+    mean = np.sqrt(np.diag(np.linalg.inv(Hu))[no:])      # profiled through the mean couplings
+    for i, k in enumerate(keys):
+        assert rep["sigma"][k] == pytest.approx(exact[i], rel=0.08)
+        assert mean[i] > 1.25 * exact[i]
+    assert not rep["indefinite"] and rep["unresolved"] == []
+
+
+def test_optical_report_isolates_an_unresolved_key():
+    """A key whose cross-half information is negative (the halves disagree in sign) is reported unresolved with an
+    infinite sigma; the other keys keep their errors."""
+    rng = np.random.default_rng(5)
+    nobs = 200000
+    Jo = rng.normal(size=(nobs, 2))
+    Jt = rng.normal(size=(nobs, 2))
+    x = rng.normal(size=nobs)
+    sn = 0.3
+    JA = np.c_[Jt + sn * rng.normal(size=Jt.shape), x]
+    JB = np.c_[Jt + sn * rng.normal(size=Jt.shape), -x]
+    keys = ("a", "b", "c")
+    gnames = ["o0", "o1"] + K4.names(keys)
+    J = np.c_[Jo, JA, JB]
+    rep = K4.optical_report(J.T @ J, gnames, keys)
+    assert rep["unresolved"] == ["c"] and rep["indefinite"]
+    assert rep["sigma"]["c"] == float("inf")
+    Jx = np.c_[Jo, Jt]
+    exact = np.sqrt(np.diag(np.linalg.inv(Jx.T @ Jx))[2:])
+    for i, k in enumerate(("a", "b")):
+        assert rep["sigma"][k] == pytest.approx(exact[i], rel=0.05)
+    assert np.isnan(rep["correlation"][2][0]) and rep["correlation"][0][0] == pytest.approx(1.0)

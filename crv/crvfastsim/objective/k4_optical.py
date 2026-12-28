@@ -30,7 +30,22 @@ without a reflector) has no relative tangent there; the records cannot reweight 
 Noise: a tangent estimated from records carries their sampling noise, and information chained through one estimate is
 biased upward by its variance. :func:`unbiased_block` replaces the optical block by the symmetrised cross product of the
 two halves, whose expectation is the information of the exact tangent; the optical-nuisance couplings take the mean of
-the halves.
+the halves. Profiling the other parameters is quadratic in those couplings, so :func:`optical_report` profiles with the
+cross product of the halves' couplings as well (the mean would bring back half the single-half noise there).
+
+Step-A files (one per counter and sim type st = 0, 1, 2: ``<directory>/<records counter>/tangents_s<st>.npz``; written
+by the scan's step-A driver with the arithmetic of ``scintfibrefastsim.core.reweight.table_tangents``, v6 counting),
+at every table bin in the table's global bin order (N bins), for the halves h = A, B:
+
+* ``nall_h`` [N]: reweighted arrivals at theta0; ``md_h`` [N]: their mean delay (1 ns bins, centre j);
+* ``dlog_h`` [N, K]: d log nall / d theta_k (0 where nall_h is 0);
+* ``dpmf_h`` [N, NT, K]: d of the normalised delay pmf on the 1 ns bins (sim type 0 only);
+* ``dmd_h`` [N, K]: d of the mean delay, sum_j j dpmf_j over the NT bins (every sim type);
+* ``gen`` [N]; ``keys`` [K]; ``meta`` (JSON): ``target`` (the records' target table or null) and per block
+  ``theta0`` (the generating parameters).
+
+The Cerenkov mean-delay tangent is taken over the records' NT bins while the table's mean delay uses its own D bins;
+they differ by the delay mass past the table's last bin (below the stock writers' rounding, 1/510 per bin).
 """
 from __future__ import annotations
 
@@ -57,7 +72,11 @@ def load(directory, counter):
         th = [b["theta0"] for b in meta["blocks"].values()]
         if any(t != th[0] for t in th):
             raise ValueError(f"{base}: blocks of sim type {st} have different theta0")
-        out["keys"], out["theta0"], out["target"] = keys, th[0], meta.get("target")
+        this = dict(keys=keys, theta0=th[0], target=meta.get("target"))
+        for k, v in this.items():               # the sim types of one counter share one parameter list and point
+            if k in out and out[k] != v:
+                raise ValueError(f"{base}: sim type {st} has another {k} ({v!r}) than sim type 0 ({out[k]!r})")
+            out[k] = v
     return out
 
 
@@ -94,16 +113,25 @@ def table_tangents(et, tg, half, relative=True):
     return out
 
 
-def forward_tangents(tables, directory, dtype="float64", relative=True, halves=HALVES, keys=None):
+def forward_tangents(tables, directory, dtype="float64", relative=True, halves=HALVES, keys=None, target=None):
     """(names, {table name: [tangent pytrees in names order]}) for the forward's tables ``tables`` (name -> photon
-    table) that have records; ``keys`` (default all) a subset of the parameters."""
+    table) that have records; ``keys`` (default all) a subset of the parameters. ``target``: the table the step-A
+    tangents must have been taken at (None: the records' generating tables, as for the stock tables). Without
+    ``relative`` the counters must share theta0 (one linearisation point per parameter)."""
     from scintfibrefastsim.response import expected_jax as EJ
     per = {}
-    allkeys = None
+    allkeys = th0 = None
     for tname, L in tables.items():
         if tname not in COUNTERS:
             continue
         tg = load(directory, tname)
+        if tg["target"] != target:
+            raise ValueError(f"{tname}: tangents taken at target {tg['target']!r}, expected {target!r}")
+        if not relative:
+            th = {k: tg["theta0"][k] for k in (keys or tg["keys"])}
+            if th0 is not None and th != th0:
+                raise ValueError(f"{tname}: theta0 {th} differs from another counter's {th0} (absolute units)")
+            th0 = th
         if keys is not None:
             idx = [tg["keys"].index(k) for k in keys]
             tg = dict(tg, keys=tuple(keys))
@@ -126,7 +154,8 @@ def unbiased_block(H, gnames, keys, halves=HALVES):
     holds the columns of both halves (:func:`names`): the optical block is the symmetrised cross product of the halves
     (H_AB + H_BA) / 2, the couplings to the other parameters the mean of the halves. Returns (H' over
     ``other + opt.<key>``, its names). The noise bias the single-half blocks carry is (H_AA + H_BB) / 2 - (H_AB +
-    H_BA) / 2 (a diagnostic: large where the records do not resolve a parameter)."""
+    H_BA) / 2 (a diagnostic: large where the records do not resolve a parameter). Every entry of H' is unbiased, but
+    its inverse is not (profiling is quadratic in the couplings): :func:`optical_report` profiles without that bias."""
     H = np.asarray(H, float)
     gi = {n: i for i, n in enumerate(gnames)}
     ia = [gi[f"opt.{halves[0]}.{k}"] for k in keys]
@@ -146,12 +175,19 @@ def optical_report(S, gnames, keys, fixed=(), halves=HALVES, n_weak=6):
     applies after it) holding both halves of each key. Parameters named in ``fixed`` (exact names or ``*suffix``
     patterns, e.g. ``*.log_atten``) are held fixed; the others are profiled.
 
-    Returns a dict: per key the marginal error ``sigma`` (relative units: of log theta), the conditional error with
-    every other parameter fixed ``sigma_cond``, the noise ratio (single-half minus cross-half diagonal, over the
-    cross-half one: the share of the single-half information that is record noise); the eigen-decomposition of the
+    The other parameters are profiled with the cross product of the halves' couplings,
+    F = H_pp,AB - (H_oA^T C H_oB + H_oB^T C H_oA) / 2 with C the profiled covariance of the others, unbiased in the
+    tangent noise (the couplings of each half carry independent noise).
+
+    Returns a dict: per key the marginal error ``sigma`` (relative units: of log theta), the conditional error
+    ``sigma_cond`` with the other optical parameters fixed (the non-optical ones profiled), the noise ratio
+    (single-half minus cross-half diagonal, over the cross-half one: the share of the single-half information that is
+    record noise); the eigen-decomposition of the
     profiled optical information (eigenvalues ascending, 1 / sigma^2 of each direction, and the weakest ``n_weak``
     directions); ``indefinite``: the profiled cross-half block has a negative eigenvalue beyond rounding (the records
-    do not resolve that direction: more records, or drop the parameters it loads on)."""
+    do not resolve that direction: more records, or drop the parameters it loads on); ``unresolved``: keys whose
+    profiled cross-half information is not positive (sigma inf, left out of the eigen-decomposition of the rest, their
+    correlations NaN)."""
     from .k2_forecast import _stable_cov
     S = np.asarray(S, float)
     keys = [k for k in keys if f"opt.{halves[0]}.{k}" in gnames]
@@ -162,21 +198,32 @@ def optical_report(S, gnames, keys, fixed=(), halves=HALVES, n_weak=6):
 
     def is_fixed(n):
         return any(n == f or (f.startswith("*") and n.endswith(f[1:])) for f in fixed)
-    Hu, nu = unbiased_block(S, gnames, keys, halves)
     P = len(keys)
-    other = [i for i in range(len(nu) - P) if not is_fixed(nu[i]) and Hu[i, i] > 0]
-    Hoo = Hu[np.ix_(other, other)]
-    Hop = Hu[np.ix_(other, range(len(nu) - P, len(nu)))]
-    Hpp = Hu[-P:, -P:]
+    opt = set(ia.tolist()) | set(ib.tolist())
+    dS = np.diag(S)
+    other = [i for i in range(len(gnames)) if i not in opt and not is_fixed(gnames[i]) and dS[i] > 0]
+    Hoo = S[np.ix_(other, other)]
+    HoA, HoB = S[np.ix_(other, ia)], S[np.ix_(other, ib)]
+    Hpp = 0.5 * (S[np.ix_(ia, ib)] + S[np.ix_(ib, ia)])
     cov_oo = _stable_cov(Hoo)[0] if len(other) else np.zeros((0, 0))
-    F = Hpp - Hop.T @ cov_oo @ Hop                     # the optical information with the others profiled
+    # the optical information with the others profiled: the cross product of the halves' couplings (the mean of the
+    # halves would leave half a single half's noise variance, projected on the others, in the subtracted term)
+    F = Hpp - 0.5 * (HoA.T @ cov_oo @ HoB + HoB.T @ cov_oo @ HoA)
     F = 0.5 * (F + F.T)
-    d = np.sqrt(np.clip(np.diag(F), 1e-300, None))
-    ev, V = np.linalg.eigh(F / np.outer(d, d))
-    indefinite = bool(ev.min() < -1e-9 * max(ev.max(), 1e-300))
-    pos = ev > 1e-12 * max(ev.max(), 1e-300)
-    cov = (V[:, pos] / ev[pos]) @ V[:, pos].T / np.outer(d, d)
-    sig = np.where(np.abs(V[:, ~pos]).max(1, initial=0) > 1e-3, np.inf, np.sqrt(np.clip(np.diag(cov), 0, None)))
+    fd = np.diag(F)
+    ok = fd > 1e-300                                   # a key the records do not resolve: inf, the others go on
+    sig = np.full(P, np.inf)
+    cov = np.full((P, P), np.nan)
+    indefinite = bool(np.any(fd < 0))
+    if ok.any():
+        Fk = F[np.ix_(ok, ok)]
+        d = np.sqrt(fd[ok])
+        ev, V = np.linalg.eigh(Fk / np.outer(d, d))
+        indefinite |= bool(ev.min() < -1e-9 * max(ev.max(), 1e-300))
+        pos = ev > 1e-12 * max(ev.max(), 1e-300)
+        ck = (V[:, pos] / ev[pos]) @ V[:, pos].T / np.outer(d, d)
+        sig[ok] = np.where(np.abs(V[:, ~pos]).max(1, initial=0) > 1e-3, np.inf, np.sqrt(np.clip(np.diag(ck), 0, None)))
+        cov[np.ix_(ok, ok)] = ck
     evr, Vr = np.linalg.eigh(F)
     weak = [dict(info=float(evr[j]), sigma=float(1 / np.sqrt(evr[j])) if evr[j] > 0 else float("inf"),
                  direction={k: float(v) for k, v in zip(keys, Vr[:, j]) if abs(v) > 0.05})
@@ -186,6 +233,7 @@ def optical_report(S, gnames, keys, fixed=(), halves=HALVES, n_weak=6):
                 sigma_cond={k: float(1 / np.sqrt(v)) if v > 0 else float("inf") for k, v in zip(keys, np.diag(F))},
                 noise_ratio={k: float((a - c) / c) if c > 0 else float("inf") for k, a, c in zip(keys, single, cross)},
                 eigenvalues=[float(x) for x in evr], weakest=weak, indefinite=indefinite,
+                unresolved=[k for k, g in zip(keys, ok) if not g],
                 correlation=(cov / np.outer(np.sqrt(np.abs(np.diag(cov))) + 1e-300,
                                             np.sqrt(np.abs(np.diag(cov))) + 1e-300)).tolist())
 
