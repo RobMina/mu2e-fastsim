@@ -80,12 +80,29 @@ def check_conditions(rc, calib):
                          f"CRVConditions/data/{{calib,status,photonyield}}_{rc.conditions}.txt")
 
 
+# W5 default of approximation photon_substeps (level auto): group4 in float64 (decision 2026-12-27, validity 12/12
+# against stock), every substep in float32 and off the JAX two-stage / resident path
+AUTO_PHOTON_STRIDE_FLOAT64 = 4
+
+
+def auto_photon_stride(jax, fused_response=False):
+    """photon_stride of level auto: AUTO_PHOTON_STRIDE_FLOAT64 on the JAX two-stage / resident path when the device
+    float is float64, else 1 (every substep)."""
+    from mu2efastsim import precision as dprec
+    if jax and not fused_response and np.dtype(dprec.FLOAT) == np.float64:
+        return AUTO_PHOTON_STRIDE_FLOAT64
+    return 1
+
+
 def _resolve(library, calib, deviation, gdml, jax, counters, run_config, window, fused_response=False,
-             tier1b_set=None, tier1b_dir=None, resident_response=None, device_refit=False):
+             tier1b_set=None, tier1b_dir=None, resident_response=None, device_refit=False, photon_float=None,
+             photon_stride=None):
     """Resolve setup arguments without loading large assets or drawing random numbers.
 
     resident_response: resident_default (None: on with jax on an accelerator unless fused_response, off on the CPU
-    backend; False: the two-stage path)."""
+    backend; False: the two-stage path). photon_float: ChainConfig.photon_float (None, or "float32": the photon
+    kernels in float32); photon_stride: ChainConfig.photon_stride (None: level auto, auto_photon_stride; 1: every
+    substep; M: kernel A takes M substeps as one); both JAX two-stage or resident response only."""
     if not calib:
         raise SystemExit("runchain needs --calib (a CRVCalib CSV or nominal)")
     from .transport import default_gdml
@@ -101,6 +118,26 @@ def _resolve(library, calib, deviation, gdml, jax, counters, run_config, window,
         cfg = dataclasses.replace(cfg, resident_response=True)
     if device_refit:
         cfg = dataclasses.replace(cfg, device_refit=True)
+    if photon_float is not None:
+        from ..response.photons import PHOTON_FLOATS
+        if photon_float not in PHOTON_FLOATS:
+            raise ValueError(f"runchain: photon_float must be one of {PHOTON_FLOATS}, not {photon_float!r}")
+        if not jax or fused_response:
+            raise ValueError("runchain: photon_float needs --jax and the two-stage or resident response "
+                             "(not --fused-response)")
+        cfg = dataclasses.replace(cfg, photon_float=photon_float)
+    if photon_stride is None:
+        photon_stride = auto_photon_stride(jax, fused_response)
+    if photon_stride != 1:
+        from ..response.photons import photon_stride_value
+        stride = photon_stride_value(photon_stride)
+        if not jax or fused_response:
+            raise ValueError("runchain: photon_stride needs --jax and the two-stage or resident response "
+                             "(not --fused-response)")
+        if stride != 1:   # the library check (imports JAX): only on the path that uses it
+            from ..response.photons_jax import check_stride
+            check_stride(stride)
+        cfg = dataclasses.replace(cfg, photon_stride=stride)
     gdml_path = gdml or (default_gdml() if rc.name == runconfig.DEFAULT else rc.gdml_path())
     try:
         spec = tier1b_assets.resolve(tier1b_set, library, tier1b_dir, rc.name)
@@ -148,7 +185,8 @@ class PreparedContext:
 
 def prepare(library=None, calib=None, deviation=None, gdml=None, jax=False, counters=None,
             run_config=None, window=None, benchmark=None, fused_response=False,
-            below_margin=None, tier1b_set=None, tier1b_dir=None, resident_response=None, device_refit=False):
+            below_margin=None, tier1b_set=None, tier1b_dir=None, resident_response=None, device_refit=False,
+            photon_float=None, photon_stride=None):
     """Load and seal reusable CSV setup."""
     if fused_response:
         raise ValueError("prepared context does not support memory-dependent fused response batching")
@@ -156,7 +194,8 @@ def prepare(library=None, calib=None, deviation=None, gdml=None, jax=False, coun
     from ..reco import waveform as WF
     rc, cfg, gdml_path, _, spec = _resolve(library, calib, deviation, gdml, jax, counters, run_config, window,
                                            fused_response, tier1b_set=tier1b_set, tier1b_dir=tier1b_dir,
-                                           resident_response=resident_response, device_refit=device_refit)
+                                           resident_response=resident_response, device_refit=device_refit,
+                                           photon_float=photon_float, photon_stride=photon_stride)
     rc, cfg = copy.deepcopy((rc, cfg))
     sig = _signature(rc, cfg, gdml_path, spec, calib, deviation, below_margin)
     if benchmark is not None:
@@ -216,7 +255,7 @@ def _load_setup(rc, cfg, gdml_path, explicit_gdml, spec, calib, deviation, jax, 
     tabs = rc.lookup_tables(cfg.response)        # pinned by the run configuration's asset set
     if jax:
         from ..response import photons_jax
-        tabs = {k: photons_jax.DeviceTable(v) for k, v in tabs.items()}
+        tabs = {k: photons_jax.DeviceTable(v, cfg.photon_float, cfg.photon_stride) for k, v in tabs.items()}
     pmap = rc.photon_map()
     timers["setup_s"] = time.perf_counter() - a
     stype_name = runconfig.sector_type_names(geom, ccfg) if not runconfig.is_extracted(rc) else SECTOR_TYPES
@@ -225,7 +264,10 @@ def _load_setup(rc, cfg, gdml_path, explicit_gdml, spec, calib, deviation, jax, 
                 conditions_metadata=conditions_metadata), timers
 
 
-def approximations_record(selection, jax):
+PHOTON_SUBSTEP_LEVELS = {1: "substep", 4: "group4", 10: "group10"}
+
+
+def approximations_record(selection, jax, fused_response=False, photon_stride=None):
     """The approximations record of a run (mu2efastsim.approximations): ``selection`` is a Selection (the CLI), a
     config section ({preset: ..., NAME: LEVEL}) or None (the default levels). Python callers pass the options the
     levels set themselves (Selection.apply_kwargs); this only records them."""
@@ -239,7 +281,14 @@ def approximations_record(selection, jax):
     if not jax:
         selection.set_effective("pulse_fit", "full_length", "no --jax: the NumPy response fits every waveform at "
                                                             "full length")
-    return selection.record()
+    record = selection.record()
+    # the level photon_substeps resolves to (auto, or an explicit --photon-stride): its own key, since the framework
+    # counts an effective level as non-default
+    if photon_stride is None and selection.levels.get("photon_substeps") == "auto":
+        photon_stride = auto_photon_stride(jax, fused_response)
+    if photon_stride is not None:
+        record["resolved"] = {"photon_substeps": PHOTON_SUBSTEP_LEVELS.get(int(photon_stride), str(photon_stride))}
+    return record
 
 
 def _save_reco(path, outs, n_events, run_config, approximations=None, extra=None):
@@ -379,7 +428,7 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
                                 "unbanded_world", "no_below_world"})
     if removed:
         raise ValueError(f"runchain: options {removed} were removed (the transport subcommand keeps them)")
-    approx = approximations_record(approximations, jax)
+    approx = approximations_record(approximations, jax, kw.get("fused_response", False), kw.get("photon_stride"))
     caps = kw.get("capacities")   # crvfastsim.capacity.Capacities: fixed device shapes (resident JAX path)
     if caps is not None and not jax:
         raise ValueError("capacities need the JAX path")
@@ -421,7 +470,8 @@ def run(inputs, outdir, library=None, calib=None, deviation=None, gdml=None, jax
     bench_start = time.perf_counter() if benchmark is not None else None
     rc, cfg, gdml_path, time_window, spec = _resolve(library, calib, deviation, gdml, jax, counters, run_config, window,
                                                      kw.get("fused_response", False), tier1b_set, tier1b_dir,
-                                                     kw.get("resident_response"), kw.get("device_refit", False))
+                                                     kw.get("resident_response"), kw.get("device_refit", False),
+                                                     kw.get("photon_float"), kw.get("photon_stride"))
     for warning in time_window["warnings"]:
         print(f"# time window: {warning}", flush=True)
     if benchmark is not None:
