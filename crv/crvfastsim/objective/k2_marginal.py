@@ -40,6 +40,17 @@ the reference), and the rest of the geometry dependence is linear. The geometry 
 re-linearised between outer passes, as in ``k2_fit``, and the grid is re-planned at each reference's faces
 (:func:`plan` with ``theta``), so the strips follow the faces as the fit moves them.
 
+**Geometry held (user decision 2026-12-28, option C).** The marginal fit holds every geometry parameter at its
+start (``fit(hold_geometry=True)``, the default; the data fit at ``theta0``, the alignment's, the closure at the truth)
+and fits the response only. Floated, the geometry did not converge: a chord nearly along the bar's thickness (half-extent
+r of 0.01 - 0.2 mm) at a side face has a clip fraction that is nearly a step in the chord centre; floored at R_MIN it is
+a 1 mm ramp, sampled by the ~2 mm offset nodes, so the linearised geometry gradient differed from the exact NLL's by
+factors of 2 - 10 (the response gradients agree to ~1%), and the outer passes stalled at shifts of 0.3 - 1 sigma
+whatever the fixture size. The geometry comes from the exact-chord fit (``k2_fit``) and the alignment stages; its
+uncertainty is not in the marginal's response errors. Floating it needs the exact derivative at a face (the boundary
+term of the offset integral: option D, a possible follow-up, not started); ``hold_geometry=False`` keeps the old
+behaviour for that work. The report records the held parameters (``held_fixed``).
+
 **Information.** Fisher scoring uses the posterior-averaged row information (positive). The covariance at the end is
 the Louis information: the averaged information minus, per line, the posterior covariance of the node scores. It is
 positive near the maximum for a sample that constrains the parameters; parameters where it is not are reported
@@ -667,11 +678,14 @@ def sample(mp, layout, x, nom, rng, max_rounds=200):
     return seen, logq, t, dl
 
 
-def fit(make_problem, layout, x0, nom, **kw):
+GEOMETRY = np.arange(F.G)            # the global indices held by ``hold_geometry`` (module docstring)
+
+
+def fit(make_problem, layout, x0, nom, *, hold_geometry=True, **kw):
     """``k2_fit.fit_problem_rows`` with the marginal likelihood, Louis scoring steps (:func:`step_evaluate`) and the
-    Louis covariance."""
+    Louis covariance. ``hold_geometry``: every geometry parameter held at its value in ``x0`` (module docstring)."""
     return F.fit_problem_rows(make_problem, layout, x0, nom, evaluator=step_evaluate, final_info=final_information,
-                              **kw)
+                              hold=GEOMETRY if hold_geometry else None, **kw)
 
 
 def pseudo_observations(mp_rows, jobs, nodes, geom, nom, window_ns=None):
@@ -754,9 +768,10 @@ def _replanned(p, d, t0, geom, mg, margin_mm, obs, layout, run_at, log, first=No
 
 def closure(lines, geom, cfg, scfg, tables, pmap, nom, mg, *, detector_z0_mm, truth_overrides=None, e_sigma=0.1,
             o_sigma=0.5, seed=0, dtype="float64", chunk_steps=1024, prior=None, forward=None, sampling="continuous",
-            log=print, **kw):
+            hold_geometry=True, log=print, **kw):
     """K7 with the offset marginal: offsets drawn per line from the prior, pseudo-data at the truth, the marginal
-    fit from the nominal start. ``sampling``: "continuous" (default; :func:`sample_continuous`: continuous offsets,
+    fit from the nominal start (``hold_geometry``: the geometry held at the truth's, as the data fit holds it at the
+    alignment's; else from the nominal). ``sampling``: "continuous" (default; :func:`sample_continuous`: continuous offsets,
     exact clipped chords of the moved lines at the true geometry, so the quadrature is tested too) or "nodes"
     (:func:`sample`: the discretised model itself, as the Louis test samples). ``forward(ref)`` (tests): a factory of
     the job forward; default the expected forward. Returns dict truth, fit, layout, pulls, offsets."""
@@ -792,14 +807,16 @@ def closure(lines, geom, cfg, scfg, tables, pmap, nom, mg, *, detector_z0_mm, tr
         logq, t = np.r_[logq, np.full(n - len(logq), np.nan)], np.r_[t, np.full(n - len(t), np.nan)]
     obs = obs._replace(seen=seen, logq=logq, t=t)
     make = _replanned(p, d, t0, geom, mg, nom.margin_mm, obs, layout, run_at, log, first=(ref0, nodes, jobs, r0))
-    res = fit(make, layout, F.start_vector(layout, nom), nom, dtype=dtype, prior=prior, log=log, **kw)
+    x0 = F.start_vector(layout, nom, xt[:F.G] if hold_geometry else None)
+    res = fit(make, layout, x0, nom, dtype=dtype, prior=prior, log=log, hold_geometry=hold_geometry, **kw)
     return dict(truth=xt, fit=res, layout=layout, offsets=dl, **F.pulls(res, xt, layout))
 
 
 def fit_data(lines, obs, geom, cfg, scfg, tables, pmap, nom, mg, *, detector_z0_mm, theta0=None, prior=None,
-             dtype="float64", chunk_steps=1024, log=print, **kw):
+             dtype="float64", chunk_steps=1024, hold_geometry=True, log=print, **kw):
     """The marginal fit of observations ``obs`` (:func:`observations`: crossed and neighbour bars) of ``lines``
-    from the nominal start (geometry ``theta0``), re-planned at each reference's faces."""
+    from the nominal start (geometry ``theta0``, held there with ``hold_geometry``: module docstring), re-planned at
+    each reference's faces."""
     p, d, t0 = K.lines_to_mu2e(lines, detector_z0_mm)
     ref0 = F.Reference(np.zeros(F.G) if theta0 is None else np.asarray(theta0, float))
     nodes, jobs = plan(p, d, geom, mg, nom.margin_mm, theta=ref0.theta)
@@ -816,6 +833,7 @@ def fit_data(lines, obs, geom, cfg, scfg, tables, pmap, nom, mg, *, detector_z0_
     names = list(geom.sector_names)
     layout = F.Layout(ch, np.array([K.TOP_SECTORS.index(names[i]) for i in geom.sector[ch // 4]], np.int64))
     make = _replanned(p, d, t0, geom, mg, nom.margin_mm, obs, layout, run_at, log, first=(ref0, nodes, jobs, r0))
-    res = fit(make, layout, F.start_vector(layout, nom, theta0), nom, dtype=dtype, prior=prior, log=log, **kw)
+    res = fit(make, layout, F.start_vector(layout, nom, theta0), nom, dtype=dtype, prior=prior, log=log,
+              hold_geometry=hold_geometry, **kw)
     res["layout"] = layout
     return res

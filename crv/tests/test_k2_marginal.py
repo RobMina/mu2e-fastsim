@@ -294,6 +294,10 @@ def test_marginal_closure(marginal_closures, dtype):
     c = marginal_closures[dtype]
     res = c["fit"]
     assert res["converged"], _diag(res)
+    # the geometry is held at the truth's (option C): the response alone is fitted
+    assert res["held_fixed"] == K.geometry_names()
+    np.testing.assert_allclose(res["x"][:F.G], c["truth"][:F.G], rtol=0, atol=1e-9)
+    assert not any(n in c["pulls"] for n in K.geometry_names())
     assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), f"{c['pulls']} {_diag(res)}"
     for k in ("pulls_e", "pulls_o"):
         assert c[k]["n"] > 0 and c[k]["max_abs"] < 4.5 and abs(c[k]["mean"]) < 0.5 and 0.6 < c[k]["rms"] < 1.45, \
@@ -484,10 +488,12 @@ def offset_closure():
     return M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0,
                      truth_overrides=dict(TRUTH, **OFFSETS), seed=11, dtype="float64",
                      prior=_prior_named({k: 50.0 for k in OFFSETS}), forward=_fake_forward(geom), max_outer=8,
-                     log=lambda *_: None)
+                     hold_geometry=False, log=lambda *_: None)
 
 
 @pytest.mark.slow
+@pytest.mark.skip(reason="the marginal holds the geometry (user decision 2026-12-28, option C); floating it needs the "
+                         "exact face gradient (option D, not started)")
 def test_marginal_closure_recovers_mm_offsets(offset_closure):
     """Sector translations of several prior widths of the offsets (5-6 mm against strips of ~1 mm), a broad prior:
     the re-linearised fit walks there and closes."""

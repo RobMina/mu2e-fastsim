@@ -449,9 +449,11 @@ def test_closure_through_the_forward(dtype):
     # crawl along that nonlinear valley (the exact NLL still falls by ~1 per pass after 6) in a regime no data fit
     # reaches.
     prior = _geometry_prior(0.3, slope=2e-3)
-    # EX.az 0.03, not 0.15: 200 lines give it sigma ~0.2 while the forward is linear in it to ~0.05 (a 0.05 move:
-    # slope 0.92, rows off by 0.02); at 0.15 the outer passes overshoot back and forth and, halved, crawl at
-    # 0.1 sigma per pass, in a regime (an 8 degree sector rotation) no data fit reaches
+    # EX.az 0.03 mrad, not 0.15: 200 lines give it sigma ~0.2 mrad while the forward is linear in it to ~0.05 mrad
+    # (rows at the fibre-hole edges: a 0.05 move has slope 0.92, rows off by 0.02). At 0.15 the exact NLL is rough
+    # by 0.2-0.5 between references, the outer passes overshoot and, halved, crawl at ~0.1 sigma per pass. That is
+    # the test's size: the row kinks add up like sqrt(N) and the curvature like N, so a data fit with far more lines
+    # sees the roughness at a far smaller fraction of its sigma
     truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": 0.03, "EX.wy": 0.2,
              "log_sigma_log_pe": np.log(0.27), "walk": 0.7, "EX.log_threshold": 0.04}
     c = F.closure(lines, geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, detector_z0_mm=0.0,

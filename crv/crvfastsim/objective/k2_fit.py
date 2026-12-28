@@ -65,7 +65,9 @@ of the fitted values (K1 settlement).
 
 **Track position.** This module fits exact chords (the tracker line as known). The per-line offset marginal (user
 decision 2026-12-25, D2 option i) is ``k2_marginal``. It uses the same rows, forward, outer loop and held directions,
-and is selected in the CLI with ``--position-sigma-mm``.
+and is selected in the CLI with ``--position-sigma-mm``. It holds the geometry at the start (``theta0``, the
+alignment's) and fits the response only (user decision 2026-12-28, option C; ``held_fixed`` and ``marginal`` in the
+report).
 
 Outputs contain detector data: keep them private (no raw KPP numbers in public repos).
 """
@@ -1190,7 +1192,7 @@ OUTER_HALVINGS = 6         # outer steps halved in one fit at most (a step is ha
 
 
 def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=None, t1_null=1, max_outer=6,
-                     tol_sigma=0.05, max_iter=30, log=print, seed=True, evaluator=None, final_info=None):
+                     tol_sigma=0.05, max_iter=30, log=print, seed=True, evaluator=None, final_info=None, hold=None):
     """Outer loop: ``make_problem(ref)`` -> :class:`Problem` at reference ``ref``; scoring; new reference; until no
     linearised parameter moves by more than ``tol_sigma`` of its error. Returns the scoring result of the last pass
     plus ``V`` (held directions), ``t1`` (report), ``n_outer``, ``converged``, ``shifts`` (largest |move| / sigma
@@ -1198,7 +1200,8 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     ``lost_information`` (parameters held during scoring because their information vanished), ``halvings`` (outer
     steps halved: a new reference whose exact NLL is above the last accepted reference's is moved half way back to it
     and re-linearised, at most ``OUTER_HALVINGS`` in a fit). The held directions
-    start as :func:`gauge_directions` (with the never-seen channels) and the T1 nulls. It stops, not
+    start as :func:`gauge_directions` (with the never-seen channels) and the T1 nulls, plus the unit vectors of the
+    global indices ``hold`` (held at their values in ``x0``; reported as ``held_fixed``). It stops, not
     converged, when no linearised parameter has an error or scoring met a non-finite information
     (``info_error``). ``evaluator(prob, layout, x, nom, dtype=, prior=, info=)`` (default :func:`evaluate`) and
     ``final_info(prob, layout, x, nom, dtype=, prior=)`` (the information of the covariance at the end; default the
@@ -1206,6 +1209,10 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     the channels from that view."""
     ev = evaluate if evaluator is None else evaluator
     x = np.asarray(x0, float).copy()
+    hold = np.zeros(0, np.int64) if hold is None else np.unique(np.asarray(hold, np.int64))
+    if len(hold) and (hold.min() < 0 or hold.max() >= P):
+        raise ValueError("hold takes global parameter indices")
+    fixed = [_unit(layout.n, i) for i in hold]
     V, t1 = None, None
     shifts, shift_names, lost = [], [], []
     res = None
@@ -1235,7 +1242,7 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
             _, _, H0 = ev(prob, layout, x, nom, dtype=dtype, prior=prior, info=True)
             if H0 is None:
                 raise ValueError("the start has a non-finite NLL: no information to set the held directions")
-            gauge = gauge_directions(layout, H0, prob)
+            gauge = fixed + gauge_directions(layout, H0, prob)
             V0 = _orth(gauge, layout.n)
             nulls, t1 = t1_block(layout, H0, V0, t1_null, prob) if t1_null else ([], None)
             V = _orth(gauge + nulls, layout.n)
@@ -1244,8 +1251,9 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
         lost += res["lost_information"]
         V = res["V"]                            # parameters whose information vanished stay held from here on
         var = np.diag(res["cov"])[LINEAR]
-        untested = ~np.isfinite(var) | (var < 0)       # zero: held (spanned by V); NaN or negative: no error
-        sig = np.sqrt(np.where(untested, 0.0, var))
+        # zero: held (spanned by V; rounding may leave it at -1e-16); NaN or negative: no error
+        untested = (~np.isfinite(var) | (var < 0)) & ~held_mask(V, layout.n)[LINEAR]
+        sig = np.sqrt(np.where(untested, 0.0, np.clip(var, 0.0, None)))
         mv = np.abs(res["x"] - x)[LINEAR]
         ok = sig > 0
         if untested.any():
@@ -1273,14 +1281,16 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     # flat directions: a held v moves the fit along w = v - cov H v (the other parameters re-optimised); V^T W = 1
     W = V - res["cov"] @ (res["H"] @ V) if V.shape[1] else V
     names = layout.names()
-    neg = [names[i] for i in np.flatnonzero(np.diag(res["cov"]) < 0)]
+    held = held_mask(V, layout.n)
+    neg = [names[i] for i in np.flatnonzero((np.diag(res["cov"]) < 0) & ~held)]
     if neg:
         log(f"# warning: {len(neg)} parameters with a negative variance (information not positive there): "
             f"{', '.join(neg[:8])}")
     vl = np.diag(res["cov"])[LINEAR]
-    untested = [names[i] for i in np.arange(layout.n)[LINEAR][~np.isfinite(vl) | (vl < 0)]]
+    untested = [names[i] for i in np.arange(layout.n)[LINEAR][(~np.isfinite(vl) | (vl < 0)) & ~held[LINEAR]]]
     return dict(res, V=V, W=W, negative_variance=neg, untested_linear=untested, lost_information=lost, t1=t1,
                 n_outer=outer, converged=converged, shifts=shifts, shift_names=shift_names, halvings=halvings,
+                held_fixed=[GLOBALS[i] for i in hold],
                 n_rows=int(len(getattr(prob, "rows", prob).q)),
                 ref={k: np.asarray(v).tolist() for k, v in asdict(ref).items()})
 
@@ -1451,7 +1461,8 @@ def report(res, nom, *, label=None):
     out = dict(schema=SCHEMA, label=label, n_channels=layout.nc, n_rows=res.get("n_rows"), nll=float(res["nll"]),
                n_outer=res["n_outer"], converged=bool(res["converged"]), shifts=res["shifts"],
                decrement=float(res["decrement"]), globals=glob, sectors=sectors, t1_block=res["t1"],
-               negative_variance=list(res.get("negative_variance", [])), reference=res["ref"], nominal=asdict(nom))
+               negative_variance=list(res.get("negative_variance", [])), reference=res["ref"], nominal=asdict(nom),
+               held_fixed=list(res.get("held_fixed", [])))
     e, o = x[P:P + layout.nc], x[P + layout.nc:]
     out["channel_spread"] = dict(e=dict(mean=float(e.mean()), rms=float(e.std())) if layout.nc else None,
                                  o=dict(mean=float(o.mean()), rms=float(o.std())) if layout.nc else None)
@@ -1549,6 +1560,8 @@ def main(argv=None):
             res = M.fit_data(lines, obs, geom, chain.response, chain.sipm, tables, pmap, nom, mg, theta0=theta0,
                              **kw)
         out = report(res, nom, label=args.label)
+        if mg is not None:
+            out["marginal"] = dict(asdict(mg), hold_geometry=True)     # k2_marginal: geometry held (option C)
         lay = res["layout"]
         out["channels"] = dict(channel=lay.channels.tolist(), e=res["x"][P:P + lay.nc].tolist(),
                                o=res["x"][P + lay.nc:].tolist(),
@@ -1563,6 +1576,8 @@ def main(argv=None):
             c = M.closure(lines, geom, chain.response, chain.sipm, tables, pmap, nom, mg, truth_overrides=truth,
                           e_sigma=args.e_sigma, o_sigma=args.o_sigma, seed=args.seed, **kw)
         out = report(dict(c["fit"], layout=c["layout"]), nom, label=args.label)
+        if mg is not None:
+            out["marginal"] = dict(asdict(mg), hold_geometry=True)
         out.update(truth={n: float(c["truth"][i]) for i, n in enumerate(GLOBALS)}, pulls=c["pulls"],
                    pulls_e=c["pulls_e"], pulls_o=c["pulls_o"])
     with open(args.out, "w") as fh:

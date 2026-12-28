@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: ["mrows 60"]
+        case: ["pytest tests/test_k2_marginal.py", "pytest --runslow tests/test_k2_fit.py -k closure_through_the_forward", "pytest --runslow tests/test_k2_marginal.py -k louis"]
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"
@@ -55,4 +55,8 @@ jobs:
             git checkout 51b8ffbb32176d05b3c00f12f948420889173c94 -- crv/crvfastsim/objective crv/tests/test_k2_marginal.py crv/tests/test_k2_fit.py
             cp "$RUNNER_TEMP/k2dbg.py" crv/tests/k2dbg.py ;;
           esac
-          cd crv && python -u tests/k2dbg.py ${{ matrix.case }}
+          cd crv
+          case "${{ matrix.case }}" in
+            pytest*) args="${{ matrix.case }}"; python -m pytest -q -rA --durations=25 -p no:cacheprovider ${args#pytest } ;;
+            *) python -u tests/k2dbg.py ${{ matrix.case }} ;;
+          esac
