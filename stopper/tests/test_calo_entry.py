@@ -412,7 +412,7 @@ def _entry_z(ent, g):
 
 
 def test_move_disks_draws_the_loss_over_the_extra_path_only():
-    """With a fluctuating loss (exponential draws): dz 0 gives back the saved energies exactly; moved downstream, an
+    """With a fluctuating loss (exponential draws): dz 0 gives back the saved energies (to the T -> p -> T rounding); moved downstream, an
     entrant further along its line than its saved entry never gains energy and one nearer never loses (the saved
     path is not drawn again). A line turned to go upstream is dropped. A restart plane upstream of where lines may
     start (start_z_max past z0) is refused."""
@@ -422,7 +422,7 @@ def test_move_disks_draws_the_loss_over_the_extra_path_only():
     saved, _ = CE.entrants_from_tracker(f, g, np.random.default_rng(0), loss=expo)
     same, _, n0 = CE.move_disks(saved, g, 0.0, np.random.default_rng(1), loss=expo)
     assert n0["dropped"] == 0
-    np.testing.assert_array_equal(same.T_entry.to_numpy(), saved.T_entry.to_numpy())
+    np.testing.assert_allclose(same.T_entry.to_numpy(), saved.T_entry.to_numpy(), rtol=1e-12)  # T -> p -> T
     moved, new, n = CE.move_disks(saved, g, 1000.0, np.random.default_rng(1), loss=expo)
     old = saved.set_index("stop").loc[moved.stop]
     z_new, z_old = _entry_z(moved, new), _entry_z(old.reset_index(), g)
