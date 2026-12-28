@@ -278,21 +278,7 @@ def test_small_sigma_is_the_exact_chord_likelihood():
     np.testing.assert_allclose(g_m, g_exact, rtol=1e-4, atol=1e-6 * np.abs(g_exact).max())
 
 
-@pytest.fixture(scope="module")
-def marginal_closures():
-    # 60 lines, 13k node rows: ~3 min a dtype on a CI runner (the 180-line fixture, 50k rows, took 15 min)
-    geom, lines, mg = _closure_inputs(n=60, h_max=2.5, strip=3)
-    out = {}
-    for dt in ("float64", "float32"):
-        out[dt] = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=TRUTH,
-                            seed=7, dtype=dt, prior=_prior(slope=2e-3), forward=_fake_forward(geom),
-                            log=lambda *_: None)
-    return out
-
-
-@pytest.mark.parametrize("dtype", ["float64", "float32"])
-def test_marginal_closure(marginal_closures, dtype):
-    c = marginal_closures[dtype]
+def _check_marginal_closure(c):
     res = c["fit"]
     assert res["converged"], _diag(res)
     # the geometry is held at the truth's (option C): the response alone is fitted
@@ -309,11 +295,27 @@ def test_marginal_closure(marginal_closures, dtype):
     assert w.min() > -1e-9 * w.max()
 
 
-def test_marginal_float32_agrees_with_float64(marginal_closures):
-    a, b = marginal_closures["float64"]["fit"], marginal_closures["float32"]["fit"]
-    sig = np.sqrt(np.clip(np.diag(a["cov"]), 0, None))
-    m = sig > 1e-6
-    assert np.max(np.abs(a["x"] - b["x"])[m] / sig[m]) < 0.05
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_marginal_closure(dtype):
+    """The closure, the geometry held (one fit per test: pytest-xdist runs the two precisions on two workers). 60
+    lines, 13k node rows: 3-5 min a precision on a CI runner."""
+    geom, lines, mg = _closure_inputs(n=60, h_max=2.5, strip=3)
+    c = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=TRUTH, seed=7,
+                  dtype=dtype, prior=_prior(slope=2e-3), forward=_fake_forward(geom), log=lambda *_: None)
+    _check_marginal_closure(c)
+
+
+def test_marginal_float32_agrees_with_float64():
+    """The marginal NLL, gradient and Louis information in float32 agree with float64 at a point near the truth."""
+    geom, lines, mg = _closure_inputs(n=30)
+    mp, layout, xt = _problem_at(geom, lines, mg, lambda lay: F.truth_vector(lay, NOM, TRUTH, 0.1, 0.5,
+                                                                              np.random.default_rng(2)))
+    x = xt + np.random.default_rng(4).normal(0, 0.01, layout.n)
+    a = M.evaluate(mp, layout, x, NOM, dtype="float64", info=True, louis=True)
+    b = M.evaluate(mp, layout, x, NOM, dtype="float32", info=True, louis=True)
+    np.testing.assert_allclose(b[0], a[0], rtol=1e-5)
+    np.testing.assert_allclose(b[1], a[1], rtol=0, atol=2e-3 * np.abs(a[1]).max())
+    np.testing.assert_allclose(b[2], a[2], rtol=0, atol=2e-3 * np.abs(a[2]).max())
 
 
 @pytest.mark.slow

@@ -307,6 +307,32 @@ def test_gauges_hold_module_sums_and_empty_parameters():
     assert set(rep["sectors"]) == {"EX", "T1"} and rep["sectors"]["EX"]["yield_mean_e"]["sigma"] > 0
 
 
+def test_held_subspace_keeps_every_direction():
+    """``_orth`` keeps the whole span when held units make later directions dependent: with the geometry held (unit
+    vectors), the per-sector translation sums depend on them, and a T1-like direction given after them (attenuation
+    and threshold parts) must still lie in the held subspace; duplicated units are kept once."""
+    layout = F.Layout(np.arange(8), np.zeros(8, np.int64))
+    n = layout.n
+    units = [F._unit(n, i) for i in range(F.G)]
+    sums = []
+    for s_ in K.TOP_SECTORS:
+        for dof in K.MODULE_DOF:
+            v = np.zeros(n)
+            v[[F.GI[f"{m}.{dof}"] for m in K.TOP_MODULES if m.startswith(s_)]] = 1.0
+            sums.append(v / np.linalg.norm(v))
+    null = np.zeros(n)
+    null[[F.GI["T10.log_atten"], F.GI["T11.log_atten"], F.GI["T1.log_threshold"]]] = [0.6, -0.5, 0.3]
+    null /= np.linalg.norm(null)
+    empty = F._unit(n, F.GI["EX1.log_atten"])
+    V = F._orth(units + sums + [F._unit(n, 0), empty, null], n)
+    np.testing.assert_allclose(V.T @ V, np.eye(V.shape[1]), atol=1e-12)
+    assert V.shape[1] == F.G + 2
+    for v in [null, empty] + units:
+        np.testing.assert_allclose(V @ (V.T @ v), v, atol=1e-12)
+    held = F.held_mask(V, n)
+    assert held[:F.G].all() and held[F.GI["EX1.log_atten"]] and not held[F.GI["T10.log_atten"]]
+
+
 def test_never_seen_channel_is_held():
     prob, layout = _problem(seed=31, n_per=150, per_mod=3)
     xt = _truth(layout, seed=32)

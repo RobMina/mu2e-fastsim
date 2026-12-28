@@ -71,6 +71,7 @@ Outputs contain detector data: keep them private (no raw KPP numbers in public r
 """
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -505,10 +506,10 @@ def _add_score_covariance(C, S, li, pi, n_lines):
     C[np.ix_(uc, uc)] += A
 
 
-def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, louis=False):
+def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, louis=False, step_skip=None):
     """(NLL, gradient, information or None) of the marginal at ``x``. The information is the posterior-averaged row
     information; with ``louis`` the per-line posterior covariance of the node scores is subtracted (the covariance of
-    the fit); ``louis="step"``: the scoring metric of :func:`_step_information`.
+    the fit); ``louis="step"``: the scoring metric of :func:`_step_information` (``step_skip``: its held parameters).
 
     Memory: the 1D pass runs in ``k2_fit.INFO_CHUNK`` rows. The 2D grid and its (row, entry) pairs are built per
     block of whole lines (``PAIR_BLOCK`` pairs; a line above it alone: its pair indices are held, 24 bytes a pair)
@@ -605,7 +606,7 @@ def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, lou
     if info:
         H = acc.dense()
         if louis == "step":
-            H = _step_information(H, C, prior)
+            H = _step_information(H, C, prior, step_skip)
         elif louis:
             H -= C
     nll = F.add_prior(prior, x, nll, grad, H)
@@ -615,9 +616,10 @@ def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, lou
 STEP_NEG_TOL = 1e-6         # Louis information with an eigenvalue below -tol x largest: not positive, not a step metric
 
 
-def _step_information(H, C, prior):
+def _step_information(H, C, prior, skip=None):
     """The scoring metric of the marginal fit: the Louis information H - C where it is positive semidefinite (with the
-    prior), else the averaged information H. The averaged information exceeds the marginal's curvature by the
+    prior) on the parameters not in ``skip`` (the held ones: their rows do not enter the steps, and the held geometry's
+    Louis block need not be positive), else the averaged information H. The averaged information exceeds the marginal's curvature by the
     posterior covariance of the node scores, so scoring with it converges linearly (decrements of 0.02-0.3 per
     iteration over 30 iterations in the closures); the Louis matrix gives Newton-like steps. The line search keeps
     every step a descent either way."""
@@ -626,14 +628,18 @@ def _step_information(H, C, prior):
     if prior is not None:
         ix = prior.index()
         T[np.ix_(ix, ix)] += prior.info
+    if skip is not None:
+        free = np.setdiff1d(np.arange(len(T)), skip)
+        T = T[np.ix_(free, free)]
     w = np.linalg.eigvalsh(0.5 * (T + T.T))
     return Hl if w[0] >= -STEP_NEG_TOL * max(w[-1], 1.0) else H
 
 
-def step_evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False):
-    """:func:`evaluate` with the Louis step metric (:func:`_step_information`) as its information: the evaluator of
-    :func:`fit`'s scoring."""
-    return evaluate(mp, layout, x, nom, dtype=dtype, prior=prior, info=info, louis="step" if info else False)
+def step_evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, skip=None):
+    """:func:`evaluate` with the Louis step metric (:func:`_step_information`; ``skip``: the held parameters) as its
+    information: the evaluator of :func:`fit`'s scoring."""
+    return evaluate(mp, layout, x, nom, dtype=dtype, prior=prior, info=info, louis="step" if info else False,
+                    step_skip=skip)
 
 
 def final_information(mp, layout, x, nom, *, dtype="float64", prior=None):
@@ -690,8 +696,9 @@ def fit(make_problem, layout, x0, nom, *, hold_geometry=True, scoring_tol=SCORIN
     ``scoring_tol``: each iteration costs a Louis evaluate, and below a decrement of 1e-4 the steps move the
     parameters by ~0.01 sigma; in float32 the NLL's rounding (~3e-6 on 10^4 rows) stops the line search near 1e-6, so
     the exact fit's 1e-6 made float32 fits run to the iteration limit on steps of 1e-8."""
-    return F.fit_problem_rows(make_problem, layout, x0, nom, evaluator=step_evaluate, final_info=final_information,
-                              hold=GEOMETRY if hold_geometry else None, scoring_tol=scoring_tol, **kw)
+    hold = GEOMETRY if hold_geometry else None
+    return F.fit_problem_rows(make_problem, layout, x0, nom, evaluator=functools.partial(step_evaluate, skip=hold),
+                              final_info=final_information, hold=hold, scoring_tol=scoring_tol, **kw)
 
 
 def pseudo_observations(mp_rows, jobs, nodes, geom, nom, window_ns=None):
