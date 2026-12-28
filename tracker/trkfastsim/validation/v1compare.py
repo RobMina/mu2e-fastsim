@@ -8,6 +8,15 @@ The G4 tables hold only filter-accepted events, so a rate is compared per second
 CRY primaries, so the live times are equal), never by restricting the fast sim to the G4-accepted events: that drops
 fast muons whose G4 twin scattered out of the tracker and biases the fast arm low.
 
+When the G4 tables come from filtered production files whose gen stream holds only the accepted events (e.g. MDC2025bb
+dts), the fast arm cannot run on every generated event. --crv-term G4_CRVSTEPS restricts both arms to the events the
+PrimaryFilter CRV term accepts by itself (tables.crv_term_pass on the G4 CrvStep tables of the same files, which must
+cover the same subruns): their acceptance does not need the tracker term. It is not fully tracker-independent: a CRV
+term met only by counters the muon reaches after the tracker conditions the G4 arm on the muon leaving the tracker
+above FILTER_MIN_MOM, so the output reports the share of selected G4 events whose earliest passing CrvStep comes after
+their first straw step (crv_after_tracker_frac_g4); low-|p| bins and scattering tails are the ones it can bias. The
+absolute rate then needs unfiltered primaries (gen-only, unpaired).
+
 Compared distributions among selected events, against the agreed T-V1 thresholds: straws per muon (mean within 1 %),
 per-plane counts, path length (mean within 0.5 %, binned ratio +-2 %), eIon (MPV within 2 % after a 2-sigma
 allowance, from a Moyal fit to the peak, stats.mpv_fit; mean within 3 %, binned ratio +-5 %); and the world-model observables at the first straw: |p|, direction cosines and entry position (median
@@ -171,17 +180,53 @@ def _same_primary_straw(fast, g4, gen):
     return paired.row_f.to_numpy(), paired.row_g.to_numpy()
 
 
-def run(inputs, outdir, compare=None, gdml=None, **kw):
+def crv_term_events(paths):
+    """Events whose G4 CrvSteps pass the PrimaryFilter CRV term: KEY + t_crv (earliest passing CrvStep t0, ns), one
+    row per event. FILTER_MIN_CRV_STEPS is 1, so counting per event equals the filter's per-SimParticle count."""
+    c = T.read_many(paths, "steps", T.KEY + ["edep", "px0", "py0", "pz0", "t0"])
+    g = c[T.crv_term_pass(c)].groupby(T.KEY).t0
+    t = g.min()[g.size() >= T.FILTER_MIN_CRV_STEPS]
+    return t.astype("float64").rename("t_crv").reset_index()
+
+
+def _restrict(df, events):
+    return df.merge(events[T.KEY], on=T.KEY, validate="many_to_one")
+
+
+def _crv_subset(crv_paths, compare, frames):
+    """Restrict every frame to the G4 CRV-term events; refuse CRV tables that do not cover the compared subruns."""
+    a, b = (set(map(tuple, T.read_many(p, "subruns", ["run", "subrun"]).to_numpy().tolist())) for p in (crv_paths, compare))
+    if a != b:
+        raise SystemExit(f"--crv-term covers {len(a)} subruns, --compare {len(b)} ({len(a ^ b)} differ): same files needed")
+    ev = crv_term_events(crv_paths)
+    if ev.empty:
+        raise SystemExit("--crv-term: no event passes the CRV term (empty or missing CrvStep tables?)")
+    return ev, [_restrict(x, ev) for x in frames]
+
+
+def _crv_after_tracker(ev, r):
+    """Share of selected G4 events whose earliest passing CrvStep starts after their first straw step."""
+    t = r.groupby(T.KEY).t.min().rename("t_trk").reset_index().merge(ev, on=T.KEY, validate="one_to_one")
+    return float((t.t_crv > t.t_trk).mean()) if len(t) else None
+
+
+def run(inputs, outdir, compare=None, gdml=None, crv_term=None, **kw):
     if not compare:
         raise SystemExit("v1compare FAST --compare G4REF")
     reg = geometry.geometry_for_gdml(gdml) if gdml else None   # --geometry: entry positions in that Mu2e frame
     origin = reg.origin_array if reg is not None else geometry.DETECTOR_ORIGIN_EXTRACTED
     lt_f, lt_r = T.livetime(T.expand(inputs)), T.livetime(T.expand(compare))
     fa, ra = _primary_steps(inputs), _primary_steps(compare)
-    f, r = _select(fa), _select(ra)
     fa_all, ra_all = _all_steps(inputs), _all_steps(compare)
+    subset = ev = None
+    if crv_term:   # both arms on the events the G4 CRV term accepts by itself (filtered references)
+        ev, (fa, ra, fa_all, ra_all) = _crv_subset(T.expand(crv_term), T.expand(compare), (fa, ra, fa_all, ra_all))
+    f, r = _select(fa), _select(ra)
+    if ev is not None:
+        subset = {"name": "g4_crv_term", "crv_term_events": int(len(ev)),
+                  "crv_after_tracker_frac_g4": _crv_after_tracker(ev, r)}
     nf, nr = f.groupby(T.KEY).size(), r.groupby(T.KEY).size()
-    out = {"livetime_s": {"fast": lt_f, "g4": lt_r},
+    out = {"event_subset": subset, "livetime_s": {"fast": lt_f, "g4": lt_r},
            "events_selected": {"fast": int(len(nf)), "g4": int(len(nr))},
            "rate_per_s": {"fast": len(nf) / lt_f, "g4": len(nr) / lt_r, "ratio_minus_1": _rel(len(nf) / lt_f, len(nr) / lt_r),
                           "stat_err_rel": float(np.sqrt(1 / max(len(nf), 1) + 1 / max(len(nr), 1)))},
