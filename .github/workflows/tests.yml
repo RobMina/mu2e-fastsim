@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: ["pytest tests/test_k2_marginal.py", "msize 40 2.5 3 float32", "msize 60 2.5 3"]
+        case: ["prof gradient_matches_finite_differences and float64-False", "prof exact_length", "prof blocks_do_not", "pytest tests/test_k2_marginal.py -k closure"]
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"
@@ -58,5 +58,6 @@ jobs:
           cd crv
           case "${{ matrix.case }}" in
             pytest*) args="${{ matrix.case }}"; python -m pytest -q -rA --durations=25 -p no:cacheprovider ${args#pytest } ;;
+            prof*) args="${{ matrix.case }}"; python -m cProfile -o "$RUNNER_TEMP/p.out" -m pytest -q -p no:cacheprovider tests/test_k2_marginal.py -k "${args#prof }"; python -c "import pstats,sys; p=pstats.Stats(sys.argv[1]); p.sort_stats('cumulative').print_stats(45); p.sort_stats('tottime').print_stats(25)" "$RUNNER_TEMP/p.out" | cut -c1-200 ;;
             *) python -u tests/k2dbg.py ${{ matrix.case }} ;;
           esac

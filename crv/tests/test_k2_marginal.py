@@ -280,8 +280,8 @@ def test_small_sigma_is_the_exact_chord_likelihood():
 
 @pytest.fixture(scope="module")
 def marginal_closures():
-    # 40 lines, 9k node rows: a few minutes a dtype on a CI runner (the 180-line fixture, 50k rows, took 15 min)
-    geom, lines, mg = _closure_inputs(n=40, h_max=2.5, strip=3)
+    # 60 lines, 13k node rows: ~3 min a dtype on a CI runner (the 180-line fixture, 50k rows, took 15 min)
+    geom, lines, mg = _closure_inputs(n=60, h_max=2.5, strip=3)
     out = {}
     for dt in ("float64", "float32"):
         out[dt] = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=TRUTH,
