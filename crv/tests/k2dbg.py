@@ -849,5 +849,50 @@ def mcons():
                 f"at -h {fm - lm: .4f}")
 
 
+def mrows():
+    """Per node row: the linearised prediction (``predictors`` of the rows at x0's reference, at x1) against the rows
+    rebuilt at x1 (node plan fixed), for a geometry move; worst rows and rows present at one reference only."""
+    n = int(sys.argv[2]) if len(sys.argv) > 2 else 60
+    geom, lines, mg = T._closure_inputs(n=n)
+    fac = T._fake_forward(geom)
+    p, d, t0 = K.lines_to_mu2e(lines, 0.0)
+    quiet = lambda *_: None  # noqa: E731
+    nodes, jobs = M.plan(p, d, geom, mg, NOM.margin_mm)
+    pj, dj, tj = M._job_points(p, d, t0, nodes, jobs)
+    r = fac(F.Reference())(pj, dj, tj, jobs["bar"], jobs["along"])
+    obs = M.pseudo_observations(r, jobs, nodes, geom, NOM)
+    ch = np.unique(obs.key % (4 * geom.nbars))
+    layout = F.Layout(ch, geom.sector[ch // 4])
+    xt = F.truth_vector(layout, NOM, T.TRUTH, 0.1, 0.5, np.random.default_rng(2))
+    nch = 4 * geom.nbars
+
+    def rows_at(x):
+        rr = fac(F.Reference.of(x))(pj, dj, tj, jobs["bar"], jobs["along"])
+        mp = M.assemble(rr, jobs, nodes, obs, layout, geom, F.Reference.of(x), mg, len(p), log=quiet)
+        key = (mp.node.astype(np.int64) * nch + layout.channels[mp.rows.ci]).astype(np.int64)
+        return mp, key
+    mp0, k0 = rows_at(xt)
+    for name, h in (("EX.az", 0.02), ("EX.az", 0.005), ("EX.wy", 0.05), ("e_z", 2e-4), ("T1.ax", 0.05)):
+        x1 = xt.copy()
+        x1[F.GI[name]] += h
+        mp1, k1 = rows_at(x1)
+        pl = F.predictors(mp0.rows, layout, x1)
+        pe = F.predictors(mp1.rows, layout, x1)
+        common, i0, i1 = np.intersect1d(k0, k1, return_indices=True)
+        eq = pl["m"][i0] - pe["m"][i1]
+        et = pl["mu_t"][i0] - pe["mu_t"][i1]
+        dq = pe["m"][i1] - F.predictors(mp0.rows, layout, xt)["m"][i0]
+        only0, only1 = np.setdiff1d(k0, k1), np.setdiff1d(k1, k0)
+        say(f"{name} +{h:g}: rows {len(k0)} / {len(k1)}, common {len(common)} (keys unique: {len(np.unique(k0)) == len(k0)}),"
+            f" only at x0 {len(only0)}, only at x1 {len(only1)}; |dq| max {np.max(np.abs(dq)):.3g}; q err max "
+            f"{np.max(np.abs(eq)):.3g} rows > 1e-3: {int(np.sum(np.abs(eq) > 1e-3))}; t err max {np.max(np.abs(et)):.3g}")
+        R0 = mp0.rows
+        for j in np.argsort(-np.abs(eq))[:5]:
+            a = i0[j]
+            f0 = F.clip_fraction(R0.w[a], R0.r[a], R0.hw[a])[0]
+            say(f"    err {eq[j]: .4g} dq {dq[j]: .4g} w {R0.w[a]:.4g} r {R0.r[a]:.3g} hw {R0.hw[a]:.4g} f0 {f0:.3g} "
+                f"q0 {R0.q[a]:.3f} seen {bool(R0.seen[a])}")
+
+
 if __name__ == "__main__":
     globals()[sys.argv[1]]()
