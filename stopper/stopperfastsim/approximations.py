@@ -29,6 +29,12 @@ W11 = Workflow(
                                  "is deposited in the stopper piece (or the air) where it is made",
         "electron_photons_listed": "S3a: bremsstrahlung and annihilation photons are listed (energy, position, "
                                    "direction), not transported: no Compton or pair deposits in the stopper",
+        "photons_uncollided_to_calo": "S5: S3a photons of at least 1 MeV go straight to their first disk entry if "
+                                      "they leave the stopper's padded box and cross the air uncollided (conversion "
+                                      "+ Compton, gammasec option 0; photoelectric and Rayleigh not counted); one "
+                                      "that interacts is dropped with its scattered photon and pair, the tracker "
+                                      "and its supports are not in the way, and its time is the decay time plus the "
+                                      "straight distance to where it was made at c",
         "stop_tag_deposit": "S6: the energy a muon leaves in a counter is its mean restricted loss (delta rays above "
                             "1 MeV leave the counter) over its path at the |p| where it entered, at most its kinetic "
                             "energy there, and all of it in the box where it stops: no Landau fluctuations, no deltas "

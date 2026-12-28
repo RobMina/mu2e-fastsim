@@ -1,0 +1,5 @@
+# Reconstruction geometry extracted v06, as an epilog of the path-A digitisation, reco and ntuple jobs (run_patha.sh
+# and grid_tv2.sh append it with RECO_GEOMETRY=extracted_v06). The simulation geometry is the fast tables' own
+# (trkfastsim steps --geometry): the two are chosen independently (fastsim geometry scan F1/F2). Without it the jobs
+# keep their own geometry (extracted v04 in this directory's fcls).
+services.GeometryService.inputFile : "Offline/Mu2eG4/geom/geom_common_extracted_v06.txt"

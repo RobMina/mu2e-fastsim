@@ -263,13 +263,17 @@ def bench_prepare_entrants(n, seed=None, batch=None):
 
 def entrant_chain(dtype="float64", batch=None, digi_response="parametric", key_neighbors=8, placement="crystal",
                   fit_hessian="analytic", *, selection="nearest", far="cell", nearest_k=1, max_entry_distance=20.0,
-                  **cap_override):
+                  window_tiers="default", feature_float=None, **cap_override):
     """The jitted entrant chain on ``CALO_BENCH_LIBRARY`` for this configuration, built once per process and library
-    path (a library swapped within one process gets its own chain)."""
+    path (a library swapped within one process gets its own chain). ``window_tiers`` and ``feature_float`` as
+    :func:`entrant_chain.pack_entrants` (lists from JSON kwargs are accepted)."""
     batch = entrant_batch() if batch is None else int(batch)
     library_path = os.path.abspath(os.environ["CALO_BENCH_LIBRARY"])
+    from .entrant_chain import resolve_window_tiers
+    window_tiers = resolve_window_tiers(window_tiers, selection, nearest_k)
     key = (library_path, np.dtype(dtype).name, batch, digi_response, key_neighbors, placement, fit_hessian,
-           selection, far, nearest_k, max_entry_distance, tuple(sorted(cap_override.items())))
+           selection, far, nearest_k, max_entry_distance, window_tiers, feature_float,
+           tuple(sorted(cap_override.items())))
     if key not in _ENTRANT_CHAINS:
         import jax
         jax.config.update("jax_enable_x64", True)
@@ -277,7 +281,8 @@ def entrant_chain(dtype="float64", batch=None, digi_response="parametric", key_n
         from .showers.entrants import load
         library, _ = load(library_path)
         lib = pack_entrants(library, placement=placement, key_neighbors=key_neighbors, selection=selection, far=far,
-                            nearest_k=nearest_k, max_entry_distance=max_entry_distance, dtype=np.dtype(dtype))
+                            nearest_k=nearest_k, max_entry_distance=max_entry_distance, dtype=np.dtype(dtype),
+                            window_tiers=window_tiers, feature_float=feature_float)
         m = ENTRANT_MARGIN * ENTRANT_STEPS
         over = dict(steps=ENTRANT_STEPS * batch + m)
         if digi_response == "parametric":         # rows are (event, crystal) cells; the waveform's (event, SiPM)
@@ -290,15 +295,16 @@ def entrant_chain(dtype="float64", batch=None, digi_response="parametric", key_n
 
 def bench_entrants(prepared, dtype="float64", digi_response="parametric", key_neighbors=8, placement="crystal",
                    seed=1, fit_hessian="analytic", selection="nearest", far="cell", nearest_k=1, max_entry_distance=20.0,
-                   **cap_override):
+                   window_tiers="default", feature_float=None, **cap_override):
     """mu2efastsim.bench entry point: every batch of ``prepared`` through the entrant chain (entrants -> clusters);
     returns the per-batch clusters and overflow counts (device arrays). ``selection``/``far``/``nearest_k``/
-    ``max_entry_distance`` as :func:`entrant_chain.pack_entrants` (defaults: W7's, :data:`entrant_chain.W7_DEFAULT`)."""
+    ``max_entry_distance``/``window_tiers``/``feature_float`` as :func:`entrant_chain.pack_entrants` (defaults: W7's,
+    :data:`entrant_chain.W7_DEFAULT`)."""
     import jax
     import jax.numpy as jnp
     run = entrant_chain(dtype, prepared["batch"], digi_response, key_neighbors, placement, fit_hessian,
                         selection=selection, far=far, nearest_k=nearest_k, max_entry_distance=max_entry_distance,
-                        **cap_override)
+                        window_tiers=window_tiers, feature_float=feature_float, **cap_override)
     key = jax.random.PRNGKey(prepared["seed"] if prepared["seed"] is not None else seed)
     outs = []
     for i, (q, t) in enumerate(prepared["batches"]):

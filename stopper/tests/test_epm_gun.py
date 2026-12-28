@@ -165,3 +165,24 @@ def test_extracted_frame_library_is_not_moved_again():
     mixed = dict(nominal, geometry_disk_origin_z=np.array([0.0, 20000.0]))
     with pytest.raises(ValueError, match="neither"):
         CE.disk_geometry(mixed)
+
+
+def test_photon_fraction_adds_photons_last():
+    """photon_fraction 0 draws exactly as before; 0.3 turns ~30 % into photons (pdg 22, |p| = T) and leaves every
+    other drawn quantity as it was (the photons are drawn last); the summary counts them."""
+    _, a = _draw()
+    _, b = _draw(photon_fraction=0.0)
+    _, c = _draw(photon_fraction=0.3)
+    for k in a:
+        np.testing.assert_array_equal(a[k], b[k])
+    gam = c["pdg"] == 22
+    assert abs(gam.mean() - 0.3) < 0.03
+    np.testing.assert_array_equal(c["pdg"][~gam], a["pdg"][~gam])
+    for k in ("T", "disk", "face", "entry", "start", "direction"):
+        np.testing.assert_array_equal(c[k], a[k])
+    np.testing.assert_allclose(np.linalg.norm(c["momentum"][gam], axis=1), c["T"][gam], rtol=1e-12)
+    np.testing.assert_array_equal(c["momentum"][~gam], a["momentum"][~gam])
+    s = EG.summary(c)
+    assert sum(v for k, v in s.items() if k.startswith("gamma_")) == int(gam.sum())
+    with pytest.raises(ValueError):
+        _draw(photon_fraction=1.5)

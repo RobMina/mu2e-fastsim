@@ -38,7 +38,7 @@ def run(inputs, outdir, seed=1, stage="A", counters=None, gdml=None, world_mods=
     if counters:
         rc = dataclasses.replace(rc, counters=counters)
     geom = rc.geometry()
-    tagger = rc.tagger_bar(geom) if rc.name != runconfig.DEFAULT else None
+    tagger = rc.tagger_bar(geom) if not runconfig.is_extracted(rc) else None
     bar_cut = rc.bar_cut(geom)
     if rc.name != runconfig.DEFAULT and gdml is None:
         gdml = rc.gdml_path()

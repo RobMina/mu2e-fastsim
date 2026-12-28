@@ -3,7 +3,7 @@
 The callers (tier1b-apply, runchain, e2e-bench, the endpoint kits) pick one set by name; crvfastsim.tier1b itself has
 no default library. docs/tier1b-default.md has the provenance and the evidence behind the default.
 
-  strict_v5  default, extracted_v04: the strict library rebuilt with step-tree roots (the same 20 donors, bins and
+  strict_v5  default, extracted_v04 and extracted_v06 (the same bars): the strict library rebuilt with step-tree roots (the same 20 donors, bins and
              showers) with crossing context, endpoint containment, point and topology placement, the never-visited-layer
              / near-miss templates (v3 sidecar), chord placement and root-coherent draws: a delta ray and its cascade
              stay together along the fast muon within a module (tier1b.attach_anchors, sample(anchor)).
@@ -34,6 +34,7 @@ from pathlib import Path
 
 DEFAULT = "strict_v5"
 EXTRACTED = "extracted_v04"
+EXTRACTED_CONFIGS = ("extracted_v04", "extracted_v06")   # = runconfig.EXTRACTED (same counters file, same bars)
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,7 @@ class AssetSet:
     templates: str | None = None       # valhist.descendant_templates sidecar (+ .json)
     library_sha256: str | None = None  # pinned content of the library the sidecars were made for
     options: dict = field(default_factory=dict)   # tier1b.sample keywords
-    run_configs: tuple = (EXTRACTED,)
+    run_configs: tuple = EXTRACTED_CONFIGS
 
     def files(self):
         """Every file of the set, relative to its directory (sidecars with their metadata)."""
@@ -87,8 +88,8 @@ class Tier1bSpec:
 
 
 def default_for(run_config=None):
-    """The default set of a run configuration: strict_v5 for extracted_v04, None for the named ones (no library)."""
-    return DEFAULT if (run_config or EXTRACTED) == EXTRACTED else None
+    """The default set of a run configuration: strict_v5 for the extracted ones, None for the others (no library)."""
+    return DEFAULT if (run_config or EXTRACTED) in EXTRACTED_CONFIGS else None
 
 
 def resolve(tier1b=None, library=None, directory=None, run_config=None, data=None):

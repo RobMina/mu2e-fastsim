@@ -35,6 +35,19 @@ from . import lookup
 assert tuple(lookup.TABLES) == _arr.TABLES
 
 PRECISION_MM = 0.1
+PHOTON_FLOATS = (None, "float32")   # ChainConfig.photon_float (photons_jax): None = the device float
+
+
+def photon_stride_value(photon_stride=1):
+    """ChainConfig.photon_stride as a positive int (ValueError otherwise); photons_jax.check_stride adds the library
+    check. Kept here (no JAX import) so runchain validates the option where JAX is not installed."""
+    try:
+        ok = not isinstance(photon_stride, bool) and int(photon_stride) == photon_stride and photon_stride >= 1
+    except (TypeError, ValueError):
+        ok = False
+    if not ok:
+        raise ValueError(f"photon_stride must be a positive integer, not {photon_stride!r}")
+    return int(photon_stride)
 
 
 @dataclass

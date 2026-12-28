@@ -104,7 +104,12 @@ event with more hits than the widest tier, or more events than a tier's rows, re
 layer) and at most `cluster_slots` multi-layer clusters per row, as the host finder's `coinc_jax.CLUSTER_TIERS`: the
 same combinations as the per-(side, layer) slots, so the same clusters, while a busy row (hundreds of filtered hits
 per side and layer) needs few slots; with such a tier, `clusters(report=True)` gives the slots and clusters each row needs
-(`coinc_slots`, `coinc_tier_<k>_slots`, `coinc_tier_<k>_clusters`). Charge waveform intermediates scale with
+(`coinc_slots`, `coinc_tier_<k>_slots`, `coinc_tier_<k>_clusters`). A tier `[events, hits, windows]` enumerates
+the combinations from each hit over `windows` hits per layer within the coincidence time window (no bound on the
+hits per cluster and layer). With the option `coinc_rows` `"blocks"` (window tiers only) an event with more hits
+than `coinc_hits` is split into exact link-blocks (the host finder's split) and the tiers' rows hold blocks instead of
+events, several per row, packed next-fit and never cut across rows: a row's width bounds a block rather than the
+busiest event, the clusters are the same to rounding, and `coinc_tier_<k>_events` counts rows. Charge waveform intermediates scale with
 `charge_clusters*charges_per_cluster*waveform_samples`. **The tiny test capacities
 are not production recommendations.** No capacity overflow is accepted as a
 truncated event. The fixed three-generation SiPM model is inherited from the
