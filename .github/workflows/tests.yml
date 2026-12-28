@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: ["pytest tests/test_k2_marginal.py", "pytest --runslow tests/test_k2_fit.py -k closure_through_the_forward", "pytest --runslow tests/test_k2_marginal.py -k louis"]
+        case: ["msize 180 2 4", "msize 180 2 4 float32", "msize 100 2 3", "msize 100 2 3 float32", "msize 60 2.5 3"]
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"

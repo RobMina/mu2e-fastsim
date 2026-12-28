@@ -789,8 +789,10 @@ def msize():
     t0 = time.time()
     c = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=T.TRUTH,
                   seed=7, dtype=dtype, prior=T._prior(slope=2e-3), forward=T._fake_forward(geom),
-                  log=lambda m: say(m) if ("outer" in m or "marginal:" in m or "lost" in m) else None)
+                  log=lambda m: say(f"[{time.time() - t0:7.1f}s] {m}") if ("outer" in m or "marginal:" in m or "lost" in m
+                                                                     or "scoring" in m) else None)
     res = c["fit"]
+    say("held", res.get("held_fixed", [])[:3], "...", len(res.get("held_fixed", [])))
     say(f"n {n} h_max {hmax} strip {strip} {dtype}: converged {res['converged']} n_outer {res['n_outer']} halvings "
         f"{res.get('halvings')} shifts {np.round(res['shifts'], 3).tolist()} time {time.time() - t0:.0f} s")
     say("max |pull|", max(abs(float(v)) for v in c["pulls"].values()), "pulls_e", c["pulls_e"], "pulls_o", c["pulls_o"])
