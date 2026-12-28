@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: ["fclose3", "fclose2", "mfix avg", "mfix louis"]
+        case: ["mtime", "mtime old", "mfix old"]
     env:
       JAX_PLATFORMS: cpu
       PYTHONDONTWRITEBYTECODE: "1"
@@ -49,4 +49,10 @@ jobs:
         timeout-minutes: 290
         run: |
           export PYTHONPATH=$GITHUB_WORKSPACE/crv:$GITHUB_WORKSPACE/core:$GITHUB_WORKSPACE/crv/tests
+          case "${{ matrix.case }}" in *old*)
+            cp crv/tests/k2dbg.py "$RUNNER_TEMP/k2dbg.py"
+            git fetch -q --depth=1 origin 51b8ffbb32176d05b3c00f12f948420889173c94
+            git checkout 51b8ffbb32176d05b3c00f12f948420889173c94 -- crv/crvfastsim/objective crv/tests/test_k2_marginal.py crv/tests/test_k2_fit.py
+            cp "$RUNNER_TEMP/k2dbg.py" crv/tests/k2dbg.py ;;
+          esac
           cd crv && python -u tests/k2dbg.py ${{ matrix.case }}

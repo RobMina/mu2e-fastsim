@@ -742,13 +742,40 @@ def mfix():
         M.step_evaluate = lambda *a, info=False, **k: M.evaluate(*a, info=info, **k)
     geom, lines, mg = T._closure_inputs()
     t0 = time.time()
+    try:
+        prior = T._prior(slope=2e-3)
+    except TypeError:                     # 51b8ffbb's test file: no slope prior
+        prior = T._prior()
     c = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=T.TRUTH,
-                  seed=7, dtype="float64", prior=T._prior(slope=2e-3), forward=T._fake_forward(geom), log=say)
+                  seed=7, dtype="float64", prior=prior, forward=T._fake_forward(geom), log=say)
     res = c["fit"]
     say(which, "converged", res["converged"], "n_outer", res["n_outer"], "halvings", res.get("halvings"),
         "shifts", np.round(res["shifts"], 3).tolist(), "time %.0f s" % (time.time() - t0))
     say("pulls", {k: round(float(v), 2) for k, v in c["pulls"].items()})
     say("pulls_e", c["pulls_e"], "pulls_o", c["pulls_o"])
+
+
+def mtime():
+    """Time of one marginal evaluate (no information, information, Louis) on the closure fixture's problem, with
+    cProfile of the information pass (argv[2] "old": 51b8ffbb's code, checked out by the workflow)."""
+    import cProfile
+    import pstats
+    geom, lines, mg = T._closure_inputs()
+    t = time.time()
+    mp, layout, xt = T._problem_at(geom, lines, mg, lambda lay: F.truth_vector(lay, NOM, T.TRUTH, 0.1, 0.5,
+                                                                               np.random.default_rng(2)))
+    say("problem %.1f s, rows %d, layout n %d" % (time.time() - t, len(mp.rows.q), layout.n),
+        "exact-span terms" if getattr(mp.rows, "bq", None) is not None else "no span terms")
+    prior = T._prior()
+    for info, louis in ((False, False), (False, False), (True, False), (True, False), (True, True)):
+        t = time.time()
+        M.evaluate(mp, layout, xt, NOM, prior=prior, info=info, louis=louis)
+        say("evaluate info=%s louis=%s: %.1f s" % (info, louis, time.time() - t))
+    pr = cProfile.Profile()
+    pr.enable()
+    M.evaluate(mp, layout, xt, NOM, prior=prior, info=True, louis=True)
+    pr.disable()
+    pstats.Stats(pr).sort_stats("cumulative").print_stats(30)
 
 
 if __name__ == "__main__":
