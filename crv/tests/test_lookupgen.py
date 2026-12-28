@@ -501,10 +501,13 @@ def test_mu2e_numbering_is_the_stock_row_major_order():
 def test_v6_model_is_registered_by_the_adapter_only():
     import subprocess
     import sys
+    # the core registers its own models ('current', and since scint-fibre-fastsim #44 'current_psppo_corrected');
+    # 'v6' comes from the Mu2e adapter alone
     code = ("from crvfastsim.lookupgen.core import optics as O, materials\n"
-            "assert sorted(O.MODELS) == ['current'], O.MODELS\n"
+            "core = set(O.MODELS)\n"
+            "assert 'current' in core and 'v6' not in core, O.MODELS\n"
             "import crvfastsim.lookupgen.mu2e\n"
-            "assert sorted(O.MODELS) == ['current', 'v6']\n")
+            "assert set(O.MODELS) == core | {'v6'}, O.MODELS\n")
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
