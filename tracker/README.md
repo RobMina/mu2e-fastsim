@@ -12,7 +12,7 @@ primitives come from `core/`. Work from a clone of that repository. This directo
 
 | Part | Default | State |
 |---|---|---|
-| geometry | straws from the v04 GDML | T-V0 pass |
+| geometry | straws from the v04 GDML; `--geometry extracted_v06` opt-in | v04: T-V0 pass; v06: unit tests, T-V0/T-V1 against the v06 stock sample not yet run |
 | primary-muon steps | stage C (world + tracker interior + single-scattering tail) | T-V1 pass; any-primary-muon rate -0.82 +- 0.26 % (open), +0.14 +- 0.26 % with the opt-in `--scatter-in` |
 | secondary steps | opt-in Geant4 library (`--library`) | eIon per straw 12.4 % vs 5 % (open) |
 | digitisation | NumPy port of `StrawDigisFromStrawGasSteps`; JAX opt-in | agrees with stock within the reseed floor |
@@ -97,6 +97,7 @@ Docs: [`architecture.md`](docs/architecture.md), [`running.md`](docs/running.md)
 | off-axis plane offsets follow the muon direction, colliding off-axis steps shifted, in-straw draw keyed on long paths (`steps --offaxis-plane-sign --offaxis-shift-from-muon --instraw-fine-length`) | [secondary-validation.md](docs/secondary-validation.md#opt-in-placement-and-in-straw-options-paired-per-shard) |
 | kit task `tracker_point` | [kit-task.md](docs/kit-task.md) |
 | field-on transport from the tracker envelope in a field map (`sim.fieldsteps`, `field-compare`) | [field-on.md](docs/field-on.md) |
+| extracted v06 geometry (`--geometry extracted_v06`), simulation and reconstruction geometry chosen independently | [geometry-selection.md](docs/geometry-selection.md) |
 
 ## Tests
 
