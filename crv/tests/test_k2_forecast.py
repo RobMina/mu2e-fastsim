@@ -220,9 +220,9 @@ def test_table_tangents(setup, chunk, dtype):
     tans = [et.tangent("scint", dlog), et.tangent("scint", None, dq),
             et.tangent("ckscint", rng.uniform(-1, 1, len(L.tables["ckscint"].prob)))]
 
-    def run(tables=None, tt=None):
+    def run(tables=None, tt=None, boundary=True):
         fwd = K.ChordForward(s["geom"], s["cfg"], s["scfg"], tables or s["tables"], s["pmap"], dtype=dtype,
-                             table_tangents=tt)
+                             table_tangents=tt, boundary=boundary)
         ca = fwd.chunk_arrays(c["steps"], c["pdg"], c["event"])
         return fwd.evaluate(ca, c["loc"])
     v0, j0 = run()
@@ -235,6 +235,12 @@ def test_table_tangents(setup, chunk, dtype):
     np.testing.assert_allclose(vt, v0, rtol=tol, atol=tol)
     np.testing.assert_allclose(jt[:, :, :K.N_LOCAL + 2], j0, rtol=tol, atol=tol * np.abs(j0).max())
     assert np.all(np.isfinite(jt)) and np.abs(jt[:, 0, K.N_LOCAL + 2]).max() > 0
+    # the K2 fit's boundary mode: the tangents leave its values and first columns alike
+    vf, jf = run(boundary="fractional")
+    vft, jft = run(tt=(("a", "b", "c"), {"synth": tans}), boundary="fractional")
+    np.testing.assert_allclose(vft, vf, rtol=tol, atol=tol)
+    np.testing.assert_allclose(jft[:, :, :K.N_LOCAL + 2], jf, rtol=tol, atol=tol * np.abs(jf).max())
+    assert np.all(np.isfinite(jft)) and np.abs(jft[:, 0, K.N_LOCAL + 2]).max() > 0
     with pytest.raises(ValueError):
         K.ChordForward(s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], table_tangents=(("a",), {"synth": tans}))
     if dtype != "float64":
