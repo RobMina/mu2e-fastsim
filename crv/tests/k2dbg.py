@@ -733,5 +733,23 @@ def fjac2():
             say(f"     row {k[m]}: dq {aq[m]:.4g} lin {lin[m]:.4g} clip {clip[m]:.4g} slide {slide[m]:.4g} f0 "
                 f"{f0[m]:.4g} f1 {f1[m]:.4g} r {ex['r'][m]:.3g} w {w0[m]:.4g} hw {ex['hw'][m]:.4g}")
 
+
+def mfix():
+    """The marginal-closure fixture (float64, slope prior 2e-3) logged; argv[2]: "avg" scoring with the averaged
+    information (51b8ffbb), "louis" with the Louis step metric."""
+    which = sys.argv[2] if len(sys.argv) > 2 else "louis"
+    if which == "avg":
+        M.step_evaluate = lambda *a, info=False, **k: M.evaluate(*a, info=info, **k)
+    geom, lines, mg = T._closure_inputs()
+    t0 = time.time()
+    c = M.closure(lines, geom, None, None, None, None, NOM, mg, detector_z0_mm=0.0, truth_overrides=T.TRUTH,
+                  seed=7, dtype="float64", prior=T._prior(slope=2e-3), forward=T._fake_forward(geom), log=say)
+    res = c["fit"]
+    say(which, "converged", res["converged"], "n_outer", res["n_outer"], "halvings", res.get("halvings"),
+        "shifts", np.round(res["shifts"], 3).tolist(), "time %.0f s" % (time.time() - t0))
+    say("pulls", {k: round(float(v), 2) for k, v in c["pulls"].items()})
+    say("pulls_e", c["pulls_e"], "pulls_o", c["pulls_o"])
+
+
 if __name__ == "__main__":
     globals()[sys.argv[1]]()

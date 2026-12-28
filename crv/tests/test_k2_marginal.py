@@ -334,10 +334,12 @@ def test_marginal_closure_through_the_forward(dtype):
 
 def test_forward_exact_length_predicts_a_geometry_move():
     """The real ``Forward.jobs(exact_length=True)`` on jobs whose chords straddle a face: q and t at a moved sector
-    (a translation across the bars) follow from the reference rows: the clipped ends moved at fixed chord parameter,
+    (a rotation EX.az of +-0.04) follow from the reference rows: the clipped ends moved at fixed chord parameter,
     the exact clip fraction (it alone moves q by ~0.1 there) and the slide of the clipped ends along the chord.
-    Chords with half-extent below ``k2_fit.R_MIN_MM`` (the floor of the clip fraction, where it is not exact) are
-    left out."""
+    The symmetric half-difference (move(+) - move(-)) / 2 is compared, so the test is of the derivatives: the
+    curvature at the fibre-hole edges (|q_lin - q| ~ 6 dq^2 one-sided) cancels. Chords with half-extent below
+    ``k2_fit.R_MIN_MM`` (the floor of the clip fraction, where it is not exact) are left out; clipped rows whose
+    chord half-extent is near that floor keep a residual of a few 1e-3, as the move there is comparable to it."""
     from test_expected_mode import _config, _geometry as _ex_geometry, _table
     from test_k2_forecast import _lines as _ex_lines
     from test_k2_fit import _smooth_pmap
@@ -350,30 +352,44 @@ def test_forward_exact_length_predicts_a_geometry_move():
     nodes, jobs = M.plan(p, d, geom, mg, NOM.margin_mm)
     pj, dj, tj = M._job_points(p, d, t0, nodes, jobs)
     idx = np.random.default_rng(0).permutation(len(pj))[:96]
-    theta = np.zeros(F.G)
-    theta[F.GI["EX.az"]] = 0.25
-    out, structure = [], {}                   # one row structure for both references, as in a fit
-    for ref in (F.Reference(), F.Reference(theta)):
-        fw = F.Forward(geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, ref, structure=structure)
-        out.append(fw.jobs(pj[idx], dj[idx], tj[idx], jobs["bar"][idx], along=jobs["along"][idx], chunk_steps=128,
-                           exact_length=True))
-    r0, r1 = out
-    k0, k1 = r0["job"] * 4 * geom.nbars + r0["channel"], r1["job"] * 4 * geom.nbars + r1["channel"]
-    common, i0, i1 = np.intersect1d(k0, k1, return_indices=True)
-    mod = K.body_of_bar(geom)[r0["channel"][i0] // 4]
-    dgeo = F.row_geometry(theta, mod)
-    f0, _ = F.clip_fraction(r0["w"][i0], r0["r"][i0], r0["hw"][i0])
-    f1, _ = F.clip_fraction(r0["w"][i0] + np.einsum("nk,nk->n", r0["aw"][i0], dgeo), r0["r"][i0], r0["hw"][i0])
-    ok = (f0 > 0.05) & (f1 > 0.05) & (r0["r"][i0] >= F.R_MIN_MM)
-    clip = r0["kq"][i0] * (np.log(f1) - np.log(f0))
-    w0, w1 = r0["w"][i0], r0["w"][i0] + np.einsum("nk,nk->n", r0["aw"][i0], dgeo)
-    a0, a1 = (F.chord_span(w, r0["r"][i0], r0["hw"][i0], r0["sd"][i0])[:2] for w in (w0, w1))
-    ds = np.stack([a1[0] - a0[0], a1[1] - a0[1]], 1)                 # the clipped ends slide along the chord
-    q_lin = r0["q"][i0] + np.einsum("nk,nk->n", r0["Dq"][i0][:, :F.NGR], dgeo) + clip + np.sum(r0["bq"][i0] * ds, 1)
-    t_lin = r0["t"][i0] + np.einsum("nk,nk->n", r0["Dt"][i0][:, :F.NGR], dgeo) + np.sum(r0["bt"][i0] * ds, 1)
-    assert np.sum(ok & (np.abs(clip) > 0.02)) >= 3                      # rows at a face are tested
-    assert np.max(np.abs(q_lin - r1["q"][i1])[ok]) < 3e-3
-    assert np.max(np.abs(t_lin - r1["t"][i1])[ok]) < 3e-2
+    structure = {}                            # one row structure for every reference, as in a fit
+
+    def run(theta):
+        fw = F.Forward(geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, pmap, NOM, F.Reference(theta), structure=structure)
+        return fw.jobs(pj[idx], dj[idx], tj[idx], jobs["bar"][idx], along=jobs["along"][idx], chunk_steps=128,
+                       exact_length=True)
+    r0 = run(np.zeros(F.G))
+    k0 = r0["job"] * 4 * geom.nbars + r0["channel"]
+    mod = K.body_of_bar(geom)[r0["channel"] // 4]
+    pred_q, pred_t, act_q, act_t, ok, clips = [], [], [], [], np.ones(len(k0), bool), []
+    for sgn in (1.0, -1.0):
+        theta = np.zeros(F.G)
+        theta[F.GI["EX.az"]] = 0.04 * sgn
+        r1 = run(theta)
+        pos = {k: i for i, k in enumerate(r1["job"] * 4 * geom.nbars + r1["channel"])}
+        have = np.array([k in pos for k in k0])
+        i1 = np.array([pos.get(k, 0) for k in k0])
+        dgeo = F.row_geometry(theta, mod)
+        w0 = r0["w"]
+        w1 = w0 + np.einsum("nk,nk->n", r0["aw"], dgeo)
+        f0, _ = F.clip_fraction(w0, r0["r"], r0["hw"])
+        f1, _ = F.clip_fraction(w1, r0["r"], r0["hw"])
+        ok &= have & (f0 > 0.05) & (f1 > 0.05) & (r0["r"] >= F.R_MIN_MM)
+        clip = r0["kq"] * (np.log(np.maximum(f1, 1e-300)) - np.log(f0))
+        a0, a1 = (F.chord_span(w, r0["r"], r0["hw"], r0["sd"])[:2] for w in (w0, w1))
+        ds = np.stack([a1[0] - a0[0], a1[1] - a0[1]], 1)               # the clipped ends slide along the chord
+        pred_q.append(np.einsum("nk,nk->n", r0["Dq"][:, :F.NGR], dgeo) + clip + np.sum(r0["bq"] * ds, 1))
+        pred_t.append(np.einsum("nk,nk->n", r0["Dt"][:, :F.NGR], dgeo) + np.sum(r0["bt"] * ds, 1))
+        act_q.append(np.where(have, r1["q"][i1], np.nan) - r0["q"])
+        act_t.append(np.where(have, r1["t"][i1], np.nan) - r0["t"])
+        clips.append(clip)
+    clipped = ok & ((np.abs(clips[0]) > 0.02) | (np.abs(clips[1]) > 0.02))
+    assert clipped.sum() >= 3                                          # rows at a face are tested
+    eq = np.abs(0.5 * (pred_q[0] - pred_q[1]) - 0.5 * (act_q[0] - act_q[1]))
+    et = np.abs(0.5 * (pred_t[0] - pred_t[1]) - 0.5 * (act_t[0] - act_t[1]))
+    assert np.max(eq[ok & ~clipped]) < 1.5e-3, np.max(eq[ok & ~clipped])
+    assert np.max(eq[clipped]) < 6e-3, np.max(eq[clipped])
+    assert np.max(et[ok]) < 3e-2, np.max(et[ok])
 
 
 def _prior_named(sigmas, default=0.3):

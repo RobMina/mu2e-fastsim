@@ -1186,13 +1186,18 @@ def _weakest(H, V, names, k=3, top=5):
 # ---------------------------------------------------------------------------------------------------------------------
 # Driver: re-linearised fit
 
+OUTER_HALVINGS = 12        # outer steps halved in one fit at most (a step is halved while the exact NLL rises)
+
+
 def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=None, t1_null=1, max_outer=6,
                      tol_sigma=0.05, max_iter=30, log=print, seed=True, evaluator=None, final_info=None):
     """Outer loop: ``make_problem(ref)`` -> :class:`Problem` at reference ``ref``; scoring; new reference; until no
     linearised parameter moves by more than ``tol_sigma`` of its error. Returns the scoring result of the last pass
     plus ``V`` (held directions), ``t1`` (report), ``n_outer``, ``converged``, ``shifts`` (largest |move| / sigma
     per pass) and ``shift_names`` (the parameter of each finite one), ``untested_linear`` (linearised parameters whose final variance is NaN or negative),
-    ``lost_information`` (parameters held during scoring because their information vanished). The held directions
+    ``lost_information`` (parameters held during scoring because their information vanished), ``halvings`` (outer
+    steps halved: a new reference whose exact NLL is above the last accepted reference's is moved half way back to it
+    and re-linearised, at most ``OUTER_HALVINGS`` in a fit). The held directions
     start as :func:`gauge_directions` (with the never-seen channels) and the T1 nulls. It stops, not
     converged, when no linearised parameter has an error or scoring met a non-finite information
     (``info_error``). ``evaluator(prob, layout, x, nom, dtype=, prior=, info=)`` (default :func:`evaluate`) and
@@ -1205,9 +1210,24 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     shifts, shift_names, lost = [], [], []
     res = None
     converged = False
-    for outer in range(1, max_outer + 1):
+    f_acc, x_acc, halvings = None, None, 0     # the last accepted reference, its exact NLL; steps halved in all
+    ntol = max(1e-6, 64 * float(np.finfo(np.dtype(dtype)).eps))
+    outer = 0
+    while outer < max_outer:
         ref = Reference.of(x)
         prob = make_problem(ref)
+        if V is not None:
+            # a weakly determined parameter in a nonlinear direction (a sector rotation of sigma 0.2 where the
+            # forward is linear to ~0.05) made the outer passes overshoot back and forth (period 2, the exact NLL
+            # alternating): a reference whose exact NLL is above the last accepted one's halves the step to it
+            f_ref = ev(prob, layout, x, nom, dtype=dtype, prior=prior, info=False)[0]
+            if not f_ref <= f_acc + ntol * max(1.0, abs(f_acc)) and halvings < OUTER_HALVINGS:
+                log(f"# outer {outer + 1}: exact NLL {f_ref:.6f} above the last reference's {f_acc:.6f}: half step")
+                x = x_acc + 0.5 * (x - x_acc)
+                halvings += 1
+                continue
+            f_acc, x_acc = f_ref, x.copy()
+        outer += 1
         if V is None:
             if seed:
                 x = seed_channels(prob.seed_view() if hasattr(prob, "seed_view") else prob, layout, x,
@@ -1219,6 +1239,7 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
             V0 = _orth(gauge, layout.n)
             nulls, t1 = t1_block(layout, H0, V0, t1_null, prob) if t1_null else ([], None)
             V = _orth(gauge + nulls, layout.n)
+            f_acc, x_acc = ev(prob, layout, x, nom, dtype=dtype, prior=prior, info=False)[0], x.copy()
         res = scoring(prob, layout, x, nom, V=V, dtype=dtype, prior=prior, max_iter=max_iter, log=log, evaluator=ev)
         lost += res["lost_information"]
         V = res["V"]                            # parameters whose information vanished stay held from here on
@@ -1259,7 +1280,7 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     vl = np.diag(res["cov"])[LINEAR]
     untested = [names[i] for i in np.arange(layout.n)[LINEAR][~np.isfinite(vl) | (vl < 0)]]
     return dict(res, V=V, W=W, negative_variance=neg, untested_linear=untested, lost_information=lost, t1=t1,
-                n_outer=outer, converged=converged, shifts=shifts, shift_names=shift_names,
+                n_outer=outer, converged=converged, shifts=shifts, shift_names=shift_names, halvings=halvings,
                 n_rows=int(len(getattr(prob, "rows", prob).q)),
                 ref={k: np.asarray(v).tolist() for k, v in asdict(ref).items()})
 
