@@ -19,6 +19,8 @@ def dump(path, order, clusters):
         for name, ids, cols in [('events', keys, dict(ndigi=counts * 4, npulse=counts * 5, ncluster=counts)),
                                 ('clusters', c, dict(sectortype=np.ones(len(c), np.int32)))]:
             f.mktree('crvdump/' + name, {k: 'int32' for k in ['run', 'subrun', 'event', *cols]})
+            if len(ids) == 0:
+                continue    # an empty tree (a file without clusters)
             f['crvdump/' + name].extend(dict(run=np.full(len(ids), 1400, np.int32), subrun=np.ones(len(ids), np.int32),
                                              event=ids, **cols))
 
@@ -105,3 +107,13 @@ def test_duplicate_events_across_files_rejected(tmp_path):
         dump(tmp_path / f'b.{part}.root', [1, 2], [1])
     with pytest.raises(ValueError, match='duplicate events'):
         run(str(tmp_path / 'a.*.root'), str(tmp_path / 'b.*.root'), str(tmp_path / 'out.json'))
+
+
+def test_glob_file_without_clusters_is_zero_filled(tmp_path):
+    dump(tmp_path / 'a.0.root', [1, 2], [1, 2])
+    dump(tmp_path / 'b.0.root', [1, 2], [1, 2])
+    dump(tmp_path / 'a.1.root', [3, 4], [])          # no clusters, so no clusters_sector_1 column in this file
+    dump(tmp_path / 'b.1.root', [3, 4], [])
+    run(str(tmp_path / 'a.*.root'), str(tmp_path / 'b.*.root'), str(tmp_path / 'out.json'))
+    m = json.loads((tmp_path / 'out.json').read_text())['metrics']['clusters_sector_1']
+    assert m['events'] == 4 and m['total_ref'] == m['total_cand'] == 2

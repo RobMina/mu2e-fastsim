@@ -47,8 +47,8 @@ MUON_PDG = 13
 
 
 def expand(spec):
-    """Sorted files of a path or glob pattern (a literal path is kept as is)."""
-    files = sorted(glob.glob(spec)) if any(c in spec for c in '*?[') else [spec]
+    """Sorted files of a path or glob pattern (an existing path is kept as is, even with glob characters)."""
+    files = [spec] if Path(spec).exists() or not any(c in spec for c in '*?[') else sorted(glob.glob(spec))
     if not files:
         raise FileNotFoundError(spec)
     return files
@@ -83,6 +83,8 @@ def gen_muon_mask(keys, gen):
 
 
 def read_many(spec):
+    """read() of one file, or of the files of a glob concatenated and re-sorted; the event inventory is then
+    {files: [per-file inventories], rows, unique_events}."""
     parts = [read(p) for p in expand(spec)]
     if len(parts) == 1:
         return parts[0]
