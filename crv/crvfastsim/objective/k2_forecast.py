@@ -331,10 +331,18 @@ class ChordForward:
     ``boundary``: ``expected_arrivals``' boundary mode. True (default): the sampled chain's substep sum, a step function
     of the chord ends where a face or hole crosses a substep centre, with the continuous model's derivative.
     "fractional": each substep counts the fraction of its interval inside the source region, so the value is continuous
-    in the chord ends and its derivative is the same (scint-fibre-fastsim #39); the K2 fit's forward uses it."""
+    in the chord ends and its derivative is the same (scint-fibre-fastsim #39); the K2 fit's forward uses it.
+
+    ``table_tangents`` (default None: the forward above, unchanged): ``(names, {table name: [M tangents]})``, M extra
+    broadcast tangents that move the lookup-table arrays, each a pytree shaped like ``ExpectedTable.arrays`` of that
+    table (e.g. ``k4_optical.forward_tangents``: the optical-model parameters). Tangent i adds
+    ``eps[N_LOCAL + 2 + i] x tangent`` to the arrays every row of that table reads (tables without tangents stay put),
+    so ``jac`` gains M columns after the two response tangents. A tangent's leaf may be None (zero). Only the non-zero
+    leaves are kept (a tangent of one source leaves the others' arrays zero), on the device once, and passed to the
+    compiled forward as arguments (not traced in as constants)."""
 
     def __init__(self, geom, cfg, scfg, tables, pmap, dtype="float64", grid_ns=128, n_classes=32, chunk=1 << 12,
-                 sb=None, pad=True, boundary=True):
+                 sb=None, pad=True, boundary=True, table_tangents=None):
         from scintfibrefastsim.backends import sipm_expected_jax as SE
         from ..response import expected as EXP
         self.geom, self.cfg, self.scfg, self.tables = geom, cfg, scfg, tables
@@ -352,6 +360,28 @@ class ChordForward:
         self._prop = {}         # table key -> propagation (for keys a padded chunk carries without rows)
         self.n_compiles = 0     # forwards built (one per chunk signature)
         self.n_traces = 0       # jit traces: every new input shape of a built forward traces and compiles again
+        self.tangent_names, tangents = ((), {}) if table_tangents is None else (tuple(table_tangents[0]),
+                                                                                dict(table_tangents[1]))
+        M = len(self.tangent_names)
+        for tname, tl in tangents.items():
+            if len(tl) != M:
+                raise ValueError(f"table {tname}: {len(tl)} tangents for {M} names")
+        # per table: ((tangent i, leaf j), ...) of the non-zero leaves and those leaves on the device; a tangent's leaf
+        # may be None (zero), and leaf j counts None leaves, as in the table's own ExpectedTable.arrays
+        self._tan_idx, self._tan_dev = {}, {}
+        import jax
+        import jax.numpy as jnp
+        for tname, tl in tangents.items():
+            idx, leaves = [], []
+            for i, t in enumerate(tl):
+                for j, leaf in enumerate(jax.tree_util.tree_leaves(t, is_leaf=lambda x: x is None)):
+                    if leaf is None:
+                        continue
+                    a = np.asarray(leaf)
+                    if np.any(a):
+                        idx.append((i, j))
+                        leaves.append(jnp.asarray(a, self.dtype))
+            self._tan_idx[tname], self._tan_dev[tname] = tuple(idx), tuple(leaves)
 
     def adopt(self, ca):
         """Register the tables of a chunk structure (from chunk_arrays, possibly of another forward on the same
@@ -395,7 +425,9 @@ class ChordForward:
 
     def _fn(self, keys, propagation, n_slots, sbs, rows=None):
         import jax
-        sig = (keys, n_slots, sbs, rows)
+        # the tangent names are fixed per forward; keyed anyway so a compiled forward never serves another jac width.
+        # Chunk structures (chunk_arrays, adopt) do not depend on the tangents and may be shared across forwards.
+        sig = (keys, n_slots, sbs, rows, self.tangent_names)
         if sig in self._fns:
             self._fns[sig] = self._fns.pop(sig)
             return self._fns[sig]
@@ -410,8 +442,24 @@ class ChordForward:
         edges = jnp.asarray(np.arange(self.grid_ns + 1, dtype=np.float64), dt)
         dedx = float(dedx_polystyrene(self.cfg_p_mu))
         ets = {k: self._ets[k] for k in keys}
+        M = len(self.tangent_names)
+        tabs = tuple(sorted({propagation[k][0] for k in keys} & set(self._tan_idx)))
 
-        def f(eps, local, fixed, t_ref, slot_chan):
+        def moved(k, eps, targs):
+            """The arrays of key k moved along the table tangents (None: the table's own arrays). ``targs``: per
+            table the non-zero tangent leaves (``_tan_dev``), arguments of the compiled forward."""
+            tname = propagation[k][0]
+            if tname not in tabs:
+                return None
+            e = eps[N_LOCAL + 2:]
+            leaves, tree = jax.tree_util.tree_flatten(ets[k].arrays, is_leaf=lambda x: x is None)
+            acc = list(leaves)
+            for (i, j), t in zip(self._tan_idx[tname], targs[tname]):
+                acc[j] = acc[j] + e[i] * t
+            return jax.tree_util.tree_unflatten(tree, [a if b is None else a.astype(b.dtype)
+                                                       for a, b in zip(acc, leaves)])
+
+        def f(eps, local, fixed, t_ref, slot_chan, targs):
             from ..response.expected import ExpectedParams
             p = ExpectedParams(*base)
             loc = local + jnp.concatenate([eps[:N_LOCAL]])[None, :]
@@ -445,7 +493,7 @@ class ChordForward:
                 # #32), the derivative of the continuous model behind the substep sum
                 o = EJ.expected_arrivals(ets[k], rows, S, t_ref=t_ref, grid=(t_ref, edges),
                                          interpolation="linear", chunk=self.chunk, SB=sbs[keys.index(k)],
-                                         hist_sources=("scint",), boundary=self.boundary)
+                                         hist_sources=("scint",), boundary=self.boundary, arrays=moved(k, eps, targs))
                 counts, tsum, hist = counts + o["counts"], tsum + o["tsum"], hist + o["hist"]
                 scint = scint + o["source_counts"][0]
             h = hist * jnp.where(scint > 0, counts / jnp.where(scint > 0, scint, 1.0), 0.0)[:, None]
@@ -457,12 +505,12 @@ class ChordForward:
             tm = jnp.where(counts > 0, tsum / jnp.where(counts > 0, counts, 1.0), 0.0)
             return jnp.stack([jnp.log(jnp.maximum(pe, jnp.finfo(dt).tiny)), tm], 1)
 
-        def value_and_jac(local, fixed, t_ref, slot_chan):
+        def value_and_jac(local, fixed, t_ref, slot_chan, targs):
             self.n_traces += 1                      # runs only while tracing
-            eps = jnp.zeros(N_LOCAL + 2, dt)
+            eps = jnp.zeros(N_LOCAL + 2 + M, dt)
             with jax.default_matmul_precision("highest"):
-                val = f(eps, local, fixed, t_ref, slot_chan)
-                jac = jax.jacfwd(f)(eps, local, fixed, t_ref, slot_chan)     # [S, 2, 11]
+                val = f(eps, local, fixed, t_ref, slot_chan, targs)
+                jac = jax.jacfwd(f)(eps, local, fixed, t_ref, slot_chan, targs)     # [S, 2, 11 (+ M)]
             return val, jac
 
         fn = jax.jit(value_and_jac)
@@ -508,7 +556,8 @@ class ChordForward:
     cfg_p_mu = 1000.0
 
     def evaluate(self, ca, local, group=None):
-        """(values [S, 2]: log E[PE], mean time relative to t_ref; jac [S, 2, N_LOCAL + 2]) for chunk structure ``ca``
+        """(values [S, 2]: log E[PE], mean time relative to t_ref; jac [S, 2, N_LOCAL + 2 (+ M table tangents)]) for
+        chunk structure ``ca``
         and chord inputs ``local`` [n_crossing_steps, N_LOCAL] (NumPy float64). ``group`` (with ``pad``): pad the chunk
         to the group's shape (class docstring); the results are those of the real slots either way."""
         import jax.numpy as jnp
@@ -525,8 +574,10 @@ class ChordForward:
                                      for k in keys)
         fn = self._fn(keys, ca["propagation"], len(ca["slots"]), sbs, tuple(len(ca["fixed"][k]["nsub"]) for k in keys))
         fixed = {k: {c: jnp.asarray(v) for c, v in ca["fixed"][k].items()} for k in keys}
+        tabs = {ca["propagation"][k][0] for k in keys} & set(self._tan_dev) if self.tangent_names else set()
+        targs = {t: self._tan_dev[t] for t in sorted(tabs)}
         val, jac = fn(jnp.asarray(local, self.dtype), fixed, jnp.asarray(ca["t_ref"], self.dtype),
-                      jnp.asarray(ca["slots"][:, 1]))
+                      jnp.asarray(ca["slots"][:, 1]), targs)
         val = np.array(val, np.float64)[:n_real]   # a writable copy (np.asarray of a device array is read-only)
         val[:, 1] += ca["t_ref"][:n_real]
         return val, np.asarray(jac, np.float64)[:n_real]
@@ -1125,7 +1176,7 @@ def smear_functions(p, d, t0, geom, centre_s, beta, fwd, p_mu, dedx, chunk_steps
 
 def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, dtype="float64",
                    chunk_steps=1024, alignment_theta=None, sector_filter=TOP_SECTORS, smear=None, pad=True,
-                   feb_map=None, present=None, log=print):
+                   feb_map=None, present=None, table_tangents=None, log=print):
     """Cosmic information of a set of lines: dict with the dense global block ``H_gg``, the channel-block couplings
     ``H_gb`` [n_ch, P, 3] and ``H_bb`` [n_ch, 3, 3] for the channel's (e, o, B_bd) (B_bd couples only with cosmic bias
     offsets, through the overvoltage terms), the channel list, the cross-channel ``H_cc`` (smearing), the
@@ -1144,11 +1195,17 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
     chunk of a sector to one shape (``ChordForward``), one compile per sector; off, each new chunk shape compiles.
     ``feb_map`` (roc, feb) per channel (the CRVOrdinal map, :func:`feb_of_channel`); None = the synthetic
     approximation. With ``present`` (the sensor mask) a map that leaves a top-sector SiPM without a FEB is refused
-    before the forward (:func:`check_feb_labels`); without it, the first chunk with such a row raises."""
+    before the forward (:func:`check_feb_labels`); without it, the first chunk with such a row raises.
+
+    ``table_tangents`` (``ChordForward``): their names become global parameters (one column each, every sector),
+    after the parameters of :func:`global_names`; not yet with ``smear``."""
     import jax
     import jax.numpy as jnp
     from hepsimlib.likelihood.censored import CrossingPrediction, Selection, censored_information
     from ..response.photons import particle_props, table_propagation
+    if smear is not None and table_tangents is not None:
+        raise NotImplementedError("table tangents with track-position smearing: the smeared row maps carry the "
+                                  "chord and response tangents only")
     if smear is not None and nom.cosmic_bias_offsets:
         raise NotImplementedError("track-position smearing with cosmic bias offsets: the per-line offset profile would "
                                   "couple the channels' B_bd, which the per-channel scan block does not hold")
@@ -1165,6 +1222,10 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
     febs = np.unique(feb_all[(4 * np.flatnonzero(top)[:, None] + np.arange(4)).ravel()])  # same for every shard
     febs = febs[febs >= 0]                       # absent SiPMs have no map entry
     gnames = global_names(febs)
+    tnames = [] if table_tangents is None else list(table_tangents[0])
+    if set(tnames) & set(gnames) or len(set(tnames)) != len(tnames):
+        raise ValueError("table tangent names must be unique and differ from the global parameter names")
+    gnames = gnames + tnames
     P = len(gnames)
     gi = {n: i for i, n in enumerate(gnames)}
     centres = sector_centres(geom)
@@ -1174,7 +1235,7 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
     beta = nom.p_mu / np.hypot(nom.p_mu, mass)
     from ..design.optics import dedx_polystyrene
     dedx = float(dedx_polystyrene(nom.p_mu))
-    fwd = ChordForward(geom, cfg, scfg, tables, pmap, dtype=dtype, pad=pad)
+    fwd = ChordForward(geom, cfg, scfg, tables, pmap, dtype=dtype, pad=pad, table_tangents=table_tangents)
     fwd.cfg_p_mu = nom.p_mu
     l2w_all = geom.local_to_world
 
@@ -1210,8 +1271,8 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
             Hbb[c] += bb[m].sum(0)
 
     def accumulate(s, ch, q, tm, Dq, Dt, refl, w):
-        """Fisher rows of one block of exact chords: (q, t) per row and their derivatives Dq, Dt [n, N_GEO + 2]
-        (geometry, then log attenuation and log speed of the row's module)."""
+        """Fisher rows of one block of exact chords: (q, t) per row and their derivatives Dq, Dt [n, N_GEO + 2 + M]
+        (geometry, then log attenuation and log speed of the row's module, then the M table tangents)."""
         nonlocal n_rows
         if feb_map is not None and np.any(feb_all[ch[w > 0]] < 0):
             raise ValueError(f"channel {ch[(w > 0) & (feb_all[ch] < 0)][0]} has rows but no FEB in the channel map")
@@ -1252,6 +1313,11 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
                     cr = gi[f"{TOP_MODULES[mi]}.log_reflector"]
                     Jg[msk, 0, cr] = d_m[0][msk] * refl[msk]
                     Jg[msk, 2, cr] = d_m[1][msk] * refl[msk]
+            for i_, tn_ in enumerate(tnames):
+                cc = gi[tn_]
+                Jg[:, 0, cc] = d_m[0] * Dq[:, G + 2 + i_]
+                Jg[:, 2, cc] = d_m[1] * Dq[:, G + 2 + i_]
+                Jg[:, 1, cc] = Dt[:, G + 2 + i_]
             Jg[:, 0, gi["log_sigma_log_pe"]] = d_ls0[0]
             Jg[:, 2, gi["log_sigma_log_pe"]] = d_ls0[1]
             Jg[:, 0, gi["excess_noise"]] = d_ex[0]
@@ -1390,8 +1456,8 @@ def cosmic_partial(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm,
             # geometry Jacobian of (q, t): chain the chord-input derivatives
             dq_geo = np.einsum("sk,skg->sg", jac[:, 0, :N_LOCAL], Jloc[slot_step])
             dt_geo = np.einsum("sk,skg->sg", jac[:, 1, :N_LOCAL], Jloc[slot_step])
-            Dq = np.concatenate([dq_geo, jac[:, 0, N_LOCAL:N_LOCAL + 2]], 1)
-            Dt = np.concatenate([dt_geo, jac[:, 1, N_LOCAL:N_LOCAL + 2]], 1)
+            Dq = np.concatenate([dq_geo, jac[:, 0, N_LOCAL:]], 1)      # + the response and table tangents
+            Dt = np.concatenate([dt_geo, jac[:, 1, N_LOCAL:]], 1)
             refl = np.zeros(len(ch))
             if s == "T1":
                 bb = ch // 4
@@ -1866,6 +1932,20 @@ def alignment_block(cov, tmplfit_names=None):
 # ---------------------------------------------------------------------------------------------------------------------
 # CLI
 
+def load_partial(path):
+    """A partial written by the ``partial`` command (NPZ) as the dict ``cosmic_partial`` returns."""
+    with np.load(path, allow_pickle=False) as z:
+        return dict(names=[str(x) for x in z["names"]], febs=z["febs"].tolist(), H_gg=z["H_gg"],
+                    channels=z["channels"], H_gb=z["H_gb"], H_bb=z["H_bb"], n_rows=int(z["n_rows"]),
+                    n_crossings=int(z["n_crossings"]), n_lines=int(z["n_lines"]),
+                    crossings_per_sector=json.loads(str(z["crossings_per_sector"])),
+                    feb_of_channel=z["feb_of_channel"], sector_of_channel=z["sector_of_channel"],
+                    smear=json.loads(str(z["smear"])) if "smear" in z.files else None,
+                    n_chords=int(z["n_chords"]) if "n_chords" in z.files else int(z["n_crossings"]),
+                    cc_channels=z["cc_channels"] if "cc_channels" in z.files else np.zeros((0, 2), np.int64),
+                    H_cc=z["H_cc"] if "H_cc" in z.files else np.zeros((0, 2, 2)))
+
+
 def _setup(args):
     import jax
     jax.config.update("jax_enable_x64", args.dtype == "float64")
@@ -1916,6 +1996,10 @@ def main(argv=None):
     a.add_argument("--mix-draws", type=int, default=32, help="Monte Carlo outcomes per strip group (mixture)")
     a.add_argument("--mix-seed", type=int, default=0)
     a.add_argument("--no-pad", action="store_true", help="compile each chunk shape (default: one shape per sector)")
+    a.add_argument("--table-tangents", default=None,
+                   help="directory of K4 step-A optical table tangents (k4_optical): adds the optical parameters, "
+                        "two independent halves each, as global columns (not with --position-sigma-mm)")
+    a.add_argument("--tangent-keys", default=None, help="comma list of optical parameters (default: all)")
     a.add_argument("--conditions", default=None,
                    help="conditions CSV (crv_conditions, built with --ordinal) whose roc/feb columns label the FEBs; "
                         "default: the synthetic approximation")
@@ -1955,9 +2039,16 @@ def main(argv=None):
             with open(geometry.find_counters(args.counters)) as stream:
                 present = readout.sensor_mask(geom, geometry.parse_simpleconfig(stream.read()))
             check_feb_labels(feb_of_channel(geom, *feb_map), present, geom)
+        tt = None
+        if args.table_tangents:
+            if smear is not None:
+                ap.error("--table-tangents does not take --position-sigma-mm yet")
+            from . import k4_optical
+            tt = k4_optical.forward_tangents(tables, args.table_tangents, args.dtype,
+                                             keys=args.tangent_keys.split(",") if args.tangent_keys else None)
         pt = cosmic_partial(lines, geom, chain.response, chain.sipm, tables, pmap, nom,
                             detector_z0_mm=args.detector_z0_mm, dtype=args.dtype, chunk_steps=args.chunk_steps,
-                            smear=smear, pad=not args.no_pad, feb_map=feb_map)
+                            smear=smear, pad=not args.no_pad, feb_map=feb_map, table_tangents=tt)
         np.savez(args.out, names=np.array(pt["names"]), febs=np.array(pt["febs"]), H_gg=pt["H_gg"],
                  channels=pt["channels"], H_gb=pt["H_gb"], H_bb=pt["H_bb"], n_rows=pt["n_rows"],
                  n_crossings=pt["n_crossings"], n_lines=pt["n_lines"],
@@ -1968,18 +2059,7 @@ def main(argv=None):
     import jax
     jax.config.update("jax_enable_x64", True)
     nom = _nominal(args)
-    parts = []
-    for f in args.partials:
-        with np.load(f, allow_pickle=False) as z:
-            parts.append(dict(names=[str(x) for x in z["names"]], febs=z["febs"].tolist(), H_gg=z["H_gg"],
-                              channels=z["channels"], H_gb=z["H_gb"], H_bb=z["H_bb"], n_rows=int(z["n_rows"]),
-                              n_crossings=int(z["n_crossings"]), n_lines=int(z["n_lines"]),
-                              crossings_per_sector=json.loads(str(z["crossings_per_sector"])),
-                              feb_of_channel=z["feb_of_channel"], sector_of_channel=z["sector_of_channel"],
-                              smear=json.loads(str(z["smear"])) if "smear" in z.files else None,
-                              n_chords=int(z["n_chords"]) if "n_chords" in z.files else int(z["n_crossings"]),
-                              cc_channels=z["cc_channels"] if "cc_channels" in z.files else np.zeros((0, 2), np.int64),
-                              H_cc=z["H_cc"] if "H_cc" in z.files else np.zeros((0, 2, 2))))
+    parts = [load_partial(f) for f in args.partials]
     if args.scale_to_lines:
         parts = scale_partials(parts, args.scale_to_lines)
     align = None
