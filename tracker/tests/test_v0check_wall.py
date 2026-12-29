@@ -2,6 +2,7 @@
 primary-muon point there fails, and any point beyond the wall's outer radius or the half length fails. Synthetic
 distances in float32 and float64; the radii are the extracted straw's (inner 2.5085 mm, wall + 15 um)."""
 import numpy as np
+import pandas as pd
 import pytest
 
 from trkfastsim.validation import v0check as V
@@ -61,3 +62,18 @@ def test_float32_and_float64_agree():
     for k in ("ok", "wall_band_steps", "wall_band_primary_muon_steps", "beyond_wall_steps"):
         assert a[k] == b[k]
     assert a["r_max_mm"] == pytest.approx(b["r_max_mm"], abs=1e-6)
+
+
+def test_strict_mask_primary_muons_and_unmatched_steps():
+    # the left merge of steps with particles: NaN pdg / ismcprim where the particle row is missing
+    s = pd.DataFrame({"pdg": [13.0, -13.0, 11.0, 13.0, np.nan], "ismcprim": [1.0, 1.0, 0.0, 0.0, np.nan]})
+    strict, unmatched = V.strict_mask(s)
+    assert strict.tolist() == [True, True, False, False, True]
+    assert unmatched.tolist() == [False, False, False, False, True]
+
+
+def test_unmatched_step_in_wall_band_fails(dt):
+    s = pd.DataFrame({"pdg": [11.0, np.nan], "ismcprim": [0.0, np.nan]})
+    strict, _ = V.strict_mask(s)
+    assert check([WALL, 1.0], [0.0, 0.0], strict, dt)["ok"]          # the secondary in the wall passes
+    assert not check([1.0, WALL], [0.0, 0.0], strict, dt)["ok"]      # the unmatched step there fails
