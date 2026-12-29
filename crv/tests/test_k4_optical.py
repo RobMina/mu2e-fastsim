@@ -73,9 +73,11 @@ def test_table_tangents_follow_the_step_a_arrays(tmp_path, dtype):
             md = np.sum(0.5 * (de[1:] + de[:-1]) * np.diff(F, axis=1), axis=1)
             exp1 = dp * md + prob * s * raw[src]["dmd_B"][:, i]
             np.testing.assert_allclose(y[:, 1], exp1, rtol=10 * tol, atol=10 * tol * max(1e-12, np.abs(exp1).max()))
-            assert not np.any(np.asarray(t["timed"][src]["cdf"]))             # no delay-shape tangent for Cerenkov
+            assert t["timed"][src]["cdf"] is None                            # no delay-shape tangent for Cerenkov
         if s == 0:                                                           # theta0 = 0: no relative tangent
-            assert all(not np.any(np.asarray(x)) for x in jax.tree_util.tree_leaves(t))
+            assert jax.tree_util.tree_leaves(t) == []                        # every leaf None (zero)
+        else:
+            assert all(v is None for v in t["edges"].values()) and t["timed"]["scint"]["delay_edges"] is None
     names, per = K4.forward_tangents({"3200_0": L, "other": L}, tmp_path, dtype, keys=("tau_y11", "y11_scale"))
     assert names == ["opt.A.tau_y11", "opt.A.y11_scale", "opt.B.tau_y11", "opt.B.y11_scale"]
     assert list(per) == ["3200_0"] and len(per["3200_0"]) == 4

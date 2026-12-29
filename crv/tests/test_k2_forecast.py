@@ -236,6 +236,12 @@ def test_table_tangents(setup, chunk, dtype):
     np.testing.assert_allclose(vt, v0, rtol=tol, atol=tol)
     np.testing.assert_allclose(jt[:, :, :K.N_LOCAL + 2], j0, rtol=tol, atol=tol * np.abs(j0).max())
     assert np.all(np.isfinite(jt)) and np.abs(jt[:, 0, K.N_LOCAL + 2]).max() > 0
+    # tangents with their zero leaves as None (as k4_optical.table_tangents gives them): the same forward
+    sparse = [jax.tree_util.tree_map(lambda a: a if np.any(np.asarray(a)) else None, t) for t in tans]
+    assert any(v is None for v in jax.tree_util.tree_leaves(sparse[0], is_leaf=lambda x: x is None))
+    vs, js = run(tt=(("a", "b", "c"), {"synth": sparse}))
+    np.testing.assert_allclose(vs, vt, rtol=tol, atol=tol)
+    np.testing.assert_allclose(js, jt, rtol=tol, atol=tol * np.abs(jt).max())
     # the K2 fit's boundary mode: the tangents leave its values and first columns alike
     vf, jf = run(boundary="fractional")
     vft, jft = run(tt=(("a", "b", "c"), {"synth": tans}), boundary="fractional")

@@ -337,7 +337,9 @@ class ChordForward:
     broadcast tangents that move the lookup-table arrays, each a pytree shaped like ``ExpectedTable.arrays`` of that
     table (e.g. ``k4_optical.forward_tangents``: the optical-model parameters). Tangent i adds
     ``eps[N_LOCAL + 2 + i] x tangent`` to the arrays every row of that table reads (tables without tangents stay put),
-    so ``jac`` gains M columns after the two response tangents."""
+    so ``jac`` gains M columns after the two response tangents. A tangent's leaf may be None (zero). Only the non-zero
+    leaves are kept (a tangent of one source leaves the others' arrays zero), on the device once, and passed to the
+    compiled forward as arguments (not traced in as constants)."""
 
     def __init__(self, geom, cfg, scfg, tables, pmap, dtype="float64", grid_ns=128, n_classes=32, chunk=1 << 12,
                  sb=None, pad=True, boundary=True, table_tangents=None):
@@ -358,12 +360,28 @@ class ChordForward:
         self._prop = {}         # table key -> propagation (for keys a padded chunk carries without rows)
         self.n_compiles = 0     # forwards built (one per chunk signature)
         self.n_traces = 0       # jit traces: every new input shape of a built forward traces and compiles again
-        self.tangent_names, self.tangents = ((), {}) if table_tangents is None else (tuple(table_tangents[0]),
-                                                                                     dict(table_tangents[1]))
+        self.tangent_names, tangents = ((), {}) if table_tangents is None else (tuple(table_tangents[0]),
+                                                                                dict(table_tangents[1]))
         M = len(self.tangent_names)
-        for tname, tl in self.tangents.items():
+        for tname, tl in tangents.items():
             if len(tl) != M:
                 raise ValueError(f"table {tname}: {len(tl)} tangents for {M} names")
+        # per table: ((tangent i, leaf j), ...) of the non-zero leaves and those leaves on the device; a tangent's leaf
+        # may be None (zero), and leaf j counts None leaves, as in the table's own ExpectedTable.arrays
+        self._tan_idx, self._tan_dev = {}, {}
+        import jax
+        import jax.numpy as jnp
+        for tname, tl in tangents.items():
+            idx, leaves = [], []
+            for i, t in enumerate(tl):
+                for j, leaf in enumerate(jax.tree_util.tree_leaves(t, is_leaf=lambda x: x is None)):
+                    if leaf is None:
+                        continue
+                    a = np.asarray(leaf)
+                    if np.any(a):
+                        idx.append((i, j))
+                        leaves.append(jnp.asarray(a, self.dtype))
+            self._tan_idx[tname], self._tan_dev[tname] = tuple(idx), tuple(leaves)
 
     def adopt(self, ca):
         """Register the tables of a chunk structure (from chunk_arrays, possibly of another forward on the same
@@ -425,18 +443,23 @@ class ChordForward:
         dedx = float(dedx_polystyrene(self.cfg_p_mu))
         ets = {k: self._ets[k] for k in keys}
         M = len(self.tangent_names)
-        tans = {k: self.tangents.get(propagation[k][0]) for k in keys} if M else {}
+        tabs = tuple(sorted({propagation[k][0] for k in keys} & set(self._tan_idx)))
 
-        def moved(k, eps):
-            """The arrays of key k moved along the table tangents (None: the table's own arrays)."""
-            t = tans.get(k)
-            if t is None:
+        def moved(k, eps, targs):
+            """The arrays of key k moved along the table tangents (None: the table's own arrays). ``targs``: per
+            table the non-zero tangent leaves (``_tan_dev``), arguments of the compiled forward."""
+            tname = propagation[k][0]
+            if tname not in tabs:
                 return None
             e = eps[N_LOCAL + 2:]
-            return jax.tree_util.tree_map(lambda a, *ts: (a + sum(e[i] * ts[i] for i in range(M))).astype(a.dtype),
-                                          ets[k].arrays, *t)
+            leaves, tree = jax.tree_util.tree_flatten(ets[k].arrays, is_leaf=lambda x: x is None)
+            acc = list(leaves)
+            for (i, j), t in zip(self._tan_idx[tname], targs[tname]):
+                acc[j] = acc[j] + e[i] * t
+            return jax.tree_util.tree_unflatten(tree, [a if b is None else a.astype(b.dtype)
+                                                       for a, b in zip(acc, leaves)])
 
-        def f(eps, local, fixed, t_ref, slot_chan):
+        def f(eps, local, fixed, t_ref, slot_chan, targs):
             from ..response.expected import ExpectedParams
             p = ExpectedParams(*base)
             loc = local + jnp.concatenate([eps[:N_LOCAL]])[None, :]
@@ -470,7 +493,7 @@ class ChordForward:
                 # #32), the derivative of the continuous model behind the substep sum
                 o = EJ.expected_arrivals(ets[k], rows, S, t_ref=t_ref, grid=(t_ref, edges),
                                          interpolation="linear", chunk=self.chunk, SB=sbs[keys.index(k)],
-                                         hist_sources=("scint",), boundary=self.boundary, arrays=moved(k, eps))
+                                         hist_sources=("scint",), boundary=self.boundary, arrays=moved(k, eps, targs))
                 counts, tsum, hist = counts + o["counts"], tsum + o["tsum"], hist + o["hist"]
                 scint = scint + o["source_counts"][0]
             h = hist * jnp.where(scint > 0, counts / jnp.where(scint > 0, scint, 1.0), 0.0)[:, None]
@@ -482,12 +505,12 @@ class ChordForward:
             tm = jnp.where(counts > 0, tsum / jnp.where(counts > 0, counts, 1.0), 0.0)
             return jnp.stack([jnp.log(jnp.maximum(pe, jnp.finfo(dt).tiny)), tm], 1)
 
-        def value_and_jac(local, fixed, t_ref, slot_chan):
+        def value_and_jac(local, fixed, t_ref, slot_chan, targs):
             self.n_traces += 1                      # runs only while tracing
             eps = jnp.zeros(N_LOCAL + 2 + M, dt)
             with jax.default_matmul_precision("highest"):
-                val = f(eps, local, fixed, t_ref, slot_chan)
-                jac = jax.jacfwd(f)(eps, local, fixed, t_ref, slot_chan)     # [S, 2, 11]
+                val = f(eps, local, fixed, t_ref, slot_chan, targs)
+                jac = jax.jacfwd(f)(eps, local, fixed, t_ref, slot_chan, targs)     # [S, 2, 11 (+ M)]
             return val, jac
 
         fn = jax.jit(value_and_jac)
@@ -551,8 +574,10 @@ class ChordForward:
                                      for k in keys)
         fn = self._fn(keys, ca["propagation"], len(ca["slots"]), sbs, tuple(len(ca["fixed"][k]["nsub"]) for k in keys))
         fixed = {k: {c: jnp.asarray(v) for c, v in ca["fixed"][k].items()} for k in keys}
+        tabs = {ca["propagation"][k][0] for k in keys} & set(self._tan_dev) if self.tangent_names else set()
+        targs = {t: self._tan_dev[t] for t in sorted(tabs)}
         val, jac = fn(jnp.asarray(local, self.dtype), fixed, jnp.asarray(ca["t_ref"], self.dtype),
-                      jnp.asarray(ca["slots"][:, 1]))
+                      jnp.asarray(ca["slots"][:, 1]), targs)
         val = np.array(val, np.float64)[:n_real]   # a writable copy (np.asarray of a device array is read-only)
         val[:, 1] += ca["t_ref"][:n_real]
         return val, np.asarray(jac, np.float64)[:n_real]

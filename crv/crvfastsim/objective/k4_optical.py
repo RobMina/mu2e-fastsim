@@ -87,9 +87,10 @@ def names(keys, halves=HALVES):
 
 def table_tangents(et, tg, half, relative=True):
     """Tangents of ``et.arrays`` (one per key of ``tg``, in key order) from the step-A tangents ``tg`` of the counter
-    whose table ``et`` holds (:func:`load`), half ``half``. Checks the bin counts."""
+    whose table ``et`` holds (:func:`load`), half ``half``. Checks the bin counts. Each tangent is a pytree shaped like
+    ``et.arrays`` with host arrays and None for the leaves it leaves at zero (``ChordForward`` keeps only the others),
+    so only one dense tangent exists at a time."""
     import jax
-    import jax.numpy as jnp
     keys = tg["keys"]
     out = []
     for i, k in enumerate(keys):
@@ -107,9 +108,10 @@ def table_tangents(et, tg, half, relative=True):
                 tan = et.tangent(src, dlog)
                 prob = np.asarray(et.timed[src]._yield, np.float64)[:, 0]
                 y = tan["mean"][src]["yield_"]
-                tan["mean"][src]["yield_"] = y.at[:, 1].add(jnp.asarray(prob * s * t[f"dmd_{half}"][:, i], y.dtype))
-            tot = tan if tot is None else jax.tree_util.tree_map(jnp.add, tot, tan)
-        out.append(tot)
+                tan["mean"][src]["yield_"] = y.at[:, 1].add(np.asarray(prob * s * t[f"dmd_{half}"][:, i], y.dtype))
+            tan = jax.tree_util.tree_map(np.asarray, tan)
+            tot = tan if tot is None else jax.tree_util.tree_map(np.add, tot, tan)
+        out.append(jax.tree_util.tree_map(lambda a: a if np.any(a) else None, tot))
     return out
 
 
