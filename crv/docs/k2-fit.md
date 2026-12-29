@@ -146,7 +146,8 @@ Tests: `crv/tests/test_k2_marginal.py`:
 - the σ → 0 limit equals the exact-chord likelihood;
 - the plan follows the reference's faces;
 - the real forward's exact-length rows predict a sector translation at the faces;
-- closure with a fake job forward in float32 and float64, the geometry held;
+- closure with a fake job forward in float32 and float64 (one test each), the geometry held; the float32 likelihood,
+  gradient and Louis information against float64;
 - geometry moves of several strip widths keep the NLL finite with a matching gradient;
 - blocks and chunks do not change the likelihood; rows outside the layout are dropped and the rest keep their mapping;
 - skipped until option D: closure with sector translations of 5-6 mm under a broad prior (the geometry floated);
