@@ -12,7 +12,7 @@ primitives come from `core/`. Work from a clone of that repository. This directo
 
 | Part | Default | State |
 |---|---|---|
-| geometry | straws from the v04 GDML; `--geometry extracted_v06` opt-in | v04: T-V0 pass; v06: unit tests, T-V0/T-V1 against the v06 stock sample not yet run |
+| geometry | straws from the v04 GDML; `--geometry extracted_v06` opt-in | v04: T-V0 pass; v06: T-V0 pass on the v06 stock sample (secondaries ending in the straw wall allowed and counted) |
 | primary-muon steps | stage C (world + tracker interior + single-scattering tail) | T-V1 pass; any-primary-muon rate -0.82 +- 0.26 % (open), +0.14 +- 0.26 % with the opt-in `--scatter-in` |
 | secondary steps | opt-in Geant4 library (`--library`) | eIon per straw 12.4 % vs 5 % (open) |
 | digitisation | NumPy port of `StrawDigisFromStrawGasSteps`; JAX opt-in | agrees with stock within the reseed floor |
@@ -63,7 +63,7 @@ Docs: [`architecture.md`](docs/architecture.md), [`running.md`](docs/running.md)
 | subcommand | purpose |
 |---|---|
 | `refcheck` | content check of the reference tables (census, linkage, PrimaryFilter tracker term) |
-| `v0check` | T-V0: straws from the GDML against the G4 step entry/exit points |
+| `v0check` | T-V0: straws from the GDML against the G4 step entry/exit points (secondary points in the straw wall pass and are counted; primary-muon points must lie in the gas) |
 | `steps` | the fast generator (above) |
 | `buildlib` | G4 secondary library from reference tables |
 | `elosscheck` | primary-muon eIon per straw: the Urban sampler on G4 kinematics, and the fast population against G4 |
