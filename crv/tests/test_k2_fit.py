@@ -492,8 +492,11 @@ def test_scoring_holds_a_combination_without_information(dtype):
     assert np.all(np.isfinite(res["x"])) and np.all(np.isfinite(res["cov"]))
     assert np.diag(res["cov"]).min() > -1e-9 * np.diag(res["cov"]).max()
     others = np.setdiff1d(np.arange(n), [i, j])
-    np.testing.assert_allclose(res["x"][others], a[others], atol=1e-6)
-    np.testing.assert_allclose(res["x"][i] + 1e3 * res["x"][j], a[i] + 1e3 * a[j], atol=1e-6)
+    # float32-rounded derivatives leave the null combination ~eps32 off exact: the held direction then carries a
+    # little of the other parameters (1e-6 of a 0.1 start in CI)
+    t_o, t_c = (1e-6, 1e-6) if dtype == "float64" else (1e-5, 1e-3)
+    np.testing.assert_allclose(res["x"][others], a[others], atol=t_o)
+    np.testing.assert_allclose(res["x"][i] + 1e3 * res["x"][j], a[i] + 1e3 * a[j], atol=t_c)
 
 
 def test_null_directions_leave_determined_problems_alone():
