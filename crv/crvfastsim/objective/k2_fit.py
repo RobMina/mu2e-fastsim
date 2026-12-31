@@ -67,7 +67,9 @@ of the fitted values (K1 settlement).
 decision 2026-12-25, D2 option i) is ``k2_marginal``. It uses the same rows, forward, outer loop and held directions,
 and is selected in the CLI with ``--position-sigma-mm``. It holds the geometry at the start (``theta0``, the
 alignment's) and fits the response only (user decision 2026-12-28, option C; ``held_fixed`` and ``marginal`` in the
-report).
+report). The exact-chord fit and closure take the same hold (``hold_geometry``, CLI ``--hold-geometry``): without it, or
+a geometry prior, a sample that does not constrain the module translations (100 KPP lines: sigma ~1e8 mm) leaves the
+scoring step undetermined.
 
 Outputs contain detector data: keep them private (no raw KPP numbers in public repos).
 """
@@ -1119,7 +1121,8 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
             evaluator=None):
     """Fisher scoring from ``x0`` with steps orthogonal to ``V``; backtracking on the NLL. Returns dict x, nll,
     H (expected information at x), cov (its constrained inverse), n_iter, decrement, info_error (None, or the
-    message of a non-finite information or step: scoring stops at the last finite point), V (``V`` plus the unit
+    message of a non-finite information or step, or of an information not positive on the free parameters (a
+    negative decrement): scoring stops at the last accepted point), V (``V`` plus the unit
     vectors of parameters whose information vanished on the way: :func:`no_information`; they are held from that
     iteration) and lost_information (their names)."""
     evaluate_ = evaluate if evaluator is None else evaluator
@@ -1154,6 +1157,12 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
             log(f"# scoring: {info_error}")
             break
         dec = float(-Pg @ step)
+        if dec < -tol:                              # C is not positive on the free subspace: the step is not a descent
+            info_error = (f"the information is not positive on the free parameters at iteration {it} (decrement "
+                          f"{dec:.3g}): weakly determined directions are free; hold them or give a prior. "
+                          f"{_weakest(H, V, names)}")
+            log(f"# scoring: {info_error}")
+            break
         if dec < tol:
             break
         t = 1.0
@@ -1209,7 +1218,7 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     and re-linearised, at most ``OUTER_HALVINGS`` in a fit). The held directions
     start as :func:`gauge_directions` (with the never-seen channels) and the T1 nulls, plus the unit vectors of the
     global indices ``hold`` (held at their values in ``x0``; reported as ``held_fixed``). It stops, not
-    converged, when no linearised parameter has an error or scoring met a non-finite information
+    converged, when no linearised parameter has an error or scoring met a non-finite or non-positive information
     (``info_error``). ``evaluator(prob, layout, x, nom, dtype=, prior=, info=)`` (default :func:`evaluate`) and
     ``final_info(prob, layout, x, nom, dtype=, prior=)`` (the information of the covariance at the end; default the
     evaluator's) let other row models (the track-offset marginal) use the loop; a problem with ``seed_view()`` seeds
@@ -1311,9 +1320,11 @@ def _layout(lin, use=None):
 
 
 def fit(lines, obs, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, theta0=None, prior=None,
-        dtype="float64", chunk_steps=1024, t1_null=1, max_outer=6, tol_sigma=0.05, structure=None, log=print):
+        dtype="float64", chunk_steps=1024, t1_null=1, max_outer=6, tol_sigma=0.05, structure=None,
+        hold_geometry=False, log=print):
     """Fit observations ``obs`` (:func:`observations`) of ``lines`` from the nominal start (geometry ``theta0``).
-    Every reference uses one forward row structure (``structure``, see :class:`Forward`; default a new dict)."""
+    Every reference uses one forward row structure (``structure``, see :class:`Forward`; default a new dict).
+    ``hold_geometry``: every geometry parameter held at ``theta0`` (module docstring, Track position)."""
     structure = {} if structure is None else structure
     lin0 = linearize(lines, geom, cfg, scfg, tables, pmap, nom, Reference(
         np.zeros(G) if theta0 is None else np.asarray(theta0, float)), detector_z0_mm=detector_z0_mm, dtype=dtype,
@@ -1330,7 +1341,7 @@ def fit(lines, obs, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, theta
 
     x0 = start_vector(layout, nom, theta0)
     out = fit_problem_rows(make, layout, x0, nom, dtype=dtype, prior=prior, t1_null=t1_null, max_outer=max_outer,
-                           tol_sigma=tol_sigma, log=log)
+                           tol_sigma=tol_sigma, log=log, hold=np.arange(G) if hold_geometry else None)
     out["layout"] = layout
     return out
 
@@ -1386,9 +1397,10 @@ def truth_vector(layout, nom, overrides=None, e_sigma=0.1, o_sigma=0.5, rng=None
 
 def closure(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, truth_overrides=None, e_sigma=0.1,
             o_sigma=0.5, seed=0, dtype="float64", chunk_steps=1024, t1_null=1, max_outer=6, tol_sigma=0.05,
-            prior=None, log=print):
+            prior=None, hold_geometry=False, log=print):
     """K7: pseudo-data from the forward at the truth (geometry, attenuation and speed of ``truth_overrides``), then
-    :func:`fit` from the nominal start. Returns dict truth, fit, pulls (globals), e/o pull summaries. The truth and
+    :func:`fit` from the nominal start (``hold_geometry``: the geometry held at the truth's, as
+    ``k2_marginal.closure`` holds it). Returns dict truth, fit, pulls (globals), e/o pull summaries. The truth and
     the fit share one forward row structure (the nominal's), so the closure tests the fit, not that discretisation."""
     rng = np.random.default_rng(seed)
     structure = {}
@@ -1407,8 +1419,8 @@ def closure(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, truth_
                        t=np.full(len(obs.key), np.nan))
     obs.seen[k], obs.logq[k], obs.t[k] = smp.seen, smp.logq, smp.tobs
     res = fit(lines, obs, geom, cfg, scfg, tables, pmap, nom, detector_z0_mm=detector_z0_mm, prior=prior,
-              dtype=dtype, chunk_steps=chunk_steps, t1_null=t1_null, max_outer=max_outer, tol_sigma=tol_sigma,
-              structure=structure, log=log)
+              theta0=xt[:G] if hold_geometry else None, dtype=dtype, chunk_steps=chunk_steps, t1_null=t1_null,
+              max_outer=max_outer, tol_sigma=tol_sigma, structure=structure, hold_geometry=hold_geometry, log=log)
     if not np.array_equal(res["layout"].channels, layout.channels):
         raise RuntimeError("the fit's channels differ from the truth's")
     return dict(truth=xt, layout=layout, fit=res, **pulls(res, xt, layout))
@@ -1537,6 +1549,9 @@ def main(argv=None):
         a.add_argument("--marginal-strip-points", type=int, default=6)
         a.add_argument("--p-accidental", type=float, default=1e-4,
                        help="probability of a pulse on a bar the moved line does not cross")
+        a.add_argument("--hold-geometry", action="store_true",
+                       help="exact chords: hold every geometry parameter (fit: at the alignment's theta, else 0; "
+                            "closure: at the truth), as the marginal fit always does")
         if name == "closure":
             a.add_argument("--truth", help="JSON {global name: value} of the truth (others nominal)")
             a.add_argument("--e-sigma", type=float, default=0.1)
@@ -1565,9 +1580,12 @@ def main(argv=None):
             keep = rows["line"] < args.max_lines
             rows = {k: (v[keep] if np.ndim(v) and len(v) == len(keep) else v) for k, v in rows.items()}
         theta0 = None if prior is None else _theta_of(prior)
+        if args.hold_geometry and mg is None and prior is None:
+            print("# --hold-geometry without --alignment: the geometry is held at the nominal (0)")
         if mg is None:
             obs = observations(rows, 4 * geom.nbars)
-            res = fit(lines, obs, geom, chain.response, chain.sipm, tables, pmap, nom, theta0=theta0, **kw)
+            res = fit(lines, obs, geom, chain.response, chain.sipm, tables, pmap, nom, theta0=theta0,
+                      hold_geometry=args.hold_geometry, **kw)
         else:
             obs = M.observations(rows, 4 * geom.nbars)
             res = M.fit_data(lines, obs, geom, chain.response, chain.sipm, tables, pmap, nom, mg, theta0=theta0,
@@ -1584,7 +1602,8 @@ def main(argv=None):
         truth = json.load(open(args.truth)) if args.truth else None
         if mg is None:
             c = closure(lines, geom, chain.response, chain.sipm, tables, pmap, nom, truth_overrides=truth,
-                        e_sigma=args.e_sigma, o_sigma=args.o_sigma, seed=args.seed, **kw)
+                        e_sigma=args.e_sigma, o_sigma=args.o_sigma, seed=args.seed, hold_geometry=args.hold_geometry,
+                        **kw)
         else:
             c = M.closure(lines, geom, chain.response, chain.sipm, tables, pmap, nom, mg, truth_overrides=truth,
                           e_sigma=args.e_sigma, o_sigma=args.o_sigma, seed=args.seed, **kw)

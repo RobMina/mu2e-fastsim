@@ -375,6 +375,27 @@ def test_scoring_holds_a_parameter_whose_information_vanishes():
     assert np.all(np.isfinite(res["x"]))
 
 
+def test_scoring_stops_where_the_information_is_not_positive():
+    """An information that is not positive on the free parameters (weak directions left free: 100 KPP lines with the
+    module translations free gave a first step ~1e13 too large, then a negative decrement that passed as convergence)
+    gives no descent step: scoring stops with an ``info_error`` at the start point."""
+    layout = F.Layout(np.array([7]), np.array([0]))
+    n = layout.n
+    A = np.eye(n)
+    A[0, 1] = A[1, 0] = 2.0                         # a positive diagonal, eigenvalue -1 along (1, -1)
+    a = np.zeros(n)
+    a[:2] = 0.1, -0.1                               # the start lies along that direction
+
+    def evaluator(prob, layout, x, nom, dtype=None, prior=None, info=False):
+        d = x - a
+        f, g = 0.5 * d @ np.abs(A) @ d, A @ d
+        return (f, g, A.copy()) if info else (f, None, None)
+
+    res = F.scoring(None, layout, np.zeros(n), NOM, V=np.zeros((n, 0)), evaluator=evaluator, log=lambda *_: None)
+    assert res["info_error"] and "not positive" in res["info_error"]
+    assert np.array_equal(res["x"], np.zeros(n))
+
+
 def test_t1_degenerate_combination_is_held():
     """T1 rows whose attenuation derivative is one constant c: attenuation and yield are exactly degenerate
     (d atten = 1 with d e = -c leaves every row unchanged). The held direction is that one, and the rest closes."""
@@ -494,3 +515,29 @@ def test_closure_through_the_forward(dtype):
     for n in ("EX0.log_atten", "EX0.log_speed"):
         i = F.GI[n]
         assert sig[i] > 0 and abs(res["x"][i] - c["truth"][i]) < 4 * sig[i]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_closure_through_the_forward_holds_geometry(dtype):
+    """``hold_geometry`` (option C for exact chords): no geometry prior, every geometry parameter held at the truth's
+    (here moved: EX.az, EX.wy), the response fitted; it closes and the geometry does not move."""
+    from test_expected_mode import _config, _geometry, _table
+    from crvfastsim.response import sipm
+    from test_k2_forecast import _lines
+    geom, cfg, L = _geometry(8), _config(), _table()
+    lines = _lines(geom, 200, seed=41)
+    truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": 0.03, "EX.wy": 0.2,
+             "log_sigma_log_pe": np.log(0.27), "walk": 0.7, "EX.log_threshold": 0.04}
+    c = F.closure(lines, geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, _smooth_pmap(), NOM, detector_z0_mm=0.0,
+                  truth_overrides=truth, seed=5, dtype=dtype, chunk_steps=64, hold_geometry=True,
+                  log=lambda *_: None)
+    res = c["fit"]
+    assert res["converged"] and res["info_error"] is None, _diag(res)
+    assert res["held_fixed"] == list(F.GLOBALS[:F.G])
+    np.testing.assert_allclose(res["x"][:F.G], c["truth"][:F.G], rtol=0, atol=1e-9)   # held through V: rounding
+    assert F.held_mask(res["V"], len(res["x"]))[:F.G].all()
+    assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), f"{c['pulls']} {_diag(res)}"
+    assert not set(c["pulls"]) & set(F.GLOBALS[:F.G])
+    for k in ("pulls_e", "pulls_o"):
+        assert c[k]["n"] > 0 and c[k]["max_abs"] < 4.5 and abs(c[k]["mean"]) < 0.6, f"{k} {c[k]} {_diag(res)}"
