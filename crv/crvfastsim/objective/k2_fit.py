@@ -997,15 +997,14 @@ def _unit(n, i):
 
 
 NO_INFO_REL = 1e-12          # information below this fraction of the largest diagonal counts as none
-NULL_REL = 1e-10             # free directions with an eigenvalue below this in the unit-diagonal metric: null
-NULL_EPS = 64                # ... or below this many float eps of the likelihood's dtype (float32 information is
-                             # computed from float32 rows: its null directions carry eigenvalues of ~1e-7)
+NULL_REL = 1e-10             # free directions with an eigenvalue below this in the unit-diagonal metric: null (the
+                             # information is accumulated in float64 for either likelihood dtype)
 
 
-def null_directions(H, V, dtype="float64", top=4):
+def null_directions(H, V, top=4):
     """Free directions (orthogonal to the held ``V``) that ``H`` does not determine: eigen-directions of the
-    information in the unit-diagonal metric (y = sqrt(diag H) x) with an eigenvalue of magnitude below
-    max(``NULL_REL``, ``NULL_EPS`` eps(dtype)) x the largest. Where single parameters have information but a
+    information in the unit-diagonal metric (y = sqrt(diag H) x) with an eigenvalue of magnitude below ``NULL_REL``
+    x the largest. Where single parameters have information but a
     combination has none (100 KPP lines: T1 and T2 attenuation, speed and reflector at sigma ~1e7), inverting it gives
     steps and variances of rounding noise (negative variances, a line search that fails). Returns (unit vectors in x
     to hold: steps keep v . dx = 0, [their ``top`` largest loadings as (index, weight)]."""
@@ -1015,9 +1014,9 @@ def null_directions(H, V, dtype="float64", top=4):
     Hs = H / np.outer(d, d)
     Vs = _orth([V[:, j] / d for j in range(V.shape[1])], n)      # V^T dx = 0 <=> (V / d)^T dy = 0
     HV = Hs @ Vs
-    A = Hs - Vs @ HV.T - HV @ Vs.T + Vs @ (Vs.T @ HV) @ Vs.T
+    A = Hs - Vs @ HV.T - HV @ Vs.T + Vs @ (Vs.T @ HV) @ Vs.T + Vs @ Vs.T    # P Hs P + Vs Vs^T: held -> eigenvalue 1
     w, U = np.linalg.eigh(0.5 * (A + A.T))
-    cut = max(NULL_REL, NULL_EPS * float(np.finfo(np.dtype(dtype)).eps)) * max(float(w[-1]), 1.0)
+    cut = NULL_REL * max(float(w[-1]), 1.0)
     out, load = [], []
     # |w| < cut: rounding leaves a null eigenvalue of either sign; a clearly negative one is not "no information"
     # but an information that is not positive (scoring stops on it). The held directions have eigenvalue 1 in A
@@ -1175,7 +1174,7 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
                 f"{', '.join(names[i] for i in new[:8])}")
             V = _orth([V[:, j] for j in range(V.shape[1])] + [_unit(layout.n, i) for i in new], layout.n)
         if np.all(np.isfinite(H)) and np.all(np.isfinite(V)):
-            nv, load = null_directions(H, V, dtype)
+            nv, load = null_directions(H, V)
             if nv:                                  # combinations without information: held from this iteration
                 nulls += [[(names[i], w) for i, w in ld] for ld in load]
                 log(f"# scoring: iteration {it}: {len(nv)} free directions without information are held: "

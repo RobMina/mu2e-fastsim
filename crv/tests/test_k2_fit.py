@@ -427,13 +427,13 @@ def test_scoring_holds_a_combination_without_information(dtype):
 
 
 def test_null_directions_leave_determined_problems_alone():
-    """A well-conditioned information (and its held directions) has no null direction in either precision."""
+    """A well-conditioned information has no null direction, with or without held directions (they are not null)."""
     n = 12
     B = np.random.default_rng(6).normal(0, 1.0, (40, n))
     H = B.T @ B * np.outer(np.logspace(0, 4, n), np.logspace(0, 4, n)) ** 0.5   # diagonals 1 .. 1e4
-    V = F._orth([F._unit(n, 0)], n)
-    for dt in ("float64", "float32"):
-        assert F.null_directions(H, V, dt)[0] == []
+    V = F._orth([F._unit(n, 0), F._unit(n, 3) + F._unit(n, 7)], n)
+    assert F.null_directions(H, V)[0] == []
+    assert F.null_directions(H, np.zeros((n, 0)))[0] == []
 
 
 def test_t1_degenerate_combination_is_held():
