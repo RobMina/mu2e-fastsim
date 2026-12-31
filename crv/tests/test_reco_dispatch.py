@@ -200,3 +200,39 @@ def test_reco_chunks_one_on_cpu_and_unchanged_on_accelerators():
     for n in (0, 500, 7960, 50_000):
         assert reco_chunks(n, backend="cpu") == 1
     assert [reco_chunks(n, backend="gpu") for n in (0, 999, 1000, 7960, 50_000)] == [1, 1, 1, 7, 8]
+
+
+def test_chunk_invariance_with_background_pulses(monkeypatch):
+    """The background sampler is drawn once per run and split by chunk, so a seeded run gives the same background
+    pulses and clusters for any n_chunks (and so on CPU, one chunk, and accelerators, up to eight)."""
+    original = J.find_async
+    monkeypatch.setattr(J, "find_async", lambda *a, **k: original(*a, **k, tiers=((16, 8, 8),)))
+    W = waveforms()
+
+    def sampler(rng):
+        def draw(events):
+            n = 2 * len(events)
+            return {"ev": np.repeat(np.asarray(events, np.int64), 2), "bar": rng.choice([1, 3, 5, 7], n),
+                    "sipm": np.zeros(n, np.int64), "pe": np.full(n, 10.), "time": rng.uniform(90., 110., n),
+                    "seq": np.zeros(n, np.int64)}
+        return draw
+
+    reference = None
+    for chunks in (1, 3, 5):
+        outputs, timers = CH.run(W, geometry(), np.zeros(32, int), n_chunks=chunks, batch=64, keep_pulses=True,
+                                 add_pulses=sampler(np.random.default_rng(7)))
+        got = combine(outputs)
+        assert timers["background_pulses"] == 10
+        if reference is None:
+            reference = got
+        else:
+            assert_exact(reference, got)
+
+
+def test_reco_chunks_follows_the_default_device(monkeypatch):
+    """runchain's reco on the CPU of an accelerator host (jax.default_device(cpu)) runs in one chunk."""
+    from crvfastsim import chain as CHN
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    assert CHN.reco_chunks(7960) == 7
+    with jax.default_device(jax.devices("cpu")[0]):
+        assert CHN.reco_chunks(7960) == 1
