@@ -1520,7 +1520,8 @@ def main(argv=None):
         a.add_argument("--detector-z0-mm", type=float, required=True)
         a.add_argument("--alignment", help="JSON with a tmplfit-joint covariance ('cov' or 'covs'), optional 'theta'")
         a.add_argument("--dtype", default="float64", choices=("float64", "float32"))
-        a.add_argument("--chunk-steps", type=int, default=1024)
+        a.add_argument("--chunk-steps", type=int, default=256,
+                       help="forward jobs per compiled chunk; 1024 needs more than 8 GB on one CPU core")
         a.add_argument("--max-lines", type=int, default=0)
         a.add_argument("--max-outer", type=int, default=6)
         a.add_argument("--tol-sigma", type=float, default=0.05)
