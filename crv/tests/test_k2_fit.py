@@ -233,20 +233,30 @@ def test_detection_information_of_unlit_rows_is_small(tau):
 def test_detection_information_on_the_device_matches_numpy(dtype):
     """``detection_information(dtype=...)`` (``censored_information`` and the miss gradients jitted on the JAX device)
     equals the NumPy float64 one, at the selection threshold and at a moved one (tau: the Bernoulli combination),
-    on rows from far below to far above the threshold; ``InfoAccumulator`` carries the dtype."""
+    on rows from far below to far above the threshold, with the threshold moved either way; scalar ``lo``/``hi``/
+    ``lthr0``, one row and no rows give the same shapes; ``InfoAccumulator`` carries the dtype."""
     rng = np.random.default_rng(9)
     lthr0 = np.log(NOM.threshold_pe)
     n = 300
     pr = dict(mu_q=lthr0 + rng.uniform(-6.0, 4.0, n), mu_t=rng.uniform(5.0, 20.0, n),
               lsq=np.log(rng.uniform(0.25, 0.6, n)), lst=np.log(rng.uniform(1.0, 2.5, n)), walk=rng.uniform(0.4, 1.0, n))
     lo, hi, l0 = np.full(n, 2.0), np.full(n, 22.0), np.full(n, lthr0)
-    for tau in (0.0, 0.15):
+    atol = 1e-9 if dtype == "float64" else 3e-4
+    for tau in (0.0, 0.15, -0.15):
         p = dict(pr, lthr=l0 + tau)
         ref = F.detection_information(p, NOM.log_pe_ref, lo, hi, l0)
         got = F.detection_information(p, NOM.log_pe_ref, lo, hi, l0, dtype=dtype)
         assert got.shape == ref.shape and np.all(np.isfinite(got))
         scale = np.sqrt(np.outer(np.diag(ref.sum(0)), np.diag(ref.sum(0)))) / n
-        np.testing.assert_allclose(got / scale, ref / scale, atol=1e-9 if dtype == "float64" else 3e-4)
+        np.testing.assert_allclose(got / scale, ref / scale, atol=atol)
+        scalar = F.detection_information(p, NOM.log_pe_ref, 2.0, 22.0, lthr0, dtype=dtype)
+        np.testing.assert_allclose(scalar, got, rtol=0, atol=0)              # the same rows and jit shape
+        for m in (1, 0):
+            q = {k: v[:m] for k, v in p.items()}
+            one = F.detection_information(q, NOM.log_pe_ref, 2.0, 22.0, lthr0, dtype=dtype)
+            assert one.shape == (m, 6, 6) == F.detection_information(q, NOM.log_pe_ref, 2.0, 22.0, lthr0).shape
+            np.testing.assert_allclose(one, got[:m], rtol=0,                   # another jit shape: last bits
+                                       atol=(1e-12 if dtype == "float64" else 1e-5) * np.abs(got[:m]).max(initial=1.0))
     assert F.InfoAccumulator(F.Layout(np.arange(3), np.zeros(3, np.int64)), dtype).dtype == dtype
 
 

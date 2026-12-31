@@ -894,7 +894,8 @@ def detection_information(pr, log_pe_ref, lo, hi, lthr0, dtype=None):
     """Expected information [n, 6, 6] of the detection-outcome row likelihood (module docstring) in the predictors of
     ``censored_information``, at the effective threshold ``pr["lthr"]`` = thr0 + tau. ``dtype`` None: NumPy float64;
     "float64" / "float32": ``censored_information`` and the miss gradients on the JAX device in that dtype (the
-    combination below stays in float64 on the host).
+    combination below stays in float64 on the host, but its inputs carry that dtype's precision, so the P(seen) floor
+    is the one ``row_nll`` uses for it).
 
     The outcome is Bernoulli in P(seen; thr), and a seen pulse has the selected density at the fixed thr0. With
     g = d P(seen) / d predictors, P_m = 1 - P_s, c = g / P_s - g0 / P_s0 and r = P_s / P_s0 (0: at thr0)::
@@ -908,14 +909,15 @@ def detection_information(pr, log_pe_ref, lo, hi, lthr0, dtype=None):
     n = len(lthr)
     ref = np.full(n, log_pe_ref)
     base = [np.asarray(pr[k], np.float64) for k in ("mu_q", "mu_t", "lsq", "lst", "walk")]
-    lo, hi = np.broadcast_to(np.asarray(lo, np.float64), (n,)), np.broadcast_to(np.asarray(hi, np.float64), (n,))
+    lo, hi, lthr0 = (np.broadcast_to(np.asarray(a, np.float64), (n,)) for a in (lo, hi, lthr0))
     I = _censored_host(0, dtype, base + [ref, lthr, lo, hi]).copy()
-    moved = np.flatnonzero(lthr != np.asarray(lthr0, np.float64))
+    moved = np.flatnonzero(lthr != lthr0)
     if not len(moved):
         return I
     sub = [b[moved] for b in base] + [ref[moved]]
-    lo_, hi_ = np.asarray(lo)[moved], np.asarray(hi)[moved]
+    lo_, hi_ = lo[moved], hi[moved]
     tiny = np.finfo(np.float64).tiny
+    ps_min = PS_MIN if dtype is None else max(PS_MIN, 64 * float(np.finfo(np.dtype(dtype)).eps))  # as row_nll
 
     def parts(lt):
         nll, gn = _censored_host(1, dtype, sub + [lt, lo_, hi_])
@@ -923,16 +925,16 @@ def detection_information(pr, log_pe_ref, lo, hi, lthr0, dtype=None):
         g = np.where(np.isfinite(gn), pm[:, None] * gn, 0.0)             # d P(seen) / d predictors
         return pm, g
 
-    I0 = _censored_host(0, dtype, sub + [np.asarray(lthr0, np.float64)[moved], lo_, hi_])
-    pm0, g0 = parts(np.asarray(lthr0, np.float64)[moved])
+    I0 = _censored_host(0, dtype, sub + [lthr0[moved], lo_, hi_])
+    pm0, g0 = parts(lthr0[moved])
     pm1, g1 = parts(lthr[moved])
     ps0r, ps1r = 1 - pm0, 1 - pm1
     # a row (nearly) never seen: 1 - P(miss) has lost its digits, so g / P(seen) is noise (up to 1e284 where it rounds
-    # to zero). The selected part of a row with P(seen) below PS_MIN at thr0 or thr is left out (below PS_MIN of the
+    # to zero). The selected part of a row with P(seen) below ps_min at thr0 or thr is left out (below ps_min of the
     # row); where only thr0's is below it, the Bernoulli's g g^T / P(seen) at thr stays
-    lit = (ps0r >= PS_MIN) & (ps1r >= PS_MIN)
+    lit = (ps0r >= ps_min) & (ps1r >= ps_min)
     ps0, ps1 = np.where(lit, ps0r, 1.0), np.where(lit, ps1r, 1.0)
-    bern = np.where(~lit & (ps1r >= PS_MIN), 1.0 / np.where(lit, 1.0, np.maximum(ps1r, PS_MIN)), 0.0)
+    bern = np.where(~lit & (ps1r >= ps_min), 1.0 / np.where(lit, 1.0, np.maximum(ps1r, ps_min)), 0.0)
     seen0 = I0[:, :5, :5] - g0[:, :, None] * g0[:, None, :] / pm0[:, None, None]
     c = np.where(lit[:, None], g1 / ps1[:, None] - g0 / ps0[:, None], 0.0)
     r = np.where(lit, ps1 / ps0, 0.0)[:, None, None]
