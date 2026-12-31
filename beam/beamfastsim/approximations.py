@@ -18,12 +18,13 @@ W1 = Workflow(
             levels=("condensed", "stock_ds_entrance"), default="condensed",
             sets={"stock_ds_entrance": {"arm": "stock-ds"}}, fidelity="stock_ds_entrance", alternative=STOCK_ART,
             stock="stock DS-entrance states of the reference (art ReadVirtualDetector) feed the DS stage",
-            switch="tsdevice --arm (CLI only; the bench entry runs the condensed chain)"),
+            switch="tsdevice --arm (CLI only; the bench entry runs the fast chain, its TS stage as "
+                   "ts_transport_library sets)"),
         Approximation(
             "ds_step", "DS stage step length: 10 mm on a CPU device and 5 mm otherwise in beamfastsim run/point "
-            "(B3, DS entrance to stops; default, platform; the W1 chain's DS stage, the cesob, edepana and centuple "
-            "beam stages and targets with a foil gap below 10 mm keep 5 mm at this level), 5 mm (fine) or 10 mm "
-            "(coarse) where set",
+            "(B3, DS entrance to stops) and in the W1 chain with the library TS (ts_transport_library; default, "
+            "platform; the W1 chain with the transported TS, the cesob, edepana and centuple beam stages and targets "
+            "with a foil gap below 10 mm keep 5 mm at this level), 5 mm (fine) or 10 mm (coarse) where set",
             levels=("platform", "fine", "coarse"), default="platform",
             sets={"fine": {"ds": 5.0}, "coarse": {"ds": 10.0}}, fast="coarse", fidelity="fine", alternative=NONE,
             stock="Geant4 steps the DS by its own field-propagation limits; the 5 mm step is the closer model. On "
@@ -83,20 +84,26 @@ W1 = Workflow(
             switch="tsdevice --ds-long; bench_chain(ds_long=) (tsdevice and tslib); beamfastsim run/point --ds-long; "
                    "transport.Params.ds_long, ds_long_turn, transport.b3_ds_long"),
         Approximation(
-            "ts_transport_library", "TS stage, TS entrance to the DS entrance plane: the condensed device transport "
-            "(default), or drawn from a transfer library of its training transports (beamfastsim.tslib: nearest "
-            "donors in cos(theta), entrance x, y, u_x, u_y and |p| within the query's fine cell (species, |p| bin and "
-            "equal-population bins of x, y, u_x, u_y; its species and |p| bin when sparse), among at most a capped "
-            "window of candidates centred on its cos(theta), no azimuth fold; "
-            "the donor's |p| change, its transit scaled by the entrance speed ratio, its exit sin(theta) scaled by the "
-            "query's over the donor's at the entrance, its exit position; a fresh muon lifetime at the DS entrance); "
-            "the DS stage unchanged. No library is shipped yet: the level takes the library file in TSLIB_PATH",
-            levels=("transport", "library"), default="transport", sets={"library": {"ts_library": "TSLIB_PATH"}},
+            "ts_transport_library", "TS stage, TS entrance to the DS entrance plane: drawn from a transfer library of "
+            "the condensed transport's training transports on a CPU device with the default TS settings, the "
+            "condensed device transport otherwise (default, platform), the transport everywhere (transport) or the "
+            "library everywhere (library). The library (beamfastsim.tslib): nearest donors in cos(theta), entrance "
+            "x, y, u_x, u_y and |p| within the query's fine cell (species, |p| bin and equal-population bins of x, "
+            "y, u_x, u_y; its species and |p| bin when sparse), among at most a capped window of candidates centred "
+            "on its cos(theta), no azimuth fold; the donor's |p| change, its transit scaled by the entrance speed "
+            "ratio, its exit sin(theta) scaled by the query's over the donor's at the entrance, its exit position; a "
+            "fresh muon lifetime at the DS entrance; the DS stage unchanged. The shipped library is a release asset "
+            "named in beamfastsim/data/tslib_registry.json (downloaded on first use); TSLIB_PATH names another",
+            levels=("platform", "transport", "library"), default="platform",
+            sets={"transport": {"ts_library": "transport"}, "library": {"ts_library": "library"}},
             fidelity="transport", alternative=NONE,
             stock="Geant4 transport through the TS; the condensed transport is the closer model (the library is "
-                  "built from it)",
-            switch="bench entry tslib:bench_chain with --prepare tslib:bench_prepare (library from TSLIB_PATH); "
-                   "tslib.run_chain_library (not the tsdevice CLI or bench entry)"),
+                  "built from it). Held out against the transport on TS entrances (both dtypes, with the 10 mm DS "
+                  "step): counts, DS-entrance p, pT, t, x, the foil profile and the stop-time quantiles agree; the "
+                  "DS-entrance y of entering muons is low by 1.3-1.7 mm (about 3 mm at the lowest |p|) against a "
+                  "48 mm spread (beam/docs/tslib.md)",
+            switch="tsdevice --ts-library; bench_chain(ts_library=) (tsdevice); bench entry tslib:bench_chain with "
+                   "--prepare tslib:bench_prepare (level library only); tslib.run_chain_library"),
     ),
     fixed={
         "pion_nuclear_interactions": "not modelled: pions reaching the DS are counted, not transported",

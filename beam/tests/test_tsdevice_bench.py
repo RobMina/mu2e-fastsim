@@ -44,9 +44,9 @@ def test_bench_chain_uses_the_pass_seed(fake_resident, monkeypatch):
         fate = x = t = foil = 0
 
     monkeypatch.setattr(dev, "run_chain", lambda chain, x, p, t, pdg, seed: seeds.append(seed) or (State, State))
-    dev.bench_chain(dev.bench_prepare(5))
-    dev.bench_chain(dev.bench_prepare(5), seed=3)
-    dev.bench_chain(dev.bench_prepare(5, seed=9), seed=3)
+    dev.bench_chain(dev.bench_prepare(5), ts_library="transport")
+    dev.bench_chain(dev.bench_prepare(5), seed=3, ts_library="transport")
+    dev.bench_chain(dev.bench_prepare(5, seed=9), seed=3, ts_library="transport")
     assert seeds == [20261107, 3, 9]
 
 
