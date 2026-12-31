@@ -124,6 +124,26 @@ def test_clip_fraction():
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_floor_unlit_keeps_the_row_model_finite(dtype):
+    """A forward job without light (log 0 comes back as about -708, as for real lines grazing a bar corner in the
+    marginal's offset nodes) is floored at Q_FLOOR with zero derivatives; lit jobs are untouched; the row model stays
+    finite at the floor."""
+    q = np.array([4.2, -708.4, -3.0, -700.0], dtype)
+    out = dict(q=q.copy(), Dq=np.ones((4, F.NGR + 2), dtype), dqb=np.ones(4, dtype), t=np.arange(4, dtype=dtype))
+    F.floor_unlit(out)
+    np.testing.assert_array_equal(out["q"], np.array([4.2, F.Q_FLOOR, -3.0, F.Q_FLOOR], dtype))
+    assert not out["Dq"][[1, 3]].any() and not out["dqb"][[1, 3]].any()
+    np.testing.assert_array_equal(out["Dq"][[0, 2]], 1)
+    np.testing.assert_array_equal(out["t"], np.arange(4))
+    with np.errstate(over="raise", invalid="raise"):
+        m = out["q"].astype(np.float64)
+        v = 0.12 ** 2 + 0.3 * np.exp(-m)               # the excess-noise term of predictors
+        assert np.all(np.isfinite(m - 0.5 * v)) and np.all(np.isfinite(0.5 * np.log(v)))
+    empty = dict(q=np.zeros(0), Dq=np.zeros((0, F.NGR + 2)), dqb=np.zeros(0))
+    assert F.floor_unlit(empty)["q"].shape == (0,)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_gradient_matches_finite_differences(dtype):
     prob, layout = _problem(n_per=40)
     xt = _truth(layout)
