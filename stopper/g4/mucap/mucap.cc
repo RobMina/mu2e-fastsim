@@ -1,5 +1,5 @@
 // Geant4 reference for W11's mu- capture response: mu- at rest in a world of boxes, every secondary transported.
-//   g4mucap geometry=FILE primaries=FILE out=BASE [physics=ShieldingM] [seed=1] [tmax_ns=25000]
+//   g4mucap geometry=FILE primaries=FILE out=BASE [physics=ShieldingM] [seed=1] [tmax_ns=25000] [steps=0]
 // geometry: text lines (mm, the stack frame: boxes axis-aligned, no rotation)
 //   world MATERIAL hx hy hz                 the world box, centred at the origin
 //   box MATERIAL cx cy cz hx hy hz SCORE   SCORE 1: record the energy deposited in this box (a counter)
@@ -16,6 +16,9 @@
 // Per energy deposit in a SCORE box (capture events only, global time < tmax_ns), BASE_deposits.csv: event, box,
 //   y (the step midpoint's y [mm]: the bar coordinate), t (pre-step global time [ns]), edep [MeV], edep_q (Birks-
 //   quenched, G4EmSaturation), pdg of the depositing track.
+// With steps=1, BASE_steps.csv has the same deposits as full steps (the fields of Offline's CrvStep, for a stock CRV
+//   readout): event, box, start and end point x0 y0 z0 x1 y1 z1 [mm], start and end global time t0 t1 [ns], start
+//   momentum px py pz and end momentum magnitude p1 [MeV/c], step length [mm], edep, edep_q [MeV], pdg.
 // Tracks are killed at global time > tmax_ns and neutrinos at birth. BASE.json: configuration, Geant4 version,
 // counts by kind and the at-rest process names.
 #include <chrono>
@@ -61,6 +64,7 @@ struct Config {
   std::string physics = "ShieldingM", geometry, primaries, out;
   long seed = 1;
   double tmax_ns = 25000.0;
+  bool steps = false;
 };
 Config gConfig;
 
@@ -163,7 +167,7 @@ struct Event {
 };
 
 struct Record {
-  std::ofstream ev_csv, dep_csv;
+  std::ofstream ev_csv, dep_csv, step_csv;
   Event ev;
   long rows = 0, deposits = 0;
   std::map<int, long> kinds;
@@ -235,6 +239,14 @@ class Stepping : public G4UserSteppingAction {
     const double y = 0.5 * (pre->GetPosition().y() + post->GetPosition().y()) / mm;
     gRec->dep_csv << gRec->rows << "," << box << "," << y << "," << pre->GetGlobalTime() / ns << "," << de << ","
                   << dq << "," << t->GetDefinition()->GetPDGEncoding() << "\n";
+    if (gConfig.steps) {
+      const G4ThreeVector a = pre->GetPosition() / mm, b = post->GetPosition() / mm, p = pre->GetMomentum() / MeV;
+      gRec->step_csv << gRec->rows << "," << box << "," << a.x() << "," << a.y() << "," << a.z() << "," << b.x() << ","
+                     << b.y() << "," << b.z() << "," << pre->GetGlobalTime() / ns << "," << post->GetGlobalTime() / ns
+                     << "," << p.x() << "," << p.y() << "," << p.z() << "," << post->GetMomentum().mag() / MeV << ","
+                     << step->GetStepLength() / mm << "," << de << "," << dq << ","
+                     << t->GetDefinition()->GetPDGEncoding() << "\n";
+    }
     gRec->deposits++;
   }
 };
@@ -279,6 +291,10 @@ void parse(int argc, char** argv) {
     else if (k == "out") gConfig.out = v;
     else if (k == "seed") gConfig.seed = std::stol(v);
     else if (k == "tmax_ns") gConfig.tmax_ns = std::stod(v);
+    else if (k == "steps") {
+      if (v != "0" && v != "1") throw std::runtime_error("steps= takes 0 or 1, got " + v);
+      gConfig.steps = v == "1";
+    }
     else throw std::runtime_error("unknown key " + k);
   }
   if (gConfig.out.empty() || gConfig.geometry.empty() || gConfig.primaries.empty())
@@ -317,16 +333,21 @@ int main(int argc, char** argv) {
   rec.dep_csv.open(gConfig.out + "_deposits.csv");
   rec.ev_csv << std::setprecision(10) << "event,kind,t_cap,x,y,z,Z,A,n_n,n_gamma,n_p,n_d,n_t,n_he3,n_alpha\n";
   rec.dep_csv << std::setprecision(10) << "event,box,y,t,edep,edep_q,pdg\n";
+  if (gConfig.steps) {
+    rec.step_csv.open(gConfig.out + "_steps.csv");
+    rec.step_csv << std::setprecision(10) << "event,box,x0,y0,z0,x1,y1,z1,t0,t1,px,py,pz,p1,len,edep,edep_q,pdg\n";
+  }
   const auto t0 = std::chrono::steady_clock::now();
   rm->BeamOn(static_cast<int>(gPrimaries.size()));
   const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   rec.ev_csv.close();
   rec.dep_csv.close();
+  if (gConfig.steps) rec.step_csv.close();
   std::ostringstream o;
   o << std::setprecision(12) << "{\n \"geant4\": " << js(G4Version) << ",\n \"config\": {\"physics\": "
     << js(gConfig.physics) << ", \"geometry\": " << js(gConfig.geometry) << ", \"primaries\": "
     << js(gConfig.primaries) << ", \"seed\": " << gConfig.seed << ", \"tmax_ns\": " << gConfig.tmax_ns
-    << "},\n \"rows\": " << rec.rows << ", \"deposits\": " << rec.deposits << ", \"wall_s\": " << wall
+    << ", \"steps\": " << (gConfig.steps ? "true" : "false") << "},\n \"rows\": " << rec.rows << ", \"deposits\": " << rec.deposits << ", \"wall_s\": " << wall
     << ",\n \"kinds\": {\"decay\": " << rec.kinds[0] << ", \"capture\": " << rec.kinds[1] << ", \"other\": "
     << rec.kinds[2] << "},\n \"at_rest_process\": {";
   bool first = true;

@@ -51,6 +51,13 @@ W11 = Workflow(
                                     "rule's threshold, at that crossing time; no dependence on the stop's place within the layer beyond the "
                                     "gun's population average, and no pulse from products later than g4mucap's "
                                     "tmax_ns (default 25 us of global time after the stop)",
+        "stock_readout_steps": "S6 (P3 step C, stock readout): the counter steps handed to the stock CRV response "
+                               "are S3a's segments in counter boxes (each carrying the box's deposit shared by the "
+                               "segments' continuous losses) and its deltas as zero-length steps at their birth "
+                               "points, plus g4mucap's capture-product steps; electron step times from the path at "
+                               "the segment's start speed, deltas at their parent segment's time and direction; "
+                               "the stopping muon's own steps are not included (no SiPM recovery or afterpulsing "
+                               "after its pulse)",
         "electron_air_to_envelope": "S3b: from the stopper to the tracker envelope the decay electron goes straight "
                                     "through air only, with the fluctuated electron loss of trkfastsim "
                                     "fieldsteps.electron_loss and no scattering: frames, supports and other material "
